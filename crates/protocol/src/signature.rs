@@ -120,7 +120,7 @@ mod tests {
         let record = crate::normal::ReplayRecord::decode_canonical(include_bytes!(
             "../../../spec/testvectors/normal.ssz"
         ))?;
-        let original = SignaturePolicy::signing(record.open.protocol_version)?;
+        let original = SignaturePolicy::signing(record.body.context.protocol_version)?;
         // An upgrade stops new bindings while incumbent keys keep signing.
         let signing = SignaturePolicy(&[ML_DSA_65_ALGORITHM]);
         let enrollment = SignaturePolicy(&[]);
@@ -131,7 +131,7 @@ mod tests {
             .zip(&record.signer_keys)
             .zip(record.signatures())
         {
-            let network = record.open.network_instance_id;
+            let network = record.body.context.network_instance_id;
             assert_eq!(key.id(network), statement.key_id);
             assert!(original.verify(key, &statement.digest, signature));
             assert!(signing.verify(key, &statement.digest, signature));

@@ -153,7 +153,7 @@ func sparseAuctionParent(t *testing.T, n *node.Node, replicas []*node.Node, v, s
 		return raw
 	}
 	clock := nativeSigningClock(n.Head().Time)
-	block := func(input protocol.Input, reveals ...protocol.KeyRevealSidecar) {
+	block := func(input protocol.Quote, reveals ...protocol.KeyRevealSidecar) {
 		t.Helper()
 		raw, err := n.Produce(t.Context(), &clock, v, seq, input, reveals...)
 		if err != nil {
@@ -168,7 +168,7 @@ func sparseAuctionParent(t *testing.T, n *node.Node, replicas []*node.Node, v, s
 			}
 		}
 	}
-	block(protocol.Input{Transactions: [][]byte{
+	block(protocol.Quote{Transactions: [][]byte{
 		tx(3, auctionFixtureKey(t, 65).Address(), 35000000, ""),
 		tx(3, m.HubOwner, 35000000, ""),
 		tx(65, address, 0, "request", protocol.Exit, uint64(63), common.Address{}, uint64(0)),
@@ -181,7 +181,7 @@ func sparseAuctionParent(t *testing.T, n *node.Node, replicas []*node.Node, v, s
 	pub := newKey.PublicKey()
 	network := protocol.NetworkInstanceID(m.Instance)
 	bond := m.Sequencers[0].BondGwei
-	block(protocol.Input{Transactions: [][]byte{tx(3, address, bond, "createSequencer", m.LiquidRecipient, newKey.Address(), pub.ID(network), bond, new(big.Int))}})
+	block(protocol.Quote{Transactions: [][]byte{tx(3, address, bond, "createSequencer", m.LiquidRecipient, newKey.Address(), pub.ID(network), bond, new(big.Int))}})
 	_, before, err := n.InstalledView().NativeStateAt(n.Head().H)
 	if err != nil {
 		t.Fatal(err)
@@ -199,8 +199,8 @@ func sparseAuctionParent(t *testing.T, n *node.Node, replicas []*node.Node, v, s
 	if err != nil {
 		t.Fatal(err)
 	}
-	block(protocol.Input{KeyReveals: []protocol.KeyRevealCommitment{sidecar.Reveal}}, sidecar)
-	block(protocol.Input{Transactions: [][]byte{
+	block(protocol.Quote{KeyReveals: []protocol.KeyRevealCommitment{sidecar.Reveal}}, sidecar)
+	block(protocol.Quote{Transactions: [][]byte{
 		tx(4, address, 0, "authorizeSequencer", uint64(64), true),
 		tx(3, address, 300, "topUpBid", uint64(64)),
 	}})

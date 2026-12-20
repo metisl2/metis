@@ -250,7 +250,7 @@ func (b *batchStream) admit(h uint64, raw []byte, schedule protocol.Schedule, re
 	if err != nil {
 		return nil, err
 	}
-	if r.Header.ParentID != b.previous || r.Header.Height != h || r.Open.Parent.Time != b.previousTime {
+	if r.Header.ParentID != b.previous || r.Header.Height != h || r.BuildContext().Parent.Time != b.previousTime {
 		return nil, errors.New("source record does not extend installed history")
 	}
 	inputs, err := r.ReplayInputs()
@@ -260,12 +260,12 @@ func (b *batchStream) admit(h uint64, raw []byte, schedule protocol.Schedule, re
 	if err := validateReplayContext(&inputs); err != nil {
 		return nil, err
 	}
-	if schedule.VersionAt(r.Open.ExecutionTime) != r.Open.ProtocolVersion {
+	if schedule.VersionAt(r.BuildContext().ExecutionTime) != r.BuildContext().ProtocolVersion {
 		return nil, errors.New("open outside scheduled protocol version")
 	}
 	if len(b.records) == 0 {
 		b.instance = r.Header.NetworkInstanceID
-		b.version, err = schedule.RequireVersion(r.Open.ExecutionTime)
+		b.version, err = schedule.RequireVersion(r.BuildContext().ExecutionTime)
 		if err != nil {
 			return nil, err
 		}
@@ -273,7 +273,7 @@ func (b *batchStream) admit(h uint64, raw []byte, schedule protocol.Schedule, re
 	if r.Header.NetworkInstanceID != b.instance {
 		return nil, errors.New("source network changed during collection")
 	}
-	if r.Open.ProtocolVersion != b.version {
+	if r.BuildContext().ProtocolVersion != b.version {
 		return nil, nil
 	}
 	encoded, err := protocol.MarshalSSZ(&inputs)

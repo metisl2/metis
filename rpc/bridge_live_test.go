@@ -137,7 +137,7 @@ func runBridgeLiveStep(t *testing.T) {
 			txs = append(txs, tx)
 		}
 	}
-	proposal := consensus.Offer{Index: sequencerIndex, Signer: sequencer, Input: protocol.Input{BidGwei: 1, Transactions: txs}}
+	proposal := consensus.Offer{Index: sequencerIndex, Signer: sequencer, Input: protocol.Quote{BidGwei: 1, Transactions: txs}}
 	if action == "audit" {
 		proposal.Deliver = func(ctx context.Context, selection protocol.SignedSelection, d protocol.DeliveryRecovery) (consensus.Delivery, error) {
 			deadline := selection.Selection.RevealDeadline

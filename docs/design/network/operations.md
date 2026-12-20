@@ -1,5 +1,7 @@
 # Resources, Operations, and Network Acceptance
 
+A private cold start requires a hidden Validator and one Gateway. A public cold start requires the Validator, two independent Gateways and at least one Full or Archive endpoint for reveal submission. Reconcile all visible progress claims. Require one connection with current registration and lease on the installed parent. Losing the sole path pauses fresh production. Keep sealed results for recovery and recheck the lease after reconnecting.
+
 [P2P Network Specification](README.md) / [Design Audit Index](../README.md)
 
 Check the backend budget, recovery path, and V82–V91 network acceptance criteria.

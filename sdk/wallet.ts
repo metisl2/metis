@@ -5,6 +5,7 @@ import {
   encodeFunctionData,
   erc20Abi,
   isAddressEqual,
+  isAddress,
   isHash,
   maxUint64,
   keccak256,
@@ -295,6 +296,9 @@ type MetisFees = [
       parentBlockId: Hash;
       height: Hex;
       executionTime: Hex;
+      estimatedOpenTime: Hex;
+      productionSource: "validator" | "auction";
+      coinbase: Address;
       protocolVersion: Hex;
       gas: Hex;
       daFee: Hex;
@@ -309,9 +313,10 @@ export async function estimateWalletTransaction(
   account: Address,
   tx: BridgeTx,
 ) {
-  if (onMetis) await client.call({ ...tx, account });
   const fee = await client.estimateFeesPerGas({ type: "eip1559", chain: null });
-  const gas = await client.estimateGas({ ...tx, account, ...fee });
+  // A zero gas limit lets the Metis node estimate against the next NORMAL.
+  // Simulating the previous Coinbase could revert or cap this estimate.
+  const gas = onMetis ? 0n : await client.estimateGas({ ...tx, account, ...fee });
   const priced = {
     gas,
     maxFeePerGas: fee.maxFeePerGas,
@@ -321,7 +326,7 @@ export async function estimateWalletTransaction(
     await client.call({ ...tx, account, ...priced });
     return { ...priced, execution: gas * priced.maxFeePerGas, da: 0n, metis: undefined };
   }
-  // The sequencer decodes the full typed envelope, including its three signature fields.
+  // The node decodes the full typed envelope, including its three signature fields.
   const nonce = await client.getTransactionCount({ address: account, blockTag: "pending" });
   const raw = serializeTransaction(
     { ...tx, ...priced, type: "eip1559", chainId, nonce },
@@ -335,6 +340,9 @@ export async function estimateWalletTransaction(
     parentBlockId: quote.parentBlockId,
     height: BigInt(quote.height),
     executionTime: BigInt(quote.executionTime),
+    estimatedOpenTime: BigInt(quote.estimatedOpenTime),
+    productionSource: quote.productionSource,
+    coinbase: quote.coinbase,
     protocolVersion: BigInt(quote.protocolVersion),
   };
   if (
@@ -342,13 +350,19 @@ export async function estimateWalletTransaction(
     metis.parentBlockId === zeroHash ||
     metis.height <= 0n ||
     metis.height > maxUint64 ||
+    !isAddress(metis.coinbase) ||
+    metis.coinbase === zeroAddress ||
+    !["auction", "validator"].includes(metis.productionSource) ||
+    metis.estimatedOpenTime < 0n ||
+    metis.executionTime < metis.estimatedOpenTime ||
+    metis.executionTime > metis.estimatedOpenTime + 1n ||
     metis.executionTime <= 0n ||
     metis.executionTime > maxUint64 ||
     metis.protocolVersion !== 1n
   )
     throw Error("unsupported Metis fee estimate context");
-  const requiredGas = BigInt(quote.gas);
-  const limit = requiredGas > gas ? requiredGas : gas;
+  const limit = BigInt(quote.gas);
+  if (limit <= 0n || limit > maxUint64) throw Error("invalid Metis gas estimate");
   const execution = limit * priced.maxFeePerGas;
   if (execution !== BigInt(quote.executionFeeBudget))
     throw Error("inconsistent Metis execution fee budget");

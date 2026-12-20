@@ -16,6 +16,7 @@ import { prepareSequencerKeyRotation } from "./key-reveal.ts";
 import {
   getDepositStatus,
   getSequencerPolicy,
+  preflightKeyRequest,
   prepareMemberRequest,
   preparePolicyUpdate,
   prepareRewardFunding,
@@ -27,31 +28,93 @@ const hub = toHex(1100, { size: 20 });
 const treasury = toHex(1102, { size: 20 });
 const owner = toHex(3, { size: 20 });
 const nominee = toHex(4, { size: 20 });
-function wallet(lastRequest = 7n, exiting = false) {
+const head = { H: 10, E: 9, BlockID: toHex(42, { size: 32 }) };
+const key = toHex(99, { size: 32 });
+function wallet(
+  lastRequest = 7n,
+  exiting = false,
+  options: {
+    role?: "validator" | "sequencer";
+    changed?: boolean | "once";
+    authorized?: boolean;
+    pending?: bigint;
+    queued?: bigint;
+    fresh?: boolean;
+  } = {},
+) {
+  let moved = false;
+  let pinned = false;
+  const successor = { ...head, H: 11, E: 10, BlockID: toHex(43, { size: 32 }) };
   return createPublicClient({
     transport: custom({
       async request({ method, params }) {
-        if (method === "eth_blockNumber") return "0x9";
-        if (method === "metis_getNativeConfig")
+        const installed = moved ? successor : head;
+        if (method === "metis_getKeyRevealAdmission") {
+          pinned = true;
           return {
-            Head: { H: 10, E: 9 },
+            head: installed,
+            creationAuthorized: options.authorized ?? true,
+            pendingCreationSequence: "0x0",
+            pendingValidatorSequence: "0x0",
+            pendingCount: toHex(options.pending ?? 0n),
+          };
+        }
+        if (method === "metis_getKeyUsage") {
+          assert.deepEqual(params, [key, toHex(installed.H)]);
+          return {
+            head: installed,
+            keyId: key,
+            inUse: !!options.role,
+            role: options.role ?? null,
+            sequencerIndex: options.role === "sequencer" ? "0x0" : null,
+          };
+        }
+        if (method === "metis_getRequestQueue") {
+          assert.deepEqual(params, [toHex(installed.H)]);
+          return {
+            Head: installed,
+            Owner: owner,
+            Hub: hub,
+            Allocated: toHex(options.queued ?? 0n),
+            Exported: "0x0",
+          };
+        }
+        if (method === "metis_getCommonHead") {
+          if (options.changed === "once") moved = true;
+          return options.changed ? successor : head;
+        }
+        if (method === "eth_blockNumber") return "0x9";
+        if (method === "metis_getNativeConfig") {
+          assert.deepEqual(params, pinned ? [toHex(installed.H)] : []);
+          return {
+            Head: installed,
             minBondGwei: "0x64",
             maxBidGwei: "0xc8",
-            slashGwei: "0x1",
+            slashBPS: "0x1",
             maxBondGwei: "0x3e8",
             maxBondBoostBPS: "0x7d0",
             FixedRewardGwei: "0x1",
             jailSeconds: "0x3c",
             MaturityDelaySeconds: "0x5",
             maxSequencers: "0x40",
-            lastSequencerIndex: toHex(maxUint64),
-            registeredSequencerIndices: ["0x0", toHex(maxUint64)],
-            activeSequencerIndices: ["0x1"],
+            lastSequencerIndex: options.fresh ? null : toHex(maxUint64),
+            registeredSequencerIndices: options.fresh ? [] : ["0x0", toHex(maxUint64)],
+            activeSequencerIndices: options.fresh ? [] : ["0x1"],
+            productionSource: options.fresh ? "validator" : "auction",
+            winningSequencerIndex: options.fresh ? null : "0x1",
+            auctionId: options.fresh ? null : toHex(1, { size: 32 }),
+            auctionHeight: options.fresh ? null : toHex(installed.H),
+            executionTime: "0x22",
+            openTime: "0x21",
+            protocolVersion: "0x1",
           };
+        }
         if (method === "metis_getSequencer") {
           assert.equal(params[1], "0xa");
           assert.ok(params[0] === "0x0" || params[0] === toHex(maxUint64));
           return {
+            head,
+            pendingKeySequence: "0x0",
             owner,
             activeGwei: params[0] === "0x0" ? "0x63" : "0xc8",
             registered: true,
@@ -60,11 +123,13 @@ function wallet(lastRequest = 7n, exiting = false) {
             jailUntil: "0xff",
           };
         }
-        assert.equal(params[1], "0x9");
+        assert.equal(params[1], toHex(installed.E));
         if (method === "eth_getBalance") return toHex(3_000_000_000n);
         assert.equal(method, "eth_call");
         const data: Hex = params[0].data;
         switch (data.slice(0, 10)) {
+          case toFunctionSelector("keyRevealDAFee()"):
+            return toHex(11n, { size: 32 });
           case toFunctionSelector("owner()"):
             return encodeAbiParameters([{ type: "address" }], [owner]);
           case toFunctionSelector("sequencers(uint64)"):
@@ -142,12 +207,27 @@ test("only Treasury spends the nonrefundable pool contribution and removal has n
 });
 
 test("deposit displays distinguish queued, direct refund, Treasury and independent creation refunds", async () => {
-  const read = (kind: Hex, phase: string, status: Hex | null, depositStatus?: Hex) =>
+  const read = (
+    kind: Hex,
+    phase: string,
+    status: Hex | null,
+    depositStatus?: Hex,
+    paidLater = false,
+  ) =>
     getDepositStatus(
       createPublicClient({
         transport: custom({
           async request({ method, params }) {
             assert.equal(method, "metis_getRequest");
+            if (params.length === 1) {
+              assert.equal(kind, "0x8");
+              assert.deepEqual(params, ["0x11"]);
+              return {
+                Kind: kind,
+                depositStatus: paidLater ? "0x4" : depositStatus,
+                keyRevealFee: { status: paidLater ? "0x4" : "0x5" },
+              };
+            }
             assert.deepEqual(params, ["0x11", "0x8"]);
             return {
               Sequence: "0x11",
@@ -158,8 +238,14 @@ test("deposit displays distinguish queued, direct refund, Treasury and independe
               AmountGwei: "0x3",
               phase,
               Status: status,
+              rejectionReason:
+                phase === "queued"
+                  ? null
+                  : kind === "0x8" && status === "0x1"
+                    ? "KEY_IN_USE"
+                    : "NONE",
               depositStatus,
-              keyRevealFee: { status: "0x5" },
+              keyRevealFee: { status: paidLater ? "0x4" : "0x5" },
             };
           },
         }),
@@ -180,6 +266,21 @@ test("deposit displays distinguish queued, direct refund, Treasury and independe
   const pool = await read("0x1", "consumed", "0x2", "0x2");
   assert.equal(pool?.action, "fundRewardPool");
   assert.ok(!("sequencerIndex" in pool || "refund" in pool));
+  const rejected = await read("0x8", "consumed", "0x1", "0x3");
+  assert.equal(rejected?.action, "createSequencer");
+  assert.equal(rejected.rejectionReason, "KEY_IN_USE");
+  assert.equal(rejected.sequencerIndex, null);
+  assert.equal(rejected.canClaimBond, true);
+  assert.equal(rejected.canClaimTip, false);
+  const historical = await read("0x8", "consumed", "0x1", "0x3", true);
+  assert.equal(historical?.action, "createSequencer");
+  assert.equal(historical.depositStatus, 3n);
+  assert.equal(historical.rejectionReason, "KEY_IN_USE");
+  assert.equal(historical.canClaimBond, false);
+  assert.equal(historical.canClaimTip, true);
+  const paid = await read("0x8", "consumed", "0x1", "0x4");
+  assert.equal(paid?.action, "createSequencer");
+  assert.equal(paid.canClaimBond, false);
   const creation = await read("0x8", "consumed", "0x7", "0x3");
   assert.equal(creation?.action, "createSequencer");
   assert.equal(creation.canClaimBond, true);
@@ -195,6 +296,13 @@ test("creation and governance display use the end roster and retain uint64 indic
   assert.equal(policy.lastSequencerIndex, maxUint64);
   assert.equal(policy.indexSpaceExhausted, true);
   const update = { ...policy, family: 2n as const, minBondGwei: 200n };
+  const empty = wallet(7n, false, { fresh: true });
+  const fullSlash = await preparePolicyUpdate(empty, hub, owner, { ...update, slashBPS: 10_000n });
+  assert.equal(fullSlash.data, encodeSetParameters(2n, [200n, 200n, 10_000n, 1000n, 2000n]));
+  await assert.rejects(
+    preparePolicyUpdate(empty, hub, owner, { ...update, slashBPS: 10_001n }),
+    RangeError,
+  );
   const governance = await preparePolicyUpdate(wallet(), hub, owner, update);
   assert.equal(governance.data, encodeSetParameters(2n, [200n, 200n, 1n, 1000n, 2000n]));
   await assert.rejects(
@@ -234,7 +342,7 @@ test("five-slot governance uses integer scores with capped Bonds and debits the 
   const policy = {
     minBondGwei: 1000n,
     maxBidGwei: 200n,
-    slashGwei: 100n,
+    slashBPS: 100n,
     maxBondGwei: 10000n,
     maxBondBoostBPS: 2000n,
   };
@@ -250,4 +358,49 @@ test("five-slot governance uses integer scores with capped Bonds and debits the 
   assert.throws(() => encodeSetParameters(2n, [100n, 200n, 1n, 1000n, 2001n]), RangeError);
   assert.throws(() => encodeSetParameters(3n, [0n, 1n << 63n, 0n, 0n, 0n]), RangeError);
   assert.doesNotThrow(() => encodeSetParameters(3n, [maxUint64, (1n << 63n) - 1n, 0n, 0n, 0n]));
+});
+
+test("Key preflight uses one installed H/E, including the first creation and the reserved queue", async () => {
+  const create = { kind: "create", bondGwei: 100n } as const;
+  const rotate = { kind: "rotate", sequencerIndex: 0n } as const;
+  const check = (
+    client: ReturnType<typeof wallet>,
+    action: Parameters<typeof preflightKeyRequest>[4],
+  ) => preflightKeyRequest(client, hub, owner, key, action);
+  assert.equal(
+    (await check(wallet(7n, false, { fresh: true, queued: 119n }), create)).daFeeWei,
+    11n,
+  );
+  await assert.rejects(check(wallet(), create), /INDEX_EXHAUSTED/);
+  await assert.rejects(
+    check(wallet(7n, false, { fresh: true, authorized: false }), create),
+    /authorization/,
+  );
+  await assert.rejects(
+    check(wallet(7n, false, { fresh: true, queued: 120n }), create),
+    /queue full/,
+  );
+  await assert.rejects(
+    check(wallet(7n, false, { fresh: true }), { ...create, bondGwei: 99n }),
+    /Bond/,
+  );
+  const refreshed = await check(wallet(7n, false, { fresh: true, changed: "once" }), create);
+  assert.equal(refreshed.admission.head.H, 11);
+  assert.equal(refreshed.admission.head.E, 10);
+  await assert.rejects(
+    check(wallet(7n, false, { fresh: true, changed: true }), create),
+    /CommonHead changed/,
+  );
+  await assert.rejects(check(wallet(7n, false, { role: "sequencer" }), rotate), /KEY_IN_USE/);
+  await assert.rejects(check(wallet(7n, true), rotate), /Owner/);
+  await assert.rejects(check(wallet(8n), rotate), /Pending member/);
+  await assert.rejects(check(wallet(7n, false, { pending: 64n }), rotate), /PENDING_KEY_FULL/);
+  assert.equal(
+    (
+      await check(wallet(7n, false, { role: "validator", queued: 127n, pending: 64n }), {
+        kind: "appoint",
+      })
+    ).beneficiaryOnly,
+    true,
+  );
 });

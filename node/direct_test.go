@@ -42,7 +42,7 @@ func (d *interruptDirect) Bid(ctx context.Context, o protocol.Open, sig protocol
 		amounts = []uint64{10, 11, 12}
 	}
 	for _, amount := range amounts {
-		if err := d.n.auction().SignBid(ctx, d.clock, d.s, &r, 0, protocol.Input{BidGwei: amount}); err != nil {
+		if err := d.n.auction().SignBid(ctx, d.clock, d.s, &r, 0, protocol.Quote{BidGwei: amount}); err != nil {
 			return err
 		}
 		if d.mode == "bid-before" {
@@ -214,7 +214,7 @@ func TestResultAndRecoveryShareSigner(t *testing.T) {
 	defer func() { _ = n.Close(); _ = v.Close(); _ = s.Close() }()
 	clock := testClock(n.Head().Time)
 	entered, resume := make(chan struct{}), make(chan struct{})
-	offer := consensus.Offer{Index: 0, Signer: s, Input: protocol.Input{BidGwei: 2}, Deliver: func(ctx context.Context, sel protocol.SignedSelection, _ protocol.DeliveryRecovery) (consensus.Delivery, error) {
+	offer := consensus.Offer{Index: 0, Signer: s, Input: protocol.Quote{BidGwei: 2}, Deliver: func(ctx context.Context, sel protocol.SignedSelection, _ protocol.DeliveryRecovery) (consensus.Delivery, error) {
 		clock = testClock(sel.Selection.RevealDeadline)
 		close(entered)
 		<-resume
@@ -291,7 +291,7 @@ func TestArchivedCircuitJudgment(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if facts.Recovery.Notice == nil || facts.Recovery.WindowStart(r.Selection) != r.Body.DecisionWindowStart || facts.Selection != selected || facts.Auction != r.Selection.AuctionID {
+		if facts.Recovery.Notice == nil || facts.Recovery.WindowStart(r.Selection) != r.Decision.DecisionWindowStart || facts.Selection != selected || facts.Auction != r.Selection.AuctionID {
 			t.Fatal("window bound to wrong authorization")
 		}
 		notice := facts.Recovery.Notice.Notice
@@ -345,7 +345,7 @@ func TestLoadedAuctionReceipts(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if r.Header.Kind != uint8(protocol.Normal) || r.Body.DecisionWindowStart != r.Selection.SignedTime || protocol.VerifySignature(protocol.SignaturePolicyFor(r.Open.ProtocolVersion), protocol.OpenSigning, &r.Open, first, key) != nil {
+			if r.Header.Kind != uint8(protocol.Normal) || r.Decision.DecisionWindowStart != r.Selection.SignedTime || protocol.VerifySignature(protocol.SignaturePolicyFor(r.Open.ProtocolVersion), protocol.OpenSigning, &r.Open, first, key) != nil {
 				t.Fatal("expected NORMAL for the first eligible signed Open under load")
 			}
 			receipts, err := storage.BidReceipts(db, r.Open.Height, r.Open.Attempt)
@@ -421,7 +421,7 @@ func (d *handoffCircuit) Bid(ctx context.Context, o protocol.Open, sig protocol.
 		prior, higher = higher, prior
 	}
 	r := protocol.AuctionRecord{Open: o, OpenSignature: sig}
-	if err = d.n.auction().SignBid(ctx, d, d.s, &r, 0, protocol.Input{BidGwei: 10}); err != nil {
+	if err = d.n.auction().SignBid(ctx, d, d.s, &r, 0, protocol.Quote{BidGwei: 10}); err != nil {
 		return err
 	}
 	if err = prior("lower", func(complete func() uint64) (protocol.SignedBid, error) {
@@ -430,7 +430,7 @@ func (d *handoffCircuit) Bid(ctx context.Context, o protocol.Open, sig protocol.
 	}); err != nil {
 		return err
 	}
-	if err = d.n.auction().SignBid(ctx, d, d.s, &r, 0, protocol.Input{BidGwei: 12}); err != nil {
+	if err = d.n.auction().SignBid(ctx, d, d.s, &r, 0, protocol.Quote{BidGwei: 12}); err != nil {
 		return err
 	}
 	d.testClock = testClock(o.BidDeadline)
@@ -585,7 +585,7 @@ func TestBidIntakeClosureFailure(t *testing.T) {
 	if attempt, err := v.ActiveAttempt(o.Height, protocol.FirstAttempt); err != nil || attempt != 2 {
 		t.Fatal("unresolved attempt", attempt, err)
 	}
-	raw, err = n.Produce(t.Context(), &clock, v, seq, protocol.Input{BidGwei: 12})
+	raw, err = n.Produce(t.Context(), &clock, v, seq, protocol.Quote{BidGwei: 12})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -635,7 +635,7 @@ func TestDirectAbsenceRecovery(t *testing.T) {
 			if mode == "recovery" {
 				round = 1
 				outage := errors.New("service interrupted")
-				offer := consensus.Offer{Index: 0, Signer: s, Input: protocol.Input{BidGwei: 1}, Deliver: func(_ context.Context, sel protocol.SignedSelection, _ protocol.DeliveryRecovery) (consensus.Delivery, error) {
+				offer := consensus.Offer{Index: 0, Signer: s, Input: protocol.Quote{BidGwei: 1}, Deliver: func(_ context.Context, sel protocol.SignedSelection, _ protocol.DeliveryRecovery) (consensus.Delivery, error) {
 					clock.testClock = testClock(sel.Selection.RevealDeadline + 1)
 					return consensus.Delivery{}, outage
 				}}
@@ -819,7 +819,7 @@ func interruptResultReservation(t *testing.T, n *Node, clock *testClock, v *role
 func interruptFirstDelivery(t *testing.T, n *Node, clock *testClock, v, s *rolesigner.Signer) consensus.Offer {
 	t.Helper()
 	outage := errors.New("service interrupted")
-	offer := consensus.Offer{Index: 0, Signer: s, Input: protocol.Input{BidGwei: 1}, Deliver: func(ctx context.Context, sel protocol.SignedSelection, recovery protocol.DeliveryRecovery) (consensus.Delivery, error) {
+	offer := consensus.Offer{Index: 0, Signer: s, Input: protocol.Quote{BidGwei: 1}, Deliver: func(ctx context.Context, sel protocol.SignedSelection, recovery protocol.DeliveryRecovery) (consensus.Delivery, error) {
 		if recovery.Notice == nil {
 			*clock = testClock(sel.Selection.RevealDeadline + 1)
 			return consensus.Delivery{}, outage
@@ -849,7 +849,7 @@ func TestInstalledNoRevealMissingNoticeSignature(t *testing.T) {
 					t.Fatal(err)
 				}
 				r, err := protocol.DecodeRecord(raw)
-				if err != nil || r.Header.Kind != uint8(protocol.NoReveal) || r.Body.DecisionWindowStart <= r.Selection.RevealDeadline {
+				if err != nil || r.Header.Kind != uint8(protocol.NoReveal) || r.Decision.DecisionWindowStart <= r.Selection.RevealDeadline {
 					t.Fatal("wrong recovery Result", err)
 				}
 				if err := v.CheckInstalledDecision(r); err != nil {

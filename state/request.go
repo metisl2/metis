@@ -17,7 +17,7 @@ const (
 	MaxDurationSeconds                = math.MaxInt64
 	MinKeyRevealTimeout               = 2
 	MaxKeyRevealTimeout               = math.MaxInt64
-	MaxPendingKeyRequests             = 16
+	MaxPendingKeyRequests             = 64
 	MaxKeyRevealFeeResolutions        = MaxPendingKeyRequests + protocol.MaxRequestPrefix
 )
 
@@ -72,13 +72,22 @@ type RequestContext struct {
 
 // EndNormal follows the EVM withdrawal and export phases. The bid and maturity
 // use the still-frozen parent parameters before any queued update is accepted.
-func (s *BidState) EndNormal(c RequestContext, index, amount uint64, requests []protocol.HubRequest) (EndBlockResolution, error) {
-	if err := c.Parent.ValidateBid(index, amount); err != nil {
-		return EndBlockResolution{}, err
-	}
-	rewards, err := s.award(index, amount)
-	if err != nil {
-		return EndBlockResolution{}, err
+func (s *BidState) EndNormal(c RequestContext, bid *protocol.Bid, requests []protocol.HubRequest) (EndBlockResolution, error) {
+	rewards := Rewards{Coinbase: common.Address(c.Parent.Validator), ValidatorBeneficiary: common.Address(c.Parent.Validator)}
+	if bid == nil {
+		s.Custody.PendingPenaltyGwei = 0
+		if err := putValue(&s.Tree, CustodyNamespace, nil, &s.Custody); err != nil {
+			return EndBlockResolution{}, err
+		}
+	} else {
+		if err := c.Parent.ValidateBid(bid.SequencerIndex, bid.Amount); err != nil {
+			return EndBlockResolution{}, err
+		}
+		var err error
+		rewards, err = s.award(bid.SequencerIndex, bid.Amount)
+		if err != nil {
+			return EndBlockResolution{}, err
+		}
 	}
 	if err := s.matureParent(c.Time, c.ExecutionHeight); err != nil {
 		return EndBlockResolution{}, err
@@ -125,7 +134,7 @@ func (s *BidState) consumeRequests(c RequestContext, requests []protocol.HubRequ
 	}
 	// Test every increase against the final working membership and the same parent threshold.
 	for _, r := range proposals {
-		if r.Values[0] > c.Parent.MinBond && !s.hasRecoverable(r.Values[0], nil) {
+		if r.Values[0] > c.Parent.MinBond && len(s.Registered) > 0 && !s.hasRecoverable(r.Values[0], nil) {
 			continue
 		}
 		if !s.parameters(2, r.Values) {
@@ -356,6 +365,9 @@ func (s *BidState) consumeRequest(c RequestContext, r protocol.HubRequest, trans
 func (r *RequestRecord) recordOutcome(c RequestContext, accepted bool) {
 	if !accepted {
 		r.Status = Rejected
+		if (protocol.HubRequest{Kind: r.Kind}).KeyRequest() && r.RejectionReason == NoRejection {
+			r.RejectionReason = RoleNotEligible
+		}
 		return
 	}
 	switch r.Kind {
@@ -375,6 +387,10 @@ func (s *BidState) applyRequest(c RequestContext, r protocol.HubRequest, rec *Re
 		}
 		return s.parameters(r.Entity, r.Values), nil
 	case protocol.AppointValidator:
+		if r.Recipient != (common.Address{}) && key.KeyID != s.ValidatorKey.KeyID && s.keyInUse(key.KeyID) {
+			rec.RejectionReason = KeyInUse
+			return false, s.Tree.Err()
+		}
 		return s.appointValidator(r.Recipient, key)
 	case protocol.FundRewards:
 		if r.Entity != 0 || r.Applicant != protocol.TreasuryAddress() || r.Recipient != (common.Address{}) || r.GweiAmount == 0 || r.GweiAmount > math.MaxUint64-s.Custody.RewardPoolGwei {
@@ -385,12 +401,16 @@ func (s *BidState) applyRequest(c RequestContext, r protocol.HubRequest, rec *Re
 	case protocol.CreateSequencer:
 		return s.activateSequencer(c.Height, r, rec, key)
 	}
+	return s.applyMemberRequest(c, r, rec, transferred, key)
+}
+
+func (s *BidState) applyMemberRequest(c RequestContext, r protocol.HubRequest, rec *RequestRecord, transferred bool, key protocol.KeyRecord) (bool, error) {
 	if r.Kind == protocol.TopUp || r.Kind == protocol.TopUpBid {
 		if r.Applicant == (common.Address{}) || r.Recipient != r.Applicant || r.GweiAmount == 0 {
 			return false, errors.New("invalid member deposit")
 		}
 	}
-	if r.Entity > c.Parent.LastSequencerIndex {
+	if !c.Parent.HasMemberIndex(r.Entity) {
 		return false, nil
 	}
 	m, exists, err := s.loadMember(r.Entity)
@@ -422,7 +442,14 @@ func (s *BidState) applyRequest(c RequestContext, r protocol.HubRequest, rec *Re
 	case protocol.WithdrawPrincipal, protocol.WithdrawBidBalance:
 		return s.reserveRequest(r, rec, c.Time, c.ExecutionHeight, c.Parent.Delay, owner)
 	default:
-		if !c.Parent.IsRegistered(r.Entity) || !s.IsRegistered(r.Entity) || !applyRole(c, r, &m, parent, owner, s, key) {
+		if !c.Parent.IsRegistered(r.Entity) || !s.IsRegistered(r.Entity) {
+			return false, nil
+		}
+		if r.Kind == protocol.SetSequencerKey && owner && !m.Exiting && s.keyInUse(key.KeyID) {
+			rec.RejectionReason = KeyInUse
+			return false, s.Tree.Err()
+		}
+		if !applyRole(c, r, &m, parent, owner, s, key) {
 			return false, s.Tree.Err()
 		}
 	}
@@ -431,10 +458,16 @@ func (s *BidState) applyRequest(c RequestContext, r protocol.HubRequest, rec *Re
 }
 
 func (s *BidState) activateSequencer(height uint64, r protocol.HubRequest, rec *RequestRecord, key protocol.KeyRecord) (bool, error) {
-	if !s.canCreateSequencer(r) {
+	if rec.RejectionReason = s.creationRejection(r); rec.RejectionReason != NoRejection {
 		return false, s.Tree.Err()
 	}
-	i := s.LastSequencerIndex + 1
+	if r.GweiAmount > math.MaxUint64-s.Custody.BondGwei {
+		return false, nil
+	}
+	var i uint64
+	if s.HasSequencerIndex {
+		i = s.LastSequencerIndex + 1
+	}
 	for _, ns := range []uint16{IdentityNamespace, SequencerBondNamespace, DisciplineNamespace, NominationNamespace} {
 		if s.Tree.leafAt(hash(keyDomain, s.Tree.network[:], le16(ns), indexKey(i))) != nil {
 			return false, errors.New("allocated member path")
@@ -445,7 +478,7 @@ func (s *BidState) activateSequencer(height uint64, r protocol.HubRequest, rec *
 	s.Custody.BondGwei += r.GweiAmount
 	s.Members[i] = m
 	s.Registered = append(s.Registered, i)
-	s.LastSequencerIndex = i
+	s.LastSequencerIndex, s.HasSequencerIndex = i, true
 	return true, s.putMember(i, m)
 }
 
@@ -463,9 +496,6 @@ func (s *BidState) appointValidator(beneficiary common.Address, key protocol.Key
 		return false, nil
 	}
 	if s.ValidatorKey.KeyID != key.KeyID {
-		if s.keyInUse(key.KeyID) {
-			return false, nil
-		}
 		if _, err := s.commitKey(key); err != nil {
 			return false, err
 		}
@@ -497,7 +527,7 @@ func applyRole(c RequestContext, r protocol.HubRequest, m *Member, parent Member
 		}
 		m.SlashRestricted = false
 	case protocol.SetSequencerKey:
-		if !owner || m.Exiting || m.Key.KeyID == key.KeyID || s.keyInUse(key.KeyID) {
+		if !owner || m.Exiting {
 			return false
 		}
 		s.Tree.removeTyped(SequencerByKeyNamespace, m.Key.KeyID[:])
@@ -557,7 +587,7 @@ func (s *BidState) parameters(family uint64, v [5]uint64) bool {
 		if !ValidAuction(v[0], v[1], v[2], v[3], v[4]) {
 			return false
 		}
-		s.MinBond, s.MaxBid, s.SlashGwei, s.MaxBondGwei, s.MaxBondBoostBPS = v[0], v[1], v[2], v[3], v[4]
+		s.MinBond, s.MaxBid, s.SlashBPS, s.MaxBondGwei, s.MaxBondBoostBPS = v[0], v[1], v[2], v[3], v[4]
 	case 3:
 		if v[1] > MaxDurationSeconds || v[2] > MaxDurationSeconds || v[3] != 0 || v[4] != 0 {
 			return false
@@ -681,4 +711,20 @@ func (s *BidState) reconcileMembers(parent *BidState, out *EndBlockResolution, t
 		return errors.New("too many identity updates")
 	}
 	return nil
+}
+
+// SequencerByKey resolves a current binding. A retained key record alone is not a binding.
+func (s *BidState) SequencerByKey(id protocol.Hash) (uint64, bool, error) {
+	index, found := readLedgerValue[uint64](&s.Tree, SequencerByKeyNamespace, id[:])
+	if !found || s.Tree.Err() != nil {
+		return 0, false, s.Tree.Err()
+	}
+	m, ok, err := s.MemberAt(index)
+	if err != nil {
+		return 0, false, err
+	}
+	if !ok || m.Key.KeyID != id {
+		return 0, false, errors.New("inconsistent sequencer key binding")
+	}
+	return index, true, nil
 }

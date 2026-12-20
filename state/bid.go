@@ -3,6 +3,7 @@ package state
 import (
 	"errors"
 	"math"
+	"math/bits"
 	"slices"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -41,12 +42,13 @@ type NativeConfig struct {
 	Delay, KeyRevealTimeout                          uint64
 	DA                                               protocol.DAParameters
 	ConsumedSequence                                 uint64
-	FixedReward, SlashGwei, JailSeconds              uint64
+	FixedReward, SlashBPS, JailSeconds               uint64
 	Custody                                          Custody
 	MinBond, MaxBid                                  uint64
 	Validator                                        Address
 	Execution                                        protocol.ExecutionParameters
 	MaxBondGwei, MaxBondBoostBPS, LastSequencerIndex uint64
+	HasSequencerIndex                                bool
 	Registered                                       []uint64
 }
 type BidState struct {
@@ -136,12 +138,19 @@ func (next *BidState) writeBalances(index uint64, member Member) error {
 	return putValue(&next.Tree, CustodyNamespace, nil, &next.Custody)
 }
 
-func (parent BidState) ApplyDiscipline(index, now uint64, kind protocol.CommitResult) (BidState, error) {
-	if err := parent.ValidateBid(index, 0); err != nil {
+func (parent BidState) ApplyDiscipline(index, amount, now uint64, kind protocol.CommitResult) (BidState, error) {
+	if err := parent.ValidateBid(index, amount); err != nil {
 		return BidState{}, err
 	}
 	next := parent.beginHeight()
 	m := next.Members[index]
+	custody := &next.Custody
+	if amount > custody.BidBalanceGwei || amount > math.MaxUint64-custody.PendingPenaltyGwei {
+		return BidState{}, errors.New("invalid penalty bid balance")
+	}
+	custody.BidBalanceGwei -= amount
+	m.BidBalanceGwei -= amount
+	custody.PendingPenaltyGwei += amount
 	switch kind {
 	case protocol.NoReveal:
 		if now > math.MaxUint64-parent.JailSeconds {
@@ -151,21 +160,28 @@ func (parent BidState) ApplyDiscipline(index, now uint64, kind protocol.CommitRe
 			m.JailUntil = now + parent.JailSeconds
 		}
 	case protocol.InvalidPayload:
-		if m.ActiveGwei < parent.SlashGwei || next.Custody.BondGwei < parent.SlashGwei || next.Custody.PendingPenaltyGwei > math.MaxUint64-parent.SlashGwei {
-			return BidState{}, errors.New("insufficient slash liability")
+		if parent.SlashBPS > basisPoints {
+			return BidState{}, errors.New("invalid slash rate")
 		}
-		m.ActiveGwei -= parent.SlashGwei
-		next.Custody.BondGwei -= parent.SlashGwei
-		next.Custody.PendingPenaltyGwei += parent.SlashGwei
+		high, low := bits.Mul64(m.ActiveGwei, parent.SlashBPS)
+		slash, remainder := bits.Div64(high, low, basisPoints)
+		if remainder != 0 {
+			slash++
+		}
+		if slash > custody.BondGwei || slash > math.MaxUint64-custody.PendingPenaltyGwei {
+			return BidState{}, errors.New("invalid penalty bond balance")
+		}
+		m.ActiveGwei -= slash
+		custody.BondGwei -= slash
+		custody.PendingPenaltyGwei += slash
 		m.SlashRestricted = true
-
-		if err := next.writeBalances(index, m); err != nil {
-			return BidState{}, err
-		}
 	default:
 		return BidState{}, errors.New("invalid discipline outcome")
 	}
 	next.Members[index] = m
+	if err := next.writeBalances(index, m); err != nil {
+		return BidState{}, err
+	}
 	err := storeItem(&next.Tree, DisciplineNamespace, index, &m.Discipline)
 	return next, err
 }
@@ -174,22 +190,37 @@ func (s *BidState) RestoreCommitments() error {
 	if err := s.Execution.Validate(s.Execution.TargetGasLimit); err != nil {
 		return err
 	}
-	if !ValidAuction(s.MinBond, s.MaxBid, s.SlashGwei, s.MaxBondGwei, s.MaxBondBoostBPS) || s.JailSeconds > MaxDurationSeconds || s.Delay > MaxDurationSeconds {
+	if !ValidAuction(s.MinBond, s.MaxBid, s.SlashBPS, s.MaxBondGwei, s.MaxBondBoostBPS) || s.JailSeconds > MaxDurationSeconds || s.Delay > MaxDurationSeconds {
 		return errors.New("invalid native parameters")
 	}
 	if err := s.validateRegistered(); err != nil {
 		return err
 	}
 	for i, m := range s.Members {
-		if i > s.LastSequencerIndex || m.Owner == (Address{}) || m.Beneficiary == (Address{}) || m.Exited != m.settled() || m.Exiting == s.IsRegistered(i) {
+		if !s.HasMemberIndex(i) || m.Owner == (Address{}) || m.Beneficiary == (Address{}) || m.Exited != m.settled() || m.Exiting == s.IsRegistered(i) {
 			return errors.New("inconsistent member")
 		}
 		if err := s.putMember(i, m); err != nil {
 			return err
 		}
 	}
+	if err := putValue(&s.Tree, CustodyNamespace, nil, &s.Custody); err != nil {
+		return err
+	}
 	if err := s.commitConfig(); err != nil {
 		return err
 	}
 	return s.CommitLedger()
+}
+
+// Eligible requires a complete authenticated registration before an empty
+// result can authorize production. Missing members cannot stand for exclusions.
+func (s *BidState) Eligible(openTime uint64) ([]uint64, error) {
+	if err := s.Tree.Err(); err != nil {
+		return nil, err
+	}
+	if err := s.validateRegistered(); err != nil {
+		return nil, err
+	}
+	return s.ActiveSequencerIndices(openTime), nil
 }

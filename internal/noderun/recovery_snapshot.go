@@ -184,7 +184,7 @@ func (s *service) restoreArchiveHeight(ctx context.Context, archive peer.ID, n *
 		if err := json.Unmarshal(bundle.Source, &source); err != nil {
 			return err
 		}
-		if err := n.StageReplayHistory(&source, &r.Open); err != nil {
+		if err := n.StageReplayHistory(&source, r); err != nil {
 			return err
 		}
 	}

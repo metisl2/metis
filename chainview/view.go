@@ -52,13 +52,24 @@ func (v *View) PublicKey(key protocol.KeyRecord) ([]byte, error) {
 }
 
 func (v *View) ExecutionChain() execution.Chain { return v.Chain }
-func (v *View) EstimateOpen(parent *types.Header, root common.Hash, now uint64) (protocol.Open, error) {
-	return consensus.Open(v.head, v.native.ValidatorKey, v.image, parent, root, max(now, v.head.Time), protocol.FirstAttempt, v.native.Execution.MaxCandidateBytes)
+func (v *View) EstimateBuild(parent *types.Header, root common.Hash, now uint64) (protocol.BuildContext, error) {
+	return consensus.NewBuildContext(v.head, v.native.ValidatorKey, v.image, parent, root, max(now, v.head.Time), v.native.Execution.MaxCandidateBytes)
 }
 
-func (v *View) SequencerBeneficiary(index, openTime uint64) (common.Address, error) {
+func (v *View) EstimateProducer(local *uint64, openTime uint64) (string, common.Address, error) {
+	active, err := v.native.Eligible(openTime)
+	if err != nil {
+		return "", common.Address{}, err
+	}
+	if len(active) == 0 {
+		return "validator", common.Address(v.native.Validator), nil
+	}
+	index := active[0]
+	if local != nil {
+		index = *local
+	}
 	a, err := v.native.SequencerBeneficiary(index, openTime)
-	return common.Address(a), err
+	return "auction", common.Address(a), err
 }
 
 func (v *View) EstimateContext() execution.NormalContext {

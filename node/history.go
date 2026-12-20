@@ -38,7 +38,11 @@ func (n *Node) CheckSigningHistory(s *rolesigner.Signer) error {
 	if n.base != nil {
 		return errors.New("snapshot Full node cannot resume signing")
 	}
-	return s.CheckHistory(n.head, n.Records().BlockIDAt, n.signingReplay, n.verifySigningRetirement)
+	err := s.CheckHistory(n.head, n.Records().BlockIDAt, n.signingReplay, n.verifySigningRetirement)
+	if conflict, ok := errors.AsType[*rolesigner.HistoryConflict](err); ok {
+		return errors.Join(err, n.haltOnConflict(conflict.Evidence))
+	}
+	return err
 }
 
 func (n *Node) signingReplay(h uint64) (protocol.ReplayRecord, error) {
@@ -154,8 +158,8 @@ func (n *Node) checkReplayConflict(prior *protocol.ReplayRecord, incoming []byte
 }
 
 func validatorOpening(r *protocol.Record) *protocol.SigningKey {
-	if len(r.SignerKeys) == protocol.ArchiveSignerKeyCount {
-		return &r.SignerKeys[1]
+	if len(r.SignerKeys) == r.SignatureCount() {
+		return &r.SignerKeys[len(r.SignerKeys)-1]
 	}
 	return nil
 }
@@ -197,7 +201,7 @@ func (n *History) verifyRecordRepresentation(prior *protocol.ReplayRecord, r *pr
 		return err
 	}
 	network := protocol.NetworkInstanceID(n.image.NetworkInstanceID())
-	if len(r.SignerKeys) != protocol.ArchiveSignerKeyCount {
+	if len(r.SignerKeys) != r.SignatureCount() {
 		return errors.New("incomplete signer public key openings")
 	}
 	sigs := r.RawSignatures()
@@ -208,12 +212,12 @@ func (n *History) verifyRecordRepresentation(prior *protocol.ReplayRecord, r *pr
 	if err != nil {
 		return err
 	}
-	if version != r.Open.ProtocolVersion || prior.Header.ExecutionTime != r.Open.ExecutionTime {
+	if version != r.BuildContext().ProtocolVersion || prior.Header.ExecutionTime != r.BuildContext().ExecutionTime {
 		return errors.New("historical protocol version or execution time differs")
 	}
 	policy := n.image.Schedule.Rules(version).Signing
 	for i, statement := range statements {
-		key := r.SignerKeys[1]
+		key := r.SignerKeys[len(r.SignerKeys)-1]
 		if statement.Purpose == protocol.BidSigning {
 			key = r.SignerKeys[0]
 		}
@@ -260,10 +264,10 @@ func (n *Node) headerConflict(prior protocol.ResultHeader, incoming protocol.Sig
 		if installed.Header != prior {
 			return false, errors.New("historical header differs from authenticated replay")
 		}
-		if opening != nil && opening.ID(network) == installed.Open.ValidatorKeyID {
+		if opening != nil && opening.ID(network) == installed.BuildContext().ValidatorKeyID {
 			return consensus.HeaderConflict(prior, incoming, *opening, n.image.Schedule)
 		}
-		key, err := protocol.ResolveHistoricalKey(network, installed.Open.ValidatorKeyID, n.PublicKey)
+		key, err := protocol.ResolveHistoricalKey(network, installed.BuildContext().ValidatorKeyID, n.PublicKey)
 		if err != nil {
 			return false, err
 		}

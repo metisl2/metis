@@ -53,14 +53,14 @@ func decodeProvenReplay(stream []byte, schedule protocol.Schedule) ([]protocol.R
 		if err := decodeReplayInputs(&record, raw); err != nil {
 			return err
 		}
-		if len(records) > 0 && (record.Open.NetworkInstanceID != records[0].Open.NetworkInstanceID || record.Open.ProtocolVersion != records[0].Open.ProtocolVersion) {
+		if len(records) > 0 && (record.BuildContext().NetworkInstanceID != records[0].BuildContext().NetworkInstanceID || record.BuildContext().ProtocolVersion != records[0].BuildContext().ProtocolVersion) {
 			return errors.New("mixed dictionary source protocol version")
 		}
-		version, err := schedule.RequireVersion(record.Open.ExecutionTime)
+		version, err := schedule.RequireVersion(record.BuildContext().ExecutionTime)
 		if err != nil {
 			return err
 		}
-		if version != record.Open.ProtocolVersion {
+		if version != record.BuildContext().ProtocolVersion {
 			return errors.New("record differs from scheduled batch protocol version")
 		}
 		if err := keys.checkRecord(&record, seen, schedule.Rules(version).Enrollment); err != nil {

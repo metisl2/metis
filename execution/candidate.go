@@ -122,6 +122,9 @@ type NormalContext struct {
 type Candidate struct {
 	daEnvelopeUnits        uint32
 	Rewards                native.Rewards
+	KeyRevealTipsWei       big.Int
+	HubQueued              uint64
+	KeyFees                []native.KeyRevealFeeResolution
 	ExecutionGas, StateGas uint64
 	traceSystemCall        func(SystemCall)
 	KeyRevealWitnesses     []protocol.KeyRevealSidecar
@@ -309,13 +312,15 @@ func (candidate *Candidate) endBlock(evm *vm.EVM, frozen NormalContext, post uin
 	if err != nil {
 		return err
 	}
-	exported, _, err := ReadHubCursors(candidate.State, frozen.Hub)
+	exported, allocated, err := ReadHubCursors(candidate.State, frozen.Hub)
 	if err != nil {
 		return err
 	}
 	if exported != outcomes.ConsumedSequence {
 		return errors.New("inconsistent Hub export and native consumption")
 	}
+	candidate.HubQueued = allocated - exported
+	candidate.KeyFees = outcomes.KeyRevealFees
 	if err := candidate.payRewards(evm, outcomes.Rewards, post, expectedDelta); err != nil {
 		return err
 	}

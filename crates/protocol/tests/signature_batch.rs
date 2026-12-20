@@ -152,9 +152,10 @@ fn signature_batch_and_aggregation() {
         for record in &records[start..end] {
             let inputs = record.replay_inputs();
             let reveals = record.key_reveal_witnesses.to_vec();
-            let bidder = &bidders[usize::try_from(record.winner.bid.sequencer_index).unwrap()];
+            let bidder = &bidders
+                [usize::try_from(record.body.auction().unwrap().bid.sequencer_index).unwrap()];
             let keys = vec![bidder, &validator];
-            let signatures: Vec<&[u8]> = vec![&record.winner.signature, &record.signature];
+            let signatures: Vec<&[u8]> = vec![&record.signatures[0], &record.signatures[1]];
 
             let err = verifier
                 .push(&inputs, &keys[..keys.len() - 1], &signatures, &reveals)
@@ -246,7 +247,7 @@ fn check_reveal_witness(name: &str, height: usize, count: usize, negative: bool)
         serde_json::from_str(include_str!("../../../spec/genesis/manifest.json")).unwrap();
     let genesis = history.get("Manifest").unwrap_or(&genesis);
     let validator = key(&genesis["Validator"]);
-    let index = usize::try_from(record.winner.bid.sequencer_index).unwrap();
+    let index = usize::try_from(record.body.auction().unwrap().bid.sequencer_index).unwrap();
     let winner = key(&genesis["Sequencers"][index]);
     let keys = [&winner, &validator];
     let inputs = record.replay_inputs();
@@ -264,8 +265,8 @@ fn check_reveal_witness(name: &str, height: usize, count: usize, negative: bool)
     }
 
     let height = record.header.height;
-    let network = B256::from(record.open.network_instance_id);
-    let source = record.open.protocol_version;
+    let network = B256::from(record.body.context.network_instance_id);
+    let source = record.body.context.protocol_version;
     let parent = B256::from(record.header.parent_id);
     let last = B256::from(
         derive_block_id(HeaderRoot(Hash(record.header.tree_hash_root().0)))
@@ -304,7 +305,7 @@ fn check_reveal_witness(name: &str, height: usize, count: usize, negative: bool)
             .push(
                 &wrong_inputs,
                 &keys,
-                &[&wrong_fault.winner.signature, &wrong_fault.signature],
+                &[&wrong_fault.signatures[0], &wrong_fault.signatures[1]],
                 wrong_reveals,
             )
             .unwrap_err();
@@ -313,7 +314,7 @@ fn check_reveal_witness(name: &str, height: usize, count: usize, negative: bool)
             "key reveal authentication outcome mismatch"
         );
     }
-    let sigs: [&[u8]; 2] = [&record.winner.signature, &record.signature];
+    let sigs: [&[u8]; 2] = [&record.signatures[0], &record.signatures[1]];
     for incomplete in [&[][..], &reveals[..count - 1]] {
         let err = verifier
             .push(&inputs, &keys, &sigs, incomplete)

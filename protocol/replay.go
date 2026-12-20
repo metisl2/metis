@@ -11,11 +11,12 @@ var ErrKeyRevealFaultLocator = errors.New("predicate 3 requires exactly one vali
 
 // ReplayRecord contains the source inputs shared by Raw and Proven Replay.
 type ReplayRecord struct {
+	Validator     *ValidatorBuild
 	Open          Open
 	Winner        ReplayBid
 	Selection     Selection
 	OriginalInput []byte `ssz-max:"8388608"`
-	Body          ResultBody
+	Decision      AuctionDecision
 	Header        ResultHeader
 }
 
@@ -30,13 +31,13 @@ func (r *ReplayRecord) EqualInputs(other *ReplayRecord) bool {
 	if len(r.OriginalInput) > MaxCandidateBytes || len(other.OriginalInput) > MaxCandidateBytes {
 		return false
 	}
-	if r.Open != other.Open || r.Winner != other.Winner || r.Selection != other.Selection ||
-		r.Header != other.Header || !r.Body.Equal(other.Body) {
+	if (r.Validator == nil) != (other.Validator == nil) || r.Validator != nil && *r.Validator != *other.Validator || r.Open != other.Open || r.Winner != other.Winner || r.Selection != other.Selection ||
+		r.Header != other.Header || !r.Decision.Equal(other.Decision) {
 		return false
 	}
 	// Identical bodies need only one canonicality check. SSZ encodes None as nil.
-	fault, err := r.Body.KeyRevealFault()
-	if err != nil || (fault == nil && r.Body.Evidence.Data != nil) {
+	fault, err := r.Decision.KeyRevealFault()
+	if err != nil || (fault == nil && r.Decision.Evidence.Data != nil) {
 		return false
 	}
 	return bytes.Equal(r.OriginalInput, other.OriginalInput)
@@ -48,13 +49,16 @@ type ReplayBid struct {
 }
 
 func (r *Record) ReplayInputs() (ReplayRecord, error) {
-	if _, err := r.Body.KeyRevealFault(); err != nil {
+	if r.Validator != nil && (r.Open != (Open{}) || r.Winner.Bid != (Bid{}) || r.Winner.Descriptor != (ObjectDescriptor{}) || len(r.Winner.Signature) != 0 || r.Selection != (Selection{}) || !r.Decision.Equal(AuctionDecision{})) {
+		return ReplayRecord{}, errProduction
+	}
+	if _, err := r.Decision.KeyRevealFault(); err != nil {
 		return ReplayRecord{}, err
 	}
 	return ReplayRecord{
-		Open:      r.Open,
+		Validator: r.Validator, Open: r.Open,
 		Winner:    ReplayBid{Bid: r.Winner.Bid, Descriptor: r.Winner.Descriptor},
-		Selection: r.Selection, OriginalInput: r.OriginalInput, Body: r.Body, Header: r.Header,
+		Selection: r.Selection, OriginalInput: r.OriginalInput, Decision: r.Decision, Header: r.Header,
 	}, nil
 }
 

@@ -127,7 +127,7 @@ func (n *Auction) BuildPoolBid(ctx context.Context, clock Clock, s *rolesigner.S
 		highest, found = max(highest, quote), true
 	}
 	if found {
-		if err := n.SignBid(ctx, clock, s, &r, index, protocol.Input{BidGwei: highest}); err != nil {
+		if err := n.SignBid(ctx, clock, s, &r, index, protocol.Quote{BidGwei: highest}); err != nil {
 			return zero, err
 		}
 		return r.Winner, nil
@@ -156,8 +156,10 @@ func (n *Auction) buildFreshPoolBid(ctx context.Context, clock Clock, s *rolesig
 	}
 	lenSelected := len(txs)
 	for retries := 0; clock.Now() <= o.BidDeadline; retries++ {
-		input := protocol.Input{Transactions: txs, KeyReveals: reveals}
-		transition, err := n.preExecuteNormal(ctx, &o, index, &input, request, &prices)
+		input := protocol.Quote{Transactions: txs, KeyReveals: reveals}
+		bid := protocol.Bid{SequencerIndex: index}
+		transition, err := n.preExecuteNormal(ctx, o.Context(), &bid, &input.CandidateInput, request, &prices)
+		input.BidGwei = bid.Amount
 		if err == nil {
 			if clock.Now() > o.BidDeadline {
 				return zero, errors.New("bid build deadline passed")
@@ -168,28 +170,7 @@ func (n *Auction) buildFreshPoolBid(ctx context.Context, clock Clock, s *rolesig
 			logCandidate(ctx, o.Height, transition.Execution, lenSelected, retries)
 			return r.Winner, nil
 		}
-		if size, ok := errors.AsType[*execution.BlockSizeError](err); ok && len(txs) > 0 {
-			remaining := size.Excess
-			for len(txs) > 0 {
-				last := len(txs) - 1
-				removed := uint64(len(txs[last]))
-				txs = txs[:last]
-				if removed >= remaining {
-					break
-				}
-				remaining -= removed
-			}
-			continue
-		}
-		var invalid *execution.TransactionError
-		if !errors.As(err, &invalid) {
-			return zero, err
-		}
-		// Skip this invalid nonce and its successors while preserving other senders.
-		if invalid.Index < 0 || invalid.Index >= len(txs) {
-			return zero, err
-		}
-		txs, err = skipAccountSuffix(types.LatestSigner(n.Chain.Config()), txs, invalid.Index)
+		txs, err = n.trimDraft(txs, err)
 		if err != nil {
 			return zero, err
 		}
@@ -213,7 +194,7 @@ func logCandidate(ctx context.Context, height uint64, c *execution.Candidate, se
 }
 
 func fitKeyReveals(witnesses []protocol.KeyRevealSidecar, maxBytes uint64) ([]protocol.KeyRevealCommitment, []protocol.KeyRevealSidecar, uint64, error) {
-	fixedBytes, err := protocol.SizeSSZ(&protocol.Input{})
+	fixedBytes, err := protocol.SizeSSZ(&protocol.CandidateInput{})
 	if err != nil {
 		return nil, nil, 0, err
 	}
@@ -479,4 +460,33 @@ func (n *Auction) Transactions(pool TransactionSource, o protocol.Open, index ui
 		return nil, err
 	}
 	return pool.Select(o.Parent, h, o.MaxCandidateBytes)
+}
+
+func (n Round) trimDraft(txs [][]byte, err error) ([][]byte, error) {
+	if size, ok := errors.AsType[*execution.BlockSizeError](err); ok && len(txs) > 0 {
+		remaining := size.Excess
+		for len(txs) > 0 {
+			last := len(txs) - 1
+			removed := uint64(len(txs[last]))
+			txs = txs[:last]
+			if removed >= remaining {
+				break
+			}
+			remaining -= removed
+		}
+		return txs, nil
+	}
+	var invalid *execution.TransactionError
+	if !errors.As(err, &invalid) {
+		return nil, err
+	}
+	// Skip this invalid nonce and its successors while preserving other senders.
+	if invalid.Index < 0 || invalid.Index >= len(txs) {
+		return nil, err
+	}
+	txs, err = skipAccountSuffix(types.LatestSigner(n.Chain.Config()), txs, invalid.Index)
+	if err != nil {
+		return nil, err
+	}
+	return txs, nil
 }

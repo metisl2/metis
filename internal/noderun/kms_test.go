@@ -107,7 +107,7 @@ func TestKMSOperatorNormalReplay(t *testing.T) {
 	sequencer := open(SequencerRole, protocol.SequencerRoute(0), false)
 	parent := service.node.Head()
 	clock := nativeSigningClock(parent.Time)
-	input := protocol.Input{BidGwei: 30}
+	input := protocol.Quote{BidGwei: 30}
 	validator.OnSigningStage = func(p protocol.SigningPurpose, stage string) {
 		if p == protocol.SelectionSigning && stage == "intent" {
 			if _, err := client.DisableKey(t.Context(), &kms.DisableKeyInput{KeyId: &arn}); err != nil {

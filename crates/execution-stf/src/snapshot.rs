@@ -22,9 +22,15 @@ fn finalized_snapshot_normal() -> anyhow::Result<()> {
         .map(|raw| Bytes::copy_from_slice(raw))
         .collect();
     let parent_hash = serde_json::from_value(anchor["verified"]["ExecutionHash"].clone())?;
-    assert_eq!(B256::from(record.open.parent.execution_hash), parent_hash);
+    assert_eq!(
+        B256::from(record.body.context.parent.execution_hash),
+        parent_hash
+    );
     let parent_root: B256 = serde_json::from_value(anchor["verified"]["ExecutionRoot"].clone())?;
-    assert_eq!(B256::from(record.open.parent.execution_root), parent_root);
+    assert_eq!(
+        B256::from(record.body.context.parent.execution_root),
+        parent_root
+    );
     let witness = fs::read(dir.join("4.witness.rlp"))?;
     let parent: Head = alloy_rlp::decode_exact(WitnessSections::decode(&witness)?.head)?;
     assert_eq!(parent.h, 3);
@@ -35,7 +41,7 @@ fn finalized_snapshot_normal() -> anyhow::Result<()> {
     let rules = identity.protocol_version.rules()?;
     record.replay_inputs().verify_execution_time()?;
     assert_eq!(
-        record.open.publication_plan,
+        record.body.context.publication_plan,
         source.value_root(&authority, rules.auth_version.0)?
     );
     let native = metis_protocol::native::NativeParent::open(
@@ -54,7 +60,10 @@ fn finalized_snapshot_normal() -> anyhow::Result<()> {
         None,
     )?;
     assert_eq!(effects.root.0, record.header.consensus_root);
-    assert_eq!(effects.rewards.bid_gwei, record.winner.bid.amount);
+    assert_eq!(
+        effects.rewards.bid_gwei,
+        record.body.auction().unwrap().bid.amount
+    );
     assert!(effects.withdrawals.is_empty());
     let ctx = Context {
         schedule: metis_protocol::ReplaySchedule::client(identity.instance),

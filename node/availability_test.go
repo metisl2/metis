@@ -70,7 +70,7 @@ func TestSequencerAvailabilityMetrics(t *testing.T) {
 			seq = f.other
 		}
 		txs = append(txs, f.tx(member.seed, f.n.frozen.Hub, 0, "request", protocol.Exit, member.index, common.Address{}, uint64(0)))
-		raw, err := n.ProduceAuction(m.Context(t.Context()), &f.clock, f.val, []consensus.Offer{{Index: member.index, Signer: seq, Input: protocol.Input{Transactions: txs}}})
+		raw, err := n.ProduceAuction(m.Context(t.Context()), &f.clock, f.val, []consensus.Offer{{Index: member.index, Signer: seq, Input: protocol.Quote{Transactions: txs}}})
 		if err != nil {
 			t.Fatal(err)
 		}

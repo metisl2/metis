@@ -105,7 +105,7 @@ func ReadManifest(manifest string) (Manifest, error) {
 	decoder.DisallowUnknownFields()
 	if err = decoder.Decode(&m); err != nil {
 		if invalid, ok := errors.AsType[*json.UnmarshalTypeError](err); ok && invalid.Field == "Economics" {
-			return Manifest{}, fmt.Errorf("invalid Economics.SlashGwei container: %w", err)
+			return Manifest{}, fmt.Errorf("invalid Economics.SlashBPS container: %w", err)
 		}
 		return Manifest{}, err
 	}
@@ -113,7 +113,7 @@ func ReadManifest(manifest string) (Manifest, error) {
 		return Manifest{}, errors.New("trailing manifest data")
 	}
 	var required struct {
-		Economics       *struct{ SlashGwei *uint64 }
+		Economics       *struct{ SlashBPS *uint64 }
 		MaxBondBoostBPS *uint64
 		Sequencers      []struct{ BidBalanceGwei *uint64 }
 		Migration       *struct{ Principals []struct{ Entity *uint64 } }
@@ -121,8 +121,11 @@ func ReadManifest(manifest string) (Manifest, error) {
 	if err = json.Unmarshal(input, &required); err != nil {
 		return Manifest{}, err
 	}
-	if required.Economics == nil || required.Economics.SlashGwei == nil {
-		return Manifest{}, errors.New("missing Economics.SlashGwei")
+	if required.Economics == nil || required.Economics.SlashBPS == nil {
+		return Manifest{}, errors.New("missing Economics.SlashBPS")
+	}
+	if required.Sequencers == nil {
+		return Manifest{}, errors.New("explicit Sequencers array required")
 	}
 	if required.MaxBondBoostBPS == nil {
 		return Manifest{}, errors.New("missing auction boost")
@@ -348,11 +351,15 @@ func (i *Image) BidState() (state.BidState, error) {
 		KeyRevealTimeout: m.Economics.KeyRevealTimeout,
 		ValidatorKey:     m.Validator.signingKey().Record(protocol.NetworkInstanceID(m.Instance)),
 		MinBond:          m.MinBondGwei,
-		MaxBid:           m.MaxBidGwei, MaxBondGwei: m.MaxBondGwei, MaxBondBoostBPS: m.MaxBondBoostBPS, Registered: m.registration(), LastSequencerIndex: uint64(len(m.Sequencers)) - 1,
+		MaxBid:           m.MaxBidGwei, MaxBondGwei: m.MaxBondGwei, MaxBondBoostBPS: m.MaxBondBoostBPS, Registered: m.registration(),
 		Validator:   state.Address(m.Validator.Beneficiary),
 		FixedReward: m.Economics.FixedRewardGwei,
-		SlashGwei:   m.Economics.SlashGwei,
+		SlashBPS:    m.Economics.SlashBPS,
 		JailSeconds: m.Economics.JailSeconds,
+	}
+	if len(m.Sequencers) > 0 {
+		config.HasSequencerIndex = true
+		config.LastSequencerIndex = uint64(len(m.Sequencers)) - 1
 	}
 	s := state.BidState{Schedule: i.Schedule, Tree: *tree, Members: make(map[uint64]state.Member), NativeConfig: config}
 	s.Custody.RewardPoolGwei = m.RewardPoolGwei
@@ -643,17 +650,13 @@ func (i *Image) installedCustody(cl *pebble.Database) (custody, error) {
 	}
 	bid, pending := new(big.Int), new(big.Int)
 	total := new(big.Int)
-	eligible := false
 	for _, m := range members {
 		total.Add(total, new(big.Int).SetUint64(m.stake.ActiveGwei))
 		bid.Add(bid, new(big.Int).SetUint64(m.stake.BidBalanceGwei))
 		pending.Add(pending, new(big.Int).SetUint64(m.stake.PendingGwei))
-		if m.identity.Permission && m.stake.ActiveGwei >= params.MinBondGwei && m.discipline == (discipline{}) {
-			eligible = true
-		}
 	}
-	if !bid.IsUint64() || !pending.IsUint64() || bid.Uint64() != ledger.BidBalanceGwei || pending.Uint64() != ledger.UnpaidPrincipalGwei || !eligible || params.MaxBidGwei == 0 || total.Cmp(new(big.Int).SetUint64(ledger.BondGwei)) != 0 {
-		return ledger, errors.New("installed sequencer ineligible or custody inconsistent")
+	if !bid.IsUint64() || !pending.IsUint64() || bid.Uint64() != ledger.BidBalanceGwei || pending.Uint64() != ledger.UnpaidPrincipalGwei || params.MaxBidGwei == 0 || total.Cmp(new(big.Int).SetUint64(ledger.BondGwei)) != 0 {
+		return ledger, errors.New("installed custody or auction parameters inconsistent")
 	}
 	return ledger, nil
 }

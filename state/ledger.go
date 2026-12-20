@@ -92,6 +92,7 @@ type RequestRecord struct {
 	PendingSinceH, ExpiresAtH                    uint64
 	Kind, Status                                 uint8
 	Applicant, Recipient                         Address
+	RejectionReason                              RejectionReason
 }
 
 const (
@@ -246,12 +247,19 @@ func (s *BidState) IsRegistered(i uint64) bool {
 	return ok
 }
 
+func (s *BidState) HasMemberIndex(i uint64) bool {
+	return s.HasSequencerIndex && i <= s.LastSequencerIndex
+}
+
 func (s *BidState) validateRegistered() error {
+	if !s.HasSequencerIndex && s.LastSequencerIndex != 0 {
+		return errors.New("noncanonical absent last index")
+	}
 	if len(s.Registered) > protocol.MaxSequencers {
 		return errors.New("registration limit exceeded")
 	}
 	for j, i := range s.Registered {
-		if _, ok := s.Members[i]; !ok || i > s.LastSequencerIndex || j > 0 && s.Registered[j-1] >= i {
+		if _, ok := s.Members[i]; !ok || !s.HasMemberIndex(i) || j > 0 && s.Registered[j-1] >= i {
 			return errors.New("invalid registered list")
 		}
 	}
@@ -260,7 +268,7 @@ func (s *BidState) validateRegistered() error {
 
 // MemberAt loads retired members on demand from authenticated SSZ preimages.
 func (s *BidState) MemberAt(i uint64) (Member, bool, error) {
-	if i > s.LastSequencerIndex {
+	if !s.HasMemberIndex(i) {
 		return Member{}, false, nil
 	}
 	if m, ok := s.Members[i]; ok {
@@ -279,7 +287,7 @@ func (s *BidState) MemberAt(i uint64) (Member, bool, error) {
 }
 
 func (s *BidState) loadMember(i uint64) (Member, bool, error) {
-	if i <= s.LastSequencerIndex && s.Tree.memberReads != nil {
+	if s.HasMemberIndex(i) && s.Tree.memberReads != nil {
 		s.Tree.memberReads[i] = true
 	}
 	m, ok, err := s.MemberAt(i)
@@ -312,8 +320,10 @@ func RegisteredRoot(indices []uint64) (protocol.Hash, error) {
 	return sha256.Sum256(buf[:64]), nil
 }
 
+const basisPoints = 10_000
+
 func ValidAuction(minimum, maxBid, slash, cap, boost uint64) bool {
-	return minimum > 0 && maxBid > 0 && slash <= minimum && cap > minimum && boost <= protocol.MaxBondBoostBPSLimit
+	return minimum > 0 && maxBid > 0 && slash <= basisPoints && cap > minimum && boost <= protocol.MaxBondBoostBPSLimit
 }
 
 func (s *BidState) commitConfig() error {
@@ -329,7 +339,7 @@ func (s *BidState) commitConfig() error {
 	if err := putValue(&s.Tree, AuctionNamespace, nil, &params); err != nil {
 		return err
 	}
-	econ := struct{ Slash, Reward, Jail, Delay, KeyRevealTimeout uint64 }{s.SlashGwei, s.FixedReward, s.JailSeconds, s.Delay, s.KeyRevealTimeout}
+	econ := struct{ Slash, Reward, Jail, Delay, KeyRevealTimeout uint64 }{s.SlashBPS, s.FixedReward, s.JailSeconds, s.Delay, s.KeyRevealTimeout}
 	if err := putValue(&s.Tree, EconomicsNamespace, nil, &econ); err != nil {
 		return err
 	}
@@ -339,7 +349,9 @@ func (s *BidState) commitConfig() error {
 	if err := putValue(&s.Tree, DANamespace, nil, &s.DA); err != nil {
 		return err
 	}
-	if err := putValue(&s.Tree, LastIndexNamespace, nil, &s.LastSequencerIndex); err != nil {
+	if !s.HasSequencerIndex {
+		s.Tree.removeTyped(LastIndexNamespace, nil)
+	} else if err := putValue(&s.Tree, LastIndexNamespace, nil, &s.LastSequencerIndex); err != nil {
 		return err
 	}
 	root, err := RegisteredRoot(s.Registered)
@@ -404,9 +416,11 @@ func (s *BidState) reserveRequest(r protocol.HubRequest, rec *RequestRecord, tim
 
 // BeginNormal isolates the shared height transition and freezes the withdrawals
 // to apply after user transactions. Newly matured payments are still in the heap.
-func (parent BidState) BeginNormal(index, amount, e uint64) (BidState, types.Withdrawals, error) {
-	if err := parent.ValidateBid(index, amount); err != nil {
-		return BidState{}, nil, err
+func (parent BidState) BeginNormal(bid *protocol.Bid, e uint64) (BidState, types.Withdrawals, error) {
+	if bid != nil {
+		if err := parent.ValidateBid(bid.SequencerIndex, bid.Amount); err != nil {
+			return BidState{}, nil, err
+		}
 	}
 	next := parent.beginHeight()
 	withdrawals, err := next.payParent(e)

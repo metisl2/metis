@@ -191,6 +191,42 @@ The runtime check compares compiled Hub, DepositEscrow and OperationsVault bytec
 
 ### Signature and history fixtures
 
+The offline refresh includes the [mixed production histories](../spec/testvectors/production). To rebuild just those fixtures, run the following after building the contracts. Check the authenticated parent, per-height signature counts and final roots in both implementations before accepting them.
+
+```sh
+METIS_REENTRY_EXPORT="$PWD/spec/testvectors/da" METIS_PRODUCTION_EXPORT="$PWD/spec/testvectors/production" go test -count=1 ./node -run '^Test(MixedProduction|ValidatorColdStart|ValidatorReentry|ConcentratedKeySettlement|KeyExpiryWithWithdrawals)$'
+cargo test --locked -p metis-da-blob --test manifest
+cargo test --locked -p metis-protocol --test consensus requests::request_histories -- --exact
+METIS_REQUEST_HISTORY_DIR="$PWD/spec/testvectors/production" cargo test --locked -p metis-execution-stf --test normal request_histories -- --exact
+```
+
+To measure the two H260 histories independently, run each subtest in a separate process. The verbose output includes the final roots, system gas and witness sizes. The example uses the BSD `time` option for maximum resident bytes. With GNU `time`, use `-v` and convert the reported KiB to bytes. Keep the wall time for the entire test separate from single-height execution and proof generation.
+
+```sh
+mkdir -p build
+go test -c -o build/expiry.test ./node
+(
+  cd node
+  for production in self auction
+  do
+    METIS_FULL_KEY_EXPIRY=1 /usr/bin/time -l ../build/expiry.test -test.count=1 -test.timeout=45m -test.v -test.run "^TestConcentratedKeySettlement$/^${production}$"
+  done
+)
+```
+
+To refresh the process archives, choose unused output directories and run each network separately. The distributed export fixes the end at H15. The funds run ends after both withdrawals and can vary in height. Record the actual heads and BlockIDs from the exports in [M4](plans/m4.md#acceptance-evidence). Run the independent replays on the packed files.
+
+```sh
+make devnet-fixture-build
+node integration/devnet/check.mjs --dir build/distributed
+bash tools/replay/pack.sh build/distributed/export spec/testvectors/distributed-history.tar.gz
+bash tools/replay/archive.sh distributed
+node integration/devnet/node-recovery.mjs
+node integration/devnet/funds-check.mjs --archive build/funds
+bash tools/replay/pack.sh build/funds spec/testvectors/funds-history.tar.gz
+bash tools/replay/archive.sh funds
+```
+
 Refresh the shared signature vector with `node spec/testvectors/scripts/native-signatures.mjs > spec/testvectors/native-signatures.json`.
 
 After an approved signature change, update the native algorithm bindings and version policies in Go and Rust. Export the [signature specification](../spec/protocol/signatures.json) from Go and review its diff. The clients do not read this file at runtime. The final command checks the independent vector, which measures the proof length from the Genesis proof itself.

@@ -35,7 +35,7 @@
   "OperationsVaultOwner": "0xe57bfe9f44b819898f47bf37e5af72a0783e1141",
   "FeeLedgerOwner": "0xf1f6619b38a98d6de0800f1defc0a6399eb6d30c",
   "Economics": {
-    "SlashGwei": 100,
+    "SlashBPS": 50,
     "FixedRewardGwei": 1,
     "JailSeconds": 10,
     "WithdrawalDelaySeconds": 5,

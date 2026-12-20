@@ -134,7 +134,7 @@ func TestReconstructedRecordLimit(t *testing.T) {
 	record := ReplayRecord{OriginalInput: make([]byte, MaxCandidateBytes)}
 	signature := make(NativeSignature, MaxNativeSignatureBytes)
 	sigs := []NativeSignature{signature, signature}
-	keys := make([]SigningKey, BaseReplaySignatureCount)
+	keys := make([]SigningKey, MaxReplaySignatures)
 	if _, err := record.WithWitnesses(sigs, keys, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -166,7 +166,7 @@ func TestCandidateDeliveryEnvelope(t *testing.T) {
 	}
 	r := Record{OriginalInput: d.OriginalInput, KeyRevealWitnesses: d.KeyRevealWitnesses, Signature: make(NativeSignature, MaxNativeSignatureBytes)}
 	r.Winner.Signature = r.Signature
-	for range BaseReplaySignatureCount {
+	for range MaxReplaySignatures {
 		r.SignerKeys = append(r.SignerKeys, SigningKey{PublicKey: make([]byte, MaxKeyPublicBytes)})
 	}
 	signed, err := MarshalSSZ(&r)

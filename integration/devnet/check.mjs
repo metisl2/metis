@@ -125,8 +125,8 @@ async function run(root, port) {
     await start(root, "relay-a");
     height = await waitFor(async () => {
       const installed = (await head("sequencer-b")).H;
-      return installed >= 8 && installed;
-    }, "eight-height Archive replay fixture");
+      return installed >= 15 && 15;
+    }, "fifteen-height Archive replay fixture");
     for (const name of nodes) await waitFor(async () => (await head(name)).H >= height, name);
     for (let h = 1; h <= height; h++) {
       const expected = await archivedHead("validator", h);

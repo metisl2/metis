@@ -55,7 +55,7 @@ func TestLogIndexSnapshotContinuation(t *testing.T) {
 	clock := testClock(n.Head().Time)
 	install := func(transactions ...[]byte) {
 		t.Helper()
-		input := protocol.Input{BidGwei: 10, Transactions: transactions}
+		input := protocol.Quote{BidGwei: 10, Transactions: transactions}
 		signed, err := archive.Produce(t.Context(), &clock, validator, sequencer, input)
 		if err == nil {
 			err = archive.Import(t.Context(), signed)

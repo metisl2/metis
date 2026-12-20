@@ -162,7 +162,7 @@ func (h *Host) pullHistory(ctx context.Context, id peer.ID, remote protocol.Head
 				return err
 			}
 			r, decodeErr := protocol.DecodeRecord(b.Record)
-			if decodeErr == nil && r.Open.Parent.H == local.H && r.Open.Parent.BlockID != local.BlockID {
+			if decodeErr == nil && r.BuildContext().Parent.H == local.H && r.BuildContext().Parent.BlockID != local.BlockID {
 				return h.checkPeerConflict(ctx, id, local.H, install)
 			}
 			return err

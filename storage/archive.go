@@ -116,6 +116,34 @@ func FirstLiveReceipt(db ethdb.KeyValueStore, height uint64, signed []byte, rece
 }
 
 const observedHeaderKey = "observed-next-header"
+const observedAuctionKey = "observed-next-auction"
+
+// StoreObservedAuction retains the most advanced authenticated authorization
+// for the next height, including direct Opens received before their L1 witness.
+func StoreObservedAuction(db ethdb.KeyValueStore, a *protocol.PublicAuction) error {
+	raw, err := protocol.MarshalSSZ(a)
+	if err != nil {
+		return err
+	}
+	return putSynced(db, []byte(observedAuctionKey), raw)
+}
+
+func ReadObservedAuction(db ethdb.KeyValueReader) (*protocol.PublicAuction, error) {
+	raw, err := readOptional(db, []byte(observedAuctionKey))
+	if raw == nil || err != nil {
+		return nil, err
+	}
+	var a protocol.PublicAuction
+	if err := protocol.UnmarshalSSZ(&a, raw); err != nil {
+		return nil, err
+	}
+	return &a, nil
+}
+
+func ClearObservedAuction(rows ethdb.Batch) error {
+	return rows.Delete([]byte(observedAuctionKey))
+}
+
 const conflictEvidenceKey = "conflicting-signed-result"
 
 func HasConflictEvidence(db ethdb.KeyValueReader) (bool, error) {
@@ -223,6 +251,9 @@ func PrepareRecord(db ethdb.KeyValueStore, rows ethdb.Batch, record []byte, exec
 // PublishHead commits source rows, the joint head and height index together
 // with retirement of the pending record and any observed header.
 func PublishHead(db ethdb.KeyValueStore, rows ethdb.Batch, head []byte, h uint64, id common.Hash, clearObservation bool) error {
+	if err := ClearObservedAuction(rows); err != nil {
+		return err
+	}
 	if clearObservation {
 		if err := rows.Delete([]byte(observedHeaderKey)); err != nil {
 			return err

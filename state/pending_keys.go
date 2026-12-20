@@ -101,10 +101,43 @@ func pendingKeyIndex(r protocol.HubRequest) (uint16, []byte) {
 	}
 }
 
-func (s *BidState) canCreateSequencer(r protocol.HubRequest) bool {
-	return len(s.Registered) < protocol.MaxSequencers && s.LastSequencerIndex < math.MaxUint64 && !s.keyInUse(r.KeyID) &&
-		r.Applicant != (common.Address{}) && r.Recipient != (common.Address{}) && r.Beneficiary != (common.Address{}) &&
-		r.GweiAmount >= s.MinBond && r.GweiAmount != 0 && r.GweiAmount <= math.MaxUint64-s.Custody.BondGwei
+// RejectionReason is the authenticated final byte of a native request record.
+type RejectionReason uint8
+
+const (
+	NoRejection RejectionReason = iota
+	PendingKeyFull
+	RegistrationFull
+	KeyInUse
+	BondBelowMinimum
+	PendingRequestExists
+	IndexExhausted
+	RoleNotEligible
+)
+
+var rejectionNames = [...]string{"NONE", "PENDING_KEY_FULL", "REGISTRATION_FULL", "KEY_IN_USE", "BOND_BELOW_MINIMUM", "PENDING_REQUEST_EXISTS", "INDEX_EXHAUSTED", "ROLE_NOT_ELIGIBLE"}
+
+func (reason RejectionReason) String() string { return rejectionNames[reason] }
+
+func (r RequestRecord) ValidRejection() bool {
+	rejectedKey := r.Status == Rejected && (protocol.HubRequest{Kind: r.Kind}).KeyRequest()
+	return r.RejectionReason <= RoleNotEligible && (r.RejectionReason != NoRejection) == rejectedKey
+}
+
+func (s *BidState) creationRejection(r protocol.HubRequest) RejectionReason {
+	switch {
+	case r.Applicant == (common.Address{}) || r.Recipient == (common.Address{}) || r.Beneficiary == (common.Address{}):
+		return RoleNotEligible
+	case len(s.Registered) >= protocol.MaxSequencers:
+		return RegistrationFull
+	case s.HasSequencerIndex && s.LastSequencerIndex == math.MaxUint64:
+		return IndexExhausted
+	case s.keyInUse(r.KeyID):
+		return KeyInUse
+	case r.GweiAmount < s.MinBond:
+		return BondBelowMinimum
+	}
+	return NoRejection
 }
 
 func (s *BidState) stageKeyRequest(c RequestContext, r protocol.HubRequest, rec *RequestRecord, transferred bool) error {
@@ -113,11 +146,11 @@ func (s *BidState) stageKeyRequest(c RequestContext, r protocol.HubRequest, rec 
 	}
 	switch r.Kind {
 	case protocol.CreateSequencer:
-		if !s.canCreateSequencer(r) {
-			return nil
+		if rec.RejectionReason = s.creationRejection(r); rec.RejectionReason != NoRejection {
+			return s.Tree.Err()
 		}
 	case protocol.SetSequencerKey:
-		if r.Entity > c.Parent.LastSequencerIndex {
+		if !c.Parent.HasMemberIndex(r.Entity) {
 			return nil
 		}
 		member, exists, err := s.loadMember(r.Entity)
@@ -129,20 +162,34 @@ func (s *BidState) stageKeyRequest(c RequestContext, r protocol.HubRequest, rec 
 			return err
 		}
 		if !exists || parent.CreationHeight >= r.EnqueuedHeight || transferred || parent.Owner != Address(r.Applicant) || member.Owner != parent.Owner ||
-			member.Exiting || member.Key.KeyID == r.KeyID || s.keyInUse(r.KeyID) {
+			member.Exiting || !c.Parent.IsRegistered(r.Entity) || !s.IsRegistered(r.Entity) {
 			return nil
 		}
 	case protocol.AppointValidator:
-		if r.Recipient == (common.Address{}) || s.keyInUse(r.KeyID) {
+		if r.Recipient == (common.Address{}) {
 			return nil
 		}
 	}
+	if r.Kind != protocol.CreateSequencer && s.keyInUse(r.KeyID) {
+		rec.RejectionReason = KeyInUse
+		return s.Tree.Err()
+	}
+	return s.admitPendingKey(c, r, rec)
+}
+
+func (s *BidState) admitPendingKey(c RequestContext, r protocol.HubRequest, rec *RequestRecord) error {
 	namespace, key := pendingKeyIndex(r)
 	sequence, err := s.pendingKeyIndex(namespace, key)
+	if sequence != 0 {
+		rec.RejectionReason = PendingRequestExists
+	}
 	if err != nil || sequence != 0 {
 		return err
 	}
 	sequences, count, err := s.pendingKeySequences()
+	if count == MaxPendingKeyRequests {
+		rec.RejectionReason = PendingKeyFull
+	}
 	if err != nil || count == MaxPendingKeyRequests {
 		return err
 	}
@@ -150,7 +197,7 @@ func (s *BidState) stageKeyRequest(c RequestContext, r protocol.HubRequest, rec 
 	if timeout < MinKeyRevealTimeout || timeout > MaxKeyRevealTimeout {
 		return errors.New("invalid frozen key reveal timeout")
 	}
-	if c.Height > math.MaxUint64-timeout {
+	if c.Height > math.MaxUint64-timeout || r.Kind == protocol.CreateSequencer && r.GweiAmount > math.MaxUint64-s.Custody.BondGwei {
 		return nil
 	}
 	encoded, err := r.Encode()
@@ -309,4 +356,24 @@ func (o *EndBlockResolution) resolveKey(r protocol.HubRequest, action KeyRevealF
 	if r.Kind == protocol.CreateSequencer && action != KeyRevealFeeAdmit {
 		o.Deposits = append(o.Deposits, protocol.DepositResolution{Request: r, Accepted: accepted})
 	}
+}
+
+// PendingKeyWindow reports installed demand and the earliest cleanup height.
+// Timeouts are frozen by each admission so deadlines need not follow Sequence.
+func (s BidState) PendingKeyWindow() (uint64, uint64, error) {
+	seqs, count, err := s.pendingKeySequences()
+	if err != nil {
+		return 0, 0, err
+	}
+	var first uint64
+	for _, seq := range seqs[:count] {
+		rec, ok := s.Request(seq)
+		if !ok || rec.Status != PendingKey {
+			return 0, 0, errors.New("missing pending key request")
+		}
+		if first == 0 || rec.ExpiresAtH < first {
+			first = rec.ExpiresAtH
+		}
+	}
+	return count, first, nil
 }

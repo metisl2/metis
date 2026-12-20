@@ -37,18 +37,9 @@ func keyRevealMethod(m method) bool {
 	return m == AnnounceKeyReveals || m == KeyRevealInventory || m == KeyRevealsByRequest || m == PublicKeysByID
 }
 
-// KeyRevealPeer admits configured core links or peers advertising this instance's public mesh.
-// Callers use existing connections in both cases.
-func (h *Host) KeyRevealPeer(id peer.ID, public bool) bool {
-	return h.keyMaterialPeer(id, public, false)
-}
-
-// PublicKeyPeer also admits a registered Validator for public-key recovery.
-func (h *Host) PublicKeyPeer(id peer.ID, public bool) bool {
-	return h.keyMaterialPeer(id, public, true)
-}
-
-func (h *Host) keyMaterialPeer(id peer.ID, public, validatorAllowed bool) bool {
+// KeyMaterialPeer permits the same bounded exchange for public keys and reveals.
+// Hidden operators use their Gateway allowlist. Gateways check the active role.
+func (h *Host) KeyMaterialPeer(id peer.ID, public bool) bool {
 	if h.gate != nil {
 		return h.gate[id] != nil
 	}
@@ -57,7 +48,7 @@ func (h *Host) keyMaterialPeer(id peer.ID, public, validatorAllowed bool) bool {
 		index, ok := h.active(id)
 		h.lock.RUnlock()
 		if ok {
-			return index.Role == protocol.SequencerRole || validatorAllowed
+			return index.Role == protocol.SequencerRole || index.Role == protocol.ValidatorRole
 		}
 	}
 	if public {
@@ -84,7 +75,7 @@ func checkKeyRevealAnnouncements(items []KeyRevealAnnouncement, after protocol.K
 }
 
 func (h *Host) ServeKeyReveals(ctx context.Context, public bool, inventory func(protocol.KeyRevealCommitment) []KeyRevealAnnouncement, lookup func([]KeyRevealAnnouncement) []protocol.KeyRevealSidecar, announced func(peer.ID, []KeyRevealAnnouncement)) {
-	allowPeer := func(id peer.ID) bool { return h.KeyRevealPeer(id, public) }
+	allowPeer := func(id peer.ID) bool { return h.KeyMaterialPeer(id, public) }
 	serve := func(m method, reply func(peer.ID, []byte) ([]byte, error)) {
 		h.handleStream(ctx, m, allowPeer, func(ctx context.Context, s network.Stream) error {
 			return h.serve(ctx, s, m, func(_ context.Context, id peer.ID, raw []byte) ([]byte, error) {

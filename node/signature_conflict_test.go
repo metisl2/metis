@@ -28,12 +28,20 @@ func TestOverlappingSignatureConflict(t *testing.T) {
 		t.Fatal(err)
 	}
 	artifact := func(r protocol.ReplayRecord) (protocol.ReplayRecord, protocol.SignaturePublicValues, protocol.ProofArtifact) {
-		// Bind Open, body and Result under the same rules as the proof statement.
-		r.Body.OpenRoot, err = protocol.HashTreeRoot(&r.Open)
+		// Rebind the payload and winner before committing the alternative body.
+		id, err := r.Open.AuctionID()
 		if err != nil {
 			t.Fatal(err)
 		}
-		r.Header.BodyRoot, err = protocol.HashTreeRoot(&r.Body)
+		r.Winner.Bid.AuctionID = id
+		r.Winner.Bid.Payload = protocol.PayloadCommitment(protocol.Hash(id), r.Winner.Descriptor, nil)
+		r.Selection.AuctionID = id
+		r.Selection.WinningBid, err = r.Winner.Bid.BidID()
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		r.Header.BodyRoot, err = r.BodyRoot()
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -8,17 +8,28 @@ import (
 	"github.com/ethereum/go-ethereum/crypto"
 )
 
-// BaseReplaySignatureCount covers the winning Bid and Result.
-const BaseReplaySignatureCount = 2
+// MaxReplaySignatures bounds the historical role signatures before PoPs.
+const MaxReplaySignatures = 2
 
-// ArchiveSignerKeyCount covers the Bid signer and the historical Validator.
-const ArchiveSignerKeyCount = 2
+func (r *ReplayRecord) SignatureCount() int {
+	if r.Validator != nil {
+		return 1
+	}
+	return MaxReplaySignatures
+}
+
+func (r *Record) SignatureCount() int {
+	if r.Validator != nil {
+		return 1
+	}
+	return MaxReplaySignatures
+}
 
 // ValidateSignerKeys binds the detached Bid and Validator openings to their
 // authenticated historical role records. The signature verifier checks the
 // encoding and verifies each signature under the selected opening.
 func (r *Record) ValidateSignerKeys(network NetworkInstanceID, bidder, validator KeyRecord) error {
-	if len(r.SignerKeys) != ArchiveSignerKeyCount || r.SignerKeys[0].Record(network) != bidder || r.SignerKeys[1].Record(network) != validator {
+	if len(r.SignerKeys) != r.SignatureCount() || r.Validator == nil && r.SignerKeys[0].Record(network) != bidder || r.SignerKeys[len(r.SignerKeys)-1].Record(network) != validator {
 		return errors.New("public key differs from authenticated role")
 	}
 	return nil
@@ -53,22 +64,24 @@ type AuthStatement struct {
 }
 
 func (r *ReplayRecord) AuthStatements() ([]AuthStatement, error) {
-	o := &r.Open
-	base := AuthStatement{Instance: o.NetworkInstanceID, Height: o.Height, ParentID: o.Parent.BlockID, ParentRoot: o.Parent.ConsensusRoot, Attempt: o.Attempt, KeyID: o.ValidatorKeyID}
-	list := make([]AuthStatement, 0, BaseReplaySignatureCount)
+	o := r.BuildContext()
+	base := AuthStatement{Instance: o.NetworkInstanceID, Height: o.Height, ParentID: o.Parent.BlockID, ParentRoot: o.Parent.ConsensusRoot, Attempt: r.Open.Attempt, KeyID: o.ValidatorKeyID}
+	list := make([]AuthStatement, 0, r.SignatureCount())
 	add := func(p SigningPurpose, entity uint64, key, id Hash, root common.Hash) {
 		statement := base
 		statement.Purpose, statement.Entity, statement.KeyID, statement.ObjectID = p, entity, key, id
 		statement.Digest = signingDigest(HeaderRoot(root), p)
 		list = append(list, statement)
 	}
-	b := &r.Winner.Bid
-	root, err := HashTreeRoot(b)
-	if err != nil {
-		return nil, err
+	if r.Validator == nil {
+		b := &r.Winner.Bid
+		root, err := HashTreeRoot(b)
+		if err != nil {
+			return nil, err
+		}
+		add(BidSigning, b.SequencerIndex, b.SequencerKeyID, Hash(domainID("METIS_BID_ID", root[:])), root)
 	}
-	add(BidSigning, b.SequencerIndex, b.SequencerKeyID, Hash(domainID("METIS_BID_ID", root[:])), root)
-	root, err = HashTreeRoot(&r.Header)
+	root, err := HashTreeRoot(&r.Header)
 	if err != nil {
 		return nil, err
 	}
@@ -78,23 +91,29 @@ func (r *ReplayRecord) AuthStatements() ([]AuthStatement, error) {
 
 // RawSignatures follows AuthStatements, including the winning bid exactly once.
 func (r *Record) RawSignatures() []NativeSignature {
+	if r.Validator != nil {
+		return []NativeSignature{r.Signature}
+	}
 	return []NativeSignature{r.Winner.Signature, r.Signature}
 }
 
 // WithWitnesses reconstructs a signed archive carrier for native verification.
 func (r *ReplayRecord) WithWitnesses(sigs []NativeSignature, keys []SigningKey, reveals []KeyRevealSidecar) (*Record, error) {
-	if _, err := r.Body.KeyRevealFault(); err != nil {
+	if _, err := r.Decision.KeyRevealFault(); err != nil {
 		return nil, err
 	}
-	if len(sigs) != BaseReplaySignatureCount || len(keys) != ArchiveSignerKeyCount {
+	if len(sigs) != r.SignatureCount() || len(keys) != r.SignatureCount() {
 		return nil, errors.New("incomplete native signature witness")
 	}
-	out := &Record{
+	out := &Record{Validator: r.Validator,
 		Open:          r.Open,
-		Winner:        SignedBid{Bid: r.Winner.Bid, Descriptor: r.Winner.Descriptor, Signature: sigs[0]},
+		Winner:        SignedBid{Bid: r.Winner.Bid, Descriptor: r.Winner.Descriptor},
 		Selection:     r.Selection,
-		OriginalInput: r.OriginalInput, Body: r.Body, Header: r.Header, Signature: sigs[1],
+		OriginalInput: r.OriginalInput, Decision: r.Decision, Header: r.Header, Signature: sigs[len(sigs)-1],
 		SignerKeys: keys, KeyRevealWitnesses: reveals,
+	}
+	if r.Validator == nil {
+		out.Winner.Signature = sigs[0]
 	}
 	size, err := SizeSSZ(out)
 	if err != nil {

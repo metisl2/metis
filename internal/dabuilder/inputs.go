@@ -163,15 +163,15 @@ func rangeFacts(n *metisnode.Node, m da.BatchManifest, records []protocol.Replay
 		if !inputs.EqualInputs(decoded) {
 			return nil, errors.New("replay inputs differ from installed history")
 		}
-		input, err := n.SourceInput(decoded.Open.PublicationPlan)
+		input, err := n.SourceInput(decoded.BuildContext().PublicationPlan)
 		if err != nil {
 			return nil, err
 		}
-		candidate, err := genesis.OpenPublishedAnchor(input, decoded.Open.PublicationPlan)
+		candidate, err := genesis.OpenPublishedAnchor(input, decoded.BuildContext().PublicationPlan)
 		if err != nil {
 			return nil, err
 		}
-		config, err := n.InstalledView().DAFeeConfig(decoded.Open.Parent.H)
+		config, err := n.InstalledView().DAFeeConfig(decoded.BuildContext().Parent.H)
 		if err != nil {
 			return nil, err
 		}

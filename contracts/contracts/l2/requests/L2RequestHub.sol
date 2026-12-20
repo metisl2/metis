@@ -18,7 +18,7 @@ interface IRequestEscrow {
 
 /// @notice Queues execution-layer requests for ordered processing by consensus.
 /// @dev A returned sequence confirms admission to the queue. Consensus decides the outcome after export.
-///      Every enqueue reverts while QUEUE_CAPACITY requests are pending.
+///      The final eight positions are reserved for governance. Export always follows sequence order.
 contract L2RequestHub is SystemAccess, BusinessOwner {
     IRequestEscrow private constant ESCROW = IRequestEscrow(L2_DEPOSIT_ESCROW);
 
@@ -67,6 +67,7 @@ contract L2RequestHub is SystemAccess, BusinessOwner {
     uint256 public constant BATCH_SIZE = 16;
     /// @notice Maximum number of requests awaiting export.
     uint64 public constant QUEUE_CAPACITY = 128;
+    uint64 public constant GOVERNANCE_RESERVE = 8;
 
     /// @notice Network instance bound to each request.
     bytes32 public instance;
@@ -247,7 +248,15 @@ contract L2RequestHub is SystemAccess, BusinessOwner {
 
     /// @dev Store the release-specific encoding under the assigned sequence.
     function enqueue(Request memory r) private returns (uint64) {
-        require(allocated - exported < QUEUE_CAPACITY, RequestQueueFull());
+        bool memberGovernance = r.kind == RequestKind.ApproveSequencer || r.kind == RequestKind.RevokeSequencer
+            || r.kind == RequestKind.RestoreSequencer || r.kind == RequestKind.ForceRemoveSequencer;
+        if (memberGovernance) {
+            require(sequencers[r.entity].owner != address(0), UnauthorizedMember());
+        }
+        bool governance =
+            memberGovernance || r.kind == RequestKind.SetParameters || r.kind == RequestKind.AppointValidator;
+        uint64 limit = governance ? QUEUE_CAPACITY : QUEUE_CAPACITY - GOVERNANCE_RESERVE;
+        require(allocated - exported < limit, RequestQueueFull());
         // forge-lint: disable-next-line(missing-events-arithmetic)
         r.sequence = ++allocated;
         queue[r.sequence] = encodeRequest(r);
@@ -265,7 +274,7 @@ contract L2RequestHub is SystemAccess, BusinessOwner {
     ///   1. DA pricing [blobWeight, executionWeight, ethToMetisRate, minPrice, maxPrice].
     ///      Weights (L1 gas per DA gas) and rate (METIS wei per ETH wei) are scaled by 1,000,000.
     ///      Both price bounds are in METIS wei per DA gas.
-    ///   2. Bond and bidding [minBondGwei, maxBidGwei, slashGwei, maxBondGwei, maxBondBoostBPS].
+    ///   2. Bond and bidding [minBondGwei, maxBidGwei, slashBPS, maxBondGwei, maxBondBoostBPS].
     ///   3. Rewards and delays [fixedRewardGwei, jailSeconds, withdrawalDelaySeconds, 0, 0].
     ///   4. Key reveal [timeoutInConsensusHeights, 0, 0, 0, 0].
     ///   5. Execution [targetGasLimit, maxTransactions, maxCandidateBytes, 0, 0].

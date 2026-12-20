@@ -16,7 +16,14 @@ use crate::key_reveal::{
 type ResolvedKeyReveals =
     std::result::Result<Vec<(HubRequest, crate::KeyRecord)>, KeyRevealFaultLocator>;
 
-const MAX_PENDING_KEY_REQUESTS: usize = 16;
+const PENDING_KEY_FULL: u8 = 1;
+const REGISTRATION_FULL: u8 = 2;
+const KEY_IN_USE: u8 = 3;
+const BOND_BELOW_MINIMUM: u8 = 4;
+const PENDING_REQUEST_EXISTS: u8 = 5;
+const INDEX_EXHAUSTED: u8 = 6;
+const ROLE_NOT_ELIGIBLE: u8 = 7;
+const MAX_PENDING_KEY_REQUESTS: usize = 64;
 const PENDING_SEQUENCE_BYTES: usize = MAX_PENDING_KEY_REQUESTS * size_of::<u64>();
 
 #[derive(Decode, Encode, TreeHash)]
@@ -195,10 +202,12 @@ impl NativeParent<'_> {
         let index = r.entity.to_le_bytes();
         let (ns, key) = pending_index(r, &index)?;
         if self.pending_index_sequence(ns, key)?.is_some() {
+            rec.rejection_reason = PENDING_REQUEST_EXISTS;
             return Ok(false);
         }
         let mut sequences = self.pending_sequences()?;
         if sequences.len() == MAX_PENDING_KEY_REQUESTS {
+            rec.rejection_reason = PENDING_KEY_FULL;
             return Ok(false);
         }
         let encoded: [u8; crate::hub::ITEM_BYTES] = r
@@ -242,7 +251,9 @@ impl NativeParent<'_> {
     fn pending_key_request(&self, sequence: u64) -> Result<Option<(Record, HubRequest)>> {
         let rec: Record = self.item(ledger::REQUEST, sequence)?;
         ensure!(
-            rec.sequence == sequence && (1..=EXPIRED).contains(&rec.status),
+            rec.sequence == sequence
+                && (rec.status != PENDING_KEY || rec.rejection_reason == 0)
+                && (1..=EXPIRED).contains(&rec.status),
             "invalid authenticated request record"
         );
         if rec.status != PENDING_KEY {
@@ -302,15 +313,22 @@ impl NativeParent<'_> {
                 .is_some())
     }
 
-    fn can_create(&self, r: &HubRequest) -> Result<bool> {
-        Ok(self.config.registered.len() < MAX_SEQUENCERS
-            && self.config.last < u64::MAX
-            && !self.key_in_use(r.keyID.0)?
-            && r.amount >= self.config.minimum
-            && !r.applicant.is_zero()
-            && !r.recipient.is_zero()
-            && !r.beneficiary.is_zero()
-            && self.config.custody.bond.checked_add(r.amount).is_some())
+    fn creation_rejection(&self, r: &HubRequest) -> Result<u8> {
+        Ok(
+            if r.applicant.is_zero() || r.recipient.is_zero() || r.beneficiary.is_zero() {
+                ROLE_NOT_ELIGIBLE
+            } else if self.config.registered.len() >= MAX_SEQUENCERS {
+                REGISTRATION_FULL
+            } else if self.config.has_index && self.config.last == u64::MAX {
+                INDEX_EXHAUSTED
+            } else if self.key_in_use(r.keyID.0)? {
+                KEY_IN_USE
+            } else if r.amount < self.config.minimum {
+                BOND_BELOW_MINIMUM
+            } else {
+                0
+            },
+        )
     }
 
     pub(super) fn consume(
@@ -323,11 +341,11 @@ impl NativeParent<'_> {
         resolved: &[(HubRequest, crate::KeyRecord)],
     ) -> Result<EndBlockResolution> {
         let height = record.header.height;
-        let time = record.open.execution_time;
+        let time = record.body.context.execution_time;
         let minimum = self.config.minimum;
         let delay = self.config.delay;
         let mut transferred = BTreeSet::new();
-        let parent_last = self.config.last;
+        let parent_last = self.config.has_index.then_some(self.config.last);
         let mut auction_updates = Vec::new();
         let mut outcomes = EndBlockResolution::default();
         let expires_at_h = height.checked_add(self.config.key_reveal_timeout);
@@ -380,6 +398,7 @@ impl NativeParent<'_> {
                 expires_at_h: previous.as_ref().map_or(0, |rec| rec.expires_at_h),
                 kind: r.kind,
                 status: 1,
+                rejection_reason: 0,
                 applicant: r.applicant.into_array(),
                 recipient: r.recipient.into_array(),
             };
@@ -391,7 +410,7 @@ impl NativeParent<'_> {
                     | kind::CREATE_SEQUENCER
             );
             let k = r.entity;
-            let parent = if target && k <= parent_last {
+            let parent = if target && parent_last.is_some_and(|last| k <= last) {
                 self.historical.remove(&k);
                 Some(parents.get(&k).context("missing historical member row")?)
             } else {
@@ -416,27 +435,27 @@ impl NativeParent<'_> {
                 r.kind,
                 kind::APPOINT_VALIDATOR | kind::CREATE_SEQUENCER | kind::SET_SEQUENCER_KEY
             );
+            if charged {
+                rec.rejection_reason = match r.kind {
+                    kind::CREATE_SEQUENCER => self.creation_rejection(r)?,
+                    kind::SET_SEQUENCER_KEY if !owner || !admin_target => ROLE_NOT_ELIGIBLE,
+                    kind::APPOINT_VALIDATOR if r.recipient.is_zero() => ROLE_NOT_ELIGIBLE,
+                    kind::APPOINT_VALIDATOR if self.config.validator.key_id == r.keyID.0 => 0,
+                    _ if self.key_in_use(r.keyID.0)? => KEY_IN_USE,
+                    _ => 0,
+                };
+            }
             if key.is_none() && charged {
                 ensure!(!r.keyID.is_zero(), "empty Hub key commitment");
-                let admissible = match r.kind {
-                    kind::CREATE_SEQUENCER => self.can_create(r)?,
-                    kind::SET_SEQUENCER_KEY => {
-                        owner
-                            && m.is_some_and(|m| {
-                                !m.discipline.exiting && m.identity.key.key_id != r.keyID.0
-                            })
-                            && !self.key_in_use(r.keyID.0)?
-                    }
-                    kind::APPOINT_VALIDATOR => {
-                        !r.recipient.is_zero() && !self.key_in_use(r.keyID.0)?
-                    }
-                    _ => unreachable!("charged Hub request kind"),
-                };
+                let admissible = rec.rejection_reason == 0;
                 let admitted = if admissible && let Some(expires_at_h) = expires_at_h {
                     self.stage_key_request(r, &mut rec, height, expires_at_h)?
                 } else {
                     false
                 };
+                if !admitted && rec.rejection_reason == 0 {
+                    rec.rejection_reason = ROLE_NOT_ELIGIBLE;
+                }
                 let action = if admitted {
                     KeyRevealFeeAction::Admit
                 } else {
@@ -560,14 +579,18 @@ impl NativeParent<'_> {
                     }
                 }
                 kind::CREATE_SEQUENCER => {
-                    if self.can_create(r)?
+                    if rec.rejection_reason == 0
+                        && self.config.custody.bond.checked_add(r.amount).is_some()
                         && let Some(key) = key.as_ref()
                     {
-                        let i = self
-                            .config
-                            .last
-                            .checked_add(1)
-                            .context("sequencer index overflow")?;
+                        let i = if self.config.has_index {
+                            self.config
+                                .last
+                                .checked_add(1)
+                                .context("sequencer index overflow")?
+                        } else {
+                            0
+                        };
                         for ns in [
                             namespace::BOND,
                             namespace::IDENTITY,
@@ -598,6 +621,7 @@ impl NativeParent<'_> {
                         self.members.insert(i, m);
                         rec.entity = i;
                         self.config.last = i;
+                        self.config.has_index = true;
                         self.config.registered.push(i);
                         self.config.custody.bond += r.amount;
                         true
@@ -733,6 +757,9 @@ impl NativeParent<'_> {
                     action,
                 });
             }
+            if !accepted && charged && rec.rejection_reason == 0 {
+                rec.rejection_reason = ROLE_NOT_ELIGIBLE;
+            }
             if accepted {
                 if let Some(key) = key.as_ref() {
                     self.frontier
@@ -763,12 +790,14 @@ impl NativeParent<'_> {
         }
         for (mut rec, values) in auction_updates {
             if valid_auction(values)
-                && (values[0] <= minimum || self.members.values().any(|m| m.recoverable(values[0])))
+                && (values[0] <= minimum
+                    || self.config.registered.is_empty()
+                    || self.members.values().any(|m| m.recoverable(values[0])))
             {
                 [
                     self.config.minimum,
                     self.config.max_bid,
-                    self.config.slash,
+                    self.config.slash_bps,
                     self.config.max_bond,
                     self.config.boost_bps,
                 ] = values;

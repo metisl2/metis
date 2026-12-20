@@ -19,19 +19,12 @@ func RecommitRecord(t *testing.T, r *protocol.Record) common.Hash {
 		t.Fatal(err)
 	}
 	r.Winner.Bid.AuctionID, r.Selection.AuctionID = auction, auction
+	r.Winner.Bid.Payload = protocol.PayloadCommitment(protocol.Hash(auction), r.Winner.Descriptor, nil)
 	r.Selection.WinningBid, err = r.Winner.Bid.BidID()
 	if err != nil {
 		t.Fatal(err)
 	}
-	r.Body.OpenRoot, err = protocol.HashTreeRoot(&r.Open)
-	if err != nil {
-		t.Fatal(err)
-	}
-	r.Body.SelectionRoot, err = r.Selection.SelectionID()
-	if err != nil {
-		t.Fatal(err)
-	}
-	r.Header.BodyRoot, err = protocol.HashTreeRoot(&r.Body)
+	r.Header.BodyRoot, err = r.BodyRoot()
 	if err != nil {
 		t.Fatal(err)
 	}

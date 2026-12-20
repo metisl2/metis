@@ -45,8 +45,6 @@ type Pool struct {
 	OnAdmission              func(common.Hash)
 }
 
-func (p *Pool) CanEstimateFees() bool { return p.index != nil }
-
 // View supplies execution and fee inputs from a single installed parent.
 type View interface {
 	Head() protocol.Head
@@ -55,9 +53,9 @@ type View interface {
 	OpenExecutionPublication(*types.Header) (*protocol.SourcePublication, []byte, error)
 	ParentProjection(*types.Header, common.Hash, []byte) ([]byte, error)
 	NextDAPrice(*protocol.SourcePublication) uint64
-	EstimateOpen(*types.Header, common.Hash, uint64) (protocol.Open, error)
+	EstimateBuild(*types.Header, common.Hash, uint64) (protocol.BuildContext, error)
 	EstimateContext() execution.NormalContext
-	SequencerBeneficiary(index, openTime uint64) (common.Address, error)
+	EstimateProducer(*uint64, uint64) (string, common.Address, error)
 }
 
 type poolChain struct{ current func() View }
@@ -199,7 +197,7 @@ func (p *Pool) daTerms(view View, candidate *types.Header) (daTerms, error) {
 	}
 	var at uint64
 	if candidate == nil {
-		o, err := view.EstimateOpen(p.header, source.publication.AnchorRoot, uint64(time.Now().Unix())) // #nosec G115 -- current Unix time
+		o, err := view.EstimateBuild(p.header, source.publication.AnchorRoot, uint64(time.Now().Unix())) // #nosec G115 -- current Unix time
 		if err != nil {
 			return daTerms{}, err
 		}
@@ -370,7 +368,7 @@ func (p *Pool) pending(maxBytes, maxCount uint64, db *elstate.StateDB, h *types.
 	for addr, list := range pending {
 		advance(&accountHead{balance: db.GetBalance(addr).ToBig(), rest: list})
 	}
-	fixed, err := protocol.SizeSSZ(&protocol.Input{})
+	fixed, err := protocol.SizeSSZ(&protocol.CandidateInput{})
 	if err != nil {
 		return nil, err
 	}
@@ -502,39 +500,37 @@ func (terms daTerms) reserveTxBudget(tx *types.Transaction, balance *big.Int) er
 }
 
 // Estimate accepts the sender and canonical envelope (the signature may be empty).
-func (p *Pool) Estimate(ctx context.Context, from common.Address, raw []byte, now uint64) (protocol.Open, *execution.FeeEstimate, error) {
+func (p *Pool) Estimate(ctx context.Context, from common.Address, raw []byte, now uint64) (protocol.BuildContext, *execution.FeeEstimate, error) {
 	tx := new(types.Transaction)
 	if err := tx.UnmarshalBinary(raw); err != nil {
-		return protocol.Open{}, nil, err
+		return protocol.BuildContext{}, nil, err
 	}
 	view := p.current()
 	parent := view.ExecutionChain().CurrentHeader()
 	source, err := p.installedSource(view, parent, true)
 	if err != nil {
-		return protocol.Open{}, nil, err
+		return protocol.BuildContext{}, nil, err
 	}
-	o, err := view.EstimateOpen(parent, source.publication.AnchorRoot, now)
+	o, err := view.EstimateBuild(parent, source.publication.AnchorRoot, now)
 	if err != nil {
-		return protocol.Open{}, nil, err
+		return protocol.BuildContext{}, nil, err
 	}
-	if p.index == nil {
-		return protocol.Open{}, nil, errors.New("fee estimation requires a sequencer")
-	}
-	beneficiary, err := view.SequencerBeneficiary(*p.index, o.OpenTime)
+	producer, beneficiary, err := view.EstimateProducer(p.index, o.OpenTime)
 	if err != nil {
-		return protocol.Open{}, nil, err
+		return protocol.BuildContext{}, nil, err
 	}
 	header, err := execution.NormalHeader(view.ExecutionChain().Config(), parent, protocol.ConsensusHeight(o.Parent.H), o.Parent.BlockID, o.ExecutionTime, beneficiary, view.ExecutionParameters())
 	if err != nil {
-		return protocol.Open{}, nil, err
+		return protocol.BuildContext{}, nil, err
 	}
 	frozen := view.EstimateContext()
 	frozen.Price = uint256.NewInt(view.NextDAPrice(source.publication))
 	frozen.ParentProjection = source.projection
 	estimate, err := view.ExecutionChain().EstimateFees(ctx, parent, header, frozen, from, tx)
 	if err != nil {
-		return protocol.Open{}, nil, err
+		return protocol.BuildContext{}, nil, err
 	}
+	estimate.ProductionSource, estimate.Coinbase = producer, beneficiary
 	return o, estimate, nil
 }
 

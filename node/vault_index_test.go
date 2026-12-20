@@ -33,7 +33,7 @@ func TestTreasuryFlowCategories(t *testing.T) {
 	withdraw := append(crypto.Keccak256([]byte("withdraw(address,uint256)"))[:4], common.BytesToHash(vault[:]).Bytes()...)
 	withdraw = append(withdraw, common.BigToHash(big.NewInt(321)).Bytes()...)
 	f.clock += 5
-	f.block(consensus.Offer{Index: 0, Signer: f.seq, Input: protocol.Input{BidGwei: 1, Transactions: [][]byte{
+	f.block(consensus.Offer{Index: 0, Signer: f.seq, Input: protocol.Quote{BidGwei: 1, Transactions: [][]byte{
 		f.signedTx(5, treasury, 0, fund), f.signedTx(5, treasury, 0, withdraw), f.signedTx(3, treasury, 0, withdraw),
 	}}})
 	h := f.replica.CurrentHeader()

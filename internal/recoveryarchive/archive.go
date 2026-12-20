@@ -139,7 +139,7 @@ func restoreBatch(ctx context.Context, image *genesis.Image, root string, worksp
 		r := &records[i]
 		history, err := jsonfile.Read[l1source.History](filepath.Join(root, "history", fmt.Sprintf("%d.history.json", r.Header.Height)))
 		if err == nil {
-			if err := workspace.StageReplayHistory(&history, &r.Open); err != nil {
+			if err := workspace.StageReplayHistory(&history, r); err != nil {
 				return err
 			}
 		} else if !errors.Is(err, os.ErrNotExist) {

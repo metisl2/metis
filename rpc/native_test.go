@@ -146,7 +146,7 @@ func TestRequestPhaseAtHeight(t *testing.T) {
 		if err := json.Unmarshal(raw, &fields); err != nil {
 			t.Fatal(err)
 		}
-		for _, field := range []string{"Status", "AcceptedHeight", "AcceptedTime", "MatureAt", "EnqueueE", "QueuePosition"} {
+		for _, field := range []string{"Status", "AcceptedHeight", "AcceptedTime", "MatureAt", "EnqueueE", "QueuePosition", "rejectionReason"} {
 			if string(fields[field]) != "null" {
 				t.Fatal("fabricated disposition", field, string(fields[field]))
 			}
@@ -190,8 +190,8 @@ type retainedRolesView struct {
 func (retainedRolesView) Head() protocol.Head { return protocol.Head{H: 3} }
 func (retainedRolesView) NativeStateAt(h uint64) (protocol.Head, native.BidState, error) {
 	return protocol.Head{H: h}, native.BidState{
-		Tree:               *native.New(protocol.NetworkInstanceID{1}),
-		LastSequencerIndex: 1, Registered: []uint64{0},
+		Tree:              *native.New(protocol.NetworkInstanceID{1}),
+		HasSequencerIndex: true, LastSequencerIndex: 1, Registered: []uint64{0},
 		Members: map[uint64]native.Member{0: {ActiveGwei: 100}},
 	}, nil
 }

@@ -2,6 +2,7 @@ package executorrun
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
@@ -24,6 +25,7 @@ import (
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/ethclient"
+	gethrpc "github.com/ethereum/go-ethereum/rpc"
 
 	"github.com/metisl2/metis/executor/indexer"
 	"github.com/metisl2/metis/executor/scheduler"
@@ -33,6 +35,7 @@ import (
 	"github.com/metisl2/metis/internal/signing"
 	"github.com/metisl2/metis/internal/signing/keystore"
 	"github.com/metisl2/metis/internal/telemetry"
+	"github.com/metisl2/metis/internal/testgenesis"
 	"github.com/metisl2/metis/internal/testkeys"
 	"github.com/metisl2/metis/l1source"
 	metisnode "github.com/metisl2/metis/node"
@@ -68,6 +71,133 @@ func (c *unattributedChain) PendingNonceAt(context.Context, common.Address) (uin
 }
 
 func (*unattributedChain) SendTransaction(context.Context, *types.Transaction) error { return nil }
+
+// TestProductionFeeBudget keeps H1 installed while the sole Sequencer leaves
+// Jail and a later execution version changes the cost of the same envelope.
+func TestProductionFeeBudget(t *testing.T) {
+	file, err := os.Open("../../spec/testvectors/production/mixed.json.gz")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = file.Close() }()
+	reader, err := gzip.NewReader(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = reader.Close() }()
+	var history struct {
+		Manifest json.RawMessage
+		Steps    []struct{ Record hexutil.Bytes }
+	}
+	if err := json.NewDecoder(reader).Decode(&history); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "manifest.json")
+	if err := os.WriteFile(path, history.Manifest, 0600); err != nil {
+		t.Fatal(err)
+	}
+	m, err := genesis.ReadManifest(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	img := testgenesis.FreshPackageFrom(t, path, "../../spec/genesis", "../../contracts/out")
+	const activation = uint64(4_102_444_800)
+	rules := protocol.V1Rules()
+	rules.DAEnvelopeUnits++
+	img.Schedule, err = protocol.NewSchedule(1, img.Execution.Timestamp, []protocol.ProtocolUpgrade{{Timestamp: activation, Version: 2}},
+		protocol.RuleTransition{From: 1, To: 2, Rules: rules})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	if err := img.Install(dir); err != nil {
+		t.Fatal(err)
+	}
+	n, err := metisnode.OpenNode(dir, img)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = n.Close() }()
+	if err := n.Import(t.Context(), history.Steps[0].Record); err != nil {
+		t.Fatal(err)
+	}
+	parent := n.Head()
+	pool, err := txpool.New(n.InstalledView, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = pool.Close() }()
+	until := parent.Time + m.Economics.JailSeconds
+	now := auctionClock(until - 1)
+	server, err := metisrpc.NewServer(n.InstalledView, pool, &now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Stop()
+	client := ethclient.NewClient(gethrpc.DialInProc(server))
+	defer client.Close()
+	w := worker{client: client}
+	w.cfg.Domain.Sender, w.cfg.ProtocolVersion = m.LiquidRecipient, 1
+	tx := types.NewTx(&types.DynamicFeeTx{ChainID: new(big.Int).SetUint64(m.ChainID), To: &m.HubOwner,
+		Gas: 100_000, GasFeeCap: big.NewInt(2_000_000_000), GasTipCap: big.NewInt(1)})
+	permit := scheduler.Permission{AcceptUnboundedDA: true, MaxNetworkFeeWei: big.NewInt(1_000_000_000_000_000)}
+	quote := func() *txmanager.DAQuote {
+		t.Helper()
+		a, err := w.checkBudget(t.Context(), parent, permit, tx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		q := a.DA
+		if q.Parent != parent.BlockID || q.EstimatedOpenTime != now.Now() || q.ExecutionTime != now.Now() ||
+			q.ProtocolVersion != 1 || q.Units != 128 || q.EstimateWei.Cmp(new(big.Int).SetUint64(128*q.PriceWei)) != 0 {
+			t.Fatal("wrong spending context", q)
+		}
+		return q
+	}
+	// A wallet has no reliable gas cap until the producer is known. The
+	// initcode writes storage only when the Sequencer receives COINBASE.
+	estimate := func(code []byte) (metisrpc.FeeEstimate, error) {
+		t.Helper()
+		envelope := types.NewTx(&types.DynamicFeeTx{
+			ChainID: tx.ChainId(), GasFeeCap: tx.GasFeeCap(), GasTipCap: tx.GasTipCap(), Data: code,
+		})
+		raw, err := envelope.MarshalBinary()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var result metisrpc.FeeEstimate
+		err = client.Client().CallContext(t.Context(), &result, "metis_estimateTransactionFees", m.LiquidRecipient, hexutil.Bytes(raw))
+		return result, err
+	}
+	code := append([]byte{0x41, 0x73}, m.Sequencers[0].Beneficiary.Bytes()...)
+	code = append(code, 0x14, 0x60, 0x1b, 0x57, 0x00, 0x5b, 0x60, 0x01, 0x5f, 0x55, 0x00)
+	self := quote()
+	before, err := estimate(code)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now = auctionClock(until)
+	auction := quote()
+	after, err := estimate(code)
+	if err != nil || after.Gas <= before.Gas || after.Parent != before.Parent || after.DAGasUsed != before.DAGasUsed ||
+		after.ExecutionBudget.ToInt().Cmp(new(big.Int).Mul(tx.GasFeeCap(), new(big.Int).SetUint64(uint64(after.Gas)))) != 0 {
+		t.Fatal("uncapped Coinbase estimate", before.Gas, after.Gas, err)
+	}
+	// REVERT with a four-byte reason must remain visible to wallet clients.
+	_, err = estimate([]byte{0x63, 0xde, 0xad, 0xbe, 0xef, 0x5f, 0x52, 0x60, 4, 0x60, 28, 0xfd})
+	var dataErr gethrpc.DataError
+	if !errors.As(err, &dataErr) || dataErr.ErrorData() != "0xdeadbeef" {
+		t.Fatal("missing simulation revert data", err)
+	}
+	if self.ProductionSource != "validator" || self.Coinbase != m.Validator.Beneficiary ||
+		auction.ProductionSource != "auction" || auction.Coinbase != m.Sequencers[0].Beneficiary || auction.PriceWei != self.PriceWei {
+		t.Fatal("stale beneficiary or DA price", self, auction)
+	}
+	now = auctionClock(activation)
+	if a, err := w.checkBudget(t.Context(), parent, permit, tx); a != nil || err == nil || !strings.Contains(err.Error(), "different parent or protocol version") {
+		t.Fatal("V1 spending approval across activation", err)
+	}
+}
 
 // TestSignedBridgeArchive exercises the spending entry point using an actual
 // signed bridge archive. Recreate the first delivery transaction with
@@ -129,7 +259,7 @@ func TestSignedBridgeArchive(t *testing.T) {
 	var archived types.Transaction
 	var height uint64
 	var delivery *protocol.Record
-	var deliveryInput protocol.Input
+	var deliveryInput protocol.CandidateInput
 	for height = genesisHead.H + 1; ; height++ {
 		bundle, err := storage.ReadReplayBundle(archive, height)
 		if err != nil {
@@ -142,7 +272,7 @@ func TestSignedBridgeArchive(t *testing.T) {
 		if rec.Header.Kind != uint8(protocol.Normal) || rec.Header.ExecutionHash != workerReceipt.Receipt.BlockHash {
 			continue
 		}
-		var input protocol.Input
+		var input protocol.CandidateInput
 		if err = protocol.UnmarshalSSZ(&input, rec.OriginalInput); err != nil || len(input.Transactions) != len(receipts) {
 			t.Fatal("signed transaction input", err)
 		}
@@ -1516,12 +1646,12 @@ func TestSignedBridgeArchive(t *testing.T) {
 		if mixed && workerIndex == 1 {
 			fresh := deliveryInput
 			fresh.Transactions = deliveryInput.Transactions[1:2]
-			run, err := node.PreExecuteNormal(ctx, &open, delivery.Winner.Bid.SequencerIndex, &fresh)
+			run, err := node.PreExecuteNormal(ctx, &open, delivery.Winner.Bid.SequencerIndex, &protocol.Quote{BidGwei: delivery.Winner.Bid.Amount, CandidateInput: fresh})
 			if err != nil {
 				t.Fatal(err)
 			}
 			checkFreshMixedReceipt(t, cfg, run.Execution.Receipts[0], raws, receipts[0].Receipt, workerReceipt.Receipt)
-			restartNode = headAfterPublicDelivery(t, img, history, delivery, deliveryInput, receipts[0].Receipt.TxHash)
+			restartNode = headAfterPublicDelivery(t, img, history, delivery, deliveryInput.Transactions[0], receipts[0].Receipt.TxHash)
 		}
 		restartedPool, err := txpool.New(restartNode.InstalledView, new(uint64(0)))
 		if err != nil {

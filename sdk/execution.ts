@@ -49,8 +49,8 @@ export function encodeSetParameters(
   if (values.length !== 5 || values.some((v) => typeof v !== "bigint" || v < 0n || v > maxUint64))
     throw new RangeError("Provide five uint64 parameter values");
   if (family === 2n) {
-    const [minBond, maxBid, slash, maxBond, boostBPS] = values;
-    if (!minBond || !maxBid || slash > minBond || maxBond <= minBond || boostBPS > 2_000n)
+    const [minBond, maxBid, slashBPS, maxBond, boostBPS] = values;
+    if (!minBond || !maxBid || slashBPS > 10_000n || maxBond <= minBond || boostBPS > 2_000n)
       throw new RangeError("Invalid Bond, bid, slash or boost");
   }
   if (family === 3n) {

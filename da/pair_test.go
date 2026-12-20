@@ -185,7 +185,7 @@ func TestInstalledSignatureJournal(t *testing.T) {
 		t.Fatal("accepted a different installed endpoint")
 	}
 	history.last = manifest.LastBlockID
-	history.records[1].Body.OpenRoot[0] ^= 1
+	history.records[1].Open.PublicationPlan[0] ^= 1
 	if _, err := derive(); err == nil {
 		t.Fatal("accepted a substituted record body")
 	}

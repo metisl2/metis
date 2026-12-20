@@ -71,9 +71,9 @@ fn check_execution_penalty(name: &str, predicate: u8, hash_matches: bool) -> Res
     let requests: Vec<Bytes> = serde_json::from_value(v["Requests"].clone())?;
     assert_eq!(requests[0][0], metis_protocol::bridge::OUTBOX_REQUEST_TYPE);
     let r = ReplayRecord::decode_canonical(&record)?;
-    assert_eq!(r.body.predicate, predicate);
+    assert_eq!(r.body.predicate(), predicate);
     assert_eq!(
-        r.winner.bid.execution_hash == alloy_primitives::keccak256(&header).0,
+        r.body.auction().unwrap().bid.execution_hash == alloy_primitives::keccak256(&header).0,
         hash_matches
     );
     let ctx = || replay::ReplayContext {
@@ -81,8 +81,8 @@ fn check_execution_penalty(name: &str, predicate: u8, hash_matches: bool) -> Res
         chain_id: 761001,
         execution_genesis: 0,
         outbox_domain: Some(serde_json::from_value(v["Domain"].clone()).unwrap()),
-        publication_plan: r.open.publication_plan.into(),
-        updated_source: Some(r.open.publication_plan),
+        publication_plan: r.body.context.publication_plan.into(),
+        updated_source: Some(r.body.context.publication_plan),
         projection: None,
         origin_storage_root: None,
         da_price: serde_json::from_value(v["Price"].clone()).unwrap(),
@@ -104,7 +104,7 @@ fn check_execution_penalty(name: &str, predicate: u8, hash_matches: bool) -> Res
         let wrong = raw("Misclassified")?;
         let alternate = ReplayRecord::decode_canonical(&wrong)?;
         assert_eq!(
-            alternate.body.predicate,
+            alternate.body.predicate(),
             if predicate == INVALID_EXECUTION_BLOCK_SIZE {
                 INVALID_EXECUTION_HASH
             } else {
@@ -147,7 +147,7 @@ fn signed_open_parent_budget() -> Result<()> {
         let record: Bytes = serde_json::from_value(v["Record"].clone())?;
         let witness: Bytes = serde_json::from_value(v["Witness"].clone())?;
         let r = ReplayRecord::decode_canonical(&record)?;
-        assert_eq!((r.header.kind, r.body.predicate), kind);
+        assert_eq!((r.header.kind, r.body.predicate()), kind);
         let (header, requests) = if r.header.kind == 1 {
             (
                 serde_json::from_value::<Bytes>(v["Header"].clone())?,
@@ -161,13 +161,13 @@ fn signed_open_parent_budget() -> Result<()> {
             chain_id: 761001,
             execution_genesis: 0,
             outbox_domain: None,
-            publication_plan: r.open.publication_plan.into(),
+            publication_plan: r.body.context.publication_plan.into(),
             updated_source: None,
             projection: None,
             origin_storage_root: None,
             da_price: 0,
         };
-        let parent = &r.open.parent;
+        let parent = &r.body.context.parent;
         let signed = replay::verify(parent, ctx(), &record, &witness, &header, &requests);
         let unsigned = replay::verify_unsigned(
             parent,
@@ -296,7 +296,7 @@ fn check(sample: &str, height: u64, public: &str) -> Result<()> {
         schedule: metis_protocol::ReplaySchedule::client(r.header.network_instance_id.into()),
         chain_id: 761001,
         execution_genesis: 0,
-        publication_plan: r.open.publication_plan.into(),
+        publication_plan: r.body.context.publication_plan.into(),
         updated_source: None,
         projection: None,
         origin_storage_root: None,
@@ -305,7 +305,10 @@ fn check(sample: &str, height: u64, public: &str) -> Result<()> {
     let record = read(&format!("{height}.ssz"))?;
     let verify = |raw: &[u8]| {
         replay::verify(
-            &parent.head(r.open.parent.e, r.open.parent.execution_root),
+            &parent.head(
+                r.body.context.parent.e,
+                r.body.context.parent.execution_root,
+            ),
             joint(),
             raw,
             &witness,
@@ -342,7 +345,10 @@ fn check(sample: &str, height: u64, public: &str) -> Result<()> {
             }
             assert_eq!(
                 replay::verify(
-                    &parent.head(r.open.parent.e, r.open.parent.execution_root),
+                    &parent.head(
+                        r.body.context.parent.e,
+                        r.body.context.parent.execution_root
+                    ),
                     joint(),
                     &record,
                     &witness,
@@ -375,7 +381,10 @@ fn check(sample: &str, height: u64, public: &str) -> Result<()> {
         stale.origin_storage_root = Some(B256::ZERO);
         assert_eq!(
             replay::verify(
-                &parent.head(r.open.parent.e, r.open.parent.execution_root),
+                &parent.head(
+                    r.body.context.parent.e,
+                    r.body.context.parent.execution_root
+                ),
                 stale,
                 &record,
                 &witness,
@@ -387,18 +396,29 @@ fn check(sample: &str, height: u64, public: &str) -> Result<()> {
             "L1Origin differs from authenticated parent mirror"
         );
         let mut wrong = ReplayRecord::from_ssz_bytes(&record).unwrap();
-        wrong.open.open_time = u64::MAX - 7;
-        wrong.open.execution_time = wrong.open.open_time;
-        wrong.header.execution_time = wrong.open.execution_time;
+        wrong.body.context.open_time = u64::MAX - 7;
+        wrong.body.context.execution_time = wrong.body.context.open_time;
+        wrong.header.execution_time = wrong.body.context.execution_time;
         wrong.header.time = u64::MAX;
-        wrong.open.bid_deadline = wrong.open.open_time + 2;
-        wrong.open.selection_deadline = wrong.open.bid_deadline + 1;
+        wrong.body.auction_mut().unwrap().bid_deadline = wrong.body.context.open_time + 2;
+        wrong.body.auction_mut().unwrap().selection_deadline =
+            wrong.body.auction().unwrap().bid_deadline + 1;
+        let id = wrong
+            .body
+            .auction()
+            .unwrap()
+            .open(&wrong.body.context)
+            .auction_id();
+        let a = wrong.body.auction_mut().unwrap();
+        a.bid.auction_id = id.0;
+        a.bid.payload = metis_protocol::payload::payload_commitment(id, a.descriptor, &[]).0;
+        wrong.header.body_root = wrong.body.root();
         assert_eq!(
             verify(&wrong.as_ssz_bytes()).unwrap_err().to_string(),
             "invalid frozen Open context"
         );
         let mut wrong = ReplayRecord::from_ssz_bytes(&record).unwrap();
-        wrong.signature[0] ^= 1;
+        wrong.signatures[1][0] ^= 1;
         assert_eq!(
             verify(&wrong.as_ssz_bytes()).unwrap_err().to_string(),
             "invalid native signature"
@@ -548,9 +568,9 @@ fn check_key_reveal_evidence(
         true,
     )?;
     let mut changed = ReplayRecord::from_ssz_bytes(record).unwrap();
-    changed.winner.signature[0] ^= 1;
+    changed.signatures[0][0] ^= 1;
     let bad_signature = changed.as_ssz_bytes();
-    changed.winner.signature[0] ^= 1;
+    changed.signatures[0][0] ^= 1;
     let mut substituted = changed.original_input.to_vec();
     *substituted.last_mut().unwrap() ^= 1;
     changed.original_input = substituted.try_into().unwrap();
@@ -582,7 +602,7 @@ fn check_key_reveal_classifier(r: &ReplayRecord, input: Input, witness: &[u8]) -
     let apply = |record: &ReplayRecord| {
         NativeParent::open(
             NetworkInstanceID(Hash(r.header.network_instance_id)),
-            Hash(r.open.parent.consensus_root),
+            Hash(r.body.context.parent.consensus_root),
             witness,
         )?
         .apply(
@@ -677,31 +697,25 @@ fn check_key_reveal_classifier(r: &ReplayRecord, input: Input, witness: &[u8]) -
         .try_into()?;
         input.key_reveals = reveals.try_into()?;
         changed.original_input = input.as_ssz_bytes().try_into()?;
-        changed.body.evidence = DecisionEvidence::Fault(KeyRevealFaultLocator {
-            index,
-            stage: stage as u8,
-        });
+        changed.body.auction_mut().unwrap().evidence =
+            DecisionEvidence::Fault(KeyRevealFaultLocator {
+                index,
+                stage: stage as u8,
+            });
         assert_eq!(apply(&changed)?.root.0, r.header.consensus_root, "{name}");
     }
 
-    // Isolate the native checks to pin the precedence of reveal faults over a mismatching quote.
-    input.bid_gwei = r.winner.bid.amount + 1;
+    // A fault cannot be converted to a normal result by clearing its locator.
     changed.key_reveal_witnesses = r.key_reveal_witnesses.clone();
     input.key_reveals = last_invalid;
     changed.header.kind = 1;
-    changed.body.predicate = 0;
-    changed.body.evidence = DecisionEvidence::None([]);
-    for (length, reason) in [
-        (
-            input.key_reveals.len(),
-            "invalid candidate key reveal at index 15 stage 7",
-        ),
-        (input.key_reveals.len() - 1, "candidate quote differs"),
-    ] {
-        input.key_reveals = input.key_reveals[..length].to_vec().try_into().unwrap();
-        changed.original_input = input.as_ssz_bytes().try_into().unwrap();
-        assert_eq!(apply(&changed).err().unwrap().to_string(), reason);
-    }
+    changed.body.auction_mut().unwrap().predicate = 0;
+    changed.body.auction_mut().unwrap().evidence = DecisionEvidence::None([]);
+    changed.original_input = input.as_ssz_bytes().try_into()?;
+    assert_eq!(
+        apply(&changed).err().unwrap().to_string(),
+        "invalid candidate key reveal at index 15 stage 7"
+    );
     Ok(())
 }
 
@@ -713,8 +727,15 @@ fn request_histories() -> Result<()> {
         .unwrap_or_else(|| {
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../../spec/testvectors/requests")
         });
-    for entry in std::fs::read_dir(dir)? {
-        let path = entry?.path();
+    let mut paths = std::fs::read_dir(&dir)?.collect::<std::io::Result<Vec<_>>>()?;
+    if std::env::var_os("METIS_REQUEST_HISTORY_DIR").is_none() {
+        paths.extend(
+            std::fs::read_dir(dir.with_file_name("production"))?
+                .collect::<std::io::Result<Vec<_>>>()?,
+        );
+    }
+    for entry in paths {
+        let path = entry.path();
         if path.extension().is_none_or(|ext| ext != "gz") {
             continue;
         }
@@ -744,7 +765,19 @@ fn request_histories() -> Result<()> {
         let expiry = name == "TestKeyRevealExpiry.json.gz";
         let seeded = name == "TestSeededKeyRevealDifferential.json.gz";
         let maximum_expiry = name == "TestMaximumKeyRevealExpiryWork.json.gz";
-        let check_go_auth_roots = name == "TestExecutionGovernance.json.gz"
+        let cold = name == "cold.json.gz";
+        let mixed = name == "mixed.json.gz" || name == "reentry.json.gz";
+        let (expiry_height, self_expiry) = match name.to_str() {
+            Some("expiry-self.json.gz") => (8, true),
+            Some("expiry-auction.json.gz") => (8, false),
+            Some("withdrawals-expiry-self.json.gz") => (10, true),
+            Some("withdrawals-expiry-auction.json.gz") => (10, false),
+            _ => (0, false),
+        };
+        let check_go_auth_roots = expiry_height != 0
+            || cold
+            || mixed
+            || name == "TestExecutionGovernance.json.gz"
             || fee_lifecycle
             || deferred_admission
             || maximum_fee_work
@@ -794,12 +827,23 @@ fn request_histories() -> Result<()> {
                 let actual = raw("CandidateHeader")?;
                 let actual_header: alloy_consensus::Header = decode_exact(&actual)?;
                 assert_ne!(actual_header.beneficiary, wrong_header.beneficiary);
-                assert_eq!(r.winner.bid.sequencer_index, 0);
-                assert_eq!(claimed.winner.as_ssz_bytes(), r.winner.as_ssz_bytes());
+                assert_eq!(r.body.auction().unwrap().bid.sequencer_index, 0);
+                assert_eq!(
+                    claimed.body.auction().unwrap().bid.as_ssz_bytes(),
+                    r.body.auction().unwrap().bid.as_ssz_bytes()
+                );
+                assert_eq!(claimed.signatures[0], r.signatures[0]);
+                assert_eq!(
+                    claimed.body.auction().unwrap().descriptor,
+                    r.body.auction().unwrap().descriptor
+                );
                 assert_eq!(claimed.original_input, r.original_input);
                 assert_eq!(claimed.header.kind, 1);
                 assert_eq!(claimed.header.execution_hash, wrong_header.hash_slow().0);
-                assert_eq!(r.winner.bid.execution_hash, claimed.header.execution_hash);
+                assert_eq!(
+                    r.body.auction().unwrap().bid.execution_hash,
+                    claimed.header.execution_hash
+                );
                 assert_eq!(
                     range
                         .advance(&false_normal, &witness, &wrong, &[], None)
@@ -809,7 +853,7 @@ fn request_histories() -> Result<()> {
                 );
                 assert_eq!(range.head(), &parent);
                 assert_eq!(
-                    (r.header.kind, r.body.predicate),
+                    (r.header.kind, r.body.predicate()),
                     (3, metis_protocol::normal::INVALID_EXECUTION_HASH)
                 );
                 (actual, vec![])
@@ -823,7 +867,10 @@ fn request_histories() -> Result<()> {
                 (Bytes::new(), vec![])
             };
             if key_reveal_history && r.header.height == 3 {
-                assert_eq!(r.body.predicate, metis_protocol::normal::INVALID_KEY_REVEAL);
+                assert_eq!(
+                    r.body.predicate(),
+                    metis_protocol::normal::INVALID_KEY_REVEAL
+                );
                 check_key_reveal_evidence(&mut range, &record, &r, &witness)?;
                 let parent = range.head().clone();
                 assert_eq!(
@@ -839,7 +886,7 @@ fn request_histories() -> Result<()> {
                 && r.header.height == 3
             {
                 assert_eq!(
-                    (r.header.kind, r.body.predicate),
+                    (r.header.kind, r.body.predicate()),
                     (3, metis_protocol::normal::INVALID_KEY_REVEAL)
                 );
                 let input = Input::from_ssz_bytes(&r.original_input).unwrap();
@@ -945,10 +992,10 @@ fn request_histories() -> Result<()> {
                 let anchor = || IntervalAnchor {
                     pre_root: interval.public.environment.pre_root,
                     genesis_number: execution_genesis,
-                    parent_hash: r.open.parent.execution_hash.into(),
-                    protocol_version: r.open.protocol_version,
-                    network_instance_id: r.open.network_instance_id.into(),
-                    execution_time: r.open.execution_time,
+                    parent_hash: r.body.context.parent.execution_hash.into(),
+                    protocol_version: r.body.context.protocol_version,
+                    network_instance_id: r.body.context.network_instance_id.into(),
+                    execution_time: r.body.context.execution_time,
                 };
                 let environment = &interval.public.environment;
                 assert_eq!(
@@ -982,8 +1029,8 @@ fn request_histories() -> Result<()> {
             if fee_lifecycle && r.header.height == 1 {
                 use metis_protocol::{Hash, NetworkInstanceID, hub, native::NativeParent};
                 let parent = NativeParent::open(
-                    NetworkInstanceID(Hash(r.open.network_instance_id)),
-                    Hash(r.open.parent.consensus_root),
+                    NetworkInstanceID(Hash(r.body.context.network_instance_id)),
+                    Hash(r.body.context.parent.consensus_root),
                     &witness,
                 )?;
                 let mut prefix = hub::decode_prefix(&requests[0][1..])?;
@@ -1042,6 +1089,40 @@ fn request_histories() -> Result<()> {
                     &witness,
                     true,
                 )?;
+            }
+            if r.header.height == expiry_height {
+                let with_withdrawals = expiry_height == 10;
+                use metis_protocol::native::KeyRevealFeeAction::{Admit, RefundTip, Reject};
+                let action = if self_expiry { Reject } else { Admit };
+                let offset = if with_withdrawals { 32 } else { 0 };
+                let expected: Vec<_> = (1..=64)
+                    .map(|seq| (offset + seq, RefundTip))
+                    .chain((65..=80).map(|seq| (offset + seq, action)))
+                    .collect();
+                check_key_reveal_fee_order(&r, &witness, &requests, &expected)?;
+                let effects = native_effects(&r, &witness, &requests)?;
+                let deposits: Vec<_> = effects
+                    .deposit_outcomes
+                    .iter()
+                    .map(|(request, accepted)| (request.sequence, *accepted))
+                    .collect();
+                let count = if self_expiry { 80 } else { 64 };
+                assert_eq!(
+                    deposits,
+                    (1..=count)
+                        .map(|seq| (offset + seq, false))
+                        .collect::<Vec<_>>()
+                );
+                assert_eq!(effects.consumed, offset + 80);
+                if with_withdrawals {
+                    let first = if self_expiry { 3 } else { 4 };
+                    assert_eq!(effects.withdrawals.len(), 16);
+                    for (index, payment) in effects.withdrawals.iter().enumerate() {
+                        assert_eq!(payment.index, index as u64);
+                        assert_eq!(payment.validator_index, first + index as u64);
+                        assert_eq!(payment.amount, 1);
+                    }
+                }
             }
             if expiry && r.header.height == 5 || maximum_expiry && r.header.height == 4 {
                 use metis_protocol::native::KeyRevealFeeAction::{Admit, RefundTip, Settle};
@@ -1222,7 +1303,7 @@ fn request_histories() -> Result<()> {
                         normal::Context {
                             schedule,
                             outbox_domain: None,
-                            parent_hash: r.open.parent.execution_hash.into(),
+                            parent_hash: r.body.context.parent.execution_hash.into(),
                             execution_hash: r.header.execution_hash.into(),
                             chain_id: 761001,
                             execution_genesis: 0,
@@ -1257,7 +1338,7 @@ fn request_histories() -> Result<()> {
             }
             if recommitted {
                 let head = range.head();
-                let parent = &r.open.parent;
+                let parent = &r.body.context.parent;
                 assert!(signed.is_none());
                 assert_eq!(head.h, parent.h + 1);
                 assert_eq!(head.e, parent.e);
@@ -1276,10 +1357,13 @@ fn request_histories() -> Result<()> {
             assert_eq!(unsigned.head(), range.head());
             if check_go_auth_roots {
                 let expected = match r.header.height {
+                    h if cold => [1, 1, 1, 2, 2][h as usize - 1],
+                    h if mixed => [2, 1, 1, 2, 2][h as usize - 1],
+                    h if self_expiry && h == expiry_height => 1,
                     2 if maximum_fee_work => 18,
                     2 if fee_lifecycle => 3,
                     3 if escrow_coinbase => 3,
-                    3 if pending_capacity => 3,
+                    6 if pending_capacity => 3,
                     5 if expiry => 3,
                     3 if seeded => 4,
                     7 if seeded => 3,
@@ -1363,8 +1447,8 @@ fn native_effects(
     use metis_protocol::{Hash, NetworkInstanceID, hub, native::NativeParent};
     let hub = metis_protocol::addresses::L2_REQUEST_HUB;
     let parent = NativeParent::open(
-        NetworkInstanceID(Hash(r.open.network_instance_id)),
-        Hash(r.open.parent.consensus_root),
+        NetworkInstanceID(Hash(r.body.context.network_instance_id)),
+        Hash(r.body.context.parent.consensus_root),
         witness,
     )?;
     let prefix = requests
@@ -1450,7 +1534,7 @@ fn check_pending_index_and_count_openings(
             })
             .with_context(|| format!("missing expected namespace {namespace} witness path"))?;
         let mut corrupted = decode_exact::<Bytes>(row[2])?.to_vec();
-        assert_eq!(corrupted.len(), if namespace == 28 { 128 } else { 8 });
+        assert_eq!(corrupted.len(), if namespace == 28 { 512 } else { 8 });
         corrupted[0] ^= 1;
         for (data, expected) in [
             (&[][..], "invalid native ledger SSZ"),
@@ -1554,7 +1638,8 @@ fn unsigned_state_replays_and_binds_historical_roles() -> Result<()> {
             .unwrap_or_default();
         if i == 0 {
             let mut wrong = r.replay_inputs();
-            wrong.winner.bid.sequencer_key_id[0] ^= 1;
+            wrong.body.auction_mut().unwrap().bid.sequencer_key_id[0] ^= 1;
+            wrong.header.body_root = wrong.body.root();
             let parent = range.head().clone();
             assert_eq!(
                 range
@@ -1568,7 +1653,9 @@ fn unsigned_state_replays_and_binds_historical_roles() -> Result<()> {
         if r.header.kind == 2 {
             let parent = range.head().clone();
             let mut too_early = r.replay_inputs();
-            too_early.header.time = r.body.decision_window_start + r.open.reveal_window - 1;
+            too_early.header.time = r.body.auction().unwrap().decision_window_start
+                + r.body.auction().unwrap().reveal_window
+                - 1;
             assert_eq!(
                 range
                     .advance_unsigned(schedule, too_early, &witness, &header, &requests, None)
@@ -1577,7 +1664,11 @@ fn unsigned_state_replays_and_binds_historical_roles() -> Result<()> {
                 "result before authorized window"
             );
             let mut illegal_window = r.replay_inputs();
-            illegal_window.body.decision_window_start = r.selection.reveal_deadline + 1;
+            illegal_window
+                .body
+                .auction_mut()
+                .unwrap()
+                .decision_window_start = r.body.auction().unwrap().selection.reveal_deadline + 1;
             illegal_window.header.body_root = illegal_window.body.root();
             assert_eq!(
                 range
@@ -1597,7 +1688,11 @@ fn unsigned_state_replays_and_binds_historical_roles() -> Result<()> {
             let next: Bytes = serde_json::from_value(next["Record"].clone())?;
             assert_eq!(
                 range.head(),
-                &ReplayRecord::decode_canonical(&next)?.open.parent
+                &ReplayRecord::decode_canonical(&next)?
+                    .replay
+                    .body
+                    .context
+                    .parent
             );
         }
         auth = append_auth_height(auth, r.header.height, &roots)?;
@@ -2105,7 +2200,7 @@ fn maximum_recovery_settlement() -> Result<()> {
                     (Bytes::new(), vec![])
                 };
                 if final_batch {
-                    assert_eq!((h, signed.header.kind, original.len()), (6, 3, 1_060_065));
+                    assert_eq!((h, signed.header.kind, original.len()), (6, 3, 1_059_946));
                 }
                 range.advance(&original, &witness, &header, &requests, None)?;
                 Ok(())
@@ -2331,7 +2426,7 @@ fn source_replay(sample: &str, fees: Option<&serde_json::Value>) -> Result<()> {
             Some(v) => bytes(v, "Witness")?.to_vec(),
             None => read(&format!("{h}.witness.rlp"))?,
         };
-        let header = match (successor, r.header.kind, r.body.predicate) {
+        let header = match (successor, r.header.kind, r.body.predicate()) {
             (Some(v), 1, _) => bytes(v, "Header")?.to_vec(),
             (_, 1, _) => read(&format!("{h}.header.rlp"))?,
             (_, 3, 2) => read(&format!("{h}.candidate-header.rlp"))?,
@@ -2357,7 +2452,7 @@ fn source_replay(sample: &str, fees: Option<&serde_json::Value>) -> Result<()> {
         };
         let public = range.advance(&raw, &witness, &header, &[], source.as_ref())?;
         let (recovered, _) = unsigned.advance_unsigned(
-            metis_protocol::ReplaySchedule::client(r.open.network_instance_id.into()),
+            metis_protocol::ReplaySchedule::client(r.body.context.network_instance_id.into()),
             inputs,
             &witness,
             &header,
@@ -2428,7 +2523,7 @@ fn source_replay(sample: &str, fees: Option<&serde_json::Value>) -> Result<()> {
                 assert_eq!(
                     metis_da_fees::meter(
                         &input.transactions[0],
-                        r.open.protocol_version.rules()?.da_envelope_units
+                        r.body.context.protocol_version.rules()?.da_envelope_units
                     )?,
                     174
                 );

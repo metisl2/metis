@@ -63,7 +63,7 @@ func ReadInstalledRequest(db *state.StateDB, frozen NormalContext, s *native.Bid
 		if err := s.Tree.Err(); err != nil {
 			return nil, err
 		}
-		if !ok || record.Sequence != sequence || !protocol.ValidRequestKind(record.Kind) {
+		if !ok || record.Sequence != sequence || !protocol.ValidRequestKind(record.Kind) || !record.ValidRejection() {
 			return nil, errors.New("missing or invalid consumed request")
 		}
 		// Genesis-imported principal records carry their own authenticated IDs.
@@ -168,7 +168,7 @@ func AuditHub(db *state.StateDB, frozen NormalContext, s *native.BidState, heigh
 		if r := item.Queued; r != nil {
 			switch r.Kind {
 			case protocol.TopUp, protocol.TopUpBid, protocol.WithdrawPrincipal, protocol.WithdrawBidBalance, protocol.Exit, protocol.SetSequencerKey, protocol.ConfigurePayout, protocol.NominateOwner, protocol.AcceptOwner:
-				if r.Entity > s.LastSequencerIndex || pending[r.Entity] != 0 {
+				if !s.HasMemberIndex(r.Entity) || pending[r.Entity] != 0 {
 					return errors.New("duplicate or unknown queued member")
 				}
 				pending[r.Entity] = seq
@@ -195,6 +195,9 @@ func AuditHub(db *state.StateDB, frozen NormalContext, s *native.BidState, heigh
 }
 
 func auditAdmissionSlots(db *state.StateDB, hub common.Address, s *native.BidState, pending map[uint64]uint64) error {
+	if !s.HasSequencerIndex {
+		return nil
+	}
 	for i := uint64(0); ; i++ {
 		member, ok, err := s.MemberAt(i)
 		if err != nil {

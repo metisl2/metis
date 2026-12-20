@@ -11,6 +11,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus/testutil"
 
 	"github.com/metisl2/metis/consensus"
+	"github.com/metisl2/metis/da"
 	"github.com/metisl2/metis/internal/signing"
 	"github.com/metisl2/metis/internal/telemetry"
 	"github.com/metisl2/metis/internal/testgenesis"
@@ -36,7 +37,7 @@ func TestTelemetrySignedAndInstalled(t *testing.T) {
 	}
 	ctx := metrics.Context(t.Context())
 	clock := testClock(n.Head().Time)
-	raw, err := n.Produce(ctx, &clock, v, s, protocol.Input{BidGwei: 20})
+	raw, err := n.Produce(ctx, &clock, v, s, protocol.Quote{BidGwei: 20})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -128,4 +129,76 @@ func TestSelectionRetryTelemetry(t *testing.T) {
 		t.Fatal(err)
 	}
 	check()
+}
+
+func TestProductionTelemetry(t *testing.T) {
+	img, _ := auctionGenesis(t, 2)
+	f := newRequestNodes(t, img)
+	f.outcome(protocol.NoReveal, 0, f.seq)
+	f.outcome(protocol.InvalidPayload, 1, f.other)
+	coinbase := common.Address(f.n.native.Validator)
+	before := f.el().GetBalance(coinbase).ToBig()
+	f.selfBuild(f.tx(3, common.HexToAddress("0xbeef"), 1, ""))
+	credited := f.el().GetBalance(coinbase).ToBig()
+	credited.Sub(credited, before)
+	metrics, err := telemetry.New(t.Context(), telemetry.Config{}, "gateway", io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer metrics.Close()
+	ctx := metrics.Context(t.Context())
+	n := installed(t, t.TempDir(), img)
+	defer func() {
+		if err := n.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	for i, step := range f.steps {
+		for range 2 {
+			if err := n.Import(ctx, step.Record); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if got := testutil.ToFloat64(metrics.PendingPenalty.WithLabelValues()); got != []float64{1, 3, 0}[i] {
+			t.Fatalf("H%d pending %v", i+1, got)
+		}
+	}
+	if testutil.CollectAndCount(metrics.BidSpent) != 0 || testutil.ToFloat64(metrics.PenaltyCharges.WithLabelValues("no_reveal", "bid")) != 1 || testutil.ToFloat64(metrics.PenaltyCharges.WithLabelValues("invalid_payload", "bid")) != 1 || testutil.ToFloat64(metrics.PenaltyCharges.WithLabelValues("invalid_payload", "bond")) != 1 || testutil.ToFloat64(metrics.TreasuryPaid.WithLabelValues()) != 3 {
+		t.Fatal("penalty counted as revenue or settled more than once")
+	}
+	if testutil.ToFloat64(metrics.Production.WithLabelValues("validator")) != 1 || testutil.ToFloat64(metrics.Production.WithLabelValues("auction")) != 2 || testutil.ToFloat64(metrics.LastEligible.WithLabelValues()) != 0 {
+		t.Fatal("incorrect installed sources")
+	}
+	rangeMetrics, err := telemetry.New(t.Context(), telemetry.Config{}, "full", io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rangeMetrics.Close()
+	dst := installed(t, t.TempDir(), img)
+	defer func() { _ = dst.Close() }()
+	j, err := da.InstalledSignatureJournal(t.Context(), 1, 3, 1, img.Schedule, n.Records())
+	if err != nil {
+		t.Fatal(err)
+	}
+	route := common.Hash{1}
+	proof := protocol.ProofArtifact{Kind: protocol.SignatureRangeProof, ProgramID: route, VerifyingKeyID: route, FormatID: route, PublicValues: j.Bytes(), Proof: []byte{1}}
+	load := func(h uint64) (EvidenceHeight, error) {
+		r, err := n.Records().InstalledReplay(h)
+		if err != nil {
+			return EvidenceHeight{}, err
+		}
+		b, err := n.ExportBundle(h)
+		return EvidenceHeight{Record: r, Witness: b.Witness, Source: b.Source}, err
+	}
+	for range 2 {
+		if err = dst.InstallSignatureRange(rangeMetrics.Context(t.Context()), testRangeVerifier{j}, &proof, load); err != nil {
+			t.Fatal(err)
+		}
+		if testutil.ToFloat64(rangeMetrics.Production.WithLabelValues("validator")) != 1 || testutil.ToFloat64(rangeMetrics.Production.WithLabelValues("auction")) != 2 || testutil.ToFloat64(rangeMetrics.TreasuryPaid.WithLabelValues()) != 3 || testutil.ToFloat64(rangeMetrics.ValidatorTips.WithLabelValues("priority")) != float64(credited.Uint64()) {
+			t.Fatal("range import lost or duplicated production accounting")
+		}
+	}
+	if got := testutil.ToFloat64(metrics.ValidatorTips.WithLabelValues("priority")); credited.Sign() <= 0 || got != float64(credited.Uint64()) {
+		t.Fatalf("reported priority fee %v, credited %v, block gas %d", got, credited, n.CurrentHeader().GasUsed)
+	}
 }

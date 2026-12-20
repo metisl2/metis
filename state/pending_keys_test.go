@@ -25,7 +25,7 @@ func newKeyRequestState(t *testing.T) BidState {
 	t.Helper()
 	s := BidState{
 		Schedule: testkeys.Schedule,
-		MinBond:  1, MaxBondGwei: 10, MaxBid: 100, LastSequencerIndex: 1, Registered: []uint64{1}, Execution: protocol.ExecutionParameters{TargetGasLimit: 60000000, MaxTransactions: 4096, MaxCandidateBytes: 1048576}, KeyRevealTimeout: 256,
+		MinBond:  1, MaxBondGwei: 10, MaxBid: 100, HasSequencerIndex: true, LastSequencerIndex: 1, Registered: []uint64{1}, Execution: protocol.ExecutionParameters{TargetGasLimit: 60000000, MaxTransactions: 4096, MaxCandidateBytes: 1048576}, KeyRevealTimeout: 256,
 		ValidatorKey: protocol.KeyRecord{Algorithm: 1, KeyID: [32]byte{1}},
 		Tree:         *New(keyRequestNetwork),
 		Members: map[uint64]Member{
@@ -82,6 +82,83 @@ func assertKeyRequestStatus(t *testing.T, s *BidState, sequence uint64, want uin
 	}
 }
 
+func assertRejection(t *testing.T, s *BidState, seq uint64, want byte, label string) {
+	t.Helper()
+	r, ok := s.Request(seq)
+	if !ok || r.Status != Rejected || byte(r.RejectionReason) != want || r.RejectionReason.String() != label {
+		t.Fatalf("request %d: got status %d reason %d, want rejected %s", seq, r.Status, r.RejectionReason, label)
+	}
+	raw, err := nativeCodec.MarshalSSZ(&r)
+	if err != nil || len(raw) != 155 || raw[154] != want {
+		t.Fatalf("request %d reason encoding: %v, %d bytes", seq, err, len(raw))
+	}
+}
+
+func TestKeyRejectionPriority(t *testing.T) {
+	s := newKeyRequestState(t)
+	s.MinBond = 3
+	if err := s.RestoreCommitments(); err != nil {
+		t.Fatal(err)
+	}
+	wrongOwner := keyRequest(1, protocol.SetSequencerKey, 1)
+	wrongOwner.Applicant = requestBeneficiary
+	used := keyRequest(2, protocol.CreateSequencer, 1)
+	used.GweiAmount = 1
+	low := keyRequest(3, protocol.CreateSequencer, 9)
+	low.GweiAmount = 1
+	next, _ := consumeKeyRequestBlock(t, s, nil, wrongOwner, used, low)
+	assertRejection(t, &next, 1, 7, "ROLE_NOT_ELIGIBLE")
+	assertRejection(t, &next, 2, 3, "KEY_IN_USE")
+	assertRejection(t, &next, 3, 4, "BOND_BELOW_MINIMUM")
+	for i := uint64(2); i <= 64; i++ {
+		m := s.Members[1]
+		m.Key.KeyID = protocol.Hash{byte(i + 1)}
+		s.Members[i] = m
+		s.Registered = append(s.Registered, i)
+	}
+	s.LastSequencerIndex = 64
+	if err := s.RestoreCommitments(); err != nil {
+		t.Fatal(err)
+	}
+	used.Sequence = 1
+	full, _ := consumeKeyRequestBlock(t, s, nil, used)
+	assertRejection(t, &full, 1, 2, "REGISTRATION_FULL")
+}
+
+func TestMixedPendingKeyCapacity(t *testing.T) {
+	s := newKeyRequestState(t)
+	for range 4 {
+		var requests []protocol.HubRequest
+		for range 16 {
+			seq := s.ConsumedSequence + uint64(len(requests)) + 1
+			if seq == 64 {
+				break
+			}
+			r := keyRequest(seq, protocol.CreateSequencer, byte(seq+2))
+			r.Applicant = common.Address{byte(seq + 10)}
+			if seq == 1 {
+				r = keyRequest(seq, protocol.SetSequencerKey, 3)
+			}
+			requests = append(requests, r)
+		}
+		s, _ = consumeKeyRequestBlock(t, s, nil, requests...)
+	}
+	assertPendingKeyCount(t, &s, 63)
+	s, _ = consumeKeyRequestBlock(t, s, nil, keyRequest(64, protocol.AppointValidator, 90))
+	assertPendingKeyCount(t, &s, 64)
+	s, _ = consumeKeyRequestBlock(t, s, nil,
+		keyRequest(65, protocol.CreateSequencer, 91),
+		keyRequest(66, protocol.SetSequencerKey, 92),
+		keyRequest(67, protocol.AppointValidator, 93),
+		keyRequest(68, protocol.AppointValidator, 1))
+	assertRejection(t, &s, 65, 1, "PENDING_KEY_FULL")
+	for _, seq := range []uint64{66, 67} {
+		assertRejection(t, &s, seq, 5, "PENDING_REQUEST_EXISTS")
+	}
+	assertKeyRequestStatus(t, &s, 68, Accepted)
+	assertPendingKeyCount(t, &s, 64)
+}
+
 func assertPendingKeyCount(t *testing.T, s *BidState, want uint64) {
 	t.Helper()
 	if count, err := s.PendingKeyCount(); err != nil || count != want {
@@ -134,7 +211,11 @@ func TestPendingKeyAdmissionAndRevealResolutions(t *testing.T) {
 	}
 	next, outcomes := consumeKeyRequestBlock(t, pending, reveals)
 	assertKeyRequestStatus(t, &next, 1, Accepted)
-	assertKeyRequestStatus(t, &next, 6, Rejected)
+	assertRejection(t, &next, 6, 3, "KEY_IN_USE")
+	rec, _ := next.Request(6)
+	if rec.PendingSinceH != 1 || rec.ExpiresAtH != 257 {
+		t.Fatal("activation rejection lost its original deadline", rec)
+	}
 	assertKeyRequestStatus(t, &next, 7, Accepted)
 	assertPendingKeyCount(t, &next, 0)
 	if member := next.Members[2]; !member.Permission || member.Key.KeyID != ([32]byte{3}) || next.Custody.BondGwei != 100 {
@@ -207,7 +288,7 @@ func TestDisciplineDoesNotCancelPendingRotation(t *testing.T) {
 	member := initial.Members[1]
 	member.ActiveGwei, initial.MaxBondGwei = 15, 100
 	initial.Members[1] = member
-	initial.Custody.BondGwei, initial.MinBond, initial.SlashGwei = 15, 10, 7
+	initial.Custody.BondGwei, initial.MinBond, initial.SlashBPS = 15, 10, 4500
 	if err := initial.RestoreCommitments(); err != nil {
 		t.Fatal(err)
 	}
@@ -219,7 +300,7 @@ func TestDisciplineDoesNotCancelPendingRotation(t *testing.T) {
 		t.Fatal("revocation did not preserve the pending rotation")
 	}
 	for _, kind := range []protocol.CommitResult{protocol.NoReveal, protocol.InvalidPayload} {
-		next, err := pending.ApplyDiscipline(1, 10, kind)
+		next, err := pending.ApplyDiscipline(1, 0, 10, kind)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -230,6 +311,12 @@ func TestDisciplineDoesNotCancelPendingRotation(t *testing.T) {
 		assertPendingKeyCount(t, &next, 1)
 		if sequence, err := next.PendingRotationBySequencer(1); sequence != 1 || err != nil {
 			t.Fatalf("discipline outcome %v changed pending index: %d, %v", kind, sequence, err)
+		}
+		activated, actions := consumeKeyRequestBlock(t, next, []protocol.KeyRevealCommitment{{Sequence: 1, KeyID: protocol.Hash{3}, Algorithm: 1}})
+		m := activated.Members[1]
+		assertKeyRequestStatus(t, &activated, 1, Accepted)
+		if m.Key.KeyID != (protocol.Hash{3}) || m.Discipline != next.Members[1].Discipline || !slices.Equal(actions.KeyRevealFees, []KeyRevealFeeResolution{{1, KeyRevealFeeSettle}}) {
+			t.Fatal("rotation changed discipline or settled twice", m, actions)
 		}
 	}
 }
@@ -296,7 +383,7 @@ func TestPendingKeyCapacityAndFeeResolutionLimit(t *testing.T) {
 		want = append(want, KeyRevealFeeResolution{requests[i].Sequence, KeyRevealFeeAdmit})
 	}
 	next, resolution := consumeKeyRequestBlock(t, pending, reveals[:], requests[:]...)
-	if len(resolution.KeyRevealFees) != MaxKeyRevealFeeResolutions || !slices.Equal(resolution.KeyRevealFees, want) || len(resolution.Deposits) != protocol.MaxKeyRevealsPerCandidate {
+	if len(resolution.KeyRevealFees) != 32 || !slices.Equal(resolution.KeyRevealFees, want) || len(resolution.Deposits) != protocol.MaxKeyRevealsPerCandidate {
 		t.Fatalf("resolutions of mixed prefix %+v", resolution)
 	}
 	assertPendingKeyCount(t, &next, MaxPendingKeyRequests)
@@ -469,5 +556,105 @@ func TestKeyRevealTimeoutParameter(t *testing.T) {
 		if s.parameters(4, tc.values) != tc.accepted || s.KeyRevealTimeout != want {
 			t.Fatalf("unexpected timeout transition for %v: %d", tc.values, s.KeyRevealTimeout)
 		}
+	}
+}
+
+// Four full prefixes expire on H257 through H260. No NORMAL runs between
+// H256 and H260, so all 64 expiries precede the new prefix.
+func TestConcentratedKeyExpiry(t *testing.T) {
+	parent := newKeyRequestState(t)
+	block := func(parent BidState, height uint64, reject bool) (BidState, EndBlockResolution) {
+		t.Helper()
+		c := keyRequestContext(&parent)
+		c.Height = height
+		next := parent.beginHeight()
+		var prefix [16]protocol.HubRequest
+		for i := range prefix {
+			seq := parent.ConsumedSequence + 1 + uint64(i)
+			r := keyRequest(seq, protocol.CreateSequencer, byte(seq+2))
+			r.Applicant[1] = byte(seq)
+			if reject {
+				r.GweiAmount = 0
+			}
+			prefix[i] = r
+		}
+		resolution, err := next.consumeRequests(c, prefix[:])
+		if err != nil {
+			t.Fatal(err)
+		}
+		return next, resolution
+	}
+	for h := uint64(1); h <= 4; h++ {
+		parent, _ = block(parent, h, false)
+	}
+	assertPendingKeyCount(t, &parent, 64)
+	for _, reject := range []bool{false, true} {
+		next, actions := block(parent, 260, reject)
+		deposits, pending, action := 64, uint64(16), KeyRevealFeeAdmit
+		if reject {
+			deposits, pending, action = 80, 0, KeyRevealFeeReject
+		}
+		assertPendingKeyCount(t, &next, pending)
+		if len(actions.KeyRevealFees) != 80 || len(actions.Deposits) != deposits {
+			t.Fatalf("reject %v: %d fee and %d bond resolutions", reject, len(actions.KeyRevealFees), len(actions.Deposits))
+		}
+		for i, fee := range actions.KeyRevealFees {
+			seq := uint64(i + 1)
+			want := action
+			status, reason := PendingKey, NoRejection
+			if i < 64 {
+				want = KeyRevealFeeRefundTip
+				status = Expired
+			} else if reject {
+				status, reason = Rejected, BondBelowMinimum
+			}
+			r, ok := next.Request(seq)
+			if !ok || r.Status != status || r.RejectionReason != reason || fee.Sequence != seq || fee.Action != want {
+				t.Fatalf("sequence %d: request %+v, fee %+v", seq, r, fee)
+			}
+			raw, err := protocol.MarshalSSZ(&r)
+			if err != nil || len(raw) != 155 || raw[154] != byte(reason) {
+				t.Fatalf("invalid disposition at %d: %v", seq, err)
+			}
+			if i < deposits && (actions.Deposits[i].Request.Sequence != seq || actions.Deposits[i].Accepted) {
+				t.Fatalf("wrong bond disposition at %d", seq)
+			}
+		}
+	}
+}
+
+func TestPenaltyAccounting(t *testing.T) {
+	for _, tc := range []struct{ bond, rate, want uint64 }{
+		{1001, 0, 0}, {1001, 1, 1}, {1001, 50, 6}, {1001, 10000, 1001},
+		{^uint64(0), 50, 92233720368547759},
+	} {
+		s := newKeyRequestState(t)
+		s.SlashBPS = tc.rate
+		s.JailSeconds = 10
+		m := s.Members[1]
+		m.Bond = Bond{ActiveGwei: tc.bond, BidBalanceGwei: 100, PendingGwei: 7}
+		s.Custody = Custody{BondGwei: tc.bond, BidBalanceGwei: 100, UnpaidPrincipalGwei: 7}
+		s.Members[1] = m
+		if err := s.RestoreCommitments(); err != nil {
+			t.Fatal(err)
+		}
+		for _, kind := range []protocol.CommitResult{protocol.NoReveal, protocol.InvalidPayload} {
+			next, err := s.ApplyDiscipline(1, 100, 42, kind)
+			if err != nil {
+				t.Fatal(err)
+			}
+			member := next.Members[1]
+			slash, jail := tc.want, uint64(0)
+			if kind == protocol.NoReveal {
+				slash, jail = 0, 52
+			}
+			want := Custody{BondGwei: tc.bond - slash, UnpaidPrincipalGwei: 7, PendingPenaltyGwei: 100 + slash}
+			if next.Custody != want || member.ActiveGwei != want.BondGwei || member.BidBalanceGwei != 0 || member.PendingGwei != 7 || member.JailUntil != jail || member.SlashRestricted != (kind == protocol.InvalidPayload) {
+				t.Fatalf("%+v kind %d: %+v %+v", tc, kind, next.Custody, member)
+			}
+		}
+	}
+	if ValidAuction(100000, 1, 10001, 200000, 0) {
+		t.Fatal("slash exceeds active bond")
 	}
 }

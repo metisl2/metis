@@ -3,17 +3,21 @@ package node
 import (
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
 	"testing"
 
+	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/rpc"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 
 	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/execution"
 	"github.com/metisl2/metis/genesis"
+	"github.com/metisl2/metis/internal/telemetry"
 	"github.com/metisl2/metis/internal/testgenesis"
 	"github.com/metisl2/metis/protocol"
 	metisrpc "github.com/metisl2/metis/rpc"
@@ -26,7 +30,7 @@ func TestRequestPhaseAtHeight(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	m.MinBondGwei, m.MaxBondGwei, m.Economics.SlashGwei = 21000, 30000, 1
+	m.MinBondGwei, m.MaxBondGwei, m.Economics.SlashBPS = 21000, 30000, 1
 	m.Sequencers[1].BondGwei += 10
 	m.LiquidGwei -= 10
 	data, err := json.Marshal(m)
@@ -42,6 +46,9 @@ func TestRequestPhaseAtHeight(t *testing.T) {
 	client := f.rpcClient()
 	var code rpc.Error
 	var raw json.RawMessage
+	if err := client.CallContext(t.Context(), &raw, "metis_getKeyUsage", common.Hash{}); !errors.As(err, &code) || code.ErrorCode() != -32602 {
+		t.Fatal("zero KeyID must be invalid params", err)
+	}
 	if err := client.CallContext(t.Context(), &raw, "metis_getBeneficiaryReward"); !errors.As(err, &code) || code.ErrorCode() != -32601 {
 		t.Fatal("obsolete reward method is registered", err)
 	}
@@ -57,7 +64,7 @@ func TestRequestPhaseAtHeight(t *testing.T) {
 	txs = append(txs, f.createSequencer(40, 10, 100)...)
 	txs = append(txs, f.fundRewards(1, 2, 80_000_000)...)
 	normal := func(txs ...[]byte) {
-		f.block(consensus.Offer{Index: 1, Signer: f.other, Input: protocol.Input{BidGwei: 1, Transactions: txs}})
+		f.block(consensus.Offer{Index: 1, Signer: f.other, Input: protocol.Quote{BidGwei: 1, Transactions: txs}})
 	}
 	normal(txs...)
 	if requestAt(t, f.replica.native, 16).Status != state.Accepted {
@@ -86,7 +93,7 @@ func TestRequestPhaseAtHeight(t *testing.T) {
 			if err := client.CallContext(t.Context(), &config, "metis_getNativeConfig", h); err != nil {
 				t.Fatal(height, err)
 			}
-			if config.Head.H != height || config.MaxSequencers != 64 || config.LastSequencerIndex != 1 || config.MinBondGwei != 21000 ||
+			if config.Head.H != height || config.MaxSequencers != 64 || config.LastSequencerIndex == nil || *config.LastSequencerIndex != 1 || config.MinBondGwei != 21000 ||
 				(height == 0) != (config.ActiveSequencerIndices == nil) ||
 				(height > 0 && (config.AuctionID == nil || config.AuctionHeight == nil || *config.AuctionHeight != h || config.OpenTime == nil)) {
 				t.Fatal("inconsistent native config", height, config)
@@ -95,7 +102,11 @@ func TestRequestPhaseAtHeight(t *testing.T) {
 				t.Fatal("active set must use the parent of this signed Open", height, config.ActiveSequencerIndices)
 			}
 			var member *metisrpc.Sequencer
-			if err := client.CallContext(t.Context(), &member, "metis_getSequencer", "0x0", h); err != nil || member == nil || member.SequencerIndex != 0 || member.Registered != (height < 2) || member.Exiting != (height >= 2) || member.BidBalanceGwei != 20000 {
+			wantBalance := hexutil.Uint64(19999)
+			if height == 0 {
+				wantBalance = 20000
+			}
+			if err := client.CallContext(t.Context(), &member, "metis_getSequencer", "0x0", h); err != nil || member == nil || member.SequencerIndex != 0 || member.Registered != (height < 2) || member.Exiting != (height >= 2) || member.BidBalanceGwei != wantBalance {
 				t.Fatal("member zero", height, err)
 			}
 			for i, kind := range []uint8{protocol.TopUpBid, protocol.CreateSequencer, protocol.FundRewards} {
@@ -114,7 +125,7 @@ func TestRequestPhaseAtHeight(t *testing.T) {
 					t.Fatal("request identity", height, sequence, item)
 				}
 				if height < 4 {
-					if item.Phase != "queued" || item.Original == nil || item.Original.EnqueuedExecutionTime == 0 || item.Original.EnqueuedHeight != 2 || *item.DepositStatus != []hexutil.Uint64{5, 1, 1}[i] {
+					if item.Phase != "queued" || item.RejectionReason != nil || item.Original == nil || item.Original.EnqueuedExecutionTime == 0 || item.Original.EnqueuedHeight != 2 || *item.DepositStatus != []hexutil.Uint64{5, 1, 1}[i] {
 						t.Fatal("preserved tail", height, sequence, item)
 					}
 					continue
@@ -123,7 +134,7 @@ func TestRequestPhaseAtHeight(t *testing.T) {
 				if height == 5 {
 					statuses[1] = hexutil.Uint64(execution.DepositRefunded)
 				}
-				if item.Phase != "consumed" || item.Status != []hexutil.Uint64{1, 1, 2}[i] || *item.DepositStatus != statuses[i] {
+				if item.Phase != "consumed" || item.RejectionReason == nil || *item.RejectionReason != []string{"NONE", "BOND_BELOW_MINIMUM", "NONE"}[i] || item.Status != []hexutil.Uint64{1, 1, 2}[i] || *item.DepositStatus != statuses[i] {
 					t.Fatal("consumed disposition", height, sequence, item)
 				}
 			}
@@ -132,9 +143,19 @@ func TestRequestPhaseAtHeight(t *testing.T) {
 	check(client)
 	dir := t.TempDir()
 	copy := installed(t, dir, img)
-	for _, step := range f.steps {
-		if err := copy.Import(t.Context(), step.Record); err != nil {
+	metrics, err := telemetry.New(t.Context(), telemetry.Config{}, "full", io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer metrics.Close()
+	for i, step := range f.steps {
+		if err := copy.Import(metrics.Context(t.Context()), step.Record); err != nil {
 			t.Fatal(err)
+		}
+		if testutil.ToFloat64(metrics.KeyRefunds.WithLabelValues("refundable")) != []float64{0, 0, 0, 1, 1}[i] ||
+			testutil.ToFloat64(metrics.KeyRefunds.WithLabelValues("claimed")) != []float64{0, 0, 0, 0, 1}[i] ||
+			testutil.ToFloat64(metrics.KeyRejections.WithLabelValues("BOND_BELOW_MINIMUM")) != []float64{0, 0, 0, 1, 1}[i] {
+			t.Fatal("incorrect refund or rejection metrics", i+1)
 		}
 	}
 	if err := copy.Close(); err != nil {

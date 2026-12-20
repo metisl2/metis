@@ -264,7 +264,7 @@ For migrating and deploying joint L03/L04, it is required to submit `L2StateFina
 
 **Acceptance Focus**:
 
-- Parent state freeze: Key/Permission/Beneficiary and derived economic eligibility/regulatory restrictions, Genesis - at least one valid Seq
+- Authenticate all parent roles and eligibility inputs, including an empty registered list and an absent last index. Freeze the signed build time before choosing a source.
 - Derive every eligible member directly from the authenticated parent and signed Open. Compare to the declared set, reject omissions and duplicates, and test sparse permanent indices including 0 and 64. A positive BidBalance is unnecessary to bid zero.
 - Same H unique activity Attempt. Before signing the Open, freeze the public L1PublicationPlan, authenticated parent context, T_open/T_exec, independent deadline, and local P; no Bid. If closed safely after the attempt, retry with the same H. The count of durability does not reset; Jail only allows access based on the frozen T_open.
 - Bid collection verification and selected Reveal full delivery/execution verification are carried out in phases; there is no requirement for all bidders to Reveal in advance, nor is there any delay in pre-Bid authentication for publicly sourced and authorized bids
@@ -748,10 +748,11 @@ The Ethereum AcceptedRange from H101 to H103 must cover two consensus-specific s
 
 ### A.2 Penalties/Automatic Treasury Settlement Conservation
 
-`Bond_before = 1,200 Gwei`, `MinBond = 1,000 Gwei`, current H unique penalty amount `100 Gwei`. When INVALID_PAYLOAD is completed:
+With `Bond_before = 1,200 Gwei`, `MinBond = 1,000 Gwei`, `SlashBPS = 500` and a signed winning price of 40 Gwei, INVALID_PAYLOAD charges 60 Gwei of Bond and 40 Gwei of BidBalance.
 
 ```text
-Bond_after               = 1,100 Gwei
+Bond_after               = 1,140 Gwei
+BidBalance_after         = BidBalance_before - 40 Gwei
 PendingTreasuryPenalty   = PendingTreasuryPenalty_before + 100 Gwei
 ConsensusCustody_after   = ConsensusCustody_before
 EVM.Treasury_after       = EVM.Treasury_before
@@ -1062,9 +1063,9 @@ Appendix D defines 79 valid acceptance cases in V01–V81, with V14 and V49 rema
 ##### V15 | Genesis/Discontinued
 
 - fresh-genesis: Independent certified network identity, initial supply, and the authoritative starting point for native/EL; legacy-migrate: Creates a similarly secure independent Genesis based on §11.
-- The only valid Validator Key/Beneficiary, at least one Sequencer that meets the §5.2.1 bidding criteria under the initial native configuration and is eligible to bid zero, the approved L2OperationsVault code and its nonzero owner, and the legitimate code and nonzero Owner of L2FeeLedger, and the initial OperationsVault, Ledger, Hub and Treasury Owners and their actual permissions; an initial Bond that meets the standards but without permission, no valid Key, under regulatory restrictions, or below MinBond cannot serve as the only bidding entity to pass the initial validation. The core authorization of OperationsVault does not depend on the bridge being enabled. Actual signed Bids are still checked according to the first Open.
-- Safe shutdown occurs when no valid Bond/permissions are available; only when all users are in Jail and other qualifications are met can T_open for new attempts be restored after the deadline, independent of any new blocks being created first
-- There is no Validator self-build or exemption from penalty for the last person.
+- Require the unique Validator key and beneficiary, approved OperationsVault and Fee Ledger code and nonzero Owners, Hub and Treasury authority and independently backed supply. Recheck these requirements with the bridge disabled.
+- Test explicit empty Fresh registration, omission, null, low Bond, historical exit, empty eligibility, reopening and snapshot recovery. Verify first allocation at zero and permanent index exhaustion. Preserve historical principal and withdrawals.
+- A Validator NORMAL requires proof that nobody qualifies at the signed OpenTime. Test jail expiry before and at equality. An eligible offline member requires auction retries at identical height and roots. The last member remains liable for all penalties.
 
 #### D.3 L1 Source, Complete Proof, and Bridge Safety
 

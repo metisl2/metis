@@ -199,6 +199,9 @@ func (s *BidState) checkSnapshotLedger(rows []LedgerLeaf) error {
 }
 
 func (r RequestRecord) checkSnapshotKind() error {
+	if !r.ValidRejection() {
+		return errors.New("invalid request rejection reason")
+	}
 	if (r.PendingSinceH|r.ExpiresAtH != 0 || r.Status == PendingKey || r.Status == Cancelled || r.Status == Expired) &&
 		(!(protocol.HubRequest{Kind: r.Kind}).KeyRequest() || !r.hasKeyDeadline()) {
 		return errors.New("invalid snapshot request deadline")
@@ -263,7 +266,7 @@ func MemberNamespace(ns uint16) bool {
 // RestoreMembers replaces the genesis reverse index before installing the snapshot.
 // A rotated genesis key may have been reassigned to a different member.
 func (s *BidState) RestoreMembers(members []Member) error {
-	if len(members) == 0 || uint64(len(members))-1 != s.LastSequencerIndex {
+	if (len(members) != 0) != s.HasSequencerIndex || len(members) > 0 && uint64(len(members))-1 != s.LastSequencerIndex {
 		return errors.New("incomplete permanent member history")
 	}
 	for _, m := range s.Members {

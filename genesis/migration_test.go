@@ -81,6 +81,14 @@ func fixtureInventory(alloc types.GenesisAlloc) (map[common.Address]*migrationAc
 }
 
 func TestFinalizedMigration(t *testing.T) {
+	checkFinalizedMigration(t, false)
+}
+
+func TestMigrationWithoutRegisteredMembers(t *testing.T) {
+	checkFinalizedMigration(t, true)
+}
+
+func checkFinalizedMigration(t *testing.T, allExiting bool) {
 	legacyHolder := common.HexToAddress("0xF7Edc8FA1eCc32967F827C9043FcAe6ba73afA5c")
 	m, err := jsonfile.Read[Manifest](manifestPath)
 	if err != nil {
@@ -88,6 +96,9 @@ func TestFinalizedMigration(t *testing.T) {
 	}
 	m.ExecutionGenesisHeight = 41
 	m.Instance = crypto.Keccak256Hash([]byte("M9 controlled network"))
+	if allExiting {
+		m.Instance = crypto.Keccak256Hash([]byte("M9 controlled network with historical exits"))
+	}
 	signFixtureNetwork(t, &m)
 	route := BridgeDeployment{common.HexToAddress("0x1234"), common.HexToHash("0x1111")}
 	authority, err := jsonfile.Read[l1source.Authority](authorityPath)
@@ -139,6 +150,9 @@ func TestFinalizedMigration(t *testing.T) {
 	m.LiquidGwei -= principal
 	m.Migration = &ref
 	ref.HistoricalExitRefs = map[uint64]string{1: "fixture/confirmed-owner-exit"}
+	if allExiting {
+		ref.HistoricalExitRefs[0] = "fixture/first-owner-exit"
+	}
 	m.LiquidGwei += m.Sequencers[1].BondGwei - (m.MinBondGwei - 1)
 	m.Sequencers[1].BondGwei = m.MinBondGwei - 1
 	target, err := executionGenesis(m, fresh.origin, "../contracts/out")
@@ -283,7 +297,11 @@ func TestFinalizedMigration(t *testing.T) {
 		t.Fatal(err)
 	}
 	historical := initial.Members[1]
-	if initial.LastSequencerIndex != 1 || !slices.Equal(initial.Registered, []uint64{0}) || historical.ActiveGwei != 999 || funding != 22044 || m.LiquidGwei != 999998956 || !historical.Exiting || historical.Exited || historical.PendingGwei != 4 {
+	wantRegistered := []uint64{0}
+	if allExiting {
+		wantRegistered = nil
+	}
+	if !initial.HasSequencerIndex || initial.LastSequencerIndex != 1 || !slices.Equal(initial.Registered, wantRegistered) || historical.ActiveGwei != 999 || funding != 22044 || m.LiquidGwei != 999998956 || !historical.Exiting || historical.Exited || historical.PendingGwei != 4 {
 		t.Fatalf("historical bond discipline differs: %+v", historical)
 	}
 	if err := initial.RestoreCommitments(); err != nil || common.Hash(initial.Tree.Root()) != img.Commitments.ConsensusStateRoot {
@@ -292,7 +310,11 @@ func TestFinalizedMigration(t *testing.T) {
 	if img.Commitments.ExecutionBlockHash != sealed.Hash() {
 		t.Fatal("sealed header differs")
 	}
-	if out := os.Getenv("M9_VECTOR_DIR"); out != "" {
+	out := os.Getenv("M9_VECTOR_DIR")
+	if allExiting {
+		out = os.Getenv("M9_EXIT_VECTOR_DIR")
+	}
+	if out != "" {
 		write("commitments.json", img.Commitments)
 		write("records.json", img.Records)
 		for _, name := range []string{"manifest.json", "commitments.json", "records.json", "state-delta.json", "source.l2state", "baseline.l2state"} {
@@ -326,6 +348,9 @@ func TestFinalizedMigration(t *testing.T) {
 	}
 	if err := img.VerifyBase(installed); err != nil {
 		t.Fatal(err)
+	}
+	if allExiting {
+		return
 	}
 	for j := range changes {
 		if changes[j].Address != legacyController {

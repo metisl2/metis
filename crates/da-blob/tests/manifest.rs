@@ -68,3 +68,117 @@ fn packed_manifest_abi_and_batch_id() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn validator_reentry_batch() -> Result<()> {
+    use metis_da_blob::{BLOB_BYTES, blob_versioned_hash, manifest::MAX_BATCH_BYTES};
+    use metis_protocol::{
+        normal::{Production, ReplayRecord},
+        signature_batch::{append_auth_height, initial_auth_list_commitment},
+    };
+    use ssz::Encode;
+    use std::process::Command;
+
+    fn load(path: &str) -> Result<Vec<u8>> {
+        let output = Command::new("gzip").args(["-dc", path]).output()?;
+        anyhow::ensure!(output.status.success(), "cannot read {path}");
+        Ok(output.stdout)
+    }
+    let history: serde_json::Value =
+        serde_json::from_slice(&load("../../spec/testvectors/production/reentry.json.gz")?)?;
+    let manifest: BatchManifest = serde_json::from_value(history["Batch"].clone())?;
+    let blob = load("../../spec/testvectors/da/reentry.blob.gz")?;
+    let blob: &[u8; BLOB_BYTES] = blob.as_slice().try_into()?;
+    let hash = blob_versioned_hash(blob)?;
+    let mut obligations = Vec::new();
+    let mut activated = None;
+    let mut count = 0;
+    manifest.bind_replay(
+        manifest.id(),
+        (&[hash], std::slice::from_ref(blob)),
+        MAX_BATCH_BYTES,
+        |inputs| {
+            let step = &history["Steps"][count];
+            let raw: Bytes = serde_json::from_value(step["Record"].clone())?;
+            let signed = ReplayRecord::decode_canonical(&raw)?;
+            assert_eq!(inputs.as_ssz_bytes(), signed.replay.as_ssz_bytes());
+            let h = inputs.header.height;
+            let expected: Vec<B256> = serde_json::from_value(step["AuthStatementRoots"].clone())?;
+            let actual = inputs.auth_roots()?;
+            assert_eq!(
+                actual,
+                expected.into_iter().map(|v| v.0).collect::<Vec<_>>()
+            );
+            match (&inputs.body.production, h) {
+                (Production::Auction(a), 1) => assert_eq!(a.bid.sequencer_index, 0),
+                (Production::Validator(_), 2 | 3) => assert_eq!(actual.len(), 1),
+                (Production::Validator(_), 4) => {
+                    // The only dictionary entry opens the PoP, independently
+                    // of the one role signature on the self-built record.
+                    assert_eq!(signed.signatures.len(), 1);
+                    assert_eq!(actual.len(), 2);
+                    let keys: Vec<_> = inputs.normal_reveal_keys()?.collect();
+                    assert_eq!(keys.len(), 1);
+                    let reveal = &signed.key_reveal_witnesses[0];
+                    assert_eq!(keys[0], (reveal.reveal.algorithm, reveal.reveal.key_id));
+                    activated = Some(keys[0].1);
+                }
+                (Production::Auction(a), 5) => {
+                    assert_eq!(signed.signatures.len(), 2);
+                    assert_eq!(actual.len(), 2);
+                    assert_eq!((a.bid.sequencer_index, a.bid.amount), (1, 0));
+                    assert_eq!(Some(a.bid.sequencer_key_id), activated);
+                }
+                _ => anyhow::bail!("unexpected source at H{h}"),
+            }
+            obligations.push((h, actual));
+            count += 1;
+            Ok(())
+        },
+    )?;
+    assert_eq!(count, 5);
+    assert_eq!(
+        obligations.iter().map(|(_, r)| r.len()).collect::<Vec<_>>(),
+        [2, 1, 1, 2, 2]
+    );
+
+    // H4 and H5 each authenticate two statements, with different roles.
+    // Recompute the BatchID so rejection requires checking the replay itself.
+    let version = metis_protocol::ReplaySchedule::client(manifest.network_instance_id)
+        .open_rules(manifest.start_execution_time)?
+        .protocol_version;
+    let initial = initial_auth_list_commitment(
+        manifest.network_instance_id,
+        version,
+        manifest.start_height,
+        manifest.end_height,
+        manifest.parent_block_id,
+    );
+    let commitment = |order: [usize; 5]| {
+        obligations
+            .iter()
+            .zip(order)
+            .try_fold(initial, |prior, ((height, _), i)| {
+                append_auth_height(prior, *height, &obligations[i].1)
+            })
+    };
+    assert_eq!(commitment([0, 1, 2, 3, 4])?, manifest.auth_list_commitment);
+    let changed = BatchManifest {
+        auth_list_commitment: commitment([0, 1, 2, 4, 3])?,
+        ..manifest
+    };
+    assert_ne!(changed.id(), manifest.id());
+    let err = changed
+        .bind_replay(
+            changed.id(),
+            (&[hash], std::slice::from_ref(blob)),
+            MAX_BATCH_BYTES,
+            |_| Ok(()),
+        )
+        .unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "batch replay commitment or terminal identity mismatch"
+    );
+    Ok(())
+}

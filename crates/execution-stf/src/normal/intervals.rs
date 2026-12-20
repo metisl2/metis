@@ -18,11 +18,11 @@ fn first_normal_after_activation() -> Result<()> {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../spec/testvectors/wallet-interval");
     let archive = archive::Fixture::open(path.join("history.tar.gz"), None)?;
     let record = ReplayRecord::decode_canonical(&archive.read("8.ssz")?)?;
-    let parent = &record.open.parent;
-    let instance = record.open.network_instance_id;
+    let parent = &record.body.context.parent;
+    let instance = record.body.context.network_instance_id;
     let header: Header = decode_exact(&archive.read("8.header.rlp")?)?;
     assert_eq!(header.hash_slow().0, record.header.execution_hash);
-    assert_eq!(header.timestamp, record.open.execution_time);
+    assert_eq!(header.timestamp, record.body.context.execution_time);
     let witness = archive.read("8.witness.rlp")?;
     let el = ParentExecution::open(
         WitnessSections::decode(&witness)?.execution,
@@ -46,7 +46,7 @@ fn first_normal_after_activation() -> Result<()> {
                 parent_execution_time: el.header.timestamp,
             },
             validator,
-            |bid| native.bidder(bid, record.open.open_time),
+            |bid| native.bidder(bid, record.body.context.open_time),
             &record.signatures(),
             keys,
         )
@@ -179,7 +179,11 @@ fn installed_schedule_history() -> Result<()> {
     let parent_plan = initial.value_root(&authority, release.rules[0].auth_version.0)?;
     let before = &release.steps[0];
     let raw = bytes(&before["Record"])?;
-    let genesis = ReplayRecord::decode_canonical(&raw)?.open.parent;
+    let genesis = ReplayRecord::decode_canonical(&raw)?
+        .replay
+        .body
+        .context
+        .parent;
     let mut replay = RangeReplay::from_genesis(genesis, identity, None, authority, &evidence)?;
     assert_eq!(identity.instance, release.instance);
     let first = replay
@@ -215,8 +219,8 @@ fn installed_schedule_history() -> Result<()> {
     assert_eq!(replay.head(), &parent);
     let record = ReplayRecord::decode_canonical(&raw)?;
     let h: Header = decode_exact(&header)?;
-    assert_eq!(record.open.parent, parent);
-    assert_eq!(record.open.publication_plan, parent_plan);
+    assert_eq!(record.body.context.parent, parent);
+    assert_eq!(record.body.context.publication_plan, parent_plan);
     assert_eq!(record.header.execution_time, h.timestamp);
     assert_eq!(
         h.timestamp,
@@ -227,7 +231,7 @@ fn installed_schedule_history() -> Result<()> {
             .timestamp
     );
     assert_eq!(
-        record.open.protocol_version,
+        record.body.context.protocol_version,
         release.schedule.version_at(h.timestamp)
     );
     assert!(release.schedule.rules_at(h.timestamp).is_err());
@@ -251,7 +255,7 @@ fn installed_schedule_history() -> Result<()> {
     // committed V2 prefix and the date already present in the signed Open.
     let public = metis_protocol::proof_artifact::schedule_commitment(
         &release.schedule,
-        record.open.protocol_version,
+        record.body.context.protocol_version,
     )?;
     let prefix = release.witness_prefix(initial.time, &record)?;
     let verified = metis_protocol::ReplaySchedule::from_witness(
@@ -366,7 +370,11 @@ fn predeploy_fork_history() -> Result<()> {
     let initial = metis_protocol::l1::authenticate(&authority, &evidence)?;
     let first = &release.steps[0];
     let raw = bytes(&first["Record"])?;
-    let genesis = ReplayRecord::decode_canonical(&raw)?.open.parent;
+    let genesis = ReplayRecord::decode_canonical(&raw)?
+        .replay
+        .body
+        .context
+        .parent;
     let mut replay = RangeReplay::from_genesis(genesis, identity, None, authority, &evidence)?;
     replay
         .advance(
@@ -387,7 +395,7 @@ fn predeploy_fork_history() -> Result<()> {
     )?;
     for (i, step) in release.steps.iter().enumerate().skip(1) {
         let record = ReplayRecord::decode_canonical(&bytes(&step["Record"])?)?;
-        assert_eq!(record.open.parent, parent);
+        assert_eq!(record.body.context.parent, parent);
         let h: Header = decode_exact(&bytes(&step["Header"])?)?;
         assert_eq!(h.hash_slow().0, record.header.execution_hash);
         if i < 3 {
@@ -395,7 +403,7 @@ fn predeploy_fork_history() -> Result<()> {
             parent = record.header.head(h.number, h.state_root.0);
             continue;
         }
-        assert_eq!(h.timestamp, record.open.execution_time);
+        assert_eq!(h.timestamp, record.body.context.execution_time);
         let witness = bytes(&step["Witness"])?;
         let sections = WitnessSections::decode(&witness)?;
         let execution = sections.execution;

@@ -134,13 +134,18 @@ func (e *rpcEndpoints) server(c RPCConfig, apis []gethrpc.API, modules []string)
 }
 
 func (s *service) serveRPC(ctx context.Context, dir string, c RPCConfig) (func(), error) {
+	if s.role == GatewayRole && s.mesh == nil {
+		if c.HTTP && !net.ParseIP(c.HTTPAddr).IsLoopback() || c.WS && !net.ParseIP(c.WSAddr).IsLoopback() {
+			return nil, errors.New("private gateway RPC requires IPC or a loopback IP")
+		}
+	}
 	if err := c.validate(); err != nil {
 		return nil, err
 	}
 	var events metisrpc.Subscriptions
 	var endpoints rpcEndpoints
 	apis := metisrpc.APIs(s.node.InstalledView, s.openRPCState, s.pool, wallClock{}, &events)
-	if s.observer || s.role == SequencerRole {
+	if s.observer || s.role == SequencerRole || s.role == GatewayRole && s.mesh == nil {
 		apis = append(apis, gethrpc.API{Namespace: "metis", Service: keyRevealRPC{s}})
 	}
 	start, err := endpoints.prepare(ctx, dir, c, apis, s.metrics.ObserveHTTP)

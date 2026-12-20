@@ -20,8 +20,8 @@ fn signed_normal_vector() {
     assert_eq!(record.as_ssz_bytes(), bytes);
     let commitments: serde_json::Value =
         serde_json::from_str(include_str!("../../../spec/genesis/commitments.json")).unwrap();
-    let parent = &record.open.parent;
-    assert_eq!((parent.h, parent.e, record.open.height), (0, 0, 1));
+    let parent = &record.body.context.parent;
+    assert_eq!((parent.h, parent.e, record.body.context.height), (0, 0, 1));
     for (actual, field) in [
         (parent.block_id, "GenesisBlockID"),
         (parent.consensus_root, "ConsensusStateRoot"),
@@ -46,18 +46,18 @@ fn signed_normal_vector() {
         hex::decode(role["Key"].as_str().unwrap().strip_prefix("0x").unwrap()).unwrap()
     };
     let validator = key(&manifest["Validator"]);
-    assert_eq!(record.winner.bid.sequencer_index, 0);
+    assert_eq!(record.body.auction().unwrap().bid.sequencer_index, 0);
     for (tag, root, sig, signer) in [
         (
             b"METIS_BLOCK_SIGN".as_slice(),
             record.header.tree_hash_root(),
-            &record.signature,
+            &record.signatures[1],
             &validator,
         ),
         (
             b"METIS_BID_SIGN",
-            record.winner.bid.tree_hash_root(),
-            &record.winner.signature,
+            record.body.auction().unwrap().bid.tree_hash_root(),
+            &record.signatures[0],
             &key(&manifest["Sequencers"][0]),
         ),
     ] {
@@ -66,38 +66,49 @@ fn signed_normal_vector() {
     let input = Input::from_ssz_bytes(&record.original_input).unwrap();
     assert_eq!(input.as_ssz_bytes().as_slice(), &record.original_input[..]);
     assert_eq!(input.transactions.len(), 4);
-    assert_eq!(input.bid_gwei, record.winner.bid.amount);
     assert_eq!(
-        record.body.decision_window_start,
-        record.selection.signed_time
+        record.body.auction().unwrap().decision_window_start,
+        record.body.auction().unwrap().selection.signed_time
     );
     assert_eq!(
-        record.winner.descriptor,
+        record.body.auction().unwrap().descriptor,
         ObjectDescriptor::new(1, 1, &record.original_input)
     );
     assert_eq!(
         payload_commitment(
-            Hash(record.winner.bid.auction_id),
-            record.winner.descriptor,
+            Hash(record.body.auction().unwrap().bid.auction_id),
+            record.body.auction().unwrap().descriptor,
             &[]
         )
         .0,
-        record.body.payload
+        record.body.auction().unwrap().bid.payload
     );
-    assert_eq!(record.winner.bid.payload, record.body.payload);
-    assert_eq!(record.body.execution_hash, record.header.execution_hash);
-    assert_eq!(record.open.as_ssz_bytes().len(), 324);
-    assert_eq!(record.open.parent.as_ssz_bytes().len(), 152);
     assert_eq!(
-        record.open.protocol_version,
+        record.body.auction().unwrap().bid.execution_hash,
+        record.header.execution_hash
+    );
+    assert_eq!(
+        record
+            .body
+            .auction()
+            .unwrap()
+            .open(&record.body.context)
+            .as_ssz_bytes()
+            .len(),
+        324
+    );
+    assert_eq!(record.body.context.parent.as_ssz_bytes().len(), 152);
+    assert_eq!(
+        record.body.context.protocol_version,
         serde_json::from_value(manifest["ProtocolVersion"].clone()).unwrap()
     );
-    assert_eq!(record.header.execution_time, record.open.execution_time);
+    assert_eq!(
+        record.header.execution_time,
+        record.body.context.execution_time
+    );
     assert!(record.header.time >= record.header.execution_time);
-    assert_eq!(record.body.open_root, record.open.tree_hash_root().0);
-    let winner = record.winner.bid.id();
-    assert_eq!(record.selection.winning_bid, winner);
-    assert_eq!(record.body.selection_root, record.selection.id());
+    let winner = record.body.auction().unwrap().bid.id();
+    assert_eq!(record.body.auction().unwrap().selection.winning_bid, winner);
     assert_eq!(record.body.tree_hash_root().0, record.header.body_root);
     fn priced_body(wire: Vec<u8>, offset: usize) -> Vec<u8> {
         let mut legacy = wire[..128].to_vec();
@@ -108,11 +119,12 @@ fn signed_normal_vector() {
             .copy_from_slice(&((old_offset + 4) as u32).to_le_bytes());
         legacy
     }
-    let legacy = priced_body(record.body.as_ssz_bytes(), 137);
+    assert_eq!(record.body.context.as_ssz_bytes().len(), 292);
+    let legacy = priced_body(record.body.as_ssz_bytes(), 292);
     assert!(ResultBody::from_ssz_bytes(&legacy).is_err());
     assert_eq!(
         record.header.execution_hash,
-        record.winner.bid.execution_hash
+        record.body.auction().unwrap().bid.execution_hash
     );
     // The second signed Result and its Open reference the first BlockID.
     let id = metis_protocol::derive_block_id(metis_protocol::HeaderRoot(Hash(
@@ -126,12 +138,12 @@ fn signed_normal_vector() {
     signing::signature(
         b"METIS_BLOCK_SIGN",
         second.header.tree_hash_root().0,
-        &second.signature,
+        &second.signatures[1],
         &validator,
     );
-    assert_eq!(second.open.height, 2);
+    assert_eq!(second.body.context.height, 2);
     assert_eq!(id.0.0, second.header.parent_id);
-    assert_eq!(id.0.0, second.open.parent.block_id);
+    assert_eq!(id.0.0, second.body.context.parent.block_id);
 }
 #[test]
 fn witness_sections_require_a_complete_four_item_list() {
@@ -179,16 +191,15 @@ fn candidate_layout() {
         ("0800000009000000010203", 2, 0),
         ("", 0, 1),
     ] {
-        let mut raw = hex::decode("01000000000000001000000010000000").unwrap();
+        let mut raw = hex::decode("0800000008000000").unwrap();
         raw.extend(hex::decode(suffix).unwrap());
-        raw[12] = raw.len() as u8;
+        raw[4] = raw.len() as u8;
         if reveals == 1 {
             raw.extend(7u64.to_le_bytes());
             raw.extend(1u16.to_le_bytes());
             raw.extend([0; 64]);
         }
         let input = Input::from_ssz_bytes(&raw).unwrap();
-        assert_eq!(input.bid_gwei, 1);
         assert_eq!(input.transactions.len(), count);
         assert_eq!(input.key_reveals.len(), reveals);
         assert_eq!(input.as_ssz_bytes(), raw);
@@ -205,8 +216,8 @@ fn candidate_layout() {
 #[test]
 fn candidate_transaction_limit() {
     for n in [65536u32, 65537] {
-        let mut raw = hex::decode("010000000000000010000000").unwrap();
-        raw.extend((16 + 5 * n).to_le_bytes());
+        let mut raw = hex::decode("08000000").unwrap();
+        raw.extend((8 + 5 * n).to_le_bytes());
         for i in 0..n {
             raw.extend((4 * n + i).to_le_bytes());
         }

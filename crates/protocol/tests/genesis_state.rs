@@ -62,6 +62,35 @@ fn verify_migration_genesis_records() {
     );
 }
 
+#[test]
+fn verify_all_exiting_genesis() {
+    verify_records(
+        include_str!("../../../spec/testvectors/migration/all-exiting/manifest.json"),
+        include_str!("../../../spec/testvectors/migration/all-exiting/commitments.json"),
+        include_str!("../../../spec/testvectors/migration/all-exiting/records.json"),
+    );
+}
+
+#[test]
+fn verify_empty_genesis() {
+    let data = std::process::Command::new("gzip")
+        .arg("-dc")
+        .arg(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../spec/testvectors/production/cold.json.gz"),
+        )
+        .output()
+        .unwrap();
+    assert!(data.status.success());
+    let cold: Value = serde_json::from_slice(&data.stdout).unwrap();
+    assert_eq!(cold["Manifest"]["Sequencers"], serde_json::json!([]));
+    verify_records(
+        &cold["Manifest"].to_string(),
+        &cold["Genesis"].to_string(),
+        &cold["Records"].to_string(),
+    );
+}
+
 fn verify_records(manifest: &str, commitments: &str, records: &str) {
     let manifest: Value = serde_json::from_str(manifest).unwrap();
     let commitments: Value = serde_json::from_str(commitments).unwrap();
@@ -70,12 +99,15 @@ fn verify_records(manifest: &str, commitments: &str, records: &str) {
     let expected = bytes(&commitments["ConsensusStateRoot"]);
     let mut namespaces = std::collections::BTreeSet::new();
     let members = manifest["Sequencers"].as_array().unwrap();
-    let last = members.len() as u64 - 1;
+    let count = members.len() as u64;
     let exit = &manifest["Migration"]["HistoricalExitRefs"];
-    let reg: Vec<_> = (0..=last)
+    let reg: Vec<_> = (0..count)
         .filter(|i| exit.get(i.to_string()).is_none())
         .collect();
-    assert!(!reg.is_empty() && reg.len() <= 64);
+    assert!(reg.len() <= 64);
+    if manifest.get("Migration").is_none() {
+        assert_eq!(reg.len(), members.len());
+    }
     let minimum = manifest["MinBondGwei"].as_u64().unwrap();
     let max_bid = manifest["MaxBidGwei"].as_u64().unwrap();
     let max_bond = manifest["MaxBondGwei"].as_u64().unwrap();
@@ -85,14 +117,10 @@ fn verify_records(manifest: &str, commitments: &str, records: &str) {
             && minimum < max_bond
             && max_bid > 0
             && boost <= 2000
-            && manifest["Economics"]["SlashGwei"].as_u64().unwrap() <= minimum
-    );
-    assert!(
-        reg.iter()
-            .any(|&i| members[i as usize]["BondGwei"].as_u64().unwrap() >= minimum)
+            && manifest["Economics"]["SlashBPS"].as_u64().unwrap() <= 10_000
     );
     let principal = manifest["Migration"]["Principals"].as_array();
-    let pending: Vec<_> = (0..=last)
+    let pending: Vec<_> = (0..count)
         .map(|i| {
             principal
                 .into_iter()
@@ -122,7 +150,7 @@ fn verify_records(manifest: &str, commitments: &str, records: &str) {
         let widths: &[usize] = match ns {
             31 => &[8],
             32 => &[],
-            18 => &[32, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 1, 1, 20, 20],
+            18 => &[32, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 1, 1, 20, 20, 1],
             19 => &[8],
             20 => &[8, 8],
             3 => &[32, 20],
@@ -137,7 +165,7 @@ fn verify_records(manifest: &str, commitments: &str, records: &str) {
             15 | 16 => &[8; 5],
             9 => &[],
             22 => &[2, 32],
-            28 => &[128],
+            28 => &[512],
             _ => panic!("unknown genesis namespace"),
         };
         let value_root = if ns == 32 {
@@ -215,7 +243,7 @@ fn verify_records(manifest: &str, commitments: &str, records: &str) {
                     assert_eq!(manifest["LiquidGwei"], 999_998_956);
                 }
             }
-            10 => assert_eq!(value, last.to_le_bytes()),
+            10 => assert_eq!(value, count.checked_sub(1).unwrap().to_le_bytes()),
             18 => {
                 let seq = u64::from_le_bytes(key.as_slice().try_into().unwrap());
                 let p = &principal.unwrap()[(seq - 1) as usize];
@@ -237,6 +265,7 @@ fn verify_records(manifest: &str, commitments: &str, records: &str) {
                         vec![2, 3],
                         bytes(&p["Applicant"]),
                         bytes(&p["Recipient"]),
+                        vec![0], // Imported principal has no rejection reason.
                     ]
                     .concat()
                 );
@@ -261,7 +290,7 @@ fn verify_records(manifest: &str, commitments: &str, records: &str) {
         }
         if ns == 28 {
             assert!(key.is_empty());
-            assert_eq!(value, [0u8; 128]);
+            assert_eq!(value, [0u8; 512]);
         }
         if ns == 15 {
             assert_eq!(
@@ -303,6 +332,10 @@ fn verify_records(manifest: &str, commitments: &str, records: &str) {
     assert!(namespaces.remove(&(29, vec![])));
     assert!(namespaces.remove(&(32, vec![])));
     for ns in 3..=17 {
+        if ns == 10 && members.is_empty() {
+            assert!(!namespaces.contains(&(10, vec![])));
+            continue;
+        }
         if matches!(ns, 4 | 5 | 11 | 12) {
             for index in 0..manifest["Sequencers"].as_array().unwrap().len() as u64 {
                 assert!(namespaces.remove(&(ns, index.to_le_bytes().to_vec())));

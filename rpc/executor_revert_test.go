@@ -66,7 +66,7 @@ func TestArchivedBatchGasRollback(t *testing.T) {
 			break
 		}
 	}
-	var input protocol.Input
+	var input protocol.CandidateInput
 	if err := protocol.UnmarshalSSZ(&input, rec.OriginalInput); err != nil || len(input.Transactions) != 2 {
 		t.Fatal("invalid signed transaction list", err)
 	}
@@ -113,7 +113,7 @@ func TestArchivedBatchGasRollback(t *testing.T) {
 	execute := func(raws [][]byte) (*execution.Candidate, error) {
 		branch := input
 		branch.Transactions = raws
-		run, err := node.PreExecuteNormal(t.Context(), &rec.Open, rec.Winner.Bid.SequencerIndex, &branch)
+		run, err := node.PreExecuteNormal(t.Context(), &rec.Open, rec.Winner.Bid.SequencerIndex, &protocol.Quote{BidGwei: rec.Winner.Bid.Amount, CandidateInput: branch})
 		if err != nil {
 			return nil, err
 		}

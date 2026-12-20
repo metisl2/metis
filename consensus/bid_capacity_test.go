@@ -173,7 +173,7 @@ func TestBidUpdateCapacity(t *testing.T) {
 		p.Members[index] = state.Member{Permission: true, ActiveGwei: 10, Key: keys[index].Record(protocol.NetworkInstanceID(o.NetworkInstanceID)), BidBalanceGwei: 300}
 		const firstRejectedAmountGwei = 5
 		for amount := uint64(1); amount <= firstRejectedAmountGwei; amount++ {
-			input, err := protocol.MarshalSSZ(&protocol.Input{BidGwei: amount})
+			input, err := protocol.MarshalSSZ(&protocol.CandidateInput{})
 			if err != nil {
 				t.Fatal(err)
 			}

@@ -25,18 +25,31 @@ contract RequestHubTest is Test {
     function setUp() external {
         hub = new L2RequestHub(address(this), bytes32(uint256(1)), 0);
         for (uint64 i; i < hub.QUEUE_CAPACITY() / 2; ++i) {
-            hub.restoreSequencer(i + 1);
+            hub.setParameters(i + 1, [uint64(1), 0, 0, 0, 0]);
         }
+    }
+
+    function testUnknownGovernanceMemberDoesNotAllocate() external {
+        uint64 before = hub.allocated();
+        vm.expectRevert(L2RequestHub.UnauthorizedMember.selector);
+        hub.authorizeSequencer(0, true);
+        vm.expectRevert(L2RequestHub.UnauthorizedMember.selector);
+        hub.authorizeSequencer(0, false);
+        vm.expectRevert(L2RequestHub.UnauthorizedMember.selector);
+        hub.restoreSequencer(0);
+        vm.expectRevert(L2RequestHub.UnauthorizedMember.selector);
+        hub.forceRemoveSequencer(0);
+        assertEq(hub.allocated(), before);
     }
 
     function testFullQueuePreservesFrontier() external {
         uint64 capacity = 128;
         assertEq(hub.QUEUE_CAPACITY(), capacity);
         for (uint64 i = hub.allocated(); i < capacity; ++i) {
-            assertEq(hub.restoreSequencer(i + 1), i + 1);
+            assertEq(hub.setParameters(i + 1, [uint64(1), 0, 0, 0, 0]), i + 1);
         }
         vm.expectRevert(L2RequestHub.RequestQueueFull.selector);
-        hub.restoreSequencer(1);
+        hub.setParameters(1, [uint64(1), 0, 0, 0, 0]);
         assertEq(hub.allocated(), capacity);
         assertEq(hub.exported(), 0);
         vm.expectRevert(Unauthorized.selector);
@@ -50,7 +63,7 @@ contract RequestHubTest is Test {
             assertEq(r.entity, i + 1);
             assertEq(r.applicant, address(this));
         }
-        assertEq(hub.restoreSequencer(1), capacity + 1);
+        assertEq(hub.setParameters(1, [uint64(1), 0, 0, 0, 0]), capacity + 1);
     }
 }
 
@@ -211,14 +224,32 @@ contract FundedRequestTest is Test {
     }
 
     function testHubCapacityAndOrderedExport() external {
-        for (uint64 i; i < 125; ++i) hub.restoreSequencer(0);
+        for (uint64 i; i < 117; ++i) hub.restoreSequencer(0);
         hub.authorizeSequencerCreation(address(this));
         hub.createSequencer{value: 2 gwei}(address(this), address(this), keccak256("create"), 2, 0);
         vm.deal(L2_TREASURY, 3 gwei);
         vm.prank(L2_TREASURY);
         hub.fundRewards{value: 3 gwei}();
-        assertEq(hub.topUpBid{value: 5 gwei}(0), 128);
+        assertEq(hub.topUpBid{value: 5 gwei}(0), 120);
+        vm.deal(L2_TREASURY, 3 gwei);
+        vm.expectRevert(L2RequestHub.RequestQueueFull.selector);
+        vm.prank(L2_TREASURY);
+        hub.fundRewards{value: 3 gwei}();
+        assertEq(L2_TREASURY.balance, 3 gwei);
+        assertEq(hub.authorizeSequencer(0, true), 121);
+        assertEq(hub.authorizeSequencer(0, false), 122);
+        assertEq(hub.restoreSequencer(0), 123);
+        assertEq(hub.forceRemoveSequencer(0), 124);
+        assertEq(hub.setParameters(2, [uint64(1), 2, 50, 4, 0]), 125);
+        assertEq(hub.appointValidator(address(this), keccak256("validator"), address(this), 0), 126);
+        assertEq(hub.restoreSequencer(0), 127);
         hub.authorizeSequencerCreation(address(this));
+        vm.expectRevert(L2RequestHub.RequestQueueFull.selector);
+        hub.createSequencer{value: 2 gwei}(address(this), address(this), keccak256("reserved"), 2, 0);
+        assertTrue(hub.creationAuthorized(address(this)));
+        assertEq(hub.restoreSequencer(0), 128);
+        vm.expectRevert(L2RequestHub.RequestQueueFull.selector);
+        hub.restoreSequencer(0);
         vm.expectRevert(L2RequestHub.RequestQueueFull.selector);
         hub.createSequencer{value: 2 gwei}(address(this), address(this), keccak256("overflow"), 2, 0);
         assertTrue(hub.creationAuthorized(address(this)));
@@ -748,7 +779,7 @@ contract KeyRevealFeeTest is Test {
     function testQueueCapacityDoesNotConsumeCreationAuthorization() external {
         uint64 capacity = HUB.QUEUE_CAPACITY();
         for (uint64 i; i < capacity; ++i) {
-            HUB.restoreSequencer(1);
+            HUB.setParameters(1, [uint64(1), 0, 0, 0, 0]);
         }
         HUB.authorizeSequencerCreation(applicant);
         vm.expectRevert(L2RequestHub.RequestQueueFull.selector);

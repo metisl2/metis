@@ -26,15 +26,11 @@ import (
 // are compressible so the carrier remains well below its encoded ceiling.
 func TestProvenReplayExpandedBudget(t *testing.T) {
 	sig := make([]byte, 3309)
-	template := protocol.Record{Winner: protocol.SignedBid{Signature: sig}, Signature: sig}
+	template := protocol.Record{SignerKeys: make([]protocol.SigningKey, 2), Winner: protocol.SignedBid{Signature: sig}, Signature: sig}
 	// Zero-filled candidates are invalid SSZ and carry no key reveal duties.
 	template.Header.Kind = uint8(protocol.InvalidPayload)
-	template.Body.Predicate = protocol.InvalidCandidateSSZPredicate
-	selection, err := template.Selection.SelectionID()
-	if err != nil {
-		t.Fatal(err)
-	}
-	template.Body.SelectionRoot = selection
+	template.Decision.Predicate = protocol.InvalidCandidateSSZPredicate
+	template.Open.MaxCandidateBytes = protocol.MaxCandidateBytes
 	inputs, err := template.ReplayInputs()
 	if err != nil {
 		t.Fatal(err)
@@ -56,19 +52,23 @@ func TestProvenReplayExpandedBudget(t *testing.T) {
 				record.Open.OpenTime, record.Open.ExecutionTime, record.Header.ExecutionTime = record.Header.Time, record.Header.Time, record.Header.Time
 				record.Header.Height, record.Open.Height = uint64(i+1), uint64(i+1)
 				record.Header.ParentID, record.Open.Parent.BlockID = batch.previous, batch.previous
-				record.Body.OpenRoot, err = protocol.HashTreeRoot(&record.Open)
-				if err != nil {
-					t.Fatal(err)
-				}
-				record.Header.BodyRoot, err = protocol.HashTreeRoot(&record.Body)
-				if err != nil {
-					t.Fatal(err)
-				}
+
 				size := padding / heights
 				if i == heights-1 {
 					size += padding%heights + extra
 				}
 				record.OriginalInput = make([]byte, size)
+				record.Winner.Descriptor = protocol.DescribeObject(protocol.CandidateObject, protocol.NativeSSZ, record.OriginalInput)
+				id, err := record.Open.AuctionID()
+				if err != nil {
+					t.Fatal(err)
+				}
+				record.Winner.Bid.AuctionID = id
+				record.Winner.Bid.Payload = protocol.PayloadCommitment(protocol.Hash(id), record.Winner.Descriptor, nil)
+				record.Header.BodyRoot, err = record.BodyRoot()
+				if err != nil {
+					t.Fatal(err)
+				}
 				raw, err := protocol.MarshalSSZ(&record)
 				if err != nil {
 					t.Fatal(err)
@@ -290,7 +290,7 @@ func TestMaximumRecoveryCarriers(t *testing.T) {
 		t.Fatal(err)
 	}
 	raw := vector.Steps[len(vector.Steps)-1].Record
-	if len(raw) != 1060065 {
+	if len(raw) != 1059946 {
 		t.Fatalf("maximum record: %d", len(raw))
 	}
 	for _, step := range vector.Steps {
@@ -395,7 +395,8 @@ func TestDAPublicationRange(t *testing.T) {
 		t.Fatal(ok, err)
 	}
 	m.EndExecutionTime = 999
-	m.EndHeight = 35760
+	// The smallest V1 replay input is a 522-byte Validator record.
+	m.EndHeight = 63_294 // floor((33,292,288 - 8) / (522 + 4)) + 1
 	if ok, err := m.MatchPublication(t.Context(), schedule, load); ok || err != nil {
 		t.Fatal(ok, err)
 	}

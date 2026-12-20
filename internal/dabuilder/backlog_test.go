@@ -62,7 +62,7 @@ func TestPreparedBacklog(t *testing.T) {
 		r.Open.SelectionDeadline += delta
 		r.Selection.SignedTime += delta
 		r.Selection.RevealDeadline += delta
-		r.Body.DecisionWindowStart += delta
+		r.Decision.DecisionWindowStart += delta
 		r.Header.ExecutionTime += delta
 		r.Header.Time += delta
 		end := testda.RecommitRecord(t, &r)

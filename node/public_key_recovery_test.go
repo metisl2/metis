@@ -20,28 +20,11 @@ func TestActivePublicKeyGate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Delete only the off-chain key. The authorized state and the signing
-	// journal are intact, so the production gate must stop on availability.
-	rows := f.n.cl.NewIterator([]byte("public-key/"), nil)
-	var row []byte
-	for rows.Next() {
-		if bytes.HasSuffix(rows.Key(), ref.KeyID[:]) {
-			row = bytes.Clone(rows.Key())
-			break
-		}
-	}
-	err = rows.Error()
-	rows.Release()
-	if err != nil || len(row) == 0 {
-		t.Fatalf("find validator public key row: %v", err)
-	}
-	if err := f.n.cl.Delete(row); err != nil {
-		t.Fatal(err)
-	}
+	f.removePublicKey(ref)
 	if missing := f.n.History().MissingActivePublicKeys(); len(missing) != 1 || missing[0] != ref {
 		t.Fatalf("unexpected missing role keys: %+v", missing)
 	}
-	if _, err := f.n.Produce(t.Context(), &f.clock, f.val, f.seq, protocol.Input{BidGwei: 1}); !errors.Is(err, storage.ErrPublicKeyUnavailable) || f.n.Head() != parent {
+	if _, err := f.n.Produce(t.Context(), &f.clock, f.val, f.seq, protocol.Quote{BidGwei: 1}); !errors.Is(err, storage.ErrPublicKeyUnavailable) || f.n.Head() != parent {
 		t.Fatalf("production with an unavailable validator key: %v", err)
 	}
 	header := protocol.SignedHeader{Header: protocol.ResultHeader{NetworkInstanceID: f.n.image.NetworkInstanceID(), Height: parent.H + 1, ParentID: parent.BlockID}}
@@ -64,4 +47,54 @@ func TestActivePublicKeyGate(t *testing.T) {
 	if f.n.Head().H != parent.H+1 {
 		t.Fatal("production did not resume with the matching durable key")
 	}
+}
+
+func (f *requestHistory) removePublicKey(ref protocol.KeyRecord) {
+	t := f.t
+	t.Helper()
+	// Delete only the off-chain key. The authorized state and the signing
+	// journal are intact, so the production gate must stop on availability.
+	rows := f.n.cl.NewIterator([]byte("public-key/"), nil)
+	var row []byte
+	for rows.Next() {
+		if bytes.HasSuffix(rows.Key(), ref.KeyID[:]) {
+			row = bytes.Clone(rows.Key())
+			break
+		}
+	}
+	err := rows.Error()
+	rows.Release()
+	if err != nil || len(row) == 0 {
+		t.Fatalf("find role public key row: %v", err)
+	}
+	if err := f.n.cl.Delete(row); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestValidatorWithoutJailedKey(t *testing.T) {
+	img, _ := auctionGenesis(t, 1)
+	f := newRequestNodes(t, img)
+	f.outcome(protocol.NoReveal, 0, f.seq)
+	member := f.n.native.Members[0]
+	key, err := f.replica.PublicKey(member.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Complete the previous signing duty while its signed sidecar is
+	// still reconstructible. Only the next production gate is under test.
+	if err := f.n.CheckSigningHistory(f.val); err != nil {
+		t.Fatal(err)
+	}
+	f.removePublicKey(member.Key)
+	f.selfBuild()
+	parent := f.n.Head()
+	f.clock = testClock(member.JailUntil)
+	if _, err := f.n.Produce(t.Context(), &f.clock, f.val, f.seq, protocol.Quote{}); !errors.Is(err, storage.ErrPublicKeyUnavailable) || f.n.Head() != parent {
+		t.Fatal("production with a missing eligible key", err)
+	}
+	if err := f.n.RetainPublicKey(member.Key, key); err != nil {
+		t.Fatal(err)
+	}
+	f.normal()
 }

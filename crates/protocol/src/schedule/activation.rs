@@ -25,7 +25,9 @@ fn installed_schedule_history() -> Result<()> {
     let release = &*RELEASE;
     let instance = release.instance.0;
     let mut parent = ReplayRecord::decode_canonical(&bytes(&release.steps[0]["Record"])?)?
-        .open
+        .replay
+        .body
+        .context
         .parent;
     let genesis_time = parent.time;
     let mut parent_time = genesis_time;
@@ -35,7 +37,7 @@ fn installed_schedule_history() -> Result<()> {
         let witness = bytes(&step["Witness"])?;
         let header: Header = decode_exact(&bytes(&step["Header"])?)?;
         assert_eq!(header.hash_slow().0, record.header.execution_hash);
-        assert_eq!(header.timestamp, record.open.execution_time);
+        assert_eq!(header.timestamp, record.body.context.execution_time);
         let sections = WitnessSections::decode(&witness)?;
         assert_eq!(decode_exact::<Head>(sections.head)?, parent);
         let version = release.schedule.version_at(header.timestamp);
@@ -49,7 +51,7 @@ fn installed_schedule_history() -> Result<()> {
         let native = NativeParent::open_sections(schedule, Hash(parent.consensus_root), sections)?;
         let verify = |r: &ReplayRecord, p: &Head| {
             r.authenticate_result(p, instance, parent_time, native.validator(), |bid| {
-                native.bidder(bid, r.open.open_time)
+                native.bidder(bid, r.body.context.open_time)
             })
         };
         if parent.h == 1 {
@@ -58,7 +60,7 @@ fn installed_schedule_history() -> Result<()> {
             assert!(release.schedule.rules_at(header.timestamp).is_err());
             ACTIVE.set(Some(release));
         }
-        assert_eq!(record.open.protocol_version, version);
+        assert_eq!(record.body.context.protocol_version, version);
         assert_eq!(u64::from(version.0), parent.h + 1);
         verify(&record, &parent)?;
         // Verify the guest role relation under the frozen prefix, while
@@ -70,7 +72,7 @@ fn installed_schedule_history() -> Result<()> {
                 parent_execution_time: parent_time,
             },
             native.validator(),
-            |bid| native.bidder(bid, record.open.open_time),
+            |bid| native.bidder(bid, record.body.context.open_time),
         )?;
         let mut corrupted = parent.clone();
         corrupted.consensus_root[0] ^= 1;
@@ -102,10 +104,16 @@ fn installed_schedule_history() -> Result<()> {
         let sig = bytes(&step["OpenSignature"])?;
         assert!(verify_duty(
             b"METIS_OPEN_SIGN",
-            record.open.tree_hash_root().0,
+            record
+                .body
+                .auction()
+                .unwrap()
+                .open(&record.body.context)
+                .tree_hash_root()
+                .0,
             &sig
         ));
-        let mut altered = record.open.clone();
+        let mut altered = record.body.auction().unwrap().open(&record.body.context);
         altered.protocol_version =
             ProtocolVersion(if version == ProtocolVersion::V1 { 2 } else { 1 });
         assert!(!verify_duty(
@@ -115,15 +123,15 @@ fn installed_schedule_history() -> Result<()> {
         ));
         assert!(verify_duty(
             b"METIS_SELECTION_SIGN",
-            record.selection.tree_hash_root().0,
+            record.body.auction().unwrap().selection.tree_hash_root().0,
             &bytes(&step["SelectionSignature"])?
         ));
-        record.signature[0] ^= 1;
+        record.signatures[1][0] ^= 1;
         assert_eq!(
             verify(&record, &parent).unwrap_err().to_string(),
             "invalid native signature"
         );
-        record.signature[0] ^= 1;
+        record.signatures[1][0] ^= 1;
         version.rules()?;
         let effects = native.apply(
             &record.replay_inputs(),
@@ -157,7 +165,9 @@ fn predeploy_fork_history() -> Result<()> {
         LazyLock::new(|| fixture::predeploy_fork().unwrap().0);
     let release = &*RELEASE;
     let mut parent = ReplayRecord::decode_canonical(&bytes(&release.steps[0]["Record"])?)?
-        .open
+        .replay
+        .body
+        .context
         .parent;
     let genesis_time = parent.time;
     let mut el_time = genesis_time;
@@ -165,14 +175,14 @@ fn predeploy_fork_history() -> Result<()> {
     for (i, step) in release.steps.iter().enumerate() {
         let record = ReplayRecord::decode_canonical(&bytes(&step["Record"])?)?;
         let version = ProtocolVersion([1, 2, 3, 3, 3][i]);
-        assert_eq!(record.open.protocol_version, version);
+        assert_eq!(record.body.context.protocol_version, version);
         let header: Header = decode_exact(&bytes(&step["Header"])?)?;
         assert_eq!(header.hash_slow().0, record.header.execution_hash);
         assert_eq!(header.number, [1, 1, 1, 2, 3][i]);
         if header.number == parent.e {
             assert_eq!(header.hash_slow().0, parent.execution_hash);
         } else {
-            assert_eq!(header.timestamp, record.open.execution_time);
+            assert_eq!(header.timestamp, record.body.context.execution_time);
         }
         let prefix = Schedule::new(
             ProtocolVersion::V1,
@@ -196,7 +206,8 @@ fn predeploy_fork_history() -> Result<()> {
             assert_eq!(decode_exact::<Head>(sections.head)?, parent);
             let native =
                 NativeParent::open_sections(schedule, Hash(parent.consensus_root), sections)?;
-            let bidder = |bid: &crate::normal::Bid| native.bidder(bid, record.open.open_time);
+            let bidder =
+                |bid: &crate::normal::Bid| native.bidder(bid, record.body.context.open_time);
             let input = record.replay_inputs();
             if signed {
                 record.authenticate_result(

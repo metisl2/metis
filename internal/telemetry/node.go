@@ -42,14 +42,18 @@ type Node struct {
 	remote       atomic.Pointer[RemoteHead]
 	availability atomic.Pointer[AuctionAvailability]
 
+	Production, ValidatorTips, PenaltyCharges, TreasuryPaid, KeyRejections, KeyRefunds         *prometheus.CounterVec
+	PendingPenalty, LastEligible, HubQueued, HubExported, PendingKeys, EarliestKeyExpiry       *prometheus.GaugeVec
+	ValidatorSeconds                                                                           *prometheus.GaugeVec
+	validatorSince                                                                             uint64
 	Installed, Publications, Failures                                                          *prometheus.CounterVec
 	Signed, Delivery, Deadlines, Recovery                                                      *prometheus.CounterVec
 	StatusTriggers, HeadEncodings, RoutePreparations, Reservations, Fallbacks, Payload, Gossip *prometheus.CounterVec
 	BidSpent, WinningBids                                                                      *prometheus.CounterVec
 	Calls, Admissions, Attempts, Dropped                                                       *prometheus.CounterVec
 
-	LastAdvance, RecoveryRound, Usable, InFlight, BidWork *prometheus.GaugeVec
-	SyncStage, AuctionStage, P2P, Maintenance, HTTP       *prometheus.HistogramVec
+	LastAdvance, RecoveryRound, Usable, InFlight, BidWork            *prometheus.GaugeVec
+	SyncStage, ProductionStage, AuctionStage, P2P, Maintenance, HTTP *prometheus.HistogramVec
 }
 
 type RemoteHead struct {
@@ -170,6 +174,8 @@ func Start(ctx context.Context, group, stage string) (context.Context, func(stri
 		switch group {
 		case "sync":
 			n.SyncStage.WithLabelValues(stage, result).Observe(elapsed)
+		case "production":
+			n.ProductionStage.WithLabelValues(stage, result).Observe(elapsed)
 		case "auction":
 			n.AuctionStage.WithLabelValues(stage, result).Observe(elapsed)
 		case "maintenance":
@@ -209,6 +215,9 @@ func (n *Node) register(role string) {
 		return r.NewHistogramVec(prometheus.HistogramOpts{Name: "metis_" + name + "_duration_seconds", Help: help, Buckets: bounds}, labels)
 	}
 	gauge("node_info", "Configured node role.", "role").WithLabelValues(role).Set(1)
+	n.Production = counter("production_blocks_total", "Installed heights by production source.", "source")
+	n.ValidatorTips = counter("validator_tips_wei_total", "Gross Tips paid on installed Validator builds in wei.", "kind")
+	n.ValidatorSeconds = gauge("validator_production_seconds", "Signed elapsed time of the current consecutive Validator run observed by this process.")
 	n.Installed = counter("blocks_installed_total", "New heights installed by this process.", "kind")
 	n.Publications = counter("l1_publications_total", "Installed CL publications on execution advances.", "mode")
 	n.Failures = counter("sync_failures_total", "Failed attempts to synchronize from a source.", "reason")
@@ -224,7 +233,17 @@ func (n *Node) register(role string) {
 	n.Payload = counter("p2p_payload_bytes_total", "Encoded application payload bytes transferred, excluding frame headers.", "direction")
 	n.Gossip = counter("p2p_gossip_validation_total", "Local gossip validator decisions.", "topic", "decision")
 	n.Calls = counter("rpc_calls_total", "Dispatched JSON-RPC calls including batch items.", "method_group", "result")
-	n.BidSpent = counter("sequencer_bid_spent_gwei_total", "Installed NORMAL bid charges by sequencer.", "index")
+	n.BidSpent = counter("sequencer_bid_spent_gwei_total", "Winning price paid on installed auction NORMALs.", "index")
+	n.PenaltyCharges = counter("penalty_charged_gwei_total", "Bid and Bond charges on installed CL-only heights.", "kind", "balance")
+	n.TreasuryPaid = counter("treasury_penalty_paid_gwei_total", "Accumulated penalty settled by installed NORMALs.")
+	n.PendingPenalty = gauge("pending_penalty_gwei", "Penalty awaiting the next NORMAL.")
+	n.LastEligible = gauge("last_build_eligible_sequencers", "Eligible count at the last installed signed build context.")
+	n.HubQueued = gauge("hub_queued_requests", "Outstanding Hub requests after a NORMAL.")
+	n.HubExported = gauge("hub_exported_sequence", "Last exported Hub sequence.")
+	n.PendingKeys = gauge("pending_keys", "Requests waiting for key activation or cleanup.")
+	n.EarliestKeyExpiry = gauge("earliest_key_expiry_height", "Earliest outstanding key expiry height.")
+	n.KeyRefunds = counter("key_reveal_refunds_total", "KeyReveal fee refunds made claimable or claimed at installed heights.", "stage")
+	n.KeyRejections = counter("key_requests_rejected_total", "Rejected key requests by terminal CL reason.", "reason")
 	n.WinningBids = counter("auction_selections_total", "Signed selections by score tie, amount tie and bid ceiling.", "score_tie", "amount_tie", "max_bid")
 	n.Admissions = counter("txpool_admissions_total", "Transaction pool admission outcomes.", "result")
 	n.Attempts = counter("auction_attempts_total", "New auction open intents.")
@@ -235,6 +254,7 @@ func (n *Node) register(role string) {
 	n.InFlight = gauge("rpc_http_requests_in_flight", "JSON-RPC HTTP requests being processed.")
 	n.SyncStage = hist("sync_stage", "Duration of one synchronization stage.", buckets, "stage", "result")
 	n.BidWork = gauge("auction_bid_work", "Resources used by the latest auction intake and freeze.", "stage")
+	n.ProductionStage = hist("production_stage", "Time to prepare a build context or complete a Validator build.", buckets, "stage", "result")
 	n.AuctionStage = hist("auction_stage", "Duration of one auction stage.", buckets, "stage", "result")
 	n.P2P = hist("p2p_request", "Local application protocol request duration.", buckets, "operation", "direction", "result")
 	n.Maintenance = hist("history_maintenance", "History maintenance pass duration.", append(buckets, 120, 300, 600), "task", "result")
@@ -249,6 +269,51 @@ func Auction(ctx context.Context, height, attempt uint64) {
 	Height(ctx, height)
 	trace.SpanFromContext(ctx).SetAttributes(attribute.String("metis.attempt", strconv.FormatUint(attempt, 10)))
 	Log(ctx, slog.LevelDebug, "auction opened", "height", height, "attempt", attempt)
+}
+
+// InstalledProduction runs after joint publication under the node coordinator.
+// Only the successful candidate contributes income, including reverted transactions.
+type Production struct {
+	Height, Time, OpenTime uint64
+	Kind                   uint8
+	Validator              bool
+	BidIndex, BidAmount    uint64
+	Previous, Pending      uint64
+	Priority, Reveal       float64
+	Eligible               int
+}
+
+func (n *Node) InstalledProduction(r Production) {
+	previous, pending := r.Previous, r.Pending
+	n.LastEligible.WithLabelValues().Set(float64(r.Eligible))
+	n.PendingPenalty.WithLabelValues().Set(float64(pending))
+	kind := protocol.CommitResult(r.Kind)
+	if kind == protocol.Normal {
+		n.TreasuryPaid.WithLabelValues().Add(float64(previous))
+	}
+	if !r.Validator {
+		n.Production.WithLabelValues("auction").Inc()
+
+		if kind == protocol.Normal {
+			n.BidSpent.WithLabelValues(strconv.FormatUint(r.BidIndex, 10)).Add(float64(r.BidAmount))
+		} else {
+			n.PenaltyCharges.WithLabelValues(Kind(r.Kind), "bid").Add(float64(r.BidAmount))
+			if kind == protocol.InvalidPayload {
+				n.PenaltyCharges.WithLabelValues(Kind(r.Kind), "bond").Add(float64(pending - previous - r.BidAmount))
+			}
+		}
+		n.validatorSince = 0
+		n.ValidatorSeconds.WithLabelValues().Set(0)
+		return
+	}
+	n.Production.WithLabelValues("validator").Inc()
+	if n.validatorSince == 0 {
+		n.validatorSince = r.OpenTime
+		n.Logger.Warn("Validator production started with no eligible sequencers", "height", r.Height, "open_time", n.validatorSince)
+	}
+	n.ValidatorSeconds.WithLabelValues().Set(float64(r.Time - n.validatorSince))
+	n.ValidatorTips.WithLabelValues("priority").Add(r.Priority)
+	n.ValidatorTips.WithLabelValues("key_reveal").Add(r.Reveal)
 }
 
 func (n *Node) InstalledHead(ctx context.Context, h *protocol.ResultHeader, e uint64, updated bool) {

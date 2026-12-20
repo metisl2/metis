@@ -54,13 +54,21 @@ func (n *Auction) ObservePublicAuction(prior, incoming *protocol.PublicAuction, 
 	if err := n.VerifyPublicAuction(incoming, parent); err != nil {
 		return err
 	}
+	if prior != nil && conflictingAuctions(prior, incoming) {
+		if err := n.VerifyPublicAuction(prior, parent); err != nil {
+			return err
+		}
+	}
+	return n.CompareObservedAuctions(prior, incoming)
+}
+
+// CompareObservedAuctions compares two independently authenticated observations.
+// A direct Open can precede its public plan and still binds the validator.
+func (n *Auction) CompareObservedAuctions(prior, incoming *protocol.PublicAuction) error {
 	if prior == nil {
 		return nil
 	}
 	if conflictingAuctions(prior, incoming) {
-		if err := n.VerifyPublicAuction(prior, parent); err != nil {
-			return err
-		}
 		evidence, err := protocol.MarshalSSZ(&[2]protocol.PublicAuction{*prior, *incoming})
 		if err != nil {
 			return err
@@ -124,7 +132,7 @@ func ConflictsWithResult(observed *protocol.PublicAuction, open protocol.Open, s
 // in an older round conflicts with a later signed notice for the same Selection.
 func (n *Auction) CheckAuctionResult(r *protocol.Record, signer *rolesigner.Signer, observed *protocol.PublicAuction) error {
 	if observed != nil {
-		if ConflictsWithResult(observed, r.Open, r.Selection, r.Body.DecisionWindowStart) {
+		if r.Validator != nil || ConflictsWithResult(observed, r.Open, r.Selection, r.Decision.DecisionWindowStart) {
 			raw, err := protocol.MarshalSSZ(&struct {
 				Observed protocol.PublicAuction
 				Result   protocol.Record
@@ -147,8 +155,8 @@ func (n *Auction) CheckAuctionResult(r *protocol.Record, signer *rolesigner.Sign
 }
 
 func (n *Auction) CheckAuthorizedResult(a *protocol.DeliveryAuthorization, r *protocol.Record) error {
-	if a.Open.Open == r.Open && a.Selected.Selection == r.Selection &&
-		protocol.CompatibleDecisionWindow(r.Open, a.Recovery.WindowStart(r.Selection), r.Body.DecisionWindowStart) {
+	if r.Validator == nil && a.Open.Open == r.Open && a.Selected.Selection == r.Selection &&
+		protocol.CompatibleDecisionWindow(r.Open, a.Recovery.WindowStart(r.Selection), r.Decision.DecisionWindowStart) {
 		return nil
 	}
 	raw, err := protocol.MarshalSSZ(&struct {

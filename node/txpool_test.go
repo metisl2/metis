@@ -130,7 +130,7 @@ func TestPooledFees(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	size, err := protocol.SizeSSZ(&protocol.Input{Transactions: pending})
+	size, err := protocol.SizeSSZ(&protocol.CandidateInput{Transactions: pending})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -492,7 +492,7 @@ func checkPoolBidRetry(t *testing.T, n *Node, clock consensus.Clock, validator, 
 	if err != nil {
 		t.Fatal(err)
 	}
-	err = n.auction().SignBid(t.Context(), clock, sequencer, &record, 0, protocol.Input{BidGwei: prices.Fixed.FundedGwei, Transactions: txs})
+	err = n.auction().SignBid(t.Context(), clock, sequencer, &record, 0, protocol.Quote{BidGwei: prices.Fixed.FundedGwei, Transactions: txs})
 	raised := record.Winner
 	if err != nil || raised.Bid.Amount != prices.Fixed.FundedGwei {
 		t.Fatalf("raised bid: %v", err)
@@ -685,7 +685,7 @@ func TestPoolBidCandidateLimits(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newRequestNodes(t, testgenesis.Approved(t))
-			input := protocol.Input{BidGwei: 1}
+			input := protocol.Quote{BidGwei: 1}
 			if uint64(tc.count)*tc.gas > f.n.CurrentHeader().GasLimit {
 				// At 64 gas per calldata byte the development gas limit binds
 				// before 1 MiB. Give both test nodes the same larger Genesis limit.
@@ -724,7 +724,7 @@ func TestPoolBidCandidateLimits(t *testing.T) {
 				t.Fatal("gas would limit selection")
 			}
 			to := common.HexToAddress("0xb001")
-			size, err := protocol.SizeSSZ(&input)
+			size, err := protocol.SizeSSZ(&input.CandidateInput)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -762,7 +762,7 @@ func TestPoolBidCandidateLimits(t *testing.T) {
 				t.Fatal(err)
 			}
 			input.Transactions = input.Transactions[:tc.want]
-			expected, err := protocol.MarshalSSZ(&input)
+			expected, err := protocol.MarshalSSZ(&input.CandidateInput)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -802,7 +802,7 @@ func TestAmsterdamTransactionGasLimit(t *testing.T) {
 			t.Fatal(err)
 		}
 		_, admission := pool.Submit(raw)
-		input := protocol.Input{BidGwei: 2, Transactions: [][]byte{raw}}
+		input := protocol.Quote{BidGwei: 2, Transactions: [][]byte{raw}}
 		_, executionErr := f.n.PreExecuteNormal(t.Context(), &o, 0, &input)
 		if gas == 1<<32 {
 			if !errors.Is(admission, core.ErrGasLimitReached) || !errors.Is(executionErr, core.ErrGasLimitTooHigh) {
@@ -934,7 +934,7 @@ func TestAdaptiveBidRecovery(t *testing.T) {
 		if err != nil || !reflect.DeepEqual(bid, recovered) {
 			t.Fatal("repriced signed input", err)
 		}
-		f.block(consensus.Offer{Signer: seq, Index: 0, Input: protocol.Input{BidGwei: bid.Bid.Amount}})
+		f.block(consensus.Offer{Signer: seq, Index: 0, Input: protocol.Quote{BidGwei: bid.Bid.Amount}})
 		if f.replica.Head().ExecutionHash != bid.Bid.ExecutionHash {
 			t.Fatal("replay differs from priced candidate")
 		}

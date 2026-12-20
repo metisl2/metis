@@ -25,8 +25,8 @@ type BatchManifest struct {
 	AuthListCommitment common.Hash             `json:"authListCommitment"` // Commitment to the ordered historical signature obligations.
 	StartHeight        uint64                  `json:"startHeight"`        // First consensus height in the batch, inclusive.
 	EndHeight          uint64                  `json:"endHeight"`          // Last consensus height in the batch, inclusive.
-	StartExecutionTime uint64                  `json:"startExecutionTime"` // Execution time of the first Open, including CL-only.
-	EndExecutionTime   uint64                  `json:"endExecutionTime"`   // Execution time of the last Open, including CL-only.
+	StartExecutionTime uint64                  `json:"startExecutionTime"` // Signed execution time at the first height, including CL-only.
+	EndExecutionTime   uint64                  `json:"endExecutionTime"`   // Signed execution time at the last height, including CL-only.
 	ParentBlockID      common.Hash             `json:"parentBlockId"`      // Consensus BlockID at the height immediately before the batch.
 	LastBlockID        common.Hash             `json:"lastBlockId"`        // Consensus BlockID at the last height in the batch.
 	ReplayCommitment   common.Hash             `json:"replayCommitment"`   // Rolling commitment to the ordered canonical unsigned replay inputs.
@@ -208,7 +208,7 @@ func summarizeReplay(count int, inputs func(int) (protocol.ReplayRecord, error),
 			return BatchManifest{}, err
 		}
 		h := r.Header
-		active, err := schedule.RequireVersion(r.Open.ExecutionTime)
+		active, err := schedule.RequireVersion(r.BuildContext().ExecutionTime)
 		if err != nil {
 			return BatchManifest{}, err
 		}
@@ -221,15 +221,15 @@ func summarizeReplay(count int, inputs func(int) (protocol.ReplayRecord, error),
 			m = BatchManifest{
 				NetworkInstanceID: h.NetworkInstanceID,
 				DACodecVersion:    DevelopmentCodecVersion, StartHeight: h.Height, EndHeight: h.Height + span,
-				ParentBlockID: h.ParentID, LastBlockID: h.ParentID, StartExecutionTime: r.Open.ExecutionTime,
+				ParentBlockID: h.ParentID, LastBlockID: h.ParentID, StartExecutionTime: r.BuildContext().ExecutionTime,
 			}
 			m.AuthListCommitment = protocol.InitialAuthListCommitment(m.NetworkInstanceID, version, m.StartHeight, m.EndHeight, m.ParentBlockID)
 			m.ReplayCommitment = m.InitialReplayCommitment()
 		}
-		if active != version || r.Open.ProtocolVersion != active {
+		if active != version || r.BuildContext().ProtocolVersion != active {
 			return BatchManifest{}, errors.New("record differs from scheduled batch protocol version")
 		}
-		if i > 0 && r.Open.Parent.Time != previousTime {
+		if i > 0 && r.BuildContext().Parent.Time != previousTime {
 			return BatchManifest{}, errors.New("parent consensus time differs from previous result")
 		}
 		previousTime = h.Time
@@ -318,7 +318,7 @@ func (m *BatchManifest) appendReplayRecord(r *protocol.ReplayRecord, height uint
 	if h.Height != height || h.ParentID != m.LastBlockID || h.NetworkInstanceID != m.NetworkInstanceID {
 		return errors.New("discontinuous batch history")
 	}
-	m.EndExecutionTime = r.Open.ExecutionTime
+	m.EndExecutionTime = r.BuildContext().ExecutionTime
 	if err := validateReplayContext(r); err != nil {
 		return err
 	}
@@ -350,29 +350,21 @@ func (i BlobMismatch) Error() string { return fmt.Sprintf("blob %d differs from 
 
 func validateReplayContext(r *protocol.ReplayRecord) error {
 	h := r.Header
-	if r.Open.Height != h.Height || r.Open.NetworkInstanceID != h.NetworkInstanceID || r.Open.Parent.BlockID != h.ParentID {
+	if r.BuildContext().Height != h.Height || r.BuildContext().NetworkInstanceID != h.NetworkInstanceID || r.BuildContext().Parent.BlockID != h.ParentID {
 		return errors.New("record context differs from batch header")
 	}
-	o := &r.Open
+	o := r.BuildContext()
 	// ExecutionTime is at least parentEL + 1, including for the first Open
 	// where the DA carrier alone cannot otherwise recover the EL parent.
 	if o.ExecutionTime == 0 || o.OpenTime == math.MaxUint64 || o.OpenTime < o.Parent.Time || o.ExecutionTime < o.OpenTime || o.ExecutionTime-o.OpenTime > 1 ||
 		h.ExecutionTime != o.ExecutionTime || h.Time < h.ExecutionTime || h.Time <= o.Parent.Time {
 		return errors.New("record execution time differs from Open or parent")
 	}
-	open, err := protocol.HashTreeRoot(&r.Open)
+	body, err := r.BodyRoot()
 	if err != nil {
 		return err
 	}
-	selection, err := r.Selection.SelectionID()
-	if err != nil {
-		return err
-	}
-	body, err := protocol.HashTreeRoot(&r.Body)
-	if err != nil {
-		return err
-	}
-	if open != r.Body.OpenRoot || selection != r.Body.SelectionRoot || body != h.BodyRoot {
+	if body != h.BodyRoot {
 		return errors.New("record differs from committed Open, Selection or body")
 	}
 	return nil

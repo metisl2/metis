@@ -144,10 +144,10 @@ func TestRotatedValidatorReference(t *testing.T) {
 	}
 }
 
-func workload(t *testing.T, n *Node) protocol.Input {
+func workload(t *testing.T, n *Node) protocol.Quote {
 	t.Helper()
 	recipient := common.HexToAddress("0x10001")
-	input := protocol.Input{BidGwei: n.native.MaxBid}
+	input := protocol.Quote{BidGwei: n.native.MaxBid}
 	if n.head.H != 0 {
 		return input
 	}
@@ -804,7 +804,7 @@ func TestInterruptedCommit(t *testing.T) {
 					input := workload(t, n)
 					if stage == "selected" {
 						resumed += testClock(consensus.BidWindowSeconds)
-						input = protocol.Input{}
+						input = protocol.Quote{}
 					}
 					if stage == "bid" || stage == "bid-intake" {
 						input.Transactions = nil
@@ -889,12 +889,6 @@ func TestInterruptedCommit(t *testing.T) {
 
 func TestSigningDeadline(t *testing.T) {
 	image := testgenesis.Approved(t)
-	n := installed(t, t.TempDir(), image)
-	defer func() {
-		if err := n.Close(); err != nil {
-			t.Error(err)
-		}
-	}()
 	for _, tc := range []struct {
 		name                string
 		purpose             protocol.SigningPurpose
@@ -906,6 +900,14 @@ func TestSigningDeadline(t *testing.T) {
 		{"repeated selection expiry", protocol.SelectionSigning, consensus.BidWindowSeconds + consensus.SelectionWindowSeconds, 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			// Each case ends with a signed, uninstalled Result. Keep the
+			// observed Selection with the signer journals that produced it.
+			n := installed(t, t.TempDir(), image)
+			defer func() {
+				if err := n.Close(); err != nil {
+					t.Error(err)
+				}
+			}()
 			validator := validatorSigner(t, t.TempDir(), 1)
 			defer func() {
 				if err := validator.Close(); err != nil {
@@ -992,7 +994,7 @@ func TestBlockHashWitness(t *testing.T) {
 	}
 	history := requestHistory{t: t, n: n}
 	defer history.vector()
-	input := protocol.Input{BidGwei: n.native.MaxBid}
+	input := protocol.Quote{BidGwei: n.native.MaxBid}
 	for h := uint64(1); h <= 4; h++ {
 		if h >= 3 {
 			// Store BLOCKHASH(0) in slot zero and ISZERO(BLOCKHASH(NUMBER)) in slot one.

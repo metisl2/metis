@@ -12,7 +12,7 @@ func (n *Node) publishAuction(r *protocol.AuctionRecord) {
 	if n.OnPublicAuction == nil {
 		return
 	}
-	plan, err := n.PublicPlan(r.Open.PublicationPlan)
+	plan, err := n.PublicPlan(r.BuildContext().PublicationPlan)
 	if err != nil {
 		return
 	}
@@ -30,6 +30,29 @@ func (n *Node) VerifyPublicAuction(a *protocol.PublicAuction) error {
 		return err
 	}
 	return n.round().VerifyPublicAuction(a, parent)
+}
+
+// ObserveSignedOpen records a direct authorization before any witness fetch,
+// bid deadline or local signing attempt can fail.
+func (n *Node) ObserveSignedOpen(o *protocol.SignedOpen) error {
+	if err := n.VerifyOpenEnvelope(o); err != nil {
+		return err
+	}
+	return n.retainObservedAuction(&protocol.PublicAuction{Open: o.Open, OpenSignature: o.Signature})
+}
+
+func (n *Node) retainObservedAuction(incoming *protocol.PublicAuction) error {
+	stored, err := storage.ReadObservedAuction(n.cl)
+	if err != nil {
+		return err
+	}
+	if err = n.auction().CompareObservedAuctions(stored, incoming); err != nil {
+		return err
+	}
+	if stored != nil && stored.Open == incoming.Open && (incoming.Winner == nil || stored.Winner != nil && stored.Recovery.RecoveryRound >= incoming.Recovery.RecoveryRound) {
+		return nil
+	}
+	return storage.StoreObservedAuction(n.cl, incoming)
 }
 
 func (n *Node) ObservePublicAuction(prior, incoming *protocol.PublicAuction) error {
@@ -54,7 +77,10 @@ func (n *Node) ObservePublicAuction(prior, incoming *protocol.PublicAuction) err
 				return err
 			}
 		}
-		return observed
+		if observed != nil {
+			return observed
+		}
+		return n.retainObservedAuction(incoming)
 	}
 	highest, err := n.rememberPublicNotice(incoming)
 	if err != nil {
@@ -63,7 +89,10 @@ func (n *Node) ObservePublicAuction(prior, incoming *protocol.PublicAuction) err
 	if incoming.Recovery.RecoveryRound > 0 && incoming.Recovery.RecoveryRound < highest {
 		return consensus.ErrSupersededDelivery
 	}
-	return observed
+	if observed != nil {
+		return observed
+	}
+	return n.retainObservedAuction(incoming)
 }
 
 // ObserveInstalledAuction authenticates delayed live authorization at its
@@ -87,18 +116,18 @@ func (n *Node) observeInstalledAuction(a *protocol.PublicAuction, verifyRoute fu
 	if err != nil {
 		return err
 	}
-	if a.Open.Parent != r.Open.Parent {
+	if a.Open.Parent != r.BuildContext().Parent {
 		return errors.New("delayed Open differs from installed parent")
 	}
-	network := protocol.NetworkInstanceID(r.Open.NetworkInstanceID)
-	key, err := protocol.ResolveHistoricalKey(network, r.Open.ValidatorKeyID, n.PublicKey)
+	network := protocol.NetworkInstanceID(r.BuildContext().NetworkInstanceID)
+	key, err := protocol.ResolveHistoricalKey(network, r.BuildContext().ValidatorKeyID, n.PublicKey)
 	if err != nil {
 		return err
 	}
 	ref := key.Record(network)
 	if a.Open != r.Open {
-		parent := n.GetHeader(r.Open.Parent.ExecutionHash, r.Open.Parent.E)
-		open, err := consensus.Open(r.Open.Parent, ref, n.image, parent, a.Open.PublicationPlan, a.Open.OpenTime, a.Open.Attempt, r.Open.MaxCandidateBytes)
+		parent := n.GetHeader(r.BuildContext().Parent.ExecutionHash, r.BuildContext().Parent.E)
+		open, err := consensus.Open(r.BuildContext().Parent, ref, n.image, parent, a.Open.PublicationPlan, a.Open.OpenTime, a.Open.Attempt, r.BuildContext().MaxCandidateBytes)
 		if err != nil {
 			return err
 		}
@@ -109,7 +138,7 @@ func (n *Node) observeInstalledAuction(a *protocol.PublicAuction, verifyRoute fu
 	policy := n.image.Schedule.RulesAt(a.Open.ExecutionTime).Signing
 	if verifyRoute != nil {
 		if err := verifyRoute(consensus.RouteAuthority{
-			Instance: r.Open.NetworkInstanceID, SignaturePolicy: policy, PublicKey: n.PublicKey,
+			Instance: r.BuildContext().NetworkInstanceID, SignaturePolicy: policy, PublicKey: n.PublicKey,
 			Validator: ref,
 		}); err != nil {
 			return err
@@ -118,14 +147,14 @@ func (n *Node) observeInstalledAuction(a *protocol.PublicAuction, verifyRoute fu
 	if err := verifyHistoricalAuction(a, policy, key); err != nil {
 		return err
 	}
-	if !consensus.ConflictsWithResult(a, r.Open, r.Selection, r.Body.DecisionWindowStart) {
+	if r.Validator == nil && !consensus.ConflictsWithResult(a, r.Open, r.Selection, r.Decision.DecisionWindowStart) {
 		if a.Recovery.Notice == nil {
 			return nil
 		}
 		_, err := n.rememberPublicNotice(a)
 		return err
 	}
-	result, err := n.Records().InstalledRecord(r.Open.Height)
+	result, err := n.Records().InstalledRecord(r.BuildContext().Height)
 	if errors.Is(err, storage.ErrSignedRecordUnavailable) {
 		result, err = protocol.MarshalSSZ(&r)
 	}
@@ -133,9 +162,9 @@ func (n *Node) observeInstalledAuction(a *protocol.PublicAuction, verifyRoute fu
 		return err
 	}
 	evidence, err := protocol.MarshalSSZ(&struct {
-		Authorization protocol.DeliveryAuthorization
+		Authorization protocol.PublicAuction
 		Result        []byte `ssz-max:"12582912"`
-	}{auctionAuthorization(a), result})
+	}{*a, result})
 	if err != nil {
 		return err
 	}
@@ -194,9 +223,14 @@ func (n *Node) rememberPublicNotice(a *protocol.PublicAuction) (uint64, error) {
 func (n *Node) admitDeliveryWindow(r *protocol.AuctionRecord) error {
 	a := r.PublicAuction(nil)
 	if r.Recovery.Notice == nil {
-		latest, err := storage.LatestAuthorization(n.cl, r.Open.Height)
-		if err != nil || latest == nil {
+		latest, err := storage.LatestAuthorization(n.cl, r.BuildContext().Height)
+		if err != nil {
 			return err
+		}
+		if latest == nil {
+			// The direct channel can be the only source of the signed
+			// Selection. Keep it for subsequent Open and history checks.
+			return n.retainObservedAuction(&a)
 		}
 		if err := n.auction().CheckPreviouslyObservedSelection(latest, &a); err != nil {
 			return err
@@ -204,8 +238,32 @@ func (n *Node) admitDeliveryWindow(r *protocol.AuctionRecord) error {
 		return consensus.ErrSupersededDelivery
 	}
 	highest, err := n.rememberPublicNotice(&a)
-	if err == nil && r.Recovery.RecoveryRound < highest {
+	if err != nil {
+		return err
+	}
+	if r.Recovery.RecoveryRound < highest {
 		return consensus.ErrSupersededDelivery
 	}
-	return err
+	return n.retainObservedAuction(&a)
+}
+
+// Called after authenticating a signed record, including local recovery.
+func (n *Node) checkRetainedResult(r *protocol.Record) error {
+	observed, err := storage.ReadObservedAuction(n.cl)
+	if err != nil {
+		return err
+	}
+	if err = n.auction().CheckAuctionResult(r, nil, observed); err != nil {
+		return err
+	}
+	authorization, err := storage.LatestAuthorization(n.cl, r.BuildContext().Height)
+	if err != nil {
+		return err
+	}
+	if authorization != nil {
+		if err := n.auction().CheckAuthorizedResult(authorization, r); err != nil {
+			return err
+		}
+	}
+	return nil
 }

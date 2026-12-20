@@ -50,8 +50,8 @@ func escrowForkRules(rules protocol.VersionRules) protocol.VersionRules {
 
 func hubForkRules(name string, rules protocol.VersionRules) protocol.VersionRules {
 	hash := map[string]string{
-		"V2": "0xf9ca729dd4ed0d933398237b847e1e88a16e6e3bd204a37823ecdd9530a6b87e",
-		"V3": "0x8e9bed7708191513aa1c60196ad521d6e4e915d649fb1729e036d083bf563020",
+		"V2": "0xe894f50d30b74f0d305fb8ee5dd4ea98c3bc45105e082b70b0a8f74895f2dabe",
+		"V3": "0x78401a680fe07fc921a2a3b40921401d955f0899361725da21b9d4f0da61d2a4",
 	}
 	rules.HubCodeHash = common.HexToHash(hash[name])
 	return rules
@@ -199,6 +199,27 @@ func restoreForkBase(t *testing.T, n *Node) {
 	}
 }
 
+func TestValidatorDeferredPredeployFork(t *testing.T) {
+	t.Parallel()
+	img, _ := auctionGenesis(t, 1)
+	start := img.Execution.Timestamp
+	installTestFork(t, img, []protocol.ProtocolUpgrade{{Timestamp: start + 1, Version: 2}, {Timestamp: start + 2, Version: 3}},
+		hubForkRules("V2", protocol.V1Rules()), escrowForkRules(hubForkRules("V3", protocol.V1Rules())))
+	f := newRequestNodes(t, img)
+	f.clock = testClock(start + 2)
+	f.outcome(protocol.NoReveal, 0, f.seq)
+	if f.n.head.E != 0 || f.el().GetCodeHash(f.n.frozen.Hub) != protocol.V1Rules().HubCodeHash {
+		t.Fatal("CL-only activated the EL upgrade")
+	}
+	r := f.selfBuild()
+	if r.BuildContext().ProtocolVersion != 3 || f.n.head.E != 1 {
+		t.Fatal("wrong activation height")
+	}
+	f.captureAccessList()
+	rules := img.Schedule.Rules(3)
+	checkPredeployCodeChanges(t, f.steps[1].AccessList, map[common.Address]common.Hash{f.n.frozen.Hub: rules.HubCodeHash, f.n.frozen.Escrow: rules.DepositEscrowCodeHash})
+}
+
 func TestPredeployForkHistory(t *testing.T) {
 	t.Parallel()
 	img := testgenesis.Approved(t)
@@ -226,7 +247,7 @@ func TestPredeployForkHistory(t *testing.T) {
 	}
 	for _, version := range []protocol.ProtocolVersion{2, 3} {
 		f.clock += 12
-		f.block(consensus.Offer{Index: 1, Signer: f.other, Input: protocol.Input{BidGwei: 1}, Deliver: func(ctx context.Context, s protocol.SignedSelection, _ protocol.DeliveryRecovery) (consensus.Delivery, error) {
+		f.block(consensus.Offer{Index: 1, Signer: f.other, Input: protocol.Quote{BidGwei: 1}, Deliver: func(ctx context.Context, s protocol.SignedSelection, _ protocol.DeliveryRecovery) (consensus.Delivery, error) {
 			return consensus.Delivery{WindowClosed: true}, f.clock.WaitUntil(ctx, s.Selection.RevealDeadline)
 		}})
 		head := f.n.Head()
@@ -342,7 +363,7 @@ func (f *requestHistory) checkDiscardedFork(release forkRelease) {
 	release[1].migrate = release[0].migrate
 	broken := n.round()
 	broken.Frozen.Predeploys = release
-	input := protocol.Input{BidGwei: 1}
+	input := protocol.Quote{BidGwei: 1}
 	if _, err = broken.PreExecuteNormal(t.Context(), &open, 0, &input); err == nil || !strings.Contains(err.Error(), "predeploy transition to V3") {
 		t.Fatal("expected failed second migration", err)
 	}

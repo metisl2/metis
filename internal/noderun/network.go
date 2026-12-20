@@ -418,7 +418,7 @@ func (s *service) receiveOpen(ctx context.Context, id peer.ID, route protocol.Si
 		s.mu.Unlock()
 		return protocol.SignedBid{}, err
 	}
-	if err := s.node.VerifyOpenEnvelope(o); err != nil {
+	if err := s.node.ObserveSignedOpen(o); err != nil {
 		s.mu.Unlock()
 		return protocol.SignedBid{}, err
 	}
@@ -514,7 +514,7 @@ func (s *service) ensureOpenWitness(ctx context.Context, id peer.ID, o *protocol
 		if err != nil {
 			return err
 		}
-		if err := s.l1Archive.AcceptWitness(parent, parentRoot, o.Open.PublicationPlan, raw, func(a l1source.Anchor) (common.Hash, error) { return s.image.UpdateRoot(&o.Open, a) }, time.Now()); err != nil {
+		if err := s.l1Archive.AcceptWitness(parent, parentRoot, o.Open.PublicationPlan, raw, func(a l1source.Anchor) (common.Hash, error) { return s.image.UpdateRoot(o.Open.Context(), a) }, time.Now()); err != nil {
 			if errors.Is(err, l1source.ErrFinalityConflict) {
 				s.handleL1WorkerError(ctx, "receive witness", err)
 			}

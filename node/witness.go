@@ -55,7 +55,7 @@ func (n *Node) VerifyAuctionWitness(ctx context.Context, record, encoded []byte,
 func (n *Node) verifyAuctionWitness(ctx context.Context, r *protocol.Record, encoded []byte, signer *rolesigner.Signer, observed *protocol.PublicAuction) (protocol.Head, error) {
 	// Resolve independently authenticated source material outside the isolated
 	// witness database, then verify signing obligations in the live node.
-	anchor, err := n.planned(r.Open.PublicationPlan)
+	anchor, err := n.planned(r.BuildContext().PublicationPlan)
 	if err != nil {
 		return protocol.Head{}, err
 	}
@@ -75,7 +75,14 @@ func (n *Node) checkReplayAuction(r *protocol.Record, signer *rolesigner.Signer,
 			return err
 		}
 	}
-	return n.auction().CheckAuctionResult(r, signer, observed)
+	err := n.auction().CheckAuctionResult(r, signer, observed)
+	if errors.Is(err, storage.ErrConflictingSigningIntent) && !errors.Is(err, consensus.ErrSafetyHalt) {
+		// The Result is authenticated even when an unsigned local intent
+		// prevents installation. Keep its signing preimage across restart.
+		header := protocol.SignedHeader{Header: r.Header, Signature: r.Signature}
+		return errors.Join(err, n.ObserveNextHeader(header, nil))
+	}
+	return err
 }
 
 func (n *History) replayWitness(ctx context.Context, r *protocol.Record, encoded []byte, parent protocol.Head, source sourceState, frozen execution.NormalContext, anchor l1source.Anchor) (consensus.WitnessResult, error) {
@@ -123,7 +130,7 @@ func (n *History) ArchiveCursorAt(ctx context.Context, height uint64) (ArchiveCu
 // AdvanceArchiveCursor checks the signed bundle against the authenticated parent.
 // Only execution penalties return an isolated candidate opening.
 func (n *History) AdvanceArchiveCursor(ctx context.Context, cur ArchiveCursor, r *protocol.Record, b storage.ReplayBundle) (ArchiveCursor, *consensus.CandidateOpening, error) {
-	return n.advanceArchiveCursor(cur, r.Open.PublicationPlan, b, func(round consensus.Round, headers func(ethdb.Database) core.ChainContext) (consensus.WitnessResult, error) {
+	return n.advanceArchiveCursor(cur, r.BuildContext().PublicationPlan, b, func(round consensus.Round, headers func(ethdb.Database) core.ChainContext) (consensus.WitnessResult, error) {
 		return round.VerifyWitness(ctx, r, b.Witness, headers)
 	})
 }
@@ -131,7 +138,7 @@ func (n *History) AdvanceArchiveCursor(ctx context.Context, cur ArchiveCursor, r
 // AdvanceProvenArchiveCursor consumes a canonical record after authenticating
 // the archive's complete proof or finalized manifest against installed history.
 func (n *History) AdvanceProvenArchiveCursor(ctx context.Context, cur ArchiveCursor, r *protocol.ReplayRecord, b storage.ReplayBundle) (ArchiveCursor, *consensus.CandidateOpening, error) {
-	return n.advanceArchiveCursor(cur, r.Open.PublicationPlan, b, func(round consensus.Round, headers func(ethdb.Database) core.ChainContext) (consensus.WitnessResult, error) {
+	return n.advanceArchiveCursor(cur, r.BuildContext().PublicationPlan, b, func(round consensus.Round, headers func(ethdb.Database) core.ChainContext) (consensus.WitnessResult, error) {
 		return round.ReplayProofWitness(ctx, r, b.Witness, headers)
 	})
 }

@@ -140,14 +140,14 @@ func archivedOriginEviction(t *testing.T, mode string, indexed bool) {
 		path := filepath.Join(chainDir, fmt.Sprintf("%d.ssz", n.Head().H+1))
 		raw, e := os.ReadFile(path)
 		if os.IsNotExist(e) && mode == "online" {
-			raw, e = n.Produce(ctx, &clock, val, seq, protocol.Input{BidGwei: 1, Transactions: txs})
+			raw, e = n.Produce(ctx, &clock, val, seq, protocol.Quote{BidGwei: 1, Transactions: txs})
 			check(e)
 			check(os.WriteFile(path, raw, 0600))
 		}
 		check(e)
 		rec, e := protocol.DecodeRecord(raw)
 		check(e)
-		var input protocol.Input
+		var input protocol.CandidateInput
 		check(protocol.UnmarshalSSZ(&input, rec.OriginalInput))
 		if len(input.Transactions) != len(txs) {
 			t.Fatal("unexpected block transactions")

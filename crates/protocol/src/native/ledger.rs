@@ -29,6 +29,7 @@ pub(super) struct Record {
     pub status: u8,
     pub applicant: [u8; 20],
     pub recipient: [u8; 20],
+    pub rejection_reason: u8,
 }
 impl Record {
     fn validate_principal(&self) -> Result<()> {
@@ -90,6 +91,17 @@ impl NativeParent<'_> {
             .map_err(anyhow::Error::msg)
     }
     pub(super) fn save_request(&mut self, r: &Record) -> Result<()> {
+        let rejected_key = r.status == 1
+            && matches!(
+                r.kind,
+                crate::hub::kind::CREATE_SEQUENCER
+                    | crate::hub::kind::SET_SEQUENCER_KEY
+                    | crate::hub::kind::APPOINT_VALIDATOR
+            );
+        ensure!(
+            r.rejection_reason <= 7 && (r.rejection_reason != 0) == rejected_key,
+            "invalid request rejection reason"
+        );
         self.store(REQUEST, r.sequence, r)
     }
     pub(super) fn enqueue(&mut self, r: &mut Record, e: u64) -> Result<()> {

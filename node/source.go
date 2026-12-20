@@ -73,13 +73,13 @@ func (n *Node) StageHistory(h *l1source.History) error {
 	return n.stageHistory(h, common.Hash{})
 }
 
-// StageReplayHistory opens the exact source commitment of a recorded Attempt.
+// StageReplayHistory opens the exact source commitment of a recorded block.
 // A precollected candidate may have used a different authentication version.
-func (n *Node) StageReplayHistory(h *l1source.History, o *protocol.Open) error {
-	if err := n.image.Schedule.CheckOpen(o); err != nil {
+func (n *Node) StageReplayHistory(h *l1source.History, r *protocol.ReplayRecord) error {
+	if err := n.image.Schedule.CheckProduction(r.BuildContext(), r.Open.Attempt); err != nil {
 		return err
 	}
-	return n.stageHistory(h, o.PublicationPlan)
+	return n.stageHistory(h, r.BuildContext().PublicationPlan)
 }
 
 func (n *Node) stageHistory(h *l1source.History, target common.Hash) error {
@@ -297,7 +297,7 @@ func (n *Node) PublicPlan(root common.Hash) ([]byte, error) {
 }
 
 // New attempts may select a newly authenticated successor. Recovery uses the stored Open.
-func (n *Node) prepareOpen(ctx context.Context, clock consensus.Clock, s *rolesigner.Signer, attempt uint64) (protocol.Open, error) {
+func (n *Node) prepareBuild(ctx context.Context, clock consensus.Clock, s *rolesigner.Signer) (protocol.BuildContext, error) {
 	root := n.source.parentRoot
 	var proposed common.Hash
 	var has bool
@@ -308,20 +308,20 @@ func (n *Node) prepareOpen(ctx context.Context, clock consensus.Clock, s *rolesi
 		proposed, has, err = storage.LatestObservedSource(n.cl, root)
 	}
 	if err != nil {
-		return protocol.Open{}, err
+		return protocol.BuildContext{}, err
 	}
 	a := n.source.parent
 	if has {
 		observed, err := n.observation(proposed)
 		if err != nil {
-			return protocol.Open{}, err
+			return protocol.BuildContext{}, err
 		}
 		if observed.Number > a.Number {
 			root, a = proposed, observed
 		}
 	}
 	if err = s.Confirm(ctx, a); err != nil {
-		return protocol.Open{}, err
+		return protocol.BuildContext{}, err
 	}
 	if n.l1Archive != nil && root != n.source.parentRoot {
 		if seen, err := n.l1Archive.CandidateSeen(n.source.parentRoot, root); err == nil {
@@ -332,10 +332,10 @@ func (n *Node) prepareOpen(ctx context.Context, clock consensus.Clock, s *rolesi
 	}
 	if n.BeforeOpen != nil {
 		if err := n.BeforeOpen(); err != nil {
-			return protocol.Open{}, err
+			return protocol.BuildContext{}, err
 		}
 	}
-	o, err := n.open(clock.Now(), attempt)
+	o, err := consensus.NewBuildContext(n.head, n.native.ValidatorKey, n.image, n.CurrentHeader(), n.source.parentRoot, clock.Now(), n.native.Execution.MaxCandidateBytes)
 	if err != nil || root == n.source.parentRoot {
 		return o, err
 	}
@@ -343,31 +343,31 @@ func (n *Node) prepareOpen(ctx context.Context, clock consensus.Clock, s *rolesi
 	// signing. Keep the old root available to already signed attempts.
 	h, err := n.sourceHistory(root)
 	if err != nil {
-		return protocol.Open{}, err
+		return protocol.BuildContext{}, err
 	}
 	child, err := h.Successor(n.image.SourceAuthority(), n.source.parent)
 	if err != nil {
-		return protocol.Open{}, err
+		return protocol.BuildContext{}, err
 	}
-	o.PublicationPlan, err = n.image.UpdateRoot(&o, child)
+	o.PublicationPlan, err = n.image.UpdateRoot(o, child)
 	if err != nil || o.PublicationPlan == root {
 		return o, err
 	}
 	raw, err := json.Marshal(&h)
 	if err != nil {
-		return protocol.Open{}, err
+		return protocol.BuildContext{}, err
 	}
 	if n.l1Archive != nil {
 		seen, err := n.l1Archive.CandidateSeen(n.source.parentRoot, root)
 		if err != nil {
-			return protocol.Open{}, err
+			return protocol.BuildContext{}, err
 		}
-		return o, n.l1Archive.AcceptWitness(n.source.parent, n.source.parentRoot, o.PublicationPlan, raw, func(a l1source.Anchor) (common.Hash, error) { return n.image.UpdateRoot(&o, a) }, seen)
+		return o, n.l1Archive.AcceptWitness(n.source.parent, n.source.parentRoot, o.PublicationPlan, raw, func(a l1source.Anchor) (common.Hash, error) { return n.image.UpdateRoot(o, a) }, seen)
 	}
 	child.AuthenticationVersion = common.Hash(n.image.Schedule.Rules(o.ProtocolVersion).AuthenticationVersion)
 	input, err := n.image.AnchorBytes(child)
 	if err != nil {
-		return protocol.Open{}, err
+		return protocol.BuildContext{}, err
 	}
 	return o, storage.StoreSource(n.cl, n.source.parentRoot, o.PublicationPlan, o.PublicationPlan, input, raw)
 }
@@ -478,4 +478,17 @@ func (n *Node) pinL1Source(open protocol.Open) error {
 		target = parent
 	}
 	return n.l1Archive.Pin(open.Height, open.Attempt, id, parent, target)
+}
+
+// The zero scope identifies a height-wide Result pin. It is never used
+// for Open or Bid intents.
+func (n *Node) pinValidatorSource(c protocol.BuildContext) error {
+	if n.l1Archive == nil {
+		return nil
+	}
+	root, err := protocol.HashTreeRoot(&c)
+	if err != nil {
+		return err
+	}
+	return n.l1Archive.Pin(c.Height, 0, root, n.source.parentRoot, c.PublicationPlan)
 }

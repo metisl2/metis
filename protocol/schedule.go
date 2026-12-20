@@ -45,7 +45,7 @@ var v1Rules = VersionRules{
 	ExecutionFork:         forks.Amsterdam,
 	DAEnvelopeUnits:       128,
 	AuthenticationVersion: Hash(common.HexToHash("0x425abacc2f463da983b2586904df67616b80eeea8620a0f3ecdfab11e54dd47c")),
-	HubCodeHash:           common.HexToHash("0x89a0f4ff41d1963f32bf17cefd934af7b7948082e084f9624816d47c86efe0a1"),
+	HubCodeHash:           common.HexToHash("0x6bb1d1dd8afd4628bdf1ad6378ec4e1a3b2521c9318ffde8ac1080e5a8413d3c"),
 	DepositEscrowCodeHash: common.HexToHash("0x08cafb19aba12a2f690aec6f45dfa7db56ae0bc481d3aa46c4eff91b719ffb2e"),
 }
 
@@ -138,13 +138,17 @@ func (s Schedule) Rules(v ProtocolVersion) VersionRules { return s.rules[v] }
 // RulesAt is for an execution time whose version has already been accepted.
 func (s Schedule) RulesAt(t uint64) VersionRules { return s.Rules(s.VersionAt(t)) }
 
-// CheckOpen also applies when restoring a durable signing intent. Preserve
-// both versions in the diagnostic so operators can identify a plan conflict.
-func (s Schedule) CheckOpen(o *Open) error {
-	v := s.VersionAt(o.ExecutionTime)
-	if v != o.ProtocolVersion {
-		return fmt.Errorf("protocol schedule conflict network %x H=%d Attempt=%d T_exec=%d signed V%d scheduled V%d", o.NetworkInstanceID, o.Height, o.Attempt, o.ExecutionTime, o.ProtocolVersion, v)
+// CheckProduction also applies when restoring a durable signing intent.
+// Attempt zero denotes a Validator build, which has no live Open.
+func (s Schedule) CheckProduction(c BuildContext, attempt uint64) error {
+	v := s.VersionAt(c.ExecutionTime)
+	if v != c.ProtocolVersion {
+		return fmt.Errorf("protocol schedule conflict network %x H=%d Attempt=%d T_exec=%d signed V%d scheduled V%d", c.NetworkInstanceID, c.Height, attempt, c.ExecutionTime, c.ProtocolVersion, v)
 	}
-	_, err := s.RequireVersion(o.ExecutionTime)
+	_, err := s.RequireVersion(c.ExecutionTime)
 	return err
+}
+
+func (s Schedule) CheckOpen(o *Open) error {
+	return s.CheckProduction(o.Context(), o.Attempt)
 }

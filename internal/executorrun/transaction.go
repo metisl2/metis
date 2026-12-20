@@ -376,6 +376,9 @@ func (w *worker) checkBudget(ctx context.Context, head protocol.Head, p schedule
 	if estimate.DAFee == nil || estimate.Total == nil || estimate.Required == nil || estimate.Parent != head.BlockID || uint64(estimate.ProtocolVersion) != uint64(w.cfg.ProtocolVersion) || estimate.ExecutionTime == 0 || uint64(estimate.ExecutionTime) < head.Time || uint64(estimate.Height) != head.H+1 {
 		return nil, errors.New("fee simulation used a different parent or protocol version")
 	}
+	if estimate.ProductionSource != "auction" && estimate.ProductionSource != "validator" || estimate.Coinbase == (common.Address{}) || uint64(estimate.EstimatedOpenTime) < head.Time || estimate.ExecutionTime < estimate.EstimatedOpenTime || estimate.ExecutionTime-estimate.EstimatedOpenTime > 1 {
+		return nil, errors.New("invalid production context for fee simulation")
+	}
 	if uint64(estimate.Gas) > tx.Gas() {
 		return nil, fmt.Errorf("%w: required gas exceeds transaction limit", errWaiting)
 	}
@@ -393,7 +396,7 @@ func (w *worker) checkBudget(ctx context.Context, head protocol.Head, p schedule
 	if err := checkFunds(new(big.Int).Add(minimum, estimated), balance, p.MaxNetworkFeeWei); err != nil {
 		return nil, err
 	}
-	return &txmanager.SpendingApproval{Expires: p.Expires, Balance: balance, Daily: w.cfg.DailyBudgetWei, MinimumBalance: w.cfg.MinBalanceWei, Cumulative: p.CumulativeBudgetWei, DA: &txmanager.DAQuote{Parent: head.BlockID, ProtocolVersion: w.cfg.ProtocolVersion, ExecutionTime: uint64(estimate.ExecutionTime), EstimatedNetworkFeeWei: estimate.Total.ToInt(), Units: uint64(estimate.DAGasUsed), PriceWei: uint64(estimate.DAGasPrice), EstimateWei: estimated, ReserveWei: new(big.Int).Add(estimated, margin)}}, nil
+	return &txmanager.SpendingApproval{Expires: p.Expires, Balance: balance, Daily: w.cfg.DailyBudgetWei, MinimumBalance: w.cfg.MinBalanceWei, Cumulative: p.CumulativeBudgetWei, DA: &txmanager.DAQuote{EstimatedOpenTime: uint64(estimate.EstimatedOpenTime), ProductionSource: estimate.ProductionSource, Coinbase: estimate.Coinbase, Parent: head.BlockID, ProtocolVersion: w.cfg.ProtocolVersion, ExecutionTime: uint64(estimate.ExecutionTime), EstimatedNetworkFeeWei: estimate.Total.ToInt(), Units: uint64(estimate.DAGasUsed), PriceWei: uint64(estimate.DAGasPrice), EstimateWei: estimated, ReserveWei: new(big.Int).Add(estimated, margin)}}, nil
 }
 
 func (w *worker) workingKey() signing.WorkingKey {

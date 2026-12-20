@@ -13,9 +13,9 @@ import (
 
 var ErrSignedRecordUnavailable = errors.New("original signed record unavailable")
 
-// storedSignatures resolves the two historical role openings by the KeyIDs in replay.
+// storedSignatures resolves the historical role openings by the KeyIDs in replay.
 type storedSignatures struct {
-	Algorithms [protocol.ArchiveSignerKeyCount]uint16
+	Algorithms []uint16 `ssz-max:"2"`
 	Sidecar    protocol.SignatureSidecar
 }
 
@@ -54,10 +54,10 @@ func StoreReplay(rows ethdb.KeyValueWriter, replay *protocol.ReplayRecord, signe
 	if signed == nil {
 		return rows.Put(AuthenticatedReplayKey(height), hash[:])
 	}
-	if len(signed.SignerKeys) != protocol.ArchiveSignerKeyCount {
+	if len(signed.SignerKeys) != replay.SignatureCount() {
 		return errors.New("missing historical signer keys")
 	}
-	witness := storedSignatures{Sidecar: protocol.SignatureSidecar{RecordHash: hash, Signatures: signed.RawSignatures()}}
+	witness := storedSignatures{Algorithms: make([]uint16, len(signed.SignerKeys)), Sidecar: protocol.SignatureSidecar{RecordHash: hash, Signatures: signed.RawSignatures()}}
 	if protocol.CommitResult(replay.Header.Kind) != protocol.Normal {
 		// Fault evidence can include an intentionally malformed public key.
 		witness.Sidecar.KeyRevealWitnesses = signed.KeyRevealWitnesses
@@ -100,7 +100,7 @@ func signedReplay(db ethdb.KeyValueReader, height uint64) (*protocol.ReplayRecor
 	if err := protocol.UnmarshalSSZ(&replay, raw); err != nil {
 		return nil, nil, err
 	}
-	if len(witness.Sidecar.Signatures) != protocol.BaseReplaySignatureCount {
+	if len(witness.Sidecar.Signatures) != replay.SignatureCount() || len(witness.Algorithms) != replay.SignatureCount() {
 		return nil, nil, errors.New("incomplete stored native signatures")
 	}
 	return &replay, &witness, nil
@@ -127,11 +127,14 @@ func ReadSignedRecord(db ethdb.KeyValueReader, height uint64) (_ []byte, err err
 	if err != nil {
 		return nil, err
 	}
-	ids := [protocol.ArchiveSignerKeyCount]protocol.Hash{replay.Winner.Bid.SequencerKeyID, replay.Open.ValidatorKeyID}
-	var keys [protocol.ArchiveSignerKeyCount]protocol.SigningKey
+	ids := []protocol.Hash{replay.BuildContext().ValidatorKeyID}
+	if replay.Validator == nil {
+		ids = []protocol.Hash{replay.Winner.Bid.SequencerKeyID, replay.BuildContext().ValidatorKeyID}
+	}
+	keys := make([]protocol.SigningKey, len(ids))
 	for i, id := range ids {
 		algorithm := witness.Algorithms[i]
-		key, err := readPublicKey(db, protocol.NetworkInstanceID(replay.Open.NetworkInstanceID), algorithm, id)
+		key, err := readPublicKey(db, protocol.NetworkInstanceID(replay.BuildContext().NetworkInstanceID), algorithm, id)
 		if err != nil {
 			return nil, err
 		}
@@ -145,7 +148,7 @@ func ReadSignedRecord(db ethdb.KeyValueReader, height uint64) (_ []byte, err err
 		if err != nil {
 			return nil, err
 		}
-		network := protocol.NetworkInstanceID(replay.Open.NetworkInstanceID)
+		network := protocol.NetworkInstanceID(replay.BuildContext().NetworkInstanceID)
 		for _, obligation := range obligations {
 			ref := protocol.KeyRevealCommitment{Sequence: obligation.Context.Entity, Algorithm: obligation.Algorithm, KeyID: obligation.Context.KeyID, PoPCommitment: obligation.PoPCommitment}
 			key, err := readPublicKey(db, network, ref.Algorithm, ref.KeyID)

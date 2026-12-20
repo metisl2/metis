@@ -26,13 +26,15 @@ An announced version can be structurally valid yet unsupported. Reject new signi
 
 ## Auction and recovery
 
+The signed BuildContext fixes the source decision at `OpenTime` and selects rules at `ExecutionTime`. Both sources use the same version schedule and publication plan. Reconstruct Open, deadlines and Attempt only for the auction selector. A sealed Validator result retains its original context across a release boundary. A subsequent auction attempt after a safe close can select a later version. Split batches at changes in the selected version, including those crossed by CL-only heights.
+
 Authenticate both parents. Resolve the actual EL header by the parent execution hash, including after CL-only results. Use checked arithmetic.
 
 ```text
 T_open >= parent.Time
 T_exec = max(parentEL.Time + 1, T_open)
 T_exec <= T_open + 1
-Open.ProtocolVersion = VersionAt(T_exec)
+BuildContext.ProtocolVersion = VersionAt(T_exec)
 ResultHeader.ExecutionTime = T_exec
 ResultHeader.Time = T_cons >= T_exec
 T_cons > parent.Time

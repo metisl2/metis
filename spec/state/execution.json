@@ -67,9 +67,19 @@
       "opening": "full execution, legal size"
     }
   ],
+  "production": {
+    "eligibility": "authenticated parent registry and parameters at BuildContext.OpenTime",
+    "auction": "nonempty eligible set, including zero BidBalance",
+    "validator": "empty eligible set, NORMAL only, parent Validator beneficiary as Coinbase, zero Bid and zero fixed reward",
+    "candidateFixedBytes": 8
+  },
   "auction": {
-    "group2": ["minBondGwei","maxBidGwei","slashGwei","maxBondGwei","maxBondBoostBPS"],
-    "requiredGenesisFields": ["MinBondGwei","MaxBidGwei","Economics.SlashGwei","MaxBondGwei","MaxBondBoostBPS"],
+    "slashBPSRange": [0,10000],
+    "noRevealPenaltyGwei": "winning Bid amount",
+    "invalidPayloadPenaltyGwei": "winning Bid amount + ceil(parent.activeGwei * parent.slashBPS / 10000)",
+    "payment": "Accumulate CL-only penalties in PendingPenalty and pay Treasury before transactions of the next NORMAL",
+    "group2": ["minBondGwei","maxBidGwei","slashBPS","maxBondGwei","maxBondBoostBPS"],
+    "requiredGenesisFields": ["MinBondGwei","MaxBidGwei","Economics.SlashBPS","MaxBondGwei","MaxBondBoostBPS"],
     "maxBondBoostBPSLimit": 2000,
     "maxRegisteredSequencers": 64,
     "maxProposalChecksPerMember": 4,
@@ -83,7 +93,7 @@
     "newRequestKinds": {"16":"TopUpBid","17":"WithdrawBidBalance","18":"ForceRemoveSequencer"},
     "maxIdentityUpdates": 48,
     "postIndex": "transactionCount + 1",
-    "steps": ["credit fixed reward and winning price","resolve deposits","resolve key reveal fees","sync changed identities in ascending order"],
+    "steps": ["credit auction fixed reward and winning price if applicable","resolve deposits","resolve key reveal fees","sync changed identities in ascending order"],
     "withdrawals": "parent FIFO principal only, global index starts at zero, validatorIndex is the permanent member index"
   },
   "minimumBidGwei": 0,

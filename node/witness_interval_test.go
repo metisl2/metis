@@ -122,7 +122,7 @@ func TestBlockEndWitness(t *testing.T) {
 			t.Fatal(err)
 		}
 		winner := signed.Winner.Bid
-		if _, err = round.BeginNormal(&frozen, h, signed.Open.Height, winner.SequencerIndex, winner.Amount); err != nil {
+		if _, err = round.BeginNormal(&frozen, h, signed.Open.Height, &protocol.Bid{SequencerIndex: winner.SequencerIndex, Amount: winner.Amount}); err != nil {
 			t.Fatal(err)
 		}
 		_, err = execution.ExecuteNormal(t.Context(), f.n, parent, sparse, h, block.Transactions()[:prefix], frozen, false)

@@ -188,7 +188,7 @@ func (s BidState) WitnessParent(next *BidState) (BidState, error) {
 	}
 	if next != nil {
 		for i := range next.Tree.memberReads {
-			if i > s.LastSequencerIndex {
+			if !s.HasMemberIndex(i) {
 				continue
 			}
 			m, ok, err := s.MemberAt(i)

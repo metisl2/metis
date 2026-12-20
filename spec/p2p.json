@@ -23,13 +23,20 @@
       "delivery": "latest installed snapshot on every Ready connection, one way"
     }
   },
+  "topology": {
+    "privateGatewayPeerIDs": [1, 2],
+    "publicGatewayPeerIDs": 2,
+    "privateIngress": "controlled loopback Gateway RPC for transactions and key reveals",
+    "publicKeyRevealIngress": ["Full", "Archive", "Sequencer"],
+    "hiddenCore": "Direct gateway links for transaction and reveal exchange. Gateways require an active Validator or Sequencer route for private clients."
+  },
   "localScheduling": {
     "headBroadcast": "one immutable installed snapshot, lazy shared encoding, latest generation per Ready connection including changes since initial Status sampling",
     "statusSilenceMillis": { "dialer": 12000, "listener": 15000 },
     "anomalyTarget": ["reportingPeerID", "reportingConnID", "completeHeadRevision"],
     "statusFailures": "first failure excludes stale progress, accepted Status either way resets failures, second failure drains only already bound Auction operations to their original deadlines",
     "refreshCoalescing": "one in-flight exchange per connection and complete Head revision, unchanged by a same-Head reverse Status",
-    "freshOpen": "check every admitted fresh connection and full Head revision against the installed parent, require a reconciled Gateway",
+    "freshBuild": "check every admitted fresh connection and full Head revision against the installed parent, require reconciliation, registration and lease on one connection",
     "signedReplaySharing": ["peerID", "height"],
     "replayWait": "service-owned step per installed parent, independent waiter deadlines, recheck token and parent before commit, verify late overlaps",
     "syncRetry": {

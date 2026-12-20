@@ -25,8 +25,12 @@ type Open struct {
 	MaxCandidateBytes                                                                              uint64
 }
 
-type Input struct {
+// Quote is local to a bidding attempt. Only CandidateInput is delivered.
+type Quote struct {
 	BidGwei uint64
+	CandidateInput
+}
+type CandidateInput struct {
 	// Each element is an EIP-2718 signed transaction in canonical binary form.
 	Transactions [][]byte              `ssz-max:"65536,1048576"`
 	KeyReveals   []KeyRevealCommitment `ssz-max:"16"`
@@ -83,11 +87,12 @@ type SignedHeader struct {
 	Signature NativeSignature `ssz-max:"65536"`
 }
 type Record struct {
+	Validator          *ValidatorBuild
 	Open               Open
 	Winner             SignedBid
 	Selection          Selection
 	OriginalInput      []byte `ssz-max:"8388608"`
-	Body               ResultBody
+	Decision           AuctionDecision
 	Header             ResultHeader
 	Signature          NativeSignature    `ssz-max:"65536"`
 	KeyRevealWitnesses []KeyRevealSidecar `ssz-max:"16"`
@@ -201,6 +206,9 @@ func DecodeRecord(data []byte) (*Record, error) {
 	var r Record
 	if err := UnmarshalSSZ(&r, data); err != nil {
 		return nil, err
+	}
+	if len(r.SignerKeys) != r.SignatureCount() {
+		return nil, errors.New("incorrect role key count")
 	}
 	canonical, err := MarshalSSZ(&r)
 	if err != nil || !bytes.Equal(canonical, data) {

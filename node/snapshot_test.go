@@ -16,11 +16,13 @@ import (
 	"github.com/ethereum/go-ethereum/core/rawdb"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/ethereum/go-ethereum/rlp"
 	"github.com/ethereum/go-ethereum/rpc"
 	"github.com/holiman/uint256"
 
 	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/da"
+	"github.com/metisl2/metis/execution"
 	"github.com/metisl2/metis/internal/jsonfile"
 	"github.com/metisl2/metis/internal/testgenesis"
 	"github.com/metisl2/metis/l1source/checkpoint"
@@ -626,6 +628,66 @@ func TestSnapshotSourceContinuation(t *testing.T) {
 	if _, err := archive.authenticateSnapshot(&s, chainsnapshot.Trust{}, checkpoint.VerifiedAccepted{Head: h}, false); err == nil || !strings.Contains(err.Error(), "consensus root") {
 		t.Fatal("accepted missing published source", err)
 	}
+}
+
+// Use the installed head as the trusted checkpoint. This exercises state
+// export, execution installation and Hub reconciliation independently of L1.
+func restoreSnapshotAtHead(t *testing.T, src *Node, result protocol.ResultHeader) (*Node, *chainsnapshot.Base) {
+	t.Helper()
+	head := src.Head()
+	var snap chainsnapshot.Snapshot
+	snap.Header = result
+	if err := snap.CaptureNative(*src.native); err != nil {
+		t.Fatal(err)
+	}
+	if err := collectSnapshotSources(&snap.Base, src.History(), head.H); err != nil {
+		t.Fatal(err)
+	}
+	for header := src.CurrentHeader(); header != nil; header = src.GetHeader(header.ParentHash, header.Number.Uint64()-1) {
+		snap.Headers = append(snap.Headers, header)
+		if header.Number.Uint64() == src.image.Execution.Number {
+			break
+		}
+	}
+	var err error
+	snap.Body, err = rlp.EncodeToBytes(rawdb.ReadBody(src.el, head.ExecutionHash, head.E))
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap.Accounts, err = execution.ExportState(src.el, src.trie, head.ExecutionRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := json.Marshal(snap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var loaded chainsnapshot.Snapshot
+	if err := json.Unmarshal(data, &loaded); err != nil {
+		t.Fatal(err)
+	}
+	restored := installed(t, t.TempDir(), src.image)
+	t.Cleanup(func() {
+		if err := restored.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	if err := restored.installExecutionSnapshot(head, &loaded); err != nil {
+		t.Fatal(err)
+	}
+	base, err := restored.authenticateSnapshot(&loaded.Base, chainsnapshot.Trust{}, checkpoint.VerifiedAccepted{Head: head}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	restored.useBase(base)
+	restored.historyBase = base
+	if err := restored.publishInstalledView(); err != nil {
+		t.Fatal(err)
+	}
+	if restored.Head() != head {
+		t.Fatal("restored snapshot changed the common head")
+	}
+	return restored, &loaded.Base
 }
 
 func TestKeyRevealFeeAtNormalSnapshot(t *testing.T) {

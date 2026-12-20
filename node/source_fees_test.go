@@ -132,7 +132,7 @@ func TestSourceUpdateFees(t *testing.T) {
 			t.Cleanup(func() { _ = validator.Close(); _ = sequencer.Close() })
 			fixtureFor(validator).source, fixtureFor(sequencer).source = facts, facts
 			clock := testClock(signed.head.Time + 1)
-			raw, err = signed.Produce(t.Context(), &clock, validator, sequencer, protocol.Input{
+			raw, err = signed.Produce(t.Context(), &clock, validator, sequencer, protocol.Quote{
 				BidGwei:      50,
 				Transactions: [][]byte{originReader(t, signed, sequencer, 2)},
 			})

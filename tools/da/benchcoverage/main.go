@@ -330,7 +330,7 @@ func runMaximumRange(artifactRoot string, work *os.Root) {
 	}
 	first, err := protocol.DecodeRecord(read(1))
 	get(err)
-	parent := first.Open.Parent
+	parent := first.BuildContext().Parent
 	d := newDeployment(artifactRoot, first.Header.NetworkInstanceID, anchor{parent.BlockID, parent.ConsensusRoot, parent.ExecutionHash, parent.ExecutionRoot})
 	e := rangeEvidence{Registration: d.registration}
 	var manifests da.SettledManifests
@@ -359,7 +359,7 @@ func runMaximumRange(artifactRoot string, work *os.Root) {
 	}
 	next, err := protocol.DecodeRecord(read(len(manifests) + 1))
 	get(err)
-	end := next.Open.Parent
+	end := next.BuildContext().Parent
 	if end.BlockID != manifests.Last().LastBlockID {
 		panic("wrong final block")
 	}

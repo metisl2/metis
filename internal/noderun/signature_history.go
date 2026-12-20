@@ -212,10 +212,7 @@ func (s *service) installDownloadedHistory(ctx context.Context, from peer.ID, pa
 	if s.node.Head() != parent || s.stopping {
 		return errors.New("signature sync parent or signing role changed")
 	}
-	obs, err := s.active.Observed(parent.H + 1)
-	if err != nil || obs != nil {
-		return errors.Join(err, errors.New("pending observed auction"))
-	}
+	var err error
 	install := func() error {
 		if m != nil {
 			return s.node.InstallFinalizedRange(ctx, m, load)

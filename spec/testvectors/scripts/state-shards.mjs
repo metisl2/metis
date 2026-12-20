@@ -38,8 +38,16 @@ const schedule = hash(
   ),
 );
 
-// Parent.BlockID starts after the 68-byte Open prefix and three uint64s.
-const parent = (step) => raw(step.Record).subarray(92, 124);
+// Four SSZ offsets precede ReplayRecord. Its first field is ResultHeader.
+function unsignedRecord(record) {
+  const replay = record.readUInt32LE(0);
+  const signatures = record.readUInt32LE(4);
+  assert.equal(replay, 16);
+  assert.equal(record.readUInt32LE(replay + 185), 193);
+  return record.subarray(replay, signatures);
+}
+
+const parent = (step) => unsignedRecord(raw(step.Record)).subarray(57, 89);
 assert.equal(hex(parent(Steps[0])), values.ParentBlockID);
 const blocks = [parent(Steps[0]), parent(Steps[3]), raw(values.LastBlockID)];
 const anchors = [field(4), field(5), field(6)];
@@ -47,29 +55,6 @@ const folds = [
   hash(domain("METIS_AUTH_LIST"), network, be(version, 4), be(1, 8), be(6, 8), blocks[0]),
 ];
 const replay = [hash(domain("METIS_REPLAY_INIT_V1"), network, be(1, 8), be(6, 8), blocks[0])];
-
-// Project the V1 SSZ Record onto ReplayRecord. The signed winner is dynamic.
-// Keep its fixed Bid and Descriptor, drop the signature offset and signature.
-// The only remaining offsets point to OriginalInput and ResultBody.
-function unsignedRecord(record) {
-  const winner = record.readUInt32LE(324);
-  const input = record.readUInt32LE(408);
-  const body = record.readUInt32LE(412);
-  const signature = record.readUInt32LE(601);
-  assert.equal(winner, 613);
-  assert.equal(record.readUInt32LE(winner + 144), 192);
-  const fixed = 324 + 144 + 44 + 80 + 4 + 4 + 185;
-  return Buffer.concat([
-    record.subarray(0, 324), // Open
-    record.subarray(winner, winner + 144), // Bid
-    record.subarray(winner + 148, winner + 192), // Descriptor
-    record.subarray(328, 408), // Selection
-    uintLE(fixed, 4),
-    uintLE(fixed + body - input, 4),
-    record.subarray(416, 601), // ResultHeader
-    record.subarray(input, signature), // OriginalInput and ResultBody
-  ]);
-}
 
 let encodedLength = 8; // Segment stream extent and empty public-key dictionary.
 for (const [i, { Record, AuthStatementRoots: roots }] of Steps.entries()) {
@@ -88,8 +73,8 @@ assert.equal(hex(folds[6]), values.AuthListCommitment);
 
 // OP v1.13.2 group encoding without headers and full KZG commitments give
 // this root for the 16 Blobs. TestStateShardConnection rebuilds it in Go.
-// The first and last execution times are LE64 in Open at [244,252).
-const time = (step) => be(raw(step.Record).readBigUInt64LE(244), 8);
+// The first and last execution times are LE64 in ResultHeader at [49,57).
+const time = (step) => be(unsignedRecord(raw(step.Record)).readBigUInt64LE(49), 8);
 const manifest = Buffer.concat([
   network,
   Buffer.alloc(20),
@@ -103,7 +88,7 @@ const manifest = Buffer.concat([
   blocks[0],
   blocks[2],
   replay[6],
-  raw("0x2bf19eb1ea463eaef5d90aa48488494601ae591984892d3bee8e9e13b40d26a8"),
+  raw("0xb2040972d5e38dfda0ac485fe93e55665ec54b70f91a9166b05d4e80e9db2312"),
 ]);
 assert.equal(manifest.length, 256);
 const batch = hash(

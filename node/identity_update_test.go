@@ -113,7 +113,7 @@ func TestRemovalWithQueuedTail(t *testing.T) {
 	t.Parallel()
 	f := newRequestNodes(t, testgenesis.Approved(t))
 	normal := func(txs ...[]byte) {
-		f.block(consensus.Offer{Index: 1, Signer: f.other, Input: protocol.Input{BidGwei: 1, Transactions: txs}})
+		f.block(consensus.Offer{Index: 1, Signer: f.other, Input: protocol.Quote{BidGwei: 1, Transactions: txs}})
 	}
 	hub := f.n.frozen.Hub
 	owner := common.Address(f.n.native.Members[0].Owner)

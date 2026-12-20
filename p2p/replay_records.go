@@ -284,7 +284,7 @@ func (h *Host) FetchReplayRecord(ctx context.Context, from peer.ID, q ReplayReco
 	if err != nil {
 		return nil, err
 	}
-	body, err := protocol.HashTreeRoot(&r.Body)
+	body, err := r.BodyRoot()
 	if err != nil {
 		return nil, err
 	}

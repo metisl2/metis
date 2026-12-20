@@ -19,6 +19,9 @@ const UnboundedDA = "UNBOUNDED_BY_SIGNED_TX"
 const NoDA = "NO_ADDITIONAL_DA_FEE"
 
 type DAQuote struct {
+	EstimatedOpenTime                               uint64
+	ProductionSource                                string
+	Coinbase                                        common.Address
 	Parent                                          common.Hash
 	ProtocolVersion                                 protocol.ProtocolVersion
 	ExecutionTime                                   uint64

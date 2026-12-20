@@ -31,11 +31,10 @@ type publicEvidence struct {
 	FirstSourceThrough                          uint64
 }
 
-func (s *service) startPublic(ctx context.Context, c Config) error {
-	if s.pool == nil {
+func (s *service) startExchange(ctx context.Context, c Config, public bool) error {
+	if public && s.role == ValidatorRole {
 		s.auctionOut = p2p.NewAuctionPublisher(s.gateways)
 		s.workers.Go(func() { s.auctionOut.Run(ctx, s.host, &s.active) })
-		return nil
 	}
 	s.events = make(chan common.Hash, 128)
 	s.headerWake = make(chan struct{}, 1)
@@ -58,7 +57,7 @@ func (s *service) startPublic(ctx context.Context, c Config) error {
 		gateways = append(gateways, seed.ID)
 	}
 	auctions := auctionSubscriber{s, gateways}
-	if c.Listen != "" {
+	if public && c.Listen != "" {
 		mesh, err := s.host.JoinPublic(ctx, seeds, s.validateTransactionGossip, s.headerExchange().ValidateGossip, auctions.validate)
 		if err != nil {
 			return err
@@ -72,9 +71,11 @@ func (s *service) startPublic(ctx context.Context, c Config) error {
 		s.headers = make(chan protocol.SignedHeader, p2p.HeaderPageSize)
 		s.host.Handle(p2p.HeadersByRange, s.headerExchange().ServeRange)
 	}
-	s.serveTransactions(ctx)
+	s.serveTransactions(ctx, public)
 	s.workers.Go(func() { s.propagate(ctx) })
-	s.workers.Go(func() { s.discover(ctx, seeds, auctions) })
+	if public || s.role != GatewayRole {
+		s.workers.Go(func() { s.discover(ctx, seeds, auctions) })
+	}
 	return nil
 }
 

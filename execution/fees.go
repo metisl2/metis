@@ -15,14 +15,23 @@ import (
 	"github.com/holiman/uint256"
 )
 
+// FeeRevert preserves the return data from the prospective NORMAL, whose
+// Coinbase and pre-user state may differ from the latest execution block.
+type FeeRevert struct{ Data []byte }
+
+func (FeeRevert) Error() string { return vm.ErrExecutionReverted.Error() }
+func (FeeRevert) Unwrap() error { return vm.ErrExecutionReverted }
+
 type FeeEstimate struct {
-	Gas             uint64
-	ExecutionBudget *big.Int
-	DAGasUsed       uint64
-	DAGasPrice      uint64
-	DAFee           *big.Int
-	Total           *big.Int
-	Required        *big.Int
+	ProductionSource string
+	Coinbase         common.Address
+	Gas              uint64
+	ExecutionBudget  *big.Int
+	DAGasUsed        uint64
+	DAGasPrice       uint64
+	DAFee            *big.Int
+	Total            *big.Int
+	Required         *big.Int
 }
 
 // EstimateFees simulates the pre-user stage of the prospective NORMAL before
@@ -64,7 +73,10 @@ func (n Chain) EstimateFees(ctx context.Context, parent, header *types.Header, f
 		return nil, errors.New("invalid execution fee cap")
 	}
 	msg := &core.Message{From: from, To: tx.To(), Value: uint256.MustFromBig(tx.Value()), GasLimit: tx.Gas(), GasFeeCap: uint256.MustFromBig(tx.GasFeeCap()), GasTipCap: uint256.MustFromBig(tx.GasTipCap()), GasPrice: uint256.MustFromBig(gasPrice), Data: tx.Data(), AccessList: tx.AccessList(), SetCodeAuthorizations: tx.SetCodeAuthorizations()}
-	gas, _, err := gasestimator.Estimate(ctx, msg.SkipNonceCheck(), &gasestimator.Options{Config: n.Config(), Chain: n, Header: header, State: db}, admission)
+	gas, revert, err := gasestimator.Estimate(ctx, msg.SkipNonceCheck(), &gasestimator.Options{Config: n.Config(), Chain: n, Header: header, State: db}, admission)
+	if errors.Is(err, vm.ErrExecutionReverted) {
+		return nil, FeeRevert{Data: revert}
+	}
 	if err != nil {
 		return nil, err
 	}

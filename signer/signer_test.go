@@ -234,7 +234,7 @@ func TestReplayDeliveryJudgmentWindow(t *testing.T) {
 			r.Header.Time = 40
 			r.Open.RevealWindow = 10
 			r.Selection.RevealDeadline = 10
-			r.Body.DecisionWindowStart = notice.WindowStart
+			r.Decision.DecisionWindowStart = notice.WindowStart
 			r.Header.Kind = uint8(protocol.NoReveal)
 			auth := protocol.DeliveryAuthorization{Open: protocol.SignedOpen{Open: r.Open}, Selected: protocol.SignedSelection{Selection: r.Selection},
 				Recovery: protocol.DeliveryRecovery{RecoveryRound: 1, Notice: &protocol.SignedRecoveryNotice{Notice: notice}}}
@@ -592,7 +592,7 @@ func TestSealedNoticeReadRetry(t *testing.T) {
 
 func TestDeliveredWitnessBounds(t *testing.T) {
 	refs := []protocol.KeyRevealCommitment{{Sequence: 1}, {Sequence: 2}}
-	input, err := protocol.MarshalSSZ(&protocol.Input{KeyReveals: refs})
+	input, err := protocol.MarshalSSZ(&protocol.CandidateInput{KeyReveals: refs})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -611,7 +611,7 @@ func TestDeliveredWitnessBounds(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var r protocol.ReplayRecord
 			r.Header.Kind = uint8(protocol.InvalidPayload)
-			r.Body.Predicate = tc.predicate
+			r.Decision.Predicate = tc.predicate
 			r.OriginalInput = input
 			r.Winner.Descriptor = protocol.DescribeObject(protocol.CandidateObject, protocol.NativeSSZ, input)
 			retained := witnesses[:2]

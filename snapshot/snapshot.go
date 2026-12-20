@@ -83,7 +83,7 @@ func (s *Base) CaptureNative(native state.BidState) error {
 	s.Config = native.NativeConfig
 	s.Members = nil
 	members := make(map[uint64]state.Member)
-	for i := uint64(0); ; i++ {
+	for i := uint64(0); native.HasSequencerIndex; i++ {
 		m, ok, err := native.MemberAt(i)
 		if err != nil || !ok {
 			return errors.New("snapshot missing permanent member")

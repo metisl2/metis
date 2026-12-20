@@ -14,9 +14,8 @@ import (
 	"github.com/metisl2/metis/p2p"
 )
 
-func (s *service) serveTransactions(ctx context.Context) {
-	s.host.Handle(p2p.SubmitTransaction, s.submitTransaction)
-	s.host.ServeTransactions(func(after common.Hash, limit int) []*types.Transaction {
+func (s *service) serveTransactions(ctx context.Context, public bool) {
+	s.host.ServeTransactions(ctx, public, s.submitTransaction, func(after common.Hash, limit int) []*types.Transaction {
 		return s.pool.Inventory(after, limit)
 	}, func(q p2p.TxPullRequest) ([]byte, error) {
 		return q.EncodeResponse(s.pool.PooledTransaction)
@@ -85,7 +84,7 @@ func (s *service) broadcastTransaction(ctx context.Context, hash common.Hash) {
 	recipients := s.host.Network().Peers()
 	if s.mesh == nil {
 		recipients = slices.DeleteFunc(recipients, func(id peer.ID) bool {
-			return !slices.ContainsFunc(s.gateways, func(g peer.AddrInfo) bool { return g.ID == id })
+			return !s.host.KeyMaterialPeer(id, false)
 		})
 	}
 	s.host.BroadcastTransaction(ctx, tx, s.mesh, recipients)

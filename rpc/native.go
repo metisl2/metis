@@ -120,7 +120,7 @@ func (a *nativeAPI) GetSequencer(ctx context.Context, index hexutil.Uint64, heig
 	node, closeView := a.openState()
 	defer closeView()
 	head, native, err := node.NativeStateAt(heightOrLatest(node, height))
-	if err != nil || uint64(index) > native.LastSequencerIndex {
+	if err != nil || !native.HasMemberIndex(uint64(index)) {
 		return nil, err
 	}
 	// Compact role snapshots include every registered member and its rotation
@@ -185,6 +185,7 @@ func heightOrLatest(node InstalledView, height *hexutil.Uint64) uint64 {
 }
 
 type Request struct {
+	RejectionReason                                  *string         `json:"rejectionReason"`
 	Phase                                            string          `json:"phase"`
 	DepositStatus                                    *hexutil.Uint64 `json:"depositStatus,omitempty"`
 	Original                                         *QueuedRequest  `json:"original,omitempty"`
@@ -267,7 +268,7 @@ func (a *nativeAPI) GetRequest(ctx context.Context, sequence hexutil.Uint64, hei
 	}
 	r := item.Record
 	result := &Request{
-		Phase: "consumed", Head: head, ID: r.ID, Sequence: sequence, Kind: hexutil.Uint64(r.Kind), Status: hexutil.Uint64(r.Status),
+		Phase: "consumed", RejectionReason: new(r.RejectionReason.String()), Head: head, ID: r.ID, Sequence: sequence, Kind: hexutil.Uint64(r.Kind), Status: hexutil.Uint64(r.Status),
 		Applicant: common.Address(r.Applicant), Recipient: common.Address(r.Recipient), Entity: hexutil.Uint64(r.Entity), AmountGwei: hexutil.Uint64(r.Amount),
 		MatureAt: hexutil.Uint64(r.MatureAt), EnqueueE: hexutil.Uint64(r.EnqueueE), AcceptedHeight: hexutil.Uint64(r.AcceptedHeight),
 		AcceptedTime: hexutil.Uint64(r.AcceptedTime), QueuePosition: hexutil.Uint64(r.QueuePosition),
@@ -276,6 +277,7 @@ func (a *nativeAPI) GetRequest(ctx context.Context, sequence hexutil.Uint64, hei
 	}
 	if q := item.Queued; q != nil {
 		result.Phase = "queued"
+		result.RejectionReason = nil
 		result.Original = &QueuedRequest{EnqueuedExecutionTime: hexutil.Uint64(q.EnqueuedExecutionTime), Instance: q.Instance, EnqueuedHeight: hexutil.Uint64(q.EnqueuedHeight), Beneficiary: q.Beneficiary, KeyID: q.KeyID}
 		for i, v := range q.Values {
 			result.Original.Values[i] = hexutil.Uint64(v)
@@ -394,6 +396,10 @@ type ExecutionConfig struct {
 	Limits            ExecutionLimits `json:"limits"`
 }
 type NativeConfig struct {
+	ProductionSource                      *string         `json:"productionSource"`
+	WinningSequencerIndex                 *hexutil.Uint64 `json:"winningSequencerIndex"`
+	ExecutionTime                         hexutil.Uint64  `json:"executionTime"`
+	ProtocolVersion                       hexutil.Uint64  `json:"protocolVersion"`
 	Execution                             ExecutionConfig `json:"execution"`
 	KeyRevealTimeout                      hexutil.Uint64
 	Head                                  protocol.Head
@@ -402,7 +408,7 @@ type NativeConfig struct {
 	ValidatorBeneficiary                  common.Address
 	MemberCount                           hexutil.Uint64   `json:"memberCount"`
 	MaxSequencers                         hexutil.Uint64   `json:"maxSequencers"`
-	LastSequencerIndex                    hexutil.Uint64   `json:"lastSequencerIndex"`
+	LastSequencerIndex                    *hexutil.Uint64  `json:"lastSequencerIndex"`
 	RegisteredSequencerIndices            []hexutil.Uint64 `json:"registeredSequencerIndices"`
 	ActiveSequencerIndices                []hexutil.Uint64 `json:"activeSequencerIndices"`
 	AuctionHeight                         *hexutil.Uint64  `json:"auctionHeight"`
@@ -412,7 +418,7 @@ type NativeConfig struct {
 	MaxBidGwei                            hexutil.Uint64   `json:"maxBidGwei"`
 	MaxBondGwei                           hexutil.Uint64   `json:"maxBondGwei"`
 	MaxBondBoostBPS                       hexutil.Uint64   `json:"maxBondBoostBPS"`
-	SlashGwei                             hexutil.Uint64   `json:"slashGwei"`
+	SlashBPS                              hexutil.Uint64   `json:"slashBPS"`
 	JailSeconds                           hexutil.Uint64   `json:"jailSeconds"`
 	FixedRewardGwei, MaturityDelaySeconds hexutil.Uint64
 }
@@ -458,26 +464,53 @@ func (a *nativeAPI) GetNativeConfig(height *hexutil.Uint64) (*NativeConfig, erro
 			MaxRlpBlockBytes:         hexutil.Uint64(params.MaxBlockSize),
 		},
 	}
-	result := &NativeConfig{Execution: policy, Head: head, KeyRevealTimeout: hexutil.Uint64(native.KeyRevealTimeout), ValidatorAlgorithm: native.ValidatorKey.Algorithm, ValidatorOperator: key, ValidatorBeneficiary: common.Address(native.Validator),
+	result := &NativeConfig{ExecutionTime: hexutil.Uint64(header.Time), ProtocolVersion: hexutil.Uint64(node.EstimateContext().Schedule.VersionAt(header.Time)), Execution: policy, Head: head, KeyRevealTimeout: hexutil.Uint64(native.KeyRevealTimeout), ValidatorAlgorithm: native.ValidatorKey.Algorithm, ValidatorOperator: key, ValidatorBeneficiary: common.Address(native.Validator),
 		MemberCount: hexutil.Uint64(len(native.Registered)), MaxSequencers: protocol.MaxSequencers,
-		LastSequencerIndex: hexutil.Uint64(native.LastSequencerIndex), RegisteredSequencerIndices: make([]hexutil.Uint64, len(native.Registered)),
-		MinBondGwei: hexutil.Uint64(native.MinBond), MaxBidGwei: hexutil.Uint64(native.MaxBid), MaxBondGwei: hexutil.Uint64(native.MaxBondGwei), MaxBondBoostBPS: hexutil.Uint64(native.MaxBondBoostBPS),
-		FixedRewardGwei: hexutil.Uint64(native.FixedReward), SlashGwei: hexutil.Uint64(native.SlashGwei), JailSeconds: hexutil.Uint64(native.JailSeconds), MaturityDelaySeconds: hexutil.Uint64(native.Delay)}
+		RegisteredSequencerIndices: make([]hexutil.Uint64, len(native.Registered)),
+		MinBondGwei:                hexutil.Uint64(native.MinBond), MaxBidGwei: hexutil.Uint64(native.MaxBid), MaxBondGwei: hexutil.Uint64(native.MaxBondGwei), MaxBondBoostBPS: hexutil.Uint64(native.MaxBondBoostBPS),
+		FixedRewardGwei: hexutil.Uint64(native.FixedReward), SlashBPS: hexutil.Uint64(native.SlashBPS), JailSeconds: hexutil.Uint64(native.JailSeconds), MaturityDelaySeconds: hexutil.Uint64(native.Delay)}
+	if native.HasSequencerIndex {
+		result.LastSequencerIndex = new(hexutil.Uint64(native.LastSequencerIndex))
+	}
 	for i, index := range native.Registered {
 		result.RegisteredSequencerIndices[i] = hexutil.Uint64(index)
 	}
-	if head.H > 0 {
-		replay, err := node.InstalledReplay(head.H)
-		if err != nil {
-			return nil, err
-		}
-		parent, prior, err := node.NativeStateAt(head.H - 1)
-		if err != nil {
-			return nil, err
-		}
-		if replay.Open.Height != head.H || replay.Open.Parent != parent || replay.Header.ConsensusRoot != head.ConsensusRoot || replay.Header.ExecutionHash != head.ExecutionHash {
-			return nil, errors.New("installed Open differs from queried history")
-		}
+	if head.H == 0 {
+		return result, nil
+	}
+	return result.withProduction(node)
+}
+
+// Eligibility and the winning index describe the parent at build time.
+// Registry fields in the same reply describe the installed post-state.
+func (result *NativeConfig) withProduction(node InstalledView) (*NativeConfig, error) {
+	head := result.Head
+	replay, err := node.InstalledReplay(head.H)
+	if err != nil {
+		return nil, err
+	}
+	parent, prior, err := node.NativeStateAt(head.H - 1)
+	if err != nil {
+		return nil, err
+	}
+	if replay.BuildContext().Height != head.H || replay.BuildContext().Parent != parent || replay.Header.ConsensusRoot != head.ConsensusRoot || replay.Header.ExecutionHash != head.ExecutionHash {
+		return nil, errors.New("installed build context differs from queried history")
+	}
+	c := replay.BuildContext()
+	result.ExecutionTime = hexutil.Uint64(c.ExecutionTime)
+	result.ProtocolVersion = hexutil.Uint64(c.ProtocolVersion)
+	active, err := prior.Eligible(c.OpenTime)
+	if err != nil {
+		return nil, err
+	}
+	if (len(active) == 0) != (replay.Validator != nil) {
+		return nil, errors.New("installed producer differs from parent eligibility")
+	}
+	if replay.Validator != nil {
+		result.ProductionSource = new("validator")
+	} else {
+		result.ProductionSource = new("auction")
+		result.WinningSequencerIndex = new(hexutil.Uint64(replay.Winner.Bid.SequencerIndex))
 		id, err := replay.Open.AuctionID()
 		if err != nil {
 			return nil, err
@@ -487,12 +520,12 @@ func (a *nativeAPI) GetNativeConfig(height *hexutil.Uint64) (*NativeConfig, erro
 		}
 		result.AuctionID = &id
 		result.AuctionHeight = new(hexutil.Uint64(head.H))
-		result.OpenTime = new(hexutil.Uint64(replay.Open.OpenTime))
-		active := prior.ActiveSequencerIndices(replay.Open.OpenTime)
-		result.ActiveSequencerIndices = make([]hexutil.Uint64, len(active))
-		for i, index := range active {
-			result.ActiveSequencerIndices[i] = hexutil.Uint64(index)
-		}
+	}
+	result.OpenTime = new(hexutil.Uint64(replay.BuildContext().OpenTime))
+
+	result.ActiveSequencerIndices = make([]hexutil.Uint64, len(active))
+	for i, index := range active {
+		result.ActiveSequencerIndices[i] = hexutil.Uint64(index)
 	}
 	return result, nil
 }
@@ -501,4 +534,41 @@ func (a *nativeAPI) GetSystemCalls(ctx context.Context, height hexutil.Uint64) (
 	view, closeView := a.openState()
 	defer closeView()
 	return view.SystemCalls(ctx, uint64(height))
+}
+
+type KeyUsage struct {
+	Head           protocol.Head   `json:"head"`
+	KeyID          common.Hash     `json:"keyId"`
+	InUse          bool            `json:"inUse"`
+	Role           *string         `json:"role"`
+	SequencerIndex *hexutil.Uint64 `json:"sequencerIndex"`
+}
+
+// GetKeyUsage checks current bindings at one installed height, including exited members.
+func (a *nativeAPI) GetKeyUsage(ctx context.Context, id common.Hash, height *hexutil.Uint64) (*KeyUsage, error) {
+	if id == (common.Hash{}) {
+		return nil, invalidParams("zero KeyID")
+	}
+	view, closeView := a.openState()
+	defer closeView()
+	head, native, err := view.LedgerStateAt(ctx, heightOrLatest(view, height))
+	if err != nil {
+		return nil, err
+	}
+	result := &KeyUsage{Head: head, KeyID: id}
+	if native.ValidatorKey.KeyID == protocol.Hash(id) {
+		result.InUse = true
+		result.Role = new("validator")
+		return result, nil
+	}
+	index, found, err := native.SequencerByKey(protocol.Hash(id))
+	if err != nil {
+		return nil, err
+	}
+	if found {
+		result.InUse = true
+		result.Role = new("sequencer")
+		result.SequencerIndex = new(hexutil.Uint64(index))
+	}
+	return result, nil
 }

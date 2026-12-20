@@ -10,7 +10,7 @@
 
 The CL tree owns whole Gwei of active Bond, bidding principal, unpaid principal, the reward pool and pending Treasury penalties. All EL accounts, including DepositEscrow and the bridge reserve, hold actual native wei. Locked deposits are EL funds until acceptance and debit. OperationsVault owns ordinary DA, KeyReveal DA and M→E fees. L1 ETH reserves, L2ETH and FeeLedger rights have separate accounting.
 
-For each NORMAL, let D be principal and pool funding accepted and actually debited from Escrow, P the entire parent penalty, W the paid parent FIFO prefix, R the fixed payout and B the winning SignedBid amount. Q denotes newly reserved principal. D, P, W, R, B, Q and the CL balances are in Gwei. EL and total supply changes are in wei. Convert to wide integers before summing or multiplying.
+For each NORMAL, let D be principal and pool funding accepted and actually debited from Escrow, P the entire parent penalty, W the paid parent FIFO prefix, R the fixed payout and B the winning SignedBid amount. For a Validator build use B = R = 0, even when the pool is funded. Coinbase receives transaction priority fees and settled KeyReveal Tips. Q denotes newly reserved principal. D, P, W, R, B, Q and the CL balances are in Gwei. EL and total supply changes are in wei. Convert to wide integers before summing or multiplying.
 
 ```text
 Bond'            = Bond + D_bond - Q_bond
@@ -41,7 +41,7 @@ User transactions cannot spend EndBlock income earlier in the block. A new payou
 
 ### 4.4 Penalties
 
-INVALID_PAYLOAD transfers the parent SlashGwei from Bond to PendingPenalty and sets the restriction. NO_REVEAL applies the parent jail duration to consensus time. Neither result advances E, matures principal or pays rewards. The next NORMAL releases all pending penalties to Treasury before user transactions. Recovery reuses the authenticated parent and signed decision.
+Both CL-only outcomes move the actual winning price from BidBalance to PendingPenalty. INVALID_PAYLOAD also transfers `ceil(parent.ActiveBondGwei × parent.SlashBPS / 10000)` from Bond to PendingPenalty and sets the restriction. NO_REVEAL applies the parent jail duration to consensus time. Neither result advances E, matures principal or pays rewards. The next NORMAL releases all pending penalties to Treasury before user transactions. Recovery reuses the authenticated parent and signed decision.
 
 ### 4.5 Funding
 

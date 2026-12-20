@@ -266,7 +266,7 @@ func applyReplayInput(ctx context.Context, n *metisnode.Node, history string, he
 		}
 		return nil
 	}
-	if err := stageHistory(n, history, &input.Open); err != nil {
+	if err := stageHistory(n, history, input); err != nil {
 		return err
 	}
 	return n.ApplyAcceptedReplay(ctx, input)

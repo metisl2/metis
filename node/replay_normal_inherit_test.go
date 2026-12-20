@@ -102,7 +102,7 @@ func TestReplayNormalInheritFromArchiveParent(t *testing.T) {
 		}
 		prior := n.Head()
 		clock = testClock(max(clock.Now(), prior.Time+1))
-		offer := consensus.Offer{Index: 0, Signer: s1, Input: protocol.Input{BidGwei: 1}}
+		offer := consensus.Offer{Index: 0, Signer: s1, Input: protocol.Quote{BidGwei: 1}}
 		if step.kind == protocol.NoReveal {
 			clock = testClock(max(clock.Now(), n.native.Members[1].JailUntil))
 			offer.Index, offer.Signer = 1, s2
@@ -122,8 +122,8 @@ func TestReplayNormalInheritFromArchiveParent(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if r.Header.Height != h || r.Header.Kind != uint8(step.kind) || r.Open.PublicationPlan != step.plan || r.Body.Predicate != 0 {
-			t.Fatalf("H%d wrong signed transition: kind=%d plan=%s predicate=%d", h, r.Header.Kind, r.Open.PublicationPlan, r.Body.Predicate)
+		if r.Header.Height != h || r.Header.Kind != uint8(step.kind) || r.Open.PublicationPlan != step.plan || r.Decision.Predicate != 0 {
+			t.Fatalf("H%d wrong signed transition: kind=%d plan=%s predicate=%d", h, r.Header.Kind, r.Open.PublicationPlan, r.Decision.Predicate)
 		}
 		if err := n.Import(ctx, raw); err != nil {
 			t.Fatalf("H%d import: %v", h, err)

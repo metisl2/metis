@@ -129,7 +129,7 @@ impl<'a> ReplayWitness<'a> {
             schedule: context.schedule,
             parent_execution_time: prev.timestamp,
         };
-        let bidder = |bid: &Bid| native.bidder(bid, record.open.open_time);
+        let bidder = |bid: &Bid| native.bidder(bid, record.body.context.open_time);
         let auth = if let Some(signed) = signed {
             record.authenticate_signed(
                 parent,
@@ -145,10 +145,10 @@ impl<'a> ReplayWitness<'a> {
             record.auth_roots()?
         };
         ensure!(
-            record.open.publication_plan == context.publication_plan.0,
+            record.body.context.publication_plan == context.publication_plan.0,
             "signed source context mismatch"
         );
-        record.open.protocol_version.rules()?;
+        record.body.context.protocol_version.rules()?;
         let expected_gas = native.execution().next_gas_limit(prev.gas_limit)?;
         let mut head = record.header.head(parent.e, parent.execution_root);
         let hub = metis_protocol::addresses::L2_REQUEST_HUB.into_array();
@@ -170,7 +170,7 @@ impl<'a> ReplayWitness<'a> {
                 "CL-only post root mismatch"
             );
             if !matches!(
-                record.body.predicate,
+                record.body.predicate(),
                 INVALID_EXECUTION_HASH | INVALID_EXECUTION_BLOCK_SIZE
             ) {
                 ensure!(
@@ -192,12 +192,11 @@ impl<'a> ReplayWitness<'a> {
             .map_err(|e| anyhow::anyhow!("input SSZ: {e:?}"))?;
         let h: Header = decode_exact(raw_header)?;
         ensure!(
-            h.timestamp == record.open.execution_time
+            h.timestamp == record.body.context.execution_time
                 && (kind != 1 || record.header.time >= h.timestamp)
                 && Some(h.number) == parent.e.checked_add(1)
                 && h.slot_number == Some(record.header.height)
-                && h.beneficiary.0.0
-                    == native.beneficiary(&record.winner.bid, record.open.open_time)?
+                && h.beneficiary.0.0 == native.producer(&record)?
                 && h.mix_hash == B256::ZERO
                 && h.parent_beacon_block_root == Some(parent.block_id.into())
                 && h.gas_limit == expected_gas
@@ -287,9 +286,14 @@ impl<'a> ReplayWitness<'a> {
             + effects.withdrawals.length();
         let oversized = body_len + alloy_rlp::length_of_length(body_len) > 8_388_608;
         ensure!(
-            oversized == (record.body.predicate == INVALID_EXECUTION_BLOCK_SIZE)
+            oversized == (record.body.predicate() == INVALID_EXECUTION_BLOCK_SIZE)
                 && (oversized
-                    || (candidate_hash.0 == record.winner.bid.execution_hash) == (kind == 1)),
+                    || (candidate_hash.0
+                        == record
+                            .body
+                            .auction()
+                            .map_or(record.header.execution_hash, |a| a.bid.execution_hash))
+                        == (kind == 1)),
             "candidate contradicts signed execution judgment"
         );
         let number = h.number;
@@ -515,11 +519,11 @@ impl RangeReplay {
         let new = history
             .map(|h| metis_protocol::l1::successor(&self.authority, &self.published, h))
             .transpose()?;
-        let plan = input.open.publication_plan;
+        let plan = input.body.context.publication_plan;
         // A cached successor authenticates Ethereum facts. Its L2 identity
         // belongs to the actual attempt that publishes those facts.
         let update_auth_version = schedule
-            .open_rules(input.open.execution_time)?
+            .open_rules(input.body.context.execution_time)?
             .auth_version
             .0;
         let update = if new.is_some() || plan != parent {

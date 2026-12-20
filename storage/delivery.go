@@ -257,7 +257,7 @@ func ReadCircuitJudgment(db ethdb.KeyValueReader, height, round uint64) (protoco
 // CheckAbsence binds Direct evidence to the exact signed responsibility.
 // A local empty receipt cannot bypass a retained Direct service start.
 func (obs DeliveryObservation) CheckAbsence(db ethdb.KeyValueReader, r *protocol.ReplayRecord, recovery protocol.DeliveryRecovery, end uint64) error {
-	key := deliveryKey(r.Open.Height, obs.Round)
+	key := deliveryKey(r.BuildContext().Height, obs.Round)
 	raw, err := readOptional(db, append([]byte(circuitStartPrefix), key...))
 	if err != nil {
 		return err
@@ -268,7 +268,7 @@ func (obs DeliveryObservation) CheckAbsence(db ethdb.KeyValueReader, r *protocol
 		}
 		return nil
 	}
-	facts, err := ReadCircuitJudgment(db, r.Open.Height, obs.Round)
+	facts, err := ReadCircuitJudgment(db, r.BuildContext().Height, obs.Round)
 	if err != nil {
 		return err
 	}
@@ -330,7 +330,7 @@ func RecordCircuitExchange(db ethdb.KeyValueStore, height, round uint64, window 
 // A closed recovery round supersedes its interrupted exchanges. For the final
 // round a durable receipt (or reused prepared delivery) must close the circuit.
 func stageCircuitDuties(db ethdb.KeyValueStore, batch ethdb.Batch, r *protocol.ReplayRecord) error {
-	h := r.Header.Height
+	h := r.BuildContext().Height
 	selection, err := r.Selection.SelectionID()
 	if err != nil {
 		return err
@@ -347,14 +347,14 @@ func stageCircuitDuties(db ethdb.KeyValueStore, batch ethdb.Batch, r *protocol.R
 }
 
 func checkRetiredCircuit(db ethdb.KeyValueStore, r *protocol.ReplayRecord, selection common.Hash, namespace string, suffix, v []byte, retiring bool) error {
-	h := r.Open.Height
+	h := r.BuildContext().Height
 	if len(suffix) < 8 {
 		return errors.New("invalid circuit journal")
 	}
 	round := binary.BigEndian.Uint64(suffix)
 	matchesRecovery := func(recovery protocol.DeliveryRecovery) bool {
 		return recovery.RecoveryRound == round &&
-			protocol.CompatibleDecisionWindow(r.Open, recovery.WindowStart(r.Selection), r.Body.DecisionWindowStart)
+			protocol.CompatibleDecisionWindow(r.Open, recovery.WindowStart(r.Selection), r.Decision.DecisionWindowStart)
 	}
 	if namespace == circuitStartPrefix {
 		var start circuitStart
@@ -364,7 +364,7 @@ func checkRetiredCircuit(db ethdb.KeyValueStore, r *protocol.ReplayRecord, selec
 		if start.Selection != selection || start.Auction != r.Selection.AuctionID || !matchesRecovery(start.Recovery) {
 			return errors.New("circuit started for another responsibility")
 		}
-		if !retiring || start.Recovery.WindowStart(r.Selection) != r.Body.DecisionWindowStart {
+		if !retiring || start.Recovery.WindowStart(r.Selection) != r.Decision.DecisionWindowStart {
 			return nil
 		}
 		received, err := db.Has(deliveryKey(h, round))

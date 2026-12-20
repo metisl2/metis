@@ -1,5 +1,6 @@
 import {
   encodeFunctionData,
+  isHash,
   maxUint64,
   maxUint256,
   parseAbi,
@@ -89,6 +90,9 @@ type KeyRequestResult = {
   ID: Hash;
   Sequence: Hex;
   Kind: Hex;
+  Entity: Hex;
+  rejectionReason: string | null;
+  depositStatus?: Hex;
   Applicant: Address;
   Recipient: Address;
   pendingKeyId?: Hash;
@@ -96,9 +100,18 @@ type KeyRequestResult = {
   expiresAtH?: Hex;
   awaitingExpiryCleanup?: boolean;
   keyRevealFee?: KeyRevealFeeResult;
-} & ({phase:"queued"; Status:null} | {phase:"consumed"; Status:Hex});
+} & ({ phase: "queued"; Status: null } | { phase: "consumed"; Status: Hex });
+
+type KeyUsage = {
+  head: CommonHead;
+  keyId: Hash;
+  inUse: boolean;
+  role: "validator" | "sequencer" | null;
+  sequencerIndex: Hex | null;
+};
 
 type KeyRevealReadSchema =
+  | { Method: "metis_getKeyUsage"; Parameters: [Hash, Hex?]; ReturnType: KeyUsage }
   | {
       Method: "metis_getCommonHead";
       Parameters: [];
@@ -144,12 +157,51 @@ export async function getKeyRevealFee(client: PublicClient, sequence: bigint, he
   return fee && decodeKeyRevealFee(fee);
 }
 
-/** Read the request's CL disposition and the associated EL fee at the same CommonHead. */
-export async function getKeyRequestStatus(client: PublicClient, sequence: bigint, height?: bigint) {
-  const request = await client.request<KeyRevealRead<"metis_getRequest">>({
+export const CreateSequencerKind = 8n;
+const refundableDeposit = 3n;
+
+/** Keep identity and rejection at the requested height. Refunds can have
+ * settled since then, so both claim flags must use one latest request. */
+export async function keyDisposition(
+  client: PublicClient,
+  sequence: bigint,
+  height: bigint | undefined,
+  item: {
+    Kind: Hex;
+    Entity: Hex;
+    Status: Hex | null;
+    depositStatus?: Hex;
+    keyRevealFee?: { status: Hex };
+    rejectionReason: string | null;
+  },
+) {
+  const latest = height === undefined ? item : await readKeyRequest(client, sequence);
+  if (!latest) throw Error("Latest request unavailable");
+  const creation = BigInt(item.Kind) === CreateSequencerKind;
+  const accepted = item.Status !== null && BigInt(item.Status) === KeyRequestStatus.Accepted;
+  return {
+    rejectionReason: item.rejectionReason,
+    sequencerIndex: creation && accepted ? BigInt(item.Entity) : null,
+    canClaimBond:
+      creation &&
+      latest.depositStatus !== undefined &&
+      BigInt(latest.depositStatus) === refundableDeposit,
+    canClaimTip:
+      latest.keyRevealFee !== undefined &&
+      BigInt(latest.keyRevealFee.status) === KeyRevealFeeStatus.Refundable,
+  };
+}
+
+function readKeyRequest(client: PublicClient, sequence: bigint, height?: bigint) {
+  return client.request<KeyRevealRead<"metis_getRequest">>({
     method: "metis_getRequest",
     params: height === undefined ? [toHex(sequence)] : [toHex(sequence), toHex(height)],
   });
+}
+
+/** The request and fee use the requested height. Claim flags use the latest installed state. */
+export async function getKeyRequestStatus(client: PublicClient, sequence: bigint, height?: bigint) {
+  const request = await readKeyRequest(client, sequence, height);
   if (!request) return null;
   return {
     head: request.Head,
@@ -157,6 +209,9 @@ export async function getKeyRequestStatus(client: PublicClient, sequence: bigint
     sequence: BigInt(request.Sequence),
     kind: BigInt(request.Kind),
     phase: request.phase,
+    entity: BigInt(request.Entity),
+    ...(await keyDisposition(client, sequence, height, request)),
+    depositStatus: request.depositStatus === undefined ? null : BigInt(request.depositStatus),
     status: request.phase === "queued" ? null : BigInt(request.Status),
     applicant: request.Applicant,
     recipient: request.Recipient,
@@ -182,6 +237,24 @@ export async function getKeyRevealAdmission(
     pendingCreationSequence: BigInt(admission.pendingCreationSequence),
     pendingValidatorSequence: BigInt(admission.pendingValidatorSequence),
     pendingCount: BigInt(admission.pendingCount),
+  };
+}
+
+export async function getKeyUsage(client: PublicClient, keyId: Hash, height?: bigint) {
+  if (!isHash(keyId) || keyId === zeroHash) throw Error("nonzero KeyID required");
+  const result = await client.request<KeyRevealRead<"metis_getKeyUsage">>({
+    method: "metis_getKeyUsage",
+    params: height === undefined ? [keyId] : [keyId, toHex(height)],
+  });
+  if (
+    result.keyId.toLowerCase() !== keyId.toLowerCase() ||
+    result.inUse !== (result.role !== null) ||
+    (result.role === "sequencer") !== (result.sequencerIndex !== null)
+  )
+    throw Error("inconsistent key binding");
+  return {
+    ...result,
+    sequencerIndex: result.sequencerIndex === null ? null : BigInt(result.sequencerIndex),
   };
 }
 
@@ -241,7 +314,13 @@ export function prepareSequencerCreation(
 
 export function prepareSequencerKeyRotation(
   hub: Address,
-  { daFeeWei, tipWei = 0n, keyID, entity, refund }: KeyRevealPayment & { entity: bigint; refund: Address },
+  {
+    daFeeWei,
+    tipWei = 0n,
+    keyID,
+    entity,
+    refund,
+  }: KeyRevealPayment & { entity: bigint; refund: Address },
 ): KeyRevealTransaction {
   if (refund === zeroAddress) throw Error("nonzero refund required");
   if (typeof entity !== "bigint" || entity < 0n || entity > maxUint64)
@@ -259,7 +338,13 @@ export function prepareSequencerKeyRotation(
 
 export function prepareValidatorAppointment(
   hub: Address,
-  { daFeeWei, tipWei = 0n, keyID, beneficiary, refund }: KeyRevealPayment & {
+  {
+    daFeeWei,
+    tipWei = 0n,
+    keyID,
+    beneficiary,
+    refund,
+  }: KeyRevealPayment & {
     beneficiary: Address;
     refund: Address;
   },
@@ -301,19 +386,20 @@ export async function prepareCheckedKeyRevealTipIncrease(
   if (fee.status !== KeyRevealFeeStatus.PendingReveal)
     throw Error("KeyReveal fee cannot accept more tip");
 
-  const request = await getKeyRequestStatus(client, sequence, height);
+  const request = await readKeyRequest(client, sequence, height);
   if (
     !request ||
-    request.head.BlockID !== head.BlockID ||
-    request.sequence !== sequence ||
-    request.status !== KeyRequestStatus.PendingKey ||
+    request.Head.BlockID !== head.BlockID ||
+    BigInt(request.Sequence) !== sequence ||
+    request.Status === null ||
+    BigInt(request.Status) !== KeyRequestStatus.PendingKey ||
     request.expiresAtH === undefined ||
     request.pendingSinceH === undefined ||
-    request.pendingSinceH > height ||
+    BigInt(request.pendingSinceH) > height ||
     !request.pendingKeyId
   )
     throw Error("PendingKey deadline unavailable at CommonHead");
-  if (request.awaitingExpiryCleanup || height + 1n >= request.expiresAtH)
+  if (request.awaitingExpiryCleanup || height + 1n >= BigInt(request.expiresAtH))
     throw Error("KeyReveal deadline leaves no eligible next height");
   return tx;
 }

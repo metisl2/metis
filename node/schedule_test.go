@@ -3,8 +3,10 @@ package node
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -17,6 +19,7 @@ import (
 	"github.com/ethereum/go-ethereum/params/forks"
 
 	"github.com/metisl2/metis/consensus"
+	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/jsonfile"
 	"github.com/metisl2/metis/internal/testgenesis"
 	"github.com/metisl2/metis/l1source"
@@ -55,7 +58,7 @@ func TestInstalledScheduleExtension(t *testing.T) {
 		t.Helper()
 		val := signerWithSource(t, valDir, 1, true, img.Schedule)
 		seq := signerWithSource(t, seqDir, 2, false, img.Schedule)
-		input := protocol.Input{BidGwei: 1}
+		input := protocol.Quote{BidGwei: 1}
 		if want == 2 {
 			input.Transactions = transfer
 		}
@@ -109,6 +112,72 @@ func TestInstalledScheduleExtension(t *testing.T) {
 	if bad, err := OpenNode(dir, img); err == nil {
 		_ = bad.Close()
 		t.Fatal("accepted reinterpretation of installed history")
+	}
+}
+
+func TestValidatorUpdateReplay(t *testing.T) {
+	t.Parallel()
+	dir := archivedSourceDirectory(t)
+	m, err := genesis.ReadManifest(filepath.Join(dir, "manifest.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, member := range m.Sequencers {
+		m.LiquidGwei += member.BondGwei + member.BidBalanceGwei
+	}
+	m.Sequencers = m.Sequencers[:0]
+	rawManifest, err := json.Marshal(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(t.TempDir(), "manifest.json")
+	if err = os.WriteFile(file, rawManifest, 0600); err != nil {
+		t.Fatal(err)
+	}
+	img := testgenesis.FreshPackageFrom(t, file, dir, "../contracts/out")
+	h, err := jsonfile.Read[l1source.History](filepath.Join(dir, "1.history.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	child, err := h.Successor(img.SourceAuthority(), img.Anchor())
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := installed(t, t.TempDir(), img)
+	defer func() { _ = n.Close() }()
+	if err = n.StageHistory(&h); err != nil {
+		t.Fatal(err)
+	}
+	val := signerWithSource(t, t.TempDir(), 1, true, img.Schedule)
+	defer func() { _ = val.Close() }()
+	fixtureFor(val).source = archivedSource{Finalized: true, Canonical: true, ExecutionOptimistic: new(bool), ExecutionHash: child.Execution, ExecutionNumber: child.Number, BeaconRoot: child.Finality}
+	clock := testClock(img.Execution.Timestamp)
+	raw, err := n.ProduceBlock(t.Context(), &clock, val, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = n.Import(t.Context(), raw); err != nil {
+		t.Fatal(err)
+	}
+	r, err := n.Records().InstalledReplay(1)
+	root, rootErr := img.AnchorRoot(child)
+	if err != nil || rootErr != nil || r.Validator == nil || n.source.parentRoot != root || root == img.GenesisAnchorRoot() {
+		t.Fatal("missing Validator UPDATE", err)
+	}
+	for _, signed := range []bool{true, false} {
+		replica := installed(t, t.TempDir(), img)
+		defer func() { _ = replica.Close() }()
+		if err := replica.StageReplayHistory(&h, &r); err != nil {
+			t.Fatal(err)
+		}
+		if signed {
+			err = replica.Import(t.Context(), raw)
+		} else {
+			err = replica.ApplyAcceptedReplay(t.Context(), &r)
+		}
+		if err != nil || replica.Head() != n.Head() || replica.source.parentRoot != root {
+			t.Fatal("UPDATE replay", signed, err)
+		}
 	}
 }
 
@@ -175,7 +244,7 @@ func TestUpdateOnRetriedOpen(t *testing.T) {
 		t.Helper()
 		nonce := n.head.E
 		tx := originReader(t, n, reader, nonce)
-		raw, err := n.Produce(t.Context(), &clock, val, seq, protocol.Input{BidGwei: 1, Transactions: [][]byte{tx}})
+		raw, err := n.Produce(t.Context(), &clock, val, seq, protocol.Quote{BidGwei: 1, Transactions: [][]byte{tx}})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -202,7 +271,7 @@ func TestUpdateOnRetriedOpen(t *testing.T) {
 			for _, signed := range []bool{true, false} {
 				offline := installed(t, t.TempDir(), img)
 				defer func() { _ = offline.Close() }()
-				if err := offline.StageReplayHistory(&h, &record.Open); err != nil {
+				if err := offline.StageReplayHistory(&h, &input); err != nil {
 					t.Fatal(err)
 				}
 				if signed {
@@ -379,7 +448,7 @@ func TestClosedOpenScheduleRecovery(t *testing.T) {
 	s := signerWithSource(t, t.TempDir(), 2, false, upgraded.Schedule)
 	defer func() { _ = v.Close(); _ = s.Close() }()
 	clock := testClock(activation + 5)
-	raw, err := n.Produce(t.Context(), &clock, v, s, protocol.Input{BidGwei: 1})
+	raw, err := n.Produce(t.Context(), &clock, v, s, protocol.Quote{BidGwei: 1})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -565,7 +634,7 @@ func TestFutureEstimateAndLateRecord(t *testing.T) {
 	if err != nil || actual.Charged == nil || actual.Charged.Predicted || actual.Charged.ExecutionTime != start+1 || actual.Charged.PriceWei == nil || *actual.Charged.PriceWei != *past.PriceWei || actual.PredictionError == "" || actual.Source.Head != f.n.Head() {
 		t.Fatal("failed estimate hid verified historical charge", err)
 	}
-	if _, err := view.EstimateOpen(f.n.CurrentHeader(), actual.Source.AnchorRoot, start+2); err == nil {
+	if _, err := view.EstimateBuild(f.n.CurrentHeader(), actual.Source.AnchorRoot, start+2); err == nil {
 		t.Fatal("unsupported estimate")
 	}
 }

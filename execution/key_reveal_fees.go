@@ -69,6 +69,8 @@ func (c *Candidate) resolveKeyRevealFee(evm *vm.EVM, frozen NormalContext, resol
 	} else if err := db.Error(); err != nil {
 		return err
 	}
+	// Gross settled Tips include payouts that extinguish an Escrow liability in place.
+	c.KeyRevealTipsWei.Add(&c.KeyRevealTipsWei, tip.ToBig())
 	c.Accesses.Merge(db.Finalise(rules))
 	return nil
 }

@@ -21,7 +21,11 @@ func (n *Node) ApplyAcceptedReplay(ctx context.Context, replay *protocol.ReplayR
 	if n.halted {
 		return consensus.ErrSafetyHalt
 	}
-	if n.observed != nil || replay.Header.Height != n.head.H+1 {
+	auction, err := storage.ReadObservedAuction(n.cl)
+	if err != nil {
+		return err
+	}
+	if n.observed != nil || auction != nil || replay.Header.Height != n.head.H+1 {
 		return errors.New("accepted replay requires the next height in an offline workspace")
 	}
 	pending, err := storage.PendingRecord(n.cl)
@@ -38,7 +42,7 @@ func (n *Node) ApplyAcceptedReplay(ctx context.Context, replay *protocol.ReplayR
 	if err := n.installExecution(next); err != nil {
 		return err
 	}
-	return n.publish(next, replay.Open.PublicationPlan, replay, nil)
+	return n.publish(next, replay.BuildContext().PublicationPlan, replay, nil)
 }
 
 func (n *Node) verifyAcceptedReplay(ctx context.Context, r *protocol.ReplayRecord) (transition, error) {
@@ -46,7 +50,7 @@ func (n *Node) verifyAcceptedReplay(ctx context.Context, r *protocol.ReplayRecor
 	if err != nil {
 		return transition{}, err
 	}
-	return n.verifiedTransition(r.Open.PublicationPlan, result)
+	return n.verifiedTransition(r.BuildContext().PublicationPlan, result)
 }
 
 // verifyStoredTransition opens a jointly committed height from its original
@@ -96,14 +100,14 @@ func (n *Node) verifyStoredTransition(ctx context.Context, height uint64) (trans
 		return transition{}, err
 	}
 	// Recover the original obligation before selecting the Result signing policy.
-	if err := n.image.Schedule.CheckOpen(&r.Open); err != nil {
+	if err := n.image.Schedule.CheckProduction(r.BuildContext(), r.Open.Attempt); err != nil {
 		return transition{}, err
 	}
 	result, err := n.verificationRound().Verify(ctx, r)
 	if err != nil {
 		return transition{}, err
 	}
-	return n.verifiedTransition(r.Open.PublicationPlan, result)
+	return n.verifiedTransition(r.BuildContext().PublicationPlan, result)
 }
 
 type retainedRange struct {

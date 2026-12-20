@@ -51,7 +51,7 @@ func TestKeyRevealPropagation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var input protocol.Input
+	var input protocol.CandidateInput
 	if err := p2p.Decode(rotated.OriginalInput, &input); err != nil || len(input.KeyReveals) == 0 {
 		t.Fatalf("rotation fixture lacks the reveal: %v", err)
 	}
@@ -211,8 +211,8 @@ func TestKeyRevealPropagation(t *testing.T) {
 	if err != nil || len(validatorKeys) != 1 || validatorKeys[0].Reference != validatorRef {
 		t.Fatalf("registered Validator failed to retrieve its key from the gateway: %v", err)
 	}
-	if _, err := validator.host.FetchKeyRevealInventory(ctx, gateways[1].ID, protocol.KeyRevealCommitment{}); err == nil {
-		t.Fatal("registered Validator was admitted to pending reveal inventory")
+	if _, err := validator.host.FetchKeyRevealInventory(ctx, gateways[1].ID, protocol.KeyRevealCommitment{}); err != nil {
+		t.Fatal("registered Validator cannot synchronize pending reveals", err)
 	}
 	start(a)
 	register(a, protocol.SequencerRoute(0), 2, gateways[1])

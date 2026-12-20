@@ -52,7 +52,7 @@ func (d PublicKeyDictionary) additions(r *protocol.Record, replay *protocol.Repl
 			}
 			continue
 		}
-		if err := protocol.ValidatePublicKeyPreimage(protocol.NetworkInstanceID(replay.Open.NetworkInstanceID), key.Algorithm, ref, key.PublicKey); err != nil {
+		if err := protocol.ValidatePublicKeyPreimage(protocol.NetworkInstanceID(replay.BuildContext().NetworkInstanceID), key.Algorithm, ref, key.PublicKey); err != nil {
 			return nil, 0, err
 		}
 		if added == nil {
@@ -124,7 +124,7 @@ func (keys PublicKeyDictionary) checkRecord(record *protocol.ReplayRecord, seen 
 			return errors.New("missing or ineligible dictionary key")
 		}
 		if !seen[id] {
-			if err := protocol.ValidatePublicKeyPreimage(protocol.NetworkInstanceID(record.Open.NetworkInstanceID), key.Algorithm, id, key.PublicKey); err != nil {
+			if err := protocol.ValidatePublicKeyPreimage(protocol.NetworkInstanceID(record.BuildContext().NetworkInstanceID), key.Algorithm, id, key.PublicKey); err != nil {
 				return err
 			}
 			seen[id] = true

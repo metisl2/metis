@@ -26,7 +26,7 @@ const developmentArtifacts = "../../contracts/out"
 
 func TestInitPreservesRotatedOperator(t *testing.T) {
 	dir := t.TempDir()
-	if err := InitNetwork(dir, 24700, false); err != nil {
+	if err := InitNetwork(dir, 24700, false, 2); err != nil {
 		t.Fatal(err)
 	}
 	member := filepath.Join(dir, "validator")
@@ -54,7 +54,7 @@ func TestInitPreservesRotatedOperator(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(member, noderun.OperatorConfigFile), raw, 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := InitNetwork(dir, 24700, false); err != nil {
+	if err := InitNetwork(dir, 24700, false, 2); err != nil {
 		t.Fatal(err)
 	}
 	actual, err := os.ReadFile(filepath.Join(member, noderun.OperatorConfigFile))
@@ -89,7 +89,7 @@ func TestInitRejectsConflictingModeBeforeWrites(t *testing.T) {
 			if err := os.WriteFile(path, data, 0600); err != nil {
 				t.Fatal(err)
 			}
-			if err := InitNetwork(root, 24700, tc.requested); err == nil {
+			if err := InitNetwork(root, 24700, tc.requested, 2); err == nil {
 				t.Fatal("reinitialized a directory belonging to another mode")
 			}
 			entries, err := os.ReadDir(root)
@@ -122,7 +122,7 @@ func TestDevnetRejectsStandaloneDirectory(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = InitNetwork(root, 24700, false); err == nil {
+	if err = InitNetwork(root, 24700, false, 2); err == nil {
 		t.Fatal("devnet init accepted standalone data directory")
 	}
 	after, err := os.ReadFile(path)
@@ -188,7 +188,7 @@ func TestDevnetHistoryModeTopology(t *testing.T) {
 	if err := Run(t.Context(), dir, "../../spec/genesis", developmentArtifacts, 0, telemetry.Config{}); err == nil || !strings.Contains(err.Error(), "invalid node runtime role") {
 		t.Fatalf("obsolete observer config must fail before startup: %v", err)
 	}
-	if err := InitNetwork(root, 24900, true); err != nil {
+	if err := InitNetwork(root, 24900, true, 2); err != nil {
 		t.Fatal(err)
 	}
 	for _, tc := range []struct {
@@ -220,7 +220,7 @@ func TestDevnetHistoryModeTopology(t *testing.T) {
 
 func TestDevnetMemberTransportConfiguration(t *testing.T) {
 	root := t.TempDir()
-	if err := InitNetwork(root, 24900, false); err != nil {
+	if err := InitNetwork(root, 24900, false, 2); err != nil {
 		t.Fatal(err)
 	}
 	for _, tc := range []struct {
@@ -257,7 +257,7 @@ func TestDevnetMemberTransportConfiguration(t *testing.T) {
 func TestDevnetObserverRequiresPublicListener(t *testing.T) {
 	t.Chdir("../..")
 	root := t.TempDir()
-	if err := InitNetwork(root, 24900, true); err != nil {
+	if err := InitNetwork(root, 24900, true, 2); err != nil {
 		t.Fatal(err)
 	}
 	dir := filepath.Join(root, "archive")
@@ -312,5 +312,22 @@ func TestPrepareManifestRetainsInstance(t *testing.T) {
 	current, err := genesis.ReadManifest(path)
 	if err != nil || current.Instance != initial.Instance {
 		t.Fatalf("development manifest replaced its instance: %v", err)
+	}
+}
+
+func TestPrivateSingleGateway(t *testing.T) {
+	root := t.TempDir()
+	if err := InitNetwork(root, 24900, true, 1); err == nil {
+		t.Fatal("public topology admitted one gateway")
+	}
+	if err := InitNetwork(root, 24900, false, 1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "relay-b")); !os.IsNotExist(err) {
+		t.Fatal("unexpected standby", err)
+	}
+	cfg, err := readDevnetConfig(filepath.Join(root, "validator", "network.json"), true)
+	if err != nil || len(cfg.Gateways) != 1 || cfg.Listen != "" {
+		t.Fatal("validator gateway configuration", cfg.Gateways, err)
 	}
 }

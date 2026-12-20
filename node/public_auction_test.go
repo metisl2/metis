@@ -50,7 +50,7 @@ func TestPublicAuctionConflict(t *testing.T) {
 		}
 	}
 	clock := testClock(source.Head().Time + 1)
-	raw, err := source.Produce(t.Context(), &clock, v, s, protocol.Input{BidGwei: 1})
+	raw, err := source.Produce(t.Context(), &clock, v, s, protocol.Quote{BidGwei: 1})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -58,6 +58,17 @@ func TestPublicAuctionConflict(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Run("new signer journal cannot replace an uninstalled Selection", func(t *testing.T) {
+		fresh := validatorSigner(t, t.TempDir(), 1)
+		defer func() { _ = fresh.Close() }()
+		parent := source.Head()
+		if raw, err := source.Produce(t.Context(), &clock, fresh, s, protocol.Quote{BidGwei: 1}); raw != nil || err == nil || source.Head() != parent || source.Halted() {
+			t.Fatal("expected reconciliation before opening a new round", err)
+		}
+		if body, _, err := fresh.Intent(parent.H+1, protocol.OpenSigning, 1); err != nil || body != nil {
+			t.Fatal("new signer reserved the existing duty", err)
+		}
+	})
 	newOpen := func(attempt uint64) protocol.PublicAuction {
 		a := open
 		var err error
@@ -106,7 +117,14 @@ func TestPublicAuctionConflict(t *testing.T) {
 	}
 	observer := installed(t, t.TempDir(), img)
 	defer func() { _ = observer.Close() }()
-	for _, pair := range [][2]protocol.PublicAuction{{open, next}, {open, selected}, {selected, selected}, {selected, first}, {first, notice(2, later+10)}} {
+	// A retry Open and a Selection of the earlier attempt belong to
+	// separate compatible histories.
+	retry := installed(t, t.TempDir(), img)
+	defer func() { _ = retry.Close() }()
+	if err := retry.ObservePublicAuction(&open, &next); err != nil {
+		t.Fatal(err)
+	}
+	for _, pair := range [][2]protocol.PublicAuction{{open, selected}, {selected, selected}, {selected, first}, {first, notice(2, later+10)}} {
 		if err := observer.ObservePublicAuction(&pair[0], &pair[1]); err != nil {
 			t.Fatal("compatible signed observations", err)
 		}
@@ -146,6 +164,29 @@ func TestPublicAuctionConflict(t *testing.T) {
 	}, func([]byte) error { return consensus.ErrSafetyHalt }); err != nil || !restored {
 		t.Fatalf("winner's original signed Open and Selection after restart: %v", err)
 	}
+	t.Run("direct Selection fences a retry Open across restart", func(t *testing.T) {
+		dir := t.TempDir()
+		n := installed(t, dir, img)
+		packet := protocol.AuctionRecord{Record: *r, OpenSignature: selected.OpenSignature, SelectionSignature: selected.SelectionSignature}
+		if _, err := n.SelectedInput(s, &packet, selected.Plan, r.Winner.Bid.SequencerIndex); err != nil {
+			t.Fatal(err)
+		}
+		if err := n.Close(); err != nil {
+			t.Fatal(err)
+		}
+		n, err := OpenNode(dir, img)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = n.Close() }()
+		if err := n.ObserveSignedOpen(&protocol.SignedOpen{Open: next.Open, Signature: next.OpenSignature}); !errors.Is(err, consensus.ErrSafetyHalt) || !n.Halted() {
+			t.Fatal("accepted a retry after a verified Selection", err)
+		}
+		evidence, err := storage.ReadConflictEvidence(n.cl)
+		if err != nil || !bytes.Contains(evidence, selected.SelectionSignature) || !bytes.Contains(evidence, next.OpenSignature) {
+			t.Fatal("lost signed authorizations", err)
+		}
+	})
 	t.Run("public Notice fences older direct delivery and fresh signing", func(t *testing.T) {
 		n := installed(t, t.TempDir(), img)
 		defer func() { _ = n.Close() }()
@@ -159,7 +200,7 @@ func TestPublicAuctionConflict(t *testing.T) {
 		unreconciled := validatorSigner(t, t.TempDir(), 1)
 		defer func() { _ = unreconciled.Close() }()
 		clock := testClock(r.Open.OpenTime)
-		if raw, err := n.Produce(t.Context(), &clock, unreconciled, s, protocol.Input{BidGwei: r.Winner.Bid.Amount}); raw != nil || err == nil {
+		if raw, err := n.Produce(t.Context(), &clock, unreconciled, s, protocol.Quote{BidGwei: r.Winner.Bid.Amount}); raw != nil || err == nil {
 			t.Fatalf("validator produced before reconciling an authenticated Notice: %v", err)
 		}
 		if body, _, err := unreconciled.Intent(r.Open.Height, protocol.OpenSigning, r.Open.Attempt); err != nil || body != nil {
@@ -563,12 +604,10 @@ func TestPublicAuctionConflict(t *testing.T) {
 				t.Fatal(err)
 			}
 			proof := protocol.ProofArtifact{Kind: protocol.SignatureRangeProof, ProgramID: routeID, VerifyingKeyID: routeID, FormatID: routeID, PublicValues: j.Bytes(), Proof: []byte{1}}
-			load := func(uint64) (EvidenceHeight, error) {
-				t.Fatal("proof history bypassed a retained public Notice")
-				return EvidenceHeight{}, nil
-			}
-			if err := n.InstallSignatureRange(t.Context(), testRangeVerifier{j}, &proof, load); err == nil || err.Error() != "pending observed auction" {
-				t.Fatal("proof import failed to check the retained Notice", err)
+			unavailable := errors.New("missing replay inputs")
+			load := func(uint64) (EvidenceHeight, error) { return EvidenceHeight{}, unavailable }
+			if err := n.InstallSignatureRange(t.Context(), testRangeVerifier{j}, &proof, load); !errors.Is(err, unavailable) || n.Halted() || n.Head() != r.Open.Parent {
+				t.Fatal("incomplete proof mishandled the retained Notice", err)
 			}
 			if _, err := n.ReplaySigned(t.Context(), storage.SignedReplay{Record: raw}, nil, nil, nil, nil); !errors.Is(err, consensus.ErrSafetyHalt) || n.Head() != r.Open.Parent {
 				t.Fatal("signed import lost a verified Notice across restart", err)
@@ -671,7 +710,7 @@ func TestLosingBidDoesNotChangePublication(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		f.block(consensus.Offer{Index: 1, Signer: f.other, Input: protocol.Input{BidGwei: amount}}, consensus.Offer{Index: 0, Signer: f.seq, Input: protocol.Input{BidGwei: 3}})
+		f.block(consensus.Offer{Index: 1, Signer: f.other, Input: protocol.Quote{BidGwei: amount}}, consensus.Offer{Index: 0, Signer: f.seq, Input: protocol.Quote{BidGwei: 3}})
 		raw := f.steps[0].Record
 		r, err := protocol.DecodeRecord(raw)
 		if err != nil || r.Winner.Bid.SequencerIndex != 0 || len(snapshot) == 0 {

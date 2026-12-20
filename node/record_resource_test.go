@@ -82,7 +82,7 @@ func TestMaximumEvidenceRecord(t *testing.T) {
 	before := f.n.head
 	evidence := sha3.SumSHAKE256([]byte("Metis M0.8 maximum candidate"), protocol.MinCandidateBytes)
 	// An invalid first SSZ offset leaves all original bytes attributable to the signer.
-	const transactionsOffset = 8 // BidGwei is the only fixed field before the offsets.
+	const transactionsOffset = 0 // CandidateInput starts with the transaction offset.
 	copy(evidence[transactionsOffset:transactionsOffset+4], []byte{255, 255, 255, 255})
 	offers = append(offers, malformedResourceOffer(f, evidence))
 	raw, err := f.n.ProduceAuction(t.Context(), &f.clock, f.val, offers)
@@ -94,7 +94,7 @@ func TestMaximumEvidenceRecord(t *testing.T) {
 		t.Fatal(err)
 	}
 	checkFullAuctionReceipts(t, f, r)
-	if r.Header.Kind != uint8(protocol.InvalidPayload) || r.Body.Predicate != consensus.InvalidCandidateSSZ || !bytes.Equal(r.OriginalInput, evidence) {
+	if r.Header.Kind != uint8(protocol.InvalidPayload) || r.Decision.Predicate != consensus.InvalidCandidateSSZ || !bytes.Equal(r.OriginalInput, evidence) {
 		t.Fatal("incorrect signed maximum evidence")
 	}
 	schedule := f.n.image.Schedule
@@ -118,7 +118,7 @@ func TestMaximumEvidenceRecord(t *testing.T) {
 		t.Fatal("replaced evidence advanced the common head", err)
 	}
 	f.installRecord(recovered)
-	if f.replica.head.E != before.E || f.replica.head.ExecutionRoot != before.ExecutionRoot || f.replica.native.Custody.PendingPenaltyGwei != f.n.native.SlashGwei {
+	if f.replica.head.E != before.E || f.replica.head.ExecutionRoot != before.ExecutionRoot || f.replica.native.Custody.PendingPenaltyGwei != 3 {
 		t.Fatal("incorrect imported penalty or execution head")
 	}
 	records := make([][]byte, f.replica.head.H)
@@ -226,7 +226,7 @@ func TestMaximumEvidenceRecord(t *testing.T) {
 // The SSZ fixed section includes offsets and the decision evidence union.
 func TestRecordSizeEnvelope(t *testing.T) {
 	const signatureBytes = 3309
-	const base = 931 + 2*(4+signatureBytes) + 2*4 // Detached witness list offsets.
+	const base = 16 + 804 + 2*(4+signatureBytes) // Four offsets, unsigned auction and signatures.
 	for _, kind := range []protocol.CommitResult{protocol.Normal, protocol.NoReveal, protocol.InvalidPayload} {
 		for _, round := range []uint64{0, 1} {
 			r := protocol.Record{Header: protocol.ResultHeader{Kind: uint8(kind)}}
@@ -236,7 +236,7 @@ func TestRecordSizeEnvelope(t *testing.T) {
 				r.OriginalInput = make([]byte, protocol.MaxCandidateBytes)
 			}
 			want := base + len(r.OriginalInput)
-			r.Body.DecisionWindowStart = round + 7
+			r.Decision.DecisionWindowStart = round + 7
 			raw, err := protocol.MarshalSSZ(&r)
 			if err != nil || len(raw) != want || want > protocol.MaxRecordBytes {
 				t.Fatalf("kind %d round %d: size %d want %d: %v", kind, round, len(raw), want, err)
@@ -251,7 +251,7 @@ func auctionGenesis(t *testing.T, count int) (*genesis.Image, *genesis.Manifest)
 	if err != nil {
 		t.Fatal(err)
 	}
-	m.MinBondGwei, m.MaxBidGwei, m.Economics.SlashGwei = 100, 200, 1
+	m.MinBondGwei, m.MaxBidGwei, m.Economics.SlashBPS = 100, 200, 1
 	m.MaxBondGwei, m.MaxBondBoostBPS = 1000, 2000
 	for _, member := range m.Sequencers {
 		m.LiquidGwei += member.BondGwei + member.BidBalanceGwei
@@ -291,7 +291,7 @@ func auctionGenesis(t *testing.T, count int) (*genesis.Image, *genesis.Manifest)
 
 func fullResourceBidSet(t *testing.T, f *requestHistory) []consensus.Offer {
 	t.Helper()
-	offers := []consensus.Offer{{Index: 1, Signer: f.other, Input: protocol.Input{BidGwei: 1}}}
+	offers := []consensus.Offer{{Index: 1, Signer: f.other, Input: protocol.Quote{BidGwei: 1}}}
 	for i := 2; i < protocol.MaxSequencers; i++ {
 		signer := sequencerSigner(t, t.TempDir(), byte(100+i))
 		t.Cleanup(func() {
@@ -299,7 +299,7 @@ func fullResourceBidSet(t *testing.T, f *requestHistory) []consensus.Offer {
 				t.Error(err)
 			}
 		})
-		offers = append(offers, consensus.Offer{Index: uint64(i), Signer: signer, Input: protocol.Input{BidGwei: 1}})
+		offers = append(offers, consensus.Offer{Index: uint64(i), Signer: signer, Input: protocol.Quote{BidGwei: 1}})
 	}
 	return offers
 }
@@ -312,7 +312,7 @@ func TestBatchedSequencerGrowth(t *testing.T) {
 	f := newRequestHistory(t, img)
 	f.Manifest = manifest
 	growSequencers(t, f, manifest, 18, 34, 50, 64)
-	offers := append(fullResourceBidSet(t, f), consensus.Offer{Index: 0, Signer: f.seq, Input: protocol.Input{BidGwei: 2}})
+	offers := append(fullResourceBidSet(t, f), consensus.Offer{Index: 0, Signer: f.seq, Input: protocol.Quote{BidGwei: 2}})
 	raw, err := f.n.ProduceAuction(t.Context(), &f.clock, f.val, offers)
 	if err != nil {
 		t.Fatal(err)
@@ -462,7 +462,7 @@ func maximumRecovery(t *testing.T, outcomes ...protocol.CommitResult) {
 	}
 	others := fullResourceBidSet(t, f)
 	to := common.HexToAddress("0xabcd")
-	input := protocol.Input{BidGwei: 2}
+	input := protocol.Quote{BidGwei: 2}
 	// Fill each transaction's data floor with the largest calldata fitting its gas share.
 	const count = 8
 	perTx := f.n.CurrentHeader().GasLimit / count
@@ -488,7 +488,7 @@ func maximumRecovery(t *testing.T, outcomes ...protocol.CommitResult) {
 		}
 		input.Transactions = append(input.Transactions, raw)
 	}
-	original, err := protocol.MarshalSSZ(&input)
+	original, err := protocol.MarshalSSZ(&input.CandidateInput)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -497,8 +497,8 @@ func maximumRecovery(t *testing.T, outcomes ...protocol.CommitResult) {
 		// Jail the second sequencer on the silent height, leaving the original winner eligible.
 		offers := append([]consensus.Offer(nil), others...)
 		if kind == protocol.NoReveal {
-			offers[0] = consensus.Offer{Index: 0, Signer: f.seq, Input: protocol.Input{BidGwei: 1}}
-			winner = consensus.Offer{Index: 1, Signer: f.other, Input: protocol.Input{BidGwei: 2}}
+			offers[0] = consensus.Offer{Index: 0, Signer: f.seq, Input: protocol.Quote{BidGwei: 1}}
+			winner = consensus.Offer{Index: 1, Signer: f.other, Input: protocol.Quote{BidGwei: 2}}
 		}
 		if kind == protocol.InvalidPayload {
 			// Advance the parent beyond the second sequencer’s jail before collecting all bids.
@@ -536,15 +536,15 @@ func maximumRecovery(t *testing.T, outcomes ...protocol.CommitResult) {
 		checkFullAuctionReceipts(t, f, r)
 		// The signed archive adds two list offsets and two bounded signing keys.
 		const witnessBytes = 2*4 + 2*(4+2+4+1952)
-		want := 1056133 + witnessBytes
+		want := 7438 + protocol.MinCandidateBytes + witnessBytes
 		if kind == protocol.Normal {
-			want = 7557 + len(original) + witnessBytes
+			want = 7438 + len(original) + witnessBytes
 		}
 		if kind == protocol.NoReveal {
-			want = 7557 + witnessBytes
+			want = 7438 + witnessBytes
 		}
-		if len(raw) != want || r.Header.Kind != uint8(kind) || r.Body.DecisionWindowStart <= r.Selection.RevealDeadline+protocol.NoticeLeadSeconds {
-			t.Fatalf("kind %d: len %d window %d", kind, len(raw), r.Body.DecisionWindowStart)
+		if len(raw) != want || r.Header.Kind != uint8(kind) || r.Decision.DecisionWindowStart <= r.Selection.RevealDeadline+protocol.NoticeLeadSeconds {
+			t.Fatalf("kind %d: len %d window %d", kind, len(raw), r.Decision.DecisionWindowStart)
 		}
 		if kind == protocol.InvalidPayload {
 			over := *r
@@ -880,7 +880,7 @@ func TestNormalDuringSettlementBacklog(t *testing.T) {
 			t.Error(err)
 		}
 	})
-	raw, err := n.Produce(t.Context(), &clock, val, seq, protocol.Input{BidGwei: 1})
+	raw, err := n.Produce(t.Context(), &clock, val, seq, protocol.Quote{BidGwei: 1})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -927,8 +927,8 @@ func TestMaximumCountPenalty(t *testing.T) {
 	if _, err := f.n.round().ValidateOpenEnvelope(stale); err == nil {
 		t.Fatal("accepted stale byte limit")
 	}
-	input := protocol.Input{BidGwei: 2, Transactions: make([][]byte, 4097), KeyReveals: []protocol.KeyRevealCommitment{{Sequence: 99}}}
-	size, err := protocol.SizeSSZ(&input)
+	input := protocol.Quote{BidGwei: 2, Transactions: make([][]byte, 4097), KeyReveals: []protocol.KeyRevealCommitment{{Sequence: 99}}}
+	size, err := protocol.SizeSSZ(&input.CandidateInput)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -938,14 +938,14 @@ func TestMaximumCountPenalty(t *testing.T) {
 		input.Transactions[i] = make([]byte, length)
 		remaining -= length
 	}
-	raw, err := protocol.MarshalSSZ(&input)
+	raw, err := protocol.MarshalSSZ(&input.CandidateInput)
 	if err != nil || len(raw) != protocol.MaxCandidateBytes {
 		t.Fatal(len(raw), err)
 	}
 	f.block(malformedResourceOffer(f, raw))
 	step := f.steps[1]
 	r, err := protocol.DecodeRecord(step.Record)
-	if err != nil || r.Body.Predicate != consensus.InvalidTransactionCount || len(r.KeyRevealWitnesses) != 0 || !bytes.Equal(r.OriginalInput, raw) || parent.ExecutionHash != f.n.Head().ExecutionHash {
+	if err != nil || r.Decision.Predicate != consensus.InvalidTransactionCount || len(r.KeyRevealWitnesses) != 0 || !bytes.Equal(r.OriginalInput, raw) || parent.ExecutionHash != f.n.Head().ExecutionHash {
 		t.Fatal("wrong count penalty or evidence", err)
 	}
 	f.recordKeyRevealAuthRoots()
@@ -971,12 +971,6 @@ func checkPenaltyCarrier(t *testing.T, f *requestHistory, step requestStep) prot
 	return records[0]
 }
 
-type oversizedSelection [][]byte
-
-func (s oversizedSelection) Select(protocol.Head, *types.Header, uint64) ([][]byte, error) {
-	return s, nil
-}
-
 // Use an isolated funded parent above the ordinary development Genesis limits.
 func (f *requestHistory) installResourceParent(h *types.Header) {
 	f.t.Helper()
@@ -997,7 +991,7 @@ func (f *requestHistory) installResourceParent(h *types.Header) {
 	}
 }
 
-func newPenaltyHistory(t *testing.T) *requestHistory {
+func newOutboxHistory(t *testing.T, emptyRegistry bool) *requestHistory {
 	t.Helper()
 	dir := archivedSourceDirectory(t)
 	manifest := filepath.Join(dir, "manifest.json")
@@ -1008,6 +1002,12 @@ func newPenaltyHistory(t *testing.T) *requestHistory {
 	auth, err := jsonfile.Read[l1source.Authority](filepath.Join(dir, "authority.json"))
 	if err != nil {
 		t.Fatal(err)
+	}
+	if emptyRegistry {
+		for _, member := range m.Sequencers {
+			m.LiquidGwei += member.BondGwei + member.BidBalanceGwei
+		}
+		m.Sequencers = m.Sequencers[:0]
 	}
 	route := genesis.BridgeDeployment{Account: common.HexToAddress("0x1234"), CodeHash: common.Hash{1}}
 	m.GenericBridge = &genesis.GenericBridge{
@@ -1059,7 +1059,11 @@ func newPenaltyHistory(t *testing.T) *requestHistory {
 	}
 	facts := l1source.ArchivedFacts{a.Finality: a, b.Finality: b}
 	fixtureFor(f.val).source, fixtureFor(f.seq).source = facts, facts
-	f.normal()
+	if emptyRegistry {
+		f.selfBuild()
+	} else {
+		f.normal()
+	}
 	for _, n := range []*Node{f.n, f.replica} {
 		if err := n.StageHistory(&history); err != nil {
 			t.Fatal(err)
@@ -1069,14 +1073,14 @@ func newPenaltyHistory(t *testing.T) *requestHistory {
 }
 
 func TestExecutionBlockSize(t *testing.T) {
-	f := newPenaltyHistory(t)
+	f := newOutboxHistory(t, false)
 	parent := f.n.Head()
 	o, sig, err := f.n.auction().SignOpen(t.Context(), &f.clock, f.val, protocol.FirstAttempt)
 	if err != nil {
 		t.Fatal(err)
 	}
 	to := common.HexToAddress("0xb001")
-	input := protocol.Input{BidGwei: 2}
+	input := protocol.Quote{BidGwei: 2}
 	for i := range 65 {
 		input.Transactions = append(input.Transactions, f.resourceTx(uint64(i), 9_000_000, &to, make([]byte, 128_900)))
 	}
@@ -1100,7 +1104,7 @@ func TestExecutionBlockSize(t *testing.T) {
 			t.Fatalf("size %d, want %d: %v", len(raw), want, err)
 		}
 	}
-	raw, err := protocol.MarshalSSZ(&input)
+	raw, err := protocol.MarshalSSZ(&input.CandidateInput)
 	if err != nil || len(raw) > protocol.MaxCandidateBytes {
 		t.Fatal(len(raw), err)
 	}
@@ -1119,13 +1123,13 @@ func TestExecutionBlockSize(t *testing.T) {
 		}
 	})
 	prices := consensus.PoolBidPrices{Mode: "fixed", Fixed: consensus.FixedBidPrices{FundedGwei: 2}}
-	bid, err := f.n.BuildPoolBid(t.Context(), &f.clock, local, oversizedSelection(input.Transactions), open, sig, 0, prices)
+	bid, err := f.n.BuildPoolBid(t.Context(), &f.clock, local, fixedSelection{transactions: input.Transactions}, open, sig, 0, prices)
 	if err != nil {
 		t.Fatal(err)
 	}
 	prefix := input
 	prefix.Transactions = input.Transactions[:last]
-	want, err := protocol.MarshalSSZ(&prefix)
+	want, err := protocol.MarshalSSZ(&prefix.CandidateInput)
 	if err != nil || bid.Descriptor != protocol.DescribeObject(protocol.CandidateObject, protocol.NativeSSZ, want) {
 		t.Fatal("did not sign the trimmed prefix", err)
 	}
@@ -1136,14 +1140,14 @@ func TestExecutionBlockSize(t *testing.T) {
 	f.block(attributedOffer(f, raw, candidate.Block.Hash()))
 	step := f.steps[1]
 	signed, err := protocol.DecodeRecord(step.Record)
-	if err != nil || signed.Body.Predicate != consensus.InvalidExecutionBlockSize || f.n.Head().ExecutionHash != parent.ExecutionHash || f.n.Head().E != parent.E || f.n.Head().ConsensusRoot == parent.ConsensusRoot {
+	if err != nil || signed.Decision.Predicate != consensus.InvalidExecutionBlockSize || f.n.Head().ExecutionHash != parent.ExecutionHash || f.n.Head().E != parent.E || f.n.Head().ConsensusRoot == parent.ConsensusRoot {
 		t.Fatal("wrong size penalty", err)
 	}
 	exportExecutionPenalty(t, f, cursor, "oversized.json.gz", consensus.InvalidExecutionBlockSize, true)
 
 	// Sign the same oversized input on a separate history so neither signer
 	// needs to equivocate. The size fault must still win over the wrong hash.
-	mismatch := newPenaltyHistory(t)
+	mismatch := newOutboxHistory(t, false)
 	if mismatch.n.Head() != parent {
 		t.Fatal("oversized samples must share the same parent")
 	}
@@ -1152,9 +1156,9 @@ func TestExecutionBlockSize(t *testing.T) {
 }
 
 func TestExecutionHashArchive(t *testing.T) {
-	f := newPenaltyHistory(t)
+	f := newOutboxHistory(t, false)
 	cursor := f.n.CurrentArchiveCursor()
-	raw, err := protocol.MarshalSSZ(&protocol.Input{BidGwei: 2})
+	raw, err := protocol.MarshalSSZ(&protocol.CandidateInput{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1173,8 +1177,8 @@ func exportExecutionPenalty(t *testing.T, f *requestHistory, cursor ArchiveCurso
 	if err != nil {
 		t.Fatal(err)
 	}
-	if signed.Body.Predicate != predicate {
-		t.Fatalf("signed predicate %d, want %d", signed.Body.Predicate, predicate)
+	if signed.Decision.Predicate != predicate {
+		t.Fatalf("signed predicate %d, want %d", signed.Decision.Predicate, predicate)
 	}
 	if len(bundle.Source) == 0 || signed.Open.PublicationPlan == f.n.source.parentRoot || head.ExecutionHash != cursor.Head.ExecutionHash || head.ExecutionRoot != cursor.Head.ExecutionRoot || head.E != cursor.Head.E {
 		t.Fatal("penalty changed execution or did not exercise an uncommitted source update")
@@ -1204,11 +1208,11 @@ func exportExecutionPenalty(t *testing.T, f *requestHistory, cursor ArchiveCurso
 	if !hashMatches {
 		// Only the judgment changes. Both predicates apply the same discipline.
 		wrong := *signed
-		wrong.Body.Predicate = consensus.InvalidExecutionBlockSize
+		wrong.Decision.Predicate = consensus.InvalidExecutionBlockSize
 		if predicate == consensus.InvalidExecutionBlockSize {
-			wrong.Body.Predicate = consensus.InvalidExecutionHash
+			wrong.Decision.Predicate = consensus.InvalidExecutionHash
 		}
-		wrong.Header.BodyRoot, err = protocol.HashTreeRoot(&wrong.Body)
+		wrong.Header.BodyRoot, err = wrong.BodyRoot()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1220,9 +1224,9 @@ func exportExecutionPenalty(t *testing.T, f *requestHistory, cursor ArchiveCurso
 		badInput := checkPenaltyCarrier(t, f, requestStep{Record: misclassified, Witness: bundle.Witness})
 		_, _, signedErr := history.AdvanceArchiveCursor(t.Context(), cursor, &wrong, bundle)
 		_, _, unsignedErr := history.AdvanceProvenArchiveCursor(t.Context(), cursor, &badInput, bundle)
-		for _, err := range []error{signedErr, unsignedErr} {
-			if err == nil || err.Error() != "result body differs from replay" {
-				t.Fatalf("predicate %d substituted for %d: %v", wrong.Body.Predicate, predicate, err)
+		for i, err := range []error{signedErr, unsignedErr} {
+			if err == nil || err.Error() != []string{"result body differs from replay", "result predicate differs from replay"}[i] {
+				t.Fatalf("predicate %d substituted for %d: %v", wrong.Decision.Predicate, predicate, err)
 			}
 		}
 	}
@@ -1300,7 +1304,7 @@ func TestSignedOpenParentBudget(t *testing.T) {
 			step = v.Steps[tc.height-1]
 		}
 		r, err := protocol.DecodeRecord(step.Record)
-		if err != nil || protocol.CommitResult(r.Header.Kind) != tc.kind || r.Body.Predicate != tc.predicate {
+		if err != nil || protocol.CommitResult(r.Header.Kind) != tc.kind || r.Decision.Predicate != tc.predicate {
 			t.Fatal("wrong source vector", err)
 		}
 		// Keep the candidate within both static and advertised byte limits.
@@ -1326,16 +1330,8 @@ func TestSignedOpenParentBudget(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		r.Body.OpenRoot, err = protocol.HashTreeRoot(&r.Open)
-		if err != nil {
-			t.Fatal(err)
-		}
-		r.Body.SelectionRoot, err = r.Selection.SelectionID()
-		if err != nil {
-			t.Fatal(err)
-		}
-		r.Body.Payload = common.Hash(bid.Payload)
-		r.Header.BodyRoot, err = protocol.HashTreeRoot(&r.Body)
+
+		r.Header.BodyRoot, err = r.BodyRoot()
 		if err != nil {
 			t.Fatal(err)
 		}

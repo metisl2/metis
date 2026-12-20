@@ -18,6 +18,21 @@ func TestSnapshotPaymentConsistency(t *testing.T) {
 			r := RequestRecord{Sequence: 4, Entity: 999, Kind: protocol.TopUp, Status: Rejected}
 			return storeItem(&s.Tree, RequestRecordNamespace, 4, &r)
 		}},
+		{"missing key rejection", "invalid request rejection reason", func(s *BidState) error {
+			s.ConsumedSequence++
+			r := RequestRecord{Sequence: 4, Kind: protocol.CreateSequencer, Status: Rejected}
+			return storeItem(&s.Tree, RequestRecordNamespace, 4, &r)
+		}},
+		{"non-key rejection reason", "invalid request rejection reason", func(s *BidState) error {
+			s.ConsumedSequence++
+			r := RequestRecord{Sequence: 4, Kind: protocol.TopUp, Status: Rejected, RejectionReason: KeyInUse}
+			return storeItem(&s.Tree, RequestRecordNamespace, 4, &r)
+		}},
+		{"unknown rejection reason", "invalid request rejection reason", func(s *BidState) error {
+			s.ConsumedSequence++
+			r := RequestRecord{Sequence: 4, Kind: protocol.CreateSequencer, Status: Rejected, RejectionReason: 255}
+			return storeItem(&s.Tree, RequestRecordNamespace, 4, &r)
+		}},
 		{"invalid paid kind", "invalid snapshot payment request kind", func(s *BidState) error {
 			s.ConsumedSequence++
 			r := RequestRecord{Sequence: 4, Entity: 1, Kind: protocol.FundRewards, Status: Paid}

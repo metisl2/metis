@@ -88,6 +88,9 @@ test("Metis fee request includes all twelve dynamic transaction fields and separ
     parentBlockId: "0x" + "12".repeat(32),
     height: "0x64",
     executionTime: "0x3e8",
+    estimatedOpenTime: "0x3e7",
+    productionSource: "validator",
+    coinbase: "0x" + "21".repeat(20),
     protocolVersion: "0x1",
     gas: "0x5300",
     executionFeeBudget: "0xa600",
@@ -96,8 +99,6 @@ test("Metis fee request includes all twelve dynamic transaction fields and separ
   const client = createPublicClient({
     transport: custom({
       request: async ({ method, params }) => {
-        if (method === "eth_call") return "0x";
-        if (method === "eth_estimateGas") return "0x5208";
         if (method === "eth_getTransactionCount") return "0x2";
         if (method === "eth_getBlockByNumber") return { baseFeePerGas: "0x1", transactions: [] };
         if (method === "eth_maxPriorityFeePerGas") return "0x1";
@@ -108,6 +109,7 @@ test("Metis fee request includes all twelve dynamic transaction fields and separ
         const fields = fromRlp(("0x" + raw.slice(4)) as Hex);
         assert.ok(Array.isArray(fields));
         assert.equal(fields.length, 12);
+        assert.equal(fields[4], "0x", "leave gas uncapped until the producer is known");
         assert.deepEqual(fields.slice(9), ["0x", "0x", "0x"]);
         return estimate;
       },
@@ -127,11 +129,30 @@ test("Metis fee request includes all twelve dynamic transaction fields and separ
     parentBlockId: estimate.parentBlockId,
     height: 100n,
     executionTime: 1000n,
+    estimatedOpenTime: 999n,
+    productionSource: "validator",
+    coinbase: estimate.coinbase,
     protocolVersion: 1n,
   });
+  // At the same parent the jailed member can become eligible before signing.
+  estimate.estimatedOpenTime = "0x3e8";
+  estimate.productionSource = "auction";
+  estimate.coinbase = "0x" + "31".repeat(20);
+  estimate.gas = "0x5500";
+  estimate.executionFeeBudget = "0xaa00";
+  const auction = await prepare();
+  assert.deepEqual(auction.metis, {
+    ...quote.metis,
+    estimatedOpenTime: 1000n,
+    productionSource: "auction",
+    coinbase: estimate.coinbase,
+  });
+  assert.equal(auction.gas, 0x5500n);
+  assert.equal(auction.execution, 0xaa00n);
+  assert.equal(auction.da, quote.da);
   estimate.executionFeeBudget = "0x1";
   await assert.rejects(prepare, /execution fee budget/);
-  estimate.executionFeeBudget = "0xa600";
+  estimate.executionFeeBudget = "0xaa00";
   estimate.protocolVersion = "0x2";
   await assert.rejects(prepare, /unsupported Metis fee estimate/);
 });

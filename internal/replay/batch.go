@@ -61,7 +61,7 @@ func installRecords(ctx context.Context, n *metisnode.Node, history, signed stri
 		raw, err := readSignedReplay(signed, h, records[i])
 
 		if err == nil && h > n.Head().H {
-			err = stageHistory(n, history, &records[i].Open)
+			err = stageHistory(n, history, &records[i])
 		}
 		if err == nil {
 			err = n.Import(ctx, raw)
@@ -161,16 +161,16 @@ func readBatch(path string, schedule protocol.Schedule) (da.BatchManifest, []pro
 	return m, records, nil
 }
 
-func stageHistory(n *metisnode.Node, dir string, o *protocol.Open) error {
+func stageHistory(n *metisnode.Node, dir string, r *protocol.ReplayRecord) error {
 	if dir == "" {
 		return nil
 	}
-	src, err := jsonfile.Read[l1source.History](filepath.Join(dir, fmt.Sprintf("%d.history.json", o.Height)))
+	src, err := jsonfile.Read[l1source.History](filepath.Join(dir, fmt.Sprintf("%d.history.json", r.BuildContext().Height)))
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
 	if err != nil {
 		return err
 	}
-	return n.StageReplayHistory(&src, o)
+	return n.StageReplayHistory(&src, r)
 }

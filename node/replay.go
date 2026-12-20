@@ -83,7 +83,7 @@ func (n *Node) ReplaySigned(ctx context.Context, b storage.SignedReplay, matches
 	if r.Header.Height != n.head.H+1 {
 		return signed, errors.New("nonconsecutive history")
 	}
-	if err := n.prepareReplaySource(b.Source, r.Open.PublicationPlan); err != nil {
+	if err := n.prepareReplaySource(b.Source, r.BuildContext().PublicationPlan); err != nil {
 		return signed, err
 	}
 	defer func() { n.replaySource = nil }()
@@ -119,7 +119,7 @@ func (n *Node) ReplayBundle(ctx context.Context, b storage.ReplayBundle, signer 
 }
 
 func (n *Node) replayNext(ctx context.Context, b storage.ReplayBundle, r *protocol.Record, signer *rolesigner.Signer, observed *protocol.PublicAuction) error {
-	if err := n.prepareReplaySource(b.Source, r.Open.PublicationPlan); err != nil {
+	if err := n.prepareReplaySource(b.Source, r.BuildContext().PublicationPlan); err != nil {
 		return err
 	}
 	defer func() { n.replaySource = nil }()
@@ -301,7 +301,7 @@ func (n *History) ExportArchive(ctx context.Context, h uint64) (Archive, error) 
 	}
 	if protocol.CommitResult(r.Header.Kind) == protocol.Normal {
 		a.Header, a.BAL, err = storage.NewExecution(n.el, n.cl).ReplayMaterial(head.ExecutionHash, head.E, n.head.E)
-	} else if r.Body.Predicate == consensus.InvalidExecutionHash || r.Body.Predicate == consensus.InvalidExecutionBlockSize {
+	} else if r.Decision.Predicate == consensus.InvalidExecutionHash || r.Decision.Predicate == consensus.InvalidExecutionBlockSize {
 		raw, err := n.cl.Get(storage.CandidateKey(h))
 		if err != nil {
 			return Archive{}, err

@@ -386,8 +386,8 @@ pub(super) fn visit_stream(
     let mut source = None;
     visit_replay_segments(segments, budget, |inputs: ReplayInputs| {
         let identity = (
-            inputs.open.network_instance_id,
-            inputs.open.protocol_version,
+            inputs.body.context.network_instance_id,
+            inputs.body.context.protocol_version,
         );
         ensure!(
             source.get_or_insert(identity) == &identity,
@@ -395,7 +395,8 @@ pub(super) fn visit_stream(
         );
         verify_record(&inputs)?;
         if inputs.header.kind == 1 {
-            let policy = metis_protocol::SignaturePolicy::enrollment(inputs.open.protocol_version)?;
+            let policy =
+                metis_protocol::SignaturePolicy::enrollment(inputs.body.context.protocol_version)?;
             for (expected_algorithm, id) in inputs.normal_reveal_keys()? {
                 let &(algorithm, key) = keys
                     .get(&id)
@@ -408,7 +409,7 @@ pub(super) fn visit_stream(
                 if seen.insert(id) {
                     ensure!(
                         policy.validate_public_key(
-                            inputs.open.network_instance_id,
+                            inputs.body.context.network_instance_id,
                             algorithm,
                             id,
                             key
@@ -562,15 +563,17 @@ impl<'a> ReplayAccumulator<'a> {
         );
         r.verify_scheduled_time(self.schedule)?;
         ensure!(
-            self.version == r.open.protocol_version
-                && self.parent_time.is_none_or(|t| t == r.open.parent.time)
+            self.version == r.body.context.protocol_version
+                && self
+                    .parent_time
+                    .is_none_or(|t| t == r.body.context.parent.time)
                 && (self.count > 0 || h.execution_time == self.manifest.start_execution_time)
                 && h.execution_time <= self.manifest.end_execution_time
                 && (height < self.manifest.end_height
                     || h.execution_time == self.manifest.end_execution_time)
-                && r.open.height == height
-                && r.open.network_instance_id == h.network_instance_id
-                && r.open.parent.block_id == h.parent_id,
+                && r.body.context.height == height
+                && r.body.context.network_instance_id == h.network_instance_id
+                && r.body.context.parent.block_id == h.parent_id,
             "record context differs from batch time, version or header"
         );
         let mut record = Keccak256::new();

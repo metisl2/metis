@@ -237,7 +237,7 @@ func TestMemberRefundEndBlock(t *testing.T) {
 			t.Fatal("missing request slot")
 		}
 		frozen := NormalContext{Hub: hub, Escrow: escrow, Schedule: schedule}
-		ledger := native.BidState{Members: map[uint64]native.Member{0: {Owner: native.Address(owner)}}}
+		ledger := native.BidState{HasSequencerIndex: true, Members: map[uint64]native.Member{0: {Owner: native.Address(owner)}}}
 		if err := AuditHub(c.State, frozen, &ledger, 1, c.Header.Time); err != nil {
 			t.Fatal(err)
 		}

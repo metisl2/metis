@@ -250,7 +250,7 @@ func TestSubmitAndInventory(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = pool.Close() })
 	receiver.pool = pool
-	receiver.serveTransactions(t.Context())
+	receiver.serveTransactions(t.Context(), true)
 	v, err := jsonfile.Read[struct {
 		Envelope        string
 		TransactionHash common.Hash
@@ -609,7 +609,7 @@ func TestActiveObjectsAtInstalledParent(t *testing.T) {
 	// All three original references must then work without another announcement.
 	s.active = p2p.AuctionStore{}
 	s.evidence = publicEvidence{}
-	fixtureNotice, err := protocol.NewRecoveryNotice(r.Open, r.Selection, 1, r.Body.DecisionWindowStart-protocol.NoticeLeadSeconds)
+	fixtureNotice, err := protocol.NewRecoveryNotice(r.Open, r.Selection, 1, r.Decision.DecisionWindowStart-protocol.NoticeLeadSeconds)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -817,7 +817,7 @@ func TestGatewayPullsValidatorRotation(t *testing.T) {
 				}
 				defer func() { _ = pool.Close() }()
 				b.pool = pool
-				if err := b.startPublic(ctx, Config{Listen: b.host.Addrs()[0].String(), Seeds: seeds}); err != nil {
+				if err := b.startExchange(ctx, Config{Listen: b.host.Addrs()[0].String(), Seeds: seeds}, true); err != nil {
 					t.Fatal(err)
 				}
 				defer func() { _ = b.mesh.Routing.Close() }()
@@ -997,7 +997,7 @@ func TestDelayedNoticeGossipAfterResult(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	packet := firstRecoveryPacket(t, r, r.Body.DecisionWindowStart-protocol.NoticeLeadSeconds, plan)
+	packet := firstRecoveryPacket(t, r, r.Decision.DecisionWindowStart-protocol.NoticeLeadSeconds, plan)
 	auction := packet.Record.PublicAuction(packet.Plan)
 	ref, err := p2p.AuctionReference(&auction)
 	if err != nil {

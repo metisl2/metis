@@ -139,9 +139,9 @@ func (i *Image) ResolveOrigin(a l1source.Anchor, root common.Hash) (l1source.Anc
 }
 
 // UpdateRoot binds a verified successor to the authentication rules of
-// this actual Open. Precollection time cannot determine this commitment.
-func (i *Image) UpdateRoot(o *protocol.Open, child l1source.Anchor) (common.Hash, error) {
-	if err := i.Schedule.CheckOpen(o); err != nil {
+// this build. Precollection time cannot determine this commitment.
+func (i *Image) UpdateRoot(o protocol.BuildContext, child l1source.Anchor) (common.Hash, error) {
+	if err := i.Schedule.CheckProduction(o, 0); err != nil {
 		return common.Hash{}, err
 	}
 	child.AuthenticationVersion = common.Hash(i.Schedule.Rules(o.ProtocolVersion).AuthenticationVersion)

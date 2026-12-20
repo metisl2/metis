@@ -180,7 +180,7 @@ func TestRecoverPersistedResultWithoutGatewayLease(t *testing.T) {
 	}
 	defer func() { _ = seq.Close() }()
 	clock := nativeSigningClock(n.Head().Time)
-	raw, err := n.Produce(ctx, &clock, v, seq, protocol.Input{BidGwei: 30})
+	raw, err := n.Produce(ctx, &clock, v, seq, protocol.Quote{BidGwei: 30})
 	if err = errors.Join(err, v.Close(), n.Close()); err != nil {
 		t.Fatal(err)
 	}

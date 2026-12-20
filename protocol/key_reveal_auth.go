@@ -56,17 +56,21 @@ func (r *ReplayRecord) VerifyKeyRevealWitnesses(policy SignaturePolicy, network 
 // relation must independently authenticate the request, candidate and first
 // fault against the parent. Only matching preimages can prove these outcomes.
 func (r *ReplayRecord) KeyRevealAuthStatements() ([]KeyRevealAuthStatement, error) {
+	payload, err := r.CheckPayload()
+	if err != nil {
+		return nil, err
+	}
 	switch {
-	case CommitResult(r.Header.Kind) == NoReveal && r.Body.Predicate == 0 && len(r.OriginalInput) == 0,
-		CommitResult(r.Header.Kind) == InvalidPayload && r.Body.Predicate == InvalidCandidateSSZPredicate:
+	case CommitResult(r.Header.Kind) == NoReveal && r.Decision.Predicate == 0 && len(r.OriginalInput) == 0,
+		CommitResult(r.Header.Kind) == InvalidPayload && r.Decision.Predicate == InvalidCandidateSSZPredicate:
 		return nil, nil
-	case CommitResult(r.Header.Kind) == Normal && r.Body.Predicate == 0,
-		CommitResult(r.Header.Kind) == InvalidPayload && r.Body.Predicate == InvalidTransactionCountPredicate,
-		CommitResult(r.Header.Kind) == InvalidPayload && (r.Body.Predicate == InvalidExecutionHashPredicate || r.Body.Predicate == InvalidExecutionBlockSizePredicate || r.Body.Predicate == InvalidKeyRevealPredicate):
+	case CommitResult(r.Header.Kind) == Normal && r.Decision.Predicate == 0,
+		CommitResult(r.Header.Kind) == InvalidPayload && r.Decision.Predicate == InvalidTransactionCountPredicate,
+		CommitResult(r.Header.Kind) == InvalidPayload && (r.Decision.Predicate == InvalidExecutionHashPredicate || r.Decision.Predicate == InvalidExecutionBlockSizePredicate || r.Decision.Predicate == InvalidKeyRevealPredicate):
 	default:
 		return nil, errors.New("result differs from key reveal authentication schema")
 	}
-	var input Input
+	var input CandidateInput
 	if err := UnmarshalSSZ(&input, r.OriginalInput); err != nil {
 		return nil, fmt.Errorf("key reveal authentication candidate: %w", err)
 	}
@@ -74,11 +78,11 @@ func (r *ReplayRecord) KeyRevealAuthStatements() ([]KeyRevealAuthStatement, erro
 	if err != nil || !bytes.Equal(canonical, r.OriginalInput) {
 		return nil, errors.New("noncanonical key reveal authentication candidate")
 	}
-	fault, err := r.Body.KeyRevealFault()
+	fault, err := r.Decision.KeyRevealFault()
 	if err != nil {
 		return nil, err
 	}
-	if r.Body.Predicate == InvalidTransactionCountPredicate {
+	if r.Decision.Predicate == InvalidTransactionCountPredicate {
 		return nil, nil
 	}
 	count := len(input.KeyReveals)
@@ -100,16 +104,11 @@ func (r *ReplayRecord) KeyRevealAuthStatements() ([]KeyRevealAuthStatement, erro
 	if count == 0 {
 		return nil, nil
 	}
-	bid := r.Winner.Bid
-	descriptor := DescribeObject(CandidateObject, NativeSSZ, r.OriginalInput)
-	if r.Winner.Descriptor != descriptor || bid.Payload != PayloadCommitment(Hash(bid.AuctionID), descriptor, nil) || common.Hash(bid.Payload) != r.Body.Payload {
-		return nil, errors.New("unattributable key reveal authentication candidate")
-	}
-	o := &r.Open
+	o := r.BuildContext()
 	context := AuthStatement{
 		Instance: o.NetworkInstanceID, Height: o.Height,
-		ParentID: o.Parent.BlockID, ParentRoot: o.Parent.ConsensusRoot, Attempt: o.Attempt,
-		Purpose: KeyRevealPoPSigning, ObjectID: bid.Payload,
+		ParentID: o.Parent.BlockID, ParentRoot: o.Parent.ConsensusRoot, Attempt: r.Open.Attempt,
+		Purpose: KeyRevealPoPSigning, ObjectID: payload,
 	}
 	list := make([]KeyRevealAuthStatement, 0, count)
 	for i, entry := range input.KeyReveals[:count] {

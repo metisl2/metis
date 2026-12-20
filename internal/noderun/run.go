@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"time"
 
@@ -150,10 +151,8 @@ func run(ctx context.Context, dir string, cfg MemberConfig, obs telemetry.Config
 		}
 	}()
 	defer func() { cancel(); s.workers.Wait() }()
-	if cfg.Public {
-		if err = s.startPublic(ctx, cfg.Config); err != nil {
-			return err
-		}
+	if err = s.startExchange(ctx, cfg.Config, cfg.Public); err != nil {
+		return err
 	}
 	if err := s.startL1Collection(ctx); err != nil {
 		return err
@@ -169,9 +168,7 @@ func run(ctx context.Context, dir string, cfg MemberConfig, obs telemetry.Config
 	}
 	s.servePublicKeys(ctx, s.mesh != nil)
 	s.workers.Go(func() { s.recoverReplayPublicKeys(ctx) })
-	if cfg.Role != ValidatorRole {
-		s.startKeyReveals(ctx, s.mesh != nil)
-	}
+	s.startKeyReveals(ctx, s.mesh != nil)
 	closeListeners, err := s.serveNodeListeners(ctx, dir, cfg.Config)
 	if err != nil {
 		return err
@@ -192,7 +189,7 @@ func run(ctx context.Context, dir string, cfg MemberConfig, obs telemetry.Config
 
 func (s *service) serveNodeListeners(ctx context.Context, dir string, cfg Config) (func(), error) {
 	closeRPC := func() {}
-	if s.pool != nil {
+	if s.pool != nil && s.role != ValidatorRole {
 		var err error
 		closeRPC, err = s.serveRPC(ctx, dir, cfg.RPC)
 		if err != nil {
@@ -219,6 +216,9 @@ func (s *service) openHost(cfg MemberConfig, dir string) error {
 	s.gateways, err = peerAddresses(cfg.Gateways)
 	if err != nil {
 		return err
+	}
+	if listen == nil && cfg.Public && len(s.gateways) != 2 {
+		return errors.New("public core requires two distinct gateways")
 	}
 	var tcpListen ma.Multiaddr
 	if cfg.TCPListen != "" {
@@ -285,15 +285,12 @@ func (s *service) operate(ctx context.Context, gateway bool) error {
 	}
 	var r protocol.SignedRoute
 	s.startGateways(ctx)
-	var nextKeys time.Time
-	var lastParent protocol.Head
 	var production <-chan time.Time
 	if s.role == ValidatorRole {
 		tick := time.NewTicker(250 * time.Millisecond)
 		defer tick.Stop()
 		production = tick.C
 	}
-	var keyRetry <-chan time.Time
 	q := s.schedule()
 	for ctx.Err() == nil {
 		s.mu.Lock()
@@ -321,16 +318,6 @@ func (s *service) operate(ctx context.Context, gateway bool) error {
 			continue
 		}
 		s.updateLinks(r)
-		if auth.Head != lastParent || (!nextKeys.IsZero() && !time.Now().Before(nextKeys)) {
-			lastParent = auth.Head
-			s.recoverActivePublicKeys(ctx)
-			nextKeys = time.Time{}
-			keyRetry = nil
-			if len(s.node.History().MissingActivePublicKeys()) > 0 {
-				nextKeys = time.Now().Add(keyRevealInventoryInterval)
-				keyRetry = time.After(time.Until(nextKeys))
-			}
-		}
 		available := s.maintainGateways(ctx, q)
 		if available && s.role == ValidatorRole {
 			_ = s.produce(ctx, r, q)
@@ -338,7 +325,6 @@ func (s *service) operate(ctx context.Context, gateway bool) error {
 		select {
 		case <-ctx.Done():
 		case <-production:
-		case <-keyRetry:
 		case <-time.After(time.Until(time.Unix(int64(r.Record.Issued+protocol.RouteLifetimeSeconds/2), 0))): // #nosec G115 -- local route clock
 		case <-s.links.changed:
 		case <-s.host.Progress():
@@ -371,7 +357,7 @@ func (s *service) produce(ctx context.Context, r protocol.SignedRoute, q *syncSc
 	defer func() { end(telemetry.Result(retErr)) }()
 	// Gateway synchronization can install a new parent and change the roster.
 	s.mu.Lock()
-	auth := s.node.RouteAuthority()
+	auth, active := s.node.AuctionRoster(wallClock{}.Now())
 	s.mu.Unlock()
 	started := time.Now()
 	prepCtx, finish := telemetry.Start(ctx, "auction", "prepare")
@@ -384,6 +370,12 @@ func (s *service) produce(ctx context.Context, r protocol.SignedRoute, q *syncSc
 		circuit := p2p.AuctionCircuit{
 			Host: s.host, Gateways: s.gateways, Target: idx, Route: r,
 		}
+		// Keep a direct path for recovery or a Jail expiry during L1 confirmation.
+		// Bid discovers an unprepared route on demand.
+		offers = append(offers, consensus.Offer{Index: idx, Direct: &circuit})
+		if _, eligible := slices.BinarySearch(active, idx); !eligible {
+			continue
+		}
 		prepare.Go(func() {
 			start := time.Now()
 			s.routes.Prepare(prepCtx, &circuit)
@@ -392,11 +384,10 @@ func (s *service) produce(ctx context.Context, r protocol.SignedRoute, q *syncSc
 			slowest = max(slowest, elapsed)
 			timing.Unlock()
 		})
-		offers = append(offers, consensus.Offer{Index: idx, Direct: &circuit})
 	}
 	prepare.Wait()
 	finish(telemetry.Result(ctx.Err()))
-	telemetry.Log(ctx, slog.LevelInfo, "auction prepared", "targets", len(offers), "slowest_us", slowest.Microseconds(), "elapsed_us", time.Since(started).Microseconds())
+	telemetry.Log(ctx, slog.LevelInfo, "auction prepared", "targets", len(active), "slowest_us", slowest.Microseconds(), "elapsed_us", time.Since(started).Microseconds())
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.node.Head() != auth.Head {
@@ -422,10 +413,10 @@ func (s *service) produce(ctx context.Context, r protocol.SignedRoute, q *syncSc
 			if errors.Is(retErr, rolesigner.ErrAttemptClosed) {
 				result = "closed_without_selection"
 			}
-			telemetry.Log(ctx, slog.LevelWarn, "auction failed", "height", height, "result", result)
+			telemetry.Log(ctx, slog.LevelWarn, "production failed", "height", height, "result", result)
 		}
 	}()
-	raw, err := s.node.ProduceAuction(ctx, wallClock{}, s.signer, offers)
+	raw, err := s.node.ProduceBlock(ctx, wallClock{}, s.signer, offers, s.pool)
 	if errors.Is(err, rolesigner.ErrAttemptClosed) && s.l1Archive != nil {
 		return errors.Join(err, s.l1Archive.ReconcilePins(s.node.Head().H, s.l1SigningIntent))
 	}
@@ -531,7 +522,7 @@ func (s *service) updateGateway(ctx context.Context) error {
 func (s *service) openRole(ctx context.Context, cfg MemberConfig, dir string, img *genesis.Image) error {
 	var err error
 	if cfg.Role == ObserverRole || cfg.Role == GatewayRole {
-		if cfg.Public {
+		if cfg.Public || cfg.Role == GatewayRole {
 			s.pool, err = txpool.NewConfigured(s.node.InstalledView, nil, cfg.TxPool)
 		}
 		return err
@@ -541,6 +532,10 @@ func (s *service) openRole(ctx context.Context, cfg MemberConfig, dir string, im
 		return err
 	}
 	if cfg.Role == ValidatorRole {
+		s.pool, err = txpool.NewConfigured(s.node.InstalledView, nil, cfg.TxPool)
+		if err != nil {
+			return err
+		}
 		if cfg.Replay != nil {
 			return s.bootstrap(ctx, cfg.Replay.Directory, cfg.Replay.Through)
 		}

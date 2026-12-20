@@ -755,35 +755,29 @@ func sealSelectionForResult(t *testing.T, dir string, key testkeys.Key, closeWin
 	}
 	defer func() { _ = s.Close() }()
 	r := &protocol.Record{
-		Open: protocol.Open{Height: 1, Attempt: 1, ProtocolVersion: testkeys.Version, BidDeadline: 10, SelectionDeadline: 12, RevealWindow: 2,
+		Open: protocol.Open{Height: 1, Attempt: 1, MaxCandidateBytes: protocol.MinCandidateBytes, ProtocolVersion: testkeys.Version, BidDeadline: 10, SelectionDeadline: 12, RevealWindow: 2,
 			ValidatorKeyID: key.PublicKey().ID(protocol.NetworkInstanceID{})},
 		Selection: protocol.Selection{SignedTime: 10, RevealDeadline: 12},
 		Header:    protocol.ResultHeader{Height: 1, Time: 14, Kind: uint8(protocol.NoReveal)},
-		Body:      protocol.ResultBody{DecisionWindowStart: 10},
+		Decision:  protocol.AuctionDecision{DecisionWindowStart: 10},
 	}
 	auction, err := r.Open.AuctionID()
 	if err != nil {
 		t.Fatal(err)
 	}
 	r.Selection.AuctionID, r.Winner.Bid.AuctionID = auction, auction
-	if candidate != nil {
-		r.Winner.Descriptor = protocol.DescribeObject(protocol.CandidateObject, protocol.NativeSSZ, candidate)
-		r.Winner.Bid.Payload = protocol.PayloadCommitment(protocol.Hash(auction), r.Winner.Descriptor, nil)
-		r.OriginalInput, r.Body.Payload = candidate, common.Hash(r.Winner.Bid.Payload)
+	r.OriginalInput = candidate
+	if candidate == nil {
+		candidate = []byte{8, 0, 0, 0, 8, 0, 0, 0}
 	}
+	r.Winner.Descriptor = protocol.DescribeObject(protocol.CandidateObject, protocol.NativeSSZ, candidate)
+	r.Winner.Bid.Payload = protocol.PayloadCommitment(protocol.Hash(auction), r.Winner.Descriptor, nil)
 	r.Selection.WinningBid, err = r.Winner.Bid.BidID()
 	if err != nil {
 		t.Fatal(err)
 	}
-	r.Body.OpenRoot, err = protocol.HashTreeRoot(&r.Open)
-	if err != nil {
-		t.Fatal(err)
-	}
-	r.Body.SelectionRoot, err = r.Selection.SelectionID()
-	if err != nil {
-		t.Fatal(err)
-	}
-	r.Header.BodyRoot, err = protocol.HashTreeRoot(&r.Body)
+
+	r.Header.BodyRoot, err = r.BodyRoot()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -821,8 +815,8 @@ func TestSafeSignerRejectsUnregisteredPredicate(t *testing.T) {
 		t.Fatal(err)
 	}
 	r.Header.Kind = uint8(protocol.InvalidPayload)
-	r.Body.Predicate = 255
-	r.Header.BodyRoot, err = protocol.HashTreeRoot(&r.Body)
+	r.Decision.Predicate = 255
+	r.Header.BodyRoot, err = r.BodyRoot()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -832,16 +826,16 @@ func TestSafeSignerRejectsUnregisteredPredicate(t *testing.T) {
 	if body, _, err := s.Intent(r.Open.Height, protocol.ResultSigning); err != nil || body != nil {
 		t.Fatal("unregistered predicate reserved the Result duty", err)
 	}
-	r.Body.Predicate = protocol.InvalidTransactionCountPredicate
-	r.Header.BodyRoot, err = protocol.HashTreeRoot(&r.Body)
+	r.Decision.Predicate = protocol.InvalidTransactionCountPredicate
+	r.Header.BodyRoot, err = r.BodyRoot()
 	if err != nil {
 		t.Fatal(err)
 	}
 	if sig, err := s.SignResult(t.Context(), r, 0); err == nil || sig != nil {
 		t.Fatal("signed a count fault over malformed SSZ", err)
 	}
-	r.Body.Predicate = protocol.InvalidCandidateSSZPredicate
-	r.Header.BodyRoot, err = protocol.HashTreeRoot(&r.Body)
+	r.Decision.Predicate = protocol.InvalidCandidateSSZPredicate
+	r.Header.BodyRoot, err = r.BodyRoot()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -921,11 +915,11 @@ func TestSafeSignerDecisionWindow(t *testing.T) {
 	if _, err := s.SignResult(t.Context(), r, 1); err == nil || err.Error() != "result window differs from durable delivery authorization" {
 		t.Fatalf("caller-supplied round bypassed window binding: %v", err)
 	}
-	r.Body.DecisionWindowStart, r.Header.Time = notice.WindowStart, notice.RevealDeadline
+	r.Decision.DecisionWindowStart, r.Header.Time = notice.WindowStart, notice.RevealDeadline
 	if _, err := s.SignResult(t.Context(), r, 1); err == nil || err.Error() != "result differs from signing context or BodyRoot" {
 		t.Fatalf("accepted an unrelated BodyRoot: %v", err)
 	}
-	r.Header.BodyRoot, err = protocol.HashTreeRoot(&r.Body)
+	r.Header.BodyRoot, err = r.BodyRoot()
 	if err != nil {
 		t.Fatal(err)
 	}

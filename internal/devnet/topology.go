@@ -44,7 +44,10 @@ func readDevnetConfig(path string, starting bool) (noderun.MemberFile, error) {
 	return cfg, err
 }
 
-func InitNetwork(root string, base int, public bool) error {
+func InitNetwork(root string, base int, public bool, gatewayCount int) error {
+	if gatewayCount < 1 || gatewayCount > 2 || public && gatewayCount != 2 {
+		return errors.New("use one or two gateways on a private network and two on a public network")
+	}
 	members := coreMembers
 	if public {
 		members = publicMembers
@@ -66,7 +69,7 @@ func InitNetwork(root string, base int, public bool) error {
 		}
 	}
 	var topology networkTopology
-	for i, name := range coreMembers[:2] {
+	for i, name := range coreMembers[:gatewayCount] {
 		dir := filepath.Join(root, name)
 		if err := os.MkdirAll(dir, 0700); err != nil {
 			return err
@@ -78,6 +81,9 @@ func InitNetwork(root string, base int, public bool) error {
 		topology.gateways = append(topology.gateways, fmt.Sprintf("/ip4/127.0.0.1/udp/%d/quic-v1/p2p/%s", base+i, id))
 	}
 	for i, name := range members {
+		if i == 1 && gatewayCount == 1 {
+			continue
+		}
 		if err := topology.initMember(filepath.Join(root, name), name, i, base, public); err != nil {
 			return err
 		}
@@ -138,7 +144,7 @@ func (t *networkTopology) initMember(dir, name string, i, base int, public bool)
 		return err
 	}
 	c := noderun.MemberFile{Public: public, AdminPort: base + 2 + i, RPC: noderun.DefaultRPCConfig()}
-	c.RPC.HTTP = i >= 3 || (public && i < 2)
+	c.RPC.HTTP = i != 2
 	c.RPC.HTTPAddr = "127.0.0.1"
 	c.RPC.HTTPPort = c.AdminPort + len(publicMembers)
 	if c.RPC.HTTP {
@@ -155,7 +161,9 @@ func (t *networkTopology) initMember(dir, name string, i, base int, public bool)
 	case i < 2:
 		c.Role = noderun.GatewayRole
 		c.Listen = fmt.Sprintf("/ip4/127.0.0.1/udp/%d/quic-v1", base+i)
-		c.Seeds = []string{t.gateways[1-i]}
+		if len(t.gateways) == 2 {
+			c.Seeds = []string{t.gateways[1-i]}
+		}
 	case i >= len(coreMembers):
 		c.Role = noderun.ObserverRole
 		c.History.Mode = noderun.HistoryArchive

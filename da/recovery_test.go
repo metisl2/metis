@@ -230,7 +230,7 @@ func TestDeadlineAndPreparedRestart(t *testing.T) {
 		change func(*protocol.Record)
 	}{
 		{"uncommitted Open version", func(r *protocol.Record) { r.Open.ProtocolVersion++ }},
-		{"uncommitted body", func(r *protocol.Record) { r.Body.ExecutionHash[0] ^= 1 }},
+		{"uncommitted body", func(r *protocol.Record) { r.Winner.Bid.ExecutionHash[0] ^= 1 }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			changed := *r
@@ -419,7 +419,7 @@ func TestExecutionTimeBatchBoundary(t *testing.T) {
 		r.Open.BidDeadline, r.Open.SelectionDeadline = tc.open+2, tc.open+3
 		r.Selection.SignedTime = r.Open.BidDeadline
 		r.Selection.RevealDeadline = r.Selection.SignedTime + r.Open.RevealWindow
-		r.Body.DecisionWindowStart = r.Selection.SignedTime
+		r.Decision.DecisionWindowStart = r.Selection.SignedTime
 		r.Header.ExecutionTime, r.Header.Time = tc.execution, r.Selection.SignedTime
 		history.last = testda.RecommitRecord(t, &r)
 		parents = append(parents, protocol.Head{H: r.Header.Height, E: r.Header.Height, Time: r.Header.Time, BlockID: history.last,
@@ -826,8 +826,9 @@ func sizedInvalidRecords(t *testing.T, sizes [3]int, randomTail int) (map[uint64
 		}
 		r.Open.Parent.BlockID, r.Header.ParentID = parent, parent
 		heads[h-1] = r.Open.Parent
+		r.Open.MaxCandidateBytes = protocol.MaxCandidateBytes
 		r.Header.Kind = uint8(protocol.InvalidPayload)
-		r.Body.Predicate = protocol.InvalidCandidateSSZPredicate
+		r.Decision.Predicate = protocol.InvalidCandidateSSZPredicate
 		r.OriginalInput = nil
 		inputs, err := r.ReplayInputs()
 		if err != nil {
@@ -842,6 +843,7 @@ func sizedInvalidRecords(t *testing.T, sizes [3]int, randomTail int) (map[uint64
 			rng := rand.NewChaCha8([32]byte{42})
 			_, _ = rng.Read(r.OriginalInput[len(r.OriginalInput)-randomTail:])
 		}
+		r.Winner.Descriptor = protocol.DescribeObject(protocol.CandidateObject, protocol.NativeSSZ, r.OriginalInput)
 		parent = testda.RecommitRecord(t, r)
 		wire, err := protocol.MarshalSSZ(r)
 		if err != nil {

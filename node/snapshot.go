@@ -53,7 +53,7 @@ func collectSnapshotSources(s *chainsnapshot.Base, n *History, through uint64) e
 			if err = json.Unmarshal(raw, &history); err != nil {
 				return err
 			}
-			s.Sources = append(s.Sources, chainsnapshot.Source{Root: record.Open.PublicationPlan, History: history})
+			s.Sources = append(s.Sources, chainsnapshot.Source{Root: record.BuildContext().PublicationPlan, History: history})
 		}
 	}
 	return nil

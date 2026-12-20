@@ -115,7 +115,7 @@ func TestRetireCircuitActualNotice(t *testing.T) {
 		t.Fatal(err)
 	}
 	notice := protocol.RecoveryNotice{RecoveryRound: 1, NoticeTime: 50, WindowStart: 52, RevealDeadline: 60, SelectionID: protocol.Hash(selection), AuctionID: protocol.Hash(r.Selection.AuctionID)}
-	r.Body.DecisionWindowStart = notice.WindowStart
+	r.Decision.DecisionWindowStart = notice.WindowStart
 	t.Run("late preparation cannot close absence judgment", func(t *testing.T) {
 		db := memorydb.New()
 		defer func() { _ = db.Close() }()

@@ -416,7 +416,7 @@ fn expanded_batch_span_is_independent_of_download_limits() -> Result<()> {
     ))?;
     let bytes = |field: &str| alloy_primitives::hex::decode(range[field].as_str().unwrap());
     let mut m = BatchManifest::decode(&bytes("manifest")?)?;
-    // Use the actual NO_REVEAL wire size as the independent lower bound.
+    // Keep the NO_REVEAL sample distinct from the minimum validator envelope.
     let mut shortest = None;
     visit_proven_stream(&bytes("stream")?, MAX_BATCH_BYTES, |r| {
         if r.header.kind == 2 {
@@ -424,7 +424,8 @@ fn expanded_batch_span_is_independent_of_download_limits() -> Result<()> {
         }
         Ok(())
     })?;
-    let minimum = shortest.expect("missing NO_REVEAL sample");
+    assert_eq!(shortest.expect("missing NO_REVEAL sample"), 804);
+    let minimum = 185 + 8 + 292 + 4 + 1 + 32;
     assert_eq!(minimum, ReplayInputs::minimum_ssz_bytes());
     let limit = (MAX_BATCH_BYTES - 8) / (4 + minimum);
     assert!(limit > 1024);

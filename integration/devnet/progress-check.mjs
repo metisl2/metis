@@ -141,7 +141,7 @@ try {
     .split("\n")
     .filter(
       (line) =>
-        line.includes('msg="auction failed"') &&
+        line.includes('msg="production failed"') &&
         Date.parse(line.slice(5).split(" ")[0]) > samples[0].at &&
         Date.parse(line.slice(5).split(" ")[0]) <= samples.at(-1).at,
     ).length;

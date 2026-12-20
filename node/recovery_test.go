@@ -51,7 +51,7 @@ func TestInterruptedRecovery(t *testing.T) {
 		disconnected := func(context.Context, protocol.SignedSelection, protocol.DeliveryRecovery) (consensus.Delivery, error) {
 			return consensus.Delivery{}, outage
 		}
-		offer := consensus.Offer{Index: 0, Signer: s, Input: protocol.Input{BidGwei: 20}, Deliver: disconnected}
+		offer := consensus.Offer{Index: 0, Signer: s, Input: protocol.Quote{BidGwei: 20}, Deliver: disconnected}
 		if !resume {
 			if _, err := n.ProduceAuction(t.Context(), &clock, v, []consensus.Offer{offer}); !errors.Is(err, outage) {
 				t.Fatalf("unavailable delivery: %v", err)
@@ -60,7 +60,7 @@ func TestInterruptedRecovery(t *testing.T) {
 		clock = testClock(n.head.Time + 12)
 		offer.Deliver = nil
 		if resume {
-			offer.Input = protocol.Input{BidGwei: 50}
+			offer.Input = protocol.Quote{BidGwei: 50}
 		}
 		if resume && crash == "signature" {
 			v.OnSigningStage = func(p protocol.SigningPurpose, stage string) {
@@ -83,7 +83,7 @@ func TestInterruptedRecovery(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if r.Body.DecisionWindowStart <= r.Selection.RevealDeadline+protocol.NoticeLeadSeconds || r.Winner.Bid.Amount != 20 || r.Header.Kind != uint8(protocol.Normal) {
+		if r.Decision.DecisionWindowStart <= r.Selection.RevealDeadline+protocol.NoticeLeadSeconds || r.Winner.Bid.Amount != 20 || r.Header.Kind != uint8(protocol.Normal) {
 			t.Fatal("lost original responsibility")
 		}
 		if err = n.Import(t.Context(), data); err != nil {
@@ -173,19 +173,23 @@ func TestInterruptedConsensusOnlyInstall(t *testing.T) {
 				checkFunds := func() {
 					t.Helper()
 					if height == 2 {
-						if n.native.Members[1].JailUntil != head.Time+n.native.JailSeconds || n.native.Custody != parent.native.Custody || n.native.Members[1].ActiveGwei != parent.native.Members[1].ActiveGwei {
+						want := parent.native.Custody
+						want.BidBalanceGwei -= 100
+						want.PendingPenaltyGwei += 100
+						if n.native.Members[1].JailUntil != head.Time+n.native.JailSeconds || n.native.Custody != want || n.native.Members[1].BidBalanceGwei != parent.native.Members[1].BidBalanceGwei-100 || n.native.Members[1].ActiveGwei != parent.native.Members[1].ActiveGwei {
 							t.Fatal("NO_REVEAL jail or funds differ")
 						}
 					} else {
 						want := parent.native.Custody
-						want.BondGwei -= 100
-						want.PendingPenaltyGwei += 100
+						want.BondGwei -= 105
+						want.BidBalanceGwei -= 15
+						want.PendingPenaltyGwei += 120
 						member := uint64(0)
 						if height == 5 {
 							member = 1
 						}
 						m := n.native.Members[member]
-						if n.native.Custody != want || m.ActiveGwei != parent.native.Members[member].ActiveGwei-100 || m.BidBalanceGwei != parent.native.Members[member].BidBalanceGwei || !m.SlashRestricted {
+						if n.native.Custody != want || m.ActiveGwei != parent.native.Members[member].ActiveGwei-105 || m.BidBalanceGwei != parent.native.Members[member].BidBalanceGwei-15 || !m.SlashRestricted {
 							t.Fatal("INVALID_PAYLOAD penalty differs")
 						}
 					}
@@ -222,7 +226,7 @@ func TestSuccessiveRecoveryRounds(t *testing.T) {
 		}
 	}()
 	clock := testClock(n.head.Time)
-	offer := consensus.Offer{Index: 0, Signer: s, Input: protocol.Input{BidGwei: 10}}
+	offer := consensus.Offer{Index: 0, Signer: s, Input: protocol.Quote{BidGwei: 10}}
 	outage := errors.New("service interruption")
 	var rounds []uint64
 	var original protocol.SignedSelection
@@ -275,7 +279,7 @@ func TestSuccessiveRecoveryRounds(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if r.Body.DecisionWindowStart != aWindow || r.Open.Attempt != 1 || r.Selection != original.Selection || r.Header.Kind != uint8(protocol.Normal) {
+	if r.Decision.DecisionWindowStart != aWindow || r.Open.Attempt != 1 || r.Selection != original.Selection || r.Header.Kind != uint8(protocol.Normal) {
 		t.Fatal("replaced selected attempt or result kind")
 	}
 	clock += 50
@@ -301,7 +305,7 @@ func TestSuccessiveRecoveryRounds(t *testing.T) {
 	}
 	alternate := first
 	changed, err := protocol.NewRecoveryNotice(r.Open, r.Selection, 1, first.Recovery.Notice.Notice.NoticeTime+1)
-	if err != nil || !protocol.CompatibleDecisionWindow(r.Open, changed.WindowStart, r.Body.DecisionWindowStart) {
+	if err != nil || !protocol.CompatibleDecisionWindow(r.Open, changed.WindowStart, r.Decision.DecisionWindowStart) {
 		t.Fatal("alternate Notice must be individually compatible with Result", err)
 	}
 	sig := auctionTestSignature(t, val, protocol.NoticeSigning, &changed)
@@ -372,31 +376,54 @@ func TestImportedHistoryConflictsWithSigner(t *testing.T) {
 			t.Error(err)
 		}
 	}()
-	n := installed(t, t.TempDir(), img)
+	// Only the returning signer brings evidence of the first Selection to n.
+	original := installed(t, t.TempDir(), img)
+	dir := t.TempDir()
+	n := installed(t, dir, img)
 	defer func() {
-		if err := n.Close(); err != nil {
+		if err := errors.Join(original.Close(), n.Close()); err != nil {
 			t.Error(err)
 		}
 	}()
-	clock := testClock(n.head.Time)
-	if _, err := n.Produce(t.Context(), &clock, signerA, seq, protocol.Input{BidGwei: 10}); err != nil {
+	clock := testClock(original.head.Time)
+	first, err := original.Produce(t.Context(), &clock, signerA, seq, protocol.Quote{BidGwei: 10})
+	if err != nil {
 		t.Fatal(err)
 	}
 	clock = testClock(n.head.Time)
-	fork, err := n.Produce(t.Context(), &clock, signerB, forkSeq, protocol.Input{BidGwei: 20})
+	fork, err := n.Produce(t.Context(), &clock, signerB, forkSeq, protocol.Quote{BidGwei: 20})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err = n.Import(t.Context(), fork); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = n.Produce(t.Context(), &clock, signerA, seq, protocol.Input{BidGwei: 1}); !errors.Is(err, consensus.ErrSafetyHalt) ||
+	if _, err = n.Produce(t.Context(), &clock, signerA, seq, protocol.Quote{BidGwei: 1}); !errors.Is(err, consensus.ErrSafetyHalt) ||
 		errors.Is(err, consensus.ErrSelectionRecovery) || !n.Halted() || !strings.Contains(err.Error(), "installed history conflicts with METIS_SELECTION_SIGN intent at height 1") {
 		t.Fatalf("conflicting installed history: %v", err)
 	}
 	open, _, err := signerA.Intent(2, protocol.OpenSigning, protocol.FirstAttempt)
 	if err != nil || open != nil {
 		t.Fatal("opened a new height after conflict")
+	}
+	retained := n.Head()
+	if err := n.Close(); err != nil {
+		t.Fatal(err)
+	}
+	n, err = OpenNode(dir, img)
+	if err != nil {
+		t.Fatal(err)
+	}
+	local, err := protocol.DecodeRecord(first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	evidence, err := storage.ReadConflictEvidence(n.cl)
+	if err != nil || !n.Halted() || n.Head() != retained || !bytes.Contains(evidence, local.Signature) {
+		t.Fatal("restart lost confirmed signer conflict or original head", err)
+	}
+	if installed, _, err := n.Export(retained.H); err != nil || !bytes.Equal(installed, fork) {
+		t.Fatal("lost installed history after signer conflict", err)
 	}
 }
 
@@ -419,13 +446,13 @@ func TestBidDeadlineAndAttemptRestart(t *testing.T) {
 		}
 	}()
 	clock := testClock(n.head.Time)
-	ordinary := consensus.Offer{Index: 0, Signer: s, Input: protocol.Input{BidGwei: 10}}
+	ordinary := consensus.Offer{Index: 0, Signer: s, Input: protocol.Quote{BidGwei: 10}}
 	var first protocol.Open
 	var oldBid protocol.SignedBid
 	afterSelection := true
 	delayed := consensus.Offer{Index: 0, Submit: func(ctx context.Context, o protocol.Open, sig protocol.NativeSignature) (protocol.SignedBid, error) {
 		r := protocol.AuctionRecord{Open: o, OpenSignature: sig}
-		if err := n.auction().SignBid(ctx, &clock, s, &r, 0, protocol.Input{BidGwei: 20}); err != nil {
+		if err := n.auction().SignBid(ctx, &clock, s, &r, 0, protocol.Quote{BidGwei: 20}); err != nil {
 			t.Fatal(err)
 		}
 		packet := r.Winner
@@ -489,7 +516,7 @@ func TestSuccessiveCLOnlyRecoveryRounds(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newRequestNodes(t, img)
-			offer := consensus.Offer{Index: 0, Signer: f.seq, Input: protocol.Input{BidGwei: 2}}
+			offer := consensus.Offer{Index: 0, Signer: f.seq, Input: protocol.Quote{BidGwei: 2}}
 			if tc.kind == protocol.InvalidPayload {
 				offer = malformedResourceOffer(f, []byte{0xff})
 			} else {
@@ -522,8 +549,8 @@ func TestSuccessiveCLOnlyRecoveryRounds(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if latest != 2 || r.Body.DecisionWindowStart != expectedStart || r.Header.Kind != uint8(tc.kind) {
-				t.Fatalf("incorrect decision at round %d, window %d, kind %d", latest, r.Body.DecisionWindowStart, r.Header.Kind)
+			if latest != 2 || r.Decision.DecisionWindowStart != expectedStart || r.Header.Kind != uint8(tc.kind) {
+				t.Fatalf("incorrect decision at round %d, window %d, kind %d", latest, r.Decision.DecisionWindowStart, r.Header.Kind)
 			}
 			unsigned, err := r.ReplayInputs()
 			if err != nil {

@@ -56,6 +56,8 @@ try {
     METIS_MIXED_HISTORY: "",
     METIS_L1_SOURCES: "",
     METIS_REQUEST_HISTORY_EXPORT: "",
+    METIS_PRODUCTION_EXPORT: "",
+    METIS_FULL_KEY_EXPIRY: "",
   };
   const outputs = ["genesis_state.json"];
   const rebuild = process.argv.includes("--offline");
@@ -141,6 +143,11 @@ try {
       "^(" +
         [
           ...requests,
+          "TestValidatorColdStart",
+          "TestMixedProduction",
+          "TestValidatorReentry",
+          "TestConcentratedKeySettlement",
+          "TestKeyExpiryWithWithdrawals",
           "TestFullBlockStateInterval",
           "TestExecutionBlockSize",
           "TestExecutionHashArchive",
@@ -151,6 +158,8 @@ try {
       env: {
         ...env,
         METIS_REQUEST_HISTORY_EXPORT: join(work, "requests"),
+        METIS_PRODUCTION_EXPORT: join(work, "production"),
+        METIS_REENTRY_EXPORT: work,
         METIS_MAX_RECORD_BLOBS: maximumBlobs,
         METIS_EXECUTION_VECTOR_EXPORT: work,
         METIS_FULL_BLOCK_EXPORT: join(work, blocks[0]),
@@ -244,6 +253,7 @@ try {
   ]) {
     copyFileSync(join(work, file), join(vectors, "execution-parameters", file));
   }
+  copyFileSync(join(work, "reentry.blob.gz"), join(vectors, "da/reentry.blob.gz"));
   copyFileSync(maximumBlobs, join(vectors, "da/maximum-record-blobs.json"));
   for (const name of blocks) {
     const destination = join(vectors, name);
@@ -253,7 +263,7 @@ try {
       copyFileSync(join(witnessExport, name, file), join(destination, file));
     }
   }
-  for (const name of ["requests", "origin-queue-minbond", "minbond-interval"]) {
+  for (const name of ["requests", "production", "origin-queue-minbond", "minbond-interval"]) {
     cpSync(join(work, name), join(vectors, name), { recursive: true });
   }
   for (const file of outputs) copyFileSync(join(work, file), join(vectors, file));

@@ -101,7 +101,7 @@ type origin struct {
 type sequencer = state.SequencerRole
 type bond = state.Bond
 type discipline = state.Discipline
-type economics struct{ SlashGwei, FixedRewardGwei, JailSeconds, WithdrawalDelaySeconds, KeyRevealTimeout uint64 }
+type economics struct{ SlashBPS, FixedRewardGwei, JailSeconds, WithdrawalDelaySeconds, KeyRevealTimeout uint64 }
 type auction struct{ MinBondGwei, MaxBidGwei, MaxBondGwei, MaxBondBoostBPS uint64 }
 type custody = state.Custody
 type queues struct{ FIFOHead, FIFOTail, NextWithdrawalIndex uint64 }
@@ -131,7 +131,7 @@ func projection(a l1source.Anchor, authority l1source.Authority) origin {
 	return origin{a.Number, a.Time, a.Execution, a.State, authority.Genesis, a.AuthenticationVersion}
 }
 func (m Manifest) registration() []uint64 {
-	var reg []uint64
+	reg := make([]uint64, 0, len(m.Sequencers))
 	for j := range m.Sequencers {
 		if m.Migration == nil || m.Migration.HistoricalExitRefs[uint64(j)] == "" {
 			reg = append(reg, uint64(j))
@@ -164,7 +164,9 @@ func (m Manifest) validateMembers() (*big.Int, error) {
 	}
 	totalBond := new(big.Int)
 	keys := map[protocol.Hash]bool{validator.ID(network): true}
-	eligible := false
+	if m.Sequencers == nil {
+		return nil, errors.New("explicit Sequencers array required")
+	}
 	for i, member := range m.Sequencers {
 		key := member.signingKey()
 		digest := protocol.SequencerGenesisProofDigest(network, uint64(i), member.Owner, member.Beneficiary, key)
@@ -180,16 +182,12 @@ func (m Manifest) validateMembers() (*big.Int, error) {
 		if m.Migration == nil && member.BondGwei < m.MinBondGwei {
 			return nil, errors.New("genesis bond below minimum")
 		}
-		eligible = eligible || member.BondGwei >= m.MinBondGwei && (m.Migration == nil || m.Migration.HistoricalExitRefs[uint64(i)] == "")
 		totalBond.Add(totalBond, new(big.Int).SetUint64(member.BondGwei))
 	}
 	if len(m.registration()) > protocol.MaxSequencers {
 		return nil, errors.New("genesis registration limit exceeded")
 	}
-	if !eligible {
-		return nil, errors.New("no eligible genesis bidder")
-	}
-	if !state.ValidAuction(m.MinBondGwei, m.MaxBidGwei, m.Economics.SlashGwei, m.MaxBondGwei, m.MaxBondBoostBPS) {
+	if !state.ValidAuction(m.MinBondGwei, m.MaxBidGwei, m.Economics.SlashBPS, m.MaxBondGwei, m.MaxBondBoostBPS) {
 		return nil, errors.New("invalid genesis auction parameters")
 	}
 	return totalBond, nil
@@ -242,7 +240,6 @@ func native(m Manifest, a l1source.Anchor, authority l1source.Authority) ([]Reco
 		{state.CustodyNamespace, nil, &custody{BondGwei: totalBond.Uint64(), BidBalanceGwei: m.bidTotal().Uint64(), RewardPoolGwei: m.RewardPoolGwei, UnpaidPrincipalGwei: unpaid}},
 		{state.QueueNamespace, nil, &queues{FIFOTail: uint64(len(due))}},
 		{sourceAnchor, nil, anchorRecord(a, authority)},
-		{state.LastIndexNamespace, nil, &struct{ LastIndex uint64 }{uint64(len(m.Sequencers)) - 1}},
 		{state.HeapNamespace, nil, &struct{ HeapSize uint64 }{uint64(len(pending))}},
 		{state.HubConsumptionNamespace, nil, &struct{ ConsumedSequence uint64 }{uint64(len(due) + len(pending))}},
 		{state.PendingKeyCountNamespace, nil, new(uint64)},
@@ -251,6 +248,9 @@ func native(m Manifest, a l1source.Anchor, authority l1source.Authority) ([]Reco
 		{state.DANamespace, nil, &m.DA},
 		{state.ExecutionNamespace, nil, &initialExecutionParameters},
 		{initialSupply, nil, &struct{ InitialSupplyGwei uint64 }{m.SupplyGwei}},
+	}
+	if len(m.Sequencers) > 0 {
+		entries = append(entries, nativeEntry{state.LastIndexNamespace, nil, new(uint64(len(m.Sequencers)) - 1)})
 	}
 	registered := map[protocol.Hash]bool{validatorID: true}
 	for i := range m.Sequencers {

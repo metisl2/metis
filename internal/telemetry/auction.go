@@ -27,6 +27,11 @@ func (n *Node) Availability(head protocol.Head) *AuctionAvailability {
 // ObserveRoster takes ownership of one jail deadline per recoverable sequencer.
 func (n *Node) ObserveRoster(head protocol.Head, registered int, jailUntil []uint64) {
 	current := &AuctionAvailability{parent: head, Registered: registered, Recoverable: len(jailUntil), jailUntil: jailUntil}
+	for _, until := range jailUntil {
+		if until > head.Time && (current.EarliestJailExpiry == 0 || until < current.EarliestJailExpiry) {
+			current.EarliestJailExpiry = until
+		}
+	}
 	old := n.availability.Swap(current)
 	if old != nil && old.Registered == current.Registered && old.Recoverable == current.Recoverable {
 		return
@@ -37,9 +42,9 @@ func (n *Node) ObserveRoster(head protocol.Head, registered int, jailUntil []uin
 	}
 	switch current.Recoverable {
 	case 0:
-		log.Error("no recoverable sequencers, retain common head and coordinate network recovery")
+		log.Info("no recoverable sequencers, Validator production applies after prior duties resolve")
 	case 1:
-		log.Warn("last recoverable sequencer, exit, withdrawal or penalty risks a halt")
+		log.Warn("last recoverable sequencer, monitor eligibility and production source")
 	default:
 		log.Info("sequencer availability updated")
 	}

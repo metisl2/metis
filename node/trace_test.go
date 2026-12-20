@@ -34,7 +34,7 @@ func TestTraceBlockHashHistory(t *testing.T) {
 	clock := testClock(genesis.Time)
 	install := func(txs ...[]byte) protocol.Head {
 		t.Helper()
-		raw, err := n.Produce(ctx, &clock, validator, sequencer, protocol.Input{BidGwei: 1, Transactions: txs})
+		raw, err := n.Produce(ctx, &clock, validator, sequencer, protocol.Quote{BidGwei: 1, Transactions: txs})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -137,7 +137,7 @@ func checkNormalEnvironment(t *testing.T, f *requestHistory) {
 	// Return PREVRANDAO as a word. Nonzero takes the reverting branch.
 	probe := common.FromHex("4480156009575f5ffd5b60015f555f5260205ff3")
 	tx := f.resourceTx(0, 500000, nil, probe)
-	input := protocol.Input{BidGwei: 1, Transactions: [][]byte{tx}}
+	input := protocol.Quote{BidGwei: 1, Transactions: [][]byte{tx}}
 	parent := f.el()
 	var hashes [2]common.Hash
 	for i := range hashes {
@@ -181,7 +181,7 @@ func checkNormalEnvironment(t *testing.T, f *requestHistory) {
 		bad := types.CopyHeader(correct)
 		change(bad)
 		frozen := f.n.frozenExecution()
-		if _, err := f.n.round().BeginNormal(&frozen, bad, open.Height, 0, 1); err == nil {
+		if _, err := f.n.round().BeginNormal(&frozen, bad, open.Height, &protocol.Bid{SequencerIndex: 0, Amount: 1}); err == nil {
 			t.Fatalf("accepted wrong header %s", bad.Hash())
 		}
 	}
@@ -223,7 +223,7 @@ func checkNormalEnvironment(t *testing.T, f *requestHistory) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := f.n.auction().SignBid(ctx, &f.clock, f.other, &protocol.AuctionRecord{Open: shared}, 0, protocol.Input{BidGwei: 1}); err == nil || err.Error() != "wrong sequencer signer" {
+	if err := f.n.auction().SignBid(ctx, &f.clock, f.other, &protocol.AuctionRecord{Open: shared}, 0, protocol.Quote{BidGwei: 1}); err == nil || err.Error() != "wrong sequencer signer" {
 		t.Fatalf("shared payout authorized wrong signer: %v", err)
 	}
 	f.normal()

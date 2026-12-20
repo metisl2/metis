@@ -3,7 +3,7 @@ use crate::{
     Hash, HeaderRoot, ProtocolVersion, SignaturePolicy, SignatureProofVersion, SigningKey,
     derive_block_id,
     key_reveal::{KeyRevealSidecar, MAX_KEY_REVEALS_PER_CANDIDATE},
-    normal::{BASE_REPLAY_SIGNATURE_COUNT, ReplayInputs},
+    normal::{MAX_REPLAY_SIGNATURE_COUNT, ReplayInputs},
 };
 use alloy_primitives::{B256, Keccak256, keccak256};
 use anyhow::{Context, Result, ensure};
@@ -100,8 +100,7 @@ pub fn initial_auth_list_commitment(
 
 pub fn append_auth_height(prior: B256, height: u64, roots: &[[u8; 32]]) -> Result<B256> {
     ensure!(
-        (BASE_REPLAY_SIGNATURE_COUNT
-            ..=BASE_REPLAY_SIGNATURE_COUNT + usize::from(MAX_KEY_REVEALS_PER_CANDIDATE))
+        (1..=MAX_REPLAY_SIGNATURE_COUNT + usize::from(MAX_KEY_REVEALS_PER_CANDIDATE))
             .contains(&roots.len()),
         "invalid obligation count"
     );
@@ -172,15 +171,15 @@ impl<'a> SignatureBatchVerifier<'a> {
         ensure!(
             height <= self.expected.end_height
                 && inputs.header.height == height
-                && inputs.open.height == height
+                && inputs.body.context.height == height
                 && inputs.header.network_instance_id == self.expected.network_instance_id.0
-                && inputs.open.network_instance_id == self.expected.network_instance_id.0
-                && inputs.open.protocol_version == self.expected.protocol_version
+                && inputs.body.context.network_instance_id == self.expected.network_instance_id.0
+                && inputs.body.context.protocol_version == self.expected.protocol_version
                 && inputs.header.parent_id == self.parent.0
-                && inputs.open.parent.block_id == self.parent.0
+                && inputs.body.context.parent.block_id == self.parent.0
                 && self
                     .parent_time
-                    .is_none_or(|time| time == inputs.open.parent.time),
+                    .is_none_or(|time| time == inputs.body.context.parent.time),
             "record outside signature context"
         );
         inputs.verify_scheduled_time(self.schedule)?;
@@ -192,7 +191,7 @@ impl<'a> SignatureBatchVerifier<'a> {
         );
         for ((statement, key), signature) in statements.iter().zip(keys).zip(signatures) {
             ensure!(
-                key.id(inputs.open.network_instance_id) == statement.key_id,
+                key.id(inputs.body.context.network_instance_id) == statement.key_id,
                 "signature witness KeyID mismatch"
             );
             ensure!(

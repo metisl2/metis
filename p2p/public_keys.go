@@ -44,7 +44,7 @@ func validatePublicKeyLookup(refs []protocol.KeyRecord) error {
 }
 
 func (h *Host) ServePublicKeys(ctx context.Context, public bool, lookup func(protocol.KeyRecord) ([]byte, error)) {
-	allow := func(id peer.ID) bool { return h.PublicKeyPeer(id, public) }
+	allow := func(id peer.ID) bool { return h.KeyMaterialPeer(id, public) }
 	h.handleStream(ctx, PublicKeysByID, allow, func(ctx context.Context, stream network.Stream) error {
 		return h.serve(ctx, stream, PublicKeysByID, func(_ context.Context, id peer.ID, raw []byte) ([]byte, error) {
 			if !allow(id) {

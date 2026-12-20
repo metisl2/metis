@@ -193,7 +193,7 @@ try {
     [
       manifest.MinBondGwei,
       manifest.MaxBidGwei,
-      manifest.Economics.SlashGwei,
+      manifest.Economics.SlashBPS,
       manifest.MaxBondGwei,
       manifest.MaxBondBoostBPS,
     ].map(BigInt),

@@ -16,6 +16,7 @@ func devnetCommand() *cobra.Command {
 
 	initCmd := &cobra.Command{Use: "init", Short: "Initialize the development network identities", Args: cobra.NoArgs}
 	initDir, initPublic := devnetModeFlags(initCmd, "network root", "initialize the public development network")
+	gatewayCount := initCmd.Flags().Int("gateways", 2, "distinct Gateway nodes (one or two private, two public)")
 	basePort := initCmd.Flags().String("base-port", "", "first loopback port (core 24700, public 24900)")
 	initCmd.RunE = func(*cobra.Command, []string) error {
 		base := 24700
@@ -29,7 +30,7 @@ func devnetCommand() *cobra.Command {
 				return err
 			}
 		}
-		return devnet.InitNetwork(devnetDir(*initDir, *initPublic), base, *initPublic)
+		return devnet.InitNetwork(devnetDir(*initDir, *initPublic), base, *initPublic, *gatewayCount)
 	}
 
 	run := &cobra.Command{Use: "run", Short: "Start a development network member", Args: cobra.NoArgs}

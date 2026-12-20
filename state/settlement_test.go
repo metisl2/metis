@@ -10,15 +10,15 @@ import (
 
 func TestEndBlockRewards(t *testing.T) {
 	for _, tc := range []struct{ pool, bid, pay uint64 }{{0, 0, 0}, {9, 0, 0}, {10, 90, 10}, {11, 100, 10}} {
-		p := BidState{Tree: *New(protocol.NetworkInstanceID{}), MinBond: 1000, MaxBondGwei: 10000, MaxBid: 200, FixedReward: 10, Validator: Address{2}, Members: map[uint64]Member{0: {Permission: true, Beneficiary: Address{1}, ActiveGwei: 1000, BidBalanceGwei: 200}}, Custody: Custody{BondGwei: 1000, BidBalanceGwei: 200, RewardPoolGwei: tc.pool}, Registered: []uint64{0}}
+		p := BidState{HasSequencerIndex: true, Tree: *New(protocol.NetworkInstanceID{}), MinBond: 1000, MaxBondGwei: 10000, MaxBid: 200, FixedReward: 10, Validator: Address{2}, Members: map[uint64]Member{0: {Permission: true, Beneficiary: Address{1}, ActiveGwei: 1000, BidBalanceGwei: 200}}, Custody: Custody{BondGwei: 1000, BidBalanceGwei: 200, RewardPoolGwei: tc.pool}, Registered: []uint64{0}}
 		if err := p.storePendingKeySequences(PendingKeySequences{}, 0); err != nil {
 			t.Fatal(err)
 		}
-		s, w, err := p.BeginNormal(0, 0, 1)
+		s, w, err := p.BeginNormal(&protocol.Bid{SequencerIndex: 0, Amount: 0}, 1)
 		if err != nil || len(w) != 0 {
 			t.Fatal(err, w)
 		}
-		out, err := s.EndNormal(RequestContext{Parent: &p, Height: 1, ExecutionHeight: 1}, 0, tc.bid, nil)
+		out, err := s.EndNormal(RequestContext{Parent: &p, Height: 1, ExecutionHeight: 1}, &protocol.Bid{SequencerIndex: 0, Amount: tc.bid}, nil)
 		if err != nil || out.Rewards.BidGwei != tc.bid || out.Rewards.PaidFixedRewardGwei != tc.pay || out.Rewards.Coinbase[0] != 1 || out.Rewards.ValidatorBeneficiary[0] != 2 || s.Custody.BondGwei != 1000 || s.Members[0].ActiveGwei != 1000 || s.Custody.BidBalanceGwei != 200-tc.bid || s.Members[0].BidBalanceGwei != 200-tc.bid || s.Custody.RewardPoolGwei != tc.pool-tc.pay || p.Members[0].BidBalanceGwei != 200 {
 			t.Fatal(tc, out, err)
 		}
@@ -67,7 +67,7 @@ func TestPoolFundingAtEndBlock(t *testing.T) {
 			t.Fatal(err)
 		}
 		root := p.Tree.Root()
-		s, _, err := p.BeginNormal(1, 0, 1)
+		s, _, err := p.BeginNormal(&protocol.Bid{SequencerIndex: 1, Amount: 0}, 1)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -77,7 +77,7 @@ func TestPoolFundingAtEndBlock(t *testing.T) {
 			fund.Sequence, fund.GweiAmount = 2, tc.second
 			prefix = append(prefix, fund)
 		}
-		out, err := s.EndNormal(keyRequestContext(&p), 1, 0, prefix)
+		out, err := s.EndNormal(keyRequestContext(&p), &protocol.Bid{SequencerIndex: 1, Amount: 0}, prefix)
 		if p.Tree.Root() != root || p.ConsumedSequence != 0 || p.Custody.RewardPoolGwei != tc.pool {
 			t.Fatal("candidate changed parent")
 		}
@@ -97,7 +97,7 @@ func TestPoolFundingAtEndBlock(t *testing.T) {
 // Start each mixed case from the same authenticated FIFO and pending penalty.
 func TestSettlementExamples(t *testing.T) {
 	p := newKeyRequestState(t)
-	p.MinBond, p.MaxBondGwei, p.FixedReward, p.SlashGwei = 100, 1000, 10, 2
+	p.MinBond, p.MaxBondGwei, p.FixedReward, p.SlashBPS = 100, 1000, 10, 2
 	p.Validator = Address{4}
 	p.Registered = []uint64{0, 1}
 	winner, other := p.Members[1], p.Members[1]
@@ -114,7 +114,7 @@ func TestSettlementExamples(t *testing.T) {
 	root := p.Tree.Root()
 	run := func(parent BidState, h, bid uint64, requests ...protocol.HubRequest) BidState {
 		t.Helper()
-		next, w, err := parent.BeginNormal(0, bid, h)
+		next, w, err := parent.BeginNormal(&protocol.Bid{SequencerIndex: 0, Amount: bid}, h)
 		must(t, err)
 		if h == 2 && (len(w) != 1 || w[0].Amount != 7 || w[0].Index != 0 || w[0].Validator != 1 || w[0].Address != requestOwner) || h == 3 && len(w) != 0 {
 			t.Fatal(h, w)
@@ -125,7 +125,7 @@ func TestSettlementExamples(t *testing.T) {
 		}
 		ctx := keyRequestContext(&parent)
 		ctx.Height, ctx.ExecutionHeight = h, h
-		out, err := next.EndNormal(ctx, 0, bid, requests)
+		out, err := next.EndNormal(ctx, &protocol.Bid{SequencerIndex: 0, Amount: bid}, requests)
 		must(t, err)
 		if out.Rewards.BidGwei != bid || out.Rewards.PaidFixedRewardGwei != 10 || p.Tree.Root() != root || len(out.Identities) != 0 {
 			t.Fatal(out)
@@ -190,11 +190,11 @@ func TestSeparateFundingAndBid(t *testing.T) {
 			r := &tc.requests[i]
 			r.Sequence, r.Instance, r.EnqueuedHeight = uint64(i)+1, keyRequestNetwork, 1
 		}
-		s, _, err := p.BeginNormal(0, tc.bid, 1)
+		s, _, err := p.BeginNormal(&protocol.Bid{SequencerIndex: 0, Amount: tc.bid}, 1)
 		must(t, err)
 		ctx := keyRequestContext(&p)
 		ctx.ExecutionHeight = 1
-		out, err := s.EndNormal(ctx, 0, tc.bid, tc.requests)
+		out, err := s.EndNormal(ctx, &protocol.Bid{SequencerIndex: 0, Amount: tc.bid}, tc.requests)
 		must(t, err)
 		want := Custody{BondGwei: tc.active + 100, RewardPoolGwei: tc.pool, UnpaidPrincipalGwei: tc.pending, BidBalanceGwei: 2 - tc.bid}
 		if s.Custody != want || s.Members[0].ActiveGwei != tc.active || s.Members[0].BidBalanceGwei != want.BidBalanceGwei || out.Rewards.PaidFixedRewardGwei != 10 || out.ConsumedSequence != uint64(len(tc.requests)) || p.Tree.Root() != root {

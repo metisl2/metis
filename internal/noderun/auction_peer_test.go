@@ -61,7 +61,7 @@ func TestAuctionPeer(t *testing.T) {
 	}
 	s.pool.Telemetry = s.metrics
 	if cfg.Public {
-		if err := s.startPublic(ctx, cfg.Config); err != nil {
+		if err := s.startExchange(ctx, cfg.Config, true); err != nil {
 			t.Fatal(err)
 		}
 		defer func() {

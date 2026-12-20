@@ -48,8 +48,8 @@
     "SourceChainID": 761001,
     "SourceFinalTimestamp": 1795873882,
     "ToolCommit": "8c4faa6cc955b39f56189df893afdda2f93443da",
-    "TargetExecutionGenesisRoot": "0x60236455b74fe39124d0bcdcd2e9fbe2ce8f0b3eae4740b982c838d4e45b0020",
-    "StateDeltaReceipt": "0x2632c4ed24df17cfad34f9b67f744aefc733edff9ff4cbc3ef30827c4ed01675",
+    "TargetExecutionGenesisRoot": "0x360f941f59c0f9e9bca12f6d972706aa99b9c85b7a1841fc138cdac0374b59d0",
+    "StateDeltaReceipt": "0xad260821433d72a7b397d6fd9ff3bc099fc7ca94226efabec00b75a98ef6e22e",
     "ApprovedMappings": "0x0000000000000000000000000000000000000000000000000000000000000000",
     "WrappedMetisCodeHash": "0xcea5a3b6288194aea4394940c1c8078185ab163d286655da2f9b391eeb37a5b3"
   },
@@ -126,7 +126,7 @@
   "OperationsVaultOwner": "0xe57bfe9f44b819898f47bf37e5af72a0783e1141",
   "FeeLedgerOwner": "0xf1f6619b38a98d6de0800f1defc0a6399eb6d30c",
   "Economics": {
-    "SlashGwei": 100,
+    "SlashBPS": 50,
     "FixedRewardGwei": 1,
     "JailSeconds": 10,
     "WithdrawalDelaySeconds": 5,

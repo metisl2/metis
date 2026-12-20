@@ -2,7 +2,6 @@ package node
 
 import (
 	"bytes"
-	"errors"
 	"math/big"
 	"os"
 	"path/filepath"
@@ -18,7 +17,6 @@ import (
 	"github.com/metisl2/metis/internal/testgenesis"
 	"github.com/metisl2/metis/internal/testkeys"
 	"github.com/metisl2/metis/protocol"
-	"github.com/metisl2/metis/signer"
 	chainsnapshot "github.com/metisl2/metis/snapshot"
 	"github.com/metisl2/metis/state"
 )
@@ -103,7 +101,7 @@ func TestWeightedWinnerGovernance(t *testing.T) {
 	if err != nil || !ok || retired.PendingGwei != 99 || !retired.Exiting {
 		t.Fatal("historical member", err)
 	}
-	offers := []consensus.Offer{{Index: 0, Signer: f.seq, Input: protocol.Input{BidGwei: 100}}}
+	offers := []consensus.Offer{{Index: 0, Signer: f.seq, Input: protocol.Quote{BidGwei: 100}}}
 	for i, index := range []uint64{2, 17, 64} {
 		signer := sequencerSigner(t, t.TempDir(), []byte{102, 117, 90}[i])
 		t.Cleanup(func() {
@@ -111,7 +109,7 @@ func TestWeightedWinnerGovernance(t *testing.T) {
 				t.Error(err)
 			}
 		})
-		offers = append(offers, consensus.Offer{Index: index, Signer: signer, Input: protocol.Input{BidGwei: []uint64{98, 95, 90}[i]}})
+		offers = append(offers, consensus.Offer{Index: index, Signer: signer, Input: protocol.Quote{BidGwei: []uint64{98, 95, 90}[i]}})
 	}
 	for j, index := range []uint64{64, 2, 0} {
 		if j < 2 {
@@ -144,14 +142,11 @@ func TestEmptyRegistration(t *testing.T) {
 	f.normal(f.tx(3, common.Address(f.n.native.Members[1].Owner), 30000000, ""),
 		f.tx(3, hub, 0, "request", protocol.Exit, uint64(0), common.Address{}, uint64(0)),
 		f.tx(9, hub, 0, "request", protocol.Exit, uint64(1), common.Address{}, uint64(0)))
+	f.selfBuild()
+	f.selfBuild()
 	parent := f.n.Head()
-	for range 2 {
-		if _, err := f.n.ProduceAuction(t.Context(), &f.clock, f.val, nil); !errors.Is(err, signer.ErrAttemptClosed) {
-			t.Fatal(err)
-		}
-		if f.n.Head() != parent || len(f.n.native.Registered) != 0 {
-			t.Fatal("retry changed the empty parent")
-		}
+	if len(f.n.native.Registered) != 0 || !f.n.native.HasSequencerIndex || f.n.native.LastSequencerIndex != 1 {
+		t.Fatal("lost exited members")
 	}
 	q, err := f.n.native.QualificationInterval(f.clock.Now())
 	if err != nil || len(q.Public.Active) != 0 || q.Public.PreRoot != q.Public.PostRoot {
@@ -192,14 +187,16 @@ func TestJailExpiryOpen(t *testing.T) {
 	if requestAt(t, f.n.native, 3).Status != state.Rejected || len(f.n.native.ActiveSequencerIndices(deadline-1)) != 0 || f.n.native.Members[1].JailUntil != deadline || f.clock.Now() >= deadline {
 		t.Fatal("revoked or changed jail of last recoverable member")
 	}
-	if _, err := f.n.ProduceAuction(t.Context(), &f.clock, f.val, nil); !errors.Is(err, signer.ErrAttemptClosed) || f.n.Head() != parent {
-		t.Fatal("empty retry", err)
+	f.clock = testClock(deadline - 1)
+	if built := f.selfBuild(); built.BuildContext().OpenTime != deadline-1 || built.BuildContext().Parent != parent {
+		t.Fatal("incorrect jailed production")
 	}
+	parent = f.n.Head()
 	f.clock = testClock(deadline)
 	f.outcome(protocol.Normal, 1, f.other)
-	record, err := protocol.DecodeRecord(f.steps[3].Record)
-	if err != nil || record.Open.OpenTime != deadline || record.Open.Parent != parent || record.Open.Attempt != 2 || f.n.native.Members[1].JailUntil != deadline {
-		t.Fatal("signed retry at jail expiry", err)
+	record, err := protocol.DecodeRecord(f.steps[4].Record)
+	if err != nil || record.Open.OpenTime != deadline || record.Open.Parent != parent || record.Open.Attempt != 1 || f.n.native.Members[1].JailUntil != deadline {
+		t.Fatal("signed auction at jail expiry", err)
 	}
 }
 

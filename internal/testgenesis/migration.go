@@ -19,7 +19,11 @@ import (
 
 func Migrated(t testing.TB) (*genesis.Image, string) {
 	t.Helper()
-	const vector = "../spec/testvectors/migration/network"
+	return MigrationFrom(t, "../spec/testvectors/migration/network")
+}
+
+func MigrationFrom(t testing.TB, vector string) (*genesis.Image, string) {
+	t.Helper()
 	network := t.TempDir()
 	dest, err := os.OpenRoot(network)
 	if err != nil {
@@ -39,7 +43,7 @@ func Migrated(t testing.TB) (*genesis.Image, string) {
 			t.Fatal(err)
 		}
 	}
-	f, err := os.Open(filepath.Join(vector, "execution.json.gz"))
+	f, err := os.DirFS(vector).Open("execution.json.gz")
 	if err != nil {
 		t.Fatal(err)
 	}

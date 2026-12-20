@@ -92,7 +92,7 @@ func TestJailDurationBoundary(t *testing.T) {
 		if d > MaxDurationSeconds {
 			continue
 		}
-		s, err := p.ApplyDiscipline(1, 1000, protocol.NoReveal)
+		s, err := p.ApplyDiscipline(1, 0, 1000, protocol.NoReveal)
 		if err != nil || !s.IsRegistered(1) {
 			t.Fatal(err)
 		}
@@ -105,13 +105,13 @@ func TestJailDurationBoundary(t *testing.T) {
 			t.Fatal("expiry changed parent", d)
 		}
 	}
-	if _, err := p.ApplyDiscipline(1, math.MaxUint64, protocol.NoReveal); err == nil {
+	if _, err := p.ApplyDiscipline(1, 0, math.MaxUint64, protocol.NoReveal); err == nil {
 		t.Fatal("wrapped jail")
 	}
 }
 
 func TestAuctionParameterGroup(t *testing.T) {
-	for _, v := range [][5]uint64{{0, 200, 0, 1000, 0}, {100, 0, 1, 1000, 0}, {100, 200, 101, 1000, 0}, {100, 200, 100, 100, 0}, {100, 200, 1, 99, 1}, {100, 200, 1, 0, 0}, {100, 200, 1, 1000, 2001}, {100, 200, 1, 1000, 5000}} {
+	for _, v := range [][5]uint64{{0, 200, 0, 1000, 0}, {100, 0, 1, 1000, 0}, {100, 200, 10001, 1000, 0}, {100, 200, 100, 100, 0}, {100, 200, 1, 99, 1}, {100, 200, 1, 0, 0}, {100, 200, 1, 1000, 2001}, {100, 200, 1, 1000, 5000}} {
 		p := newKeyRequestState(t)
 		if p.parameters(2, v) || p.MinBond != 1 || p.MaxBondGwei != 10 {
 			t.Fatal(v)
@@ -119,8 +119,8 @@ func TestAuctionParameterGroup(t *testing.T) {
 	}
 	for _, boost := range []uint64{0, 1000, 1999, 2000} {
 		p := newKeyRequestState(t)
-		for _, slash := range []uint64{0, 100} {
-			if !p.parameters(2, [5]uint64{100, 200, slash, 101, boost}) || p.MaxBondBoostBPS != boost || p.SlashGwei != slash {
+		for _, slash := range []uint64{0, 100, 10000} {
+			if !p.parameters(2, [5]uint64{100, 200, slash, 101, boost}) || p.MaxBondBoostBPS != boost || p.SlashBPS != slash {
 				t.Fatal(boost, slash)
 			}
 		}
@@ -169,10 +169,10 @@ func TestLastSequencerAvailability(t *testing.T) {
 	raise.Sequence = 1
 	exit := protocol.HubRequest{Instance: keyRequestNetwork, Sequence: 2, EnqueuedHeight: 1, Entity: 1, Kind: protocol.Exit, Applicant: requestOwner}
 	s, _ = consumeKeyRequestBlock(t, p, nil, raise, exit)
-	if len(s.Registered) != 0 || s.MinBond != 100 {
-		t.Fatal("exit or final eligibility check")
+	if len(s.Registered) != 0 || s.MinBond != 101 {
+		t.Fatal("empty final registration must permit the minimum increase")
 	}
-	assertKeyRequestStatus(t, &s, 1, Rejected)
+	assertKeyRequestStatus(t, &s, 1, Accepted)
 	assertKeyRequestStatus(t, &s, 2, Accepted)
 }
 
@@ -235,17 +235,17 @@ func TestLastPermanentIndex(t *testing.T) {
 		{Sequence: 2, Algorithm: 1, KeyID: second.KeyID},
 	})
 	assertKeyRequestStatus(t, &s, 1, Accepted)
-	assertKeyRequestStatus(t, &s, 2, Rejected)
+	assertRejection(t, &s, 2, 6, "INDEX_EXHAUSTED")
 	if s.LastSequencerIndex != math.MaxUint64 || !slices.Equal(s.Registered, []uint64{1, math.MaxUint64}) || s.Members[math.MaxUint64].Key.KeyID != first.KeyID {
 		t.Fatal("last allocation", s.Registered)
 	}
 	s, _ = consumeKeyRequestBlock(t, s, nil, keyRequest(3, protocol.CreateSequencer, 5))
-	assertKeyRequestStatus(t, &s, 3, Rejected)
-	next, _, err := s.BeginNormal(math.MaxUint64, 0, 4)
+	assertRejection(t, &s, 3, 6, "INDEX_EXHAUSTED")
+	next, _, err := s.BeginNormal(&protocol.Bid{SequencerIndex: math.MaxUint64, Amount: 0}, 4)
 	must(t, err)
 	ctx := keyRequestContext(&s)
 	ctx.ExecutionHeight = 4
-	_, err = next.EndNormal(ctx, math.MaxUint64, 0, nil)
+	_, err = next.EndNormal(ctx, &protocol.Bid{SequencerIndex: math.MaxUint64, Amount: 0}, nil)
 	must(t, err)
 	if next.Custody.BondGwei != 100 || next.LastSequencerIndex != math.MaxUint64 {
 		t.Fatal("settlement after exhaustion")

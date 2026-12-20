@@ -51,7 +51,7 @@ func TestSeededKeyRevealDifferential(t *testing.T) {
 		t.Helper()
 		refs, sidecars := revealInputs(t, f.n.image.NetworkInstanceID(), reveals)
 		coinbase := common.Address(f.n.native.Members[index].Beneficiary)
-		f.block(consensus.Offer{Index: index, Signer: signer, KeyRevealWitnesses: sidecars, Input: protocol.Input{
+		f.block(consensus.Offer{Index: index, Signer: signer, KeyRevealWitnesses: sidecars, Input: protocol.Quote{
 			BidGwei: 1, KeyReveals: refs, Transactions: txs,
 		}})
 		f.captureAccessList()
@@ -150,7 +150,7 @@ func TestSeededKeyRevealDifferential(t *testing.T) {
 	// Vary funded principal and sponsor Tips reproducibly. The first two
 	// applicants reveal the same key, while the remaining requests expire.
 	var txs [][]byte
-	applicants := rng.Perm(state.MaxPendingKeyRequests)
+	applicants := rng.Perm(protocol.MaxRequestPrefix)
 	const firstApplicant = 40
 	for i, applicant := range applicants {
 		operator := byte(10 + i)
@@ -161,7 +161,7 @@ func TestSeededKeyRevealDifferential(t *testing.T) {
 		txs = append(txs, f.txWei(3, escrow, big.NewInt(1+rng.Int64N(127)), "increaseKeyRevealTip", uint64(i+2)))
 	}
 	observe(nil, txs...)
-	if count, err := f.replica.native.PendingKeyCount(); err != nil || count != state.MaxPendingKeyRequests {
+	if count, err := f.replica.native.PendingKeyCount(); err != nil || count != protocol.MaxRequestPrefix {
 		t.Fatalf("pending capacity: %d, %v", count, err)
 	}
 	observe([]revealFixture{f.reveal(2, key(10)), f.reveal(3, key(10))},

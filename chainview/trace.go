@@ -90,10 +90,10 @@ func (n *View) normalReplayState(ctx context.Context, chain execution.Chain, h *
 	if err != nil {
 		return nil, nil, frozen, fmt.Errorf("trace installed record unavailable: %w", err)
 	}
-	if record.Header.ExecutionHash != h.Hash() || record.Open.Parent.ExecutionHash != h.ParentHash {
+	if record.Header.ExecutionHash != h.Hash() || record.BuildContext().Parent.ExecutionHash != h.ParentHash {
 		return nil, nil, frozen, errors.New("trace history differs from installed block")
 	}
-	native, err := n.backend.NativeAtHead(record.Open.Parent)
+	native, err := n.backend.NativeAtHead(record.BuildContext().Parent)
 	if err != nil {
 		return nil, nil, frozen, err
 	}
@@ -167,7 +167,7 @@ func (n *View) publicationAt(h *types.Header) (common.Hash, error) {
 	if r.Header.ExecutionHash != h.Hash() {
 		return common.Hash{}, errors.New("source execution block mismatch")
 	}
-	return r.Open.PublicationPlan, nil
+	return r.BuildContext().PublicationPlan, nil
 }
 
 // SystemCalls traces the installed Metis system calls for one consensus height.

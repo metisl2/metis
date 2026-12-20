@@ -92,6 +92,8 @@ The signing-slot key starts with `u8(purpose) + BE64(H) + scope`. Each scope fie
 
 The table entry `deliveryKey` is expanded to `"received/" + BE64(H) + 0x03 + BE64(recoveryRound)`, where `0x03` corresponds to `SelectionSigning`. In the table, `gatewayBytes` represents the original bytes of the relay `peer.ID`.
 
+The CL database stores the strongest authenticated next-height auction observation at `observed-next-auction` as an SSZ `PublicAuction`. This includes a direct SignedOpen received before its plan and a signed Selection admitted for delivery without a public announcement. A repeated Open cannot replace its Selection. Resuming production requires a matching local signing journal. Signed imports and verified ranges compare the observation before atomically deleting it with the new CommonHead. Incomplete or unverified ranges leave it in place. A conflict retains the previous head and evidence.
+
 The CL database also uses the delivery authorization key layout to retain authenticated Notices and their signed Open and Selection. These local observations survive installation and restart, including Notices produced locally or received over direct delivery. Signed history export, unsigned Replay and proof inputs omit this journal.
 
 | Key Bytes | Value Encoding and Use | Source Code |

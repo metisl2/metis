@@ -61,7 +61,7 @@ func TestLoadedGateway(t *testing.T) {
 	if s.pool != nil {
 		s.pool.Telemetry = s.metrics
 	}
-	if err = s.startPublic(ctx, cfg.Config); err != nil {
+	if err = s.startExchange(ctx, cfg.Config, true); err != nil {
 		t.Fatal(err)
 	}
 	defer func() { stop(); s.workers.Wait(); _ = s.mesh.Routing.Close() }()

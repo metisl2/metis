@@ -62,7 +62,7 @@ func TestResultBodyVectors(t *testing.T) {
 		if err := protocol.UnmarshalSSZ(&body, raw); err != nil {
 			t.Fatal(err)
 		}
-		if body.DecisionWindowStart != v.Start || body.OpenRoot != hash(1) || body.ExecutionHash != hash(4) {
+		if body.Context.ExecutionTime != v.Start || body.Context.ValidatorKeyID != protocol.Hash(hash(1)) {
 			t.Fatal("decoded different Result fields")
 		}
 		actual, err := protocol.MarshalSSZ(&body)
@@ -148,13 +148,13 @@ func TestCompatibleDecisionWindow(t *testing.T) {
 }
 
 func TestResultBodyEqual(t *testing.T) {
-	missing := protocol.ResultBody{Predicate: protocol.InvalidKeyRevealPredicate}
-	invalid := protocol.ResultBody{
+	missing := protocol.AuctionDecision{Predicate: protocol.InvalidKeyRevealPredicate}
+	invalid := protocol.AuctionDecision{
 		Predicate: protocol.InvalidKeyRevealPredicate,
 		Evidence: protocol.DecisionEvidence{Variant: protocol.KeyRevealFaultEvidenceSelector,
 			Data: protocol.KeyRevealFaultLocator{Index: protocol.MaxKeyRevealsPerCandidate, Stage: protocol.KeyRevealFaultPoP}},
 	}
-	for _, body := range []protocol.ResultBody{missing, invalid} {
+	for _, body := range []protocol.AuctionDecision{missing, invalid} {
 		if !body.Equal(body) {
 			t.Fatal("identical fields compared unequal")
 		}
@@ -182,7 +182,7 @@ func TestResultBodyEqual(t *testing.T) {
 		{"different slices", unknown, protocol.DecisionEvidence{Data: []byte{2}}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			a, b := protocol.ResultBody{Evidence: tc.left}, protocol.ResultBody{Evidence: tc.right}
+			a, b := protocol.AuctionDecision{Evidence: tc.left}, protocol.AuctionDecision{Evidence: tc.right}
 			if a.Equal(b) != tc.want || b.Equal(a) != tc.want {
 				t.Fatalf("expected equality in both directions to be %v", tc.want)
 			}

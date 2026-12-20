@@ -15,6 +15,7 @@ import (
 
 	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/da"
+	"github.com/metisl2/metis/internal/telemetry"
 	"github.com/metisl2/metis/protocol"
 	"github.com/metisl2/metis/storage"
 )
@@ -351,12 +352,6 @@ func (n *Node) installEvidenceRange(ctx context.Context, j protocol.SignaturePub
 	if j.EndHeight > n.head.H && (n.observed != nil || load == nil) {
 		return errors.New("signature install requires a clear observed head and complete suffix")
 	}
-	if j.EndHeight > n.head.H {
-		authorization, err := storage.LatestAuthorization(n.cl, n.head.H+1)
-		if err != nil || authorization != nil {
-			return errors.Join(err, errors.New("pending observed auction"))
-		}
-	}
 	if err := n.checkPendingRange(); err != nil {
 		return err
 	}
@@ -391,8 +386,52 @@ func (n *Node) installEvidenceRange(ctx context.Context, j protocol.SignaturePub
 	if err := n.checkRangeFinality(intent, a); err != nil {
 		return err
 	}
+	if j.EndHeight > n.head.H {
+		if err := n.checkRangeAuthorization(intent, a); err != nil {
+			return err
+		}
+	}
 	committing = true
 	return n.commitEvidenceRange(ctx, j, a, intent, keys)
+}
+
+// Compare only after the entire suffix and its proof or settlement have
+// authenticated the replay inputs. An unverified peer cannot cause a halt.
+func (n *Node) checkRangeAuthorization(intent rangeInstallIntent, proof *protocol.ProofArtifact) error {
+	observed, err := storage.ReadObservedAuction(n.cl)
+	if err != nil {
+		return err
+	}
+	latest, err := storage.LatestAuthorization(n.cl, n.head.H+1)
+	if err != nil {
+		return err
+	}
+	if observed == nil && latest == nil {
+		return nil
+	}
+	step, err := n.evidenceStep(n.head.H + 1)
+	if err != nil {
+		return err
+	}
+	var r protocol.ReplayRecord
+	if err = protocol.UnmarshalSSZ(&r, step.Record); err != nil {
+		return err
+	}
+	if r.Validator == nil && (observed == nil || !consensus.ConflictsWithResult(observed, r.Open, r.Selection, r.Decision.DecisionWindowStart)) &&
+		(latest == nil || latest.Open.Open == r.Open && latest.Selected.Selection == r.Selection && protocol.CompatibleDecisionWindow(r.Open, latest.Recovery.WindowStart(r.Selection), r.Decision.DecisionWindowStart)) {
+		return nil
+	}
+	raw, err := json.Marshal(struct {
+		Observed      *protocol.PublicAuction
+		Authorization *protocol.DeliveryAuthorization
+		Record        []byte
+		Range         rangeInstallIntent
+		Proof         *protocol.ProofArtifact
+	}{observed, latest, step.Record, intent, proof})
+	if err != nil {
+		return err
+	}
+	return n.haltOnConflict(raw)
 }
 
 // evidenceSpans are the heights each commitment of the evidence covers: every
@@ -546,7 +585,7 @@ func (n *Node) evidenceStep(height uint64) (rangeStep, error) {
 func (n *History) checkRangeKeys(input *EvidenceHeight, keys map[protocol.Hash]protocol.SigningKey) error {
 	r := &input.Record
 	if protocol.CommitResult(r.Header.Kind) == protocol.Normal {
-		if err := n.image.Schedule.CheckOpen(&r.Open); err != nil {
+		if err := n.image.Schedule.CheckProduction(r.BuildContext(), r.Open.Attempt); err != nil {
 			return err
 		}
 		obs, err := r.KeyRevealAuthStatements()
@@ -555,7 +594,7 @@ func (n *History) checkRangeKeys(input *EvidenceHeight, keys map[protocol.Hash]p
 		}
 		// A cached preimage proves availability only. All NORMAL reveals,
 		// including business rejections, require eligibility at inclusion.
-		enrollment := n.image.Schedule.Rules(r.Open.ProtocolVersion).Enrollment
+		enrollment := n.image.Schedule.Rules(r.BuildContext().ProtocolVersion).Enrollment
 		for _, o := range obs {
 			if !enrollment.Allows(o.Algorithm) {
 				return protocol.ErrUnsupportedSignatureAlgorithm
@@ -585,13 +624,13 @@ func (n *History) checkRangeKeys(input *EvidenceHeight, keys map[protocol.Hash]p
 func (work *Node) preflightReplay(ctx context.Context, input *EvidenceHeight, outbox *protocol.OutboxCheckpoint) (rangeStep, error) {
 	r := &input.Record
 	work.replaySource = nil
-	if len(input.Source) > 0 && r.Open.PublicationPlan == work.source.parentRoot {
+	if len(input.Source) > 0 && r.BuildContext().PublicationPlan == work.source.parentRoot {
 		return rangeStep{}, errors.New("unexpected history witness for inherited plan")
 	}
-	if err := work.prepareReplaySource(input.Source, r.Open.PublicationPlan); err != nil {
+	if err := work.prepareReplaySource(input.Source, r.BuildContext().PublicationPlan); err != nil {
 		return rangeStep{}, err
 	}
-	anchor, err := work.planned(r.Open.PublicationPlan)
+	anchor, err := work.planned(r.BuildContext().PublicationPlan)
 	if err != nil {
 		return rangeStep{}, err
 	}
@@ -609,7 +648,7 @@ func (work *Node) preflightReplay(ctx context.Context, input *EvidenceHeight, ou
 	if next.Head.E != work.head.E {
 		*outbox = next.Outbox
 		work.source.applied = work.source.parentRoot
-		work.source.parent, work.source.parentRoot = anchor, r.Open.PublicationPlan
+		work.source.parent, work.source.parentRoot = anchor, r.BuildContext().PublicationPlan
 		work.frozen.OriginStorageRoot = next.OriginStorageRoot
 		clear(work.verified)
 	}
@@ -825,12 +864,14 @@ func (n *Node) finishEvidenceRange(ctx context.Context, intent rangeInstallInten
 	if err := work.restoreRangeProgress(ctx, j.EndHeight); err != nil {
 		return err
 	}
+	var samples []productionSample
+	metrics := telemetry.From(ctx)
 	for work.head.H < intent.StagedThrough {
 		step, err := work.evidenceStep(work.head.H + 1)
 		if err != nil {
 			return err
 		}
-		if err := work.commitReplayStep(ctx, step, &intent); err != nil {
+		if err := work.commitReplayStep(ctx, step, &intent, &samples); err != nil {
 			return err
 		}
 		if n.afterSync != nil {
@@ -846,6 +887,9 @@ func (n *Node) finishEvidenceRange(ctx context.Context, intent rangeInstallInten
 	batch := n.cl.NewBatch()
 	defer batch.Close()
 	if err := n.indexRangeCoverage(batch, j, &intent); err != nil {
+		return err
+	}
+	if err := storage.ClearObservedAuction(batch); err != nil {
 		return err
 	}
 	if err := clearRangeSteps(batch); err != nil {
@@ -870,7 +914,13 @@ func (n *Node) finishEvidenceRange(ctx context.Context, intent rangeInstallInten
 		return err
 	}
 	n.installedState, n.source, n.frozen, n.verified = work.installedState, work.source, work.frozen, work.verified
-	return n.publishInstalledView()
+	if err := n.publishInstalledView(); err != nil {
+		return err
+	}
+	for _, sample := range samples {
+		sample.publish(metrics)
+	}
+	return nil
 }
 
 func (work *Node) restoreRangeProgress(ctx context.Context, end uint64) error {
@@ -897,7 +947,7 @@ func (work *Node) restoreRangeProgress(ctx context.Context, end uint64) error {
 	return nil
 }
 
-func (work *Node) commitReplayStep(ctx context.Context, step rangeStep, intent *rangeInstallIntent) error {
+func (work *Node) commitReplayStep(ctx context.Context, step rangeStep, intent *rangeInstallIntent, samples *[]productionSample) error {
 	if root := work.durablePathRoot(); root != work.head.ExecutionRoot {
 		if root != step.Head.ExecutionRoot {
 			return errors.New("unexpected pending signature path root")
@@ -914,7 +964,7 @@ func (work *Node) commitReplayStep(ctx context.Context, step rangeStep, intent *
 		return err
 	}
 	work.replaySource = nil
-	if err := work.prepareReplaySource(step.Source, r.Open.PublicationPlan); err != nil {
+	if err := work.prepareReplaySource(step.Source, r.BuildContext().PublicationPlan); err != nil {
 		return err
 	}
 	next, err := work.verifyAcceptedReplay(ctx, &r)
@@ -927,7 +977,7 @@ func (work *Node) commitReplayStep(ctx context.Context, step rangeStep, intent *
 	if err := work.installExecution(next); err != nil {
 		return err
 	}
-	if err := work.archiveTransition(next, r.Open.PublicationPlan, &r, nil, intent); err != nil {
+	if err := work.archiveTransition(next, r.BuildContext().PublicationPlan, &r, nil, intent); err != nil {
 		return err
 	}
 	rows := work.cl.NewBatch()
@@ -937,6 +987,9 @@ func (work *Node) commitReplayStep(ctx context.Context, step rangeStep, intent *
 		return err
 	}
 	next.native.Tree.EndTrace()
+	if telemetry.From(ctx) != nil {
+		*samples = append(*samples, sampleProduction(&r, work.native, next, work.frozen.Escrow))
+	}
 	work.advance(next)
 	return nil
 }
@@ -1025,7 +1078,7 @@ func (n *Node) CheckSignatureConflict(ctx context.Context, v protocol.SignatureP
 	if err != nil {
 		return err
 	}
-	source := n.image.Schedule.VersionAt(records[0].Open.ExecutionTime)
+	source := n.image.Schedule.VersionAt(records[0].BuildContext().ExecutionTime)
 	if j.NetworkInstanceID != n.image.NetworkInstanceID() || j.ProtocolVersion != source || j.StartHeight == 0 || j.EndHeight < j.StartHeight || j.EndHeight-j.StartHeight != uint64(len(records))-1 {
 		return errors.New("different network, version or interval")
 	}
@@ -1046,7 +1099,7 @@ func (n *Node) CheckSignatureConflict(ctx context.Context, v protocol.SignatureP
 		if err != nil {
 			return err
 		}
-		if prior.Header == r.Header || prior.Open.ValidatorKeyID != r.Open.ValidatorKeyID {
+		if prior.Header == r.Header || prior.BuildContext().ValidatorKeyID != r.BuildContext().ValidatorKeyID {
 			continue
 		}
 		// The installed role is authenticated by the native transition or the

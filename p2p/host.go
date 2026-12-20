@@ -72,8 +72,8 @@ func newCoreGate(gateways []peer.AddrInfo) (coreGate, error) {
 			gate[g.ID] = append(gate[g.ID], addr)
 		}
 	}
-	if len(gate) != 2 {
-		return nil, errors.New("two distinct gateways required")
+	if len(gate) < 1 || len(gate) > 2 {
+		return nil, errors.New("one or two distinct gateways required")
 	}
 	return gate, nil
 }

@@ -111,7 +111,7 @@ fn zstd_and_plain_record_share_replay_commitment() -> anyhow::Result<()> {
         .unwrap_err();
     assert_eq!(error.to_string(), "batch raw byte budget exceeded");
     let mut tampered = signed;
-    tampered.selection.signed_time += 1;
+    tampered.body.auction_mut().unwrap().selection.signed_time += 1;
     assert!(tampered.replay_inputs().verify_body_commitments().is_err());
     Ok(())
 }
@@ -147,7 +147,7 @@ fn maximum_signed_record_matches_geth_blobs() -> anyhow::Result<()> {
         if unrelated_signer.is_none() {
             unrelated_signer = signed.signer_keys.first().map(|key| {
                 (
-                    key.id(signed.open.network_instance_id),
+                    key.id(signed.body.context.network_instance_id),
                     key.algorithm,
                     key.public_key.to_vec(),
                 )
@@ -346,8 +346,7 @@ fn maximum_signed_record_matches_geth_blobs() -> anyhow::Result<()> {
         )
         .unwrap_err();
     assert!(
-        err.to_string()
-            .contains("batch replay commitment or terminal identity"),
+        err.to_string().contains("unattributable reveal bytes"),
         "{err}"
     );
     let mut swapped = blobs.clone();
@@ -655,20 +654,25 @@ fn backlog_ranges_bind_five_signed_records() -> anyhow::Result<()> {
             )?;
             let signed = ReplayRecord::decode_canonical(&record)?;
             assert_eq!(
-                signed.open.protocol_version,
+                signed.body.context.protocol_version,
                 metis_protocol::ProtocolVersion::V1
             );
             if h == first {
-                assert_eq!(manifest.start_execution_time, signed.open.execution_time);
+                assert_eq!(
+                    manifest.start_execution_time,
+                    signed.body.context.execution_time
+                );
             }
             if h == last {
-                assert_eq!(manifest.end_execution_time, signed.open.execution_time);
+                assert_eq!(
+                    manifest.end_execution_time,
+                    signed.body.context.execution_time
+                );
             }
             if h == 4 {
-                use tree_hash::TreeHash;
                 let mut changed = signed.replay_inputs();
-                changed.open.protocol_version.0 = 2;
-                changed.body.open_root = changed.open.tree_hash_root().0;
+                changed.body.context.protocol_version.0 = 2;
+                assert_ne!(changed.body.root(), changed.header.body_root);
                 changed.header.body_root = changed.body.root();
                 assert_eq!(
                     replay.push_replay(&changed).unwrap_err().to_string(),

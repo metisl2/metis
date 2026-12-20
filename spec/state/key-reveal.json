@@ -58,7 +58,7 @@
       "authorization": "configured core links, registered Validator and Sequencer routes at Gateways, or peers in the same public mesh",
       "validation": "verify canonical algorithm key encoding and recompute network-bound KeyID from response bytes"
     },
-    "maximumQueuedSidecars": 64,
+    "maximumQueuedSidecars": 256,
     "queuedSidecarCapacityRule": "requestLifecycle.maximumPending * retainedSidecarsPerPendingSequence",
     "admissionHeight": "The next consensus height must be strictly between PendingSinceH and ExpiresAtH."
   },
@@ -75,7 +75,7 @@
     "omitWhenEmpty": true
   },
   "signatureRegistry": "../protocol/signatures.json",
-  "algorithmEligibility": "versions[Open.ProtocolVersion].enrollmentAlgorithms at the including Open.ExecutionTime",
+  "algorithmEligibility": "versions[BuildContext.ProtocolVersion].enrollmentAlgorithms at the including BuildContext.ExecutionTime",
   "unknownAlgorithm": "reject activation",
   "keyIDExample": {
     "network": "0x0000000000000000000000000000000000000000000000000000000000000001",
@@ -98,7 +98,7 @@
       "canonical SSZ (predicate 1 on failure)",
       "transaction count against parent policy (predicate 4 on overflow, no sidecars)",
       "parent KeyReveal authentication (predicate 3 requires an established fault)",
-      "candidate quote and NORMAL execution",
+      "signed Bid amount and NORMAL execution",
       "assembled execution block RLP size (predicate 5 above 8388608 bytes)",
       "execution hash mismatch (predicate 2)"
     ],
@@ -117,10 +117,10 @@
       "immutable PendingKeyRecord, count, sequence vector and matching reverse index for each inspected PendingKey sequence"
     ],
     "requiredExecutionEvidence": "authenticated parent execution header, without EL trie nodes, EL code or candidate execution output",
-    "claimWithoutAnInvalidReveal": "reject after checking the reveal list, before checking the quote or executing the candidate",
+    "claimWithoutAnInvalidReveal": "reject after checking the reveal list, before executing the candidate",
     "missingOrInconsistentEvidence": "stop without a receipt or penalty, including missing, substituted or unreadable preimages and authenticated parent opening failures",
     "emptyRevealList": "valid; the NORMAL transition still expires every due parent PendingKey",
-    "effects": "advance consensus height and apply the parent-frozen winner slash once, inherit the execution anchor and preserve all pending requests and deposits",
+    "effects": "advance consensus height and charge the Bid and the proportional parent-frozen winner slash once, inherit the execution anchor and preserve all pending requests and deposits",
     "settlement": "the next NORMAL transfers the pending penalty to Treasury"
   },
   "keyRevealCommitment": {
@@ -196,12 +196,13 @@
   "candidateDelivery": {
     "encoding": "SSZ",
     "format": "Container[originalInput:ByteList[8388608],keyRevealWitnesses:List[KeyRevealSidecar,16]]",
-    "maximumBytes": 2229608,
+    "maximumBytes": 9569640,
+    "developmentMaximumBytes": 2229608,
     "signedDescriptor": "originalInput only",
     "receipt": "canonical Candidate and authenticated preimages for each inspected cryptographic check through the first objective fault"
   },
   "signedArchiveWitnesses": {
-    "signerKeys": "List[Container[algorithm:uint16,publicKey:ByteList[8192]],2], exactly Bid then Validator",
+    "signerKeys": "List[Container[algorithm:uint16,publicKey:ByteList[8192]],2], auction requires Bid then Validator, validator production requires only Validator",
     "keyRevealWitnesses": "List[KeyRevealSidecar,16], exact prefix of cryptographic obligations",
     "verification": "authenticate each raw key against the historical KeyRecord and each PoP against the signed Candidate commitment",
     "unsignedReplay": "only the original canonical Candidate and unsigned Result inputs"
@@ -235,7 +236,9 @@
     "reservedRequestKinds": [3, 4],
     "hubItemBytes": 512,
     "hubQueueCapacity": 128,
-    "maximumPending": 16,
+    "ordinaryAdmissionLimit": 120,
+    "reservedKinds": ["ApproveSequencer", "RevokeSequencer", "RestoreSequencer", "ForceRemoveSequencer", "SetParameters", "AppointValidator"],
+    "maximumPending": 64,
     "atCapacity": "reject admissions requiring another PendingKey slot and make the Tip and any Bond refundable; expiration, parent reveals and earlier automatic rotation cancellations free slots",
     "pendingNamespaces": {
       "creationByApplicant": 24,
@@ -264,7 +267,7 @@
     "validatorWorkingKey": "accept beneficiary-only update and refund its Tip without replacing the existing pending request or modifying its target beneficiary",
     "expiredRequestStatus": 7,
     "pendingRecord": "Container[request:Bytes512,pendingSinceH:uint64,expiresAtH:uint64]",
-    "sequenceEnumeration": "Vector[uint64,16], strictly increasing nonzero prefix of PendingKeyCount, zero padding to 16",
+    "sequenceEnumeration": "Vector[uint64,64], strictly increasing nonzero prefix of PendingKeyCount, zero padding to 64",
     "timeout": {
       "parameterFamily": 4,
       "values": [
@@ -317,7 +320,7 @@
       "reject": 3,
       "refundTip": 4
     },
-    "maximumResolutionsPerNormal": 32,
+    "maximumResolutionsPerNormal": 80,
     "resolution": {
       "admit": "PendingAdmission to PendingReveal",
       "settle": "PendingReveal to Settled; pay all tip to Coinbase, including for business-rejected legal reveals",

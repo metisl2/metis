@@ -97,7 +97,7 @@ static V1: ProtocolRules = ProtocolRules {
         max_candidate_bytes: 1 << 20,
     },
     auth_version: b256!("425abacc2f463da983b2586904df67616b80eeea8620a0f3ecdfab11e54dd47c"),
-    hub_hash: b256!("89a0f4ff41d1963f32bf17cefd934af7b7948082e084f9624816d47c86efe0a1"),
+    hub_hash: b256!("6bb1d1dd8afd4628bdf1ad6378ec4e1a3b2521c9318ffde8ac1080e5a8413d3c"),
     deposit_escrow_hash: b256!("08cafb19aba12a2f690aec6f45dfa7db56ae0bc481d3aa46c4eff91b719ffb2e"),
     operations_vault_hash: b256!(
         "df4e3efd386224853304afb82d5a7a7a17cf49c57c90876634a5d7ef77471473"

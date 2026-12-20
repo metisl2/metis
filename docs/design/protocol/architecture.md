@@ -179,7 +179,7 @@ The module is delivered in the following eight dimensions: responsibilities, aut
 | Authoritative Status | Independent durability signer/Attempt/Recovery rounds and notification intent logging; CL discipline and economics are written to candidates by the common conversion and funding module. |
 | API | `PrepareHeight`, `PrepareAttempt`, `ValidateBid`, `Select`, `CreateRecoveryNoticeIntent`, `ResolveSelectedResponsibility` (including `VerifyReveal`), `ValidateDecisionWindow`, `FinalizeConsensusResult`, `SealResult` → single result; §2,§3.1. |
 | State Transition | §2.6 Common Height Conversion; §2.3 Three Types of Decisions; §2.7 Seal After Time Assignment; §2.9 The Current Round Recovery and Notification/Adjudication/Result Intention are mutually exclusive with Selection. |
-| Failure semantics | No Bid secure retry; NO_REVEAL only Jail; Slash only for objective INVALID_PAYLOAD; restore the same responsibility window when §2.9 is met, reject unsafe progression due to missing evidence/conflicts. |
+| Failure semantics | No Bid secure retry; NO_REVEAL charges the Bid and applies Jail; Slash only for objective INVALID_PAYLOAD; restore the same responsibility window when §2.9 is met, reject unsafe progression due to missing evidence/conflicts. |
 | Dependencies | M01/M03/M04/M05/M07/M09; source and pre-execution successful before signing the bid. |
 | Acceptance | T03/T07/T08/T11; V01–V09, V53–V59; G-B/C/D/E. |
 | Pending freeze | Time precision, deadline, budget, historical role authentication, RecoveryNotice Schema/independent domain/frozen parameters, and normal rotation signature security. |
@@ -321,7 +321,7 @@ The module is delivered in the following eight dimensions: responsibilities, aut
 
 | Main body | Actual Responsible Party | Power not possessed |
 | --- | --- | --- |
-| Active Validator | Frozen Height/Attempt, Public L1 Publication Plan, Validate Timely Bids, Select Highest Price, Publish Winning SignedBid, Verify Reveal, Sign Unique Result and Commit | No proxy construction, NORMAL or fictional balances or bonds, signature replacement instead of replay, subjective Slash |
+| Active Validator | Frozen Height/Attempt, Public L1 Publication Plan, Validate Timely Bids, Select by weighted score, Publish Winning SignedBid, Verify Reveal, Sign Unique Result and Commit | No proxy construction, NORMAL or fictional balances or bonds, signature replacement instead of replay, subjective Slash |
 | Sequencer | Independently verify the public launch plan and local Ethereum specification chain, select regular transactions, pre-execute, sign Bid, Reveal | Does not assume E→M message scheduling/Go IMT/fee sharing; cannot be modified for signed inputs |
 | OperationsVault Owner | Withdraw native operating funds and nominate a successor. | No FeeLedger claim, L1 permission, access to principal or verification bypass. |
 | E→M worker | Signs ordinary delivery transactions using its configured account and pays network fees. | The Fee Ledger, OperationsVault and L1 contracts enforce their own permissions. |
@@ -384,7 +384,7 @@ T_open <= T_cons
 Open.ExecutionTime = ResultHeader.ExecutionTime = T_exec <= T_cons
 ```
 
-The integer conversion, Duration units, and ranges are constrained by the historical rules, with no implicit truncation or overflow. If there is no valid T_exec, waiting is required before signing a new Open. Legacy recovery allows freezing of T_exec based on the actual time elapsed, without altering the original input. `TargetBlockInterval=P` refers to the local positive Duration of 2 seconds, while `PreferredCheckpointIntervalSlots=N` refers to the local publishing preference and is not an effective interval for historical blocks; see §2.7 for details. Non-zero G values and old historical breakpoints are covered in §11.
+The integer conversion, Duration units, and ranges are constrained by the historical rules, with no implicit truncation or overflow. If there is no valid T_exec, waiting is required before signing a new Open. Legacy recovery allows freezing of T_exec based on the actual time elapsed, without altering the original input. `TargetBlockInterval=P` refers to the development interval of 1 second, while `PreferredCheckpointIntervalSlots=N` refers to the local publishing preference and is not an effective interval for historical blocks; see §2.7 for details. Non-zero G values and old historical breakpoints are covered in §11.
 
 ### 1.3 Authoritative State Domain
 
@@ -453,7 +453,7 @@ The pure consensus Range can promote the finalization of H while E remains uncha
 
 ### 1.5 Independent Genesis and Deployment Methods
 
-`fresh-genesis` Does not read the old chain State; `legacy-migrate` Forms a separate new Genesis only through the conversion of the old State per §11. Both modes have independent NetworkInstanceID/Genesis Manifest, consensus H=0, real execution G, initial permissions, supply and state root. There is a unique Validator for the initial CL, an EL L2OperationsVault with a non-zero OperationsVault Owner, and a nonzero Owner for L2FeeLedger. At least one Sequencer that meets the §5.2.1 bidding criteria under the initial native configuration and is eligible to bid zero (the actual Bid still follows the first Open check) is required. The RewardPool can be zero. The initial real L1Anchor, two independent operation authorization sets for L1, and local roles are initialized separately; the bridge is disabled. For core bootstrapping, bidirectional receiving preparation and sending, see §5.5; a separate case for old bridge liquidation is included.
+`fresh-genesis` Does not read the old chain State; `legacy-migrate` Forms a separate new Genesis only through the conversion of the old State per §11. Both modes have independent NetworkInstanceID/Genesis Manifest, consensus H=0, real execution G, initial permissions, supply and state root. There is a unique Validator for the initial CL, an EL L2OperationsVault with a non-zero OperationsVault Owner, and a nonzero Owner for L2FeeLedger. Either Genesis mode may start without eligible Sequencers. Authenticate the parent roster at OpenTime and apply [source selection](consensus.md#21-unique-results-and-legal-boundaries) before every fresh build. The RewardPool can be zero. The initial real L1Anchor, two independent operation authorization sets for L1, and local roles are initialized separately; the bridge is disabled. For core bootstrapping, bidirectional receiving preparation and sending, see §5.5; a separate case for old bridge liquidation is included.
 
 ### 1.6 L1 Synchronization and Unified Anchor and Business Consumption Boundaries
 

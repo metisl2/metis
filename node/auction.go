@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -26,7 +27,7 @@ func (n *Node) open(start, attempt uint64) (protocol.Open, error) {
 	return consensus.Open(n.head, n.native.ValidatorKey, n.image, parent, n.source.parentRoot, start, attempt, n.native.Execution.MaxCandidateBytes)
 }
 
-func (n *Node) Produce(ctx context.Context, clock consensus.Clock, validator, sequencer *rolesigner.Signer, input protocol.Input, witnesses ...protocol.KeyRevealSidecar) ([]byte, error) {
+func (n *Node) Produce(ctx context.Context, clock consensus.Clock, validator, sequencer *rolesigner.Signer, input protocol.Quote, witnesses ...protocol.KeyRevealSidecar) ([]byte, error) {
 	key := sequencer.Key().Record(protocol.NetworkInstanceID(n.image.NetworkInstanceID()))
 	for index, member := range n.native.Members {
 		if member.Key == key {
@@ -37,8 +38,15 @@ func (n *Node) Produce(ctx context.Context, clock consensus.Clock, validator, se
 }
 
 func (n *Node) ProduceAuction(ctx context.Context, clock consensus.Clock, validator *rolesigner.Signer, offers []consensus.Offer) ([]byte, error) {
+	return n.ProduceBlock(ctx, clock, validator, offers, nil)
+}
+
+// ProduceBlock resolves prior duties before freezing the new production source.
+func (n *Node) ProduceBlock(ctx context.Context, clock consensus.Clock, validator *rolesigner.Signer, offers []consensus.Offer, pool consensus.TransactionSource) ([]byte, error) {
 	return n.withProductionRecovery(ctx, validator, func() ([]byte, error) {
-		return n.auction().Produce(ctx, clock, validator, offers)
+		a := n.auction()
+		a.Pool = pool
+		return a.Produce(ctx, clock, validator, offers)
 	})
 }
 
@@ -55,12 +63,15 @@ func (n *Node) withProductionRecovery(ctx context.Context, validator *rolesigner
 	if n.halted {
 		return nil, consensus.ErrSafetyHalt
 	}
-	if err := n.requireActivePublicKeys(); err != nil {
+	if _, err := n.PublicKey(n.native.ValidatorKey); err != nil {
 		return nil, err
 	}
 	validator.Coordinator().Lock()
 	defer validator.Coordinator().Unlock()
 	defer func() {
+		if errors.Is(err, rolesigner.ErrUnsignedConflict) {
+			return
+		}
 		if errors.Is(err, storage.ErrConflictingSigningIntent) || errors.Is(err, storage.ErrInvalidStoredSignature) ||
 			errors.Is(err, consensus.ErrBidIntakeUnresolved) || errors.Is(err, consensus.ErrSelectionRecovery) ||
 			errors.Is(err, rolesigner.ErrSelectionUnresolved) || errors.Is(err, rolesigner.ErrSigningResponseUnknown) {
@@ -127,40 +138,110 @@ func (n *Node) RecoverResult(ctx context.Context, s *rolesigner.Signer) ([]byte,
 	if n.halted {
 		return nil, consensus.ErrSafetyHalt
 	}
-	if err := n.requireActivePublicKeys(); err != nil {
+	if _, err := n.PublicKey(n.native.ValidatorKey); err != nil {
 		return nil, err
 	}
-	// A verified Notice can survive in the node database even when this
-	// signer cannot account for it. Fence production and result recovery
-	// before creating or completing any signing request for this height.
-	latest, err := storage.LatestAuthorization(n.cl, n.head.H+1)
+	signed, err := s.HasSignedResult(n.head.H + 1)
 	if err != nil {
 		return nil, err
 	}
-	if latest != nil {
-		round := latest.Recovery.RecoveryRound
-		body, _, err := s.Intent(latest.Open.Open.Height, protocol.NoticeSigning, round)
-		if err != nil {
+	// A completed signature must be authenticated and compared as evidence.
+	// Before issuing any new request, reconcile each observed authorization.
+	if !signed {
+		if err := n.checkRecoveryDuties(s); err != nil {
 			return nil, err
-		}
-		want, err := protocol.MarshalSSZ(&latest.Recovery.Notice.Notice)
-		if err != nil {
-			return nil, err
-		}
-		if body == nil {
-			sealed, _, err := s.Intent(latest.Open.Open.Height, protocol.ResultSigning)
-			if err != nil {
-				return nil, err
-			}
-			if sealed == nil {
-				return nil, errors.New("signer has not reconciled the verified recovery Notice")
-			}
-		}
-		if !bytes.Equal(body, want) {
-			return nil, errors.Join(storage.ErrConflictingSigningIntent, errors.New("stored intent differs from verified recovery Notice"))
 		}
 	}
-	return n.round().RecoverResult(ctx, s)
+	raw, err := n.auction().RecoverResult(ctx, s)
+	if err != nil || raw == nil {
+		return raw, err
+	}
+	result, err := protocol.DecodeRecord(raw)
+	if err != nil {
+		return nil, err
+	}
+	if err = n.checkRetainedResult(result); err != nil {
+		return nil, err
+	}
+	return raw, nil
+}
+
+func (n *Node) checkRecoveryDuties(s *rolesigner.Signer) error {
+	h := n.head.H + 1
+	if n.observed != nil {
+		// A verified successor rules out signing another decision. Only
+		// recovery of an identical, already reserved Result can proceed.
+		if err := checkObservedIntent(s, h, protocol.ResultSigning, &n.observed.Header); err != nil {
+			return err
+		}
+	}
+	if err := n.checkRecoveryNotice(s, h); err != nil {
+		return err
+	}
+	observed, err := storage.ReadObservedAuction(n.cl)
+	if err != nil || observed == nil {
+		return err
+	}
+	if err := checkObservedIntent(s, h, protocol.OpenSigning, &observed.Open, observed.Open.Attempt); err != nil {
+		return err
+	}
+	if observed.Winner == nil {
+		return nil
+	}
+	return checkObservedIntent(s, h, protocol.SelectionSigning, &observed.Selection)
+}
+
+func (n *Node) checkRecoveryNotice(s *rolesigner.Signer, h uint64) error {
+	latest, err := storage.LatestAuthorization(n.cl, h)
+	if err != nil || latest == nil {
+		return err
+	}
+	round := latest.Recovery.RecoveryRound
+	body, _, err := s.Intent(h, protocol.NoticeSigning, round)
+	if err != nil {
+		return err
+	}
+	if body == nil {
+		header, materials, err := s.Intent(h, protocol.ResultSigning)
+		if err != nil {
+			return err
+		}
+		if header == nil {
+			return errors.New("signer has not reconciled the verified recovery Notice")
+		}
+		sealed, err := rolesigner.DecodeResultMaterials(header, materials)
+		if err != nil {
+			return err
+		}
+		// A Validator build never reserves a Notice. Its unsigned Result
+		// must wait for reconciliation with the observed auction.
+		if sealed.Record.Validator != nil {
+			return rolesigner.ErrUnsignedConflict
+		}
+	}
+	want, err := protocol.MarshalSSZ(&latest.Recovery.Notice.Notice)
+	if err != nil {
+		return err
+	}
+	if !bytes.Equal(body, want) {
+		return errors.Join(storage.ErrConflictingSigningIntent, errors.New("stored intent differs from verified recovery Notice"))
+	}
+	return nil
+}
+
+func checkObservedIntent[T any](s *rolesigner.Signer, height uint64, purpose protocol.SigningPurpose, object *T, scope ...uint64) error {
+	body, _, err := s.Intent(height, purpose, scope...)
+	if err != nil {
+		return err
+	}
+	expected, err := protocol.MarshalSSZ(object)
+	if err != nil {
+		return err
+	}
+	if !bytes.Equal(body, expected) {
+		return fmt.Errorf("signer has not reconciled the verified %s", purpose)
+	}
+	return nil
 }
 
 // ImportLive additionally applies the receiver's PBTS window before first propagation.
@@ -193,7 +274,7 @@ func (n *Node) verify(ctx context.Context, r *protocol.Record) (transition, erro
 	if err != nil {
 		return transition{}, err
 	}
-	return n.verifiedTransition(r.Open.PublicationPlan, result)
+	return n.verifiedTransition(r.BuildContext().PublicationPlan, result)
 }
 
 func (n *Node) verificationRound() consensus.Round {
@@ -215,7 +296,10 @@ func (n *Node) verifiedTransition(plan common.Hash, result consensus.VerifiedRes
 func (n *Node) auction() *consensus.Auction {
 	return &consensus.Auction{
 		Round: n.round(), Halted: n.halted,
-		PrepareOpen: n.prepareOpen, PublicPlan: n.PublicPlan,
+		PrepareBuild: n.prepareBuild, PublicPlan: n.PublicPlan, PinValidator: n.pinValidatorSource, RequireAuctionKeys: n.requireActivePublicKeys,
+		LocalReveals: func(v protocol.ProtocolVersion) []protocol.KeyRevealSidecar {
+			return n.preferredKeyReveals(n.image.Schedule.Rules(v).Enrollment)
+		},
 		Publish: n.publishAuction, PinSource: n.pinL1Source, AdmitDeliveryWindow: n.admitDeliveryWindow,
 		HaltOnConflict: n.haltOnConflict, CheckSigningHistory: n.CheckSigningHistory,
 	}
@@ -280,13 +364,13 @@ func (n *Node) RaisePoolBid(ctx context.Context, clock consensus.Clock, s *roles
 	if err != nil {
 		return zero, err
 	}
-	var input protocol.Input
+	var input protocol.CandidateInput
 	if err = protocol.UnmarshalSSZ(&input, delivery.OriginalInput); err != nil {
 		return zero, err
 	}
-	input.BidGwei = amount
+	quote := protocol.Quote{BidGwei: amount, CandidateInput: input}
 	r := protocol.AuctionRecord{Open: o.Open, OpenSignature: o.Signature}
-	if err = a.SignBid(ctx, clock, s, &r, index, input, delivery.KeyRevealWitnesses...); err != nil {
+	if err = a.SignBid(ctx, clock, s, &r, index, quote, delivery.KeyRevealWitnesses...); err != nil {
 		return zero, err
 	}
 	telemetry.Log(ctx, slog.LevelInfo, "signed bid update", "height", o.Open.Height, "attempt", o.Open.Attempt, "bid_balance_gwei", n.native.Members[index].BidBalanceGwei, "bid_reserve_gwei", prices.BidReserveGwei, "bid_limit_gwei", limit, "bid_gwei", r.Winner.Bid.Amount)

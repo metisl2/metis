@@ -28,10 +28,10 @@ func (c *auctionClock) WaitUntil(ctx context.Context, when uint64) error {
 
 // Install just the public transaction on an isolated devnet branch. The signed
 // worker batch remains at its original nonce when the worker restarts.
-func headAfterPublicDelivery(t *testing.T, img *genesis.Image, history string, delivery *protocol.Record, deliveryInput protocol.Input, publicHash common.Hash) *metisnode.Node {
+func headAfterPublicDelivery(t *testing.T, img *genesis.Image, history string, delivery *protocol.Record, publicTx []byte, publicHash common.Hash) *metisnode.Node {
 	t.Helper()
 	branch, install := deliveryFork(t, img, history, delivery)
-	install(deliveryInput.Transactions[0])
+	install(publicTx)
 	priced, err := branch.ExecutionChain().BlockFeeReceipts(branch.CurrentHeader())
 	if err != nil || len(priced) != 1 || priced[0].Receipt.TxHash != publicHash {
 		t.Fatal("expected only the public delivery at restart", err)
@@ -76,7 +76,7 @@ func deliveryFork(t *testing.T, img *genesis.Image, history string, delivery *pr
 	return restartNode, func(transactions ...[]byte) {
 		t.Helper()
 		clock = max(clock, auctionClock(restartNode.Head().Time+1))
-		block, err := restartNode.Produce(ctx, &clock, validator, sequencer, protocol.Input{BidGwei: delivery.Winner.Bid.Amount, Transactions: transactions})
+		block, err := restartNode.Produce(ctx, &clock, validator, sequencer, protocol.Quote{BidGwei: delivery.Winner.Bid.Amount, Transactions: transactions})
 		if err != nil {
 			t.Fatal(err)
 		}
