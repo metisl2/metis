@@ -417,7 +417,7 @@ func runRelayAuction(t *testing.T, tc auctionCase) {
 		relays[1].Update(changed)
 		awaitRemoteHead(t, vh, gateways[1].ID, changed.Head)
 		n.BeforeOpen = func() error { return local.checkOpenProgress(q) }
-		_, blocked := n.ProduceAuction(ctx, wallClock{}, v, offers)
+		_, blocked := n.ProduceBlock(ctx, wallClock{}, v, offers, nil)
 		n.BeforeOpen = nil
 		duty, err := v.AuctionDuty(a.Head.H+1, protocol.FirstAttempt)
 		if !errors.Is(blocked, errSyncing) || err != nil || duty.Open != nil {
@@ -450,7 +450,7 @@ func runRelayAuction(t *testing.T, tc auctionCase) {
 		n.OnPublicAuction = func(a protocol.PublicAuction) { observed = a.Open }
 	}
 	started := time.Now()
-	raw, err := n.ProduceAuction(ctx, wallClock{}, v, offers)
+	raw, err := n.ProduceBlock(ctx, wallClock{}, v, offers, nil)
 	var arrival, durable time.Time
 	for i, offer := range offers {
 		d := offer.Direct.(*measuredOffer)

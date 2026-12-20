@@ -114,7 +114,7 @@ func TestReplayNormalInheritFromArchiveParent(t *testing.T) {
 				return consensus.Delivery{WindowClosed: true}, clock.WaitUntil(ctx, deadline)
 			}
 		}
-		raw, err := n.ProduceAuction(ctx, &clock, v, []consensus.Offer{offer})
+		raw, err := n.ProduceBlock(ctx, &clock, v, []consensus.Offer{offer}, nil)
 		if err != nil {
 			t.Fatalf("H%d produce: %v", h, err)
 		}

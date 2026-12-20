@@ -20,7 +20,7 @@ func authorizationKey(height, round uint64) []byte {
 	return binary.BigEndian.AppendUint64(authorizationPrefix(height), ^round)
 }
 
-func LatestAuthorization(db ethdb.Iteratee, height uint64) (*protocol.DeliveryAuthorization, error) {
+func LatestAuthorization(db ethdb.Iteratee, height uint64, schedule protocol.Schedule) (*protocol.DeliveryAuthorization, error) {
 	iter := db.NewIterator(authorizationPrefix(height), nil)
 	defer iter.Release()
 	if !iter.Next() {
@@ -28,6 +28,9 @@ func LatestAuthorization(db ethdb.Iteratee, height uint64) (*protocol.DeliveryAu
 	}
 	var auth protocol.DeliveryAuthorization
 	if err := protocol.UnmarshalSSZ(&auth, iter.Value()); err != nil {
+		return nil, err
+	}
+	if err := schedule.CheckOpen(&auth.Open.Open); err != nil {
 		return nil, err
 	}
 	return &auth, nil

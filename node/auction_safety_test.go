@@ -111,7 +111,7 @@ func TestIndependentBidFailure(t *testing.T) {
 		invalidChecks++
 		return packet, nil
 	}}
-	if raw, err := n.ProduceAuction(t.Context(), &clock, v, []consensus.Offer{failed, invalidRaise}); !errors.Is(err, rolesigner.ErrAttemptClosed) || len(raw) != 0 || n.Head() != parent || outage.calls != 1 || invalidChecks != 1 {
+	if raw, err := n.ProduceBlock(t.Context(), &clock, v, []consensus.Offer{failed, invalidRaise}, nil); !errors.Is(err, rolesigner.ErrAttemptClosed) || len(raw) != 0 || n.Head() != parent || outage.calls != 1 || invalidChecks != 1 {
 		t.Fatalf("no eligible bid: source calls %d, head %v, error %v", outage.calls, n.Head(), err)
 	}
 	for _, kind := range []protocol.SigningPurpose{protocol.SelectionSigning, protocol.ResultSigning} {
@@ -120,7 +120,7 @@ func TestIndependentBidFailure(t *testing.T) {
 			t.Fatalf("closed attempt retained %s intent: %v", kind.String(), err)
 		}
 	}
-	raw, err := n.ProduceAuction(t.Context(), &clock, v, []consensus.Offer{failed, ordinary, invalidRaise})
+	raw, err := n.ProduceBlock(t.Context(), &clock, v, []consensus.Offer{failed, ordinary, invalidRaise}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -146,7 +146,7 @@ func TestInstalledClosedAttemptStopsSigner(t *testing.T) {
 		}
 	}()
 	clock := testClock(n.head.Time)
-	if _, err := n.ProduceAuction(t.Context(), &clock, v, nil); !errors.Is(err, rolesigner.ErrAttemptClosed) {
+	if _, err := n.ProduceBlock(t.Context(), &clock, v, nil, nil); !errors.Is(err, rolesigner.ErrAttemptClosed) {
 		t.Fatal(err)
 	}
 	clock = testClock(n.head.Time)
@@ -806,7 +806,7 @@ func TestSelectionRecoveryWithAdvancedAttempt(t *testing.T) {
 	defer func() { _ = n.Close(); _ = seq.Close() }()
 	parent := n.Head()
 	clock := testClock(parent.Time)
-	if _, err := n.ProduceAuction(t.Context(), &clock, v, nil); !errors.Is(err, rolesigner.ErrAttemptClosed) {
+	if _, err := n.ProduceBlock(t.Context(), &clock, v, nil, nil); !errors.Is(err, rolesigner.ErrAttemptClosed) {
 		t.Fatal(err)
 	}
 	var selected protocol.Open
@@ -931,11 +931,11 @@ func TestProductionSigningRecovery(t *testing.T) {
 				}
 				unavailable := errors.New("signing guard read unavailable")
 				v.SigningGuard = func() error { return unavailable }
-				if raw, err := n.ProduceAuction(t.Context(), &clock, v, nil); !errors.Is(err, unavailable) || n.Halted() || len(raw) != 0 {
+				if raw, err := n.ProduceBlock(t.Context(), &clock, v, nil, nil); !errors.Is(err, unavailable) || n.Halted() || len(raw) != 0 {
 					t.Fatal("temporary failure stopped recovery", err)
 				}
 				v.SigningGuard = nil
-				if raw, err := n.ProduceAuction(t.Context(), &clock, v, nil); err != nil || !bytes.Equal(raw, original) {
+				if raw, err := n.ProduceBlock(t.Context(), &clock, v, nil, nil); err != nil || !bytes.Equal(raw, original) {
 					t.Fatal("lost original Result", err)
 				}
 				return
@@ -1019,7 +1019,7 @@ func TestProductionSigningRecovery(t *testing.T) {
 					t.Errorf("unexpected signing stage %v %s", p, stage)
 				}
 			}
-			raw, err := n.ProduceAuction(t.Context(), &clock, v, nil)
+			raw, err := n.ProduceBlock(t.Context(), &clock, v, nil, nil)
 			if tc.name == "orphan Result" {
 				if closeErr := v.Close(); closeErr != nil {
 					t.Fatal(closeErr)
@@ -1047,7 +1047,7 @@ func TestProductionSigningRecovery(t *testing.T) {
 			if tc.name == "replay mismatch" && !strings.Contains(err.Error(), "sealed result differs from replay") {
 				t.Fatal("did not reach replay comparison", err)
 			}
-			if _, err = n.ProduceAuction(t.Context(), &clock, v, nil); !errors.Is(err, consensus.ErrSafetyHalt) || errors.Is(err, tc.cause) {
+			if _, err = n.ProduceBlock(t.Context(), &clock, v, nil, nil); !errors.Is(err, consensus.ErrSafetyHalt) || errors.Is(err, tc.cause) {
 				t.Fatal("retried after halt", err)
 			}
 		})
@@ -1107,7 +1107,7 @@ func TestResultWitnessRecovery(t *testing.T) {
 			dir := t.TempDir()
 			v := validatorSigner(t, dir, 1)
 			head := f.n.Head()
-			raw, err := f.n.ProduceAuction(t.Context(), &f.clock, v, []consensus.Offer{offer})
+			raw, err := f.n.ProduceBlock(t.Context(), &f.clock, v, []consensus.Offer{offer}, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1115,7 +1115,7 @@ func TestResultWitnessRecovery(t *testing.T) {
 			if err != nil || protocol.CommitResult(r.Header.Kind) != tc.kind {
 				t.Fatal("wrong Result", err)
 			}
-			if restored, err := f.n.ProduceAuction(t.Context(), &f.clock, v, nil); err != nil || !bytes.Equal(restored, raw) {
+			if restored, err := f.n.ProduceBlock(t.Context(), &f.clock, v, nil, nil); err != nil || !bytes.Equal(restored, raw) {
 				t.Fatal("valid recovery failed", err)
 			}
 			if err := v.CheckInstalledDecision(r); err != nil {
@@ -1181,7 +1181,7 @@ func TestResultWitnessRecovery(t *testing.T) {
 			if sig, err := v.SignResult(t.Context(), r, saved.Recovery.RecoveryRound); !errors.Is(err, storage.ErrConflictingSigningIntent) || len(sig) != 0 {
 				t.Fatal("signer returned a signature for inconsistent witnesses", err)
 			}
-			recovered, err := f.n.ProduceAuction(t.Context(), &f.clock, v, nil)
+			recovered, err := f.n.ProduceBlock(t.Context(), &f.clock, v, nil, nil)
 			if !errors.Is(err, storage.ErrConflictingSigningIntent) || !errors.Is(err, consensus.ErrSafetyHalt) || !f.n.Halted() || len(recovered) != 0 || f.n.Head() != head {
 				t.Fatal("bad witness recovery", err)
 			}
@@ -1201,7 +1201,7 @@ func TestOrphanNoticeSignatureRecovery(t *testing.T) {
 	offers := []consensus.Offer{{Index: 0, Signer: s, Input: protocol.Quote{BidGwei: 10}, Deliver: func(context.Context, protocol.SignedSelection, protocol.DeliveryRecovery) (consensus.Delivery, error) {
 		return consensus.Delivery{}, outage
 	}}}
-	if _, err := n.ProduceAuction(t.Context(), &clock, v, offers); !errors.Is(err, outage) {
+	if _, err := n.ProduceBlock(t.Context(), &clock, v, offers, nil); !errors.Is(err, outage) {
 		t.Fatal(err)
 	}
 	clock += 10
@@ -1217,7 +1217,7 @@ func TestOrphanNoticeSignatureRecovery(t *testing.T) {
 				t.Fatal("did not reach Notice signature")
 			}
 		}()
-		_, _ = n.ProduceAuction(t.Context(), &clock, v, offers)
+		_, _ = n.ProduceBlock(t.Context(), &clock, v, offers, nil)
 	}()
 	if err := v.Close(); err != nil {
 		t.Fatal(err)
@@ -1245,7 +1245,7 @@ func TestOrphanNoticeSignatureRecovery(t *testing.T) {
 			t.Errorf("unexpected %s %s", p, stage)
 		}
 	}
-	raw, err := n.ProduceAuction(t.Context(), &clock, v, offers)
+	raw, err := n.ProduceBlock(t.Context(), &clock, v, offers, nil)
 	if !errors.Is(err, storage.ErrConflictingSigningIntent) || !errors.Is(err, consensus.ErrSafetyHalt) || !n.Halted() || len(raw) != 0 || n.Head() != head {
 		t.Error("unsafe Notice recovery", err)
 	}
@@ -1390,7 +1390,7 @@ func TestPreResultWitnessRecovery(t *testing.T) {
 			defer func() { _ = v.Close(); _ = s.Close() }()
 			got, bidErr := f.n.BuildPoolBid(t.Context(), &f.clock, s, nil, o, selected.OpenSignature, 0, consensus.PoolBidPrices{})
 			input, deliveryErr := f.n.SelectedInput(s, &selected, plan, 0)
-			result, err := f.n.ProduceAuction(t.Context(), &f.clock, v, nil)
+			result, err := f.n.ProduceBlock(t.Context(), &f.clock, v, nil, nil)
 			if tc.damage == "intact" {
 				if bidErr != nil || got.Bid != selected.Winner.Bid || !bytes.Equal(got.Signature, selected.Winner.Signature) || deliveryErr != nil || !bytes.Equal(input, raw) || err != nil {
 					t.Fatal("valid recovery failed", bidErr, deliveryErr, err)
@@ -1437,7 +1437,7 @@ func TestCorruptUnsignedNoticeRecovery(t *testing.T) {
 					clock = testClock(d.Notice.Notice.RevealDeadline + 1)
 					return consensus.Delivery{}, outage
 				}
-				if _, err := n.ProduceAuction(t.Context(), &clock, v, []consensus.Offer{offer}); !errors.Is(err, outage) {
+				if _, err := n.ProduceBlock(t.Context(), &clock, v, []consensus.Offer{offer}, nil); !errors.Is(err, outage) {
 					t.Fatal(err)
 				}
 			}
@@ -1455,7 +1455,7 @@ func TestCorruptUnsignedNoticeRecovery(t *testing.T) {
 						t.Fatal("missed Notice reservation")
 					}
 				}()
-				_, _ = n.ProduceAuction(t.Context(), &clock, v, []consensus.Offer{offer})
+				_, _ = n.ProduceBlock(t.Context(), &clock, v, []consensus.Offer{offer}, nil)
 			}()
 			duty, err := v.AuctionDuty(1, protocol.FirstAttempt)
 			if err != nil || duty.Selection == nil {
@@ -1513,7 +1513,7 @@ func TestCorruptUnsignedNoticeRecovery(t *testing.T) {
 					t.Errorf("unexpected signing %s", p)
 				}
 			}
-			result, err := n.ProduceAuction(t.Context(), &clock, v, nil)
+			result, err := n.ProduceBlock(t.Context(), &clock, v, nil, nil)
 			if !errors.Is(err, storage.ErrConflictingSigningIntent) || !errors.Is(err, consensus.ErrSafetyHalt) || !n.Halted() || len(result) != 0 || n.Head() != head {
 				t.Fatal("unsafe unsigned Notice recovery", err)
 			}
@@ -1559,7 +1559,7 @@ func TestSealedResultRecoveryJournal(t *testing.T) {
 					f.clock = testClock(sel.Selection.RevealDeadline + 1)
 					return consensus.Delivery{}, outage
 				}
-				if _, err := f.n.ProduceAuction(t.Context(), &f.clock, v, []consensus.Offer{offer}); !errors.Is(err, outage) {
+				if _, err := f.n.ProduceBlock(t.Context(), &f.clock, v, []consensus.Offer{offer}, nil); !errors.Is(err, outage) {
 					t.Fatal(err)
 				}
 				offer.Deliver = deliver
@@ -1578,7 +1578,7 @@ func TestSealedResultRecoveryJournal(t *testing.T) {
 			}
 			if tc.intact {
 				v = validatorSigner(t, dir, 1)
-				raw, err := f.n.ProduceAuction(t.Context(), &f.clock, v, nil)
+				raw, err := f.n.ProduceBlock(t.Context(), &f.clock, v, nil, nil)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -1643,7 +1643,7 @@ func TestSealedResultRecoveryJournal(t *testing.T) {
 				t.Error("accepted inconsistent local Result history", err)
 			}
 			v.OnSigningStage = func(p protocol.SigningPurpose, stage string) { t.Errorf("unexpected %s %s", p, stage) }
-			raw, err := f.n.ProduceAuction(t.Context(), &f.clock, v, nil)
+			raw, err := f.n.ProduceBlock(t.Context(), &f.clock, v, nil, nil)
 			if !errors.Is(err, wantErr) || !errors.Is(err, consensus.ErrSafetyHalt) || !f.n.Halted() || len(raw) != 0 || f.n.Head() != head {
 				t.Fatal("unsafe sealed Result recovery", err)
 			}
@@ -1668,7 +1668,7 @@ func TestSealedDeliveryCorruption(t *testing.T) {
 				offer.Input.KeyReveals, offer.KeyRevealWitnesses = revealInputs(t, f.n.image.NetworkInstanceID(), f.creationReveals(1, 1))
 			}
 			if installed {
-				raw, err := f.n.ProduceAuction(t.Context(), &f.clock, v, []consensus.Offer{offer})
+				raw, err := f.n.ProduceBlock(t.Context(), &f.clock, v, []consensus.Offer{offer}, nil)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -1768,7 +1768,7 @@ func TestSealedDeliveryCorruption(t *testing.T) {
 				t.Error("incorrect receipt conflict classification", err)
 			}
 			v.OnSigningStage = func(p protocol.SigningPurpose, stage string) { t.Errorf("unexpected %s %s", p, stage) }
-			result, err := f.n.ProduceAuction(t.Context(), &f.clock, v, nil)
+			result, err := f.n.ProduceBlock(t.Context(), &f.clock, v, nil, nil)
 			if !errors.Is(err, storage.ErrConflictingSigningIntent) || !errors.Is(err, consensus.ErrSafetyHalt) || !f.n.Halted() || len(result) != 0 || f.n.Head() != head {
 				t.Error("unsafe recovery", err)
 			}

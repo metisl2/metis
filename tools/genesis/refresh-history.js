@@ -144,6 +144,7 @@ try {
         [
           ...requests,
           "TestValidatorColdStart",
+          "TestValidatorIndexExhaustion",
           "TestMixedProduction",
           "TestValidatorReentry",
           "TestConcentratedKeySettlement",

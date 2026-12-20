@@ -128,13 +128,18 @@ func StoreObservedAuction(db ethdb.KeyValueStore, a *protocol.PublicAuction) err
 	return putSynced(db, []byte(observedAuctionKey), raw)
 }
 
-func ReadObservedAuction(db ethdb.KeyValueReader) (*protocol.PublicAuction, error) {
+// ReadObservedAuction rechecks the time-dependent part of an already
+// authenticated observation. A restart may install a different schedule.
+func ReadObservedAuction(db ethdb.KeyValueReader, schedule protocol.Schedule) (*protocol.PublicAuction, error) {
 	raw, err := readOptional(db, []byte(observedAuctionKey))
 	if raw == nil || err != nil {
 		return nil, err
 	}
 	var a protocol.PublicAuction
 	if err := protocol.UnmarshalSSZ(&a, raw); err != nil {
+		return nil, err
+	}
+	if err := schedule.CheckOpen(&a.Open); err != nil {
 		return nil, err
 	}
 	return &a, nil

@@ -895,9 +895,11 @@ func (s *Signer) checkReplayDecision(r *protocol.ReplayRecord, rows ethdb.Batch)
 			return err
 		}
 	}
-	header, materials, err := matchIntent(s, h, protocol.ResultSigning, &r.Header)
-	if err != nil {
-		return err
+	header, materials, intentErr := matchIntent(s, h, protocol.ResultSigning, &r.Header)
+	// An unfinished auction Result can coexist with a signed Open. Check
+	// that authorization before classifying a self build as merely pending.
+	if intentErr != nil && (r.Validator == nil || !errors.Is(intentErr, ErrUnsignedConflict)) {
+		return intentErr
 	}
 	// Replay records omit KeyReveal witnesses. A local Result binds both
 	// the authorized window and the required witness prefix in every round.
@@ -917,6 +919,9 @@ func (s *Signer) checkReplayDecision(r *protocol.ReplayRecord, rows ethdb.Batch)
 	}
 	if err := s.checkReplayAuthorization(r, sealed); err != nil {
 		return err
+	}
+	if intentErr != nil {
+		return intentErr
 	}
 	return s.checkRetiredMaterials(r, rows)
 }
@@ -1025,7 +1030,7 @@ func (s *Signer) CheckResultAuthorization(r *protocol.Record, isValidator bool, 
 	if err := s.checkPendingSchedule(h); err != nil {
 		return err
 	}
-	latest, err := storage.LatestAuthorization(s.db, h)
+	latest, err := storage.LatestAuthorization(s.db, h, s.schedule)
 	if err != nil {
 		return err
 	}

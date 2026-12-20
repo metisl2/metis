@@ -169,7 +169,7 @@ func (s *Signer) resultRecovery(r *protocol.Record, expectedRound uint64) (proto
 	if r.Decision.DecisionWindowStart != recovery.WindowStart(r.Selection) {
 		return protocol.DeliveryRecovery{}, errors.New("result window differs from durable delivery authorization")
 	}
-	if auth, err := storage.LatestAuthorization(s.db, height); err != nil {
+	if auth, err := storage.LatestAuthorization(s.db, height, s.schedule); err != nil {
 		return protocol.DeliveryRecovery{}, err
 	} else if auth != nil && (auth.Open.Open != r.Open || auth.Selected.Selection != r.Selection || auth.Recovery.RecoveryRound > round ||
 		auth.Recovery.RecoveryRound == round && auth.Recovery.Notice != nil && (recovery.Notice == nil || auth.Recovery.Notice.Notice != recovery.Notice.Notice)) {
@@ -270,7 +270,7 @@ func (s *Signer) prepareNotice(slot storage.SigningSlot, body []byte, n *protoco
 			return errors.New("recovery overlaps the previous window")
 		}
 	}
-	if auth, err := storage.LatestAuthorization(s.db, h); err != nil {
+	if auth, err := storage.LatestAuthorization(s.db, h, s.schedule); err != nil {
 		return err
 	} else if auth != nil && (auth.Open.Open != r.Open || auth.Selected.Selection != r.Selection ||
 		auth.Recovery.RecoveryRound > n.RecoveryRound || auth.Recovery.RecoveryRound == n.RecoveryRound && auth.Recovery.Notice.Notice != *n ||
@@ -486,6 +486,9 @@ func (s *Signer) deliveryRecovery(r *protocol.ReplayRecord, round uint64, requir
 		return protocol.DeliveryRecovery{}, err
 	}
 	if auth != nil {
+		if err := s.schedule.CheckOpen(&auth.Open.Open); err != nil {
+			return protocol.DeliveryRecovery{}, err
+		}
 		if auth.Open.Open != r.Open || auth.Selected.Selection != r.Selection || auth.Recovery.RecoveryRound != round {
 			return protocol.DeliveryRecovery{}, decisionConflict{errors.New("delivery judgment belongs to a different Selection")}
 		}
@@ -557,6 +560,7 @@ type HistoryConflict struct {
 
 type localDecisionConflict struct {
 	ActiveAttempt                                 uint64
+	Authorization                                 *protocol.DeliveryAuthorization `ssz-type:"optional-list"`
 	Open, OpenPlan                                []byte
 	OpenSignature                                 protocol.NativeSignature `ssz-max:"65536"`
 	LocalResult, LocalSelection                   []byte
@@ -574,7 +578,13 @@ func (s *Signer) decisionConflictEvidence(h, attempt uint64, result []byte) ([]b
 	if err != nil {
 		return nil, err
 	}
-	evidence := localDecisionConflict{ActiveAttempt: active, Result: result}
+	// A winner receives the signed authorization from the Validator and
+	// therefore has no local Open or Selection signing slots.
+	auth, err := storage.LatestAuthorization(s.db, h, s.schedule)
+	if err != nil {
+		return nil, err
+	}
+	evidence := localDecisionConflict{ActiveAttempt: active, Authorization: auth, Result: result}
 	if attempt == 0 {
 		attempt, _, err = s.localOpenDuty(h)
 		if err != nil {
@@ -663,16 +673,6 @@ func (s *Signer) checkNoAuction(h uint64) error {
 	if signed {
 		return conflict
 	}
-	if attempt != 0 {
-		return ErrUnsignedConflict
-	}
-	for _, err := range storage.BidOpens(s.db, h) {
-		if err != nil {
-			return err
-		}
-		// The bid journal stores a context, not the validator signature.
-		return ErrUnsignedConflict
-	}
 	selected, _, err := s.Intent(h, protocol.SelectionSigning)
 	if err != nil {
 		return err
@@ -687,7 +687,7 @@ func (s *Signer) checkNoAuction(h uint64) error {
 	if round != 0 {
 		return conflict
 	}
-	a, err := storage.LatestAuthorization(s.db, h)
+	a, err := storage.LatestAuthorization(s.db, h, s.schedule)
 	if err != nil {
 		return err
 	}
@@ -699,6 +699,17 @@ func (s *Signer) checkNoAuction(h uint64) error {
 			return err
 		}
 		return conflict
+	}
+	// An unsigned intent or a Bid alone only requires reconciliation.
+	// They cannot override a signed authorization from this same height.
+	if attempt != 0 {
+		return ErrUnsignedConflict
+	}
+	for _, err := range storage.BidOpens(s.db, h) {
+		if err != nil {
+			return err
+		}
+		return ErrUnsignedConflict
 	}
 	return nil
 }

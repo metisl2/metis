@@ -1,10 +1,14 @@
 package node
 
 import (
+	"bytes"
+	"encoding/json"
 	"math/big"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core/tracing"
+	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/params"
 	gethrpc "github.com/ethereum/go-ethereum/rpc"
@@ -126,4 +130,75 @@ func TestTreasuryFlowCategories(t *testing.T) {
 		}
 	}
 
+}
+
+func TestValidatorPenaltySettlement(t *testing.T) {
+	t.Parallel()
+	img, _ := auctionGenesis(t, 2)
+	f := newRequestNodes(t, img)
+	treasury := f.n.frozen.Treasury
+	initial := f.el().GetBalance(treasury).ToBig()
+	f.outcome(protocol.NoReveal, 0, f.seq)
+	f.outcome(protocol.InvalidPayload, 1, f.other)
+	if f.n.native.Custody.PendingPenaltyGwei != 3 || f.el().GetBalance(treasury).ToBig().Cmp(initial) != 0 {
+		t.Fatal("wrong deferred penalty")
+	}
+	// Init code returns the observed Treasury balance as 32 bytes of runtime code.
+	code := append([]byte{0x73}, treasury.Bytes()...)
+	code = append(code, 0x31, 0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3)
+	raw := f.resourceTx(0, 8_000_000, nil, code)
+	f.selfBuild(raw)
+	expected := new(big.Int).Add(initial, big.NewInt(3*params.GWei))
+	h := f.replica.CurrentHeader()
+	receipts, txs, err := f.replica.ExecutionChain().BlockReceipts(h)
+	if err != nil || len(receipts) != 1 || receipts[0].Status != 1 {
+		t.Fatal("expected one successful contract creation", err)
+	}
+	addr := receipts[0].ContractAddress
+	got := new(big.Int).SetBytes(f.el().GetCode(addr))
+	t.Log("before", initial, "expected", expected, "first transaction saw", got)
+	if got.Cmp(expected) != 0 {
+		t.Fatal("incorrect settlement before first transaction")
+	}
+	v := f.replica.InstalledView()
+	row := storage.VaultFlowKey(h.Hash())
+	if ok, err := f.replica.cl.Has(row); err != nil || !ok {
+		t.Fatal("missing cache", err)
+	}
+	a, err := v.VaultFlows(h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a.Treasury.Penalties.Cmp(big.NewInt(3*params.GWei)) != 0 {
+		t.Fatal("classification", a)
+	}
+	if err := f.replica.cl.Delete(row); err != nil {
+		t.Fatal(err)
+	}
+	b, err := v.VaultFlows(h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	x, err := json.Marshal(a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	y, err := json.Marshal(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(x, y) {
+		t.Fatalf("cached=%s rebuilt=%s", x, y)
+	}
+	if ok, err := f.replica.cl.Has(row); err != nil || ok {
+		t.Fatal("unexpected cache write", err)
+	}
+	var observed *big.Int
+	err = v.TraceTransaction(t.Context(), txs[0].Hash(), &tracing.Hooks{OnTxStart: func(ctx *tracing.VMContext, _ *types.Transaction, _ common.Address) {
+		observed = ctx.StateDB.GetBalance(treasury).ToBig()
+	}})
+	if err != nil || observed == nil || observed.Cmp(expected) != 0 {
+		t.Fatal("trace differs", observed, err)
+	}
+	t.Log("cache and rebuild identical, penalty", a.Treasury.Penalties.String(), "trace", observed)
 }

@@ -42,7 +42,7 @@ func (n *Node) ObserveSignedOpen(o *protocol.SignedOpen) error {
 }
 
 func (n *Node) retainObservedAuction(incoming *protocol.PublicAuction) error {
-	stored, err := storage.ReadObservedAuction(n.cl)
+	stored, err := storage.ReadObservedAuction(n.cl, n.image.Schedule)
 	if err != nil {
 		return err
 	}
@@ -68,7 +68,7 @@ func (n *Node) ObservePublicAuction(prior, incoming *protocol.PublicAuction) err
 		return observed
 	}
 	if incoming.Recovery.Notice == nil {
-		latest, err := storage.LatestAuthorization(n.cl, incoming.Open.Height)
+		latest, err := storage.LatestAuthorization(n.cl, incoming.Open.Height, n.image.Schedule)
 		if err != nil {
 			return err
 		}
@@ -223,7 +223,7 @@ func (n *Node) rememberPublicNotice(a *protocol.PublicAuction) (uint64, error) {
 func (n *Node) admitDeliveryWindow(r *protocol.AuctionRecord) error {
 	a := r.PublicAuction(nil)
 	if r.Recovery.Notice == nil {
-		latest, err := storage.LatestAuthorization(n.cl, r.BuildContext().Height)
+		latest, err := storage.LatestAuthorization(n.cl, r.BuildContext().Height, n.image.Schedule)
 		if err != nil {
 			return err
 		}
@@ -249,14 +249,14 @@ func (n *Node) admitDeliveryWindow(r *protocol.AuctionRecord) error {
 
 // Called after authenticating a signed record, including local recovery.
 func (n *Node) checkRetainedResult(r *protocol.Record) error {
-	observed, err := storage.ReadObservedAuction(n.cl)
+	observed, err := storage.ReadObservedAuction(n.cl, n.image.Schedule)
 	if err != nil {
 		return err
 	}
 	if err = n.auction().CheckAuctionResult(r, nil, observed); err != nil {
 		return err
 	}
-	authorization, err := storage.LatestAuthorization(n.cl, r.BuildContext().Height)
+	authorization, err := storage.LatestAuthorization(n.cl, r.BuildContext().Height, n.image.Schedule)
 	if err != nil {
 		return err
 	}

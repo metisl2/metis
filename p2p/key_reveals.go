@@ -37,9 +37,9 @@ func keyRevealMethod(m method) bool {
 	return m == AnnounceKeyReveals || m == KeyRevealInventory || m == KeyRevealsByRequest || m == PublicKeysByID
 }
 
-// KeyMaterialPeer permits the same bounded exchange for public keys and reveals.
+// DataExchangePeer authorizes direct exchange of transactions, public keys and reveals.
 // Hidden operators use their Gateway allowlist. Gateways check the active role.
-func (h *Host) KeyMaterialPeer(id peer.ID, public bool) bool {
+func (h *Host) DataExchangePeer(id peer.ID, public bool) bool {
 	if h.gate != nil {
 		return h.gate[id] != nil
 	}
@@ -75,7 +75,7 @@ func checkKeyRevealAnnouncements(items []KeyRevealAnnouncement, after protocol.K
 }
 
 func (h *Host) ServeKeyReveals(ctx context.Context, public bool, inventory func(protocol.KeyRevealCommitment) []KeyRevealAnnouncement, lookup func([]KeyRevealAnnouncement) []protocol.KeyRevealSidecar, announced func(peer.ID, []KeyRevealAnnouncement)) {
-	allowPeer := func(id peer.ID) bool { return h.KeyMaterialPeer(id, public) }
+	allowPeer := func(id peer.ID) bool { return h.DataExchangePeer(id, public) }
 	serve := func(m method, reply func(peer.ID, []byte) ([]byte, error)) {
 		h.handleStream(ctx, m, allowPeer, func(ctx context.Context, s network.Stream) error {
 			return h.serve(ctx, s, m, func(_ context.Context, id peer.ID, raw []byte) ([]byte, error) {

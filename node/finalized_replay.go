@@ -21,7 +21,7 @@ func (n *Node) ApplyAcceptedReplay(ctx context.Context, replay *protocol.ReplayR
 	if n.halted {
 		return consensus.ErrSafetyHalt
 	}
-	auction, err := storage.ReadObservedAuction(n.cl)
+	auction, err := storage.ReadObservedAuction(n.cl, n.image.Schedule)
 	if err != nil {
 		return err
 	}

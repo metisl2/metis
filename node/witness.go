@@ -80,7 +80,7 @@ func (n *Node) checkReplayAuction(r *protocol.Record, signer *rolesigner.Signer,
 		// The Result is authenticated even when an unsigned local intent
 		// prevents installation. Keep its signing preimage across restart.
 		header := protocol.SignedHeader{Header: r.Header, Signature: r.Signature}
-		return errors.Join(err, n.ObserveNextHeader(header, nil))
+		return errors.Join(err, n.retainAuthenticatedHeader(header, nil))
 	}
 	return err
 }

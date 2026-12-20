@@ -18,11 +18,23 @@ The first command builds the local binaries. The private run uses one loopback G
 
 Check the printed `build/cold-start-*` directory. Each run writes `evidence.json`, exports signed records under `history/` and stops its processes. Keep generated operator keys and passwords private. Heights depend on transaction inclusion. Compare the following observations at the recorded heads.
 
+Use `initialQueue` and `pendingQueue` to compare the Hub’s allocated, exported and consumed sequences. Match each `receipts` entry to its included block. For first-member creation, `preflight` contains the request parameters and RPC results from the same installed parent, including the raw fee call. The `usage` and `previousUsage` observations use the recorded heights. Check the head and number of usable Gateways in each route observation. During a complete private outage or handover, every `pause` sample must keep the same full head and zero Gateways over at least 2.5 seconds. This bounded observation covers several production ticks.
+
 | Run | Expected observations |
 | --- | --- |
-| Private and public cold start | Compare `disconnected`, `beforeReconnect` and `restored`. Losing the only Gateway holds the entire CommonHead. With one remaining public Gateway the Archive continues to advance. The prospective Sequencer syncs without an active route. The pending request has no index. Activation assigns index 0. The Validator opens at least two auction attempts while the first member is offline. Check that `attempts >= 2` and that the full Validator head still equals the activation head before reconnection. The next installed height is an auction won by index 0. |
-| `--handover` | A pre-synced successor goes offline before activation. Compare `outgoing`, `installed` and `resumed`. The old beneficiary receives the activation block's 37 wei reveal tip. The old key loses its lease. The next block waits for the successor and uses the new beneficiary as Coinbase. |
-| `--index-change` | Two requests are pending together. The first activation assigns index 0 to sequencer-b and the second assigns index 1 to sequencer-a. Verify each accepted `Entity` against `metis_getKeyUsage` at its recorded H. The script stops each node, fixes `Index` in its own `network.json`, and restarts it with its original database. Both stay online to fulfill outstanding Bids. The captured `resumed` auction has winner 1. |
+| Private and public cold start | Compare `disconnected`, `beforeReconnect` and `restored`. Losing the only Gateway holds the entire CommonHead. With one remaining public Gateway the Archive continues to advance. The prospective Sequencer syncs without an active route. The pending request has no index. Activation assigns index 0. The Validator opens at least two auction attempts while the first member is offline. Check `attempts >= 2` and compare `offlineHead` with `first.Head` before reconnection. For public operation check `archiveOnRelayB` and the `-32601` method error in `gatewayRejection`. The next installed height is an auction won by index 0. |
+| `--handover` | A pre-synced successor goes offline before activation. Compare `outgoing`, `installed` and `resumed`. Subtract the hexadecimal `balanceBefore` from `balanceAfter` for the old beneficiary. The difference is the 37 wei reveal tip. Compare `activationBlock.miner` and `successorBlock.miner`. The `active`, `retired`, `oldGateways` and `successor` readings show the lease transfer. The next block waits for the successor and uses the new beneficiary as Coinbase. |
+| `--index-change` | Two requests are pending together. The first activation assigns index 0 to sequencer-b and the second assigns index 1 to sequencer-a. Compare `firstRoute` and `secondRoute` with each accepted `Entity`. Each includes `metis_getKeyUsage` at the recorded H, both configured indices and the corrected route. The script stops each node, fixes `Index` in its own `network.json`, and restarts it with its original database. Both stay online to fulfill outstanding Bids. The captured `resumed` auction has winner 1. |
+
+To verify an export, set `run` to the printed directory. Check that `resumed.Head` equals `history/head.json` and replay the signed records into a fresh directory. The command verifies the BlockID and both roots at the exported height. Keep the RPC file alongside the history for observations that replay cannot reconstruct, including lease counts and the offline samples.
+
+```sh
+records="$run/history"
+jq -e --slurpfile tip "$records/head.json" '.resumed.Head == $tip[0]' "$run/evidence.json"
+build/metis-node replay signed --network "$records" --records "$records" \
+  --datadir "$(mktemp -d)" --through "$(jq -er .H "$records/head.json")" \
+  --expected-head "$records/head.json"
+```
 
 ## Five-Process Core Devnet
 

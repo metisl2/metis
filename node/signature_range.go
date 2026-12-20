@@ -398,11 +398,11 @@ func (n *Node) installEvidenceRange(ctx context.Context, j protocol.SignaturePub
 // Compare only after the entire suffix and its proof or settlement have
 // authenticated the replay inputs. An unverified peer cannot cause a halt.
 func (n *Node) checkRangeAuthorization(intent rangeInstallIntent, proof *protocol.ProofArtifact) error {
-	observed, err := storage.ReadObservedAuction(n.cl)
+	observed, err := storage.ReadObservedAuction(n.cl, n.image.Schedule)
 	if err != nil {
 		return err
 	}
-	latest, err := storage.LatestAuthorization(n.cl, n.head.H+1)
+	latest, err := storage.LatestAuthorization(n.cl, n.head.H+1, n.image.Schedule)
 	if err != nil {
 		return err
 	}

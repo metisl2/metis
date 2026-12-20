@@ -31,14 +31,10 @@ func (n *Node) Produce(ctx context.Context, clock consensus.Clock, validator, se
 	key := sequencer.Key().Record(protocol.NetworkInstanceID(n.image.NetworkInstanceID()))
 	for index, member := range n.native.Members {
 		if member.Key == key {
-			return n.ProduceAuction(ctx, clock, validator, []consensus.Offer{{Index: index, Signer: sequencer, Input: input, KeyRevealWitnesses: witnesses}})
+			return n.ProduceBlock(ctx, clock, validator, []consensus.Offer{{Index: index, Signer: sequencer, Input: input, KeyRevealWitnesses: witnesses}}, nil)
 		}
 	}
 	return nil, errors.New("unknown sequencer signer")
-}
-
-func (n *Node) ProduceAuction(ctx context.Context, clock consensus.Clock, validator *rolesigner.Signer, offers []consensus.Offer) ([]byte, error) {
-	return n.ProduceBlock(ctx, clock, validator, offers, nil)
 }
 
 // ProduceBlock resolves prior duties before freezing the new production source.
@@ -178,7 +174,7 @@ func (n *Node) checkRecoveryDuties(s *rolesigner.Signer) error {
 	if err := n.checkRecoveryNotice(s, h); err != nil {
 		return err
 	}
-	observed, err := storage.ReadObservedAuction(n.cl)
+	observed, err := storage.ReadObservedAuction(n.cl, n.image.Schedule)
 	if err != nil || observed == nil {
 		return err
 	}
@@ -192,7 +188,7 @@ func (n *Node) checkRecoveryDuties(s *rolesigner.Signer) error {
 }
 
 func (n *Node) checkRecoveryNotice(s *rolesigner.Signer, h uint64) error {
-	latest, err := storage.LatestAuthorization(n.cl, h)
+	latest, err := storage.LatestAuthorization(n.cl, h, n.image.Schedule)
 	if err != nil || latest == nil {
 		return err
 	}

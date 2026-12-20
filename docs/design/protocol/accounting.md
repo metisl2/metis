@@ -35,9 +35,11 @@ The complete registration list is sorted, unique and limited to 64 entries. Elig
 
 ### 4.3 Winning price and fixed reward
 
-Every candidate uses the parent Validator beneficiary, parent winner beneficiary as Coinbase, and parent fixed amount. If the parent pool cannot pay that amount in full, R is zero. Otherwise debit R from the pool. Debit B from the winner’s bidding balance before consuming their withdrawal requests. Credit Coinbase with R and the Validator beneficiary with B at EndBlock. Convert Gwei to wei before applying the credits. Skip zero credits and accumulate both if the addresses coincide. These writes execute no recipient code, consume no user gas, generate no receipt, log or EIP-4895 withdrawal, and enter the post-transaction BAL and execution root.
+For a Validator NORMAL use the parent Validator beneficiary as Coinbase. Set B and R to zero even with a funded pool. For an auction NORMAL use the parent winner beneficiary as Coinbase. Debit the signed winning price B from the winner’s BidBalance before consuming withdrawal requests. Reserve the parent fixed reward R only if the parent RewardPool covers it in full. Otherwise R is zero. A zero winning price still permits a funded reward.
 
-User transactions cannot spend EndBlock income earlier in the block. A new payout address, Validator, parameter change or pool contribution affects subsequent heights only. Re-execute a raised price even with identical transaction bytes. Only an installed NORMAL pays. Rejected, abandoned and CL-only candidates leave those accounts and the bid budget unchanged.
+At EndBlock debit the reserved R from the pool, credit Coinbase with R and credit the parent Validator beneficiary with B. Convert Gwei to wei, skip zero credits and accumulate both if the addresses coincide. The credits execute no recipient code, consume no user gas, generate no receipt, log or EIP-4895 withdrawal, and enter the post-transaction BAL and execution root. User transactions cannot spend EndBlock income earlier in the block.
+
+A new payout address, Validator, parameter change or pool contribution affects subsequent heights only. Re-execute a raised price even with identical transaction bytes. Abandoned drafts and unselected candidates leave balances unchanged. Only an installed NORMAL pays the direct credits. Each installed CL-only result charges the winner under §4.4.
 
 ### 4.4 Penalties
 

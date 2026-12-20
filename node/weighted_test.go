@@ -148,19 +148,7 @@ func TestEmptyRegistration(t *testing.T) {
 	if len(f.n.native.Registered) != 0 || !f.n.native.HasSequencerIndex || f.n.native.LastSequencerIndex != 1 {
 		t.Fatal("lost exited members")
 	}
-	q, err := f.n.native.QualificationInterval(f.clock.Now())
-	if err != nil || len(q.Public.Active) != 0 || q.Public.PreRoot != q.Public.PostRoot {
-		t.Fatal(err)
-	}
-	const name = "empty.qualification.json"
-	data := mustResourceJSON(t, q)
-	if dir := os.Getenv("METIS_COMBINED_EXPORT"); dir != "" {
-		if err := os.WriteFile(filepath.Join(dir, name), data, 0600); err != nil {
-			t.Fatal(err)
-		}
-	} else if want, err := os.ReadFile(filepath.Join("../spec/testvectors/origin-queue-minbond", name)); err != nil || !bytes.Equal(want, data) {
-		t.Fatal("empty registration proof", err)
-	}
+	checkEmptyQualification(t, f, "empty.qualification.json")
 	var base chainsnapshot.Base
 	if err := base.CaptureNative(*f.n.native); err != nil {
 		t.Fatal(err)
@@ -259,5 +247,21 @@ func TestCreationMinBond(t *testing.T) {
 	}
 	if db.GetBalance(escrow).CmpUint64(200*params.GWei+17) != 0 {
 		t.Fatal("creation liability")
+	}
+}
+
+func checkEmptyQualification(t *testing.T, f *requestHistory, name string) {
+	t.Helper()
+	q, err := f.n.native.QualificationInterval(f.clock.Now())
+	if err != nil || len(q.Public.Active) != 0 || q.Public.PreRoot != q.Public.PostRoot {
+		t.Fatal(err)
+	}
+	data := mustResourceJSON(t, q)
+	if dir := os.Getenv("METIS_COMBINED_EXPORT"); dir != "" {
+		if err := os.WriteFile(filepath.Join(dir, name), data, 0600); err != nil {
+			t.Fatal(err)
+		}
+	} else if want, err := os.ReadFile(filepath.Join("../spec/testvectors/origin-queue-minbond", name)); err != nil || !bytes.Equal(want, data) {
+		t.Fatal("empty registration proof", err)
 	}
 }

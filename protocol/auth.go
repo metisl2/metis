@@ -11,19 +11,16 @@ import (
 // MaxReplaySignatures bounds the historical role signatures before PoPs.
 const MaxReplaySignatures = 2
 
-func (r *ReplayRecord) SignatureCount() int {
-	if r.Validator != nil {
+func productionSignatureCount(v *ValidatorBuild) int {
+	if v != nil {
 		return 1
 	}
 	return MaxReplaySignatures
 }
 
-func (r *Record) SignatureCount() int {
-	if r.Validator != nil {
-		return 1
-	}
-	return MaxReplaySignatures
-}
+func (r *ReplayRecord) SignatureCount() int { return productionSignatureCount(r.Validator) }
+
+func (r *Record) SignatureCount() int { return productionSignatureCount(r.Validator) }
 
 // ValidateSignerKeys binds the detached Bid and Validator openings to their
 // authenticated historical role records. The signature verifier checks the

@@ -99,7 +99,7 @@ func TestSelectionRetryTelemetry(t *testing.T) {
 		backend.refuse = p == protocol.SelectionSigning && stage == "intent"
 	}
 	offers := []consensus.Offer{{Index: 0, Signer: f.seq}, {Index: 1, Signer: f.other}}
-	if _, err := f.n.ProduceAuction(ctx, &f.clock, v, offers); !errors.Is(err, signing.ErrSigningRefused) || f.n.Halted() {
+	if _, err := f.n.ProduceBlock(ctx, &f.clock, v, offers, nil); !errors.Is(err, signing.ErrSigningRefused) || f.n.Halted() {
 		t.Fatal("refusal", err)
 	}
 	if testutil.CollectAndCount(metrics.WinningBids) != 0 || bytes.Contains(logs.Bytes(), []byte("winning bid")) {
@@ -115,7 +115,7 @@ func TestSelectionRetryTelemetry(t *testing.T) {
 	}
 	defer func() { _ = v.Close() }()
 	// Retry without bidders so the recovered Selection is durable but delivery must wait.
-	if _, err := f.n.ProduceAuction(ctx, &f.clock, v, nil); err == nil || err.Error() != "selected delivery service unavailable" || f.n.Halted() {
+	if _, err := f.n.ProduceBlock(ctx, &f.clock, v, nil, nil); err == nil || err.Error() != "selected delivery service unavailable" || f.n.Halted() {
 		t.Fatal("delivery outage", err)
 	}
 	check := func() {
@@ -125,7 +125,7 @@ func TestSelectionRetryTelemetry(t *testing.T) {
 		}
 	}
 	check()
-	if _, err := f.n.ProduceAuction(ctx, &f.clock, v, offers); err != nil {
+	if _, err := f.n.ProduceBlock(ctx, &f.clock, v, offers, nil); err != nil {
 		t.Fatal(err)
 	}
 	check()

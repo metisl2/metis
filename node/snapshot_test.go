@@ -775,6 +775,37 @@ func TestFinalizedSnapshotSignatureRange(t *testing.T) {
 	ctx := t.Context()
 	native := installed(t, t.TempDir(), img)
 	defer func() { _ = native.Close() }()
+	t.Run("preserve existing signer", func(t *testing.T) {
+		dir := t.TempDir()
+		journal := filepath.Join(dir, "signer")
+		validator := signerWithSource(t, journal, 1, true, img.Schedule)
+		if err := native.CheckSigningHistory(validator); err != nil {
+			t.Fatal(err)
+		}
+		o, err := native.open(native.Head().Time+1, protocol.FirstAttempt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		plan, err := native.PublicPlan(o.PublicationPlan)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := validator.SignOpen(ctx, &o, plan); err != nil {
+			t.Fatal(err)
+		}
+		if err := validator.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := InstallSnapshot(dir, img, &snap, trust); err == nil || !strings.Contains(err.Error(), "fresh node directory: found signer") {
+			t.Fatal("snapshot accepted a prior journal", err)
+		}
+		validator = signerWithSource(t, journal, 1, true, img.Schedule)
+		defer func() { _ = validator.Close() }()
+		duty, err := validator.AuctionDuty(o.Height, o.Attempt)
+		if err != nil || duty.Open == nil || *duty.Open != o {
+			t.Fatal("snapshot lost the previous signing duty", err)
+		}
+	})
 	if err := native.ReplayDirectory(ctx, filepath.Join(work, "history"), 5, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -796,14 +827,58 @@ func TestFinalizedSnapshotSignatureRange(t *testing.T) {
 	if dst.Head().H != 2 || dst.Records().FirstRecord() != 0 {
 		t.Fatal("expected H2 checkpoint with no installed records")
 	}
-	if err := dst.InstallSignatureRange(ctx, testRangeVerifier{j}, &proof, func(h uint64) (EvidenceHeight, error) {
+	// Build a delayed, signed Open against the actual checkpoint parent.
+	next, err := native.Records().InstalledReplay(dst.Head().H + 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	o, err := dst.open(next.Open.OpenTime+1, next.Open.Attempt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	validator := signerWithSource(t, t.TempDir(), 1, true, img.Schedule)
+	defer func() { _ = validator.Close() }()
+	late := protocol.PublicAuction{Open: o, OpenSignature: auctionTestSignature(t, validator, protocol.OpenSigning, &o)}
+	load := func(h uint64) (EvidenceHeight, error) {
 		b, err := native.ExportBundle(h)
 		if err != nil {
 			return EvidenceHeight{}, err
 		}
 		r, err := native.Records().InstalledReplay(h)
 		return EvidenceHeight{Record: r, Source: b.Source, Witness: b.Witness}, err
-	}); err != nil {
+	}
+	t.Run("preserve observed Open on reinstall", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := InstallSnapshot(dir, img, &snap, trust); err != nil {
+			t.Fatal(err)
+		}
+		n, err := OpenNode(dir, img)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := n.ObserveSignedOpen(&protocol.SignedOpen{Open: o, Signature: late.OpenSignature}); err != nil {
+			t.Fatal(err)
+		}
+		if err := n.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := InstallSnapshot(dir, img, &snap, trust); err == nil || !strings.Contains(err.Error(), "fresh node directory") {
+			t.Fatal("accepted reinstall over an observed Open", err)
+		}
+		n, err = OpenNode(dir, img)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = n.Close() }()
+		if err := n.InstallSignatureRange(ctx, testRangeVerifier{j}, &proof, load); !errors.Is(err, consensus.ErrSafetyHalt) || !n.Halted() || n.Head() != dst.Head() {
+			t.Fatal("proof crossed an observed Open at the checkpoint", err)
+		}
+		evidence, err := storage.ReadConflictEvidence(n.cl)
+		if err != nil || len(evidence) == 0 {
+			t.Fatal("missing proof conflict evidence", err)
+		}
+	})
+	if err := dst.InstallSignatureRange(ctx, testRangeVerifier{j}, &proof, load); err != nil {
 		t.Fatal(err)
 	}
 	if err := dst.Close(); err != nil {
@@ -816,9 +891,14 @@ func TestFinalizedSnapshotSignatureRange(t *testing.T) {
 	if dst.Records().FirstRecord() != 3 || dst.Head() != native.Head() || dst.SourceStatus() != native.SourceStatus() {
 		t.Fatal("proof suffix differs from native or changed the snapshot history boundary")
 	}
-	validator := validatorSigner(t, t.TempDir(), 1)
-	defer func() { _ = validator.Close() }()
 	if err := dst.CheckSigningHistory(validator); err == nil {
 		t.Fatal("checkpoint suffix opened signing")
+	}
+	if err := dst.ObserveInstalledAuction(&late); !errors.Is(err, consensus.ErrSafetyHalt) || !dst.Halted() || dst.Head() != native.Head() {
+		t.Fatal("missing late Open conflict after snapshot and proof recovery", err)
+	}
+	evidence, err := storage.ReadConflictEvidence(dst.cl)
+	if err != nil || !bytes.Contains(evidence, late.OpenSignature) {
+		t.Fatal("missing delayed Open after snapshot recovery", err)
 	}
 }

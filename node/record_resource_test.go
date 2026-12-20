@@ -85,7 +85,7 @@ func TestMaximumEvidenceRecord(t *testing.T) {
 	const transactionsOffset = 0 // CandidateInput starts with the transaction offset.
 	copy(evidence[transactionsOffset:transactionsOffset+4], []byte{255, 255, 255, 255})
 	offers = append(offers, malformedResourceOffer(f, evidence))
-	raw, err := f.n.ProduceAuction(t.Context(), &f.clock, f.val, offers)
+	raw, err := f.n.ProduceBlock(t.Context(), &f.clock, f.val, offers, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -313,7 +313,7 @@ func TestBatchedSequencerGrowth(t *testing.T) {
 	f.Manifest = manifest
 	growSequencers(t, f, manifest, 18, 34, 50, 64)
 	offers := append(fullResourceBidSet(t, f), consensus.Offer{Index: 0, Signer: f.seq, Input: protocol.Quote{BidGwei: 2}})
-	raw, err := f.n.ProduceAuction(t.Context(), &f.clock, f.val, offers)
+	raw, err := f.n.ProduceBlock(t.Context(), &f.clock, f.val, offers, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -515,7 +515,7 @@ func maximumRecovery(t *testing.T, outcomes ...protocol.CommitResult) {
 		}
 		offers = append(offers, winner)
 		before := f.n.Head()
-		if _, err = f.n.ProduceAuction(t.Context(), &f.clock, f.val, offers); !errors.Is(err, outage) || f.n.Head() != before {
+		if _, err = f.n.ProduceBlock(t.Context(), &f.clock, f.val, offers, nil); !errors.Is(err, outage) || f.n.Head() != before {
 			t.Fatal("interrupted selection", err)
 		}
 		f.clock += 10
@@ -525,7 +525,7 @@ func maximumRecovery(t *testing.T, outcomes ...protocol.CommitResult) {
 				return consensus.Delivery{WindowClosed: true}, f.clock.WaitUntil(ctx, d.Notice.Notice.RevealDeadline)
 			}
 		}
-		raw, err := f.n.ProduceAuction(t.Context(), &f.clock, f.val, offers)
+		raw, err := f.n.ProduceBlock(t.Context(), &f.clock, f.val, offers, nil)
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -91,7 +91,7 @@ func (s *service) recoverPublicKeys(ctx context.Context, view *node.History, mis
 		peers = append(peers, gateway.ID)
 	}
 	for _, id := range s.host.Network().Peers() {
-		if !slices.Contains(peers, id) && s.host.KeyMaterialPeer(id, s.mesh != nil) {
+		if !slices.Contains(peers, id) && s.host.DataExchangePeer(id, s.mesh != nil) {
 			peers = append(peers, id)
 		}
 	}
@@ -155,7 +155,7 @@ func (s *service) startKeyReveals(ctx context.Context, public bool) {
 
 func (s *service) keyRevealPeers(public bool) []peer.ID {
 	return slices.DeleteFunc(s.host.Network().Peers(), func(id peer.ID) bool {
-		if !s.host.KeyMaterialPeer(id, public) {
+		if !s.host.DataExchangePeer(id, public) {
 			return true
 		}
 		m, err := s.host.Peerstore().FirstSupportedProtocol(id, p2p.KeyRevealInventory.ID())
@@ -221,7 +221,7 @@ func (s *service) syncKeyReveals(ctx context.Context, public bool, announcements
 		case <-ctx.Done():
 			return
 		case ann := <-announcements:
-			if s.host.KeyMaterialPeer(ann.from, public) {
+			if s.host.DataExchangePeer(ann.from, public) {
 				s.pullAnnouncedKeyReveals(ctx, ann)
 			}
 			continue

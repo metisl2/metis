@@ -84,7 +84,7 @@ func (s *service) broadcastTransaction(ctx context.Context, hash common.Hash) {
 	recipients := s.host.Network().Peers()
 	if s.mesh == nil {
 		recipients = slices.DeleteFunc(recipients, func(id peer.ID) bool {
-			return !s.host.KeyMaterialPeer(id, false)
+			return !s.host.DataExchangePeer(id, false)
 		})
 	}
 	s.host.BroadcastTransaction(ctx, tx, s.mesh, recipients)

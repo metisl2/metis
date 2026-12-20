@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"math"
 	"math/big"
+	"slices"
 	"strings"
 	"testing"
 
@@ -37,7 +39,9 @@ type fixedSelection struct {
 }
 
 func (s fixedSelection) Select(protocol.Head, *types.Header, uint64) ([][]byte, error) {
-	return s.transactions, s.err
+	// The builder may compact its selection in place. Keep the fixture
+	// intact for subsequent drafts and for comparing the retained prefix.
+	return slices.Clone(s.transactions), s.err
 }
 
 func (f *requestHistory) selfBuild(txs ...[]byte) *protocol.Record {
@@ -77,6 +81,7 @@ func TestValidatorColdStart(t *testing.T) {
 	if f.n.native.HasSequencerIndex || len(f.n.native.Registered) != 0 {
 		t.Fatal("nonempty genesis")
 	}
+	checkEmptyQualification(t, f, "fresh.qualification.json")
 	r := f.selfBuild()
 	if !bytes.Equal(r.OriginalInput, []byte{8, 0, 0, 0, 8, 0, 0, 0}) {
 		t.Fatalf("empty candidate %x", r.OriginalInput)
@@ -148,7 +153,7 @@ func TestValidatorColdStart(t *testing.T) {
 		}
 	}
 	before := f.n.head
-	if _, err := f.n.ProduceAuction(t.Context(), &f.clock, f.val, nil); !errors.Is(err, rolesigner.ErrAttemptClosed) || before != f.n.head {
+	if _, err := f.n.ProduceBlock(t.Context(), &f.clock, f.val, nil, nil); !errors.Is(err, rolesigner.ErrAttemptClosed) || before != f.n.head {
 		t.Fatal("offline eligible member must not transfer production", err)
 	}
 	seq := signerWithSource(t, t.TempDir(), 10, false, img.Schedule)
@@ -310,7 +315,7 @@ func TestValidatorDraft(t *testing.T) {
 	if _, err = replay.CheckPayload(); err == nil {
 		t.Fatal("accepted a payload from another build context without PoP")
 	}
-	// Repeated independent invalid senders exhaust the draft budget.
+	// With no pending reveal an entirely invalid pool gives an empty input.
 	var invalid [][]byte
 	for k := byte(11); k < 18; k++ {
 		invalid = append(invalid, f.tx(k, to, 1, ""))
@@ -319,6 +324,76 @@ func TestValidatorDraft(t *testing.T) {
 	if !bytes.Equal(r.OriginalInput, []byte{8, 0, 0, 0, 8, 0, 0, 0}) {
 		t.Fatal("draft retry did not produce an empty ordinary list")
 	}
+	// Even after all retries, the valid tail must be dropped but a
+	// pending reveal and its system effects must survive.
+	reveal := prepareDraftReveal(t, f)
+	tail := f.tx(3, to, 1, "")
+	r = f.selfBuild(append(invalid, tail)...)
+	checkDraftActivation(t, f, r, reveal, nil)
+}
+
+func prepareDraftReveal(t *testing.T, f *requestHistory) protocol.KeyRevealCommitment {
+	t.Helper()
+	txs := f.creationTransactions(1, 1000)
+	f.selfBuild(txs[:3]...)
+	f.selfBuild(txs[3:]...)
+	if requestAt(t, f.n.native, 1).Status != state.PendingKey {
+		t.Fatal("missing pending creation")
+	}
+	key, err := crypto.ToECDSA(common.Hash{31: 10}.Bytes())
+	if err != nil {
+		t.Fatal(err)
+	}
+	reveal := f.reveal(1, key)
+	if ok, err := f.admitKeyReveal(reveal); err != nil || !ok {
+		t.Fatal("reveal admission", err)
+	}
+	refs, _ := revealInputs(t, f.n.image.NetworkInstanceID(), []revealFixture{reveal})
+	return refs[0]
+}
+
+func checkDraftActivation(t *testing.T, f *requestHistory, r *protocol.Record, reveal protocol.KeyRevealCommitment, txs [][]byte) {
+	t.Helper()
+	want, err := protocol.MarshalSSZ(&protocol.CandidateInput{Transactions: txs, KeyReveals: []protocol.KeyRevealCommitment{reveal}})
+	if err != nil || !bytes.Equal(r.OriginalInput, want) {
+		t.Fatal("draft lost the reveal or changed the retained transactions", err)
+	}
+	if requestAt(t, f.n.native, 1).Status != state.Accepted || !f.n.native.HasSequencerIndex || f.n.native.Members[0].Key.KeyID != reveal.KeyID {
+		t.Fatal("missing activation after draft retry")
+	}
+}
+
+func TestValidatorBlockLimit(t *testing.T) {
+	t.Parallel()
+	f := newOutboxHistory(t, true)
+	reveal := prepareDraftReveal(t, f)
+	to := common.HexToAddress("0xb001")
+	input := protocol.CandidateInput{KeyReveals: []protocol.KeyRevealCommitment{reveal}}
+	// The candidate fits SSZ but the complete execution block exceeds
+	// MaxBlockSize. The outbox checkpoint and activation must still run.
+	const dataBytes = 128_920
+	start := f.nonce[3]
+	for i := range uint64(65) {
+		input.Transactions = append(input.Transactions, f.resourceTx(start+i, 9_000_000, &to, make([]byte, dataBytes)))
+	}
+	size, err := protocol.SizeSSZ(&input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	last := len(input.Transactions) - 1
+	length := dataBytes + protocol.MaxCandidateBytes - size - 8
+	input.Transactions[last] = f.resourceTx(start+64, 9_000_000, &to, make([]byte, length))
+	if size, err = protocol.SizeSSZ(&input); err != nil || size > protocol.MaxCandidateBytes {
+		t.Fatal("candidate exceeded input budget", size, err)
+	}
+	r := f.selfBuild(input.Transactions...)
+	checkDraftActivation(t, f, r, reveal, input.Transactions[:last])
+	head := f.replica.Head()
+	block := f.replica.ExecutionChain().GetBlock(head.ExecutionHash, head.E)
+	if block == nil || block.Size() > params.MaxBlockSize || block.Size()+uint64(len(input.Transactions[last])) <= params.MaxBlockSize {
+		t.Fatal("expected exactly one oversized transaction suffix")
+	}
+	t.Logf("candidate bytes=%d installed=%d trimmed=%d", size, block.Size(), len(input.Transactions[last]))
 }
 
 func TestValidatorEVMReceipts(t *testing.T) {
@@ -508,9 +583,9 @@ func TestCrossSourceConflict(t *testing.T) {
 		}
 	})
 	t.Run("unsigned Open requires reconciliation", func(t *testing.T) {
-		dir := t.TempDir()
+		dir, journal := t.TempDir(), t.TempDir()
 		dst := installed(t, dir, img)
-		val := signerWithSource(t, t.TempDir(), 1, true, img.Schedule)
+		val := signerWithSource(t, journal, 1, true, img.Schedule)
 		defer func() { _ = dst.Close(); _ = val.Close() }()
 		if err := dst.Import(t.Context(), f.steps[0].Record); err != nil {
 			t.Fatal(err)
@@ -531,14 +606,25 @@ func TestCrossSourceConflict(t *testing.T) {
 			}()
 			_, _ = val.SignOpen(t.Context(), &o, plan)
 		}()
+		// The signed record authenticates the Result even when the local
+		// off-chain public key is temporarily unavailable.
+		key := dst.native.ValidatorKey
+		pub, err := dst.PublicKey(key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		(&requestHistory{t: t, n: dst}).removePublicKey(key)
 		if _, err := dst.ReplaySigned(t.Context(), storage.SignedReplay{Record: raw}, nil, val, nil, nil); !errors.Is(err, storage.ErrConflictingSigningIntent) || errors.Is(err, consensus.ErrSafetyHalt) || dst.Halted() || dst.Head() != parent {
 			t.Fatal("unsigned intent incorrectly treated as signed evidence", err)
 		}
-		val.OnSigningStage = func(p protocol.SigningPurpose, stage string) {
-			t.Fatalf("resumed signing over a verified Result: %s %s", p, stage)
+		if err := dst.RetainPublicKey(key, pub); err != nil {
+			t.Fatal(err)
 		}
 		checkPaused := func() {
 			t.Helper()
+			val.OnSigningStage = func(p protocol.SigningPurpose, stage string) {
+				t.Fatalf("resumed signing over a verified Result: %s %s", p, stage)
+			}
 			clock := testClock(o.OpenTime)
 			_, err := dst.ProduceBlock(t.Context(), &clock, val, nil, nil)
 			if err == nil || errors.Is(err, consensus.ErrSafetyHalt) || dst.Halted() || dst.Head() != parent {
@@ -549,10 +635,14 @@ func TestCrossSourceConflict(t *testing.T) {
 		if err := dst.Close(); err != nil {
 			t.Fatal(err)
 		}
+		if err := val.Close(); err != nil {
+			t.Fatal(err)
+		}
 		dst, err = OpenNode(dir, img)
 		if err != nil {
 			t.Fatal(err)
 		}
+		val = signerWithSource(t, journal, 1, true, img.Schedule)
 		checkPaused()
 		// A node that installed the same history while the signer was
 		// disconnected must pause on reattachment, too.
@@ -608,9 +698,17 @@ func TestCrossSourceConflict(t *testing.T) {
 		if err = dst.Close(); err != nil {
 			t.Fatal(err)
 		}
-		dst, err = OpenNode(dir, img)
+		// The upgrade affects the later auction Open but not the earlier
+		// self build. A stale observation must pause, without a durable halt.
+		updated := *img
+		updated.Schedule = upgradeSchedule(t, img.Execution.Timestamp, o.ExecutionTime, o.ExecutionTime+10)
+		dst, err = OpenNode(dir, &updated)
 		if err != nil {
 			t.Fatal(err)
+		}
+		install := func() error {
+			_, err := dst.ReplaySigned(t.Context(), storage.SignedReplay{Record: raw}, nil, nil, nil, nil)
+			return err
 		}
 		if proof {
 			j, err := da.InstalledSignatureJournal(t.Context(), 2, 2, 1, img.Schedule, f.n.Records())
@@ -627,18 +725,26 @@ func TestCrossSourceConflict(t *testing.T) {
 				b, err := f.n.ExportBundle(h)
 				return EvidenceHeight{Record: r, Witness: b.Witness, Source: b.Source}, err
 			}
-			install := func() error { return dst.InstallSignatureRange(t.Context(), testRangeVerifier{j}, &a, load) }
+			install = func() error { return dst.InstallSignatureRange(t.Context(), testRangeVerifier{j}, &a, load) }
 			if err = install(); err == nil || dst.Halted() || dst.Head() != parent {
 				t.Fatal("invalid proof", err)
 			}
 			a.Proof = []byte{1}
-			if err = install(); !errors.Is(err, consensus.ErrSafetyHalt) {
-				t.Fatal("proven conflict", err)
-			}
-		} else {
-			if _, err = dst.ReplaySigned(t.Context(), storage.SignedReplay{Record: raw}, nil, nil, nil, nil); !errors.Is(err, consensus.ErrSafetyHalt) {
-				t.Fatal("signed conflict", err)
-			}
+		}
+		want := updated.Schedule.CheckOpen(&o)
+		if err := install(); err == nil || want == nil || !strings.Contains(err.Error(), want.Error()) || dst.Halted() || dst.Head() != parent {
+			t.Fatalf("proof=%t: expected version conflict %v without halt, got %v", proof, want, err)
+		}
+		if err := dst.Close(); err != nil {
+			t.Fatal(err)
+		}
+		// Restoring the original schedule must still find the signed Open.
+		dst, err = OpenNode(dir, img)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = install(); !errors.Is(err, consensus.ErrSafetyHalt) {
+			t.Fatalf("proof=%t: lost retained auction conflict: %v", proof, err)
 		}
 		evidence, err := storage.ReadConflictEvidence(dst.cl)
 		if err != nil || len(evidence) == 0 || !dst.Halted() || dst.Head() != parent {
@@ -812,4 +918,118 @@ func TestValidatorHandover(t *testing.T) {
 	if f.n.CurrentHeader().Coinbase != nextBeneficiary || r.BuildContext().ProtocolVersion != 2 || r.BuildContext().ValidatorKeyID != next.Key().ID(protocol.NetworkInstanceID(img.NetworkInstanceID())) {
 		t.Fatal("wrong successor version, key or beneficiary")
 	}
+}
+
+// Both journals contain the same signed auction, though the Validator
+// never completed its Result and the winner also has a local Bid.
+func TestCrossSourceJournalRecovery(t *testing.T) {
+	t.Parallel()
+	img, _ := auctionGenesis(t, 1)
+	f := newRequestNodes(t, img)
+	f.outcome(protocol.NoReveal, 0, f.seq)
+	parent := f.n.Head()
+	validator := signerWithSource(t, t.TempDir(), 1, true, img.Schedule)
+	defer func() { _ = validator.Close() }()
+	var auction protocol.PublicAuction
+	f.replica.OnPublicAuction = func(a protocol.PublicAuction) { auction = a }
+	clock := testClock(f.n.native.Members[0].JailUntil)
+	interruptResultReservation(t, f.replica, &clock, validator, consensus.Offer{
+		Index: 0, Signer: f.seq, Input: protocol.Quote{BidGwei: 1},
+	})
+	if len(auction.OpenSignature) == 0 || len(auction.SelectionSignature) == 0 {
+		t.Fatal("expected authenticated Open and Selection")
+	}
+	// At the earlier time the same parent still has no eligible member.
+	raw, err := f.n.ProduceBlock(t.Context(), &f.clock, f.val, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.n.Import(t.Context(), raw); err != nil {
+		t.Fatal(err)
+	}
+	replay, err := f.n.Records().InstalledReplay(parent.H + 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	canonical, err := protocol.MarshalSSZ(&replay)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, role := range []struct {
+		name   string
+		signer *rolesigner.Signer
+	}{{"validator", validator}, {"winner", f.seq}} {
+		for _, path := range []string{"live", "reattach"} {
+			t.Run(role.name+"/"+path, func(t *testing.T) {
+				dst := installed(t, t.TempDir(), img)
+				defer func() { _ = dst.Close() }()
+				if err := dst.Import(t.Context(), f.steps[0].Record); err != nil {
+					t.Fatal(err)
+				}
+				wantHead, wantResult := parent, raw
+				var err error
+				if path == "live" {
+					_, err = dst.ReplaySigned(t.Context(), storage.SignedReplay{Record: raw}, nil, role.signer, nil, nil)
+				} else {
+					if err := dst.Import(t.Context(), raw); err != nil {
+						t.Fatal(err)
+					}
+					wantHead, wantResult = f.n.Head(), canonical
+					err = dst.CheckSigningHistory(role.signer)
+				}
+				if !errors.Is(err, consensus.ErrSafetyHalt) || !dst.Halted() || dst.Head() != wantHead {
+					t.Fatal("signed authorization must halt at the last published head", err)
+				}
+				evidence, err := storage.ReadConflictEvidence(dst.cl)
+				if err != nil || !bytes.Contains(evidence, auction.OpenSignature) || !bytes.Contains(evidence, auction.SelectionSignature) || !bytes.Contains(evidence, wantResult) {
+					t.Fatal("conflict omitted the signed auction or authenticated result", err)
+				}
+			})
+		}
+	}
+}
+
+// A synthetic last-index leaf exercises exhaustion without constructing
+// 2^64 retired identities. The transaction, request, proof and RPC are real.
+func TestValidatorIndexExhaustion(t *testing.T) {
+	t.Parallel()
+	img, _ := auctionGenesis(t, 0)
+	f := newRequestNodes(t, img)
+	for _, n := range []*Node{f.n, f.replica} {
+		n.native.HasSequencerIndex = true
+		n.native.LastSequencerIndex = math.MaxUint64
+		if err := n.native.RestoreCommitments(); err != nil {
+			t.Fatal(err)
+		}
+		n.head.ConsensusRoot = common.Hash(n.native.Tree.Root())
+		n.publishInstalledView()
+	}
+	// Pin the synthetic boundary in an installed parent before querying its successor.
+	f.selfBuild()
+	f.selfBuild(f.creationTransactions(1, 1000)...)
+	rec := requestAt(t, f.n.native, 1)
+	if rec.Status != state.Rejected || rec.RejectionReason != state.IndexExhausted || len(f.n.native.Registered) != 0 {
+		t.Fatalf("unexpected creation result %+v", rec)
+	}
+	client := f.rpcClient()
+	var cfg metisrpc.NativeConfig
+	if err := client.CallContext(t.Context(), &cfg, "metis_getNativeConfig", "0x2"); err != nil || cfg.LastSequencerIndex == nil || *cfg.LastSequencerIndex != math.MaxUint64 {
+		t.Fatal("lost last permanent index", err, cfg.LastSequencerIndex)
+	}
+	var item metisrpc.Request
+	if err := client.CallContext(t.Context(), &item, "metis_getRequest", "0x1", "0x2"); err != nil || item.RejectionReason == nil || *item.RejectionReason != "INDEX_EXHAUSTED" || item.ID != rec.ID {
+		t.Fatal("exhaustion not reported", err, item.RejectionReason)
+	}
+	wire, err := protocol.MarshalSSZ(&rec)
+	if err != nil || len(wire) != 155 || wire[154] != 6 {
+		t.Fatal("wrong rejection encoding", err)
+	}
+	data, err := json.Marshal(struct {
+		Step        requestStep
+		Disposition hexutil.Bytes
+	}{f.steps[1], wire})
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkGzipVector(t, "METIS_COMBINED_EXPORT", "origin-queue-minbond", "index-exhausted.json.gz", data)
 }

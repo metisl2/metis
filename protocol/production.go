@@ -57,18 +57,16 @@ const (
 
 var errProduction = errors.New("inconsistent production branch")
 
-func (r *Record) BuildContext() BuildContext {
-	if r.Validator != nil {
-		return r.Validator.Context
+func productionContext(v *ValidatorBuild, o *Open) BuildContext {
+	if v != nil {
+		return v.Context
 	}
-	return r.Open.Context()
+	return o.Context()
 }
-func (r *ReplayRecord) BuildContext() BuildContext {
-	if r.Validator != nil {
-		return r.Validator.Context
-	}
-	return r.Open.Context()
-}
+
+func (r *Record) BuildContext() BuildContext { return productionContext(r.Validator, &r.Open) }
+
+func (r *ReplayRecord) BuildContext() BuildContext { return productionContext(r.Validator, &r.Open) }
 
 func (r *ReplayRecord) ResultBody() (ResultBody, error) {
 	if r.Validator != nil {

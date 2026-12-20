@@ -134,6 +134,7 @@ struct Model {
     pending: BTreeMap<u64, HubItem>,
     activated: BTreeMap<Root, u16>,
     entities: Vec<Entity>,
+    last_index: Option<u64>,
     validator: Vec<u8>,
     beneficiary: Address,
     max_bond: u64,
@@ -159,6 +160,7 @@ impl Model {
     fn new(m: &Value, execution: metis_protocol::native::ExecutionParameters) -> Self {
         let e = &m["Economics"];
         let d = &m["DA"];
+        let members = m["Sequencers"].as_array().unwrap();
         Self {
             execution: [
                 execution.target_gas_limit,
@@ -167,9 +169,8 @@ impl Model {
             ],
             pending: Default::default(),
             activated: Default::default(),
-            entities: m["Sequencers"]
-                .as_array()
-                .unwrap()
+            last_index: members.len().checked_sub(1).map(|i| i as u64),
+            entities: members
                 .iter()
                 .map(|s| Entity {
                     key: bytes(&s["Key"]),
@@ -259,8 +260,8 @@ impl Model {
             ]),
         );
         tree.put(8, &[], fields(&[self.paid, self.tail, self.paid]));
-        if let Some(last) = self.entities.len().checked_sub(1) {
-            tree.put(10, &[], fields(&[last as u64]));
+        if let Some(last) = self.last_index {
+            tree.put(10, &[], fields(&[last]));
         }
         let mut registered: Vec<u8> = self
             .entities
@@ -435,7 +436,9 @@ impl Model {
         let unpaid: u64 = self.entities.iter().map(|m| m.pending).sum();
         let recoverable = self.entities.iter().filter(|m| m.recoverable(min)).count();
         let full = self.entities.iter().filter(|m| !m.exiting).count() >= 64;
+        let next_index = self.last_index.map_or(Some(0), |i| i.checked_add(1));
         let can_create = !full
+            && next_index.is_some()
             && x.amount >= min
             && d.caller != [0; 20]
             && d.to != [0; 20]
@@ -558,6 +561,8 @@ impl Model {
                     7
                 } else if x.kind == 8 && full {
                     2
+                } else if x.kind == 8 && next_index.is_none() {
+                    6
                 } else if key_occupied {
                     3
                 } else if x.kind == 8 && x.amount < min {
@@ -658,7 +663,8 @@ impl Model {
                             permitted: true,
                             ..Default::default()
                         });
-                        d.entity = self.entities.len() as u64 - 1;
+                        d.entity = next_index.expect("creation requires an available index");
+                        self.last_index = Some(d.entity);
                         d.status = 2
                     }
                 }
@@ -1124,6 +1130,73 @@ fn verify_hub_queue_writes(bal: &[u8], hub: &[u8], h: u64, time: u64, backlog: &
         }
         _ => unreachable!(),
     }
+}
+
+#[test]
+fn exhausted_sequencer_index() {
+    use flate2::read::GzDecoder;
+    use metis_protocol::{NetworkInstanceID, native::NativeParent};
+
+    let raw =
+        include_bytes!("../../../../spec/testvectors/origin-queue-minbond/index-exhausted.json.gz");
+    let case: Value = serde_json::from_reader(GzDecoder::new(&raw[..])).unwrap();
+    let step = &case["Step"];
+    let record = ReplayRecord::decode_canonical(&bytes(&step["Record"])).unwrap();
+    let prefix = bytes(&step["Requests"][0]);
+    assert_eq!(prefix[0], metis_protocol::hub::REQUEST_TYPE);
+    let hub = addresses::L2_REQUEST_HUB.into_array();
+
+    // Apply the actual request against the authenticated synthetic parent.
+    let network = NetworkInstanceID(Hash(record.body.context.network_instance_id));
+    let parent = Hash(record.body.context.parent.consensus_root);
+    let witness = bytes(&step["Witness"]);
+    let state = NativeParent::open(network, parent, &witness).unwrap();
+    let items = metis_protocol::hub::decode_prefix(&prefix[1..]).unwrap();
+    let effects = state
+        .apply(
+            &record.replay_inputs(),
+            Some(&record.key_reveal_witnesses),
+            &items,
+            hub,
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(effects.root.0, record.header.consensus_root);
+    assert_eq!(effects.deposit_outcomes.len(), 1);
+    assert!(!effects.deposit_outcomes[0].1);
+    assert!(effects.identities.is_empty());
+
+    // Independently derive the disposition from the same empty roster and
+    // a last index that cannot be represented by allocating historical rows.
+    let cold = include_bytes!("../../../../spec/testvectors/production/cold.json.gz");
+    let history: Value = serde_json::from_reader(GzDecoder::new(&cold[..])).unwrap();
+    let mut model = Model::new(
+        &history["Manifest"],
+        ProtocolVersion::V1.rules().unwrap().execution_parameters,
+    );
+    assert!(model.entities.is_empty());
+    model.last_index = Some(u64::MAX);
+    let mut batch = RequestBatch {
+        frozen: &[],
+        min: model.min,
+        delay: model.delay,
+        timeout: model.timeout,
+        handed_over: vec![],
+        auction: vec![],
+    };
+    let raw = decode_hub_prefix(&prefix[1..]).unwrap();
+    assert_eq!(raw.len(), 1);
+    let item = decode_hub_item(&raw[0]).unwrap();
+    assert_eq!(item.kind, 8);
+    model
+        .consume(&record, item, &hub, &mut batch, None)
+        .unwrap();
+    assert!(model.pending.is_empty() && model.entities.is_empty());
+    assert_eq!(model.last_index, Some(u64::MAX));
+    let result = &model.records[0];
+    assert_eq!((result.status, result.reason), (1, 6));
+    assert_eq!(result.ssz(), bytes(&case["Disposition"]));
 }
 
 #[test]

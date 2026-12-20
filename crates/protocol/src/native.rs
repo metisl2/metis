@@ -888,6 +888,26 @@ mod tests {
     }
 
     #[test]
+    fn eligible_sequencer_precludes_validator_production() -> Result<()> {
+        let (record, witness, _) = full_block_input()?;
+        let network = NetworkInstanceID(Hash(record.body.context.network_instance_id));
+        let parent = Hash(record.body.context.parent.consensus_root);
+        let state = NativeParent::open(network, parent, &witness)?;
+        let mut input = record.replay_inputs();
+        assert_eq!(input.header.kind, 1);
+        state.producer(&input)?;
+        input.body.production =
+            crate::normal::Production::Validator(crate::normal::ValidatorProduction {
+                payload: [0; 32],
+            });
+        assert_eq!(
+            state.producer(&input).unwrap_err().to_string(),
+            "ineligible Validator production"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn sparse_member_authentication() -> Result<()> {
         let (record, witness, _) = full_block_input()?;
         let network = NetworkInstanceID(Hash(record.body.context.network_instance_id));

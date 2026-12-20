@@ -179,12 +179,12 @@ func TestDirectReceiptRestart(t *testing.T) {
 					clock = testClock(o.BidDeadline)
 				}
 			}
-			raw, err := n.ProduceAuction(t.Context(), &clock, v, []consensus.Offer{{Index: 0, Direct: d}})
+			raw, err := n.ProduceBlock(t.Context(), &clock, v, []consensus.Offer{{Index: 0, Direct: d}}, nil)
 			if !child && (mode == "bid-before" || mode == "bid-after") {
 				if !errors.Is(err, rolesigner.ErrAttemptClosed) || len(raw) != 0 || d.used {
 					t.Fatal("reused interrupted intake", err)
 				}
-				raw, err = n.ProduceAuction(t.Context(), &clock, v, []consensus.Offer{{Index: 0, Direct: d}})
+				raw, err = n.ProduceBlock(t.Context(), &clock, v, []consensus.Offer{{Index: 0, Direct: d}}, nil)
 			}
 			if err != nil {
 				t.Fatal(err)
@@ -226,7 +226,7 @@ func TestResultAndRecoveryShareSigner(t *testing.T) {
 	}
 	done := make(chan result, 2)
 	go func() {
-		raw, err := n.ProduceAuction(t.Context(), &clock, v, []consensus.Offer{offer})
+		raw, err := n.ProduceBlock(t.Context(), &clock, v, []consensus.Offer{offer}, nil)
 		done <- result{raw, err}
 	}()
 	<-entered
@@ -234,7 +234,7 @@ func TestResultAndRecoveryShareSigner(t *testing.T) {
 	competing := make(chan struct{})
 	go func() {
 		close(competing)
-		raw, err := n.ProduceAuction(t.Context(), &later, v, nil)
+		raw, err := n.ProduceBlock(t.Context(), &later, v, nil, nil)
 		done <- result{raw, err}
 	}()
 	<-competing
@@ -487,7 +487,7 @@ func TestBidHandoffSelection(t *testing.T) {
 					signed++
 				}
 			}
-			raw, err := f.n.ProduceAuction(t.Context(), d, f.val, []consensus.Offer{{Direct: d}})
+			raw, err := f.n.ProduceBlock(t.Context(), d, f.val, []consensus.Offer{{Direct: d}}, nil)
 			if tc.routeFailure != nil {
 				if !errors.Is(d.bidErr, tc.routeFailure) || !errors.Is(err, tc.routeFailure) || !errors.Is(err, rolesigner.ErrAttemptClosed) || signed != 0 || len(raw) != 0 || d.used {
 					t.Fatal("selected from an incomplete intake", signed, d.bidErr, err)
@@ -541,7 +541,7 @@ func TestBidIntakeClosureFailure(t *testing.T) {
 	d := &handoffCircuit{interruptDirect: &interruptDirect{n: n, s: seq}, testClock: testClock(parent.Time), complete: make(chan struct{}), removed: make(chan struct{}), update: true}
 	var closeErr error
 	d.beforeRaise = func() { closeErr = v.Close() }
-	raw, err := n.ProduceAuction(t.Context(), d, v, []consensus.Offer{{Direct: d}})
+	raw, err := n.ProduceBlock(t.Context(), d, v, []consensus.Offer{{Direct: d}}, nil)
 	if closeErr != nil || d.bidErr == nil || !errors.Is(err, consensus.ErrBidIntakeUnresolved) || len(raw) != 0 || errors.Is(err, rolesigner.ErrAttemptClosed) || !errors.Is(err, consensus.ErrSafetyHalt) || !n.Halted() || n.Head() != parent {
 		t.Errorf("unconfirmed closure: halted=%v close=%v raise=%v production=%v", n.Halted(), closeErr, d.bidErr, err)
 	}
@@ -562,7 +562,7 @@ func TestBidIntakeClosureFailure(t *testing.T) {
 		t.Fatal("unexpected advance", attempt, err)
 	}
 	clock := testClock(o.SelectionDeadline)
-	if raw, err := n.ProduceAuction(t.Context(), &clock, v, nil); !errors.Is(err, consensus.ErrSafetyHalt) || len(raw) != 0 {
+	if raw, err := n.ProduceBlock(t.Context(), &clock, v, nil, nil); !errors.Is(err, consensus.ErrSafetyHalt) || len(raw) != 0 {
 		t.Error("live retry", err)
 	}
 	if err := n.Close(); err != nil {
@@ -574,7 +574,7 @@ func TestBidIntakeClosureFailure(t *testing.T) {
 	}
 	defer func() { _ = n.Close() }()
 	n.OnPublicAuction = func(a protocol.PublicAuction) { t.Fatalf("republished interrupted attempt %d", a.Open.Attempt) }
-	raw, err = n.ProduceAuction(t.Context(), &clock, v, nil)
+	raw, err = n.ProduceBlock(t.Context(), &clock, v, nil, nil)
 	n.OnPublicAuction = nil
 	if !errors.Is(err, rolesigner.ErrAttemptClosed) || len(raw) != 0 || n.Halted() || n.Head() != parent {
 		t.Errorf("restart selected stale prefix: %v", err)
@@ -639,11 +639,11 @@ func TestDirectAbsenceRecovery(t *testing.T) {
 					clock.testClock = testClock(sel.Selection.RevealDeadline + 1)
 					return consensus.Delivery{}, outage
 				}}
-				if _, err := n.ProduceAuction(ctx, &clock, v, []consensus.Offer{offer}); !errors.Is(err, outage) {
+				if _, err := n.ProduceBlock(ctx, &clock, v, []consensus.Offer{offer}, nil); !errors.Is(err, outage) {
 					t.Fatal(err)
 				}
 			}
-			_, err := n.ProduceAuction(ctx, &clock, v, []consensus.Offer{{Index: 0, Direct: d}})
+			_, err := n.ProduceBlock(ctx, &clock, v, []consensus.Offer{{Index: 0, Direct: d}}, nil)
 			if signed && err != nil || !signed && !errors.Is(err, context.Canceled) {
 				t.Fatal("unexpected production outcome", err)
 			}
@@ -697,7 +697,7 @@ func TestDirectAbsenceRecovery(t *testing.T) {
 				}
 				offers = []consensus.Offer{{Index: 0, Direct: d}}
 			}
-			result, err := n.ProduceAuction(t.Context(), &clock.testClock, v, offers)
+			result, err := n.ProduceBlock(t.Context(), &clock.testClock, v, offers, nil)
 			if mode == "missing receipt" {
 				if body, _, err := v.Intent(1, protocol.NoticeSigning, 1); err != nil || body != nil {
 					t.Error("reopened closed delivery round", err)
@@ -737,7 +737,7 @@ func TestSealedNoRevealMissingNoticeSignature(t *testing.T) {
 			offer := interruptFirstDelivery(t, n, &clock, v, s)
 			if stage == "intent" {
 				interruptResultReservation(t, n, &clock, v, offer)
-			} else if _, err := n.ProduceAuction(t.Context(), &clock, v, []consensus.Offer{offer}); err != nil {
+			} else if _, err := n.ProduceBlock(t.Context(), &clock, v, []consensus.Offer{offer}, nil); err != nil {
 				t.Fatal(err)
 			}
 			header, materials, err := v.Intent(1, protocol.ResultSigning)
@@ -789,7 +789,7 @@ func TestSealedNoRevealMissingNoticeSignature(t *testing.T) {
 			if sig, err := v.SignResult(t.Context(), &sealed.Record, 1); !errors.Is(err, storage.ErrConflictingSigningIntent) || len(sig) != 0 {
 				t.Fatal("signer reused a Result with missing or corrupt Notice", err)
 			}
-			result, err := n.ProduceAuction(t.Context(), &clock, v, nil)
+			result, err := n.ProduceBlock(t.Context(), &clock, v, nil, nil)
 			if !errors.Is(err, storage.ErrConflictingSigningIntent) || !errors.Is(err, consensus.ErrSafetyHalt) || !n.Halted() || len(result) != 0 || n.Head() != head {
 				t.Fatal("unsafe sealed absence recovery", err)
 			}
@@ -813,7 +813,7 @@ func interruptResultReservation(t *testing.T, n *Node, clock *testClock, v *role
 			t.Fatal("did not interrupt Result reservation")
 		}
 	}()
-	_, _ = n.ProduceAuction(t.Context(), clock, v, []consensus.Offer{offer})
+	_, _ = n.ProduceBlock(t.Context(), clock, v, []consensus.Offer{offer}, nil)
 }
 
 func interruptFirstDelivery(t *testing.T, n *Node, clock *testClock, v, s *rolesigner.Signer) consensus.Offer {
@@ -826,7 +826,7 @@ func interruptFirstDelivery(t *testing.T, n *Node, clock *testClock, v, s *roles
 		}
 		return consensus.Delivery{WindowClosed: true}, clock.WaitUntil(ctx, recovery.Notice.Notice.RevealDeadline)
 	}}
-	if _, err := n.ProduceAuction(t.Context(), clock, v, []consensus.Offer{offer}); !errors.Is(err, outage) {
+	if _, err := n.ProduceBlock(t.Context(), clock, v, []consensus.Offer{offer}, nil); !errors.Is(err, outage) {
 		t.Fatal(err)
 	}
 	return offer
@@ -844,7 +844,7 @@ func TestInstalledNoRevealMissingNoticeSignature(t *testing.T) {
 				defer func() { _ = n.Close(); _ = s.Close(); _ = v.Close() }()
 				clock := testClock(n.Head().Time)
 				offer := interruptFirstDelivery(t, n, &clock, v, s)
-				raw, err := n.ProduceAuction(t.Context(), &clock, v, []consensus.Offer{offer})
+				raw, err := n.ProduceBlock(t.Context(), &clock, v, []consensus.Offer{offer}, nil)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -899,7 +899,7 @@ func TestInstalledNoRevealMissingNoticeSignature(t *testing.T) {
 				if !errors.Is(err, storage.ErrConflictingSigningIntent) {
 					t.Error("missed Notice conflict", err)
 				}
-				result, err := n.ProduceAuction(t.Context(), &clock, v, nil)
+				result, err := n.ProduceBlock(t.Context(), &clock, v, nil, nil)
 				if !errors.Is(err, storage.ErrConflictingSigningIntent) || !errors.Is(err, consensus.ErrSafetyHalt) || !n.Halted() || len(result) != 0 || n.Head() != head {
 					t.Fatal("unsafe history recovery", err)
 				}

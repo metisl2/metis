@@ -222,12 +222,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn fresh_registration() -> Result<()> {
+        let raw =
+            include_str!("../../../spec/testvectors/origin-queue-minbond/fresh.qualification.json");
+        let sample: Interval = serde_json::from_str(raw).unwrap();
+        let p = sample.public;
+        let mut w = sample.witness;
+        assert!(!w.has_sequencer_index);
+        assert_eq!(w.last_sequencer_index, 0);
+        assert!(w.registered.is_empty() && w.members.is_empty());
+        assert!(p.active.is_empty());
+        assert_eq!(p.pre_root, p.post_root);
+        assert_eq!(execute(p.network, p.pre_root, p.open_time, w.clone())?, p);
+        // An allocated index zero and an absent last-index leaf commit differently.
+        w.has_sequencer_index = true;
+        assert_eq!(
+            execute(p.network, p.pre_root, p.open_time, w),
+            Err("incorrect qualification parent root")
+        );
+        Ok(())
+    }
+
+    #[test]
     fn empty_registration() -> Result<()> {
         let raw =
             include_str!("../../../spec/testvectors/origin-queue-minbond/empty.qualification.json");
         let sample: Interval = serde_json::from_str(raw).unwrap();
         let p = sample.public;
-        let w = sample.witness;
+        let mut w = sample.witness;
+        assert!(w.has_sequencer_index);
         assert_eq!(w.last_sequencer_index, 1);
         assert!(w.registered.is_empty() && w.members.is_empty());
         assert!(p.active.is_empty());
@@ -235,10 +258,16 @@ mod tests {
         let frontier = w.bitmap.len() + w.helpers.len();
         let bytes = serde_json::to_vec(&w).unwrap().len();
         let started = std::time::Instant::now();
-        assert_eq!(execute(p.network, p.pre_root, p.open_time, w)?, p);
+        assert_eq!(execute(p.network, p.pre_root, p.open_time, w.clone())?, p);
         eprintln!(
             "Empty Reg proof {:?}, Witness JSON {bytes} B, Frontier helpers and bitmap {frontier} B",
             started.elapsed()
+        );
+        w.has_sequencer_index = false;
+        w.last_sequencer_index = 0;
+        assert_eq!(
+            execute(p.network, p.pre_root, p.open_time, w),
+            Err("incorrect qualification parent root")
         );
         Ok(())
     }

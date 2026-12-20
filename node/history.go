@@ -361,6 +361,12 @@ func (n *Node) ObserveNextHeader(h protocol.SignedHeader, retainReceipt func() e
 	if err := n.round().AuthenticateNextHeader(h); err != nil {
 		return err
 	}
+	return n.retainAuthenticatedHeader(h, retainReceipt)
+}
+
+// A verified record already authenticated the header with its attached key.
+// A standalone header needs the local parent key in ObserveNextHeader first.
+func (n *Node) retainAuthenticatedHeader(h protocol.SignedHeader, retainReceipt func() error) error {
 	// Keep authenticated local time durable before publishing the independent
 	// observation key. Recovery may see a receipt without a header, never a
 	// new live observation whose original receipt can be replaced.

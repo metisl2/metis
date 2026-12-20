@@ -35,7 +35,7 @@ func ValidateTransaction(raw []byte, admit func(*types.Transaction) (common.Hash
 func (h *Host) ServeTransactions(ctx context.Context, public bool, submit func(peer.ID, []byte) ([]byte, error), inventory func(common.Hash, int) []*types.Transaction, response func(TxPullRequest) ([]byte, error), announced func(peer.ID, []TxAnnouncement) error) {
 	// Private gateways serve registered roles only. Hidden operators use
 	// direct connections to their configured gateways.
-	allow := func(id peer.ID) bool { return public || h.KeyMaterialPeer(id, false) }
+	allow := func(id peer.ID) bool { return public || h.DataExchangePeer(id, false) }
 	serve := func(m method, reply func(peer.ID, []byte) ([]byte, error)) {
 		h.handleStream(ctx, m, allow, func(ctx context.Context, s network.Stream) error {
 			return h.serve(ctx, s, m, func(_ context.Context, id peer.ID, raw []byte) ([]byte, error) { return reply(id, raw) })

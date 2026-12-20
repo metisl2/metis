@@ -119,7 +119,7 @@ func TestMixedHistory(t *testing.T) {
 		parent := n.Head()
 		priorCustody := n.native.Custody
 		priorBond := n.native.Members[winner].ActiveGwei
-		data, err := n.ProduceAuction(t.Context(), &clock, val, offers)
+		data, err := n.ProduceBlock(t.Context(), &clock, val, offers, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -266,7 +266,7 @@ func TestMixedHistory(t *testing.T) {
 		}
 		return r
 	}
-	if _, err := n.ProduceAuction(t.Context(), &clock, val, nil); !errors.Is(err, rolesigner.ErrAttemptClosed) || n.head.H != 0 {
+	if _, err := n.ProduceBlock(t.Context(), &clock, val, nil, nil); !errors.Is(err, rolesigner.ErrAttemptClosed) || n.head.H != 0 {
 		t.Fatal("empty attempt", err)
 	}
 	// Keep the first operator as the payer for the H3 slash boundary independently of the parent tie hash.
@@ -288,7 +288,7 @@ func TestMixedHistory(t *testing.T) {
 		return consensus.Delivery{}, outage
 	}
 	prior := n.Head()
-	if _, err := n.ProduceAuction(t.Context(), &clock, val, []consensus.Offer{interrupted}); !errors.Is(err, outage) || n.Head() != prior {
+	if _, err := n.ProduceBlock(t.Context(), &clock, val, []consensus.Offer{interrupted}, nil); !errors.Is(err, outage) || n.Head() != prior {
 		t.Fatalf("delivery outage: %v, head %+v", err, n.Head())
 	}
 	clock += 10

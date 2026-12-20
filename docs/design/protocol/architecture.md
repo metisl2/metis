@@ -10,14 +10,14 @@ Implementation entry: [protocol/identity.go](../../../protocol/identity.go) / [l
 
 ### 0.1 First understand the system, then proceed to the code
 
-Metis is an EVM chain where an active Validator and multiple licensed Sequencers run the consensus mechanism, with separate configurations for DA operations and E→M Executor functions. The Validator organizes bidding and determines the consensus blocks; the Sequencers provide pre-executed EVM candidate blocks; any address can deliver Ethereum→Metis messages, and the Dispatcher credits service fees to the Executor ledger. The DA role is responsible for data publication and operations, managing two independent METIS funds: the DA pool and the M→E pool. The Prover is responsible for proof-of-computation and does not participate in the economic incentives within the consensus process, with governance authority to manage it. The same Owner of the Ethereum L1Settlement maintains two authorized sets: one for DA publication and another for Settlement submissions. DA operators can be granted both types of permissions, while no L2 role or Prover has automatic L1 access.
+Metis is an EVM chain with one active Validator and up to 64 registered Sequencers. When any Sequencer qualifies at OpenTime, the Validator runs an auction for pre-executed EVM candidates. When none qualify, the Validator builds the NORMAL directly. DA operators and E→M Executors have separate configurations. Any address can deliver Ethereum→Metis messages, and the Dispatcher credits service fees to the Executor ledger. The DA role is responsible for data publication and operations, managing two independent METIS funds: the DA pool and the M→E pool. The Prover is responsible for proof-of-computation and does not participate in the economic incentives within the consensus process, with governance authority to manage it. The same Owner of the Ethereum L1Settlement maintains two authorized sets: one for DA publication and another for Settlement submissions. DA operators can be granted both types of permissions, while no L2 role or Prover has automatic L1 access.
 
 The system has two state domains that must be submitted in coordination: the native Consensus State of the Consensus Layer (CL), and the standard EVM Execution State of the Execution Layer (EL). A consensus block may not contain an EVM block, but an EVM block cannot exist independently from the corresponding NORMAL consensus block. Bridge messages, bridge fees, and DA operating funds belong to the real EVM contract state; while role bonds, fixed rewards, bidding income, and principal payments belong to the native Consensus State.
 
 ```mermaid
 flowchart TD
     L1["Ethereum: Finality / Header"] --> S["L1 Synchronizer: Unified Anchor Authentication"]
-    S --> V["Validator: Open / BidSet / Selection / Result"]
+    S --> V["Validator production or auction / Result"]
     Q["Sequencers: Candidate NORMAL Pre-execution"] <-->|"Open / Bid / Reveal"| V
     V --> C["CL: Unique Consensus SMT"]
     V --> E["EL: geth / Standard EVM State"]
@@ -46,7 +46,7 @@ flowchart TD
     EX -->|"Optional authorization for submission"| L1B
 ```
 
-**Minimum main chain to get started first:** Independent Genesis → Freeze height context → Sign AuctionOpen → Sequencer full pre-execution → Bid/Selection/Reveal → Validator replay → PBTS timing and durable signing → CL/EL joint submission → Replay DA/full ZK → Ethereum Accepted-finalized. The bridge is certified based on direction and applicable mapping/functional version; BootstrapProof is available to receive, and the source is enabled for sending. Chain migration is just another Genesis construction path, and does not change the normal block production protocol.
+From Genesis, freeze the height context and verify eligibility. An auction proceeds through signed Open, Sequencer pre-execution, Bid, Selection, Reveal and Validator replay. With an empty eligible set the Validator executes the candidate directly. Both paths apply PBTS timing, durable signing, joint CL/EL installation, Replay DA and proof verification through Ethereum Accepted-finalized. The bridge is certified based on direction and applicable mapping/functional version; BootstrapProof is available to receive, and the source is enabled for sending. Chain migration is just another Genesis construction path, and does not change the normal block production protocol.
 
 CL only manages the native parameters such as Validator, Sequencer, economic qualifications, funds, and actual consumption; the OperationsVault Owner, Fee Ledger Owner, source bridge rates, and each business contract Owner in EL are directly managed within the EVM. The access, configuration, and adjustment of Prover are handled by the governance capabilities. The ordinary business Owner is separated from the protocol-level upgrade authority.
 
@@ -88,14 +88,14 @@ In this document, "must" refers to mandatory behavioral constraints. Interface n
 
 | Object | Agreement Behavior and Implementation Baseline |
 | --- | --- |
-| Consensus | Single active Validator; S=H; E only uses NORMAL advancement; three types of decisions; no Bid = no block |
+| Consensus | One active Validator. S=H and only NORMAL advances E. A nonempty eligible set requires an auction and a valid Bid to install a result. An empty eligible set requires Validator production. |
 | Time | Configurable local positive Duration P; PBTS; T_open, T_exec, T_cons separation |
 | Default General Hash | Ethereum Keccak-256 (32 bytes); standard SSZ SHA-256 Merkleization, algorithms specified by external protocols, and internal algorithms for special proof systems are independently retained per §9.3.1 |
 | Native Commitment | Standard SSZ `serialize/hash_tree_root` (SHA-256 Merkleization);Metis custom commitment uses default Keccak-256;Unique 256-layer Keccak-256 Binary SMT;Versioned Hash Key and Typed Value |
 | Business Index | Authentication: Binary Min-Heap, Head/Tail FIFO, current native configuration, permanent member records and custody totals |
 | Persistence | Pebble v2; default CL and geth independent DB; cross-instance CommitID; independent and non-rollbackable signing responsibility record |
 | P2P | Unified go-libp2p Host; Public Kademlia DHT + GossipSub; Hidden Core Node + Specialized Circuit Relay v2; Independent Wire SSZ, Zstd; See §8.4 |
-| EVM | Native NORMAL joint execution; Coinbase follows the parent member and PREVRANDAO is always zero; BaseFeePart is deposited into the Treasury upon each transaction settlement; other standard execution fees are inherited. |
+| EVM | NORMAL uses the parent winner beneficiary for auction Coinbase and the parent Validator beneficiary for Validator Coinbase. PREVRANDAO is zero. Each transaction pays the BaseFeePart to Treasury and keeps standard execution fee semantics. |
 | Cross-domain Funds | Integer Gwei consensus debt and Wei EVM balance; EIP-7685 request, real SubBalance, EIP-4895 payment |
 | DA | Native DA Gas uses parent L1Anchor pricing and pays actual OperationsVault receipts without adding an L2 transaction type or signature field. The Submitter publishes canonical unsigned replay inputs in Ethereum Blobs, and L1Settlement accepts complete Batches. |
 | L1 Source | Unique L1Anchor UPDATE/INHERIT; the parent publication source applies the generic L1Origin as needed in the subsequent NORMAL BeginBlock |
@@ -179,7 +179,7 @@ The module is delivered in the following eight dimensions: responsibilities, aut
 | Authoritative Status | Independent durability signer/Attempt/Recovery rounds and notification intent logging; CL discipline and economics are written to candidates by the common conversion and funding module. |
 | API | `PrepareHeight`, `PrepareAttempt`, `ValidateBid`, `Select`, `CreateRecoveryNoticeIntent`, `ResolveSelectedResponsibility` (including `VerifyReveal`), `ValidateDecisionWindow`, `FinalizeConsensusResult`, `SealResult` → single result; §2,§3.1. |
 | State Transition | §2.6 Common Height Conversion; §2.3 Three Types of Decisions; §2.7 Seal After Time Assignment; §2.9 The Current Round Recovery and Notification/Adjudication/Result Intention are mutually exclusive with Selection. |
-| Failure semantics | No Bid secure retry; NO_REVEAL charges the Bid and applies Jail; Slash only for objective INVALID_PAYLOAD; restore the same responsibility window when §2.9 is met, reject unsafe progression due to missing evidence/conflicts. |
+| Failure semantics | Retry a bidless auction at the same H. Both CL-only results charge the signed Bid. NO_REVEAL applies the configured Jail and INVALID_PAYLOAD applies the proportional Bond penalty. Restore the same responsibility window under §2.9. Missing evidence or a conflict blocks progression. |
 | Dependencies | M01/M03/M04/M05/M07/M09; source and pre-execution successful before signing the bid. |
 | Acceptance | T03/T07/T08/T11; V01–V09, V53–V59; G-B/C/D/E. |
 | Pending freeze | Time precision, deadline, budget, historical role authentication, RecoveryNotice Schema/independent domain/frozen parameters, and normal rotation signature security. |

@@ -183,6 +183,9 @@ func conflictingWindows(open protocol.Open, selected protocol.Selection, a, b pr
 // CheckDeliveryAuthorization compares the original signed objects. Different encodings of the
 // same signed message do not establish a validator conflict.
 func (n *Auction) CheckDeliveryAuthorization(prior, current *protocol.DeliveryAuthorization) error {
+	if err := n.Image.Schedule.CheckOpen(&prior.Open.Open); err != nil {
+		return err
+	}
 	if prior.Open.Open != current.Open.Open || prior.Selected.Selection != current.Selected.Selection ||
 		conflictingWindows(prior.Open.Open, prior.Selected.Selection, prior.Recovery, current.Recovery) {
 		evidence, err := protocol.MarshalSSZ(&[2]protocol.DeliveryAuthorization{*prior, *current})

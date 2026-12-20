@@ -208,6 +208,10 @@ func TestRetirementCommitBoundaries(t *testing.T) {
 }
 
 func TestReplayDeliveryJudgmentWindow(t *testing.T) {
+	schedule, err := protocol.NewSchedule(protocol.ProtocolV1, 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 	candidate := protocol.CandidateDelivery{OriginalInput: []byte{1}}
 	raw, err := protocol.MarshalSSZ(&candidate)
 	if err != nil {
@@ -228,8 +232,9 @@ func TestReplayDeliveryJudgmentWindow(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			db := rawdb.NewMemoryDatabase()
 			defer func() { _ = db.Close() }()
-			s := &Signer{db: db}
+			s := &Signer{db: db, schedule: schedule}
 			var r protocol.ReplayRecord
+			r.Open.ProtocolVersion = protocol.ProtocolV1
 			r.Open.Height = 1
 			r.Header.Time = 40
 			r.Open.RevealWindow = 10

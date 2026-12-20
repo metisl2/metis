@@ -249,7 +249,7 @@ For migrating and deploying joint L03/L04, it is required to submit `L2StateFina
 
 **Acceptance Focus**:
 
-- NORMAL reserves the fixed reward only when fully covered by the parent RewardPool. Direct credits use the exact winning bid and payable fixed reward. Same-height funding first affects the next height. Verify zero, coincident beneficiary and insufficient-pool cases.
+- An auction NORMAL pays the exact winning bid and reserves the fixed reward only when fully covered by the parent RewardPool. Same-height funding first affects the next height. Verify zero bids, coincident beneficiaries and insufficient pools. A Validator NORMAL pays neither credit even with a funded pool.
 - Accepting a withdrawal moves Bond or BidBalance into Pending and freezes Recipient, permanent index, execution time and delay. Verify rejection for insufficient funds in the requested account after settlement of the winning bid.
 - The principal-only min-heap uses (matureAt, acceptanceSequence). Mature the bounded parent prefix into FIFO. Pay only from the parent FIFO, preserving order and the frozen permanent index, including zero.
 - Verify grouped configuration updates in request order. Only the final valid values apply to the next height. Check that changing the minimum does not create exits, enroll new members or rewrite historical records.
@@ -963,13 +963,13 @@ Appendix D defines 79 valid acceptance cases in V01–V81, with V14 and V49 rema
 ##### V01 | H/E Dual Height and S Alias
 
 - `SlotNumber=S=ConsensusHeight=H`; in `NORMAL→INVALID_PAYLOAD→NO_REVEAL→NORMAL`, H increases continuously without skipping numbers, E increases only twice, EVM ParentHash/BLOCKHASH are parsed according to the actual execution chain, and SLOTNUM returns H
-- No H/S/E is advanced without valid bids, timeouts, shutdowns, or any number of AuctionAttempts; H is not calculated using a wall clock, no padding is applied, and no virtual historical heights are created.
+- With eligible members, a bidless auction, timeout or shutdown leaves H/S/E unchanged. With no eligible members at OpenTime, a Validator NORMAL advances H/S/E once without a Bid. Wall time alone creates no heights.
 - After the consensus-specific block, E is not equal to the sum of the Genesis constant and H; the last executed anchor remains unchanged. For subsequent NORMAL blocks, ParentBeaconRoot uses the actual parent consensus BlockID, ParentHash uses the hash of the most recent real EVM block, and PREVRANDAO is always zero.
 
 ##### V02 | Uniqueness of Class III Results
 
 - Only NORMAL, NO_REVEAL, and INVALID_PAYLOAD are acceptable for submission; a signed Selection must restore the original winner/responsible party and cannot be skipped without a result or produce a second result.
-- When there is no valid bid, a new Attempt can be initiated in the same hour only if it is proven that no Selection has been signed, there are no active in-progress signatures, and the previous Attempt has been safely closed. No Skip, empty consensus block, or fund state transitions will occur.
+- After an auction with no valid bid, retry the same H only after confirming there is no signed Selection, no pending signature and a durable safe close. Recheck eligibility at the new OpenTime. Closing an Attempt creates no block and moves no funds.
 - If there is insufficient verifiable data, the system will wait or enter SAFETY_HALT state, without creating INVALID_PAYLOAD; if the shutdown/delivery path failure meets §2.9 criteria, it can be recovered using the same delivery window as Selection. Long-term shutdowns and local operation time limits do not form an automatic cancellation agreement.
 
 ##### V03 | Bid Preimage, Signer Security and Execution Hash
@@ -998,13 +998,13 @@ Appendix D defines 79 valid acceptance cases in V01–V81, with V14 and V49 rema
 - The assignable NO_REVEAL decision of the Validator is recorded in the consensus; first freeze the liability and Jail Duration, assign the decision value T_cons, then calculate JailUntilTime and seal the subsequent state of CL
 - Signing the intention to recover the sealed production results, the original signing outcome, or the late completion of atomic commits does not count as starting point for Jail; Validator rotation does not erase the recorded jail status
 - The Bid access only compares the original AuctionOpen.T_open against the parent JailUntilTime; whether T_exec has reached its scheduled expiration, the actual Bid has been delivered later, or it has expired within an old Open window cannot be lifted in advance.
-- When everyone is in jail, you can wait and safely start a new Attempt, and determine access via a new T_open, without needing to advance H first; there are no Slash, EVM, or L1Anchor updates
+- NO_REVEAL moves the actual bid into PendingPenalty and leaves Bond and E unchanged. If all members are jailed at the next OpenTime, execute a Validator NORMAL. At JailUntil equality an otherwise qualified member requires an auction.
 
-##### V06 | Same as H: Invalid
+##### V06 | INVALID_PAYLOAD at the selected height
 
 - Original illegal bytes or sufficiently bounded signature evidence required for registered predicates are objectively proven according to the corresponding category
-- Full bond payment with one-time penalty, PENDING Treasury with equal increase
-- No EVM, no Bid/Reward
+- Charge the actual bid from BidBalance and the ceiling of parent ActiveBondGwei × SlashBPS / 10,000 from Bond exactly once. Increase PendingPenalty by their sum and set SlashRestricted.
+- Keep E and the execution state unchanged. Pay no direct credits. Release the pending amount to Treasury before transactions at the next NORMAL.
 
 ##### V07 | ExecutionHash Error
 
@@ -1016,9 +1016,9 @@ Appendix D defines 79 valid acceptance cases in V01–V81, with V14 and V49 rema
 - Missing shards, incomplete outer layers, incomplete attribution, excessive compact proof, illegal elements within legal original layers, and local Trie/IO failures are all correctly classified respectively
 - Classify each error before deciding whether it supports INVALID. An error alone is insufficient.
 
-##### V09 | Continuous penalties, parameter changes, and mortgages
+##### V09 | Consecutive penalties, parameter changes and Bond
 
-- MinBond coverage for this H full fine; Pending is not subject to duplicate old liabilities.
+- Verify MinBond as an eligibility threshold. Compute each slash from the parent active Bond and SlashBPS. Cover zero, rounding up and 10,000 BPS. Pending principal stays outside the slash base.
 - A MinBond change in H first affects signed Opens at H+1. Increasing the minimum can temporarily remove eligibility. Lowering it can restore eligibility. Neither change writes per-member state or reverses an exit.
 - All Attempts at H reuse the authenticated parent and roles. A safe retry selects the rules at its own execution time. historical EXITING events cannot be revived due to reduced thresholds or additional funding.
 - Withdraw against the post-bid balance of the selected account. Cover crossing MinBond, recovery by top-up, and rejection of funding after explicit exit or forced removal.
@@ -1029,21 +1029,21 @@ Appendix D defines 79 valid acceptance cases in V01–V81, with V14 and V49 rema
 
 ##### V10 | Treasury Accounting
 
-- Multiple consecutive penalty blocks allow a full amount to be transferred into the fixed system contract at the first NORMAL BeginBlock, enabling updates for both Consensus and EVM sides
+- After consecutive penalties, verify the first transaction of either NORMAL observes the full parent PendingPenalty in Treasury, in wei. Check the CL debit, EL credit, historical trace and fund reconstruction.
 - No CALL, cannot be ordered in parts, cannot be ordered multiple times
 - The Treasury Owner applies for a normal EVM transaction, using real Wei (partial or full, settled BaseFee/fees/external transfers). It is a non-zero legal recipient, with a real balance, and either a failure/reentry/candidate rollback; it is not the Owner, cross-pool application, pending fee application, or any external CALL rejection. The restricted fundRewardPool is real Gwei; if rejected, the funds are returned to the Treasury.
 
 ##### V11 | Reward / Bid / Wei Tip
 
-- Legal NORMAL: Fixed rewards are awarded when the parent RewardPool reaches the full amount; L1Origin updates or inheritance does not affect the reward amount.
-- Insufficient pool size, or when NO_REVEAL/INVALID_PAYLOAD is active, no block wait occurs; the absence of a new L1Origin does not constitute a reason for the ban.
+- For an auction NORMAL, pay the parent fixed reward only if the parent RewardPool covers it in full, including a zero-price winner. For a Validator NORMAL, both B and R are zero. UPDATE and INHERIT preserve these rules.
+- An insufficient pool never delays installation. Both CL-only results charge the winning price without paying rewards. A missing new L1Origin alone creates no penalty.
 - The L1Anchor update does not grant additional rewards; recharging with H is still not allowed to support this reward category.
 - Unused rewards from the pool will not be treated as outstanding debts and will not be recovered; funds remaining in the pool do not affect legitimate winning bids and standard execution income.
-- Verification §3.3: Coinbase must equal the parent RewardBeneficiary; SignedBid/ExecutionBlockHash binds this address; BaseFee is allocated to a fixed Treasury based on the actual gas cost incurred during historical Forks, with each transaction settled into the Treasury. There is no need for gasLimit/pre-withdrawal budget/DA Gas, and the payment is not delayed until the end of the block.
+- Verify Coinbase against the parent winner beneficiary for auctions and the parent Validator beneficiary for Validator builds. Check the execution hash against the signed commitments. Settle the actual BaseFeePart into Treasury per transaction under the historical fork. Exclude gas limit reservations and DA fees from that amount.
 - In tests without other changes to the Treasury balance, assuming the pre-execution balance is B, `F1 = tx1.finalChargedExecutionGas × block.BaseFee`, tx2 reads and saves Treasury.balance, and must achieve `B + F1`; the user code of tx1 does not see the transactions it has not yet settled. The coverage criteria for refunds/lowest pricing rules, legal REVERT/OOG charging remains, `coinbase == Treasury`, when added correctly, as well as unselected/overall rollback candidates not being formally recorded, are retained.
 - The compatibility of standard Priority Fee settlements is verified by T04; this check ensures that the Metis role's earnings do not overlap or mix with standard execution fees and DA/bridge service fees, and that Wei execution fees are not included in the Gwei FIFO.
 - Recovery retains the candidate coinbase, fee differences, and actual execution results; repeated installations will not result in a repeat settlement.
-- Check the exact parent Validator and winning Sequencer beneficiaries, including an identical address. Their EndBlock credits equal the bid and fully funded fixed reward respectively. Zero skips account creation. Priority fees remain independently payable during execution.
+- For auctions check the exact parent Validator and winner beneficiaries, including an identical address. Their EndBlock credits equal the bid and funded reward respectively. Zero skips account creation. Both production sources pay priority fees and eligible KeyReveal tips to Coinbase.
 
 ##### V12 | Capital conservation, Bond, and Withdrawal
 
@@ -1274,7 +1274,7 @@ E→M The maximum valid single transaction can be executed by a normal EVM trans
 ##### V41 | L1Anchor Inheritance, Finality Stagnation, and Reward Independence
 
 - Covering long periods without new Finality, legitimate inheritance of parent L1Anchor, qualified new anchor updates, as well as no block waits and gaps between consensus-specific blocks; no publication cycle or reward expiration status is set
-- Legal NORMAL: Whether inheriting an old anchor or submitting a new one, rewards are calculated based on the same fixed amount and parent RewardPool budget. If the new L1Origin is missing, rewards are still awarded, and this does not result in Slash/Jail.
+- Under UPDATE and INHERIT, an auction NORMAL uses the same parent fixed amount and pool budget. A Validator NORMAL always has B = R = 0. Absence of a newer L1Origin alone causes neither Slash nor Jail.
 - The finalized version allows the submission of new L1Anchor, enabling anchor jumping or earlier legal alternatives. This H pricing remains based on the parent Anchor, and no rewards will be awarded if the parent pool is insufficient.
 - The local deployment preferences of the Validator do not affect the reward outcome; there is no Origin reward refresh cycle that can be modified through governance.
 - The authenticity of the source for cross-chain messages, local worker signing and spending policy, and local role and asset security rules remain uncompromised; the E→M process is driven by ordinary transactions, and the target scheduling does not constitute a consensus state transition
@@ -1405,7 +1405,7 @@ All positive branches that meet the legal recovery criteria must demonstrate: th
 
 ##### V55 | Attempt and Signature to Resolve Race Condition
 
-- If there are no valid bids for tens of thousands of consecutive times, the H/E/S, funds, and L1 checkpoints remain unchanged; each new Attempt ID increments durably without cycling, and restarts/Snapshots are not reused.
+- While the eligible set stays nonempty, tens of thousands of consecutive auctions without a valid bid leave H/E/S, funds and L1 checkpoints unchanged. Attempt IDs advance durably without reuse across restarts and snapshots.
 - Close and SelectionSigning are concurrent; signatures are generated but responses are lost; the remote Signer leads the application WAL; late Bid/signature responses are injected after closing; no two active Attempts can occur; conflicting Selection or reset of responsibility is not possible. Only when there are no signed requests and no in-progress requests to complete can the retry be closed.
 - Bid/Selection/Reveal deadlines are independent of P; the signature time will not be filled in if it expires. Signatures received before the deadline but late broadcast Selection should restore the original delivery/ receipt evidence, and no automatic penalties shall be imposed; A new round notification for the Selection agreement can be signed only when the current window is unreliably validable due to a shutdown/delivery path failure and meets the requirements of §2.9. Unknown signatures, illegal public input, or other conditions that do not meet the recovery requirements will continue to wait/stop, and new windows will not be treated as a general cancellation mechanism.
 - When the results of the original window Worker and the recovery notification intent conflict with the production result intent, it follows the same atomic mutual exclusion rules for SafeSigner/current RecoveryRound. The selected responsibility cannot be disabled or Attempted. No new Attempt is created in the new round, and the old round cannot be rolled back; this is consistent with V54.R07–R13/R18.
@@ -1430,9 +1430,9 @@ All positive branches that meet the legal recovery criteria must demonstrate: th
 
 - The current H specification production result must be authenticated with the parent consensus state, the subsequent ConsensusStateRoot, the latest execution anchor, the result type, and T_cons. It must also be bound by a non-looping Canonical Bytes/BlockID/signature relationship. It cannot be authenticated solely based on field names, the current signature, or the final BlockID.
 - When stopped at H with no next height, it is still possible to verify the Jail/Slash/funds and execution relationships of the result; there is no need to wait for subsequent blocks to supplement the current result root.
-- NO_REVEAL: After being assigned in T_cons, it calculates JailUntilTime and seals the current CL root; NORMAL: Retains the pre-execution output before the Bid. Signing the preimage, independent verification, atomic commit, historical replay, and complete ZK all yield the same result for the same specification input; after sealing, neither the time nor the state root is modified
+- Seal NO_REVEAL with JailUntil derived from the assigned T_cons. For NORMAL use the pre-execution output bound by the winning Bid or the Validator build. Signing, independent verification, atomic commit, historical replay and proof verification must agree. Preserve the sealed time and state root.
 - Execution Genesis and every subsequent NORMAL use zero mixHash. Replay and proof verification enforce this rule independently of the parent BlockID.
-- No bid means no consensus block; a Commit with a valid result is a joint atomic commit verified locally by Metis. Power loss and duplicate commits cannot produce two current results, a half-fund state, or another execution root.
+- A bidless auction cannot commit. With no eligible member, verify a Validator NORMAL without a Bid. In both production paths validate joint atomic installation locally. Power loss and duplicate commits must leave a single consistent result, account state and execution root.
 
 ##### V59 | Validator to Key Migration and Normal Rotation
 
