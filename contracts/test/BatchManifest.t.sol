@@ -2,9 +2,11 @@
 pragma solidity 0.8.39;
 
 import {Test} from "forge-std/Test.sol";
+import {L1Settlement} from "../contracts/l1/L1Settlement.sol";
 import {
     BatchManifest,
     batchId,
+    metadataCommitment,
     packCodecAndLength,
     packRange,
     unpackCodecAndLength,
@@ -13,7 +15,7 @@ import {
 
 import {
     blobRoot,
-    authenticateBlobRange,
+    reconstructBlobRoot,
     InvalidBlobRangeProof,
     BLOB_LEAF,
     BLOB_NODE,
@@ -53,6 +55,7 @@ contract BatchManifestTest is Test {
             assertEq(raw.length, 256);
             BatchManifest memory m = readManifest(json, key);
             assertEq(abi.encode(m), raw);
+            assertEq(metadataCommitment(m), vm.parseJsonBytes32(json, string.concat(row, ".metadataCommitment")));
             assertEq(batchId(m), vm.parseJsonBytes32(json, string.concat(row, ".batchID")));
             (uint32 codec, uint64 length) = unpackCodecAndLength(m.codecAndLength);
             assertEq(codec, vm.parseJsonUint(json, string.concat(key, ".daCodecVersion")));
@@ -62,6 +65,30 @@ contract BatchManifestTest is Test {
             assertEq(end, vm.parseJsonUint(json, string.concat(key, ".endHeight")));
             assertEq(first, vm.parseJsonUint(json, string.concat(key, ".startExecutionTime")));
             assertEq(last, vm.parseJsonUint(json, string.concat(key, ".endExecutionTime")));
+        }
+    }
+
+    function testPublicationCalldata() public view {
+        string memory calls = vm.readFile("../spec/testvectors/da/manifest-abi.json");
+        string memory ranges = vm.readFile("../spec/testvectors/da/merkle-range.json");
+        uint256[3] memory indices = [uint256(0), 7, 8];
+        for (uint256 i; i < indices.length; ++i) {
+            string memory row = string.concat(".publications[", vm.toString(i), "]");
+            string memory input = string.concat(".boundaries[", vm.toString(indices[i]), "]");
+            BatchManifest memory m = abi.decode(vm.parseJsonBytes(calls, string.concat(row, ".abi")), (BatchManifest));
+            bytes32[] memory proof = vm.parseJsonBytes32Array(ranges, string.concat(input, ".proof"));
+            uint32 offset = uint32(vm.parseJsonUint(ranges, string.concat(input, ".offset")));
+            uint64 span = (uint64(vm.parseJsonUint(ranges, string.concat(input, ".total"))) << 32) | offset;
+            assertEq(batchId(m), vm.parseJsonBytes32(calls, string.concat(row, ".batchID")));
+            assertEq(span, vm.parseJsonUint(calls, string.concat(row, ".blobRange")));
+            assertEq(
+                abi.encodeCall(L1Settlement.publishDA, (m, offset, proof)),
+                vm.parseJsonBytes(calls, string.concat(row, ".full"))
+            );
+            assertEq(
+                abi.encodeCall(L1Settlement.publishDACompact, (metadataCommitment(m), span, proof)),
+                vm.parseJsonBytes(calls, string.concat(row, ".compact"))
+            );
         }
     }
 
@@ -85,7 +112,7 @@ contract BatchManifestTest is Test {
         external
         view
     {
-        authenticateBlobRange(root, total, offset, count, proof);
+        if (root != reconstructBlobRoot(total, offset, count, proof)) revert InvalidBlobRangeProof();
     }
 
     function testMerkleRangeVector() public {

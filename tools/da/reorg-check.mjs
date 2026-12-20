@@ -11,7 +11,7 @@ const reader = createPublicClient({ transport: http(execution), cacheTime: 0 });
 const abi = JSON.parse(readFileSync("contracts/out/L1Settlement.sol/L1Settlement.json")).abi;
 const replicas = process.env.METIS_DA_ARCHIVE_CONFIG;
 const publisher = join(work, "publisher.account.json");
-const runPublisher = (source, key, archive, id, count, measure = false) => {
+const runPublisher = (source, key, archive, id, count, measure = false, offset = 0) => {
   const result = execFileSync(
     join(work, "publish.test"),
     ["-test.run", "^TestPublishDevelopmentEL$"],
@@ -21,6 +21,7 @@ const runPublisher = (source, key, archive, id, count, measure = false) => {
         METIS_DA_ARCHIVE_CONFIG: archive,
         METIS_DA_ANVIL_ROUTE: join(work, "route.json"),
         METIS_DA_ANVIL_BATCH: id,
+        METIS_DA_ANVIL_OFFSET: String(offset),
         METIS_DA_ANVIL_COUNT: String(count),
         METIS_DA_ANVIL_MEASURE: measure ? "1" : "",
         METIS_DA_ANVIL_PREPARED: source,
@@ -34,7 +35,7 @@ const runPublisher = (source, key, archive, id, count, measure = false) => {
     .map((line) => (line.startsWith("{") ? JSON.parse(line) : {}))
     .find((r) => r.carriers?.length);
   assert.equal(result.batchID, id);
-  assert.equal(result.offset, 0);
+  assert.equal(result.offset, offset);
   assert.equal(result.covered, count);
   const status = JSON.parse(readFileSync(JSON.parse(readFileSync(key)).StatusFile));
   assert.equal(result.accountPending, status.pendingNonces > 0 || Boolean(status.frozen));
@@ -104,6 +105,8 @@ for (const limit of [0, 1, 6]) {
     const tx = await reader.getTransaction({ hash: c.txHash });
     const receipt = await reader.getTransactionReceipt({ hash: c.txHash });
     assert.equal(receipt.status, "success");
+    assert.equal(tx.input.slice(0, 10), c.offset === 0 ? "0xd1951ee2" : "0xcd12ea18");
+    assert.equal(receipt.logs.length, c.offset === 0 ? 2 : 1);
     assert.equal(tx.blobVersionedHashes.length, c.count);
     gas += Number(receipt.gasUsed);
     blobGas += Number(receipt.blobGasUsed);
@@ -118,12 +121,36 @@ for (const limit of [0, 1, 6]) {
   if (!limit) continue;
   const replay = await reader.request({ method: "evm_snapshot" });
   for (let j = 0; j < result.carriers.length; j++) await reader.request({ method: "evm_mine" });
+  // The full registration and all compact calls disappeared together.
+  // An isolated retry of a later singleton must point to the local nonce gap.
+  if (limit === 1) {
+    assert.throws(
+      () => runPublisher("http://127.0.0.1:0", config, replicas, nextBatch, 1, false, 8),
+      (err) => err.stdout.includes("resolve nonce 0 before compact nonce 8"),
+    );
+    const pending = JSON.parse(readFileSync(account.StatusFile));
+    assert.equal(pending.nextNonce, 0);
+    assert.equal(pending.pendingNonces, 9);
+    assert.notEqual(pending.lastError, "waiting_for_registration");
+  }
   const recovered = runPublisher("http://127.0.0.1:0", config, replicas, nextBatch, 9, true);
   assert.deepEqual(
     recovered.carriers.map((c) => c.txHash),
     result.carriers.map((c) => c.txHash),
   );
   assert.equal(recovered.SigningAttempts, result.SigningAttempts);
+  let previous = 0n;
+  for (const c of recovered.carriers) {
+    const receipt = await reader.getTransactionReceipt({ hash: c.txHash });
+    assert.ok(receipt.blockNumber > previous);
+    assert.equal(receipt.status, "success");
+    assert.equal(receipt.logs.length, c.offset === 0 ? 2 : 1);
+    previous = receipt.blockNumber;
+  }
+  assert.equal(
+    await reader.readContract({ address, abi, functionName: "publishedBitmap", args: [nextBatch] }),
+    511n,
+  );
   assert.equal(await reader.request({ method: "evm_revert", params: [replay] }), true);
   measurements.push({ limit, gas, blobGas, bytes, recoveryMS: recovered.WallMS, ...result });
 }
@@ -226,6 +253,7 @@ assert.equal(repriced, replacementSigned);
 assert.notEqual(repriced, hash);
 const newTx = await reader.getTransaction({ hash: repriced });
 assert.equal(newTx.nonce, originalTx.nonce);
+assert.equal(newTx.gas, originalTx.gas);
 assert.deepEqual(newTx.blobVersionedHashes, originalTx.blobVersionedHashes);
 assert.equal(newTx.input, originalTx.input);
 assert.equal((await reader.getTransactionReceipt({ hash: repriced })).logs.at(-1).topics[1], batch);

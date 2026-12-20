@@ -56,7 +56,8 @@ type PackedManifest struct {
 var (
 	initDomain        = crypto.Keccak256Hash([]byte("METIS_REPLAY_INIT_V1"))
 	stepDomain        = crypto.Keccak256Hash([]byte("METIS_REPLAY_STEP_V1"))
-	batchDomain       = crypto.Keccak256Hash([]byte("METIS_BATCH_V1"))
+	metadataDomain    = crypto.Keccak256Hash([]byte("METIS_BATCH_METADATA_V1"))
+	batchDomain       = crypto.Keccak256Hash([]byte("METIS_BATCH_V2"))
 	manifestArguments = func() abi.Arguments {
 		tuple, err := abi.NewType("tuple", "", []abi.ArgumentMarshaling{
 			{Name: "networkInstanceId", Type: "bytes32"}, {Name: "codecAndLength", Type: "uint96"},
@@ -91,13 +92,20 @@ func (m BatchManifest) Packed() PackedManifest {
 	}
 }
 
-func (m BatchManifest) ID() (common.Hash, error) {
+func (m BatchManifest) MetadataCommitment() (common.Hash, error) {
 	data, err := m.ABIEncode()
 	if err != nil {
 		return common.Hash{}, err
 	}
-	// Both the original domain and the packed tuple are static, with no offsets.
-	return crypto.Keccak256Hash(batchDomain[:], data), nil
+	return crypto.Keccak256Hash(metadataDomain[:], data[:ManifestABIBytes-common.HashLength]), nil
+}
+
+func (m BatchManifest) ID() (common.Hash, error) {
+	metadata, err := m.MetadataCommitment()
+	if err != nil {
+		return common.Hash{}, err
+	}
+	return crypto.Keccak256Hash(batchDomain[:], metadata[:], m.BlobHashesRoot[:]), nil
 }
 
 // ValidExecutionTimes checks the outer times before comparing the Opens

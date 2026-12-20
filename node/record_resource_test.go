@@ -657,6 +657,22 @@ func TestSettlementBlobCapacity(t *testing.T) {
 	if dir == "" {
 		t.Skip("requires a capacity archive destination")
 	}
+	buildCapacityHistory(t, dir, 0)
+}
+
+// TestPublicationGasInputs uses the same signed NORMAL workload as the live
+// capacity test. Retain complete recovered inputs for replay on both forks.
+func TestPublicationGasInputs(t *testing.T) {
+	dir := os.Getenv("METIS_PUBLICATION_INPUTS")
+	if dir == "" {
+		t.Skip("requires a benchmark destination")
+	}
+	for _, n := range []int{1, 2, 5, 6, 7, 8, 11, 12, 13, 18, 19, 24, 25, 78, 79, 133, 193, 248, 249, 255, 256} {
+		t.Run(strconv.Itoa(n), func(t *testing.T) { buildCapacityHistory(t, dir, n) })
+	}
+}
+
+func buildCapacityHistory(t *testing.T, dir string, goal int) {
 	f := newRequestNodes(t, testgenesis.Approved(t))
 	to := fixtureAddress(f.other)
 	const lengthPrefixBytes = 4
@@ -671,6 +687,12 @@ func TestSettlementBlobCapacity(t *testing.T) {
 	case "", "256":
 	default:
 		t.Fatal("expected a 133- or 256-Blob settlement fixture")
+	}
+	if goal > 0 {
+		targetBlobs = goal
+		if goal <= 133 {
+			warmup = 20
+		}
 	}
 	var emptyRecordBytes int
 	for range warmup {
@@ -706,7 +728,7 @@ func TestSettlementBlobCapacity(t *testing.T) {
 		encoded += length + lengthPrefixBytes
 	}
 	const blobsPerRecord = 7
-	fullRecords := (targetBlobs - 1) / blobsPerRecord
+	fullRecords := (targetBlobs*da.BlobCapacity - da.BlobCapacity/2 - encoded) / (blobsPerRecord * da.BlobCapacity)
 	envelopeBytes := emptyRecordBytes
 	for i := 0; i <= fullRecords; i++ {
 		size := blobsPerRecord*da.BlobCapacity - envelopeBytes
@@ -769,6 +791,40 @@ func TestSettlementBlobCapacity(t *testing.T) {
 		t.Fatalf("capacity fixture collection: H%d, %d Blobs: %v", prepared.Manifest.EndHeight, len(prepared.BlobVersionedHashes), err)
 	}
 
+	if goal > 0 {
+		path := filepath.Join(dir, strconv.Itoa(goal))
+		blobs := make([]kzg4844.Blob, goal)
+		for i := range blobs {
+			blobs[i], err = archive.Blob(prepared.ID, uint32(i))
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		records, err := da.RecoverIndexedBatch(prepared.Manifest, blobs, prepared.BlobVersionedHashes, f.n.image.Schedule)
+		if err != nil || len(records) != len(f.steps) {
+			t.Fatalf("recovery %v %d", err, len(records))
+		}
+		file, err := os.Create(path + ".blobs")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i := range blobs {
+			if _, err = file.Write(blobs[i][:]); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err = file.Close(); err != nil {
+			t.Fatal(err)
+		}
+		data, err := json.Marshal(prepared)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = os.WriteFile(path+".json", data, 0600); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
 	exportResourceHistory(t, f, dir)
 	for i, step := range f.steps {
 		if err := os.WriteFile(filepath.Join(dir, strconv.Itoa(i+1)+".header.rlp"), step.Header, 0600); err != nil {

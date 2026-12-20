@@ -10,6 +10,8 @@ struct Case {
     abi: Bytes,
     #[serde(rename = "batchID")]
     batch_id: B256,
+    #[serde(rename = "metadataCommitment")]
+    metadata: B256,
 }
 
 #[derive(Deserialize)]
@@ -35,6 +37,7 @@ fn packed_manifest_abi_and_batch_id() -> Result<()> {
         assert_eq!(case.manifest.abi_encode(), case.abi, "{}", case.name);
         let decoded = BatchManifest::decode(&case.abi)?;
         assert_eq!(decoded, case.manifest, "{}", case.name);
+        assert_eq!(decoded.metadata_commitment(), case.metadata);
         assert_eq!(decoded.id(), case.batch_id, "{}", case.name);
         // Maximum widths are representable even when the current client
         // cannot replay that codec or accept a stream of that length.

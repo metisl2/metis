@@ -28,6 +28,7 @@ import (
 	"github.com/holiman/uint256"
 
 	"github.com/metisl2/metis/da"
+	"github.com/metisl2/metis/internal/jsonfile"
 	"github.com/metisl2/metis/internal/signing"
 	"github.com/metisl2/metis/internal/signing/keystore"
 	"github.com/metisl2/metis/internal/telemetry"
@@ -86,12 +87,31 @@ func TestPublicationIntervals(t *testing.T) {
 
 type rangeRPC struct {
 	*versionReceiptRPC
-	mask  big.Int
-	peers map[common.Hash]*types.Transaction
+	mask        big.Int
+	unfinalized bool
+	slowFinal   bool
+	peers       map[common.Hash]*types.Transaction
 }
 
+func (r *rangeRPC) GetBlockByNumber(ref string, full bool) *types.Header {
+	if r.unfinalized && (ref == "finalized" || ref == "0x9") {
+		h := (publisherRPC{}).GetBlockByNumber("latest", false)
+		h.Number = big.NewInt(9)
+		return h
+	}
+	return r.versionReceiptRPC.GetBlockByNumber(ref, full)
+}
 func (r *rangeRPC) Call(call struct{ Input hexutil.Bytes }, v json.RawMessage) hexutil.Bytes {
 	if len(call.Input) > 4 {
+		if r.unfinalized {
+			var ref rpc.BlockNumberOrHash
+			if json.Unmarshal(v, &ref) == nil && ref.BlockHash != nil && *ref.BlockHash == r.GetBlockByNumber("finalized", false).Hash() {
+				if r.slowFinal {
+					time.Sleep(time.Second)
+				}
+				return common.Hash{}.Bytes()
+			}
+		}
 		return common.BigToHash(&r.mask).Bytes()
 	}
 	return r.versionReceiptRPC.Call(call, v)
@@ -157,7 +177,7 @@ func TestPublisherRanges(t *testing.T) {
 			_, _ = w.Write(blobs[index][:])
 		}))
 		defer wrong.Close()
-		if _, _, e := readPublication(t.Context(), wrong.URL, prepared, 1, 6); e == nil {
+		if _, _, e := readPublication(t.Context(), wrong.URL, prepared, 1, 6, false); e == nil {
 			t.Fatal("accepted substituted interior Blob")
 		}
 	})
@@ -222,6 +242,117 @@ func TestPublisherRanges(t *testing.T) {
 		t.Cleanup(func() { monitor.Close() })
 		return monitor
 	}
+	t.Run("finalized partial coverage and missing registration", func(t *testing.T) {
+		f := setup(t)
+		a, ctx := f.a, t.Context()
+		f.backend.mask.SetInt64(1)
+		p := f.permit
+		p.GasLimit = 50000
+		p.MaxNetworkFeeWei = big.NewInt(3*50000 + 4*2*131072)
+		f.write(a.permit, p)
+		check(a.trackRequest(ctx, &task))
+		if err := a.process(ctx, task, 0, nil, txmanager.Operation{}); !errors.Is(err, txmanager.ErrArchive) {
+			t.Fatal(err)
+		}
+		r, err := a.manager.Record(0)
+		check(err)
+		tx, err := r.Versions[0].Request()
+		check(err)
+		if !isCompact(tx) || len(tx.BlobHashes()) != 4 || tx.Gas() != 50000 {
+			t.Fatal("expected compact budget prefix")
+		}
+		proof, err := da.BlobRangeProof(hashes, 1, 4)
+		check(err)
+		meta, err := m.MetadataCommitment()
+		check(err)
+		data, err := contract.Pack("publishDACompact", meta, uint64(8)<<32|1, proof)
+		check(err)
+		if !bytes.Equal(data, tx.Data()) {
+			t.Fatal("wrong compact prefix")
+		}
+		check(a.manager.Close())
+		f.open()
+		a.Prepared = ""
+		f.backend.mask.SetInt64(0)
+		if err := a.process(ctx, task, 0, nil, txmanager.Operation{}); !errors.Is(err, errRegistrationMissing) || a.task.RegistrationMissingSince.IsZero() {
+			t.Fatal("unreported registration loss", err)
+		}
+		since := a.task.RegistrationMissingSince
+		monitor := newMonitor(t, f.root)
+		var after string
+		blocked := a.round(ctx, &task, &after, monitor)
+		check(a.publishStatus(monitor, blocked))
+		status, err := jsonfile.Read[struct {
+			CanSend, CanObserve bool
+			LastError           string
+			Task                publicationObservation
+		}](filepath.Join(f.root, "worker.json"))
+		check(err)
+		o := status.Task
+		if status.LastError != "waiting_for_registration" || status.CanSend || !status.CanObserve ||
+			o.BatchID != id || o.Target != p.Target || o.Nonce == nil || *o.Nonce != 0 || !o.RegistrationMissingSince.Equal(since) {
+			t.Fatal("lost blocked nonce or registration wait time", status.LastError, blocked)
+		}
+		pending, err := a.manager.Record(0)
+		check(err)
+		if len(pending.Versions) != 1 || !bytes.Equal(pending.Versions[0].Raw, r.Versions[0].Raw) || f.backend.broadcasts != 0 {
+			t.Fatal("changed blocked nonce")
+		}
+		f.backend.mask.SetInt64(1)
+		if err := a.process(ctx, task, 0, nil, txmanager.Operation{}); !errors.Is(err, txmanager.ErrArchive) || !a.task.RegistrationMissingSince.IsZero() {
+			t.Fatal("failed to resume", err)
+		}
+		// Recovered registration permits a fee bump, never a method change.
+		p.MaxNetworkFeeWei = p.CumulativeBudgetWei
+		f.write(a.permit, p)
+		a.manager.BeforeBroadcast = func(context.Context, *types.Transaction) (txmanager.View, error) {
+			return txmanager.View{Block: a.view.Head}, nil
+		}
+		op := txmanager.Operation{Action: txmanager.Replace, ExpectedHash: r.Versions[0].Hash, ID: "replace-compact", Apply: true}
+		check(a.manager.Apply(op, p.Authorization, io.Discard, func(out io.Writer) error { return a.applyTransaction(ctx, out, op) }))
+		var replacement types.Transaction
+		check(replacement.UnmarshalBinary(f.backend.raw))
+		if replacement.Nonce() != tx.Nonce() || replacement.Gas() != tx.Gas() || replacement.BlobGasFeeCap().Cmp(tx.BlobGasFeeCap()) <= 0 || !bytes.Equal(replacement.Data(), tx.Data()) || !slices.Equal(replacement.BlobHashes(), tx.BlobHashes()) || !slices.Equal(replacement.BlobTxSidecar().Proofs, tx.BlobTxSidecar().Proofs) {
+			t.Fatal("compact replacement changed frozen range or failed to raise fees")
+		}
+
+	})
+	t.Run("finalized bitmap timeout", func(t *testing.T) {
+		f := setup(t)
+		f.backend.mask.SetInt64(1)
+		f.backend.unfinalized, f.backend.slowFinal = true, true
+		f.a.manager.Policy.RPCTimeout = 500 * time.Millisecond
+		f.write(f.a.permit, f.permit)
+		var after string
+		single := Task{BatchID: id, Index: 1}
+		if e := f.a.round(t.Context(), &single, &after, newMonitor(t, f.root)); !errors.Is(e, txmanager.ErrArchive) {
+			t.Fatal("missing full fallback", e)
+		}
+		r, e := f.a.manager.Record(0)
+		check(e)
+		tx, e := r.Versions[0].Request()
+		check(e)
+		if isCompact(tx) || len(r.Versions[0].Raw) == 0 {
+			t.Fatal("expected full signature")
+		}
+	})
+	t.Run("unfinalized peer", func(t *testing.T) {
+		f := setup(t)
+		f.backend.mask.SetInt64(1)
+		f.backend.unfinalized = true
+		f.write(f.a.permit, f.permit)
+		check(f.a.trackRequest(t.Context(), &task))
+		if err := f.a.process(t.Context(), task, 0, nil, txmanager.Operation{}); !errors.Is(err, txmanager.ErrArchive) {
+			t.Fatal(err)
+		}
+		r, err := f.a.manager.Record(0)
+		check(err)
+		tx, err := r.Versions[0].Request()
+		check(err)
+		if isCompact(tx) {
+			t.Fatal("relied on peer registration")
+		}
+	})
 	t.Run("timeout", func(t *testing.T) {
 		f := setup(t)
 		a, ctx, permit, write := f.a, t.Context(), f.permit, f.write
@@ -302,7 +433,7 @@ func TestPublisherRanges(t *testing.T) {
 			t.Fatal("lost deferred range", err)
 		}
 	})
-	for _, scenario := range []string{"budget", "partial", "retire", "queue", "blocked peer", "replacement", "success", "failure"} {
+	for _, scenario := range []string{"budget", "partial", "retire", "queue", "reorg", "blocked peer", "replacement", "success", "failure", "compact failure"} {
 		t.Run(scenario, func(t *testing.T) {
 			f := setup(t)
 			ctx, a, permit, backend := t.Context(), f.a, f.permit, f.backend
@@ -312,11 +443,17 @@ func TestPublisherRanges(t *testing.T) {
 			var err error
 			want := 6
 			switch scenario {
+			case "compact failure":
+				backend.mask.SetInt64(1)
 			case "budget":
 				want = 4
 				permit.MaxNetworkFeeWei = big.NewInt(3000000 + 4*2*131072)
-			case "queue":
+			case "queue", "reorg":
 				want = 3
+				// A peer registered position zero after finality. The local
+				// full continuation alone can authorize the next compact call.
+				backend.unfinalized = true
+				backend.mask.SetInt64(1)
 				a.resident = true
 				file := filepath.Join(f.root, "config")
 				write(file, a.Configuration)
@@ -350,7 +487,7 @@ func TestPublisherRanges(t *testing.T) {
 			if version.Reservation.BlobGas != uint64(want)*131072 || version.Reservation.OperatingTotalWei.Cmp(tx.Cost()) != 0 {
 				t.Fatal("incorrect range exposure", version.Reservation)
 			}
-			if scenario == "queue" {
+			if scenario == "queue" || scenario == "reorg" {
 				// While 1–3 stall, a background observation must not take 5
 				// out of the next eligible interval (5–6).
 				if e := a.round(ctx, nil, &after, monitor); e != nil && !errors.Is(e, txmanager.ErrArchive) {
@@ -360,13 +497,46 @@ func TestPublisherRanges(t *testing.T) {
 				op := txmanager.Operation{Action: txmanager.Replay, ExpectedHash: version.Hash, Apply: true, ID: "send-first"}
 				check(a.manager.Apply(op, permit.Authorization, io.Discard, func(out io.Writer) error { return a.applyTransaction(ctx, out, op) }))
 				backend.nonce = 1
-				backend.mask.SetInt64(14)
+				backend.mask.SetInt64(15)
+				if scenario == "reorg" {
+					// A slow historical lookup must not hide the local full receipt.
+					backend.slowFinal = true
+					a.manager.Policy.RPCTimeout = 500 * time.Millisecond
+					a.MaxBlobsPerTx = 1
+				}
 				data, e := event.Inputs.NonIndexed().Pack(uint32(1), uint32(3))
 				check(e)
 				backend.receipts[version.Hash] = &types.Receipt{TxHash: version.Hash, BlockNumber: head.Number, BlockHash: head.Hash(), Status: 1, GasUsed: 50000, EffectiveGasPrice: big.NewInt(2), BlobGasUsed: 3 * 131072, BlobGasPrice: big.NewInt(1), Logs: []*types.Log{{Address: view.Address, Topics: []common.Hash{event.ID, id}, Data: data, TxHash: version.Hash, BlockHash: head.Hash(), BlockNumber: 10}}}
 				check(a.round(ctx, nil, &after, monitor))
 				next, e := a.manager.Record(1)
 				check(e)
+				nextTx, e := next.Versions[0].Request()
+				check(e)
+				if !isCompact(nextTx) {
+					t.Fatal("expected compact continuation")
+				}
+				if scenario == "reorg" {
+					if next.Intent.Publication.Offset != 5 || len(nextTx.BlobHashes()) != 1 {
+						t.Fatal("wrong singleton")
+					}
+					backend.nonce = 0
+					backend.mask.SetInt64(0)
+					backend.head = types.CopyHeader(head)
+					backend.head.Extra = []byte("new branch")
+					delete(backend.receipts, version.Hash)
+					a.resident = false
+					high := Task{BatchID: id, Index: 5}
+					e = a.round(ctx, &high, &after, monitor)
+					if !errors.Is(e, txmanager.ErrBusy) || !a.task.RegistrationMissingSince.IsZero() {
+						t.Fatal("higher nonce misreported registration loss", e)
+					}
+					snap, e := a.manager.Snapshot(0, nil)
+					check(e)
+					if snap.Pending != 2 || snap.NextNonce != 0 {
+						t.Fatal("lost pending liabilities", snap)
+					}
+					return
+				}
 				if next.Intent.Publication.Offset != 5 || !slices.Equal(next.Intent.Publication.VersionedHashes, hashes[5:7]) {
 					t.Fatal("fragmented second interval", next.Intent.Publication)
 				}
@@ -388,7 +558,7 @@ func TestPublisherRanges(t *testing.T) {
 			if err := a.process(ctx, Task{BatchID: id, Index: 1}, 0, nil, txmanager.Operation{}); !errors.Is(err, txmanager.ErrBusy) {
 				t.Fatal("a single request must not resume the entire range", err)
 			}
-			if scenario == "failure" || scenario == "success" {
+			if scenario == "failure" || scenario == "success" || scenario == "compact failure" {
 				a.manager.BeforeBroadcast = func(context.Context, *types.Transaction) (txmanager.View, error) { return v, nil }
 				op := txmanager.Operation{Action: txmanager.Replay, ExpectedHash: version.Hash, ID: "broadcast", Apply: true}
 				check(a.manager.Apply(op, permit.Authorization, io.Discard, func(out io.Writer) error { return a.applyTransaction(ctx, out, op) }))
@@ -400,6 +570,17 @@ func TestPublisherRanges(t *testing.T) {
 					receipt.Status = 1
 					receipt.Logs = []*types.Log{{Address: view.Address, Topics: []common.Hash{event.ID, id}, Data: data, TxHash: version.Hash, BlockHash: head.Hash(), BlockNumber: 10}}
 					backend.mask.SetInt64(126)
+				}
+				if scenario == "compact failure" {
+					if !isCompact(tx) {
+						t.Fatal("expected compact transaction")
+					}
+					// A reverted call consumes the nonce even though the
+					// finalized registration remains valid.
+					backend.head = types.CopyHeader(head)
+					backend.head.ParentHash, backend.head.Number = head.Hash(), big.NewInt(11)
+					a.view.Head, v.Block = backend.head, backend.head
+					receipt.BlockHash, receipt.BlockNumber = backend.head.Hash(), backend.head.Number
 				}
 				backend.receipts[version.Hash] = receipt
 				a.resident = true
@@ -423,6 +604,22 @@ func TestPublisherRanges(t *testing.T) {
 					check(e)
 					if (o.Included != nil) != (scenario == "success") || o.Included != nil && (o.Included.TxHash != version.Hash || o.Included.Publication != task.span()) {
 						t.Fatal("inconsistent group receipt", i)
+					}
+				}
+				if scenario == "compact failure" {
+					permit.Authorization = common.Hash{2}
+					write(a.permit, permit)
+					a.Prepared = api.URL
+					a.manager.BeforeBroadcast = func(context.Context, *types.Transaction) (txmanager.View, error) { return v, txmanager.ErrArchive }
+					if e := a.process(ctx, task, 1, nil, txmanager.Operation{}); !errors.Is(e, txmanager.ErrArchive) {
+						t.Fatal("failed to renew compact position", e)
+					}
+					fresh, e := a.manager.Record(1)
+					check(e)
+					renewed, e := fresh.Versions[0].Request()
+					check(e)
+					if !isCompact(renewed) || renewed.Nonce() != 1 || fresh.Intent.Authorization != permit.Authorization {
+						t.Fatal("renewal must use the current registration at a new nonce")
 					}
 				}
 				return

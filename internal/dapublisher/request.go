@@ -95,7 +95,7 @@ func (a *account) trackRequest(ctx context.Context, t *Task) error {
 		if err := o.load(a.manager); err != nil {
 			return err
 		}
-		o.bindIndex(first.BatchHashes, first.PreparedAt)
+		o.bindIndex(first.Manifest, first.BatchHashes, first.PreparedAt)
 		positions = append(positions, o)
 	}
 	return savePositions(a.manager, positions, true)

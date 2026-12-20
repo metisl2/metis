@@ -1,8 +1,11 @@
 {
   "daCodecVersion": 1,
   "batchID": {
-    "domain": "METIS_BATCH_V1",
-    "encoding": "keccak256(abi.encode(keccak256(domain), manifest))"
+    "domain": "METIS_BATCH_V2",
+    "metadataDomain": "METIS_BATCH_METADATA_V1",
+    "metadataCommitment": "keccak256(keccak256(UTF8(metadataDomain)) || abi.encode(manifest)[0:224])",
+    "encoding": "keccak256(abi.encode(keccak256(UTF8(domain)), metadataCommitment, blobHashesRoot))",
+    "vector": "testvectors/da/manifest-abi.json"
   },
   "manifest": {
     "abiBytes": 256,
@@ -59,6 +62,13 @@
     "rangeProof": "Depth-first left-to-right. Rebuild covered leaves from BLOBHASH and all padding locally. Consume one node per disjoint all-real subtree. Split mixed subtrees and consume the proof exactly.",
     "maxProofNodes": 19,
     "publish": "publishDA(BatchManifest,uint32,bytes32[])",
+    "publishSelector": "0xd1951ee2",
+    "compact": "publishDACompact(bytes32,uint64,bytes32[])",
+    "compactSelector": "0xcd12ea18",
+    "blobRange": "(uint64(count) << 32) | uint64(offset), count is the Batch total in [1,256], offset < count",
+    "authorization": "authorizedDAPublishers[msg.sender] on both calls",
+    "registration": "Only full publication may transition from zero. Validate Manifest and versionAt both times, emit BatchRegistered before DAPublished. Both continuations require the same ID and skip version selection. Recheck at acceptRange.",
+    "compactAuthentication": "Derive BatchID from supplied metadataCommitment and reconstructed count-bound root. Reject zero bitmap at slot key keccak256(abi.encode(BatchID,uint256(10))).",
     "countSource": "complete ordered BLOBHASH sequence from the current transaction with one zero terminator",
     "bitmap": "OR the authenticated position mask into publishedBitmap[BatchID]",
     "events": ["BatchRegistered(bytes32 indexed batchID,bytes manifest)", "DAPublished(bytes32 indexed batchID,uint32 offset,uint32 count)"]
@@ -68,8 +78,11 @@
     "key": "Ethereum decimal chain ID / genesis hash / Settlement proxy address / SettlementInstanceID joined by slash without spaces, hashes and address as 0x-prefixed Go String() values",
     "preparedTask": "0x74 || BE64(startHeight) || UTF8(key) in the Metis network archive",
     "intent": "keccak256(RLP([METIS_DA_TX_INTENT_V1, genesisHash, chainID, sender, nonce, publishDA, 0, authorization, proxy, 0, [network, key, batchID, offset, [blobVersionedHash_0, ..., blobVersionedHash_(count-1)]]]))",
+    "compactEligibility": "For new signatures require canonical nonzero plus either finalized nonzero or successful canonical lower-nonce full publication by this sender for this network, target and BatchID. Missing optional evidence or a lookup timeout selects full publication when required checks pass.",
+    "replacement": "Freeze the selector, calldata, gas limit, sidecar and ordered hashes. On zero canonical coverage resolve the lowest pending nonce first. If compact, wait for canonical registration without changing the frozen request.",
     "intentRange": "The last identity item is a nonempty RLP list in transaction order, including for one Blob. It must equal the frozen Batch slice at offset for count positions. A fee replacement preserves the entire slice.",
-    "check": "verify the pinned branch, proxy runtime CodeHash, network, instance, authorized destination and frozen publication content before signing or sending"
+    "registrationBudget": "Reserve for first registration and scheduled forks before freezing a full request. Simulate frozen sends under current rules at the signed gas limit.",
+    "check": "refresh the authenticated view before signing and after archival. Reconcile a changed view and verify the branch, proxy runtime CodeHash, network, instance, authorized destination, fees and frozen publication content"
   },
   "historicalAccepted": {
     "trustedProxy": ["address", "runtimeCodeHash"],

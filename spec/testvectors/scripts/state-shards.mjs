@@ -106,7 +106,11 @@ const manifest = Buffer.concat([
   raw("0x30d530c9001f46dd1710aae4b7ef83cff42e702a9ddcb8471d517ba388add92f"),
 ]);
 assert.equal(manifest.length, 256);
-const batch = hash(domain("METIS_BATCH_V1"), manifest);
+const batch = hash(
+  domain("METIS_BATCH_V2"),
+  hash(domain("METIS_BATCH_METADATA_V1"), manifest.subarray(0, 224)),
+  manifest.subarray(224),
+);
 
 // Anchor facts are supplied independently of the task statements. Reorder
 // and deduplicate equal slots before computing both shard and Batch digests.

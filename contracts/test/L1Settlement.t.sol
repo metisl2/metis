@@ -9,7 +9,14 @@ import {
 } from "@openzeppelin/contracts/proxy/transparent/TransparentUpgradeableProxy.sol";
 import {IProofVerifier} from "../contracts/l1/IProofVerifier.sol";
 import {L1Settlement} from "../contracts/l1/L1Settlement.sol";
-import {BatchManifest, batchId, packCodecAndLength, packRange, unpackRange} from "../contracts/l1/BatchManifest.sol";
+import {
+    BatchManifest,
+    metadataCommitment,
+    batchId,
+    packCodecAndLength,
+    packRange,
+    unpackRange
+} from "../contracts/l1/BatchManifest.sol";
 
 import {blobRoot, BLOB_LEAF, InvalidBlobRangeProof} from "../contracts/l1/BlobCoverage.sol";
 import {productionProofConfigHash} from "../contracts/l1/SettlementConfig.sol";
@@ -223,7 +230,7 @@ contract L1SettlementTest is SettlementRangeFixture {
         vm.blobhashes(last);
         bytes32[] memory proof = vm.parseJsonBytes32Array(v, ".boundaries[8].proof");
         vm.prank(publisher);
-        registry.publishDA(r.m, 255, proof);
+        assertEq(registry.publishDACompact(metadataCommitment(r.m), (uint64(256) << 32) | 255, proof), id);
         assertEq(registry.publishedBitmap(id), type(uint256).max);
         registry.acceptRange(r.v.proofConfigHash, claim(r), hex"aa");
         assertEq(registry.latestAcceptedHeight(), 1);
@@ -336,12 +343,19 @@ contract L1SettlementTest is SettlementRangeFixture {
         registry.publishDA(m, 1, proof);
         assertEq(registry.publishedBitmap(id), 0);
 
+        bytes32 metadata = metadataCommitment(m);
+        uint64 span = (uint64(2) << 32) | 1;
+        vm.expectRevert(L1Settlement.InvalidPublication.selector);
+        registry.publishDACompact(metadata, span, proof);
         vm.blobhashes(part);
+        vm.expectRevert(L1Settlement.InvalidPublication.selector);
+        registry.publishDACompact(metadata, span, proof);
         vm.recordLogs();
         assertEq(registry.publishDA(m, 1, proof), id);
         assertEq(registry.publishDA(m, 1, proof), id);
+        assertEq(registry.publishDACompact(metadata, span, proof), id);
         Vm.Log[] memory logs = vm.getRecordedLogs();
-        assertEq(logs.length, 3);
+        assertEq(logs.length, 4);
         assertEq(logs[0].topics[0], keccak256("BatchRegistered(bytes32,bytes)"));
         assertEq(logs[0].topics[1], id);
         assertEq(logs[0].data.length, 320);
@@ -351,6 +365,20 @@ contract L1SettlementTest is SettlementRangeFixture {
             assertEq(logs[i].topics[1], id);
             assertEq(logs[i].data, abi.encode(uint32(1), uint32(1)));
         }
+        vm.expectRevert(L1Settlement.InvalidPublication.selector);
+        registry.publishDACompact(bytes32(uint256(metadata) ^ 1), span, proof);
+        vm.expectRevert(L1Settlement.InvalidPublication.selector);
+        registry.publishDACompact(metadata, 0, proof);
+        vm.expectRevert(L1Settlement.InvalidPublication.selector);
+        registry.publishDACompact(metadata, uint64(257) << 32, proof);
+        vm.expectRevert(L1Settlement.InvalidPublication.selector);
+        registry.publishDACompact(metadata, span + 1, proof);
+        vm.expectRevert(L1Settlement.InvalidPublication.selector);
+        registry.publishDACompact(metadata, uint64(1) << 32, new bytes32[](0));
+        vm.expectRevert(InvalidBlobRangeProof.selector);
+        registry.publishDACompact(metadata, span, new bytes32[](0));
+        vm.expectRevert(InvalidBlobRangeProof.selector);
+        registry.publishDACompact(metadata, span, new bytes32[](2));
         assertEq(registry.publishedBitmap(id), 2);
         vm.stopPrank();
         registry.setDAPublisher(publisher, false);
@@ -358,18 +386,26 @@ contract L1SettlementTest is SettlementRangeFixture {
         vm.expectRevert(L1Settlement.Unauthorized.selector);
         registry.publishDA(m, 0, proof);
 
+        vm.prank(publisher);
+        vm.expectRevert(L1Settlement.Unauthorized.selector);
+        registry.publishDACompact(metadata, span, proof);
         address secondPublisher = address(0x4321);
         registry.setDAPublisher(secondPublisher, true);
         vm.blobhashes(hashes);
         vm.prank(secondPublisher);
         vm.expectRevert(L1Settlement.InvalidPublication.selector);
         registry.publishDA(m, 1, proof);
+        vm.prank(secondPublisher);
+        vm.expectRevert(L1Settlement.InvalidPublication.selector);
+        registry.publishDACompact(metadata, span, proof);
         part[0] = hashes[0];
         proof[0] = keccak256(abi.encode(BLOB_LEAF, uint32(1), hashes[1]));
         vm.blobhashes(part);
         vm.prank(secondPublisher);
-        registry.publishDA(m, 0, proof);
+        assertEq(registry.publishDACompact(metadata, span - 1, proof), id);
         assertEq(registry.publishedBitmap(id), 3);
+        vm.prank(secondPublisher);
+        assertEq(registry.publishDA(m, 0, proof), id);
     }
 
     function testRejectPriorJournalAndWrongPrefix() public {
@@ -457,6 +493,36 @@ contract L1SettlementTest is SettlementRangeFixture {
         assertEq(version, 1);
         assertEq(h, 1);
         assertFalse(enabled);
+    }
+
+    function testUpgradeAfterRegistration() public {
+        Range memory r = unpublishedRange();
+        r.m.range = packRange(1, 2, 1000, 1100);
+        r.v.post.consensusHeight = 2;
+        commitRange(r);
+        registry.setProver(address(this), true);
+        initialVerifier().pin(abi.encode(r.v), hex"aa");
+        vm.blobhashes(r.hashes);
+        bytes32[] memory proof = new bytes32[](0);
+        DevelopmentProofFixtures next = new DevelopmentProofFixtures();
+        vm.prank(UPGRADE_OWNER);
+        registry.approveProofConfig(2, 1, L1Settlement.ProofApproval(next, P2), 0);
+        uint256 beforeRegistration = vm.snapshotState();
+        vm.prank(publisher);
+        bytes32 id = registry.publishDA(r.m, 0, proof);
+        vm.prank(UPGRADE_OWNER);
+        registry.appendUpgrade(L1Settlement.ProtocolUpgrade(1050, 2), P2);
+        vm.startPrank(publisher);
+        assertEq(registry.publishDA(r.m, 0, proof), id);
+        assertEq(registry.publishDACompact(metadataCommitment(r.m), uint64(1) << 32, proof), id);
+        vm.stopPrank();
+        assertEq(registry.publishedBitmap(id), 1);
+        reject(r, L1Settlement.InvalidRange.selector);
+        assertTrue(vm.revertToState(beforeRegistration));
+        vm.prank(UPGRADE_OWNER);
+        registry.appendUpgrade(L1Settlement.ProtocolUpgrade(1050, 2), P2);
+        vm.blobhashes(r.hashes);
+        rejectManifest(r);
     }
 
     function testExecutionTimeBoundaryAndDelayedAcceptance() public {

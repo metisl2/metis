@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { createPublicClient, http, parseAbi, parseAbiItem } from "viem";
 
+import { batchID, encodeManifest } from "./manifest.mjs";
 import { witnessHead } from "./native.mjs";
 
 const [work, step] = process.argv.slice(2);
@@ -74,6 +75,17 @@ assert.deepEqual(
     [4, 5],
   ],
 );
+for (const { ID, Manifest } of batches) assert.equal(ID, batchID(encodeManifest(Manifest)));
+if (stage === 3) {
+  const carriers = read("partial.json").carriers;
+  assert.deepEqual(
+    carriers.map((c) => c.count),
+    [6, 1],
+  );
+  const last = await el.getTransaction({ hash: carriers.at(-1).txHash });
+  assert.equal(last.input.slice(0, 10), "0xcd12ea18");
+  assert.equal(BigInt("0x" + last.input.slice(74, 138)), (9n << 32n) | 8n);
+}
 const full = batches.map((b) => (1n << BigInt(b.BlobVersionedHashes.length)) - 1n);
 const expected = [
   stage >= 2 ? full[0] : 0n,
@@ -86,7 +98,7 @@ assert.deepEqual([h2.H, h2.E], [2, 1]);
 const want = stage === 1 ? null : stage >= 5 ? local : h2;
 const deadline = Date.now() + 420000;
 let observation;
-do {
+for (;;) {
   const sync = await (await fetch(status)).json();
   const reply = await (
     await fetch(rpc, {
@@ -163,4 +175,4 @@ do {
   }
   assert.ok(stage !== 6 && Date.now() < deadline, JSON.stringify(observation ?? { sync, result }));
   await delay(1000);
-} while (true);
+}

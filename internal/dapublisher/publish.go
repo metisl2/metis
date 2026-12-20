@@ -47,7 +47,7 @@ func readPreparedManifest(ctx context.Context, base string, id common.Hash, inde
 	return p, nil
 }
 
-func readPublication(ctx context.Context, base string, p da.Prepared, offset uint32, count int) (*types.BlobTxSidecar, []byte, error) {
+func readPublication(ctx context.Context, base string, p da.Prepared, offset uint32, count int, compact bool) (*types.BlobTxSidecar, []byte, error) {
 	blobs := make([]kzg4844.Blob, count)
 	commitments := make([]kzg4844.Commitment, count)
 	for i := range blobs {
@@ -72,11 +72,11 @@ func readPublication(ctx context.Context, base string, p da.Prepared, offset uin
 	if err := sidecar.ToV1(); err != nil {
 		return nil, nil, err
 	}
-	data, err := publicationData(p.Manifest, p.BlobVersionedHashes, offset, count)
+	data, err := publicationData(p.Manifest, p.BlobVersionedHashes, offset, count, compact)
 	return sidecar, data, err
 }
 
-func publicationData(m da.BatchManifest, hashes []common.Hash, offset uint32, count int) ([]byte, error) {
+func publicationData(m da.BatchManifest, hashes []common.Hash, offset uint32, count int, compact bool) ([]byte, error) {
 	proof, err := da.BlobRangeProof(hashes, int(offset), count)
 	if err != nil {
 		return nil, err
@@ -84,6 +84,13 @@ func publicationData(m da.BatchManifest, hashes []common.Hash, offset uint32, co
 	contract, err := registryABI()
 	if err != nil {
 		return nil, err
+	}
+	if compact {
+		metadata, err := m.MetadataCommitment()
+		if err != nil {
+			return nil, err
+		}
+		return contract.Pack(compactMethod, metadata, uint64(len(hashes))<<32|uint64(offset), proof)
 	}
 	return contract.Pack(publishDAMethod, m.Packed(), offset, proof)
 }
@@ -101,7 +108,6 @@ func (view settlementView) verifySigningEndpoint(ctx context.Context, client *et
 	if chain.String() != view.ChainID || origin.Hash() != view.GenesisHash {
 		return nil, errors.New("publication endpoint differs from the approved Ethereum chain")
 	}
-	to := view.Address
 	head, err := client.HeaderByNumber(ctx, view.Head.Number)
 	if err != nil {
 		return nil, err
@@ -109,12 +115,17 @@ func (view settlementView) verifySigningEndpoint(ctx context.Context, client *et
 	if head.Hash() != view.Head.Hash() {
 		return nil, errors.New("publication endpoint disagrees with approved L1 head")
 	}
-	if err := view.verifySigningProxy(ctx, client, head.Hash()); err != nil {
-		return nil, err
+	return chain, view.verifyTarget(ctx, client, head.Hash())
+}
+
+func (view settlementView) verifyTarget(ctx context.Context, client *ethclient.Client, block common.Hash) error {
+	to := view.Address
+	if err := view.verifySigningProxy(ctx, client, block); err != nil {
+		return err
 	}
 	contract, err := registryABI()
 	if err != nil {
-		return nil, err
+		return err
 	}
 	for _, field := range []struct {
 		method   string
@@ -122,17 +133,17 @@ func (view settlementView) verifySigningEndpoint(ctx context.Context, client *et
 	}{{"settlementInstance", view.Instance}, {"network", view.Network}} {
 		query, err := contract.Pack(field.method)
 		if err != nil {
-			return nil, err
+			return err
 		}
-		raw, err := client.CallContractAtHash(ctx, ethereum.CallMsg{To: &to, Data: query}, head.Hash())
+		raw, err := client.CallContractAtHash(ctx, ethereum.CallMsg{To: &to, Data: query}, block)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		if !bytes.Equal(raw, field.expected[:]) || field.expected == (common.Hash{}) {
-			return nil, errors.New("publication endpoint differs from approved settlement target")
+			return errors.New("publication endpoint differs from approved settlement target")
 		}
 	}
-	return chain, nil
+	return nil
 }
 
 // An execution override must see the same governed proxy on the pinned branch.
@@ -454,7 +465,7 @@ func (a *account) bitmap(ctx context.Context, o *publicationObservation, head *t
 
 func (a *account) archivePublication(ctx context.Context, archives dastore.Archives, tx *types.Transaction) error {
 	o := a.task
-	m, sidecar, err := frozenPublication(tx, o.BatchID, o.Index, o.BatchHashes)
+	sidecar, err := o.frozenPublication(tx)
 	if err != nil {
 		return err
 	}
@@ -465,7 +476,7 @@ func (a *account) archivePublication(ctx context.Context, archives dastore.Archi
 		}
 	}
 	base := strings.TrimRight(a.Prepared, "/") + "/batches/" + o.BatchID.Hex()
-	return archives.Archive(ctx, m, o.BatchID, o.BatchHashes, func(ctx context.Context, i int) ([]byte, error) {
+	return archives.Archive(ctx, o.Manifest, o.BatchID, o.BatchHashes, func(ctx context.Context, i int) ([]byte, error) {
 		if j := i - int(o.Index); j >= 0 && j < len(sidecar.Blobs) {
 			return sidecar.Blobs[j][:], nil
 		}
@@ -480,36 +491,27 @@ func (a *account) archivePublication(ctx context.Context, archives dastore.Archi
 
 const publishDAMethod = "publishDA"
 
-func frozenPublication(tx *types.Transaction, id common.Hash, index uint32, hashes []common.Hash) (da.BatchManifest, *types.BlobTxSidecar, error) {
-	var m da.BatchManifest
+const compactMethod = "publishDACompact"
+
+func isCompact(tx *types.Transaction) bool {
 	contract, err := registryABI()
-	if err != nil {
-		return m, nil, err
-	}
+	return err == nil && bytes.HasPrefix(tx.Data(), contract.Methods[compactMethod].ID)
+}
+
+func (o *publicationObservation) frozenPublication(tx *types.Transaction) (*types.BlobTxSidecar, error) {
+	m, id, index, hashes := o.Manifest, o.BatchID, o.Index, o.BatchHashes
 	data := tx.Data()
-	method, err := contract.MethodById(data)
-	if err != nil || method.Name != publishDAMethod {
-		return m, nil, errors.New("signed transaction is not a DA publication")
-	}
-	args, err := method.Inputs.Unpack(data[len(method.ID):])
-	if err != nil {
-		return m, nil, err
-	}
-	m, err = da.DecodeManifest(data[len(method.ID) : len(method.ID)+da.ManifestABIBytes])
-	if err != nil {
-		return m, nil, err
-	}
 	got, err := m.ID()
 	sidecar := tx.BlobTxSidecar()
 	count := len(tx.BlobHashes())
-	if err != nil || got != id || args[1].(uint32) != index || m.VerifyBlobHashes(hashes) != nil ||
+	if err != nil || got != id || m.VerifyBlobHashes(hashes) != nil ||
 		count == 0 || int(index)+count > len(hashes) || sidecar == nil || len(sidecar.Blobs) != count ||
 		!slices.Equal(tx.BlobHashes(), hashes[index:int(index)+count]) {
-		return m, nil, errors.New("signed publication differs from frozen Batch")
+		return nil, errors.New("signed publication differs from frozen Batch")
 	}
-	expected, err := publicationData(m, hashes, index, count)
+	expected, err := publicationData(m, hashes, index, count, isCompact(tx))
 	if err != nil || !bytes.Equal(data, expected) {
-		return m, nil, errors.New("signed range proof differs from frozen Batch")
+		return nil, errors.New("signed range proof differs from frozen Batch")
 	}
-	return m, sidecar, nil
+	return sidecar, nil
 }

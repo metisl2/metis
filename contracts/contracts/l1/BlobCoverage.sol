@@ -41,15 +41,16 @@ struct BlobRange {
     uint256 cursor;
 }
 
-/// @dev Authenticate a contiguous range against actual transaction Blob hashes.
+/// @dev Reconstruct the count-bound root for a contiguous range against actual transaction Blob hashes.
 /// The caller bounds total and checks that the indicated range consumes the entire transaction.
-function authenticateBlobRange(bytes32 root, uint256 total, uint256 offset, uint256 count, bytes32[] calldata proof)
-    view {
+function reconstructBlobRoot(uint256 total, uint256 offset, uint256 count, bytes32[] calldata proof)
+    view
+    returns (bytes32)
+{
     BlobRange memory range = BlobRange(total, offset, offset + count, 0);
     bytes32 tree = openBlobSubtree(range, proof, 0, treeWidth(total));
-    if (range.cursor != proof.length || blobHash(BLOB_ROOT, bytes32(total), tree) != root) {
-        revert InvalidBlobRangeProof();
-    }
+    if (range.cursor != proof.length) revert InvalidBlobRangeProof();
+    return blobHash(BLOB_ROOT, bytes32(total), tree);
 }
 
 /// @dev Only disjoint all-real subtrees may be supplied opaquely. Reconstruct every padding leaf.

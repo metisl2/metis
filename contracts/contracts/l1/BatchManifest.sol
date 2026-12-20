@@ -55,9 +55,29 @@ function unpackRange(bytes32 word)
     return (uint64(value >> 192), uint64(value >> 128), uint64(value >> 64), uint64(value));
 }
 
+/// @dev Hash seven inline words. The last word (Blob root) is bound separately.
+function metadataCommitment(BatchManifest memory m) pure returns (bytes32) {
+    return keccak256(
+        abi.encode(
+            keccak256("METIS_BATCH_METADATA_V1"),
+            m.networkInstanceId,
+            m.codecAndLength,
+            m.authListCommitment,
+            m.range,
+            m.parentBlockId,
+            m.lastBlockId,
+            m.replayCommitment
+        )
+    );
+}
+
+function batchId(bytes32 metadata, bytes32 root) pure returns (bytes32) {
+    return keccak256(abi.encode(keccak256("METIS_BATCH_V2"), metadata, root));
+}
+
 /// @dev Derive the domain-separated identifier of a manifest.
 /// @param manifest Canonical batch descriptor.
 /// @return Batch identifier.
 function batchId(BatchManifest memory manifest) pure returns (bytes32) {
-    return keccak256(abi.encode(keccak256("METIS_BATCH_V1"), manifest));
+    return batchId(metadataCommitment(manifest), manifest.blobHashesRoot);
 }

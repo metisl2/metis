@@ -1614,8 +1614,72 @@ struct PublishedRange {
     hashes: Vec<Vec<B256>>,
 }
 
+// The proof is the ordered cover of the two omitted real intervals. Split
+// each into maximal aligned subtrees, never folding padding into a sibling.
+fn check_publication_proof(
+    hashes: &[B256],
+    start: usize,
+    count: usize,
+    proof: &[B256],
+) -> Result<()> {
+    use alloy_primitives::keccak256;
+    use alloy_sol_types::SolValue;
+
+    ensure!(
+        count > 0 && start < hashes.len() && count <= hashes.len() - start,
+        "invalid publication interval"
+    );
+    let leaf = keccak256(b"METIS_BLOB_LEAF_V1");
+    let node = keccak256(b"METIS_BLOB_NODE_V1");
+    let mut supplied = proof.iter();
+    for interval in [0..start, start + count..hashes.len()] {
+        let mut left = interval.start;
+        while left < interval.end {
+            let width = 1usize << left.trailing_zeros().min((interval.end - left).ilog2());
+            let mut level: Vec<_> = (left..left + width)
+                .map(|i| keccak256((leaf, i as u32, hashes[i]).abi_encode_params()))
+                .collect();
+            while level.len() > 1 {
+                level = level
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|pair| keccak256((node, pair[0], pair[1]).abi_encode_params()))
+                    .collect();
+            }
+            ensure!(
+                supplied.next() == Some(&level[0]),
+                "incorrect publication sibling at {left}"
+            );
+            left += width;
+        }
+    }
+    ensure!(supplied.next().is_none(), "extra publication sibling");
+    Ok(())
+}
+
+#[test]
+fn archived_publication_proof() -> Result<()> {
+    let case: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../spec/testvectors/da/merkle-range.json"
+    ))?;
+    let hashes: Vec<B256> = serde_json::from_value(case["hashes"].clone())?;
+    let mut proof: Vec<B256> = serde_json::from_value(case["proof"].clone())?;
+    let offset = serde_json::from_value(case["offset"].clone())?;
+    let count = serde_json::from_value(case["count"].clone())?;
+    let check = |nodes: &[B256]| check_publication_proof(&hashes, offset, count, nodes);
+    check(&proof)?;
+    assert!(check(&proof[1..]).is_err());
+    proof.push(B256::ZERO);
+    assert!(check(&proof).is_err());
+    proof.pop();
+    proof.last_mut().unwrap()[31] ^= 1;
+    assert!(check(&proof).is_err());
+    Ok(())
+}
+
 /// Each registration wraps one canonical 256-byte Manifest in ABI bytes.
-/// publishDA inlines its eight words. acceptRange only sends the ordered
+/// Only full publications inline the eight words. acceptRange only sends the ordered
 /// IDs, packed range, replay, checkpoint and post anchor alongside P and proof.
 fn check_settlement_calldata(
     fixture: &Fixture,
@@ -1697,23 +1761,45 @@ fn check_settlement_calldata(
         assert_eq!(call["hash"], price["hash"]);
         let input = bytes(&call["input"])?;
         let (selector, args) = input.split_at(4);
-        assert_eq!(selector, [0xd1, 0x95, 0x1e, 0xe2]); // publishDA
-        let (published, offset, proof) =
-            <([B256; 8], u32, Vec<B256>)>::abi_decode_params_validate(args)?;
-        let index = words
-            .iter()
-            .position(|expected| *expected == published)
-            .context("publication outside accepted list")?;
+        let (index, offset, proof) = match selector {
+            [0xd1, 0x95, 0x1e, 0xe2] => {
+                let (published, offset, proof) =
+                    <([B256; 8], u32, Vec<B256>)>::abi_decode_params_validate(args)?;
+                let index = words
+                    .iter()
+                    .position(|expected| *expected == published)
+                    .context("publication outside accepted list")?;
+                assert_eq!(input.len(), 356 + 32 * proof.len());
+                assert_eq!(
+                    args,
+                    (published, offset, proof.as_slice()).abi_encode_params()
+                );
+                (index, offset, proof)
+            }
+            [0xcd, 0x12, 0xea, 0x18] => {
+                let (metadata, span, proof) =
+                    <(B256, u64, Vec<B256>)>::abi_decode_params_validate(args)?;
+                let index = manifests
+                    .iter()
+                    .position(|m| m.metadata_commitment() == metadata)
+                    .context("unknown compact metadata")?;
+                assert!(coverage[index].iter().any(|bit| *bit));
+                assert_eq!(span >> 32, hashes[index].len() as u64);
+                assert_eq!(input.len(), 132 + 32 * proof.len());
+                assert_eq!(args, (metadata, span, proof.as_slice()).abi_encode_params());
+                (index, span as u32, proof)
+            }
+            _ => anyhow::bail!("unknown publication selector"),
+        };
         let gas = price["blobGas"]
             .as_u64()
             .context("missing publication Blob gas")?;
         assert!(gas > 0 && gas.is_multiple_of(DATA_GAS_PER_BLOB));
         let start = usize::try_from(offset)?;
         let count = usize::try_from(gas / DATA_GAS_PER_BLOB)?;
+        check_publication_proof(&hashes[index], start, count, &proof)?;
         coverage[index][start..start + count].fill(true);
         total_blob_gas += gas;
-        assert_eq!(input.len(), 4 + 32 * (11 + proof.len()));
-        assert_eq!(args, (published, offset, proof).abi_encode_params());
         assert_eq!(price["calldataBytes"], input.len());
         published_bytes += input.len();
     }

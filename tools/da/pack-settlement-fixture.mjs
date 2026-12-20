@@ -7,6 +7,7 @@ import {
   decodeEventLog,
   decodeFunctionData,
   encodeAbiParameters,
+  encodeFunctionData,
   keccak256,
   size,
   sliceHex,
@@ -14,7 +15,8 @@ import {
 } from "viem";
 import { checkHistoryCheckpoint, historyRules } from "../genesis/checkpoint.mjs";
 import { batchCommitment } from "@metisl2/sdk/settlement";
-import { batchID, encodeManifest } from "./manifest.mjs";
+import { blobRangeProof } from "./blob-coverage.mjs";
+import { batchID, encodeManifest, metadataCommitment } from "./manifest.mjs";
 import { parseProtocolJSON, stringifyProtocolJSON } from "./protocol-json.mjs";
 import { readVerifiedInputs } from "./verified-inputs.mjs";
 
@@ -107,7 +109,7 @@ for (const { name, batches } of expected) {
   assert.equal(receipt.blockHash, accepted.blockHash);
   assert.equal(receipt.status, "0x1");
   // The settlement claim references the ordered publication IDs only.
-  // Each publishDA call separately carries its eight inline Manifest words.
+  // The registering transaction always carries the complete Manifest.
   const { inputs, blobCount } = readVerifiedInputs(work, name, route.network);
   const { Prepared, BatchCommitment, ReplayCommitment, RangePublicationCommitment, Range } = inputs;
   if (capacity) {
@@ -187,12 +189,21 @@ for (const { name, batches } of expected) {
       assert.equal(transaction.hash, entry.transactionHash);
       assert.equal(paid.transactionHash, entry.transactionHash);
       assert.equal(paid.status, "0x1");
-      assert.equal(sliceHex(transaction.input, 0, 4), publishDA);
-      assert.equal(sliceHex(transaction.input, 4, 260), manifest);
-      const {
-        args: [, offset],
-      } = decodeFunctionData({ abi, data: transaction.input });
+      const { functionName, args } = decodeFunctionData({ abi, data: transaction.input });
+      let offset;
+      if (functionName === "publishDACompact") {
+        assert.notEqual(entry.transactionHash, Register.transactionHash);
+        assert.equal(args[0], metadataCommitment(manifest));
+        assert.equal(args[1] >> 32n, BigInt(ordered.length));
+        offset = Number(args[1] & 0xffffffffn);
+      } else {
+        assert.equal(sliceHex(transaction.input, 0, 4), publishDA);
+        assert.equal(sliceHex(transaction.input, 4, 260), manifest);
+        offset = args[1];
+      }
       const hashes = transaction.blobVersionedHashes;
+      assert.deepEqual(args[2], blobRangeProof(ordered, offset, hashes.length));
+      assert.equal(transaction.input, encodeFunctionData({ abi, functionName, args }));
       assert.deepEqual(hashes, ordered.slice(offset, offset + 6));
       assert.equal(BigInt(paid.blobGasUsed), 131072n * BigInt(hashes.length));
       const events = paid.logs

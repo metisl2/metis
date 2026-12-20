@@ -13,7 +13,7 @@ Throughout this specification `K(data) = keccak256(data)` and `D(label) = K(byte
 
 One Transparent Proxy handles official DA publication, atomic acceptance of **1–64 complete Batches per range** and immutable Accepted history. The business Owner transfers authority in two steps and cannot renounce it. It manages two independent sets with `setDAPublisher(address,bool)` and `setProver(address,bool)`. Both reject zero addresses and emit authorization events. Revocation leaves prior publications and records intact.
 
-Anyone may compute a proof. Only an authorized DA publisher may call `publishDA` and only an authorized prover may call `acceptRange`. Each entry point checks the immediate `msg.sender`, including a wrapper. Membership in either set gives no rights in the other. L2 roles, checkpoint submitters and bridge Executors gain no implicit permissions. The business Owner cannot change a verifier, root, Accepted cursor or historical route. [Protected upgrade governance](#73-routing-history-and-permissions) controls program approvals, retirement and activation.
+Anyone may compute a proof. Only an authorized DA publisher may call `publishDA` or `publishDACompact` and only an authorized prover may call `acceptRange`. Each entry point checks the immediate `msg.sender`, including a wrapper. Membership in either set gives no rights in the other. L2 roles, checkpoint submitters and bridge Executors gain no implicit permissions. The business Owner cannot change a verifier, root, Accepted cursor or historical route. [Protected upgrade governance](#73-routing-history-and-permissions) controls program approvals, retirement and activation.
 
 ```solidity
 struct ProofConfig {
@@ -67,19 +67,24 @@ For the following table, number words from zero. All integer fields are unsigned
 Include CL-only Opens at either end. Require a standalone Manifest of exactly 256 bytes and zero padding in word 1 before unpacking. Decode the codec from `codecAndLength >> 64` and the length from the low 64 bits. Read the four consecutive eight-byte lanes of `range` in table order. The Solidity `uint96` decoder rejects noncanonical padding in `publishDA`. The [shared ABI vectors](../../../spec/testvectors/da/manifest-abi.json) cover the integer limits and a distinctive byte pattern.
 
 ```text
-BatchID = K(abi.encode(D("METIS_BATCH_V1"), manifest))
+M = K(D("METIS_BATCH_METADATA_V1") || abi.encode(manifest)[0:224])
+BatchID = K(abi.encode(D("METIS_BATCH_V2"), M, manifest.blobHashesRoot))
 ```
 
-The 288-byte BatchID preimage is the domain followed by the eight words. `publishDA` has selector `0xd1951ee2`. For `k` range-proof siblings, canonical calldata is `356 + 32k` bytes. `BatchRegistered` stores the 256-byte Manifest in a dynamic `bytes` field, giving 320 bytes of event data including the offset and length.
+Concatenate the domain and first seven words directly for M. The outer BatchID preimage has three static words. `publishDA` has selector `0xd1951ee2`. For `k` range-proof siblings, canonical calldata is `356 + 32k` bytes. `BatchRegistered` stores the 256-byte Manifest in a dynamic `bytes` field, giving 320 bytes of event data including the offset and length.
 
 ```solidity
 function publishDA(BatchManifest calldata manifest, uint32 offset, bytes32[] calldata rangeProof)
+    external returns (bytes32 batchID);
+function publishDACompact(bytes32 metadataCommitment, uint64 blobRange, bytes32[] calldata rangeProof)
     external returns (bytes32 batchID);
 event BatchRegistered(bytes32 indexed batchID, bytes manifest);
 event DAPublished(bytes32 indexed batchID, uint32 offset, uint32 count);
 ```
 
-Check the network, codec 1, nonzero authentication commitment and Blob root, `1 <= encodedLength <= 33,292,288` and `1 <= startHeight <= endHeight`. Require nondecreasing execution times with the same `versionAt` under the full approved schedule. Ethereum inclusion time does not select the protocol. The encoded and expanded Batch budgets remain independently binding in the Guest.
+The compact selector is `0xcd12ea18`, with `132 + 32k` bytes. Set `blobRange = (uint64(N) << 32) | uint64(offset)`. Require 1–256 total and offset below N. Reconstruct the count-bound root with the same BLOBHASH rules, then compute the ID with the supplied metadata commitment. Revert if the slot-10 bitmap is zero. Full calls always check length and root. Only a successful full call can create the first nonzero bitmap. Registration and coverage are atomic. Emit registration before the interval event. Both methods skip version checks for a nonzero bitmap, including after an upgrade append. Acceptance rechecks the actual range.
+
+On first registration check the network, codec 1, nonzero authentication commitment and Blob root, `1 <= encodedLength <= 33,292,288` and `1 <= startHeight <= endHeight`. Require nondecreasing execution times with the same `versionAt` under the full approved schedule. Ethereum inclusion time does not select the protocol. The encoded and expanded Batch budgets remain independently binding in the Guest.
 
 For `N = 1 + floor((encodedLength - 1) / (4096 / 4 × 127))`, the supported maximum is 256 Blobs, one per bit of the publication word. Authenticate every actual transaction `BLOBHASH` as the contiguous slice starting at `offset` using the [range proof](../../../contracts/contracts/l1/BlobCoverage.sol). Require a nonempty slice entirely inside `[0,N)`, with no extra transaction Blobs or unused proof nodes. Bit `i`, numbered from the least significant bit, records position `i`. Union the slice into `publishedBitmap[BatchID]`. Emit `BatchRegistered` only on the first publication and `DAPublished` on every success. Repeated, overlapping or out-of-order slices can add download sources. A corrected Manifest requires coverage for its own BatchID. A well-formed declaration alone establishes no state transition or actual execution time.
 

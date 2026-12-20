@@ -249,13 +249,13 @@ Run `make contracts-build` and start each live gate with a fresh local deploymen
 
 | Command | Expected final height | Verified run output | Destination under `spec/testvectors/` |
 |---|---:|---|---|
-| `bash tools/da/settlement-live.sh` | 5 | `accepted-range.json` from Fulu, followed by Gloas recovery | `da/accepted-range.json` |
+| `bash tools/da/settlement-live.sh safe` | 5 | `accepted-range.json` from Fulu, followed by Gloas recovery through both the archive and Beacon | `da/accepted-range.json` |
 | `bash tools/da/settlement-live.sh capacity-range 133` | 40 | `capacity-range-history.tar.gz` for 133 + 1 | `settlement-capacity/history.tar.gz` |
 | `bash tools/da/settlement-live.sh capacity-range` | 70 | `capacity-range-history.tar.gz` for 256 + 1 | `settlement-capacity/history-256.tar.gz` |
 | `bash tools/da/settlement-live.sh capacity` | 70 | Separate 256 and 1 Blob acceptances | Local cost and replay evidence only |
 | `bash tools/da/settlement-live.sh maximum-recovery` | 6 | `maximum-recovery-history.tar.gz` with nine final Blobs | `settlement-capacity/maximum-recovery-history.tar.gz` |
 
-Both exporters run the Rust `verify-da` binary through Cargo to check the ordered Blob files against the accepted inputs and commitments. The default gate flips one low bit of the first Fulu field prefix in a copy. The modified Blob still has canonical padding. Its KZG commitment must fail verification before the exporter writes a vector.
+Both exporters run the Rust `verify-da` binary through Cargo to check the ordered Blob files against the accepted inputs and commitments. The default and Safe gates flip one low bit of the first Fulu field prefix in a copy. The modified Blob still has canonical padding. Its KZG commitment must fail verification before the exporter writes a vector.
 
 Re-export the Fulu sample with `node tools/da/export-accepted-range.mjs "$RUN"`. Compare the registered bytes, stream, BatchID, public values, receipt and AcceptedID with that deployment. To reproduce an archive, run `node tools/da/pack-settlement-fixture.mjs "$RUN"` with the same scenario arguments as the live gate. For independent replay, select the [matching Rust test](../crates/execution-stf/README.md#reproduction).
 
@@ -266,3 +266,16 @@ For a new development proof under a second approved program, supply `--proof-con
 Use the scenario-specific producers when refreshing the live archives for the wallet, five-process network, operating funds and L1 settlement. [Wallet](plans/m0.md#m05-wallet-transaction-interval-vector) · [Five-process network](plans/m4.md#development-of-the-five-process-core-network) · [Operating funds](plans/m4.md#cost-reconciliation-and-operating-funds) · [L1 capacity settlement](plans/m5.md#single-transaction-settlement-and-resource-bounds) · [L1 maximum recovery settlement](plans/m5.md#independent-publication-and-settlement-of-a-maximum-recovery-round-penalty-block)
 
 Use the [development plan](plans.md) to find milestone acceptance evidence for a height, network identity, or protocol behavior. To set up a devnet for ongoing use, see the [devnet guide](guides/devnet.md).
+
+### Publication gas comparison
+
+Use a checkout that includes A at `b46aa673038bb7e3e031845d9f598170b6c24a23`, the current contracts and their installed dependencies. Use Foundry 1.10.1 with solc 0.8.39, Go and Python 3. From the repository root run the following commands.
+
+```sh
+make contracts-build
+bash tools/da/benchcoverage/publication/run.sh
+```
+
+The script prints the evidence directory. It creates signed histories with `TestPublicationGasInputs`, collects one real Batch per size and checks recovery before exporting the Prepared JSON and raw Blobs in `batches/`. To replay those exact inputs, copy that directory into a fresh work directory and pass the work directory as the script's first argument. Keep prior evidence separate. Source and compiler artifacts are under `A/` and `C/`. The harness regenerates KZG sidecars and uses disposable accounts on two isolated Anvil instances. Each pair uses the same proxy, authorized senders, nonce sequence and ranges. Deployment, permissions, schedule setup and settlement are excluded.
+
+Check `receipts/` for calldata, position hashes, logs, post-call bitmaps and type-3 receipts. Run `python3 /path/to/tools/da/benchcoverage/publication/summarize.py` from the evidence directory to recheck compiler settings, storage, selectors and pairwise equality of the shared inputs. `transactions.csv` retains failures and orphaned calls. In `reorg` only the last registration remains canonical. The separate `frozen` receipts use the Osaka deployment bytecode and the same signed 300,000 Gas continuation on Amsterdam with an empty bitmap. Compare the Amsterdam registration hash with the second Osaka `reorg` transaction for C, sixteen activations and N=193 or 255. These fork checks are excluded from paired totals. `missing` measures a failed compact transaction separately. `summary.csv` reports successful canonical execution and Blob Gas separately, counting calldata zero bytes and grouping execution by method. Compare with [M5 measurements and limitations](plans/m5.md#compact-publication).

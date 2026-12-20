@@ -2,11 +2,11 @@
 // codec versions, heights and Blob resource limits run separately.
 import assert from "node:assert/strict";
 import { encodeAbiParameters } from "viem";
-import { emit, keccak } from "./reference.mjs";
+import { readVector, emit, keccak } from "./reference.mjs";
 
 const hex = (bytes) => "0x" + bytes.toString("hex");
 const hash = (bytes) => Buffer.from(keccak(bytes), "hex");
-const domain = hash(Buffer.from("METIS_BATCH_V1"));
+const domain = hash(Buffer.from("METIS_BATCH_V2"));
 const field = (byte) => Buffer.alloc(32, byte);
 const [network, auth, parent, last, replay, blobs] = [1, 2, 3, 4, 5, 6].map(field);
 const maximum = (1n << 64n) - 1n;
@@ -50,7 +50,16 @@ function sample(
   );
   assert.equal(bytes.length, 256);
   assert.equal(abi, hex(bytes));
-  return { name, manifest, abi, batchID: hex(hash(Buffer.concat([domain, bytes]))) };
+  const metadata = hash(
+    Buffer.concat([hash(Buffer.from("METIS_BATCH_METADATA_V1")), ...words.slice(0, 7)]),
+  );
+  return {
+    name,
+    manifest,
+    abi,
+    metadataCommitment: hex(metadata),
+    batchID: hex(hash(Buffer.concat([domain, metadata, blobs]))),
+  };
 }
 
 const cases = [
@@ -95,4 +104,34 @@ for (const [reason, offset, first, second] of [
   original.subarray(offset + first, offset + first + second).copy(changed, offset);
   reordered.push({ reason, abi: hex(changed) });
 }
-emit({ cases, malformed, reordered });
+// Build the two calls directly from words, independently of the contract ABI.
+const be = (n) => BigInt(n).toString(16).padStart(64, "0");
+const selector = (signature) => "0x" + keccak(Buffer.from(signature)).slice(0, 8);
+const publications = readVector("da/merkle-range.json")
+  .boundaries.filter(({ total }) => [1, 255, 256].includes(total))
+  .map(({ total, offset, count, proof, root }) => {
+    const data = sample("publication", 1, BigInt(total * 130048), 1n, 1n, 1n, 1n);
+    const blobRange = (BigInt(total) << 32n) | BigInt(offset);
+    const tail = be(proof.length) + proof.map((h) => h.slice(2)).join("");
+    const abi = data.abi.slice(0, -64) + root.slice(2);
+    const m = data.metadataCommitment;
+    const batchID = hex(
+      hash(Buffer.concat([domain, Buffer.from(m.slice(2) + root.slice(2), "hex")])),
+    );
+    const full =
+      selector(
+        "publishDA((bytes32,uint96,bytes32,bytes32,bytes32,bytes32,bytes32,bytes32),uint32,bytes32[])",
+      ) +
+      abi.slice(2) +
+      be(offset) +
+      be(320) +
+      tail;
+    const compact =
+      selector("publishDACompact(bytes32,uint64,bytes32[])") +
+      m.slice(2) +
+      be(blobRange) +
+      be(96) +
+      tail;
+    return { total, offset, count, abi, batchID, blobRange, full, compact };
+  });
+emit({ cases, malformed, reordered, publications });

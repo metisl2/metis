@@ -75,7 +75,7 @@ jq -e '.pending==[] and .alerts==[] and .nonce>=2' "$work/window/registration-st
 
 METIS_RETENTION_FIXTURE="$PWD/$work" go test -v -count=1 ./internal/noderun -run '^TestFinalizedArchiveMaintenance$'
 METIS_SETTLEMENT_GAP="$PWD/$work" go test -count=1 ./internal/noderun -run '^TestSettlementWithoutBlobAccess$'
-if [[ -z ${2:-} ]]; then
+if [[ -z ${2:-} || ${2:-} == safe ]]; then
   node tools/da/export-accepted-range.mjs "$work"
   # A valid prefix can change the stream while preserving the receipt and all padding.
   altered=$(mktemp -d "$work/altered-export.XXXXXX")

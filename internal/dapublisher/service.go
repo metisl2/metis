@@ -285,6 +285,9 @@ func (a *account) publishStatus(monitor *telemetry.Worker, err error) error {
 		enabled = approvalErr == nil
 	}
 	reason := txmanager.Reason(err)
+	if errors.Is(err, errRegistrationMissing) {
+		reason = "waiting_for_registration"
+	}
 	if reason == "" && a.task != nil && a.task.operatorRecoveryRequired {
 		reason = "operator_recovery_required"
 	}

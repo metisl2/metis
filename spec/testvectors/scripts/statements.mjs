@@ -43,7 +43,16 @@ assert.equal(
   ),
   range.acceptedID,
 );
-assert.equal(hex(hash(domain("METIS_BATCH_V1"), manifest)), range.batchID);
+assert.equal(
+  hex(
+    hash(
+      domain("METIS_BATCH_V2"),
+      hash(domain("METIS_BATCH_METADATA_V1"), manifest.subarray(0, 224)),
+      manifest.subarray(224),
+    ),
+  ),
+  range.batchID,
+);
 const uintWord = (n) => Buffer.concat([Buffer.alloc(24), uintLE(n, 8).reverse()]);
 assert.equal(
   hex(hash(domain("METIS_BATCHES_V2"), uintWord(1), raw(range.batchID))),

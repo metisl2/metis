@@ -97,7 +97,7 @@ func (a *account) plan(ctx context.Context, p Permission) error {
 		if !eligible {
 			break
 		}
-		next.bindIndex(o.BatchHashes, o.PreparedAt)
+		next.bindIndex(o.Manifest, o.BatchHashes, o.PreparedAt)
 		next.reconcile(nil)
 		a.positions = append(a.positions, next)
 	}
@@ -129,11 +129,7 @@ func (a *account) restoreGroup(n uint64, r txmanager.Record) error {
 // Shrink only an unsigned candidate. Preserve verified commitments and proofs.
 func shorterPublication(tx *types.Transaction, o *publicationObservation) (*types.Transaction, error) {
 	n := len(tx.BlobHashes()) - 1
-	m, err := da.DecodeManifest(tx.Data()[4 : 4+da.ManifestABIBytes])
-	if err != nil {
-		return nil, err
-	}
-	data, err := publicationData(m, o.BatchHashes, o.Index, n)
+	data, err := publicationData(o.Manifest, o.BatchHashes, o.Index, n, isCompact(tx))
 	if err != nil {
 		return nil, err
 	}

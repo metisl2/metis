@@ -185,8 +185,26 @@ impl BatchManifest {
         Ok(())
     }
 
+    pub fn metadata_commitment(&self) -> B256 {
+        let words = self.packed().abi_encode_params();
+        keccak256(
+            [
+                keccak256(b"METIS_BATCH_METADATA_V1").as_slice(),
+                &words[..224],
+            ]
+            .concat(),
+        )
+    }
+
     pub fn id(&self) -> B256 {
-        keccak256((keccak256(b"METIS_BATCH_V1"), self.packed()).abi_encode_params())
+        keccak256(
+            (
+                keccak256(b"METIS_BATCH_V2"),
+                self.metadata_commitment(),
+                self.blob_hashes_root,
+            )
+                .abi_encode_params(),
+        )
     }
 
     /// Expected public output of the DA relation. The Guest must also

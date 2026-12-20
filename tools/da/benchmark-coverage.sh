@@ -19,13 +19,14 @@ import sys
 
 path = Path(sys.argv[1])
 text = path.read_text()
-range_check = '        authenticateBlobRange(manifest.blobHashesRoot, total, offset, count, rangeProof);'
+range_check = '        root = reconstructBlobRoot(total, offset, count, proof);'
 assert text.count(range_check) == 1
-path.write_text(text.replace(range_check, '''        if (rangeProof.length != total || keccak256(abi.encode(rangeProof)) != manifest.blobHashesRoot) {
+path.write_text(text.replace(range_check, '''        root = keccak256(abi.encode(proof));
+        if (proof.length != total) {
             revert InvalidPublication();
         }
         for (uint256 i; i < count; ++i) {
-            if (blobhash(i) != rangeProof[uint256(offset) + i]) revert InvalidPublication();
+            if (blobhash(i) != proof[uint256(offset) + i]) revert InvalidPublication();
         }'''))
 PY
 

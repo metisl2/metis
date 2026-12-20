@@ -65,10 +65,11 @@ func TestManifestABI(t *testing.T) {
 	}
 	v, err := jsonfile.Read[struct {
 		Cases []struct {
-			Name     string
-			Manifest BatchManifest
-			ABI      hexutil.Bytes
-			BatchID  common.Hash
+			Name               string
+			Manifest           BatchManifest
+			ABI                hexutil.Bytes
+			MetadataCommitment common.Hash
+			BatchID            common.Hash
 		}
 		Malformed, Reordered []changed
 	}]("../spec/testvectors/da/manifest-abi.json")
@@ -84,6 +85,9 @@ func TestManifestABI(t *testing.T) {
 		got, err := DecodeManifest(c.ABI)
 		if err != nil || got != c.Manifest {
 			t.Fatalf("%s: manifest mismatch %+v %v", c.Name, got, err)
+		}
+		if metadata, err := got.MetadataCommitment(); err != nil || metadata != c.MetadataCommitment {
+			t.Fatalf("%s: wrong metadata commitment %s %v", c.Name, metadata, err)
 		}
 		id, err := got.ID()
 		if err != nil || id != c.BatchID {
@@ -1152,6 +1156,24 @@ func TestCompetingAcceptedPrefixAndReorg(t *testing.T) {
 		cursor, err := a.CoveredHead(heads[parent], target, v1Schedule, local)
 		if err != nil || cursor != heads[3] {
 			t.Fatalf("parent %d: %+v %v", parent, cursor, err)
+		}
+	}
+	// A future append leaves the selection usable. If activation moves
+	// inside the Batch, restart from the accepted parent without deleting it.
+	for _, tc := range []struct {
+		activation uint64
+		want       protocol.Head
+	}{
+		{whole.Manifest.EndExecutionTime + 1, heads[3]},
+		{whole.Manifest.EndExecutionTime, heads[0]},
+	} {
+		plan, err := protocol.NewSchedule(1, 0, []protocol.ProtocolUpgrade{{Timestamp: tc.activation, Version: 2}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := a.CoveredHead(heads[0], target, plan, local)
+		if err != nil || got != tc.want {
+			t.Fatalf("after activation %d got H%d %v", tc.activation, got.H, err)
 		}
 	}
 	again, err := a.Blob(whole.ID, 0)

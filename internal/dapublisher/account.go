@@ -153,10 +153,14 @@ func (a *account) archiveAndResample(ctx context.Context, tx *types.Transaction)
 		return txmanager.View{}, errors.Join(txmanager.ErrArchive, err)
 	}
 
-	// The remaining observation work in this round still uses its original
-	// nonce and head. Authenticate a separate view for this send.
+	return a.publicationView(ctx)
+}
+
+// Keep the observation round pinned. In particular, the authenticated Gloas
+// execution head can differ from the signing RPC's latest block.
+func (a *account) publicationView(ctx context.Context) (txmanager.View, error) {
 	latest := *a
-	if err = latest.sample(ctx); err != nil {
+	if err := latest.sample(ctx); err != nil {
 		return txmanager.View{}, err
 	}
 	if latest.view.SettlementTarget != a.task.Target || latest.view.Network != a.task.Network {
@@ -215,17 +219,21 @@ func (a *account) authorize(ctx context.Context, v txmanager.View, i txmanager.I
 	if !a.manual && !a.action.Permitted(p.AllowRebroadcast, p.AllowAutoReplace) {
 		return nil, errors.New("publication recovery permission revoked")
 	}
-	if _, _, err = frozenPublication(tx, o.BatchID, o.Index, o.BatchHashes); err != nil {
+	if _, err = o.frozenPublication(tx); err != nil {
 		return nil, err
 	}
-	head, err := a.client.HeaderByNumber(ctx, v.Block.Number)
+	// TxManager repeats authorization after opening the signer. An ancestor
+	// can still be canonical after a revocation. Reconcile a new round if
+	// the authenticated view moved before committing this request.
+	current, err := a.publicationView(ctx)
 	if err != nil {
 		return nil, err
 	}
+	head := current.Block
 	if head.Hash() != v.Block.Hash() {
 		return nil, errViewChanged
 	}
-	if err := a.checkCoverage(ctx, head, p, tx.Nonce(), len(tx.BlobHashes())); err != nil {
+	if err := a.checkCoverage(ctx, head, p, tx.Nonce(), len(tx.BlobHashes()), isCompact(tx)); err != nil {
 		return nil, err
 	}
 	if !a.manual && head.Hash() != a.view.Head.Hash() {
@@ -257,6 +265,13 @@ func (a *account) authorize(ctx context.Context, v txmanager.View, i txmanager.I
 	}
 	return &txmanager.SpendingApproval{Expires: p.Expires, Balance: balance, MinimumBalance: a.MinBalanceWei, Daily: a.DailyBudgetWei, Cumulative: p.CumulativeBudgetWei}, nil
 }
+
+// Local full-call floors include the proxy, cold first write, registration
+// event and upgrade search. See the paired reorg receipts in M5.
+const (
+	osakaRegistrationGas     uint64 = 300_000
+	amsterdamRegistrationGas uint64 = 400_000
+)
 
 func (a *account) checkPublicationGas(ctx context.Context, head *types.Header, tx *types.Transaction) error {
 	// Estimation can clamp the gas allowance without rejecting the supplied
@@ -290,12 +305,28 @@ func (a *account) checkPublicationGas(ctx context.Context, head *types.Header, t
 	return nil
 }
 
-func (a *account) checkCoverage(ctx context.Context, head *types.Header, p Permission, nonce uint64, count int) error {
+func (a *account) checkCoverage(ctx context.Context, head *types.Header, p Permission, nonce uint64, count int, compact bool) error {
 	o := a.task
 	a.duplicates = nil
 	mask, err := a.bitmap(ctx, o, head)
 	if err != nil {
 		return err
+	}
+	if compact {
+		if mask.Sign() == 0 {
+			return errRegistrationMissing
+		}
+		if o.Nonce == nil || *o.Nonce != nonce {
+			// The manager calls the authorizer again after journaling, including
+			// after archive confirmation. Only an unfrozen candidate needs eligibility.
+			if _, err := a.manager.Record(nonce); errors.Is(err, pebble.ErrNotFound) {
+				if !a.compactEvidence(ctx, nonce, head, mask) {
+					return errViewChanged
+				}
+			} else if err != nil {
+				return err
+			}
+		}
 	}
 	for j := range count {
 		index := o.Index + uint32(j)
@@ -386,7 +417,7 @@ func (a *account) loadIndex(ctx context.Context, o *publicationObservation) erro
 		if err != nil {
 			return err
 		}
-		o.bindIndex(prepared.BlobVersionedHashes, prepared.PreparedAt)
+		o.bindIndex(prepared.Manifest, prepared.BlobVersionedHashes, prepared.PreparedAt)
 	}
 	return nil
 }
@@ -482,6 +513,12 @@ func (a *account) prepare(ctx context.Context, n uint64, p Permission, r txmanag
 		if a.Prepared == "" {
 			return nil, errors.New("new publication requires a Prepared URL")
 		}
+		mask, err := a.bitmap(ctx, o, a.view.Head)
+		if err != nil {
+			return nil, err
+		}
+		compact := mask.Sign() != 0 && a.compactEvidence(ctx, n, a.view.Head, mask)
+		// Optional historical reads must not consume the Prepared timeout.
 		ctx, cancel := context.WithTimeout(ctx, a.manager.Policy.RPCTimeout)
 		defer cancel()
 		base := strings.TrimRight(a.Prepared, "/") + "/batches/" + o.BatchID.Hex()
@@ -489,11 +526,11 @@ func (a *account) prepare(ctx context.Context, n uint64, p Permission, r txmanag
 		if err != nil {
 			return nil, err
 		}
-		if !slices.Equal(prepared.BlobVersionedHashes, o.BatchHashes) {
+		if prepared.Manifest != o.Manifest || !slices.Equal(prepared.BlobVersionedHashes, o.BatchHashes) {
 			return nil, errors.New("prepared blob list changed")
 		}
 		tx.BlobHashes = o.BatchHashes[o.Index : int(o.Index)+len(a.positions)]
-		tx.Sidecar, tx.Data, err = readPublication(ctx, base, prepared, o.Index, len(a.positions))
+		tx.Sidecar, tx.Data, err = readPublication(ctx, base, prepared, o.Index, len(a.positions), compact)
 		if err != nil {
 			return nil, err
 		}
@@ -502,6 +539,9 @@ func (a *account) prepare(ctx context.Context, n uint64, p Permission, r txmanag
 }
 
 func (o *publicationObservation) adopt(n uint64, r txmanager.Record) {
+	if r.Included != nil || o.Nonce == nil || *o.Nonce != n {
+		o.RegistrationMissingSince = time.Time{}
+	}
 	// The active nonce can move backwards during a reorg. Only a new
 	// journal round extends the renewal history.
 	if o.LatestNonce == nil {
@@ -575,7 +615,7 @@ func (a *account) process(ctx context.Context, t Task, next uint64, reconcileErr
 		return err
 	}
 	if o.Nonce != nil && r.Included == nil {
-		if wait, e := a.observePending(observe, r); wait || e != nil {
+		if wait, e := a.observePending(observe, next, r); wait || e != nil {
 			return e
 		}
 	}
@@ -595,7 +635,7 @@ func (a *account) process(ctx context.Context, t Task, next uint64, reconcileErr
 	return a.sendPosition(ctx, next, r, op)
 }
 
-func (a *account) observePending(ctx context.Context, r txmanager.Record) (bool, error) {
+func (a *account) observePending(ctx context.Context, next uint64, r txmanager.Record) (bool, error) {
 	o := a.task
 	if !a.rotating {
 		pub := r.Intent.Publication
@@ -614,24 +654,28 @@ func (a *account) observePending(ctx context.Context, r txmanager.Record) (bool,
 				return false, err
 			}
 		}
+		if err := a.checkRegistration(ctx, next, r); err != nil {
+			return true, err
+		}
 	}
-	if !a.manual {
-		last := r.Versions[len(r.Versions)-1]
-		manualRecovery := r.ManualRecoveryRequired(time.Now(), a.manager.Policy)
-		covered := 0
-		for _, member := range a.positions {
-			if member.Included != nil {
-				covered++
-			}
+	if a.manual {
+		return false, nil
+	}
+	last := r.Versions[len(r.Versions)-1]
+	manualRecovery := r.ManualRecoveryRequired(time.Now(), a.manager.Policy)
+	covered := 0
+	for _, member := range a.positions {
+		if member.Included != nil {
+			covered++
 		}
-		if covered > 0 && covered < len(a.positions) {
-			o.operatorRecoveryRequired = true
-			return true, nil
-		}
-		if manualRecovery || o.Included != nil {
-			o.operatorRecoveryRequired = (manualRecovery || !r.HasBroadcastAttempt()) && last.CheckSignLimit(a.manager.Policy) == nil
-			return true, nil
-		}
+	}
+	if covered > 0 && covered < len(a.positions) {
+		o.operatorRecoveryRequired = true
+		return true, nil
+	}
+	if manualRecovery || o.Included != nil {
+		o.operatorRecoveryRequired = (manualRecovery || !r.HasBroadcastAttempt()) && last.CheckSignLimit(a.manager.Policy) == nil
+		return true, nil
 	}
 	return false, nil
 }
@@ -856,6 +900,18 @@ func (a *account) approvedPrefix(ctx context.Context, v txmanager.View, p Permis
 		tx, err = shorterPublication(tx, o)
 		if err != nil {
 			return nil, intent, err
+		}
+	}
+	// A full continuation can become a registration after a reorg.
+	// Reserve for scheduled forks only before freezing. Every send still
+	// requires successful simulation at the original gas limit.
+	if fresh && !isCompact(tx) {
+		floor := osakaRegistrationGas
+		if a.view.Chain.AmsterdamTime != nil {
+			floor = amsterdamRegistrationGas
+		}
+		if tx.Gas() < floor {
+			return nil, intent, fmt.Errorf("publication gas limit %d below registration reserve %d", tx.Gas(), floor)
 		}
 	}
 	return tx, intent, nil

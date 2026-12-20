@@ -14,7 +14,8 @@ import {
 const tuple = parseAbiParameters(
   "(bytes32 networkInstanceId, uint96 codecAndLength, bytes32 authListCommitment, bytes32 range, bytes32 parentBlockId, bytes32 lastBlockId, bytes32 replayCommitment, bytes32 blobHashesRoot)",
 );
-const domain = keccak256(stringToHex("METIS_BATCH_V1"));
+const metadataDomain = keccak256(stringToHex("METIS_BATCH_METADATA_V1"));
+const domain = keccak256(stringToHex("METIS_BATCH_V2"));
 
 // Eight inline ABI words. Word 1 is uint96 with zeroes in [0,20),
 // BE32(codec) in [20,24) and BE64(length) in [24,32). Word 3 is bytes32,
@@ -58,6 +59,11 @@ export function decodeManifest(raw) {
   };
 }
 
+export function metadataCommitment(raw) {
+  decodeManifest(raw);
+  return keccak256(concatHex([metadataDomain, sliceHex(raw, 0, 224)]));
+}
+
 export function batchID(raw) {
-  return keccak256(concatHex([domain, raw]));
+  return keccak256(concatHex([domain, metadataCommitment(raw), sliceHex(raw, 224)]));
 }

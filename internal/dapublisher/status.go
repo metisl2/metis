@@ -49,34 +49,37 @@ type carrierSearch struct {
 }
 
 type publicationObservation struct {
-	Search                 *carrierSearch `json:",omitempty"`
-	ProvisionalNonce       *uint64        `json:",omitempty"`
-	LatestNonce            *uint64        `json:",omitempty"`
-	PreviousNonces         []uint64       `json:",omitempty"`
-	Nonce                  *uint64
-	Authorization          common.Hash
-	Target                 da.SettlementTarget
-	Network                common.Hash
-	BatchHashes            []common.Hash             `json:"-"`
-	VersionedHash          common.Hash               `json:",omitzero"`
-	SignedRanges           map[common.Hash]blobRange `json:",omitempty"`
-	SignedVersions         []common.Hash             `json:",omitempty"`
-	BatchID                common.Hash
-	Index                  uint32
-	BatchBlobCount         int
-	Publisher              common.Address
-	PreparedAt             time.Time
-	FirstBroadcastAttempt  *broadcastObservation
-	FirstBroadcastObserved *broadcastObservation
-	Included               *inclusionObservation
-	PastInclusions         []inclusionObservation
-	LastCheckedAt          time.Time
+	Search                   *carrierSearch `json:",omitempty"`
+	ProvisionalNonce         *uint64        `json:",omitempty"`
+	LatestNonce              *uint64        `json:",omitempty"`
+	PreviousNonces           []uint64       `json:",omitempty"`
+	Nonce                    *uint64
+	Authorization            common.Hash
+	Target                   da.SettlementTarget
+	Network                  common.Hash
+	Manifest                 da.BatchManifest          `json:"-"`
+	BatchHashes              []common.Hash             `json:"-"`
+	VersionedHash            common.Hash               `json:",omitzero"`
+	SignedRanges             map[common.Hash]blobRange `json:",omitempty"`
+	SignedVersions           []common.Hash             `json:",omitempty"`
+	BatchID                  common.Hash
+	Index                    uint32
+	BatchBlobCount           int
+	Publisher                common.Address
+	PreparedAt               time.Time
+	FirstBroadcastAttempt    *broadcastObservation
+	FirstBroadcastObserved   *broadcastObservation
+	Included                 *inclusionObservation
+	PastInclusions           []inclusionObservation
+	LastCheckedAt            time.Time
+	RegistrationMissingSince time.Time `json:",omitzero"`
 
 	// Derived from this round's coverage and local nonce, never journaled.
 	operatorRecoveryRequired bool
 }
 
-func (o *publicationObservation) bindIndex(hashes []common.Hash, preparedAt time.Time) {
+func (o *publicationObservation) bindIndex(manifest da.BatchManifest, hashes []common.Hash, preparedAt time.Time) {
+	o.Manifest = manifest
 	o.BatchHashes = hashes
 	o.BatchBlobCount = len(hashes)
 	o.VersionedHash = hashes[o.Index]
@@ -104,13 +107,19 @@ func (o *publicationObservation) load(m *txmanager.Manager) error {
 	}
 	*o = stored
 	if o.VersionedHash != (common.Hash{}) {
-		data, e := m.Task(o.hashKey())
+		data, e := m.Task(o.indexKey())
 		if e != nil {
 			return e
 		}
-		if e = json.Unmarshal(data, &o.BatchHashes); e != nil {
+		var index batchIndex
+		if e = json.Unmarshal(data, &index); e != nil {
 			return e
 		}
+		id, e := index.Manifest.ID()
+		if e != nil || id != o.BatchID || index.Manifest.NetworkInstanceID != o.Network || index.Manifest.VerifyBlobHashes(index.Hashes) != nil || len(index.Hashes) != o.BatchBlobCount || int(o.Index) >= len(index.Hashes) || index.Hashes[o.Index] != o.VersionedHash {
+			return errors.New("invalid frozen publication index")
+		}
+		o.Manifest, o.BatchHashes = index.Manifest, index.Hashes
 	}
 	// A crash can leave a proposed nonce without a signing request. Keep
 	// the consumed round until the journal confirms this task owns the new one.
@@ -139,25 +148,30 @@ func (o *publicationObservation) signedRange(hash common.Hash) blobRange {
 	return blobRange{o.Index, 1}
 }
 
-func (o *publicationObservation) hashKey() string { return "batch-hashes/" + o.BatchID.Hex() }
+type batchIndex struct {
+	Manifest da.BatchManifest
+	Hashes   []common.Hash
+}
+
+func (o *publicationObservation) indexKey() string { return "batch-index/" + o.BatchID.Hex() }
 
 // Persist the immutable index once per Batch, before any position can reference it.
-func (o *publicationObservation) saveHashes(m *txmanager.Manager) error {
+func (o *publicationObservation) saveIndex(m *txmanager.Manager) error {
 	if len(o.BatchHashes) == 0 {
 		return nil
 	}
-	if _, err := m.Task(o.hashKey()); !errors.Is(err, pebble.ErrNotFound) {
+	if _, err := m.Task(o.indexKey()); !errors.Is(err, pebble.ErrNotFound) {
 		return err
 	}
-	b, err := json.Marshal(o.BatchHashes)
+	b, err := json.Marshal(batchIndex{o.Manifest, o.BatchHashes})
 	if err != nil {
 		return err
 	}
-	return m.SaveTask(o.hashKey(), b)
+	return m.SaveTask(o.indexKey(), b)
 }
 
 func (o *publicationObservation) save(m *txmanager.Manager) error {
-	if err := o.saveHashes(m); err != nil {
+	if err := o.saveIndex(m); err != nil {
 		return err
 	}
 	b, err := json.Marshal(o)
@@ -180,7 +194,7 @@ func trackedPositions(positions []*publicationObservation, active bool) ([]txman
 }
 
 func savePositions(m *txmanager.Manager, positions []*publicationObservation, active bool) error {
-	if err := positions[0].saveHashes(m); err != nil {
+	if err := positions[0].saveIndex(m); err != nil {
 		return err
 	}
 	updates, err := trackedPositions(positions, active)
