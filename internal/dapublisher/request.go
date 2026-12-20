@@ -10,6 +10,7 @@ import (
 	"github.com/cockroachdb/pebble/v2"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
+	"golang.org/x/sync/errgroup"
 
 	"github.com/metisl2/metis/txmanager"
 )
@@ -169,7 +170,25 @@ func (a *account) resumeConfirmation(ctx context.Context) ([]*publicationObserva
 	if first.Target != a.view.SettlementTarget || first.Network != a.view.Network || saved.head.Number.Cmp(a.view.Head.Number) > 0 {
 		return nil, nil
 	}
-	err := a.checkCanonical(ctx, saved.head.Number.Uint64(), saved.head.Hash())
+	// Receipt lookups can briefly observe another branch even when the
+	// sampled head is canonical again. A height can have only one hash.
+	blocks := map[uint64]common.Hash{saved.head.Number.Uint64(): saved.head.Hash()}
+	for _, o := range saved.positions {
+		height, hash := o.Included.BlockNumber, o.Included.BlockHash
+		if previous, ok := blocks[height]; ok && previous != hash {
+			return nil, nil
+		}
+		blocks[height] = hash
+	}
+
+	// Bound parallel reads so a long prefix need not spend a full
+	// observation window on sequential RPCs or require JSON-RPC batching.
+	checks, checkCtx := errgroup.WithContext(ctx)
+	checks.SetLimit(8)
+	for height, hash := range blocks {
+		checks.Go(func() error { return a.checkCanonical(checkCtx, height, hash) })
+	}
+	err := checks.Wait()
 	if errors.Is(err, errViewChanged) {
 		return nil, nil
 	}
@@ -181,6 +200,22 @@ func (a *account) confirmRequest(ctx context.Context, t Task) error {
 	positions, err := a.resumeConfirmation(ctx)
 	if err != nil {
 		return err
+	}
+	if saved := a.confirmation; saved != nil && len(positions) == 0 {
+		// The interrupted search may have advanced past a log on the
+		// temporary branch under the same anchor. Restart that page too.
+		if next := t.Index + uint32(len(saved.positions)); next < t.span().end() {
+			o := a.position(t.BatchID, next)
+			if err := o.load(a.manager); err != nil {
+				return err
+			}
+			if o.Search != nil {
+				o.Search = nil
+				if err := o.save(a.manager); err != nil {
+					return err
+				}
+			}
+		}
 	}
 	a.confirmation = nil
 	for _, o := range positions {

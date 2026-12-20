@@ -243,8 +243,8 @@ func TestPublisherRanges(t *testing.T) {
 		t.Cleanup(func() { monitor.Close() })
 		return monitor
 	}
-	for _, reorg := range []bool{false, true} {
-		t.Run(fmt.Sprintf("all peer publications reorg=%t", reorg), func(t *testing.T) {
+	for _, branch := range []string{"stable", "replacement", "fork until timeout", "fork until retry"} {
+		t.Run("all peer publications "+branch, func(t *testing.T) {
 			f := setup(t)
 			a, b := f.a, f.backend
 			b.unfinalized = true
@@ -294,6 +294,16 @@ func TestPublisherRanges(t *testing.T) {
 				}
 			}
 			populate(a.view.Head, 0)
+			originalLogs, originalCarriers := b.logs, want
+			temporary := branch == "fork until timeout" || branch == "fork until retry"
+			originalBlock := a.view.Head
+			if temporary {
+				b.priorHead = originalBlock
+				b.head = types.CopyHeader(originalBlock)
+				b.head.Number = big.NewInt(11)
+				b.head.ParentHash = originalBlock.Hash()
+				a.view.Head = b.head
+			}
 			b.mask.SetBytes(bytes.Repeat([]byte{255}, 32))
 			// Stall the RPC at a deterministic point instead of waiting for
 			// a wall-clock two-minute observation window in every test.
@@ -302,6 +312,18 @@ func TestPublisherRanges(t *testing.T) {
 				body, e := io.ReadAll(req.Body)
 				if e != nil {
 					return nil, e
+				}
+				// Switch after sampling A and its bitmap, before the first receipt.
+				if temporary && rounds == 1 && bytes.Contains(body, []byte("eth_getLogs")) {
+					if reads == 0 {
+						b.priorHead = types.CopyHeader(originalBlock)
+						b.priorHead.Extra = []byte{1}
+						b.head = types.CopyHeader(a.view.Head)
+						b.head.ParentHash = b.priorHead.Hash()
+						populate(b.priorHead, 500)
+					} else if reads == 19 && branch == "fork until timeout" {
+						b.head, b.priorHead, b.logs = a.view.Head, originalBlock, originalLogs
+					}
 				}
 				if bytes.Contains(body, []byte("eth_getTransactionByHash")) {
 					reads++
@@ -326,7 +348,11 @@ func TestPublisherRanges(t *testing.T) {
 					if saved.Included == nil || saved.Included.TxHash != want[18].TxHash {
 						t.Fatal("lost confirmed prefix")
 					}
-					if reorg {
+					switch branch {
+					case "fork until timeout", "fork until retry":
+						b.priorHead = originalBlock
+						b.head, b.logs, want = a.view.Head, originalLogs, originalCarriers
+					case "replacement":
 						b.head = types.CopyHeader(a.view.Head)
 						b.head.Extra = []byte{1}
 						a.view.Head = b.head
@@ -342,10 +368,13 @@ func TestPublisherRanges(t *testing.T) {
 			var got publicationResult
 			f.check(json.Unmarshal(out.Bytes(), &got))
 			expectedReads := len(want) + 1
-			if reorg {
+			if branch != "stable" {
 				expectedReads += 19
 			}
-			if got.State != "included" || got.Covered != 256 || !slices.Equal(got.Carriers, want) || reads != expectedReads || rounds != 2 || b.broadcasts != 0 {
+			if !slices.Equal(got.Carriers, want) {
+				t.Errorf("carrier report differs from canonical publications on %s", branch)
+			}
+			if got.State != "included" || got.Covered != 256 || reads != expectedReads || rounds != 2 || b.broadcasts != 0 {
 				t.Fatalf("covered=%d carriers=%d reads=%d want=%d rounds=%d sends=%d", got.Covered, len(got.Carriers), reads, expectedReads, rounds, b.broadcasts)
 			}
 			if _, err := a.manager.Record(0); !errors.Is(err, pebble.ErrNotFound) {
