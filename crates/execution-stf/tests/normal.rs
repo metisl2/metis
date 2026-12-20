@@ -1614,8 +1614,7 @@ struct PublishedRange {
     hashes: Vec<Vec<B256>>,
 }
 
-// The proof is the ordered cover of the two omitted real intervals. Split
-// each into maximal aligned subtrees, never folding padding into a sibling.
+// Rebuild every sibling from archived global positions, independently of calldata.
 fn check_publication_proof(
     hashes: &[B256],
     start: usize,
@@ -1631,50 +1630,66 @@ fn check_publication_proof(
     );
     let leaf = keccak256(b"METIS_BLOB_LEAF_V1");
     let node = keccak256(b"METIS_BLOB_NODE_V1");
-    let mut supplied = proof.iter();
-    for interval in [0..start, start + count..hashes.len()] {
-        let mut left = interval.start;
-        while left < interval.end {
-            let width = 1usize << left.trailing_zeros().min((interval.end - left).ilog2());
-            let mut level: Vec<_> = (left..left + width)
-                .map(|i| keccak256((leaf, i as u32, hashes[i]).abi_encode_params()))
-                .collect();
-            while level.len() > 1 {
-                level = level
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .map(|pair| keccak256((node, pair[0], pair[1]).abi_encode_params()))
-                    .collect();
-            }
-            ensure!(
-                supplied.next() == Some(&level[0]),
-                "incorrect publication sibling at {left}"
-            );
-            left += width;
+    let mut level: Vec<_> = hashes
+        .iter()
+        .enumerate()
+        .map(|(i, h)| keccak256((leaf, i as u32, *h).abi_encode_params()))
+        .collect();
+    let (mut a, mut b) = (start, start + count);
+    // Left siblings appear outermost first. Right siblings appear innermost first.
+    let mut lower = Vec::new();
+    let mut upper = Vec::new();
+    while level.len() > 1 {
+        if a % 2 == 1 {
+            lower.push(level[a - 1]);
         }
+        if b % 2 == 1 && b < level.len() {
+            upper.push(level[b]);
+        }
+        a /= 2;
+        b = b.div_ceil(2);
+        level = level
+            .chunks(2)
+            .map(|pair| match pair {
+                [l, r] => keccak256((node, *l, *r).abi_encode_params()),
+                _ => pair[0],
+            })
+            .collect();
     }
-    ensure!(supplied.next().is_none(), "extra publication sibling");
+    ensure!(
+        lower.iter().rev().chain(&upper).eq(proof),
+        "incorrect publication proof"
+    );
     Ok(())
 }
 
 #[test]
 fn archived_publication_proof() -> Result<()> {
-    let case: serde_json::Value = serde_json::from_str(include_str!(
+    let vector: serde_json::Value = serde_json::from_str(include_str!(
         "../../../spec/testvectors/da/merkle-range.json"
     ))?;
-    let hashes: Vec<B256> = serde_json::from_value(case["hashes"].clone())?;
-    let mut proof: Vec<B256> = serde_json::from_value(case["proof"].clone())?;
-    let offset = serde_json::from_value(case["offset"].clone())?;
-    let count = serde_json::from_value(case["count"].clone())?;
-    let check = |nodes: &[B256]| check_publication_proof(&hashes, offset, count, nodes);
-    check(&proof)?;
-    assert!(check(&proof[1..]).is_err());
-    proof.push(B256::ZERO);
-    assert!(check(&proof).is_err());
-    proof.pop();
-    proof.last_mut().unwrap()[31] ^= 1;
-    assert!(check(&proof).is_err());
+    let samples: Vec<B256> = serde_json::from_value(vector["hashes"].clone())?;
+    for case in std::iter::once(&vector).chain(vector["boundaries"].as_array().unwrap()) {
+        let hashes = match case.get("total") {
+            None => samples.clone(),
+            Some(n) => (0..serde_json::from_value::<usize>(n.clone())?)
+                .map(|i| samples[i % 63])
+                .collect(),
+        };
+        let mut proof: Vec<B256> = serde_json::from_value(case["proof"].clone())?;
+        let offset = serde_json::from_value(case["offset"].clone())?;
+        let count = serde_json::from_value(case["count"].clone())?;
+        let check = |nodes: &[B256]| check_publication_proof(&hashes, offset, count, nodes);
+        check(&proof)?;
+        proof.push(B256::ZERO);
+        assert!(check(&proof).is_err());
+        proof.pop();
+        if !proof.is_empty() {
+            assert!(check(&proof[1..]).is_err());
+            proof.last_mut().unwrap()[31] ^= 1;
+            assert!(check(&proof).is_err());
+        }
+    }
     Ok(())
 }
 

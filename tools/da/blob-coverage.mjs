@@ -2,52 +2,53 @@ import { encodeAbiParameters, keccak256, parseAbiParameters, stringToHex } from 
 
 const domain = (label) => keccak256(stringToHex(label));
 const leaf = domain("METIS_BLOB_LEAF_V1");
-const pad = domain("METIS_BLOB_PAD_V1");
 const node = domain("METIS_BLOB_NODE_V1");
 export const blobRootDomain = domain("METIS_BLOB_ROOT_V1");
-const index = parseAbiParameters("bytes32,uint32");
 const leafABI = parseAbiParameters("bytes32,uint32,bytes32");
 const nodeABI = parseAbiParameters("bytes32,bytes32,bytes32");
 const hash = (types, values) => keccak256(encodeAbiParameters(types, values));
 
-function blobTree(hashes) {
-  let width = 1;
-  while (width < hashes.length) width *= 2;
-  const tree = Array.from({ length: width * 2 });
-  for (let i = 0; i < width; i++) {
-    tree[width + i] =
-      i < hashes.length ? hash(leafABI, [leaf, i, hashes[i]]) : hash(index, [pad, i]);
-  }
-  for (let i = width - 1; i > 0; i--) tree[i] = hash(nodeABI, [node, tree[i * 2], tree[i * 2 + 1]]);
-  return tree;
+function checkTotal(total) {
+  if (!Number.isInteger(total) || total < 1 || total > 256) throw Error("invalid Blob count");
 }
 
-export const blobHashRoot = (hashes) =>
-  hash(leafABI, [blobRootDomain, hashes.length, blobTree(hashes)[1]]);
+const split = (n) => 1 << (31 - Math.clz32(n - 1));
+
+function subtree(hashes, left, right) {
+  if (right - left === 1) return hash(leafABI, [leaf, left, hashes[left]]);
+  const mid = left + split(right - left);
+  return hash(nodeABI, [node, subtree(hashes, left, mid), subtree(hashes, mid, right)]);
+}
+
+export function blobHashRoot(hashes) {
+  checkTotal(hashes.length);
+  return hash(leafABI, [blobRootDomain, hashes.length, subtree(hashes, 0, hashes.length)]);
+}
 
 export function blobRangeProof(hashes, offset, count) {
+  checkTotal(hashes.length);
   if (
     !Number.isInteger(offset) ||
     !Number.isInteger(count) ||
     offset < 0 ||
+    offset >= hashes.length ||
     count < 1 ||
-    offset + count > hashes.length
+    count > hashes.length - offset
   )
     throw Error("invalid Blob proof range");
-  const tree = blobTree(hashes);
   const end = offset + count;
   const proof = [];
-  function walk(i, left, right) {
-    if (left >= hashes.length || (offset <= left && right <= end)) return;
-    if (right <= hashes.length && (right <= offset || left >= end)) {
-      proof.push(tree[i]);
+  function walk(left, right) {
+    if (offset <= left && right <= end) return;
+    if (right <= offset || left >= end) {
+      proof.push(subtree(hashes, left, right));
       return;
     }
-    const mid = (left + right) / 2;
-    walk(i * 2, left, mid);
-    walk(i * 2 + 1, mid, right);
+    const mid = left + split(right - left);
+    walk(left, mid);
+    walk(mid, right);
   }
-  walk(1, 0, tree.length / 2);
+  walk(0, hashes.length);
   return proof;
 }
 

@@ -6,18 +6,31 @@ script="$PWD/tools/da/benchcoverage/publication"
 mkdir -p build
 work=${1:-$(mktemp -d "$PWD/build/publication.XXXXXX")}
 echo "Publication evidence in $work"
-mkdir -p "$work"/{A,C,receipts,batches}
+mkdir -p "$work/batches"
 work=$(cd "$work" && pwd)
-if [[ ! -f "$work/batches/256.json" ]]; then
+if [[ -z $(ls -A "$work/batches") ]]; then
   METIS_PUBLICATION_INPUTS="$work/batches" go test -count=1 -timeout 45m -run '^TestPublicationGasInputs$' ./node
 fi
-git archive b46aa673038bb7e3e031845d9f598170b6c24a23 contracts/contracts contracts/foundry.toml | tar xf - -C "$work/A"
-mkdir -p "$work/C/contracts"
-cp -R contracts/contracts contracts/foundry.toml "$work/C/contracts/"
-go build -o "$work/compare" ./tools/da/benchcoverage/publication
+(cd "$work" && python3 "$script/summarize.py" --inputs)
+mkdir "$work"/{A,C,receipts}
+base=af0510bdbc69915e1784c48acaeea52f54f410be
+sources=(go.mod go.sum da protocol contracts/contracts contracts/foundry.toml)
+git archive "$base" "${sources[@]}" | tar xf - -C "$work/A"
+tar cf - "${sources[@]}" | tar xf - -C "$work/C"
+cp da/compact.go "$work/A/da/"
+{
+  echo "A $base"
+  echo "C $(git rev-parse HEAD)"
+  git status --short -- "${sources[@]}" tools/da/benchcoverage/publication
+  shasum -a 256 da/compact.go da/blob_tree.go contracts/contracts/l1/{BlobCoverage,L1Settlement}.sol "$script/main.go"
+  forge --version
+  go version
+} | tee "$work/build.txt"
 for scheme in A C; do
+  cp "$script/main.go" "$work/$scheme/"
+  (cd "$work/$scheme" && go build -o compare main.go)
   root="$work/$scheme/contracts"
-  [[ -L "$root/dependencies" ]] || ln -s "$PWD/contracts/dependencies" "$root/dependencies"
+  ln -s "$PWD/contracts/dependencies" "$root/dependencies"
   cat > "$root/contracts/PublicationFixture.sol" <<'SOL'
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.39;
@@ -42,5 +55,10 @@ for fork in osaka amsterdam; do
   done
   urls+=("http://$listen")
 done
-./compare "${urls[@]}" | tee publication.txt
+BENCH_PUBLISHER=$(openssl rand -hex 32)
+BENCH_OTHER=$(openssl rand -hex 32)
+export BENCH_PUBLISHER BENCH_OTHER
+for scheme in C A; do
+  "$scheme/compare" "$scheme" "${urls[@]}" | tee "$scheme/publication.txt"
+done
 python3 "$script/summarize.py"

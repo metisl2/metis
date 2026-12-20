@@ -68,7 +68,7 @@ func TestPublicationCalldata(t *testing.T) {
 			t.Fatal(err)
 		}
 		id, err := m.ID()
-		if err != nil || id != c.BatchID || uint64(c.Total)<<32|uint64(c.Offset) != c.BlobRange {
+		if err != nil || id != c.BatchID || da.PackTotalAndOffset(uint32(c.Total), c.Offset) != c.BlobRange {
 			t.Fatal("publication identity", err)
 		}
 		hashes := make([]common.Hash, c.Total)

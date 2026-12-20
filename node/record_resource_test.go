@@ -663,11 +663,24 @@ func TestSettlementBlobCapacity(t *testing.T) {
 // TestPublicationGasInputs uses the same signed NORMAL workload as the live
 // capacity test. Retain complete recovered inputs for replay on both forks.
 func TestPublicationGasInputs(t *testing.T) {
+	sizes := []int{1, 2, 5, 6, 7, 8, 11, 12, 13, 18, 19, 24, 25, 65, 78, 79, 128, 129, 133, 193, 248, 249, 255, 256}
+	// A repeated size would overwrite the same JSON and Blob files.
+	seen := make(map[int]bool, len(sizes))
+	for _, n := range sizes {
+		if seen[n] {
+			t.Fatalf("duplicate publication size %d", n)
+		}
+		seen[n] = true
+	}
+	if len(sizes) != 24 {
+		t.Fatalf("expected 24 publication sizes, got %d", len(sizes))
+	}
+
 	dir := os.Getenv("METIS_PUBLICATION_INPUTS")
 	if dir == "" {
 		t.Skip("requires a benchmark destination")
 	}
-	for _, n := range []int{1, 2, 5, 6, 7, 8, 11, 12, 13, 18, 19, 24, 25, 78, 79, 133, 193, 248, 249, 255, 256} {
+	for _, n := range sizes {
 		t.Run(strconv.Itoa(n), func(t *testing.T) { buildCapacityHistory(t, dir, n) })
 	}
 }

@@ -6,7 +6,7 @@ import {ProxyAdmin} from "@openzeppelin/contracts/proxy/transparent/ProxyAdmin.s
 import {ERC1967Utils} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Utils.sol";
 import {BatchManifest, batchId, unpackCodecAndLength, unpackRange} from "./BatchManifest.sol";
 
-import {reconstructBlobRoot, InvalidBlobRangeProof} from "./BlobCoverage.sol";
+import {MAX_BATCH_BLOBS, unpackTotalAndOffset, reconstructBlobRoot, InvalidBlobRangeProof} from "./BlobCoverage.sol";
 import {HistoryRegistry} from "./HistoryRegistry.sol";
 import {IProofVerifier, ISettlementVerifier, verifyProof} from "./IProofVerifier.sol";
 import {productionProofConfigHash, settlementInstanceID} from "./SettlementConfig.sol";
@@ -23,7 +23,6 @@ import {
 /// @notice Official publication and settlement registry with version-specific proof configurations.
 contract L1Settlement is Ownable2StepUpgradeable {
     uint256 internal constant BLOB_CAPACITY = 4096 / 4 * 127;
-    uint256 internal constant MAX_BATCH_BLOBS = 256;
     uint256 internal constant MAX_BATCH_BYTES = MAX_BATCH_BLOBS * BLOB_CAPACITY;
     uint32 internal constant CODEC_VERSION = 1;
     /// @notice Maximum number of BatchIDs in a single proof and receipt.
@@ -308,15 +307,14 @@ contract L1Settlement is Ownable2StepUpgradeable {
         recordPublication(id, old, offset, count);
     }
 
-    /// @notice Continue a registered Batch. The high and low halves encode total and offset.
-    function publishDACompact(bytes32 metadataCommitment, uint64 blobRange, bytes32[] calldata rangeProof)
+    /// @notice Continue a registered Batch. Set totalAndOffset to (uint64(total) << 32) | uint64(offset).
+    function publishDACompact(bytes32 metadataCommitment, uint64 totalAndOffset, bytes32[] calldata rangeProof)
         external
         returns (bytes32 id)
     {
         if (!authorizedDAPublishers[msg.sender]) revert Unauthorized();
-        // forge-lint: disable-next-line(unsafe-typecast)
-        uint32 offset = uint32(blobRange);
-        (bytes32 root, uint32 count) = publication(blobRange >> 32, offset, rangeProof);
+        (uint32 total, uint32 offset) = unpackTotalAndOffset(totalAndOffset);
+        (bytes32 root, uint32 count) = publication(total, offset, rangeProof);
         id = batchId(metadataCommitment, root);
         uint256 old = publishedBitmap[id];
         if (old == 0) revert InvalidPublication();

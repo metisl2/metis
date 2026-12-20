@@ -29,3 +29,19 @@ test("overlapping publishers provide independent downloads by position", () => {
     /conflicting/,
   );
 });
+
+test("reject invalid Blob counts and intervals before traversal", () => {
+  for (const n of [0, 257]) {
+    assert.throws(() => blobHashRoot(Array(n)), /count/);
+    assert.throws(() => blobRangeProof(Array(n), 0, 1), /count/);
+  }
+  for (const [offset, count] of [
+    [-1, 1],
+    [0.5, 1],
+    [0, 1.5],
+    [2, 1],
+    [0, 0],
+    [1, 2],
+  ])
+    assert.throws(() => blobRangeProof(Array(2), offset, count), /range/);
+});

@@ -447,38 +447,52 @@ fn ordered_blob_merkle_root() -> anyhow::Result<()> {
     let v: Vector = serde_json::from_str(include_str!(
         "../../../spec/testvectors/da/merkle-range.json"
     ))?;
-    let leaf = keccak256(b"METIS_BLOB_LEAF_V1");
-    let node = keccak256(b"METIS_BLOB_NODE_V1");
-    for range in std::iter::once(v.range).chain(v.boundaries) {
-        let total = if range.total == 0 {
-            v.hashes.len()
+    fn collect(
+        hashes: &[B256],
+        left: usize,
+        target: &std::ops::Range<usize>,
+        proof: &mut Vec<B256>,
+    ) -> B256 {
+        let disjoint = left + hashes.len() <= target.start || left >= target.end;
+        let before = proof.len();
+        let root = if hashes.len() == 1 {
+            keccak256(
+                (keccak256(b"METIS_BLOB_LEAF_V1"), left as u32, hashes[0]).abi_encode_params(),
+            )
         } else {
-            range.total
+            let k = 1 << (hashes.len() - 1).ilog2();
+            let a = collect(&hashes[..k], left, target, proof);
+            let b = collect(&hashes[k..], left + k, target, proof);
+            keccak256((keccak256(b"METIS_BLOB_NODE_V1"), a, b).abi_encode_params())
         };
-        let hashes: Vec<_> = (0..total).map(|i| v.hashes[i % 63]).collect();
-        assert_eq!(blob_hash_root(&hashes), range.root);
-
-        // Decompose the two disjoint real intervals into maximal aligned
-        // subtrees, independent of the depth-first verifier traversal.
-        let mut proof = Vec::new();
-        for (mut start, end) in [(0, range.offset), (range.offset + range.count, total)] {
-            while start < end {
-                let size = 1 << (end - start).ilog2().min(start.trailing_zeros());
-                let mut roots: Vec<_> = (start..start + size)
-                    .map(|i| keccak256((leaf, i as u32, hashes[i]).abi_encode_params()))
-                    .collect();
-                while roots.len() > 1 {
-                    roots = roots
-                        .as_chunks::<2>()
-                        .0
-                        .iter()
-                        .map(|pair| keccak256((node, pair[0], pair[1]).abi_encode_params()))
-                        .collect();
-                }
-                proof.push(roots[0]);
-                start += size;
-            }
+        if disjoint {
+            proof.truncate(before);
+            proof.push(root);
         }
+        root
+    }
+    assert_eq!(blob_hash_root(&[]), B256::ZERO);
+    assert_eq!(blob_hash_root(&[B256::ZERO; 257]), B256::ZERO);
+    for range in std::iter::once(v.range).chain(v.boundaries) {
+        let hashes = if range.total == 0 {
+            v.hashes.clone()
+        } else {
+            (0..range.total).map(|i| v.hashes[i % 63]).collect()
+        };
+        assert_eq!(blob_hash_root(&hashes), range.root);
+        let mut proof = Vec::new();
+        let inner = collect(
+            &hashes,
+            0,
+            &(range.offset..range.offset + range.count),
+            &mut proof,
+        );
+        assert_eq!(
+            keccak256(
+                (keccak256(b"METIS_BLOB_ROOT_V1"), hashes.len() as u32, inner).abi_encode_params()
+            ),
+            range.root
+        );
         assert_eq!(proof, range.proof);
     }
     Ok(())

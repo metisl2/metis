@@ -90,7 +90,8 @@ func publicationData(m da.BatchManifest, hashes []common.Hash, offset uint32, co
 		if err != nil {
 			return nil, err
 		}
-		return contract.Pack(compactMethod, metadata, uint64(len(hashes))<<32|uint64(offset), proof)
+		total := uint32(len(hashes)) // #nosec G115 -- BlobRangeProof bounds the Batch size.
+		return contract.Pack(compactMethod, metadata, da.PackTotalAndOffset(total, offset), proof)
 	}
 	return contract.Pack(publishDAMethod, m.Packed(), offset, proof)
 }

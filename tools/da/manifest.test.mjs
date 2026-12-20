@@ -1,10 +1,19 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { decodeFunctionData, encodeFunctionData } from "viem";
 import { blobRangeProof } from "./blob-coverage.mjs";
 import { batchID, metadataCommitment, decodeManifest, encodeManifest } from "./manifest.mjs";
 import { parseProtocolJSON } from "./protocol-json.mjs";
+
+for (const name of ["merkle-range", "manifest-abi"]) {
+  test(`generator reproduces ${name}.json byte for byte`, () => {
+    const cwd = new URL("../../spec/testvectors/", import.meta.url);
+    const generated = execFileSync(process.execPath, [`scripts/${name}.mjs`], { cwd });
+    assert.deepEqual(generated, readFileSync(new URL(`da/${name}.json`, cwd)));
+  });
+}
 
 const vectors = parseProtocolJSON(
   readFileSync(new URL("../../spec/testvectors/da/manifest-abi.json", import.meta.url), "utf8"),
@@ -59,6 +68,8 @@ test("Full and compact calls match independent selectors and range proofs", () =
       offset,
       count,
     );
+    assert.equal((full.length - 2) / 2, 356 + 32 * proof.length);
+    assert.equal((compact.length - 2) / 2, 132 + 32 * proof.length);
     assert.equal(batchID(item.abi), item.batchID);
     const span = (BigInt(total) << 32n) | BigInt(offset);
     assert.equal(span, BigInt(item.blobRange));

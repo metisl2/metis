@@ -76,15 +76,17 @@ Concatenate the domain and first seven words directly for M. The outer BatchID p
 ```solidity
 function publishDA(BatchManifest calldata manifest, uint32 offset, bytes32[] calldata rangeProof)
     external returns (bytes32 batchID);
-function publishDACompact(bytes32 metadataCommitment, uint64 blobRange, bytes32[] calldata rangeProof)
+function publishDACompact(bytes32 metadataCommitment, uint64 totalAndOffset, bytes32[] calldata rangeProof)
     external returns (bytes32 batchID);
 event BatchRegistered(bytes32 indexed batchID, bytes manifest);
 event DAPublished(bytes32 indexed batchID, uint32 offset, uint32 count);
 ```
 
-The compact selector is `0xcd12ea18`, with `132 + 32k` bytes. Set `blobRange = (uint64(N) << 32) | uint64(offset)`. Require 1–256 total and offset below N. Reconstruct the count-bound root with the same BLOBHASH rules, then compute the ID with the supplied metadata commitment. Revert if the slot-10 bitmap is zero. Full calls always check length and root. Only a successful full call can create the first nonzero bitmap. Registration and coverage are atomic. Emit registration before the interval event. Both methods skip version checks for a nonzero bitmap, including after an upgrade append. Acceptance rechecks the actual range.
+The compact selector is `0xcd12ea18`, with `132 + 32k` bytes. With Batch size `total = N`, set `totalAndOffset = (uint64(total) << 32) | uint64(offset)`. Require 1–256 total and offset below N. Reconstruct the count-bound root with the same BLOBHASH rules, then compute the ID with the supplied metadata commitment. Revert if the slot-10 bitmap is zero. Full calls always check length and root. Only a successful full call can create the first nonzero bitmap. Registration and coverage are atomic. Emit registration before the interval event. Both methods skip version checks for a nonzero bitmap, including after an upgrade append. Acceptance rechecks the actual range.
 
 On first registration check the network, codec 1, nonzero authentication commitment and Blob root, `1 <= encodedLength <= 33,292,288` and `1 <= startHeight <= endHeight`. Require nondecreasing execution times with the same `versionAt` under the full approved schedule. Ethereum inclusion time does not select the protocol. The encoded and expanded Batch budgets remain independently binding in the Guest.
+
+The [ordered tree](../da-settlement/publication.md#51-manifest) contains exactly N real leaves. Split each subtree of size n > 1 after the largest power of two below n. Visit left before right and consume one inner digest for each maximal disjoint subtree. Open all intersecting leaves with global indices, including fully covered subtrees. The 14-node maximum gives 804 bytes for Full and 580 for Compact.
 
 For `N = 1 + floor((encodedLength - 1) / (4096 / 4 × 127))`, the supported maximum is 256 Blobs, one per bit of the publication word. Authenticate every actual transaction `BLOBHASH` as the contiguous slice starting at `offset` using the [range proof](../../../contracts/contracts/l1/BlobCoverage.sol). Require a nonempty slice entirely inside `[0,N)`, with no extra transaction Blobs or unused proof nodes. Bit `i`, numbered from the least significant bit, records position `i`. Union the slice into `publishedBitmap[BatchID]`. Emit `BatchRegistered` only on the first publication and `DAPublished` on every success. Repeated, overlapping or out-of-order slices can add download sources. A corrected Manifest requires coverage for its own BatchID. A well-formed declaration alone establishes no state transition or actual execution time.
 

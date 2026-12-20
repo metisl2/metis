@@ -1,4 +1,4 @@
-// Command publication compares full and compact DA calls on isolated Anvil forks.
+// Command publication measures one DA tree implementation on isolated Anvil forks.
 package main
 
 import (
@@ -43,8 +43,8 @@ func ok(b bool, msg string) {
 	}
 }
 
-var key = must(crypto.GenerateKey())
-var other = must(crypto.GenerateKey())
+var key = must(crypto.HexToECDSA(os.Getenv("BENCH_PUBLISHER")))
+var other = must(crypto.HexToECDSA(os.Getenv("BENCH_OTHER")))
 var from = crypto.PubkeyToAddress(key.PublicKey)
 
 type artifact struct {
@@ -75,12 +75,12 @@ func (c *chain) send(to *common.Address, data []byte, s *types.BlobTxSidecar) *t
 	return c.transact(key, to, data, s)
 }
 func (c *chain) transact(signer *ecdsa.PrivateKey, to *common.Address, data []byte, s *types.BlobTxSidecar) *types.Receipt {
-	r := c.mine(signer, to, data, s)
+	r, _ := c.mine(signer, to, data, s)
 	ok(r.Status == 1, fmt.Sprintf("revert %s %s %x", c.fork, r.TxHash, data[:4]))
 	return r
 }
 
-func (c *chain) mine(signer *ecdsa.PrivateKey, to *common.Address, data []byte, s *types.BlobTxSidecar) *types.Receipt {
+func (c *chain) mine(signer *ecdsa.PrivateKey, to *common.Address, data []byte, s *types.BlobTxSidecar) (*types.Receipt, *types.Transaction) {
 	from := crypto.PubkeyToAddress(signer.PublicKey)
 	n := must(c.el.NonceAt(ctx, from, nil))
 	var tx types.TxData
@@ -107,7 +107,7 @@ func (c *chain) mine(signer *ecdsa.PrivateKey, to *common.Address, data []byte, 
 			panic(e)
 		}
 		ok(r.TxHash == signed.Hash(), "receipt hash")
-		return r
+		return r, signed
 	}
 	panic("receipt timeout")
 }
@@ -165,6 +165,8 @@ func (c *chain) deployTarget(scheme string, p da.Prepared, upgrades int) (artifa
 
 type evidence struct {
 	Offset, Count, ZeroBytes int
+	Sender                   common.Address
+	Nonce                    uint64
 	BatchID                  common.Hash
 	Data                     hexutil.Bytes
 	Hashes                   []common.Hash
@@ -180,10 +182,7 @@ func (c *chain) measure(a artifact, to common.Address, scheme string, upgrades i
 	defer c.snapshot()()
 	m := p.Manifest
 	raw := must(m.ABIEncode())
-	id := p.ID
-	if scheme == "A" {
-		id = crypto.Keccak256Hash(crypto.Keccak256([]byte("METIS_BATCH_V1")), raw)
-	}
+	id := must(m.ID())
 	var ev []evidence
 	want := new(big.Int)
 	var rollback func()
@@ -193,7 +192,7 @@ func (c *chain) measure(a artifact, to common.Address, scheme string, upgrades i
 		proof := must(da.BlobRangeProof(p.BlobVersionedHashes, start, count))
 		data := a.pack("publishDA", m.Packed(), uint32(start), proof) // #nosec G115 -- verified Batch positions are below 256
 		signer := key
-		short := scheme == "C" && (j != 0 || scenario == "missing")
+		short := j != 0 || scenario == "missing"
 		if scenario == "competition" && j == 1 {
 			signer = other
 			short = false
@@ -210,9 +209,12 @@ func (c *chain) measure(a artifact, to common.Address, scheme string, upgrades i
 			}
 		}
 		if short {
-			data = a.pack("publishDACompact", must(m.MetadataCommitment()), uint64(m.BlobCount())<<32|uint64(start), proof) // #nosec G115 -- bounded by verified Blob count
+			word := da.PackTotalAndOffset(uint32(m.BlobCount()), uint32(start)) // #nosec G115 -- verified Batch extent
+			data = a.pack("publishDACompact", must(m.MetadataCommitment()), word, proof)
 		}
-		r := c.mine(signer, &to, data, s)
+		r, signed := c.mine(signer, &to, data, s)
+		sender := must(types.Sender(types.LatestSignerForChainID(c.id), signed))
+		ok(sender == crypto.PubkeyToAddress(signer.PublicKey), "publication sender")
 		ok(r.Type == 3 && r.BlobGasUsed == params.BlobTxBlobGasPerBlob*uint64(count), "blob gas")
 		if scenario == "missing" {
 			ok(r.Status == 0 && len(r.Logs) == 0, "compact without registration")
@@ -233,7 +235,11 @@ func (c *chain) measure(a artifact, to common.Address, scheme string, upgrades i
 		}
 		got := new(big.Int).SetBytes(must(c.el.CallContract(ctx, ethereum.CallMsg{To: &to, Data: a.pack("publishedBitmap", id)}, r.BlockNumber)))
 		ok(got.Cmp(want) == 0, "bitmap")
-		ev = append(ev, evidence{start, count, bytes.Count(data, []byte{0}), id, data, s.BlobHashes(), got.Text(16), r})
+		ev = append(ev, evidence{
+			Offset: start, Count: count, ZeroBytes: bytes.Count(data, []byte{0}),
+			Sender: sender, Nonce: signed.Nonce(), BatchID: id, Data: data,
+			Hashes: s.BlobHashes(), Bitmap: got.Text(16), Receipt: r,
+		})
 	}
 	if scenario == "reorg" {
 		ok(ev[1].Receipt.TxHash == ev[2].Receipt.TxHash, "frozen full retry")
@@ -246,9 +252,18 @@ func (c *chain) measure(a artifact, to common.Address, scheme string, upgrades i
 }
 
 func main() {
+	var scheme string
+	switch os.Args[1] {
+	case "A":
+		scheme = "A"
+	case "C":
+		scheme = "C"
+	default:
+		panic("expected scheme A or C")
+	}
 	var chains []*chain
 	for i, fork := range []string{"osaka", "amsterdam"} {
-		el := must(ethclient.Dial(os.Args[i+1]))
+		el := must(ethclient.Dial(os.Args[i+2]))
 		c := &chain{el: el, fork: fork, profile: fork, id: must(el.ChainID(ctx))}
 		for _, addr := range []common.Address{from, crypto.PubkeyToAddress(other.PublicKey)} {
 			c.rpc("anvil_setBalance", nil, addr, "0x3635c9adc5dea00000")
@@ -263,8 +278,7 @@ func main() {
 		if err := json.Unmarshal(read(file), &p); err != nil {
 			panic(err)
 		}
-		m := p.Manifest
-		ok(must(m.ID()) == p.ID && m.BlobCount() == n && m.VerifyBlobHashes(p.BlobVersionedHashes) == nil, "manifest")
+		ok(n > 0 && n <= da.MaxBatchBlobs && p.Manifest.BlobCount() == n && len(p.BlobVersionedHashes) == n, "batch extent")
 		raw := read(base + ".blobs")
 		ok(len(raw) == n*len(kzg4844.Blob{}), "blob size")
 		piece := func(start, count int) segment {
@@ -288,36 +302,43 @@ func main() {
 			}
 			return parts
 		}
-		runCases(chains, p, piece, split)
+		// The complete split verifies every KZG hash in order before rebinding
+		// the shared payload to the tree compiled into this process.
+		normal := split(6)
+		if scheme == "C" {
+			ok(must(p.Manifest.ID()) == p.ID && p.Manifest.VerifyBlobHashes(p.BlobVersionedHashes) == nil, "exported manifest")
+		}
+		p.Manifest.BlobHashesRoot = da.BlobHashRoot(p.BlobVersionedHashes)
+		p.ID = must(p.Manifest.ID())
+		ok(p.Manifest.VerifyBlobHashes(p.BlobVersionedHashes) == nil, "local manifest")
+		runCases(chains, scheme, p, normal, piece, split)
 	}
 }
 
-func runCases(chains []*chain, p da.Prepared, piece func(int, int) segment, split func(int) []segment) {
+func runCases(chains []*chain, scheme string, p da.Prepared, normal []segment, piece func(int, int) segment, split func(int) []segment) {
 	n := p.Manifest.BlobCount()
-	normal := split(6)
 	for _, c := range chains {
 		for _, upgrades := range []int{0, 16} {
-			for _, scheme := range []string{"A", "C"} {
-				restore := c.snapshot()
-				a, to := c.deployTarget(scheme, p, upgrades)
-				c.measure(a, to, scheme, upgrades, p, "normal", normal)
-				if n == 19 {
-					c.measure(a, to, scheme, upgrades, p, "sparse", []segment{piece(12, 2), piece(3, 1)})
-					c.measure(a, to, scheme, upgrades, p, "limit2", split(2))
-					c.measure(a, to, scheme, upgrades, p, "competition", normal)
-				}
-				if n == 19 && scheme == "C" {
-					c.measure(a, to, scheme, upgrades, p, "missing", normal[1:2])
-				}
-				if n == 255 || n == 133 || n == 193 {
-					worst := piece(63, 2)
-					if n != 255 {
-						worst = piece(61, 6)
-					}
-					c.measure(a, to, scheme, upgrades, p, "reorg", []segment{normal[0], worst, worst})
-				}
-				restore()
+			restore := c.snapshot()
+			a, to := c.deployTarget(scheme, p, upgrades)
+			c.measure(a, to, scheme, upgrades, p, "normal", normal)
+			if n == 19 {
+				c.measure(a, to, scheme, upgrades, p, "sparse", []segment{piece(12, 2), piece(3, 1)})
+				c.measure(a, to, scheme, upgrades, p, "limit2", split(2))
+				c.measure(a, to, scheme, upgrades, p, "competition", normal)
+				c.measure(a, to, scheme, upgrades, p, "missing", normal[1:2])
 			}
+			if n == 193 {
+				c.measure(a, to, scheme, upgrades, p, "maxproof", []segment{piece(127, 2)})
+			}
+			if n == 255 || n == 133 || n == 193 {
+				worst := piece(63, 2)
+				if n != 255 {
+					worst = piece(61, 6)
+				}
+				c.measure(a, to, scheme, upgrades, p, "reorg", []segment{normal[0], worst, worst})
+			}
+			restore()
 		}
 	}
 	// Replay the Osaka continuation as the first publication on Amsterdam.
@@ -326,11 +347,11 @@ func runCases(chains []*chain, p da.Prepared, piece func(int, int) segment, spli
 		replay := *chains[1]
 		replay.profile = "osaka"
 		defer replay.snapshot()()
-		a, to := replay.deployTarget("C", p, 16)
+		a, to := replay.deployTarget(scheme, p, 16)
 		interval := piece(61, 6)
 		if n == 255 {
 			interval = piece(63, 2)
 		}
-		replay.measure(a, to, "C", 16, p, "frozen", []segment{interval})
+		replay.measure(a, to, scheme, 16, p, "frozen", []segment{interval})
 	}
 }

@@ -221,17 +221,19 @@ Freeze the Manifest after encoding and deriving all ordered Blob hashes. It cont
 ```text
 D(label) = keccak256(UTF8(label))
 N = 1 + (EncodedLength - 1) / 130048
-width = nextPowerOfTwo(N)
 leaf(i) = keccak256(abi.encode(D("METIS_BLOB_LEAF_V1"), uint32(i), versionedHash[i]))
-pad(i)  = keccak256(abi.encode(D("METIS_BLOB_PAD_V1"), uint32(i)))
 node(l,r) = keccak256(abi.encode(D("METIS_BLOB_NODE_V1"), l, r))
+split(n) = 2^floor(log2(n - 1))  for n >= 2
+tree(i,1) = leaf(i)
+tree(i,n) = node(tree(i,k), tree(i+k,n-k))  where k = split(n)
+treeRoot = tree(0,N)
 blobHashesRoot = keccak256(abi.encode(D("METIS_BLOB_ROOT_V1"), uint32(N), treeRoot))
 W = abi.encode(BatchManifest)
 M = keccak256(D("METIS_BATCH_METADATA_V1") || W[0:224])
 BatchID = keccak256(abi.encode(D("METIS_BATCH_V2"), M, blobHashesRoot))
 ```
 
-Check `1 <= EncodedLength <= 31.75 MiB` before deriving `1 <= N <= 256`. The tree uses the ordered real leaves at positions `[0,N)` and the indexed padding leaves at `[N,width)`. A parent hashes its left and right child in that order. At N=1 the only leaf is the tree root. The root binds the number and order of the hashes, including repeated hashes at distinct positions. The metadata preimage has 256 bytes, formed by raw concatenation. The outer preimage has 96 bytes. M binds the exact length and the root binds N. Only the full call can register the complete eight-word Manifest. The first successful publication emits those exact ABI bytes, including when invoked through a wrapper.
+Check `1 <= EncodedLength <= 31.75 MiB` before deriving `1 <= N <= 256`. Build over exactly the N ordered positions in `[0,N)`. Split each internal subtree at the largest power of two strictly below its length. Equivalently, merge adjacent pairs from left to right and carry an unpaired last node unchanged to the next level. Never add a leaf or hash a lone child. At N=1 wrap the only leaf in the same count-bound root. Offline construction takes N from the array length and verification requires equality with the Manifest count. The root binds the number and order of the hashes, including repeated hashes at distinct positions. The metadata preimage has 256 bytes, formed by raw concatenation. The outer preimage has 96 bytes. M binds the exact length and the root binds N. Only the full call can register the complete eight-word Manifest. The first successful publication emits those exact ABI bytes, including when invoked through a wrapper.
 
 ### 5.2 Batch-local Rolling Accumulator
 
@@ -354,9 +356,11 @@ BuildCursor    = checked(PreparedHeight + 1)
 
 Both calls require the immediate caller's current DA permission. Full publication uses `publishDA(manifest, offset, rangeProof)` and derives N from the checked length. It compares the reconstructed root to word 7. On first registration only, it checks the Manifest's network, codec, nonzero AuthList commitment and Blob root, positive encoded length within the hard bound, and a positive ordered height interval. It requires ordered execution times selected by the same protocol version. It permits early publication without requiring the current Accepted parent. A false but ordered same-version declaration can be published, but its BatchID cannot reserve coverage for the correct Manifest. Starting at transaction Blob index zero, it counts nonzero `BLOBHASH` values up to `N - offset` and requires a zero terminator at the next index. The positive count and offset define the covered interval.
 
-Compact publication uses `publishDACompact(M, blobRange, rangeProof)` with a uint64 ABI word containing BE32(N) then BE32(offset) in its low eight bytes. Check N in [1,256] and offset below N before opening the tree. Apply the same nonempty transaction and terminator checks. Derive the ID from M and the reconstructed root. Require an existing nonzero bitmap for that ID. Neither method stores an extra registration flag, publisher, root, N or Manifest. Both continuations skip version selection. A newly appended activation can invalidate settlement or a fresh registration after reorg without preventing continuation. The Builder replans at the installed version boundary from the applicable Accepted anchor. Keep old frozen artifacts and signed liabilities. Stopping planning does not revoke permission.
+Compact publication uses `publishDACompact(M, totalAndOffset, rangeProof)` with `totalAndOffset = (uint64(total) << 32) | uint64(offset)`. The total is N for the entire Batch. The transaction supplies the slice count. Check N in [1,256] and offset below N before opening the tree. Apply the same nonempty transaction and terminator checks. Derive the ID from M and the reconstructed root. Require an existing nonzero bitmap for that ID. Neither method stores an extra registration flag, publisher, root, N or Manifest. Both continuations skip version selection. A newly appended activation can invalidate settlement or a fresh registration after reorg without preventing continuation. The Builder replans at the installed version boundary from the applicable Accepted anchor. Keep old frozen artifacts and signed liabilities. Stopping planning does not revoke permission.
 
-Open the root by walking the tree from left to right in depth-first order. Compute covered leaves from the transaction Blob hashes with their Batch positions. Consume one proof node for each disjoint subtree entirely below N. Compute indexed padding locally. A fixed precomputed root for a fully padded subtree is equivalent to hashing the indexed leaves at runtime. Split every mixed real/padded subtree, even if disjoint. Consume exactly the supplied nodes. The maximum tree depth is eight and the maximum canonical proof is 19 nodes, attained for N = 255 and the interval [63, 65).
+Traverse `[0,N)` depth-first, left before right, using the same split as the full tree. For each maximal subtree disjoint from `[offset,offset+count)`, supply exactly its inner digest, even for an irregular right tail. Check the cursor before every read and reject any leftover proof nodes. The generator skips fully covered subtrees. The verifier opens every intersecting subtree to its leaves and uses `blobhash(i-offset)` at global position i. Full coverage requires an empty proof. At N=7, [0,4) needs only `tree(4,3)`. For [3,5) supply `tree(0,2), leaf(2), leaf(5), leaf(6)` in that order. Maximum depth is eight and the maximum proof has 14 nodes (448 bytes), including N=193, [127,129).
+
+A first Full publication establishes consistency with the declared root for the positions opened. Changing an unopened sibling and the declared root together produces a different BatchID. Later openings must match that root and recovery checks the entire ordered list independently.
 
 After authentication, OR the interval mask into `publishedBitmap[BatchID]`. A previously zero bitmap emits `BatchRegistered(BatchID, abi.encode(manifest))`. Each successful call emits `DAPublished(BatchID, offset, count)`, including duplicates. The union is idempotent and commutative. The first publication may start at any valid offset, and Publishers may overlap, compete, or retransmit. A later authorization change does not invalidate prior successful coverage. Coverage is current Ethereum state and carries no independent finality or bridge authorization.
 

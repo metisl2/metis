@@ -18,7 +18,14 @@ import {
     unpackRange
 } from "../contracts/l1/BatchManifest.sol";
 
-import {blobRoot, BLOB_LEAF, InvalidBlobRangeProof} from "../contracts/l1/BlobCoverage.sol";
+import {
+    packTotalAndOffset,
+    BLOB_NODE,
+    BLOB_ROOT,
+    blobRoot,
+    BLOB_LEAF,
+    InvalidBlobRangeProof
+} from "../contracts/l1/BlobCoverage.sol";
 import {productionProofConfigHash} from "../contracts/l1/SettlementConfig.sol";
 import {HistoryRegistry} from "../contracts/l1/HistoryRegistry.sol";
 import {SettlementPublicValues, StateAnchor, AcceptedRecord} from "../contracts/l1/SettlementRange.sol";
@@ -204,6 +211,61 @@ contract L1SettlementTest is SettlementRangeFixture {
         assertEq(next.postAnchor.outbox.count, 4);
     }
 
+    function testMaximumProofPublication() public {
+        string memory v = vm.readFile("../spec/testvectors/da/merkle-range.json");
+        bytes32[] memory sample = vm.parseJsonBytes32Array(v, ".hashes");
+        Range memory r = unpublishedRange();
+        r.m.codecAndLength = packCodecAndLength(1, 193 * (TWO_BLOB_MIN_BYTES - 1));
+        r.m.blobHashesRoot = vm.parseJsonBytes32(v, ".boundaries[14].root");
+        bytes32 id = batchId(r.m);
+        bytes32 metadata = metadataCommitment(r.m);
+
+        // Register a disjoint slice before opening the deepest interval with Compact.
+        bytes32[] memory part = new bytes32[](6);
+        for (uint256 i; i < 6; ++i) part[i] = sample[(61 + i) % 63];
+        vm.blobhashes(part);
+        vm.startPrank(publisher);
+        assertEq(registry.publishDA(r.m, 61, vm.parseJsonBytes32Array(v, ".boundaries[13].proof")), id);
+        uint256 initial = uint256(63) << 61;
+        assertEq(registry.publishedBitmap(id), initial);
+
+        part = new bytes32[](2);
+        part[0] = sample[127 % 63];
+        part[1] = sample[128 % 63];
+        vm.blobhashes(part);
+        bytes32[] memory proof = vm.parseJsonBytes32Array(v, ".boundaries[14].proof");
+        assertEq(proof.length, 14);
+        uint64 span = packTotalAndOffset(193, 127);
+        bytes memory full = abi.encodeCall(L1Settlement.publishDA, (r.m, 127, proof));
+        bytes memory compact = abi.encodeCall(L1Settlement.publishDACompact, (metadata, span, proof));
+        assertEq(full.length, 804);
+        assertEq(compact.length, 580);
+        assertEq(full.length - compact.length, 224);
+
+        vm.recordLogs();
+        proof[13] ^= bytes32(uint256(1));
+        vm.expectRevert(L1Settlement.InvalidPublication.selector);
+        registry.publishDACompact(metadata, span, proof);
+        assertEq(registry.publishedBitmap(id), initial);
+        assertEq(vm.getRecordedLogs().length, 0);
+
+        vm.recordLogs();
+        (bool ok, bytes memory result) = address(registry).call(compact);
+        assertTrue(ok);
+        assertEq(abi.decode(result, (bytes32)), id);
+        Vm.Log[] memory logs = vm.getRecordedLogs();
+        assertEq(logs.length, 1);
+        assertEq(logs[0].topics[0], keccak256("DAPublished(bytes32,uint32,uint32)"));
+        assertEq(logs[0].topics[1], id);
+        assertEq(logs[0].data, abi.encode(uint32(127), uint32(2)));
+        assertEq(registry.publishedBitmap(id), initial | (uint256(3) << 127));
+        (ok, result) = address(registry).call(full);
+        assertTrue(ok);
+        assertEq(abi.decode(result, (bytes32)), id);
+        vm.stopPrank();
+        assertEq(registry.publishedBitmap(id), initial | (uint256(3) << 127));
+    }
+
     function testLastBlobCompletesFullBitmap() public {
         registry.setProver(address(this), true);
         vm.mockCall(
@@ -230,7 +292,7 @@ contract L1SettlementTest is SettlementRangeFixture {
         vm.blobhashes(last);
         bytes32[] memory proof = vm.parseJsonBytes32Array(v, ".boundaries[8].proof");
         vm.prank(publisher);
-        assertEq(registry.publishDACompact(metadataCommitment(r.m), (uint64(256) << 32) | 255, proof), id);
+        assertEq(registry.publishDACompact(metadataCommitment(r.m), packTotalAndOffset(256, 255), proof), id);
         assertEq(registry.publishedBitmap(id), type(uint256).max);
         registry.acceptRange(r.v.proofConfigHash, claim(r), hex"aa");
         assertEq(registry.latestAcceptedHeight(), 1);
@@ -304,6 +366,40 @@ contract L1SettlementTest is SettlementRangeFixture {
         assertEq(registry.publishedBitmap(oldID), 0);
     }
 
+    function testUnopenedSiblingCannotCompleteRealBatch() public {
+        Range memory r = unpublishedRange();
+        bytes32[] memory hashes = new bytes32[](2);
+        hashes[0] = bytes32(uint256(1) << 248);
+        hashes[1] = bytes32(uint256(hashes[0]) + 1);
+        r.m.codecAndLength = packCodecAndLength(1, TWO_BLOB_MIN_BYTES);
+        r.m.blobHashesRoot = blobRoot(hashes);
+        bytes32 real = batchId(r.m);
+        bytes32 leaf = keccak256(abi.encode(BLOB_LEAF, uint32(0), hashes[0]));
+        bytes32[] memory proof = new bytes32[](1);
+        proof[0] = keccak256("unopened");
+        r.m.blobHashesRoot =
+            keccak256(abi.encode(BLOB_ROOT, uint32(2), keccak256(abi.encode(BLOB_NODE, leaf, proof[0]))));
+        assertNotEq(blobRoot(hashes), r.m.blobHashesRoot);
+        bytes32[] memory part = new bytes32[](1);
+        part[0] = hashes[0];
+        vm.blobhashes(part);
+        vm.startPrank(publisher);
+        bytes32 declared = registry.publishDA(r.m, 0, proof);
+        assertNotEq(real, declared);
+        part[0] = hashes[1];
+        vm.blobhashes(part);
+        proof[0] = leaf;
+        vm.recordLogs();
+        vm.expectRevert(InvalidBlobRangeProof.selector);
+        registry.publishDA(r.m, 1, proof);
+        vm.expectRevert(L1Settlement.InvalidPublication.selector);
+        registry.publishDACompact(metadataCommitment(r.m), packTotalAndOffset(2, 1), proof);
+        vm.stopPrank();
+        assertEq(vm.getRecordedLogs().length, 0);
+        assertEq(registry.publishedBitmap(declared), 1);
+        assertEq(registry.publishedBitmap(real), 0);
+    }
+
     function testOutOfOrderAndRevocation() public {
         bytes32[] memory hashes = new bytes32[](2);
         hashes[0] = bytes32(uint256(1) << 248);
@@ -344,7 +440,7 @@ contract L1SettlementTest is SettlementRangeFixture {
         assertEq(registry.publishedBitmap(id), 0);
 
         bytes32 metadata = metadataCommitment(m);
-        uint64 span = (uint64(2) << 32) | 1;
+        uint64 span = packTotalAndOffset(2, 1);
         vm.expectRevert(L1Settlement.InvalidPublication.selector);
         registry.publishDACompact(metadata, span, proof);
         vm.blobhashes(part);
@@ -365,21 +461,23 @@ contract L1SettlementTest is SettlementRangeFixture {
             assertEq(logs[i].topics[1], id);
             assertEq(logs[i].data, abi.encode(uint32(1), uint32(1)));
         }
+        vm.recordLogs();
         vm.expectRevert(L1Settlement.InvalidPublication.selector);
         registry.publishDACompact(bytes32(uint256(metadata) ^ 1), span, proof);
         vm.expectRevert(L1Settlement.InvalidPublication.selector);
-        registry.publishDACompact(metadata, 0, proof);
+        registry.publishDACompact(metadata, packTotalAndOffset(0, 0), proof);
         vm.expectRevert(L1Settlement.InvalidPublication.selector);
-        registry.publishDACompact(metadata, uint64(257) << 32, proof);
+        registry.publishDACompact(metadata, packTotalAndOffset(257, 0), proof);
         vm.expectRevert(L1Settlement.InvalidPublication.selector);
-        registry.publishDACompact(metadata, span + 1, proof);
+        registry.publishDACompact(metadata, packTotalAndOffset(12, 12), proof);
         vm.expectRevert(L1Settlement.InvalidPublication.selector);
-        registry.publishDACompact(metadata, uint64(1) << 32, new bytes32[](0));
+        registry.publishDACompact(metadata, packTotalAndOffset(1, 0), new bytes32[](0));
         vm.expectRevert(InvalidBlobRangeProof.selector);
         registry.publishDACompact(metadata, span, new bytes32[](0));
         vm.expectRevert(InvalidBlobRangeProof.selector);
         registry.publishDACompact(metadata, span, new bytes32[](2));
         assertEq(registry.publishedBitmap(id), 2);
+        assertEq(vm.getRecordedLogs().length, 0);
         vm.stopPrank();
         registry.setDAPublisher(publisher, false);
         vm.prank(publisher);
@@ -402,7 +500,7 @@ contract L1SettlementTest is SettlementRangeFixture {
         proof[0] = keccak256(abi.encode(BLOB_LEAF, uint32(1), hashes[1]));
         vm.blobhashes(part);
         vm.prank(secondPublisher);
-        assertEq(registry.publishDACompact(metadata, span - 1, proof), id);
+        assertEq(registry.publishDACompact(metadata, packTotalAndOffset(2, 0), proof), id);
         assertEq(registry.publishedBitmap(id), 3);
         vm.prank(secondPublisher);
         assertEq(registry.publishDA(m, 0, proof), id);
@@ -514,7 +612,7 @@ contract L1SettlementTest is SettlementRangeFixture {
         registry.appendUpgrade(L1Settlement.ProtocolUpgrade(1050, 2), P2);
         vm.startPrank(publisher);
         assertEq(registry.publishDA(r.m, 0, proof), id);
-        assertEq(registry.publishDACompact(metadataCommitment(r.m), uint64(1) << 32, proof), id);
+        assertEq(registry.publishDACompact(metadataCommitment(r.m), packTotalAndOffset(1, 0), proof), id);
         vm.stopPrank();
         assertEq(registry.publishedBitmap(id), 1);
         reject(r, L1Settlement.InvalidRange.selector);
