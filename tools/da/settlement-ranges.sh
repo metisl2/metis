@@ -6,7 +6,13 @@ export METIS_CHECK_ARCHIVE_GATE=1
 route="$work/route.json"
 for name in fulu gloas; do
   through=2; if [[ "$name" == gloas ]]; then through=5; fi
-  bash tools/da/prepare-range.sh "$work" "$name" "$through"
+  if [[ ${2:-} != snapshot || $name == fulu ]]; then
+    bash tools/da/prepare-range.sh "$work" "$name" "$through"
+  fi
+  if [[ ${2:-} == snapshot && $name == fulu ]]; then
+    # Publish the successor before its parent is accepted.
+    bash tools/da/prepare-range.sh "$work" gloas 5
+  fi
   node tools/genesis/register-checkpoint.mjs "$work" "settlement-$name" --range "$name"
   if [[ "$name" == fulu ]]; then
     payer=$(jq -er .registrar "$route")
@@ -19,6 +25,14 @@ for name in fulu gloas; do
     test "$(cast nonce "$payer" --rpc-url "$el")" = "$nonce"
   fi
   node tools/da/accept-local.mjs "$work" "$name"
+  if [[ ${2:-} == snapshot && $name == fulu ]]; then
+    block=$(cast receipt "$(jq -er .transactionHash "$work/fulu.accepted.json")" blockNumber --rpc-url "$el")
+    jq -e --argjson block "$block" '(.carriers|length)>0 and all(.carriers[]; .blockNumber < $block)' "$work/gloas.publication.json" >/dev/null
+    node tools/genesis/register-checkpoint.mjs "$work" consume-accepted "$(jq -er .acceptedID "$work/fulu.accepted.json")"
+    METIS_DA_PREFIX="$PWD/$work" go test -v -count=1 ./internal/noderun -run '^TestDAFinalizedColdPrefix$'
+    node tools/da/check-finalized.mjs "$work" prefix
+    jq -e '.restart.Result.Finalized.H==2 and .restart.Result.daFinalized.H==5' "$work/da-prefix.json" >/dev/null
+  fi
 done
 if [[ ${2:-} == safe ]]; then
   source tools/da/archive-fixture.sh "$work"

@@ -480,3 +480,43 @@ func InstalledSignatureJournal(ctx context.Context, start, end uint64, proofVers
 	source := schedule.VersionAt(manifest.StartExecutionTime)
 	return protocol.SignaturePublicValues{NetworkInstanceID: manifest.NetworkInstanceID, ProtocolVersion: source, SignatureProofVersion: proofVersion, StartHeight: start, EndHeight: end, ParentBlockID: parent, LastBlockID: last, AuthListCommitment: manifest.AuthListCommitment}, nil
 }
+
+// ValidPublicationRange bounds the history walk before any local record reads.
+func (m BatchManifest) ValidPublicationRange(schedule protocol.Schedule) bool {
+	if (SettledManifests{m}).Check() != nil {
+		return false
+	}
+	v, err := schedule.RequireVersion(m.StartExecutionTime)
+	return err == nil && v == schedule.VersionAt(m.EndExecutionTime)
+}
+
+// MatchPublication checks only the installed history commitments. The caller
+// authenticates the bitmap separately. Missing input is retryable, a mismatch
+// or impossible expanded size excludes this candidate.
+func (m BatchManifest) MatchPublication(ctx context.Context, schedule protocol.Schedule, load func(uint64) (protocol.ReplayRecord, error)) (bool, error) {
+	if !m.ValidPublicationRange(schedule) {
+		return false, nil
+	}
+	remaining := MaxBatchBytes - emptyCarrierOverhead
+	var readErr error
+	derived, err := SummarizeReplayRange(m.StartHeight, m.EndHeight, func(h uint64) (protocol.ReplayRecord, error) {
+		if readErr = ctx.Err(); readErr != nil {
+			return protocol.ReplayRecord{}, readErr
+		}
+		var r protocol.ReplayRecord
+		r, readErr = load(h)
+		if readErr != nil {
+			return r, readErr
+		}
+		size, err := protocol.SizeSSZ(&r)
+		if err != nil {
+			return r, err
+		}
+		remaining -= segmentRecordExtentBytes + size
+		if remaining < 0 {
+			return r, errors.New("publication exceeds expanded Batch limit")
+		}
+		return r, nil
+	}, schedule)
+	return err == nil && m.CheckReplayCommitments(derived) == nil, readErr
+}

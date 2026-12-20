@@ -22,7 +22,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        scenario: [bridge, snapshot]
+        scenario: [bridge, snapshot, da-finalized]
     env:
       L1_PRESET: minimal
     runs-on: ubuntu-latest
@@ -81,6 +81,11 @@ jobs:
           SCENARIO: ${{ matrix.scenario }}
         run: |
           log="$RUNNER_TEMP/settlement.log"
+          if [[ "$SCENARIO" == da-finalized ]]; then
+            bash tools/da/live-check.sh | tee "$log"
+            rg -Fxq 'DA finalized stages 1-6 passed' "$log"
+            exit
+          fi
           bash tools/da/settlement-live.sh "$SCENARIO" | tee "$log"
           # Cargo succeeds even when a test filter matches nothing.
           case "$SCENARIO" in
@@ -88,6 +93,8 @@ jobs:
               rg -Fxq 'test bridge_ranges ... ok' "$log"
               ;;
             snapshot)
+              rg -q '^--- PASS: TestDAFinalizedColdPrefix ' "$log"
+              rg -q '^--- PASS: TestDAFinalizedSnapshot ' "$log"
               rg -Fxq 'test finalized_snapshot_interval ... ok' "$log"
               rg -Fxq 'test snapshot::finalized_snapshot_normal ... ok' "$log"
               ;;

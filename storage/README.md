@@ -108,6 +108,22 @@ The CL database also uses the delivery authorization key layout to retain authen
 | `"circuit/" + deliveryKey` | `SSZ(CircuitJudgment)`. Stores evidence of an empty window bound to the signing obligation, committed in the same batch as the empty receipt. | [Delivery Log](delivery.go) |
 | `"circuit-transmission/" + deliveryKey + gatewayBytes` | SSZ-encoded time of first transmission, counts of transmissions and interruptions, and latest `CircuitWindow`. Records transmission attempts per relay. | [Delivery Log](delivery.go) / [Timing Structure](../protocol/delivery_window.go) / [Relay Identifier](../p2p/delivery.go) |
 
+### Settlement observations
+
+The node opens Pebble at `<data-dir>/l1-settlement` with its approved route and Ethereum fork settings. The [publication index](../internal/l1sync/da_index.go) uses the following derived keys.
+
+| Key | Contents |
+| --- | --- |
+| `da/head` | Local Genesis, network, instance, complete installed Head and finalized execution observation or AcceptedID |
+| `da/work` | Prefix BlockID, candidate count, inclusive main cursor, fixed repair target, progress and optional BatchID lookup |
+| `da/batch/` + BatchID | L1 block of a publication awaiting registration, or its Manifest, proof work, full publication observation and matched local endpoint if available |
+
+The single worker commits changed rows, progress and Head in one batch and syncs before publication. Restart validates the domain and installed Head before serving. Missing work or a count mismatch discards the suffix and reopens the inclusive scan at the valid prefix. An invalid prefix also invalidates its cursors. A lower installation never truncates a prior Batch. A pending interval must match the installed lineage before reuse. Only candidates ending at or below the prefix can be removed solely on height.
+
+An interrupted publication retries the committed endpoint before further DA log or proof queries. A completed BatchID search can drop an unresolved lookup hint. A full repair sweep retires unresolved hints through its fixed target and keeps hints from later blocks. Known partial publications remain available for later events or repair. A failed proof group persists its split into individual requests. Retry timers are process-local.
+
+This local cache is trusted after verification. It cannot supply an external proof. Rebuilding it preserves `route`, `final:`, `proof:` and finality conflict evidence. Retain the original DA archive and Settlement evidence independently.
+
 ### DA Preparation Archive / Directory Opened by `da.OpenArchive`
 
 | Key Bytes | Value Encoding and Use | Source Code |

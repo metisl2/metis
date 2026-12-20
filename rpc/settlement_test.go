@@ -2,6 +2,7 @@ package rpc_test
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -180,6 +181,44 @@ func TestSettlementExecutionTags(t *testing.T) {
 	defer server.Stop()
 	client := rpc.DialInProc(server)
 	defer client.Close()
+	// Check the exact key set and explicit null values without requiring
+	// an object member order. All fields of these objects are scalars.
+	fields := func(raw json.RawMessage) map[string]json.RawMessage {
+		t.Helper()
+		var values map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &values); err != nil {
+			t.Fatalf("invalid or missing JSON field %q: %v", raw, err)
+		}
+		return values
+	}
+	for _, tc := range []struct {
+		enabled                bool
+		published, final, want int
+	}{
+		{false, 0, 0, 0}, {false, 0, 2, 0}, {true, 0, 0, 0}, {true, 0, 2, 2}, {true, 3, 2, 3}, {true, 4, 0, 4},
+	} {
+		v := protocol.SettlementView{Network: image.NetworkInstanceID(), Genesis: image.Commitments.GenesisBlockID, Instance: common.Hash{1}, DATracking: tc.enabled, DAFinalized: heads[tc.published], Finalized: heads[tc.final]}
+		if tc.final != 0 {
+			v.FinalizedID = common.Hash{4}
+		}
+		if err := node.PublishSettlement(v); err != nil {
+			t.Fatal(err)
+		}
+		var raw map[string]json.RawMessage
+		if err := client.Call(&raw, "metis_getSettlementHeads"); err != nil {
+			t.Fatal(err)
+		}
+		want, err := json.Marshal(heads[tc.want])
+		if err != nil || !reflect.DeepEqual(fields(raw["daFinalized"]), fields(want)) || raw["DATracking"] != nil {
+			t.Fatalf("wrong DA JSON %s, want %s: %v", raw["daFinalized"], want, err)
+		}
+		if tc.final == 0 {
+			tags := fields(raw["executionTags"])
+			if len(tags) != 2 || string(tags["safe"]) != "null" || string(tags["finalized"]) != "null" {
+				t.Fatalf("DA changed execution tags: %s", raw["executionTags"])
+			}
+		}
+	}
 	for _, tc := range []struct {
 		da, final, safe, wantFinal int
 		source                     string

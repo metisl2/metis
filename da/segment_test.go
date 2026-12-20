@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -111,6 +112,21 @@ func TestProvenReplayExpandedBudget(t *testing.T) {
 				name := []string{"expanded-limit.bin", "expanded-overflow.bin"}[extra]
 				checkSegmentVector(t, name, frame)
 			}
+			m, err := replayManifest(batch.records, v1Schedule)
+			if err != nil {
+				t.Fatal(err)
+			}
+			m.EncodedLength = uint64(len(frame))
+			matched, err := m.MatchPublication(t.Context(), v1Schedule, func(h uint64) (protocol.ReplayRecord, error) {
+				record, err := protocol.DecodeRecord(batch.records[h-1])
+				if err != nil {
+					return protocol.ReplayRecord{}, err
+				}
+				return record.ReplayInputs()
+			})
+			if err != nil || matched != (extra == 0) {
+				t.Fatal("DA expanded budget", matched, err)
+			}
 			got, err := DecodeProvenReplay(frame, v1Schedule)
 			if extra == 0 {
 				if err != nil || len(got) != heights || got[heights-1].Header.Height != uint64(heights) {
@@ -124,10 +140,6 @@ func TestProvenReplayExpandedBudget(t *testing.T) {
 			if heights > 1024 {
 				// A complete settlement can exceed the standalone signature
 				// download limit even when all records fit in one Batch.
-				m, err := replayManifest(batch.records, v1Schedule)
-				if err != nil {
-					t.Fatal(err)
-				}
 				m, blobs, hashes, err := packManifest(m, batch.stream, batch.keys)
 				if err != nil {
 					t.Fatal(err)
@@ -370,4 +382,27 @@ func TestUncompressedRecordBudget(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Logf("uncompressed batch with maximum dictionary %d", total)
+}
+
+func TestDAPublicationRange(t *testing.T) {
+	_, schedule := upgradeFixture(t)
+	m := BatchManifest{StartHeight: 1, EndHeight: 2, StartExecutionTime: 999, EndExecutionTime: 1000, DACodecVersion: 1}
+	load := func(h uint64) (protocol.ReplayRecord, error) {
+		t.Fatalf("unexpected history read at %d", h)
+		return protocol.ReplayRecord{}, nil
+	}
+	if ok, err := m.MatchPublication(t.Context(), schedule, load); ok || err != nil {
+		t.Fatal(ok, err)
+	}
+	m.EndExecutionTime = 999
+	m.EndHeight = 35760
+	if ok, err := m.MatchPublication(t.Context(), schedule, load); ok || err != nil {
+		t.Fatal(ok, err)
+	}
+	m.EndHeight--
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if ok, err := m.MatchPublication(ctx, schedule, load); ok || !errors.Is(err, context.Canceled) {
+		t.Fatal(ok, err)
+	}
 }

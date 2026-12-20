@@ -4,7 +4,9 @@ import (
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/prometheus/client_golang/prometheus"
 
+	"github.com/metisl2/metis/internal/l1sync"
 	"github.com/metisl2/metis/internal/telemetry"
+	"github.com/metisl2/metis/protocol"
 )
 
 type nodeCollector struct {
@@ -62,7 +64,49 @@ var (
 	descTxpoolTransactions                 = prometheus.NewDesc("metis_txpool_transactions", "Transactions in the local pool.", []string{"state"}, nil)
 )
 
+var (
+	descDAHeight      = prometheus.NewDesc("metis_da_finalized_height", "Continuous finalized DA coverage in installed consensus heights.", nil, nil)
+	descDAExecution   = prometheus.NewDesc("metis_da_finalized_execution_height", "Installed execution height at the DA endpoint.", nil, nil)
+	descDAScan        = prometheus.NewDesc("metis_da_finalized_scan_height", "Last durable forward log window in L1 blocks.", nil, nil)
+	descDATarget      = prometheus.NewDesc("metis_da_finalized_target_height", "Authenticated finalized L1 execution target.", nil, nil)
+	descDALastSuccess = prometheus.NewDesc("metis_da_finalized_last_success_timestamp_seconds", "Last successful DA check in Unix seconds.", nil, nil)
+	descDAPending     = prometheus.NewDesc("metis_da_finalized_pending_batches", "Distinct pending publication candidates.", nil, nil)
+	descDAErrors      = prometheus.NewDesc("metis_da_finalized_errors_total", "Failed DA synchronization operations.", []string{"reason"}, nil)
+)
+
+func collectDA(ch chan<- prometheus.Metric, head *protocol.Head, status l1sync.DAStatus) {
+	gauge := func(desc *prometheus.Desc, value float64) {
+		ch <- prometheus.MustNewConstMetric(desc, prometheus.GaugeValue, value)
+	}
+	if head != nil {
+		gauge(descDAHeight, float64(head.H))
+		gauge(descDAExecution, float64(head.E))
+	}
+	if status.Scan != 0 {
+		gauge(descDAScan, float64(status.Scan))
+	}
+	if status.Target != 0 {
+		gauge(descDATarget, float64(status.Target))
+	}
+	if status.LastSuccess != 0 {
+		gauge(descDALastSuccess, float64(status.LastSuccess))
+	}
+	if status.Ready {
+		gauge(descDAPending, float64(status.Pending))
+	}
+	for _, reason := range l1sync.DAErrorReasons() {
+		ch <- prometheus.MustNewConstMetric(descDAErrors, prometheus.CounterValue, float64(status.Errors[reason]), string(reason))
+	}
+}
+
 func (c nodeCollector) Describe(ch chan<- *prometheus.Desc) {
+	ch <- descDAHeight
+	ch <- descDAExecution
+	ch <- descDAScan
+	ch <- descDATarget
+	ch <- descDALastSuccess
+	ch <- descDAPending
+	ch <- descDAErrors
 	ch <- descRegistered
 	ch <- descRecoverable
 	ch <- descEligible
@@ -121,6 +165,9 @@ func (s *service) setProgress(progress syncProgress) {
 func (c nodeCollector) Collect(ch chan<- prometheus.Metric) {
 	s := c.s
 	view := s.node.History()
+	if s.settlement != nil {
+		collectDA(ch, view.PublishedDAHead(), s.settlement.DAStatus())
+	}
 	head, source, halted := view.Head(), view.SourceStatus(), view.Halted()
 	s.statusMu.RLock()
 	delta, signerDelta := s.lastSignatureDiskDelta, s.lastSignerDiskDelta

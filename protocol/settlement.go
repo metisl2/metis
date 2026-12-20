@@ -6,6 +6,8 @@ import "github.com/ethereum/go-ethereum/common"
 type SettlementView struct {
 	Network, Instance, Genesis, CanonicalView, SafeView common.Hash
 	Safe, Accepted, Finalized                           *Head
+	DAFinalized                                         *Head `json:"daFinalized"`
+	DATracking                                          bool  `json:"-"`
 	FinalizedRecords                                    []FinalizedRange
 	SafeID, AcceptedID, FinalizedID                     common.Hash
 	SafeOutbox, AcceptedOutbox                          *OutboxCheckpoint `json:"-"`

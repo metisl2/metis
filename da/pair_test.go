@@ -26,6 +26,8 @@ func TestTwoBlobRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 	var segments, all []byte
+	var history journalHistory
+	var firstEnd int
 	crossHeight := 0
 	for i, wire := range records {
 		r, err := protocol.DecodeRecord(wire)
@@ -45,6 +47,10 @@ func TestTwoBlobRecovery(t *testing.T) {
 			crossHeight = first + i
 		}
 		segments = appendRecordSegment(segments, unsigned)
+		history.records = append(history.records, inputs)
+		if i == 0 {
+			firstEnd = len(segments)
+		}
 		all = binary.LittleEndian.AppendUint32(all, uint32(len(unsigned)))
 		all = append(all, unsigned...)
 	}
@@ -60,6 +66,18 @@ func TestTwoBlobRecovery(t *testing.T) {
 	context := bytes.Join([][]byte{manifest.NetworkInstanceID[:], settlement[:], id[:], hashes[0][:], hashes[1][:]}, nil)
 	if _, err := RecoverIndexedBatch(manifest, blobs, hashes, v1Schedule); err != nil {
 		t.Fatal(err)
+	}
+	// A publisher can bind a genuine H1 stream to the correct installed
+	// H1-H2 commitments. Only recovery checks what those Blobs decode to.
+	short, content, index, err := packManifest(base, segments[:firstEnd], nil)
+	if err != nil || short.VerifyBlobHashes(index) != nil {
+		t.Fatal("invalid shortened carrier", err)
+	}
+	if match, err := short.MatchPublication(t.Context(), v1Schedule, history.InstalledReplay); err != nil || !match {
+		t.Fatal("expected a local history match", err)
+	}
+	if _, err := RecoverIndexedBatch(short, content, index, v1Schedule); err == nil {
+		t.Fatal("recovered H1 as H1-H2")
 	}
 	blobs[0], blobs[1] = blobs[1], blobs[0]
 	if _, err := RecoverIndexedBatch(manifest, blobs, hashes, v1Schedule); err == nil {

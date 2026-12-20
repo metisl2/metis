@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { fromRlp } from "viem";
+import { bytesToHex, fromRlp } from "viem";
 import { goCommand } from "../go-command.mjs";
 import { parseProtocolJSON } from "./protocol-json.mjs";
 
@@ -44,4 +44,22 @@ export function verifiedCheckpoint(work, id) {
   }
   if (earliest) return earliest.checkpoint;
   throw new AggregateError(errors, "no authenticated checkpoint for " + id);
+}
+
+// A successor's witness records the complete installed parent, including
+// consensus-only heights and the canonical empty encoding of E0.
+export function witnessHead(work, height) {
+  const [[h, e, time, BlockID, ConsensusRoot, ExecutionHash, ExecutionRoot]] = fromRlp(
+    bytesToHex(readFileSync(join(work, "history", height + 1 + ".witness.rlp"))),
+  );
+  const number = (v) => Number(BigInt(v === "0x" ? 0 : v));
+  return {
+    H: number(h),
+    E: number(e),
+    Time: number(time),
+    BlockID,
+    ConsensusRoot,
+    ExecutionHash,
+    ExecutionRoot,
+  };
 }

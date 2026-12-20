@@ -117,6 +117,22 @@ Compare `bid_gwei` with the parent `bid_balance_gwei`, local `bid_reserve_gwei` 
 
 Operation results use `ok`, `error`, `timeout`, `canceled`, and `rejected` where admission is observable. Latency histogram upper bounds in seconds are 0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30 and 60, plus 120, 300 and 600 for maintenance. Use the observation count alongside a percentile. Metrics do not carry per-peer, per-height or per-request labels.
 
+### Finalized DA publication
+
+These samples are absent when Settlement tracking is disabled. Collection reads published state without L1 calls.
+
+| Metric | Meaning |
+| --- | --- |
+| `metis_da_finalized_height` | Installed consensus H of the confirmed prefix |
+| `metis_da_finalized_execution_height` | Execution E of the same endpoint, including zero |
+| `metis_da_finalized_scan_height` | Last durable forward window end in L1 execution blocks |
+| `metis_da_finalized_target_height` | Authenticated finalized L1 execution target |
+| `metis_da_finalized_last_success_timestamp_seconds` | Unix time of a successful external check in this process, including empty windows |
+| `metis_da_finalized_pending_batches` | Distinct BatchIDs waiting for a Manifest, coverage, local history or a gap |
+| `metis_da_finalized_errors_total{reason}` | Process counter for failed `scan`, `proof`, `history` or `index` operations |
+
+The first six are gauges. H and E appear together after a positive prefix. When Local reaches a previously authenticated Finalized endpoint, the installed view updates both gauges without waiting for another DA poll. Scan and pending count describe the durable index. If publishing its endpoint to the node fails, these gauges can advance while H and E retain their previous values. Target follows each new authenticated L1 observation even during a local retry. It can move ahead of the committed scan. Successful check time appears after the first completed external check. Idle polls do not refresh the timestamp. Compare target minus scan for L1 lag and `metis_consensus_height` minus DA height for L2 lag. If scanned through the target, check proof errors, missing history and matched suffixes waiting on a gap. The worker retries failed windows, alternates the preferred reference between repair rounds and retries failed proofs individually. Backoff starts at six seconds after completion and doubles to five minutes. A repeat with a registration below the scan floor can briefly increase the pending count. Persistent lag behind Local triggers repair even with no new blocks. Check both ELs for log retention and state proofs. Inspect the node logs for BatchID and L1 hash. Backlog changes report missing registrations, queued history checks and matched Batches waiting after a gap. A steady DA height alone does not diagnose a stopped Publisher.
+
 ## Diagnosing a stalled node
 
 1. Check `up` and `changes(metis_consensus_height[5m])` for the same instance. Check `metis_safety_halted` and the active `metis_sync_state`. Compare the local head with the latest remote declaration and its observation time. An installed historical block can have an old protocol timestamp and a recent local advance time.

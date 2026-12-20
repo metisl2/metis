@@ -2857,7 +2857,9 @@ func TestExecutionGovernance(t *testing.T) {
 		t.Fatal("lost execution policy during recovery", err)
 	}
 	f.replica.native = &restored
-	f.replica.publishInstalledView()
+	if err := f.replica.publishInstalledView(); err != nil {
+		t.Fatal(err)
+	}
 	snap.Config.Execution.TargetGasLimit++
 	if _, err := restore(); err == nil || !strings.Contains(err.Error(), "snapshot consensus root mismatch") {
 		t.Fatal("snapshot did not authenticate target", err)

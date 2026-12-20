@@ -15,14 +15,15 @@ import (
 // PublishedAnchorAt matches an independently authenticated execution hash against
 // the publication installed at H. Consensus-only results inherit their last EL block.
 func (n *View) PublishedAnchorAt(height uint64, hash common.Hash) (*protocol.SourcePublication, error) {
-	source, err := n.installedPublication(height)
+	source, err := n.InstalledPublication(height)
 	if err != nil || source == nil || source.ExecutionHash != hash {
 		return nil, err
 	}
 	return source, nil
 }
 
-func (n *View) installedPublication(height uint64) (*protocol.SourcePublication, error) {
+// InstalledPublication returns the CL publication inherited or installed at H.
+func (n *View) InstalledPublication(height uint64) (*protocol.SourcePublication, error) {
 	if height > n.Head().H {
 		return nil, nil
 	}
@@ -67,7 +68,7 @@ func (n *View) OpenExecutionPublication(block *types.Header) (*protocol.SourcePu
 
 // NextDAQuote derives the next candidate's quote using only the installed parent.
 func (n *View) NextDAQuote(height uint64) (*protocol.DAQuote, error) {
-	source, err := n.installedPublication(height)
+	source, err := n.InstalledPublication(height)
 	if err != nil || source == nil {
 		return nil, err
 	}

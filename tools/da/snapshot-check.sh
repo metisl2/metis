@@ -55,6 +55,7 @@ wait "$pid"
 trap - EXIT
 jq -n --slurpfile route "$work/route.json" --arg registered "$checkpoint" --arg accepted "$accepted" --argjson version "$version" '{Route:$route[0],RegisteredID:$registered,HistoryVersion:$version,AcceptedID:$accepted}' > "$run/trust.json"
 export METIS_SNAPSHOT_RUN="$run" METIS_GENESIS_SOURCE_DIR="$work/source"
+go test -count=1 -v ./internal/l1sync -run '^TestDAFinalizedSnapshot$'
 go test -count=1 ./internal/replay -run '^TestSnapshotBatchReplayCursor$'
 go test -race -count=1 -v ./node -run '^Test(FinalizedSnapshot|FinalizedSnapshotSignatureRange|FinalizedStateRotation)$'
 go test -race -count=1 -v ./internal/noderun -run '^TestFinalizedAutomaticStateRotation$'

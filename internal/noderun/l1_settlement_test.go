@@ -26,8 +26,13 @@ import (
 
 func liveSettlementRPC(t *testing.T, s *service, work, dir string) string {
 	t.Helper()
-	s.retention.SettlementRoute = filepath.Join(work, "route.json")
 	s.retention.FinalityEvidence = filepath.Join(work, "accepted-finality")
+	return startSettlementRPC(t, s, work, dir)
+}
+
+func startSettlementRPC(t *testing.T, s *service, work, dir string) string {
+	t.Helper()
+	s.retention.SettlementRoute = filepath.Join(work, "route.json")
 	ctx, cancel := context.WithCancel(t.Context())
 	t.Cleanup(func() {
 		cancel()
@@ -90,23 +95,7 @@ func TestSettlementWithoutBlobAccess(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, ref := range []*l1source.Reference{&a, &b} {
-		upstream, err := url.Parse(ref.BeaconURL)
-		if err != nil {
-			t.Fatal(err)
-		}
-		proxy := httputil.NewSingleHostReverseProxy(upstream)
-		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if strings.HasPrefix(r.URL.Path, "/eth/v1/beacon/blobs/") {
-				t.Error("settlement made a Beacon Blob request")
-				http.Error(w, "Blob unavailable", http.StatusServiceUnavailable)
-				return
-			}
-			proxy.ServeHTTP(w, r)
-		}))
-		t.Cleanup(server.Close)
-		ref.BeaconURL = server.URL
-	}
+	blockBlobDownloads(t, &a, &b)
 	full.l1Primary, full.l1Independent = b, a
 	client, err := gethrpc.DialHTTP(liveSettlementRPC(t, full, work, dir))
 	if err != nil {
@@ -217,5 +206,26 @@ func TestLiveSettlementReorg(t *testing.T) {
 			t.Fatal(ctx.Err())
 		case <-time.After(500 * time.Millisecond):
 		}
+	}
+}
+
+func blockBlobDownloads(t *testing.T, refs ...*l1source.Reference) {
+	t.Helper()
+	for _, ref := range refs {
+		upstream, err := url.Parse(ref.BeaconURL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		proxy := httputil.NewSingleHostReverseProxy(upstream)
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.Contains(r.URL.Path, "/blobs/") || strings.Contains(r.URL.Path, "/blob_sidecars/") {
+				t.Error("settlement made a Beacon Blob request")
+				http.Error(w, "Blob unavailable", http.StatusServiceUnavailable)
+				return
+			}
+			proxy.ServeHTTP(w, r)
+		}))
+		t.Cleanup(server.Close)
+		ref.BeaconURL = server.URL
 	}
 }

@@ -869,7 +869,9 @@ func TestTraceProjectionAtSnapshotParent(t *testing.T) {
 	// Use the H3 checkpoint as the installed snapshot base. The H4 fixture is
 	// the first execution block after it and needs the pending L1 projection.
 	n.useBase(&installedBase{Head: n.head, Source: n.source, Native: *n.native, OriginStorageRoot: n.frozen.OriginStorageRoot})
-	n.publishInstalledView()
+	if err := n.publishInstalledView(); err != nil {
+		t.Fatal(err)
+	}
 	if err := n.ReplayDirectory(ctx, history, 4, nil); err != nil {
 		t.Fatal(err)
 	}

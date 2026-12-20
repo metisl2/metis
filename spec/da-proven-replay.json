@@ -37,6 +37,18 @@
     "fieldPrefixes": ["x & 63", "((x & 192) >> 2) | (y & 15)", "z & 63", "((z & 192) >> 2) | (y >> 4)"],
     "fields": "Prepend each prefix to the corresponding 31-byte tail. Reject either high bit in any prefix, including the first. All decoded bytes beyond encodedLength and all unused groups must be zero."
   },
+  "daFinalized": {
+    "method": "metis_getSettlementHeads",
+    "requiredKey": "daFinalized",
+    "nullable": true,
+    "head": {"uint64": ["H", "E", "Time"], "bytes32": ["BlockID", "ConsensusRoot", "ExecutionHash", "ExecutionRoot"]},
+    "enabled": ["L1References", "History.SettlementRoute"],
+    "prefix": "Higher of validated local DA progress and installed Accepted-finalized including authenticated Snapshot. H0 returns null.",
+    "scan": "Inclusive from max(deployment, prefix CL Published L1Anchor execution number) through authenticated Ethereum finalized. Without prefix use deployment.",
+    "proof": "Verify proxy code, slots 5 and 6, and K(abi.encode(BatchID, uint256(10))) at one authenticated finalized state root. Require exact low blobCount bits.",
+    "coverage": "Union of complete locally matching Replay and AuthList ranges continuous from prefix. Never truncate to Local.H.",
+    "executionTag": false
+  },
   "blobCoverage": {
     "count": "1 + (encodedLength - 1) / 130048, after checking 1 <= encodedLength <= 33292288",
     "width": "nextPowerOfTwo(count)",

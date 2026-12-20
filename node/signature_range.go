@@ -870,8 +870,7 @@ func (n *Node) finishEvidenceRange(ctx context.Context, intent rangeInstallInten
 		return err
 	}
 	n.installedState, n.source, n.frozen, n.verified = work.installedState, work.source, work.frozen, work.verified
-	n.publishInstalledView()
-	return nil
+	return n.publishInstalledView()
 }
 
 func (work *Node) restoreRangeProgress(ctx context.Context, end uint64) error {

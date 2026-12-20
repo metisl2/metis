@@ -157,7 +157,22 @@ Use the `metis-node` image for offline recovery. Run the Accepted evidence utili
 
 ## Settlement observation
 
-Configure the node with its two L1 reference pairs, the approved settlement route, and the finality evidence directory. `metis_getSettlementHeads` exposes the common Ethereum Safe L1 block hash, the locally matched `SafeID` and `FinalizedID`, and their EVM tag mappings. A Safe reorganization can withdraw the tag before the next confirmed observation. The node reads its own L1 references and uses the same installed CL/EL history for both tags.
+Set `L1References` to the two CL/EL reference pairs and `History.SettlementRoute` to the approved deployment route. Provide `History.FinalityEvidence` for Accepted-finalized evidence collection. `metis_getSettlementHeads` exposes the common Ethereum Safe L1 block hash, the locally matched `SafeID` and `FinalizedID`, and their EVM tag mappings. A Safe reorganization can withdraw the tag before the next confirmed observation. The node reads its own L1 references and uses the same installed CL/EL history for both tags.
+
+### Check finalized publication progress
+
+With references and the route configured, the node automatically tracks publication without a Prover, evidence directory, archive, or Blob downloads. The route must include the proxy deployment block. The ELs need historical logs and `eth_getProof` at recent authenticated finalized roots. Set `L2_RPC` to the HTTP RPC endpoint.
+
+```sh
+curl -fsS "$L2_RPC" -H 'Content-Type: application/json' \
+  --data '{"jsonrpc":"2.0","id":1,"method":"metis_getSettlementHeads","params":[]}' |
+  jq -e 'if .error then error(.error.message)
+         elif (.result | has("daFinalized")) then
+           .result | {Local,daFinalized,Accepted,Safe,Finalized,executionTags}
+         else error("missing daFinalized") end'
+```
+
+A null value means tracking is disabled or there is no confirmed positive prefix. Compare `Local.H` with `daFinalized.H`. An H3 gap holds the endpoint at H2 even after H4–5 are published. Filling the gap can advance it directly to H5. The node can report a higher H at the same E. The result is a lower bound on publication. It says nothing about download availability or successful replay. Continue to use the standard tags for settlement confirmation. See [diagnostics](node-observability.md#finalized-da-publication).
 
 ## Replay from the S3 archive
 

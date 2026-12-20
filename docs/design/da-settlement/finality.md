@@ -105,6 +105,7 @@ Live Ethereum execution uses the record on the chosen branch immediately. It doe
 | Progress | Authority |
 | --- | --- |
 | Local | The jointly installed CL/EL Common Head |
+| `daFinalized` | Highest continuous finalized publication coverage matched to local installation |
 | Accepted | A specific L1Settlement record observed on the primary canonical execution view |
 | Safe | The highest Accepted record proved under the common Ethereum Safe execution state root and matched to local installation |
 | Finalized | The highest locally installed Accepted record independently authenticated by Ethereum finality and the approved HistoryRegistry |
@@ -112,6 +113,22 @@ Live Ethereum execution uses the record on the chosen branch immediately. It doe
 The common Safe view inherits the authenticated finalized execution anchor. Each independently operated CL/EL pair caps its view at the fully executed justified checkpoint and its canonical EL Safe header. The verifier pins an execution block hash, verifies the approved proxy account and code against its state root, proves the network, instance and latest height at slots 5, 6 and 4, and opens the complete Accepted record, then confirms the view again. When the latest endpoint cannot be used, authenticate the ordered Manifest preimages against the Accepted BatchCommitment. The first Manifest locates the preceding endpoint. L1 reorganization can withdraw Safe while retaining authenticated finalized evidence.
 
 The standard EVM tags resolve the chosen endpoint to its actual installed execution block, including CL-only endpoints that inherit E. The finalized endpoint is the lower bound for effective Safe. Local matches include BlockID, CL and EL roots, execution hash, and Outbox. A contradiction with authenticated finality halts affected node operations. The native settlement view includes Safe, SafeID, SafeView, Accepted, and Finalized. Settlement proof verification uses the node’s own L1 sources and approved authority.
+
+#### Finalized publication coverage
+
+The [DA worker](../../../internal/l1sync/da.go) takes the higher of its validated durable endpoint and the Finalized record projected onto this installation after identity, Outbox and conflict checks. A locally matched authenticated Snapshot qualifies. Reusing this prefix relies on approved Settlement proofs binding each full mask and all intervening history. A later Accepted record cannot supply an intermediate endpoint.
+
+The [installed view](../../../node/settlement.go) caches the checked Finalized floor, the effective DA endpoint and the next authenticated height above Local. Settlement publication and installation across that height refresh the projection. Installation checks every newly reached authenticated endpoint and reuses previous matches on the same append-only history. An idle poll reads the cached floor. A failed read for a new DA endpoint leaves the previous observation available to RPC, Safe and Accepted updates. If installation reaches a conflicting authenticated Finalized record, the node publishes the committed head as halted and returns the safety halt and any evidence storage error to the installer.
+
+Start at the greater of the proxy deployment block and the CL Published L1Anchor execution number at the prefix, inclusive. With no prefix start at deployment. A CL-only endpoint inherits the installed execution publication. Later Batches may already have been published before acceptance. Neither the acceptance block, the EL Applied L1Origin nor the latest local publication determines the start.
+
+Scan through the authenticated dual-reference finalized execution tip. The [bitmap proof](publication.md#72-authenticated-blob-coverage) may use a newer authenticated root covering the entire window. For each canonical Manifest independently, require one supported scheduled version, legal height and Open execution-time bounds and the installed parent and tail BlockIDs. Fold every unsigned ReplayRecord in order using the local schedule and compare both commitments and both Open times. Bound the walk by the minimum record size and the accumulated expanded byte lower bound. An unavailable prefix across a Snapshot leaves the entire Batch pending.
+
+Merge verified intervals by increasing start H while the next start minus one is at most the current endpoint. Preserve disjoint suffixes and never truncate a Batch at Local. Retain confirmed progress on transient failures. See the [durable index](../../../storage/README.md#settlement-observations).
+
+A repeat may refer to a registration below the scan floor. A successful search for that BatchID through a fixed target can retire an unresolved lookup. Keep failed windows and known partial Manifests. A new publication can trigger another lookup. Gaps and persistent lag behind Local trigger bounded forward sweeps over all registrations, alternating the preferred EL even on a fixed target. A full sweep retires missing registrations only through its fixed target. Hints observed above that target remain pending. A registration queues a fresh proof. An empty window grants no coverage.
+
+Log omissions may understate progress. Only independent recovery verifies that the posted bytes decode to the declared history and are retrievable.
 
 ### 13.2 Independent official DA replay
 

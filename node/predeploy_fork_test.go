@@ -194,7 +194,9 @@ func restoreForkBase(t *testing.T, n *Node) {
 	}
 	n.useBase(base)
 	n.historyBase = base
-	n.publishInstalledView()
+	if err := n.publishInstalledView(); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestPredeployForkHistory(t *testing.T) {

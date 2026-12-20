@@ -93,14 +93,27 @@ func TestHistoricalAcceptedAcrossUpgrades(t *testing.T) {
 		}
 		return raw, crypto.Keccak256Hash(crypto.Keccak256([]byte("METIS_ACCEPTED_V1")), r.Network[:], r.Instance[:], raw)
 	}
+	batch, bitmapSlot := word(37), word(10)
+	storage[crypto.Keccak256Hash(batch[:], bitmapSlot[:])] = word(3)
+	publication := func(root common.Hash) {
+		t.Helper()
+		ids := []common.Hash{batch}
+		_, proof := proxyOpening(t, r.Address, r.ProxyCodeHash, storage, checkpoint.PublicationProofSlots(ids))
+		got, err := checkpoint.VerifyPublicationsAt(root, r, ids, proof)
+		if err != nil || got[batch] != word(3) {
+			t.Fatal("lost publication across implementation change", got, err)
+		}
+	}
 	p1, p2 := word(71), word(72)
 	first, id1 := add(1, p1)
 	oldRoot, old := proxyOpening(t, r.Address, r.ProxyCodeHash, storage, checkpoint.AcceptedProofSlots(1))
+	publication(oldRoot)
 	storage[implementation], storage[word(4)] = word(16), word(2)
 	version, routes := word(3), word(7)
 	storage[crypto.Keccak256Hash(version[:], routes[:])] = word(17)
 	second, id2 := add(2, p2)
 	newRoot, current := proxyOpening(t, r.Address, r.ProxyCodeHash, storage, checkpoint.AcceptedProofSlots(2))
+	publication(newRoot)
 	_, replay := proxyOpening(t, r.Address, r.ProxyCodeHash, storage, checkpoint.AcceptedProofSlots(1))
 	_, cursor := proxyOpening(t, r.Address, r.ProxyCodeHash, storage, checkpoint.AcceptedProofSlots(0))
 	if !slices.Equal(checkpoint.AcceptedProofSlots(0), []common.Hash{word(5), word(6), word(4)}) || len(old.StorageProof) != 14 {

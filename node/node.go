@@ -64,6 +64,7 @@ type installedBackend struct {
 
 // History binds one published state to the node's history backend.
 type History struct {
+	da daProjection
 	installedState
 	*installedBackend
 	logIndex     *filtermaps.FilterMaps
@@ -119,10 +120,15 @@ func (n *Node) History() *History {
 	return &view
 }
 
-func (n *Node) publishInstalledView() {
+func (n *Node) publishInstalledView() error {
+	var haltErr error
 	if n.runtime != nil {
 		view := History{installedState: n.installedState, installedBackend: n.installedBackend, sourceStatus: n.SourceStatus(), halted: n.halted}
-		previous := n.runtime.published.Swap(&view)
+		previous := n.runtime.published.Load()
+		if previous != nil {
+			haltErr = n.refreshDA(&view, previous.da)
+		}
+		n.runtime.published.Store(&view)
 		if n.runtime.metrics != nil && (previous == nil || previous.head != view.head) {
 			var jailUntil []uint64
 			for _, index := range view.native.Registered {
@@ -144,6 +150,7 @@ func (n *Node) publishInstalledView() {
 			}
 		}
 	}
+	return haltErr
 }
 
 func (n *History) ExecutionHeight() uint64 { return n.head.E }
@@ -264,7 +271,9 @@ func loadNodeState(ctx context.Context, image *genesis.Image, cl *pebble.Databas
 	if err = n.restore(ctx); err != nil {
 		return nil, errors.Join(err, n.Close())
 	}
-	n.publishInstalledView()
+	if err := n.publishInstalledView(); err != nil {
+		return nil, errors.Join(err, n.Close())
+	}
 	return n, nil
 }
 
@@ -736,11 +745,11 @@ func (n *Node) publish(next transition, plan common.Hash, replay *protocol.Repla
 	n.observed = nil
 	next.native.Tree.EndTrace()
 	n.advance(next)
-	n.publishInstalledView()
+	err = n.publishInstalledView()
 	if n.afterSync != nil {
 		n.afterSync("published")
 	}
-	return nil
+	return err
 }
 
 // PruneWitnesses removes only the served witness bytes at verified installed heights.
@@ -860,6 +869,10 @@ func (n *History) replayedNode(ctx context.Context, height uint64) (*Node, error
 }
 
 func (n *Node) InstalledView() *chainview.View { return n.History().readView() }
+
+func (v *History) InstalledPublication(height uint64) (*protocol.SourcePublication, error) {
+	return v.readView().InstalledPublication(height)
+}
 
 func (v *History) readView() *chainview.View {
 	var base *chainview.SourceBase

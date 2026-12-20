@@ -7,7 +7,9 @@ mkdir -p build
 work=$(mktemp -d build/replay-da.XXXXXX)
 export COMPOSE_PROJECT_NAME="metis-da-$(basename "$work" | tr '[:upper:].' '[:lower:]-')"
 server=
+observer=
 cleanup(){
+  if [[ -n "$observer" ]]; then kill "$observer" 2>/dev/null || true; wait "$observer" || true; fi
   if [[ -n "$server" ]]; then kill "$server" 2>/dev/null || true; wait "$server" 2>/dev/null || true; fi
   docker compose -p "$COMPOSE_PROJECT_NAME" -f tools/l1/compose.yaml --profile da down --volumes
 }
@@ -49,27 +51,68 @@ server=$!
 until [[ -s "$work/listen" ]]; do kill -0 "$server"; sleep 0.1; done
 api="http://$(cat "$work/listen")"
 source tools/da/publisher.sh
-first=$(jq -r .ID "$work/first.json")
+# The verifier gets neither the Publisher database nor its archive configuration.
+reader="$PWD/$work/observer"
+mkdir "$reader"
+cp -R "$work"/{source,history,sources.json,route.json} "$reader/"
+go test -c -o "$reader/observer.test" ./internal/noderun
+start_reader(){
+  rm -f "$reader/stop" "$reader/ready.json"
+  (cd internal/noderun && exec env -u AWS_ACCESS_KEY_ID -u AWS_SECRET_ACCESS_KEY -u METIS_DA_ARCHIVE_CONFIG \
+    METIS_DA_OBSERVER="$reader" METIS_DA_RESTART="${1:-}" "$reader/observer.test" -test.timeout=45m -test.run '^TestDAFinalizedObserver$' -test.v) &
+  observer=$!
+  until [[ -s "$reader/ready.json" ]]; do kill -0 "$observer"; sleep 0.2; done
+}
+stop_reader(){
+  touch "$reader/stop"
+  wait "$observer"
+  observer=
+}
+start_reader
+node tools/da/check-finalized.mjs "$work" 1
+first=$(jq -er .ID "$work/first.json")
 first_tx=$(publish_position publisher "$first" 0 "$api")
 [[ $(publish_position publisher "$first" 0 "$api") == "$first_tx" ]]
+node tools/da/check-finalized.mjs "$work" 2
 "${archive_request[@]}" -X PUT "$archive_endpoint/replay-mirror" >/dev/null
 jq '. + [.[0] | .Bucket="replay-mirror"]' "$METIS_DA_ARCHIVE_CONFIG" > "$work/replicas.json"
 METIS_DA_ARCHIVE_CONFIG="$work/replicas.json" bash tools/da/reorg-check.sh "$work" "$first" "$api"
-partial=
-while IFS= read -r batch; do
-  id=$(jq -r .ID <<< "$batch")
-  count=$(jq '.BlobVersionedHashes|length' <<< "$batch")
-  if (( count > 1 )); then
-    # Withhold position zero and exercise a carrier from a second publisher.
-    publish_position relay "$id" 1 "$api" > "$work/partial.tx"
-    if [[ -z "$partial" ]]; then partial=$(cat "$work/partial.tx"); fi
-  fi
-  publish_position publisher "$id" all "$api" > "$work/$id.publication.json"
-  jq -e --argjson count "$count" '.covered==$count and (.carriers|map(.count)|add)==$count' "$work/$id.publication.json" >/dev/null
-  if (( count==9 )); then
-    jq -e '(.carriers|map(.count))==[1,1,6,1] and (.carriers[1].local|not)' "$work/$id.publication.json" >/dev/null
-  fi
-done < "$work/tail.jsonl"
+middle=$(jq -ers 'select(length==2 and (.[0].BlobVersionedHashes|length)==9) | .[0].ID' "$work/tail.jsonl")
+tail=$(jq -ers '.[1].ID' "$work/tail.jsonl")
+partial=$(publish_position relay "$middle" 1 "$api")
+echo "$partial" > "$work/partial.tx"
+publish_position publisher "$middle" 2 "$api" "" "" 7 > "$work/partial.json"
+jq -e '.covered==7' "$work/partial.json" >/dev/null
+node tools/da/check-finalized.mjs "$work" 3
+tail_count=$(jq -ers '.[1].BlobVersionedHashes | length' "$work/tail.jsonl")
+if (( tail_count > 1 )); then
+  publish_position relay "$tail" 1 "$api" > "$work/tail-relay.tx"
+fi
+publish_position publisher "$tail" all "$api" > "$work/$tail.publication.json"
+jq -e --argjson count "$tail_count" '
+  .count==$count and .covered==$count and (.carriers|map(.count)|add)==$count and
+  ($count==1 or any(.carriers[]; .offset==1 and .local==false))
+' "$work/$tail.publication.json" >/dev/null
+node tools/da/check-finalized.mjs "$work" 4
+publish_position publisher "$middle" 0 "$api" > "$work/completion.tx"
+node tools/da/check-finalized.mjs "$work" 5
+el=$(jq -er .el0 "$work/sources.json")
+sender=$(jq -er .Domain.Sender "$work/publisher.account.json")
+nonce=$(cast nonce "$sender" --block pending --rpc-url "$el")
+publish_position publisher "$middle" all "$api" > "$work/$middle.publication.json"
+jq -e '.covered==9 and (.carriers|map(.count))==[1,1,6,1] and (.carriers[1].local|not)' "$work/$middle.publication.json" >/dev/null
+test "$(cast nonce "$sender" --block pending --rpc-url "$el")" = "$nonce"
+stop_reader
 kill "$server"; wait "$server" || true; server=
+"${archive_compose[@]}" stop da-archive
+start_reader offline
+node tools/da/check-finalized.mjs "$work" 6
+stop_reader
+jq -se 'map(.stage)==[1,2,3,4,5,6]' "$work"/da-stage-{1..6}.json >/dev/null
+echo 'DA finalized stages 1-6 passed'
+"${archive_compose[@]}" start da-archive
+# Docker may assign a different host port when the archive restarts.
+unset METIS_DA_ARCHIVE_CONFIG
+source tools/da/archive-fixture.sh "$work"
 last=$(bash tools/da/follow-check.sh "$work")
 node tools/da/verify-live.mjs "$work" "$partial" "$last"

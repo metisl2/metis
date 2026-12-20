@@ -45,7 +45,13 @@ metis_recovery_round 3
 # HELP metis_signature_pruned_through_height End height of the last finalized settlement range whose signatures were fully pruned.
 # TYPE metis_signature_pruned_through_height gauge
 metis_signature_pruned_through_height 0
-`), "metis_recovery_round", "metis_signature_pruned_through_height")
+`), "metis_recovery_round", "metis_signature_pruned_through_height",
+			// No settlement route is configured. Even zero-valued DA
+			// counters and pending counts must be absent.
+			"metis_da_finalized_height", "metis_da_finalized_execution_height",
+			"metis_da_finalized_scan_height", "metis_da_finalized_target_height",
+			"metis_da_finalized_last_success_timestamp_seconds",
+			"metis_da_finalized_pending_batches", "metis_da_finalized_errors_total")
 	}()
 	select {
 	case err := <-done:

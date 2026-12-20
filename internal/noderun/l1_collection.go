@@ -59,6 +59,7 @@ func (s *service) startL1Settlement(ctx context.Context, dir string) error {
 	s.settlement = syncer
 	s.workers.Go(func() { s.pollL1Settlement(ctx, "settlement", syncer.PollSettlement) })
 	s.workers.Go(func() { s.pollL1Settlement(ctx, "safe settlement", syncer.PollSafe) })
+	s.workers.Go(func() { s.pollL1Settlement(ctx, "DA publication", syncer.PollDA) })
 	return nil
 }
 

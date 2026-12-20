@@ -29,13 +29,19 @@ func request(ctx context.Context, fn func(context.Context) error) error {
 	return fn(ctx)
 }
 
+type settlementNode interface {
+	History() *node.History
+	PublishSettlement(protocol.SettlementView) error
+	HaltSettlement([]byte) error
+}
+
 type Sync struct {
 	route                route
 	evidence             string
 	authority            l1source.Authority
 	primary, independent l1source.Reference
 	source               *l1source.Archive
-	node                 *node.Node
+	node                 settlementNode
 	openHistory          func() (*node.History, func())
 	db                   *pebble.Database
 
@@ -45,7 +51,8 @@ type Sync struct {
 
 	safe      l1Point
 	safeLocal protocol.Head
-	canonical l1Point // owned by PollSettlement
+	canonical l1Point   // owned by PollSettlement
+	da        daTracker // owned by PollDA after startup
 }
 
 func Open(dir, routeFile, evidence string, image *genesis.Image, n *node.Node, source *l1source.Archive, pin *sync.RWMutex, primary, independent l1source.Reference) (*Sync, error) {
@@ -76,6 +83,13 @@ func Open(dir, routeFile, evidence string, image *genesis.Image, n *node.Node, s
 	}
 	if err := s.restore(); err != nil {
 		return nil, errors.Join(err, db.Close())
+	}
+	s.da.schedule = image.Schedule
+	if err := s.publish(func(v *protocol.SettlementView) { v.DATracking = true }); err != nil {
+		return nil, errors.Join(err, db.Close())
+	}
+	if err := s.restoreDA(); err != nil {
+		s.da.failure(context.Background(), daIndexError, err)
 	}
 	return s, nil
 }

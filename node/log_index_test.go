@@ -73,7 +73,9 @@ func TestLogIndexSnapshotContinuation(t *testing.T) {
 	base := n.head
 	n.useBase(&installedBase{Head: base, Source: n.source, Native: *n.native, OriginStorageRoot: n.frozen.OriginStorageRoot})
 	n.historyBase = n.base
-	n.publishInstalledView()
+	if err := n.publishInstalledView(); err != nil {
+		t.Fatal(err)
+	}
 	rawdb.DeleteReceipts(n.el, base.ExecutionHash, base.E)
 	n.StartLogIndex()
 	install()

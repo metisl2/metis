@@ -238,11 +238,11 @@ func (n *Node) installSnapshot(s *chainsnapshot.Snapshot, trust chainsnapshot.Tr
 	}
 	n.useBase(b)
 	n.historyBase = b
-	n.publishInstalledView()
+	err = n.publishInstalledView()
 	if n.afterSync != nil {
 		n.afterSync("published")
 	}
-	return nil
+	return err
 }
 
 // Complete the off-chain key store before publishing a snapshot's CommonHead.

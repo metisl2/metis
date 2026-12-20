@@ -195,14 +195,23 @@ func (s SettledManifests) Claims(schedule protocol.Schedule) (SettlementClaims, 
 	replays := make([]common.Hash, len(s))
 	bitmaps := make([]common.Hash, len(s))
 	for i, m := range s {
-		count := m.BlobCount()
-		if count == 0 {
+		mask, ok := m.PublicationMask()
+		if !ok {
 			return result, errors.New("invalid settlement Blob extent")
 		}
-		all := new(big.Int).Lsh(big.NewInt(1), uint(count))
-		bitmaps[i] = common.BigToHash(all.Sub(all, big.NewInt(1)))
+		bitmaps[i] = mask
 		replays[i] = m.ReplayCommitment
 	}
 	span := s.Span().Packed().Range
 	return SettlementClaims{id, replayCommitment(replays), publicationCommitment(span, bitmaps), span}, nil
+}
+
+// PublicationMask is the exact Solidity bitmap for a complete Batch.
+func (m BatchManifest) PublicationMask() (common.Hash, bool) {
+	count := m.BlobCount()
+	if count == 0 {
+		return common.Hash{}, false
+	}
+	all := new(big.Int).Lsh(big.NewInt(1), uint(count))
+	return common.BigToHash(all.Sub(all, big.NewInt(1))), true
 }

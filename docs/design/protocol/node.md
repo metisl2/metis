@@ -116,6 +116,8 @@ Report local signed H, jointly installed H, actual E, and Accepted, Safe and Fin
 
 
 
+`metis_getSettlementHeads` always includes `daFinalized`. With two L1 references and a Settlement route, this is the highest [continuous publication endpoint](../da-settlement/finality.md#finalized-publication-coverage) confirmed in the same installed view. It returns the full local Head with numeric `H`, `E`, `Time` and 32-byte `BlockID`, `ConsensusRoot`, `ExecutionHash`, `ExecutionRoot`. It is null when disabled or before a positive H is confirmed. An enabled node reports at least its locally matched Finalized Head, including an authenticated Snapshot, and never exceeds Local.H. There is no ordering with Safe. A CL-only result can advance H while retaining E and its hash. No execution tag uses this field.
+
 `metis_getSettlementHeads` returns `executionTags.safe` and `executionTags.finalized` in the same installed view. The `number` for each item represents the hexadecimal count of execution height E, and the `hash` is the corresponding execution block hash. Tags without a valid anchor are denoted as `null`. `safe.source` takes either `safeSettlement` or `finalizedSettlement`, selected based on the consensus height H of the valid anchor; if H is the same, the latter is chosen. CL-only can change the source while maintaining the same execution block.
 
 

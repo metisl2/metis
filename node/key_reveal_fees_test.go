@@ -705,7 +705,9 @@ func TestKeyRevealExpiry(t *testing.T) {
 	}
 	restored.useBase(base)
 	restored.historyBase = base
-	restored.publishInstalledView()
+	if err := restored.publishInstalledView(); err != nil {
+		t.Fatal(err)
+	}
 	if rec := requestAt(t, restored.native, creationSeq); rec.Status != state.PendingKey || rec.ExpiresAtH != 4 {
 		t.Fatalf("snapshot lost the authenticated due request: %+v", rec)
 	}

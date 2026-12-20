@@ -74,6 +74,7 @@ func TestSettlementViewMatchesInstalledLineage(t *testing.T) {
 	defer func() { _ = n.Close() }()
 	history := t.TempDir()
 	testarchive.Extract(t, "../spec/testvectors/consensus-history.tar.gz", history)
+	var pinned *History
 	var heads []protocol.Head
 	for h := 1; h <= 3; h++ {
 		data, err := os.ReadFile(filepath.Join(history, strconv.Itoa(h)+".ssz"))
@@ -84,6 +85,12 @@ func TestSettlementViewMatchesInstalledLineage(t *testing.T) {
 			t.Fatal(err)
 		}
 		heads = append(heads, n.Head())
+		if h == 2 {
+			if err := n.PublishSettlement(protocol.SettlementView{Network: n.image.NetworkInstanceID(), Genesis: n.image.Commitments.GenesisBlockID, Instance: common.Hash{2}, DATracking: true, DAFinalized: &heads[0]}); err != nil {
+				t.Fatal(err)
+			}
+			pinned = n.History()
+		}
 	}
 	if heads[0].ExecutionHash != heads[2].ExecutionHash || heads[0].BlockID == heads[2].BlockID {
 		t.Fatal("fixture must contain inherited execution")
@@ -98,6 +105,76 @@ func TestSettlementViewMatchesInstalledLineage(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	write()
+	t.Run("install across authenticated endpoints", func(t *testing.T) {
+		behind := installed(t, t.TempDir(), n.image)
+		defer func() { _ = behind.Close() }()
+		if err := behind.ReplayDirectory(t.Context(), history, 2, nil); err != nil {
+			t.Fatal(err)
+		}
+		earlier := protocol.FinalizedRange{ID: common.Hash{1}, Head: heads[0]}
+		later := protocol.FinalizedRange{ID: common.Hash{3}, Head: heads[2]}
+		if err := behind.PublishSettlement(protocol.SettlementView{
+			Network: view.Network, Genesis: view.Genesis, Instance: view.Instance, DATracking: true,
+			Finalized: &later.Head, FinalizedID: later.ID, FinalizedRecords: []protocol.FinalizedRange{earlier, later},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if h := behind.History().PublishedDAHead(); h == nil || *h != earlier.Head {
+			t.Fatal("wrong floor before install", h)
+		}
+		// H1 has already been checked. Reaching H3 only requires the
+		// newly installed endpoint, even if the old row cannot be read.
+		if err := behind.cl.Delete(storage.ReplayKey(1)); err != nil {
+			t.Fatal(err)
+		}
+		if err := behind.ReplayDirectory(t.Context(), history, 3, nil); err != nil {
+			t.Fatal(err)
+		}
+		if h := behind.History().PublishedDAHead(); h == nil || *h != later.Head {
+			t.Fatal("reopened historical finality during install", h)
+		}
+	})
+	t.Run("conflicting future finality", func(t *testing.T) {
+		behind := installed(t, t.TempDir(), n.image)
+		defer func() { _ = behind.Close() }()
+		if err := behind.ReplayDirectory(t.Context(), history, 2, nil); err != nil {
+			t.Fatal(err)
+		}
+		wrong := heads[2]
+		wrong.BlockID[0] ^= 1
+		record := protocol.FinalizedRange{ID: common.Hash{3}, Head: wrong}
+		if err := behind.PublishSettlement(protocol.SettlementView{
+			Network: view.Network, Genesis: view.Genesis, Instance: view.Instance, DATracking: true,
+			Finalized: &wrong, FinalizedID: record.ID, FinalizedRecords: []protocol.FinalizedRange{record},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		err := behind.ReplayDirectory(t.Context(), history, 3, nil)
+		got := behind.History()
+		if !errors.Is(err, consensus.ErrSafetyHalt) || !got.Halted() || got.Head() != heads[2] || got.PublishedDAHead() != nil {
+			t.Fatalf("expected installed H3 with safety halt, got H%d halted=%v err=%v", got.Head().H, got.Halted(), err)
+		}
+		evidence, err := storage.ReadConflictEvidence(behind.cl)
+		var conflict protocol.SettlementView
+		if err != nil || json.Unmarshal(evidence, &conflict) != nil || conflict.FinalizedID != record.ID || conflict.Finalized == nil || *conflict.Finalized != wrong {
+			t.Fatal("missing authenticated conflict evidence", err)
+		}
+	})
+	t.Run("DA history read failure", func(t *testing.T) {
+		checkDAHistoryFailure(t, n, view, heads)
+	})
+	view.DATracking = true
+	view.DAFinalized = &heads[2]
+	write()
+	if old, err := pinned.SettlementView(); err != nil || old.DAFinalized == nil || *old.DAFinalized != heads[1] {
+		t.Fatalf("pinned finality floor: %+v %v", old, err)
+	}
+	if latest, err := n.History().SettlementView(); err != nil || latest.DAFinalized == nil || *latest.DAFinalized != heads[2] {
+		t.Fatalf("lost higher DA: %+v %v", latest, err)
+	}
+	view.DATracking = false
+	view.DAFinalized = nil
 	write()
 	got, err := n.SettlementView()
 	if err != nil || got.Safe == nil || got.Safe.H != 3 || got.Finalized == nil || *got.Finalized != localFinalized.Head || got.FinalizedID != localFinalized.ID || got.Accepted.H != 5 {
@@ -152,7 +229,7 @@ func TestSnapshotHistoricalAcceptedIDConflict(t *testing.T) {
 	}
 	tip := n.Head()
 	fromSnapshot, err := n.SettlementView()
-	if err != nil || fromSnapshot.Safe != nil || fromSnapshot.Finalized == nil || *fromSnapshot.Finalized != base.Head {
+	if err != nil || fromSnapshot.DAFinalized != nil || fromSnapshot.Safe != nil || fromSnapshot.Finalized == nil || *fromSnapshot.Finalized != base.Head {
 		t.Fatalf("snapshot must only establish its own finalized anchor: %+v, %v", fromSnapshot, err)
 	}
 	other := common.Hash{4}
@@ -247,4 +324,64 @@ func TestSettlementIgnoresExternalView(t *testing.T) {
 	if err != nil || view.Finalized != nil || n.Halted() {
 		t.Fatalf("external index reached the verification seam: %+v, %v", view, err)
 	}
+}
+
+func checkDAHistoryFailure(t *testing.T, n *Node, view protocol.SettlementView, heads []protocol.Head) {
+	t.Helper()
+	view.DATracking = true
+	view.Finalized, view.FinalizedID = &heads[0], common.Hash{9}
+	view.FinalizedRecords = []protocol.FinalizedRange{{ID: view.FinalizedID, Head: heads[0]}}
+	write := func() {
+		t.Helper()
+		if err := n.PublishSettlement(view); err != nil {
+			t.Fatal(err)
+		}
+	}
+	unavailable := func(height uint64, check func()) {
+		t.Helper()
+		key := storage.ReplayKey(height)
+		data, err := n.cl.Get(key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := n.cl.Delete(key); err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			if err := n.cl.Put(key, data); err != nil {
+				t.Fatal(err)
+			}
+		}()
+		check()
+	}
+	write()
+	unavailable(1, func() {
+		floor, id, err := n.History().DAFloor()
+		if err != nil || floor == nil || *floor != heads[0] || id != view.FinalizedID {
+			t.Fatal("idle poll reopened finalized history", floor, id, err)
+		}
+	})
+	unavailable(2, func() {
+		next := view
+		next.DAFinalized = &heads[1]
+		if err := n.PublishSettlement(next); err == nil {
+			t.Fatal("published an unchecked DA endpoint")
+		}
+		view.Accepted, view.AcceptedID = &heads[2], common.Hash{8}
+		write()
+		got, err := n.History().SettlementView()
+		if err != nil || got.DAFinalized == nil || *got.DAFinalized != heads[0] || got.AcceptedID != view.AcceptedID || n.History().Halted() {
+			t.Fatal(got, err)
+		}
+	})
+	view.DAFinalized = &heads[1]
+	write()
+	unavailable(2, func() {
+		view.SafeID = common.Hash{7}
+		write()
+		got, err := n.History().SettlementView()
+		if err != nil || got.DAFinalized == nil || *got.DAFinalized != heads[1] || got.SafeID != view.SafeID || got.FinalizedID != view.FinalizedID || n.History().Halted() {
+			t.Fatal(got, err)
+		}
+	})
 }

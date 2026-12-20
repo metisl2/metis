@@ -238,7 +238,7 @@ func (n *Node) PublishStateRotation(ctx context.Context, r *StateRotation) (func
 	}
 	old := n.installedBackend
 	n.installedBackend = r.working.installedBackend
-	n.publishInstalledView()
+	publishErr := n.publishInstalledView()
 	r.dir = ""
 	cleanup := func() error {
 		closeErr := storage.ClosePathState(old.stateDB, old.trie)
@@ -247,7 +247,7 @@ func (n *Node) PublishStateRotation(ctx context.Context, r *StateRotation) (func
 		}
 		return os.RemoveAll(old.stateDir) // #nosec G703 -- retired state generation, with readers drained.
 	}
-	return cleanup, syncErr
+	return cleanup, errors.Join(syncErr, publishErr)
 }
 
 // Sync the freezer and Pebble directory entries before making their

@@ -597,7 +597,9 @@ func TestCommonHeadRPCVisibility(t *testing.T) {
 	n.head.E = block.NumberU64()
 	n.head.ExecutionHash = block.Hash()
 	n.head.ExecutionRoot = staged.Root
-	n.publishInstalledView()
+	if err := n.publishInstalledView(); err != nil {
+		t.Fatal(err)
+	}
 	if err := client.CallContext(t.Context(), &logs, "eth_getLogs", logFilter); err == nil || !strings.Contains(err.Error(), "receipts unavailable") {
 		t.Fatalf("missing installed receipts: %v", err)
 	}
@@ -698,7 +700,9 @@ func TestPoolBidCandidateLimits(t *testing.T) {
 					rawdb.WriteHeader(n.el, genesis)
 					n.head.ExecutionHash = genesis.Hash()
 					rawdb.WriteCanonicalHash(n.el, n.head.ExecutionHash, n.head.E)
-					n.publishInstalledView()
+					if err := n.publishInstalledView(); err != nil {
+						t.Fatal(err)
+					}
 				}
 			}
 			if tc.targetBytes != 0 {

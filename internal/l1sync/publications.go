@@ -172,7 +172,11 @@ func verifyExecutionBlock(h *types.Header, opened executionBlock) error {
 }
 
 func (b *batch) publicationSlice(log types.Log) (offset, count int, err error) {
-	if len(log.Topics) != 2 || log.Topics[0] != daPublished || log.Topics[1] != b.id || len(log.Data) != 2*common.HashLength {
+	return publicationExtent(log, b.id, b.manifest.BlobCount())
+}
+
+func publicationExtent(log types.Log, id common.Hash, limit int) (offset, count int, err error) {
+	if len(log.Topics) != 2 || log.Topics[0] != daPublished || log.Topics[1] != id || len(log.Data) != 2*common.HashLength {
 		return 0, 0, errors.New("invalid DA publication log")
 	}
 	values, err := publicationLogArgs.Unpack(log.Data)
@@ -180,7 +184,7 @@ func (b *batch) publicationSlice(log types.Log) (offset, count int, err error) {
 		return 0, 0, err
 	}
 	start, size := values[0].(uint32), values[1].(uint32)
-	if size == 0 || int64(start)+int64(size) > int64(b.manifest.BlobCount()) {
+	if size == 0 || int64(start)+int64(size) > int64(limit) {
 		return 0, 0, errors.New("DA publication is outside manifest positions")
 	}
 	return int(start), int(size), nil

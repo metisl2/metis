@@ -662,7 +662,9 @@ func TestKeyRevealFeeAtNormalSnapshot(t *testing.T) {
 	}
 	n.useBase(base)
 	n.historyBase = base
-	n.publishInstalledView()
+	if err := n.publishInstalledView(); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := n.InstalledView().InstalledHeadAt(head.H - 1); err == nil {
 		t.Fatal("snapshot must hide pre-anchor history")
 	}

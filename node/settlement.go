@@ -9,6 +9,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
 
+	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/protocol"
 )
 
@@ -21,14 +22,27 @@ type settlementBackend struct {
 func (n *Node) PublishSettlement(view protocol.SettlementView) error {
 	n.Coordinator().Lock()
 	defer n.Coordinator().Unlock()
-	history := n.History()
-	backend := *history.installedBackend
-	backend.settlement.onConflict = n.haltOnConflict
-	history.installedBackend = &backend
-	if _, err := history.projectSettlement(view); err != nil {
+	history := *n.runtime.published.Load()
+	projected, err := n.projectUnderCoordinator(history, view)
+	if err != nil {
 		return err
 	}
+	// Installed history is append-only for this process. Validate a new DA
+	// endpoint once, without adding a fallible history read to RPC or to
+	// publication of subsequent Safe and Accepted observations.
+	if h := projected.DAFinalized; h != nil && h != projected.Finalized && h != history.da.head {
+		if h.H == 0 || !history.hasConsensusHeight(h.H) {
+			return errors.New("DA endpoint outside installed history")
+		}
+		got, err := history.Records().InstalledHeadAt(h.H)
+		if err != nil || got != *h {
+			return errors.Join(err, errors.New("DA endpoint differs from installed history"))
+		}
+	}
+	view.DAFinalized = projected.DAFinalized
+	history.cacheDA(view, projected)
 	history.settlement.current.Store(&view)
+	n.runtime.published.Store(&history)
 	return nil
 }
 
@@ -90,6 +104,11 @@ func (n *History) projectSettlement(view protocol.SettlementView) (protocol.Sett
 		view.AcceptedID = common.Hash{}
 	}
 	view.Accepted = candidate
+	if !view.DATracking {
+		view.DAFinalized = nil
+	} else {
+		view.DAFinalized = n.daHead(view)
+	}
 	return view, nil
 }
 
@@ -292,4 +311,96 @@ func (n *History) InstalledOutbox(h protocol.Head) (protocol.OutboxCheckpoint, e
 		return c, errors.New("execution request opening mismatch")
 	}
 	return protocol.OutboxFromRequests(requests, domain)
+}
+
+// daHead projects an enabled observation into this pinned installation.
+func (n *History) daHead(view protocol.SettlementView) *protocol.Head {
+	best := view.Finalized
+	for _, h := range []*protocol.Head{view.DAFinalized, n.da.head} {
+		if h != nil && n.hasConsensusHeight(h.H) && (best == nil || h.H > best.H) {
+			best = h
+		}
+	}
+	return best
+}
+
+// The caller already serializes installation and conflict handling.
+func (n *Node) projectUnderCoordinator(h History, v protocol.SettlementView) (protocol.SettlementView, error) {
+	backend := *h.installedBackend
+	backend.settlement.onConflict = n.haltOnConflict
+	h.installedBackend = &backend
+	return h.projectSettlement(v)
+}
+
+// Keep the authenticated floor separate from the possibly higher DA head.
+// Only the next not-yet-installed Finalized record can change this projection
+// between verifier publications.
+type daProjection struct {
+	head, floor *protocol.Head
+	id          common.Hash
+	next        uint64
+}
+
+func (d daProjection) due(height uint64) bool { return d.next != 0 && height >= d.next }
+
+// Recheck an authenticated endpoint when Local reaches it. A transient
+// read failure retains the previous projection and leaves the retry due.
+func (n *Node) refreshDA(view *History, previous daProjection) error {
+	view.da = previous
+	if !previous.due(view.head.H) {
+		return nil
+	}
+	raw := view.settlement.current.Load()
+	// Earlier records already matched this append-only lineage. Check every
+	// newly installed record, including intermediate endpoints in a range.
+	update := protocol.SettlementView{
+		Network: raw.Network, Genesis: raw.Genesis, Instance: raw.Instance,
+		Finalized: raw.Finalized, FinalizedID: raw.FinalizedID, DATracking: true,
+	}
+	for _, r := range raw.FinalizedRecords {
+		if r.Head.H >= previous.next && r.Head.H <= view.head.H {
+			update.FinalizedRecords = append(update.FinalizedRecords, r)
+		}
+	}
+	projected, err := n.projectUnderCoordinator(*view, update)
+	if errors.Is(err, consensus.ErrSafetyHalt) {
+		// The new Head is durable. Publish it as halted and return the
+		// conflict, including any failure to persist the evidence.
+		view.halted = true
+		return err
+	}
+	if err == nil {
+		view.cacheDA(*raw, projected)
+	}
+	return nil
+}
+
+func (h *History) cacheDA(raw, projected protocol.SettlementView) {
+	h.da = daProjection{}
+	if !raw.DATracking {
+		return
+	}
+	h.da = daProjection{head: projected.DAFinalized, floor: projected.Finalized, id: projected.FinalizedID}
+	if raw.Finalized == nil || raw.Finalized.H <= h.head.H {
+		return
+	}
+	h.da.next = raw.Finalized.H
+	for _, r := range raw.FinalizedRecords {
+		if r.Head.H > h.head.H && r.Head.H < h.da.next {
+			h.da.next = r.Head.H
+		}
+	}
+}
+
+// PublishedDAHead is the effective DA projection for this installation.
+func (h *History) PublishedDAHead() *protocol.Head { return h.da.head }
+
+// DAFloor reopens history only if a newly installed endpoint could not be
+// projected at installation time. A subsequent publication caches the result.
+func (h *History) DAFloor() (*protocol.Head, common.Hash, error) {
+	if h.da.due(h.head.H) {
+		view, err := h.SettlementView()
+		return view.Finalized, view.FinalizedID, err
+	}
+	return h.da.floor, h.da.id, nil
 }

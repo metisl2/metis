@@ -128,13 +128,18 @@ func (a Anchor) VerifyAccepted(route AcceptedRoute, id common.Hash, p AcceptedEv
 	return result, err
 }
 
-var latestAcceptedSlot = word(4)
+var (
+	latestAcceptedSlot = word(4)
+	networkSlot        = word(5)
+	instanceSlot       = word(6)
+	publicationSlot    = word(10)
+)
 
 // AcceptedProofSlots opens the network and instance, then the latest height
 // or all twelve words of accepted[height]. Each record carries its own proof
 // configuration in word 1, independent of the current proofConfigs mapping.
 func AcceptedProofSlots(height uint64) []common.Hash {
-	slots := []common.Hash{word(5), word(6)}
+	slots := []common.Hash{networkSlot, instanceSlot}
 	if height == 0 {
 		return append(slots, latestAcceptedSlot)
 	}
@@ -165,7 +170,7 @@ func openSettlement(root common.Hash, route AcceptedRoute, proxy AccountOpening)
 	if err != nil {
 		return nil, err
 	}
-	for slot, want := range map[common.Hash]common.Hash{word(5): route.Network, word(6): route.Instance} {
+	for slot, want := range map[common.Hash]common.Hash{networkSlot: route.Network, instanceSlot: route.Instance} {
 		if got, ok := words[slot]; !ok || got != want {
 			return nil, fmt.Errorf("settlement storage mismatch at %s", slot)
 		}
@@ -307,4 +312,36 @@ func acceptedOutbox(domain common.Hash, record [12]common.Hash) (protocol.Outbox
 		return result, errors.New("invalid Outbox presence")
 	}
 	return result, nil
+}
+
+func publicationKey(id common.Hash) common.Hash {
+	return crypto.Keccak256Hash(id[:], publicationSlot[:])
+}
+
+// PublicationProofSlots selects only the proxy identities and publishedBitmap.
+func PublicationProofSlots(ids []common.Hash) []common.Hash {
+	slots := []common.Hash{networkSlot, instanceSlot}
+	for _, id := range ids {
+		slots = append(slots, publicationKey(id))
+	}
+	return slots
+}
+
+// VerifyPublicationsAt authenticates one group against a single finalized root.
+// A proved absence is zero. An omitted opening invalidates the group.
+func VerifyPublicationsAt(root common.Hash, route AcceptedRoute, ids []common.Hash, proxy AccountOpening) (map[common.Hash]common.Hash, error) {
+	words, err := openSettlement(root, route, proxy)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[common.Hash]common.Hash, len(ids))
+	for _, id := range ids {
+		key := publicationKey(id)
+		value, ok := words[key]
+		if !ok {
+			return nil, fmt.Errorf("missing publication proof for %s", id)
+		}
+		out[id] = value
+	}
+	return out, nil
 }

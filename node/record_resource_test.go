@@ -922,7 +922,9 @@ func (f *requestHistory) installResourceParent(h *types.Header) {
 		n.head.ExecutionHash = h.Hash()
 		n.head.ExecutionRoot = h.Root
 		rawdb.WriteCanonicalHash(n.el, h.Hash(), n.head.E)
-		n.publishInstalledView()
+		if err := n.publishInstalledView(); err != nil {
+			f.t.Fatal(err)
+		}
 	}
 }
 

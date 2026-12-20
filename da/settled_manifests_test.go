@@ -136,3 +136,23 @@ func TestSettlementHeightBudget(t *testing.T) {
 		t.Fatal("accepted more heights than fit the expanded budget")
 	}
 }
+
+func TestDAPublicationMask(t *testing.T) {
+	for _, n := range []int{1, 2, 64, 65, 255, 256} {
+		var want common.Hash
+		for i := range n {
+			want[31-i/8] |= 1 << uint(i%8)
+		}
+		for _, length := range []int{(n-1)*BlobCapacity + 1, n * BlobCapacity} {
+			got, ok := (BatchManifest{EncodedLength: uint64(length)}).PublicationMask()
+			if !ok || got != want {
+				t.Fatal(length, got, want)
+			}
+		}
+	}
+	for _, length := range []uint64{0, MaxBatchBytes + 1} {
+		if _, ok := (BatchManifest{EncodedLength: length}).PublicationMask(); ok {
+			t.Fatal(length)
+		}
+	}
+}
