@@ -218,3 +218,5 @@ require (
 	gopkg.in/yaml.v2 v2.4.0 // indirect
 	lukechampine.com/blake3 v1.5.1 // indirect
 )
+
+ignore ./build
