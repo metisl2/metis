@@ -1,27 +1,30 @@
 package dabuilder
 
 import (
-	"github.com/metisl2/metis/internal/prepared"
-
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"math"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
+	"golang.org/x/sync/errgroup"
 
 	"github.com/metisl2/metis/da"
 	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/jsonfile"
+	"github.com/metisl2/metis/internal/prepared"
 	"github.com/metisl2/metis/protocol"
 )
 
 type commitSource struct {
+	capacity *Capacity
 	url      string
 	schedule protocol.Schedule
 }
@@ -79,10 +82,14 @@ func (s commitSource) readCommit(ctx context.Context, height uint64, headerOnly 
 	return entry.Head, entry.Record, nil
 }
 
+func (s commitSource) installedHead(ctx context.Context, h uint64) (protocol.Head, error) {
+	head, _, err := s.readCommit(ctx, h, true)
+	return head, err
+}
+
 func (s commitSource) installed(ctx context.Context) func(uint64) (protocol.Head, error) {
 	return func(h uint64) (protocol.Head, error) {
-		head, _, err := s.readCommit(ctx, h, true)
-		return head, err
+		return s.installedHead(ctx, h)
 	}
 }
 
@@ -102,8 +109,17 @@ func (s commitSource) next(ctx context.Context, height uint64) ([]byte, error) {
 	_, raw, err := s.wait(ctx, height)
 	return raw, err
 }
+
 func (s commitSource) wait(ctx context.Context, height uint64) (protocol.Head, []byte, error) {
 	for {
+		if s.capacity != nil && !s.capacity.space() {
+			select {
+			case <-ctx.Done():
+				return protocol.Head{}, nil, context.Cause(ctx)
+			case <-time.After(time.Second):
+				continue
+			}
+		}
 		head, raw, err := s.read(ctx, height)
 		if !prepared.TemporarilyUnavailable(err) {
 			return head, raw, err
@@ -116,9 +132,47 @@ func (s commitSource) wait(ctx context.Context, height uint64) (protocol.Head, [
 	}
 }
 
-func Run(parent context.Context, dir, source, node, route, addr, proverTokenFile string, duration time.Duration, output io.Writer) (result error) {
-	ctx, cancel := context.WithCancelCause(parent)
-	defer cancel(nil)
+type Capacity struct {
+	MinFreeBytes      uint64
+	MaxPendingBatches int
+	dir               string
+	last              time.Time
+	paused            bool
+	live              *prepared.Live
+}
+
+// An outstanding deadline belongs only to the original collection. After
+// reparenting, resumeCollection may start a different Batch.
+func (c *Capacity) canCollect(head, parent protocol.Head, deadline time.Time) bool {
+	if !deadline.IsZero() && parent == head {
+		return true
+	}
+	return c.space() && (c.MaxPendingBatches == 0 || c.live.Pending() < c.MaxPendingBatches)
+}
+
+func (c *Capacity) space() bool {
+	var stat syscall.Statfs_t
+	err := syscall.Statfs(c.dir, &stat)
+	free := uint64(stat.Bavail) * uint64(stat.Bsize)
+	ok := err == nil && free > c.MinFreeBytes
+	if err == nil {
+		c.last = time.Now()
+	}
+	if c.paused != !ok {
+		log.Printf("builder free=%d minimum=%d paused=%t last_success=%v error=%v", free, c.MinFreeBytes, !ok, c.last, err)
+	}
+	if c.live != nil {
+		c.live.Capacity(free, c.MinFreeBytes, c.last, !ok, c.MaxPendingBatches)
+	}
+	c.paused = !ok
+	return ok
+}
+
+func RunWorkers(parent context.Context, dir, source, node, route, addr, proverTokenFile string, duration time.Duration, output io.Writer, limits Capacity, publish func(context.Context, *prepared.Live) error) (result error) {
+	if duration <= 0 {
+		return errors.New("positive duration required")
+	}
+	limits.dir = dir
 	if dir == "" || node == "" {
 		return errors.New("archive and node required")
 	}
@@ -126,12 +180,12 @@ func Run(parent context.Context, dir, source, node, route, addr, proverTokenFile
 	if err != nil {
 		return err
 	}
-	src := commitSource{url: node, schedule: img.Schedule}
+	src := commitSource{capacity: &limits, url: node, schedule: img.Schedule}
 	a, err := da.OpenArchive(dir, false)
 	if err != nil {
 		return err
 	}
-	defer func() { _ = a.Close() }()
+	defer func() { result = errors.Join(result, a.Close()) }()
 	configured, err := jsonfile.Read[struct{ Network, Instance common.Hash }](route)
 	if err != nil {
 		return err
@@ -142,65 +196,182 @@ func Run(parent context.Context, dir, source, node, route, addr, proverTokenFile
 	if _, err = a.BoundTo(configured.Network); err != nil {
 		return err
 	}
-	routeHead := func(ctx context.Context) (da.SettlementTarget, protocol.Head, error) {
-		return settlementRoute(ctx, route, img, a, src.installed(ctx))
+	live := prepared.NewLive(a)
+	if publish != nil {
+		live.ExpectPublisher()
 	}
-	done := make(chan error, 1)
-	go func() {
-		err := prepared.Serve(ctx, a, addr, proverTokenFile, output)
-		cancel(err)
-		done <- err
-	}()
-	defer func() {
-		cancel(nil)
-		serveErr := <-done
-		if parent.Err() == context.Canceled {
-			if errors.Is(result, context.Canceled) {
-				result = nil
+	limits.live = live
+	workers, ctx := errgroup.WithContext(parent)
+	start := func(name string, run func() error) {
+		workers.Go(func() error {
+			err := run()
+			live.Stop(name)
+			if ctx.Err() != nil && (err == nil || errors.Is(err, context.Canceled)) {
+				return nil
 			}
-			if errors.Is(serveErr, context.Canceled) {
-				serveErr = nil
+			live.Invalidate()
+			if err == nil {
+				err = errors.New("unexpected worker exit")
 			}
-		}
-		if serveErr != nil && !errors.Is(result, serveErr) {
-			result = errors.Join(result, serveErr)
-		}
-	}()
-	return src.followCollections(ctx, a, img, duration, routeHead)
+			return fmt.Errorf("%s: %w", name, err)
+		})
+	}
+	start("API", func() error { return prepared.ServeOnline(ctx, a, addr, proverTokenFile, output, live) })
+	if publish != nil {
+		start("Publisher", func() error { return publish(ctx, live) })
+	}
+	start("Builder", func() error {
+		defer live.Invalidate()
+		return src.followCollections(ctx, a, img, duration, route, live)
+	})
+	return workers.Wait()
 }
 
-func (s commitSource) followCollections(ctx context.Context, a *da.Archive, img *genesis.Image, duration time.Duration, routeHead func(context.Context) (da.SettlementTarget, protocol.Head, error)) error {
-	if err := s.awaitUpstream(ctx, a, func(check context.Context) error { return s.verifyGenesis(check, img) }); err != nil {
+const pollInterval = 5 * time.Second
+const probeTimeout = 5 * time.Second
+
+// The Builder owns the full installed heads. Only the projected anchor and
+// verified boundaries cross the Prepared API.
+type buildCursor struct {
+	installed      func(context.Context, uint64) (protocol.Head, error)
+	schedule       protocol.Schedule
+	archive        *da.Archive
+	live           *prepared.Live
+	route          func(context.Context) (prepared.Cursor, protocol.Head, error)
+	start          prepared.Cursor
+	accepted, head protocol.Head
+}
+
+func (b *buildCursor) read(ctx context.Context) (prepared.Cursor, protocol.Head, error) {
+	check, cancel := context.WithTimeout(ctx, probeTimeout)
+	defer cancel()
+	cursor, h, err := b.route(check)
+	return cursor, h, errors.Join(err, check.Err())
+}
+
+func (b *buildCursor) recheck(parent context.Context) error {
+	ctx, cancel := context.WithTimeout(parent, probeTimeout)
+	defer cancel()
+	c, h, err := b.route(ctx)
+	if err != nil {
 		return err
 	}
-	for ctx.Err() == nil {
-		var target da.SettlementTarget
-		var accepted, head protocol.Head
-		if err := s.awaitUpstream(ctx, a, func(check context.Context) error {
-			var err error
-			target, accepted, err = routeHead(check)
-			if err == nil {
-				head, err = a.CoveredHead(accepted, target, s.schedule, s.installed(check))
-			}
-			return err
-		}); err != nil {
-			return err
+	c.Version = b.start.Version
+	if c != b.start || h != b.accepted {
+		return prepared.ErrChanged
+	}
+	end, err := b.installed(ctx, b.head.H)
+	if err != nil {
+		return err
+	}
+	if end != b.head {
+		return prepared.ErrChanged
+	}
+	return ctx.Err()
+}
+
+func (b *buildCursor) refresh(ctx context.Context) (err error) {
+	defer func() {
+		if err != nil {
+			b.live.Invalidate()
 		}
-		if err := collectWhileCurrent(ctx, a, s, duration, head, target, accepted, routeHead); err != nil {
+	}()
+	b.start, b.accepted, err = b.read(ctx)
+	if err != nil {
+		return err
+	}
+	b.start.Version, _ = b.live.Resume(b.start)
+	if b.start.Version == "" {
+		b.live.Rebuild()
+		b.head = b.accepted
+	}
+	installed := func(h uint64) (protocol.Head, error) {
+		check, cancel := context.WithTimeout(ctx, probeTimeout)
+		defer cancel()
+		v, e := b.installed(check, h)
+		return v, errors.Join(e, check.Err())
+	}
+	var refs []prepared.Ref
+	b.head, err = b.archive.WalkCovered(b.head, b.start.Target, b.schedule, installed, func(p da.Prepared, _ protocol.Head) { refs = append(refs, prepared.Reference(p)) })
+	if err != nil {
+		// Recheck from Accepted before treating a changed cached tip as fatal.
+		if b.start.Version != "" {
+			return errors.Join(prepared.ErrNotAvailable, err)
+		}
+		return err
+	}
+	if len(refs) > 0 {
+		if err = b.recheck(ctx); err != nil {
 			return err
 		}
 	}
-	return context.Cause(ctx)
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if err = b.live.Extend(b.start, refs, time.Now().Add(pollInterval+probeTimeout)); err != nil {
+		return err
+	}
+	b.start.Version, _ = b.live.Resume(b.start)
+	return nil
 }
 
-func (s commitSource) awaitUpstream(ctx context.Context, a *da.Archive, probe func(context.Context) error) error {
-	for ctx.Err() == nil {
-		deadline, err := a.SealExpiredCollection(ctx, s.schedule)
-		if err != nil {
-			return err
+func (b *buildCursor) probe(ctx context.Context) (da.SettlementTarget, protocol.Head, error) {
+	err := b.recheck(ctx)
+	if ctx.Err() != nil {
+		return b.start.Target, b.accepted, context.Cause(ctx)
+	}
+	if err == nil {
+		err = b.live.Extend(b.start, nil, time.Now().Add(pollInterval+probeTimeout))
+	}
+	if err == nil {
+		return b.start.Target, b.accepted, nil
+	}
+	b.live.Invalidate()
+	if prepared.TemporarilyUnavailable(err) || errors.Is(err, prepared.ErrChanged) {
+		// A different target interrupts Collect without losing its durable timer.
+		return da.SettlementTarget{}, protocol.Head{}, nil
+	}
+	return da.SettlementTarget{}, protocol.Head{}, err
+}
+
+func (s commitSource) followCollections(ctx context.Context, a *da.Archive, img *genesis.Image, duration time.Duration, route string, live *prepared.Live) error {
+	b := buildCursor{installed: s.installedHead, schedule: s.schedule, archive: a, live: live, route: func(check context.Context) (prepared.Cursor, protocol.Head, error) {
+		if err := s.verifyGenesis(check, img); err != nil {
+			return prepared.Cursor{}, protocol.Head{}, err
 		}
-		ready, err := probeCollection(ctx, deadline, probe)
-		if err != nil || ready {
+		return settlementRoute(check, route, img, a, s.installed(check))
+	}}
+	for ctx.Err() == nil {
+		deadline, parent, err := a.SealExpiredCollection(ctx, s.schedule)
+		if err == nil {
+			var ready bool
+			ready, err = probeCollection(ctx, deadline, b.refresh)
+			if err == nil && !ready {
+				continue
+			}
+		}
+		if err == nil {
+			if !s.capacity.canCollect(b.head, parent, deadline) {
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-time.After(time.Second):
+					continue
+				}
+			}
+			err = collectWhileCurrent(ctx, a, s, duration, b.head, b.start.Target, b.accepted, b.probe)
+		}
+		if errors.Is(err, syscall.ENOSPC) {
+			log.Printf("Builder archive full: %v", err)
+			live.Invalidate()
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(time.Second):
+				continue
+			}
+		}
+		if err != nil {
 			return err
 		}
 	}
@@ -216,7 +387,7 @@ func probeCollection(ctx context.Context, deadline time.Time, probe func(context
 		defer cancel()
 	}
 	err := probe(check)
-	if prepared.TemporarilyUnavailable(err) {
+	if prepared.TemporarilyUnavailable(err) || errors.Is(err, prepared.ErrChanged) {
 		select {
 		case <-check.Done():
 		case <-time.After(time.Second):
@@ -235,7 +406,7 @@ func collectWhileCurrent(ctx context.Context, a *da.Archive, src commitSource, d
 	collecting, stop := context.WithCancelCause(ctx)
 	changed := errors.New("settlement parent changed")
 	watched := make(chan struct{})
-	poll := time.NewTicker(5 * time.Second)
+	poll := time.NewTicker(pollInterval)
 	defer poll.Stop()
 	go watchParent(collecting, stop, watched, changed, target, accepted, routeHead, poll.C)
 	probe := func(ctx context.Context, height uint64) ([]byte, error) {

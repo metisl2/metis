@@ -169,3 +169,37 @@ func TestTrackedTaskCrash(t *testing.T) {
 		}
 	}
 }
+
+func TestPublicationSourceUpgrade(t *testing.T) {
+	db, e := pebble.Open(t.TempDir(), nil)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer func() { _ = db.Close() }()
+	m := Manager{db: db}
+	put := func(n uint64, r Record) {
+		b, e := json.Marshal(r)
+		if e != nil {
+			t.Fatal(e)
+		}
+		if e = db.Set(nonceKey(n), b, pebble.Sync); e != nil {
+			t.Fatal(e)
+		}
+	}
+	legacy := Record{Intent: Intent{Publication: &Publication{}}, Included: &Inclusion{External: true}}
+	put(0, legacy)
+	put(1, Record{Included: &Inclusion{External: true}})
+	if e = m.ConfigurePublication(true); e != nil {
+		t.Fatal(e)
+	}
+	put(2, legacy)
+	if e = m.ConfigurePublication(false); e != nil {
+		t.Fatal(e)
+	}
+	for n, want := range []string{Explicit, "", ""} {
+		r, e := m.Record(uint64(n))
+		if e != nil || r.PublicationSource != want {
+			t.Fatal(n, e, r.PublicationSource)
+		}
+	}
+}

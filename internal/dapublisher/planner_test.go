@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -30,6 +31,7 @@ import (
 
 	"github.com/metisl2/metis/da"
 	"github.com/metisl2/metis/internal/jsonfile"
+	preparedapi "github.com/metisl2/metis/internal/prepared"
 	"github.com/metisl2/metis/internal/signing"
 	"github.com/metisl2/metis/internal/signing/keystore"
 	"github.com/metisl2/metis/internal/telemetry"
@@ -65,6 +67,7 @@ func TestBranchPublicationLimit(t *testing.T) {
 
 type rangeRPC struct {
 	*versionReceiptRPC
+	missing     map[common.Hash]bool
 	mask        big.Int
 	unfinalized bool
 	slowFinal   bool
@@ -81,6 +84,9 @@ func (r *rangeRPC) GetBlockByNumber(ref string, full bool) *types.Header {
 }
 func (r *rangeRPC) Call(call struct{ Input hexutil.Bytes }, v json.RawMessage) hexutil.Bytes {
 	if len(call.Input) > 4 {
+		if r.missing[common.BytesToHash(call.Input[4:])] {
+			return common.Hash{}.Bytes()
+		}
 		if r.unfinalized {
 			var ref rpc.BlockNumberOrHash
 			if json.Unmarshal(v, &ref) == nil && ref.BlockHash != nil && *ref.BlockHash == r.GetBlockByNumber("finalized", false).Hash() {
@@ -125,7 +131,7 @@ func TestPublisherRanges(t *testing.T) {
 		check(e)
 		hashes = append(hashes, types.NewBlobTxSidecar(types.BlobSidecarVersion0, nil, []kzg4844.Commitment{c}, nil).BlobHashes()...)
 	}
-	m := da.BatchManifest{NetworkInstanceID: common.Hash{17}, EncodedLength: 8*da.BlobCapacity + 2, BlobHashesRoot: da.BlobHashRoot(hashes)}
+	m := da.BatchManifest{StartHeight: 1, EndHeight: 1, LastBlockID: common.Hash{9}, NetworkInstanceID: common.Hash{17}, EncodedLength: 8*da.BlobCapacity + 2, BlobHashesRoot: da.BlobHashRoot(hashes)}
 	id, err := m.ID()
 	check(err)
 	prepared := da.Prepared{ID: id, Manifest: m, BlobVersionedHashes: hashes}
@@ -145,7 +151,7 @@ func TestPublisherRanges(t *testing.T) {
 	t.Run("substituted Prepared member", func(t *testing.T) {
 		wrong := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			var index int
-			if _, e := fmt.Sscanf(r.URL.Path, "/blobs/%d", &index); e != nil {
+			if _, e := fmt.Sscanf(r.URL.Path, "/batches/"+id.Hex()+"/blobs/%d", &index); e != nil {
 				http.NotFound(w, r)
 				return
 			}
@@ -155,7 +161,7 @@ func TestPublisherRanges(t *testing.T) {
 			_, _ = w.Write(blobs[index][:])
 		}))
 		defer wrong.Close()
-		if _, _, e := readPublication(t.Context(), wrong.URL, prepared, 0, false); e == nil {
+		if _, _, e := readPublication(t.Context(), preparedapi.Remote(wrong.URL), prepared, 0, false); e == nil {
 			t.Fatal("accepted substituted interior Blob")
 		}
 	})
@@ -585,6 +591,590 @@ func TestPublisherRanges(t *testing.T) {
 			backend.mask.SetBit(&backend.mask, int(i), 1)
 		}
 	}
+	for _, transport := range []string{"local", "http"} {
+		t.Run("Indexed-source-"+transport, func(t *testing.T) {
+			f := setup(t)
+			a, b := f.a, f.backend
+			a.Indexed = true
+			f.check(a.manager.ConfigurePublication(true))
+			store := &batchStore{p: prepared, blobs: blobs[:]}
+			live := preparedapi.NewLive(store)
+			remote := onlineBuilder(t, live)
+			if transport == "http" {
+				a.Prepared = string(remote)
+			} else {
+				a.live = live
+				a.source = live
+			}
+			c := preparedapi.Start(a.view.Network, a.view.SettlementTarget, a.view.Anchor)
+			ref := preparedapi.Reference(prepared)
+			monitor := newMonitor(t, f.root)
+			var after string
+			sample := func(want error) {
+				t.Helper()
+				err := a.round(t.Context(), nil, &after, monitor)
+				if !errors.Is(err, want) {
+					t.Fatalf("got %v, want %v", err, want)
+				}
+				if b.broadcasts != 0 {
+					t.Fatal("unexpected send")
+				}
+				if !errors.Is(want, txmanager.ErrArchive) {
+					if _, e := a.manager.Record(0); !errors.Is(e, pebble.ErrNotFound) {
+						t.Fatal("unexpected reservation", e)
+					}
+				}
+			}
+			extend := func(refs ...preparedapi.Ref) { f.check(live.Extend(c, refs, time.Now().Add(time.Minute))) }
+			sample(preparedapi.ErrNotAvailable)
+			extend()
+			sample(nil)
+			if !a.progress.Known || a.progress.Prepared != c.After {
+				t.Fatal("empty chain")
+			}
+			c.Anchor.AcceptedID[0]++
+			extend(ref)
+			sample(preparedapi.ErrChanged)
+			a.view.Anchor = c.Anchor
+			a.permit = ""
+			sample(errPermission)
+			if !slices.Equal(a.progress.Missing, []uint32{0, 1}) {
+				t.Fatal(a.progress.Missing)
+			}
+			f.permit.Indexed = true
+			*f.permit.FirstGroup = 1
+			path := filepath.Join(f.root, "permit")
+			f.write(path, f.permit)
+			sample(errPermission)
+			a.permit = path
+			sample(errOutsidePermission)
+			peerCoverage(b, a.view, 0, 6)
+			for _, fault := range []int32{1, 2} {
+				store.fault.Store(fault)
+				sample(preparedapi.ErrNotAvailable)
+				if live.Health().State != "Unavailable" {
+					t.Fatal("corrupt source kept selection")
+				}
+				store.fault.Store(0)
+				extend(ref)
+				sample(preparedapi.ErrChanged)
+			}
+			b.balance = 1
+			sample(txmanager.ErrBalance)
+			b.balance = 0
+			low := f.permit
+			low.FeeCapWei = big.NewInt(1)
+			f.write(path, low)
+			sample(txmanager.ErrFeeCap)
+			f.write(path, f.permit)
+			sample(txmanager.ErrArchive)
+			r, e := a.manager.Record(0)
+			f.check(e)
+			if r.Intent.Publication.Offset != 6 || r.PublicationSource != txmanager.Indexed || len(r.Versions) != 1 || r.Versions[0].SigningAttempts != 1 {
+				t.Fatal("wrong tail liability")
+			}
+		})
+	}
+	for _, mode := range []string{"startup", "missed", "wake"} {
+		t.Run("Indexed-poll-"+mode, func(t *testing.T) {
+			f := setup(t)
+			a := f.a
+			a.Indexed = true
+			f.check(a.manager.ConfigurePublication(true))
+			f.permit.Indexed = true
+			f.write(a.permit, f.permit)
+			var calls atomic.Int32
+			trap := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { calls.Add(1); w.WriteHeader(503) }))
+			defer trap.Close()
+			a.Prepared = trap.URL
+			live := preparedapi.NewLive(&batchStore{p: prepared, blobs: blobs[:]})
+			a.live = live
+			a.source = live
+			c := preparedapi.Start(a.view.Network, a.view.SettlementTarget, a.view.Anchor)
+			ref := preparedapi.Reference(prepared)
+			f.check(live.Extend(c, nil, time.Now().Add(time.Minute)))
+			c.Version, _ = live.Resume(c)
+			<-live.Wake()
+			if mode == "startup" {
+				f.check(live.Extend(c, []preparedapi.Ref{ref}, time.Now().Add(time.Minute)))
+				<-live.Wake()
+				// Stop after Watch creation, then after the provisional nonce is persisted.
+				a.permit = filepath.Join(f.root, "permit")
+				planned, e := a.discover(t.Context())
+				f.check(e)
+				if planned == nil || planned.GroupIndex != 0 {
+					t.Fatal("no first watch")
+				}
+				for _, reserve := range []bool{false, true} {
+					if reserve {
+						o := a.position(id, 0)
+						f.check(o.load(a.manager))
+						o.ProvisionalNonce = new(uint64)
+						f.check(o.saveTracked(a.manager, true))
+					}
+					f.check(a.manager.Close())
+					f.open()
+					f.check(a.manager.ConfigurePublication(true))
+					a.resetProgress()
+					if _, err := a.manager.Record(0); !errors.Is(err, pebble.ErrNotFound) {
+						t.Fatal("watch owns nonce", err)
+					}
+				}
+			}
+			a.manager.Policy.PollInterval = time.Hour
+			if mode == "missed" {
+				a.manager.Policy.PollInterval = 50 * time.Millisecond
+			} else {
+				a.wake = live.Wake()
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			monitor := newMonitor(t, f.root)
+			a.manager.BeforeBroadcast = func(context.Context, *types.Transaction) (txmanager.View, error) {
+				cancel()
+				return txmanager.View{}, txmanager.ErrArchive
+			}
+			done := make(chan error, 1)
+			go func() { done <- a.poll(ctx, io.Discard, nil, monitor) }()
+			if mode != "startup" {
+				for ctx.Err() == nil {
+					if _, e := os.Stat(filepath.Join(f.root, "worker.json")); e == nil {
+						break
+					}
+					time.Sleep(5 * time.Millisecond)
+				}
+				f.check(live.Extend(c, []preparedapi.Ref{ref}, time.Now().Add(time.Minute)))
+			}
+			f.check(<-done)
+			r, err := a.manager.Record(0)
+			f.check(err)
+			if r.Intent.Publication.Offset != 0 || r.Versions[0].SigningAttempts != 1 || calls.Load() != 0 {
+				t.Fatal("incorrect local wake", calls.Load())
+			}
+			if _, err = a.manager.Record(1); !errors.Is(err, pebble.ErrNotFound) {
+				t.Fatal("duplicate nonce")
+			}
+		})
+	}
+	for _, scenario := range []string{"tail", "renew", "lost-broadcast", "revoke", "replace", "prefix", "archive-revoke", "archive-replace", "archive-prefix", "archive-both", "switch", "lost"} {
+		t.Run("Indexed-"+scenario, func(t *testing.T) {
+			f := setup(t)
+			a, b, ctx := f.a, f.backend, t.Context()
+			a.Indexed = true
+			a.TaskDirectory = ""
+			live := preparedapi.NewLive(nil)
+			start := preparedapi.Start(a.view.Network, a.view.SettlementTarget, a.view.Anchor)
+			ref := preparedapi.Reference(prepared)
+			f.check(live.Extend(start, []preparedapi.Ref{ref}, time.Now().Add(time.Minute)))
+			a.live = live
+			a.source = indexedFixture{Remote: preparedapi.Remote(api.URL), live: live}
+			f.check(a.manager.Close())
+			if scenario == "renew" || scenario == "lost-broadcast" || scenario == "tail" {
+				b.unfinalized = true
+			}
+			backend := &openingHook{WorkingKey: signer}
+			var err error
+			a.manager, err = txmanager.Open(f.root, a.Domain, a.client, backend, a.authorize)
+			f.check(err)
+			f.check(a.manager.ConfigurePublication(true))
+			permit := f.permit
+			permit.Indexed = true
+			*permit.FirstGroup = 1
+			monitor := newMonitor(t, f.root)
+			var after string
+			round := func() error { return a.round(ctx, nil, &after, monitor) }
+			for _, kind := range []string{"missing", "wrong", "expired", "partial"} {
+				p := permit
+				switch kind {
+				case "wrong":
+					p.Indexed = false
+				case "expired":
+					p.Expires = time.Now().Add(-time.Second)
+				}
+				if kind != "missing" {
+					f.write(a.permit, p)
+				}
+				if e := round(); e == nil {
+					t.Fatal(kind)
+				}
+				if key, e := a.manager.NextTask(""); e != nil || key != "" || backend.opens != 0 {
+					t.Fatal(kind, key, e)
+				}
+			}
+			peerCoverage(b, a.view, 0, 6)
+			prior := types.CopyHeader(a.view.Head)
+			prior.Number = big.NewInt(9)
+			a.progress.evidence = prior
+			b.priorHead = types.CopyHeader(prior)
+			change := func() {
+				switch scenario {
+				case "revoke", "archive-revoke":
+					f.check(os.Remove(a.permit))
+				case "replace", "archive-replace", "archive-both":
+					live.Invalidate()
+				}
+				if scenario == "prefix" || scenario == "archive-prefix" || scenario == "archive-both" {
+					b.priorHead.Extra = []byte("rollback")
+				}
+			}
+			backend.hook = func() {
+				if !strings.HasPrefix(scenario, "archive") {
+					change()
+				}
+			}
+			a.manager.BeforeBroadcast = func(context.Context, *types.Transaction) (txmanager.View, error) {
+				if strings.HasPrefix(scenario, "archive") {
+					change()
+				}
+				if scenario == "switch" {
+					return txmanager.View{}, txmanager.ErrArchive
+				}
+				return txmanager.View{Block: a.view.Head}, nil
+			}
+			if scenario == "lost-broadcast" {
+				b.accept = false
+			}
+			backend.lose = scenario == "lost"
+			err = round()
+			if (scenario == "prefix" || scenario == "archive-prefix" || scenario == "archive-both") && a.progress.Known {
+				t.Fatal("stale progress")
+			}
+			record, e := a.manager.Record(0)
+			switch scenario {
+			case "revoke", "replace", "prefix":
+				if err == nil || !errors.Is(e, pebble.ErrNotFound) || b.broadcasts != 0 || backend.opens != 1 || backend.calls != 0 {
+					t.Fatal(err, e, b.broadcasts, backend.opens, backend.calls)
+				}
+				return
+			case "lost-broadcast":
+				if b.broadcasts != 1 {
+					t.Fatal("missing send", err)
+				}
+			case "tail", "renew", "archive-prefix":
+				if err != nil || b.broadcasts != 1 {
+					t.Fatal(err, b.broadcasts)
+				}
+			default:
+				if err == nil || b.broadcasts != 0 {
+					t.Fatal(err, b.broadcasts)
+				}
+			}
+			if e != nil || record.PublicationSource != txmanager.Indexed || record.Intent.Publication.Offset != 6 || record.Versions[0].SigningAttempts != 1 {
+				t.Fatal(e, err)
+			}
+			if scenario == "lost-broadcast" || scenario == "renew" {
+				if b.broadcasts != 1 {
+					t.Fatal("missing send attempt", err)
+				}
+				hash := record.Versions[0].Hash
+				b.nonce = 1
+				b.receipts[hash] = &types.Receipt{TxHash: hash, BlockNumber: a.view.Head.Number, BlockHash: a.view.Head.Hash(), GasUsed: 50000, EffectiveGasPrice: big.NewInt(2), BlobGasUsed: 3 * 131072, BlobGasPrice: big.NewInt(1), Logs: []*types.Log{}}
+				restart := func() {
+					f.check(a.manager.Close())
+					f.open()
+					f.check(a.manager.ConfigurePublication(true))
+				}
+				restart()
+				if e = round(); e == nil {
+					t.Fatal("failed transaction renewed without permission")
+				}
+				snapshot, e := a.manager.Snapshot(0, nil)
+				f.check(e)
+				if snapshot.NextNonce != 1 || snapshot.Pending != 0 || snapshot.Counters.CanonicalFeeWei.Int64() != 100000+3*131072 || b.broadcasts != 1 {
+					t.Fatal("incorrect restart accounting", snapshot)
+				}
+				restart()
+				if e = round(); e == nil {
+					t.Fatal("renewed after restart")
+				}
+				if scenario == "lost-broadcast" {
+					return
+				}
+				permit.Authorization = common.Hash{2}
+				f.write(a.permit, permit)
+				if e = round(); !errors.Is(e, txmanager.ErrArchive) {
+					t.Fatal("renewal", e)
+				}
+				renewed, e := a.manager.Record(1)
+				f.check(e)
+				if renewed.PublicationSource != txmanager.Indexed || renewed.Intent.Authorization != permit.Authorization {
+					t.Fatal("renewal source")
+				}
+				delete(b.receipts, hash)
+				b.nonce = 0
+				b.head = types.CopyHeader(a.view.Head)
+				b.head.Extra = []byte("orphan failed receipt")
+				for _, r := range b.receipts {
+					r.BlockHash = b.head.Hash()
+				}
+				for j := range b.logs {
+					b.logs[j].BlockHash = b.head.Hash()
+				}
+				restart()
+				for range 2 {
+					if e = round(); e == nil {
+						t.Fatal("renewed authority used for original liability")
+					}
+					original, e := a.manager.Record(0)
+					f.check(e)
+					snapshot, e = a.manager.Snapshot(0, nil)
+					f.check(e)
+					if original.ID != record.ID || original.Intent.Authorization != record.Intent.Authorization || original.PublicationSource != txmanager.Indexed || original.Included != nil || snapshot.NextNonce != 0 || snapshot.Counters.CanonicalFeeWei.Sign() != 0 || snapshot.Counters.Reorg != 1 || b.broadcasts != 1 || a.task.Nonce == nil || *a.task.Nonce != 0 {
+						t.Fatal("reorg lost original liability", snapshot)
+					}
+				}
+				return
+			}
+			if scenario == "tail" {
+				// The Builder disappears after exposure but the canonical receipt
+				// must settle the local reservation independently.
+				live.Invalidate()
+				b.nonce = 1
+				b.mask.SetInt64(511)
+				h := a.view.Head
+				hash := record.Versions[0].Hash
+				data, e := event.Inputs.NonIndexed().Pack(uint32(1))
+				f.check(e)
+				b.receipts[hash] = &types.Receipt{TxHash: hash, BlockNumber: h.Number, BlockHash: h.Hash(), Status: 1, GasUsed: 50000, EffectiveGasPrice: big.NewInt(2), BlobGasUsed: 3 * 131072, BlobGasPrice: big.NewInt(1), Logs: []*types.Log{{Address: a.view.Address, Topics: []common.Hash{event.ID, id}, Data: data, TxHash: hash, BlockHash: h.Hash(), BlockNumber: 10}}}
+				if e = round(); !errors.Is(e, preparedapi.ErrNotAvailable) {
+					t.Fatal(e)
+				}
+				snap, e := a.manager.Snapshot(0, nil)
+				f.check(e)
+				if snap.Pending != 0 || snap.NextNonce != 1 || snap.Counters.CanonicalFeeWei.Int64() != 100000+3*131072 || b.broadcasts != 1 || a.progress.Known {
+					t.Fatal("lost receipt during outage", snap)
+				}
+				f.check(live.Extend(start, []preparedapi.Ref{ref}, time.Now().Add(time.Minute)))
+				if e = round(); !errors.Is(e, preparedapi.ErrChanged) {
+					t.Fatal("accepted stale cursor", e)
+				}
+				f.check(round())
+				if a.progress.Published != ref.End || b.broadcasts != 1 {
+					t.Fatal("duplicated covered group")
+				}
+				f.check(a.manager.Close())
+				f.open()
+				f.check(a.manager.ConfigurePublication(true))
+				a.resetProgress()
+				f.check(round())
+				if b.broadcasts != 1 || a.progress.Published != ref.End {
+					t.Fatal("duplicate after included restart")
+				}
+				if live.Pending() != 0 {
+					t.Fatal("covered batch still pending")
+				}
+				a.readView = func(context.Context) (settlementView, error) { return settlementView{}, context.DeadlineExceeded }
+				if err := round(); !errors.Is(err, context.DeadlineExceeded) || live.Pending() != 1 {
+					t.Fatal("stale coverage after L1 outage", err)
+				}
+				a.readView = nil
+				f.check(round())
+				if live.Pending() != 0 {
+					t.Fatal("coverage not restored after L1 recovery")
+				}
+			}
+			if scenario == "switch" || scenario == "lost" {
+				f.check(a.manager.Close())
+				f.open()
+				f.check(a.manager.ConfigurePublication(false))
+				a.Indexed = false
+				permit.Indexed = false
+				f.write(a.permit, permit)
+				a.TaskDirectory = filepath.Join(f.root, "queue")
+				file := filepath.Join(f.root, "config")
+				f.write(file, a.Configuration)
+				f.check(Enqueue(io.Discard, file, task))
+				if err = round(); err == nil || b.broadcasts != 0 || a.intake == nil || a.intake.State != "accepted" {
+					t.Fatal("cross-mode spend", err, a.intake)
+				}
+				retained, e := a.manager.Record(0)
+				f.check(e)
+				if retained.ID != record.ID || retained.PublicationSource != txmanager.Indexed || retained.Versions[0].SigningAttempts != 1 {
+					t.Fatal("changed liability")
+				}
+			}
+		})
+	}
+	t.Run("Indexed cannot take explicit nonce", func(t *testing.T) {
+		f := setup(t)
+		a := f.a
+		f.write(a.permit, f.permit)
+		if e := a.process(t.Context(), task, 0, nil, txmanager.Operation{}); !errors.Is(e, txmanager.ErrArchive) {
+			t.Fatal(e)
+		}
+		prior, e := a.manager.Record(0)
+		f.check(e)
+		f.check(a.manager.Close())
+		f.open()
+		f.check(a.manager.ConfigurePublication(true))
+		a.Indexed = true
+		f.permit.Indexed = true
+		f.write(a.permit, f.permit)
+		live := preparedapi.NewLive(nil)
+		start := preparedapi.Start(a.view.Network, a.view.SettlementTarget, a.view.Anchor)
+		f.check(live.Extend(start, []preparedapi.Ref{preparedapi.Reference(prepared)}, time.Now().Add(time.Minute)))
+		a.source = indexedFixture{Remote: preparedapi.Remote(api.URL), live: live}
+		var after string
+		if e = a.round(t.Context(), nil, &after, newMonitor(t, f.root)); !errors.Is(e, errSource) {
+			t.Fatal(e)
+		}
+		retained, e := a.manager.Record(0)
+		f.check(e)
+		if retained.PublicationSource != txmanager.Explicit || retained.ID != prior.ID || retained.Versions[0].Hash != prior.Versions[0].Hash || f.backend.broadcasts != 0 {
+			t.Fatal("took explicit nonce")
+		}
+	})
+	t.Run("Indexed backlog and interruption", func(t *testing.T) {
+		f := setup(t)
+		a, b := f.a, f.backend
+		a.Indexed = true
+		live := preparedapi.NewLive(nil)
+		c := preparedapi.Start(a.view.Network, a.view.SettlementTarget, a.view.Anchor)
+		chain := &indexedHistory{Live: live, batches: map[common.Hash]da.Prepared{}, reads: map[uint64]int{}}
+		a.source = chain
+		var refs []preparedapi.Ref
+		parent := c.After
+		for h := uint64(1); h <= 67; h++ {
+			manifest := m
+			manifest.StartHeight = h
+			manifest.EndHeight = h
+			manifest.ParentBlockID = parent.BlockID
+			manifest.LastBlockID = common.Hash{byte(h)}
+			manifest.EncodedLength = 1
+			manifest.BlobHashesRoot = da.BlobHashRoot(hashes[:1])
+			batch, e := manifest.ID()
+			f.check(e)
+			p := da.Prepared{ID: batch, Manifest: manifest, BlobVersionedHashes: hashes[:1]}
+			p.Parent.H = parent.H
+			p.Parent.BlockID = parent.BlockID
+			chain.batches[batch] = p
+			ref := preparedapi.Reference(p)
+			refs = append(refs, ref)
+			parent = ref.End
+			if h == 67 {
+				break
+			}
+			peerCoverage(b, a.view, 0, 1)
+			entry := &b.logs[len(b.logs)-1]
+			entry.Topics[1] = batch
+		}
+		// Each group can be carried by the same transaction in the receipt fixture.
+		receipt := b.receipts[b.logs[0].TxHash]
+		receipt.Logs = nil
+		for i := range b.logs {
+			receipt.Logs = append(receipt.Logs, &b.logs[i])
+		}
+		f.check(live.Extend(c, refs[:66], time.Now().Add(time.Minute)))
+		_, e := a.discover(t.Context())
+		if !errors.Is(e, context.DeadlineExceeded) || a.progress.Published.H != 64 {
+			t.Fatal(e, a.progress.Published)
+		}
+		_, e = a.discover(t.Context())
+		f.check(e)
+		_, e = a.discover(t.Context())
+		f.check(e)
+		if a.progress.Published.H != 66 || chain.reads[1] != 1 || chain.reads[65] != 2 || b.broadcasts != 0 {
+			t.Fatal(a.progress.Published, chain.reads)
+		}
+		// Advance to the next request and lose the last peer group underneath
+		// its frozen nonce. Only that exact nonce may recover on the new branch.
+		b.unfinalized = true
+		b.missing = map[common.Hash]bool{refs[66].ID: true}
+		c.Version, _ = live.Resume(c)
+		f.check(live.Extend(c, refs[66:], time.Now().Add(time.Minute)))
+		f.check(a.manager.ConfigurePublication(true))
+		f.permit.Indexed = true
+		f.write(a.permit, f.permit)
+		chain.blob = blobs[0][:]
+		monitor := newMonitor(t, f.root)
+		var after string
+		round := func() error { return a.round(t.Context(), nil, &after, monitor) }
+		// The first 66 Batches have genuine confirmed positions in progress.
+		// Advance the L1 view, then revoke its proof block while opening the signer.
+		previous := a.view.Head
+		b.priorHead = types.CopyHeader(previous)
+		b.head = types.CopyHeader(previous)
+		b.head.Number = big.NewInt(11)
+		b.head.ParentHash = previous.Hash()
+		f.check(a.manager.Close())
+		hook := &openingHook{WorkingKey: signer, hook: func() { b.priorHead.Extra = []byte("replaced coverage") }}
+		a.manager, e = txmanager.Open(f.root, a.Domain, a.client, hook, a.authorize)
+		f.check(e)
+		f.check(a.manager.ConfigurePublication(true))
+		if e = round(); !errors.Is(e, errViewChanged) || hook.opens != 1 || hook.calls != 0 || a.progress.Known || b.broadcasts != 0 {
+			t.Fatal("pre-sign prefix loss", e, hook.opens, hook.calls)
+		}
+		if _, e = a.manager.Record(0); !errors.Is(e, pebble.ErrNotFound) {
+			t.Fatal("unexpected liability", e)
+		}
+		// Restore the branch and restart from the provisional Watch.
+		b.priorHead = nil
+		b.head = previous
+		f.check(a.manager.Close())
+		f.open()
+		f.check(a.manager.ConfigurePublication(true))
+		if e = round(); !errors.Is(e, txmanager.ErrArchive) {
+			t.Fatal(e)
+		}
+		pending, e := a.manager.Record(0)
+		f.check(e)
+		if pending.Intent.Publication.BatchID != refs[66].ID {
+			t.Fatal("wrong next batch")
+		}
+		b.head = types.CopyHeader(a.view.Head)
+		b.head.Extra = []byte("replacement")
+		receipt.BlockHash = b.head.Hash()
+		b.logs = b.logs[:65]
+		receipt.Logs = receipt.Logs[:65]
+		for i := range b.logs {
+			b.logs[i].BlockHash = b.head.Hash()
+		}
+		b.missing[refs[65].ID] = true
+		a.manager.BeforeBroadcast = func(context.Context, *types.Transaction) (txmanager.View, error) {
+			return txmanager.View{Block: b.head}, nil
+		}
+		f.check(round())
+		current, e := a.manager.Record(0)
+		f.check(e)
+		if a.progress.Published != refs[64].End || a.progress.Batch != refs[65].ID || current.ID != pending.ID || b.broadcasts != 1 || current.Versions[0].Hash != pending.Versions[0].Hash {
+			t.Fatal("reorg recovery", a.progress.Published, b.broadcasts)
+		}
+		if _, e = a.manager.Record(1); !errors.Is(e, pebble.ErrNotFound) {
+			t.Fatal("allocated past pending nonce", e)
+		}
+		// Rebuilding a shorter chain confirms other carriers but must still
+		// identify the exact deselected nonce in the status file.
+		live.Invalidate()
+		c.Version = ""
+		f.check(live.Extend(c, refs[:65], time.Now().Add(time.Minute)))
+		for range 2 {
+			e = round()
+			if !errors.Is(e, preparedapi.ErrChanged) {
+				t.Fatal(e)
+			}
+			f.check(a.publishStatus(monitor, e))
+			state, err := jsonfile.Read[struct {
+				CanSend   bool
+				LastError string
+				Task      struct {
+					BatchID               common.Hash
+					GroupIndex            uint32
+					Nonce, WaitingSeconds *uint64
+					Authorization         common.Hash
+					Progress              progress
+				}
+			}](filepath.Join(f.root, "worker.json"))
+			f.check(err)
+			if state.CanSend || state.LastError != "selection_changed" || state.Task.Progress.Known || state.Task.BatchID != pending.Intent.Publication.BatchID || state.Task.Nonce == nil || *state.Task.Nonce != 0 || state.Task.GroupIndex != 0 || state.Task.WaitingSeconds == nil || state.Task.Authorization != pending.Intent.Authorization {
+				t.Fatal("wrong blocker", state)
+			}
+		}
+		live.Invalidate()
+		if e = round(); !errors.Is(e, preparedapi.ErrNotAvailable) || b.broadcasts != 1 {
+			t.Fatal("sent after loss of selection", e)
+		}
+
+	})
 	t.Run("authorization", func(t *testing.T) {
 		f := setup(t)
 		a, ctx, permit, write := f.a, t.Context(), f.permit, f.write

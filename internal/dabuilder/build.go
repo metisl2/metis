@@ -12,6 +12,7 @@ import (
 	"github.com/metisl2/metis/da"
 	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/l1sync"
+	"github.com/metisl2/metis/internal/prepared"
 	metisnode "github.com/metisl2/metis/node"
 	"github.com/metisl2/metis/protocol"
 )
@@ -31,10 +32,11 @@ func Build(ctx context.Context, out io.Writer, db, dir, source, settlement strin
 		}
 		defer func() { _ = a.Close() }()
 		schedule := img.Schedule
-		target, anchor, err := settlementRoute(ctx, settlement, img, a, records.InstalledHeadAt)
+		cursor, anchor, err := settlementRoute(ctx, settlement, img, a, records.InstalledHeadAt)
 		if err != nil {
 			return err
 		}
+		target := cursor.Target
 		parent := anchor
 		if !next {
 			parent, err = a.CoveredHead(anchor, target, schedule, records.InstalledHeadAt)
@@ -67,19 +69,19 @@ func Build(ctx context.Context, out io.Writer, db, dir, source, settlement strin
 	})
 }
 
-func settlementRoute(ctx context.Context, route string, img *genesis.Image, a *da.Archive, installed func(uint64) (protocol.Head, error)) (da.SettlementTarget, protocol.Head, error) {
+func settlementRoute(ctx context.Context, route string, img *genesis.Image, a *da.Archive, installed func(uint64) (protocol.Head, error)) (prepared.Cursor, protocol.Head, error) {
 	facts, err := l1sync.ReadCanonicalSettlement(ctx, route, img)
 	var head protocol.Head
 	if err != nil {
-		return da.SettlementTarget{}, head, err
+		return prepared.Cursor{}, head, err
 	}
 	v := facts.Head
 	head, err = installed(v.H)
 	if err != nil {
-		return da.SettlementTarget{}, head, err
+		return prepared.Cursor{}, head, err
 	}
-	if head.H != v.H || head.E != v.E || head.BlockID != v.BlockID || head.ConsensusRoot != v.ConsensusRoot || head.ExecutionHash != v.ExecutionHash || head.ExecutionRoot != v.ExecutionRoot {
-		return da.SettlementTarget{}, head, errors.New("accepted anchor differs from installed source")
+	if prepared.Project(facts.AcceptedID, head) != prepared.Project(facts.AcceptedID, v) {
+		return prepared.Cursor{}, head, errors.New("accepted anchor differs from installed source")
 	}
-	return facts.Target(), head, a.Bind(facts.Network)
+	return prepared.Start(facts.Network, facts.Target(), prepared.Project(facts.AcceptedID, v)), head, a.Bind(facts.Network)
 }

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"math/big"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -313,6 +314,10 @@ func TestMixedHistory(t *testing.T) {
 			const quote = 15
 			if malformed {
 				raw = bytes.Repeat([]byte{0xff}, protocol.MinCandidateBytes)
+				if os.Getenv("METIS_INDEXED_HISTORY") != "" {
+					// Preserve the malformed offset but force multiple groups after compression.
+					_, _ = rand.NewChaCha8([32]byte{42}).Read(raw[32:])
+				}
 			} else {
 				// At 64 gas per calldata byte the block gas ceiling binds before
 				// the SSZ ceiling. Fill four ordinary transactions up to that floor.

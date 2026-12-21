@@ -2,6 +2,7 @@ package dabuilder
 
 import (
 	"bufio"
+	"bytes"
 	"compress/gzip"
 	"context"
 	"encoding/json"
@@ -322,7 +323,7 @@ func TestFollowServesPreparedDuringStartupOutage(t *testing.T) {
 	}
 	writeRoute(common.Hash{99})
 	var listener strings.Builder
-	if err = Run(t.Context(), dir, genesis, src.URL, route, "127.0.0.1:0", "", time.Minute, &listener); err == nil || !strings.Contains(err.Error(), "unexpected settlement deployment") || listener.Len() != 0 {
+	if err = RunWorkers(t.Context(), dir, genesis, src.URL, route, "127.0.0.1:0", "", time.Minute, &listener, Capacity{}, nil); err == nil || !strings.Contains(err.Error(), "unexpected settlement deployment") || listener.Len() != 0 {
 		t.Fatal("served an archive belonging to another deployment", err)
 	}
 	writeRoute(network.Instance)
@@ -332,7 +333,7 @@ func TestFollowServesPreparedDuringStartupOutage(t *testing.T) {
 	defer func() { _ = r.Close() }()
 	done := make(chan error, 1)
 	go func() {
-		err := Run(ctx, dir, genesis, src.URL, route, "127.0.0.1:0", "", time.Minute, w)
+		err := RunWorkers(ctx, dir, genesis, src.URL, route, "127.0.0.1:0", "", time.Minute, w, Capacity{}, nil)
 		_ = w.CloseWithError(err)
 		done <- err
 	}()
@@ -387,6 +388,43 @@ func TestFollowServesPreparedDuringStartupOutage(t *testing.T) {
 	if err = <-done; err != nil {
 		t.Fatal(err)
 	}
+	// A failing worker must cancel the API and wait for in-process reads before
+	// releasing the directory. Both paths must expose the same frozen bytes
+	// throughout a route outage.
+	fatal := errors.New("publisher failed")
+	var failed *preparedapi.Live
+	reader, writer := io.Pipe()
+	defer func() { _ = reader.Close() }()
+	err = RunWorkers(t.Context(), dir, genesis, src.URL, route, "127.0.0.1:0", "", time.Minute, writer, Capacity{}, func(ctx context.Context, live *preparedapi.Live) error {
+		failed = live
+		line, e := bufio.NewReader(reader).ReadString('\n')
+		if e != nil {
+			return e
+		}
+		remote := preparedapi.Remote("http://" + strings.TrimSpace(line))
+		for _, source := range []preparedapi.Source{live, remote} {
+			p, e := source.Manifest(ctx, id)
+			if e != nil || p.Manifest != prepared.Manifest {
+				return errors.New("frozen Manifest lost")
+			}
+			if _, e = source.Selected(ctx, preparedapi.Cursor{}); !errors.Is(e, preparedapi.ErrNotAvailable) {
+				return errors.New("selected while disconnected")
+			}
+		}
+		local, e := live.BlobBytes(ctx, id, 0)
+		if e != nil {
+			return e
+		}
+		httpBlob, e := remote.BlobBytes(ctx, id, 0)
+		if e != nil || !bytes.Equal(local, httpBlob) {
+			return errors.New("different Blob bytes")
+		}
+		return fatal
+	})
+	_ = writer.Close()
+	if !errors.Is(err, fatal) || failed == nil || failed.Health().State != "Unavailable" || failed.Health().Stopped != "Publisher" || failed.Health().Ready {
+		t.Fatal(err)
+	}
 	reopened, err := da.OpenArchive(dir, false)
 	if err != nil {
 		t.Fatal(err)
@@ -398,3 +436,122 @@ func TestFollowServesPreparedDuringStartupOutage(t *testing.T) {
 }
 
 var v1Schedule, _ = protocol.NewSchedule(protocol.ProtocolV1, 0, nil)
+
+func TestCapacityAndGenesis(t *testing.T) {
+	live := preparedapi.NewLive(nil)
+	c := Capacity{dir: t.TempDir(), MinFreeBytes: ^uint64(0), MaxPendingBatches: 2, live: live}
+	if c.space() || !live.Health().DiskPaused {
+		t.Fatal("high watermark allowed collection")
+	}
+	c.MinFreeBytes = 1
+	if !c.space() {
+		t.Fatal("free disk did not resume")
+	}
+	last := live.Health().Checked
+	c.dir = filepath.Join(c.dir, "missing")
+	if c.space() || live.Health().Checked != last {
+		t.Fatal("unknown disk allowed collection")
+	}
+	cursor := preparedapi.Start(common.Hash{1}, da.SettlementTarget{}, preparedapi.Anchor{})
+	prev := preparedapi.Boundary{H: 20}
+	if e := live.Extend(cursor, []preparedapi.Ref{{End: prev}, {Parent: prev, End: preparedapi.Boundary{H: 50}}}, time.Now().Add(time.Minute)); e != nil {
+		t.Fatal(e)
+	}
+	c.dir = t.TempDir()
+	head := protocol.Head{H: 50}
+	if c.canCollect(head, protocol.Head{H: 20}, time.Now().Add(time.Minute)) || !c.canCollect(head, head, time.Now().Add(time.Minute)) || c.canCollect(head, protocol.Head{}, time.Time{}) {
+		t.Fatal("only the original active collection may finish at capacity")
+	}
+	if !live.Health().BacklogPaused || live.Health().Ready {
+		t.Fatal(live.Health())
+	}
+	cursor.Version, _ = live.Resume(cursor)
+	cursor.After = prev
+	live.Progress(cursor)
+	if !c.canCollect(head, protocol.Head{}, time.Time{}) || live.Health().BacklogPaused || live.Pending() != 1 {
+		t.Fatal(live.Health())
+	}
+	t.Chdir("../..")
+	img, e := genesis.BuildApproved("spec/genesis", "contracts/out")
+	if e != nil {
+		t.Fatal(e)
+	}
+	g := img.Commitments
+	h := protocol.Head{E: img.Execution.Number, Time: img.Execution.Timestamp, BlockID: g.GenesisBlockID, ConsensusRoot: g.ConsensusStateRoot, ExecutionRoot: g.ExecutionStateRoot, ExecutionHash: g.ExecutionBlockHash}
+	for _, wrong := range []bool{false, true} {
+		head := h
+		if wrong {
+			head.Time++
+		}
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_ = json.NewEncoder(w).Encode(struct{ Head protocol.Head }{head})
+		}))
+		src := commitSource{url: srv.URL}
+		err := src.verifyGenesis(t.Context(), img)
+		srv.Close()
+		if (err != nil) != wrong {
+			t.Fatal(err)
+		}
+		if src.verifyGenesis(t.Context(), img) == nil {
+			t.Fatal("unreachable Genesis accepted")
+		}
+	}
+}
+
+func TestCursorProbe(t *testing.T) {
+	a, e := da.OpenArchive(t.TempDir(), false)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer func() { _ = a.Close() }()
+	genesis := protocol.Head{BlockID: common.Hash{3}, E: 17, Time: 99}
+	var offline atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if offline.Load() {
+			http.Error(w, "offline", http.StatusServiceUnavailable)
+			return
+		}
+		if r.URL.Path != "/committed/0" {
+			http.NotFound(w, r)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(struct{ Head protocol.Head }{genesis})
+	}))
+	defer server.Close()
+	start := preparedapi.Start(common.Hash{7}, da.SettlementTarget{Instance: common.Hash{2}}, preparedapi.Project(common.Hash{}, genesis))
+	var failure error
+	live := preparedapi.NewLive(a)
+	b := buildCursor{live: live, archive: a, installed: commitSource{url: server.URL}.installedHead, schedule: v1Schedule, route: func(context.Context) (preparedapi.Cursor, protocol.Head, error) { return start, genesis, failure }}
+	ctx := t.Context()
+	if e = b.refresh(ctx); e != nil {
+		t.Fatal(e)
+	}
+	for _, outage := range []string{"route", "installed"} {
+		old := b.start
+		if _, _, e = b.probe(ctx); e != nil {
+			t.Fatal(e)
+		}
+		if p, e := live.Selected(ctx, old); e != nil || len(p.Batches) != 0 || p.Prepared != start.After {
+			t.Fatal("idle", p, e)
+		}
+		if outage == "route" {
+			failure = context.DeadlineExceeded
+		} else {
+			offline.Store(true)
+		}
+		if target, _, e := b.probe(ctx); e != nil || target == start.Target {
+			t.Fatal("continued collection", e)
+		}
+		if _, e = live.Selected(ctx, old); !errors.Is(e, preparedapi.ErrNotAvailable) {
+			t.Fatal("stale view", e)
+		}
+		failure = nil
+		offline.Store(false)
+		if e = b.refresh(ctx); e != nil {
+			t.Fatal(e)
+		}
+		if _, e = live.Selected(ctx, old); !errors.Is(e, preparedapi.ErrChanged) {
+			t.Fatal("stale cursor", e)
+		}
+	}
+}

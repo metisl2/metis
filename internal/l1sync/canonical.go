@@ -52,7 +52,7 @@ func ReadCanonicalSettlement(ctx context.Context, path string, image *genesis.Im
 		return cut, err
 	}
 	c := image.Commitments
-	genesisHead := protocol.Head{BlockID: c.GenesisBlockID, ConsensusRoot: c.ConsensusStateRoot,
+	genesisHead := protocol.Head{E: image.Execution.Number, BlockID: c.GenesisBlockID, ConsensusRoot: c.ConsensusStateRoot,
 		ExecutionHash: c.ExecutionBlockHash, ExecutionRoot: c.ExecutionStateRoot}
 	ref := l1source.Reference{BeaconURL: config.Beacon, ExecutionURL: config.Execution}
 	return readCanonicalSettlement(ctx, r, ref, image.SourceAuthority(), genesisHead)

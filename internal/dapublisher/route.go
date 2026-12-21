@@ -11,9 +11,11 @@ import (
 	"github.com/metisl2/metis/da"
 	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/l1sync"
+	"github.com/metisl2/metis/internal/prepared"
 )
 
 type settlementView struct {
+	Anchor    prepared.Anchor
 	Head      *types.Header
 	Chain     *params.ChainConfig
 	FromBlock uint64
@@ -29,7 +31,7 @@ func readSettlementView(ctx context.Context, route string, img *genesis.Image) (
 		return settlementView{}, err
 	}
 	return settlementView{
-		Chain: img.SourceAuthority().Chain, Head: cut.ExecutionHead, FromBlock: cut.FromBlock, SettlementTarget: cut.Target(),
+		Anchor: prepared.Project(cut.AcceptedID, cut.Head), Chain: img.SourceAuthority().Chain, Head: cut.ExecutionHead, FromBlock: cut.FromBlock, SettlementTarget: cut.Target(),
 		Network: cut.Network, Execution: cut.Execution,
 		ProxyCodeHash: cut.ProxyCodeHash,
 	}, nil

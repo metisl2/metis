@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"math/big"
 	"slices"
-	"strings"
 	"sync"
 	"time"
 
@@ -27,13 +26,9 @@ import (
 	preparedapi "github.com/metisl2/metis/internal/prepared"
 )
 
-func readPreparedManifest(ctx context.Context, base string, id common.Hash, index uint32, network common.Hash) (da.Prepared, error) {
-	b, err := preparedapi.ReadObject(ctx, base, da.MaxBatchBytes)
+func readPreparedManifest(ctx context.Context, base preparedapi.Source, id common.Hash, index uint32, network common.Hash) (da.Prepared, error) {
+	p, err := base.Manifest(ctx, id)
 	if err != nil {
-		return da.Prepared{}, err
-	}
-	var p da.Prepared
-	if err = json.Unmarshal(b, &p); err != nil {
 		return da.Prepared{}, err
 	}
 	got, err := p.Manifest.ID()
@@ -47,7 +42,7 @@ func readPreparedManifest(ctx context.Context, base string, id common.Hash, inde
 	return p, nil
 }
 
-func readPublication(ctx context.Context, base string, p da.Prepared, groupIndex uint32, compact bool) (*types.BlobTxSidecar, []byte, error) {
+func readPublication(ctx context.Context, base preparedapi.Source, p da.Prepared, groupIndex uint32, compact bool) (*types.BlobTxSidecar, []byte, error) {
 	offset, count, err := da.GroupBounds(len(p.BlobVersionedHashes), int(groupIndex))
 	if err != nil {
 		return nil, nil, err
@@ -56,7 +51,7 @@ func readPublication(ctx context.Context, base string, p da.Prepared, groupIndex
 	commitments := make([]kzg4844.Commitment, count)
 	for i := range blobs {
 		index := int(offset) + i
-		b, err := preparedapi.ReadObject(ctx, fmt.Sprintf("%s/blobs/%d", base, index), len(blobs[i]))
+		b, err := base.BlobBytes(ctx, p.ID, index)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -458,17 +453,17 @@ func (a *account) archivePublication(ctx context.Context, archives dastore.Archi
 			return fmt.Errorf("signed Batch %s Blob %d: %w", o.BatchID, index, err)
 		}
 	}
-	base := strings.TrimRight(a.Prepared, "/") + "/batches/" + o.BatchID.Hex()
+	base := a.preparedSource()
 	return archives.Archive(ctx, o.Manifest, o.BatchID, o.BatchHashes, func(ctx context.Context, i int) ([]byte, error) {
 		if j := i - int(o.span().Offset); j >= 0 && j < len(sidecar.Blobs) {
 			return sidecar.Blobs[j][:], nil
 		}
-		if a.Prepared == "" {
+		if a.source == nil && a.Prepared == "" {
 			return nil, preparedapi.ErrNotAvailable
 		}
 		read, cancel := context.WithTimeout(ctx, a.manager.Policy.RPCTimeout)
 		defer cancel()
-		return preparedapi.ReadObject(read, fmt.Sprintf("%s/blobs/%d", base, i), len(kzg4844.Blob{}))
+		return base.BlobBytes(read, o.BatchID, i)
 	})
 }
 

@@ -18,7 +18,19 @@ import (
 )
 
 func Serve(ctx context.Context, a *da.Archive, addr, proverTokenFile string, output io.Writer) error {
+	return ServeOnline(ctx, a, addr, proverTokenFile, output, nil)
+}
+
+func ServeOnline(ctx context.Context, a *da.Archive, addr, proverTokenFile string, output io.Writer, live *Live) error {
 	mux := http.NewServeMux()
+	reader := live
+	if reader == nil {
+		reader = NewLive(a)
+	}
+	if live != nil {
+		mux.HandleFunc("GET /batches/selected", live.serve)
+		mux.HandleFunc("GET /builder/status", func(w http.ResponseWriter, _ *http.Request) { _ = json.NewEncoder(w).Encode(live.Health()) })
+	}
 	if err := registerProverInputs(mux, a, proverTokenFile); err != nil {
 		return err
 	}
@@ -45,7 +57,7 @@ func Serve(ctx context.Context, a *da.Archive, addr, proverTokenFile string, out
 			http.Error(w, err.Error(), 400)
 			return
 		}
-		p, err := a.Get(id)
+		p, err := reader.Manifest(r.Context(), id)
 		if err != nil {
 			http.Error(w, err.Error(), 404)
 			return
@@ -59,18 +71,25 @@ func Serve(ctx context.Context, a *da.Archive, addr, proverTokenFile string, out
 			http.Error(w, "invalid blob reference", 400)
 			return
 		}
-		b, err := a.Blob(id, uint32(i))
+		b, err := reader.BlobBytes(r.Context(), id, int(i))
 		if err != nil {
 			http.Error(w, err.Error(), 404)
 			return
 		}
 		w.Header().Set("Content-Type", "application/octet-stream")
-		_, _ = w.Write(b[:])
+		_, _ = w.Write(b)
 	})
+	return serveHTTP(ctx, mux, addr, output, live)
+}
+
+func serveHTTP(ctx context.Context, mux *http.ServeMux, addr string, output io.Writer, live *Live) error {
 	s := http.Server{Addr: addr, Handler: mux, ReadHeaderTimeout: 5 * time.Second, WriteTimeout: 30 * time.Second}
 	ln, err := new(net.ListenConfig).Listen(ctx, "tcp", addr)
 	if err != nil {
 		return err
+	}
+	if live != nil {
+		live.apiRunning()
 	}
 	if _, err = fmt.Fprintln(output, ln.Addr()); err != nil {
 		_ = ln.Close()
@@ -78,15 +97,15 @@ func Serve(ctx context.Context, a *da.Archive, addr, proverTokenFile string, out
 	}
 	shutdown := make(chan error, 1)
 	stop := context.AfterFunc(ctx, func() {
-		drain, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
-		defer cancel()
-		shutdown <- errors.Join(s.Shutdown(drain), s.Close())
+		shutdown <- s.Shutdown(context.WithoutCancel(ctx))
 	})
 	err = s.Serve(ln)
 	if errors.Is(err, http.ErrServerClosed) {
 		err = nil
 	}
-	if !stop() {
+	if stop() {
+		err = errors.Join(err, s.Shutdown(context.WithoutCancel(ctx)))
+	} else {
 		err = errors.Join(err, <-shutdown)
 	}
 	return err

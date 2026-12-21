@@ -108,15 +108,16 @@ type PublicVersion struct {
 }
 
 type PublicRecord struct {
-	ID             common.Hash
-	Intent         Intent
-	Versions       []PublicVersion
-	Included       *Inclusion
-	PastInclusions []Inclusion
+	PublicationSource string `json:",omitempty"`
+	ID                common.Hash
+	Intent            Intent
+	Versions          []PublicVersion
+	Included          *Inclusion
+	PastInclusions    []Inclusion
 }
 
 func (r Record) Public() PublicRecord {
-	out := PublicRecord{ID: r.ID, Intent: r.Intent, Included: r.Included, PastInclusions: r.PastInclusions}
+	out := PublicRecord{PublicationSource: r.PublicationSource, ID: r.ID, Intent: r.Intent, Included: r.Included, PastInclusions: r.PastInclusions}
 	for _, v := range r.Versions {
 		pv := PublicVersion{Created: v.Created, LastSeen: v.LastSeen, UnseenSince: v.UnseenSince, IntentID: v.IntentID, Hash: v.Hash, Authorization: v.Authorization, Purpose: v.Purpose, SigningAttempts: v.SigningAttempts, Attempts: v.Attempts, BroadcastAccepted: v.BroadcastAccepted, History: v.History, AcceptedAt: v.AcceptedAt, NextReplay: v.NextReplay, Reservation: v.Reservation}
 		var tx types.Transaction

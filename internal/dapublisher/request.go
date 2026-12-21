@@ -129,6 +129,9 @@ func (a *account) nextRequested(ctx context.Context, t *Task, n uint64, reconcil
 		return nil, err
 	}
 	if len(missing) > 0 {
+		for _, o := range missing {
+			o.Indexed = false
+		}
 		if err = savePositions(a.manager, missing, true); err != nil {
 			return nil, err
 		}
@@ -197,7 +200,7 @@ func (a *account) requestedNonce(t *Task, n uint64, start, end uint32, mask *big
 	return &Task{BatchID: t.BatchID, GroupIndex: start}, nil
 }
 
-// Only the current CLI request can reuse verified groups across timeouts.
+// Reuse verified groups only within the same CLI request or selected Batch.
 // A missing early group must not erase progress through later peer receipts.
 type confirmationProgress struct {
 	head        *types.Header
@@ -311,6 +314,9 @@ func (a *account) confirmGroup(ctx context.Context, o *publicationObservation) (
 	}
 	receipt, err := a.lookupCarrier(ctx, o, a.view.Head)
 	if err != nil {
+		if a.previewOnly {
+			return false, err
+		}
 		return false, errors.Join(err, o.save(a.manager))
 	}
 	if receipt == nil {
@@ -324,6 +330,9 @@ func (a *account) confirmGroup(ctx context.Context, o *publicationObservation) (
 	}
 	if err = a.verifyLocalCoverage(ctx, r); err != nil {
 		return false, err
+	}
+	if a.previewOnly {
+		return true, nil
 	}
 	return true, o.save(a.manager)
 }

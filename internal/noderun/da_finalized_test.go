@@ -180,3 +180,53 @@ func TestDAFinalizedMetrics(t *testing.T) {
 		}
 	}
 }
+
+// TestIndexedProducer advances the real installed node one request at a time.
+// The Builder sees only the normal admin API.
+func TestIndexedProducer(t *testing.T) {
+	work := os.Getenv("METIS_INDEXED_PRODUCER")
+	if work == "" {
+		t.Skip("requires indexed-live.sh")
+	}
+	t.Chdir("../..")
+	s := serviceAtDataDir(t, filepath.Join(work, "producer"), filepath.Join(work, "source"), HistoryFull)
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /committed/{height}", func(w http.ResponseWriter, r *http.Request) {
+		if _, err := os.Stat(filepath.Join(work, "offline")); err == nil {
+			http.Error(w, "offline", http.StatusServiceUnavailable)
+			return
+		}
+		s.committed(w, r)
+	})
+	server := httptest.NewServer(mux)
+	defer server.Close()
+	if err := os.WriteFile(filepath.Join(work, "admin"), []byte(server.URL), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for {
+		if _, e := os.Stat(filepath.Join(work, "stop")); e == nil {
+			return
+		}
+		var height uint64
+		if b, e := os.ReadFile(filepath.Join(work, "through")); e == nil && json.Unmarshal(b, &height) == nil && height > s.node.Head().H {
+			s.mu.Lock()
+			err := s.bootstrap(t.Context(), filepath.Join(work, "history"), height)
+			s.mu.Unlock()
+			if err != nil {
+				t.Fatal(err)
+			}
+			head, err := json.Marshal(s.node.Head())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err = os.WriteFile(filepath.Join(work, "head.json"), head, 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		select {
+		case <-t.Context().Done():
+			t.Fatal(t.Context().Err())
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+}

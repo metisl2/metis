@@ -1,0 +1,332 @@
+package dapublisher
+
+import (
+	"context"
+	"errors"
+	"math/big"
+	"time"
+
+	"github.com/cockroachdb/pebble/v2"
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core/types"
+
+	"github.com/metisl2/metis/da"
+	"github.com/metisl2/metis/internal/prepared"
+	"github.com/metisl2/metis/txmanager"
+)
+
+var errSource = errors.New("publication source mismatch")
+
+type progress struct {
+	Known               bool
+	Accepted            prepared.Anchor
+	Published, Prepared prepared.Boundary
+	Batch               common.Hash
+	Missing             []uint32
+	cursor              prepared.Cursor
+	evidence            *types.Header
+}
+
+type selectionPlan struct {
+	cursor prepared.Cursor
+	ref    prepared.Ref
+	mask   *big.Int
+	head   *types.Header
+}
+
+func (a *account) preparedSource() prepared.Source {
+	if a.source != nil {
+		return a.source
+	}
+	return prepared.Remote(a.Prepared)
+}
+
+func (a *account) page(parent context.Context, c prepared.Cursor) (prepared.Page, error) {
+	ctx, cancel := context.WithTimeout(parent, a.manager.Policy.RPCTimeout)
+	defer cancel()
+	p, e := a.preparedSource().Selected(ctx, c)
+	if e != nil {
+		return p, e
+	}
+	if ctx.Err() != nil {
+		return p, ctx.Err()
+	}
+	if c.Version == "" {
+		c.Version = p.Cursor.Version
+	}
+	if c.Version == "" || len(p.Batches) > da.MaxPreparedPage {
+		return p, prepared.ErrChanged
+	}
+	seen := make(map[common.Hash]bool)
+	for _, r := range p.Batches {
+		if r.Parent != c.After || r.End.H <= r.Parent.H || r.End.BlockID == (common.Hash{}) || r.ID == (common.Hash{}) || seen[r.ID] {
+			return p, prepared.ErrChanged
+		}
+		seen[r.ID] = true
+		c.After = r.End
+	}
+	if c != p.Cursor || p.More && (len(p.Batches) == 0 || p.Prepared.H <= c.After.H) || !p.More && p.Prepared != c.After {
+		return p, prepared.ErrChanged
+	}
+	return p, nil
+}
+
+func (a *account) resetProgress() {
+	a.progress = progress{}
+	a.confirmation = nil
+	if a.live != nil {
+		a.live.Progress(prepared.Cursor{})
+	}
+}
+
+func (a *account) prefix(ctx context.Context, h *types.Header) error {
+	proof := a.progress.evidence
+	if proof == nil {
+		return nil
+	}
+	if proof.Number.Cmp(h.Number) > 0 {
+		return errViewChanged
+	}
+	return a.checkCanonical(ctx, proof.Number.Uint64(), proof.Hash())
+}
+
+// Authenticate peer coverage before making any missing group eligible.
+func (a *account) inspectBatch(ctx context.Context, ref prepared.Ref) (*big.Int, error) {
+	p, e := readPreparedManifest(ctx, a.preparedSource(), ref.ID, 0, a.view.Network)
+	if e != nil {
+		return nil, e
+	}
+	if p.ID != ref.ID || prepared.Reference(p) != ref || prepared.End(p.Parent) != ref.Parent {
+		return nil, prepared.ErrChanged
+	}
+	o := a.position(ref.ID, 0)
+	o.bindIndex(p.Manifest, p.BlobVersionedHashes, p.PreparedAt)
+	mask, e := a.bitmap(ctx, o, a.view.Head)
+	if e != nil {
+		return nil, e
+	}
+	if e = o.saveIndex(a.manager); e != nil {
+		return nil, e
+	}
+	if e = a.confirmBatch(ctx, o, mask); e != nil {
+		return nil, e
+	}
+	return mask, nil
+}
+
+func (a *account) confirmBatch(ctx context.Context, o *publicationObservation, mask *big.Int) error {
+	t := Task{BatchID: o.BatchID, All: true}
+	a.result = newResult(t)
+	end := uint32(da.GroupCount(len(o.BatchHashes))) // #nosec G115 -- at most 43 groups.
+	for g := range end {
+		a.result.MissingGroups = append(a.result.MissingGroups, g)
+	}
+	if e := a.confirmRequest(ctx, t, end, mask); e != nil {
+		return e
+	}
+	for _, g := range a.result.MissingGroups {
+		if mask.Bit(int(g)*da.BlobsPerGroup) != 0 {
+			return errCarrierUnavailable
+		}
+	}
+	return nil
+}
+
+func (a *account) discover(ctx context.Context) (task *Task, err error) {
+	start := prepared.Start(a.view.Network, a.view.SettlementTarget, a.view.Anchor)
+	p := &a.progress
+	defer func() {
+		if err != nil && !errors.Is(err, errPermission) && !errors.Is(err, errOutsidePermission) {
+			p.Known = false
+		}
+		if errors.Is(err, prepared.ErrChanged) || errors.Is(err, errViewChanged) {
+			a.resetProgress()
+		}
+	}()
+	if p.cursor.Network != start.Network || p.cursor.Target != start.Target || p.Accepted != start.Anchor || p.cursor.Version == "" || a.prefix(ctx, a.view.Head) != nil {
+		a.resetProgress()
+		p.Accepted = start.Anchor
+		p.Published = start.After
+		p.cursor = start
+	}
+	for {
+		page, e := a.page(ctx, p.cursor)
+		if e != nil {
+			return nil, e
+		}
+		p.cursor.Version = page.Cursor.Version
+		p.Prepared = page.Prepared
+		p.Known = true
+		if a.live != nil {
+			a.live.Progress(p.cursor)
+		}
+		for _, ref := range page.Batches {
+			if p.Batch != ref.ID {
+				a.confirmation = nil
+			}
+			p.Batch = ref.ID
+			p.Missing = nil
+			mask, e := a.inspectBatch(ctx, ref)
+			if e != nil {
+				return nil, e
+			}
+			p.Missing = a.result.MissingGroups
+			if len(p.Missing) > 0 {
+				return a.planMissing(ref, mask)
+			}
+			p.Batch = common.Hash{}
+			p.Published = ref.End
+			p.cursor.After = ref.End
+			p.evidence = a.view.Head
+			if a.live != nil {
+				a.live.Progress(p.cursor)
+			}
+		}
+		if !page.More {
+			return nil, nil
+		}
+	}
+}
+
+func (a *account) planMissing(ref prepared.Ref, mask *big.Int) (*Task, error) {
+	p := &a.progress
+	if a.permit == "" {
+		return nil, errPermission
+	}
+	permission, e := a.permissionFor(nil)
+	if e != nil {
+		return nil, e
+	}
+	first := a.position(ref.ID, 0)
+	if e = first.load(a.manager); e != nil {
+		return nil, e
+	}
+	missing, e := a.missingGroups(first, permission, mask)
+	if e != nil {
+		return nil, e
+	}
+	for _, o := range missing {
+		o.Indexed = true
+	}
+	if e = savePositions(a.manager, missing, true); e != nil {
+		return nil, e
+	}
+	a.plan = &selectionPlan{p.cursor, ref, mask, a.view.Head}
+	return &Task{BatchID: ref.ID, GroupIndex: p.Missing[0]}, nil
+}
+
+// The exact parent boundary lets a frozen nonce recover independently of
+// an earlier gap. A new request must also retain the entire Included prefix.
+func (a *account) revalidate(ctx context.Context, h *types.Header, permit Permission, frozen bool) error {
+	o := a.task
+	plan := a.plan
+	if plan == nil || plan.ref.ID != o.BatchID {
+		return prepared.ErrChanged
+	}
+	if e := a.prefix(ctx, h); e != nil {
+		a.resetProgress()
+		if !frozen {
+			return e
+		}
+	}
+	if !frozen && a.progress.cursor != plan.cursor {
+		return errViewChanged
+	}
+	mask, e := a.selectedBitmap(ctx, plan.cursor, plan.ref, o, h)
+	if e != nil {
+		return e
+	}
+	if mask.Cmp(plan.mask) != 0 {
+		return errViewChanged
+	}
+	if mask.Sign() != 0 {
+		if plan.head.Number.Cmp(h.Number) > 0 {
+			return errViewChanged
+		}
+		if e = a.checkCanonical(ctx, plan.head.Number.Uint64(), plan.head.Hash()); e != nil {
+			return e
+		}
+	}
+	for g := range da.GroupCount(len(o.BatchHashes)) {
+		if mask.Bit(g*da.BlobsPerGroup) == 0 && !permit.covers(uint32(g)) {
+			return errOutsidePermission
+		}
+	}
+	return nil
+}
+
+func (a *account) selectedBitmap(ctx context.Context, c prepared.Cursor, ref prepared.Ref, o *publicationObservation, h *types.Header) (*big.Int, error) {
+	page, err := a.page(ctx, c)
+	if err != nil {
+		a.resetProgress()
+		return nil, err
+	}
+	if len(page.Batches) == 0 || page.Batches[0] != ref {
+		return nil, prepared.ErrChanged
+	}
+	return a.bitmap(ctx, o, h)
+}
+
+func (a *account) recoveryPlan(ctx context.Context, o *publicationObservation) error {
+	start := prepared.Start(a.view.Network, a.view.SettlementTarget, a.view.Anchor)
+	page, e := a.page(ctx, start)
+	if e != nil {
+		return e
+	}
+	start.Version = page.Cursor.Version
+	ref := prepared.Reference(da.Prepared{ID: o.BatchID, Manifest: o.Manifest})
+	start.After = ref.Parent
+	mask, e := a.selectedBitmap(ctx, start, ref, o, a.view.Head)
+	if e != nil {
+		return e
+	}
+	observer := *a
+	observer.confirmation = nil
+	if e = observer.confirmBatch(ctx, o, mask); e != nil {
+		return e
+	}
+	a.plan = &selectionPlan{start, ref, mask, a.view.Head}
+	return nil
+}
+
+func (a *account) runIndexed(parent, ctx context.Context, n uint64, reconcileErr error, process func(context.Context, Task, bool) error) error {
+	a.plan = nil
+	if reconcileErr != nil {
+		return reconcileErr
+	}
+	r, e := a.manager.Record(n)
+	occupied := e == nil
+	if !occupied && !errors.Is(e, pebble.ErrNotFound) {
+		return e
+	}
+	var pending *publicationObservation
+	if occupied {
+		pending, e = a.fromPublication(r.Intent.Publication)
+		if e != nil {
+			return e
+		}
+		if e = process(parent, Task{BatchID: pending.BatchID, GroupIndex: pending.GroupIndex}, true); e != nil {
+			return e
+		}
+	}
+	scan, cancel := context.WithTimeout(ctx, min(time.Minute, 3*a.manager.Policy.RPCTimeout))
+	// Coverage checks can temporarily select a different carrier. Keep
+	// the operator-facing task bound to the blocking nonce on early return.
+	blocking := a.task
+	task, discoveryErr := a.discover(scan)
+	cancel()
+	if occupied {
+		a.task = blocking
+		if r.PublicationSource != txmanager.Indexed {
+			return errSource
+		}
+		if e = a.recoveryPlan(ctx, pending); e != nil {
+			return e
+		}
+		return errors.Join(process(ctx, Task{BatchID: pending.BatchID, GroupIndex: pending.GroupIndex}, false), discoveryErr)
+	}
+	if discoveryErr != nil || task == nil {
+		return discoveryErr
+	}
+	return process(ctx, *task, false)
+}

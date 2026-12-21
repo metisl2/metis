@@ -13,7 +13,7 @@ import (
 )
 
 func publisherCommand() *cobra.Command {
-	group := cli.Group("publisher", "Submit and observe explicitly requested groups")
+	group := cli.Group("publisher", "Publish selected Batches or explicitly requested groups")
 	for _, name := range []string{"publish", "enqueue", "run"} {
 		cmd := &cobra.Command{Use: name, Args: cobra.NoArgs, Short: name + " DA publication tasks"}
 		group.AddCommand(cmd)

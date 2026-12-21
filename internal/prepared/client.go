@@ -42,6 +42,12 @@ func ReadObject(ctx context.Context, url string, maxBytes int) ([]byte, error) {
 	if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusServiceUnavailable || resp.StatusCode == http.StatusBadGateway || resp.StatusCode == http.StatusGatewayTimeout {
 		return nil, ErrNotAvailable
 	}
+	if resp.StatusCode == 409 {
+		return nil, ErrChanged
+	}
+	if resp.StatusCode == 400 {
+		return nil, ErrCursor
+	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("read returned HTTP %d", resp.StatusCode)
 	}

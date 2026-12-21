@@ -25,6 +25,7 @@ import (
 	"github.com/ethereum/go-ethereum/ethdb"
 
 	"github.com/metisl2/metis/internal/jsonfile"
+	"github.com/metisl2/metis/internal/testda"
 	"github.com/metisl2/metis/protocol"
 )
 
@@ -357,7 +358,7 @@ func TestCollectionSourceBoundary(t *testing.T) {
 	}
 
 	r.Open.ProtocolVersion++
-	recommitRecord(t, r)
+	testda.RecommitRecord(t, r)
 	raw[2], err = protocol.MarshalSSZ(r)
 	if err != nil {
 		t.Fatal(err)
@@ -378,39 +379,6 @@ func TestCollectionSourceBoundary(t *testing.T) {
 	if _, err := a.Collect(t.Context(), heads[1], SettlementTarget{}, schedule, CollectionPolicy{Through: 2, MaxWait: time.Minute}, func(_ context.Context, h uint64) ([]byte, error) { return raw[h], nil }); err == nil || !strings.Contains(err.Error(), "unsupported protocol version") {
 		t.Fatal("unsupported first record did not stop the next batch", err)
 	}
-}
-
-// Rebind the DA inputs after editing an Open. The collector's trust boundary
-// is jointly installed records. These fixtures test commitments and timing,
-// independently of the node's signature checks and execution.
-func recommitRecord(t *testing.T, r *protocol.Record) common.Hash {
-	t.Helper()
-	auction, err := r.Open.AuctionID()
-	if err != nil {
-		t.Fatal(err)
-	}
-	r.Winner.Bid.AuctionID, r.Selection.AuctionID = auction, auction
-	r.Selection.WinningBid, err = r.Winner.Bid.BidID()
-	if err != nil {
-		t.Fatal(err)
-	}
-	r.Body.OpenRoot, err = protocol.HashTreeRoot(&r.Open)
-	if err != nil {
-		t.Fatal(err)
-	}
-	r.Body.SelectionRoot, err = r.Selection.SelectionID()
-	if err != nil {
-		t.Fatal(err)
-	}
-	r.Header.BodyRoot, err = protocol.HashTreeRoot(&r.Body)
-	if err != nil {
-		t.Fatal(err)
-	}
-	root, err := protocol.HashTreeRoot(&r.Header)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return common.Hash(protocol.DeriveBlockID(protocol.HeaderRoot(root)))
 }
 
 func upgradeFixture(t *testing.T) (*protocol.Record, protocol.Schedule) {
@@ -453,7 +421,7 @@ func TestExecutionTimeBatchBoundary(t *testing.T) {
 		r.Selection.RevealDeadline = r.Selection.SignedTime + r.Open.RevealWindow
 		r.Body.DecisionWindowStart = r.Selection.SignedTime
 		r.Header.ExecutionTime, r.Header.Time = tc.execution, r.Selection.SignedTime
-		history.last = recommitRecord(t, &r)
+		history.last = testda.RecommitRecord(t, &r)
 		parents = append(parents, protocol.Head{H: r.Header.Height, E: r.Header.Height, Time: r.Header.Time, BlockID: history.last,
 			ConsensusRoot: r.Header.ConsensusRoot, ExecutionHash: r.Header.ExecutionHash})
 		inputs, err := r.ReplayInputs()
@@ -524,7 +492,7 @@ func TestReplayExecutionTimes(t *testing.T) {
 		first := *base
 		first.Open.Parent.Time, first.Open.OpenTime, first.Open.ExecutionTime = 0, 0, 0
 		first.Header.ExecutionTime, first.Header.Time = 0, 1
-		recommitRecord(t, &first)
+		testda.RecommitRecord(t, &first)
 		wire, err := protocol.MarshalSSZ(&first)
 		if err != nil {
 			t.Fatal(err)
@@ -566,7 +534,7 @@ func TestReplayExecutionTimes(t *testing.T) {
 				if i == 1 && tc.edit != nil {
 					tc.edit(&r)
 				}
-				parent.BlockID = recommitRecord(t, &r)
+				parent.BlockID = testda.RecommitRecord(t, &r)
 				parent.Time, parent.H = r.Header.Time, r.Header.Height
 				wire, err := protocol.MarshalSSZ(&r)
 				if err != nil {
@@ -589,7 +557,7 @@ func TestReplayExecutionTimes(t *testing.T) {
 	r := *base
 	r.Open.Parent.Time, r.Open.OpenTime = 1009, 1009
 	r.Open.ExecutionTime, r.Header.ExecutionTime, r.Header.Time = 1010, 1010, 1011
-	recommitRecord(t, &r)
+	testda.RecommitRecord(t, &r)
 	wire, err := protocol.MarshalSSZ(&r)
 	if err != nil {
 		t.Fatal(err)
@@ -874,7 +842,7 @@ func sizedInvalidRecords(t *testing.T, sizes [3]int, randomTail int) (map[uint64
 			rng := rand.NewChaCha8([32]byte{42})
 			_, _ = rng.Read(r.OriginalInput[len(r.OriginalInput)-randomTail:])
 		}
-		parent = recommitRecord(t, r)
+		parent = testda.RecommitRecord(t, r)
 		wire, err := protocol.MarshalSSZ(r)
 		if err != nil {
 			t.Fatal(err)

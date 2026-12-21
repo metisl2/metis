@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"math/big"
+	"net/url"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -43,7 +44,7 @@ func Enqueue(out io.Writer, file string, t Task) error {
 	if err != nil {
 		return err
 	}
-	if c.TaskDirectory == "" || c.Domain.Validate() != nil || !c.Domain.AllowReorg || c.Network == "" || c.Route == "" || !t.valid() || t.All {
+	if c.Indexed || c.TaskDirectory == "" || c.Domain.Validate() != nil || !c.Domain.AllowReorg || c.Network == "" || c.Route == "" || !t.valid() || t.All {
 		return errors.New("invalid task configuration")
 	}
 	if err = os.MkdirAll(c.TaskDirectory, 0700); err != nil {
@@ -143,6 +144,7 @@ func (a *account) acceptTask(ctx context.Context, name string, permission *Permi
 	}
 	o := a.position(t.BatchID, t.GroupIndex)
 	err = o.load(a.manager)
+	o.Indexed = false
 	if err == nil && a.permit != "" {
 		if permission.FirstGroup == nil {
 			*permission, err = a.permissionFor(nil)
@@ -201,7 +203,16 @@ func Run(ctx context.Context, out io.Writer, file, permit string, t *Task) error
 }
 
 func (a *account) run(ctx context.Context, out io.Writer, t *Task) error {
-	if t == nil && a.TaskDirectory == "" {
+	if a.Indexed && a.source == nil {
+		u, err := url.Parse(a.Prepared)
+		if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
+			return errors.New("indexed mode requires an online Prepared URL")
+		}
+	}
+	if a.Indexed && t != nil {
+		return errors.New("indexed mode requires a resident worker")
+	}
+	if !a.Indexed && t == nil && a.TaskDirectory == "" {
 		return errors.New("missing TaskDirectory")
 	}
 	if t != nil && (!t.valid() || a.permit == "") {
@@ -219,6 +230,18 @@ func (a *account) run(ctx context.Context, out io.Writer, t *Task) error {
 		return err
 	}
 	defer monitor.Close()
+	if a.live != nil {
+		a.live.PublisherRunning()
+	}
+	if a.Indexed {
+		defer func() {
+			if a.live != nil {
+				a.live.Stop("Publisher")
+			}
+			a.progress.Known = false
+			_ = a.publishStatus(monitor, context.Canceled)
+		}()
+	}
 	if t == nil {
 		observer := account{Configuration: a.Configuration, readView: a.readView, client: a.client}
 		monitor.WatchBalance(ctx, a.manager.Policy, func(ctx context.Context) (*big.Int, error) {
@@ -266,6 +289,7 @@ func (a *account) poll(ctx context.Context, out io.Writer, t *Task, monitor *tel
 				return ctx.Err()
 			}
 			return nil
+		case <-a.wake:
 		case <-time.After(delay):
 		}
 	}
@@ -273,6 +297,12 @@ func (a *account) poll(ctx context.Context, out io.Writer, t *Task, monitor *tel
 
 func publicationReason(err error) string {
 	switch {
+	case errors.Is(err, prepared.ErrNotAvailable):
+		return "prepared_unavailable"
+	case errors.Is(err, errSource):
+		return "source_mismatch"
+	case errors.Is(err, prepared.ErrChanged):
+		return "selection_changed"
 	case errors.Is(err, errRegistrationMissing):
 		return "waiting_for_registration"
 	case errors.Is(err, errCapacity):
@@ -285,17 +315,48 @@ func publicationReason(err error) string {
 }
 
 func (a *account) publishStatus(monitor *telemetry.Worker, err error) error {
+	deployment := "Standalone"
+	if a.live != nil {
+		deployment = "Integrated"
+	}
+	var selected *progress
+	var builder *prepared.Health
+	if a.Indexed {
+		selected = &a.progress
+	}
+	if a.live != nil {
+		h := a.live.Health()
+		builder = &h
+		if h.State != "Ready" {
+			a.progress.Known = false
+		}
+	}
+	if a.Indexed && (errors.Is(err, prepared.ErrChanged) || errors.Is(err, prepared.ErrNotAvailable) || errors.Is(err, errViewChanged)) {
+		a.progress.Known = false
+	}
+	var waiting *uint64
+	if a.task != nil && !a.task.pendingSince.IsZero() {
+		seconds := uint64(max(0, time.Since(a.task.pendingSince)/time.Second))
+		waiting = &seconds
+	}
 	task, e := json.Marshal(struct {
+		WaitingSeconds   *uint64          `json:",omitempty"`
+		Builder          *prepared.Health `json:",omitempty"`
+		Mode, Deployment string
+		Progress         *progress `json:",omitempty"`
 		*publicationObservation
 		Intake *intake `json:",omitempty"`
-	}{a.task, a.intake})
+	}{waiting, builder, txmanager.PublicationSource(a.Indexed), deployment, selected, a.task, a.intake})
 	if e != nil {
 		return e
 	}
 	enabled := false
 	if a.permit != "" {
-		_, approvalErr := a.permission()
+		_, approvalErr := a.permissionFor(nil)
 		enabled = approvalErr == nil
+	}
+	if a.Indexed && !a.progress.Known {
+		enabled = false
 	}
 	reason := publicationReason(err)
 	if reason == "" && a.task != nil && a.task.operatorRecoveryRequired {
@@ -328,6 +389,16 @@ func (a *account) round(parent context.Context, t *Task, after *string, monitor 
 	a.result = nil
 
 	a.resident = t == nil
+	a.progress.Known = false
+	if a.live != nil {
+		// A failed sampling round cannot grant the Builder backlog credit on
+		// an unverified branch. Restore credit after the next prefix check.
+		defer func() {
+			if !a.progress.Known {
+				a.live.Progress(prepared.Cursor{})
+			}
+		}()
+	}
 	if err := a.sample(ctx); err != nil {
 		return err
 	}
@@ -364,6 +435,10 @@ func (a *account) round(parent context.Context, t *Task, after *string, monitor 
 }
 
 func (a *account) runQueued(parent, ctx context.Context, after *string, n uint64, reconcileErr error, process func(context.Context, Task, bool) error) (result error) {
+	if a.Indexed {
+		primary := a.runIndexed(parent, ctx, n, reconcileErr, process)
+		return a.rotate(parent, ctx, after, true, primary, reconcileErr, process)
+	}
 	intakeCtx, cancel := context.WithTimeout(ctx, a.manager.Policy.RPCTimeout)
 	ingestErr := a.ingest(intakeCtx)
 	cancel()
@@ -390,6 +465,9 @@ func (a *account) runQueued(parent, ctx context.Context, after *string, n uint64
 			return err
 		}
 	}
+	return a.rotate(parent, ctx, after, occupied, primaryErr, reconcileErr, process)
+}
+func (a *account) rotate(parent, ctx context.Context, after *string, occupied bool, primaryErr, reconcileErr error, process func(context.Context, Task, bool) error) error {
 	// A stalled nonce may pause sends while other groups still need observation.
 	if occupied {
 		after = &a.watchAfter
@@ -413,7 +491,7 @@ func (a *account) runQueued(parent, ctx context.Context, after *string, n uint64
 	if o.Target != a.view.SettlementTarget || o.Network != a.view.Network || o.Publisher != a.Domain.Sender || key != o.key() {
 		return errors.Join(primaryErr, txmanager.ErrBusy)
 	}
-	if occupied {
+	if occupied || o.Indexed {
 		// Rotate through coverage independently of the lowest unresolved nonce.
 		// Only the priority task may sign or broadcast in this round.
 		// Coverage and finality each get a fresh RPC window even after
@@ -543,6 +621,12 @@ func (a *account) preview(ctx context.Context, out io.Writer, op txmanager.Opera
 	}
 	a.task = o
 	a.task.adopt(op.Nonce, r)
+	if a.Indexed {
+		a.previewOnly = true
+		if err = a.recoveryPlan(ctx, o); err != nil {
+			return err
+		}
+	}
 	if err := a.observe(ctx, a.task); err != nil {
 		return err
 	}
@@ -604,6 +688,11 @@ func (a *account) applyTransaction(ctx context.Context, out io.Writer, op txmana
 	o, err := a.fromPublication(p)
 	if err != nil {
 		return err
+	}
+	if a.Indexed {
+		if err = a.recoveryPlan(ctx, o); err != nil {
+			return err
+		}
 	}
 	if err = a.process(ctx, Task{BatchID: p.BatchID, GroupIndex: o.GroupIndex}, n, nil, op); err != nil {
 		return err
@@ -679,4 +768,15 @@ func (a *account) retire(ctx context.Context, out io.Writer, op txmanager.Operat
 		Carrier common.Hash
 		Record  txmanager.PublicRecord
 	}{op.Apply, carrier, r.Public()})
+}
+
+func RunLocal(ctx context.Context, c Configuration, permit string, live *prepared.Live) error {
+	a, e := configuredAccount(c, permit)
+	if e != nil {
+		return e
+	}
+	a.source = live
+	a.live = live
+	a.wake = live.Wake()
+	return a.run(ctx, io.Discard, nil)
 }

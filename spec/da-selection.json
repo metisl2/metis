@@ -1,0 +1,13 @@
+{
+  "method": "GET",
+  "path": "/batches/selected",
+  "query": {"cursor": "URL-escaped JSON"},
+  "cursor": ["Network", "Target", "Anchor", "Version", "After"],
+  "anchor": ["AcceptedID", "H", "E", "BlockID", "ConsensusRoot", "ExecutionHash", "ExecutionRoot"],
+  "boundary": ["H", "BlockID"],
+  "initial": {"Version": "", "After": "Anchor boundary"},
+  "page": ["Cursor", "Prepared", "Batches", "More"],
+  "batch": ["ID", "Parent", "End"],
+  "limit": 64,
+  "status": {"200": "page including empty tail", "400": "invalid cursor", "409": "resample", "503": "unavailable"}
+}

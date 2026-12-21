@@ -468,6 +468,11 @@ func (a *Archive) publishPrepared(p Prepared, target SettlementTarget) (Prepared
 // CoveredHead walks only the selected contiguous frozen tasks. The caller supplies
 // the authenticated settlement anchor and local jointly installed source heads.
 func (a *Archive) CoveredHead(anchor protocol.Head, target SettlementTarget, schedule protocol.Schedule, installed func(uint64) (protocol.Head, error)) (protocol.Head, error) {
+	return a.WalkCovered(anchor, target, schedule, installed, nil)
+}
+
+// WalkCovered reports complete, verified extensions of an installed cursor.
+func (a *Archive) WalkCovered(anchor protocol.Head, target SettlementTarget, schedule protocol.Schedule, installed func(uint64) (protocol.Head, error), visit func(Prepared, protocol.Head)) (protocol.Head, error) {
 	local, err := installed(anchor.H)
 	if err != nil {
 		return anchor, err
@@ -492,6 +497,9 @@ func (a *Archive) CoveredHead(anchor protocol.Head, target SettlementTarget, sch
 				return anchor, nil
 			}
 			return anchor, err
+		}
+		if visit != nil {
+			visit(p, next)
 		}
 		anchor = next
 	}

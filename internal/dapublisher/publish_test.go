@@ -2156,7 +2156,7 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		a.manual = false
 		prior := uint64(1)
 		a.task.Nonce = &prior
-		record := txmanager.Record{Intent: intent, Included: &txmanager.Inclusion{External: true, Status: types.ReceiptStatusSuccessful}}
+		record := txmanager.Record{PublicationSource: txmanager.Explicit, Intent: intent, Included: &txmanager.Inclusion{External: true, Status: types.ReceiptStatusSuccessful}}
 		before := backend.broadcasts
 		approve(t, a, permit)
 		if err := a.sendPosition(ctx, nonce, record, txmanager.Operation{}); err == nil || backend.broadcasts != before {

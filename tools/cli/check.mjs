@@ -47,6 +47,7 @@ const tree = {
     db: { verify: null },
   },
   "metis-da": {
+    run: null,
     builder: { run: null, build: null },
     publisher: { publish: null, enqueue: null, run: null },
     tx,
@@ -215,6 +216,7 @@ execute(
   /nonempty --datadir and --network must be provided together/,
 );
 execute("metis-node", ["proof", "import", "c", "j", "a"], /required.*datadir/);
+execute("metis-da", ["run"], /required.*config/);
 execute("metis-da", ["builder", "build", "--node", "n"], /unknown flag/);
 execute("metis-da", ["publisher", "publish", "b", "--archive", "a"], /unknown flag/);
 execute(

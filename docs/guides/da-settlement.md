@@ -4,7 +4,7 @@
 
 ### Prepare the publication inputs
 
-Run from the repository root with `curl` and `jq`. The Builder follows a running node. The Publisher uses a separate terminal and can publish consecutive positions of a frozen Batch in one Ethereum transaction.
+Run from the repository root with `curl` and `jq`. The Builder follows a running node. Run both workers together by default or isolate the Publisher on a separate host.
 
 | Input | Source |
 | --- | --- |
@@ -18,6 +18,53 @@ Run from the repository root with `curl` and `jq`. The Builder follows a running
 Match the Settlement and HistoryRegistry proxy addresses and runtime CodeHashes, Metis network, SettlementInstanceID, history instance, history version and Ethereum chain to the approved deployment. Keep the initial implementations, their code hashes, ProxyAdmin and upgrade owner in the deployment audit. A compatible implementation upgrade preserves the route. The approved governance controls implementation code, dependencies, permissions, storage layout and historical semantics. Historical proofs authenticate the selected proxy state only. Stop on an incompatible layout or rule change until a formal protocol upgrade is approved.
 
 In the permission’s `Target`, supply `ChainID` as a decimal string, `GenesisHash` as the Ethereum genesis hash, `Address` as the Settlement proxy and `Instance` as SettlementInstanceID. The Publisher checks the signing endpoint’s chain and canonical block, proxy code, network and instance. The intent binds the authorization, network, destination, BatchID, offset and ordered Blob commitments.
+
+### Run the combined service
+
+Build with `make contracts-build` and `go build -o build/metis-da ./cmd/metis-da`. Set `"Indexed": true` in both the account JSON and its separate publication permission. Review the historical backlog and spending limits before supplying permission. Existing selected Batches after canonical Accepted are immediately eligible, even on the first start.
+
+Create `da.json` with paths relative to the working directory. Substitute the actual node admin URL.
+
+```json
+{
+  "Node": "http://127.0.0.1:8546/node/REPLACE_WITH_PEER_ID",
+  "Archive": "build/prepared",
+  "Listen": "127.0.0.1:8080",
+  "Duration": "1m",
+  "MinFreeBytes": 1073741824,
+  "MaxPendingBatches": 8,
+  "Publisher": {
+    "Config": "publisher.json",
+    "Permission": "publication-permit.json"
+  }
+}
+```
+
+```sh
+# Only once for a new dedicated account after the working account checks
+build/metis-da tx init --config publisher.json
+build/metis-da run --config da.json
+curl -fsS http://127.0.0.1:8080/builder/status
+jq '{lastError,canSend,nextNonce,oldest,pendingNonces,task}' "$(jq -r .StatusFile publisher.json)"
+```
+
+Specify `StatusFile` in the account for the last command. Set optional `ProverTokenFile` in da.json to enable the protected private input API. The combined process reads Prepared data locally even if the account specifies a remote URL. It shares the signing account trust boundary with the API and Builder. Keep credentials out of da.json. Only the Publisher writes the Journal and every configured S3 archive.
+
+The example reserves headroom for local development. The five-Batch Fulu run used 13 raw Blobs (1,703,936 bytes) and about 2.3 MiB in the Prepared directory after three Batches. Eight maximum Batches alone can occupy 256 MiB of raw Blobs. Measure actual inputs, sealing workspace, Journal, compaction and maintenance needs on each filesystem. Raise the watermark accordingly. The service stops accepting new Records at or below the watermark or on an unknown reading. Already durable input keeps its deadline. At the backlog limit, only a collection extending the current installed parent may finish. A durable deadline from another parent never grants capacity. New collection resumes automatically when both checks pass. Inclusion never deletes archive data.
+
+Check `GET /builder/status` or the integrated `task.Builder` object. Expect `Ready=true`, `State="Ready"`, `API="Running"` and `Publisher="Running"` for a healthy combined service. A separate Builder reports `Publisher="Standalone"`. The first exiting worker appears in `Stopped` during shutdown. A paused service reports `Ready=false` and `DiskPaused` or `BacklogPaused`. Its selection can still have `State="Ready"` so the Publisher can clear the backlog. Leave recovery running. Check `Checked` for the last successful disk sample. A selected Blob that fails source commitment verification invalidates the selection until the Builder rebuilds it.
+
+Expect increasing Prepared and Published boundaries in `task.Progress` and no persistent `lastError`. The `canSend` field reports spending capability separately. When an old nonce blocks progress, use `task.BatchID`, `task.GroupIndex`, `task.Nonce`, `task.Authorization` and `task.WaitingSeconds` to locate it. The first missing Batch on the current chain can differ from that liability. Treat `Known=false` as unconfirmed. Published is the continuous verified Included prefix after Accepted. It can retreat on reorg and does not indicate node DA finality. Selection expires after a missed five-second poll and five-second probe window. On `selection_changed`, verify the Builder's network, route, installed history and current anchor. On `source_mismatch`, inspect `pending`, `nextNonce`, `oldest` and the original authorization before changing modes. An obsolete pending transaction can block the sender indefinitely. Never delete its Journal, skip a nonce or assume that competitor coverage removes local exposure.
+
+### Separate the workers
+
+For process isolation, stop the combined process first. Preserve the Archive, Journal, account domain and permission. Use the Builder command below with `--min-free-bytes 1073741824` or a measured local threshold. Set `Prepared` in publisher.json to the online Builder URL and run the following on the signing host.
+
+```sh
+build/metis-da publisher run --config publisher.json --permission publication-permit.json
+```
+
+Protect cross-host traffic with an authenticated connection. Trust the designated Builder for installed L2 selection. Keep signing and archive write credentials on the Publisher host. The standalone Builder has no Publisher feedback and uses disk capacity alone. An offline archive cannot authorize discovery. Stop both processes before returning to combined mode. Reuse the original directories without repeating initialization.
 
 ### Start the Builder
 

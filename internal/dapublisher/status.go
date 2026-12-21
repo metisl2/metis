@@ -48,6 +48,7 @@ type carrierSearch struct {
 }
 
 type publicationObservation struct {
+	Indexed          bool           `json:",omitempty"`
 	Search           *carrierSearch `json:",omitempty"`
 	ProvisionalNonce *uint64        `json:",omitempty"`
 	LatestNonce      *uint64        `json:",omitempty"`
@@ -74,6 +75,7 @@ type publicationObservation struct {
 
 	// Derived from this round's coverage and local nonce, never journaled.
 	operatorRecoveryRequired bool
+	pendingSince             time.Time
 }
 
 func (o *publicationObservation) bindIndex(manifest da.BatchManifest, hashes []common.Hash, preparedAt time.Time) {

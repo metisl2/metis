@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"math/big"
 	"slices"
-	"strings"
 	"time"
 
 	"github.com/cockroachdb/pebble/v2"
@@ -21,6 +20,7 @@ import (
 	"github.com/metisl2/metis/da"
 	"github.com/metisl2/metis/internal/dastore"
 	"github.com/metisl2/metis/internal/jsonfile"
+	"github.com/metisl2/metis/internal/prepared"
 	"github.com/metisl2/metis/internal/signing"
 	"github.com/metisl2/metis/txmanager"
 )
@@ -28,6 +28,7 @@ import (
 var errViewChanged = errors.New("L1 observation advanced")
 
 type Configuration struct {
+	Indexed                                                                                             bool
 	BalanceWarningWei                                                                                   *big.Int
 	Domain                                                                                              txmanager.Domain
 	JournalRoot, RPC, Network, Route, ArchiveConfig, Prepared, TaskDirectory, StatusFile, MetricsListen string
@@ -37,6 +38,7 @@ type Configuration struct {
 }
 
 type Permission struct {
+	Indexed                                                                    bool
 	Authorization                                                              common.Hash
 	Expires                                                                    time.Time
 	GasLimit                                                                   uint64
@@ -57,8 +59,15 @@ type intake struct {
 	Task
 	State string
 }
+
 type account struct {
-	resident bool
+	previewOnly bool
+	resident    bool
+	source      prepared.Source
+	live        *prepared.Live
+	progress    progress
+	plan        *selectionPlan
+	wake        <-chan struct{}
 
 	result       *publicationResult
 	confirmation *confirmationProgress
@@ -130,6 +139,11 @@ func (a *account) open(ctx context.Context, init bool) error {
 		if err = k.Validate(); err != nil {
 			return err
 		}
+		if a.Indexed {
+			if _, err = dastore.Open(ctx, a.ArchiveConfig); err != nil {
+				return fmt.Errorf("publication archive configuration: %w", err)
+			}
+		}
 		key = k
 		authorize = a.authorize
 	}
@@ -138,6 +152,9 @@ func (a *account) open(ctx context.Context, init bool) error {
 		return err
 	}
 	a.manager = m
+	if err = m.ConfigurePublication(a.Indexed); err != nil {
+		return err
+	}
 	m.Policy = policy
 	m.BeforeBroadcast = a.archiveAndResample
 	return nil
@@ -162,7 +179,7 @@ func (a *account) publicationView(ctx context.Context) (txmanager.View, error) {
 	if err := latest.sample(ctx); err != nil {
 		return txmanager.View{}, err
 	}
-	if latest.view.SettlementTarget != a.task.Target || latest.view.Network != a.task.Network {
+	if latest.view.SettlementTarget != a.task.Target || latest.view.Network != a.task.Network || a.Indexed && latest.view.Anchor != a.view.Anchor {
 		return txmanager.View{}, errViewChanged
 	}
 	return txmanager.View{Block: latest.view.Head}, nil
@@ -194,7 +211,7 @@ func (a *account) permissionFor(index *uint32) (Permission, error) {
 	if err != nil {
 		return p, errors.Join(errPermission, err)
 	}
-	if p.Authorization == (common.Hash{}) || !time.Now().Before(p.Expires) || p.Target != a.view.SettlementTarget || p.FirstGroup == nil || p.LastGroup == nil || *p.LastGroup >= da.MaxGroups || *p.LastGroup < *p.FirstGroup || index != nil && !p.covers(*index) || p.GasLimit == 0 {
+	if p.Indexed != a.Indexed || p.Authorization == (common.Hash{}) || !time.Now().Before(p.Expires) || p.Target != a.view.SettlementTarget || p.FirstGroup == nil || p.LastGroup == nil || *p.LastGroup >= da.MaxGroups || *p.LastGroup < *p.FirstGroup || index != nil && !p.covers(*index) || p.GasLimit == 0 {
 		return p, errPermission
 	}
 	for _, v := range []*big.Int{p.FeeCapWei, p.TipCapWei, p.BlobFeeCapWei, p.MaxNetworkFeeWei, p.CumulativeBudgetWei, a.DailyBudgetWei, a.MinBalanceWei} {
@@ -233,6 +250,9 @@ func (a *account) authorize(ctx context.Context, v txmanager.View, i txmanager.I
 	head := current.Block
 	if head.Hash() != v.Block.Hash() {
 		return nil, errViewChanged
+	}
+	if err := a.authorizeSource(ctx, head, p, i, tx.Nonce()); err != nil {
+		return nil, err
 	}
 	if err := a.checkCoverage(ctx, head, p, tx.Nonce(), isCompact(tx)); err != nil {
 		return nil, err
@@ -388,7 +408,7 @@ func (a *account) checkCanonical(ctx context.Context, height uint64, hash common
 
 func (a *account) loadIndex(ctx context.Context, o *publicationObservation) error {
 	if len(o.BatchHashes) == 0 {
-		if a.Prepared == "" {
+		if a.source == nil && a.Prepared == "" {
 			return errors.New("new publication requires a Prepared URL")
 		}
 		read := ctx
@@ -397,7 +417,7 @@ func (a *account) loadIndex(ctx context.Context, o *publicationObservation) erro
 			read, cancel = context.WithTimeout(ctx, a.manager.Policy.RPCTimeout)
 			defer cancel()
 		}
-		prepared, err := readPreparedManifest(read, strings.TrimRight(a.Prepared, "/")+"/batches/"+o.BatchID.Hex(), o.BatchID, o.GroupIndex, o.Network)
+		prepared, err := readPreparedManifest(read, a.preparedSource(), o.BatchID, o.GroupIndex, o.Network)
 		if err != nil {
 			return err
 		}
@@ -405,6 +425,7 @@ func (a *account) loadIndex(ctx context.Context, o *publicationObservation) erro
 	}
 	return nil
 }
+
 func (a *account) observe(ctx context.Context, o *publicationObservation) error {
 	if err := a.loadIndex(ctx, o); err != nil {
 		return err
@@ -491,36 +512,17 @@ func (a *account) prepare(ctx context.Context, n uint64, p Permission, r txmanag
 		tx.Sidecar = old.BlobTxSidecar()
 		tx.Data = old.Data()
 		tx.Gas = old.Gas()
-	} else {
-		if a.Prepared == "" {
-			return nil, errors.New("new publication requires a Prepared URL")
-		}
-		mask, err := a.bitmap(ctx, o, a.view.Head)
-		if err != nil {
-			return nil, err
-		}
-		compact := mask.Sign() != 0 && a.compactEvidence(ctx, n, a.view.Head, mask)
-		// Optional historical reads must not consume the Prepared timeout.
-		ctx, cancel := context.WithTimeout(ctx, a.manager.Policy.RPCTimeout)
-		defer cancel()
-		base := strings.TrimRight(a.Prepared, "/") + "/batches/" + o.BatchID.Hex()
-		prepared, err := readPreparedManifest(ctx, base, o.BatchID, o.GroupIndex, o.Network)
-		if err != nil {
-			return nil, err
-		}
-		if prepared.Manifest != o.Manifest || !slices.Equal(prepared.BlobVersionedHashes, o.BatchHashes) {
-			return nil, errors.New("prepared blob list changed")
-		}
-		tx.BlobHashes = o.hashes()
-		tx.Sidecar, tx.Data, err = readPublication(ctx, base, prepared, o.GroupIndex, compact)
-		if err != nil {
-			return nil, err
-		}
+	} else if err := a.fillPublication(ctx, tx); err != nil {
+		return nil, err
 	}
 	return types.NewTx(tx), nil
 }
 
 func (o *publicationObservation) adopt(n uint64, r txmanager.Record) {
+	o.pendingSince = time.Time{}
+	if r.Included == nil && len(r.Versions) > 0 {
+		o.pendingSince = r.Versions[0].Created
+	}
 	if r.Included != nil || o.Nonce == nil || *o.Nonce != n {
 		o.RegistrationMissingSince = time.Time{}
 	}
@@ -739,6 +741,9 @@ func (a *account) sendPosition(ctx context.Context, next uint64, r txmanager.Rec
 	if err != nil {
 		return err
 	}
+	if o.Nonce != nil && r.PublicationSource != txmanager.PublicationSource(a.Indexed) {
+		return errSource
+	}
 	if r.Included != nil {
 		if a.manual || (!r.Included.External && r.Included.Status != types.ReceiptStatusFailed) || p.Authorization == r.Intent.Authorization {
 			return errors.New("consumed group requires verified coverage or renewed publication authority")
@@ -848,4 +853,49 @@ func (a *account) approvedPublication(ctx context.Context, v txmanager.View, p P
 		}
 	}
 	return tx, intent, nil
+}
+
+func (a *account) authorizeSource(ctx context.Context, head *types.Header, p Permission, i txmanager.Intent, nonce uint64) error {
+	record, readErr := a.manager.Record(nonce)
+	frozen := readErr == nil
+	if frozen {
+		if record.PublicationSource != txmanager.PublicationSource(a.Indexed) || record.Intent.Authorization != i.Authorization || !a.task.matches(record.Intent.Publication) {
+			return errSource
+		}
+	} else if !errors.Is(readErr, pebble.ErrNotFound) {
+		return readErr
+	}
+	if a.Indexed {
+		return a.revalidate(ctx, head, p, frozen)
+	}
+	return nil
+}
+
+func (a *account) fillPublication(ctx context.Context, tx *types.BlobTx) error {
+	o := a.task
+	if a.source == nil && a.Prepared == "" {
+		return errors.New("new publication requires a Prepared URL")
+	}
+	mask, err := a.bitmap(ctx, o, a.view.Head)
+	if err != nil {
+		return err
+	}
+	compact := mask.Sign() != 0 && a.compactEvidence(ctx, tx.Nonce, a.view.Head, mask)
+	// Optional historical reads must not consume the Prepared timeout.
+	ctx, cancel := context.WithTimeout(ctx, a.manager.Policy.RPCTimeout)
+	defer cancel()
+	base := a.preparedSource()
+	prepared, err := readPreparedManifest(ctx, base, o.BatchID, o.GroupIndex, o.Network)
+	if err != nil {
+		return err
+	}
+	if prepared.Manifest != o.Manifest || !slices.Equal(prepared.BlobVersionedHashes, o.BatchHashes) {
+		return errors.New("prepared blob list changed")
+	}
+	tx.BlobHashes = o.hashes()
+	tx.Sidecar, tx.Data, err = readPublication(ctx, base, prepared, o.GroupIndex, compact)
+	if err != nil {
+		return err
+	}
+	return nil
 }

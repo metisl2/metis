@@ -175,20 +175,20 @@ func (a *Archive) pendingCollection() (collection, error) {
 
 // SealExpiredCollection seals expired durable input locally. An outstanding deadline
 // bounds source and settlement checks before the collector can accept new input.
-func (a *Archive) SealExpiredCollection(ctx context.Context, schedule protocol.Schedule) (time.Time, error) {
+func (a *Archive) SealExpiredCollection(ctx context.Context, schedule protocol.Schedule) (time.Time, protocol.Head, error) {
 	a.writer.Lock()
 	defer a.writer.Unlock()
 	pending, err := a.pendingCollection()
 	if err != nil || pending.First.IsZero() {
-		return time.Time{}, err
+		return time.Time{}, protocol.Head{}, err
 	}
 	now := time.Now()
 	if !now.Before(pending.First) && now.Before(pending.Deadline) {
-		return pending.Deadline, nil
+		return pending.Deadline, pending.Parent, nil
 	}
 	// Through is the last durably accepted record; collection never calls a loader.
 	_, err = a.collectActive(ctx, pending, schedule, CollectionPolicy{Through: pending.End}, nil)
-	return time.Time{}, err
+	return time.Time{}, protocol.Head{}, err
 }
 
 func (active collection) read(ctx context.Context, a *Archive, h uint64, load func(context.Context, uint64) ([]byte, error)) ([]byte, error) {
