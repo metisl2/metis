@@ -1143,6 +1143,22 @@ func testSuccessiveForks(t *testing.T, delay bool) {
 	}
 	node.Rollback()
 	commit(common.Address{2})
+	// Geth builds the initial transaction index asynchronously. A missing
+	// local receipt is conclusive only once that index is ready.
+	indexCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	for {
+		progress, err := client.(ethereum.ChainSyncReader).SyncProgress(indexCtx)
+		check(err)
+		if progress == nil || progress.TxIndexRemainingBlocks == 0 {
+			break
+		}
+		select {
+		case <-indexCtx.Done():
+			t.Fatal("waiting for Geth transaction index", indexCtx.Err())
+		case <-time.After(time.Millisecond):
+		}
+	}
 	unknown()
 	fork()
 	node.Commit()

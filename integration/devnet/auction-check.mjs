@@ -50,8 +50,16 @@ try {
     }
   }
   await start(root, "validator");
+  const { AdminPort: validatorPort } = JSON.parse(
+    readFileSync(join(root, "validator", "network.json")),
+  );
+  const decisions = [
+    [3, "NORMAL"],
+    [4, "INVALID_PAYLOAD"],
+    [5, "NO_REVEAL"],
+  ];
   const rounds = [];
-  for (const h of [3, 4, 5]) {
+  for (const [h, result] of decisions) {
     await waitFor(
       async () => (await read("full", "/head")).H === h - 1,
       "installed auction parent",
@@ -76,7 +84,7 @@ try {
     );
     if (h !== 5) mark("release", h);
     await waitFor(
-      async () => (await read("full", "/head")).H === h,
+      async () => (await read("full", "/head")).H >= h,
       "installed recovered decision at H" + h,
     );
     const status = await read("full", "/public");
@@ -85,12 +93,27 @@ try {
     assert.equal(status.Recovery.Selection, selection.Selection);
     rounds.push(status.Recovery);
     const full = (await read("full", "/archive/" + h)).Head;
+    assert.equal(full.H, h);
     assert.equal(full.E, 2);
     await waitFor(
-      async () => (await read("archive", "/head")).H === h,
+      async () => (await read("archive", "/head")).H >= h,
       "Archive installed decision",
     );
     assert.deepEqual((await read("archive", "/archive/" + h)).Head, full);
+    // Check each kind when it first occurs after restart. Once H5 jails the
+    // remaining Sequencer, Validator builds can increment NORMAL again.
+    const metrics = (
+      await (await fetch("http://127.0.0.1:" + validatorPort + "/metrics")).text()
+    ).split("\n");
+    const kind = result.toLowerCase();
+    assert.ok(metrics.includes(`metis_results_signed_total{kind="${kind}"} 1`), kind);
+    assert.ok(metrics.includes(`metis_blocks_installed_total{kind="${kind}"} 1`), kind);
+    if (h === 5) {
+      assert.ok(metrics.includes('metis_node_info{role="validator"} 1'));
+      assert.ok(
+        metrics.some((line) => line.startsWith('metis_relay_fallbacks_total{operation="reveal"} ')),
+      );
+    }
     if (h === 3) {
       await start(root, "relay-a");
       await stop(root, "archive-b");
@@ -154,7 +177,8 @@ try {
       assert.deepEqual(await read("full", "/head"), full);
     }
   }
-  await waitFor(async () => (await read("archive-b", "/head")).H === 5, "second archive at H5");
+  await waitFor(async () => (await read("archive-b", "/head")).H >= 5, "second archive through H5");
+  const h5 = (await read("archive-b", "/archive/5")).Head;
   for (const [from, to] of [
     [2, 4],
     [2, 4],
@@ -187,22 +211,8 @@ try {
       (await read("full", "/archive/1")).Head,
       (await read("archive", "/archive/1")).Head,
     );
-    if (to === 4)
-      assert.deepEqual((await read("full", "/archive/5")).Head, await read("full", "/head"));
+    if (to === 4) assert.deepEqual((await read("full", "/archive/5")).Head, h5);
   }
-  const { AdminPort } = JSON.parse(readFileSync(join(root, "validator", "network.json")));
-  const metrics = (await (await fetch("http://127.0.0.1:" + AdminPort + "/metrics")).text()).split(
-    "\n",
-  );
-  for (const kind of ["normal", "invalid_payload", "no_reveal"]) {
-    // The validator restarted after H2 and then signed and installed H3-H5.
-    assert.ok(metrics.includes(`metis_results_signed_total{kind="${kind}"} 1`), kind);
-    assert.ok(metrics.includes(`metis_blocks_installed_total{kind="${kind}"} 1`), kind);
-  }
-  assert.ok(metrics.includes('metis_node_info{role="validator"} 1'));
-  assert.ok(
-    metrics.some((line) => line.startsWith('metis_relay_fallbacks_total{operation="reveal"} ')),
-  );
   const archive = join(root, "export");
   await exportHistory(root, "archive", 5, archive);
   writeFileSync(join(archive, "observed-auctions.json"), JSON.stringify(rounds));
@@ -248,8 +258,8 @@ try {
   });
   console.log(
     JSON.stringify({
-      heights: [3, 4, 5],
-      results: ["NORMAL", "INVALID_PAYLOAD", "NO_REVEAL"],
+      heights: decisions.map(([h]) => h),
+      results: decisions.map(([, result]) => result),
       rounds: rounds.map((r) => r.Round),
     }),
   );
