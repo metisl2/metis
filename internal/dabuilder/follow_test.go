@@ -536,13 +536,14 @@ func TestCapacityAndGenesis(t *testing.T) {
 		t.Fatal("high watermark allowed collection")
 	}
 	c.MinFreeBytes = 1
-	if !c.space() {
+	if !c.space() || live.Health().Checked.IsZero() {
 		t.Fatal("free disk did not resume")
 	}
 	last := live.Health().Checked
+	c.MinFreeBytes = 0 // The standalone Builder defaults to a zero watermark.
 	c.dir = filepath.Join(c.dir, "missing")
-	if c.space() || live.Health().Checked != last {
-		t.Fatal("unknown disk allowed collection")
+	if c.space() || !live.Health().DiskPaused || live.Health().Checked != last {
+		t.Fatal("failed disk check must pause collection and preserve the last successful check")
 	}
 	cursor := preparedapi.Start(common.Hash{1}, da.SettlementTarget{}, preparedapi.Anchor{})
 	prev := preparedapi.Boundary{H: 20}

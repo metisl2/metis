@@ -156,12 +156,13 @@ func (c *Capacity) canStart() bool {
 
 func (c *Capacity) space() bool {
 	var stat syscall.Statfs_t
+	var free uint64
 	err := syscall.Statfs(c.dir, &stat)
-	free := uint64(stat.Bavail) * uint64(stat.Bsize)
-	ok := err == nil && free > c.MinFreeBytes
-	if err == nil {
+	if err == nil && stat.Bsize > 0 {
+		free = uint64(stat.Bavail) * uint64(stat.Bsize)
 		c.last = time.Now()
 	}
+	ok := free > c.MinFreeBytes
 	if c.paused != !ok {
 		log.Printf("builder free=%d minimum=%d paused=%t last_success=%v error=%v", free, c.MinFreeBytes, !ok, c.last, err)
 	}
