@@ -1,0 +1,7 @@
+{
+  "truncated_offsets": "08000000080000",
+  "gap_before_transactions": "090000000900000000",
+  "backwards_reveal_offset": "0800000007000000",
+  "reveal_offset_past_end": "0800000009000000",
+  "priced_empty_candidate": "01000000000000001000000010000000"
+}

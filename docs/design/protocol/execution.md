@@ -53,8 +53,8 @@ open = PrepareAttempt(parentContext, VerifyPublicationPlan(parent, rules, eviden
 transition = PreExecuteNormal(parentCL, parentEL, open, candidateInput)
 RequireBidSigningGates(open, candidateInput, transition)
 bid = SignBid(open, candidateInput, transition.ExecutionResult)
-// Validator: close all timely complete admission tasks, keep one highest valid
-// bid per SequencerIndex, then sort by (-weightedScore, -bidAmountGwei, tieScore, SequencerIndex), §2.2.
+// Validator: close all timely complete admission tasks and keep the highest
+// valid bid per SequencerIndex. Select the winner in one pass using §2.2.
 if no valid bid: CloseAttemptSafelyAndRetrySameHeight(); return
 selection = Select(open, frozenBidSet)  // durable intent, valid deadline, unique responsibility
 deliveryAuthorization = OriginalWindow(selection, open, rules)
@@ -113,14 +113,14 @@ Each protected CALL has a fixed caller/target/selector/code, a dedicated Gas Lim
 
 ### 3.5 NORMAL: Treasury Automatic Settlement
 
-All previous INVALID_PAYLOAD PendingTreasuryPenalties will be fully credited to the Treasury account during the first legitimate NORMAL BeginBlock (without callbacks or related to EIP-4895/regular claims):
+At BeginBlock, the next NORMAL credits Treasury with the full parent penalty balance before user transactions. This includes the winning prices from NO_REVEAL and INVALID_PAYLOAD and the bond penalties from INVALID_PAYLOAD. The credit executes no callback and creates no EIP-4895 withdrawal or claim.
 
 ```text
-p = parent.PendingTreasuryPenaltyGwei
+p = parent.Custody.PendingPenaltyGwei
 if p > 0:
-    CL.PendingTreasuryPenalty -= p
-    CL.ConsensusCustodyGwei -= p
     EVM.Balance(fixedTreasury) += p * 10^9 wei
+// EndBlock accounts for that credit in the same NORMAL transition.
+CL.Custody.PendingPenaltyGwei = 0
 ```
 
 Rollback required/unselected: stateless; retry within the same parent avoids duplicate payments. The BaseFee is a separate actual source and cannot be counted repeatedly.
@@ -202,11 +202,12 @@ Cost input proceeds with a valid UPDATE for a unique L1Anchor (§1.6); public UP
 #### 3.9.5 L1 Price Inheritance and Independent Fixed Rewards
 
 ```text
-fixedRewardGwei(H) = NORMAL && parent.RewardPoolGwei >= configuredFixedRewardGwei(H)
+fixedRewardGwei(H) = source == Auction && result == NORMAL
+                    && parent.RewardPoolGwei >= configuredFixedRewardGwei(H)
                     ? configuredFixedRewardGwei(H) : 0
 ```
 
-Reprice with the inherited L1 input and current parameters when no new anchor is supplied. Pay only from the parent pool. A shortfall pays zero and creates no debt. Anchor updates earn no separate payment.
+Reprice with the inherited L1 input and current parameters when no new anchor is supplied. Only an auction NORMAL can pay a fixed reward from the parent pool. A shortfall pays zero and creates no debt. Anchor updates earn no separate payment.
 
 ### 3.10 Cost-based approach, system operations, and operational responsibilities
 
@@ -220,7 +221,7 @@ The cost report is independent of pricing: actual expenses and reasonable costs 
 | MeterDA | Standardize transaction content, measurement version → billableDaGas |
 | ValidateAndChargeFees | Standard Input/DA Context → Balance Eligibility, Actual Charges, and Execution Results |
 | AcceptDAParameters / ParamsAtH | Hub manages real queue access permissions, request/atomic configuration groups/consumption sequence numbers → sequential subsequent configuration; the current H refers to the parent configuration |
-| EvaluateFixedReward | Legal NORMAL/Parent Pool/Fixed Gwei → Rewards |
+| EvaluateFixedReward | Production source, result kind, parent pool and configured fixed reward → reward in Gwei |
 | ReportCost | Expense receipts/Actual charges/Exchange rates → Operational report, no price adjustment permissions |
 | Vault.withdraw / availableBalance | current OperationsVault Owner, actual balance/recipient/amountWei → regular actual withdrawal or query (§4.9) |
 | Bridge.executeMessage(s) / FeeLedger.claimETH | §6.5/6.8 Solidity Proofs, Operations/Expenses, Historical Owner → Atomic Final State or Debt Collection/Mint |

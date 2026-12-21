@@ -1002,7 +1002,9 @@ func TestValidatorIndexExhaustion(t *testing.T) {
 			t.Fatal(err)
 		}
 		n.head.ConsensusRoot = common.Hash(n.native.Tree.Root())
-		n.publishInstalledView()
+		if err := n.publishInstalledView(); err != nil {
+			t.Fatal(err)
+		}
 	}
 	// Pin the synthetic boundary in an installed parent before querying its successor.
 	f.selfBuild()

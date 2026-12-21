@@ -10,6 +10,7 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 
+	"github.com/metisl2/metis/internal/jsonfile"
 	"github.com/metisl2/metis/protocol"
 )
 
@@ -156,9 +157,17 @@ func TestCandidateLayout(t *testing.T) {
 			}
 		})
 	}
-	for _, raw := range []string{"010000000000000010000000100000", "0100000000000000110000001100000000", "0100000000000000100000000f000000"} {
-		if err := protocol.UnmarshalSSZ(new(protocol.CandidateInput), common.FromHex(raw)); err == nil {
-			t.Fatalf("accepted %s", raw)
+	invalid, err := jsonfile.Read[map[string]string]("../spec/testvectors/invalid-candidate-inputs.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, encoded := range invalid {
+		raw, err := hex.DecodeString(encoded)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if err := protocol.UnmarshalSSZ(new(protocol.CandidateInput), raw); err == nil {
+			t.Errorf("accepted %s: %x", name, raw)
 		}
 	}
 }

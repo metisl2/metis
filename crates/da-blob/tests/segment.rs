@@ -136,6 +136,7 @@ fn maximum_signed_record_matches_geth_blobs() -> anyhow::Result<()> {
     let reframed_hashes: Vec<B256> =
         serde_json::from_value(vector["ReframedBlobVersionedHashes"].clone())?;
     let mut stream = Vec::new();
+    let mut changed_terminal = Vec::new();
     let mut raw_bytes = 0;
     let mut merged_body = Vec::new();
     let mut keys = std::collections::BTreeMap::new();
@@ -161,13 +162,20 @@ fn maximum_signed_record_matches_geth_blobs() -> anyhow::Result<()> {
                 );
             }
         }
-        let record = signed.replay_inputs().as_ssz_bytes();
+        let mut inputs = signed.replay;
+        let record = inputs.as_ssz_bytes();
         let length = (record.len() + 4) as u64;
         stream.extend_from_slice(&0u16.to_le_bytes());
         stream.extend_from_slice(&1u32.to_le_bytes());
         stream.extend_from_slice(&length.to_le_bytes());
         stream.extend_from_slice(&length.to_le_bytes());
         stream.extend_from_slice(&(record.len() as u32).to_le_bytes());
+        if inputs.header.height == manifest.end_height {
+            // Keep the payload and parent chain valid through the final record.
+            inputs.header.consensus_root[0] ^= 1;
+            changed_terminal.clone_from(&stream);
+            inputs.ssz_append(&mut changed_terminal);
+        }
         stream.extend_from_slice(&record);
         merged_body.extend_from_slice(&stream[stream.len() - length as usize..]);
         raw_bytes += length as usize;
@@ -327,28 +335,34 @@ fn maximum_signed_record_matches_geth_blobs() -> anyhow::Result<()> {
         })
         .unwrap_err();
     assert!(err.to_string().contains("Blob KZG commitment"), "{err}");
-    // Even a coherently republished stream with new commitments and a new
-    // BatchID must reproduce the announced replay and terminal identities.
-    let new_hashes: Vec<_> = tampered
-        .iter()
-        .map(metis_da_blob::blob_versioned_hash)
-        .collect::<anyhow::Result<_>>()?;
-    let changed = BatchManifest {
-        blob_hashes_root: metis_da_blob::manifest::blob_hash_root(&new_hashes),
-        ..manifest.clone()
-    };
-    let err = changed
-        .bind_replay(
-            changed.id(),
-            (&new_hashes, &tampered),
-            expanded_bytes,
-            |_| Ok(()),
-        )
-        .unwrap_err();
-    assert!(
-        err.to_string().contains("unattributable reveal bytes"),
-        "{err}"
-    );
+    // Republish both mutations with valid Blob commitments and BatchIDs.
+    // Only the header change should reach the final replay check.
+    for (carriers, reason) in [
+        (tampered, "unattributable reveal bytes"),
+        (
+            pack(&frame(&changed_terminal)),
+            "batch replay commitment or terminal identity mismatch",
+        ),
+    ] {
+        let new_hashes: Vec<_> = carriers
+            .iter()
+            .map(metis_da_blob::blob_versioned_hash)
+            .collect::<anyhow::Result<_>>()?;
+        let changed = BatchManifest {
+            blob_hashes_root: metis_da_blob::manifest::blob_hash_root(&new_hashes),
+            ..manifest.clone()
+        };
+        assert_ne!(changed.id(), id);
+        let err = changed
+            .bind_replay(
+                changed.id(),
+                (&new_hashes, &carriers),
+                expanded_bytes,
+                |_| Ok(()),
+            )
+            .unwrap_err();
+        assert_eq!(err.to_string(), reason);
+    }
     let mut swapped = blobs.clone();
     swapped.swap(0, 1);
     assert!(

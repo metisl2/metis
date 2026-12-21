@@ -204,12 +204,13 @@ fn candidate_layout() {
         assert_eq!(input.key_reveals.len(), reveals);
         assert_eq!(input.as_ssz_bytes(), raw);
     }
-    for bad in [
-        "010000000000000010000000100000",
-        "0100000000000000110000001100000000",
-        "0100000000000000100000000f000000",
-    ] {
-        assert!(Input::from_ssz_bytes(&hex::decode(bad).unwrap()).is_err());
+    let invalid: std::collections::BTreeMap<String, String> = serde_json::from_str(include_str!(
+        "../../../spec/testvectors/invalid-candidate-inputs.json"
+    ))
+    .unwrap();
+    for (name, encoded) in invalid {
+        let raw = hex::decode(encoded).unwrap();
+        assert!(Input::from_ssz_bytes(&raw).is_err(), "accepted {name}");
     }
 }
 
