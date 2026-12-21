@@ -22,7 +22,8 @@ export function createBridgeSite(work) {
     "/rpc/l1": load("sources.json").el1,
     "/rpc/l2": "http://127.0.0.1:" + load("sequencer-a/network.json").RPC.HTTPPort,
   };
-  const origin = load("stores.json")[0] + "/metis-bridge/";
+  const store = load("store.json");
+  const origin = store.Endpoint + "/" + store.Bucket + "/";
   const root = resolve("build/bridge-spa");
   return createServer(async (req, res) => {
     try {

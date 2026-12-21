@@ -40,9 +40,9 @@ func TestProofMonitorReportsChangedStoreBinding(t *testing.T) {
 	c := proofConfig{
 		Database: filepath.Join(dir, "index"), Inbox: filepath.Join(dir, "inbox"),
 		Network: dir, Contracts: "../../contracts/out", RPC: "http://localhost",
-		Stores: replicas{Region: "us-east-1", Endpoints: [2]string{"http://origin", "http://mirror"}, Buckets: [2]string{"proofs", "proofs"}},
+		Store: storeConfig{Region: "us-east-1", Endpoint: "http://origin", Bucket: "proofs"},
 	}
-	_, ledger, err := c.Stores.open(t.Context(), c.Database)
+	_, ledger, err := c.Store.open(t.Context(), c.Database)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -53,13 +53,13 @@ func TestProofMonitorReportsChangedStoreBinding(t *testing.T) {
 	if err := runProofService(t.Context(), c, time.Second, true); err == nil || !strings.Contains(err.Error(), "missing Genesis bridge configuration") {
 		t.Fatalf("proof worker started without a bridge: %v", err)
 	}
-	c.Stores.Endpoints[0] = "http://different-origin"
+	c.Store.Endpoint = "http://different-origin"
 	err = runProofService(t.Context(), c, time.Second, true)
-	if err == nil || !strings.Contains(err.Error(), "publication ledger belongs to different stores") {
+	if err == nil || !strings.Contains(err.Error(), "publication ledger belongs to a different store") {
 		t.Fatalf("changed store binding: %v", err)
 	}
 	status, err := jsonfile.Read[proofMonitor](c.Database + ".status.json")
-	if err != nil || status.LastError != "publication ledger belongs to different stores" {
+	if err != nil || status.LastError != "publication ledger belongs to a different store" {
 		t.Fatalf("missing store binding failure in status: %q, %v", status.LastError, err)
 	}
 }
@@ -137,7 +137,7 @@ func TestStalledPrimaryDoesNotSuppressPublicationIntake(t *testing.T) {
 	ctx, stop := context.WithTimeout(t.Context(), 5*time.Second)
 	defer stop()
 	m := proofMonitor{}
-	err = runPublication(ctx, c, x, ledger, nil, [2]publication.Store{}, &m, time.Second, true)
+	err = runPublication(ctx, c, x, ledger, nil, publication.Store{}, &m, time.Second, true)
 	if !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "publication intake queued.json") || ctx.Err() != nil || m.LastSuccessfulSync != nil {
 		t.Fatalf("stalled source suppressed intake or advanced success time: %v", err)
 	}
@@ -149,7 +149,7 @@ func TestStalledPrimaryDoesNotSuppressPublicationIntake(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	done := make(chan error, 1)
 	go func() {
-		done <- runPublication(ctx, c, x, ledger, nil, [2]publication.Store{}, &proofMonitor{}, 10*time.Millisecond, false)
+		done <- runPublication(ctx, c, x, ledger, nil, publication.Store{}, &proofMonitor{}, 10*time.Millisecond, false)
 	}()
 	defer func() {
 		cancel()

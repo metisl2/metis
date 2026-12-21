@@ -22,6 +22,6 @@ if [[ -z ${METIS_DA_ARCHIVE_CONFIG:-} ]]; then
   if ! "${archive_request[@]}" -I "$archive_endpoint/replay-da" >/dev/null 2>&1; then
     "${archive_request[@]}" -X PUT "$archive_endpoint/replay-da" >/dev/null
   fi
-  jq -n --arg endpoint "$archive_endpoint" '[{Bucket:"replay-da",Region:"us-east-1",Endpoint:$endpoint}]' > "$METIS_DA_ARCHIVE_CONFIG.tmp"
+  jq -n --arg endpoint "$archive_endpoint" '{Bucket:"replay-da",Region:"us-east-1",Endpoint:$endpoint}' > "$METIS_DA_ARCHIVE_CONFIG.tmp"
   mv "$METIS_DA_ARCHIVE_CONFIG.tmp" "$METIS_DA_ARCHIVE_CONFIG"
 fi

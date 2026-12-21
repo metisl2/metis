@@ -290,7 +290,7 @@ if (action === "init") {
     run(path("metis-executor"), ["tx", "init", "--config", path(candidate)], { stdio: "inherit" });
     renameSync(path(candidate), path(config));
   }
-  const stores = load("stores.json");
+  const store = load("store.json");
   save("executor.json", {
     Execution: { Config: path(config) },
     Proof: {
@@ -301,7 +301,7 @@ if (action === "init") {
       Contracts: "contracts/out",
       RPC: endpoint("sequencer-a"),
       CollectSeconds: 0,
-      Stores: { Region: "us-east-1", Endpoints: stores, Buckets: ["metis-bridge", "metis-bridge"] },
+      Store: store,
     },
   });
 } else if (action === "height") {
@@ -346,7 +346,7 @@ if (action === "init") {
     m2e: { outboxCount: checkpoint[1] },
     routesReady: existsSync(path("routes-ready")),
   };
-  if (checkpoint[1] > 0n && existsSync(path("stores.json"))) {
+  if (checkpoint[1] > 0n && existsSync(path("store.json"))) {
     const instance = suite.outboxInstances.m2e,
       capacity = BigInt(m.GenericBridge.EpochCapacity);
     const tree = bridgeTreeID({
@@ -355,16 +355,17 @@ if (action === "init") {
       bridgeVersion: instance.bridgeVersion,
       epochCapacity: capacity,
     });
-    const origin = load("stores.json")[0];
+    const store = load("store.json");
+    const origin = store.Endpoint + "/" + store.Bucket;
     try {
       // New messages can open an epoch before its first authenticated root is visible.
       for (let epoch = (checkpoint[1] - 1n) / capacity; epoch >= 0n; epoch--) {
         const res = await fetch(
-          origin + "/metis-bridge/v1/trees/" + tree + "/epochs/" + epoch + "/latest.json",
+          origin + "/v1/trees/" + tree + "/epochs/" + epoch + "/latest.json",
           { signal: AbortSignal.timeout(5000) },
         );
         if (res.status === 404) continue;
-        if (!res.ok) throw Error("mirror returned " + res.status);
+        if (!res.ok) throw Error("proof store returned " + res.status);
         status.m2e.latestPublication = { ...(await res.json()), epoch };
         break;
       }

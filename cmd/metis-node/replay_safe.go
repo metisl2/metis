@@ -24,7 +24,7 @@ func safeReplayCommand() *cobra.Command {
 	route := f.String("route", "", "approved L1Settlement route")
 	references := f.String("l1-references", "", "two independent L1 CL/EL references")
 	history := f.String("history", "", "directory containing any required H.history.json witnesses")
-	config := f.String("archive-config", "", "JSON array of S3 DA archives")
+	config := f.String("archive-config", "", "JSON object configuring the S3 DA archive")
 	through := f.Uint64("through", 0, "target Accepted consensus height")
 	var id common.Hash
 	f.TextVar(&id, "accepted-id", common.Hash{}, "target AcceptedID")
@@ -49,7 +49,7 @@ func safeReplayCommand() *cobra.Command {
 		}
 		sources := replay.BlobSources{Beacon: []l1source.Reference{primary, independent}}
 		if *config != "" {
-			sources.Archives, err = dastore.Open(ctx, *config)
+			sources.Archive, err = dastore.Open(ctx, *config)
 			if err != nil {
 				return err
 			}

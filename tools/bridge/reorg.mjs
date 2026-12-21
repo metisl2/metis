@@ -136,14 +136,14 @@ async function discovery(head, tip, id, digest) {
   const manifest = load("static-0");
   const repair = id === null && digests.size > 0;
   if (repair) {
-    // Remove only the two fixture objects in this gate's disposable mirror.
+    // Remove only the two fixture objects in this gate's disposable bucket.
     for (const key of [
       "first-proofs/" + [...digests][0] + ".bin",
       "rootrefs/" + manifest.rootRef + ".bin",
     ]) {
       execFileSync("aws", [
         "--endpoint-url",
-        process.env.M7_MIRROR,
+        process.env.M7_ORIGIN,
         "s3api",
         "delete-object",
         "--bucket",
@@ -152,7 +152,7 @@ async function discovery(head, tip, id, digest) {
         "v1/" + key,
       ]);
       assert.equal(
-        (await fetch(process.env.M7_MIRROR + "/" + process.env.M7_BUCKET + "/v1/" + key)).status,
+        (await fetch(process.env.M7_ORIGIN + "/" + process.env.M7_BUCKET + "/v1/" + key)).status,
         404,
       );
     }
@@ -174,25 +174,21 @@ async function discovery(head, tip, id, digest) {
     stdio: "inherit",
   });
   if (digest !== zeroHash) digests.add(digest);
-  const pointers = [];
-  for (const store of [process.env.M7_ORIGIN, process.env.M7_MIRROR]) {
-    const base = store + "/" + process.env.M7_BUCKET + "/v1/";
-    const epoch = base + "trees/" + manifest.tree + "/epochs/" + manifest.epoch + "/";
-    const live = await fetch(epoch + "live.json");
-    assert([200, 404].includes(live.status));
-    const pointer = live.ok ? await live.json() : null;
-    assert.equal(pointer?.rootRef, id === proof.acceptedID ? manifest.rootRef : undefined);
-    pointers.push(pointer?.rootRef ?? null);
-    assert.equal((await fetch(epoch + "latest.json")).status, 404);
-    if (digests.size)
-      assert.equal((await fetch(base + "rootrefs/" + manifest.rootRef + ".bin")).status, 200);
-    for (const prior of digests) {
-      const retained = await fetch(base + "first-proofs/" + prior + ".bin");
-      assert.equal(retained.status, 200);
-      assert.equal(keccak256(new Uint8Array(await retained.arrayBuffer())), prior);
-    }
+  const base = process.env.M7_ORIGIN + "/" + process.env.M7_BUCKET + "/v1/";
+  const epoch = base + "trees/" + manifest.tree + "/epochs/" + manifest.epoch + "/";
+  const live = await fetch(epoch + "live.json");
+  assert([200, 404].includes(live.status));
+  const pointer = live.ok ? await live.json() : null;
+  assert.equal(pointer?.rootRef, id === proof.acceptedID ? manifest.rootRef : undefined);
+  assert.equal((await fetch(epoch + "latest.json")).status, 404);
+  if (digests.size)
+    assert.equal((await fetch(base + "rootrefs/" + manifest.rootRef + ".bin")).status, 200);
+  for (const prior of digests) {
+    const retained = await fetch(base + "first-proofs/" + prior + ".bin");
+    assert.equal(retained.status, 200);
+    assert.equal(keccak256(new Uint8Array(await retained.arrayBuffer())), prior);
   }
-  return pointers;
+  return pointer?.rootRef ?? null;
 }
 async function check(label, id, paid) {
   const head = await publicClient.getBlock();

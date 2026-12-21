@@ -441,7 +441,7 @@ func (a *account) bitmap(ctx context.Context, o *publicationObservation, head *t
 	return bitmap, nil
 }
 
-func (a *account) archivePublication(ctx context.Context, archives dastore.Archives, tx *types.Transaction) error {
+func (a *account) archivePublication(ctx context.Context, archive *dastore.Store, tx *types.Transaction) error {
 	o := a.task
 	sidecar, err := o.frozenPublication(tx)
 	if err != nil {
@@ -454,7 +454,7 @@ func (a *account) archivePublication(ctx context.Context, archives dastore.Archi
 		}
 	}
 	base := a.preparedSource()
-	return archives.Archive(ctx, o.Manifest, o.BatchID, o.BatchHashes, func(ctx context.Context, i int) ([]byte, error) {
+	return archive.Archive(ctx, o.Manifest, o.BatchID, o.BatchHashes, func(ctx context.Context, i int) ([]byte, error) {
 		if j := i - int(o.span().Offset); j >= 0 && j < len(sidecar.Blobs) {
 			return sidecar.Blobs[j][:], nil
 		}

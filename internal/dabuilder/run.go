@@ -147,6 +147,10 @@ func (c *Capacity) canCollect(head, parent protocol.Head, deadline time.Time) bo
 	if !deadline.IsZero() && parent == head {
 		return true
 	}
+	return c.canStart()
+}
+
+func (c *Capacity) canStart() bool {
 	return c.space() && (c.MaxPendingBatches == 0 || c.live.Pending() < c.MaxPendingBatches)
 }
 
@@ -417,11 +421,21 @@ func collectWhileCurrent(ctx context.Context, a *da.Archive, src commitSource, d
 		return raw, err
 	}
 	policy := da.CollectionPolicy{Through: math.MaxUint64, MaxWait: duration, Compress: true, ReadInstalled: probe}
-	_, err := a.Collect(collecting, head, target, src.schedule, policy, src.next)
+	// An idle read reserves neither disk space nor backlog capacity. Durable records
+	// are read from the Archive, so only the first new input needs admission.
+	paused := errors.New("collection paused")
+	load := func(ctx context.Context, height uint64) ([]byte, error) {
+		raw, err := src.next(ctx, height)
+		if err == nil && height == head.H+1 && src.capacity != nil && !src.capacity.canStart() {
+			return nil, paused
+		}
+		return raw, err
+	}
+	_, err := a.Collect(collecting, head, target, src.schedule, policy, load)
 	stop(nil)
 	<-watched
 	cause := context.Cause(collecting)
-	if errors.Is(cause, changed) {
+	if errors.Is(cause, changed) || errors.Is(err, paused) {
 		return nil
 	}
 	if cause != nil && !errors.Is(cause, context.Canceled) {

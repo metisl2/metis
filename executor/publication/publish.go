@@ -26,21 +26,28 @@ func tagged(name string, data []byte) common.Hash {
 func word(n uint64) []byte { var b [32]byte; binary.BigEndian.PutUint64(b[24:], n); return b[:] }
 
 // Publish uses a staging bundle from the verified Accepted-finality producer.
-// Callers retain that bundle until both origins have discoverable references.
-// The ledger is dedicated to this pair of stores and survives process restarts.
-func Publish(ctx context.Context, index *indexer.Index, height uint64, stage string, m Manifest, ledger *pebble.DB, stores [2]Store, repair bool, check RouteCheck) error {
+// Callers retain that bundle until the reference is discoverable.
+// The ledger is dedicated to this store and survives process restarts.
+func Publish(ctx context.Context, index *indexer.Index, height uint64, stage string, m Manifest, ledger *pebble.DB, store Store, repair bool, check RouteCheck) error {
 	mode := Archive
 	if repair {
 		mode = Repair
 	}
-	if err := Upload(ctx, index, height, stage, m, ledger, stores, mode, check); err != nil {
+	if err := Upload(ctx, index, height, stage, m, ledger, store, mode, check); err != nil {
 		return err
 	}
-	return discoverReplicas(ctx, stores, m, repair)
+	if repair {
+		for _, dir := range catalogDirs(m) {
+			if err := store.repairCatalog(ctx, ledger, dir, m.RootRef); err != nil {
+				return err
+			}
+		}
+	}
+	return store.Discover(ctx, ledger, m)
 }
 
 // UploadMode separates progress for immutable dependencies. Repair always
-// reads back both replicas without advancing either publication stream.
+// verifies all objects without advancing either publication stream.
 type UploadMode uint8
 
 const (
@@ -50,7 +57,7 @@ const (
 )
 
 // Upload only exposes immutable dependencies. Discovery is a separate commit.
-func Upload(ctx context.Context, index *indexer.Index, height uint64, stage string, m Manifest, ledger *pebble.DB, stores [2]Store, mode UploadMode, check RouteCheck) error {
+func Upload(ctx context.Context, index *indexer.Index, height uint64, stage string, m Manifest, ledger *pebble.DB, store Store, mode UploadMode, check RouteCheck) error {
 	if check == nil {
 		return errors.New("missing publication authority")
 	}
@@ -68,30 +75,21 @@ func Upload(ctx context.Context, index *indexer.Index, height uint64, stage stri
 	if err := check(ctx, frozen); err != nil {
 		return err
 	}
-	replicate := func(key string, data []byte) error {
-		return replicateObject(ctx, stores, key, data)
+	write := func(key string, data []byte) error {
+		return store.Immutable(ctx, key, data)
 	}
-	if err := publishEpoch(index, frozen.Root, m, ledger, mode, replicate); err != nil {
+	if err := publishEpoch(index, frozen.Root, m, ledger, mode, write); err != nil {
 		return err
 	}
 	for key, data := range objects {
-		if err := replicate(key, data); err != nil {
+		if err := write(key, data); err != nil {
 			return err
 		}
 	}
 	if err := check(ctx, frozen); err != nil {
 		return err
 	}
-	return replicate(refKey, ref)
-}
-
-func replicateObject(ctx context.Context, stores [2]Store, key string, data []byte) error {
-	for _, store := range stores {
-		if err := store.Immutable(ctx, key, data); err != nil {
-			return err
-		}
-	}
-	return nil
+	return write(refKey, ref)
 }
 
 func checkBundle(index *indexer.Index, s indexer.Snapshot, height uint64, stage string, m Manifest) (map[string][]byte, FrozenEvidence, error) {
@@ -152,7 +150,7 @@ func checkBundle(index *indexer.Index, s indexer.Snapshot, height uint64, stage 
 	}, nil
 }
 
-func publishEpoch(index *indexer.Index, r bridge.RootIdentity, m Manifest, ledger *pebble.DB, mode UploadMode, replicate func(string, []byte) error) error {
+func publishEpoch(index *indexer.Index, r bridge.RootIdentity, m Manifest, ledger *pebble.DB, mode UploadMode, write func(string, []byte) error) error {
 	var err error
 	space := imt.TileSpace{TileFormatVersion: m.TileFormatVersion, Tree: m.Tree, Epoch: m.Epoch}
 	prefix := fmt.Sprintf("%d/%s/%d/", space.TileFormatVersion, m.Tree, m.Epoch)
@@ -175,7 +173,7 @@ func publishEpoch(index *indexer.Index, r bridge.RootIdentity, m Manifest, ledge
 		n, err := cursor.get(key)
 		return n == uint64(t.Width), err
 	}, func(t imt.Tile) error {
-		return publishTile(index, r, space, m.Count, t, cursor, replicate)
+		return publishTile(index, r, space, m.Count, t, cursor, write)
 	})
 	if err != nil {
 		return err
@@ -190,7 +188,7 @@ func publishEpoch(index *indexer.Index, r bridge.RootIdentity, m Manifest, ledge
 			return err
 		}
 		key := fmt.Sprintf("v1/trees/%s/epochs/%d/messages/%d", m.Tree, m.Epoch, i)
-		if err = replicate(key, data); err != nil {
+		if err = write(key, data); err != nil {
 			return err
 		}
 		if err = cursor.set("envelopes", i+1); err != nil {
@@ -246,7 +244,7 @@ func checkAccepted(s indexer.Snapshot, accepted common.Hash, read func(string) (
 	return nil
 }
 
-func publishTile(index *indexer.Index, r bridge.RootIdentity, space imt.TileSpace, count uint64, t imt.Tile, cursor publicationCursor, replicate func(string, []byte) error) error {
+func publishTile(index *indexer.Index, r bridge.RootIdentity, space imt.TileSpace, count uint64, t imt.Tile, cursor publicationCursor, write func(string, []byte) error) error {
 	key, err := t.Path(space)
 	if err != nil {
 		return err
@@ -258,27 +256,11 @@ func publishTile(index *indexer.Index, r bridge.RootIdentity, space imt.TileSpac
 	if len(raw) != int(t.Width)*common.HashLength {
 		return errors.New("indexed Tile width mismatch")
 	}
-	if err = replicate(key, raw); err != nil {
+	if err = write(key, raw); err != nil {
 		return err
 	}
 	if t.Width == imt.TileCapacity {
 		return cursor.set(fmt.Sprintf("level/%d", t.Level), t.Index+1)
 	}
 	return cursor.set(key, uint64(t.Width))
-}
-
-func discoverReplicas(ctx context.Context, stores [2]Store, m Manifest, repair bool) error {
-	for i, store := range stores {
-		if repair {
-			for _, dir := range catalogDirs(m) {
-				if err := store.repairCatalog(ctx, stores[1-i], dir, m.RootRef); err != nil {
-					return err
-				}
-			}
-		}
-		if err := store.Discover(ctx, m); err != nil {
-			return err
-		}
-	}
-	return nil
 }

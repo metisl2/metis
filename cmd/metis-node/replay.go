@@ -27,7 +27,7 @@ func finalizedReplayCommand() *cobra.Command {
 	route := f.String("route", "", "approved L1Settlement route")
 	evidence := f.String("l1-evidence", "", "archived finalized L1 publication evidence")
 	history := f.String("history", "", "directory containing any required H.history.json witnesses")
-	config := f.String("archive-config", "", "JSON array of S3 DA archives")
+	config := f.String("archive-config", "", "JSON object configuring the S3 DA archive")
 	references := f.String("l1-references", "", "optional L1 CL/EL references for Beacon Blob recovery")
 	dir := f.String("datadir", "", "independent offline destination directory")
 	through := f.Uint64("through", 0, "target Accepted consensus height")
@@ -67,7 +67,7 @@ func finalizedReplayCommand() *cobra.Command {
 			sources.Beacon = []l1source.Reference{primary, independent}
 		}
 		if *config != "" {
-			sources.Archives, err = dastore.Open(cmd.Context(), *config)
+			sources.Archive, err = dastore.Open(cmd.Context(), *config)
 			if err != nil {
 				return err
 			}

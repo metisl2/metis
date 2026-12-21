@@ -61,13 +61,12 @@ type intake struct {
 }
 
 type account struct {
-	previewOnly bool
-	resident    bool
-	source      prepared.Source
-	live        *prepared.Live
-	progress    progress
-	plan        *selectionPlan
-	wake        <-chan struct{}
+	resident bool
+	source   prepared.Source
+	live     *prepared.Live
+	progress progress
+	plan     *selectionPlan
+	wake     <-chan struct{}
 
 	result       *publicationResult
 	confirmation *confirmationProgress
@@ -161,9 +160,9 @@ func (a *account) open(ctx context.Context, init bool) error {
 }
 
 func (a *account) archiveAndResample(ctx context.Context, tx *types.Transaction) (txmanager.View, error) {
-	archives, err := dastore.Open(ctx, a.ArchiveConfig)
+	archive, err := dastore.Open(ctx, a.ArchiveConfig)
 	if err == nil {
-		err = a.archivePublication(ctx, archives, tx)
+		err = a.archivePublication(ctx, archive, tx)
 	}
 	if err != nil {
 		return txmanager.View{}, errors.Join(txmanager.ErrArchive, err)
@@ -177,9 +176,10 @@ func (a *account) archiveAndResample(ctx context.Context, tx *types.Transaction)
 func (a *account) publicationView(ctx context.Context) (txmanager.View, error) {
 	latest := *a
 	if err := latest.sample(ctx); err != nil {
+		a.progress.Known = false
 		return txmanager.View{}, err
 	}
-	if latest.view.SettlementTarget != a.task.Target || latest.view.Network != a.task.Network || a.Indexed && latest.view.Anchor != a.view.Anchor {
+	if latest.view.SettlementTarget != a.view.SettlementTarget || latest.view.Network != a.view.Network || a.Indexed && latest.view.Anchor != a.view.Anchor {
 		return txmanager.View{}, errViewChanged
 	}
 	return txmanager.View{Block: latest.view.Head}, nil
@@ -251,10 +251,14 @@ func (a *account) authorize(ctx context.Context, v txmanager.View, i txmanager.I
 	if head.Hash() != v.Block.Hash() {
 		return nil, errViewChanged
 	}
-	if err := a.authorizeSource(ctx, head, p, i, tx.Nonce()); err != nil {
+	mask, err := a.bitmap(ctx, o, head)
+	if err != nil {
 		return nil, err
 	}
-	if err := a.checkCoverage(ctx, head, p, tx.Nonce(), isCompact(tx)); err != nil {
+	if err := a.authorizeSource(ctx, head, p, i, tx.Nonce(), mask); err != nil {
+		return nil, err
+	}
+	if err := a.checkCoverage(ctx, head, p, tx.Nonce(), isCompact(tx), mask); err != nil {
 		return nil, err
 	}
 	if !a.manual && head.Hash() != a.view.Head.Hash() {
@@ -326,13 +330,9 @@ func (a *account) checkPublicationGas(ctx context.Context, head *types.Header, t
 	return nil
 }
 
-func (a *account) checkCoverage(ctx context.Context, head *types.Header, p Permission, nonce uint64, compact bool) error {
+func (a *account) checkCoverage(ctx context.Context, head *types.Header, p Permission, nonce uint64, compact bool, mask *big.Int) error {
 	o := a.task
 	a.duplicate = false
-	mask, err := a.bitmap(ctx, o, head)
-	if err != nil {
-		return err
-	}
 	if compact {
 		if mask.Sign() == 0 {
 			return errRegistrationMissing
@@ -855,7 +855,7 @@ func (a *account) approvedPublication(ctx context.Context, v txmanager.View, p P
 	return tx, intent, nil
 }
 
-func (a *account) authorizeSource(ctx context.Context, head *types.Header, p Permission, i txmanager.Intent, nonce uint64) error {
+func (a *account) authorizeSource(ctx context.Context, head *types.Header, p Permission, i txmanager.Intent, nonce uint64, mask *big.Int) error {
 	record, readErr := a.manager.Record(nonce)
 	frozen := readErr == nil
 	if frozen {
@@ -865,8 +865,13 @@ func (a *account) authorizeSource(ctx context.Context, head *types.Header, p Per
 	} else if !errors.Is(readErr, pebble.ErrNotFound) {
 		return readErr
 	}
-	if a.Indexed {
-		return a.revalidate(ctx, head, p, frozen)
+	// A manual operation targets the exact journaled request. Its original
+	// authorization and on-chain coverage still apply after Accepted advances.
+	if a.Indexed && a.manual && !frozen {
+		return txmanager.ErrBusy
+	}
+	if a.Indexed && !a.manual {
+		return a.revalidate(ctx, head, p, frozen, mask)
 	}
 	return nil
 }

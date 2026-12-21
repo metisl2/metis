@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"math/big"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -15,6 +17,7 @@ import (
 	"github.com/ethereum/go-ethereum/params"
 	"github.com/ethereum/go-ethereum/rpc"
 
+	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/jsonfile"
 	"github.com/metisl2/metis/l1source"
 	"github.com/metisl2/metis/protocol"
@@ -89,6 +92,28 @@ func TestCanonicalSettlement(t *testing.T) {
 				slot = 17
 			}
 			p := testL1Pair{chain: []*types.Header{g, h}, fork: replacement, version: c.fork, beaconHash: h.Hash(), beaconSlot: slot}
+			genesisHead := head(parent)
+			var image *genesis.Image
+			if c.genesis {
+				// Exercise the route reader with an execution origin independent
+				// of consensus height. The proxy returns only the four commitments.
+				img, e := genesis.BuildApproved("../../spec/genesis", "../../contracts/out")
+				if e != nil {
+					t.Fatal(e)
+				}
+				image = img
+				image.Execution.Number = 41
+				evidence, e := jsonfile.Read[struct{ ExecutionGenesis *types.Header }]("../../spec/genesis/evidence.json")
+				if e != nil {
+					t.Fatal(e)
+				}
+				authority := image.SourceAuthority()
+				p.genesisAuthority = &authority
+				p.chain[0] = evidence.ExecutionGenesis
+				r.GenesisHash, r.Network, r.OutboxDomain = authority.Genesis, image.NetworkInstanceID(), image.FrozenExecution().OutboxDomain
+				g := image.Commitments
+				genesisHead = protocol.Head{E: 41, BlockID: g.GenesisBlockID, ConsensusRoot: g.ConsensusStateRoot, ExecutionHash: g.ExecutionBlockHash, ExecutionRoot: g.ExecutionStateRoot}
+			}
 			required := rpc.BlockNumberOrHashWithHash(h.Hash(), true)
 			p.rpcReply = func(req testRPCRequest) (any, bool) {
 				if req.Method == c.missingMethod && (req.Method == "eth_getBlockByHash" || string(req.Params[0]) == `"0x1"`) {
@@ -134,7 +159,7 @@ func TestCanonicalSettlement(t *testing.T) {
 				case matches("settlementInstance()"):
 					return encode(r.Instance), true
 				case matches("genesisAnchor()"):
-					return encode(parent[1], parent[2], parent[4], parent[5]), true
+					return encode(genesisHead.BlockID, genesisHead.ConsensusRoot, genesisHead.ExecutionHash, genesisHead.ExecutionRoot), true
 				case matches("latestAcceptedHeight()"):
 					if c.genesis {
 						return encode(common.Hash{}), true
@@ -158,7 +183,24 @@ func TestCanonicalSettlement(t *testing.T) {
 				return nil, true
 			}
 			ref, _ := p.endpoints(t)
-			got, err := readCanonicalSettlement(t.Context(), r, ref, auth, head(parent))
+			var got CanonicalSettlement
+			var err error
+			if c.genesis {
+				file := filepath.Join(t.TempDir(), "route.json")
+				raw, e := json.Marshal(struct {
+					routeIdentity
+					Beacon, Execution string
+				}{r.routeIdentity, ref.BeaconURL, ref.ExecutionURL})
+				if e != nil {
+					t.Fatal(e)
+				}
+				if e = os.WriteFile(file, raw, 0600); e != nil {
+					t.Fatal(e)
+				}
+				got, err = ReadCanonicalSettlement(t.Context(), file, image)
+			} else {
+				got, err = readCanonicalSettlement(t.Context(), r, ref, auth, genesisHead)
+			}
 			if c.wantError != "" {
 				if err == nil || !strings.Contains(err.Error(), c.wantError) ||
 					((c.reorg || c.missingMethod != "" || c.deploymentPending) && !errors.Is(err, l1source.ErrReferencePending)) {
@@ -168,7 +210,7 @@ func TestCanonicalSettlement(t *testing.T) {
 			}
 			want := head(post)
 			if c.genesis {
-				want = head(parent)
+				want = genesisHead
 			}
 			if err == nil && !c.genesis && got.Accepted.ProofConfigHash != facts[2] {
 				t.Fatal("lost Accepted proof configuration", got.Accepted.ProofConfigHash)

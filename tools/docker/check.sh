@@ -152,7 +152,7 @@ case "$target" in
     cat > "$scratch/service.json" <<'EOF'
 {"Proof":{"Database":"/data/index","Inbox":"/data/inbox","StatusFile":"/data/status.json",
   "Network":"/network","Contracts":"contracts/out","RPC":"http://127.0.0.1:1",
-  "Stores":{"Region":"us-east-1","Buckets":["smoke-origin","smoke-mirror"]}}}
+  "Store":{"Region":"us-east-1","Bucket":"smoke-origin"}}}
 EOF
     container=$(docker run -d --network none -e AWS_EC2_METADATA_DISABLED=true "${network[@]}" "${data[@]}" \
       --mount "type=bind,src=$scratch/service.json,dst=/service.json,readonly" "$image" \

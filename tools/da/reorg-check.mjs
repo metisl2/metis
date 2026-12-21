@@ -11,7 +11,7 @@ const [work, batch, url, nextBatch] = process.argv.slice(2);
 const { address, execution } = JSON.parse(readFileSync(join(work, "route.json")));
 const reader = createPublicClient({ transport: http(execution), cacheTime: 0 });
 const abi = JSON.parse(readFileSync("contracts/out/L1Settlement.sol/L1Settlement.json")).abi;
-const replicas = process.env.METIS_DA_ARCHIVE_CONFIG;
+const archiveConfig = process.env.METIS_DA_ARCHIVE_CONFIG;
 const publisher = join(work, "publisher.account.json");
 const runPublisher = (source, key, archive, id, group, measure = false) => {
   const result = execFileSync(
@@ -43,27 +43,23 @@ const runPublisher = (source, key, archive, id, group, measure = false) => {
   assert.equal(result.accountPending, status.pendingNonces > 0 || Boolean(status.frozen));
   return result;
 };
-const publish = (source, key = publisher, archive = replicas, id = batch) => {
+const publish = (source, key = publisher, archive = archiveConfig, id = batch) => {
   const result = runPublisher(source, key, archive, id, 0);
   assert.equal(result.carriers.length, 1);
   return result.carriers[0].txHash;
 };
 // Each failed call exits the process. Verify both the durable send count
-// and the EL pending nonce before restarting with both archives available.
+// and the EL pending nonce before restarting with the archive available.
 const archiveGate = async (source, expectedAttempts) => {
   const { Sender: address } = JSON.parse(readFileSync(publisher)).Domain;
-  const targets = JSON.parse(readFileSync(replicas));
-  assert.equal(targets.length, 2);
+  const target = JSON.parse(readFileSync(archiveConfig));
   const nonce = () => reader.getTransactionCount({ address, blockTag: "pending" });
   const before = await nonce();
   const config = join(work, "unavailable.json");
   let signed;
-  for (const failed of [0, 1]) {
-    const bucket = "missing-da-replica-" + failed;
-    writeFileSync(
-      config,
-      JSON.stringify(targets.map((t, i) => (i === failed ? { ...t, Bucket: bucket } : t))),
-    );
+  const bucket = "missing-da-archive";
+  writeFileSync(config, JSON.stringify({ ...target, Bucket: bucket }));
+  for (let retry = 0; retry < 2; retry++) {
     assert.throws(
       () => publish(source, publisher, config),
       (err) => err.stdout.includes("archive " + bucket) && err.stdout.includes("Blob 0"),
@@ -119,7 +115,7 @@ const measurements = [];
   account.StatusFile = join(work, "status-measurement.json");
 
   writeFileSync(config, JSON.stringify(account));
-  const result = runPublisher(url, config, replicas, nextBatch, "all", true);
+  const result = runPublisher(url, config, archiveConfig, nextBatch, "all", true);
   assert.equal(result.SigningAttempts, 2);
   assert.deepEqual(
     result.carriers.map((c) => c.count),
@@ -154,7 +150,7 @@ const measurements = [];
   // An isolated retry of a later group must point to the local nonce gap.
   {
     assert.throws(
-      () => runPublisher("http://127.0.0.1:0", config, replicas, nextBatch, 1),
+      () => runPublisher("http://127.0.0.1:0", config, archiveConfig, nextBatch, 1),
       (err) => err.stdout.includes("resolve nonce 0 before compact nonce 1"),
     );
     const pending = JSON.parse(readFileSync(account.StatusFile));
@@ -162,7 +158,14 @@ const measurements = [];
     assert.equal(pending.pendingNonces, 2);
     assert.notEqual(pending.lastError, "waiting_for_registration");
   }
-  const recovered = runPublisher("http://127.0.0.1:0", config, replicas, nextBatch, "all", true);
+  const recovered = runPublisher(
+    "http://127.0.0.1:0",
+    config,
+    archiveConfig,
+    nextBatch,
+    "all",
+    true,
+  );
   assert.deepEqual(
     recovered.carriers.map((c) => c.txHash),
     result.carriers.map((c) => c.txHash),
@@ -193,7 +196,7 @@ const relayKey = join(work, "relay.account.json");
 assert.equal(publish(url, relayKey), hash);
 assert.equal(publish("http://127.0.0.1:0", relayKey), hash);
 const old = await reader.getTransactionReceipt({ hash });
-const nextHash = publish(url, publisher, replicas, nextBatch);
+const nextHash = publish(url, publisher, archiveConfig, nextBatch);
 const nextReceipt = await reader.getTransactionReceipt({ hash: nextHash });
 assert.ok(nextReceipt.blockNumber > old.blockNumber);
 await verifyPublication(nextReceipt, nextBatch, 0);
@@ -225,7 +228,7 @@ await mineThrough(nextReceipt.blockNumber);
 // the caller must resolve the lower one before attempting another send.
 const offline = "http://127.0.0.1:0";
 assert.throws(
-  () => publish(offline, publisher, replicas, nextBatch),
+  () => publish(offline, publisher, archiveConfig, nextBatch),
   (err) => err.stdout.includes("a different intent already reserves this nonce"),
 );
 const rewound = statusOf();
@@ -258,7 +261,7 @@ const replacement = await reader.getTransactionReceipt({ hash });
 await verifyPublication(replacement, batch, 0);
 assert.notEqual(replacement.blockHash, old.blockHash);
 assert.equal(await registered(), 1n);
-assert.equal(publish(offline, publisher, replicas, nextBatch), nextHash);
+assert.equal(publish(offline, publisher, archiveConfig, nextBatch), nextHash);
 const nextReplay = await reader.getTransactionReceipt({ hash: nextHash });
 await verifyPublication(nextReplay, nextBatch, 0);
 assert.notEqual(nextReplay.blockHash, nextReceipt.blockHash);
@@ -328,7 +331,7 @@ assert.equal(
   observed.Included.BlockHash,
   (await reader.getTransactionReceipt({ hash: repriced })).blockHash,
 );
-const nextRepriced = publish(offline, publisher, replicas, nextBatch);
+const nextRepriced = publish(offline, publisher, archiveConfig, nextBatch);
 const last = await reader.getTransactionReceipt({ hash: nextRepriced });
 await verifyPublication(last, nextBatch, 0);
 assert.equal(statusOf().nextNonce, 2);

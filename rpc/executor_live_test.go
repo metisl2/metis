@@ -484,11 +484,7 @@ func submitDuringProofOutage(t *testing.T, work string) {
 	db := filepath.Join(work, "unavailable-proof")
 	type proof struct {
 		Database, Inbox, Network, Contracts, RPC string
-		Stores                                   struct {
-			Region    string
-			Buckets   [2]string
-			Endpoints [2]string
-		}
+		Store                                    struct{ Region, Bucket, Endpoint string }
 	}
 	cfg := struct {
 		Proof     proof
@@ -497,9 +493,9 @@ func submitDuringProofOutage(t *testing.T, work string) {
 		Execution: map[string]string{"Config": filepath.Join(work, "executor-config.json")},
 		Proof:     proof{Database: db, Inbox: db + ".inbox", Network: filepath.Join(work, "source"), Contracts: "contracts/out", RPC: outage.URL},
 	}
-	cfg.Proof.Stores.Region = "us-east-1"
-	cfg.Proof.Stores.Buckets = [2]string{"isolated-origin", "isolated-mirror"}
-	cfg.Proof.Stores.Endpoints = [2]string{outage.URL, outage.URL}
+	cfg.Proof.Store.Region = "us-east-1"
+	cfg.Proof.Store.Bucket = "isolated-origin"
+	cfg.Proof.Store.Endpoint = outage.URL
 	input, err := json.Marshal(cfg)
 	if err != nil {
 		t.Fatal(err)

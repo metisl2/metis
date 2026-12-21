@@ -55,16 +55,16 @@ func TestBranchDiscovery(t *testing.T) {
 		t.Fatal(err)
 	}
 	bucket := os.Getenv("M7_BUCKET")
-	r := replicas{Region: "us-east-1", Endpoints: [2]string{os.Getenv("M7_ORIGIN"), os.Getenv("M7_MIRROR")}, Buckets: [2]string{bucket, bucket}}
-	stores, db, err := r.open(ctx, os.Getenv("METIS_BRANCH_CHECK"))
+	r := storeConfig{Region: "us-east-1", Endpoint: os.Getenv("M7_ORIGIN"), Bucket: bucket}
+	store, db, err := r.open(ctx, os.Getenv("METIS_BRANCH_CHECK"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = db.Close() }()
-	if err = collectFirstProofs(ctx, cut, el, image, db, stores); err != nil {
+	if err = collectFirstProofs(ctx, cut, el, image, db, store); err != nil {
 		t.Fatal(err)
 	}
-	if err = reconcileLive(ctx, cut, el, db, stores); err != nil {
+	if err = reconcileLive(ctx, cut, el, db, store); err != nil {
 		t.Fatal(err)
 	}
 	idx, err := indexer.OpenReadOnly(filepath.Join(state.Work, "executor-db"))
@@ -73,13 +73,13 @@ func TestBranchDiscovery(t *testing.T) {
 	}
 	defer func() { _ = idx.Close() }()
 	if state.Repair {
-		if err = rebuildLedger(ctx, idx, db, stores, image, state.Work); err != nil {
+		if err = rebuildLedger(ctx, idx, db, store, image, state.Work); err != nil {
 			t.Fatal(err)
 		}
 	}
 	if cut.AcceptedID == state.Original {
 		task := publication.Task{Manifest: state.Manifest, Height: state.Height, Stage: filepath.Join(state.Work, "static-stage")}
-		if err = publishLive(ctx, cut, task, el, image, idx, db, stores); err != nil {
+		if err = publishLive(ctx, cut, task, el, image, idx, db, store); err != nil {
 			t.Fatal(err)
 		}
 	}

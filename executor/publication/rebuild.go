@@ -19,7 +19,7 @@ var ErrNoCompleted = errors.New("no retained completed publications to rebuild")
 // Rebuild restores only the object coverage counters; it never rewinds queued
 // responsibilities or removes remote objects. A crash can underestimate
 // coverage, so a later ordinary publication rechecks the missing prefix.
-func Rebuild(ctx context.Context, index *indexer.Index, ledger *pebble.DB, stores [2]Store, check RouteCheck) error {
+func Rebuild(ctx context.Context, index *indexer.Index, ledger *pebble.DB, store Store, check RouteCheck) error {
 	tasks, err := completedTasks(ledger)
 	if err != nil {
 		return err
@@ -29,18 +29,16 @@ func Rebuild(ctx context.Context, index *indexer.Index, ledger *pebble.DB, store
 		return err
 	}
 	for _, t := range tasks {
-		if err = Publish(ctx, index, t.Height, t.Stage, t.Manifest, ledger, stores, false, check); err != nil {
+		if err = Publish(ctx, index, t.Height, t.Stage, t.Manifest, ledger, store, false, check); err != nil {
 			// A damaged public catalog may prevent the normal append. Only
 			// a checked full repair may create discovery for this exact root.
-			if repairErr := Publish(ctx, index, t.Height, t.Stage, t.Manifest, ledger, stores, true, check); repairErr != nil {
+			if repairErr := Publish(ctx, index, t.Height, t.Stage, t.Manifest, ledger, store, true, check); repairErr != nil {
 				return errors.Join(err, repairErr)
 			}
 		}
-		for i, store := range stores {
-			for _, dir := range catalogDirs(t.Manifest) {
-				if err = store.repairCatalog(ctx, stores[1-i], dir, t.Manifest.RootRef); err != nil {
-					return err
-				}
+		for _, dir := range catalogDirs(t.Manifest) {
+			if err = store.repairCatalog(ctx, ledger, dir, t.Manifest.RootRef); err != nil {
+				return err
 			}
 		}
 	}

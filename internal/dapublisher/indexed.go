@@ -205,9 +205,6 @@ func (a *account) planMissing(ref prepared.Ref, mask *big.Int) (*Task, error) {
 	if e != nil {
 		return nil, e
 	}
-	for _, o := range missing {
-		o.Indexed = true
-	}
 	if e = savePositions(a.manager, missing, true); e != nil {
 		return nil, e
 	}
@@ -217,7 +214,7 @@ func (a *account) planMissing(ref prepared.Ref, mask *big.Int) (*Task, error) {
 
 // The exact parent boundary lets a frozen nonce recover independently of
 // an earlier gap. A new request must also retain the entire Included prefix.
-func (a *account) revalidate(ctx context.Context, h *types.Header, permit Permission, frozen bool) error {
+func (a *account) revalidate(ctx context.Context, h *types.Header, permit Permission, frozen bool, mask *big.Int) error {
 	o := a.task
 	plan := a.plan
 	if plan == nil || plan.ref.ID != o.BatchID {
@@ -232,8 +229,7 @@ func (a *account) revalidate(ctx context.Context, h *types.Header, permit Permis
 	if !frozen && a.progress.cursor != plan.cursor {
 		return errViewChanged
 	}
-	mask, e := a.selectedBitmap(ctx, plan.cursor, plan.ref, o, h)
-	if e != nil {
+	if e := a.checkSelected(ctx, plan.cursor, plan.ref); e != nil {
 		return e
 	}
 	if mask.Cmp(plan.mask) != 0 {
@@ -243,7 +239,7 @@ func (a *account) revalidate(ctx context.Context, h *types.Header, permit Permis
 		if plan.head.Number.Cmp(h.Number) > 0 {
 			return errViewChanged
 		}
-		if e = a.checkCanonical(ctx, plan.head.Number.Uint64(), plan.head.Hash()); e != nil {
+		if e := a.checkCanonical(ctx, plan.head.Number.Uint64(), plan.head.Hash()); e != nil {
 			return e
 		}
 	}
@@ -255,16 +251,16 @@ func (a *account) revalidate(ctx context.Context, h *types.Header, permit Permis
 	return nil
 }
 
-func (a *account) selectedBitmap(ctx context.Context, c prepared.Cursor, ref prepared.Ref, o *publicationObservation, h *types.Header) (*big.Int, error) {
+func (a *account) checkSelected(ctx context.Context, c prepared.Cursor, ref prepared.Ref) error {
 	page, err := a.page(ctx, c)
 	if err != nil {
 		a.resetProgress()
-		return nil, err
+		return err
 	}
 	if len(page.Batches) == 0 || page.Batches[0] != ref {
-		return nil, prepared.ErrChanged
+		return prepared.ErrChanged
 	}
-	return a.bitmap(ctx, o, h)
+	return nil
 }
 
 func (a *account) recoveryPlan(ctx context.Context, o *publicationObservation) error {
@@ -276,7 +272,10 @@ func (a *account) recoveryPlan(ctx context.Context, o *publicationObservation) e
 	start.Version = page.Cursor.Version
 	ref := prepared.Reference(da.Prepared{ID: o.BatchID, Manifest: o.Manifest})
 	start.After = ref.Parent
-	mask, e := a.selectedBitmap(ctx, start, ref, o, a.view.Head)
+	if e = a.checkSelected(ctx, start, ref); e != nil {
+		return e
+	}
+	mask, e := a.bitmap(ctx, o, a.view.Head)
 	if e != nil {
 		return e
 	}
@@ -310,23 +309,41 @@ func (a *account) runIndexed(parent, ctx context.Context, n uint64, reconcileErr
 		}
 	}
 	scan, cancel := context.WithTimeout(ctx, min(time.Minute, 3*a.manager.Policy.RPCTimeout))
-	// Coverage checks can temporarily select a different carrier. Keep
-	// the operator-facing task bound to the blocking nonce on early return.
+	// Discovery checks inclusion, not finality. Only a task processed by
+	// the worker can be skipped during the independent watch rotation.
 	blocking := a.task
 	task, discoveryErr := a.discover(scan)
 	cancel()
+	a.task = blocking
 	if occupied {
-		a.task = blocking
 		if r.PublicationSource != txmanager.Indexed {
 			return errSource
 		}
-		if e = a.recoveryPlan(ctx, pending); e != nil {
-			return e
+		if a.plan == nil || a.plan.ref.ID != pending.BatchID {
+			if e = a.recoveryPlan(ctx, pending); e != nil {
+				return e
+			}
 		}
-		return errors.Join(process(ctx, Task{BatchID: pending.BatchID, GroupIndex: pending.GroupIndex}, false), discoveryErr)
-	}
-	if discoveryErr != nil || task == nil {
+		task = &Task{BatchID: pending.BatchID, GroupIndex: pending.GroupIndex}
+	} else if discoveryErr != nil || task == nil {
 		return discoveryErr
 	}
-	return process(ctx, *task, false)
+	// Confirming a large prefix may span multiple canonical blocks. Start
+	// spending from a fresh reconciliation, keeping the original evidence
+	// head for the branch and bitmap checks at each authorization boundary.
+	current, err := a.publicationView(ctx)
+	if err != nil {
+		return err
+	}
+	if current.Block.Hash() != a.view.Head.Hash() {
+		next, err := a.manager.Reconcile(ctx, current)
+		if err != nil {
+			return err
+		}
+		if next != n {
+			return errViewChanged
+		}
+		a.view.Head = current.Block
+	}
+	return errors.Join(process(ctx, *task, false), discoveryErr)
 }

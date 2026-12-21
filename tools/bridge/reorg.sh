@@ -11,11 +11,11 @@ pid=$!
 cleanup(){
   kill "$pid" 2>/dev/null || true
   wait "$pid" || true
-  if [[ $range == asset-return ]]; then m7_stop_stores; fi
+  if [[ $range == asset-return ]]; then m7_stop_store; fi
 }
 trap cleanup EXIT
 if [[ $range == asset-return ]]; then
-  source tools/executor/static-stores.sh
+  source tools/executor/static-store.sh
   METIS_BRANCH_CHECK="$(mktemp -d "$work/branch-index.XXXXXX")/check"
   export METIS_BRANCH_CHECK
   go test -c -o "$METIS_BRANCH_CHECK" ./internal/executorrun

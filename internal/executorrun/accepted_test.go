@@ -212,20 +212,20 @@ func exerciseLiveDemand(t *testing.T, work string, image *genesis.Image, d ready
 		t.Fatal("staging did not deliver all authenticated epochs", tasks, at, err)
 	}
 	if os.Getenv("M7_ORIGIN") != "" {
-		verifyFirstProofReplicas(t, abs, image, idx, c, d)
+		verifyFirstProofPublication(t, abs, image, idx, c, d)
 	}
 	t.Logf("registered checkpoint %s, staged %d epoch(s) via lagging primary and Archive", d.Checkpoint, len(tasks))
 }
 
 // Both epochs were authenticated at asset-return. The later refund
 // endpoint can authenticate the same roots with new evidence.
-func verifyFirstProofReplicas(t *testing.T, work string, image *genesis.Image, idx *indexer.Index, c proofConfig, d readyEvidence) {
+func verifyFirstProofPublication(t *testing.T, work string, image *genesis.Image, idx *indexer.Index, c proofConfig, d readyEvidence) {
 	t.Helper()
 	ctx := t.Context()
 	bucket := os.Getenv("M7_BUCKET")
-	r := replicas{Region: "us-east-1", Endpoints: [2]string{os.Getenv("M7_ORIGIN"), os.Getenv("M7_MIRROR")}, Buckets: [2]string{bucket, bucket}}
+	r := storeConfig{Region: "us-east-1", Endpoint: os.Getenv("M7_ORIGIN"), Bucket: bucket}
 	scratch := t.TempDir()
-	stores, db, err := r.open(ctx, filepath.Join(scratch, "db"))
+	store, db, err := r.open(ctx, filepath.Join(scratch, "db"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -234,7 +234,7 @@ func verifyFirstProofReplicas(t *testing.T, work string, image *genesis.Image, i
 	if err = os.Symlink(filepath.Join(work, "route.json"), filepath.Join(scratch, "route.json")); err != nil {
 		t.Fatal(err)
 	}
-	if err = liveCycle(ctx, c, image, idx, db, stores); err != nil {
+	if err = liveCycle(ctx, c, image, idx, db, store); err != nil {
 		t.Fatal(err)
 	}
 	paths, err := filepath.Glob(filepath.Join(scratch, "executor-live", d.AcceptedID.Hex(), "*.json"))
@@ -246,11 +246,11 @@ func verifyFirstProofReplicas(t *testing.T, work string, image *genesis.Image, i
 		if err != nil {
 			t.Fatal(err)
 		}
-		verifyLivePromotion(t, work, image, idx, db, stores, r, scratch, task)
+		verifyLivePromotion(t, work, image, idx, db, store, r, scratch, task)
 	}
 }
 
-func verifyLivePromotion(t *testing.T, work string, image *genesis.Image, idx *indexer.Index, db *pebble.DB, stores [2]publication.Store, r replicas, scratch string, task publication.Task) {
+func verifyLivePromotion(t *testing.T, work string, image *genesis.Image, idx *indexer.Index, db *pebble.DB, store publication.Store, r storeConfig, scratch string, task publication.Task) {
 	t.Helper()
 	ctx := t.Context()
 	m := task.Manifest
@@ -264,8 +264,8 @@ func verifyLivePromotion(t *testing.T, work string, image *genesis.Image, idx *i
 		t.Fatal(err)
 	}
 	digest := crypto.Keccak256Hash(first)
-	get := func(i int, path string, want int) []byte {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, r.Endpoints[i]+"/"+r.Buckets[i]+"/v1/"+path, nil)
+	get := func(path string, want int) []byte {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, r.Endpoint+"/"+r.Bucket+"/v1/"+path, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -282,17 +282,15 @@ func verifyLivePromotion(t *testing.T, work string, image *genesis.Image, idx *i
 	}
 	epoch := fmt.Sprintf("trees/%s/epochs/%d/", m.Tree, m.Epoch)
 	publish := func(dir string) error {
-		return publication.Publish(ctx, idx, task.Height, task.Stage, m, db, stores, false, frozenRoute(dir, image))
+		return publication.Publish(ctx, idx, task.Height, task.Stage, m, db, store, false, frozenRoute(dir, image))
 	}
 	if err = publish(scratch); err == nil || !strings.Contains(err.Error(), "missing authenticated Accepted evidence") {
 		t.Fatal("missing history allowed publication", err)
 	}
-	for i := range stores {
-		get(i, epoch+"latest.json", http.StatusNotFound)
-		var live publication.Manifest
-		if err = json.Unmarshal(get(i, epoch+"live.json", 200), &live); err != nil || live != m {
-			t.Fatal(live, err)
-		}
+	get(epoch+"latest.json", http.StatusNotFound)
+	var live publication.Manifest
+	if err = json.Unmarshal(get(epoch+"live.json", 200), &live); err != nil || live != m {
+		t.Fatal(live, err)
 	}
 	// Historical publication needs the approved deployment and native files,
 	// even after both online endpoints have been decommissioned.
@@ -316,16 +314,14 @@ func verifyLivePromotion(t *testing.T, work string, image *genesis.Image, idx *i
 	if err = publish(offline); err != nil {
 		t.Fatal(err)
 	}
-	for i := range stores {
-		var latest publication.Manifest
-		if err = json.Unmarshal(get(i, epoch+"latest.json", 200), &latest); err != nil || latest != m {
-			t.Fatal(latest, err)
-		}
-		if !bytes.Equal(get(i, "first-proofs/"+digest.Hex()+".bin", 200), first) {
-			t.Fatal("lost first proof bytes")
-		}
+	var latest publication.Manifest
+	if err = json.Unmarshal(get(epoch+"latest.json", 200), &latest); err != nil || latest != m {
+		t.Fatal(latest, err)
 	}
-	t.Logf("both replicas retain first digest %s after archiving %s for root %s", digest, m.RootRef, m.RootIdentity)
+	if !bytes.Equal(get("first-proofs/"+digest.Hex()+".bin", 200), first) {
+		t.Fatal("lost first proof bytes")
+	}
+	t.Logf("the archive retains first digest %s after archiving %s for root %s", digest, m.RootRef, m.RootIdentity)
 }
 
 func TestNativePublicationRestart(t *testing.T) {
@@ -379,7 +375,7 @@ func TestNativePublicationRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	db = open()
-	err := archiveCycle(t.Context(), proofConfig{}, nil, db, nil, [2]publication.Store{})
+	err := archiveCycle(t.Context(), proofConfig{}, nil, db, nil, publication.Store{})
 	if !errors.Is(err, l1source.ErrFinalityConflict) || !strings.Contains(err.Error(), "verified-pair") {
 		t.Fatal("lost conflict evidence across restart", err)
 	}

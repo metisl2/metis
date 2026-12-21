@@ -36,30 +36,25 @@ func Rebuild(ctx context.Context, config string) error {
 		return err
 	}
 	defer func() { _ = index.Close() }()
-	stores, ledger, err := c.Stores.open(ctx, c.Database)
+	store, ledger, err := c.Store.open(ctx, c.Database)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = ledger.Close() }()
-	err = rebuildLedger(ctx, index, ledger, stores, image, c.routeWork())
+	err = rebuildLedger(ctx, index, ledger, store, image, c.routeWork())
 	if errors.Is(err, l1source.ErrFinalityConflict) {
 		return stopPublication(ledger, c.routeWork(), err)
 	}
 	return err
 }
 
-func replicateFirstProof(ctx context.Context, stores [2]publication.Store, digest common.Hash, proof []byte) error {
-	for _, s := range stores {
-		if err := s.Immutable(ctx, fmt.Sprintf("v1/first-proofs/%s.bin", digest), proof); err != nil {
-			return err
-		}
-	}
-	return nil
+func publishFirstProof(ctx context.Context, store publication.Store, digest common.Hash, proof []byte) error {
+	return store.Immutable(ctx, fmt.Sprintf("v1/first-proofs/%s.bin", digest), proof)
 }
 
 // An orphaned opening stays recoverable. Restoring immutable bytes never
 // reactivates a pointer, authenticates a branch or adds a catalog entry.
-func rebuildLedger(ctx context.Context, index *indexer.Index, db *pebble.DB, stores [2]publication.Store, image *genesis.Image, work string) error {
+func rebuildLedger(ctx context.Context, index *indexer.Index, db *pebble.DB, store publication.Store, image *genesis.Image, work string) error {
 	var retained bool
 	first := visitRetained(db, "first-bytes", func(key, proof []byte) error {
 		retained = true
@@ -67,7 +62,7 @@ func rebuildLedger(ctx context.Context, index *indexer.Index, db *pebble.DB, sto
 		if !bytes.Equal(key, []byte(digest.Hex())) {
 			return errors.New("retained first proof digest mismatch")
 		}
-		return replicateFirstProof(ctx, stores, digest, proof)
+		return publishFirstProof(ctx, store, digest, proof)
 	})
 	live := visitRetained(db, "material", func(key, raw []byte) error {
 		retained = true
@@ -79,14 +74,14 @@ func rebuildLedger(ctx context.Context, index *indexer.Index, db *pebble.DB, sto
 		if !bytes.Equal(key, []byte(t.Manifest.RootRef.Hex())) {
 			return errors.New("retained live task identity mismatch")
 		}
-		return publication.Upload(ctx, index, t.Height, t.Stage, t.Manifest, db, stores, publication.Repair, func(_ context.Context, f publication.FrozenEvidence) error {
+		return publication.Upload(ctx, index, t.Height, t.Stage, t.Manifest, db, store, publication.Repair, func(_ context.Context, f publication.FrozenEvidence) error {
 			if err := f.Snapshot.MatchAccepted(intent.Post); err != nil {
 				return err
 			}
 			return verifyFrozen(image, intent.Post, f)
 		})
 	})
-	archive := publication.Rebuild(ctx, index, db, stores, frozenRoute(work, image))
+	archive := publication.Rebuild(ctx, index, db, store, frozenRoute(work, image))
 	// The ledger can contain only live publications before the first
 	// independently finalized endpoint.
 	if retained && errors.Is(archive, publication.ErrNoCompleted) {

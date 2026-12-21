@@ -74,9 +74,7 @@ first=$(jq -er .ID "$work/first.json")
 first_tx=$(publish_group publisher "$first" 0 "$api" | single_carrier)
 [[ $(publish_group publisher "$first" 0 "$api" | single_carrier) == "$first_tx" ]]
 node tools/da/check-finalized.mjs "$work" 2
-"${archive_request[@]}" -X PUT "$archive_endpoint/replay-mirror" >/dev/null
-jq '. + [.[0] | .Bucket="replay-mirror"]' "$METIS_DA_ARCHIVE_CONFIG" > "$work/replicas.json"
-METIS_DA_ARCHIVE_CONFIG="$work/replicas.json" bash tools/da/reorg-check.sh "$work" "$first" "$api"
+bash tools/da/reorg-check.sh "$work" "$first" "$api"
 middle=$(jq -ers 'select(length==2 and (.[0].BlobVersionedHashes|length)==9) | .[0].ID' "$work/tail.jsonl")
 tail=$(jq -ers '.[1].ID' "$work/tail.jsonl")
 partial=$(publish_group relay "$middle" 1 "$api" | single_carrier)

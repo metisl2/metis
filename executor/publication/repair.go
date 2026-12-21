@@ -6,14 +6,15 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/cockroachdb/pebble/v2"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/crypto"
 )
 
-// Recover from missing discovery metadata after the caller has replicated this
+// Recover from missing discovery metadata after the caller has verified this
 // root and all its dependencies. Mutable hint loss must not make a surviving
 // private membership marker sufficient evidence of public discoverability.
-func (s Store) repairCatalog(ctx context.Context, peer Store, dir string, ref common.Hash) error {
+func (s Store) repairCatalog(ctx context.Context, ledger *pebble.DB, dir string, ref common.Hash) error {
 	return s.update(ctx, dir+"/index.json", func(raw []byte) ([]byte, error) {
 		var head catalogHead
 		edge := catalogPage{RootRef: ref}
@@ -24,7 +25,7 @@ func (s Store) repairCatalog(ctx context.Context, peer Store, dir string, ref co
 			edge.Previous = &head.Page
 		}
 		for at := edge.Previous; at != nil; {
-			page, err := s.recoverPage(ctx, peer, dir, *at)
+			page, err := s.recoverPage(ctx, ledger, dir, *at)
 			if err != nil {
 				return nil, err
 			}
@@ -33,25 +34,22 @@ func (s Store) repairCatalog(ctx context.Context, peer Store, dir string, ref co
 			}
 			at = page.Previous
 		}
-		data, err := json.Marshal(edge)
-		if err != nil {
-			return nil, err
-		}
-		hash := crypto.Keccak256Hash(data)
-		if err = s.Immutable(ctx, dir+"/pages/"+hash.Hex()+".json", data); err != nil {
-			return nil, err
-		}
-		return json.Marshal(catalogHead{hash})
+		return s.writePage(ctx, ledger, dir, edge)
 	})
 }
 
-func (s Store) recoverPage(ctx context.Context, peer Store, dir string, hash common.Hash) (catalogPage, error) {
+func (s Store) recoverPage(ctx context.Context, ledger *pebble.DB, dir string, hash common.Hash) (catalogPage, error) {
 	var page catalogPage
 	key := dir + "/pages/" + hash.Hex() + ".json"
 	data, _, err := s.read(ctx, key, metadataLimit)
 	missing := code(err, "NoSuchKey", "NotFound")
 	if missing {
-		data, _, err = peer.read(ctx, key, metadataLimit)
+		saved, closer, e := ledger.Get(pageKey(hash))
+		if e != nil {
+			return page, fmt.Errorf("missing retained catalog page %s: %w", hash, e)
+		}
+		defer func() { _ = closer.Close() }()
+		data, err = saved, nil
 	}
 	if err != nil {
 		return page, fmt.Errorf("recover catalog page %s: %w", hash, err)

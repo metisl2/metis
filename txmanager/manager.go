@@ -376,7 +376,17 @@ func (m *Manager) Record(n uint64) (Record, error) {
 		return Record{}, err
 	}
 	defer func() { _ = c.Close() }()
-	return decodeRecord(n, v)
+	r, err := decodeRecord(n, v)
+	if err == nil && m.readOnly && r.Intent.Publication != nil && r.PublicationSource == "" {
+		// Previews can be the first operation after an upgrade, including
+		// after interruption between two legacy records.
+		var legacy bool
+		legacy, err = m.legacyPublications()
+		if legacy {
+			r.PublicationSource = Explicit
+		}
+	}
+	return r, err
 }
 
 func decodeRecord(nonce uint64, raw []byte) (Record, error) {
@@ -1442,16 +1452,26 @@ func (m *Manager) authorizedReservation(ctx context.Context, view View, intent I
 	return approvedSpend{risk, q.Expires}, nil
 }
 
-// ConfigurePublication upgrades legacy DA records under the exclusive journal
-// lock before the Publisher starts. The marker and all labels commit together.
+const publicationSourcesKey = "publication-sources"
+
+func (m *Manager) legacyPublications() (bool, error) {
+	_, closer, err := m.db.Get([]byte(publicationSourcesKey))
+	if errors.Is(err, pebble.ErrNotFound) {
+		return true, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return false, closer.Close()
+}
+
+// ConfigurePublication runs under the exclusive journal lock. Signed records
+// contain whole Blob sidecars, so persist one nonce at a time. Until the final
+// marker commits, a restart can safely resume by skipping labeled records.
 func (m *Manager) ConfigurePublication(indexed bool) error {
 	m.indexedPublication = indexed
-	key := []byte("publication-sources")
-	_, closer, err := m.db.Get(key)
-	if err == nil {
-		return closer.Close()
-	}
-	if !errors.Is(err, pebble.ErrNotFound) {
+	legacy, err := m.legacyPublications()
+	if err != nil || !legacy {
 		return err
 	}
 	it, err := m.db.NewIter(&pebble.IterOptions{LowerBound: nonceKey(0), UpperBound: []byte(nonceRecordEnd)})
@@ -1459,8 +1479,6 @@ func (m *Manager) ConfigurePublication(indexed bool) error {
 		return err
 	}
 	defer func() { _ = it.Close() }()
-	batch := m.db.NewBatch()
-	defer func() { _ = batch.Close() }()
 	for ok := it.First(); ok; ok = it.Next() {
 		var r Record
 		if err = json.Unmarshal(it.Value(), &r); err != nil {
@@ -1474,17 +1492,14 @@ func (m *Manager) ConfigurePublication(indexed bool) error {
 		if e != nil {
 			return e
 		}
-		if e = batch.Set(it.Key(), b, nil); e != nil {
+		if e = m.db.Set(it.Key(), b, pebble.Sync); e != nil {
 			return e
 		}
 	}
 	if err = it.Error(); err != nil {
 		return err
 	}
-	if err = batch.Set(key, []byte{1}, nil); err != nil {
-		return err
-	}
-	return batch.Commit(pebble.Sync)
+	return m.db.Set([]byte(publicationSourcesKey), []byte{1}, pebble.Sync)
 }
 
 const (

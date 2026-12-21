@@ -38,15 +38,13 @@ func TestAWSDefaultCredentials(t *testing.T) {
 		t.Fatal(err)
 	}
 	suffix := strings.ToLower(rand.Text())
-	buckets := [2]string{"credentials-primary-" + suffix, "credentials-mirror-" + suffix}
+	bucket := "credentials-" + suffix
 	store := s3.NewFromConfig(cfg, func(o *s3.Options) {
 		o.BaseEndpoint = &endpoint
 		o.UsePathStyle = true
 	})
-	for _, bucket := range buckets {
-		if _, err := store.CreateBucket(t.Context(), &s3.CreateBucketInput{Bucket: &bucket}); err != nil {
-			t.Fatal(err)
-		}
+	if _, err := store.CreateBucket(t.Context(), &s3.CreateBucketInput{Bucket: &bucket}); err != nil {
+		t.Fatal(err)
 	}
 
 	for _, source := range []string{"environment", "profile"} {
@@ -112,16 +110,14 @@ func TestAWSDefaultCredentials(t *testing.T) {
 				api.ErrorCode() != "AccessDeniedException" || api.ErrorMessage() != denial {
 				t.Fatalf("worker failed to propagate GetPublicKey access denial: %v", err)
 			}
-			r := replicas{Region: s3Region, Endpoints: [2]string{server.URL, server.URL}, Buckets: buckets}
-			stores, db, err := r.open(t.Context(), filepath.Join(dir, "index"))
+			r := storeConfig{Region: s3Region, Endpoint: server.URL, Bucket: bucket}
+			store, db, err := r.open(t.Context(), filepath.Join(dir, "index"))
 			if err != nil {
 				t.Fatal(err)
 			}
 			defer func() { _ = db.Close() }()
-			for _, store := range stores {
-				if _, err := store.Client.HeadBucket(t.Context(), &s3.HeadBucketInput{Bucket: aws.String(store.Bucket)}); err != nil {
-					t.Fatal(err)
-				}
+			if _, err := store.Client.HeadBucket(t.Context(), &s3.HeadBucketInput{Bucket: aws.String(store.Bucket)}); err != nil {
+				t.Fatal(err)
 			}
 		})
 	}

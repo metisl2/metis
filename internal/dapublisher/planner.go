@@ -22,7 +22,9 @@ func (t Task) valid() bool {
 }
 
 func (a *account) position(batch common.Hash, g uint32) *publicationObservation {
-	return &publicationObservation{BatchID: batch, GroupIndex: g, Publisher: a.Domain.Sender, Network: a.view.Network, Target: a.view.SettlementTarget}
+	// Loading an existing Watch restores its original dispatch mode. Discovery
+	// may select the same group without consuming an explicit queue entry.
+	return &publicationObservation{Indexed: a.Indexed, BatchID: batch, GroupIndex: g, Publisher: a.Domain.Sender, Network: a.view.Network, Target: a.view.SettlementTarget}
 }
 
 // Only frozen transaction facts are converted back to a group number.

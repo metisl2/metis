@@ -190,6 +190,22 @@ for (const mode of ["safe", "finalized"]) {
 }
 execute("metis-node", ["history", "prune-signatures", "--from", "1"], /unknown flag/);
 execute("metis-node", ["history", "prune-signatures", "--datadir="], /--datadir is required/);
+const publish = [
+  "publication",
+  "publish",
+  "--db",
+  "index",
+  "--height",
+  "1",
+  "--stage",
+  "stage",
+  "--manifest",
+  "absent-manifest.json",
+  "--network",
+  "network",
+];
+execute("metis-executor", publish, /required.*origin-bucket/);
+execute("metis-executor", [...publish, "--origin-bucket", "proofs"], /open absent-manifest.json/);
 execute(
   "metis-executor",
   [

@@ -62,7 +62,7 @@ The cross-fork development fixture from `bash tools/da/settlement-live.sh safe` 
 
 ### CLI-A11 Engineering integration
 
-`make check-cli`, `make lint-go`, `make check-replay`, `make integration-check`, and `make check-docker` passed. Devnet exercised Core and public nodes, live auctions, background load, custody, the wallet, and Archive failover. The image checks exercised Node, DA and Executor startup and shutdown. The three service images run the corresponding production binary. [M0 build and image gates](m0.md#m01-engineering-toolchain-acceptance).
+`make check-cli`, `make lint-go`, `make check-replay`, `make integration-check`, and `make check-docker` passed. Devnet exercised Core and public nodes, live auctions, background load, custody, the wallet, and Archive failover. The image checks exercised Node, DA and Executor startup and shutdown. The Executor image loads a single `Proof.Store`. The CLI test checks that `publication publish` requires `--origin-bucket` and reaches manifest loading with that bucket and the required index and route inputs. The three service images run the corresponding production binary. [M0 build and image gates](m0.md#m01-engineering-toolchain-acceptance).
 
 ### CLI-08 Operator rotation regression
 

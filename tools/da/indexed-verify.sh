@@ -2,7 +2,7 @@
 set -euo pipefail
 work=$1
 source tools/da/archive-fixture.sh "$work"
-endpoint=$(jq -er 'select(length==1)|.[0].Endpoint+"/"+.[0].Bucket' "$METIS_DA_ARCHIVE_CONFIG")
+endpoint=$(jq -er '.Endpoint+"/"+.Bucket' "$METIS_DA_ARCHIVE_CONFIG")
 ids=()
 for h in {1..5}; do
   file="$work/$h.batch.json"

@@ -314,9 +314,6 @@ func (a *account) confirmGroup(ctx context.Context, o *publicationObservation) (
 	}
 	receipt, err := a.lookupCarrier(ctx, o, a.view.Head)
 	if err != nil {
-		if a.previewOnly {
-			return false, err
-		}
 		return false, errors.Join(err, o.save(a.manager))
 	}
 	if receipt == nil {
@@ -330,9 +327,6 @@ func (a *account) confirmGroup(ctx context.Context, o *publicationObservation) (
 	}
 	if err = a.verifyLocalCoverage(ctx, r); err != nil {
 		return false, err
-	}
-	if a.previewOnly {
-		return true, nil
 	}
 	return true, o.save(a.manager)
 }

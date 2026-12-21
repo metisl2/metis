@@ -2836,7 +2836,7 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 			t.Fatal("missing signed version", err)
 		}
 
-		// Both replicas contain the entire Batch. Prepared accepts but never replies.
+		// The archive contains the entire Batch. Prepared accepts but never replies.
 		t.Setenv("AWS_ACCESS_KEY_ID", "test")
 		t.Setenv("AWS_SECRET_ACCESS_KEY", "test")
 		t.Setenv("AWS_IGNORE_CONFIGURED_ENDPOINT_URLS", "false")
@@ -2883,12 +2883,12 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 			}
 		}))
 		defer storage.Close()
-		targets, err := json.Marshal([]dastore.Target{{Bucket: "first", Region: "us-east-1", Endpoint: storage.URL}, {Bucket: "second", Region: "us-east-1", Endpoint: storage.URL}})
+		target, err := json.Marshal(dastore.Target{Bucket: "archive", Region: "us-east-1", Endpoint: storage.URL})
 		if err != nil {
 			t.Fatal(err)
 		}
-		a.ArchiveConfig = filepath.Join(a.JournalRoot, "archives.json")
-		if err := os.WriteFile(a.ArchiveConfig, targets, 0600); err != nil {
+		a.ArchiveConfig = filepath.Join(a.JournalRoot, "archive.json")
+		if err := os.WriteFile(a.ArchiveConfig, target, 0600); err != nil {
 			t.Fatal(err)
 		}
 		a.manager.Policy.RPCTimeout = 100 * time.Millisecond
@@ -2906,8 +2906,8 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 			if manifests.Load() == 0 {
 				return view, nil
 			}
-			if manifests.Load() != 2 {
-				t.Fatal("unverified replicas")
+			if manifests.Load() != 1 {
+				t.Fatal("unverified archive")
 			}
 			backend.head = latest.Head
 			return latest, nil

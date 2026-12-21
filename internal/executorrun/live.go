@@ -39,7 +39,7 @@ type liveIntent struct {
 	Ready          bool
 }
 
-func liveCycle(ctx context.Context, c proofConfig, image *genesis.Image, index *indexer.Index, db *pebble.DB, stores [2]publication.Store) error {
+func liveCycle(ctx context.Context, c proofConfig, image *genesis.Image, index *indexer.Index, db *pebble.DB, store publication.Store) error {
 	if err := checkConflict(db); err != nil {
 		return err
 	}
@@ -56,10 +56,10 @@ func liveCycle(ctx context.Context, c proofConfig, image *genesis.Image, index *
 		return err
 	}
 	var faults []error
-	if err := collectFirstProofs(ctx, cut, el, image, db, stores); err != nil {
+	if err := collectFirstProofs(ctx, cut, el, image, db, store); err != nil {
 		faults = append(faults, err)
 	}
-	if err := reconcileLive(ctx, cut, el, db, stores); err != nil {
+	if err := reconcileLive(ctx, cut, el, db, store); err != nil {
 		return errors.Join(err, errors.Join(faults...))
 	}
 	if cut.Accepted.H == 0 {
@@ -94,7 +94,7 @@ func liveCycle(ctx context.Context, c proofConfig, image *genesis.Image, index *
 		if f.Name() != t.Manifest.RootRef.Hex()+".json" || t.Height != d.Height {
 			return errors.New("live task differs from observed endpoint")
 		}
-		if err = publishLive(ctx, cut, t, el, image, index, db, stores); err != nil {
+		if err = publishLive(ctx, cut, t, el, image, index, db, store); err != nil {
 			faults = append(faults, err)
 			complete = false
 		} else if t.FinalEpoch {
@@ -116,7 +116,7 @@ var liveCursor = []byte("live-cursor")
 
 func liveCoverageKey(tree common.Hash) []byte { return append([]byte("live-covered/"), tree[:]...) }
 
-func reconcileLive(ctx context.Context, cut l1sync.CanonicalSettlement, el *ethclient.Client, db *pebble.DB, stores [2]publication.Store) error {
+func reconcileLive(ctx context.Context, cut l1sync.CanonicalSettlement, el *ethclient.Client, db *pebble.DB, store publication.Store) error {
 	// Accepted records on an extending branch are append-only. Pin each
 	// observation before publishing so a crash cannot hide an orphaned PUT.
 	end := cut.ExecutionHead.Number.Uint64()
@@ -125,7 +125,7 @@ func reconcileLive(ctx context.Context, cut l1sync.CanonicalSettlement, el *ethc
 		return err
 	}
 	if !extends {
-		if err := rewindLive(ctx, cut, el, db, stores); err != nil {
+		if err := rewindLive(ctx, cut, el, db, store); err != nil {
 			return err
 		}
 	}
@@ -136,7 +136,7 @@ func reconcileLive(ctx context.Context, cut l1sync.CanonicalSettlement, el *ethc
 	return db.Set(liveCursor, point, pebble.Sync)
 }
 
-func rewindLive(ctx context.Context, cut l1sync.CanonicalSettlement, el *ethclient.Client, db *pebble.DB, stores [2]publication.Store) error {
+func rewindLive(ctx context.Context, cut l1sync.CanonicalSettlement, el *ethclient.Client, db *pebble.DB, store publication.Store) error {
 	// Rebuild the contiguous prefix on this branch. Never forget immutable
 	// material or the permanent archive cursor.
 	for _, prefix := range []string{"live-covered", "live-staged"} {
@@ -187,10 +187,8 @@ func rewindLive(ctx context.Context, cut l1sync.CanonicalSettlement, el *ethclie
 		if older, ok := best[epoch{m.Tree, m.Epoch}]; ok {
 			next = &older.Task.Manifest
 		}
-		for _, s := range stores {
-			if err := s.ReplaceLive(ctx, m, next, check); err != nil {
-				return err
-			}
+		if err := store.ReplaceLive(ctx, m, next, check); err != nil {
+			return err
 		}
 		if err := db.Delete(promotionKey(m.RootRef), pebble.Sync); err != nil {
 			return err
@@ -216,7 +214,7 @@ func installedForLive(index *indexer.Index, post checkpoint.VerifiedAccepted) (b
 	return true, nil
 }
 
-func publishLive(ctx context.Context, cut l1sync.CanonicalSettlement, t publication.Task, el *ethclient.Client, image *genesis.Image, index *indexer.Index, db *pebble.DB, stores [2]publication.Store) error {
+func publishLive(ctx context.Context, cut l1sync.CanonicalSettlement, t publication.Task, el *ethclient.Client, image *genesis.Image, index *indexer.Index, db *pebble.DB, store publication.Store) error {
 	m := t.Manifest
 	key := []byte("live/" + m.RootRef.Hex())
 	prior, closer, err := db.Get(key)
@@ -228,12 +226,7 @@ func publishLive(ctx context.Context, cut l1sync.CanonicalSettlement, t publicat
 			return err
 		}
 		if prev.Ready {
-			for _, s := range stores {
-				if err := s.SetLive(ctx, m, &m, liveGuard(ctx, db, cut, el)); err != nil {
-					return err
-				}
-			}
-			return nil
+			return store.SetLive(ctx, m, &m, liveGuard(ctx, db, cut, el))
 		}
 	} else if !errors.Is(err, pebble.ErrNotFound) {
 		return err
@@ -252,13 +245,11 @@ func publishLive(ctx context.Context, cut l1sync.CanonicalSettlement, t publicat
 		}
 		return check()
 	}
-	if err = publication.Upload(ctx, index, t.Height, t.Stage, m, db, stores, publication.Live, verify); err != nil {
+	if err = publication.Upload(ctx, index, t.Height, t.Stage, m, db, store, publication.Live, verify); err != nil {
 		return err
 	}
-	for _, s := range stores {
-		if err = s.SetLive(ctx, m, &m, check); err != nil {
-			return err
-		}
+	if err = store.SetLive(ctx, m, &m, check); err != nil {
+		return err
 	}
 	intent.Ready = true
 	return intent.save(db)
@@ -300,7 +291,7 @@ type scanPoint struct {
 
 // The complete tuple in the event covers internal calls and waiting messages.
 // On reorg replay branch associations, retaining bytes by digest forever.
-func collectFirstProofs(ctx context.Context, cut l1sync.CanonicalSettlement, el *ethclient.Client, image *genesis.Image, db *pebble.DB, stores [2]publication.Store) error {
+func collectFirstProofs(ctx context.Context, cut l1sync.CanonicalSettlement, el *ethclient.Client, image *genesis.Image, db *pebble.DB, store publication.Store) error {
 	end := cut.ExecutionHead.Number.Uint64()
 	start := cut.FromBlock
 	extends, previous, err := canonicalCursor(ctx, el, db, firstCursor, end)
@@ -336,7 +327,7 @@ func collectFirstProofs(ctx context.Context, cut l1sync.CanonicalSettlement, el 
 				}
 				checked = log.BlockHash
 			}
-			if err := retainFirstProof(ctx, el, db, change, stores, cut.ExecutionHead.Hash(), log); err != nil {
+			if err := retainFirstProof(ctx, el, db, change, store, cut.ExecutionHead.Hash(), log); err != nil {
 				return err
 			}
 		}
@@ -353,7 +344,7 @@ func collectFirstProofs(ctx context.Context, cut l1sync.CanonicalSettlement, el 
 }
 
 // Retain first authentication separately from subsequent proofs for the same root.
-func retainFirstProof(ctx context.Context, el *ethclient.Client, db *pebble.DB, change *pebble.Batch, stores [2]publication.Store, at common.Hash, log types.Log) error {
+func retainFirstProof(ctx context.Context, el *ethclient.Client, db *pebble.DB, change *pebble.Batch, store publication.Store, at common.Hash, log types.Log) error {
 	if log.Removed || len(log.Topics) != 3 {
 		return errors.New("inconsistent first proof event")
 	}
@@ -378,11 +369,11 @@ func retainFirstProof(ctx context.Context, el *ethclient.Client, db *pebble.DB, 
 	if !authenticated || first != digest {
 		return errors.New("first proof differs from canonical cache")
 	}
-	// A replica may accept a PUT even when its response never reaches us.
+	// The store may accept a PUT even when its response never reaches us.
 	if err = db.Set([]byte("first-bytes/"+digest.Hex()), proof, pebble.Sync); err != nil {
 		return err
 	}
-	if err = replicateFirstProof(ctx, stores, digest, proof); err != nil {
+	if err = publishFirstProof(ctx, store, digest, proof); err != nil {
 		return err
 	}
 	if err = change.Set([]byte("first/"+id.Hex()), append(log.BlockHash.Bytes(), digest[:]...), nil); err != nil {

@@ -98,11 +98,11 @@ func TestSafeDAReplayOnEthereum(t *testing.T) {
 	refs.EL1 = secondary.URL
 	referenceFile := filepath.Join(t.TempDir(), "refs.json")
 	writeTestJSON(t, referenceFile, refs)
-	archives, err := jsonfile.Read[[]dastore.Target](os.Getenv("METIS_DA_ARCHIVE_CONFIG"))
-	if err != nil || len(archives) != 1 {
+	target, err := jsonfile.Read[dastore.Target](os.Getenv("METIS_DA_ARCHIVE_CONFIG"))
+	if err != nil {
 		t.Fatalf("expected one development archive: %v", err)
 	}
-	store := newSafeTestProxy(t, archives[0].Endpoint)
+	store := newSafeTestProxy(t, target.Endpoint)
 	archive := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if inject.Load() && r.Method == http.MethodGet {
 			reorg.Store(true)
@@ -110,9 +110,9 @@ func TestSafeDAReplayOnEthereum(t *testing.T) {
 		store.ServeHTTP(w, r)
 	}))
 	t.Cleanup(archive.Close)
-	archives[0].Endpoint = archive.URL
+	target.Endpoint = archive.URL
 	archiveFile := filepath.Join(t.TempDir(), "archive.json")
-	writeTestJSON(t, archiveFile, archives)
+	writeTestJSON(t, archiveFile, target)
 	history := t.TempDir()
 	witnesses, err := filepath.Glob(filepath.Join(work, "history", "*.history.json"))
 	if err != nil {

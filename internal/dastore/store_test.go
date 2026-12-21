@@ -21,17 +21,33 @@ import (
 	"github.com/metisl2/metis/da"
 )
 
-func TestArchiveConfigurationRejectsUnknownFields(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "archives.json")
-	if err := os.WriteFile(path, []byte(`[{"Bucket":"archive","Region":"us-east-1","Preffix":"official"}]`), 0600); err != nil {
+func TestArchiveConfiguration(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "archive.json")
+	if err := os.WriteFile(path, []byte(`{"Bucket":"archive","Region":"us-east-1","Preffix":"official"}`), 0600); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := Open(t.Context(), path); err == nil || !strings.Contains(err.Error(), `unknown field "Preffix"`) {
 		t.Fatalf("expected the invalid archive prefix field to be rejected: %v", err)
 	}
+	t.Setenv("AWS_EC2_METADATA_DISABLED", "true")
+	for _, raw := range []string{"null", "[]", "{}", `[{"Bucket":"archive","Region":"us-east-1"}]`} {
+		if err := os.WriteFile(path, []byte(raw), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Open(t.Context(), path); err == nil {
+			t.Fatal("accepted invalid config", raw)
+		}
+	}
+	if err := os.WriteFile(path, []byte(`{"Bucket":"archive","Region":"us-east-1","Prefix":"official"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Open(t.Context(), path); err != nil {
+		t.Fatal(err)
+	}
+
 }
 
-func TestArchiveRequiresEveryReplica(t *testing.T) {
+func TestArchiveRequiresCompleteBatch(t *testing.T) {
 	var blobs [2]kzg4844.Blob
 	blobs[1][31] = 1
 	hashes, err := da.BlobHashes(blobs[:])
@@ -43,11 +59,11 @@ func TestArchiveRequiresEveryReplica(t *testing.T) {
 		BlobHashesRoot: da.BlobHashRoot(hashes),
 	}
 	id := common.Hash{2}
-	key := "/second/" + BlobKey(m.NetworkInstanceID, id, 1)
-	manifestKey := "/second/" + ManifestKey(m.NetworkInstanceID, id)
+	key := "/archive/" + BlobKey(m.NetworkInstanceID, id, 1)
+	manifestKey := "/archive/" + ManifestKey(m.NetworkInstanceID, id)
 	var lock sync.Mutex
 	objects := make(map[string][]byte)
-	failSecond, loseReply := true, true
+	failBlob, loseReply := true, true
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		lock.Lock()
 		defer lock.Unlock()
@@ -65,7 +81,7 @@ func TestArchiveRequiresEveryReplica(t *testing.T) {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
-		if failSecond && r.URL.Path == key {
+		if failBlob && r.URL.Path == key {
 			w.WriteHeader(http.StatusForbidden)
 			return
 		}
@@ -94,33 +110,38 @@ func TestArchiveRequiresEveryReplica(t *testing.T) {
 		o.UsePathStyle = true
 		o.BaseEndpoint = &server.URL
 	})
-	set := Archives{{client, Target{Bucket: "first"}}, {client, Target{Bucket: "second"}}}
+	store := Store{client, Target{Bucket: "archive"}}
 	load := func(_ context.Context, i int) ([]byte, error) { return blobs[i][:], nil }
-	if err := set.Archive(t.Context(), m, id, hashes, load); err == nil || !strings.Contains(err.Error(), "second") || !strings.Contains(err.Error(), "Blob 1") {
-		t.Fatal("required replica failure must block the Batch", err)
+	if err := store.Archive(t.Context(), m, id, hashes, load); err == nil || !strings.Contains(err.Error(), "archive") || !strings.Contains(err.Error(), "Blob 1") {
+		t.Fatal("failed Blob write must block the Batch", err)
 	}
 	lock.Lock()
 	_, committed := objects[manifestKey]
-	failSecond = false
+	failBlob = false
 	lock.Unlock()
 	if committed {
-		t.Fatal("manifest written to incomplete replica")
+		t.Fatal("manifest written before all Blobs")
 	}
 	load = func(_ context.Context, i int) ([]byte, error) {
-		t.Errorf("retry ignored existing replica of Blob %d", i)
-		return nil, nil
+		if i != 1 {
+			t.Errorf("retry ignored verified Blob %d", i)
+		}
+		return blobs[i][:], nil
 	}
-	if err := set.Archive(t.Context(), m, id, hashes, load); err != nil {
-		t.Fatal("retry after uncertain write/partial replica", err)
+	if err := store.Archive(t.Context(), m, id, hashes, load); err != nil {
+		t.Fatal("retry after uncertain write and missing Blob", err)
+	}
+	got, err := store.ReadBlob(t.Context(), m, id, 1, hashes[1])
+	if err != nil || got != blobs[1] {
+		t.Fatal("verified archive read failed", err)
 	}
 	lock.Lock()
 	objects[key] = bytes.Repeat([]byte{0xff}, len(blobs[1]))
 	lock.Unlock()
-	if err := set.Archive(t.Context(), m, id, hashes, load); err == nil || !strings.Contains(err.Error(), "immutable object") {
+	if err := store.Archive(t.Context(), m, id, hashes, load); err == nil || !strings.Contains(err.Error(), "immutable object") {
 		t.Fatal("conflicting immutable bytes must block the Batch", err)
 	}
-	got, err := (Archives{set[1], set[0]}).ReadBlob(t.Context(), m, id, 1, hashes[1])
-	if err != nil || got != blobs[1] {
-		t.Fatal("corrupt first replica prevented verified fallback", err)
+	if _, err = store.ReadBlob(t.Context(), m, id, 1, hashes[1]); err == nil {
+		t.Fatal("corrupt archive accepted")
 	}
 }

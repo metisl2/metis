@@ -30,7 +30,7 @@ type proofConfig struct {
 	workTimeout                                                        time.Duration
 	StatusFile                                                         string
 	Database, Inbox, EvidenceWork, Network, Contracts, RPC, ArchiveRPC string
-	Stores                                                             replicas
+	Store                                                              storeConfig
 	CollectSeconds                                                     int
 }
 
@@ -48,7 +48,7 @@ func runProofService(ctx context.Context, c proofConfig, interval time.Duration,
 	}
 	defer func() { _ = index.Close() }()
 	var monitor proofMonitor
-	stores, ledger, err := c.Stores.open(ctx, c.Database)
+	store, ledger, err := c.Store.open(ctx, c.Database)
 	if err != nil {
 		return errors.Join(err, monitor.write(c, index, err))
 	}
@@ -63,12 +63,12 @@ func runProofService(ctx context.Context, c proofConfig, interval time.Duration,
 		return err
 	}
 
-	return runPublication(ctx, c, index, ledger, image, stores, &monitor, interval, once)
+	return runPublication(ctx, c, index, ledger, image, store, &monitor, interval, once)
 }
 
 // Sync, live discovery and archival have separate retry schedules. An archive
 // repair or an unavailable L1 must not monopolize the other workers.
-func runPublication(ctx context.Context, c proofConfig, index *indexer.Index, ledger *pebble.DB, image *genesis.Image, stores [2]publication.Store, monitor *proofMonitor, interval time.Duration, once bool) error {
+func runPublication(ctx context.Context, c proofConfig, index *indexer.Index, ledger *pebble.DB, image *genesis.Image, store publication.Store, monitor *proofMonitor, interval time.Duration, once bool) error {
 	jobs := []func(context.Context) error{
 		func(ctx context.Context) error {
 			ctx, cancel := context.WithTimeout(ctx, c.workTimeout)
@@ -83,11 +83,11 @@ func runPublication(ctx context.Context, c proofConfig, index *indexer.Index, le
 		jobs = append(jobs, func(ctx context.Context) error {
 			ctx, cancel := context.WithTimeout(ctx, c.workTimeout)
 			defer cancel()
-			return liveCycle(ctx, c, image, index, ledger, stores)
+			return liveCycle(ctx, c, image, index, ledger, store)
 		})
 	}
 	jobs = append(jobs, func(ctx context.Context) error {
-		return archiveCycle(ctx, c, index, ledger, image, stores)
+		return archiveCycle(ctx, c, index, ledger, image, store)
 	})
 	var mu sync.Mutex
 	failures := make([]error, len(jobs))
@@ -232,7 +232,7 @@ func intakeTasks(c proofConfig, ledger *pebble.DB, now time.Time) error {
 	return errors.Join(failures...)
 }
 
-func archiveCycle(ctx context.Context, c proofConfig, index *indexer.Index, ledger *pebble.DB, image *genesis.Image, stores [2]publication.Store) error {
+func archiveCycle(ctx context.Context, c proofConfig, index *indexer.Index, ledger *pebble.DB, image *genesis.Image, store publication.Store) error {
 	var failures []error
 	if err := checkConflict(ledger); err != nil {
 		return err
@@ -250,7 +250,7 @@ func archiveCycle(ctx context.Context, c proofConfig, index *indexer.Index, ledg
 	err := publication.Drain(ctx, ledger, now, func(ctx context.Context, t publication.Task) error {
 		jobCtx, cancel := context.WithTimeout(ctx, c.workTimeout)
 		defer cancel()
-		if err := publication.Publish(jobCtx, index, t.Height, t.Stage, t.Manifest, ledger, stores, false, frozenRoute(c.routeWork(), image)); err != nil {
+		if err := publication.Publish(jobCtx, index, t.Height, t.Stage, t.Manifest, ledger, store, false, frozenRoute(c.routeWork(), image)); err != nil {
 			if errors.Is(err, l1source.ErrFinalityConflict) {
 				return stopPublication(ledger, t.Manifest.RootRef.Hex(), err)
 			}

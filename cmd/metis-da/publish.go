@@ -26,7 +26,7 @@ func publisherCommand() *cobra.Command {
 			cmd.Flags().StringVar(&permit, "permission", "", "current publication authority")
 			if name == "publish" {
 				cmd.Flags().DurationVar(&timeout, "timeout", 5*time.Minute, "deadline for the requested coverage")
-				cmd.Long = "Publish frozen Blob groups using the configured working account and publication permission. The publisher needs S3 write access to the required archives and read access to the Prepared API for new batches."
+				cmd.Long = "Publish frozen Blob groups using the configured working account and publication permission. The publisher needs S3 write access to the DA archive and read access to the Prepared API for new batches."
 				cli.RequireFlags(cmd, "permission")
 			}
 		}

@@ -437,6 +437,98 @@ func TestFollowServesPreparedDuringStartupOutage(t *testing.T) {
 
 var v1Schedule, _ = protocol.NewSchedule(protocol.ProtocolV1, 0, nil)
 
+func TestBacklogAdmissionAfterIdleWait(t *testing.T) {
+	t.Chdir("../..")
+	check := func(t *testing.T, e error) {
+		t.Helper()
+		if e != nil {
+			t.Fatal(e)
+		}
+	}
+	dir := t.TempDir()
+	testarchive.Extract(t, "spec/testvectors/normal-history.tar.gz", dir, "1.ssz", "2.ssz", "1.header.rlp")
+	raw1, e := os.ReadFile(filepath.Join(dir, "1.ssz"))
+	check(t, e)
+	raw2, e := os.ReadFile(filepath.Join(dir, "2.ssz"))
+	check(t, e)
+	elRaw, e := os.ReadFile(filepath.Join(dir, "1.header.rlp"))
+	check(t, e)
+	var el types.Header
+	check(t, rlp.DecodeBytes(elRaw, &el))
+	r1, e := protocol.DecodeRecord(raw1)
+	check(t, e)
+	r2, e := protocol.DecodeRecord(raw2)
+	check(t, e)
+	// The vector only ships the H1 execution header. Supply a synthetic
+	// successor for the H2 admin response.
+	el.ParentHash = el.Hash()
+	el.Number.SetUint64(2)
+	r2.Header.ExecutionHash = el.Hash()
+	raw2, e = protocol.MarshalSSZ(r2)
+	check(t, e)
+	root, e := protocol.HashTreeRoot(&r2.Header)
+	check(t, e)
+	h2 := protocol.Head{H: 2, E: el.Number.Uint64(), Time: r2.Header.Time, BlockID: common.Hash(protocol.DeriveBlockID(protocol.HeaderRoot(root))), ConsensusRoot: r2.Header.ConsensusRoot, ExecutionHash: el.Hash(), ExecutionRoot: el.Root}
+	heads := []protocol.Head{r1.Open.Parent, r2.Open.Parent, h2}
+	a, e := da.OpenArchive(t.TempDir(), false)
+	check(t, e)
+	defer func() { _ = a.Close() }()
+	ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
+	defer cancel()
+	live := preparedapi.NewLive(a)
+	target := da.SettlementTarget{Instance: common.Hash{4}}
+	start := preparedapi.Start(r1.Open.NetworkInstanceID, target, preparedapi.Project(common.Hash{}, heads[0]))
+	b := buildCursor{archive: a, live: live, installed: func(ctx context.Context, h uint64) (protocol.Head, error) { return heads[h], nil }, schedule: v1Schedule, route: func(context.Context) (preparedapi.Cursor, protocol.Head, error) { return start, heads[0], nil }}
+	_, e = a.Collect(ctx, heads[0], target, v1Schedule, da.CollectionPolicy{Through: 1, MaxWait: time.Minute}, func(context.Context, uint64) ([]byte, error) { return raw1, nil })
+	check(t, e)
+	check(t, b.refresh(ctx))
+	page, e := live.Selected(ctx, start)
+	check(t, e)
+	for _, reason := range []string{"backlog", "disk"} {
+		t.Run(reason, func(t *testing.T) {
+			live.Progress(page.Cursor)
+			limits := &Capacity{MinFreeBytes: 1, MaxPendingBatches: 1, live: live, dir: t.TempDir()}
+			if !limits.canCollect(b.head, protocol.Head{}, time.Time{}) {
+				t.Fatal("expected room for H2")
+			}
+			if live.Pending() != 0 {
+				t.Fatal(live.Pending())
+			}
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/committed/2" {
+					w.WriteHeader(404)
+					return
+				}
+				// Capacity changes while the first read is outstanding.
+				if reason == "disk" {
+					if err := os.Remove(limits.dir); err != nil {
+						t.Error(err)
+					}
+				} else {
+					live.Progress(preparedapi.Cursor{})
+				}
+				_ = json.NewEncoder(w).Encode(struct {
+					Head            protocol.Head
+					Record          []byte
+					ExecutionHeader *types.Header
+				}{h2, raw2, &el})
+			}))
+			defer srv.Close()
+			src := commitSource{capacity: limits, url: srv.URL, schedule: v1Schedule}
+			e := collectWhileCurrent(ctx, a, src, 200*time.Millisecond, b.head, b.start.Target, b.accepted, b.probe)
+			check(t, e)
+			list, e := a.List(0)
+			check(t, e)
+			deadline, _, e := a.SealExpiredCollection(ctx, v1Schedule)
+			check(t, e)
+			health := live.Health()
+			if health.BacklogPaused != (reason == "backlog") || health.DiskPaused != (reason == "disk") || len(list.IDs) != 1 || !deadline.IsZero() {
+				t.Fatal("new collection admitted at capacity", live.Health(), len(list.IDs), deadline)
+			}
+		})
+	}
+}
+
 func TestCapacityAndGenesis(t *testing.T) {
 	live := preparedapi.NewLive(nil)
 	c := Capacity{dir: t.TempDir(), MinFreeBytes: ^uint64(0), MaxPendingBatches: 2, live: live}

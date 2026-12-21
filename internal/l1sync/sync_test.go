@@ -29,20 +29,21 @@ type testRPCRequest struct {
 }
 
 type testL1Pair struct {
-	mu         sync.Mutex
-	chain      []*types.Header
-	fork       *types.Header
-	optimistic bool
-	version    string
-	beaconHash common.Hash
-	beaconSlot uint64
-	filters    [][2]uint64
-	logLimit   uint64
-	limitError string
-	logs       []types.Log
-	onGenesis  func()
-	callResult common.Hash
-	rpcReply   func(testRPCRequest) (any, bool)
+	mu               sync.Mutex
+	chain            []*types.Header
+	fork             *types.Header
+	optimistic       bool
+	version          string
+	beaconHash       common.Hash
+	beaconSlot       uint64
+	filters          [][2]uint64
+	logLimit         uint64
+	limitError       string
+	logs             []types.Log
+	onGenesis        func()
+	genesisAuthority *l1source.Authority
+	callResult       common.Hash
+	rpcReply         func(testRPCRequest) (any, bool)
 }
 
 func (p *testL1Pair) endpoints(t *testing.T) (l1source.Reference, *ethclient.Client) {
@@ -57,7 +58,11 @@ func (p *testL1Pair) endpoints(t *testing.T) (l1source.Reference, *ethclient.Cli
 			if p.onGenesis != nil {
 				p.onGenesis()
 			}
-			result = map[string]any{"data": map[string]any{"genesis_time": "10", "genesis_validators_root": common.Hash{42}}}
+			if p.genesisAuthority != nil {
+				result = map[string]any{"data": p.genesisAuthority.BeaconGenesis}
+			} else {
+				result = map[string]any{"data": map[string]any{"genesis_time": "10", "genesis_validators_root": common.Hash{42}}}
+			}
 		case r.URL.Path == "/eth/v1/beacon/states/head/finality_checkpoints":
 			result = map[string]any{"execution_optimistic": p.optimistic, "data": map[string]any{"current_justified": map[string]any{"root": common.Hash{3}}}}
 		case strings.HasPrefix(r.URL.Path, "/eth/v2/beacon/blocks/"):

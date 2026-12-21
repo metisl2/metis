@@ -142,8 +142,8 @@ if [[ ${METIS_BRIDGE_MIXED:-} == 1 || $mode == metis ]]; then
 fi
 if [[ $mode == bridge || $mode == metis || $mode == asset ]]; then
   if [[ $mode == asset ]]; then
-    source tools/executor/static-stores.sh
-    trap m7_stop_stores EXIT
+    source tools/executor/static-store.sh
+    trap m7_stop_store EXIT
   fi
   METIS_INDEX_ACCEPTED="$PWD/$work" METIS_INDEX_LIVE_DEMAND=1 go test -count=1 ./internal/executorrun -run '^TestAcceptedAbovePrimary$'
 fi

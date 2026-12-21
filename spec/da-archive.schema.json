@@ -1,18 +1,28 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "Metis S3 DA archives",
-  "description": "Replica destinations for immutable objects. Relative to Prefix, <NetworkInstanceID>/<BatchID>/manifest.abi stores the canonical 256-byte BatchManifest, with zero padding at [32,52), BE32(daCodecVersion) at [52,56), BE64(encodedLength) at [56,64), then four BE64 values in word 3 at [96,128) in startHeight, endHeight, startExecutionTime, endExecutionTime order. See da-proven-replay.json for all eight words. Ordered 131072-byte carriers use <NetworkInstanceID>/<BatchID>/blobs/<zero-based index>. Recovery authenticates the manifest from L1 and checks each carrier against its published position.",
-  "type": "array",
-  "minItems": 1,
-  "items": {
-    "type": "object",
-    "required": ["Bucket", "Region"],
-    "properties": {
-      "Bucket": { "type": "string", "minLength": 1 },
-      "Region": { "type": "string", "minLength": 1 },
-      "Endpoint": { "type": "string", "pattern": "^$|^https?://" },
-      "Prefix": { "type": "string" }
+  "title": "Metis S3 DA archive",
+  "description": "Destination for immutable objects. Relative to Prefix, <NetworkInstanceID>/<BatchID>/manifest.abi stores the canonical 256-byte BatchManifest, with zero padding at [32,52), BE32(daCodecVersion) at [52,56), BE64(encodedLength) at [56,64), then four BE64 values in word 3 at [96,128) in startHeight, endHeight, startExecutionTime, endExecutionTime order. See da-proven-replay.json for all eight words. Ordered 131072-byte carriers use <NetworkInstanceID>/<BatchID>/blobs/<zero-based index>. Recovery authenticates the manifest from L1 and checks each carrier against its published position.",
+  "type": "object",
+  "required": [
+    "Bucket",
+    "Region"
+  ],
+  "properties": {
+    "Bucket": {
+      "type": "string",
+      "minLength": 1
     },
-    "additionalProperties": false
-  }
+    "Region": {
+      "type": "string",
+      "minLength": 1
+    },
+    "Endpoint": {
+      "type": "string",
+      "pattern": "^$|^https?://"
+    },
+    "Prefix": {
+      "type": "string"
+    }
+  },
+  "additionalProperties": false
 }

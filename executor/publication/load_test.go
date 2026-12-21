@@ -9,9 +9,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/aws/aws-sdk-go-v2/aws"
-	"github.com/aws/aws-sdk-go-v2/config"
-	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/crypto"
@@ -21,23 +18,12 @@ import (
 	"github.com/metisl2/metis/protocol/bridge"
 )
 
-func TestIncrementalReplicas(t *testing.T) {
+func TestIncrementalPublication(t *testing.T) {
 	if os.Getenv("M7_LOAD") != "1" {
-		t.Skip("requires two dedicated acceptance stores")
+		t.Skip("requires a dedicated acceptance store")
 	}
 	ctx := t.Context()
-	cfg, err := config.LoadDefaultConfig(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var stores [2]Store
-	for i, key := range []string{"M7_ORIGIN", "M7_MIRROR"} {
-		endpoint := os.Getenv(key)
-		if endpoint == "" {
-			t.Fatal(key)
-		}
-		stores[i] = Store{s3.NewFromConfig(cfg, func(o *s3.Options) { o.BaseEndpoint = aws.String(endpoint); o.UsePathStyle = true }), os.Getenv("M7_BUCKET")}
-	}
+	s := acceptanceStore(t)
 	var fixture struct {
 		Tree    common.Hash
 		Source  bridge.SourceDomain
@@ -85,13 +71,11 @@ func TestIncrementalReplicas(t *testing.T) {
 				}
 				pending = append(pending, tile)
 				g.Go(func() error {
-					for _, s := range stores {
-						if err := s.Immutable(gctx, key, raw); err != nil {
-							return err
-						}
-						writes.Add(1)
-						size.Add(int64(len(raw)))
+					if err := s.Immutable(gctx, key, raw); err != nil {
+						return err
 					}
+					writes.Add(1)
+					size.Add(int64(len(raw)))
 					return nil
 				})
 				return nil
@@ -130,20 +114,18 @@ func TestIncrementalReplicas(t *testing.T) {
 		key := fmt.Sprintf("v1/trees/%s/epochs/0/messages/%d", space.Tree, count-1)
 		started := time.Now()
 		writes, size := publish(base + imt.TileCapacity)
-		for _, replica := range stores {
-			if err = replica.Immutable(ctx, key, envelope); err != nil {
-				t.Fatal(err)
-			}
+		if err = s.Immutable(ctx, key, envelope); err != nil {
+			t.Fatal(err)
 		}
 		lag := time.Since(started)
-		if writes != 4 || size != 2*(imt.TileCapacity+1)*common.HashLength {
+		if writes != 2 || size != (imt.TileCapacity+1)*common.HashLength {
 			t.Fatal("unexpected fixed append delta", writes, size)
 		}
-		t.Logf("%d historical leaves, %d replicated baseline writes, 255 historical partial widths; final append: %d writes, %d bytes across both replicas", base, oldObjects, writes, size)
-		t.Logf("final Envelope: 2 conditional PUTs plus 2 readbacks, %d bytes each", len(envelope))
+		t.Logf("%d historical leaves, %d baseline writes, 255 historical partial widths; final append: %d writes, %d bytes", base, oldObjects, writes, size)
+		t.Logf("final Envelope: one conditional PUT and readback, %d bytes each", len(envelope))
 		var requests, download int
 		begin := time.Now()
-		downloaded, _, err := stores[1].read(ctx, key, int64(len(envelope)))
+		downloaded, _, err := s.read(ctx, key, int64(len(envelope)))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -156,7 +138,7 @@ func TestIncrementalReplicas(t *testing.T) {
 			if err != nil {
 				return nil, err
 			}
-			raw, _, err := stores[1].read(ctx, key, int64(tile.Width)*common.HashLength)
+			raw, _, err := s.read(ctx, key, int64(tile.Width)*common.HashLength)
 			requests++
 			download += len(raw)
 			return raw, err
@@ -164,7 +146,7 @@ func TestIncrementalReplicas(t *testing.T) {
 		if err != nil || requests > 2*imt.Depth/imt.TileHeight {
 			t.Fatal("bounded historical proof", requests, err)
 		}
-		t.Logf("last-leaf proof including Envelope at %d: %d mirror reads, %d bytes, %v elapsed; last append replication %v", count, requests+1, download+len(downloaded), time.Since(begin), lag)
+		t.Logf("last-leaf proof including Envelope at %d: %d object reads, %d bytes, %v elapsed; last append %v", count, requests+1, download+len(downloaded), time.Since(begin), lag)
 
 	}
 }

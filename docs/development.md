@@ -118,7 +118,7 @@ The [Recovery Regression workflow](../.github/workflows/recovery.yml) runs on pu
 
 The [Settlement Regression workflow](../.github/workflows/settlement.yml) runs on pull requests and daily at 21:43 UTC on the default branch. To run all four scenarios manually, select **Actions → Settlement Regression → Run workflow**. Each scenario starts a separate minimal-preset Ethereum network. The jobs run independently, even if one fails.
 
-After installing the locked dependencies above, start Docker with Compose v2 or later and install jq and ripgrep. For Bridge, also install the AWS CLI (`aws`). It configures two local S3 stores with test credentials. No AWS account is required. Run these commands from the repository root. Each scenario must finish successfully and report the checks in the table.
+After installing the locked dependencies above, start Docker with Compose v2 or later and install jq and ripgrep. For Bridge and the [offline Indexed check](plans/m5.md#archive-replay-and-settlement-tags), also install the AWS CLI (`aws`). Each test configures one local S3 bucket with test credentials. No AWS account is required. Run these commands from the repository root. Each scenario must finish successfully and report the checks in the table.
 
 | Scenario | Local command | Required checks |
 | --- | --- | --- |

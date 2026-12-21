@@ -43,9 +43,7 @@ case "${1:-}" in
     [[ -d "$work" ]] || exit 0
     stop_workers
     if [[ -d "$work/validator" ]]; then node tools/devnet/network.mjs stop --dir "$work"; fi
-    for name in origin mirror; do
-      if docker container inspect "$project-$name" >/dev/null 2>&1; then docker stop -t 45 "$project-$name" >/dev/null; fi
-    done
+    if docker container inspect "$project-origin" >/dev/null 2>&1; then docker stop -t 45 "$project-origin" >/dev/null; fi
     if [[ -f "$work/routes-ready" ]]; then
       bash tools/devnet/bridge-beacon.sh capture "$work"
     fi
@@ -81,29 +79,38 @@ mv "$work/route.tmp" "$work/route.json"
 for cmd in metis-node metis-da metis-executor; do go build -o "$work/$cmd" "./cmd/$cmd"; done
 net init
 if [[ ! -f "$work/routes-ready" ]]; then bash tools/devnet/bridge-maintain.sh "$work" setup; fi
-stores=()
-for name in origin mirror; do
-  container="$project-$name"
-  index=${#stores[@]}
-  if [[ -s "$work/stores.json" ]]; then endpoint=$(jq -er ".[$index]" "$work/stores.json")
-  else endpoint="http://127.0.0.1:$((port+1+index))"; fi
-  if docker container inspect "$container" >/dev/null 2>&1; then docker start "$container" >/dev/null
-  else mkdir -p "$work/store-$name"; docker run -d --name "$container" --user "$(id -u):$(id -g)" -p "127.0.0.1:${endpoint##*:}:4566" -e SERVICES=s3 -e RUSTACK_SNAPSHOT_DIR=/snapshot -v "$PWD/$work/store-$name:/snapshot" ghcr.io/islishude/rustack:v0.0.1 --snapshot bridge >/dev/null; fi
-  [[ "http://$(docker port "$container" 4566/tcp)" == "$endpoint" ]] || { echo "Unexpected port for persisted $name object store" >&2; exit 1; }
-  curl -fsS --retry 20 --retry-all-errors --retry-delay 1 "$endpoint/_health/ready" >/dev/null
-  aws_cli=(aws --endpoint-url "$endpoint" s3api)
-  if ! "${aws_cli[@]}" head-bucket --bucket metis-bridge >/dev/null 2>&1; then "${aws_cli[@]}" create-bucket --bucket metis-bridge >/dev/null; fi
-  "${aws_cli[@]}" put-bucket-policy --bucket metis-bridge --policy '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::metis-bridge/*"}]}'
-  stores+=("$endpoint")
-done
-jq -n --args '$ARGS.positional' "${stores[@]}" > "$work/stores.json"
+container="$project-origin"
+bucket=metis-bridge
+if [[ -s "$work/store.json" ]]; then
+  endpoint=$(jq -er '.Endpoint' "$work/store.json")
+else
+  endpoint="http://127.0.0.1:$((port+1))"
+fi
+if docker container inspect "$container" >/dev/null 2>&1; then
+  docker start "$container" >/dev/null
+else
+  mkdir -p "$work/store-origin"
+  docker run -d --name "$container" --user "$(id -u):$(id -g)" \
+    -p "127.0.0.1:${endpoint##*:}:4566" -e SERVICES=s3 -e RUSTACK_SNAPSHOT_DIR=/snapshot \
+    -v "$PWD/$work/store-origin:/snapshot" ghcr.io/islishude/rustack:v0.0.1 --snapshot bridge >/dev/null
+fi
+[[ "http://$(docker port "$container" 4566/tcp)" == "$endpoint" ]] || { echo "Unexpected port for persisted S3 store" >&2; exit 1; }
+curl -fsS --retry 20 --retry-all-errors --retry-delay 1 "$endpoint/_health/ready" >/dev/null
+aws_cli=(aws --endpoint-url "$endpoint" s3api)
+if ! "${aws_cli[@]}" head-bucket --bucket "$bucket" >/dev/null 2>&1; then
+  "${aws_cli[@]}" create-bucket --bucket "$bucket" >/dev/null
+fi
+"${aws_cli[@]}" put-bucket-policy --bucket "$bucket" \
+  --policy "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Principal\":\"*\",\"Action\":\"s3:GetObject\",\"Resource\":\"arn:aws:s3:::$bucket/*\"}]}"
+jq -n --arg endpoint "$endpoint" --arg bucket "$bucket" \
+  '{Region:"us-east-1",Endpoint:$endpoint,Bucket:$bucket}' > "$work/store.json"
 if [[ ! -s "$work/faucet.json" ]]; then net faucet; fi
 net executor
 for name in executor publish; do worker start "$name" bash tools/devnet/bridge-maintain.sh "$work" "$name"; done
 rpc="http://127.0.0.1:$(jq -er .RPC.HTTPPort "$work/sequencer-a/network.json")"
 jq --arg l1 "$(jq -er .el1 "$work/sources.json")" --arg l2 "$rpc" '.l1RPC=$l1 | .l2RPC=$l2' "$work/wallet-route.json" > "$work/wallet-route.tmp"
 mv "$work/wallet-route.tmp" "$work/wallet-route.json"
-BRIDGE_PUBLIC_L1_RPC="$site/rpc/l1" BRIDGE_PUBLIC_L2_RPC="$site/rpc/l2" BRIDGE_PUBLIC_MIRROR="$site/proofs" node tools/bridge/site-config.mjs "$work" "$(jq -er .el1 "$work/sources.json")" "$rpc" "${stores[0]}/metis-bridge" > "$work/site/config.tmp"
+BRIDGE_PUBLIC_L1_RPC="$site/rpc/l1" BRIDGE_PUBLIC_L2_RPC="$site/rpc/l2" BRIDGE_PUBLIC_MIRROR="$site/proofs" node tools/bridge/site-config.mjs "$work" "$(jq -er .el1 "$work/sources.json")" "$rpc" "$endpoint/$bucket" > "$work/site/config.tmp"
 mv "$work/site/config.tmp" "$work/site/bridge-config.json"
 worker start site node tools/devnet/bridge-site.mjs "$work" "$port"
 curl -fsS --retry 5 --retry-all-errors --retry-delay 1 "$site/bridge-config.json" | cmp - "$work/site/bridge-config.json"

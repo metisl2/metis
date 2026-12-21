@@ -1,4 +1,4 @@
-// Package publication publishes certified Executor objects to S3 origins.
+// Package publication publishes certified Executor objects to an S3 origin.
 package publication
 
 import (
@@ -14,6 +14,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/smithy-go"
+	"github.com/cockroachdb/pebble/v2"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/crypto"
 
@@ -145,7 +146,7 @@ func (s Store) update(ctx context.Context, key string, change func([]byte) ([]by
 
 // Record the head preceding the first append attempt. On an uncertain CAS we
 // only inspect pages newer than that head to recover exact membership.
-func (s Store) catalog(ctx context.Context, dir string, ref common.Hash) error {
+func (s Store) catalog(ctx context.Context, ledger *pebble.DB, dir string, ref common.Hash) error {
 	memberKey := dir + "/members/" + ref.Hex()
 	marker, _, err := s.read(ctx, memberKey, common.HashLength)
 	if err == nil {
@@ -158,7 +159,7 @@ func (s Store) catalog(ctx context.Context, dir string, ref common.Hash) error {
 		return err
 	}
 	err = s.update(ctx, dir+"/index.json", func(raw []byte) ([]byte, error) {
-		return s.appendPage(ctx, dir, ref, raw)
+		return s.appendPage(ctx, ledger, dir, ref, raw)
 	})
 	if err != nil {
 		return err
@@ -170,15 +171,15 @@ func catalogDirs(m Manifest) [2]string {
 	return [2]string{"v1/root-evidence/" + m.RootIdentity.Hex(), fmt.Sprintf("v1/trees/%s/epochs/%d/roots", m.Tree, m.Epoch)}
 }
 
-// Discover exposes already replicated dependencies. Only append operations
+// Discover exposes verified dependencies. Only append operations
 // update history. An older task can fill history without replacing latest.
-func (s Store) Discover(ctx context.Context, m Manifest) error {
+func (s Store) Discover(ctx context.Context, ledger *pebble.DB, m Manifest) error {
 	epoch := fmt.Sprintf("v1/trees/%s/epochs/%d", m.Tree.Hex(), m.Epoch)
 	if err := s.Immutable(ctx, fmt.Sprintf("%s/counts/%d", epoch, m.Count), m.RootIdentity[:]); err != nil {
 		return err
 	}
 	for _, dir := range catalogDirs(m) {
-		if err := s.catalog(ctx, dir, m.RootRef); err != nil {
+		if err := s.catalog(ctx, ledger, dir, m.RootRef); err != nil {
 			return err
 		}
 	}
@@ -206,7 +207,7 @@ func (s Store) prefer(ctx context.Context, epoch string, m Manifest) error {
 	})
 }
 
-func (s Store) appendPage(ctx context.Context, dir string, ref common.Hash, raw []byte) ([]byte, error) {
+func (s Store) appendPage(ctx context.Context, ledger *pebble.DB, dir string, ref common.Hash, raw []byte) ([]byte, error) {
 	var head catalogHead
 	var page catalogPage
 	page.RootRef = ref
@@ -227,15 +228,28 @@ func (s Store) appendPage(ctx context.Context, dir string, ref common.Hash, raw 
 			return nil, err
 		}
 	}
+	return s.writePage(ctx, ledger, dir, page)
+}
+
+// Save the exact link before exposing its digest. Concurrent catalog writers
+// can change the predecessor, so replaying a task alone cannot restore the page.
+func (s Store) writePage(ctx context.Context, ledger *pebble.DB, dir string, page catalogPage) ([]byte, error) {
 	data, err := json.Marshal(page)
 	if err != nil {
 		return nil, err
 	}
 	id := crypto.Keccak256Hash(data)
+	if err = ledger.Set(pageKey(id), data, pebble.Sync); err != nil {
+		return nil, err
+	}
 	if err = s.Immutable(ctx, dir+"/pages/"+id.Hex()+".json", data); err != nil {
 		return nil, err
 	}
 	return json.Marshal(catalogHead{id})
+}
+
+func pageKey(id common.Hash) []byte {
+	return append([]byte("catalog-page/"), id[:]...)
 }
 
 func (s Store) appendApplied(ctx context.Context, dir, begin string, at *common.Hash, ref common.Hash) (bool, error) {

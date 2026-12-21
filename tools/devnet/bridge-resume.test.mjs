@@ -101,7 +101,7 @@ test("wait for both Sequencers to apply the target through a transient RPC failu
   assert.equal(referenceAttempts, 3);
 });
 
-test("serve the historical opening from the archive Ethereum node", async (t) => {
+test("serve the historical opening and static proofs from their configured sources", async (t) => {
   const work = mkdtempSync(join(tmpdir(), "bridge-rpc-"));
   t.after(() => rmSync(work, { recursive: true, force: true }));
   const request = {
@@ -118,6 +118,12 @@ test("serve the historical opening from the archive Ethereum node", async (t) =>
   const archive = await listen(
     t,
     createServer(async (req, res) => {
+      if (req.method === "GET") {
+        if (req.url === "/proof-bucket/v1/trees/latest.json")
+          res.end(JSON.stringify({ count: 17 }));
+        else res.writeHead(404).end();
+        return;
+      }
       const query = await json(req);
       if (req.url === "/archive" && isDeepStrictEqual(query, request)) {
         res.end(JSON.stringify(response));
@@ -130,11 +136,17 @@ test("serve the historical opening from the archive Ethereum node", async (t) =>
   );
   mkdirSync(join(work, "sequencer-a"));
   writeFileSync(join(work, "sequencer-a/network.json"), JSON.stringify({ RPC: { HTTPPort: 1 } }));
-  writeFileSync(join(work, "stores.json"), JSON.stringify([archive]));
+  writeFileSync(
+    join(work, "store.json"),
+    JSON.stringify({ Endpoint: archive, Bucket: "proof-bucket" }),
+  );
   const site = await listen(t, createBridgeSite(work));
   const result = await fetch(site + "/rpc/l1", { method: "POST", body: JSON.stringify(request) });
   assert.equal(result.status, 200);
   assert.deepEqual(await result.json(), response);
+  const published = await fetch(site + "/proofs/v1/trees/latest.json");
+  assert.equal(published.status, 200);
+  assert.deepEqual(await published.json(), { count: 17 });
 });
 
 test("recover the exact activation receipt after inclusion without submitting again", async (t) => {
@@ -280,7 +292,7 @@ test("retry worker initialization after a failed tx init, then preserve the jour
     },
     "source/commitments.json": {},
     "sources.json": { el0: rpc },
-    "stores.json": [],
+    "store.json": { Region: "us-east-1", Bucket: "metis-bridge", Endpoint: rpc },
     "sequencer-a/network.json": { RPC: { HTTPPort: Number(new URL(rpc).port) } },
   }))
     writeFileSync(join(work, name), JSON.stringify(value));
@@ -303,6 +315,8 @@ test "$(wc -l < "${attempts}")" -eq 2
   await run();
   assert.equal(readFileSync(attempts, "utf8"), "init\ninit\n");
   const config = JSON.parse(readFileSync(join(work, "worker.json")));
+  const { Proof } = JSON.parse(readFileSync(join(work, "executor.json")));
+  assert.deepEqual(Proof.Store, { Region: "us-east-1", Bucket: "metis-bridge", Endpoint: rpc });
   assert.equal(config.Domain.FirstNonce, 7);
   assert.equal(config.ProtocolVersion, 1);
   assert.equal(config.Source.BridgeVersion, 1);

@@ -42,7 +42,7 @@ func TestFrozenPublicationRecovery(t *testing.T) {
 		n := t.Manifest.RootRef[0]
 		attempted = append(attempted, n)
 		if fail && n == 2 {
-			return errors.New("unavailable replica")
+			return errors.New("unavailable store")
 		}
 		return nil
 	}

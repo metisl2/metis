@@ -21,7 +21,7 @@ import {
 import { generatePrivateKey, privateKeyToAccount, mnemonicToAccount } from "viem/accounts";
 import { bridgeTreeID, rootProofCodec, staticExecution } from "@metisl2/sdk/static-execution";
 import { parseProtocolJSON, stringifyProtocolJSON } from "../da/protocol-json.mjs";
-const [work, origin, mirror, range] = process.argv.slice(2);
+const [work, origin, range] = process.argv.slice(2);
 const file = (p) => join(work, p),
   load = (p) => parseProtocolJSON(readFileSync(file(p))),
   save = (p, v) => writeFileSync(file(p), stringifyProtocolJSON(v));
@@ -174,12 +174,12 @@ async function fundWallet() {
 if (range === "asset-return") {
   for (const epoch of process.env.METIS_BRIDGE_ASSET === "asset" ? [0, 1] : [0]) {
     const nonce = epoch * m.EpochCapacity;
-    const byMirror = await plan(mirror, nonce);
-    assert.equal(byMirror.rootRef, load("static-" + epoch + ".json").rootRef);
-    assert.equal(byMirror.transactions.length, 1);
-    const [tx] = byMirror.transactions;
+    const delivery = await plan(origin, nonce);
+    assert.equal(delivery.rootRef, load("static-" + epoch + ".json").rootRef);
+    assert.equal(delivery.transactions.length, 1);
+    const [tx] = delivery.transactions;
     assert.equal(tx.to.toLowerCase(), suite.l1Dispatcher.toLowerCase());
-    await compareGo(mirror, byMirror.rootRef, tx, nonce);
+    await compareGo(origin, delivery.rootRef, tx, nonce);
     save("static-execute-" + epoch + ".json", tx);
   }
   process.exit(0);
@@ -191,16 +191,16 @@ if (range === "static-history") {
   assert.equal(latest.count, "2");
   assert.equal(preferred.count, "1");
   assert.notEqual(latest.rootIdentity, preferred.rootIdentity);
-  const fallback = await withObjectFault(mirror, missing(latest), (base) => plan(base));
+  const fallback = await withObjectFault(origin, missing(latest), (base) => plan(base));
   assert.equal(fallback.rootRef, preferred.rootRef);
   const [tx] = fallback.transactions;
-  const messageID = await compareGo(mirror, fallback.rootRef, tx);
+  const messageID = await compareGo(origin, fallback.rootRef, tx);
   for (const [object, reason] of [
     [`v1/rootrefs/${latest.rootRef}.bin`, /RootRef identity mismatch/],
     [`v1/accepted/${acceptedID}/record.bin`, /AcceptedRecord identity mismatch/],
   ]) {
     await withObjectFault(
-      mirror,
+      origin,
       object,
       (base) =>
         assert.rejects(
@@ -223,10 +223,10 @@ if (range === "static-history") {
   assert.notEqual(secondMessage, messageID);
   const funding = await fundWallet();
   const replay = await send(tx);
-  const batch = await plan(mirror, 0, 2);
+  const batch = await plan(origin, 0, 2);
   assert.equal(batch.rootRef, latest.rootRef);
   const rangeTx = batch.transactions.at(-1);
-  await compareGo(mirror, batch.rootRef, rangeTx, 0, 2);
+  await compareGo(origin, batch.rootRef, rangeTx, 0, 2);
   save(
     "static-wallet-ranges.json",
     [preferred, latest].map((m, nonce) => ({
@@ -239,7 +239,7 @@ if (range === "static-history") {
   const { stdout } = await exec(process.execPath, [
     "tools/bridge/static-wallet.mjs",
     file("static-wallet.json"),
-    mirror,
+    origin,
     "--ranges",
     file("static-wallet-ranges.json"),
   ]);
@@ -316,7 +316,7 @@ const [already] = await l1.readContract({
   args: [alt.rootIdentity],
 });
 assert.equal(already, false, "the pre-upgrade root must first authenticate after the upgrade");
-const first = await withObjectFault(mirror, missing(preferred), (base) => plan(base));
+const first = await withObjectFault(origin, missing(preferred), (base) => plan(base));
 assert.equal(first.rootRef, alt.rootRef);
 const funding = await fundWallet();
 assert.deepEqual(
@@ -324,7 +324,7 @@ assert.deepEqual(
   [suite.l1Dispatcher].map((x) => x.toLowerCase()),
 );
 const [deliver] = first.transactions;
-const messageID = await compareGo(mirror, first.rootRef, deliver);
+const messageID = await compareGo(origin, first.rootRef, deliver);
 const execution = await send(deliver);
 
 const { identity, digest, proof } = firstProof(execution, alt.rootIdentity);

@@ -322,17 +322,15 @@ func (a *account) publishStatus(monitor *telemetry.Worker, err error) error {
 	var selected *progress
 	var builder *prepared.Health
 	if a.Indexed {
-		selected = &a.progress
+		current := a.progress
+		selected = &current
 	}
 	if a.live != nil {
 		h := a.live.Health()
 		builder = &h
-		if h.State != "Ready" {
-			a.progress.Known = false
+		if selected != nil && h.State != "Ready" {
+			selected.Known = false
 		}
-	}
-	if a.Indexed && (errors.Is(err, prepared.ErrChanged) || errors.Is(err, prepared.ErrNotAvailable) || errors.Is(err, errViewChanged)) {
-		a.progress.Known = false
 	}
 	var waiting *uint64
 	if a.task != nil && !a.task.pendingSince.IsZero() {
@@ -355,7 +353,7 @@ func (a *account) publishStatus(monitor *telemetry.Worker, err error) error {
 		_, approvalErr := a.permissionFor(nil)
 		enabled = approvalErr == nil
 	}
-	if a.Indexed && !a.progress.Known {
+	if selected != nil && !selected.Known {
 		enabled = false
 	}
 	reason := publicationReason(err)
@@ -390,11 +388,15 @@ func (a *account) round(parent context.Context, t *Task, after *string, monitor 
 
 	a.resident = t == nil
 	a.progress.Known = false
-	if a.live != nil {
-		// A failed sampling round cannot grant the Builder backlog credit on
-		// an unverified branch. Restore credit after the next prefix check.
+	if a.Indexed {
+		// Discovery can grant credit before a later check loses the branch.
+		// Revoke it together with the reported progress at the end of the round.
 		defer func() {
-			if !a.progress.Known {
+			if errors.Is(result, prepared.ErrChanged) || errors.Is(result, prepared.ErrNotAvailable) || errors.Is(result, errViewChanged) ||
+				a.live != nil && a.live.Health().State != "Ready" {
+				a.progress.Known = false
+			}
+			if a.live != nil && !a.progress.Known {
 				a.live.Progress(prepared.Cursor{})
 			}
 		}()
@@ -621,12 +623,6 @@ func (a *account) preview(ctx context.Context, out io.Writer, op txmanager.Opera
 	}
 	a.task = o
 	a.task.adopt(op.Nonce, r)
-	if a.Indexed {
-		a.previewOnly = true
-		if err = a.recoveryPlan(ctx, o); err != nil {
-			return err
-		}
-	}
 	if err := a.observe(ctx, a.task); err != nil {
 		return err
 	}
@@ -648,8 +644,13 @@ func (a *account) preview(ctx context.Context, out io.Writer, op txmanager.Opera
 		Reservation             *txmanager.Reservation
 		GroupIndex              uint32
 		DuplicateSpend          bool
+		SelectionChecked        bool
 		SignatureOnly           bool `json:",omitempty"`
-	}{r.Public(), tx.GasFeeCap().String(), tx.GasTipCap().String(), tx.BlobGasFeeCap().String(), risk, a.task.GroupIndex, a.duplicate, a.signatureOnly})
+	}{
+		Record: r.Public(), GroupIndex: a.task.GroupIndex, Reservation: risk,
+		FeeWei: tx.GasFeeCap().String(), TipWei: tx.GasTipCap().String(), BlobWei: tx.BlobGasFeeCap().String(),
+		DuplicateSpend: a.duplicate, SelectionChecked: false, SignatureOnly: a.signatureOnly,
+	})
 }
 
 func (a *account) applyTransaction(ctx context.Context, out io.Writer, op txmanager.Operation) error {
@@ -688,11 +689,6 @@ func (a *account) applyTransaction(ctx context.Context, out io.Writer, op txmana
 	o, err := a.fromPublication(p)
 	if err != nil {
 		return err
-	}
-	if a.Indexed {
-		if err = a.recoveryPlan(ctx, o); err != nil {
-			return err
-		}
 	}
 	if err = a.process(ctx, Task{BatchID: p.BatchID, GroupIndex: o.GroupIndex}, n, nil, op); err != nil {
 		return err

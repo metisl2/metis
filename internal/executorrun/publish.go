@@ -20,41 +20,38 @@ import (
 	"github.com/metisl2/metis/executor/publication"
 )
 
-type replicas struct {
-	Region             string
-	Endpoints, Buckets [2]string
+type storeConfig struct {
+	Region, Endpoint, Bucket string
 }
 
-func (r replicas) open(ctx context.Context, db string) ([2]publication.Store, *pebble.DB, error) {
-	var stores [2]publication.Store
-	if r.Buckets[0] == "" || r.Buckets[1] == "" || (r.Endpoints[0] == r.Endpoints[1] && r.Buckets[0] == r.Buckets[1]) {
-		return stores, nil, errors.New("provide distinct origin and mirror buckets or endpoints")
+func (r storeConfig) open(ctx context.Context, db string) (publication.Store, *pebble.DB, error) {
+	var store publication.Store
+	if r.Bucket == "" {
+		return store, nil, errors.New("missing S3 publication bucket")
 	}
 	cfg, err := config.LoadDefaultConfig(ctx, config.WithRegion(r.Region))
 	if err != nil {
-		return stores, nil, err
+		return store, nil, err
 	}
-	for i := range stores {
-		stores[i] = publication.Store{Bucket: r.Buckets[i], Client: s3.NewFromConfig(cfg, func(o *s3.Options) {
-			o.UsePathStyle = true
-			if r.Endpoints[i] != "" {
-				o.BaseEndpoint = aws.String(r.Endpoints[i])
-			}
-		})}
-	}
+	store = publication.Store{Bucket: r.Bucket, Client: s3.NewFromConfig(cfg, func(o *s3.Options) {
+		o.UsePathStyle = true
+		if r.Endpoint != "" {
+			o.BaseEndpoint = aws.String(r.Endpoint)
+		}
+	})}
 	ledger, err := pebble.Open(filepath.Clean(db)+".publication", &pebble.Options{})
 	if err != nil {
-		return stores, nil, err
+		return store, nil, err
 	}
-	targets, _ := json.Marshal([2][2]string{{r.Endpoints[0], r.Buckets[0]}, {r.Endpoints[1], r.Buckets[1]}})
+	target, _ := json.Marshal(r)
 	b, c, err := ledger.Get([]byte("stores"))
 	if errors.Is(err, pebble.ErrNotFound) {
-		err = ledger.Set([]byte("stores"), targets, pebble.Sync)
+		err = ledger.Set([]byte("stores"), target, pebble.Sync)
 	} else if err == nil {
-		match := bytes.Equal(b, targets)
+		match := bytes.Equal(b, target)
 		_ = c.Close()
 		if !match {
-			err = errors.New("publication ledger belongs to different stores")
+			err = errors.New("publication ledger belongs to a different store")
 		}
 	}
 	if err == nil {
@@ -62,13 +59,13 @@ func (r replicas) open(ctx context.Context, db string) ([2]publication.Store, *p
 	}
 	if err != nil {
 		_ = ledger.Close()
-		return stores, nil, err
+		return store, nil, err
 	}
-	return stores, ledger, nil
+	return store, ledger, nil
 }
 
 // Publish publishes an indexed Outbox against the selected frozen route.
-func Publish(ctx context.Context, db, stage, manifest, region, work, network, contracts string, urls, buckets [2]string, height uint64, repair bool) error {
+func Publish(ctx context.Context, db, stage, manifest, region, work, network, contracts string, endpoint, bucket string, height uint64, repair bool) error {
 	m, err := jsonfile.Read[publication.Manifest](manifest)
 	if err != nil {
 		return err
@@ -78,7 +75,7 @@ func Publish(ctx context.Context, db, stage, manifest, region, work, network, co
 		return err
 	}
 	defer func() { _ = idx.Close() }()
-	stores, ledger, err := (replicas{region, urls, buckets}).open(ctx, db)
+	store, ledger, err := (storeConfig{region, endpoint, bucket}).open(ctx, db)
 	if err != nil {
 		return err
 	}
@@ -92,7 +89,7 @@ func Publish(ctx context.Context, db, stage, manifest, region, work, network, co
 	}
 	t := publication.Task{Manifest: m, Stage: stage, Height: height}
 	err = publication.RunTask(ctx, ledger, t, func(ctx context.Context, t publication.Task) error {
-		return publication.Publish(ctx, idx, t.Height, t.Stage, t.Manifest, ledger, stores, repair, frozenRoute(work, image))
+		return publication.Publish(ctx, idx, t.Height, t.Stage, t.Manifest, ledger, store, repair, frozenRoute(work, image))
 	})
 	if errors.Is(err, l1source.ErrFinalityConflict) {
 		return stopPublication(ledger, m.RootRef.Hex(), err)

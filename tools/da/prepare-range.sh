@@ -32,12 +32,12 @@ el=$(jq -er .el0 "$work/sources.json")
 if [[ ${METIS_CHECK_ARCHIVE_GATE:-0} == 1 && $name == fulu ]]; then
   publisher=$(jq -er .Domain.Sender "$work/publisher.account.json")
   nonce=$(cast nonce "$publisher" --block pending --rpc-url "$el")
-  jq '. + [.[0] | .Bucket="missing-da-replica"]' "$METIS_DA_ARCHIVE_CONFIG" > "$work/failed-archive.json"
+  jq '.Bucket="missing-da-archive"' "$METIS_DA_ARCHIVE_CONFIG" > "$work/failed-archive.json"
   if METIS_DA_ARCHIVE_CONFIG="$work/failed-archive.json" publish_group publisher "$id" 0 "$api" "$route" "$el" > "$work/failed-archive.log" 2>&1; then
-    echo "Published with an incomplete required DA replica" >&2
+    echo "Published with an unavailable DA archive" >&2
     exit 1
   fi
-  rg -Fq 'archive missing-da-replica' "$work/failed-archive.log"
+  rg -Fq 'archive missing-da-archive' "$work/failed-archive.log"
   rg -Fq 'Blob 0' "$work/failed-archive.log"
   test "$(cast nonce "$publisher" --block pending --rpc-url "$el")" == "$nonce"
 fi
