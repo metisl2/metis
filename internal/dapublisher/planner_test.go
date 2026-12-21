@@ -66,13 +66,24 @@ func TestBranchPublicationLimit(t *testing.T) {
 }
 
 type rangeRPC struct {
-	peerReads atomic.Int32
+	peerReads  atomic.Int32
+	finalReads atomic.Int32
 	*versionReceiptRPC
 	missing     map[common.Hash]bool
 	mask        big.Int
 	unfinalized bool
-	slowFinal   bool
+	stallFinal  <-chan struct{}
 	peers       map[common.Hash]*types.Transaction
+}
+
+func (r *rangeRPC) advance() {
+	prev := r.GetBlockByNumber("latest", false)
+	r.priorHead = prev
+	r.head = types.CopyHeader(prev)
+	r.head.ParentHash = prev.Hash()
+	r.head.Number = new(big.Int).Add(prev.Number, big.NewInt(1))
+	r.head.Time += 3
+	r.head.BaseFee = big.NewInt(2)
 }
 
 func (r *rangeRPC) GetBlockByNumber(ref string, full bool) *types.Header {
@@ -91,8 +102,9 @@ func (r *rangeRPC) Call(call struct{ Input hexutil.Bytes }, v json.RawMessage) h
 		if r.unfinalized {
 			var ref rpc.BlockNumberOrHash
 			if json.Unmarshal(v, &ref) == nil && ref.BlockHash != nil && *ref.BlockHash == r.GetBlockByNumber("finalized", false).Hash() {
-				if r.slowFinal {
-					time.Sleep(time.Second)
+				if r.stallFinal != nil {
+					r.finalReads.Add(1)
+					<-r.stallFinal
 				}
 				return common.Hash{}.Bytes()
 			}
@@ -495,8 +507,17 @@ func TestPublisherRanges(t *testing.T) {
 	})
 	t.Run("finalized bitmap timeout", func(t *testing.T) {
 		f := setup(t)
-		f.backend.mask.SetInt64(63)
-		f.backend.unfinalized, f.backend.slowFinal = true, true
+		b := f.backend
+		b.mask.SetInt64(63)
+		b.unfinalized, b.stallFinal = true, t.Context().Done()
+		f.a.readView = func(context.Context) (settlementView, error) {
+			if b.finalReads.Load() > 0 && b.head == nil {
+				b.advance()
+			}
+			next := f.a.view
+			next.Head = b.GetBlockByNumber("latest", false)
+			return next, nil
+		}
 		f.a.manager.Policy.RPCTimeout = 500 * time.Millisecond
 		f.write(f.a.permit, f.permit)
 		var after string
@@ -508,8 +529,8 @@ func TestPublisherRanges(t *testing.T) {
 		check(e)
 		tx, e := r.Versions[0].Request()
 		check(e)
-		if isCompact(tx) || len(r.Versions[0].Raw) == 0 {
-			t.Fatal("expected full signature")
+		if b.head == nil || isCompact(tx) || len(r.Versions[0].Raw) == 0 || tx.GasFeeCap().Uint64() != 5 {
+			t.Fatal("expected full signature priced at the new head")
 		}
 	})
 	t.Run("unfinalized peer", func(t *testing.T) {
@@ -593,6 +614,60 @@ func TestPublisherRanges(t *testing.T) {
 			backend.mask.SetBit(&backend.mask, int(i), 1)
 		}
 	}
+	t.Run("Indexed-tail-reorg", func(t *testing.T) {
+		f := setup(t)
+		a, b := f.a, f.backend
+		a.Indexed, f.permit.Indexed, b.unfinalized = true, true, true
+		f.check(a.manager.ConfigurePublication(true))
+		*f.permit.FirstGroup = 1
+		f.write(a.permit, f.permit)
+		live := preparedapi.NewLive(&batchStore{p: prepared, blobs: blobs[:]})
+		start := preparedapi.Start(a.view.Network, a.view.SettlementTarget, a.view.Anchor)
+		f.check(live.Extend(start, []preparedapi.Ref{preparedapi.Reference(prepared)}, time.Now().Add(time.Minute)))
+		a.source = live
+		peerCoverage(b, a.view, 0, 6)
+		monitor := newMonitor(t, f.root)
+		var after string
+		round := func() error { return a.round(t.Context(), nil, &after, monitor) }
+		if err := round(); !errors.Is(err, txmanager.ErrArchive) {
+			t.Fatal("expected a signed tail awaiting archival", err)
+		}
+		original, err := a.manager.Record(0)
+		f.check(err)
+		tx, err := original.Versions[0].Request()
+		f.check(err)
+		if original.Intent.Publication.Offset != 6 || isCompact(tx) || b.broadcasts != 0 {
+			t.Fatal("expected a full tail publication")
+		}
+
+		// Only the peer's carrier disappeared. Recovery still needs authority
+		// for the frozen tail, even though group zero now also needs publishing.
+		b.head = types.CopyHeader(a.view.Head)
+		b.head.Extra = []byte("peer removed")
+		b.mask.SetInt64(0)
+		b.logs = nil
+		clear(b.receipts)
+		a.manager.BeforeBroadcast = func(context.Context, *types.Transaction) (txmanager.View, error) {
+			return txmanager.View{Block: b.head}, nil
+		}
+		*f.permit.FirstGroup, *f.permit.LastGroup = 0, 0
+		f.write(a.permit, f.permit)
+		if e := round(); !errors.Is(e, errPermission) || b.broadcasts != 0 {
+			t.Fatal("recovered without tail permission", e)
+		}
+		*f.permit.FirstGroup, *f.permit.LastGroup = 1, 1
+		f.write(a.permit, f.permit)
+		f.check(round())
+		recovered, err := a.manager.Record(0)
+		f.check(err)
+		if b.broadcasts != 1 || !bytes.Equal(b.raw, original.Versions[0].Raw) ||
+			len(recovered.Versions) != 1 || recovered.Versions[0].SigningAttempts != 1 {
+			t.Fatal("did not replay the original signed tail")
+		}
+		if _, err = a.manager.Record(1); !errors.Is(err, pebble.ErrNotFound) {
+			t.Fatal("allocated another nonce", err)
+		}
+	})
 	t.Run("Indexed-explicit-queue-roundtrip", func(t *testing.T) {
 		f := setup(t)
 		a, b, ctx := f.a, f.backend, t.Context()
@@ -674,7 +749,7 @@ func TestPublisherRanges(t *testing.T) {
 		a.source = a.live
 		start := preparedapi.Start(a.view.Network, a.view.SettlementTarget, a.view.Anchor)
 		f.check(a.live.Extend(start, []preparedapi.Ref{preparedapi.Reference(prepared)}, time.Now().Add(time.Minute)))
-		_, e := a.discover(t.Context())
+		_, e := a.discover(t.Context(), false)
 		f.check(e)
 		peerCoverage(b, a.view, 0, 6)
 		f.permit.Expires = time.Now().Add(-time.Minute)
@@ -695,12 +770,12 @@ func TestPublisherRanges(t *testing.T) {
 			t.Fatal("expected only the missing group to remain active", active, tail, b.broadcasts)
 		}
 	})
-	t.Run("Indexed-max-batch-head-advance", func(t *testing.T) {
+	maxBatchHeadAdvance := func(t *testing.T, indexed bool) {
 		f := setup(t)
 		a, b := f.a, f.backend
-		a.Indexed = true
-		f.check(a.manager.ConfigurePublication(true))
-		f.permit.Indexed = true
+		a.Indexed = indexed
+		f.check(a.manager.ConfigurePublication(indexed))
+		f.permit.Indexed = indexed
 		*f.permit.LastGroup = 42
 		f.write(a.permit, f.permit)
 		data := make([]kzg4844.Blob, 256)
@@ -736,12 +811,7 @@ func TestPublisherRanges(t *testing.T) {
 		a.readView = func(context.Context) (settlementView, error) {
 			if b.peerReads.Load() >= 42 {
 				b.peerReads.Store(0)
-				prev := b.GetBlockByNumber("latest", false)
-				b.priorHead = prev
-				b.head = types.CopyHeader(prev)
-				b.head.ParentHash = prev.Hash()
-				b.head.Number = new(big.Int).Add(prev.Number, big.NewInt(1))
-				b.head.Time += 3
+				b.advance()
 			}
 			next := a.view
 			next.Head = b.GetBlockByNumber("latest", false)
@@ -749,17 +819,62 @@ func TestPublisherRanges(t *testing.T) {
 		}
 		var after string
 		monitor := newMonitor(t, f.root)
-		e = a.round(t.Context(), nil, &after, monitor)
+		var request *Task
+		if !indexed {
+			request = &Task{BatchID: batch, All: true}
+		}
+		e = a.round(t.Context(), request, &after, monitor)
 		if !errors.Is(e, txmanager.ErrArchive) || b.head == nil {
 			t.Fatal("tail stalled on a canonical extension", e)
 		}
 		winner, e := a.manager.Record(0)
 		f.check(e)
+		tx, e := winner.Versions[0].Request()
+		f.check(e)
 		if winner.Intent.Publication.Offset != 252 || !slices.Equal(winner.Intent.Publication.VersionedHashes, list[252:]) ||
-			winner.Versions[0].SigningAttempts != 1 || b.broadcasts != 0 {
+			winner.Versions[0].SigningAttempts != 1 || b.broadcasts != 0 || tx.GasFeeCap().Uint64() != 5 {
 			t.Fatal("wrong tail reservation")
 		}
-	})
+	}
+	t.Run("Indexed-max-batch-head-advance", func(t *testing.T) { maxBatchHeadAdvance(t, true) })
+	t.Run("All-max-batch-head-advance", func(t *testing.T) { maxBatchHeadAdvance(t, false) })
+	for _, change := range []string{"reorg", "coverage", "nonce"} {
+		t.Run("All-refresh-"+change, func(t *testing.T) {
+			f := setup(t)
+			a, b := f.a, f.backend
+			b.unfinalized = true
+			f.write(a.permit, f.permit)
+			peerCoverage(b, a.view, 0, 6)
+			want := errViewChanged
+			a.readView = func(context.Context) (settlementView, error) {
+				if b.peerReads.Load() != 0 && b.head == nil {
+					b.advance()
+					switch change {
+					case "reorg":
+						b.priorHead = types.CopyHeader(b.priorHead)
+						b.priorHead.Extra = []byte("replaced carrier")
+						b.head.ParentHash = b.priorHead.Hash()
+					case "coverage":
+						b.mask.SetInt64(511)
+					case "nonce":
+						b.nonce = 1
+						want = txmanager.ErrUnknownNonce
+					}
+				}
+				next := a.view
+				next.Head = b.GetBlockByNumber("latest", false)
+				return next, nil
+			}
+			var after string
+			err := a.round(t.Context(), &Task{BatchID: id, All: true}, &after, newMonitor(t, f.root))
+			if b.head == nil || !errors.Is(err, want) {
+				t.Fatalf("expected %v after %s, got %v", want, change, err)
+			}
+			if _, e := a.manager.Record(0); !errors.Is(e, pebble.ErrNotFound) || b.broadcasts != 0 {
+				t.Fatal("spent against stale coverage or nonce", e)
+			}
+		})
+	}
 	t.Run("legacy signed publication", func(t *testing.T) {
 		f := setup(t)
 		a := f.a
@@ -908,7 +1023,7 @@ func TestPublisherRanges(t *testing.T) {
 				<-live.Wake()
 				// Stop after Watch creation, then after the provisional nonce is persisted.
 				a.permit = filepath.Join(f.root, "permit")
-				planned, e := a.discover(t.Context())
+				planned, e := a.discover(t.Context(), false)
 				f.check(e)
 				if planned == nil || planned.GroupIndex != 0 {
 					t.Fatal("no first watch")
@@ -1384,13 +1499,13 @@ func TestPublisherRanges(t *testing.T) {
 			receipt.Logs = append(receipt.Logs, &b.logs[i])
 		}
 		f.check(live.Extend(c, refs[:66], time.Now().Add(time.Minute)))
-		_, e := a.discover(t.Context())
+		_, e := a.discover(t.Context(), false)
 		if !errors.Is(e, context.DeadlineExceeded) || a.progress.Published.H != 64 {
 			t.Fatal(e, a.progress.Published)
 		}
-		_, e = a.discover(t.Context())
+		_, e = a.discover(t.Context(), false)
 		f.check(e)
-		_, e = a.discover(t.Context())
+		_, e = a.discover(t.Context(), false)
 		f.check(e)
 		if a.progress.Published.H != 66 || chain.reads[1] != 1 || chain.reads[65] != 2 || b.broadcasts != 0 {
 			t.Fatal(a.progress.Published, chain.reads)
@@ -1648,7 +1763,7 @@ func TestPublisherRanges(t *testing.T) {
 				backend.mask.SetInt64(63)
 				if scenario == "reorg" {
 					// A slow historical lookup must not hide the local full receipt.
-					backend.slowFinal = true
+					backend.stallFinal = t.Context().Done()
 					a.manager.Policy.RPCTimeout = 500 * time.Millisecond
 
 				}

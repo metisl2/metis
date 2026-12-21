@@ -43,7 +43,14 @@ func (r storeConfig) open(ctx context.Context, db string) (publication.Store, *p
 	if err != nil {
 		return store, nil, err
 	}
-	target, _ := json.Marshal(r)
+	// Bind cursors after the SDK resolves environment and profile overrides.
+	// Keep nil (regional S3) distinct from an unresolved empty endpoint.
+	opts := store.Client.Options()
+	target, _ := json.Marshal(struct {
+		Region   string
+		Endpoint *string
+		Bucket   string
+	}{opts.Region, opts.BaseEndpoint, store.Bucket})
 	b, c, err := ledger.Get([]byte("stores"))
 	if errors.Is(err, pebble.ErrNotFound) {
 		err = ledger.Set([]byte("stores"), target, pebble.Sync)

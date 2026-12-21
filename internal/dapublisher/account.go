@@ -185,6 +185,42 @@ func (a *account) publicationView(ctx context.Context) (txmanager.View, error) {
 	return txmanager.View{Block: latest.view.Head}, nil
 }
 
+// Carrier verification and optional registration reads can span several
+// blocks. Reuse their result only on a canonical extension with unchanged
+// coverage and nonce. The signer and broadcaster still recheck authorization.
+func (a *account) refreshForSpend(ctx context.Context, nonce uint64, mask *big.Int) error {
+	current, err := a.publicationView(ctx)
+	if err != nil {
+		return err
+	}
+	previous := a.view.Head
+	if current.Block.Hash() == previous.Hash() {
+		return nil
+	}
+	if current.Block.Number.Cmp(previous.Number) <= 0 {
+		return errViewChanged
+	}
+	if err := a.checkCanonical(ctx, previous.Number.Uint64(), previous.Hash()); err != nil {
+		return err
+	}
+	next, err := a.manager.Reconcile(ctx, current)
+	if err != nil {
+		return err
+	}
+	if next != nonce {
+		return errViewChanged
+	}
+	coverage, err := a.bitmap(ctx, a.task, current.Block)
+	if err != nil {
+		return err
+	}
+	if coverage.Cmp(mask) != 0 {
+		return errViewChanged
+	}
+	a.view.Head = current.Block
+	return a.checkCapacity()
+}
+
 func (a *account) close() {
 	if a.manager != nil {
 		_ = a.manager.Close()
@@ -482,6 +518,19 @@ func (a *account) prepare(ctx context.Context, n uint64, p Permission, r txmanag
 			return old, nil
 		}
 	}
+	var compact bool
+	if !a.manual {
+		mask, err := a.bitmap(ctx, o, a.view.Head)
+		if err != nil {
+			return nil, err
+		}
+		compact = old == nil && mask.Sign() != 0 && a.compactEvidence(ctx, n, a.view.Head, mask)
+		if a.Indexed || mask.Sign() != 0 {
+			if err := a.refreshForSpend(ctx, n, mask); err != nil {
+				return nil, err
+			}
+		}
+	}
 	blob, err := a.client.BlobBaseFee(ctx)
 	if err != nil {
 		return nil, err
@@ -512,7 +561,7 @@ func (a *account) prepare(ctx context.Context, n uint64, p Permission, r txmanag
 		tx.Sidecar = old.BlobTxSidecar()
 		tx.Data = old.Data()
 		tx.Gas = old.Gas()
-	} else if err := a.fillPublication(ctx, tx); err != nil {
+	} else if err := a.fillPublication(ctx, tx, compact); err != nil {
 		return nil, err
 	}
 	return types.NewTx(tx), nil
@@ -876,16 +925,11 @@ func (a *account) authorizeSource(ctx context.Context, head *types.Header, p Per
 	return nil
 }
 
-func (a *account) fillPublication(ctx context.Context, tx *types.BlobTx) error {
+func (a *account) fillPublication(ctx context.Context, tx *types.BlobTx, compact bool) error {
 	o := a.task
 	if a.source == nil && a.Prepared == "" {
 		return errors.New("new publication requires a Prepared URL")
 	}
-	mask, err := a.bitmap(ctx, o, a.view.Head)
-	if err != nil {
-		return err
-	}
-	compact := mask.Sign() != 0 && a.compactEvidence(ctx, tx.Nonce, a.view.Head, mask)
 	// Optional historical reads must not consume the Prepared timeout.
 	ctx, cancel := context.WithTimeout(ctx, a.manager.Policy.RPCTimeout)
 	defer cancel()

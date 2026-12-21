@@ -132,7 +132,7 @@ func (a *account) confirmBatch(ctx context.Context, o *publicationObservation, m
 	return nil
 }
 
-func (a *account) discover(ctx context.Context) (task *Task, err error) {
+func (a *account) discover(ctx context.Context, occupied bool) (task *Task, err error) {
 	start := prepared.Start(a.view.Network, a.view.SettlementTarget, a.view.Anchor)
 	p := &a.progress
 	defer func() {
@@ -172,7 +172,7 @@ func (a *account) discover(ctx context.Context) (task *Task, err error) {
 			}
 			p.Missing = a.result.MissingGroups
 			if len(p.Missing) > 0 {
-				return a.planMissing(ref, mask)
+				return a.planMissing(ref, mask, occupied)
 			}
 			p.Batch = common.Hash{}
 			p.Published = ref.End
@@ -188,8 +188,14 @@ func (a *account) discover(ctx context.Context) (task *Task, err error) {
 	}
 }
 
-func (a *account) planMissing(ref prepared.Ref, mask *big.Int) (*Task, error) {
+func (a *account) planMissing(ref prepared.Ref, mask *big.Int, occupied bool) (*Task, error) {
 	p := &a.progress
+	a.plan = &selectionPlan{p.cursor, ref, mask, a.view.Head}
+	// Keep the selection and coverage evidence for recovery. Only a free
+	// account needs permission to admit watches for new work.
+	if occupied {
+		return nil, nil
+	}
 	if a.permit == "" {
 		return nil, errPermission
 	}
@@ -208,7 +214,6 @@ func (a *account) planMissing(ref prepared.Ref, mask *big.Int) (*Task, error) {
 	if e = savePositions(a.manager, missing, true); e != nil {
 		return nil, e
 	}
-	a.plan = &selectionPlan{p.cursor, ref, mask, a.view.Head}
 	return &Task{BatchID: ref.ID, GroupIndex: p.Missing[0]}, nil
 }
 
@@ -242,6 +247,11 @@ func (a *account) revalidate(ctx context.Context, h *types.Header, permit Permis
 		if e := a.checkCanonical(ctx, plan.head.Number.Uint64(), plan.head.Hash()); e != nil {
 			return e
 		}
+	}
+	// The current group and original authorization have already been checked.
+	// Losing another group's carrier cannot expand a frozen request's scope.
+	if frozen {
+		return nil
 	}
 	for g := range da.GroupCount(len(o.BatchHashes)) {
 		if mask.Bit(g*da.BlobsPerGroup) == 0 && !permit.covers(uint32(g)) {
@@ -312,7 +322,7 @@ func (a *account) runIndexed(parent, ctx context.Context, n uint64, reconcileErr
 	// Discovery checks inclusion, not finality. Only a task processed by
 	// the worker can be skipped during the independent watch rotation.
 	blocking := a.task
-	task, discoveryErr := a.discover(scan)
+	task, discoveryErr := a.discover(scan, occupied)
 	cancel()
 	a.task = blocking
 	if occupied {
@@ -327,23 +337,6 @@ func (a *account) runIndexed(parent, ctx context.Context, n uint64, reconcileErr
 		task = &Task{BatchID: pending.BatchID, GroupIndex: pending.GroupIndex}
 	} else if discoveryErr != nil || task == nil {
 		return discoveryErr
-	}
-	// Confirming a large prefix may span multiple canonical blocks. Start
-	// spending from a fresh reconciliation, keeping the original evidence
-	// head for the branch and bitmap checks at each authorization boundary.
-	current, err := a.publicationView(ctx)
-	if err != nil {
-		return err
-	}
-	if current.Block.Hash() != a.view.Head.Hash() {
-		next, err := a.manager.Reconcile(ctx, current)
-		if err != nil {
-			return err
-		}
-		if next != n {
-			return errViewChanged
-		}
-		a.view.Head = current.Block
 	}
 	return errors.Join(process(ctx, *task, false), discoveryErr)
 }

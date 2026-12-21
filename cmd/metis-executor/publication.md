@@ -1,6 +1,6 @@
 # Executor Operations and Recovery
 
-`metis-executor run --config service.json --permission run/permission.json` starts proof publication, transaction execution through E→M worker accounts, or both, depending on the configuration. A Proof-only setup requires no on-chain account. The paths below are relative to the repository root. Replace the RPC endpoints, S3 endpoint and bucket name with approved services. S3 uses the standard AWS SDK credential chain. The bucket must support conditional creation and ETag CAS. Omit `Endpoint` for the AWS regional endpoint.
+`metis-executor run --config service.json --permission run/permission.json` starts proof publication, transaction execution through E→M worker accounts, or both, depending on the configuration. A Proof-only setup requires no on-chain account. The paths below are relative to the repository root. Replace the RPC endpoints, S3 endpoint and bucket name with approved services. S3 uses the standard AWS SDK credential chain. The bucket must support conditional creation and ETag CAS. If you omit `Endpoint`, the SDK uses the AWS regional endpoint unless the environment or shared profile overrides it.
 
 ```json
 {
@@ -26,7 +26,11 @@
 }
 ```
 
-Proof and Execution can run in separate deployments with their own index directories, account configurations, and resource budgets. In a combined deployment, one process schedules and retries the two paths independently. An unknown nonce stops new signing in that execution domain while the other enabled paths continue. Check Genesis and deployed contract artifacts before the first startup. For recovery, reopen the same Pebble database and its adjacent `.publication` ledger. The ledger binds progress to the configured region, endpoint and bucket. If the binding differs, stop the service, retain the index, ledger and evidence, and use a fresh database to index and publish from verified history. [Worker Account Configuration and Reconciliation](transactions.md)
+Proof and Execution can run in separate deployments with their own index directories, account configurations, and resource budgets. In a combined deployment, one process schedules and retries the two paths independently. An unknown nonce stops new signing in that execution domain while the other enabled paths continue. Check Genesis and deployed contract artifacts before the first startup. [Worker Account Configuration and Reconciliation](transactions.md)
+
+For recovery, reopen the same Pebble database and its adjacent `.publication` ledger. The ledger records the bucket, effective region and S3 endpoint. A change to `AWS_REGION` or `AWS_ENDPOINT_URL_S3` can change this binding even when the service file is unchanged. If startup reports `publication ledger belongs to a different store`, restore the original settings to resume.
+
+Older development ledgers that recorded an empty endpoint cannot establish which store received the objects. For these ledgers or an intentional change of store, retain the old index, ledger and evidence and use a fresh database to index and publish from verified history.
 
 With `EvidenceWork` configured, point `route.json` at the independent Ethereum CL/EL pair. The proof service reads the canonical Settlement record and installed Metis history each cycle. It publishes live coverage immediately to the configured bucket. A reorg may lower or clear `live.json`. Retain the staging directories, database and all immutable objects.
 
