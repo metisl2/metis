@@ -30,3 +30,11 @@ ssz_types = "0.14.1"
 tar = { version = "0.4", default-features = false }
 tree_hash = "0.12.1"
 tree_hash_derive = "0.12.1"
+
+# History replay hashes every level of the sparse state tree. Optimize the
+# Keccak backend and its generic code instantiated in alloy-primitives.
+[profile.test.package.keccak]
+opt-level = 3
+
+[profile.test.package.alloy-primitives]
+opt-level = 3
