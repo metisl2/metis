@@ -24,26 +24,23 @@ import (
 )
 
 func TestPublicationEvidenceUsesPositionsBeforeAcceptance(t *testing.T) {
-	hashes := []common.Hash{{1, 4}, {1, 4}, {1, 5}}
-	b := batch{id: common.Hash{1}, manifest: da.BatchManifest{EncodedLength: 2*da.BlobCapacity + 1, BlobHashesRoot: da.BlobHashRoot(hashes)}}
+	hashes := []common.Hash{{1, 4}, {1, 4}, {1, 5}, {1, 6}, {1, 7}, {1, 8}, {1, 9}, {1, 10}, {1, 11}}
+	b := batch{id: common.Hash{1}, manifest: da.BatchManifest{EncodedLength: 8*da.BlobCapacity + 1, BlobHashesRoot: da.BlobHashRoot(hashes)}}
 	entry := publicationMember{Register: types.Log{BlockNumber: 2, TxIndex: 1, Index: 3}}
-	accept := types.Log{BlockNumber: 2, TxIndex: 2, Index: 6}
+	accept := types.Log{BlockNumber: 2, TxIndex: 4, Index: 7}
 	carriers := make(map[l1Event]publicationCarrier)
-	build := func(offset uint32, index, tx uint, part []common.Hash) types.Log {
+	build := func(group uint32, index, tx uint, part []common.Hash) types.Log {
 		t.Helper()
-		data, err := publicationLogArgs.Pack(offset, uint32(len(part)))
-		if err != nil {
-			t.Fatal(err)
-		}
+		data := word(uint64(group)).Bytes()
 		log := types.Log{BlockNumber: 2, TxIndex: tx, Index: index, TxHash: common.Hash{byte(tx)}, Data: data, Topics: []common.Hash{daPublished, b.id}}
 		carriers[eventPoint(log)] = publicationCarrier{part, BeaconBlobLocation{8, int(index)}}
 		return log
 	}
-	first := build(1, 4, 1, hashes[1:])
-	second := build(0, 5, 2, hashes[:2])
-	duplicate := build(0, 4, 2, hashes[:2])
+	first := build(1, 4, 1, hashes[6:])
+	second := build(0, 5, 2, hashes[:6])
+	duplicate := build(0, 6, 3, hashes[:6])
 	tooEarly := build(0, 2, 1, hashes)
-	tooLate := build(0, 7, 2, hashes)
+	tooLate := build(0, 8, 4, hashes)
 	var err error
 	entry.Blobs, err = b.selectPublications(entry.Register, accept, []types.Log{tooEarly, second, first, duplicate, tooLate})
 	if err != nil {
@@ -53,17 +50,120 @@ func TestPublicationEvidenceUsesPositionsBeforeAcceptance(t *testing.T) {
 	if err != nil || !slices.Equal(got, hashes) {
 		t.Fatalf("overlapping publication coverage: %v, %v", got, err)
 	}
-	if len(locations[0]) != 2 || len(locations[1]) != 3 || len(locations[2]) != 1 {
-		t.Fatalf("recovery lost repeated carriers: %v", locations)
+	for i, refs := range locations {
+		want := 2
+		if i >= 6 {
+			want = 1
+		}
+		if len(refs) != want {
+			t.Fatalf("position %d sources: %v", i, refs)
+		}
 	}
 	if _, err := b.selectPublications(entry.Register, accept, []types.Log{first, tooLate}); err == nil {
 		t.Fatal("post-acceptance coverage was accepted")
 	}
-	for _, part := range [][]common.Hash{nil, {{1, 9}, hashes[2]}, {hashes[1], {1, 9}}} {
+	for _, part := range [][]common.Hash{nil, {hashes[7], hashes[6], hashes[8]}, {hashes[6], hashes[7], {1, 9}}} {
 		carriers[eventPoint(first)] = publicationCarrier{Hashes: part}
 		if _, _, err := b.verifyPublicationCoverage(entry, accept, carriers); err == nil {
 			t.Fatalf("substituted carrier was accepted: %v", part)
 		}
+	}
+}
+
+func TestPublicationGroupLogs(t *testing.T) {
+	if daPublished != common.HexToHash("0x44c207bde63c45d62caa42243d893ad84f973408cf3ebad54bca32556f184cda") ||
+		batchRegistered != common.HexToHash("0x38730cf6c4e8602cd3f6b76b5f4264af8471233dc5fe864821bc615b962d72d8") {
+		t.Fatal("unexpected publication topics")
+	}
+	type vector struct {
+		Name, ABI string
+		BatchID   common.Hash
+	}
+	v, err := jsonfile.Read[struct{ Cases []vector }]("../../spec/testvectors/da/manifest-abi.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	i := slices.IndexFunc(v.Cases, func(c vector) bool { return c.Name == "minimum" })
+	if i < 0 {
+		t.Fatal("missing minimum Manifest")
+	}
+	raw, id := common.FromHex(v.Cases[i].ABI), v.Cases[i].BatchID
+	var r route
+	r.Network = common.BytesToHash(raw[:32])
+	reg := types.Log{Data: raw, Topics: []common.Hash{batchRegistered, id}}
+	if b, err := parseRegistered(reg, r); err != nil || b.id != id {
+		t.Fatal("registration", err)
+	}
+	padded := bytes.Clone(raw)
+	padded[32] = 1
+	wrapped := bytes.Join([][]byte{word(32).Bytes(), word(256).Bytes(), raw}, nil)
+	for _, data := range [][]byte{raw[:255], append(bytes.Clone(raw), 0), wrapped, padded} {
+		if _, err := parseRegistered(types.Log{Data: data, Topics: reg.Topics}, r); err == nil {
+			t.Fatal("accepted malformed registration", len(data))
+		}
+	}
+	for _, topics := range [][]common.Hash{{batchRegistered}, {batchRegistered, id, id}, {batchRegistered, word(1)}, {crypto.Keccak256Hash([]byte("BatchRegistered(bytes32,bytes)")), id}} {
+		if _, err := parseRegistered(types.Log{Data: raw, Topics: topics}, r); err == nil {
+			t.Fatal("accepted registration topics", topics)
+		}
+	}
+	l := types.Log{Topics: []common.Hash{daPublished, id}, Data: word(1).Bytes()}
+	for _, tc := range []struct{ n, start, count int }{{0, 0, 0}, {6, -1, 0}, {9, 6, 3}, {12, 6, 6}} {
+		start, count, e := publicationExtent(l, id, tc.n)
+		if (e != nil) != (tc.start < 0) || (e == nil && (start != tc.start || count != tc.count)) {
+			t.Fatal(tc, start, count, e)
+		}
+	}
+	high := word(1)
+	high[27] = 1
+	for _, data := range [][]byte{nil, make([]byte, 4), make([]byte, 31), make([]byte, 33), make([]byte, 64), high.Bytes(), word(43).Bytes(), word(0xffffffff).Bytes()} {
+		if _, _, e := publicationExtent(types.Log{Data: data, Topics: l.Topics}, id, 256); e == nil {
+			t.Fatal("accepted malformed group", data)
+		}
+	}
+	for _, topics := range [][]common.Hash{{daPublished}, {daPublished, id, id}, {daPublished, word(1)}, {crypto.Keccak256Hash([]byte("DAPublished(bytes32,uint32,uint32)")), id}} {
+		if _, _, e := publicationExtent(types.Log{Data: l.Data, Topics: topics}, id, 9); e == nil {
+			t.Fatal("accepted publication topics", topics)
+		}
+	}
+}
+
+func TestWrapperGroupLocations(t *testing.T) {
+	part := []common.Hash{{1, 1}, {1, 2}, {1, 3}, {1, 4}, {1, 5}, {1, 6}}
+	all := slices.Concat(part, part)
+	b := batch{id: word(7), manifest: da.BatchManifest{EncodedLength: 12 * da.BlobCapacity, BlobHashesRoot: da.BlobHashRoot(all)}}
+	member := publicationMember{Register: types.Log{Index: 1, TxIndex: 1}}
+	accept := types.Log{Index: 5, TxIndex: 2}
+	carriers := make(map[l1Event]publicationCarrier)
+	header := &types.Header{Time: 8}
+	prior := types.NewTx(&types.BlobTx{BlobHashes: part[:2]})
+	wrapper := types.NewTx(&types.BlobTx{BlobHashes: part})
+	paid := &types.Receipt{Status: 1, Logs: []*types.Log{&member.Register}}
+	block := executionBlock{
+		block:    types.NewBlockWithHeader(header).WithBody(types.Body{Transactions: types.Transactions{prior, wrapper}}),
+		receipts: []*types.Receipt{{Status: 1, Logs: []*types.Log{{}}}, paid},
+	}
+	for i, g := range []uint64{0, 1, 0} {
+		l := types.Log{TxIndex: 1, TxHash: wrapper.Hash(), BlockHash: header.Hash(), Index: uint(i + 2), Topics: []common.Hash{daPublished, b.id}, Data: word(g).Bytes()}
+		member.Blobs = append(member.Blobs, l)
+		paid.Logs = append(paid.Logs, &l)
+	}
+	slices.Reverse(member.Blobs)
+	if err := verifyPublicationLogs(header, block, member.Blobs, carriers); err != nil {
+		t.Fatal(err)
+	}
+	got, refs, err := b.verifyPublicationCoverage(member, accept, carriers)
+	if err != nil || !slices.Equal(got, all) {
+		t.Fatal(got, err)
+	}
+	for i, loc := range refs {
+		if len(loc) != 1 || loc[0] != (BeaconBlobLocation{8, 2 + i%6}) {
+			t.Fatal(i, loc)
+		}
+	}
+	member.Blobs = slices.Delete(member.Blobs, 1, 2)
+	if _, _, err = b.verifyPublicationCoverage(member, accept, carriers); err == nil {
+		t.Fatal("duplicate g=0 replaced g=1")
 	}
 }
 
@@ -104,14 +204,8 @@ func TestPublicationProofConfigurations(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		reg, err := manifestLogArgs.Pack(manifest)
-		if err != nil {
-			t.Fatal(err)
-		}
-		data, err := publicationLogArgs.Pack(uint32(0), uint32(1))
-		if err != nil {
-			t.Fatal(err)
-		}
+		reg := manifest
+		data := word(0).Bytes()
 		blob := types.Log{BlockNumber: h, Index: 1, Topics: []common.Hash{daPublished, id}, Data: data}
 		carriers[eventPoint(blob)] = publicationCarrier{Hashes: hashes}
 		height, config := word(h), word(70+h)
@@ -248,16 +342,8 @@ func (f *settlementFixture) batch(start, end uint64, variant byte) registeredTes
 	if err != nil {
 		f.t.Fatal(err)
 	}
-	data, err := manifestLogArgs.Pack(encoded)
-	if err != nil {
-		f.t.Fatal(err)
-	}
-	b.register = f.log(data, batchRegistered, b.id)
-	data, err = publicationLogArgs.Pack(uint32(0), uint32(1))
-	if err != nil {
-		f.t.Fatal(err)
-	}
-	b.publish = f.log(data, daPublished, b.id)
+	b.register = f.log(encoded, batchRegistered, b.id)
+	b.publish = f.log(word(0).Bytes(), daPublished, b.id)
 	f.carriers[eventPoint(b.publish)] = publicationCarrier{[]common.Hash{b.hash}, BeaconBlobLocation{Timestamp: b.publish.BlockNumber}}
 	return b
 }

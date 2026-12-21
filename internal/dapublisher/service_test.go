@@ -2,6 +2,7 @@ package dapublisher
 
 import (
 	"encoding/json"
+	"errors"
 	"io"
 	"math/big"
 	"os"
@@ -20,7 +21,7 @@ import (
 func TestQueuedPositionIdentity(t *testing.T) {
 	dir := t.TempDir()
 	c := Configuration{TaskDirectory: filepath.Join(dir, "inbox"), Network: "approved", Route: "settlement", Domain: txmanager.Domain{Genesis: common.Hash{1}, ChainID: big.NewInt(11), Sender: common.Address{1}, AllowReorg: true}}
-	task := Task{BatchID: common.Hash{9}, Index: 2}
+	task := Task{BatchID: common.Hash{9}, GroupIndex: 2}
 	file := filepath.Join(dir, "account.json")
 	for _, tc := range []struct {
 		route string
@@ -38,8 +39,23 @@ func TestQueuedPositionIdentity(t *testing.T) {
 			t.Fatal(tc, err)
 		}
 	}
-	if e := Enqueue(io.Discard, file, Task{BatchID: task.BatchID, Index: da.MaxBatchBlobs}); e == nil {
+	if e := Enqueue(io.Discard, file, Task{BatchID: task.BatchID, GroupIndex: da.MaxGroups}); e == nil {
 		t.Fatal("out of range position accepted")
+	}
+	for _, limit := range []int{0, 6} {
+		raw, err := json.Marshal(struct {
+			Configuration
+			MaxBlobsPerTx int
+		}{c, limit})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = os.WriteFile(file, raw, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err = Enqueue(io.Discard, file, Task{BatchID: task.BatchID}); err == nil {
+			t.Fatal("accepted obsolete size", limit)
+		}
 	}
 	entries, e := os.ReadDir(c.TaskDirectory)
 	if e != nil || len(entries) != 1 {
@@ -47,15 +63,10 @@ func TestQueuedPositionIdentity(t *testing.T) {
 	}
 	b, e := os.ReadFile(filepath.Join(c.TaskDirectory, entries[0].Name()))
 	var got envelope
-	if e != nil || json.Unmarshal(b, &got) != nil || got.Task != task || got.Route != "settlement" {
+	if e != nil || json.Unmarshal(b, &got) != nil || got.BatchID != task.BatchID || got.GroupIndex == nil || *got.GroupIndex != task.GroupIndex || got.Route != "settlement" {
 		t.Fatal("changed queued identity", e)
 	}
 	a := account{Configuration: c}
-	a.Route = got.Route
-	a.permit = filepath.Join(dir, "revoked.json")
-	if e := a.ingest(t.Context()); e == nil || a.intake.State != "waiting" {
-		t.Fatal("consumed task before approval", e)
-	}
 	a.Route = "other"
 	if e := a.ingest(t.Context()); e == nil || a.intake.State != "rejected" {
 		t.Fatal("conflicting target accepted", e)
@@ -100,8 +111,19 @@ func TestQueuedPermissionRange(t *testing.T) {
 	file := filepath.Join(dir, "config")
 	data, err := json.Marshal(cfg)
 	write(file, data, err)
+	hashes := make([]common.Hash, 9)
+	for i := range hashes {
+		hashes[i] = common.Hash{1, byte(i)}
+	}
+	manifest := da.BatchManifest{EncodedLength: 8*da.BlobCapacity + 1, BlobHashesRoot: da.BlobHashRoot(hashes)}
+	id, _ := manifest.ID()
+	o := a.position(id, 0)
+	o.bindIndex(manifest, hashes, time.Now())
+	if err := o.saveIndex(m); err != nil {
+		t.Fatal(err)
+	}
 	for i := range uint32(2) {
-		if err = Enqueue(io.Discard, file, Task{BatchID: common.Hash{1}, Index: i}); err != nil {
+		if err = Enqueue(io.Discard, file, Task{BatchID: id, GroupIndex: i}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -119,13 +141,58 @@ func TestQueuedPermissionRange(t *testing.T) {
 	if err != nil || json.Unmarshal(raw, &second) != nil {
 		t.Fatal(err)
 	}
-	p := Permission{FirstIndex: &second.Index, LastIndex: &second.Index, Expires: time.Now().Add(time.Hour), Authorization: common.Hash{1}, GasLimit: 1, FeeCapWei: zero, TipCapWei: zero, BlobFeeCapWei: zero, MaxNetworkFeeWei: zero, CumulativeBudgetWei: zero}
+	p := Permission{FirstGroup: second.GroupIndex, LastGroup: second.GroupIndex, Expires: time.Now().Add(time.Hour), Authorization: common.Hash{1}, GasLimit: 1, FeeCapWei: zero, TipCapWei: zero, BlobFeeCapWei: zero, MaxNetworkFeeWei: zero, CumulativeBudgetWei: zero}
 	data, err = json.Marshal(p)
 	write(a.permit, data, err)
-	if err = a.ingest(t.Context()); err != nil || a.intake.State != "accepted" || a.intake.Task != second.Task {
+	// Removing a bound must never silently grant group zero. Legacy index
+	// fields must be rejected even alongside a valid group permit.
+	for old, bound := range map[string]string{"FirstIndex": "FirstGroup", "LastIndex": "LastGroup"} {
+		var permit map[string]json.RawMessage
+		if err = json.Unmarshal(data, &permit); err != nil {
+			t.Fatal(err)
+		}
+		permit[old] = json.RawMessage("0")
+		legacy, e := json.Marshal(permit)
+		write(a.permit, legacy, e)
+		if _, e = a.permissionFor(nil); e == nil {
+			t.Fatal("accepted legacy field", old)
+		}
+		delete(permit, old)
+		delete(permit, bound)
+		missing, e := json.Marshal(permit)
+		write(a.permit, missing, e)
+		if _, e = a.permissionFor(nil); e == nil {
+			t.Fatal("accepted missing group bound", old)
+		}
+	}
+	if err = os.Remove(a.permit); err != nil {
+		t.Fatal(err)
+	}
+	if err = a.ingest(t.Context()); !errors.Is(err, os.ErrNotExist) || a.intake.State != "waiting" || publicationReason(err) != "permission" {
+		t.Fatal("consumed task before approval", err)
+	}
+	write(a.permit, data, nil)
+	if err = a.ingest(t.Context()); err != nil || a.intake.State != "accepted" || a.intake.BatchID != second.BatchID || a.intake.GroupIndex != *second.GroupIndex {
 		t.Fatal("blocked authorized work", err)
 	}
-	if err = a.ingest(t.Context()); err == nil || a.intake.State != "waiting" || a.intake.Index == second.Index {
+	if err = a.ingest(t.Context()); err == nil || a.intake.State != "waiting" || a.intake.GroupIndex == *second.GroupIndex {
 		t.Fatal("lost outstanding task", err)
+	}
+	// A crash after tracking but before unlink leaves the same request
+	// available for import. Reopen it without access to Prepared.
+	write(filepath.Join(cfg.TaskDirectory, names[1]), raw, nil)
+	a.Prepared = ""
+	if err = a.ingest(t.Context()); err != nil || a.intake.State != "accepted" || a.intake.GroupIndex != *second.GroupIndex {
+		t.Fatal("lost idempotent intake", err)
+	}
+	invalid := Task{BatchID: id, GroupIndex: 2}
+	if err = Enqueue(io.Discard, file, invalid); err != nil {
+		t.Fatal(err)
+	}
+	if err = a.ingest(t.Context()); !errors.Is(err, errInvalidRange) || a.intake.State != "rejected" {
+		t.Fatal("out of range task waiting for permit", err)
+	}
+	if _, err = os.Stat(filepath.Join(cfg.TaskDirectory, invalid.filename()+".rejected")); err != nil {
+		t.Fatal(err)
 	}
 }

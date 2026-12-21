@@ -71,26 +71,26 @@ stop_reader(){
 start_reader
 node tools/da/check-finalized.mjs "$work" 1
 first=$(jq -er .ID "$work/first.json")
-first_tx=$(publish_position publisher "$first" 0 "$api")
-[[ $(publish_position publisher "$first" 0 "$api") == "$first_tx" ]]
+first_tx=$(publish_group publisher "$first" 0 "$api" | single_carrier)
+[[ $(publish_group publisher "$first" 0 "$api" | single_carrier) == "$first_tx" ]]
 node tools/da/check-finalized.mjs "$work" 2
 "${archive_request[@]}" -X PUT "$archive_endpoint/replay-mirror" >/dev/null
 jq '. + [.[0] | .Bucket="replay-mirror"]' "$METIS_DA_ARCHIVE_CONFIG" > "$work/replicas.json"
 METIS_DA_ARCHIVE_CONFIG="$work/replicas.json" bash tools/da/reorg-check.sh "$work" "$first" "$api"
 middle=$(jq -ers 'select(length==2 and (.[0].BlobVersionedHashes|length)==9) | .[0].ID' "$work/tail.jsonl")
 tail=$(jq -ers '.[1].ID' "$work/tail.jsonl")
-partial=$(publish_position relay "$middle" 1 "$api")
+partial=$(publish_group relay "$middle" 1 "$api" | single_carrier)
 echo "$partial" > "$work/partial.tx"
-publish_position publisher "$middle" 2 "$api" "" "" 7 > "$work/partial.json"
-jq -e '.covered==7' "$work/partial.json" >/dev/null
+publish_group publisher "$middle" 1 "$api" > "$work/partial.json"
+jq -e '.groupIndex==1 and .offset==6 and .count==3 and .covered==3' "$work/partial.json" >/dev/null
 node tools/da/check-finalized.mjs "$work" 3
 tail_count=$(jq -ers '.[1].BlobVersionedHashes | length' "$work/tail.jsonl")
-if (( tail_count > 1 )); then
-  publish_position relay "$tail" 1 "$api" > "$work/tail-relay.tx"
+if (( tail_count > 6 )); then
+  publish_group relay "$tail" 1 "$api" | single_carrier > "$work/tail-relay.tx"
 fi
-publish_position publisher "$tail" all "$api" > "$work/$tail.publication.json"
+publish_group publisher "$tail" all "$api" > "$work/$tail.publication.json"
 node tools/da/check-finalized.mjs "$work" 4
-publish_position publisher "$middle" 0 "$api" > "$work/completion.tx"
+publish_group publisher "$middle" 0 "$api" | single_carrier > "$work/completion.tx"
 el=$(jq -er .el0 "$work/sources.json")
 sender=$(jq -er .Domain.Sender "$work/publisher.account.json")
 nonce=$(cast nonce "$sender" --block pending --rpc-url "$el")
@@ -99,7 +99,7 @@ balance=$(cast balance "$sender" --rpc-url "$el")
 jq '.KeystoreFile += ".unavailable"' "$work/publisher.publish.json" > "$work/observe-only.json"
 "$METIS_DA_BIN" publisher publish "$middle" --all --config "$work/observe-only.json" \
   --permission "$work/publication-permit.json" > "$work/$middle.publication.json"
-jq -e '.covered==9 and (.carriers|map(.count))==[1,1,6,1] and (.carriers[1].local|not)' "$work/$middle.publication.json" >/dev/null
+jq -e '.covered==9 and (.carriers|map(.count))==[6,3] and (.carriers[1].local|not)' "$work/$middle.publication.json" >/dev/null
 test "$(cast nonce "$sender" --block pending --rpc-url "$el")" = "$nonce"
 test "$(cast balance "$sender" --rpc-url "$el")" = "$balance"
 node tools/da/check-finalized.mjs "$work" 5

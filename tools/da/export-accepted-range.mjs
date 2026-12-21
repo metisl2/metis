@@ -9,6 +9,7 @@ import { batchID, encodeManifest, packedManifest } from "./manifest.mjs";
 import { parseProtocolJSON, stringifyProtocolJSON } from "./protocol-json.mjs";
 import { readVerifiedInputs } from "./verified-inputs.mjs";
 
+import { checkedEvent, evidenceTransaction, compareLogs } from "./publication-events.mjs";
 const work = process.argv[2];
 const read = (file) => readFileSync(join(work, file));
 const json = (file) => parseProtocolJSON(read(file));
@@ -25,13 +26,7 @@ assert.equal(Ranges.length, 2);
 
 function transaction(log) {
   const block = json(evidence + BigInt(log.blockNumber) + ".block.json");
-  const index = Number(BigInt(log.transactionIndex));
-  const tx = block.Transactions[index];
-  const receipt = block.Receipts[index];
-  assert.equal(tx.hash, log.transactionHash);
-  assert.equal(receipt.transactionHash, tx.hash);
-  assert.equal(receipt.status, "0x1");
-  return tx;
+  return evidenceTransaction(log, block).tx;
 }
 
 function verifyRange(name) {
@@ -60,16 +55,20 @@ function verifyRange(name) {
   );
   assert.equal(sliceHex(publicValues, 224, 256), checkpoint);
   const {
-    Batches: [{ Register }],
+    Batches: [{ Register, Blobs }],
     Accept,
   } = Ranges.find(({ Accept }) => Accept.topics[1] === acceptedID);
-  const registration = decodeEventLog({ abi, data: Register.data, topics: Register.topics });
-  assert.equal(registration.eventName, "BatchRegistered");
-  const { manifest } = registration.args;
-  assert.equal(size(Register.data), 320);
+  const registration = checkedEvent(Register, route.address, Prepared.ID, "BatchRegistered");
+  const manifest = Register.data;
   assert.equal(manifest, encodeManifest(Prepared.Manifest));
   assert.equal(batchID(manifest), Prepared.ID);
-  assert.equal(registration.args.batchID, Prepared.ID);
+  assert.deepEqual(registration.manifest, packedManifest(Prepared.Manifest));
+  assert.equal(Blobs.length, 1);
+  const [log] = Blobs;
+  assert.equal(log.transactionHash, Register.transactionHash);
+  assert(compareLogs(Register, log) < 0 && compareLogs(log, Accept) < 0);
+  assert.equal(checkedEvent(log, route.address, Prepared.ID, "DAPublished", 1).groupIndex, 0);
+  transaction(log);
   const accepted = decodeEventLog({ abi, data: Accept.data, topics: Accept.topics });
   assert.equal(accepted.eventName, "RangeAccepted");
   assert.deepEqual(accepted.args.batches, [Prepared.ID]);
@@ -83,6 +82,8 @@ function verifyRange(name) {
   const carrier = transaction(Register);
   const publication = decodeFunctionData({ abi, data: carrier.input });
   assert.equal(publication.functionName, "publishDA");
+  assert.equal(publication.args[1], 0);
+  assert.deepEqual(publication.args[2], []);
   assert.deepEqual(publication.args[0], packedManifest(Prepared.Manifest));
   assert.deepEqual(carrier.blobVersionedHashes, Prepared.BlobVersionedHashes);
   assert.equal(Prepared.BlobVersionedHashes.length, 1);

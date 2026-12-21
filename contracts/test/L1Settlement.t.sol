@@ -8,6 +8,7 @@ import {
     ITransparentUpgradeableProxy
 } from "@openzeppelin/contracts/proxy/transparent/TransparentUpgradeableProxy.sol";
 import {IProofVerifier} from "../contracts/l1/IProofVerifier.sol";
+import {GroupVectors} from "./GroupVectors.sol";
 import {L1Settlement} from "../contracts/l1/L1Settlement.sol";
 import {
     BatchManifest,
@@ -19,11 +20,11 @@ import {
 } from "../contracts/l1/BatchManifest.sol";
 
 import {
-    packTotalAndOffset,
+    packTotalAndGroupIndex,
     BLOB_NODE,
     BLOB_ROOT,
     blobRoot,
-    BLOB_LEAF,
+    BLOB_GROUP,
     InvalidBlobRangeProof
 } from "../contracts/l1/BlobCoverage.sol";
 import {productionProofConfigHash} from "../contracts/l1/SettlementConfig.sol";
@@ -44,13 +45,21 @@ contract PublicationForwarder {
         return registry.publishDA(manifest, 0, new bytes32[](0));
     }
 
+    function both(L1Settlement registry, BatchManifest calldata manifest, bytes32 first, bytes32 second) external {
+        bytes32[] memory proof = new bytes32[](1);
+        proof[0] = second;
+        registry.publishDA(manifest, 0, proof);
+        proof[0] = first;
+        registry.publishDA(manifest, 1, proof);
+    }
+
     function accept(L1Settlement registry, bytes32 config, SettlementClaim calldata c, bytes calldata proof) external {
         registry.acceptRange(config, c, proof);
     }
 }
 
 /// @dev Checks publication coverage, range acceptance, Outbox continuity and record identity.
-contract L1SettlementTest is SettlementRangeFixture {
+contract L1SettlementTest is GroupVectors, SettlementRangeFixture {
     uint64 constant TWO_BLOB_MIN_BYTES = 130_049;
 
     function setUp() public {
@@ -212,38 +221,37 @@ contract L1SettlementTest is SettlementRangeFixture {
     }
 
     function testMaximumProofPublication() public {
-        string memory v = vm.readFile("../spec/testvectors/da/merkle-range.json");
+        string memory v = vm.readFile("../spec/testvectors/da/merkle-group.json");
         bytes32[] memory sample = vm.parseJsonBytes32Array(v, ".hashes");
         Range memory r = unpublishedRange();
         r.m.codecAndLength = packCodecAndLength(1, 193 * (TWO_BLOB_MIN_BYTES - 1));
-        r.m.blobHashesRoot = vm.parseJsonBytes32(v, ".boundaries[14].root");
+        bytes32[] memory all = new bytes32[](193);
+        for (uint256 i; i < 193; ++i) all[i] = sample[i];
+        r.m.blobHashesRoot = blobRoot(all);
         bytes32 id = batchId(r.m);
         bytes32 metadata = metadataCommitment(r.m);
-
-        // Register a disjoint slice before opening the deepest interval with Compact.
         bytes32[] memory part = new bytes32[](6);
-        for (uint256 i; i < 6; ++i) part[i] = sample[(61 + i) % 63];
+        for (uint256 i; i < 6; ++i) part[i] = sample[i + 6];
         vm.blobhashes(part);
         vm.startPrank(publisher);
-        assertEq(registry.publishDA(r.m, 61, vm.parseJsonBytes32Array(v, ".boundaries[13].proof")), id);
-        uint256 initial = uint256(63) << 61;
+        bytes32[] memory proof = vectorProof(v, 193, 1);
+        assertEq(proof.length, 6);
+        assertEq(registry.publishDA(r.m, 1, proof), id);
+        uint256 initial = 63 << 6;
         assertEq(registry.publishedBitmap(id), initial);
-
-        part = new bytes32[](2);
-        part[0] = sample[127 % 63];
-        part[1] = sample[128 % 63];
+        for (uint256 i; i < 6; ++i) part[i] = sample[i];
         vm.blobhashes(part);
-        bytes32[] memory proof = vm.parseJsonBytes32Array(v, ".boundaries[14].proof");
-        assertEq(proof.length, 14);
-        uint64 span = packTotalAndOffset(193, 127);
-        bytes memory full = abi.encodeCall(L1Settlement.publishDA, (r.m, 127, proof));
+        proof = vectorProof(v, 193, 0);
+        assertEq(proof.length, 6);
+        uint64 span = packTotalAndGroupIndex(193, 0);
+        bytes memory full = abi.encodeCall(L1Settlement.publishDA, (r.m, 0, proof));
         bytes memory compact = abi.encodeCall(L1Settlement.publishDACompact, (metadata, span, proof));
-        assertEq(full.length, 804);
-        assertEq(compact.length, 580);
+        assertEq(full.length, 548);
+        assertEq(compact.length, 324);
         assertEq(full.length - compact.length, 224);
 
         vm.recordLogs();
-        proof[13] ^= bytes32(uint256(1));
+        proof[5] ^= bytes32(uint256(1));
         vm.expectRevert(L1Settlement.InvalidPublication.selector);
         registry.publishDACompact(metadata, span, proof);
         assertEq(registry.publishedBitmap(id), initial);
@@ -255,15 +263,15 @@ contract L1SettlementTest is SettlementRangeFixture {
         assertEq(abi.decode(result, (bytes32)), id);
         Vm.Log[] memory logs = vm.getRecordedLogs();
         assertEq(logs.length, 1);
-        assertEq(logs[0].topics[0], keccak256("DAPublished(bytes32,uint32,uint32)"));
+        assertEq(logs[0].topics[0], keccak256("DAPublished(bytes32,uint32)"));
         assertEq(logs[0].topics[1], id);
-        assertEq(logs[0].data, abi.encode(uint32(127), uint32(2)));
-        assertEq(registry.publishedBitmap(id), initial | (uint256(3) << 127));
+        assertEq(logs[0].data, abi.encode(uint32(0)));
+        assertEq(registry.publishedBitmap(id), initial | 63);
         (ok, result) = address(registry).call(full);
         assertTrue(ok);
         assertEq(abi.decode(result, (bytes32)), id);
         vm.stopPrank();
-        assertEq(registry.publishedBitmap(id), initial | (uint256(3) << 127));
+        assertEq(registry.publishedBitmap(id), initial | 63);
     }
 
     function testLastBlobCompletesFullBitmap() public {
@@ -273,7 +281,7 @@ contract L1SettlementTest is SettlementRangeFixture {
             abi.encodeWithSignature("checkpointVersions(bytes32)", CONFIG_HASH),
             abi.encode(uint32(1))
         );
-        string memory v = vm.readFile("../spec/testvectors/da/merkle-range.json");
+        string memory v = vm.readFile("../spec/testvectors/da/merkle-group.json");
         bytes32[] memory sample = vm.parseJsonBytes32Array(v, ".hashes");
         Range memory r = unpublishedRange();
         r.hashes = new bytes32[](256);
@@ -283,16 +291,16 @@ contract L1SettlementTest is SettlementRangeFixture {
         commitRange(r);
         initialVerifier().pin(abi.encode(r.v), hex"aa");
 
-        // Seed the first 255 positions, then publish the last real slice via BLOBHASH.
+        // Seed the first 252 positions, then publish the last real slice via BLOBHASH.
         bytes32 id = batchId(r.m);
-        vm.store(address(registry), keccak256(abi.encode(id, uint256(10))), bytes32(type(uint256).max >> 1));
+        vm.store(address(registry), keccak256(abi.encode(id, uint256(10))), bytes32(type(uint256).max >> 4));
         reject(r, L1Settlement.InvalidRange.selector);
-        bytes32[] memory last = new bytes32[](1);
-        last[0] = r.hashes[255];
+        bytes32[] memory last = new bytes32[](4);
+        for (uint256 i; i < 4; ++i) last[i] = r.hashes[252 + i];
         vm.blobhashes(last);
-        bytes32[] memory proof = vm.parseJsonBytes32Array(v, ".boundaries[8].proof");
+        bytes32[] memory proof = vectorProof(v, 256, 42);
         vm.prank(publisher);
-        assertEq(registry.publishDACompact(metadataCommitment(r.m), packTotalAndOffset(256, 255), proof), id);
+        assertEq(registry.publishDACompact(metadataCommitment(r.m), packTotalAndGroupIndex(256, 42), proof), id);
         assertEq(registry.publishedBitmap(id), type(uint256).max);
         registry.acceptRange(r.v.proofConfigHash, claim(r), hex"aa");
         assertEq(registry.latestAcceptedHeight(), 1);
@@ -368,67 +376,126 @@ contract L1SettlementTest is SettlementRangeFixture {
 
     function testUnopenedSiblingCannotCompleteRealBatch() public {
         Range memory r = unpublishedRange();
-        bytes32[] memory hashes = new bytes32[](2);
+        bytes32[] memory hashes = new bytes32[](7);
         hashes[0] = bytes32(uint256(1) << 248);
-        hashes[1] = bytes32(uint256(hashes[0]) + 1);
-        r.m.codecAndLength = packCodecAndLength(1, TWO_BLOB_MIN_BYTES);
+        for (uint256 i = 1; i < 7; ++i) hashes[i] = bytes32(uint256(hashes[0]) + i);
+        r.m.codecAndLength = packCodecAndLength(1, 780_289);
         r.m.blobHashesRoot = blobRoot(hashes);
         bytes32 real = batchId(r.m);
-        bytes32 leaf = keccak256(abi.encode(BLOB_LEAF, uint32(0), hashes[0]));
+        bytes32 leaf = keccak256(
+            abi.encode(BLOB_GROUP, uint32(0), hashes[0], hashes[1], hashes[2], hashes[3], hashes[4], hashes[5])
+        );
         bytes32[] memory proof = new bytes32[](1);
         proof[0] = keccak256("unopened");
         r.m.blobHashesRoot =
-            keccak256(abi.encode(BLOB_ROOT, uint32(2), keccak256(abi.encode(BLOB_NODE, leaf, proof[0]))));
+            keccak256(abi.encode(BLOB_ROOT, uint32(7), keccak256(abi.encode(BLOB_NODE, leaf, proof[0]))));
         assertNotEq(blobRoot(hashes), r.m.blobHashesRoot);
-        bytes32[] memory part = new bytes32[](1);
-        part[0] = hashes[0];
+        bytes32[] memory part = new bytes32[](6);
+        for (uint256 i; i < 6; ++i) part[i] = hashes[i];
         vm.blobhashes(part);
         vm.startPrank(publisher);
         bytes32 declared = registry.publishDA(r.m, 0, proof);
         assertNotEq(real, declared);
-        part[0] = hashes[1];
+        part = new bytes32[](1);
+        part[0] = hashes[6];
         vm.blobhashes(part);
         proof[0] = leaf;
         vm.recordLogs();
         vm.expectRevert(InvalidBlobRangeProof.selector);
         registry.publishDA(r.m, 1, proof);
         vm.expectRevert(L1Settlement.InvalidPublication.selector);
-        registry.publishDACompact(metadataCommitment(r.m), packTotalAndOffset(2, 1), proof);
+        registry.publishDACompact(metadataCommitment(r.m), packTotalAndGroupIndex(7, 1), proof);
         vm.stopPrank();
         assertEq(vm.getRecordedLogs().length, 0);
-        assertEq(registry.publishedBitmap(declared), 1);
+        assertEq(registry.publishedBitmap(declared), 63);
         assertEq(registry.publishedBitmap(real), 0);
     }
 
+    function testTailFirstAndExactGroupExtent() public {
+        string memory v = vm.readFile("../spec/testvectors/da/merkle-group.json");
+        bytes32[] memory sample = vm.parseJsonBytes32Array(v, ".hashes");
+        bytes32[] memory hashes = new bytes32[](14);
+        for (uint256 i; i < 14; ++i) hashes[i] = sample[i];
+        BatchManifest memory m = unpublishedRange().m;
+        m.codecAndLength = packCodecAndLength(1, 14 * (TWO_BLOB_MIN_BYTES - 1));
+        m.blobHashesRoot = blobRoot(hashes);
+        bytes32 id = batchId(m);
+        address other = address(0x4321);
+        registry.setDAPublisher(other, true);
+
+        uint32[4] memory order = [uint32(2), 0, 1, 1];
+        uint256[4] memory masks = [uint256(0x3000), 0x303f, 0x3fff, 0x3fff];
+        vm.recordLogs();
+        for (uint256 i; i < 4; ++i) {
+            uint32 g = order[i];
+            bytes32[] memory proof = vectorProof(v, 14, g);
+            bytes32[] memory part = new bytes32[](g == 2 ? 2 : 6);
+            for (uint256 j; j < part.length; ++j) part[j] = hashes[g * 6 + j];
+            vm.blobhashes(part);
+            vm.startPrank(i == 1 ? other : publisher);
+            if (g == 0) {
+                vm.expectRevert(L1Settlement.InvalidPublication.selector);
+                registry.publishDACompact(metadataCommitment(m), packTotalAndGroupIndex(13, g), proof);
+            }
+            if (i == 0 || i == 2) registry.publishDA(m, g, proof);
+            else registry.publishDACompact(metadataCommitment(m), packTotalAndGroupIndex(14, g), proof);
+            vm.stopPrank();
+            assertEq(registry.publishedBitmap(id), masks[i]);
+        }
+        Vm.Log[] memory logs = vm.getRecordedLogs();
+        assertEq(logs.length, 5);
+        for (uint256 i; i < logs.length; ++i) {
+            assertEq(logs[i].emitter, address(registry));
+            assertEq(logs[i].topics.length, 2);
+            assertEq(logs[i].topics[1], id);
+            if (i == 0) {
+                assertEq(logs[i].topics[0], 0x38730cf6c4e8602cd3f6b76b5f4264af8471233dc5fe864821bc615b962d72d8);
+                assertEq(logs[i].data, abi.encode(m));
+            } else {
+                assertEq(logs[i].topics[0], 0x44c207bde63c45d62caa42243d893ad84f973408cf3ebad54bca32556f184cda);
+                assertEq(logs[i].data, abi.encode(order[i - 1]));
+            }
+        }
+        vm.startPrank(publisher);
+        bytes32[] memory p = vectorProof(v, 14, 0);
+        vm.expectRevert(L1Settlement.InvalidPublication.selector);
+        registry.publishDA(m, type(uint32).max, p);
+        for (uint256 size = 3; size <= 5; size += 2) {
+            uint32 group = size == 3 ? 2 : 0;
+            bytes32[] memory bad = new bytes32[](size);
+            for (uint256 j; j < size; ++j) bad[j] = sample[group * 6 + j];
+            vm.blobhashes(bad);
+            p = vectorProof(v, 14, group);
+            vm.expectRevert(L1Settlement.InvalidPublication.selector);
+            registry.publishDA(m, group, p);
+        }
+        vm.stopPrank();
+    }
+
     function testOutOfOrderAndRevocation() public {
-        bytes32[] memory hashes = new bytes32[](2);
+        bytes32[] memory hashes = new bytes32[](7);
         hashes[0] = bytes32(uint256(1) << 248);
-        hashes[1] = bytes32(uint256(hashes[0]) + 1);
+        for (uint256 i = 1; i < 7; ++i) hashes[i] = bytes32(uint256(hashes[0]) + i);
         BatchManifest memory m = BatchManifest(
-            NETWORK,
-            packCodecAndLength(1, TWO_BLOB_MIN_BYTES),
-            INSTANCE,
-            packRange(1, 2, 999, 999),
-            0,
-            0,
-            0,
-            blobRoot(hashes)
+            NETWORK, packCodecAndLength(1, 780_289), INSTANCE, packRange(1, 2, 999, 999), 0, 0, 0, blobRoot(hashes)
         );
         bytes32 id = batchId(m);
         bytes32[] memory proof = new bytes32[](1);
-        proof[0] = keccak256(abi.encode(BLOB_LEAF, uint32(0), hashes[0]));
+        proof[0] = keccak256(
+            abi.encode(BLOB_GROUP, uint32(0), hashes[0], hashes[1], hashes[2], hashes[3], hashes[4], hashes[5])
+        );
         bytes32[] memory part = new bytes32[](1);
-        part[0] = hashes[1];
+        part[0] = hashes[6];
         vm.blobhashes(part);
         vm.startPrank(publisher);
 
         m.codecAndLength = packCodecAndLength(1, 33_292_289);
         vm.expectRevert(L1Settlement.InvalidManifest.selector);
         registry.publishDA(m, 1, proof);
-        m.codecAndLength = packCodecAndLength(1, TWO_BLOB_MIN_BYTES);
+        m.codecAndLength = packCodecAndLength(1, 780_289);
         vm.expectRevert(L1Settlement.InvalidPublication.selector);
         registry.publishDA(m, 2, proof);
-        vm.expectRevert(InvalidBlobRangeProof.selector);
+        vm.expectRevert(L1Settlement.InvalidPublication.selector);
         registry.publishDA(m, 0, proof);
         vm.expectRevert(InvalidBlobRangeProof.selector);
         registry.publishDA(m, 1, new bytes32[](0));
@@ -440,7 +507,7 @@ contract L1SettlementTest is SettlementRangeFixture {
         assertEq(registry.publishedBitmap(id), 0);
 
         bytes32 metadata = metadataCommitment(m);
-        uint64 span = packTotalAndOffset(2, 1);
+        uint64 span = packTotalAndGroupIndex(7, 1);
         vm.expectRevert(L1Settlement.InvalidPublication.selector);
         registry.publishDACompact(metadata, span, proof);
         vm.blobhashes(part);
@@ -452,31 +519,34 @@ contract L1SettlementTest is SettlementRangeFixture {
         assertEq(registry.publishDACompact(metadata, span, proof), id);
         Vm.Log[] memory logs = vm.getRecordedLogs();
         assertEq(logs.length, 4);
-        assertEq(logs[0].topics[0], keccak256("BatchRegistered(bytes32,bytes)"));
+        assertEq(logs[0].topics[0], 0x38730cf6c4e8602cd3f6b76b5f4264af8471233dc5fe864821bc615b962d72d8);
         assertEq(logs[0].topics[1], id);
-        assertEq(logs[0].data.length, 320);
-        assertEq(abi.decode(logs[0].data, (bytes)), abi.encode(m));
+        for (uint256 j; j < logs.length; ++j) {
+            assertEq(logs[j].emitter, address(registry));
+            assertEq(logs[j].topics.length, 2);
+        }
+        assertEq(logs[0].data, abi.encode(m));
         for (uint256 i = 1; i < logs.length; ++i) {
-            assertEq(logs[i].topics[0], keccak256("DAPublished(bytes32,uint32,uint32)"));
+            assertEq(logs[i].topics[0], keccak256("DAPublished(bytes32,uint32)"));
             assertEq(logs[i].topics[1], id);
-            assertEq(logs[i].data, abi.encode(uint32(1), uint32(1)));
+            assertEq(logs[i].data, abi.encode(uint32(1)));
         }
         vm.recordLogs();
         vm.expectRevert(L1Settlement.InvalidPublication.selector);
         registry.publishDACompact(bytes32(uint256(metadata) ^ 1), span, proof);
         vm.expectRevert(L1Settlement.InvalidPublication.selector);
-        registry.publishDACompact(metadata, packTotalAndOffset(0, 0), proof);
+        registry.publishDACompact(metadata, packTotalAndGroupIndex(0, 0), proof);
         vm.expectRevert(L1Settlement.InvalidPublication.selector);
-        registry.publishDACompact(metadata, packTotalAndOffset(257, 0), proof);
+        registry.publishDACompact(metadata, packTotalAndGroupIndex(257, 0), proof);
         vm.expectRevert(L1Settlement.InvalidPublication.selector);
-        registry.publishDACompact(metadata, packTotalAndOffset(12, 12), proof);
+        registry.publishDACompact(metadata, packTotalAndGroupIndex(12, 12), proof);
         vm.expectRevert(L1Settlement.InvalidPublication.selector);
-        registry.publishDACompact(metadata, packTotalAndOffset(1, 0), new bytes32[](0));
+        registry.publishDACompact(metadata, packTotalAndGroupIndex(1, 0), new bytes32[](0));
         vm.expectRevert(InvalidBlobRangeProof.selector);
         registry.publishDACompact(metadata, span, new bytes32[](0));
         vm.expectRevert(InvalidBlobRangeProof.selector);
         registry.publishDACompact(metadata, span, new bytes32[](2));
-        assertEq(registry.publishedBitmap(id), 2);
+        assertEq(registry.publishedBitmap(id), 64);
         assertEq(vm.getRecordedLogs().length, 0);
         vm.stopPrank();
         registry.setDAPublisher(publisher, false);
@@ -496,12 +566,13 @@ contract L1SettlementTest is SettlementRangeFixture {
         vm.prank(secondPublisher);
         vm.expectRevert(L1Settlement.InvalidPublication.selector);
         registry.publishDACompact(metadata, span, proof);
-        part[0] = hashes[0];
-        proof[0] = keccak256(abi.encode(BLOB_LEAF, uint32(1), hashes[1]));
+        part = new bytes32[](6);
+        for (uint256 i; i < 6; ++i) part[i] = hashes[i];
+        proof[0] = keccak256(abi.encode(BLOB_GROUP, uint32(1), hashes[6]));
         vm.blobhashes(part);
         vm.prank(secondPublisher);
-        assertEq(registry.publishDACompact(metadata, packTotalAndOffset(2, 0), proof), id);
-        assertEq(registry.publishedBitmap(id), 3);
+        assertEq(registry.publishDACompact(metadata, packTotalAndGroupIndex(7, 0), proof), id);
+        assertEq(registry.publishedBitmap(id), 127);
         vm.prank(secondPublisher);
         assertEq(registry.publishDA(m, 0, proof), id);
     }
@@ -612,7 +683,7 @@ contract L1SettlementTest is SettlementRangeFixture {
         registry.appendUpgrade(L1Settlement.ProtocolUpgrade(1050, 2), P2);
         vm.startPrank(publisher);
         assertEq(registry.publishDA(r.m, 0, proof), id);
-        assertEq(registry.publishDACompact(metadataCommitment(r.m), packTotalAndOffset(1, 0), proof), id);
+        assertEq(registry.publishDACompact(metadataCommitment(r.m), packTotalAndGroupIndex(1, 0), proof), id);
         vm.stopPrank();
         assertEq(registry.publishedBitmap(id), 1);
         reject(r, L1Settlement.InvalidRange.selector);
@@ -764,13 +835,13 @@ contract L1SettlementTest is SettlementRangeFixture {
         reject(r, L1Settlement.InvalidRange.selector);
     }
 
-    function testOverlappingPublicationsCompleteCoverage() public {
+    function testRepeatedGroupsCompleteCoverage() public {
         Range memory r = rangeFixture();
         bytes32 hash = r.hashes[0];
-        r.hashes = new bytes32[](3);
-        for (uint256 i; i < 3; ++i) r.hashes[i] = hash;
+        r.hashes = new bytes32[](12);
+        for (uint256 i; i < 12; ++i) r.hashes[i] = hash;
         r.m.blobHashesRoot = blobRoot(r.hashes);
-        r.m.codecAndLength = packCodecAndLength(1, 2 * (TWO_BLOB_MIN_BYTES - 1) + 1);
+        r.m.codecAndLength = packCodecAndLength(1, 11 * (TWO_BLOB_MIN_BYTES - 1) + 1);
         commitRange(r);
         registry.setProver(address(this), true);
         vm.mockCall(
@@ -780,20 +851,34 @@ contract L1SettlementTest is SettlementRangeFixture {
         );
         initialVerifier().pin(abi.encode(r.v), hex"aa");
 
-        bytes32[] memory pair = new bytes32[](2);
-        pair[0] = hash;
-        pair[1] = hash;
+        bytes32[] memory pair = new bytes32[](6);
+        for (uint256 i; i < 6; ++i) pair[i] = hash;
         vm.blobhashes(pair);
         bytes32[] memory proof = new bytes32[](1);
-        proof[0] = keccak256(abi.encode(BLOB_LEAF, uint32(0), hash));
+        proof[0] = keccak256(abi.encode(BLOB_GROUP, uint32(0), hash, hash, hash, hash, hash, hash));
         vm.prank(publisher);
         registry.publishDA(r.m, 1, proof);
-        assertEq(registry.publishedBitmap(batchId(r.m)), 6);
+        assertEq(registry.publishedBitmap(batchId(r.m)), 4032);
         reject(r, L1Settlement.InvalidRange.selector);
-        proof[0] = keccak256(abi.encode(BLOB_LEAF, uint32(2), hash));
+        proof[0] = keccak256(abi.encode(BLOB_GROUP, uint32(1), hash, hash, hash, hash, hash, hash));
         vm.prank(publisher);
         registry.publishDA(r.m, 0, proof);
-        assertEq(registry.publishedBitmap(batchId(r.m)), 7);
+        assertEq(registry.publishedBitmap(batchId(r.m)), 4095);
+        PublicationForwarder wrapper = new PublicationForwarder();
+        registry.setDAPublisher(address(wrapper), true);
+        vm.recordLogs();
+        wrapper.both(
+            registry, r.m, keccak256(abi.encode(BLOB_GROUP, uint32(0), hash, hash, hash, hash, hash, hash)), proof[0]
+        );
+        Vm.Log[] memory logs = vm.getRecordedLogs();
+        assertEq(logs.length, 2);
+        for (uint32 j; j < 2; ++j) {
+            assertEq(logs[j].emitter, address(registry));
+            assertEq(logs[j].topics.length, 2);
+            assertEq(logs[j].topics[0], keccak256("DAPublished(bytes32,uint32)"));
+            assertEq(logs[j].topics[1], batchId(r.m));
+            assertEq(logs[j].data, abi.encode(j));
+        }
         registry.acceptRange(r.v.proofConfigHash, claim(r), hex"aa");
         assertEq(registry.latestAcceptedHeight(), 1);
     }
@@ -1146,11 +1231,10 @@ contract L1SettlementTestVectors is SettlementRangeFixture {
         next.m.parentBlockId = first.m.lastBlockId;
         next.m.lastBlockId = keccak256("last");
         next.m.replayCommitment = keccak256("last replay");
-        next.m.codecAndLength = packCodecAndLength(1, 130_049);
+        next.m.codecAndLength = packCodecAndLength(1, 780_289);
         bytes32 hash = first.hashes[0];
-        next.hashes = new bytes32[](2);
-        next.hashes[0] = hash;
-        next.hashes[1] = hash;
+        next.hashes = new bytes32[](7);
+        for (uint256 i; i < 7; ++i) next.hashes[i] = hash;
         next.m.blobHashesRoot = blobRoot(next.hashes);
         SettlementClaim memory c = claim(first);
         c.batches = new bytes32[](2);
@@ -1163,7 +1247,7 @@ contract L1SettlementTestVectors is SettlementRangeFixture {
             keccak256(abi.encode(keccak256("METIS_REPLAYS_V1"), first.m.replayCommitment, next.m.replayCommitment));
         uint256[] memory masks = new uint256[](2);
         masks[0] = 1;
-        masks[1] = 3;
+        masks[1] = 127;
         SettlementPublicValues memory v = first.v;
         v.batchCommitment = batchCommitment(c.batches);
         v.replayCommitment = c.replayCommitment;
@@ -1176,17 +1260,20 @@ contract L1SettlementTestVectors is SettlementRangeFixture {
         v.rangePublicationCommitment = rangePublicationCommitment(c.range, masks);
         fixture.pin(abi.encode(v), hex"aa");
         rejectClaim(c);
-        vm.blobhashes(first.hashes);
+        bytes32[] memory six = new bytes32[](6);
+        for (uint256 i; i < 6; ++i) six[i] = hash;
+        vm.blobhashes(six);
         bytes32[] memory proof = new bytes32[](1);
-        proof[0] = keccak256(abi.encode(BLOB_LEAF, uint32(1), hash));
+        proof[0] = keccak256(abi.encode(BLOB_GROUP, uint32(1), hash));
         vm.prank(publisher);
         registry.publishDA(next.m, 0, proof);
         // L1 commits the actual partial mask. The complete mask pinned above cannot match.
-        masks[1] = 1;
+        masks[1] = 63;
         v.rangePublicationCommitment = rangePublicationCommitment(c.range, masks);
         vm.expectCall(address(fixture), abi.encodeCall(fixture.verify, (abi.encode(v), hex"aa")));
         rejectClaim(c);
-        proof[0] = keccak256(abi.encode(BLOB_LEAF, uint32(0), hash));
+        proof[0] = keccak256(abi.encode(BLOB_GROUP, uint32(0), hash, hash, hash, hash, hash, hash));
+        vm.blobhashes(first.hashes);
         vm.prank(publisher);
         registry.publishDA(next.m, 1, proof);
         bytes32[] memory ids = c.batches;
@@ -1209,7 +1296,7 @@ contract L1SettlementTestVectors is SettlementRangeFixture {
         rejectClaim(c);
         c.batches = ids;
         v.batchCommitment = batchCommitment(ids);
-        masks[1] = 3;
+        masks[1] = 127;
         c.range = packRange(1, 1, 999, 999);
         c.post.consensusHeight = 1;
         v.rangePublicationCommitment = rangePublicationCommitment(c.range, masks);

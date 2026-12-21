@@ -13,22 +13,30 @@ if [[ -z $(ls -A "$work/batches") ]]; then
 fi
 (cd "$work" && python3 "$script/summarize.py" --inputs)
 mkdir "$work"/{A,C,receipts}
-base=af0510bdbc69915e1784c48acaeea52f54f410be
+base=85ea9050772c55380c3045caeab86d2e68bde9d1
 sources=(go.mod go.sum da protocol contracts/contracts contracts/foundry.toml)
 git archive "$base" "${sources[@]}" | tar xf - -C "$work/A"
 tar cf - "${sources[@]}" | tar xf - -C "$work/C"
-cp da/compact.go "$work/A/da/"
+cp "$script/adapter_legacy.go.in" "$work/A/adapter.go"
+cp "$script/adapter.go" "$work/C/adapter.go"
 {
   echo "A $base"
-  echo "C $(git rev-parse HEAD)"
+  echo "C checkout $(git rev-parse HEAD)"
+  # Identify the inputs even when the working tree contains uncommitted changes.
+  (
+    export GIT_INDEX_FILE="$work/source-index"
+    git read-tree --empty
+    git add -- "${sources[@]}" tools/da/benchcoverage/publication
+    echo "C input tree $(git write-tree)"
+  )
   git status --short -- "${sources[@]}" tools/da/benchcoverage/publication
-  shasum -a 256 da/compact.go da/blob_tree.go contracts/contracts/l1/{BlobCoverage,L1Settlement}.sol "$script/main.go"
+  shasum -a 256 da/compact.go da/blob_tree.go contracts/contracts/l1/{BlobCoverage,L1Settlement}.sol "$script/main.go" "$script/adapter.go" "$script/adapter_legacy.go.in"
   forge --version
   go version
 } | tee "$work/build.txt"
 for scheme in A C; do
   cp "$script/main.go" "$work/$scheme/"
-  (cd "$work/$scheme" && go build -o compare main.go)
+  (cd "$work/$scheme" && go build -o compare main.go adapter.go)
   root="$work/$scheme/contracts"
   ln -s "$PWD/contracts/dependencies" "$root/dependencies"
   cat > "$root/contracts/PublicationFixture.sol" <<'SOL'

@@ -13,7 +13,7 @@ import (
 	"math/big"
 	"os"
 	"path/filepath"
-	"reflect"
+
 	"slices"
 	"strings"
 	"time"
@@ -117,11 +117,6 @@ func deploy(a artifact, args ...any) common.Address {
 	return send(nil, append(a.Code.Object, pack(a.ABI, "", args...)...), nil).ContractAddress
 }
 
-// The immutable flat-list baseline uses a height-keyed source array.
-type baselineSource struct {
-	Start   uint64
-	Profile common.Hash
-}
 type anchor struct{ ConsensusBlockID, ConsensusStateRoot, ExecutionBlockHash, ExecutionStateRoot common.Hash }
 type outbox struct {
 	Present        bool
@@ -135,18 +130,6 @@ type state struct {
 	ExecutionBlockHash, ExecutionStateRoot common.Hash
 	Outbox                                 outbox
 }
-type opening struct {
-	Z, Y         common.Hash
-	CommitmentHi [32]byte
-	CommitmentLo [16]byte
-	ProofHi      [32]byte
-	ProofLo      [16]byte
-}
-type position struct {
-	Index               uint32
-	VersionedHash, Z, Y common.Hash
-}
-
 type deployment struct {
 	contract, fixture                                 abi.ABI
 	address, verifier                                 common.Address
@@ -179,52 +162,35 @@ func registerCheckpoint(registry common.Address, contract abi.ABI) (common.Hash,
 	return r.Logs[0].Topics[1], r
 }
 
-func newDeployment(old bool, artifactRoot string, network common.Hash, gen anchor) deployment {
+func newDeployment(artifactRoot string, network common.Hash, gen anchor) deployment {
 	set := load(artifactRoot, "L1Settlement")
 	hr := load(artifactRoot, "HistoryRegistry")
 	ver := load(artifactRoot, "DevelopmentProofFixtures")
 	proxy := load(artifactRoot, "TransparentUpgradeableProxy")
 	d := deployment{contract: set.ABI, fixture: ver.ABI, network: network, instance: h(2),
 		parent: state{0, gen.ConsensusBlockID, gen.ConsensusStateRoot, 0, gen.ExecutionBlockHash, gen.ExecutionStateRoot, outbox{}}}
-	var registry common.Address
-	if old {
-		d.proofConfig = h(3)
-		registry = deploy(hr, network, d.instance, d.proofConfig, ^uint64(0), uint64(32))
-	} else {
-		genesis, err := el.HeaderByNumber(ctx, big.NewInt(0))
-		get(err)
-		registry = deploy(hr, genesis.Hash(), d.instance, ^uint64(0), uint64(32), uint32(checkpoint.HistoryV1))
-	}
+	genesis, err := el.HeaderByNumber(ctx, big.NewInt(0))
+	get(err)
+	registry := deploy(hr, genesis.Hash(), d.instance, ^uint64(0), uint64(32), uint32(checkpoint.HistoryV1))
 	d.verifier = deploy(ver)
-	var impl common.Address
-	var init []byte
-	if old {
-		// Keep both the original deployment and opening ABI for the pinned baseline.
-		impl = deploy(set, registry, d.verifier, h(0), h(0), uint64(0), h(0))
-		init = pack(set.ABI, "initialize", from, network, d.instance, d.proofConfig, []baselineSource{{1, d.proofConfig}}, gen)
-		d.historyID = h(4)
-		get(rpcClient.CallContext(ctx, nil, "anvil_setStorageAt", registry, checkpoint.RegistrationSlot(d.historyID), h(1)))
-	} else {
-		impl = deploy(set, registry, h(0), true)
-		var err error
-		d.plan, err = protocol.NewSchedule(protocol.ProtocolV1, 0, nil)
-		get(err)
-		d.prefix, err = prover.ScheduleCommitment(d.plan, protocol.ProtocolV1)
-		get(err)
-		profile := prover.ProofConfig{HistoryVersion: checkpoint.HistoryV1, SettlementProgram: prover.SettlementProgram{
-			AggregationProgramID: h(21), ChildProgramsCommitment: h(22), VerificationKeyCommitment: h(23), BackendJournalSchema: h(24),
-		}}
-		program, err := profile.SettlementProgram.Commitment()
-		get(err)
-		d.proofConfig, err = profile.Hash(protocol.ProtocolV1, da.DevelopmentCodecVersion)
-		get(err)
-		config := struct {
-			Verifier   common.Address
-			ConfigHash common.Hash
-		}{d.verifier, d.proofConfig}
-		init = pack(set.ABI, "initialize", from, network, d.instance, uint32(protocol.ProtocolV1), config, program, gen)
-		d.historyID, d.registration = registerCheckpoint(registry, hr.ABI)
-	}
+	impl := deploy(set, registry, h(0), true)
+	d.plan, err = protocol.NewSchedule(protocol.ProtocolV1, 0, nil)
+	get(err)
+	d.prefix, err = prover.ScheduleCommitment(d.plan, protocol.ProtocolV1)
+	get(err)
+	profile := prover.ProofConfig{HistoryVersion: checkpoint.HistoryV1, SettlementProgram: prover.SettlementProgram{
+		AggregationProgramID: h(21), ChildProgramsCommitment: h(22), VerificationKeyCommitment: h(23), BackendJournalSchema: h(24),
+	}}
+	program, err := profile.SettlementProgram.Commitment()
+	get(err)
+	d.proofConfig, err = profile.Hash(protocol.ProtocolV1, da.DevelopmentCodecVersion)
+	get(err)
+	config := struct {
+		Verifier   common.Address
+		ConfigHash common.Hash
+	}{d.verifier, d.proofConfig}
+	init := pack(set.ABI, "initialize", from, network, d.instance, uint32(protocol.ProtocolV1), config, program, gen)
+	d.historyID, d.registration = registerCheckpoint(registry, hr.ABI)
 	d.address = deploy(proxy, impl, from, init)
 	send(&d.address, pack(set.ABI, "setDAPublisher", from, true), nil)
 	send(&d.address, pack(set.ABI, "setProver", from, true), nil)
@@ -316,38 +282,18 @@ func (d deployment) settle(e *rangeEvidence, manifests da.SettledManifests, post
 	}
 }
 
-func (d deployment) settleBaseline(e *rangeEvidence, post state, manifest any, schedule []uint32, batch common.Hash, blob *kzg4844.Blob, c kzg4844.Commitment) {
-	positions, openings := buildOpenings(e.BlobVersionedHashes, blob, c)
-	positionType, err := abi.NewType("tuple[]", "", []abi.ArgumentMarshaling{{Name: "index", Type: "uint32"}, {Name: "versionedHash", Type: "bytes32"}, {Name: "z", Type: "bytes32"}, {Name: "y", Type: "bytes32"}})
-	get(err)
-	positionsBytes, err := (abi.Arguments{{Type: parse("bytes32")}, {Type: positionType}}).Pack(crypto.Keccak256Hash([]byte("METIS_OPENINGS_V1")), positions)
-	get(err)
-	pub, proof := d.pin(post, d.network, d.instance, d.proofConfig, batch, h(20), crypto.Keccak256Hash(positionsBytes), d.historyID)
-	e.PublicValues = pub
-	e.Calldata = pack(d.contract, "acceptRange", manifest, schedule, openings, d.historyID, post, proof)
-	e.Acceptance = send(&d.address, e.Calldata, nil)
-}
-
 func run(label, artifactRoot string, limit uint32, work *os.Root) {
-	old := label == "old"
+
 	gen := anchor{h(10), h(11), h(12), h(13)}
-	d := newDeployment(old, artifactRoot, h(1), gen)
+	d := newDeployment(artifactRoot, h(1), gen)
 	post := state{1, h(14), h(15), 0, gen.ExecutionBlockHash, gen.ExecutionStateRoot, outbox{}}
 	blob := kzg4844.Blob{}
 	c, err := kzg4844.BlobToCommitment(&blob)
 	get(err)
 	vh := common.Hash(kzg4844.CalcBlobHashV1(sha256.New(), &c))
 	sidecars := buildSidecars(limit, c)
-	// The pinned flat-list contract predates the 254-bit codec. Compare the
-	// same position counts using each deployment's own Manifest rules.
 	capacity := uint64(da.BlobCapacity)
-	if old {
-		capacity = 126_976
-	}
-	sizes := []uint32{1, 9, 128, 129, 133}
-	if label == "merkle" {
-		sizes = append(sizes, 3)
-	}
+	sizes := []uint32{1, 3, 9, 128, 129, 133}
 	for _, n := range sizes {
 		var snapshot string
 		get(rpcClient.CallContext(ctx, &snapshot, "evm_snapshot"))
@@ -356,11 +302,6 @@ func run(label, artifactRoot string, limit uint32, work *os.Root) {
 			hashes[i] = vh
 		}
 		root := da.BlobHashRoot(hashes)
-		if label != "merkle" {
-			b, err := (abi.Arguments{{Type: parse("bytes32[]")}}).Pack(hashes)
-			get(err)
-			root = crypto.Keccak256Hash(b)
-		}
 		length := 1 + (uint64(n)-1)*capacity
 		m := da.BatchManifest{
 			NetworkInstanceID: d.network, DACodecVersion: da.DevelopmentCodecVersion, AuthListCommitment: h(19),
@@ -368,33 +309,13 @@ func run(label, artifactRoot string, limit uint32, work *os.Root) {
 			ParentBlockID: gen.ConsensusBlockID, LastBlockID: post.ConsensusBlockID,
 			ReplayCommitment: h(20), EncodedLength: length, BlobHashesRoot: root,
 		}
-		var manifest any = m.Packed()
-		batch, err := m.ID()
-		get(err)
-		if old {
-			manifestType := d.contract.Methods["acceptRange"].Inputs[0].Type
-			v := reflect.New(manifestType.GetType()).Elem()
-			fields := []any{d.network, uint32(1), h(19), uint64(1), uint64(1), gen.ConsensusBlockID, post.ConsensusBlockID, h(20), length, root}
-			for i, value := range fields {
-				field := v.Field(i)
-				field.Set(reflect.ValueOf(value).Convert(field.Type()))
-			}
-			manifest = v.Interface()
-			b, err := (abi.Arguments{{Type: parse("bytes32")}, {Type: manifestType}}).Pack(crypto.Keccak256Hash([]byte("METIS_BATCH_V1")), manifest)
-			get(err)
-			batch = crypto.Keccak256Hash(b)
-		}
-		stats, schedule := publishScenario(label, d.contract, d.address, manifest, batch, hashes, sidecars, n, limit)
+		stats := publishScenario(d, m, hashes, sidecars)
 		evidence := rangeEvidence{Registration: d.registration, Publications: stats.receipts, BlobVersionedHashes: hashes}
-		if old {
-			d.settleBaseline(&evidence, post, manifest, schedule, batch, &blob, c)
-		} else {
-			d.settle(&evidence, da.SettledManifests{m}, post)
-		}
+		d.settle(&evidence, da.SettledManifests{m}, post)
 		evidence.save(work, fmt.Sprintf("%s-%d", label, n))
 		zero := bytes.Count(evidence.Calldata, []byte{0})
 		r := evidence.Acceptance
-		fmt.Printf("%s N=%d slices=%d publish=%d first=%d singleton=%d repeat=%d blob=%d publishData=%d/%d accept=%d acceptData=%d/%d total=%d\n", label, n, len(schedule), stats.used, stats.first, stats.singleton, stats.repeated, stats.blob, stats.zero, stats.nonzero, r.GasUsed, zero, len(evidence.Calldata)-zero, stats.used+r.GasUsed)
+		fmt.Printf("%s N=%d groups=%d publish=%d first=%d repeat=%d blob=%d publishData=%d/%d accept=%d acceptData=%d/%d total=%d\n", label, n, da.GroupCount(len(hashes)), stats.used, stats.first, stats.repeated, stats.blob, stats.zero, stats.nonzero, r.GasUsed, zero, len(evidence.Calldata)-zero, stats.used+r.GasUsed)
 		get(rpcClient.CallContext(ctx, nil, "evm_revert", snapshot))
 	}
 }
@@ -410,7 +331,7 @@ func runMaximumRange(artifactRoot string, work *os.Root) {
 	first, err := protocol.DecodeRecord(read(1))
 	get(err)
 	parent := first.Open.Parent
-	d := newDeployment(false, artifactRoot, first.Header.NetworkInstanceID, anchor{parent.BlockID, parent.ConsensusRoot, parent.ExecutionHash, parent.ExecutionRoot})
+	d := newDeployment(artifactRoot, first.Header.NetworkInstanceID, anchor{parent.BlockID, parent.ConsensusRoot, parent.ExecutionHash, parent.ExecutionRoot})
 	e := rangeEvidence{Registration: d.registration}
 	var manifests da.SettledManifests
 	var gas, blobGas uint64
@@ -429,13 +350,7 @@ func runMaximumRange(artifactRoot string, work *os.Root) {
 		get(m.VerifyBlobHashes(sidecar.BlobHashes()))
 		data := pack(d.contract, "publishDA", m.Packed(), uint32(0), []common.Hash{})
 		r := send(&d.address, data, sidecar)
-		id, err := m.ID()
-		get(err)
-		if r.Type != types.BlobTxType || r.BlobGasUsed != params.BlobTxBlobGasPerBlob || len(r.Logs) != 2 ||
-			r.Logs[0].Topics[0] != d.contract.Events["BatchRegistered"].ID || r.Logs[0].Topics[1] != id ||
-			r.Logs[1].Topics[0] != d.contract.Events["DAPublished"].ID || r.Logs[1].Topics[1] != id {
-			panic("wrong publication receipt")
-		}
+		checkPublication(d, m, r, 0, true)
 		e.Publications = append(e.Publications, r)
 		e.BlobVersionedHashes = append(e.BlobVersionedHashes, sidecar.BlobHashes()...)
 		manifests = append(manifests, m)
@@ -469,46 +384,48 @@ func buildSidecars(limit uint32, commitment kzg4844.Commitment) []*types.BlobTxS
 	return sidecars
 }
 
-// Only the pinned historical contract consumes per-Blob point openings.
-func buildOpenings(hashes []common.Hash, blob *kzg4844.Blob, c kzg4844.Commitment) ([]position, []opening) {
-	positions := make([]position, len(hashes))
-	openings := make([]opening, len(hashes))
-	for i := uint32(0); int(i) < len(hashes); i++ {
-		z := h(uint64(i + 1))
-		positions[i] = position{i, hashes[i], z, common.Hash{}}
-		p, y, e := kzg4844.ComputeProof(blob, kzg4844.Point(z))
-		get(e)
-		openings[i] = opening{z, common.Hash(y), [32]byte(c[:32]), [16]byte(c[32:]), [32]byte(p[:32]), [16]byte(p[32:])}
-	}
-
-	return positions, openings
-}
-
 type publicationGas struct {
-	receipts                               []*types.Receipt
-	used, first, singleton, repeated, blob uint64
-	zero, nonzero                          int
+	receipts                    []*types.Receipt
+	used, first, repeated, blob uint64
+	zero, nonzero               int
 }
 
-func publishScenario(label string, contract abi.ABI, addr common.Address, m any, batch common.Hash, hashes []common.Hash, sidecars []*types.BlobTxSidecar, n, limit uint32) (publicationGas, []uint32) {
-	var stats publicationGas
-	put := func(offset, count uint32, duplicate bool) {
-		var data []byte
-		switch label {
-		case "old":
-			if stats.first == 0 {
-				data = pack(contract, "publishBatch", m, offset, count)
-			} else {
-				data = pack(contract, "publishDA", batch, offset, count)
-			}
-		case "flat":
-			data = pack(contract, "publishDA", m, offset, hashes)
-		case "merkle":
-			proof, e := da.BlobRangeProof(hashes, int(offset), int(count))
-			get(e)
-			data = pack(contract, "publishDA", m, offset, proof)
+func checkPublication(d deployment, m da.BatchManifest, r *types.Receipt, g int, first bool) {
+	id, err := m.ID()
+	get(err)
+	raw, err := m.ABIEncode()
+	get(err)
+	_, count, err := da.GroupBounds(m.BlobCount(), g)
+	get(err)
+	if r.Type != types.BlobTxType || r.Status != 1 || r.BlobGasUsed != uint64(count)*params.BlobTxBlobGasPerBlob { // #nosec G115 -- group and extent are bounded by the 256-Blob Batch limit.
+		panic("wrong publication receipt")
+	}
+	check := func(l *types.Log, name string, data []byte) {
+		if l.Address != d.address || !slices.Equal(l.Topics, []common.Hash{d.contract.Events[name].ID, id}) || !bytes.Equal(l.Data, data) {
+			panic("invalid " + name)
 		}
-		r := send(&addr, data, sidecars[count])
+	}
+	logs := r.Logs
+	if first {
+		check(logs[0], "BatchRegistered", raw)
+		logs = logs[1:]
+	}
+	if len(logs) != 1 {
+		panic("wrong event count")
+	}
+	check(logs[0], "DAPublished", h(uint64(g)).Bytes()) // #nosec G115 -- group and extent are bounded by the 256-Blob Batch limit.
+}
+
+func publishScenario(d deployment, m da.BatchManifest, hashes []common.Hash, sidecars []*types.BlobTxSidecar) publicationGas {
+	var stats publicationGas
+	put := func(g int, duplicate bool) {
+		_, count, err := da.GroupBounds(len(hashes), g)
+		get(err)
+		proof, err := da.BlobGroupProof(hashes, g)
+		get(err)
+		data := pack(d.contract, "publishDA", m.Packed(), uint32(g), proof) // #nosec G115 -- group and extent are bounded by the 256-Blob Batch limit.
+		r := send(&d.address, data, sidecars[count])
+		checkPublication(d, m, r, g, len(stats.receipts) == 0)
 		stats.receipts = append(stats.receipts, r)
 		if duplicate {
 			stats.repeated = r.GasUsed
@@ -517,45 +434,22 @@ func publishScenario(label string, contract abi.ABI, addr common.Address, m any,
 		if stats.first == 0 {
 			stats.first = r.GasUsed
 		}
-		if count == 1 {
-			stats.singleton = r.GasUsed
-		}
 		stats.used += r.GasUsed
 		stats.blob += r.BlobGasUsed
 		zero := bytes.Count(data, []byte{0})
 		stats.zero += zero
 		stats.nonzero += len(data) - zero
 	}
-	// The three-Blob case accepts two overlapping transactions with no disjoint cover.
-	if label == "merkle" && n == 3 {
-		put(1, 2, false)
-		put(0, 2, false)
-		put(1, 2, true)
-		return stats, []uint32{2, 2}
+	tail := da.GroupCount(len(hashes)) - 1
+	for g := tail; g >= 0; g-- {
+		put(g, false)
 	}
-	// Partition the Batch into fork-valid slices and keep the final position
-	// in a singleton. Send the pieces in reverse order and measure a duplicate separately.
-	var schedule []uint32
-	var starts []uint32
-	for offset := uint32(0); offset < n-1; {
-		count := min(limit, n-1-offset)
-		starts = append(starts, offset)
-		schedule = append(schedule, count)
-		offset += count
-	}
-	starts = append(starts, n-1)
-	schedule = append(schedule, 1)
-	for i, count := range slices.Backward(schedule) {
-		put(starts[i], count, false)
-	}
-	put(n-1, 1, true)
-
-	return stats, schedule
+	put(tail, true)
+	return stats
 }
-func parse(s string) abi.Type { t, e := abi.NewType(s, "", nil); get(e); return t }
 func main() {
-	if len(os.Args) != 5 {
-		panic("usage: benchcoverage RPC_URL merkle|old|flat CONTRACT_ARTIFACTS WORK")
+	if len(os.Args) != 5 || os.Args[2] != "merkle" {
+		panic("usage: benchcoverage RPC_URL merkle CONTRACT_ARTIFACTS WORK")
 	}
 	var cancel context.CancelFunc
 	ctx, cancel = context.WithTimeout(ctx, 10*time.Minute)
@@ -573,8 +467,6 @@ func main() {
 	work, err := os.OpenRoot(os.Args[4])
 	get(err)
 	defer func() { get(work.Close()) }()
-	run(os.Args[2], os.Args[3], 6, work)
-	if os.Args[2] == "merkle" {
-		runMaximumRange(os.Args[3], work)
-	}
+	run(os.Args[2], os.Args[3], da.BlobsPerGroup, work)
+	runMaximumRange(os.Args[3], work)
 }

@@ -41,13 +41,17 @@ func readPreparedManifest(ctx context.Context, base string, id common.Hash, inde
 		(network != (common.Hash{}) && p.Manifest.NetworkInstanceID != network) {
 		return da.Prepared{}, errors.New("wrong prepared manifest")
 	}
-	if uint64(index) >= uint64(len(p.BlobVersionedHashes)) {
+	if int(index) >= da.GroupCount(len(p.BlobVersionedHashes)) {
 		return da.Prepared{}, errInvalidRange
 	}
 	return p, nil
 }
 
-func readPublication(ctx context.Context, base string, p da.Prepared, offset uint32, count int, compact bool) (*types.BlobTxSidecar, []byte, error) {
+func readPublication(ctx context.Context, base string, p da.Prepared, groupIndex uint32, compact bool) (*types.BlobTxSidecar, []byte, error) {
+	offset, count, err := da.GroupBounds(len(p.BlobVersionedHashes), int(groupIndex))
+	if err != nil {
+		return nil, nil, err
+	}
 	blobs := make([]kzg4844.Blob, count)
 	commitments := make([]kzg4844.Commitment, count)
 	for i := range blobs {
@@ -72,12 +76,12 @@ func readPublication(ctx context.Context, base string, p da.Prepared, offset uin
 	if err := sidecar.ToV1(); err != nil {
 		return nil, nil, err
 	}
-	data, err := publicationData(p.Manifest, p.BlobVersionedHashes, offset, count, compact)
+	data, err := publicationData(p.Manifest, p.BlobVersionedHashes, groupIndex, compact)
 	return sidecar, data, err
 }
 
-func publicationData(m da.BatchManifest, hashes []common.Hash, offset uint32, count int, compact bool) ([]byte, error) {
-	proof, err := da.BlobRangeProof(hashes, int(offset), count)
+func publicationData(m da.BatchManifest, hashes []common.Hash, groupIndex uint32, compact bool) ([]byte, error) {
+	proof, err := da.BlobGroupProof(hashes, int(groupIndex))
 	if err != nil {
 		return nil, err
 	}
@@ -90,10 +94,13 @@ func publicationData(m da.BatchManifest, hashes []common.Hash, offset uint32, co
 		if err != nil {
 			return nil, err
 		}
-		total := uint32(len(hashes)) // #nosec G115 -- BlobRangeProof bounds the Batch size.
-		return contract.Pack(compactMethod, metadata, da.PackTotalAndOffset(total, offset), proof)
+		packed, err := da.PackTotalAndGroupIndex(uint32(len(hashes)), groupIndex) // #nosec G115 -- verified Batch has at most 256 Blobs.
+		if err != nil {
+			return nil, err
+		}
+		return contract.Pack(compactMethod, metadata, packed, proof)
 	}
-	return contract.Pack(publishDAMethod, m.Packed(), offset, proof)
+	return contract.Pack(publishDAMethod, m.Packed(), groupIndex, proof)
 }
 
 // verifySigningEndpoint pins contract reads to the signing endpoint's header.
@@ -168,65 +175,26 @@ var registryABI = sync.OnceValues(func() (abi.ABI, error) {
 })
 
 type frozenPosition struct {
-	registry common.Address
-	batch    common.Hash
-	index    uint32
-	hash     common.Hash
+	registry   common.Address
+	batch      common.Hash
+	groupIndex uint32
+	hashes     []common.Hash
 }
 
-// publicationIndex maps the frozen Batch position to the claimed transaction index.
-func (p frozenPosition) publicationIndex(event abi.Event, log *types.Log) (relative, count uint32, covered bool, err error) {
-	if log.Address != p.registry || len(log.Topics) != 2 || log.Topics[0] != event.ID || log.Topics[1] != p.batch || len(log.Data) != 2*common.HashLength {
-		return 0, 0, false, nil
-	}
-	args, err := event.Inputs.NonIndexed().Unpack(log.Data)
-	if err != nil {
-		return 0, 0, false, err
-	}
-	offset, count := args[0].(uint32), args[1].(uint32)
-	if offset > p.index {
-		return 0, 0, false, nil
-	}
-	relative = p.index - offset
-	return relative, count, relative < count, nil
+func (o *publicationObservation) frozenPosition() frozenPosition {
+	return frozenPosition{o.Target.Address, o.BatchID, o.GroupIndex, o.hashes()}
 }
 
-// Keep the exact event that matched the transaction. One wrapper receipt
-// can publish the same Blob hashes at several different offsets.
-type verifiedCarrier struct {
-	*types.Receipt
-	span       blobRange
-	peerHashes []common.Hash // Local receipts are backed by signed ranges.
+func (p frozenPosition) matches(event abi.Event, log *types.Log) bool {
+	if log.Removed || log.Address != p.registry || len(log.Topics) != 2 || log.Topics[0] != event.ID || log.Topics[1] != p.batch {
+		return false
+	}
+	g, err := da.DecodeGroupIndex(log.Data)
+	return err == nil && g == int(p.groupIndex)
 }
 
-func (p frozenPosition) registeredReceipt(event abi.Event, receipt *types.Receipt, hashes []common.Hash) (*verifiedCarrier, error) {
-	for _, log := range receipt.Logs {
-		index, count, covered, err := p.publicationIndex(event, log)
-		if err != nil {
-			return nil, err
-		}
-		if !covered || uint64(count) != uint64(len(hashes)) {
-			continue
-		}
-		if hashes[index] == p.hash {
-			return &verifiedCarrier{receipt, blobRange{p.index - index, count}, hashes}, nil
-		}
-	}
-	return nil, nil
-}
-
-// A local success must authenticate the whole frozen slice, including its exact offset.
-func (p frozenPosition) localReceipt(event abi.Event, receipt *types.Receipt, span blobRange) (bool, error) {
-	for _, log := range receipt.Logs {
-		relative, count, covered, err := p.publicationIndex(event, log)
-		if err != nil {
-			return false, err
-		}
-		if covered && p.index-relative == span.Offset && count == span.Count {
-			return true, nil
-		}
-	}
-	return false, nil
+func (p frozenPosition) matchesReceipt(event abi.Event, r *types.Receipt) bool {
+	return slices.ContainsFunc(r.Logs, func(l *types.Log) bool { return p.matches(event, l) })
 }
 
 func canonicalReceipt(ctx context.Context, client *ethclient.Client, hash common.Hash) (*types.Receipt, error) {
@@ -253,8 +221,8 @@ func canonicalReceipt(ctx context.Context, client *ethclient.Client, hash common
 	return receipt, nil
 }
 
-func (a *account) lookupCarrier(ctx context.Context, o *publicationObservation, head *types.Header) (*verifiedCarrier, error) {
-	p := frozenPosition{o.Target.Address, o.BatchID, o.Index, o.VersionedHash}
+func (a *account) lookupCarrier(ctx context.Context, o *publicationObservation, head *types.Header) (*types.Receipt, error) {
+	p := o.frozenPosition()
 	contract, err := registryABI()
 	if err != nil {
 		return nil, err
@@ -294,7 +262,7 @@ func (a *account) lookupCarrier(ctx context.Context, o *publicationObservation, 
 // Give each known hash a turn before historical logs. If a lookup exhausts
 // a fresh round, resume after it. A later hash that got only the tail of a
 // round can retry first on the next one.
-func (a *account) knownRegistration(ctx context.Context, o *publicationObservation, p frozenPosition, event abi.Event, number *big.Int, s *carrierSearch) (*verifiedCarrier, error) {
+func (a *account) knownRegistration(ctx context.Context, o *publicationObservation, p frozenPosition, event abi.Event, number *big.Int, s *carrierSearch) (*types.Receipt, error) {
 	count := len(o.SignedVersions)
 	if known := o.Included; known != nil && !slices.Contains(o.SignedVersions, known.TxHash) {
 		count++
@@ -304,18 +272,17 @@ func (a *account) knownRegistration(ctx context.Context, o *publicationObservati
 	for i := start; i < count; i++ {
 		var err error
 		if i < len(o.SignedVersions) {
-			// The local signature already commits to the frozen Blob.
+			// The local signature already commits to the frozen group.
 			var receipt *types.Receipt
 			receipt, err = canonicalReceipt(ctx, a.client, o.SignedVersions[i])
 			if receipt != nil && err == nil && receipt.BlockNumber.Cmp(number) <= 0 {
-				ok, e := p.localReceipt(event, receipt, o.signedRange(receipt.TxHash))
-				if e != nil || ok {
-					return &verifiedCarrier{receipt, o.signedRange(receipt.TxHash), nil}, e
+				if p.matchesReceipt(event, receipt) {
+					return receipt, nil
 				}
 			}
 		} else {
 			known := o.Included
-			var receipt *verifiedCarrier
+			var receipt *types.Receipt
 			receipt, err = p.carrierReceipt(ctx, a.client, event, known.TxHash, known.BlockHash, number.Uint64())
 			if receipt != nil {
 				return receipt, nil
@@ -350,9 +317,11 @@ func (a *account) resumeSearch(ctx context.Context, o *publicationObservation, h
 	return o.Search, nil
 }
 
+var errCarrierUnavailable = errors.New("registered publication has no canonical carrier receipt")
+
 // Search newest first. Geth can enforce a smaller rpc.rangelimit than
 // the normal log window. Retry the same upper bound with a shorter page.
-func (a *account) searchRegistration(ctx context.Context, o *publicationObservation, p frozenPosition, event abi.Event, s *carrierSearch, checkedReceipts bool) (*verifiedCarrier, error) {
+func (a *account) searchRegistration(ctx context.Context, o *publicationObservation, p frozenPosition, event abi.Event, s *carrierSearch, checkedReceipts bool) (*types.Receipt, error) {
 	start := a.view.FromBlock
 	query := ethereum.FilterQuery{Addresses: []common.Address{p.registry}, Topics: [][]common.Hash{{event.ID}, {p.batch}}}
 	var lookupErr error
@@ -392,12 +361,12 @@ func (a *account) searchRegistration(ctx context.Context, o *publicationObservat
 	// A complete pass without proof must revisit missing receipts and
 	// any duplicate publications mined since the search began.
 	o.Search = nil
-	return nil, errors.Join(lookupErr, errors.New("registered publication has no canonical carrier receipt"))
+	return nil, errors.Join(lookupErr, errCarrierUnavailable)
 }
 
 // Leave time for overlapping carriers. Save the first timeout for a
 // full-window retry while continuing to look for a faster proof.
-func (p frozenPosition) searchPage(ctx context.Context, client *ethclient.Client, event abi.Event, s *carrierSearch, logs []types.Log) (*verifiedCarrier, error) {
+func (p frozenPosition) searchPage(ctx context.Context, client *ethclient.Client, event abi.Event, s *carrierSearch, logs []types.Log) (*types.Receipt, error) {
 	var lookupErr error
 	for i, entry := range logs {
 		if ctx.Err() != nil {
@@ -406,9 +375,7 @@ func (p frozenPosition) searchPage(ctx context.Context, client *ethclient.Client
 		if i < s.NextLog || entry.Removed {
 			continue
 		}
-		_, _, covered, err := p.publicationIndex(event, &entry)
-		if err != nil || !covered {
-			lookupErr = errors.Join(lookupErr, err)
+		if !p.matches(event, &entry) {
 			continue
 		}
 		lookup := ctx
@@ -434,7 +401,7 @@ func (p frozenPosition) searchPage(ctx context.Context, client *ethclient.Client
 	return nil, lookupErr
 }
 
-func (p frozenPosition) carrierReceipt(ctx context.Context, client *ethclient.Client, event abi.Event, hash, block common.Hash, through uint64) (*verifiedCarrier, error) {
+func (p frozenPosition) carrierReceipt(ctx context.Context, client *ethclient.Client, event abi.Event, hash, block common.Hash, through uint64) (*types.Receipt, error) {
 	receipt, err := canonicalReceipt(ctx, client, hash)
 	if err != nil || receipt == nil || receipt.BlockNumber.Uint64() > through || receipt.BlockHash != block {
 		return nil, err
@@ -449,7 +416,10 @@ func (p frozenPosition) carrierReceipt(ctx context.Context, client *ethclient.Cl
 	if pending || carrier.Hash() != hash || carrier.Type() != types.BlobTxType {
 		return nil, nil
 	}
-	return p.registeredReceipt(event, receipt, carrier.BlobHashes())
+	if !slices.Equal(carrier.BlobHashes(), p.hashes) || !p.matchesReceipt(event, receipt) {
+		return nil, nil
+	}
+	return receipt, nil
 }
 
 func (a *account) bitmap(ctx context.Context, o *publicationObservation, head *types.Header) (*big.Int, error) {
@@ -469,7 +439,11 @@ func (a *account) bitmap(ctx context.Context, o *publicationObservation, head *t
 	if err != nil {
 		return nil, err
 	}
-	return values[0].(*big.Int), nil
+	bitmap := values[0].(*big.Int)
+	if err := da.ValidateBitmap(len(o.BatchHashes), bitmap); err != nil {
+		return nil, fmt.Errorf("batch %s: %w", o.BatchID, err)
+	}
+	return bitmap, nil
 }
 
 func (a *account) archivePublication(ctx context.Context, archives dastore.Archives, tx *types.Transaction) error {
@@ -479,14 +453,14 @@ func (a *account) archivePublication(ctx context.Context, archives dastore.Archi
 		return err
 	}
 	for j := range sidecar.Blobs {
-		index := int(o.Index) + j
+		index := int(o.span().Offset) + j
 		if _, err = dastore.DecodeBlob(sidecar.Blobs[j][:], o.BatchHashes[index]); err != nil {
 			return fmt.Errorf("signed Batch %s Blob %d: %w", o.BatchID, index, err)
 		}
 	}
 	base := strings.TrimRight(a.Prepared, "/") + "/batches/" + o.BatchID.Hex()
 	return archives.Archive(ctx, o.Manifest, o.BatchID, o.BatchHashes, func(ctx context.Context, i int) ([]byte, error) {
-		if j := i - int(o.Index); j >= 0 && j < len(sidecar.Blobs) {
+		if j := i - int(o.span().Offset); j >= 0 && j < len(sidecar.Blobs) {
 			return sidecar.Blobs[j][:], nil
 		}
 		if a.Prepared == "" {
@@ -508,19 +482,19 @@ func isCompact(tx *types.Transaction) bool {
 }
 
 func (o *publicationObservation) frozenPublication(tx *types.Transaction) (*types.BlobTxSidecar, error) {
-	m, id, index, hashes := o.Manifest, o.BatchID, o.Index, o.BatchHashes
+	m, id, index, hashes := o.Manifest, o.BatchID, o.GroupIndex, o.BatchHashes
 	data := tx.Data()
 	got, err := m.ID()
 	sidecar := tx.BlobTxSidecar()
 	count := len(tx.BlobHashes())
 	if err != nil || got != id || m.VerifyBlobHashes(hashes) != nil ||
-		count == 0 || int(index)+count > len(hashes) || sidecar == nil || len(sidecar.Blobs) != count ||
-		!slices.Equal(tx.BlobHashes(), hashes[index:int(index)+count]) {
+		count == 0 || count != len(o.hashes()) || sidecar == nil || len(sidecar.Blobs) != count ||
+		!slices.Equal(tx.BlobHashes(), o.hashes()) {
 		return nil, errors.New("signed publication differs from frozen Batch")
 	}
-	expected, err := publicationData(m, hashes, index, count, isCompact(tx))
+	expected, err := publicationData(m, hashes, index, isCompact(tx))
 	if err != nil || !bytes.Equal(data, expected) {
-		return nil, errors.New("signed range proof differs from frozen Batch")
+		return nil, errors.New("signed group proof differs from frozen Batch")
 	}
 	return sidecar, nil
 }

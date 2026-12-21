@@ -11,6 +11,8 @@ import {
   sliceHex,
 } from "viem";
 import { parseProtocolJSON, stringifyProtocolJSON } from "../da/protocol-json.mjs";
+import { checkedEvent } from "../da/publication-events.mjs";
+import { blobGroupProof, groupBounds } from "../da/blob-coverage.mjs";
 import { batchID } from "../da/manifest.mjs";
 import { businessOwner } from "./accounts.mjs";
 
@@ -58,6 +60,24 @@ if (action === "fund") {
   assert.equal(tx.type, "eip4844");
   assert.equal(tx.to.toLowerCase(), route.address.toLowerCase());
   assert.equal(batchID(sliceHex(tx.input, 4, 4 + 8 * 32)), Intent.Publication.BatchID);
+  const ordered = read("batch").BlobVersionedHashes;
+  const { count } = groupBounds(ordered.length, 0);
+  assert.equal(tx.input.slice(0, 10), "0xd1951ee2");
+  assert.equal(BigInt(sliceHex(tx.input, 260, 292)), 0n);
+  assert.equal(BigInt(sliceHex(tx.input, 324, 356)), BigInt(blobGroupProof(ordered, 0).length));
+  assert.deepEqual(tx.blobVersionedHashes, ordered.slice(0, count));
+  assert.equal(receipt.logs.length, 2);
+  checkedEvent(receipt.logs[0], route.address, Intent.Publication.BatchID, "BatchRegistered");
+  assert.equal(
+    checkedEvent(
+      receipt.logs[1],
+      route.address,
+      Intent.Publication.BatchID,
+      "DAPublished",
+      ordered.length,
+    ).groupIndex,
+    0,
+  );
   assert.equal(tx.nonce, Number(before.nextNonce));
   assert.equal(tx.from.toLowerCase(), address.toLowerCase());
   assert.equal(receipt.status, "success");

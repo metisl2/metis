@@ -213,7 +213,7 @@ func TestDAFinalizedSync(t *testing.T) {
 	clock := func() time.Time { return now }
 	target := l1source.Anchor{Number: pub.ExecutionNumber + 2*LogWindow + 55, Execution: word(90)}
 	first, tail := daManifest(t, s, 1, 2), daManifest(t, s, 3, 5)
-	first.EncodedLength = da.BlobCapacity + 1
+	first.EncodedLength = 8*da.BlobCapacity + 1
 	for _, change := range []func(*da.BatchManifest){
 		func(m *da.BatchManifest) { m.ParentBlockID[0] ^= 1 },
 		func(m *da.BatchManifest) { m.LastBlockID[0] ^= 1 },
@@ -233,13 +233,70 @@ func TestDAFinalizedSync(t *testing.T) {
 	registered := func(m da.BatchManifest, block uint64) types.Log {
 		id, _ := m.ID()
 		raw, _ := m.ABIEncode()
-		data, _ := manifestLogArgs.Pack(raw)
+		data := raw
 		return types.Log{Address: s.route.Address, BlockNumber: block, Topics: []common.Hash{batchRegistered, id}, Data: data}
 	}
-	publication, _ := publicationLogArgs.Pack(uint32(1), uint32(1))
+	t.Run("unknown tail before registration", func(t *testing.T) {
+		worker := daTestSync(t, n, image, daTestDB(t), instance)
+		x := worker.da.index
+		hashes := make([]common.Hash, 12)
+		for i := range hashes {
+			hashes[i] = common.Hash{1, byte(i)}
+		}
+		for _, total := range []int{6, 9, 12} {
+			manifest := first
+			manifest.EncodedLength = uint64(total) * da.BlobCapacity
+			manifest.BlobHashesRoot = da.BlobHashRoot(hashes[:total])
+			reg := registered(manifest, 120)
+			id := reg.Topics[1]
+			hint := types.Log{Address: s.route.Address, BlockNumber: 122, Topics: []common.Hash{daPublished, id}, Data: word(1).Bytes()}
+			worker.discoverDA(t.Context(), hint)
+			if x.missing != 1 || x.pending[id] == nil || x.pending[id].Check || x.pending[id].Manifest.StartHeight != 0 {
+				t.Fatal("unbound publication granted evidence", total)
+			}
+			worker.discoverDA(t.Context(), reg)
+			if x.missing != 0 || !x.pending[id].Check || x.pending[id].Manifest != manifest {
+				t.Fatal("missing registration", total)
+			}
+			b, err := parseRegistered(reg, worker.route)
+			if err != nil {
+				t.Fatal(err)
+			}
+			offset, count, err := b.publicationSlice(hint)
+			if total == 6 {
+				if err == nil {
+					t.Fatal("accepted group 1 for six Blobs")
+				}
+				hint.BlockNumber++
+				worker.discoverDA(t.Context(), hint)
+				if x.pending[id].HintBlock != 122 {
+					t.Fatal("out of bounds hint refreshed discovery")
+				}
+				continue
+			}
+			if err != nil || offset != 6 || count != total-6 {
+				t.Fatal(total, offset, count, err)
+			}
+			lead := types.Log{BlockNumber: 121, Topics: hint.Topics, Data: word(0).Bytes()}
+			member := publicationMember{Register: reg, Blobs: []types.Log{lead, hint}}
+			carriers := map[l1Event]publicationCarrier{eventPoint(lead): {Hashes: hashes[:6]}, eventPoint(hint): {Hashes: hashes[6:9]}}
+			accept := types.Log{BlockNumber: 123}
+			_, _, err = b.verifyPublicationCoverage(member, accept, carriers)
+			if (err == nil) != (total == 9) {
+				t.Fatal("three-Blob tail", total, err)
+			}
+			if total == 12 {
+				carriers[eventPoint(hint)] = publicationCarrier{Hashes: hashes[6:]}
+				if _, _, err = b.verifyPublicationCoverage(member, accept, carriers); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+	})
+	publication := word(1).Bytes()
 	event := types.Log{Address: s.route.Address, BlockNumber: pub.ExecutionNumber + 1, Topics: []common.Hash{daPublished, id1}, Data: publication}
 	slots := checkpoint.PublicationProofSlots([]common.Hash{id1, id2})
-	words := map[common.Hash]common.Hash{word(5): s.route.Network, word(6): instance, slots[2]: word(2), slots[3]: word(1)}
+	words := map[common.Hash]common.Hash{word(5): s.route.Network, word(6): instance, slots[2]: word(448), slots[3]: word(1)}
 	var p checkpoint.AccountOpening
 	target.State, p = proxyOpening(t, s.route.Address, s.route.ProxyCodeHash, words, slots)
 	split := true
@@ -404,7 +461,7 @@ func TestDAFinalizedSync(t *testing.T) {
 	}
 	// Missing final event. Once the authenticated root changes the repair
 	// must continue even when there will be no further local or L1 heads.
-	words[slots[2]] = word(3)
+	words[slots[2]] = word(511)
 	target.Number++
 	target.Execution = word(91)
 	target.State, p = proxyOpening(t, s.route.Address, s.route.ProxyCodeHash, words, slots)
@@ -558,12 +615,20 @@ func TestDAFinalizedSync(t *testing.T) {
 		if v := worker.DAStatus(); v.Pending != 2 || v.Errors["proof"] != 0 || worker.view.DAFinalized != nil {
 			t.Fatal("accepted extra bit for 255 or missing bit for 256", v)
 		}
-		values[keys[3]] = full
+		low[0] = 0x0f // 252 positions, missing only the last complete group.
+		values[keys[3]] = low
 		anchor.Number, anchor.Execution = 151, word(78)
-		hint.BlockNumber = 151
-		hint.Data, _ = publicationLogArgs.Pack(uint32(255), uint32(1))
+		hint.BlockNumber, hint.Data = 151, word(42).Bytes()
 		worker.primary = source(hint)
 		step(61 * time.Second)
+		if v := worker.DAStatus(); v.Pending != 2 || v.Errors["proof"] != 0 || worker.view.DAFinalized != nil {
+			t.Fatal("incomplete 252-position publication advanced", v)
+		}
+		values[keys[3]] = full
+		anchor.Number, anchor.Execution = 152, word(79)
+		hint.BlockNumber = 152
+		worker.primary = source(hint)
+		step(62 * time.Second)
 		if v := worker.DAStatus(); v.Pending != 0 || worker.view.DAFinalized == nil || *worker.view.DAFinalized != local.Head() {
 			t.Fatal("failed to admit complete 256-position publication", v)
 		}
@@ -773,7 +838,7 @@ func TestDAStalledRepair(t *testing.T) {
 	clock := func() time.Time { return now }
 	first := l1Point{LogWindow + 100, word(7)}
 	next := l1Point{first.Number + 1, word(8)}
-	data, _ := publicationLogArgs.Pack(uint32(0), uint32(1))
+	data := word(0).Bytes()
 	repeat := func(at l1Point) types.Log {
 		return types.Log{Address: s.route.Address, BlockNumber: at.Number, Topics: []common.Hash{daPublished, at.Hash}, Data: data}
 	}

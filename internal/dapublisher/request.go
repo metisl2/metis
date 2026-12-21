@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"math/big"
 	"slices"
 
 	"github.com/cockroachdb/pebble/v2"
@@ -12,45 +14,47 @@ import (
 	"github.com/ethereum/go-ethereum/core/types"
 	"golang.org/x/sync/errgroup"
 
+	"github.com/metisl2/metis/da"
 	"github.com/metisl2/metis/txmanager"
 )
 
 type carrier struct {
-	blobRange
-	Publication blobRange   `json:"publication"`
+	BlobRange
+	GroupIndex  uint32      `json:"groupIndex"`
 	TxHash      common.Hash `json:"txHash"`
 	BlockNumber uint64      `json:"blockNumber"`
 	Local       bool        `json:"local"`
 }
 type publicationResult struct {
-	blobRange
+	*BlobRange
+	GroupIndex     *uint32     `json:"groupIndex,omitempty"`
 	BatchID        common.Hash `json:"batchID"`
 	State          string      `json:"state"`
 	AccountPending bool        `json:"accountPending"`
 	Covered        uint32      `json:"covered"`
 	Carriers       []carrier   `json:"carriers"`
-	Missing        []uint32    `json:"missing,omitempty"`
+	MissingGroups  []uint32    `json:"missingGroups,omitempty"`
+}
+
+func newResult(t Task) *publicationResult {
+	r := &publicationResult{BatchID: t.BatchID, State: "pending"}
+	if !t.All {
+		r.GroupIndex = &t.GroupIndex
+		r.MissingGroups = []uint32{t.GroupIndex}
+	}
+	return r
 }
 
 func (r *publicationResult) add(o *publicationObservation) {
-	r.Covered++
-	if n := len(r.Carriers); n != 0 {
-		prev := &r.Carriers[n-1]
-		if prev.TxHash == o.Included.TxHash && prev.Publication == o.Included.Publication && prev.end() == o.Index {
-			prev.Count++
-			return
-		}
-	}
-	r.Carriers = append(r.Carriers, carrier{blobRange{o.Index, 1}, o.Included.Publication, o.Included.TxHash, o.Included.BlockNumber, slices.Contains(o.SignedVersions, o.Included.TxHash)})
+	span := o.span()
+	r.Covered += span.Count
+	r.MissingGroups = slices.DeleteFunc(r.MissingGroups, func(g uint32) bool { return g == o.GroupIndex })
+	r.Carriers = append(r.Carriers, carrier{span, o.GroupIndex, o.Included.TxHash, o.Included.BlockNumber, slices.Contains(o.SignedVersions, o.Included.TxHash)})
 }
 
 func (a *account) pending(out io.Writer, t Task) {
 	if a.result == nil {
-		a.result = &publicationResult{BatchID: t.BatchID, blobRange: t.span()}
-		if t.All {
-			// Prepared has not yet established the size of the requested Batch.
-			a.result.Count = 0
-		}
+		a.result = newResult(t)
 	}
 	a.result.State = "pending"
 	if snapshot, err := a.manager.Snapshot(0, nil); err == nil {
@@ -61,122 +65,163 @@ func (a *account) pending(out io.Writer, t Task) {
 
 var errInvalidRange = errors.New("request exceeds frozen Batch")
 
-// Validate a range before exposing any prefix to the scheduler. A single
-// watch can be registered before Prepared is online, as in the worker.
-func (a *account) trackRequest(ctx context.Context, t *Task) error {
-	first := a.position(t.BatchID, t.Index)
-	if err := first.load(a.manager); err != nil {
-		return err
-	}
-	if !t.All && t.span().Count == 1 {
-		return first.saveTracked(a.manager, true)
-	}
-	if err := a.loadIndex(ctx, first); err != nil {
-		return err
-	}
-	if t.All {
-		t.Count = blobCount(first.BatchHashes)
-		t.All = false
-	}
-	if t.span().end() > blobCount(first.BatchHashes) {
-		return errInvalidRange
-	}
-	if !a.resident && a.permit != "" {
-		p, err := a.permissionFor(&t.Index)
-		if err != nil {
-			return err
-		}
-		if !p.covers(t.span().end() - 1) {
-			return errOutsidePermission
-		}
-	}
-	positions := []*publicationObservation{first}
-	for i := t.Index + 1; i < t.span().end(); i++ {
-		o := a.position(t.BatchID, i)
-		if err := o.load(a.manager); err != nil {
-			return err
-		}
-		o.bindIndex(first.Manifest, first.BatchHashes, first.PreparedAt)
-		positions = append(positions, o)
-	}
-	return savePositions(a.manager, positions, true)
-}
-
+// Permission is checked for every missing group before any new watches
+// become eligible for the resident worker. Covered groups are read-only.
 func (a *account) nextRequested(ctx context.Context, t *Task, n uint64, reconcileErr error) (*Task, error) {
-	if a.result == nil {
-		if t.All || t.Count > 1 {
-			if err := a.trackRequest(ctx, t); err != nil {
-				return nil, err
-			}
-		} else if a.permit != "" {
-			// Check even an already covered singleton before process can
-			// create a durable watch that a resident worker could resume.
-			if _, err := a.permissionFor(&t.Index); err != nil {
-				return nil, err
-			}
-		}
-	}
-	a.result = &publicationResult{BatchID: t.BatchID, blobRange: t.span(), State: "pending"}
-	if t.span().Count == 1 {
-		a.result.Missing = []uint32{t.Index}
-		return t, nil
-	}
 	if reconcileErr != nil {
 		return nil, reconcileErr
 	}
-	head := a.view.Head
-	mask, err := a.bitmap(ctx, a.position(t.BatchID, t.Index), head)
+	var required *uint32
+	if !t.All {
+		required = &t.GroupIndex
+	}
+	var permit Permission
+	var err error
+	if a.permit != "" {
+		permit, err = a.permissionFor(required)
+		if err != nil {
+			return nil, err
+		}
+	}
+	first := a.position(t.BatchID, t.GroupIndex)
+	if !t.All {
+		a.task = first
+	}
+	if err = first.load(a.manager); err != nil {
+		if errors.Is(err, errInvalidRange) {
+			err = errors.Join(err, first.saveTracked(a.manager, false))
+		}
+		return nil, err
+	}
+	if err = a.loadIndex(ctx, first); err != nil {
+		if !t.All {
+			if e := first.saveTracked(a.manager, !errors.Is(err, errInvalidRange)); e != nil {
+				return nil, e
+			}
+		}
+		return nil, err
+	}
+	total := len(first.BatchHashes)
+	end := t.GroupIndex + 1
+	span := first.span()
+	if t.All {
+		end = uint32(da.GroupCount(total)) // #nosec G115 -- verified Batch has at most 256 Blobs.
+		span = BlobRange{0, uint32(total)} // #nosec G115 -- verified Batch has at most 256 Blobs.
+	}
+	a.result = newResult(*t)
+	a.result.BlobRange = &span
+	a.result.MissingGroups = nil
+	for i := t.GroupIndex; i < end; i++ {
+		a.result.MissingGroups = append(a.result.MissingGroups, i)
+	}
+	mask, err := a.bitmap(ctx, first, a.view.Head)
 	if err != nil {
 		return nil, err
 	}
-	for i := t.Index; i < t.span().end(); i++ {
-		if mask.Bit(int(i)) == 0 {
-			a.result.Missing = append(a.result.Missing, i)
-		} else {
-			a.result.Covered++
+	missing, err := a.missingGroups(first, permit, mask)
+	if err != nil {
+		return nil, err
+	}
+	if err = a.checkCanonical(ctx, a.view.Head.Number.Uint64(), a.view.Head.Hash()); err != nil {
+		return nil, err
+	}
+	if err = first.saveIndex(a.manager); err != nil {
+		return nil, err
+	}
+	if len(missing) > 0 {
+		if err = savePositions(a.manager, missing, true); err != nil {
+			return nil, err
 		}
 	}
-	if len(a.result.Missing) > 0 {
-		a.confirmation = nil
-		start := a.result.Missing[0]
+	if err = a.confirmRequest(ctx, *t, end, mask); err != nil {
+		return nil, err
+	}
+	if len(missing) == 0 {
+		if len(a.result.MissingGroups) == 0 {
+			a.result.State = "included"
+		}
+		return nil, nil
+	}
+	return a.requestedNonce(t, n, missing[0].GroupIndex, end, mask)
+}
 
-		if r, e := a.manager.Record(n); e == nil {
-			pub := r.Intent.Publication
-			if pub == nil || pub.BatchID != t.BatchID || pub.Target != a.view.Key() || pub.Offset < t.Index || int(pub.Offset)+len(pub.VersionedHashes) > int(t.span().end()) {
-				return nil, txmanager.ErrBusy
+func (a *account) missingGroups(first *publicationObservation, permit Permission, mask *big.Int) ([]*publicationObservation, error) {
+	var missing []*publicationObservation
+	var denied []uint32
+	for _, g := range a.result.MissingGroups {
+		o := a.position(first.BatchID, g)
+		if err := o.load(a.manager); err != nil {
+			return nil, err
+		}
+		o.bindIndex(first.Manifest, first.BatchHashes, first.PreparedAt)
+		if !o.covered(mask) {
+			if a.permit != "" && !permit.covers(g) {
+				denied = append(denied, g)
 			}
-			start = pub.Offset
-		} else if !errors.Is(e, pebble.ErrNotFound) {
+			missing = append(missing, o)
+		}
+	}
+	if len(denied) > 0 {
+		return nil, fmt.Errorf("%w: groups %v", errOutsidePermission, denied)
+	}
+	return missing, nil
+}
+
+// A pending nonce blocks every other group, even after peer coverage.
+func (a *account) requestedNonce(t *Task, n uint64, start, end uint32, mask *big.Int) (*Task, error) {
+	if r, e := a.manager.Record(n); e == nil {
+		o, e := a.fromPublication(r.Intent.Publication)
+		if e != nil {
 			return nil, e
 		}
-		return &Task{BatchID: t.BatchID, Index: start, Count: t.span().end() - start}, nil
+		if o.BatchID != t.BatchID || o.GroupIndex < t.GroupIndex || o.GroupIndex >= end || o.covered(mask) {
+			if !t.All && a.task.Nonce != nil && *a.task.Nonce > n && mask.Sign() == 0 {
+				high, err := a.loadPositionForConfirmation(a.task)
+				if err != nil {
+					return nil, err
+				}
+				tx, err := high.Versions[len(high.Versions)-1].Request()
+				if err != nil {
+					return nil, err
+				}
+				if isCompact(tx) {
+					return nil, compactNonceGap(n, *a.task.Nonce)
+				}
+			}
+			return nil, txmanager.ErrBusy
+		}
+		start = o.GroupIndex
+	} else if !errors.Is(e, pebble.ErrNotFound) {
+		return nil, e
 	}
-	return nil, a.confirmRequest(ctx, *t)
+	return &Task{BatchID: t.BatchID, GroupIndex: start}, nil
 }
 
-// Only a single outstanding CLI request can reuse a verified prefix. Across
-// process restarts, the journaled observations are lookup hints again.
+// Only the current CLI request can reuse verified groups across timeouts.
+// A missing early group must not erase progress through later peer receipts.
 type confirmationProgress struct {
-	head      *types.Header
-	positions []*publicationObservation
+	head        *types.Header
+	positions   [da.MaxGroups]*publicationObservation
+	interrupted *publicationObservation
 }
 
-func (a *account) resumeConfirmation(ctx context.Context) ([]*publicationObservation, error) {
-	saved := a.confirmation
-	if saved == nil {
-		return nil, nil
-	}
-	first := saved.positions[0]
-	if first.Target != a.view.SettlementTarget || first.Network != a.view.Network || saved.head.Number.Cmp(a.view.Head.Number) > 0 {
-		return nil, nil
+func (a *account) validateConfirmation(ctx context.Context, saved *confirmationProgress, mask *big.Int) error {
+	if saved.head.Number.Cmp(a.view.Head.Number) > 0 {
+		return errViewChanged
 	}
 	// Receipt lookups can briefly observe another branch even when the
 	// sampled head is canonical again. A height can have only one hash.
 	blocks := map[uint64]common.Hash{saved.head.Number.Uint64(): saved.head.Hash()}
 	for _, o := range saved.positions {
+		if o == nil {
+			continue
+		}
+		if o.Target != a.view.SettlementTarget || o.Network != a.view.Network || !o.covered(mask) {
+			return errViewChanged
+		}
 		height, hash := o.Included.BlockNumber, o.Included.BlockHash
 		if previous, ok := blocks[height]; ok && previous != hash {
-			return nil, nil
+			return errViewChanged
 		}
 		blocks[height] = hash
 	}
@@ -188,123 +233,112 @@ func (a *account) resumeConfirmation(ctx context.Context) ([]*publicationObserva
 	for height, hash := range blocks {
 		checks.Go(func() error { return a.checkCanonical(checkCtx, height, hash) })
 	}
-	err := checks.Wait()
-	if errors.Is(err, errViewChanged) {
-		return nil, nil
-	}
-	return saved.positions, err
+	return checks.Wait()
 }
 
-func (a *account) confirmRequest(ctx context.Context, t Task) error {
-	a.result.Covered = 0
-	positions, err := a.resumeConfirmation(ctx)
-	if err != nil {
-		return err
+func (a *account) resumeConfirmation(ctx context.Context, mask *big.Int) (*confirmationProgress, error) {
+	progress := a.confirmation
+	if progress == nil {
+		return &confirmationProgress{head: a.view.Head}, nil
 	}
-	if saved := a.confirmation; saved != nil && len(positions) == 0 {
-		// The interrupted search may have advanced past a log on the
-		// temporary branch under the same anchor. Restart that page too.
-		if next := t.Index + uint32(len(saved.positions)); next < t.span().end() {
-			o := a.position(t.BatchID, next)
-			if err := o.load(a.manager); err != nil {
-				return err
-			}
-			if o.Search != nil {
-				o.Search = nil
-				if err := o.save(a.manager); err != nil {
-					return err
-				}
+	err := a.validateConfirmation(ctx, progress, mask)
+	if errors.Is(err, errViewChanged) {
+		if o := progress.interrupted; o != nil && o.Search != nil {
+			o.Search = nil
+			if err := o.save(a.manager); err != nil {
+				return nil, err
 			}
 		}
+		progress = &confirmationProgress{}
+	} else if err != nil {
+		return nil, err
 	}
 	a.confirmation = nil
-	for _, o := range positions {
-		a.result.add(o)
-	}
-	progress := &confirmationProgress{a.view.Head, positions}
-	err = a.verifyCarriers(ctx, t, progress)
-	if err != nil && (!errors.Is(err, context.DeadlineExceeded) || len(progress.positions) == 0) {
-		return err
-	}
-	// A timed-out prefix is useful for the next round but cannot complete
-	// the request. Write it as active watches before returning to poll.
-	if saveErr := savePositions(a.manager, progress.positions, true); saveErr != nil {
-		return saveErr
-	}
-	if err != nil {
-		a.confirmation = progress
-		return err
-	}
-	a.task = progress.positions[0]
-	a.positions = progress.positions
-	a.result.State = "included"
-	return nil
+	progress.head = a.view.Head
+	progress.interrupted = nil
+	return progress, nil
 }
 
-func (a *account) verifyCarriers(ctx context.Context, t Task, progress *confirmationProgress) error {
-	head := progress.head
-	var receipt *verifiedCarrier
-	var round txmanager.Record
-	var nonce uint64
-	var err error
-	for i := t.Index + a.result.Covered; i < t.span().end(); i++ {
-		o := a.position(t.BatchID, i)
+func (a *account) confirmRequest(ctx context.Context, t Task, end uint32, mask *big.Int) error {
+	progress, err := a.resumeConfirmation(ctx, mask)
+	if err != nil {
+		return err
+	}
+	for g := t.GroupIndex; g < end; g++ {
+		if progress.positions[g] != nil {
+			continue
+		}
+		o := a.position(t.BatchID, g)
 		if err := o.load(a.manager); err != nil {
 			return err
 		}
-		// A replacement may have won after its broadcast was journaled
-		// but before the watches learned its hash. Read each shared round
-		// once and try its local receipts before searching for a peer.
-		if o.Nonce != nil {
-			if round.Intent.Publication == nil || nonce != *o.Nonce {
-				nonce = *o.Nonce
-				round, err = a.manager.Record(nonce)
-				if err != nil {
-					return err
-				}
-			}
-			if o.matches(round.Intent.Publication) {
-				o.adopt(nonce, round)
-			}
+		if !o.covered(mask) {
+			continue
 		}
-		if !receipt.covers(o) {
-			receipt, err = a.lookupCarrier(ctx, o, head)
-			if err != nil {
-				return errors.Join(err, o.save(a.manager))
+		a.task = o
+		found, err := a.confirmGroup(ctx, o)
+		if err != nil {
+			if errors.Is(err, context.DeadlineExceeded) {
+				progress.interrupted = o
+				a.confirmation = progress
 			}
-		}
-		if receipt == nil {
-			return errViewChanged
-		}
-		if err := o.recordCarrier(receipt); err != nil {
 			return err
 		}
-		progress.positions = append(progress.positions, o)
-		a.result.add(o)
+		if found {
+			progress.positions[g] = o
+		}
 	}
-	return a.checkCanonical(ctx, head.Number.Uint64(), head.Hash())
-}
-
-func (v *verifiedCarrier) covers(o *publicationObservation) bool {
-	if v == nil || o.Index < v.span.Offset || o.Index >= v.span.end() {
-		return false
+	// Commit the report only after checking every source, including those
+	// read in this round. A timeout must never expose speculative carriers.
+	if err := a.validateConfirmation(ctx, progress, mask); err != nil {
+		return err
 	}
-	if v.peerHashes == nil {
-		return slices.Contains(o.SignedVersions, v.TxHash) && o.signedRange(v.TxHash) == v.span
+	if err := a.checkCanonical(ctx, a.view.Head.Number.Uint64(), a.view.Head.Hash()); err != nil {
+		return err
 	}
-	// Preserve local receipt priority when a peer overlaps a local attempt.
-	return len(o.SignedVersions) == 0 && v.peerHashes[o.Index-v.span.Offset] == o.VersionedHash
-}
-
-func (o *publicationObservation) recordCarrier(receipt *verifiedCarrier) error {
-	if receipt == nil {
-		o.reconcile(nil)
-		return nil
+	for _, o := range progress.positions {
+		if o != nil {
+			a.result.add(o)
+		}
 	}
-	if slices.Contains(o.SignedVersions, receipt.TxHash) && receipt.span != o.signedRange(receipt.TxHash) {
-		return errors.New("local carrier event differs from frozen publication")
-	}
-	o.reconcile(receipt.Receipt)
-	o.Included.Publication = receipt.span
 	return nil
+}
+
+func (a *account) confirmGroup(ctx context.Context, o *publicationObservation) (bool, error) {
+	r, err := a.loadPositionForConfirmation(o)
+	if err != nil {
+		return false, err
+	}
+	receipt, err := a.lookupCarrier(ctx, o, a.view.Head)
+	if err != nil {
+		return false, errors.Join(err, o.save(a.manager))
+	}
+	if receipt == nil {
+		return false, nil
+	}
+	o.reconcile(receipt)
+	if o.Nonce != nil && r.Included == nil {
+		if _, err = a.observePending(ctx, *o.Nonce, r); err != nil {
+			return false, err
+		}
+	}
+	if err = a.verifyLocalCoverage(ctx, r); err != nil {
+		return false, err
+	}
+	return true, o.save(a.manager)
+}
+
+func (a *account) loadPositionForConfirmation(o *publicationObservation) (txmanager.Record, error) {
+	if o.Nonce == nil {
+		return txmanager.Record{}, nil
+	}
+	r, err := a.manager.Record(*o.Nonce)
+	if err != nil {
+		return r, err
+	}
+	if !o.matches(r.Intent.Publication) {
+		return r, txmanager.ErrBusy
+	}
+	o.adopt(*o.Nonce, r)
+	return r, nil
 }

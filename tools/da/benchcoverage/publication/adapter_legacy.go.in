@@ -1,0 +1,16 @@
+package main
+
+import (
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/metisl2/metis/da"
+)
+
+func publicationArgs(hashes []common.Hash, start, count int) (uint32, uint64, []common.Hash) {
+	return uint32(start), da.PackTotalAndOffset(uint32(len(hashes)), uint32(start)), must(da.BlobRangeProof(hashes, start, count))
+}
+func registrationData(raw []byte) []byte {
+	return append(append(hash(32).Bytes(), hash(256).Bytes()...), raw...)
+}
+func publicationEvent(start, count int) []byte {
+	return append(hash(int64(start)).Bytes(), hash(int64(count)).Bytes()...)
+}

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.39;
 
-import {Test} from "forge-std/Test.sol";
+import {GroupVectors} from "./GroupVectors.sol";
 import {L1Settlement} from "../contracts/l1/L1Settlement.sol";
 import {
     BatchManifest,
@@ -15,16 +15,15 @@ import {
 
 import {
     blobRoot,
-    reconstructBlobRoot,
+    groupProofRoot,
     InvalidBlobRangeProof,
-    BLOB_LEAF,
-    BLOB_NODE,
-    packTotalAndOffset,
-    unpackTotalAndOffset
+    groupLeaf,
+    packTotalAndGroupIndex,
+    unpackTotalAndGroupIndex
 } from "../contracts/l1/BlobCoverage.sol";
 
 /// @dev Checks batch identifiers and Blob ranges against shared vectors.
-contract BatchManifestTest is Test {
+contract BatchManifestTest is GroupVectors {
     function readManifest(string memory json, string memory key) private pure returns (BatchManifest memory) {
         return BatchManifest({
             networkInstanceId: vm.parseJsonBytes32(json, string.concat(key, ".networkInstanceId")),
@@ -71,26 +70,20 @@ contract BatchManifestTest is Test {
 
     function testPublicationCalldata() public view {
         string memory calls = vm.readFile("../spec/testvectors/da/manifest-abi.json");
-        string memory ranges = vm.readFile("../spec/testvectors/da/merkle-range.json");
-        uint256[3] memory indices = [uint256(0), 7, 8];
-        for (uint256 i; i < indices.length; ++i) {
+        string memory ranges = vm.readFile("../spec/testvectors/da/merkle-group.json");
+        for (uint256 i; i < 4; ++i) {
             string memory row = string.concat(".publications[", vm.toString(i), "]");
-            string memory input = string.concat(".boundaries[", vm.toString(indices[i]), "]");
             BatchManifest memory m = abi.decode(vm.parseJsonBytes(calls, string.concat(row, ".abi")), (BatchManifest));
-            bytes32[] memory proof = vm.parseJsonBytes32Array(ranges, string.concat(input, ".proof"));
-            uint32 offset = uint32(vm.parseJsonUint(ranges, string.concat(input, ".offset")));
-            uint32 total = uint32(vm.parseJsonUint(ranges, string.concat(input, ".total")));
-            uint64 span = packTotalAndOffset(total, offset);
-            assertEq(total, vm.parseJsonUint(calls, string.concat(row, ".total")));
-            assertEq(offset, vm.parseJsonUint(calls, string.concat(row, ".offset")));
-            assertEq(
-                vm.parseJsonUint(ranges, string.concat(input, ".count")),
-                vm.parseJsonUint(calls, string.concat(row, ".count"))
-            );
+            uint32 g = uint32(vm.parseJsonUint(calls, string.concat(row, ".groupIndex")));
+            uint32 total = uint32(vm.parseJsonUint(calls, string.concat(row, ".total")));
+            bytes32[] memory proof = vectorProof(ranges, total, g);
+            uint64 span = packTotalAndGroupIndex(total, g);
+            assertEq(vm.parseJsonUint(calls, string.concat(row, ".offset")), 6 * g);
+            assertEq(vm.parseJsonUint(calls, string.concat(row, ".count")), total - 6 * g < 6 ? total - 6 * g : 6);
             assertEq(batchId(m), vm.parseJsonBytes32(calls, string.concat(row, ".batchID")));
-            assertEq(span, vm.parseJsonUint(calls, string.concat(row, ".blobRange")));
+            assertEq(span, vm.parseJsonUint(calls, string.concat(row, ".totalAndGroupIndex")));
             assertEq(
-                abi.encodeCall(L1Settlement.publishDA, (m, offset, proof)),
+                abi.encodeCall(L1Settlement.publishDA, (m, g, proof)),
                 vm.parseJsonBytes(calls, string.concat(row, ".full"))
             );
             assertEq(
@@ -113,114 +106,43 @@ contract BatchManifestTest is Test {
         BatchManifest memory reframed = readManifest(json, ".ReframedManifest");
         assertEq(blobRoot(vm.parseJsonBytes32Array(json, ".ReframedBlobVersionedHashes")), reframed.blobHashesRoot);
         assertEq(reframed.replayCommitment, m.replayCommitment);
-        assertEq(batchId(reframed), 0xe9ad90897d97b2306204d6149c690d1b0a1930a1084610f683aae7b651bb7e95);
+        assertEq(batchId(reframed), 0x22cc3d72f63d27c05250717023e0db5f00a876bde809ce3269ec259484f44eb6);
         assertNotEq(batchId(reframed), expected);
     }
 
-    function checkRange(bytes32 root, uint256 total, uint256 offset, uint256 count, bytes32[] calldata proof)
-        external
-        view
-    {
-        if (root != reconstructBlobRoot(total, offset, count, proof)) revert InvalidBlobRangeProof();
+    function checkProof(bytes32 root, uint256 total, uint256 g, bytes32 leaf, bytes32[] calldata proof) external pure {
+        if (groupProofRoot(total, g, leaf, proof) != root) revert InvalidBlobRangeProof();
     }
 
-    function testMerkleRangeVector() public {
-        string memory v = vm.readFile("../spec/testvectors/da/merkle-range.json");
-        bytes32[] memory hashes = vm.parseJsonBytes32Array(v, ".hashes");
-        bytes32 root = vm.parseJsonBytes32(v, ".root");
-        bytes32[] memory proof = vm.parseJsonBytes32Array(v, ".proof");
-        uint256 offset = vm.parseJsonUint(v, ".offset");
-        uint256 count = vm.parseJsonUint(v, ".count");
-        assertEq(blobRoot(hashes), root);
-        bytes32[] memory part = new bytes32[](count);
-        for (uint256 i; i < count; ++i) part[i] = hashes[offset + i];
-        vm.blobhashes(part);
-        this.checkRange(root, hashes.length, offset, count, proof);
-        (proof[0], proof[1]) = (proof[1], proof[0]);
-        vm.expectRevert(InvalidBlobRangeProof.selector);
-        this.checkRange(root, hashes.length, offset, count, proof);
-    }
-
-    function testMerkleRangeBoundaryVectors() public {
-        string memory v = vm.readFile("../spec/testvectors/da/merkle-range.json");
+    function testGroupVectors() public {
+        string memory v = vm.readFile("../spec/testvectors/da/merkle-group.json");
         bytes32[] memory samples = vm.parseJsonBytes32Array(v, ".hashes");
-        uint256 rows = vm.parseJsonArrayLength(v, ".boundaries");
-        bool maximum;
+        uint256 rows = vm.parseJsonArrayLength(v, ".cases");
         for (uint256 row; row < rows; ++row) {
-            string memory key = string.concat(".boundaries[", vm.toString(row), "]");
+            string memory key = string.concat(".cases[", vm.toString(row), "]");
             uint256 total = vm.parseJsonUint(v, string.concat(key, ".total"));
+            uint256 g = vm.parseJsonUint(v, string.concat(key, ".groupIndex"));
             uint256 offset = vm.parseJsonUint(v, string.concat(key, ".offset"));
             uint256 count = vm.parseJsonUint(v, string.concat(key, ".count"));
             bytes32 root = vm.parseJsonBytes32(v, string.concat(key, ".root"));
             bytes32[] memory proof = vm.parseJsonBytes32Array(v, string.concat(key, ".proof"));
             bytes32[] memory hashes = new bytes32[](total);
-            for (uint256 i; i < total; ++i) hashes[i] = samples[i % 63];
+            for (uint256 i; i < total; ++i) hashes[i] = samples[i];
             assertEq(blobRoot(hashes), root);
-            bytes32[] memory part = new bytes32[](count);
-            for (uint256 i; i < count; ++i) part[i] = hashes[offset + i];
-            vm.blobhashes(part);
-            this.checkRange(root, total, offset, count, proof);
-            if (total == 193 && offset == 127 && count == 2) {
-                assertEq(proof.length, 14);
-                maximum = true;
-            }
-            if (total == 6 || (total == 7 && offset == 3)) {
-                part[count - 1] ^= bytes32(uint256(1));
-                vm.blobhashes(part);
+            bytes32 leaf = groupLeaf(g, hashes, offset, count);
+            assertEq(leaf, vm.parseJsonBytes32(v, string.concat(key, ".leaf")));
+            this.checkProof(root, total, g, leaf, proof);
+            if (proof.length > 1) {
+                (proof[0], proof[1]) = (proof[1], proof[0]);
                 vm.expectRevert(InvalidBlobRangeProof.selector);
-                this.checkRange(root, total, offset, count, proof);
-                if (total == 7) {
-                    part[count - 1] = hashes[offset + count - 1];
-                    vm.blobhashes(part);
-                    (proof[0], proof[1]) = (proof[1], proof[0]);
-                    vm.expectRevert(InvalidBlobRangeProof.selector);
-                    this.checkRange(root, total, offset, count, proof);
-                }
+                this.checkProof(root, total, g, leaf, proof);
             }
         }
-        assertTrue(maximum);
     }
 
-    function testTotalAndOffsetEncoding() public pure {
-        assertEq(packTotalAndOffset(1, 0), 0x0000000100000000);
-        assertEq(packTotalAndOffset(12, 6), 0x0000000c00000006);
-        assertEq(packTotalAndOffset(256, 255), 0x00000100000000ff);
-    }
-
-    function testFuzzTotalAndOffset(uint32 total, uint32 offset) public pure {
-        (uint32 t, uint32 o) = unpackTotalAndOffset(packTotalAndOffset(total, offset));
+    function testFuzzTotalAndGroupIndex(uint32 total, uint32 g) public pure {
+        (uint32 t, uint32 index) = unpackTotalAndGroupIndex(packTotalAndGroupIndex(total, g));
         assertEq(t, total);
-        assertEq(o, offset);
-    }
-
-    function testIrregularSibling() public {
-        bytes32[] memory hashes = new bytes32[](7);
-        for (uint256 i; i < 7; ++i) hashes[i] = bytes32((1 << 248) + i);
-        bytes32[] memory part = new bytes32[](4);
-        for (uint256 i; i < 4; ++i) part[i] = hashes[i];
-        vm.blobhashes(part);
-        bytes32[] memory split = new bytes32[](2);
-        split[0] = keccak256(
-            abi.encode(
-                BLOB_NODE,
-                keccak256(abi.encode(BLOB_LEAF, uint32(4), hashes[4])),
-                keccak256(abi.encode(BLOB_LEAF, uint32(5), hashes[5]))
-            )
-        );
-        split[1] = keccak256(abi.encode(BLOB_LEAF, uint32(6), hashes[6]));
-        bytes32[] memory proof = new bytes32[](1);
-        proof[0] = keccak256(abi.encode(BLOB_NODE, split[0], split[1]));
-        bytes32 root = blobRoot(hashes);
-        this.checkRange(root, 7, 0, 4, proof);
-        vm.expectRevert(InvalidBlobRangeProof.selector);
-        this.checkRange(root, 7, 0, 4, split);
-        // The original three-position vector bound a different tree to these same leaves.
-        part = new bytes32[](2);
-        part[0] = hashes[0];
-        part[1] = hashes[1];
-        vm.blobhashes(part);
-        proof[0] = keccak256(abi.encode(BLOB_LEAF, uint32(2), hashes[2]));
-        vm.expectRevert(InvalidBlobRangeProof.selector);
-        this.checkRange(0x4ccfa982268d98f74444933dcf17a3446aa5c150242aff9f49d96caf0395a16b, 3, 0, 2, proof);
+        assertEq(index, g);
     }
 }

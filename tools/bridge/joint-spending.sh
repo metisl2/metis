@@ -32,7 +32,7 @@ jq --arg status "$status" --arg archive "$METIS_DA_ARCHIVE_CONFIG" --arg api "ht
 rpc=$(jq -er .RPC "$config")
 sender=$(jq -er .Domain.Sender "$config")
 nonce=$(cast nonce "$sender" --block pending --rpc-url "$rpc")
-for i in 1 2; do "$bin" publisher enqueue "$id" --index 0 --config "$config" >/dev/null; done
+for i in 1 2; do "$bin" publisher enqueue "$id" --group 0 --config "$config" >/dev/null; done
 start_low(){
   "$bin" publisher run --config "$config" --permission "$work/publication-permit.json" >> "$run/publisher.log" 2>&1 &
   worker=$!

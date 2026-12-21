@@ -11,6 +11,8 @@ This crate authenticates complete Ethereum Blobs, recovers DA codec V1 Canonical
 
 ## Reproduction
 
+Reconstruct the Manifest root from groups of six ordered versioned hashes including a short final group. Publication proofs open one group using up to six siblings in leaf-to-root order. Archived registration values are the raw 256-byte Manifest. Replay checks exact group extents and Blob gas against the frozen calls.
+
 Run `cargo test --locked -p metis-da-blob` from the repository root to check the [shared DA vectors](../../spec/testvectors/da). For a development settlement export, run the following command with its JSON inputs and the concatenated full Blobs in Batch and position order.
 
 ```sh

@@ -42,12 +42,31 @@ def settlement(scheme, fork):
         "runtime bytes, SHA256",
         hashlib.sha256(runtime).hexdigest(),
     )
-    for entry in artifact["abi"]:
-        if entry.get("name") == "publishDACompact":
-            param = entry["inputs"][1]
-            assert param["name"] == ("blobRange" if scheme == "A" else "totalAndOffset")
-            param["name"] = "totalAndOffset"
-    return artifact["methodIdentifiers"], layout, artifact["abi"]
+    abi = artifact["abi"]
+    legacy = scheme == "A"
+
+    def take(name):
+        (entry,) = (e for e in abi if e.get("name") == name)
+        return entry
+
+    full, compact = take("publishDA"), take("publishDACompact")
+    for fn, old, new in [(full, "offset", "groupIndex"), (compact, "totalAndOffset", "totalAndGroupIndex")]:
+        _, index, proof = fn["inputs"]
+        assert index["name"] == (old if legacy else new)
+        assert proof["name"] == ("rangeProof" if legacy else "proof")
+        index["name"], proof["name"] = new, "proof"
+
+    def param(name, typ, indexed=False):
+        return dict(name=name, type=typ, internalType=typ, indexed=indexed)
+
+    manifest = param("manifest", "bytes") if legacy else dict(full["inputs"][0], indexed=False)
+    published = [param("offset", "uint32"), param("count", "uint32")] if legacy else [param("groupIndex", "uint32")]
+    for name, args in [("BatchRegistered", [manifest]), ("DAPublished", published)]:
+        event = take(name)
+        assert event == dict(name=name, type="event", anonymous=False,
+                             inputs=[param("batchID", "bytes32", True), *args])
+        abi.remove(event)
+    return artifact["methodIdentifiers"], layout, abi
 
 
 sizes = [
@@ -98,32 +117,52 @@ def proof_nodes(data):
     return nodes
 
 
-def events(row):
-    # BatchID and the last Manifest word depend on the tree. The driver
-    # checks those against the local Manifest before writing each receipt.
-    logs = row["Receipt"]["logs"]
-    return [
-        (
-            log["address"],
-            log["topics"][0],
-            log["data"] if i == len(logs) - 1 else log["data"][:-64],
-        )
-        for i, log in enumerate(logs)
-    ]
+signatures = {
+    "A": ("0xfd1c057f9153ed68fab30ea866c76b2fe3cbb3530a232982f8de0410a9c5f845",
+          "0x903aabc8d743e961babce11cc62a667d04baa0c6b443455b53efa09b88a70227"),
+    "C": ("0x38730cf6c4e8602cd3f6b76b5f4264af8471233dc5fe864821bc615b962d72d8",
+          "0x44c207bde63c45d62caa42243d893ad84f973408cf3ebad54bca32556f184cda"),
+}
+
+
+def word(value):
+    return value.to_bytes(32, "big")
+
+
+def events(row, scheme, n):
+    registration, publication = signatures[scheme]
+    normalized = []
+    receipt = row["Receipt"]
+    for log in receipt["logs"]:
+        topic, batch = log["topics"]
+        assert batch == row["BatchID"] and log["address"] == row["Registry"]
+        raw = bytes.fromhex(log["data"][2:])
+        if topic == registration:
+            if scheme == "A":
+                assert raw[:64] == word(32) + word(256)
+                raw = raw[64:]
+            assert len(raw) == 256 and raw == bytes.fromhex(row["Data"][2:])[4:260]
+            normalized.append(("register", log["address"], raw[:224]))
+        else:
+            assert topic == publication
+            start, count = row["Offset"], row["Count"]
+            if scheme == "A":
+                assert raw == word(start) + word(count)
+            else:
+                g = int.from_bytes(raw, "big")
+                assert raw == word(g) and 6 * g == start < n and min(6, n - start) == count
+            normalized.append(("publish", log["address"], start, count))
+    return normalized
 
 
 def schedule(scenario, n):
     if scenario == "reorg":
-        part = (63, 2) if n == 255 else (61, 6)
-        return [(0, 6), part, part]
-    if scenario == "maxproof":
-        return [(127, 2)]
-    if scenario == "missing":
+        return [(0, 6), (6, 6), (6, 6)]
+    if scenario in ("maxproof", "missing", "frozen"):
         return [(6, 6)]
     if scenario == "sparse":
-        return [(12, 2), (3, 1)]
-    limit = 2 if scenario == "limit2" else 6
-    return [(i, min(limit, n - i)) for i in range(0, n, limit)]
+        return [(12, 6), (0, 6)]
+    return [(i, min(6, n - i)) for i in range(0, n, 6)]
 
 
 with (
@@ -132,10 +171,10 @@ with (
 ):
     tx = csv.writer(txfile, lineterminator="\n")
     tx.writerow(
-        "fork upgrades scenario n scheme sequence offset count path canonical execution blob bytes zeros nonzeros nodes bitmap hash".split()
+        "fork upgrades scenario n scheme sequence offset count path canonical execution blob bytes zeros nonzeros nodes bitmap hash registrationDataGas publicationDataGas".split()
     )
     summary = csv.writer(batches, lineterminator="\n")
-    fields = "txs registration fullContinuation compact total bytes zeros nonzeros nodes blob".split()
+    fields = "txs registration fullContinuation compact total bytes zeros nonzeros nodes blob registrationDataGas publicationDataGas".split()
     summary.writerow(
         [
             "fork",
@@ -154,8 +193,12 @@ with (
         assert [(row["Offset"], row["Count"]) for row in items] == schedule(
             key[2], key[3]
         )
+        ordered = json.loads(Path(f"batches/{key[3]}.json").read_text())["BlobVersionedHashes"]
         values = dict.fromkeys(fields, 0)
+        bitmap = 0
         for i, item in enumerate(items):
+            if key[2] == "reorg" and i == 2:
+                bitmap = 0
             receipt = item["Receipt"]
             data = bytes.fromhex(item["Data"][2:])
             missing = key[2] == "missing"
@@ -164,16 +207,29 @@ with (
             )
             assert data[:4].hex() == ("cd12ea18" if compact else "d1951ee2")
             nodes = proof_nodes(data)
+            n = key[3]
+            index = item["Offset"] if scheme == "A" else item["Offset"] // 6
             if compact:
-                assert (
-                    int.from_bytes(data[36:68], "big") == key[3] << 32 | item["Offset"]
-                )
+                assert data[36:100] == word(n << 32 | index) + word(96)
+            else:
+                assert data[228:260] == bytes.fromhex(item["Root"][2:])
+                assert data[260:324] == word(index) + word(320)
+            proof = item["Proof"] or []
+            assert nodes == len(proof)
+            assert data[132 if compact else 356:] == b"".join(bytes.fromhex(h[2:]) for h in proof)
             if scheme == "C":
-                assert nodes <= 14
+                assert nodes <= 6
                 if key[2] == "maxproof":
-                    assert nodes == 14
-            assert all(log["topics"][1] == item["BatchID"] for log in receipt["logs"])
+                    assert nodes == 6
+            expected = [] if missing else (["publish"] if bitmap else ["register", "publish"])
+            assert [e[0] for e in events(item, scheme, n)] == expected
+            if not missing:
+                bitmap |= ((1 << item["Count"]) - 1) << item["Offset"]
+            assert int(item["Bitmap"], 16) == bitmap
             assert item["BatchID"] == items[0]["BatchID"]
+            assert item["Root"] == items[0]["Root"]
+            assert len(item["Hashes"]) == item["Count"]
+            assert item["Hashes"] == ordered[item["Offset"]:item["Offset"] + item["Count"]]
             assert item["ZeroBytes"] == data.count(0)
             assert receipt["type"] == "0x3" and int(receipt["status"], 16) == int(
                 not missing
@@ -195,6 +251,8 @@ with (
             assert gas <= (300000 if key[0] == "osaka" else 400000)
             assert blob == item["Count"] * 131072
             canonical = key[2] != "reorg" or i == 2
+            registration_gas = 8 * (320 if scheme == "A" else 256) if len(expected) == 2 else 0
+            publication_gas = 8 * (64 if scheme == "A" else 32) if expected else 0
             tx.writerow(
                 [
                     *key,
@@ -212,6 +270,8 @@ with (
                     nodes,
                     item["Bitmap"],
                     receipt["transactionHash"],
+                    registration_gas,
+                    publication_gas,
                 ]
             )
             if canonical and not missing:
@@ -223,8 +283,11 @@ with (
                 values["nonzeros"] += len(data) - data.count(0)
                 values["nodes"] += nodes
                 values["blob"] += blob
+                values["registrationDataGas"] += registration_gas
+                values["publicationDataGas"] += publication_gas
         return items, values
 
+    paired = 0
     for fork in ("osaka", "amsterdam"):
         original, layout, abi = settlement("A", fork)
         current, new_layout, new_abi = settlement("C", fork)
@@ -237,7 +300,7 @@ with (
                 scenarios = ["normal"]
                 if n == 19:
                     scenarios.append("missing")
-                    scenarios += ["limit2", "sparse", "competition"]
+                    scenarios += ["sparse", "competition"]
                 if n == 193:
                     scenarios.append("maxproof")
                 if n in (133, 193, 255):
@@ -256,6 +319,7 @@ with (
                                 "Hashes",
                                 "Bitmap",
                                 "Sender",
+                                "Registry",
                                 "Nonce",
                             ]
                         )
@@ -264,15 +328,11 @@ with (
                         if old[:4].hex() == "d1951ee2":
                             assert old[4:228] == new[4:228]
                         else:
-                            assert old[4:100] == new[4:100]
+                            assert old[4:36] == new[4:36]
                         delta = proof_nodes(old) - proof_nodes(new)
-                        assert delta >= 0 and len(old) - len(new) == 32 * delta
-                        if n & (n - 1) == 0:
-                            assert old == new and x["BatchID"] == y["BatchID"]
-                        else:
-                            assert x["BatchID"] != y["BatchID"]
-
-                        assert events(x) == events(y)
+                        assert len(old) - len(new) == 32 * delta
+                        assert x["BatchID"] != y["BatchID"] and x["Root"] != y["Root"]
+                        assert events(x, "A", n) == events(y, "C", n)
                     if scenario == "missing":
                         continue
                     if scenario == "reorg":
@@ -288,6 +348,9 @@ with (
                     if scenario == "normal":
                         assert int(right[-1]["Bitmap"], 16) == (1 << n) - 1
 
+                    assert a["registrationDataGas"] - c["registrationDataGas"] == 512
+                    assert a["publicationDataGas"] - c["publicationDataGas"] == 256 * c["txs"]
+                    paired += 1
                     diff = a["total"] - c["total"]
                     summary.writerow(
                         [
@@ -298,6 +361,11 @@ with (
                             round(100 * diff / a["total"], 4),
                         ]
                     )
+
+    assert paired == 120
+    for scheme in "AC":
+        for n in (193, 255):
+            costs(("amsterdam", 16, "frozen", n), scheme)
 
 # These executions are recovery checks, excluded from the paired cost totals.
 for scheme in "AC":
@@ -312,10 +380,13 @@ for scheme in "AC":
         assert before["transactionHash"] == after["transactionHash"]
         assert before["type"] == after["type"] == "0x3"
         assert before["status"] == after["status"] == "0x1"
-        assert len(before["logs"]) == 1 and len(after["logs"]) == 2
+        assert [e[0] for e in events(original, scheme, n)] == ["publish"]
+        assert [e[0] for e in events(retry, scheme, n)] == ["register", "publish"]
+        assert int(retry["Bitmap"], 16) == 63 << 6
+        assert int(after["blobGasUsed"], 16) == 6 * 131072
         assert all(
             original[k] == retry[k]
-            for k in ["Offset", "Count", "Hashes", "Data", "BatchID"]
+            for k in ["Offset", "Count", "Hashes", "Data", "BatchID", "Registry", "Root", "Proof", "Nonce", "Sender"]
         )
         assert int(after["gasUsed"], 16) <= 300000
         print(

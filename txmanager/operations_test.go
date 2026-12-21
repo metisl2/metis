@@ -96,7 +96,7 @@ func (absentPublication) TransactionByHash(context.Context, common.Hash) (*types
 func TestRetirementAfterExternalReorg(t *testing.T) {
 	local := common.Hash{1}
 	r := Record{Intent: Intent{Publication: &Publication{}}, Versions: []Version{{Hash: local, Raw: []byte{1}, SigningAttempts: 1}}, PastInclusions: []Inclusion{{External: true, Hash: common.Hash{2}}}}
-	check := func() error { return r.checkUnexposed(t.Context(), absentPublication{}, []common.Hash{{3}}) }
+	check := func() error { return r.checkUnexposed(t.Context(), absentPublication{}, common.Hash{3}) }
 	if err := check(); err != nil {
 		t.Fatal(err)
 	}

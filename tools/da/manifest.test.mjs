@@ -3,11 +3,11 @@ import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { decodeFunctionData, encodeFunctionData } from "viem";
-import { blobRangeProof } from "./blob-coverage.mjs";
+import { blobGroupProof } from "./blob-coverage.mjs";
 import { batchID, metadataCommitment, decodeManifest, encodeManifest } from "./manifest.mjs";
 import { parseProtocolJSON } from "./protocol-json.mjs";
 
-for (const name of ["merkle-range", "manifest-abi"]) {
+for (const name of ["merkle-group", "manifest-abi"]) {
   test(`generator reproduces ${name}.json byte for byte`, () => {
     const cwd = new URL("../../spec/testvectors/", import.meta.url);
     const generated = execFileSync(process.execPath, [`scripts/${name}.mjs`], { cwd });
@@ -52,27 +52,32 @@ test("Every metadata field binds the ID independently of the Blob root", () => {
   }
 });
 
-test("Full and compact calls match independent selectors and range proofs", () => {
+test("Full and compact calls match independent selectors and group proofs", () => {
   const { abi } = JSON.parse(
     readFileSync(
       new URL("../../contracts/out/L1Settlement.sol/L1Settlement.json", import.meta.url),
     ),
   );
   const { hashes } = JSON.parse(
-    readFileSync(new URL("../../spec/testvectors/da/merkle-range.json", import.meta.url)),
+    readFileSync(new URL("../../spec/testvectors/da/merkle-group.json", import.meta.url)),
+  );
+  assert.deepEqual(
+    vectors.publications.map(({ total, groupIndex }) => [total, groupIndex]),
+    [
+      [1, 0],
+      [14, 2],
+      [193, 0],
+      [256, 42],
+    ],
   );
   for (const item of vectors.publications) {
-    const { total, offset, count, full, compact } = item;
-    const proof = blobRangeProof(
-      Array.from({ length: total }, (_, i) => hashes[i % 63]),
-      offset,
-      count,
-    );
+    const { total, groupIndex, full, compact } = item;
+    const proof = blobGroupProof(hashes.slice(0, total), groupIndex);
     assert.equal((full.length - 2) / 2, 356 + 32 * proof.length);
     assert.equal((compact.length - 2) / 2, 132 + 32 * proof.length);
     assert.equal(batchID(item.abi), item.batchID);
-    const span = (BigInt(total) << 32n) | BigInt(offset);
-    assert.equal(span, BigInt(item.blobRange));
+    const span = (BigInt(total) << 32n) | BigInt(groupIndex);
+    assert.equal(span, BigInt(item.totalAndGroupIndex));
     assert.equal(
       encodeFunctionData({
         abi,
@@ -83,7 +88,7 @@ test("Full and compact calls match independent selectors and range proofs", () =
     );
     const decoded = decodeFunctionData({ abi, data: full });
     assert.equal(decoded.functionName, "publishDA");
-    assert.equal(decoded.args[1], offset);
+    assert.equal(decoded.args[1], groupIndex);
     assert.deepEqual(decoded.args[2], proof);
     assert.equal(full.slice(10, 522), item.abi.slice(2));
   }
@@ -96,5 +101,50 @@ test("Manifest rejects noncanonical bytes and binds field order", () => {
   const pattern = vectors.cases.find((c) => c.name === "pattern");
   for (const { reason, abi } of vectors.reordered) {
     assert.notEqual(batchID(abi), pattern.batchID, reason);
+  }
+});
+
+import { checkedEvent } from "./publication-events.mjs";
+import { packedManifest } from "./manifest.mjs";
+import { toHex } from "viem";
+
+test("registration is a static tuple and publication is exactly one word", () => {
+  const address = toHex(1, { size: 20 });
+  const reg = "0x38730cf6c4e8602cd3f6b76b5f4264af8471233dc5fe864821bc615b962d72d8";
+  const pub = "0x44c207bde63c45d62caa42243d893ad84f973408cf3ebad54bca32556f184cda";
+  for (const { batchID: id, total, abi, groupIndex: g } of vectors.publications) {
+    const log = { address, topics: [reg, id], data: abi };
+    const check = (entry) => checkedEvent(entry, address, id, "BatchRegistered");
+    assert.deepEqual(check(log).manifest, packedManifest(decodeManifest(abi)));
+    for (const bad of vectors.malformed) assert.throws(() => check({ ...log, data: bad.abi }));
+    assert.throws(() => check({ ...log, topics: [pub, id] }));
+    const oldReg = "0xfd1c057f9153ed68fab30ea866c76b2fe3cbb3530a232982f8de0410a9c5f845";
+    const oldPub = "0x903aabc8d743e961babce11cc62a667d04baa0c6b443455b53efa09b88a70227";
+    for (const topics of [[oldReg, id], [reg], [reg, id, id], [reg, reg]])
+      assert.throws(() => check({ ...log, topics }));
+    assert.throws(() =>
+      check({
+        ...log,
+        data: toHex(32, { size: 32 }) + toHex(256, { size: 32 }).slice(2) + abi.slice(2),
+      }),
+    );
+    const word = toHex(g, { size: 32 });
+    const event = { address, topics: [pub, id], data: word };
+    const decode = (e) => checkedEvent(e, address, id, "DAPublished", total);
+    assert.equal(decode(event).groupIndex, g);
+    assert.throws(() => decode({ ...event, address: toHex(2, { size: 20 }) }));
+    for (const topics of [[oldPub, id], [pub], [pub, reg]])
+      assert.throws(() => decode({ ...event, topics }));
+    for (const data of [
+      "0x",
+      toHex(g, { size: 4 }),
+      word.slice(0, -2),
+      word + "00",
+      word + word.slice(2),
+      "0x01" + word.slice(4),
+      toHex(43, { size: 32 }),
+    ])
+      assert.throws(() => decode({ ...event, data }));
+    assert.throws(() => decode({ ...event, topics: [pub, id, word] }));
   }
 });

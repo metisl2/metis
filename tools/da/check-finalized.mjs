@@ -1,10 +1,12 @@
+import { publishedEvent } from "./publication-events.mjs";
+import { publicationGroup } from "./blob-coverage.mjs";
 // Read the observer's actual RPC and compare with contract state at its
 // authenticated EL target. The observer itself never sees these expectations.
 import assert from "node:assert/strict";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { createPublicClient, http, parseAbi, parseAbiItem } from "viem";
+import { createPublicClient, http, parseAbi } from "viem";
 
 import { checkCarriers } from "./check-carriers.mjs";
 import { batchID, encodeManifest } from "./manifest.mjs";
@@ -84,35 +86,30 @@ async function checkReport(scan) {
   const partial = stage === 3;
   const report = read(partial ? "partial.json" : batch.ID + ".publication.json");
   const relay =
-    !partial && batch.BlobVersionedHashes.length > 1
+    batch.BlobVersionedHashes.length > 6
       ? relayHash(stage === 4 ? "tail-relay.tx" : "partial.tx")
       : undefined;
   assert.ok(report.carriers.every((c) => c.blockNumber <= scan));
-  await checkCarriers(
-    el,
-    route.address,
-    publisher,
-    batch,
-    report,
-    relay,
-    partial ? 2 : 0,
-    partial ? 7 : batch.BlobVersionedHashes.length,
-  );
+  await checkCarriers(el, route.address, publisher, batch, report, relay, partial ? 1 : undefined);
   if (partial) {
     assert.deepEqual(
       report.carriers.map((c) => c.count),
-      [6, 1],
+      [3],
     );
-    const last = await el.getTransaction({ hash: report.carriers.at(-1).txHash });
-    assert.equal(last.input.slice(0, 10), "0xcd12ea18");
-    assert.equal(BigInt("0x" + last.input.slice(74, 138)), (9n << 32n) | 8n);
+    const tx = await el.getTransaction({ hash: relay });
+    assert.equal(tx.input.slice(0, 10), "0xd1951ee2");
   }
+  if (stage === 5)
+    assert.deepEqual(
+      report.carriers.map((c) => c.txHash),
+      [relayHash("completion.tx"), relayHash("partial.tx")],
+    );
   return report.carriers;
 }
 const full = batches.map((b) => (1n << BigInt(b.BlobVersionedHashes.length)) - 1n);
 const expected = [
   stage >= 2 ? full[0] : 0n,
-  stage >= 5 ? 511n : stage >= 3 ? 510n : 0n,
+  stage >= 5 ? 511n : stage >= 3 ? 448n : 0n,
   stage >= 4 ? full[2] : 0n,
 ];
 const local = read("head.json");
@@ -177,19 +174,23 @@ for (;;) {
       if (stage >= 4) {
         const logs = await el.getLogs({
           address: route.address,
-          event: parseAbiItem(
-            "event DAPublished(bytes32 indexed batchId, uint32 offset, uint32 count)",
-          ),
-          args: { batchId: batches[2].ID },
+          event: publishedEvent,
+          args: { batchID: batches[2].ID },
           fromBlock: BigInt(route.fromBlock),
           toBlock: blockNumber,
         });
-        observation.tailTransactions = logs.map((log) => log.transactionHash);
-        assert.ok(logs.length > 0);
+        observation.tailTransactions = logs.map((log) => ({
+          hash: log.transactionHash,
+          g: publicationGroup(log, batches[2].BlobVersionedHashes.length),
+          blockHash: log.blockHash,
+          logIndex: log.logIndex,
+        }));
+        assert(logs.length > 0);
         if (stage === 4) {
+          assert.equal(logs.length, observation.carriers.length);
           assert.deepEqual(
-            new Set(observation.tailTransactions),
-            new Set(observation.carriers.map((c) => c.txHash)),
+            observation.tailTransactions.map((l) => l.hash + "/" + l.g).sort(),
+            observation.carriers.map((c) => c.txHash + "/" + c.groupIndex).sort(),
           );
         } else {
           assert.deepEqual(observation.tailTransactions, read("da-stage-4.json").tailTransactions);

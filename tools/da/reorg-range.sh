@@ -135,7 +135,7 @@ cmp "$work/fulu.inputs.json" "$work/reorg-inputs.json"
 export METIS_L1_SOURCES="$PWD/$work/winning-sources.json"
 jq '.bn0=.bn1 | .el0=.el1' "$work/sources.json" > "$METIS_L1_SOURCES"
 source tools/da/publisher.sh
-publish_position publisher "$id" all http://127.0.0.1:0 "$route" "$el1" > "$work/reorg-publication.json"
+publish_group publisher "$id" all http://127.0.0.1:0 "$route" "$el1" > "$work/reorg-publication.json"
 jq -e '.state=="included" and .count==.covered' "$work/reorg-publication.json" >/dev/null
 node tools/da/accept-local.mjs "$work" fulu
 jq -e --slurpfile old "$work/orphan.accepted.json" '.acceptedID==$old[0].acceptedID and .blockHash!=$old[0].blockHash' "$work/fulu.accepted.json" >/dev/null

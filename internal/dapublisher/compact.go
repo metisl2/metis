@@ -11,6 +11,7 @@ import (
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/rpc"
 
+	"github.com/metisl2/metis/da"
 	"github.com/metisl2/metis/txmanager"
 )
 
@@ -39,18 +40,14 @@ func (a *account) compactEvidence(ctx context.Context, nonce uint64, head *types
 func (a *account) lowerFullPublication(ctx context.Context, nonce uint64, head *types.Header, mask *big.Int) bool {
 	ctx, cancel := context.WithTimeout(ctx, a.manager.Policy.RPCTimeout)
 	defer cancel()
-	// Check only positions in this Batch, independent of how long this
-	// sender has been publishing or which position registered it.
-	for i := range a.task.BatchHashes {
-		if mask.Bit(i) == 0 {
-			continue
-		}
-		member, e := a.member(uint32(i))
-		if e != nil || member.Nonce == nil || *member.Nonce >= nonce {
+	// The registering Full may have opened any group in this Batch.
+	for i := range da.GroupCount(len(a.task.BatchHashes)) {
+		member := a.position(a.task.BatchID, uint32(i))
+		if err := member.load(a.manager); err != nil || member.Nonce == nil || *member.Nonce >= nonce || !member.covered(mask) {
 			continue
 		}
 		r, e := a.manager.Record(*member.Nonce)
-		if e != nil || !member.matches(r.Intent.Publication) || r.Intent.Publication.Offset != member.Index {
+		if e != nil || !member.matches(r.Intent.Publication) {
 			continue
 		}
 		if a.confirmFull(ctx, head, member, r) {
@@ -88,11 +85,13 @@ func (a *account) confirmFull(ctx context.Context, head *types.Header, o *public
 		if err != nil || receipt == nil || receipt.BlockHash != inc.Block || receipt.BlockNumber.Uint64() != inc.Height {
 			return false
 		}
-		pos := frozenPosition{o.Target.Address, o.BatchID, o.Index, o.VersionedHash}
-		ok, err := pos.localReceipt(contract.Events["DAPublished"], receipt, blobRange{o.Index, blobCount(tx.BlobHashes())})
-		return ok && err == nil
+		return o.frozenPosition().matchesReceipt(contract.Events["DAPublished"], receipt)
 	}
 	return false
+}
+
+func compactNonceGap(next, nonce uint64) error {
+	return fmt.Errorf("%w: resolve nonce %d before compact nonce %d", txmanager.ErrBusy, next, nonce)
 }
 
 // A compact nonce whose registration disappeared cannot be repaired by a
@@ -111,7 +110,7 @@ func (a *account) checkRegistration(ctx context.Context, next uint64, r txmanage
 		if mask.Sign() == 0 {
 			if *o.Nonce != next {
 				o.RegistrationMissingSince = time.Time{}
-				return fmt.Errorf("%w: resolve nonce %d before compact nonce %d", txmanager.ErrBusy, next, *o.Nonce)
+				return compactNonceGap(next, *o.Nonce)
 			}
 			if o.RegistrationMissingSince.IsZero() {
 				o.RegistrationMissingSince = time.Now().UTC()

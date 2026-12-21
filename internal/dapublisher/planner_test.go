@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -35,53 +36,30 @@ import (
 	"github.com/metisl2/metis/txmanager"
 )
 
+func TestPublicationReasons(t *testing.T) {
+	for err, want := range map[error]string{errOutsidePermission: "permission", errPermission: "permission", txmanager.ErrFeeCap: "fee_cap", txmanager.ErrBalance: "balance", context.DeadlineExceeded: "unavailable"} {
+		if got := publicationReason(err); got != want {
+			t.Errorf("%v: %s, want %s", err, got, want)
+		}
+	}
+}
+
 func TestBranchPublicationLimit(t *testing.T) {
 	chain := *params.AllDevChainProtocolChanges
 	chain.BlobScheduleConfig = &params.BlobScheduleConfig{Prague: &params.BlobConfig{Target: 2, Max: 4, UpdateFraction: 1}}
 	a := account{view: settlementView{Chain: &chain, Head: &types.Header{}}}
-	if got := a.limit(); got != 4 {
-		t.Fatal("active block cap", got)
+	a.task = &publicationObservation{BatchHashes: make([]common.Hash, 9)}
+	if publicationReason(a.checkCapacity()) != "blob_capacity" {
+		t.Fatal("six Blobs exceed block limit")
 	}
-	a.MaxBlobsPerTx = 2
-	if got := a.limit(); got != 2 {
-		t.Fatal("account cap", got)
+	a.task.GroupIndex = 1
+	if err := a.checkCapacity(); err != nil {
+		t.Fatal(err)
 	}
 	chain.BlobScheduleConfig.Prague.Max = 9
-	a.MaxBlobsPerTx = 0
-	if got := a.limit(); got != 6 {
-		t.Fatal("transaction cap", got)
-	}
-}
-
-func TestPublicationIntervals(t *testing.T) {
-	for _, tc := range []struct {
-		n         uint32
-		limit     int
-		published int64
-		want      []blobRange
-	}{
-		{1, 6, 0, []blobRange{{0, 1}}},
-		{6, 6, 0, []blobRange{{0, 6}}},
-		{7, 6, 0, []blobRange{{0, 6}, {6, 1}}},
-		{13, 6, 0, []blobRange{{0, 6}, {6, 6}, {12, 1}}},
-		{12, 4, 0, []blobRange{{0, 4}, {4, 4}, {8, 4}}},
-		{14, 6, 1<<2 | 1<<3 | 1<<9, []blobRange{{0, 2}, {4, 5}, {10, 4}}},
-		{6, 6, 63, nil},
-	} {
-		mask := big.NewInt(tc.published)
-		var got []blobRange
-		for i := uint32(0); i < tc.n; {
-			span := contiguous(i, tc.n, mask, tc.limit)
-			if span.Count == 0 {
-				i++
-				continue
-			}
-			got = append(got, span)
-			i = span.end()
-		}
-		if !slices.Equal(got, tc.want) {
-			t.Errorf("n=%d mask=%d: got %v want %v", tc.n, tc.published, got, tc.want)
-		}
+	a.task.GroupIndex = 0
+	if err := a.checkCapacity(); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -139,7 +117,7 @@ func TestPublisherRanges(t *testing.T) {
 	signer := signing.WorkingKey{Sender: crypto.PubkeyToAddress(key.PublicKey), KeystoreFile: filepath.Join(dir, "key"), PasswordFile: filepath.Join(dir, "password")}
 	check(keystore.Save(signer.KeystoreFile, key, []byte("test"), keystore.LightKDFParams()))
 	check(os.WriteFile(signer.PasswordFile, []byte("test"), 0600))
-	var blobs [8]kzg4844.Blob
+	var blobs [9]kzg4844.Blob
 	var hashes []common.Hash
 	for j := range blobs {
 		blobs[j][2] = byte(j % 7) // two positions share the same versioned hash
@@ -147,7 +125,7 @@ func TestPublisherRanges(t *testing.T) {
 		check(e)
 		hashes = append(hashes, types.NewBlobTxSidecar(types.BlobSidecarVersion0, nil, []kzg4844.Commitment{c}, nil).BlobHashes()...)
 	}
-	m := da.BatchManifest{NetworkInstanceID: common.Hash{17}, EncodedLength: 7*da.BlobCapacity + 2, BlobHashesRoot: da.BlobHashRoot(hashes)}
+	m := da.BatchManifest{NetworkInstanceID: common.Hash{17}, EncodedLength: 8*da.BlobCapacity + 2, BlobHashesRoot: da.BlobHashRoot(hashes)}
 	id, err := m.ID()
 	check(err)
 	prepared := da.Prepared{ID: id, Manifest: m, BlobVersionedHashes: hashes}
@@ -177,14 +155,14 @@ func TestPublisherRanges(t *testing.T) {
 			_, _ = w.Write(blobs[index][:])
 		}))
 		defer wrong.Close()
-		if _, _, e := readPublication(t.Context(), wrong.URL, prepared, 1, 6, false); e == nil {
+		if _, _, e := readPublication(t.Context(), wrong.URL, prepared, 0, false); e == nil {
 			t.Fatal("accepted substituted interior Blob")
 		}
 	})
 	contract, err := registryABI()
 	check(err)
 	event := contract.Events["DAPublished"]
-	task := Task{BatchID: id, Index: 1, Count: 6}
+	task := Task{BatchID: id, GroupIndex: 1}
 	type fixture struct {
 		server  *rpc.Server
 		a       *account
@@ -228,8 +206,8 @@ func TestPublisherRanges(t *testing.T) {
 		}
 		open()
 		t.Cleanup(func() { _ = a.manager.Close() })
-		first, last := uint32(1), uint32(6)
-		permit := Permission{Target: view.SettlementTarget, Authorization: common.Hash{1}, FirstIndex: &first, LastIndex: &last, GasLimit: 1000000, FeeCapWei: budget, TipCapWei: budget, BlobFeeCapWei: budget, MaxNetworkFeeWei: budget, CumulativeBudgetWei: budget, Expires: time.Now().Add(time.Hour), AllowRebroadcast: true}
+		first, last := uint32(0), uint32(1)
+		permit := Permission{Target: view.SettlementTarget, Authorization: common.Hash{1}, FirstGroup: &first, LastGroup: &last, GasLimit: 1000000, FeeCapWei: budget, TipCapWei: budget, BlobFeeCapWei: budget, MaxNetworkFeeWei: budget, CumulativeBudgetWei: budget, Expires: time.Now().Add(time.Hour), AllowRebroadcast: true}
 		write := func(path string, x any) { raw, e := json.Marshal(x); check(e); check(os.WriteFile(path, raw, 0600)) }
 
 		return fixture{server, &a, backend, permit, root, open, write, check}
@@ -243,7 +221,7 @@ func TestPublisherRanges(t *testing.T) {
 		t.Cleanup(func() { monitor.Close() })
 		return monitor
 	}
-	for _, branch := range []string{"stable", "replacement", "fork until timeout", "fork until retry"} {
+	for _, branch := range []string{"stable", "replacement", "fork until timeout", "fork until retry", "same round fork", "sparse", "cancel fork"} {
 		t.Run("all peer publications "+branch, func(t *testing.T) {
 			f := setup(t)
 			a, b := f.a, f.backend
@@ -254,7 +232,7 @@ func TestPublisherRanges(t *testing.T) {
 			for i := range ordered {
 				ordered[i] = common.Hash{1, byte(i)}
 			}
-			ordered[1] = ordered[0]
+			copy(ordered[6:12], ordered[:6])
 			manifest := m
 			manifest.EncodedLength = da.MaxBatchBlobs * da.BlobCapacity
 			manifest.BlobHashesRoot = da.BlobHashRoot(ordered)
@@ -263,7 +241,7 @@ func TestPublisherRanges(t *testing.T) {
 			first := a.position(batch, 0)
 			first.bindIndex(manifest, ordered, time.Now())
 			f.check(first.save(a.manager))
-			*f.permit.FirstIndex, *f.permit.LastIndex = 0, 255
+			*f.permit.FirstGroup, *f.permit.LastGroup = 0, 42
 			f.write(a.permit, f.permit)
 			var want []carrier
 			populate := func(head *types.Header, base uint64) {
@@ -271,31 +249,45 @@ func TestPublisherRanges(t *testing.T) {
 				want = nil
 				for i := uint32(0); i < 256; {
 					n := min(uint32(6), 256-i)
-					if i < 2 {
-						n = 1
-					}
+					g := i / 6
 					tx := types.NewTx(&types.BlobTx{ChainID: uint256.NewInt(777), Nonce: base + uint64(i), To: a.view.Address, BlobHashes: ordered[i : i+n]})
-					if i == 1 {
+					if g == 1 {
 						tx = b.peers[want[0].TxHash]
 					}
 					h := tx.Hash()
 					b.peers[h] = tx
-					data, e := event.Inputs.NonIndexed().Pack(i, n)
+					data, e := event.Inputs.NonIndexed().Pack(g)
 					f.check(e)
-					log := types.Log{Address: a.view.Address, Topics: []common.Hash{event.ID, batch}, Data: data, TxHash: h, BlockHash: head.Hash(), BlockNumber: 10}
+					log := types.Log{Index: uint(g), Address: a.view.Address, Topics: []common.Hash{event.ID, batch}, Data: data, TxHash: h, BlockHash: head.Hash(), BlockNumber: 10}
 					b.logs = append(b.logs, log)
 					if b.receipts[h] == nil {
 						b.receipts[h] = &types.Receipt{Status: 1, TxHash: h, BlockHash: head.Hash(), BlockNumber: head.Number}
 					}
 					b.receipts[h].Logs = append(b.receipts[h].Logs, &log)
-					span := blobRange{i, n}
-					want = append(want, carrier{span, span, h, 10, false})
+					span := BlobRange{i, n}
+					want = append(want, carrier{span, g, h, 10, false})
 					i += n
 				}
 			}
 			populate(a.view.Head, 0)
+			wrapper := b.receipts[want[0].TxHash]
+			slices.Reverse(wrapper.Logs)
+			group := a.position(batch, 1)
+			f.check(group.load(a.manager))
+			// Two identical groups share one transaction, but g=0 alone cannot confirm g=1.
+			p := group.frozenPosition()
+			other := *wrapper.Logs[1]
+			for _, data := range [][]byte{other.Data, common.BigToHash(big.NewInt(6)).Bytes(), make([]byte, 64)} {
+				other.Data = data
+				if p.matchesReceipt(event, &types.Receipt{Logs: []*types.Log{&other, &other}}) {
+					t.Fatal("accepted another group or old extent", data)
+				}
+			}
+			if !p.matchesReceipt(event, wrapper) {
+				t.Fatal("missed wrapper group")
+			}
 			originalLogs, originalCarriers := b.logs, want
-			temporary := branch == "fork until timeout" || branch == "fork until retry"
+			temporary := branch == "same round fork" || branch == "cancel fork" || branch == "fork until timeout" || branch == "fork until retry"
 			originalBlock := a.view.Head
 			if temporary {
 				b.priorHead = originalBlock
@@ -305,6 +297,9 @@ func TestPublisherRanges(t *testing.T) {
 				a.view.Head = b.head
 			}
 			b.mask.SetBytes(bytes.Repeat([]byte{255}, 32))
+			if branch == "sparse" {
+				b.mask.AndNot(&b.mask, big.NewInt(63))
+			}
 			// Stall the RPC at a deterministic point instead of waiting for
 			// a wall-clock two-minute observation window in every test.
 			var reads, rounds int
@@ -321,13 +316,13 @@ func TestPublisherRanges(t *testing.T) {
 						b.head = types.CopyHeader(a.view.Head)
 						b.head.ParentHash = b.priorHead.Hash()
 						populate(b.priorHead, 500)
-					} else if reads == 19 && branch == "fork until timeout" {
+					} else if reads == 19 && branch != "fork until retry" {
 						b.head, b.priorHead, b.logs = a.view.Head, originalBlock, originalLogs
 					}
 				}
 				if bytes.Contains(body, []byte("eth_getTransactionByHash")) {
 					reads++
-					if reads == 20 {
+					if reads%20 == 0 && (branch == "sparse" || reads == 20 && branch != "same round fork") {
 						return nil, context.DeadlineExceeded
 					}
 				}
@@ -343,13 +338,16 @@ func TestPublisherRanges(t *testing.T) {
 			a.readView = func(context.Context) (settlementView, error) {
 				rounds++
 				if rounds == 2 {
-					saved := a.position(batch, want[18].Offset)
+					if branch == "sparse" {
+						return a.view, nil
+					}
+					saved := a.position(batch, want[18].GroupIndex)
 					f.check(saved.load(a.manager))
 					if saved.Included == nil || saved.Included.TxHash != want[18].TxHash {
 						t.Fatal("lost confirmed prefix")
 					}
 					switch branch {
-					case "fork until timeout", "fork until retry":
+					case "fork until timeout", "fork until retry", "same round fork":
 						b.priorHead = originalBlock
 						b.head, b.logs, want = a.view.Head, originalLogs, originalCarriers
 					case "replacement":
@@ -364,11 +362,41 @@ func TestPublisherRanges(t *testing.T) {
 			var out bytes.Buffer
 			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 			defer cancel()
-			f.check(a.poll(ctx, &out, &Task{All: true, BatchID: batch}, newMonitor(t, f.root)))
+			request := Task{All: true, BatchID: batch}
+			if branch == "sparse" || branch == "cancel fork" {
+				for i := range 3 {
+					rounds++
+					target, err := a.nextRequested(ctx, &request, 0, nil)
+					if branch == "cancel fork" {
+						if !errors.Is(err, context.DeadlineExceeded) {
+							t.Fatal(err)
+						}
+						a.pending(&out, request)
+						var pending publicationResult
+						f.check(json.Unmarshal(out.Bytes(), &pending))
+						if pending.Covered != 0 || len(pending.Carriers) != 0 {
+							t.Fatal("unverified fork in timeout report", pending.Covered)
+						}
+						return
+					}
+					if i < 2 {
+						if !errors.Is(err, context.DeadlineExceeded) {
+							t.Fatal(err)
+						}
+					} else if err != nil || target == nil || target.GroupIndex != 0 || a.result.Covered != 250 || reads != 44 {
+						t.Fatal("missing group starved", err, target, a.result.Covered, reads)
+					}
+				}
+				return
+			}
+			f.check(a.poll(ctx, &out, &request, newMonitor(t, f.root)))
 			var got publicationResult
 			f.check(json.Unmarshal(out.Bytes(), &got))
 			expectedReads := len(want) + 1
-			if branch != "stable" {
+			if branch == "same round fork" {
+				expectedReads = 86
+				want = originalCarriers
+			} else if branch != "stable" {
 				expectedReads += 19
 			}
 			if !slices.Equal(got.Carriers, want) {
@@ -385,12 +413,12 @@ func TestPublisherRanges(t *testing.T) {
 	t.Run("finalized partial coverage and missing registration", func(t *testing.T) {
 		f := setup(t)
 		a, ctx := f.a, t.Context()
-		f.backend.mask.SetInt64(1)
+		f.backend.mask.SetInt64(63)
 		p := f.permit
 		p.GasLimit = 50000
 		p.MaxNetworkFeeWei = big.NewInt(3*50000 + 4*2*131072)
 		f.write(a.permit, p)
-		check(a.trackRequest(ctx, &task))
+
 		if err := a.process(ctx, task, 0, nil, txmanager.Operation{}); !errors.Is(err, txmanager.ErrArchive) {
 			t.Fatal(err)
 		}
@@ -398,14 +426,14 @@ func TestPublisherRanges(t *testing.T) {
 		check(err)
 		tx, err := r.Versions[0].Request()
 		check(err)
-		if !isCompact(tx) || len(tx.BlobHashes()) != 4 || tx.Gas() != 50000 {
+		if !isCompact(tx) || len(tx.BlobHashes()) != 3 || tx.Gas() != 50000 {
 			t.Fatal("expected compact budget prefix")
 		}
-		proof, err := da.BlobRangeProof(hashes, 1, 4)
+		proof, err := da.BlobGroupProof(hashes, 1)
 		check(err)
 		meta, err := m.MetadataCommitment()
 		check(err)
-		data, err := contract.Pack("publishDACompact", meta, uint64(8)<<32|1, proof)
+		data, err := contract.Pack("publishDACompact", meta, uint64(9)<<32|1, proof)
 		check(err)
 		if !bytes.Equal(data, tx.Data()) {
 			t.Fatal("wrong compact prefix")
@@ -438,7 +466,7 @@ func TestPublisherRanges(t *testing.T) {
 		if len(pending.Versions) != 1 || !bytes.Equal(pending.Versions[0].Raw, r.Versions[0].Raw) || f.backend.broadcasts != 0 {
 			t.Fatal("changed blocked nonce")
 		}
-		f.backend.mask.SetInt64(1)
+		f.backend.mask.SetInt64(63)
 		if err := a.process(ctx, task, 0, nil, txmanager.Operation{}); !errors.Is(err, txmanager.ErrArchive) || !a.task.RegistrationMissingSince.IsZero() {
 			t.Fatal("failed to resume", err)
 		}
@@ -459,12 +487,12 @@ func TestPublisherRanges(t *testing.T) {
 	})
 	t.Run("finalized bitmap timeout", func(t *testing.T) {
 		f := setup(t)
-		f.backend.mask.SetInt64(1)
+		f.backend.mask.SetInt64(63)
 		f.backend.unfinalized, f.backend.slowFinal = true, true
 		f.a.manager.Policy.RPCTimeout = 500 * time.Millisecond
 		f.write(f.a.permit, f.permit)
 		var after string
-		single := Task{BatchID: id, Index: 1}
+		single := Task{BatchID: id, GroupIndex: 1}
 		if e := f.a.round(t.Context(), &single, &after, newMonitor(t, f.root)); !errors.Is(e, txmanager.ErrArchive) {
 			t.Fatal("missing full fallback", e)
 		}
@@ -478,10 +506,10 @@ func TestPublisherRanges(t *testing.T) {
 	})
 	t.Run("unfinalized peer", func(t *testing.T) {
 		f := setup(t)
-		f.backend.mask.SetInt64(1)
+		f.backend.mask.SetInt64(63)
 		f.backend.unfinalized = true
 		f.write(f.a.permit, f.permit)
-		check(f.a.trackRequest(t.Context(), &task))
+
 		if err := f.a.process(t.Context(), task, 0, nil, txmanager.Operation{}); !errors.Is(err, txmanager.ErrArchive) {
 			t.Fatal(err)
 		}
@@ -510,7 +538,7 @@ func TestPublisherRanges(t *testing.T) {
 			}
 			var got publicationResult
 			check(json.Unmarshal(out.Bytes(), &got))
-			if got.BatchID != id || got.Offset != q.Index || got.Count != q.Count || got.State != "pending" || got.AccountPending {
+			if got.BatchID != id || got.BlobRange != nil || (got.GroupIndex == nil) != q.All || (!q.All && !slices.Equal(got.MissingGroups, []uint32{1})) || got.State != "pending" || got.AccountPending {
 				t.Fatal("lost request identity before first head", got)
 			}
 		}
@@ -519,11 +547,20 @@ func TestPublisherRanges(t *testing.T) {
 		f := setup(t)
 		a, ctx, permit, write := f.a, t.Context(), f.permit, f.write
 
-		*permit.LastIndex = 20
+		*permit.LastGroup = 20
 		write(a.permit, permit)
+		config := filepath.Join(f.root, "account.json")
+		write(config, a.Configuration)
+		outOfBounds := Task{BatchID: id, GroupIndex: 2}
+		f.check(Enqueue(io.Discard, config, outOfBounds))
+		if err := a.ingest(ctx); !errors.Is(err, errInvalidRange) || a.intake.State != "rejected" {
+			t.Fatal("out-of-Batch task was not rejected", err)
+		}
+		_, err := os.Stat(filepath.Join(a.TaskDirectory, outOfBounds.filename()+".rejected"))
+		f.check(err)
 		monitor := newMonitor(t, f.root)
 		var after string
-		for _, q := range []Task{{BatchID: id, Index: 7, Count: 2}, {BatchID: id, Index: 8, Count: 2}, {BatchID: id, Index: 8, Count: 1}} {
+		for _, q := range []Task{{BatchID: id, GroupIndex: 7}, {BatchID: id, GroupIndex: 8}, {BatchID: id, GroupIndex: 8}} {
 			if e := a.round(ctx, &q, &after, monitor); !errors.Is(e, errInvalidRange) {
 				t.Fatal("invalid Prepared range", e)
 			}
@@ -532,19 +569,35 @@ func TestPublisherRanges(t *testing.T) {
 			}
 		}
 	})
+	peerCoverage := func(backend *rangeRPC, view settlementView, offset, count uint32) {
+		head := view.Head
+		h := hashes[offset : offset+count]
+		peer := types.NewTx(&types.BlobTx{ChainID: uint256.NewInt(777), Nonce: uint64(offset), To: view.Address, BlobHashes: h})
+		backend.peers[peer.Hash()] = peer
+		data, e := event.Inputs.NonIndexed().Pack(offset / 6)
+		if e != nil {
+			t.Fatal(e)
+		}
+		entry := types.Log{Address: view.Address, Topics: []common.Hash{event.ID, id}, Data: data, TxHash: peer.Hash(), BlockHash: head.Hash(), BlockNumber: 10}
+		backend.logs = append(backend.logs, entry)
+		backend.receipts[peer.Hash()] = &types.Receipt{Status: 1, TxHash: peer.Hash(), BlockHash: head.Hash(), BlockNumber: head.Number, Logs: []*types.Log{&entry}}
+		for i := offset; i < offset+count; i++ {
+			backend.mask.SetBit(&backend.mask, int(i), 1)
+		}
+	}
 	t.Run("authorization", func(t *testing.T) {
 		f := setup(t)
 		a, ctx, permit, write := f.a, t.Context(), f.permit, f.write
 
-		*permit.LastIndex = 5
+		*permit.FirstGroup = 1
 		write(a.permit, permit)
 		monitor := newMonitor(t, f.root)
 		var after string
-		single := Task{BatchID: id, Index: 6, Count: 1}
+		single := Task{BatchID: id, GroupIndex: 0}
 		if err := a.round(ctx, &single, &after, monitor); err == nil {
 			t.Error("accepted unauthorized singleton")
 		}
-		if err := a.round(ctx, &task, &after, monitor); !errors.Is(err, errOutsidePermission) {
+		if err := a.round(ctx, &Task{BatchID: id, All: true}, &after, monitor); !errors.Is(err, errOutsidePermission) {
 			t.Fatal("accepted unauthorized tail", err)
 		}
 		if k, e := a.manager.NextTask(""); e != nil || k != "" {
@@ -552,6 +605,22 @@ func TestPublisherRanges(t *testing.T) {
 		}
 		if _, err := a.manager.Record(0); !errors.Is(err, pebble.ErrNotFound) {
 			t.Fatal("reserved before authorization", err)
+		}
+		all := Task{BatchID: id, All: true}
+		f.backend.mask.SetInt64(63)
+		if err := a.round(ctx, &all, &after, monitor); !errors.Is(err, errCarrierUnavailable) || a.result.State != "pending" || !slices.Equal(a.result.MissingGroups, []uint32{0, 1}) {
+			t.Fatal("accepted bitmap without peer carrier")
+		}
+		if _, err := a.manager.Record(0); !errors.Is(err, pebble.ErrNotFound) {
+			t.Fatal("signed without peer evidence", err)
+		}
+		peerCoverage(f.backend, a.view, 0, 6)
+		if err := a.round(ctx, &all, &after, monitor); !errors.Is(err, txmanager.ErrArchive) {
+			t.Fatal("authorized tail failed before archive", err)
+		}
+		r, err := a.manager.Record(0)
+		if err != nil || r.Intent.Publication.Offset != 6 || !slices.Equal(r.Intent.Publication.VersionedHashes, hashes[6:]) || a.result.Covered != 6 {
+			t.Fatal("wrong group for tail-only permission", err, a.result)
 		}
 	})
 	t.Run("missing batch", func(t *testing.T) {
@@ -563,7 +632,7 @@ func TestPublisherRanges(t *testing.T) {
 		write(a.permit, permit)
 		file := filepath.Join(f.root, "config")
 		write(file, a.Configuration)
-		missing := Task{BatchID: common.Hash{1}, Index: 1, Count: 2}
+		missing := Task{BatchID: common.Hash{1}, GroupIndex: 1}
 		for _, q := range []Task{missing, task} {
 			check(Enqueue(io.Discard, file, q))
 		}
@@ -575,7 +644,7 @@ func TestPublisherRanges(t *testing.T) {
 			t.Fatal("lost deferred range", err)
 		}
 	})
-	for _, scenario := range []string{"budget", "partial", "retire", "queue", "reorg", "blocked peer", "replacement", "success", "failure", "compact failure"} {
+	for _, scenario := range []string{"budget", "partial", "retire", "retire tail", "queue", "reorg", "blocked peer", "replacement", "success", "failure", "compact failure"} {
 		t.Run(scenario, func(t *testing.T) {
 			f := setup(t)
 			ctx, a, permit, backend := t.Context(), f.a, f.permit, f.backend
@@ -583,25 +652,22 @@ func TestPublisherRanges(t *testing.T) {
 			head, view := a.view.Head, a.view
 			v := txmanager.View{Block: head}
 			var err error
+			task := Task{BatchID: id}
 			want := 6
 			switch scenario {
-			case "compact failure":
-				backend.mask.SetInt64(1)
+			case "compact failure", "retire tail":
+				backend.mask.SetInt64(63)
+				task.GroupIndex = 1
+				want = 3
 			case "budget":
-				want = 4
 				permit.MaxNetworkFeeWei = big.NewInt(3000000 + 4*2*131072)
 			case "queue", "reorg":
-				want = 3
-				// A peer registered position zero after finality. The local
-				// full continuation alone can authorize the next compact call.
 				backend.unfinalized = true
-				backend.mask.SetInt64(1)
 				a.resident = true
 				file := filepath.Join(f.root, "config")
 				write(file, a.Configuration)
-				// Two adjoining requests, a gap and a duplicate. Do not bridge the gap.
-				for _, q := range []Task{{BatchID: id, Index: 1}, {BatchID: id, Index: 2, Count: 2}, {BatchID: id, Index: 5, Count: 2}, {BatchID: id, Index: 1}} {
-					check(Enqueue(io.Discard, file, q))
+				for _, g := range []uint32{0, 1, 0} {
+					check(Enqueue(io.Discard, file, Task{BatchID: id, GroupIndex: g}))
 				}
 			}
 			write(a.permit, permit)
@@ -611,8 +677,25 @@ func TestPublisherRanges(t *testing.T) {
 				monitor = newMonitor(t, f.root)
 				err = a.round(ctx, nil, &after, monitor)
 			} else {
-				check(a.trackRequest(ctx, &task))
+
 				err = a.process(ctx, task, 0, nil, txmanager.Operation{})
+			}
+			if scenario == "budget" {
+				if !errors.Is(err, txmanager.ErrBudget) {
+					t.Fatal(err)
+				}
+				if _, err = a.manager.Record(0); !errors.Is(err, pebble.ErrNotFound) {
+					t.Fatal("budget allocated nonce")
+				}
+				if err = a.process(ctx, Task{BatchID: id, GroupIndex: 1}, 0, nil, txmanager.Operation{}); !errors.Is(err, txmanager.ErrArchive) {
+					t.Fatal(err)
+				}
+				record, e := a.manager.Record(0)
+				check(e)
+				if record.Intent.Publication.Offset != 6 || len(record.Intent.Publication.VersionedHashes) != 3 {
+					t.Fatal("wrong tail")
+				}
+				return
 			}
 			if !errors.Is(err, txmanager.ErrArchive) {
 				t.Fatal("expected frozen transaction", err)
@@ -620,7 +703,7 @@ func TestPublisherRanges(t *testing.T) {
 			record, err := a.manager.Record(0)
 			check(err)
 			pub := record.Intent.Publication
-			if pub.Offset != 1 || !slices.Equal(pub.VersionedHashes, hashes[1:1+want]) || len(record.Versions) != 1 || record.Versions[0].SigningAttempts != 1 || backend.broadcasts != 0 {
+			if pub.Offset != 6*task.GroupIndex || !slices.Equal(pub.VersionedHashes, hashes[int(pub.Offset):int(pub.Offset)+want]) || len(record.Versions) != 1 || record.Versions[0].SigningAttempts != 1 || backend.broadcasts != 0 {
 				t.Fatal("wrong publication", pub)
 			}
 			version := record.Versions[0]
@@ -630,8 +713,7 @@ func TestPublisherRanges(t *testing.T) {
 				t.Fatal("incorrect range exposure", version.Reservation)
 			}
 			if scenario == "queue" || scenario == "reorg" {
-				// While 1–3 stall, a background observation must not take 5
-				// out of the next eligible interval (5–6).
+				// Background observation of the tail cannot take the first group's nonce.
 				if e := a.round(ctx, nil, &after, monitor); e != nil && !errors.Is(e, txmanager.ErrArchive) {
 					t.Fatal(e)
 				}
@@ -639,16 +721,16 @@ func TestPublisherRanges(t *testing.T) {
 				op := txmanager.Operation{Action: txmanager.Replay, ExpectedHash: version.Hash, Apply: true, ID: "send-first"}
 				check(a.manager.Apply(op, permit.Authorization, io.Discard, func(out io.Writer) error { return a.applyTransaction(ctx, out, op) }))
 				backend.nonce = 1
-				backend.mask.SetInt64(15)
+				backend.mask.SetInt64(63)
 				if scenario == "reorg" {
 					// A slow historical lookup must not hide the local full receipt.
 					backend.slowFinal = true
 					a.manager.Policy.RPCTimeout = 500 * time.Millisecond
-					a.MaxBlobsPerTx = 1
+
 				}
-				data, e := event.Inputs.NonIndexed().Pack(uint32(1), uint32(3))
+				data, e := event.Inputs.NonIndexed().Pack(uint32(0))
 				check(e)
-				backend.receipts[version.Hash] = &types.Receipt{TxHash: version.Hash, BlockNumber: head.Number, BlockHash: head.Hash(), Status: 1, GasUsed: 50000, EffectiveGasPrice: big.NewInt(2), BlobGasUsed: 3 * 131072, BlobGasPrice: big.NewInt(1), Logs: []*types.Log{{Address: view.Address, Topics: []common.Hash{event.ID, id}, Data: data, TxHash: version.Hash, BlockHash: head.Hash(), BlockNumber: 10}}}
+				backend.receipts[version.Hash] = &types.Receipt{TxHash: version.Hash, BlockNumber: head.Number, BlockHash: head.Hash(), Status: 1, GasUsed: 50000, EffectiveGasPrice: big.NewInt(2), BlobGasUsed: uint64(want) * 131072, BlobGasPrice: big.NewInt(1), Logs: []*types.Log{{Address: view.Address, Topics: []common.Hash{event.ID, id}, Data: data, TxHash: version.Hash, BlockHash: head.Hash(), BlockNumber: 10}}}
 				check(a.round(ctx, nil, &after, monitor))
 				next, e := a.manager.Record(1)
 				check(e)
@@ -657,9 +739,25 @@ func TestPublisherRanges(t *testing.T) {
 				if !isCompact(nextTx) {
 					t.Fatal("expected compact continuation")
 				}
+				if scenario == "queue" {
+					a.task = a.position(id, 1)
+					check(a.task.load(a.manager))
+					log := backend.receipts[version.Hash].Logs[0]
+					log.Data, e = event.Inputs.NonIndexed().Pack(uint32(1))
+					check(e)
+					if a.compactEvidence(ctx, 1, head, &backend.mask) {
+						t.Fatal("wrong group on the only local Full granted Compact eligibility")
+					}
+					backend.unfinalized = false
+					if !a.compactEvidence(ctx, 1, head, &backend.mask) {
+						t.Fatal("failed to use independent finalized coverage")
+					}
+					backend.unfinalized = true
+					log.Data = data
+				}
 				if scenario == "reorg" {
-					if next.Intent.Publication.Offset != 5 || len(nextTx.BlobHashes()) != 1 {
-						t.Fatal("wrong singleton")
+					if next.Intent.Publication.Offset != 6 || len(nextTx.BlobHashes()) != 3 {
+						t.Fatal("wrong tail group")
 					}
 					backend.nonce = 0
 					backend.mask.SetInt64(0)
@@ -667,9 +765,9 @@ func TestPublisherRanges(t *testing.T) {
 					backend.head.Extra = []byte("new branch")
 					delete(backend.receipts, version.Hash)
 					a.resident = false
-					high := Task{BatchID: id, Index: 5}
+					high := Task{BatchID: id, GroupIndex: 1}
 					e = a.round(ctx, &high, &after, monitor)
-					if !errors.Is(e, txmanager.ErrBusy) || !a.task.RegistrationMissingSince.IsZero() {
+					if !errors.Is(e, txmanager.ErrBusy) || !strings.Contains(e.Error(), "resolve nonce 0 before compact nonce 1") || a.task != nil && !a.task.RegistrationMissingSince.IsZero() {
 						t.Fatal("higher nonce misreported registration loss", e)
 					}
 					snap, e := a.manager.Snapshot(0, nil)
@@ -679,39 +777,34 @@ func TestPublisherRanges(t *testing.T) {
 					}
 					return
 				}
-				if next.Intent.Publication.Offset != 5 || !slices.Equal(next.Intent.Publication.VersionedHashes, hashes[5:7]) {
+				if next.Intent.Publication.Offset != 6 || !slices.Equal(next.Intent.Publication.VersionedHashes, hashes[6:]) {
 					t.Fatal("fragmented second interval", next.Intent.Publication)
 				}
 			}
 			check(a.manager.Close())
 			a.Prepared = ""
-			a.MaxBlobsPerTx = 1
+
 			open()
-			for j := range want {
-				o, e := a.member(uint32(j + 1))
-				check(e)
-				if o.Nonce == nil || *o.Nonce != 0 || !o.matches(pub) || !slices.Equal(o.SignedVersions, []common.Hash{version.Hash}) {
-					t.Fatal("lost member on restart", j)
-				}
+			saved := a.position(id, task.GroupIndex)
+			check(saved.load(a.manager))
+			if saved.Nonce == nil || *saved.Nonce != 0 || !saved.matches(pub) || !slices.Equal(saved.SignedVersions, []common.Hash{version.Hash}) {
+				t.Fatal("lost group on restart")
 			}
-			if scenario == "budget" || scenario == "queue" {
+			if scenario == "queue" {
 				return
-			}
-			if err := a.process(ctx, Task{BatchID: id, Index: 1}, 0, nil, txmanager.Operation{}); !errors.Is(err, txmanager.ErrBusy) {
-				t.Fatal("a single request must not resume the entire range", err)
 			}
 			if scenario == "failure" || scenario == "success" || scenario == "compact failure" {
 				a.manager.BeforeBroadcast = func(context.Context, *types.Transaction) (txmanager.View, error) { return v, nil }
 				op := txmanager.Operation{Action: txmanager.Replay, ExpectedHash: version.Hash, ID: "broadcast", Apply: true}
 				check(a.manager.Apply(op, permit.Authorization, io.Discard, func(out io.Writer) error { return a.applyTransaction(ctx, out, op) }))
 				backend.nonce = 1
-				receipt := &types.Receipt{TxHash: version.Hash, BlockHash: head.Hash(), BlockNumber: head.Number, Logs: []*types.Log{}, GasUsed: 50000, EffectiveGasPrice: big.NewInt(2), BlobGasUsed: 6 * 131072, BlobGasPrice: big.NewInt(1)}
+				receipt := &types.Receipt{TxHash: version.Hash, BlockHash: head.Hash(), BlockNumber: head.Number, Logs: []*types.Log{}, GasUsed: 50000, EffectiveGasPrice: big.NewInt(2), BlobGasUsed: uint64(want) * 131072, BlobGasPrice: big.NewInt(1)}
 				if scenario == "success" {
-					data, e := event.Inputs.NonIndexed().Pack(uint32(1), uint32(6))
+					data, e := event.Inputs.NonIndexed().Pack(uint32(0))
 					check(e)
 					receipt.Status = 1
 					receipt.Logs = []*types.Log{{Address: view.Address, Topics: []common.Hash{event.ID, id}, Data: data, TxHash: version.Hash, BlockHash: head.Hash(), BlockNumber: 10}}
-					backend.mask.SetInt64(126)
+					backend.mask.SetInt64(63)
 				}
 				if scenario == "compact failure" {
 					if !isCompact(tx) {
@@ -738,15 +831,13 @@ func TestPublisherRanges(t *testing.T) {
 				}
 				snapshot, e := a.manager.Snapshot(0, nil)
 				check(e)
-				if snapshot.Pending != 0 || snapshot.Counters.Inclusion != 1 || snapshot.Counters.CanonicalFeeWei.Int64() != 100000+6*131072 || backend.broadcasts != 1 {
+				if snapshot.Pending != 0 || snapshot.Counters.Inclusion != 1 || snapshot.Counters.CanonicalFeeWei.Int64() != 100000+int64(want)*131072 || backend.broadcasts != 1 {
 					t.Fatal("wrong range charge", snapshot)
 				}
-				for i := uint32(1); i <= 6; i++ {
-					o, e := a.member(i)
-					check(e)
-					if (o.Included != nil) != (scenario == "success") || o.Included != nil && (o.Included.TxHash != version.Hash || o.Included.Publication != task.span()) {
-						t.Fatal("inconsistent group receipt", i)
-					}
+				o := a.position(id, task.GroupIndex)
+				check(o.load(a.manager))
+				if (o.Included != nil) != (scenario == "success") || o.Included != nil && o.Included.TxHash != version.Hash {
+					t.Fatal("inconsistent group receipt")
 				}
 				if scenario == "compact failure" {
 					permit.Authorization = common.Hash{2}
@@ -766,59 +857,83 @@ func TestPublisherRanges(t *testing.T) {
 				}
 				return
 			}
-			addPeer := func(offset, count uint32) {
-				h := hashes[offset : offset+count]
-				peer := types.NewTx(&types.BlobTx{ChainID: uint256.NewInt(777), Nonce: uint64(offset), To: view.Address, BlobHashes: h})
-				backend.peers[peer.Hash()] = peer
-				data, e := event.Inputs.NonIndexed().Pack(offset, count)
-				check(e)
-				entry := types.Log{Address: view.Address, Topics: []common.Hash{event.ID, id}, Data: data, TxHash: peer.Hash(), BlockHash: head.Hash(), BlockNumber: 10}
-				backend.logs = append(backend.logs, entry)
-				backend.receipts[peer.Hash()] = &types.Receipt{Status: 1, TxHash: peer.Hash(), BlockHash: head.Hash(), BlockNumber: head.Number, Logs: []*types.Log{&entry}}
-				for i := offset; i < offset+count; i++ {
-					backend.mask.SetBit(&backend.mask, int(i), 1)
-				}
+			addPeer := func(offset, count uint32) { peerCoverage(f.backend, view, offset, count) }
+			op := txmanager.Operation{Action: txmanager.ActionReconcile, RetireUnexposed: true, ExpectedHash: version.Hash}
+			backend.mask.SetInt64(4)
+			if e := a.process(ctx, task, 0, nil, txmanager.Operation{}); e == nil || backend.broadcasts != 0 {
+				t.Fatal("partial bitmap did not pause")
 			}
-			addPeer(3, 2)
+			if err := a.retire(ctx, io.Discard, op, record); err == nil {
+				t.Fatal("retired with incomplete coverage")
+			}
+			if scenario == "partial" {
+				return
+			}
 			if scenario == "blocked peer" {
-				// Position 2 has coverage but its carrier cannot be fetched.
-				backend.mask.SetBit(&backend.mask, 2, 1)
+				backend.mask.SetInt64(63)
+				addPeer(6, 3)
+				tail := a.position(id, 1)
+				check(tail.saveTracked(a.manager, true))
 				monitor := newMonitor(t, f.root)
-				for range task.Count {
-					if err := a.round(ctx, nil, &after, monitor); err == nil {
-						t.Fatal("missed incomplete peer evidence")
+				for range 2 {
+					if e := a.round(ctx, nil, &after, monitor); e == nil {
+						t.Fatal("missing evidence")
 					}
 				}
-				o, e := a.member(3)
-				check(e)
-				if o.Included == nil || o.Included.TxHash != backend.logs[0].TxHash || backend.broadcasts != 0 {
+				check(tail.load(a.manager))
+				if tail.Included == nil || tail.Included.TxHash != backend.logs[0].TxHash || backend.broadcasts != 0 {
 					t.Fatal("stalled coverage behind unavailable carrier")
 				}
 				return
 			}
+			backend.mask.SetInt64(0)
+			addPeer(pub.Offset, uint32(want))
 			check(a.process(ctx, task, 0, nil, txmanager.Operation{}))
 			if !a.task.operatorRecoveryRequired || backend.broadcasts != 0 {
-				t.Fatal("partial overlap must pause")
+				t.Fatal("unexposed duplicate not paused")
 			}
-			op := txmanager.Operation{Action: txmanager.ActionReconcile, RetireUnexposed: true, ExpectedHash: version.Hash}
-			if err := a.retire(ctx, io.Discard, op, record); err == nil {
-				t.Fatal("retired with uncovered positions")
-			}
-			if scenario == "retire" {
-				addPeer(1, 2)
-				addPeer(5, 2)
-				check(a.retire(ctx, io.Discard, op, record))
-				op.Apply, op.ID = true, "retire-range"
+			if scenario == "retire" || scenario == "retire tail" {
+				original := backend.logs[0]
+				fake := slices.Clone(pub.VersionedHashes)
+				fake[len(fake)-1][31] ^= 1
+				peer := types.NewTx(&types.BlobTx{ChainID: uint256.NewInt(777), To: view.Address, BlobHashes: fake})
+				backend.peers[peer.Hash()] = peer
+				backend.logs[0].TxHash = peer.Hash()
+				backend.receipts[peer.Hash()] = &types.Receipt{Status: 1, TxHash: peer.Hash(), BlockHash: head.Hash(), BlockNumber: head.Number, Logs: []*types.Log{&backend.logs[0]}}
+				delete(backend.receipts, original.TxHash)
+				if err := a.retire(ctx, io.Discard, op, record); err == nil {
+					t.Fatal("retired with wrong last peer hash")
+				}
+				backend.logs[0] = original
+				receipt := &types.Receipt{Status: 1, TxHash: original.TxHash, BlockHash: common.Hash{99}, BlockNumber: head.Number, Logs: []*types.Log{&original}}
+				backend.receipts[original.TxHash] = receipt
+				if err := a.retire(ctx, io.Discard, op, record); err == nil {
+					t.Fatal("retired with orphaned carrier")
+				}
+				receipt.BlockHash = head.Hash()
+				var preview bytes.Buffer
+				check(a.retire(ctx, &preview, op, record))
+				var evidence struct {
+					Carrier common.Hash
+					Record  txmanager.PublicRecord
+				}
+				check(json.Unmarshal(preview.Bytes(), &evidence))
+				if evidence.Carrier != original.TxHash || evidence.Record.ID != record.ID {
+					t.Fatal("wrong retirement evidence")
+				}
+				if _, err := a.manager.Record(0); err != nil {
+					t.Fatal("preview released nonce")
+				}
+				op.Apply, op.ID = true, "retire-group"
 				check(a.manager.Apply(op, common.Hash{}, io.Discard, func(out io.Writer) error { return a.retire(ctx, out, op, record) }))
+				check(a.manager.Close())
+				open()
 				if _, err := a.manager.Record(0); !errors.Is(err, pebble.ErrNotFound) {
 					t.Fatal(err)
 				}
-				for i := uint32(1); i <= 6; i++ {
-					o, e := a.member(i)
-					check(e)
-					if o.Included == nil || o.Nonce != nil || len(o.SignedVersions) != 0 {
-						t.Fatal("retirement did not detach member", i)
-					}
+				check(saved.load(a.manager))
+				if saved.Included == nil || saved.Nonce != nil || len(saved.SignedVersions) != 0 {
+					t.Fatal("retirement did not detach group")
 				}
 				return
 			}
@@ -836,9 +951,14 @@ func TestPublisherRanges(t *testing.T) {
 				t.Fatal("unacknowledged duplicate")
 			}
 			op.AcknowledgeDuplicate = true
+			if err := a.preview(ctx, io.Discard, op, record); err == nil {
+				t.Fatal("cannot spend unexposed duplicate")
+			}
+			backend.mask.SetInt64(0)
+			backend.logs = nil
 			check(a.preview(ctx, io.Discard, op, record))
 			a.manager.BeforeBroadcast = func(context.Context, *types.Transaction) (txmanager.View, error) { return v, nil }
-			beforeReplacement, e := trackedPositions(a.positions, true)
+			beforeReplacement, e := a.task.tracked(true)
 			check(e)
 			op.Apply, op.ID = true, "replay-range"
 			check(a.manager.Apply(op, permit.Authorization, io.Discard, func(out io.Writer) error { return a.applyTransaction(ctx, out, op) }))
@@ -850,13 +970,13 @@ func TestPublisherRanges(t *testing.T) {
 				}
 				// Crash after the replacement is broadcast but before watches
 				// learn its hash. Only local receipts are available on restart.
-				check(a.manager.SaveTrackedTasks(beforeReplacement...))
+				check(a.manager.SaveTrackedTasks(beforeReplacement))
 				check(a.manager.Close())
 				open()
 				backend.logs = nil
-				backend.mask.SetInt64(126)
+				backend.mask.SetInt64(63)
 				backend.nonce = 1
-				data, e := event.Inputs.NonIndexed().Pack(uint32(1), uint32(6))
+				data, e := event.Inputs.NonIndexed().Pack(uint32(0))
 				check(e)
 				h := replacement.Hash()
 				backend.receipts[h] = &types.Receipt{TxHash: h, BlockNumber: head.Number, BlockHash: head.Hash(), Status: 1, GasUsed: 50000, EffectiveGasPrice: big.NewInt(2), BlobGasUsed: replacement.BlobGas(), BlobGasPrice: big.NewInt(1), Logs: []*types.Log{{Address: view.Address, Topics: []common.Hash{event.ID, id}, Data: data, TxHash: h, BlockHash: head.Hash(), BlockNumber: 10}}}

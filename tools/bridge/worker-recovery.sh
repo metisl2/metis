@@ -40,12 +40,12 @@ deadline=$((SECONDS+30))
 until [[ -s "$run/stall" ]]; do kill -0 "$server"; ((SECONDS < deadline)); sleep 0.1; done
 jq --arg api "http://127.0.0.1:$(cat "$run/stall")" '.Prepared=$api | .Recovery.RPCTimeout="2s"' "$config" > "$run/stalled.json"
 # A failed one-shot read must retain a watch even before the first signature.
-if "$bin" publisher publish "$batch" --index 0 --config "$run/stalled.json" --permission "$permit" >"$run/attempt" 2>&1; then
+if "$bin" publisher publish "$batch" --group 0 --timeout 8s --config "$run/stalled.json" --permission "$permit" >"$run/attempt" 2>&1; then
   echo 'expected Prepared outage' >&2
   exit 1
 fi
 grep -q '^Error: context deadline exceeded$' "$run/attempt"
-jq -e --arg id "$batch" '.state=="pending" and .batchID==$id and .offset==0 and .count==1 and .missing==[0]' <(grep '^{' "$run/attempt") >/dev/null
+jq -e --arg id "$batch" '.state=="pending" and .batchID==$id and .groupIndex==0 and .missingGroups==[0] and (has("offset")|not) and (has("count")|not)' <(grep '^{' "$run/attempt") >/dev/null
 kill "$server"; wait "$server" 2>/dev/null || true; server=
 jq -e --arg id "$batch" '.task.BatchID==$id and .task.Nonce==null and .lastError=="unavailable"' "$snapshot" >/dev/null
 "$bin" publisher run --config "$config" >"$run/outage.log" 2>&1 &
@@ -72,9 +72,9 @@ wait_covered(){
 }
 wait_covered
 carrier=$(jq -er '.task.Included.TxHash' "$snapshot")
-for attempt in 1 2; do "$bin" publisher enqueue "$batch" --index 0 --config "$config" >/dev/null; done
-until [[ ! -e "$run/tasks/$batch-0-1.json" ]] && jq -e --arg id "$batch" '
-  .task.Intake | .State=="accepted" and .BatchID==$id and .Index==0 and .Count==1
+for attempt in 1 2; do "$bin" publisher enqueue "$batch" --group 0 --config "$config" >/dev/null; done
+until [[ ! -e "$run/tasks/$batch-group-0.json" ]] && jq -e --arg id "$batch" '
+  .task.Intake | .State=="accepted" and .BatchID==$id and .GroupIndex==0
 ' "$snapshot" >/dev/null; do kill -0 "$worker"; ((SECONDS < deadline)); sleep 0.2; done
 wait_covered
 test "$(jq -er .task.Included.TxHash "$snapshot")" = "$carrier"

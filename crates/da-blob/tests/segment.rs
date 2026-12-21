@@ -431,69 +431,62 @@ fn ordered_blob_merkle_root() -> anyhow::Result<()> {
     #[derive(serde::Deserialize)]
     struct Vector {
         hashes: Vec<B256>,
-        boundaries: Vec<Boundary>,
-        #[serde(flatten)]
-        range: Boundary,
+        cases: Vec<Case>,
     }
     #[derive(serde::Deserialize)]
-    struct Boundary {
-        #[serde(default)]
+    #[serde(rename_all = "camelCase")]
+    struct Case {
         total: usize,
-        root: B256,
+        group_index: usize,
         offset: usize,
         count: usize,
+        leaf: B256,
+        root: B256,
         proof: Vec<B256>,
     }
     let v: Vector = serde_json::from_str(include_str!(
-        "../../../spec/testvectors/da/merkle-range.json"
+        "../../../spec/testvectors/da/merkle-group.json"
     ))?;
-    fn collect(
-        hashes: &[B256],
-        left: usize,
-        target: &std::ops::Range<usize>,
-        proof: &mut Vec<B256>,
-    ) -> B256 {
-        let disjoint = left + hashes.len() <= target.start || left >= target.end;
-        let before = proof.len();
-        let root = if hashes.len() == 1 {
-            keccak256(
-                (keccak256(b"METIS_BLOB_LEAF_V1"), left as u32, hashes[0]).abi_encode_params(),
-            )
-        } else {
-            let k = 1 << (hashes.len() - 1).ilog2();
-            let a = collect(&hashes[..k], left, target, proof);
-            let b = collect(&hashes[k..], left + k, target, proof);
-            keccak256((keccak256(b"METIS_BLOB_NODE_V1"), a, b).abi_encode_params())
-        };
-        if disjoint {
-            proof.truncate(before);
-            proof.push(root);
+    fn tree(leaves: &[B256], g: usize, proof: &mut Vec<B256>) -> B256 {
+        if leaves.len() == 1 {
+            return leaves[0];
         }
-        root
+        let k = 1 << (leaves.len() - 1).ilog2();
+        let a = tree(&leaves[..k], g, proof);
+        let b = tree(&leaves[k..], g.checked_sub(k).unwrap_or(usize::MAX), proof);
+        if g < leaves.len() {
+            proof.push(if g < k { b } else { a });
+        }
+        keccak256((keccak256(b"METIS_BLOB_NODE_V1"), a, b).abi_encode_params())
     }
     assert_eq!(blob_hash_root(&[]), B256::ZERO);
     assert_eq!(blob_hash_root(&[B256::ZERO; 257]), B256::ZERO);
-    for range in std::iter::once(v.range).chain(v.boundaries) {
-        let hashes = if range.total == 0 {
-            v.hashes.clone()
-        } else {
-            (0..range.total).map(|i| v.hashes[i % 63]).collect()
-        };
-        assert_eq!(blob_hash_root(&hashes), range.root);
+    for c in v.cases {
+        let hashes = &v.hashes[..c.total];
+        assert_eq!(c.offset, 6 * c.group_index);
+        assert_eq!(c.count, 6.min(c.total - c.offset));
+        let leaves: Vec<_> = hashes
+            .chunks(6)
+            .enumerate()
+            .map(|(i, group)| {
+                let mut bytes = (keccak256(b"METIS_BLOB_GROUP_V1"), i as u32).abi_encode_params();
+                for h in group {
+                    bytes.extend_from_slice(h.as_slice());
+                }
+                keccak256(bytes)
+            })
+            .collect();
+        assert_eq!(leaves[c.group_index], c.leaf);
         let mut proof = Vec::new();
-        let inner = collect(
-            &hashes,
-            0,
-            &(range.offset..range.offset + range.count),
-            &mut proof,
-        );
+        let inner = tree(&leaves, c.group_index, &mut proof);
+        assert_eq!(proof, c.proof);
         assert_eq!(
             keccak256(
-                (keccak256(b"METIS_BLOB_ROOT_V1"), hashes.len() as u32, inner).abi_encode_params()
+                (keccak256(b"METIS_BLOB_ROOT_V1"), c.total as u32, inner).abi_encode_params()
             ),
-            range.root
+            c.root
         );
-        assert_eq!(proof, range.proof);
+        assert_eq!(blob_hash_root(hashes), c.root);
     }
     Ok(())
 }

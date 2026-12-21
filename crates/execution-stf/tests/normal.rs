@@ -1615,39 +1615,30 @@ struct PublishedRange {
 }
 
 // Rebuild every sibling from archived global positions, independently of calldata.
-fn check_publication_proof(
-    hashes: &[B256],
-    start: usize,
-    count: usize,
-    proof: &[B256],
-) -> Result<()> {
+fn check_publication_proof(hashes: &[B256], mut g: usize, proof: &[B256]) -> Result<()> {
     use alloy_primitives::keccak256;
     use alloy_sol_types::SolValue;
-
-    ensure!(
-        count > 0 && start < hashes.len() && count <= hashes.len() - start,
-        "invalid publication interval"
-    );
-    let leaf = keccak256(b"METIS_BLOB_LEAF_V1");
+    use metis_da_blob::manifest::BLOBS_PER_GROUP;
+    let leaf = keccak256(b"METIS_BLOB_GROUP_V1");
     let node = keccak256(b"METIS_BLOB_NODE_V1");
     let mut level: Vec<_> = hashes
-        .iter()
+        .chunks(BLOBS_PER_GROUP)
         .enumerate()
-        .map(|(i, h)| keccak256((leaf, i as u32, *h).abi_encode_params()))
+        .map(|(i, group)| {
+            let mut data = (leaf, i as u32).abi_encode_params();
+            for h in group {
+                data.extend_from_slice(h.as_slice());
+            }
+            keccak256(data)
+        })
         .collect();
-    let (mut a, mut b) = (start, start + count);
-    // Left siblings appear outermost first. Right siblings appear innermost first.
-    let mut lower = Vec::new();
-    let mut upper = Vec::new();
+    ensure!(g < level.len(), "invalid group");
+    let mut siblings = Vec::new();
     while level.len() > 1 {
-        if a % 2 == 1 {
-            lower.push(level[a - 1]);
+        if let Some(hash) = level.get(g ^ 1) {
+            siblings.push(*hash);
         }
-        if b % 2 == 1 && b < level.len() {
-            upper.push(level[b]);
-        }
-        a /= 2;
-        b = b.div_ceil(2);
+        g /= 2;
         level = level
             .chunks(2)
             .map(|pair| match pair {
@@ -1656,30 +1647,21 @@ fn check_publication_proof(
             })
             .collect();
     }
-    ensure!(
-        lower.iter().rev().chain(&upper).eq(proof),
-        "incorrect publication proof"
-    );
+    ensure!(siblings == proof, "incorrect publication proof");
     Ok(())
 }
 
 #[test]
 fn archived_publication_proof() -> Result<()> {
     let vector: serde_json::Value = serde_json::from_str(include_str!(
-        "../../../spec/testvectors/da/merkle-range.json"
+        "../../../spec/testvectors/da/merkle-group.json"
     ))?;
     let samples: Vec<B256> = serde_json::from_value(vector["hashes"].clone())?;
-    for case in std::iter::once(&vector).chain(vector["boundaries"].as_array().unwrap()) {
-        let hashes = match case.get("total") {
-            None => samples.clone(),
-            Some(n) => (0..serde_json::from_value::<usize>(n.clone())?)
-                .map(|i| samples[i % 63])
-                .collect(),
-        };
+    for case in vector["cases"].as_array().unwrap() {
+        let total: usize = serde_json::from_value(case["total"].clone())?;
+        let g: usize = serde_json::from_value(case["groupIndex"].clone())?;
         let mut proof: Vec<B256> = serde_json::from_value(case["proof"].clone())?;
-        let offset = serde_json::from_value(case["offset"].clone())?;
-        let count = serde_json::from_value(case["count"].clone())?;
-        let check = |nodes: &[B256]| check_publication_proof(&hashes, offset, count, nodes);
+        let check = |nodes: &[B256]| check_publication_proof(&samples[..total], g, nodes);
         check(&proof)?;
         proof.push(B256::ZERO);
         assert!(check(&proof).is_err());
@@ -1690,10 +1672,47 @@ fn archived_publication_proof() -> Result<()> {
             assert!(check(&proof).is_err());
         }
     }
+    // Exercise the same four Full and Compact inputs as the other clients.
+    use alloy_sol_types::SolValue;
+    use metis_da_blob::manifest::{BLOBS_PER_GROUP, BatchManifest};
+    let calls: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../spec/testvectors/da/manifest-abi.json"
+    ))?;
+    let publications = calls["publications"].as_array().unwrap();
+    let keys = [(1usize, 0u32), (14, 2), (193, 0), (256, 42)];
+    assert_eq!(publications.len(), keys.len());
+    for (call, (n, g)) in publications.iter().zip(keys) {
+        assert_eq!(call["total"], n);
+        assert_eq!(call["groupIndex"], g);
+        let offset = g as usize * BLOBS_PER_GROUP;
+        assert_eq!(call["offset"], offset);
+        assert_eq!(call["count"], BLOBS_PER_GROUP.min(n - offset));
+        let raw: Bytes = serde_json::from_value(call["abi"].clone())?;
+        let m = BatchManifest::decode(&raw)?;
+        m.verify_blob_hashes(&samples[..n])?;
+        assert_eq!(
+            m.id(),
+            serde_json::from_value::<B256>(call["batchID"].clone())?
+        );
+        let words = <[B256; 8]>::abi_decode_validate(&raw)?;
+        let full: Bytes = serde_json::from_value(call["full"].clone())?;
+        let compact: Bytes = serde_json::from_value(call["compact"].clone())?;
+        let (_, _, proof) = <([B256; 8], u32, Vec<B256>)>::abi_decode_params_validate(&full[4..])?;
+        check_publication_proof(&samples[..n], g as usize, &proof)?;
+        let packed = (n as u64) << 32 | u64::from(g);
+        assert_eq!(call["totalAndGroupIndex"], packed);
+        assert_eq!(&full[..4], &[0xd1, 0x95, 0x1e, 0xe2]);
+        assert_eq!(&full[4..], (words, g, proof.as_slice()).abi_encode_params());
+        assert_eq!(&compact[..4], &[0xcd, 0x12, 0xea, 0x18]);
+        assert_eq!(
+            &compact[4..],
+            (m.metadata_commitment(), packed, proof.as_slice()).abi_encode_params()
+        );
+    }
     Ok(())
 }
 
-/// Each registration wraps one canonical 256-byte Manifest in ABI bytes.
+/// Each registration is the canonical 256-byte Manifest.
 /// Only full publications inline the eight words. acceptRange only sends the ordered
 /// IDs, packed range, replay, checkpoint and post anchor alongside P and proof.
 fn check_settlement_calldata(
@@ -1722,12 +1741,10 @@ fn check_settlement_calldata(
     let mut hashes = Vec::new();
     let mut words = Vec::new();
     for (item, raw) in prepared.iter().zip(registrations) {
-        let registration = bytes(raw)?;
-        assert_eq!(registration.len(), 320);
-        let encoded = Bytes::abi_decode_validate(&registration)?;
+        let encoded = bytes(raw)?;
         assert_eq!(encoded.len(), 256);
-        assert_eq!(registration.as_ref(), encoded.abi_encode());
         let m = BatchManifest::decode(&encoded)?;
+        assert_eq!(encoded.as_ref(), m.abi_encode());
         assert_eq!(m, serde_json::from_value(item["Manifest"].clone())?);
         assert_eq!(m.id(), hash(&item["ID"])?);
         let ordered: Vec<B256> = serde_json::from_value(item["BlobVersionedHashes"].clone())?;
@@ -1776,9 +1793,9 @@ fn check_settlement_calldata(
         assert_eq!(call["hash"], price["hash"]);
         let input = bytes(&call["input"])?;
         let (selector, args) = input.split_at(4);
-        let (index, offset, proof) = match selector {
+        let (index, group, proof) = match selector {
             [0xd1, 0x95, 0x1e, 0xe2] => {
-                let (published, offset, proof) =
+                let (published, group, proof) =
                     <([B256; 8], u32, Vec<B256>)>::abi_decode_params_validate(args)?;
                 let index = words
                     .iter()
@@ -1787,9 +1804,9 @@ fn check_settlement_calldata(
                 assert_eq!(input.len(), 356 + 32 * proof.len());
                 assert_eq!(
                     args,
-                    (published, offset, proof.as_slice()).abi_encode_params()
+                    (published, group, proof.as_slice()).abi_encode_params()
                 );
-                (index, offset, proof)
+                (index, group, proof)
             }
             [0xcd, 0x12, 0xea, 0x18] => {
                 let (metadata, span, proof) =
@@ -1809,10 +1826,13 @@ fn check_settlement_calldata(
         let gas = price["blobGas"]
             .as_u64()
             .context("missing publication Blob gas")?;
-        assert!(gas > 0 && gas.is_multiple_of(DATA_GAS_PER_BLOB));
-        let start = usize::try_from(offset)?;
-        let count = usize::try_from(gas / DATA_GAS_PER_BLOB)?;
-        check_publication_proof(&hashes[index], start, count, &proof)?;
+        use metis_da_blob::manifest::BLOBS_PER_GROUP;
+        let g = usize::try_from(group)?;
+        check_publication_proof(&hashes[index], g, &proof)?;
+        let start = g * BLOBS_PER_GROUP;
+        let count = BLOBS_PER_GROUP.min(hashes[index].len() - start);
+        assert_eq!(gas, count as u64 * DATA_GAS_PER_BLOB);
+        assert!(!coverage[index][start]);
         coverage[index][start..start + count].fill(true);
         total_blob_gas += gas;
         assert_eq!(price["calldataBytes"], input.len());

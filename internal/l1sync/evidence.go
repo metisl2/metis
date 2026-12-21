@@ -772,6 +772,12 @@ func verifyPublicationBlock(r route, h *types.Header, value executionBlock, prox
 	if _, err := checkpoint.VerifyLatestAcceptedAt(h.Root, r.AcceptedRoute, proxy); err != nil {
 		return err
 	}
+	return verifyPublicationLogs(h, value, logs, carriers)
+}
+
+// The caller authenticates the proxy and both block roots. Each wrapper log
+// then refers to the same transaction-local Blob list, regardless of g.
+func verifyPublicationLogs(h *types.Header, value executionBlock, logs []types.Log, carriers map[l1Event]publicationCarrier) error {
 	transactions := value.block.Transactions()
 	firstBlob := make([]int, len(transactions))
 	var blobIndex int

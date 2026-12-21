@@ -60,16 +60,24 @@ mod wire {
     }
 }
 
+pub const BLOBS_PER_GROUP: usize = 6;
+
 pub fn blob_hash_root(hashes: &[B256]) -> B256 {
     if !(1..=MAX_BATCH_BLOBS).contains(&hashes.len()) {
         return B256::ZERO;
     }
-    let leaf = keccak256(b"METIS_BLOB_LEAF_V1");
+    let leaf = keccak256(b"METIS_BLOB_GROUP_V1");
     let node = keccak256(b"METIS_BLOB_NODE_V1");
     let mut tree: Vec<_> = hashes
-        .iter()
+        .chunks(BLOBS_PER_GROUP)
         .enumerate()
-        .map(|(i, hash)| keccak256((leaf, i as u32, *hash).abi_encode_params()))
+        .map(|(i, group)| {
+            let mut bytes = (leaf, i as u32).abi_encode_params();
+            for hash in group {
+                bytes.extend_from_slice(hash.as_slice());
+            }
+            keccak256(bytes)
+        })
         .collect();
     let mut size = tree.len();
     while size > 1 {

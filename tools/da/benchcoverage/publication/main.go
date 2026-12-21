@@ -165,9 +165,11 @@ func (c *chain) deployTarget(scheme string, p da.Prepared, upgrades int) (artifa
 
 type evidence struct {
 	Offset, Count, ZeroBytes int
-	Sender                   common.Address
+	Sender, Registry         common.Address
 	Nonce                    uint64
 	BatchID                  common.Hash
+	Root                     common.Hash
+	Proof                    []common.Hash
 	Data                     hexutil.Bytes
 	Hashes                   []common.Hash
 	Bitmap                   string
@@ -189,8 +191,8 @@ func (c *chain) measure(a artifact, to common.Address, scheme string, upgrades i
 	for j, part := range parts {
 		start, s := part.offset, part.side
 		count := len(s.Blobs)
-		proof := must(da.BlobRangeProof(p.BlobVersionedHashes, start, count))
-		data := a.pack("publishDA", m.Packed(), uint32(start), proof) // #nosec G115 -- verified Batch positions are below 256
+		index, word, proof := publicationArgs(p.BlobVersionedHashes, start, count)
+		data := a.pack("publishDA", m.Packed(), index, proof) // #nosec G115 -- verified Batch positions are below 256
 		signer := key
 		short := j != 0 || scenario == "missing"
 		if scenario == "competition" && j == 1 {
@@ -209,7 +211,6 @@ func (c *chain) measure(a artifact, to common.Address, scheme string, upgrades i
 			}
 		}
 		if short {
-			word := da.PackTotalAndOffset(uint32(m.BlobCount()), uint32(start)) // #nosec G115 -- verified Batch extent
 			data = a.pack("publishDACompact", must(m.MetadataCommitment()), word, proof)
 		}
 		r, signed := c.mine(signer, &to, data, s)
@@ -221,14 +222,14 @@ func (c *chain) measure(a artifact, to common.Address, scheme string, upgrades i
 		} else if want.Sign() == 0 {
 			ok(len(r.Logs) == 2, "first events")
 			lg := r.Logs[0]
-			ok(lg.Address == to && lg.Topics[0] == a.ABI.Events["BatchRegistered"].ID && lg.Topics[1] == id && bytes.Equal(lg.Data[64:], raw), "registration")
+			ok(lg.Address == to && len(lg.Topics) == 2 && lg.Topics[0] == a.ABI.Events["BatchRegistered"].ID && lg.Topics[1] == id && bytes.Equal(lg.Data, registrationData(raw)), "registration")
 		} else {
 			ok(len(r.Logs) == 1, "extra event")
 		}
 		if scenario != "missing" {
 			ok(r.Status == 1, "failed publication")
 			l := r.Logs[len(r.Logs)-1]
-			ok(l.Address == to && l.Topics[0] == a.ABI.Events["DAPublished"].ID && l.Topics[1] == id && len(l.Data) == 64 && common.BytesToHash(l.Data[:32]) == hash(int64(start)) && common.BytesToHash(l.Data[32:]) == hash(int64(count)), "publication")
+			ok(l.Address == to && len(l.Topics) == 2 && l.Topics[0] == a.ABI.Events["DAPublished"].ID && l.Topics[1] == id && bytes.Equal(l.Data, publicationEvent(start, count)), "publication")
 			for k := range count {
 				want.SetBit(want, start+k, 1)
 			}
@@ -237,7 +238,7 @@ func (c *chain) measure(a artifact, to common.Address, scheme string, upgrades i
 		ok(got.Cmp(want) == 0, "bitmap")
 		ev = append(ev, evidence{
 			Offset: start, Count: count, ZeroBytes: bytes.Count(data, []byte{0}),
-			Sender: sender, Nonce: signed.Nonce(), BatchID: id, Data: data,
+			Sender: sender, Registry: to, Nonce: signed.Nonce(), BatchID: id, Root: m.BlobHashesRoot, Proof: proof, Data: data,
 			Hashes: s.BlobHashes(), Bitmap: got.Text(16), Receipt: r,
 		})
 	}
@@ -311,11 +312,11 @@ func main() {
 		p.Manifest.BlobHashesRoot = da.BlobHashRoot(p.BlobVersionedHashes)
 		p.ID = must(p.Manifest.ID())
 		ok(p.Manifest.VerifyBlobHashes(p.BlobVersionedHashes) == nil, "local manifest")
-		runCases(chains, scheme, p, normal, piece, split)
+		runCases(chains, scheme, p, normal)
 	}
 }
 
-func runCases(chains []*chain, scheme string, p da.Prepared, normal []segment, piece func(int, int) segment, split func(int) []segment) {
+func runCases(chains []*chain, scheme string, p da.Prepared, normal []segment) {
 	n := p.Manifest.BlobCount()
 	for _, c := range chains {
 		for _, upgrades := range []int{0, 16} {
@@ -323,19 +324,16 @@ func runCases(chains []*chain, scheme string, p da.Prepared, normal []segment, p
 			a, to := c.deployTarget(scheme, p, upgrades)
 			c.measure(a, to, scheme, upgrades, p, "normal", normal)
 			if n == 19 {
-				c.measure(a, to, scheme, upgrades, p, "sparse", []segment{piece(12, 2), piece(3, 1)})
-				c.measure(a, to, scheme, upgrades, p, "limit2", split(2))
+				c.measure(a, to, scheme, upgrades, p, "sparse", []segment{normal[2], normal[0]})
+
 				c.measure(a, to, scheme, upgrades, p, "competition", normal)
 				c.measure(a, to, scheme, upgrades, p, "missing", normal[1:2])
 			}
 			if n == 193 {
-				c.measure(a, to, scheme, upgrades, p, "maxproof", []segment{piece(127, 2)})
+				c.measure(a, to, scheme, upgrades, p, "maxproof", normal[1:2])
 			}
 			if n == 255 || n == 133 || n == 193 {
-				worst := piece(63, 2)
-				if n != 255 {
-					worst = piece(61, 6)
-				}
+				worst := normal[1]
 				c.measure(a, to, scheme, upgrades, p, "reorg", []segment{normal[0], worst, worst})
 			}
 			restore()
@@ -348,10 +346,7 @@ func runCases(chains []*chain, scheme string, p da.Prepared, normal []segment, p
 		replay.profile = "osaka"
 		defer replay.snapshot()()
 		a, to := replay.deployTarget(scheme, p, 16)
-		interval := piece(61, 6)
-		if n == 255 {
-			interval = piece(63, 2)
-		}
+		interval := normal[1]
 		replay.measure(a, to, scheme, 16, p, "frozen", []segment{interval})
 	}
 }

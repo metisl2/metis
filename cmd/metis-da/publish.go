@@ -7,12 +7,13 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/metisl2/metis/da"
 	"github.com/metisl2/metis/internal/cli"
 	"github.com/metisl2/metis/internal/dapublisher"
 )
 
 func publisherCommand() *cobra.Command {
-	group := cli.Group("publisher", "Submit and observe explicitly requested positions")
+	group := cli.Group("publisher", "Submit and observe explicitly requested groups")
 	for _, name := range []string{"publish", "enqueue", "run"} {
 		cmd := &cobra.Command{Use: name, Args: cobra.NoArgs, Short: name + " DA publication tasks"}
 		group.AddCommand(cmd)
@@ -25,30 +26,28 @@ func publisherCommand() *cobra.Command {
 			cmd.Flags().StringVar(&permit, "permission", "", "current publication authority")
 			if name == "publish" {
 				cmd.Flags().DurationVar(&timeout, "timeout", 5*time.Minute, "deadline for the requested coverage")
-				cmd.Long = "Publish frozen Blob positions using the configured working account and publication permission. The publisher needs S3 write access to the required archives and read access to the Prepared API for new batches."
+				cmd.Long = "Publish frozen Blob groups using the configured working account and publication permission. The publisher needs S3 write access to the required archives and read access to the Prepared API for new batches."
 				cli.RequireFlags(cmd, "permission")
 			}
 		}
 		if name != "run" {
 			cmd.Use += " BATCH_ID"
 			cmd.Args = cobra.ExactArgs(1)
-			cmd.Flags().Uint32Var(&t.Index, "index", 0, "frozen position")
-			cmd.Flags().Uint32Var(&t.Count, "count", 1, "number of positions to cover, possibly across transactions")
+			cmd.Flags().Uint32Var(&t.GroupIndex, "group", 0, "zero-based Blob group")
 			if name == "publish" {
 				cmd.Flags().BoolVar(&t.All, "all", false, "cover the entire frozen Batch")
-				cmd.MarkFlagsOneRequired("index", "all")
-				cmd.MarkFlagsMutuallyExclusive("index", "all")
-				cmd.MarkFlagsMutuallyExclusive("count", "all")
+				cmd.MarkFlagsOneRequired("group", "all")
+				cmd.MarkFlagsMutuallyExclusive("group", "all")
 			} else {
-				cli.RequireFlags(cmd, "index")
+				cli.RequireFlags(cmd, "group")
 			}
 		}
 		cmd.RunE = cli.WithSignals(func(cmd *cobra.Command, args []string) error {
 			if name == "run" {
 				return cli.WorkerError(dapublisher.Run(cmd.Context(), cmd.OutOrStdout(), *config, permit, nil))
 			}
-			if t.Count == 0 || (!t.All && !cmd.Flags().Changed("index")) {
-				return errors.New("specify --all or an index with a positive count")
+			if t.GroupIndex >= da.MaxGroups || (!t.All && !cmd.Flags().Changed("group")) {
+				return errors.New("specify --all or --group 0..42")
 			}
 			if err := t.BatchID.UnmarshalText([]byte(args[0])); err != nil {
 				return err

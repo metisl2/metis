@@ -107,11 +107,11 @@ for (const [reason, offset, first, second] of [
 // Build the two calls directly from words, independently of the contract ABI.
 const be = (n) => BigInt(n).toString(16).padStart(64, "0");
 const selector = (signature) => "0x" + keccak(Buffer.from(signature)).slice(0, 8);
-const publications = readVector("da/merkle-range.json")
-  .boundaries.filter(({ total }) => [1, 255, 256].includes(total))
-  .map(({ total, offset, count, proof, root }) => {
+const publications = readVector("da/merkle-group.json")
+  .cases.filter(({ total, groupIndex }) => ({ 1: 0, 14: 2, 193: 0, 256: 42 })[total] === groupIndex)
+  .map(({ total, groupIndex, offset, count, proof, root }) => {
     const data = sample("publication", 1, BigInt(total * 130048), 1n, 1n, 1n, 1n);
-    const blobRange = (BigInt(total) << 32n) | BigInt(offset);
+    const totalAndGroupIndex = (BigInt(total) << 32n) | BigInt(groupIndex);
     const tail = be(proof.length) + proof.map((h) => h.slice(2)).join("");
     const abi = data.abi.slice(0, -64) + root.slice(2);
     const m = data.metadataCommitment;
@@ -123,15 +123,15 @@ const publications = readVector("da/merkle-range.json")
         "publishDA((bytes32,uint96,bytes32,bytes32,bytes32,bytes32,bytes32,bytes32),uint32,bytes32[])",
       ) +
       abi.slice(2) +
-      be(offset) +
+      be(groupIndex) +
       be(320) +
       tail;
     const compact =
       selector("publishDACompact(bytes32,uint64,bytes32[])") +
       m.slice(2) +
-      be(blobRange) +
+      be(totalAndGroupIndex) +
       be(96) +
       tail;
-    return { total, offset, count, abi, batchID, blobRange, full, compact };
+    return { total, groupIndex, offset, count, abi, batchID, totalAndGroupIndex, full, compact };
   });
 emit({ cases, malformed, reordered, publications });

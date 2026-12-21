@@ -6,7 +6,14 @@ import {ProxyAdmin} from "@openzeppelin/contracts/proxy/transparent/ProxyAdmin.s
 import {ERC1967Utils} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Utils.sol";
 import {BatchManifest, batchId, unpackCodecAndLength, unpackRange} from "./BatchManifest.sol";
 
-import {MAX_BATCH_BLOBS, unpackTotalAndOffset, reconstructBlobRoot, InvalidBlobRangeProof} from "./BlobCoverage.sol";
+import {
+    MAX_BATCH_BLOBS,
+    unpackTotalAndGroupIndex,
+    BLOBS_PER_GROUP,
+    groupLeaf,
+    groupProofRoot,
+    InvalidBlobRangeProof
+} from "./BlobCoverage.sol";
 import {HistoryRegistry} from "./HistoryRegistry.sol";
 import {IProofVerifier, ISettlementVerifier, verifyProof} from "./IProofVerifier.sol";
 import {productionProofConfigHash, settlementInstanceID} from "./SettlementConfig.sol";
@@ -80,9 +87,9 @@ contract L1Settlement is Ownable2StepUpgradeable {
     /// @notice Emitted on initial registration with the canonical ABI-encoded manifest.
     /// @param batchID Identifier of the registered manifest.
     /// @param manifest Canonical ABI-encoded batch descriptor.
-    event BatchRegistered(bytes32 indexed batchID, bytes manifest);
+    event BatchRegistered(bytes32 indexed batchID, BatchManifest manifest);
     /// @notice Records the authenticated positions covered by the current Blob transaction.
-    event DAPublished(bytes32 indexed batchID, uint32 offset, uint32 count);
+    event DAPublished(bytes32 indexed batchID, uint32 groupIndex);
 
     /// @notice The manifest fails the configured batch constraints.
     error InvalidManifest();
@@ -284,7 +291,7 @@ contract L1Settlement is Ownable2StepUpgradeable {
     }
 
     /// @notice Register and publish, or continue an existing Batch with its full preimage.
-    function publishDA(BatchManifest calldata manifest, uint32 offset, bytes32[] calldata rangeProof)
+    function publishDA(BatchManifest calldata manifest, uint32 groupIndex, bytes32[] calldata proof)
         external
         returns (bytes32 id)
     {
@@ -292,7 +299,7 @@ contract L1Settlement is Ownable2StepUpgradeable {
         (uint32 codec, uint64 length) = unpackCodecAndLength(manifest.codecAndLength);
         if (length == 0 || length > MAX_BATCH_BYTES) revert InvalidManifest();
         uint256 total = 1 + (uint256(length) - 1) / BLOB_CAPACITY;
-        (bytes32 root, uint32 count) = publication(total, offset, rangeProof);
+        (bytes32 root, uint256 mask) = publication(total, groupIndex, proof);
         if (root != manifest.blobHashesRoot) revert InvalidBlobRangeProof();
         id = batchId(manifest);
         uint256 old = publishedBitmap[id];
@@ -302,41 +309,50 @@ contract L1Settlement is Ownable2StepUpgradeable {
                 manifest.networkInstanceId != network || codec != CODEC_VERSION || manifest.authListCommitment == 0
                     || root == 0 || start == 0 || end < start || first > last || versionAt(first) != versionAt(last)
             ) revert InvalidManifest();
-            emit BatchRegistered(id, abi.encode(manifest));
+            emit BatchRegistered(id, manifest);
         }
-        recordPublication(id, old, offset, count);
+        recordPublication(id, old, groupIndex, mask);
     }
 
-    /// @notice Continue a registered Batch. Set totalAndOffset to (uint64(total) << 32) | uint64(offset).
-    function publishDACompact(bytes32 metadataCommitment, uint64 totalAndOffset, bytes32[] calldata rangeProof)
+    /// @notice Continue a registered Batch. Set totalAndGroupIndex to (uint64(total) << 32) | uint64(groupIndex).
+    function publishDACompact(bytes32 metadataCommitment, uint64 totalAndGroupIndex, bytes32[] calldata proof)
         external
         returns (bytes32 id)
     {
         if (!authorizedDAPublishers[msg.sender]) revert Unauthorized();
-        (uint32 total, uint32 offset) = unpackTotalAndOffset(totalAndOffset);
-        (bytes32 root, uint32 count) = publication(total, offset, rangeProof);
+        (uint32 total, uint32 groupIndex) = unpackTotalAndGroupIndex(totalAndGroupIndex);
+        (bytes32 root, uint256 mask) = publication(total, groupIndex, proof);
         id = batchId(metadataCommitment, root);
         uint256 old = publishedBitmap[id];
         if (old == 0) revert InvalidPublication();
-        recordPublication(id, old, offset, count);
+        recordPublication(id, old, groupIndex, mask);
     }
 
-    function publication(uint256 total, uint32 offset, bytes32[] calldata proof)
+    function publication(uint256 total, uint32 groupIndex, bytes32[] calldata proof)
         private
         view
-        returns (bytes32 root, uint32 count)
+        returns (bytes32 root, uint256 mask)
     {
-        if (total > MAX_BATCH_BLOBS || offset >= total) revert InvalidPublication();
-        uint256 remaining = total - offset;
-        while (count < remaining && blobhash(count) != 0) ++count;
-        if (count == 0 || blobhash(count) != 0) revert InvalidPublication();
-        root = reconstructBlobRoot(total, offset, count, proof);
+        if (total == 0 || total > MAX_BATCH_BLOBS || groupIndex > (total - 1) / BLOBS_PER_GROUP) {
+            revert InvalidPublication();
+        }
+        uint256 offset = groupIndex * BLOBS_PER_GROUP;
+        uint256 count = total - offset;
+        if (count > BLOBS_PER_GROUP) count = BLOBS_PER_GROUP;
+        bytes32[] memory hashes = new bytes32[](count);
+        for (uint256 i; i < count; ++i) {
+            hashes[i] = blobhash(i);
+            if (hashes[i] == 0) revert InvalidPublication();
+        }
+        if (blobhash(count) != 0) revert InvalidPublication();
+        root = groupProofRoot(total, groupIndex, groupLeaf(groupIndex, hashes, 0, count), proof);
+        mask = ((uint256(1) << count) - 1) << offset;
     }
 
-    function recordPublication(bytes32 id, uint256 old, uint32 offset, uint32 count) private {
-        uint256 updated = old | (((uint256(1) << count) - 1) << offset);
+    function recordPublication(bytes32 id, uint256 old, uint32 groupIndex, uint256 mask) private {
+        uint256 updated = old | mask;
         if (updated != old) publishedBitmap[id] = updated;
-        emit DAPublished(id, offset, count);
+        emit DAPublished(id, groupIndex);
     }
 
     /// @notice As owner, grant or revoke range submission authority.

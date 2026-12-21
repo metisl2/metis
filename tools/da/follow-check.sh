@@ -36,4 +36,4 @@ jq -se --slurpfile online "$run/online.json" '
   length == 1 and (.[0] | {ID, Manifest, BlobVersionedHashes}) == ($online[0] | {ID, Manifest, BlobVersionedHashes})
 ' "$run/offline.json" >/dev/null
 source tools/da/publisher.sh
-publish_position relay "$id" 0 "$api"
+publish_group relay "$id" 0 "$api" | single_carrier

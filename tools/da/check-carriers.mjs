@@ -1,35 +1,34 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { createPublicClient, http, isAddressEqual, parseAbi, parseEventLogs } from "viem";
+import { createPublicClient, http, isAddressEqual, parseEventLogs } from "viem";
+import { groupBounds, groupCount, blobHashRoot, publicationCarrier } from "./blob-coverage.mjs";
+import { blobCount } from "./blob-packing.mjs";
+import { batchID, encodeManifest } from "./manifest.mjs";
+import { publishedEvent } from "./publication-events.mjs";
 
-const abi = parseAbi(["event DAPublished(bytes32 indexed batchId, uint32 offset, uint32 count)"]);
-
-// The fixtures use two dedicated senders. Only the relay publishes position 1
-// when a relay hash is supplied. Check the complete event even for subranges.
-export async function checkCarriers(
-  el,
-  registry,
-  publisher,
-  batch,
-  report,
-  relay,
-  start = 0,
-  count = batch.BlobVersionedHashes.length,
-) {
+export async function checkCarriers(el, registry, publisher, batch, report, relay, target) {
+  const total = blobCount(batch.Manifest.encodedLength);
+  assert.equal(batchID(encodeManifest(batch.Manifest)), batch.ID);
+  assert.equal(batch.BlobVersionedHashes.length, total);
+  assert.equal(blobHashRoot(batch.BlobVersionedHashes), batch.Manifest.blobHashesRoot);
+  const groups =
+    target === undefined ? Array.from({ length: groupCount(total) }, (_, i) => i) : [target];
+  const range = target === undefined ? { offset: 0, count: total } : groupBounds(total, target);
   assert.equal(report.batchID, batch.ID);
+  assert.equal(report.groupIndex, target);
   assert.equal(report.state, "included");
-  assert.equal(report.offset, start);
-  assert.equal(report.count, count);
-  assert.equal(report.covered, count);
-  let next = start;
+  assert.equal(report.offset, range.offset);
+  assert.equal(report.count, range.count);
+  assert.equal(report.covered, range.count);
+  assert.deepEqual(
+    report.carriers.map((c) => c.groupIndex),
+    groups,
+  );
   let sawRelay = false;
   for (const c of report.carriers) {
-    const p = c.publication;
-    assert.equal(c.offset, next);
-    assert.ok(Number.isSafeInteger(c.count) && c.count > 0);
-    next += c.count;
-    assert.ok(p.offset <= c.offset && next <= p.offset + p.count);
-    assert.ok(p.offset + p.count <= batch.BlobVersionedHashes.length);
+    const { offset, count } = groupBounds(total, c.groupIndex);
+    assert.equal(c.offset, offset);
+    assert.equal(c.count, count);
     const hash = c.txHash;
     const [tx, receipt, block] = await Promise.all([
       el.getTransaction({ hash }),
@@ -42,30 +41,26 @@ export async function checkCarriers(
     assert.equal(receipt.blockNumber, BigInt(c.blockNumber));
     assert.equal(receipt.blockHash, block.hash);
     assert.equal(tx.blockHash, block.hash);
+    assert.equal(tx.transactionIndex, receipt.transactionIndex);
     assert.equal(block.transactions[receipt.transactionIndex], hash);
-    const logs = parseEventLogs({ abi, logs: receipt.logs });
-    assert.ok(
-      logs.some(
-        ({ address, args }) =>
-          isAddressEqual(address, registry) &&
-          args.batchId === batch.ID &&
-          args.offset === p.offset &&
-          args.count === p.count,
-      ),
+    const log = parseEventLogs({ abi: [publishedEvent], logs: receipt.logs }).find(
+      (l) =>
+        isAddressEqual(l.address, registry) &&
+        l.args.batchID === batch.ID &&
+        l.args.groupIndex === c.groupIndex,
     );
+    assert(log);
     assert.deepEqual(
-      tx.blobVersionedHashes,
-      batch.BlobVersionedHashes.slice(p.offset, p.offset + p.count),
+      publicationCarrier(log, tx, total).versionedHashes,
+      batch.BlobVersionedHashes.slice(offset, offset + count),
     );
     assert.equal(c.local, isAddressEqual(tx.from, publisher));
     if (!c.local) {
       assert.equal(hash, relay);
-      assert.equal(c.offset, 1);
-      assert.equal(c.count, 1);
+      assert.equal(c.groupIndex, 1);
       sawRelay = true;
     }
   }
-  assert.equal(next, start + count);
   assert.equal(sawRelay, Boolean(relay));
 }
 

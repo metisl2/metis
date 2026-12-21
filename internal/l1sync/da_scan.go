@@ -187,7 +187,7 @@ func (s *Sync) discoverDA(ctx context.Context, event types.Log) {
 			return
 		}
 	} else {
-		limit := da.MaxBatchBlobs
+		limit := 0 // An unbound hint can only identify a registration to fetch.
 		if c != nil && c.Manifest.StartHeight != 0 {
 			limit = c.Manifest.BlobCount()
 		}
@@ -270,7 +270,9 @@ func (s *Sync) proveDA(ctx context.Context, anchor l1source.Anchor, clock func()
 			c.retry = backoff{}
 			c.Check, c.Solo = false, false
 			full, ok := c.Manifest.PublicationMask()
-			if ok && full == masks[id] {
+			if err := da.ValidateBitmap(c.Manifest.BlobCount(), masks[id].Big()); err != nil {
+				telemetry.Log(ctx, slog.LevelWarn, "Inconsistent DA publication bitmap", "batch", id, "bitmap", masks[id], "error", err)
+			} else if ok && full == masks[id] {
 				c.Proof = l1Point{anchor.Number, anchor.Execution}
 				x.history = append(x.history, id)
 			}

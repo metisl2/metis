@@ -561,7 +561,7 @@ func (m *Manager) Settle(n uint64, report []byte) error {
 	return b.Commit(pebble.Sync)
 }
 
-func (r Record) checkUnexposed(ctx context.Context, c Chain, carriers []common.Hash) error {
+func (r Record) checkUnexposed(ctx context.Context, c Chain, carrier common.Hash) error {
 	if r.Intent.Publication == nil || r.Included != nil || r.HasBroadcastAttempt() {
 		return ErrBusy
 	}
@@ -572,7 +572,7 @@ func (r Record) checkUnexposed(ctx context.Context, c Chain, carriers []common.H
 		}
 	}
 	for _, v := range r.Versions {
-		if len(v.Raw) == 0 || v.SigningAttempts != 1 || len(v.History) != 0 || !v.LastSeen.IsZero() || !v.AcceptedAt.IsZero() || slices.Contains(carriers, v.Hash) {
+		if len(v.Raw) == 0 || v.SigningAttempts != 1 || len(v.History) != 0 || !v.LastSeen.IsZero() || !v.AcceptedAt.IsZero() || carrier == v.Hash {
 			return ErrBusy
 		}
 		if _, err := c.TransactionReceipt(ctx, v.Hash); !errors.Is(err, ethereum.NotFound) {
@@ -593,21 +593,21 @@ func (r Record) checkUnexposed(ctx context.Context, c Chain, carriers []common.H
 
 // RetireUnexposed releases a covered publication only after operator
 // attestation and an independent check of every version and account cursor.
-// The caller supplies the verified carriers and detached tasks in publication order.
-func (m *Manager) RetireUnexposed(ctx context.Context, c Chain, view View, op Operation, carriers []common.Hash, updates []TrackedTask) error {
+// The caller supplies the verified group carrier and its detached watch.
+func (m *Manager) RetireUnexposed(ctx context.Context, c Chain, view View, op Operation, carrier common.Hash, update TrackedTask) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if !op.RetireUnexposed || op.Action != ActionReconcile || !m.domain.AllowReorg || len(carriers) == 0 || slices.Contains(carriers, common.Hash{}) || (op.Apply && (m.readOnly || op.ID == "" || op.ID != m.OperationID)) {
+	if !op.RetireUnexposed || op.Action != ActionReconcile || !m.domain.AllowReorg || carrier == (common.Hash{}) || (op.Apply && (m.readOnly || op.ID == "" || op.ID != m.OperationID)) {
 		return ErrBusy
 	}
 	r, err := m.Target(op)
 	if err != nil {
 		return err
 	}
-	if r.Intent.Publication == nil || len(carriers) != len(r.Intent.Publication.VersionedHashes) || len(updates) != len(carriers) {
+	if r.Intent.Publication == nil || update.Key == "" {
 		return ErrBusy
 	}
-	if err = r.checkUnexposed(ctx, c, carriers); err != nil {
+	if err = r.checkUnexposed(ctx, c, carrier); err != nil {
 		return err
 	}
 	frozen, err := m.Frozen()
@@ -641,9 +641,9 @@ func (m *Manager) RetireUnexposed(ctx context.Context, c Chain, view View, op Op
 	}
 	audit, err := json.Marshal(struct {
 		OperationID string
-		Carriers    []common.Hash
+		Carrier     common.Hash
 		Record      PublicRecord
-	}{op.ID, carriers, r.Public()})
+	}{op.ID, carrier, r.Public()})
 	if err != nil {
 		return err
 	}
@@ -657,7 +657,7 @@ func (m *Manager) RetireUnexposed(ctx context.Context, c Chain, view View, op Op
 	if err = b.Delete(nonceKey(op.Nonce), nil); err != nil {
 		return err
 	}
-	if err = putTracked(b, updates); err != nil {
+	if err = putTracked(b, []TrackedTask{update}); err != nil {
 		return err
 	}
 	if err := reader.canonical(ctx, view); err != nil {
