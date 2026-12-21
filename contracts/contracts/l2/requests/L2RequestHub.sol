@@ -175,7 +175,6 @@ contract L2RequestHub is SystemAccess, BusinessOwner {
         require(msg.data.length == 36, InvalidCalldata());
         uint64 amount = depositGwei();
         sequence = enqueueMember(prepare(kind, index, msg.sender, msg.sender, amount));
-        // forge-lint: disable-next-line(arbitrary-send-eth)
         ESCROW.lockMemberDeposit{value: msg.value}(sequence, msg.sender, amount);
     }
 
@@ -185,7 +184,6 @@ contract L2RequestHub is SystemAccess, BusinessOwner {
         require(msg.sender == L2_TREASURY, UnauthorizedTreasury());
         uint64 amount = depositGwei();
         sequence = enqueue(prepare(RequestKind.FundRewards, 0, msg.sender, address(0), amount));
-        // forge-lint: disable-next-line(arbitrary-send-eth)
         ESCROW.lockRewardFunding{value: msg.value}(sequence, msg.sender, amount);
     }
 
@@ -334,7 +332,6 @@ contract L2RequestHub is SystemAccess, BusinessOwner {
         r.keyID = keyID;
         sequence = enqueue(r);
         // Forward the caller's Bond to the fixed Escrow.
-        // forge-lint: disable-next-line(arbitrary-send-eth)
         ESCROW.lockDeposit{value: bondWei}(sequence, msg.sender, refund, bondGwei);
         fundKeyReveal(sequence, refund, daFee, tip);
     }

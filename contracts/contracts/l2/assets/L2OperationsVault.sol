@@ -30,9 +30,8 @@ contract L2OperationsVault is BusinessOwner, ReentrancyGuardTransient {
     /// @notice As the current owner, pay the recipient from the vault balance.
     /// @param recipient Payable destination other than the zero address or this vault.
     /// @param amountWei Positive amount in wei, up to the current vault balance.
-    // Only the current owner can select the payee.
     // The withdrawal guard covers the payment and its completion event.
-    // forge-lint: disable-next-item(arbitrary-send-eth, reentrancy-events)
+    // forge-lint: disable-next-item(reentrancy-events)
     function withdraw(address payable recipient, uint256 amountWei) external nonReentrant onlyOwner {
         require(recipient != address(0) && recipient != address(this), InvalidRecipient());
         require(amountWei != 0 && amountWei <= address(this).balance, InvalidAmount());

@@ -58,22 +58,33 @@ contract PublicationForwarder {
     }
 }
 
-/// @dev Checks publication coverage, range acceptance, Outbox continuity and record identity.
-contract L1SettlementTest is GroupVectors, SettlementRangeFixture {
+abstract contract L1SettlementTestBase is SettlementRangeFixture {
     uint64 constant TWO_BLOB_MIN_BYTES = 130_049;
 
     function setUp() public {
         deploySettlement(0);
     }
 
-    function testCanonicalDevelopmentCalldata() public pure {
-        SettlementClaim memory c;
-        c.batches = new bytes32[](1);
-        assertEq(abi.encodeCall(L1Settlement.acceptRange, (CONFIG_HASH, c, new bytes(32))).length, 676);
-        c.batches = new bytes32[](64);
-        assertEq(abi.encodeCall(L1Settlement.acceptRange, (CONFIG_HASH, c, new bytes(32))).length, 2692);
+    function rejectManifest(Range memory r) internal {
+        vm.prank(publisher);
+        vm.expectRevert(L1Settlement.InvalidManifest.selector);
+        registry.publishDA(r.m, 0, new bytes32[](0));
+        reject(r, L1Settlement.InvalidRange.selector);
+        assertEq(registry.publishedBitmap(batchId(r.m)), 0);
     }
 
+    function reject(Range memory r, bytes4 reason) internal {
+        uint64 beforeH = registry.latestAcceptedHeight();
+        vm.expectRevert(reason);
+        registry.acceptRange(r.v.proofConfigHash, claim(r), hex"aa");
+        assertEq(registry.latestAcceptedHeight(), beforeH);
+        vm.expectRevert(L1Settlement.InvalidRange.selector);
+        (, uint64 endHeight,,) = unpackRange(r.m.range);
+        registry.readAcceptedRecord(endHeight);
+    }
+}
+
+contract L1SettlementTestOutbox is L1SettlementTestBase {
     function testFirstActiveSettlementWritesOnlyAcceptedRecordHeadAndTime() public {
         bytes32 domain = keccak256("active outbox");
         deploySettlement(domain);
@@ -219,7 +230,9 @@ contract L1SettlementTest is GroupVectors, SettlementRangeFixture {
         assertEq(next.postAnchor.outbox.root, newRoot);
         assertEq(next.postAnchor.outbox.count, 4);
     }
+}
 
+contract L1SettlementTestPublication is GroupVectors, L1SettlementTestBase {
     function testMaximumProofPublication() public {
         string memory v = vm.readFile("../spec/testvectors/da/merkle-group.json");
         bytes32[] memory sample = vm.parseJsonBytes32Array(v, ".hashes");
@@ -576,6 +589,16 @@ contract L1SettlementTest is GroupVectors, SettlementRangeFixture {
         vm.prank(secondPublisher);
         assertEq(registry.publishDA(m, 0, proof), id);
     }
+}
+
+contract L1SettlementTest is L1SettlementTestBase {
+    function testCanonicalDevelopmentCalldata() public pure {
+        SettlementClaim memory c;
+        c.batches = new bytes32[](1);
+        assertEq(abi.encodeCall(L1Settlement.acceptRange, (CONFIG_HASH, c, new bytes(32))).length, 676);
+        c.batches = new bytes32[](64);
+        assertEq(abi.encodeCall(L1Settlement.acceptRange, (CONFIG_HASH, c, new bytes(32))).length, 2692);
+    }
 
     function testRejectPriorJournalAndWrongPrefix() public {
         Range memory r = rangeFixture();
@@ -798,24 +821,6 @@ contract L1SettlementTest is GroupVectors, SettlementRangeFixture {
         reject(r, L1Settlement.InvalidRange.selector);
     }
 
-    function rejectManifest(Range memory r) private {
-        vm.prank(publisher);
-        vm.expectRevert(L1Settlement.InvalidManifest.selector);
-        registry.publishDA(r.m, 0, new bytes32[](0));
-        reject(r, L1Settlement.InvalidRange.selector);
-        assertEq(registry.publishedBitmap(batchId(r.m)), 0);
-    }
-
-    function reject(Range memory r, bytes4 reason) private {
-        uint64 beforeH = registry.latestAcceptedHeight();
-        vm.expectRevert(reason);
-        registry.acceptRange(r.v.proofConfigHash, claim(r), hex"aa");
-        assertEq(registry.latestAcceptedHeight(), beforeH);
-        vm.expectRevert(L1Settlement.InvalidRange.selector);
-        (, uint64 endHeight,,) = unpackRange(r.m.range);
-        registry.readAcceptedRecord(endHeight);
-    }
-
     function testRangeRejectsReorderedPublication() public {
         Range memory r = rangeFixture();
         bytes32 first = r.hashes[0];
@@ -1027,12 +1032,7 @@ contract L1SettlementTest is GroupVectors, SettlementRangeFixture {
     }
 }
 
-/// @dev Keep the historical vector suite below Amsterdam's runtime size limit.
-contract L1SettlementTestVectors is SettlementRangeFixture {
-    function setUp() public {
-        deploySettlement(0);
-    }
-
+contract L1SettlementTestVectors is L1SettlementTestBase {
     function testProtectedAppendAndAcceptedWatermark() public {
         L1Settlement.ProofApproval memory config = L1Settlement.ProofApproval(initialVerifier(), P2);
         L1Settlement.ProtocolUpgrade memory entry = L1Settlement.ProtocolUpgrade(1000, 2);

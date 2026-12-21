@@ -130,7 +130,6 @@ contract L2DepositEscrow is ReentrancyGuardTransient, SystemAccess {
 
         deposits[sequence] = Deposit(payer, refund, amountGwei, status);
         // This liability is observable through the deposit record.
-        // forge-lint: disable-next-line(missing-events-arithmetic)
         escrowLiability += msg.value;
     }
 
@@ -190,7 +189,6 @@ contract L2DepositEscrow is ReentrancyGuardTransient, SystemAccess {
             held.refundableWei = held.tipWei;
         }
         // System calls do not emit transaction receipts. The fee record exposes the transition.
-        // forge-lint: disable-next-line(missing-events-arithmetic)
         if (tipPaidWei != 0) escrowLiability -= tipPaidWei;
     }
 
@@ -216,7 +214,6 @@ contract L2DepositEscrow is ReentrancyGuardTransient, SystemAccess {
         held.status = accepted ? Status.Accepted : (member ? Status.Refunded : Status.Refundable);
         if (accepted || member) {
             // The system call has no transaction receipt. The record exposes the terminal status.
-            // forge-lint: disable-next-line(missing-events-arithmetic)
             escrowLiability -= uint256(amount) * 1 gwei;
         }
     }
@@ -247,7 +244,6 @@ contract L2DepositEscrow is ReentrancyGuardTransient, SystemAccess {
     function payRefund(address recipient, uint256 amount) private {
         require(address(this).balance >= escrowLiability, EscrowUnderfunded(address(this).balance, escrowLiability));
         // The claim status records the removal of the liability.
-        // forge-lint: disable-next-line(missing-events-arithmetic)
         escrowLiability -= amount;
         if (recipient == address(this) || amount == 0) return;
         // Pay the refund address recorded when this deposit was accepted.

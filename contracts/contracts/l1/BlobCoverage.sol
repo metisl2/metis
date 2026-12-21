@@ -29,6 +29,8 @@ function unpackTotalAndGroupIndex(uint64 word) pure returns (uint32 total, uint3
 }
 
 function blobRoot(bytes32[] memory hashes) pure returns (bytes32) {
+    // Each batch must have a valid size, including when checked in a loop.
+    // forge-lint: disable-next-line(require-revert-in-loop)
     if (hashes.length == 0 || hashes.length > MAX_BATCH_BLOBS) revert InvalidBlobRangeProof();
     uint256 width = (hashes.length + BLOBS_PER_GROUP - 1) / BLOBS_PER_GROUP;
     bytes32[] memory nodes = new bytes32[](width);
@@ -50,9 +52,11 @@ function blobRoot(bytes32[] memory hashes) pure returns (bytes32) {
 
 /// @dev The caller has checked N, group index and exact transaction size.
 function groupProofRoot(uint256 total, uint256 i, bytes32 x, bytes32[] calldata proof) pure returns (bytes32) {
-    uint256 cursor;
+    uint256 cursor = 0;
     for (uint256 w = (total + BLOBS_PER_GROUP - 1) / BLOBS_PER_GROUP; w > 1; w = (w + 1) / 2) {
         if ((i ^ 1) < w) {
+            // A missing sibling invalidates the entire proof.
+            // forge-lint: disable-next-line(require-revert-in-loop)
             if (cursor == proof.length) revert InvalidBlobRangeProof();
             bytes32 sibling = proof[cursor++];
             x = i & 1 == 1 ? blobHash(BLOB_NODE, sibling, x) : blobHash(BLOB_NODE, x, sibling);

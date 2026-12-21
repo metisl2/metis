@@ -200,6 +200,8 @@ contract L1Settlement is Ownable2StepUpgradeable {
     /// coordinate release, clock skew and finality before an affected round can be opened.
     function appendUpgrade(ProtocolUpgrade calldata entry, bytes32 proofConfigHash) external onlyUpgradeOwner {
         uint256 count = upgrades.length;
+        // The protocol measures the prebuild horizon from the current L1 block time.
+        // forge-lint: disable-next-item(block-timestamp)
         if (
             uint256(entry.version) != uint256(initialProtocolVersion) + count + 1
                 || (count != 0 && entry.timestamp <= upgrades[count - 1].timestamp)
@@ -342,6 +344,8 @@ contract L1Settlement is Ownable2StepUpgradeable {
         bytes32[] memory hashes = new bytes32[](count);
         for (uint256 i; i < count; ++i) {
             hashes[i] = blobhash(i);
+            // Every position in the group must be backed by a Blob in this transaction.
+            // forge-lint: disable-next-line(require-revert-in-loop)
             if (hashes[i] == 0) revert InvalidPublication();
         }
         if (blobhash(count) != 0) revert InvalidPublication();
