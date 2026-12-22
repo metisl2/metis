@@ -12,7 +12,7 @@ RUN --mount=type=bind,target=/src \
     ./cmd/metis-node ./cmd/metis-da ./cmd/metis-executor \
     && mkdir -p /runtime/data /service-home
 
-FROM ghcr.io/foundry-rs/foundry:v1.10.1 AS contracts
+FROM ghcr.io/foundry-rs/foundry:v1.11.0 AS contracts
 WORKDIR /home/foundry
 COPY --chown=foundry:foundry contracts/ contracts/
 WORKDIR /home/foundry/contracts
