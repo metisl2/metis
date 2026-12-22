@@ -127,6 +127,67 @@ fn exported_snapshot_batches() -> Result<()> {
 }
 
 #[test]
+fn outbox_execution_checkpoints() -> Result<()> {
+    let v = execution_vector("penalty-transitions.json.gz")?;
+    let expected: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../spec/testvectors/bridge/outbox-execution.json"
+    ))?;
+    let field = |object: &serde_json::Value, key: &str| {
+        serde_json::from_value::<Bytes>(object[key].clone())
+    };
+    let disabled = &v["Disabled"];
+    let raw = field(disabled, "Record")?;
+    let record = ReplayRecord::decode_canonical(&raw)?;
+    let context = |publication_plan| -> Result<_> {
+        Ok(replay::ReplayContext {
+            schedule: metis_protocol::ReplaySchedule::client(
+                record.header.network_instance_id.into(),
+            ),
+            chain_id: expected["Source"]["SourceChainId"].as_u64().unwrap(),
+            execution_genesis: 0,
+            outbox_domain: Some(serde_json::from_value(v["Domain"].clone())?),
+            publication_plan,
+            updated_source: None,
+            projection: None,
+            origin_storage_root: None,
+            da_price: serde_json::from_value(v["Price"].clone())?,
+        })
+    };
+    assert!(field(&expected, "Disabled")?.is_empty());
+    assert!(disabled["Requests"].is_null());
+    let (_, block) = replay::verify(
+        &record.body.context.parent,
+        context(record.body.context.publication_plan.into())?,
+        &raw,
+        &field(disabled, "Witness")?,
+        &field(disabled, "Header")?,
+        &[],
+    )?;
+    assert!(block.is_some());
+    // This separate enabled parent uses the same deployment. Replay the
+    // unchanged H1 directly. The shard below replays the H2 pause and UPDATE.
+    let row = &v["Rows"][0];
+    let input =
+        metis_protocol::normal::ReplayInputs::from_ssz_bytes(&field(row, "Replay")?).unwrap();
+    let requests = [field(&expected, "Unchanged")?];
+    assert_eq!(serde_json::to_value(&requests)?, row["Requests"]);
+    assert_eq!(
+        v["Rows"][1]["Requests"],
+        serde_json::json!([expected["Paused"]])
+    );
+    let verified = replay::verify_unsigned(
+        &input.body.context.parent.clone(),
+        context(input.body.context.publication_plan.into())?,
+        input,
+        &field(row, "Witness")?,
+        &field(row, "Header")?,
+        &requests,
+    )?;
+    assert_eq!(verified.head, common_head(&v["Parent"])?);
+    Ok(())
+}
+
+#[test]
 fn exported_penalty_shards() -> Result<()> {
     use metis_protocol::{ProtocolVersion, ReplaySchedule, normal::ReplayInputs};
     use ssz::Encode;

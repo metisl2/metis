@@ -39,8 +39,8 @@ import {DeploymentProof} from "../contracts/shared/proofs/DeploymentProof.sol";
 
 /// @dev Bypass only the remote bootstrap proof to exercise production sending and collection.
 contract OperationsSource is L2Outbox {
-    constructor(B.SourceDomain memory d, AcceptedStorage.Route memory route)
-        L2Outbox(msg.sender, d, Config(100000, 4096, 3, 0, 13), route, route.deployment)
+    constructor(B.SourceDomain memory d, AcceptedStorage.Route memory route, uint64 capacity)
+        L2Outbox(msg.sender, d, Config(100000, 4096, capacity, 0, 13), route, route.deployment)
     {}
 
     function enableNative(bytes32 asset, bytes32 commitment) external {
@@ -195,10 +195,45 @@ contract OperationsVaultTest is Test {
     function deploySource() private returns (OperationsSource) {
         bytes32 key = bytes32(uint256(1));
         B.SourceDomain memory d = B.SourceDomain(block.chainid, key, 1, key, key, 1, B.Direction.MetisToEthereum);
+        return deploySource(d, 3);
+    }
+
+    function deploySource(B.SourceDomain memory d, uint64 capacity) private returns (OperationsSource) {
+        bytes32 key = bytes32(uint256(1));
         DeploymentProof.Deployment memory account = DeploymentProof.Deployment(address(42), key);
-        AcceptedStorage.Route memory route = AcceptedStorage.Route(account, key, key);
-        deployCodeTo("OperationsSource", abi.encode(d, route), L2_OUTBOX);
+        AcceptedStorage.Route memory route = AcceptedStorage.Route(account, d.sourceNetworkInstanceId, key);
+        deployCodeTo("OperationsSource", abi.encode(d, route, capacity), L2_OUTBOX);
         return OperationsSource(L2_OUTBOX);
+    }
+
+    function testExecutionCheckpointRequests() external {
+        string memory v = vm.readFile("../spec/testvectors/bridge/outbox-execution.json");
+        B.SourceDomain memory d = B.SourceDomain(
+            vm.parseJsonUint(v, ".Source.SourceChainId"),
+            vm.parseJsonBytes32(v, ".Source.SourceNetworkInstanceId"),
+            vm.parseJsonUint(v, ".Source.TargetChainId"),
+            vm.parseJsonBytes32(v, ".Source.TargetNetworkInstanceId"),
+            vm.parseJsonBytes32(v, ".Source.OutboxInstanceId"),
+            uint32(vm.parseJsonUint(v, ".Source.BridgeVersion")),
+            B.Direction(vm.parseJsonUint(v, ".Source.Direction"))
+        );
+        vm.chainId(d.sourceChainId);
+        OperationsSource source = deploySource(d, uint64(vm.parseJsonUint(v, ".Capacity")));
+        (bytes32 domain, bytes32 root, uint64 count) = source.executionCheckpoint();
+        assertEq(abi.encode(domain, root, count), new bytes(96));
+        assertEq(vm.parseJsonBytes(v, ".Disabled"), bytes(""));
+
+        source.enable();
+        (domain, root, count) = source.executionCheckpoint();
+        assertEq(domain, source.sourceDomain());
+        assertEq(count, 0);
+        assertEq(abi.encodePacked(bytes1(0x71), abi.encode(domain, root, count)), vm.parseJsonBytes(v, ".Unchanged"));
+        source.pauseSending(true);
+        (domain, root, count) = source.executionCheckpoint();
+        assertEq(abi.encodePacked(bytes1(0x71), abi.encode(domain, root, count)), vm.parseJsonBytes(v, ".Paused"));
+        (bytes32 publicRoot, uint64 publicCount) = source.checkpoint();
+        assertEq(publicRoot, root);
+        assertEq(publicCount, count);
     }
 
     function testNativePrincipalRollsBackOnFailedCollection() external {

@@ -247,6 +247,10 @@ try {
   for (const file of generatedGenesisFiles) {
     copyFileSync(join(work, file), join(genesis, file));
   }
+  copyFileSync(
+    join(work, "outbox-execution.json"),
+    join(vectors, "bridge", "outbox-execution.json"),
+  );
   for (const file of [
     "oversized.json.gz",
     "oversized-wrong-hash.json.gz",

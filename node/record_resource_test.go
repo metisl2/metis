@@ -36,6 +36,7 @@ import (
 	"github.com/metisl2/metis/internal/testkeys"
 	"github.com/metisl2/metis/l1source"
 	"github.com/metisl2/metis/protocol"
+	"github.com/metisl2/metis/protocol/bridge"
 	"github.com/metisl2/metis/storage"
 )
 
@@ -1164,6 +1165,13 @@ func TestPenaltyTransitionExport(t *testing.T) {
 	f := newOutboxHistory(t, false)
 	parent := f.n.CurrentArchiveCursor()
 	domain := f.n.frozen.OutboxDomain
+	disabled := newRequestNodes(t, f.n.image)
+	fixtureFor(disabled.val).source, fixtureFor(disabled.seq).source = fixtureFor(f.val).source, fixtureFor(f.seq).source
+	price := disabled.n.daPrice()
+	disabled.normal()
+	if len(disabled.steps[0].Requests) != 0 {
+		t.Fatal("disabled Outbox emitted a request")
+	}
 	pause, err := fixtureContractABI(t, "L2Outbox").Pack("pauseSending", true)
 	if err != nil {
 		t.Fatal(err)
@@ -1176,6 +1184,19 @@ func TestPenaltyTransitionExport(t *testing.T) {
 	if receipts := rawdb.ReadReceipts(f.n.el, f.n.Head().ExecutionHash, 2, f.n.CurrentHeader().Time, f.n.config); len(receipts) != 2 || receipts[1].Status != 1 {
 		t.Fatal("Outbox pause failed")
 	}
+	source, capacity, ok := f.n.image.OutboxProfile()
+	if !ok || len(f.steps[0].Requests) != 1 || len(f.steps[1].Requests) != 1 || !bytes.Equal(f.steps[0].Requests[0], f.steps[1].Requests[0]) {
+		t.Fatal("paused Outbox lost the unchanged checkpoint")
+	}
+	checkpoints, err := json.Marshal(struct {
+		Source                      bridge.SourceDomain
+		Capacity                    uint64
+		Disabled, Unchanged, Paused hexutil.Bytes
+	}{source, capacity, hexutil.Bytes{}, f.steps[0].Requests[0], f.steps[1].Requests[0]})
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkVector(t, "METIS_EXECUTION_VECTOR_EXPORT", "bridge", "outbox-execution.json", checkpoints)
 	before := f.n.Head()
 	tx := f.tx(3, f.n.frozen.Hub, 30, "topUpBid", uint64(0))
 	raw, err := protocol.MarshalSSZ(&protocol.CandidateInput{Transactions: [][]byte{tx}})
@@ -1211,7 +1232,9 @@ func TestPenaltyTransitionExport(t *testing.T) {
 		Domain, Applied, OriginStorageRoot common.Hash
 		Rows                               []json.RawMessage
 		Signed                             []requestStep
-	}{parent.Head, f.n.Head(), domain, parent.Applied, parent.OriginStorageRoot, rows, f.steps[1:]})
+		Disabled                           requestStep
+		Price                              uint64
+	}{parent.Head, f.n.Head(), domain, parent.Applied, parent.OriginStorageRoot, rows, f.steps[1:], disabled.steps[0], price})
 	if err != nil {
 		t.Fatal(err)
 	}
