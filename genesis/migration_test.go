@@ -295,6 +295,9 @@ func checkFinalizedMigration(t *testing.T, allExiting bool) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if initial.Custody.UnpaidPrincipalGwei != 13 || initial.ConsumedSequence != 2 || initial.Ledger.Meta.Tail != 1 || initial.Ledger.HeapSize != 1 || initial.Members[0].PendingGwei != 9 {
+		t.Fatalf("migrated principal at the timestamp boundary: %+v", initial.NativeConfig)
+	}
 	historical := initial.Members[1]
 	wantRegistered := []uint64{0}
 	if allExiting {

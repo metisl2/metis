@@ -6,9 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math/big"
 	"os"
 	"path/filepath"
+	"slices"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core"
@@ -44,6 +46,8 @@ type Image struct {
 	Records     []Record
 	// Execution carries chain rules and header inputs. Packaged states live in the verified trie.
 	Execution         *core.Genesis
+	initial           state.NativeConfig
+	members           map[uint64]state.Member
 	manifest          Manifest
 	origin            origin
 	anchor            l1source.Anchor
@@ -170,11 +174,11 @@ func buildImage(manifest, authority, evidence, artifacts string, installed bool,
 			return nil, err
 		}
 	}
-	rows, root, err := native(m, anchor, auth)
+	img := &Image{manifest: m, origin: projection(anchor, auth), anchor: anchor, authority: auth}
+	root, err := img.buildNative()
 	if err != nil {
 		return nil, err
 	}
-	img := &Image{Records: rows, manifest: m, origin: projection(anchor, auth), anchor: anchor, authority: auth}
 	block, err := img.loadExecution(filepath.Dir(manifest), artifacts, packageDir, installed)
 	if err != nil {
 		return nil, err
@@ -344,45 +348,9 @@ func (i *Image) BidState() (state.BidState, error) {
 	if common.Hash(tree.Root()) != i.Commitments.ConsensusStateRoot {
 		return state.BidState{}, errors.New("native genesis root mismatch")
 	}
-	config := state.NativeConfig{
-		Execution:        initialExecutionParameters,
-		DA:               m.DA,
-		Delay:            m.Economics.WithdrawalDelaySeconds,
-		KeyRevealTimeout: m.Economics.KeyRevealTimeout,
-		ValidatorKey:     m.Validator.signingKey().Record(protocol.NetworkInstanceID(m.Instance)),
-		MinBond:          m.MinBondGwei,
-		MaxBid:           m.MaxBidGwei, MaxBondGwei: m.MaxBondGwei, MaxBondBoostBPS: m.MaxBondBoostBPS, Registered: m.registration(),
-		Validator:   state.Address(m.Validator.Beneficiary),
-		FixedReward: m.Economics.FixedRewardGwei,
-		SlashBPS:    m.Economics.SlashBPS,
-		JailSeconds: m.Economics.JailSeconds,
-	}
-	if len(m.Sequencers) > 0 {
-		config.HasSequencerIndex = true
-		config.LastSequencerIndex = uint64(len(m.Sequencers)) - 1
-	}
-	s := state.BidState{Schedule: i.Schedule, Tree: *tree, Members: make(map[uint64]state.Member), NativeConfig: config}
-	s.Custody.RewardPoolGwei = m.RewardPoolGwei
-	pending := make(map[uint64]uint64)
-	if m.Migration != nil {
-		for _, p := range m.Migration.Principals {
-			pending[p.Entity] += p.AmountGwei
-			s.Custody.UnpaidPrincipalGwei += p.AmountGwei
-			s.ConsumedSequence++
-			if p.MatureAt <= i.origin.Timestamp {
-				s.Ledger.Meta.Tail++
-			} else {
-				s.Ledger.HeapSize++
-			}
-		}
-	}
-	for i, member := range m.Sequencers {
-		entity := uint64(i)
-		s.Members[entity] = m.initialMember(entity, pending[entity])
-		s.Custody.BondGwei += member.BondGwei
-		s.Custody.BidBalanceGwei += member.BidBalanceGwei
-	}
-	return s, nil
+	config := i.initial
+	config.Registered = slices.Clone(config.Registered)
+	return state.BidState{Schedule: i.Schedule, Tree: *tree, Members: maps.Clone(i.members), NativeConfig: config}, nil
 }
 
 func (i *Image) restoreNativeTree(tree *state.Tree) error {

@@ -104,7 +104,6 @@ type discipline = state.Discipline
 type economics struct{ SlashBPS, FixedRewardGwei, JailSeconds, WithdrawalDelaySeconds, KeyRevealTimeout uint64 }
 type auction struct{ MinBondGwei, MaxBidGwei, MaxBondGwei, MaxBondBoostBPS uint64 }
 type custody = state.Custody
-type queues struct{ FIFOHead, FIFOTail, NextWithdrawalIndex uint64 }
 type anchorValue struct {
 	Origin           origin
 	BeaconRoot       common.Hash
@@ -215,47 +214,74 @@ func (v nativeEntry) put(tree *state.Tree) (Record, error) {
 	return Record{v.ns, v.key, encoded, common.Hash(path), root, nil}, nil
 }
 
-func native(m Manifest, a l1source.Anchor, authority l1source.Authority) ([]Record, common.Hash, error) {
+// buildNative freezes the working ledger from the same values committed to
+// Genesis. Each BidState gets its own mutable tree, registration and members.
+func (img *Image) buildNative() (common.Hash, error) {
+	m, a, authority := img.manifest, img.anchor, img.authority
 	var zero common.Hash
 	if err := initialExecutionParameters.Validate(initialExecutionParameters.TargetGasLimit); err != nil {
-		return nil, zero, err
+		return zero, err
 	}
-	totalBond, err := m.validateNativeGenesis()
+	balances, err := m.validateNativeGenesis()
 	if err != nil {
-		return nil, zero, err
+		return zero, err
 	}
 	tree := state.New(protocol.NetworkInstanceID(m.Instance))
 
 	due, pending, unpaid, byMember, err := m.principalQueues(a.Time)
 	if err != nil {
-		return nil, zero, err
+		return zero, err
 	}
-	network := protocol.NetworkInstanceID(m.Instance)
-	validatorKey := m.Validator.signingKey().Record(network)
+	config := state.NativeConfig{
+		Execution:        initialExecutionParameters,
+		DA:               m.DA,
+		Delay:            m.Economics.WithdrawalDelaySeconds,
+		KeyRevealTimeout: m.Economics.KeyRevealTimeout,
+		ValidatorKey:     m.Validator.signingKey().Record(protocol.NetworkInstanceID(m.Instance)),
+		MinBond:          m.MinBondGwei,
+		MaxBid:           m.MaxBidGwei, MaxBondGwei: m.MaxBondGwei, MaxBondBoostBPS: m.MaxBondBoostBPS, Registered: m.registration(),
+		Validator:   state.Address(m.Validator.Beneficiary),
+		FixedReward: m.Economics.FixedRewardGwei,
+		SlashBPS:    m.Economics.SlashBPS,
+		JailSeconds: m.Economics.JailSeconds,
+	}
+	if len(m.Sequencers) > 0 {
+		config.HasSequencerIndex = true
+		config.LastSequencerIndex = uint64(len(m.Sequencers)) - 1
+	}
+
+	balances.UnpaidPrincipalGwei = unpaid
+	config.Custody = balances
+	config.Ledger.Meta.Tail = uint64(len(due))
+	config.Ledger.HeapSize = uint64(len(pending))
+	config.ConsumedSequence = config.Ledger.Meta.Tail + config.Ledger.HeapSize
+	img.members = make(map[uint64]state.Member, len(m.Sequencers))
+	validatorKey := config.ValidatorKey
 	validatorID := validatorKey.KeyID
 	entries := []nativeEntry{
 		{state.ValidatorNamespace, nil, &state.ValidatorRole{KeyID: validatorID, Beneficiary: state.Address(m.Validator.Beneficiary)}},
 		{state.KeyRecordNamespace, validatorID[:], &validatorKey},
 		{state.AuctionNamespace, nil, &auction{m.MinBondGwei, m.MaxBidGwei, m.MaxBondGwei, m.MaxBondBoostBPS}},
-		{state.CustodyNamespace, nil, &custody{BondGwei: totalBond.Uint64(), BidBalanceGwei: m.bidTotal().Uint64(), RewardPoolGwei: m.RewardPoolGwei, UnpaidPrincipalGwei: unpaid}},
-		{state.QueueNamespace, nil, &queues{FIFOTail: uint64(len(due))}},
+		{state.CustodyNamespace, nil, &config.Custody},
+		{state.QueueNamespace, nil, &config.Ledger.Meta},
 		{sourceAnchor, nil, anchorRecord(a, authority)},
-		{state.HeapNamespace, nil, &struct{ HeapSize uint64 }{uint64(len(pending))}},
-		{state.HubConsumptionNamespace, nil, &struct{ ConsumedSequence uint64 }{uint64(len(due) + len(pending))}},
+		{state.HeapNamespace, nil, &config.Ledger.HeapSize},
+		{state.HubConsumptionNamespace, nil, &config.ConsumedSequence},
 		{state.PendingKeyCountNamespace, nil, new(uint64)},
 		{state.PendingKeySequencesNamespace, nil, new(state.PendingKeySequences)},
 		{state.EconomicsNamespace, nil, &m.Economics},
-		{state.DANamespace, nil, &m.DA},
-		{state.ExecutionNamespace, nil, &initialExecutionParameters},
+		{state.DANamespace, nil, &config.DA},
+		{state.ExecutionNamespace, nil, &config.Execution},
 		{initialSupply, nil, &struct{ InitialSupplyGwei uint64 }{m.SupplyGwei}},
 	}
-	if len(m.Sequencers) > 0 {
-		entries = append(entries, nativeEntry{state.LastIndexNamespace, nil, new(uint64(len(m.Sequencers)) - 1)})
+	if config.HasSequencerIndex {
+		entries = append(entries, nativeEntry{state.LastIndexNamespace, nil, &config.LastSequencerIndex})
 	}
 	registered := map[protocol.Hash]bool{validatorID: true}
 	for i := range m.Sequencers {
 		idx := binary.LittleEndian.AppendUint64(nil, uint64(i))
 		initial := m.initialMember(uint64(i), byMember[uint64(i)])
+		img.members[uint64(i)] = initial
 		id := initial.Key.KeyID
 		role := initial.Role(id)
 		if !registered[id] {
@@ -279,18 +305,18 @@ func native(m Manifest, a l1source.Anchor, authority l1source.Authority) ([]Reco
 	for _, v := range entries {
 		r, err := v.put(tree)
 		if err != nil {
-			return nil, zero, err
+			return zero, err
 		}
 		records = append(records, r)
 	}
-	reg := m.registration()
+	reg := config.Registered
 	regRoot, err := state.RegisteredRoot(reg)
 	if err != nil {
-		return nil, zero, err
+		return zero, err
 	}
 	path, err := tree.PutTypedValue(state.RegisteredNamespace, nil, regRoot)
 	if err != nil {
-		return nil, zero, err
+		return zero, err
 	}
 	raw := make([]byte, 0, len(reg)*8)
 	for _, i := range reg {
@@ -300,7 +326,8 @@ func native(m Manifest, a l1source.Anchor, authority l1source.Authority) ([]Reco
 	for i := range records {
 		records[i].Proof = tree.SiblingProof(protocol.Hash(records[i].Path))
 	}
-	return records, common.Hash(tree.Root()), nil
+	img.initial, img.Records = config, records
+	return common.Hash(tree.Root()), nil
 }
 func headerID(m Manifest, c Commitments, executionConfigRoot common.Hash) (common.Hash, error) {
 	h := struct {
@@ -326,44 +353,44 @@ func anchorRecord(a l1source.Anchor, authority l1source.Authority) *anchorValue 
 	return &anchorValue{projection(a, authority), a.Finality, a.BeaconSlot, baseLE, blobLE, a.ForkVersion}
 }
 
-func (m Manifest) validateNativeGenesis() (*big.Int, error) {
+func (m Manifest) validateNativeGenesis() (custody, error) {
 	var zero common.Hash
 	if m.Instance == zero || m.ChainID == 0 {
-		return nil, errors.New("missing network identity")
+		return custody{}, errors.New("missing network identity")
 	}
 	if slices.Contains([]common.Address{m.Validator.Beneficiary, m.HubOwner, m.TreasuryOwner, m.OperationsVaultOwner, m.FeeLedgerOwner}, common.Address{}) || m.Migration == nil && m.LiquidRecipient == (common.Address{}) {
-		return nil, errors.New("missing genesis role")
+		return custody{}, errors.New("missing genesis role")
 	}
 	totalBond, err := m.validateMembers()
 	if err != nil {
-		return nil, err
+		return custody{}, err
 	}
 	if m.Economics.JailSeconds > state.MaxDurationSeconds || m.Economics.WithdrawalDelaySeconds > state.MaxDurationSeconds {
-		return nil, errors.New("genesis duration outside protocol range")
+		return custody{}, errors.New("genesis duration outside protocol range")
 	}
 	if m.KeyRevealDAFeeWei == nil || m.KeyRevealDAFeeWei.ToInt().Sign() < 0 || m.KeyRevealDAFeeWei.ToInt().BitLen() > 256 ||
 		m.Economics.KeyRevealTimeout < state.MinKeyRevealTimeout || m.Economics.KeyRevealTimeout > state.MaxKeyRevealTimeout {
-		return nil, errors.New("invalid genesis key reveal fee or timeout")
+		return custody{}, errors.New("invalid genesis key reveal fee or timeout")
 	}
 	if m.DA.Rate == 0 || m.DA.BlobWeight|m.DA.ExecutionWeight == 0 || m.DA.Minimum > m.DA.Maximum {
-		return nil, errors.New("invalid genesis parameters")
+		return custody{}, errors.New("invalid genesis parameters")
 	}
 	sum := new(big.Int).Add(totalBond, new(big.Int).SetUint64(m.RewardPoolGwei))
 	sum.Add(sum, new(big.Int).SetUint64(m.ReserveGwei))
 	bids := m.bidTotal()
 	if !bids.IsUint64() {
-		return nil, errors.New("bid total overflow")
+		return custody{}, errors.New("bid total overflow")
 	}
 	sum.Add(sum, bids)
 	if m.Migration == nil {
 		sum.Add(sum, new(big.Int).SetUint64(m.LiquidGwei))
 		if sum.Cmp(new(big.Int).SetUint64(m.SupplyGwei)) != 0 {
-			return nil, errors.New("native supply mismatch")
+			return custody{}, errors.New("native supply mismatch")
 		}
 	} else if !totalBond.IsUint64() {
-		return nil, errors.New("migration bond total overflows custody")
+		return custody{}, errors.New("migration bond total overflows custody")
 	}
-	return totalBond, nil
+	return custody{BondGwei: totalBond.Uint64(), BidBalanceGwei: bids.Uint64(), RewardPoolGwei: m.RewardPoolGwei}, nil
 }
 
 func (m Manifest) principalQueues(timestamp uint64) (due, pending []state.RequestRecord, unpaid uint64, byMember map[uint64]uint64, err error) {
