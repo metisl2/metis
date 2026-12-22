@@ -45,6 +45,8 @@ The execution times come from the first and last `BuildContext.ExecutionTime` va
 
 Durably archive each full signed record and its history inputs before freezing an unsigned Batch. DA publication can proceed while signature proof work is pending. The prover uses the same frozen interval and maintains independent admission limits for signing work and sidecar bytes. Worker retries reuse the fixed input commitment. Select proof resource limits and backlog thresholds after measuring the approved prover. A proof outage blocks Settlement and accumulates retained witnesses.
 
+Local proof input export uses `History.TransitionWitness` on an installed unsigned record. It binds the height and record before loading the joint Witness and source. NORMAL opens canonical Header, requests and BAL. An execution hash or size penalty opens only its candidate Header and requests. Other CL-only heights supply no execution opening, even when querying their inherited E returns earlier requests. The signed archive additionally requires the corresponding signature sidecar. Missing retained material is a gap at that H.
+
 ## Signature journal and aggregation
 
 The 152-byte journal concatenates the fields below with no padding. Both versions and both heights use big-endian encoding.

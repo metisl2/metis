@@ -458,3 +458,26 @@ impl AcceptedRecord {
         )
     }
 }
+
+impl StateAnchor {
+    /// Project a complete joint parent onto the public ten-word ABI.
+    pub fn from_head(
+        h: &metis_protocol::normal::Head,
+        outbox: Option<metis_protocol::bridge::Checkpoint>,
+    ) -> Self {
+        StateAnchor {
+            consensusHeight: h.h,
+            consensusBlockID: h.block_id.into(),
+            consensusStateRoot: h.consensus_root.into(),
+            executionHeight: h.e,
+            executionBlockHash: h.execution_hash.into(),
+            executionStateRoot: h.execution_root.into(),
+            outbox: OutboxCheckpoint {
+                present: outbox.is_some(),
+                identity: outbox.map_or(B256::ZERO, |c| c.identity),
+                root: outbox.map_or(B256::ZERO, |c| c.root),
+                count: outbox.map_or(0, |c| c.count),
+            },
+        }
+    }
+}

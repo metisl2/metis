@@ -52,6 +52,7 @@ pub fn verify(
 
 /// Conditional State output. The caller must bind the ordered obligations to
 /// the independently verified signatures before accepting this head.
+#[derive(Debug)]
 pub struct UnsignedResult {
     pub head: metis_protocol::normal::Head,
     pub block: Option<super::normal::Public>,
@@ -339,7 +340,7 @@ pub struct GenesisIdentity {
     pub protocol_version: ProtocolVersion,
 }
 
-/// Source and common-head cursor for sequential replay from an approved Genesis.
+/// Signed sequential replay from an independently approved parent.
 pub struct RangeReplay {
     outbox_domain: Option<B256>,
     outbox: Option<metis_protocol::bridge::Checkpoint>,
@@ -357,6 +358,11 @@ pub struct RangeReplay {
     ethereum_genesis: B256,
 }
 
+enum Evidence<'a> {
+    Signed(&'a ReplayRecord),
+    Conditional(&'a mut Fold),
+}
+
 impl RangeReplay {
     pub fn from_genesis(
         head: metis_protocol::normal::Head,
@@ -371,28 +377,6 @@ impl RangeReplay {
             identity.protocol_version,
             head.time,
         )?;
-        Self::open_genesis(head, identity, outbox_domain, authority, evidence)
-    }
-
-    /// The Guest obtains the Genesis BlockID independently from its approved
-    /// parent context and verifies the Witness prefix against journal word
-    /// four. This path requires no compiled network activation dates.
-    pub fn from_witness_genesis(
-        schedule: ReplaySchedule<'_>,
-        expected_block: B256,
-        head: metis_protocol::normal::Head,
-        identity: GenesisIdentity,
-        outbox_domain: Option<B256>,
-        authority: serde_json::Value,
-        evidence: &serde_json::Value,
-    ) -> Result<Self> {
-        ensure!(
-            schedule.network() == identity.instance
-                && expected_block.0 == head.block_id
-                && schedule.plan().initial_version() == identity.protocol_version
-                && schedule.plan().version_at(head.time) == identity.protocol_version,
-            "unexpected Genesis identity or schedule"
-        );
         Self::open_genesis(head, identity, outbox_domain, authority, evidence)
     }
 
@@ -472,7 +456,7 @@ impl RangeReplay {
         let (public, _) = self.advance_inputs(
             ReplaySchedule::client(self.instance),
             signed.replay_inputs(),
-            Some(&signed),
+            Evidence::Signed(&signed),
             witness,
             header,
             requests,
@@ -481,19 +465,78 @@ impl RangeReplay {
         Ok(public)
     }
 
-    /// Replay the unsigned State relation and return its historical role
-    /// obligation roots in canonical order. Aggregation must bind their fold
-    /// to the DA and independently verified Signature journals.
-    pub fn advance_unsigned(
-        &mut self,
-        schedule: ReplaySchedule<'_>,
-        input: ReplayInputs,
-        witness: &[u8],
-        header: &[u8],
-        requests: &[Bytes],
-        history: Option<&serde_json::Value>,
-    ) -> Result<(Option<super::normal::Public>, Vec<[u8; 32]>)> {
-        self.advance_inputs(schedule, input, None, witness, header, requests, history)
+    /// Enter conditional replay without carrying earlier Batch facts.
+    pub fn into_state(mut self) -> StateParent<'static> {
+        self.history_facts = HistoryFacts::default();
+        StateParent {
+            schedule: ReplaySchedule::client(self.instance),
+            cursor: self,
+        }
+    }
+
+    pub fn parent_state(&self) -> Result<ParentState> {
+        Ok(ParentState {
+            instance: self.instance,
+            chain_id: self.chain_id,
+            execution_genesis: self.execution_genesis,
+            outbox_domain: self.outbox_domain,
+            authority: self.authority.clone(),
+            head: self.head.clone(),
+            published: self
+                .published
+                .value_root(&self.authority, self.published_auth_version)?,
+            applied: self.applied,
+            published_auth_version: self.published_auth_version,
+            origin_storage_root: self.origin_storage_root,
+            outbox: self.outbox,
+        })
+    }
+
+    /// The caller must authenticate the full parent and network independently.
+    /// An ABI StateAnchor alone omits, among other fields, the CL time and
+    /// the Origin account context. A cold retry must supply its UPDATE again.
+    pub fn from_approved(parent: ParentState, opening: ParentOpening) -> Result<Self> {
+        let ParentOpening {
+            consensus,
+            execution,
+            published,
+        } = opening;
+        ensure!(
+            parent.head.h != 0
+                && parent.instance != B256::ZERO
+                && parent.chain_id != 0
+                && consensus.network_instance_id == parent.instance.0
+                && execution.number >= parent.execution_genesis
+                && consensus.head(execution.number, execution.state_root.0) == parent.head
+                && execution.hash_slow().0 == parent.head.execution_hash,
+            "joint parent opening mismatch"
+        );
+        ensure!(
+            parent.applied != [0; 32]
+                && published.value_root(&parent.authority, parent.published_auth_version)?
+                    == parent.published
+                && (execution.number == parent.execution_genesis
+                    || parent.origin_storage_root.is_some())
+                && (parent.outbox.is_none() || parent.outbox_domain.is_some()),
+            "parent source or outbox mismatch"
+        );
+        let ethereum_genesis = serde_json::from_value(parent.authority["genesis"].clone())?;
+        Ok(Self {
+            head: parent.head,
+            instance: parent.instance,
+            chain_id: parent.chain_id,
+            execution_genesis: parent.execution_genesis,
+            authority: parent.authority,
+            ethereum_genesis,
+            published,
+            applied: parent.applied,
+            published_auth_version: parent.published_auth_version,
+            origin_storage_root: parent.origin_storage_root,
+            outbox: parent.outbox,
+            outbox_domain: parent.outbox_domain,
+            pending: None,
+            history_facts: HistoryFacts::default(),
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -501,7 +544,7 @@ impl RangeReplay {
         &mut self,
         schedule: ReplaySchedule<'_>,
         input: ReplayInputs,
-        signed: Option<&ReplayRecord>,
+        evidence: Evidence<'_>,
         witness: &[u8],
         header: &[u8],
         requests: &[Bytes],
@@ -550,6 +593,10 @@ impl RangeReplay {
         ]) {
             word.copy_from_slice(&value);
         }
+        let signed = match &evidence {
+            Evidence::Signed(record) => Some(*record),
+            Evidence::Conditional(_) => None,
+        };
         let (head, output, auth) = replay.verify(
             &self.head,
             ReplayContext {
@@ -568,6 +615,10 @@ impl RangeReplay {
             header,
             requests,
         )?;
+        if let Evidence::Conditional(fold) = evidence {
+            fold.auth =
+                metis_protocol::signature_batch::append_auth_height(fold.auth, head.h, &auth)?;
+        }
         // The publication plan was consumed even for a CL-only outcome.
         // Record it before a successful NORMAL can replace the parent.
         self.history_facts
@@ -589,5 +640,244 @@ impl RangeReplay {
         }
         self.head = head;
         Ok((output.map(|b| b.public), auth))
+    }
+}
+
+/// Complete locally approved context, or the conditional post of a State shard.
+/// Approval and verification of the other proof relations remain external.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParentState {
+    pub instance: B256,
+    pub chain_id: u64,
+    pub execution_genesis: u64,
+    pub outbox_domain: Option<B256>,
+    pub authority: serde_json::Value,
+    pub head: metis_protocol::normal::Head,
+    pub published: [u8; 32],
+    pub published_auth_version: [u8; 32],
+    pub applied: [u8; 32],
+    pub origin_storage_root: Option<B256>,
+    pub outbox: Option<metis_protocol::bridge::Checkpoint>,
+}
+
+pub struct ParentOpening {
+    pub consensus: metis_protocol::normal::Header,
+    pub execution: Header,
+    pub published: metis_protocol::l1::Anchor,
+}
+
+/// Once conditional replay starts there is no conversion to a signed cursor.
+pub struct StateParent<'a> {
+    cursor: RangeReplay,
+    schedule: ReplaySchedule<'a>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Fold {
+    pub replay: B256,
+    pub auth: B256,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BatchScope {
+    pub schedule_commitment: B256,
+    pub version: ProtocolVersion,
+    pub start: u64,
+    pub end: u64,
+    pub parent_id: B256,
+}
+
+pub struct StateShard {
+    pub batch: BatchScope,
+    pub start: u64,
+    pub post: ParentState,
+    pub initial: Fold,
+    pub cumulative: Fold,
+    pub facts: HistoryFacts,
+}
+
+pub struct StateReplay<'a> {
+    parent: StateParent<'a>,
+    batch: BatchScope,
+    sealed: u64,
+    initial: Fold,
+    cumulative: Fold,
+}
+
+impl<'a> StateParent<'a> {
+    /// The Guest obtains the Genesis BlockID independently from its approved
+    /// parent context and verifies the Witness prefix against journal word
+    /// four. This path requires no compiled network activation dates.
+    pub fn from_witness_genesis(
+        schedule: ReplaySchedule<'a>,
+        expected_block: B256,
+        head: metis_protocol::normal::Head,
+        identity: GenesisIdentity,
+        outbox_domain: Option<B256>,
+        authority: serde_json::Value,
+        evidence: &serde_json::Value,
+    ) -> Result<Self> {
+        ensure!(
+            schedule.selected_version().is_some()
+                && schedule.network() == identity.instance
+                && expected_block.0 == head.block_id
+                && schedule.plan().initial_version() == identity.protocol_version
+                && schedule.plan().version_at(head.time) == identity.protocol_version,
+            "unexpected Genesis identity or schedule"
+        );
+        Ok(Self {
+            schedule,
+            cursor: RangeReplay::open_genesis(head, identity, outbox_domain, authority, evidence)?,
+        })
+    }
+
+    pub fn from_approved(
+        schedule: ReplaySchedule<'a>,
+        parent: ParentState,
+        opening: ParentOpening,
+    ) -> Result<Self> {
+        ensure!(
+            schedule.network() == parent.instance,
+            "parent network mismatch"
+        );
+        Ok(Self {
+            schedule,
+            cursor: RangeReplay::from_approved(parent, opening)?,
+        })
+    }
+
+    fn prefix(&self, version: ProtocolVersion) -> Result<B256> {
+        ensure!(
+            self.schedule
+                .selected_version()
+                .is_none_or(|v| v == version),
+            "Batch version outside Witness prefix"
+        );
+        version.rules()?;
+        metis_protocol::proof_artifact::schedule_commitment(self.schedule.plan(), version)
+    }
+
+    pub fn batch(self, version: ProtocolVersion, end: u64) -> Result<StateReplay<'a>> {
+        use metis_protocol::{
+            proof_artifact::initial_replay_commitment,
+            signature_batch::initial_auth_list_commitment,
+        };
+        let schedule_commitment = self.prefix(version)?;
+        let sealed = self.cursor.head.h;
+        ensure!(end > sealed, "empty Batch");
+        let start = sealed + 1;
+        let parent_id = self.cursor.head.block_id.into();
+        let network = self.cursor.instance;
+        let initial = Fold {
+            replay: initial_replay_commitment(network, start, end, parent_id),
+            auth: initial_auth_list_commitment(network, version, start, end, parent_id),
+        };
+        Ok(StateReplay {
+            parent: self,
+            batch: BatchScope {
+                schedule_commitment,
+                version,
+                start,
+                end,
+                parent_id,
+            },
+            sealed,
+            initial,
+            cumulative: initial,
+        })
+    }
+
+    /// Resume a cold shard from the independently approved preceding output.
+    /// Keep the original Batch domain even if the parent has no new EL block.
+    pub fn resume(self, prior: &StateShard) -> Result<StateReplay<'a>> {
+        ensure!(
+            self.prefix(prior.batch.version)? == prior.batch.schedule_commitment,
+            "disconnected State schedule"
+        );
+        let sealed = self.cursor.head.h;
+        ensure!(
+            self.cursor.parent_state()? == prior.post
+                && prior.batch.start <= prior.start
+                && prior.start <= sealed
+                && sealed < prior.batch.end,
+            "disconnected State shard"
+        );
+        Ok(StateReplay {
+            parent: self,
+            batch: prior.batch,
+            sealed,
+            initial: prior.cumulative,
+            cumulative: prior.cumulative,
+        })
+    }
+}
+
+impl<'a> StateReplay<'a> {
+    pub fn head(&self) -> &metis_protocol::normal::Head {
+        self.parent.cursor.head()
+    }
+
+    pub fn advance(
+        &mut self,
+        input: ReplayInputs,
+        witness: &[u8],
+        header: &[u8],
+        requests: &[Bytes],
+        history: Option<&serde_json::Value>,
+    ) -> Result<UnsignedResult> {
+        use metis_protocol::proof_artifact::append_replay_height;
+        use ssz::Encode;
+        let height = input.header.height;
+        ensure!(
+            self.head().h < self.batch.end
+                && height == self.head().h + 1
+                && input.body.context.protocol_version == self.batch.version,
+            "outside State Batch"
+        );
+        let mut fold = Fold {
+            replay: append_replay_height(self.cumulative.replay, height, &input.as_ssz_bytes())?,
+            ..self.cumulative
+        };
+        let (block, auth_roots) = self.parent.cursor.advance_inputs(
+            self.parent.schedule,
+            input,
+            Evidence::Conditional(&mut fold),
+            witness,
+            header,
+            requests,
+            history,
+        )?;
+        self.cumulative = fold;
+        Ok(UnsignedResult {
+            head: self.head().clone(),
+            block,
+            auth_roots,
+        })
+    }
+
+    /// Only the History set drains here. Both commitments and any pending
+    /// authenticated UPDATE continue into the next shard.
+    pub fn seal_shard(&mut self) -> Result<StateShard> {
+        ensure!(self.head().h > self.sealed, "empty State shard");
+        let post = self.parent.cursor.parent_state()?;
+        let shard = StateShard {
+            batch: self.batch,
+            start: self.sealed + 1,
+            post,
+            initial: self.initial,
+            cumulative: self.cumulative,
+            facts: self.parent.cursor.take_history_facts(),
+        };
+        self.sealed = self.head().h;
+        self.initial = self.cumulative;
+        Ok(shard)
+    }
+
+    pub fn finish_batch(self) -> Result<StateParent<'a>> {
+        ensure!(
+            self.sealed == self.batch.end,
+            "unsealed or incomplete State Batch"
+        );
+        Ok(self.parent)
     }
 }
