@@ -564,6 +564,7 @@ type localDecisionConflict struct {
 	Open, OpenPlan                                []byte
 	OpenSignature                                 protocol.NativeSignature `ssz-max:"65536"`
 	LocalResult, LocalSelection                   []byte
+	PendingNotice                                 *protocol.RecoveryNotice       `ssz-type:"optional-list"`
 	Notice                                        *protocol.SignedRecoveryNotice `ssz-type:"optional-list"`
 	LocalResultSignature, LocalSelectionSignature protocol.NativeSignature       `ssz-max:"65536"`
 	DeliveryRound, DeliveryTime                   uint64
@@ -625,6 +626,22 @@ func (s *Signer) decisionConflictEvidence(h, attempt uint64, result []byte) ([]b
 	round, err := storage.LatestNoticeRound(s.db, h)
 	if err != nil {
 		return nil, err
+	}
+	if round > 0 {
+		// Only the latest reservation can be unsigned. A later round
+		// requires a completed predecessor. Preserve both separately so
+		// an interruption cannot hide an already signed authorization.
+		signed, err := storage.NewSigningSlot(protocol.NoticeSigning, h, round).HasSignature(s.db)
+		if err != nil {
+			return nil, err
+		}
+		if !signed {
+			evidence.PendingNotice, err = s.NoticeIntent(h, round)
+			if err != nil {
+				return nil, err
+			}
+			round--
+		}
 	}
 	if round > 0 {
 		evidence.Notice, err = s.completedNotice(h, round)

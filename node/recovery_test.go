@@ -303,6 +303,80 @@ func TestSuccessiveRecoveryRounds(t *testing.T) {
 	if err = n.Import(t.Context(), data); err != nil {
 		t.Fatal(err)
 	}
+	// Use the complete proof and replay data. After a restart the latest
+	// authorization may be durable even if the public observation was not.
+	verifier, proof, load := installedTestRange(t, n, 1, 1)
+	later := notices[2]
+	delayed, err := protocol.NewRecoveryNotice(r.Open, r.Selection, 2, later.Recovery.Notice.Notice.NoticeTime+1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	later.Recovery.Notice = &protocol.SignedRecoveryNotice{Notice: delayed, OriginalHeightValidatorSignature: auctionTestSignature(t, val, protocol.NoticeSigning, &delayed)}
+	for _, tc := range []struct {
+		name    string
+		auction protocol.PublicAuction
+		halt    bool
+	}{
+		{"earlier", first, false},
+		{"same", notices[2], false},
+		{"later", later, true},
+	} {
+		for _, path := range []string{"observed", "authorization only"} {
+			t.Run("proof/"+path+"/"+tc.name, func(t *testing.T) {
+				dir := t.TempDir()
+				dst := installed(t, dir, img)
+				if path == "observed" {
+					if err := dst.ObservePublicAuction(nil, &tc.auction); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					parent, err := dst.SourceInput(dst.source.parentRoot)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if err := dst.auction().ObservePublicAuction(nil, &tc.auction, parent); err != nil {
+						t.Fatal(err)
+					}
+					if _, err := dst.rememberPublicNotice(&tc.auction); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := dst.Close(); err != nil {
+					t.Fatal(err)
+				}
+				dst, err := OpenNode(dir, img)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer func() { _ = dst.Close() }()
+				observed, err := storage.ReadObservedAuction(dst.cl, img.Schedule)
+				if err != nil || (observed != nil) != (path == "observed") {
+					t.Fatal("unexpected public observation", err)
+				}
+				err = dst.InstallSignatureRange(t.Context(), verifier, &proof, load)
+				if !tc.halt {
+					if err != nil || dst.Halted() || dst.Head() != n.Head() {
+						t.Fatal("rejected compatible delivery window", err)
+					}
+					return
+				}
+				if !errors.Is(err, consensus.ErrSafetyHalt) || !dst.Halted() || dst.Head() != r.Open.Parent {
+					t.Fatal("ignored later signed authorization", err)
+				}
+				if err := dst.Close(); err != nil {
+					t.Fatal(err)
+				}
+				dst, err = OpenNode(dir, img)
+				if err != nil {
+					t.Fatal(err)
+				}
+				evidence, err := storage.ReadConflictEvidence(dst.cl)
+				if err != nil || len(evidence) == 0 || !dst.Halted() || dst.Head() != r.Open.Parent {
+					t.Fatal("lost authorization conflict on restart", err)
+				}
+			})
+		}
+	}
 	alternate := first
 	changed, err := protocol.NewRecoveryNotice(r.Open, r.Selection, 1, first.Recovery.Notice.Notice.NoticeTime+1)
 	if err != nil || !protocol.CompatibleDecisionWindow(r.Open, changed.WindowStart, r.Decision.DecisionWindowStart) {

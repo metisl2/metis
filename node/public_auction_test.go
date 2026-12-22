@@ -597,16 +597,10 @@ func TestPublicAuctionConflict(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer func() { _ = n.Close() }()
-			routeID := common.Hash{1}
-			j, err := da.InstalledSignatureJournal(t.Context(), r.Header.Height, r.Header.Height, 1,
-				img.Schedule, source.Records())
-			if err != nil {
-				t.Fatal(err)
-			}
-			proof := protocol.ProofArtifact{Kind: protocol.SignatureRangeProof, ProgramID: routeID, VerifyingKeyID: routeID, FormatID: routeID, PublicValues: j.Bytes(), Proof: []byte{1}}
+			verifier, proof, _ := installedTestRange(t, source, r.Header.Height, r.Header.Height)
 			unavailable := errors.New("missing replay inputs")
 			load := func(uint64) (EvidenceHeight, error) { return EvidenceHeight{}, unavailable }
-			if err := n.InstallSignatureRange(t.Context(), testRangeVerifier{j}, &proof, load); !errors.Is(err, unavailable) || n.Halted() || n.Head() != r.Open.Parent {
+			if err := n.InstallSignatureRange(t.Context(), verifier, &proof, load); !errors.Is(err, unavailable) || n.Halted() || n.Head() != r.Open.Parent {
 				t.Fatal("incomplete proof mishandled the retained Notice", err)
 			}
 			if _, err := n.ReplaySigned(t.Context(), storage.SignedReplay{Record: raw}, nil, nil, nil, nil); !errors.Is(err, consensus.ErrSafetyHalt) || n.Head() != r.Open.Parent {

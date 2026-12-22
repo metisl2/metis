@@ -32,6 +32,25 @@ func (v testRangeVerifier) Verify(_ context.Context, j protocol.SignaturePublicV
 	return nil
 }
 
+func installedTestRange(t *testing.T, n *Node, start, end uint64) (testRangeVerifier, protocol.ProofArtifact, func(uint64) (EvidenceHeight, error)) {
+	t.Helper()
+	j, err := da.InstalledSignatureJournal(t.Context(), start, end, 1, n.image.Schedule, n.Records())
+	if err != nil {
+		t.Fatal(err)
+	}
+	route := common.Hash{1}
+	proof := protocol.ProofArtifact{Kind: protocol.SignatureRangeProof, ProgramID: route, VerifyingKeyID: route, FormatID: route, PublicValues: j.Bytes(), Proof: []byte{1}}
+	load := func(h uint64) (EvidenceHeight, error) {
+		r, err := n.Records().InstalledReplay(h)
+		if err != nil {
+			return EvidenceHeight{}, err
+		}
+		b, err := n.ExportBundle(h)
+		return EvidenceHeight{Record: r, Witness: b.Witness, Source: b.Source}, err
+	}
+	return testRangeVerifier{j}, proof, load
+}
+
 func TestScheduledRevealRecovery(t *testing.T) {
 	t.Parallel()
 	img := testgenesis.Approved(t)

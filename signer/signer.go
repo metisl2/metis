@@ -158,7 +158,7 @@ var ErrOpenRecovery = errors.New("cannot recover stored Open")
 // Closing an Attempt permits a retry but does not erase the original signing
 // responsibility. Check all Validator and Sequencer Opens before resuming,
 // including intents that never received a signing response.
-func (s *Signer) checkPendingSchedule(height uint64) error {
+func (s *Signer) checkDutySchedule(height uint64) error {
 	if s.retirementVerified && height != 0 && s.checked.H == height-1 {
 		return nil // CheckHistory already checked this height under this immutable schedule.
 	}
@@ -268,7 +268,7 @@ type AuctionDuty struct {
 func (s *Signer) AuctionDuty(height, attempt uint64) (AuctionDuty, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if err := s.checkPendingSchedule(height); err != nil {
+	if err := s.checkDutySchedule(height); err != nil {
 		return AuctionDuty{}, err
 	}
 	return s.auctionDuty(height, attempt)
@@ -439,7 +439,7 @@ func seal[T protocol.Open | protocol.Bid | protocol.Selection | protocol.ResultH
 	if err := s.bindNetwork(instance); err != nil {
 		return nil, false, err
 	}
-	if err := s.checkPendingSchedule(h); err != nil {
+	if err := s.checkDutySchedule(h); err != nil {
 		return nil, false, err
 	}
 	if p == protocol.NoticeSigning {
@@ -690,7 +690,7 @@ func (s *Signer) CloseAttempt(height, attempt uint64) error {
 	if active != attempt {
 		return errors.New("closing inactive attempt")
 	}
-	if err := s.checkPendingSchedule(height); err != nil {
+	if err := s.checkDutySchedule(height); err != nil {
 		return err
 	}
 	if _, _, err := s.readOpen(height, attempt); err != nil {
@@ -867,6 +867,12 @@ func (s *Signer) CheckInstalledDecision(r *protocol.Record) error {
 }
 func (s *Signer) checkReplayDecision(r *protocol.ReplayRecord, rows ethdb.Batch) error {
 	h := r.BuildContext().Height
+	// The signer may have been offline while this height was installed.
+	// A release mismatch must pause reconciliation before any comparison
+	// can turn an old duty into evidence of conflicting signatures.
+	if err := s.checkDutySchedule(h); err != nil {
+		return err
+	}
 	active, err := storage.ActiveAttempt(s.db, h, protocol.FirstAttempt)
 	if err != nil {
 		return err
@@ -962,7 +968,7 @@ func (s *Signer) CheckHistory(head protocol.Head, blockID func(uint64) (common.H
 		if err := storage.CheckSigningParent(s.db, head.H+1, head.BlockID); err != nil {
 			return err
 		}
-		if err := s.checkPendingSchedule(head.H + 1); err != nil {
+		if err := s.checkDutySchedule(head.H + 1); err != nil {
 			return err
 		}
 	}
@@ -1027,7 +1033,7 @@ func (s *Signer) CheckResultAuthorization(r *protocol.Record, isValidator bool, 
 		return ErrSigningResponseUnknown
 	}
 	h := r.BuildContext().Height
-	if err := s.checkPendingSchedule(h); err != nil {
+	if err := s.checkDutySchedule(h); err != nil {
 		return err
 	}
 	latest, err := storage.LatestAuthorization(s.db, h, s.schedule)

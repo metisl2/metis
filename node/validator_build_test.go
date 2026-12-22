@@ -1035,3 +1035,204 @@ func TestValidatorIndexExhaustion(t *testing.T) {
 	}
 	checkGzipVector(t, "METIS_COMBINED_EXPORT", "origin-queue-minbond", "index-exhausted.json.gz", data)
 }
+
+// A pending Notice cannot undo the signatures which authorized its Selection.
+// Exercise the first reservation and a retry with a completed previous round.
+func TestInterruptedNoticeConflict(t *testing.T) {
+	t.Parallel()
+	for _, path := range []string{"reattach", "live"} {
+		t.Run(path, func(t *testing.T) {
+			img, _ := auctionGenesis(t, 1)
+			f := newRequestNodes(t, img)
+			f.outcome(protocol.NoReveal, 0, f.seq)
+			journal := t.TempDir()
+			v := signerWithSource(t, journal, 1, true, img.Schedule)
+			var a protocol.PublicAuction
+			f.replica.OnPublicAuction = func(update protocol.PublicAuction) { a = update }
+			clock := testClock(f.n.native.Members[0].JailUntil)
+			interruptFirstDelivery(t, f.replica, &clock, v, f.seq)
+			if err := f.n.VerifyPublicAuction(&a); err != nil || len(a.SelectionSignature) == 0 {
+				t.Fatal("missing authenticated Selection", err)
+			}
+			notice, err := protocol.NewRecoveryNotice(a.Open, a.Selection, 1, clock.Now())
+			if err != nil {
+				t.Fatal(err)
+			}
+			var prior protocol.NativeSignature
+			if path == "live" {
+				prior, err = v.SignNotice(t.Context(), &notice)
+				if err != nil {
+					t.Fatal(err)
+				}
+				notice, err = protocol.NewRecoveryNotice(a.Open, a.Selection, 2, notice.RevealDeadline+1)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			const stop = "Notice reserved"
+			v.OnSigningStage = func(p protocol.SigningPurpose, stage string) {
+				if p == protocol.NoticeSigning && stage == "intent" {
+					panic(stop)
+				}
+			}
+			func() {
+				defer func() {
+					if recover() != stop {
+						t.Fatal("did not interrupt Notice reservation")
+					}
+				}()
+				_, _ = v.SignNotice(t.Context(), &notice)
+			}()
+			if err := v.Close(); err != nil {
+				t.Fatal(err)
+			}
+			v = signerWithSource(t, journal, 1, true, img.Schedule)
+			defer func() { _ = v.Close() }()
+			raw, err := f.n.ProduceBlock(t.Context(), &f.clock, f.val, nil, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			dir := t.TempDir()
+			dst := installed(t, dir, img)
+			if err := dst.Import(t.Context(), f.steps[0].Record); err != nil {
+				t.Fatal(err)
+			}
+			if path == "reattach" {
+				if err := dst.Import(t.Context(), raw); err != nil {
+					t.Fatal(err)
+				}
+			}
+			head := dst.Head()
+			if path == "reattach" {
+				err = dst.CheckSigningHistory(v)
+			} else {
+				_, err = dst.ReplaySigned(t.Context(), storage.SignedReplay{Record: raw}, nil, v, nil, nil)
+			}
+			if !errors.Is(err, consensus.ErrSafetyHalt) || !dst.Halted() || dst.Head() != head {
+				t.Fatal("signed auction and self build must halt", err)
+			}
+			if err := dst.Close(); err != nil {
+				t.Fatal(err)
+			}
+			dst, err = OpenNode(dir, img)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = dst.Close() }()
+			evidence, err := storage.ReadConflictEvidence(dst.cl)
+			if err != nil || !dst.Halted() || dst.Head() != head {
+				t.Fatal("lost conflict on restart", err)
+			}
+			intent, err := protocol.MarshalSSZ(&notice)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Contains(evidence, a.OpenSignature) || !bytes.Contains(evidence, a.SelectionSignature) ||
+				!bytes.Contains(evidence, intent) || !bytes.Contains(evidence, prior) {
+				t.Fatal("missing authorization or outstanding Notice in evidence")
+			}
+		})
+	}
+}
+
+func TestInstalledValidatorSchedule(t *testing.T) {
+	t.Parallel()
+	for _, source := range []string{"validator", "auction"} {
+		t.Run(source, func(t *testing.T) {
+			members := 0
+			if source == "auction" {
+				members = 1
+			}
+			img, _ := auctionGenesis(t, members)
+			f := newRequestNodes(t, img)
+			if members != 0 {
+				f.outcome(protocol.NoReveal, 0, f.seq)
+			} else {
+				f.clock += 6
+			}
+			journal := t.TempDir()
+			old := signerWithSource(t, journal, 1, true, img.Schedule)
+			raw, err := f.n.ProduceBlock(t.Context(), &f.clock, old, nil, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := old.Close(); err != nil {
+				t.Fatal(err)
+			}
+			frozen, err := protocol.DecodeRecord(raw)
+			if err != nil || frozen.Validator == nil {
+				t.Fatal("expected a signed self build", err)
+			}
+			updated := *img
+			at := frozen.Header.ExecutionTime
+			updated.Schedule = upgradeSchedule(t, img.Execution.Timestamp, at, at+100)
+			want := updated.Schedule.CheckProduction(frozen.BuildContext(), 0)
+			if want == nil {
+				t.Fatal("schedule must invalidate the local duty")
+			}
+
+			dir := t.TempDir()
+			dst := installed(t, dir, &updated)
+			for _, step := range f.steps {
+				if err := dst.Import(t.Context(), step.Record); err != nil {
+					t.Fatal(err)
+				}
+			}
+			check := func() {
+				t.Helper()
+				v := signerWithSource(t, journal, 1, true, updated.Schedule)
+				defer func() { _ = v.Close() }()
+				head := dst.Head()
+				err := dst.CheckSigningHistory(v)
+				if !errors.Is(err, storage.ErrConflictingSigningIntent) || !strings.Contains(err.Error(), want.Error()) ||
+					errors.Is(err, consensus.ErrSafetyHalt) || dst.Halted() || dst.Head() != head {
+					t.Fatalf("H%d should pause for %v, got %v", head.H, want, err)
+				}
+			}
+			check()
+			// Install an independently signed decision with the signer offline.
+			clock := testClock(img.Execution.Timestamp)
+			var offers []consensus.Offer
+			if members != 0 {
+				clock = testClock(dst.native.Members[0].JailUntil)
+				seq := signerWithSource(t, t.TempDir(), 2, false, updated.Schedule)
+				defer func() { _ = seq.Close() }()
+				offers = []consensus.Offer{{Index: 0, Signer: seq, Input: protocol.Quote{BidGwei: 1}}}
+			}
+			v := signerWithSource(t, t.TempDir(), 1, true, updated.Schedule)
+			defer func() { _ = v.Close() }()
+			incoming, err := dst.ProduceBlock(t.Context(), &clock, v, offers, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := dst.Import(t.Context(), incoming); err != nil {
+				t.Fatal(err)
+			}
+			check()
+			head := dst.Head()
+			if err := dst.Close(); err != nil {
+				t.Fatal(err)
+			}
+			// An earlier self build is also valid on the original schedule.
+			// Reinstating that schedule must expose the real signed conflict.
+			if members == 0 {
+				updated = *img
+			}
+			dst, err = OpenNode(dir, &updated)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = dst.Close() }()
+			if dst.Halted() || dst.Head() != head {
+				t.Fatal("schedule mismatch persisted a safety halt or changed the head")
+			}
+			if members == 0 {
+				v := signerWithSource(t, journal, 1, true, img.Schedule)
+				defer func() { _ = v.Close() }()
+				if err := dst.CheckSigningHistory(v); !errors.Is(err, consensus.ErrSafetyHalt) || !dst.Halted() {
+					t.Fatal("lost signed conflict after restoring schedule", err)
+				}
+			}
+		})
+	}
+}
