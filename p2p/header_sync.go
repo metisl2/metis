@@ -135,12 +135,12 @@ type PublicationProgress struct {
 	Through    uint64
 }
 
-// SyncHistory advances one range or record, or checks overlap. A publisher can
-// supply signed publications when the peer is behind.
-func (h *Host) SyncHistory(ctx context.Context, id peer.ID, remote protocol.Head, history ReconciliationHistory, tryRange func(uint64) (bool, error), install func(context.Context, uint64, storage.SignedReplay) error, destination *PublicationProgress, publication func(uint64) (ReplayPublication, error)) error {
+// ReconcileHistory authenticates the overlap and publishes an acknowledged
+// suffix on the selected connection. Downloading a successor is a separate step.
+func (h *Host) ReconcileHistory(ctx context.Context, id peer.ID, remote protocol.Head, history ReconciliationHistory, install func(context.Context, uint64, storage.SignedReplay) error, destination *PublicationProgress, publication func(uint64) (ReplayPublication, error)) error {
 	local := history.Head()
 	if remote.H > local.H {
-		return h.pullHistory(ctx, id, remote, history, tryRange, install)
+		return ErrHeadMismatch
 	}
 	blockID, err := history.BlockIDAt(remote.H)
 	if err != nil {

@@ -10,7 +10,6 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/libp2p/go-libp2p/core/peer"
-	"golang.org/x/sync/semaphore"
 
 	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/genesis"
@@ -88,7 +87,6 @@ type service struct {
 	syncMode               string
 	progressAt             time.Time
 	production             productionStatus
-	stateGeneration        *semaphore.Weighted // pins the rotating state stores until RPC readers finish
 	observer               bool
 	retention              historySettings
 	historyStatus          historyProgress
@@ -286,10 +284,21 @@ func (s *service) reconcile(ctx context.Context, g peer.AddrInfo, remote protoco
 	for {
 		parent := s.commonHead()
 		if parent.H >= remote.H {
-			return s.historyStep(ctx, g, remote, destination)
+			return s.reconcileGateway(ctx, g, remote, destination)
 		}
-		err := s.pullStep(ctx, g.ID, parent, urgent, func(work context.Context) error {
-			return s.historyStep(work, g, remote, nil)
+		err := s.pullStep(ctx, g.ID, parent, urgent, func(work context.Context, step *historyStep) error {
+			return s.download(work, step, func() error {
+				return s.host.PullNext(work, step.from, remote, s, func(ctx context.Context, height uint64, b storage.SignedReplay) error {
+					return s.withWriter(func(w chainWriter) error {
+						result, err := step.replay(ctx, w, height, b, func(header protocol.ResultHeader) bool { return header.Height == height })
+						if err == nil && result.advanced() {
+							s.setProgress(syncProgress{State: syncingHistory, Source: step.from})
+						}
+						return err
+					})
+				})
+			})
+
 		})
 		if err != nil {
 			if errors.Is(err, errSyncing) && s.resumeGap(ctx, g.ID, remote, urgent) {
@@ -319,37 +328,22 @@ func (s *service) resumeGap(ctx context.Context, id peer.ID, remote protocol.Hea
 	return path != "" && latest == remote
 }
 
-func (s *service) historyStep(ctx context.Context, g peer.AddrInfo, remote protocol.Head, destination *p2p.PublicationProgress) error {
+func (s *service) reconcileGateway(ctx context.Context, g peer.AddrInfo, remote protocol.Head, destination *p2p.PublicationProgress) error {
 	var publication func(uint64) (p2p.ReplayPublication, error)
 	if destination != nil {
 		publication = func(height uint64) (p2p.ReplayPublication, error) {
 			return s.historyPublication(ctx, height)
 		}
 	}
-	tryRange := func(height uint64) (bool, error) {
-		if len(s.node.History().FinalizedCandidates(height)) > 0 {
-			if err := s.syncFinalizedRange(ctx, g.ID); err == nil || errors.Is(err, consensus.ErrSafetyHalt) {
-				return err == nil, err
-			}
-		}
-		if s.proofVerifier != nil {
-			if err := s.syncSignatureRange(ctx, g.ID); err == nil || errors.Is(err, consensus.ErrSafetyHalt) {
-				return err == nil, err
-			}
-		}
-		return false, nil
-	}
-	return s.host.SyncHistory(ctx, g.ID, remote, s, tryRange, func(ctx context.Context, height uint64, b storage.SignedReplay) error {
+	return s.host.ReconcileHistory(ctx, g.ID, remote, s, func(ctx context.Context, height uint64, b storage.SignedReplay) error {
 		return s.withWriter(func(w chainWriter) error {
-			if err := s.admitStep(ctx, height); err != nil {
-				return err
+			if height > s.node.Head().H {
+				return errSyncing
 			}
-			result, err := w.replay(ctx, b, func(header protocol.ResultHeader) bool { return header.Height == height }, p2p.PublicationArrival{})
-			if err == nil && result.advanced() {
-				s.setProgress(syncProgress{State: syncingHistory, Source: g.ID})
-			}
+			_, err := w.replay(ctx, b, func(header protocol.ResultHeader) bool { return header.Height == height }, p2p.PublicationArrival{})
 			return err
 		})
+
 	}, destination, publication)
 }
 

@@ -10,6 +10,8 @@ import (
 	"github.com/ethereum/go-ethereum/params/forks"
 )
 
+var ErrUnsupportedVersion = errors.New("unsupported protocol version")
+
 // ProtocolUpgrade takes effect at Timestamp, including prebuilt Opens.
 type ProtocolUpgrade struct {
 	Timestamp uint64
@@ -128,7 +130,7 @@ func (s Schedule) RequireVersion(t uint64) (ProtocolVersion, error) {
 		if i := s.after(t); i > 0 {
 			activation = s.upgrades[i-1].Timestamp
 		}
-		return 0, fmt.Errorf("unsupported protocol version %d active at %d", v, activation)
+		return 0, fmt.Errorf("%w %d active at %d", ErrUnsupportedVersion, v, activation)
 	}
 	return v, nil
 }

@@ -46,7 +46,7 @@ func TestLoadedGateway(t *testing.T) {
 	}
 	n := nChain.node
 	defer func() { _ = n.Close() }()
-	s := service{liveChain: nChain, stateGeneration: newStateGeneration()}
+	s := service{liveChain: nChain}
 	s.metrics, err = telemetry.New(ctx, telemetry.Config{}, "gateway", os.Stderr)
 	if err != nil {
 		t.Fatal(err)

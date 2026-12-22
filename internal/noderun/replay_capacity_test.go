@@ -74,7 +74,7 @@ func TestArchiveReplayCapacity(t *testing.T) {
 			if err := full.host.Connect(t.Context(), peer.AddrInfo{ID: id, Addrs: archive.host.Addrs()}); err != nil {
 				t.Fatal(err)
 			}
-			if err := full.headerExchange().SyncPage(t.Context(), id); err != nil {
+			if err := full.pullStep(t.Context(), id, full.commonHead(), false, full.syncPage); err != nil {
 				t.Fatal(err)
 			}
 			if full.node.Head() != archive.node.Head() {

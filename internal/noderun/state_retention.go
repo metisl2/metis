@@ -119,31 +119,42 @@ func newStateGeneration() *semaphore.Weighted {
 	return semaphore.NewWeighted(stateWriterWeight)
 }
 
-func (s *service) openRPCState(ctx context.Context) (metisrpc.InstalledView, func(), error) {
-	if err := s.stateGeneration.Acquire(ctx, 1); err != nil {
-		return nil, nil, err
+func (c *liveChain) pin(ctx context.Context) (func(), error) {
+	if err := c.stateGeneration.Acquire(ctx, 1); err != nil {
+		return nil, err
 	}
-	return s.node.InstalledView(), func() { s.stateGeneration.Release(1) }, nil
+	return func() { c.stateGeneration.Release(1) }, nil
 }
 
-// State readers may need the node coordinator, so drain them first.
-func (s *service) lockStateGeneration(ctx context.Context, operation string) error {
+func (c *liveChain) openRPCState(ctx context.Context) (metisrpc.InstalledView, func(), error) {
+	release, err := c.pin(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	return c.node.InstalledView(), release, nil
+}
+
+func (c *liveChain) pinnedHistory() (*metisnode.History, func()) {
+	release, _ := c.pin(context.Background())
+	return c.node.History(), release
+}
+
+// Exclude state readers before entering the installation critical section.
+// A pinned reader may itself need the coordinator to publish a conflict.
+func (s *service) replaceState(ctx context.Context, operation string, fn func(chainWriter) error) error {
 	start := time.Now()
 	if err := s.stateGeneration.Acquire(ctx, stateWriterWeight); err != nil {
 		return err
 	}
+	defer s.stateGeneration.Release(stateWriterWeight)
 	if s.metrics != nil {
 		s.metrics.StateDrain.WithLabelValues(operation).Observe(time.Since(start).Seconds())
 	}
-	return nil
+	return s.withWriter(fn)
 }
 
 func (s *service) publishStateRotation(ctx context.Context, job *metisnode.StateRotation, target protocol.Head) error {
-	if err := s.lockStateGeneration(ctx, "rotation"); err != nil {
-		return err
-	}
-	defer s.stateGeneration.Release(stateWriterWeight)
-	return s.withWriter(func(w chainWriter) error {
+	return s.replaceState(ctx, "rotation", func(w chainWriter) error {
 		current, err := s.node.History().Records().InstalledHeadAt(target.H)
 		if err != nil || current != target {
 			return errors.Join(err, errors.New("installed recovery target changed before state rotation"))

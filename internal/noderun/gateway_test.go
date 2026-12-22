@@ -611,7 +611,7 @@ func TestShutdownDrainsInstallation(t *testing.T) {
 	started, drained := make(chan struct{}), make(chan error, 1)
 	waiter := make(chan error, 1)
 	go func() {
-		waiter <- local.pullStep(t.Context(), "source", parent, false, func(ctx context.Context) error {
+		waiter <- local.pullStep(t.Context(), "source", parent, false, func(ctx context.Context, _ *historyStep) error {
 			close(started)
 			<-ctx.Done()
 			// Draining a cancelled job must still be able to take the node
@@ -642,7 +642,7 @@ func TestShutdownDrainsInstallation(t *testing.T) {
 	if err := <-waiter; !errors.Is(err, errSyncing) && !errors.Is(err, context.Canceled) {
 		t.Fatal(err)
 	}
-	if err := local.pullStep(t.Context(), "late", parent, false, func(context.Context) error { return errors.New("late installation") }); !errors.Is(err, context.Canceled) {
+	if err := local.pullStep(t.Context(), "late", parent, false, func(context.Context, *historyStep) error { return errors.New("late installation") }); !errors.Is(err, context.Canceled) {
 		t.Fatal(err)
 	}
 }

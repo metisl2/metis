@@ -108,12 +108,13 @@ func (s *service) reclaimSignatures(ctx context.Context, view *node.History, p n
 	// The heights of the settlement are attached and reclaimed together.
 	m := da.BatchManifest{StartHeight: settled.First().StartHeight, EndHeight: settled.Last().EndHeight}
 	// State rotation and history exports use the same lock ordering as witness GC.
-	if err := s.stateGeneration.Acquire(ctx, 1); err != nil {
+	release, err := s.pin(ctx)
+	if err != nil {
 		return false, err
 	}
 	attach, err := s.node.PrepareFinalizedHistory(ctx, settled)
 	if err != nil {
-		s.stateGeneration.Release(1)
+		release()
 		return false, err
 	}
 	var changed, compaction, retired bool
@@ -151,7 +152,7 @@ func (s *service) reclaimSignatures(ctx context.Context, view *node.History, p n
 	} else {
 		err = s.history.Prune(m.StartHeight, m.EndHeight, reclaim)
 	}
-	s.stateGeneration.Release(1)
+	release()
 	if compaction {
 		delta, compactErr := view.CompactSignatureHistory(m.StartHeight, m.EndHeight)
 		s.statusMu.Lock()

@@ -83,7 +83,7 @@ func TestHistoryEvidenceCosts(t *testing.T) {
 				var before, after gethmetrics.CPUStats
 				gethmetrics.ReadCPUStats(&before)
 				start := time.Now()
-				ok, err := local.refreshPublicHistory(ctx, sender.host.ID())
+				ok, err := pullPublicPage(local, ctx, sender.host.ID())
 				elapsed += time.Since(start)
 				gethmetrics.ReadCPUStats(&after)
 				cpu += after.LocalTime - before.LocalTime

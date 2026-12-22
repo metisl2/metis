@@ -419,7 +419,9 @@ func TestEvidenceSourceCapabilities(t *testing.T) {
 	defer n.Close()
 	local.host.SetTelemetry(n)
 	for range 2 {
-		if err := local.syncEvidenceSuffix(ctx, source.host.ID(), local.commonHead(), 1, 1, nil, nil); !errors.Is(err, p2p.ErrMissingHistory) {
+		if err := local.pullStep(ctx, source.host.ID(), local.commonHead(), false, func(ctx context.Context, step *historyStep) error {
+			return local.syncEvidenceSuffix(ctx, step, 1, 1, nil, nil)
+		}); !errors.Is(err, p2p.ErrMissingHistory) {
 			t.Fatal(err)
 		}
 	}

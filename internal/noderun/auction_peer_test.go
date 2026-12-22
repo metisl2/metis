@@ -47,7 +47,7 @@ func TestAuctionPeer(t *testing.T) {
 	}
 	n := nChain.node
 	defer func() { _ = n.Close() }()
-	s := &service{image: img, liveChain: nChain, stateGeneration: newStateGeneration(), role: cfg.Role, gateways: cfg.gateways, index: *cfg.OperatorIndex}
+	s := &service{image: img, liveChain: nChain, role: cfg.Role, gateways: cfg.gateways, index: *cfg.OperatorIndex}
 	s.metrics, err = telemetry.New(ctx, telemetry.Config{}, "sequencer", os.Stderr)
 	if err != nil {
 		t.Fatal(err)

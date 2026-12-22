@@ -27,6 +27,12 @@ import (
 	"github.com/metisl2/metis/storage"
 )
 
+func pullPublicPage(s *service, ctx context.Context, id peer.ID) (bool, error) {
+	before := s.commonHead()
+	err := s.pullStep(ctx, id, before, false, s.refreshPublicHistory)
+	return s.commonHead().H > before.H, err
+}
+
 type historyFixtureVerifier struct {
 	journal protocol.SignaturePublicValues
 }
@@ -50,7 +56,7 @@ func refreshWithPinnedReader(t *testing.T, local *service, source peer.ID) (bool
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		advanced, err = local.refreshPublicHistory(t.Context(), source)
+		advanced, err = pullPublicPage(local, t.Context(), source)
 	}()
 	tick := time.NewTicker(10 * time.Millisecond)
 	defer tick.Stop()
@@ -132,7 +138,7 @@ func TestMixedPublicHistory(t *testing.T) {
 		if want == 2 || want == 3 {
 			ok, err = refreshWithPinnedReader(t, local, remote.host.ID())
 		} else {
-			ok, err = local.refreshPublicHistory(ctx, remote.host.ID())
+			ok, err = pullPublicPage(local, ctx, remote.host.ID())
 		}
 		if err != nil || !ok || local.node.Head().H != want {
 			t.Fatalf("sync H%d: got H%d, %v", want, local.node.Head().H, err)
@@ -166,7 +172,7 @@ func TestMixedPublicHistory(t *testing.T) {
 		t.Fatal(err)
 	}
 	mirror.proofConfig, mirror.proofVerifier = local.proofConfig, local.proofVerifier
-	if err := mirror.syncSignatureRange(ctx, local.host.ID()); err != nil || mirror.node.Head() != local.node.Head() {
+	if err := mirror.pullStep(ctx, local.host.ID(), mirror.commonHead(), false, mirror.syncSignatureRange); err != nil || mirror.node.Head() != local.node.Head() {
 		t.Fatalf("proof-only archive: %v", err)
 	}
 
@@ -302,7 +308,7 @@ func TestMixedPublicHistory(t *testing.T) {
 	if _, err := stale.host.FetchBundle(ctx, gateway.ID, 1); err == nil {
 		t.Fatal("Gateway offered a relayed Witness as independently stored history")
 	}
-	if err := stale.syncSignatureRange(ctx, gateway.ID); err != nil || stale.node.Head() != parentHead {
+	if err := stale.pullStep(ctx, gateway.ID, stale.commonHead(), false, stale.syncSignatureRange); err != nil || stale.node.Head() != parentHead {
 		t.Fatalf("stale signer could not replay proof-backed history through the Full Gateway: %v", err)
 	}
 	if err := stale.node.PublishSettlement(view); err != nil {
@@ -364,9 +370,9 @@ func testSigningConflict(t *testing.T, client, remote *service, view protocol.Se
 			}
 			switch path {
 			case "signature":
-				err = local.syncSignatureRange(ctx, remote.host.ID())
+				err = local.pullStep(ctx, remote.host.ID(), local.commonHead(), false, local.syncSignatureRange)
 			case "finalized":
-				err = local.syncFinalizedRange(ctx, remote.host.ID())
+				err = local.pullStep(ctx, remote.host.ID(), local.commonHead(), false, local.syncFinalizedRange)
 			case "prune":
 				local.mu.Lock()
 				err = local.checkSignatureDuties(da.RecoveryCoverage{})
@@ -520,12 +526,12 @@ func TestFinalizedSettlementPeer(t *testing.T) {
 	parent := local.node.Head()
 	for _, bad := range []da.SettledManifests{manifests[:1], {manifests[1], manifests[0]}} {
 		offer(bad)
-		if err := local.syncFinalizedRange(ctx, remote.host.ID()); err == nil || local.node.Head() != parent {
+		if err := local.pullStep(ctx, remote.host.ID(), local.commonHead(), false, local.syncFinalizedRange); err == nil || local.node.Head() != parent {
 			t.Fatal("incomplete or unordered peer response advanced history", err)
 		}
 	}
 	offer(manifests)
-	if err := local.syncFinalizedRange(ctx, remote.host.ID()); err != nil || local.node.Head() != head {
+	if err := local.pullStep(ctx, remote.host.ID(), local.commonHead(), false, local.syncFinalizedRange); err != nil || local.node.Head() != head {
 		t.Fatal("complete settlement download", err)
 	}
 	for h := uint64(1); h <= 2; h++ {

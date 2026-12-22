@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 
+	"golang.org/x/sync/semaphore"
+
 	"github.com/metisl2/metis/consensus"
 	metisnode "github.com/metisl2/metis/node"
 	"github.com/metisl2/metis/protocol"
@@ -12,8 +14,9 @@ import (
 // A chain is opened under its service's coordinator. The node also uses it
 // to publish verifier updates and to retain conflicts discovered by readers.
 type liveChain struct {
-	mu   metisnode.Coordinator
-	node *metisnode.Node
+	stateGeneration *semaphore.Weighted
+	mu              metisnode.Coordinator
+	node            *metisnode.Node
 }
 
 type chainWriter struct{ *service }

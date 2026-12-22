@@ -348,9 +348,8 @@ func (s *service) syncFrom(ctx context.Context, id peer.ID, q *syncSchedule) (ou
 		}
 		return wait
 	}
-	err := s.pullStep(ctx, id, target.local, false, func(work context.Context) error {
-		_, e := s.refreshPublicHistory(p2p.WithHistoryPath(work, id, sample.Connection), id)
-		return e
+	err := s.pullStep(ctx, id, target.local, false, func(work context.Context, step *historyStep) error {
+		return s.refreshPublicHistory(p2p.WithHistoryPath(work, id, sample.Connection), step)
 	})
 	advanced := s.commonHead().H > target.local.H
 	if errors.Is(err, p2p.ErrNoHeaderService) {
@@ -504,6 +503,14 @@ func syncFailure(err error, connected bool) string {
 	switch {
 	case errors.Is(err, consensus.ErrSafetyHalt):
 		return "conflict"
+	case errors.Is(err, context.Canceled):
+		return "canceled"
+	case errors.Is(err, protocol.ErrUnsupportedVersion):
+		return "unsupported_version"
+	case errors.Is(err, p2p.ErrNoHeaderService):
+		return "no_header_service"
+	case errors.Is(err, errSyncing):
+		return "superseded"
 	case telemetry.Result(err) == "timeout":
 		return "timeout"
 	case errors.Is(err, p2p.ErrMissingWitness):

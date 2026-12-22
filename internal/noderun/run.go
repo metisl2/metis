@@ -95,7 +95,7 @@ func run(ctx context.Context, dir string, cfg *runtimeConfig, obs telemetry.Conf
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	s := &service{
-		dataDir: dir, metrics: metrics, liveChain: chain, stateGeneration: newStateGeneration(), image: img,
+		dataDir: dir, metrics: metrics, liveChain: chain, image: img,
 		role: cfg.Role, observer: cfg.Role == ObserverRole, syncMode: cfg.syncMode(),
 		archives: cfg.archives, retention: cfg.retention, gateways: cfg.gateways,
 		historyWake: make(chan struct{}, 1), signatureWake: make(chan struct{}, 1),
@@ -155,11 +155,10 @@ func run(ctx context.Context, dir string, cfg *runtimeConfig, obs telemetry.Conf
 	}
 	defer closeListeners()
 	telemetry.Log(ctx, slog.LevelInfo, "node ready")
-	var historyWorkers sync.WaitGroup
-	historyWorkers.Go(func() { s.maintainHistory(ctx) })
-	historyWorkers.Go(func() { s.maintainSignatureHistory(ctx) })
+	s.workers.Go(func() { s.maintainHistory(ctx) })
+	s.workers.Go(func() { s.maintainSignatureHistory(ctx) })
 	s.signalHistory()
-	defer func() { cancel(); historyWorkers.Wait() }()
+	defer func() { cancel(); s.stopDownloads() }()
 	if cfg.Role == ObserverRole {
 		<-ctx.Done()
 		return nil
@@ -419,19 +418,20 @@ func (s *service) offerAuction(a protocol.PublicAuction, route protocol.SignedRo
 	_ = s.auctionOut.Publish(ref, &p2p.AuctionEnvelope{Route: route, Auction: a})
 }
 
+func (s *service) stopDownloads() {
+	s.mu.Lock()
+	s.stopping = true
+	s.syncer.stop()
+	s.mu.Unlock()
+	// Workers re-enter the coordinator to authenticate overlaps and finish.
+	s.syncer.workers.Wait()
+}
+
 func (s *service) close() {
+	s.stopDownloads()
 	if s.settlement != nil {
 		_ = s.settlement.Close()
 	}
-	s.mu.Lock()
-	s.stopping = true
-	s.syncer.closed = true
-	if step := s.syncer.active; step != nil {
-		step.cancel()
-		s.syncer.active = nil
-	}
-	s.mu.Unlock()
-	s.syncer.workers.Wait()
 	s.routes.Close()
 	_ = s.host.Close()
 	if s.pool != nil {
@@ -455,7 +455,7 @@ func openNodeImage(ctx context.Context, dir string, img *genesis.Image) (*liveCh
 			return nil, err
 		}
 	}
-	chain := new(liveChain)
+	chain := &liveChain{stateGeneration: newStateGeneration()}
 	n, err := chain.mu.Open(ctx, dir, img)
 	if err != nil {
 		return nil, err

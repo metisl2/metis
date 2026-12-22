@@ -132,25 +132,10 @@ func (q HeaderRangeRequest) EncodePage(node HeaderSource) ([]byte, error) {
 	return protocol.MarshalSSZ(&page)
 }
 
-func (h *Host) pullHistory(ctx context.Context, id peer.ID, remote protocol.Head, history HistoryHead, tryRange func(uint64) (bool, error), install func(context.Context, uint64, storage.SignedReplay) error) error {
+// PullNext fetches and authenticates one signed record, including late overlaps.
+func (h *Host) PullNext(ctx context.Context, id peer.ID, remote protocol.Head, history HistoryHead, install func(context.Context, uint64, storage.SignedReplay) error) error {
 	local := history.Head()
 	if local.H < remote.H {
-		advanced, err := tryRange(local.H)
-		if err != nil {
-			return err
-		}
-		if advanced {
-			next := history.Head()
-			if next.H <= local.H {
-				return errors.New("evidence range made no progress")
-			}
-			return nil
-		}
-		// A concurrent Open or a background import can advance the local
-		// history during evidence lookup. Resume from its verified suffix.
-		if next := history.Head(); next.H > local.H {
-			return nil
-		}
 		b, err := h.sharedReplay(ctx, id, local.H+1)
 		if err != nil {
 			return err

@@ -14,6 +14,39 @@ import (
 )
 
 func TestSyncCoordinator(t *testing.T) {
+	t.Run("shutdown drains both replaced and active downloads", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			var q syncCoordinator
+			var mu sync.Mutex
+			head := func() protocol.Head { return protocol.Head{H: 2} }
+			started := make(chan peer.ID, 2)
+			var callers sync.WaitGroup
+			for _, id := range []peer.ID{"background", "urgent"} {
+				callers.Go(func() {
+					err := q.pull(t.Context(), &mu, head, id, head(), id == "urgent", func(ctx context.Context, step *historyStep) error {
+						started <- step.from
+						<-ctx.Done()
+						return ctx.Err()
+					})
+					if !errors.Is(err, errSyncing) {
+						t.Errorf("worker %s: %v", id, err)
+					}
+				})
+				if got := <-started; got != id {
+					t.Fatal(got)
+				}
+			}
+			mu.Lock()
+			q.stop()
+			mu.Unlock()
+			q.workers.Wait()
+			callers.Wait()
+			err := q.pull(t.Context(), &mu, head, "later", head(), true, nil)
+			if !errors.Is(err, context.Canceled) {
+				t.Fatal(err)
+			}
+		})
+	})
 	t.Run("A1", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			var q syncCoordinator
@@ -28,12 +61,12 @@ func TestSyncCoordinator(t *testing.T) {
 				var wg sync.WaitGroup
 				join := func(id peer.ID) {
 					wg.Go(func() {
-						err := q.pull(t.Context(), &mu, head, id, parent, false, func(ctx context.Context) error {
+						err := q.pull(t.Context(), &mu, head, id, parent, false, func(ctx context.Context, step *historyStep) error {
 							requests[parent.H+1]++
 							<-gate
 							mu.Lock()
 							defer mu.Unlock()
-							if q.active != ctx.Value(stepKey{}) || local != parent {
+							if q.active != step || local != parent {
 								return errors.New("stale commit")
 							}
 							local.H++
@@ -106,7 +139,7 @@ func TestSyncCoordinator(t *testing.T) {
 				invoke := func(ctx context.Context, id peer.ID, urgent bool) <-chan error {
 					done := make(chan error, 1)
 					go func() {
-						done <- q.pull(ctx, &mu, head, id, parent, urgent, func(work context.Context) error {
+						done <- q.pull(ctx, &mu, head, id, parent, urgent, func(work context.Context, step *historyStep) error {
 							pulls++
 							if id == "a" {
 								select {
@@ -117,7 +150,7 @@ func TestSyncCoordinator(t *testing.T) {
 							}
 							mu.Lock()
 							defer mu.Unlock()
-							if q.active != work.Value(stepKey{}) {
+							if q.active != step {
 								return errSyncing
 							}
 							commits++

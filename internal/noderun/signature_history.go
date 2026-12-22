@@ -25,8 +25,8 @@ import (
 const maxSignatureSyncHeights = 1024
 const maxSignatureStageBytes = 512 << 20
 
-func (s *service) syncSignatureRange(ctx context.Context, from peer.ID) error {
-	parent := s.commonHead()
+func (s *service) syncSignatureRange(ctx context.Context, step *historyStep) error {
+	from, parent := step.from, step.parent
 	a, err := s.host.FetchSignatureEvidence(ctx, from, parent.H+1, s.proofConfig.MaxProofBytes(), maxSignatureSyncHeights, true)
 	if err != nil {
 		return err
@@ -38,7 +38,7 @@ func (s *service) syncSignatureRange(ctx context.Context, from peer.ID) error {
 	if err := s.proofConfig.Approve(j, a); err != nil {
 		return err
 	}
-	installErr := s.syncEvidenceSuffix(ctx, from, parent, j.StartHeight, j.EndHeight, a, nil)
+	installErr := s.syncEvidenceSuffix(ctx, step, j.StartHeight, j.EndHeight, a, nil)
 	if installErr == nil || errors.Is(installErr, consensus.ErrSafetyHalt) || j.StartHeight > parent.H {
 		return installErr
 	}
@@ -71,8 +71,8 @@ func (s *service) finalizedManifest(id common.Hash) ([]byte, error) {
 	return raw, nil
 }
 
-func (s *service) syncFinalizedRange(ctx context.Context, from peer.ID) error {
-	parent := s.commonHead()
+func (s *service) syncFinalizedRange(ctx context.Context, step *historyStep) error {
+	from, parent := step.from, step.parent
 	for _, f := range s.node.History().FinalizedCandidates(parent.H) {
 		var m da.SettledManifests
 		raw, err := s.finalizedManifest(f.BatchCommitment)
@@ -90,12 +90,13 @@ func (s *service) syncFinalizedRange(ctx context.Context, from peer.ID) error {
 		if err != nil || id != f.BatchCommitment || start > parent.H+1 || end != f.Head.H {
 			continue
 		}
-		return s.syncEvidenceSuffix(ctx, from, parent, start, end, nil, m)
+		return s.syncEvidenceSuffix(ctx, step, start, end, nil, m)
 	}
 	return p2p.ErrMissingHistory
 }
 
-func (s *service) syncEvidenceSuffix(ctx context.Context, from peer.ID, parent protocol.Head, start, end uint64, a *protocol.ProofArtifact, m da.SettledManifests) error {
+func (s *service) syncEvidenceSuffix(ctx context.Context, step *historyStep, start, end uint64, a *protocol.ProofArtifact, m da.SettledManifests) error {
+	from, parent := step.from, step.parent
 	if !s.rangeDownload.TryLock() {
 		return errors.New("history range download already active")
 	}
@@ -127,7 +128,7 @@ func (s *service) syncEvidenceSuffix(ctx context.Context, from peer.ID, parent p
 		input.Source, input.Witness, input.Keys = row.Source, row.Witness, row.Keys
 		return input, nil
 	}
-	return s.installDownloadedHistory(ctx, from, parent, end, a, m, load)
+	return s.installDownloadedHistory(ctx, step, end, a, m, load)
 }
 
 type stagedHeight struct {
@@ -201,13 +202,10 @@ func (s *service) stageEvidenceSuffix(ctx context.Context, from peer.ID, parent 
 }
 
 // Serialize final admission and publication after all network reads have completed.
-func (s *service) installDownloadedHistory(ctx context.Context, from peer.ID, parent protocol.Head, end uint64, a *protocol.ProofArtifact, m da.SettledManifests, load func(uint64) (metisnode.EvidenceHeight, error)) error {
-	if err := s.lockStateGeneration(ctx, "range"); err != nil {
-		return err
-	}
-	defer s.stateGeneration.Release(stateWriterWeight)
-	return s.withWriter(func(w chainWriter) error {
-		if err := s.admitStep(ctx, parent.H+1); err != nil {
+func (s *service) installDownloadedHistory(ctx context.Context, step *historyStep, end uint64, a *protocol.ProofArtifact, m da.SettledManifests, load func(uint64) (metisnode.EvidenceHeight, error)) error {
+	return s.replaceState(ctx, "range", func(w chainWriter) error {
+		from, parent := step.from, step.parent
+		if err := step.admit(ctx, s, parent.H+1); err != nil {
 			return err
 		}
 		if s.node.Head() != parent || s.stopping {
@@ -219,7 +217,7 @@ func (s *service) installDownloadedHistory(ctx context.Context, from peer.ID, pa
 			}
 			return s.node.InstallSignatureRange(ctx, s.proofVerifier, a, load)
 		}
-		_, err := w.apply(func() error {
+		result, err := w.apply(func() error {
 			if s.signer == nil {
 				return install()
 			}
@@ -228,6 +226,9 @@ func (s *service) installDownloadedHistory(ctx context.Context, from peer.ID, pa
 			}
 			return s.signer.InstallIdleRange(parent.H+1, end, install)
 		})
+		if result.advanced() && step == s.syncer.active {
+			step.parent = result.After
+		}
 		if err == nil {
 			s.setProgress(syncProgress{syncingHistory, from, ""})
 		}
