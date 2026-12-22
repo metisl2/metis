@@ -314,6 +314,34 @@ func publicationReason(err error) string {
 	}
 }
 
+// Recovery belongs to the nonce owner, even when another group supplied
+// the last receipt displayed by an all-groups request.
+func (a *publicationRound) recoveryReason() string {
+	r, err := a.manager.NextPending()
+	if err != nil {
+		return txmanager.Reason(err)
+	}
+	if r == nil || r.Intent.Publication == nil {
+		return ""
+	}
+	if err := r.Versions[len(r.Versions)-1].CheckSignLimit(a.manager.Policy); err != nil {
+		return txmanager.Reason(err)
+	}
+	if r.ManualRecoveryRequired(time.Now(), a.manager.Policy) {
+		return "operator_recovery_required"
+	}
+	if !r.HasBroadcastAttempt() {
+		o, err := a.fromPublication(r.Intent.Publication)
+		if err != nil {
+			return publicationReason(err)
+		}
+		if o.Included != nil {
+			return "operator_recovery_required"
+		}
+	}
+	return ""
+}
+
 func (a *publicationRound) publishStatus(monitor *telemetry.Worker, err error) error {
 	deployment := "Standalone"
 	if a.live != nil {
@@ -357,8 +385,8 @@ func (a *publicationRound) publishStatus(monitor *telemetry.Worker, err error) e
 		enabled = false
 	}
 	reason := publicationReason(err)
-	if reason == "" && a.reported != nil && a.reported.operatorRecoveryRequired {
-		reason = "operator_recovery_required"
+	if reason == "" {
+		reason = a.recoveryReason()
 	}
 	return monitor.Publish(a.manager, a.DailyBudgetWei, a.BalanceWarningWei, task, enabled, reason)
 }
@@ -417,7 +445,7 @@ func (a *publicationRound) round(parent context.Context, t *Task, after *string,
 		if balanceErr != nil {
 			o := a.position(task.BatchID, task.GroupIndex)
 			a.reported = o
-			_, err := (&positionCheck{a, o, unavailableBalance}).inspect(ctx, n, reconcileErr)
+			_, err := (&positionCheck{a.publicationReader, o, unavailableBalance}).inspect(ctx, n, reconcileErr)
 			return err
 		}
 		return a.process(ctx, task, n, reconcileErr)

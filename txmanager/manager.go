@@ -376,6 +376,25 @@ const (
 
 func nonceKey(n uint64) []byte { return binary.BigEndian.AppendUint64([]byte(nonceRecordPrefix), n) }
 
+// NextPending reads the liability blocking the account, if any. A later
+// reservation above a gap cannot stand in for the journal's next nonce.
+func (m *Manager) NextPending() (*Record, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	n, err := m.nextNonce()
+	if err != nil {
+		return nil, err
+	}
+	r, err := m.Record(n)
+	if errors.Is(err, pebble.ErrNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &r, nil
+}
+
 func (m *Manager) Record(n uint64) (Record, error) {
 	v, c, err := m.db.Get(nonceKey(n))
 	if err != nil {

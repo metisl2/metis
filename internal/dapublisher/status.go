@@ -74,8 +74,7 @@ type publicationObservation struct {
 	RegistrationMissingSince time.Time `json:",omitzero"`
 
 	// Derived from this round's coverage and local nonce, never journaled.
-	operatorRecoveryRequired bool
-	pendingSince             time.Time
+	pendingSince time.Time
 }
 
 func (o *publicationObservation) bindIndex(manifest da.BatchManifest, hashes []common.Hash, preparedAt time.Time) {

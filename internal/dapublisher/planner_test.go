@@ -616,6 +616,46 @@ func TestPublisherRanges(t *testing.T) {
 			backend.mask.SetBit(&backend.mask, int(i), 1)
 		}
 	}
+	for _, group := range []uint32{0, 1} {
+		t.Run(fmt.Sprintf("all groups pending %d", group), func(t *testing.T) {
+			f := setup(t)
+			a, b, ctx := f.a, f.backend, t.Context()
+			f.write(a.permit, f.permit)
+			if err := a.process(ctx, Task{BatchID: id, GroupIndex: group}, 0, nil); !errors.Is(err, txmanager.ErrArchive) {
+				t.Fatal(err)
+			}
+			prior, err := a.manager.Record(0)
+			f.check(err)
+			peerCoverage(b, a.view, 0, 6)
+			peerCoverage(b, a.view, 6, 3)
+			monitor := newMonitor(t, f.root)
+			all := Task{BatchID: id, All: true}
+			for attempt := range 2 {
+				if attempt == 1 {
+					f.check(a.manager.Close())
+					f.open()
+				}
+				var after string
+				f.check(a.round(ctx, &all, &after, monitor))
+				f.check(a.publishStatus(monitor, nil))
+				status, err := jsonfile.Read[struct {
+					CanSend     bool
+					LastError   string
+					ReservedWei string
+				}](filepath.Join(f.root, "worker.json"))
+				f.check(err)
+				var result bytes.Buffer
+				f.check(a.publishResult(&result, &all, nil))
+				var got publicationResult
+				f.check(json.Unmarshal(result.Bytes(), &got))
+				r, err := a.manager.Record(0)
+				f.check(err)
+				if status.CanSend || status.LastError != "operator_recovery_required" || !got.AccountPending || len(got.Carriers) != 2 || got.Covered != 9 || b.broadcasts != 0 || len(r.Versions) != 1 || r.Versions[0].SigningAttempts != 1 || !bytes.Equal(prior.Versions[0].Raw, r.Versions[0].Raw) || status.ReservedWei != prior.PendingExposure().OperatingTotalWei.String() {
+					t.Fatalf("attempt %d: %+v result %+v broadcasts %d", attempt, status, got, b.broadcasts)
+				}
+			}
+		})
+	}
 	t.Run("Indexed-tail-reorg", func(t *testing.T) {
 		f := setup(t)
 		a, b := f.a, f.backend
@@ -1934,7 +1974,7 @@ func TestPublisherRanges(t *testing.T) {
 			backend.mask.SetInt64(0)
 			addPeer(pub.Offset, uint32(want))
 			check(a.process(ctx, task, 0, nil))
-			if !a.reported.operatorRecoveryRequired || backend.broadcasts != 0 {
+			if a.recoveryReason() != "operator_recovery_required" || backend.broadcasts != 0 {
 				t.Fatal("unexposed duplicate not paused")
 			}
 			if scenario == "retire" || scenario == "retire tail" {
@@ -1977,7 +2017,7 @@ func TestPublisherRanges(t *testing.T) {
 					t.Fatal(err)
 				}
 				check(saved.load(a.manager))
-				if saved.Included == nil || saved.Nonce != nil || len(saved.SignedVersions) != 0 {
+				if saved.Included == nil || saved.Nonce != nil || len(saved.SignedVersions) != 0 || a.recoveryReason() != "" {
 					t.Fatal("retirement did not detach group")
 				}
 				return

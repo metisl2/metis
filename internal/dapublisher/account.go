@@ -77,14 +77,19 @@ type account struct {
 	watchAfter, queueAfter string
 }
 
-// reported is for status and watch rotation only. No spend check reads it.
-type publicationRound struct {
-	confirmation *confirmationProgress
+// A position observer can read the account and one settlement view. It
+// cannot select a spending action or change which group the round reports.
+type publicationReader struct {
 	*account
-	view     settlementView
-	plan     *selectionPlan
-	reported *publicationObservation
-	result   *publicationResult
+	view settlementView
+}
+
+type publicationRound struct {
+	publicationReader
+	confirmation *confirmationProgress
+	plan         *selectionPlan
+	reported     *publicationObservation
+	result       *publicationResult
 }
 
 type observationMode uint8
@@ -97,7 +102,7 @@ const (
 )
 
 type positionCheck struct {
-	*publicationRound
+	publicationReader
 	task *publicationObservation
 	mode observationMode
 }
@@ -462,7 +467,7 @@ func (a *publicationAction) checkDuplicate(p Permission, nonce uint64) error {
 	return errors.New("unexposed version cannot duplicate coverage")
 }
 
-func (a *publicationRound) checkCanonical(ctx context.Context, height uint64, hash common.Hash) error {
+func (a *publicationReader) checkCanonical(ctx context.Context, height uint64, hash common.Hash) error {
 	h, err := a.client.HeaderByNumber(ctx, new(big.Int).SetUint64(height))
 	if err != nil {
 		return err
@@ -473,7 +478,7 @@ func (a *publicationRound) checkCanonical(ctx context.Context, height uint64, ha
 	return nil
 }
 
-func (a *publicationRound) loadIndex(ctx context.Context, o *publicationObservation) error {
+func (a *publicationReader) loadIndex(ctx context.Context, o *publicationObservation) error {
 	if len(o.BatchHashes) == 0 {
 		if a.source == nil && a.Prepared == "" {
 			return errors.New("new publication requires a Prepared URL")
@@ -493,7 +498,7 @@ func (a *publicationRound) loadIndex(ctx context.Context, o *publicationObservat
 	return nil
 }
 
-func (a *publicationRound) observe(ctx context.Context, o *publicationObservation) error {
+func (a *publicationReader) observe(ctx context.Context, o *publicationObservation) error {
 	if err := a.loadIndex(ctx, o); err != nil {
 		return err
 	}
@@ -702,7 +707,7 @@ func (a *publicationRound) watch(ctx context.Context, t Task, next uint64, recon
 	if a.reported == nil {
 		a.reported = o
 	}
-	_, err := (&positionCheck{a, o, rotating}).inspect(ctx, next, reconcileErr)
+	_, err := (&positionCheck{a.publicationReader, o, rotating}).inspect(ctx, next, reconcileErr)
 	return err
 }
 
@@ -713,7 +718,7 @@ func (a *publicationRound) choose(ctx context.Context, t Task, next uint64, reco
 	if op.Action != "" {
 		mode = operator
 	}
-	checked := positionCheck{a, o, mode}
+	checked := positionCheck{a.publicationReader, o, mode}
 	record, err := checked.inspect(ctx, next, reconcileErr)
 	if err != nil || record == nil {
 		return nil, err
@@ -750,13 +755,7 @@ func (a *positionCheck) observePending(ctx context.Context, next uint64, r txman
 	if a.mode == operator {
 		return false, nil
 	}
-	last := r.Versions[len(r.Versions)-1]
-	manualRecovery := r.ManualRecoveryRequired(time.Now(), a.manager.Policy)
-	if manualRecovery || o.Included != nil {
-		o.operatorRecoveryRequired = (manualRecovery || !r.HasBroadcastAttempt()) && last.CheckSignLimit(a.manager.Policy) == nil
-		return true, nil
-	}
-	return false, nil
+	return o.Included != nil || r.ManualRecoveryRequired(time.Now(), a.manager.Policy), nil
 }
 
 // Finality may have advanced on a different branch since observe. Retire

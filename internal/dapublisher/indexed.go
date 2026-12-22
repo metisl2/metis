@@ -34,7 +34,7 @@ type selectionPlan struct {
 	head   *types.Header
 }
 
-func (a *publicationRound) preparedSource() prepared.Source {
+func (a *publicationReader) preparedSource() prepared.Source {
 	if a.source != nil {
 		return a.source
 	}

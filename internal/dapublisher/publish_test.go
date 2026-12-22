@@ -922,7 +922,7 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		worker.manager = m
 		worker.task = &publicationObservation{BatchID: id, Network: view.Network, Target: view.SettlementTarget, Publisher: sender}
 		check(worker.task.load(m))
-		consumed, e := (&positionCheck{worker.publicationRound, worker.task, primary}).loadPosition(next, nil)
+		consumed, e := (&positionCheck{worker.publicationReader, worker.task, primary}).loadPosition(next, nil)
 		check(e)
 		permit.Authorization = intent.Authorization
 		approve(t, &worker, permit)
@@ -3002,7 +3002,7 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		// commitment. With the original commitment it can recover offline.
 		detached := publicationObservation{Network: view.Network, Target: view.SettlementTarget, Publisher: sender, BatchID: id, Manifest: manifest, BatchBlobCount: len(hashes), BatchHashes: []common.Hash{{9}}}
 		a.task = &detached
-		if _, err := (&positionCheck{a.publicationRound, &detached, primary}).loadPosition(nonce, nil); err != nil || detached.Nonce != nil {
+		if _, err := (&positionCheck{a.publicationReader, &detached, primary}).loadPosition(nonce, nil); err != nil || detached.Nonce != nil {
 			t.Fatal("adopted an unrelated commitment", err)
 		}
 		detached.BatchHashes = hashes

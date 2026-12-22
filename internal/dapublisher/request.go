@@ -333,12 +333,13 @@ func (a *publicationRound) confirmGroup(ctx context.Context, o *publicationObser
 		return false, nil
 	}
 	o.reconcile(receipt)
+	check := positionCheck{a.publicationReader, o, primary}
 	if o.Nonce != nil && r.Included == nil {
-		if _, err = (&positionCheck{a, o, primary}).observePending(ctx, *o.Nonce, r); err != nil {
+		if _, err = check.observePending(ctx, *o.Nonce, r); err != nil {
 			return false, err
 		}
 	}
-	if err = (&positionCheck{a, o, primary}).verifyLocalCoverage(ctx, r); err != nil {
+	if err = check.verifyLocalCoverage(ctx, r); err != nil {
 		return false, err
 	}
 	return true, o.save(a.manager)
