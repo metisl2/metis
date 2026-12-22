@@ -218,6 +218,26 @@
     "maxRecordBytes": 12582912,
     "chunkBytes": 65536
   },
+  "localTransitionExport": {
+    "format": "JSON Lines, one unsigned transition per height in Manifest order",
+    "required": ["Replay", "Witness", "Header", "Requests"],
+    "bytes": "0x-prefixed hex",
+    "Replay": "canonical ReplayRecord SSZ",
+    "Witness": "joint witness RLP",
+    "Header": "execution header RLP or 0x",
+    "Requests": "ordered array of execution request bytes, including each type byte",
+    "BAL": "block access list RLP, required for NORMAL and omitted otherwise",
+    "Source": "History Witness JSON object for UPDATE",
+    "opening": {
+      "NORMAL": "installed Header, Requests and BAL",
+      "INVALID_EXECUTION_HASH": "candidate Header and Requests",
+      "INVALID_EXECUTION_BLOCK_SIZE": "candidate Header and Requests",
+      "other": {"Header": "0x", "Requests": []}
+    },
+    "scope": "Conditional State replay under a separately approved parent and Batch. No signature sidecars or authority.",
+    "vector": "testvectors/execution-parameters/penalty-transitions.json.gz",
+    "vectorRows": "Rows"
+  },
   "signatureSidecar": {
     "sszFields": [["recordHash", "Bytes32"], ["signatures", "List[ByteList[65536],2]"], ["keyRevealWitnesses", "List[KeyRevealSidecar,16]"]],
     "order": {"auction": ["winning bid", "result"], "validator": ["result"]},
