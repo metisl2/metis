@@ -1058,16 +1058,31 @@ fn request_histories() -> Result<()> {
             &plan,
         )?;
         let steps = history["Steps"].as_array().context("missing steps")?;
-        let mut unsigned = replay::StateParent::from_witness_genesis(
-            schedule,
-            head.block_id.into(),
-            head.clone(),
-            identity,
-            None,
-            authority.clone(),
-            &evidence,
-        )?
-        .batch(identity.protocol_version, steps.len() as u64)?;
+        let end = steps.len() as u64;
+        let start_batch = || {
+            replay::StateParent::from_witness_genesis(
+                schedule,
+                head.block_id.into(),
+                head.clone(),
+                identity,
+                None,
+                authority.clone(),
+                &evidence,
+            )?
+            .batch(identity.protocol_version, end)
+        };
+        let mut unsigned = start_batch()?;
+        let mut split = matches!(
+            name,
+            "TestHubBacklogAcrossConsensusOnlyResults"
+                | "TestKeyRevealFeeLifecycle"
+                | "TestInvalidKeyReveal"
+                | "TestRecommittedBeneficiary"
+        )
+        .then(start_batch)
+        .transpose()?;
+        let mut suffix: Option<replay::StateReplay<'_>> = None;
+        let mut facts = HistoryFacts::default();
         let mut range =
             replay::RangeReplay::from_genesis(head, identity, None, authority, &evidence)
                 .with_context(|| format!("{} Genesis", path.display()))?;
@@ -1647,6 +1662,49 @@ fn request_histories() -> Result<()> {
             } = unsigned.advance(r.replay_inputs(), &witness, &header, &requests, None)?;
             assert_eq!(result, signed);
             assert_eq!(unsigned.head(), range.head());
+            if let Some(cursor) = &mut split {
+                // A new Batch after H1 and a resumed shard have different fold
+                // domains, but must yield the same results and obligations.
+                for replay in std::iter::once(&mut *cursor).chain(suffix.iter_mut()) {
+                    let step =
+                        replay.advance(r.replay_inputs(), &witness, &header, &requests, None)?;
+                    assert_eq!(&step.head, range.head());
+                    assert_eq!(step.block, signed);
+                    assert_eq!(step.auth_roots, roots);
+                }
+                let shard = cursor.seal_shard()?;
+                facts.extend(shard.facts.iter())?;
+                let parent = range.parent_state()?;
+                assert_eq!(shard.post, parent);
+                if r.header.height < end {
+                    // Header always describes the installed E, including after
+                    // NO_REVEAL and INVALID. These fixtures keep Genesis L1.
+                    let reopen = || {
+                        let opening = replay::ParentOpening {
+                            consensus: r.header.clone(),
+                            execution: decode_exact(&raw("Header")?)?,
+                            published: metis_protocol::l1::authenticate(
+                                &parent.authority,
+                                &evidence,
+                            )?,
+                        };
+                        replay::StateParent::from_approved(schedule, parent.clone(), opening)
+                    };
+                    if r.header.height == 1 {
+                        suffix = Some(reopen()?.batch(identity.protocol_version, end)?);
+                    }
+                    *cursor = reopen()?.resume(&shard)?;
+                } else {
+                    let all = unsigned.seal_shard()?;
+                    assert_eq!(all.post, parent);
+                    assert_eq!(all.cumulative, shard.cumulative);
+                    assert!(facts.iter().eq(all.facts.iter()));
+                    assert!(facts.iter().eq(range.take_history_facts().iter()));
+                    let mut tail = suffix.take().context("missing nonzero parent")?;
+                    assert_eq!(tail.seal_shard()?.post, parent);
+                    tail.finish_batch()?;
+                }
+            }
             if check_go_auth_roots {
                 let expected = match r.header.height {
                     h if cold => [1, 1, 1, 2, 2][h as usize - 1],
