@@ -88,7 +88,7 @@ func afterFallback(ctx context.Context, err, earlier error) error {
 	if earlier == nil {
 		return err
 	}
-	return fmt.Errorf("%w (earlier range attempts: %v)", err, earlier)
+	return fmt.Errorf("%w (earlier range attempts: %s)", err, earlier.Error())
 }
 
 func (s *service) download(ctx context.Context, step *historyStep, signed func() error) error {
