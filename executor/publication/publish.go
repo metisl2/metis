@@ -45,9 +45,13 @@ func (p Publisher) RepairPermanent(ctx context.Context, work string, t Task) err
 }
 
 func (p Publisher) publishArchive(ctx context.Context, work string, t Task, cursor publicationCursor) error {
-	if err := p.upload(ctx, t, cursor, func(f frozenEvidence) error {
+	upload, err := p.prepare(t, func(f frozenEvidence) error {
 		return f.verifyArchive(work, p.Image)
-	}); err != nil {
+	})
+	if err != nil {
+		return err
+	}
+	if err := upload.write(ctx, cursor); err != nil {
 		return err
 	}
 	m := t.Manifest
@@ -69,12 +73,20 @@ func (p Publisher) freeze(t Task) (map[string][]byte, frozenEvidence, error) {
 	return checkBundle(p.Index, s, t.Height, t.Stage, t.Manifest)
 }
 
-// Only this immutable write sequence is common to both authorities. Keep
-// the checked bytes in memory until the reference itself has been written.
-func (p Publisher) upload(ctx context.Context, t Task, cursor publicationCursor, verify func(frozenEvidence) error) error {
+// Only a fully checked bundle can create an uncertain live write. Keep
+// the checked bytes and the authority that selected them together.
+type preparedUpload struct {
+	publisher Publisher
+	manifest  Manifest
+	root      bridge.RootIdentity
+	objects   map[string][]byte
+	recheck   func() error
+}
+
+func (p Publisher) prepare(t Task, verify func(frozenEvidence) error) (*preparedUpload, error) {
 	objects, frozen, err := p.freeze(t)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	check := func() error {
 		if err := CheckConflict(p.Ledger); err != nil {
@@ -83,26 +95,32 @@ func (p Publisher) upload(ctx context.Context, t Task, cursor publicationCursor,
 		return verify(frozen)
 	}
 	if err := check(); err != nil {
-		return err
+		return nil, err
 	}
-	refKey := fmt.Sprintf(rootRefObjectPath, t.Manifest.RootRef)
-	ref := objects[refKey]
-	delete(objects, refKey)
+	return &preparedUpload{p, t.Manifest, frozen.Root, objects, check}, nil
+}
+
+// Keep the reference private until its immutable dependencies are readable.
+func (u *preparedUpload) write(ctx context.Context, cursor publicationCursor) error {
 	write := func(key string, data []byte) error {
-		return p.Store.immutable(ctx, key, data)
+		return u.publisher.Store.immutable(ctx, key, data)
 	}
-	if err := publishEpoch(p.Index, frozen.Root, t.Manifest, cursor, write); err != nil {
+	if err := publishEpoch(u.publisher.Index, u.root, u.manifest, cursor, write); err != nil {
 		return err
 	}
-	for key, data := range objects {
+	refKey := fmt.Sprintf(rootRefObjectPath, u.manifest.RootRef)
+	for key, data := range u.objects {
+		if key == refKey {
+			continue
+		}
 		if err := write(key, data); err != nil {
 			return err
 		}
 	}
-	if err := check(); err != nil {
+	if err := u.recheck(); err != nil {
 		return err
 	}
-	return write(refKey, ref)
+	return write(refKey, u.objects[refKey])
 }
 
 func checkBundle(index *indexer.Index, s indexer.Snapshot, height uint64, stage string, m Manifest) (map[string][]byte, frozenEvidence, error) {

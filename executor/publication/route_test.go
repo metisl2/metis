@@ -1,10 +1,17 @@
 package publication
 
 import (
+	"errors"
+	"math/big"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/cockroachdb/pebble/v2"
+	"github.com/ethereum/go-ethereum/core/types"
+
+	"github.com/metisl2/metis/internal/settlementview"
 
 	"github.com/ethereum/go-ethereum/common"
 
@@ -16,6 +23,45 @@ import (
 	"github.com/metisl2/metis/protocol"
 	"github.com/metisl2/metis/protocol/bridge"
 )
+
+func TestRejectedLiveTaskLeavesNothingToRebuild(t *testing.T) {
+	dir := t.TempDir()
+	db, err := pebble.Open(dir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	index, err := indexer.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = index.Close() }()
+	v, err := jsonfile.Read[struct {
+		Manifest   Manifest
+		Accepted   checkpoint.VerifiedAccepted
+		AcceptedID common.Hash
+	}]("../../spec/testvectors/executor/staged-root.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cut := settlementview.View{Accepted: v.Accepted, AcceptedID: v.AcceptedID, ExecutionHead: &types.Header{Number: big.NewInt(1)}}
+	live := Live{cut: cut, publisher: Publisher{Index: index, Ledger: db}}
+	task := Task{Height: v.Accepted.H, Manifest: v.Manifest, Stage: t.TempDir()}
+	if err := live.Publish(t.Context(), task); !errors.Is(err, pebble.ErrNotFound) {
+		t.Fatalf("unavailable indexed endpoint: %v", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err = pebble.Open(dir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	reopened := Publisher{Ledger: db, Index: index}
+	if err := reopened.Rebuild(t.Context(), t.TempDir()); !errors.Is(err, ErrNoCompleted) {
+		t.Fatalf("rejected live task became a recovery obligation: %v", err)
+	}
+}
 
 func TestStagedRecordDoesNotAuthorizeArchive(t *testing.T) {
 	v, err := jsonfile.Read[struct {

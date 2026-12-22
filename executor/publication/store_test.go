@@ -431,7 +431,7 @@ func TestS3RejectedStageLeavesAcceptedKeyAvailable(t *testing.T) {
 	pub := Publisher{Index: idx, Ledger: db, Store: store}
 	task := Task{Height: binary.BigEndian.Uint64(evidence[56:64]), Stage: stage, Manifest: m}
 	deny := errors.New("frozen Accepted binding rejected")
-	err = pub.upload(t.Context(), task, publicationCursor{ledger: db}, func(frozenEvidence) error { return deny })
+	_, err = pub.prepare(task, func(frozenEvidence) error { return deny })
 	if !errors.Is(err, deny) {
 		t.Fatal(err)
 	}
@@ -462,7 +462,7 @@ func TestS3RejectedStageLeavesAcceptedKeyAvailable(t *testing.T) {
 	// Lose the route after the store receives the authenticated dependencies.
 	refKey := fmt.Sprintf("v1/rootrefs/%s.bin", m.RootRef)
 	checks := 0
-	err = pub.upload(t.Context(), task, publicationCursor{ledger: db}, func(frozenEvidence) error {
+	upload, err := pub.prepare(task, func(frozenEvidence) error {
 		checks++
 		if checks == 1 {
 			return nil
@@ -474,6 +474,10 @@ func TestS3RejectedStageLeavesAcceptedKeyAvailable(t *testing.T) {
 		}
 		return deny
 	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = upload.write(t.Context(), publicationCursor{ledger: db})
 	if !errors.Is(err, deny) || checks != 2 {
 		t.Fatalf("final route recheck: calls=%d err=%v", checks, err)
 	}

@@ -66,7 +66,7 @@ func (l *Live) Publish(ctx context.Context, t Task) error {
 		return err
 	}
 	current := func() error { return cut.Current(ctx, l.el) }
-	verify := func(f frozenEvidence) error {
+	upload, err := p.prepare(t, func(f frozenEvidence) error {
 		if f.Proof.AcceptedID != cut.AcceptedID {
 			return errors.New("live AcceptedID changed")
 		}
@@ -74,16 +74,12 @@ func (l *Live) Publish(ctx context.Context, t Task) error {
 			return err
 		}
 		return current()
+	})
+	if err != nil {
+		return err
 	}
 	if exists && prev.Ready {
-		// A previous PUT may be reused after restart only for this opening.
-		_, frozen, err := p.freeze(t)
-		if err != nil {
-			return err
-		}
-		if err := verify(frozen); err != nil {
-			return err
-		}
+		// Reuse the acknowledged PUT only after rechecking its opening.
 		return p.Store.setLive(ctx, p.Ledger, m, &m, false, current)
 	}
 	intent := liveIntent{Block: cut.ExecutionHead.Number.Uint64(), Hash: cut.ExecutionHead.Hash(), Accepted: cut.AcceptedID, Post: cut.Accepted, Task: t}
@@ -91,7 +87,7 @@ func (l *Live) Publish(ctx context.Context, t Task) error {
 		return err
 	}
 	cursor := publicationCursor{ledger: p.Ledger, prefix: "live-upload/"}
-	if err := p.upload(ctx, t, cursor, verify); err != nil {
+	if err := upload.write(ctx, cursor); err != nil {
 		return err
 	}
 	if err := p.Store.setLive(ctx, p.Ledger, m, &m, false, current); err != nil {

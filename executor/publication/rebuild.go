@@ -161,9 +161,13 @@ func (p Publisher) Rebuild(ctx context.Context, work string) error {
 		if !bytes.Equal(key, []byte(t.Manifest.RootRef.Hex())) {
 			return errors.New("retained live task identity mismatch")
 		}
-		return p.upload(ctx, t, publicationCursor{}, func(f frozenEvidence) error {
+		upload, err := p.prepare(t, func(f frozenEvidence) error {
 			return f.verifyLive(p.Image, intent.Post)
 		})
+		if err != nil {
+			return err
+		}
+		return upload.write(ctx, publicationCursor{})
 	})
 	archive := p.rebuildArchive(ctx, work)
 	// The ledger can contain only live publications before the first
