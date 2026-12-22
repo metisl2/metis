@@ -2,14 +2,17 @@ package node
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/rawdb"
@@ -19,7 +22,10 @@ import (
 	"github.com/ethereum/go-ethereum/trie"
 	"github.com/ethereum/go-ethereum/trie/trienode"
 
+	"github.com/metisl2/metis/chainview"
 	"github.com/metisl2/metis/consensus"
+	"github.com/metisl2/metis/da"
+	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/jsonfile"
 	"github.com/metisl2/metis/internal/testarchive"
 	"github.com/metisl2/metis/internal/testgenesis"
@@ -291,6 +297,9 @@ func TestFinalizedStateRotation(t *testing.T) {
 			if cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != wantExit {
 				t.Fatalf("rotation did not reach %s: %s: %v", stage, out, err)
 			}
+			if stage == "state-published" {
+				checkRotatedBatch(t, work, dir, img, historicalAnchor)
+			}
 			n, err = OpenNode(dir, img)
 			if err != nil {
 				t.Fatal(err)
@@ -347,5 +356,70 @@ func TestFinalizedStateRotation(t *testing.T) {
 				t.Fatalf("fee-bearing state E%d should remain readable at anchor E%d: %v", old.E, anchor.E, err)
 			}
 		})
+	}
+}
+
+// Read the committed boundary after the process exits and before startup
+// recovery. Compare with the producer's Gloas batch on the same route.
+func checkRotatedBatch(t *testing.T, work, dir string, img *genesis.Image, parent protocol.Head) {
+	t.Helper()
+	inputs, err := jsonfile.Read[struct {
+		Target   da.SettlementTarget
+		Prepared []da.Prepared
+	}](filepath.Join(work, "gloas.inputs.json"))
+	if err != nil || len(inputs.Prepared) != 1 || inputs.Prepared[0].Parent != parent {
+		t.Fatal("expected the producer's batch at the historical checkpoint", err)
+	}
+	want := inputs.Prepared[0]
+	blobs, err := os.ReadFile(filepath.Join(work, "gloas.blobs"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, err := da.OpenArchive(t.TempDir(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = a.Close() }()
+	err = WithOfflineRecords(dir, img, func(records chainview.Records) error {
+		base, err := records.InstalledHeadAt(parent.H)
+		if err != nil {
+			return err
+		}
+		if base != parent {
+			return errors.New("offline checkpoint differs from the pre-rotation head")
+		}
+		load := func(_ context.Context, h uint64) ([]byte, error) { return records.InstalledRecord(h) }
+		policy := da.CollectionPolicy{Through: want.Manifest.EndHeight, MaxWait: time.Minute, Compress: true, ReadInstalled: load}
+		got, err := a.Collect(t.Context(), base, inputs.Target, img.Schedule, policy, load)
+		if err != nil {
+			return err
+		}
+		if got.Parent != want.Parent || got.Manifest != want.Manifest || got.ID != want.ID || !slices.Equal(got.BlobVersionedHashes, want.BlobVersionedHashes) {
+			return fmt.Errorf("rotated batch %s differs from producer batch %s", got.ID, want.ID)
+		}
+		for i := range got.BlobVersionedHashes {
+			blob, err := a.Blob(got.ID, uint32(i))
+			if err != nil {
+				return err
+			}
+			if !bytes.HasPrefix(blobs, blob[:]) {
+				return fmt.Errorf("rotated Blob %d differs from live collection", i)
+			}
+			blobs = blobs[len(blob):]
+		}
+		if len(blobs) != 0 {
+			return errors.New("trailing live Blob bytes")
+		}
+		reused, err := a.Collect(t.Context(), base, inputs.Target, img.Schedule, policy, load)
+		if err != nil {
+			return err
+		}
+		if reused.ID != got.ID || !reused.PreparedAt.Equal(got.PreparedAt) {
+			return errors.New("second collection replaced the frozen batch")
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
 }
