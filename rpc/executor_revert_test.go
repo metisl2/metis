@@ -182,7 +182,7 @@ func TestArchivedBatchGasRollback(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	batch, err := scheduler.BatchInputs(*method, tx.Data())
+	batch, err := bridge.BatchInputs(*method, tx.Data())
 	if err != nil || len(batch.Roots) < 2 {
 		t.Fatal("expected a multi-root batch", err)
 	}

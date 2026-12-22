@@ -321,10 +321,10 @@ func TestPreparedOccupiesIndexedReservation(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		msg := scheduler.Message{ID: intent.Messages[0], SourceDomain: domain, MessageType: bridge.GenericCallKind}
+		msg := bridge.Message{ID: intent.Messages[0], SourceDomain: domain, MessageType: bridge.GenericCallKind}
 		sibling := msg
 		sibling.SourceNonce, sibling.ID = 1, common.Hash{4}
-		messages := []scheduler.Message{msg, sibling}
+		messages := []bridge.Message{msg, sibling}
 		q, e := scheduler.OpenQueue(t.TempDir(), account)
 		check(e)
 		defer func() { _ = q.Close() }()
@@ -340,7 +340,7 @@ func TestPreparedOccupiesIndexedReservation(t *testing.T) {
 		round := scanRound{worker: &worker{}, manager: m, queue: q, nonce: next, now: now, receipts: make(map[uint64]receiptReport)}
 		bad := msg
 		bad.ID = common.Hash{9}
-		if _, e = round.restoreMessages(ctx, []scheduler.Message{bad, sibling}); !errors.Is(e, errQueueProposal) {
+		if _, e = round.restoreMessages(ctx, []bridge.Message{bad, sibling}); !errors.Is(e, errQueueProposal) {
 			t.Fatal("displaced mismatched proposal", e)
 		}
 		_, e = round.restoreMessages(ctx, messages)

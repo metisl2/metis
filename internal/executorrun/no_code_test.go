@@ -69,7 +69,7 @@ func (r *noCodeRPC) GetCode(_ context.Context, addr common.Address, block rpc.Bl
 func TestNoCodeWaitPolicy(t *testing.T) {
 	ctx := t.Context()
 	domain := common.Hash{1}
-	msg := scheduler.Message{MessageType: bridge.GenericCallKind, ID: common.Hash{2}, GenericTarget: common.Address{3}}
+	msg := bridge.Message{MessageType: bridge.GenericCallKind, ID: common.Hash{2}, GenericTarget: common.Address{3}}
 	backend := &noCodeRPC{target: msg.GenericTarget, delegate: common.Address{4}}
 	server := rpc.NewServer()
 	defer server.Stop()

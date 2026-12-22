@@ -221,7 +221,7 @@ func executorDelivery(t *testing.T, work, url string, n *metisnode.Node, img *ge
 			t.Fatal(err)
 		}
 		method := api.Methods["executeMessages"]
-		batch, err := scheduler.BatchInputs(method, data)
+		batch, err := bridge.BatchInputs(method, data)
 		if err != nil || len(batch.Ranges) < 2 {
 			t.Fatal("expected a mixed multi-range batch", err)
 		}
@@ -231,7 +231,7 @@ func executorDelivery(t *testing.T, work, url string, n *metisnode.Node, img *ge
 		}
 		root := batch.Roots[part.RootIndex]
 		part.RootIndex = 0
-		data, err = api.Pack(method.Name, scheduler.ExecutionBatch{Roots: []scheduler.RootInput{root}, Ranges: []scheduler.MessageRange{part}})
+		data, err = api.Pack(method.Name, bridge.ExecutionBatch{Roots: []bridge.RootInput{root}, Ranges: []bridge.MessageRange{part}})
 		if err != nil {
 			t.Fatal(err)
 		}

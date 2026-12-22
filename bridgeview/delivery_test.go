@@ -1,4 +1,4 @@
-package bridgeclient
+package bridgeview
 
 import (
 	"bytes"
@@ -12,8 +12,6 @@ import (
 	"github.com/ethereum/go-ethereum/ethclient"
 	"github.com/ethereum/go-ethereum/rpc"
 
-	"github.com/metisl2/metis/executor/indexer"
-	"github.com/metisl2/metis/executor/scheduler"
 	"github.com/metisl2/metis/internal/jsonfile"
 	"github.com/metisl2/metis/protocol/bridge"
 )
@@ -62,13 +60,13 @@ func TestDeliveryControls(t *testing.T) {
 			Canonical              hexutil.Bytes
 			MappingServiceGasUnits uint64 `json:",string"`
 			MessageID              common.Hash
-		}]("../../spec/testvectors/bridge/" + kind + ".json")
+		}]("../spec/testvectors/bridge/" + kind + ".json")
 		if err != nil || len(vectors) != 2 {
 			t.Fatal(err, len(vectors))
 		}
 		for _, v := range vectors {
 			domain := bridge.SourceDomain{SourceChainId: big.NewInt(1), SourceNetworkInstanceId: common.Hash{31: 2}, TargetChainId: big.NewInt(3), TargetNetworkInstanceId: common.Hash{31: 4}, OutboxInstanceId: common.Hash{31: 5}, BridgeVersion: 1, Direction: v.Descriptor.Direction}
-			msg, _, err := scheduler.DecodeMessage(domain, v.Canonical, v.MappingServiceGasUnits)
+			msg, _, err := bridge.DecodeMessage(domain, v.Canonical, v.MappingServiceGasUnits)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -137,7 +135,7 @@ func TestInspectRefund(t *testing.T) {
 		Descriptor              struct{ Direction uint8 }
 		Canonical               hexutil.Bytes
 		MessageID, SourceDomain common.Hash
-	}]("../../spec/testvectors/bridge/asset.json")
+	}]("../spec/testvectors/bridge/asset.json")
 	if err != nil || len(vectors) != 2 {
 		t.Fatal(err, len(vectors))
 	}
@@ -159,7 +157,7 @@ func TestInspectRefund(t *testing.T) {
 			defer client.Close()
 			source := DispatcherView{Client: client, Dispatcher: api.dispatcher, Block: common.Hash{1}}
 			target := DispatcherView{Client: client, Dispatcher: api.dispatcher, Block: api.block}
-			c := indexer.RefundCandidate{MessageID: v.MessageID, Dispatcher: api.dispatcher, Envelope: v.Canonical, EventData: data}
+			c := bridge.RefundCandidate{MessageID: v.MessageID, Dispatcher: api.dispatcher, Envelope: v.Canonical, EventData: data}
 			dir := v.Descriptor.Direction
 			for _, paid := range []byte{0, 1} {
 				source.Block[3] = paid

@@ -381,9 +381,9 @@ func (w *worker) cancelOperation(ctx context.Context, out io.Writer, op txmanage
 	return json.NewEncoder(out).Encode(map[string]common.Hash{"hash": hash})
 }
 
-func (w *worker) decodeIndexedCall(tx *types.Transaction, expected []common.Hash) ([]batchMember, []scheduler.Message, error) {
+func (w *worker) decodeIndexedCall(tx *types.Transaction, expected []common.Hash) ([]batchMember, []bridge.Message, error) {
 	var members []batchMember
-	var messages []scheduler.Message
+	var messages []bridge.Message
 	segments, e := w.executionSegments(tx)
 	if e != nil {
 		return nil, nil, e
@@ -402,7 +402,7 @@ func (w *worker) decodeIndexedCall(tx *types.Transaction, expected []common.Hash
 				if e != nil {
 					return nil, nil, e
 				}
-				msg, _, e := scheduler.DecodeMessage(src, raw, env.SourceFee.ServiceGasUnits)
+				msg, _, e := bridge.DecodeMessage(src, raw, env.SourceFee.ServiceGasUnits)
 				if e != nil {
 					return nil, nil, e
 				}

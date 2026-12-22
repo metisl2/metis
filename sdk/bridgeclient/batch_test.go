@@ -14,7 +14,6 @@ import (
 	"github.com/ethereum/go-ethereum/common/hexutil"
 
 	"github.com/metisl2/metis/executor/imt"
-	"github.com/metisl2/metis/executor/scheduler"
 	"github.com/metisl2/metis/internal/jsonfile"
 	"github.com/metisl2/metis/protocol/bridge"
 )
@@ -96,7 +95,7 @@ func TestExecuteMessages(t *testing.T) {
 	if err != nil || !bytes.Equal(data, fixture.Batch.First) {
 		t.Fatal("first authentication calldata differs", err)
 	}
-	decoded, err := scheduler.BatchInputs(bridge.ExecuteMessagesMethod(), data)
+	decoded, err := bridge.BatchInputs(bridge.ExecuteMessagesMethod(), data)
 	if err != nil || len(decoded.Roots) != 1 || decoded.Roots[0].Identity != ranges[0].Identity ||
 		len(decoded.Ranges) != 2 || decoded.Ranges[1].StartNonce != 1 {
 		t.Fatal("dispatcher batch lost root identity or source range", err)
@@ -106,7 +105,7 @@ func TestExecuteMessages(t *testing.T) {
 	if err != nil || !bytes.Equal(data, fixture.Batch.Cached) {
 		t.Fatal("cached execution calldata differs", err)
 	}
-	for _, invalid := range [][]Proof{nil, {ranges[0], ranges[0]}, make([]Proof, scheduler.MaxBatchRanges+1), {{Envelopes: make([]hexutil.Bytes, scheduler.MaxBatchMessages+1)}}} {
+	for _, invalid := range [][]Proof{nil, {ranges[0], ranges[0]}, make([]Proof, bridge.MaxBatchRanges+1), {{Envelopes: make([]hexutil.Bytes, bridge.MaxBatchMessages+1)}}} {
 		if _, err = batchCalldata(invalid, open); err == nil {
 			t.Fatal("accepted invalid execution batch")
 		}

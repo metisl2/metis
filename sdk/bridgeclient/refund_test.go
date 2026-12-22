@@ -2,6 +2,7 @@ package bridgeclient
 
 import (
 	"bytes"
+	"github.com/metisl2/metis/bridgeview"
 	"math/big"
 	"os"
 	"path/filepath"
@@ -149,11 +150,11 @@ func TestArchivedEthereumRefund(t *testing.T) {
 		t.Fatal("missing Metis payment", err)
 	}
 	l1Dispatcher, l2Dispatcher := image.RefundDispatchers()
-	ethereum := DispatcherView{Client: el, Dispatcher: l1Dispatcher.Account}
-	metis := DispatcherView{Client: l2, Dispatcher: l2Dispatcher}
+	ethereum := bridgeview.DispatcherView{Client: el, Dispatcher: l1Dispatcher.Account}
+	metis := bridgeview.DispatcherView{Client: l2, Dispatcher: l2Dispatcher}
 	for _, tc := range []struct {
 		direction   uint8
-		src, dst    DispatcherView
+		src, dst    bridgeview.DispatcherView
 		id, payment common.Hash
 		amount      string
 	}{

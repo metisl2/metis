@@ -1,4 +1,4 @@
-package bridgeclient
+package bridgeview
 
 import (
 	"math/big"
@@ -10,7 +10,6 @@ import (
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/ethclient"
 
-	"github.com/metisl2/metis/executor/scheduler"
 	"github.com/metisl2/metis/internal/jsonfile"
 	"github.com/metisl2/metis/protocol/bridge"
 )
@@ -80,7 +79,7 @@ func TestBrowserMessageStatus(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		msg, _, err := scheduler.DecodeMessage(src, m.Envelope, env.SourceFee.ServiceGasUnits)
+		msg, _, err := bridge.DecodeMessage(src, m.Envelope, env.SourceFee.ServiceGasUnits)
 		if err != nil || msg.ID != m.MessageID {
 			t.Fatal("source envelope mismatch", m.MessageID, err)
 		}

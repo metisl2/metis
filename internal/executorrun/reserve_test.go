@@ -83,31 +83,31 @@ func TestBatchReserveIsolation(t *testing.T) {
 	w := reserveWorker(t, backend)
 	first, second, other := releaseMessage(1, common.Hash{1}, 6), releaseMessage(2, common.Hash{2}, 7), releaseMessage(3, mint, 100)
 
-	required, err := w.remainingPrincipal(t.Context(), view, []scheduler.Message{first, second})
+	required, err := w.remainingPrincipal(t.Context(), view, []bridge.Message{first, second})
 	if err != nil || required.Cmp(first.Asset.Amount) != 0 {
 		t.Fatal("disabled principal must remain outstanding after the other release settles", required, err)
 	}
 	w.preview = true
-	if err := w.checkReserves(t.Context(), view, []scheduler.Message{first, second}); !errors.Is(err, errWaiting) {
+	if err := w.checkReserves(t.Context(), view, []bridge.Message{first, second}); !errors.Is(err, errWaiting) {
 		t.Fatal("preview did not report shortfall", err)
 	}
 	w.preview = false
-	if err := w.checkReserves(t.Context(), view, []scheduler.Message{first, first, other}); err != nil {
+	if err := w.checkReserves(t.Context(), view, []bridge.Message{first, first, other}); err != nil {
 		t.Fatal("duplicate or mint charged", err)
 	}
-	if err := w.checkReserves(t.Context(), view, []scheduler.Message{first, other, second}); !errors.Is(err, errWaiting) {
+	if err := w.checkReserves(t.Context(), view, []bridge.Message{first, other, second}); !errors.Is(err, errWaiting) {
 		t.Fatal("combined release must wait", err)
 	}
-	if err := w.checkReserves(t.Context(), view, []scheduler.Message{other}); err != nil {
+	if err := w.checkReserves(t.Context(), view, []bridge.Message{other}); err != nil {
 		t.Fatal("unaffected mint blocked", err)
 	}
-	for _, msg := range []scheduler.Message{first, second} {
-		if err := w.checkReserves(t.Context(), view, []scheduler.Message{msg}); !errors.Is(err, errWaiting) {
+	for _, msg := range []bridge.Message{first, second} {
+		if err := w.checkReserves(t.Context(), view, []bridge.Message{msg}); !errors.Is(err, errWaiting) {
 			t.Fatal("single release bypassed quarantine", err)
 		}
 	}
 	w.preview = true
-	if err := w.checkReserves(t.Context(), view, []scheduler.Message{first}); !errors.Is(err, errWaiting) {
+	if err := w.checkReserves(t.Context(), view, []bridge.Message{first}); !errors.Is(err, errWaiting) {
 		t.Fatal("preview ignored existing quarantine", err)
 	}
 }
@@ -123,10 +123,10 @@ func reserveWorker(t *testing.T, backend *reserveRPC) *worker {
 	return &worker{client: client, cfg: scheduler.Configuration{ReserveDirectory: t.TempDir(), Dispatcher: common.Address{5}}}
 }
 
-func releaseMessage(id byte, asset common.Hash, amount int64) scheduler.Message {
+func releaseMessage(id byte, asset common.Hash, amount int64) bridge.Message {
 	payload := make([]byte, 6*common.HashLength)
 	copy(payload, asset[:])
-	return scheduler.Message{
+	return bridge.Message{
 		MessageType: bridge.AssetTransferKind,
 		Payload:     payload,
 		ID:          common.Hash{id},
@@ -158,7 +158,7 @@ func TestDisabledPrincipalBeforeBroadcast(t *testing.T) {
 	check(txmanager.Initialize(ctx, root, domain, chain, view))
 	local, err := signing.NewLocalKey(key)
 	check(err)
-	messages := []scheduler.Message{releaseMessage(1, common.Hash{1}, 6), releaseMessage(2, common.Hash{2}, 7)}
+	messages := []bridge.Message{releaseMessage(1, common.Hash{1}, 6), releaseMessage(2, common.Hash{2}, 7)}
 	backend := &reserveRPC{head: head.Hash(), balance: 13, statuses: make(map[common.Hash]bridge.MessageStatus)}
 	w := reserveWorker(t, backend)
 	authorize := func(ctx context.Context, v txmanager.View, _ txmanager.Intent, tx *types.Transaction) (*txmanager.SpendingApproval, error) {

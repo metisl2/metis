@@ -355,11 +355,11 @@ func TestSignedBridgeArchive(t *testing.T) {
 		t.Fatal(err)
 	}
 	var raws [][]byte
-	var batch scheduler.ExecutionBatch
-	mixed := step == "asset-deliver-l2" && method.Sig == scheduler.ExecuteMessagesSignature
+	var batch bridge.ExecutionBatch
+	mixed := step == "asset-deliver-l2" && method.Sig == bridge.ExecuteMessagesSignature
 	switch method.Sig {
-	case scheduler.ExecuteMessagesSignature:
-		batch, err = scheduler.BatchInputs(*method, archived.Data())
+	case bridge.ExecuteMessagesSignature:
+		batch, err = bridge.BatchInputs(*method, archived.Data())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -494,7 +494,7 @@ func TestSignedBridgeArchive(t *testing.T) {
 		if err = executionLoop(ctx, io.Discard, io.Discard, faultFile, permitFile, time.Second, time.Minute, true); err != nil {
 			t.Fatal(err)
 		}
-		msg, _, err := scheduler.DecodeMessage(cfg.Source, raw, envelope.SourceFee.ServiceGasUnits)
+		msg, _, err := bridge.DecodeMessage(cfg.Source, raw, envelope.SourceFee.ServiceGasUnits)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -536,7 +536,7 @@ func TestSignedBridgeArchive(t *testing.T) {
 	if err = executionLoop(ctx, io.Discard, io.Discard, cfgFileForPolicy, write("gas.json", scarceGas), time.Second, time.Minute, true); err != nil {
 		t.Fatal(err)
 	}
-	if method.Sig == scheduler.ExecuteMessagesSignature {
+	if method.Sig == bridge.ExecuteMessagesSignature {
 		proofType := receiver.Methods[purpose].Inputs[1:2]
 		values, err := proofType.Unpack(batch.Roots[0].AuthenticationEvidence)
 		if err != nil {
@@ -773,8 +773,8 @@ func TestSignedBridgeArchive(t *testing.T) {
 						t.Fatal(err)
 					}
 				}
-				var root scheduler.RootInput
-				var part scheduler.MessageRange
+				var root bridge.RootInput
+				var part bridge.MessageRange
 				var proof originProof
 				if len(batch.Ranges) == 2 {
 					root, part = batch.Roots[1], batch.Ranges[1]
@@ -793,7 +793,7 @@ func TestSignedBridgeArchive(t *testing.T) {
 						root.AuthenticationEvidence, err = w.method.Inputs[1:2].Pack(proof)
 						check(err)
 					}
-					part = scheduler.MessageRange{StartNonce: envelope.SourceNonce, Envelopes: raws, AuxiliaryHashes: args[3].([][32]byte)}
+					part = bridge.MessageRange{StartNonce: envelope.SourceNonce, Envelopes: raws, AuxiliaryHashes: args[3].([][32]byte)}
 				}
 				method := receiver.Methods[selector]
 				var data []byte
@@ -801,7 +801,7 @@ func TestSignedBridgeArchive(t *testing.T) {
 				if selector == "executeRange" {
 					data, err = method.Inputs.Pack(root.Identity, proof, part.Envelopes, part.AuxiliaryHashes)
 				} else {
-					data, err = method.Inputs.Pack(scheduler.ExecutionBatch{Roots: []scheduler.RootInput{root}, Ranges: []scheduler.MessageRange{part}})
+					data, err = method.Inputs.Pack(bridge.ExecutionBatch{Roots: []bridge.RootInput{root}, Ranges: []bridge.MessageRange{part}})
 				}
 				check(err)
 				task := preparedPermit
@@ -1517,7 +1517,7 @@ func TestSignedBridgeArchive(t *testing.T) {
 			}
 			messages, err := w.decodeCall(w.cfg.Source, scheduler.Prepared{To: cfg.Dispatcher, Data: ready[0].Data()}, envelope.SourceFee.ServiceGasUnits)
 			want := 1
-			if method.Sig == scheduler.ExecuteMessagesSignature {
+			if method.Sig == bridge.ExecuteMessagesSignature {
 				want = 2
 			}
 			if err != nil || len(messages) != want {
@@ -2255,12 +2255,12 @@ func TestSignedBridgeArchive(t *testing.T) {
 				record, e := m.Record(archived.Nonce())
 				check(e)
 				frozen := record.Intent.Messages[:2]
-				request := scheduler.ExecutionBatch{Roots: batch.Roots[:1], Ranges: batch.Ranges[:1]}
+				request := bridge.ExecutionBatch{Roots: batch.Roots[:1], Ranges: batch.Ranges[:1]}
 				if single {
 					frozen = record.Intent.Messages[2:]
 					part := batch.Ranges[1]
 					part.RootIndex = 0
-					request = scheduler.ExecutionBatch{Roots: batch.Roots[1:], Ranges: []scheduler.MessageRange{part}}
+					request = bridge.ExecutionBatch{Roots: batch.Roots[1:], Ranges: []bridge.MessageRange{part}}
 				}
 				data, e := method.Inputs.Pack(request)
 				check(e)

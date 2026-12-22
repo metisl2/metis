@@ -7,6 +7,7 @@ import (
 
 	"github.com/ethereum/go-ethereum/accounts/abi"
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/crypto"
 )
 
@@ -80,4 +81,24 @@ func (r RefundEntitlement) EthereumCalldata(envelope []byte, height uint64, acce
 		return nil, err
 	}
 	return append(refundMethod.ID, body...), nil
+}
+
+// RefundCandidate is a receipt hint. Recheck the entitlement at an approved block.
+type RefundCandidate struct {
+	MessageID        common.Hash    `json:"messageID"`
+	Dispatcher       common.Address `json:"dispatcher"`
+	TargetNumber     uint64         `json:"targetNumber"`
+	TargetBlockHash  common.Hash    `json:"targetBlockHash"`
+	TransactionHash  common.Hash    `json:"transactionHash"`
+	TransactionIndex uint64         `json:"transactionIndex"`
+	LogIndex         uint64         `json:"logIndex"`
+	EventData        hexutil.Bytes  `json:"eventData"`
+	Envelope         hexutil.Bytes  `json:"envelope,omitempty"`
+}
+
+func (candidate RefundCandidate) Decode(dispatcher common.Address, direction uint8, id common.Hash) (RefundEntitlement, error) {
+	if candidate.Dispatcher != dispatcher || candidate.MessageID != id {
+		return RefundEntitlement{}, errors.New("refund candidate differs from requested message or dispatcher")
+	}
+	return DecodeRefund(direction, id, candidate.Envelope, candidate.EventData)
 }

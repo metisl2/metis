@@ -21,6 +21,7 @@ import (
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/ethclient"
 
+	"github.com/metisl2/metis/bridgeview"
 	"github.com/metisl2/metis/execution"
 	"github.com/metisl2/metis/executor/scheduler"
 	"github.com/metisl2/metis/internal/abimethod"
@@ -30,7 +31,6 @@ import (
 	"github.com/metisl2/metis/protocol"
 	"github.com/metisl2/metis/protocol/bridge"
 	metisrpc "github.com/metisl2/metis/rpc"
-	"github.com/metisl2/metis/sdk/bridgeclient"
 	"github.com/metisl2/metis/txmanager"
 )
 
@@ -60,7 +60,7 @@ type worker struct {
 	method, rangeMethod, batchMethod abi.Method
 	permit                           string
 	out, diagnostics                 io.Writer
-	indexedMessages                  []scheduler.Message
+	indexedMessages                  []bridge.Message
 	indexedData                      []byte
 }
 
@@ -176,8 +176,8 @@ func (w *worker) spendingQuote(ctx context.Context, view txmanager.View, intent 
 
 // A new transaction must exclude disabled members. An original signed
 // request may keep them only if at least one other member can execute.
-func (w *worker) checkPendingReserves(ctx context.Context, view txmanager.View, tx *types.Transaction, messages []scheduler.Message) error {
-	var pending []scheduler.Message
+func (w *worker) checkPendingReserves(ctx context.Context, view txmanager.View, tx *types.Transaction, messages []bridge.Message) error {
+	var pending []bridge.Message
 	disabled := 0
 	for _, msg := range messages {
 		err := w.messageReady(ctx, view, msg)
@@ -219,7 +219,7 @@ func (w *worker) checkPendingReserves(ctx context.Context, view txmanager.View, 
 	return w.checkReserves(ctx, view, pending)
 }
 
-func (w *worker) permittedMessages(p scheduler.Permission, intent txmanager.Intent, tx *types.Transaction) ([]scheduler.Message, error) {
+func (w *worker) permittedMessages(p scheduler.Permission, intent txmanager.Intent, tx *types.Transaction) ([]bridge.Message, error) {
 	if p.Indexed && len(w.indexedMessages) == len(intent.Messages) && bytes.Equal(w.indexedData, tx.Data()) {
 		for i, m := range w.indexedMessages {
 			if m.ID != intent.Messages[i] {
@@ -243,8 +243,8 @@ func (w *worker) permittedMessages(p scheduler.Permission, intent txmanager.Inte
 	return nil, errors.New("message has no current spending permission")
 }
 
-func (w *worker) decodeCall(source bridge.SourceDomain, call scheduler.Prepared, units uint64) ([]scheduler.Message, error) {
-	if w.batchMethod.Sig == scheduler.ExecuteMessagesSignature && bytes.HasPrefix(call.Data, w.batchMethod.ID) {
+func (w *worker) decodeCall(source bridge.SourceDomain, call scheduler.Prepared, units uint64) ([]bridge.Message, error) {
+	if w.batchMethod.Sig == bridge.ExecuteMessagesSignature && bytes.HasPrefix(call.Data, w.batchMethod.ID) {
 		return scheduler.DecodeBatch(w.batchMethod, w.sources(), w.cfg.Dispatcher, call)
 	}
 	if w.rangeMethod.Sig != "" && bytes.HasPrefix(call.Data, w.rangeMethod.ID) {
@@ -254,7 +254,7 @@ func (w *worker) decodeCall(source bridge.SourceDomain, call scheduler.Prepared,
 	if err != nil {
 		return nil, err
 	}
-	return []scheduler.Message{msg}, nil
+	return []bridge.Message{msg}, nil
 }
 
 func (w *worker) sources() []bridge.SourceDomain {
@@ -265,7 +265,7 @@ func (w *worker) sources() []bridge.SourceDomain {
 	return sources
 }
 
-func messageIDs(msgs []scheduler.Message) []common.Hash {
+func messageIDs(msgs []bridge.Message) []common.Hash {
 	ids := make([]common.Hash, len(msgs))
 	for i, m := range msgs {
 		ids[i] = m.ID
@@ -284,11 +284,11 @@ func (w *worker) deployment(ctx context.Context, block common.Hash) error {
 	return nil
 }
 
-func (w *worker) dispatcherAt(block common.Hash) bridgeclient.DispatcherView {
-	return bridgeclient.DispatcherView{Client: w.client, Dispatcher: w.cfg.Dispatcher, Block: block}
+func (w *worker) dispatcherAt(block common.Hash) bridgeview.DispatcherView {
+	return bridgeview.DispatcherView{Client: w.client, Dispatcher: w.cfg.Dispatcher, Block: block}
 }
 
-func (w *worker) messageReady(ctx context.Context, view txmanager.View, msg scheduler.Message) error {
+func (w *worker) messageReady(ctx context.Context, view txmanager.View, msg bridge.Message) error {
 	state, err := w.dispatcherAt(view.Block.Hash()).Delivery(ctx, msg)
 	if err != nil {
 		return err
@@ -527,7 +527,7 @@ func (w *worker) keepSigned(view txmanager.View, r txmanager.Record, p scheduler
 // Prepared calls do not pass through indexed batch selection. Check the
 // matching signed task before requesting a replacement quote. Spending
 // preflight still checks every member before submission.
-func (w *worker) checkPreparedReplacement(ctx context.Context, view txmanager.View, r txmanager.Record, p scheduler.Permission, messages []scheduler.Message) error {
+func (w *worker) checkPreparedReplacement(ctx context.Context, view txmanager.View, r txmanager.Record, p scheduler.Permission, messages []bridge.Message) error {
 	if w.recovery != txmanager.Replace {
 		return nil
 	}
@@ -613,7 +613,7 @@ func (w *worker) authorizeExecution(ctx context.Context, view txmanager.View, p 
 
 type preparedJob struct {
 	task     scheduler.Task
-	messages []scheduler.Message
+	messages []bridge.Message
 }
 
 // Validate every authorized call before submitting the first one.
@@ -890,8 +890,8 @@ type executionSegment struct {
 }
 
 func (w *worker) executionSegments(tx *types.Transaction) ([]executionSegment, error) {
-	if w.batchMethod.Sig == scheduler.ExecuteMessagesSignature && bytes.HasPrefix(tx.Data(), w.batchMethod.ID) {
-		batch, err := scheduler.BatchInputs(w.batchMethod, tx.Data())
+	if w.batchMethod.Sig == bridge.ExecuteMessagesSignature && bytes.HasPrefix(tx.Data(), w.batchMethod.ID) {
+		batch, err := bridge.BatchInputs(w.batchMethod, tx.Data())
 		if err != nil {
 			return nil, err
 		}

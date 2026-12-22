@@ -104,16 +104,16 @@ func (round *scanRound) restoreBatch(ctx context.Context) ([]scheduler.Reservati
 	if err != nil {
 		return nil, err
 	}
-	messages := make([]scheduler.Message, len(envelopes))
+	messages := make([]bridge.Message, len(envelopes))
 	for i, env := range envelopes {
-		messages[i] = scheduler.Message{Envelope: env, ID: frozen[i]}
+		messages[i] = bridge.Message{Envelope: env, ID: frozen[i]}
 	}
 	return round.restoreMessages(ctx, messages)
 }
 
 // Both manual and automatic recovery must settle displaced rows, including
 // rows that have not reached their retry deadline or discovery page.
-func (round *scanRound) restoreMessages(ctx context.Context, messages []scheduler.Message) ([]scheduler.Reservation, error) {
+func (round *scanRound) restoreMessages(ctx context.Context, messages []bridge.Message) ([]scheduler.Reservation, error) {
 	rows := make([]scheduler.Reservation, len(messages))
 	for i, msg := range messages {
 		rows[i] = scheduler.Reservation{Domain: msg.SourceDomain, Due: scheduler.Due{Nonce: msg.SourceNonce}}
@@ -138,7 +138,7 @@ func (round *scanRound) restoreMessages(ctx context.Context, messages []schedule
 }
 
 func (round *scanRound) planBatch(ctx context.Context, jobs []candidate) (bool, error) {
-	limit := uint64(scheduler.MaxBatchMessages)
+	limit := uint64(bridge.MaxBatchMessages)
 	if round.permission.MaxMessages != 0 {
 		limit = min(limit, round.permission.MaxMessages)
 	}
@@ -216,7 +216,7 @@ func (round *scanRound) readyBatch(ctx context.Context, jobs []candidate, limit 
 		if env.SourceNonce != job.item.Nonce {
 			return nil, errors.New("indexed batch nonce mismatch")
 		}
-		message, _, err := scheduler.DecodeMessage(job.source, raw, env.SourceFee.ServiceGasUnits)
+		message, _, err := bridge.DecodeMessage(job.source, raw, env.SourceFee.ServiceGasUnits)
 		if err != nil {
 			return nil, err
 		}
@@ -252,8 +252,7 @@ func contiguous(a, b batchMember) bool {
 }
 
 func (round *scanRound) batchData(ctx context.Context, members []batchMember) ([]byte, error) {
-	var batch scheduler.ExecutionBatch
-	positions := make(map[bridge.RootIdentity]uint32)
+	var segments []bridge.Segment
 	for i := 0; i < len(members); {
 		end := i + 1
 		for end < len(members) && contiguous(members[end-1], members[end]) {
@@ -262,31 +261,20 @@ func (round *scanRound) batchData(ctx context.Context, members []batchMember) ([
 		if i == 0 && end == len(members) {
 			return round.segmentCalldata(ctx, members)
 		}
-		if round.batchMethod.Sig != scheduler.ExecuteMessagesSignature {
+		if round.batchMethod.Sig != bridge.ExecuteMessagesSignature {
 			return nil, errWaiting
 		}
-		if len(batch.Ranges) == scheduler.MaxBatchRanges {
+		if len(segments) == bridge.MaxBatchRanges {
 			return nil, errWaiting
 		}
 		root, part, err := round.buildSegment(ctx, members[i:end])
 		if err != nil {
 			return nil, err
 		}
-		index, ok := positions[root.Identity]
-		if !ok {
-			index = uint32(len(batch.Roots)) // #nosec G115 -- bounded by MaxBatchRanges
-			positions[root.Identity] = index
-			batch.Roots = append(batch.Roots, root)
-		}
-		part.RootIndex = index
-		batch.Ranges = append(batch.Ranges, part)
+		segments = append(segments, bridge.Segment{Root: root, Range: part})
 		i = end
 	}
-	args, err := round.batchMethod.Inputs.Pack(batch)
-	if err != nil {
-		return nil, err
-	}
-	return append(round.batchMethod.ID[:4:4], args...), nil
+	return bridge.EncodeBatch(segments)
 }
 
 func (round *scanRound) segmentCalldata(ctx context.Context, members []batchMember) ([]byte, error) {
@@ -298,9 +286,9 @@ func (round *scanRound) segmentCalldata(ctx context.Context, members []batchMemb
 	return round.calldata(ctx, members[0].candidate, raws, leaves)
 }
 
-func (round *scanRound) buildSegment(ctx context.Context, members []batchMember) (scheduler.RootInput, scheduler.MessageRange, error) {
-	var root scheduler.RootInput
-	var part scheduler.MessageRange
+func (round *scanRound) buildSegment(ctx context.Context, members []batchMember) (bridge.RootInput, bridge.MessageRange, error) {
+	var root bridge.RootInput
+	var part bridge.MessageRange
 	part.StartNonce = members[0].item.Nonce
 	leaves := make([]common.Hash, len(members))
 	for i, m := range members {

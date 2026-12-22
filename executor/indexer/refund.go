@@ -6,9 +6,10 @@ import (
 	"encoding/json"
 	"errors"
 
+	"github.com/metisl2/metis/protocol/bridge"
+
 	"github.com/cockroachdb/pebble/v2"
 	"github.com/ethereum/go-ethereum/common"
-	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/trie"
@@ -16,22 +17,10 @@ import (
 
 var entitlementID = crypto.Keccak256Hash([]byte("RefundEntitlementCreated(bytes32,(bytes32,bytes32,bytes32,uint32,uint256,address,bytes32,bytes32))"))
 
-type RefundCandidate struct {
-	MessageID        common.Hash    `json:"messageID"`
-	Dispatcher       common.Address `json:"dispatcher"`
-	TargetNumber     uint64         `json:"targetNumber"`
-	TargetBlockHash  common.Hash    `json:"targetBlockHash"`
-	TransactionHash  common.Hash    `json:"transactionHash"`
-	TransactionIndex uint64         `json:"transactionIndex"`
-	LogIndex         uint64         `json:"logIndex"`
-	EventData        hexutil.Bytes  `json:"eventData"`
-	Envelope         hexutil.Bytes  `json:"envelope,omitempty"`
-}
-
 // RefundCandidate joins the authenticated target receipt to the source envelope
 // in this index. Eligibility and the source paid bit are checked at execution.
-func (x *Index) RefundCandidate(id common.Hash) (RefundCandidate, error) {
-	var result RefundCandidate
+func (x *Index) RefundCandidate(id common.Hash) (bridge.RefundCandidate, error) {
+	var result bridge.RefundCandidate
 	b, err := x.get(append([]byte("bridge/refund/"), id[:]...))
 	if err != nil {
 		return result, err
@@ -70,7 +59,7 @@ func indexRefunds(batch *pebble.Batch, header *types.Header, txs types.Transacti
 				return false, errors.New("invalid refund entitlement event")
 			}
 			id := l.Topics[1]
-			c := RefundCandidate{MessageID: id, Dispatcher: l.Address, TargetNumber: header.Number.Uint64(), TargetBlockHash: header.Hash(), TransactionIndex: uint64(i), TransactionHash: tx.Hash(), LogIndex: at, EventData: l.Data}
+			c := bridge.RefundCandidate{MessageID: id, Dispatcher: l.Address, TargetNumber: header.Number.Uint64(), TargetBlockHash: header.Hash(), TransactionIndex: uint64(i), TransactionHash: tx.Hash(), LogIndex: at, EventData: l.Data}
 			b, err := json.Marshal(c)
 			if err != nil {
 				return false, err

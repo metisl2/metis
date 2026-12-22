@@ -612,7 +612,7 @@ func (round *scanRound) singleTargetReady(ctx context.Context, job *candidate, e
 	if env.MessageType != bridge.GenericCallKind || !round.waitForTarget(item) {
 		return true, nil
 	}
-	msg, _, err := scheduler.DecodeMessage(job.source, raw, env.SourceFee.ServiceGasUnits)
+	msg, _, err := bridge.DecodeMessage(job.source, raw, env.SourceFee.ServiceGasUnits)
 	if err != nil {
 		return false, err
 	}
@@ -631,7 +631,7 @@ func (round *scanRound) waitForTarget(item scheduler.Due) bool {
 }
 
 // indexedMessageReady applies the same pinned readiness and proof checks before either submission path.
-func (round *scanRound) indexedMessageReady(ctx context.Context, job *candidate, msg scheduler.Message, leaf common.Hash) error {
+func (round *scanRound) indexedMessageReady(ctx context.Context, job *candidate, msg bridge.Message, leaf common.Hash) error {
 	readyErr := round.messageReady(ctx, round.view, msg)
 	if !errors.Is(readyErr, errNoExecutableTarget) || !round.waitForTarget(job.item) {
 		return readyErr

@@ -34,10 +34,10 @@ var checkedRouteSelector = abimethod.Selector("checkedRoute((bytes32,uint32,uint
 type reserveIncident struct {
 	Block               common.Hash
 	Required, Available *big.Int
-	Messages            []scheduler.Message
+	Messages            []bridge.Message
 }
 
-func incidentKey(msg scheduler.Message) []byte {
+func incidentKey(msg bridge.Message) []byte {
 	key := append([]byte("incident/"), msg.SourceDomain[:]...)
 	key = append(key, msg.Asset.AssetId[:]...)
 	return binary.BigEndian.AppendUint32(key, msg.Asset.MappingVersion)
@@ -58,7 +58,7 @@ func (w *worker) incidents() (*pebble.DB, error) {
 	return pebble.Open(dir, &pebble.Options{ReadOnly: w.preview})
 }
 
-func (w *worker) nativeRelease(ctx context.Context, view txmanager.View, msg scheduler.Message) (bool, error) {
+func (w *worker) nativeRelease(ctx context.Context, view txmanager.View, msg bridge.Message) (bool, error) {
 	registry, reserve := genesis.AssetReserveAddresses()
 	// DecodeMessage already verified the canonical static AssetTransfer tuple.
 	data := append(checkedRouteSelector[:], msg.Payload...)
@@ -89,7 +89,7 @@ func (w *worker) nativeRelease(ctx context.Context, view txmanager.View, msg sch
 	return !retired, err
 }
 
-func (w *worker) checkReserves(ctx context.Context, view txmanager.View, messages []scheduler.Message) error {
+func (w *worker) checkReserves(ctx context.Context, view txmanager.View, messages []bridge.Message) error {
 	releases, required, err := w.releaseRequirements(ctx, view, messages)
 	if err != nil {
 		return err
@@ -260,7 +260,7 @@ func (w *worker) recoveryHead(ctx context.Context) (txmanager.View, error) {
 	return view, nil
 }
 
-func (w *worker) remainingPrincipal(ctx context.Context, view txmanager.View, messages []scheduler.Message) (*big.Int, error) {
+func (w *worker) remainingPrincipal(ctx context.Context, view txmanager.View, messages []bridge.Message) (*big.Int, error) {
 	required := new(big.Int)
 	for _, msg := range messages {
 		outcome, err := w.dispatcherAt(view.Block.Hash()).MessageStatus(ctx, msg.ID)
@@ -281,8 +281,8 @@ func (w *worker) remainingPrincipal(ctx context.Context, view txmanager.View, me
 	return required, nil
 }
 
-func (w *worker) releaseRequirements(ctx context.Context, view txmanager.View, messages []scheduler.Message) ([]scheduler.Message, *big.Int, error) {
-	var releases []scheduler.Message
+func (w *worker) releaseRequirements(ctx context.Context, view txmanager.View, messages []bridge.Message) ([]bridge.Message, *big.Int, error) {
+	var releases []bridge.Message
 	required := new(big.Int)
 	seen := make(map[common.Hash]bool)
 	for _, msg := range messages {

@@ -8,7 +8,6 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 
-	"github.com/metisl2/metis/executor/scheduler"
 	"github.com/metisl2/metis/protocol/bridge"
 )
 
@@ -26,56 +25,35 @@ func (v *ExecutionView) PrepareBatch(ctx context.Context, client *http.Client, o
 }
 
 func batchCalldata(ranges []Proof, open func(Proof) (bridge.RootProof, error)) ([]byte, error) {
-	if len(ranges) == 0 || len(ranges) > scheduler.MaxBatchRanges {
+	if len(ranges) == 0 || len(ranges) > bridge.MaxBatchRanges {
 		return nil, errors.New("invalid execution batch range count")
 	}
-	var batch scheduler.ExecutionBatch
-	indices := make(map[bridge.RootIdentity]uint32)
-	type position struct {
-		domain common.Hash
-		nonce  uint64
-	}
-	seen := make(map[position]bool)
+	var segments []bridge.Segment
+	opened := make(map[bridge.RootIdentity]bridge.RootInput)
 	for _, p := range ranges {
-		if len(p.Envelopes) == 0 || len(p.Envelopes) > scheduler.MaxBatchMessages-len(seen) {
-			return nil, errors.New("invalid execution batch message count")
-		}
-		part := scheduler.MessageRange{StartNonce: p.StartNonce}
-		for i, raw := range p.Envelopes {
-			key := position{p.Identity.SourceDomain, p.StartNonce + uint64(i)}
-			if seen[key] {
-				return nil, errors.New("overlapping source positions")
-			}
-			seen[key] = true
+		part := bridge.MessageRange{StartNonce: p.StartNonce}
+		for _, raw := range p.Envelopes {
 			part.Envelopes = append(part.Envelopes, raw)
 		}
 		for _, h := range p.Aux {
 			part.AuxiliaryHashes = append(part.AuxiliaryHashes, h)
 		}
-		index, ok := indices[p.Identity]
+		root, ok := opened[p.Identity]
 		if !ok {
 			proof, err := open(p)
 			if err != nil {
 				return nil, err
 			}
-			root := scheduler.RootInput{Identity: p.Identity}
+			root.Identity = p.Identity
 			if proof.AcceptedID != (common.Hash{}) {
 				root.AuthenticationEvidence, err = proof.EncodeABI()
 				if err != nil {
 					return nil, err
 				}
 			}
-			index = uint32(len(batch.Roots)) // #nosec G115 -- bounded by MaxBatchRanges
-			indices[p.Identity] = index
-			batch.Roots = append(batch.Roots, root)
+			opened[p.Identity] = root
 		}
-		part.RootIndex = index
-		batch.Ranges = append(batch.Ranges, part)
+		segments = append(segments, bridge.Segment{Root: root, Range: part})
 	}
-	method := bridge.ExecuteMessagesMethod()
-	args, err := method.Inputs.Pack(batch)
-	if err != nil {
-		return nil, err
-	}
-	return append(method.ID, args...), nil
+	return bridge.EncodeBatch(segments)
 }

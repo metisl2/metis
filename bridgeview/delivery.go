@@ -1,6 +1,7 @@
-package bridgeclient
+package bridgeview
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"math/big"
@@ -10,7 +11,6 @@ import (
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/ethclient"
 
-	"github.com/metisl2/metis/executor/scheduler"
 	"github.com/metisl2/metis/internal/abimethod"
 	"github.com/metisl2/metis/protocol/bridge"
 )
@@ -99,9 +99,9 @@ type DeliveryState struct {
 	Retirement, Paused, MissingCode bool
 }
 
-// Delivery checks an authenticated source message decoded by scheduler.DecodeMessage.
+// Delivery checks an authenticated source message decoded by bridge.DecodeMessage.
 // Failed is final for both kinds. Only an asset may have a refund entitlement.
-func (v DispatcherView) Delivery(ctx context.Context, msg scheduler.Message) (DeliveryState, error) {
+func (v DispatcherView) Delivery(ctx context.Context, msg bridge.Message) (DeliveryState, error) {
 	status, err := v.MessageStatus(ctx, msg.ID)
 	state := DeliveryState{Status: status}
 	if err != nil || status.IsTerminal() {
@@ -133,4 +133,44 @@ func (v DispatcherView) Delivery(ctx context.Context, msg scheduler.Message) (De
 	}
 	state.MissingCode = len(code) == 0
 	return state, nil
+}
+
+// PrincipalRefund is an observed entitlement, not authorization to spend.
+// An unpaid entitlement still needs a usable remote proof on the source chain.
+type PrincipalRefund struct {
+	Terms bridge.RefundEntitlement
+	Paid  bool
+}
+
+// InspectRefund checks a candidate against the destination failure and
+// entitlement at one block and the paid bit at the selected source block.
+// The caller pins the approved Dispatchers for the original direction.
+func (v DispatcherView) InspectRefund(ctx context.Context, source DispatcherView, direction uint8, id common.Hash, candidate bridge.RefundCandidate) (PrincipalRefund, error) {
+	terms, err := candidate.Decode(v.Dispatcher, direction, id)
+	if err != nil {
+		return PrincipalRefund{}, err
+	}
+	status, err := v.MessageStatus(ctx, id)
+	if err != nil {
+		return PrincipalRefund{}, err
+	}
+	if status != bridge.StatusFailed {
+		return PrincipalRefund{}, errors.New("asset has not failed on the destination")
+	}
+	commitment, err := terms.Commitment()
+	if err != nil {
+		return PrincipalRefund{}, err
+	}
+	word, err := v.Client.StorageAtHash(ctx, v.Dispatcher, terms.Slots()[1], v.Block)
+	if err != nil {
+		return PrincipalRefund{}, err
+	}
+	if !bytes.Equal(word, commitment[:]) {
+		return PrincipalRefund{}, errors.New("missing or mismatched refund commitment")
+	}
+	paid, err := source.RefundPaid(ctx, id)
+	if err != nil {
+		return PrincipalRefund{}, err
+	}
+	return PrincipalRefund{Terms: terms, Paid: paid}, nil
 }
