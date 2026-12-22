@@ -182,6 +182,31 @@ func TestPreparedDeliveryRestart(t *testing.T) {
 	if r.Decision.DecisionWindowStart <= r.Selection.RevealDeadline || r.Header.Time != r.Decision.DecisionWindowStart {
 		t.Fatal("did not recover in the authorized window")
 	}
+	// Re-evaluate the selected input on the original parent. A later Notice
+	// supersedes the old deadline for both delivery and absence decisions.
+	start := r.Decision.DecisionWindowStart
+	end := start + r.Open.RevealWindow
+	for _, tc := range []struct {
+		at     uint64
+		absent bool
+		want   string
+	}{
+		{start - 1, false, "result before authorized window"},
+		{r.Selection.RevealDeadline, true, "result before authorized window"},
+		{end - 1, true, "missing timely delivery judgment"},
+		{end, true, ""},
+	} {
+		trial := *r
+		trial.Header.Time = tc.at
+		if tc.absent {
+			trial.Header.Kind = uint8(protocol.NoReveal)
+			trial.OriginalInput = nil
+		}
+		_, _, _, got := n.round().Evaluate(t.Context(), &trial)
+		if (got == nil) != (tc.want == "") || got != nil && got.Error() != tc.want {
+			t.Fatalf("recovered result at %d, absent=%v: got %v, want %q", tc.at, tc.absent, got, tc.want)
+		}
+	}
 	if err = n.Import(t.Context(), data); err != nil {
 		t.Fatal(err)
 	}
