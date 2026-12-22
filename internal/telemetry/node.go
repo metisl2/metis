@@ -274,16 +274,18 @@ func Auction(ctx context.Context, height, attempt uint64) {
 // InstalledProduction runs after joint publication under the node coordinator.
 // Only the successful candidate contributes income, including reverted transactions.
 type Production struct {
-	Height, Time, OpenTime uint64
-	Kind                   uint8
-	Validator              bool
-	BidIndex, BidAmount    uint64
-	Previous, Pending      uint64
-	Priority, Reveal       float64
-	Eligible               int
+	Height, ExecutionHeight, Time, OpenTime uint64
+	Updated                                 bool
+	Kind                                    uint8
+	Validator                               bool
+	BidIndex, BidAmount                     uint64
+	Previous, Pending                       uint64
+	Priority, Reveal                        float64
+	Eligible                                int
 }
 
-func (n *Node) InstalledProduction(r Production) {
+func (n *Node) InstalledProduction(ctx context.Context, r Production) {
+	n.installedHead(ctx, r)
 	previous, pending := r.Previous, r.Pending
 	n.LastEligible.WithLabelValues().Set(float64(r.Eligible))
 	n.PendingPenalty.WithLabelValues().Set(float64(pending))
@@ -316,20 +318,17 @@ func (n *Node) InstalledProduction(r Production) {
 	n.ValidatorTips.WithLabelValues("key_reveal").Add(r.Reveal)
 }
 
-func (n *Node) InstalledHead(ctx context.Context, h *protocol.ResultHeader, e uint64, updated bool) {
-	if n == nil {
-		return
-	}
-	kind := Kind(h.Kind)
+func (n *Node) installedHead(ctx context.Context, r Production) {
+	kind := Kind(r.Kind)
 	n.Installed.WithLabelValues(kind).Inc()
 	n.LastAdvance.WithLabelValues().SetToCurrentTime()
-	if protocol.CommitResult(h.Kind) == protocol.Normal {
+	if protocol.CommitResult(r.Kind) == protocol.Normal {
 		mode := "inherit"
-		if updated {
+		if r.Updated {
 			mode = "update"
 		}
 		n.Publications.WithLabelValues(mode).Inc()
 	}
 	n.RecoveryRound.DeleteLabelValues()
-	Log(ctx, slog.LevelInfo, "head installed", "height", h.Height, "slot", h.Height, "execution_height", e, "kind", kind)
+	Log(ctx, slog.LevelInfo, "head installed", "height", r.Height, "slot", r.Height, "execution_height", r.ExecutionHeight, "kind", kind)
 }

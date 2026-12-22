@@ -331,7 +331,24 @@ func (n *Node) restore(ctx context.Context) error {
 	if header == nil {
 		return storage.ErrHeaderUnavailable
 	}
-	return execution.AuditHub(db, n.frozenExecution(), n.native, n.head.H, header.Time)
+	if err := execution.AuditHub(db, n.frozenExecution(), n.native, n.head.H, header.Time); err != nil {
+		return err
+	}
+	// Restore state at the verified tip without recounting old installations.
+	// CL-only heights carry forward the most recent execution queue.
+	if m := n.runtime.metrics; m != nil {
+		m.PendingPenalty.WithLabelValues().Set(float64(n.native.Custody.PendingPenaltyGwei))
+		exported, allocated, err := execution.ReadHubCursors(db, n.frozen.Hub)
+		if err != nil {
+			m.Logger.Warn("Hub metrics unavailable", "height", n.head.H, "error", err)
+		} else {
+			m.HubQueued.WithLabelValues().Set(float64(allocated - exported))
+			m.HubExported.WithLabelValues().Set(float64(exported))
+		}
+		count, expiry, err := n.native.PendingKeyWindow()
+		observePendingKeys(m, n.head.H, count, expiry, err)
+	}
+	return nil
 }
 
 func (n *Node) restorePending(ctx context.Context) error {
@@ -468,9 +485,8 @@ func (n *Node) importRecord(ctx context.Context, data []byte, r *protocol.Record
 		return err
 	}
 	if metrics := telemetry.From(ctx); metrics != nil {
-		sampleProduction(&replay, parentRoles, next, n.frozen.Escrow).publish(metrics)
+		sampleProduction(&replay, parentRoles, next, n.frozen.Escrow, previousPublication).publish(ctx, metrics)
 	}
-	telemetry.From(ctx).InstalledHead(ctx, &r.Header, next.head.E, n.source.parentRoot != previousPublication)
 	return nil
 }
 
@@ -785,7 +801,14 @@ func (n *Node) restoreHead() error {
 	if err = protocol.UnmarshalSSZ(&published, data); err != nil {
 		return err
 	}
-	if err = n.replayTo(context.Background(), published.H); err != nil {
+	// Eligibility belongs to the parent at OpenTime. The installed state
+	// may already have changed the roster or jailed the last member.
+	eligible := -1
+	if err = n.replayTo(context.Background(), published.H, func(r *protocol.ReplayRecord, next transition) {
+		if n.runtime.metrics != nil && next.head.H == published.H {
+			eligible = len(n.native.ActiveSequencerIndices(r.BuildContext().OpenTime))
+		}
+	}); err != nil {
 		return err
 	}
 	if err = n.checkInstalled(n.head); err != nil {
@@ -793,6 +816,9 @@ func (n *Node) restoreHead() error {
 	}
 	if n.head != published {
 		return errors.New("stored head differs from replay")
+	}
+	if eligible >= 0 {
+		n.runtime.metrics.LastEligible.WithLabelValues().Set(float64(eligible))
 	}
 	return nil
 }
@@ -805,16 +831,19 @@ func (n *Node) frozenExecution() execution.NormalContext {
 	return n.round().FrozenExecution()
 }
 
-func (n *Node) replayTo(ctx context.Context, height uint64) error {
+func (n *Node) replayTo(ctx context.Context, height uint64, observe func(*protocol.ReplayRecord, transition)) error {
 	for n.head.H < height {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		next, err := n.verifyStoredTransition(ctx, n.head.H+1)
+		next, r, err := n.verifyStoredTransition(ctx, n.head.H+1)
 		if err != nil {
 			return fmt.Errorf("restore height %d: %w", n.head.H+1, err)
 		}
 		next.native.Tree.EndTrace()
+		if observe != nil {
+			observe(r, next)
+		}
 		n.advance(next)
 	}
 	return nil
@@ -857,7 +886,7 @@ func (n *History) replayedNode(ctx context.Context, height uint64) (*Node, error
 		}
 		replay.useBase(n.base)
 	}
-	if err = replay.replayTo(ctx, height); err != nil {
+	if err = replay.replayTo(ctx, height, nil); err != nil {
 		return nil, err
 	}
 	return replay, nil
@@ -904,7 +933,7 @@ type productionSample struct {
 
 var keyRefundClaimed = crypto.Keccak256Hash([]byte("KeyRevealFeeRefundClaimed(uint64,address,uint256)"))
 
-func sampleProduction(r *protocol.ReplayRecord, parentRoles *state.BidState, next transition, escrow common.Address) productionSample {
+func sampleProduction(r *protocol.ReplayRecord, parentRoles *state.BidState, next transition, escrow common.Address, previousPublication common.Hash) productionSample {
 	var priority, reveal float64
 	if r.Validator != nil {
 		c := next.candidate
@@ -920,6 +949,7 @@ func sampleProduction(r *protocol.ReplayRecord, parentRoles *state.BidState, nex
 	openTime := r.BuildContext().OpenTime
 	p := productionSample{
 		Height: r.Header.Height, Time: r.Header.Time, OpenTime: openTime, Kind: r.Header.Kind,
+		ExecutionHeight: next.head.E, Updated: next.root != previousPublication,
 		Validator: r.Validator != nil, BidIndex: r.Winner.Bid.SequencerIndex, BidAmount: r.Winner.Bid.Amount,
 		Previous: parentRoles.Custody.PendingPenaltyGwei, Pending: next.native.Custody.PendingPenaltyGwei,
 		Priority: priority, Reveal: reveal, Eligible: len(parentRoles.ActiveSequencerIndices(openTime)),
@@ -949,8 +979,8 @@ func sampleProduction(r *protocol.ReplayRecord, parentRoles *state.BidState, nex
 	return p
 }
 
-func (p productionSample) publish(m *telemetry.Node) {
-	m.InstalledProduction(p.Production)
+func (p productionSample) publish(ctx context.Context, m *telemetry.Node) {
+	m.InstalledProduction(ctx, p.Production)
 	if protocol.CommitResult(p.Kind) != protocol.Normal {
 		return
 	}
@@ -961,16 +991,20 @@ func (p productionSample) publish(m *telemetry.Node) {
 	}
 	m.KeyRefunds.WithLabelValues("refundable").Add(float64(p.refundable))
 	m.KeyRefunds.WithLabelValues("claimed").Add(float64(p.claimed))
-	if p.queueErr != nil {
-		m.Logger.Warn("pending key metrics unavailable", "height", p.Height, "error", p.queueErr)
+	observePendingKeys(m, p.Height, p.pendingKeys, p.expiry, p.queueErr)
+}
+
+func observePendingKeys(m *telemetry.Node, height, count, expiry uint64, err error) {
+	if err != nil {
+		m.Logger.Warn("pending key metrics unavailable", "height", height, "error", err)
 		m.PendingKeys.DeleteLabelValues()
 		m.EarliestKeyExpiry.DeleteLabelValues()
 		return
 	}
-	m.PendingKeys.WithLabelValues().Set(float64(p.pendingKeys))
-	if p.expiry == 0 {
+	m.PendingKeys.WithLabelValues().Set(float64(count))
+	if expiry == 0 {
 		m.EarliestKeyExpiry.DeleteLabelValues()
 	} else {
-		m.EarliestKeyExpiry.WithLabelValues().Set(float64(p.expiry))
+		m.EarliestKeyExpiry.WithLabelValues().Set(float64(expiry))
 	}
 }

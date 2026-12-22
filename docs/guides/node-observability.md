@@ -55,6 +55,8 @@ Counters accumulate within one process lifetime. Histograms record one completed
 
 ### Production, delivery and recovery
 
+On restart, the node restores pending penalties, Hub cursors and pending key gauges from the verified CL and EL state. A CL-only height inherits the last execution queue. Previously published heights leave process counters and the last advance time untouched. When recovery finishes an interrupted range, publication counts every new height once, including any prefix already on disk.
+
 | Metric | Type | Meaning |
 | --- | --- | --- |
 | `metis_registered_sequencers` | Gauge | Installed registered list length. At 64 no further activation can fit until an exit frees a slot. |
@@ -62,12 +64,12 @@ Counters accumulate within one process lifetime. Histograms record one completed
 | `metis_eligible_sequencers` | Gauge | Eligible count at the latest verified signed Open on this parent. Zero is known without an Open if no member is recoverable. Otherwise absent until an Open is verified. A positive value without a valid bid calls for checking connectivity and pricing before retry. |
 | `metis_earliest_jail_expiry` | Gauge | Unix second of the earliest outstanding Jail among recoverable members at the installed head or latest verified Open. Absent when no such deadline exists. Check for a return to auction at expiry. |
 | `metis_production_blocks_total{source}` | Counter | Installed heights by source, including auction penalties. Signed imports and newly published proof or finalized suffixes count once. Staging and overlapping replays do not count. |
-| `metis_last_build_eligible_sequencers` | Gauge | Eligibility at the last installed context’s OpenTime, including zero on a Validator build. |
+| `metis_last_build_eligible_sequencers` | Gauge | Eligibility from the parent roster at the last installed build’s OpenTime, including zero on a Validator build. Absent at Genesis or when restart has only a snapshot with no replay of the last build. |
 | `metis_validator_production_seconds` | Gauge | Elapsed signed time in the consecutive Validator run observed by this process. Resets on auction. |
 | `metis_validator_tips_wei_total{kind}` | Counter | Validator Priority Fees and settled KeyReveal Tips. |
 | `metis_penalty_charged_gwei_total{kind,balance}` | Counter | Winning price charged on CL-only results and additional INVALID_PAYLOAD Bond slash. |
 | `metis_pending_penalty_gwei`, `metis_treasury_penalty_paid_gwei_total` | Gauge, counter | Pending CL liability and payment at the following NORMAL. |
-| `metis_hub_queued_requests`, `metis_hub_exported_sequence` | Gauges | Queue occupancy and export progress at the last observed NORMAL. Check for ordinary saturation at 120 and governance saturation at 128. |
+| `metis_hub_queued_requests`, `metis_hub_exported_sequence` | Gauges | Queue occupancy and export progress in the installed execution state. Check for ordinary saturation at 120 and governance saturation at 128. |
 | `metis_pending_keys`, `metis_earliest_key_expiry_height` | Gauges | Occupied slots out of 64 and first pending deadline. The deadline is absent for an empty set. |
 | `metis_key_requests_rejected_total{reason}` | Counter | Rejections at admission and activation. Query `metis_getRequest` for individual Bond and Tip refunds. |
 | `metis_key_reveal_refunds_total{stage}` | Counter | Fee resolutions creating claims (`refundable`) and successful Escrow claim events (`claimed`) since process start. Use `metis_getRequest` at the installed head to check outstanding entitlements and separate Bond claims, including those created before a restart. |

@@ -170,7 +170,7 @@ func (r *StateRotation) replay(ctx context.Context, target protocol.Head) error 
 
 func (n *Node) replayStateRotationRecord(ctx context.Context) error {
 	h := n.head.H + 1
-	next, err := n.verifyStoredTransition(ctx, h)
+	next, _, err := n.verifyStoredTransition(ctx, h)
 	if err != nil {
 		return fmt.Errorf("state rotation at %d: %w", h, err)
 	}

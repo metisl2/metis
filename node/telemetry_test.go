@@ -4,14 +4,15 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 
 	"github.com/metisl2/metis/consensus"
-	"github.com/metisl2/metis/da"
 	"github.com/metisl2/metis/internal/signing"
 	"github.com/metisl2/metis/internal/telemetry"
 	"github.com/metisl2/metis/internal/testgenesis"
@@ -132,6 +133,7 @@ func TestSelectionRetryTelemetry(t *testing.T) {
 }
 
 func TestProductionTelemetry(t *testing.T) {
+	t.Parallel()
 	img, _ := auctionGenesis(t, 2)
 	f := newRequestNodes(t, img)
 	f.outcome(protocol.NoReveal, 0, f.seq)
@@ -169,36 +171,133 @@ func TestProductionTelemetry(t *testing.T) {
 	if testutil.ToFloat64(metrics.Production.WithLabelValues("validator")) != 1 || testutil.ToFloat64(metrics.Production.WithLabelValues("auction")) != 2 || testutil.ToFloat64(metrics.LastEligible.WithLabelValues()) != 0 {
 		t.Fatal("incorrect installed sources")
 	}
-	rangeMetrics, err := telemetry.New(t.Context(), telemetry.Config{}, "full", io.Discard)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer rangeMetrics.Close()
-	dst := installed(t, t.TempDir(), img)
-	defer func() { _ = dst.Close() }()
-	j, err := da.InstalledSignatureJournal(t.Context(), 1, 3, 1, img.Schedule, n.Records())
-	if err != nil {
-		t.Fatal(err)
-	}
-	route := common.Hash{1}
-	proof := protocol.ProofArtifact{Kind: protocol.SignatureRangeProof, ProgramID: route, VerifyingKeyID: route, FormatID: route, PublicValues: j.Bytes(), Proof: []byte{1}}
-	load := func(h uint64) (EvidenceHeight, error) {
-		r, err := n.Records().InstalledReplay(h)
-		if err != nil {
-			return EvidenceHeight{}, err
-		}
-		b, err := n.ExportBundle(h)
-		return EvidenceHeight{Record: r, Witness: b.Witness, Source: b.Source}, err
-	}
-	for range 2 {
-		if err = dst.InstallSignatureRange(rangeMetrics.Context(t.Context()), testRangeVerifier{j}, &proof, load); err != nil {
-			t.Fatal(err)
-		}
-		if testutil.ToFloat64(rangeMetrics.Production.WithLabelValues("validator")) != 1 || testutil.ToFloat64(rangeMetrics.Production.WithLabelValues("auction")) != 2 || testutil.ToFloat64(rangeMetrics.TreasuryPaid.WithLabelValues()) != 3 || testutil.ToFloat64(rangeMetrics.ValidatorTips.WithLabelValues("priority")) != float64(credited.Uint64()) {
-			t.Fatal("range import lost or duplicated production accounting")
-		}
+	verifier, proof, load := installedTestRange(t, n, 1, 3)
+	for cut := 0; cut <= len(f.steps); cut++ {
+		t.Run(fmt.Sprintf("interrupt_after_%d", cut), func(t *testing.T) {
+			dir := t.TempDir()
+			dst := installed(t, dir, img)
+			m, err := telemetry.New(t.Context(), telemetry.Config{}, "full", io.Discard)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer m.Close()
+			ctx := m.Context(t.Context())
+			install := func() {
+				t.Helper()
+				if err := dst.InstallSignatureRange(ctx, verifier, &proof, load); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if cut == 0 {
+				install()
+			} else {
+				staged := 0
+				dst.afterSync = func(stage string) {
+					if stage == "signature-height" {
+						staged++
+						if staged == cut {
+							panic(stage)
+						}
+					}
+				}
+				func() {
+					defer func() {
+						if recover() != "signature-height" {
+							t.Fatal("missed interruption")
+						}
+					}()
+					install()
+				}()
+				if dst.Head().H != 0 || testutil.CollectAndCount(m.Installed) != 0 || testutil.CollectAndCount(m.Production) != 0 ||
+					testutil.CollectAndCount(m.PenaltyCharges) != 0 || testutil.CollectAndCount(m.LastAdvance) != 0 {
+					t.Fatal("staging published a height or counters")
+				}
+				if err := dst.Close(); err != nil {
+					t.Fatal(err)
+				}
+				dst, err = OpenNodeContext(ctx, dir, img)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			defer func() { _ = dst.Close() }()
+			for pass := range 2 {
+				if pass == 1 {
+					install()
+				}
+				value := testutil.ToFloat64
+				if dst.Head() != n.Head() || value(m.Production.WithLabelValues("validator")) != 1 ||
+					value(m.Production.WithLabelValues("auction")) != 2 || value(m.TreasuryPaid.WithLabelValues()) != 3 ||
+					value(m.ValidatorTips.WithLabelValues("priority")) != float64(credited.Uint64()) ||
+					value(m.PenaltyCharges.WithLabelValues("no_reveal", "bid")) != 1 ||
+					value(m.PenaltyCharges.WithLabelValues("invalid_payload", "bid")) != 1 ||
+					value(m.PenaltyCharges.WithLabelValues("invalid_payload", "bond")) != 1 {
+					t.Fatal("range lost or duplicated published production accounting")
+				}
+				for _, kind := range []string{"normal", "no_reveal", "invalid_payload"} {
+					if value(m.Installed.WithLabelValues(kind)) != 1 {
+						t.Fatalf("expected one published %s height", kind)
+					}
+				}
+				if value(m.Publications.WithLabelValues("inherit")) != 1 || testutil.CollectAndCount(m.LastAdvance) != 1 {
+					t.Fatal("missing or repeated publication")
+				}
+			}
+		})
 	}
 	if got := testutil.ToFloat64(metrics.ValidatorTips.WithLabelValues("priority")); credited.Sign() <= 0 || got != float64(credited.Uint64()) {
 		t.Fatalf("reported priority fee %v, credited %v, block gas %d", got, credited, n.CurrentHeader().GasUsed)
+	}
+}
+
+func TestInstalledGaugesAfterRestart(t *testing.T) {
+	t.Parallel()
+	img, _ := auctionGenesis(t, 2)
+	f := newRequestNodes(t, img)
+	f.normal(f.creationTransactions(1, 1000)...)
+	f.outcome(protocol.NoReveal, 0, f.seq)
+	dir := t.TempDir()
+	n := installed(t, dir, img)
+	for _, step := range f.steps {
+		if err := n.Import(t.Context(), step.Record); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := n.Close(); err != nil {
+		t.Fatal(err)
+	}
+	m, err := telemetry.New(t.Context(), telemetry.Config{}, "full", io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	n, err = OpenNodeContext(m.Context(t.Context()), dir, img)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = n.Close() }()
+	if n.Head() != f.n.Head() || testutil.CollectAndCount(m.Production) != 0 ||
+		testutil.CollectAndCount(m.Installed) != 0 || testutil.CollectAndCount(m.LastAdvance) != 0 {
+		t.Fatal("reopening an installed head counted a new installation")
+	}
+	// The penalty jailed one member. The last build had two eligible
+	// members and the Hub cursors still belong to the preceding NORMAL.
+	for _, tc := range []struct {
+		name  string
+		gauge *prometheus.GaugeVec
+		want  float64
+	}{
+		{"penalty", m.PendingPenalty, 1},
+		{"eligible", m.LastEligible, 2},
+		{"queued", m.HubQueued, 0},
+		{"exported", m.HubExported, 1},
+		{"pending", m.PendingKeys, 1},
+		{"expiry", m.EarliestKeyExpiry, 257},
+	} {
+		if testutil.CollectAndCount(tc.gauge) != 1 {
+			t.Errorf("missing %s gauge", tc.name)
+		} else if got := testutil.ToFloat64(tc.gauge.WithLabelValues()); got != tc.want {
+			t.Errorf("%s = %g, want %g", tc.name, got, tc.want)
+		}
 	}
 }

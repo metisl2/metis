@@ -55,59 +55,65 @@ func (n *Node) verifyAcceptedReplay(ctx context.Context, r *protocol.ReplayRecor
 
 // verifyStoredTransition opens a jointly committed height from its original
 // signed record or from its accepted replay identity.
-func (n *Node) verifyStoredTransition(ctx context.Context, height uint64) (transition, error) {
+func (n *Node) verifyStoredTransition(ctx context.Context, height uint64) (transition, *protocol.ReplayRecord, error) {
 	for kind, key := range [][]byte{storage.AuthenticatedReplayKey(height), storage.SignatureReplayKey(height), storage.FinalizedReplayKey(height)} {
 		has, err := n.cl.Has(key)
 		if err != nil {
-			return transition{}, err
+			return transition{}, nil, err
 		}
 		if !has {
 			continue
 		}
 		ref, err := n.cl.Get(key)
 		if err != nil {
-			return transition{}, err
+			return transition{}, nil, err
 		}
 		if kind != 0 {
 			if len(ref) != 2*common.HashLength {
-				return transition{}, errors.New("invalid range evidence reference")
+				return transition{}, nil, errors.New("invalid range evidence reference")
 			}
 			if err := n.checkRetainedRange(height, common.Hash(ref[:common.HashLength]), kind == 2); err != nil {
-				return transition{}, err
+				return transition{}, nil, err
 			}
 			ref = ref[common.HashLength:]
 		}
 		data, err := n.cl.Get(storage.ReplayKey(height))
 		if err != nil {
-			return transition{}, err
+			return transition{}, nil, err
 		}
 		hash, err := protocol.ReplayRecordHash(height, data)
 		if err != nil || !bytes.Equal(ref, hash[:]) {
-			return transition{}, errors.New("authenticated replay record differs from installed identity")
+			return transition{}, nil, errors.New("authenticated replay record differs from installed identity")
 		}
 		var input protocol.ReplayRecord
 		if err := protocol.UnmarshalSSZ(&input, data); err != nil {
-			return transition{}, err
+			return transition{}, nil, err
 		}
-		return n.verifyAcceptedReplay(ctx, &input)
+		next, err := n.verifyAcceptedReplay(ctx, &input)
+		return next, &input, err
 	}
 	data, err := storage.ReadSignedRecord(n.cl, height)
 	if err != nil {
-		return transition{}, err
+		return transition{}, nil, err
 	}
 	r, err := protocol.DecodeRecord(data)
 	if err != nil {
-		return transition{}, err
+		return transition{}, nil, err
 	}
 	// Recover the original obligation before selecting the Result signing policy.
 	if err := n.image.Schedule.CheckProduction(r.BuildContext(), r.Open.Attempt); err != nil {
-		return transition{}, err
+		return transition{}, nil, err
 	}
 	result, err := n.verificationRound().Verify(ctx, r)
 	if err != nil {
-		return transition{}, err
+		return transition{}, nil, err
 	}
-	return n.verifiedTransition(r.BuildContext().PublicationPlan, result)
+	next, err := n.verifiedTransition(r.BuildContext().PublicationPlan, result)
+	if err != nil {
+		return transition{}, nil, err
+	}
+	input, err := r.ReplayInputs()
+	return next, &input, err
 }
 
 type retainedRange struct {

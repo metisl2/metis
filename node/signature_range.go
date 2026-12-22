@@ -861,17 +861,25 @@ func (n *Node) finishEvidenceRange(ctx context.Context, intent rangeInstallInten
 	}
 	work := *n
 	work.verified = maps.Clone(n.verified)
-	if err := work.restoreRangeProgress(ctx, j.EndHeight); err != nil {
-		return err
-	}
+	// The recovered prefix and newly committed suffix are published together.
+	// Keep only their accounting values until the final batch succeeds.
 	var samples []productionSample
 	metrics := telemetry.From(ctx)
+	var collect func(*protocol.ReplayRecord, transition)
+	if metrics != nil {
+		collect = func(r *protocol.ReplayRecord, next transition) {
+			samples = append(samples, sampleProduction(r, work.native, next, work.frozen.Escrow, work.source.parentRoot))
+		}
+	}
+	if err := work.restoreRangeProgress(ctx, j.EndHeight, collect); err != nil {
+		return err
+	}
 	for work.head.H < intent.StagedThrough {
 		step, err := work.evidenceStep(work.head.H + 1)
 		if err != nil {
 			return err
 		}
-		if err := work.commitReplayStep(ctx, step, &intent, &samples); err != nil {
+		if err := work.commitReplayStep(ctx, step, &intent, collect); err != nil {
 			return err
 		}
 		if n.afterSync != nil {
@@ -918,12 +926,12 @@ func (n *Node) finishEvidenceRange(ctx context.Context, intent rangeInstallInten
 		return err
 	}
 	for _, sample := range samples {
-		sample.publish(metrics)
+		sample.publish(ctx, metrics)
 	}
 	return nil
 }
 
-func (work *Node) restoreRangeProgress(ctx context.Context, end uint64) error {
+func (work *Node) restoreRangeProgress(ctx context.Context, end uint64, collect func(*protocol.ReplayRecord, transition)) error {
 	has, err := work.cl.Has([]byte(rangeProgressKey))
 	if err != nil {
 		return err
@@ -940,14 +948,14 @@ func (work *Node) restoreRangeProgress(ctx context.Context, end uint64) error {
 		if h <= work.head.H || h > end {
 			return errors.New("invalid signature progress height")
 		}
-		if err := work.replayTo(ctx, h); err != nil {
+		if err := work.replayTo(ctx, h, collect); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (work *Node) commitReplayStep(ctx context.Context, step rangeStep, intent *rangeInstallIntent, samples *[]productionSample) error {
+func (work *Node) commitReplayStep(ctx context.Context, step rangeStep, intent *rangeInstallIntent, collect func(*protocol.ReplayRecord, transition)) error {
 	if root := work.durablePathRoot(); root != work.head.ExecutionRoot {
 		if root != step.Head.ExecutionRoot {
 			return errors.New("unexpected pending signature path root")
@@ -987,8 +995,8 @@ func (work *Node) commitReplayStep(ctx context.Context, step rangeStep, intent *
 		return err
 	}
 	next.native.Tree.EndTrace()
-	if telemetry.From(ctx) != nil {
-		*samples = append(*samples, sampleProduction(&r, work.native, next, work.frozen.Escrow))
+	if collect != nil {
+		collect(&r, next)
 	}
 	work.advance(next)
 	return nil
