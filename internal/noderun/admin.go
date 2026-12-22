@@ -169,17 +169,20 @@ func (s *service) committed(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	head, err := s.node.Records().InstalledHeadAt(height)
+	records := s.node.Records()
+	// The builder checks network identity even when retained history starts at a snapshot.
+	head := records.GenesisHead()
+	if height != 0 {
+		head, err = records.InstalledHeadAt(height)
+	}
 	var el *types.Header
 	var record []byte
 	var resultHeader *protocol.ResultHeader
 	if err == nil && height != 0 {
 		if r.URL.Query().Get("form") == "header" {
-			var replay protocol.ReplayRecord
-			replay, err = s.node.Records().InstalledReplay(height)
-			if err == nil {
-				resultHeader = &replay.Header
-			}
+			var header protocol.ResultHeader
+			header, err = s.node.InstalledResultHeader(height)
+			resultHeader = &header
 		} else {
 			record, err = s.node.Records().InstalledRecord(height)
 		}

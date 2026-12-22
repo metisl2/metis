@@ -646,12 +646,14 @@ func checkHubBacklog(t *testing.T, f *requestHistory) {
 			t.Fatal(err)
 		}
 		base := chainsnapshot.Base{Header: signed.Header}
-		if err := base.VerifyHeader(f.replica.image, head); err != nil {
-			t.Fatal(err)
+		anchor := head
+		anchor.Time = 0
+		if opened, err := base.OpenHead(f.replica.image, anchor); err != nil || opened != head {
+			t.Fatalf("snapshot head %+v, want %+v: %v", opened, head, err)
 		}
 		wrongHead := head
 		wrongHead.BlockID[0] ^= 1
-		if err := base.VerifyHeader(img, wrongHead); err == nil {
+		if _, err := base.OpenHead(img, wrongHead); err == nil {
 			t.Fatal("snapshot accepted wrong BlockID")
 		}
 		foreign := base
@@ -661,7 +663,7 @@ func checkHubBacklog(t *testing.T, f *requestHistory) {
 			t.Fatal(err)
 		}
 		wrongHead.BlockID = common.Hash(protocol.DeriveBlockID(protocol.HeaderRoot(root)))
-		if err := foreign.VerifyHeader(img, wrongHead); err == nil {
+		if _, err := foreign.OpenHead(img, wrongHead); err == nil {
 			t.Fatal("snapshot accepted foreign network")
 		}
 		if err := base.CaptureNative(*f.replica.native); err != nil {

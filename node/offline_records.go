@@ -53,11 +53,11 @@ func WithOfflineRecords(dir string, image *genesis.Image, read func(chainview.Re
 		if err := json.Unmarshal(data, &saved); err != nil {
 			return err
 		}
-		accepted, err := saved.Base.Accepted(image, saved.Trust)
+		boundary, err := saved.head(image)
 		if err != nil {
 			return err
 		}
-		base = &accepted.Head
+		base = &boundary
 	}
 	el, err := pebble.New(filepath.Join(dir, "genesis", "el"), 16, 16, "", true)
 	if err != nil {

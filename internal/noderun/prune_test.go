@@ -3,6 +3,7 @@ package noderun
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -29,6 +30,7 @@ import (
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/libp2p/go-libp2p/core/peer"
 
+	"github.com/metisl2/metis/chainview"
 	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/internal/jsonfile"
 	"github.com/metisl2/metis/internal/telemetry"
@@ -704,7 +706,29 @@ func TestFinalizedAutomaticStateRotation(t *testing.T) {
 		if err := node.InstallSnapshot(dir, archive.image, &snap, trust); err != nil {
 			t.Fatal(err)
 		}
+		if err := node.WithOfflineRecords(dir, archive.image, func(r chainview.Records) error {
+			got, err := r.InstalledHeadAt(selected.H)
+			if err != nil || got != selected {
+				t.Fatalf("offline snapshot parent %+v, want %+v: %v", got, selected, err)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
 		recovery := serviceAtDataDir(t, dir, source, HistoryFull)
+		for _, want := range []protocol.Head{recovery.node.Records().GenesisHead(), selected} {
+			req := httptest.NewRequest("GET", "/committed/"+fmt.Sprint(want.H)+"?form=header", nil)
+			req.SetPathValue("height", fmt.Sprint(want.H))
+			resp := httptest.NewRecorder()
+			recovery.committed(resp, req)
+			var row struct {
+				Head         protocol.Head
+				ResultHeader *protocol.ResultHeader
+			}
+			if err := json.Unmarshal(resp.Body.Bytes(), &row); err != nil || row.Head != want || want.H != 0 && (row.ResultHeader == nil || *row.ResultHeader != snap.Header) {
+				t.Fatalf("committed H%d: %s", want.H, resp.Body)
+			}
+		}
 		if err := recovery.bootstrap(t.Context(), filepath.Join(work, "history"), 3); err != nil {
 			t.Fatal(err)
 		}

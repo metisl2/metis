@@ -11,6 +11,7 @@ import (
 	"github.com/ethereum/go-ethereum/core/types"
 
 	"github.com/metisl2/metis/execution"
+	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/l1source"
 	"github.com/metisl2/metis/l1source/checkpoint"
 	"github.com/metisl2/metis/protocol"
@@ -22,6 +23,7 @@ import (
 const snapshotBaseKey = "metis/finalized-snapshot"
 
 type installedBase struct {
+	Header            protocol.ResultHeader
 	Head              protocol.Head
 	Native            state.BidState
 	Source            sourceState
@@ -75,7 +77,7 @@ func (n *Node) authenticateSnapshot(s *chainsnapshot.Base, trust chainsnapshot.T
 			parent = source.Root
 		}
 	}
-	return &installedBase{verified.Head, verified.Native, sourceState{verified.Anchor, verified.Published, verified.Applied}, verified.OriginStorageRoot, trust, s.Sources}, nil
+	return &installedBase{s.Header, verified.Head, verified.Native, sourceState{verified.Anchor, verified.Published, verified.Applied}, verified.OriginStorageRoot, trust, s.Sources}, nil
 }
 
 func (n *Node) indexSnapshotSource(parent, childRoot common.Hash, child l1source.Anchor, history *l1source.History) error {
@@ -145,16 +147,29 @@ func (n *Node) restoreSnapshotBase() error {
 		n.historyBase = base
 		return nil
 	}
-	h, err = earlier.Base.Accepted(n.image, earlier.Trust)
+	head, err := earlier.head(n.image)
 	if err != nil {
 		return err
 	}
-	if err := earlier.Base.VerifyHeader(n.image, h.Head); err != nil {
-		return err
-	}
-	h.Time = earlier.Base.Header.Time
-	n.historyBase = &installedBase{Head: h.Head, Trust: earlier.Trust}
+	n.historyBase = &installedBase{Header: earlier.Base.Header, Head: head, Trust: earlier.Trust}
 	return nil
+}
+
+func (s *durableSnapshot) head(image *genesis.Image) (protocol.Head, error) {
+	accepted, err := s.Base.Accepted(image, s.Trust)
+	if err != nil {
+		return protocol.Head{}, err
+	}
+	return s.Base.OpenHead(image, accepted.Head)
+}
+
+// InstalledResultHeader also opens the snapshot boundary, which has no replay record.
+func (n *History) InstalledResultHeader(height uint64) (protocol.ResultHeader, error) {
+	if n.historyBase != nil && n.historyBase.Head.H == height {
+		return n.historyBase.Header, nil
+	}
+	replay, err := n.Records().InstalledReplay(height)
+	return replay.Header, err
 }
 
 // SnapshotHead is the originally imported anchor, which bounds raw history.

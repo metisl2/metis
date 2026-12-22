@@ -207,11 +207,10 @@ func (job *snapshotJob) checkPublished(final string, image *genesis.Image) error
 	if saved.Trust != job.Trust {
 		return errors.New("installed snapshot belongs to a different job")
 	}
-	h, err := saved.Base.Accepted(image, saved.Trust)
+	h, err := saved.head(image)
 	if err != nil {
 		return err
 	}
-	h.Time = saved.Base.Header.Time
 	raw, err = cl.Get([]byte(storage.CommonHeadKey))
 	if err != nil {
 		return err
@@ -224,7 +223,7 @@ func (job *snapshotJob) checkPublished(final string, image *genesis.Image) error
 	if err != nil {
 		return err
 	}
-	if pending || installed != h.Head {
+	if pending || installed != h {
 		return errors.New("existing chain conflicts with pending snapshot")
 	}
 	return nil

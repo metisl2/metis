@@ -22,11 +22,10 @@ import (
 var latestOriginSelector = abimethod.Selector("latest()")
 
 func (s *Base) Authenticate(image *genesis.Image, accepted checkpoint.VerifiedAccepted, chain execution.Chain, header func(common.Hash, uint64) *types.Header) (*VerifiedState, error) {
-	h := accepted.Head
-	if err := s.VerifyHeader(image, h); err != nil {
+	h, err := s.OpenHead(image, accepted.Head)
+	if err != nil {
 		return nil, err
 	}
-	h.Time = s.Header.Time
 	source := sourceCursor{image.Anchor(), image.GenesisAnchorRoot(), image.GenesisAnchorRoot()}
 	var sources []VerifiedSource
 	prev := source.parent

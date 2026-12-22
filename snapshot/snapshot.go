@@ -130,23 +130,25 @@ func (s *Base) NativeState(image *genesis.Image, source, root common.Hash, outbo
 	return native.WitnessParent(nil)
 }
 
-func (s *Base) VerifyHeader(image *genesis.Image, h protocol.Head) error {
+// OpenHead binds the consensus time to the BlockID authenticated by settlement.
+func (s *Base) OpenHead(image *genesis.Image, h protocol.Head) (protocol.Head, error) {
 	hdr := s.Header
 	if hdr.Time < hdr.ExecutionTime {
-		return errors.New("snapshot result predates execution time")
+		return protocol.Head{}, errors.New("snapshot result predates execution time")
 	}
 	if _, err := image.Schedule.RequireVersion(hdr.ExecutionTime); err != nil {
-		return err
+		return protocol.Head{}, err
 	}
 	root, err := protocol.HashTreeRoot(&hdr)
 	if err != nil {
-		return err
+		return protocol.Head{}, err
 	}
 	id := protocol.DeriveBlockID(protocol.HeaderRoot(root))
 	if hdr.NetworkInstanceID != image.NetworkInstanceID() || common.Hash(id) != h.BlockID || hdr.Height != h.H || hdr.ConsensusRoot != h.ConsensusRoot || hdr.ExecutionHash != h.ExecutionHash {
-		return errors.New("snapshot result header differs from accepted anchor")
+		return protocol.Head{}, errors.New("snapshot result header differs from accepted anchor")
 	}
-	return nil
+	h.Time = hdr.Time
+	return h, nil
 }
 
 func (s *Snapshot) VerifyOutbox(domain common.Hash, expected protocol.OutboxCheckpoint) error {
