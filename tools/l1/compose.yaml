@@ -53,7 +53,7 @@ services:
     volumes: ["${METIS_L1_DATA:-../../build/l1}:/work", "bn1-chain:/beacon"]
     command: ["--datadir=/beacon", "--execution-endpoint=http://el1:8551", "--peer=${BOOTNODE:-}", "--sync-from=head"]
   da-archive:
-    image: rustfs/rustfs:1.0.7
+    image: rustfs/rustfs:1.1.0
     profiles: [da]
     ports: ["127.0.0.1::9000"]
     environment:
