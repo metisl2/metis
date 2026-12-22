@@ -340,26 +340,33 @@ func (s *service) replayProvenArchiveHeight(ctx context.Context, id peer.ID, cur
 		if err != nil {
 			return err
 		}
-		view := s.node.History()
-		local, err := view.Records().InstalledReplay(h)
-		if err != nil {
-			return err
-		}
-		if !local.EqualInputs(r) {
-			return errors.New("archive canonical replay differs from installed evidence")
-		}
-		next, _, err = view.AdvanceProvenArchiveCursor(ctx, cur, r, b)
-		if err != nil {
-			return err
-		}
-		head, err := view.Records().InstalledHeadAt(h)
-		if err != nil || next.Head != head {
-			return errors.Join(err, errors.New("archive witness produced different installed state"))
-		}
-		return nil
+		next, err = replayInstalledWitness(ctx, s.node.History(), cur, r, b)
+		return err
 	})
 	if err != nil {
 		return cur, nil, err
 	}
 	return next, r, nil
+}
+
+// A range proof authorizes installation. The archive must also serve the
+// exact installed inputs and a witness that reproduces the same head.
+func replayInstalledWitness(ctx context.Context, view *metisnode.History, cur metisnode.ArchiveCursor, r *protocol.ReplayRecord, b storage.ReplayBundle) (metisnode.ArchiveCursor, error) {
+	h := cur.Head.H + 1
+	local, err := view.Records().InstalledReplay(h)
+	if err != nil {
+		return cur, err
+	}
+	if !local.EqualInputs(r) {
+		return cur, errors.New("archive canonical replay differs from installed evidence")
+	}
+	next, _, err := view.AdvanceProvenArchiveCursor(ctx, cur, r, b)
+	if err != nil {
+		return cur, err
+	}
+	head, err := view.Records().InstalledHeadAt(h)
+	if err != nil || next.Head != head {
+		return cur, errors.Join(err, errors.New("archive witness produced different installed state"))
+	}
+	return next, nil
 }

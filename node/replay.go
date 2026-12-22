@@ -294,10 +294,10 @@ func (n *History) TransitionWitness(ctx context.Context, record *protocol.Replay
 	h := record.Header.Height
 	local, err := n.Records().InstalledReplay(h)
 	if err != nil {
-		return TransitionWitness{}, fmt.Errorf("H%d replay: %w", h, err)
+		return TransitionWitness{}, fmt.Errorf("replay at H%d: %w", h, err)
 	}
 	if !local.EqualInputs(record) {
-		return TransitionWitness{}, fmt.Errorf("H%d replay differs from installed history", h)
+		return TransitionWitness{}, fmt.Errorf("replay at H%d differs from installed history", h)
 	}
 	return n.openTransition(ctx, &local)
 }
@@ -307,7 +307,7 @@ func (n *History) openTransition(ctx context.Context, record *protocol.ReplayRec
 	defer func() {
 		if err != nil {
 			out = TransitionWitness{}
-			err = fmt.Errorf("H%d transition: %w", h, err)
+			err = fmt.Errorf("transition at H%d: %w", h, err)
 		}
 	}()
 	out.Head, err = n.Records().HeadAt(record.Header)
@@ -408,7 +408,7 @@ func (n *History) ExportArchive(ctx context.Context, h uint64) (Archive, error) 
 	if err != nil {
 		return Archive{}, err
 	}
-	a := Archive{ReplayBundle: storage.ReplayBundle{Record: raw, Witness: m.Witness, Source: m.Source}, Head: m.Head, GenesisBlockID: n.image.Commitments.GenesisBlockID}
+	a := Archive{Record: raw, Witness: m.Witness, Source: m.Source, Head: m.Head, GenesisBlockID: n.image.Commitments.GenesisBlockID}
 	if len(r.KeyRevealWitnesses) != 0 {
 		a.KeyRevealWitnesses, err = protocol.MarshalSSZ(&r.KeyRevealWitnesses)
 		if err != nil {

@@ -12,7 +12,6 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
 
-	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/protocol"
 )
 
@@ -459,13 +458,9 @@ func (n *Node) refreshSettlement(view *History, previous daProjection) error {
 		o.pending = o.pending[1:]
 	}
 	projected, err := n.projectUnderCoordinator(*view, update, &o)
-	if errors.Is(err, consensus.ErrSafetyHalt) {
-		view.halted = true
-		return err
-	}
 	if err != nil {
 		view.da.retry = f.DATracking
-		return nil
+		return err
 	}
 	if update.Safe != nil {
 		o.safe = projected.Safe

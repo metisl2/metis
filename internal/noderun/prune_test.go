@@ -717,7 +717,7 @@ func TestFinalizedAutomaticStateRotation(t *testing.T) {
 		}
 		recovery := serviceAtDataDir(t, dir, source, HistoryFull)
 		for _, want := range []protocol.Head{recovery.node.Records().GenesisHead(), selected} {
-			req := httptest.NewRequest("GET", "/committed/"+fmt.Sprint(want.H)+"?form=header", nil)
+			req := httptest.NewRequestWithContext(t.Context(), "GET", "/committed/"+fmt.Sprint(want.H)+"?form=header", nil)
 			req.SetPathValue("height", fmt.Sprint(want.H))
 			resp := httptest.NewRecorder()
 			recovery.committed(resp, req)

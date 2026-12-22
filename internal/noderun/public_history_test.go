@@ -43,14 +43,15 @@ func TestUninstalledHeaderConflict(t *testing.T) {
 			local := serviceAtGenesis(t, "spec/genesis", "")
 			local.historyWake = make(chan struct{}, 1)
 			local.signatureWake = make(chan struct{}, 1)
-			if scenario == "advance_and_halt" {
+			switch scenario {
+			case "advance_and_halt":
 				wrong := b.node.Head().BlockAnchor()
 				wrong.BlockID[0] ^= 1
 				id := common.Hash{42}
 				if err := local.node.PublishSettlement(protocol.SettlementFacts{Network: local.image.NetworkInstanceID(), Genesis: local.image.Commitments.GenesisBlockID, Instance: common.Hash{1}, DATracking: true, Finalized: &wrong, FinalizedID: id, FinalizedRecords: []protocol.FinalizedRange{{Head: wrong, ID: id}}}); err != nil {
 					t.Fatal(err)
 				}
-			} else if scenario == "overlap" {
+			case "overlap":
 				if err := local.node.Import(t.Context(), bundle.Record); err != nil {
 					t.Fatal(err)
 				}

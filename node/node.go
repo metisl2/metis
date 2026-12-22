@@ -108,8 +108,8 @@ type workingState struct {
 // are scoped to the working parent and must not leak into sibling previews.
 func (w *workingState) fork() workingState {
 	return workingState{
-		installedView: History{installedState: w.installedState, installedBackend: w.installedBackend},
-		source:        w.source, frozen: w.frozen, verified: maps.Clone(w.verified), l1Archive: w.l1Archive,
+		installedState: w.installedState, installedBackend: w.installedBackend,
+		source: w.source, frozen: w.frozen, verified: maps.Clone(w.verified), l1Archive: w.l1Archive,
 	}
 }
 
@@ -162,7 +162,12 @@ func (n *Node) publishInstalledView() error {
 		previous := n.runtime.published.Load()
 		if previous != nil {
 			view.settlementSample = previous.settlementSample
-			haltErr = n.refreshSettlement(&view, previous.da)
+			// Installation is already durable. An unavailable projection leaves
+			// the observation pending for readers and the next install. Only
+			// a verified conflict stops the writer at the committed height.
+			if err := n.refreshSettlement(&view, previous.da); errors.Is(err, consensus.ErrSafetyHalt) {
+				view.halted, haltErr = true, err
+			}
 		}
 		n.runtime.published.Store(&view)
 		if n.runtime.metrics != nil && (previous == nil || previous.head != view.head) {
