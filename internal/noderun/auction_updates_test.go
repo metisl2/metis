@@ -247,12 +247,11 @@ func runRelayAuction(t *testing.T, tc auctionCase) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = n.Close() })
-	// Share the execution state across peers, with distinct signers,
-	// journals and circuits. The continuous raise run splits the 64
-	// clients into four groups so one coordinator does not serialize
-	// every client’s update against every other client’s first bid.
+	// Keep distinct signers, journals and circuits. Split every full
+	// roster across four replicas so a single test coordinator does not
+	// serialize all 64 clients' first bids within the signed window.
 	replicaCount := 1
-	if tc.saturate {
+	if tc.count == 64 {
 		replicaCount = 4
 	}
 	replicas := make([]*node.Node, replicaCount)

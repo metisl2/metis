@@ -35,7 +35,7 @@ async function run(root, port) {
   prepareFixture(root, port);
   assert.throws(() => prepareFixture(root, port, true), /devnet mode differs/);
   // A uses adaptive pricing. B bids zero for empty blocks and 2 Gwei for the
-  // private transaction below. Both must agree on the signed settlement.
+  // transaction below. Both must agree on the signed settlement.
   const configPath = join(root, "sequencer-b", "network.json");
   const config = JSON.parse(readFileSync(configPath, "utf8"));
   config.sequencer = { bid: { mode: "fixed", fixed: { empty_gwei: 0, funded_gwei: 2 } } };
@@ -105,6 +105,14 @@ async function run(root, port) {
     );
     const bidBalance = async () =>
       BigInt((await rpc("sequencer-b", "metis_getSequencer", "0x1")).bidBalanceGwei);
+    // B can relay a transaction to A while it is still catching up over
+    // the remaining gateway. Wait for both bids in the same auction.
+    const { AdminPort } = JSON.parse(readFileSync(join(root, "validator", "network.json"), "utf8"));
+    await waitFor(async () => {
+      const response = await fetch("http://127.0.0.1:" + AdminPort + "/metrics");
+      const metrics = (await response.text()).split("\n");
+      return metrics.includes('metis_auction_bid_work{stage="frozen"} 2');
+    }, "both Sequencers bidding through relay B");
     const before = await bidBalance();
     const tx = await rpc("sequencer-b", "eth_sendRawTransaction", raw);
     const readReceipt = (name) => rpc(name, "eth_getTransactionReceipt", tx);
@@ -122,11 +130,10 @@ async function run(root, port) {
       receipt,
     );
 
+    // Keep the fifteen-height prefix and include the transfer even if B
+    // joined later. Rust independently checks its inclusion and winner.
+    height = Math.max(15, (await head("sequencer-b")).H);
     await start(root, "relay-a");
-    height = await waitFor(async () => {
-      const installed = (await head("sequencer-b")).H;
-      return installed >= 15 && 15;
-    }, "fifteen-height Archive replay fixture");
     for (const name of nodes) await waitFor(async () => (await head(name)).H >= height, name);
     for (let h = 1; h <= height; h++) {
       const expected = await archivedHead("validator", h);
