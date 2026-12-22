@@ -108,6 +108,7 @@ func localTakeover(t *testing.T, boundary string) {
 	chain := &lostResponse{Chain: backend.Client().(Chain)}
 	dir := filepath.Join(root, "journal")
 	backend.Commit()
+	waitForTxIndex(t, backend.Client())
 	if err := Initialize(ctx, dir, domain, backend.Client().(Chain), View{genesis}); err != nil {
 		t.Fatal(err)
 	}

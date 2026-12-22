@@ -132,6 +132,29 @@ func TestAccountDomainIsolation(t *testing.T) {
 	}
 }
 
+// Geth builds the initial transaction index asynchronously. A missing
+// receipt is conclusive only once the first indexing pass completes.
+func waitForTxIndex(t *testing.T, client simulated.Client) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	reader := client.(ethereum.ChainSyncReader)
+	for {
+		progress, err := reader.SyncProgress(ctx)
+		if err != nil {
+			t.Fatal("query Geth transaction index", err)
+		}
+		if progress == nil || progress.TxIndexRemainingBlocks == 0 {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatal("waiting for Geth transaction index", ctx.Err())
+		case <-time.After(time.Millisecond):
+		}
+	}
+}
+
 func TestJournalOnGeth(t *testing.T) {
 	ctx := t.Context()
 	fixture, err := crypto.GenerateKey()
@@ -165,6 +188,7 @@ func TestJournalOnGeth(t *testing.T) {
 	d := Domain{Genesis: genesis.Block.Hash(), ChainID: chainID, Sender: sender, AllowReorg: true}
 	dir := t.TempDir()
 	node.Commit()
+	waitForTxIndex(t, client)
 	if err := Initialize(ctx, dir, d, client.(Chain), view()); err != nil {
 		t.Fatal(err)
 	}
@@ -587,6 +611,7 @@ func TestPreviewPendingAttribution(t *testing.T) {
 	d := Domain{Genesis: head.Hash(), ChainID: id, Sender: sender, FirstNonce: 7}
 	// Geth needs a non-genesis block to finish its transaction index.
 	node.Commit()
+	waitForTxIndex(t, node.Client())
 	v.Block, err = chain.HeaderByNumber(ctx, nil)
 	check(err)
 	dir := t.TempDir()
@@ -676,6 +701,7 @@ func TestPreviewAfterEthereumReorg(t *testing.T) {
 	_, err = m.Submit(ctx, genesis, intent, call(7, sender), false)
 	check(err)
 	node.Commit()
+	waitForTxIndex(t, node.Client())
 	original := view()
 	_, err = m.Reconcile(ctx, original)
 	check(err)
@@ -747,6 +773,7 @@ func TestFrozenReservePreviewTransitions(t *testing.T) {
 	check(e)
 	d := Domain{Genesis: head.Hash(), ChainID: id, Sender: sender}
 	node.Commit()
+	waitForTxIndex(t, client)
 	v.Block, e = client.HeaderByNumber(ctx, nil)
 	check(e)
 	dir := t.TempDir()
@@ -1143,22 +1170,7 @@ func testSuccessiveForks(t *testing.T, delay bool) {
 	}
 	node.Rollback()
 	commit(common.Address{2})
-	// Geth builds the initial transaction index asynchronously. A missing
-	// local receipt is conclusive only once that index is ready.
-	indexCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	for {
-		progress, err := client.(ethereum.ChainSyncReader).SyncProgress(indexCtx)
-		check(err)
-		if progress == nil || progress.TxIndexRemainingBlocks == 0 {
-			break
-		}
-		select {
-		case <-indexCtx.Done():
-			t.Fatal("waiting for Geth transaction index", indexCtx.Err())
-		case <-time.After(time.Millisecond):
-		}
-	}
+	waitForTxIndex(t, client)
 	unknown()
 	fork()
 	node.Commit()
