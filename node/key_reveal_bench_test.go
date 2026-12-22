@@ -1,7 +1,6 @@
 package node
 
 import (
-	"compress/gzip"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -34,21 +33,16 @@ func BenchmarkKeyRevealWitness(b *testing.B) {
 		{"sixteen-fee-refunds", "TestAllKeyRevealFeeRefunds", 1},
 	} {
 		b.Run(tc.name, func(b *testing.B) {
-			file, err := os.Open(filepath.Join("../spec/testvectors/requests", tc.history+".json.gz"))
+			file, err := os.Open(filepath.Join("../spec/testvectors/requests", tc.history+".json"))
 			if err != nil {
 				b.Fatal(err)
 			}
 			defer func() { _ = file.Close() }()
-			zipped, err := gzip.NewReader(file)
-			if err != nil {
-				b.Fatal(err)
-			}
-			defer func() { _ = zipped.Close() }()
 			var history struct {
 				Manifest json.RawMessage
 				Steps    []requestStep
 			}
-			if err = json.NewDecoder(zipped).Decode(&history); err != nil || len(history.Steps) < tc.height {
+			if err = json.NewDecoder(file).Decode(&history); err != nil || len(history.Steps) < tc.height {
 				b.Fatalf("missing signed history at H%d: %v", tc.height, err)
 			}
 			var image *genesis.Image

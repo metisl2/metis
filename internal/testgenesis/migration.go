@@ -1,8 +1,6 @@
 package testgenesis
 
 import (
-	"compress/gzip"
-	"encoding/json"
 	"errors"
 	"io/fs"
 	"os"
@@ -15,6 +13,7 @@ import (
 	"github.com/ethereum/go-ethereum/triedb"
 
 	"github.com/metisl2/metis/genesis"
+	"github.com/metisl2/metis/internal/jsonfile"
 )
 
 func Migrated(t testing.TB) (*genesis.Image, string) {
@@ -43,19 +42,8 @@ func MigrationFrom(t testing.TB, vector string) (*genesis.Image, string) {
 			t.Fatal(err)
 		}
 	}
-	f, err := os.DirFS(vector).Open("execution.json.gz")
+	target, err := jsonfile.Read[core.Genesis](filepath.Join(vector, "execution.json"))
 	if err != nil {
-		t.Fatal(err)
-	}
-	z, err := gzip.NewReader(f)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var target core.Genesis
-	if err = json.NewDecoder(z).Decode(&target); err != nil {
-		t.Fatal(err)
-	}
-	if err = errors.Join(z.Close(), f.Close()); err != nil {
 		t.Fatal(err)
 	}
 	// Use geth's ordinary Genesis writer as an independent offline MPT producer.

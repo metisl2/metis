@@ -4,7 +4,6 @@ import { keccak256, toRlp } from "viem";
 import { pair, uintLE } from "./reference.mjs";
 import { createRequire } from "node:module";
 import { readFileSync, writeFileSync } from "node:fs";
-import { gzipSync } from "node:zlib";
 const require = createRequire(import.meta.url);
 const { bls12_381: bls } = createRequire(require.resolve("viem"))("@noble/curves/bls12-381");
 const base = new URL("../../genesis/", import.meta.url);
@@ -134,8 +133,8 @@ conflict.data.attested_header.beacon.state_root = otherState.root;
 conflict.data.sync_aggregate = aggregate(conflict.data.attested_header.beacon, 2n);
 evidence.conflictingFinality = conflict;
 writeFileSync(
-  new URL("../committee-transition.json.gz", import.meta.url),
-  gzipSync(JSON.stringify(evidence)),
+  new URL("../committee-transition.json", import.meta.url),
+  JSON.stringify(evidence, null, 2) + "\n",
 );
 console.log(hex(headerRoot(checkpoint)));
 
@@ -275,23 +274,22 @@ executionConflict.data.sync_aggregate = aggregate(
   1n,
   gloasDomain,
 );
+const inherited = {
+  authority: forkAuthority,
+  bootstrap: evidence.bootstrap,
+  executionGenesis: evidence.executionGenesis,
+  header: evidence.header,
+  parent,
+  child,
+  upgraded,
+  divergent,
+  sibling,
+  conflictingHeader,
+  executionConflict,
+  conflictingAncestor: other,
+  wrongDomain: aggregate(parent.data.attested_header.beacon, 1n),
+};
 writeFileSync(
-  new URL("../gloas-inherit.json.gz", import.meta.url),
-  gzipSync(
-    JSON.stringify({
-      authority: forkAuthority,
-      bootstrap: evidence.bootstrap,
-      executionGenesis: evidence.executionGenesis,
-      header: evidence.header,
-      parent,
-      child,
-      upgraded,
-      divergent,
-      sibling,
-      conflictingHeader,
-      executionConflict,
-      conflictingAncestor: other,
-      wrongDomain: aggregate(parent.data.attested_header.beacon, 1n),
-    }),
-  ),
+  new URL("../gloas-inherit.json", import.meta.url),
+  JSON.stringify(inherited, null, 2) + "\n",
 );

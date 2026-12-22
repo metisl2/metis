@@ -337,7 +337,7 @@ func TestPredeployForkHistory(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	checkGzipVector(t, "METIS_PREDEPLOY_FORK_EXPORT", "", "predeploy-fork.json.gz", data)
+	checkVector(t, "METIS_PREDEPLOY_FORK_EXPORT", "", "predeploy-fork.json", data)
 	if len(f.n.preferredKeyReveals(schedule.Rules(3).Enrollment)) != 1 {
 		t.Fatal("pending reveal lost after Escrow replacement")
 	}

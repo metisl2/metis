@@ -1,5 +1,7 @@
 #[path = "../../test-support/archive.rs"]
 mod archive;
+#[path = "../../test-support/history.rs"]
+mod history;
 use archive::Fixture;
 #[path = "support/funds.rs"]
 mod funds;
@@ -20,7 +22,7 @@ use metis_protocol::{
 use serde_json::Value;
 use signing::signature;
 use ssz::{Decode, Encode};
-use std::{collections::BTreeMap, path::Path, process::Command};
+use std::{collections::BTreeMap, path::Path};
 use tree_hash::TreeHash;
 
 type Root = [u8; 32];

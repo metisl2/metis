@@ -174,8 +174,8 @@ fn history_before_and_after_ring_eviction() -> Result<()> {
 
 #[test]
 fn gloas_checkpoint_uses_completed_parent_execution() -> Result<()> {
-    let mut source: Value = serde_json::from_reader(flate2::read::GzDecoder::new(
-        &include_bytes!("../../../../../spec/testvectors/gloas-inherit.json.gz")[..],
+    let mut source: Value = serde_json::from_slice(include_bytes!(
+        "../../../../../spec/testvectors/gloas-inherit.json"
     ))?;
     source["light"] = source["child"].clone();
     let anchor = authenticate(&source["authority"], &source)?;

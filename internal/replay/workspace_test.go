@@ -1,7 +1,6 @@
 package replay
 
 import (
-	"compress/gzip"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -38,21 +37,16 @@ import (
 
 func signedRecoveryHistory(t *testing.T) (*genesis.Image, *node.Node, [][]byte, string) {
 	t.Helper()
-	f, err := os.Open("../../spec/testvectors/requests/TestMaximumRecoveryRecords.json.gz")
+	f, err := os.Open("../../spec/testvectors/requests/TestMaximumRecoveryRecords.json")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = f.Close() }()
-	z, err := gzip.NewReader(f)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = z.Close() }()
 	var history struct {
 		Manifest json.RawMessage
 		Steps    []struct{ Record hexutil.Bytes }
 	}
-	if err := json.NewDecoder(z).Decode(&history); err != nil {
+	if err := json.NewDecoder(f).Decode(&history); err != nil {
 		t.Fatal(err)
 	}
 	network := t.TempDir()

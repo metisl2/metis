@@ -122,12 +122,9 @@ fn maximum_signed_record_matches_geth_blobs() -> anyhow::Result<()> {
     use metis_da_blob::{CAPACITY, manifest::BatchManifest};
     use serde_json::Value;
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../spec/testvectors");
-    let archive = std::process::Command::new("gzip")
-        .arg("-dc")
-        .arg(dir.join("requests/TestMaximumEvidenceRecord.json.gz"))
-        .output()?;
-    anyhow::ensure!(archive.status.success(), "could not read signed history");
-    let history: Value = serde_json::from_slice(&archive.stdout)?;
+    let history: Value = serde_json::from_slice(&std::fs::read(
+        dir.join("requests/TestMaximumEvidenceRecord.json"),
+    )?)?;
     let vector: Value =
         serde_json::from_slice(&std::fs::read(dir.join("da/maximum-record-blobs.json"))?)?;
     let hash = |v: &Value| -> B256 { v.as_str().unwrap().parse().unwrap() };
@@ -623,15 +620,9 @@ fn backlog_ranges_bind_five_signed_records() -> anyhow::Result<()> {
     use serde_json::Value;
 
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../spec/testvectors");
-    let archive = std::process::Command::new("gzip")
-        .arg("-dc")
-        .arg(dir.join("requests/TestHubBacklogAcrossConsensusOnlyResults.json.gz"))
-        .output()?;
-    anyhow::ensure!(
-        archive.status.success(),
-        "could not read signed backlog history"
-    );
-    let history: Value = serde_json::from_slice(&archive.stdout)?;
+    let history: Value = serde_json::from_slice(&std::fs::read(
+        dir.join("requests/TestHubBacklogAcrossConsensusOnlyResults.json"),
+    )?)?;
     let fixture: Value =
         serde_json::from_slice(&std::fs::read(dir.join("da/backlog-ranges.json"))?)?;
     let mut parent: B256 = history["Genesis"]["GenesisBlockID"]

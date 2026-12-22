@@ -1,4 +1,4 @@
-// Package testarchive extracts repository test vectors into test directories.
+// Package testarchive reads signed histories and extracts repository test archives.
 package testarchive
 
 import (
@@ -9,7 +9,27 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/ethereum/go-ethereum/common/hexutil"
+
+	"github.com/metisl2/metis/internal/jsonfile"
 )
+
+// Records returns signed records in step order from a JSON history.
+func Records(t testing.TB, path string) [][]byte {
+	t.Helper()
+	history, err := jsonfile.Read[struct {
+		Steps []struct{ Record hexutil.Bytes }
+	}](path)
+	if err != nil {
+		t.Fatalf("read %s: %v", path, err)
+	}
+	records := make([][]byte, len(history.Steps))
+	for i, step := range history.Steps {
+		records[i] = step.Record
+	}
+	return records
+}
 
 // Extract unpacks the named files, or the entire archive if names is empty.
 func Extract(t testing.TB, archive, dest string, names ...string) {

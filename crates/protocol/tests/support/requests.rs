@@ -965,11 +965,8 @@ fn decode_hub_prefix(raw: &[u8]) -> Result<<HubPrefix as SolType>::RustType, &'s
 
 #[test]
 fn hub_prefix_vectors() {
-    let path =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../spec/testvectors/hub-prefix.json.gz");
-    let output = Command::new("gzip").arg("-dc").arg(path).output().unwrap();
-    assert!(output.status.success());
-    let rows: Vec<Value> = serde_json::from_slice(&output.stdout).unwrap();
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../spec/testvectors/hub-prefix.json");
+    let rows: Vec<Value> = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
     for row in rows {
         let raw = bytes(&row["data"]);
         let actual = decode_hub_prefix(&raw).and_then(|list| {
@@ -1134,12 +1131,11 @@ fn verify_hub_queue_writes(bal: &[u8], hub: &[u8], h: u64, time: u64, backlog: &
 
 #[test]
 fn exhausted_sequencer_index() {
-    use flate2::read::GzDecoder;
     use metis_protocol::{NetworkInstanceID, native::NativeParent};
 
     let raw =
-        include_bytes!("../../../../spec/testvectors/origin-queue-minbond/index-exhausted.json.gz");
-    let case: Value = serde_json::from_reader(GzDecoder::new(&raw[..])).unwrap();
+        include_bytes!("../../../../spec/testvectors/origin-queue-minbond/index-exhausted.json");
+    let case: Value = serde_json::from_slice(raw).unwrap();
     let step = &case["Step"];
     let record = ReplayRecord::decode_canonical(&bytes(&step["Record"])).unwrap();
     let prefix = bytes(&step["Requests"][0]);
@@ -1169,8 +1165,8 @@ fn exhausted_sequencer_index() {
 
     // Independently derive the disposition from the same empty roster and
     // a last index that cannot be represented by allocating historical rows.
-    let cold = include_bytes!("../../../../spec/testvectors/production/cold.json.gz");
-    let history: Value = serde_json::from_reader(GzDecoder::new(&cold[..])).unwrap();
+    let cold = include_bytes!("../../../../spec/testvectors/production/cold.json");
+    let history: Value = serde_json::from_slice(cold).unwrap();
     let mut model = Model::new(
         &history["Manifest"],
         ProtocolVersion::V1.rules().unwrap().execution_parameters,
@@ -1214,73 +1210,62 @@ fn request_histories() {
     let escrow = addresses::L2_DEPOSIT_ESCROW.into_array();
     let genesis: Value =
         serde_json::from_str(include_str!("../../../../spec/genesis/commitments.json")).unwrap();
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../spec/testvectors/requests");
-    let mut files: Vec<_> = std::fs::read_dir(&dir)
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .filter(|p| p.to_str().unwrap().ends_with(".json.gz"))
-        .collect();
-    files.extend(
-        std::fs::read_dir(dir.with_file_name("production"))
-            .unwrap()
-            .map(|entry| entry.unwrap().path())
-            .filter(|p| p.extension().is_some_and(|ext| ext == "gz")),
-    );
-    files.sort();
-    const BACKLOG_HISTORY: &str = "TestHubBacklogAcrossConsensusOnlyResults.json.gz";
-    const PRINCIPAL_ORDER: &str = "TestPrincipalRequestOrder.json.gz";
+    let cases = history::cases(None).unwrap();
+    const BACKLOG_HISTORY: &str = "TestHubBacklogAcrossConsensusOnlyResults";
+    const PRINCIPAL_ORDER: &str = "TestPrincipalRequestOrder";
     let qualification_histories = [
-        ("TestPermanentSequencers.json.gz", 1),
-        ("TestPermanentSequencersNoReveal.json.gz", 2),
-        ("TestPermanentSequencersInvalidPayload.json.gz", 3),
+        ("TestPermanentSequencers", 1),
+        ("TestPermanentSequencersNoReveal", 2),
+        ("TestPermanentSequencersInvalidPayload", 3),
     ];
     let required_lengths = [
-        ("cold.json.gz", 5),
-        ("mixed.json.gz", 5),
-        ("reentry.json.gz", 5),
-        ("expiry-self.json.gz", 8),
-        ("expiry-auction.json.gz", 8),
-        ("withdrawals-expiry-self.json.gz", 10),
-        ("withdrawals-expiry-auction.json.gz", 10),
+        ("cold", 5),
+        ("mixed", 5),
+        ("reentry", 5),
+        ("expiry-self", 8),
+        ("expiry-auction", 8),
+        ("withdrawals-expiry-self", 10),
+        ("withdrawals-expiry-auction", 10),
         (BACKLOG_HISTORY, 5),
         (PRINCIPAL_ORDER, 6),
-        ("TestOperatorRotation.json.gz", 4),
-        ("TestConsecutiveKeyRotations.json.gz", 2),
-        ("TestInvalidKeyReveal.json.gz", 5),
-        ("TestRejectedKeyRevealReplay.json.gz", 3),
-        ("TestKeyRevealAutomaticCancellation.json.gz", 6),
-        ("TestKeyRevealPendingCapacity.json.gz", 6),
-        ("TestKeyRevealExpiry.json.gz", 6),
-        ("TestSeededKeyRevealDifferential.json.gz", 9),
-        ("TestMaximumKeyRevealExpiryWork.json.gz", 4),
-        ("TestKeyRevealFeeLifecycle.json.gz", 3),
-        ("TestKeyRevealDAFeeBeforeAdmission.json.gz", 2),
-        ("TestKeyRevealEscrowCoinbase.json.gz", 4),
-        ("TestMaximumKeyRevealFeeWork.json.gz", 2),
-        ("TestAllKeyRevealFeeRefunds.json.gz", 1),
-        ("TestKeyRevealPricingAfterConsensusOnly.json.gz", 3),
-        ("TestRequestAuthorityAndExit.json.gz", 6),
-        ("TestEndBlockBeneficiaryChange.json.gz", 7),
-        ("TestNativePayments.json.gz", 6),
-        ("TestPrincipalWithdrawalIndices.json.gz", 6),
-        ("TestEndBlockRaisedBid.json.gz", 2),
-        ("TestRecommittedBeneficiary.json.gz", 2),
-        ("TestFullPaymentPrefix.json.gz", 7),
-        ("TestFullBlockSystemWork.json.gz", 7),
-        ("TestMaximumEvidenceRecord.json.gz", 4),
-        ("TestBatchedSequencerGrowth.json.gz", 13),
-        ("TestWeightedWinnerGovernance.json.gz", 9),
-        ("TestIdentityUpdateLimit.json.gz", 5),
-        ("TestEmptyRegistration.json.gz", 3),
-        ("TestJailExpiryOpen.json.gz", 5),
-        ("TestCreationMinBond.json.gz", 3),
-        ("TestMaximumRecoveryNormal.json.gz", 1),
-        ("TestMaximumRecoveryNoReveal.json.gz", 1),
-        ("TestMaximumRecoveryInvalidPayload.json.gz", 1),
-        ("TestMaximumRecoveryRecords.json.gz", 6),
-        ("TestExecutionGovernance.json.gz", 5),
-        ("TestPrincipalMaturityOrder.json.gz", 7),
-        ("TestSlashAndRestore.json.gz", 6),
+        ("TestOperatorRotation", 4),
+        ("TestConsecutiveKeyRotations", 2),
+        ("TestInvalidKeyReveal", 5),
+        ("TestRejectedKeyRevealReplay", 3),
+        ("TestKeyRevealAutomaticCancellation", 6),
+        ("TestKeyRevealPendingCapacity", 6),
+        ("TestKeyRevealExpiry", 6),
+        ("TestSeededKeyRevealDifferential", 9),
+        ("TestMaximumKeyRevealExpiryWork", 4),
+        ("TestKeyRevealFeeLifecycle", 3),
+        ("TestKeyRevealDAFeeBeforeAdmission", 2),
+        ("TestKeyRevealEscrowCoinbase", 4),
+        ("TestMaximumKeyRevealFeeWork", 2),
+        ("TestAllKeyRevealFeeRefunds", 1),
+        ("TestKeyRevealPricingAfterConsensusOnly", 3),
+        ("TestRequestAuthorityAndExit", 6),
+        ("TestEndBlockBeneficiaryChange", 7),
+        ("TestNativePayments", 6),
+        ("TestPrincipalWithdrawalIndices", 6),
+        ("TestEndBlockRaisedBid", 2),
+        ("TestRecommittedBeneficiary", 2),
+        ("TestFullPaymentPrefix", 7),
+        ("TestFullBlockSystemWork", 7),
+        ("TestMaximumEvidenceRecord", 4),
+        ("TestMaximumCountPenalty", 2),
+        ("TestBatchedSequencerGrowth", 13),
+        ("TestWeightedWinnerGovernance", 9),
+        ("TestIdentityUpdateLimit", 5),
+        ("TestEmptyRegistration", 3),
+        ("TestJailExpiryOpen", 5),
+        ("TestCreationMinBond", 3),
+        ("TestMaximumRecoveryNormal", 1),
+        ("TestMaximumRecoveryNoReveal", 1),
+        ("TestMaximumRecoveryInvalidPayload", 1),
+        ("TestMaximumRecoveryRecords", 6),
+        ("TestExecutionGovernance", 5),
+        ("TestPrincipalMaturityOrder", 7),
+        ("TestSlashAndRestore", 6),
     ];
     for required in qualification_histories
         .iter()
@@ -1288,20 +1273,18 @@ fn request_histories() {
         .chain(required_lengths.iter().map(|(name, _)| name))
     {
         assert!(
-            files.iter().any(|p| p.file_name().unwrap() == *required),
+            cases.iter().any(|(name, _)| name == required),
             "missing {required}"
         );
     }
     let protocol_version = rules.protocol_version.0;
     assert_eq!(manifest["ProtocolVersion"], protocol_version);
     let execution_config_root = rules.execution_config.root();
-    for file in files {
+    for (name, file) in cases {
         let mut seeded_slots = BTreeMap::new();
         let mut seeded_balances = BTreeMap::new();
-        let name = file.file_name().unwrap().to_str().unwrap();
-        let res = Command::new("gzip").arg("-dc").arg(&file).output().unwrap();
-        assert!(res.status.success(), "{name}");
-        let history: Value = serde_json::from_slice(&res.stdout).unwrap();
+        let name = name.as_str();
+        let history = history::read(&file).unwrap();
         let anchor = &history["Genesis"];
         let mut initial_records;
         let rows = if let Some(records) = history["Records"].as_array() {
@@ -1311,10 +1294,10 @@ fn request_histories() {
         } else {
             &rows
         };
-        let expiry = name == "TestKeyRevealExpiry.json.gz";
+        let expiry = name == "TestKeyRevealExpiry";
         let custom = history.get("Manifest");
         let manifest = custom.unwrap_or(&manifest);
-        if name == "TestBlockEndWitness.json.gz" {
+        if name == "TestBlockEndWitness" {
             // Only the execution Genesis height differs from the default network.
             assert_eq!(history["ExecutionGenesis"], 41);
             assert_eq!(anchor["ConsensusStateRoot"], genesis["ConsensusStateRoot"]);
@@ -1446,16 +1429,16 @@ fn request_histories() {
                 assert_eq!(r.header.kind, 1);
                 let input = Input::from_ssz_bytes(&r.original_input).unwrap();
                 match (name, h) {
-                    ("cold.json.gz" | "reentry.json.gz", 2) => {
+                    ("cold" | "reentry", 2) => {
                         assert_eq!(input.transactions.len(), 3)
                     }
-                    ("cold.json.gz" | "reentry.json.gz", 3) => {
+                    ("cold" | "reentry", 3) => {
                         assert_eq!(input.transactions.len(), 1)
                     }
-                    ("cold.json.gz" | "reentry.json.gz", 4) => {
+                    ("cold" | "reentry", 4) => {
                         assert_eq!(input.key_reveals.len(), 1)
                     }
-                    ("expiry-self.json.gz", 8) | ("withdrawals-expiry-self.json.gz", 10) => {
+                    ("expiry-self", 8) | ("withdrawals-expiry-self", 10) => {
                         assert_eq!(input.transactions.len(), 48)
                     }
                     _ => assert_eq!(&r.original_input[..], &[8, 0, 0, 0, 8, 0, 0, 0]),
@@ -1501,7 +1484,7 @@ fn request_histories() {
                     check_jail(open_time, m.jail)?;
                     Ok(&m.key)
                 };
-                if name == "TestOperatorRotation.json.gz" && h == 3 {
+                if name == "TestOperatorRotation" && h == 3 {
                     let retired =
                         metis_protocol::normal::Signature::new(bytes(&data["RetiredBidSignature"]))
                             .unwrap();
@@ -1530,7 +1513,7 @@ fn request_histories() {
                         &model.validator
                     ));
                 }
-                if name == "TestMaximumRecoveryRecords.json.gz" && h == 6 {
+                if name == "TestMaximumRecoveryRecords" && h == 6 {
                     r.body.auction_mut().unwrap().descriptor.original_length += 1;
                     assert_eq!(
                         verify_winner(&r, bidder_key),
@@ -1546,7 +1529,7 @@ fn request_histories() {
                     &model.validator,
                 );
             }
-            if name == "TestNativePayments.json.gz" && h <= 2 {
+            if name == "TestNativePayments" && h <= 2 {
                 verify_topups(data, &header, &r, &escrow);
             }
             let requests: Vec<_> = data["Requests"]
@@ -1702,7 +1685,7 @@ fn request_histories() {
                 }
                 _ => panic!("unknown result"),
             }
-            if name == "TestSeededKeyRevealDifferential.json.gz" && r.header.kind == 1 {
+            if name == "TestSeededKeyRevealDifferential" && r.header.kind == 1 {
                 compare_seeded_fields(
                     &model,
                     data,
@@ -1713,7 +1696,7 @@ fn request_histories() {
                     &mut seeded_balances,
                 );
             }
-            if name == "TestInvalidKeyReveal.json.gz" && h == 2 {
+            if name == "TestInvalidKeyReveal" && h == 2 {
                 assert_eq!((r.header.kind, r.body.predicate()), (1, 0));
                 assert!(
                     Input::from_ssz_bytes(&r.original_input)
@@ -1725,7 +1708,7 @@ fn request_histories() {
                 assert_eq!(model.pending.len(), 16);
                 assert_eq!(model.penalty, 0);
             }
-            if name == "TestInvalidKeyReveal.json.gz" && h == 3 {
+            if name == "TestInvalidKeyReveal" && h == 3 {
                 assert_eq!(
                     (
                         r.header.kind,
@@ -1779,7 +1762,7 @@ fn request_histories() {
                     );
                 }
             }
-            if name == "TestInvalidKeyReveal.json.gz" && h == 4 {
+            if name == "TestInvalidKeyReveal" && h == 4 {
                 assert_eq!((r.header.kind, r.body.predicate()), (1, 0));
                 assert_eq!(
                     model.pending.keys().copied().collect::<Vec<_>>(),
@@ -1787,7 +1770,7 @@ fn request_histories() {
                 );
                 assert_eq!(model.penalty, 0);
             }
-            if name == "TestInvalidKeyReveal.json.gz" && h == 5 {
+            if name == "TestInvalidKeyReveal" && h == 5 {
                 assert_eq!(
                     (
                         r.header.kind,
@@ -1808,7 +1791,7 @@ fn request_histories() {
                 assert_eq!(model.pending.len(), 15);
                 assert_eq!(model.penalty, 106);
             }
-            if name == "TestRejectedKeyRevealReplay.json.gz" {
+            if name == "TestRejectedKeyRevealReplay" {
                 match h {
                     1 => {
                         assert_eq!(
@@ -1866,7 +1849,7 @@ fn request_histories() {
                 }
             }
             if r.header.kind == 3
-                && (qualification_kind == Some(3) || name == "TestSlashAndRestore.json.gz")
+                && (qualification_kind == Some(3) || name == "TestSlashAndRestore")
             {
                 assert_eq!(r.body.predicate(), 1);
                 assert_eq!(&r.original_input[..], &[0xff]);
@@ -1892,10 +1875,10 @@ fn request_histories() {
                 assert_eq!(r.replay_inputs().auth_roots().unwrap(), expected);
             }
             let recovery_case = match name {
-                "TestMaximumRecoveryNormal.json.gz" => 3,
-                "TestMaximumRecoveryNoReveal.json.gz" => 4,
-                "TestMaximumRecoveryInvalidPayload.json.gz" => 6,
-                "TestMaximumRecoveryRecords.json.gz" => h,
+                "TestMaximumRecoveryNormal" => 3,
+                "TestMaximumRecoveryNoReveal" => 4,
+                "TestMaximumRecoveryInvalidPayload" => 6,
+                "TestMaximumRecoveryRecords" => h,
                 _ => 0,
             };
             if matches!(recovery_case, 3 | 4 | 6) {
@@ -1929,7 +1912,7 @@ fn request_histories() {
                     assert!(r.header.time >= deadline);
                 }
             }
-            if (name == "TestMaximumEvidenceRecord.json.gz" && h == 4) || recovery_case == 6 {
+            if (name == "TestMaximumEvidenceRecord" && h == 4) || recovery_case == 6 {
                 assert_eq!(r.header.kind, 3);
                 assert_eq!(r.body.predicate(), 1);
                 assert_eq!(r.original_input.len(), 1 << 20);
@@ -1942,7 +1925,7 @@ fn request_histories() {
                     ssz::DecodeError::OffsetOutOfBounds(u32::MAX as usize)
                 );
             }
-            if name == "TestSlashAndRestore.json.gz" {
+            if name == "TestSlashAndRestore" {
                 let (kind, index, bond, minimum, restricted, exiting, penalty) = [
                     (1, 0, 21000, 18900, false, false, 0),
                     (3, 1, 18900, 18900, true, false, 2101),
@@ -1980,7 +1963,7 @@ fn request_histories() {
                     assert_eq!(model.records[6].status, 2);
                 }
             }
-            if name == "TestPrincipalMaturityOrder.json.gz" && h >= 3 {
+            if name == "TestPrincipalMaturityOrder" && h >= 3 {
                 let late = model.records[1].mature;
                 let early = model.records[3].mature;
                 assert!(early < late);
@@ -2086,7 +2069,7 @@ fn request_histories() {
                 assert_eq!(statuses, expected[..end]);
             }
             match (name, h) {
-                ("TestCreationMinBond.json.gz", _) => {
+                ("TestCreationMinBond", _) => {
                     let statuses: &[u8] = match h {
                         1 => &[1, 5, 5, 5],
                         2 => &[1, 2, 2, 5, 2],
@@ -2116,7 +2099,7 @@ fn request_histories() {
                         }
                     }
                 }
-                ("TestEmptyRegistration.json.gz", 1) => {
+                ("TestEmptyRegistration", 1) => {
                     assert_eq!(model.entities.len(), 2);
                     assert!(model.entities.iter().all(|m| m.exiting && !m.exited));
                     let sample: metis_native_state::qualification::Interval = serde_json::from_str(
@@ -2125,7 +2108,7 @@ fn request_histories() {
                     assert_eq!(sample.public.pre_root.0.0, r.header.consensus_root);
                     assert!(sample.public.active.is_empty());
                 }
-                ("TestJailExpiryOpen.json.gz", 3..=5) => {
+                ("TestJailExpiryOpen", 3..=5) => {
                     let m = &model.entities[1];
                     assert!(model.entities[0].exiting);
                     assert_eq!(model.records[2].status, 1);
@@ -2144,7 +2127,7 @@ fn request_histories() {
                         assert_eq!(r.body.auction().unwrap().bid.sequencer_index, 1);
                     }
                 }
-                ("TestIdentityUpdateLimit.json.gz", _) => {
+                ("TestIdentityUpdateLimit", _) => {
                     assert_eq!(
                         (
                             r.body.auction().unwrap().bid.sequencer_index,
@@ -2170,7 +2153,7 @@ fn request_histories() {
                         }
                     }
                 }
-                ("TestWeightedWinnerGovernance.json.gz", _) => {
+                ("TestWeightedWinnerGovernance", _) => {
                     let registered: Vec<_> = model
                         .entities
                         .iter()
@@ -2262,7 +2245,7 @@ fn request_histories() {
                         assert_eq!(highest, (winner as usize, paid));
                     }
                 }
-                ("TestBatchedSequencerGrowth.json.gz", _) => {
+                ("TestBatchedSequencerGrowth", _) => {
                     assert_eq!(
                         (
                             r.body.auction().unwrap().bid.sequencer_index,
@@ -2284,7 +2267,7 @@ fn request_histories() {
                         assert!(model.records.iter().all(|r| r.status == 2));
                     }
                 }
-                ("TestPrincipalWithdrawalIndices.json.gz", _) => {
+                ("TestPrincipalWithdrawalIndices", _) => {
                     assert_eq!(model.paid, h.saturating_sub(3));
                     if h >= 4 {
                         let withdrawal = &data["Withdrawals"][0];
@@ -2342,14 +2325,14 @@ fn request_histories() {
                         }
                     }
                 }
-                ("TestOperatorRotation.json.gz", 1) => {
+                ("TestOperatorRotation", 1) => {
                     assert_eq!(model.entities.len(), 2);
                     assert_eq!(
                         model.records.iter().map(|r| r.status).collect::<Vec<_>>(),
                         [5, 1, 5, 1, 5, 1, 1]
                     );
                 }
-                ("TestOperatorRotation.json.gz", 2) => {
+                ("TestOperatorRotation", 2) => {
                     let statuses: Vec<_> = model.records.iter().map(|r| r.status).collect();
                     assert_eq!(statuses, [2, 1, 2, 1, 2, 1, 1]);
                     assert_ne!(model.validator, bytes(&manifest["Validator"]["Key"]));
@@ -2370,7 +2353,7 @@ fn request_histories() {
                         (2, true, 2000)
                     );
                 }
-                ("TestOperatorRotation.json.gz", 3 | 4) => {
+                ("TestOperatorRotation", 3 | 4) => {
                     let created = &model.entities[2];
                     assert!(created.permitted);
                     let payout_update = &model.records[9];
@@ -2393,14 +2376,14 @@ fn request_histories() {
                         if h == 3 { (0, 2000, 2) } else { (2, 2000, 0) }
                     );
                 }
-                ("TestConsecutiveKeyRotations.json.gz", 1) => {
+                ("TestConsecutiveKeyRotations", 1) => {
                     assert_eq!(
                         model.records.iter().map(|r| r.status).collect::<Vec<_>>(),
                         [5, 1, 5]
                     );
                     assert_eq!(model.pending.keys().copied().collect::<Vec<_>>(), [1, 3]);
                 }
-                ("TestConsecutiveKeyRotations.json.gz", 2) => {
+                ("TestConsecutiveKeyRotations", 2) => {
                     assert_eq!(
                         model.records.iter().map(|r| r.status).collect::<Vec<_>>(),
                         [2, 1, 2, 5, 2]
@@ -2421,7 +2404,7 @@ fn request_histories() {
                         assert_eq!(model.entities[r.entity as usize].bid_balance, 0);
                     }
                 }
-                ("TestEndBlockBeneficiaryChange.json.gz", _) => {
+                ("TestEndBlockBeneficiaryChange", _) => {
                     let m = &model.entities[0];
                     let old = &manifest["Sequencers"][0];
                     let new_beneficiary = model.records[0].to;
@@ -2454,7 +2437,7 @@ fn request_histories() {
                     );
                     assert!(data["Withdrawals"].as_array().unwrap().is_empty());
                 }
-                ("TestRequestAuthorityAndExit.json.gz", 2..=6) => {
+                ("TestRequestAuthorityAndExit", 2..=6) => {
                     let m = &model.entities[0];
                     assert!(m.exiting && m.permitted);
                     assert_eq!(model.records[0].status, 6);
@@ -2499,7 +2482,7 @@ fn request_histories() {
                         );
                     }
                 }
-                ("TestKeyRevealFeeLifecycle.json.gz", _) => {
+                ("TestKeyRevealFeeLifecycle", _) => {
                     let want: &[_] = if h == 1 { &[5, 5] } else { &[2, 6, 2] };
                     assert_eq!(
                         model.records.iter().map(|r| r.status).collect::<Vec<_>>(),
@@ -2507,7 +2490,7 @@ fn request_histories() {
                     );
                     assert_eq!(model.pending.len(), if h == 1 { 2 } else { 0 });
                 }
-                ("TestKeyRevealAutomaticCancellation.json.gz", _) => {
+                ("TestKeyRevealAutomaticCancellation", _) => {
                     let want: &[_] = match h {
                         1 => &[5],
                         2 => &[5, 2],
@@ -2526,12 +2509,12 @@ fn request_histories() {
                     );
                     assert_eq!(model.pending.len(), usize::from(matches!(h, 1 | 2 | 4)));
                 }
-                ("TestAllKeyRevealFeeRefunds.json.gz", _) => {
+                ("TestAllKeyRevealFeeRefunds", _) => {
                     assert_eq!(model.records.len(), 16);
                     assert!(model.records.iter().all(|record| record.status == 2));
                     assert!(model.pending.is_empty());
                 }
-                ("TestKeyRevealExpiry.json.gz", 2..=6) => {
+                ("TestKeyRevealExpiry", 2..=6) => {
                     let rotation = &model.records[1];
                     assert_eq!((rotation.pending_since_h, rotation.expires_at_h), (1, 9));
                     assert_eq!(rotation.status, if h < 5 { 5 } else { 2 });
@@ -2555,7 +2538,7 @@ fn request_histories() {
                         assert_eq!(model.timeout, i64::MAX as u64);
                     }
                 }
-                ("TestMaximumKeyRevealExpiryWork.json.gz", 4) => {
+                ("TestMaximumKeyRevealExpiryWork", 4) => {
                     assert!(model.records[1..17].iter().all(|record| record.status == 7));
                     assert!(
                         model.records[17..33]
@@ -2564,7 +2547,7 @@ fn request_histories() {
                     );
                     assert_eq!(model.pending.len(), 16);
                 }
-                ("TestKeyRevealPendingCapacity.json.gz", _) => {
+                ("TestKeyRevealPendingCapacity", _) => {
                     let expected = match h {
                         1..=4 => vec![5; h as usize * 16],
                         5 => [vec![5; 64], vec![1]].concat(),
@@ -2581,7 +2564,7 @@ fn request_histories() {
                     );
                     assert_eq!(model.pending.len(), 16 * h.min(4) as usize);
                 }
-                ("TestNativePayments.json.gz", _) => {
+                ("TestNativePayments", _) => {
                     let m = &model.entities[0];
                     let (active, pending, bid, paid) = [
                         (21100, 0, 19999, 0),
@@ -2606,7 +2589,7 @@ fn request_histories() {
                         assert_eq!((model.records[3].entity, model.records[4].entity), (0, 0));
                     }
                 }
-                ("TestEndBlockRaisedBid.json.gz", 1 | 2) => {
+                ("TestEndBlockRaisedBid", 1 | 2) => {
                     let bidder =
                         &model.entities[r.body.auction().unwrap().bid.sequencer_index as usize];
                     assert_eq!(
@@ -2626,7 +2609,7 @@ fn request_histories() {
                     );
                     assert!(data["Withdrawals"].as_array().unwrap().is_empty());
                 }
-                ("TestFullBlockSystemWork.json.gz", 6) => {
+                ("TestFullBlockSystemWork", 6) => {
                     let limit = rules.execution_parameters.target_gas_limit;
                     assert_eq!(decode_exact::<u64>(header[9]).unwrap(), limit);
                     assert_eq!(decode_exact::<u64>(header[10]).unwrap(), limit);
@@ -2650,10 +2633,10 @@ fn request_histories() {
                             .all(|r| (r.kind, r.status) == (1, 2))
                     );
                 }
-                ("TestFullBlockSystemWork.json.gz", 7) => {
+                ("TestFullBlockSystemWork", 7) => {
                     assert_eq!((model.records.len(), model.records[64].status), (65, 2));
                 }
-                ("TestFullPaymentPrefix.json.gz", 7) => {
+                ("TestFullPaymentPrefix", 7) => {
                     assert_eq!(model.paid, 48);
                     assert!(model.queue.is_empty() && model.heap.is_empty());
                     assert!(model.records[..16].iter().all(|r| r.status == 2));

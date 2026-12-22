@@ -2,7 +2,6 @@
 use super::{Head, ProtocolRules, ProtocolVersion, ReplayRecord, RolePayments, Schedule};
 use alloy_primitives::{Address, B256, Bytes, b256, keccak256};
 use anyhow::Result;
-use flate2::read::GzDecoder;
 use serde_json::Value;
 
 pub struct Release {
@@ -47,8 +46,8 @@ pub fn bytes(field: &Value) -> Result<Bytes> {
 }
 
 pub fn load() -> Result<Release> {
-    let archive = include_bytes!("../../spec/testvectors/schedule-history.json.gz");
-    let data: Value = serde_json::from_reader(GzDecoder::new(&archive[..]))?;
+    let archive = include_bytes!("../../spec/testvectors/schedule-history.json");
+    let data: Value = serde_json::from_slice(archive)?;
     let mut next = ProtocolVersion::V1.rules()?.clone();
     next.protocol_version = ProtocolVersion(2);
     next.enrollment_algorithms = &[];
@@ -70,8 +69,8 @@ pub struct ForkCode {
 }
 
 pub fn predeploy_fork() -> Result<(Release, ForkCode)> {
-    let archive = include_bytes!("../../spec/testvectors/predeploy-fork.json.gz");
-    let data: Value = serde_json::from_reader(GzDecoder::new(&archive[..]))?;
+    let archive = include_bytes!("../../spec/testvectors/predeploy-fork.json");
+    let data: Value = serde_json::from_slice(archive)?;
     let code = ForkCode {
         hub: [
             bytes(&data["HubRuntimes"][0])?,

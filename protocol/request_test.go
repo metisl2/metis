@@ -1,7 +1,6 @@
 package protocol
 
 import (
-	"compress/gzip"
 	"encoding/json"
 	"os"
 	"testing"
@@ -10,21 +9,12 @@ import (
 )
 
 func TestHubPrefixVectors(t *testing.T) {
-	f, err := os.Open("../spec/testvectors/hub-prefix.json.gz")
+	f, err := os.Open("../spec/testvectors/hub-prefix.json")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() {
 		if err := f.Close(); err != nil {
-			t.Error(err)
-		}
-	}()
-	z, err := gzip.NewReader(f)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() {
-		if err := z.Close(); err != nil {
 			t.Error(err)
 		}
 	}()
@@ -37,7 +27,7 @@ func TestHubPrefixVectors(t *testing.T) {
 			Values           [5]uint64
 		}
 	}
-	if err = json.NewDecoder(z).Decode(&rows); err != nil {
+	if err = json.NewDecoder(f).Decode(&rows); err != nil {
 		t.Fatal(err)
 	}
 	for _, row := range rows {

@@ -4,7 +4,7 @@ work=$1
 export METIS_DA_BIN="$PWD/$work/metis-da"
 export METIS_REQUEST_HISTORY_EXPORT="$PWD/$work/vectors" METIS_GENESIS_SOURCE_DIR="$PWD/$work/source"
 go test -count=1 ./node -run '^TestMaximumRecoveryRecords$'
-gzip -dc "$work/vectors/TestMaximumRecoveryRecords.json.gz" > "$work/maximum.json"
+cp "$work/vectors/TestMaximumRecoveryRecords.json" "$work/maximum.json"
 for h in {1..6}; do
   jq -er --argjson h "$h" '.Steps[$h-1].Witness | ltrimstr("0x")' "$work/maximum.json" | xxd -r -p > "$work/history/$h.witness.rlp"
   jq -er --argjson h "$h" '.Steps[$h-1].Record | ltrimstr("0x")' "$work/maximum.json" | xxd -r -p > "$work/history/$h.ssz"

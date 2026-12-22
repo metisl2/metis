@@ -1,8 +1,6 @@
 package l1source
 
 import (
-	"bytes"
-	"compress/gzip"
 	"encoding/json"
 	"errors"
 	"math/big"
@@ -70,7 +68,7 @@ func TestCrossPeriodAnchor(t *testing.T) {
 		t.Fatal(err)
 	}
 	a.LightClient.Checkpoint = common.HexToHash("0x04da30658a7a2c5eb07c67fa903c91b693ac8b7debafe2519c91949ac3db7e77")
-	archive, err := os.ReadFile("../spec/testvectors/committee-transition.json.gz")
+	archive, err := os.ReadFile("../spec/testvectors/committee-transition.json")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -82,21 +80,12 @@ func TestCrossPeriodAnchor(t *testing.T) {
 		{"predecessor signs finality", "invalid Beacon finality signature"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			z, err := gzip.NewReader(bytes.NewReader(archive))
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer func() {
-				if err := z.Close(); err != nil {
-					t.Error(err)
-				}
-			}()
 			var fixture struct {
 				Evidence
 				PriorCommitteeFinality  *syncAggregate
 				NextCommitteeTransition json.RawMessage
 			}
-			if err = json.NewDecoder(z).Decode(&fixture); err != nil {
+			if err := json.Unmarshal(archive, &fixture); err != nil {
 				t.Fatal(err)
 			}
 			e := fixture.Evidence
@@ -151,16 +140,11 @@ func TestCrossPeriodAnchor(t *testing.T) {
 }
 
 func TestGloasInheritedExecution(t *testing.T) {
-	f, err := os.Open("../spec/testvectors/gloas-inherit.json.gz")
+	f, err := os.Open("../spec/testvectors/gloas-inherit.json")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = f.Close() }()
-	z, err := gzip.NewReader(f)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = z.Close() }()
 	var v struct {
 		Evidence
 		Authority                                  Authority
@@ -168,7 +152,7 @@ func TestGloasInheritedExecution(t *testing.T) {
 		ConflictingHeader                          *types.Header
 		WrongDomain                                *syncAggregate
 	}
-	if err = json.NewDecoder(z).Decode(&v); err != nil {
+	if err = json.NewDecoder(f).Decode(&v); err != nil {
 		t.Fatal(err)
 	}
 	if err = json.Unmarshal(v.Parent, &v.Light); err != nil {
@@ -336,17 +320,12 @@ func TestNonzeroGenesisFinalityLeaf(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	raw, err := os.ReadFile(dir + "rejected-committee.json.gz")
+	raw, err := os.ReadFile(dir + "rejected-committee.json")
 	if err != nil {
 		t.Fatal(err)
 	}
-	z, err := gzip.NewReader(bytes.NewReader(raw))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = z.Close() }()
 	var e Evidence
-	if err = json.NewDecoder(z).Decode(&e); err != nil {
+	if err = json.Unmarshal(raw, &e); err != nil {
 		t.Fatal(err)
 	}
 	if len(e.Updates) != 1 {
@@ -375,21 +354,16 @@ func TestNonzeroGenesisFinalityLeaf(t *testing.T) {
 }
 
 func TestPrysmPeriodZeroCommittee(t *testing.T) {
-	raw, err := os.ReadFile("../spec/testvectors/checkpoint-history/prysm-committee.json.gz")
+	raw, err := os.ReadFile("../spec/testvectors/checkpoint-history/prysm-committee.json")
 	if err != nil {
 		t.Fatal(err)
 	}
-	z, err := gzip.NewReader(bytes.NewReader(raw))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = z.Close() }()
 	var sample struct {
 		Authority Authority
 		Evidence  Evidence
 		Update    json.RawMessage
 	}
-	if err := json.NewDecoder(z).Decode(&sample); err != nil {
+	if err := json.Unmarshal(raw, &sample); err != nil {
 		t.Fatal(err)
 	}
 	a := sample.Authority
@@ -414,19 +388,14 @@ func TestPrysmPeriodOneFinality(t *testing.T) {
 		slot             uint64
 		preset           Preset
 	}{
-		{"prysm-period-one.json.gz", "0x3956e3466c246e27ca52cc89f67d56f819414733d4eaade06cec05f4123bbaed", 64, Mainnet},
-		{"minimal/period-one.json.gz", "0x042fd1851ee5a644dae32e2d1b4ba367e1567f6ec50b5838ece8b8d4c6ba7b2f", 32, Minimal},
+		{"prysm-period-one.json", "0x3956e3466c246e27ca52cc89f67d56f819414733d4eaade06cec05f4123bbaed", 64, Mainnet},
+		{"minimal/period-one.json", "0x042fd1851ee5a644dae32e2d1b4ba367e1567f6ec50b5838ece8b8d4c6ba7b2f", 32, Minimal},
 	} {
 		t.Run(string(tc.preset), func(t *testing.T) {
 			raw, err := os.ReadFile(filepath.Join("../spec/testvectors/checkpoint-history", tc.path))
 			if err != nil {
 				t.Fatal(err)
 			}
-			z, err := gzip.NewReader(bytes.NewReader(raw))
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer func() { _ = z.Close() }()
 			var sample struct {
 				Authority Authority
 				Evidence  Evidence
@@ -437,7 +406,7 @@ func TestPrysmPeriodOneFinality(t *testing.T) {
 					ExecutionNumber uint64
 				}
 			}
-			if err := json.NewDecoder(z).Decode(&sample); err != nil {
+			if err := json.Unmarshal(raw, &sample); err != nil {
 				t.Fatal(err)
 			}
 			e := sample.Evidence

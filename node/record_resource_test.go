@@ -1163,7 +1163,7 @@ func TestExecutionHashArchive(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.block(attributedOffer(f, raw, common.Hash{1}))
-	exportExecutionPenalty(t, f, cursor, "wrong-hash.json.gz", consensus.InvalidExecutionHash, false)
+	exportExecutionPenalty(t, f, cursor, "wrong-hash.json", consensus.InvalidExecutionHash, false)
 }
 
 func exportExecutionPenalty(t *testing.T, f *requestHistory, cursor ArchiveCursor, name string, predicate uint8, hashMatches bool) {
@@ -1248,7 +1248,7 @@ func exportExecutionPenalty(t *testing.T, f *requestHistory, cursor ArchiveCurso
 	if err != nil {
 		t.Fatal(err)
 	}
-	checkGzipVector(t, "METIS_EXECUTION_VECTOR_EXPORT", "execution-parameters", name, data)
+	checkVector(t, "METIS_EXECUTION_VECTOR_EXPORT", "execution-parameters", name, data)
 }
 
 func TestSignedOpenParentBudget(t *testing.T) {
@@ -1273,30 +1273,23 @@ func TestSignedOpenParentBudget(t *testing.T) {
 		{"oversized", 2, protocol.InvalidPayload, consensus.InvalidExecutionBlockSize},
 	} {
 		t.Log(tc.fixture, tc.height)
+		name := tc.fixture + ".json"
 		dir := os.Getenv("METIS_REQUEST_HISTORY_EXPORT")
 		if dir == "" {
 			dir = "../spec/testvectors/requests"
 		}
 		if tc.predicate == consensus.InvalidExecutionBlockSize {
+			name += ".gz"
 			dir = os.Getenv("METIS_EXECUTION_VECTOR_EXPORT")
 			if dir == "" {
 				dir = "../spec/testvectors/execution-parameters"
 			}
 		}
-		file, err := os.Open(filepath.Join(dir, tc.fixture+".json.gz"))
-		if err != nil {
-			t.Fatal(err)
-		}
-		reader, err := gzip.NewReader(file)
-		if err != nil {
-			t.Fatal(err)
-		}
 		var v struct {
 			Steps []sample
 			sample
 		}
-		err = json.NewDecoder(reader).Decode(&v)
-		if err := errors.Join(err, reader.Close(), file.Close()); err != nil {
+		if err := json.Unmarshal(readVector(t, filepath.Join(dir, name)), &v); err != nil {
 			t.Fatal(err)
 		}
 		step := v.sample
@@ -1363,5 +1356,5 @@ func TestSignedOpenParentBudget(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	checkGzipVector(t, "METIS_EXECUTION_VECTOR_EXPORT", "execution-parameters", "stale-open.json.gz", data)
+	checkVector(t, "METIS_EXECUTION_VECTOR_EXPORT", "execution-parameters", "stale-open.json.gz", data)
 }

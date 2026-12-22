@@ -873,10 +873,8 @@ mod tests {
         alloy_primitives::Bytes,
         Vec<crate::hub::HubRequest>,
     )> {
-        use flate2::read::GzDecoder;
-        let raw =
-            include_bytes!("../../../spec/testvectors/requests/TestFullBlockSystemWork.json.gz");
-        let history: serde_json::Value = serde_json::from_reader(GzDecoder::new(&raw[..]))?;
+        let raw = include_bytes!("../../../spec/testvectors/requests/TestFullBlockSystemWork.json");
+        let history: serde_json::Value = serde_json::from_slice(raw)?;
         let step = &history["Steps"][5];
         let bytes =
             |v: &serde_json::Value| serde_json::from_value::<alloy_primitives::Bytes>(v.clone());

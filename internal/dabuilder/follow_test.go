@@ -3,7 +3,6 @@ package dabuilder
 import (
 	"bufio"
 	"bytes"
-	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
@@ -18,18 +17,16 @@ import (
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
-	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/rlp"
 	"github.com/ethereum/go-ethereum/rpc"
-
-	"github.com/metisl2/metis/internal/testarchive"
 
 	"github.com/metisl2/metis/chainview"
 	"github.com/metisl2/metis/da"
 	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/jsonfile"
 	preparedapi "github.com/metisl2/metis/internal/prepared"
+	"github.com/metisl2/metis/internal/testarchive"
 	"github.com/metisl2/metis/node"
 	"github.com/metisl2/metis/protocol"
 )
@@ -275,30 +272,15 @@ func TestFollowServesPreparedDuringStartupOutage(t *testing.T) {
 		t.Fatal("settlement target affected full Blob recovery", err)
 	}
 	// A different parent has one durable, unsealed record when the source goes away.
-	file, err := os.Open("spec/testvectors/requests/TestRejectedKeyRevealReplay.json.gz")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = file.Close() }()
-	zipped, err := gzip.NewReader(file)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = zipped.Close() }()
-	var history struct {
-		Steps []struct{ Record hexutil.Bytes }
-	}
-	if err := json.NewDecoder(zipped).Decode(&history); err != nil {
-		t.Fatal(err)
-	}
-	second, err := protocol.DecodeRecord(history.Steps[1].Record)
+	records := testarchive.Records(t, "spec/testvectors/requests/TestRejectedKeyRevealReplay.json")
+	second, err := protocol.DecodeRecord(records[1])
 	if err != nil {
 		t.Fatal(err)
 	}
 	interrupted := errors.New("collection interrupted")
 	_, err = store.Collect(t.Context(), second.Open.Parent, other, v1Schedule, da.CollectionPolicy{Through: 3, MaxWait: time.Second}, func(_ context.Context, h uint64) ([]byte, error) {
 		if h == 2 {
-			return history.Steps[1].Record, nil
+			return records[1], nil
 		}
 		return nil, interrupted
 	})

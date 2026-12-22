@@ -2,7 +2,6 @@ package da
 
 import (
 	"bytes"
-	"compress/gzip"
 	"context"
 	"encoding/binary"
 	"encoding/json"
@@ -15,10 +14,10 @@ import (
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
-	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/klauspost/compress/zstd"
 
+	"github.com/metisl2/metis/internal/testarchive"
 	"github.com/metisl2/metis/protocol"
 )
 
@@ -273,28 +272,13 @@ func checkSegmentVector(t *testing.T, name string, value []byte) {
 // Exercise both carrier choices on the largest signed Record, including the
 // recovery notice. The recovered bytes must identify the very same liability.
 func TestMaximumRecoveryCarriers(t *testing.T) {
-	file, err := os.Open("../spec/testvectors/requests/TestMaximumRecoveryRecords.json.gz")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = file.Close() }()
-	zipped, err := gzip.NewReader(file)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = zipped.Close() }()
-	var vector struct {
-		Steps []struct{ Record hexutil.Bytes }
-	}
-	if err = json.NewDecoder(zipped).Decode(&vector); err != nil {
-		t.Fatal(err)
-	}
-	raw := vector.Steps[len(vector.Steps)-1].Record
+	records := testarchive.Records(t, "../spec/testvectors/requests/TestMaximumRecoveryRecords.json")
+	raw := records[len(records)-1]
 	if len(raw) != 1059946 {
 		t.Fatalf("maximum record: %d", len(raw))
 	}
-	for _, step := range vector.Steps {
-		record, err := protocol.DecodeRecord(step.Record)
+	for _, wire := range records {
+		record, err := protocol.DecodeRecord(wire)
 		if err != nil {
 			t.Fatal(err)
 		}

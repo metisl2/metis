@@ -1,5 +1,7 @@
 #[path = "../../test-support/archive.rs"]
 mod archive;
+#[path = "../../test-support/history.rs"]
+mod history;
 use alloy_primitives::{B256, Bytes};
 use alloy_rlp::{Header, PayloadView, decode_exact, encode};
 use anyhow::{Context, Result, ensure};
@@ -11,7 +13,7 @@ use metis_protocol::normal::{
     INVALID_EXECUTION_BLOCK_SIZE, INVALID_EXECUTION_HASH, Input, ReplayRecord,
 };
 use ssz::Decode;
-use std::{path::Path, process::Command};
+use std::path::Path;
 
 fn rlp_list(mut raw: &[u8]) -> Result<Vec<&[u8]>> {
     let PayloadView::List(items) = Header::decode_raw(&mut raw)? else {
@@ -36,26 +38,29 @@ fn encode_raw_list(items: &[&[u8]]) -> Vec<u8> {
 
 #[test]
 fn oversized_execution_block() -> Result<()> {
-    check_execution_penalty("oversized", INVALID_EXECUTION_BLOCK_SIZE, true)
+    check_execution_penalty("oversized.json.gz", INVALID_EXECUTION_BLOCK_SIZE, true)
 }
 
 #[test]
 fn oversized_wrong_hash_archive() -> Result<()> {
-    check_execution_penalty("oversized-wrong-hash", INVALID_EXECUTION_BLOCK_SIZE, false)
+    check_execution_penalty(
+        "oversized-wrong-hash.json.gz",
+        INVALID_EXECUTION_BLOCK_SIZE,
+        false,
+    )
 }
 
 #[test]
 fn wrong_hash_archive() -> Result<()> {
-    check_execution_penalty("wrong-hash", INVALID_EXECUTION_HASH, false)
+    check_execution_penalty("wrong-hash.json", INVALID_EXECUTION_HASH, false)
 }
 
 fn execution_vector(name: &str) -> Result<serde_json::Value> {
-    let file = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
-        "../../spec/testvectors/execution-parameters/{name}.json.gz"
-    ));
-    let output = Command::new("gzip").arg("-dc").arg(file).output()?;
-    ensure!(output.status.success(), "cannot read execution fixture");
-    Ok(serde_json::from_slice(&output.stdout)?)
+    history::read(
+        &Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../spec/testvectors/execution-parameters")
+            .join(name),
+    )
 }
 
 fn check_execution_penalty(name: &str, predicate: u8, hash_matches: bool) -> Result<()> {
@@ -139,7 +144,7 @@ fn check_execution_penalty(name: &str, predicate: u8, hash_matches: bool) -> Res
 
 #[test]
 fn signed_open_parent_budget() -> Result<()> {
-    let fixtures = execution_vector("stale-open")?;
+    let fixtures = execution_vector("stale-open.json.gz")?;
     let samples = fixtures.as_array().unwrap();
     let expected = [(1, 0), (2, 0), (3, 1), (3, 2), (3, 3), (3, 4), (3, 5)];
     assert_eq!(samples.len(), expected.len());
@@ -722,26 +727,9 @@ fn check_key_reveal_classifier(r: &ReplayRecord, input: Input, witness: &[u8]) -
 #[test]
 fn request_histories() -> Result<()> {
     use anyhow::Context;
-    let dir = std::env::var_os("METIS_REQUEST_HISTORY_DIR")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| {
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../spec/testvectors/requests")
-        });
-    let mut paths = std::fs::read_dir(&dir)?.collect::<std::io::Result<Vec<_>>>()?;
-    if std::env::var_os("METIS_REQUEST_HISTORY_DIR").is_none() {
-        paths.extend(
-            std::fs::read_dir(dir.with_file_name("production"))?
-                .collect::<std::io::Result<Vec<_>>>()?,
-        );
-    }
-    for entry in paths {
-        let path = entry.path();
-        if path.extension().is_none_or(|ext| ext != "gz") {
-            continue;
-        }
-        let output = Command::new("gzip").arg("-dc").arg(&path).output()?;
-        ensure!(output.status.success(), "cannot read {}", path.display());
-        let history: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+    let directory = std::env::var_os("METIS_REQUEST_HISTORY_DIR").map(Into::into);
+    for (name, path) in history::cases(directory)? {
+        let history = history::read(&path)?;
         let authority: serde_json::Value =
             serde_json::from_str(include_str!("../../../spec/genesis/authority.json"))?;
         let evidence: serde_json::Value =
@@ -753,31 +741,31 @@ fn request_histories() -> Result<()> {
         let mut head = genesis_head(&history["Genesis"], start.time)?;
         let execution_genesis = history["ExecutionGenesis"].as_u64().unwrap_or(0);
         head.e = execution_genesis;
-        let name = path.file_name().unwrap();
-        let fee_lifecycle = name == "TestKeyRevealFeeLifecycle.json.gz";
-        let deferred_admission = name == "TestKeyRevealDAFeeBeforeAdmission.json.gz";
-        let maximum_fee_work = name == "TestMaximumKeyRevealFeeWork.json.gz";
-        let fee_repricing = name == "TestKeyRevealPricingAfterConsensusOnly.json.gz";
-        let escrow_coinbase = name == "TestKeyRevealEscrowCoinbase.json.gz";
-        let auto_cancel = name == "TestKeyRevealAutomaticCancellation.json.gz";
-        let all_fee_refunds = name == "TestAllKeyRevealFeeRefunds.json.gz";
-        let pending_capacity = name == "TestKeyRevealPendingCapacity.json.gz";
-        let expiry = name == "TestKeyRevealExpiry.json.gz";
-        let seeded = name == "TestSeededKeyRevealDifferential.json.gz";
-        let maximum_expiry = name == "TestMaximumKeyRevealExpiryWork.json.gz";
-        let cold = name == "cold.json.gz";
-        let mixed = name == "mixed.json.gz" || name == "reentry.json.gz";
-        let (expiry_height, self_expiry) = match name.to_str() {
-            Some("expiry-self.json.gz") => (8, true),
-            Some("expiry-auction.json.gz") => (8, false),
-            Some("withdrawals-expiry-self.json.gz") => (10, true),
-            Some("withdrawals-expiry-auction.json.gz") => (10, false),
+        let name = name.as_str();
+        let fee_lifecycle = name == "TestKeyRevealFeeLifecycle";
+        let deferred_admission = name == "TestKeyRevealDAFeeBeforeAdmission";
+        let maximum_fee_work = name == "TestMaximumKeyRevealFeeWork";
+        let fee_repricing = name == "TestKeyRevealPricingAfterConsensusOnly";
+        let escrow_coinbase = name == "TestKeyRevealEscrowCoinbase";
+        let auto_cancel = name == "TestKeyRevealAutomaticCancellation";
+        let all_fee_refunds = name == "TestAllKeyRevealFeeRefunds";
+        let pending_capacity = name == "TestKeyRevealPendingCapacity";
+        let expiry = name == "TestKeyRevealExpiry";
+        let seeded = name == "TestSeededKeyRevealDifferential";
+        let maximum_expiry = name == "TestMaximumKeyRevealExpiryWork";
+        let cold = name == "cold";
+        let mixed = name == "mixed" || name == "reentry";
+        let (expiry_height, self_expiry) = match name {
+            "expiry-self" => (8, true),
+            "expiry-auction" => (8, false),
+            "withdrawals-expiry-self" => (10, true),
+            "withdrawals-expiry-auction" => (10, false),
             _ => (0, false),
         };
         let check_go_auth_roots = expiry_height != 0
             || cold
             || mixed
-            || name == "TestExecutionGovernance.json.gz"
+            || name == "TestExecutionGovernance"
             || fee_lifecycle
             || deferred_admission
             || maximum_fee_work
@@ -809,14 +797,14 @@ fn request_histories() -> Result<()> {
         let mut range =
             replay::RangeReplay::from_genesis(head, identity, None, authority, &evidence)
                 .with_context(|| format!("{} Genesis", path.display()))?;
-        let key_reveal_history = path.file_name().unwrap() == "TestInvalidKeyReveal.json.gz";
+        let key_reveal_history = name == "TestInvalidKeyReveal";
         for step in history["Steps"].as_array().context("missing steps")? {
             let raw =
                 |key: &str| -> Result<Bytes> { Ok(serde_json::from_value(step[key].clone())?) };
             let record = raw("Record")?;
             let r = ReplayRecord::from_ssz_bytes(&record).unwrap();
             let witness = raw("Witness")?;
-            let recommitted = name == "TestRecommittedBeneficiary.json.gz" && r.header.height == 2;
+            let recommitted = name == "TestRecommittedBeneficiary" && r.header.height == 2;
             let (header, requests) = if recommitted {
                 use ssz::Encode;
                 let parent = range.head().clone();
@@ -882,9 +870,7 @@ fn request_histories() -> Result<()> {
                 );
                 assert_eq!(range.head(), &parent);
             }
-            if path.file_name().unwrap() == "TestRejectedKeyRevealReplay.json.gz"
-                && r.header.height == 3
-            {
+            if name == "TestRejectedKeyRevealReplay" && r.header.height == 3 {
                 assert_eq!(
                     (r.header.kind, r.body.predicate()),
                     (3, metis_protocol::normal::INVALID_KEY_REVEAL)
@@ -918,7 +904,7 @@ fn request_histories() -> Result<()> {
                 );
                 assert_eq!(range.head(), &parent);
             }
-            if path.file_name().unwrap() == "TestBlockHashWitness.json.gz" && r.header.height == 4 {
+            if name == "TestBlockHashWitness" && r.header.height == 4 {
                 let mut sections = rlp_list(&witness)?;
                 let mut el = rlp_list(sections[3])?;
                 let headers = rlp_list(el[0])?;
@@ -1153,7 +1139,7 @@ fn request_histories() -> Result<()> {
                 assert_eq!(serde_json::to_value(deposits)?, expected["Deposits"]);
                 assert_eq!(effects.root.0, r.header.consensus_root);
             }
-            if name == "TestWeightedWinnerGovernance.json.gz" && r.header.height == 6 {
+            if name == "TestWeightedWinnerGovernance" && r.header.height == 6 {
                 // The opening contains the 64 registered members and member 50
                 // for its outstanding principal. No unrelated history is needed.
                 let mut sections = rlp_list(&witness)?;
@@ -1197,7 +1183,7 @@ fn request_histories() -> Result<()> {
                 assert_eq!(err.to_string(), "missing historical member row");
                 assert_eq!(range.head(), &parent);
             }
-            if name == "TestCreationMinBond.json.gz" {
+            if name == "TestCreationMinBond" {
                 use metis_protocol::native::KeyRevealFeeAction::{Admit, Reject, Settle};
                 let effects = native_effects(&r, &witness, &requests)?;
                 let deposits = effects
@@ -1228,7 +1214,7 @@ fn request_histories() -> Result<()> {
                     _ => unreachable!(),
                 }
             }
-            if name == "TestIdentityUpdateLimit.json.gz" && r.header.height == 5 {
+            if name == "TestIdentityUpdateLimit" && r.header.height == 5 {
                 let effects = native_effects(&r, &witness, &requests)?;
                 assert_eq!(effects.withdrawals.len(), 16);
                 assert_eq!(effects.identities.len(), 48);
@@ -1245,16 +1231,13 @@ fn request_histories() -> Result<()> {
                 .with_context(|| format!("{} H{}", path.display(), r.header.height))?;
             let elapsed = started.elapsed();
             if matches!(
-                (name.to_str(), r.header.height),
-                (
-                    Some("TestMaximumRecoveryNormal.json.gz" | "TestEmptyRegistration.json.gz"),
-                    1
-                ) | (
-                    Some(
-                        "TestFullBlockSystemWork.json.gz" | "TestWeightedWinnerGovernance.json.gz"
-                    ),
-                    6
-                ) | (Some("TestIdentityUpdateLimit.json.gz"), 5)
+                (name, r.header.height),
+                ("TestMaximumRecoveryNormal" | "TestEmptyRegistration", 1)
+                    | (
+                        "TestFullBlockSystemWork" | "TestWeightedWinnerGovernance",
+                        6
+                    )
+                    | ("TestIdentityUpdateLimit", 5)
             ) {
                 let sections = metis_protocol::normal::WitnessSections::decode(&witness)?;
                 let frontier = sections.native_frontier;
@@ -1262,7 +1245,7 @@ fn request_histories() -> Result<()> {
                 let members = rlp_list(sections.native_table)?.len() - 1;
                 eprintln!(
                     "{} H{} signed replay {elapsed:?}, Witness {} B, {} members, Frontier {} B, {} leaves",
-                    name.to_string_lossy(),
+                    name,
                     r.header.height,
                     witness.len(),
                     members,
@@ -1270,7 +1253,7 @@ fn request_histories() -> Result<()> {
                     leaves
                 );
             }
-            if name == "TestEndBlockRaisedBid.json.gz" && r.header.height == 2 {
+            if name == "TestEndBlockRaisedBid" && r.header.height == 2 {
                 let effects = native_effects(&r, &witness, &requests)?;
                 assert!(signed.as_ref().unwrap().results.is_empty());
                 assert!(requests.is_empty() && effects.withdrawals.is_empty());
@@ -1280,7 +1263,7 @@ fn request_histories() -> Result<()> {
                     (1, 0)
                 );
             }
-            if name == "TestWeightedWinnerGovernance.json.gz" && r.header.height == 7 {
+            if name == "TestWeightedWinnerGovernance" && r.header.height == 7 {
                 let effects = native_effects(&r, &witness, &requests)?;
                 assert_eq!(
                     (effects.rewards.fixed_gwei, effects.rewards.bid_gwei),
@@ -1572,14 +1555,9 @@ fn unsigned_state_replays_and_binds_historical_roles() -> Result<()> {
         },
     };
     use ssz::Encode;
-    let output = Command::new("gzip")
-        .args([
-            "-dc",
-            "../../spec/testvectors/requests/TestMaximumRecoveryRecords.json.gz",
-        ])
-        .output()?;
-    ensure!(output.status.success(), "could not read recovery fixture");
-    let history: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+    let history = history::read(Path::new(
+        "../../spec/testvectors/requests/TestMaximumRecoveryRecords.json",
+    ))?;
     let fixture: serde_json::Value = serde_json::from_str(include_str!(
         "../../../spec/testvectors/da/signature-public-values.json"
     ))?;
@@ -2354,18 +2332,8 @@ fn source_normals() -> Result<()> {
 
 #[test]
 fn source_update_fees() -> Result<()> {
-    let output = Command::new("gzip")
-        .arg("-dc")
-        .arg(
-            Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../spec/testvectors/source-update-fees.json.gz"),
-        )
-        .output()?;
-    ensure!(output.status.success(), "could not read source fee vector");
-    source_replay(
-        "source-history.tar.gz",
-        Some(&serde_json::from_slice(&output.stdout)?),
-    )
+    let fees = history::read(Path::new("../../spec/testvectors/source-update-fees.json"))?;
+    source_replay("source-history.tar.gz", Some(&fees))
 }
 
 fn source_replay(sample: &str, fees: Option<&serde_json::Value>) -> Result<()> {

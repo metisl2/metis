@@ -1,1 +1,36 @@
-{"ProtocolVersion":1,"PreRoot":"0xdc2e3bddd5bbaf3112ac78329dcd677fc51f6df8a727dc1971e5f255f1f55fc1","ChainID":761001,"Number":7,"Slot":8,"Timestamp":1797914183,"GasLimit":60000000,"BaseFee":393222342,"ExcessBlobGas":0,"DAPrice":224,"Coinbase":"0xf7edc8fa1ecc32967f827c9043fcae6ba73afa5c","Treasury":"0x4200000000000000000000000000000000001102","OperationsVault":"0x4200000000000000000000000000000000001103","PostRoot":"0xb5fdc698e7f6b4febb2a4b2aa9f3a1333f502c379edb8bfa7712c2a0708fbcbb","Results":[{"TxHash":"0xa2ca7fb69f26cefc65d879089c2f8f8b77f0c2b0c5e7a39398ddfdb0b46689ea","PostRoot":"0x270ae480781abaf007e3019b946620dbedd615d4b46e4a13e00fdfadbb8a2fb3","ReceiptHash":"0xe49d8c9d6453d569a558e4b9233937af4951acd47eb80daf57060ae55ce8a826","Success":true,"GasUsed":127586,"CumulativeGasUsed":127586},{"TxHash":"0x05912f97b1e6726abaf54aeda527595914575bdf75103e3d616e1a6d2632bc8f","PostRoot":"0xb5fdc698e7f6b4febb2a4b2aa9f3a1333f502c379edb8bfa7712c2a0708fbcbb","ReceiptHash":"0x9d89ecd7759b020e2f2964a3b1f33b8fb00ae157ea403c97e69620ebe583a740","Success":true,"GasUsed":127586,"CumulativeGasUsed":255172}],"ExecutionGas":59332,"StateGas":195840}
+{
+  "ProtocolVersion": 1,
+  "PreRoot": "0xdc2e3bddd5bbaf3112ac78329dcd677fc51f6df8a727dc1971e5f255f1f55fc1",
+  "ChainID": 761001,
+  "Number": 7,
+  "Slot": 8,
+  "Timestamp": 1797914183,
+  "GasLimit": 60000000,
+  "BaseFee": 393222342,
+  "ExcessBlobGas": 0,
+  "DAPrice": 224,
+  "Coinbase": "0xf7edc8fa1ecc32967f827c9043fcae6ba73afa5c",
+  "Treasury": "0x4200000000000000000000000000000000001102",
+  "OperationsVault": "0x4200000000000000000000000000000000001103",
+  "PostRoot": "0xb5fdc698e7f6b4febb2a4b2aa9f3a1333f502c379edb8bfa7712c2a0708fbcbb",
+  "Results": [
+    {
+      "TxHash": "0xa2ca7fb69f26cefc65d879089c2f8f8b77f0c2b0c5e7a39398ddfdb0b46689ea",
+      "PostRoot": "0x270ae480781abaf007e3019b946620dbedd615d4b46e4a13e00fdfadbb8a2fb3",
+      "ReceiptHash": "0xe49d8c9d6453d569a558e4b9233937af4951acd47eb80daf57060ae55ce8a826",
+      "Success": true,
+      "GasUsed": 127586,
+      "CumulativeGasUsed": 127586
+    },
+    {
+      "TxHash": "0x05912f97b1e6726abaf54aeda527595914575bdf75103e3d616e1a6d2632bc8f",
+      "PostRoot": "0xb5fdc698e7f6b4febb2a4b2aa9f3a1333f502c379edb8bfa7712c2a0708fbcbb",
+      "ReceiptHash": "0x9d89ecd7759b020e2f2964a3b1f33b8fb00ae157ea403c97e69620ebe583a740",
+      "Success": true,
+      "GasUsed": 127586,
+      "CumulativeGasUsed": 255172
+    }
+  ],
+  "ExecutionGas": 59332,
+  "StateGas": 195840
+}

@@ -124,7 +124,10 @@ func (f *requestHistory) vector() {
 	if f.t.Failed() {
 		return
 	}
-	name := f.t.Name() + ".json.gz"
+	name := f.t.Name() + ".json"
+	if f.t.Name() == "TestMaximumCountPenalty" {
+		name += ".gz"
+	}
 	data, err := json.Marshal(struct {
 		Manifest         *genesis.Manifest `json:",omitempty"`
 		Genesis          genesis.Commitments
@@ -134,49 +137,63 @@ func (f *requestHistory) vector() {
 	if err != nil {
 		f.t.Fatal(err)
 	}
-	checkGzipVector(f.t, "METIS_REQUEST_HISTORY_EXPORT", "requests", name, data)
+	checkVector(f.t, "METIS_REQUEST_HISTORY_EXPORT", "requests", name, data)
 }
 
-func checkGzipVector(t *testing.T, exportEnv, category, name string, data []byte) {
+func checkVector(t *testing.T, exportEnv, category, name string, data []byte) {
 	t.Helper()
+	if filepath.Ext(name) == ".json" {
+		var formatted bytes.Buffer
+		if err := json.Indent(&formatted, data, "", "  "); err != nil {
+			t.Fatal(err)
+		}
+		formatted.WriteByte('\n')
+		data = formatted.Bytes()
+	}
 	if dir := os.Getenv(exportEnv); dir != "" {
 		if err := os.MkdirAll(dir, 0755); err != nil {
 			t.Fatal(err)
 		}
-		out, err := os.Create(filepath.Join(dir, name))
-		if err != nil {
-			t.Fatal(err)
+		if filepath.Ext(name) == ".gz" {
+			var packed bytes.Buffer
+			w := gzip.NewWriter(&packed)
+			if _, err := w.Write(data); err != nil {
+				t.Fatal(err)
+			}
+			if err := w.Close(); err != nil {
+				t.Fatal(err)
+			}
+			data = packed.Bytes()
 		}
-		w := gzip.NewWriter(out)
-		if _, err = w.Write(data); err != nil {
-			t.Fatal(err)
-		}
-		if err = w.Close(); err != nil {
-			t.Fatal(err)
-		}
-		if err = out.Close(); err != nil {
+		if err := os.WriteFile(filepath.Join(dir, name), data, 0644); err != nil {
 			t.Fatal(err)
 		}
 		return
 	}
-	in, err := os.Open(filepath.Join("../spec/testvectors", category, name))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() {
-		if err := in.Close(); err != nil {
-			t.Error(err)
-		}
-	}()
-	z, err := gzip.NewReader(in)
-	if err != nil {
-		t.Fatal(err)
-	}
-	want, err := io.ReadAll(z)
-	if err != nil || !bytes.Equal(want, data) {
-		t.Fatal("compressed test vector differs", err)
+	if !bytes.Equal(readVector(t, filepath.Join("../spec/testvectors", category, name)), data) {
+		t.Fatalf("test vector %s differs", name)
 	}
 }
+
+func readVector(t *testing.T, path string) []byte {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if filepath.Ext(path) == ".gz" {
+		z, err := gzip.NewReader(bytes.NewReader(data))
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err = io.ReadAll(z)
+		if err := errors.Join(err, z.Close()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return data
+}
+
 func (f *requestHistory) rpcClient() *rpc.Client {
 	f.t.Helper()
 	pool, err := txpool.New(f.replica.InstalledView, new(uint64(1)))

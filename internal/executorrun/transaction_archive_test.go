@@ -2,7 +2,6 @@ package executorrun
 
 import (
 	"bytes"
-	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
@@ -75,21 +74,16 @@ func (*unattributedChain) SendTransaction(context.Context, *types.Transaction) e
 // TestProductionFeeBudget keeps H1 installed while the sole Sequencer leaves
 // Jail and a later execution version changes the cost of the same envelope.
 func TestProductionFeeBudget(t *testing.T) {
-	file, err := os.Open("../../spec/testvectors/production/mixed.json.gz")
+	file, err := os.Open("../../spec/testvectors/production/mixed.json")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = file.Close() }()
-	reader, err := gzip.NewReader(file)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = reader.Close() }()
 	var history struct {
 		Manifest json.RawMessage
 		Steps    []struct{ Record hexutil.Bytes }
 	}
-	if err := json.NewDecoder(reader).Decode(&history); err != nil {
+	if err := json.NewDecoder(file).Decode(&history); err != nil {
 		t.Fatal(err)
 	}
 	path := filepath.Join(t.TempDir(), "manifest.json")

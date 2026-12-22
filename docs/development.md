@@ -191,6 +191,23 @@ The runtime check compares compiled Hub, DepositEscrow and OperationsVault bytec
 
 ### Signature and history fixtures
 
+Use two-space indentation for plain JSON in [spec/testvectors](../spec/testvectors). End new files with a newline. Preserve the exact bytes of existing migration inputs such as `state-delta.json`, whose digest is recorded in the manifest. Four large boundary cases use compact JSON compressed with gzip.
+
+- [Maximum transaction count penalty](../spec/testvectors/requests/TestMaximumCountPenalty.json.gz)
+- [Oversized block](../spec/testvectors/execution-parameters/oversized.json.gz)
+- [Oversized block with an incorrect hash](../spec/testvectors/execution-parameters/oversized-wrong-hash.json.gz)
+- [Stale Open budgets](../spec/testvectors/execution-parameters/stale-open.json.gz)
+
+The refresh script selects signed request histories by Go test name (`requests/Test*.json` and `requests/Test*.json.gz`). The [KeyReveal commitment](../spec/testvectors/requests/key-reveal-commitment.json) has its own generator. Go compares formatted JSON bytes for plain histories and decompressed bytes for gzip histories. To check both formats against the development Genesis after building the contracts, run the following with the export variables unset.
+
+```sh
+go test -count=1 ./node -run '^Test(NativePayments|MaximumCountPenalty|ExecutionBlockSize|ExecutionHashArchive|SignedOpenParentBudget)$'
+cargo test --locked -p metis-protocol --test consensus requests::request_histories -- --exact
+cargo test --locked -p metis-execution-stf --test normal request_histories -- --exact
+```
+
+Both Rust tests replay the request and production histories by default. Set `METIS_REQUEST_HISTORY_DIR` for the execution STF test to replay only the histories in a selected directory.
+
 The offline refresh includes the [mixed production histories](../spec/testvectors/production). To rebuild just those fixtures, run the following after building the contracts. Check the authenticated parent, per-height signature counts and final roots in both implementations before accepting them.
 
 ```sh
@@ -205,7 +222,7 @@ The offline refresh also exports two empty-roster proofs and one index exhaustio
 ```sh
 vectors=$(mktemp -d)
 METIS_COMBINED_EXPORT="$vectors" go test -count=1 ./node -run '^Test(ValidatorColdStart|EmptyRegistration|ValidatorIndexExhaustion)$'
-for name in fresh.qualification.json empty.qualification.json index-exhausted.json.gz
+for name in fresh.qualification.json empty.qualification.json index-exhausted.json
 do
   cmp "$vectors/$name" "spec/testvectors/origin-queue-minbond/$name"
 done
@@ -254,7 +271,7 @@ node spec/testvectors/scripts/native-signatures.mjs | cmp - spec/testvectors/nat
 
 Work in an isolated checkout before replacing approved fixtures. `node tools/genesis/refresh-history.js --offline` uses archived L1 inputs and rewrites the development Genesis outputs, signed histories, MinBond and combined origin/queue/qualification samples. It also exports the source history’s L1Origin intervals and both full-block and state-block intervals, their over-budget transactions, public values and NORMAL inputs. Compare the regenerated outputs against the approved inputs before publishing. Rebuild the KeyReveal sidecar after refreshing the signature vector with `node spec/testvectors/scripts/key-reveal-commitment.mjs > spec/testvectors/requests/key-reveal-commitment.json`. Rebuild the independent auction cases with `node spec/testvectors/scripts/weighted-bids.mjs`. After refreshing signed histories, run `bash tools/genesis/refresh-da.sh` to rebuild the dependent single-Blob and two-Blob carriers, the three single-version backlog publications, and the signature journal and transport fixture. Refresh the execution-configuration and additional fresh Genesis references with `METIS_REFRESH_EXECUTION_CONFIG_VECTOR=1 METIS_REFRESH_FRESH_GENESIS_REFERENCE=1 go test -count=1 ./genesis -run '^Test(ExecutionConfigurationCommitment|FreshGenesisReference)$'`. Recompute the public network identity with `node spec/testvectors/scripts/public-wire.mjs > spec/testvectors/public-wire.json`. Rebuild the Hub prefix vector with `node spec/testvectors/scripts/hub-prefix.mjs`. See [signed history regeneration](../tools/genesis/refresh-history.js).
 
-Regenerate the signed [schedule history](../spec/testvectors/schedule-history.json.gz) after changes to Genesis or the auction encoding. The export uses the same installed V1 directory across the test activation. Compare the two signed records and replay the resulting archive in Rust.
+Regenerate the signed [schedule history](../spec/testvectors/schedule-history.json) after changes to Genesis or the auction encoding. The export uses the same installed V1 directory across the test activation. Compare the two signed records and replay the resulting archive in Rust.
 
 ```sh
 METIS_SCHEDULE_HISTORY_EXPORT="$PWD/spec/testvectors" go test -count=1 ./node -run '^TestInstalledScheduleExtension$'
@@ -267,7 +284,7 @@ cargo test --locked -p metis-protocol -p metis-execution-stf --lib installed_sch
 
 The [Go execution release](../execution/upgrade.go) keeps the network schedule and compiled predeploy logic together across node startup, replay and estimation. Genesis files and Witnesses contain no executable upgrade instructions. Both Go and [Rust](../crates/execution-stf/src/normal.rs) check all due transitions without candidate access, then apply the selected steps in order. A step can replace code and issue SYSTEM calls independently through `PredeployState`. Each step must leave the approved code at both addresses.
 
-After a deliberate fixture change, inspect the compiled layout and deployed bytecode before updating either expectation. Keep production V1 unchanged. Regenerate the [signed H1–H5 archive](../spec/testvectors/predeploy-fork.json.gz) from Fresh Genesis, then check it without the export variable and replay it in Rust.
+After a deliberate fixture change, inspect the compiled layout and deployed bytecode before updating either expectation. Keep production V1 unchanged. Regenerate the [signed H1–H5 archive](../spec/testvectors/predeploy-fork.json) from Fresh Genesis, then check it without the export variable and replay it in Rust.
 
 ```sh
 make contracts-build

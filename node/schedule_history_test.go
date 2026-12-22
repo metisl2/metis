@@ -59,5 +59,5 @@ func checkScheduleHistory(t *testing.T, n *Node, valDir string, heads ...protoco
 	if err != nil {
 		t.Fatal(err)
 	}
-	checkGzipVector(t, "METIS_SCHEDULE_HISTORY_EXPORT", "", "schedule-history.json.gz", data)
+	checkVector(t, "METIS_SCHEDULE_HISTORY_EXPORT", "", "schedule-history.json", data)
 }

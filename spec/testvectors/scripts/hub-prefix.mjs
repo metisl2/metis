@@ -1,10 +1,9 @@
 // Pack a Solidity-exported top-up and independently encoded unsupported kinds.
-import { readFileSync, writeFileSync } from "node:fs";
-import { gzipSync, gunzipSync } from "node:zlib";
+import { writeFileSync } from "node:fs";
+import { readVector } from "./reference.mjs";
 import { decodeAbiParameters, encodeAbiParameters, parseAbiParameters } from "viem";
 
-const history = new URL("../requests/TestNativePayments.json.gz", import.meta.url);
-const raw = JSON.parse(gunzipSync(readFileSync(history))).Steps[0].Requests[0];
+const raw = readVector("requests/TestNativePayments.json").Steps[0].Requests[0];
 const prefix = parseAbiParameters("bytes[]");
 const [[exportedTopUp]] = decodeAbiParameters(prefix, "0x" + raw.slice(4));
 const pack = (...items) => encodeAbiParameters(prefix, [items]);
@@ -54,9 +53,5 @@ const cases = [
   ["17 items", pack(...Array(17).fill("0x")), "oversized Hub prefix"],
   ["one byte over budget", "0x" + "00".repeat(9281), "hub output exceeds byte budget"],
 ];
-writeFileSync(
-  new URL("../hub-prefix.json.gz", import.meta.url),
-  gzipSync(
-    JSON.stringify(cases.map(([name, data, error, request]) => ({ name, data, error, request }))),
-  ),
-);
+const rows = cases.map(([name, data, error, request]) => ({ name, data, error, request }));
+writeFileSync(new URL("../hub-prefix.json", import.meta.url), JSON.stringify(rows, null, 2) + "\n");

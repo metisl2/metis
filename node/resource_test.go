@@ -303,16 +303,7 @@ func testOriginRingCandidate(t *testing.T, f *requestHistory, combined bool) {
 			{"queue", mustResourceJSON(t, queue)}, {"origin", mustResourceJSON(t, interval)}, {"qualification", mustResourceJSON(t, qualification)},
 		} {
 			name := strconv.FormatUint(n.head.H+1, 10) + "." + sample.name + ".json"
-			if dir := os.Getenv("METIS_COMBINED_EXPORT"); dir != "" {
-				if err := os.WriteFile(filepath.Join(dir, name), sample.value, 0600); err != nil {
-					t.Fatal(err)
-				}
-			} else {
-				data, err := os.ReadFile(filepath.Join("../spec/testvectors/origin-queue-minbond", name))
-				if err != nil || !bytes.Equal(data, sample.value) {
-					t.Fatal("combined witness differs", name, err)
-				}
-			}
+			checkVector(t, "METIS_COMBINED_EXPORT", "origin-queue-minbond", name, sample.value)
 		}
 		start := n.native.ConsumedSequence
 		if native.Tree.Root() != control.Tree.Root() || native.ConsumedSequence != start+protocol.MaxRequestPrefix || len(full.ExecutionRequests) != 1 || full.State.GetBalance(frozen.Escrow).CmpUint64(params.GWei) != 0 {

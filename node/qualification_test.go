@@ -1,8 +1,6 @@
 package node
 
 import (
-	"bytes"
-	"compress/gzip"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -30,7 +28,7 @@ func qualificationParents(t testing.TB, visit func(uint64, uint64, *Node)) {
 	if dir == "" {
 		dir = "../spec/testvectors/requests"
 	}
-	file, err := os.Open(filepath.Join(dir, "TestPermanentSequencers.json.gz"))
+	file, err := os.Open(filepath.Join(dir, "TestPermanentSequencers.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -39,17 +37,8 @@ func qualificationParents(t testing.TB, visit func(uint64, uint64, *Node)) {
 			t.Error(err)
 		}
 	}()
-	gzipReader, err := gzip.NewReader(file)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() {
-		if err := gzipReader.Close(); err != nil {
-			t.Error(err)
-		}
-	}()
 	var vector struct{ Steps []requestStep }
-	if err := json.NewDecoder(gzipReader).Decode(&vector); err != nil {
+	if err := json.NewDecoder(file).Decode(&vector); err != nil {
 		t.Fatal(err)
 	}
 	if len(vector.Steps) < 7 {
@@ -83,31 +72,13 @@ func TestMinBondIntervals(t *testing.T) {
 		if len(sample.Witness.Registered) != 16 || p.PreRoot != p.PostRoot || height == 5 && len(p.Active) != 16 || height == 7 && len(p.Active) != 2 || common.Hash(p.PreRoot) != n.Head().ConsensusRoot {
 			t.Fatal("wrong signed MinBond transition", p)
 		}
-		raw, err := json.Marshal(sample)
+		name := strconv.FormatUint(height, 10)
+		checkVector(t, "METIS_MINBOND_EXPORT", "minbond-interval", name+".json", mustResourceJSON(t, sample))
+		public, err := json.Marshal(p)
 		if err != nil {
 			t.Fatal(err)
 		}
-		filename := strconv.FormatUint(height, 10) + ".json"
-		if dir := os.Getenv("METIS_MINBOND_EXPORT"); dir != "" {
-			if err := os.WriteFile(filepath.Join(dir, filename), raw, 0600); err != nil {
-				t.Fatal(err)
-			}
-			public, err := json.MarshalIndent(p, "", "  ")
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := os.WriteFile(filepath.Join(dir, strconv.FormatUint(height, 10)+".public.json"), append(public, '\n'), 0600); err != nil {
-				t.Fatal(err)
-			}
-		} else {
-			want, err := os.ReadFile(filepath.Join("../spec/testvectors/minbond-interval", filename))
-			if err != nil {
-				t.Fatal(err)
-			}
-			if !bytes.Equal(want, raw) {
-				t.Fatal("qualification witness differs at height", height)
-			}
-		}
+		checkVector(t, "METIS_MINBOND_EXPORT", "minbond-interval", name+".public.json", public)
 	})
 }
 

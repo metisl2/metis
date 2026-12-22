@@ -1,43 +1,24 @@
 package da
 
 import (
-	"compress/gzip"
-	"encoding/json"
 	"maps"
-	"os"
 	"testing"
 
-	"github.com/ethereum/go-ethereum/common/hexutil"
-
+	"github.com/metisl2/metis/internal/testarchive"
 	"github.com/metisl2/metis/protocol"
 )
 
 // Compare carrier layout and native decoding on the same corpus consumed by
 // the Rust maximum-record test. Build each record's segment before timing reads.
 func BenchmarkReplayDictionary(b *testing.B) {
-	f, err := os.Open("../spec/testvectors/requests/TestMaximumEvidenceRecord.json.gz")
-	if err != nil {
-		b.Fatal(err)
-	}
-	defer func() { _ = f.Close() }()
-	z, err := gzip.NewReader(f)
-	if err != nil {
-		b.Fatal(err)
-	}
-	defer func() { _ = z.Close() }()
-	var hist struct {
-		Steps []struct{ Record hexutil.Bytes }
-	}
-	if err := json.NewDecoder(z).Decode(&hist); err != nil {
-		b.Fatal(err)
-	}
+	history := testarchive.Records(b, maximumEvidenceHistory)
 	for _, codec := range []string{"NONE", "ZSTD"} {
 		b.Run(codec, func(b *testing.B) {
 			var segments []byte
 			var expanded, obligations int
 			keys := make(PublicKeyDictionary)
-			for _, s := range hist.Steps {
-				r, err := protocol.DecodeRecord(s.Record)
+			for _, wire := range history {
+				r, err := protocol.DecodeRecord(wire)
 				if err != nil {
 					b.Fatal(err)
 				}
@@ -73,7 +54,7 @@ func BenchmarkReplayDictionary(b *testing.B) {
 			}
 			for b.Loop() {
 				records, got, err := decodeProvenReplay(framed, v1Schedule)
-				if err != nil || len(got) != 14 || len(records) != len(hist.Steps) {
+				if err != nil || len(got) != 14 || len(records) != len(history) {
 					b.Fatal("decoded wrong corpus", err)
 				}
 			}

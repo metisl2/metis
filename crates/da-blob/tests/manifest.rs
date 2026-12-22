@@ -84,8 +84,9 @@ fn validator_reentry_batch() -> Result<()> {
         anyhow::ensure!(output.status.success(), "cannot read {path}");
         Ok(output.stdout)
     }
-    let history: serde_json::Value =
-        serde_json::from_slice(&load("../../spec/testvectors/production/reentry.json.gz")?)?;
+    let history: serde_json::Value = serde_json::from_slice(&std::fs::read(
+        "../../spec/testvectors/production/reentry.json",
+    )?)?;
     let manifest: BatchManifest = serde_json::from_value(history["Batch"].clone())?;
     let blob = load("../../spec/testvectors/da/reentry.blob.gz")?;
     let blob: &[u8; BLOB_BYTES] = blob.as_slice().try_into()?;

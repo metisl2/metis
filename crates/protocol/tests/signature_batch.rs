@@ -8,7 +8,6 @@ use metis_protocol::{
     },
 };
 use serde_json::Value;
-use std::process::Command;
 use tree_hash::TreeHash;
 
 fn bytes(value: &Value) -> Vec<u8> {
@@ -62,15 +61,10 @@ fn signature_batch_and_aggregation() {
     bad_range.start_height = bad_range.end_height + 1;
     assert!(SignaturePublicValues::decode(&bad_range.encode()).is_err());
 
-    let history = Command::new("gzip")
-        .args([
-            "-dc",
-            "../../spec/testvectors/requests/TestMaximumRecoveryRecords.json.gz",
-        ])
-        .output()
-        .unwrap();
-    assert!(history.status.success());
-    let history: Value = serde_json::from_slice(&history.stdout).unwrap();
+    let history: Value = serde_json::from_slice(
+        &std::fs::read("../../spec/testvectors/requests/TestMaximumRecoveryRecords.json").unwrap(),
+    )
+    .unwrap();
     let genesis = &history["Manifest"];
     let validator = key(&genesis["Validator"]);
     let bidders: Vec<_> = genesis["Sequencers"]
@@ -232,15 +226,10 @@ fn exact_positive_key_reveal_witness() {
 }
 
 fn check_reveal_witness(name: &str, height: usize, count: usize, negative: bool) {
-    let history = Command::new("gzip")
-        .args([
-            "-dc",
-            &format!("../../spec/testvectors/requests/{name}.json.gz"),
-        ])
-        .output()
-        .unwrap();
-    assert!(history.status.success());
-    let history: Value = serde_json::from_slice(&history.stdout).unwrap();
+    let history: Value = serde_json::from_slice(
+        &std::fs::read(format!("../../spec/testvectors/requests/{name}.json")).unwrap(),
+    )
+    .unwrap();
     let step = &history["Steps"][height - 1];
     let record = ReplayRecord::decode_canonical(&bytes(&step["Record"])).unwrap();
     let genesis: Value =

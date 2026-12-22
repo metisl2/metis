@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -134,7 +133,7 @@ func TestOfferBeforeCollection(t *testing.T) {
 }
 
 func TestRetainedBeaconObservation(t *testing.T) {
-	data, err := exec.CommandContext(t.Context(), "gzip", "-dc", "../../../spec/testvectors/gloas-inherit.json.gz").Output()
+	data, err := os.ReadFile("../../../spec/testvectors/gloas-inherit.json")
 	if err != nil {
 		t.Fatal(err)
 	}

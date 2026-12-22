@@ -14,6 +14,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus/testutil"
 
 	"github.com/metisl2/metis/internal/telemetry"
+	"github.com/metisl2/metis/internal/testarchive"
 	"github.com/metisl2/metis/internal/testkeys"
 	"github.com/metisl2/metis/l1source"
 	"github.com/metisl2/metis/p2p"
@@ -283,7 +284,7 @@ func TestRetiredValidatorClearsUsableGateways(t *testing.T) {
 	ctx := t.Context()
 	local := serviceAtGenesis(t, "spec/genesis", "")
 	g := serviceAtGenesis(t, "spec/genesis", "")
-	records := validatorRotationRecords(t)
+	records := testarchive.Records(t, validatorRotationHistory)
 	for _, s := range []*service{local, g} {
 		if err := s.node.Import(ctx, records[0]); err != nil {
 			t.Fatal(err)

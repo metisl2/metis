@@ -2,7 +2,6 @@ package prover
 
 import (
 	"bytes"
-	"compress/gzip"
 	"encoding/json"
 	"errors"
 	"os"
@@ -41,13 +40,8 @@ func readProofHistory(t *testing.T, path string) proofHistory {
 		t.Fatal(err)
 	}
 	defer func() { _ = f.Close() }()
-	z, err := gzip.NewReader(f)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = z.Close() }()
 	var history proofHistory
-	if err := json.NewDecoder(z).Decode(&history); err != nil {
+	if err := json.NewDecoder(f).Decode(&history); err != nil {
 		t.Fatal(err)
 	}
 	return history
@@ -56,7 +50,7 @@ func readProofHistory(t *testing.T, path string) proofHistory {
 // Build the trusted Manifest independently of both child outputs.
 func recoveryManifest(t *testing.T) da.BatchManifest {
 	t.Helper()
-	history := readProofHistory(t, "../spec/testvectors/requests/TestMaximumRecoveryRecords.json.gz")
+	history := readProofHistory(t, "../spec/testvectors/requests/TestMaximumRecoveryRecords.json")
 	var records [][]byte
 	for _, step := range history.Steps {
 		records = append(records, step.Record)
@@ -282,7 +276,7 @@ func TestSettlementStatements(t *testing.T) {
 }
 
 func TestSettlementScheduleHistory(t *testing.T) {
-	h := readProofHistory(t, "../spec/testvectors/schedule-history.json.gz")
+	h := readProofHistory(t, "../spec/testvectors/schedule-history.json")
 	v2, v3 := h.Upgrades[0].Timestamp, h.Upgrades[1].Timestamp
 	full := proofPlan(t, v2, v3)
 	// These are successive installed records. The second Open is signed
@@ -705,7 +699,7 @@ func TestStatementVectors(t *testing.T) {
 // Recompute changed dependencies before testing a join, so a stale TaskID cannot
 // mask a missing check of the actual statements.
 func TestMultiBatchSettlement(t *testing.T) {
-	h := readProofHistory(t, "../spec/testvectors/requests/TestMaximumRecoveryRecords.json.gz")
+	h := readProofHistory(t, "../spec/testvectors/requests/TestMaximumRecoveryRecords.json")
 	var manifests da.SettledManifests
 	for _, step := range h.Steps[:2] {
 		m, blobs, err := da.BuildBatch([][]byte{step.Record}, v1Schedule)

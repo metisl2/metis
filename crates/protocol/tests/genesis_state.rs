@@ -73,16 +73,10 @@ fn verify_all_exiting_genesis() {
 
 #[test]
 fn verify_empty_genesis() {
-    let data = std::process::Command::new("gzip")
-        .arg("-dc")
-        .arg(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../spec/testvectors/production/cold.json.gz"),
-        )
-        .output()
-        .unwrap();
-    assert!(data.status.success());
-    let cold: Value = serde_json::from_slice(&data.stdout).unwrap();
+    let cold: Value = serde_json::from_str(include_str!(
+        "../../../spec/testvectors/production/cold.json"
+    ))
+    .unwrap();
     assert_eq!(cold["Manifest"]["Sequencers"], serde_json::json!([]));
     verify_records(
         &cold["Manifest"].to_string(),

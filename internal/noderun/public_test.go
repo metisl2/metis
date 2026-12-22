@@ -2,7 +2,6 @@ package noderun
 
 import (
 	"bytes"
-	"compress/gzip"
 	"context"
 	"crypto/mldsa"
 	"crypto/rand"
@@ -19,7 +18,6 @@ import (
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
-	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
 	pubsub "github.com/libp2p/go-libp2p-pubsub"
@@ -31,6 +29,7 @@ import (
 	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/internal/jsonfile"
 	"github.com/metisl2/metis/internal/telemetry"
+	"github.com/metisl2/metis/internal/testarchive"
 	"github.com/metisl2/metis/internal/testkeys"
 	"github.com/metisl2/metis/l1source"
 	"github.com/metisl2/metis/p2p"
@@ -747,35 +746,12 @@ func TestActiveObjectsAtInstalledParent(t *testing.T) {
 	}
 }
 
-func validatorRotationRecords(t *testing.T) []hexutil.Bytes {
-	t.Helper()
-	f, err := os.Open("spec/testvectors/requests/TestOperatorRotation.json.gz")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = f.Close() }()
-	z, err := gzip.NewReader(f)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = z.Close() }()
-	var fixture struct {
-		Steps []struct{ Record hexutil.Bytes }
-	}
-	if err := json.NewDecoder(z).Decode(&fixture); err != nil {
-		t.Fatal(err)
-	}
-	records := make([]hexutil.Bytes, len(fixture.Steps))
-	for i, step := range fixture.Steps {
-		records[i] = step.Record
-	}
-	return records
-}
+const validatorRotationHistory = "spec/testvectors/requests/TestOperatorRotation.json"
 
 func TestGatewayPullsValidatorRotation(t *testing.T) {
 	t.Chdir("../..")
 	ctx := t.Context()
-	records := validatorRotationRecords(t)
+	records := testarchive.Records(t, validatorRotationHistory)
 	source := serviceAtGenesis(t, "spec/genesis", "")
 	for _, raw := range records[:2] {
 		if err := source.node.Import(ctx, raw); err != nil {
@@ -864,7 +840,7 @@ func TestGatewayPullsValidatorRotation(t *testing.T) {
 
 func TestDelayedNoticeAfterValidatorRotation(t *testing.T) {
 	t.Chdir("../..")
-	records := validatorRotationRecords(t)
+	records := testarchive.Records(t, validatorRotationHistory)
 	record, err := protocol.DecodeRecord(records[1])
 	if err != nil {
 		t.Fatal(err)

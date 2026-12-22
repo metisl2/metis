@@ -2,24 +2,21 @@ package noderun
 
 import (
 	"bytes"
-	"compress/gzip"
 	"context"
 	"crypto/mldsa"
 	"crypto/rand"
-	"encoding/json"
-	"os"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
-	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/crypto"
 	lpcrypto "github.com/libp2p/go-libp2p/core/crypto"
 	"github.com/libp2p/go-libp2p/core/peer"
 	ma "github.com/multiformats/go-multiaddr"
 
 	"github.com/metisl2/metis/genesis"
+	"github.com/metisl2/metis/internal/testarchive"
 	"github.com/metisl2/metis/internal/testkeys"
 	"github.com/metisl2/metis/l1source"
 	"github.com/metisl2/metis/p2p"
@@ -31,23 +28,8 @@ func TestKeyRevealPropagation(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	defer cancel()
 	const genesisDir = "spec/genesis"
-	f, err := os.Open("spec/testvectors/requests/TestOperatorRotation.json.gz")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = f.Close() }()
-	z, err := gzip.NewReader(f)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = z.Close() }()
-	var history struct {
-		Steps []struct{ Record hexutil.Bytes }
-	}
-	if err := json.NewDecoder(z).Decode(&history); err != nil {
-		t.Fatal(err)
-	}
-	rotated, err := protocol.DecodeRecord(history.Steps[1].Record)
+	records := testarchive.Records(t, validatorRotationHistory)
+	rotated, err := protocol.DecodeRecord(records[1])
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -87,7 +69,7 @@ func TestKeyRevealPropagation(t *testing.T) {
 	install := func(s *service, step int) {
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		if err := s.node.Import(ctx, history.Steps[step].Record); err != nil {
+		if err := s.node.Import(ctx, records[step]); err != nil {
 			t.Fatal(err)
 		}
 		s.host.Update(s.node.RouteAuthority())
@@ -289,8 +271,8 @@ func TestKeyRevealPropagation(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	for _, step := range history.Steps[:2] {
-		record, err := protocol.DecodeRecord(step.Record)
+	for _, raw := range records[:2] {
+		record, err := protocol.DecodeRecord(raw)
 		if err != nil {
 			t.Fatal(err)
 		}

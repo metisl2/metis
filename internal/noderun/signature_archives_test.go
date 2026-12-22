@@ -2,7 +2,6 @@ package noderun
 
 import (
 	"bytes"
-	"compress/gzip"
 	"encoding/json"
 	"errors"
 	"os"
@@ -16,6 +15,7 @@ import (
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/crypto/kzg4844"
 
+	"github.com/metisl2/metis/internal/testarchive"
 	"github.com/metisl2/metis/internal/testkeys"
 	"github.com/metisl2/metis/l1source"
 
@@ -35,20 +35,15 @@ func TestIndependentSignatureArchiveRecovery(t *testing.T) {
 	t.Chdir("../..")
 	src := serviceAtGenesis(t, "spec/genesis", "")
 	img := src.image
-	archiveFile, err := os.Open("spec/testvectors/requests/TestOperatorRotation.json.gz")
+	archiveFile, err := os.Open(validatorRotationHistory)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = archiveFile.Close() }()
-	z, err := gzip.NewReader(archiveFile)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = z.Close() }()
 	var history struct {
 		Steps []struct{ Record, RetiredResultSignature hexutil.Bytes }
 	}
-	if err := json.NewDecoder(z).Decode(&history); err != nil {
+	if err := json.NewDecoder(archiveFile).Decode(&history); err != nil {
 		t.Fatal(err)
 	}
 	var prefix [][]byte
@@ -427,30 +422,15 @@ func TestArchiveRecoveryOfSeveralBatches(t *testing.T) {
 	t.Chdir("../..")
 	src := serviceAtGenesis(t, "spec/genesis", "")
 	img := src.image
-	archiveFile, err := os.Open("spec/testvectors/requests/TestOperatorRotation.json.gz")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = archiveFile.Close() }()
-	z, err := gzip.NewReader(archiveFile)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = z.Close() }()
-	var history struct {
-		Steps []struct{ Record hexutil.Bytes }
-	}
-	if err := json.NewDecoder(z).Decode(&history); err != nil {
-		t.Fatal(err)
-	}
+	records := testarchive.Records(t, validatorRotationHistory)
 	root := t.TempDir()
 	var batches []l1sync.BatchPublication
 	var settled da.SettledManifests
-	for _, step := range history.Steps[:2] {
-		if err := src.node.Import(t.Context(), step.Record); err != nil {
+	for _, raw := range records[:2] {
+		if err := src.node.Import(t.Context(), raw); err != nil {
 			t.Fatal(err)
 		}
-		m, blobs, err := da.BuildBatch([][]byte{step.Record}, img.Schedule)
+		m, blobs, err := da.BuildBatch([][]byte{raw}, img.Schedule)
 		if err != nil {
 			t.Fatal(err)
 		}

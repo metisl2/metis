@@ -2,22 +2,20 @@ package noderun
 
 import (
 	"bytes"
-	"compress/gzip"
 	"context"
-	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
-	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/crypto"
 	pubsub "github.com/libp2p/go-libp2p-pubsub"
 	"github.com/libp2p/go-libp2p/core/peer"
 
 	"github.com/metisl2/metis/da"
 	"github.com/metisl2/metis/internal/proofverify"
+	"github.com/metisl2/metis/internal/testarchive"
 	"github.com/metisl2/metis/internal/testkeys"
 	"github.com/metisl2/metis/l1source"
 	metisnode "github.com/metisl2/metis/node"
@@ -240,31 +238,16 @@ func TestProofHistoryPublicKeys(t *testing.T) {
 	source := serviceAtGenesis(t, "spec/genesis", HistoryArchive)
 	keyPeer := serviceAtGenesis(t, "spec/genesis", HistoryArchive)
 	client := serviceAtGenesis(t, "spec/genesis", HistoryFull)
-	f, err := os.Open("spec/testvectors/requests/TestOperatorRotation.json.gz")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = f.Close() }()
-	z, err := gzip.NewReader(f)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = z.Close() }()
-	var fixture struct {
-		Steps []struct{ Record hexutil.Bytes }
-	}
-	if err := json.NewDecoder(z).Decode(&fixture); err != nil {
-		t.Fatal(err)
-	}
-	for _, step := range fixture.Steps[:2] {
-		if err := native.node.Import(ctx, step.Record); err != nil {
+	records := testarchive.Records(t, validatorRotationHistory)
+	for _, raw := range records[:2] {
+		if err := native.node.Import(ctx, raw); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if err := source.node.Import(ctx, fixture.Steps[0].Record); err != nil {
+	if err := source.node.Import(ctx, records[0]); err != nil {
 		t.Fatal(err)
 	}
-	rotated, err := protocol.DecodeRecord(fixture.Steps[1].Record)
+	rotated, err := protocol.DecodeRecord(records[1])
 	if err != nil {
 		t.Fatal(err)
 	}

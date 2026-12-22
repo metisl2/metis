@@ -51,14 +51,20 @@ func openIntervalArchive(t *testing.T, archive string) (*metisnode.Node, *os.Roo
 	return n, root
 }
 
-func equalIntervalJSON(t *testing.T, path string, got []byte) {
+func equalIntervalJSON(t *testing.T, path string, raw []byte) {
 	t.Helper()
+	var formatted bytes.Buffer
+	if err := json.Indent(&formatted, raw, "", "  "); err != nil {
+		t.Fatal(err)
+	}
+	formatted.WriteByte('\n')
+	got := formatted.Bytes()
 	if export := os.Getenv("METIS_WITNESS_FIXTURE_EXPORT"); export != "" {
 		target := filepath.Join(export, filepath.Base(filepath.Dir(path)), filepath.Base(path))
 		if err := os.MkdirAll(filepath.Dir(target), 0700); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(target, append(got, '\n'), 0600); err != nil {
+		if err := os.WriteFile(target, got, 0600); err != nil {
 			t.Fatal(err)
 		}
 		return
@@ -67,7 +73,7 @@ func equalIntervalJSON(t *testing.T, path string, got []byte) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !bytes.Equal(bytes.TrimSpace(want), bytes.TrimSpace(got)) {
+	if !bytes.Equal(want, got) {
 		t.Fatalf("interval JSON differs from %s", path)
 	}
 }
@@ -126,7 +132,7 @@ func TestArchivedWitnessRPC(t *testing.T) {
 			}
 			intervalPath := filepath.Join(dir, "interval.json")
 			equalIntervalJSON(t, intervalPath, prefix)
-			public, err := json.MarshalIndent(interval.Public, "", "  ")
+			public, err := json.Marshal(interval.Public)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -217,7 +223,7 @@ func TestArchivedSystemIntervals(t *testing.T) {
 				name = "1.json"
 			}
 			equalIntervalJSON(t, filepath.Join("../spec/testvectors/origin-interval", name), raw)
-			public, err := json.MarshalIndent(interval.Public, "", "  ")
+			public, err := json.Marshal(interval.Public)
 			if err != nil {
 				t.Fatal(err)
 			}

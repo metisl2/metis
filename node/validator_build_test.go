@@ -258,7 +258,7 @@ func (f *requestHistory) checkProduction(manifest *genesis.Manifest, name string
 		if len(blobs) != 1 {
 			t.Fatal("expected one reentry blob")
 		}
-		checkGzipVector(t, "METIS_REENTRY_EXPORT", "da", "reentry.blob.gz", blobs[0][:])
+		checkVector(t, "METIS_REENTRY_EXPORT", "da", "reentry.blob.gz", blobs[0][:])
 	}
 	recovered, err := da.RecoverBatch(m, blobs, img.Schedule)
 	if err != nil || len(recovered) != len(counts) {
@@ -279,7 +279,7 @@ func (f *requestHistory) checkProduction(manifest *genesis.Manifest, name string
 	if err != nil {
 		t.Fatal(err)
 	}
-	checkGzipVector(t, "METIS_PRODUCTION_EXPORT", "production", name+".json.gz", data)
+	checkVector(t, "METIS_PRODUCTION_EXPORT", "production", name+".json", data)
 }
 
 func TestValidatorDraft(t *testing.T) {
@@ -1033,7 +1033,7 @@ func TestValidatorIndexExhaustion(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	checkGzipVector(t, "METIS_COMBINED_EXPORT", "origin-queue-minbond", "index-exhausted.json.gz", data)
+	checkVector(t, "METIS_COMBINED_EXPORT", "origin-queue-minbond", "index-exhausted.json", data)
 }
 
 // A pending Notice cannot undo the signatures which authorized its Selection.

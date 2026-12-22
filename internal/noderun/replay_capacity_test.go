@@ -1,7 +1,6 @@
 package noderun
 
 import (
-	"compress/gzip"
 	"encoding/json"
 	"errors"
 	"os"
@@ -30,7 +29,7 @@ func TestArchiveReplayCapacity(t *testing.T) {
 		{"state-block", "state-block-interval/history.tar.gz", 6, 59_960_700},
 		{"source", "source-history.tar.gz", 5, 0},
 		{"distributed", "distributed-history.tar.gz", 15, 0},
-		{"recovery", "requests/TestMaximumRecoveryRecords.json.gz", 6, 0},
+		{"recovery", "requests/TestMaximumRecoveryRecords.json", 6, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			path := "spec/testvectors/" + tc.file
@@ -45,12 +44,7 @@ func TestArchiveReplayCapacity(t *testing.T) {
 					t.Fatal(err)
 				}
 				defer func() { _ = f.Close() }()
-				z, err := gzip.NewReader(f)
-				if err != nil {
-					t.Fatal(err)
-				}
-				defer func() { _ = z.Close() }()
-				if err := json.NewDecoder(z).Decode(&v); err != nil {
+				if err := json.NewDecoder(f).Decode(&v); err != nil {
 					t.Fatal(err)
 				}
 				manifest := filepath.Join(dir, "manifest.json")

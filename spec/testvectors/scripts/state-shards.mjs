@@ -2,17 +2,11 @@
 // Their block IDs, replay and authentication folds come from the signed
 // recovery history. The anchors and backend-specific digests are test inputs.
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
-import { gunzipSync } from "node:zlib";
 import { encodeAbiParameters } from "viem";
 import { emit, keccak, readVector, uintLE } from "./reference.mjs";
 
 const { values } = readVector("da/signature-public-values.json");
-const { Steps } = JSON.parse(
-  gunzipSync(
-    readFileSync(new URL("../requests/TestMaximumRecoveryRecords.json.gz", import.meta.url)),
-  ),
-);
+const { Steps } = readVector("requests/TestMaximumRecoveryRecords.json");
 const field = (value) => Buffer.alloc(32, value);
 const raw = (hex) => Buffer.from(hex.slice(2), "hex");
 const hex = (value) => "0x" + value.toString("hex");

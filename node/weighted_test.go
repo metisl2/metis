@@ -1,10 +1,7 @@
 package node
 
 import (
-	"bytes"
 	"math/big"
-	"os"
-	"path/filepath"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -256,12 +253,5 @@ func checkEmptyQualification(t *testing.T, f *requestHistory, name string) {
 	if err != nil || len(q.Public.Active) != 0 || q.Public.PreRoot != q.Public.PostRoot {
 		t.Fatal(err)
 	}
-	data := mustResourceJSON(t, q)
-	if dir := os.Getenv("METIS_COMBINED_EXPORT"); dir != "" {
-		if err := os.WriteFile(filepath.Join(dir, name), data, 0600); err != nil {
-			t.Fatal(err)
-		}
-	} else if want, err := os.ReadFile(filepath.Join("../spec/testvectors/origin-queue-minbond", name)); err != nil || !bytes.Equal(want, data) {
-		t.Fatal("empty registration proof", err)
-	}
+	checkVector(t, "METIS_COMBINED_EXPORT", "origin-queue-minbond", name, mustResourceJSON(t, q))
 }

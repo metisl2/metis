@@ -2,7 +2,6 @@ package node
 
 import (
 	"bytes"
-	"compress/gzip"
 	"encoding/json"
 	"errors"
 	"math/big"
@@ -38,7 +37,7 @@ func TestSourceUpdateFees(t *testing.T) {
 	t.Parallel()
 
 	const (
-		vectorPath     = "../spec/testvectors/source-update-fees.json.gz"
+		vectorPath     = "../spec/testvectors/source-update-fees.json"
 		export         = "METIS_SOURCE_FEES_EXPORT"
 		units          = 174
 		firstFeeHeight = 4
@@ -58,12 +57,7 @@ func TestSourceUpdateFees(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer func() { _ = file.Close() }()
-		zipped, err := gzip.NewReader(file)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer func() { _ = zipped.Close() }()
-		if err := json.NewDecoder(zipped).Decode(&vector); err != nil {
+		if err := json.NewDecoder(file).Decode(&vector); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -253,15 +247,11 @@ func TestSourceUpdateFees(t *testing.T) {
 			t.Fatal(err)
 		}
 		vector.BAL = archive.BAL
-		var packed bytes.Buffer
-		zipped := gzip.NewWriter(&packed)
-		if err := json.NewEncoder(zipped).Encode(vector); err != nil {
+		data, err := json.MarshalIndent(vector, "", "  ")
+		if err != nil {
 			t.Fatal(err)
 		}
-		if err := zipped.Close(); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(output, packed.Bytes(), 0600); err != nil {
+		if err := os.WriteFile(output, append(data, '\n'), 0600); err != nil {
 			t.Fatal(err)
 		}
 	}

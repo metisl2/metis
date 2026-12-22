@@ -2,7 +2,6 @@ package genesis
 
 import (
 	"bytes"
-	"compress/gzip"
 	"encoding/json"
 	"maps"
 	"math/big"
@@ -326,18 +325,11 @@ func checkFinalizedMigration(t *testing.T, allExiting bool) {
 				t.Fatal(err)
 			}
 		}
-		f, err := os.Create(filepath.Join(out, "execution.json.gz"))
+		data, err := json.MarshalIndent(target, "", "  ")
 		if err != nil {
 			t.Fatal(err)
 		}
-		w := gzip.NewWriter(f)
-		if err = json.NewEncoder(w).Encode(target); err != nil {
-			t.Fatal(err)
-		}
-		if err = w.Close(); err != nil {
-			t.Fatal(err)
-		}
-		if err = f.Close(); err != nil {
+		if err = os.WriteFile(filepath.Join(out, "execution.json"), append(data, '\n'), 0600); err != nil {
 			t.Fatal(err)
 		}
 	}

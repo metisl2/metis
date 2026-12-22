@@ -2,39 +2,21 @@ package da
 
 import (
 	"bytes"
-	"compress/gzip"
 	"encoding/binary"
-	"encoding/json"
 	"maps"
-	"os"
 	"testing"
 
-	"github.com/ethereum/go-ethereum/common/hexutil"
-
+	"github.com/metisl2/metis/internal/testarchive"
 	"github.com/metisl2/metis/protocol"
 )
 
+const maximumEvidenceHistory = "../spec/testvectors/requests/TestMaximumEvidenceRecord.json"
+
 func TestPublicKeyDictionary(t *testing.T) {
-	f, err := os.Open("../spec/testvectors/requests/TestMaximumEvidenceRecord.json.gz")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = f.Close() }()
-	zipped, err := gzip.NewReader(f)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = zipped.Close() }()
-	var history struct {
-		Steps []struct{ Record hexutil.Bytes }
-	}
-	if err := json.NewDecoder(zipped).Decode(&history); err != nil {
-		t.Fatal(err)
-	}
-	var records [][]byte
+	records := testarchive.Records(t, maximumEvidenceHistory)
 	expected := map[protocol.Hash][]byte{}
-	for _, step := range history.Steps {
-		r, err := protocol.DecodeRecord(step.Record)
+	for _, wire := range records {
+		r, err := protocol.DecodeRecord(wire)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -43,7 +25,6 @@ func TestPublicKeyDictionary(t *testing.T) {
 				expected[w.Reveal.KeyID] = w.PublicKey
 			}
 		}
-		records = append(records, step.Record)
 	}
 	m, blobs, err := BuildBatch(records, v1Schedule)
 	if err != nil {

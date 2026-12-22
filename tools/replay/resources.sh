@@ -18,8 +18,8 @@ qualification_bin=$(cargo test --release --locked -p metis-native-state --lib --
   jq -er 'select(.reason=="compiler-artifact" and .target.name=="metis_native_state" and .executable!=null) | .executable')
 "${measure[@]}" "$qualification_bin" qualification::tests::empty_registration --exact --nocapture
 for sample in EmptyRegistration MaximumRecoveryNormal FullBlockSystemWork WeightedWinnerGovernance IdentityUpdateLimit; do
-  fixture="$work/Test$sample.json.gz"
-  cp "spec/testvectors/requests/Test$sample.json.gz" "$fixture"
+  fixture="$work/Test$sample.json"
+  cp "spec/testvectors/requests/Test$sample.json" "$fixture"
   METIS_REQUEST_HISTORY_DIR="$work" "${measure[@]}" "$test_bin" request_histories --exact --nocapture
   unlink "$fixture"
 done

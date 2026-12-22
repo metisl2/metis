@@ -63,8 +63,8 @@ fi
 if [[ ${1:-} == maximum-recovery ]]; then
   # Bind the deployment to the full set of auction signers and their funded
   # balances before registering the Genesis anchor on the isolated L1.
-  gzip -dc spec/testvectors/requests/TestMaximumRecoveryRecords.json.gz |
-    jq -e '.Manifest | select((.Sequencers | length) == 64)' > "$work/source/manifest.json"
+  jq -e '.Manifest | select((.Sequencers | length) == 64)' \
+    spec/testvectors/requests/TestMaximumRecoveryRecords.json > "$work/source/manifest.json"
   go run ./cmd/metis-node genesis generate --network "$work/source" > "$work/source/commitments.json"
 fi
 node tools/da/deploy-local.mjs "$work"

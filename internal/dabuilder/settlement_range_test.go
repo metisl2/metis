@@ -2,7 +2,6 @@ package dabuilder
 
 import (
 	"bytes"
-	"compress/gzip"
 	"context"
 	"encoding/json"
 	"os"
@@ -27,17 +26,12 @@ func TestBacklogSettlementVector(t *testing.T) {
 		Genesis genesis.Commitments
 		Steps   []struct{ Record, Header hexutil.Bytes }
 	}
-	f, err := os.Open("spec/testvectors/requests/TestHubBacklogAcrossConsensusOnlyResults.json.gz")
+	f, err := os.Open("spec/testvectors/requests/TestHubBacklogAcrossConsensusOnlyResults.json")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = f.Close() }()
-	z, err := gzip.NewReader(f)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = z.Close() }()
-	if err = json.NewDecoder(z).Decode(&history); err != nil {
+	if err = json.NewDecoder(f).Decode(&history); err != nil {
 		t.Fatal(err)
 	}
 	image, err := genesis.BuildApproved("spec/genesis", "")

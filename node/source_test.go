@@ -129,7 +129,7 @@ func stageSourceFixture(t *testing.T, n, replica *Node, h *l1source.History) {
 }
 
 func TestAuthenticatedFinalityHalt(t *testing.T) {
-	raw, err := exec.CommandContext(t.Context(), "gzip", "-dc", "../spec/testvectors/committee-transition.json.gz").Output()
+	raw, err := os.ReadFile("../spec/testvectors/committee-transition.json")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -741,7 +741,7 @@ func checkPublicationFees(t *testing.T, n *Node, signer *rolesigner.Signer, pare
 
 func TestGloasInheritOpen(t *testing.T) {
 	t.Parallel()
-	raw, err := exec.CommandContext(t.Context(), "gzip", "-dc", "../spec/testvectors/gloas-inherit.json.gz").Output()
+	raw, err := os.ReadFile("../spec/testvectors/gloas-inherit.json")
 	if err != nil {
 		t.Fatal(err)
 	}
