@@ -166,6 +166,18 @@ mod tests {
             VariableList::<KeyRevealCommitment, U16>::from_ssz_bytes(&wire.repeat(17)).is_err()
         );
 
+        let full = bytes(&vector["candidate17SSZ"]);
+        assert_eq!(full.len(), 1266);
+        let input = crate::normal::Input::from_ssz_bytes(&full[..1192]).unwrap();
+        assert!(input.transactions.is_empty());
+        assert_eq!(input.key_reveals.len(), 16);
+        for (i, item) in input.key_reveals.iter().enumerate() {
+            let mut expected = reveal.clone();
+            expected.sequence = (i + 1) as u64;
+            assert_eq!(item, &expected);
+        }
+        assert!(crate::normal::Input::from_ssz_bytes(&full).is_err());
+
         let request = [&[0x72], wire.as_slice()].concat();
         assert_eq!(
             Sha256::digest(Sha256::digest(&request)).as_slice(),

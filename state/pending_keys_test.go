@@ -424,6 +424,20 @@ func TestPendingKeyIndexWitnessAndSnapshot(t *testing.T) {
 		t.Fatal("authenticated index absence yielded a different successor")
 	}
 	pending, _ = consumeKeyRequestBlock(t, pending, nil, keyRequest(2, protocol.AppointValidator, 4))
+	t.Run("above candidate limit", func(t *testing.T) {
+		var requests []protocol.HubRequest
+		for seq := uint64(3); seq <= 17; seq++ {
+			r := keyRequest(seq, protocol.CreateSequencer, byte(seq+2))
+			r.Applicant = common.Address{byte(seq + 10)}
+			requests = append(requests, r)
+		}
+		valid, _ := consumeKeyRequestBlock(t, pending, nil, requests...)
+		restored := valid
+		if err := restored.RestoreLedger(valid.Tree.LedgerLeaves(), valid.Tree.Root()); err != nil {
+			t.Fatal(err)
+		}
+		assertPendingKeyCount(t, &restored, 17)
+	})
 	for _, tc := range []struct {
 		name string
 		edit func(*Tree) error
@@ -460,8 +474,17 @@ func TestPendingKeyIndexWitnessAndSnapshot(t *testing.T) {
 			return storeLedgerValue(tree, PendingKeyCountNamespace, nil, new(uint64))
 		}},
 		{"count exceeds capacity", func(tree *Tree) error {
-			count := uint64(17)
-			return storeLedgerValue(tree, PendingKeyCountNamespace, nil, &count)
+			count := uint64(MaxPendingKeyRequests + 1)
+			if err := storeLedgerValue(tree, PendingKeyCountNamespace, nil, &count); err != nil {
+				return err
+			}
+			// An inconsistent sequence list would also fail snapshot restoration.
+			// Check the count independently before exercising the full audit.
+			invalid := BidState{Tree: *tree}
+			if _, err := invalid.PendingKeyCount(); err == nil {
+				return errors.New("accepted more than 64 pending keys")
+			}
+			return nil
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

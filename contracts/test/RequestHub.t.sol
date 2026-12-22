@@ -223,6 +223,24 @@ contract FundedRequestTest is Test {
         }
     }
 
+    function testBidTopUpAcrossGovernanceReserve() external {
+        for (uint64 i; i < 119; ++i) hub.restoreSequencer(0);
+        assertEq(hub.topUpBid{value: 5 gwei}(0), 120);
+        uint256 balance = address(this).balance;
+        for (uint64 occupancy = 120; occupancy < 128; ++occupancy) {
+            vm.expectRevert(L2RequestHub.RequestQueueFull.selector);
+            hub.topUpBid{value: 3 gwei}(1);
+            (,, uint64 last) = hub.sequencers(1);
+            assertEq(last, 0);
+            assertEq(hub.allocated(), occupancy);
+            assertEq(hub.exported(), 0);
+            assertEq(escrow.escrowLiability(), 5 gwei);
+            assertEq(address(escrow).balance, 5 gwei);
+            assertEq(address(this).balance, balance);
+            assertEq(hub.restoreSequencer(0), occupancy + 1);
+        }
+    }
+
     function testHubCapacityAndOrderedExport() external {
         for (uint64 i; i < 117; ++i) hub.restoreSequencer(0);
         hub.authorizeSequencerCreation(address(this));

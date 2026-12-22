@@ -469,6 +469,49 @@ func TestKeyRevealPendingCapacity(t *testing.T) {
 	f.recordKeyRevealAuthRoots()
 }
 
+func TestValidatorRevealSelection(t *testing.T) {
+	t.Parallel()
+	img, _ := auctionGenesis(t, 0)
+	f := newRequestNodes(t, img)
+	for start := 0; start < state.MaxPendingKeyRequests; start += protocol.MaxRequestPrefix {
+		f.selfBuild(f.pendingCreations(start, protocol.MaxRequestPrefix)...)
+	}
+	f.selfBuild(
+		f.txWei(3, f.n.frozen.Escrow, big.NewInt(11), "increaseKeyRevealTip", uint64(64)),
+		f.txWei(3, f.n.frozen.Escrow, big.NewInt(7), "increaseKeyRevealTip", uint64(63)),
+	)
+	for _, item := range f.creationReveals(1, 64) {
+		if added, err := f.admitKeyReveal(item); err != nil || !added {
+			t.Fatal("failed to fill reveal pool", err)
+		}
+	}
+	r := f.selfBuild()
+	var input protocol.CandidateInput
+	if err := protocol.UnmarshalSSZ(&input, r.OriginalInput); err != nil {
+		t.Fatal(err)
+	}
+	// The highest tips take two slots. Ties go to the earliest requests,
+	// then the selected commitments and witnesses return to sequence order.
+	want := []uint64{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 63, 64}
+	if len(input.KeyReveals) != len(want) || len(r.KeyRevealWitnesses) != len(want) {
+		t.Fatal("wrong reveal or witness count")
+	}
+	for i, seq := range want {
+		if input.KeyReveals[i].Sequence != seq || r.KeyRevealWitnesses[i].Reveal != input.KeyReveals[i] {
+			t.Fatalf("wrong reveal or witness at position %d", i)
+		}
+	}
+	for seq := uint64(1); seq <= 64; seq++ {
+		status := uint8(state.PendingKey)
+		if slices.Contains(want, seq) {
+			status = state.Accepted
+		}
+		if got := requestAt(t, f.replica.native, seq).Status; got != status {
+			t.Fatalf("replayed sequence %d: status %d, want %d", seq, got, status)
+		}
+	}
+}
+
 func TestKeyRevealSidecarPoolCapacity(t *testing.T) {
 	t.Parallel()
 	f := newRequestNodes(t, testgenesis.Approved(t))
