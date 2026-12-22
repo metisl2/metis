@@ -149,19 +149,6 @@ func (c nodeCollector) Describe(ch chan<- *prometheus.Desc) {
 	ch <- descTxpoolTransactions
 }
 
-// Caller holds the coordinator while reading history coverage.
-func (s *service) refreshHistoryRanges() {
-	ranges := s.node.HistoryRanges()
-	s.statusMu.Lock()
-	s.ranges = ranges
-	s.statusMu.Unlock()
-}
-func (s *service) setProgress(progress syncProgress) {
-	s.statusMu.Lock()
-	s.progress = progress
-	s.statusMu.Unlock()
-}
-
 func (c nodeCollector) Collect(ch chan<- prometheus.Metric) {
 	s := c.s
 	view := s.node.History()

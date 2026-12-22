@@ -44,6 +44,8 @@ function wallet(
     pending?: bigint;
     queued?: bigint;
     fresh?: boolean;
+    queueHead?: Partial<typeof head>;
+    commonHeight?: Hex;
   } = {},
 ) {
   let moved = false;
@@ -76,7 +78,7 @@ function wallet(
         if (method === "metis_getRequestQueue") {
           assert.deepEqual(params, [toHex(installed.H)]);
           return {
-            Head: installed,
+            Head: { ...installed, ...options.queueHead },
             Owner: owner,
             Hub: hub,
             Allocated: toHex(options.queued ?? 0n),
@@ -85,7 +87,8 @@ function wallet(
         }
         if (method === "metis_getCommonHead") {
           if (options.changed === "once") moved = true;
-          return options.changed ? successor : head;
+          const current = options.changed ? successor : head;
+          return { ...current, height: options.commonHeight ?? toHex(current.H) };
         }
         if (method === "eth_blockNumber") return "0x9";
         if (method === "metis_getNativeConfig") {
@@ -485,6 +488,16 @@ test("Key preflight uses one installed H/E, including the first creation and the
   const refreshed = await check(wallet(7n, false, { fresh: true, changed: "once" }), create);
   assert.equal(refreshed.admission.head.H, 11);
   assert.equal(refreshed.admission.head.E, 10);
+  for (const queueHead of [{ H: 9 }, { E: 8 }, { BlockID: toHex(43, { size: 32 }) }]) {
+    await assert.rejects(
+      check(wallet(7n, false, { fresh: true, queueHead }), create),
+      /Inconsistent pinned preflight/,
+    );
+  }
+  await assert.rejects(
+    check(wallet(7n, false, { fresh: true, commonHeight: "0x9" }), create),
+    /CommonHead height/,
+  );
   await assert.rejects(
     check(wallet(7n, false, { fresh: true, changed: true }), create),
     /CommonHead changed/,

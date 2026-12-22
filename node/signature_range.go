@@ -922,7 +922,7 @@ func (n *Node) finishEvidenceRange(ctx context.Context, intent rangeInstallInten
 		return err
 	}
 	n.installedState, n.source, n.frozen, n.verified = work.installedState, work.source, work.frozen, work.verified
-	if err := n.publishInstalledView(); err != nil {
+	if err := n.publishAdvance(); err != nil {
 		return err
 	}
 	for _, sample := range samples {

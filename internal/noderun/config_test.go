@@ -106,3 +106,72 @@ func TestOperatorL1Policy(t *testing.T) {
 		})
 	}
 }
+
+func TestRuntimeCapabilities(t *testing.T) {
+	base := Config{Network: "network", Artifacts: "artifacts", AdminPort: 12345, RPC: DefaultRPCConfig(), History: HistoryConfig{Mode: HistoryFull}}
+	base.RPC.HTTP = true
+	base.RPC.HTTPAddr = "127.0.0.1"
+	var gateways []string
+	for range 2 {
+		id, err := EnsurePeerIdentity(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		gateways = append(gateways, "/ip4/127.0.0.1/udp/1234/quic-v1/p2p/"+id.String())
+	}
+	for _, tc := range []struct {
+		role                           Role
+		public, mesh, rpc, key, signer bool
+		mode                           string
+	}{
+		{ObserverRole, true, true, true, true, false, "public"},
+		{GatewayRole, false, false, true, true, false, "publication"},
+		{GatewayRole, true, true, true, false, false, "public"},
+		{ValidatorRole, true, false, false, false, true, "gateways"},
+		{ValidatorRole, false, false, false, false, true, "gateways"},
+		{SequencerRole, true, false, true, true, true, "gateways"},
+		{SequencerRole, false, false, true, true, true, "gateways"},
+	} {
+		c := MemberConfig{Config: base, Role: tc.role, Public: tc.public}
+		if tc.signer {
+			c.Gateways = gateways
+			if !c.Public {
+				c.Gateways = gateways[:1]
+			}
+			if c.Role == SequencerRole {
+				c.OperatorIndex = new(uint64)
+			}
+		} else {
+			c.Listen = "/ip4/127.0.0.1/udp/0/quic-v1"
+		}
+		r, err := resolveRuntime(c)
+		if err != nil {
+			t.Fatal(tc, err)
+		}
+		if r.exchange.mesh != tc.mesh || r.rpc != tc.rpc || r.keyReveal != tc.key || r.signer != tc.signer || r.syncMode() != tc.mode || (r.retention.State == 0) != tc.signer || r.exchange.publishAuctions != (tc.public && tc.role == ValidatorRole) {
+			t.Fatalf("unexpected capabilities for %+v", tc)
+		}
+		if tc.signer && c.Public {
+			c.Gateways = []string{gateways[0], gateways[0]}
+			if _, err := resolveRuntime(c); err == nil {
+				t.Fatal("duplicate Gateway accepted as two independent paths")
+			}
+		}
+		if tc.role == ObserverRole {
+			c.Seeds = []string{gateways[0], gateways[0][strings.Index(gateways[0], "/p2p/"):]}
+			if _, err := resolveRuntime(c); err == nil {
+				t.Fatal("valid seed masked a second entry missing its transport")
+			}
+		}
+		if tc.role == GatewayRole && !c.Public {
+			c.Seeds = gateways[:1]
+			if r, err := resolveRuntime(c); err != nil || r.syncMode() != "dedicated" {
+				t.Fatal("private pull", err)
+			}
+			c.RPC.HTTPAddr = "0.0.0.0"
+			if _, err := resolveRuntime(c); err == nil {
+				t.Fatal("private Gateway exposed public HTTP")
+			}
+		}
+	}
+}

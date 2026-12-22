@@ -7,12 +7,14 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/crypto"
 	pubsub "github.com/libp2p/go-libp2p-pubsub"
 	"github.com/libp2p/go-libp2p/core/peer"
 
+	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/da"
 	"github.com/metisl2/metis/internal/proofverify"
 	"github.com/metisl2/metis/internal/testarchive"
@@ -34,6 +36,44 @@ func (v historyFixtureVerifier) Verify(_ context.Context, j protocol.SignaturePu
 		return errors.New("unrecognized fixture")
 	}
 	return nil
+}
+
+// A pinned RPC reader can still need the coordinator. Keep the read open
+// until the range writer is queued, then check that the reader can finish.
+func refreshWithPinnedReader(t *testing.T, local *service, source peer.ID) (bool, error) {
+	t.Helper()
+	view, release, err := local.openRPCState(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var advanced bool
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		advanced, err = local.refreshPublicHistory(t.Context(), source)
+	}()
+	tick := time.NewTicker(10 * time.Millisecond)
+	defer tick.Stop()
+	for local.stateGeneration.TryAcquire(1) {
+		local.stateGeneration.Release(1)
+		select {
+		case <-done:
+			release()
+			t.Fatalf("range completed while the old generation was pinned: %v", err)
+		case <-tick.C:
+		}
+	}
+	if local.mu.TryLock() {
+		if local.node.Head() != view.Head() {
+			t.Error("range became visible before draining RPC readers")
+		}
+		local.mu.Unlock()
+	} else {
+		t.Error("range writer held the coordinator while draining RPC readers")
+	}
+	release()
+	<-done
+	return advanced, err
 }
 
 func TestMixedPublicHistory(t *testing.T) {
@@ -61,11 +101,51 @@ func TestMixedPublicHistory(t *testing.T) {
 	if err := remote.node.InstallSignatureRange(ctx, local.proofVerifier, &a, nil); err != nil {
 		t.Fatal(err)
 	}
+	local.historyWake, local.signatureWake = make(chan struct{}, 1), make(chan struct{}, 1)
 	advance := func(want uint64) {
 		t.Helper()
-		ok, err := local.refreshPublicHistory(ctx, remote.host.ID())
+		raw, err := remote.node.Records().InstalledRecord(want)
+		if err != nil {
+			t.Fatal(err)
+		}
+		record, err := protocol.DecodeRecord(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		plan, err := local.node.PublicPlan(record.Open.PublicationPlan)
+		if err != nil {
+			t.Fatal(err)
+		}
+		digest, err := protocol.SigningDigest(protocol.OpenSigning, &record.Open)
+		if err != nil {
+			t.Fatal(err)
+		}
+		open := protocol.PublicAuction{Open: record.Open, OpenSignature: alternateValidatorSignature(t, digest), Plan: plan}
+		ref, err := p2p.AuctionReference(&open)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := local.cacheAuction(ref, &open); err != nil || len(local.active.Inventory(want).Refs) != 1 {
+			t.Fatalf("cache live H%d Open: %v", want, err)
+		}
+		var ok bool
+		if want == 2 || want == 3 {
+			ok, err = refreshWithPinnedReader(t, local, remote.host.ID())
+		} else {
+			ok, err = local.refreshPublicHistory(ctx, remote.host.ID())
+		}
 		if err != nil || !ok || local.node.Head().H != want {
 			t.Fatalf("sync H%d: got H%d, %v", want, local.node.Head().H, err)
+		}
+		if len(local.active.Inventory(want).Refs) != 0 || local.active.Read(ref) != nil {
+			t.Errorf("H%d auction still active after installation", want)
+		}
+		for _, ch := range []chan struct{}{local.historyWake, local.signatureWake} {
+			select {
+			case <-ch:
+			default:
+				t.Errorf("missing H%d maintenance wake", want)
+			}
 		}
 	}
 	advance(2)
@@ -121,6 +201,9 @@ func TestMixedPublicHistory(t *testing.T) {
 	if err := local.node.PublishSettlement(view); err != nil {
 		t.Fatal(err)
 	}
+	t.Run("SigningConflict", func(t *testing.T) {
+		testSigningConflict(t, local, remote, view)
+	})
 	wrong := m
 	wrong.ReplayCommitment[0] ^= 1
 	if err := local.node.InstallFinalizedRange(ctx, da.SettledManifests{wrong}, nil); err == nil || local.node.Head() != parent.Head || local.node.Halted() {
@@ -228,6 +311,72 @@ func TestMixedPublicHistory(t *testing.T) {
 	}
 	if err := stale.node.CheckSigningHistory(stale.signer); err != nil {
 		t.Fatalf("signer could not resume after proof-backed synchronization: %v", err)
+	}
+}
+
+// Use the relay ACL of the fixture host to observe its cached authority.
+// The validator journal signed a different Selection at the installed H1.
+func testSigningConflict(t *testing.T, client, remote *service, view protocol.SettlementView) {
+	other := serviceAtGenesis(t, "spec/genesis", "")
+	anchor := other.image.Anchor()
+	facts := l1source.ArchivedFacts{anchor.Finality: anchor}
+	v, err := testkeys.Open(t.TempDir(), auctionFixtureKey(t, 1).Private, facts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = v.Close() }()
+	seq, err := testkeys.Open(t.TempDir(), auctionFixtureKey(t, 2).Private, facts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = seq.Close() }()
+	clock := nativeSigningClock(other.node.Head().Time)
+	if _, err := other.node.Produce(t.Context(), &clock, v, seq, protocol.Quote{BidGwei: 10}); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{"signature", "finalized", "prune"} {
+		t.Run(path, func(t *testing.T) {
+			ctx := t.Context()
+			local := archivedServices(t, "consensus")[0]
+			if path == "finalized" {
+				if err := local.bootstrap(ctx, unpackHistory(t, "consensus"), 2); err != nil {
+					t.Fatal(err)
+				}
+				if err := local.node.PublishSettlement(view); err != nil {
+					t.Fatal(err)
+				}
+			}
+			local.role, local.signer = ValidatorRole, v
+			local.proofConfig, local.proofVerifier = client.proofConfig, client.proofVerifier
+			route, err := local.node.RouteAuthority().Sign(ctx, v, protocol.ValidatorRoute(), []byte(other.host.ID()), wallClock{}.Now())
+			if err != nil {
+				t.Fatal(err)
+			}
+			g := peer.AddrInfo{ID: local.host.ID(), Addrs: local.host.Addrs()}
+			if err := (p2p.Reservations{}).Ensure(ctx, other.host, g, route); err != nil || !local.host.AllowReserve(other.host.ID(), nil) {
+				t.Fatal("expected active route", err)
+			}
+			before := local.commonHead()
+			if err := local.host.Connect(ctx, peer.AddrInfo{ID: remote.host.ID(), Addrs: remote.host.Addrs()}); err != nil {
+				t.Fatal(err)
+			}
+			switch path {
+			case "signature":
+				err = local.syncSignatureRange(ctx, remote.host.ID())
+			case "finalized":
+				err = local.syncFinalizedRange(ctx, remote.host.ID())
+			case "prune":
+				local.mu.Lock()
+				err = local.checkSignatureDuties(da.RecoveryCoverage{})
+				local.mu.Unlock()
+			}
+			if !errors.Is(err, consensus.ErrSafetyHalt) || !local.node.History().Halted() || local.commonHead() != before {
+				t.Fatalf("journal conflict at H%d: %v", before.H, err)
+			}
+			if local.host.AllowReserve(other.host.ID(), nil) {
+				t.Error("halted validator still authorizes the previously registered route")
+			}
+		})
 	}
 }
 

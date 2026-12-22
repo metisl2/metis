@@ -108,10 +108,12 @@ func (s *service) reclaimSignatures(ctx context.Context, view *node.History, p n
 	// The heights of the settlement are attached and reclaimed together.
 	m := da.BatchManifest{StartHeight: settled.First().StartHeight, EndHeight: settled.Last().EndHeight}
 	// State rotation and history exports use the same lock ordering as witness GC.
-	s.stateGeneration.RLock()
+	if err := s.stateGeneration.Acquire(ctx, 1); err != nil {
+		return false, err
+	}
 	attach, err := s.node.PrepareFinalizedHistory(ctx, settled)
 	if err != nil {
-		s.stateGeneration.RUnlock()
+		s.stateGeneration.Release(1)
 		return false, err
 	}
 	var changed, compaction, retired bool
@@ -149,7 +151,7 @@ func (s *service) reclaimSignatures(ctx context.Context, view *node.History, p n
 	} else {
 		err = s.history.Prune(m.StartHeight, m.EndHeight, reclaim)
 	}
-	s.stateGeneration.RUnlock()
+	s.stateGeneration.Release(1)
 	if compaction {
 		delta, compactErr := view.CompactSignatureHistory(m.StartHeight, m.EndHeight)
 		s.statusMu.Lock()
@@ -169,7 +171,7 @@ func (s *service) reclaimSignatures(ctx context.Context, view *node.History, p n
 
 func (s *service) checkSignatureDuties(coverage da.RecoveryCoverage) error {
 	if s.signer != nil {
-		if err := s.node.CheckSigningHistory(s.signer); err != nil {
+		if err := s.revokeOnHalt(s.node.CheckSigningHistory(s.signer)); err != nil {
 			return err
 		}
 		return s.node.ReconcileSigningBatch(s.signer, coverage, s.retention.SignatureHistory, false)
@@ -189,9 +191,9 @@ func (s *service) checkSignatureDuties(coverage da.RecoveryCoverage) error {
 
 func (s *service) runSignatureMaintenance(ctx context.Context, manual bool) error {
 	changed, err := s.maintainSignatures(ctx, manual)
-	s.mu.Lock()
+	s.statusMu.Lock()
 	s.historyStatus.SignatureWaiting = errorText(err)
-	s.mu.Unlock()
+	s.statusMu.Unlock()
 	if changed && err == nil {
 		s.signalHistory()
 	}

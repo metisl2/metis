@@ -106,6 +106,11 @@ func TestSettlementViewMatchesInstalledLineage(t *testing.T) {
 		}
 	}
 	write()
+	sample := n.History().PublishedSettlement()
+	if sample == nil || sample.AtH != 3 || sample.Observed.IsZero() || sample.Safe == nil || *sample.Safe != heads[2] ||
+		sample.Finalized == nil || *sample.Finalized != heads[1] || pinned.PublishedSettlement().Finalized != nil {
+		t.Fatalf("settlement sample did not preserve the installed projection: %+v", sample)
+	}
 	t.Run("install across authenticated endpoints", func(t *testing.T) {
 		behind := installed(t, t.TempDir(), n.image)
 		defer func() { _ = behind.Close() }()

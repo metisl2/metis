@@ -24,10 +24,14 @@ func openNodeWithMaterials(ctx context.Context, dir, sourceDir, artifacts string
 }
 
 // The process fixtures override P2P handlers after reading the topology written by devnet init.
-func fixtureMember(dir, source string, role Role) (MemberConfig, error) {
+func fixtureMember(dir, source string, role Role) (*runtimeConfig, error) {
 	saved, err := jsonfile.Read[MemberFile](filepath.Join(dir, "network.json"))
-	return MemberConfig{
+	if err != nil {
+		return nil, err
+	}
+	saved.Network, saved.Artifacts = source, developmentArtifacts
+	return resolveRuntime(MemberConfig{
 		Config: saved.Config, Role: role, Public: saved.Public, Gateways: saved.Gateways, OperatorIndex: saved.Index,
 		FinalizedHistory: []string{filepath.Join(source, "1.history.json"), filepath.Join(source, "2.history.json")},
-	}, err
+	})
 }

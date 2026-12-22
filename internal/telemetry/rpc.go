@@ -35,8 +35,9 @@ type dispatchTracer struct {
 func (t dispatchTracer) Start(ctx context.Context, name string, opts ...trace.SpanStartOption) (context.Context, trace.Span) {
 	n := From(ctx)
 	if n == nil {
-		if _, ok := gethrpc.ClientFromContext(ctx); ok {
+		if _, ok := gethrpc.ClientFromContext(ctx); ok && t.node != nil {
 			n = t.node
+			ctx = n.Context(ctx)
 		}
 	}
 	if n == nil || !strings.HasPrefix(name, "jsonrpc.") || !strings.Contains(name, "/") {

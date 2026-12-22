@@ -25,9 +25,9 @@ func (s *Subscriptions) Wait() { s.workers.Wait() }
 
 const subscriptionQueueBlocks = 128
 
-type blockDelivery struct {
-	height      uint64
-	subscribers []*blockSubscription
+type executionRange struct {
+	previous, current uint64
+	subscribers       []*blockSubscription
 }
 type blockSubscription struct {
 	sub       *gethrpc.Subscription
@@ -36,26 +36,32 @@ type blockSubscription struct {
 	activated <-chan struct{}
 }
 type subscriptionStream struct {
-	pending     chan blockDelivery
+	pending     chan executionRange
+	queued      uint64               // pending execution heights, protected by Subscriptions.mu
 	subscribers []*blockSubscription // replaced on membership changes; queued slices are immutable
 }
 
-func (s *Subscriptions) Publish(height uint64) {
+// Publish records one cursor per connection for the newly installed (previous, current].
+// A single atomic installation may cross the queue limit. Until the writer
+// takes that range, no further backlog is admitted. Each entry covers at
+// least one height, so the buffered send below always has room.
+func (s *Subscriptions) Publish(previous, current uint64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for client, stream := range s.clients {
-		select {
-		case stream.pending <- blockDelivery{height, stream.subscribers}:
-		default:
+		if stream.queued >= subscriptionQueueBlocks {
 			delete(s.clients, client)
 			close(stream.pending)
 			s.workers.Go(client.Close)
+			continue
 		}
+		stream.queued += current - previous
+		stream.pending <- executionRange{previous, current, stream.subscribers}
 	}
 }
 
 type subscriptionAPI struct {
-	read   func() InstalledView
+	read   func() historyView
 	events *Subscriptions
 }
 
@@ -68,7 +74,7 @@ func (a *subscriptionAPI) Logs(ctx context.Context, criteria filters.FilterCrite
 	}
 	// Live filters may bound mined logs by number. Resolve earliest at the
 	// chain's Genesis (which can have a nonzero execution height).
-	genesis := a.read().ExecutionChain().GenesisHeight()
+	genesis := a.read().ExecutionHistory().GenesisHeight()
 	for _, bound := range []**big.Int{&criteria.FromBlock, &criteria.ToBlock} {
 		if *bound == nil || (*bound).Sign() >= 0 {
 			continue
@@ -110,7 +116,7 @@ func (a *subscriptionAPI) subscribe(ctx context.Context, criteria *filters.Filte
 	}
 	stream := s.clients[client]
 	if stream == nil {
-		stream = &subscriptionStream{pending: make(chan blockDelivery, subscriptionQueueBlocks)}
+		stream = &subscriptionStream{pending: make(chan executionRange, subscriptionQueueBlocks)}
 		s.clients[client] = stream
 		s.workers.Go(func() { a.deliver(client, stream) })
 	}
@@ -134,23 +140,45 @@ func (a *subscriptionAPI) subscribe(ctx context.Context, criteria *filters.Filte
 // One writer per connection preserves height order across its subscriptions.
 func (a *subscriptionAPI) deliver(client *gethrpc.Client, stream *subscriptionStream) {
 	for delivery := range stream.pending {
-		needLogs := slices.ContainsFunc(delivery.subscribers, func(t *blockSubscription) bool { return t.criteria != nil })
-		header, receipts, err := a.blockEvents(delivery.height, needLogs)
-		if err != nil {
+		s := a.events
+		s.mu.Lock()
+		active := s.clients[client] == stream
+		stream.queued -= delivery.current - delivery.previous
+		s.mu.Unlock()
+		if !active {
+			return
+		}
+		if err := a.deliverRange(delivery); err != nil {
 			client.Close()
 			return
 		}
+	}
+}
+
+func (a *subscriptionAPI) deliverRange(delivery executionRange) error {
+	needLogs := slices.ContainsFunc(delivery.subscribers, func(t *blockSubscription) bool { return t.criteria != nil })
+	for height := delivery.previous; height < delivery.current; {
+		height++
+		header, receipts, err := a.blockEvents(height, needLogs)
+		if err != nil {
+			return err
+		}
+		live := false
 		for _, target := range delivery.subscribers {
 			<-target.activated
 			if target.ended() {
 				continue
 			}
+			live = true
 			if err := target.notify(header, receipts); err != nil {
-				client.Close()
-				return
+				return err
 			}
 		}
+		if !live {
+			break
+		}
 	}
+	return nil
 }
 
 func (s *blockSubscription) ended() bool {
@@ -190,7 +218,7 @@ func (s *blockSubscription) notify(h *types.Header, receipts types.Receipts) err
 }
 
 func (a *subscriptionAPI) blockEvents(height uint64, needLogs bool) (*types.Header, types.Receipts, error) {
-	chain := a.read().ExecutionChain()
+	chain := a.read().ExecutionHistory()
 	h := chain.GetHeaderByNumber(height)
 	if h == nil {
 		return nil, nil, storage.ErrInstalledHeaderUnavailable

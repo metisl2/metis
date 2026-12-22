@@ -147,7 +147,7 @@ func runBridgeLiveStep(t *testing.T) {
 			return consensus.Delivery{WindowClosed: true}, clock.WaitUntil(ctx, deadline)
 		}
 	}
-	raw, err := n.ProduceBlock(t.Context(), &clock, open(1, val), []consensus.Offer{proposal}, nil)
+	raw, err := n.ProduceBlock(t.Context(), &clock, open(1, val), metisnode.Production{Offers: []consensus.Offer{proposal}})
 	if err != nil {
 		t.Fatal(err)
 	}

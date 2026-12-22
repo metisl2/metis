@@ -55,7 +55,7 @@ type Sync struct {
 	da        daTracker // owned by PollDA after startup
 }
 
-func Open(dir, routeFile, evidence string, image *genesis.Image, n *node.Node, source *l1source.Archive, pin *sync.RWMutex, primary, independent l1source.Reference) (*Sync, error) {
+func Open(dir, routeFile, evidence string, image *genesis.Image, n *node.Node, source *l1source.Archive, openHistory func() (*node.History, func()), primary, independent l1source.Reference) (*Sync, error) {
 	r, err := readRoute(routeFile, image)
 	if err != nil {
 		return nil, err
@@ -70,10 +70,6 @@ func Open(dir, routeFile, evidence string, image *genesis.Image, n *node.Node, s
 	db, err := pebble.New(filepath.Join(dir, "l1-settlement"), 16, 16, "", false)
 	if err != nil {
 		return nil, err
-	}
-	openHistory := func() (*node.History, func()) {
-		pin.RLock()
-		return n.History(), pin.RUnlock
 	}
 	s := &Sync{
 		route: r, evidence: evidence, authority: image.SourceAuthority(), primary: primary, independent: independent,

@@ -1,6 +1,7 @@
 // Public submissions, archive discovery, and independent replay from Genesis.
 import { freshNetworkFiles } from "../../tools/genesis/package.mjs";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { fromRlp, keccak256 } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { mkdirSync, copyFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -172,10 +173,42 @@ try {
     await waitFor(() => witnessEvicted(name, 1), name + " evicts the H1 state Witness");
     assert.equal((await get(name, "/committed/1")).Record, retained.Record);
   }
-  for (const name of gateways) {
-    const status = await get(name, "/status");
-    assert.equal(status.Retention.Mode, "full");
-    assert(status.Ranges.WitnessPrunedThrough >= 1);
+  const restoredParent = await get("validator", "/head");
+  for (const name of publicNodes) {
+    const status = await waitFor(() => {
+      const sample = JSON.parse(
+        execFileSync("build/metis-node", ["status", "--datadir", join(root, name)]),
+      );
+      if (name !== "validator") return sample;
+      // Rejoining can change a progress claim between route preparation and Open.
+      const check = sample.Production.FreshOpen;
+      if (!check.Passed) {
+        assert(check.Reason);
+        return false;
+      }
+      return check.ParentH >= restoredParent.H && sample;
+    }, name + " status after gateway rejoin");
+    const core = signingNodes.includes(name);
+    const config = JSON.parse(readFileSync(join(root, name, "network.json")));
+    assert.equal(status.Role, config.Role, name);
+    assert.equal(status.SyncMode, core ? "gateways" : "public", name);
+    assert.equal(status.Slot, status.Head.H);
+    assert.equal(Boolean(status.Production), core);
+    assert.deepEqual(status.Head, (await get(name, "/committed/" + status.Slot)).Head);
+    if (name === "validator") {
+      const check = status.Production.FreshOpen;
+      assert(check.Passed);
+      assert.equal(check.Reason, "");
+      assert(check.ParentH <= status.Head.H);
+      assert.equal(
+        check.ParentBlockID,
+        (await get(name, "/committed/" + check.ParentH)).Head.BlockID,
+      );
+    }
+    if (gateways.includes(name)) {
+      assert.equal(status.Retention.Mode, "full");
+      assert(status.Ranges.WitnessPrunedThrough >= 1);
+    }
   }
   await stop(root, "sequencer-a");
   await stop(root, "sequencer-b");

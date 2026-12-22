@@ -84,8 +84,8 @@ func TestPooledFees(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	openState := func() (metisrpc.InstalledView, func()) {
-		return read(), func() { releases.Add(1) }
+	openState := func(context.Context) (metisrpc.InstalledView, func(), error) {
+		return read(), func() { releases.Add(1) }, nil
 	}
 	server := rpc.NewServer()
 	if err := gethnode.RegisterApis(metisrpc.APIs(read, openState, p, &clock, nil), nil, server); err != nil {

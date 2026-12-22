@@ -13,6 +13,30 @@ import (
 func (s *Signer) ActiveAttempt(height, initial uint64) (uint64, error) {
 	return storage.ActiveAttempt(s.db, height, initial)
 }
+
+// PendingDuty samples the most advanced local reservation for diagnostics.
+// It neither loads large signing materials nor establishes recovery authority.
+func (s *Signer) PendingDuty(height uint64) (protocol.SigningPurpose, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, p := range []protocol.SigningPurpose{protocol.ResultSigning, protocol.SelectionSigning} {
+		if exists, err := storage.NewSigningSlot(p, height).HasIntent(s.db); err != nil || exists {
+			return p, err
+		}
+	}
+	attempt, err := s.ActiveAttempt(height, protocol.FirstAttempt)
+	if err != nil {
+		return 0, err
+	}
+	if exists, err := storage.NewSigningSlot(protocol.OpenSigning, height, attempt).HasIntent(s.db); err != nil || exists {
+		return protocol.OpenSigning, err
+	}
+	for _, err := range storage.BidOpens(s.db, height) {
+		return protocol.BidSigning, err
+	}
+	return 0, nil
+}
+
 func (s *Signer) BeginCircuit(height uint64, auction, selection common.Hash, recovery protocol.DeliveryRecovery, serviceStart uint64) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

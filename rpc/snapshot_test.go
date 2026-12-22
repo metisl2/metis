@@ -27,7 +27,7 @@ func TestUnavailableHistoricalHeader(t *testing.T) {
 		height      gethrpc.BlockNumber
 		unavailable bool
 	}{{44, true}, {301, false}, {gethrpc.EarliestBlockNumber, true}, {gethrpc.FinalizedBlockNumber, true}, {gethrpc.SafeBlockNumber, true}} {
-		header, err := rpcHeader(chain, gethrpc.BlockNumberOrHashWithNumber(tc.height))
+		header, err := rpcHeader(chain.History, gethrpc.BlockNumberOrHashWithNumber(tc.height))
 		if header != nil || (err != nil) != tc.unavailable {
 			t.Fatalf("height %d: header %v, error %v", tc.height, header, err)
 		}

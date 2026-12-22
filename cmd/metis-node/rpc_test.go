@@ -102,6 +102,26 @@ func TestRunRPCEndpoints(t *testing.T) {
 	func() {
 		defer halt()
 		checkModules(saved, []string{"rpc", "net", "eth", "web3", "metis", "debug", "txpool"})
+		client, err := rpc.DialIPC(ctx, saved)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer client.Close()
+		for _, method := range []string{"eth_syncing", "net_peerCount", "net_listening"} {
+			err := client.CallContext(ctx, nil, method)
+			if e, ok := errors.AsType[rpc.Error](err); !ok || e.ErrorCode() != -32601 {
+				t.Fatalf("%s should be unsupported on an enabled namespace: %v", method, err)
+			}
+		}
+		var head *struct {
+			Height string `json:"height"`
+		}
+		if err := client.CallContext(ctx, &head, "metis_getCommonHead"); err != nil || head == nil || head.Height != "0x0" {
+			t.Fatal("missing genesis head", head, err)
+		}
+		if err := client.CallContext(ctx, &head, "metis_getCommonHead", "0x1"); err != nil || head != nil {
+			t.Fatal("future head must return null", head, err)
+		}
 		if conn, err := new(net.Dialer).DialContext(ctx, "tcp", "127.0.0.1:"+public); err == nil {
 			_ = conn.Close()
 			t.Fatal("HTTP enabled without --http")

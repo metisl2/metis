@@ -31,8 +31,8 @@ type publicEvidence struct {
 	FirstSourceThrough                          uint64
 }
 
-func (s *service) startExchange(ctx context.Context, c Config, public bool) error {
-	if public && s.role == ValidatorRole {
+func (s *service) startExchange(ctx context.Context, plan exchangePlan) error {
+	if plan.publishAuctions {
 		s.auctionOut = p2p.NewAuctionPublisher(s.gateways)
 		s.workers.Go(func() { s.auctionOut.Run(ctx, s.host, &s.active) })
 	}
@@ -48,16 +48,13 @@ func (s *service) startExchange(ctx context.Context, c Config, public bool) erro
 			}
 		}
 	}
-	seeds, err := peerAddresses(c.Seeds)
-	if err != nil {
-		return err
-	}
+	seeds := plan.seeds
 	var gateways []peer.ID
 	for _, seed := range seeds {
 		gateways = append(gateways, seed.ID)
 	}
 	auctions := auctionSubscriber{s, gateways}
-	if public && c.Listen != "" {
+	if plan.mesh {
 		mesh, err := s.host.JoinPublic(ctx, seeds, s.validateTransactionGossip, s.headerExchange().ValidateGossip, auctions.validate)
 		if err != nil {
 			return err
@@ -70,22 +67,32 @@ func (s *service) startExchange(ctx context.Context, c Config, public bool) erro
 		}
 		s.headers = make(chan protocol.SignedHeader, p2p.HeaderPageSize)
 		s.host.Handle(p2p.HeadersByRange, s.headerExchange().ServeRange)
+		s.workers.Go(func() { s.publishHeaders(ctx) })
 	}
-	s.serveTransactions(ctx, public)
-	s.workers.Go(func() { s.propagate(ctx) })
-	if public || s.role != GatewayRole {
+	s.serveTransactions(ctx, plan.public)
+	s.workers.Go(func() { s.propagateTransactions(ctx) })
+	if plan.discover {
 		s.workers.Go(func() { s.discover(ctx, seeds, auctions) })
 	}
 	return nil
 }
 
-func (s *service) propagate(ctx context.Context) {
+func (s *service) publishHeaders(ctx context.Context) {
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case h := <-s.headers:
 			_ = s.mesh.PublishHeader(ctx, h)
+		}
+	}
+}
+
+func (s *service) propagateTransactions(ctx context.Context) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
 		case hash := <-s.events:
 			s.broadcastTransaction(ctx, hash)
 		}
@@ -106,61 +113,140 @@ const (
 	safetyHalt     = "safety_halt"
 )
 
+// Only the public history loop consumes progress and owns the schedule.
+// Core nodes already have a role loop for their configured Gateways.
 func (s *service) discover(ctx context.Context, seeds []peer.AddrInfo, auctions auctionSubscriber) {
+	deadline := time.Now().Add(p2p.ArchiveLookupTimeout)
+	inventoryTick := time.NewTicker(time.Second)
+	defer inventoryTick.Stop()
+	wake(s.inventoryWake)
+	if s.mesh == nil {
+		s.pollInventories(ctx, inventoryTick.C, seeds, deadline, auctions)
+		return
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	if len(seeds) > 0 {
+		s.workers.Go(func() { s.maintainSeeds(ctx, seeds, time.Second) })
+	}
+	var initialArchives <-chan struct{}
+	if len(s.archives) > 0 {
+		first := make(chan struct{})
+		initialArchives = first
+		s.workers.Go(func() { s.maintainArchives(ctx, deadline, first) })
+	}
+	s.workers.Go(func() { s.pollInventories(ctx, inventoryTick.C, seeds, deadline, auctions) })
 	tick := time.NewTicker(time.Second)
 	defer tick.Stop()
-	cursors := map[peer.ID]common.Hash{}
-	deadline := time.Now().Add(p2p.ArchiveLookupTimeout)
 	var preferred peer.ID
-	var progress <-chan struct{}
-	var q *syncSchedule
-	if s.mesh != nil {
-		q = s.schedule()
-		progress = s.host.Progress()
-	}
-	inventory := true
+	q := s.schedule()
 	for ctx.Err() == nil {
-		inventorySources := s.publicSources(ctx, seeds, preferred, deadline)
-		if s.mesh != nil {
-			sources := s.historySources(inventorySources)
-			for id := range q.attempts {
-				if !slices.Contains(sources, id) {
-					delete(q.attempts, id)
-				}
-			}
-			result := s.syncSources(ctx, sources, q)
-			if result.State == safetyHalt {
-				telemetry.Log(ctx, slog.LevelError, "history synchronization halted")
-				return
-			}
-			if result.State == syncingHistory && slices.Contains(s.archives, result.Source) {
-				preferred = result.Source
+		sources := s.historySources(s.publicSources(seeds, preferred, deadline))
+		// Admitted Archives can serve immediately. Allow fallback to seeds
+		// and other peers after the first lookup pass, including failures.
+		if initialArchives != nil {
+			sources = slices.DeleteFunc(sources, func(id peer.ID) bool { return !slices.Contains(s.archives, id) })
+		}
+		for id := range q.attempts {
+			if !slices.Contains(sources, id) {
+				delete(q.attempts, id)
 			}
 		}
-		if inventory {
-			s.refreshInventories(ctx, inventorySources, cursors, auctions)
+		result := s.syncSources(ctx, sources, q)
+		if result.State == safetyHalt {
+			telemetry.Log(ctx, slog.LevelError, "history synchronization halted")
+			return
 		}
-		inventory = s.waitDiscovery(ctx, tick.C, progress, q.retry())
+		if result.State == syncingHistory && slices.Contains(s.archives, result.Source) {
+			preferred = result.Source
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+		case <-initialArchives:
+			initialArchives = nil
+		case <-s.host.Progress():
+		case <-q.retry():
+		case <-s.headerWake:
+		}
 	}
 }
 
-// Every event resumes history discovery. Only the periodic tick and auction
-// hints request an inventory sweep. Keep both notifications independently buffered.
-func (s *service) waitDiscovery(ctx context.Context, tick <-chan time.Time, progress <-chan struct{}, retry <-chan time.Time) bool {
-	select {
-	case <-ctx.Done():
-	case <-tick:
-		return true
-	case <-progress:
-	case <-retry:
-	case <-s.headerWake:
-	case <-s.inventoryWake:
-		return true
+// Dialing and DHT lookups may take longer than a history retry. Connection
+// admission wakes the history loop independently of the remaining dials.
+func (s *service) maintainSeeds(ctx context.Context, seeds []peer.AddrInfo, timeout time.Duration) {
+	tick := time.NewTicker(time.Second)
+	defer tick.Stop()
+	for ctx.Err() == nil {
+		for _, seed := range seeds {
+			attempt, cancel := context.WithTimeout(ctx, timeout)
+			_ = s.host.Connect(attempt, seed)
+			cancel()
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+		}
 	}
-	return false
+}
+
+func (s *service) maintainArchives(ctx context.Context, deadline time.Time, first chan<- struct{}) {
+	tick := time.NewTicker(time.Second)
+	defer tick.Stop()
+	for ctx.Err() == nil {
+		if !s.awaitingRouting(deadline) {
+			for _, id := range s.archives {
+				err := s.mesh.ConnectArchive(ctx, s.host, id)
+				if err == nil && first != nil {
+					// Connect can return before the initial Status exchange.
+					_, _, err = s.host.RemoteProgress(ctx, id)
+				}
+				if err != nil && ctx.Err() == nil && s.metrics != nil {
+					s.metrics.Failures.WithLabelValues(syncFailure(err, false)).Inc()
+				}
+			}
+			if first != nil {
+				close(first)
+				first = nil
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+		}
+	}
+}
+
+func (s *service) awaitingRouting(deadline time.Time) bool {
+	return len(s.archives) > 0 && s.mesh.Routing.RoutingTable().Size() == 0 && time.Now().Before(deadline)
+}
+
+// One worker owns all inventory cursors. Hints coalesce while it waits for
+// a peer, and a history wake never initiates an inventory sweep.
+func (s *service) pollInventories(ctx context.Context, tick <-chan time.Time, seeds []peer.AddrInfo, deadline time.Time, auctions auctionSubscriber) {
+	cursors := make(map[peer.ID]common.Hash)
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick:
+		case <-s.inventoryWake:
+		}
+		s.refreshInventories(ctx, s.publicSources(seeds, "", deadline), cursors, auctions)
+	}
 }
 
 func (s *service) refreshInventories(ctx context.Context, sources []peer.ID, cursors map[peer.ID]common.Hash, auctions auctionSubscriber) {
+	// Configured peers remain candidates across disconnects. Dynamic
+	// peers lose their cursor when they leave the candidate set.
+	for id := range cursors {
+		if !slices.Contains(sources, id) {
+			delete(cursors, id)
+		}
+	}
 	for _, id := range sources {
 		if ctx.Err() != nil {
 			return
@@ -244,20 +330,8 @@ func (s *service) syncFrom(ctx context.Context, id peer.ID, q *syncSchedule) (ou
 	}
 	s.setProgress(syncProgress{State: "checking_source", Source: id})
 	s.mu.Unlock()
-	if slices.Contains(s.archives, id) {
-		if err := s.mesh.ConnectArchive(ctx, s.host, id); err != nil {
-			delete(q.attempts, id)
-			if s.metrics != nil && !errors.Is(ctx.Err(), context.Canceled) {
-				s.metrics.Failures.WithLabelValues(syncFailure(err, false)).Inc()
-			}
-			return syncProgress{waitingSource, id, err.Error()}
-		}
-	}
-	_, _, err := s.host.RemoteProgress(ctx, id)
-	if err != nil {
-		delete(q.attempts, id)
-		return syncProgress{waitingSource, id, err.Error()}
-	}
+	// Admission signals Progress when Status completes. Waiting for it here
+	// would serialize already admitted sources behind a pending seed.
 	paths := s.host.ProgressPaths(id)
 	sample := preferredPath(paths, q.attempts[id].target.connection)
 	if sample.Connection == "" {
@@ -274,8 +348,8 @@ func (s *service) syncFrom(ctx context.Context, id peer.ID, q *syncSchedule) (ou
 		}
 		return wait
 	}
-	err = s.pullStep(ctx, id, target.local, false, func(work context.Context) error {
-		_, e := s.refreshPublicHistory(work, id)
+	err := s.pullStep(ctx, id, target.local, false, func(work context.Context) error {
+		_, e := s.refreshPublicHistory(p2p.WithHistoryPath(work, id, sample.Connection), id)
 		return e
 	})
 	advanced := s.commonHead().H > target.local.H
@@ -394,7 +468,7 @@ func (s *service) historySources(inventory []peer.ID) []peer.ID {
 	return history
 }
 
-func (s *service) publicSources(ctx context.Context, seeds []peer.AddrInfo, preferred peer.ID, discoveryDeadline time.Time) []peer.ID {
+func (s *service) publicSources(seeds []peer.AddrInfo, preferred peer.ID, discoveryDeadline time.Time) []peer.ID {
 	var sources []peer.ID
 	if s.mesh == nil {
 		for _, g := range s.gateways {
@@ -402,12 +476,7 @@ func (s *service) publicSources(ctx context.Context, seeds []peer.AddrInfo, pref
 		}
 		return sources
 	}
-	for _, seed := range seeds {
-		attempt, cancel := context.WithTimeout(ctx, time.Second)
-		_ = s.host.Connect(attempt, seed)
-		cancel()
-	}
-	if len(s.archives) > 0 && s.mesh.Routing.RoutingTable().Size() == 0 && time.Now().Before(discoveryDeadline) {
+	if s.awaitingRouting(discoveryDeadline) {
 		return nil
 	}
 	if preferred != "" {

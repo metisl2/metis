@@ -80,7 +80,7 @@ func (slots traceSlots) start(ctx context.Context, cfg *tracers.TraceConfig) (co
 }
 
 type debugAPI struct {
-	openState func() (InstalledView, func())
+	openState OpenState
 	slots     traceSlots
 }
 
@@ -240,7 +240,10 @@ func (a *debugAPI) TraceTransaction(ctx context.Context, hash common.Hash, cfg *
 		return nil, err
 	}
 	defer release()
-	node, closeView := a.openState()
+	node, closeView, err := a.openState(ctx)
+	if err != nil {
+		return nil, err
+	}
 	defer closeView()
 	factory, err := newTracerFactory(ctx, cfg, node.ExecutionChain().Config(), stop)
 	if err != nil {
@@ -275,7 +278,10 @@ func (a *debugAPI) traceBlock(ctx context.Context, ref rpc.BlockNumberOrHash, cf
 		return nil, err
 	}
 	defer release()
-	node, closeView := a.openState()
+	node, closeView, err := a.openState(ctx)
+	if err != nil {
+		return nil, err
+	}
 	defer closeView()
 	chain := node.ExecutionChain()
 	h, err := traceHeader(chain, ref)
@@ -336,7 +342,10 @@ func (a *debugAPI) TraceCall(ctx context.Context, args callArgs, ref *rpc.BlockN
 		return nil, err
 	}
 	defer release()
-	node, closeView := a.openState()
+	node, closeView, err := a.openState(ctx)
+	if err != nil {
+		return nil, err
+	}
 	defer closeView()
 	chain := node.ExecutionChain()
 	h, err := traceHeader(chain, blockOrLatest(ref))
@@ -382,7 +391,7 @@ func traceHeader(chain execution.Chain, ref rpc.BlockNumberOrHash) (*types.Heade
 	if num, ok := ref.Number(); ok && num == rpc.PendingBlockNumber {
 		return nil, invalidParams("tracing on top of pending is not supported")
 	}
-	h, err := rpcHeader(chain, ref)
+	h, err := rpcHeader(chain.History, ref)
 	if err == nil && h == nil {
 		err = errors.New("unknown execution block")
 	}

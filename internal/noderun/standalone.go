@@ -22,28 +22,18 @@ import (
 const observerSetupDir = ".observer-setup"
 
 type Observer struct {
-	Config Config
-	Image  *genesis.Image
-	lock   *flock.Flock
+	*runtimeConfig
+	Image *genesis.Image
+	lock  *flock.Flock
 }
 
 func (o *Observer) Close() error { return o.lock.Close() }
 
 // PrepareObserver holds the directory for a standalone run or offline import.
 func PrepareObserver(dir string, requested *Config, importingSnapshot bool) (*Observer, error) {
-	cfg, fresh, err := observerConfig(dir, requested)
+	o, fresh, err := resolveObserver(dir, requested, importingSnapshot)
 	if err != nil {
 		return nil, err
-	}
-	image, err := genesis.BuildInstalled(cfg.Network, cfg.Artifacts)
-	if err != nil {
-		return nil, err
-	}
-	migration := image.Commitments.MigrationManifestHash != (common.Hash{})
-	if fresh && migration && !importingSnapshot {
-		if _, err := os.Stat(filepath.Join(dir, "genesis")); err != nil {
-			return nil, fmt.Errorf("install verified migration Genesis offline before startup: %w", err)
-		}
 	}
 	if fresh {
 		if err := os.MkdirAll(dir, 0700); err != nil {
@@ -59,7 +49,7 @@ func PrepareObserver(dir string, requested *Config, importingSnapshot bool) (*Ob
 		return nil, fmt.Errorf("standalone node directory %q is already in use", dir)
 	}
 	if fresh {
-		err = prepareObserverFiles(dir, cfg, image, !importingSnapshot)
+		err = prepareObserverFiles(dir, o.Config, o.Image, !importingSnapshot)
 	} else if _, err = networkKey(dir, false); err != nil {
 		err = fmt.Errorf("read existing P2P identity %q: %w", filepath.Join(dir, peerKeyFile), err)
 	} else {
@@ -68,7 +58,30 @@ func PrepareObserver(dir string, requested *Config, importingSnapshot bool) (*Ob
 	if err != nil {
 		return nil, errors.Join(err, lock.Close())
 	}
-	return &Observer{Config: cfg, Image: image, lock: lock}, nil
+	o.lock = lock
+	return o, nil
+}
+
+func resolveObserver(dir string, requested *Config, importingSnapshot bool) (*Observer, bool, error) {
+	cfg, fresh, err := observerConfig(dir, requested)
+	if err != nil {
+		return nil, false, err
+	}
+	runtime, err := resolveRuntime(MemberConfig{Config: cfg, Public: true, Role: ObserverRole})
+	if err != nil {
+		return nil, false, err
+	}
+	image, err := genesis.BuildInstalled(cfg.Network, cfg.Artifacts)
+	if err != nil {
+		return nil, false, err
+	}
+	migration := image.Commitments.MigrationManifestHash != (common.Hash{})
+	if fresh && migration && !importingSnapshot {
+		if _, err := os.Stat(filepath.Join(dir, "genesis")); err != nil {
+			return nil, false, fmt.Errorf("install verified migration Genesis offline before startup: %w", err)
+		}
+	}
+	return &Observer{runtimeConfig: runtime, Image: image}, fresh, nil
 }
 
 func ReadObserverConfig(dir string) (Config, error) {
@@ -93,12 +106,6 @@ func observerConfig(dir string, requested *Config) (Config, bool, error) {
 	}
 	if cfg.History.Mode == "" {
 		cfg.History.Mode = HistoryFull
-	}
-	if err := cfg.validate(); err != nil {
-		return Config{}, false, err
-	}
-	if _, err := cfg.archiveIDs(); err != nil {
-		return Config{}, false, err
 	}
 	if err := cfg.resolvePaths(); err != nil {
 		return Config{}, false, err
@@ -126,12 +133,6 @@ func observerConfig(dir string, requested *Config) (Config, bool, error) {
 		}
 	}
 
-	if reflect.ValueOf(cfg.RPC).IsZero() {
-		cfg.RPC = DefaultRPCConfig()
-	}
-	if err := cfg.RPC.validate(); err != nil {
-		return Config{}, false, err
-	}
 	return cfg, fresh, nil
 }
 
@@ -216,5 +217,5 @@ func RunObserver(ctx context.Context, dir string, requested *Config, obs telemet
 		return err
 	}
 	defer func() { _ = o.Close() }()
-	return run(ctx, dir, MemberConfig{Config: o.Config, Public: true, Role: ObserverRole}, obs, o.Image)
+	return run(ctx, dir, o.runtimeConfig, obs, o.Image)
 }

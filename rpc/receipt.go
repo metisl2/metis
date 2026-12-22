@@ -10,7 +10,9 @@ import (
 )
 
 // ReadReceipt reconstructs the wallet receipt at the published execution head.
-func ReadReceipt(n execution.Chain, hash common.Hash) (*FeeReceipt, error) {
+func ReadReceipt(n interface {
+	TransactionReceipt(common.Hash) (*execution.TransactionReceipt, error)
+}, hash common.Hash) (*FeeReceipt, error) {
 	r, err := n.TransactionReceipt(hash)
 	if err != nil || r == nil {
 		return nil, err
@@ -62,7 +64,7 @@ type FeeReceipt struct {
 }
 
 func (a *ethAPI) GetBlockReceipts(ref rpc.BlockNumberOrHash) ([]*FeeReceipt, error) {
-	chain := a.read().ExecutionChain()
+	chain := a.read().ExecutionHistory()
 	h, err := rpcHeader(chain, ref)
 	if err != nil || h == nil {
 		return nil, err

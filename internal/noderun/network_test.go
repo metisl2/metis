@@ -121,7 +121,7 @@ func serviceAtDataDir(t *testing.T, dir, sourceDir, mode string) *service {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = h.Close() })
-	return &service{dataDir: dir, observer: mode != "", retention: historySettings{Mode: mode}, node: n, mu: n.Coordinator(), host: h, image: img}
+	return &service{dataDir: dir, observer: mode != "", retention: historySettings{Mode: mode}, node: n, mu: n.Coordinator(), stateGeneration: newStateGeneration(), host: h, image: img}
 }
 
 func TestOpenCatchesUpThroughSecondGateway(t *testing.T) {
@@ -372,6 +372,7 @@ func testSlowOpen(t *testing.T, relayed bool, mode string) {
 	nodes := archivedServices(t, "consensus", "consensus")
 	first, second := nodes[0], nodes[1]
 	local := serviceAtGenesis(t, "spec/genesis", "")
+	local.role = SequencerRole
 	waitForPathHistory(t, local)
 	release, started := make(chan struct{}), make(chan struct{}, 1)
 	unblock := sync.OnceFunc(func() { close(release) })
@@ -549,5 +550,8 @@ func testSlowOpen(t *testing.T, relayed bool, mode string) {
 	}
 	if err != nil || len(started) != 1 || local.commonHead() != auth.Head || bid.Bid.Amount != 10 || (wallClock{}).Now() > o.BidDeadline {
 		t.Fatalf("first=%d head=%d bid=%d err=%v", len(started), local.commonHead().H, bid.Bid.Amount, err)
+	}
+	if p := readLocalStatus(t, local).Production; p.Duty != "bid" || p.Stage != "bid_pending" || p.ParentBlockID != auth.Head.BlockID || p.FreshOpen != nil {
+		t.Fatalf("missing live Sequencer bid: %+v", p)
 	}
 }

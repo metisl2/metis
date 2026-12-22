@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -38,6 +39,77 @@ func startTestGateways(t *testing.T, s *service, route protocol.SignedRoute) {
 			case <-s.links.changed:
 			}
 		}
+	}
+}
+
+func TestDedicatedHistoryAdmission(t *testing.T) {
+	t.Chdir("../..")
+	ctx, cancel := context.WithCancel(t.Context())
+	local := serviceAtGenesis(t, "spec/genesis", "")
+	local.role, local.syncMode = GatewayRole, "dedicated"
+	defer func() { cancel(); local.workers.Wait() }()
+	pending := serviceAtGenesis(t, "spec/genesis", "")
+	equal := serviceAtGenesis(t, "spec/genesis", "")
+	ahead := archivedServices(t, "consensus")[0]
+	entered, release := make(chan struct{}), make(chan struct{})
+	notify := sync.OnceFunc(func() { close(entered) })
+	defer close(release)
+	pending.host.SetStreamHandler("/metis/status/1.0.0", func(st network.Stream) {
+		notify()
+		<-release
+		_ = st.Reset()
+	})
+	requested := make(chan struct{})
+	first := sync.OnceFunc(func() { close(requested) })
+	ahead.history.ServeSignedReplay(func(uint64) (storage.SignedReplay, error) {
+		first()
+		return storage.SignedReplay{}, errors.New("history unavailable")
+	})
+	var peers []peer.AddrInfo
+	for _, s := range []*service{pending, equal, ahead} {
+		info := peer.AddrInfo{ID: s.host.ID(), Addrs: s.host.Addrs()}
+		if err := local.host.Connect(ctx, info); err != nil {
+			t.Fatal(err)
+		}
+		if s != pending {
+			awaitRemoteHead(t, local.host, info.ID, s.commonHead())
+		}
+		peers = append(peers, info)
+	}
+	select {
+	case <-entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("no initial Status")
+	}
+	local.startGatewayHistory(ctx, peers)
+	select {
+	case <-requested:
+	case <-time.After(time.Second):
+		t.Fatal("pending Status blocked a ready history source")
+	}
+	wait := func(state string) localStatus {
+		t.Helper()
+		deadline := time.After(5 * time.Second)
+		tick := time.NewTicker(10 * time.Millisecond)
+		defer tick.Stop()
+		for {
+			status := readLocalStatus(t, local)
+			if status.State == state {
+				return status
+			}
+			select {
+			case <-deadline:
+				t.Fatalf("waiting for %s, got %+v at H%d", state, status.syncProgress, status.Head.H)
+			case <-tick.C:
+			}
+		}
+	}
+	if status := wait(blockedHistory); status.Source != ahead.host.ID() || status.Reason == "" || status.Head.H != 0 {
+		t.Fatal("equal peer obscured unavailable higher history", status.syncProgress)
+	}
+	ahead.history.ServeSignedReplay(ahead.node.ExportSignedReplay)
+	if status := wait(waitingHeader); status.Head != ahead.commonHead() || status.Reason != "" {
+		t.Fatal("missing recovery after replay became available", status.syncProgress)
 	}
 }
 
@@ -161,6 +233,84 @@ func TestGatewayLifecycle(t *testing.T) {
 	})
 }
 
+func TestPendingAuctionStatus(t *testing.T) {
+	t.Chdir("../..")
+	for _, tc := range []struct {
+		purpose protocol.SigningPurpose
+		duty    string
+	}{
+		{protocol.OpenSigning, "open"},
+		{protocol.SelectionSigning, "selection"},
+	} {
+		t.Run(tc.duty, func(t *testing.T) {
+			s := serviceAtGenesis(t, "spec/genesis", "")
+			s.role = ValidatorRole
+			parent := s.node.Head()
+			anchor := s.image.Anchor()
+			facts := l1source.ArchivedFacts{anchor.Finality: anchor}
+			v, err := testkeys.Open(t.TempDir(), auctionFixtureKey(t, 1).Private, facts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = v.Close() }()
+			s.signer = v
+			seq, err := testkeys.Open(t.TempDir(), auctionFixtureKey(t, 2).Private, facts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = seq.Close() }()
+			clock := nativeSigningClock(parent.Time)
+			v.OnSigningStage = func(p protocol.SigningPurpose, stage string) {
+				if p == tc.purpose && stage == "signature" {
+					panic("interrupt after durable signature")
+				}
+			}
+			func() {
+				defer func() {
+					if failure := recover(); failure != "interrupt after durable signature" {
+						t.Fatalf("did not reach %s: %v", tc.duty, failure)
+					}
+				}()
+				_, _ = s.node.Produce(t.Context(), &clock, v, seq, protocol.Quote{BidGwei: 30})
+			}()
+			check := func(s *service, stage, duty string) {
+				t.Helper()
+				got := readLocalStatus(t, s).Production
+				if got.Stage != stage || got.Duty != duty || got.ParentH != parent.H || got.ParentBlockID != parent.BlockID ||
+					got.FreshOpen != nil || (got.Reason != "") != (stage == "blocked") {
+					t.Fatalf("want %s, %s at original parent without fresh authorization, got %+v", stage, duty, got)
+				}
+			}
+			s.maintainGateways(t.Context(), newSyncSchedule())
+			check(s, "blocked", tc.duty)
+			if tc.purpose == protocol.SelectionSigning {
+				bidder := serviceAtGenesis(t, "spec/genesis", "")
+				bidder.role, bidder.signer = SequencerRole, seq
+				bidder.maintainGateways(t.Context(), newSyncSchedule())
+				check(bidder, "blocked", "bid")
+			}
+
+			// Read the admin snapshot while replaying the original Open under
+			// the production coordinator and the signer lock.
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			defer s.routes.Close()
+			observed := false
+			v.OnSigningStage = func(p protocol.SigningPurpose, stage string) {
+				if p == protocol.OpenSigning && stage == "intent" {
+					check(s, "recovering_"+tc.duty, tc.duty)
+					observed = true
+					cancel()
+				}
+			}
+			err = s.produce(ctx, protocol.SignedRoute{}, newSyncSchedule())
+			if !observed || readLocalStatus(t, s).Production.FreshOpen != nil {
+				t.Fatalf("expected journal recovery without fresh Open check: %v", err)
+			}
+		})
+	}
+}
+
 func TestRecoverPersistedResultWithoutGatewayLease(t *testing.T) {
 	t.Chdir("../..")
 	dir, journal := t.TempDir(), t.TempDir()
@@ -216,6 +366,10 @@ func TestRecoverPersistedResultWithoutGatewayLease(t *testing.T) {
 	if err != nil || !bytes.Equal(got, raw) {
 		t.Fatal("did not recover exact signed record", err)
 	}
+	status := readLocalStatus(t, local)
+	if p := status.Production; p == nil || p.LastRecoveredResultH != 1 || p.UsableGateways != 0 || p.FreshOpen != nil {
+		t.Fatalf("unexpected recovery status: %+v", p)
+	}
 	if body, _, err := local.signer.Intent(2, protocol.OpenSigning, protocol.FirstAttempt); err != nil || body != nil {
 		t.Fatal("unexpected fresh Open", err)
 	}
@@ -245,6 +399,10 @@ func TestValidatorUsableGatewayPaths(t *testing.T) {
 			t.Fatal("lost reservation")
 		}
 		lease := local.checkGatewayLease(q)
+		status := readLocalStatus(t, local)
+		if p := status.Production; p == nil || p.GatewaysAtH != status.Head.H || float64(p.UsableGateways) != want || (p.Reason != "") != (want == 0) {
+			t.Errorf("gateway status %+v, want %v", p, want)
+		}
 		if got := testutil.ToFloat64(metrics.Usable.WithLabelValues()); got != want || (lease == nil) != (want == 1) {
 			t.Errorf("usable=%v want=%v lease=%v", got, want, lease)
 		}
@@ -337,6 +495,9 @@ func TestRetiredValidatorClearsUsableGateways(t *testing.T) {
 	local.workers.Wait()
 	if g.commonHead() != local.commonHead() || local.roleRoute.Load() != nil {
 		t.Fatal("rotation or handoff incomplete")
+	}
+	if p := readLocalStatus(t, local).Production; p == nil || p.Stage != "inactive" || p.UsableGateways != 0 || p.Reason == "" {
+		t.Fatalf("retired status %+v", p)
 	}
 	if got := testutil.ToFloat64(gauge); got != 0 {
 		t.Fatalf("retired Validator retained %v usable Gateways", got)
@@ -434,5 +595,53 @@ func TestGatewayInstallInvalidatesEarlierGatewayFailure(t *testing.T) {
 				t.Fatal("checked H4 failure blocked healthy lease", err)
 			}
 		})
+	}
+}
+
+func TestShutdownDrainsInstallation(t *testing.T) {
+	t.Chdir("../..")
+	local := serviceAtGenesis(t, "spec/genesis", "")
+	v, err := testkeys.Open(t.TempDir(), auctionFixtureKey(t, 1).Private, l1source.ArchivedFacts{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	local.signer = v
+	parent := local.node.Head()
+	started, drained := make(chan struct{}), make(chan error, 1)
+	waiter := make(chan error, 1)
+	go func() {
+		waiter <- local.pullStep(t.Context(), "source", parent, false, func(ctx context.Context) error {
+			close(started)
+			<-ctx.Done()
+			// Draining a cancelled job must still be able to take the node
+			// coordinator and inspect the signing journal before resources close.
+			local.mu.Lock()
+			defer local.mu.Unlock()
+			_, err := v.HasSignedResult(parent.H + 1)
+			drained <- err
+			return ctx.Err()
+		})
+	}()
+	<-started
+	done := make(chan struct{})
+	go func() { local.close(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("shutdown could not drain installer")
+	}
+	select {
+	case err := <-drained:
+		if err != nil {
+			t.Fatal("journal closed before installer drained", err)
+		}
+	default:
+		t.Fatal("installer still running after shutdown")
+	}
+	if err := <-waiter; !errors.Is(err, errSyncing) && !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	if err := local.pullStep(t.Context(), "late", parent, false, func(context.Context) error { return errors.New("late installation") }); !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
 	}
 }

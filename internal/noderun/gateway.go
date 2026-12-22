@@ -23,13 +23,6 @@ type gatewayMaintenance struct {
 	changed chan struct{}
 }
 
-func notifyGateway(ch chan struct{}) {
-	select {
-	case ch <- struct{}{}:
-	default:
-	}
-}
-
 func (s *service) startGateways(ctx context.Context) {
 	s.links = gatewayMaintenance{byPeer: make(map[peer.ID]*gatewayWorker), changed: make(chan struct{}, 1)}
 	for _, g := range s.gateways {
@@ -66,7 +59,7 @@ func (s *service) keepGateway(ctx context.Context, g peer.AddrInfo, w *gatewayWo
 		err := held.Ensure(ctx, s.host, g, *route)
 		l := held[g.ID]
 		w.lease.Store(&l)
-		notifyGateway(s.links.changed)
+		wake(s.links.changed)
 		wait := time.Until(l.Renewal())
 		if err != nil {
 			wait = time.Second
@@ -89,7 +82,7 @@ func (s *service) updateLinks(route protocol.SignedRoute) {
 	for _, w := range s.links.byPeer {
 		l := w.lease.Load()
 		if changed || (l != nil && l.Connection() == "" && !l.Renewal().IsZero()) {
-			notifyGateway(w.wake)
+			wake(w.wake)
 		}
 	}
 }
@@ -109,6 +102,7 @@ func (s *service) leasePath(id peer.ID, auth consensus.RouteAuthority) string {
 func (s *service) maintainGateways(ctx context.Context, q *syncSchedule) bool {
 	usable := 0
 	registered := false
+	progress := syncProgress{State: waitingSource, Reason: "no connected gateway"}
 	for _, g := range s.gateways {
 		if len(s.host.ProgressPaths(g.ID)) == 0 {
 			delete(q.attempts, g.ID)
@@ -119,16 +113,31 @@ func (s *service) maintainGateways(ctx context.Context, q *syncSchedule) bool {
 		s.mu.Unlock()
 		registered = registered || path != ""
 		err := s.scheduledSync(ctx, g, path != "" && s.role == ValidatorRole, q)
+		progress.recordSource(g.ID, err)
 		if s.role != ValidatorRole && err == nil && path != "" {
 			usable++
 		}
 	}
+	s.setProgress(progress)
+	var parent protocol.Head
 	if s.role == ValidatorRole {
 		s.mu.Lock()
-		q.invalidateStaleDownloads(s.node.Head())
+		parent = s.node.Head()
+		q.invalidateStaleDownloads(parent)
 		usable = s.readyGatewayCount(q)
 		s.mu.Unlock()
+	} else {
+		parent = s.node.History().Head()
 	}
-	s.reportGateways(ctx, usable)
+	stage, reason := "checking_duties", ""
+	switch {
+	case !registered:
+		stage, reason = "blocked", "no registered gateway lease"
+	case usable == 0:
+		stage, reason = "blocked", "gateway history unconfirmed"
+	case s.role == SequencerRole:
+		stage = "waiting_open"
+	}
+	s.reportGateways(ctx, parent, usable, stage, reason)
 	return registered
 }

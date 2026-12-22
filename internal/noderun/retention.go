@@ -104,14 +104,8 @@ func (c Config) retention() (historySettings, error) {
 }
 
 func (s *service) signalHistory() {
-	select {
-	case s.signatureWake <- struct{}{}:
-	default:
-	}
-	select {
-	case s.historyWake <- struct{}{}:
-	default:
-	}
+	wake(s.signatureWake)
+	wake(s.historyWake)
 }
 
 func (s *service) maintainHistory(ctx context.Context) {
@@ -128,8 +122,10 @@ func (s *service) maintainHistory(ctx context.Context) {
 		taskCtx, end := telemetry.Start(ctx, "maintenance", "tx_index")
 		changed, more, err := s.node.MaintainTransactionIndex(s.retention.Transactions)
 		finishMaintenance(taskCtx, "tx_index", changed, err, end)
-		s.historyStatus.IndexError = errorText(err)
 		s.mu.Unlock()
+		s.statusMu.Lock()
+		s.historyStatus.IndexError = errorText(err)
+		s.statusMu.Unlock()
 		if more && err == nil {
 			s.signalHistory()
 		}
@@ -146,9 +142,9 @@ func (s *service) maintainHistory(ctx context.Context) {
 			before := s.node.History().StateAnchor()
 			err := s.maintainState(taskCtx)
 			finishMaintenance(taskCtx, "state_prune", s.node.History().StateAnchor() != before, err, end)
-			s.mu.Lock()
+			s.statusMu.Lock()
 			s.historyStatus.StateWaiting = errorText(err)
-			s.mu.Unlock()
+			s.statusMu.Unlock()
 		}
 		s.mu.Lock()
 		s.refreshHistoryRanges()

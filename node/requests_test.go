@@ -70,6 +70,7 @@ type requestStep struct {
 	Receipts               []hexutil.Bytes `json:",omitempty"`
 }
 type requestHistory struct {
+	publish         func(protocol.PublicAuction)
 	Manifest        *genesis.Manifest
 	steps           []requestStep
 	t               *testing.T
@@ -302,7 +303,7 @@ func (f *requestHistory) signedTxGas(k byte, to common.Address, wei *big.Int, da
 }
 func (f *requestHistory) block(offers ...consensus.Offer) {
 	f.t.Helper()
-	raw, err := f.n.ProduceBlock(f.t.Context(), &f.clock, f.val, offers, nil)
+	raw, err := f.n.ProduceBlock(f.t.Context(), &f.clock, f.val, Production{Offers: offers, OnPublicAuction: f.publish})
 	if err != nil {
 		if len(offers) == 1 && offers[0].Submit == nil {
 			if open, e := f.n.open(f.clock.Now(), protocol.FirstAttempt); e == nil {
@@ -1693,7 +1694,7 @@ func TestRecommittedBeneficiary(t *testing.T) {
 	// Member 1 signs the actual execution result for member 2. Keep the bid,
 	// selection and original input identical for both validator judgments.
 	offer := f.committedCandidate(0, f.seq, raw, other.Execution.Block.Hash())
-	penalty, err := f.n.ProduceBlock(t.Context(), &f.clock, f.val, []consensus.Offer{offer}, nil)
+	penalty, err := f.n.ProduceBlock(t.Context(), &f.clock, f.val, Production{Offers: []consensus.Offer{offer}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2203,7 +2204,7 @@ func TestTransactionCountBeforeDeliveryWitnesses(t *testing.T) {
 			}
 			parent := f.n.Head()
 			offer := f.committedCandidate(0, f.seq, raw, common.Hash{})
-			signed, err := f.n.ProduceBlock(t.Context(), &f.clock, f.val, []consensus.Offer{offer}, nil)
+			signed, err := f.n.ProduceBlock(t.Context(), &f.clock, f.val, Production{Offers: []consensus.Offer{offer}})
 			_, stored, readErr := f.val.ReceivedDelivery(parent.H+1, 0)
 			if readErr != nil {
 				t.Fatal(readErr)
@@ -2252,7 +2253,7 @@ func TestUnavailableKeyRevealCannotSettleDelivery(t *testing.T) {
 	substitute.Proof[0] ^= 1
 	for _, sidecars := range [][]protocol.KeyRevealSidecar{nil, {substitute}} {
 		offer := f.committedCandidate(0, f.seq, raw, common.Hash{}, sidecars...)
-		if _, err := f.n.ProduceBlock(t.Context(), &f.clock, f.val, []consensus.Offer{offer}, nil); !errors.Is(err, protocol.ErrKeyRevealUnavailable) {
+		if _, err := f.n.ProduceBlock(t.Context(), &f.clock, f.val, Production{Offers: []consensus.Offer{offer}}); !errors.Is(err, protocol.ErrKeyRevealUnavailable) {
 			t.Fatalf("unavailable witness produced a delivery judgment: %v", err)
 		}
 		_, received, err := f.val.ReceivedDelivery(parent.H+1, 0)

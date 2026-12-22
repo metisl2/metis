@@ -5,7 +5,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -205,7 +204,7 @@ func TestProxyUpgradeHistory(t *testing.T) {
 	if err = n.ReplayDirectory(ctx, filepath.Join(work, "history"), record.H, nil); err != nil {
 		t.Fatal(err)
 	}
-	s, err := Open(data, path, out, image, n, nil, new(sync.RWMutex), primary, archive)
+	s, err := Open(data, path, out, image, n, nil, func() (*node.History, func()) { return n.History(), func() {} }, primary, archive)
 	if err != nil {
 		t.Fatal(err)
 	}

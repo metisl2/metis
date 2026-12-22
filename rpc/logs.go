@@ -36,7 +36,7 @@ func (a *ethAPI) GetLogs(ctx context.Context, criteria filters.FilterCriteria) (
 		return nil, err
 	}
 	view := a.read()
-	chain := view.ExecutionChain()
+	chain := view.ExecutionHistory()
 	first, last, err := logRange(chain, criteria)
 	if err != nil {
 		return nil, err
@@ -75,7 +75,7 @@ func (a *ethAPI) GetLogs(ctx context.Context, criteria filters.FilterCriteria) (
 	return logs, nil
 }
 
-func indexedLogs(ctx context.Context, chain execution.Chain, matcher filtermaps.MatcherBackend, requested common.Range[uint64], criteria filters.FilterCriteria) (common.Range[uint64], []*types.Log) {
+func indexedLogs(ctx context.Context, chain execution.History, matcher filtermaps.MatcherBackend, requested common.Range[uint64], criteria filters.FilterCriteria) (common.Range[uint64], []*types.Log) {
 	defer matcher.Close()
 	before, err := syncLogIndex(ctx, matcher)
 	if err != nil {
@@ -115,7 +115,7 @@ func syncLogIndex(ctx context.Context, matcher filtermaps.MatcherBackend) (filte
 	return matcher.SyncLogIndex(ctx)
 }
 
-func scanLogs(ctx context.Context, chain execution.Chain, first, last uint64, logs []*types.Log, criteria filters.FilterCriteria) ([]*types.Log, error) {
+func scanLogs(ctx context.Context, chain execution.History, first, last uint64, logs []*types.Log, criteria filters.FilterCriteria) ([]*types.Log, error) {
 	for height := first; ; height++ {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -145,7 +145,7 @@ func scanLogs(ctx context.Context, chain execution.Chain, first, last uint64, lo
 	return logs, nil
 }
 
-func logRange(chain execution.Chain, criteria filters.FilterCriteria) (uint64, uint64, error) {
+func logRange(chain execution.History, criteria filters.FilterCriteria) (uint64, uint64, error) {
 	if criteria.BlockHash != nil {
 		h, err := chain.CanonicalHeaderByHash(*criteria.BlockHash)
 		if err != nil {

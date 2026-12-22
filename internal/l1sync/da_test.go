@@ -6,7 +6,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -759,7 +758,7 @@ func checkSnapshotGap(t *testing.T, run string, image *genesis.Image, mode strin
 	if err != nil {
 		t.Fatal(err)
 	}
-	s, err := Open(t.TempDir(), filepath.Join(work, "route.json"), "", image, n, n.L1CollectionArchive(), new(sync.RWMutex), a, b)
+	s, err := Open(t.TempDir(), filepath.Join(work, "route.json"), "", image, n, n.L1CollectionArchive(), func() (*node.History, func()) { return n.History(), func() {} }, a, b)
 	if err != nil {
 		t.Fatal(err)
 	}

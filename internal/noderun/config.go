@@ -112,6 +112,7 @@ func validateConfigNulls(data []byte, prefix string, nullable []string) error {
 
 func (c *Config) resolvePaths() error {
 	paths := []*string{&c.SignatureVerifier, &c.Network, &c.Artifacts, &c.L1References, &c.History.FinalityEvidence, &c.History.SettlementRoute}
+	c.History.SignatureArchives = slices.Clone(c.History.SignatureArchives)
 	for i := range c.History.SignatureArchives {
 		paths = append(paths, &c.History.SignatureArchives[i].Root)
 	}
@@ -128,34 +129,14 @@ func (c *Config) resolvePaths() error {
 	return nil
 }
 
-func (c Config) validate() error {
-	if c.Sequencer.Bid != nil {
-		if err := c.Sequencer.Bid.Validate(); err != nil {
-			return err
+func validateBootstrap(peers []peer.AddrInfo) error {
+	for _, info := range peers {
+		for _, transport := range info.Addrs {
+			// A DNSADDR record may resolve to a complete QUIC endpoint.
+			if !mafmt.Base(ma.P_DNSADDR).Matches(transport) && !dialableQUIC(transport) && !dialableTCP(transport) {
+				return fmt.Errorf("invalid bootstrap address %q", transport)
+			}
 		}
-	}
-	if _, err := c.retention(); err != nil {
-		return err
-	}
-	if c.AdminPort < 1 || c.AdminPort > 65535 {
-		return errors.New("invalid admin port")
-	}
-	if err := c.validateListeners(); err != nil {
-		return err
-	}
-	for _, addr := range c.Seeds {
-		info, err := peer.AddrInfoFromString(addr)
-		if err != nil || len(info.Addrs) == 0 {
-			return fmt.Errorf("invalid bootstrap address %q", addr)
-		}
-		transport := info.Addrs[0]
-		// A DNSADDR record may resolve to a complete QUIC endpoint.
-		if !mafmt.Base(ma.P_DNSADDR).Matches(transport) && !dialableQUIC(transport) && !dialableTCP(transport) {
-			return fmt.Errorf("invalid bootstrap address %q", addr)
-		}
-	}
-	if c.Network == "" || c.Artifacts == "" {
-		return errors.New("missing genesis material path")
 	}
 	return nil
 }
@@ -167,28 +148,32 @@ var (
 	quicListenAddress = mafmt.Or(quicAddress, mafmt.And(mafmt.Base(ma.P_IP6ZONE), mafmt.Base(ma.P_IP6), mafmt.Base(ma.P_UDP), mafmt.Base(ma.P_QUIC_V1)))
 )
 
-func (c Config) validateListeners() error {
+func (c *runtimeConfig) resolveListeners() error {
 	listen, err := ma.NewMultiaddr(c.Listen)
 	if err != nil || !quicListenAddress.Matches(listen) {
 		return fmt.Errorf("invalid QUIC listen address %q", c.Listen)
 	}
+	c.listen = listen
 	if c.Announce != "" {
 		addr, err := ma.NewMultiaddr(c.Announce)
 		if err != nil || !dialableQUIC(addr) {
 			return fmt.Errorf("invalid QUIC announce address %q", c.Announce)
 		}
+		c.announced = append(c.announced, addr)
 	}
 	if c.TCPListen != "" {
 		a, err := ma.NewMultiaddr(c.TCPListen)
 		if err != nil || !tcpListenAddress.Matches(a) {
 			return fmt.Errorf("invalid TCP fallback listener %q", c.TCPListen)
 		}
+		c.tcpListen = a
 	}
 	if c.TCPAnnounce != "" {
 		a, err := ma.NewMultiaddr(c.TCPAnnounce)
 		if c.TCPListen == "" || err != nil || !dialableTCP(a) {
 			return fmt.Errorf("invalid TCP announcement %q", c.TCPAnnounce)
 		}
+		c.announced = append(c.announced, a)
 	}
 	return nil
 }
@@ -205,6 +190,9 @@ func peerAddresses(raw []string) ([]peer.AddrInfo, error) {
 		info, err := peer.AddrInfoFromString(value)
 		if err != nil {
 			return nil, err
+		}
+		if len(info.Addrs) == 0 {
+			return nil, errors.New("peer address missing transport")
 		}
 		i := slices.IndexFunc(peers, func(p peer.AddrInfo) bool { return p.ID == info.ID })
 		if i < 0 {
@@ -234,4 +222,11 @@ func (c Config) archiveIDs() ([]peer.ID, error) {
 		ids = append(ids, id)
 	}
 	return ids, nil
+}
+
+func validateArchiveSources(archives []peer.ID, local peer.ID) error {
+	if slices.Contains(archives, local) {
+		return errors.New("local identity configured as an archive source")
+	}
+	return nil
 }

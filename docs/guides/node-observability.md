@@ -11,6 +11,33 @@ The defaults are text logs on stderr, level `info`, and tracing disabled. Levels
 
 Scrape the loopback admin listener with `GET /metrics` or `GET /node/{peerID}/metrics`. The latter binds requests to the expected local node identity. Add deployment, network and instance labels in the scrape configuration. The endpoint shares its listener with privileged administrative operations. Use a local scraper or an authenticated proxy restricted to the metrics route for remote collection.
 
+## Read local status
+
+Set `NODE_DIR` to the running member's data directory. The CLI reads its saved loopback port and binds the request to that directory's PeerID.
+
+```sh
+build/metis-node status --datadir "$NODE_DIR" |
+  jq '{Role, Head, LastAdvance, SyncMode, State, Reason, Source, ProgressObserved,
+       Remote, RangesAtH, Ranges, History, Settlement, Production}'
+```
+
+`/ready` returns the process ID. Use `Head.H`, `Head.E` and `Head.BlockID` to identify the last installed state. During production both `/head` and `/status` continue to serve the last complete Head. `LastAdvance` first appears when H increases in this process, including completion of a pending write during startup. Restarting at an already published Head leaves it absent until the next advance. A `safety_halt` overrides normal progress.
+
+| SyncMode | What to check |
+| --- | --- |
+| `public` | An Observer or public Gateway discovers peers. Check `Source` and `Reason` for missing history or a source that cannot advance. |
+| `dedicated` | A private Gateway pulls from configured seeds and can also accept publications. Check those seeds if disconnected. |
+| `publication` | A private Gateway with no pull seeds reports `receiving_publications`. If H stops advancing, check its Validator's production and publication paths. |
+| `gateways` | A Validator or Sequencer follows its configured Gateways. Check `Production` separately for a missing lease, unconfirmed history or inactive role. |
+
+`ProgressObserved` dates the sync report. During replay, `Source` identifies the peer selected for the active history step. If a peer advertises a higher Head but cannot supply history, check `Source` and `Reason` for that peer even when another peer matches the local Head. A late replay of installed heights does not change the source of an advance. `Remote` is the most recently observed peer claim and may come from a different peer than `Source`. Compare `RangesAtH` with H to spot lag in maintenance. `Settlement` shows the installed Safe and Finalized projections at the last local verifier publication, with `AtH` and `Observed`. It is absent until a verifier publishes. For current execution tags use `metis_getSettlementHeads` on a node exposing that RPC.
+
+On a signing member, read `Production.Stage` and `Reason` with `ParentH` and `ParentBlockID`. `UsableGateways` was evaluated at `GatewaysAtH`. If present, `Duty` describes the sampled local reservation at `ParentH + 1`. A reservation may still lack a signature. `unknown` indicates a journal read error. Check the sample against the installed Head before acting.
+
+- A Validator can report `open` or `selection` while blocked on routes. Once the saved auction is validated the stage becomes `recovering_open` or `recovering_selection`. `FreshOpen` records only the last live progress and lease check, including its parent, time and outcome. Recovery leaves it unchanged. A previous pass grants no future permission.
+- A signed `result` can enter `recovering_result` without a live lease. `LastRecoveredResultH` records its installation even if the next height is blocked.
+- A Sequencer waits for an Open and never starts one. A local `bid` can remain pending across restarts. `bid_pending` leaves the winner undecided locally. `delivering` and `delivering_recovery` indicate that the Sequencer supplied candidate input for the initial or recovery round.
+
 ## Check a local scrape
 
 Obtain `NODE_ADMIN` from the [running node](full-and-archive.md#check-the-running-node). Run the following in the same shell.
@@ -29,7 +56,7 @@ Counters accumulate within one process lifetime. Histograms record one completed
 
 | Metric | Type | Meaning |
 | --- | --- | --- |
-| `metis_node_info{role}` | Gauge | One active series with value 1. Roles are `observer`, `validator`, `sequencer`, `gateway`. An observer’s configured `Retention.Mode` and actual history `Ranges` appear in its status. |
+| `metis_node_info{role}` | Gauge | One active series with value 1. Roles are `observer`, `validator`, `sequencer`, `gateway`. The configured `Retention.Mode` and sampled history `Ranges` appear in local status. |
 | `metis_consensus_height`, `metis_slot_number`, `metis_execution_height` | Gauges | H, S and E from the installed CommonHead. A CL-only result advances H and S and preserves E. |
 | `metis_common_head_timestamp_seconds` | Gauge | Protocol timestamp of the installed head. |
 | `metis_head_last_advance_timestamp_seconds` | Gauge | Local Unix time of the last new installation in this process. Absent until this process first advances the head. Completing an interrupted WAL installation during startup counts as an advance. |
@@ -44,7 +71,7 @@ Counters accumulate within one process lifetime. Histograms record one completed
 
 | Metric | Type | Meaning |
 | --- | --- | --- |
-| `metis_sync_state{state}` | Gauge | Active observer sync state or safety halt. States are `checking_source`, `waiting_source`, `waiting_header`, `blocked_history`, `syncing`, `safety_halt`. A responding source at the local head can yield `waiting_header`. |
+| `metis_sync_state{state}` | Gauge | Active role sync state or safety halt. States are `receiving_publications`, `checking_source`, `waiting_source`, `waiting_header`, `blocked_history`, `syncing`, `safety_halt`. A responding source at the local head can yield `waiting_header`. |
 | `metis_sync_remote_consensus_height`, `metis_sync_remote_execution_height`, `metis_sync_remote_observed_timestamp_seconds` | Gauges | H, E and receipt time of the last observed Status, progress update or history page. Reading cached progress does not refresh the timestamp. Values can decrease when the source changes. |
 | `metis_sync_stage_duration_seconds{stage,result}` | Histogram | `header_fetch` fetches a header page, `bundle_fetch` fetches the signed replay inputs or an explicit archive bundle. `replay_local` executes a signed record against the local parent state. `witness_fetch` fetches segmented archive Witnesses, and `replay_verify` runs the archive Witness check. `install` covers local verification through commit. Nested durations overlap. |
 | `metis_sync_failures_total{reason}` | Counter | Failed source attempts, classified as `source_unavailable`, `missing_history`, `missing_witness`, `invalid_header`, `invalid_bundle`, `conflict`, `timeout`, or `other`. |
@@ -120,10 +147,14 @@ Compare `bid_gwei` with the parent `bid_balance_gwei`, local `bid_reserve_gwei` 
 | Metric | Type | Meaning |
 | --- | --- | --- |
 | `metis_rpc_http_requests_in_flight` | Gauge | HTTP requests inside the JSON-RPC handler, including time a state query spends waiting for state rotation. |
+| `metis_ledger_replay_heights_total` | Counter | Heights verified while rebuilding historical native ledgers. Includes internal replay work with node telemetry. Current and verified predecessor ledger reads add zero. |
+| `metis_ledger_replay_duration_seconds{result}` | Histogram | Time reconstructing a ledger after admission. Compare with request duration to distinguish replay work from queueing. |
+| `metis_state_writer_wait_duration_seconds{operation}` | Histogram | Time waiting for exclusive access to the state generation for `range` installation or `rotation`. Excludes work after lock acquisition. |
 | `metis_rpc_http_request_duration_seconds{status_class}` | Histogram | One observation per HTTP request, including a whole batch. Classes are `2xx`, `4xx`, `5xx`, `other`. |
 | `metis_rpc_calls_total{method_group,result}` | Counter | One per inbound Geth method dispatch on HTTP, WS and IPC, including subscription requests, client notifications and individual batch items. Outbound subscription events do not enter the call counter. HTTP duration and in-flight series cover ordinary HTTP RPC only. Groups are `chain`, `state`, `logs`, `proof`, `trace`, `tx_submit`, `metis`, `other`. Results are `ok`, `invalid_request`, `method_not_found`, `invalid_params`, `unavailable` for a typed history error (-32001), `timeout` for a dispatch timeout (-32002), and `error` for other server failures. Invalid HTTP or whole-batch rejection can precede dispatch. |
 | `metis_txpool_transactions{state}` | Gauge | Local pool sizes for `pending` and `queued`. |
 | `metis_txpool_admissions_total{result}` | Counter | Transaction submission outcomes at the common pool boundary, including decoding failure. Results are `accepted`, `already_known`, `rejected`. |
+| `metis_header_announcement_dropped_total` | Counter | The signed header announcement queue was full. Check peer progress and history synchronization for catch-up. |
 | `metis_tx_announcement_dropped_total` | Counter | Local admission succeeded and the local propagation notification queue was full. |
 | `process_cpu_seconds_total`, `process_resident_memory_bytes`, `process_open_fds`, `process_max_fds` | Counter / gauges | CPU time, resident memory and file descriptor use/limits from the standard process collector, subject to platform support. |
 | `go_goroutines`, `go_memstats_heap_alloc_bytes`, `go_gc_duration_seconds` | Gauges / summary | Go runtime goroutines, allocated heap and GC pause observations. |

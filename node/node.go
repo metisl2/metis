@@ -44,6 +44,9 @@ import (
 type installedState struct {
 	head   protocol.Head
 	native *state.BidState
+	// One verified predecessor, without retaining a chain of prior views.
+	parentHead   protocol.Head
+	parentLedger *state.BidState
 }
 
 type installedBackend struct {
@@ -67,9 +70,11 @@ type History struct {
 	da daProjection
 	installedState
 	*installedBackend
-	logIndex     *filtermaps.FilterMaps
-	sourceStatus SourceStatus
-	halted       bool
+	logIndex         *filtermaps.FilterMaps
+	sourceStatus     SourceStatus
+	lastAdvance      time.Time
+	settlementSample *SettlementSample
+	halted           bool
 }
 
 // The live node reuses the same readers against its private working state.
@@ -97,12 +102,9 @@ type Node struct {
 	runtime *nodeRuntime
 	source  sourceState
 	frozen  execution.NormalContext
-	// OnExecutionHead receives newly installed execution heights under the coordinator.
-	OnExecutionHead func(uint64)
-	// BeforeOpen checks live readiness only for a fresh signing attempt.
-	BeforeOpen func() error
-	// OnPublicAuction receives immutable public material after signing.
-	OnPublicAuction func(protocol.PublicAuction)
+	// OnExecutionHead receives the newly visible interval (previous, current]
+	// under the coordinator, once per atomic execution advance.
+	OnExecutionHead func(previous, current uint64)
 	verified        map[common.Hash]l1source.Anchor
 	observed        *protocol.SignedHeader
 	afterSync       func(string)
@@ -120,12 +122,24 @@ func (n *Node) History() *History {
 	return &view
 }
 
+// LastAdvance is the local time of the last published height increase in this process.
+func (h *History) LastAdvance() time.Time { return h.lastAdvance }
+
+// Record the advance at commit, including WAL recovery before the first
+// in-process view. Reopening a published head and rotating stores do neither.
+func (n *Node) publishAdvance() error {
+	n.lastAdvance = time.Now()
+	return n.publishInstalledView()
+}
+
 func (n *Node) publishInstalledView() error {
 	var haltErr error
 	if n.runtime != nil {
 		view := History{installedState: n.installedState, installedBackend: n.installedBackend, sourceStatus: n.SourceStatus(), halted: n.halted}
+		view.lastAdvance = n.lastAdvance
 		previous := n.runtime.published.Load()
 		if previous != nil {
+			view.settlementSample = previous.settlementSample
 			haltErr = n.refreshDA(&view, previous.da)
 		}
 		n.runtime.published.Store(&view)
@@ -140,7 +154,7 @@ func (n *Node) publishInstalledView() error {
 			n.runtime.metrics.ObserveRoster(view.head, len(view.native.Registered), jailUntil)
 		}
 		if n.OnExecutionHead != nil && previous != nil && view.head.E > previous.head.E {
-			n.OnExecutionHead(view.head.E)
+			n.OnExecutionHead(previous.head.E, view.head.E)
 		}
 		if index := n.runtime.logIndex.Load(); index != nil && !n.runtime.logDisabled.Load() &&
 			(previous == nil || previous.head.ExecutionHash != view.head.ExecutionHash) {
@@ -756,7 +770,7 @@ func (n *Node) publish(next transition, plan common.Hash, replay *protocol.Repla
 	n.observed = nil
 	next.native.Tree.EndTrace()
 	n.advance(next)
-	err = n.publishInstalledView()
+	err = n.publishAdvance()
 	if n.afterSync != nil {
 		n.afterSync("published")
 	}
@@ -850,6 +864,9 @@ func (n *Node) replayTo(ctx context.Context, height uint64, observe func(*protoc
 }
 
 func (n *History) ReplayLedger(ctx context.Context, target protocol.Head) (protocol.Head, state.BidState, error) {
+	if n.parentLedger != nil && target == n.parentHead {
+		return target, copyNativeRoles(*n.parentLedger), nil
+	}
 	replay, err := n.replayedNode(ctx, target.H)
 	if err != nil {
 		return protocol.Head{}, state.BidState{}, err
@@ -866,7 +883,20 @@ func copyNativeRoles(native state.BidState) state.BidState {
 	return native
 }
 
-func (n *History) replayedNode(ctx context.Context, height uint64) (*Node, error) {
+func (n *History) replayedNode(ctx context.Context, height uint64) (_ *Node, retErr error) {
+	if n.base != nil && height < n.base.Head.H {
+		return nil, execution.HistoryUnavailable("CL ledger", "H", n.base.Head.H)
+	}
+	var observe func(*protocol.ReplayRecord, transition)
+	if m := telemetry.From(ctx); m != nil {
+		start := time.Now()
+		var verified uint64
+		observe = func(*protocol.ReplayRecord, transition) { verified++ }
+		defer func() {
+			m.LedgerHeights.WithLabelValues().Add(float64(verified))
+			m.LedgerReplay.WithLabelValues(telemetry.Result(retErr)).Observe(time.Since(start).Seconds())
+		}()
+	}
 	// Replay owns its working state and can install the authenticated snapshot
 	// base without changing the backend seen by requests on the live node.
 	backend := *n.installedBackend
@@ -881,12 +911,9 @@ func (n *History) replayedNode(ctx context.Context, height uint64) (*Node, error
 		verified: make(map[common.Hash]l1source.Anchor),
 	}
 	if n.base != nil {
-		if height < n.base.Head.H {
-			return nil, execution.HistoryUnavailable("CL ledger", "H", n.base.Head.H)
-		}
 		replay.useBase(n.base)
 	}
-	if err = replay.replayTo(ctx, height, nil); err != nil {
+	if err = replay.replayTo(ctx, height, observe); err != nil {
 		return nil, err
 	}
 	return replay, nil

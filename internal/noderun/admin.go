@@ -18,10 +18,8 @@ import (
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 
-	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/internal/jsonfile"
 	"github.com/metisl2/metis/internal/telemetry"
-	metisnode "github.com/metisl2/metis/node"
 	"github.com/metisl2/metis/protocol"
 	"github.com/metisl2/metis/storage"
 )
@@ -42,16 +40,12 @@ func AdminURL(dir string) (string, error) {
 	return fmt.Sprintf("http://127.0.0.1:%d/node/%s", c.AdminPort, id), nil
 }
 
-func (s *service) serveAdmin(ctx context.Context, port int) (func(), error) {
-	n := s.node
-
+func (s *service) adminHandler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /ready", func(w http.ResponseWriter, _ *http.Request) {
 		_ = json.NewEncoder(w).Encode(os.Getpid())
 	})
-	if s.history != nil {
-		mux.HandleFunc("GET /status", s.nodeStatus)
-	}
+	mux.HandleFunc("GET /status", s.nodeStatus)
 	mux.HandleFunc("GET /public", s.publicStatus)
 	metrics := s.metrics
 	metrics.Registry.MustRegister(nodeCollector{s, metrics})
@@ -96,9 +90,7 @@ func (s *service) serveAdmin(ctx context.Context, port int) (func(), error) {
 	mux.Handle("POST /prune/{from}/{to}", http.NewCrossOriginProtection().Handler(http.HandlerFunc(s.prune)))
 	mux.HandleFunc("GET /background", func(w http.ResponseWriter, _ *http.Request) { _ = json.NewEncoder(w).Encode(s.host.BackgroundUsage()) })
 	mux.HandleFunc("GET /head", func(w http.ResponseWriter, _ *http.Request) {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		_ = json.NewEncoder(w).Encode(n.Head())
+		_ = json.NewEncoder(w).Encode(s.node.History().Head())
 	})
 	mux.HandleFunc("GET /committed/{height}", s.committed)
 	mux.HandleFunc("GET /archive/{height}", s.exportArchive)
@@ -111,7 +103,11 @@ func (s *service) serveAdmin(ctx context.Context, port int) (func(), error) {
 	local.Handle(prefix+"/", http.StripPrefix(prefix, mux))
 	local.Handle("/node/", http.NotFoundHandler())
 	local.Handle("/", mux)
-	httpd := http.Server{BaseContext: func(net.Listener) context.Context { return ctx }, Handler: local, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 20 * time.Second}
+	return local
+}
+
+func (s *service) serveAdmin(ctx context.Context, port int) (func(), error) {
+	httpd := http.Server{BaseContext: func(net.Listener) context.Context { return ctx }, Handler: s.adminHandler(), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 20 * time.Second}
 	ln, err := new(net.ListenConfig).Listen(ctx, "tcp", fmt.Sprintf("127.0.0.1:%d", port))
 	if err != nil {
 		return nil, err
@@ -145,29 +141,6 @@ func (s *service) publicStatus(w http.ResponseWriter, r *http.Request) {
 		ID   string
 		Mesh int
 	}{s.evidence, s.host.ID().String(), peers})
-}
-
-func (s *service) nodeStatus(w http.ResponseWriter, _ *http.Request) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	progress := s.progress
-	if progress.State != safetyHalt && s.node.Halted() {
-		progress = syncProgress{State: safetyHalt, Reason: consensus.ErrSafetyHalt.Error()}
-	}
-	if progress.State == "" {
-		progress.State = waitingSource
-	}
-	_ = json.NewEncoder(w).Encode(struct {
-		PeerID      peer.ID
-		Head        protocol.Head
-		L1Source    metisnode.SourceStatus
-		Slot        uint64
-		StateScheme string
-		Retention   historySettings
-		History     historyProgress
-		Ranges      metisnode.HistoryRanges
-		syncProgress
-	}{s.host.ID(), s.node.Head(), s.node.SourceStatus(), s.node.Head().H, s.node.StateScheme(), s.retention, s.historyStatus, s.node.HistoryRanges(), progress})
 }
 
 func (s *service) exportArchive(w http.ResponseWriter, r *http.Request) {

@@ -42,11 +42,11 @@ func NewGasPriceOracle(config *params.ChainConfig) *GasPriceOracle {
 
 type feeHistoryChainKey struct{}
 
-func (o *GasPriceOracle) SuggestTipCap(ctx context.Context, c Chain) (*big.Int, error) {
+func (o *GasPriceOracle) SuggestTipCap(ctx context.Context, c History) (*big.Int, error) {
 	return o.suggestTipCap(ctx, c, c.CurrentHeader())
 }
 
-func (o *GasPriceOracle) suggestTipCap(ctx context.Context, c Chain, head *types.Header) (*big.Int, error) {
+func (o *GasPriceOracle) suggestTipCap(ctx context.Context, c History, head *types.Header) (*big.Int, error) {
 	if head == nil {
 		return nil, storage.ErrHeaderUnavailable
 	}
@@ -75,7 +75,7 @@ func (o *GasPriceOracle) suggestTipCap(ctx context.Context, c Chain, head *types
 	return new(big.Int).Set(tip), nil
 }
 
-func (o *GasPriceOracle) GasPrice(ctx context.Context, c Chain) (*big.Int, error) {
+func (o *GasPriceOracle) GasPrice(ctx context.Context, c History) (*big.Int, error) {
 	head := c.CurrentHeader()
 	tip, err := o.suggestTipCap(ctx, c, head)
 	if err != nil {
@@ -84,7 +84,7 @@ func (o *GasPriceOracle) GasPrice(ctx context.Context, c Chain) (*big.Int, error
 	return tip.Add(tip, head.BaseFee), nil
 }
 
-func (o *GasPriceOracle) FeeHistory(ctx context.Context, c Chain, blocks uint64, last rpc.BlockNumber, percentiles []float64) (*big.Int, [][]*big.Int, []*big.Int, []float64, []*big.Int, []float64, error) {
+func (o *GasPriceOracle) FeeHistory(ctx context.Context, c History, blocks uint64, last rpc.BlockNumber, percentiles []float64) (*big.Int, [][]*big.Int, []*big.Int, []float64, []*big.Int, []float64, error) {
 	return o.oracle.FeeHistory(context.WithValue(ctx, feeHistoryChainKey{}, c), blocks, last, percentiles)
 }
 
@@ -98,7 +98,7 @@ func (r feeHistoryReader) newOracle() *gasprice.Oracle {
 }
 
 func (r feeHistoryReader) HeaderByNumber(ctx context.Context, number rpc.BlockNumber) (*types.Header, error) {
-	c := ctx.Value(feeHistoryChainKey{}).(Chain)
+	c := ctx.Value(feeHistoryChainKey{}).(History)
 	if number == rpc.LatestBlockNumber {
 		return c.CurrentHeader(), nil
 	}
@@ -112,7 +112,7 @@ func (r feeHistoryReader) BlockByNumber(ctx context.Context, number rpc.BlockNum
 	if number < 0 {
 		return nil, errors.New("expected an installed execution height")
 	}
-	c := ctx.Value(feeHistoryChainKey{}).(Chain)
+	c := ctx.Value(feeHistoryChainKey{}).(History)
 	height := uint64(number)
 	if height < c.GenesisHeight() || height > c.ExecutionHeight() {
 		return nil, nil
@@ -125,7 +125,7 @@ func (r feeHistoryReader) BlockByNumber(ctx context.Context, number rpc.BlockNum
 }
 
 func (r feeHistoryReader) GetReceipts(ctx context.Context, hash common.Hash) (types.Receipts, error) {
-	c := ctx.Value(feeHistoryChainKey{}).(Chain)
+	c := ctx.Value(feeHistoryChainKey{}).(History)
 	h := c.GetHeaderByHash(hash)
 	if h == nil {
 		return nil, errors.New("unknown execution block")

@@ -51,7 +51,7 @@ func TestSequencerAvailabilityMetrics(t *testing.T) {
 	}
 	check(2)
 	old := n.Head()
-	if _, err := n.ProduceBlock(m.Context(t.Context()), &f.clock, f.val, nil, nil); !errors.Is(err, signer.ErrAttemptClosed) {
+	if _, err := n.ProduceBlock(m.Context(t.Context()), &f.clock, f.val, Production{}); !errors.Is(err, signer.ErrAttemptClosed) {
 		t.Fatal(err)
 	}
 	a := m.Availability(old)
@@ -70,7 +70,7 @@ func TestSequencerAvailabilityMetrics(t *testing.T) {
 			seq = f.other
 		}
 		txs = append(txs, f.tx(member.seed, f.n.frozen.Hub, 0, "exitSequencer", member.index))
-		raw, err := n.ProduceBlock(m.Context(t.Context()), &f.clock, f.val, []consensus.Offer{{Index: member.index, Signer: seq, Input: protocol.Quote{Transactions: txs}}}, nil)
+		raw, err := n.ProduceBlock(m.Context(t.Context()), &f.clock, f.val, Production{Offers: []consensus.Offer{{Index: member.index, Signer: seq, Input: protocol.Quote{Transactions: txs}}}})
 		if err != nil {
 			t.Fatal(err)
 		}

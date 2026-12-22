@@ -46,7 +46,7 @@ func TestAuctionPeer(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = n.Close() }()
-	s := &service{node: n, image: img, mu: n.Coordinator(), role: cfg.Role, index: *cfg.OperatorIndex}
+	s := &service{node: n, image: img, mu: n.Coordinator(), stateGeneration: newStateGeneration(), role: cfg.Role, gateways: cfg.gateways, index: *cfg.OperatorIndex}
 	s.metrics, err = telemetry.New(ctx, telemetry.Config{}, "sequencer", os.Stderr)
 	if err != nil {
 		t.Fatal(err)
@@ -61,7 +61,7 @@ func TestAuctionPeer(t *testing.T) {
 	}
 	s.pool.Telemetry = s.metrics
 	if cfg.Public {
-		if err := s.startExchange(ctx, cfg.Config, true); err != nil {
+		if err := s.startExchange(ctx, cfg.exchange); err != nil {
 			t.Fatal(err)
 		}
 		defer func() {
@@ -200,7 +200,7 @@ func TestAuctionPeer(t *testing.T) {
 		return out, nil
 	})
 	if s.pool != nil {
-		rpc, err := s.serveRPC(ctx, dir, cfg.RPC)
+		rpc, err := s.serveRPC(ctx, dir, cfg.RPC, cfg.keyReveal)
 		if err != nil {
 			t.Fatal(err)
 		}

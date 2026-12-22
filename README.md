@@ -33,6 +33,7 @@ The status output lists one Validator, two Sequencers, and two Relays. Stop the 
 - [Deploy L1 Settlement and Bridge Contracts](docs/guides/l1-deployment.md)
 - [Devnet, Transactions, and Archiving](docs/guides/devnet.md)
 - [Full and Archive Nodes, Snapshots, and Pruning](docs/guides/full-and-archive.md)
+- [Node RPC Methods, Role Access and Read Consistency](docs/guides/node-rpc.md)
 - [Node Logs, Metrics and Traces](docs/guides/node-observability.md)
 - [Replay DA and Settlement](docs/guides/da-settlement.md)
 - [Browser Bridge, Dual-Chain Devnet and Executor](docs/guides/bridge-executor.md)

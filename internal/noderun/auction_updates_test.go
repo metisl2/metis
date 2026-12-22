@@ -422,9 +422,7 @@ func runRelayAuction(t *testing.T, tc auctionCase) {
 		changed.Head.H++
 		relays[1].Update(changed)
 		awaitRemoteHead(t, vh, gateways[1].ID, changed.Head)
-		n.BeforeOpen = func() error { return local.checkOpenProgress(q) }
-		_, blocked := n.ProduceBlock(ctx, wallClock{}, v, offers, nil)
-		n.BeforeOpen = nil
+		_, blocked := n.ProduceBlock(ctx, wallClock{}, v, node.Production{Offers: offers, BeforeOpen: func() error { return local.checkOpenProgress(q) }})
 		duty, err := v.AuctionDuty(a.Head.H+1, protocol.FirstAttempt)
 		if !errors.Is(blocked, errSyncing) || err != nil || duty.Open != nil {
 			t.Fatal("warm preparation signed a stale Open", blocked, err)
@@ -452,11 +450,12 @@ func runRelayAuction(t *testing.T, tc auctionCase) {
 	defer metrics.Close()
 	ctx = metrics.Context(ctx)
 	var observed protocol.Open
+	p := node.Production{Offers: offers}
 	if tc.saturate {
-		n.OnPublicAuction = func(a protocol.PublicAuction) { observed = a.Open }
+		p.OnPublicAuction = func(a protocol.PublicAuction) { observed = a.Open }
 	}
 	started := time.Now()
-	raw, err := n.ProduceBlock(ctx, wallClock{}, v, offers, nil)
+	raw, err := n.ProduceBlock(ctx, wallClock{}, v, p)
 	var arrival, durable time.Time
 	for i, offer := range offers {
 		d := offer.Direct.(*measuredOffer)
@@ -527,6 +526,9 @@ func runRelayAuction(t *testing.T, tc auctionCase) {
 	provider, err := v.BidProvider(r.Open, r.Winner)
 	if err != nil || provider != string(winner.host.ID()) {
 		t.Fatal("wrong reveal source", err)
+	}
+	if p := readLocalStatus(t, winner).Production; p.Duty != "bid" || p.Stage != "delivering" || p.ParentBlockID != r.Open.Parent.BlockID || p.FreshOpen != nil {
+		t.Fatalf("winning Sequencer did not report delivery: %+v", p)
 	}
 	_, input, err := winner.signer.Intent(r.Open.Height, protocol.BidSigning, r.Open.Attempt, uint64(12))
 	if err != nil {

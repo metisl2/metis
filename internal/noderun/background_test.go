@@ -45,7 +45,7 @@ func TestLoadedGateway(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = n.Close() }()
-	s := service{node: n, mu: n.Coordinator()}
+	s := service{node: n, mu: n.Coordinator(), stateGeneration: newStateGeneration()}
 	s.metrics, err = telemetry.New(ctx, telemetry.Config{}, "gateway", os.Stderr)
 	if err != nil {
 		t.Fatal(err)
@@ -61,7 +61,7 @@ func TestLoadedGateway(t *testing.T) {
 	if s.pool != nil {
 		s.pool.Telemetry = s.metrics
 	}
-	if err = s.startExchange(ctx, cfg.Config, true); err != nil {
+	if err = s.startExchange(ctx, cfg.exchange); err != nil {
 		t.Fatal(err)
 	}
 	defer func() { stop(); s.workers.Wait(); _ = s.mesh.Routing.Close() }()
@@ -103,7 +103,7 @@ func TestLoadedGateway(t *testing.T) {
 	}
 	s.host.Handle(p2p.SubmitTransaction, pause(s.submitTransaction))
 	if s.pool != nil {
-		rpc, err := s.serveRPC(ctx, dir, cfg.RPC)
+		rpc, err := s.serveRPC(ctx, dir, cfg.RPC, cfg.keyReveal)
 		if err != nil {
 			t.Fatal(err)
 		}

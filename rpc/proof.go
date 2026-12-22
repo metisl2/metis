@@ -53,7 +53,10 @@ func (a *ethAPI) GetProof(ctx context.Context, address common.Address, keys []st
 			return nil, invalidParams(err.Error())
 		}
 	}
-	view, closeView := a.openState()
+	view, closeView, err := a.openState(ctx)
+	if err != nil {
+		return nil, err
+	}
 	defer closeView()
 	h, db, err := rpcState(view.ExecutionChain(), blockOrLatest(ref))
 	if err != nil {

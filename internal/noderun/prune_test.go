@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"math/big"
 	"net/http"
@@ -12,7 +13,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	gethrpc "github.com/ethereum/go-ethereum/rpc"
@@ -28,6 +31,7 @@ import (
 
 	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/internal/jsonfile"
+	"github.com/metisl2/metis/internal/telemetry"
 	"github.com/metisl2/metis/internal/testkeys"
 	"github.com/metisl2/metis/l1source"
 	"github.com/metisl2/metis/node"
@@ -35,6 +39,7 @@ import (
 	"github.com/metisl2/metis/protocol"
 	metisrpc "github.com/metisl2/metis/rpc"
 	chainsnapshot "github.com/metisl2/metis/snapshot"
+	"github.com/metisl2/metis/state"
 	"github.com/metisl2/metis/storage"
 )
 
@@ -265,7 +270,7 @@ func TestGatewayFullWitnessPrune(t *testing.T) {
 	gateway, first, second := peers[0], peers[1], peers[2]
 	gateway.retention = historySettings{Mode: HistoryFull, Witness: 1}
 	gateway.archives = []peer.ID{first.host.ID(), gateway.host.ID()}
-	if err := gateway.configureArchives(); err == nil {
+	if err := validateArchiveSources(gateway.archives, gateway.host.ID()); err == nil {
 		t.Fatal("Gateway accepted its own archive identity")
 	}
 	gateway.archives[1] = second.host.ID()
@@ -316,6 +321,9 @@ func TestSigningNodeWitnessEviction(t *testing.T) {
 	fixture := unpackHistory(t, "source")
 	s := serviceAtGenesis(t, fixture, "")
 	s.retention = historySettings{Mode: HistoryFull, Witness: 1}
+	s.mu.Lock()
+	s.refreshHistoryRanges()
+	s.mu.Unlock()
 	if err := s.bootstrap(t.Context(), fixture, 2); err != nil {
 		t.Fatal(err)
 	}
@@ -337,6 +345,9 @@ func TestSigningNodeWitnessEviction(t *testing.T) {
 	s.autoPruneWitnesses(t.Context())
 	if s.historyStatus.WitnessWaiting != "" {
 		t.Fatal(s.historyStatus.WitnessWaiting)
+	}
+	if status := readLocalStatus(t, s); status.RangesAtH != before.H || status.Ranges.WitnessPrunedThrough != 1 {
+		t.Errorf("H%d prune reported H%d ranges through %d", before.H, status.RangesAtH, status.Ranges.WitnessPrunedThrough)
 	}
 	if err := s.node.Close(); err != nil {
 		t.Fatal(err)
@@ -435,6 +446,52 @@ func TestAutomaticWitnessPruneResumesEachArchive(t *testing.T) {
 			t.Fatal("lost signed history", err)
 		}
 	}
+}
+
+func TestCancelStateGenerationWait(t *testing.T) {
+	t.Chdir("../..")
+	full := serviceAtGenesis(t, "spec/genesis", HistoryFull)
+	synctest.Test(t, func(t *testing.T) {
+		if err := full.stateGeneration.Acquire(t.Context(), stateWriterWeight); err != nil {
+			t.Fatal(err)
+		}
+		defer full.stateGeneration.Release(stateWriterWeight)
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan error, 1)
+		go func() {
+			_, release, err := full.openRPCState(ctx)
+			if err == nil {
+				release()
+			}
+			done <- err
+		}()
+		synctest.Wait()
+		cancel()
+		synctest.Wait()
+		select {
+		case err := <-done:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatal("state reader did not observe cancellation", err)
+			}
+		default:
+			t.Fatal("state reader still waiting for writer after cancellation")
+		}
+	})
+}
+
+// Pause the first historical IPC request after the actual H1 replay and
+// before the RPC handler can release the retiring generation.
+type rotationReader struct {
+	metisrpc.InstalledView
+	afterReplay func()
+}
+
+func (r rotationReader) LedgerStateAt(ctx context.Context, h uint64) (protocol.Head, state.BidState, error) {
+	head, ledger, err := r.InstalledView.LedgerStateAt(ctx, h)
+	if h == 1 && err == nil {
+		r.afterReplay()
+	}
+	return head, ledger, err
 }
 
 func TestFinalizedAutomaticStateRotation(t *testing.T) {
@@ -712,7 +769,12 @@ func TestFinalizedAutomaticStateRotation(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = os.RemoveAll(rpcDir) }()
-	stopRPC, err := full.serveRPC(t.Context(), rpcDir, DefaultRPCConfig())
+	full.metrics, err = telemetry.New(t.Context(), telemetry.Config{}, "full", io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer full.metrics.Close()
+	stopRPC, err := full.serveRPC(t.Context(), rpcDir, DefaultRPCConfig(), true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -732,10 +794,19 @@ func TestFinalizedAutomaticStateRotation(t *testing.T) {
 	defer sub.Unsubscribe()
 	// Block and receipt readers use the permanent stores even when the writer
 	// owns the state generation. This also checks the subscription stays idle.
-	full.stateGeneration.Lock()
+	if err := full.stateGeneration.Acquire(ctx, stateWriterWeight); err != nil {
+		t.Fatal(err)
+	}
 	var canonical types.Header
 	queryErr := client.CallContext(ctx, &canonical, "eth_getBlockByNumber", "latest", false)
-	full.stateGeneration.Unlock()
+	var logs []*types.Log
+	logErr := client.CallContext(ctx, &logs, "eth_getLogs", map[string]string{"fromBlock": "latest", "toBlock": "latest"})
+	var receipts []*types.Receipt
+	receiptErr := client.CallContext(ctx, &receipts, "eth_getBlockReceipts", "latest")
+	full.stateGeneration.Release(stateWriterWeight)
+	if err := errors.Join(logErr, receiptErr); err != nil || logs == nil || receipts == nil {
+		t.Fatalf("permanent execution history during rotation: logs=%v receipts=%v err=%v", logs, receipts, err)
+	}
 	if queryErr != nil || canonical.Hash() != head.ExecutionHash {
 		t.Fatalf("block lookup during exclusive state access: %v", queryErr)
 	}
@@ -756,6 +827,22 @@ func TestFinalizedAutomaticStateRotation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	keyID := common.Hash{1}
+	previous, err := full.node.Records().InstalledHeadAt(head.H - 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	readHistorical := func(client *gethrpc.Client) (protocol.Head, error) {
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		var usage metisrpc.KeyUsage
+		err := client.CallContext(ctx, &usage, "metis_getKeyUsage", keyID, "0x1")
+		return usage.Head, err
+	}
+	old, err := readHistorical(client)
+	if err != nil || old.H != 1 {
+		t.Fatal("missing H1 ledger before rotation", err)
+	}
 	readHead := func() error {
 		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 		defer cancel()
@@ -765,6 +852,13 @@ func TestFinalizedAutomaticStateRotation(t *testing.T) {
 		}
 		if got.Hash() != head.ExecutionHash {
 			return errors.New("RPC execution head changed during rotation")
+		}
+		var usage metisrpc.KeyUsage
+		if err := client.CallContext(ctx, &usage, "metis_getKeyUsage", keyID, hexutil.Uint64(previous.H)); err != nil {
+			return err
+		}
+		if usage.Head != previous {
+			return fmt.Errorf("predecessor changed across rotation: %+v", usage.Head)
 		}
 		var gotBalance hexutil.Big
 		if err := client.CallContext(ctx, &gotBalance, "eth_getBalance", from, head.ExecutionHash); err != nil {
@@ -786,7 +880,65 @@ func TestFinalizedAutomaticStateRotation(t *testing.T) {
 	if err := readHead(); err != nil {
 		t.Fatal(err)
 	}
+	pinned, resume := make(chan struct{}), make(chan struct{})
+	unpin := sync.OnceFunc(func() { close(resume) })
+	pause := sync.OnceFunc(func() { close(pinned); <-resume })
+	open := func(ctx context.Context) (metisrpc.InstalledView, func(), error) {
+		view, release, err := full.openRPCState(ctx)
+		if err != nil {
+			return nil, nil, err
+		}
+		return rotationReader{view, pause}, release, nil
+	}
+	path := filepath.Join(rpcDir, "history.ipc")
+	listener, server, err := gethrpc.StartIPCEndpoint(path, metisrpc.APIs(full.node.InstalledView, open, pool, wallClock{}, nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = listener.Close(); server.Stop() }()
+	historical, err := gethrpc.DialIPC(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer historical.Close()
+	defer unpin()
 	finished := make(chan struct{})
+	replays := make(chan error, 1)
+	go func() {
+		// H1 belongs only to the retiring generation. A reader can either
+		// finish there or see the new retention floor after the switch.
+		for {
+			prior, err := readHistorical(historical)
+			if e, ok := errors.AsType[gethrpc.Error](err); ok && e.ErrorCode() == storage.HistoryUnavailableCode && full.node.History().StateAnchor().H == 2 {
+				replays <- nil
+				return
+			}
+			if err != nil {
+				replays <- err
+				return
+			}
+			if prior != old {
+				replays <- fmt.Errorf("unexpected H1 during rotation: %+v", prior)
+				return
+			}
+			select {
+			case <-finished:
+				replays <- nil
+				return
+			default:
+			}
+		}
+	}()
+	select {
+	case <-pinned:
+	case err := <-replays:
+		t.Fatalf("H1 reader ended before rotation: %v", err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	if err := readHead(); err != nil {
+		t.Fatal(err)
+	}
 	reader := make(chan error, 1)
 	go func() {
 		for {
@@ -802,10 +954,49 @@ func TestFinalizedAutomaticStateRotation(t *testing.T) {
 			}
 		}
 	}()
-	rotationErr := full.maintainState(t.Context())
+	rotated := make(chan error, 1)
+	go func() { rotated <- full.maintainState(t.Context()) }()
+	// The pinned reader excludes an active writer. A refused read therefore
+	// proves that the writer is queued, before we let the H1 RPC finish.
+	tick := time.NewTicker(5 * time.Millisecond)
+	defer tick.Stop()
+	for full.stateGeneration.TryAcquire(1) {
+		full.stateGeneration.Release(1)
+		select {
+		case <-tick.C:
+		case err := <-rotated:
+			unpin()
+			close(finished)
+			t.Fatalf("rotation passed a pinned reader: %v", errors.Join(err, <-reader, <-replays))
+		case <-ctx.Done():
+			unpin()
+			close(finished)
+			t.Fatal(errors.Join(ctx.Err(), <-rotated, <-reader, <-replays))
+		}
+	}
+	unpin()
+	rotationErr := <-rotated
 	close(finished)
-	if err := errors.Join(rotationErr, <-reader, readHead()); err != nil {
+	if err := errors.Join(rotationErr, <-reader, <-replays, readHead()); err != nil {
 		t.Fatal(err)
+	}
+	samples, err := full.metrics.Registry.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var publications uint64
+	for _, family := range samples {
+		if family.GetName() == "metis_state_writer_wait_duration_seconds" {
+			for _, m := range family.Metric {
+				if m.Label[0].GetValue() == "rotation" {
+					publications += m.GetHistogram().GetSampleCount()
+					t.Logf("state writer waited %s with two IPC readers", time.Duration(m.GetHistogram().GetSampleSum()*float64(time.Second)))
+				}
+			}
+		}
+	}
+	if publications != 1 {
+		t.Fatalf("expected one state rotation, observed %d writer waits", publications)
 	}
 
 	anchor := full.node.StateAnchor()
@@ -840,6 +1031,10 @@ func TestFinalizedAutomaticStateRotation(t *testing.T) {
 	}
 	if _, _, err := full.node.InstalledView().NativeStateAt(1); err == nil {
 		t.Fatal("old CL state remains readable after rotation")
+	}
+	_, queryErr = readHistorical(client)
+	if e, ok := errors.AsType[gethrpc.Error](queryErr); !ok || e.ErrorCode() != storage.HistoryUnavailableCode {
+		t.Fatalf("pre-rotation H1 ledger should be unavailable, got %v", queryErr)
 	}
 
 	index := initial

@@ -19,8 +19,53 @@ import (
 )
 
 type nativeAPI struct {
-	openState func() (InstalledView, func())
-	read      func() InstalledView
+	openState OpenState
+	read      func() historyView
+	replay    chan struct{}
+}
+
+func newNativeAPI(read func() historyView, open OpenState) *nativeAPI {
+	// All transports share one full replay. Ordinary ledger reads at the head
+	// and its predecessor need neither replay nor a place in this queue.
+	return &nativeAPI{read: read, openState: open, replay: make(chan struct{}, 1)}
+}
+
+// Wait before pinning the state generation. A queued reader must never keep
+// a retiring store alive, or hold up the writer that will replace it.
+func (a *nativeAPI) openReplay(ctx context.Context) (InstalledView, func(), error) {
+	select {
+	case <-ctx.Done():
+		return nil, nil, context.Cause(ctx)
+	case a.replay <- struct{}{}:
+	}
+	if err := context.Cause(ctx); err != nil {
+		<-a.replay
+		return nil, nil, err
+	}
+	view, release, err := a.openState(ctx)
+	if err != nil {
+		<-a.replay
+		return nil, nil, err
+	}
+	return view, func() { release(); <-a.replay }, nil
+}
+
+func (a *nativeAPI) openLedger(ctx context.Context, height *hexutil.Uint64) (InstalledView, func(), error) {
+	if err := context.Cause(ctx); err != nil {
+		return nil, nil, err
+	}
+	view, release, err := a.openState(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	h := view.Head().H
+	if height == nil || h == 0 || uint64(*height) >= h-1 {
+		return view, release, nil
+	}
+	// Only an explicit historical H can wait. Resolve it again in the newly
+	// pinned generation so its retention floor and execution root agree.
+	release()
+	return a.openReplay(ctx)
 }
 
 type SettlementHeads struct {
@@ -58,24 +103,6 @@ func (a *nativeAPI) GetSettlementHeads() (SettlementHeads, error) {
 		heads.ExecutionTags.Safe = &ExecutionTag{Number: hexutil.Uint64(h.E), Hash: h.ExecutionHash, Source: source}
 	}
 	return heads, nil
-}
-
-type commonHeadResult struct {
-	protocol.Head
-	Height hexutil.Uint64 `json:"height"`
-}
-
-func (a *nativeAPI) GetCommonHead(height *hexutil.Uint64) (*commonHeadResult, error) {
-	node := a.read()
-	target := heightOrLatest(node, height)
-	if target > node.Head().H {
-		return nil, nil
-	}
-	head, err := node.InstalledHeadAt(target)
-	if err != nil {
-		return nil, err
-	}
-	return &commonHeadResult{Head: head, Height: hexutil.Uint64(head.H)}, nil
 }
 
 // GetSignedRecord returns the exact installed SSZ bytes, including the signed
@@ -117,19 +144,35 @@ type Sequencer struct {
 }
 
 func (a *nativeAPI) GetSequencer(ctx context.Context, index hexutil.Uint64, height *hexutil.Uint64) (*Sequencer, error) {
-	node, closeView := a.openState()
-	defer closeView()
+	node, closeView, err := a.openState(ctx)
+	if err != nil {
+		return nil, err
+	}
 	head, native, err := node.NativeStateAt(heightOrLatest(node, height))
 	if err != nil || !native.HasMemberIndex(uint64(index)) {
+		closeView()
 		return nil, err
 	}
 	// Compact role snapshots include every registered member and its rotation
 	// index. Only a retired member can require replay of the historical ledger.
 	if head.H != node.Head().H && !native.IsRegistered(uint64(index)) {
-		head, native, err = node.LedgerStateAt(ctx, head.H)
+		closeView()
+		target := hexutil.Uint64(head.H)
+		node, closeView, err = a.openLedger(ctx, &target)
 		if err != nil {
 			return nil, err
 		}
+		defer closeView()
+		pinned, ledger, err := node.LedgerStateAt(ctx, head.H)
+		if err != nil {
+			return nil, err
+		}
+		if pinned != head {
+			return nil, errors.New("ledger differs from installed role snapshot")
+		}
+		native = ledger
+	} else {
+		defer closeView()
 	}
 	m, ok, err := native.MemberAt(uint64(index))
 	if !ok || err != nil {
@@ -155,8 +198,11 @@ type Custody struct {
 	UnpaidPrincipalGwei hexutil.Uint64 `json:"unpaidPrincipalGwei"`
 }
 
-func (a *nativeAPI) GetCustody(height *hexutil.Uint64) (*Custody, error) {
-	node, closeView := a.openState()
+func (a *nativeAPI) GetCustody(ctx context.Context, height *hexutil.Uint64) (*Custody, error) {
+	node, closeView, err := a.openState(ctx)
+	if err != nil {
+		return nil, err
+	}
 	defer closeView()
 	head, native, err := node.NativeStateAt(heightOrLatest(node, height))
 	if err != nil {
@@ -171,17 +217,13 @@ func (a *nativeAPI) GetPublishedAnchor(height hexutil.Uint64, executionHash comm
 	return node.PublishedAnchorAt(uint64(height), executionHash)
 }
 
-func (a *nativeAPI) GetDAFeeConfig(height *hexutil.Uint64) (*protocol.DAFeeConfig, error) {
-	node, closeView := a.openState()
+func (a *nativeAPI) GetDAFeeConfig(ctx context.Context, height *hexutil.Uint64) (*protocol.DAFeeConfig, error) {
+	node, closeView, err := a.openState(ctx)
+	if err != nil {
+		return nil, err
+	}
 	defer closeView()
 	return node.DAFeeConfig(heightOrLatest(node, height))
-}
-
-func heightOrLatest(node InstalledView, height *hexutil.Uint64) uint64 {
-	if height != nil {
-		return uint64(*height)
-	}
-	return node.Head().H
 }
 
 type Request struct {
@@ -194,7 +236,7 @@ type Request struct {
 	AwaitingExpiryCleanup                            bool            `json:"awaitingExpiryCleanup,omitempty"`
 	PendingKeyID                                     *common.Hash    `json:"pendingKeyId,omitempty"`
 	KeyRevealFee                                     *KeyRevealFee   `json:"keyRevealFee,omitempty"`
-	Head                                             protocol.Head
+	Head                                             protocol.Head   `json:"Head"`
 	ID                                               common.Hash
 	Sequence, Entity, AmountGwei, MatureAt, EnqueueE hexutil.Uint64
 	AcceptedHeight, AcceptedTime, QueuePosition      hexutil.Uint64
@@ -243,7 +285,10 @@ func (r *Request) UnmarshalJSON(data []byte) error {
 }
 
 func (a *nativeAPI) GetRequest(ctx context.Context, sequence hexutil.Uint64, height *hexutil.Uint64) (*Request, error) {
-	view, closeView := a.openState()
+	view, closeView, err := a.openLedger(ctx, height)
+	if err != nil {
+		return nil, err
+	}
 	defer closeView()
 	head, native, err := view.LedgerStateAt(ctx, heightOrLatest(view, height))
 	if err != nil {
@@ -326,7 +371,10 @@ func feeResult(head protocol.Head, record execution.KeyRevealFeeRecord) *KeyReve
 
 // GetKeyRevealFee can read a queued fee before the request reaches the CL.
 func (a *nativeAPI) GetKeyRevealFee(ctx context.Context, sequence hexutil.Uint64, height *hexutil.Uint64) (*KeyRevealFee, error) {
-	view, closeView := a.openState()
+	view, closeView, err := a.openState(ctx)
+	if err != nil {
+		return nil, err
+	}
 	defer closeView()
 	head, err := view.InstalledHeadAt(heightOrLatest(view, height))
 	if err != nil {
@@ -344,7 +392,10 @@ type KeyRevealAdmission struct {
 }
 
 func (a *nativeAPI) GetKeyRevealAdmission(ctx context.Context, applicant common.Address, height *hexutil.Uint64) (*KeyRevealAdmission, error) {
-	view, closeView := a.openState()
+	view, closeView, err := a.openLedger(ctx, height)
+	if err != nil {
+		return nil, err
+	}
 	defer closeView()
 	head, native, err := view.LedgerStateAt(ctx, heightOrLatest(view, height))
 	if err != nil {
@@ -402,7 +453,7 @@ type NativeConfig struct {
 	ProtocolVersion                       hexutil.Uint64  `json:"protocolVersion"`
 	Execution                             ExecutionConfig `json:"execution"`
 	KeyRevealTimeout                      hexutil.Uint64
-	Head                                  protocol.Head
+	Head                                  protocol.Head `json:"Head"`
 	ValidatorAlgorithm                    uint16
 	ValidatorOperator                     hexutil.Bytes
 	ValidatorBeneficiary                  common.Address
@@ -424,8 +475,11 @@ type NativeConfig struct {
 }
 
 // GetNativeConfig returns the committed roles and economic parameters governing the successor.
-func (a *nativeAPI) GetNativeConfig(height *hexutil.Uint64) (*NativeConfig, error) {
-	node, closeView := a.openState()
+func (a *nativeAPI) GetNativeConfig(ctx context.Context, height *hexutil.Uint64) (*NativeConfig, error) {
+	node, closeView, err := a.openState(ctx)
+	if err != nil {
+		return nil, err
+	}
 	defer closeView()
 	head, native, err := node.NativeStateAt(heightOrLatest(node, height))
 	if err != nil {
@@ -531,7 +585,10 @@ func (result *NativeConfig) withProduction(node InstalledView) (*NativeConfig, e
 }
 
 func (a *nativeAPI) GetSystemCalls(ctx context.Context, height hexutil.Uint64) (*execution.SystemCalls, error) {
-	view, closeView := a.openState()
+	view, closeView, err := a.openReplay(ctx)
+	if err != nil {
+		return nil, err
+	}
 	defer closeView()
 	return view.SystemCalls(ctx, uint64(height))
 }
@@ -549,7 +606,10 @@ func (a *nativeAPI) GetKeyUsage(ctx context.Context, id common.Hash, height *hex
 	if id == (common.Hash{}) {
 		return nil, invalidParams("zero KeyID")
 	}
-	view, closeView := a.openState()
+	view, closeView, err := a.openLedger(ctx, height)
+	if err != nil {
+		return nil, err
+	}
 	defer closeView()
 	head, native, err := view.LedgerStateAt(ctx, heightOrLatest(view, height))
 	if err != nil {

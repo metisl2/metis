@@ -13,6 +13,7 @@ import {
   type Hex,
   type PublicClient,
 } from "viem";
+import { nativeHead, readCommonHead, sameHead, type CommonHead } from "./common-head.ts";
 
 const hubABI = parseAbi([
   "function keyRevealDAFee() view returns (uint256)",
@@ -59,16 +60,6 @@ export const KeyRequestStatus = {
   Expired: 7n,
 } as const;
 
-type CommonHead = {
-  H: number;
-  E: number;
-  Time: number;
-  BlockID: Hash;
-  ConsensusRoot: Hash;
-  ExecutionHash: Hash;
-  ExecutionRoot: Hash;
-};
-
 type KeyRevealFeeResult = {
   head: CommonHead;
   payer: Address;
@@ -114,11 +105,6 @@ type KeyUsage = {
 type KeyRevealReadSchema =
   | { Method: "metis_getKeyUsage"; Parameters: [Hash, Hex?]; ReturnType: KeyUsage }
   | {
-      Method: "metis_getCommonHead";
-      Parameters: [];
-      ReturnType: (CommonHead & { height: Hex }) | null;
-    }
-  | {
       Method: "metis_getKeyRevealFee";
       Parameters: [Hex, Hex?];
       ReturnType: KeyRevealFeeResult | null;
@@ -143,6 +129,7 @@ type KeyRevealRead<Method extends KeyRevealReadSchema["Method"]> = Extract<
 function decodeKeyRevealFee(fee: KeyRevealFeeResult) {
   return {
     ...fee,
+    head: nativeHead(fee),
     tipWei: BigInt(fee.tipWei),
     refundableWei: BigInt(fee.refundableWei),
     status: BigInt(fee.status),
@@ -205,7 +192,7 @@ export async function getKeyRequestStatus(client: PublicClient, sequence: bigint
   const request = await readKeyRequest(client, sequence, height);
   if (!request) return null;
   return {
-    head: request.Head,
+    head: nativeHead(request),
     id: request.ID,
     sequence: BigInt(request.Sequence),
     kind: BigInt(request.Kind),
@@ -235,6 +222,7 @@ export async function getKeyRevealAdmission(
   });
   return {
     ...admission,
+    head: nativeHead(admission),
     pendingCreationSequence: BigInt(admission.pendingCreationSequence),
     pendingValidatorSequence: BigInt(admission.pendingValidatorSequence),
     pendingCount: BigInt(admission.pendingCount),
@@ -255,6 +243,7 @@ export async function getKeyUsage(client: PublicClient, keyId: Hash, height?: bi
     throw Error("inconsistent key binding");
   return {
     ...result,
+    head: nativeHead(result),
     sequencerIndex: result.sequencerIndex === null ? null : BigInt(result.sequencerIndex),
   };
 }
@@ -269,7 +258,10 @@ export async function getPendingSequencerRotation(
     params: height === undefined ? [toHex(index)] : [toHex(index), toHex(height)],
   });
   return (
-    sequencer && { head: sequencer.head, pendingKeySequence: BigInt(sequencer.pendingKeySequence) }
+    sequencer && {
+      head: nativeHead(sequencer),
+      pendingKeySequence: BigInt(sequencer.pendingKeySequence),
+    }
   );
 }
 
@@ -351,15 +343,11 @@ export async function prepareCheckedKeyRevealTipIncrease(
   amountWei: bigint,
 ): Promise<KeyRevealTransaction> {
   const tx = prepareKeyRevealTipIncrease(escrow, sequence, amountWei);
-  const head = await client.request<KeyRevealRead<"metis_getCommonHead">>({
-    method: "metis_getCommonHead",
-    params: [],
-  });
-  if (!head || head.height === undefined) throw Error("CommonHead height unavailable");
-  const height = BigInt(head.height);
+  const installed = await readCommonHead(client);
+  if (!installed) throw Error("CommonHead height unavailable");
+  const { head, height } = installed;
   const fee = await getKeyRevealFee(client, sequence, height);
-  if (!fee || fee.head.BlockID !== head.BlockID)
-    throw Error("KeyReveal fee unavailable at CommonHead");
+  if (!fee || !sameHead(fee.head, head)) throw Error("KeyReveal fee unavailable at CommonHead");
   if (fee.status === KeyRevealFeeStatus.PendingAdmission) return tx;
   if (fee.status !== KeyRevealFeeStatus.PendingReveal)
     throw Error("KeyReveal fee cannot accept more tip");
@@ -367,7 +355,7 @@ export async function prepareCheckedKeyRevealTipIncrease(
   const request = await readKeyRequest(client, sequence, height);
   if (
     !request ||
-    request.Head.BlockID !== head.BlockID ||
+    !sameHead(nativeHead(request), head) ||
     BigInt(request.Sequence) !== sequence ||
     request.Status === null ||
     BigInt(request.Status) !== KeyRequestStatus.PendingKey ||

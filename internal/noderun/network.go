@@ -10,6 +10,7 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/libp2p/go-libp2p/core/peer"
+	"golang.org/x/sync/semaphore"
 
 	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/genesis"
@@ -46,6 +47,14 @@ func (wallClock) WaitUntil(ctx context.Context, at uint64) error {
 	}
 }
 
+// A single pending hint is enough. Each consumer rereads its source of truth.
+func wake(ch chan struct{}) {
+	select {
+	case ch <- struct{}{}:
+	default:
+	}
+}
+
 type service struct {
 	routes                 p2p.AuctionRoutes
 	syncer                 syncCoordinator
@@ -70,12 +79,16 @@ type service struct {
 	l1Wake                 chan struct{}
 	l1Offer                atomic.Pointer[offeredL1Witness]
 	roleRoute              atomic.Pointer[protocol.SignedRoute]
-	usableGateways         int
 	lastSyncState          string
 	metrics                *telemetry.Node
-	statusMu               sync.RWMutex // protects cached history ranges and sync progress during scrapes
+	statusMu               sync.RWMutex // short snapshot copies only, independent of the node coordinator
 	ranges                 metisnode.HistoryRanges
-	stateGeneration        sync.RWMutex // pins the rotating state stores until RPC readers finish
+	rangesAtH              uint64
+	stateScheme            string
+	syncMode               string
+	progressAt             time.Time
+	production             productionStatus
+	stateGeneration        *semaphore.Weighted // pins the rotating state stores until RPC readers finish
 	observer               bool
 	retention              historySettings
 	historyStatus          historyProgress
@@ -108,6 +121,22 @@ type service struct {
 	index                  uint64
 }
 
+// finishInstall runs before releasing the coordinator. A replay can cover an
+// already installed height, or publish a prefix before reporting an error.
+// Route revocation must also be visible on a halt with no height change.
+func (s *service) finishInstall(before uint64, err error) {
+	after := s.node.Head().H
+	if err == nil || after > before || s.node.Halted() || errors.Is(err, consensus.ErrSafetyHalt) {
+		s.host.Update(s.node.RouteAuthority())
+	}
+	if err == nil || after > before {
+		s.active.Installed(after)
+	}
+	if after > before {
+		s.signalHistory()
+	}
+}
+
 func (s *service) install(ctx context.Context, b storage.SignedReplay, matches func(protocol.ResultHeader) bool) error {
 	return s.installReceived(ctx, b, matches, p2p.PublicationArrival{})
 }
@@ -128,18 +157,12 @@ func (s *service) installReceived(ctx context.Context, b storage.SignedReplay, m
 		}
 	}
 	signed, err := s.node.ReplaySigned(ctx, b, matches, s.signer, observed, retain)
+	s.finishInstall(before, err)
 	if errors.Is(err, metisnode.ErrInvalidSignedReplay) {
 		return p2p.ErrInvalidBundle
 	}
-	if err == nil || errors.Is(err, consensus.ErrSafetyHalt) {
-		s.host.Update(s.node.RouteAuthority())
-	}
 	if err != nil {
 		return err
-	}
-	s.active.Installed(s.node.Head().H)
-	if signed.Header.Height > before {
-		s.signalHistory()
 	}
 	// History may already have installed this height before the publication.
 	if retain != nil && signed.Header.Height == s.node.Head().H {
@@ -152,6 +175,9 @@ func (s *service) installReceived(ctx context.Context, b storage.SignedReplay, m
 		select {
 		case s.headers <- signed:
 		default:
+			if s.metrics != nil {
+				s.metrics.DroppedHeaders.WithLabelValues().Inc()
+			}
 		}
 	}
 	return nil
@@ -224,31 +250,33 @@ func (s *service) handlers(ctx context.Context, gateway bool) {
 }
 
 // Dedicated gateways pull from their configured peers without a public mesh.
-func (s *service) startGatewayHistory(ctx context.Context, seeds []string) error {
-	if len(seeds) == 0 {
-		return nil
-	}
-	peers, err := peerAddresses(seeds)
-	if err != nil {
-		return err
+func (s *service) startGatewayHistory(ctx context.Context, peers []peer.AddrInfo) {
+	if len(peers) == 0 {
+		s.setProgress(syncProgress{State: "receiving_publications", Reason: "no pull seeds configured"})
+		return
 	}
 	s.workers.Go(func() {
+		ctx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		s.workers.Go(func() { s.maintainSeeds(ctx, peers, p2p.ArchiveLookupTimeout) })
 		q := s.schedule()
 		tick := time.NewTicker(time.Second)
 		defer tick.Stop()
 		for ctx.Err() == nil {
+			progress := syncProgress{State: waitingSource, Reason: "no connected history seed"}
 			for _, source := range peers {
-				attempt, cancel := context.WithTimeout(ctx, p2p.ArchiveLookupTimeout)
-				err := s.host.Connect(attempt, source)
-				cancel()
-				if err != nil {
+				paths := s.host.ProgressPaths(source.ID)
+				if len(paths) == 0 {
 					delete(q.attempts, source.ID)
 					continue
 				}
-				if err := s.scheduledSync(ctx, source, false, q); errors.Is(err, consensus.ErrSafetyHalt) {
+				err := s.syncAdmitted(ctx, source, false, q, paths)
+				if errors.Is(err, consensus.ErrSafetyHalt) {
 					return
 				}
+				progress.recordSource(source.ID, err)
 			}
+			s.setProgress(progress)
 			select {
 			case <-ctx.Done():
 				return
@@ -258,7 +286,6 @@ func (s *service) startGatewayHistory(ctx context.Context, seeds []string) error
 			}
 		}
 	})
-	return nil
 }
 
 func (s *service) syncTarget(ctx context.Context, g peer.AddrInfo, remote protocol.Head, destination *p2p.PublicationProgress) error {
@@ -336,7 +363,14 @@ func (s *service) historyStep(ctx context.Context, g peer.AddrInfo, remote proto
 		if err := s.admitStep(ctx, height); err != nil {
 			return err
 		}
-		return s.install(ctx, b, func(header protocol.ResultHeader) bool { return header.Height == height })
+		before := s.node.Head().H
+		if err := s.install(ctx, b, func(header protocol.ResultHeader) bool { return header.Height == height }); err != nil {
+			return err
+		}
+		if height > before {
+			s.setProgress(syncProgress{State: syncingHistory, Source: g.ID})
+		}
+		return nil
 	}, destination, publication)
 }
 
@@ -458,6 +492,9 @@ func (s *service) receiveOpen(ctx context.Context, id peer.ID, route protocol.Si
 	}
 	ctx, end := telemetry.Start(ctx, "auction", "bid")
 	bid, err := s.node.BuildPoolBid(ctx, wallClock{}, s.signer, s.pool, o.Open, o.Signature, s.index, s.prices)
+	if err == nil {
+		s.reportDuty(s.node.Head(), "bid", "bid_pending", "")
+	}
 	if err != nil && (errors.Is(ctx.Err(), context.DeadlineExceeded) || (wallClock{}).Now() > o.Open.BidDeadline) {
 		end("timeout")
 		telemetry.Log(ctx, slog.LevelWarn, "bid build timeout", "height", o.Open.Height, "attempt", o.Open.Attempt)
@@ -552,6 +589,13 @@ func (s *service) receiveSelection(ctx context.Context, id peer.ID, route protoc
 	}
 	_, end := telemetry.Start(ctx, "auction", "selection")
 	candidate, err := s.node.SelectedInput(s.signer, &selection.Record, selection.Plan, s.index)
+	if err == nil {
+		stage := "delivering"
+		if selection.Record.Recovery.RecoveryRound != 0 {
+			stage = "delivering_recovery"
+		}
+		s.reportDuty(s.node.Head(), "bid", stage, "")
+	}
 	end(telemetry.Result(err))
 	if s.metrics != nil {
 		if errors.Is(err, consensus.ErrSupersededDelivery) {

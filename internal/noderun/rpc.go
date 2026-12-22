@@ -6,8 +6,10 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -45,6 +47,26 @@ func DefaultRPCConfig() RPCConfig {
 		IPCPath: "metis.ipc", BatchRequestLimit: d.BatchRequestLimit, BatchResponseMaxSize: d.BatchResponseMaxSize, HTTPBodyLimit: d.HTTPBodyLimit}
 }
 
+var hostLabel = regexp.MustCompile("^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$")
+var interfaceZone = regexp.MustCompile("^[a-zA-Z0-9_.-]+$")
+
+// Validate the host alone, without resolving names or echoing a misplaced URL.
+func validListenHost(host string) bool {
+	if addr, err := netip.ParseAddr(host); err == nil {
+		return addr.Zone() == "" || interfaceZone.MatchString(addr.Zone())
+	}
+	host = strings.TrimSuffix(host, ".")
+	if len(host) > 253 {
+		return false
+	}
+	for label := range strings.SplitSeq(host, ".") {
+		if !hostLabel.MatchString(label) {
+			return false
+		}
+	}
+	return true
+}
+
 func (c RPCConfig) validate() error {
 	for _, modules := range [][]string{c.HTTPAPI, c.WSAPI} {
 		if len(modules) == 0 {
@@ -68,6 +90,9 @@ func (c RPCConfig) validate() error {
 	}
 	if c.HTTPAddr == "" || c.WSAddr == "" || (!c.IPCDisable && c.IPCPath == "") {
 		return errors.New("missing RPC address or IPC path")
+	}
+	if !validListenHost(c.HTTPAddr) || !validListenHost(c.WSAddr) {
+		return errors.New("RPC listen address must be an IP or host name without a scheme, path or port")
 	}
 	if c.BatchRequestLimit < 0 || c.BatchResponseMaxSize < 0 || c.HTTPBodyLimit < 0 {
 		return errors.New("negative RPC limit")
@@ -133,19 +158,11 @@ func (e *rpcEndpoints) server(c RPCConfig, apis []gethrpc.API, modules []string)
 	return srv, gethnode.RegisterApis(apis, modules, srv)
 }
 
-func (s *service) serveRPC(ctx context.Context, dir string, c RPCConfig) (func(), error) {
-	if s.role == GatewayRole && s.mesh == nil {
-		if c.HTTP && !net.ParseIP(c.HTTPAddr).IsLoopback() || c.WS && !net.ParseIP(c.WSAddr).IsLoopback() {
-			return nil, errors.New("private gateway RPC requires IPC or a loopback IP")
-		}
-	}
-	if err := c.validate(); err != nil {
-		return nil, err
-	}
+func (s *service) serveRPC(ctx context.Context, dir string, c RPCConfig, keyReveal bool) (func(), error) {
 	var events metisrpc.Subscriptions
 	var endpoints rpcEndpoints
 	apis := metisrpc.APIs(s.node.InstalledView, s.openRPCState, s.pool, wallClock{}, &events)
-	if s.observer || s.role == SequencerRole || s.role == GatewayRole && s.mesh == nil {
+	if keyReveal {
 		apis = append(apis, gethrpc.API{Namespace: "metis", Service: keyRevealRPC{s}})
 	}
 	start, err := endpoints.prepare(ctx, dir, c, apis, s.metrics.ObserveHTTP)

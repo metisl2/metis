@@ -31,18 +31,26 @@ func (n *Node) Produce(ctx context.Context, clock consensus.Clock, validator, se
 	key := sequencer.Key().Record(protocol.NetworkInstanceID(n.image.NetworkInstanceID()))
 	for index, member := range n.native.Members {
 		if member.Key == key {
-			return n.ProduceBlock(ctx, clock, validator, []consensus.Offer{{Index: index, Signer: sequencer, Input: input, KeyRevealWitnesses: witnesses}}, nil)
+			return n.ProduceBlock(ctx, clock, validator, Production{Offers: []consensus.Offer{{Index: index, Signer: sequencer, Input: input, KeyRevealWitnesses: witnesses}}})
 		}
 	}
 	return nil, errors.New("unknown sequencer signer")
 }
 
+// Production supplies resources for one attempt. BeforeOpen authorizes only
+// a fresh build. OnRecovery observes a saved auction after journal validation.
+type Production struct {
+	Offers          []consensus.Offer
+	Pool            consensus.TransactionSource
+	BeforeOpen      func() error
+	OnRecovery      func(protocol.SigningPurpose)
+	OnPublicAuction func(protocol.PublicAuction)
+}
+
 // ProduceBlock resolves prior duties before freezing the new production source.
-func (n *Node) ProduceBlock(ctx context.Context, clock consensus.Clock, validator *rolesigner.Signer, offers []consensus.Offer, pool consensus.TransactionSource) ([]byte, error) {
+func (n *Node) ProduceBlock(ctx context.Context, clock consensus.Clock, validator *rolesigner.Signer, p Production) ([]byte, error) {
 	return n.withProductionRecovery(ctx, validator, func() ([]byte, error) {
-		a := n.auction()
-		a.Pool = pool
-		return a.Produce(ctx, clock, validator, offers)
+		return p.auction(n).Produce(ctx, clock, validator, p.Offers)
 	})
 }
 
@@ -290,13 +298,22 @@ func (n *Node) verifiedTransition(plan common.Hash, result consensus.VerifiedRes
 }
 
 func (n *Node) auction() *consensus.Auction {
+	return Production{}.auction(n)
+}
+
+func (p Production) auction(n *Node) *consensus.Auction {
 	return &consensus.Auction{
-		Round: n.round(), Halted: n.halted,
-		PrepareBuild: n.prepareBuild, PublicPlan: n.PublicPlan, PinValidator: n.pinValidatorSource, RequireAuctionKeys: n.requireActivePublicKeys,
+		Round: n.round(), Halted: n.halted, Pool: p.Pool,
+		PrepareBuild: func(ctx context.Context, clock consensus.Clock, signer *rolesigner.Signer) (protocol.BuildContext, error) {
+			return n.prepareBuild(ctx, clock, signer, p.BeforeOpen)
+		},
+		PublicPlan: n.PublicPlan, PinValidator: n.pinValidatorSource, RequireAuctionKeys: n.requireActivePublicKeys,
 		LocalReveals: func(v protocol.ProtocolVersion) []protocol.KeyRevealSidecar {
 			return n.preferredKeyReveals(n.image.Schedule.Rules(v).Enrollment)
 		},
-		Publish: n.publishAuction, PinSource: n.pinL1Source, AdmitDeliveryWindow: n.admitDeliveryWindow,
+		OnRecovery: p.OnRecovery,
+		Publish:    func(r *protocol.AuctionRecord) { n.publishAuction(r, p.OnPublicAuction) },
+		PinSource:  n.pinL1Source, AdmitDeliveryWindow: n.admitDeliveryWindow,
 		HaltOnConflict: n.haltOnConflict, CheckSigningHistory: n.CheckSigningHistory,
 	}
 }

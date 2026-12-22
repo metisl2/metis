@@ -37,7 +37,7 @@ func TestPublishedSubscriptions(t *testing.T) {
 			defer cancel()
 			var delivery sync.Mutex
 			var events Subscriptions
-			api := &subscriptionAPI{read: func() InstalledView {
+			api := &subscriptionAPI{read: func() historyView {
 				delivery.Lock()
 				defer delivery.Unlock()
 				return logRPCView{chain: history.chain()}
@@ -84,8 +84,8 @@ func TestPublishedSubscriptions(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			events.Publish(1)
-			events.Publish(2)
+			events.Publish(0, 1)
+			events.Publish(1, 2)
 			for _, height := range []uint64{1, 2} {
 				select {
 				case h := <-heads:
@@ -105,7 +105,7 @@ func TestPublishedSubscriptions(t *testing.T) {
 				}
 			}
 			logSub.Unsubscribe()
-			events.Publish(3)
+			events.Publish(2, 3)
 			select {
 			case h := <-heads:
 				if h.Number.Uint64() != 3 {
@@ -123,7 +123,7 @@ func TestPublishedSubscriptions(t *testing.T) {
 			// must finish enqueueing and the remote client must observe connection loss.
 			delivery.Lock()
 			for range subscriptionQueueBlocks + 2 {
-				events.Publish(4)
+				events.Publish(3, 4)
 			}
 			delivery.Unlock()
 			select {
@@ -139,13 +139,13 @@ func TestPublishedSubscriptions(t *testing.T) {
 }
 
 func TestBatchedSubscriptions(t *testing.T) {
-	history, _ := logFixture(t, 2, 2)
-	for _, scenario := range []string{"ordered delivery", "queue overflow", "unsubscribe during delivery"} {
+	history, _ := logFixture(t, 131, 2)
+	for _, scenario := range []string{"ordered delivery", "queue boundary", "queue overflow", "unsubscribe during delivery"} {
 		t.Run(scenario, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				var events Subscriptions
 				srv := gethrpc.NewServer()
-				api := &subscriptionAPI{read: func() InstalledView { return logRPCView{chain: history.chain()} }, events: &events}
+				api := &subscriptionAPI{read: func() historyView { return logRPCView{chain: history.chain()} }, events: &events}
 				if err := srv.RegisterName("eth", api); err != nil {
 					t.Fatal(err)
 				}
@@ -160,13 +160,33 @@ func TestBatchedSubscriptions(t *testing.T) {
 				}
 				// Withhold the batch response until both subscriptions have installed.
 				synctest.Wait()
-				events.Publish(1)
-				events.Publish(2)
+				events.Publish(0, 2)
 				synctest.Wait()
+				last := 2
+				if scenario == "queue boundary" {
+					// E1 and E2 are in flight. With 127 pending blocks the
+					// next publication can still cross the 128-block limit.
+					events.Publish(2, 129)
+					events.Publish(129, 131)
+					last = 131
+				}
 				if scenario == "queue overflow" {
-					for range subscriptionQueueBlocks {
-						events.Publish(2)
-						synctest.Wait()
+					events.Publish(2, 130)
+					healthy := gethrpc.DialInProc(srv)
+					defer healthy.Close()
+					heads := make(chan *types.Header, 1)
+					if _, err := healthy.EthSubscribe(t.Context(), heads, "newHeads"); err != nil {
+						t.Fatal(err)
+					}
+					events.Publish(130, 131)
+					synctest.Wait()
+					select {
+					case h := <-heads:
+						if h.Number.Uint64() != 131 {
+							t.Fatalf("healthy client received E%d", h.Number)
+						}
+					default:
+						t.Fatal("slow connection blocked healthy client")
 					}
 					// Reading releases the blocked response write so shutdown can drain.
 					_, err := io.Copy(io.Discard, remote)
@@ -226,7 +246,8 @@ func TestBatchedSubscriptions(t *testing.T) {
 					}
 					return
 				}
-				for _, height := range []string{"0x1", "0x2"} {
+				for i := 1; i <= last; i++ {
+					height := fmt.Sprintf("0x%x", i)
 					for _, subscription := range []int{0, 1, 1} {
 						var event struct {
 							Params struct {
@@ -272,7 +293,7 @@ func TestLogFiltersAgainstGeth(t *testing.T) {
 	defer ref.Close()
 
 	history, _ := logFixture(t, 1, 2)
-	read := func() InstalledView { return logRPCView{chain: history.chain()} }
+	read := func() historyView { return logRPCView{chain: history.chain()} }
 	var events Subscriptions
 	defer events.Wait()
 	srv := gethrpc.NewServer()
@@ -315,7 +336,7 @@ func TestLogFiltersAgainstGeth(t *testing.T) {
 		})
 	}
 	// Metis can start above zero. Its permanent execution history begins at Genesis.
-	nonzero := &subscriptionAPI{read: func() InstalledView {
+	nonzero := &subscriptionAPI{read: func() historyView {
 		return logRPCView{chain: execution.NewChain(history, storage.NewExecution(history.db, nil), nil, 41, testkeys.Schedule)}
 	}, events: &events}
 	if err := srv.RegisterName("eth", nonzero); err != nil {
@@ -330,4 +351,66 @@ func TestLogFiltersAgainstGeth(t *testing.T) {
 			t.Fatalf("fromBlock %s: %v", from, err)
 		}
 	}
+}
+
+// A large atomic install uses one cursor. Subscriptions that arrive while it
+// is being read begin with the next publication, even on the same connection.
+func TestSubscriptionRangeCursor(t *testing.T) {
+	const through = 1024
+	history, _ := logFixture(t, through+1, 2)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	var events Subscriptions
+	defer events.Wait()
+	srv := gethrpc.NewServer()
+	defer srv.Stop()
+	entered, resume := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	api := &subscriptionAPI{events: &events, read: func() historyView {
+		once.Do(func() {
+			close(entered)
+			select {
+			case <-resume:
+			case <-ctx.Done():
+			}
+		})
+		return logRPCView{chain: history.chain()}
+	}}
+	if err := srv.RegisterName("eth", api); err != nil {
+		t.Fatal(err)
+	}
+	client := gethrpc.DialInProc(srv)
+	defer client.Close()
+	defer cancel()
+	subscribe := func() <-chan *types.Header {
+		heads := make(chan *types.Header, through+1)
+		if _, err := client.EthSubscribe(ctx, heads, "newHeads"); err != nil {
+			t.Fatal(err)
+		}
+		return heads
+	}
+	first := subscribe()
+	events.Publish(0, through)
+	select {
+	case <-entered:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	late := subscribe()
+	events.Publish(through, through+1)
+	close(resume)
+	expect := func(ch <-chan *types.Header, want uint64) {
+		t.Helper()
+		select {
+		case h := <-ch:
+			if h.Number.Uint64() != want {
+				t.Fatalf("head E%d, want E%d", h.Number, want)
+			}
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+	}
+	for i := uint64(1); i <= through+1; i++ {
+		expect(first, i)
+	}
+	expect(late, through+1)
 }

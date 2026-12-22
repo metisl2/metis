@@ -14,6 +14,13 @@ import {
   type PublicClient,
 } from "viem";
 import {
+  headCoordinates,
+  nativeHead,
+  readCommonHead,
+  sameHead,
+  type CommonHead,
+} from "./common-head.ts";
+import {
   encodeAuctionParameters,
   encodeRewardParameters,
   validateAuctionParameters,
@@ -213,7 +220,7 @@ export async function getSequencerPolicy(client: PublicClient, height?: bigint) 
     Method: "metis_getNativeConfig";
     Parameters: [Hex?];
     ReturnType: {
-      Head: { H: number; E: number; BlockID: Hash };
+      Head: CommonHead;
       minBondGwei: Hex;
       maxBidGwei: Hex;
       slashBPS: Hex;
@@ -235,16 +242,12 @@ export async function getSequencerPolicy(client: PublicClient, height?: bigint) 
       protocolVersion: Hex;
     };
   }>({ method: "metis_getNativeConfig", params: height === undefined ? [] : [toHex(height)] });
-  const { H, E } = config.Head;
-  if (!Number.isSafeInteger(H) || !Number.isSafeInteger(E)) throw Error("Unsafe installed height");
   const registered = config.registeredSequencerIndices.map(BigInt);
   const maxSequencers = BigInt(config.maxSequencers);
   const lastSequencerIndex =
     config.lastSequencerIndex === null ? null : BigInt(config.lastSequencerIndex);
   return {
-    height: BigInt(H),
-    blockID: config.Head.BlockID,
-    executionBlock: BigInt(E),
+    ...headCoordinates(nativeHead(config)),
     minBondGwei: BigInt(config.minBondGwei),
     maxBidGwei: BigInt(config.maxBidGwei),
     slashBPS: BigInt(config.slashBPS),
@@ -519,10 +522,7 @@ async function readKeyPreflight(
   action: KeyAction,
 ) {
   const admission = await getKeyRevealAdmission(client, applicant);
-  const { H, E, BlockID } = admission.head;
-  if (!Number.isSafeInteger(H) || !Number.isSafeInteger(E)) throw Error("Unsafe installed height");
-  const height = BigInt(H);
-  const block = BigInt(E);
+  const { height, executionBlock: block, blockID } = headCoordinates(admission.head);
   const [usage, fee, queue, policy, rotation, member] = await Promise.all([
     getKeyUsage(client, keyId, height),
     getKeyRevealDAFee(client, hub, block),
@@ -530,7 +530,7 @@ async function readKeyPreflight(
       Method: "metis_getRequestQueue";
       Parameters: [Hex];
       ReturnType: {
-        Head: { BlockID: Hash };
+        Head: CommonHead;
         Hub: Address;
         Owner: Address;
         Allocated: Hex;
@@ -543,16 +543,14 @@ async function readKeyPreflight(
       : null,
     action.kind === "rotate" ? getMemberAdmission(client, hub, action.sequencerIndex, block) : null,
   ]);
-  const current = await client.request<{
-    Method: "metis_getCommonHead";
-    Parameters: [];
-    ReturnType: { BlockID: Hash } | null;
-  }>({ method: "metis_getCommonHead", params: [] });
+  const current = await readCommonHead(client);
   if (
-    usage.head.BlockID !== BlockID ||
-    queue.Head.BlockID !== BlockID ||
-    policy.blockID !== BlockID ||
-    (rotation && rotation.head.BlockID !== BlockID)
+    !sameHead(usage.head, admission.head) ||
+    !sameHead(nativeHead(queue), admission.head) ||
+    policy.height !== height ||
+    policy.executionBlock !== block ||
+    policy.blockID !== blockID ||
+    (rotation && !sameHead(rotation.head, admission.head))
   )
     throw Error("Inconsistent pinned preflight");
   return {
@@ -563,6 +561,6 @@ async function readKeyPreflight(
     policy,
     rotation,
     member,
-    current: current?.BlockID === BlockID,
+    current: current !== null && sameHead(current.head, admission.head),
   };
 }

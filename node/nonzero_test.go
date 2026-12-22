@@ -90,7 +90,7 @@ func checkNonzeroLifecycle(t *testing.T, img *genesis.Image, network string) {
 				return consensus.Delivery{WindowClosed: true}, clock.WaitUntil(ctx, sel.Selection.RevealDeadline)
 			}
 		}
-		raw, err := n.ProduceBlock(t.Context(), &clock, v, []consensus.Offer{o}, nil)
+		raw, err := n.ProduceBlock(t.Context(), &clock, v, Production{Offers: []consensus.Offer{o}})
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -23,7 +23,7 @@ func TestPruneRejectsInvalidBoundsBeforeContactingNode(t *testing.T) {
 }
 
 func TestCommandGroupsRequireOperation(t *testing.T) {
-	for _, group := range []string{"genesis", "history", "snapshot", "key-reveal"} {
+	for _, group := range []string{"config", "genesis", "history", "snapshot", "key-reveal"} {
 		for _, tc := range []struct {
 			args []string
 			want string

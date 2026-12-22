@@ -31,10 +31,8 @@ func (a auctionSubscriber) validate(ctx context.Context, from peer.ID, msg *pubs
 	s.mu.Unlock()
 	if stopped || ref.Height > height {
 		if !stopped && ref.Height > height {
-			select {
-			case s.inventoryWake <- struct{}{}:
-			default:
-			}
+			wake(s.inventoryWake)
+			wake(s.headerWake)
 		}
 		return pubsub.ValidationIgnore
 	}

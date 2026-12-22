@@ -8,15 +8,15 @@ import (
 	"github.com/metisl2/metis/storage"
 )
 
-func (n *Node) publishAuction(r *protocol.AuctionRecord) {
-	if n.OnPublicAuction == nil {
+func (n *Node) publishAuction(r *protocol.AuctionRecord, publish func(protocol.PublicAuction)) {
+	if publish == nil {
 		return
 	}
 	plan, err := n.PublicPlan(r.BuildContext().PublicationPlan)
 	if err != nil {
 		return
 	}
-	n.OnPublicAuction(r.PublicAuction(plan))
+	publish(r.PublicAuction(plan))
 }
 
 // VerifyPublicAuction authenticates an observation against the installed parent.

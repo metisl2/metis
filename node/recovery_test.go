@@ -53,7 +53,7 @@ func TestInterruptedRecovery(t *testing.T) {
 		}
 		offer := consensus.Offer{Index: 0, Signer: s, Input: protocol.Quote{BidGwei: 20}, Deliver: disconnected}
 		if !resume {
-			if _, err := n.ProduceBlock(t.Context(), &clock, v, []consensus.Offer{offer}, nil); !errors.Is(err, outage) {
+			if _, err := n.ProduceBlock(t.Context(), &clock, v, Production{Offers: []consensus.Offer{offer}}); !errors.Is(err, outage) {
 				t.Fatalf("unavailable delivery: %v", err)
 			}
 		}
@@ -75,7 +75,7 @@ func TestInterruptedRecovery(t *testing.T) {
 				}
 			}
 		}
-		data, err := n.ProduceBlock(t.Context(), &clock, v, []consensus.Offer{offer}, nil)
+		data, err := n.ProduceBlock(t.Context(), &clock, v, Production{Offers: []consensus.Offer{offer}})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -232,7 +232,7 @@ func TestSuccessiveRecoveryRounds(t *testing.T) {
 	var original protocol.SignedSelection
 	var aWindow uint64
 	notices := make(map[uint64]protocol.PublicAuction)
-	n.OnPublicAuction = func(a protocol.PublicAuction) {
+	publish := func(a protocol.PublicAuction) {
 		if a.Recovery.Notice != nil {
 			notices[a.Recovery.RecoveryRound] = a
 		}
@@ -253,17 +253,17 @@ func TestSuccessiveRecoveryRounds(t *testing.T) {
 			// Restart with the original winner still disconnected. Its last
 			// signed Notice must remain queryable while the next round waits.
 			var published uint64
-			n.OnPublicAuction = func(a protocol.PublicAuction) {
+			publish = func(a protocol.PublicAuction) {
 				published = a.Recovery.RecoveryRound
 				if a.Recovery.Notice != nil {
 					notices[published] = a
 				}
 			}
-			if _, err := n.ProduceBlock(t.Context(), &clock, val, nil, nil); err == nil || published != 1 {
+			if _, err := n.ProduceBlock(t.Context(), &clock, val, Production{OnPublicAuction: publish}); err == nil || published != 1 {
 				t.Fatal("recovery lost the published last authorization", published, err)
 			}
 		}
-		if _, err := n.ProduceBlock(t.Context(), &clock, val, []consensus.Offer{offer}, nil); !errors.Is(err, outage) {
+		if _, err := n.ProduceBlock(t.Context(), &clock, val, Production{OnPublicAuction: publish, Offers: []consensus.Offer{offer}}); !errors.Is(err, outage) {
 			t.Fatal(err)
 		}
 	}
@@ -271,7 +271,7 @@ func TestSuccessiveRecoveryRounds(t *testing.T) {
 		t.Fatal("unexpected recovery authorization", rounds)
 	}
 	offer.Deliver = nil
-	data, err := n.ProduceBlock(t.Context(), &clock, val, []consensus.Offer{offer}, nil)
+	data, err := n.ProduceBlock(t.Context(), &clock, val, Production{OnPublicAuction: publish, Offers: []consensus.Offer{offer}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -283,7 +283,7 @@ func TestSuccessiveRecoveryRounds(t *testing.T) {
 		t.Fatal("replaced selected attempt or result kind")
 	}
 	clock += 50
-	again, err := n.ProduceBlock(t.Context(), &clock, val, nil, nil)
+	again, err := n.ProduceBlock(t.Context(), &clock, val, Production{OnPublicAuction: publish})
 	if err != nil || !bytes.Equal(again, data) {
 		t.Fatal("sealed result superseded", err)
 	}
@@ -545,7 +545,7 @@ func TestBidDeadlineAndAttemptRestart(t *testing.T) {
 		}
 		return packet, nil
 	}}
-	if _, err := n.ProduceBlock(t.Context(), &clock, v, []consensus.Offer{ordinary, delayed}, nil); !errors.Is(err, rolesigner.ErrAttemptClosed) {
+	if _, err := n.ProduceBlock(t.Context(), &clock, v, Production{Offers: []consensus.Offer{ordinary, delayed}}); !errors.Is(err, rolesigner.ErrAttemptClosed) {
 		t.Fatal("signed outside selection deadline", err)
 	}
 	if err := v.Close(); err != nil {
@@ -566,7 +566,7 @@ func TestBidDeadlineAndAttemptRestart(t *testing.T) {
 		}
 		return oldBid, nil
 	}}
-	data, err := n.ProduceBlock(t.Context(), &clock, v, []consensus.Offer{ordinary, stale, delayed}, nil)
+	data, err := n.ProduceBlock(t.Context(), &clock, v, Production{Offers: []consensus.Offer{ordinary, stale, delayed}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -606,7 +606,7 @@ func TestSuccessiveCLOnlyRecoveryRounds(t *testing.T) {
 				return consensus.Delivery{}, outage
 			}
 			for range 2 {
-				if _, err := f.n.ProduceBlock(t.Context(), &f.clock, f.val, []consensus.Offer{offer}, nil); !errors.Is(err, outage) {
+				if _, err := f.n.ProduceBlock(t.Context(), &f.clock, f.val, Production{Offers: []consensus.Offer{offer}}); !errors.Is(err, outage) {
 					t.Fatal("delivery interruption did not defer judgment", err)
 				}
 				f.clock += 10
@@ -615,7 +615,7 @@ func TestSuccessiveCLOnlyRecoveryRounds(t *testing.T) {
 				latest, expectedStart = d.RecoveryRound, d.WindowStart(selection.Selection)
 				return deliver(ctx, selection, d)
 			}
-			raw, err := f.n.ProduceBlock(t.Context(), &f.clock, f.val, []consensus.Offer{offer}, nil)
+			raw, err := f.n.ProduceBlock(t.Context(), &f.clock, f.val, Production{Offers: []consensus.Offer{offer}})
 			if err != nil {
 				t.Fatal(err)
 			}

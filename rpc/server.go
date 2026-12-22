@@ -29,32 +29,44 @@ type Pool interface {
 	Estimate(context.Context, txpool.View, common.Address, []byte, uint64) (protocol.BuildContext, *execution.FeeEstimate, error)
 }
 
-// InstalledView provides the installed history selected for one RPC request.
-type InstalledView interface {
-	txpool.View
+// historyView excludes state acquisition and ledger replay. It remains usable
+// while the node drains readers of the previous state generation.
+type historyView interface {
+	Head() protocol.Head
+	ExecutionHistory() execution.History
 	SettlementView() (protocol.SettlementView, error)
 	NewLogMatcher() filtermaps.MatcherBackend
+	InstalledHeadAt(uint64) (protocol.Head, error)
+	InstalledReplay(uint64) (protocol.ReplayRecord, error)
+	ExecutionRequests(common.Hash) ([][]byte, error)
+	InstalledRecord(uint64) ([]byte, error)
+	PublishedAnchorAt(uint64, common.Hash) (*protocol.SourcePublication, error)
+}
+
+// InstalledView pins both state domains until the caller releases its read.
+type InstalledView interface {
+	historyView
+	txpool.View
 	ExecutionWitness(context.Context, *types.Header) (*stateless.ExtWitness, error)
 	TransactionPrefixWitness(context.Context, *types.Header, uint64) (*execution.TransactionInterval, error)
 	SystemCalls(context.Context, uint64) (*execution.SystemCalls, error)
 	TraceTransaction(context.Context, common.Hash, *tracing.Hooks) error
 	ReplayTransactions(context.Context, *types.Header, *uint64, execution.TransactionTrace) (*elstate.StateDB, error)
-	InstalledHeadAt(uint64) (protocol.Head, error)
-	InstalledReplay(uint64) (protocol.ReplayRecord, error)
-	ExecutionRequests(common.Hash) ([][]byte, error)
-	InstalledRecord(uint64) ([]byte, error)
 	VaultFlows(*types.Header) (*execution.VaultFlows, error)
 	DAFeeConfig(uint64) (*protocol.DAFeeConfig, error)
-	PublishedAnchorAt(uint64, common.Hash) (*protocol.SourcePublication, error)
 	LedgerStateAt(context.Context, uint64) (protocol.Head, state.BidState, error)
 	NativeStateAt(uint64) (protocol.Head, state.BidState, error)
 	PublicKey(protocol.KeyRecord) ([]byte, error)
 }
+
+// OpenState waits for a readable state generation and pins it until release.
+type OpenState func(context.Context) (InstalledView, func(), error)
+
 type Clock interface{ Now() uint64 }
 
 type ethAPI struct {
-	openState  func() (InstalledView, func())
-	read       func() InstalledView
+	openState  OpenState
+	read       func() historyView
 	pool       Pool
 	oracle     *execution.GasPriceOracle
 	traceSlots traceSlots
@@ -68,22 +80,22 @@ type metisAPI struct {
 func NewServer[V InstalledView](view func() V, pool Pool, clock Clock) (*rpc.Server, error) {
 	s := rpc.NewServer()
 	s.SetBatchLimits(node.DefaultConfig.BatchRequestLimit, node.DefaultConfig.BatchResponseMaxSize)
-	openState := func() (InstalledView, func()) { return view(), func() {} }
+	openState := func(context.Context) (InstalledView, func(), error) { return view(), func() {}, nil }
 	err := node.RegisterApis(APIs(view, openState, pool, clock, nil), nil, s)
 	return s, err
 }
 
 // APIs constructs the services once so all transports share execution resources.
-func APIs[V InstalledView](view func() V, openState func() (InstalledView, func()), pool Pool, clock Clock, events *Subscriptions) []rpc.API {
-	read := func() InstalledView { return view() }
-	eth := &ethAPI{openState: openState, read: read, pool: pool, oracle: execution.NewGasPriceOracle(read().ExecutionChain().Config()), traceSlots: make(traceSlots, maxConcurrentTraces)}
+func APIs[V InstalledView](view func() V, openState OpenState, pool Pool, clock Clock, events *Subscriptions) []rpc.API {
+	read := func() historyView { return view() }
+	eth := &ethAPI{openState: openState, read: read, pool: pool, oracle: execution.NewGasPriceOracle(read().ExecutionHistory().Config()), traceSlots: make(traceSlots, maxConcurrentTraces)}
 	apis := []rpc.API{
 		{Namespace: "eth", Service: eth},
 		{Namespace: "net", Service: (*netAPI)(eth)},
 		{Namespace: "web3", Service: web3API{version: "Metis/" + nodeversion.Current.Version}},
 		{Namespace: "txpool", Service: &poolAPI{eth}},
 		{Namespace: "debug", Service: &debugAPI{openState: openState, slots: eth.traceSlots}},
-		{Namespace: "metis", Service: &nativeAPI{openState: openState, read: read}},
+		{Namespace: "metis", Service: newNativeAPI(read, openState)},
 	}
 	if events != nil {
 		apis = append(apis, rpc.API{Namespace: "eth", Service: &subscriptionAPI{read, events}})
@@ -106,10 +118,13 @@ func (a *ethAPI) SendRawTransaction(raw hexutil.Bytes) (common.Hash, error) {
 	return a.pool.Submit(raw)
 }
 func (a *ethAPI) GetTransactionReceipt(hash common.Hash) (*FeeReceipt, error) {
-	return ReadReceipt(a.read().ExecutionChain(), hash)
+	return ReadReceipt(a.read().ExecutionHistory(), hash)
 }
 func (a *metisAPI) EstimateTransactionFees(ctx context.Context, from common.Address, raw hexutil.Bytes) (*FeeEstimate, error) {
-	view, closeView := a.eth.openState()
+	view, closeView, err := a.eth.openState(ctx)
+	if err != nil {
+		return nil, err
+	}
 	defer closeView()
 	open, e, err := a.eth.pool.Estimate(ctx, view, from, raw, a.clock.Now())
 	if revert, ok := errors.AsType[execution.FeeRevert](err); ok {

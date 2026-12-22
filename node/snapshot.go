@@ -181,6 +181,7 @@ func (n *History) EarliestExecutionState() uint64 {
 }
 func (n *Node) useBase(b *installedBase) {
 	n.base = b
+	n.parentHead, n.parentLedger = protocol.Head{}, nil
 	native := b.Native
 	n.head, n.native, n.source = b.Head, &native, b.Source
 	n.frozen.OriginStorageRoot = b.OriginStorageRoot
@@ -238,7 +239,7 @@ func (n *Node) installSnapshot(s *chainsnapshot.Snapshot, trust chainsnapshot.Tr
 	}
 	n.useBase(b)
 	n.historyBase = b
-	err = n.publishInstalledView()
+	err = n.publishAdvance()
 	if n.afterSync != nil {
 		n.afterSync("published")
 	}

@@ -20,12 +20,12 @@ func (a *ethAPI) GetRawTransactionByHash(ctx context.Context, hash common.Hash) 
 }
 
 func (a *ethAPI) GetRawTransactionByBlockNumberAndIndex(num rpc.BlockNumber, index hexutil.Uint) (*hexutil.Bytes, error) {
-	tx, _, err := transactionAt(a.read().ExecutionChain(), rpc.BlockNumberOrHashWithNumber(num), index)
+	tx, _, err := transactionAt(a.read().ExecutionHistory(), rpc.BlockNumberOrHashWithNumber(num), index)
 	return rawTransaction(tx, err)
 }
 
 func (a *ethAPI) GetRawTransactionByBlockHashAndIndex(hash common.Hash, index hexutil.Uint) (*hexutil.Bytes, error) {
-	tx, _, err := transactionAt(a.read().ExecutionChain(), rpc.BlockNumberOrHashWithHash(hash, true), index)
+	tx, _, err := transactionAt(a.read().ExecutionHistory(), rpc.BlockNumberOrHashWithHash(hash, true), index)
 	return rawTransaction(tx, err)
 }
 
@@ -52,7 +52,10 @@ func (a *ethAPI) CreateAccessList(ctx context.Context, args callArgs, ref *rpc.B
 		return nil, err
 	}
 	defer release()
-	view, closeView := a.openState()
+	view, closeView, err := a.openState(ctx)
+	if err != nil {
+		return nil, err
+	}
 	defer closeView()
 	chain := view.ExecutionChain()
 	h, db, err := rpcState(chain, blockOrLatest(ref))
@@ -96,7 +99,7 @@ func (a *ethAPI) accessListFees(ctx context.Context, chain execution.Chain, h *t
 		return invalidParams("maxFeePerGas must be non-zero")
 	}
 	if args.MaxPriorityFeePerGas == nil {
-		tip, err := a.oracle.SuggestTipCap(ctx, chain)
+		tip, err := a.oracle.SuggestTipCap(ctx, chain.History)
 		if err != nil {
 			return err
 		}

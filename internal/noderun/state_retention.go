@@ -6,10 +6,13 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"math"
 	"path/filepath"
 	"slices"
+	"time"
 
 	"github.com/ethereum/go-ethereum/common"
+	"golang.org/x/sync/semaphore"
 
 	"github.com/metisl2/metis/internal/jsonfile"
 	"github.com/metisl2/metis/l1source/checkpoint"
@@ -109,16 +112,38 @@ func (s *service) rotateFinalizedState(ctx context.Context, view *metisnode.Hist
 	return fmt.Errorf("%w: waiting for an eligible finalized checkpoint and dual-archive recovery coverage", errMaintenanceWaiting)
 }
 
-// openRPCState pins both the view and the state stores it reads until release.
-func (s *service) openRPCState() (metisrpc.InstalledView, func()) {
-	s.stateGeneration.RLock()
-	return s.node.InstalledView(), s.stateGeneration.RUnlock
+// A reader takes one unit. A writer takes the entire generation and
+// queues ahead of later readers, as with RWMutex, but waits are cancellable.
+const stateWriterWeight = math.MaxInt64
+
+func newStateGeneration() *semaphore.Weighted {
+	return semaphore.NewWeighted(stateWriterWeight)
+}
+
+func (s *service) openRPCState(ctx context.Context) (metisrpc.InstalledView, func(), error) {
+	if err := s.stateGeneration.Acquire(ctx, 1); err != nil {
+		return nil, nil, err
+	}
+	return s.node.InstalledView(), func() { s.stateGeneration.Release(1) }, nil
+}
+
+// State readers may need the node coordinator, so drain them first.
+func (s *service) lockStateGeneration(ctx context.Context, operation string) error {
+	start := time.Now()
+	if err := s.stateGeneration.Acquire(ctx, stateWriterWeight); err != nil {
+		return err
+	}
+	if s.metrics != nil {
+		s.metrics.StateDrain.WithLabelValues(operation).Observe(time.Since(start).Seconds())
+	}
+	return nil
 }
 
 func (s *service) publishStateRotation(ctx context.Context, job *metisnode.StateRotation, target protocol.Head) error {
-	// Requests may acquire the coordinator. Drain them before acquiring it.
-	s.stateGeneration.Lock()
-	defer s.stateGeneration.Unlock()
+	if err := s.lockStateGeneration(ctx, "rotation"); err != nil {
+		return err
+	}
+	defer s.stateGeneration.Release(stateWriterWeight)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	current, err := s.node.History().Records().InstalledHeadAt(target.H)

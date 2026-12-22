@@ -51,7 +51,8 @@ func (v *View) PublicKey(key protocol.KeyRecord) ([]byte, error) {
 	return v.backend.PublicKey(key)
 }
 
-func (v *View) ExecutionChain() execution.Chain { return v.Chain }
+func (v *View) ExecutionHistory() execution.History { return v.History }
+func (v *View) ExecutionChain() execution.Chain     { return v.Chain }
 func (v *View) EstimateBuild(parent *types.Header, root common.Hash, now uint64) (protocol.BuildContext, error) {
 	return consensus.NewBuildContext(v.head, v.native.ValidatorKey, v.image, parent, root, max(now, v.head.Time), v.native.Execution.MaxCandidateBytes)
 }
@@ -110,6 +111,9 @@ func (n *View) NativeStateAt(height uint64) (protocol.Head, state.BidState, erro
 
 // Historical request and retired member leaves can lie outside the compact config snapshot.
 func (n *View) LedgerStateAt(ctx context.Context, height uint64) (protocol.Head, state.BidState, error) {
+	if err := context.Cause(ctx); err != nil {
+		return protocol.Head{}, state.BidState{}, err
+	}
 	if height == n.head.H {
 		return n.head, n.currentNative(), nil
 	}

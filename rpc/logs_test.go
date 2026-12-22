@@ -79,12 +79,12 @@ func (h *logHistory) chain() execution.Chain {
 }
 
 type logRPCView struct {
-	InstalledView
+	historyView
 	chain   execution.Chain
 	matcher func() filtermaps.MatcherBackend
 }
 
-func (v logRPCView) ExecutionChain() execution.Chain { return v.chain }
+func (v logRPCView) ExecutionHistory() execution.History { return v.chain.History }
 func (v logRPCView) NewLogMatcher() filtermaps.MatcherBackend {
 	if v.matcher == nil {
 		return nil
@@ -171,7 +171,7 @@ func (m *logSyncProbe) SyncLogIndex(ctx context.Context) (filtermaps.SyncRange, 
 func TestFilterMapsLogs(t *testing.T) {
 	history, criteria := logFixture(t, 8, 3)
 	view := logRPCView{chain: history.chain()}
-	api := ethAPI{read: func() InstalledView { return view }}
+	api := ethAPI{read: func() historyView { return view }}
 	want, err := api.GetLogs(t.Context(), criteria)
 	if err != nil || len(want) != 5 {
 		t.Fatalf("scan results: %+v (%v)", want, err)
@@ -228,7 +228,7 @@ func TestFilterMapsLogs(t *testing.T) {
 		query := criteria
 		query.Addresses = nil
 		query.Topics = [][]common.Hash{nil, {topic}}
-		want, err := scanLogs(t.Context(), view.chain, 1, 8, []*types.Log{}, query)
+		want, err := scanLogs(t.Context(), view.chain.History, 1, 8, []*types.Log{}, query)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -273,7 +273,7 @@ func TestFilterMapsMissingBody(t *testing.T) {
 		chain:   history.chain(),
 		matcher: func() filtermaps.MatcherBackend { return index.NewMatcherBackend() },
 	}
-	api := ethAPI{read: func() InstalledView { return view }}
+	api := ethAPI{read: func() historyView { return view }}
 	if got, err := api.GetLogs(t.Context(), criteria); got != nil || err == nil || !strings.Contains(err.Error(), "receipts unavailable") {
 		t.Fatalf("missing block body returned %+v (%v)", got, err)
 	}
@@ -286,7 +286,7 @@ func TestFilterMapsMissingNonmatchingBlock(t *testing.T) {
 		chain:   history.chain(),
 		matcher: func() filtermaps.MatcherBackend { return index.NewMatcherBackend() },
 	}
-	api := ethAPI{read: func() InstalledView { return view }}
+	api := ethAPI{read: func() historyView { return view }}
 	criteria.Addresses = []common.Address{{99}}
 	criteria.Topics = nil
 	if logs, err := api.GetLogs(t.Context(), criteria); err != nil || logs == nil || len(logs) != 0 {
@@ -326,7 +326,7 @@ func TestFilterMapsPublicationInvalidatesCoverage(t *testing.T) {
 	pinned := *history
 	pinned.head = oldHead
 	view := logRPCView{chain: pinned.chain()}
-	api := ethAPI{read: func() InstalledView { return view }}
+	api := ethAPI{read: func() historyView { return view }}
 	want, err := api.GetLogs(t.Context(), criteria)
 	if err != nil || len(want) != 4 || want[3].BlockNumber != oldHead {
 		t.Fatalf("old view logs: %+v (%v)", want, err)
@@ -378,7 +378,7 @@ func BenchmarkSelectiveGetLogs(b *testing.B) {
 			view.matcher = func() filtermaps.MatcherBackend { return index.NewMatcherBackend() }
 		}
 		b.Run(name, func(b *testing.B) {
-			api := ethAPI{read: func() InstalledView { return view }}
+			api := ethAPI{read: func() historyView { return view }}
 			b.ReportAllocs()
 			history.db.receiptReads.Store(0)
 			history.db.receiptChecks.Store(0)

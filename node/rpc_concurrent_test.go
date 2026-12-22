@@ -235,7 +235,7 @@ func TestConcurrentCommonHeadRPC(t *testing.T) {
 		return value
 	}
 	var installedEvents []uint64
-	n.OnExecutionHead = func(height uint64) { installedEvents = append(installedEvents, height) }
+	n.OnExecutionHead = func(_ uint64, height uint64) { installedEvents = append(installedEvents, height) }
 	genesis := n.Head()
 	raw, first := produce(deployment, firstCall)
 	reached, release, installed := pauseImport(raw, "execution", "consensus")
@@ -521,11 +521,11 @@ func TestConcurrentCommonHeadRPC(t *testing.T) {
 
 	// A certified conflict in already installed history is detected while a
 	// CL-only import is paused. The halt serializes after that installation.
-	raw, err = n.ProduceBlock(ctx, &clock, validator, []consensus.Offer{{Index: 0, Signer: sequencer, Input: protocol.Quote{BidGwei: 10},
+	raw, err = n.ProduceBlock(ctx, &clock, validator, Production{Offers: []consensus.Offer{{Index: 0, Signer: sequencer, Input: protocol.Quote{BidGwei: 10},
 		Deliver: func(ctx context.Context, selection protocol.SignedSelection, _ protocol.DeliveryRecovery) (consensus.Delivery, error) {
 			return consensus.Delivery{WindowClosed: true}, clock.WaitUntil(ctx, selection.Selection.RevealDeadline)
 		},
-	}}, nil)
+	}}})
 
 	if err != nil {
 		t.Fatal(err)

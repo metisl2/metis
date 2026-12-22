@@ -261,6 +261,7 @@ func (n *Node) advance(t transition) {
 		n.source.parentRoot = t.root
 	}
 	native := t.native
+	n.parentHead, n.parentLedger = n.head, n.native
 	n.head, n.native = t.head, &native
 }
 
@@ -297,7 +298,7 @@ func (n *Node) PublicPlan(root common.Hash) ([]byte, error) {
 }
 
 // New attempts may select a newly authenticated successor. Recovery uses the stored Open.
-func (n *Node) prepareBuild(ctx context.Context, clock consensus.Clock, s *rolesigner.Signer) (protocol.BuildContext, error) {
+func (n *Node) prepareBuild(ctx context.Context, clock consensus.Clock, s *rolesigner.Signer, beforeOpen func() error) (protocol.BuildContext, error) {
 	root := n.source.parentRoot
 	var proposed common.Hash
 	var has bool
@@ -330,8 +331,8 @@ func (n *Node) prepareBuild(ctx context.Context, clock consensus.Clock, s *roles
 				"candidate_age_seconds", now.Sub(seen).Seconds(), "candidate_maturity_seconds", n.l1AnchorMaturity.Seconds())
 		}
 	}
-	if n.BeforeOpen != nil {
-		if err := n.BeforeOpen(); err != nil {
+	if beforeOpen != nil {
+		if err := beforeOpen(); err != nil {
 			return protocol.BuildContext{}, err
 		}
 	}

@@ -3,6 +3,7 @@ package noderun
 import (
 	"bytes"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -10,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/metisl2/metis/internal/telemetry"
 	metisnode "github.com/metisl2/metis/node"
 	"github.com/metisl2/metis/protocol"
 )
@@ -87,4 +89,89 @@ func TestPenaltyExportDuringCoordination(t *testing.T) {
 	if err := json.Unmarshal(w.Body.Bytes(), &archive); err != nil || w.Code != http.StatusOK || archive.Candidate == nil || !bytes.Equal(archive.Candidate.Header, want) {
 		t.Fatalf("penalty export status %d: %v", w.Code, err)
 	}
+}
+
+func TestAdminDuringProduction(t *testing.T) {
+	t.Chdir("../..")
+	s := serviceAtGenesis(t, "spec/genesis", "")
+	s.role = ValidatorRole
+	s.syncMode = MemberConfig{Role: s.role}.syncMode()
+	m, err := telemetry.New(t.Context(), telemetry.Config{}, string(s.role), io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(m.Close)
+	s.metrics = m
+	handler := s.adminHandler()
+	prefix := "/node/" + s.host.ID().String()
+	read := func(t *testing.T, path string) *httptest.ResponseRecorder {
+		t.Helper()
+		w := httptest.NewRecorder()
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, path, nil)
+		done := make(chan struct{})
+		s.mu.Lock()
+		go func() {
+			defer close(done)
+			handler.ServeHTTP(w, req)
+		}()
+		select {
+		case <-done:
+			s.mu.Unlock()
+		case <-time.After(2 * time.Second):
+			s.mu.Unlock()
+			<-done
+			t.Fatalf("%s blocked behind production", path)
+		}
+		return w
+	}
+	if w := read(t, "/node/another-peer/status"); w.Code != http.StatusNotFound {
+		t.Fatalf("wrong directory returned %d", w.Code)
+	}
+	for _, stage := range []string{"initial", "installed"} {
+		if stage == "installed" {
+			raw, err := os.ReadFile("spec/testvectors/normal.ssz")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := s.node.Import(t.Context(), raw); err != nil {
+				t.Fatal(err)
+			}
+		}
+		want := s.node.Head()
+		t.Run(stage+"/head", func(t *testing.T) {
+			w := read(t, prefix+"/head")
+			var got protocol.Head
+			if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil || got != want {
+				t.Fatalf("head %s, want %+v", w.Body, want)
+			}
+		})
+		t.Run(stage+"/status", func(t *testing.T) {
+			w := read(t, prefix+"/status")
+			var got struct {
+				Role                          Role
+				SyncMode, PeerID, StateScheme string
+				Head                          protocol.Head
+				Slot, RangesAtH               uint64
+				LastAdvance                   time.Time
+				Production                    *struct{ Stage string }
+			}
+			if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil || got.Role != ValidatorRole ||
+				got.PeerID != s.host.ID().String() || got.Head != want || got.Slot != want.H ||
+				got.SyncMode != "gateways" || got.StateScheme != s.node.StateScheme() || got.RangesAtH != 0 ||
+				got.LastAdvance.IsZero() != (stage == "initial") || got.Production == nil {
+				t.Fatalf("status %d %s, want %+v", w.Code, w.Body, want)
+			}
+		})
+	}
+}
+
+func readLocalStatus(t *testing.T, s *service) localStatus {
+	t.Helper()
+	w := httptest.NewRecorder()
+	s.nodeStatus(w, nil)
+	var got localStatus
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	return got
 }

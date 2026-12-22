@@ -25,6 +25,7 @@ const tx = {
 const tree = {
   "metis-node": {
     init: null,
+    config: { check: null },
     run: null,
     status: null,
     version: null,
@@ -315,6 +316,27 @@ assert.match(
 );
 const batch = mkdtempSync(join(tmpdir(), "metis-cli-batch-"));
 try {
+  const dir = join(batch, "observer");
+  const checkConfig = [
+    "config",
+    "check",
+    "--datadir",
+    dir,
+    "--network",
+    "spec/genesis",
+    "--listen",
+    "/ip4/127.0.0.1/udp/0/quic-v1",
+    "--history.mode",
+    "archive",
+  ];
+  const report = JSON.parse(execute("metis-node", checkConfig));
+  assert.equal(report.Role, "observer");
+  assert.equal(report.History.Mode, "archive");
+  assert.equal(report.History.Witness, 0);
+  assert.equal(report.RPC.IPC, true);
+  execute("metis-node", [...checkConfig, "--history.state=1"], /archive history mode/);
+  assert.equal(existsSync(dir), false);
+
   const fixture = "spec/testvectors/da/segment";
   const vector = JSON.parse(readFileSync(join(fixture, "manifest.json")));
   const manifest = join(batch, "manifest.json");

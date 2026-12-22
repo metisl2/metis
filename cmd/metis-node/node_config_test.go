@@ -314,3 +314,99 @@ func TestRunConfigFromPipe(t *testing.T) {
 		t.Fatalf("pipe overlay: %s %+v", gotDir, cfg)
 	}
 }
+
+func TestConfigCheck(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "absent")
+	file := filepath.Join(t.TempDir(), "private-input.json")
+	data := fmt.Sprintf(`{"Dir":%q,"Network":"../../spec/genesis","Artifacts":"../../contracts/out","Listen":"/ip4/127.0.0.1/udp/0/quic-v1","RPC":{"IPCPath":"private-socket","WS":true},"History":{"Witness":7}}`, dir)
+	if err := os.WriteFile(file, []byte(data), 0600); err != nil {
+		t.Fatal(err)
+	}
+	check := func(args ...string) ([]byte, error) {
+		cmd := nodeCommand()
+		cmd.SilenceUsage = true
+		var out bytes.Buffer
+		cmd.SetOut(&out)
+		cmd.SetArgs(append([]string{"config", "check"}, args...))
+		err := cmd.Execute()
+		return out.Bytes(), err
+	}
+	references := filepath.Join(t.TempDir(), "private-references.json")
+	pairs := `{"BN0":"https://cl-a.invalid","EL0":"https://el-a.invalid","BN1":"https://cl-b.invalid","EL1":"https://el-b.invalid"}`
+	if err := os.WriteFile(references, []byte(pairs), 0600); err != nil {
+		t.Fatal(err)
+	}
+	flags := []string{"--config", file, "--http", "--http.api=eth,metis", "--history.witness=13", "--l1-references", references, "--announce=/dns4/node.example/udp/4100/quic-v1"}
+	dataOut, err := check(flags...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var result struct {
+		Role, NetworkInstanceID, GenesisBlockID, SyncMode string
+		Announce                                          string
+		Dependencies                                      struct{ L1References bool }
+		History                                           struct {
+			Mode                    string
+			Witness, CLState, State uint64
+		}
+		RPC struct {
+			HTTP, WS       []string
+			IPC, KeyReveal bool
+		}
+	}
+	if err := json.Unmarshal(dataOut, &result); err != nil || result.Role != "observer" || result.SyncMode != "public" || len(result.NetworkInstanceID) != 66 || len(result.GenesisBlockID) != 66 ||
+		result.History.Mode != "full" || result.History.Witness != 13 || result.History.CLState != 2048 || result.History.State != 1024 ||
+		!slices.Equal(result.RPC.HTTP, []string{"eth", "metis"}) || !slices.Equal(result.RPC.WS, []string{"eth", "net", "web3"}) || !result.RPC.IPC || !result.RPC.KeyReveal {
+		t.Fatalf("effective config %s: %v", dataOut, err)
+	}
+	if !result.Dependencies.L1References || result.Announce != "/dns4/node.example/udp/4100/quic-v1" {
+		t.Fatal("missing configured L1 or P2P announcement", string(dataOut))
+	}
+	for _, secret := range []string{dir, "private-socket", "contracts/out", "spec/genesis", "private-references", ".invalid"} {
+		if bytes.Contains(dataOut, []byte(secret)) {
+			t.Fatal("raw operator input in output", secret)
+		}
+	}
+	for _, flag := range []string{"--http.addr=https://demo:EXAMPLE@node.invalid/private", "--ws.addr=127.0.0.1:5300", "--http.addr=user@host", "--ws.addr=::1%zone/private"} {
+		raw, err := check("--config", file, "--http", flag)
+		if err == nil || len(raw) != 0 || strings.Contains(err.Error(), strings.SplitN(flag, "=", 2)[1]) || strings.Contains(err.Error(), "EXAMPLE") {
+			t.Errorf("invalid RPC host accepted or echoed: output length %d, error %v", len(raw), err)
+		}
+	}
+	if raw, err := check("--config", file, "--http", "--http.addr=::1", "--ws.addr=node.example.invalid"); err != nil ||
+		!bytes.Contains(raw, []byte("[::1]:8545")) || !bytes.Contains(raw, []byte("node.example.invalid:8546")) {
+		t.Fatal("IPv6 and host name", string(raw), err)
+	}
+	for _, flag := range []string{"--history.mode=archive", "--ws.api=bad", "--admin-port=-1", "--network=missing", "--l1-references=missing"} {
+		if _, err := check("--config", file, flag); err == nil {
+			t.Fatal("accepted", flag)
+		}
+	}
+	if _, err := os.Stat(dir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("check created data directory", err)
+	}
+	cmd := prepareConfigCommand()
+	cmd.SetArgs(append([]string{"run"}, flags...))
+	if err := cmd.Execute(); err != nil {
+		t.Fatal(err)
+	}
+	configPath := filepath.Join(dir, "network.json")
+	before, err := os.ReadFile(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	again, err := check("--datadir", dir)
+	if err != nil || !bytes.Equal(again, dataOut) {
+		t.Fatal("saved config differs", string(again), err)
+	}
+	if _, err := check("--datadir", dir, "--history.witness=20"); err == nil {
+		t.Fatal("accepted conflicting saved history")
+	}
+	limited, err := check("--datadir", dir, "--http=false", "--ipcdisable")
+	if err != nil || json.Unmarshal(limited, &result) != nil || result.RPC.IPC || result.RPC.KeyReveal || len(result.RPC.HTTP) != 0 {
+		t.Fatal("KeyReveal enabled without a metis endpoint", string(limited), err)
+	}
+	if after, err := os.ReadFile(configPath); err != nil || !bytes.Equal(before, after) {
+		t.Fatal("rewrote saved config", err)
+	}
+}

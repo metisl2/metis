@@ -5,6 +5,7 @@ import (
 	"errors"
 	"slices"
 	"sync/atomic"
+	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
@@ -17,6 +18,17 @@ type settlementBackend struct {
 	current    *atomic.Pointer[protocol.SettlementView]
 	onConflict func([]byte) error
 }
+
+// SettlementSample records the installed tags at the last verifier publication.
+// A later installation can advance the RPC projection before the next sample.
+type SettlementSample struct {
+	AtH             uint64
+	Observed        time.Time
+	Safe, Finalized *protocol.Head
+}
+
+// PublishedSettlement returns the last projection without touching history storage.
+func (h *History) PublishedSettlement() *SettlementSample { return h.settlementSample }
 
 // PublishSettlement installs an immutable view from the local L1 verifier.
 func (n *Node) PublishSettlement(view protocol.SettlementView) error {
@@ -41,6 +53,7 @@ func (n *Node) PublishSettlement(view protocol.SettlementView) error {
 	}
 	view.DAFinalized = projected.DAFinalized
 	history.cacheDA(view, projected)
+	history.settlementSample = &SettlementSample{AtH: history.head.H, Observed: time.Now(), Safe: projected.Safe, Finalized: projected.Finalized}
 	history.settlement.current.Store(&view)
 	n.runtime.published.Store(&history)
 	return nil

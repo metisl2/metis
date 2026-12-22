@@ -50,7 +50,7 @@ func (f *requestHistory) selfBuild(txs ...[]byte) *protocol.Record {
 	parent := f.n.head
 	beneficiary := common.Address(f.n.native.Validator)
 	rewards := f.n.native.Custody.RewardPoolGwei
-	raw, err := f.n.ProduceBlock(t.Context(), &f.clock, f.val, nil, fixedSelection{transactions: txs})
+	raw, err := f.n.ProduceBlock(t.Context(), &f.clock, f.val, Production{Pool: fixedSelection{transactions: txs}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -153,7 +153,7 @@ func TestValidatorColdStart(t *testing.T) {
 		}
 	}
 	before := f.n.head
-	if _, err := f.n.ProduceBlock(t.Context(), &f.clock, f.val, nil, nil); !errors.Is(err, rolesigner.ErrAttemptClosed) || before != f.n.head {
+	if _, err := f.n.ProduceBlock(t.Context(), &f.clock, f.val, Production{}); !errors.Is(err, rolesigner.ErrAttemptClosed) || before != f.n.head {
 		t.Fatal("offline eligible member must not transfer production", err)
 	}
 	seq := signerWithSource(t, t.TempDir(), 10, false, img.Schedule)
@@ -292,7 +292,7 @@ func TestValidatorDraft(t *testing.T) {
 	}
 	defer metrics.Close()
 	poolErr := errors.New("pool unavailable")
-	if _, err := f.n.ProduceBlock(metrics.Context(t.Context()), &f.clock, f.val, nil, fixedSelection{err: poolErr}); !errors.Is(err, poolErr) || !bytes.Contains(logs.Bytes(), []byte("validator build failed")) {
+	if _, err := f.n.ProduceBlock(metrics.Context(t.Context()), &f.clock, f.val, Production{Pool: fixedSelection{err: poolErr}}); !errors.Is(err, poolErr) || !bytes.Contains(logs.Bytes(), []byte("validator build failed")) {
 		t.Fatal("unreported selection failure", err)
 	}
 	if saved, _, err := f.val.Intent(1, protocol.ResultSigning); err != nil || saved != nil || f.n.head.H != 0 {
@@ -443,7 +443,7 @@ func TestValidatorOutbox(t *testing.T) {
 	// A failed post-transaction checkpoint is a system failure. Even an
 	// otherwise valid empty draft cannot reserve the Result slot.
 	n.frozen.Outbox = n.frozen.Hub
-	_, err := n.ProduceBlock(t.Context(), &f.clock, f.val, nil, nil)
+	_, err := n.ProduceBlock(t.Context(), &f.clock, f.val, Production{})
 	n.frozen.Outbox = outbox
 	if err == nil || !strings.Contains(err.Error(), "export Outbox checkpoint") || n.Head() != parent {
 		t.Fatal("checkpoint failure did not stop production", err)
@@ -524,7 +524,7 @@ func TestCrossSourceConflict(t *testing.T) {
 	if err = f.replica.ObservePublicAuction(nil, &observed); err != nil {
 		t.Fatal(err)
 	}
-	raw, err := f.n.ProduceBlock(t.Context(), &f.clock, f.val, nil, nil)
+	raw, err := f.n.ProduceBlock(t.Context(), &f.clock, f.val, Production{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -561,24 +561,24 @@ func TestCrossSourceConflict(t *testing.T) {
 			}
 		}
 		clock := testClock(parent.Time)
-		interruptResultReservation(t, dst, &clock, local, consensus.Offer{})
+		interruptResultReservation(t, dst, nil, &clock, local, consensus.Offer{})
 		local.OnSigningStage = func(p protocol.SigningPurpose, stage string) {
 			t.Fatalf("retried signing after a verified Notice: %s %s", p, stage)
 		}
 		// An independent journal opens at Jail expiry and recovers a
 		// missed delivery. Only its Notice chain has been signed so far.
 		clock = testClock(o.OpenTime)
-		offer := interruptFirstDelivery(t, src, &clock, other, f.seq)
+		offer := interruptFirstDelivery(t, src, nil, &clock, other, f.seq)
 		var notice *protocol.PublicAuction
-		src.OnPublicAuction = func(a protocol.PublicAuction) { notice = &a }
-		interruptResultReservation(t, src, &clock, other, offer)
+		publish := func(a protocol.PublicAuction) { notice = &a }
+		interruptResultReservation(t, src, publish, &clock, other, offer)
 		if notice == nil || notice.Recovery.Notice == nil {
 			t.Fatal("missing recovery Notice")
 		}
 		if err := dst.ObservePublicAuction(nil, notice); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := dst.ProduceBlock(t.Context(), &clock, local, nil, nil); err == nil || errors.Is(err, consensus.ErrSafetyHalt) || dst.Halted() || dst.Head() != parent {
+		if _, err := dst.ProduceBlock(t.Context(), &clock, local, Production{}); err == nil || errors.Is(err, consensus.ErrSafetyHalt) || dst.Halted() || dst.Head() != parent {
 			t.Fatal("unsigned self build must await reconciliation", err)
 		}
 	})
@@ -626,7 +626,7 @@ func TestCrossSourceConflict(t *testing.T) {
 				t.Fatalf("resumed signing over a verified Result: %s %s", p, stage)
 			}
 			clock := testClock(o.OpenTime)
-			_, err := dst.ProduceBlock(t.Context(), &clock, val, nil, nil)
+			_, err := dst.ProduceBlock(t.Context(), &clock, val, Production{})
 			if err == nil || errors.Is(err, consensus.ErrSafetyHalt) || dst.Halted() || dst.Head() != parent {
 				t.Fatal("unresolved Open must pause production at the parent", err)
 			}
@@ -654,7 +654,7 @@ func TestCrossSourceConflict(t *testing.T) {
 			}
 		}
 		clock := testClock(o.OpenTime)
-		if _, err := offline.ProduceBlock(t.Context(), &clock, val, nil, nil); !errors.Is(err, storage.ErrConflictingSigningIntent) || errors.Is(err, consensus.ErrSafetyHalt) || offline.Halted() {
+		if _, err := offline.ProduceBlock(t.Context(), &clock, val, Production{}); !errors.Is(err, storage.ErrConflictingSigningIntent) || errors.Is(err, consensus.ErrSafetyHalt) || offline.Halted() {
 			t.Fatal("reattaching an unsigned intent must only pause", err)
 		}
 		if err := dst.CheckSigningHistory(val); err != nil {
@@ -780,7 +780,7 @@ func TestValidatorVersionRecovery(t *testing.T) {
 	n := installed(t, dir, img)
 	old := signerWithSource(t, keys, 1, true, img.Schedule)
 	clock := testClock(start)
-	interruptResultReservation(t, n, &clock, old, consensus.Offer{})
+	interruptResultReservation(t, n, nil, &clock, old, consensus.Offer{})
 	header, materials, err := old.Intent(1, protocol.ResultSigning)
 	if err != nil {
 		t.Fatal(err)
@@ -814,7 +814,7 @@ func TestValidatorVersionRecovery(t *testing.T) {
 		}
 	}()
 	clock = testClock(start + 10)
-	raw, err := reopened.ProduceBlock(t.Context(), &clock, validator, nil, nil)
+	raw, err := reopened.ProduceBlock(t.Context(), &clock, validator, Production{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -825,7 +825,7 @@ func TestValidatorVersionRecovery(t *testing.T) {
 	if err = reopened.Import(t.Context(), raw); err != nil {
 		t.Fatal(err)
 	}
-	next, err := reopened.ProduceBlock(t.Context(), &clock, validator, nil, nil)
+	next, err := reopened.ProduceBlock(t.Context(), &clock, validator, Production{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -856,7 +856,7 @@ func TestValidatorHandover(t *testing.T) {
 	oldBeneficiary := common.Address(f.n.native.Validator)
 	tip := big.NewInt(37)
 	f.selfBuild(f.tx(3, nextBeneficiary, 40_000_000, ""), f.txWei(4, f.n.frozen.Hub, new(big.Int).Add(f.keyRevealCharge(), tip), "appointValidator", nextBeneficiary, hubKeyReveal{f.keyID(testkeys.PublicKey(nextKey)), nextBeneficiary, tip}))
-	if _, err := f.n.ProduceBlock(t.Context(), &f.clock, next, nil, nil); err == nil {
+	if _, err := f.n.ProduceBlock(t.Context(), &f.clock, next, Production{}); err == nil {
 		t.Fatal("successor produced before activation")
 	}
 	if ok, err := f.admitKeyReveal(f.reveal(1, nextKey)); err != nil || !ok {
@@ -877,7 +877,7 @@ func TestValidatorHandover(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.clock = testClock(start + 30)
-	signed, err := recovering.ProduceBlock(t.Context(), &f.clock, prior, nil, nil)
+	signed, err := recovering.ProduceBlock(t.Context(), &f.clock, prior, Production{})
 	if err != nil || !bytes.Equal(signed, f.steps[1].Record) || r.BuildContext().ProtocolVersion != 1 {
 		t.Fatal("handover signature or version changed on restart", err)
 	}
@@ -910,7 +910,7 @@ func TestValidatorHandover(t *testing.T) {
 	if reopened.Head() != f.n.Head() || reopened.RouteAuthority().Validator != next.Key().Record(protocol.NetworkInstanceID(img.NetworkInstanceID())) {
 		t.Fatal("joint recovery changed the settlement or transport authority")
 	}
-	if _, err := reopened.ProduceBlock(t.Context(), &f.clock, prior, nil, nil); err == nil {
+	if _, err := reopened.ProduceBlock(t.Context(), &f.clock, prior, Production{}); err == nil {
 		t.Fatal("retired Validator kept producing")
 	}
 	f.n, f.val = reopened, next
@@ -931,16 +931,16 @@ func TestCrossSourceJournalRecovery(t *testing.T) {
 	validator := signerWithSource(t, t.TempDir(), 1, true, img.Schedule)
 	defer func() { _ = validator.Close() }()
 	var auction protocol.PublicAuction
-	f.replica.OnPublicAuction = func(a protocol.PublicAuction) { auction = a }
+	publish := func(a protocol.PublicAuction) { auction = a }
 	clock := testClock(f.n.native.Members[0].JailUntil)
-	interruptResultReservation(t, f.replica, &clock, validator, consensus.Offer{
+	interruptResultReservation(t, f.replica, publish, &clock, validator, consensus.Offer{
 		Index: 0, Signer: f.seq, Input: protocol.Quote{BidGwei: 1},
 	})
 	if len(auction.OpenSignature) == 0 || len(auction.SelectionSignature) == 0 {
 		t.Fatal("expected authenticated Open and Selection")
 	}
 	// At the earlier time the same parent still has no eligible member.
-	raw, err := f.n.ProduceBlock(t.Context(), &f.clock, f.val, nil, nil)
+	raw, err := f.n.ProduceBlock(t.Context(), &f.clock, f.val, Production{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1048,9 +1048,9 @@ func TestInterruptedNoticeConflict(t *testing.T) {
 			journal := t.TempDir()
 			v := signerWithSource(t, journal, 1, true, img.Schedule)
 			var a protocol.PublicAuction
-			f.replica.OnPublicAuction = func(update protocol.PublicAuction) { a = update }
+			publish := func(update protocol.PublicAuction) { a = update }
 			clock := testClock(f.n.native.Members[0].JailUntil)
-			interruptFirstDelivery(t, f.replica, &clock, v, f.seq)
+			interruptFirstDelivery(t, f.replica, publish, &clock, v, f.seq)
 			if err := f.n.VerifyPublicAuction(&a); err != nil || len(a.SelectionSignature) == 0 {
 				t.Fatal("missing authenticated Selection", err)
 			}
@@ -1088,7 +1088,7 @@ func TestInterruptedNoticeConflict(t *testing.T) {
 			}
 			v = signerWithSource(t, journal, 1, true, img.Schedule)
 			defer func() { _ = v.Close() }()
-			raw, err := f.n.ProduceBlock(t.Context(), &f.clock, f.val, nil, nil)
+			raw, err := f.n.ProduceBlock(t.Context(), &f.clock, f.val, Production{})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1152,7 +1152,7 @@ func TestInstalledValidatorSchedule(t *testing.T) {
 			}
 			journal := t.TempDir()
 			old := signerWithSource(t, journal, 1, true, img.Schedule)
-			raw, err := f.n.ProduceBlock(t.Context(), &f.clock, old, nil, nil)
+			raw, err := f.n.ProduceBlock(t.Context(), &f.clock, old, Production{})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1201,7 +1201,7 @@ func TestInstalledValidatorSchedule(t *testing.T) {
 			}
 			v := signerWithSource(t, t.TempDir(), 1, true, updated.Schedule)
 			defer func() { _ = v.Close() }()
-			incoming, err := dst.ProduceBlock(t.Context(), &clock, v, offers, nil)
+			incoming, err := dst.ProduceBlock(t.Context(), &clock, v, Production{Offers: offers})
 			if err != nil {
 				t.Fatal(err)
 			}

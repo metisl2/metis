@@ -272,7 +272,7 @@ test("transaction builders reject impossible amounts before signing", () => {
 
 test("Tip precheck pins fee and deadline reads to the same full-width CommonHead", async () => {
   const height = maxUint64 - 3n;
-  const head = { height: toHex(height), BlockID: keyID };
+  const head = { H: Number(height), E: 6, BlockID: keyID };
   const sequence = maxUint64;
   const pinned = [toHex(sequence), toHex(height)];
   const tx = prepareKeyRevealTipIncrease(escrow, sequence, 7n);
@@ -304,7 +304,7 @@ test("Tip precheck pins fee and deadline reads to the same full-width CommonHead
     const client = createPublicClient({
       transport: custom({
         async request({ method, params }) {
-          if (method === "metis_getCommonHead") return head;
+          if (method === "metis_getCommonHead") return { ...head, height: toHex(height) };
           assert.deepEqual(params, pinned);
           if (method === "metis_getKeyRevealFee") {
             if (sample.status === null) return null;

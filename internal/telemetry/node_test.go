@@ -91,8 +91,31 @@ func TestExportAndLogCorrelation(t *testing.T) {
 
 type testRPC struct{}
 
-func (testRPC) Missing() (string, error) { return "", storage.ErrHeaderUnavailable }
-func (testRPC) Ping() string             { return "pong" }
+func (testRPC) Missing() (string, error)          { return "", storage.ErrHeaderUnavailable }
+func (testRPC) Ping() string                      { return "pong" }
+func (testRPC) Observed(ctx context.Context) bool { return From(ctx) != nil }
+
+func TestStreamRPCContext(t *testing.T) {
+	n, err := New(t.Context(), Config{}, "archive", io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer n.Close()
+	defer otel.SetTracerProvider(otel.GetTracerProvider())
+	otel.SetTracerProvider(RPCProvider{node: n})
+	server := rpc.NewServer()
+	defer server.Stop()
+	if err := server.RegisterName("metis", testRPC{}); err != nil {
+		t.Fatal(err)
+	}
+	client := rpc.DialInProc(server)
+	defer client.Close()
+	var observed bool
+	if err := client.CallContext(t.Context(), &observed, "metis_observed"); err != nil || !observed {
+		t.Fatal("stream RPC lost the node metrics context", err)
+	}
+}
+
 func TestBatchMetricsWithoutSampling(t *testing.T) {
 	otel.SetTracerProvider(RPCProvider{})
 	server := rpc.NewServer()

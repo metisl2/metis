@@ -159,3 +159,20 @@ func bindRPCList(flags *pflag.FlagSet, field *[]string, name, usage string) func
 		return true
 	}
 }
+
+func configCheckCommand() *cobra.Command {
+	cmd := &cobra.Command{Use: "check", Short: "Validate standalone run inputs and print effective capabilities without starting a node", Args: cobra.NoArgs}
+	read := nodeConfigFlags(cmd, nodeDirFlag(cmd.Flags()))
+	cmd.RunE = func(cmd *cobra.Command, _ []string) error {
+		dir, cfg, err := read()
+		if err != nil {
+			return err
+		}
+		report, err := noderun.CheckObserver(dir, cfg)
+		if err != nil {
+			return err
+		}
+		return json.NewEncoder(cmd.OutOrStdout()).Encode(report)
+	}
+	return cmd
+}

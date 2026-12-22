@@ -193,13 +193,19 @@ func (s *service) scheduledSync(ctx context.Context, g peer.AddrInfo, publish bo
 		delete(q.attempts, g.ID)
 		return err
 	}
-	paths := s.host.ProgressPaths(g.ID)
+	return s.syncAdmitted(ctx, g, publish, q, s.host.ProgressPaths(g.ID))
+}
+
+func (s *service) syncAdmitted(ctx context.Context, g peer.AddrInfo, publish bool, q *syncSchedule, paths []p2p.ProgressPath) error {
 	prior := q.attempts[g.ID]
 	best := preferredPath(paths, prior.target.connection)
 	target := syncTarget{connection: best.Connection, local: s.commonHead(), remote: best.Head, publish: publish}
 	if target.connection == "" {
 		delete(q.attempts, g.ID)
 		return errSyncing
+	}
+	if s.role == GatewayRole {
+		ctx = p2p.WithHistoryPath(ctx, g.ID, best.Connection)
 	}
 	err := s.reconcilePaths(ctx, g, q, target, paths)
 	if !publish || s.signer == nil || errors.Is(err, consensus.ErrSafetyHalt) || errors.Is(err, errSyncing) || ctx.Err() != nil {

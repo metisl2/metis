@@ -202,8 +202,10 @@ func (s *service) stageEvidenceSuffix(ctx context.Context, from peer.ID, parent 
 
 // Serialize final admission and publication after all network reads have completed.
 func (s *service) installDownloadedHistory(ctx context.Context, from peer.ID, parent protocol.Head, end uint64, a *protocol.ProofArtifact, m da.SettledManifests, load func(uint64) (metisnode.EvidenceHeight, error)) error {
-	s.stateGeneration.Lock()
-	defer s.stateGeneration.Unlock()
+	if err := s.lockStateGeneration(ctx, "range"); err != nil {
+		return err
+	}
+	defer s.stateGeneration.Release(stateWriterWeight)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := s.admitStep(ctx, parent.H+1); err != nil {
@@ -220,16 +222,15 @@ func (s *service) installDownloadedHistory(ctx context.Context, from peer.ID, pa
 		return s.node.InstallSignatureRange(ctx, s.proofVerifier, a, load)
 	}
 	if s.signer != nil {
-		if err := s.node.CheckSigningHistory(s.signer); err != nil {
+		if err := s.revokeOnHalt(s.node.CheckSigningHistory(s.signer)); err != nil {
 			return err
 		}
 		err = s.signer.InstallIdleRange(parent.H+1, end, install)
 	} else {
 		err = install()
 	}
-	s.host.Update(s.node.RouteAuthority())
+	s.finishInstall(parent.H, err)
 	if err == nil {
-		s.signalHistory()
 		s.setProgress(syncProgress{syncingHistory, from, ""})
 	}
 	return err
@@ -351,5 +352,5 @@ func (s *service) checkPeerSignatureConflict(ctx context.Context, from peer.ID, 
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.headerResult(s.node.CheckSignatureConflict(ctx, s.proofVerifier, a, records))
+	return s.revokeOnHalt(s.node.CheckSignatureConflict(ctx, s.proofVerifier, a, records))
 }

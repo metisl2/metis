@@ -49,6 +49,12 @@ type route struct {
 	rules checkpoint.Rules
 }
 
+// ValidateRoute checks the configured settlement and registry identities offline.
+func ValidateRoute(path string, image *genesis.Image) error {
+	_, err := readRoute(path, image)
+	return err
+}
+
 func readRoute(path string, image *genesis.Image) (route, error) {
 	r, err := jsonfile.Read[route](path)
 	if err != nil {

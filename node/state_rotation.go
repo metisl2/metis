@@ -238,6 +238,7 @@ func (n *Node) PublishStateRotation(ctx context.Context, r *StateRotation) (func
 	}
 	old := n.installedBackend
 	n.installedBackend = r.working.installedBackend
+	n.parentHead, n.parentLedger = r.working.parentHead, r.working.parentLedger
 	publishErr := n.publishInstalledView()
 	r.dir = ""
 	cleanup := func() error {

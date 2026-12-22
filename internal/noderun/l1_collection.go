@@ -12,6 +12,7 @@ import (
 	"github.com/metisl2/metis/internal/l1sync"
 	"github.com/metisl2/metis/internal/telemetry"
 	"github.com/metisl2/metis/l1source"
+	"github.com/metisl2/metis/node"
 	"github.com/metisl2/metis/protocol"
 	"github.com/metisl2/metis/storage"
 )
@@ -52,7 +53,11 @@ func (s *service) startL1Settlement(ctx context.Context, dir string) error {
 	for i := range s.retention.SignatureArchives {
 		s.retention.SignatureArchives[i].Root = path(s.retention.SignatureArchives[i].Root)
 	}
-	syncer, err := l1sync.Open(dir, s.retention.SettlementRoute, s.retention.FinalityEvidence, s.image, s.node, s.l1Archive, &s.stateGeneration, s.l1Primary, s.l1Independent)
+	openHistory := func() (*node.History, func()) {
+		_ = s.stateGeneration.Acquire(context.Background(), 1)
+		return s.node.History(), func() { s.stateGeneration.Release(1) }
+	}
+	syncer, err := l1sync.Open(dir, s.retention.SettlementRoute, s.retention.FinalityEvidence, s.image, s.node, s.l1Archive, openHistory, s.l1Primary, s.l1Independent)
 	if err != nil {
 		return err
 	}

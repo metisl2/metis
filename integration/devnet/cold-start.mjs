@@ -194,6 +194,13 @@ try {
 async function checkFirstMember(config) {
   // Test both a complete lease outage and survival through one gateway.
   const connected = await waitForGateways("validator", expectedGateways);
+  if (!isPublic) {
+    const relay = await api(root, "relay-a", "/status");
+    assert.equal(relay.Role, "gateway");
+    assert.equal(relay.SyncMode, "publication");
+    assert.equal(relay.State, "receiving_publications");
+    assert.ok(relay.Head.H > 0 && relay.LastAdvance && relay.Reason);
+  }
   await stop(root, "relay-a");
   const lost = await waitForGateways("validator", expectedGateways - 1);
   const disconnected = lost.head;
@@ -204,12 +211,30 @@ async function checkFirstMember(config) {
     }, "relay-b only");
   } else {
     observations.pause = await observePause(disconnected);
+    const { State, Production } = await api(root, "validator", "/status");
+    assert.equal(State, "waiting_source");
+    assert.equal(Production.UsableGateways, 0);
+    assert.equal(Production.Stage, "blocked");
+    assert.equal(Production.ParentBlockID, disconnected.BlockID);
+    assert.ok(Production.Reason);
   }
   const beforeReconnect = await head("validator");
   await start(root, "relay-a");
   const reconnected = await waitForGateways("validator", expectedGateways);
   await waitFor(async () => (await head("relay-a")).H > beforeReconnect.H, "resumed history");
   const restored = await head("relay-a");
+  const Production = await waitFor(async () => {
+    const { Production: live } = await api(root, "validator", "/status");
+    if (!live.FreshOpen.Passed) assert.ok(live.FreshOpen.Reason);
+    return (
+      live.UsableGateways > 0 &&
+      live.FreshOpen.Passed &&
+      live.FreshOpen.ParentH >= beforeReconnect.H &&
+      live
+    );
+  }, "successful fresh Open check after gateway rejoin");
+  assert.ok(Production.UsableGateways > 0 && Production.FreshOpen.Passed);
+  assert.ok(Production.FreshOpen.ParentH >= beforeReconnect.H);
   const retained = await config(disconnected.H);
   const next = await config(beforeReconnect.H + 1);
   assert.deepEqual(retained.Head, disconnected);

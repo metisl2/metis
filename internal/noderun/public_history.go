@@ -25,9 +25,9 @@ func (s *service) headerExchange() p2p.HeaderExchange {
 			s.mu.Lock()
 			defer s.mu.Unlock()
 			if h.Header.Height <= s.node.Head().H {
-				return s.headerResult(s.node.CheckInstalledHeader(h))
+				return s.revokeOnHalt(s.node.CheckInstalledHeader(h))
 			}
-			return s.headerResult(s.observeNextHeader(h, nil))
+			return s.revokeOnHalt(s.observeNextHeader(h, nil))
 		},
 		Range: func(q p2p.HeaderRangeRequest) ([]byte, error) {
 			s.mu.Lock()
@@ -45,10 +45,7 @@ func (s *service) observeNextHeader(h protocol.SignedHeader, retain func() error
 		return err
 	}
 	if s.node.ObservedHeight() > previous {
-		select {
-		case s.headerWake <- struct{}{}:
-		default:
-		}
+		wake(s.headerWake)
 	}
 	return nil
 }
@@ -59,8 +56,9 @@ func (s *service) commonHead() protocol.Head {
 	return s.node.Head()
 }
 
-// A conflicting signed observation revokes the host's cached route authority.
-func (s *service) headerResult(err error) error {
+// Revoke cached routes before releasing the coordinator, even when a
+// conflict stopped a preflight check before an installation could begin.
+func (s *service) revokeOnHalt(err error) error {
 	if errors.Is(err, consensus.ErrSafetyHalt) {
 		s.host.Update(s.node.RouteAuthority())
 	}
@@ -70,7 +68,7 @@ func (s *service) headerResult(err error) error {
 func (s *service) checkInstalledHeader(h protocol.SignedHeader) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.headerResult(s.node.CheckInstalledHeader(h))
+	return s.revokeOnHalt(s.node.CheckInstalledHeader(h))
 }
 
 func (s *service) acceptGossipHeader(h protocol.SignedHeader, received time.Time) pubsub.ValidationResult {
@@ -98,7 +96,7 @@ func (s *service) acceptGossipHeader(h protocol.SignedHeader, received time.Time
 	default:
 		return pubsub.ValidationIgnore
 	}
-	if err = s.headerResult(err); err != nil {
+	if err = s.revokeOnHalt(err); err != nil {
 		if errors.Is(err, consensus.ErrInvalidSignedHeader) && !errors.Is(err, consensus.ErrSafetyHalt) {
 			return pubsub.ValidationReject
 		}
@@ -150,8 +148,9 @@ func (s *service) installPublicHeader(ctx context.Context, id peer.ID, h protoco
 	if err := s.admitStep(ctx, h.Header.Height); err != nil {
 		return err
 	}
+	before := s.node.Head().H
 	err := s.install(ctx, b, func(header protocol.ResultHeader) bool { return header == h.Header })
-	if err == nil {
+	if err == nil && s.node.Head().H > before {
 		if step, _ := ctx.Value(stepKey{}).(*historyStep); step != nil && s.syncer.active == step {
 			step.parent = s.node.Head()
 		}

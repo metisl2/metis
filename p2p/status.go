@@ -619,12 +619,47 @@ type streamTarget struct {
 	circuit network.Conn
 }
 
+type historyPathKey struct{}
+
+type historyPath struct {
+	peer       peer.ID
+	connection string
+}
+
+// WithHistoryPath binds the primary source to its admitted connection for
+// the entire step. Auxiliary providers must also have completed Status.
+func WithHistoryPath(ctx context.Context, id peer.ID, connection string) context.Context {
+	return context.WithValue(ctx, historyPathKey{}, historyPath{id, connection})
+}
+
+func (h *Host) historyConn(id peer.ID, path historyPath) network.Conn {
+	conns := h.Network().ConnsToPeer(id)
+	if id != path.peer {
+		_, path.connection, _ = h.cachedProgress(conns)
+	}
+	for _, c := range conns {
+		if c.ID() == path.connection {
+			if _, ready, _ := h.cachedProgress([]network.Conn{c}); ready != "" {
+				return c
+			}
+			break
+		}
+	}
+	return nil
+}
+
 func (h *Host) openStream(ctx context.Context, to streamTarget, m method) (network.Stream, error) {
 	ctx = network.WithAllowLimitedConn(ctx, "approved circuit")
 	var s network.Stream
 	var err error
 	if to.circuit != nil {
 		s, err = to.circuit.NewStream(ctx)
+	} else if path, ok := ctx.Value(historyPathKey{}).(historyPath); ok {
+		conn := h.historyConn(to.peer, path)
+		if conn == nil {
+			return nil, network.ErrNoConn
+		}
+		s, err = conn.NewStream(ctx)
 	} else {
 		if noDial, _ := network.GetNoDial(ctx); !noDial {
 			if err := h.Connect(ctx, peer.AddrInfo{ID: to.peer}); err != nil {

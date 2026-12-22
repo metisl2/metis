@@ -14,7 +14,7 @@ import (
 
 // HasLogHistory checks the stored inputs without decoding receipts or transactions.
 // The caller supplies a range inside the installed view.
-func (c Chain) HasLogHistory(ctx context.Context, blocks common.Range[uint64]) bool {
+func (c History) HasLogHistory(ctx context.Context, blocks common.Range[uint64]) bool {
 	for height := range blocks.Iter() {
 		if ctx.Err() != nil || height > c.ExecutionHeight() || !c.store.HasCanonicalReceiptInputs(height) {
 			return false
@@ -31,7 +31,7 @@ type TransactionReceipt struct {
 	DAFee, TotalNetworkFee *big.Int
 }
 
-func (c Chain) TransactionReceipt(hash common.Hash) (*TransactionReceipt, error) {
+func (c History) TransactionReceipt(hash common.Hash) (*TransactionReceipt, error) {
 	record, err := c.store.Receipt(hash, c.ExecutionHeight())
 	if err != nil || record == nil {
 		return nil, err
@@ -59,7 +59,7 @@ func pricedReceipt(signer types.Signer, tx *types.Transaction, receipt *types.Re
 	return &TransactionReceipt{Receipt: receipt, From: from, To: tx.To(), DAGasUsed: units, DAGasPrice: price, DAFee: fee, TotalNetworkFee: networkFee(receipt.GasUsed, receipt.EffectiveGasPrice, fee)}, nil
 }
 
-func (c Chain) deriveReceipts(h *types.Header, receipts types.Receipts, txs types.Transactions) error {
+func (c History) deriveReceipts(h *types.Header, receipts types.Receipts, txs types.Transactions) error {
 	var blobPrice *big.Int
 	if h.ExcessBlobGas != nil {
 		blobPrice = eip4844.CalcBlobFee(c.Config(), h)
@@ -68,7 +68,7 @@ func (c Chain) deriveReceipts(h *types.Header, receipts types.Receipts, txs type
 }
 
 // RawBlockReceipts reads the receipt and transaction inputs for an installed header.
-func (c Chain) RawBlockReceipts(h *types.Header) (types.Receipts, types.Transactions, error) {
+func (c History) RawBlockReceipts(h *types.Header) (types.Receipts, types.Transactions, error) {
 	if h.Number.Uint64() > c.ExecutionHeight() {
 		return nil, nil, errors.New("unpublished execution block")
 	}
@@ -83,7 +83,7 @@ func (c Chain) RawBlockReceipts(h *types.Header) (types.Receipts, types.Transact
 }
 
 // BlockReceipts derives transaction and log locations for an installed header.
-func (c Chain) BlockReceipts(h *types.Header) (types.Receipts, types.Transactions, error) {
+func (c History) BlockReceipts(h *types.Header) (types.Receipts, types.Transactions, error) {
 	receipts, txs, err := c.RawBlockReceipts(h)
 	if err != nil || len(receipts) == 0 {
 		return receipts, txs, err
@@ -91,7 +91,7 @@ func (c Chain) BlockReceipts(h *types.Header) (types.Receipts, types.Transaction
 	return receipts, txs, c.deriveReceipts(h, receipts, txs)
 }
 
-func (c Chain) BlockFeeReceipts(h *types.Header) ([]*TransactionReceipt, error) {
+func (c History) BlockFeeReceipts(h *types.Header) ([]*TransactionReceipt, error) {
 	receipts, txs, err := c.BlockReceipts(h)
 	if err != nil {
 		return nil, err

@@ -17,13 +17,16 @@ import (
 	"github.com/ethereum/go-ethereum/rpc"
 )
 
-func (a *ethAPI) GetTransactionCount(addr common.Address, ref *rpc.BlockNumberOrHash) (hexutil.Uint64, error) {
+func (a *ethAPI) GetTransactionCount(ctx context.Context, addr common.Address, ref *rpc.BlockNumberOrHash) (hexutil.Uint64, error) {
 	block := blockOrLatest(ref)
 	if num, ok := block.Number(); ok && num == rpc.PendingBlockNumber {
 		nonce, _, _, err := a.pool.PendingAccount(addr)
 		return hexutil.Uint64(nonce), err
 	}
-	view, closeView := a.openState()
+	view, closeView, err := a.openState(ctx)
+	if err != nil {
+		return 0, err
+	}
 	defer closeView()
 	_, db, err := rpcState(view.ExecutionChain(), block)
 	if err != nil {
@@ -32,8 +35,11 @@ func (a *ethAPI) GetTransactionCount(addr common.Address, ref *rpc.BlockNumberOr
 	return hexutil.Uint64(db.GetNonce(addr)), db.Error()
 }
 
-func (a *ethAPI) GetCode(addr common.Address, ref *rpc.BlockNumberOrHash) (hexutil.Bytes, error) {
-	view, closeView := a.openState()
+func (a *ethAPI) GetCode(ctx context.Context, addr common.Address, ref *rpc.BlockNumberOrHash) (hexutil.Bytes, error) {
+	view, closeView, err := a.openState(ctx)
+	if err != nil {
+		return nil, err
+	}
 	defer closeView()
 	_, db, err := rpcState(view.ExecutionChain(), blockOrLatest(ref))
 	if err != nil {
@@ -64,8 +70,11 @@ func (s *storageSlot) UnmarshalText(input []byte) error {
 	return nil
 }
 
-func (a *ethAPI) GetStorageAt(addr common.Address, slot storageSlot, ref *rpc.BlockNumberOrHash) (common.Hash, error) {
-	view, closeView := a.openState()
+func (a *ethAPI) GetStorageAt(ctx context.Context, addr common.Address, slot storageSlot, ref *rpc.BlockNumberOrHash) (common.Hash, error) {
+	view, closeView, err := a.openState(ctx)
+	if err != nil {
+		return common.Hash{}, err
+	}
 	defer closeView()
 	_, db, err := rpcState(view.ExecutionChain(), blockOrLatest(ref))
 	if err != nil {
@@ -75,7 +84,10 @@ func (a *ethAPI) GetStorageAt(addr common.Address, slot storageSlot, ref *rpc.Bl
 }
 
 func (a *ethAPI) EstimateGas(ctx context.Context, args callArgs, ref *rpc.BlockNumberOrHash) (hexutil.Uint64, error) {
-	view, closeView := a.openState()
+	view, closeView, err := a.openState(ctx)
+	if err != nil {
+		return 0, err
+	}
 	defer closeView()
 	n := view.ExecutionChain()
 	h, db, err := rpcState(n, blockOrLatest(ref))
@@ -109,12 +121,12 @@ func (a *ethAPI) EstimateGas(ctx context.Context, args callArgs, ref *rpc.BlockN
 }
 
 func (a *ethAPI) MaxPriorityFeePerGas(ctx context.Context) (*hexutil.Big, error) {
-	tip, err := a.oracle.SuggestTipCap(ctx, a.read().ExecutionChain())
+	tip, err := a.oracle.SuggestTipCap(ctx, a.read().ExecutionHistory())
 	return (*hexutil.Big)(tip), err
 }
 
 func (a *ethAPI) GasPrice(ctx context.Context) (*hexutil.Big, error) {
-	price, err := a.oracle.GasPrice(ctx, a.read().ExecutionChain())
+	price, err := a.oracle.GasPrice(ctx, a.read().ExecutionHistory())
 	return (*hexutil.Big)(price), err
 }
 
@@ -144,7 +156,7 @@ func (a *ethAPI) FeeHistory(ctx context.Context, blockCount gethmath.HexOrDecima
 		}
 		last = rpc.LatestBlockNumber
 	}
-	chain := a.read().ExecutionChain()
+	chain := a.read().ExecutionHistory()
 	header, err := rpcHeader(chain, rpc.BlockNumberOrHashWithNumber(last))
 	genesis := chain.GenesisHeight()
 	if err != nil {

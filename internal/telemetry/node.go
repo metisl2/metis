@@ -50,10 +50,10 @@ type Node struct {
 	Signed, Delivery, Deadlines, Recovery                                                      *prometheus.CounterVec
 	StatusTriggers, HeadEncodings, RoutePreparations, Reservations, Fallbacks, Payload, Gossip *prometheus.CounterVec
 	BidSpent, WinningBids                                                                      *prometheus.CounterVec
-	Calls, Admissions, Attempts, Dropped                                                       *prometheus.CounterVec
+	Calls, Admissions, Attempts, Dropped, DroppedHeaders, LedgerHeights                        *prometheus.CounterVec
 
-	LastAdvance, RecoveryRound, Usable, InFlight, BidWork            *prometheus.GaugeVec
-	SyncStage, ProductionStage, AuctionStage, P2P, Maintenance, HTTP *prometheus.HistogramVec
+	LastAdvance, RecoveryRound, Usable, InFlight, BidWork                                      *prometheus.GaugeVec
+	SyncStage, ProductionStage, AuctionStage, P2P, Maintenance, HTTP, LedgerReplay, StateDrain *prometheus.HistogramVec
 }
 
 type RemoteHead struct {
@@ -232,6 +232,9 @@ func (n *Node) register(role string) {
 	n.Fallbacks = counter("relay_fallbacks_total", "Successful operations through a fallback gateway.", "operation")
 	n.Payload = counter("p2p_payload_bytes_total", "Encoded application payload bytes transferred, excluding frame headers.", "direction")
 	n.Gossip = counter("p2p_gossip_validation_total", "Local gossip validator decisions.", "topic", "decision")
+	n.LedgerHeights = counter("ledger_replay_heights_total", "Consensus heights verified while reconstructing historical ledgers.")
+	n.LedgerReplay = hist("ledger_replay", "Elapsed time rebuilding a historical ledger.", buckets, "result")
+	n.StateDrain = hist("state_writer_wait", "Wait for exclusive access to the state generation.", buckets, "operation")
 	n.Calls = counter("rpc_calls_total", "Dispatched JSON-RPC calls including batch items.", "method_group", "result")
 	n.BidSpent = counter("sequencer_bid_spent_gwei_total", "Winning price paid on installed auction NORMALs.", "index")
 	n.PenaltyCharges = counter("penalty_charged_gwei_total", "Bid and Bond charges on installed CL-only heights.", "kind", "balance")
@@ -248,6 +251,7 @@ func (n *Node) register(role string) {
 	n.Admissions = counter("txpool_admissions_total", "Transaction pool admission outcomes.", "result")
 	n.Attempts = counter("auction_attempts_total", "New auction open intents.")
 	n.Dropped = counter("tx_announcement_dropped_total", "Pool admissions with a full local announcement queue.")
+	n.DroppedHeaders = counter("header_announcement_dropped_total", "Installed signed headers with a full local announcement queue.")
 	n.LastAdvance = gauge("head_last_advance_timestamp_seconds", "Local time when this process last advanced the common head.")
 	n.RecoveryRound = gauge("recovery_round", "Current active recovery round.")
 	n.Usable = gauge("relay_usable_gateways", "Gateways reserved and synchronized during the latest maintenance pass.")

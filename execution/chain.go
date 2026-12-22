@@ -24,38 +24,43 @@ type PublishedHeaders interface {
 	SettlementView() (protocol.SettlementView, error)
 }
 
-// Chain adapts published headers and execution history to geth's pool and EVM.
-type Chain struct {
+// History can read permanent execution records without a state database.
+type History struct {
 	PublishedHeaders
 	store    storage.Execution
-	stateAt  func(context.Context, common.Hash) (*state.StateDB, error)
 	genesis  uint64
 	schedule protocol.Schedule
 }
 
-func NewChain(headers PublishedHeaders, store storage.Execution, stateAt func(context.Context, common.Hash) (*state.StateDB, error), genesis uint64, schedule protocol.Schedule) Chain {
-	return Chain{headers, store, stateAt, genesis, schedule}
+// Chain also has access to the state generation pinned by its caller.
+type Chain struct {
+	History
+	stateAt func(context.Context, common.Hash) (*state.StateDB, error)
 }
-func (c Chain) GenesisHeight() uint64 { return c.genesis }
+
+func NewChain(headers PublishedHeaders, store storage.Execution, stateAt func(context.Context, common.Hash) (*state.StateDB, error), genesis uint64, schedule protocol.Schedule) Chain {
+	return Chain{History{headers, store, genesis, schedule}, stateAt}
+}
+func (c History) GenesisHeight() uint64 { return c.genesis }
 
 // InstalledHeader distinguishes heights outside the published range from missing local history.
 // The chain reader determines the published history visible to the caller.
-func (c Chain) InstalledHeader(height uint64) (*types.Header, error) {
+func (c History) InstalledHeader(height uint64) (*types.Header, error) {
 	header := c.GetHeaderByNumber(height)
 	if header == nil && height >= c.genesis && height <= c.ExecutionHeight() {
 		return nil, storage.ErrHeaderUnavailable
 	}
 	return header, nil
 }
-func (c Chain) CanonicalHeaderByHash(hash common.Hash) (*types.Header, error) {
+func (c History) CanonicalHeaderByHash(hash common.Hash) (*types.Header, error) {
 	return c.store.CanonicalHeaderByHash(hash, c.ExecutionHeight())
 }
-func (c Chain) PublishedTransaction(hash common.Hash) (*types.Transaction, *types.Header, uint64, error) {
+func (c History) PublishedTransaction(hash common.Hash) (*types.Transaction, *types.Header, uint64, error) {
 	return c.store.Transaction(hash, c.ExecutionHeight())
 }
 
 // TransactionSender uses the included transaction's fork rules, or the pool signer for a pending transaction.
-func (c Chain) TransactionSender(tx *types.Transaction, header *types.Header) (common.Address, error) {
+func (c History) TransactionSender(tx *types.Transaction, header *types.Header) (common.Address, error) {
 	signer := types.LatestSigner(c.Config())
 	if header != nil {
 		signer = types.MakeSigner(c.Config(), header.Number, header.Time)
@@ -63,8 +68,8 @@ func (c Chain) TransactionSender(tx *types.Transaction, header *types.Header) (c
 	return types.Sender(signer, tx)
 }
 
-func (c Chain) CurrentBlock() *types.Header { return c.CurrentHeader() }
-func (c Chain) GetBlock(hash common.Hash, height uint64) *types.Block {
+func (c History) CurrentBlock() *types.Header { return c.CurrentHeader() }
+func (c History) GetBlock(hash common.Hash, height uint64) *types.Block {
 	if height < c.genesis || height > c.ExecutionHeight() {
 		return nil
 	}
@@ -72,7 +77,7 @@ func (c Chain) GetBlock(hash common.Hash, height uint64) *types.Block {
 }
 
 // BlockAccessListRLP reads the stored BAL for a header resolved in this view.
-func (c Chain) BlockAccessListRLP(header *types.Header) rlp.RawValue {
+func (c History) BlockAccessListRLP(header *types.Header) rlp.RawValue {
 	if header.Number.Uint64() > c.ExecutionHeight() {
 		return nil
 	}

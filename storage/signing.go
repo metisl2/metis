@@ -184,6 +184,10 @@ func (s SigningSlot) Reserve(db ethdb.KeyValueStore, parent, requestID common.Ha
 	return true, db.SyncKeyValue()
 }
 
+func (s SigningSlot) HasIntent(db ethdb.KeyValueReader) (bool, error) {
+	return db.Has(s.intentKey())
+}
+
 func (s SigningSlot) HasSignature(db ethdb.KeyValueReader) (bool, error) {
 	return db.Has(s.signatureKey())
 }

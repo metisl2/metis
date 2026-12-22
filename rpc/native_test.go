@@ -41,7 +41,7 @@ func TestKeyRevealFeeCancelsStateRead(t *testing.T) {
 			t.Error("cancelled historical query entered execution state acquisition")
 			return nil, errors.New("unexpected execution state read")
 		}, 0, testkeys.Schedule)}
-	api := nativeAPI{openState: func() (InstalledView, func()) { return view, func() {} }}
+	api := newNativeAPI(nil, func(context.Context) (InstalledView, func(), error) { return view, func() {}, nil })
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	height := hexutil.Uint64(1)
@@ -127,7 +127,7 @@ func TestRequestPhaseAtHeight(t *testing.T) {
 	if _, err = view.native.Tree.PutLedgerValue(native.RequestRecordNamespace, binary.LittleEndian.AppendUint64(nil, 1), protocol.Hash(root), wire); err != nil {
 		t.Fatal(err)
 	}
-	api := nativeAPI{openState: func() (InstalledView, func()) { return view, func() {} }}
+	api := newNativeAPI(nil, func(context.Context) (InstalledView, func(), error) { return view, func() {}, nil })
 	for _, seq := range []hexutil.Uint64{0, 2} {
 		if item, err := api.GetRequest(t.Context(), seq, nil); item != nil || err != nil {
 			t.Fatal("unallocated request", seq, item, err)
@@ -201,7 +201,7 @@ func (retainedRolesView) LedgerStateAt(context.Context, uint64) (protocol.Head, 
 func (retainedRolesView) PublicKey(protocol.KeyRecord) ([]byte, error) { return []byte{1}, nil }
 
 func TestHistoricalSequencerFromRoleSnapshot(t *testing.T) {
-	api := nativeAPI{openState: func() (InstalledView, func()) { return retainedRolesView{}, func() {} }}
+	api := newNativeAPI(nil, func(context.Context) (InstalledView, func(), error) { return retainedRolesView{}, func() {}, nil })
 	h := hexutil.Uint64(1)
 	registered, err := api.GetSequencer(t.Context(), 0, &h)
 	if err != nil || registered == nil || registered.Head.H != 1 || !registered.Registered || registered.ActiveGwei != 100 {

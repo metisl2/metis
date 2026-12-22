@@ -375,6 +375,13 @@ func TestSignatureRangeAtomicRecovery(t *testing.T) {
 				}
 			}
 			parent := n.Head()
+			var advances int
+			n.OnExecutionHead = func(previous, current uint64) {
+				advances++
+				if previous != parent.E || current != native.Head().E || n.History().Head() != native.Head() {
+					t.Fatalf("notified (%d, %d] before complete publication", previous, current)
+				}
+			}
 			bad := a
 			bad.Proof = []byte{2}
 			if err := n.InstallSignatureRange(t.Context(), testRangeVerifier{j}, &bad, load); err == nil || n.Head() != parent {
@@ -414,6 +421,15 @@ func TestSignatureRangeAtomicRecovery(t *testing.T) {
 			}()
 			if stopped != (stage != "complete") {
 				t.Fatal("missed interruption")
+			}
+			// In the source archive H2 and H3 both inherit E1. Finishing
+			// that suffix changes only H, while a stopped install exposes nothing.
+			want := 0
+			if !stopped && native.Head().E > parent.E {
+				want = 1
+			}
+			if advances != want {
+				t.Fatalf("%d notifications at %s for E%d to E%d, want %d", advances, stage, parent.E, native.Head().E, want)
 			}
 			if err := n.Close(); err != nil {
 				t.Fatal(err)

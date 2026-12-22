@@ -66,7 +66,7 @@ func TestGasPricePinnedFallback(t *testing.T) {
 			oracle := NewGasPriceOracle(config)
 			check := func(chain Chain, want *big.Int) {
 				t.Helper()
-				got, err := oracle.GasPrice(t.Context(), chain)
+				got, err := oracle.GasPrice(t.Context(), chain.History)
 				if err != nil || got.Cmp(want) != 0 {
 					t.Fatalf("gas price at E%d: got %v, want %v (%v)", chain.ExecutionHeight(), got, want, err)
 				}

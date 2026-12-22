@@ -80,7 +80,7 @@ func (a *ethAPI) GetBlockAccessListRaw(ref rpc.BlockNumberOrHash) (*hexutil.Byte
 	if number, ok := ref.Number(); ok && number == rpc.PendingBlockNumber {
 		return nil, nil
 	}
-	chain := a.read().ExecutionChain()
+	chain := a.read().ExecutionHistory()
 	header, err := rpcHeader(chain, ref)
 	if err != nil || header == nil || header.BlockAccessListHash == nil {
 		return nil, err

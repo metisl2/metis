@@ -11,7 +11,7 @@ import (
 // OutboxBlock identifies the common commit and supplies the header and full
 // consensus receipt bytes needed to independently recompute its receipts root.
 type OutboxBlock struct {
-	Head         protocol.Head
+	Head         protocol.Head `json:"Head"`
 	Parent       protocol.Head
 	Header       *types.Header
 	Receipts     []hexutil.Bytes
@@ -21,14 +21,11 @@ type OutboxBlock struct {
 
 func (a *nativeAPI) GetOutboxBlock(height hexutil.Uint64) (*OutboxBlock, error) {
 	node := a.read()
-	if uint64(height) > node.Head().H {
-		return nil, nil
-	}
-	h, err := node.InstalledHeadAt(uint64(height))
-	if err != nil {
+	h, err := findHead(node, uint64(height))
+	if err != nil || h == nil {
 		return nil, err
 	}
-	out := &OutboxBlock{Head: h}
+	out := &OutboxBlock{Head: *h}
 	if h.H != 0 {
 		out.Parent, err = node.InstalledHeadAt(h.H - 1)
 		if err != nil {
@@ -38,7 +35,7 @@ func (a *nativeAPI) GetOutboxBlock(height hexutil.Uint64) (*OutboxBlock, error) 
 	if h.H == 0 || h.ExecutionHash == out.Parent.ExecutionHash {
 		return out, nil
 	}
-	chain := node.ExecutionChain()
+	chain := node.ExecutionHistory()
 	out.Header = chain.GetHeader(h.ExecutionHash, h.E)
 	if out.Header == nil {
 		return nil, storage.ErrInstalledHeaderUnavailable

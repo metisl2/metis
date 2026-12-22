@@ -152,7 +152,7 @@ func TestValidatorUpdateReplay(t *testing.T) {
 	defer func() { _ = val.Close() }()
 	fixtureFor(val).source = archivedSource{Finalized: true, Canonical: true, ExecutionOptimistic: new(bool), ExecutionHash: child.Execution, ExecutionNumber: child.Number, BeaconRoot: child.Finality}
 	clock := testClock(img.Execution.Timestamp)
-	raw, err := n.ProduceBlock(t.Context(), &clock, val, nil, nil)
+	raw, err := n.ProduceBlock(t.Context(), &clock, val, Production{})
 	if err != nil {
 		t.Fatal(err)
 	}

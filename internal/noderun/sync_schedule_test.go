@@ -180,6 +180,7 @@ func progressDuringPreparation(t *testing.T, dual bool) {
 	ctx := t.Context()
 	g := archivedServices(t, "consensus")[0]
 	local := serviceAtGenesis(t, "spec/genesis", "")
+	local.role = ValidatorRole
 	info := peer.AddrInfo{ID: g.host.ID(), Addrs: g.host.Addrs()}
 	local.gateways = []peer.AddrInfo{info}
 	anchor, _ := local.node.PublishedL1Anchor()
@@ -282,6 +283,12 @@ func progressDuringPreparation(t *testing.T, dual bool) {
 	close(release)
 	if err := <-done; !errors.Is(err, errSyncing) {
 		t.Fatalf("fresh production: %v", err)
+	}
+	status := readLocalStatus(t, local)
+	p := status.Production
+	if p == nil || p.Stage != "blocked" || p.FreshOpen == nil || p.FreshOpen.Passed ||
+		p.FreshOpen.ParentBlockID != status.Head.BlockID || p.FreshOpen.Reason != "gateway progress unconfirmed" {
+		t.Fatalf("incorrect fresh Open status: %+v", p)
 	}
 	duty, err := signer.AuctionDuty(1, protocol.FirstAttempt)
 	if err != nil || duty.Open != nil {
@@ -586,8 +593,12 @@ func backgroundOverlap(t *testing.T, archive string) {
 	bid, cancel := context.WithTimeout(ctx, 2*time.Second)
 	err = local.catchUpOpen(bid, fast.commonHead())
 	cancel()
+	status := readLocalStatus(t, local)
 	close(release)
 	background := <-done
+	if status.Head != fast.commonHead() || status.Source != fast.host.ID() || status.State != syncingHistory || status.ProgressObserved.IsZero() {
+		t.Errorf("urgent catch-up from %s reported H%d from %s in %s", fast.host.ID(), status.Head.H, status.Source, status.State)
+	}
 	if calls.Load() != 1 || outboundCount(t, n, "status") != 0 {
 		t.Fatalf("slow exports=%d, unexpected Status requests=%d", calls.Load(), outboundCount(t, n, "status"))
 	}
@@ -596,6 +607,9 @@ func backgroundOverlap(t *testing.T, archive string) {
 			t.Fatalf("late conflict urgent=%v background=%v halted=%t", err, background, local.node.Halted())
 		}
 		return
+	}
+	if after := readLocalStatus(t, local); after.Head != status.Head || after.Source != status.Source || after.State != status.State || after.ProgressObserved != status.ProgressObserved {
+		t.Error("late authenticated overlap replaced the urgent installation report")
 	}
 	if err != nil || local.commonHead() != fast.commonHead() || background != nil || q.retry() != nil || outboundCount(t, n, "history/signed-replay") != 3 {
 		t.Fatalf("urgent=%v background=%v head=%d manifests=%d", err, background, local.commonHead().H, outboundCount(t, n, "history/signed-replay"))
@@ -865,6 +879,8 @@ func TestRangeHeaderObservationTriggersSourceFailover(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	awaitRemoteHead(t, local.host, a.host.ID(), a.commonHead())
+	awaitRemoteHead(t, local.host, b.host.ID(), local.commonHead())
 	q := newSyncSchedule()
 	if r := local.syncSources(ctx, []peer.ID{b.host.ID()}, q); r.State != waitingHeader || q.retry() != nil {
 		t.Fatal("initial empty page", r)
@@ -922,6 +938,7 @@ func TestRestartRestoresObservedSyncTarget(t *testing.T) {
 	if err = local.host.Connect(ctx, peer.AddrInfo{ID: id, Addrs: source.host.Addrs()}); err != nil {
 		t.Fatal(err)
 	}
+	awaitRemoteHead(t, local.host, id, local.commonHead())
 	q := newSyncSchedule()
 	if r := local.syncSources(ctx, []peer.ID{id}, q); r.State != waitingHeader || q.attempts[id].target.observed != 1 || q.retry() == nil {
 		t.Fatal("lost pending H1 after restart", r)

@@ -72,6 +72,7 @@ type Auction struct {
 	RequireAuctionKeys  func() error
 	PublicPlan          func(common.Hash) ([]byte, error)
 	PinSource           func(protocol.Open) error
+	OnRecovery          func(protocol.SigningPurpose)
 	Publish             func(*protocol.AuctionRecord)
 	AdmitDeliveryWindow func(*protocol.AuctionRecord) error
 	HaltOnConflict      func([]byte) error
@@ -420,6 +421,12 @@ func (n *Auction) Produce(ctx context.Context, clock Clock, validator *rolesigne
 			return nil, err
 		}
 		duty.Open = &o
+	} else if n.OnRecovery != nil {
+		purpose := protocol.OpenSigning
+		if duty.Selection != nil {
+			purpose = protocol.SelectionSigning
+		}
+		n.OnRecovery(purpose)
 	}
 	return n.produceAuction(ctx, clock, validator, offers, attempt, duty)
 }

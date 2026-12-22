@@ -768,6 +768,10 @@ func TestInterruptedCommit(t *testing.T) {
 					t.Error(err)
 				}
 			}()
+			// Only a pending record publishes a new height in the restarted process.
+			if advanced := !n.History().LastAdvance().IsZero(); advanced != (installationStage && stage != "published") {
+				t.Fatalf("restart after %s reported advance=%t", stage, advanced)
+			}
 			if installationStage {
 				if n.Head() != wantHead {
 					t.Fatal("OpenNode did not restore the installed result before signer recovery")

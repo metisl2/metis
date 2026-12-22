@@ -33,6 +33,29 @@ func auctionTestSignature[T any](t *testing.T, signer *rolesigner.Signer, p prot
 	return protocol.NativeSignature(sig)
 }
 
+func TestProductionHooksExpireAfterAttempt(t *testing.T) {
+	f := newRequestNodes(t, testgenesis.Approved(t))
+	parent := f.n.Head()
+	blocked := errors.New("gateway not ready")
+	var checks, announcements int
+	p := Production{
+		BeforeOpen:      func() error { checks++; return blocked },
+		OnRecovery:      func(protocol.SigningPurpose) { t.Fatal("reported recovery on fresh Open") },
+		OnPublicAuction: func(protocol.PublicAuction) { announcements++ },
+	}
+	if raw, err := f.n.ProduceBlock(t.Context(), &f.clock, f.val, p); !errors.Is(err, blocked) || raw != nil {
+		t.Fatal("fresh Open ignored the gate", err)
+	}
+	duty, err := f.val.AuctionDuty(parent.H+1, protocol.FirstAttempt)
+	if err != nil || duty.Open != nil || f.n.Head() != parent {
+		t.Fatal("blocked round reserved an Open", err)
+	}
+	f.block(consensus.Offer{Index: 0, Signer: f.seq, Input: protocol.Quote{BidGwei: 1}})
+	if checks != 1 || announcements != 0 || f.n.Head().H != parent.H+1 {
+		t.Fatal("callbacks escaped the blocked attempt", checks, announcements)
+	}
+}
+
 func TestPublicAuctionConflict(t *testing.T) {
 	t.Parallel()
 	img := testgenesis.Approved(t)
@@ -42,7 +65,7 @@ func TestPublicAuctionConflict(t *testing.T) {
 	v, s := validatorSigner(t, t.TempDir(), 1), sequencerSigner(t, sequencerDir, 2)
 	defer func() { _ = v.Close(); _ = s.Close() }()
 	var open, selected protocol.PublicAuction
-	source.OnPublicAuction = func(a protocol.PublicAuction) {
+	publish := func(a protocol.PublicAuction) {
 		if a.Winner == nil {
 			open = a
 		} else {
@@ -50,7 +73,7 @@ func TestPublicAuctionConflict(t *testing.T) {
 		}
 	}
 	clock := testClock(source.Head().Time + 1)
-	raw, err := source.Produce(t.Context(), &clock, v, s, protocol.Quote{BidGwei: 1})
+	raw, err := source.ProduceBlock(t.Context(), &clock, v, Production{Offers: []consensus.Offer{{Index: 0, Signer: s, Input: protocol.Quote{BidGwei: 1}}}, OnPublicAuction: publish})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -686,7 +709,7 @@ func TestLosingBidDoesNotChangePublication(t *testing.T) {
 	for _, amount := range []uint64{1, 2} {
 		f := newRequestNodes(t, img)
 		var snapshot []byte
-		f.n.OnPublicAuction = func(a protocol.PublicAuction) {
+		f.publish = func(a protocol.PublicAuction) {
 			if a.Winner == nil {
 				return
 			}

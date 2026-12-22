@@ -30,13 +30,6 @@ var (
 	errPruneInterval      = errors.New("invalid installed witness interval")
 )
 
-func (s *service) configureArchives() error {
-	if slices.Contains(s.archives, s.host.ID()) {
-		return errors.New("local identity configured as an archive source")
-	}
-	return nil
-}
-
 func (s *service) verifiedWitnessArchives(height uint64) []peer.ID {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -121,7 +114,7 @@ func (s *service) installedArchiveHead(view *metisnode.History, base protocol.He
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if err := s.headerResult(s.node.CheckInstalledRecordHeader(r)); err != nil {
+	if err := s.revokeOnHalt(s.node.CheckInstalledRecordHeader(r)); err != nil {
 		return protocol.Head{}, err
 	}
 	return view.Records().InstalledHeadAt(height)
@@ -225,11 +218,7 @@ func (s *service) pruneWitnesses(ctx context.Context, from, to uint64) (protocol
 			err = s.node.PruneVerifiedWitnesses(from, to, progress)
 		}
 		if err == nil {
-			if current, e := s.node.WitnessPruneProgress(); e == nil {
-				s.statusMu.Lock()
-				s.ranges.WitnessPrunedThrough = current.Through
-				s.statusMu.Unlock()
-			}
+			s.refreshHistoryRanges()
 		}
 		return err
 	}
@@ -259,10 +248,10 @@ func (s *service) autoPruneWitnesses(ctx context.Context) {
 			}
 		}
 	}
-	s.mu.Lock()
 	finishMaintenance(ctx, "witness_prune", changed, err, end)
+	s.statusMu.Lock()
 	s.historyStatus.WitnessWaiting = errorText(err)
-	s.mu.Unlock()
+	s.statusMu.Unlock()
 }
 
 func (s *service) prune(w http.ResponseWriter, r *http.Request) {
