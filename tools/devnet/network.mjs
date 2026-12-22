@@ -236,6 +236,11 @@ export async function api(root, name, path, data) {
 }
 
 export function writeArchiveRecord(directory, height, block) {
+  const decode = (value, field) => {
+    const bytes = Buffer.from(value, "base64");
+    if (bytes.toString("base64") !== value) throw Error("invalid base64 in " + field);
+    return bytes;
+  };
   for (const [field, suffix] of Object.entries({
     Record: "ssz",
     Witness: "witness.rlp",
@@ -244,9 +249,19 @@ export function writeArchiveRecord(directory, height, block) {
     BAL: "bal.rlp",
   })) {
     if (!block[field]) continue;
-    const bytes = Buffer.from(block[field], "base64");
-    if (bytes.toString("base64") !== block[field]) throw Error("invalid base64 in " + field);
-    writeFileSync(join(directory, height + "." + suffix), bytes);
+    writeFileSync(join(directory, height + "." + suffix), decode(block[field], field));
+  }
+  const writeRequests = (suffix, requests) => {
+    const raw = (requests ?? []).map((value) => "0x" + decode(value, suffix).toString("hex"));
+    writeFileSync(join(directory, height + suffix), JSON.stringify(raw) + "\n");
+  };
+  if (block.Header) writeRequests(".requests.json", block.Requests);
+  if (block.Candidate) {
+    writeFileSync(
+      join(directory, height + ".candidate-header.rlp"),
+      decode(block.Candidate.Header, "Candidate.Header"),
+    );
+    writeRequests(".candidate-requests.json", block.Candidate.Requests);
   }
 }
 

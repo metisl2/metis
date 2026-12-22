@@ -153,10 +153,11 @@ func recoverPrepared(a *da.Archive, p da.Prepared, schedule protocol.Schedule) (
 }
 
 func rangeFacts(n *metisnode.Node, m da.BatchManifest, records []protocol.ReplayRecord) ([]prover.HistoryFact, error) {
+	view := n.InstalledView()
 	var facts []prover.HistoryFact
 	for i := range records {
 		decoded := &records[i]
-		inputs, err := n.Records().InstalledReplay(m.StartHeight + uint64(i))
+		inputs, err := view.InstalledReplay(m.StartHeight + uint64(i))
 		if err != nil {
 			return nil, err
 		}
@@ -171,12 +172,15 @@ func rangeFacts(n *metisnode.Node, m da.BatchManifest, records []protocol.Replay
 		if err != nil {
 			return nil, err
 		}
-		config, err := n.InstalledView().DAFeeConfig(decoded.BuildContext().Parent.H)
+		parent, err := view.InstalledPublication(decoded.BuildContext().Parent.H)
 		if err != nil {
 			return nil, err
 		}
+		if parent == nil || parent.Head != decoded.BuildContext().Parent {
+			return nil, errors.New("unmatched parent publication")
+		}
 		facts = append(facts, prover.HistoryFact{Slot: candidate.BeaconSlot, BeaconRoot: candidate.BeaconRoot, ExecutionHash: candidate.Origin.BlockHash},
-			prover.HistoryFact{Slot: config.Source.BeaconSlot, BeaconRoot: config.Source.BeaconRoot, ExecutionHash: config.Source.ExecutionHash})
+			prover.HistoryFact{Slot: parent.BeaconSlot, BeaconRoot: parent.BeaconRoot, ExecutionHash: parent.ExecutionHash})
 	}
 	return prover.CanonicalFacts(facts)
 }

@@ -321,7 +321,13 @@ func (f *requestHistory) installRecord(raw []byte) {
 	if err := f.n.Import(f.t.Context(), raw); err != nil {
 		f.t.Fatal(err)
 	}
-	_, w, err := f.n.Export(f.n.head.H)
+	history := f.n.History()
+	input, err := history.Records().InstalledReplay(history.Head().H)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	material, err := history.TransitionWitness(f.t.Context(), &input)
+	w := material.Witness
 	if err != nil {
 		f.t.Fatal(err)
 	}
@@ -369,6 +375,8 @@ func (f *requestHistory) installRecord(raw []byte) {
 	if err != nil {
 		f.t.Fatal(err)
 	}
+	// Header and Requests in the vectors describe the installed head.
+	// Only a NORMAL also uses them as execution input for this height.
 	step := requestStep{Record: raw, Header: header, Withdrawals: b.Withdrawals(), Witness: w}
 	var requests [][]byte
 	if b.NumberU64() != f.n.image.Execution.Number {
@@ -379,6 +387,18 @@ func (f *requestHistory) installRecord(raw []byte) {
 	}
 	if types.CalcRequestsHash(requests) != *b.RequestsHash() {
 		f.t.Fatal("installed EIP-7685 commitment")
+	}
+	switch o := material.Opening.(type) {
+	case NormalOpening:
+		if !bytes.Equal(o.Header, header) || len(o.BAL) == 0 || !slices.EqualFunc(o.Requests, requests, bytes.Equal) {
+			f.t.Fatal("wrong installed NORMAL opening")
+		}
+	case PenaltyOpening:
+		step.CandidateHeader = o.Header
+	case nil:
+		if protocol.CommitResult(input.Header.Kind) == protocol.Normal {
+			f.t.Fatal("missing NORMAL execution")
+		}
 	}
 	for _, req := range requests {
 		step.Requests = append(step.Requests, req)
@@ -1759,7 +1779,9 @@ func TestRecommittedBeneficiary(t *testing.T) {
 	if err != nil || material.Candidate == nil || len(material.Header) != 0 || len(material.BAL) != 0 || crypto.Keccak256Hash(material.Candidate.Header) != actual.Execution.Block.Hash() {
 		t.Fatal("missing isolated candidate after restart", err)
 	}
-	step.CandidateHeader = material.Candidate.Header
+	if !bytes.Equal(step.CandidateHeader, material.Candidate.Header) {
+		t.Fatal("reopened penalty header differs")
+	}
 }
 
 func TestRetainedPenaltyArchive(t *testing.T) {

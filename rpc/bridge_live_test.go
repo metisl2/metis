@@ -225,13 +225,7 @@ func runBridgeLiveStep(t *testing.T) {
 		}
 	}
 	base := filepath.Join(work, "history", strconv.FormatUint(n.Head().H, 10))
-	var families [][]byte
-	if len(a.Header) != 0 {
-		families, err = n.InstalledView().ExecutionRequests(n.Head().ExecutionHash)
-		if err != nil {
-			t.Fatal(err)
-		}
-	}
+	families := a.Requests
 	requests := make([]hexutil.Bytes, len(families))
 	for i := range families {
 		requests[i] = families[i]

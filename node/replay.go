@@ -8,6 +8,7 @@ import (
 	"os"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/rlp"
 
 	"github.com/metisl2/metis/consensus"
@@ -265,11 +266,122 @@ func (n *Node) ExportReplayPart(h, part uint64) (storage.ReplayBundle, storage.W
 	return b, index, err
 }
 
+// TransitionWitness is independent of the detached signing archive.
+// An inherited execution head does not imply a second execution at this H.
+type TransitionWitness struct {
+	Head            protocol.Head
+	Witness, Source []byte
+	Opening         ExecutionOpening
+}
+
+// A nil opening denotes a CL-only height without a candidate execution.
+type ExecutionOpening interface{ executionOpening() }
+type NormalOpening struct {
+	consensus.CandidateOpening
+	BAL []byte
+}
+type PenaltyOpening consensus.CandidateOpening
+
+func (NormalOpening) executionOpening()  {}
+func (PenaltyOpening) executionOpening() {}
+
+// TransitionWitness opens a single installed record, including the source
+// actually considered by the attempt, even for a rejected UPDATE.
+func (n *History) TransitionWitness(ctx context.Context, record *protocol.ReplayRecord) (TransitionWitness, error) {
+	if err := ctx.Err(); err != nil {
+		return TransitionWitness{}, err
+	}
+	h := record.Header.Height
+	local, err := n.Records().InstalledReplay(h)
+	if err != nil {
+		return TransitionWitness{}, fmt.Errorf("H%d replay: %w", h, err)
+	}
+	if !local.EqualInputs(record) {
+		return TransitionWitness{}, fmt.Errorf("H%d replay differs from installed history", h)
+	}
+	return n.openTransition(ctx, &local)
+}
+
+func (n *History) openTransition(ctx context.Context, record *protocol.ReplayRecord) (out TransitionWitness, err error) {
+	h := record.Header.Height
+	defer func() {
+		if err != nil {
+			out = TransitionWitness{}
+			err = fmt.Errorf("H%d transition: %w", h, err)
+		}
+	}()
+	out.Head, err = n.Records().HeadAt(record.Header)
+	if err != nil {
+		return out, err
+	}
+	out.Witness, err = storage.ReadWitness(ctx, n.cl, h)
+	if err != nil {
+		return out, fmt.Errorf("witness: %w", err)
+	}
+	out.Source, err = storage.ReadArchiveSource(n.cl, h)
+	if err != nil {
+		return out, fmt.Errorf("source: %w", err)
+	}
+	if len(out.Source) == 0 {
+		parent, err := n.readView().InstalledPublication(h - 1)
+		if err != nil {
+			return out, fmt.Errorf("parent publication: %w", err)
+		}
+		if parent == nil || parent.AnchorRoot != record.BuildContext().PublicationPlan {
+			return out, errors.New("missing UPDATE history")
+		}
+	}
+	decision := record.Decision()
+	switch {
+	case protocol.CommitResult(record.Header.Kind) == protocol.Normal:
+		db := storage.NewExecution(n.el, n.cl)
+		var opening NormalOpening
+		opening.Header, opening.BAL, err = db.ReplayMaterial(out.Head.ExecutionHash, out.Head.E, n.head.E)
+		if err != nil {
+			return out, err
+		}
+		opening.Requests, err = db.Requests(out.Head.ExecutionHash, n.head.E)
+		if err != nil {
+			return out, fmt.Errorf("requests: %w", err)
+		}
+		if err := checkRequestOpening(opening.CandidateOpening); err != nil {
+			return out, err
+		}
+		out.Opening = opening
+	case decision.Predicate == consensus.InvalidExecutionHash || decision.Predicate == consensus.InvalidExecutionBlockSize:
+		raw, err := n.cl.Get(storage.CandidateKey(h))
+		if err != nil {
+			return out, fmt.Errorf("penalty candidate: %w", err)
+		}
+		var opening PenaltyOpening
+		if err := rlp.DecodeBytes(raw, &opening); err != nil {
+			return out, err
+		}
+		if err := checkRequestOpening(consensus.CandidateOpening(opening)); err != nil {
+			return out, err
+		}
+		out.Opening = opening
+	}
+	return out, nil
+}
+
+func checkRequestOpening(opening consensus.CandidateOpening) error {
+	var h types.Header
+	if err := rlp.DecodeBytes(opening.Header, &h); err != nil {
+		return err
+	}
+	if h.RequestsHash == nil || *h.RequestsHash != types.CalcRequestsHash(opening.Requests) {
+		return errors.New("execution requests differ from header")
+	}
+	return nil
+}
+
 // Archive includes the execution material used by independent clients.
 type Archive struct {
 	Candidate *consensus.CandidateOpening `json:",omitempty"`
 	storage.ReplayBundle
 	Header, BAL        []byte
+	Requests           [][]byte
 	Head               protocol.Head
 	GenesisBlockID     common.Hash
 	KeyRevealWitnesses []byte `json:",omitempty"`
@@ -280,36 +392,34 @@ func (n *History) ExportArchive(ctx context.Context, h uint64) (Archive, error) 
 	if err := ctx.Err(); err != nil {
 		return Archive{}, err
 	}
-	b, err := n.ExportBundle(h)
+	raw, err := n.Records().InstalledRecord(h)
 	if err != nil {
 		return Archive{}, err
 	}
-	r, err := protocol.DecodeRecord(b.Record)
+	r, err := protocol.DecodeRecord(raw)
 	if err != nil {
 		return Archive{}, err
 	}
-	head, err := n.Records().HeadAt(r.Header)
+	replay, err := r.ReplayInputs()
 	if err != nil {
 		return Archive{}, err
 	}
-	a := Archive{ReplayBundle: b, Head: head, GenesisBlockID: n.image.Commitments.GenesisBlockID}
+	m, err := n.openTransition(ctx, &replay)
+	if err != nil {
+		return Archive{}, err
+	}
+	a := Archive{ReplayBundle: storage.ReplayBundle{Record: raw, Witness: m.Witness, Source: m.Source}, Head: m.Head, GenesisBlockID: n.image.Commitments.GenesisBlockID}
 	if len(r.KeyRevealWitnesses) != 0 {
 		a.KeyRevealWitnesses, err = protocol.MarshalSSZ(&r.KeyRevealWitnesses)
 		if err != nil {
 			return Archive{}, err
 		}
 	}
-	if protocol.CommitResult(r.Header.Kind) == protocol.Normal {
-		a.Header, a.BAL, err = storage.NewExecution(n.el, n.cl).ReplayMaterial(head.ExecutionHash, head.E, n.head.E)
-	} else if r.Decision.Predicate == consensus.InvalidExecutionHash || r.Decision.Predicate == consensus.InvalidExecutionBlockSize {
-		raw, err := n.cl.Get(storage.CandidateKey(h))
-		if err != nil {
-			return Archive{}, err
-		}
-		a.Candidate = new(consensus.CandidateOpening)
-		if err := rlp.DecodeBytes(raw, a.Candidate); err != nil {
-			return Archive{}, err
-		}
+	switch opening := m.Opening.(type) {
+	case NormalOpening:
+		a.Header, a.Requests, a.BAL = opening.Header, opening.Requests, opening.BAL
+	case PenaltyOpening:
+		a.Candidate = new(consensus.CandidateOpening(opening))
 	}
-	return a, err
+	return a, nil
 }
