@@ -5,6 +5,7 @@ import (
 	"compress/gzip"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -67,6 +68,31 @@ func TestTwoBlobRecovery(t *testing.T) {
 	if _, err := RecoverIndexedBatch(manifest, blobs, hashes, v1Schedule); err != nil {
 		t.Fatal(err)
 	}
+	t.Run("located copies stay bound to the ordered index", func(t *testing.T) {
+		positions := make([]MatchedBlob, len(blobs))
+		for i := range blobs {
+			input := bytes.Clone(blobs[i][:])
+			matched, err := MatchBlob(input, hashes[i])
+			if err != nil {
+				t.Fatal(err)
+			}
+			clear(input)
+			positions[i] = matched
+		}
+		got, _, err := RecoverLocatedBatch(manifest, hashes, v1Schedule, func(i int) (MatchedBlob, error) { return positions[i], nil })
+		if err != nil || len(got) != 2 || !got[1].EqualInputs(&history.records[1]) {
+			t.Fatal("lost ordered record", err)
+		}
+		_, _, err = RecoverLocatedBatch(manifest, hashes, v1Schedule, func(i int) (MatchedBlob, error) { return positions[0], nil })
+		if !errors.Is(err, BlobMismatch(1)) {
+			t.Fatal("reused position", err)
+		}
+		unavailable := errors.New("missing source")
+		_, _, err = RecoverLocatedBatch(manifest, hashes, v1Schedule, func(i int) (MatchedBlob, error) { return MatchedBlob{}, unavailable })
+		if !errors.Is(err, unavailable) || !errors.Is(err, BlobMismatch(0)) {
+			t.Fatal("lost material error", err)
+		}
+	})
 	// A publisher can bind a genuine H1 stream to the correct installed
 	// H1-H2 commitments. Only recovery checks what those Blobs decode to.
 	short, content, index, err := packManifest(base, segments[:firstEnd], nil)

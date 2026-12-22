@@ -132,7 +132,8 @@ func TestArchiveRequiresCompleteBatch(t *testing.T) {
 		t.Fatal("retry after uncertain write and missing Blob", err)
 	}
 	got, err := store.ReadBlob(t.Context(), m, id, 1, hashes[1])
-	if err != nil || got != blobs[1] {
+	matched, matchErr := da.MatchBlob(blobs[1][:], hashes[1])
+	if err != nil || matchErr != nil || got != matched {
 		t.Fatal("verified archive read failed", err)
 	}
 	lock.Lock()

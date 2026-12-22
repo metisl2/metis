@@ -10,6 +10,8 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/metisl2/metis/internal/replay/settled"
+
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/crypto/kzg4844"
 
@@ -17,7 +19,6 @@ import (
 	"github.com/metisl2/metis/da"
 	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/jsonfile"
-	"github.com/metisl2/metis/l1source"
 	metisnode "github.com/metisl2/metis/node"
 	"github.com/metisl2/metis/protocol"
 )
@@ -61,7 +62,7 @@ func installRecords(ctx context.Context, n *metisnode.Node, history, signed stri
 		raw, err := readSignedReplay(signed, h, records[i])
 
 		if err == nil && h > n.Head().H {
-			err = stageHistory(n, history, &records[i])
+			err = settled.StageHistory(n, history, &records[i])
 		}
 		if err == nil {
 			err = n.Import(ctx, raw)
@@ -159,18 +160,4 @@ func readBatch(path string, schedule protocol.Schedule) (da.BatchManifest, []pro
 		return da.BatchManifest{}, nil, err
 	}
 	return m, records, nil
-}
-
-func stageHistory(n *metisnode.Node, dir string, r *protocol.ReplayRecord) error {
-	if dir == "" {
-		return nil
-	}
-	src, err := jsonfile.Read[l1source.History](filepath.Join(dir, fmt.Sprintf("%d.history.json", r.BuildContext().Height)))
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	return n.StageReplayHistory(&src, r)
 }

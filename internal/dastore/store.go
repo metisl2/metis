@@ -4,7 +4,6 @@ package dastore
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -161,7 +160,7 @@ func (s Store) archiveBlob(ctx context.Context, key string, hash common.Hash, lo
 			return errors.Join(readErr, err)
 		}
 	}
-	if _, err := DecodeBlob(data, hash); err != nil {
+	if _, err := da.MatchBlob(data, hash); err != nil {
 		return fmt.Errorf("immutable object %s: %w", key, err)
 	}
 	if readErr == nil {
@@ -170,25 +169,12 @@ func (s Store) archiveBlob(ctx context.Context, key string, hash common.Hash, lo
 	return s.immutable(ctx, key, data)
 }
 
-func DecodeBlob(data []byte, hash common.Hash) (kzg4844.Blob, error) {
-	var blob kzg4844.Blob
-	if len(data) != len(blob) {
-		return blob, errors.New("invalid Blob length")
-	}
-	copy(blob[:], data)
-	c, err := kzg4844.BlobToCommitment(&blob)
-	if err != nil || kzg4844.CalcBlobHashV1(sha256.New(), &c) != hash {
-		return blob, errors.New("blob differs from Manifest")
-	}
-	return blob, nil
-}
-
-func (s Store) ReadBlob(ctx context.Context, m da.BatchManifest, id common.Hash, index int, expected common.Hash) (kzg4844.Blob, error) {
-	var blob kzg4844.Blob
+func (s Store) ReadBlob(ctx context.Context, m da.BatchManifest, id common.Hash, index int, expected common.Hash) (da.MatchedBlob, error) {
+	var blob da.MatchedBlob
 	key := BlobKey(m.NetworkInstanceID, id, index)
-	data, err := s.read(ctx, key, len(blob))
+	data, err := s.read(ctx, key, len(kzg4844.Blob{}))
 	if err == nil {
-		blob, err = DecodeBlob(data, expected)
+		blob, err = da.MatchBlob(data, expected)
 	}
 	if err != nil {
 		return blob, fmt.Errorf("archive %s, Batch %s Blob %d: %w", s.target.Bucket, id, index, err)

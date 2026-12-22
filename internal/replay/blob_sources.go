@@ -5,9 +5,11 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/ethereum/go-ethereum/common"
-	"github.com/ethereum/go-ethereum/crypto/kzg4844"
+	"github.com/metisl2/metis/internal/replay/settled"
 
+	"github.com/ethereum/go-ethereum/common"
+
+	"github.com/metisl2/metis/da"
 	"github.com/metisl2/metis/internal/dastore"
 	"github.com/metisl2/metis/internal/l1sync"
 	"github.com/metisl2/metis/l1source"
@@ -18,7 +20,13 @@ type BlobSources struct {
 	Beacon  []l1source.Reference
 }
 
-func (sources BlobSources) read(ctx context.Context, authority l1source.Authority, batch l1sync.BatchPublication, i int) (kzg4844.Blob, error) {
+func (sources BlobSources) reader(ctx context.Context, authority l1source.Authority) settled.BlobReader {
+	return func(batch l1sync.BatchPublication, i int) (da.MatchedBlob, error) {
+		return sources.read(ctx, authority, batch, i)
+	}
+}
+
+func (sources BlobSources) read(ctx context.Context, authority l1source.Authority, batch l1sync.BatchPublication, i int) (da.MatchedBlob, error) {
 	expected := batch.BlobVersionedHashes[i]
 	var failures error
 	if sources.Archive != nil {
@@ -51,20 +59,20 @@ func (sources BlobSources) read(ctx context.Context, authority l1source.Authorit
 	}
 	message := fmt.Sprintf("batch %s Blob %d unavailable", batch.BatchID, i)
 	if failures != nil {
-		return kzg4844.Blob{}, fmt.Errorf("%s: %w", message, failures)
+		return da.MatchedBlob{}, fmt.Errorf("%s: %w", message, failures)
 	}
-	return kzg4844.Blob{}, errors.New(message)
+	return da.MatchedBlob{}, errors.New(message)
 }
 
 // An authenticated Ethereum position identifies the candidate bytes. The
 // expected commitment authenticates the response independently of the server.
-func readBeaconBlob(ctx context.Context, source l1source.Reference, slot uint64, index int, expected common.Hash) (kzg4844.Blob, error) {
+func readBeaconBlob(ctx context.Context, source l1source.Reference, slot uint64, index int, expected common.Hash) (da.MatchedBlob, error) {
 	blobs, err := source.Blobs(ctx, slot)
 	if err != nil {
-		return kzg4844.Blob{}, err
+		return da.MatchedBlob{}, err
 	}
-	if index >= len(blobs) {
-		return kzg4844.Blob{}, errors.New("missing Blob index in Beacon response")
+	if index < 0 || index >= len(blobs) {
+		return da.MatchedBlob{}, errors.New("missing Blob index in Beacon response")
 	}
-	return dastore.DecodeBlob(blobs[index], expected)
+	return da.MatchBlob(blobs[index], expected)
 }

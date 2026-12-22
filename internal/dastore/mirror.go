@@ -10,6 +10,8 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/crypto/kzg4844"
+
+	"github.com/metisl2/metis/da"
 )
 
 var ErrInvalidMirrorBlob = errors.New("invalid mirror blob")
@@ -28,7 +30,7 @@ func FetchBlob(ctx context.Context, expected common.Hash, urls []string, dst io.
 			reasons = append(reasons, err)
 			continue
 		}
-		if _, err := DecodeBlob(data, expected); err != nil {
+		if _, err := da.MatchBlob(data, expected); err != nil {
 			reasons = append(reasons, errors.Join(ErrInvalidMirrorBlob, err))
 			continue
 		}

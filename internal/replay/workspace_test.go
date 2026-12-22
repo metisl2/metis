@@ -15,6 +15,8 @@ import (
 	"syscall"
 	"testing"
 
+	"github.com/metisl2/metis/internal/replay/settled"
+
 	pebblev2 "github.com/cockroachdb/pebble/v2"
 	"github.com/cockroachdb/pebble/v2/vfs"
 	"github.com/ethereum/go-ethereum/common"
@@ -133,13 +135,13 @@ func TestUnsignedReplayWorkspace(t *testing.T) {
 			}
 			other := inputs[0]
 			other.Header.Time++
-			if err := applyReplayInput(t.Context(), stage.node, "", 1, &other); err == nil {
+			if err := settled.Apply(t.Context(), stage.node, "", 1, &other); err == nil {
 				t.Fatal("accepted mismatched installed replay inputs")
 			}
 		}
 		for i := range inputs {
 			height := inputs[i].Header.Height
-			if err := applyReplayInput(t.Context(), stage.node, "", height, &inputs[i]); err != nil {
+			if err := settled.Apply(t.Context(), stage.node, "", height, &inputs[i]); err != nil {
 				t.Fatal(err)
 			}
 			want, err := signed.Records().InstalledHeadAt(height)
@@ -163,7 +165,7 @@ func TestUnsignedReplayWorkspace(t *testing.T) {
 		if wrongPost {
 			testBatch.Accepted.ExecutionRoot[0] ^= 1
 		}
-		_, err = installedReplayEndpoint(stage.node, testBatch)
+		_, err = settled.Endpoint(stage.node, testBatch)
 		if wrongPost {
 			if err == nil {
 				t.Fatal("accepted mismatched post anchor")
@@ -376,7 +378,7 @@ func TestReplaySettlementOfSeveralBatches(t *testing.T) {
 			batches[3].BatchID, "replayed endpoint differs from Accepted"},
 	} {
 		_, gap := replayToCheckpoint(t.Context(), image, n, "", cursor, test.settlement, sources)
-		if gap == nil || gap.BatchID != test.batch || !strings.Contains(gap.Reason, test.reason) {
+		if gap == nil || gap.BatchID != test.batch || !strings.Contains(gap.Cause.Error(), test.reason) {
 			t.Fatalf("%s: %v", test.name, gap)
 		}
 		wantCursorAtFirst()

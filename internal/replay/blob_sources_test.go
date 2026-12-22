@@ -47,7 +47,8 @@ func TestReplayBlobBeaconCopies(t *testing.T) {
 	batch := l1sync.BatchPublication{BlobVersionedHashes: []common.Hash{hashes[0]}, BeaconBlobs: [][]l1sync.BeaconBlobLocation{positions}}
 	sources := BlobSources{Beacon: []l1source.Reference{{BeaconURL: beacon.URL}}}
 	got, err := sources.read(t.Context(), authority, batch, 0)
-	if err != nil || got != wanted || requests.Load() != 3 {
+	matched, matchErr := da.MatchBlob(wanted[:], hashes[0])
+	if err != nil || matchErr != nil || got != matched || requests.Load() != 3 {
 		t.Fatalf("failed to recover after missing and wrong Beacon copies: %v, %v", err, requests.Load())
 	}
 	batch.BeaconBlobs[0] = positions[:2]

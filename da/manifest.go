@@ -292,19 +292,47 @@ func (m BatchManifest) VerifyBlobHashes(hashes []common.Hash) error {
 	return nil
 }
 
+// MatchedBlob owns the bytes authenticated for one versioned hash. Copies
+// cannot mutate the payload retained by a fallback source.
+type MatchedBlob struct {
+	blob kzg4844.Blob
+	hash common.Hash
+}
+
+func MatchBlob(data []byte, expected common.Hash) (MatchedBlob, error) {
+	var b MatchedBlob
+	if len(data) != len(b.blob) {
+		return b, errors.New("invalid Blob length")
+	}
+	copy(b.blob[:], data)
+	hash, err := versionedHash(&b.blob)
+	if err != nil || hash != expected {
+		return MatchedBlob{}, errors.Join(errors.New("blob differs from Manifest"), err)
+	}
+	b.hash = hash
+	return b, nil
+}
+
+func versionedHash(blob *kzg4844.Blob) (common.Hash, error) {
+	commitment, err := kzg4844.BlobToCommitment(blob)
+	if err != nil {
+		return common.Hash{}, err
+	}
+	return kzg4844.CalcBlobHashV1(sha256.New(), &commitment), nil
+}
+
 func BlobHashes(blobs []kzg4844.Blob) ([]common.Hash, error) {
 	return blobHashes(blobs, nil)
 }
 
 func blobHashes(blobs []kzg4844.Blob, expected []common.Hash) ([]common.Hash, error) {
 	hashes := make([]common.Hash, len(blobs))
-	sha := sha256.New()
 	for i := range blobs {
-		commitment, err := kzg4844.BlobToCommitment(&blobs[i])
+		hash, err := versionedHash(&blobs[i])
 		if err != nil {
 			return nil, errors.Join(BlobMismatch(i), err)
 		}
-		hashes[i] = kzg4844.CalcBlobHashV1(sha, &commitment)
+		hashes[i] = hash
 		if expected != nil && hashes[i] != expected[i] {
 			return nil, BlobMismatch(i)
 		}
@@ -405,6 +433,30 @@ func RecoverBatchWithKeys(m BatchManifest, blobs []kzg4844.Blob, expected []comm
 			return nil, nil, err
 		}
 	}
+	return decodeBatch(m, blobs, schedule)
+}
+
+// RecoverLocatedBatch verifies the ordered index first. The reader can
+// retry one position without rechecking the other Blob commitments.
+func RecoverLocatedBatch(m BatchManifest, expected []common.Hash, schedule protocol.Schedule, read func(int) (MatchedBlob, error)) ([]protocol.ReplayRecord, PublicKeyDictionary, error) {
+	if m.DACodecVersion != DevelopmentCodecVersion {
+		return nil, nil, errors.New("invalid manifest codec")
+	}
+	if err := m.VerifyBlobHashes(expected); err != nil {
+		return nil, nil, err
+	}
+	blobs := make([]kzg4844.Blob, len(expected))
+	for i, hash := range expected {
+		b, err := read(i)
+		if err != nil || b.hash != hash {
+			return nil, nil, errors.Join(BlobMismatch(i), err)
+		}
+		blobs[i] = b.blob
+	}
+	return decodeBatch(m, blobs, schedule)
+}
+
+func decodeBatch(m BatchManifest, blobs []kzg4844.Blob, schedule protocol.Schedule) ([]protocol.ReplayRecord, PublicKeyDictionary, error) {
 	stream, err := Unpack(blobs, int(m.EncodedLength)) // #nosec G115 -- BlobCount bounds the encoded length.
 	if err != nil {
 		return nil, nil, err

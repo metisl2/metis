@@ -449,7 +449,7 @@ func (a *account) archivePublication(ctx context.Context, archive *dastore.Store
 	}
 	for j := range sidecar.Blobs {
 		index := int(o.span().Offset) + j
-		if _, err = dastore.DecodeBlob(sidecar.Blobs[j][:], o.BatchHashes[index]); err != nil {
+		if _, err = da.MatchBlob(sidecar.Blobs[j][:], o.BatchHashes[index]); err != nil {
 			return fmt.Errorf("signed Batch %s Blob %d: %w", o.BatchID, index, err)
 		}
 	}
