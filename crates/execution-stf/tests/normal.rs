@@ -1006,7 +1006,7 @@ fn request_histories() -> Result<()> {
             serde_json::from_str(include_str!("../../../spec/genesis/evidence.json"))?;
         let manifest: serde_json::Value =
             serde_json::from_str(include_str!("../../../spec/genesis/manifest.json"))?;
-        let identity: replay::GenesisIdentity = serde_json::from_value(manifest)?;
+        let identity: replay::GenesisIdentity = serde_json::from_value(manifest.clone())?;
         let start = metis_protocol::l1::authenticate(&authority, &evidence)?;
         let mut head = genesis_head(&history["Genesis"], start.time)?;
         let execution_genesis = history["ExecutionGenesis"].as_u64().unwrap_or(0);
@@ -1538,14 +1538,41 @@ fn request_histories() -> Result<()> {
                     leaves
                 );
             }
-            if name == "TestEndBlockRaisedBid" && r.header.height == 2 {
+            if name == "TestEndBlockRaisedBid" {
                 let effects = native_effects(&r, &witness, &requests)?;
-                assert!(signed.as_ref().unwrap().results.is_empty());
-                assert!(requests.is_empty() && effects.withdrawals.is_empty());
-                assert!(effects.deposit_outcomes.is_empty() && effects.key_reveal_fees.is_empty());
+                // H1 commits the raised bid. The competing withdrawal would
+                // fit at 10 Gwei, but not at 12. H2 is a real zero-price win.
+                let zero_price = r.header.height == 2;
+                let bid = if zero_price { 0 } else { 12 };
+                assert_eq!(r.body.auction().unwrap().bid.amount, bid);
                 assert_eq!(
                     (effects.rewards.fixed_gwei, effects.rewards.bid_gwei),
-                    (1, 0)
+                    (1, bid)
+                );
+                assert!(effects.withdrawals.is_empty());
+                if zero_price {
+                    assert!(signed.as_ref().unwrap().results.is_empty());
+                    assert!(requests.is_empty());
+                    assert!(
+                        effects.deposit_outcomes.is_empty() && effects.key_reveal_fees.is_empty()
+                    );
+                }
+            }
+            if name == "TestEndBlockBeneficiaryChange" {
+                let effects = native_effects(&r, &witness, &requests)?;
+                let original: alloy_primitives::Address =
+                    serde_json::from_value(manifest["Sequencers"][0]["Beneficiary"].clone())?;
+                // H1 and H6 update the payout. Both still pay the old
+                // beneficiary, including the block with the ownership change.
+                let recipient = if (2..=6).contains(&r.header.height) {
+                    alloy_primitives::address!("00000000000000000000000000000000000000ac")
+                } else {
+                    original
+                };
+                assert_eq!(effects.rewards.coinbase, recipient.into_array());
+                assert_eq!(
+                    (effects.rewards.fixed_gwei, effects.rewards.bid_gwei),
+                    (1, 1)
                 );
             }
             if name == "TestWeightedWinnerGovernance" && r.header.height == 7 {
