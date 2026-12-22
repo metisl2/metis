@@ -32,6 +32,38 @@
         "Recipient": "0xe1ab8145f7e55dc933d51a18c793f901a3a0b276"
       },
       {
+        "ID": "0xda6923606c6e1c49cd954a874ef22bd005744fa776d4e42c0812e0e030ebd525",
+        "Entity": 0,
+        "AmountGwei": 4,
+        "MatureAt": 1795873932,
+        "Applicant": "0xf7edc8fa1ecc32967f827c9043fcae6ba73afa5c",
+        "Recipient": "0xe1ab8145f7e55dc933d51a18c793f901a3a0b276"
+      },
+      {
+        "ID": "0x62f664f4b491b8838da277ff37537ff267b4f2c7390fe4a0a23ac41bf50f3045",
+        "Entity": 0,
+        "AmountGwei": 6,
+        "MatureAt": 1795873902,
+        "Applicant": "0xf7edc8fa1ecc32967f827c9043fcae6ba73afa5c",
+        "Recipient": "0xe1ab8145f7e55dc933d51a18c793f901a3a0b276"
+      },
+      {
+        "ID": "0x7dc759150a8ad6835f9d6d2a1be93bededb63eafc17b9a506cdd6aa8fe887bf6",
+        "Entity": 0,
+        "AmountGwei": 1,
+        "MatureAt": 1795873881,
+        "Applicant": "0xf7edc8fa1ecc32967f827c9043fcae6ba73afa5c",
+        "Recipient": "0xe1ab8145f7e55dc933d51a18c793f901a3a0b276"
+      },
+      {
+        "ID": "0x57563aa1791a2b763a8f355a2783a1ae12d931ac0725cb3cd88a04afe14eebe7",
+        "Entity": 0,
+        "AmountGwei": 2,
+        "MatureAt": 1795873902,
+        "Applicant": "0xf7edc8fa1ecc32967f827c9043fcae6ba73afa5c",
+        "Recipient": "0xe1ab8145f7e55dc933d51a18c793f901a3a0b276"
+      },
+      {
         "ID": "0x93d7ed66e71927581608039448b1f4c2ab9341e846792eb36bafc7ae3f83e5a8",
         "Entity": 1,
         "AmountGwei": 4,
@@ -49,8 +81,8 @@
     "SourceChainID": 761001,
     "SourceFinalTimestamp": 1795873882,
     "ToolCommit": "8c4faa6cc955b39f56189df893afdda2f93443da",
-    "TargetExecutionGenesisRoot": "0x0bfe88294d682cc52dbe36658c720a1f0c4551ca215a83b517c9926664500f1e",
-    "StateDeltaReceipt": "0x16127aaaa360b1e37bfef660d4a8bae3c3943f1f5bde46e46bb95a4f9714802d",
+    "TargetExecutionGenesisRoot": "0x71fc107537ae9a9e66efcd42b0dd726fad0bb3745aa55e7149c4e4bd99811b8d",
+    "StateDeltaReceipt": "0x6d5a53d88298d13a03a9cfd22d316042721faabc05366ddac13555971a7d6b42",
     "ApprovedMappings": "0x0000000000000000000000000000000000000000000000000000000000000000",
     "WrappedMetisCodeHash": "0xcea5a3b6288194aea4394940c1c8078185ab163d286655da2f9b391eeb37a5b3"
   },
@@ -146,6 +178,6 @@
   "MaxBondBoostBPS": 2000,
   "RewardPoolGwei": 32,
   "ReserveGwei": 10000,
-  "LiquidGwei": 999998956,
+  "LiquidGwei": 999998943,
   "SupplyGwei": 1000031000
 }

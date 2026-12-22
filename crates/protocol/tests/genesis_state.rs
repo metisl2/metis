@@ -114,6 +114,17 @@ fn verify_records(manifest: &str, commitments: &str, records: &str) {
             && manifest["Economics"]["SlashBPS"].as_u64().unwrap() <= 10_000
     );
     let principal = manifest["Migration"]["Principals"].as_array();
+    // Independent expectations for the two controlled E41 packages.
+    // Initial FIFO entries follow import order, unlike the deferred heap.
+    let (rights, fifo, heap): (&[(u64, u64)], &[u64], &[u64]) = if reg.is_empty() {
+        (
+            &[(0, 9), (0, 4), (0, 6), (0, 1), (0, 2), (1, 4)],
+            &[1, 4],
+            &[3, 5, 2, 6],
+        )
+    } else {
+        (&[(0, 9), (1, 4)], &[1], &[2])
+    };
     let pending: Vec<_> = (0..count)
         .map(|i| {
             principal
@@ -233,8 +244,13 @@ fn verify_records(manifest: &str, commitments: &str, records: &str) {
                 ];
                 assert_eq!(value, words(&custody));
                 if manifest.get("Migration").is_some() {
-                    assert_eq!(custody.iter().sum::<u64>(), 22_044);
-                    assert_eq!(manifest["LiquidGwei"], 999_998_956);
+                    let (funding, liquid) = if reg.is_empty() {
+                        (22_057, 999_998_943)
+                    } else {
+                        (22_044, 999_998_956)
+                    };
+                    assert_eq!(custody.iter().sum::<u64>(), funding);
+                    assert_eq!(manifest["LiquidGwei"], liquid);
                 }
             }
             10 => assert_eq!(value, count.checked_sub(1).unwrap().to_le_bytes()),
@@ -244,18 +260,22 @@ fn verify_records(manifest: &str, commitments: &str, records: &str) {
                 let entity = p["Entity"].as_u64().unwrap();
                 let amount = p["AmountGwei"].as_u64().unwrap();
                 let mature = p["MatureAt"].as_u64().unwrap();
-                // Only the first right is already queued at the migration anchor.
-                let queued = if seq == 1 {
-                    manifest["ExecutionGenesisHeight"].as_u64().unwrap()
-                } else {
-                    0
-                };
-                assert_eq!((entity, amount), [(0, 9), (1, 4)][(seq - 1) as usize]);
+                let position = fifo.iter().position(|&s| s == seq);
+                assert_eq!(
+                    position.is_some(),
+                    mature
+                        <= manifest["Migration"]["SourceFinalTimestamp"]
+                            .as_u64()
+                            .unwrap()
+                );
+                let queued = if position.is_some() { 41 } else { 0 };
+                let index = position.unwrap_or_default() as u64;
+                assert_eq!((entity, amount), rights[(seq - 1) as usize]);
                 assert_eq!(
                     value,
                     [
                         bytes(&p["ID"]),
-                        words(&[seq, entity, amount, mature, queued, 0, 0, 0, 0, 0]),
+                        words(&[seq, entity, amount, mature, queued, 0, 0, index, 0, 0]),
                         vec![2, 3],
                         bytes(&p["Applicant"]),
                         bytes(&p["Recipient"]),
@@ -264,11 +284,16 @@ fn verify_records(manifest: &str, commitments: &str, records: &str) {
                     .concat()
                 );
             }
-            19 => assert_eq!(value, words(&[1])),
-            20 => assert_eq!(
-                value,
-                words(&[principal.unwrap()[1]["MatureAt"].as_u64().unwrap(), 2])
-            ),
+            19 | 20 => {
+                let index = u64::from_le_bytes(key.as_slice().try_into().unwrap()) as usize;
+                if ns == 19 {
+                    assert_eq!(value, words(&[fifo[index]]));
+                } else {
+                    let seq = heap[index];
+                    let p = &principal.unwrap()[(seq - 1) as usize];
+                    assert_eq!(value, words(&[p["MatureAt"].as_u64().unwrap(), seq]));
+                }
+            }
             31 => {
                 let i = u64::from_le_bytes(value.as_slice().try_into().unwrap());
                 assert_eq!(key, key_id(&members[i as usize]));
@@ -354,9 +379,11 @@ fn verify_records(manifest: &str, commitments: &str, records: &str) {
         for seq in 1..=principals.len() as u64 {
             assert!(namespaces.remove(&(18, seq.to_le_bytes().to_vec())));
         }
-        // The controlled vector has one immediately payable and one deferred principal.
-        for ns in [19, 20] {
-            assert!(namespaces.remove(&(ns, 0u64.to_le_bytes().to_vec())));
+        assert_eq!(principals.len(), rights.len());
+        for (ns, items) in [(19, fifo), (20, heap)] {
+            for index in 0..items.len() as u64 {
+                assert!(namespaces.remove(&(ns, index.to_le_bytes().to_vec())));
+            }
         }
     }
     assert!(namespaces.is_empty());

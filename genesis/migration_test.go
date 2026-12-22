@@ -134,6 +134,19 @@ func checkFinalizedMigration(t *testing.T, allExiting bool) {
 	}
 	ref.ToolVersion = ref.ToolCommit
 	ref.Principals = []MigrationPrincipal{{ID: crypto.Keccak256Hash([]byte("historic accepted principal")), Entity: 0, Applicant: legacyHolder, Recipient: m.TreasuryOwner, AmountGwei: 9, MatureAt: ref.SourceFinalTimestamp}}
+	if allExiting {
+		// Keep two historical entities. Entity zero also has an earlier
+		// already-due item, equal maturities and a later item submitted first.
+		for _, p := range []struct {
+			name       string
+			amount, at uint64
+		}{
+			{"last", 4, ref.SourceFinalTimestamp + 50}, {"tie one", 6, ref.SourceFinalTimestamp + 20},
+			{"already due", 1, ref.SourceFinalTimestamp - 1}, {"tie two", 2, ref.SourceFinalTimestamp + 20},
+		} {
+			ref.Principals = append(ref.Principals, MigrationPrincipal{ID: crypto.Keccak256Hash([]byte(p.name)), Entity: 0, Applicant: legacyHolder, Recipient: m.TreasuryOwner, AmountGwei: p.amount, MatureAt: p.at})
+		}
+	}
 	ref.Principals = append(ref.Principals, MigrationPrincipal{ID: crypto.Keccak256Hash([]byte("later principal")), Entity: 1, Applicant: legacyHolder, Recipient: m.FeeLedgerOwner, AmountGwei: 4, MatureAt: ref.SourceFinalTimestamp + 3600})
 	for j := range m.Sequencers {
 		m.LiquidGwei += m.Sequencers[j].BidBalanceGwei
@@ -143,7 +156,14 @@ func checkFinalizedMigration(t *testing.T, allExiting bool) {
 	for _, p := range ref.Principals {
 		principal += p.AmountGwei
 	}
-	if principal != 13 {
+	type migrationTotals struct {
+		principal, memberZero, due, deferred, funding, liquid uint64
+	}
+	want := migrationTotals{principal: 13, memberZero: 9, due: 1, deferred: 1, funding: 22_044, liquid: 999_998_956}
+	if allExiting {
+		want = migrationTotals{principal: 26, memberZero: 22, due: 2, deferred: 4, funding: 22_057, liquid: 999_998_943}
+	}
+	if principal != want.principal {
 		t.Fatal(principal)
 	}
 	m.LiquidGwei -= principal
@@ -295,7 +315,7 @@ func checkFinalizedMigration(t *testing.T, allExiting bool) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if initial.Custody.UnpaidPrincipalGwei != 13 || initial.ConsumedSequence != 2 || initial.Ledger.Meta.Tail != 1 || initial.Ledger.HeapSize != 1 || initial.Members[0].PendingGwei != 9 {
+	if initial.Custody.UnpaidPrincipalGwei != want.principal || initial.ConsumedSequence != want.due+want.deferred || initial.Ledger.Meta.Tail != want.due || initial.Ledger.HeapSize != want.deferred || initial.Members[0].PendingGwei != want.memberZero {
 		t.Fatalf("migrated principal at the timestamp boundary: %+v", initial.NativeConfig)
 	}
 	historical := initial.Members[1]
@@ -303,7 +323,7 @@ func checkFinalizedMigration(t *testing.T, allExiting bool) {
 	if allExiting {
 		wantRegistered = nil
 	}
-	if !initial.HasSequencerIndex || initial.LastSequencerIndex != 1 || !slices.Equal(initial.Registered, wantRegistered) || historical.ActiveGwei != 999 || funding != 22044 || m.LiquidGwei != 999998956 || !historical.Exiting || historical.Exited || historical.PendingGwei != 4 {
+	if !initial.HasSequencerIndex || initial.LastSequencerIndex != 1 || !slices.Equal(initial.Registered, wantRegistered) || historical.ActiveGwei != 999 || funding != want.funding || m.LiquidGwei != want.liquid || !historical.Exiting || historical.Exited || historical.PendingGwei != 4 {
 		t.Fatalf("historical bond discipline differs: %+v", historical)
 	}
 	if err := initial.RestoreCommitments(); err != nil || common.Hash(initial.Tree.Root()) != img.Commitments.ConsensusStateRoot {

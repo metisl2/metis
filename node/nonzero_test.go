@@ -168,46 +168,60 @@ func checkNonzeroLifecycle(t *testing.T, img *genesis.Image, network string) {
 func TestLegacyValidatorRecovery(t *testing.T) {
 	img, network := testgenesis.MigrationFrom(t, "../spec/testvectors/migration/all-exiting")
 	f := newRequestNodes(t, img)
-	if f.n.head.E != 41 || f.n.head.H != 0 || len(f.n.native.Registered) != 0 || !f.n.native.HasSequencerIndex || f.n.native.LastSequencerIndex != 1 || f.n.native.Custody.UnpaidPrincipalGwei != 13 {
+	if f.n.head.E != 41 || f.n.head.H != 0 || len(f.n.native.Registered) != 0 || !f.n.native.HasSequencerIndex || f.n.native.LastSequencerIndex != 1 || f.n.native.Custody.UnpaidPrincipalGwei != 26 ||
+		f.n.native.Members[0].PendingGwei != 22 || f.n.native.Members[1].PendingGwei != 4 {
 		t.Fatal("migration lost historical registry or principal")
 	}
-	second := requestAt(t, f.replica.native, 2)
+	last := requestAt(t, f.replica.native, 6)
 	firstPayment := f.selfBuild()
-	if f.n.head.E != 42 || f.n.native.Custody.UnpaidPrincipalGwei != 4 {
+	if f.n.head.E != 42 || f.n.native.Custody.UnpaidPrincipalGwei != 16 || f.n.native.Members[0].PendingGwei != 12 {
 		t.Fatal("first Validator payment")
 	}
 	restored, snapshot := restoreSnapshotAtHead(t, f.replica, firstPayment.Header)
-	if len(snapshot.Members) != 2 || len(restored.native.Registered) != 0 || restored.native.Custody.UnpaidPrincipalGwei != 4 ||
-		requestAt(t, restored.native, 1).Status != state.Paid || requestAt(t, restored.native, 2) != second {
+	owner, ok, err := restored.native.MemberAt(0)
+	if err != nil || !ok || owner.PendingGwei != 12 {
+		t.Fatal("snapshot lost the first member's remaining 12 Gwei", owner.PendingGwei, err)
+	}
+	if len(snapshot.Members) != 2 || len(restored.native.Registered) != 0 || restored.native.Custody.UnpaidPrincipalGwei != 16 ||
+		requestAt(t, restored.native, 1).Status != state.Paid ||
+		requestAt(t, restored.native, 4).Status != state.Paid || requestAt(t, restored.native, 6) != last {
 		t.Fatal("snapshot lost retired members or outstanding principal")
 	}
-	f.clock = testClock(second.MatureAt)
-	f.selfBuild()
-	f.selfBuild()
-	f.selfBuild()
-	for _, step := range f.steps[1:] {
-		if err := restored.Import(t.Context(), step.Record); err != nil {
+	f.clock = testClock(last.MatureAt)
+	for i := 1; i < 4; i++ {
+		f.selfBuild()
+		if err := restored.Import(t.Context(), f.steps[i].Record); err != nil {
 			t.Fatal(err)
 		}
+		if restored.Head() != f.n.Head() {
+			t.Fatalf("H%d diverged after snapshot", i+1)
+		}
 	}
-	if restored.Head() != f.n.Head() || restored.native.Custody.UnpaidPrincipalGwei != 0 {
-		t.Fatal("principal repayment diverged after snapshot")
+	// Payment order is FIFO for already due items, then maturity and
+	// sequence for requests moved from the heap on the previous block.
+	treasury := common.HexToAddress("0xe1ab8145f7e55dc933d51a18c793f901a3a0b276")
+	fees := common.HexToAddress("0xf1f6619b38a98d6de0800f1defc0a6399eb6d30c")
+	want := [][]struct {
+		seq, entity, amount uint64
+		recipient           common.Address
+	}{
+		{{1, 0, 9, treasury}, {4, 0, 1, treasury}},
+		nil,
+		{{3, 0, 6, treasury}, {5, 0, 2, treasury}, {2, 0, 4, treasury}, {6, 1, 4, fees}},
+		nil,
 	}
+	var index uint64
 	for i, step := range f.steps {
-		if i == 1 || i == 3 {
-			if len(step.Withdrawals) != 0 {
-				t.Fatal("premature or repeated payment", i+1)
+		if len(step.Withdrawals) != len(want[i]) {
+			t.Fatalf("H%d payments: got %d, want %d", i+1, len(step.Withdrawals), len(want[i]))
+		}
+		for j, item := range want[i] {
+			payment := step.Withdrawals[j]
+			if payment.Index != index || payment.Validator != item.entity || payment.Amount != item.amount || payment.Address != item.recipient ||
+				requestAt(t, restored.native, item.seq).QueuePosition != index {
+				t.Fatalf("H%d request %d: incorrect payment %+v", i+1, item.seq, payment)
 			}
-			continue
-		}
-		index := i / 2
-		if len(step.Withdrawals) != 1 {
-			t.Fatalf("H%d missing withdrawal", i+1)
-		}
-		payment := step.Withdrawals[0]
-		recipient := common.HexToAddress([]string{"0xe1ab8145f7e55dc933d51a18c793f901a3a0b276", "0xf1f6619b38a98d6de0800f1defc0a6399eb6d30c"}[index])
-		if payment.Index != uint64(index) || payment.Validator != uint64(index) || payment.Amount != []uint64{9, 4}[index] || payment.Address != recipient {
-			t.Fatalf("incorrect payment %+v", payment)
+			index++
 		}
 	}
 	dir := t.TempDir()
@@ -233,10 +247,10 @@ func TestLegacyValidatorRecovery(t *testing.T) {
 			t.Error(err)
 		}
 	}()
-	if n.head != f.n.head || n.native.Custody.UnpaidPrincipalGwei != 0 || n.native.Ledger.Meta.NextIndex != 2 || n.native.LastSequencerIndex != 1 {
+	if n.head != f.n.head || n.native.Custody.UnpaidPrincipalGwei != 0 || n.native.Ledger.Meta.NextIndex != 6 || n.native.LastSequencerIndex != 1 {
 		t.Fatal("reopened migration diverged")
 	}
-	for seq := uint64(1); seq <= 2; seq++ {
+	for seq := uint64(1); seq <= 6; seq++ {
 		if requestAt(t, n.native, seq).Status != state.Paid {
 			t.Fatal("lost payment", seq)
 		}
@@ -259,14 +273,14 @@ func TestLegacyValidatorRecovery(t *testing.T) {
 	txs := f.creationTransactions(1, f.n.native.MinBond)
 	nextKey := fixtureFor(next).key
 	f.selfBuild(append(txs, f.tx(4, n.frozen.Hub, 0, "appointValidator", beneficiary, f.revealPayment(4, f.keyID(testkeys.PublicKey(nextKey)))))...)
-	for _, proof := range []revealFixture{f.reveal(3, fixtureFor(first).key), f.reveal(4, nextKey)} {
+	for _, proof := range []revealFixture{f.reveal(7, fixtureFor(first).key), f.reveal(8, nextKey)} {
 		if ok, err := f.admitKeyReveal(proof); err != nil || !ok {
 			t.Fatal("joint activation", err)
 		}
 	}
 	outgoing := f.selfBuild()
-	created := requestAt(t, n.native, 3)
-	if created.Status != state.Accepted || created.Entity != 2 || n.native.LastSequencerIndex != 2 || len(n.native.Registered) != 1 || n.native.Registered[0] != 2 || requestAt(t, n.native, 4).Status != state.Accepted || outgoing.BuildContext().ValidatorKeyID != f.val.Key().ID(protocol.NetworkInstanceID(img.NetworkInstanceID())) {
+	created := requestAt(t, n.native, 7)
+	if created.Status != state.Accepted || created.Entity != 2 || n.native.LastSequencerIndex != 2 || len(n.native.Registered) != 1 || n.native.Registered[0] != 2 || requestAt(t, n.native, 8).Status != state.Accepted || outgoing.BuildContext().ValidatorKeyID != f.val.Key().ID(protocol.NetworkInstanceID(img.NetworkInstanceID())) {
 		t.Fatal("incorrect re-registration or Validator handover")
 	}
 	client := f.rpcClient()
