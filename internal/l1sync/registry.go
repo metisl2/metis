@@ -80,10 +80,20 @@ func CollectRegistry(parent context.Context, path, dir string, image *genesis.Im
 	}
 }
 
+// FinalizedAccepted pairs the independently verified endpoint with the image
+// that authorized its deployment and history. Only retain the evidence on disk.
+type FinalizedAccepted struct {
+	image  *genesis.Image
+	record checkpoint.VerifiedAccepted
+}
+
+func (f FinalizedAccepted) Record() checkpoint.VerifiedAccepted { return f.record }
+func (f FinalizedAccepted) Image() *genesis.Image               { return f.image }
+
 // NativeAccepted authenticates a retained endpoint without relying on RPC,
 // a wallet submission, an installed L2 tip or a task status.
-func NativeAccepted(path, dir string, image *genesis.Image, id, cp common.Hash) (checkpoint.VerifiedAccepted, error) {
-	var empty checkpoint.VerifiedAccepted
+func NativeAccepted(path, dir string, image *genesis.Image, id, cp common.Hash) (FinalizedAccepted, error) {
+	var empty FinalizedAccepted
 	r, err := readRoute(path, image)
 	if err != nil {
 		return empty, err
@@ -93,7 +103,10 @@ func NativeAccepted(path, dir string, image *genesis.Image, id, cp common.Hash) 
 		return empty, err
 	}
 	_, target, err := index.verify(image.SourceAuthority(), r)
-	return target, err
+	if err != nil {
+		return empty, err
+	}
+	return FinalizedAccepted{image, target}, nil
 }
 
 func readNativeOpening(dir string, id, cp common.Hash) (publicationIndex, error) {

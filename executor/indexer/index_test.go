@@ -21,10 +21,27 @@ import (
 	"github.com/ethereum/go-ethereum/trie"
 
 	"github.com/metisl2/metis/executor/imt"
+	"github.com/metisl2/metis/internal/l1sync"
+	"github.com/metisl2/metis/l1source"
 	"github.com/metisl2/metis/protocol"
 	"github.com/metisl2/metis/protocol/bridge"
 	metisrpc "github.com/metisl2/metis/rpc"
 )
+
+func TestMissingFinalityCannotAdvanceIndex(t *testing.T) {
+	x, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = x.Close() }()
+	var missing l1sync.FinalizedAccepted
+	if _, err = x.SyncAccepted(t.Context(), nil, missing); err == nil || errors.Is(err, l1source.ErrFinalityConflict) {
+		t.Fatalf("missing evidence must not authorize catch-up or freeze publication: %v", err)
+	}
+	if err = (Snapshot{}).MatchFinalized(missing); err == nil || errors.Is(err, l1source.ErrFinalityConflict) {
+		t.Fatalf("empty evidence matched a snapshot or reported a finality conflict: %v", err)
+	}
+}
 
 type receiptCase struct {
 	metisOutbox

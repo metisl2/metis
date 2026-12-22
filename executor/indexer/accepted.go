@@ -11,6 +11,7 @@ import (
 	gethrpc "github.com/ethereum/go-ethereum/rpc"
 
 	"github.com/metisl2/metis/genesis"
+	"github.com/metisl2/metis/internal/l1sync"
 	"github.com/metisl2/metis/l1source"
 	"github.com/metisl2/metis/l1source/checkpoint"
 	"github.com/metisl2/metis/protocol"
@@ -27,7 +28,11 @@ func (s Snapshot) MatchAccepted(a checkpoint.VerifiedAccepted) error {
 
 // MatchFinalized is only for independently verified native evidence. A
 // tentative L1 branch may disagree with the index without freezing archival.
-func (s Snapshot) MatchFinalized(a checkpoint.VerifiedAccepted) error {
+func (s Snapshot) MatchFinalized(final l1sync.FinalizedAccepted) error {
+	if final.Image() == nil {
+		return errors.New("missing finalized Accepted evidence")
+	}
+	a := final.Record()
 	if err := s.MatchAccepted(a); err != nil {
 		return fmt.Errorf("%w at H%d (indexed %s, Accepted %s): %w", l1source.ErrFinalityConflict, a.H, s.Head.BlockID, a.BlockID, err)
 	}
@@ -76,8 +81,12 @@ func acceptedHeaders(ctx context.Context, archive *gethrpc.Client, image *genesi
 }
 
 // SyncAccepted fills the range above an installed primary cursor using an
-// independently authenticated concrete Accepted. The caller verifies finality.
-func (x *Index) SyncAccepted(ctx context.Context, image *genesis.Image, archive *gethrpc.Client, target checkpoint.VerifiedAccepted) (Snapshot, error) {
+// endpoint authenticated from a finalized registration and its history.
+func (x *Index) SyncAccepted(ctx context.Context, archive *gethrpc.Client, final l1sync.FinalizedAccepted) (Snapshot, error) {
+	image, target := final.Image(), final.Record()
+	if image == nil {
+		return Snapshot{}, errors.New("missing finalized Accepted evidence")
+	}
 	x.metisMu.Lock()
 	defer x.metisMu.Unlock()
 	p, err := x.cursor()
@@ -89,7 +98,7 @@ func (x *Index) SyncAccepted(ctx context.Context, image *genesis.Image, archive 
 		if err != nil {
 			return s, err
 		}
-		return s, s.MatchFinalized(target)
+		return s, s.MatchFinalized(final)
 	}
 	if archive == nil {
 		return p.Snapshot, errors.New("verified Archive required above primary CommonHead")
@@ -108,11 +117,12 @@ func (x *Index) SyncAccepted(ctx context.Context, image *genesis.Image, archive 
 	if err != nil {
 		return p.Snapshot, err
 	}
-	return x.applyAcceptedRange(ctx, image, archive, p, heads, target)
+	return x.applyAcceptedRange(ctx, archive, p, heads, final)
 }
 
-func (x *Index) applyAcceptedRange(ctx context.Context, image *genesis.Image, archive *gethrpc.Client, p position, heads []protocol.Head, target checkpoint.VerifiedAccepted) (Snapshot, error) {
-	source := metisSource(image)
+func (x *Index) applyAcceptedRange(ctx context.Context, archive *gethrpc.Client, p position, heads []protocol.Head, final l1sync.FinalizedAccepted) (Snapshot, error) {
+	source := metisSource(final.Image())
+	target := final.Record()
 	for i, h := range slices.Backward(heads) {
 		b, err := readOutboxBlock(ctx, archive, hexutil.Uint64(h.H))
 		if err != nil {
@@ -139,5 +149,5 @@ func (x *Index) applyAcceptedRange(ctx context.Context, image *genesis.Image, ar
 			return Snapshot{}, err
 		}
 	}
-	return p.Snapshot, p.MatchFinalized(target)
+	return p.Snapshot, p.MatchFinalized(final)
 }

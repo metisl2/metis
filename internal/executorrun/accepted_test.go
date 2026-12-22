@@ -20,16 +20,50 @@ import (
 	"github.com/ethereum/go-ethereum/crypto"
 	gethrpc "github.com/ethereum/go-ethereum/rpc"
 
+	"github.com/ethereum/go-ethereum/common/hexutil"
+
 	"github.com/metisl2/metis/executor/indexer"
 	"github.com/metisl2/metis/executor/publication"
 	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/jsonfile"
+	"github.com/metisl2/metis/internal/l1sync"
 	"github.com/metisl2/metis/l1source"
-	"github.com/metisl2/metis/l1source/checkpoint"
 	metisnode "github.com/metisl2/metis/node"
+	"github.com/metisl2/metis/protocol"
 	metisrpc "github.com/metisl2/metis/rpc"
 	"github.com/metisl2/metis/txpool"
 )
+
+// Change one response from the archive while retaining the genuine finality
+// evidence. Corrupting a copy of the verified record can no longer drive sync.
+type alteredArchive struct {
+	source *gethrpc.Client
+	height uint64
+	change string
+}
+
+func (a alteredArchive) GetOutboxHistoryHeader(ctx context.Context, height hexutil.Uint64) (*protocol.ResultHeader, error) {
+	var h *protocol.ResultHeader
+	err := a.source.CallContext(ctx, &h, "metis_getOutboxHistoryHeader", height)
+	if err == nil && h != nil && uint64(height) == a.height && a.change == "ancestry" {
+		h.BodyRoot[0] ^= 1
+	}
+	return h, err
+}
+
+func (a alteredArchive) GetOutboxBlock(ctx context.Context, height hexutil.Uint64) (*metisrpc.OutboxBlock, error) {
+	var b *metisrpc.OutboxBlock
+	err := a.source.CallContext(ctx, &b, "metis_getOutboxBlock", height)
+	if err == nil && b != nil && uint64(height) == a.height {
+		switch a.change {
+		case "execution":
+			b.Head.ExecutionRoot[0] ^= 1
+		case "checkpoint":
+			b.Requests = append(b.Requests, []byte{protocol.OutboxRequestType, 0})
+		}
+	}
+	return b, err
+}
 
 // Exercise the actual retained Accepted evidence and two independent installed nodes.
 func TestAcceptedAbovePrimary(t *testing.T) {
@@ -50,7 +84,7 @@ func TestAcceptedAbovePrimary(t *testing.T) {
 		t.Fatal(err)
 	}
 	var d readyEvidence
-	var target checkpoint.VerifiedAccepted
+	var final l1sync.FinalizedAccepted
 	for _, p := range files {
 		names := strings.Split(filepath.Base(p), ".")
 		data, err := jsonfile.Read[struct{ Height uint64 }](p)
@@ -62,10 +96,11 @@ func TestAcceptedAbovePrimary(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got.Outbox.Count > 0 && got.H > d.Height {
-			d, target = next, got
+		if got.Record().Outbox.Count > 0 && got.Record().H > d.Height {
+			d, final = next, got
 		}
 	}
+	target := final.Record()
 	if target.H == 0 {
 		t.Fatal("missing nonempty Accepted record")
 	}
@@ -123,38 +158,41 @@ func TestAcceptedAbovePrimary(t *testing.T) {
 	if ready, err := installedForLive(x, target); err != nil || ready {
 		t.Fatal("live Accepted crossed uninstalled history", ready, err)
 	}
-	wrong := target
-	wrong.BlockID[0] ^= 1
-	if _, err = x.SyncAccepted(t.Context(), image, archive, wrong); err == nil || errors.Is(err, l1source.ErrFinalityConflict) {
-		t.Fatal("unauthenticated ancestry must fail without freezing publication", err)
+	for _, change := range []string{"ancestry", "execution", "checkpoint"} {
+		server := gethrpc.NewServer()
+		if err := server.RegisterName("metis", alteredArchive{archive, target.H, change}); err != nil {
+			t.Fatal(err)
+		}
+		client := gethrpc.DialInProc(server)
+		_, err := x.SyncAccepted(t.Context(), client, final)
+		client.Close()
+		server.Stop()
+		if err == nil || errors.Is(err, l1source.ErrFinalityConflict) {
+			t.Fatalf("%s mismatch must fail without freezing publication: %v", change, err)
+		}
+		missing := target.H
+		if change == "ancestry" {
+			missing = lagHead + 1
+		}
+		if _, err = x.At(missing); !errors.Is(err, pebble.ErrNotFound) {
+			t.Fatalf("%s: installed unauthenticated height %d: %v", change, missing, err)
+		}
 	}
-	if _, err = x.At(lagHead + 1); !errors.Is(err, pebble.ErrNotFound) {
-		t.Fatal("unverified archive mutated cursor", err)
-	}
-	wrong = target
-	wrong.ExecutionRoot[0] ^= 1
-	if _, err = x.SyncAccepted(t.Context(), image, archive, wrong); err == nil {
-		t.Fatal("accepted wrong postAnchor")
-	}
-	wrongCheckpoint := target
-	wrongCheckpoint.Outbox.Root[0] ^= 1
-	if _, err = x.SyncAccepted(t.Context(), image, archive, wrongCheckpoint); err == nil || errors.Is(err, l1source.ErrFinalityConflict) {
-		t.Fatal("archive mismatch must reject the endpoint before installation", err)
-	}
-	if _, err = x.At(target.H); !errors.Is(err, pebble.ErrNotFound) {
-		t.Fatal("archive installed a mismatched Accepted checkpoint", err)
-	}
-	got, err := x.SyncAccepted(t.Context(), image, archive, target)
+	got, err := x.SyncAccepted(t.Context(), archive, final)
 	if err != nil || got.MatchAccepted(target) != nil {
 		t.Fatal(got, err)
 	}
 	if ready, err := installedForLive(x, target); err != nil || !ready {
 		t.Fatal("verified Archive prefix did not make the endpoint eligible", err)
 	}
+	wrong := target
+	wrong.ExecutionRoot[0] ^= 1
 	if ready, e := installedForLive(x, wrong); ready || e == nil || errors.Is(e, l1source.ErrFinalityConflict) {
 		t.Errorf("live mismatch must wait without halting native publication: %t %v", ready, e)
 	}
-	if _, e := demandSnapshot(t.Context(), proofConfig{}, image, x, wrong); !errors.Is(e, l1source.ErrFinalityConflict) {
+	different := got
+	different.Head.ExecutionRoot[0] ^= 1
+	if e := different.MatchFinalized(final); !errors.Is(e, l1source.ErrFinalityConflict) {
 		t.Errorf("native mismatch did not stop publication: %v", e)
 	}
 	if _, err = x.Envelope(target.Outbox.Identity, 0); err != nil {

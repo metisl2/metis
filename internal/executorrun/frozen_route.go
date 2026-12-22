@@ -25,11 +25,11 @@ func (c proofConfig) routeWork() string {
 }
 
 // The checkpoint is a witness for archival eligibility, not part of a RootRef.
-func nativeRecord(work string, image *genesis.Image, id common.Hash) (checkpoint.VerifiedAccepted, error) {
+func nativeRecord(work string, image *genesis.Image, id common.Hash) (l1sync.FinalizedAccepted, error) {
 	dir := filepath.Join(work, "accepted-finality")
 	names, err := filepath.Glob(filepath.Join(dir, id.Hex()+".*.evidence.json"))
 	if err != nil {
-		return checkpoint.VerifiedAccepted{}, err
+		return l1sync.FinalizedAccepted{}, err
 	}
 	var faults []error
 	for _, name := range names {
@@ -43,7 +43,7 @@ func nativeRecord(work string, image *genesis.Image, id common.Hash) (checkpoint
 		}
 		faults = append(faults, err)
 	}
-	return checkpoint.VerifiedAccepted{}, errors.Join(append(faults, fmt.Errorf("missing authenticated Accepted evidence for %s", id))...)
+	return l1sync.FinalizedAccepted{}, errors.Join(append(faults, fmt.Errorf("missing authenticated Accepted evidence for %s", id))...)
 }
 
 func frozenRoute(work string, image *genesis.Image) publication.RouteCheck {
@@ -52,13 +52,13 @@ func frozenRoute(work string, image *genesis.Image) publication.RouteCheck {
 		if err != nil {
 			return err
 		}
-		if post.H != f.Snapshot.Head.H {
+		if post.Record().H != f.Snapshot.Head.H {
 			return errors.New("staged height differs from verified Accepted")
 		}
 		if err = f.Snapshot.MatchFinalized(post); err != nil {
 			return err
 		}
-		return verifyFrozen(image, post, f)
+		return verifyFrozen(image, post.Record(), f)
 	}
 }
 

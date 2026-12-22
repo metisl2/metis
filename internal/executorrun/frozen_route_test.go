@@ -48,10 +48,11 @@ func TestFrozenRouteAtFinalizedDeployment(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.Record = read("v1/accepted/" + f.Proof.AcceptedID.Hex() + "/record.bin")
-	post, err := nativeRecord(work, image, f.Proof.AcceptedID)
+	final, err := nativeRecord(work, image, f.Proof.AcceptedID)
 	if err != nil {
 		t.Fatal(err)
 	}
+	post := final.Record()
 	f.Snapshot = indexer.Snapshot{Head: protocol.Head{H: post.H, E: post.E, BlockID: post.BlockID, ConsensusRoot: post.ConsensusRoot, ExecutionRoot: post.ExecutionRoot, ExecutionHash: post.ExecutionHash}, Checkpoint: post.Outbox}
 	check := frozenRoute(work, image)
 	if err := check(t.Context(), f); err != nil {

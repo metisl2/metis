@@ -90,7 +90,7 @@ func TestReplayCheckpointAcceptedOutput(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		want.Verified = record
+		want.Verified = record.Record()
 		registered, err := jsonfile.Read[checkpoint.Registration](filepath.Join(proofs, want.Checkpoint.Hex()+".registration.json"))
 		if err != nil {
 			t.Fatal(err)

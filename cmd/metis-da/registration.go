@@ -44,7 +44,7 @@ func registrationCommand() *cobra.Command {
 		if err != nil {
 			return err
 		}
-		return json.NewEncoder(cmd.OutOrStdout()).Encode(record)
+		return json.NewEncoder(cmd.OutOrStdout()).Encode(record.Record())
 	}}
 	f := cmd.Flags()
 	f.StringVar(&work, "work", "", "Deployment route and approved L1 authority directory")
