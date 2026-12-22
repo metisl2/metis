@@ -299,6 +299,7 @@ func TestSnapshotHistoricalAcceptedIDConflict(t *testing.T) {
 	if err != nil || fromSnapshot.DAFinalized != nil || fromSnapshot.Safe != nil || fromSnapshot.Finalized == nil || *fromSnapshot.Finalized != base.Head {
 		t.Fatalf("snapshot must only establish its own finalized anchor: %+v, %v", fromSnapshot, err)
 	}
+	checkSnapshotAccepted(t, n, base, tip)
 	other := common.Hash{4}
 	view := protocol.SettlementFacts{Network: n.image.NetworkInstanceID(), Genesis: n.image.Commitments.GenesisBlockID, Instance: base.Trust.Route.Instance, CanonicalView: common.Hash{1}, SafeView: common.Hash{2}, Finalized: new(tip.BlockAnchor()), FinalizedID: common.Hash{5}, FinalizedRecords: []protocol.FinalizedRange{{ID: other, Head: base.Head.BlockAnchor()}}}
 	raw, err := json.Marshal(view)
@@ -311,6 +312,50 @@ func TestSnapshotHistoricalAcceptedIDConflict(t *testing.T) {
 	evidence, err := storage.ReadConflictEvidence(n.cl)
 	if err != nil || !bytes.Equal(evidence, raw) {
 		t.Fatalf("expected original conflicting view as evidence: %v", err)
+	}
+}
+
+func checkSnapshotAccepted(t *testing.T, n *Node, base *installedBase, tip protocol.Head) {
+	t.Helper()
+	wrong := tip.BlockAnchor()
+	wrong.BlockID[0] ^= 1
+	later := protocol.Head{H: tip.H + 1, BlockID: common.Hash{6}}
+	for _, tc := range []struct {
+		name     string
+		observed *protocol.BlockAnchor
+		outbox   *protocol.OutboxCheckpoint
+		want     *protocol.Head
+		id       common.Hash
+	}{
+		{"absent", nil, nil, &base.Head, base.Trust.AcceptedID},
+		{"older", &protocol.BlockAnchor{H: base.Head.H - 1}, nil, &base.Head, base.Trust.AcceptedID},
+		{"matched", new(tip.BlockAnchor()), nil, &tip, common.Hash{5}},
+		{"other block", &wrong, nil, nil, common.Hash{}},
+		{"other Outbox", new(tip.BlockAnchor()), &protocol.OutboxCheckpoint{Present: true, Count: 1}, nil, common.Hash{}},
+		{"ahead", new(later.BlockAnchor()), nil, &later, common.Hash{5}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			v := protocol.SettlementFacts{Network: n.image.NetworkInstanceID(), Genesis: n.image.Commitments.GenesisBlockID, Instance: base.Trust.Route.Instance, CanonicalView: common.Hash{1}, Accepted: tc.observed, AcceptedOutbox: tc.outbox}
+			if tc.observed != nil {
+				v.AcceptedID = common.Hash{5}
+			}
+			if err := n.PublishSettlement(v); err != nil {
+				t.Fatal(err)
+			}
+			got, err := n.History().SettlementView()
+			if err != nil || got.CanonicalView != v.CanonicalView || got.Safe != nil || got.Finalized == nil || *got.Finalized != base.Head || got.FinalizedID != base.Trust.AcceptedID || n.Halted() {
+				t.Fatalf("wrong finality: %+v %v", got, err)
+			}
+			raw, err := json.Marshal(got)
+			var wire struct{ Accepted *protocol.Head }
+			if err != nil || json.Unmarshal(raw, &wire) != nil || got.AcceptedID != tc.id || (wire.Accepted == nil) != (tc.want == nil) || tc.want != nil && *wire.Accepted != *tc.want {
+				t.Fatalf("accepted %v / %s, want %v / %s", wire.Accepted, got.AcceptedID, tc.want, tc.id)
+			}
+			tags, err := n.History().ExecutionAnchors()
+			if err != nil || tags.Safe == nil || tags.Finalized == nil || *tags.Safe != base.Head || *tags.Finalized != base.Head {
+				t.Fatalf("snapshot tags: %+v %v", tags, err)
+			}
+		})
 	}
 }
 

@@ -189,18 +189,31 @@ func (n *History) projectSettlement(view protocol.SettlementFacts, index *settle
 	if view.Finalized != nil && n.hasConsensusHeight(view.Finalized.H) && out.Finalized == nil {
 		return empty, n.haltOnSettlementConflict(view)
 	}
-	out.Accepted, err = n.projectAccepted(view.Accepted, view.AcceptedOutbox)
-	if err != nil {
-		return empty, err
+	// Apply the snapshot floor to the original observation. A newer record
+	// rejected by local history must remain absent on the diagnostic RPC.
+	switch a := view.Accepted; {
+	case n.base != nil && (a == nil || a.H < n.base.Head.H):
+		out.Accepted = n.base.Head.Observation()
+		out.AcceptedID = n.base.Trust.AcceptedID
+		out.AcceptedOutbox = nil
+	case a != nil && !n.hasConsensusHeight(a.H):
+		out.Accepted = &protocol.ObservedBlock{BlockAnchor: *a}
+	case a != nil:
+		local, err := n.projectAccepted(a, view.AcceptedOutbox)
+		if err != nil {
+			return empty, err
+		}
+		if local == nil {
+			out.AcceptedID = common.Hash{}
+			out.AcceptedOutbox = nil
+		} else {
+			out.Accepted = local.Observation()
+		}
 	}
-	if a := view.Accepted; a != nil && !n.hasConsensusHeight(a.H) {
-		// The diagnostic RPC also exposes ahead-of-Local observations.
-		out.Accepted = &protocol.Head{H: a.H, E: a.E, BlockID: a.BlockID, ConsensusRoot: a.ConsensusRoot, ExecutionHash: a.ExecutionHash, ExecutionRoot: a.ExecutionRoot}
+	if b := n.base; b != nil && (out.Finalized == nil || out.Finalized.H < b.Head.H) {
+		out.Finalized = new(b.Head)
+		out.FinalizedID = b.Trust.AcceptedID
 	}
-	if out.Accepted == nil {
-		out.AcceptedID = common.Hash{}
-	}
-	n.includeSnapshotFinality(&out)
 	if !out.DATracking {
 		out.DAFinalized = nil
 	} else {
@@ -351,27 +364,11 @@ func (n *History) snapshotView() protocol.SettlementView {
 	if n.base != nil {
 		h := n.base.Head
 		t := n.base.Trust
-		return protocol.SettlementView{Network: t.Route.Network, Instance: t.Route.Instance, Genesis: n.image.Commitments.GenesisBlockID, Accepted: &h, Finalized: &h, AcceptedID: t.AcceptedID, FinalizedID: t.AcceptedID}
+		return protocol.SettlementView{Network: t.Route.Network, Instance: t.Route.Instance, Genesis: n.image.Commitments.GenesisBlockID, Accepted: h.Observation(), Finalized: &h, AcceptedID: t.AcceptedID, FinalizedID: t.AcceptedID}
 	}
 	return protocol.SettlementView{}
 }
-func (n *History) includeSnapshotFinality(view *protocol.SettlementView) {
-	b := n.base
-	if b == nil {
-		return
-	}
-	if view.Finalized == nil || view.Finalized.H < b.Head.H {
-		h := b.Head
-		view.Finalized = &h
-		view.FinalizedID = b.Trust.AcceptedID
-	}
-	if view.Accepted == nil || view.Accepted.H < b.Head.H {
-		h := b.Head
-		view.Accepted = &h
-		view.AcceptedID = b.Trust.AcceptedID
-		view.AcceptedOutbox = nil
-	}
-}
+
 func selectInstalled(view *protocol.SettlementFacts, height uint64) {
 	// Retain the L1 observation above the local head, and select only an
 	// authenticated ancestor that can be matched against an installed commit.

@@ -29,15 +29,27 @@ func (h Head) Anchor(outbox OutboxCheckpoint) StateAnchor {
 
 // SettlementFacts is the verifier input to local history matching. Only a
 // locally opened DA endpoint already has consensus time.
-type SettlementFacts settlement[BlockAnchor]
+type SettlementFacts settlement[BlockAnchor, BlockAnchor]
+
+// ObservedBlock preserves the RPC shape without granting a remote anchor
+// the semantics of an installed Head. Time is zero until locally matched.
+type ObservedBlock struct {
+	BlockAnchor
+	Time uint64
+}
+
+func (h Head) Observation() *ObservedBlock {
+	return &ObservedBlock{BlockAnchor: h.BlockAnchor(), Time: h.Time}
+}
 
 // SettlementView is the projection for a pinned history and the RPC wire.
 // An Accepted observation above the local tip has no disclosed time.
-type SettlementView settlement[Head]
+type SettlementView settlement[Head, ObservedBlock]
 
-type settlement[T Head | BlockAnchor] struct {
+type settlement[T Head | BlockAnchor, A ObservedBlock | BlockAnchor] struct {
 	Network, Instance, Genesis, CanonicalView, SafeView common.Hash
-	Safe, Accepted, Finalized                           *T
+	Safe, Finalized                                     *T
+	Accepted                                            *A
 	DAFinalized                                         *Head `json:"daFinalized"`
 	DATracking                                          bool  `json:"-"`
 	FinalizedRecords                                    []FinalizedRange
@@ -57,14 +69,10 @@ type FinalizedRange struct {
 // MarshalJSON preserves the public Head shape of an L1 observation.
 func (r FinalizedRange) MarshalJSON() ([]byte, error) {
 	type fields FinalizedRange
-	type observed struct {
-		BlockAnchor
-		Time uint64
-	}
 	return json.Marshal(struct {
 		fields
-		Head observed
-	}{fields(r), observed{BlockAnchor: r.Head}})
+		Head ObservedBlock
+	}{fields(r), ObservedBlock{BlockAnchor: r.Head}})
 }
 
 // ExecutionAnchors holds only locally authenticated endpoints. DA coverage
