@@ -4,12 +4,11 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 
 	"github.com/ethereum/go-ethereum/accounts/abi"
 	"github.com/ethereum/go-ethereum/common"
-
-	"math"
 )
 
 const MaxBatchRanges = 32
@@ -108,7 +107,7 @@ func (b ExecutionBatch) CheckPositions() error {
 	used := make([]bool, len(b.Roots))
 	for _, part := range b.Ranges {
 		n := len(part.Envelopes)
-		if int64(part.RootIndex) >= int64(len(b.Roots)) || n == 0 || n > MaxBatchMessages-len(seen) || uint64(n-1) > math.MaxUint64-part.StartNonce {
+		if int64(part.RootIndex) >= int64(len(b.Roots)) || n == 0 || n > MaxBatchMessages-len(seen) || uint64(n)-1 > math.MaxUint64-part.StartNonce {
 			return errors.New("invalid range index or batch message interval")
 		}
 		used[part.RootIndex] = true

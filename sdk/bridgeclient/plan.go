@@ -156,17 +156,15 @@ func (t *staticTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	return t.base.RoundTrip(r)
 }
 
-func (c Client) planAt(ctx context.Context, v *ExecutionView, d bridge.SourceDomain, capacity uint64, parts []Range, payer common.Address, terms Terms, entry entryPoint) (DeliveryPlan, error) {
-	if payer == (common.Address{}) || terms.Gas == 0 || terms.MaxFeePerGas == nil || terms.MaxPriorityFeePerGas == nil ||
-		terms.MaxPriorityFeePerGas.Sign() < 0 || terms.MaxFeePerGas.Cmp(terms.MaxPriorityFeePerGas) < 0 || terms.MaxFeePerGas.BitLen() > 256 {
-		return DeliveryPlan{}, errors.New("invalid payer or EIP-1559 terms")
-	}
+// Give one invocation a private request budget. Preserve the caller's
+// transport, redirect policy and timeouts on the copied HTTP client.
+func (c Client) staticReads() (*http.Client, *staticTransport, error) {
 	if len(c.Mirrors) == 0 || c.Limits.StaticRequests <= 0 || c.Limits.CatalogPages <= 0 || c.Limits.EnvelopeBytes <= 0 {
-		return DeliveryPlan{}, errors.New("missing mirrors or static read limits")
+		return nil, nil, errors.New("missing mirrors or static read limits")
 	}
 	for _, m := range c.Mirrors {
 		if m == nil || m.Host == "" || (m.Scheme != "http" && m.Scheme != "https") {
-			return DeliveryPlan{}, errors.New("invalid static mirror")
+			return nil, nil, errors.New("invalid static mirror")
 		}
 	}
 	if c.HTTP == nil {
@@ -179,6 +177,18 @@ func (c Client) planAt(ctx context.Context, v *ExecutionView, d bridge.SourceDom
 	}
 	tr.remaining.Store(int64(c.Limits.StaticRequests))
 	client.Transport = tr
+	return &client, tr, nil
+}
+
+func (c Client) planAt(ctx context.Context, v *ExecutionView, d bridge.SourceDomain, capacity uint64, parts []Range, payer common.Address, terms Terms, entry entryPoint) (DeliveryPlan, error) {
+	if payer == (common.Address{}) || terms.Gas == 0 || terms.MaxFeePerGas == nil || terms.MaxPriorityFeePerGas == nil ||
+		terms.MaxPriorityFeePerGas.Sign() < 0 || terms.MaxFeePerGas.Cmp(terms.MaxPriorityFeePerGas) < 0 || terms.MaxFeePerGas.BitLen() > 256 {
+		return DeliveryPlan{}, errors.New("invalid payer or EIP-1559 terms")
+	}
+	client, tr, err := c.staticReads()
+	if err != nil {
+		return DeliveryPlan{}, err
+	}
 	source, err := d.Hash()
 	if err != nil {
 		return DeliveryPlan{}, err
@@ -196,12 +206,12 @@ func (c Client) planAt(ctx context.Context, v *ExecutionView, d bridge.SourceDom
 	for _, part := range parts {
 		var found selection
 		for _, origin := range c.Mirrors {
-			found, err = discoverRange(ctx, &client, origin, d, tree, part.StartNonce/capacity, part.StartNonce, part.Count, &c.Limits,
+			found, err = discoverRange(ctx, client, origin, d, tree, part.StartNonce/capacity, part.StartNonce, part.Count, &c.Limits,
 				func(ctx context.Context, ref common.Hash, p Proof) (bridge.RootProof, error) {
 					if proof, ok := roots[p.Identity]; ok {
 						return proof.proof, nil
 					}
-					proof, err := v.opening(ctx, &client, origin, p)
+					proof, err := v.opening(ctx, client, origin, p)
 					if err == nil {
 						roots[p.Identity] = authentication{ref, proof}
 					}

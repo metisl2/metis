@@ -105,7 +105,7 @@ func TestExecuteMessages(t *testing.T) {
 	if err != nil || !bytes.Equal(data, fixture.Batch.Cached) {
 		t.Fatal("cached execution calldata differs", err)
 	}
-	for _, invalid := range [][]selection{nil, {ranges[0], ranges[0]}, make([]selection, bridge.MaxBatchRanges+1), {{Proof: Proof{Envelopes: make([]hexutil.Bytes, bridge.MaxBatchMessages+1)}}}} {
+	for _, invalid := range [][]selection{nil, {ranges[0], ranges[0]}, make([]selection, bridge.MaxBatchRanges+1), {{Envelopes: make([]hexutil.Bytes, bridge.MaxBatchMessages+1)}}} {
 		if _, err = batchCalldata(invalid); err == nil {
 			t.Fatal("accepted invalid execution batch")
 		}
