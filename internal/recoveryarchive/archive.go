@@ -66,12 +66,7 @@ func Verify(ctx context.Context, image *genesis.Image, route, root string, targe
 	}
 	last := settlements[len(settlements)-1]
 	head := workspace.Head()
-	want := target.Head
-	if want.Time == 0 {
-		// The L1 StateAnchor omits the consensus timestamp.
-		want.Time = head.Time
-	}
-	if last.AcceptedID != target.ID || head != want || last.Accepted.BatchCommitment != target.BatchCommitment || target.Outbox == nil || last.Accepted.Outbox != *target.Outbox {
+	if last.AcceptedID != target.ID || head.BlockAnchor() != target.Head || last.Accepted.BatchCommitment != target.BatchCommitment || target.Outbox == nil || last.Accepted.Outbox != *target.Outbox {
 		return empty, errors.New("archive recovered a different Accepted endpoint")
 	}
 	missing, err := workspace.History().MissingReplayPublicKeys()
@@ -95,10 +90,8 @@ func RestoreSettlement(ctx context.Context, image *genesis.Image, root string, w
 		}
 	}
 	head := workspace.Head()
-	want := s.Accepted.Head
-	want.Time = head.Time
 	outbox, err := workspace.InstalledOutbox(head)
-	if err != nil || head != want || outbox != s.Accepted.Outbox {
+	if err != nil || head.Anchor(outbox) != s.Accepted.StateAnchor {
 		return errors.Join(err, errors.New("recovered endpoint differs from Accepted"))
 	}
 	return nil

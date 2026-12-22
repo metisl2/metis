@@ -220,10 +220,10 @@ func TestSettlementAcceptedDropsOrphanWhenReplacementUnavailable(t *testing.T) {
 	s := Sync{primary: primary, node: n,
 		authority: l1source.Authority{Genesis: base.Hash(), GloasEpoch: 2, Preset: l1source.Minimal}}
 	s.authority.BeaconGenesis.Time, s.authority.BeaconGenesis.Validators = 10, common.Hash{42}
-	s.view = protocol.SettlementView{Network: n.RouteAuthority().Instance, Genesis: n.Head().BlockID, Instance: common.Hash{5}}
+	s.view = protocol.SettlementFacts{Network: n.RouteAuthority().Instance, Genesis: n.Head().BlockID, Instance: common.Hash{5}}
 	s.route.FromBlock = 1
 	var record checkpoint.VerifiedAccepted
-	record.Head = protocol.Head{H: 1, BlockID: common.Hash{4}}
+	record.StateAnchor = protocol.StateAnchor{BlockAnchor: protocol.BlockAnchor{H: 1, BlockID: common.Hash{4}}}
 	if err := s.setAccepted(point(old), &record, common.Hash{6}); err != nil {
 		t.Fatal(err)
 	}

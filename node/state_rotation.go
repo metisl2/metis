@@ -71,9 +71,8 @@ func (n *History) VerifyStateCheckpoint(trust chainsnapshot.Trust, reg checkpoin
 	if err != nil {
 		return protocol.Head{}, err
 	}
-	h, err := n.Records().InstalledHeadAt(accepted.H)
-	accepted.Time = h.Time
-	if err != nil || h != accepted.Head {
+	h, match, err := n.MatchAnchor(accepted.StateAnchor)
+	if err != nil || match != AnchorMatched {
 		return protocol.Head{}, errors.Join(err, errors.New("finalized checkpoint differs from installed history"))
 	}
 	return h, nil
@@ -287,7 +286,7 @@ func (n *Node) verifyStateRotationCoverage(r *StateRotation) error {
 			continue
 		}
 		if record.ID != trust.AcceptedID {
-			return view.haltOnSettlementConflict(settlement)
+			return view.haltOnSettlementConflict(*view.settlement.current.Load())
 		}
 		covered = covered || (record.RegisteredID == trust.RegisteredID && record.HistoryVersion == trust.HistoryVersion)
 	}

@@ -160,7 +160,7 @@ func (s *durableSnapshot) head(image *genesis.Image) (protocol.Head, error) {
 	if err != nil {
 		return protocol.Head{}, err
 	}
-	return s.Base.OpenHead(image, accepted.Head)
+	return s.Base.OpenHead(image, accepted.StateAnchor)
 }
 
 // InstalledResultHeader also opens the snapshot boundary, which has no replay record.
@@ -209,7 +209,7 @@ type durableSnapshot struct {
 
 func (n *Node) installSnapshot(s *chainsnapshot.Snapshot, trust chainsnapshot.Trust) error {
 	accepted, err := s.Accepted(n.image, trust)
-	h := accepted.Head
+	h := accepted.StateAnchor
 	if err != nil {
 		return err
 	}
@@ -300,7 +300,7 @@ func (n *Node) restoreSnapshotPublicKeys(s *chainsnapshot.Snapshot) error {
 	return nil
 }
 
-func (n *Node) installExecutionSnapshot(h protocol.Head, s *chainsnapshot.Snapshot) error {
+func (n *Node) installExecutionSnapshot(h protocol.StateAnchor, s *chainsnapshot.Snapshot) error {
 	body, err := s.ExecutionBody(h, n.image.Execution.Number)
 	if err != nil {
 		return err

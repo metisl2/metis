@@ -1,11 +1,43 @@
 package protocol
 
-import "github.com/ethereum/go-ethereum/common"
+import (
+	"encoding/json"
 
-// SettlementView is the atomic output of the node's settlement verifier.
-type SettlementView struct {
+	"github.com/ethereum/go-ethereum/common"
+)
+
+// BlockAnchor identifies the block fields disclosed by Settlement. BlockID
+// binds the consensus header, but the tuple does not disclose consensus time.
+type BlockAnchor struct {
+	H, E                                                 uint64
+	BlockID, ConsensusRoot, ExecutionHash, ExecutionRoot common.Hash
+}
+
+// StateAnchor is the StateAnchor tuple authenticated by Settlement.
+type StateAnchor struct {
+	BlockAnchor
+	Outbox OutboxCheckpoint
+}
+
+func (h Head) BlockAnchor() BlockAnchor {
+	return BlockAnchor{h.H, h.E, h.BlockID, h.ConsensusRoot, h.ExecutionHash, h.ExecutionRoot}
+}
+
+func (h Head) Anchor(outbox OutboxCheckpoint) StateAnchor {
+	return StateAnchor{h.BlockAnchor(), outbox}
+}
+
+// SettlementFacts is the verifier input to local history matching. Only a
+// locally opened DA endpoint already has consensus time.
+type SettlementFacts settlement[BlockAnchor]
+
+// SettlementView is the projection for a pinned history and the RPC wire.
+// An Accepted observation above the local tip has no disclosed time.
+type SettlementView settlement[Head]
+
+type settlement[T Head | BlockAnchor] struct {
 	Network, Instance, Genesis, CanonicalView, SafeView common.Hash
-	Safe, Accepted, Finalized                           *Head
+	Safe, Accepted, Finalized                           *T
 	DAFinalized                                         *Head `json:"daFinalized"`
 	DATracking                                          bool  `json:"-"`
 	FinalizedRecords                                    []FinalizedRange
@@ -18,8 +50,21 @@ type FinalizedRange struct {
 	BatchCommitment common.Hash    `json:",omitzero"`
 	RegisteredID    common.Hash    `json:",omitzero"`
 	HistoryVersion  HistoryVersion `json:",omitzero"` // Authenticated checkpointVersions[RegisteredID].
-	Head            Head
+	Head            BlockAnchor
 	Outbox          *OutboxCheckpoint `json:",omitempty"`
+}
+
+// MarshalJSON preserves the public Head shape of an L1 observation.
+func (r FinalizedRange) MarshalJSON() ([]byte, error) {
+	type fields FinalizedRange
+	type observed struct {
+		BlockAnchor
+		Time uint64
+	}
+	return json.Marshal(struct {
+		fields
+		Head observed
+	}{fields(r), observed{BlockAnchor: r.Head}})
 }
 
 // ExecutionAnchor selects a locally installed ancestor from the verified view.

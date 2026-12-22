@@ -259,7 +259,7 @@ func TestRestoreFinalizedSettlementVersions(t *testing.T) {
 	n := openTestSettlementNode(t)
 	authority := l1source.Authority{Genesis: word(1), GloasEpoch: 12, Preset: l1source.Mainnet}
 	s := &Sync{db: db, authority: authority, route: route{rules: checkpoint.ApprovedRules(authority)}, node: n,
-		view:      protocol.SettlementView{Network: n.RouteAuthority().Instance, Genesis: n.Head().BlockID, Instance: word(2)},
+		view:      protocol.SettlementFacts{Network: n.RouteAuthority().Instance, Genesis: n.Head().BlockID, Instance: word(2)},
 		finalized: make(map[uint64]finalizedRecord)}
 	if err := s.restore(); err != nil {
 		t.Fatal(err)
@@ -271,7 +271,7 @@ func TestRestoreFinalizedSettlementVersions(t *testing.T) {
 			s.route.rules.Versions[2] = checkpoint.BeaconRules{GloasEpoch: 9, Preset: l1source.Mainnet}
 		}
 		fact := protocol.FinalizedRange{ID: word(h + 2), RegisteredID: word(h + 4), BatchCommitment: word(h + 6),
-			HistoryVersion: protocol.HistoryVersion(h), Head: protocol.Head{H: h, BlockID: word(h + 8)}, Outbox: new(protocol.OutboxCheckpoint)}
+			HistoryVersion: protocol.HistoryVersion(h), Head: protocol.BlockAnchor{H: h, BlockID: word(h + 8)}, Outbox: new(protocol.OutboxCheckpoint)}
 		anchor := l1source.Anchor{Number: h, Execution: word(h + 10)}
 		if err := s.retainFinalized(anchor, finalizedRecord{Range: fact}, finalityProof{L1: anchor}); err != nil {
 			t.Fatal(err)

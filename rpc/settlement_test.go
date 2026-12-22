@@ -61,14 +61,12 @@ func TestRecoveredSettlementRPC(t *testing.T) {
 	}
 	replayed := n.Head()
 	// StateAnchor has no timestamp. Replay recovers it from the records.
-	anchor := replayed
-	anchor.Time = 0
-	if opened.Accepted.Head != anchor {
+	if opened.Accepted.BlockAnchor != replayed.BlockAnchor() {
 		t.Fatal("publication endpoint differs from recovered head")
 	}
-	labels := protocol.SettlementView{Network: route.Network, Instance: route.Instance, Genesis: n.Records().GenesisHead().BlockID,
-		Finalized: &replayed, Accepted: &replayed, AcceptedID: opened.AcceptedID, FinalizedID: opened.AcceptedID, AcceptedOutbox: &opened.Accepted.Outbox,
-		FinalizedRecords: []protocol.FinalizedRange{{Head: replayed, ID: opened.AcceptedID, Outbox: &opened.Accepted.Outbox}}}
+	labels := protocol.SettlementFacts{Network: route.Network, Instance: route.Instance, Genesis: n.Records().GenesisHead().BlockID,
+		Finalized: new(replayed.BlockAnchor()), Accepted: new(replayed.BlockAnchor()), AcceptedID: opened.AcceptedID, FinalizedID: opened.AcceptedID, AcceptedOutbox: &opened.Accepted.Outbox,
+		FinalizedRecords: []protocol.FinalizedRange{{Head: replayed.BlockAnchor(), ID: opened.AcceptedID, Outbox: &opened.Accepted.Outbox}}}
 
 	if err := n.PublishSettlement(labels); err != nil {
 		t.Fatal(err)
@@ -169,6 +167,12 @@ func TestSettlementExecutionTags(t *testing.T) {
 		heads = append(heads, &h)
 	}
 	heads = append(heads, &protocol.Head{H: 5})
+	anchors := make([]*protocol.BlockAnchor, len(heads))
+	for i, h := range heads {
+		if h != nil {
+			anchors[i] = new(h.BlockAnchor())
+		}
+	}
 	pool, err := txpool.New(node.InstalledView, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -197,7 +201,7 @@ func TestSettlementExecutionTags(t *testing.T) {
 	}{
 		{false, 0, 0, 0}, {false, 0, 2, 0}, {true, 0, 0, 0}, {true, 0, 2, 2}, {true, 3, 2, 3}, {true, 4, 0, 4},
 	} {
-		v := protocol.SettlementView{Network: image.NetworkInstanceID(), Genesis: image.Commitments.GenesisBlockID, Instance: common.Hash{1}, DATracking: tc.enabled, DAFinalized: heads[tc.published], Finalized: heads[tc.final]}
+		v := protocol.SettlementFacts{Network: image.NetworkInstanceID(), Genesis: image.Commitments.GenesisBlockID, Instance: common.Hash{1}, DATracking: tc.enabled, DAFinalized: heads[tc.published], Finalized: anchors[tc.final]}
 		if tc.final != 0 {
 			v.FinalizedID = common.Hash{4}
 		}
@@ -229,7 +233,7 @@ func TestSettlementExecutionTags(t *testing.T) {
 		{5, 1, 1, 1, "finalizedSettlement"}, {2, 5, 2, 0, "safeSettlement"},
 	} {
 		t.Run(fmt.Sprintf("Safe%d_Final%d", tc.da, tc.final), func(t *testing.T) {
-			v := protocol.SettlementView{Network: image.NetworkInstanceID(), Genesis: image.Commitments.GenesisBlockID, Instance: common.Hash{1}, SafeView: common.Hash{2}, CanonicalView: common.Hash{3}, Safe: heads[tc.da], Finalized: heads[tc.final]}
+			v := protocol.SettlementFacts{Network: image.NetworkInstanceID(), Genesis: image.Commitments.GenesisBlockID, Instance: common.Hash{1}, SafeView: common.Hash{2}, CanonicalView: common.Hash{3}, Safe: anchors[tc.da], Finalized: anchors[tc.final]}
 			if tc.da != 0 {
 				v.SafeID = common.Hash{5}
 			}

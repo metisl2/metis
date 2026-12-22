@@ -272,8 +272,8 @@ func TestSignatureRangeAtomicRecovery(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		final := protocol.FinalizedRange{ID: common.Hash{7}, RegisteredID: common.Hash{8}, BatchCommitment: batch, Head: head, Outbox: &box}
-		if err := n.PublishSettlement(protocol.SettlementView{Network: j.NetworkInstanceID, Genesis: img.Commitments.GenesisBlockID, Instance: common.Hash{9}, Finalized: &head, FinalizedID: final.ID, FinalizedRecords: []protocol.FinalizedRange{final}}); err != nil {
+		final := protocol.FinalizedRange{ID: common.Hash{7}, RegisteredID: common.Hash{8}, BatchCommitment: batch, Head: head.BlockAnchor(), Outbox: &box}
+		if err := n.PublishSettlement(protocol.SettlementFacts{Network: j.NetworkInstanceID, Genesis: img.Commitments.GenesisBlockID, Instance: common.Hash{9}, Finalized: new(head.BlockAnchor()), FinalizedID: final.ID, FinalizedRecords: []protocol.FinalizedRange{final}}); err != nil {
 			t.Fatal(err)
 		}
 		if err := n.InstallFinalizedRange(t.Context(), da.SettledManifests{m}, nil); err != nil {

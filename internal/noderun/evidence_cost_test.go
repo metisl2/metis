@@ -57,7 +57,7 @@ func TestHistoryEvidenceCosts(t *testing.T) {
 				}
 				proofBytes = serveCostProof(t, sender, local, end)
 			}
-			var view protocol.SettlementView
+			var view protocol.SettlementFacts
 			if mode == "finalized" || mode == "mixed" {
 				start, end := 1, 3
 				if mode == "mixed" {
@@ -140,7 +140,7 @@ func serveCostProof(t *testing.T, sender, local *service, end uint64) int {
 	return len(wire)
 }
 
-func serveCostManifest(t *testing.T, sender *service, raw [][]byte, start, end int) protocol.SettlementView {
+func serveCostManifest(t *testing.T, sender *service, raw [][]byte, start, end int) protocol.SettlementFacts {
 	t.Helper()
 	id := common.Hash{1}
 	schedule := sender.image.Schedule
@@ -160,7 +160,7 @@ func serveCostManifest(t *testing.T, sender *service, raw [][]byte, start, end i
 	if err := os.WriteFile(filepath.Join(sender.retention.FinalityEvidence, batch.Hex()+".manifest.abi"), wire, 0600); err != nil {
 		t.Fatal(err)
 	}
-	view := protocol.SettlementView{Network: m.NetworkInstanceID, Genesis: sender.image.Commitments.GenesisBlockID, Instance: id}
+	view := protocol.SettlementFacts{Network: m.NetworkInstanceID, Genesis: sender.image.Commitments.GenesisBlockID, Instance: id}
 	for _, h := range []int{start - 1, end} {
 		if h == 0 {
 			continue
@@ -173,12 +173,12 @@ func serveCostManifest(t *testing.T, sender *service, raw [][]byte, start, end i
 		if err != nil {
 			t.Fatal(err)
 		}
-		f := protocol.FinalizedRange{Head: head, ID: common.Hash{byte(h)}, RegisteredID: id, Outbox: &box}
+		f := protocol.FinalizedRange{Head: head.BlockAnchor(), ID: common.Hash{byte(h)}, RegisteredID: id, Outbox: &box}
 		if h == end {
 			f.BatchCommitment = batch
 		}
 		view.FinalizedRecords = append(view.FinalizedRecords, f)
-		view.Finalized, view.FinalizedID = &head, f.ID
+		view.Finalized, view.FinalizedID = new(head.BlockAnchor()), f.ID
 	}
 	return view
 }

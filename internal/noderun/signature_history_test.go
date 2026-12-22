@@ -192,12 +192,14 @@ func TestMixedPublicHistory(t *testing.T) {
 		t.Fatal(err)
 	}
 	f := protocol.FinalizedRange{ID: common.Hash{3}, BatchCommitment: batch, RegisteredID: common.Hash{4}, Outbox: &protocol.OutboxCheckpoint{}}
-	f.Head, err = remote.node.Records().InstalledHeadAt(3)
+	observed, err := remote.node.Records().InstalledHeadAt(3)
 	if err != nil {
 		t.Fatal(err)
 	}
-	parent := protocol.FinalizedRange{ID: common.Hash{2}, RegisteredID: common.Hash{4}, Head: local.node.Head(), Outbox: &protocol.OutboxCheckpoint{}}
-	view := protocol.SettlementView{Network: j.NetworkInstanceID, Genesis: local.image.Commitments.GenesisBlockID, Instance: id, Finalized: &f.Head, FinalizedID: f.ID, FinalizedRecords: []protocol.FinalizedRange{parent, f}}
+	f.Head = observed.BlockAnchor()
+	parentHead := local.node.Head()
+	parent := protocol.FinalizedRange{ID: common.Hash{2}, RegisteredID: common.Hash{4}, Head: parentHead.BlockAnchor(), Outbox: &protocol.OutboxCheckpoint{}}
+	view := protocol.SettlementFacts{Network: j.NetworkInstanceID, Genesis: local.image.Commitments.GenesisBlockID, Instance: id, Finalized: &f.Head, FinalizedID: f.ID, FinalizedRecords: []protocol.FinalizedRange{parent, f}}
 	if err := local.node.PublishSettlement(view); err != nil {
 		t.Fatal(err)
 	}
@@ -206,7 +208,7 @@ func TestMixedPublicHistory(t *testing.T) {
 	})
 	wrong := m
 	wrong.ReplayCommitment[0] ^= 1
-	if err := local.node.InstallFinalizedRange(ctx, da.SettledManifests{wrong}, nil); err == nil || local.node.Head() != parent.Head || local.node.Halted() {
+	if err := local.node.InstallFinalizedRange(ctx, da.SettledManifests{wrong}, nil); err == nil || local.node.Head() != parentHead || local.node.Halted() {
 		t.Fatalf("unmatched manifest changed history: %v", err)
 	}
 	advance(3)
@@ -300,7 +302,7 @@ func TestMixedPublicHistory(t *testing.T) {
 	if _, err := stale.host.FetchBundle(ctx, gateway.ID, 1); err == nil {
 		t.Fatal("Gateway offered a relayed Witness as independently stored history")
 	}
-	if err := stale.syncSignatureRange(ctx, gateway.ID); err != nil || stale.node.Head() != parent.Head {
+	if err := stale.syncSignatureRange(ctx, gateway.ID); err != nil || stale.node.Head() != parentHead {
 		t.Fatalf("stale signer could not replay proof-backed history through the Full Gateway: %v", err)
 	}
 	if err := stale.node.PublishSettlement(view); err != nil {
@@ -316,7 +318,7 @@ func TestMixedPublicHistory(t *testing.T) {
 
 // Use the relay ACL of the fixture host to observe its cached authority.
 // The validator journal signed a different Selection at the installed H1.
-func testSigningConflict(t *testing.T, client, remote *service, view protocol.SettlementView) {
+func testSigningConflict(t *testing.T, client, remote *service, view protocol.SettlementFacts) {
 	other := serviceAtGenesis(t, "spec/genesis", "")
 	anchor := other.image.Anchor()
 	facts := l1source.ArchivedFacts{anchor.Finality: anchor}
@@ -498,8 +500,8 @@ func TestFinalizedSettlementPeer(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f := protocol.FinalizedRange{ID: common.Hash{1}, BatchCommitment: commitment, RegisteredID: common.Hash{2}, HistoryVersion: 1, Head: head, Outbox: &box}
-	view := protocol.SettlementView{Network: local.image.NetworkInstanceID(), Genesis: local.image.Commitments.GenesisBlockID, Instance: common.Hash{3}, Finalized: &head, FinalizedID: f.ID, FinalizedRecords: []protocol.FinalizedRange{f}}
+	f := protocol.FinalizedRange{ID: common.Hash{1}, BatchCommitment: commitment, RegisteredID: common.Hash{2}, HistoryVersion: 1, Head: head.BlockAnchor(), Outbox: &box}
+	view := protocol.SettlementFacts{Network: local.image.NetworkInstanceID(), Genesis: local.image.Commitments.GenesisBlockID, Instance: common.Hash{3}, Finalized: new(head.BlockAnchor()), FinalizedID: f.ID, FinalizedRecords: []protocol.FinalizedRange{f}}
 	if err := local.node.PublishSettlement(view); err != nil {
 		t.Fatal(err)
 	}

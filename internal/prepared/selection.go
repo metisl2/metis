@@ -27,6 +27,10 @@ type Anchor struct {
 }
 
 func Project(id common.Hash, h protocol.Head) Anchor {
+	return FromSettlement(id, h.BlockAnchor())
+}
+
+func FromSettlement(id common.Hash, h protocol.BlockAnchor) Anchor {
 	return Anchor{id, h.H, h.E, h.BlockID, h.ConsensusRoot, h.ExecutionHash, h.ExecutionRoot}
 }
 

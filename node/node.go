@@ -270,7 +270,7 @@ func loadNodeState(ctx context.Context, image *genesis.Image, cl *pebble.Databas
 		installedBackend: backend,
 		runtime:          &nodeRuntime{metrics: telemetry.From(ctx)}, frozen: frozen, verified: make(map[common.Hash]l1source.Anchor),
 	}
-	n.settlement = settlementBackend{new(atomic.Pointer[protocol.SettlementView]), n.persistSettlementConflict}
+	n.settlement = settlementBackend{new(atomic.Pointer[protocol.SettlementFacts]), n.persistSettlementConflict}
 	n.source = sourceState{image.Anchor(), n.image.GenesisAnchorRoot(), n.image.GenesisAnchorRoot()}
 	native, err := image.BidState()
 	if err != nil {

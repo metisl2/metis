@@ -91,8 +91,7 @@ func (s *service) rotateFinalizedState(ctx context.Context, view *metisnode.Hist
 		}
 		trust := chainsnapshot.Trust{Route: route, RegisteredID: item.RegisteredID, HistoryVersion: item.HistoryVersion, AcceptedID: item.ID}
 		verified, err := view.VerifyStateCheckpoint(trust, reg, evidence)
-		h.Time = verified.Time
-		if err != nil || verified != h {
+		if err != nil || verified.BlockAnchor() != h {
 			blocked = errors.Join(err, errors.New("checkpoint differs from installed finalized record"))
 			continue
 		}

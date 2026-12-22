@@ -83,7 +83,7 @@ func TestIndependentSignatureArchiveRecovery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	b := l1sync.SettlementPublication{Accepted: checkpoint.VerifiedAccepted{Head: head, BatchCommitment: commitment, Outbox: box}, Batches: []l1sync.BatchPublication{{BatchID: id, Manifest: m, BlobVersionedHashes: hashes}}}
+	b := l1sync.SettlementPublication{Accepted: checkpoint.VerifiedAccepted{StateAnchor: head.Anchor(box), BatchCommitment: commitment}, Batches: []l1sync.BatchPublication{{BatchID: id, Manifest: m, BlobVersionedHashes: hashes}}}
 	encoded, err := m.ABIEncode()
 	if err != nil {
 		t.Fatal(err)
@@ -200,7 +200,7 @@ func TestIndependentSignatureArchiveRecovery(t *testing.T) {
 	if err := recover(pair[1].Root); err == nil {
 		t.Fatal("corrupt blob accepted")
 	}
-	f := protocol.FinalizedRange{BatchCommitment: commitment, Head: head, Outbox: &box}
+	f := protocol.FinalizedRange{BatchCommitment: commitment, Head: head.BlockAnchor(), Outbox: &box}
 	if _, err := recoveryarchive.Verify(t.Context(), img, "missing-route", pair[0].Root, f); err == nil {
 		t.Fatal("unauthenticated publication accepted")
 	}
@@ -247,9 +247,9 @@ func TestFinalizedArchiveMaintenance(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		facts = append(facts, protocol.FinalizedRange{Head: b.Accepted.Head, BatchCommitment: b.Accepted.BatchCommitment, ID: b.AcceptedID, RegisteredID: checkpoint.Checkpoint.ID, HistoryVersion: checkpoint.Checkpoint.Registration.HistoryVersion, Outbox: &b.Accepted.Outbox})
+		facts = append(facts, protocol.FinalizedRange{Head: b.Accepted.BlockAnchor, BatchCommitment: b.Accepted.BatchCommitment, ID: b.AcceptedID, RegisteredID: checkpoint.Checkpoint.ID, HistoryVersion: checkpoint.Checkpoint.Registration.HistoryVersion, Outbox: &b.Accepted.Outbox})
 	}
-	if err := s.node.PublishSettlement(protocol.SettlementView{Network: s.image.NetworkInstanceID(), Genesis: s.image.Commitments.GenesisBlockID, Instance: deployment.Instance, Finalized: &tail.Accepted.Head, FinalizedID: tail.AcceptedID, FinalizedRecords: facts}); err != nil {
+	if err := s.node.PublishSettlement(protocol.SettlementFacts{Network: s.image.NetworkInstanceID(), Genesis: s.image.Commitments.GenesisBlockID, Instance: deployment.Instance, Finalized: &tail.Accepted.BlockAnchor, FinalizedID: tail.AcceptedID, FinalizedRecords: facts}); err != nil {
 		t.Fatal(err)
 	}
 	pair := []da.RecoveryArchive{{FailureDomain: "a", Root: t.TempDir()}, {FailureDomain: "b", Root: t.TempDir()}}
@@ -485,7 +485,7 @@ func TestArchiveRecoveryOfSeveralBatches(t *testing.T) {
 		err = recoveryarchive.RestoreSettlement(t.Context(), img, root, n, s)
 		return n.Head(), err
 	}
-	accepted := checkpoint.VerifiedAccepted{Head: head, BatchCommitment: commitment, Outbox: box}
+	accepted := checkpoint.VerifiedAccepted{StateAnchor: head.Anchor(box), BatchCommitment: commitment}
 	if got, err := restore(l1sync.SettlementPublication{Accepted: accepted, Batches: batches}); err != nil || got != head {
 		t.Fatal("two Batches of one settlement", got, err)
 	}
@@ -506,7 +506,7 @@ func TestArchiveRecoveryOfSeveralBatches(t *testing.T) {
 		t.Fatal(err)
 	}
 	alone, _ := da.BatchCommitment([]common.Hash{batches[0].BatchID})
-	if got, err := restore(l1sync.SettlementPublication{Accepted: checkpoint.VerifiedAccepted{Head: first, BatchCommitment: alone, Outbox: firstBox}, Batches: batches[:1]}); err != nil || got != first {
+	if got, err := restore(l1sync.SettlementPublication{Accepted: checkpoint.VerifiedAccepted{StateAnchor: first.Anchor(firstBox), BatchCommitment: alone}, Batches: batches[:1]}); err != nil || got != first {
 		t.Fatal("first Batch settled alone", got, err)
 	}
 }
@@ -575,7 +575,7 @@ func TestFinalizedArchiveMaintenanceOfSeveralBatches(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		facts = append(facts, protocol.FinalizedRange{Head: b.Accepted.Head, BatchCommitment: b.Accepted.BatchCommitment, ID: b.AcceptedID, RegisteredID: checkpoint.Checkpoint.ID, HistoryVersion: checkpoint.Checkpoint.Registration.HistoryVersion, Outbox: &b.Accepted.Outbox})
+		facts = append(facts, protocol.FinalizedRange{Head: b.Accepted.BlockAnchor, BatchCommitment: b.Accepted.BatchCommitment, ID: b.AcceptedID, RegisteredID: checkpoint.Checkpoint.ID, HistoryVersion: checkpoint.Checkpoint.Registration.HistoryVersion, Outbox: &b.Accepted.Outbox})
 		if len(b.Batches) > 1 && several == nil {
 			several = b
 		}
@@ -626,7 +626,7 @@ func TestFinalizedArchiveMaintenanceOfSeveralBatches(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := s.node.PublishSettlement(protocol.SettlementView{Network: s.image.NetworkInstanceID(), Genesis: s.image.Commitments.GenesisBlockID, Instance: deployment.Instance, Finalized: &tail.Accepted.Head, FinalizedID: tail.AcceptedID, FinalizedRecords: facts}); err != nil {
+	if err := s.node.PublishSettlement(protocol.SettlementFacts{Network: s.image.NetworkInstanceID(), Genesis: s.image.Commitments.GenesisBlockID, Instance: deployment.Instance, Finalized: &tail.Accepted.BlockAnchor, FinalizedID: tail.AcceptedID, FinalizedRecords: facts}); err != nil {
 		t.Fatal(err)
 	}
 	key, err := crypto.GenerateKey()

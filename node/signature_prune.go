@@ -99,7 +99,7 @@ func (n *History) SignatureReleaseCheckpoint() (protocol.FinalizedRange, common.
 		return protocol.FinalizedRange{}, common.Hash{}, errors.New("invalid retained signature release checkpoint")
 	}
 	installed, err := n.Records().InstalledHeadAt(p.Through)
-	if err != nil || !sameSettlementHead(installed, f.Record.Head) {
+	if err != nil || installed.BlockAnchor() != f.Record.Head {
 		return protocol.FinalizedRange{}, common.Hash{}, errors.Join(err, errors.New("signature release checkpoint is outside installed history"))
 	}
 	outbox, err := n.InstalledOutbox(installed)

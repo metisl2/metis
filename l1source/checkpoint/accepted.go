@@ -110,9 +110,8 @@ type OpenedAccount struct {
 func word(n uint64) (w common.Hash) { binary.BigEndian.PutUint64(w[24:], n); return w }
 
 type VerifiedAccepted struct {
-	protocol.Head
+	protocol.StateAnchor
 	BatchCommitment, ProofConfigHash common.Hash
-	Outbox                           protocol.OutboxCheckpoint
 }
 
 func (a Anchor) VerifyAccepted(route AcceptedRoute, id common.Hash, p AcceptedEvidence) (VerifiedAccepted, error) {
@@ -225,12 +224,11 @@ func VerifyAcceptedRecord(route AcceptedRoute, h uint64, id common.Hash, record 
 	if err != nil {
 		return result, err
 	}
-	result.Outbox = outbox
 	if acceptedRecordID(route, record) != id {
 		return result, errors.New("accepted identity mismatch")
 	}
 	result.BatchCommitment, result.ProofConfigHash = record[0], record[1]
-	result.Head = protocol.Head{H: h, E: e, BlockID: record[3], ConsensusRoot: record[4], ExecutionHash: record[6], ExecutionRoot: record[7]}
+	result.StateAnchor = protocol.StateAnchor{Outbox: outbox, BlockAnchor: protocol.BlockAnchor{H: h, E: e, BlockID: record[3], ConsensusRoot: record[4], ExecutionHash: record[6], ExecutionRoot: record[7]}}
 	return result, nil
 }
 

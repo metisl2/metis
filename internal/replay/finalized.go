@@ -275,14 +275,8 @@ func applyReplayInput(ctx context.Context, n *metisnode.Node, history string, he
 // installedReplayEndpoint compares the installed head and Outbox at the
 // settlement's last height with its Accepted record.
 func installedReplayEndpoint(n *metisnode.Node, settlement l1sync.SettlementPublication) (protocol.Head, error) {
-	head, err := n.Records().InstalledHeadAt(settlement.Accepted.H)
-	if err != nil {
-		return head, err
-	}
-	outbox, err := n.History().InstalledOutbox(head)
-	expected := settlement.Accepted.Head
-	expected.Time = head.Time
-	if err != nil || head != expected || outbox != settlement.Accepted.Outbox {
+	head, match, err := n.History().MatchAnchor(settlement.Accepted.StateAnchor)
+	if err != nil || match != metisnode.AnchorMatched {
 		return head, errors.Join(err, errors.New("replayed endpoint differs from Accepted"))
 	}
 	return head, nil

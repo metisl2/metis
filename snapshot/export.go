@@ -25,16 +25,14 @@ import (
 func (a Archive) Export(ctx context.Context, trust Trust, reg checkpoint.Registration, evidence checkpoint.AcceptedEvidence) (*Snapshot, error) {
 	s := &Snapshot{Registration: reg, Evidence: evidence}
 	accepted, err := s.Accepted(a.Image, trust)
-	h := accepted.Head
 	if err != nil {
 		return nil, err
 	}
-	head, native, err := a.Replay(ctx, h.H)
+	h, native, err := a.Replay(ctx, accepted.H)
 	if err != nil {
-		return nil, fmt.Errorf("replay snapshot history to H%d: %w", h.H, err)
+		return nil, fmt.Errorf("replay snapshot history to H%d: %w", accepted.H, err)
 	}
-	h.Time = head.Time
-	if h != head {
+	if accepted.BlockAnchor != h.BlockAnchor() {
 		return nil, errors.New("archive differs from finalized record")
 	}
 	if a.Image.FrozenExecution().OutboxDomain != (common.Hash{}) && h.E != a.Image.Execution.Number {

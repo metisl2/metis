@@ -84,10 +84,10 @@ func TestDAIntervalUnion(t *testing.T) {
 func daTestSync(t *testing.T, n *node.Node, image *genesis.Image, db *pebble.Database, instance common.Hash) *Sync {
 	t.Helper()
 	s := &Sync{node: n, db: db, openHistory: func() (*node.History, func()) { return n.History(), func() {} },
-		view: protocol.SettlementView{Network: image.NetworkInstanceID(), Instance: instance, Genesis: image.Commitments.GenesisBlockID, DATracking: true}}
+		view: protocol.SettlementFacts{Network: image.NetworkInstanceID(), Instance: instance, Genesis: image.Commitments.GenesisBlockID, DATracking: true}}
 	s.route.Network, s.route.Instance, s.route.Address, s.route.ProxyCodeHash, s.route.FromBlock = s.view.Network, instance, common.Address{3}, word(4), 1
 	s.da.schedule = image.Schedule
-	if err := s.publish(func(*protocol.SettlementView) {}); err != nil {
+	if err := s.publish(func(*protocol.SettlementFacts) {}); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.restoreDA(); err != nil {
@@ -118,7 +118,7 @@ func daManifest(t *testing.T, s *Sync, start, end uint64) da.BatchManifest {
 
 type unavailablePublisher struct{ *node.Node }
 
-func (unavailablePublisher) PublishSettlement(protocol.SettlementView) error {
+func (unavailablePublisher) PublishSettlement(protocol.SettlementFacts) error {
 	return errors.New("installed history temporarily unavailable")
 }
 
@@ -520,7 +520,7 @@ func TestDAFinalizedSync(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s.publish(func(v *protocol.SettlementView) { v.Finalized, v.FinalizedID = &floor, word(8) }); err != nil {
+	if err := s.publish(func(v *protocol.SettlementFacts) { v.Finalized, v.FinalizedID = new(floor.BlockAnchor()), word(8) }); err != nil {
 		t.Fatal(err)
 	}
 	before := len(b.filters)
@@ -639,8 +639,8 @@ func TestDAFinalizedSync(t *testing.T) {
 		if recovered.DAStatus().Scan != 0 || recovered.view.DAFinalized != nil {
 			t.Fatal("retained stale H5")
 		}
-		if err := recovered.publish(func(v *protocol.SettlementView) {
-			v.Finalized, v.FinalizedID = &floor, word(8)
+		if err := recovered.publish(func(v *protocol.SettlementFacts) {
+			v.Finalized, v.FinalizedID = new(floor.BlockAnchor()), word(8)
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -696,9 +696,9 @@ func TestDAFinalizedSync(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := syncer.publish(func(v *protocol.SettlementView) {
-			v.Finalized, v.FinalizedID = &tip, word(55)
-			v.FinalizedRecords = []protocol.FinalizedRange{{ID: word(55), Head: tip, BatchCommitment: commitment, Outbox: &outbox}}
+		if err := syncer.publish(func(v *protocol.SettlementFacts) {
+			v.Finalized, v.FinalizedID = new(tip.BlockAnchor()), word(55)
+			v.FinalizedRecords = []protocol.FinalizedRange{{ID: word(55), Head: tip.BlockAnchor(), BatchCommitment: commitment, Outbox: &outbox}}
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -816,9 +816,9 @@ func checkSnapshotGap(t *testing.T, run string, image *genesis.Image, mode strin
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s.publish(func(v *protocol.SettlementView) {
-		v.Finalized, v.FinalizedID = &h3, word(55)
-		v.FinalizedRecords = []protocol.FinalizedRange{{Head: h3, ID: v.FinalizedID, Outbox: &outbox}}
+	if err := s.publish(func(v *protocol.SettlementFacts) {
+		v.Finalized, v.FinalizedID = new(h3.BlockAnchor()), word(55)
+		v.FinalizedRecords = []protocol.FinalizedRange{{Head: h3.BlockAnchor(), ID: v.FinalizedID, Outbox: &outbox}}
 	}); err != nil {
 		t.Fatal(err)
 	}

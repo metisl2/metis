@@ -19,9 +19,7 @@ import (
 // MatchAccepted compares every field in the verified postAnchor. Accepted does
 // not carry a timestamp; its BlockID commits to the time in the result header.
 func (s Snapshot) MatchAccepted(a checkpoint.VerifiedAccepted) error {
-	h := s.Head
-	h.Time = 0
-	if h != a.Head || s.Checkpoint != a.Outbox {
+	if s.Head.Anchor(s.Checkpoint) != a.StateAnchor {
 		return errors.New("indexed history differs from verified Accepted postAnchor")
 	}
 	return nil
@@ -63,7 +61,7 @@ func acceptedHeaders(ctx context.Context, archive *gethrpc.Client, image *genesi
 		h := protocol.Head{H: n, BlockID: id, ConsensusRoot: hdr.ConsensusRoot, ExecutionHash: hdr.ExecutionHash}
 		if n == target.H {
 			h.E, h.ExecutionRoot = target.E, target.ExecutionRoot
-			if h != target.Head {
+			if target.BlockAnchor != h.BlockAnchor() {
 				return nil, errors.New("archive header differs from Accepted postAnchor")
 			}
 		}

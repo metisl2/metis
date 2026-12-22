@@ -77,8 +77,8 @@ type publicationAnchor struct {
 	Outbox                                 protocol.OutboxCheckpoint
 }
 
-func (a publicationAnchor) head() protocol.Head {
-	return protocol.Head{H: a.ConsensusHeight, E: a.ExecutionHeight, BlockID: a.ConsensusBlockID, ConsensusRoot: a.ConsensusStateRoot, ExecutionHash: a.ExecutionBlockHash, ExecutionRoot: a.ExecutionStateRoot}
+func (a publicationAnchor) anchor() protocol.StateAnchor {
+	return protocol.StateAnchor{Outbox: a.Outbox, BlockAnchor: protocol.BlockAnchor{H: a.ConsensusHeight, E: a.ExecutionHeight, BlockID: a.ConsensusBlockID, ConsensusRoot: a.ConsensusStateRoot, ExecutionHash: a.ExecutionBlockHash, ExecutionRoot: a.ExecutionStateRoot}}
 }
 
 type publicationIndex struct {
@@ -595,8 +595,7 @@ func verifyPublishedHistory(ctx context.Context, image *genesis.Image, routeFile
 
 func verifyPublicationRanges(image *genesis.Image, event abi.Event, r route, ranges []publicationRange, carriers map[l1Event]publicationCarrier, target checkpoint.VerifiedAccepted, id common.Hash) ([]SettlementPublication, error) {
 	gen := chainview.NewRecords(protocol.Head{}, image, nil, nil, common.Hash{}, nil).GenesisHead()
-	gen.Time = 0
-	parent := checkpoint.VerifiedAccepted{Head: gen}
+	parent := checkpoint.VerifiedAccepted{StateAnchor: gen.Anchor(protocol.OutboxCheckpoint{})}
 	var result []SettlementPublication
 	var prior types.Log
 	for _, entry := range ranges {
@@ -609,7 +608,7 @@ func verifyPublicationRanges(image *genesis.Image, event abi.Event, r route, ran
 			return nil, err
 		}
 		commitment := entry.Accept.Topics[2]
-		if before.head() != parent.Head || before.Outbox != parent.Outbox {
+		if before.anchor() != parent.StateAnchor {
 			return nil, fmt.Errorf("discontinuous Accepted history for Batches %s", commitment)
 		}
 		members, err := entry.settled(r, start, end, before, after)
@@ -632,7 +631,7 @@ func verifyPublicationRanges(image *genesis.Image, event abi.Event, r route, ran
 			settlement.Batches = append(settlement.Batches, BatchPublication{BatchID: b.id, Manifest: b.manifest, BlobVersionedHashes: hashes, BeaconBlobs: locations})
 		}
 		// Each authenticated event supplies the proof configuration actually used.
-		parent = checkpoint.VerifiedAccepted{Head: after.head(), BatchCommitment: commitment, ProofConfigHash: config, Outbox: after.Outbox}
+		parent = checkpoint.VerifiedAccepted{StateAnchor: after.anchor(), BatchCommitment: commitment, ProofConfigHash: config}
 		if err := parent.CheckID(r.AcceptedRoute, settlement.AcceptedID); err != nil {
 			return nil, fmt.Errorf("accepted H%d: %w", parent.H, err)
 		}

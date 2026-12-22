@@ -301,7 +301,7 @@ func TestUpdateOnRetriedOpen(t *testing.T) {
 	if err = collectSnapshotSources(&snap, n.History(), n.head.H); err != nil {
 		t.Fatal(err)
 	}
-	base, err := replica.authenticateSnapshot(&snap, chainsnapshot.Trust{}, checkpoint.VerifiedAccepted{Head: replica.Head()}, false)
+	base, err := replica.authenticateSnapshot(&snap, chainsnapshot.Trust{}, checkpoint.VerifiedAccepted{StateAnchor: replica.Head().Anchor(protocol.OutboxCheckpoint{})}, false)
 	if err != nil || base.Source.applied != img.GenesisAnchorRoot() || base.Source.parentRoot != retry.PublicationPlan {
 		t.Fatal("snapshot lost historical authentication", err)
 	}

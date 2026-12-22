@@ -47,7 +47,7 @@ func TestSnapshotBlockHashWindow(t *testing.T) {
 	}
 	s := chainsnapshot.Snapshot{Body: body, Headers: slices.Clone(headers[45:])}
 	slices.Reverse(s.Headers)
-	if err := n.installExecutionSnapshot(base, &s); err != nil {
+	if err := n.installExecutionSnapshot(base.Anchor(protocol.OutboxCheckpoint{}), &s); err != nil {
 		t.Fatal(err)
 	}
 	n.head = base
@@ -61,12 +61,12 @@ func TestSnapshotBlockHashWindow(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := n.installExecutionSnapshot(base, &s); err == nil || !strings.Contains(err.Error(), "body mismatch") {
+	if err := n.installExecutionSnapshot(base.Anchor(protocol.OutboxCheckpoint{}), &s); err == nil || !strings.Contains(err.Error(), "body mismatch") {
 		t.Fatalf("accepted body inconsistent with header: %v", err)
 	}
 	s.Body = body
 	s.Headers = s.Headers[:len(s.Headers)-1]
-	if err := n.installExecutionSnapshot(base, &s); err == nil || !strings.Contains(err.Error(), "window length") {
+	if err := n.installExecutionSnapshot(base.Anchor(protocol.OutboxCheckpoint{}), &s); err == nil || !strings.Contains(err.Error(), "window length") {
 		t.Fatalf("accepted truncated history: %v", err)
 	}
 }

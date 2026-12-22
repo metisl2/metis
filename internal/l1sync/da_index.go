@@ -330,7 +330,7 @@ func (s *Sync) publishDA() error {
 		current := s.view.DAFinalized
 		s.mu.Unlock()
 		if current == nil || *current != head {
-			if err := s.publish(func(v *protocol.SettlementView) { v.DAFinalized = &head }); err != nil {
+			if err := s.publish(func(v *protocol.SettlementFacts) { v.DAFinalized = &head }); err != nil {
 				x.publishPending = true
 				return errors.Join(errors.New("publish DA prefix"), err)
 			}

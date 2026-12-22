@@ -86,7 +86,7 @@ func TestSettlementViewMatchesInstalledLineage(t *testing.T) {
 		}
 		heads = append(heads, n.Head())
 		if h == 2 {
-			if err := n.PublishSettlement(protocol.SettlementView{Network: n.image.NetworkInstanceID(), Genesis: n.image.Commitments.GenesisBlockID, Instance: common.Hash{2}, DATracking: true, DAFinalized: &heads[0]}); err != nil {
+			if err := n.PublishSettlement(protocol.SettlementFacts{Network: n.image.NetworkInstanceID(), Genesis: n.image.Commitments.GenesisBlockID, Instance: common.Hash{2}, DATracking: true, DAFinalized: &heads[0]}); err != nil {
 				t.Fatal(err)
 			}
 			pinned = n.History()
@@ -97,8 +97,8 @@ func TestSettlementViewMatchesInstalledLineage(t *testing.T) {
 	}
 	future := protocol.Head{H: 5}
 	id := common.Hash{1}
-	localFinalized := protocol.FinalizedRange{ID: common.Hash{5}, Head: heads[1]}
-	view := protocol.SettlementView{Network: n.image.NetworkInstanceID(), Genesis: n.image.Commitments.GenesisBlockID, Instance: common.Hash{2}, SafeView: common.Hash{3}, CanonicalView: common.Hash{4}, Safe: &heads[2], SafeID: common.Hash{6}, Accepted: &future, AcceptedID: id, Finalized: &future, FinalizedID: id, FinalizedRecords: []protocol.FinalizedRange{{ID: id, Head: future}, localFinalized}}
+	localFinalized := protocol.FinalizedRange{ID: common.Hash{5}, Head: heads[1].BlockAnchor()}
+	view := protocol.SettlementFacts{Network: n.image.NetworkInstanceID(), Genesis: n.image.Commitments.GenesisBlockID, Instance: common.Hash{2}, SafeView: common.Hash{3}, CanonicalView: common.Hash{4}, Safe: new(heads[2].BlockAnchor()), SafeID: common.Hash{6}, Accepted: new(future.BlockAnchor()), AcceptedID: id, Finalized: new(future.BlockAnchor()), FinalizedID: id, FinalizedRecords: []protocol.FinalizedRange{{ID: id, Head: future.BlockAnchor()}, localFinalized}}
 	write := func() {
 		t.Helper()
 		if err := n.PublishSettlement(view); err != nil {
@@ -117,15 +117,15 @@ func TestSettlementViewMatchesInstalledLineage(t *testing.T) {
 		if err := behind.ReplayDirectory(t.Context(), history, 2, nil); err != nil {
 			t.Fatal(err)
 		}
-		earlier := protocol.FinalizedRange{ID: common.Hash{1}, Head: heads[0]}
-		later := protocol.FinalizedRange{ID: common.Hash{3}, Head: heads[2]}
-		if err := behind.PublishSettlement(protocol.SettlementView{
+		earlier := protocol.FinalizedRange{ID: common.Hash{1}, Head: heads[0].BlockAnchor()}
+		later := protocol.FinalizedRange{ID: common.Hash{3}, Head: heads[2].BlockAnchor()}
+		if err := behind.PublishSettlement(protocol.SettlementFacts{
 			Network: view.Network, Genesis: view.Genesis, Instance: view.Instance, DATracking: true,
 			Finalized: &later.Head, FinalizedID: later.ID, FinalizedRecords: []protocol.FinalizedRange{earlier, later},
 		}); err != nil {
 			t.Fatal(err)
 		}
-		if h := behind.History().PublishedDAHead(); h == nil || *h != earlier.Head {
+		if h := behind.History().PublishedDAHead(); h == nil || *h != heads[0] {
 			t.Fatal("wrong floor before install", h)
 		}
 		// H1 has already been checked. Reaching H3 only requires the
@@ -136,7 +136,7 @@ func TestSettlementViewMatchesInstalledLineage(t *testing.T) {
 		if err := behind.ReplayDirectory(t.Context(), history, 3, nil); err != nil {
 			t.Fatal(err)
 		}
-		if h := behind.History().PublishedDAHead(); h == nil || *h != later.Head {
+		if h := behind.History().PublishedDAHead(); h == nil || *h != heads[2] {
 			t.Fatal("reopened historical finality during install", h)
 		}
 	})
@@ -148,10 +148,10 @@ func TestSettlementViewMatchesInstalledLineage(t *testing.T) {
 		}
 		wrong := heads[2]
 		wrong.BlockID[0] ^= 1
-		record := protocol.FinalizedRange{ID: common.Hash{3}, Head: wrong}
-		if err := behind.PublishSettlement(protocol.SettlementView{
+		record := protocol.FinalizedRange{ID: common.Hash{3}, Head: wrong.BlockAnchor()}
+		if err := behind.PublishSettlement(protocol.SettlementFacts{
 			Network: view.Network, Genesis: view.Genesis, Instance: view.Instance, DATracking: true,
-			Finalized: &wrong, FinalizedID: record.ID, FinalizedRecords: []protocol.FinalizedRange{record},
+			Finalized: new(wrong.BlockAnchor()), FinalizedID: record.ID, FinalizedRecords: []protocol.FinalizedRange{record},
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -161,8 +161,8 @@ func TestSettlementViewMatchesInstalledLineage(t *testing.T) {
 			t.Fatalf("expected installed H3 with safety halt, got H%d halted=%v err=%v", got.Head().H, got.Halted(), err)
 		}
 		evidence, err := storage.ReadConflictEvidence(behind.cl)
-		var conflict protocol.SettlementView
-		if err != nil || json.Unmarshal(evidence, &conflict) != nil || conflict.FinalizedID != record.ID || conflict.Finalized == nil || *conflict.Finalized != wrong {
+		var conflict protocol.SettlementFacts
+		if err != nil || json.Unmarshal(evidence, &conflict) != nil || conflict.FinalizedID != record.ID || conflict.Finalized == nil || *conflict.Finalized != wrong.BlockAnchor() {
 			t.Fatal("missing authenticated conflict evidence", err)
 		}
 	})
@@ -182,7 +182,7 @@ func TestSettlementViewMatchesInstalledLineage(t *testing.T) {
 	view.DAFinalized = nil
 	write()
 	got, err := n.SettlementView()
-	if err != nil || got.Safe == nil || got.Safe.H != 3 || got.Finalized == nil || *got.Finalized != localFinalized.Head || got.FinalizedID != localFinalized.ID || got.Accepted.H != 5 {
+	if err != nil || got.Safe == nil || got.Safe.H != 3 || got.Finalized == nil || *got.Finalized != heads[1] || got.FinalizedID != localFinalized.ID || got.Accepted.H != 5 {
 		t.Fatalf("incorrect installed prefix %+v: %v", got, err)
 	}
 	for _, finalized := range []bool{false, true} {
@@ -191,7 +191,7 @@ func TestSettlementViewMatchesInstalledLineage(t *testing.T) {
 			t.Fatalf("bad inherited anchor %+v", h)
 		}
 	}
-	view.Safe, view.SafeID = &future, id
+	view.Safe, view.SafeID = new(future.BlockAnchor()), id
 	view.FinalizedRecords = nil
 	write()
 	if got, err := n.SettlementView(); err != nil || got.ExecutionAnchor(false) != nil {
@@ -199,18 +199,18 @@ func TestSettlementViewMatchesInstalledLineage(t *testing.T) {
 	}
 	wrong := heads[1]
 	wrong.ExecutionRoot[0] ^= 1
-	view.Safe = &wrong
+	view.Safe = new(wrong.BlockAnchor())
 	write()
 	if projected, err := n.SettlementView(); err != nil || projected.Safe != nil || n.Halted() {
 		t.Fatalf("unmatched Safe must be withheld: %+v, %v", projected, err)
 	}
 	mismatching := protocol.OutboxCheckpoint{Present: true, Count: 1}
-	view.Safe, view.SafeOutbox = &heads[1], &mismatching
+	view.Safe, view.SafeOutbox = new(heads[1].BlockAnchor()), &mismatching
 	write()
 	if projected, err := n.SettlementView(); err != nil || projected.Safe != nil || n.Halted() {
 		t.Fatalf("unmatched Safe Outbox must be withheld: %+v, %v", projected, err)
 	}
-	view.Finalized = &wrong
+	view.Finalized = new(wrong.BlockAnchor())
 	if err = n.PublishSettlement(view); !errors.Is(err, consensus.ErrSafetyHalt) || !n.Halted() {
 		t.Fatal("authenticated conflict did not halt", err)
 	}
@@ -238,7 +238,7 @@ func TestSnapshotHistoricalAcceptedIDConflict(t *testing.T) {
 		t.Fatalf("snapshot must only establish its own finalized anchor: %+v, %v", fromSnapshot, err)
 	}
 	other := common.Hash{4}
-	view := protocol.SettlementView{Network: n.image.NetworkInstanceID(), Genesis: n.image.Commitments.GenesisBlockID, Instance: base.Trust.Route.Instance, CanonicalView: common.Hash{1}, SafeView: common.Hash{2}, Finalized: &tip, FinalizedID: common.Hash{5}, FinalizedRecords: []protocol.FinalizedRange{{ID: other, Head: base.Head}}}
+	view := protocol.SettlementFacts{Network: n.image.NetworkInstanceID(), Genesis: n.image.Commitments.GenesisBlockID, Instance: base.Trust.Route.Instance, CanonicalView: common.Hash{1}, SafeView: common.Hash{2}, Finalized: new(tip.BlockAnchor()), FinalizedID: common.Hash{5}, FinalizedRecords: []protocol.FinalizedRange{{ID: other, Head: base.Head.BlockAnchor()}}}
 	raw, err := json.Marshal(view)
 	if err != nil {
 		t.Fatal(err)
@@ -265,17 +265,17 @@ func TestFinalizedOutboxMatchesInstalledRequests(t *testing.T) {
 	n.outboxDomain = common.Hash{9}
 	h := n.Head()
 	id := common.Hash{1}
-	v := protocol.SettlementView{Network: n.image.NetworkInstanceID(), Genesis: n.image.Commitments.GenesisBlockID, Instance: common.Hash{2}, CanonicalView: common.Hash{3}, SafeView: common.Hash{4}, Finalized: &h, FinalizedID: id}
+	v := protocol.SettlementFacts{Network: n.image.NetworkInstanceID(), Genesis: n.image.Commitments.GenesisBlockID, Instance: common.Hash{2}, CanonicalView: common.Hash{3}, SafeView: common.Hash{4}, Finalized: new(h.BlockAnchor()), FinalizedID: id}
 	for _, tc := range []struct {
 		name      string
 		records   []protocol.FinalizedRange
 		wantError string
 		halt      bool
 	}{
-		{"canonical absence", []protocol.FinalizedRange{{Head: h, ID: id, Outbox: &protocol.OutboxCheckpoint{}}}, "", false},
+		{"canonical absence", []protocol.FinalizedRange{{Head: h.BlockAnchor(), ID: id, Outbox: &protocol.OutboxCheckpoint{}}}, "", false},
 		{"missing record", nil, "missing finalized Outbox record", false},
-		{"missing opening", []protocol.FinalizedRange{{Head: h, ID: id}}, "missing finalized Outbox checkpoint", false},
-		{"conflicting checkpoint", []protocol.FinalizedRange{{Head: h, ID: id, Outbox: &protocol.OutboxCheckpoint{Present: true, Identity: n.outboxDomain, Root: common.Hash{7}, Count: 1}}}, "", true},
+		{"missing opening", []protocol.FinalizedRange{{Head: h.BlockAnchor(), ID: id}}, "missing finalized Outbox checkpoint", false},
+		{"conflicting checkpoint", []protocol.FinalizedRange{{Head: h.BlockAnchor(), ID: id, Outbox: &protocol.OutboxCheckpoint{Present: true, Identity: n.outboxDomain, Root: common.Hash{7}, Count: 1}}}, "", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			v.FinalizedRecords = tc.records
@@ -314,9 +314,9 @@ func TestSettlementIgnoresExternalView(t *testing.T) {
 	n := installed(t, dir, testgenesis.Approved(t))
 	defer func() { _ = n.Close() }()
 	h := n.Head()
-	forged := protocol.SettlementView{
+	forged := protocol.SettlementFacts{
 		Network: n.image.NetworkInstanceID(), Genesis: h.BlockID, Instance: common.Hash{2},
-		Finalized: &h, FinalizedID: common.Hash{3}, SafeView: common.Hash{4}, CanonicalView: common.Hash{5},
+		Finalized: new(h.BlockAnchor()), FinalizedID: common.Hash{3}, SafeView: common.Hash{4}, CanonicalView: common.Hash{5},
 	}
 	raw, err := json.Marshal(forged)
 	if err != nil {
@@ -331,11 +331,11 @@ func TestSettlementIgnoresExternalView(t *testing.T) {
 	}
 }
 
-func checkDAHistoryFailure(t *testing.T, n *Node, view protocol.SettlementView, heads []protocol.Head) {
+func checkDAHistoryFailure(t *testing.T, n *Node, view protocol.SettlementFacts, heads []protocol.Head) {
 	t.Helper()
 	view.DATracking = true
-	view.Finalized, view.FinalizedID = &heads[0], common.Hash{9}
-	view.FinalizedRecords = []protocol.FinalizedRange{{ID: view.FinalizedID, Head: heads[0]}}
+	view.Finalized, view.FinalizedID = new(heads[0].BlockAnchor()), common.Hash{9}
+	view.FinalizedRecords = []protocol.FinalizedRange{{ID: view.FinalizedID, Head: heads[0].BlockAnchor()}}
 	write := func() {
 		t.Helper()
 		if err := n.PublishSettlement(view); err != nil {
@@ -372,7 +372,7 @@ func checkDAHistoryFailure(t *testing.T, n *Node, view protocol.SettlementView, 
 		if err := n.PublishSettlement(next); err == nil {
 			t.Fatal("published an unchecked DA endpoint")
 		}
-		view.Accepted, view.AcceptedID = &heads[2], common.Hash{8}
+		view.Accepted, view.AcceptedID = new(heads[2].BlockAnchor()), common.Hash{8}
 		write()
 		got, err := n.History().SettlementView()
 		if err != nil || got.DAFinalized == nil || *got.DAFinalized != heads[0] || got.AcceptedID != view.AcceptedID || n.History().Halted() {

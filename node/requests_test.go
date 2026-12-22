@@ -646,12 +646,11 @@ func checkHubBacklog(t *testing.T, f *requestHistory) {
 			t.Fatal(err)
 		}
 		base := chainsnapshot.Base{Header: signed.Header}
-		anchor := head
-		anchor.Time = 0
+		anchor := head.Anchor(protocol.OutboxCheckpoint{})
 		if opened, err := base.OpenHead(f.replica.image, anchor); err != nil || opened != head {
 			t.Fatalf("snapshot head %+v, want %+v: %v", opened, head, err)
 		}
-		wrongHead := head
+		wrongHead := anchor
 		wrongHead.BlockID[0] ^= 1
 		if _, err := base.OpenHead(img, wrongHead); err == nil {
 			t.Fatal("snapshot accepted wrong BlockID")

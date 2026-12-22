@@ -263,7 +263,7 @@ func (d deployment) settle(e *rangeEvidence, manifests da.SettledManifests, post
 		H: post.ConsensusHeight, BlockID: post.ConsensusBlockID, ConsensusRoot: post.ConsensusStateRoot,
 		E: post.ExecutionHeight, ExecutionHash: post.ExecutionBlockHash, ExecutionRoot: post.ExecutionStateRoot,
 	}
-	record := checkpoint.VerifiedAccepted{Head: end, BatchCommitment: claims.BatchCommitment, ProofConfigHash: d.proofConfig}
+	record := checkpoint.VerifiedAccepted{StateAnchor: end.Anchor(protocol.OutboxCheckpoint{}), BatchCommitment: claims.BatchCommitment, ProofConfigHash: d.proofConfig}
 	get(record.CheckID(checkpoint.AcceptedRoute{Network: d.network, Instance: d.instance}, log.Topics[1]))
 	query := func(height uint64) ([]byte, error) {
 		return el.CallContract(ctx, ethereum.CallMsg{To: &d.address, Data: pack(d.contract, "readAcceptedRecord", height)}, e.Acceptance.BlockNumber)

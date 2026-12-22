@@ -117,7 +117,7 @@ func (n *Node) verifySigningRetirement(a rolesigner.SigningRetirement) error {
 		return errors.Join(err, errors.New("signer retirement block mismatch"))
 	}
 	for _, f := range n.FinalizedCandidates(a.Through - 1) {
-		if f.ID != a.AcceptedID || !sameSettlementHead(installed, f.Head) || f.RegisteredID == (common.Hash{}) || f.Outbox == nil {
+		if f.ID != a.AcceptedID || installed.BlockAnchor() != f.Head || f.RegisteredID == (common.Hash{}) || f.Outbox == nil {
 			continue
 		}
 		outbox, err := n.InstalledOutbox(installed)

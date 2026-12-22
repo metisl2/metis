@@ -26,7 +26,7 @@ type CanonicalSettlement struct {
 	GenesisHash common.Hash
 	ChainID     string
 	Execution   string
-	Head        protocol.Head
+	Anchor      protocol.StateAnchor
 	Accepted    checkpoint.VerifiedAccepted
 	AcceptedID  common.Hash
 	FromBlock   uint64
@@ -107,9 +107,9 @@ func readCanonicalSettlement(ctx context.Context, r route, ref l1source.Referenc
 	if readErr != nil || err != nil {
 		return cut, errors.Join(readErr, err)
 	}
-	head := record.Head
+	head := record.StateAnchor
 	if head.H == 0 {
-		head = genesisHead
+		head = genesisHead.Anchor(protocol.OutboxCheckpoint{})
 	}
 	return CanonicalSettlement{header, r.AcceptedRoute, r.GenesisHash, chainID.String(), ref.ExecutionURL, head, record, id, r.FromBlock}, nil
 }

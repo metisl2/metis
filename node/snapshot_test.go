@@ -201,7 +201,7 @@ func TestSnapshotExecutionTargetWithoutOutbox(t *testing.T) {
 			base    durableSnapshot
 			install bool
 		}{{f.n, saved, true}, {restarted, restored, false}} {
-			got, err := tc.node.authenticateSnapshot(&tc.base.Base, tc.base.Trust, checkpoint.VerifiedAccepted{Head: head}, tc.install)
+			got, err := tc.node.authenticateSnapshot(&tc.base.Base, tc.base.Trust, checkpoint.VerifiedAccepted{StateAnchor: head.Anchor(protocol.OutboxCheckpoint{})}, tc.install)
 			if target < 60_000_000 {
 				if err == nil || err.Error() != "invalid execution parameters or parent gas limit" {
 					t.Fatalf("invalid target, install=%t: %v", tc.install, err)
@@ -595,7 +595,7 @@ func TestSnapshotSourceContinuation(t *testing.T) {
 		t.Fatal("missing deferred source projection")
 	}
 	// Authenticate the component against the independent full-replay root.
-	b, err := archive.authenticateSnapshot(&s, chainsnapshot.Trust{}, checkpoint.VerifiedAccepted{Head: h}, false)
+	b, err := archive.authenticateSnapshot(&s, chainsnapshot.Trust{}, checkpoint.VerifiedAccepted{StateAnchor: h.Anchor(protocol.OutboxCheckpoint{})}, false)
 	if err != nil || b.Source.applied != archive.source.applied || b.Source.parentRoot != archive.source.parentRoot {
 		t.Fatal("source checkpoint mismatch", err)
 	}
@@ -625,7 +625,7 @@ func TestSnapshotSourceContinuation(t *testing.T) {
 		t.Fatal("source projection did not advance")
 	}
 	s.Sources = nil
-	if _, err := archive.authenticateSnapshot(&s, chainsnapshot.Trust{}, checkpoint.VerifiedAccepted{Head: h}, false); err == nil || !strings.Contains(err.Error(), "consensus root") {
+	if _, err := archive.authenticateSnapshot(&s, chainsnapshot.Trust{}, checkpoint.VerifiedAccepted{StateAnchor: h.Anchor(protocol.OutboxCheckpoint{})}, false); err == nil || !strings.Contains(err.Error(), "consensus root") {
 		t.Fatal("accepted missing published source", err)
 	}
 }
@@ -672,10 +672,10 @@ func restoreSnapshotAtHead(t *testing.T, src *Node, result protocol.ResultHeader
 			t.Error(err)
 		}
 	})
-	if err := restored.installExecutionSnapshot(head, &loaded); err != nil {
+	if err := restored.installExecutionSnapshot(head.Anchor(protocol.OutboxCheckpoint{}), &loaded); err != nil {
 		t.Fatal(err)
 	}
-	base, err := restored.authenticateSnapshot(&loaded.Base, chainsnapshot.Trust{}, checkpoint.VerifiedAccepted{Head: head}, false)
+	base, err := restored.authenticateSnapshot(&loaded.Base, chainsnapshot.Trust{}, checkpoint.VerifiedAccepted{StateAnchor: head.Anchor(protocol.OutboxCheckpoint{})}, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -714,7 +714,7 @@ func TestKeyRevealFeeAtNormalSnapshot(t *testing.T) {
 	if err := collectSnapshotSources(&snap, n.History(), head.H); err != nil {
 		t.Fatal(err)
 	}
-	base, err := n.authenticateSnapshot(&snap, chainsnapshot.Trust{}, checkpoint.VerifiedAccepted{Head: head}, false)
+	base, err := n.authenticateSnapshot(&snap, chainsnapshot.Trust{}, checkpoint.VerifiedAccepted{StateAnchor: head.Anchor(protocol.OutboxCheckpoint{})}, false)
 	if err != nil {
 		t.Fatal(err)
 	}

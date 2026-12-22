@@ -188,7 +188,7 @@ func restoreForkBase(t *testing.T, n *Node) {
 	if err = collectSnapshotSources(&snap, n.History(), head.H); err != nil {
 		t.Fatal(err)
 	}
-	base, err := n.authenticateSnapshot(&snap, chainsnapshot.Trust{}, checkpoint.VerifiedAccepted{Head: head}, false)
+	base, err := n.authenticateSnapshot(&snap, chainsnapshot.Trust{}, checkpoint.VerifiedAccepted{StateAnchor: head.Anchor(protocol.OutboxCheckpoint{})}, false)
 	if err != nil {
 		t.Fatal(err)
 	}

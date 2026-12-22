@@ -31,7 +31,7 @@ func readSettlementView(ctx context.Context, route string, img *genesis.Image) (
 		return settlementView{}, err
 	}
 	return settlementView{
-		Anchor: prepared.Project(cut.AcceptedID, cut.Head), Chain: img.SourceAuthority().Chain, Head: cut.ExecutionHead, FromBlock: cut.FromBlock, SettlementTarget: cut.Target(),
+		Anchor: prepared.FromSettlement(cut.AcceptedID, cut.Anchor.BlockAnchor), Chain: img.SourceAuthority().Chain, Head: cut.ExecutionHead, FromBlock: cut.FromBlock, SettlementTarget: cut.Target(),
 		Network: cut.Network, Execution: cut.Execution,
 		ProxyCodeHash: cut.ProxyCodeHash,
 	}, nil

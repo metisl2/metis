@@ -127,7 +127,7 @@ func (s *Sync) processEvidence(anchor l1source.Anchor, file string) error {
 		return nil
 	}
 	record := finalizedRecord{
-		Range:        protocol.FinalizedRange{ID: id, BatchCommitment: accepted.BatchCommitment, RegisteredID: registered, HistoryVersion: index.Registration.HistoryVersion, Head: accepted.Head, Outbox: &accepted.Outbox},
+		Range:        protocol.FinalizedRange{ID: id, BatchCommitment: accepted.BatchCommitment, RegisteredID: registered, HistoryVersion: index.Registration.HistoryVersion, Head: accepted.BlockAnchor, Outbox: &accepted.Outbox},
 		Registration: l1Point{final.Number, final.Execution}, BeaconSlot: index.Registration.Slot,
 	}
 	return s.retainFinalized(anchor, record, finalityProof{final, index.Registry, index.Registration, index.Target})
@@ -193,7 +193,7 @@ func (s *Sync) retainFinalized(anchor l1source.Anchor, r finalizedRecord, proof 
 }
 
 func (s *Sync) publishFinalized() error {
-	return s.publish(func(v *protocol.SettlementView) {
+	return s.publish(func(v *protocol.SettlementFacts) {
 		v.FinalizedRecords = make([]protocol.FinalizedRange, 0, len(s.finalized))
 		v.Finalized, v.FinalizedID = nil, common.Hash{}
 		for _, r := range s.finalized {
@@ -291,12 +291,12 @@ func (s *Sync) canonicalHead(ctx context.Context, el *ethclient.Client, finalize
 }
 
 func (s *Sync) setAccepted(at l1Point, record *checkpoint.VerifiedAccepted, id common.Hash) error {
-	var h *protocol.Head
+	var h *protocol.BlockAnchor
 	var outbox *protocol.OutboxCheckpoint
 	if record != nil {
-		h, outbox = &record.Head, &record.Outbox
+		h, outbox = &record.BlockAnchor, &record.Outbox
 	}
-	if err := s.publish(func(v *protocol.SettlementView) {
+	if err := s.publish(func(v *protocol.SettlementFacts) {
 		v.CanonicalView, v.Accepted, v.AcceptedID, v.AcceptedOutbox = at.Hash, h, id, outbox
 	}); err != nil {
 		return err

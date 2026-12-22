@@ -31,7 +31,7 @@ func request(ctx context.Context, fn func(context.Context) error) error {
 
 type settlementNode interface {
 	History() *node.History
-	PublishSettlement(protocol.SettlementView) error
+	PublishSettlement(protocol.SettlementFacts) error
 	HaltSettlement([]byte) error
 }
 
@@ -46,7 +46,7 @@ type Sync struct {
 	db                   *pebble.Database
 
 	mu        sync.Mutex // serializes publication of the independent observations
-	view      protocol.SettlementView
+	view      protocol.SettlementFacts
 	finalized map[uint64]finalizedRecord // owned by PollSettlement after startup
 
 	safe      l1Point
@@ -74,14 +74,14 @@ func Open(dir, routeFile, evidence string, image *genesis.Image, n *node.Node, s
 	s := &Sync{
 		route: r, evidence: evidence, authority: image.SourceAuthority(), primary: primary, independent: independent,
 		source: source, node: n, openHistory: openHistory, db: db,
-		view:      protocol.SettlementView{Network: r.Network, Instance: r.Instance, Genesis: image.Commitments.GenesisBlockID},
+		view:      protocol.SettlementFacts{Network: r.Network, Instance: r.Instance, Genesis: image.Commitments.GenesisBlockID},
 		finalized: make(map[uint64]finalizedRecord),
 	}
 	if err := s.restore(); err != nil {
 		return nil, errors.Join(err, db.Close())
 	}
 	s.da.schedule = image.Schedule
-	if err := s.publish(func(v *protocol.SettlementView) { v.DATracking = true }); err != nil {
+	if err := s.publish(func(v *protocol.SettlementFacts) { v.DATracking = true }); err != nil {
 		return nil, errors.Join(err, db.Close())
 	}
 	if err := s.restoreDA(); err != nil {
@@ -161,7 +161,7 @@ func (s *Sync) restore() error {
 	return s.publishFinalized()
 }
 
-func (s *Sync) publish(update func(*protocol.SettlementView)) error {
+func (s *Sync) publish(update func(*protocol.SettlementFacts)) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	current := s.view

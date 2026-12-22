@@ -215,8 +215,8 @@ func TestCanonicalSettlement(t *testing.T) {
 			if err == nil && !c.genesis && got.Accepted.ProofConfigHash != facts[2] {
 				t.Fatal("lost Accepted proof configuration", got.Accepted.ProofConfigHash)
 			}
-			if err != nil || got.Head != want {
-				t.Fatalf("canonical anchor = %+v, %v; want %+v", got.Head, err, want)
+			if err != nil || got.Anchor.BlockAnchor != want.BlockAnchor() {
+				t.Fatalf("canonical anchor = %+v, %v; want %+v", got.Anchor, err, want)
 			}
 		})
 	}

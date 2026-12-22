@@ -405,7 +405,7 @@ func TestPublicAuctionConflict(t *testing.T) {
 			if err := collectSnapshotSources(&snap, n.History(), n.Head().H); err != nil {
 				t.Fatal(err)
 			}
-			base, err := n.authenticateSnapshot(&snap, chainsnapshot.Trust{}, checkpoint.VerifiedAccepted{Head: n.Head()}, false)
+			base, err := n.authenticateSnapshot(&snap, chainsnapshot.Trust{}, checkpoint.VerifiedAccepted{StateAnchor: n.Head().Anchor(protocol.OutboxCheckpoint{})}, false)
 			if err != nil {
 				t.Fatal(err)
 			}

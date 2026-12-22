@@ -97,7 +97,7 @@ func TestUnsignedReplayWorkspace(t *testing.T) {
 	commitment, _ := da.BatchCommitment([]common.Hash{id})
 	batch := l1sync.SettlementPublication{
 		AcceptedID: common.Hash{1},
-		Accepted:   checkpoint.VerifiedAccepted{BatchCommitment: commitment, Head: post, Outbox: outbox},
+		Accepted:   checkpoint.VerifiedAccepted{BatchCommitment: commitment, StateAnchor: post.Anchor(outbox)},
 		Batches:    []l1sync.BatchPublication{{BatchID: id, Manifest: manifest}},
 	}
 	if err := Finalized(t.Context(), io.Discard, image, dst, "", "", false, []l1sync.SettlementPublication{batch}, BlobSources{}); err == nil {
@@ -286,7 +286,7 @@ func TestReplaySettlementOfSeveralBatches(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		return checkpoint.VerifiedAccepted{BatchCommitment: batch, Head: head, Outbox: outbox}
+		return checkpoint.VerifiedAccepted{BatchCommitment: batch, StateAnchor: head.Anchor(outbox)}
 	}
 	one, _ := da.BatchCommitment([]common.Hash{batches[0].BatchID})
 	many, _ := da.BatchCommitment([]common.Hash{batches[1].BatchID, batches[2].BatchID, batches[3].BatchID})

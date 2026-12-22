@@ -22,7 +22,7 @@ import (
 var latestOriginSelector = abimethod.Selector("latest()")
 
 func (s *Base) Authenticate(image *genesis.Image, accepted checkpoint.VerifiedAccepted, chain execution.Chain, header func(common.Hash, uint64) *types.Header) (*VerifiedState, error) {
-	h, err := s.OpenHead(image, accepted.Head)
+	h, err := s.OpenHead(image, accepted.StateAnchor)
 	if err != nil {
 		return nil, err
 	}
@@ -103,7 +103,7 @@ type VerifiedState struct {
 
 // ExecutionBody authenticates the BLOCKHASH ancestors and decodes the body
 // committed by the finalized execution header.
-func (s *Snapshot) ExecutionBody(h protocol.Head, genesisHeight uint64) (*types.Body, error) {
+func (s *Snapshot) ExecutionBody(h protocol.StateAnchor, genesisHeight uint64) (*types.Body, error) {
 	if h.E < genesisHeight || uint64(len(s.Headers)) != min(uint64(blockHashWindow-1), h.E-genesisHeight)+1 {
 		return nil, errors.New("snapshot BLOCKHASH window length mismatch")
 	}

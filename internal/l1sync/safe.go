@@ -11,6 +11,7 @@ import (
 
 	"github.com/metisl2/metis/l1source"
 	"github.com/metisl2/metis/l1source/checkpoint"
+	"github.com/metisl2/metis/node"
 	"github.com/metisl2/metis/protocol"
 )
 
@@ -238,33 +239,17 @@ func (s *Sync) safeAccepted(ctx context.Context, left *ethclient.Client, header 
 func (s *Sync) matchesInstalledSafe(record checkpoint.VerifiedAccepted) (bool, error) {
 	view, release := s.openHistory()
 	defer release()
-	if record.H > view.Head().H {
-		return false, nil
-	}
-	if base, ok := view.SnapshotHead(); ok && record.H < base.H {
-		if first := view.Records().FirstRecord(); first == 0 || record.H < first {
-			return false, nil
-		}
-	}
-	h, err := view.Records().InstalledHeadAt(record.H)
-	if err != nil {
-		return false, err
-	}
-	record.Time = h.Time
-	if record.Head != h {
-		return false, nil
-	}
-	outbox, err := view.InstalledOutbox(h)
-	return outbox == record.Outbox, err
+	_, match, err := view.MatchAnchor(record.StateAnchor)
+	return match == node.AnchorMatched, err
 }
 
 func (s *Sync) publishSafe(at l1Point, local protocol.Head, record *checkpoint.VerifiedAccepted, id common.Hash) error {
-	var head *protocol.Head
+	var head *protocol.BlockAnchor
 	var outbox *protocol.OutboxCheckpoint
 	if record != nil {
-		head, outbox = &record.Head, &record.Outbox
+		head, outbox = &record.BlockAnchor, &record.Outbox
 	}
-	if err := s.publish(func(v *protocol.SettlementView) {
+	if err := s.publish(func(v *protocol.SettlementFacts) {
 		v.SafeView, v.Safe, v.SafeID, v.SafeOutbox = at.Hash, head, id, outbox
 	}); err != nil {
 		return err

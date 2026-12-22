@@ -272,7 +272,7 @@ func (n *Node) installFinalizedRange(ctx context.Context, s da.SettledManifests,
 // finalizedEndpoints finds the Accepted record that commits to the manifests
 // and ends where they end, and requires their parent to be an authenticated
 // endpoint too. The endpoints between the manifests have no record.
-func (n *Node) finalizedEndpoints(view *protocol.SettlementView, s da.SettledManifests, id common.Hash) (*protocol.FinalizedRange, error) {
+func (n *Node) finalizedEndpoints(view *protocol.SettlementFacts, s da.SettledManifests, id common.Hash) (*protocol.FinalizedRange, error) {
 	var end *protocol.FinalizedRange
 	m := s.Span()
 	parentOK := m.StartHeight == 1
@@ -287,7 +287,7 @@ func (n *Node) finalizedEndpoints(view *protocol.SettlementView, s da.SettledMan
 			if err != nil {
 				return nil, err
 			}
-			parentOK = sameSettlementHead(installed, r.Head) && outbox == *r.Outbox
+			parentOK = installed.BlockAnchor() == r.Head && outbox == *r.Outbox
 		}
 		if r.Head.H == m.EndHeight && r.BatchCommitment == id && r.Outbox != nil && r.RegisteredID != (common.Hash{}) {
 			end = r
@@ -310,7 +310,7 @@ func (n *Node) hasFinalizedCertificate(s da.SettledManifests, id common.Hash, en
 		return false, err
 	}
 	outbox, err := n.InstalledOutbox(installed)
-	if err != nil || !sameSettlementHead(installed, end.Head) || outbox != *end.Outbox {
+	if err != nil || installed.BlockAnchor() != end.Head || outbox != *end.Outbox {
 		return false, errors.Join(err, errors.New("installed endpoint differs from finalized settlement range"))
 	}
 	// The completed coverage index and its certificate commit atomically. A
@@ -334,7 +334,7 @@ func (n *Node) hasFinalizedCertificate(s da.SettledManifests, id common.Hash, en
 			prior.Record.BatchCommitment != id ||
 			prior.Record.Outbox == nil ||
 			*prior.Record.Outbox != outbox ||
-			!sameSettlementHead(installed, prior.Record.Head) {
+			installed.BlockAnchor() != prior.Record.Head {
 			return false, errors.New("retained certificate differs from finalized view")
 		}
 		return true, nil
@@ -660,7 +660,7 @@ func (work *Node) preflightReplay(ctx context.Context, input *EvidenceHeight, ou
 // of 64 Batches can span many thousands of heights between those endpoints.
 func (n *Node) checkRangeFinality(intent rangeInstallIntent, proof *protocol.ProofArtifact) error {
 	if view := n.settlement.current.Load(); view != nil {
-		check := func(h protocol.Head, box *protocol.OutboxCheckpoint) error {
+		check := func(h protocol.BlockAnchor, box *protocol.OutboxCheckpoint) error {
 			if h.H <= intent.Parent.H || h.H > intent.StagedThrough {
 				return nil
 			}
@@ -668,9 +668,9 @@ func (n *Node) checkRangeFinality(intent rangeInstallIntent, proof *protocol.Pro
 			if err != nil {
 				return err
 			}
-			if !sameSettlementHead(end.Head, h) || box != nil && end.Outbox != *box {
+			if end.Head.BlockAnchor() != h || box != nil && end.Outbox != *box {
 				raw, err := json.Marshal(struct {
-					Settlement *protocol.SettlementView
+					Settlement *protocol.SettlementFacts
 					Range      rangeInstallIntent
 					Proof      *protocol.ProofArtifact
 				}{view, intent, proof})

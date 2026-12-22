@@ -75,13 +75,13 @@ func settlementRoute(ctx context.Context, route string, img *genesis.Image, a *d
 	if err != nil {
 		return prepared.Cursor{}, head, err
 	}
-	v := facts.Head
+	v := facts.Anchor
 	head, err = installed(v.H)
 	if err != nil {
 		return prepared.Cursor{}, head, err
 	}
-	if prepared.Project(facts.AcceptedID, head) != prepared.Project(facts.AcceptedID, v) {
+	if v.BlockAnchor != head.BlockAnchor() {
 		return prepared.Cursor{}, head, errors.New("accepted anchor differs from installed source")
 	}
-	return prepared.Start(facts.Network, facts.Target(), prepared.Project(facts.AcceptedID, v)), head, a.Bind(facts.Network)
+	return prepared.Start(facts.Network, facts.Target(), prepared.Project(facts.AcceptedID, head)), head, a.Bind(facts.Network)
 }

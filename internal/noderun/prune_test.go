@@ -540,9 +540,9 @@ func TestFinalizedAutomaticStateRotation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	initial := protocol.SettlementView{Network: trust.Route.Network, Instance: trust.Route.Instance,
-		Genesis: full.node.Records().GenesisHead().BlockID, Finalized: &selected, FinalizedID: trust.AcceptedID,
-		FinalizedRecords: []protocol.FinalizedRange{{Head: selected, ID: trust.AcceptedID, RegisteredID: trust.RegisteredID, HistoryVersion: trust.HistoryVersion, Outbox: &outbox}}}
+	initial := protocol.SettlementFacts{Network: trust.Route.Network, Instance: trust.Route.Instance,
+		Genesis: full.node.Records().GenesisHead().BlockID, Finalized: new(selected.BlockAnchor()), FinalizedID: trust.AcceptedID,
+		FinalizedRecords: []protocol.FinalizedRange{{Head: selected.BlockAnchor(), ID: trust.AcceptedID, RegisteredID: trust.RegisteredID, HistoryVersion: trust.HistoryVersion, Outbox: &outbox}}}
 	if err := full.node.PublishSettlement(initial); err != nil {
 		t.Fatal(err)
 	}
@@ -567,9 +567,9 @@ func TestFinalizedAutomaticStateRotation(t *testing.T) {
 			t.Fatal(err)
 		}
 		view := initial
-		view.Finalized, view.FinalizedID = &head, tail.AcceptedID
+		view.Finalized, view.FinalizedID = new(head.BlockAnchor()), tail.AcceptedID
 		view.FinalizedRecords = append(view.FinalizedRecords,
-			protocol.FinalizedRange{Head: head, ID: tail.AcceptedID, RegisteredID: trust.RegisteredID, HistoryVersion: trust.HistoryVersion, Outbox: &tailOutbox})
+			protocol.FinalizedRange{Head: head.BlockAnchor(), ID: tail.AcceptedID, RegisteredID: trust.RegisteredID, HistoryVersion: trust.HistoryVersion, Outbox: &tailOutbox})
 		if err := archive.node.PublishSettlement(view); err != nil {
 			t.Fatal(err)
 		}

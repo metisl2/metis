@@ -88,16 +88,14 @@ func checkCapacityArchive(t *testing.T, archive string, height uint64, firstBlob
 		t.Fatal(err)
 	}
 	route := checkpoint.AcceptedRoute{Network: manifests.First().NetworkInstanceID, Instance: in.Target.Instance}
-	// StateAnchor omits the local head timestamp.
-	in.Parent.Time, in.Post.Time = 0, 0
-	if in.Parent != before.head() || in.ParentOutbox != before.Outbox || in.Post != after.head() || in.PostOutbox != after.Outbox {
+	if in.Parent.Anchor(in.ParentOutbox) != before.anchor() || in.Post.Anchor(in.PostOutbox) != after.anchor() {
 		t.Fatal("wrong anchors in RangeAccepted")
 	}
-	record := checkpoint.VerifiedAccepted{Head: after.head(), Outbox: after.Outbox, BatchCommitment: claims.BatchCommitment, ProofConfigHash: p}
+	record := checkpoint.VerifiedAccepted{StateAnchor: after.anchor(), BatchCommitment: claims.BatchCommitment, ProofConfigHash: p}
 	if err := record.CheckID(route, accepted.AcceptedID); err != nil {
 		t.Fatal(err)
 	}
-	parent := checkpoint.VerifiedAccepted{Head: before.head(), Outbox: before.Outbox}
+	parent := checkpoint.VerifiedAccepted{StateAnchor: before.anchor()}
 	journal := bytes.Join([][]byte{
 		route.Network[:], route.Instance[:], p[:], prefix[:], claims.BatchCommitment[:], claims.ReplayCommitment[:],
 		claims.RangePublicationCommitment[:], historyID[:], parent.RecordABI()[64:], record.RecordABI()[64:],

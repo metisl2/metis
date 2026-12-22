@@ -9,6 +9,7 @@ import (
 	"github.com/metisl2/metis/executor/publication"
 	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/jsonfile"
+	"github.com/metisl2/metis/protocol"
 	"github.com/metisl2/metis/protocol/bridge"
 )
 
@@ -51,7 +52,7 @@ func TestFrozenRouteAtFinalizedDeployment(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f.Snapshot = indexer.Snapshot{Head: post.Head, Checkpoint: post.Outbox}
+	f.Snapshot = indexer.Snapshot{Head: protocol.Head{H: post.H, E: post.E, BlockID: post.BlockID, ConsensusRoot: post.ConsensusRoot, ExecutionRoot: post.ExecutionRoot, ExecutionHash: post.ExecutionHash}, Checkpoint: post.Outbox}
 	check := frozenRoute(work, image)
 	if err := check(t.Context(), f); err != nil {
 		t.Fatal(err)

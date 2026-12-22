@@ -61,8 +61,8 @@ func TestInstalledRangeSubscriptions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	record := protocol.FinalizedRange{Head: head, ID: common.Hash{1}, BatchCommitment: id, RegisteredID: common.Hash{2}, HistoryVersion: 1, Outbox: &box}
-	view := protocol.SettlementView{Network: img.NetworkInstanceID(), Genesis: img.Commitments.GenesisBlockID, Instance: common.Hash{3}, Finalized: &head, FinalizedID: record.ID, FinalizedRecords: []protocol.FinalizedRange{record}}
+	record := protocol.FinalizedRange{Head: head.BlockAnchor(), ID: common.Hash{1}, BatchCommitment: id, RegisteredID: common.Hash{2}, HistoryVersion: 1, Outbox: &box}
+	view := protocol.SettlementFacts{Network: img.NetworkInstanceID(), Genesis: img.Commitments.GenesisBlockID, Instance: common.Hash{3}, Finalized: new(head.BlockAnchor()), FinalizedID: record.ID, FinalizedRecords: []protocol.FinalizedRange{record}}
 	f.normal(call(4))
 	t.Run("restart", func(t *testing.T) {
 		path := t.TempDir()
