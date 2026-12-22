@@ -67,18 +67,29 @@ func OpenExecutionView(ctx context.Context, image *genesis.Image, route string) 
 	return v, nil
 }
 
-// Prepare checks a BuildRange or DiscoverRange result against the target and
-// returns the direct call. A cache hit requires no evidence server.
-func (v *ExecutionView) Prepare(ctx context.Context, client *http.Client, origin *url.URL, p Proof) (Transaction, error) {
-	proof, err := v.opening(ctx, client, origin, p)
+// PrepareReference verifies an exact caller-selected immutable reference.
+// This is the low-level CLI path. PlanDelivery discovers and simulates instead.
+func (v *ExecutionView) PrepareReference(ctx context.Context, client *http.Client, origin *url.URL, domain bridge.SourceDomain, ref common.Hash, nonce, width uint64, budget int64) (Proof, Transaction, error) {
+	p, err := BuildRange(ctx, client, origin, domain, ref, nonce, width, budget)
 	if err != nil {
-		return Transaction{}, err
+		return Proof{}, Transaction{}, err
 	}
-	data, err := proof.ExecutionCalldata(p.Identity, p.Envelopes, p.Aux)
+	if err = v.image.CheckOutboxIdentity(p.Identity); err != nil {
+		return Proof{}, Transaction{}, err
+	}
+	opening, err := v.opening(ctx, client, origin, p)
 	if err != nil {
-		return Transaction{}, err
+		return Proof{}, Transaction{}, err
 	}
-	return v.transaction(ctx, data)
+	data, err := opening.ExecutionCalldata(p.Identity, p.Envelopes, p.Aux)
+	if err != nil {
+		return Proof{}, Transaction{}, err
+	}
+	tx, err := v.transaction(ctx, data)
+	if err != nil {
+		return Proof{}, Transaction{}, err
+	}
+	return p, tx, nil
 }
 
 func (v *ExecutionView) transaction(ctx context.Context, data []byte) (Transaction, error) {
@@ -88,11 +99,10 @@ func (v *ExecutionView) transaction(ctx context.Context, data []byte) (Transacti
 	return Transaction{To: v.dispatcher, Data: data, BlockHash: v.cut.ExecutionHead.Hash()}, nil
 }
 
+// The range is already bound to the approved Outbox by CheckOutboxIdentity
+// or by discovery under the exact source descriptor and tree ID.
 func (v *ExecutionView) opening(ctx context.Context, client *http.Client, origin *url.URL, p Proof) (bridge.RootProof, error) {
 	var proof bridge.RootProof
-	if err := v.image.CheckOutboxIdentity(p.Identity); err != nil {
-		return proof, err
-	}
 	root, err := p.Identity.ID()
 	if err != nil {
 		return proof, err

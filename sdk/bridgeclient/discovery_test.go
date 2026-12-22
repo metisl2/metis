@@ -1,4 +1,4 @@
-package bridgeclient_test
+package bridgeclient
 
 import (
 	"context"
@@ -18,7 +18,6 @@ import (
 	"github.com/ethereum/go-ethereum/crypto"
 
 	"github.com/metisl2/metis/protocol/bridge"
-	"github.com/metisl2/metis/sdk/bridgeclient"
 )
 
 // The immutable objects and expected MessageIDs are captured from the two
@@ -91,9 +90,9 @@ func TestDiscoverRange(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, _, err = bridgeclient.DiscoverRange(t.Context(), s.Client(), origin, v.Source, otherTree, 0, 0, 1, 1<<20, 1, func(context.Context, hash, bridgeclient.Proof) error {
+		_, err = discoverRange(t.Context(), s.Client(), origin, v.Source, otherTree, 0, 0, 1, &Limits{EnvelopeBytes: 1 << 20, CatalogPages: 1}, func(context.Context, hash, Proof) (bridge.RootProof, error) {
 			t.Fatal("misfiled root reached certification")
-			return nil
+			return bridge.RootProof{}, nil
 		})
 		if err == nil || !strings.Contains(err.Error(), "unexpected discovery tree") {
 			t.Fatal(err)
@@ -160,27 +159,28 @@ func TestDiscoverRange(t *testing.T) {
 				t.Fatal(err)
 			}
 			attempts := map[hash]int{}
-			ref, proof, err := bridgeclient.DiscoverRange(t.Context(), s.Client(), origin, v.Source, v.Tree, 0, tc.nonce, tc.width, budget, tc.pages, func(_ context.Context, ref hash, _ bridgeclient.Proof) error {
+			found, err := discoverRange(t.Context(), s.Client(), origin, v.Source, v.Tree, 0, tc.nonce, tc.width, &Limits{EnvelopeBytes: budget, CatalogPages: tc.pages}, func(_ context.Context, ref hash, _ Proof) (bridge.RootProof, error) {
 				attempts[ref]++
 				if ref != tc.usable {
-					return errors.New("route unavailable")
+					return bridge.RootProof{}, errors.New("route unavailable")
 				}
-				return nil
+				return bridge.RootProof{}, nil
 			})
+			ref, proof := found.ref, found.Proof
 			if tc.name == "same root alternate evidence" {
 				one := int64(len(objects[dir+"/messages/0"]))
-				alt, _, budgetErr := bridgeclient.DiscoverRange(t.Context(), s.Client(), origin, v.Source, v.Tree, 0, 0, 1, one, tc.pages, func(_ context.Context, ref hash, _ bridgeclient.Proof) error {
+				alt, budgetErr := discoverRange(t.Context(), s.Client(), origin, v.Source, v.Tree, 0, 0, 1, &Limits{EnvelopeBytes: one, CatalogPages: tc.pages}, func(_ context.Context, ref hash, _ Proof) (bridge.RootProof, error) {
 					if ref == v.Alternate {
-						return nil
+						return bridge.RootProof{}, nil
 					}
-					return errors.New("route unavailable")
+					return bridge.RootProof{}, errors.New("route unavailable")
 				})
-				if budgetErr != nil || alt != v.Alternate {
+				if budgetErr != nil || alt.ref != v.Alternate {
 					t.Fatal("alternative evidence downloaded the same Envelope twice", alt, budgetErr)
 				}
 				// A partial response consumes its bytes, even if no proof can be built.
-				_, _, budgetErr = bridgeclient.DiscoverRange(t.Context(), s.Client(), origin, v.Source, v.Tree, 0, 0, 1, one-1, tc.pages, func(context.Context, hash, bridgeclient.Proof) error {
-					return errors.New("route unavailable")
+				_, budgetErr = discoverRange(t.Context(), s.Client(), origin, v.Source, v.Tree, 0, 0, 1, &Limits{EnvelopeBytes: one - 1, CatalogPages: tc.pages}, func(context.Context, hash, Proof) (bridge.RootProof, error) {
+					return bridge.RootProof{}, errors.New("route unavailable")
 				})
 				if budgetErr == nil || !strings.Contains(budgetErr.Error(), "envelope budget exhausted") {
 					t.Fatal("alternative evidence reset the download budget", budgetErr)

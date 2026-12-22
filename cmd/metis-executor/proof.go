@@ -43,11 +43,11 @@ func proofCommand() *cobra.Command {
 		}
 		ctx, cancel := context.WithTimeout(cmd.Context(), 30*time.Second)
 		defer cancel()
-		proof, err := bridgeclient.BuildRange(ctx, http.DefaultClient, origin, source, ref, nonce, width, budget)
-		if err != nil {
-			return err
-		}
 		if route == "" {
+			proof, err := bridgeclient.BuildRange(ctx, http.DefaultClient, origin, source, ref, nonce, width, budget)
+			if err != nil {
+				return err
+			}
 			return json.NewEncoder(cmd.OutOrStdout()).Encode(proof)
 		}
 		image, err := genesis.BuildApproved(network, artifacts)
@@ -59,7 +59,7 @@ func proofCommand() *cobra.Command {
 			return err
 		}
 		defer view.Close()
-		tx, err := view.Prepare(ctx, http.DefaultClient, origin, proof)
+		proof, tx, err := view.PrepareReference(ctx, http.DefaultClient, origin, source, ref, nonce, width, budget)
 		if err != nil {
 			return err
 		}

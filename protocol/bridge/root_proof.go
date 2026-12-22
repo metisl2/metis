@@ -80,20 +80,28 @@ func ABIByteSlices(values []hexutil.Bytes) [][]byte {
 
 // ExecutionCalldata builds the direct Ethereum Dispatcher entry point.
 func (p RootProof) ExecutionCalldata(root RootIdentity, envelopes []hexutil.Bytes, aux []common.Hash) ([]byte, error) {
+	if len(envelopes) == 1 {
+		return p.single("execute", root, envelopes[0], aux)
+	}
 	if len(envelopes) == 0 {
-		return nil, errors.New("empty message range")
+		return nil, errors.New("invalid message range")
 	}
 	args := abi.Arguments{rootArgs[1], rootProofABI[0], {Type: abiType("bytes[]")}, {Type: abiType("bytes32[]")}}
-	name := "executeRange"
-	var raw []byte
-	var err error
-	if len(envelopes) == 1 {
-		name = "execute"
-		args[2] = rawBytes
-		raw, err = args.Pack(root, p, []byte(envelopes[0]), aux)
-	} else {
-		raw, err = args.Pack(root, p, ABIByteSlices(envelopes), aux)
-	}
+	return encodeDelivery("executeRange", args, root, p, ABIByteSlices(envelopes), aux)
+}
+
+// ProtectedGenericCalldata selects the atomic Generic entry point on Ethereum.
+func (p RootProof) ProtectedGenericCalldata(root RootIdentity, canonical hexutil.Bytes, aux []common.Hash) ([]byte, error) {
+	return p.single("executeGenericOrRevert", root, canonical, aux)
+}
+
+func (p RootProof) single(name string, root RootIdentity, envelope hexutil.Bytes, aux []common.Hash) ([]byte, error) {
+	args := abi.Arguments{rootArgs[1], rootProofABI[0], rawBytes, {Type: abiType("bytes32[]")}}
+	return encodeDelivery(name, args, root, p, []byte(envelope), aux)
+}
+
+func encodeDelivery(name string, args abi.Arguments, values ...any) ([]byte, error) {
+	raw, err := args.Pack(values...)
 	if err != nil {
 		return nil, err
 	}

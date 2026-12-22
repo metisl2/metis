@@ -18,26 +18,27 @@ import (
 	"github.com/metisl2/metis/protocol/bridge"
 )
 
-// DiscoverRange tries permanent and live references, alternate evidence for
-// those roots and other roots covering the interval. usable checks
-// the target chain's cache or current certification route. The caller limits
-// the number of pages and aggregate Envelope bytes across candidates.
-func DiscoverRange(ctx context.Context, client *http.Client, origin *url.URL, d bridge.SourceDomain, tree common.Hash, epoch, nonce, width uint64, budget int64, pages int, usable func(context.Context, common.Hash, Proof) error) (common.Hash, Proof, error) {
+type selection struct {
+	Proof
+	ref     common.Hash
+	opening bridge.RootProof
+}
+
+// All candidates, ranges and mirrors charge the same request's budget.
+// A verified opening travels with the proof it authorized.
+func discoverRange(ctx context.Context, client *http.Client, origin *url.URL, d bridge.SourceDomain, tree common.Hash, epoch, nonce, width uint64, limits *Limits, open func(context.Context, common.Hash, Proof) (bridge.RootProof, error)) (selection, error) {
 	var zero common.Hash
-	if pages <= 0 || usable == nil {
-		return zero, Proof{}, errors.New("missing discovery budget or target route verifier")
-	}
 	seen := map[common.Hash]bool{}
 	uncovered := map[common.Hash]bool{}
 	// Every candidate covers the same source positions. Recheck membership
 	// under each root without charging the Envelope bytes more than once.
 	var envelopes []hexutil.Bytes
 	var last error
-	for ref, expectedRoot := range discoveryCandidates(ctx, client, origin, tree, epoch, pages, uncovered) {
+	for ref, expectedRoot := range discoveryCandidates(ctx, client, origin, tree, epoch, &limits.CatalogPages, uncovered) {
 		if ref == zero || seen[ref] {
 			continue
 		}
-		if budget <= 0 && uint64(len(envelopes)) < width {
+		if limits.EnvelopeBytes <= 0 && uint64(len(envelopes)) < width {
 			last = errEnvelopeBudget
 			break
 		}
@@ -61,23 +62,24 @@ func DiscoverRange(ctx context.Context, client *http.Client, origin *url.URL, d 
 			continue
 		}
 		p.Envelopes = envelopes
-		p, err = openEnvelopes(ctx, client, origin, d, p, nonce, width, &budget)
+		p, err = openEnvelopes(ctx, client, origin, d, p, nonce, width, &limits.EnvelopeBytes)
 		envelopes = p.Envelopes
 		if err == nil {
-			err = usable(ctx, ref, p)
-		}
-		if err == nil {
-			return ref, p, nil
+			var opening bridge.RootProof
+			opening, err = open(ctx, ref, p)
+			if err == nil {
+				return selection{Proof: p, ref: ref, opening: opening}, nil
+			}
 		}
 		last = err
 	}
 	if err := ctx.Err(); err != nil {
-		return zero, Proof{}, err
+		return selection{}, err
 	}
-	return zero, Proof{}, errors.Join(errors.New("no usable published root within discovery budget"), last)
+	return selection{}, errors.Join(errors.New("no usable published root within discovery budget"), last)
 }
 
-func discoveryCandidates(ctx context.Context, client *http.Client, origin *url.URL, tree common.Hash, epoch uint64, pages int, uncovered map[common.Hash]bool) iter.Seq2[common.Hash, common.Hash] {
+func discoveryCandidates(ctx context.Context, client *http.Client, origin *url.URL, tree common.Hash, epoch uint64, pages *int, uncovered map[common.Hash]bool) iter.Seq2[common.Hash, common.Hash] {
 	return func(yield func(common.Hash, common.Hash) bool) {
 		var zero common.Hash
 		dir := fmt.Sprintf("v1/trees/%s/epochs/%d", tree, epoch)
@@ -95,13 +97,13 @@ func discoveryCandidates(ctx context.Context, client *http.Client, origin *url.U
 			}
 		}
 		for _, root := range roots {
-			for ref := range catalogRefs(ctx, client, origin, "v1/root-evidence/"+root.Hex(), &pages) {
+			for ref := range catalogRefs(ctx, client, origin, "v1/root-evidence/"+root.Hex(), pages) {
 				if !yield(ref, root) {
 					return
 				}
 			}
 		}
-		for ref := range catalogRefs(ctx, client, origin, dir+"/roots", &pages) {
+		for ref := range catalogRefs(ctx, client, origin, dir+"/roots", pages) {
 			if !yield(ref, zero) {
 				return
 			}

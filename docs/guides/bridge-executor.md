@@ -99,9 +99,23 @@ node tools/bridge/static-wallet.mjs "$WALLET_ROUTE" "$STATIC_ORIGIN" "$TREE_ID" 
 
 `STATIC_ORIGIN` serves the `v1/` layout. Check that manifests contain numeric `tileFormatVersion: 1` and tiles are served under `v1/tiles/1/`. A full file has 8,192 bytes. A partial file ending in `.p/N` has exactly `32 * N` bytes. Rebuild the development index and S3 publication from the same fresh source if they contain earlier encodings. Preserve formally published history and its original reader. Supply a known `rootRef` or use discovery. The client tries `latest.json`, `live.json`, other evidence for either identity and other covering roots. Switch mirrors or retry if none verifies. After a reorg reopen Activity to follow the original hash, canonical message Outcome and source payment status. Verify a replacement transaction before confirming another signature. No signature is repeated automatically.
 
-For Go callers, open a pinned Ethereum view with `bridgeclient.OpenExecutionView`. Pass `view.Prepare` as the usability check in `DiscoverRange` through a callback that passes the selected mirror and retains the successful transaction. Call `view.PrepareBatch` with verified ranges in delivery order for a single `executeMessages` transaction. Split ranges at Epoch boundaries. The batch rejects overlapping source positions, more than 32 ranges or more than 256 messages. Close the view after preparing the call. Reopen it after a reorg and simulate the actual transaction with the intended payer before signing.
+For Go delivery, use `bridgeclient.Client` with the approved Genesis image, the Ethereum route file, an HTTP client and ordered static mirrors. Give the plan a context deadline and explicit request, catalog and Envelope budgets. A plan without a caller deadline has a 30-second deadline.
 
-For an Ethereum principal refund, obtain a `bridge.RefundCandidate` from the joined receipt index or the two original logs. Pass it with the selected height, AcceptedID, original MessageID and a Metis archive client to `view.PrepareRefund`. The client checks the Metis block against the record, requests the Dispatcher account and both storage proofs, and simulates the payment at the pinned Ethereum block. Review the returned recipient, base-unit amount and transaction. If the endpoint precedes the failure, wait for a later record. If it was replaced, reopen the view and review the new proof before signing. Refunds have no RootRef dependency.
+```go
+client := bridgeclient.Client{
+    Network: image, Route: routeFile, HTTP: httpClient,
+    Mirrors: []*url.URL{primary, secondary},
+    Limits: bridgeclient.Limits{StaticRequests: 512, CatalogPages: 12, EnvelopeBytes: 1 << 20},
+}
+terms := bridgeclient.Terms{Gas: gasLimit, MaxFeePerGas: feeCap, MaxPriorityFeePerGas: tipCap}
+plan, err := client.PlanDelivery(ctx, []bridgeclient.Range{{StartNonce: first, Count: count}}, payer, terms)
+```
+
+The client derives the source and tree from the image, splits Epochs in order, verifies membership and opens the exact root through the cache or an Accepted record. Static reads share one budget across all ranges and mirrors. A cache hit needs no evidence object. An unavailable or invalid candidate can fall back within that budget. The first position beyond 32 segments or 256 messages is reported as `*bridgeclient.SplitRequired`. Decide explicitly whether separate transactions are acceptable.
+
+Inspect `ChainID`, `Payer`, `Terms`, `BlockHash`, ordered `Ranges` and their MessageIDs, `To` and `Data`. `Simulation` is the return data of the actual zero-value call with those fees, gas and payer. Ordinary simulation can succeed while a target fails or waits. Use `client.PlanProtectedGeneric(ctx, nonce, payer, terms)` for a single Generic whose target must succeed. Recheck the block before signing and rebuild after reorganization. Neither method signs or submits. `BuildRange` still opens a specified reference offline. For the exact-reference CLI use `view.PrepareReference` with an approved `OpenExecutionView` and close that view after use.
+
+For an Ethereum principal refund, open `view, err := bridgeclient.OpenExecutionView(ctx, image, routeFile)` and defer `view.Close()` after checking the error. Obtain a `bridge.RefundCandidate` from the joined receipt index or the two original logs. Pass it with the selected height, AcceptedID, original MessageID and a Metis archive client to `view.PrepareRefund`. The client checks the Metis block against the record, requests the Dispatcher account and both storage proofs, and simulates the payment at the pinned Ethereum block. Review the returned recipient, base-unit amount and transaction. If the endpoint precedes the failure, wait for a later record. If it was replaced, reopen the view and review the new proof before signing. Refunds have no RootRef dependency.
 
 ### Read delivery controls in a client
 
