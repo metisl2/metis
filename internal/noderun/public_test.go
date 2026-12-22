@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -94,6 +95,67 @@ func historicalValidatorRoute(t *testing.T, open protocol.Open, id peer.ID) prot
 		t.Fatal(err)
 	}
 	return protocol.SignedRoute{Record: route, Signature: alternateValidatorSignature(t, protocol.SignDigest(digest))}
+}
+
+func TestHistoryFallback(t *testing.T) {
+	t.Chdir("../..")
+	source := archivedServices(t, "consensus")[0]
+	source.host.Handle(p2p.HeadersByRange, source.headerExchange().ServeRange)
+	info := peer.AddrInfo{ID: source.host.ID(), Addrs: source.host.Addrs()}
+	target := source.commonHead()
+	for _, mode := range []string{"gateway", "public"} {
+		t.Run(mode, func(t *testing.T) {
+			history := ""
+			if mode == "public" {
+				history = HistoryFull
+			}
+			local := serviceAtGenesis(t, "spec/genesis", history)
+			ctx := t.Context()
+			metrics, err := telemetry.New(ctx, telemetry.Config{}, mode, io.Discard)
+			if err != nil {
+				t.Fatal(err)
+			}
+			local.metrics = metrics
+			if err := local.host.Connect(ctx, info); err != nil {
+				t.Fatal(err)
+			}
+			awaitRemoteHead(t, local.host, info.ID, target)
+			head, id := target.BlockAnchor(), common.Hash{42}
+			fact := protocol.FinalizedRange{Head: head, ID: id, BatchCommitment: common.Hash{1}}
+			if err := local.node.PublishSettlement(protocol.SettlementFacts{Network: local.image.NetworkInstanceID(), Genesis: local.image.Commitments.GenesisBlockID, Instance: common.Hash{1}, DATracking: true, Finalized: &head, FinalizedID: id, FinalizedRecords: []protocol.FinalizedRange{fact}}); err != nil {
+				t.Fatal(err)
+			}
+			var attempts atomic.Int32
+			source.host.ServeFinalizedManifests(func(common.Hash) ([]byte, error) {
+				attempts.Add(1)
+				return nil, p2p.ErrMissingHistory
+			})
+			source.host.Handle(p2p.Chunk, func(peer.ID, []byte) ([]byte, error) { return []byte{0}, nil })
+			if mode == "public" {
+				local.syncSources(ctx, []peer.ID{info.ID}, newSyncSchedule())
+				if !strings.Contains(local.progress.Reason, p2p.ErrInvalidBundle.Error()) || !strings.Contains(local.progress.Reason, p2p.ErrMissingHistory.Error()) {
+					t.Errorf("public diagnosis %q", local.progress.Reason)
+				}
+			} else {
+				err = local.syncTarget(ctx, info, target, nil)
+				if !errors.Is(err, p2p.ErrInvalidBundle) || errors.Is(err, p2p.ErrMissingHistory) || !needsConfirmation(err, local.commonHead(), target) || !strings.Contains(err.Error(), p2p.ErrMissingHistory.Error()) {
+					t.Errorf("gateway diagnosis %v", err)
+				}
+			}
+			if attempts.Load() != 1 || local.commonHead().H != 0 || testutil.ToFloat64(metrics.Failures.WithLabelValues("invalid_bundle")) != 1 || testutil.ToFloat64(metrics.Failures.WithLabelValues("missing_history")) != 0 {
+				t.Errorf("wrong fallback metric or progress after %d attempts", attempts.Load())
+			}
+			source.host.Handle(p2p.Chunk, source.history.Chunk)
+			if mode == "public" {
+				local.syncSources(ctx, []peer.ID{info.ID}, newSyncSchedule())
+			} else if err := local.syncTarget(ctx, info, target, nil); err != nil {
+				t.Fatal(err)
+			}
+			if attempts.Load() != 2 || local.commonHead() != target || testutil.ToFloat64(metrics.Failures.WithLabelValues("invalid_bundle")) != 1 {
+				t.Fatal("signed retry did not clear fallback or retain the failure count", attempts.Load(), local.commonHead(), local.progress)
+			}
+		})
+	}
 }
 
 func TestPublicHistorySources(t *testing.T) {

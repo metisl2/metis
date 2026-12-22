@@ -82,6 +82,12 @@ func refreshWithPinnedReader(t *testing.T, local *service, source peer.ID) (bool
 	return advanced, err
 }
 
+func (s *service) pullFinalized(ctx context.Context, id peer.ID) error {
+	return s.pullStep(ctx, id, s.commonHead(), false, func(ctx context.Context, step *historyStep) error {
+		return s.syncFinalizedRange(ctx, step, s.node.History().FinalizedCandidates(step.parent.H))
+	})
+}
+
 func TestMixedPublicHistory(t *testing.T) {
 	t.Chdir("../..")
 	ctx := t.Context()
@@ -372,7 +378,7 @@ func testSigningConflict(t *testing.T, client, remote *service, view protocol.Se
 			case "signature":
 				err = local.pullStep(ctx, remote.host.ID(), local.commonHead(), false, local.syncSignatureRange)
 			case "finalized":
-				err = local.pullStep(ctx, remote.host.ID(), local.commonHead(), false, local.syncFinalizedRange)
+				err = local.pullFinalized(ctx, remote.host.ID())
 			case "prune":
 				local.mu.Lock()
 				err = local.checkSignatureDuties(da.RecoveryCoverage{})
@@ -526,12 +532,12 @@ func TestFinalizedSettlementPeer(t *testing.T) {
 	parent := local.node.Head()
 	for _, bad := range []da.SettledManifests{manifests[:1], {manifests[1], manifests[0]}} {
 		offer(bad)
-		if err := local.pullStep(ctx, remote.host.ID(), local.commonHead(), false, local.syncFinalizedRange); err == nil || local.node.Head() != parent {
+		if err := local.pullFinalized(ctx, remote.host.ID()); err == nil || local.node.Head() != parent {
 			t.Fatal("incomplete or unordered peer response advanced history", err)
 		}
 	}
 	offer(manifests)
-	if err := local.pullStep(ctx, remote.host.ID(), local.commonHead(), false, local.syncFinalizedRange); err != nil || local.node.Head() != head {
+	if err := local.pullFinalized(ctx, remote.host.ID()); err != nil || local.node.Head() != head {
 		t.Fatal("complete settlement download", err)
 	}
 	for h := uint64(1); h <= 2; h++ {

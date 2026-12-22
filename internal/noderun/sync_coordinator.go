@@ -3,6 +3,7 @@ package noderun
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 
 	"github.com/libp2p/go-libp2p/core/peer"
@@ -75,36 +76,47 @@ func (step *historyStep) replay(ctx context.Context, w chainWriter, height uint6
 	return result, err
 }
 
-// Both transports prefer an authenticated settlement, then a signature
-// range. Keep the reasons for fallback only if signed history also fails.
-func (s *service) download(ctx context.Context, step *historyStep, signed func() error) error {
-	before := step.parent
-	var failures error
-	try := func(fetch func(context.Context, *historyStep) error) bool {
-		err := fetch(ctx, step)
-		if err == nil {
-			failures = nil
-			return true
-		}
-		failures = errors.Join(failures, err, ctx.Err())
-		return errors.Is(err, consensus.ErrSafetyHalt) || ctx.Err() != nil || errors.Is(err, errSyncing)
-	}
-	if len(s.node.History().FinalizedCandidates(before.H)) > 0 && try(s.syncFinalizedRange) {
-		return failures
-	}
-	if s.proofVerifier != nil && try(s.syncSignatureRange) {
-		return failures
+// Only the last attempt controls refresh, retry and metrics. Retain older
+// diagnostics without exposing them to errors.Is or timeout detection.
+func afterFallback(ctx context.Context, err, earlier error) error {
+	if err == nil {
+		return nil
 	}
 	if ctx.Err() != nil {
-		return ctx.Err()
+		err = errors.Join(err, ctx.Err())
+	}
+	if earlier == nil {
+		return err
+	}
+	return fmt.Errorf("%w (earlier range attempts: %v)", err, earlier)
+}
+
+func (s *service) download(ctx context.Context, step *historyStep, signed func() error) error {
+	before := step.parent
+	var earlier error
+	stop := func(err error) bool {
+		return err == nil || errors.Is(err, consensus.ErrSafetyHalt) || errors.Is(err, errSyncing) || ctx.Err() != nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if candidates := s.node.History().FinalizedCandidates(before.H); len(candidates) > 0 {
+		earlier = s.syncFinalizedRange(ctx, step, candidates)
+		if stop(earlier) {
+			return afterFallback(ctx, earlier, nil)
+		}
+	}
+	if s.proofVerifier != nil {
+		err := s.syncSignatureRange(ctx, step)
+		if stop(err) {
+			return afterFallback(ctx, err, earlier)
+		}
+		earlier = errors.Join(earlier, err)
 	}
 	if s.commonHead().H > before.H {
 		return nil
 	}
-	if err := signed(); err != nil {
-		return errors.Join(err, failures, ctx.Err())
-	}
-	return nil
+	return afterFallback(ctx, signed(), earlier)
 }
 
 // Run at most one atomic range or record for this parent. Each caller

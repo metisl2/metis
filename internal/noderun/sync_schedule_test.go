@@ -698,6 +698,24 @@ func waitForPathHistory(t *testing.T, local *service) {
 }
 
 func TestHistoryConfirmation(t *testing.T) {
+	for _, tc := range []struct {
+		final   error
+		reason  string
+		refresh bool
+	}{
+		{p2p.ErrInvalidHeaderPage, "invalid_header", true},
+		{p2p.ErrInvalidBundle, "invalid_bundle", true},
+		{errSyncing, "superseded", false},
+		{consensus.ErrSafetyHalt, "conflict", false},
+		{context.Canceled, "canceled", false},
+		{p2p.ErrNoHeaderService, "no_header_service", false},
+		{protocol.ErrUnsupportedVersion, "unsupported_version", false},
+	} {
+		err := afterFallback(t.Context(), tc.final, errors.Join(context.DeadlineExceeded, p2p.ErrMissingHistory))
+		if !errors.Is(err, tc.final) || syncFailure(err, true) != tc.reason || needsConfirmation(err, protocol.Head{H: 4}, protocol.Head{H: 5}) != tc.refresh {
+			t.Errorf("final reason %s, refresh %t: %v", tc.reason, tc.refresh, err)
+		}
+	}
 	local, reported := protocol.Head{H: 4}, protocol.Head{H: 4, E: 1}
 	for _, err := range []error{nil, context.DeadlineExceeded, context.Canceled, p2p.ErrNoHeaderService, consensus.ErrSafetyHalt} {
 		if needsConfirmation(err, local, reported) {

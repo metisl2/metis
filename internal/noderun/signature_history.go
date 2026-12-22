@@ -71,9 +71,12 @@ func (s *service) finalizedManifest(id common.Hash) ([]byte, error) {
 	return raw, nil
 }
 
-func (s *service) syncFinalizedRange(ctx context.Context, step *historyStep) error {
+func (s *service) syncFinalizedRange(ctx context.Context, step *historyStep, candidates []protocol.FinalizedRange) error {
 	from, parent := step.from, step.parent
-	for _, f := range s.node.History().FinalizedCandidates(parent.H) {
+	for _, f := range candidates {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		var m da.SettledManifests
 		raw, err := s.finalizedManifest(f.BatchCommitment)
 		if err == nil {
