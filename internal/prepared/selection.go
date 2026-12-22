@@ -13,6 +13,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/metisl2/metis/internal/settlementview"
+
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/crypto/kzg4844"
 
@@ -375,4 +377,8 @@ func (l *Live) Stop(name string) {
 	}
 	l.health.State = "Unavailable"
 	l.expires = time.Time{}
+}
+
+func Target(c settlementview.View) da.SettlementTarget {
+	return da.SettlementTarget{ChainID: c.ChainID, GenesisHash: c.GenesisHash, Address: c.Address, Instance: c.Instance}
 }

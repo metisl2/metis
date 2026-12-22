@@ -1,4 +1,4 @@
-package l1sync
+package settlementview
 
 import (
 	"context"
@@ -12,7 +12,6 @@ import (
 	"github.com/ethereum/go-ethereum/ethclient"
 	"github.com/ethereum/go-ethereum/rpc"
 
-	"github.com/metisl2/metis/da"
 	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/jsonfile"
 	"github.com/metisl2/metis/l1source"
@@ -20,7 +19,7 @@ import (
 	"github.com/metisl2/metis/protocol"
 )
 
-type CanonicalSettlement struct {
+type View struct {
 	ExecutionHead *types.Header
 	checkpoint.AcceptedRoute
 	GenesisHash common.Hash
@@ -32,44 +31,42 @@ type CanonicalSettlement struct {
 	FromBlock   uint64
 }
 
-func (c CanonicalSettlement) Target() da.SettlementTarget {
-	return da.SettlementTarget{ChainID: c.ChainID, GenesisHash: c.GenesisHash, Address: c.Address, Instance: c.Instance}
-}
-
-// ReadCanonicalSettlement selects the configured CL/EL pair's live canonical
+// Read selects the configured CL/EL pair's live canonical
 // execution view for submission.
-func ReadCanonicalSettlement(ctx context.Context, path string, image *genesis.Image) (CanonicalSettlement, error) {
-	var cut CanonicalSettlement
+func Read(ctx context.Context, path string, image *genesis.Image) (View, error) {
+	var cut View
 	config, err := jsonfile.Read[struct {
-		routeIdentity
+		Identity
 		Beacon, Execution string
 	}](path)
 	if err != nil {
 		return cut, err
 	}
-	r := route{routeIdentity: config.routeIdentity}
-	if err := r.validateSettlement(image); err != nil {
+	r := config.Identity
+	if err := r.ValidateSettlement(image); err != nil {
 		return cut, err
 	}
 	c := image.Commitments
 	genesisHead := protocol.Head{E: image.Execution.Number, BlockID: c.GenesisBlockID, ConsensusRoot: c.ConsensusStateRoot,
 		ExecutionHash: c.ExecutionBlockHash, ExecutionRoot: c.ExecutionStateRoot}
 	ref := l1source.Reference{BeaconURL: config.Beacon, ExecutionURL: config.Execution}
-	return readCanonicalSettlement(ctx, r, ref, image.SourceAuthority(), genesisHead)
+	return ReadAt(ctx, r, ref, image.SourceAuthority(), genesisHead)
 }
 
-func readCanonicalSettlement(ctx context.Context, r route, ref l1source.Reference, authority l1source.Authority, genesisHead protocol.Head) (CanonicalSettlement, error) {
-	var cut CanonicalSettlement
+// ReadAt requires an independently approved identity, authority and Genesis.
+// Read additionally verifies a supplied route file against the selected image.
+func ReadAt(ctx context.Context, r Identity, ref l1source.Reference, authority l1source.Authority, genesisHead protocol.Head) (View, error) {
+	var cut View
 	if ref.BeaconURL == "" || ref.ExecutionURL == "" {
 		return cut, errors.New("settlement route requires Beacon and Execution endpoints")
 	}
-	el, err := openExecution(ctx, ref)
+	el, err := ref.OpenExecution(ctx)
 	if err != nil {
 		return cut, err
 	}
 	defer el.Close()
 	var chain *big.Int
-	err = request(ctx, func(ctx context.Context) error {
+	err = l1source.Request(ctx, func(ctx context.Context) error {
 		var err error
 		chain, err = el.ChainID(ctx)
 		return err
@@ -93,14 +90,14 @@ func readCanonicalSettlement(ctx context.Context, r route, ref l1source.Referenc
 	var id common.Hash
 	readErr := r.verifySettlement(ctx, el, at, genesisHead)
 	if readErr == nil {
-		record, id, readErr = r.accepted(ctx, el, at)
+		record, id, readErr = r.Latest(ctx, el, at)
 	}
 	// The pinned read can fail immediately if the endpoint observes the reorg
 	// before it executes an EIP-1898 call.
 	if _, rpcFailure := errors.AsType[rpc.Error](readErr); readErr != nil && !rpcFailure {
 		return cut, readErr
 	}
-	canonical, err := atNumber(ctx, el, header.Number.Uint64())
+	canonical, err := l1source.ExecutionHeader(ctx, el, header.Number.Uint64())
 	if errors.Is(err, ethereum.NotFound) || (err == nil && canonical.Hash() != at) {
 		return cut, fmt.Errorf("%w: settlement head reorganized during read", l1source.ErrReferencePending)
 	}
@@ -111,12 +108,12 @@ func readCanonicalSettlement(ctx context.Context, r route, ref l1source.Referenc
 	if head.H == 0 {
 		head = genesisHead.Anchor(protocol.OutboxCheckpoint{})
 	}
-	return CanonicalSettlement{header, r.AcceptedRoute, r.GenesisHash, chainID.String(), ref.ExecutionURL, head, record, id, r.FromBlock}, nil
+	return View{header, r.AcceptedRoute, r.GenesisHash, chainID.String(), ref.ExecutionURL, head, record, id, r.FromBlock}, nil
 }
 
 // Recheck distinguishes a proved absence from a failed RPC call. The stored
 // consensusHeight is zero for an unoccupied Accepted mapping entry.
-func (c CanonicalSettlement) Recheck(ctx context.Context, el *ethclient.Client, height uint64, id common.Hash) (bool, error) {
+func (c View) Recheck(ctx context.Context, el *ethclient.Client, height uint64, id common.Hash) (bool, error) {
 	if height > c.Accepted.H {
 		return false, c.Canonical(ctx, el)
 	}
@@ -146,15 +143,15 @@ func (c CanonicalSettlement) Recheck(ctx context.Context, el *ethclient.Client, 
 }
 
 // Record reads an exact, recomputed record in the same canonical view as the head.
-func (c CanonicalSettlement) Record(ctx context.Context, el *ethclient.Client, height uint64) (checkpoint.VerifiedAccepted, common.Hash, error) {
-	var r route
+func (c View) Record(ctx context.Context, el *ethclient.Client, height uint64) (checkpoint.VerifiedAccepted, common.Hash, error) {
+	var r Identity
 	r.AcceptedRoute = c.AcceptedRoute
 	return r.acceptedAt(ctx, el, c.ExecutionHead.Hash(), height)
 }
 
 // Current checks that no later acceptance has superseded this publication decision.
 // An ordinary extension without a new endpoint leaves it valid.
-func (c CanonicalSettlement) Current(ctx context.Context, el *ethclient.Client) error {
+func (c View) Current(ctx context.Context, el *ethclient.Client) error {
 	if err := c.Canonical(ctx, el); err != nil {
 		return err
 	}
@@ -165,9 +162,9 @@ func (c CanonicalSettlement) Current(ctx context.Context, el *ethclient.Client) 
 	if tip.Hash() == c.ExecutionHead.Hash() {
 		return nil
 	}
-	var r route
+	var r Identity
 	r.AcceptedRoute = c.AcceptedRoute
-	_, id, err := r.accepted(ctx, el, tip.Hash())
+	_, id, err := r.Latest(ctx, el, tip.Hash())
 	if err != nil {
 		return err
 	}
@@ -177,8 +174,8 @@ func (c CanonicalSettlement) Current(ctx context.Context, el *ethclient.Client) 
 	return nil
 }
 
-func (c CanonicalSettlement) Canonical(ctx context.Context, el *ethclient.Client) error {
-	current, err := atNumber(ctx, el, c.ExecutionHead.Number.Uint64())
+func (c View) Canonical(ctx context.Context, el *ethclient.Client) error {
+	current, err := l1source.ExecutionHeader(ctx, el, c.ExecutionHead.Number.Uint64())
 	if err != nil {
 		return err
 	}

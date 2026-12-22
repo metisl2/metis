@@ -119,7 +119,7 @@ func (r l1LogReader) blockAt(ctx context.Context, log types.Log) (executionBlock
 	if exists {
 		return opened, nil
 	}
-	h, err := atNumber(ctx, r.el, log.BlockNumber)
+	h, err := l1source.ExecutionHeader(ctx, r.el, log.BlockNumber)
 	if err != nil {
 		return opened, err
 	}
@@ -137,7 +137,7 @@ func (r l1LogReader) blockAt(ctx context.Context, log types.Log) (executionBlock
 func readExecutionBlock(ctx context.Context, el *ethclient.Client, h *types.Header) (executionBlock, error) {
 	var opened executionBlock
 	hash := h.Hash()
-	err := request(ctx, func(ctx context.Context) error {
+	err := l1source.Request(ctx, func(ctx context.Context) error {
 		var err error
 		opened.block, err = el.BlockByHash(ctx, hash)
 		return err
@@ -145,7 +145,7 @@ func readExecutionBlock(ctx context.Context, el *ethclient.Client, h *types.Head
 	if err != nil {
 		return opened, err
 	}
-	err = request(ctx, func(ctx context.Context) error {
+	err = l1source.Request(ctx, func(ctx context.Context) error {
 		var err error
 		opened.receipts, err = el.BlockReceipts(ctx, rpc.BlockNumberOrHashWithHash(hash, true))
 		return err

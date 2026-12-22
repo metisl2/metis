@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/metisl2/metis/internal/settlementview"
+
 	"github.com/cockroachdb/pebble/v2"
 	"github.com/ethereum/go-ethereum"
 	"github.com/ethereum/go-ethereum/accounts/abi"
@@ -43,7 +45,7 @@ func liveCycle(ctx context.Context, c proofConfig, image *genesis.Image, index *
 	if err := checkConflict(db); err != nil {
 		return err
 	}
-	cut, err := l1sync.ReadCanonicalSettlement(ctx, filepath.Join(c.EvidenceWork, "route.json"), image)
+	cut, err := settlementview.Read(ctx, filepath.Join(c.EvidenceWork, "route.json"), image)
 	if err != nil {
 		return err
 	}
@@ -116,7 +118,7 @@ var liveCursor = []byte("live-cursor")
 
 func liveCoverageKey(tree common.Hash) []byte { return append([]byte("live-covered/"), tree[:]...) }
 
-func reconcileLive(ctx context.Context, cut l1sync.CanonicalSettlement, el *ethclient.Client, db *pebble.DB, store publication.Store) error {
+func reconcileLive(ctx context.Context, cut settlementview.View, el *ethclient.Client, db *pebble.DB, store publication.Store) error {
 	// Accepted records on an extending branch are append-only. Pin each
 	// observation before publishing so a crash cannot hide an orphaned PUT.
 	end := cut.ExecutionHead.Number.Uint64()
@@ -136,7 +138,7 @@ func reconcileLive(ctx context.Context, cut l1sync.CanonicalSettlement, el *ethc
 	return db.Set(liveCursor, point, pebble.Sync)
 }
 
-func rewindLive(ctx context.Context, cut l1sync.CanonicalSettlement, el *ethclient.Client, db *pebble.DB, store publication.Store) error {
+func rewindLive(ctx context.Context, cut settlementview.View, el *ethclient.Client, db *pebble.DB, store publication.Store) error {
 	// Rebuild the contiguous prefix on this branch. Never forget immutable
 	// material or the permanent archive cursor.
 	for _, prefix := range []string{"live-covered", "live-staged"} {
@@ -214,7 +216,7 @@ func installedForLive(index *indexer.Index, post checkpoint.VerifiedAccepted) (b
 	return true, nil
 }
 
-func publishLive(ctx context.Context, cut l1sync.CanonicalSettlement, t publication.Task, el *ethclient.Client, image *genesis.Image, index *indexer.Index, db *pebble.DB, store publication.Store) error {
+func publishLive(ctx context.Context, cut settlementview.View, t publication.Task, el *ethclient.Client, image *genesis.Image, index *indexer.Index, db *pebble.DB, store publication.Store) error {
 	m := t.Manifest
 	key := []byte("live/" + m.RootRef.Hex())
 	prior, closer, err := db.Get(key)
@@ -291,7 +293,7 @@ type scanPoint struct {
 
 // The complete tuple in the event covers internal calls and waiting messages.
 // On reorg replay branch associations, retaining bytes by digest forever.
-func collectFirstProofs(ctx context.Context, cut l1sync.CanonicalSettlement, el *ethclient.Client, image *genesis.Image, db *pebble.DB, store publication.Store) error {
+func collectFirstProofs(ctx context.Context, cut settlementview.View, el *ethclient.Client, image *genesis.Image, db *pebble.DB, store publication.Store) error {
 	end := cut.ExecutionHead.Number.Uint64()
 	start := cut.FromBlock
 	extends, previous, err := canonicalCursor(ctx, el, db, firstCursor, end)
@@ -405,7 +407,7 @@ func canonicalCursor(ctx context.Context, el *ethclient.Client, db *pebble.DB, k
 	return h.Hash() == point.Hash, point.Number, nil
 }
 
-func liveGuard(ctx context.Context, db *pebble.DB, cut l1sync.CanonicalSettlement, el *ethclient.Client) func() error {
+func liveGuard(ctx context.Context, db *pebble.DB, cut settlementview.View, el *ethclient.Client) func() error {
 	return func() error {
 		if err := checkConflict(db); err != nil {
 			return err

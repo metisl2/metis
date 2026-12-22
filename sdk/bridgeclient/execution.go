@@ -8,6 +8,8 @@ import (
 	"net/http"
 	"net/url"
 
+	"github.com/metisl2/metis/internal/settlementview"
+
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/crypto"
@@ -15,14 +17,13 @@ import (
 	"github.com/ethereum/go-ethereum/rpc"
 
 	"github.com/metisl2/metis/genesis"
-	"github.com/metisl2/metis/internal/l1sync"
 	"github.com/metisl2/metis/protocol/bridge"
 )
 
 // ExecutionView pins all candidates in a discovery attempt to one CL/EL view.
 type ExecutionView struct {
 	image      *genesis.Image
-	cut        l1sync.CanonicalSettlement
+	cut        settlementview.View
 	el         *ethclient.Client
 	dispatcher common.Address
 }
@@ -49,7 +50,7 @@ func OpenExecutionView(ctx context.Context, image *genesis.Image, route string) 
 	if !ok {
 		return nil, errors.New("no approved bridge")
 	}
-	cut, err := l1sync.ReadCanonicalSettlement(ctx, route, image)
+	cut, err := settlementview.Read(ctx, route, image)
 	if err != nil {
 		return nil, err
 	}

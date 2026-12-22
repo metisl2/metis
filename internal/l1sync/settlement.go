@@ -59,7 +59,7 @@ func (s *Sync) PollSettlement(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	el, err := openExecution(ctx, s.primary)
+	el, err := s.primary.OpenExecution(ctx)
 	if err != nil {
 		return err
 	}
@@ -235,14 +235,14 @@ func (s *Sync) pollAccepted(ctx context.Context, el *ethclient.Client, finalized
 		return s.setAccepted(at, nil, common.Hash{})
 	}
 	genesis := s.node.History().Records().GenesisHead()
-	if err := s.route.verify(ctx, el, h, genesis); err != nil {
+	if err := s.route.Verify(ctx, el, h, genesis); err != nil {
 		return errors.Join(err, s.discardOrphanedAccepted(ctx, el))
 	}
-	record, id, err := s.route.accepted(ctx, el, at.Hash)
+	record, id, err := s.route.Latest(ctx, el, at.Hash)
 	if err != nil {
 		return errors.Join(err, s.discardOrphanedAccepted(ctx, el))
 	}
-	end, err := atNumber(ctx, el, at.Number)
+	end, err := l1source.ExecutionHeader(ctx, el, at.Number)
 	if err != nil {
 		return err
 	}
@@ -280,7 +280,7 @@ func (s *Sync) canonicalHead(ctx context.Context, el *ethclient.Client, finalize
 	if h.Number.Uint64() < finalized.Number {
 		return nil, l1source.ErrReferencePending
 	}
-	base, err := atNumber(ctx, el, finalized.Number)
+	base, err := l1source.ExecutionHeader(ctx, el, finalized.Number)
 	if err != nil {
 		return nil, err
 	}

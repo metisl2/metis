@@ -36,7 +36,7 @@ func (r route) verifyRegistration(root, id common.Hash, proof checkpoint.Registr
 func registryProof(ctx context.Context, client *rpc.Client, hash common.Hash, r checkpoint.RegistryRoute, key common.Hash) (checkpoint.RegistryOpening, error) {
 	var p checkpoint.RegistryOpening
 	at := rpc.BlockNumberOrHashWithHash(hash, true)
-	err := request(ctx, func(ctx context.Context) error {
+	err := l1source.Request(ctx, func(ctx context.Context) error {
 		return client.CallContext(ctx, &p.Proxy, "eth_getProof", r.Registry, []common.Hash{key}, at)
 	})
 	return p, err
@@ -56,7 +56,7 @@ func CollectRegistry(parent context.Context, path, dir string, image *genesis.Im
 	ref := l1source.Reference{BeaconURL: endpoints.Beacon, ExecutionURL: endpoints.Execution}
 	ctx, cancel := context.WithTimeout(parent, wait)
 	defer cancel()
-	el, err := openExecution(ctx, ref)
+	el, err := ref.OpenExecution(ctx)
 	if err != nil {
 		return err
 	}
@@ -123,12 +123,8 @@ func collectRegistration(ctx context.Context, el *ethclient.Client, r route, a l
 	if err != nil || version == 0 {
 		return false, err
 	}
-	binding, err := call(ctx, el, r, a.Execution, historyRegistryMethod)
-	if err != nil {
+	if err := r.VerifyRegistry(ctx, el, a.Execution); err != nil {
 		return false, err
-	}
-	if len(binding) != common.HashLength || common.Hash(binding) != common.BytesToHash(r.Registry[:]) {
-		return false, errors.New("unapproved settlement registry binding")
 	}
 	return true, storeRegistration(dest, registryEvidence{evidence, p})
 }

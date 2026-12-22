@@ -8,12 +8,15 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/metisl2/metis/internal/prepared"
+
+	"github.com/metisl2/metis/internal/settlementview"
+
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/crypto/kzg4844"
 
 	"github.com/metisl2/metis/da"
 	"github.com/metisl2/metis/genesis"
-	"github.com/metisl2/metis/internal/l1sync"
 	metisnode "github.com/metisl2/metis/node"
 	"github.com/metisl2/metis/protocol"
 	"github.com/metisl2/metis/prover"
@@ -35,11 +38,11 @@ func ExportInputs(ctx context.Context, out io.Writer, db, dir, source, route, bl
 		return err
 	}
 	defer func() { _ = a.Close() }()
-	view, err := l1sync.ReadCanonicalSettlement(ctx, route, img)
+	view, err := settlementview.Read(ctx, route, img)
 	if err != nil {
 		return err
 	}
-	prepared := make([]da.Prepared, len(ids))
+	selected := make([]da.Prepared, len(ids))
 	manifests := make(da.SettledManifests, len(ids))
 	for i, id := range ids {
 		p, err := a.Get(id)
@@ -49,7 +52,7 @@ func ExportInputs(ctx context.Context, out io.Writer, db, dir, source, route, bl
 		if view.Network != p.Manifest.NetworkInstanceID {
 			return errors.New("settlement target is for a different Metis network")
 		}
-		prepared[i], manifests[i] = p, p.Manifest
+		selected[i], manifests[i] = p, p.Manifest
 	}
 	claims, err := manifests.Claims(img.Schedule)
 	if err != nil {
@@ -63,11 +66,11 @@ func ExportInputs(ctx context.Context, out io.Writer, db, dir, source, route, bl
 		}
 		defer func() { _ = blobsOut.Close(); _ = os.Remove(blobsOut.Name()) }()
 	}
-	facts, err := exportBatches(ctx, n, a, prepared, img.Schedule, blobsOut)
+	facts, err := exportBatches(ctx, n, a, selected, img.Schedule, blobsOut)
 	if err != nil {
 		return err
 	}
-	parent := prepared[0].Parent
+	parent := selected[0].Parent
 	post, err := n.Records().InstalledHeadAt(manifests.Last().EndHeight)
 	if err != nil {
 		return err
@@ -98,7 +101,7 @@ func ExportInputs(ctx context.Context, out io.Writer, db, dir, source, route, bl
 		ParentOutbox, PostOutbox protocol.OutboxCheckpoint
 		Facts                    []prover.HistoryFact
 		da.SettlementClaims
-	}{prepared, view.Target(), parent, post, parentBox, postBox, facts, claims})
+	}{selected, prepared.Target(view), parent, post, parentBox, postBox, facts, claims})
 }
 
 func exportBatches(ctx context.Context, n *metisnode.Node, a *da.Archive, prepared []da.Prepared, schedule protocol.Schedule, blobsOut *os.File) ([]prover.HistoryFact, error) {

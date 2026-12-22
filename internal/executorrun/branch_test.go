@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/metisl2/metis/internal/settlementview"
+
 	"github.com/cockroachdb/pebble/v2"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/ethclient"
@@ -14,7 +16,6 @@ import (
 	"github.com/metisl2/metis/executor/indexer"
 	"github.com/metisl2/metis/executor/publication"
 	"github.com/metisl2/metis/genesis"
-	"github.com/metisl2/metis/internal/l1sync"
 )
 
 // The execution fork selects the head explicitly. The live PoS gate exercises
@@ -49,7 +50,7 @@ func TestBranchDiscovery(t *testing.T) {
 		t.Fatal("fork moved", err)
 	}
 	route, _ := image.AcceptedRoute()
-	cut := l1sync.CanonicalSettlement{AcceptedRoute: route, ExecutionHead: head, FromBlock: state.From}
+	cut := settlementview.View{AcceptedRoute: route, ExecutionHead: head, FromBlock: state.From}
 	cut.Accepted, cut.AcceptedID, err = cut.Record(ctx, el, state.Tip)
 	if err != nil {
 		t.Fatal(err)

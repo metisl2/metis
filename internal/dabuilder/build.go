@@ -8,10 +8,11 @@ import (
 	"io"
 	"time"
 
+	"github.com/metisl2/metis/internal/settlementview"
+
 	"github.com/metisl2/metis/chainview"
 	"github.com/metisl2/metis/da"
 	"github.com/metisl2/metis/genesis"
-	"github.com/metisl2/metis/internal/l1sync"
 	"github.com/metisl2/metis/internal/prepared"
 	metisnode "github.com/metisl2/metis/node"
 	"github.com/metisl2/metis/protocol"
@@ -70,7 +71,7 @@ func Build(ctx context.Context, out io.Writer, db, dir, source, settlement strin
 }
 
 func settlementRoute(ctx context.Context, route string, img *genesis.Image, a *da.Archive, installed func(uint64) (protocol.Head, error)) (prepared.Cursor, protocol.Head, error) {
-	facts, err := l1sync.ReadCanonicalSettlement(ctx, route, img)
+	facts, err := settlementview.Read(ctx, route, img)
 	var head protocol.Head
 	if err != nil {
 		return prepared.Cursor{}, head, err
@@ -83,5 +84,5 @@ func settlementRoute(ctx context.Context, route string, img *genesis.Image, a *d
 	if v.BlockAnchor != head.BlockAnchor() {
 		return prepared.Cursor{}, head, errors.New("accepted anchor differs from installed source")
 	}
-	return prepared.Start(facts.Network, facts.Target(), prepared.Project(facts.AcceptedID, head)), head, a.Bind(facts.Network)
+	return prepared.Start(facts.Network, prepared.Target(facts), prepared.Project(facts.AcceptedID, head)), head, a.Bind(facts.Network)
 }

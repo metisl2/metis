@@ -9,10 +9,10 @@ import (
 	"fmt"
 	"path/filepath"
 	"sync"
-	"time"
+
+	"github.com/metisl2/metis/internal/settlementview"
 
 	"github.com/ethereum/go-ethereum/common"
-	"github.com/ethereum/go-ethereum/ethclient"
 	"github.com/ethereum/go-ethereum/ethdb/pebble"
 
 	"github.com/metisl2/metis/genesis"
@@ -20,14 +20,6 @@ import (
 	"github.com/metisl2/metis/node"
 	"github.com/metisl2/metis/protocol"
 )
-
-const requestTimeout = 20 * time.Second
-
-func request(ctx context.Context, fn func(context.Context) error) error {
-	ctx, cancel := context.WithTimeout(ctx, requestTimeout)
-	defer cancel()
-	return fn(ctx)
-}
 
 type settlementNode interface {
 	History() *node.History
@@ -99,10 +91,10 @@ func (s *Sync) restore() error {
 	// reinterpret earlier registrations. Pin the approved H1 rules here.
 	// Independently approved later versions do not change those rules.
 	type indexIdentity struct {
-		routeIdentity
+		settlementview.Identity
 		GloasEpoch, SlotsPerEpoch uint64
 	}
-	want := indexIdentity{s.route.routeIdentity, s.authority.GloasEpoch, s.authority.Preset.SlotsPerEpoch()}
+	want := indexIdentity{s.route.Identity, s.authority.GloasEpoch, s.authority.Preset.SlotsPerEpoch()}
 	key := []byte(approval)
 	has, err := s.db.Has(key)
 	if err != nil {
@@ -185,14 +177,4 @@ func (s *Sync) finalizedAnchor() (l1source.Anchor, error) {
 		return tip, fmt.Errorf("%w: no authenticated L1 finalized observation", l1source.ErrReferencePending)
 	}
 	return tip, nil
-}
-
-func openExecution(ctx context.Context, r l1source.Reference) (*ethclient.Client, error) {
-	var el *ethclient.Client
-	err := request(ctx, func(ctx context.Context) error {
-		var err error
-		el, err = ethclient.DialContext(ctx, r.ExecutionURL)
-		return err
-	})
-	return el, err
 }

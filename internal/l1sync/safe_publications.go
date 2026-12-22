@@ -33,12 +33,12 @@ func WithSafePublications(ctx context.Context, image *genesis.Image, routeFile, 
 	if err != nil {
 		return common.Hash{}, err
 	}
-	left, err := openExecution(ctx, primary)
+	left, err := primary.OpenExecution(ctx)
 	if err != nil {
 		return common.Hash{}, err
 	}
 	defer left.Close()
-	right, err := openExecution(ctx, independent)
+	right, err := independent.OpenExecution(ctx)
 	if err != nil {
 		return common.Hash{}, err
 	}
@@ -71,7 +71,9 @@ func WithSafePublications(ctx context.Context, image *genesis.Image, routeFile, 
 		return common.Hash{}, err
 	}
 	carriers, err := verifyPublicationChain(ctx, r, at, ranges,
-		func(ctx context.Context, number uint64) (*types.Header, error) { return atNumber(ctx, right, number) },
+		func(ctx context.Context, number uint64) (*types.Header, error) {
+			return l1source.ExecutionHeader(ctx, right, number)
+		},
 		func(ctx context.Context, h *types.Header, logs []types.Log, carriers map[l1Event]publicationCarrier) error {
 			opened, err := readExecutionBlock(ctx, right, h)
 			if err != nil {

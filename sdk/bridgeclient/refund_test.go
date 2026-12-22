@@ -2,12 +2,14 @@ package bridgeclient
 
 import (
 	"bytes"
-	"github.com/metisl2/metis/bridgeview"
 	"math/big"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/metisl2/metis/bridgeview"
+	"github.com/metisl2/metis/internal/settlementview"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
@@ -17,7 +19,6 @@ import (
 	"github.com/metisl2/metis/executor/indexer"
 	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/jsonfile"
-	"github.com/metisl2/metis/internal/l1sync"
 	metisnode "github.com/metisl2/metis/node"
 	"github.com/metisl2/metis/protocol/bridge"
 	metisrpc "github.com/metisl2/metis/rpc"
@@ -93,7 +94,7 @@ func TestArchivedEthereumRefund(t *testing.T) {
 			t.Fatal(err)
 		}
 		route, _ := image.AcceptedRoute()
-		cut := l1sync.CanonicalSettlement{AcceptedRoute: route, ExecutionHead: h}
+		cut := settlementview.View{AcceptedRoute: route, ExecutionHead: h}
 		if err := cut.VerifyDispatcher(ctx, el, image, h.Hash()); err != nil {
 			t.Fatal(err)
 		}

@@ -293,12 +293,12 @@ func publicationReferences(ctx context.Context, authority l1source.Authority, re
 	if err != nil {
 		return nil, nil, final, err
 	}
-	el, err := openExecution(ctx, independent)
+	el, err := independent.OpenExecution(ctx)
 	if err != nil {
 		return nil, nil, final, err
 	}
 
-	second, err := openExecution(ctx, ref)
+	second, err := ref.OpenExecution(ctx)
 	if err != nil {
 		el.Close()
 		return nil, nil, final, err
@@ -349,7 +349,7 @@ func readPublicationLogs(ctx context.Context, el *ethclient.Client, event abi.Ev
 		last := first + min(LogWindow-1, through-first)
 		query := ethereum.FilterQuery{FromBlock: new(big.Int).SetUint64(first), ToBlock: new(big.Int).SetUint64(last), Addresses: []common.Address{r.Address}, Topics: [][]common.Hash{{event.ID, batchRegistered, daPublished}}}
 		var logs []types.Log
-		err := request(ctx, func(ctx context.Context) error {
+		err := l1source.Request(ctx, func(ctx context.Context) error {
 			var err error
 			logs, err = el.FilterLogs(ctx, query)
 			return err
@@ -506,7 +506,7 @@ func archivePublicationBlocks(ctx context.Context, el *ethclient.Client, r route
 	}
 	expected := final.Execution
 	for number := final.Number; number >= r.FromBlock; number-- {
-		header, err := atNumber(ctx, el, number)
+		header, err := l1source.ExecutionHeader(ctx, el, number)
 		if err != nil {
 			return err
 		}

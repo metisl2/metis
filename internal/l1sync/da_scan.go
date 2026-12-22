@@ -46,7 +46,7 @@ func (s *Sync) queryDA(ctx context.Context, independentFirst bool, query func(*e
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		el, err := openExecution(ctx, ref)
+		el, err := ref.OpenExecution(ctx)
 		if err == nil {
 			err = query(el)
 			el.Close()
@@ -120,7 +120,7 @@ func (s *Sync) scanDA(ctx context.Context, start uint64, target l1Point, repair 
 	}
 	var logs []types.Log
 	err := s.queryDA(ctx, repair && !d.repairPrimary, func(el *ethclient.Client) error {
-		return request(ctx, func(ctx context.Context) (err error) {
+		return l1source.Request(ctx, func(ctx context.Context) (err error) {
 			for {
 				logs, err = el.FilterLogs(ctx, filter)
 				if err == nil || from == to || !LogQueryTooLarge(err) {

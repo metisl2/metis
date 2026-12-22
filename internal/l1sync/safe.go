@@ -39,7 +39,7 @@ func commonSafeHead(ctx context.Context, authority l1source.Authority, finalized
 		el   *ethclient.Client
 		head *types.Header
 	}{{left.el, a}, {right.el, b}} {
-		h, err := atNumber(ctx, pair.el, pair.head.Number.Uint64())
+		h, err := l1source.ExecutionHeader(ctx, pair.el, pair.head.Number.Uint64())
 		if err != nil {
 			return nil, err
 		}
@@ -107,11 +107,11 @@ func commonSafePrefix(ctx context.Context, left, right *ethclient.Client, top ui
 }
 
 func commonHeaderAt(ctx context.Context, left, right *ethclient.Client, height uint64) (*types.Header, error) {
-	l, err := atNumber(ctx, left, height)
+	l, err := l1source.ExecutionHeader(ctx, left, height)
 	if err != nil {
 		return nil, err
 	}
-	r, err := atNumber(ctx, right, height)
+	r, err := l1source.ExecutionHeader(ctx, right, height)
 	if err != nil {
 		return nil, err
 	}
@@ -124,7 +124,7 @@ func commonHeaderAt(ctx context.Context, left, right *ethclient.Client, height u
 func canonicalOn(ctx context.Context, at l1Point, refs ...*ethclient.Client) (bool, error) {
 	var fetchErr error
 	for _, el := range refs {
-		h, err := atNumber(ctx, el, at.Number)
+		h, err := l1source.ExecutionHeader(ctx, el, at.Number)
 		if err != nil {
 			fetchErr = errors.Join(fetchErr, err)
 			continue
@@ -162,12 +162,12 @@ func (s *Sync) PollSafe(ctx context.Context) (err error) {
 	if err != nil {
 		return err
 	}
-	left, err := openExecution(ctx, s.primary)
+	left, err := s.primary.OpenExecution(ctx)
 	if err != nil {
 		return err
 	}
 	defer left.Close()
-	right, err := openExecution(ctx, s.independent)
+	right, err := s.independent.OpenExecution(ctx)
 	if err != nil {
 		return err
 	}

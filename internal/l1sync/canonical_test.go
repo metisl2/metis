@@ -2,6 +2,7 @@ package l1sync
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"math/big"
@@ -9,6 +10,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/metisl2/metis/internal/settlementview"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
@@ -183,23 +186,23 @@ func TestCanonicalSettlement(t *testing.T) {
 				return nil, true
 			}
 			ref, _ := p.endpoints(t)
-			var got CanonicalSettlement
+			var got settlementview.View
 			var err error
 			if c.genesis {
 				file := filepath.Join(t.TempDir(), "route.json")
 				raw, e := json.Marshal(struct {
-					routeIdentity
+					settlementview.Identity
 					Beacon, Execution string
-				}{r.routeIdentity, ref.BeaconURL, ref.ExecutionURL})
+				}{r.Identity, ref.BeaconURL, ref.ExecutionURL})
 				if e != nil {
 					t.Fatal(e)
 				}
 				if e = os.WriteFile(file, raw, 0600); e != nil {
 					t.Fatal(e)
 				}
-				got, err = ReadCanonicalSettlement(t.Context(), file, image)
+				got, err = settlementview.Read(t.Context(), file, image)
 			} else {
-				got, err = readCanonicalSettlement(t.Context(), r, ref, auth, genesisHead)
+				got, err = settlementview.ReadAt(t.Context(), r.Identity, ref, auth, genesisHead)
 			}
 			if c.wantError != "" {
 				if err == nil || !strings.Contains(err.Error(), c.wantError) ||
@@ -220,4 +223,9 @@ func TestCanonicalSettlement(t *testing.T) {
 			}
 		})
 	}
+}
+
+func word(n uint64) (w common.Hash) {
+	binary.BigEndian.PutUint64(w[24:], n)
+	return w
 }
