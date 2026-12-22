@@ -69,7 +69,7 @@ func TestSequencerAvailabilityMetrics(t *testing.T) {
 		} else {
 			seq = f.other
 		}
-		txs = append(txs, f.tx(member.seed, f.n.frozen.Hub, 0, "request", protocol.Exit, member.index, common.Address{}, uint64(0)))
+		txs = append(txs, f.tx(member.seed, f.n.frozen.Hub, 0, "exitSequencer", member.index))
 		raw, err := n.ProduceBlock(m.Context(t.Context()), &f.clock, f.val, []consensus.Offer{{Index: member.index, Signer: seq, Input: protocol.Quote{Transactions: txs}}}, nil)
 		if err != nil {
 			t.Fatal(err)

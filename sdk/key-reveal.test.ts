@@ -9,6 +9,7 @@ import {
   maxUint256,
   parseAbiParameters,
   toHex,
+  zeroAddress,
   zeroHash,
 } from "viem";
 import {
@@ -182,25 +183,25 @@ test("create, rotate and appoint encode their payable ABI with separate Gwei bon
       tx: prepareSequencerCreation(hub, { daFeeWei, refund, beneficiary, keyID, bondGwei, tipWei }),
       to: hub,
       value: 3_000_000_000n + daFeeWei + tipWei,
-      selector: "0x9b9d012a",
-      layout: "address,address,bytes32,uint64,uint256",
-      args: [refund, beneficiary, keyID, bondGwei, tipWei],
+      selector: "0xe8accf44",
+      layout: "address,uint64,(bytes32,address,uint256)",
+      args: [beneficiary, bondGwei, [keyID, refund, tipWei]],
     },
     {
-      tx: prepareSequencerKeyRotation(hub, { daFeeWei, keyID, refund, entity: 7n, tipWei }),
+      tx: prepareSequencerKeyRotation(hub, { daFeeWei, keyID, refund, sequencerIndex: 7n, tipWei }),
       to: hub,
       value: daFeeWei + tipWei,
-      selector: "0x57f8702e",
-      layout: "uint64,bytes32,address,uint256",
-      args: [7n, keyID, refund, tipWei],
+      selector: "0xe8101033",
+      layout: "uint64,(bytes32,address,uint256)",
+      args: [7n, [keyID, refund, tipWei]],
     },
     {
       tx: prepareValidatorAppointment(hub, { daFeeWei, beneficiary, refund, keyID }),
       to: hub,
       value: daFeeWei,
-      selector: "0xcb68584a",
-      layout: "address,bytes32,address,uint256",
-      args: [beneficiary, keyID, refund, 0n],
+      selector: "0x2d3262c5",
+      layout: "address,(bytes32,address,uint256)",
+      args: [beneficiary, [keyID, refund, 0n]],
     },
   ];
   for (const { tx, to, value, selector, layout, args } of fixtures) {
@@ -242,12 +243,28 @@ test("transaction builders reject impossible amounts before signing", () => {
   );
   assert.throws(
     () =>
-      prepareSequencerKeyRotation(hub, { daFeeWei, keyID, refund, entity: 1n, tipWei: maxUint256 }),
+      prepareSequencerKeyRotation(hub, {
+        daFeeWei,
+        keyID,
+        refund,
+        sequencerIndex: 1n,
+        tipWei: maxUint256,
+      }),
     /payment in Wei/,
   );
   assert.throws(
     () => prepareValidatorAppointment(hub, { daFeeWei, beneficiary, refund, keyID: zeroHash }),
     /nonzero KeyID/,
+  );
+  assert.throws(
+    () =>
+      prepareSequencerKeyRotation(hub, {
+        daFeeWei,
+        keyID,
+        refund: zeroAddress,
+        sequencerIndex: 1n,
+      }),
+    /nonzero refund/,
   );
   assert.throws(() => prepareKeyRevealTipIncrease(escrow, 1n, 0n), /positive KeyReveal tip/);
   assert.throws(() => prepareKeyRevealFeeRefund(escrow, 0n), /positive request sequence/);

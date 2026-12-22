@@ -14,7 +14,8 @@ import {
   toEventSelector,
   toHex,
 } from "viem";
-import { encodeSetParameters } from "../../sdk/execution.ts";
+import { queuedRequests } from "../../sdk/native.ts";
+import { encodeAuctionParameters } from "../../sdk/execution.ts";
 import { privateKeyToAccount } from "viem/accounts";
 import {
   getKeyRevealDAFee,
@@ -144,7 +145,7 @@ try {
   const refund = next.address;
   const rotation = prepareSequencerKeyRotation(hub, {
     daFeeWei,
-    entity: 0n,
+    sequencerIndex: 0n,
     keyID,
     refund,
     tipWei,
@@ -188,16 +189,13 @@ try {
   const budget = await rpc("sequencer-a", "metis_estimateTransactionFees", owner.address, tx);
   assert.equal(budget.parentBlockId, parent.BlockID);
   assert.ok(BigInt(budget.gas) <= gas);
-  const unchangedPolicy = encodeSetParameters(
-    2n,
-    [
-      manifest.MinBondGwei,
-      manifest.MaxBidGwei,
-      manifest.Economics.SlashBPS,
-      manifest.MaxBondGwei,
-      manifest.MaxBondBoostBPS,
-    ].map(BigInt),
-  );
+  const unchangedPolicy = encodeAuctionParameters({
+    minBondGwei: BigInt(manifest.MinBondGwei),
+    maxBidGwei: BigInt(manifest.MaxBidGwei),
+    slashBPS: BigInt(manifest.Economics.SlashBPS),
+    maxBondGwei: BigInt(manifest.MaxBondGwei),
+    maxBondBoostBPS: BigInt(manifest.MaxBondBoostBPS),
+  });
   const prefixHashes = [];
   for (let i = 0; i < prefixLength; i++) {
     const raw = await admin.signTransaction({
@@ -240,7 +238,11 @@ try {
   assert.equal(submittedFee.refund.toLowerCase(), refund.toLowerCase());
   assert.equal(submittedFee.daFee, daFeeWei);
   assert.equal(submittedFee.tip, tipWei);
-  const sequence = toHex(submittedFee.sequence);
+  const submissions = queuedRequests(hub, receipt.logs);
+  assert.deepEqual(submissions, [
+    { sequence: submittedFee.sequence, applicant: owner.address, kind: 12 },
+  ]);
+  const sequence = toHex(submissions[0].sequence);
   assert.deepEqual(await rpc("full", "metis_getSequencer", "0x0", "0x1"), before);
   assert.deepEqual(await rpc("full", "metis_getCustody", "0x1"), custody);
   const pending = await waitFor(async () => {

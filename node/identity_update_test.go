@@ -27,9 +27,9 @@ func TestIdentityUpdateLimit(t *testing.T) {
 	for i := uint64(2); i < 18; i++ {
 		owner := manifest.Sequencers[i].Owner
 		payer := byte(100 + i)
-		exits = append(exits, f.tx(3, owner, 20_000_000, ""), f.tx(payer, hub, 0, "request", protocol.Exit, i, common.Address{}, uint64(0)))
-		principal = append(principal, f.tx(payer, hub, 0, "request", protocol.WithdrawPrincipal, i, owner, uint64(200)))
-		bids = append(bids, f.tx(payer, hub, 0, "request", protocol.WithdrawBidBalance, i, owner, uint64(200)))
+		exits = append(exits, f.tx(3, owner, 20_000_000, ""), f.tx(payer, hub, 0, "exitSequencer", i))
+		principal = append(principal, f.tx(payer, hub, 0, "withdrawBond", i, owner, uint64(200)))
+		bids = append(bids, f.tx(payer, hub, 0, "withdrawBidBalance", i, owner, uint64(200)))
 	}
 	f.normal(exits...)
 	if len(f.replica.native.Registered) != 48 {
@@ -117,9 +117,9 @@ func TestRemovalWithQueuedTail(t *testing.T) {
 	}
 	hub := f.n.frozen.Hub
 	owner := common.Address(f.n.native.Members[0].Owner)
-	normal(f.tx(3, hub, 0, "request", protocol.WithdrawPrincipal, uint64(0), owner, uint64(21000)))
+	normal(f.tx(3, hub, 0, "withdrawBond", uint64(0), owner, uint64(21000)))
 	f.clock += 5
-	normal(f.tx(3, hub, 0, "request", protocol.WithdrawBidBalance, uint64(0), owner, uint64(20000)))
+	normal(f.tx(3, hub, 0, "withdrawBidBalance", uint64(0), owner, uint64(20000)))
 	f.clock += 5
 	normal()
 	normal()
@@ -130,7 +130,7 @@ func TestRemovalWithQueuedTail(t *testing.T) {
 	admin := common.BytesToAddress(f.el().GetState(hub, common.Hash{31: execution.HubOwnerSlot}).Bytes())
 	txs := [][]byte{f.tx(3, admin, 80_000_000, "")}
 	for range protocol.MaxRequestPrefix - 1 {
-		txs = append(txs, f.tx(4, hub, 0, "setParameters", uint64(2), [5]uint64{1000, 200, 100, 10000, 2000}))
+		txs = append(txs, f.tx(4, hub, 0, "proposeAuctionParameters", hubAuctionParameters{1000, 200, 100, 10000, 2000}))
 	}
 	txs = append(txs, f.tx(4, hub, 0, "forceRemoveSequencer", uint64(0)), f.tx(3, hub, 3, "topUp", uint64(0)))
 	normal(txs...)

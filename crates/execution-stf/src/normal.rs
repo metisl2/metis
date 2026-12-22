@@ -979,7 +979,7 @@ mod tests {
             data,
         )?;
         assert!(output.is_empty());
-        assert_eq!((execution, state), (776648, 3133440));
+        assert_eq!((execution, state), (776_758, 3_133_440));
         let state_budget = i64::try_from(
             evm2::Version::base(spec_id(rules)?)
                 .gas_params
@@ -989,7 +989,7 @@ mod tests {
         let spill = (state - state_budget).max(0) as u64;
         assert_eq!(
             crate::origin::EXECUTION_BUDGET - execution - spill,
-            2_656_632
+            2_656_522
         );
         assert_eq!((state_budget - state).max(0), 0);
         for size in [1, 16, 17, 32, 33, 47] {

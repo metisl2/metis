@@ -258,7 +258,7 @@ func TestLegacyValidatorRecovery(t *testing.T) {
 	beneficiary := fixtureAddress(next)
 	txs := f.creationTransactions(1, f.n.native.MinBond)
 	nextKey := fixtureFor(next).key
-	f.selfBuild(append(txs, f.tx(4, n.frozen.Hub, 0, "appointValidator", beneficiary, f.keyID(testkeys.PublicKey(nextKey))))...)
+	f.selfBuild(append(txs, f.tx(4, n.frozen.Hub, 0, "appointValidator", beneficiary, f.revealPayment(4, f.keyID(testkeys.PublicKey(nextKey)))))...)
 	for _, proof := range []revealFixture{f.reveal(3, fixtureFor(first).key), f.reveal(4, nextKey)} {
 		if ok, err := f.admitKeyReveal(proof); err != nil || !ok {
 			t.Fatal("joint activation", err)

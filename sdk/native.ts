@@ -3,6 +3,9 @@ import {
   isAddressEqual,
   maxUint64,
   parseAbi,
+  parseAbiItem,
+  parseEventLogs,
+  type Log,
   toHex,
   zeroAddress,
   type Address,
@@ -10,7 +13,13 @@ import {
   type Hash,
   type PublicClient,
 } from "viem";
-import { encodeSetParameters } from "./execution.ts";
+import {
+  encodeAuctionParameters,
+  encodeRewardParameters,
+  validateAuctionParameters,
+  type AuctionParameters,
+  type RewardParameters,
+} from "./execution.ts";
 import {
   getKeyRevealAdmission,
   getPendingSequencerRotation,
@@ -28,7 +37,9 @@ const hubABI = parseAbi([
   "function exported() view returns (uint64)",
   "function topUp(uint64) payable returns (uint64)",
   "function topUpBid(uint64) payable returns (uint64)",
-  "function request(uint8,uint64,address,uint64) returns (uint64)",
+  "function exitSequencer(uint64) returns (uint64)",
+  "function withdrawBond(uint64,address,uint64) returns (uint64)",
+  "function withdrawBidBalance(uint64,address,uint64) returns (uint64)",
   "function nominateOwner(uint64,address) returns (uint64)",
   "function configurePayout(uint64,address) returns (uint64)",
   "function acceptOwner(uint64,uint64) returns (uint64)",
@@ -38,6 +49,18 @@ const hubABI = parseAbi([
 ]);
 const treasuryABI = parseAbi(["function fundRewardPool(uint64)"]);
 const gwei = 1_000_000_000n;
+
+export const requestQueued = parseAbiItem(
+  "event RequestQueued(uint64 indexed sequence,address indexed applicant,uint8 indexed kind)",
+);
+
+/** Return every Hub submission in receipt order. Query metis_getRequest for each outcome. */
+export function queuedRequests(hub: Address, logs: readonly Log[]) {
+  return parseEventLogs({
+    abi: [requestQueued],
+    logs: logs.filter((log) => isAddressEqual(hub, log.address)),
+  }).map(({ args }) => args);
+}
 
 function indexOfMember(index: bigint) {
   if (typeof index !== "bigint" || index < 0n || index > maxUint64)
@@ -80,8 +103,8 @@ export async function getMemberAdmission(
 
 type MemberAction =
   | { action: "topUp" | "topUpBid"; amountGwei: bigint }
-  | { action: "withdrawPrincipal" | "withdrawBidBalance"; amountGwei: bigint; recipient: Address }
-  | { action: "exit" }
+  | { action: "withdrawBond" | "withdrawBidBalance"; amountGwei: bigint; recipient: Address }
+  | { action: "exitSequencer" }
   | { action: "nominateOwner"; nominee: Address }
   | { action: "configurePayout"; beneficiary: Address }
   | { action: "acceptOwner"; nomination: bigint };
@@ -99,7 +122,7 @@ export async function prepareMemberRequest(
   if (state.owner === zeroAddress) throw Error("Unknown or retired Sequencer");
   if (state.pendingSequence !== null)
     throw Error("Awaiting export of request " + state.pendingSequence);
-  const withdrawal = action === "withdrawPrincipal" || action === "withdrawBidBalance";
+  const withdrawal = action === "withdrawBond" || action === "withdrawBidBalance";
   if (state.exiting && !withdrawal) throw Error("Exiting members may only withdraw principal");
   const tx = { to: hub, value: 0n };
   if (action === "acceptOwner") {
@@ -139,19 +162,18 @@ export async function prepareMemberRequest(
   if (withdrawal) {
     wei(input.amountGwei);
     if (isAddressEqual(input.recipient, zeroAddress)) throw Error("Withdrawal recipient required");
-  } else if (action !== "exit" || "amountGwei" in input || "recipient" in input) {
-    throw Error("Invalid member request");
+    return {
+      ...tx,
+      data: encodeFunctionData({
+        abi: hubABI,
+        functionName: action,
+        args: [index, input.recipient, input.amountGwei],
+      }),
+    };
   }
-  return {
-    ...tx,
-    data: encodeFunctionData({
-      abi: hubABI,
-      functionName: "request",
-      args: withdrawal
-        ? [action === "withdrawPrincipal" ? 2 : 17, index, input.recipient, input.amountGwei]
-        : [5, index, zeroAddress, 0n],
-    }),
-  };
+  if (action !== "exitSequencer" || "amountGwei" in input || "recipient" in input)
+    throw Error("Invalid member request");
+  return { ...tx, data: encodeFunctionData({ abi: hubABI, functionName: action, args: [index] }) };
 }
 
 /** Treasury contributions are nonrefundable. No value is sent by the signer. */
@@ -183,14 +205,6 @@ export async function prepareRewardFunding(
     },
   };
 }
-
-type Policy = {
-  minBondGwei: bigint;
-  maxBidGwei: bigint;
-  slashBPS: bigint;
-  maxBondGwei: bigint;
-  maxBondBoostBPS: bigint;
-};
 
 /** Display current governance values and the roster used for creation previews.
  * Admission and reveal each recheck capacity and the minimum. No slot is reserved. */
@@ -238,7 +252,7 @@ export async function getSequencerPolicy(client: PublicClient, height?: bigint) 
     maxBondBoostBPS: BigInt(config.maxBondBoostBPS),
     fixedRewardGwei: BigInt(config.FixedRewardGwei),
     jailSeconds: BigInt(config.jailSeconds),
-    maturityDelaySeconds: BigInt(config.MaturityDelaySeconds),
+    withdrawalDelaySeconds: BigInt(config.MaturityDelaySeconds),
     maxSequencers,
     lastSequencerIndex,
     indexSpaceExhausted: lastSequencerIndex === maxUint64,
@@ -258,15 +272,9 @@ export async function getSequencerPolicy(client: PublicClient, height?: bigint) 
 
 /** The exact common denominator supports display rounding after comparison.
  * Equal maximum bids favor larger capped Bonds. Only the bid is paid. */
-export function previewOffer(policy: Policy, bondGwei: bigint, bidGwei: bigint) {
-  const {
-    minBondGwei: min,
-    maxBidGwei: max,
-    slashBPS: slash,
-    maxBondGwei: cap,
-    maxBondBoostBPS: boost,
-  } = policy;
-  encodeSetParameters(2n, [min, max, slash, cap, boost]);
+export function previewOffer(policy: AuctionParameters, bondGwei: bigint, bidGwei: bigint) {
+  const { minBondGwei: min, maxBidGwei: max, maxBondGwei: cap, maxBondBoostBPS: boost } = policy;
+  validateAuctionParameters(policy);
   if (bondGwei < min || bondGwei > maxUint64 || bidGwei < 0n || bidGwei > max)
     throw new RangeError("Bond or bid outside policy");
   const effectiveBondGwei = bondGwei > cap ? cap : bondGwei;
@@ -297,26 +305,15 @@ export async function preparePolicyUpdate(
   hub: Address,
   caller: Address,
   update:
-    | ({ family: 2n } & Policy)
-    | { family: 3n; fixedRewardGwei: bigint; jailSeconds: bigint; maturityDelaySeconds: bigint },
+    | ({ action: "proposeAuctionParameters" } & AuctionParameters)
+    | ({ action: "proposeRewardParameters" } & RewardParameters),
 ) {
-  if (update.family !== 2n && update.family !== 3n) throw new RangeError("Invalid policy family");
+  if (update.action !== "proposeAuctionParameters" && update.action !== "proposeRewardParameters")
+    throw new RangeError("Invalid policy action");
   const data =
-    update.family === 2n
-      ? encodeSetParameters(2n, [
-          update.minBondGwei,
-          update.maxBidGwei,
-          update.slashBPS,
-          update.maxBondGwei,
-          update.maxBondBoostBPS,
-        ])
-      : encodeSetParameters(3n, [
-          update.fixedRewardGwei,
-          update.jailSeconds,
-          update.maturityDelaySeconds,
-          0n,
-          0n,
-        ]);
+    update.action === "proposeAuctionParameters"
+      ? encodeAuctionParameters(update)
+      : encodeRewardParameters(update);
   const policy = await getSequencerPolicy(client);
   const admin = await client.readContract({
     address: hub,
@@ -326,7 +323,7 @@ export async function preparePolicyUpdate(
   });
   if (!isAddressEqual(caller, admin)) throw Error("Hub Owner required");
   if (
-    update.family === 2n &&
+    update.action === "proposeAuctionParameters" &&
     policy.registered.length > 0 &&
     update.minBondGwei > policy.minBondGwei
   ) {

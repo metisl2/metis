@@ -85,7 +85,7 @@ func TestSnapshotPublicKeyOpenings(t *testing.T) {
 	validator := validatorSigner(t, t.TempDir(), 7)
 	t.Cleanup(func() { _ = validator.Close() })
 	f.normal(f.tx(3, crypto.PubkeyToAddress(admin.PublicKey), 30000000, ""),
-		f.tx(4, f.n.frozen.Hub, 0, "appointValidator", fixtureAddress(f.other), f.keyID(validator.PublicKey())))
+		f.tx(4, f.n.frozen.Hub, 0, "appointValidator", fixtureAddress(f.other), f.revealPayment(4, f.keyID(validator.PublicKey()))))
 	var snapshot chainsnapshot.Snapshot
 	if err := snapshot.CaptureNative(*f.replica.native); err != nil {
 		t.Fatal(err)

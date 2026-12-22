@@ -1,7 +1,11 @@
 import { encodeFunctionData, maxUint64, parseAbi, toHex, type Hex, type PublicClient } from "viem";
 
 const hubABI = parseAbi([
-  "function setParameters(uint64 family,uint64[5] values) returns (uint64 sequence)",
+  "function proposeDAPricing((uint64 blobWeight,uint64 executionWeight,uint64 ethToMetisRate,uint64 minPriceWei,uint64 maxPriceWei) pricing) returns (uint64)",
+  "function proposeAuctionParameters((uint64 minBondGwei,uint64 maxBidGwei,uint64 slashBPS,uint64 maxBondGwei,uint64 maxBondBoostBPS) params) returns (uint64)",
+  "function proposeRewardParameters((uint64 fixedRewardGwei,uint64 jailSeconds,uint64 withdrawalDelaySeconds) params) returns (uint64)",
+  "function proposeKeyRevealTimeout(uint64 timeoutHeights) returns (uint64)",
+  "function proposeExecutionLimits((uint64 targetGasLimit,uint64 maxTransactions,uint64 maxCandidateBytes) limits) returns (uint64)",
 ]);
 
 export interface ExecutionParametersUpdate {
@@ -42,23 +46,83 @@ function quantities<K extends string>(fields: Record<K, Hex>): Record<K, bigint>
   return result;
 }
 
-export function encodeSetParameters(
-  family: bigint,
-  values: readonly [bigint, bigint, bigint, bigint, bigint],
-) {
-  if (values.length !== 5 || values.some((v) => typeof v !== "bigint" || v < 0n || v > maxUint64))
-    throw new RangeError("Provide five uint64 parameter values");
-  if (family === 2n) {
-    const [minBond, maxBid, slashBPS, maxBond, boostBPS] = values;
-    if (!minBond || !maxBid || slashBPS > 10_000n || maxBond <= minBond || boostBPS > 2_000n)
-      throw new RangeError("Invalid Bond, bid, slash or boost");
-  }
-  if (family === 3n) {
-    const [, jail, delay, reservedA, reservedB] = values;
-    if (jail >= 1n << 63n || delay >= 1n << 63n || reservedA || reservedB)
-      throw new RangeError("Invalid duration or reserved parameter");
-  }
-  return encodeFunctionData({ abi: hubABI, functionName: "setParameters", args: [family, values] });
+export interface DAPricing {
+  blobWeight: bigint;
+  executionWeight: bigint;
+  ethToMetisRate: bigint;
+  minPriceWei: bigint;
+  maxPriceWei: bigint;
+}
+
+export interface AuctionParameters {
+  minBondGwei: bigint;
+  maxBidGwei: bigint;
+  slashBPS: bigint;
+  maxBondGwei: bigint;
+  maxBondBoostBPS: bigint;
+}
+
+export interface RewardParameters {
+  fixedRewardGwei: bigint;
+  jailSeconds: bigint;
+  withdrawalDelaySeconds: bigint;
+}
+
+function checkUint64(...values: bigint[]) {
+  if (values.some((v) => typeof v !== "bigint" || v < 0n || v > maxUint64))
+    throw new RangeError("Expected uint64 parameters");
+}
+
+export function encodeDAPricing(pricing: DAPricing) {
+  const { blobWeight, executionWeight, ethToMetisRate, minPriceWei, maxPriceWei } = pricing;
+  checkUint64(blobWeight, executionWeight, ethToMetisRate, minPriceWei, maxPriceWei);
+  if ((!blobWeight && !executionWeight) || !ethToMetisRate || minPriceWei > maxPriceWei)
+    throw new RangeError("Invalid DA weights, conversion rate or price bounds");
+  return encodeFunctionData({ abi: hubABI, functionName: "proposeDAPricing", args: [pricing] });
+}
+
+export function validateAuctionParameters(params: AuctionParameters) {
+  const { minBondGwei, maxBidGwei, slashBPS, maxBondGwei, maxBondBoostBPS } = params;
+  checkUint64(minBondGwei, maxBidGwei, slashBPS, maxBondGwei, maxBondBoostBPS);
+  if (
+    !minBondGwei ||
+    !maxBidGwei ||
+    slashBPS > 10_000n ||
+    maxBondGwei <= minBondGwei ||
+    maxBondBoostBPS > 2_000n
+  )
+    throw new RangeError("Invalid Bond, bid, slash or boost");
+}
+
+export function encodeAuctionParameters(params: AuctionParameters) {
+  validateAuctionParameters(params);
+  return encodeFunctionData({
+    abi: hubABI,
+    functionName: "proposeAuctionParameters",
+    args: [params],
+  });
+}
+
+export function encodeRewardParameters(params: RewardParameters) {
+  const { fixedRewardGwei, jailSeconds, withdrawalDelaySeconds } = params;
+  checkUint64(fixedRewardGwei, jailSeconds, withdrawalDelaySeconds);
+  if (jailSeconds >= 1n << 63n || withdrawalDelaySeconds >= 1n << 63n)
+    throw new RangeError("Invalid duration");
+  return encodeFunctionData({
+    abi: hubABI,
+    functionName: "proposeRewardParameters",
+    args: [params],
+  });
+}
+
+export function encodeKeyRevealTimeout(timeoutHeights: bigint) {
+  if (typeof timeoutHeights !== "bigint" || timeoutHeights < 2n || timeoutHeights >= 1n << 63n)
+    throw new RangeError("Invalid KeyReveal timeout");
+  return encodeFunctionData({
+    abi: hubABI,
+    functionName: "proposeKeyRevealTimeout",
+    args: [timeoutHeights],
+  });
 }
 
 /** Accepted increases are irreversible. Earlier requests in the same block may
@@ -86,5 +150,9 @@ export function encodeExecutionUpdate(
   const { targetGasLimit = 0n, maxTransactions = 0n, maxCandidateBytes = 0n } = update;
   if (!(targetGasLimit || maxTransactions || maxCandidateBytes))
     throw new RangeError("Supply at least one irreversible increase");
-  return [5n, [targetGasLimit, maxTransactions, maxCandidateBytes, 0n, 0n]] as const;
+  return encodeFunctionData({
+    abi: hubABI,
+    functionName: "proposeExecutionLimits",
+    args: [{ targetGasLimit, maxTransactions, maxCandidateBytes }],
+  });
 }

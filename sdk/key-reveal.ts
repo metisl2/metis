@@ -16,9 +16,10 @@ import {
 
 const hubABI = parseAbi([
   "function keyRevealDAFee() view returns (uint256)",
-  "function createSequencer(address refund,address beneficiary,bytes32 keyID,uint64 bondGwei,uint256 tip) payable returns (uint64 sequence)",
-  "function setSequencerKey(uint64 entity,bytes32 keyID,address refund,uint256 tip) payable returns (uint64 sequence)",
-  "function appointValidator(address beneficiary,bytes32 keyID,address refund,uint256 tip) payable returns (uint64 sequence)",
+  "struct KeyReveal { bytes32 keyID; address refund; uint256 tipWei; }",
+  "function createSequencer(address beneficiary,uint64 bondGwei,KeyReveal reveal) payable returns (uint64 sequence)",
+  "function setSequencerKey(uint64 index,KeyReveal reveal) payable returns (uint64 sequence)",
+  "function appointValidator(address beneficiary,KeyReveal reveal) payable returns (uint64 sequence)",
 ]);
 const escrowABI = parseAbi([
   "function increaseKeyRevealTip(uint64 sequence) payable",
@@ -272,92 +273,69 @@ export async function getPendingSequencerRotation(
   );
 }
 
-type KeyRevealPayment = { daFeeWei: bigint; tipWei?: bigint; keyID: Hash };
+type KeyRevealPayment = { daFeeWei: bigint; tipWei?: bigint; keyID: Hash; refund: Address };
 type KeyRevealTransaction = { to: Address; data: Hex; value: bigint };
 
-function keyRevealValue(daFeeWei: bigint, keyID: Hash, tipWei: bigint, bondWei = 0n) {
-  const value = daFeeWei + tipWei + bondWei;
+function keyRevealTerms({ daFeeWei, keyID, refund, tipWei = 0n }: KeyRevealPayment, bondWei = 0n) {
   if (keyID === zeroHash) throw Error("nonzero KeyID required");
+  if (refund === zeroAddress) throw Error("nonzero refund required");
+  const value = daFeeWei + tipWei + bondWei;
   if (daFeeWei < 0n || tipWei < 0n || value > maxUint256)
     throw Error("invalid KeyReveal payment in Wei");
-  return value;
+  return { value, reveal: { keyID, refund, tipWei } };
 }
 
 export function prepareSequencerCreation(
   hub: Address,
-  {
-    daFeeWei,
-    tipWei = 0n,
-    keyID,
-    refund,
-    beneficiary,
-    bondGwei,
-  }: KeyRevealPayment & {
-    refund: Address;
-    beneficiary: Address;
-    bondGwei: bigint;
-  },
+  input: KeyRevealPayment & { beneficiary: Address; bondGwei: bigint },
 ): KeyRevealTransaction {
+  const { beneficiary, bondGwei } = input;
   if (bondGwei <= 0n || bondGwei > maxUint64) throw Error("invalid whole-Gwei bond");
-  if (refund === zeroAddress || beneficiary === zeroAddress)
-    throw Error("nonzero refund and beneficiary required");
+  if (beneficiary === zeroAddress) throw Error("nonzero beneficiary required");
+  const { value, reveal } = keyRevealTerms(input, bondGwei * 1_000_000_000n);
   return {
     to: hub,
-    value: keyRevealValue(daFeeWei, keyID, tipWei, bondGwei * 1_000_000_000n),
+    value,
     data: encodeFunctionData({
       abi: hubABI,
       functionName: "createSequencer",
-      args: [refund, beneficiary, keyID, bondGwei, tipWei],
+      args: [beneficiary, bondGwei, reveal],
     }),
   };
 }
 
 export function prepareSequencerKeyRotation(
   hub: Address,
-  {
-    daFeeWei,
-    tipWei = 0n,
-    keyID,
-    entity,
-    refund,
-  }: KeyRevealPayment & { entity: bigint; refund: Address },
+  input: KeyRevealPayment & { sequencerIndex: bigint },
 ): KeyRevealTransaction {
-  if (refund === zeroAddress) throw Error("nonzero refund required");
-  if (typeof entity !== "bigint" || entity < 0n || entity > maxUint64)
+  const { sequencerIndex } = input;
+  if (typeof sequencerIndex !== "bigint" || sequencerIndex < 0n || sequencerIndex > maxUint64)
     throw Error("explicit uint64 Sequencer index required");
+  const { value, reveal } = keyRevealTerms(input);
   return {
     to: hub,
-    value: keyRevealValue(daFeeWei, keyID, tipWei),
+    value,
     data: encodeFunctionData({
       abi: hubABI,
       functionName: "setSequencerKey",
-      args: [entity, keyID, refund, tipWei],
+      args: [sequencerIndex, reveal],
     }),
   };
 }
 
 export function prepareValidatorAppointment(
   hub: Address,
-  {
-    daFeeWei,
-    tipWei = 0n,
-    keyID,
-    beneficiary,
-    refund,
-  }: KeyRevealPayment & {
-    beneficiary: Address;
-    refund: Address;
-  },
+  input: KeyRevealPayment & { beneficiary: Address },
 ): KeyRevealTransaction {
-  if (refund === zeroAddress) throw Error("nonzero refund required");
-  if (beneficiary === zeroAddress) throw Error("nonzero beneficiary required");
+  if (input.beneficiary === zeroAddress) throw Error("nonzero beneficiary required");
+  const { value, reveal } = keyRevealTerms(input);
   return {
     to: hub,
-    value: keyRevealValue(daFeeWei, keyID, tipWei),
+    value,
     data: encodeFunctionData({
       abi: hubABI,
       functionName: "appointValidator",
-      args: [beneficiary, keyID, refund, tipWei],
+      args: [input.beneficiary, reveal],
     }),
   };
 }

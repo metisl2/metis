@@ -50,8 +50,8 @@ func escrowForkRules(rules protocol.VersionRules) protocol.VersionRules {
 
 func hubForkRules(name string, rules protocol.VersionRules) protocol.VersionRules {
 	hash := map[string]string{
-		"V2": "0xe894f50d30b74f0d305fb8ee5dd4ea98c3bc45105e082b70b0a8f74895f2dabe",
-		"V3": "0x78401a680fe07fc921a2a3b40921401d955f0899361725da21b9d4f0da61d2a4",
+		"V2": "0xf57a1b4c1740f4689565d93d6cdfdd7d7b03489bb6f41c4be96b9ec6ddbab1a0",
+		"V3": "0xf657893a43de3e5fea8fb765680cbc916b05d6ba5e13f6c8b28e64ae0e5a23fa",
 	}
 	rules.HubCodeHash = common.HexToHash(hash[name])
 	return rules

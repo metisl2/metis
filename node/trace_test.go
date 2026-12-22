@@ -287,7 +287,7 @@ func TestQueuedPayout(t *testing.T) {
 	admin, _ := crypto.ToECDSA(common.LeftPadBytes([]byte{4}, 32))
 	txs := [][]byte{f.tx(3, crypto.PubkeyToAddress(admin.PublicKey), 40_000_000, "")}
 	for range protocol.MaxRequestPrefix {
-		txs = append(txs, f.tx(4, hub, 0, "setParameters", uint64(2), [5]uint64{1000, 200, 100, 10000, 2000}))
+		txs = append(txs, f.tx(4, hub, 0, "proposeAuctionParameters", hubAuctionParameters{1000, 200, 100, 10000, 2000}))
 	}
 	f.normal(append(txs, f.tx(3, hub, 0, "configurePayout", uint64(0), b))...)
 	if f.replica.CurrentHeader().Coinbase != a || f.replica.native.ConsumedSequence != protocol.MaxRequestPrefix || common.Address(f.replica.native.Members[0].Beneficiary) != a {

@@ -10,11 +10,15 @@ import {
   toFunctionSelector,
   toHex,
   type Hex,
+  type Log,
+  toEventSelector,
+  pad,
 } from "viem";
-import { encodeSetParameters } from "./execution.ts";
+import { encodeAuctionParameters, encodeRewardParameters } from "./execution.ts";
 import { prepareSequencerKeyRotation } from "./key-reveal.ts";
 import {
   getDepositStatus,
+  queuedRequests,
   getSequencerPolicy,
   preflightKeyRequest,
   prepareMemberRequest,
@@ -183,12 +187,75 @@ test("Owner funding requires an explicit index, pinned identity and a free slot"
   );
   assert.equal(size((await prepareMemberRequest(wallet(), hub, consent)).data), 68);
   const key = prepareSequencerKeyRotation(hub, {
-    entity: 0n,
+    sequencerIndex: 0n,
     keyID: toHex(1, { size: 32 }),
     refund: owner,
     daFeeWei: 1n,
   });
   assert.equal(key.data.slice(10, 74), "0".repeat(64));
+});
+
+test("receipts preserve all Hub sequences in log order and exclude other emitters", () => {
+  const log = (address: Hex, sequence: bigint, applicant: Hex, kind: number): Log => ({
+    blockHash: null,
+    blockNumber: null,
+    transactionHash: null,
+    transactionIndex: null,
+    logIndex: null,
+    removed: false,
+    address,
+    data: "0x",
+    topics: [
+      toEventSelector("RequestQueued(uint64,address,uint8)"),
+      toHex(sequence, { size: 32 }),
+      pad(applicant),
+      toHex(kind, { size: 32 }),
+    ],
+  });
+  assert.deepEqual(
+    queuedRequests(hub, [
+      log(hub, maxUint64 - 1n, owner, 0),
+      log(treasury, 1n, owner, 2),
+      log(hub, maxUint64, nominee, 12),
+    ]),
+    [
+      { sequence: maxUint64 - 1n, applicant: owner, kind: 0 },
+      { sequence: maxUint64, applicant: nominee, kind: 12 },
+    ],
+  );
+});
+
+test("exiting members retain both withdrawal paths but cannot exit twice", async () => {
+  const member = { caller: owner, sequencerIndex: 0n };
+  const exit = { ...member, action: "exitSequencer" as const };
+  const exiting = wallet(7n, true);
+  assert.equal(
+    (await prepareMemberRequest(wallet(), hub, exit)).data,
+    toFunctionSelector("exitSequencer(uint64)") + "0".repeat(64),
+  );
+  await assert.rejects(prepareMemberRequest(exiting, hub, exit), /Exiting/);
+  for (const action of ["withdrawBond", "withdrawBidBalance"] as const) {
+    const input = { ...member, action, recipient: nominee, amountGwei: maxUint64 };
+    assert.deepEqual(await prepareMemberRequest(exiting, hub, input), {
+      to: hub,
+      value: 0n,
+      data:
+        toFunctionSelector(action + "(uint64,address,uint64)") +
+        encodeAbiParameters(parseAbiParameters("uint64,address,uint64"), [
+          0n,
+          nominee,
+          maxUint64,
+        ]).slice(2),
+    });
+    await assert.rejects(
+      prepareMemberRequest(exiting, hub, { ...input, amountGwei: 0n }),
+      RangeError,
+    );
+    await assert.rejects(
+      prepareMemberRequest(exiting, hub, { ...input, recipient: toHex(0, { size: 20 }) }),
+      /recipient/,
+    );
+  }
 });
 
 test("only Treasury spends the nonrefundable pool contribution and removal has no recipient", async () => {
@@ -292,30 +359,47 @@ test("creation and governance display use the end roster and retain uint64 indic
   assert.deepEqual(policy.registered, [0n, maxUint64]);
   assert.deepEqual(policy.activeAtOpen, [1n]);
   assert.equal(policy.remainingSlots, 62n);
-  assert.equal(policy.maturityDelaySeconds, 5n);
+  assert.equal(policy.withdrawalDelaySeconds, 5n);
   assert.equal(policy.lastSequencerIndex, maxUint64);
   assert.equal(policy.indexSpaceExhausted, true);
-  const update = { ...policy, family: 2n as const, minBondGwei: 200n };
+  const update = { ...policy, action: "proposeAuctionParameters" as const, minBondGwei: 200n };
   const empty = wallet(7n, false, { fresh: true });
   const fullSlash = await preparePolicyUpdate(empty, hub, owner, { ...update, slashBPS: 10_000n });
-  assert.equal(fullSlash.data, encodeSetParameters(2n, [200n, 200n, 10_000n, 1000n, 2000n]));
+  assert.equal(fullSlash.data, encodeAuctionParameters({ ...update, slashBPS: 10_000n }));
   await assert.rejects(
     preparePolicyUpdate(empty, hub, owner, { ...update, slashBPS: 10_001n }),
     RangeError,
   );
   const governance = await preparePolicyUpdate(wallet(), hub, owner, update);
-  assert.equal(governance.data, encodeSetParameters(2n, [200n, 200n, 1n, 1000n, 2000n]));
+  assert.equal(
+    governance.data,
+    toFunctionSelector("proposeAuctionParameters((uint64,uint64,uint64,uint64,uint64))") +
+      encodeAbiParameters(parseAbiParameters("uint64,uint64,uint64,uint64,uint64"), [
+        200n,
+        200n,
+        1n,
+        1000n,
+        2000n,
+      ]).slice(2),
+  );
   await assert.rejects(
     preparePolicyUpdate(wallet(), hub, owner, { ...update, minBondGwei: 201n }),
     /recoverable/,
   );
   await assert.rejects(preparePolicyUpdate(wallet(), hub, nominee, update), /Owner/);
-  const delays = await preparePolicyUpdate(wallet(), hub, owner, { family: 3n, ...policy });
-  assert.equal(delays.data, encodeSetParameters(3n, [1n, 60n, 5n, 0n, 0n]));
+  const delays = await preparePolicyUpdate(wallet(), hub, owner, {
+    action: "proposeRewardParameters",
+    ...policy,
+  });
+  assert.equal(
+    delays.data,
+    toFunctionSelector("proposeRewardParameters((uint64,uint64,uint64))") +
+      encodeAbiParameters(parseAbiParameters("uint64,uint64,uint64"), [1n, 60n, 5n]).slice(2),
+  );
   await assert.rejects(
-    // @ts-expect-error JavaScript clients can supply an unknown family at runtime.
-    preparePolicyUpdate(wallet(), hub, owner, { family: 4n, ...policy }),
-    /Invalid policy family/,
+    // @ts-expect-error JavaScript clients can supply an unknown action at runtime.
+    preparePolicyUpdate(wallet(), hub, owner, { action: "unknown", ...policy }),
+    /Invalid policy action/,
   );
   assert.equal(
     previewOffer(policy, 1000n, 84n).score > previewOffer(policy, 100n, 100n).score,
@@ -338,7 +422,7 @@ test("creation and governance display use the end roster and retain uint64 indic
   );
 });
 
-test("five-slot governance uses integer scores with capped Bonds and debits the actual bid", () => {
+test("auction governance uses integer scores with capped Bonds and debits the actual bid", () => {
   const policy = {
     minBondGwei: 1000n,
     maxBidGwei: 200n,
@@ -354,10 +438,24 @@ test("five-slot governance uses integer scores with capped Bonds and debits the 
   });
   assert.equal(previewOffer({ ...policy, maxBondGwei: 20000n }, 3000n, 98n).score, 19_012_000_000n);
   assert.equal(previewOffer({ ...policy, maxBondBoostBPS: 0n }, 1000n, 100n).score, 9_000_000_000n);
-  assert.throws(() => encodeSetParameters(2n, [100n, 200n, 1n, 0n, 0n]), RangeError);
-  assert.throws(() => encodeSetParameters(2n, [100n, 200n, 1n, 1000n, 2001n]), RangeError);
-  assert.throws(() => encodeSetParameters(3n, [0n, 1n << 63n, 0n, 0n, 0n]), RangeError);
-  assert.doesNotThrow(() => encodeSetParameters(3n, [maxUint64, (1n << 63n) - 1n, 0n, 0n, 0n]));
+  assert.throws(() => encodeAuctionParameters({ ...policy, maxBondGwei: 0n }), RangeError);
+  assert.throws(() => encodeAuctionParameters({ ...policy, maxBondBoostBPS: 2001n }), RangeError);
+  assert.throws(
+    () =>
+      encodeRewardParameters({
+        fixedRewardGwei: 0n,
+        jailSeconds: 1n << 63n,
+        withdrawalDelaySeconds: 0n,
+      }),
+    RangeError,
+  );
+  assert.doesNotThrow(() =>
+    encodeRewardParameters({
+      fixedRewardGwei: maxUint64,
+      jailSeconds: (1n << 63n) - 1n,
+      withdrawalDelaySeconds: 0n,
+    }),
+  );
 });
 
 test("Key preflight uses one installed H/E, including the first creation and the reserved queue", async () => {

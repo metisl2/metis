@@ -296,7 +296,7 @@ The addresses in the following table are entirely in the `0x42000000000000000000
 | 000A | L2ETH | P1 | Fixed address, unified compatibility with old Layout Runtime, real supply support; dedicated Mint permissions |
 | 0010 | LegacyTokenController (only for legacy-migrate) | P1 | Original L2StandardBridge address and actual compatible layout; fixed Outbox/Dispatcher/Asset Registry; no Owner |
 | 1000 | L1Origin | P0 | Real Parent Anchor projection, circular legal initial state |
-| 1100 | L2RequestHub | P0 | Owner, instance, layout ID and queue cursors. Populate the admission identities at slot 8 from the Genesis roster starting at index 0. Leave nominations empty at slot 9. |
+| 1100 | L2RequestHub | P0 | Owner, instance, queue cursors and fixed KeyReveal DA fee. Populate the admission identities at slot 7 from the Genesis roster starting at index 0. Leave nominations empty at slot 8. |
 | 1101 | L2DepositEscrow | P1 | Fixed Hub as lock caller, empty principal and fee records, zero liability |
 | 1102 | L2Treasury | P1 | Owner, native balance, fixed RequestHub for reward-pool funding |
 | 1103 | L2OperationsVault | P1 | Core, nonzero OperationsVaultOwner, no pending owner, zero initial balance |
@@ -327,7 +327,7 @@ The addresses in the following table are entirely in the `0x42000000000000000000
 | `registerFinalizedCheckpoint` | Public | Verify EIP-4788 and the SSZ branch. Only the approved Registry proxy’s registration and stored history version count. |
 | L1Origin setter, Hub `dequeue` and `syncSequencers`, Escrow `resolve` and `resolveKeyRevealFee` | SYSTEM_ADDRESS | Fixed target, selector and code, zero value and bounded system gas. EndBlock synchronizes at most 48 changed identities. |
 | Hub management | Hub Owner | Enqueue Validator appointments, parameter updates, permission changes, restoration and forced removal. CL applies the consumption rules in sequence. Creation authorization is separate. |
-| Hub member requests including `topUp` and `topUpBid` | Current Sequencer Owner or, for `acceptOwner`, the authenticated nominee | One outstanding request per permanent index. Only withdrawals are allowed during exit. CL verifies authority again at consumption. |
+| Hub member requests including `withdrawBond`, `withdrawBidBalance` and `exitSequencer` | Current Sequencer Owner or, for `acceptOwner`, the authenticated nominee | One outstanding request per permanent index. Only withdrawals are allowed during exit. CL verifies authority again at consumption. |
 | Hub `createSequencer` | Authorized applicant | One-time authorization, whole-Gwei principal, exact payable value and a fixed refund address |
 | Hub `fundRewards()` | Fixed Treasury | Positive whole Gwei, no refund and no member slot |
 | Escrow `lockDeposit`, `lockMemberDeposit`, `lockRewardFunding` and `lockKeyRevealTip` | Fixed L2RequestHub | Match lock type and terms to the Hub sequence. Creation principal and Tip have separate records. |
@@ -369,6 +369,7 @@ The interfaces in the document are logical ABIs; binding is generated from froze
 | Event (Logic) | Actual submission facts / Minimum preimage |
 | --- | --- |
 | OwnershipTransferStarted / OwnershipTransferred / OwnershipTransferCancelled | Actual Owner/pendingOwner handover; the entity event also includes a stable ID |
+| RequestQueued | Filter by Hub address and signature. Indexed sequence, direct applicant and kind identify each submission in receipt order. Query the CL outcome separately. |
 | SequencerCreationAuthorizationChanged | Identity of the applicant and the authorization decision |
 | KeyRevealFeeSubmitted / KeyRevealTipIncreased / KeyRevealFeeRefundClaimed | Original fee terms and the amount of each contribution or refund. Verify principal disposition from the installed CL record and Escrow status. |
 | Withdrawal / RewardPoolDeposit | An ordinary Treasury or Vault withdrawal, or the sequence and amount of a Treasury funding request. CL credits the pool when it consumes the request. |

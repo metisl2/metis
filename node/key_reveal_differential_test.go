@@ -140,10 +140,10 @@ func TestSeededKeyRevealDifferential(t *testing.T) {
 
 	owner := crypto.PubkeyToAddress(key(4).PublicKey)
 	observe(nil, f.tx(3, owner, 40_000_000, ""),
-		f.tx(4, hub, 0, "setParameters", uint64(4), [5]uint64{2}),
+		f.tx(4, hub, 0, "proposeKeyRevealTimeout", uint64(2)),
 		f.tx(4, hub, 0, "authorizeSequencerCreation", fixtureAddress(f.other)),
 		f.tx(4, hub, 0, "revokeSequencerCreation", fixtureAddress(f.other)),
-		f.tx(3, hub, 1, "createSequencer", refund, refund, f.keyID(testkeys.PublicKey(key(10)))))
+		f.tx(3, hub, 1, "createSequencer", refund, uint64(1), hubKeyReveal{f.keyID(testkeys.PublicKey(key(10))), refund, new(big.Int)}))
 	if f.replica.native.ConsumedSequence != 1 {
 		t.Fatal("revoked authorization allowed creation")
 	}
@@ -175,19 +175,19 @@ func TestSeededKeyRevealDifferential(t *testing.T) {
 	tip := big.NewInt(1 + rng.Int64N(127))
 	payment := new(big.Int).Add(f.keyRevealCharge(), tip)
 	observe(nil,
-		f.tx(4, hub, 0, "setParameters", uint64(4), [5]uint64{8}),
-		f.txWei(3, hub, payment, "setSequencerKey", uint64(0), f.keyID(testkeys.PublicKey(key(30))), refund, tip),
-		f.tx(3, hub, 0, "request", protocol.Exit, uint64(0), common.Address{}, uint64(0)),
-		f.txWei(4, hub, payment, "appointValidator", refund, f.keyID(testkeys.PublicKey(key(31))), refund, tip),
-		f.txWei(4, hub, payment, "appointValidator", refund, f.n.native.ValidatorKey.KeyID, refund, tip),
+		f.tx(4, hub, 0, "proposeKeyRevealTimeout", uint64(8)),
+		f.txWei(3, hub, payment, "setSequencerKey", uint64(0), hubKeyReveal{f.keyID(testkeys.PublicKey(key(30))), refund, tip}),
+		f.tx(3, hub, 0, "exitSequencer", uint64(0)),
+		f.txWei(4, hub, payment, "appointValidator", refund, hubKeyReveal{f.keyID(testkeys.PublicKey(key(31))), refund, tip}),
+		f.txWei(4, hub, payment, "appointValidator", refund, hubKeyReveal{f.n.native.ValidatorKey.KeyID, refund, tip}),
 		f.tx(byte(firstApplicant+applicants[0]), hub, 0, "nominateOwner", uint64(2), fixtureAddress(f.other)))
 	nomination := f.replica.native.ConsumedSequence
 	if requestAt(t, f.replica.native, nomination-3).Status != state.PendingKey {
 		t.Fatal("same-height exit must revert while the rotation occupies the member slot")
 	}
 	observe(nil,
-		f.tx(3, hub, 0, "request", protocol.Exit, uint64(0), common.Address{}, uint64(0)),
-		f.txWei(byte(firstApplicant+applicants[0]), hub, payment, "setSequencerKey", uint64(2), f.keyID(testkeys.PublicKey(key(32))), refund, tip))
+		f.tx(3, hub, 0, "exitSequencer", uint64(0)),
+		f.txWei(byte(firstApplicant+applicants[0]), hub, payment, "setSequencerKey", uint64(2), hubKeyReveal{f.keyID(testkeys.PublicKey(key(32))), refund, tip}))
 	if requestAt(t, f.replica.native, nomination-3).Status != state.Cancelled {
 		t.Fatal("exit failed to cancel the earlier rotation")
 	}
@@ -198,7 +198,7 @@ func TestSeededKeyRevealDifferential(t *testing.T) {
 		t.Fatal("same-height Reveal and AcceptOwner did not both apply")
 	}
 	observe(nil, f.tx(4, hub, 0, "setKeyRevealDAFee", new(big.Int)),
-		f.txWei(4, hub, new(big.Int), "appointValidator", refund, f.n.native.ValidatorKey.KeyID, refund, new(big.Int)))
+		f.txWei(4, hub, new(big.Int), "appointValidator", refund, hubKeyReveal{f.n.native.ValidatorKey.KeyID, refund, new(big.Int)}))
 	txs = nil
 	for seq := uint64(2); seq <= f.replica.native.ConsumedSequence; seq++ {
 		txs = append(txs, f.tx(3, escrow, 0, "claimKeyRevealFeeRefund", seq))

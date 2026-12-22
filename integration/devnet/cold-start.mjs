@@ -6,7 +6,7 @@ import { mkdirSync, mkdtempSync, readFileSync, renameSync, writeFileSync } from 
 import { join } from "node:path";
 import { createPublicClient, custom, encodeFunctionData, parseAbi, toHex } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
-import { preflightKeyRequest } from "../../sdk/native.ts";
+import { preflightKeyRequest, queuedRequests } from "../../sdk/native.ts";
 import { prepareSequencerCreation, prepareValidatorAppointment } from "../../sdk/key-reveal.ts";
 import { api, exportHistory, start, stop, waitFor } from "../../tools/devnet/network.mjs";
 
@@ -118,6 +118,7 @@ const send = async (signer, tx) => {
   );
   assert.equal(receipt.status, "0x1", JSON.stringify(receipt));
   observations.receipts.push(receipt);
+  return queuedRequests(hub, receipt.logs);
 };
 const validator = json(join(root, "validator", "network.json"));
 const head = (name) => api(root, name, "/head");
@@ -254,7 +255,7 @@ async function checkFirstMember(config) {
   }, "consistent creation reads");
   assert.equal(preflight.daFeeWei, BigInt(manifest.KeyRevealDAFeeWei));
   assert.equal(preflight.queued, 0n);
-  await send(
+  const submissions = await send(
     owner,
     prepareSequencerCreation(hub, {
       refund: owner.address,
@@ -265,7 +266,9 @@ async function checkFirstMember(config) {
       tipWei: 37n,
     }),
   );
-  const pending = await rpc("metis_getRequest", "0x1");
+  assert.deepEqual(submissions, [{ sequence: 1n, applicant: owner.address, kind: 8 }]);
+  const sequence = toHex(submissions[0].sequence);
+  const pending = await rpc("metis_getRequest", sequence);
   assert.equal(pending.pendingKeyId, keyID);
   const pendingConfig = await config(pending.Head.H);
   const pendingQueue = await queueAt(pending.Head.H);
@@ -283,7 +286,7 @@ async function checkFirstMember(config) {
   observations.submitted = await rpc("metis_submitKeyPreimage", sidecar);
   assert.equal(observations.submitted, true);
   const accepted = await waitFor(async () => {
-    const request = await rpc("metis_getRequest", "0x1");
+    const request = await rpc("metis_getRequest", sequence);
     return request.Status === "0x2" && request;
   }, "first activation");
   assert.equal(accepted.Entity, "0x0");
@@ -339,7 +342,7 @@ async function checkHandover(config) {
   await send(owner, { to: admin.address, value: 120000000000000000n });
   const tipWei = 37n;
   const beneficiary = admin.address.toLowerCase();
-  await send(
+  const submissions = await send(
     admin,
     prepareValidatorAppointment(hub, {
       beneficiary,
@@ -349,7 +352,9 @@ async function checkHandover(config) {
       tipWei,
     }),
   );
-  const pending = await rpc("metis_getRequest", "0x1");
+  assert.deepEqual(submissions, [{ sequence: 1n, applicant: admin.address, kind: 7 }]);
+  const sequence = toHex(submissions[0].sequence);
+  const pending = await rpc("metis_getRequest", sequence);
   assert.equal(pending.pendingKeyId, keyID);
   assert.equal(pending.Status, "0x5");
   await waitFor(async () => (await head(candidate)).H >= pending.Head.H, "successor sync");
@@ -362,7 +367,7 @@ async function checkHandover(config) {
   observations.submitted = await rpc("metis_submitKeyPreimage", sidecar);
   assert.equal(observations.submitted, true);
   const accepted = await waitFor(async () => {
-    const item = await rpc("metis_getRequest", "0x1");
+    const item = await rpc("metis_getRequest", sequence);
     return item.Status === "0x2" && item;
   }, "handover activation");
   const activation = accepted.Head.H;
@@ -422,6 +427,7 @@ async function checkIndexChange() {
   hosts.push(candidate, other);
   await start(root, candidate);
   await send(owner, { to: admin.address, value: 120000000000000000n });
+  const sequences = [];
   for (const [payer, id] of [
     [owner, concurrent.keyID],
     [admin, keyID],
@@ -434,7 +440,7 @@ async function checkIndexChange() {
         args: [payer.address],
       }),
     });
-    await send(
+    const submissions = await send(
       payer,
       prepareSequencerCreation(hub, {
         refund: payer.address,
@@ -445,9 +451,13 @@ async function checkIndexChange() {
         tipWei: 37n,
       }),
     );
+    assert.deepEqual(submissions, [
+      { sequence: BigInt(sequences.length + 1), applicant: payer.address, kind: 8 },
+    ]);
+    sequences.push(submissions[0].sequence);
   }
   const request = (seq) => rpc("metis_getRequest", toHex(seq));
-  const pending = await Promise.all([request(1), request(2)]);
+  const pending = await Promise.all(sequences.map(request));
   assert.deepEqual(
     pending.map((r) => r.Status),
     ["0x5", "0x5"],
@@ -466,7 +476,7 @@ async function checkIndexChange() {
       const r = await request(seq);
       return r.Status === "0x2" && r;
     }, "activation of request " + seq);
-  const first = await accept(1);
+  const first = await accept(sequences[0]);
   assert.equal(first.Entity, "0x0");
   await waitFor(
     async () => (await head(candidate)).H >= first.Head.H,
@@ -491,7 +501,7 @@ async function checkIndexChange() {
     return { previousIndex, index: cfg.Index, usage, route };
   }
   const firstRoute = await configure(other, concurrent.keyID, first);
-  const second = await accept(2);
+  const second = await accept(sequences[1]);
   assert.equal(second.Entity, "0x1");
   const secondRoute = await configure(candidate, keyID, second);
   // Keep both members available to honor any Bid already in flight.

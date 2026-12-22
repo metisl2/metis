@@ -373,7 +373,7 @@ func growSequencers(t *testing.T, f *requestHistory, manifest *genesis.Manifest,
 			value := new(big.Int).Add(f.keyRevealCharge(), big.NewInt(bond*params.GWei))
 			txs = append(txs, f.tx(3, payer.Address(), 12_000_000+bond, ""),
 				f.tx(4, hub, 0, "authorizeSequencerCreation", payer.Address()),
-				ownerCall(payer, 0, value, "createSequencer", payer.Address(), payer.Address(), f.keyID(operator.PublicKey().PublicKey), uint64(bond), new(big.Int)))
+				ownerCall(payer, 0, value, "createSequencer", payer.Address(), uint64(bond), hubKeyReveal{f.keyID(operator.PublicKey().PublicKey), payer.Address(), new(big.Int)}))
 		}
 		f.normal(txs...)
 		if len(f.n.native.Registered) != start {
@@ -916,7 +916,7 @@ func TestMaximumCountPenalty(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.normal(f.tx(3, crypto.PubkeyToAddress(admin.PublicKey), 40_000_000, ""),
-		f.tx(4, f.n.frozen.Hub, 0, "setParameters", uint64(5), [5]uint64{0, 0, protocol.MaxCandidateBytes}))
+		f.tx(4, f.n.frozen.Hub, 0, "proposeExecutionLimits", hubExecutionLimits{MaxCandidateBytes: protocol.MaxCandidateBytes}))
 	parent := f.n.Head()
 	o, err := f.n.open(f.clock.Now(), protocol.FirstAttempt)
 	if err != nil || o.MaxCandidateBytes != protocol.MaxCandidateBytes {

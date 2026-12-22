@@ -171,7 +171,7 @@ func sparseAuctionParent(t *testing.T, n *node.Node, replicas []*node.Node, v, s
 	block(protocol.Quote{Transactions: [][]byte{
 		tx(3, auctionFixtureKey(t, 65).Address(), 35000000, ""),
 		tx(3, m.HubOwner, 35000000, ""),
-		tx(65, address, 0, "request", protocol.Exit, uint64(63), common.Address{}, uint64(0)),
+		tx(65, address, 0, "exitSequencer", uint64(63)),
 		tx(4, address, 0, "authorizeSequencerCreation", m.LiquidRecipient),
 	}})
 	if len(n.RouteAuthority().Sequencers) != 63 {
@@ -181,7 +181,14 @@ func sparseAuctionParent(t *testing.T, n *node.Node, replicas []*node.Node, v, s
 	pub := newKey.PublicKey()
 	network := protocol.NetworkInstanceID(m.Instance)
 	bond := m.Sequencers[0].BondGwei
-	block(protocol.Quote{Transactions: [][]byte{tx(3, address, bond, "createSequencer", m.LiquidRecipient, newKey.Address(), pub.ID(network), bond, new(big.Int))}})
+	reveal := struct {
+		KeyID  [32]byte
+		Refund common.Address
+		TipWei *big.Int
+	}{pub.ID(network), m.LiquidRecipient, new(big.Int)}
+	block(protocol.Quote{Transactions: [][]byte{
+		tx(3, address, bond, "createSequencer", newKey.Address(), bond, reveal),
+	}})
 	_, before, err := n.InstalledView().NativeStateAt(n.Head().H)
 	if err != nil {
 		t.Fatal(err)

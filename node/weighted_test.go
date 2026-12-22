@@ -47,8 +47,8 @@ func TestWeightedWinnerGovernance(t *testing.T) {
 		t.Fatal("capacity or new bid budget")
 	}
 	recipient := common.HexToAddress("0xbabe")
-	f.normal(f.tx(40, hub, 0, "request", protocol.WithdrawPrincipal, uint64(50), recipient, uint64(1)),
-		f.tx(41, hub, 0, "request", protocol.WithdrawPrincipal, uint64(51), recipient, uint64(1)),
+	f.normal(f.tx(40, hub, 0, "withdrawBond", uint64(50), recipient, uint64(1)),
+		f.tx(41, hub, 0, "withdrawBond", uint64(51), recipient, uint64(1)),
 		f.tx(3, m.Sequencers[2].Owner, 30000000, ""), f.tx(3, m.Sequencers[17].Owner, 30000000, ""))
 	if len(f.n.native.Registered) != 64 || len(f.n.native.ActiveSequencerIndices(f.clock.Now())) != 62 {
 		t.Fatal("bond reduction freed a slot")
@@ -78,7 +78,7 @@ func TestWeightedWinnerGovernance(t *testing.T) {
 		reveals = append(reveals, f.reveal(uint64(23+i), key))
 	}
 	group := func(cap, boost uint64) []byte {
-		return f.tx(4, hub, 0, "setParameters", uint64(2), [5]uint64{1000, 200, 1, cap, boost})
+		return f.tx(4, hub, 0, "proposeAuctionParameters", hubAuctionParameters{1000, 200, 1, cap, boost})
 	}
 	f.withReveals(reveals, f.tx(40, f.n.frozen.Escrow, 0, "claimRefund", uint64(20)), f.tx(41, f.n.frozen.Escrow, 0, "claimRefund", uint64(22)),
 		f.tx(3, hub, 800, "topUp", uint64(0)), f.tx(102, hub, 2800, "topUp", uint64(2)), f.tx(117, hub, 4800, "topUp", uint64(17)), group(10000, 2000))
@@ -88,7 +88,7 @@ func TestWeightedWinnerGovernance(t *testing.T) {
 	if len(receipts) != 6 || receipts[0].Status != 0 || receipts[1].Status != 0 || len(f.n.native.Registered) != 64 || f.n.native.LastSequencerIndex != 65 || f.n.native.ValidateBid(64, 1) == nil {
 		t.Fatal("repeated refund, registration or bid budget")
 	}
-	f.normal(f.tx(80, hub, 200, "topUpBid", uint64(64)), f.tx(40, hub, 0, "request", protocol.WithdrawPrincipal, uint64(50), recipient, uint64(99)))
+	f.normal(f.tx(80, hub, 200, "topUpBid", uint64(64)), f.tx(40, hub, 0, "withdrawBond", uint64(50), recipient, uint64(99)))
 	var base chainsnapshot.Base
 	if err := base.CaptureNative(*f.replica.native); err != nil {
 		t.Fatal(err)
@@ -140,8 +140,8 @@ func TestEmptyRegistration(t *testing.T) {
 	f := newRequestHistory(t, testgenesis.Approved(t))
 	hub := f.n.frozen.Hub
 	f.normal(f.tx(3, common.Address(f.n.native.Members[1].Owner), 30000000, ""),
-		f.tx(3, hub, 0, "request", protocol.Exit, uint64(0), common.Address{}, uint64(0)),
-		f.tx(9, hub, 0, "request", protocol.Exit, uint64(1), common.Address{}, uint64(0)))
+		f.tx(3, hub, 0, "exitSequencer", uint64(0)),
+		f.tx(9, hub, 0, "exitSequencer", uint64(1)))
 	f.selfBuild()
 	f.selfBuild()
 	parent := f.n.Head()
@@ -167,10 +167,10 @@ func TestJailExpiryOpen(t *testing.T) {
 		t.Fatal(err)
 	}
 	hub := f.n.frozen.Hub
-	f.normal(f.tx(3, crypto.PubkeyToAddress(key.PublicKey), 40000000, ""), f.tx(4, hub, 0, "setParameters", uint64(3), [5]uint64{1, 600, 5}))
+	f.normal(f.tx(3, crypto.PubkeyToAddress(key.PublicKey), 40000000, ""), f.tx(4, hub, 0, "proposeRewardParameters", hubRewardParameters{1, 600, 5}))
 	f.outcome(protocol.NoReveal, 1, f.other)
 	deadline := f.n.native.Members[1].JailUntil
-	f.normal(f.tx(3, hub, 0, "request", protocol.Exit, uint64(0), common.Address{}, uint64(0)), f.tx(4, hub, 0, "authorizeSequencer", uint64(1), false), f.tx(4, hub, 0, "setParameters", uint64(3), [5]uint64{1, 1, 5}))
+	f.normal(f.tx(3, hub, 0, "exitSequencer", uint64(0)), f.tx(4, hub, 0, "authorizeSequencer", uint64(1), false), f.tx(4, hub, 0, "proposeRewardParameters", hubRewardParameters{1, 1, 5}))
 	parent := f.n.Head()
 	if requestAt(t, f.n.native, 3).Status != state.Rejected || len(f.n.native.ActiveSequencerIndices(deadline-1)) != 0 || f.n.native.Members[1].JailUntil != deadline || f.clock.Now() >= deadline {
 		t.Fatal("revoked or changed jail of last recoverable member")
@@ -210,7 +210,7 @@ func TestCreationMinBond(t *testing.T) {
 		value.Add(value, new(big.Int).SetUint64(bond*params.GWei))
 		txs = append(txs, f.tx(3, owner, 20000000+bond, ""),
 			f.tx(4, hub, 0, "authorizeSequencerCreation", owner),
-			f.txWei(byte(40+i), hub, value, "createSequencer", owner, owner, f.keyID(testkeys.PublicKey(operator)), bond, tip))
+			f.txWei(byte(40+i), hub, value, "createSequencer", owner, bond, hubKeyReveal{f.keyID(testkeys.PublicKey(operator)), owner, tip}))
 	}
 	f.normal(txs...)
 	for i, want := range []uint8{state.Rejected, state.PendingKey, state.PendingKey, state.PendingKey} {
@@ -219,7 +219,7 @@ func TestCreationMinBond(t *testing.T) {
 		}
 	}
 	reveals := f.creationReveals(2, 3)
-	f.withReveals(reveals[:2], f.tx(4, hub, 0, "setParameters", uint64(2), [5]uint64{102, 200, 1, 1000, 2000}))
+	f.withReveals(reveals[:2], f.tx(4, hub, 0, "proposeAuctionParameters", hubAuctionParameters{102, 200, 1, 1000, 2000}))
 	for _, i := range []uint64{2, 3} {
 		m := f.n.native.Members[i]
 		if m.ActiveGwei != 98+i || m.BidBalanceGwei != 0 || f.n.native.ValidateBid(i, 0) == nil || !f.n.native.IsRegistered(i) {

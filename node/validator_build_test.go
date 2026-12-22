@@ -169,7 +169,7 @@ func TestValidatorColdStart(t *testing.T) {
 func TestValidatorReentry(t *testing.T) {
 	img, manifest := auctionGenesis(t, 1)
 	f := newRequestNodes(t, img)
-	f.normal(f.tx(3, f.n.frozen.Hub, 0, "request", protocol.Exit, uint64(0), common.Address{}, uint64(0)))
+	f.normal(f.tx(3, f.n.frozen.Hub, 0, "exitSequencer", uint64(0)))
 	txs := f.creationTransactions(1, 1000)
 	f.selfBuild(txs[:3]...)
 	f.selfBuild(txs[3:]...)
@@ -855,7 +855,7 @@ func TestValidatorHandover(t *testing.T) {
 	nextBeneficiary := common.HexToAddress("0x1eff47bc3a10a45d4b230b5d10e37751fe6aa718")
 	oldBeneficiary := common.Address(f.n.native.Validator)
 	tip := big.NewInt(37)
-	f.selfBuild(f.tx(3, nextBeneficiary, 40_000_000, ""), f.txWei(4, f.n.frozen.Hub, new(big.Int).Add(f.keyRevealCharge(), tip), "appointValidator", nextBeneficiary, f.keyID(testkeys.PublicKey(nextKey)), nextBeneficiary, tip))
+	f.selfBuild(f.tx(3, nextBeneficiary, 40_000_000, ""), f.txWei(4, f.n.frozen.Hub, new(big.Int).Add(f.keyRevealCharge(), tip), "appointValidator", nextBeneficiary, hubKeyReveal{f.keyID(testkeys.PublicKey(nextKey)), nextBeneficiary, tip}))
 	if _, err := f.n.ProduceBlock(t.Context(), &f.clock, next, nil, nil); err == nil {
 		t.Fatal("successor produced before activation")
 	}

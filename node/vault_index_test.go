@@ -31,7 +31,7 @@ func TestTreasuryFlowCategories(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.normal(f.tx(3, crypto.PubkeyToAddress(owner.PublicKey), 50_000_000, ""), f.tx(3, treasury, 20, ""),
-		f.tx(3, f.n.frozen.Hub, 0, "request", protocol.WithdrawPrincipal, uint64(0), vault, uint64(7)))
+		f.tx(3, f.n.frozen.Hub, 0, "withdrawBond", uint64(0), vault, uint64(7)))
 	f.normal(f.tx(3, f.n.frozen.Hub, 0, "configurePayout", uint64(0), treasury))
 	fund := append(crypto.Keccak256([]byte("fundRewardPool(uint64)"))[:4], common.BigToHash(big.NewInt(3)).Bytes()...)
 	withdraw := append(crypto.Keccak256([]byte("withdraw(address,uint256)"))[:4], common.BytesToHash(vault[:]).Bytes()...)

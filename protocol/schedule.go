@@ -45,7 +45,7 @@ var v1Rules = VersionRules{
 	ExecutionFork:         forks.Amsterdam,
 	DAEnvelopeUnits:       128,
 	AuthenticationVersion: Hash(common.HexToHash("0x425abacc2f463da983b2586904df67616b80eeea8620a0f3ecdfab11e54dd47c")),
-	HubCodeHash:           common.HexToHash("0x6bb1d1dd8afd4628bdf1ad6378ec4e1a3b2521c9318ffde8ac1080e5a8413d3c"),
+	HubCodeHash:           common.HexToHash("0x3327432fd2a8b8084d415327a188766d0124bd0a396a1a92bf1afde0b10ac56e"),
 	DepositEscrowCodeHash: common.HexToHash("0x08cafb19aba12a2f690aec6f45dfa7db56ae0bc481d3aa46c4eff91b719ffb2e"),
 }
 

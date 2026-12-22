@@ -76,9 +76,11 @@ function encodeAccessList(accounts) {
 async function run() {
   prepareFixture(root, "25490", true);
   for (const name of participants) await start(root, name);
+  // The shared wallet witness replays both approvals at H8/E7.
+  const parentHeight = values.archive ? 7 : 3;
   const { L1Source } = await waitFor(async () => {
     const status = await api(root, "full", "/status");
-    return status.Head.H >= 3 && status;
+    return status.Head.H >= parentHeight && status;
   }, "first live NORMAL");
   assert.equal(L1Source.ExecutionNumber, fixturePublishedL1.executionNumber);
   // Pause signing so both submissions exercise pending nonce even on a fast network.
@@ -152,6 +154,7 @@ async function run() {
       timeout: 90_000,
     });
     assert.equal(receipt.status, "success");
+    if (values.archive) assert.equal(receipt.blockNumber, 7n, "wallet fixture approval height");
     const tx = await client.getTransaction({ hash: row.hash });
     assert.equal(tx.type, "eip1559");
     assert.equal(tx.input, row.input);

@@ -388,7 +388,7 @@ func TestPoolRepricesAtCommonHead(t *testing.T) {
 			}
 		}
 		defer func() { n.afterSync = nil }()
-		raw := f.tx(4, n.frozen.Hub, 0, "setParameters", uint64(1), [5]uint64{1, 1, 1, next, next})
+		raw := f.tx(4, n.frozen.Hub, 0, "proposeDAPricing", hubDAPricing{1, 1, 1, next, next})
 		f.normal(raw)
 		rc, err := metisrpc.ReadReceipt(n.ExecutionChain(), crypto.Keccak256Hash(raw))
 		if err != nil || rc == nil || uint64(rc.DAGasPrice) != prev || n.daPrice() != next {
@@ -708,7 +708,7 @@ func TestPoolBidCandidateLimits(t *testing.T) {
 			if tc.targetBytes != 0 {
 				next := sequencerSigner(t, t.TempDir(), 9)
 				defer func() { _ = next.Close() }()
-				f.normal(f.tx(3, f.n.frozen.Hub, 0, "setSequencerKey", uint64(0), f.keyID(next.PublicKey())))
+				f.normal(f.tx(3, f.n.frozen.Hub, 0, "setSequencerKey", uint64(0), f.revealPayment(3, f.keyID(next.PublicKey()))))
 				reveal := f.reveal(1, fixtureFor(next).key)
 				if added, err := f.admitKeyReveal(reveal); err != nil || !added {
 					t.Fatalf("queue reveal: %v", err)
@@ -838,7 +838,7 @@ func TestExecutionGasProjection(t *testing.T) {
 	addr := crypto.CreateAddress(fixtureAddress(f.other), 0)
 	f.normal(f.resourceTx(0, 1_000_000, nil, init), f.resourceTx(1, 60_000, &addr, probe(60_000_000, latest)))
 	f.nonce[3] = 2
-	f.normal(f.tx(3, crypto.PubkeyToAddress(admin.PublicKey), 40_000_000, ""), f.tx(4, f.n.frozen.Hub, 0, "setParameters", uint64(5), [5]uint64{90_000_000}))
+	f.normal(f.tx(3, crypto.PubkeyToAddress(admin.PublicKey), 40_000_000, ""), f.tx(4, f.n.frozen.Hub, 0, "proposeExecutionLimits", hubExecutionLimits{TargetGasLimit: 90_000_000}))
 	client := f.rpcClient()
 	args := func(gas int64) map[string]string {
 		return map[string]string{"to": addr.Hex(), "data": hexutil.Encode(probe(gas, latest))}

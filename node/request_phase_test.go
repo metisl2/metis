@@ -58,7 +58,7 @@ func TestRequestPhaseAtHeight(t *testing.T) {
 	hub := f.n.frozen.Hub
 	txs := [][]byte{f.tx(3, m.HubOwner, 80_000_000, "")}
 	for range protocol.MaxRequestPrefix - 1 {
-		txs = append(txs, f.tx(4, hub, 0, "setParameters", uint64(2), [5]uint64{21000, 200, 1, 30000, 2000}))
+		txs = append(txs, f.tx(4, hub, 0, "proposeAuctionParameters", hubAuctionParameters{21000, 200, 1, 30000, 2000}))
 	}
 	txs = append(txs, f.tx(4, hub, 0, "forceRemoveSequencer", uint64(0)), f.tx(3, hub, 3, "topUpBid", uint64(0)))
 	txs = append(txs, f.createSequencer(40, 10, 100)...)

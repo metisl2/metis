@@ -151,7 +151,7 @@ func TestFullOriginQueueAndMinBond(t *testing.T) {
 			f.normal(f.creationTransactions(14, 100)...)
 			f.withReveals(f.creationReveals(1, 14))
 			setMin := func(minimum uint64) []byte {
-				return f.tx(4, f.n.frozen.Hub, 0, "setParameters", uint64(2), [5]uint64{minimum, 200, 1, 1000, 2000})
+				return f.tx(4, f.n.frozen.Hub, 0, "proposeAuctionParameters", hubAuctionParameters{minimum, 200, 1, 1000, 2000})
 			}
 			if minimum == 100 {
 				f.normal(setMin(150))
@@ -421,7 +421,7 @@ func fullBlockSystemWork(t *testing.T, f *requestHistory, history *l1source.Hist
 	f.withReveals(f.creationReveals(1, state.PaymentLimit))
 	var txs [][]byte
 	for i := range state.PaymentLimit {
-		txs = append(txs, f.tx(byte(40+i), f.n.frozen.Hub, 0, "request", protocol.WithdrawPrincipal, uint64(2+i), recipient, uint64(1)))
+		txs = append(txs, f.tx(byte(40+i), f.n.frozen.Hub, 0, "withdrawBond", uint64(2+i), recipient, uint64(1)))
 	}
 	for i := range protocol.MaxRequestPrefix {
 		txs = append(txs, f.createSequencer(byte(60+i), byte(100+i), 1000)...)
