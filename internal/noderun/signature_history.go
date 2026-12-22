@@ -211,21 +211,7 @@ func (s *service) installDownloadedHistory(ctx context.Context, step *historySte
 		if s.node.Head() != parent || s.stopping {
 			return errors.New("signature sync parent or signing role changed")
 		}
-		install := func() error {
-			if m != nil {
-				return s.node.InstallFinalizedRange(ctx, m, load)
-			}
-			return s.node.InstallSignatureRange(ctx, s.proofVerifier, a, load)
-		}
-		result, err := w.apply(func() error {
-			if s.signer == nil {
-				return install()
-			}
-			if err := s.node.CheckSigningHistory(s.signer); err != nil {
-				return err
-			}
-			return s.signer.InstallIdleRange(parent.H+1, end, install)
-		})
+		result, err := w.installRange(ctx, end, a, m, load)
 		if result.advanced() && step == s.syncer.active {
 			step.parent = result.After
 		}
@@ -233,6 +219,27 @@ func (s *service) installDownloadedHistory(ctx context.Context, step *historySte
 			s.setProgress(syncProgress{syncingHistory, from, ""})
 		}
 		return err
+	})
+}
+
+// Attaching coverage to installed history has no suffix. A download that
+// installs new heights must also exclude concurrent signing duties.
+func (w chainWriter) installRange(ctx context.Context, end uint64, a *protocol.ProofArtifact, m da.SettledManifests, load func(uint64) (metisnode.EvidenceHeight, error)) (installResult, error) {
+	s := w.service
+	install := func() error {
+		if m != nil {
+			return s.node.InstallFinalizedRange(ctx, m, load)
+		}
+		return s.node.InstallSignatureRange(ctx, s.proofVerifier, a, load)
+	}
+	return w.apply(func() error {
+		if load == nil || s.signer == nil {
+			return install()
+		}
+		if err := s.node.CheckSigningHistory(s.signer); err != nil {
+			return err
+		}
+		return s.signer.InstallIdleRange(s.node.Head().H+1, end, install)
 	})
 }
 

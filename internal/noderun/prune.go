@@ -303,6 +303,7 @@ func (s *service) replayProvenArchiveHeight(ctx context.Context, id peer.ID, cur
 	if err != nil {
 		return cur, nil, err
 	}
+	var end uint64
 	var proof *protocol.ProofArtifact
 	var m da.SettledManifests
 	if page.FinalizedRange.Start != 0 {
@@ -310,7 +311,8 @@ func (s *service) replayProvenArchiveHeight(ctx context.Context, id peer.ID, cur
 		if err != nil {
 			return cur, nil, err
 		}
-		if m.First().StartHeight > h || m.Last().EndHeight < h {
+		end = m.Last().EndHeight
+		if m.First().StartHeight > h || end < h {
 			return cur, nil, errors.New("archive manifest excludes replay height")
 		}
 	} else {
@@ -325,18 +327,14 @@ func (s *service) replayProvenArchiveHeight(ctx context.Context, id peer.ID, cur
 		if err != nil || j.StartHeight > h || j.EndHeight < h {
 			return cur, nil, errors.New("archive proof excludes height")
 		}
+		end = j.EndHeight
 		if err := s.proofConfig.Approve(j, proof); err != nil {
 			return cur, nil, err
 		}
 	}
 	var next metisnode.ArchiveCursor
 	err = s.withWriter(func(w chainWriter) error {
-		_, err := w.apply(func() error {
-			if proof != nil {
-				return s.node.InstallSignatureRange(ctx, s.proofVerifier, proof, nil)
-			}
-			return s.node.InstallFinalizedRange(ctx, m, nil)
-		})
+		_, err := w.installRange(ctx, end, proof, m, nil)
 		if err != nil {
 			return err
 		}

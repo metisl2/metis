@@ -19,7 +19,7 @@ type liveChain struct {
 	node            *metisnode.Node
 }
 
-type chainWriter struct{ *service }
+type chainWriter struct{ service *service }
 
 func (s *service) withWriter(fn func(chainWriter) error) error {
 	s.mu.Lock()
@@ -37,26 +37,23 @@ type installResult struct {
 
 func (r installResult) advanced() bool { return r.After.H > r.Before.H }
 
-func (r installResult) refreshRoutes(err error) bool {
-	return err == nil || r.advanced() || r.Halted || errors.Is(err, consensus.ErrSafetyHalt)
-}
-
 // apply runs under the coordinator, including all synchronous consequences.
 // Only published history counts. A failure can leave a committed prefix or
 // halt the node after publishing the final head of a range.
 func (w chainWriter) apply(install func() error) (installResult, error) {
-	before := w.node.History().Head()
+	s := w.service
+	before := s.node.History().Head()
 	err := install()
-	view := w.node.History()
+	view := s.node.History()
 	result := installResult{Before: before, After: view.Head(), Halted: view.Halted()}
-	if result.refreshRoutes(err) {
-		w.host.Update(w.node.RouteAuthority())
+	if err == nil || result.advanced() || result.Halted || errors.Is(err, consensus.ErrSafetyHalt) {
+		s.host.Update(s.node.RouteAuthority())
 	}
 	if err == nil || result.advanced() {
-		w.active.Installed(result.After.H)
+		s.active.Installed(result.After.H)
 	}
 	if result.advanced() {
-		w.signalHistory()
+		s.signalHistory()
 	}
 	return result, err
 }

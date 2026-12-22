@@ -69,7 +69,7 @@ func (step *historyStep) replay(ctx context.Context, w chainWriter, height uint6
 		return installResult{}, err
 	}
 	result, err := w.replay(ctx, b, matches, p2p.PublicationArrival{})
-	if result.advanced() && step == w.syncer.active {
+	if result.advanced() && step == w.service.syncer.active {
 		step.parent = result.After
 	}
 	return result, err

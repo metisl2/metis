@@ -118,7 +118,8 @@ type service struct {
 	index         uint64
 }
 
-func (s chainWriter) replay(ctx context.Context, b storage.SignedReplay, matches func(protocol.ResultHeader) bool, arrival p2p.PublicationArrival) (installResult, error) {
+func (w chainWriter) replay(ctx context.Context, b storage.SignedReplay, matches func(protocol.ResultHeader) bool, arrival p2p.PublicationArrival) (installResult, error) {
+	s := w.service
 	var first time.Time
 	var retain func(protocol.SignedHeader) error
 	if !arrival.Received.IsZero() && s.headers != nil {
@@ -129,7 +130,7 @@ func (s chainWriter) replay(ctx context.Context, b storage.SignedReplay, matches
 		}
 	}
 	var signed protocol.SignedHeader
-	result, err := s.apply(func() error {
+	result, err := w.apply(func() error {
 		observed, err := s.active.Observed(s.node.Head().H + 1)
 		if err != nil {
 			return err

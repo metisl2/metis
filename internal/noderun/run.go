@@ -349,20 +349,11 @@ func (s *service) produce(ctx context.Context, r protocol.SignedRoute, q *syncSc
 				telemetry.Log(ctx, slog.LevelWarn, "production failed", "height", height, "result", result)
 			}
 		}()
-		_, err := w.apply(func() error {
-			raw, err := s.node.ProduceBlock(ctx, wallClock{}, s.signer, metisnode.Production{
-				Offers: offers, Pool: s.pool,
-				BeforeOpen:      func() error { return s.checkFreshOpen(q) },
-				OnRecovery:      s.reportRecovery,
-				OnPublicAuction: func(a protocol.PublicAuction) { s.offerAuction(a, r) },
-			})
-			if errors.Is(err, rolesigner.ErrAttemptClosed) && s.l1Archive != nil {
-				return errors.Join(err, s.l1Archive.ReconcilePins(s.node.Head().H, s.l1SigningIntent))
-			}
-			if err != nil {
-				return err
-			}
-			return s.node.Import(ctx, raw)
+		err := w.produce(ctx, metisnode.Production{
+			Offers: offers, Pool: s.pool,
+			BeforeOpen:      func() error { return s.checkFreshOpen(q) },
+			OnRecovery:      s.reportRecovery,
+			OnPublicAuction: func(a protocol.PublicAuction) { s.offerAuction(a, r) },
 		})
 		if err != nil {
 			return err
@@ -372,15 +363,31 @@ func (s *service) produce(ctx context.Context, r protocol.SignedRoute, q *syncSc
 	})
 }
 
+func (w chainWriter) produce(ctx context.Context, auction metisnode.Production) error {
+	s := w.service
+	_, err := w.apply(func() error {
+		raw, err := s.node.ProduceBlock(ctx, wallClock{}, s.signer, auction)
+		if errors.Is(err, rolesigner.ErrAttemptClosed) && s.l1Archive != nil {
+			return errors.Join(err, s.l1Archive.ReconcilePins(s.node.Head().H, s.l1SigningIntent))
+		}
+		if err != nil {
+			return err
+		}
+		return s.node.Import(ctx, raw)
+	})
+	return err
+}
+
 // Called under the node coordinator before route discovery. Only a signed
 // Result can be recovered locally. Other auction duties still need routes.
-func (s chainWriter) restoreResult(ctx context.Context) error {
+func (w chainWriter) restoreResult(ctx context.Context) error {
+	s := w.service
 	parent := s.node.Head()
 	raw, resumeErr := s.node.ResumeSignedResult(ctx, s.signer)
 	if resumeErr == nil && raw == nil {
 		return nil
 	}
-	result, err := s.apply(func() error {
+	result, err := w.apply(func() error {
 		if resumeErr != nil {
 			return resumeErr
 		}

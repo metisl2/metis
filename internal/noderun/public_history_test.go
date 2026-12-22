@@ -16,6 +16,8 @@ import (
 	"github.com/libp2p/go-libp2p/core/peer"
 
 	"github.com/metisl2/metis/consensus"
+	"github.com/metisl2/metis/internal/testkeys"
+	"github.com/metisl2/metis/l1source"
 	metisnode "github.com/metisl2/metis/node"
 	"github.com/metisl2/metis/p2p"
 	"github.com/metisl2/metis/protocol"
@@ -38,7 +40,13 @@ func TestUninstalledHeaderConflict(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, scenario := range []string{"advance_and_halt", "overlap", "halt_only"} {
+	anchor := a.image.Anchor()
+	validator, err := testkeys.Open(t.TempDir(), auctionFixtureKey(t, 1).Private, l1source.ArchivedFacts{anchor.Finality: anchor})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = validator.Close() }()
+	for _, scenario := range []string{"advance_and_halt", "overlap", "halt_only", "invalid"} {
 		t.Run(scenario, func(t *testing.T) {
 			local := serviceAtGenesis(t, "spec/genesis", "")
 			local.historyWake = make(chan struct{}, 1)
@@ -55,6 +63,14 @@ func TestUninstalledHeaderConflict(t *testing.T) {
 				if err := local.node.Import(t.Context(), bundle.Record); err != nil {
 					t.Fatal(err)
 				}
+			}
+			route, err := local.node.RouteAuthority().Sign(t.Context(), validator, protocol.ValidatorRoute(), []byte(a.host.ID()), wallClock{}.Now())
+			if err != nil {
+				t.Fatal(err)
+			}
+			gateway := peer.AddrInfo{ID: local.host.ID(), Addrs: local.host.Addrs()}
+			if err := (p2p.Reservations{}).Ensure(t.Context(), a.host, gateway, route); err != nil || !local.host.AllowReserve(a.host.ID(), nil) {
+				t.Fatal("validator route unavailable before installation", err)
 			}
 			record, err := protocol.DecodeRecord(bundle.Record)
 			if err != nil {
@@ -77,18 +93,24 @@ func TestUninstalledHeaderConflict(t *testing.T) {
 			err = local.withWriter(func(w chainWriter) error {
 				var e error
 				result, e = w.apply(func() error {
-					if scenario == "halt_only" {
+					switch scenario {
+					case "invalid":
+						return local.node.Import(t.Context(), bundle.Record[:1])
+					case "halt_only":
 						return local.node.ObserveNextHeader(first, nil)
 					}
 					return local.node.Import(t.Context(), bundle.Record)
 				})
 				return e
 			})
-			advance, halt := scenario == "advance_and_halt", scenario != "overlap"
-			if result.advanced() != advance || result.Halted != halt || errors.Is(err, consensus.ErrSafetyHalt) != halt || !halt && err != nil || !result.refreshRoutes(err) || result.After != local.node.History().Head() {
+			advance, halt := scenario == "advance_and_halt", scenario == "advance_and_halt" || scenario == "halt_only"
+			if result.advanced() != advance || result.Halted != halt || errors.Is(err, consensus.ErrSafetyHalt) != halt || (err == nil) != (scenario == "overlap") || result.After != local.node.History().Head() {
 				t.Fatalf("published result %+v, err %v", result, err)
 			}
-			if (len(local.historyWake) == 1) != advance || (len(local.signatureWake) == 1) != advance || (local.active.Read(ref) != nil) != (scenario == "halt_only") {
+			if local.host.AllowReserve(a.host.ID(), nil) == halt {
+				t.Fatalf("validator reservation after installation, expected halted=%v", halt)
+			}
+			if (len(local.historyWake) == 1) != advance || (len(local.signatureWake) == 1) != advance || (local.active.Read(ref) != nil) != (scenario == "halt_only" || scenario == "invalid") {
 				t.Fatal("maintenance or auction disagrees with published progress")
 			}
 		})
