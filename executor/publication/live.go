@@ -146,14 +146,18 @@ func (l *Live) Rewind(ctx context.Context) error {
 	}
 	// Prefer a still valid lower endpoint even when the replacement tip has
 	// not been installed locally. Only replace the displaced reference.
+	var unavailable []error
 	for _, intent := range withdrawn {
 		m := intent.Task.Manifest
 		var next *Manifest
 		if older, ok := best[epoch{m.Tree, m.Epoch}]; ok {
 			if err := p.verifyRetained(older); err != nil {
-				return err
+				// A missing replacement cannot keep a displaced pointer live.
+				// Retain its material and report it after all withdrawals.
+				unavailable = append(unavailable, fmt.Errorf("restore live %s: %w", older.Task.Manifest.RootRef, err))
+			} else {
+				next = &older.Task.Manifest
 			}
-			next = &older.Task.Manifest
 		}
 		if err := p.Store.setLive(ctx, db, m, next, true, check); err != nil {
 			return err
@@ -165,7 +169,7 @@ func (l *Live) Rewind(ctx context.Context) error {
 			return err
 		}
 	}
-	return nil
+	return errors.Join(unavailable...)
 }
 
 // Recheck the frozen proof before restoring a displaced predecessor.

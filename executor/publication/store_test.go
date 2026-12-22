@@ -287,6 +287,84 @@ type canonicalHead struct{ head *types.Header }
 
 func (h canonicalHead) GetBlockByNumber(string, bool) *types.Header { return h.head }
 
+func TestS3LiveRewindMissingPredecessor(t *testing.T) {
+	store, ctx, dir := acceptanceStore(t), t.Context(), t.TempDir()
+	db, err := pebble.Open(dir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	idx, err := indexer.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = idx.Close() }()
+	head := &types.Header{Number: big.NewInt(20), Difficulty: new(big.Int)}
+	s := rpc.NewServer()
+	defer s.Stop()
+	if err := s.RegisterName("eth", canonicalHead{head}); err != nil {
+		t.Fatal(err)
+	}
+	el := ethclient.NewClient(rpc.DialInProc(s))
+	defer el.Close()
+	cut := settlementview.View{ExecutionHead: types.CopyHeader(head), AcceptedID: common.Hash{1}}
+	cut.Accepted.H = 4
+	a := Manifest{Tree: head.Hash(), Count: 1, RootRef: common.Hash{1}, RootIdentity: common.Hash{1}}
+	b := a
+	b.Count, b.RootRef, b.RootIdentity = 2, common.Hash{2}, common.Hash{2}
+	other := b
+	other.Epoch, other.RootRef = 1, common.Hash{3}
+	for _, m := range []Manifest{a, b, other} {
+		height := uint64(5)
+		if m == a {
+			height = 4
+		}
+		intent := liveIntent{Accepted: m.RootRef, Task: Task{Height: height, Manifest: m}}
+		if err := intent.save(db); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.setLive(ctx, db, m, &m, false, func() error { return nil }); err != nil {
+			t.Fatal(err)
+		}
+		intent.Ready = true
+		if err := intent.save(db); err != nil {
+			t.Fatal(err)
+		}
+	}
+	live := Live{publisher: Publisher{Ledger: db, Store: store, Index: idx}, cut: cut, el: el}
+	live.cut.ExecutionHead.Time++
+	if err := live.Rewind(ctx); !errors.Is(err, l1source.ErrReferencePending) {
+		t.Fatal(err)
+	}
+	var got Manifest
+	if raw, _, err := store.read(ctx, livePath(b), metadataLimit); err != nil || json.Unmarshal(raw, &got) != nil || got != b {
+		t.Fatal("uncertain view removed B", err)
+	}
+	live.cut.ExecutionHead = head
+	if err := live.Rewind(ctx); !errors.Is(err, pebble.ErrNotFound) {
+		t.Fatal("lost error for A", err)
+	}
+	for _, m := range []Manifest{b, other} {
+		if raw, _, err := store.read(ctx, livePath(m), metadataLimit); err != nil || string(raw) != "null" {
+			t.Fatalf("stale epoch %d: %s %v", m.Epoch, raw, err)
+		}
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err = pebble.Open(dir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	live.publisher.Ledger = db
+	if err := live.Rewind(ctx); err != nil {
+		t.Fatal("stuck after withdrawal", err)
+	}
+	if prev, ok, err := taskValue[liveIntent](db, []byte("live/"+a.RootRef.Hex())); err != nil || !ok || prev.Task.Manifest != a {
+		t.Fatal("lost predecessor", err)
+	}
+}
+
 // Reopen after the live PUT and rewind to a branch with no Accepted records.
 func TestS3LiveRewind(t *testing.T) {
 	store, ctx, dir := acceptanceStore(t), t.Context(), t.TempDir()
