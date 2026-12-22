@@ -99,11 +99,33 @@ func TestSettlementViewMatchesInstalledLineage(t *testing.T) {
 	id := common.Hash{1}
 	localFinalized := protocol.FinalizedRange{ID: common.Hash{5}, Head: heads[1].BlockAnchor()}
 	view := protocol.SettlementFacts{Network: n.image.NetworkInstanceID(), Genesis: n.image.Commitments.GenesisBlockID, Instance: common.Hash{2}, SafeView: common.Hash{3}, CanonicalView: common.Hash{4}, Safe: new(heads[2].BlockAnchor()), SafeID: common.Hash{6}, Accepted: new(future.BlockAnchor()), AcceptedID: id, Finalized: new(future.BlockAnchor()), FinalizedID: id, FinalizedRecords: []protocol.FinalizedRange{{ID: id, Head: future.BlockAnchor()}, localFinalized}}
+	compareTags := func(reader *History) {
+		t.Helper()
+		v, err := reader.SettlementView()
+		if err != nil {
+			t.Fatal(err)
+		}
+		actual, err := reader.ExecutionAnchors()
+		if err != nil {
+			t.Fatal(err)
+		}
+		expected := v.Finalized
+		if v.Safe != nil && (expected == nil || v.Safe.H > expected.H) {
+			expected = v.Safe
+		}
+		for _, pair := range [][2]*protocol.Head{{actual.Safe, expected}, {actual.Finalized, v.Finalized}} {
+			if (pair[0] == nil) != (pair[1] == nil) || pair[0] != nil && *pair[0] != *pair[1] {
+				t.Fatalf("fast tags %v full %v", pair[0], pair[1])
+			}
+		}
+	}
 	write := func() {
 		t.Helper()
 		if err := n.PublishSettlement(view); err != nil {
 			t.Fatal(err)
 		}
+		compareTags(n.History())
+		compareTags(pinned)
 	}
 	write()
 	sample := n.History().PublishedSettlement()
@@ -111,6 +133,21 @@ func TestSettlementViewMatchesInstalledLineage(t *testing.T) {
 		sample.Finalized == nil || *sample.Finalized != heads[1] || pinned.PublishedSettlement().Finalized != nil {
 		t.Fatalf("settlement sample did not preserve the installed projection: %+v", sample)
 	}
+	t.Run("late predecessor and reversible Safe", func(t *testing.T) {
+		saved := view
+		defer func() { view = saved; write() }()
+		view.FinalizedRecords = []protocol.FinalizedRange{{ID: common.Hash{3}, Head: heads[2].BlockAnchor()}}
+		write()
+		view.Safe, view.SafeID = new(heads[1].BlockAnchor()), common.Hash{7}
+		view.FinalizedRecords = append(view.FinalizedRecords, protocol.FinalizedRange{ID: common.Hash{1}, Head: heads[0].BlockAnchor()})
+		write()
+		view.Safe, view.SafeID = nil, common.Hash{}
+		write()
+		got, err := pinned.ExecutionAnchors()
+		if err != nil || got.Safe == nil || *got.Safe != heads[0] || got.Finalized == nil || *got.Finalized != heads[0] {
+			t.Fatal(got, err)
+		}
+	})
 	t.Run("install across authenticated endpoints", func(t *testing.T) {
 		behind := installed(t, t.TempDir(), n.image)
 		defer func() { _ = behind.Close() }()
@@ -136,8 +173,33 @@ func TestSettlementViewMatchesInstalledLineage(t *testing.T) {
 		if err := behind.ReplayDirectory(t.Context(), history, 3, nil); err != nil {
 			t.Fatal(err)
 		}
+		tags, err := behind.History().ExecutionAnchors()
+		if err != nil || tags.Finalized == nil || *tags.Finalized != heads[2] {
+			t.Fatal("reopened a matched predecessor", err)
+		}
+		if _, err := behind.History().SettlementView(); err == nil {
+			t.Fatal("diagnostic projection missed unavailable history")
+		}
 		if h := behind.History().PublishedDAHead(); h == nil || *h != heads[2] {
 			t.Fatal("reopened historical finality during install", h)
+		}
+	})
+	t.Run("intermediate finality conflict without DA tracking", func(t *testing.T) {
+		behind := installed(t, t.TempDir(), n.image)
+		defer func() { _ = behind.Close() }()
+		if err := behind.ReplayDirectory(t.Context(), history, 1, nil); err != nil {
+			t.Fatal(err)
+		}
+		wrong := heads[1].BlockAnchor()
+		wrong.BlockID[0] ^= 1
+		facts := protocol.SettlementFacts{Network: view.Network, Genesis: view.Genesis, Instance: view.Instance,
+			Finalized: new(heads[2].BlockAnchor()), FinalizedID: common.Hash{3},
+			FinalizedRecords: []protocol.FinalizedRange{{ID: common.Hash{3}, Head: heads[2].BlockAnchor()}, {ID: common.Hash{2}, Head: wrong}}}
+		if err := behind.PublishSettlement(facts); err != nil {
+			t.Fatal(err)
+		}
+		if err := behind.ReplayDirectory(t.Context(), history, 3, nil); !errors.Is(err, consensus.ErrSafetyHalt) || !behind.History().Halted() || behind.Head() != heads[1] {
+			t.Fatal("intermediate endpoint not checked", behind.Head(), err)
 		}
 	})
 	t.Run("conflicting future finality", func(t *testing.T) {
@@ -185,8 +247,8 @@ func TestSettlementViewMatchesInstalledLineage(t *testing.T) {
 	if err != nil || got.Safe == nil || got.Safe.H != 3 || got.Finalized == nil || *got.Finalized != heads[1] || got.FinalizedID != localFinalized.ID || got.Accepted.H != 5 {
 		t.Fatalf("incorrect installed prefix %+v: %v", got, err)
 	}
-	for _, finalized := range []bool{false, true} {
-		h := got.ExecutionAnchor(finalized)
+	anchors := got.ExecutionAnchors()
+	for _, h := range []*protocol.Head{anchors.Safe, anchors.Finalized} {
 		if h == nil || h.E != 1 {
 			t.Fatalf("bad inherited anchor %+v", h)
 		}
@@ -194,7 +256,7 @@ func TestSettlementViewMatchesInstalledLineage(t *testing.T) {
 	view.Safe, view.SafeID = new(future.BlockAnchor()), id
 	view.FinalizedRecords = nil
 	write()
-	if got, err := n.SettlementView(); err != nil || got.ExecutionAnchor(false) != nil {
+	if got, err := n.SettlementView(); err != nil || got.ExecutionAnchors().Safe != nil {
 		t.Fatal("missing ancestor was used", err)
 	}
 	wrong := heads[1]

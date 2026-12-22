@@ -157,11 +157,11 @@ func logRange(chain execution.History, criteria filters.FilterCriteria) (uint64,
 		return h.Number.Uint64(), h.Number.Uint64(), nil
 	}
 	head, genesis := chain.ExecutionHeight(), chain.GenesisHeight()
-	var view protocol.SettlementView
+	var view protocol.ExecutionAnchors
 	for _, n := range []*big.Int{criteria.FromBlock, criteria.ToBlock} {
 		if n != nil && (rpc.BlockNumber(n.Int64()) == rpc.SafeBlockNumber || rpc.BlockNumber(n.Int64()) == rpc.FinalizedBlockNumber) {
 			var err error
-			view, err = chain.SettlementView()
+			view, err = chain.ExecutionAnchors()
 			if err != nil {
 				return 0, 0, err
 			}
@@ -182,7 +182,7 @@ func logRange(chain execution.History, criteria filters.FilterCriteria) (uint64,
 	return first, last, nil
 }
 
-func logHeight(n *big.Int, head, genesis uint64, view protocol.SettlementView) (uint64, error) {
+func logHeight(n *big.Int, head, genesis uint64, view protocol.ExecutionAnchors) (uint64, error) {
 	if n == nil {
 		return head, nil
 	}

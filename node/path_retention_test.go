@@ -210,7 +210,7 @@ func TestFinalizedStateRotation(t *testing.T) {
 		writeObserver := func() {
 			t.Helper()
 			candidate := observer
-			n.settlement.current.Store(&candidate)
+			n.settlement.current.Store(&settlementObservation{facts: candidate})
 		}
 		if stage == "state-prepared" {
 			observer.FinalizedRecords = nil

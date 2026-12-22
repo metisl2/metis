@@ -1,9 +1,11 @@
 package node
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"slices"
+	"sort"
 	"sync/atomic"
 	"time"
 
@@ -15,8 +17,77 @@ import (
 )
 
 type settlementBackend struct {
-	current    *atomic.Pointer[protocol.SettlementFacts]
+	current    *atomic.Pointer[settlementObservation]
 	onConflict func([]byte) error
+}
+
+// One atomic publication joins the verifier observation to its matched
+// prefix. A pinned reader may see newer observations, never a newer Local.
+type settlementObservation struct {
+	facts     protocol.SettlementFacts
+	safe, tip *protocol.Head
+	matched   []*protocol.Head
+	pending   []*protocol.FinalizedRange
+	next      uint64
+}
+
+func (b settlementBackend) facts() *protocol.SettlementFacts {
+	if b.current == nil {
+		return nil
+	}
+	if o := b.current.Load(); o != nil {
+		return &o.facts
+	}
+	return nil
+}
+
+func (o *settlementObservation) schedule(height uint64) {
+	o.next = 0
+	for _, a := range []*protocol.BlockAnchor{o.facts.Finalized, o.facts.Safe} {
+		if a != nil && a.H > height && (o.next == 0 || a.H < o.next) {
+			o.next = a.H
+		}
+	}
+	if len(o.pending) > 0 && (o.next == 0 || o.pending[0].Head.H < o.next) {
+		o.next = o.pending[0].Head.H
+	}
+}
+
+// ExecutionAnchors reads no history rows in steady state. If material for
+// the newly installed suffix was unavailable, retry the full projection
+// until the next successful publication. Never cache absence on a read error.
+func (h *History) ExecutionAnchors() (protocol.ExecutionAnchors, error) {
+	if h.settlement.current == nil {
+		return h.snapshotView().ExecutionAnchors(), nil
+	}
+	o := h.settlement.current.Load()
+	if o == nil {
+		return h.snapshotView().ExecutionAnchors(), nil
+	}
+	if o.next != 0 && o.next <= h.head.H {
+		v, err := h.projectSettlement(o.facts, nil)
+		return v.ExecutionAnchors(), err
+	}
+	var safe, finalized *protocol.Head
+	if o.safe != nil && h.hasConsensusHeight(o.safe.H) {
+		safe = new(*o.safe)
+	}
+	if a := o.facts.Finalized; a != nil {
+		if h.hasConsensusHeight(a.H) {
+			if o.tip != nil {
+				finalized = new(*o.tip)
+			}
+		} else if a.H > h.head.H {
+			i := sort.Search(len(o.matched), func(i int) bool { return o.matched[i].H > h.head.H })
+			if i > 0 && h.hasConsensusHeight(o.matched[i-1].H) {
+				finalized = new(*o.matched[i-1])
+			}
+		}
+	}
+	if h.base != nil && (finalized == nil || finalized.H < h.base.Head.H) {
+		finalized = new(h.base.Head)
+	}
+	return protocol.NewExecutionAnchors(safe, finalized), nil
 }
 
 // SettlementSample records the installed tags at the last verifier publication.
@@ -35,7 +106,8 @@ func (n *Node) PublishSettlement(view protocol.SettlementFacts) error {
 	n.runtime.coordinator.Lock()
 	defer n.runtime.coordinator.Unlock()
 	history := *n.runtime.published.Load()
-	projected, err := n.projectUnderCoordinator(history, view)
+	observation := &settlementObservation{facts: view}
+	projected, err := n.projectUnderCoordinator(history, view, observation)
 	if err != nil {
 		return err
 	}
@@ -51,10 +123,17 @@ func (n *Node) PublishSettlement(view protocol.SettlementFacts) error {
 			return errors.Join(err, errors.New("DA endpoint differs from installed history"))
 		}
 	}
-	view.DAFinalized = projected.DAFinalized
-	history.cacheDA(view, projected)
+	observation.facts.DAFinalized = projected.DAFinalized
+	observation.safe = projected.Safe
+	if view.Finalized != nil && history.hasConsensusHeight(view.Finalized.H) {
+		observation.tip = projected.Finalized
+	}
+	slices.SortFunc(observation.matched, func(a, b *protocol.Head) int { return cmp.Compare(a.H, b.H) })
+	slices.SortStableFunc(observation.pending, func(a, b *protocol.FinalizedRange) int { return cmp.Compare(a.Head.H, b.Head.H) })
+	observation.schedule(history.head.H)
+	history.cacheDA(projected)
 	history.settlementSample = &SettlementSample{AtH: history.head.H, Observed: time.Now(), Safe: projected.Safe, Finalized: projected.Finalized}
-	history.settlement.current.Store(&view)
+	history.settlement.current.Store(observation)
 	n.runtime.published.Store(&history)
 	return nil
 }
@@ -65,15 +144,13 @@ func (n *Node) HaltSettlement(evidence []byte) error {
 }
 
 func (n *History) SettlementView() (protocol.SettlementView, error) {
-	if n.settlement.current != nil {
-		if view := n.settlement.current.Load(); view != nil {
-			return n.projectSettlement(*view)
-		}
+	if view := n.settlement.facts(); view != nil {
+		return n.projectSettlement(*view, nil)
 	}
 	return n.snapshotView(), nil
 }
 
-func (n *History) projectSettlement(view protocol.SettlementFacts) (protocol.SettlementView, error) {
+func (n *History) projectSettlement(view protocol.SettlementFacts, index *settlementObservation) (protocol.SettlementView, error) {
 	var empty protocol.SettlementView
 	if view.Network != n.image.NetworkInstanceID() || view.Genesis != n.image.Commitments.GenesisBlockID || view.Instance == (common.Hash{}) {
 		return empty, errors.New("wrong settlement view identity")
@@ -84,7 +161,7 @@ func (n *History) projectSettlement(view protocol.SettlementFacts) (protocol.Set
 	if err := n.checkSnapshotFinalized(view); err != nil {
 		return empty, err
 	}
-	if err := n.checkFinalizedRecords(view); err != nil {
+	if err := n.checkFinalizedRecords(view, index); err != nil {
 		return empty, err
 	}
 	view.FinalizedRecords = slices.Clone(view.FinalizedRecords)
@@ -182,10 +259,14 @@ func (n *History) projectAccepted(a *protocol.BlockAnchor, expected *protocol.Ou
 	return &h, nil
 }
 
-func (n *History) checkFinalizedRecords(view protocol.SettlementFacts) error {
+func (n *History) checkFinalizedRecords(view protocol.SettlementFacts, index *settlementObservation) error {
 	var foundTip bool
-	for _, r := range view.FinalizedRecords {
+	for i := range view.FinalizedRecords {
+		r := &view.FinalizedRecords[i]
 		if !n.hasConsensusHeight(r.Head.H) {
+			if index != nil && r.Head.H > n.head.H {
+				index.pending = append(index.pending, r)
+			}
 			continue
 		}
 		if r.Outbox == nil && n.outboxDomain != (common.Hash{}) {
@@ -197,6 +278,9 @@ func (n *History) checkFinalizedRecords(view protocol.SettlementFacts) error {
 		}
 		if h == nil {
 			return n.haltOnSettlementConflict(view)
+		}
+		if index != nil && r.ID != (common.Hash{}) {
+			index.matched = append(index.matched, h)
 		}
 		if view.Finalized != nil && r.Head.H == view.Finalized.H && r.ID == view.FinalizedID {
 			foundTip = true
@@ -337,70 +421,71 @@ func (n *History) daHead(view protocol.SettlementView) *protocol.Head {
 }
 
 // The caller already serializes installation and conflict handling.
-func (n *Node) projectUnderCoordinator(h History, v protocol.SettlementFacts) (protocol.SettlementView, error) {
+func (n *Node) projectUnderCoordinator(h History, v protocol.SettlementFacts, index *settlementObservation) (protocol.SettlementView, error) {
 	backend := *h.installedBackend
 	backend.settlement.onConflict = n.haltOnConflict
 	h.installedBackend = &backend
-	return h.projectSettlement(v)
+	return h.projectSettlement(v, index)
 }
 
-// Keep the authenticated floor separate from the possibly higher DA head.
-// Only the next not-yet-installed Finalized record can change this projection
-// between verifier publications.
+// DA may be ahead of the authenticated settlement floor.
 type daProjection struct {
 	head, floor *protocol.Head
 	id          common.Hash
-	next        uint64
+	retry       bool
 }
 
-func (d daProjection) due(height uint64) bool { return d.next != 0 && height >= d.next }
-
-// Recheck an authenticated endpoint when Local reaches it. A transient
-// read failure retains the previous projection and leaves the retry due.
-func (n *Node) refreshDA(view *History, previous daProjection) error {
+// Check all newly covered endpoints even when DA tracking is disabled.
+// Previously validated prefixes are immutable and can be shared with readers.
+func (n *Node) refreshSettlement(view *History, previous daProjection) error {
 	view.da = previous
-	if !previous.due(view.head.H) {
+	old := view.settlement.current.Load()
+	if old == nil || old.next == 0 || old.next > view.head.H {
 		return nil
 	}
-	raw := view.settlement.current.Load()
-	// Earlier records already matched this append-only lineage. Check every
-	// newly installed record, including intermediate endpoints in a range.
+	o := *old
+	f := o.facts
 	update := protocol.SettlementFacts{
-		Network: raw.Network, Genesis: raw.Genesis, Instance: raw.Instance,
-		Finalized: raw.Finalized, FinalizedID: raw.FinalizedID, DATracking: true,
+		Network: f.Network, Genesis: f.Genesis, Instance: f.Instance, DATracking: f.DATracking,
 	}
-	for _, r := range raw.FinalizedRecords {
-		if r.Head.H >= previous.next && r.Head.H <= view.head.H {
-			update.FinalizedRecords = append(update.FinalizedRecords, r)
-		}
+	if a := f.Safe; a != nil && a.H >= old.next && a.H <= view.head.H {
+		update.Safe, update.SafeID, update.SafeOutbox = a, f.SafeID, f.SafeOutbox
 	}
-	projected, err := n.projectUnderCoordinator(*view, update)
+	if a := f.Finalized; a != nil && a.H >= old.next {
+		update.Finalized, update.FinalizedID = a, f.FinalizedID
+	}
+	for len(o.pending) > 0 && o.pending[0].Head.H <= view.head.H {
+		update.FinalizedRecords = append(update.FinalizedRecords, *o.pending[0])
+		o.pending = o.pending[1:]
+	}
+	projected, err := n.projectUnderCoordinator(*view, update, &o)
 	if errors.Is(err, consensus.ErrSafetyHalt) {
-		// The new Head is durable. Publish it as halted and return the
-		// conflict, including any failure to persist the evidence.
 		view.halted = true
 		return err
 	}
-	if err == nil {
-		view.cacheDA(*raw, projected)
+	if err != nil {
+		view.da.retry = f.DATracking
+		return nil
 	}
+	if update.Safe != nil {
+		o.safe = projected.Safe
+	}
+	if update.Finalized != nil && update.Finalized.H <= view.head.H {
+		o.tip = projected.Finalized
+	}
+	if projected.Finalized != nil && (previous.floor == nil || projected.Finalized.H >= previous.floor.H) {
+		view.cacheDA(projected)
+	}
+	view.da.retry = false
+	o.schedule(view.head.H)
+	view.settlement.current.Store(&o)
 	return nil
 }
 
-func (h *History) cacheDA(raw protocol.SettlementFacts, projected protocol.SettlementView) {
+func (h *History) cacheDA(projected protocol.SettlementView) {
 	h.da = daProjection{}
-	if !raw.DATracking {
-		return
-	}
-	h.da = daProjection{head: projected.DAFinalized, floor: projected.Finalized, id: projected.FinalizedID}
-	if raw.Finalized == nil || raw.Finalized.H <= h.head.H {
-		return
-	}
-	h.da.next = raw.Finalized.H
-	for _, r := range raw.FinalizedRecords {
-		if r.Head.H > h.head.H && r.Head.H < h.da.next {
-			h.da.next = r.Head.H
-		}
+	if projected.DATracking {
+		h.da = daProjection{head: projected.DAFinalized, floor: projected.Finalized, id: projected.FinalizedID}
 	}
 }
 
@@ -410,7 +495,7 @@ func (h *History) PublishedDAHead() *protocol.Head { return h.da.head }
 // DAFloor reopens history only if a newly installed endpoint could not be
 // projected at installation time. A subsequent publication caches the result.
 func (h *History) DAFloor() (*protocol.Head, common.Hash, error) {
-	if h.da.due(h.head.H) {
+	if h.da.retry {
 		view, err := h.SettlementView()
 		return view.Finalized, view.FinalizedID, err
 	}

@@ -286,7 +286,7 @@ func (n *Node) verifyStateRotationCoverage(r *StateRotation) error {
 			continue
 		}
 		if record.ID != trust.AcceptedID {
-			return view.haltOnSettlementConflict(*view.settlement.current.Load())
+			return view.haltOnSettlementConflict(*view.settlement.facts())
 		}
 		covered = covered || (record.RegisteredID == trust.RegisteredID && record.HistoryVersion == trust.HistoryVersion)
 	}

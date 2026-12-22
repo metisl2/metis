@@ -67,10 +67,18 @@ func (r FinalizedRange) MarshalJSON() ([]byte, error) {
 	}{fields(r), observed{BlockAnchor: r.Head}})
 }
 
-// ExecutionAnchor selects a locally installed ancestor from the verified view.
-func (v SettlementView) ExecutionAnchor(finalized bool) *Head {
-	if !finalized && v.Safe != nil && (v.Finalized == nil || v.Safe.H > v.Finalized.H) {
-		return v.Safe
+// ExecutionAnchors holds only locally authenticated endpoints. DA coverage
+// and an unmatched Accepted tip cannot move an Ethereum block tag.
+type ExecutionAnchors struct{ Safe, Finalized *Head }
+
+// NewExecutionAnchors applies the Safe fallback for both RPC paths.
+func NewExecutionAnchors(safe, finalized *Head) ExecutionAnchors {
+	if safe == nil || finalized != nil && safe.H <= finalized.H {
+		safe = finalized
 	}
-	return v.Finalized
+	return ExecutionAnchors{Safe: safe, Finalized: finalized}
+}
+
+func (v SettlementView) ExecutionAnchors() ExecutionAnchors {
+	return NewExecutionAnchors(v.Safe, v.Finalized)
 }

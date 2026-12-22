@@ -22,6 +22,7 @@ type PublishedHeaders interface {
 	consensus.ChainHeaderReader
 	ExecutionHeight() uint64
 	SettlementView() (protocol.SettlementView, error)
+	ExecutionAnchors() (protocol.ExecutionAnchors, error)
 }
 
 // History can read permanent execution records without a state database.

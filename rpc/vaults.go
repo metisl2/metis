@@ -41,7 +41,10 @@ func vaultBlock(ref *gethrpc.BlockNumberOrHash, view protocol.SettlementView) (g
 	if !ok || (tag != gethrpc.SafeBlockNumber && tag != gethrpc.FinalizedBlockNumber) {
 		return block, nil
 	}
-	anchor := view.ExecutionAnchor(tag == gethrpc.FinalizedBlockNumber)
+	anchor := view.ExecutionAnchors().Safe
+	if tag == gethrpc.FinalizedBlockNumber {
+		anchor = view.Finalized
+	}
 	if anchor == nil {
 		return block, errors.New(tag.String() + " execution anchor not reached")
 	}
@@ -84,7 +87,7 @@ func (a *nativeAPI) GetFeeVaults(ctx context.Context, ref *gethrpc.BlockNumberOr
 	if result.InstalledAt.ExecutionHash != result.BlockHash || result.InstalledAt.ExecutionRoot != h.Root {
 		return nil, errors.New("vault block differs from installed execution anchor")
 	}
-	safe := view.ExecutionAnchor(false)
+	safe := view.ExecutionAnchors().Safe
 	result.Safe = safe != nil && height <= safe.H
 	result.Finalized = view.Finalized != nil && height <= view.Finalized.H
 	// A remote Accepted tip beyond CommonHead has no locally matched identity yet.

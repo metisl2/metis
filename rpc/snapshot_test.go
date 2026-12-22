@@ -18,6 +18,11 @@ type missingHeaders struct{ execution.PublishedHeaders }
 func (missingHeaders) ExecutionHeight() uint64                { return 300 }
 func (missingHeaders) GetHeaderByNumber(uint64) *types.Header { return nil }
 
+func (m missingHeaders) ExecutionAnchors() (protocol.ExecutionAnchors, error) {
+	v, err := m.SettlementView()
+	return v.ExecutionAnchors(), err
+}
+
 func (missingHeaders) SettlementView() (protocol.SettlementView, error) {
 	return protocol.SettlementView{Finalized: &protocol.Head{H: 45, E: 44}}, nil
 }

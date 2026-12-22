@@ -298,7 +298,7 @@ func TestFinalizedSnapshot(t *testing.T) {
 		t.Helper()
 		ctx := t.Context()
 		v, err := n.SettlementView()
-		if err != nil || v.Safe != nil || v.FinalizedID != base.Trust.AcceptedID || v.Finalized == nil || *v.Finalized != base.Head || *v.ExecutionAnchor(false) != base.Head {
+		if err != nil || v.Safe != nil || v.FinalizedID != base.Trust.AcceptedID || v.Finalized == nil || *v.Finalized != base.Head || *v.ExecutionAnchors().Safe != base.Head {
 			t.Fatalf("incorrect snapshot finality %+v %v", v, err)
 		}
 		pool, err := txpool.New(n.InstalledView, nil)

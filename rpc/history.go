@@ -48,7 +48,7 @@ func rpcHeader(n execution.History, ref rpc.BlockNumberOrHash) (*types.Header, e
 	case num == rpc.EarliestBlockNumber:
 		height = n.GenesisHeight()
 	case num == rpc.SafeBlockNumber || num == rpc.FinalizedBlockNumber:
-		view, err := n.SettlementView()
+		view, err := n.ExecutionAnchors()
 		if err != nil {
 			return nil, err
 		}
@@ -64,8 +64,11 @@ func rpcHeader(n execution.History, ref rpc.BlockNumberOrHash) (*types.Header, e
 	return n.InstalledHeader(height)
 }
 
-func settlementHeight(view protocol.SettlementView, tag rpc.BlockNumber) (uint64, error) {
-	h := view.ExecutionAnchor(tag == rpc.FinalizedBlockNumber)
+func settlementHeight(view protocol.ExecutionAnchors, tag rpc.BlockNumber) (uint64, error) {
+	h := view.Safe
+	if tag == rpc.FinalizedBlockNumber {
+		h = view.Finalized
+	}
 	if h == nil {
 		return 0, errors.New(tag.String() + " execution anchor not reached")
 	}

@@ -544,7 +544,15 @@ func TestConcurrentCommonHeadRPC(t *testing.T) {
 	writeSettlement := func() {
 		t.Helper()
 		candidate := settlement
-		n.settlement.current.Store(&candidate)
+		// Simulate a new verifier result while the writer is deliberately
+		// paused. Only the diagnostic RPC below opens the injected conflict.
+		o := &settlementObservation{facts: candidate, tip: &first}
+		if candidate.Safe.H == first.H {
+			o.safe = &first
+		} else {
+			o.safe = &second
+		}
+		n.settlement.current.Store(o)
 	}
 	writeSettlement()
 	reached, release, installed = pauseImport(raw, "consensus")
@@ -583,7 +591,7 @@ func TestConcurrentCommonHeadRPC(t *testing.T) {
 	}
 	settlement.Finalized = new(wrong.BlockAnchor())
 	writeSettlement()
-	halt := async("eth_getBlockByNumber", "safe", false)
+	halt := async("metis_getSettlementHeads")
 	receiveRPCResult(t, ctx, conflict)
 	checkHead(second)
 	if found, err := storage.HasConflictEvidence(n.cl); err != nil || found {

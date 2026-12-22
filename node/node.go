@@ -162,7 +162,7 @@ func (n *Node) publishInstalledView() error {
 		previous := n.runtime.published.Load()
 		if previous != nil {
 			view.settlementSample = previous.settlementSample
-			haltErr = n.refreshDA(&view, previous.da)
+			haltErr = n.refreshSettlement(&view, previous.da)
 		}
 		n.runtime.published.Store(&view)
 		if n.runtime.metrics != nil && (previous == nil || previous.head != view.head) {
@@ -297,7 +297,7 @@ func (c *Coordinator) loadNodeState(ctx context.Context, image *genesis.Image, c
 		installedBackend: backend,
 		runtime:          &nodeRuntime{coordinator: c, metrics: telemetry.From(ctx)}, frozen: frozen, verified: make(map[common.Hash]l1source.Anchor),
 	}
-	n.settlement = settlementBackend{new(atomic.Pointer[protocol.SettlementFacts]), n.persistSettlementConflict}
+	n.settlement = settlementBackend{new(atomic.Pointer[settlementObservation]), n.persistSettlementConflict}
 	n.source = sourceState{image.Anchor(), n.image.GenesisAnchorRoot(), n.image.GenesisAnchorRoot()}
 	native, err := image.BidState()
 	if err != nil {

@@ -141,7 +141,7 @@ func finalizedManifestKey(id common.Hash) []byte {
 // FinalizedCandidates returns facts authenticated by this node's own L1 verifier,
 // including endpoints ahead of its local execution head.
 func (n *History) FinalizedCandidates(after uint64) []protocol.FinalizedRange {
-	view := n.settlement.current.Load()
+	view := n.settlement.facts()
 	if view == nil {
 		return nil
 	}
@@ -222,7 +222,7 @@ func (n *Node) installFinalizedRange(ctx context.Context, s da.SettledManifests,
 	if err != nil {
 		return err
 	}
-	view := n.settlement.current.Load()
+	view := n.settlement.facts()
 	if view == nil {
 		return errors.New("local finalized evidence unavailable")
 	}
@@ -655,7 +655,7 @@ func (work *workingState) preflightReplay(ctx context.Context, input *EvidenceHe
 // Reopen just the finalized endpoints in the newly staged suffix. A settlement
 // of 64 Batches can span many thousands of heights between those endpoints.
 func (n *Node) checkRangeFinality(intent rangeInstallIntent, proof *protocol.ProofArtifact) error {
-	if view := n.settlement.current.Load(); view != nil {
+	if view := n.settlement.facts(); view != nil {
 		check := func(h protocol.BlockAnchor, box *protocol.OutboxCheckpoint) error {
 			if h.H <= intent.Parent.H || h.H > intent.StagedThrough {
 				return nil

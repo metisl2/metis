@@ -92,10 +92,11 @@ func (a *nativeAPI) GetSettlementHeads() (SettlementHeads, error) {
 		return SettlementHeads{}, err
 	}
 	heads := SettlementHeads{Local: node.Head(), SettlementView: v}
-	if h := v.ExecutionAnchor(true); h != nil {
+	anchors := v.ExecutionAnchors()
+	if h := anchors.Finalized; h != nil {
 		heads.ExecutionTags.Finalized = &ExecutionTag{Number: hexutil.Uint64(h.E), Hash: h.ExecutionHash}
 	}
-	if h := v.ExecutionAnchor(false); h != nil {
+	if h := anchors.Safe; h != nil {
 		source := "safeSettlement"
 		if h == v.Finalized {
 			source = "finalizedSettlement"
