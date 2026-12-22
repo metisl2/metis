@@ -23,6 +23,8 @@ import {
   zeroHash,
 } from "viem";
 import {
+  bridgeStatus,
+  messageStatusSlot,
   bridgeEnvelope,
   bridgeLeaf,
   bridgeMessageID,
@@ -206,7 +208,7 @@ for (const direction of [0, 1]) {
       if (assetID === asset) {
         assert.equal(assetDirection, direction);
         const messageID = bridgeMessageID(wire),
-          outcome = hash("bytes32,bytes32", [tag("MESSAGE_OUTCOME_SLOT"), messageID]),
+          outcome = messageStatusSlot(messageID),
           entitlement = hash("bytes32,bytes32", [tag("REFUND_ENTITLEMENT_SLOT"), messageID]),
           paid = hash("bytes32,uint256", [messageID, paidSlots[direction]]);
         messages.push({ direction, messageID, amount, outcome, entitlement, paid });
@@ -337,24 +339,33 @@ for (const { direction, capacity, group, base, empty, roots } of trees) {
 }
 const principal = [0n, 0n],
   classified = [];
+const statuses = Object.values(bridgeStatus).map(BigInt);
 for (const { direction, messageID, amount, outcome, entitlement, paid } of messages) {
   const dst = 1 - direction,
     result = BigInt(words[dst](dispatchers[dst], outcome)),
     refund = words[dst](dispatchers[dst], entitlement) !== zeroHash,
     payment = BigInt(words[direction](dispatchers[direction], paid));
   assert(
-    [0n, 1n, 3n].includes(result) &&
-      refund === (result === 3n) &&
+    statuses.includes(result) &&
+      refund === (result === BigInt(bridgeStatus.failed)) &&
       [0n, 1n].includes(payment) &&
       (!payment || refund),
     "inconsistent terminal/refund state",
   );
-  if (!payment && result !== 1n) principal[direction] += amount;
+  if (!payment && result !== BigInt(bridgeStatus.succeeded)) principal[direction] += amount;
   classified.push({
     direction,
     messageID,
     amount: String(amount),
-    status: payment ? "paid" : refund ? "unpaid-refund" : result === 1n ? "delivered" : "in-flight",
+    status: payment
+      ? "paid"
+      : refund
+        ? "unpaid-refund"
+        : result === BigInt(bridgeStatus.succeeded)
+          ? "delivered"
+          : result === BigInt(bridgeStatus.disabled)
+            ? "disabled"
+            : "in-flight",
   });
 }
 const reserve = BigInt(account(system.L2NativeReserve).Account.Balance);

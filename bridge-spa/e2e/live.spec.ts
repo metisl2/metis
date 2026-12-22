@@ -25,29 +25,41 @@ import {
   parseEventLogs,
   type Address,
   type PublicClient,
+  type LocalAccount,
 } from "viem";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
-import { parseBridgeReceipt, type Direction, type WalletMessage } from "@metisl2/sdk/wallet";
-import { bridgeRootIdentityID, type RootIdentity } from "@metisl2/sdk/bridge";
+import {
+  assetRouteABI,
+  parseBridgeReceipt,
+  type Direction,
+  type WalletMessage,
+} from "@metisl2/sdk/wallet";
+import { messageStatusSlot, bridgeRootIdentityID, type RootIdentity } from "@metisl2/sdk/bridge";
 import { bridgeTreeID } from "@metisl2/sdk/static-execution";
 import { installLiveWallet, connect, confirm, type Sent } from "./live-wallet";
 import type { Pair, Network } from "../src/config";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
+const work = join(root, process.env.METIS_BRIDGE_WORK ?? "build/bridge-devnet");
 const site = new URL(process.env.BRIDGE_SITE_URL ?? "http://127.0.0.1:25110/");
 const run = promisify(execFile);
 const localMake = (target: string, args: string[] = []) =>
   run("make", [target, ...args], { cwd: root, timeout: 15 * 60_000, maxBuffer: 8 * 1024 * 1024 });
 
-const registry = parseAbi([
-  "struct Route {bytes32 commitment; address token; address adapter; uint64 serviceGasUnits; uint8 directions; address l1Escrow; uint8 assetType;}",
-  "function route(bytes32 asset,uint32 version) view returns (Route)",
+const controls = parseAbi([
+  "function owner() view returns (address)",
+  "function pauseDelivery(bool)",
+  "function deliveryPaused() view returns (bool)",
+  "function pauseSending(bool)",
+  "function sendingPaused() view returns (bool)",
+  "function setMessageDisabled(bytes32,bool)",
+  "event MessageDisabled(bytes32 indexed messageID,bool disabled)",
 ]);
 const receiver = parseAbi([
-  "function outcomes(bytes32) view returns (uint8)",
+  "function messageStatus(bytes32) view returns (uint8)",
   "function sourceDomain() view returns (bytes32)",
   "function callerAddress(bytes32,address) view returns (address)",
-  "event MessageExecuted(bytes32 indexed messageID,uint8 outcome)",
+  "event MessageExecuted(bytes32 indexed messageID,uint8 status)",
 ]);
 type Entry = { direction: Direction; tx: Sent; message: WalletMessage };
 async function openMessage(page: Page, entry: Entry) {
@@ -79,13 +91,105 @@ test("browser transfers all fresh assets and generic calls through the persisten
   const account = privateKeyToAccount(generatePrivateKey());
   const beneficiary = privateKeyToAccount(generatePrivateKey()).address;
   const sent = await installLiveWallet(page, p, account, site);
-  const readOutcome = (entry: Entry) =>
+  const readStatus = (entry: Entry) =>
     (entry.direction === "e2m" ? l2 : l1).readContract({
       address: entry.direction === "e2m" ? p.l2.dispatcher : p.l1.dispatcher,
       abi: receiver,
-      functionName: "outcomes",
+      functionName: "messageStatus",
       args: [entry.message.messageID],
     });
+  // The status command reads the current head. Record each stage before the next Owner action.
+  const observations: { messageID: Hash; targetBlock: Hash; status: number; stage: string }[] = [];
+  async function observe(entry: Entry, status: number, stage: string | RegExp) {
+    const { messageID } = entry.message;
+    let observed: (typeof observations)[number];
+    await expect
+      .poll(async () => {
+        const { stdout } = await run(
+          process.execPath,
+          ["tools/devnet/bridge-network.mjs", work, "status", messageID],
+          { cwd: root },
+        );
+        observed = JSON.parse(stdout).message;
+        return observed;
+      })
+      .toMatchObject({ messageID, status, stage: expect.stringMatching(stage) });
+    observations.push(observed!);
+  }
+  const { businessOwner } = (await import(join(root, "tools/bridge/accounts.mjs"))) as {
+    businessOwner: LocalAccount;
+  };
+  const operations: {
+    chainId: number;
+    hash: Hash;
+    block: Hash;
+    method: string;
+    enabled: boolean;
+    messageID?: Hash;
+  }[] = [];
+  async function control(
+    net: Network,
+    method: "pauseSending" | "pauseDelivery" | "setMessageDisabled",
+    enabled: boolean,
+    id?: Hash,
+  ) {
+    const ethereum = net === p.l1;
+    const rpc = new URL(net.rpc, site).href;
+    const client = ethereum ? l1 : l2;
+    const owner = ethereum ? businessOwner : privateKeyToAccount(toHex(3n, { size: 32 }));
+    const address = method === "pauseSending" ? net.outbox : net.dispatcher;
+    expect(await client.readContract({ address, abi: controls, functionName: "owner" })).toBe(
+      owner.address,
+    );
+    const chain = defineChain({
+      id: net.chainId,
+      name: net.name,
+      nativeCurrency: { name: net.name, symbol: ethereum ? "ETH" : "METIS", decimals: 18 },
+      rpcUrls: { default: { http: [rpc] } },
+    });
+    const wallet = createWalletClient({ account: owner, chain, transport: http(rpc) });
+    const data =
+      method === "setMessageDisabled"
+        ? encodeFunctionData({ abi: controls, functionName: method, args: [id!, enabled] })
+        : encodeFunctionData({ abi: controls, functionName: method, args: [enabled] });
+    const hash = await wallet.sendTransaction({ to: address, data, gas: 300000n });
+    const receipt = await client.waitForTransactionReceipt({ hash });
+    expect(receipt.status).toBe("success");
+    if (method === "setMessageDisabled") {
+      expect(
+        parseEventLogs({ abi: controls, logs: receipt.logs, eventName: "MessageDisabled" }).map(
+          (e) => e.args,
+        ),
+      ).toEqual([{ messageID: id, disabled: enabled }]);
+      expect(
+        await client.getStorageAt({
+          address,
+          slot: messageStatusSlot(id!),
+          blockHash: receipt.blockHash,
+          requireCanonical: true,
+        }),
+      ).toBe(toHex(enabled ? 3 : 0, { size: 32 }));
+    } else {
+      expect(
+        await client.readContract({
+          address,
+          abi: controls,
+          blockHash: receipt.blockHash,
+          requireCanonical: true,
+          functionName: method === "pauseSending" ? "sendingPaused" : "deliveryPaused",
+        }),
+      ).toBe(enabled);
+    }
+    operations.push({
+      chainId: net.chainId,
+      hash,
+      method,
+      enabled,
+      messageID: id,
+      block: receipt.blockHash,
+    });
+  }
+
   const balance = (chain: PublicClient, native: boolean, token: Address, who: Address) =>
     native
       ? chain.getBalance({ address: who })
@@ -105,7 +209,7 @@ test("browser transfers all fresh assets and generic calls through the persisten
           const [chain, net] = pair as [PublicClient, Network];
           return chain.readContract({
             address: net.registry,
-            abi: registry,
+            abi: assetRouteABI,
             functionName: "route",
             args: [a.assetId, a.version],
           });
@@ -132,7 +236,7 @@ test("browser transfers all fresh assets and generic calls through the persisten
     await page.goto(site.href);
     await connect(page);
     await expect
-      .poll(() => existsSync(join(root, "build/bridge-devnet/routes-ready")), {
+      .poll(() => existsSync(join(work, "routes-ready")), {
         timeout: 15 * 60_000,
         intervals: [5000],
       })
@@ -253,13 +357,27 @@ test("browser transfers all fresh assets and generic calls through the persisten
   const beforeL1 = await Promise.all(
     assets.map((a) => balance(l1, a.ethereum.assetType === 2, a.ethereum.token, beneficiary)),
   );
-  for (const a of assets)
+  await test.step("hold a deposit before authentication, then resume automatic delivery", async () => {
+    await control(p.l2, "pauseDelivery", true);
+    const entry = await send("e2m", assets[0]);
+    entries.push(entry);
+    await expect(page.getByText("Destination delivery is paused")).toBeVisible();
+    await control(p.l2, "setMessageDisabled", true, entry.message.messageID);
+    await control(p.l2, "pauseDelivery", false);
+    await expect(page.getByText("This message is disabled")).toBeVisible();
+    await control(p.l1, "pauseSending", true);
+    expect(await readStatus(entry)).toBe(3);
+    await control(p.l2, "setMessageDisabled", false, entry.message.messageID);
+    await control(p.l1, "pauseSending", false);
+  });
+  for (const a of assets.slice(1))
     entries.push(await test.step("deposit " + a.symbol, () => send("e2m", a)));
   await test.step("verify deposited principal before further wallet spending", async () => {
     for (const entry of entries)
       await expect
-        .poll(() => readOutcome(entry), { timeout: 8 * 60_000, intervals: [1000, 3000] })
+        .poll(() => readStatus(entry), { timeout: 8 * 60_000, intervals: [1000, 3000] })
         .toBe(1);
+    await observe(entries[0], 1, "succeeded");
     for (const [i, a] of assets.entries())
       expect(await balance(l2, a.ethereum.assetType === 3, a.metis.token, account.address)).toBe(
         beforeL2[i] + a.deposit,
@@ -305,7 +423,7 @@ test("browser transfers all fresh assets and generic calls through the persisten
   await test.step("verify executor outcomes, asset credits and source-scoped caller effect", async () => {
     for (const entry of [goodCall, failedCall])
       await expect
-        .poll(() => readOutcome(entry), { timeout: 8 * 60_000, intervals: [1000, 3000] })
+        .poll(() => readStatus(entry), { timeout: 8 * 60_000, intervals: [1000, 3000] })
         .toBe(entry === failedCall ? 2 : 1);
     await expect(page.getByText("Target call failed permanently", { exact: true })).toBeVisible();
     await expect(page.getByRole("button", { name: "Refund principal" })).toHaveCount(0);
@@ -347,7 +465,14 @@ test("browser transfers all fresh assets and generic calls through the persisten
     ),
   ).abi as Abi;
   await test.step("restart the same local deployment with withdrawals outstanding", async () => {
-    for (const entry of withdrawals) expect(await readOutcome(entry)).toBe(0);
+    for (const entry of withdrawals) expect(await readStatus(entry)).toBe(0);
+    const held = withdrawals.at(-1)!;
+    await control(p.l2, "pauseSending", true);
+    await control(p.l1, "setMessageDisabled", true, held.message.messageID);
+    await control(p.l2, "pauseSending", false);
+    await expect(page.getByText("This message is disabled")).toBeVisible();
+    expect(await readStatus(held)).toBe(3);
+    await observe(held, 3, "message-disabled");
     await expect
       .poll(
         async () => {
@@ -404,6 +529,16 @@ test("browser transfers all fresh assets and generic calls through the persisten
     await expect(
       page.getByText(withdrawals.at(-1)!.message.messageID, { exact: true }),
     ).toBeVisible();
+    await expect(page.getByText("This message is disabled")).toBeVisible();
+    await expect(page.getByRole("button", { name: "Execute on Ethereum" })).toHaveCount(0);
+    await observe(held, 3, "message-disabled");
+    await control(p.l1, "pauseDelivery", true);
+    await control(p.l1, "setMessageDisabled", false, held.message.messageID);
+    await expect(page.getByText("Destination delivery is paused")).toBeVisible();
+    await observe(held, 0, "delivery-paused");
+    await control(p.l1, "pauseDelivery", false);
+    await observe(held, 0, /^(waiting-for-settlement|waiting-for-usable-proof|ready-to-execute)$/);
+    expect(await readStatus(held)).toBe(0);
     await page.getByRole("navigation").getByRole("button", { name: "Activity" }).click();
     await expect(page.locator("section.card button.history-link")).toHaveCount(entries.length);
   });
@@ -467,7 +602,7 @@ test("browser transfers all fresh assets and generic calls through the persisten
       });
       expect(results.map((log) => log.args)).toContainEqual({
         messageID: entry.message.messageID,
-        outcome: 1,
+        status: 1,
       });
       await expect(page.getByText("Delivered successfully", { exact: true })).toBeVisible();
       await expect(execute).toBeHidden();
@@ -480,6 +615,7 @@ test("browser transfers all fresh assets and generic calls through the persisten
       beforeL1[i] + a.withdraw,
     );
   const last = withdrawals.at(-1)!;
+  await observe(last, 1, "succeeded");
   const caller = await l1.readContract({
     address: p.l1.factory,
     abi: receiver,
@@ -521,6 +657,8 @@ test("browser transfers all fresh assets and generic calls through the persisten
     account: account.address,
     beneficiary,
     executed,
+    operations,
+    observations,
     receipts,
     proofCoverage,
     restoredRootRefs: Object.fromEntries(restoredRefs),
@@ -545,13 +683,13 @@ test("browser transfers all fresh assets and generic calls through the persisten
           sourceDomain: e.message.sourceDomain,
           sourceNonce: String(e.message.sourceNonce),
           envelope: e.message.envelope,
-          outcome: logs[0].args.outcome,
+          status: logs[0].args.status,
           targetReceipt: logs[0].transactionHash,
         };
       }),
     ),
   };
-  const evidence = join(root, "build/bridge-devnet/browser-transactions.json");
+  const evidence = join(work, "browser-transactions.json");
   writeFileSync(evidence, JSON.stringify(result, null, 2) + "\n");
   await info.attach("bridge-transactions.json", {
     path: evidence,

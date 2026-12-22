@@ -48,7 +48,6 @@ export async function verifyRoute(route: Route) {
   ]);
 }
 const routeAbi = parseAbi([
-  "function outcomes(bytes32 messageID) view returns (uint8)",
   "function refundPaid(bytes32 messageID) view returns (bool)",
   "function callerAddress(bytes32 sourceDomain,address sourceSender) view returns (address)",
 ]);
@@ -92,14 +91,6 @@ export function targetCaller(r: Route, domain: Hex, account: Address) {
   });
 }
 
-export const outcome = (r: Route, id: Hex, blockHash?: Hash) =>
-  r.target.readContract({
-    address: r.to.dispatcher,
-    abi: routeAbi,
-    functionName: "outcomes",
-    args: [id],
-    ...(blockHash ? { blockHash, requireCanonical: true } : {}),
-  });
 export const paid = (r: Route, id: Hex, blockHash?: Hash) =>
   r.source.readContract({
     address: r.from.dispatcher,

@@ -185,7 +185,7 @@ func (round *scanRound) resumeBatch(ctx context.Context, reserved []scheduler.Re
 		jobs = append(jobs, job)
 	}
 	members, err := round.readyBatch(ctx, jobs, uint64(len(jobs)))
-	if err != nil {
+	if err != nil || round.recovery == txmanager.Wait {
 		return err
 	}
 	if len(members) != len(frozen) {
@@ -202,6 +202,8 @@ func (round *scanRound) resumeBatch(ctx context.Context, reserved []scheduler.Re
 
 func (round *scanRound) readyBatch(ctx context.Context, jobs []candidate, limit uint64) ([]batchMember, error) {
 	members := make([]batchMember, 0, min(uint64(len(jobs)), limit))
+	versions := round.pending.Versions
+	signed := len(versions) > 0 && len(versions[len(versions)-1].Raw) != 0
 	for i, job := range jobs {
 		raw, err := round.index.Envelope(job.root.SourceDomain, job.item.Nonce)
 		if err != nil {
@@ -219,9 +221,17 @@ func (round *scanRound) readyBatch(ctx context.Context, jobs []candidate, limit 
 			return nil, err
 		}
 		err = round.indexedMessageReady(ctx, &jobs[i], message, commit.Leaf)
-		// Keep the signed order on recovery. The dispatcher skips a terminal member.
-		if job.item.TransactionNonce != nil && errors.Is(err, errTerminal) {
+		// Preserve the frozen order. Only an already signed version can
+		// carry a disabled member, and it cannot be repriced.
+		reserved := job.item.TransactionNonce != nil
+		switch {
+		case reserved && errors.Is(err, errTerminal):
 			err = nil
+		case reserved && signed && errors.Is(err, errDisabled):
+			err = round.keepSigned(round.view, round.pending, round.permission)
+			if err != nil || round.recovery == txmanager.Wait {
+				return nil, err
+			}
 		}
 		if errors.Is(err, errWaiting) && !retryableIO(err) {
 			continue

@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"math"
-	"math/big"
 	"path/filepath"
 	"slices"
 	"time"
@@ -257,46 +256,9 @@ func (q *Queue) Stopped(message common.Hash) (LocalStop, error) {
 	return stop, err
 }
 
-// Outcome mirrors the dispatcher's permanent storage enum in AssetRetirement.sol.
-type Outcome uint8
-
-const (
-	Unconsumed Outcome = iota
-	Succeeded
-	GenericFailedFinal
-	FailedFinal
-)
-
-// MessageOutcome checks the terminal state at the pinned installed block.
-// A failed Generic call is permanently consumed; a retired asset uses its
-// own terminal branch and is reconciled by the refund index.
-func MessageOutcome(kind uint8, word *big.Int) (Outcome, error) {
-	if word == nil || !word.IsUint64() {
-		return Unconsumed, errors.New("unsupported stored bridge outcome")
-	}
-	value := word.Uint64()
-	if value > uint64(FailedFinal) {
-		return Unconsumed, errors.New("unsupported stored bridge outcome")
-	}
-	outcome := Outcome(value)
-	switch kind {
-	case bridge.GenericCallKind:
-		if outcome == FailedFinal {
-			return Unconsumed, errors.New("asset retirement outcome on Generic message")
-		}
-	case bridge.AssetTransferKind:
-		if outcome == GenericFailedFinal {
-			return Unconsumed, errors.New("generic failure outcome on asset transfer")
-		}
-	default:
-		return Unconsumed, errors.New("unsupported bridge message type")
-	}
-	return outcome, nil
-}
-
 type Settlement struct {
 	Message, Transaction, Block          common.Hash
-	Outcome                              Outcome
+	Status                               bridge.MessageStatus
 	ExecutionFeeWei, DAFeeWei, EarnedWei string
 }
 

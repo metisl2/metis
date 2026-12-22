@@ -94,7 +94,7 @@ B0 >= U0
 B >= U + P_EM + P_ME
 ```
 
-Each payment amount only goes into the applicable in-transit responsibility within its respective category; if the target is `FAILED_FINAL` or a created RefundEntitlement has been created but the source refund has not yet been actually processed, it remains recorded in the corresponding `P`. Actual delivery and source refunds are mutually exclusive, and only after fulfilling one of them does the in-transit responsibility for the payment amount cease. METIS service fees are recorded in `U` based on their actual balance or CL rights, without adding additional fee obligations; ETH service fees are verified according to their independent ledger, and are not mixed into the METIS payment relationship.
+Each payment amount only goes into the applicable in-transit responsibility within its respective category; if the target is `FAILED` or a created RefundEntitlement has been created but the source refund has not yet been actually processed, it remains recorded in the corresponding `P`. Actual delivery and source refunds are mutually exclusive, and only after fulfilling one of them does the in-transit responsibility for the payment amount cease. METIS service fees are recorded in `U` based on their actual balance or CL rights, without adding additional fee obligations; ETH service fees are verified according to their independent ledger, and are not mixed into the METIS payment relationship.
 
 | Atomic Business Facts | Accounting changes (principal: `a`) |
 | --- | --- |
@@ -154,11 +154,11 @@ L1 Source Log shares a shared Asset/Generic nonce; a common Solidity consumer co
 
 #### 6.5.2 Execution Entry and Authorization
 
-Any address may call `execute`, `executeRange`, or `executeMessages` on the L2 Dispatcher and pay the execution and DA fees. After authenticating the root and message, the Dispatcher checks `outcomes(messageID)` before applying effects. Each newly terminal message earns its source fee once for the unified L2FeeLedger. Only the current Fee Ledger Owner may claim those fees as L2ETH. Automated signing uses the local worker configuration (§5.3).
+Any address may call `execute`, `executeRange`, or `executeMessages` on the L2 Dispatcher and pay the execution and DA fees. After authenticating the root and message, the Dispatcher checks `messageStatus(messageID)` before applying effects. Each newly terminal message earns its source fee once for the unified L2FeeLedger. Only the current Fee Ledger Owner may claim those fees as L2ETH. Automated signing uses the local worker configuration (§5.3).
 
 #### 6.5.3 Proof, Bulk, and Transaction Rollbacks
 
-Logical interface `executeMessages(batch, rootIdentities, authenticationEvidence, proofs)` represents a regular transaction; a single instance can reuse the same protected consumption core. The returned/internal classification must be distinguished from `ALREADY_TERMINAL`, `WAITING`, and three new legal final states, protocol errors (roll back); these are logical results, not new enum additions on the chain, state queues, or ABI commitments.
+Logical interface `executeMessages(batch, rootIdentities, authenticationEvidence, proofs)` represents a regular transaction; a single instance can reuse the same protected consumption core. After validating every member, skip previous terminal results and reversible waits. A fresh delivery can reach either terminal value. Protocol errors revert the batch.
 
 ```text
 executeMessages(batch, rootIdentities, authenticationEvidence, proofs):
@@ -170,7 +170,7 @@ executeMessages(batch, rootIdentities, authenticationEvidence, proofs):
     earned = 0
     for message in verified order:
         RequireReceivePreparedForHistoricalVersion(message)
-        if existing terminal or already settled:
+        if isTerminal(messageStatus[message.id]) or already settled:
             continue
         VerifyTerminalAndPaymentExclusion(message)
         // do not treat a pause limited to normal delivery as a ban on retirement
@@ -178,17 +178,17 @@ executeMessages(batch, rootIdentities, authenticationEvidence, proofs):
             RequireApplicableTerminalizationSafety(message)
             RequireCompleteTerminalRecordingResources()
             EnterMessageContext(message)
-            CommitTerminalAndConsumption(FAILED_FINAL, uniqueRefundEntitlement)
+            CommitTerminalAndConsumption(FAILED, uniqueRefundEntitlement)
         else:
-            if normal delivery is legitimately blocked under NormalDeliveryAllowed(message): report WAITING; continue
+            if messageStatus[message.id] == Disabled or !NormalDeliveryAllowed(message): continue
             // no active context, target CALL, consumption or fee for waiting
             VerifyBusinessResponsibilityAndFullGasEnvelope(message) // Asset or Generic
             EnterMessageContext(message)
             result = ExecuteProtectedAssetOrGeneric(message)
             // only true Asset delivery or true successful low-level CALL -> SUCCEEDED
-            // captured real Generic target REVERT/OOG or other standard execution failure -> GENERIC_FAILED_FINAL
+            // captured real Generic target REVERT/OOG or other standard execution failure -> FAILED
             // Caller/Adapter/outer gas or protocol error -> revert affected batch
-            require result is SUCCEEDED or GENERIC_FAILED_FINAL
+            require result is SUCCEEDED or FAILED
             CommitTerminalAndConsumption(result)
         earned = CheckedAdd(earned, authenticatedHistoricalFullSourceFeeETHWei)
         ExitMessageContext()  // restore prior inactive context; no stale identity
@@ -203,9 +203,9 @@ Before processing each message, check for suspension, decommissioning, and mutua
 | Category | Processing and Persistence Boundaries |
 | --- | --- |
 | Permanent state / Fully settled | Skip the message and continue the batch with zero additional fee |
-| Legal waiting (including undeployed targets and only normal delivery suspension) | No calls, no termination, no charges; Report additional safety incidents if Reserve is insufficient |
-| Real Generic target failed and outer submission | `GENERIC_FAILED_FINAL`, consumption, full fee; allow continuation to the next item |
-| Two-stage permanent decommissioning has taken effect; no actual delivery has occurred yet | `FAILED_FINAL`, Unique Refund Benefits, Consumption, Full Fees; Comply with the security requirements inherent in this entry point |
+| Legal waiting (including disabled IDs, undeployed targets and paused ordinary delivery) | No calls, no termination, no charges; Report additional safety incidents if Reserve is insufficient |
+| Real Generic target failed and outer submission | `FAILED`, consumption, full fee; allow continuation to the next item |
+| Two-stage permanent decommissioning has taken effect; no actual delivery has occurred yet | `FAILED`, Unique Refund Benefits, Consumption, Full Fees; Comply with the security requirements inherent in this entry point |
 | Illegal source, unauthorized access, insufficient external resources, Caller/Adapter error | Roll back the affected protocol batch; cannot disguise it as a legitimate target, failure |
 
 First complete the relevant proofs before providing services; the required Gas, returned bytes, and batch ledger work for target execution and result registration must be bounded and actually preserved. Batch shared standard transaction access sets or transient storage, etc., do not create system transactions for each message. The Earn entry point of `L2FeeLedger` only accepts certified Dispatcher real state accumulation and is based on the final submission of the same transaction; ordinary Owner/Executor cannot write profits independently. The above pseudocode is not fixed to Solidity ABI/exceptional implementations; specific lock storage, Gas envelope, and rollback evidence are frozen by T17/T19/T19G. M→E corresponds to the same public execution path for reuse of the same consumption/context protection and failure categories, but follows §6.10.3 for the first authentication of specific Accepted or reuse of its legal root cache, with no L2 fee accrual (§6.11.3).
@@ -222,11 +222,13 @@ The handling and fixation of native ETH and METIS, as well as NativeTransfer, ar
 
 #### 6.6.1 Eligibility and Completed Results
 
+The destination's [single status mapping](../contracts/messages.md#113-message-status-and-delivery-controls) stores `None=0`, `Succeeded=1`, `Failed=2` or `Disabled=3` at `keccak256(abi.encode(messageID, uint256(0)))`. Only 1 and 2 are terminal. The verified original message kind determines how to interpret failure. A Generic failure never creates a refund. For an asset, the retirement proof, exact entitlement, source principal commitment and unpaid bit must also pass §6.7. A disabled asset remains in the in-transit principal until actual delivery or refund.
+
 | Real-world business facts | Target Result | Consumption | E→M Cost | Principal refund rights |
 | --- | --- | --- | --- | --- |
 | Actual Asset Mint/Release or successful Generic CALL per specifications | SUCCEEDED | Permanent | Full Amount Earn | No |
-| Generic real target: CALL REVERT/OOG and other standard execution failures, with successful outer layer. | GENERIC_FAILED_FINAL | Permanent | Full Amount Earn | No |
-| Two-phase permanent decommissioning of asset mapping direction: undelivered, true responsibility | FAILED_FINAL | Permanent | Full Amount Earn | Only RefundEntitlement |
+| Generic real target: CALL REVERT/OOG and other standard execution failures, with successful outer layer. | FAILED | Permanent | Full Amount Earn | No |
+| Two-phase permanent decommissioning of asset mapping direction: undelivered, true responsibility | FAILED | Permanent | Full Amount Earn | Only RefundEntitlement |
 | Temporary pause, legally undeployed target, reserve safety block, etc. waiting | Not executed | No | No | No |
 | Illegal Proof/Overreach, Insufficient outer Gas, Caller/Adapter protocol error, Outer Revert | Rollback | No | No | No |
 | Permanent state / Fully settled | Original State | Do not consume again | No additions | No repetition |
@@ -241,11 +243,11 @@ The no-code validation for business targets follows the rules for loading CALL c
 
 #### 6.6.3 Generic Source identity, real CALL, and transaction scope
 
-After passing the eligibility and code checks outlined in §6.6.2, use §6.1.3’s unique Caller to invoke `CALL(target, gas=targetGasLimit, value=0, calldata)`. The true success is determined by the actual CALL; if the return value is false, or if the internal forwarding through a regular proxy reaches an empty implementation but the external target CALL succeeds, it is still considered SUCCEEDED, without further inference on whether the application task is completed. Only when standard CALLs such as real target REVERT/OOG fail and are caught, and the external submission is made, it becomes GENERIC_FAILED_FINAL; if the Caller/Dispatcher itself has an error, a rollback occurs, and the target failure is not recorded. Each message can have at most one **successful real CALL** submitted, and no retry occurs in the permanent final state; blocked CALLs are not consumed. The unified in-flight lock and individual recovery bridge context are protected, and reentrancy or repeated consumption/consumption across Dispatcher/Caller/Factory/Asset/Adapter/Proxy/aliased entries is not allowed. Batch rollback is handled according to §6.11.3.
+After passing the eligibility and code checks outlined in §6.6.2, use §6.1.3’s unique Caller to invoke `CALL(target, gas=targetGasLimit, value=0, calldata)`. The true success is determined by the actual CALL; if the return value is false, or if the internal forwarding through a regular proxy reaches an empty implementation but the external target CALL succeeds, it is still considered SUCCEEDED, without further inference on whether the application task is completed. Only when standard CALLs such as real target REVERT/OOG fail and are caught, and the external submission is made, it becomes FAILED; if the Caller/Dispatcher itself has an error, a rollback occurs, and the target failure is not recorded. Each message can have at most one **successful real CALL** submitted, and no retry occurs in the permanent final state; blocked CALLs are not consumed. The unified in-flight lock and individual recovery bridge context are protected, and reentrancy or repeated consumption/consumption across Dispatcher/Caller/Factory/Asset/Adapter/Proxy/aliased entries is not allowed. Batch rollback is handled according to §6.11.3.
 
 #### 6.6.4 Assets, permanent decommissioning, and actual payments
 
-Verify the freeze mapping and source responsibility; the immutable Adapter is limited only by the fixed core. STATICCALL outputs a structured operation plan; it does not hold funds, user allowances, or asset disposition rights. The fixed L1BridgeEscrow is the actual spender of ERC20 Lock (users authorizing the Escrow); L2Outbox directly calls the Token Burn (real consumers' allowances for Outbox), directly locking the native Reserve. The fixed Dispatcher on each chain directly calls Escrow/Reserve/Token for delivery or source refunds, while FeeLedger handles independent fees for Mint. For fund/Token checks, the actual caller, current active operation, and unique responsibility are required; borrowing Adapter/implementation allowances or independent payments are prohibited. The full call matrix is provided in the Smart Contract section §12.2. Consumption/amount/results are atomic with real Mint/Burn or Reserve/Escrow payments; consumption/amount/results are also atomic. There is no bypass for ordinary EIP-4895 or any SubBalance. The final paid amount for native ETH/METIS follows §6.6.5; L2ETH represents an ERC20 asset and does not use NativeTransfer. After retirement and legal approval, a single real transaction can be terminated, retaining the refundRecipient, original amount, and unique responsibility at the time of sending. Waiting, administrative marking, or disconnection does not establish a refund. FAILED_FINAL Earn covers all fees, with the principal amount refunded as a separate target; the final proof is also provided.
+Verify the freeze mapping and source responsibility; the immutable Adapter is limited only by the fixed core. STATICCALL outputs a structured operation plan; it does not hold funds, user allowances, or asset disposition rights. The fixed L1BridgeEscrow is the actual spender of ERC20 Lock (users authorizing the Escrow); L2Outbox directly calls the Token Burn (real consumers' allowances for Outbox), directly locking the native Reserve. The fixed Dispatcher on each chain directly calls Escrow/Reserve/Token for delivery or source refunds, while FeeLedger handles independent fees for Mint. For fund/Token checks, the actual caller, current active operation, and unique responsibility are required; borrowing Adapter/implementation allowances or independent payments are prohibited. The full call matrix is provided in the Smart Contract section §12.2. Consumption/amount/results are atomic with real Mint/Burn or Reserve/Escrow payments; consumption/amount/results are also atomic. There is no bypass for ordinary EIP-4895 or any SubBalance. The final paid amount for native ETH/METIS follows §6.6.5; L2ETH represents an ERC20 asset and does not use NativeTransfer. After retirement and legal approval, a single real transaction can be terminated, retaining the refundRecipient, original amount, and unique responsibility at the time of sending. Waiting, administrative marking, or disconnection does not establish a refund. FAILED Earn covers all fees, with the principal amount refunded as a separate target; the final proof is also provided.
 
 #### 6.6.5 NativeTransfer: Permanent deployment of auxiliary contracts and native payment without callbacks (Implementation Baseline; Byte to be frozen)
 
@@ -275,7 +277,7 @@ flowchart TD
     B --> C["Prove the source boundary against Accepted or Applied L1Origin"]
     C --> D["Verify historical messages item by item: nonce < closeSourceNonce"]
     D --> E{"Undelivered/unpaid, and safety conditions are met?"}
-    E -->|Yes| F["FAILED_FINAL + consumed + RefundEntitlement"]
+    E -->|Yes| F["FAILED + consumed + RefundEntitlement"]
     E -->|Successful or settled| G["Maintain the original result"]
     F --> H["Prove the target’s true final state; the source bridge will only provide a refund according to its original responsibility."]
 ```
@@ -291,14 +293,14 @@ RetirementBoundary = (SourceDomain, OutboxInstance, AssetID,
                       MappingVersion, MappingCommitment, Direction, CloseSourceNonce)
 ```
 
-Old messages are delivered according to the legal status at the time of the target, before Phase 2; early FAILED_FINAL is not allowed. Real undelivered messages that match the domain/instance/version/direction and have a nonce less than the exclusive boundary can be terminated one by one without a full scan or continuous prefix. SUCCEEDED remains unchanged; decommissioning is irreversible, and a new MappingVersion can be used for re-support. First, check the existing terminal state/source responsibility mutual exclusion and the security conditions inherent in this entry, then decide whether to permanently decommission, or whether to pause/await normal delivery. Only the pause of normal delivery does not hide the legal decommissioning termination. The permanent shutdown of the entire Outbox instance is an independent operation, and all sealed roots and the last Epoch are preserved according to §6.10.
+Old messages are delivered according to the legal status at the time of the target, before Phase 2; early FAILED is not allowed. Real undelivered messages that match the domain/instance/version/direction and have a nonce less than the exclusive boundary can be terminated one by one without a full scan or continuous prefix. SUCCEEDED remains unchanged; decommissioning is irreversible, and a new MappingVersion can be used for re-support. First, check the existing terminal state/source responsibility mutual exclusion and the security conditions inherent in this entry, then decide whether to permanently decommission, or whether to pause/await normal delivery. Only the pause of normal delivery does not hide the legal decommissioning termination. The permanent shutdown of the entire Outbox instance is an independent operation, and all sealed roots and the last Epoch are preserved according to §6.10.
 
-The source principal liability is determined in accordance with §17.2 of the Smart Contract Special Section, `SourceAssetCommitment = Keccak256(abi.encode(DOMAIN_SOURCE_ASSET, MessageID, SourceDomain, SourceNonce, AssetID, MappingVersion, MappingCommitment, LockOrBurnType, Amount, RefundRecipient))`; LockOrBurnType is determined by the certified Envelope direction and frozen mapping, excluding hidden fields that cannot be recalculated for the target. Source’s successful real Lock/Burn and Append atomic operations are preserved; the target recalculates from the certified Envelope and historical mapping, with refunds matched to the actual source storage commitment. RefundEntitlement is bound to the complete SourceDomain/MessageID/historical mapping/direction, original amount, lock termination liability, decommissioning proof, and the refunded recipient of the frozen amount; closing delivery eligibility does not result from upgrade/replay revival. Anyone can submit a legal refund Proof for Gas, and payments are only made to the frozen address. Generic REVERT/OOG/GENERIC_FAILED_FINAL, general pause, unready reserves, TTL, disconnection, and individual administrator judgments are not basis for principal refunds. A 1:1 principal refund is provided, without refunding any earned service fees.
+The source principal liability is determined in accordance with §17.2 of the Smart Contract Special Section, `SourceAssetCommitment = Keccak256(abi.encode(DOMAIN_SOURCE_ASSET, MessageID, SourceDomain, SourceNonce, AssetID, MappingVersion, MappingCommitment, LockOrBurnType, Amount, RefundRecipient))`; LockOrBurnType is determined by the certified Envelope direction and frozen mapping, excluding hidden fields that cannot be recalculated for the target. Source’s successful real Lock/Burn and Append atomic operations are preserved; the target recalculates from the certified Envelope and historical mapping, with refunds matched to the actual source storage commitment. RefundEntitlement is bound to the complete SourceDomain/MessageID/historical mapping/direction, original amount, lock termination liability, decommissioning proof, and the refunded recipient of the frozen amount; closing delivery eligibility does not result from upgrade/replay revival. Anyone can submit a legal refund Proof for Gas, and payments are only made to the frozen address. Generic REVERT/OOG/FAILED, general pause, unready reserves, TTL, disconnection, and individual administrator judgments are not basis for principal refunds. A 1:1 principal refund is provided, without refunding any earned service fees.
 
 | Direction | Refund Verification and Payment |
 | --- | --- |
-| E→M | For the specific Metis Accepted EVMStateRoot, the target bridge historical Account/Storage Proof→irreversible FAILED_FINAL + RefundEntitlement; the L1 source bridge verifies the true original Lock/recipient/unpaid items, which must be returned to Escrow. |
-| M→E | L1Origin applies Ethereum finalized StateRoot → L1 target bridge Account/Storage Proof (including approved proxy code and historical layout) → irreversible FAILED_FINAL + RefundEntitlement; L2 source bridge verifies the original Lock/Burn before unlocking/returning/restoring the assets. |
+| E→M | For the specific Metis Accepted EVMStateRoot, the target bridge historical Account/Storage Proof→irreversible FAILED + RefundEntitlement; the L1 source bridge verifies the true original Lock/recipient/unpaid items, which must be returned to Escrow. |
+| M→E | L1Origin applies Ethereum finalized StateRoot → L1 target bridge Account/Storage Proof (including approved proxy code and historical layout) → irreversible FAILED + RefundEntitlement; L2 source bridge verifies the original Lock/Burn before unlocking/returning/restoring the assets. |
 
 A target failure must be a permanent state for a successful submission; a rollback CALL is not a refund proof. Actual refund balance, rights deduction, permanent paid atomic; rights are retained in case of failure. Historical irreversible proof can be reused, but the current unpaid amount in the source must be checked. The source message/cursor cannot be rebuilt.
 
@@ -311,7 +313,7 @@ This is a planned closure and release gate. Each side checks the historical conf
 
 #### 6.7.2 Final state, refunds, and actual payments are mutually exclusive
 
-Target SUCCEEDED and FAILED_FINAL are mutually exclusive. SUCCEEDED is only established after the actual asset is delivered and the consumption atom is completed; the registered pending delivery claim does not replace the paid amount. The source refund is based solely on the irreversible FAILED_FINAL target and the unique RefundEntitlement, and is verified against the actual original Lock/Burn, the frozen recipient, and the current unpaid status of the source. For native ETH/METIS, the actual refund follows §6.6.5 NativeTransfer; for other assets, it follows the verified mapping. The actual balance is deducted, the rights are consumed, and the permanent paid atom fails, with the refund entitlement retained. No additional payments are allowed due to old evidence, upgrades, root changes, or re-entries through cross-inlets. Historical irreversible evidence can be reused, but the current variable state is not authenticated. The closure of facts, refund entitlements, and paid protections must follow a legitimate proof path.
+Target SUCCEEDED and FAILED are mutually exclusive. SUCCEEDED is only established after the actual asset is delivered and the consumption atom is completed; the registered pending delivery claim does not replace the paid amount. The source refund is based solely on the irreversible FAILED target and the unique RefundEntitlement, and is verified against the actual original Lock/Burn, the frozen recipient, and the current unpaid status of the source. For native ETH/METIS, the actual refund follows §6.6.5 NativeTransfer; for other assets, it follows the verified mapping. The actual balance is deducted, the rights are consumed, and the permanent paid atom fails, with the refund entitlement retained. No additional payments are allowed due to old evidence, upgrades, root changes, or re-entries through cross-inlets. Historical irreversible evidence can be reused, but the current variable state is not authenticated. The closure of facts, refund entitlements, and paid protections must follow a legitimate proof path.
 
 ### 6.8 Bridge Service Fees and Fund Management
 
@@ -327,7 +329,7 @@ FeeETHWei(m) = BaseFeeETHWei
 
 CanonicalMessageBytes refers to the complete specification Envelope bytes (excluding the outer Proof/ABI) to prevent the cost field from becoming too long and causing loops. ServiceGasUnits is determined by the source frozen message parameters of the approved historical rules (Generic targetGasLimit / Asset mapping version), and it only represents pricing weights, not system Gas or the actual target Receipt.gasUsed/access limits. The source lock fee, original text, and asset are atomic, and it is not recalculated based on future actual costs, batches, or new rates.
 
-**Revenue = The historical full fees from the first legal submission of SUCCEEDED/GENERIC_FAILED_FINAL/FAILED_FINAL, 100% belongs to the Executor for unified accounting. The Seq/Validator does not allocate this special fee; waiting, rollback, not included, repeated submissions yield no revenue. Even the permanent decommissioning will stop providing services, and any earned fees will not be refunded along with the principal. The accounting is written once per batch based on the unique consumed/outcome threshold, with no other separate feeClaimed per message. Earn corresponds to the true final state/asset/refund rights/consumption atoms.**
+**Revenue = The historical full fees from the first legal submission of SUCCEEDED/FAILED, 100% belongs to the Executor for unified accounting. The Seq/Validator does not allocate this special fee; waiting, rollback, not included, repeated submissions yield no revenue. Even the permanent decommissioning will stop providing services, and any earned fees will not be refunded along with the principal. The accounting is written once per batch based on the unique consumed/outcome threshold, with no other separate feeClaimed per message. Earn corresponds to the true final state/asset/refund rights/consumption atoms.**
 
 ```text
 claimETH(recipient, amountWei):
@@ -360,7 +362,15 @@ Either destination accepts public delivery. Submitters pay the destination trans
 
 ### 6.9 Business Suspension, Governance, and Post-Upgrade Debt
 
-The actual source bridge on both sides and the target Dispatcher maintain the local normal transmission or delivery pause state according to §5.1/§5.4; the Owner can pause/recover and configure the optional Pauser, with the scope being the entire bridge/Generic/asset/direction. A normal pause does not result in TTL refunds, does not cancel receive preparations, and does not automatically synchronize the counterparty; it does not block the legitimate permanent decommissioning process, the established refunds, historical ETH claims, OperationsVault withdrawals, native requests, Treasury, or entity management, and each entry still executes its own proofing, activation, balance and security invariant. The Owner of the asset Registry/source bridge/target bridge can only register new mappings according to their actual responsibilities, complete the inspected receive/send activation, and the two-stage permanent decommissioning (§5.5.3, §6.7); they cannot bypass the active bridge rules, BootstrapProof, target receive preparations, METIS fixed issuance/reserves/cross-chain repayments, or P0/P1 access controls. They cannot rewrite historical mappings, any root/terminal/paid, free Minting, or usage bridge principal. The Owners on both sides are independent, and the cross-chain Caller does not automatically have governance rights. Upgrading preserves the already activated instances, old domains/codecs/Caller, historical asset reserves/fees/claims/terminals/paid, and receive preparations; new instances cannot reset old debts. The old bridge plan is not included in the new protocol upgrade.
+Each chain has two independent Owner controls. `pauseSending(bool)` on its Hub or Outbox blocks new sends. `pauseDelivery(bool)` on its Dispatcher blocks ordinary inbound delivery. Each applies to all assets and Generic messages on that contract. Neither changes the other chain.
+
+The destination Owner may call `setMessageDisabled(messageID, bool)` before authentication or between attempts. Only `None ↔ Disabled` is allowed. Resuming a paused Dispatcher leaves disabled IDs unchanged. Lifting a restriction cannot override a pause. Recheck the current state before servicing each message. Previously signed transactions can still be included.
+
+These controls preserve historical roots, activation, source fees, principal and terminal results. They cannot alter mappings, bypass proofs, issue assets, create a timeout refund or block eligible two-stage retirement, source refunds, historical claims, vault withdrawals or native operations. Treasury and entity administration also remain available. Each operation must still satisfy its own proof, activation, authorization and balance checks.
+
+Registry and bridge Owners retain their respective mapping, preparation, activation and retirement duties under §5.5.3 and §6.7. They cannot rewrite historical mappings or payments, redirect principal or bypass BootstrapProof, P0/P1 access controls or METIS issuance, reserve and repayment rules. The cross-chain Caller receives no governance rights by virtue of its role.
+
+Compatible upgrades preserve active instances, previous domains, codecs, Caller identities, receive preparations, historical reserves, claims, paid flags, message statuses and pause flags. A new instance cannot reset existing obligations. Legacy bridge cutover remains separate.
 
 ### 6.10 Bidirectional Epoch-based IMT and Root Authentication
 

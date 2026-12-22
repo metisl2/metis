@@ -88,6 +88,7 @@ export async function sendChecked(
   account: Address,
   tx: { to: Address; data: Hash; value: bigint },
   fees: { gas: bigint; maxFeePerGas: bigint; maxPriorityFeePerGas: bigint },
+  beforeSend: () => Promise<void>,
 ) {
   const client = createPublicClient({ transport: custom(provider), cacheTime: 0 });
   const [id, genesis, accounts] = await Promise.all([
@@ -101,6 +102,7 @@ export async function sendChecked(
     !accounts.some((a) => isAddressEqual(a, account))
   )
     throw Error("Wallet account or network changed");
+  await beforeSend();
   return provider.request({
     method: "eth_sendTransaction",
     params: [

@@ -12,6 +12,7 @@ import {
   type Hex,
   type PublicClient,
 } from "viem";
+import { messageStatusSlot } from "./bridge.ts";
 import { settlementRecord } from "./static-execution.ts";
 import { messageAppended, parseWalletMessage, type BridgeTx, type Direction } from "./wallet.ts";
 
@@ -215,14 +216,12 @@ export async function prepareRefund(
   ) {
     throw Error("refund entitlement differs from original Envelope");
   }
-  const [terminalSlot, entitlementSlot] = ["MESSAGE_OUTCOME_SLOT", "REFUND_ENTITLEMENT_SLOT"].map(
-    (name) =>
-      keccak256(
-        encodeAbiParameters(parseAbiParameters("bytes32,bytes32"), [
-          keccak256(stringToHex("METIS_" + name + "_V1")),
-          messageID,
-        ]),
-      ),
+  const terminalSlot = messageStatusSlot(messageID);
+  const entitlementSlot = keccak256(
+    encodeAbiParameters(parseAbiParameters("bytes32,bytes32"), [
+      keccak256(stringToHex("METIS_REFUND_ENTITLEMENT_SLOT_V1")),
+      messageID,
+    ]),
   );
   const proof = await target.getProof({
     address: targetDispatcher,

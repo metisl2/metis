@@ -12,6 +12,7 @@ import { description, type Translate } from "./shared";
 
 export type Step = {
   transaction: BridgeTx;
+  beforeSend?: () => Promise<void>;
   approvalFor?: BridgeTx;
   refundAnchor?: RefundAnchor;
   action: string;
@@ -106,7 +107,17 @@ export function Review({
         );
         return;
       }
-      const hash = await sendChecked(provider, net, account, next.transaction, next.fees);
+      const hash = await sendChecked(
+        provider,
+        net,
+        account,
+        next.transaction,
+        next.fees,
+        async () => {
+          await next.beforeSend?.();
+          if (!active.current) throw Error("Review closed");
+        },
+      );
       submitted(hash, next.action);
     } catch (e) {
       setError(description(e, t));

@@ -16,7 +16,10 @@ const alive = () => {
 if (action === "status") console.log(alive() ? "running" : "stopped");
 else if (action === "start" && !alive()) {
   const log = openSync(join(work, name + ".log"), "a", 0o600);
-  const p = spawn(command[0], command.slice(1), { detached: true, stdio: ["ignore", log, log] });
+  // A PATH shim can exec a different Node command after ps captures it.
+  // Start the runtime directly so shutdown can still identify the gateway.
+  const executable = command[0] === "node" ? process.execPath : command[0];
+  const p = spawn(executable, command.slice(1), { detached: true, stdio: ["ignore", log, log] });
   closeSync(log);
   await new Promise((ok, no) => {
     p.once("spawn", ok);

@@ -759,6 +759,8 @@ var (
 	metisTokenMethod             = abimethod.New("metisToken()")
 	sourceMethod                 = abimethod.New("source()")
 	dispatcherMethod             = abimethod.New("dispatcher()")
+	sendingPausedMethod          = abimethod.New("sendingPaused()")
+	deliveryPausedMethod         = abimethod.New("deliveryPaused()")
 	sendEnabledMethod            = abimethod.New("sendEnabled()")
 	executionCheckpointMethod    = abimethod.New("executionCheckpoint()")
 	receivePreparedMethod        = abimethod.New("receivePrepared(bytes32)")
@@ -853,6 +855,10 @@ func (i *Image) checkContracts(cfg *runtime.Config) error {
 			{a.L2AssetAdapterRegistry, sourceMethod, nil, word(a.L2Outbox)},
 			{a.L2AssetAdapterRegistry, dispatcherMethod, nil, word(a.L2BridgeDispatcher)},
 			{a.L2Outbox, sendEnabledMethod, nil, number(0)},
+			{a.L2Outbox, pendingOwnerMethod, nil, number(0)},
+			{a.L2Outbox, sendingPausedMethod, nil, number(0)},
+			{a.L2BridgeDispatcher, pendingOwnerMethod, nil, number(0)},
+			{a.L2BridgeDispatcher, deliveryPausedMethod, nil, number(0)},
 			{a.L2Outbox, executionCheckpointMethod, nil, make([]byte, 96)},
 			{a.L2BridgeDispatcher, receivePreparedMethod, domain[:], number(0)},
 			{a.L2CallerFactory, dispatcherMethod, nil, word(a.L2BridgeDispatcher)},

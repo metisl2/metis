@@ -319,7 +319,7 @@ func (w *worker) reconcileOperation(ctx context.Context, out io.Writer, op txman
 	if errors.Is(e, txmanager.ErrUnknownNonce) {
 		i, e := m.ResolveExternal(ctx, v, op.Nonce, func(r txmanager.Record, block common.Hash) error {
 			for _, id := range r.Intent.Messages {
-				if _, err := w.readWord(ctx, cfg.Dispatcher, outcomesSelector, id[:], block); err != nil {
+				if _, err := w.dispatcherAt(block).MessageStatus(ctx, id); err != nil {
 					return err
 				}
 			}

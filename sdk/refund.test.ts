@@ -54,7 +54,21 @@ const originType = "(uint64,uint64,bytes32,bytes32,bytes32,bytes32)";
 const entitlementType = "(bytes32,bytes32,bytes32,uint32,uint256,address,bytes32,bytes32)";
 const sourceAccount = toHex(1, { size: 20 }),
   targetAccount = toHex(2, { size: 20 });
-const proofNodes = ["0x1234"];
+const proofNodes = ["0x1234"],
+  statusNodes = ["0x5678"],
+  entitlementNodes = ["0x9abc"];
+// Independent openings for the two asset vectors. Use cast index bytes32 <id> 0
+// and cast keccak on the ABI words keccak256("METIS_REFUND_ENTITLEMENT_SLOT_V1"), id.
+const refundKeys = {
+  e2m: [
+    "0x5b9f150c31ec279122c2f1633bc6694cbd652c23393145b1c93cd767729d686a",
+    "0x203486f6d72cc09a30db7717544d2dae4461105c109d694074834dd9982a7566",
+  ],
+  m2e: [
+    "0x6f1a92b5f9774b530b7b2d21053207c3580e2621d257278cb7ea7f25f41814ea",
+    "0x8336040b2041eb86955749cddb4f9b431bac5af0be6e9d83d295a8bc81d51c7e",
+  ],
+};
 const messageTopic = toEventSelector("MessageAppended(bytes32,bytes32,uint64,bytes)");
 const entitlementTopic = toEventSelector(
   "RefundEntitlementCreated(bytes32," + entitlementType + ")",
@@ -142,7 +156,7 @@ for (const direction of ["e2m", "m2e"] as const) {
                   assert.equal(args[0], v.canonical);
                   assert.equal(args[2], inbound ? 40n : originID);
                   assert.deepEqual(args.at(-2), proofNodes);
-                  assert.deepEqual(args.at(-1), [proofNodes, proofNodes]);
+                  assert.deepEqual(args.at(-1), [statusNodes, entitlementNodes]);
                   simulationCount++;
                   if (simulationFails) throw Error("invalid source principal");
                   return "0x";
@@ -177,7 +191,7 @@ for (const direction of ["e2m", "m2e"] as const) {
               const [address, keys, ref] = params;
               assert.deepEqual(ref, { blockHash: targetHash, requireCanonical: true });
               assert.equal(address, targetAccount);
-              assert.equal(keys.length, 2);
+              assert.deepEqual(keys, refundKeys[direction]);
               return {
                 address,
                 balance: "0x0",
@@ -185,11 +199,10 @@ for (const direction of ["e2m", "m2e"] as const) {
                 codeHash: zeroHash,
                 storageHash: zeroHash,
                 accountProof: proofNodes,
-                storageProof: keys.map((key: Hash) => ({
-                  key,
-                  proof: proofNodes,
-                  value: "0x1",
-                })),
+                storageProof: [
+                  { key: keys[0], proof: statusNodes, value: "0x2" },
+                  { key: keys[1], proof: entitlementNodes, value: "0x1" },
+                ],
               };
             },
           },

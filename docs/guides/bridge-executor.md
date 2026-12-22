@@ -15,20 +15,63 @@ make bridge-devnet-fund ADDRESS=0xYourWalletAddress
 
 Open the site URL printed by the startup command. Connect an injected Ethereum wallet and select a deployment. The funding command transfers local Ethereum gas, Metis gas and development tokens to the specified address. The ETH and ERC20 deposits create their spendable representations on Metis. Stop the services with `make bridge-devnet-down`. Starting the same deployment again reuses its chain data, executor journals and proof stores.
 
-- **Deposit.** Choose an asset, amount and destination recipient. For tokens, review the exact allowance for the L1 Escrow, wait for its receipt, then review the send. The configured worker normally delivers the message on Metis. Anyone with the envelope and proof may also submit to the L2 Dispatcher and pay the Metis transaction fees. Read `outcomes(messageID)` first. A nonzero value is terminal. If another transaction lands first, valid duplicate delivery succeeds and skips that message. The Fee Ledger Owner can claim the source fee once as L2ETH.
+- **Deposit.** Choose an asset, amount and destination recipient. For tokens, review the exact allowance for the L1 Escrow, wait for its receipt, then review the send. The configured worker normally delivers the message on Metis. Anyone with the envelope and proof may also submit to the L2 Dispatcher and pay the Metis transaction fees. Read `messageStatus(messageID)` first. Only success (1) and failure (2) are terminal. A disabled message (3) can resume. If another transaction lands first, valid duplicate delivery succeeds and skips that message. The Fee Ledger Owner can claim the source fee once as L2ETH.
 - **Withdraw.** Confirm the source transaction on Metis. Approve token spending by the Outbox if needed. In Activity, switch to Ethereum when coverage becomes available, review the amount and recipient and submit one execution transaction. Keep ETH available for gas. A live record can disappear before Ethereum finalizes. Check the message effect and finalized status even after a successful receipt.
 - **Contract messages.** Open Messages, choose a direction, and enter the target contract, calldata and gas limit. The ABI form accepts a pasted JSON ABI or the configured explorer's verified ABI for the target chain and address. Supply tuples and arrays as ordered JSON arrays and quote large integers inside JSON. Choose the target execution gas within the source Outbox maximum shown by the wallet. The displayed service fee uses the selected budget. Size the budget for the target’s first write with an empty state-gas reservoir. New controlled deployments permit up to 160,000 for standard ERC-20 callbacks. Check the actual token if it implements additional logic. Review the destination Caller and the zero call value. The target Dispatcher records either success or permanent call failure.
 - **Generic delivery on Ethereum.** The wallet uses `executeGenericOrRevert` and simulates the final account, calldata, gas limit and fee terms. A waiting or failed call leaves this transaction unsigned. If execution conditions change after signing, an included revert costs Ethereum gas and leaves the message available unless someone else already consumed it. Activity retains the reverted transaction hash across reloads. Reopen the message to review a retry when it is eligible. Other submitters can use ordinary public delivery and commit a permanent target failure. The CALL success bit determines success, including when a token returns an ABI boolean of false.
 - **Direct precompile targets.** Both source Outboxes accept these messages and charge the quoted service fee. On the current deployment a precompile with empty bytecode stays pending at the destination.
 - **Recovery and refunds.** The app records the source transaction hash when the wallet submits it. Import that hash in Activity on any device using the same deployment and direction. Choose the individual message if the receipt contains more than one. For a retired asset route, the app checks for a refund entitlement against authenticated destination state. Once eligible, anyone can submit the source-chain refund, which pays the recipient fixed at send time. For assets sent by this app, that address is the original sender.
 
-The review dialog separates principal, service fee, execution fee budget and the Metis DA estimate. Changing account, amount, recipient or deployment requires a fresh review. A successful source receipt means the bridge accepted the message. Message details use the destination Dispatcher outcome to report delivery and the source Dispatcher paid bit to report a refund.
+The review dialog separates principal, service fee, execution fee budget and the Metis DA estimate. Changing account, amount, recipient or deployment requires a fresh review. A successful source receipt means the bridge accepted the message. Message details use the destination Dispatcher status to report delivery and the source Dispatcher paid bit to report a refund.
 
 ### Track a submitted message
 
-To locate an individual message, run `make bridge-devnet-status MESSAGE_ID=0x…` using its full ID from Activity. The output includes the source receipt, nonce, destination outcome and next stage. For deposits it checks the installed L1 origin and executor delivery. For withdrawals it compares the source execution block to the accepted settlement height and opens the published proof to distinguish authentication from execution. The command also recognizes a retired route's refund entitlement and payment.
+To locate an individual message, run `make bridge-devnet-status MESSAGE_ID=0x…` using its full ID from Activity. The output includes the source receipt, nonce, destination status and next stage. The deposit summary counts `succeeded` and `failed` executions separately. Its `lastMessage`, `lastStatus` and `transaction` identify the last execution. A skipped message does not emit an execution event. For deposits it checks the installed L1 origin and executor delivery. For withdrawals it compares the source execution block to the accepted settlement height and opens the published proof to check whether a withdrawal transaction can be prepared. The command also recognizes a retired route's refund entitlement and payment.
+
+For an eligible asset on a permanently retired route, `retirement: true` means the next destination transaction can create a refund entitlement. It cannot deliver the asset. After the source block is covered, deposits show `waiting-for-retirement` until the worker acts. Withdrawals may first need settlement and proof publication. The destination call can authenticate the root on first use. At `ready-to-retire`, review **Create refund entitlement** (生成退款凭证) on Ethereum. Once the failure and entitlement are proved back to the source chain, [claim the principal](#claim-execution-fees-and-refund-principal) there.
+
+Just before requesting a signature, the wallet rechecks the source sending switch for approvals and sends. For delivery, it rechecks the destination after proof loading and fee estimation. A new pause, ID restriction or change of action requires a fresh review. Conditions can still change while the wallet prompt is open or before inclusion. Check the individual destination outcome even after a successful receipt.
 
 The local Ethereum minimal preset uses 128-second sync committee periods. If the entire network is offline across several periods, validators may produce no signed committee updates for the gap. A signing node's L1 collector then reports `missing committee update` and cannot authenticate newer history from its stored checkpoint. Preserve that deployment and its wallet records. A fresh local deployment has its own Genesis and separate assets. Keeping the Ethereum validators online preserves continuity for longer interruptions of the bridge workers.
+
+## Pause the bridge or disable a message
+
+Use the Owner of each affected contract. An ownership nominee must accept ownership first. Use the deployment's L1 proxy addresses and L2 predeploy addresses. Verify the network IDs against the deployment manifest before signing. The four switches are independent.
+
+| Direction | Source for new sends | Destination for ordinary delivery and individual IDs |
+| --- | --- | --- |
+| Ethereum → Metis | L1BridgeHub | L2BridgeDispatcher |
+| Metis → Ethereum | L2Outbox | L1BridgeDispatcher |
+
+1. Select a row. Set `SOURCE_RPC`, `OUTBOX`, `DEST_RPC` and `DISPATCHER` from that deployment. For a single message, inspect the canonical source receipt and copy the full 32-byte `MESSAGE_ID` from the selected Outbox's `MessageAppended` event. Check the nonce, direction, kind and recipient or target, especially when the transaction contains multiple messages. You can disable an ID before its root reaches the destination.
+2. Read the owner and current state on each affected chain. Skip the ID query for a chain-wide action.
+
+```sh
+cast call --rpc-url "$SOURCE_RPC" "$OUTBOX" 'owner()(address)'
+cast call --rpc-url "$SOURCE_RPC" "$OUTBOX" 'sendingPaused()(bool)'
+cast call --rpc-url "$DEST_RPC" "$DISPATCHER" 'owner()(address)'
+cast call --rpc-url "$DEST_RPC" "$DISPATCHER" 'deliveryPaused()(bool)'
+cast call --rpc-url "$DEST_RPC" "$DISPATCHER" 'messageStatus(bytes32)(uint8)' "$MESSAGE_ID"
+```
+
+3. Choose the required call. Generate its calldata below and submit it with zero value through the current Owner's wallet or multisig on the indicated chain. Replace `true` with `false` to undo that restriction. The worker account has no management role.
+
+```sh
+# Source Outbox or Hub
+cast calldata 'pauseSending(bool)' true
+# Destination Dispatcher
+cast calldata 'pauseDelivery(bool)' true
+cast calldata 'setMessageDisabled(bytes32,bool)' "$MESSAGE_ID" true
+```
+
+4. Verify the receipt from the intended address and repeat the reads at the confirmed head. Check `SendingPaused`, `DeliveryPaused` or `MessageDisabled(messageID, disabled)`. Repeating the same ID setting leaves state unchanged and emits no new event. Only `None (0)` and `Disabled (3)` can be toggled. Either call reverts after `Succeeded (1)` or `Failed (2)`. Record the network, address, ID, transaction hash, block and observed state.
+5. Check Activity or run `make bridge-devnet-status MESSAGE_ID="$MESSAGE_ID"` locally. A successful batch receipt can include skipped messages. Verify the individual status and `MessageExecuted` event before counting delivery. After clearing both destination restrictions, confirm a waiting deposit returns to worker scheduling or review the withdrawal again on Ethereum. If it still waits, check root availability, mapping, reserves and Generic target code.
+
+A sending pause rejects new asset and Generic sends. Messages already appended remain eligible. To stop both new sends and ordinary delivery in one direction, act on **both** contracts in that row. Disabling one ID leaves other messages eligible. An already signed batch may still be broadcast with its original contents. The execution order on the destination governs, so lifting a restriction before inclusion can let that transaction deliver the message.
+
+Check whether later Generic calls depend on an earlier message before disabling it. They can still run against a different contract state. For example, an allowance update can become a more expensive first write. If that call fails and the batch commits, the call is permanently `Failed`. Releasing the earlier ID only makes that earlier message eligible again. [Signed batch examples](../plans/m7.md#delivery-restrictions-and-signed-recovery)
+
+A skipped ID earns no E→M execution income. The M→E service fee paid at send time remains paid. Neither restriction creates a refund or changes principal. Proven permanent retirement can still settle an eligible asset as `Failed` and create its entitlement in the same transaction. Follow [the refund procedure](#claim-execution-fees-and-refund-principal) for that asset. A failed Generic call has no principal refund.
 
 ## Host the static site
 
@@ -59,6 +102,13 @@ node tools/bridge/static-wallet.mjs "$WALLET_ROUTE" "$STATIC_ORIGIN" "$TREE_ID" 
 For Go callers, open a pinned Ethereum view with `bridgeclient.OpenExecutionView`. Pass `view.Prepare` as the usability check in `DiscoverRange` through a callback that passes the selected mirror and retains the successful transaction. Call `view.PrepareBatch` with verified ranges in delivery order for a single `executeMessages` transaction. Split ranges at Epoch boundaries. The batch rejects overlapping source positions, more than 32 ranges or more than 256 messages. Close the view after preparing the call. Reopen it after a reorg and simulate the actual transaction with the intended payer before signing.
 
 For an Ethereum principal refund, obtain an `indexer.RefundCandidate` from the joined receipt index or the two original logs. Pass it with the selected height, AcceptedID, original MessageID and a Metis archive client to `view.PrepareRefund`. The client checks the Metis block against the record, requests the Dispatcher account and both storage proofs, and simulates the payment at the pinned Ethereum block. Review the returned recipient, base-unit amount and transaction. If the endpoint precedes the failure, wait for a later record. If it was replaced, reopen the view and review the new proof before signing. Refunds have no RootRef dependency.
+
+### Read delivery controls in a client
+
+Use the same deployment and a pinned block hash on each chain. Verify the original envelope and its source domain before classifying a failure. A historical membership proof can remain valid while destination conditions change.
+
+- Go clients can use `bridgeclient.SendingPaused` on the source. On the destination, call `DispatcherView.Delivery` with a message decoded by `scheduler.DecodeMessage`. A returned retirement takes priority over restrictions. For an asset in `Failed`, call `destination.InspectRefund(ctx, source, direction, id, candidate)` with the two approved Dispatcher views and an `indexer.RefundCandidate`. It checks the asset envelope, destination status and entitlement commitment, then reads the source payment bit. An unpaid entitlement still needs the historical proof and the original principal checks on the paying chain. Treat missing or inconsistent evidence as unavailable.
+- TypeScript clients can use `readSendingPaused`, `readMessageStatus` and `deliveryState` from `@metisl2/sdk/wallet`. Inspect `waiting` for the disabled ID, local pause or missing code and `retirement` for an eligible retirement. Refresh before signing. A read error leaves the result unknown.
 
 ## Run the standalone Executor
 
@@ -96,7 +146,7 @@ RANGE=asset-return
 node tools/bridge/metis-solvency.mjs "$WORK" --offline "$RANGE" "$ARCHIVE" "$REGISTERED_CHECKPOINT_ID"
 ```
 
-Retain `source/`, `bridge.json`, `route.json`, `accepted-finality/` and the range's `.accepted.json`, `.solvency.json`, `.solvency-envelopes.json` and `.solvency-openings.json` files. The report names the checkpoint. The verifier checks it against the supplied ID, authenticates the Accepted record and reopens the account and message proofs. Compare `backingWei` with `outsideWei + pendingEMWei + pendingMEWei`. The [local fixture](../plans/m6.md#metis-operational-payment) has zero margin at all four cuts. On a mismatch, reconcile the registered cut, escrow funding, pending messages and original refund rights before proceeding. Shared escrow and legacy obligations need separate accounting.
+Retain `source/`, `bridge.json`, `route.json`, `accepted-finality/` and the range's `.accepted.json`, `.solvency.json`, `.solvency-envelopes.json` and `.solvency-openings.json` files. Count disabled principal and outstanding retirement refunds in the corresponding pending total until delivery or payment. The report names the checkpoint. The verifier checks it against the supplied ID, authenticates the Accepted record and reopens the account and message proofs. Compare `backingWei` with `outsideWei + pendingEMWei + pendingMEWei`. The [local fixture](../plans/m6.md#metis-operational-payment) has zero margin at all four cuts. On a mismatch, reconcile the registered cut, escrow funding, pending messages and original refund rights before proceeding. Shared escrow and legacy obligations need separate accounting.
 
 ## Run the Executor in Docker
 
@@ -128,7 +178,7 @@ go run ./cmd/metis-executor reserve list --config operator.json
 go run ./cmd/metis-executor reserve recover "$INCIDENT_KEY" --config operator.json
 ```
 
-Recovery checks the target chain, dispatcher, installed head, current outcomes, mapping and available principal. A failed check leaves the incident open. After successful recovery the normal scheduler checks the same prerequisites again before authorizing delivery.
+Recovery checks the target chain, dispatcher, installed head, current statuses, mapping and available principal. A failed check leaves the incident open. After successful recovery the normal scheduler checks the same prerequisites again before authorizing delivery.
 
 ## Claim Execution Fees and Refund Principal
 

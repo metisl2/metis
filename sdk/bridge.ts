@@ -21,6 +21,22 @@ const bytesType = { type: "bytes" } as const;
 const addressType = { type: "address" } as const;
 const nonceType = { type: "uint64" } as const;
 const kindType = { type: "uint8" } as const;
+export const bridgeStatus = {
+  none: 0,
+  succeeded: 1,
+  failed: 2,
+  disabled: 3,
+} as const;
+export type MessageStatus = (typeof bridgeStatus)[keyof typeof bridgeStatus];
+
+export function isTerminal(status: MessageStatus) {
+  return status === bridgeStatus.succeeded || status === bridgeStatus.failed;
+}
+
+export function messageStatusSlot(messageID: Hash) {
+  return keccak256(encodeAbiParameters(parseAbiParameters("bytes32,uint256"), [messageID, 0n]));
+}
+
 export const bridgeVersionV1 = 1;
 export const assetKind = 1;
 export const genericKind = 2;

@@ -4,22 +4,14 @@ import { readFileSync } from "node:fs";
 import {
   createPublicClient,
   custom,
-  encodeAbiParameters,
-  encodeEventTopics,
   fromRlp,
   toFunctionSelector,
-  parseAbiItem,
-  parseAbiParameters,
   toHex,
   zeroAddress,
   zeroHash,
   type Hex,
 } from "viem";
-import {
-  estimateWalletTransaction,
-  waitingForDelivery,
-  parseWalletMessage,
-} from "@metisl2/sdk/wallet";
+import { estimateWalletTransaction, deliveryState, parseWalletMessage } from "@metisl2/sdk/wallet";
 
 import { description } from "../src/shared.ts";
 
@@ -36,55 +28,39 @@ const generic = parseWalletMessage(
 const net = { dispatcher: zeroAddress, fromBlock: 0, chainId: 1 };
 test("paused delivery still permits the retired asset entitlement below its exclusive nonce cutoff", async () => {
   assert.equal(asset.kind, "asset");
-  const boundaryType =
-    "(bytes32 sourceDomain,bytes32 outboxInstanceId,bytes32 assetId,uint32 mappingVersion,bytes32 mappingCommitment,uint8 direction,uint64 closeSourceNonce)";
-  const event = parseAbiItem(
-    "event AssetReceivingRetired(bytes32 indexed id," + boundaryType + " boundary)",
-  );
+  const blockHash = toHex(42, { size: 32 });
   let cutoff = asset.sourceNonce + 1n;
-  const client = createPublicClient({
+  let status = 0;
+  const target = createPublicClient({
     transport: custom({
-      request: async ({ method }) => {
-        switch (method) {
-          case "eth_call":
-            return toHex(1, { size: 32 });
-          case "eth_blockNumber":
-            return "0x9";
-          case "eth_getLogs":
-            return [
-              {
-                address: zeroAddress,
-                blockNumber: "0x9",
-                blockHash: zeroHash,
-                transactionHash: zeroHash,
-                logIndex: "0x0",
-                transactionIndex: "0x0",
-                removed: false,
-                topics: encodeEventTopics({ abi: [event], args: { id: zeroHash } }),
-                data: encodeAbiParameters(parseAbiParameters(boundaryType), [
-                  {
-                    sourceDomain: asset.sourceDomain,
-                    outboxInstanceId: zeroHash,
-                    assetId: asset.asset.assetId,
-                    mappingVersion: asset.asset.mappingVersion,
-                    mappingCommitment: zeroHash,
-                    direction: asset.asset.direction,
-                    closeSourceNonce: cutoff,
-                  },
-                ]),
-              },
-            ];
-          default:
-            throw Error(method);
-        }
+      request: async ({ method, params }) => {
+        if (method === "eth_getBlockByNumber") return { hash: blockHash, transactions: [] };
+        assert.equal(method, "eth_call");
+        assert.deepEqual(params[1], { blockHash, requireCanonical: true });
+        const selector = params[0].data.slice(0, 10);
+        if (selector === toFunctionSelector("messageStatus(bytes32)"))
+          return toHex(status, { size: 32 });
+        if (selector === toFunctionSelector("retirementCutoff(bytes32,uint32)"))
+          return toHex(cutoff, { size: 32 });
+        assert.equal(selector, toFunctionSelector("deliveryPaused()"));
+        return toHex(1, { size: 32 });
       },
     }),
   });
-  const route = { target: client, to: net };
-  assert.equal(await waitingForDelivery(route, generic), "paused");
-  assert.equal(await waitingForDelivery(route, asset), undefined);
+  const route = { target, to: net };
+  assert.equal((await deliveryState(route, generic)).waiting, "paused");
+  assert.equal((await deliveryState(route, asset)).retirement, true);
+  status = 3;
+  assert.equal((await deliveryState(route, generic)).waiting, "disabled");
+  assert.deepEqual(await deliveryState(route, asset), { blockHash, status, retirement: true });
   cutoff = asset.sourceNonce;
-  assert.equal(await waitingForDelivery(route, asset), "paused");
+  assert.equal((await deliveryState(route, asset)).waiting, "disabled");
+  status = 0;
+  assert.equal((await deliveryState(route, asset)).waiting, "paused");
+  status = 2;
+  assert.deepEqual(await deliveryState(route, asset), { blockHash, status });
+  status = 4;
+  await assert.rejects(deliveryState(route, generic), /Unsupported bridge message status/);
 });
 test("a missing delegated target waits without offering a paid execution", async () => {
   assert.equal(generic.kind, "generic");
@@ -92,6 +68,8 @@ test("a missing delegated target waits without offering a paid execution", async
   const client = createPublicClient({
     transport: custom({
       request: async ({ method, params }) => {
+        if (method === "eth_getBlockByNumber") return { hash: zeroHash, transactions: [] };
+        assert.deepEqual(params[1], { blockHash: zeroHash, requireCanonical: true });
         if (method === "eth_call") return zeroHash;
         assert.equal(method, "eth_getCode");
         return params[0].toLowerCase() === generic.generic.target.toLowerCase()
@@ -101,9 +79,9 @@ test("a missing delegated target waits without offering a paid execution", async
     }),
   });
   const route = { target: client, to: net };
-  assert.equal(await waitingForDelivery(route, generic), "target");
+  assert.equal((await deliveryState(route, generic)).waiting, "target");
   delegateCode = "0x00";
-  assert.equal(await waitingForDelivery(route, generic), undefined);
+  assert.equal((await deliveryState(route, generic)).waiting, undefined);
 });
 test("Metis fee request includes all twelve dynamic transaction fields and separates DA from execution", async () => {
   const estimate = {

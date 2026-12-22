@@ -1,9 +1,14 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.39;
 
+import {MessageState, messageStatusSlot} from "../contracts/shared/bridge/MessageState.sol";
+
 import {LegacyDisposition} from "../contracts/l2/bridge/LegacyDisposition.sol";
 import {LegacyTokenController, LEGACY_TOKEN_CONTROLLER} from "../contracts/l2/bridge/LegacyTokenController.sol";
 import {L2_ASSET_ADAPTER_REGISTRY} from "../contracts/l2/system/SystemAddresses.sol";
+import {ITransparentUpgradeableProxy} from "@openzeppelin/contracts/proxy/transparent/TransparentUpgradeableProxy.sol";
+import {ProxyAdmin} from "@openzeppelin/contracts/proxy/transparent/ProxyAdmin.sol";
+import {ERC1967Utils} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Utils.sol";
 import {Vm} from "forge-std/Vm.sol";
 import {Test} from "forge-std/Test.sol";
 import {Hashes} from "@openzeppelin/contracts/utils/cryptography/Hashes.sol";
@@ -23,13 +28,11 @@ import {
     InvalidAssetDisposition
 } from "../contracts/shared/bridge/AssetDisposition.sol";
 import {
-    Outcome,
     RetirementBoundary,
     RefundEntitlement,
     EntitlementProof,
     boundaryID,
     closureSlot,
-    outcomeSlot,
     entitlementSlot,
     refundCommitment
 } from "../contracts/shared/bridge/AssetRetirement.sol";
@@ -74,6 +77,11 @@ contract AssetSourceFixture is GenericOutbox, LegacyDisposition {
         _setFee(13, 0, 0);
     }
 
+    /// @dev Quote a distinct fee for the next source message.
+    function setBaseFee(uint256 value) external {
+        _setFee(value, 0, 0);
+    }
+
     /// @dev Enable the mapping using the test-supplied preparation commitment.
     function enable(bytes32 asset, uint32 version, bytes32 proven) external {
         _enableAsset(sourceDomain, asset, version, proven);
@@ -107,8 +115,28 @@ contract AssetSourceFixture is GenericOutbox, LegacyDisposition {
 
 /// @dev Exercises production asset delivery and refunds with roots and storage evidence supplied by tests.
 contract AssetTargetFixture is GenericDelivery, LegacyDisposition {
+    /// @dev Apply a restriction through the same state transition as either Dispatcher.
+    function restrictMessage(bytes32 id, bool disabled) external {
+        _setMessageDisabled(id, disabled);
+    }
+
     // The fixture supplies trusted roots. GenericDelivery checks their identity and membership.
-    function _authenticateBatchRoot(bytes32, RootInput calldata) internal pure override {}
+    function _authenticateBatchRoot(bytes32 key, RootInput calldata input) internal override {
+        require(abi.decode(input.authenticationEvidence, (bytes32)) == input.identity.root, InvalidDelivery());
+        _certify(key, keccak256(input.authenticationEvidence));
+    }
+
+    /// @dev Use test-supplied commitments on first use and the production Dispatcher cache on replay.
+    function executeMessages(ExecutionBatch calldata batch) external nonReentrant {
+        _accrue(_deliverBatch(batch));
+    }
+
+    /// @dev Same contiguous range path used by the production Dispatchers.
+    function executeRange(RootInput calldata input, MessageRange calldata part) external nonReentrant {
+        bytes32 key = _identity(input.identity);
+        if (!authenticatedRoots[key].authenticated) _authenticateBatchRoot(key, input);
+        _accrue(_deliverRange(input.identity, part.envelopes, part.auxiliaryHashes));
+    }
 
     AssetMappingRegistry private immutable registry;
     L1BridgeEscrow private immutable escrow;
@@ -142,7 +170,12 @@ contract AssetTargetFixture is GenericDelivery, LegacyDisposition {
     function execute(RootIdentity calldata r, bytes calldata raw, bytes32[] calldata aux) external nonReentrant {
         _identity(r);
         (bool first, uint256 fee) = _deliver(r, raw, aux);
-        if (first) earned += fee;
+        if (first) _accrue(fee);
+    }
+
+    function _accrue(uint256 fee) private {
+        // The Ethereum Dispatcher discards the delivery fee. The source already collected it.
+        if (sourceDirection == B.Direction.EthereumToMetis) earned += fee;
     }
 
     /// @dev Run the shared principal refund against the test's remote storage root.
@@ -206,14 +239,21 @@ contract TransferFeeFixture is ERC20 {
 
 abstract contract AssetLifecycleFixture is Test {
     function _deliver(AssetSourceFixture source, AssetTargetFixture target, bytes memory raw) internal {
+        (GenericDelivery.RootIdentity memory r, bytes32[] memory aux) = _deliveryProof(source, raw);
+        target.execute(r, raw, aux);
+    }
+
+    function _deliveryProof(AssetSourceFixture source, bytes memory raw)
+        internal
+        view
+        returns (GenericDelivery.RootIdentity memory r, bytes32[] memory aux)
+    {
         B.Envelope memory e = abi.decode(raw, (B.Envelope));
         (bytes32 root, uint64 count, uint64 capacity) = source.checkpointFor(e.sourceDomain);
         bytes32 instance = source.outboxInstance();
-        GenericDelivery.RootIdentity memory r =
-            GenericDelivery.RootIdentity(e.sourceDomain, instance, 1, capacity, 0, 0, count, count, root);
-        bytes32[] memory aux = new bytes32[](32);
+        r = GenericDelivery.RootIdentity(e.sourceDomain, instance, 1, capacity, 0, 0, count, count, root);
+        aux = new bytes32[](32);
         for (uint256 i = 1; i < 32; ++i) aux[i] = Hashes.efficientKeccak256(aux[i - 1], aux[i - 1]);
-        target.execute(r, raw, aux);
     }
 
     // Two-key storage trie containing the actual terminal and entitlement words.
@@ -223,8 +263,8 @@ abstract contract AssetLifecycleFixture is Test {
         returns (bytes32 root, EntitlementProof memory proof)
     {
         return _twoLeaves(
-            keccak256(abi.encode(outcomeSlot(id))),
-            uint256(vm.load(address(target), outcomeSlot(id))),
+            keccak256(abi.encode(messageStatusSlot(id))),
+            uint256(vm.load(address(target), messageStatusSlot(id))),
             keccak256(abi.encode(entitlementSlot(id))),
             uint256(vm.load(address(target), entitlementSlot(id)))
         );
@@ -259,7 +299,7 @@ abstract contract AssetLifecycleFixture is Test {
         root = keccak256(proof.terminal[0]);
     }
 
-    function _node(bytes memory key, bytes memory value) private pure returns (bytes memory) {
+    function _node(bytes memory key, bytes memory value) internal pure returns (bytes memory) {
         bytes[] memory fields = new bytes[](2);
         fields[0] = RLP.encode(key);
         fields[1] = RLP.encode(value);
@@ -270,7 +310,7 @@ abstract contract AssetLifecycleFixture is Test {
         return uint8(key[pos / 2]) >> (pos % 2 == 0 ? 4 : 0) & 15;
     }
 
-    function _path(bytes32 key, uint256 start, uint256 end, bool leaf) private pure returns (bytes memory path) {
+    function _path(bytes32 key, uint256 start, uint256 end, bool leaf) internal pure returns (bytes memory path) {
         uint256 n = end - start;
         path = new bytes(1 + n / 2);
         path[0] = bytes1(uint8((leaf ? 2 : 0) + n % 2) << 4);
@@ -297,6 +337,7 @@ contract FreshERC20BridgeTest is AssetLifecycleFixture {
     BridgedERC20 private representation;
     ERC20Mapping private mappingConfig;
     bytes32 private asset;
+    bytes private l1Args;
     address private constant refundRecipient = address(0x900);
     uint256 private constant amount = 123456789;
 
@@ -353,13 +394,24 @@ contract FreshERC20BridgeTest is AssetLifecycleFixture {
         deployCodeTo("AssetSourceFixture", abi.encode(e2m, l1Registry, escrow), address(hub));
         deployCodeTo("AssetSourceFixture", abi.encode(m2e, l2Registry, escrow), address(outbox));
         deployCodeTo("AssetTargetFixture", abi.encode(e2m, l2Registry, escrow), address(l2));
-        deployCodeTo("AssetTargetFixture", abi.encode(m2e, l1Registry, escrow), address(l1));
+        l1Args = abi.encode(m2e, l1Registry, escrow);
         l1Registry.register(mappingConfig);
         l2Registry.register(mappingConfig);
-        l1.prepare(asset, 1);
+        deployCodeTo(
+            "TransparentUpgradeableProxy.sol:TransparentUpgradeableProxy",
+            abi.encode(deployCode("AssetTargetFixture", l1Args), address(this), abi.encodeCall(l1.prepare, (asset, 1))),
+            address(l1)
+        );
         l2.prepare(asset, 1);
         hub.enable(asset, 1, l2Registry.route(asset, 1).commitment);
         outbox.enable(asset, 1, l1Registry.route(asset, 1).commitment);
+    }
+
+    function _upgradeReceiver() private {
+        address admin = address(uint160(uint256(vm.load(address(l1), ERC1967Utils.ADMIN_SLOT))));
+        address replacement = deployCode("AssetTargetFixture", l1Args);
+        ProxyAdmin(admin).upgradeAndCall(ITransparentUpgradeableProxy(address(l1)), replacement, "");
+        assertEq(address(uint160(uint256(vm.load(address(l1), ERC1967Utils.IMPLEMENTATION_SLOT)))), replacement);
     }
 
     function _send(AssetSourceFixture source) private returns (bytes memory raw, bytes32 id) {
@@ -550,7 +602,7 @@ contract FreshERC20BridgeTest is AssetLifecycleFixture {
         _deliver(hub, l2, deposit);
         _deliver(hub, l2, deposit);
         assertEq(l2.earned(), 13);
-        assertEq(uint256(l2.outcomes(id)), uint256(Outcome.Succeeded));
+        assertEq(uint256(l2.messageStatus(id)), uint256(MessageState.Status.Succeeded));
         assertEq(representation.balanceOf(address(this)), amount);
         assertEq(representation.totalSupply(), amount);
         representation.approve(mappingConfig.l2Adapter, amount);
@@ -568,9 +620,133 @@ contract FreshERC20BridgeTest is AssetLifecycleFixture {
         assertEq(original.balanceOf(address(escrow)), 0);
     }
 
-    function testRetiredDepositRefundAndReplay() external {
+    function testDisabledAssetInBothDirectionsAcrossRangesAndRoots() external {
+        original.approve(address(escrow), 2 * amount);
+        _deliverPair(hub, l2, ERC20(address(representation)));
+        representation.approve(address(outbox), 2 * amount);
+        _deliverPair(outbox, l1, original);
+        assertEq(original.balanceOf(address(escrow)), 0);
+        assertEq(representation.totalSupply(), 0);
+    }
+
+    function _deliverPair(AssetSourceFixture source, AssetTargetFixture target, ERC20 token) private {
+        (bytes memory a, bytes32 idA) = _send(source);
+        (GenericDelivery.RootIdentity memory first, bytes32[] memory siblings) = _deliveryProof(source, a);
+        source.setBaseFee(29);
+        (bytes memory b, bytes32 idB) = _send(source);
+        (GenericDelivery.RootIdentity memory both, bytes32[] memory second) = _deliveryProof(source, b);
+        second[0] = B.leaf(a);
+        uint256 beforeBalance = token.balanceOf(address(this));
+        target.restrictMessage(idA, true);
+        for (uint256 mode; mode < 2; ++mode) {
+            uint256 snapshot = vm.snapshotState();
+            GenericDelivery.ExecutionBatch memory batch;
+            batch.roots = new GenericDelivery.RootInput[](mode + 1);
+            batch.ranges = new GenericDelivery.MessageRange[](mode + 1);
+            batch.roots[mode] = GenericDelivery.RootInput(both, abi.encode(both.root));
+            if (mode == 0) {
+                bytes[] memory raws = new bytes[](2);
+                (raws[0], raws[1]) = (a, b);
+                bytes32[] memory tail = new bytes32[](31);
+                for (uint256 i; i < 31; ++i) tail[i] = siblings[i + 1];
+                batch.ranges[0] = GenericDelivery.MessageRange(0, 0, raws, tail);
+            } else {
+                batch.roots[0] = GenericDelivery.RootInput(first, abi.encode(first.root));
+                bytes[] memory left = new bytes[](1);
+                bytes[] memory right = new bytes[](1);
+                left[0] = a;
+                right[0] = b;
+                batch.ranges[0] = GenericDelivery.MessageRange(0, 0, left, siblings);
+                batch.ranges[1] = GenericDelivery.MessageRange(1, 1, right, second);
+            }
+            batch.ranges[0].auxiliaryHashes[0] ^= bytes32(uint256(1));
+            vm.expectRevert(EpochIMT.InvalidRange.selector);
+            _submitPair(target, batch);
+            assertEq(uint8(target.messageStatus(idB)), 0);
+            assertEq(token.balanceOf(address(this)), beforeBalance);
+            batch.ranges[0].auxiliaryHashes[0] ^= bytes32(uint256(1));
+            _submitPair(target, batch);
+            for (uint256 i; i < batch.roots.length; ++i) batch.roots[i].authenticationEvidence = "";
+            _submitPair(target, batch);
+            assertEq(uint8(target.messageStatus(idA)), 3);
+            assertEq(uint8(target.messageStatus(idB)), 1);
+            assertEq(vm.load(address(target), entitlementSlot(idA)), 0);
+            assertEq(token.balanceOf(address(this)), beforeBalance + amount);
+            assertEq(target.earned(), address(target) == address(l2) ? 29 : 0);
+            target.restrictMessage(idA, false);
+            _submitPair(target, batch);
+            _submitPair(target, batch);
+            assertEq(uint8(target.messageStatus(idA)), 1);
+            assertEq(token.balanceOf(address(this)), beforeBalance + 2 * amount);
+            assertEq(target.earned(), address(target) == address(l2) ? 42 : 0);
+            if (mode == 0) assertTrue(vm.revertToState(snapshot));
+        }
+    }
+
+    function _submitPair(AssetTargetFixture target, GenericDelivery.ExecutionBatch memory batch) private {
+        if (batch.roots.length == 1) target.executeRange(batch.roots[0], batch.ranges[0]);
+        else target.executeMessages(batch);
+    }
+
+    function testAssetDeliveryErrorsRemainRetryableAfterRelease() external {
         original.approve(address(escrow), amount);
         (bytes memory raw, bytes32 id) = _send(hub);
+        (GenericDelivery.RootIdentity memory root, bytes32[] memory aux) = _deliveryProof(hub, raw);
+        l2.restrictMessage(id, true);
+        l2.execute(root, raw, aux);
+        assertEq(representation.totalSupply(), 0);
+        l2.restrictMessage(id, false);
+        vm.mockCallRevert(
+            address(representation), abi.encodeWithSelector(representation.mintBridgeAsset.selector), hex"abcd"
+        );
+        vm.expectRevert(bytes(hex"abcd"));
+        l2.execute(root, raw, aux);
+        assertEq(uint8(l2.messageStatus(id)), 0);
+        assertEq(l2.earned(), 0);
+        assertEq(vm.load(address(l2), entitlementSlot(id)), 0);
+        vm.clearMockedCalls();
+        l2.execute(root, raw, aux);
+        assertEq(representation.totalSupply(), amount);
+        assertEq(l2.earned(), 13);
+
+        representation.approve(address(outbox), amount);
+        (raw, id) = _send(outbox);
+        (root, aux) = _deliveryProof(outbox, raw);
+        l1.restrictMessage(id, true);
+        l1.execute(root, raw, aux);
+        assertEq(original.balanceOf(address(escrow)), amount);
+        l1.restrictMessage(id, false);
+        deal(address(original), address(escrow), 0);
+        vm.expectRevert();
+        l1.execute(root, raw, aux);
+        assertEq(uint8(l1.messageStatus(id)), 0);
+        assertEq(vm.load(address(l1), entitlementSlot(id)), 0);
+        assertEq(escrow.lockedPrincipal(address(original)), amount);
+        deal(address(original), address(escrow), amount);
+        l1.execute(root, raw, aux);
+        assertEq(uint8(l1.messageStatus(id)), 1);
+        assertEq(escrow.lockedPrincipal(address(original)), 0);
+    }
+
+    function testRetiredDepositRefundAndReplay() external {
+        _retiredDepositRefundAndReplay(false);
+    }
+
+    function testDisabledRetiredDepositRefundAndReplay() external {
+        _retiredDepositRefundAndReplay(true);
+    }
+
+    function _retiredDepositRefundAndReplay(bool disabled) private {
+        original.approve(address(escrow), amount);
+        (bytes memory raw, bytes32 id) = _send(hub);
+        if (disabled) {
+            l2.restrictMessage(id, true);
+            _deliver(hub, l2, raw);
+            assertEq(uint8(l2.messageStatus(id)), 3);
+            assertEq(vm.load(address(l2), entitlementSlot(id)), bytes32(0));
+            assertEq(l2.earned(), 0);
+            assertEq(original.balanceOf(address(escrow)), amount);
+        }
         bytes32 domain = hub.sourceDomain();
         bytes32 commitment = l1Registry.route(asset, 1).commitment;
         hub.close(asset, 1, 0);
@@ -583,7 +759,7 @@ contract FreshERC20BridgeTest is AssetLifecycleFixture {
         l2.pause();
         vm.warp(block.timestamp + 30 days);
         _deliver(hub, l2, raw);
-        assertEq(uint256(l2.outcomes(id)), uint256(Outcome.None));
+        assertEq(uint256(l2.messageStatus(id)), disabled ? 3 : 0);
         assertEq(vm.load(address(l2), entitlementSlot(id)), bytes32(0));
         assertEq(l2.earned(), 0);
         RefundEntitlement memory entitlement =
@@ -602,8 +778,12 @@ contract FreshERC20BridgeTest is AssetLifecycleFixture {
         _deliver(hub, l2, raw);
         assertEq(l2.earned(), 13);
         assertEq(representation.totalSupply(), 0);
-        assertEq(uint256(l2.outcomes(id)), uint256(Outcome.FailedFinal));
+        assertEq(uint256(l2.messageStatus(id)), uint256(MessageState.Status.Failed));
         assertEq(vm.load(address(l2), entitlementSlot(id)), refundCommitment(entitlement));
+        assertEq(l2.retirementCutoff(asset, 1), 1);
+        vm.expectRevert(MessageState.MessageAlreadyTerminal.selector);
+        l2.restrictMessage(id, false);
+        _rejectInvalidRefund(l1, raw, entitlement);
         (bytes32 root, EntitlementProof memory proof) = _opening(l2, id);
         entitlement.refundRecipient = address(this);
         vm.expectRevert(GenericOutbox.InvalidSend.selector);
@@ -620,17 +800,38 @@ contract FreshERC20BridgeTest is AssetLifecycleFixture {
         assertTrue(l1.refundPaid(id));
         assertEq(original.balanceOf(refundRecipient), amount);
         assertEq(original.balanceOf(address(escrow)), 0);
+        if (disabled) {
+            _upgradeReceiver();
+            assertTrue(l1.refundPaid(id));
+            assertTrue(l1.deliveryPaused());
+        }
         vm.expectRevert(GenericDelivery.InvalidDelivery.selector);
         l1.refund(raw, entitlement, root, proof);
         assertEq(original.balanceOf(refundRecipient), amount);
     }
 
     function testRetiredWithdrawalRestoresOnlyOriginalBurn() external {
+        _retiredWithdrawalRestoresOnlyOriginalBurn(false);
+    }
+
+    function testDisabledRetiredWithdrawalRestoresOnlyOriginalBurn() external {
+        _retiredWithdrawalRestoresOnlyOriginalBurn(true);
+    }
+
+    function _retiredWithdrawalRestoresOnlyOriginalBurn(bool disabled) private {
         original.approve(address(escrow), amount);
         (bytes memory deposit,) = _send(hub);
         _deliver(hub, l2, deposit);
         representation.approve(address(outbox), amount);
         (bytes memory raw, bytes32 id) = _send(outbox);
+        if (disabled) {
+            l1.restrictMessage(id, true);
+            _deliver(outbox, l1, raw);
+            assertEq(uint8(l1.messageStatus(id)), 3);
+            assertEq(vm.load(address(l1), entitlementSlot(id)), bytes32(0));
+            assertEq(l1.earned(), 0);
+            assertEq(original.balanceOf(address(escrow)), amount);
+        }
         _enableSuccessor();
         outbox.close(asset, 1, 2);
         bytes32 domain = outbox.sourceDomain();
@@ -648,14 +849,29 @@ contract FreshERC20BridgeTest is AssetLifecycleFixture {
             closure
         );
         _deliver(outbox, l1, raw);
-        assertEq(uint256(l1.outcomes(id)), uint256(Outcome.FailedFinal));
+        assertEq(uint256(l1.messageStatus(id)), uint256(MessageState.Status.Failed));
         assertEq(original.balanceOf(address(escrow)), amount);
         RefundEntitlement memory entitlement =
             RefundEntitlement(domain, id, asset, 1, amount, refundRecipient, outbox.sourceAssetCommitment(id), closure);
+        assertEq(l1.retirementCutoff(asset, 1), 1);
+        vm.expectRevert(MessageState.MessageAlreadyTerminal.selector);
+        l1.restrictMessage(id, false);
+        if (disabled) {
+            _upgradeReceiver();
+            assertEq(uint256(l1.messageStatus(id)), 2);
+            assertEq(vm.load(address(l1), entitlementSlot(id)), refundCommitment(entitlement));
+            assertEq(l1.retirementCutoff(asset, 1), 1);
+            assertFalse(l2.refundPaid(id));
+            vm.recordLogs();
+            _deliver(outbox, l1, raw);
+            assertEq(vm.getRecordedLogs().length, 0);
+            assertEq(l1.earned(), 0);
+        }
+        _rejectInvalidRefund(l2, raw, entitlement);
         (bytes32 root, EntitlementProof memory proof) = _opening(l1, id);
         (bytes32 wrongRoot, EntitlementProof memory wrong) = _twoLeaves(
-            keccak256(abi.encode(outcomeSlot(id))),
-            uint256(Outcome.Succeeded),
+            keccak256(abi.encode(messageStatusSlot(id))),
+            uint256(MessageState.Status.Succeeded),
             keccak256(abi.encode(entitlementSlot(id))),
             uint256(refundCommitment(entitlement))
         );
@@ -668,6 +884,49 @@ contract FreshERC20BridgeTest is AssetLifecycleFixture {
         assertEq(original.balanceOf(address(escrow)), amount);
         vm.expectRevert(GenericDelivery.InvalidDelivery.selector);
         l2.refund(raw, entitlement, root, proof);
+    }
+
+    function _rejectInvalidRefund(AssetTargetFixture payer, bytes memory raw, RefundEntitlement memory entitlement)
+        private
+    {
+        bytes32 id = entitlement.messageID;
+        bytes32 terminal = keccak256(abi.encode(keccak256(abi.encode(id, uint256(0)))));
+        bytes32 key = keccak256(abi.encode(entitlementSlot(id)));
+        // A one-leaf trie proves Failed and non-membership of the entitlement
+        // against exactly the same storage root in both directions.
+        bytes[] memory leaf = new bytes[](1);
+        leaf[0] = _node(_path(terminal, 0, 64, true), RLP.encode(uint256(2)));
+        bytes32 root = keccak256(leaf[0]);
+        EntitlementProof memory proof = EntitlementProof(leaf, leaf);
+        vm.expectRevert(GenericOutbox.InvalidSend.selector);
+        payer.refund(raw, entitlement, root, proof);
+        assertFalse(payer.refundPaid(id));
+        (root, proof) = _twoLeaves(terminal, 3, key, uint256(refundCommitment(entitlement)));
+        vm.expectRevert(GenericOutbox.InvalidSend.selector);
+        payer.refund(raw, entitlement, root, proof);
+        (root, proof) = _twoLeaves(terminal, 2, key, 1);
+        vm.expectRevert(GenericOutbox.InvalidSend.selector);
+        payer.refund(raw, entitlement, root, proof);
+
+        // Even a matching proof cannot rewrite the source amount or recipient.
+        entitlement.amount++;
+        (root, proof) = _twoLeaves(terminal, 2, key, uint256(refundCommitment(entitlement)));
+        vm.expectRevert(GenericOutbox.InvalidSend.selector);
+        payer.refund(raw, entitlement, root, proof);
+        entitlement.amount--;
+        entitlement.refundRecipient = address(this);
+        (root, proof) = _twoLeaves(terminal, 2, key, uint256(refundCommitment(entitlement)));
+        vm.expectRevert(GenericOutbox.InvalidSend.selector);
+        payer.refund(raw, entitlement, root, proof);
+        entitlement.refundRecipient = refundRecipient;
+
+        B.Envelope memory generic = abi.decode(raw, (B.Envelope));
+        generic.messageType = B.MessageType.GenericCall;
+        generic.payload = abi.encode(B.GenericCall(address(this), "", generic.sourceFee.serviceGasUnits));
+        (root, proof) = _twoLeaves(terminal, 2, key, uint256(refundCommitment(entitlement)));
+        vm.expectRevert(B.InvalidEnvelope.selector);
+        payer.refund(abi.encode(generic), entitlement, root, proof);
+        assertFalse(payer.refundPaid(id));
     }
 
     function _enableSuccessor() private {
@@ -823,7 +1082,7 @@ contract FreshERC20BridgeTest is AssetLifecycleFixture {
         );
         l2.retire(b, vm.load(address(hub), closureSlot(domain, asset, 1)));
         _deliver(hub, l2, raw);
-        assertEq(uint256(l2.outcomes(id)), uint256(Outcome.Succeeded));
+        assertEq(uint256(l2.messageStatus(id)), uint256(MessageState.Status.Succeeded));
         assertEq(vm.load(address(l2), entitlementSlot(id)), bytes32(0));
         assertEq(representation.totalSupply(), amount);
     }

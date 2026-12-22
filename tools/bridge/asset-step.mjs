@@ -446,6 +446,16 @@ export async function assetStep({
     );
     if (!eth) assert.equal(await readL1Token(address), before - delivered - pending);
     assert.equal(await read(l1, "L1BridgeEscrow", cfg.l1Escrow, "totalLockedFeeWei"), fees);
+    if (metis) {
+      // Keep the second deposit outstanding across the first solvency checkpoint.
+      const pendingID = (await events(l1, "L1BridgeHub", cfg.l1Hub, "MessageAppended")).at(-1).args
+        .messageID;
+      await sign(
+        3,
+        a.L2BridgeDispatcher,
+        calldata("L2BridgeDispatcher", "setMessageDisabled", [pendingID, true]),
+      );
+    }
     save("asset-locked.json", {
       block: closed.blockHash,
       before,
@@ -477,11 +487,11 @@ export async function assetStep({
         [3, failedResult, 2],
       ]) {
         assert.equal(sourceLogs[position].args.messageID, result.Message);
-        assert.equal(result.Outcome, outcome);
+        assert.equal(result.Status, outcome);
       }
       assert.equal(BigInt(genericResult.EarnedWei), BigInt(baseline.genericFee));
       assert.equal(
-        await read(l2, "L2BridgeDispatcher", a.L2BridgeDispatcher, "outcomes", [
+        await read(l2, "L2BridgeDispatcher", a.L2BridgeDispatcher, "messageStatus", [
           sourceLogs[2].args.messageID,
         ]),
         0,
@@ -571,6 +581,12 @@ export async function assetStep({
     const tx = cli("prepare-send", "m2e", "asset", asset, "2", "1", address, m.LiquidRecipient);
     await sign(3, tx.to, tx.data, BigInt(tx.value));
   } else if (action === "asset-retire") {
+    if (metis) {
+      // The pending withdrawal remains a liability until its proven retirement is refunded.
+      const pendingID = (await events(l2, "L2Outbox", a.L2Outbox, "MessageAppended")).at(-1).args
+        .messageID;
+      await sendL1("L1BridgeDispatcher", cfg.l1Dispatcher, "setMessageDisabled", [pendingID, true]);
+    }
     const [
       {
         args: { boundary },

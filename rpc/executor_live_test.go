@@ -378,21 +378,21 @@ func checkExecutorDelivery(t *testing.T, work, url string) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		want := scheduler.Succeeded
+		want := bridge.StatusSucceeded
 		if retired {
-			want = scheduler.FailedFinal
+			want = bridge.StatusFailed
 		}
 		if mixed && !retired && ((i == 0 && envelope.MessageType != bridge.AssetTransferKind) || (i > 0 && envelope.MessageType != bridge.GenericCallKind)) {
 			t.Fatal("mixed execution needs one asset and one Generic")
 		}
 		if i == 1 && !mixed || i == 2 && mixed {
-			want = scheduler.GenericFailedFinal
+			want = bridge.StatusFailed
 		}
 		wantEarned := envelope.SourceFee.AmountWei.String()
 		if mixed && !retired && i == 0 {
 			wantEarned = "0"
 		}
-		if settled.Message != commitments.MessageID || settled.Message != id || settled.Outcome != want || settled.EarnedWei != wantEarned || settled.ExecutionFeeWei != r.Included.ExecutionFee.String() || settled.DAFeeWei == "0" {
+		if settled.Message != commitments.MessageID || settled.Message != id || settled.Status != want || settled.EarnedWei != wantEarned || settled.ExecutionFeeWei != r.Included.ExecutionFee.String() || settled.DAFeeWei == "0" {
 			t.Fatal("wrong per-message outcome or fees", settled)
 		}
 		if retired {

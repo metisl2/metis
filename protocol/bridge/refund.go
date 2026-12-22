@@ -27,9 +27,12 @@ var refundMethod = abi.NewMethod("refund", "refund", abi.Function, "nonpayable",
 	{Type: abiType("tuple", field("terminal", "bytes[]"), field("entitlement", "bytes[]"))},
 }, nil)
 
-// DecodeEthereumRefund binds the original asset envelope and requested message
-// to the entitlement event. The L1 Dispatcher checks the underlying state proof.
-func DecodeEthereumRefund(id common.Hash, envelope, event []byte) (RefundEntitlement, error) {
+// DecodeRefund binds the canonical asset envelope and direction to the
+// entitlement event. The paying Dispatcher verifies the historical proof.
+func DecodeRefund(direction uint8, id common.Hash, envelope, event []byte) (RefundEntitlement, error) {
+	if direction != EthereumToMetis && direction != MetisToEthereum {
+		return RefundEntitlement{}, errors.New("invalid refund direction")
+	}
 	args := refundMethod.Inputs[1:2]
 	values, err := args.Unpack(event)
 	if err != nil {
@@ -44,7 +47,7 @@ func DecodeEthereumRefund(id common.Hash, envelope, event []byte) (RefundEntitle
 	if err != nil {
 		return RefundEntitlement{}, err
 	}
-	asset, ids, err := e.openAsset(EthereumToMetis, envelope, e.SourceFee.ServiceGasUnits)
+	asset, ids, err := e.openAsset(direction, envelope, e.SourceFee.ServiceGasUnits)
 	if err != nil {
 		return RefundEntitlement{}, err
 	}
@@ -54,10 +57,19 @@ func DecodeEthereumRefund(id common.Hash, envelope, event []byte) (RefundEntitle
 	return r, nil
 }
 
+// Commitment matches the destination's refundCommitment over the static tuple.
+func (r RefundEntitlement) Commitment() (common.Hash, error) {
+	raw, err := refundMethod.Inputs[1:2].Pack(r)
+	if err != nil {
+		return common.Hash{}, err
+	}
+	return crypto.Keccak256Hash(crypto.Keccak256([]byte("METIS_REFUND_ENTITLEMENT_V1")), raw), nil
+}
+
 // Slots returns the destination outcome and entitlement storage keys, in order.
 func (r RefundEntitlement) Slots() [2]common.Hash {
 	return [2]common.Hash{
-		crypto.Keccak256Hash(crypto.Keccak256([]byte("METIS_MESSAGE_OUTCOME_SLOT_V1")), r.MessageID[:]),
+		MessageStatusSlot(r.MessageID),
 		crypto.Keccak256Hash(crypto.Keccak256([]byte("METIS_REFUND_ENTITLEMENT_SLOT_V1")), r.MessageID[:]),
 	}
 }

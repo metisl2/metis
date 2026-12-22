@@ -8,6 +8,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
 
+	"github.com/metisl2/metis/protocol/bridge"
 	metisrpc "github.com/metisl2/metis/rpc"
 	"github.com/metisl2/metis/txmanager"
 )
@@ -24,11 +25,12 @@ func TestQueueSettlementIdentity(t *testing.T) {
 		{"block", func(r *receiptReport) { r.NetworkReceipt.BlockHash = common.Hash{9} }},
 		{"intent", func(r *receiptReport) { r.Record.ID = common.Hash{9} }},
 		{"message", func(r *receiptReport) { r.Record.Intent.Messages = []common.Hash{{9}} }},
-		{"missing outcome", func(r *receiptReport) { delete(r.Outcomes, id) }},
+		{"unknown status", func(r *receiptReport) { r.Statuses[id] = 4 }},
+		{"missing status", func(r *receiptReport) { delete(r.Statuses, id) }},
 		{"charge", func(r *receiptReport) { r.NetworkReceipt.DAFee = (*hexutil.Big)(big.NewInt(6)) }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			saved := receiptReport{Record: journal, NetworkReceipt: &metisrpc.FeeReceipt{TransactionHash: hash, BlockHash: block, DAFee: (*hexutil.Big)(big.NewInt(5)), TotalNetworkFee: (*hexutil.Big)(big.NewInt(15))}, Outcomes: map[common.Hash]*big.Int{id: big.NewInt(1)}}
+			saved := receiptReport{Record: journal, NetworkReceipt: &metisrpc.FeeReceipt{TransactionHash: hash, BlockHash: block, DAFee: (*hexutil.Big)(big.NewInt(5)), TotalNetworkFee: (*hexutil.Big)(big.NewInt(15))}, Statuses: map[common.Hash]bridge.MessageStatus{id: bridge.StatusSucceeded}}
 			if tc.change != nil {
 				tc.change(&saved)
 			}

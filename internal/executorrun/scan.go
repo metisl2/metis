@@ -439,11 +439,7 @@ func (round *scanRound) messageSettlement(ctx context.Context, nonce uint64, r t
 	if earned.Sign() != 0 && earned.Cmp(env.SourceFee.AmountWei) != 0 {
 		return nil, errors.New("fee ledger accrual differs from authenticated source fee")
 	}
-	outcome, err := scheduler.MessageOutcome(env.MessageType, result.Outcomes[id])
-	if err != nil {
-		return nil, err
-	}
-	return &scheduler.Settlement{Message: id, Transaction: r.Included.Hash, Block: r.Included.Block, Outcome: outcome, ExecutionFeeWei: r.Included.ExecutionFee.String(), DAFeeWei: result.NetworkReceipt.DAFee.ToInt().String(), EarnedWei: earned.String()}, nil
+	return &scheduler.Settlement{Message: id, Transaction: r.Included.Hash, Block: r.Included.Block, Status: result.Statuses[id], ExecutionFeeWei: r.Included.ExecutionFee.String(), DAFeeWei: result.NetworkReceipt.DAFee.ToInt().String(), EarnedWei: earned.String()}, nil
 }
 
 func (round *scanRound) reconcileMessage(ctx context.Context, item *scheduler.Due, domain common.Hash, env bridge.Envelope, commit bridge.Commitments) (bool, error) {
@@ -480,13 +476,13 @@ func (round *scanRound) reconcileMessage(ctx context.Context, item *scheduler.Du
 		return false, err
 	}
 	var again *time.Time
-	if settled.Outcome == scheduler.Unconsumed {
+	if !settled.Status.IsTerminal() {
 		again = &retry
 	}
 	if err = q.Update(domain, *item, again, nil, settled); err != nil {
 		return false, err
 	}
-	_, _ = fmt.Fprintf(w.out, "source nonce=%d outcome=%d earned=%s executionFee=%s daFee=%s\n", item.Nonce, settled.Outcome, settled.EarnedWei, settled.ExecutionFeeWei, settled.DAFeeWei)
+	_, _ = fmt.Fprintf(w.out, "source nonce=%d status=%d earned=%s executionFee=%s daFee=%s\n", item.Nonce, settled.Status, settled.EarnedWei, settled.ExecutionFeeWei, settled.DAFeeWei)
 	return true, nil
 }
 
@@ -592,15 +588,11 @@ func (round *scanRound) process(ctx context.Context, job candidate) (bool, error
 		return false, errors.New("indexed source nonce mismatch")
 	}
 
-	outcome, err := w.readWord(ctx, w.cfg.Dispatcher, outcomesSelector, commit.MessageID[:], view.Block.Hash())
+	state, err := w.dispatcherAt(view.Block.Hash()).MessageStatus(ctx, commit.MessageID)
 	if err != nil {
 		return false, err
 	}
-	state, err := scheduler.MessageOutcome(env.MessageType, outcome.Big())
-	if err != nil {
-		return false, err
-	}
-	if state != scheduler.Unconsumed && item.TransactionNonce == nil {
+	if state.IsTerminal() && item.TransactionNonce == nil {
 		if err = q.Update(domain, item, nil, nil, nil); err != nil {
 			return false, err
 		}

@@ -1,18 +1,29 @@
 // Resolve an operator's message ID from the approved Outboxes and current contract state.
 import { isHash, parseAbi } from "viem";
-import {
-  bridgeOutcome,
-  messageAppended,
-  parseBridgeReceipt,
-  waitingForDelivery,
-} from "@metisl2/sdk/wallet";
+import { deliveryState, messageAppended, parseBridgeReceipt } from "@metisl2/sdk/wallet";
+import { bridgeStatus, isTerminal } from "@metisl2/sdk/bridge";
 import { prepareRefund } from "@metisl2/sdk/refund";
 import { bridgeTreeID, discoverStaticExecution } from "@metisl2/sdk/static-execution";
 
 const contracts = parseAbi([
-  "function outcomes(bytes32 messageID) view returns (uint8)",
   "function latest() view returns ((uint64 blockNumber,uint64 timestamp,bytes32 blockHash,bytes32 stateRoot,bytes32 ethereumNetworkIdentity,bytes32 authenticationVersion))",
 ]);
+
+export function executionSummary(logs) {
+  let succeeded = 0;
+  for (const { args } of logs) {
+    if (!isTerminal(args.status)) throw Error("Unexpected MessageExecuted status");
+    if (args.status === bridgeStatus.succeeded) succeeded++;
+  }
+  const last = logs.at(-1);
+  return {
+    succeeded,
+    failed: logs.length - succeeded,
+    lastMessage: last?.args.messageID,
+    lastStatus: last?.args.status,
+    transaction: last?.transactionHash,
+  };
+}
 
 export async function messageStatus(id, pair, l1, l2, acceptedExecution) {
   if (!isHash(id)) throw Error("MESSAGE_ID must be a 32-byte hex hash");
@@ -44,24 +55,21 @@ export async function messageStatus(id, pair, l1, l2, acceptedExecution) {
     const instance = from.instance;
     if (instance.domain !== m?.sourceDomain)
       throw Error("Message does not belong to the approved source instance");
-    const outcome = await target.readContract({
-      address: to.dispatcher,
-      abi: contracts,
-      functionName: "outcomes",
-      args: [m.messageID],
-    });
+    const { status, waiting, blockHash, retirement } = await deliveryState({ target, to }, m);
     const result = {
       direction,
       messageID: m.messageID,
       sourceTransaction: log.transactionHash,
       sourceBlock: log.blockNumber,
       sourceNonce: m.sourceNonce,
-      outcome,
+      status,
+      targetBlock: blockHash,
+      retirement,
     };
-    if (outcome === bridgeOutcome.succeeded) return { ...result, stage: "succeeded" };
-    if (outcome === bridgeOutcome.genericFailedFinal)
+    if (status === bridgeStatus.succeeded) return { ...result, stage: "succeeded" };
+    if (status === bridgeStatus.failed && m.kind === "generic")
       return { ...result, stage: "generic-failed-final" };
-    if (outcome === bridgeOutcome.failedFinal) {
+    if (status === bridgeStatus.failed) {
       const refund = await prepareRefund(
         {
           source,
@@ -85,6 +93,15 @@ export async function messageStatus(id, pair, l1, l2, acceptedExecution) {
             : "waiting-for-refund-anchor";
       return { ...result, stage };
     }
+    if (waiting)
+      return {
+        ...result,
+        stage: {
+          disabled: "message-disabled",
+          paused: "delivery-paused",
+          target: "waiting-for-target-code",
+        }[waiting],
+      };
     if (inbound) {
       const origin = await l2.readContract({
         address: pair.l1Origin,
@@ -94,13 +111,8 @@ export async function messageStatus(id, pair, l1, l2, acceptedExecution) {
       if (origin.blockNumber < log.blockNumber)
         return { ...result, stage: "waiting-for-l1-origin", installedOrigin: origin.blockNumber };
     }
-    const waiting = await waitingForDelivery({ target, to }, m);
-    if (waiting)
-      return {
-        ...result,
-        stage: waiting === "paused" ? "delivery-paused" : "waiting-for-target-code",
-      };
-    if (inbound) return { ...result, stage: "waiting-for-executor" };
+    if (inbound)
+      return { ...result, stage: retirement ? "waiting-for-retirement" : "waiting-for-executor" };
     if (acceptedExecution < log.blockNumber)
       return { ...result, stage: "waiting-for-settlement", acceptedExecution };
     const capacity = BigInt(instance.capacity);
@@ -129,7 +141,7 @@ export async function messageStatus(id, pair, l1, l2, acceptedExecution) {
       );
       return {
         ...result,
-        stage: plan.transactions.length > 1 ? "ready-to-authenticate" : "ready-to-execute",
+        stage: retirement ? "ready-to-retire" : "ready-to-execute",
         rootRef: plan.rootRef,
       };
     } catch (err) {

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.39;
 
+import {MessageState} from "../contracts/shared/bridge/MessageState.sol";
+
 import {Bytes} from "@openzeppelin/contracts/utils/Bytes.sol";
 import {BridgeCodec} from "../contracts/shared/bridge/BridgeCodec.sol";
 import {Test} from "forge-std/Test.sol";
@@ -8,7 +10,7 @@ import {L1Origin} from "../contracts/l2/origin/L1Origin.sol";
 import {L2BridgeDispatcher} from "../contracts/l2/bridge/L2BridgeDispatcher.sol";
 import {L2FeeLedger} from "../contracts/l2/bridge/L2FeeLedger.sol";
 import {EpochIMT} from "../contracts/shared/proofs/EpochIMT.sol";
-import {Outcome} from "../contracts/shared/bridge/AssetRetirement.sol";
+
 import {GenericDelivery} from "../contracts/shared/bridge/GenericDelivery.sol";
 import {
     L2_BRIDGE_DISPATCHER,
@@ -50,6 +52,39 @@ contract BridgeRootCacheTest is Test {
         origins.setOrigin(latest);
     }
 
+    function testDispatcherOwnerHandoff() external {
+        string memory v = vm.readFile("../spec/testvectors/bridge/cache.json");
+        address owner = vm.parseJsonAddress(v, ".owner");
+        bytes32 id = vm.parseJsonBytes32(v, ".messageID");
+        install(v, owner);
+        address next = makeAddr("new owner");
+        vm.prank(owner);
+        dispatcher.transferOwnership(next);
+        _rejectControls(next, id);
+        vm.startPrank(next);
+        dispatcher.acceptOwnership();
+        dispatcher.setMessageDisabled(id, true);
+        dispatcher.pauseDelivery(true);
+        vm.stopPrank();
+        _rejectControls(owner, id);
+        assertEq(uint8(dispatcher.messageStatus(id)), 3);
+        assertTrue(dispatcher.deliveryPaused());
+    }
+
+    function _rejectControls(address account, bytes32 id) private {
+        bytes memory unauthorized = abi.encodeWithSignature("OwnableUnauthorizedAccount(address)", account);
+        bool disable = uint8(dispatcher.messageStatus(id)) == 0;
+        bool pause = !dispatcher.deliveryPaused();
+        vm.recordLogs();
+        vm.startPrank(account);
+        vm.expectRevert(unauthorized);
+        dispatcher.setMessageDisabled(id, disable);
+        vm.expectRevert(unauthorized);
+        dispatcher.pauseDelivery(pause);
+        vm.stopPrank();
+        assertEq(vm.getRecordedLogs().length, 0);
+    }
+
     function testWaitingRootSurvivesOriginEviction() external {
         string memory v = vm.readFile("../spec/testvectors/bridge/cache.json");
         address owner = vm.parseJsonAddress(v, ".owner");
@@ -62,6 +97,18 @@ contract BridgeRootCacheTest is Test {
         assertFalse(opened);
         assertTrue(vm.revertToState(beforeCache));
 
+        string memory vector = vm.readFile("../spec/testvectors/bridge/message-status.json");
+        bytes32 id = vm.parseJsonBytes32(vector, ".messageID");
+        bytes32 slot = vm.parseJsonBytes32(vector, ".slot");
+        assertEq(id, vm.parseJsonBytes32(v, ".messageID"));
+        assertEq(slot, keccak256(abi.encode(id, uint256(0))));
+        vm.expectRevert(abi.encodeWithSignature("OwnableUnauthorizedAccount(address)", address(this)));
+        dispatcher.setMessageDisabled(id, true);
+        vm.expectRevert(abi.encodeWithSignature("OwnableUnauthorizedAccount(address)", address(this)));
+        dispatcher.pauseDelivery(true);
+        vm.prank(owner);
+        dispatcher.setMessageDisabled(id, true);
+        assertEq(uint256(vm.load(address(dispatcher), slot)), vm.parseJsonUint(vector, ".status.disabled"));
         vm.prank(owner);
         dispatcher.pauseDelivery(true);
         invoke(delivery);
@@ -75,9 +122,23 @@ contract BridgeRootCacheTest is Test {
         vm.prank(owner);
         dispatcher.pauseDelivery(false);
         invoke(delivery);
+        assertEq(uint8(dispatcher.messageStatus(id)), 3);
+        assertEq(ledger.totalEarnedETHWei(), 0);
+        vm.prank(owner);
+        dispatcher.setMessageDisabled(id, false);
+        invoke(delivery);
+        vm.startPrank(owner);
+        vm.expectRevert(MessageState.MessageAlreadyTerminal.selector);
+        dispatcher.setMessageDisabled(id, true);
+        vm.expectRevert(MessageState.MessageAlreadyTerminal.selector);
+        dispatcher.setMessageDisabled(id, false);
+        vm.stopPrank();
+        assertEq(uint256(vm.load(address(dispatcher), slot)), vm.parseJsonUint(vector, ".status.succeeded"));
         uint256 fee = vm.parseJsonUint(v, ".fee");
         assertEq(ledger.totalEarnedETHWei(), fee);
-        assertEq(uint8(dispatcher.outcomes(vm.parseJsonBytes32(v, ".messageID"))), uint8(Outcome.Succeeded));
+        assertEq(
+            uint8(dispatcher.messageStatus(vm.parseJsonBytes32(v, ".messageID"))), uint8(MessageState.Status.Succeeded)
+        );
         invoke(delivery);
         assertEq(ledger.totalEarnedETHWei(), fee);
     }
@@ -111,12 +172,12 @@ contract BridgeRootCacheTest is Test {
         batch.ranges = new GenericDelivery.MessageRange[](1);
         batch.ranges[0] = GenericDelivery.MessageRange(0, message.sourceNonce, envelopes, aux);
         bytes32 id = vm.parseJsonBytes32(v, ".messageID");
-        assertEq(uint8(dispatcher.outcomes(id)), uint8(Outcome.None));
+        assertEq(uint8(dispatcher.messageStatus(id)), uint8(MessageState.Status.None));
         // First delivery of the same proof through the range and batch entries in independent states.
         uint256 beforeDelivery = vm.snapshotState();
         vm.prank(sender);
         dispatcher.executeRange(root, proof, envelopes, aux);
-        assertEq(uint8(dispatcher.outcomes(id)), uint8(Outcome.Succeeded));
+        assertEq(uint8(dispatcher.messageStatus(id)), uint8(MessageState.Status.Succeeded));
         assertEq(ledger.totalEarnedETHWei(), message.sourceFee.amountWei);
         assertTrue(vm.revertToState(beforeDelivery));
 
@@ -129,7 +190,7 @@ contract BridgeRootCacheTest is Test {
         vm.prank(sender);
         dispatcher.executeMessages(batch);
         assertEq(ledger.owner(), successor);
-        assertEq(uint8(dispatcher.outcomes(id)), uint8(Outcome.Succeeded));
+        assertEq(uint8(dispatcher.messageStatus(id)), uint8(MessageState.Status.Succeeded));
         assertEq(ledger.totalEarnedETHWei(), message.sourceFee.amountWei);
 
         batch.roots[0].authenticationEvidence = "";

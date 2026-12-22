@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.39;
 
+import {MessageState} from "../contracts/shared/bridge/MessageState.sol";
+
 import {AssetDisposition} from "../contracts/shared/bridge/AssetDisposition.sol";
 import {AssetMappingRegistry} from "../contracts/shared/bridge/AssetMappingRegistry.sol";
 import {SignedTransaction} from "./SignedTransaction.sol";
@@ -9,7 +11,7 @@ import {StdConstants} from "forge-std/StdConstants.sol";
 import {Vm} from "forge-std/Vm.sol";
 import {Hashes} from "@openzeppelin/contracts/utils/cryptography/Hashes.sol";
 import {BridgeCodec as B} from "../contracts/shared/bridge/BridgeCodec.sol";
-import {Outcome, entitlementSlot} from "../contracts/shared/bridge/AssetRetirement.sol";
+import {entitlementSlot} from "../contracts/shared/bridge/AssetRetirement.sol";
 import {GenericDelivery} from "../contracts/shared/bridge/GenericDelivery.sol";
 import {GenericCallerFactory} from "../contracts/shared/bridge/GenericCallerFactory.sol";
 import {IGenericDispatcher} from "../contracts/shared/bridge/GenericCaller.sol";
@@ -53,6 +55,11 @@ contract SourceFixture is GenericOutbox {
 
 /// @dev Generic destination fixture that validates root identity geometry with test-supplied roots.
 contract DeliveryFixture is GenericDelivery {
+    /// @dev Apply a restriction through the same state transition as either Dispatcher.
+    function restrictMessage(bytes32 id, bool disabled) external {
+        _setMessageDisabled(id, disabled);
+    }
+
     // The fixture supplies trusted roots. GenericDelivery checks their identity and membership.
     function _authenticateBatchRoot(bytes32, RootInput calldata) internal pure override {}
 
@@ -211,7 +218,7 @@ contract GenericDeliveryTest is SignedTransaction {
         bytes32[] memory aux = new bytes32[](32);
         for (uint256 i = 1; i < 32; ++i) aux[i] = Hashes.efficientKeccak256(aux[i - 1], aux[i - 1]);
         delivery.execute(r, abi.encode(e), aux);
-        assertEq(uint8(delivery.outcomes(oldID)), uint8(Outcome.Succeeded));
+        assertEq(uint8(delivery.messageStatus(oldID)), uint8(MessageState.Status.Succeeded));
         r.sourceDomain = foreign;
         vm.expectRevert(GenericDelivery.InvalidDelivery.selector);
         delivery.execute(r, abi.encode(e), aux);
@@ -226,7 +233,7 @@ contract GenericDeliveryTest is SignedTransaction {
         aux[0] = B.leaf(abi.encode(e));
         e.sourceNonce = 1;
         delivery.execute(r, abi.encode(e), aux);
-        assertEq(uint8(delivery.outcomes(nextID)), uint8(Outcome.Succeeded));
+        assertEq(uint8(delivery.messageStatus(nextID)), uint8(MessageState.Status.Succeeded));
         assertNotEq(factory.callerAddress(domain, address(this)), factory.callerAddress(foreign, address(this)));
         assertEq(delivery.earned(), 2 * fee);
     }
@@ -265,12 +272,21 @@ contract GenericDeliveryTest is SignedTransaction {
         vm.expectRevert(EpochIMT.InvalidRange.selector);
         delivery.executeRange(r, raws, aux);
         assertEq(delivery.earned(), 0);
-        assertEq(uint8(delivery.outcomes(ids[0])), uint8(Outcome.None));
+        assertEq(uint8(delivery.messageStatus(ids[0])), uint8(MessageState.Status.None));
         assertEq(factory.callerAddress(domain, address(this)).code.length, 0);
+        delivery.restrictMessage(ids[0], true);
+        vm.expectRevert(EpochIMT.InvalidRange.selector);
+        delivery.executeRange(r, raws, aux);
+        assertEq(uint8(delivery.messageStatus(ids[1])), 0);
         aux[30] = saved;
         delivery.executeRange(r, raws, aux);
-        assertEq(uint8(delivery.outcomes(ids[0])), uint8(Outcome.Succeeded));
-        assertEq(uint8(delivery.outcomes(ids[1])), uint8(Outcome.Succeeded));
+        assertEq(uint8(delivery.messageStatus(ids[0])), 3);
+        assertEq(uint8(delivery.messageStatus(ids[1])), 1);
+        assertEq(delivery.earned(), fee);
+        delivery.restrictMessage(ids[0], false);
+        delivery.executeRange(r, raws, aux);
+        assertEq(uint8(delivery.messageStatus(ids[0])), uint8(MessageState.Status.Succeeded));
+        assertEq(uint8(delivery.messageStatus(ids[1])), uint8(MessageState.Status.Succeeded));
         assertEq(delivery.earned(), 2 * fee);
         delivery.executeRange(r, raws, aux);
         assertEq(delivery.earned(), 2 * fee);
@@ -327,6 +343,13 @@ contract GenericDeliveryTest is SignedTransaction {
         // Struct assignment aliases memory; restore the preserved older branch.
         batch.ranges[1].rootIndex = 0;
         batch.ranges[1].auxiliaryHashes[0] = 0;
+        uint256 snapshot = vm.snapshotState();
+        delivery.restrictMessage(ids[1], true);
+        delivery.executeMessages(batch);
+        assertEq(uint8(delivery.messageStatus(ids[0])), 1);
+        assertEq(uint8(delivery.messageStatus(ids[1])), 3);
+        assertEq(delivery.earned(), fee);
+        assertTrue(vm.revertToState(snapshot));
         vm.recordLogs();
         delivery.executeMessages(batch);
         Vm.Log[] memory logs = vm.getRecordedLogs();
@@ -386,9 +409,9 @@ contract GenericDeliveryTest is SignedTransaction {
             batch.ranges[i] = part;
         }
         delivery.executeMessages(batch);
-        assertEq(uint8(delivery.outcomes(ids[0])), uint8(Outcome.Succeeded));
-        assertEq(uint8(delivery.outcomes(ids[1])), uint8(Outcome.None));
-        assertEq(uint8(delivery.outcomes(ids[2])), uint8(Outcome.Succeeded));
+        assertEq(uint8(delivery.messageStatus(ids[0])), uint8(MessageState.Status.Succeeded));
+        assertEq(uint8(delivery.messageStatus(ids[1])), uint8(MessageState.Status.None));
+        assertEq(uint8(delivery.messageStatus(ids[2])), uint8(MessageState.Status.Succeeded));
         assertEq(delivery.earned(), 2 * fee);
     }
 
@@ -417,7 +440,7 @@ contract GenericDeliveryTest is SignedTransaction {
         address caller = factory.callerAddress(domain, address(this));
         (bool delivered,) = address(delivery).call{gas: historicBudget}(input);
         assertFalse(delivered);
-        assertEq(uint8(delivery.outcomes(id)), uint8(Outcome.None));
+        assertEq(uint8(delivery.messageStatus(id)), uint8(MessageState.Status.None));
         assertEq(caller.code.length, 0);
         assertEq(token.allowance(caller, target), 0);
         assertEq(delivery.earned(), 0);
@@ -429,7 +452,7 @@ contract GenericDeliveryTest is SignedTransaction {
         for (uint256 i; i < 2; ++i) {
             // A funded replay must preserve the terminal failure from the empty-reservoir transaction.
             executeSigned(1, address(delivery), input, i == 0 ? 8_000_000 : fundedGasLimit);
-            assertEq(uint8(delivery.outcomes(id)), uint8(Outcome.GenericFailedFinal));
+            assertEq(uint8(delivery.messageStatus(id)), uint8(MessageState.Status.Failed));
             assertEq(delivery.earned(), fee);
             assertEq(token.allowance(caller, target), 0);
         }
@@ -437,7 +460,7 @@ contract GenericDeliveryTest is SignedTransaction {
         // Submit the identical envelope with state gas available before it has a terminal outcome.
         assertTrue(vm.revertToStateAndDelete(beforeDelivery));
         executeSigned(1, address(delivery), input, fundedGasLimit);
-        assertEq(uint8(delivery.outcomes(id)), uint8(Outcome.Succeeded));
+        assertEq(uint8(delivery.messageStatus(id)), uint8(MessageState.Status.Succeeded));
         assertEq(token.allowance(caller, target), 1);
         assertEq(delivery.earned(), fee);
     }
@@ -487,13 +510,13 @@ contract GenericDeliveryTest is SignedTransaction {
         delivery.execute(r, raw, aux);
         vm.etch(target, abi.encodePacked(hex"ef0100", implementation));
         delivery.execute(r, raw, aux);
-        assertEq(uint8(delivery.outcomes(id)), uint8(Outcome.None));
+        assertEq(uint8(delivery.messageStatus(id)), uint8(MessageState.Status.None));
         assertEq(vm.load(address(delivery), entitlementSlot(id)), bytes32(0));
         assertEq(delivery.earned(), 0);
         assertEq(factory.callerAddress(domain, address(this)).code.length, 0);
         vm.etch(implementation, hex"5f5f5260205ff3");
         delivery.execute(r, raw, aux);
-        assertEq(uint8(delivery.outcomes(id)), uint8(Outcome.Succeeded));
+        assertEq(uint8(delivery.messageStatus(id)), uint8(MessageState.Status.Succeeded));
         delivery.execute(r, raw, aux);
         assertEq(delivery.earned(), fee);
         assertFalse(delivery.activeMessageContext().active);
@@ -514,7 +537,7 @@ contract GenericDeliveryTest is SignedTransaction {
         aux[0] = firstLeaf;
         vm.etch(target, hex"5f5ffd");
         delivery.execute(r, raw, aux);
-        assertEq(uint8(delivery.outcomes(id)), uint8(Outcome.GenericFailedFinal));
+        assertEq(uint8(delivery.messageStatus(id)), uint8(MessageState.Status.Failed));
         assertEq(vm.load(address(delivery), entitlementSlot(id)), bytes32(0));
         delivery.execute(r, raw, aux);
         assertEq(delivery.earned(), source.locked());

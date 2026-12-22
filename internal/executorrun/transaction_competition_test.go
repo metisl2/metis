@@ -30,6 +30,19 @@ func (c *auctionClock) WaitUntil(ctx context.Context, when uint64) error {
 // worker batch remains at its original nonce when the worker restarts.
 func headAfterPublicDelivery(t *testing.T, img *genesis.Image, history string, delivery *protocol.Record, deliveryInput protocol.Input, publicHash common.Hash) *metisnode.Node {
 	t.Helper()
+	branch, install := deliveryFork(t, img, history, delivery)
+	install(deliveryInput.Transactions[0])
+	priced, err := branch.ExecutionChain().BlockFeeReceipts(branch.CurrentHeader())
+	if err != nil || len(priced) != 1 || priced[0].Receipt.TxHash != publicHash {
+		t.Fatal("expected only the public delivery at restart", err)
+	}
+	return branch
+}
+
+// Start at the real archived parent. Install independently signed intervening
+// transactions without changing the worker's pending nonce or the source roots.
+func deliveryFork(t *testing.T, img *genesis.Image, history string, delivery *protocol.Record) (*metisnode.Node, func(...[]byte)) {
+	t.Helper()
 	ctx := t.Context()
 	branchDir := t.TempDir()
 	if err := img.Install(branchDir); err != nil {
@@ -59,19 +72,27 @@ func headAfterPublicDelivery(t *testing.T, img *genesis.Image, history string, d
 		return signer
 	}
 	clock := auctionClock(delivery.Open.OpenTime)
-	public := protocol.Input{BidGwei: deliveryInput.BidGwei, Transactions: deliveryInput.Transactions[:1]}
-	block, err := restartNode.Produce(ctx, &clock, role(1), role(2), public)
-	if err != nil {
-		t.Fatal(err)
+	validator, sequencer := role(1), role(2)
+	return restartNode, func(transactions ...[]byte) {
+		t.Helper()
+		clock = max(clock, auctionClock(restartNode.Head().Time+1))
+		block, err := restartNode.Produce(ctx, &clock, validator, sequencer, protocol.Input{BidGwei: delivery.Winner.Bid.Amount, Transactions: transactions})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = restartNode.Import(ctx, block); err != nil {
+			t.Fatal(err)
+		}
+		priced, err := restartNode.ExecutionChain().BlockFeeReceipts(restartNode.CurrentHeader())
+		if err != nil || len(priced) != len(transactions) {
+			t.Fatal("missing delivery receipts", err)
+		}
+		for _, r := range priced {
+			if r.Receipt.Status != types.ReceiptStatusSuccessful {
+				t.Fatal("intervening transaction reverted", r.Receipt.TxHash)
+			}
+		}
 	}
-	if err = restartNode.Import(ctx, block); err != nil {
-		t.Fatal(err)
-	}
-	priced, err := restartNode.ExecutionChain().BlockFeeReceipts(restartNode.CurrentHeader())
-	if err != nil || len(priced) != 1 || priced[0].Receipt.Status != types.ReceiptStatusSuccessful || priced[0].Receipt.TxHash != publicHash {
-		t.Fatal("expected only the public delivery at restart", err)
-	}
-	return restartNode
 }
 
 // Compare a fresh mixed batch against the combined contract effects of the two competing receipts.

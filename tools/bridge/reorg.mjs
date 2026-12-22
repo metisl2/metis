@@ -199,7 +199,7 @@ async function check(label, id, paid) {
     assert.equal(await accepted(), id);
   }
   const [cached, digest] = await atBridge("authenticatedRoots", root);
-  const outcome = await atBridge("outcomes", message);
+  const outcome = await atBridge("messageStatus", message);
   assert.equal(cached, paid);
   assert.equal(outcome, paid ? 1 : 0);
   if (!paid) assert.equal(digest, zeroHash);
@@ -419,7 +419,7 @@ async function exerciseHistoricalRoot() {
   assert.equal(await prefix(2), activations[0].prefix);
   assert.equal(await accepted(), proof.acceptedID);
   assert.deepEqual(await atBridge("authenticatedRoots", root), [false, zeroHash]);
-  assert.equal(await atBridge("outcomes", message), 0);
+  assert.equal(await atBridge("messageStatus", message), 0);
   const balance = () => read("DevelopmentERC20", cfg.l1Token, "balanceOf", businessOwner.address);
   const locked = () => read("L1BridgeEscrow", cfg.l1Escrow, "lockedPrincipal", cfg.l1Token);
   const paid = await wait(send(dispatcher, delivery));
@@ -428,7 +428,7 @@ async function exerciseHistoricalRoot() {
   assert.equal(digest, keccak256(encodeAbiParameters(rootProofCodec, [proof])));
   const replay = await wait(send(dispatcher, delivery));
   assert.equal(replay.logs.length, 0);
-  assert.equal(await atBridge("outcomes", message), 1);
+  assert.equal(await atBridge("messageStatus", message), 1);
   if (asset) {
     assert.equal(await balance(), states[0].balance + 4566n);
     assert.equal(await locked(), states[0].liability - 4566n);

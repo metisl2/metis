@@ -19,6 +19,7 @@ import (
 
 	"github.com/metisl2/metis/executor/indexer"
 	"github.com/metisl2/metis/executor/scheduler"
+	"github.com/metisl2/metis/protocol/bridge"
 	"github.com/metisl2/metis/txmanager"
 )
 
@@ -28,6 +29,7 @@ type noCodeRPC struct {
 	target, delegate   common.Address
 	code, delegateCode hexutil.Bytes
 	paused, failRead   bool
+	disabled           bool
 }
 
 func (r *noCodeRPC) Call(_ context.Context, call struct{ Input hexutil.Bytes }, block rpc.BlockNumberOrHash) (hexutil.Bytes, error) {
@@ -40,7 +42,10 @@ func (r *noCodeRPC) Call(_ context.Context, call struct{ Input hexutil.Bytes }, 
 		if r.paused {
 			word[31] = 1
 		}
-	case bytes.HasPrefix(call.Input, crypto.Keccak256([]byte("outcomes(bytes32)"))[:4]):
+	case bytes.HasPrefix(call.Input, crypto.Keccak256([]byte("messageStatus(bytes32)"))[:4]):
+		if r.disabled {
+			word[31] = 3
+		}
 	default:
 		return nil, errors.New("unexpected dispatcher call")
 	}
@@ -64,7 +69,7 @@ func (r *noCodeRPC) GetCode(_ context.Context, addr common.Address, block rpc.Bl
 func TestNoCodeWaitPolicy(t *testing.T) {
 	ctx := t.Context()
 	domain := common.Hash{1}
-	msg := scheduler.Message{ID: common.Hash{2}, GenericTarget: common.Address{3}}
+	msg := scheduler.Message{MessageType: bridge.GenericCallKind, ID: common.Hash{2}, GenericTarget: common.Address{3}}
 	backend := &noCodeRPC{target: msg.GenericTarget, delegate: common.Address{4}}
 	server := rpc.NewServer()
 	defer server.Stop()
@@ -90,15 +95,16 @@ func TestNoCodeWaitPolicy(t *testing.T) {
 	}
 	wait := uint32(10)
 	for _, step := range []struct {
-		name                         string
-		blockTime                    uint64
-		code                         hexutil.Bytes
-		delegateCode                 hexutil.Bytes
-		paused, rpcFailure, reserved bool
-		wait                         *uint32
-		wantReady, observe, stop     bool
+		name                                   string
+		blockTime                              uint64
+		code                                   hexutil.Bytes
+		delegateCode                           hexutil.Bytes
+		paused, rpcFailure, reserved, disabled bool
+		wait                                   *uint32
+		wantReady, observe, stop               bool
 	}{
 		{name: "omitted duration", blockTime: 10},
+		{name: "disabled", blockTime: 15, wait: &wait, disabled: true},
 		{name: "paused", blockTime: 20, wait: &wait, paused: true},
 		{name: "failed RPC", blockTime: 30, wait: &wait, rpcFailure: true},
 		{name: "reserved", blockTime: 40, wait: &wait, reserved: true},
@@ -109,6 +115,7 @@ func TestNoCodeWaitPolicy(t *testing.T) {
 	} {
 		t.Log(step.name)
 		round.cfg.Indexed.NoCodeWaitSeconds = step.wait
+		backend.disabled = step.disabled
 		backend.code, backend.delegateCode, backend.paused, backend.failRead = step.code, step.delegateCode, step.paused, step.rpcFailure
 		round.view.Block = &types.Header{Number: big.NewInt(1), Time: step.blockTime}
 		backend.head = round.view.Block.Hash()
@@ -123,7 +130,7 @@ func TestNoCodeWaitPolicy(t *testing.T) {
 			item.TransactionNonce = new(uint64)
 		}
 		err = round.messageReady(ctx, round.view, msg)
-		if (err == nil) != step.wantReady || (errors.Is(err, errNoExecutableTarget) && round.waitForTarget(item)) != step.observe {
+		if errors.Is(err, errDisabled) != step.disabled || (err == nil) != step.wantReady || (errors.Is(err, errNoExecutableTarget) && round.waitForTarget(item)) != step.observe {
 			t.Fatal("unexpected scheduling decision", err)
 		}
 		if step.observe {

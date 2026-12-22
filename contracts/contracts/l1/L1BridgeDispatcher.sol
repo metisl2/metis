@@ -3,7 +3,6 @@ pragma solidity 0.8.39;
 import {AssetMappingRegistry} from "../shared/bridge/AssetMappingRegistry.sol";
 import {AssetDisposition} from "../shared/bridge/AssetDisposition.sol";
 import {
-    Outcome,
     RetirementBoundary,
     RefundEntitlement,
     EntitlementProof,
@@ -125,6 +124,13 @@ contract L1BridgeDispatcher is GenericDelivery, Ownable2StepUpgradeable {
         _prepareAsset(domain, asset, version);
     }
 
+    /// @notice As owner, block or restore ordinary delivery of a single unconsumed message.
+    /// @param id Message ID from the source Outbox.
+    /// @param disabled True to disable, false to allow ordinary delivery again.
+    function setMessageDisabled(bytes32 id, bool disabled) external nonReentrant onlyOwner {
+        _setMessageDisabled(id, disabled);
+    }
+
     /// @notice As owner, pause or resume ordinary delivery. Retirement entitlements and refunds remain available.
     /// @param paused True to pause delivery, false to resume.
     function pauseDelivery(bool paused) external onlyOwner {
@@ -176,7 +182,7 @@ contract L1BridgeDispatcher is GenericDelivery, Ownable2StepUpgradeable {
         require(e.messageType == B.MessageType.GenericCall, InvalidDelivery());
         (bool delivered,) = _deliverVerified(e, canonical.length);
         require(delivered, GenericNotDelivered());
-        require(outcomes(B.messageID(e)) == Outcome.Succeeded, GenericTargetFailed());
+        require(messageStatus[B.messageID(e)] == Status.Succeeded, GenericTargetFailed());
     }
 
     /// @notice Authenticate a root and attempt delivery of a contiguous range of Metis messages in order.

@@ -349,7 +349,7 @@ func archivedOriginEviction(t *testing.T, mode string, indexed bool) {
 	check(estimate(newProof.Data))
 	parent := n.Head().H
 	earned := func() *big.Int { return word(ledger, "totalEarnedETHWei()") }
-	outcome := func(id common.Hash) uint64 { return word(cfg.Dispatcher, "outcomes(bytes32)", id).Uint64() }
+	outcome := func(id common.Hash) uint64 { return word(cfg.Dispatcher, "messageStatus(bytes32)", id).Uint64() }
 	root := func(id common.Hash) (bool, common.Hash) {
 		v, e := get(cfg.Dispatcher, "authenticatedRoots(bytes32)", id)
 		check(e)

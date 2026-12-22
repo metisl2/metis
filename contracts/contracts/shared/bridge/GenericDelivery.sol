@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.39;
 
+import {MessageState} from "./MessageState.sol";
 import {StorageSlot} from "@openzeppelin/contracts/utils/StorageSlot.sol";
 import {ReentrancyGuardTransient} from "@openzeppelin/contracts/utils/ReentrancyGuardTransient.sol";
 import {NATIVE_METIS} from "./AssetMappingRegistry.sol";
@@ -14,11 +15,9 @@ import {
     RetirementBoundary,
     RefundEntitlement,
     EntitlementProof,
-    Outcome,
     boundaryID,
     principalCommitment,
     entitlementSlot,
-    outcomeSlot,
     refundCommitment
 } from "./AssetRetirement.sol";
 import {StateProof} from "../proofs/StateProof.sol";
@@ -49,7 +48,7 @@ function genericPreparationSlot(bytes32 domain) pure returns (bytes32) {
 /// @notice Delivers authenticated bridge messages, records permanent outcomes and pays source-side asset refunds.
 /// @dev After message validation, delivery skips recorded outcomes, ordinary delivery while paused, and Generic
 ///      targets without executable code. These skips leave the outcome and fees unchanged.
-abstract contract GenericDelivery is IGenericDispatcher, ReentrancyGuardTransient, AssetEndpoint {
+abstract contract GenericDelivery is MessageState, IGenericDispatcher, ReentrancyGuardTransient, AssetEndpoint {
     /// @dev Binds a root to its source domain, Outbox instance and epoch positions.
     struct RootIdentity {
         bytes32 sourceDomain;
@@ -118,10 +117,6 @@ abstract contract GenericDelivery is IGenericDispatcher, ReentrancyGuardTransien
     bool public deliveryPaused;
     /// @notice The delivery configuration, authentication, message range or refund is invalid.
     error InvalidDelivery();
-    /// @notice Emitted when a message first reaches a permanent outcome.
-    /// @param messageID Executed message identifier.
-    /// @param outcome Permanent outcome recorded by the dispatcher.
-    event MessageExecuted(bytes32 indexed messageID, Outcome outcome);
     /// @notice Records a root's first authentication evidence reference.
     /// @param identity Domain-separated root identity hash.
     /// @param firstEvidenceRef Commitment to the evidence used for first authentication.
@@ -303,7 +298,7 @@ abstract contract GenericDelivery is IGenericDispatcher, ReentrancyGuardTransien
         }
         B.GenericCall memory call = B.genericAction(e, sourceDirection, size);
         require(receivePrepared(e.sourceDomain), InvalidDelivery());
-        if (outcomes(id) != Outcome.None || deliveryPaused || !_executable(call.target)) return (false, 0);
+        if (messageStatus[id] != Status.None || deliveryPaused || !_executable(call.target)) return (false, 0);
         return _call(e, call, id);
     }
 
@@ -326,23 +321,13 @@ abstract contract GenericDelivery is IGenericDispatcher, ReentrancyGuardTransien
         // call independently guarantees the frozen target gas before invoking it.
         bool success = service.execute(id, a.target, a.data, a.targetGasLimit);
         delete context;
-        _setOutcome(id, success ? Outcome.Succeeded : Outcome.GenericFailedFinal);
+        _finishMessage(id, success ? Status.Succeeded : Status.Failed);
         return (true, e.sourceFee.amountWei);
     }
 
-    /// @notice Read the recorded permanent outcome for a source message.
-    /// @param id Message identifier.
-    /// @return Recorded terminal outcome, or None.
-    function outcomes(bytes32 id) public view returns (Outcome) {
-        return Outcome(StorageSlot.getUint256Slot(outcomeSlot(id)).value);
-    }
-
-    /// @dev Write the verified terminal outcome and emit the execution event.
-    function _setOutcome(bytes32 id, Outcome result) private {
-        StorageSlot.getUint256Slot(outcomeSlot(id)).value = uint256(result);
-        // Guarded delivery records the terminal outcome after the external operation completes.
-        // forge-lint: disable-next-line(reentrancy-events)
-        emit MessageExecuted(id, result);
+    /// @notice Exclusive source nonce for retirement, or zero if no message is eligible.
+    function retirementCutoff(bytes32 assetId, uint32 version) external view returns (uint64) {
+        return retired[sourceDomain][assetId][version].exclusiveNonce;
     }
 
     /// @notice Records the authenticated closure boundary used to retire receiving for an asset version.
@@ -381,7 +366,8 @@ abstract contract GenericDelivery is IGenericDispatcher, ReentrancyGuardTransien
         private
         returns (bool, uint256)
     {
-        if (outcomes(id) != Outcome.None) return (false, 0);
+        Status status = messageStatus[id];
+        if (isTerminal(status)) return (false, 0);
         RetirementCutoff memory b = retired[e.sourceDomain][a.assetId][a.mappingVersion];
         if (b.id != 0) {
             require(e.sourceNonce < b.exclusiveNonce, InvalidDelivery());
@@ -396,16 +382,16 @@ abstract contract GenericDelivery is IGenericDispatcher, ReentrancyGuardTransien
                 b.id
             );
             StorageSlot.getBytes32Slot(entitlementSlot(id)).value = refundCommitment(entitlement);
-            _setOutcome(id, Outcome.FailedFinal);
+            _finishMessage(id, Status.Failed);
             emit RefundEntitlementCreated(id, entitlement);
         } else {
-            if (deliveryPaused) return (false, 0);
+            if (deliveryPaused || status == Status.Disabled) return (false, 0);
             AssetOperation operation = a.direction == B.Direction.EthereumToMetis && route.assetType != NATIVE_METIS
                 ? AssetOperation.Mint
                 : AssetOperation.Release;
             _deliverPrincipal(_beginDisposition(e, a, route, operation));
             _finishDisposition();
-            _setOutcome(id, Outcome.Succeeded);
+            _finishMessage(id, Status.Succeeded);
         }
         return (true, e.sourceFee.amountWei);
     }

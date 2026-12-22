@@ -21,6 +21,34 @@ import (
 	"github.com/metisl2/metis/protocol/bridge"
 )
 
+func TestBridgeDispatcherLayout(t *testing.T) {
+	for _, name := range []string{"L1BridgeDispatcher", "L2BridgeDispatcher", "LegacyL2BridgeDispatcher"} {
+		file := strings.TrimPrefix(name, "Legacy") + ".sol"
+		artifact, err := jsonfile.Read[struct {
+			StorageLayout struct {
+				Storage []struct{ Label, Slot string }
+			}
+		}](filepath.Join("../contracts/out", file, name+".json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		slots := make(map[string]string)
+		for _, field := range artifact.StorageLayout.Storage {
+			slots[field.Label] = field.Slot
+		}
+		if slots["messageStatus"] != "0" {
+			t.Fatalf("%s status layout %v", name, slots)
+		}
+		if name == "L1BridgeDispatcher" {
+			if slots["outboxCodeHash"] != "10" {
+				t.Fatal(name, slots)
+			}
+		} else if slots["settlement"] != "11" || slots["sourceHub"] != "15" {
+			t.Fatal(name, slots)
+		}
+	}
+}
+
 func TestGenericBridgeGenesis(t *testing.T) {
 	authority, err := jsonfile.Read[l1source.Authority](authorityPath)
 	if err != nil {

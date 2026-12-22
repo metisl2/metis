@@ -28,6 +28,9 @@ import {
   assetKind,
   assetType,
   bridgeEnvelope,
+  bridgeStatus,
+  isTerminal,
+  type MessageStatus,
   messageIdentity,
   genericKind,
 } from "./bridge.ts";
@@ -59,12 +62,15 @@ export function isNativePrincipal(direction: Direction, assetType: number) {
   return assetType === (direction === "e2m" ? nativeETH : nativeMETIS);
 }
 
-export const bridgeOutcome = {
-  pending: 0,
-  succeeded: 1,
-  genericFailedFinal: 2,
-  failedFinal: 3,
-} as const;
+export async function readSendingPaused(client: PublicClient, address: Address, blockHash: Hash) {
+  return client.readContract({
+    address,
+    abi: outboxABI,
+    functionName: "sendingPaused",
+    blockHash,
+    requireCanonical: true,
+  });
+}
 
 export async function prepareAssetSend(
   client: PublicClient,
@@ -91,7 +97,7 @@ export async function prepareAssetSend(
   const inbound = input.direction === "e2m";
   const head = await client.getBlock();
   const fixed = { blockHash: head.hash, requireCanonical: true } as const;
-  const [[domain, mappingCommitment, quote], route] = await Promise.all([
+  const [[domain, mappingCommitment, quote], route, paused] = await Promise.all([
     client.readContract({
       address: input.outbox,
       abi: outboxABI,
@@ -115,7 +121,9 @@ export async function prepareAssetSend(
       ],
       ...fixed,
     }),
+    readSendingPaused(client, input.outbox, head.hash),
   ]);
+  if (paused) throw Error("Bridge sending is paused");
   if (
     mappingCommitment !== route.commitment ||
     (input.escrow && !isAddressEqual(input.escrow, route.l1Escrow))
@@ -146,18 +154,12 @@ export async function prepareAssetSend(
           ),
           ...fixed,
         });
-      const [paused, enabled, closure] = await Promise.all([
-        client.readContract({
-          address: input.outbox,
-          abi: outboxABI,
-          functionName: "sendingPaused",
-          ...fixed,
-        }),
+      const [enabled, closure] = await Promise.all([
         routeSlot("METIS_ASSET_SEND_ENABLED_V1"),
         routeSlot("METIS_ASSET_CLOSURE_SLOT_V1"),
       ]);
-      if (paused || enabled !== mappingCommitment || closure !== zeroHash)
-        throw Error("asset sending is paused, disabled or closed");
+      if (enabled !== mappingCommitment || closure !== zeroHash)
+        throw Error("asset sending is disabled or closed");
       approval = {
         to: route.token,
         value: 0n,
@@ -205,13 +207,20 @@ export async function prepareGenericSend(
   input: { outbox: Address; target: Address; data: Hex; targetGasLimit: bigint },
 ) {
   const args = [input.target, input.data, input.targetGasLimit] as const;
-  const [domain, fee, feeVersion, canonicalMessageBytes, serviceGasUnits] =
-    await client.readContract({
-      address: input.outbox,
-      abi: outboxABI,
-      functionName: "quoteGenericFee",
-      args,
-    });
+  const { hash: blockHash } = await client.getBlock();
+  const [[domain, fee, feeVersion, canonicalMessageBytes, serviceGasUnits], paused] =
+    await Promise.all([
+      client.readContract({
+        address: input.outbox,
+        abi: outboxABI,
+        functionName: "quoteGenericFee",
+        args,
+        blockHash,
+        requireCanonical: true,
+      }),
+      readSendingPaused(client, input.outbox, blockHash),
+    ]);
+  if (paused) throw Error("Bridge sending is paused");
   const transaction: BridgeTx = {
     to: input.outbox,
     value: fee,
@@ -353,54 +362,61 @@ export async function estimateWalletTransaction(
 }
 
 const dispatchABI = parseAbi([
-  "struct RetirementBoundary {bytes32 sourceDomain; bytes32 outboxInstanceId; bytes32 assetId; uint32 mappingVersion; bytes32 mappingCommitment; uint8 direction; uint64 closeSourceNonce;}",
-  "event AssetReceivingRetired(bytes32 indexed id,RetirementBoundary boundary)",
+  "function messageStatus(bytes32 messageID) view returns (uint8)",
   "function deliveryPaused() view returns (bool)",
+  "function retirementCutoff(bytes32 assetId,uint32 version) view returns (uint64)",
 ]);
-// A successful Dispatcher call may intentionally skip an undeliverable message.
-export async function waitingForDelivery(
-  r: { target: PublicClient; to: { dispatcher: Address; fromBlock: number } },
-  m: WalletMessage,
-): Promise<"paused" | "target" | undefined> {
-  const paused = await r.target.readContract({
+
+type Destination = { target: PublicClient; to: { dispatcher: Address } };
+
+export async function readMessageStatus(
+  r: Destination,
+  id: Hash,
+  blockHash: Hash,
+): Promise<MessageStatus> {
+  const status = await r.target.readContract({
     address: r.to.dispatcher,
     abi: dispatchABI,
-    functionName: "deliveryPaused",
+    functionName: "messageStatus",
+    args: [id],
+    blockHash,
+    requireCanonical: true,
   });
-  if (m.kind === "generic") {
-    if (paused) return "paused";
-    const code = await r.target.getCode({ address: m.generic.target });
-    if (!code || code === "0x") return "target";
-    if (code.length === 48 && code.startsWith("0xef0100")) {
-      const delegate = await r.target.getCode({ address: ("0x" + code.slice(8)) as Address });
-      if (!delegate || delegate === "0x") return "target";
-    }
-    return;
-  }
-  if (!paused) return;
-  // A retired asset can still be executed during a pause to create its refund entitlement.
-  const first = BigInt(r.to.fromBlock);
-  for (let end = await r.target.getBlockNumber(); end >= first;) {
-    const start = end - first >= 1023n ? end - 1023n : first;
-    const events = await r.target.getContractEvents({
-      address: r.to.dispatcher,
-      abi: dispatchABI,
-      eventName: "AssetReceivingRetired",
-      strict: true,
-      fromBlock: start,
-      toBlock: end,
+  if (status > bridgeStatus.disabled) throw Error("Unsupported bridge message status");
+  return status as MessageStatus;
+}
+
+export type DeliveryState = {
+  blockHash: Hash;
+  status: MessageStatus;
+  waiting?: "disabled" | "paused" | "target";
+  retirement?: boolean;
+};
+
+// Keep reversible restrictions separate from terminal results and from proof availability.
+export async function deliveryState(r: Destination, m: WalletMessage): Promise<DeliveryState> {
+  const { hash: blockHash } = await r.target.getBlock();
+  const fixed = { blockHash, requireCanonical: true } as const;
+  const dispatcher = { address: r.to.dispatcher, abi: dispatchABI, ...fixed };
+  const status = await readMessageStatus(r, m.messageID, blockHash);
+  const state = { status, blockHash };
+  if (isTerminal(status)) return state;
+  if (m.kind === "asset") {
+    const cutoff = await r.target.readContract({
+      ...dispatcher,
+      functionName: "retirementCutoff",
+      args: [m.asset.assetId, m.asset.mappingVersion],
     });
-    if (
-      events.some(
-        ({ args: { boundary } }) =>
-          boundary.sourceDomain === m.sourceDomain &&
-          boundary.assetId === m.asset.assetId &&
-          boundary.mappingVersion === m.asset.mappingVersion &&
-          m.sourceNonce < boundary.closeSourceNonce,
-      )
-    )
-      return;
-    end = start - 1n;
+    if (m.sourceNonce < cutoff) return { ...state, retirement: true };
   }
-  return "paused";
+  if (status === bridgeStatus.disabled) return { ...state, waiting: "disabled" };
+  if (await r.target.readContract({ ...dispatcher, functionName: "deliveryPaused" }))
+    return { ...state, waiting: "paused" };
+  if (m.kind === "generic") {
+    let code = await r.target.getCode({ address: m.generic.target, ...fixed });
+    if (code?.length === 48 && code.startsWith("0xef0100"))
+      code = await r.target.getCode({ address: ("0x" + code.slice(8)) as Address, ...fixed });
+    if (!code || code === "0x") return { ...state, waiting: "target" };
+  }
+  return state;
 }

@@ -333,16 +333,12 @@ if (action === "init") {
       functionName: "checkpoint",
     }),
   ]);
-  const last = logs.at(-1);
+  const { executionSummary, messageStatus } = await import("./bridge-message.mjs");
   const status = {
     ethereum: ethHead,
     metis: metisHead.H,
     accepted: accepted.consensusHeight,
-    e2m: {
-      delivered: logs.length,
-      lastMessage: last?.args.messageID,
-      transaction: last?.transactionHash,
-    },
+    e2m: executionSummary(logs),
     m2e: { outboxCount: checkpoint[1] },
     routesReady: existsSync(path("routes-ready")),
   };
@@ -398,7 +394,6 @@ if (action === "init") {
     ),
   );
   if (arg) {
-    const { messageStatus } = await import("./bridge-message.mjs");
     const pair = load("site/bridge-config.json").pairs[0];
     status.message = await messageStatus(arg, pair, l1, l2, accepted.executionHeight);
   }

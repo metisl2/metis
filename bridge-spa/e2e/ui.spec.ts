@@ -1,4 +1,4 @@
-import { expect, test } from "@playwright/test";
+import { expect, test, type Page } from "@playwright/test";
 import { readFileSync } from "node:fs";
 import {
   decodeAbiParameters,
@@ -117,6 +117,7 @@ test("built app recovers both messages, isolates deployments and supports inject
     }),
   );
   const txHash = h(72);
+  let disabled = true;
   let delivered = false;
   let unavailable = false;
   await page.route("**/rpc/*", (route) => {
@@ -168,10 +169,11 @@ test("built app recovers both messages, isolates deployments and supports inject
       },
       eth_getCode: "0x",
       eth_call:
-        params?.[0]?.data === toFunctionSelector("deliveryPaused()") ||
-        (!delivered && params?.[0]?.data?.endsWith(vectors[1].messageID.slice(2)))
+        params?.[0]?.data === toFunctionSelector("deliveryPaused()")
           ? h(0)
-          : h(1),
+          : !delivered && params?.[0]?.data?.endsWith(vectors[1].messageID.slice(2))
+            ? h(disabled ? 3 : 0)
+            : h(1),
     };
     return route.fulfill({ json: { jsonrpc: "2.0", id, result: results[method] } });
   });
@@ -223,6 +225,13 @@ test("built app recovers both messages, isolates deployments and supports inject
   ).toBeVisible();
   await page.getByLabel("Select message").selectOption(vectors[1].messageID);
   await expect(page.getByText(vectors[1].messageID, { exact: true })).toBeVisible();
+  await expect(page.getByText("This message is disabled")).toBeVisible();
+  await expect(page.getByRole("button", { name: "Execute on Ethereum" })).toHaveCount(0);
+  await page.getByRole("button", { name: "Switch to Chinese" }).click();
+  await expect(page.getByText("该消息已禁用")).toBeVisible();
+  await page.getByRole("button", { name: "Switch to English" }).click();
+  disabled = false;
+  await page.getByRole("button", { name: "Refresh" }).click();
   await expect(page.getByText("Waiting for executable target code")).toBeVisible();
   unavailable = true;
   await page.getByRole("button", { name: "Refresh" }).click();
@@ -247,6 +256,8 @@ test("re-quotes Generic on changed tariff, verifies wallet genesis, then saves t
   const txHash = h(111),
     account = addr(11);
   let feeVersion = 1,
+    pauseAfterSimulation = false,
+    sendingPaused = false,
     receiptReady = false;
   const instanceMessage = vectors[1];
   await page.route("**/bridge-config.json", (route) =>
@@ -263,7 +274,12 @@ test("re-quotes Generic on changed tariff, verifies wallet genesis, then saves t
       case "eth_getBlockByNumber":
         result = {
           number: "0x0",
-          hash: params[0] === "0x2" ? h(71) : h(chain),
+          hash:
+            params[0] === "0x2"
+              ? h(71)
+              : params[0] === "latest" && sendingPaused
+                ? h(73)
+                : h(chain),
           transactions: [],
           baseFeePerGas: "0x1",
         };
@@ -278,7 +294,16 @@ test("re-quotes Generic on changed tariff, verifies wallet genesis, then saves t
         result = "0x0";
         break;
       case "eth_call":
-        if (params[0].data === toFunctionSelector("maxTargetGas()")) {
+        if (params[0].data === toFunctionSelector("sendingPaused()"))
+          result = h(sendingPaused ? 1 : 0);
+        else if (
+          params[0].data.startsWith(
+            toFunctionSelector("sendGeneric(address,bytes,uint64,bytes32,uint64)"),
+          )
+        ) {
+          if (pauseAfterSimulation) sendingPaused = true;
+          result = "0x";
+        } else if (params[0].data === toFunctionSelector("maxTargetGas()")) {
           expect(chain).toBe(config.l1.chainId);
           expect(params[0].to).toBe(config.l1.outbox);
           result = toHex(160000, { size: 32 });
@@ -302,7 +327,8 @@ test("re-quotes Generic on changed tariff, verifies wallet genesis, then saves t
           ]);
         } else if (params[0].data.startsWith(toFunctionSelector("callerAddress(bytes32,address)")))
           result = h(10);
-        else if (params[0].data.startsWith(toFunctionSelector("outcomes(bytes32)"))) result = h(2);
+        else if (params[0].data.startsWith(toFunctionSelector("messageStatus(bytes32)")))
+          result = h(2);
         else result = "0x";
         break;
       case "eth_getTransactionReceipt":
@@ -429,6 +455,12 @@ test("re-quotes Generic on changed tariff, verifies wallet genesis, then saves t
   await expect(page.getByRole("alert")).toContainText("network changed");
   expect(await page.evaluate(() => sessionStorage.getItem("sent"))).toBeNull();
   await page.evaluate(() => sessionStorage.removeItem("bad-genesis"));
+  pauseAfterSimulation = true;
+  await confirm.click();
+  await expect(page.getByRole("alert")).toContainText("Bridge sending is paused");
+  expect(await page.evaluate(() => sessionStorage.getItem("rejected-signature"))).toBeNull();
+  pauseAfterSimulation = false;
+  sendingPaused = false;
   await confirm.click();
   await expect(page.getByRole("alert")).toContainText("rejected");
   expect(await page.evaluate(() => sessionStorage.getItem("sent"))).toBeNull();
@@ -501,6 +533,221 @@ test("ABI lookup uses the destination chain and a late response cannot replace m
   await expect(page.getByRole("combobox", { name: /Function/ })).toHaveCount(0);
 });
 
+async function installBridgeWallet(page: Page, account: string) {
+  await page.addInitScript(
+    ({ account, genesis, tx, retry }) => {
+      const provider = {
+        request: async ({ method, params }: { method: string; params?: { data: string }[] }) => {
+          if (method === "eth_accounts" || method === "eth_requestAccounts") return [account];
+          if (method === "eth_chainId") return "0x1";
+          if (method === "eth_getBlockByNumber")
+            return { number: "0x0", hash: genesis, transactions: [] };
+          if (method === "eth_sendTransaction") {
+            const next = sessionStorage.getItem("signedTransaction") ? retry : tx;
+            sessionStorage.setItem("signedTransaction", params![0].data);
+            return next;
+          }
+          throw Error(method);
+        },
+      };
+      window.addEventListener("eip6963:requestProvider", () =>
+        window.dispatchEvent(
+          new CustomEvent("eip6963:announceProvider", {
+            detail: { info: { uuid: "refund", name: "Bridge wallet" }, provider },
+          }),
+        ),
+      );
+    },
+    { account, genesis: h(1), tx: h(73), retry: h(74) },
+  );
+}
+
+function assetReceipt(v: (typeof vectors)[number], source: string, account: string) {
+  const log = {
+    address: addr(1),
+    blockNumber: "0x1",
+    blockHash: h(13),
+    transactionHash: source,
+    logIndex: "0x0",
+    transactionIndex: "0x0",
+    removed: false,
+    topics: encodeEventTopics({
+      abi: [messageAppended],
+      args: {
+        messageID: v.messageID,
+        sourceDomain: v.sourceDomain,
+        sourceNonce: BigInt(v.message.sourceNonce),
+      },
+    }),
+    data: encodeAbiParameters(parseAbiParameters("bytes"), [v.canonical]),
+  };
+  const receipt = {
+    status: "0x1",
+    logs: [log],
+    transactionHash: source,
+    blockHash: log.blockHash,
+    blockNumber: log.blockNumber,
+    transactionIndex: "0x0",
+    from: account,
+    to: addr(1),
+    type: "0x2",
+    cumulativeGasUsed: "0x1",
+    gasUsed: "0x1",
+    effectiveGasPrice: "0x1",
+    logsBloom: "0x",
+  };
+  return { log, receipt };
+}
+
+// Preserve the application, SDK status checks, simulation and wallet boundary.
+// Only proof discovery is stubbed to control what changes during confirmation.
+for (const change of ["disable", "pause", "retire"] as const)
+  test("recheck withdrawal before signing after " + change, async ({ page }) => {
+    const v = JSON.parse(
+      readFileSync(new URL("../../spec/testvectors/bridge/asset.json", import.meta.url), "utf8"),
+    )[1];
+    const source = h(72),
+      account = addr(12);
+    const { receipt } = assetReceipt(v, source, account);
+    let confirming = false,
+      changed = false;
+    await page.route("**/bridge-config.json", (route) =>
+      route.fulfill({
+        json: {
+          pairs: [
+            { ...config, l2: { ...config.l2, instance: { ...instance, domain: v.sourceDomain } } },
+          ],
+        },
+      }),
+    );
+    await page.route("**/assets/static-execution-*.js", (route) =>
+      route.fulfill({
+        contentType: "text/javascript",
+        body: `export const bridgeTreeID=()=>0,settlementRecord=[],discoverStaticExecution=async (url,client,to)=>{
+        await fetch('/proof');
+        return {transactions:[{to:to.dispatcher,data:'0x12345678',value:0n}]}
+      }`,
+      }),
+    );
+    await page.route("**/proof", (route) => {
+      if (confirming && change !== "pause") changed = true;
+      return route.fulfill({ body: "ok" });
+    });
+    await page.route("**/rpc/*", (route) => {
+      const { id, method, params } = route.request().postDataJSON();
+      const chain = Number(route.request().url().split("/").pop());
+      let result;
+      switch (method) {
+        case "eth_chainId":
+          result = toHex(chain);
+          break;
+        case "eth_getCode":
+          result = "0x01";
+          break;
+        case "eth_getBlockByNumber":
+          result = {
+            hash:
+              params[0] === "0x0" ? h(chain) : params[0] === "0x1" ? h(13) : h(changed ? 43 : 42),
+            number: "0x2a",
+            transactions: [],
+            baseFeePerGas: "0x1",
+          };
+          break;
+        case "eth_getTransactionReceipt":
+          result = params[0] === source ? receipt : null;
+          if (change === "disable" && params[0] === h(73)) {
+            // The Owner disables the ID again between signing and inclusion.
+            // The outer transaction commits without a MessageExecuted event.
+            changed = true;
+            result = {
+              ...receipt,
+              transactionHash: h(73),
+              blockNumber: "0x2b",
+              blockHash: h(43),
+              logs: [],
+            };
+          }
+          break;
+        case "eth_getTransactionByHash":
+          result = null;
+          break;
+        case "eth_estimateGas":
+          if (confirming && change === "pause") changed = true;
+          result = changed ? "0x10000" : "0x20000";
+          break;
+        case "eth_maxPriorityFeePerGas":
+        case "eth_getTransactionCount":
+          result = "0x1";
+          break;
+        case "eth_call": {
+          const data = params[0].data;
+          if (data.startsWith(toFunctionSelector("messageStatus(bytes32)")))
+            result = h(changed && change !== "pause" ? 3 : 0);
+          else if (data.startsWith(toFunctionSelector("retirementCutoff(bytes32,uint32)")))
+            result = h(changed && change === "retire" ? Number(v.message.sourceNonce) + 1 : 0);
+          else if (data.startsWith(toFunctionSelector("deliveryPaused()")))
+            result = h(changed && change !== "disable" ? 1 : 0);
+          else result = "0x";
+          break;
+        }
+        default:
+          throw Error(method);
+      }
+      return route.fulfill({ json: { id, jsonrpc: "2.0", result } });
+    });
+    await installBridgeWallet(page, account);
+    await page.goto("/");
+    const button = (name: string) => page.getByRole("button", { name, exact: true });
+    await page.locator("header").getByRole("button", { name: "Connect wallet" }).click();
+    await button("Bridge wallet").click();
+    await button("Activity").click();
+    await page.getByLabel("Source network").selectOption("m2e");
+    await page.getByLabel("Source transaction hash").fill(source);
+    await button("Import").click();
+    await button("Execute on Ethereum").click();
+    const confirm = button("Confirm in wallet");
+    await expect(confirm).toBeEnabled();
+    confirming = true;
+    await confirm.click();
+    if (change === "retire") {
+      await expect(page.getByText("State changed.", { exact: false })).toBeVisible();
+      await button("Close").click();
+      await button("Switch to Chinese").click();
+      await expect(button("生成退款凭证")).toBeVisible();
+      await expect(page.getByText(/证明可用后请在源链领取本金/)).toBeVisible();
+      await button("Switch to English").click();
+      await button("Create refund entitlement").click();
+      await expect(page.getByRole("dialog")).toContainText(
+        "Claim the principal on the source chain",
+      );
+    } else {
+      await expect(
+        page.getByText(
+          change === "disable" ? "This message is disabled" : "Destination delivery is paused",
+        ),
+      ).toBeVisible();
+      if (change === "pause") {
+        await button("Switch to Chinese").click();
+        await expect(page.getByText("目标链已暂停投递")).toBeVisible();
+        await button("Switch to English").click();
+      }
+      confirming = false;
+      changed = false;
+      await button("Refresh").click();
+      await button("Execute on Ethereum").click();
+    }
+    const signed = () => page.evaluate(() => sessionStorage.getItem("signedTransaction"));
+    expect(await signed()).toBeNull();
+    await confirm.click();
+    await expect.poll(signed).toBe("0x12345678");
+    if (change === "disable") {
+      await expect(page.getByText("Included transaction", { exact: true })).toBeVisible();
+      await expect(page.getByText("This message is disabled")).toBeVisible();
+      await expect(page.getByText("Delivered successfully")).toHaveCount(0);
+      await expect(button("Execute on Ethereum")).toHaveCount(0);
+    }
+  });
+
 for (const replaced of [true, false])
   test(
     replaced
@@ -524,39 +771,7 @@ for (const replaced of [true, false])
         h(15),
         h(16),
       ] as const;
-      const log = {
-        address: addr(1),
-        blockNumber: "0x1",
-        blockHash: h(13),
-        transactionHash: source,
-        logIndex: "0x0",
-        transactionIndex: "0x0",
-        removed: false,
-        topics: encodeEventTopics({
-          abi: [messageAppended],
-          args: {
-            messageID: v.messageID,
-            sourceDomain: v.sourceDomain,
-            sourceNonce: BigInt(v.message.sourceNonce),
-          },
-        }),
-        data: encodeAbiParameters(parseAbiParameters("bytes"), [v.canonical]),
-      };
-      const receipt = {
-        status: "0x1",
-        logs: [log],
-        transactionHash: source,
-        blockHash: log.blockHash,
-        blockNumber: log.blockNumber,
-        transactionIndex: "0x0",
-        from: account,
-        to: addr(1),
-        type: "0x2",
-        cumulativeGasUsed: "0x1",
-        gasUsed: "0x1",
-        effectiveGasPrice: "0x1",
-        logsBloom: "0x",
-      };
+      const { log, receipt } = assetReceipt(v, source, account);
       let accepted = h(50),
         latest = 40;
       let refunded = false,
@@ -656,7 +871,7 @@ for (const replaced of [true, false])
             break;
           case "eth_call": {
             const data = params[0].data as string;
-            if (data.startsWith(toFunctionSelector("outcomes(bytes32)"))) result = h(3);
+            if (data.startsWith(toFunctionSelector("messageStatus(bytes32)"))) result = h(2);
             else if (data.startsWith(toFunctionSelector("refundPaid(bytes32)")))
               result = h((params[1]?.blockHash === h(44) ? settled : refunded) ? 1 : 0);
             else if (data.startsWith(toFunctionSelector("latestAcceptedHeight()")))
@@ -680,41 +895,10 @@ for (const replaced of [true, false])
         }
         return route.fulfill({ json: { jsonrpc: "2.0", id, result } });
       });
-      await page.addInitScript(
-        ({ account, genesis, tx, retry }) => {
-          const provider = {
-            request: async ({
-              method,
-              params,
-            }: {
-              method: string;
-              params?: { data: string }[];
-            }) => {
-              if (method === "eth_accounts" || method === "eth_requestAccounts") return [account];
-              if (method === "eth_chainId") return "0x1";
-              if (method === "eth_getBlockByNumber")
-                return { number: "0x0", hash: genesis, transactions: [] };
-              if (method === "eth_sendTransaction") {
-                const next = sessionStorage.getItem("signedRefund") ? retry : tx;
-                sessionStorage.setItem("signedRefund", params![0].data);
-                return next;
-              }
-              throw Error(method);
-            },
-          };
-          window.addEventListener("eip6963:requestProvider", () =>
-            window.dispatchEvent(
-              new CustomEvent("eip6963:announceProvider", {
-                detail: { info: { uuid: "refund", name: "Refund wallet" }, provider },
-              }),
-            ),
-          );
-        },
-        { account, genesis: h(1), tx: h(73), retry: h(74) },
-      );
+      await installBridgeWallet(page, account);
       await page.goto("/");
       await page.locator("header").getByRole("button", { name: "Connect wallet" }).click();
-      await page.getByRole("button", { name: "Refund wallet" }).click();
+      await page.getByRole("button", { name: "Bridge wallet" }).click();
       await page.getByRole("button", { name: "Activity", exact: true }).click();
       await page.getByLabel("Source transaction hash").fill(source);
       await page.getByRole("button", { name: "Import", exact: true }).click();
@@ -729,7 +913,7 @@ for (const replaced of [true, false])
         latest = 41;
         await confirm.click();
         await expect
-          .poll(() => page.evaluate(() => sessionStorage.getItem("signedRefund")))
+          .poll(() => page.evaluate(() => sessionStorage.getItem("signedTransaction")))
           .toBe(reviewed);
         return;
       }
@@ -737,20 +921,20 @@ for (const replaced of [true, false])
       simulations.length = 0;
       await confirm.click();
       await expect(page.getByText("Quote changed. Review the updated transaction.")).toBeVisible();
-      expect(await page.evaluate(() => sessionStorage.getItem("signedRefund"))).toBeNull();
+      expect(await page.evaluate(() => sessionStorage.getItem("signedTransaction"))).toBeNull();
       const replacement = simulations.at(-1);
       expect(replacement).toContain(accepted.slice(2));
       expect(simulations).not.toContain(reviewed);
       await confirm.click();
       await expect
-        .poll(() => page.evaluate(() => sessionStorage.getItem("signedRefund")))
+        .poll(() => page.evaluate(() => sessionStorage.getItem("signedTransaction")))
         .toBe(replacement);
       await expect(page.getByText("Reverted transaction", { exact: true })).toBeVisible();
       await page.reload();
       await expect(page.getByText("Reverted transaction", { exact: true })).toBeVisible();
       await expect(page.getByText(h(73), { exact: true })).toBeVisible();
       await page.locator("header").getByRole("button", { name: "Connect wallet" }).click();
-      await page.getByRole("button", { name: "Refund wallet" }).click();
+      await page.getByRole("button", { name: "Bridge wallet" }).click();
       await page.getByRole("button", { name: "Refund principal" }).click();
       await page.getByRole("button", { name: "Confirm in wallet" }).click();
       const paid = page.getByText("Principal refunded", { exact: true });
@@ -776,7 +960,9 @@ for (const replaced of [true, false])
       await expect(paid).toBeVisible();
       await expect(page.getByText(h(44), { exact: true })).toBeVisible();
       await expect(page.getByText(h(74), { exact: true })).toBeVisible();
-      expect(await page.evaluate(() => sessionStorage.getItem("signedRefund"))).toBe(replacement);
+      expect(await page.evaluate(() => sessionStorage.getItem("signedTransaction"))).toBe(
+        replacement,
+      );
       await expect(page.getByText(h(73), { exact: true })).toBeHidden();
       await page.getByText(/Previous transaction/).click();
       await expect(page.getByText(h(73), { exact: true })).toBeVisible();

@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/ethclient"
 	"github.com/ethereum/go-ethereum/rpc"
 
@@ -17,6 +18,7 @@ import (
 	"github.com/metisl2/metis/internal/jsonfile"
 	"github.com/metisl2/metis/internal/l1sync"
 	metisnode "github.com/metisl2/metis/node"
+	"github.com/metisl2/metis/protocol/bridge"
 	metisrpc "github.com/metisl2/metis/rpc"
 	"github.com/metisl2/metis/txpool"
 )
@@ -132,4 +134,51 @@ func TestArchivedEthereumRefund(t *testing.T) {
 		t.Fatal("allowed a second payment", err)
 	}
 	t.Logf("payment %s, Accepted H%d, %s to %s", receipt.Original, accepted.Height, plan.Amount, plan.Recipient)
+
+	// Compare both directions to the actual payments built by the TypeScript
+	// wallet. Use the same destination block before and after each payment.
+	result, err := jsonfile.Read[struct {
+		RestoredMessage common.Hash
+		Restored        string
+	}](filepath.Join(work, "asset-result.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	payments, err := jsonfile.Read[[]struct{ Receipt types.Receipt }](filepath.Join(work, "asset-refund-l2.receipts.json"))
+	if err != nil || len(payments) == 0 {
+		t.Fatal("missing Metis payment", err)
+	}
+	l1Dispatcher, l2Dispatcher := image.RefundDispatchers()
+	ethereum := DispatcherView{Client: el, Dispatcher: l1Dispatcher.Account}
+	metis := DispatcherView{Client: l2, Dispatcher: l2Dispatcher}
+	for _, tc := range []struct {
+		direction   uint8
+		src, dst    DispatcherView
+		id, payment common.Hash
+		amount      string
+	}{
+		{bridge.EthereumToMetis, ethereum, metis, receipt.MessageID, included.BlockHash, receipt.Amount},
+		{bridge.MetisToEthereum, metis, ethereum, result.RestoredMessage, payments[0].Receipt.BlockHash, result.Restored},
+	} {
+		candidate, err := index.RefundCandidate(tc.id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tc.dst.Block = candidate.TargetBlockHash
+		header, err := tc.src.Client.HeaderByHash(ctx, tc.payment)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, paid := range []bool{false, true} {
+			tc.src.Block = header.ParentHash
+			if paid {
+				tc.src.Block = tc.payment
+			}
+			observed, err := tc.dst.InspectRefund(ctx, tc.src, tc.direction, tc.id, candidate)
+			if err != nil || observed.Paid != paid || observed.Terms.Amount.String() != tc.amount {
+				t.Fatal("wallet and historical refund state differ", tc.id, paid, observed, err)
+			}
+		}
+		t.Logf("refund %s destination %s payment %s amount %s unpaid -> paid", tc.id, tc.dst.Block, tc.payment, tc.amount)
+	}
 }

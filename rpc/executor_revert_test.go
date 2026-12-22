@@ -212,7 +212,7 @@ func TestArchivedBatchGasRollback(t *testing.T) {
 			}
 		}
 	}
-	tag := crypto.Keccak256Hash([]byte("METIS_MESSAGE_OUTCOME_SLOT_V1"))
+
 	earned := new(big.Int)
 	messageIDs := make(map[common.Hash]bool)
 	for _, part := range batch.Ranges {
@@ -221,9 +221,9 @@ func TestArchivedBatchGasRollback(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			slot := crypto.Keccak256Hash(tag[:], id.MessageID[:])
+			slot := crypto.Keccak256Hash(id.MessageID[:], make([]byte, 32))
 			actual := good.State.GetState(config.Dispatcher, slot).Big().Uint64()
-			if actual != uint64(scheduler.Succeeded) && actual != uint64(scheduler.GenericFailedFinal) || before.GetState(config.Dispatcher, slot) != (common.Hash{}) || bad.State.GetState(config.Dispatcher, slot) != (common.Hash{}) {
+			if actual != uint64(bridge.StatusSucceeded) && actual != uint64(bridge.StatusFailed) || before.GetState(config.Dispatcher, slot) != (common.Hash{}) || bad.State.GetState(config.Dispatcher, slot) != (common.Hash{}) {
 				t.Fatal("message did not roll back", id.MessageID, actual)
 			}
 			if bad.State.GetStorageRoot(call.Target) != before.GetStorageRoot(call.Target) {

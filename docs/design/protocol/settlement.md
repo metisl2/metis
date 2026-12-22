@@ -117,7 +117,7 @@ Ethereum contracts use `readAcceptedRecord(H)` as soon as the record exists. Bot
 
 #### 7.4.3 Bidirectional terminal proofing and refund consumption
 
-§6.7 Refund Definition: E→M Target: Metis Accepted EVM Storage, M→E Target: Realized Finalized Ethereum Storage; Verification: Irreversible FAILED_FINAL/RefundEntitlement, Original Amount, Identity/History Mapping/Amount/Frozen Recipient, Current Unpaid, Actual Payment, and Equity Consumption Atomic. WAITING/TTL/Ordinary Receipt or Source IMT does not replace the permanent final state.
+§6.7 Refund Definition: E→M Target: Metis Accepted EVM Storage, M→E Target: Realized Finalized Ethereum Storage; Verification: Irreversible FAILED/RefundEntitlement, Original Amount, Identity/History Mapping/Amount/Frozen Recipient, Current Unpaid, Actual Payment, and Equity Consumption Atomic. WAITING/TTL/Ordinary Receipt or Source IMT does not replace the permanent final state.
 
 ### 7.5 External acceptance conditions for proof of native illegality
 

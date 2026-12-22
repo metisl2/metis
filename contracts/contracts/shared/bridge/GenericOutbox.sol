@@ -5,6 +5,7 @@ import {SafeCast} from "@openzeppelin/contracts/utils/math/SafeCast.sol";
 import {ReentrancyGuardTransient} from "@openzeppelin/contracts/utils/ReentrancyGuardTransient.sol";
 import {EpochIMT} from "../proofs/EpochIMT.sol";
 import {NATIVE_METIS, NATIVE_ETH} from "./AssetMappingRegistry.sol";
+import {MessageState, messageStatusSlot} from "./MessageState.sol";
 import {originalOperation} from "./AssetRetirement.sol";
 import {BridgeCodec as B} from "./BridgeCodec.sol";
 
@@ -14,11 +15,9 @@ import {
     RetirementBoundary,
     RefundEntitlement,
     EntitlementProof,
-    Outcome,
     boundaryID,
     closureSlot,
     entitlementSlot,
-    outcomeSlot,
     principalCommitment,
     refundCommitment
 } from "./AssetRetirement.sol";
@@ -438,10 +437,11 @@ abstract contract GenericOutbox is ReentrancyGuardTransient, AssetEndpoint {
                 && sourceAssetCommitment(id) == entitlement.sourceAssetCommitment,
             InvalidSend()
         );
-        (, uint256 terminal) = StateProof.storageSlot(remoteStorageRoot, outcomeSlot(id), proof.terminal);
+        (, uint256 terminal) = StateProof.storageSlot(remoteStorageRoot, messageStatusSlot(id), proof.terminal);
         (, uint256 value) = StateProof.storageSlot(remoteStorageRoot, entitlementSlot(id), proof.entitlement);
         require(
-            terminal == uint256(Outcome.FailedFinal) && bytes32(value) == refundCommitment(entitlement), InvalidSend()
+            terminal == uint256(MessageState.Status.Failed) && bytes32(value) == refundCommitment(entitlement),
+            InvalidSend()
         );
         AssetOperation op = originalOperation(direction, r.assetType) == AssetOperation.Lock
             ? AssetOperation.RefundLock

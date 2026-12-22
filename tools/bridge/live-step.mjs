@@ -331,7 +331,7 @@ if (action.startsWith("asset-")) {
   const done = await l1.getTransactionReceipt({ hash: result.execution });
   assert.equal(done.status, "success");
   assert.equal(
-    await read(l1, "L1BridgeDispatcher", cfg.l1Dispatcher, "outcomes", [msg.args.messageID]),
+    await read(l1, "L1BridgeDispatcher", cfg.l1Dispatcher, "messageStatus", [msg.args.messageID]),
     1,
   );
   const caller = await read(l1, "GenericCallerFactory", cfg.l1Factory, "callerAddress", [
@@ -472,7 +472,7 @@ if (action.startsWith("asset-")) {
   assert.equal(logs.length, multi ? 4 : batch ? 3 : waiting ? 2 : 1);
   if (waiting) {
     assert.equal(
-      await read(l2, "L2BridgeDispatcher", a.L2BridgeDispatcher, "outcomes", [
+      await read(l2, "L2BridgeDispatcher", a.L2BridgeDispatcher, "messageStatus", [
         logs[0].args.messageID,
       ]),
       0,
@@ -480,7 +480,7 @@ if (action.startsWith("asset-")) {
   }
   if (batch) {
     assert.equal(
-      await read(l2, "L2BridgeDispatcher", a.L2BridgeDispatcher, "outcomes", [
+      await read(l2, "L2BridgeDispatcher", a.L2BridgeDispatcher, "messageStatus", [
         logs[2].args.messageID,
       ]),
       2,
@@ -488,14 +488,16 @@ if (action.startsWith("asset-")) {
   }
   if (multi)
     assert.equal(
-      await read(l2, "L2BridgeDispatcher", a.L2BridgeDispatcher, "outcomes", [
+      await read(l2, "L2BridgeDispatcher", a.L2BridgeDispatcher, "messageStatus", [
         logs[3].args.messageID,
       ]),
       1,
     );
   const delivered = logs[waiting ? 1 : 0].args;
   assert.equal(
-    await read(l2, "L2BridgeDispatcher", a.L2BridgeDispatcher, "outcomes", [delivered.messageID]),
+    await read(l2, "L2BridgeDispatcher", a.L2BridgeDispatcher, "messageStatus", [
+      delivered.messageID,
+    ]),
     1,
   );
   const first = parseWalletMessage(delivered.envelope);

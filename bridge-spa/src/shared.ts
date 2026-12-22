@@ -32,6 +32,7 @@ export function description(err: unknown, t: Translate) {
     /user rejected|user denied/i.test(reason)
   )
     return t(reason, "用户已取消钱包请求。");
+  if (reason === "Bridge sending is paused") return t(reason, "源链已暂停发送");
   if (/insufficient funds/i.test(reason)) return t(reason, "钱包余额不足，请检查本金及网络费。");
   if (/wallet account or network changed/i.test(reason))
     return t(reason, "钱包账户或网络已变更，请重新核对。");

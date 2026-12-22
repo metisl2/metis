@@ -233,7 +233,7 @@ The [node telemetry interface](../../guides/node-observability.md) defines proce
 | Bridge | Source has coverage ≠ Target transaction included ≠ Target permanent final state ≠ Accepted-finalized ≠ L1 paid; Real message position/txHash, RootIdentity/Epoch, Waiting/insufficient/permanent consumption, Real Caller/targetSuccess, Asset/refund/source paid |
 | Costs | E→M Source lock fee/Historical weight/Unified ledger Earned/Claimable/Claimed/Private Mint; Actual OperationsVault balance/Current Owner/Real revenue and external inflows/Withdrawal; EndBlock beneficiary credits/Principal waiting/Joining queue/Paid |
 | Execution and System | Standard transaction Gas/Receipt are separate from the dedicated Gas/Trace/Result for non-transaction systems; fictional admittedCursor/isAdmitted or system bridge Receipt are not provided |
-| Permissions and Requests | Specified block real OperationsVault Owner/pendingOwner, Fee Ledger owner/pendingOwner, source rate, each contract Owner/Pauser, native parent configuration/frozen H/subsequent configuration, beneficiary ledger, nomination number, Hub backlog and before/after legal management requests; distinguish from queuing/acceptance/come into effect/paid |
+| Permissions and Requests | Specified block real OperationsVault Owner/pendingOwner, Fee Ledger owner/pendingOwner, source rate, each contract Owner, native parent configuration/frozen H/subsequent configuration, beneficiary ledger, nomination number, Hub backlog and before/after legal management requests; distinguish from queuing/acceptance/come into effect/paid |
 
 #### 8.5.3 Standard Interface and Metis Fee Boundaries
 
@@ -279,7 +279,7 @@ For recovery, first verify signing and installation facts under §8.1. Handle no
 
 #### 8.6.2 E→M Execution Activity and Source Updates
 
-Bridge backlog / Executor missing / Root lag does not block legal normal state; unified UPDATE/INHERIT follows §1.6. In case of missing, any address can deliver messages. A service operator can change the configured worker. Fees remain claimable by the current Fee Ledger Owner. Chain termination/overdue deadline does not become FAILED_FINAL or refund proof.
+Bridge backlog / Executor missing / Root lag does not block legal normal state; unified UPDATE/INHERIT follows §1.6. In case of missing, any address can deliver messages. A service operator can change the configured worker. Fees remain claimable by the current Fee Ledger Owner. Chain termination/overdue deadline does not become FAILED or refund proof.
 
 #### 8.6.3 Migration and normal rotation of Validator instance
 

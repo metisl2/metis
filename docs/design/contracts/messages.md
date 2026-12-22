@@ -292,64 +292,47 @@ The development ABI’s `executeMessages` is limited to 32 segments and 256 mess
 
 The Ethereum Dispatcher also exposes `executeGenericOrRevert(RootIdentity, RootProof, bytes, bytes32[])` for single-message wallet delivery. It uses the same root authentication, member proof and activity lock as `execute`. Only a fresh, successful Generic target CALL commits. A skipped delivery reverts with `GenericNotDelivered()`. A failed target CALL reverts with `GenericTargetFailed()`. The revert unwinds first-use root authentication, Caller creation, target effects and outcome writes. Another submitter can independently use the ordinary public entry points.
 
-### 11.3 Terminal States and Current Business Conditions
+### 11.3 Message status and delivery controls
+
+Both Dispatchers inherit `MessageState` before any other base with persistent storage. The L1 proxy and both L2 deployment variants share the `MessageState` prefix. Later fields depend on the deployment. For example, slot 10 holds `outboxCodeHash` on L1 and `_pendingOwner` on L2. The L2 Settlement and Hub bindings start at slots 11 and 15.
 
 ```solidity
-enum Outcome { None, Succeeded, GenericFailedFinal, FailedFinal }
-function outcomes(bytes32 id) public view returns (Outcome);
-// consumed iff outcomes(id) != Outcome.None
+enum Status { None, Succeeded, Failed, Disabled }
+mapping(bytes32 messageID => Status) public messageStatus;
+function setMessageDisabled(bytes32 id, bool disabled) external;
+event MessageDisabled(bytes32 indexed messageID, bool disabled);
+event MessageExecuted(bytes32 indexed messageID, Status status);
 ```
 
-The Outcome is stored as a uint256 at `Keccak256(abi.encode(Keccak256("METIS_MESSAGE_OUTCOME_SLOT_V1"), messageID))`. Outcome is the only permanent consumption authority; there is no independent consumed mapping or ExecutedCursor. WAITING/ALREADY_TERMINAL applies only to this result, without adding any new permanent message queue. The terminal state cannot be reset. `RefundEntitlement`: Only when Asset is in a valid two-stage permanent decommissioning state without delivery, an atomic relationship is established with FailedFinal (§17).
+The mapping starts at slot 0. A storage proof opens `keccak256(abi.encode(messageID, uint256(0)))` on the destination Dispatcher. The [shared vector](../../../spec/testvectors/bridge/message-status.json) fixes the key and values. This mapping alone determines consumption. `isTerminal` returns true only for `Succeeded` and `Failed`.
 
-| Business Facts | New Outcome | E→M Earn | Processing |
+| Stored value | Entry condition | Can the Owner change it? | E→M fee |
 | --- | --- | --- | --- |
-| True Mint/Release or true Generic CALL success | Succeeded | Full amount | Permanent consumption |
-| Failed to capture the real Generic target CALL; outer layer succeeded. | GenericFailedFinal | Full amount | Permanent consumption, no refunds |
-| Legal permanent decommissioned Asset, actually not delivered/unsatisfied | FailedFinal | Full amount | Permanent consumption + exclusive refund benefits |
-| Temporary Pause / Legal No-Code / Reserve Safety Block | None | No | WAITING; Insufficient reserves due to security incidents |
-| Closed/Paid | Original State | No additions | Return original result or skip; no rework |
-| Illegal Proof/Overreach/Insufficient external resources/Protocol Caller or Adapter error | Rollback | No | Do not disguise as target failure |
+| `None = 0` | Initial state or restriction lifted | Yes | None |
+| `Succeeded = 1` | Actual asset delivery or successful Generic CALL | No | Full fee once |
+| `Failed = 2` | Ordinary Generic target failure with outer commit, or eligible asset retirement | No | Full fee once |
+| `Disabled = 3` | Ordinary delivery blocked for this ID | Yes | None |
 
-```text
-executeBatch(batch):
-    enter shared execution guard
+Only the current destination Owner can set or clear the restriction. It may be applied before root authentication without supplying proof. Repeating the current setting has no effect. Either request on a terminal ID reverts with `MessageAlreadyTerminal()`. A change emits only `MessageDisabled` and leaves the root cache, pause flags, fee ledger and principal untouched.
 
-    verify all roots, full envelopes, range proofs, duplicates and positions
-    earned = 0
-    for m in actual input order:
-        require historical ReceivePrepared
-        if already terminal or paid: report existing; continue
-        verify actual business responsibility and terminal/payment exclusion
-        if eligible permanent asset retirement:
-            require terminalization safety and full recording resources
-            enter protected message context
-            record FailedFinal and unique RefundEntitlement atomically
-        else:
-            if legitimate current delivery blocking: report Waiting; continue
-            check full resource envelope and actual business conditions
-            enter protected message context
-            execute actual Asset or Generic through protected path
-            require Succeeded or GenericFailedFinal
-            record actual outcome
-        if E2M: earned += authenticated historical full source fee (checked)
-        emit new terminal event; clear message context
-    if E2M and earned > 0: FeeLedger.accrueExecutorFee(earned)
-    exit shared guard
-```
-
-Any address can query `outcomes(messageID)` before submission. After proof verification, the Dispatcher skips every previously terminal message, including when the whole batch is terminal. The costs associated with the new final state of the entire batch are recorded in a unified ledger, even if the Registry is modified via a legal callback. M→E does not check Executor, and there is no corresponding target ETH Earn; the public pays the ETH Gas themselves. Before processing each message, the current normal pause, permanent decommissioning, asset eligibility, real final state/unpaid items, and resources are rechecked. The decommissioning ends before the normal delivery pause/waiting, but does not bypass its inherent proof/permissions/safety conditions. CALLer is only created when actual service of Generic is performed; WAITING/final state/asset decommissioned do not create or CALL. If the real target fails, the next message can continue; if the protocol exception causes a rollback, the entire affected batch is reset, and if the outermost layer fails, all newly added caches, assets, CALLer, consumption, refunds, fees, and locks are revoked; the real normal Gas/DA are still settled according to the rules. There are no independent system transactions per message or half-submission across transactions.
+1. Authenticate every root and verify every member, including disabled members. Reject duplicate or overlapping inputs before service. A cached root never caches delivery eligibility.
+2. In input order, verify the historical preparation, payload and route. Recheck status, applicable restrictions, asset eligibility and resources for each member, including after a permitted callback. Skip terminal messages. For a retired asset, require a verified closure and a source nonce below the exclusive cutoff. Record `Failed` and the exact `RefundEntitlement` atomically from either `None` or `Disabled`.
+3. Otherwise skip disabled messages, paused ordinary delivery and Generic calls without executable target code. Leave the status unchanged. A skipped member creates no Caller, transfers no principal and earns no fee. Continue with the next member.
+4. Deliver the asset or make the protected target call. A committed failure of an ordinary Generic target writes `Failed` without a refund. Protocol errors, insufficient resources or failed asset delivery revert the batch. The Ethereum wallet entry described above reverts on both skipped and failed calls.
+5. Emit `MessageExecuted` only for each new terminal result. Accrue the sum of those E→M source fees once. An outer revert unwinds all effects including new caches and fees. M→E retains its source METIS charge and has no destination Earn. Any submitter may deliver on Ethereum and pays the transaction gas.
 
 ### 11.4 Public Queries and Shared Protection
 
 | Query Responsibilities (Logic) | Authoritative return |
 | --- | --- |
 | Outbox `checkpoint` / Historical Sorted Root Query | Current active instance: root/count; actual snapshotting/closure of the root and existence of the specified historical instance and Epoch |
-| Dispatcher `getOutcome(messageID)` / `isConsumed(messageID)` | Actual permanent Outcome; consumption derived from Outcome |
+| Dispatcher `messageStatus(messageID)` | Current status. Only 1 and 2 consume the message. |
+| Dispatcher `deliveryPaused()` and `retirementCutoff(assetId, version)` | Local delivery flag and exclusive source nonce for the immutable inbound domain. Zero permits no retirement. |
+| Source `sendingPaused()` | Local restriction on new sends in this direction |
 | Dispatcher `isRootAuthenticated(identity)` | The complete RootIdentityID corresponds to the actual cache and the applicable historical identity; it does not represent the current executable state |
 | Source Hub/Outbox `getSourceAssetCommitment(messageID)` | Actual Source Principal Liability Commitment and Existence |
-| Dispatcher `getRefundEntitlement(messageID)` / `isRefundPaid(messageID)` | This chain's commitment to corresponding target rights, source refund, permanent paid |
-| Source Bridge/Dispatcher Lifecycle Query | Specific scope operations include preparation, activation, deactivation, decommissioning, and permanent pause, as well as the permanent boundary. |
+| Destination entitlement proof and source Dispatcher `refundPaid(messageID)` | This chain's commitment to corresponding target rights, source refund, permanent paid |
+| Source Bridge/Dispatcher Lifecycle Query | Specific scope operations include preparation, activation, deactivation, decommissioning, and local pause, as well as the permanent boundary. |
 | CallerFactory specification address query | Historical SourceKey corresponds to the actual derived address of the CREATE2 rules, deployment is not required. |
 
 When reading invalid instances or unregistered business states, it is necessary to clearly distinguish between the absence of values and the legal zero value using the frozen ABI. The query is only for reading the actual state and as a supplementary tool for the SDK; historical business authentication still relies on verifying the actual Storage/CodeHash and applicable proof.

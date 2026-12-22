@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.39;
 
+import {MessageState} from "../contracts/shared/bridge/MessageState.sol";
+
 import {
     TransparentUpgradeableProxy,
     ITransparentUpgradeableProxy
@@ -19,7 +21,6 @@ import {BridgeCodec as B} from "../contracts/shared/bridge/BridgeCodec.sol";
 import {GenericCallerFactory} from "../contracts/shared/bridge/GenericCallerFactory.sol";
 import {IGenericDispatcher} from "../contracts/shared/bridge/GenericCaller.sol";
 import {GenericDelivery} from "../contracts/shared/bridge/GenericDelivery.sol";
-import {Outcome} from "../contracts/shared/bridge/AssetRetirement.sol";
 
 /// @dev Exercise the deployed Dispatcher against two actual Settlement proof routes.
 /// The checkpoint and range proof are development fixtures. Publication, record selection,
@@ -143,11 +144,45 @@ contract BridgeUpgradeTest is SettlementRangeFixture {
         assertEq(record.batchCommitment, r.v.batchCommitment);
     }
 
+    function testDisabledWithdrawalCallAcrossAcceptedRoots() external {
+        Delivery memory a = acceptP1(0, 13);
+        Delivery memory b = acceptP1(1, 17);
+        dispatcher.enableReceiving(domain, a.proof.height, a.proof.acceptedID);
+        dispatcher.setMessageDisabled(a.message, true);
+        GenericDelivery.ExecutionBatch memory batch;
+        batch.roots = new GenericDelivery.RootInput[](2);
+        batch.ranges = new GenericDelivery.MessageRange[](2);
+        for (uint32 i; i < 2; ++i) {
+            Delivery memory d = i == 0 ? a : b;
+            batch.roots[i] = GenericDelivery.RootInput(d.root, abi.encode(d.proof));
+            bytes[] memory envelopes = new bytes[](1);
+            envelopes[0] = d.raw;
+            batch.ranges[i] = GenericDelivery.MessageRange(i, i, envelopes, d.siblings);
+        }
+        dispatcher.executeMessages(batch);
+        batch.roots[0].authenticationEvidence = "";
+        batch.roots[1].authenticationEvidence = "";
+        dispatcher.executeMessages(batch);
+        assertEq(uint8(dispatcher.messageStatus(a.message)), 3);
+        assertEq(uint8(dispatcher.messageStatus(b.message)), 1);
+        assertEq(token.balanceOf(PAYEE), 17);
+        dispatcher.setMessageDisabled(a.message, false);
+        dispatcher.executeMessages(batch);
+        dispatcher.executeMessages(batch);
+        assertEq(token.balanceOf(PAYEE), 30);
+        assertEq(uint8(dispatcher.messageStatus(a.message)), 1);
+        for (uint256 i; i < 2; ++i) {
+            vm.expectRevert(MessageState.MessageAlreadyTerminal.selector);
+            dispatcher.setMessageDisabled(a.message, i == 0);
+        }
+    }
+
     function testFirstP1ConsumptionAfterP2Acceptance() external {
         Delivery memory warm = acceptP1(0, 13);
         dispatcher.enableReceiving(domain, warm.proof.height, warm.proof.acceptedID);
         dispatcher.pauseDelivery(true);
         dispatcher.execute(warm.root, warm.proof, warm.raw, warm.siblings);
+        dispatcher.setMessageDisabled(warm.message, true);
         Delivery memory cold = acceptP1(1, 17);
         acceptP2();
         // No V1 work remains. Retire its verifier and replace both implementations
@@ -163,6 +198,10 @@ contract BridgeUpgradeTest is SettlementRangeFixture {
         assertEq(id, cold.proof.acceptedID);
         assertEq(old.proofConfigHash, CONFIG_HASH);
         assertEq(id, acceptedID(NETWORK, INSTANCE, old));
+        assertTrue(dispatcher.deliveryPaused());
+        assertEq(dispatcher.owner(), address(this));
+        assertEq(dispatcher.outboxCodeHash(), bytes32(uint256(1)));
+        assertEq(uint8(dispatcher.messageStatus(warm.message)), 3);
         dispatcher.pauseDelivery(false);
         old.proofConfigHash = P2;
         cold.proof.acceptedID = acceptedID(NETWORK, INSTANCE, old);
@@ -179,14 +218,17 @@ contract BridgeUpgradeTest is SettlementRangeFixture {
         (bool verified, bytes32 digest) = dispatcher.authenticatedRoots(cold.key);
         assertTrue(verified);
         assertEq(digest, keccak256(abi.encode(cold.proof)));
-        assertEq(uint8(dispatcher.outcomes(cold.message)), uint8(Outcome.Succeeded));
+        assertEq(uint8(dispatcher.messageStatus(cold.message)), uint8(MessageState.Status.Succeeded));
         assertEq(token.balanceOf(PAYEE), 17);
         L1BridgeDispatcher.RootProof memory empty;
         dispatcher.execute(cold.root, empty, cold.raw, cold.siblings);
         assertEq(token.balanceOf(PAYEE), 17);
         dispatcher.execute(warm.root, empty, warm.raw, warm.siblings);
+        assertEq(token.balanceOf(PAYEE), 17);
+        dispatcher.setMessageDisabled(warm.message, false);
         dispatcher.execute(warm.root, empty, warm.raw, warm.siblings);
-        assertEq(uint8(dispatcher.outcomes(warm.message)), uint8(Outcome.Succeeded));
+        dispatcher.execute(warm.root, empty, warm.raw, warm.siblings);
+        assertEq(uint8(dispatcher.messageStatus(warm.message)), uint8(MessageState.Status.Succeeded));
         assertEq(token.balanceOf(PAYEE), 30);
         assertEq(token.balanceOf(caller), funded - 30);
     }

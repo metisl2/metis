@@ -34,7 +34,7 @@ import {L1_ORIGIN, L2_CALLER_FACTORY, L2_FEE_LEDGER} from "../system/SystemAddre
 /// @notice Delivers Ethereum-to-Metis bridge messages and pays proven refunds of Metis-to-Ethereum principal.
 /// @dev Authenticates Ethereum state under an applied L1 origin. The fee ledger accrues the source fee when a
 ///      message first reaches a terminal outcome, including permanent failure.
-contract L2BridgeDispatcher is BusinessOwner, GenericDelivery {
+contract L2BridgeDispatcher is GenericDelivery, BusinessOwner {
     /// @notice Metis genesis execution height excluded from receive preparation.
     uint64 public immutable genesisExecutionHeight;
     AcceptedStorage.Route private settlement;
@@ -124,6 +124,13 @@ contract L2BridgeDispatcher is BusinessOwner, GenericDelivery {
         bytes32 originIdentity;
         bytes[] account;
         OutboxStorage.Proof tree;
+    }
+
+    /// @notice As owner, block or restore ordinary delivery of a single unconsumed message.
+    /// @param id Message ID from the source Outbox.
+    /// @param disabled True to disable, false to allow ordinary delivery again.
+    function setMessageDisabled(bytes32 id, bool disabled) external nonReentrant onlyOwner {
+        _setMessageDisabled(id, disabled);
     }
 
     /// @notice As owner, pause or resume ordinary delivery. Retirement entitlements and refunds remain available.

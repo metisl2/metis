@@ -35,18 +35,6 @@ struct EntitlementProof {
     bytes[] entitlement;
 }
 
-/// @dev Message delivery status stored by the target Dispatcher.
-enum Outcome {
-    /// @dev No terminal outcome has been recorded.
-    None,
-    /// @dev The target call succeeded or the asset principal was delivered.
-    Succeeded,
-    /// @dev The target call returned EVM failure and the result is permanent.
-    GenericFailedFinal,
-    /// @dev Asset delivery ended at a retired route and recorded a refund entitlement.
-    FailedFinal
-}
-
 /// @dev Derive the domain-separated identifier of an asset retirement boundary.
 function boundaryID(RetirementBoundary memory b) pure returns (bytes32) {
     return keccak256(abi.encode(keccak256("METIS_ASSET_RETIREMENT_BOUNDARY_V1"), b));
@@ -60,11 +48,6 @@ function closureSlot(bytes32 domain, bytes32 asset, uint32 version) pure returns
 /// @dev Derive the destination storage slot committing to the message's refund entitlement.
 function entitlementSlot(bytes32 id) pure returns (bytes32) {
     return keccak256(abi.encode(keccak256("METIS_REFUND_ENTITLEMENT_SLOT_V1"), id));
-}
-
-/// @dev Derive the destination storage slot recording the message's terminal outcome.
-function outcomeSlot(bytes32 id) pure returns (bytes32) {
-    return keccak256(abi.encode(keccak256("METIS_MESSAGE_OUTCOME_SLOT_V1"), id));
 }
 
 /// @dev Select the source principal operation for the direction and asset type.

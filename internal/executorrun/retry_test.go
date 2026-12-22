@@ -210,6 +210,10 @@ func (reservationChain) DACharge(context.Context, common.Hash, common.Hash, *big
 	return big.NewInt(17), nil
 }
 
+func testSpendingApproval() *txmanager.SpendingApproval {
+	return &txmanager.SpendingApproval{Expires: time.Now().Add(time.Hour), Balance: big.NewInt(params.Ether), Daily: big.NewInt(params.Ether), Cumulative: big.NewInt(params.Ether), MinimumBalance: new(big.Int), DA: &txmanager.DAQuote{Units: 1, PriceWei: 17, Parent: common.Hash{1}, ProtocolVersion: 1, ExecutionTime: 1, EstimateWei: big.NewInt(17), ReserveWei: big.NewInt(17), EstimatedNetworkFeeWei: big.NewInt(17)}}
+}
+
 func TestPreparedOccupiesIndexedReservation(t *testing.T) {
 	ctx := t.Context()
 	check := func(err error) {
@@ -257,7 +261,7 @@ func TestPreparedOccupiesIndexedReservation(t *testing.T) {
 	local, err := signing.NewLocalKey(key)
 	check(err)
 	m, err := txmanager.Open(root, account, client, signing.Transaction{Key: local}, func(context.Context, txmanager.View, txmanager.Intent, *types.Transaction) (*txmanager.SpendingApproval, error) {
-		return &txmanager.SpendingApproval{Expires: time.Now().Add(time.Hour), Balance: big.NewInt(params.Ether), Daily: big.NewInt(params.Ether), Cumulative: big.NewInt(params.Ether), MinimumBalance: new(big.Int), DA: &txmanager.DAQuote{Units: 1, PriceWei: 17, Parent: common.Hash{1}, ProtocolVersion: 1, ExecutionTime: 1, EstimateWei: big.NewInt(17), ReserveWei: big.NewInt(17), EstimatedNetworkFeeWei: big.NewInt(17)}}, nil
+		return testSpendingApproval(), nil
 	})
 	check(err)
 	defer func() { _ = m.Close() }()
@@ -328,7 +332,7 @@ func TestPreparedOccupiesIndexedReservation(t *testing.T) {
 		// No Dispatcher call was made by the Geth transfer. Supply the
 		// Metis receipt fields and a zero outcome in the account report.
 		total := new(big.Int).Add(r.Included.ExecutionFee, big.NewInt(17))
-		saved := receiptReport{Record: r, Outcomes: map[common.Hash]*big.Int{msg.ID: new(big.Int)}, NetworkReceipt: &metisrpc.FeeReceipt{TransactionHash: hash, BlockHash: r.Included.Block, DAFee: (*hexutil.Big)(big.NewInt(17)), TotalNetworkFee: (*hexutil.Big)(total)}}
+		saved := receiptReport{Record: r, Statuses: map[common.Hash]bridge.MessageStatus{msg.ID: bridge.StatusNone}, NetworkReceipt: &metisrpc.FeeReceipt{TransactionHash: hash, BlockHash: r.Included.Block, DAFee: (*hexutil.Big)(big.NewInt(17)), TotalNetworkFee: (*hexutil.Big)(total)}}
 		data, e := json.Marshal(saved)
 		check(e)
 		check(m.Settle(7, data))
@@ -342,7 +346,7 @@ func TestPreparedOccupiesIndexedReservation(t *testing.T) {
 		check(e)
 		old, e := q.Settled(hash, msg.ID)
 		check(e)
-		if old.Block != r.Included.Block || old.Outcome != scheduler.Unconsumed || old.ExecutionFeeWei != r.Included.ExecutionFee.String() || old.DAFeeWei != "17" || old.EarnedWei != "0" {
+		if old.Block != r.Included.Block || old.Status != bridge.StatusNone || old.ExecutionFeeWei != r.Included.ExecutionFee.String() || old.DAFeeWei != "17" || old.EarnedWei != "0" {
 			t.Fatal("lost network charges", old)
 		}
 		held, e := q.ReservedBatch(next)

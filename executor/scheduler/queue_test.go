@@ -149,24 +149,6 @@ func TestObservationCursorAcrossStreams(t *testing.T) {
 	}
 }
 
-func TestTerminalMessageKind(t *testing.T) {
-	for _, tc := range []struct {
-		kind  uint8
-		word  Outcome
-		valid bool
-	}{
-		{bridge.GenericCallKind, Unconsumed, true}, {bridge.AssetTransferKind, Unconsumed, true},
-		{bridge.GenericCallKind, Succeeded, true}, {bridge.AssetTransferKind, Succeeded, true},
-		{bridge.GenericCallKind, GenericFailedFinal, true}, {bridge.AssetTransferKind, FailedFinal, true},
-		{bridge.AssetTransferKind, GenericFailedFinal, false}, {bridge.GenericCallKind, FailedFinal, false},
-	} {
-		got, err := MessageOutcome(tc.kind, new(big.Int).SetUint64(uint64(tc.word)))
-		if (err == nil) != tc.valid || tc.valid && got != tc.word {
-			t.Fatal(tc, got, err)
-		}
-	}
-}
-
 func TestReserveSingleAfterInterruptedBatch(t *testing.T) {
 	dir := t.TempDir()
 	account := txmanager.Domain{Genesis: common.Hash{1}, ChainID: big.NewInt(1), Sender: common.Address{9}}
@@ -259,7 +241,7 @@ func TestRestoreBatchAcrossDiscoveryCursor(t *testing.T) {
 		if i == 1 && missing != nil {
 			return nil, missing
 		}
-		return &Settlement{Message: common.Hash{byte(old.Nonce)}, Transaction: common.Hash{7}, Outcome: Unconsumed, ExecutionFeeWei: "15"}, nil
+		return &Settlement{Message: common.Hash{byte(old.Nonce)}, Transaction: common.Hash{7}, Status: bridge.StatusNone, ExecutionFeeWei: "15"}, nil
 	}
 	if err := q.RestoreBatch(again, later, 8, resolve); !errors.Is(err, missing) {
 		t.Fatal(err)
@@ -282,7 +264,7 @@ func TestRestoreBatchAcrossDiscoveryCursor(t *testing.T) {
 	}
 	for _, row := range again {
 		prior, e := q.Settled(common.Hash{7}, common.Hash{byte(row.Due.Nonce)})
-		if e != nil || prior.Outcome != Unconsumed || prior.ExecutionFeeWei != "15" {
+		if e != nil || prior.Status != bridge.StatusNone || prior.ExecutionFeeWei != "15" {
 			t.Fatal(prior, e)
 		}
 	}

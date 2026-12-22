@@ -162,9 +162,15 @@ test("source values and allowance spenders follow the native side of each route"
         paused = blocked === "paused";
         enabled = blocked === "disabled" ? zeroHash : commitment;
         closure = blocked === "retired" ? head : zeroHash;
-        await assert.rejects(() => prepareAssetSend(client, input), /asset sending/);
+        await assert.rejects(() => prepareAssetSend(client, input), /sending is/);
       }
     } else assert.equal(quote.approval, undefined);
+    paused = true;
+    await assert.rejects(
+      prepareAssetSend(client, { ...input, account: undefined }),
+      /sending is paused/,
+    );
+    paused = false;
     const reads = allowanceReads;
     await assert.rejects(
       () =>
@@ -183,9 +189,15 @@ test("source values and allowance spenders follow the native side of each route"
 });
 
 test("generic quote binds calldata, target gas, domain, tariff and fee", async () => {
+  let paused = false;
   const client = createPublicClient({
     transport: custom({
-      async request() {
+      async request({ method, params }) {
+        if (method === "eth_getBlockByNumber") return { hash: domain, number: "0x3" };
+        assert.equal(method, "eth_call");
+        assert.deepEqual(params[1], { blockHash: domain, requireCanonical: true });
+        if (params[0].data === getFunctionSelector("sendingPaused()"))
+          return toHex(paused ? 1 : 0, { size: 32 });
         return encodeAbiParameters(parseAbiParameters("bytes32,uint256,uint64,uint64,uint64"), [
           domain,
           7n,
@@ -202,6 +214,11 @@ test("generic quote binds calldata, target gas, domain, tariff and fee", async (
     data: "0x12",
     targetGasLimit: 19n,
   });
+  paused = true;
+  await assert.rejects(
+    prepareGenericSend(client, { outbox, target: address(9), data: "0x12", targetGasLimit: 19n }),
+    /sending is paused/,
+  );
   assert.equal(result.transaction.value, 7n);
   assert.deepEqual(decodeFunctionData({ abi: genericABI, data: result.transaction.data }).args, [
     address(9),

@@ -35,7 +35,9 @@ test("stop retired Bridge workers on startup and remaining workers on shutdown",
   const generator = join(work, "ethgen");
   writeFileSync(generator, "#!/bin/sh\nexit 42\n", { mode: 0o700 });
   writeFileSync(join(work, "docker"), "#!/bin/sh\nexit 0\n", { mode: 0o700 });
-  for (const name of names) await worker("start", name, "sleep", "60");
+  for (const name of names.slice(0, 2)) await worker("start", name, "sleep", "60");
+  await worker("start", "site", "node", "-e", "setTimeout(() => {}, 60000)");
+  const site = JSON.parse(readFileSync(join(work, "site.process.json")));
   const bridge = (action) =>
     invoke("bash", ["tools/devnet/bridge.sh", action], {
       cwd,
@@ -53,6 +55,7 @@ test("stop retired Bridge workers on startup and remaining workers on shutdown",
   assert.equal((await worker("status", "site")).stdout.trim(), "running");
   await bridge("down");
   assert.equal((await worker("status", "site")).stdout.trim(), "stopped");
+  assert.throws(() => process.kill(site.pid, 0), { code: "ESRCH" });
 });
 
 test("wait for both Sequencers to apply the target through a transient RPC failure", async (t) => {

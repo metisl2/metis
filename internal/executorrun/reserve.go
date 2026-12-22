@@ -25,6 +25,7 @@ import (
 	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/abimethod"
 	"github.com/metisl2/metis/internal/jsonfile"
+	"github.com/metisl2/metis/protocol/bridge"
 	"github.com/metisl2/metis/txmanager"
 )
 
@@ -84,7 +85,7 @@ func (w *worker) nativeRelease(ctx context.Context, view txmanager.View, msg sch
 	if common.BytesToHash(raw[:32]) == (common.Hash{}) || common.BytesToHash(prepared) != common.BytesToHash(raw[:32]) {
 		return false, fmt.Errorf("%w: native asset mapping has no matching receive preparation", errWaiting)
 	}
-	retired, err := w.retiredBefore(ctx, view.Block.Hash(), msg)
+	retired, err := w.dispatcherAt(view.Block.Hash()).RetiredBefore(ctx, msg.Asset, msg.SourceNonce)
 	return !retired, err
 }
 
@@ -262,11 +263,11 @@ func (w *worker) recoveryHead(ctx context.Context) (txmanager.View, error) {
 func (w *worker) remainingPrincipal(ctx context.Context, view txmanager.View, messages []scheduler.Message) (*big.Int, error) {
 	required := new(big.Int)
 	for _, msg := range messages {
-		outcome, err := w.readWord(ctx, w.cfg.Dispatcher, outcomesSelector, msg.ID[:], view.Block.Hash())
+		outcome, err := w.dispatcherAt(view.Block.Hash()).MessageStatus(ctx, msg.ID)
 		if err != nil {
 			return nil, err
 		}
-		if outcome != (common.Hash{}) {
+		if outcome.IsTerminal() {
 			continue
 		}
 		active, err := w.nativeRelease(ctx, view, msg)
@@ -285,7 +286,7 @@ func (w *worker) releaseRequirements(ctx context.Context, view txmanager.View, m
 	required := new(big.Int)
 	seen := make(map[common.Hash]bool)
 	for _, msg := range messages {
-		if msg.GenericTarget != (common.Address{}) || seen[msg.ID] {
+		if msg.MessageType != bridge.AssetTransferKind || seen[msg.ID] {
 			continue
 		}
 		seen[msg.ID] = true

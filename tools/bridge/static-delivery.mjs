@@ -272,7 +272,7 @@ if (range === "static-history") {
     await l1.readContract({
       address: suite.l1Dispatcher,
       abi,
-      functionName: "outcomes",
+      functionName: "messageStatus",
       args: [secondMessage],
     }),
     1,
@@ -281,7 +281,7 @@ if (range === "static-history") {
     await l1.readContract({
       address: suite.l1Dispatcher,
       abi,
-      functionName: "outcomes",
+      functionName: "messageStatus",
       args: [messageID],
     }),
     1,

@@ -1,7 +1,14 @@
 import { strict as assert } from "node:assert";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { assetCommitments, bridgeRootIdentityID, genericCommitments } from "./bridge.ts";
+import {
+  bridgeStatus,
+  isTerminal,
+  messageStatusSlot,
+  assetCommitments,
+  bridgeRootIdentityID,
+  genericCommitments,
+} from "./bridge.ts";
 
 test("Generic commitments for both source fee bases", () => {
   const integers = new Set([
@@ -80,4 +87,16 @@ test("AssetTransfer commitments bind a full-width principal and both recipients"
       expected.messageID,
     );
   }
+});
+
+test("both Dispatcher proofs use the slot-zero status mapping", () => {
+  const vector = JSON.parse(
+    readFileSync(
+      new URL("../spec/testvectors/bridge/message-status.json", import.meta.url),
+      "utf8",
+    ),
+  );
+  assert.equal(messageStatusSlot(vector.messageID), vector.slot);
+  assert.deepEqual(bridgeStatus, vector.status);
+  assert.deepEqual(Object.values(bridgeStatus).filter(isTerminal), vector.terminal);
 });
