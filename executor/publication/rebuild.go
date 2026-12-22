@@ -31,7 +31,7 @@ func (p Publisher) rebuildArchive(ctx context.Context, work string) error {
 		return err
 	}
 	for _, t := range tasks {
-		if err = p.PublishPermanent(ctx, work, t); err != nil {
+		if err = p.publishRetained(ctx, work, t); err != nil {
 			// A damaged public catalog may prevent the normal append. Only
 			// a checked full repair may create discovery for this exact root.
 			if repairErr := p.RepairPermanent(ctx, work, t); repairErr != nil {
@@ -82,23 +82,12 @@ func completedTasks(ledger *pebble.DB) ([]Task, error) {
 	return tasks, nil
 }
 
-// RunTask also freezes a one-shot invocation before it can expose the RootRef.
-// After a process exit the regular service may resume its exact dependencies.
-func RunTask(ctx context.Context, db *pebble.DB, t Task, publish func(context.Context, Task) error) error {
-	if prior, ok, err := taskValue[Task](db, jobKey(t)); err != nil {
-		return err
-	} else if ok {
-		if t.Manifest != prior.Manifest || t.Height != prior.Height {
-			return errors.New("conflicting frozen publication")
-		}
-		t = prior
-	}
+func commitPublication(db *pebble.DB, t Task, publish func() error) error {
 	raw, err := freezeReference(db, t)
 	if err != nil {
 		return err
 	}
-	err = publish(ctx, t)
-	if err != nil {
+	if err := publish(); err != nil {
 		return err
 	}
 	return finishTask(db, t, raw)

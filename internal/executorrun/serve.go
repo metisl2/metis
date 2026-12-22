@@ -229,18 +229,7 @@ func archiveCycle(ctx context.Context, c proofConfig, index *indexer.Index, ledg
 	now := time.Now()
 	failures = append(failures, publication.PromoteLive(ledger), intakeTasks(c, ledger, now))
 	pub := publication.Publisher{Image: image, Index: index, Ledger: ledger, Store: store}
-	err := publication.Drain(ctx, ledger, now, func(ctx context.Context, t publication.Task) error {
-		jobCtx, cancel := context.WithTimeout(ctx, c.workTimeout)
-		defer cancel()
-		if err := pub.PublishPermanent(jobCtx, c.routeWork(), t); err != nil {
-			if errors.Is(err, l1source.ErrFinalityConflict) {
-				return publication.Stop(ledger, t.Manifest.RootRef.Hex(), err)
-			}
-			return err
-		}
-		log.Printf("published RootRef %s at H%d", t.Manifest.RootRef, t.Height)
-		return nil
-	})
+	err := pub.Drain(ctx, c.routeWork(), now, c.workTimeout)
 	return errors.Join(append(failures, err)...)
 }
 

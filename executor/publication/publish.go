@@ -33,36 +33,70 @@ type Publisher struct {
 	Image  *genesis.Image
 }
 
-// PublishPermanent reopens native evidence even for a resumed task.
+func (p Publisher) prepareArchive(work string, t Task) (*preparedUpload, error) {
+	return p.prepare(t, func(f frozenEvidence) error { return f.verifyArchive(work, p.Image) })
+}
+
+// PublishPermanent checks a one-shot request before it can become a durable
+// obligation. Once an upload may have started, resume only its frozen inputs.
 func (p Publisher) PublishPermanent(ctx context.Context, work string, t Task) error {
-	return p.publishArchive(ctx, work, t, publicationCursor{ledger: p.Ledger})
-}
-
-// RepairPermanent checks all dependencies without consuming a pending task
-// or changing either stream's upload cursor.
-func (p Publisher) RepairPermanent(ctx context.Context, work string, t Task) error {
-	return p.publishArchive(ctx, work, t, publicationCursor{})
-}
-
-func (p Publisher) publishArchive(ctx context.Context, work string, t Task, cursor publicationCursor) error {
-	upload, err := p.prepare(t, func(f frozenEvidence) error {
-		return f.verifyArchive(work, p.Image)
-	})
+	prior, pending, err := taskValue[Task](p.Ledger, jobKey(t))
 	if err != nil {
 		return err
 	}
-	if err := upload.write(ctx, cursor); err != nil {
+	if pending {
+		if prior.Manifest != t.Manifest || prior.Height != t.Height {
+			return errors.New("conflicting frozen publication")
+		}
+		t = prior
+	}
+	upload, err := p.prepareArchive(work, t)
+	if err != nil {
 		return err
 	}
-	m := t.Manifest
-	if cursor.ledger == nil {
-		for _, dir := range catalogDirs(m) {
-			if err := p.Store.repairCatalog(ctx, p.Ledger, dir, m.RootRef); err != nil {
-				return err
-			}
+	return commitPublication(p.Ledger, t, func() error { return upload.publishArchive(ctx) })
+}
+
+// Both queued publication and rebuild already hold a durable task.
+func (p Publisher) publishRetained(ctx context.Context, work string, t Task) error {
+	upload, err := p.prepareArchive(work, t)
+	if err != nil {
+		return err
+	}
+	return upload.publishArchive(ctx)
+}
+
+func (u *preparedUpload) publishArchive(ctx context.Context) error {
+	p := u.publisher
+	if err := u.write(ctx, publicationCursor{ledger: p.Ledger}); err != nil {
+		return err
+	}
+	return p.Store.discover(ctx, p.Ledger, u.manifest)
+}
+
+// RepairPermanent can use a backup stage, but cannot introduce a new root,
+// consume a pending task or change either stream's upload cursor.
+func (p Publisher) RepairPermanent(ctx context.Context, work string, t Task) error {
+	done, ok, err := taskValue[Task](p.Ledger, completedKey(t))
+	if err != nil {
+		return err
+	}
+	if !ok || done.Height != t.Height || done.Manifest != t.Manifest {
+		return errors.New("repair requires a matching completed publication")
+	}
+	upload, err := p.prepareArchive(work, t)
+	if err != nil {
+		return err
+	}
+	if err := upload.write(ctx, publicationCursor{}); err != nil {
+		return err
+	}
+	for _, dir := range catalogDirs(t.Manifest) {
+		if err := p.Store.repairCatalog(ctx, p.Ledger, dir, t.Manifest.RootRef); err != nil {
+			return err
 		}
 	}
-	return p.Store.discover(ctx, p.Ledger, m)
+	return p.Store.discover(ctx, p.Ledger, t.Manifest)
 }
 
 func (p Publisher) freeze(t Task) (map[string][]byte, frozenEvidence, error) {

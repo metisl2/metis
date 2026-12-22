@@ -1,25 +1,24 @@
 package publication
 
 import (
+	"context"
 	"errors"
 	"math/big"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/cockroachdb/pebble/v2"
-	"github.com/ethereum/go-ethereum/core/types"
-
-	"github.com/metisl2/metis/internal/settlementview"
-
 	"github.com/ethereum/go-ethereum/common"
-
-	"github.com/metisl2/metis/l1source/checkpoint"
+	"github.com/ethereum/go-ethereum/core/types"
 
 	"github.com/metisl2/metis/executor/indexer"
 	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/jsonfile"
+	"github.com/metisl2/metis/internal/settlementview"
+	"github.com/metisl2/metis/l1source/checkpoint"
 	"github.com/metisl2/metis/protocol"
 	"github.com/metisl2/metis/protocol/bridge"
 )
@@ -60,6 +59,84 @@ func TestRejectedLiveTaskLeavesNothingToRebuild(t *testing.T) {
 	reopened := Publisher{Ledger: db, Index: index}
 	if err := reopened.Rebuild(t.Context(), t.TempDir()); !errors.Is(err, ErrNoCompleted) {
 		t.Fatalf("rejected live task became a recovery obligation: %v", err)
+	}
+}
+
+func TestRejectedPermanentTaskCanBeCorrected(t *testing.T) {
+	dir := t.TempDir()
+	db, err := pebble.Open(dir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	idx, err := indexer.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = idx.Close() }()
+	task := Task{Manifest: Manifest{RootRef: common.Hash{3}, Count: 1}, Height: 5, Stage: "bad"}
+	for _, height := range []uint64{5, 4} {
+		task.Height = height
+		pub := Publisher{Ledger: db, Index: idx}
+		err = pub.PublishPermanent(t.Context(), "", task)
+		if !errors.Is(err, pebble.ErrNotFound) {
+			t.Fatalf("H%d failed to reach index check: %v", height, err)
+		}
+		if err := db.Close(); err != nil {
+			t.Fatal(err)
+		}
+		db, err = pebble.Open(dir, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		task.Stage = "corrected"
+	}
+	if err := drain(t.Context(), db, time.Now(), func(context.Context, Task) error { return errors.New("rejected task survived restart") }); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestPermanentRepairRequiresCompletedIdentity(t *testing.T) {
+	db, err := pebble.Open(t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	index, err := indexer.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = index.Close() }()
+	p := Publisher{Ledger: db, Index: index}
+	task := Task{Manifest: Manifest{RootRef: common.Hash{2}, Count: 1}, Height: 4, Stage: "original"}
+	reject := func(candidate Task) {
+		t.Helper()
+		if err := p.RepairPermanent(t.Context(), "", candidate); err == nil || !strings.Contains(err.Error(), "completed publication") {
+			t.Fatalf("repair without matching history: %v", err)
+		}
+	}
+	reject(task)
+	if err := Promote(db, task); err != nil {
+		t.Fatal(err)
+	}
+	reject(task)
+	if err := drain(t.Context(), db, time.Now(), func(_ context.Context, got Task) error {
+		if got != task {
+			t.Fatalf("pending changed: %v", got)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	wrong := task
+	wrong.Height++
+	reject(wrong)
+	wrong = task
+	wrong.Manifest.Count++
+	reject(wrong)
+	task.Stage = "backup"
+	if err := p.RepairPermanent(t.Context(), "", task); !errors.Is(err, pebble.ErrNotFound) {
+		t.Fatalf("completed identity should require index verification: %v", err)
 	}
 }
 

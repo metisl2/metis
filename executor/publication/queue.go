@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"time"
 
 	"github.com/cockroachdb/pebble/v2"
@@ -88,7 +89,22 @@ func Promote(db *pebble.DB, t Task) error {
 // Drain processes only active candidates and unfinished jobs. Completion is
 // recorded after both discovery indexes are reconciled. Independent roots
 // continue when an origin, an indexed height or a proof is unavailable.
-func Drain(ctx context.Context, db *pebble.DB, now time.Time, publish func(context.Context, Task) error) error {
+func (p Publisher) Drain(ctx context.Context, work string, now time.Time, timeout time.Duration) error {
+	return drain(ctx, p.Ledger, now, func(ctx context.Context, t Task) error {
+		jobCtx, cancel := context.WithTimeout(ctx, timeout)
+		defer cancel()
+		if err := p.publishRetained(jobCtx, work, t); err != nil {
+			if errors.Is(err, l1source.ErrFinalityConflict) {
+				return Stop(p.Ledger, t.Manifest.RootRef.Hex(), err)
+			}
+			return err
+		}
+		log.Printf("published RootRef %s at H%d", t.Manifest.RootRef, t.Height)
+		return nil
+	})
+}
+
+func drain(ctx context.Context, db *pebble.DB, now time.Time, publish func(context.Context, Task) error) error {
 	if err := freezeDue(db, now); err != nil {
 		return err
 	}

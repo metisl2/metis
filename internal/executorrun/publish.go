@@ -106,9 +106,7 @@ func Publish(ctx context.Context, db, stage, manifest, region, work, network, co
 	if repair {
 		err = pub.RepairPermanent(ctx, work, t)
 	} else {
-		err = publication.RunTask(ctx, ledger, t, func(ctx context.Context, t publication.Task) error {
-			return pub.PublishPermanent(ctx, work, t)
-		})
+		err = pub.PublishPermanent(ctx, work, t)
 	}
 	if errors.Is(err, l1source.ErrFinalityConflict) {
 		return publication.Stop(ledger, m.RootRef.Hex(), err)
