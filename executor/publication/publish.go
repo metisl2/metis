@@ -15,6 +15,7 @@ import (
 
 	"github.com/metisl2/metis/executor/imt"
 	"github.com/metisl2/metis/executor/indexer"
+	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/protocol/bridge"
 )
 
@@ -23,62 +24,74 @@ func tagged(name string, data []byte) common.Hash {
 	d := tag(name)
 	return crypto.Keccak256Hash(d[:], crypto.Keccak256(data))
 }
-func word(n uint64) []byte { var b [32]byte; binary.BigEndian.PutUint64(b[24:], n); return b[:] }
 
-// Publish uses a staging bundle from the verified Accepted-finality producer.
-// Callers retain that bundle until the reference is discoverable.
-// The ledger is dedicated to this store and survives process restarts.
-func Publish(ctx context.Context, index *indexer.Index, height uint64, stage string, m Manifest, ledger *pebble.DB, store Store, repair bool, check RouteCheck) error {
-	mode := Archive
-	if repair {
-		mode = Repair
-	}
-	if err := Upload(ctx, index, height, stage, m, ledger, store, mode, check); err != nil {
+// Publisher binds the installed history to one store and its durable ledger.
+type Publisher struct {
+	Index  *indexer.Index
+	Ledger *pebble.DB
+	Store  Store
+	Image  *genesis.Image
+}
+
+// PublishPermanent reopens native evidence even for a resumed task.
+func (p Publisher) PublishPermanent(ctx context.Context, work string, t Task) error {
+	return p.publishArchive(ctx, work, t, publicationCursor{ledger: p.Ledger})
+}
+
+// RepairPermanent checks all dependencies without consuming a pending task
+// or changing either stream's upload cursor.
+func (p Publisher) RepairPermanent(ctx context.Context, work string, t Task) error {
+	return p.publishArchive(ctx, work, t, publicationCursor{})
+}
+
+func (p Publisher) publishArchive(ctx context.Context, work string, t Task, cursor publicationCursor) error {
+	if err := p.upload(ctx, t, cursor, func(f frozenEvidence) error {
+		return f.verifyArchive(work, p.Image)
+	}); err != nil {
 		return err
 	}
-	if repair {
+	m := t.Manifest
+	if cursor.ledger == nil {
 		for _, dir := range catalogDirs(m) {
-			if err := store.repairCatalog(ctx, ledger, dir, m.RootRef); err != nil {
+			if err := p.Store.repairCatalog(ctx, p.Ledger, dir, m.RootRef); err != nil {
 				return err
 			}
 		}
 	}
-	return store.Discover(ctx, ledger, m)
+	return p.Store.discover(ctx, p.Ledger, m)
 }
 
-// UploadMode separates progress for immutable dependencies. Repair always
-// verifies all objects without advancing either publication stream.
-type UploadMode uint8
-
-const (
-	Archive UploadMode = iota
-	Live
-	Repair
-)
-
-// Upload only exposes immutable dependencies. Discovery is a separate commit.
-func Upload(ctx context.Context, index *indexer.Index, height uint64, stage string, m Manifest, ledger *pebble.DB, store Store, mode UploadMode, check RouteCheck) error {
-	if check == nil {
-		return errors.New("missing publication authority")
+func (p Publisher) freeze(t Task) (map[string][]byte, frozenEvidence, error) {
+	s, err := p.Index.At(t.Height)
+	if err != nil {
+		return nil, frozenEvidence{}, err
 	}
-	s, err := index.At(height)
+	return checkBundle(p.Index, s, t.Height, t.Stage, t.Manifest)
+}
+
+// Only this immutable write sequence is common to both authorities. Keep
+// the checked bytes in memory until the reference itself has been written.
+func (p Publisher) upload(ctx context.Context, t Task, cursor publicationCursor, verify func(frozenEvidence) error) error {
+	objects, frozen, err := p.freeze(t)
 	if err != nil {
 		return err
 	}
-	objects, frozen, err := checkBundle(index, s, height, stage, m)
-	if err != nil {
+	check := func() error {
+		if err := CheckConflict(p.Ledger); err != nil {
+			return err
+		}
+		return verify(frozen)
+	}
+	if err := check(); err != nil {
 		return err
 	}
-	refKey := fmt.Sprintf(rootRefObjectPath, m.RootRef)
+	refKey := fmt.Sprintf(rootRefObjectPath, t.Manifest.RootRef)
 	ref := objects[refKey]
 	delete(objects, refKey)
-	if err := check(ctx, frozen); err != nil {
-		return err
-	}
 	write := func(key string, data []byte) error {
-		return store.Immutable(ctx, key, data)
+		return p.Store.immutable(ctx, key, data)
 	}
-	if err := publishEpoch(index, frozen.Root, m, ledger, mode, write); err != nil {
+	if err := publishEpoch(p.Index, frozen.Root, t.Manifest, cursor, write); err != nil {
 		return err
 	}
 	for key, data := range objects {
@@ -86,13 +99,13 @@ func Upload(ctx context.Context, index *indexer.Index, height uint64, stage stri
 			return err
 		}
 	}
-	if err := check(ctx, frozen); err != nil {
+	if err := check(); err != nil {
 		return err
 	}
 	return write(refKey, ref)
 }
 
-func checkBundle(index *indexer.Index, s indexer.Snapshot, height uint64, stage string, m Manifest) (map[string][]byte, FrozenEvidence, error) {
+func checkBundle(index *indexer.Index, s indexer.Snapshot, height uint64, stage string, m Manifest) (map[string][]byte, frozenEvidence, error) {
 	// Check the closed set of referenced staging objects before any public write.
 	objects := make(map[string][]byte)
 	read := func(key string) ([]byte, error) {
@@ -105,59 +118,56 @@ func checkBundle(index *indexer.Index, s indexer.Snapshot, height uint64, stage 
 	id := m.RootIdentity
 	ref, err := read(fmt.Sprintf(rootRefObjectPath, m.RootRef))
 	if err != nil {
-		return nil, FrozenEvidence{}, err
+		return nil, frozenEvidence{}, err
 	}
 	if len(ref) != 96 || tagged("ROOT_REF", ref) != m.RootRef || !bytes.Equal(ref, m.refBytes()) {
-		return nil, FrozenEvidence{}, errors.New("invalid staged RootRef")
+		return nil, frozenEvidence{}, errors.New("invalid staged RootRef")
 	}
 	root, err := read(fmt.Sprintf(rootObjectPath, id))
 	if err != nil {
-		return nil, FrozenEvidence{}, err
+		return nil, frozenEvidence{}, err
 	}
 	d := tag("ROOT_IDENTITY")
 	if len(root) != 288 || crypto.Keccak256Hash(d[:], root) != id {
-		return nil, FrozenEvidence{}, errors.New("invalid staged RootIdentity")
+		return nil, frozenEvidence{}, errors.New("invalid staged RootIdentity")
 	}
 	r := s.Root
 	if common.Hash(root[:32]) != r.SourceDomain || m.Epoch != r.Epoch {
 		r, _, err = index.EpochAt(common.Hash(root[:32]), m.Epoch, height)
 		if err != nil {
-			return nil, FrozenEvidence{}, err
+			return nil, frozenEvidence{}, err
 		}
 	}
 	rootID, err := r.ID()
 	if err != nil {
-		return nil, FrozenEvidence{}, err
+		return nil, frozenEvidence{}, err
 	}
 	tree := imt.TreeID(r)
 	if !s.Checkpoint.Present || m.Tree != tree || m.TileFormatVersion != imt.TileFormatV1 || m.Epoch != r.Epoch || m.Count != r.EpochCount || m.Count == 0 || id != rootID {
-		return nil, FrozenEvidence{}, errors.New("manifest differs from installed Outbox root")
+		return nil, frozenEvidence{}, errors.New("manifest differs from installed Outbox root")
 	}
 	evidence, err := read(fmt.Sprintf(evidenceObjectPath, id, m.Evidence))
 	if err != nil {
-		return nil, FrozenEvidence{}, err
+		return nil, frozenEvidence{}, err
 	}
 	proof, err := bridge.DecodeRootProof(evidence)
 	if err != nil || tagged("ROOT_EVIDENCE", evidence) != m.Evidence || proof.Height != height {
-		return nil, FrozenEvidence{}, errors.New("invalid staged evidence")
+		return nil, frozenEvidence{}, errors.New("invalid staged evidence")
 	}
-	if err := checkAccepted(s, proof.AcceptedID, read); err != nil {
-		return nil, FrozenEvidence{}, err
+	record, err := read(fmt.Sprintf(acceptedObjectPath, proof.AcceptedID))
+	if err != nil {
+		return nil, frozenEvidence{}, err
 	}
-	return objects, FrozenEvidence{
+	return objects, frozenEvidence{
 		Snapshot: s, Root: r, Proof: proof,
-		Record: objects[fmt.Sprintf(acceptedObjectPath, proof.AcceptedID)],
+		Record: record,
 	}, nil
 }
 
-func publishEpoch(index *indexer.Index, r bridge.RootIdentity, m Manifest, ledger *pebble.DB, mode UploadMode, write func(string, []byte) error) error {
+func publishEpoch(index *indexer.Index, r bridge.RootIdentity, m Manifest, cursor publicationCursor, write func(string, []byte) error) error {
 	var err error
 	space := imt.TileSpace{TileFormatVersion: m.TileFormatVersion, Tree: m.Tree, Epoch: m.Epoch}
-	prefix := fmt.Sprintf("%d/%s/%d/", space.TileFormatVersion, m.Tree, m.Epoch)
-	if mode == Live {
-		prefix = "live-upload/" + prefix
-	}
-	cursor := publicationCursor{ledger, prefix, mode == Repair}
+	cursor.prefix += fmt.Sprintf("%d/%s/%d/", space.TileFormatVersion, m.Tree, m.Epoch)
 	var full [imt.Depth / imt.TileHeight]uint64
 	for i := range full {
 		full[i], err = cursor.get(fmt.Sprintf("level/%d", i*imt.TileHeight))
@@ -201,11 +211,10 @@ func publishEpoch(index *indexer.Index, r bridge.RootIdentity, m Manifest, ledge
 type publicationCursor struct {
 	ledger *pebble.DB
 	prefix string
-	repair bool
 }
 
 func (c publicationCursor) get(key string) (uint64, error) {
-	if c.repair {
+	if c.ledger == nil {
 		return 0, nil
 	}
 	b, closer, err := c.ledger.Get([]byte(c.prefix + key))
@@ -223,25 +232,10 @@ func (c publicationCursor) get(key string) (uint64, error) {
 }
 func (c publicationCursor) set(key string, n uint64) error {
 	// A historical repair must not move a newer publication cursor.
-	if c.repair {
+	if c.ledger == nil {
 		return nil
 	}
 	return c.ledger.Set([]byte(c.prefix+key), binary.BigEndian.AppendUint64(nil, n), pebble.Sync)
-}
-
-func checkAccepted(s indexer.Snapshot, accepted common.Hash, read func(string) ([]byte, error)) error {
-	record, err := read(fmt.Sprintf(acceptedObjectPath, accepted))
-	if err != nil {
-		return err
-	}
-	h := s.Head
-	post := bytes.Join([][]byte{word(h.H), h.BlockID[:], h.ConsensusRoot[:], word(h.E), h.ExecutionHash[:], h.ExecutionRoot[:],
-		word(1), s.Checkpoint.Identity[:], s.Checkpoint.Root[:], word(s.Checkpoint.Count)}, nil)
-	if len(record) != 64+len(post) || !bytes.Equal(record[64:], post) {
-		return errors.New("accepted post-anchor differs from indexed common head")
-	}
-
-	return nil
 }
 
 func publishTile(index *indexer.Index, r bridge.RootIdentity, space imt.TileSpace, count uint64, t imt.Tile, cursor publicationCursor, write func(string, []byte) error) error {

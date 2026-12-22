@@ -1,15 +1,8 @@
 package executorrun
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
-	"fmt"
-
-	"github.com/cockroachdb/pebble/v2"
-	"github.com/ethereum/go-ethereum/common"
-	"github.com/ethereum/go-ethereum/crypto"
 
 	"github.com/metisl2/metis/executor/indexer"
 	"github.com/metisl2/metis/executor/publication"
@@ -41,66 +34,10 @@ func Rebuild(ctx context.Context, config string) error {
 		return err
 	}
 	defer func() { _ = ledger.Close() }()
-	err = rebuildLedger(ctx, index, ledger, store, image, c.routeWork())
+	pub := publication.Publisher{Index: index, Image: image, Ledger: ledger, Store: store}
+	err = pub.Rebuild(ctx, c.routeWork())
 	if errors.Is(err, l1source.ErrFinalityConflict) {
-		return stopPublication(ledger, c.routeWork(), err)
+		return publication.Stop(ledger, c.routeWork(), err)
 	}
 	return err
-}
-
-func publishFirstProof(ctx context.Context, store publication.Store, digest common.Hash, proof []byte) error {
-	return store.Immutable(ctx, fmt.Sprintf("v1/first-proofs/%s.bin", digest), proof)
-}
-
-// An orphaned opening stays recoverable. Restoring immutable bytes never
-// reactivates a pointer, authenticates a branch or adds a catalog entry.
-func rebuildLedger(ctx context.Context, index *indexer.Index, db *pebble.DB, store publication.Store, image *genesis.Image, work string) error {
-	var retained bool
-	first := visitRetained(db, "first-bytes", func(key, proof []byte) error {
-		retained = true
-		digest := crypto.Keccak256Hash(proof)
-		if !bytes.Equal(key, []byte(digest.Hex())) {
-			return errors.New("retained first proof digest mismatch")
-		}
-		return publishFirstProof(ctx, store, digest, proof)
-	})
-	live := visitRetained(db, "material", func(key, raw []byte) error {
-		retained = true
-		var intent liveIntent
-		if err := json.Unmarshal(raw, &intent); err != nil {
-			return err
-		}
-		t := intent.Task
-		if !bytes.Equal(key, []byte(t.Manifest.RootRef.Hex())) {
-			return errors.New("retained live task identity mismatch")
-		}
-		return publication.Upload(ctx, index, t.Height, t.Stage, t.Manifest, db, store, publication.Repair, func(_ context.Context, f publication.FrozenEvidence) error {
-			if err := f.Snapshot.MatchAccepted(intent.Post); err != nil {
-				return err
-			}
-			return verifyFrozen(image, intent.Post, f)
-		})
-	})
-	archive := publication.Rebuild(ctx, index, db, store, frozenRoute(work, image))
-	// The ledger can contain only live publications before the first
-	// independently finalized endpoint.
-	if retained && errors.Is(archive, publication.ErrNoCompleted) {
-		archive = nil
-	}
-	return errors.Join(first, live, archive)
-}
-
-func visitRetained(db *pebble.DB, name string, visit func([]byte, []byte) error) error {
-	prefix := []byte(name + "/")
-	it, err := db.NewIter(&pebble.IterOptions{LowerBound: prefix, UpperBound: []byte(name + "0")})
-	if err != nil {
-		return err
-	}
-	defer func() { _ = it.Close() }()
-	for it.First(); it.Valid(); it.Next() {
-		if err := visit(it.Key()[len(prefix):], it.Value()); err != nil {
-			return err
-		}
-	}
-	return it.Error()
 }

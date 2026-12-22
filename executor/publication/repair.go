@@ -15,7 +15,7 @@ import (
 // root and all its dependencies. Mutable hint loss must not make a surviving
 // private membership marker sufficient evidence of public discoverability.
 func (s Store) repairCatalog(ctx context.Context, ledger *pebble.DB, dir string, ref common.Hash) error {
-	return s.update(ctx, dir+"/index.json", func(raw []byte) ([]byte, error) {
+	return s.update(ctx, ledger, dir+"/index.json", func(raw []byte) ([]byte, error) {
 		var head catalogHead
 		edge := catalogPage{RootRef: ref}
 		if raw != nil {
@@ -61,7 +61,7 @@ func (s Store) recoverPage(ctx context.Context, ledger *pebble.DB, dir string, h
 		return page, err
 	}
 	if missing {
-		err = s.Immutable(ctx, key, data)
+		err = s.immutable(ctx, key, data)
 	}
 	return page, err
 }

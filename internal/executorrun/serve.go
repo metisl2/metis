@@ -73,7 +73,7 @@ func runPublication(ctx context.Context, c proofConfig, index *indexer.Index, le
 		func(ctx context.Context) error {
 			ctx, cancel := context.WithTimeout(ctx, c.workTimeout)
 			defer cancel()
-			if err := checkConflict(ledger); err != nil {
+			if err := publication.CheckConflict(ledger); err != nil {
 				return err
 			}
 			return syncProofIndex(ctx, c, index, image)
@@ -129,25 +129,6 @@ func runPublication(ctx context.Context, c proofConfig, index *indexer.Index, le
 	}
 	wg.Wait()
 	return nil
-}
-
-var conflictKey = []byte("native-conflict")
-
-func stopPublication(db *pebble.DB, evidence string, cause error) error {
-	err := fmt.Errorf("%s: %w", evidence, cause)
-	return errors.Join(err, db.Set(conflictKey, []byte(err.Error()), pebble.Sync))
-}
-
-func checkConflict(db *pebble.DB) error {
-	detail, closer, err := db.Get(conflictKey)
-	if errors.Is(err, pebble.ErrNotFound) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	defer func() { _ = closer.Close() }()
-	return fmt.Errorf("%w: %s", l1source.ErrFinalityConflict, detail)
 }
 
 func Run(ctx context.Context, out, diagnostics io.Writer, file, permission string, interval, workTimeout time.Duration, once bool) error {
@@ -234,7 +215,7 @@ func intakeTasks(c proofConfig, ledger *pebble.DB, now time.Time) error {
 
 func archiveCycle(ctx context.Context, c proofConfig, index *indexer.Index, ledger *pebble.DB, image *genesis.Image, store publication.Store) error {
 	var failures []error
-	if err := checkConflict(ledger); err != nil {
+	if err := publication.CheckConflict(ledger); err != nil {
 		return err
 	}
 	if c.EvidenceWork != "" {
@@ -246,13 +227,14 @@ func archiveCycle(ctx context.Context, c proofConfig, index *indexer.Index, ledg
 		}
 	}
 	now := time.Now()
-	failures = append(failures, promoteLive(ledger), intakeTasks(c, ledger, now))
+	failures = append(failures, publication.PromoteLive(ledger), intakeTasks(c, ledger, now))
+	pub := publication.Publisher{Image: image, Index: index, Ledger: ledger, Store: store}
 	err := publication.Drain(ctx, ledger, now, func(ctx context.Context, t publication.Task) error {
 		jobCtx, cancel := context.WithTimeout(ctx, c.workTimeout)
 		defer cancel()
-		if err := publication.Publish(jobCtx, index, t.Height, t.Stage, t.Manifest, ledger, store, false, frozenRoute(c.routeWork(), image)); err != nil {
+		if err := pub.PublishPermanent(jobCtx, c.routeWork(), t); err != nil {
 			if errors.Is(err, l1source.ErrFinalityConflict) {
-				return stopPublication(ledger, t.Manifest.RootRef.Hex(), err)
+				return publication.Stop(ledger, t.Manifest.RootRef.Hex(), err)
 			}
 			return err
 		}

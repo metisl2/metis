@@ -71,7 +71,7 @@ func TestIncrementalPublication(t *testing.T) {
 				}
 				pending = append(pending, tile)
 				g.Go(func() error {
-					if err := s.Immutable(gctx, key, raw); err != nil {
+					if err := s.immutable(gctx, key, raw); err != nil {
 						return err
 					}
 					writes.Add(1)
@@ -114,7 +114,7 @@ func TestIncrementalPublication(t *testing.T) {
 		key := fmt.Sprintf("v1/trees/%s/epochs/0/messages/%d", space.Tree, count-1)
 		started := time.Now()
 		writes, size := publish(base + imt.TileCapacity)
-		if err = s.Immutable(ctx, key, envelope); err != nil {
+		if err = s.immutable(ctx, key, envelope); err != nil {
 			t.Fatal(err)
 		}
 		lag := time.Since(started)

@@ -137,3 +137,49 @@ func TestOneShotPublicationFreezesBeforeFirstWrite(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestPromotionAfterRestart(t *testing.T) {
+	dir := t.TempDir()
+	open := func() *pebble.DB {
+		db, err := pebble.Open(dir, &pebble.Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return db
+	}
+	db := open()
+	defer func() { _ = db.Close() }()
+	now := time.Unix(100, 0)
+	a := Task{Height: 10, Stage: "objects", FinalEpoch: true, Manifest: Manifest{Count: 1, RootIdentity: common.Hash{1}, RootRef: common.Hash{2}}}
+	b := a
+	b.Height, b.Manifest.RootRef = 11, common.Hash{3}
+	if err := Observe(db, a, now, 0); err != nil {
+		t.Fatal(err)
+	}
+	intent := liveIntent{Task: b, Accepted: common.Hash{4}}
+	if err := intent.save(db); err != nil {
+		t.Fatal(err)
+	}
+	drain := func(want Task) {
+		t.Helper()
+		if err := PromoteLive(db); err != nil {
+			t.Fatal(err)
+		}
+		var published []Task
+		if err := Drain(t.Context(), db, now, func(_ context.Context, task Task) error {
+			published = append(published, task)
+			return nil
+		}); err != nil || len(published) != 1 || published[0] != want {
+			t.Fatal("unexpected archive tasks", published, err)
+		}
+	}
+	drain(a)
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db = open()
+	if err := db.Set(NativeHeightKey(b.Height), intent.Accepted[:], pebble.Sync); err != nil {
+		t.Fatal(err)
+	}
+	drain(b)
+}

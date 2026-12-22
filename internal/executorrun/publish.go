@@ -20,6 +20,13 @@ import (
 	"github.com/metisl2/metis/executor/publication"
 )
 
+func (c proofConfig) routeWork() string {
+	if c.EvidenceWork != "" {
+		return c.EvidenceWork
+	}
+	return filepath.Dir(c.Network)
+}
+
 type storeConfig struct {
 	Region, Endpoint, Bucket string
 }
@@ -62,7 +69,7 @@ func (r storeConfig) open(ctx context.Context, db string) (publication.Store, *p
 		}
 	}
 	if err == nil {
-		err = checkConflict(ledger)
+		err = publication.CheckConflict(ledger)
 	}
 	if err != nil {
 		_ = ledger.Close()
@@ -95,11 +102,16 @@ func Publish(ctx context.Context, db, stage, manifest, region, work, network, co
 		return err
 	}
 	t := publication.Task{Manifest: m, Stage: stage, Height: height}
-	err = publication.RunTask(ctx, ledger, t, func(ctx context.Context, t publication.Task) error {
-		return publication.Publish(ctx, idx, t.Height, t.Stage, t.Manifest, ledger, store, repair, frozenRoute(work, image))
-	})
+	pub := publication.Publisher{Index: idx, Image: image, Ledger: ledger, Store: store}
+	if repair {
+		err = pub.RepairPermanent(ctx, work, t)
+	} else {
+		err = publication.RunTask(ctx, ledger, t, func(ctx context.Context, t publication.Task) error {
+			return pub.PublishPermanent(ctx, work, t)
+		})
+	}
 	if errors.Is(err, l1source.ErrFinalityConflict) {
-		return stopPublication(ledger, m.RootRef.Hex(), err)
+		return publication.Stop(ledger, m.RootRef.Hex(), err)
 	}
 	return err
 }

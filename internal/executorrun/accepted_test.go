@@ -320,7 +320,8 @@ func verifyLivePromotion(t *testing.T, work string, image *genesis.Image, idx *i
 	}
 	epoch := fmt.Sprintf("trees/%s/epochs/%d/", m.Tree, m.Epoch)
 	publish := func(dir string) error {
-		return publication.Publish(ctx, idx, task.Height, task.Stage, m, db, store, false, frozenRoute(dir, image))
+		pub := publication.Publisher{Index: idx, Image: image, Ledger: db, Store: store}
+		return pub.PublishPermanent(ctx, dir, task)
 	}
 	if err = publish(scratch); err == nil || !strings.Contains(err.Error(), "missing authenticated Accepted evidence") {
 		t.Fatal("missing history allowed publication", err)
@@ -373,40 +374,7 @@ func TestNativePublicationRestart(t *testing.T) {
 	}
 	db := open()
 	defer func() { _ = db.Close() }()
-	now := time.Unix(100, 0)
-	a := publication.Task{Height: 10, Stage: "objects", FinalEpoch: true, Manifest: publication.Manifest{Count: 1, RootIdentity: common.Hash{1}, RootRef: common.Hash{2}}}
-	b := a
-	b.Height, b.Manifest.RootRef = 11, common.Hash{3}
-	if err := publication.Observe(db, a, now, 0); err != nil {
-		t.Fatal(err)
-	}
-	intent := liveIntent{Task: b, Accepted: common.Hash{4}}
-	if err := intent.save(db); err != nil {
-		t.Fatal(err)
-	}
-	drain := func(want publication.Task) {
-		t.Helper()
-		if err := promoteLive(db); err != nil {
-			t.Fatal(err)
-		}
-		var published []publication.Task
-		if err := publication.Drain(t.Context(), db, now, func(_ context.Context, task publication.Task) error {
-			published = append(published, task)
-			return nil
-		}); err != nil || len(published) != 1 || published[0] != want {
-			t.Fatal("unexpected archive tasks", published, err)
-		}
-	}
-	drain(a)
-	if err := db.Close(); err != nil {
-		t.Fatal(err)
-	}
-	db = open()
-	if err := db.Set(nativeHeightKey(b.Height), intent.Accepted[:], pebble.Sync); err != nil {
-		t.Fatal(err)
-	}
-	drain(b)
-	if err := stopPublication(db, "verified-pair", l1source.ErrFinalityConflict); !errors.Is(err, l1source.ErrFinalityConflict) {
+	if err := publication.Stop(db, "verified-pair", l1source.ErrFinalityConflict); !errors.Is(err, l1source.ErrFinalityConflict) {
 		t.Fatal(err)
 	}
 	if err := db.Close(); err != nil {

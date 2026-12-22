@@ -1,17 +1,43 @@
-package executorrun
+package publication
 
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
+	"github.com/ethereum/go-ethereum/common"
+
+	"github.com/metisl2/metis/l1source/checkpoint"
+
 	"github.com/metisl2/metis/executor/indexer"
-	"github.com/metisl2/metis/executor/publication"
 	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/jsonfile"
 	"github.com/metisl2/metis/protocol"
 	"github.com/metisl2/metis/protocol/bridge"
 )
+
+func TestStagedRecordDoesNotAuthorizeArchive(t *testing.T) {
+	v, err := jsonfile.Read[struct {
+		Accepted   checkpoint.VerifiedAccepted
+		AcceptedID common.Hash
+	}]("../../spec/testvectors/executor/staged-root.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	post := v.Accepted
+	f := frozenEvidence{
+		Proof:    bridge.RootProof{AcceptedID: v.AcceptedID, Height: post.H},
+		Record:   post.RecordABI(),
+		Snapshot: indexer.Snapshot{Head: protocol.Head{H: post.H, E: post.E, BlockID: post.BlockID, ConsensusRoot: post.ConsensusRoot, ExecutionHash: post.ExecutionHash, ExecutionRoot: post.ExecutionRoot}, Checkpoint: post.Outbox},
+	}
+	if err := f.Snapshot.MatchAccepted(post); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.verifyArchive(t.TempDir(), &genesis.Image{}); err == nil || !strings.Contains(err.Error(), "missing authenticated Accepted evidence") {
+		t.Fatalf("staged matching endpoint without independent finality: %v", err)
+	}
+}
 
 func TestFrozenRouteAtFinalizedDeployment(t *testing.T) {
 	work := os.Getenv("METIS_FROZEN_WORK")
@@ -27,7 +53,7 @@ func TestFrozenRouteAtFinalizedDeployment(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	m, err := jsonfile.Read[publication.Manifest](filepath.Join(work, "static-manifest.json"))
+	m, err := jsonfile.Read[Manifest](filepath.Join(work, "static-manifest.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -38,7 +64,7 @@ func TestFrozenRouteAtFinalizedDeployment(t *testing.T) {
 		}
 		return data
 	}
-	var f publication.FrozenEvidence
+	var f frozenEvidence
 	f.Root, err = bridge.DecodeRootIdentity(read("v1/roots/" + m.RootIdentity.Hex() + "/root.bin"))
 	if err != nil {
 		t.Fatal(err)
@@ -54,12 +80,11 @@ func TestFrozenRouteAtFinalizedDeployment(t *testing.T) {
 	}
 	post := final.Record()
 	f.Snapshot = indexer.Snapshot{Head: protocol.Head{H: post.H, E: post.E, BlockID: post.BlockID, ConsensusRoot: post.ConsensusRoot, ExecutionRoot: post.ExecutionRoot, ExecutionHash: post.ExecutionHash}, Checkpoint: post.Outbox}
-	check := frozenRoute(work, image)
-	if err := check(t.Context(), f); err != nil {
+	if err := f.verifyArchive(work, image); err != nil {
 		t.Fatal(err)
 	}
 	f.Record[0] ^= 1
-	if err := check(t.Context(), f); err == nil {
+	if err := f.verifyArchive(work, image); err == nil {
 		t.Fatal("archived record mismatch was accepted")
 	}
 }

@@ -5,7 +5,6 @@ import (
 	"cmp"
 	"context"
 	"encoding/binary"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -27,8 +26,6 @@ import (
 	"github.com/metisl2/metis/l1source/checkpoint"
 	"github.com/metisl2/metis/protocol/bridge"
 )
-
-func nativeHeightKey(h uint64) []byte { return []byte(fmt.Sprintf("native-height/%020d", h)) }
 
 type readyEvidence struct {
 	AcceptedID, Checkpoint common.Hash
@@ -75,13 +72,13 @@ func stageDemands(ctx context.Context, c proofConfig, image *genesis.Image, inde
 			continue
 		}
 		d.Height = final.Record().H
-		heightKey := nativeHeightKey(d.Height)
+		heightKey := publication.NativeHeightKey(d.Height)
 		old, closer, e := ledger.Get(heightKey)
 		if e == nil {
 			conflict := !bytes.Equal(old, d.AcceptedID[:])
 			_ = closer.Close()
 			if conflict {
-				return stopPublication(ledger, string(key), fmt.Errorf("%w at H%d: different AcceptedIDs", l1source.ErrFinalityConflict, d.Height))
+				return publication.Stop(ledger, string(key), fmt.Errorf("%w at H%d: different AcceptedIDs", l1source.ErrFinalityConflict, d.Height))
 			}
 		} else if !errors.Is(e, pebble.ErrNotFound) {
 			return e
@@ -99,7 +96,7 @@ func stageDemands(ctx context.Context, c proofConfig, image *genesis.Image, inde
 		}
 		cancel()
 		if errors.Is(err, l1source.ErrFinalityConflict) {
-			return stopPublication(ledger, string(job.key), err)
+			return publication.Stop(ledger, string(job.key), err)
 		}
 		if err != nil {
 			failures = append(failures, err)
@@ -110,44 +107,6 @@ func stageDemands(ctx context.Context, c proofConfig, image *genesis.Image, inde
 		}
 	}
 	return errors.Join(failures...)
-}
-
-func promotionKey(ref common.Hash) []byte { return []byte("promote/" + ref.Hex()) }
-
-// A previous endpoint may already have staged this sealed epoch. Preserve
-// each published RootRef as a separate job when native evidence arrives,
-// even if the live PUT result was unknown. Publish reopens that evidence.
-func promoteLive(db *pebble.DB) error {
-	it, err := db.NewIter(&pebble.IterOptions{LowerBound: []byte("promote/"), UpperBound: []byte("promote0")})
-	if err != nil {
-		return err
-	}
-	defer func() { _ = it.Close() }()
-	for it.First(); it.Valid(); it.Next() {
-		var intent liveIntent
-		if err := json.Unmarshal(it.Value(), &intent); err != nil {
-			return err
-		}
-		id, closer, err := db.Get(nativeHeightKey(intent.Task.Height))
-		if errors.Is(err, pebble.ErrNotFound) {
-			continue
-		}
-		if err != nil {
-			return err
-		}
-		match := bytes.Equal(id, intent.Accepted[:])
-		_ = closer.Close()
-		if !match {
-			continue
-		}
-		if err := publication.Promote(db, intent.Task); err != nil {
-			return err
-		}
-		if err := db.Delete(it.Key(), pebble.Sync); err != nil {
-			return err
-		}
-	}
-	return it.Error()
 }
 
 func stageEndpoint(ctx context.Context, c proofConfig, image *genesis.Image, index *indexer.Index, ledger *pebble.DB, d readyEvidence, post checkpoint.VerifiedAccepted, live bool) error {

@@ -135,7 +135,7 @@ fi
 if [[ $mode == bridge ]]; then
   bash tools/bridge/worker-recovery.sh "$work"
   bash tools/bridge/origin-eviction.sh "$work"
-  METIS_FROZEN_WORK="$PWD/$work" go test -count=1 ./internal/executorrun -run '^TestFrozenRouteAtFinalizedDeployment$'
+  METIS_FROZEN_WORK="$PWD/$work" go test -count=1 ./executor/publication -run '^TestFrozenRouteAtFinalizedDeployment$'
 fi
 if [[ ${METIS_BRIDGE_MIXED:-} == 1 || $mode == metis ]]; then
   METIS_EXECUTOR_INDEX="$work/executor-ethereum" METIS_EXECUTOR_ARCHIVE="$work" go test -count=1 ./internal/executorrun -run '^TestSignedBridgeArchive$'

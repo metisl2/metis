@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/big"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -15,12 +16,22 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/ethclient"
+	"github.com/ethereum/go-ethereum/rpc"
+
+	"github.com/metisl2/metis/internal/settlementview"
+	"github.com/metisl2/metis/l1source"
+
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/cockroachdb/pebble/v2"
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/crypto"
+
+	"github.com/metisl2/metis/internal/jsonfile"
 
 	"github.com/metisl2/metis/executor/imt"
 	"github.com/metisl2/metis/executor/indexer"
@@ -81,10 +92,10 @@ func TestS3ConditionalDiscovery(t *testing.T) {
 	}
 	tree = crypto.Keccak256Hash(crypto.FromECDSAPub(&key.PublicKey))
 	obj := "test/" + tree.Hex()
-	if err = s.Immutable(ctx, obj, []byte("first")); err != nil {
+	if err = s.immutable(ctx, obj, []byte("first")); err != nil {
 		t.Fatal(err)
 	}
-	if err = s.Immutable(ctx, obj, []byte("other")); err == nil {
+	if err = s.immutable(ctx, obj, []byte("other")); err == nil {
 		t.Fatal("immutable overwrite accepted")
 	}
 	b, etag, err := s.read(ctx, obj, 5)
@@ -108,10 +119,10 @@ func TestS3ConditionalDiscovery(t *testing.T) {
 	})
 	h := crypto.Keccak256Hash(tree[:])
 	uncertain := Manifest{Tree: h, Count: 1, RootIdentity: h, RootRef: h}
-	if err = transient.Discover(ctx, ledger, uncertain); err == nil || !fault.dropped {
+	if err = transient.discover(ctx, ledger, uncertain); err == nil || !fault.dropped {
 		t.Fatal("expected lost catalog acknowledgment", err)
 	}
-	if err = s.Discover(ctx, ledger, uncertain); err != nil {
+	if err = s.discover(ctx, ledger, uncertain); err != nil {
 		t.Fatal(err)
 	}
 	uDir := "v1/trees/" + h.Hex() + "/epochs/0/roots"
@@ -154,7 +165,7 @@ func TestS3ConditionalDiscovery(t *testing.T) {
 		h := crypto.Keccak256Hash([]byte{byte(i)})
 		m[i] = Manifest{Tree: tree, Count: uint64(i + 1), RootIdentity: h, RootRef: h}
 		wg.Go(func() {
-			if err := s.Discover(ctx, ledger, m[i]); err != nil {
+			if err := s.discover(ctx, ledger, m[i]); err != nil {
 				t.Error(err)
 			}
 		})
@@ -163,7 +174,7 @@ func TestS3ConditionalDiscovery(t *testing.T) {
 	if t.Failed() {
 		return
 	}
-	if err = s.Discover(ctx, ledger, m[0]); err != nil {
+	if err = s.discover(ctx, ledger, m[0]); err != nil {
 		t.Fatal(err)
 	}
 	dir := "v1/trees/" + tree.Hex() + "/epochs/0"
@@ -212,6 +223,11 @@ func TestS3ConditionalDiscovery(t *testing.T) {
 
 func TestS3LiveDiscovery(t *testing.T) {
 	s := acceptanceStore(t)
+	ledger, err := pebble.Open(t.TempDir(), &pebble.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ledger.Close() }()
 	ctx := t.Context()
 	key, err := crypto.GenerateKey()
 	if err != nil {
@@ -226,11 +242,11 @@ func TestS3LiveDiscovery(t *testing.T) {
 	c := b
 	c.RootRef = common.Hash{4}
 	for _, m := range []*Manifest{&a, &b, &c} {
-		if err := s.SetLive(ctx, *m, m, func() error { return nil }); err != nil {
+		if err := s.setLive(ctx, ledger, *m, m, false, func() error { return nil }); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if err := s.SetLive(ctx, b, nil, func() error { return nil }); err != nil {
+	if err := s.setLive(ctx, ledger, b, nil, true, func() error { return nil }); err != nil {
 		t.Fatal(err)
 	}
 	raw, _, err := s.read(ctx, livePath(c), metadataLimit)
@@ -240,20 +256,20 @@ func TestS3LiveDiscovery(t *testing.T) {
 	}
 	// Replace a displaced endpoint with the surviving lower count. Repeat
 	// the old request after a new publication to exercise the CAS guard.
-	if err := s.SetLive(ctx, a, &a, func() error { return nil }); err != nil {
+	if err := s.setLive(ctx, ledger, a, &a, false, func() error { return nil }); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.ReplaceLive(ctx, a, &b, func() error { return nil }); err != nil {
+	if err := s.setLive(ctx, ledger, a, &b, true, func() error { return nil }); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.ReplaceLive(ctx, a, &c, func() error { t.Fatal("obsolete rollback"); return nil }); err != nil {
+	if err := s.setLive(ctx, ledger, a, &c, true, func() error { t.Fatal("obsolete rollback"); return nil }); err != nil {
 		t.Fatal(err)
 	}
 	raw, _, err = s.read(ctx, livePath(b), metadataLimit)
 	if err != nil || json.Unmarshal(raw, &got) != nil || got != b {
 		t.Fatal("lower reference not restored", err)
 	}
-	if err = s.SetLive(ctx, b, nil, func() error { return nil }); err != nil {
+	if err = s.setLive(ctx, ledger, b, nil, true, func() error { return nil }); err != nil {
 		t.Fatal(err)
 	}
 	raw, _, err = s.read(ctx, livePath(c), metadataLimit)
@@ -264,6 +280,117 @@ func TestS3LiveDiscovery(t *testing.T) {
 		if _, _, err = s.read(ctx, key, metadataLimit); !code(err, "NoSuchKey", "NotFound") {
 			t.Fatal("live publication contaminated archive", err)
 		}
+	}
+}
+
+type canonicalHead struct{ head *types.Header }
+
+func (h canonicalHead) GetBlockByNumber(string, bool) *types.Header { return h.head }
+
+// Reopen after the live PUT and rewind to a branch with no Accepted records.
+func TestS3LiveRewind(t *testing.T) {
+	store, ctx, dir := acceptanceStore(t), t.Context(), t.TempDir()
+	open := func() *pebble.DB {
+		db, err := pebble.Open(dir, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return db
+	}
+	db := open()
+	v, err := jsonfile.Read[struct {
+		Manifest   Manifest
+		Objects    map[string]hexutil.Bytes
+		AcceptedID common.Hash
+	}]("../../spec/testvectors/executor/staged-root.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := v.Manifest
+	proof := v.Objects[fmt.Sprintf(evidenceObjectPath, m.RootIdentity, m.Evidence)]
+	if len(proof) == 0 {
+		t.Fatal("missing first proof fixture")
+	}
+	digest := crypto.Keccak256Hash(proof)
+	if err := db.Set([]byte("first-bytes/"+digest.Hex()), proof, pebble.Sync); err != nil {
+		t.Fatal(err)
+	}
+	intent := liveIntent{Accepted: v.AcceptedID, Task: Task{Height: 10, Manifest: m}}
+	if err := intent.save(db); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.setLive(ctx, db, m, &m, false, func() error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	intent.Ready = true
+	if err := intent.save(db); err != nil {
+		t.Fatal(err)
+	}
+	prefix := fmt.Sprintf("%d/%s/%d/", m.TileFormatVersion, m.Tree, m.Epoch)
+	if err := (publicationCursor{db, prefix}).set("envelopes", m.Count); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db = open()
+	defer func() { _ = db.Close() }()
+	head := &types.Header{Number: big.NewInt(1), Difficulty: big.NewInt(0)}
+	server := rpc.NewServer()
+	defer server.Stop()
+	if err := server.RegisterName("eth", canonicalHead{head}); err != nil {
+		t.Fatal(err)
+	}
+	el := ethclient.NewClient(rpc.DialInProc(server))
+	defer el.Close()
+	live := Live{publisher: Publisher{Store: store, Ledger: db}, cut: settlementview.View{ExecutionHead: head}, el: el}
+	if err := live.Rewind(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if raw, _, err := store.read(ctx, livePath(m), metadataLimit); err != nil || string(raw) != "null" {
+		t.Fatal("withdrawal", string(raw), err)
+	}
+	for _, key := range []string{"live/" + m.RootRef.Hex(), string(promotionKey(m.RootRef))} {
+		if _, ok, err := taskValue[liveIntent](db, []byte(key)); err != nil || ok {
+			t.Fatal("retained branch intent", key, err)
+		}
+	}
+	if material, ok, err := taskValue[liveIntent](db, []byte("material/"+m.RootRef.Hex())); err != nil || !ok || material.Task != intent.Task {
+		t.Fatal("lost proof material", err)
+	}
+	// Even when the installed source height is unavailable for live
+	// repair, rebuild must restore the independent first proof.
+	idx, err := indexer.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = idx.Close() }()
+	pub := Publisher{Index: idx, Store: store, Ledger: db}
+	if err := pub.Rebuild(ctx, t.TempDir()); !errors.Is(err, pebble.ErrNotFound) {
+		t.Fatalf("missing installed history for retained live task: %v", err)
+	}
+	if raw, _, err := store.read(ctx, fmt.Sprintf("v1/first-proofs/%s.bin", digest), int64(len(proof))); err != nil || !bytes.Equal(raw, proof) {
+		t.Fatal("wrong recovered first proof", err)
+	}
+	repair := publicationCursor{prefix: prefix}
+	if start, err := repair.get("envelopes"); err != nil || start != 0 {
+		t.Fatal(start, err)
+	}
+	if err := repair.set("envelopes", m.Count+1); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := (publicationCursor{db, prefix}).get("envelopes"); err != nil || n != m.Count {
+		t.Fatal("changed permanent cursor", n, err)
+	}
+	err = store.setLive(ctx, db, m, &m, false, func() error {
+		_ = Stop(db, "conflict before CAS", l1source.ErrFinalityConflict)
+		return nil
+	})
+	if !errors.Is(err, l1source.ErrFinalityConflict) {
+		t.Fatal("published after conflict", err)
+	}
+	if raw, _, err := store.read(ctx, livePath(m), metadataLimit); err != nil || string(raw) != "null" {
+		t.Fatal("reactivated live pointer", err)
 	}
 }
 
@@ -301,8 +428,10 @@ func TestS3RejectedStageLeavesAcceptedKeyAvailable(t *testing.T) {
 		t.Fatal(err)
 	}
 	recordKey := "v1/accepted/" + common.Hash(evidence[64:96]).Hex() + "/record.bin"
+	pub := Publisher{Index: idx, Ledger: db, Store: store}
+	task := Task{Height: binary.BigEndian.Uint64(evidence[56:64]), Stage: stage, Manifest: m}
 	deny := errors.New("frozen Accepted binding rejected")
-	err = Publish(t.Context(), idx, binary.BigEndian.Uint64(evidence[56:64]), stage, m, db, store, false, func(context.Context, FrozenEvidence) error { return deny })
+	err = pub.upload(t.Context(), task, publicationCursor{ledger: db}, func(frozenEvidence) error { return deny })
 	if !errors.Is(err, deny) {
 		t.Fatal(err)
 	}
@@ -333,7 +462,7 @@ func TestS3RejectedStageLeavesAcceptedKeyAvailable(t *testing.T) {
 	// Lose the route after the store receives the authenticated dependencies.
 	refKey := fmt.Sprintf("v1/rootrefs/%s.bin", m.RootRef)
 	checks := 0
-	err = Publish(t.Context(), idx, binary.BigEndian.Uint64(evidence[56:64]), stage, m, db, store, false, func(context.Context, FrozenEvidence) error {
+	err = pub.upload(t.Context(), task, publicationCursor{ledger: db}, func(frozenEvidence) error {
 		checks++
 		if checks == 1 {
 			return nil
