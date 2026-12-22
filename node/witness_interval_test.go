@@ -122,10 +122,10 @@ func TestBlockEndWitness(t *testing.T) {
 			t.Fatal(err)
 		}
 		winner := signed.Winner.Bid
-		if _, err = round.BeginNormal(&frozen, h, signed.Open.Height, &protocol.Bid{SequencerIndex: winner.SequencerIndex, Amount: winner.Amount}); err != nil {
+		if _, err = round.BeginNormal(t.Context(), &frozen, h, signed.Open.Height, consensus.FixedBid(winner.SequencerIndex, winner.Amount)); err != nil {
 			t.Fatal(err)
 		}
-		_, err = execution.ExecuteNormal(t.Context(), f.n, parent, sparse, h, block.Transactions()[:prefix], frozen, false)
+		_, err = execution.ExecuteNormal(t.Context(), f.n, parent, execution.ReplayFrom(func(common.Hash) (*elstate.StateDB, error) { return sparse, nil }), h, block.Transactions()[:prefix], frozen)
 		if err == nil {
 			t.Fatal("expected witness to miss a prefix-only trie node")
 		}

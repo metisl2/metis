@@ -241,11 +241,11 @@ func TestLastPermanentIndex(t *testing.T) {
 	}
 	s, _ = consumeKeyRequestBlock(t, s, nil, keyRequest(3, protocol.CreateSequencer, 5))
 	assertRejection(t, &s, 3, 6, "INDEX_EXHAUSTED")
-	next, _, err := s.BeginNormal(&protocol.Bid{SequencerIndex: math.MaxUint64, Amount: 0}, 4)
+	next, _, err := s.BeginNormal(4)
 	must(t, err)
 	ctx := keyRequestContext(&s)
 	ctx.ExecutionHeight = 4
-	_, err = next.EndNormal(ctx, &protocol.Bid{SequencerIndex: math.MaxUint64, Amount: 0}, nil)
+	_, err = next.EndNormal(ctx, WinningBid(math.MaxUint64, 0), nil)
 	must(t, err)
 	if next.Custody.BondGwei != 100 || next.LastSequencerIndex != math.MaxUint64 {
 		t.Fatal("settlement after exhaustion")

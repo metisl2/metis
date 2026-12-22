@@ -131,7 +131,7 @@ func TestNativeSignaturePolicyVector(t *testing.T) {
 }
 
 func TestReconstructedRecordLimit(t *testing.T) {
-	record := ReplayRecord{OriginalInput: make([]byte, MaxCandidateBytes)}
+	record := ReplayRecord{ResultBody: ResultBody{AuctionBuild{}}, OriginalInput: make([]byte, MaxCandidateBytes)}
 	signature := make(NativeSignature, MaxNativeSignatureBytes)
 	sigs := []NativeSignature{signature, signature}
 	keys := make([]SigningKey, MaxReplaySignatures)

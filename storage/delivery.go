@@ -257,6 +257,7 @@ func ReadCircuitJudgment(db ethdb.KeyValueReader, height, round uint64) (protoco
 // CheckAbsence binds Direct evidence to the exact signed responsibility.
 // A local empty receipt cannot bypass a retained Direct service start.
 func (obs DeliveryObservation) CheckAbsence(db ethdb.KeyValueReader, r *protocol.ReplayRecord, recovery protocol.DeliveryRecovery, end uint64) error {
+	auction, _ := r.Auction()
 	key := deliveryKey(r.BuildContext().Height, obs.Round)
 	raw, err := readOptional(db, append([]byte(circuitStartPrefix), key...))
 	if err != nil {
@@ -272,21 +273,21 @@ func (obs DeliveryObservation) CheckAbsence(db ethdb.KeyValueReader, r *protocol
 	if err != nil {
 		return err
 	}
-	selection, err := r.Selection.SelectionID()
+	selection, err := auction.Selection.SelectionID()
 	if err != nil {
 		return err
 	}
-	authorized := r.Selection.SignedTime
+	authorized := auction.Selection.SignedTime
 	if recovery.Notice != nil {
 		authorized = recovery.Notice.Notice.NoticeTime
 	}
-	expected, err := protocol.MarshalSSZ(&circuitStart{r.Selection.AuctionID, selection, facts.Recovery, authorized})
+	expected, err := protocol.MarshalSSZ(&circuitStart{auction.Selection.AuctionID, selection, facts.Recovery, authorized})
 	if err != nil {
 		return err
 	}
-	if !bytes.Equal(raw, expected) || facts.Auction != r.Selection.AuctionID || facts.Selection != selection ||
+	if !bytes.Equal(raw, expected) || facts.Auction != auction.Selection.AuctionID || facts.Selection != selection ||
 		facts.Recovery.RecoveryRound != recovery.RecoveryRound || recovery.Notice != nil && facts.Recovery.Notice.Notice != recovery.Notice.Notice ||
-		!facts.Window.CoversDeliveryWindow(authorized, recovery.WindowStart(r.Selection), end, obs.At) {
+		!facts.Window.CoversDeliveryWindow(authorized, recovery.WindowStart(auction.Selection), end, obs.At) {
 		return errors.Join(ErrConflictingSigningIntent, errors.New("inconsistent Direct absence evidence"))
 	}
 	return nil
@@ -330,8 +331,9 @@ func RecordCircuitExchange(db ethdb.KeyValueStore, height, round uint64, window 
 // A closed recovery round supersedes its interrupted exchanges. For the final
 // round a durable receipt (or reused prepared delivery) must close the circuit.
 func stageCircuitDuties(db ethdb.KeyValueStore, batch ethdb.Batch, r *protocol.ReplayRecord) error {
+	auction, _ := r.Auction()
 	h := r.BuildContext().Height
-	selection, err := r.Selection.SelectionID()
+	selection, err := auction.Selection.SelectionID()
 	if err != nil {
 		return err
 	}
@@ -347,6 +349,7 @@ func stageCircuitDuties(db ethdb.KeyValueStore, batch ethdb.Batch, r *protocol.R
 }
 
 func checkRetiredCircuit(db ethdb.KeyValueStore, r *protocol.ReplayRecord, selection common.Hash, namespace string, suffix, v []byte, retiring bool) error {
+	auction, _ := r.Auction()
 	h := r.BuildContext().Height
 	if len(suffix) < 8 {
 		return errors.New("invalid circuit journal")
@@ -354,17 +357,17 @@ func checkRetiredCircuit(db ethdb.KeyValueStore, r *protocol.ReplayRecord, selec
 	round := binary.BigEndian.Uint64(suffix)
 	matchesRecovery := func(recovery protocol.DeliveryRecovery) bool {
 		return recovery.RecoveryRound == round &&
-			protocol.CompatibleDecisionWindow(r.Open, recovery.WindowStart(r.Selection), r.Decision.DecisionWindowStart)
+			protocol.CompatibleDecisionWindow(auction.Open, recovery.WindowStart(auction.Selection), auction.Decision.DecisionWindowStart)
 	}
 	if namespace == circuitStartPrefix {
 		var start circuitStart
 		if err := protocol.UnmarshalSSZ(&start, v); err != nil {
 			return err
 		}
-		if start.Selection != selection || start.Auction != r.Selection.AuctionID || !matchesRecovery(start.Recovery) {
+		if start.Selection != selection || start.Auction != auction.Selection.AuctionID || !matchesRecovery(start.Recovery) {
 			return errors.New("circuit started for another responsibility")
 		}
-		if !retiring || start.Recovery.WindowStart(r.Selection) != r.Decision.DecisionWindowStart {
+		if !retiring || start.Recovery.WindowStart(auction.Selection) != auction.Decision.DecisionWindowStart {
 			return nil
 		}
 		received, err := db.Has(deliveryKey(h, round))
@@ -386,7 +389,7 @@ func checkRetiredCircuit(db ethdb.KeyValueStore, r *protocol.ReplayRecord, selec
 		if err := protocol.UnmarshalSSZ(&judgment, v); err != nil {
 			return err
 		}
-		if judgment.Auction != r.Selection.AuctionID || judgment.Selection != selection || !matchesRecovery(judgment.Recovery) {
+		if judgment.Auction != auction.Selection.AuctionID || judgment.Selection != selection || !matchesRecovery(judgment.Recovery) {
 			return errors.New("circuit judgment differs from responsibility")
 		}
 	}

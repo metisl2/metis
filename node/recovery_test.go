@@ -630,7 +630,7 @@ func TestSuccessiveCLOnlyRecoveryRounds(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			unsignedResult, err := f.replica.round().ReplayAccepted(t.Context(), &unsigned)
+			unsignedResult, err := f.replica.round().ReplayConditional(t.Context(), &unsigned)
 			if err != nil {
 				t.Fatal(err)
 			}

@@ -70,21 +70,30 @@ type RequestContext struct {
 	witnesses                     []protocol.KeyRevealSidecar
 }
 
+// BidPayment is the entire auction input needed at EndBlock. Its zero
+// value denotes validator production. A winning price of zero is distinct.
+type BidPayment struct {
+	index, gwei uint64
+	auction     bool
+}
+
+func WinningBid(index, gwei uint64) BidPayment { return BidPayment{index, gwei, true} }
+
 // EndNormal follows the EVM withdrawal and export phases. The bid and maturity
 // use the still-frozen parent parameters before any queued update is accepted.
-func (s *BidState) EndNormal(c RequestContext, bid *protocol.Bid, requests []protocol.HubRequest) (EndBlockResolution, error) {
+func (s *BidState) EndNormal(c RequestContext, bid BidPayment, requests []protocol.HubRequest) (EndBlockResolution, error) {
 	rewards := Rewards{Coinbase: common.Address(c.Parent.Validator), ValidatorBeneficiary: common.Address(c.Parent.Validator)}
-	if bid == nil {
+	if !bid.auction {
 		s.Custody.PendingPenaltyGwei = 0
 		if err := putValue(&s.Tree, CustodyNamespace, nil, &s.Custody); err != nil {
 			return EndBlockResolution{}, err
 		}
 	} else {
-		if err := c.Parent.ValidateBid(bid.SequencerIndex, bid.Amount); err != nil {
+		if err := c.Parent.ValidateBid(bid.index, bid.gwei); err != nil {
 			return EndBlockResolution{}, err
 		}
 		var err error
-		rewards, err = s.award(bid.SequencerIndex, bid.Amount)
+		rewards, err = s.award(bid.index, bid.gwei)
 		if err != nil {
 			return EndBlockResolution{}, err
 		}
@@ -185,16 +194,24 @@ type resolvedKeyReveal struct {
 	key     protocol.KeyRecord
 }
 
+type revealSource uint8
+
+const (
+	signedSidecars revealSource = iota
+	committedOutcome
+)
+
 func (c *RequestContext) AuthenticateKeyRevealCommitments(reveals []protocol.KeyRevealCommitment, witnesses []protocol.KeyRevealSidecar) error {
-	return c.resolveKeyReveals(reveals, witnesses, false, nil)
+	return c.resolveKeyReveals(reveals, witnesses, signedSidecars, nil)
 }
 
-// ApplyFinalizedKeyReveals replays a proven outcome against the authenticated parent.
-func (c *RequestContext) ApplyFinalizedKeyReveals(reveals []protocol.KeyRevealCommitment, fault *protocol.KeyRevealFaultLocator) error {
-	return c.resolveKeyReveals(reveals, nil, true, fault)
+// ReplayKeyReveals checks the claimed outcome against the authenticated parent.
+// Callers establish the proof separately.
+func (c *RequestContext) ReplayKeyReveals(reveals []protocol.KeyRevealCommitment, fault *protocol.KeyRevealFaultLocator) error {
+	return c.resolveKeyReveals(reveals, nil, committedOutcome, fault)
 }
 
-func (c *RequestContext) resolveKeyReveals(reveals []protocol.KeyRevealCommitment, witnesses []protocol.KeyRevealSidecar, finalized bool, fault *protocol.KeyRevealFaultLocator) error {
+func (c *RequestContext) resolveKeyReveals(reveals []protocol.KeyRevealCommitment, witnesses []protocol.KeyRevealSidecar, source revealSource, fault *protocol.KeyRevealFaultLocator) error {
 	if len(witnesses) > len(reveals) {
 		return protocol.ErrKeyRevealUnavailable
 	}
@@ -215,7 +232,7 @@ func (c *RequestContext) resolveKeyReveals(reveals []protocol.KeyRevealCommitmen
 		if fault != nil && int(fault.Index) == i {
 			stage = fault.Stage
 		}
-		reveal, err := c.authenticateKeyReveal(v, sidecar, i, previousSequence, finalized, stage)
+		reveal, err := c.authenticateKeyReveal(v, sidecar, i, previousSequence, source, stage)
 		if err != nil {
 			return err
 		}
@@ -228,7 +245,7 @@ func (c *RequestContext) resolveKeyReveals(reveals []protocol.KeyRevealCommitmen
 
 func (c *RequestContext) KeyRevealWitnesses() []protocol.KeyRevealSidecar { return c.witnesses }
 
-func (c *RequestContext) authenticateKeyReveal(v protocol.KeyRevealCommitment, sidecar *protocol.KeyRevealSidecar, index int, previousSequence uint64, finalized bool, claimed protocol.KeyRevealFaultStage) (resolvedKeyReveal, error) {
+func (c *RequestContext) authenticateKeyReveal(v protocol.KeyRevealCommitment, sidecar *protocol.KeyRevealSidecar, index int, previousSequence uint64, source revealSource, claimed protocol.KeyRevealFaultStage) (resolvedKeyReveal, error) {
 	var zero resolvedKeyReveal
 	fault := func(stage protocol.KeyRevealFaultStage, cause error) (resolvedKeyReveal, error) {
 		locator := protocol.KeyRevealFaultLocator{Index: uint8(index), Stage: stage} // #nosec G115 -- bounded candidate list index.
@@ -257,7 +274,7 @@ func (c *RequestContext) authenticateKeyReveal(v protocol.KeyRevealCommitment, s
 		return fault(protocol.KeyRevealFaultAlgorithm, protocol.ErrUnsupportedSignatureAlgorithm)
 	}
 	var outcome protocol.KeyRevealOutcome
-	if finalized {
+	if source == committedOutcome {
 		outcome = protocol.KeyRevealValid
 		switch claimed {
 		case protocol.KeyRevealFaultPublicKey:

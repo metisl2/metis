@@ -417,8 +417,8 @@ func (n *Node) checkRangeAuthorization(intent rangeInstallIntent, proof *protoco
 	if err = protocol.UnmarshalSSZ(&r, step.Record); err != nil {
 		return err
 	}
-	if r.Validator == nil && (observed == nil || !consensus.ConflictsWithResult(observed, r.Open, r.Selection, r.Decision.DecisionWindowStart)) &&
-		(latest == nil || latest.Open.Open == r.Open && latest.Selected.Selection == r.Selection && protocol.CompatibleDecisionWindow(r.Open, latest.Recovery.WindowStart(r.Selection), r.Decision.DecisionWindowStart)) {
+	if installed, auction := r.Auction(); auction && (observed == nil || !consensus.ConflictsWithResult(observed, installed.Open, installed.Selection, installed.Decision.DecisionWindowStart)) &&
+		(latest == nil || latest.Open.Open == installed.Open && latest.Selected.Selection == installed.Selection && protocol.CompatibleDecisionWindow(installed.Open, latest.Recovery.WindowStart(installed.Selection), installed.Decision.DecisionWindowStart)) {
 		return nil
 	}
 	raw, err := json.Marshal(struct {
@@ -581,7 +581,7 @@ func (n *installer) evidenceStep(height uint64) (rangeStep, error) {
 func (n *History) checkRangeKeys(input *EvidenceHeight, keys map[protocol.Hash]protocol.SigningKey) error {
 	r := &input.Record
 	if protocol.CommitResult(r.Header.Kind) == protocol.Normal {
-		if err := n.image.Schedule.CheckProduction(r.BuildContext(), r.Open.Attempt); err != nil {
+		if err := n.image.Schedule.CheckProduction(r.BuildContext(), r.Attempt()); err != nil {
 			return err
 		}
 		obs, err := r.KeyRevealAuthStatements()

@@ -56,17 +56,18 @@ func (r *ReplayRecord) VerifyKeyRevealWitnesses(policy SignaturePolicy, network 
 // relation must independently authenticate the request, candidate and first
 // fault against the parent. Only matching preimages can prove these outcomes.
 func (r *ReplayRecord) KeyRevealAuthStatements() ([]KeyRevealAuthStatement, error) {
+	decision := r.Decision()
 	payload, err := r.CheckPayload()
 	if err != nil {
 		return nil, err
 	}
 	switch {
-	case CommitResult(r.Header.Kind) == NoReveal && r.Decision.Predicate == 0 && len(r.OriginalInput) == 0,
-		CommitResult(r.Header.Kind) == InvalidPayload && r.Decision.Predicate == InvalidCandidateSSZPredicate:
+	case CommitResult(r.Header.Kind) == NoReveal && decision.Predicate == 0 && len(r.OriginalInput) == 0,
+		CommitResult(r.Header.Kind) == InvalidPayload && decision.Predicate == InvalidCandidateSSZPredicate:
 		return nil, nil
-	case CommitResult(r.Header.Kind) == Normal && r.Decision.Predicate == 0,
-		CommitResult(r.Header.Kind) == InvalidPayload && r.Decision.Predicate == InvalidTransactionCountPredicate,
-		CommitResult(r.Header.Kind) == InvalidPayload && (r.Decision.Predicate == InvalidExecutionHashPredicate || r.Decision.Predicate == InvalidExecutionBlockSizePredicate || r.Decision.Predicate == InvalidKeyRevealPredicate):
+	case CommitResult(r.Header.Kind) == Normal && decision.Predicate == 0,
+		CommitResult(r.Header.Kind) == InvalidPayload && decision.Predicate == InvalidTransactionCountPredicate,
+		CommitResult(r.Header.Kind) == InvalidPayload && (decision.Predicate == InvalidExecutionHashPredicate || decision.Predicate == InvalidExecutionBlockSizePredicate || decision.Predicate == InvalidKeyRevealPredicate):
 	default:
 		return nil, errors.New("result differs from key reveal authentication schema")
 	}
@@ -78,11 +79,11 @@ func (r *ReplayRecord) KeyRevealAuthStatements() ([]KeyRevealAuthStatement, erro
 	if err != nil || !bytes.Equal(canonical, r.OriginalInput) {
 		return nil, errors.New("noncanonical key reveal authentication candidate")
 	}
-	fault, err := r.Decision.KeyRevealFault()
+	fault, err := decision.KeyRevealFault()
 	if err != nil {
 		return nil, err
 	}
-	if r.Decision.Predicate == InvalidTransactionCountPredicate {
+	if decision.Predicate == InvalidTransactionCountPredicate {
 		return nil, nil
 	}
 	count := len(input.KeyReveals)
@@ -107,7 +108,7 @@ func (r *ReplayRecord) KeyRevealAuthStatements() ([]KeyRevealAuthStatement, erro
 	o := r.BuildContext()
 	context := AuthStatement{
 		Instance: o.NetworkInstanceID, Height: o.Height,
-		ParentID: o.Parent.BlockID, ParentRoot: o.Parent.ConsensusRoot, Attempt: r.Open.Attempt,
+		ParentID: o.Parent.BlockID, ParentRoot: o.Parent.ConsensusRoot, Attempt: r.Attempt(),
 		Purpose: KeyRevealPoPSigning, ObjectID: payload,
 	}
 	list := make([]KeyRevealAuthStatement, 0, count)

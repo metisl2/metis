@@ -18,7 +18,12 @@ func productionSignatureCount(v *ValidatorBuild) int {
 	return MaxReplaySignatures
 }
 
-func (r *ReplayRecord) SignatureCount() int { return productionSignatureCount(r.Validator) }
+func (r *ReplayRecord) SignatureCount() int {
+	if _, ok := r.ValidatorBuild(); ok {
+		return 1
+	}
+	return MaxReplaySignatures
+}
 
 func (r *Record) SignatureCount() int { return productionSignatureCount(r.Validator) }
 
@@ -62,7 +67,7 @@ type AuthStatement struct {
 
 func (r *ReplayRecord) AuthStatements() ([]AuthStatement, error) {
 	o := r.BuildContext()
-	base := AuthStatement{Instance: o.NetworkInstanceID, Height: o.Height, ParentID: o.Parent.BlockID, ParentRoot: o.Parent.ConsensusRoot, Attempt: r.Open.Attempt, KeyID: o.ValidatorKeyID}
+	base := AuthStatement{Instance: o.NetworkInstanceID, Height: o.Height, ParentID: o.Parent.BlockID, ParentRoot: o.Parent.ConsensusRoot, Attempt: r.Attempt(), KeyID: o.ValidatorKeyID}
 	list := make([]AuthStatement, 0, r.SignatureCount())
 	add := func(p SigningPurpose, entity uint64, key, id Hash, root common.Hash) {
 		statement := base
@@ -70,8 +75,8 @@ func (r *ReplayRecord) AuthStatements() ([]AuthStatement, error) {
 		statement.Digest = signingDigest(HeaderRoot(root), p)
 		list = append(list, statement)
 	}
-	if r.Validator == nil {
-		b := &r.Winner.Bid
+	if a, ok := r.Auction(); ok {
+		b := &a.Winner.Bid
 		root, err := HashTreeRoot(b)
 		if err != nil {
 			return nil, err
@@ -94,25 +99,28 @@ func (r *Record) RawSignatures() []NativeSignature {
 	return []NativeSignature{r.Winner.Signature, r.Signature}
 }
 
+func (r *ReplayRecord) signed(sigs []NativeSignature, keys []SigningKey, reveals []KeyRevealSidecar) Record {
+	out := Record{Header: r.Header, OriginalInput: r.OriginalInput, Signature: sigs[len(sigs)-1], SignerKeys: keys, KeyRevealWitnesses: reveals}
+	if a, ok := r.Auction(); ok {
+		out.Open, out.Selection, out.Decision = a.Open, a.Selection, a.Decision
+		out.Winner = SignedBid{a.Winner.Bid, sigs[0], a.Winner.Descriptor}
+	} else {
+		v, _ := r.ValidatorBuild()
+		out.Validator = &v
+	}
+	return out
+}
+
 // WithWitnesses reconstructs a signed archive carrier for native verification.
 func (r *ReplayRecord) WithWitnesses(sigs []NativeSignature, keys []SigningKey, reveals []KeyRevealSidecar) (*Record, error) {
-	if _, err := r.Decision.KeyRevealFault(); err != nil {
-		return nil, err
+	if r.producer == nil {
+		return nil, errProduction
 	}
 	if len(sigs) != r.SignatureCount() || len(keys) != r.SignatureCount() {
 		return nil, errors.New("incomplete native signature witness")
 	}
-	out := &Record{Validator: r.Validator,
-		Open:          r.Open,
-		Winner:        SignedBid{Bid: r.Winner.Bid, Descriptor: r.Winner.Descriptor},
-		Selection:     r.Selection,
-		OriginalInput: r.OriginalInput, Decision: r.Decision, Header: r.Header, Signature: sigs[len(sigs)-1],
-		SignerKeys: keys, KeyRevealWitnesses: reveals,
-	}
-	if r.Validator == nil {
-		out.Winner.Signature = sigs[0]
-	}
-	size, err := SizeSSZ(out)
+	out := r.signed(sigs, keys, reveals)
+	size, err := SizeSSZ(&out)
 	if err != nil {
 		return nil, err
 	}
@@ -120,5 +128,5 @@ func (r *ReplayRecord) WithWitnesses(sigs []NativeSignature, keys []SigningKey, 
 		return nil, errors.New("oversized reconstructed record")
 	}
 
-	return out, nil
+	return &out, nil
 }

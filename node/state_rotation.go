@@ -177,8 +177,8 @@ func (n *installer) replayStateRotationRecord(ctx context.Context) error {
 	if err != nil || common.BytesToHash(id) != next.head.BlockID {
 		return fmt.Errorf("state rotation differs at height %d", h)
 	}
-	if next.head.E != n.head.E {
-		if err := n.commitExecutionState(next.candidate); err != nil {
+	if c := next.effect.Block(); c != nil {
+		if err := n.commitExecutionState(c); err != nil {
 			return err
 		}
 	}

@@ -439,11 +439,11 @@ func (n *installer) durablePathRoot() common.Hash {
 }
 
 type transition struct {
-	anchor    l1source.Anchor
-	root      common.Hash
-	head      protocol.Head
-	native    state.BidState
-	candidate *execution.Candidate
+	anchor l1source.Anchor
+	root   common.Hash
+	head   protocol.Head
+	native state.BidState
+	effect consensus.ExecutionEffect
 }
 
 func (n *Node) Import(ctx context.Context, data []byte) error {
@@ -562,8 +562,8 @@ func (n *installer) retainReplaySource(rows ethdb.Batch, plan common.Hash) error
 }
 
 func (n *installer) installExecution(next transition) error {
-	c := next.candidate
-	if next.head.E == n.head.E {
+	c := next.effect.Block()
+	if c == nil {
 		if next.head.ExecutionHash != n.head.ExecutionHash || next.head.ExecutionRoot != n.head.ExecutionRoot {
 			return errors.New("CL-only execution anchor changed")
 		}
@@ -681,8 +681,8 @@ func (n *installer) archiveVaultFlows(rows ethdb.KeyValueWriter, c *execution.Ca
 
 func (n *installer) archiveTransition(next transition, plan common.Hash, replay *protocol.ReplayRecord, signed *protocol.Record, intent *rangeInstallIntent) error {
 	var elWitness *stateless.Witness
-	if next.candidate != nil {
-		elWitness = next.candidate.Witness
+	if c := next.effect.Executed(); c != nil {
+		elWitness = c.Witness
 	} else {
 		elWitness = &stateless.Witness{Headers: []*types.Header{n.CurrentHeader()}}
 	}
@@ -692,8 +692,7 @@ func (n *installer) archiveTransition(next transition, plan common.Hash, replay 
 	}
 	rows := n.cl.NewBatch()
 	defer rows.Close()
-	if next.head.E != n.head.E {
-		c := next.candidate
+	if c := next.effect.Block(); c != nil {
 		if err := n.archiveKeyReveals(rows, c, next.head.H); err != nil {
 			return err
 		}
@@ -703,10 +702,10 @@ func (n *installer) archiveTransition(next transition, plan common.Hash, replay 
 		if err := storage.ArchiveExecution(rows, c.Block, c.ExecutionRequests, n.daPrice()); err != nil {
 			return err
 		}
-	} else if next.candidate != nil {
+	} else if c := next.effect.Opening(); c != nil {
 		// Keep the verified penalty opening in the same batch as its Witness.
 		// It never enters the canonical execution database.
-		opening, err := consensus.NewCandidateOpening(next.candidate)
+		opening, err := consensus.NewCandidateOpening(c)
 		if err != nil {
 			return err
 		}
@@ -984,9 +983,10 @@ type productionSample struct {
 var keyRefundClaimed = crypto.Keccak256Hash([]byte("KeyRevealFeeRefundClaimed(uint64,address,uint256)"))
 
 func sampleProduction(r *protocol.ReplayRecord, parentRoles *state.BidState, next transition, escrow common.Address, previousPublication common.Hash) productionSample {
+	production, _ := r.Auction()
 	var priority, reveal float64
-	if r.Validator != nil {
-		c := next.candidate
+	if r.IsValidator() {
+		c := next.effect.Block()
 		var total, gas big.Int
 		for i, tx := range c.Block.Transactions() {
 			tip := tx.EffectiveGasTipValue(c.Header.BaseFee)
@@ -1000,16 +1000,17 @@ func sampleProduction(r *protocol.ReplayRecord, parentRoles *state.BidState, nex
 	p := productionSample{
 		Height: r.Header.Height, Time: r.Header.Time, OpenTime: openTime, Kind: r.Header.Kind,
 		ExecutionHeight: next.head.E, Updated: next.root != previousPublication,
-		Validator: r.Validator != nil, BidIndex: r.Winner.Bid.SequencerIndex, BidAmount: r.Winner.Bid.Amount,
+		Validator: r.IsValidator(), BidIndex: production.Winner.Bid.SequencerIndex, BidAmount: production.Winner.Bid.Amount,
 		Previous: parentRoles.Custody.PendingPenaltyGwei, Pending: next.native.Custody.PendingPenaltyGwei,
 		Priority: priority, Reveal: reveal, Eligible: len(parentRoles.ActiveSequencerIndices(openTime)),
 	}
-	if next.candidate == nil {
+	c := next.effect.Executed()
+	if c == nil {
 		return p
 	}
 	next.native.Tree.EndTrace()
-	p.queued, p.exported = uint64(next.candidate.HubQueued), next.native.ConsumedSequence
-	for _, fee := range next.candidate.KeyFees {
+	p.queued, p.exported = uint64(c.HubQueued), next.native.ConsumedSequence
+	for _, fee := range c.KeyFees {
 		if rec, ok := next.native.Request(fee.Sequence); ok && rec.Status == state.Rejected {
 			p.rejections = append(p.rejections, rec.RejectionReason)
 		}
@@ -1017,7 +1018,7 @@ func sampleProduction(r *protocol.ReplayRecord, parentRoles *state.BidState, nex
 			p.refundable++
 		}
 	}
-	for _, receipt := range next.candidate.Receipts {
+	for _, receipt := range c.Receipts {
 		for _, log := range receipt.Logs {
 			if log.Address == escrow && len(log.Topics) > 0 && log.Topics[0] == keyRefundClaimed {
 				p.claimed++

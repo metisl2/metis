@@ -112,7 +112,13 @@ func TestUnsignedReplayWorkspace(t *testing.T) {
 		if wrongPost {
 			before := stage.node.Head()
 			substituted := inputs[0]
-			substituted.Winner.Bid.SequencerKeyID[0] ^= 1
+			edited, _ := substituted.Auction()
+			edited.Winner.Bid.SequencerKeyID[0] ^= 1
+			body, editErr := edited.Body()
+			if editErr != nil {
+				t.Fatal(editErr)
+			}
+			substituted.ResultBody = body
 			err := stage.node.ApplyAcceptedReplay(t.Context(), &substituted)
 			if err == nil || !strings.Contains(err.Error(), "bid KeyID differs from parent binding") || stage.node.Head() != before {
 				t.Fatalf("unsigned replay accepted a substituted historical key: %v", err)

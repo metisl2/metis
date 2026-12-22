@@ -807,12 +807,12 @@ func checkHubBacklog(t *testing.T, f *requestHistory) {
 		t.Fatal(err)
 	}
 	e := recovered.head.E + 1
-	trial, _, err := recovered.native.BeginNormal(&protocol.Bid{SequencerIndex: 1, Amount: 1}, e)
+	trial, _, err := recovered.native.BeginNormal(e)
 	if err != nil {
 		t.Fatal(err)
 	}
 	ctx := state.RequestContext{SignaturePolicy: protocol.SignaturePolicyFor(testkeys.Version), Instance: recovered.image.NetworkInstanceID(), Hub: hub, Height: nextOpen.Height, ExecutionHeight: e, Time: nextOpen.ExecutionTime, Parent: recovered.native}
-	if _, err := trial.EndNormal(ctx, &protocol.Bid{SequencerIndex: 1, Amount: 1}, prefix[:1]); err == nil || err.Error() != "hub request sequence mismatch" {
+	if _, err := trial.EndNormal(ctx, state.WinningBid(1, 1), prefix[:1]); err == nil || err.Error() != "hub request sequence mismatch" {
 		t.Fatalf("resubmitted original sequence 17 after recovery: %v", err)
 	}
 	f.normal()
@@ -2404,7 +2404,7 @@ func TestInvalidKeyReveal(t *testing.T) {
 				t.Fatal(err)
 			}
 			inputs.Header = r.Header
-			if _, err := verifier.verificationRound().ReplayAccepted(t.Context(), &inputs); err == nil {
+			if _, err := verifier.verificationRound().ReplayConditional(t.Context(), &inputs); err == nil {
 				t.Fatalf("finalized replay with incorrect fault locator: %v", err)
 			}
 		}

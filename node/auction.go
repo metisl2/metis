@@ -10,6 +10,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 
 	"github.com/metisl2/metis/consensus"
+	"github.com/metisl2/metis/execution"
 	"github.com/metisl2/metis/internal/telemetry"
 	"github.com/metisl2/metis/protocol"
 	rolesigner "github.com/metisl2/metis/signer"
@@ -269,7 +270,7 @@ func (n *workingState) round() consensus.Round {
 	return consensus.Round{
 		Head: n.head, Native: n.native, Image: n.image, Chain: n,
 		Planned: n.planned, ParentPublication: n.source.parentRoot, Published: n.source.parent, AppliedPublication: n.source.applied,
-		Frozen: n.frozen, CollectWitness: true, OpenCandidateState: n.openCandidateState,
+		Frozen: n.frozen, Candidates: execution.CollectFrom(n.db, n.code),
 		PublicKey: func(ref protocol.KeyRecord) ([]byte, error) {
 			return keys.Get(ref.Algorithm, ref.KeyID)
 		},
@@ -281,7 +282,7 @@ func (n *Node) verify(ctx context.Context, r *protocol.Record) (transition, erro
 	if err != nil {
 		return transition{}, err
 	}
-	return n.verifiedTransition(r.BuildContext().PublicationPlan, result)
+	return n.transitionFrom(r.BuildContext().PublicationPlan, result.Successor)
 }
 
 func (n *workingState) verificationRound() consensus.Round {
@@ -292,12 +293,12 @@ func (n *workingState) verificationRound() consensus.Round {
 	return round
 }
 
-func (n *workingState) verifiedTransition(plan common.Hash, result consensus.VerifiedResult) (transition, error) {
+func (n *workingState) transitionFrom(plan common.Hash, result consensus.Successor) (transition, error) {
 	anchor, err := n.planned(plan)
 	if err != nil {
 		return transition{}, err
 	}
-	return transition{anchor, plan, result.Head, result.Native, result.Candidate}, nil
+	return transition{anchor, plan, result.Head, result.Native, result.Execution}, nil
 }
 
 func (n *Node) auction() *consensus.Auction {

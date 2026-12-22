@@ -16,6 +16,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/core"
+	elstate "github.com/ethereum/go-ethereum/core/state"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/core/vm"
 	"github.com/ethereum/go-ethereum/core/vm/runtime"
@@ -24,6 +25,7 @@ import (
 	"github.com/ethereum/go-ethereum/params"
 	"github.com/ethereum/go-ethereum/trie"
 
+	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/execution"
 	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/jsonfile"
@@ -237,11 +239,11 @@ func testOriginRingCandidate(t *testing.T, f *requestHistory, combined bool) {
 	}
 	run := func(txs types.Transactions) (*execution.Candidate, *state.BidState, error) {
 		input := frozen
-		native, err := n.round().BeginNormal(&input, h, n.head.H+1, &protocol.Bid{SequencerIndex: 0, Amount: 1})
+		native, err := n.round().BeginNormal(t.Context(), &input, h, n.head.H+1, consensus.FixedBid(0, 1))
 		if err != nil {
 			return nil, nil, err
 		}
-		result, err := execution.ExecuteNormal(t.Context(), n, parent, db, h, txs, input, false)
+		result, err := execution.ExecuteNormal(t.Context(), n, parent, execution.ReplayFrom(func(common.Hash) (*elstate.StateDB, error) { return db, nil }), h, txs, input)
 		return result, native, err
 	}
 	candidate, control, err := run(nil)
@@ -286,7 +288,7 @@ func testOriginRingCandidate(t *testing.T, f *requestHistory, combined bool) {
 			t.Fatal("incorrect qualification witness", qualification.Public)
 		}
 		queueContext := frozen
-		if _, err := n.round().BeginNormal(&queueContext, h, n.head.H+1, &protocol.Bid{SequencerIndex: 0, Amount: 1}); err != nil {
+		if _, err := n.round().BeginNormal(t.Context(), &queueContext, h, n.head.H+1, consensus.FixedBid(0, 1)); err != nil {
 			t.Fatal(err)
 		}
 		queue, err := execution.QueueTransition(t.Context(), n, db.Copy(), parent, h, queueContext, txs)

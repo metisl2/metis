@@ -47,7 +47,7 @@ func TestSignaturePublicValues(t *testing.T) {
 		t.Fatal(err)
 	}
 	derived := SignaturePublicValues{
-		NetworkInstanceID: first.Open.NetworkInstanceID, ProtocolVersion: first.Open.ProtocolVersion,
+		NetworkInstanceID: first.BuildContext().NetworkInstanceID, ProtocolVersion: first.BuildContext().ProtocolVersion,
 		SignatureProofVersion: 1, StartHeight: first.Header.Height, EndHeight: last.Header.Height,
 		ParentBlockID: first.Header.ParentID, LastBlockID: common.Hash(DeriveBlockID(HeaderRoot(lastRoot))),
 	}

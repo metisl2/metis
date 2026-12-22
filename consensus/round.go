@@ -9,7 +9,6 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core"
-	elstate "github.com/ethereum/go-ethereum/core/state"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/holiman/uint256"
@@ -42,12 +41,11 @@ type Round struct {
 	Chain              core.ChainContext
 	Planned            func(common.Hash) (l1source.Anchor, error)
 	ParentPublication  common.Hash
-	OpenCandidateState func(common.Hash) (*elstate.StateDB, error)
+	Candidates         execution.CandidateSource
 	PublicKey          func(protocol.KeyRecord) ([]byte, error)
 	Frozen             execution.NormalContext
 	Published          l1source.Anchor
 	AppliedPublication common.Hash
-	CollectWitness     bool
 }
 
 func (n Round) signingKey(record protocol.KeyRecord) (protocol.SigningKey, error) {
@@ -280,6 +278,16 @@ func (n Round) DecisionBody(r *protocol.Record) (protocol.AuctionDecision, error
 	return protocol.AuctionDecision{DecisionWindowStart: r.Decision.DecisionWindowStart}, nil
 }
 
+// A signed record authenticates the sidecars themselves. Conditional
+// replay instead checks the committed outcome against the parent state.
+type revealCheck func(*state.RequestContext, []protocol.KeyRevealCommitment, *protocol.KeyRevealFaultLocator) error
+
+func signedReveals(witnesses []protocol.KeyRevealSidecar) revealCheck {
+	return func(c *state.RequestContext, reveals []protocol.KeyRevealCommitment, _ *protocol.KeyRevealFaultLocator) error {
+		return c.AuthenticateKeyRevealCommitments(reveals, witnesses)
+	}
+}
+
 func (n Round) Evaluate(ctx context.Context, r *protocol.Record) (state.BidState, *execution.Candidate, protocol.AuctionDecision, error) {
 	var zero state.BidState
 	if r.Validator != nil {
@@ -287,7 +295,7 @@ func (n Round) Evaluate(ctx context.Context, r *protocol.Record) (state.BidState
 		if err != nil {
 			return zero, nil, protocol.AuctionDecision{}, err
 		}
-		native, c, err := n.evaluateValidator(ctx, &replay, r.KeyRevealWitnesses, false)
+		native, c, err := n.evaluateValidator(ctx, &replay, signedReveals(r.KeyRevealWitnesses))
 		return native, c, protocol.AuctionDecision{}, err
 	}
 	body, err := n.DecisionBody(r)
@@ -303,7 +311,7 @@ func (n Round) Evaluate(ctx context.Context, r *protocol.Record) (state.BidState
 	if err != nil {
 		return zero, nil, body, err
 	}
-	native, candidate, predicate, fault, err := n.evaluateReplay(ctx, &inputs, r.KeyRevealWitnesses, start, end, false)
+	native, candidate, predicate, fault, err := n.evaluateReplay(ctx, &inputs, signedReveals(r.KeyRevealWitnesses), start, end)
 	body.Predicate = predicate
 	if fault != nil {
 		body.Evidence = protocol.DecisionEvidence{Variant: protocol.KeyRevealFaultEvidenceSelector, Data: *fault}
@@ -312,7 +320,8 @@ func (n Round) Evaluate(ctx context.Context, r *protocol.Record) (state.BidState
 	return native, candidate, body, err
 }
 
-func (n Round) evaluateReplay(ctx context.Context, r *protocol.ReplayRecord, witnesses []protocol.KeyRevealSidecar, start, end uint64, finalized bool) (state.BidState, *execution.Candidate, uint8, *protocol.KeyRevealFaultLocator, error) {
+func (n Round) evaluateReplay(ctx context.Context, r *protocol.ReplayRecord, check revealCheck, start, end uint64) (state.BidState, *execution.Candidate, uint8, *protocol.KeyRevealFaultLocator, error) {
+	production, _ := r.Auction()
 	var zero state.BidState
 	if r.Header.Time < start {
 		return zero, nil, 0, nil, invalidDecision{errors.New("result before authorized window")}
@@ -322,10 +331,10 @@ func (n Round) evaluateReplay(ctx context.Context, r *protocol.ReplayRecord, wit
 		if kind != 0 && kind != protocol.NoReveal || r.Header.Time < end {
 			return zero, nil, 0, nil, invalidDecision{errors.New("missing timely delivery judgment")}
 		}
-		next, err := n.Native.ApplyDiscipline(r.Winner.Bid.SequencerIndex, r.Winner.Bid.Amount, r.Header.Time, protocol.NoReveal)
+		next, err := n.Native.ApplyDiscipline(production.Winner.Bid.SequencerIndex, production.Winner.Bid.Amount, r.Header.Time, protocol.NoReveal)
 		return next, nil, 0, nil, err
 	}
-	transition, predicate, fault, err := n.checkReplayCandidate(ctx, r, witnesses, finalized)
+	transition, predicate, fault, err := n.checkReplayCandidate(ctx, r, check)
 	if err != nil {
 		return zero, nil, 0, nil, err
 	}
@@ -342,7 +351,7 @@ func (n Round) evaluateReplay(ctx context.Context, r *protocol.ReplayRecord, wit
 	if transition != nil {
 		candidate = transition.Execution
 	}
-	next, err := n.Native.ApplyDiscipline(r.Winner.Bid.SequencerIndex, r.Winner.Bid.Amount, r.Header.Time, protocol.InvalidPayload)
+	next, err := n.Native.ApplyDiscipline(production.Winner.Bid.SequencerIndex, production.Winner.Bid.Amount, r.Header.Time, protocol.InvalidPayload)
 	return next, candidate, predicate, fault, err
 }
 
@@ -353,7 +362,7 @@ func (n Round) CheckCandidate(ctx context.Context, r *protocol.Record) (*Candida
 	if err != nil {
 		return nil, 0, err
 	}
-	transition, predicate, _, err := n.checkReplayCandidate(ctx, &inputs, r.KeyRevealWitnesses, false)
+	transition, predicate, _, err := n.checkReplayCandidate(ctx, &inputs, signedReveals(r.KeyRevealWitnesses))
 	return transition, predicate, err
 }
 
@@ -376,42 +385,38 @@ func (n Round) decodeCandidate(original []byte) (protocol.CandidateInput, uint8,
 	return input, 0, nil
 }
 
-func (n Round) checkReplayCandidate(ctx context.Context, r *protocol.ReplayRecord, witnesses []protocol.KeyRevealSidecar, finalized bool) (*CandidateTransition, uint8, *protocol.KeyRevealFaultLocator, error) {
-	if uint64(len(r.OriginalInput)) != r.Winner.Descriptor.OriginalByteLength || protocol.DescribeObject(protocol.CandidateObject, protocol.NativeSSZ, r.OriginalInput) != r.Winner.Descriptor {
+func (n Round) checkReplayCandidate(ctx context.Context, r *protocol.ReplayRecord, check revealCheck) (*CandidateTransition, uint8, *protocol.KeyRevealFaultLocator, error) {
+	production, _ := r.Auction()
+	if uint64(len(r.OriginalInput)) != production.Winner.Descriptor.OriginalByteLength || protocol.DescribeObject(protocol.CandidateObject, protocol.NativeSSZ, r.OriginalInput) != production.Winner.Descriptor {
 		return nil, 0, nil, invalidDecision{errors.New("unattributable reveal bytes")}
 	}
 	input, predicate, err := n.decodeCandidate(r.OriginalInput)
 	if err != nil || predicate != 0 {
 		return nil, predicate, nil, err
 	}
-	var request state.RequestContext
-	if finalized {
-		fault, openErr := r.Decision.KeyRevealFault()
-		if openErr != nil {
-			return nil, 0, nil, openErr
-		}
-		request = n.newRequestContext(r.Open.ExecutionTime)
-		err = request.ApplyFinalizedKeyReveals(input.KeyReveals, fault)
-	} else {
-		request, err = n.keyRequestContext(r.Open.ExecutionTime, input.KeyReveals, witnesses)
+	request := n.newRequestContext(production.Open.ExecutionTime)
+	claimed, err := production.Decision.KeyRevealFault()
+	if err != nil {
+		return nil, 0, nil, err
 	}
+	err = check(&request, input.KeyReveals, claimed)
 	if fault, ok := errors.AsType[*state.KeyRevealFault](err); ok {
 		return nil, InvalidKeyReveal, &fault.Locator, nil
 	}
 	if err != nil {
 		return nil, 0, nil, err
 	}
-	if r.Decision.Predicate == InvalidKeyReveal {
+	if production.Decision.Predicate == InvalidKeyReveal {
 		return nil, 0, nil, errors.New("key reveal penalty lacks an invalid reveal")
 	}
-	t, err := n.preExecuteNormal(ctx, r.Open.Context(), &r.Winner.Bid, &input, request, nil)
+	t, err := n.preExecuteNormal(ctx, production.Open.Context(), FixedBid(production.Winner.Bid.SequencerIndex, production.Winner.Bid.Amount), &input, request)
 	if _, oversized := errors.AsType[*execution.BlockSizeError](err); oversized && t != nil {
 		return t, InvalidExecutionBlockSize, nil, nil
 	}
 	if err != nil {
 		return nil, 0, nil, err
 	}
-	if t.Execution.Block.Hash() != r.Winner.Bid.ExecutionHash {
+	if t.Execution.Block.Hash() != production.Winner.Bid.ExecutionHash {
 		return t, InvalidExecutionHash, nil, nil
 	}
 	return t, 0, nil, nil
@@ -424,11 +429,11 @@ func (n Round) Finalize(r *protocol.Record, native state.BidState, c *execution.
 	if err != nil {
 		return protocol.ResultHeader{}, err
 	}
-	return n.finalizeReplay(r.BuildContext(), &r.Selection, r.Header.Kind, native, c, bodyRoot, now)
+	return n.finalizeReplay(r.BuildContext(), r.Selection.SignedTime, r.Header.Kind, native, c, bodyRoot, now)
 }
 
-func (n Round) finalizeReplay(open protocol.BuildContext, selected *protocol.Selection, kind uint8, native state.BidState, c *execution.Candidate, bodyRoot common.Hash, now uint64) (protocol.ResultHeader, error) {
-	if now <= n.Head.Time || now < open.ExecutionTime || now < selected.SignedTime {
+func (n Round) finalizeReplay(open protocol.BuildContext, selectedAt uint64, kind uint8, native state.BidState, c *execution.Candidate, bodyRoot common.Hash, now uint64) (protocol.ResultHeader, error) {
+	if now <= n.Head.Time || now < open.ExecutionTime || now < selectedAt {
 		return protocol.ResultHeader{}, errors.New("result below time gate")
 	}
 	hash := n.Head.ExecutionHash

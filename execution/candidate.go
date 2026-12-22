@@ -103,16 +103,18 @@ func MeterDA(tx *types.Transaction, envelopeUnits uint32) (uint64, error) {
 // NormalContext carries the parent-derived inputs for one NORMAL candidate.
 type NormalContext struct {
 	Release
-	AfterTransactions func(types.Transactions, types.Receipts) error
-	TraceSystemCall   func(SystemCall)
-	PenaltyGwei       uint64
-	ExecutionGenesis  uint64
-	Withdrawals       types.Withdrawals
+	// A nil price denotes validator production. Auction prices are
+	// either committed or computed once from this candidate's receipts.
+	PriceBid         func(types.Transactions, types.Receipts) (native.BidPayment, error)
+	TraceSystemCall  func(SystemCall)
+	PenaltyGwei      uint64
+	ExecutionGenesis uint64
+	Withdrawals      types.Withdrawals
 	Fees
 	Hub, Escrow, Origin common.Address
 	Outbox              common.Address
 	OutboxDomain        common.Hash
-	Consume             func([]protocol.HubRequest) (native.EndBlockResolution, error)
+	Consume             func(native.BidPayment, []protocol.HubRequest) (native.EndBlockResolution, error)
 	KeyReveals          []protocol.KeyRevealCommitment
 	KeyRevealWitnesses  []protocol.KeyRevealSidecar
 	OriginStorageRoot   common.Hash
@@ -139,12 +141,43 @@ type Candidate struct {
 	Accesses               *bal.ConstructionBlockAccessList
 }
 
+// CandidateSource binds parent access to the witness lifecycle. Only the
+// collecting path can start a recorder and it always opens a fresh state:
+// a cached account can satisfy a read without opening the trie path.
+type CandidateSource struct {
+	database state.Database
+	code     *state.CodeDB
+	replay   func(common.Hash) (*state.StateDB, error)
+}
+
+func CollectFrom(db state.Database, code *state.CodeDB) CandidateSource {
+	return CandidateSource{database: db, code: code}
+}
+
+func ReplayFrom(open func(common.Hash) (*state.StateDB, error)) CandidateSource {
+	return CandidateSource{replay: open}
+}
+
+func (s CandidateSource) open(ctx context.Context, root common.Hash) (*state.StateDB, error) {
+	if s.replay != nil {
+		return s.replay(root)
+	}
+	db, err := state.New(root, s.database)
+	if err != nil && s.code != nil {
+		// Historical replays may need an older path layer.
+		return OpenState(ctx, root, s.database, s.code)
+	}
+	return db, err
+}
+
 // ExecuteNormal executes the EL side of a NORMAL candidate and its ordered system operations.
-// For witness collection, pass a newly opened parent state. geth can satisfy
-// reads from previously cached accounts without recording their trie paths.
-func ExecuteNormal(ctx context.Context, chain core.ChainContext, parent *types.Header, parentState *state.StateDB, header *types.Header, txs types.Transactions, frozen NormalContext, collectWitness bool) (result *Candidate, err error) {
+func ExecuteNormal(ctx context.Context, chain core.ChainContext, parent *types.Header, source CandidateSource, header *types.Header, txs types.Transactions, frozen NormalContext) (result *Candidate, err error) {
 	if header.ParentHash != parent.Hash() {
 		return nil, errors.New("candidate references different execution parent")
+	}
+	parentState, err := source.open(ctx, parent.Root)
+	if err != nil {
+		return nil, err
 	}
 	db := parentState.Copy()
 	// geth records failed state reads and can return an empty value to the EVM.
@@ -157,7 +190,7 @@ func ExecuteNormal(ctx context.Context, chain core.ChainContext, parent *types.H
 	h := types.CopyHeader(header)
 	var witness *stateless.Witness
 	headers := &witnessHeaders{chain: chain, genesis: frozen.ExecutionGenesis}
-	if collectWitness {
+	if source.replay == nil {
 		witness, err = stateless.NewWitness(h, headers, false)
 		if err != nil {
 			return nil, err
@@ -168,7 +201,7 @@ func ExecuteNormal(ctx context.Context, chain core.ChainContext, parent *types.H
 	blockContext := core.NewEVMBlockContext(h, chain, &h.Coinbase)
 	missingBlockHash := trackMissingBlockHash(&blockContext, frozen.ExecutionGenesis)
 	var missingAncestor bool
-	if !collectWitness {
+	if witness == nil {
 		trackWitnessAncestors(&blockContext, chain, &missingAncestor)
 	}
 	evm := vm.NewEVM(blockContext, db, chain.Config(), vm.Config{})
@@ -221,16 +254,22 @@ func trackWitnessAncestors(block *vm.BlockContext, chain core.ChainContext, miss
 	}
 }
 
+func (c *Candidate) runTransactions(evm *vm.EVM, txs types.Transactions, frozen NormalContext) (native.BidPayment, error) {
+	if err := c.applyTransactions(evm, txs, frozen.Fees); err != nil {
+		return native.BidPayment{}, err
+	}
+	if frozen.PriceBid == nil {
+		return native.BidPayment{}, nil
+	}
+	return frozen.PriceBid(txs, c.Receipts)
+}
+
 // executeBlockBody applies the user transactions, withdrawals, and end-of-block system calls in order.
 func (candidate *Candidate) executeBlockBody(evm *vm.EVM, txs types.Transactions, frozen NormalContext) (types.Withdrawals, *big.Int, error) {
 	accesses := candidate.Accesses
-	if err := candidate.applyTransactions(evm, txs, frozen.Fees); err != nil {
+	bid, err := candidate.runTransactions(evm, txs, frozen)
+	if err != nil {
 		return nil, nil, err
-	}
-	if frozen.AfterTransactions != nil {
-		if err := frozen.AfterTransactions(txs, candidate.Receipts); err != nil {
-			return nil, nil, err
-		}
 	}
 	post := uint32(len(txs) + 1) // #nosec G115 -- transaction count bounded by block gas limit.
 	withdrawals := frozen.Withdrawals
@@ -242,7 +281,7 @@ func (candidate *Candidate) executeBlockBody(evm *vm.EVM, txs types.Transactions
 	for _, w := range withdrawals {
 		expectedDelta.Add(expectedDelta, new(big.Int).Mul(new(big.Int).SetUint64(w.Amount), big.NewInt(params.GWei)))
 	}
-	if err := candidate.endBlock(evm, frozen, post, expectedDelta, candidate.systemCall); err != nil {
+	if err := candidate.endBlock(evm, frozen, bid, post, expectedDelta, candidate.systemCall); err != nil {
 		return nil, nil, err
 	}
 	if err := candidate.exportOutbox(evm, frozen, post); err != nil {
@@ -290,7 +329,7 @@ func (candidate *Candidate) setReceiptBlockHash() {
 
 type systemCaller func(*vm.EVM, common.Address, []byte, uint32) ([]byte, vm.GasBudget, error)
 
-func (candidate *Candidate) endBlock(evm *vm.EVM, frozen NormalContext, post uint32, expectedDelta *big.Int, call systemCaller) error {
+func (candidate *Candidate) endBlock(evm *vm.EVM, frozen NormalContext, bid native.BidPayment, post uint32, expectedDelta *big.Int, call systemCaller) error {
 	prefix, _, err := call(evm, frozen.Hub, dequeueSelector[:], post)
 	if err != nil {
 		return fmt.Errorf("export Hub prefix: %w", err)
@@ -308,7 +347,7 @@ func (candidate *Candidate) endBlock(evm *vm.EVM, frozen NormalContext, post uin
 	if frozen.Consume == nil {
 		return errors.New("missing native Hub consumer")
 	}
-	outcomes, err := frozen.Consume(requests)
+	outcomes, err := frozen.Consume(bid, requests)
 	if err != nil {
 		return err
 	}

@@ -390,7 +390,8 @@ func (decisionConflict) Unwrap() error { return storage.ErrConflictingSigningInt
 // A local sealed Result requires its exact window and receipt, including
 // round zero. Imported decisions without a local duty may lack a receipt.
 func (s *Signer) checkReplayAuthorization(r *protocol.ReplayRecord, sealed *ResultMaterials) error {
-	if r.Validator != nil {
+	production, _ := r.Auction()
+	if r.IsValidator() {
 		if sealed != nil && (sealed.Recovery.RecoveryRound != 0 || sealed.Recovery.Notice != nil) {
 			return storage.ErrConflictingSigningIntent
 		}
@@ -407,7 +408,7 @@ func (s *Signer) checkReplayAuthorization(r *protocol.ReplayRecord, sealed *Resu
 			return err
 		}
 		required := &sealed.Recovery
-		if required.RecoveryRound != round || required.WindowStart(r.Selection) != r.Decision.DecisionWindowStart {
+		if required.RecoveryRound != round || required.WindowStart(production.Selection) != production.Decision.DecisionWindowStart {
 			return storage.ErrConflictingSigningIntent
 		}
 		if err := s.checkSealedNotice(h, r.BuildContext().ProtocolVersion, *required); err != nil {
@@ -421,8 +422,8 @@ func (s *Signer) checkReplayAuthorization(r *protocol.ReplayRecord, sealed *Resu
 		}
 	}
 	if notice != nil {
-		if want, err := protocol.NewRecoveryNotice(r.Open, r.Selection, round, notice.Notice.NoticeTime); err != nil || notice.Notice != want ||
-			!protocol.CompatibleDecisionWindow(r.Open, notice.Notice.WindowStart, r.Decision.DecisionWindowStart) {
+		if want, err := protocol.NewRecoveryNotice(production.Open, production.Selection, round, notice.Notice.NoticeTime); err != nil || notice.Notice != want ||
+			!protocol.CompatibleDecisionWindow(production.Open, notice.Notice.WindowStart, production.Decision.DecisionWindowStart) {
 			return decisionConflict{errors.New("installed result conflicts with durable Notice")}
 		}
 	}
@@ -432,6 +433,7 @@ func (s *Signer) checkReplayAuthorization(r *protocol.ReplayRecord, sealed *Resu
 // A durable receipt closes its round. Inspect local judgments independently of
 // how many authorization windows preceded the imported Result.
 func (s *Signer) checkDelivery(r *protocol.ReplayRecord, local *ResultMaterials) error {
+	production, _ := r.Auction()
 	var required *protocol.DeliveryRecovery
 	if local != nil {
 		required = &local.Recovery
@@ -452,12 +454,12 @@ func (s *Signer) checkDelivery(r *protocol.ReplayRecord, local *ResultMaterials)
 			return decisionConflict{errors.New("delivery differs from reserved Notice")}
 		}
 		found = true
-		start := recovery.WindowStart(r.Selection)
-		end, err := protocol.DecisionDeadline(r.Open, r.Selection, start)
+		start := recovery.WindowStart(production.Selection)
+		end, err := protocol.DecisionDeadline(production.Open, production.Selection, start)
 		if err != nil {
 			return err
 		}
-		if start != r.Decision.DecisionWindowStart || obs.At > r.Header.Time || obs.At < start ||
+		if start != production.Decision.DecisionWindowStart || obs.At > r.Header.Time || obs.At < start ||
 			(len(obs.Input) == 0 && (obs.At < end || r.Header.Kind != uint8(protocol.NoReveal))) ||
 			(len(obs.Input) != 0 && (obs.At > end || r.Header.Kind == uint8(protocol.NoReveal))) {
 			return decisionConflict{errors.New("result conflicts with durable delivery judgment")}
@@ -478,6 +480,7 @@ func (s *Signer) checkDelivery(r *protocol.ReplayRecord, local *ResultMaterials)
 }
 
 func (s *Signer) deliveryRecovery(r *protocol.ReplayRecord, round uint64, required *protocol.DeliveryRecovery) (protocol.DeliveryRecovery, error) {
+	production, _ := r.Auction()
 	if round == 0 {
 		return protocol.DeliveryRecovery{}, nil
 	}
@@ -489,7 +492,7 @@ func (s *Signer) deliveryRecovery(r *protocol.ReplayRecord, round uint64, requir
 		if err := s.schedule.CheckOpen(&auth.Open.Open); err != nil {
 			return protocol.DeliveryRecovery{}, err
 		}
-		if auth.Open.Open != r.Open || auth.Selected.Selection != r.Selection || auth.Recovery.RecoveryRound != round {
+		if auth.Open.Open != production.Open || auth.Selected.Selection != production.Selection || auth.Recovery.RecoveryRound != round {
 			return protocol.DeliveryRecovery{}, decisionConflict{errors.New("delivery judgment belongs to a different Selection")}
 		}
 		return auth.Recovery, nil
@@ -507,10 +510,11 @@ func (s *Signer) deliveryRecovery(r *protocol.ReplayRecord, round uint64, requir
 }
 
 func checkDeliveredCandidate(r *protocol.ReplayRecord, observed []byte, local *ResultMaterials) error {
+	production, _ := r.Auction()
 	if len(observed) == 0 {
 		return decisionConflict{errors.New("result conflicts with empty delivery judgment")}
 	}
-	delivery, err := protocol.DecodeCandidateDelivery(observed, r.Winner.Descriptor)
+	delivery, err := protocol.DecodeCandidateDelivery(observed, production.Winner.Descriptor)
 	if err != nil {
 		return errors.Join(storage.ErrConflictingSigningIntent, err)
 	}
@@ -524,7 +528,7 @@ func checkDeliveredCandidate(r *protocol.ReplayRecord, observed []byte, local *R
 	// Only faults before or during KeyReveal authentication can shorten
 	// the witness list retained by the Result.
 	if len(witnesses) < len(delivery.KeyRevealWitnesses) {
-		switch r.Decision.Predicate {
+		switch production.Decision.Predicate {
 		case protocol.InvalidCandidateSSZPredicate, protocol.InvalidTransactionCountPredicate:
 			// These decisions precede witness processing.
 		case protocol.InvalidKeyRevealPredicate:

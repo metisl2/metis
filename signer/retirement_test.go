@@ -47,8 +47,8 @@ func TestSigningRetirementRestart(t *testing.T) {
 	if h != 1 {
 		t.Fatal("fixture must start at genesis")
 	}
-	network := protocol.NetworkInstanceID(r.Open.NetworkInstanceID)
-	a := signer.SigningRetirement{NetworkInstanceID: r.Open.NetworkInstanceID, KeyID: common.Hash(operator.PublicKey().ID(network)), Through: h, LastBlockID: common.Hash{3}, AcceptedID: common.Hash{4}}
+	network := protocol.NetworkInstanceID(signed.Open.NetworkInstanceID)
+	a := signer.SigningRetirement{NetworkInstanceID: signed.Open.NetworkInstanceID, KeyID: common.Hash(operator.PublicKey().ID(network)), Through: h, LastBlockID: common.Hash{3}, AcceptedID: common.Hash{4}}
 	load := func(uint64) (protocol.ReplayRecord, error) { return r, nil }
 	verify := func(v signer.SigningRetirement) error {
 		if v != a {
@@ -56,27 +56,32 @@ func TestSigningRetirementRestart(t *testing.T) {
 		}
 		return nil
 	}
-	if _, err = s.SignOpen(t.Context(), &r.Open, nil); err != nil {
+	if _, err = s.SignOpen(t.Context(), &signed.Open, nil); err != nil {
 		t.Fatal(err)
 	}
-	next := r.Open
+	next := signed.Open
 	next.Height++
 	next.Parent.BlockID = a.LastBlockID
 	if _, err = s.SignOpen(t.Context(), &next, nil); err != nil {
 		t.Fatal(err)
 	}
-	losing := r.Winner.Bid
+	losing := signed.Winner.Bid
 	losing.SequencerKeyID = operator.PublicKey().ID(network)
 	losing.Amount++
-	if _, err = s.SignBid(t.Context(), &r.Open, nil, &losing, nil, clock(r.Open.BidDeadline)); err != nil {
+	if _, err = s.SignBid(t.Context(), &signed.Open, nil, &losing, nil, clock(signed.Open.BidDeadline)); err != nil {
 		t.Fatal(err)
 	}
 	conflict := r
-	conflict.Open.OpenTime++
+	edited, _ := r.Auction()
+	edited.Open.OpenTime++
+	conflict.ResultBody, err = edited.Body()
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := s.ReconcileBatch(1, a, func(uint64) (protocol.ReplayRecord, error) { return conflict, nil }, verify, true); err == nil {
 		t.Fatal("conflict retired")
 	}
-	if body, _, err := s.Intent(h, protocol.OpenSigning, r.Open.Attempt); err != nil || body == nil {
+	if body, _, err := s.Intent(h, protocol.OpenSigning, signed.Open.Attempt); err != nil || body == nil {
 		t.Fatal("failed retirement erased intent", err)
 	}
 	// Race a new bid revision against finality reconciliation while the
@@ -87,7 +92,7 @@ func TestSigningRetirementRestart(t *testing.T) {
 	dispatchDuringRetirement := func(v signer.SigningRetirement) error {
 		go func() {
 			close(started)
-			_, err := s.SignBid(t.Context(), &r.Open, nil, &racing, nil, clock(r.Open.BidDeadline))
+			_, err := s.SignBid(t.Context(), &signed.Open, nil, &racing, nil, clock(signed.Open.BidDeadline))
 			finished <- err
 		}()
 		<-started
@@ -114,16 +119,16 @@ func TestSigningRetirementRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Logf("H1 signer journal files before=%d B after=%d B", before, after)
-	if body, _, err := s.Intent(h, protocol.BidSigning, r.Open.Attempt, racing.Amount); err != nil || body != nil {
+	if body, _, err := s.Intent(h, protocol.BidSigning, signed.Open.Attempt, racing.Amount); err != nil || body != nil {
 		t.Fatal("retired height acquired a racing signing duty", err)
 	}
-	if body, _, err := s.Intent(h, protocol.OpenSigning, r.Open.Attempt); err != nil || body != nil {
+	if body, _, err := s.Intent(h, protocol.OpenSigning, signed.Open.Attempt); err != nil || body != nil {
 		t.Fatal("retired intent remains", err)
 	}
-	if body, _, err := s.Intent(h, protocol.BidSigning, r.Open.Attempt, losing.Amount); err != nil || body != nil {
+	if body, _, err := s.Intent(h, protocol.BidSigning, signed.Open.Attempt, losing.Amount); err != nil || body != nil {
 		t.Fatal("closed unselected bid remains", err)
 	}
-	if err := s.CheckBidOpen(&r.Open, nil); !errors.Is(err, storage.ErrConflictingSigningIntent) {
+	if err := s.CheckBidOpen(&signed.Open, nil); !errors.Is(err, storage.ErrConflictingSigningIntent) {
 		t.Fatal("retired Bid still has a usable Open", err)
 	}
 	if err := s.Close(); err != nil {
@@ -154,16 +159,16 @@ func TestSigningRetirementRestart(t *testing.T) {
 		name string
 		sign func() (protocol.NativeSignature, error)
 	}{
-		{"Open", func() (protocol.NativeSignature, error) { return s.SignOpen(t.Context(), &r.Open, nil) }},
+		{"Open", func() (protocol.NativeSignature, error) { return s.SignOpen(t.Context(), &signed.Open, nil) }},
 		{"Bid", func() (protocol.NativeSignature, error) {
-			return s.SignBid(t.Context(), &r.Open, nil, &protocol.Bid{}, nil, clock(0))
+			return s.SignBid(t.Context(), &signed.Open, nil, &protocol.Bid{}, nil, clock(0))
 		}},
 		{"Selection", func() (protocol.NativeSignature, error) {
-			sig, _, err := s.SignSelection(t.Context(), &r.Open, &r.Selection, nil, clock(0))
+			sig, _, err := s.SignSelection(t.Context(), &signed.Open, &signed.Selection, nil, clock(0))
 			return sig, err
 		}},
 		{"Result", func() (protocol.NativeSignature, error) {
-			return s.SignResult(t.Context(), &protocol.Record{Open: r.Open, Header: r.Header}, 0)
+			return s.SignResult(t.Context(), &protocol.Record{Open: signed.Open, Header: r.Header}, 0)
 		}},
 		{"Notice", func() (protocol.NativeSignature, error) {
 			return s.SignNotice(t.Context(), &protocol.RecoveryNotice{H: protocol.ConsensusHeight(h)})
@@ -175,7 +180,7 @@ func TestSigningRetirementRestart(t *testing.T) {
 			t.Fatal(rq.name, err)
 		}
 	}
-	if body, _, err := s.Intent(h, protocol.OpenSigning, r.Open.Attempt); err != nil || body != nil {
+	if body, _, err := s.Intent(h, protocol.OpenSigning, signed.Open.Attempt); err != nil || body != nil {
 		t.Fatal("retired height reserved")
 	}
 	if _, err := s.SignOpen(t.Context(), &next, nil); err != nil {

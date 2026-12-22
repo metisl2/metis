@@ -147,11 +147,11 @@ func TestRewardPoolBoundaries(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		next, _, err := s.BeginNormal(&protocol.Bid{SequencerIndex: 0, Amount: 1}, 1)
+		next, _, err := s.BeginNormal(1)
 		if err != nil {
 			t.Fatal(err)
 		}
-		out, err := next.EndNormal(state.RequestContext{Parent: &s, Height: 1, ExecutionHeight: 1}, &protocol.Bid{SequencerIndex: 0, Amount: 1}, nil)
+		out, err := next.EndNormal(state.RequestContext{Parent: &s, Height: 1, ExecutionHeight: 1}, state.WinningBid(0, 1), nil)
 		want := uint64(0)
 		if pool == 5 {
 			want = 5

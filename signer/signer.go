@@ -866,6 +866,7 @@ func (s *Signer) CheckInstalledDecision(r *protocol.Record) error {
 	return s.checkReplayDecision(&replay, nil)
 }
 func (s *Signer) checkReplayDecision(r *protocol.ReplayRecord, rows ethdb.Batch) error {
+	production, _ := r.Auction()
 	h := r.BuildContext().Height
 	// The signer may have been offline while this height was installed.
 	// A release mismatch must pause reconciliation before any comparison
@@ -877,18 +878,18 @@ func (s *Signer) checkReplayDecision(r *protocol.ReplayRecord, rows ethdb.Batch)
 	if err != nil {
 		return err
 	}
-	if r.Validator == nil {
-		if active > r.Open.Attempt {
+	if !r.IsValidator() {
+		if active > production.Open.Attempt {
 			return decisionConflict{errors.New("installed result belongs to a locally closed attempt")}
 		}
 		// Identify a conflicting release before attributing a different Open
 		// to the Validator. Both can occur at the installed Attempt.
-		open, _, err := s.readOpenIntent(h, r.Open.Attempt)
+		open, _, err := s.readOpenIntent(h, production.Open.Attempt)
 		if err != nil {
 			return err
 		}
-		if open != nil && *open != r.Open {
-			_, signed, err := s.readOpen(h, r.Open.Attempt)
+		if open != nil && *open != production.Open {
+			_, signed, err := s.readOpen(h, production.Open.Attempt)
 			if err != nil {
 				return err
 			}
@@ -897,14 +898,14 @@ func (s *Signer) checkReplayDecision(r *protocol.ReplayRecord, rows ethdb.Batch)
 			}
 			return decisionConflict{fmt.Errorf("installed history conflicts with %s intent at height %d", protocol.OpenSigning, h)}
 		}
-		if _, _, err := matchIntent(s, h, protocol.SelectionSigning, &r.Selection); err != nil {
+		if _, _, err := matchIntent(s, h, protocol.SelectionSigning, &production.Selection); err != nil {
 			return err
 		}
 	}
 	header, materials, intentErr := matchIntent(s, h, protocol.ResultSigning, &r.Header)
 	// An unfinished auction Result can coexist with a signed Open. Check
 	// that authorization before classifying a self build as merely pending.
-	if intentErr != nil && (r.Validator == nil || !errors.Is(intentErr, ErrUnsignedConflict)) {
+	if intentErr != nil && (!r.IsValidator() || !errors.Is(intentErr, ErrUnsignedConflict)) {
 		return intentErr
 	}
 	// Replay records omit KeyReveal witnesses. A local Result binds both
@@ -1003,7 +1004,7 @@ func (s *Signer) CheckHistory(head protocol.Head, blockID func(uint64) (common.H
 			if encodeErr != nil {
 				return errors.Join(err, encodeErr)
 			}
-			evidence, evidenceErr := s.decisionConflictEvidence(h, replay.Open.Attempt, raw)
+			evidence, evidenceErr := s.decisionConflictEvidence(h, replay.Attempt(), raw)
 			if evidenceErr != nil {
 				return errors.Join(err, evidenceErr)
 			}

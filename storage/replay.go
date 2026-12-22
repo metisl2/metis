@@ -128,8 +128,8 @@ func ReadSignedRecord(db ethdb.KeyValueReader, height uint64) (_ []byte, err err
 		return nil, err
 	}
 	ids := []protocol.Hash{replay.BuildContext().ValidatorKeyID}
-	if replay.Validator == nil {
-		ids = []protocol.Hash{replay.Winner.Bid.SequencerKeyID, replay.BuildContext().ValidatorKeyID}
+	if a, ok := replay.Auction(); ok {
+		ids = []protocol.Hash{a.Winner.Bid.SequencerKeyID, replay.BuildContext().ValidatorKeyID}
 	}
 	keys := make([]protocol.SigningKey, len(ids))
 	for i, id := range ids {

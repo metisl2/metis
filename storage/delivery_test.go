@@ -108,22 +108,28 @@ func TestDeliveryReadRetry(t *testing.T) {
 
 func TestRetireCircuitActualNotice(t *testing.T) {
 	var r protocol.ReplayRecord
-	r.Header.Height, r.Open.Height = 1, 1
-	r.Selection.AuctionID = common.Hash{7}
-	selection, err := r.Selection.SelectionID()
+	var auction protocol.AuctionBuild
+	r.Header.Height, auction.Open.Height = 1, 1
+	auction.Selection.AuctionID = common.Hash{7}
+	selection, err := auction.Selection.SelectionID()
 	if err != nil {
 		t.Fatal(err)
 	}
-	notice := protocol.RecoveryNotice{RecoveryRound: 1, NoticeTime: 50, WindowStart: 52, RevealDeadline: 60, SelectionID: protocol.Hash(selection), AuctionID: protocol.Hash(r.Selection.AuctionID)}
-	r.Decision.DecisionWindowStart = notice.WindowStart
+	notice := protocol.RecoveryNotice{RecoveryRound: 1, NoticeTime: 50, WindowStart: 52, RevealDeadline: 60, SelectionID: protocol.Hash(selection), AuctionID: protocol.Hash(auction.Selection.AuctionID)}
+	auction.Decision.DecisionWindowStart = notice.WindowStart
+	body, bodyErr := auction.Body()
+	if bodyErr != nil {
+		t.Fatal(bodyErr)
+	}
+	r.ResultBody = body
 	t.Run("late preparation cannot close absence judgment", func(t *testing.T) {
 		db := memorydb.New()
 		defer func() { _ = db.Close() }()
 		recovery := protocol.DeliveryRecovery{RecoveryRound: 1, Notice: &protocol.SignedRecoveryNotice{Notice: notice, OriginalHeightValidatorSignature: []byte{1}}}
-		if _, err := BeginCircuit(db, r.Open.Height, r.Selection.AuctionID, selection, recovery, notice.NoticeTime); err != nil {
+		if _, err := BeginCircuit(db, auction.Open.Height, auction.Selection.AuctionID, selection, recovery, notice.NoticeTime); err != nil {
 			t.Fatal(err)
 		}
-		if err := StorePreparedDelivery(db, r.Open.Height, notice.RevealDeadline+1, []byte{1}); err != nil {
+		if err := StorePreparedDelivery(db, auction.Open.Height, notice.RevealDeadline+1, []byte{1}); err != nil {
 			t.Fatal(err)
 		}
 		absent := r
@@ -156,11 +162,11 @@ func TestRetireCircuitActualNotice(t *testing.T) {
 				}
 				return protocol.DeliveryRecovery{RecoveryRound: n.RecoveryRound, Notice: &protocol.SignedRecoveryNotice{Notice: n, OriginalHeightValidatorSignature: []byte{1}}}
 			}
-			if _, err := BeginCircuit(db, r.Open.Height, r.Selection.AuctionID, selection, recovery(tc.wrongStart), notice.NoticeTime); err != nil {
+			if _, err := BeginCircuit(db, auction.Open.Height, auction.Selection.AuctionID, selection, recovery(tc.wrongStart), notice.NoticeTime); err != nil {
 				t.Fatal(err)
 			}
-			judgment := protocol.CircuitJudgment{Auction: r.Selection.AuctionID, Selection: selection, Recovery: recovery(tc.wrongJudgment)}
-			if err := CloseCircuit(db, r.Open.Height, &judgment, 60); err != nil {
+			judgment := protocol.CircuitJudgment{Auction: auction.Selection.AuctionID, Selection: selection, Recovery: recovery(tc.wrongJudgment)}
+			if err := CloseCircuit(db, auction.Open.Height, &judgment, 60); err != nil {
 				t.Fatal(err)
 			}
 			b := db.NewBatch()
@@ -180,21 +186,27 @@ func TestCircuitAbsenceEvidence(t *testing.T) {
 	db := memorydb.New()
 	defer func() { _ = db.Close() }()
 	var r protocol.ReplayRecord
-	r.Open.Height = 1
-	r.Selection.SignedTime = 10
-	selection, err := r.Selection.SelectionID()
+	var auction protocol.AuctionBuild
+	auction.Open.Height = 1
+	auction.Selection.SignedTime = 10
+	selection, err := auction.Selection.SelectionID()
 	if err != nil {
 		t.Fatal(err)
 	}
 	recovery := protocol.DeliveryRecovery{}
-	if _, err := BeginCircuit(db, 1, r.Selection.AuctionID, selection, recovery, 10); err != nil {
+	if _, err := BeginCircuit(db, 1, auction.Selection.AuctionID, selection, recovery, 10); err != nil {
 		t.Fatal(err)
 	}
+	body, bodyErr := auction.Body()
+	if bodyErr != nil {
+		t.Fatal(bodyErr)
+	}
+	r.ResultBody = body
 	obs := DeliveryObservation{At: 13}
 	if err := obs.CheckAbsence(db, &r, recovery, 12); !errors.Is(err, ErrConflictingSigningIntent) {
 		t.Fatal("retagged Direct receipt accepted as local absence", err)
 	}
-	facts := protocol.CircuitJudgment{Auction: r.Selection.AuctionID, Selection: selection}
+	facts := protocol.CircuitJudgment{Auction: auction.Selection.AuctionID, Selection: selection}
 	if err := CloseCircuit(db, 1, &facts, 13); err != nil {
 		t.Fatal(err)
 	}

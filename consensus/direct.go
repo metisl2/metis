@@ -157,10 +157,10 @@ func (n *Auction) buildFreshPoolBid(ctx context.Context, clock Clock, s *rolesig
 	lenSelected := len(txs)
 	for retries := 0; clock.Now() <= o.BidDeadline; retries++ {
 		input := protocol.Quote{Transactions: txs, KeyReveals: reveals}
-		bid := protocol.Bid{SequencerIndex: index}
-		transition, err := n.preExecuteNormal(ctx, o.Context(), &bid, &input.CandidateInput, request, &prices)
-		input.BidGwei = bid.Amount
+		bid := BidTerms{index: index, prices: &prices}
+		transition, err := n.preExecuteNormal(ctx, o.Context(), &bid, &input.CandidateInput, request)
 		if err == nil {
+			input.BidGwei = transition.Execution.Rewards.BidGwei
 			if clock.Now() > o.BidDeadline {
 				return zero, errors.New("bid build deadline passed")
 			}

@@ -275,6 +275,7 @@ func ProposalCount(db ethdb.KeyValueReader, height, attempt, index uint64) (uint
 // Receipts in a closed earlier attempt and losing revisions of a current bid
 // create no obligation to deliver the winning candidate.
 func stageAuctionReceipts(db ethdb.KeyValueStore, batch ethdb.Batch, r *protocol.ReplayRecord) error {
+	auction, _ := r.Auction()
 	active, err := ActiveAttempt(db, r.Header.Height, protocol.FirstAttempt)
 	if err != nil {
 		return err
@@ -286,23 +287,23 @@ func stageAuctionReceipts(db ethdb.KeyValueStore, batch ethdb.Batch, r *protocol
 			return errors.New("invalid bid receipt")
 		}
 		attempt := binary.BigEndian.Uint64(suffix)
-		if attempt > r.Open.Attempt {
+		if attempt > auction.Open.Attempt {
 			return errors.New("receipt from an unresolved attempt")
 		}
 		// A later installed Open alone does not establish local closure.
 		// Signing slots and delivery authorizations are checked independently.
-		if attempt >= protocol.FirstAttempt && attempt < active && attempt < r.Open.Attempt {
+		if attempt >= protocol.FirstAttempt && attempt < active && attempt < auction.Open.Attempt {
 			return nil
 		}
 		var receipt BidReceipt
 		if err := protocol.UnmarshalSSZ(&receipt, v); err != nil {
 			return err
 		}
-		if attempt == r.Open.Attempt {
+		if attempt == auction.Open.Attempt {
 			at := receipt.At
 			// Intake persists the packet before consensus validates its bid.
 			// A rejected packet creates no signing or delivery obligation.
-			if at < r.Open.OpenTime || at > r.Open.BidDeadline {
+			if at < auction.Open.OpenTime || at > auction.Open.BidDeadline {
 				return errors.New("bid receipt differs from installed attempt")
 			}
 		}

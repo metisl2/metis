@@ -23,7 +23,7 @@ func (n *Node) ReplayOriginTransition(ctx context.Context, b storage.ReplayBundl
 func (n *Node) ReplayQueueTransition(ctx context.Context, b storage.ReplayBundle) (*execution.QueueInterval, error) {
 	return replayInterval(ctx, n, b, func(i normalInterval) (*execution.QueueInterval, error) {
 		i.frozen.KeyReveals = i.input.KeyReveals
-		if _, err := n.round().BeginNormal(&i.frozen, i.header, *i.header.SlotNumber, i.bid); err != nil {
+		if _, err := n.round().BeginNormal(ctx, &i.frozen, i.header, *i.header.SlotNumber, i.bid); err != nil {
 			return nil, err
 		}
 		txs, err := i.transactions(len(i.input.Transactions))
@@ -40,7 +40,7 @@ func (n *Node) ReplayQueueTransition(ctx context.Context, b storage.ReplayBundle
 
 type normalInterval struct {
 	executionRoot  common.Hash
-	bid            *protocol.Bid
+	bid            *consensus.BidTerms
 	db             *state.StateDB
 	parent, header *types.Header
 	frozen         execution.NormalContext
@@ -83,9 +83,9 @@ func replayInterval[T any](ctx context.Context, n *Node, b storage.ReplayBundle,
 	}
 	frozen := n.frozenExecution()
 	frozen.KeyRevealWitnesses = r.KeyRevealWitnesses
-	var bid *protocol.Bid
+	var bid *consensus.BidTerms
 	if r.Validator == nil {
-		bid = &r.Winner.Bid
+		bid = consensus.FixedBid(r.Winner.Bid.SequencerIndex, r.Winner.Bid.Amount)
 	}
 	parent, h, err := n.round().ProductionHeaders(r.BuildContext(), bid)
 	if err != nil {

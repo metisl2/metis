@@ -20,8 +20,14 @@ func equalInputsSSZ(a, b *ReplayRecord) bool {
 	return bytes.Equal(left, right)
 }
 
+// Invalid decisions must not produce a serializable body.
+func auctionReplay(a AuctionBuild) *ReplayRecord {
+	body, _ := a.Body()
+	return &ReplayRecord{ResultBody: body}
+}
+
 func TestReplayRecordEqualInputsNil(t *testing.T) {
-	invalid := &ReplayRecord{Decision: AuctionDecision{Predicate: InvalidKeyRevealPredicate}}
+	invalid := auctionReplay(AuctionBuild{Decision: AuctionDecision{Predicate: InvalidKeyRevealPredicate}})
 	for _, tc := range []struct {
 		name string
 		a, b *ReplayRecord
@@ -42,48 +48,49 @@ func TestReplayRecordEqualInputsNil(t *testing.T) {
 }
 
 func TestReplayRecordEqualInputs(t *testing.T) {
-	zero := &ReplayRecord{}
+	zero := auctionReplay(AuctionBuild{})
 	fault := func(index uint8) *ReplayRecord {
-		return &ReplayRecord{Decision: AuctionDecision{
+		return auctionReplay(AuctionBuild{Decision: AuctionDecision{
 			Predicate: InvalidKeyRevealPredicate,
 			Evidence: DecisionEvidence{Variant: KeyRevealFaultEvidenceSelector,
 				Data: KeyRevealFaultLocator{Index: index, Stage: KeyRevealFaultSequence}},
-		}}
+		}})
 	}
 	maxInput := make([]byte, MaxCandidateBytes)
-	oversize := &ReplayRecord{OriginalInput: make([]byte, MaxCandidateBytes+1)}
-	missing := &ReplayRecord{Decision: AuctionDecision{Predicate: InvalidKeyRevealPredicate}}
+	oversize := &ReplayRecord{ResultBody: ResultBody{AuctionBuild{}}, OriginalInput: make([]byte, MaxCandidateBytes+1)}
+	missing := auctionReplay(AuctionBuild{Decision: AuctionDecision{Predicate: InvalidKeyRevealPredicate}})
 	for _, tc := range []struct {
 		name string
 		a, b *ReplayRecord
 	}{
-		{"empty input", zero, &ReplayRecord{OriginalInput: []byte{}}},
-		{"open", zero, &ReplayRecord{Open: Open{Attempt: 1}}},
-		{"bid", zero, &ReplayRecord{Winner: ReplayBid{Bid: Bid{Amount: 1}}}},
-		{"descriptor", zero, &ReplayRecord{Winner: ReplayBid{Descriptor: ObjectDescriptor{OriginalByteLength: 1}}}},
-		{"selection", zero, &ReplayRecord{Selection: Selection{SignedTime: 1}}},
-		{"header", zero, &ReplayRecord{Header: ResultHeader{Height: 1}}},
-		{"body", zero, &ReplayRecord{Decision: AuctionDecision{DecisionWindowStart: 1}}},
-		{"input bytes", &ReplayRecord{OriginalInput: []byte{1, 2}}, &ReplayRecord{OriginalInput: []byte{1, 3}}},
-		{"max input", &ReplayRecord{OriginalInput: maxInput}, &ReplayRecord{OriginalInput: bytes.Clone(maxInput)}},
+		{"empty input", zero, &ReplayRecord{ResultBody: ResultBody{AuctionBuild{}}, OriginalInput: []byte{}}},
+		{"open", zero, auctionReplay(AuctionBuild{Open: Open{Attempt: 1}})},
+		{"bid", zero, auctionReplay(AuctionBuild{Winner: ReplayBid{Bid: Bid{Amount: 1}}})},
+		{"descriptor", zero, auctionReplay(AuctionBuild{Winner: ReplayBid{Descriptor: ObjectDescriptor{OriginalByteLength: 1}}})},
+		{"selection", zero, auctionReplay(AuctionBuild{Selection: Selection{SignedTime: 1}})},
+		{"header", zero, &ReplayRecord{ResultBody: ResultBody{AuctionBuild{}}, Header: ResultHeader{Height: 1}}},
+		{"body", zero, auctionReplay(AuctionBuild{Decision: AuctionDecision{DecisionWindowStart: 1}})},
+		{"input bytes", &ReplayRecord{ResultBody: ResultBody{AuctionBuild{}}, OriginalInput: []byte{1, 2}}, &ReplayRecord{ResultBody: ResultBody{AuctionBuild{}}, OriginalInput: []byte{1, 3}}},
+		{"max input", &ReplayRecord{ResultBody: ResultBody{AuctionBuild{}}, OriginalInput: maxInput}, &ReplayRecord{ResultBody: ResultBody{AuctionBuild{}}, OriginalInput: bytes.Clone(maxInput)}},
 		{"same fault", fault(0), fault(0)},
 		{"different fault", fault(0), fault(1)},
 		{"missing fault", zero, missing},
 		{"invalid locator", zero, fault(MaxKeyRevealsPerCandidate)},
-		{"unexpected fault", zero, &ReplayRecord{Decision: AuctionDecision{Evidence: fault(0).Decision.Evidence}}},
-		{"unknown selector", zero, &ReplayRecord{Decision: AuctionDecision{Evidence: DecisionEvidence{Variant: 2}}}},
-		{"explicit none", zero, &ReplayRecord{Decision: AuctionDecision{Evidence: DecisionEvidence{Data: dynssz.None{}}}}},
-		{"noncomparable data", zero, &ReplayRecord{Decision: AuctionDecision{Evidence: DecisionEvidence{Data: []byte{1}}}}},
-		{"oversize after mismatch", &ReplayRecord{Header: ResultHeader{Height: 1}}, oversize},
+		{"unexpected fault", zero, auctionReplay(AuctionBuild{Decision: AuctionDecision{Evidence: fault(0).Decision().Evidence}})},
+		{"unknown selector", zero, auctionReplay(AuctionBuild{Decision: AuctionDecision{Evidence: DecisionEvidence{Variant: 2}}})},
+		{"explicit none", zero, auctionReplay(AuctionBuild{Decision: AuctionDecision{Evidence: DecisionEvidence{Data: dynssz.None{}}}})},
+		{"noncomparable data", zero, auctionReplay(AuctionBuild{Decision: AuctionDecision{Evidence: DecisionEvidence{Data: []byte{1}}}})},
+		{"oversize after mismatch", &ReplayRecord{ResultBody: ResultBody{AuctionBuild{}}, Header: ResultHeader{Height: 1}}, oversize},
 		{"both invalid", missing, oversize},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			// Self-comparison distinguishes invalid records from ordinary mismatches.
 			for _, pair := range [][2]*ReplayRecord{{tc.a, tc.b}, {tc.b, tc.a}, {tc.b, tc.b}} {
 				a, b := pair[0], pair[1]
-				left, leftErr := HashTreeRoot(&a.Decision)
-				right, rightErr := HashTreeRoot(&b.Decision)
-				if leftErr == nil && rightErr == nil && a.Decision.Equal(b.Decision) != (left == right) {
+				ad, bd := a.Decision(), b.Decision()
+				left, leftErr := HashTreeRoot(&ad)
+				right, rightErr := HashTreeRoot(&bd)
+				if leftErr == nil && rightErr == nil && ad.Equal(bd) != (left == right) {
 					t.Fatal("body comparison differs from canonical root comparison")
 				}
 				want := equalInputsSSZ(a, b)
@@ -96,8 +103,8 @@ func TestReplayRecordEqualInputs(t *testing.T) {
 }
 
 func TestReplayRecordEqualInputsAllocations(t *testing.T) {
-	left := &ReplayRecord{OriginalInput: make([]byte, MaxCandidateBytes)}
-	right := &ReplayRecord{OriginalInput: bytes.Clone(left.OriginalInput)}
+	left := &ReplayRecord{ResultBody: ResultBody{AuctionBuild{}}, OriginalInput: make([]byte, MaxCandidateBytes)}
+	right := &ReplayRecord{ResultBody: ResultBody{AuctionBuild{}}, OriginalInput: bytes.Clone(left.OriginalInput)}
 	allocs := testing.AllocsPerRun(5, func() {
 		if !left.EqualInputs(right) {
 			t.Fatal("identical inputs differ")
@@ -125,9 +132,8 @@ func TestValidatorProductionExcludesAuction(t *testing.T) {
 			if _, err := r.ReplayInputs(); !errors.Is(err, errProduction) {
 				t.Fatalf("signed record: %v", err)
 			}
-			replay := ReplayRecord{Validator: r.Validator, Open: r.Open, Winner: ReplayBid{r.Winner.Bid, r.Winner.Descriptor}, Selection: r.Selection, Decision: r.Decision}
-			if _, err := replay.ResultBody(); !errors.Is(err, errProduction) {
-				t.Fatalf("replay record: %v", err)
+			if _, err := MarshalSSZ(&r); !errors.Is(err, errProduction) {
+				t.Fatalf("mixed production encoded: %v", err)
 			}
 		})
 	}

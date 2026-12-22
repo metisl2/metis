@@ -557,19 +557,19 @@ func (result *NativeConfig) withProduction(node InstalledView) (*NativeConfig, e
 	if err != nil {
 		return nil, err
 	}
-	if (len(active) == 0) != (replay.Validator != nil) {
+	if (len(active) == 0) != replay.IsValidator() {
 		return nil, errors.New("installed producer differs from parent eligibility")
 	}
-	if replay.Validator != nil {
+	if a, ok := replay.Auction(); !ok {
 		result.ProductionSource = new("validator")
 	} else {
 		result.ProductionSource = new("auction")
-		result.WinningSequencerIndex = new(hexutil.Uint64(replay.Winner.Bid.SequencerIndex))
-		id, err := replay.Open.AuctionID()
+		result.WinningSequencerIndex = new(hexutil.Uint64(a.Winner.Bid.SequencerIndex))
+		id, err := a.Open.AuctionID()
 		if err != nil {
 			return nil, err
 		}
-		if id != replay.Selection.AuctionID {
+		if id != a.Selection.AuctionID {
 			return nil, errors.New("installed Selection refers to a different Open")
 		}
 		result.AuctionID = &id

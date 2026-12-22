@@ -231,7 +231,13 @@ func TestFinalizedReplayRetainsSource(t *testing.T) {
 		t.Fatal(err)
 	}
 	changed := input
-	changed.Selection.AuctionID[0] ^= 1
+	edited, _ := changed.Auction()
+	edited.Selection.AuctionID[0] ^= 1
+	body, editErr := edited.Body()
+	if editErr != nil {
+		t.Fatal(editErr)
+	}
+	changed.ResultBody = body
 	if err := n.ApplyAcceptedReplay(t.Context(), &changed); err == nil || n.Head().H != 0 {
 		t.Fatalf("installed replay with mismatched Selection commitment: %v", err)
 	}

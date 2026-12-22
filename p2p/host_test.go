@@ -676,7 +676,7 @@ func TestDedicatedRelays(t *testing.T) {
 	}
 	apply := func(height uint64, requests ...protocol.HubRequest) {
 		t.Helper()
-		next, _, err := native.BeginNormal(&protocol.Bid{SequencerIndex: 1, Amount: 0}, height)
+		next, _, err := native.BeginNormal(height)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -685,7 +685,7 @@ func TestDedicatedRelays(t *testing.T) {
 			requests[i].EnqueuedHeight = height
 			requests[i].Sequence = native.ConsumedSequence + uint64(i) + 1
 		}
-		if _, err = next.EndNormal(state.RequestContext{Parent: &native, Instance: auth.Instance, Height: height, ExecutionHeight: height, Time: height}, &protocol.Bid{SequencerIndex: 1, Amount: 0}, requests); err != nil {
+		if _, err = next.EndNormal(state.RequestContext{Parent: &native, Instance: auth.Instance, Height: height, ExecutionHeight: height, Time: height}, state.WinningBid(1, 0), requests); err != nil {
 			t.Fatal(err)
 		}
 		native = next

@@ -34,14 +34,63 @@ type AuctionProduction struct {
 }
 
 type ValidatorProduction struct{ Payload Hash }
-type Production = dynssz.Union[struct {
+type productionSSZ = dynssz.Union[struct {
 	Auction   AuctionProduction
 	Validator ValidatorProduction
 }]
 
-type ResultBody struct {
+type resultBodySSZ struct {
 	Context    BuildContext
-	Production Production
+	Production productionSSZ
+}
+
+// ResultBody holds one unsigned production. The SSZ union never reaches
+// execution and a validator build cannot carry a stray auction field.
+type ResultBody struct{ producer production }
+
+type production interface{ buildContext() BuildContext }
+
+type AuctionBuild struct {
+	Open      Open
+	Winner    ReplayBid
+	Selection Selection
+	Decision  AuctionDecision
+}
+
+func (a AuctionBuild) buildContext() BuildContext   { return a.Open.Context() }
+func (v ValidatorBuild) buildContext() BuildContext { return v.Context }
+func (b ResultBody) BuildContext() BuildContext {
+	if b.producer == nil {
+		return BuildContext{}
+	}
+	return b.producer.buildContext()
+}
+func (b ResultBody) Auction() (AuctionBuild, bool) {
+	a, ok := b.producer.(AuctionBuild)
+	return a, ok
+}
+func (b ResultBody) ValidatorBuild() (ValidatorBuild, bool) {
+	v, ok := b.producer.(ValidatorBuild)
+	return v, ok
+}
+func (b ResultBody) IsValidator() bool {
+	_, ok := b.producer.(ValidatorBuild)
+	return ok
+}
+func (b ResultBody) Attempt() uint64 {
+	a, _ := b.Auction()
+	return a.Open.Attempt
+}
+func (b ResultBody) Decision() AuctionDecision {
+	a, _ := b.Auction()
+	return a.Decision
+}
+func (v ValidatorBuild) Body() ResultBody { return ResultBody{v} }
+func (a AuctionBuild) Body() (ResultBody, error) {
+	if _, err := a.Decision.KeyRevealFault(); err != nil {
+		return ResultBody{}, err
+	}
+	return ResultBody{a}, nil
 }
 
 // ValidatorBuild carries no auction authorization, even for a zero-price Bid.
@@ -66,38 +115,20 @@ func productionContext(v *ValidatorBuild, o *Open) BuildContext {
 
 func (r *Record) BuildContext() BuildContext { return productionContext(r.Validator, &r.Open) }
 
-func (r *ReplayRecord) BuildContext() BuildContext { return productionContext(r.Validator, &r.Open) }
-
-func (r *ReplayRecord) checkProduction() error {
-	if r.Validator != nil {
-		if r.Open != (Open{}) || r.Winner != (ReplayBid{}) || r.Selection != (Selection{}) || !r.Decision.Equal(AuctionDecision{}) {
-			return errProduction
-		}
-		return nil
+func (b ResultBody) wire() (resultBodySSZ, error) {
+	switch p := b.producer.(type) {
+	case ValidatorBuild:
+		return resultBodySSZ{p.Context, productionSSZ{Variant: ValidatorSelector, Data: ValidatorProduction{p.Payload}}}, nil
+	case AuctionBuild:
+		o := p.Open
+		a := AuctionProduction{o.Attempt, o.BidDeadline, o.SelectionDeadline, o.RevealWindow, p.Winner.Bid, p.Winner.Descriptor, p.Selection, p.Decision.DecisionWindowStart, p.Decision.Predicate, p.Decision.Evidence}
+		return resultBodySSZ{o.Context(), productionSSZ{Variant: AuctionSelector, Data: a}}, nil
+	default:
+		return resultBodySSZ{}, errProduction
 	}
-	_, err := r.Decision.KeyRevealFault()
-	return err
 }
 
-func (r *ReplayRecord) ResultBody() (ResultBody, error) {
-	if err := r.checkProduction(); err != nil {
-		return ResultBody{}, err
-	}
-	if r.Validator != nil {
-		return ResultBody{r.Validator.Context, Production{Variant: ValidatorSelector, Data: ValidatorProduction{r.Validator.Payload}}}, nil
-	}
-	o := r.Open
-	a := AuctionProduction{o.Attempt, o.BidDeadline, o.SelectionDeadline, o.RevealWindow, r.Winner.Bid, r.Winner.Descriptor, r.Selection, r.Decision.DecisionWindowStart, r.Decision.Predicate, r.Decision.Evidence}
-	return ResultBody{o.Context(), Production{Variant: AuctionSelector, Data: a}}, nil
-}
-
-func (r *ReplayRecord) BodyRoot() (common.Hash, error) {
-	b, err := r.ResultBody()
-	if err != nil {
-		return common.Hash{}, err
-	}
-	return HashTreeRoot(&b)
-}
+func (b ResultBody) BodyRoot() (common.Hash, error) { return b.HashTreeRoot() }
 
 func (r *Record) BodyRoot() (common.Hash, error) {
 	replay, err := r.ReplayInputs()
@@ -118,18 +149,22 @@ func (b BuildContext) ValidatorPayload(raw []byte) (Hash, error) {
 // CheckPayload authenticates the exact delivered bytes before any decoding,
 // including malformed deliveries and candidates with no key reveals.
 func (r *ReplayRecord) CheckPayload() (Hash, error) {
-	if r.Validator != nil {
-		if CommitResult(r.Header.Kind) != Normal || len(r.OriginalInput) == 0 || uint64(len(r.OriginalInput)) > r.Validator.Context.MaxCandidateBytes {
+	if v, ok := r.ValidatorBuild(); ok {
+		if CommitResult(r.Header.Kind) != Normal || len(r.OriginalInput) == 0 || uint64(len(r.OriginalInput)) > v.Context.MaxCandidateBytes {
 			return Hash{}, errProduction
 		}
-		p, err := r.Validator.Context.ValidatorPayload(r.OriginalInput)
-		if err != nil || p != r.Validator.Payload {
+		p, err := v.Context.ValidatorPayload(r.OriginalInput)
+		if err != nil || p != v.Payload {
 			return Hash{}, errors.New("validator payload differs from build context")
 		}
 		return p, nil
 	}
-	d, b := r.Winner.Descriptor, r.Winner.Bid
-	if d.ObjectType != CandidateObject || d.CodecVersion != NativeSSZ || d.OriginalByteLength == 0 || d.OriginalByteLength > r.Open.MaxCandidateBytes {
+	a, ok := r.Auction()
+	if !ok {
+		return Hash{}, errProduction
+	}
+	d, b := a.Winner.Descriptor, a.Winner.Bid
+	if d.ObjectType != CandidateObject || d.CodecVersion != NativeSSZ || d.OriginalByteLength == 0 || d.OriginalByteLength > a.Open.MaxCandidateBytes {
 		return Hash{}, errors.New("invalid candidate descriptor")
 	}
 	if CommitResult(r.Header.Kind) == NoReveal {
@@ -139,7 +174,7 @@ func (r *ReplayRecord) CheckPayload() (Hash, error) {
 	} else if d != DescribeObject(CandidateObject, NativeSSZ, r.OriginalInput) {
 		return Hash{}, errors.New("unattributable candidate")
 	}
-	id, err := r.Open.AuctionID()
+	id, err := a.Open.AuctionID()
 	if err != nil || b.AuctionID != id || b.Payload != PayloadCommitment(Hash(id), d, nil) {
 		return Hash{}, errors.New("invalid auction payload")
 	}
@@ -150,7 +185,7 @@ func (r *ReplayRecord) CheckPayload() (Hash, error) {
 // witnesses. Live Open and Selection signatures stay in the signing journal.
 type replaySSZ struct {
 	Header        ResultHeader
-	Body          ResultBody
+	Body          resultBodySSZ
 	OriginalInput []byte `ssz-max:"8388608"`
 }
 type recordSSZ struct {
@@ -161,28 +196,32 @@ type recordSSZ struct {
 }
 
 func (r *ReplayRecord) wire() (replaySSZ, error) {
-	b, err := r.ResultBody()
+	b, err := r.ResultBody.wire()
 	return replaySSZ{r.Header, b, r.OriginalInput}, err
 }
 func (w *replaySSZ) inputs() (ReplayRecord, error) {
-	r := ReplayRecord{Header: w.Header, OriginalInput: w.OriginalInput}
-	c := w.Body.Context
-	switch data := w.Body.Production.Data.(type) {
-	case AuctionProduction:
-		r.Open = Open{c.ValidatorKeyID, c.NetworkInstanceID, c.ProtocolVersion, c.Parent, c.Height, data.Attempt, c.OpenTime, c.ExecutionTime, data.BidDeadline, data.SelectionDeadline, data.RevealWindow, c.Pacing, c.PublicationPlan, c.MaxCandidateBytes}
-		r.Winner = ReplayBid{data.WinningBid, data.Descriptor}
-		r.Selection = data.Selection
-		r.Decision = AuctionDecision{Predicate: data.Predicate, DecisionWindowStart: data.DecisionWindowStart, Evidence: data.Evidence}
-		if _, err := r.Decision.KeyRevealFault(); err != nil {
-			return ReplayRecord{}, err
-		}
-	case ValidatorProduction:
-		r.Validator = &ValidatorBuild{c, data.Payload}
-	default:
-		return ReplayRecord{}, errProduction
-	}
-	return r, nil
+	body, err := w.Body.decode()
+	return ReplayRecord{ResultBody: body, Header: w.Header, OriginalInput: w.OriginalInput}, err
 }
+
+func (w *resultBodySSZ) decode() (ResultBody, error) {
+	c := w.Context
+	switch data := w.Production.Data.(type) {
+	case AuctionProduction:
+		a := AuctionBuild{
+			Open:      Open{c.ValidatorKeyID, c.NetworkInstanceID, c.ProtocolVersion, c.Parent, c.Height, data.Attempt, c.OpenTime, c.ExecutionTime, data.BidDeadline, data.SelectionDeadline, data.RevealWindow, c.Pacing, c.PublicationPlan, c.MaxCandidateBytes},
+			Winner:    ReplayBid{data.WinningBid, data.Descriptor},
+			Selection: data.Selection,
+			Decision:  AuctionDecision{Predicate: data.Predicate, DecisionWindowStart: data.DecisionWindowStart, Evidence: data.Evidence},
+		}
+		return a.Body()
+	case ValidatorProduction:
+		return ValidatorBuild{c, data.Payload}.Body(), nil
+	default:
+		return ResultBody{}, errProduction
+	}
+}
+
 func (r *Record) wire() (recordSSZ, error) {
 	replay, err := r.ReplayInputs()
 	if err != nil {
@@ -215,10 +254,7 @@ func (r *Record) UnmarshalSSZ(raw []byte) error {
 	if len(wire.Signatures) != replay.SignatureCount() {
 		return errors.New("incorrect role signature count")
 	}
-	*r = Record{Validator: replay.Validator, Open: replay.Open, Selection: replay.Selection, Header: replay.Header, Decision: replay.Decision, OriginalInput: replay.OriginalInput, SignerKeys: wire.SignerKeys, KeyRevealWitnesses: wire.KeyRevealWitnesses, Signature: wire.Signatures[len(wire.Signatures)-1]}
-	if replay.Validator == nil {
-		r.Winner = SignedBid{replay.Winner.Bid, wire.Signatures[0], replay.Winner.Descriptor}
-	}
+	*r = replay.signed(wire.Signatures, wire.SignerKeys, wire.KeyRevealWitnesses)
 	return nil
 }
 func (r ReplayRecord) MarshalSSZ() ([]byte, error) {
@@ -266,17 +302,36 @@ func (r Record) HashTreeRoot() ([32]byte, error) {
 	return sszCodec.HashTreeRoot(&wire)
 }
 
+func (r ResultBody) MarshalSSZ() ([]byte, error) {
+	wire, err := r.wire()
+	if err != nil {
+		return nil, err
+	}
+	return sszCodec.MarshalSSZ(&wire)
+}
+func (r ResultBody) SizeSSZ() int {
+	wire, err := r.wire()
+	if err != nil {
+		return 0
+	}
+	size, _ := sszCodec.SizeSSZ(&wire)
+	return size
+}
+func (r ResultBody) HashTreeRoot() ([32]byte, error) {
+	wire, err := r.wire()
+	if err != nil {
+		return [32]byte{}, err
+	}
+	return sszCodec.HashTreeRoot(&wire)
+}
 func (b *ResultBody) UnmarshalSSZ(raw []byte) error {
-	type bodyFields ResultBody
-	var fields bodyFields
-	if err := sszCodec.UnmarshalSSZ(&fields, raw); err != nil {
+	var wire resultBodySSZ
+	if err := sszCodec.UnmarshalSSZ(&wire, raw); err != nil {
 		return err
 	}
-	if a, ok := fields.Production.Data.(AuctionProduction); ok {
-		if _, err := (&AuctionDecision{Predicate: a.Predicate, Evidence: a.Evidence}).KeyRevealFault(); err != nil {
-			return err
-		}
+	body, err := wire.decode()
+	if err == nil {
+		*b = body
 	}
-	*b = ResultBody(fields)
-	return nil
+	return err
 }

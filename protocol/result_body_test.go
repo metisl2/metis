@@ -59,17 +59,17 @@ func TestResultBodyVectors(t *testing.T) {
 			t.Fatal(err)
 		}
 		var body protocol.ResultBody
-		if err := protocol.UnmarshalSSZ(&body, raw); err != nil {
+		if err := body.UnmarshalSSZ(raw); err != nil {
 			t.Fatal(err)
 		}
-		if body.Context.ExecutionTime != v.Start || body.Context.ValidatorKeyID != protocol.Hash(hash(1)) {
+		if body.BuildContext().ExecutionTime != v.Start || body.BuildContext().ValidatorKeyID != protocol.Hash(hash(1)) {
 			t.Fatal("decoded different Result fields")
 		}
-		actual, err := protocol.MarshalSSZ(&body)
+		actual, err := body.MarshalSSZ()
 		if err != nil || !bytes.Equal(actual, raw) {
 			t.Fatal("different ResultBody wire encoding", err)
 		}
-		root, err := protocol.HashTreeRoot(&body)
+		root, err := body.HashTreeRoot()
 		if err != nil || hex.EncodeToString(root[:]) != v.Root {
 			t.Fatal("different ResultBody root", err)
 		}
@@ -92,7 +92,7 @@ func TestResultBodyVectors(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := protocol.UnmarshalSSZ(new(protocol.ResultBody), raw); err == nil {
+			if err := new(protocol.ResultBody).UnmarshalSSZ(raw); err == nil {
 				t.Fatal("accepted invalid ResultBody")
 			}
 		})

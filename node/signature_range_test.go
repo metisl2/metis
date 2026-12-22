@@ -99,7 +99,7 @@ func TestScheduledRevealRecovery(t *testing.T) {
 		t.Fatal("collector and batch builder disagree", err)
 	}
 	records, keys, err := da.RecoverBatchWithKeys(m, blobs, nil, img.Schedule)
-	if err != nil || len(records) != 1 || records[0].Open.ProtocolVersion != 2 || len(keys) != 1 {
+	if err != nil || len(records) != 1 || records[0].BuildContext().ProtocolVersion != 2 || len(keys) != 1 {
 		t.Fatal("wrong V2 dictionary", err)
 	}
 	input := EvidenceHeight{Record: records[0], Keys: keys}

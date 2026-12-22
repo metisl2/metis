@@ -29,18 +29,23 @@ func TestOverlappingSignatureConflict(t *testing.T) {
 	}
 	artifact := func(r protocol.ReplayRecord) (protocol.ReplayRecord, protocol.SignaturePublicValues, protocol.ProofArtifact) {
 		// Rebind the payload and winner before committing the alternative body.
-		id, err := r.Open.AuctionID()
+		production, _ := r.Auction()
+		id, err := production.Open.AuctionID()
 		if err != nil {
 			t.Fatal(err)
 		}
-		r.Winner.Bid.AuctionID = id
-		r.Winner.Bid.Payload = protocol.PayloadCommitment(protocol.Hash(id), r.Winner.Descriptor, nil)
-		r.Selection.AuctionID = id
-		r.Selection.WinningBid, err = r.Winner.Bid.BidID()
+		production.Winner.Bid.AuctionID = id
+		production.Winner.Bid.Payload = protocol.PayloadCommitment(protocol.Hash(id), production.Winner.Descriptor, nil)
+		production.Selection.AuctionID = id
+		production.Selection.WinningBid, err = production.Winner.Bid.BidID()
 		if err != nil {
 			t.Fatal(err)
 		}
 
+		r.ResultBody, err = production.Body()
+		if err != nil {
+			t.Fatal(err)
+		}
 		r.Header.BodyRoot, err = r.BodyRoot()
 		if err != nil {
 			t.Fatal(err)
@@ -49,7 +54,7 @@ func TestOverlappingSignatureConflict(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		j := protocol.SignaturePublicValues{NetworkInstanceID: m.NetworkInstanceID, ProtocolVersion: r.Open.ProtocolVersion, SignatureProofVersion: 1, StartHeight: 1, EndHeight: 1, ParentBlockID: m.ParentBlockID, LastBlockID: m.LastBlockID, AuthListCommitment: m.AuthListCommitment}
+		j := protocol.SignaturePublicValues{NetworkInstanceID: m.NetworkInstanceID, ProtocolVersion: r.BuildContext().ProtocolVersion, SignatureProofVersion: 1, StartHeight: 1, EndHeight: 1, ParentBlockID: m.ParentBlockID, LastBlockID: m.LastBlockID, AuthListCommitment: m.AuthListCommitment}
 		a := protocol.ProofArtifact{Kind: protocol.SignatureRangeProof, ProgramID: common.Hash{1}, VerifyingKeyID: common.Hash{2}, FormatID: common.Hash{3}, PublicValues: j.Bytes(), Proof: []byte{1}}
 		return r, j, a
 	}
@@ -92,7 +97,13 @@ func TestOverlappingSignatureConflict(t *testing.T) {
 				t.Fatal("invalid proof halted")
 			}
 			unrelated := r
-			unrelated.Open.ValidatorKeyID[0] ^= 1
+			edited, _ := unrelated.Auction()
+			edited.Open.ValidatorKeyID[0] ^= 1
+			body, editErr := edited.Body()
+			if editErr != nil {
+				t.Fatal(editErr)
+			}
+			unrelated.ResultBody = body
 			if err := offer(unrelated, true); err != nil || n.Halted() {
 				t.Fatal("different validator halted node", err)
 			}

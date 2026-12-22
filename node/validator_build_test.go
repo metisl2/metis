@@ -311,7 +311,9 @@ func TestValidatorDraft(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	replay.Validator.Context.OpenTime++
+	vbuild, _ := replay.ValidatorBuild()
+	vbuild.Context.OpenTime++
+	replay.ResultBody = vbuild.Body()
 	if _, err = replay.CheckPayload(); err == nil {
 		t.Fatal("accepted a payload from another build context without PoP")
 	}

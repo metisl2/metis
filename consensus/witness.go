@@ -116,20 +116,21 @@ type WitnessResult struct {
 // VerifyWitness verifies the signed result using only the native opening and
 // the headers, code and trie nodes carried in the execution witness.
 func (round Round) VerifyWitness(ctx context.Context, r *protocol.Record, encoded []byte, headers func(ethdb.Database) core.ChainContext) (WitnessResult, error) {
-	return round.withWitness(encoded, headers, func(isolated Round) (VerifiedResult, error) {
-		return isolated.Verify(ctx, r)
+	return round.withWitness(encoded, headers, func(isolated Round) (Successor, error) {
+		signed, err := isolated.Verify(ctx, r)
+		return signed.Successor, err
 	})
 }
 
 // ReplayProofWitness derives the conditional successor in an isolated state.
 // Publication requires independently closing the entire signature journal.
 func (round Round) ReplayProofWitness(ctx context.Context, r *protocol.ReplayRecord, encoded []byte, headers func(ethdb.Database) core.ChainContext) (WitnessResult, error) {
-	return round.withWitness(encoded, headers, func(isolated Round) (VerifiedResult, error) {
-		return isolated.ReplayAccepted(ctx, r)
+	return round.withWitness(encoded, headers, func(isolated Round) (Successor, error) {
+		return isolated.ReplayConditional(ctx, r)
 	})
 }
 
-func (round Round) withWitness(encoded []byte, headers func(ethdb.Database) core.ChainContext, execute func(Round) (VerifiedResult, error)) (WitnessResult, error) {
+func (round Round) withWitness(encoded []byte, headers func(ethdb.Database) core.ChainContext, execute func(Round) (Successor, error)) (WitnessResult, error) {
 	parent := round.Head
 	var w Witness
 	if err := rlp.DecodeBytes(encoded, &w); err != nil {
@@ -157,8 +158,7 @@ func (round Round) withWitness(encoded []byte, headers func(ethdb.Database) core
 	round.Native = &s
 	round.PublicKey = nil // The portable record supplies its own signer-key openings.
 	round.Chain = headers(disk)
-	round.OpenCandidateState = func(root common.Hash) (*elstate.StateDB, error) { return elstate.New(root, db) }
-	round.CollectWitness = false
+	round.Candidates = execution.ReplayFrom(func(root common.Hash) (*elstate.StateDB, error) { return elstate.New(root, db) })
 	next, err := execute(round)
 	if err != nil {
 		return WitnessResult{}, err
@@ -171,10 +171,10 @@ func (round Round) withWitness(encoded []byte, headers func(ethdb.Database) core
 		return WitnessResult{}, err
 	}
 	result := WitnessResult{Head: next.Head}
-	if result.Head.E != parent.E {
-		result.OriginStorageRoot = next.Candidate.OriginStorageRoot
-		result.Outbox = next.Candidate.Outbox
-	} else if c := next.Candidate; c != nil {
+	if c := next.Execution.Block(); c != nil {
+		result.OriginStorageRoot = c.OriginStorageRoot
+		result.Outbox = c.Outbox
+	} else if c := next.Execution.Opening(); c != nil {
 		result.Candidate, err = NewCandidateOpening(c)
 		if err != nil {
 			return WitnessResult{}, err

@@ -46,11 +46,11 @@ func (n *Node) ApplyAcceptedReplay(ctx context.Context, replay *protocol.ReplayR
 }
 
 func (n *workingState) verifyAcceptedReplay(ctx context.Context, r *protocol.ReplayRecord) (transition, error) {
-	result, err := n.verificationRound().ReplayAccepted(ctx, r)
+	result, err := n.verificationRound().ReplayConditional(ctx, r)
 	if err != nil {
 		return transition{}, err
 	}
-	return n.verifiedTransition(r.BuildContext().PublicationPlan, result)
+	return n.transitionFrom(r.BuildContext().PublicationPlan, result)
 }
 
 // verifyStoredTransition opens a jointly committed height from its original
@@ -108,7 +108,7 @@ func (n *workingState) verifyStoredTransition(ctx context.Context, height uint64
 	if err != nil {
 		return transition{}, nil, err
 	}
-	next, err := n.verifiedTransition(r.BuildContext().PublicationPlan, result)
+	next, err := n.transitionFrom(r.BuildContext().PublicationPlan, result.Successor)
 	if err != nil {
 		return transition{}, nil, err
 	}

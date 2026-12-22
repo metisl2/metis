@@ -258,7 +258,7 @@ func TestMemberRefundEndBlock(t *testing.T) {
 		if err := AuditHub(bad, frozen, &ledger, 1, c.Header.Time); err == nil {
 			t.Fatal("inconsistent Escrow liability accepted")
 		}
-		frozen.Consume = func(requests []protocol.HubRequest) (native.EndBlockResolution, error) {
+		frozen.Consume = func(_ native.BidPayment, requests []protocol.HubRequest) (native.EndBlockResolution, error) {
 			if len(requests) != 1 || requests[0] != queued {
 				t.Fatal("export differs from original request")
 			}
@@ -269,7 +269,7 @@ func TestMemberRefundEndBlock(t *testing.T) {
 			}, nil
 		}
 		delta := new(big.Int)
-		if err := c.endBlock(evm, frozen, 2, delta, c.systemCall); err != nil {
+		if err := c.endBlock(evm, frozen, native.BidPayment{}, 2, delta, c.systemCall); err != nil {
 			t.Fatal(err)
 		}
 		held, err := ReadDeposit(c.State, escrow, 1)

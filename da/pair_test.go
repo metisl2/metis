@@ -147,7 +147,7 @@ func (h journalHistory) BlockIDAt(height uint64) (common.Hash, error) {
 		return h.parent, nil
 	}
 	if height < uint64(len(h.records)) {
-		return h.records[height].Open.Parent.BlockID, nil
+		return h.records[height].BuildContext().Parent.BlockID, nil
 	}
 	return h.last, nil
 }
@@ -185,7 +185,15 @@ func TestInstalledSignatureJournal(t *testing.T) {
 		t.Fatal("accepted a different installed endpoint")
 	}
 	history.last = manifest.LastBlockID
-	history.records[1].Open.PublicationPlan[0] ^= 1
+	a, ok := history.records[1].Auction()
+	if !ok {
+		t.Fatal("expected auction record")
+	}
+	a.Open.PublicationPlan[0] ^= 1
+	history.records[1].ResultBody, err = a.Body()
+	if err != nil {
+		t.Fatal(err)
+	}
 	if _, err := derive(); err == nil {
 		t.Fatal("accepted a substituted record body")
 	}

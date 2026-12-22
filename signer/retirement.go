@@ -127,14 +127,15 @@ func (s *Signer) ReconcileBatch(start uint64, a SigningRetirement, load func(uin
 }
 
 func (s *Signer) checkRetiredMaterials(r *protocol.ReplayRecord, rows ethdb.Batch) error {
+	production, _ := r.Auction()
 	if rows != nil {
 		at, raw, err := s.PreparedDelivery(r.Header.Height)
 		if err != nil {
 			return err
 		}
 		if raw != nil {
-			delivery, err := protocol.DecodeCandidateDelivery(raw, r.Winner.Descriptor)
-			deadline, windowErr := protocol.DecisionDeadline(r.Open, r.Selection, r.Decision.DecisionWindowStart)
+			delivery, err := protocol.DecodeCandidateDelivery(raw, production.Winner.Descriptor)
+			deadline, windowErr := protocol.DecisionDeadline(production.Open, production.Selection, production.Decision.DecisionWindowStart)
 			if windowErr != nil {
 				return windowErr
 			}
@@ -144,15 +145,15 @@ func (s *Signer) checkRetiredMaterials(r *protocol.ReplayRecord, rows ethdb.Batc
 			}
 		}
 	}
-	selection, err := r.Selection.SelectionID()
+	selection, err := production.Selection.SelectionID()
 	if err != nil {
 		return err
 	}
 	return storage.StageRetiredDuties(s.db, rows, r, func(p protocol.SigningPurpose, scope []uint64, body []byte, request common.Hash) error {
 		return s.checkRetirementIntent(r, selection, p, scope, body, request)
 	}, func(a *protocol.DeliveryAuthorization) error {
-		if a.Open.Open != r.Open || a.Selected.Selection != r.Selection ||
-			!protocol.CompatibleDecisionWindow(r.Open, a.Recovery.WindowStart(r.Selection), r.Decision.DecisionWindowStart) {
+		if a.Open.Open != production.Open || a.Selected.Selection != production.Selection ||
+			!protocol.CompatibleDecisionWindow(production.Open, a.Recovery.WindowStart(production.Selection), production.Decision.DecisionWindowStart) {
 			return errors.New("unresolved delivery authorization")
 		}
 		return nil
@@ -187,9 +188,10 @@ func (s *Signer) reconcileDuties(start uint64, a SigningRetirement, load func(ui
 }
 
 func (s *Signer) checkRetirementIntent(r *protocol.ReplayRecord, selection common.Hash, p protocol.SigningPurpose, scope []uint64, body []byte, request common.Hash) error {
+	production, _ := r.Auction()
 	var err error
 	var digest protocol.SignDigest
-	if r.Validator != nil && p != protocol.ResultSigning {
+	if r.IsValidator() && p != protocol.ResultSigning {
 		return storage.ErrConflictingSigningIntent
 	}
 	switch p {
@@ -199,7 +201,7 @@ func (s *Signer) checkRetirementIntent(r *protocol.ReplayRecord, selection commo
 			return err
 		}
 		digest, err = protocol.SigningDigest(p, &open)
-		if len(scope) != 1 || open.Attempt != scope[0] || open.Attempt > r.Open.Attempt || open.Parent != r.BuildContext().Parent || open.NetworkInstanceID != r.BuildContext().NetworkInstanceID || open.Height != r.BuildContext().Height {
+		if len(scope) != 1 || open.Attempt != scope[0] || open.Attempt > production.Open.Attempt || open.Parent != r.BuildContext().Parent || open.NetworkInstanceID != r.BuildContext().NetworkInstanceID || open.Height != r.BuildContext().Height {
 			return errors.New("unresolved open attempt")
 		}
 		if err := s.schedule.CheckOpen(&open); err != nil {
@@ -220,12 +222,12 @@ func (s *Signer) checkRetirementIntent(r *protocol.ReplayRecord, selection commo
 			return err
 		}
 		digest, err = protocol.SigningDigest(p, &n)
-		if len(scope) != 1 || scope[0] != n.RecoveryRound || !protocol.CompatibleDecisionWindow(r.Open, n.WindowStart, r.Decision.DecisionWindowStart) || n.SelectionID != protocol.Hash(selection) || n.AuctionID != protocol.Hash(r.Selection.AuctionID) {
+		if len(scope) != 1 || scope[0] != n.RecoveryRound || !protocol.CompatibleDecisionWindow(production.Open, n.WindowStart, production.Decision.DecisionWindowStart) || n.SelectionID != protocol.Hash(selection) || n.AuctionID != protocol.Hash(production.Selection.AuctionID) {
 			return errors.New("unresolved recovery duty")
 		}
 	case protocol.SelectionSigning, protocol.ResultSigning:
 		if p == protocol.SelectionSigning {
-			digest, err = protocol.SigningDigest(p, &r.Selection)
+			digest, err = protocol.SigningDigest(p, &production.Selection)
 		} else {
 			digest, err = protocol.SigningDigest(p, &r.Header)
 		}
@@ -246,7 +248,8 @@ func (s *Signer) checkRetirementIntent(r *protocol.ReplayRecord, selection commo
 // A superseded Attempt has its own AuctionID. Match each quote to the
 // retained Open before retiring it under the installed result at this height.
 func (s *Signer) checkRetiringBid(r *protocol.ReplayRecord, scope []uint64, bid protocol.Bid) error {
-	if len(scope) != 2 || scope[0] > r.Open.Attempt || bid.Amount != scope[1] || bid.SequencerKeyID != s.publicKey.ID(protocol.NetworkInstanceID(r.BuildContext().NetworkInstanceID)) || scope[0] == r.Open.Attempt && bid.AuctionID != r.Selection.AuctionID {
+	production, _ := r.Auction()
+	if len(scope) != 2 || scope[0] > production.Open.Attempt || bid.Amount != scope[1] || bid.SequencerKeyID != s.publicKey.ID(protocol.NetworkInstanceID(r.BuildContext().NetworkInstanceID)) || scope[0] == production.Open.Attempt && bid.AuctionID != production.Selection.AuctionID {
 		return errors.New("unresolved bid revision")
 	}
 	saved, err := storage.ReadBidOpen(s.db, r.BuildContext().Height, scope[0])

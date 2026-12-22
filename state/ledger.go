@@ -416,12 +416,7 @@ func (s *BidState) reserveRequest(r protocol.HubRequest, rec *RequestRecord, tim
 
 // BeginNormal isolates the shared height transition and freezes the withdrawals
 // to apply after user transactions. Newly matured payments are still in the heap.
-func (parent BidState) BeginNormal(bid *protocol.Bid, e uint64) (BidState, types.Withdrawals, error) {
-	if bid != nil {
-		if err := parent.ValidateBid(bid.SequencerIndex, bid.Amount); err != nil {
-			return BidState{}, nil, err
-		}
-	}
+func (parent BidState) BeginNormal(e uint64) (BidState, types.Withdrawals, error) {
 	next := parent.beginHeight()
 	withdrawals, err := next.payParent(e)
 	return next, withdrawals, err

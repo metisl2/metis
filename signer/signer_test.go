@@ -109,8 +109,8 @@ func TestRetirementCommitBoundaries(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	network := protocol.NetworkInstanceID(r.Open.NetworkInstanceID)
-	a := SigningRetirement{NetworkInstanceID: r.Open.NetworkInstanceID, KeyID: common.Hash(public.ID(network)), Through: r.Header.Height, LastBlockID: common.Hash{1}, AcceptedID: common.Hash{2}}
+	network := protocol.NetworkInstanceID(signed.Open.NetworkInstanceID)
+	a := SigningRetirement{NetworkInstanceID: signed.Open.NetworkInstanceID, KeyID: common.Hash(public.ID(network)), Through: r.Header.Height, LastBlockID: common.Hash{1}, AcceptedID: common.Hash{2}}
 	load := func(uint64) (protocol.ReplayRecord, error) { return r, nil }
 	verify := func(anchor SigningRetirement) error {
 		if anchor != a {
@@ -140,16 +140,16 @@ func TestRetirementCommitBoundaries(t *testing.T) {
 			}
 			stale := signed.Winner
 			stale.Bid.AuctionID = common.Hash{7}
-			next := r.Open
+			next := signed.Open
 			next.Height++
 			next.Parent.BlockID = a.LastBlockID
 			if child {
 				s := open()
-				if _, err := s.SignOpen(t.Context(), &r.Open, nil); err != nil {
+				if _, err := s.SignOpen(t.Context(), &signed.Open, nil); err != nil {
 					t.Fatal(err)
 				}
 				// Both validator intake paths journal packets before freezeBids filters them.
-				if err := s.RecordBid(r.Open, 0, r.Open.BidDeadline, stale, ""); err != nil {
+				if err := s.RecordBid(signed.Open, 0, signed.Open.BidDeadline, stale, ""); err != nil {
 					t.Fatal(err)
 				}
 				s.db = &retirementFaultDB{s.db, phase}
@@ -170,11 +170,11 @@ func TestRetirementCommitBoundaries(t *testing.T) {
 			}
 			s := open()
 			defer func() { _ = s.Close() }()
-			rows, err := storage.BidReceipts(s.db, r.Open.Height, r.Open.Attempt)
+			rows, err := storage.BidReceipts(s.db, signed.Open.Height, signed.Open.Attempt)
 			if err != nil {
 				t.Fatal(err)
 			}
-			intent, _, err := s.Intent(a.Through, protocol.OpenSigning, r.Open.Attempt)
+			intent, _, err := s.Intent(a.Through, protocol.OpenSigning, signed.Open.Attempt)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -197,7 +197,7 @@ func TestRetirementCommitBoundaries(t *testing.T) {
 			if err := s.CheckHistory(protocol.Head{H: a.Through, BlockID: a.LastBlockID}, nil, load, verify); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := s.SignOpen(t.Context(), &r.Open, nil); err == nil {
+			if _, err := s.SignOpen(t.Context(), &signed.Open, nil); err == nil {
 				t.Fatal("retired height escaped durable fence")
 			}
 			if _, err := s.SignOpen(t.Context(), &next, nil); err != nil {
@@ -234,14 +234,15 @@ func TestReplayDeliveryJudgmentWindow(t *testing.T) {
 			defer func() { _ = db.Close() }()
 			s := &Signer{db: db, schedule: schedule}
 			var r protocol.ReplayRecord
-			r.Open.ProtocolVersion = protocol.ProtocolV1
-			r.Open.Height = 1
+			var auction protocol.AuctionBuild
+			auction.Open.ProtocolVersion = protocol.ProtocolV1
+			auction.Open.Height = 1
 			r.Header.Time = 40
-			r.Open.RevealWindow = 10
-			r.Selection.RevealDeadline = 10
-			r.Decision.DecisionWindowStart = notice.WindowStart
+			auction.Open.RevealWindow = 10
+			auction.Selection.RevealDeadline = 10
+			auction.Decision.DecisionWindowStart = notice.WindowStart
 			r.Header.Kind = uint8(protocol.NoReveal)
-			auth := protocol.DeliveryAuthorization{Open: protocol.SignedOpen{Open: r.Open}, Selected: protocol.SignedSelection{Selection: r.Selection},
+			auth := protocol.DeliveryAuthorization{Open: protocol.SignedOpen{Open: auction.Open}, Selected: protocol.SignedSelection{Selection: auction.Selection},
 				Recovery: protocol.DeliveryRecovery{RecoveryRound: 1, Notice: &protocol.SignedRecoveryNotice{Notice: notice}}}
 			if err := storage.StoreAuthorization(db, 1, &auth); err != nil {
 				t.Fatal(err)
@@ -250,12 +251,17 @@ func TestReplayDeliveryJudgmentWindow(t *testing.T) {
 			if tc.delivered {
 				r.Header.Kind = uint8(protocol.Normal)
 				r.OriginalInput = candidate.OriginalInput
-				r.Winner.Descriptor = protocol.DescribeObject(protocol.CandidateObject, protocol.NativeSSZ, r.OriginalInput)
+				auction.Winner.Descriptor = protocol.DescribeObject(protocol.CandidateObject, protocol.NativeSSZ, r.OriginalInput)
 				receipt = raw
 			}
 			if err := storage.StoreReceivedDelivery(db, 1, 1, tc.at, receipt); err != nil {
 				t.Fatal(err)
 			}
+			body, bodyErr := auction.Body()
+			if bodyErr != nil {
+				t.Fatal(bodyErr)
+			}
+			r.ResultBody = body
 			if err := s.checkDelivery(&r, nil); (err == nil) != tc.valid {
 				t.Fatalf("delivery at %d: %v", tc.at, err)
 			}
@@ -615,10 +621,19 @@ func TestDeliveredWitnessBounds(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var r protocol.ReplayRecord
+			var auction protocol.AuctionBuild
 			r.Header.Kind = uint8(protocol.InvalidPayload)
-			r.Decision.Predicate = tc.predicate
+			auction.Decision.Predicate = tc.predicate
 			r.OriginalInput = input
-			r.Winner.Descriptor = protocol.DescribeObject(protocol.CandidateObject, protocol.NativeSSZ, input)
+			auction.Winner.Descriptor = protocol.DescribeObject(protocol.CandidateObject, protocol.NativeSSZ, input)
+			if tc.predicate == protocol.InvalidKeyRevealPredicate {
+				auction.Decision.Evidence = protocol.DecisionEvidence{Variant: protocol.KeyRevealFaultEvidenceSelector, Data: protocol.KeyRevealFaultLocator{Stage: protocol.KeyRevealFaultSequence}}
+			}
+			body, bodyErr := auction.Body()
+			if bodyErr != nil {
+				t.Fatal(bodyErr)
+			}
+			r.ResultBody = body
 			retained := witnesses[:2]
 			if tc.predicate == protocol.InvalidKeyRevealPredicate {
 				retained = witnesses[:1]

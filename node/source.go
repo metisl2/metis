@@ -76,7 +76,7 @@ func (n *Node) StageHistory(h *l1source.History) error {
 // StageReplayHistory opens the exact source commitment of a recorded block.
 // A precollected candidate may have used a different authentication version.
 func (n *Node) StageReplayHistory(h *l1source.History, r *protocol.ReplayRecord) error {
-	if err := n.image.Schedule.CheckProduction(r.BuildContext(), r.Open.Attempt); err != nil {
+	if err := n.image.Schedule.CheckProduction(r.BuildContext(), r.Attempt()); err != nil {
 		return err
 	}
 	return n.stageHistory(h, r.BuildContext().PublicationPlan)
@@ -251,9 +251,9 @@ func (n *installer) carrySource(next transition, batch ethdb.Batch) error {
 }
 
 func (n *workingState) advance(t transition) {
-	if t.head.E != n.head.E {
+	if c := t.effect.Block(); c != nil {
 		n.source.applied = n.source.parentRoot
-		n.frozen.OriginStorageRoot = t.candidate.OriginStorageRoot
+		n.frozen.OriginStorageRoot = c.OriginStorageRoot
 		if n.source.parentRoot != t.root {
 			clear(n.verified)
 		}

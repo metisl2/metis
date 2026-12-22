@@ -11,12 +11,8 @@ var ErrKeyRevealFaultLocator = errors.New("predicate 3 requires exactly one vali
 
 // ReplayRecord contains the source inputs shared by Raw and Proven Replay.
 type ReplayRecord struct {
-	Validator     *ValidatorBuild
-	Open          Open
-	Winner        ReplayBid
-	Selection     Selection
+	ResultBody    `ssz-type:"custom"`
 	OriginalInput []byte `ssz-max:"8388608"`
-	Decision      AuctionDecision
 	Header        ResultHeader
 }
 
@@ -31,13 +27,24 @@ func (r *ReplayRecord) EqualInputs(other *ReplayRecord) bool {
 	if len(r.OriginalInput) > MaxCandidateBytes || len(other.OriginalInput) > MaxCandidateBytes {
 		return false
 	}
-	if (r.Validator == nil) != (other.Validator == nil) || r.Validator != nil && *r.Validator != *other.Validator || r.Open != other.Open || r.Winner != other.Winner || r.Selection != other.Selection ||
-		r.Header != other.Header || !r.Decision.Equal(other.Decision) {
+	if r.Header != other.Header {
 		return false
 	}
-	// Identical bodies need only one canonicality check. SSZ encodes None as nil.
-	fault, err := r.Decision.KeyRevealFault()
-	if err != nil || (fault == nil && r.Decision.Evidence.Data != nil) {
+	switch p := r.producer.(type) {
+	case ValidatorBuild:
+		if v, ok := other.ValidatorBuild(); !ok || p != v {
+			return false
+		}
+	case AuctionBuild:
+		a, ok := other.Auction()
+		if !ok || a.Open != p.Open || a.Winner != p.Winner || a.Selection != p.Selection || !a.Decision.Equal(p.Decision) {
+			return false
+		}
+		fault, err := p.Decision.KeyRevealFault()
+		if err != nil || (fault == nil && p.Decision.Evidence.Data != nil) {
+			return false
+		}
+	default:
 		return false
 	}
 	return bytes.Equal(r.OriginalInput, other.OriginalInput)
@@ -49,19 +56,20 @@ type ReplayBid struct {
 }
 
 func (r *Record) ReplayInputs() (ReplayRecord, error) {
-	// The detached signature is absent from ReplayBid. Reject it before
-	// projecting the remaining fields onto the shared production rules.
-	if r.Validator != nil && len(r.Winner.Signature) != 0 {
-		return ReplayRecord{}, errProduction
+	replay := ReplayRecord{OriginalInput: r.OriginalInput, Header: r.Header}
+	winner := ReplayBid{r.Winner.Bid, r.Winner.Descriptor}
+	if r.Validator != nil {
+		if len(r.Winner.Signature) != 0 || r.Open != (Open{}) || winner != (ReplayBid{}) || r.Selection != (Selection{}) || !r.Decision.Equal(AuctionDecision{}) {
+			return ReplayRecord{}, errProduction
+		}
+		replay.ResultBody = r.Validator.Body()
+		return replay, nil
 	}
-	replay := ReplayRecord{
-		Validator: r.Validator, Open: r.Open,
-		Winner:    ReplayBid{Bid: r.Winner.Bid, Descriptor: r.Winner.Descriptor},
-		Selection: r.Selection, OriginalInput: r.OriginalInput, Decision: r.Decision, Header: r.Header,
-	}
-	if err := replay.checkProduction(); err != nil {
+	body, err := (AuctionBuild{r.Open, winner, r.Selection, r.Decision}).Body()
+	if err != nil {
 		return ReplayRecord{}, err
 	}
+	replay.ResultBody = body
 	return replay, nil
 }
 

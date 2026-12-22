@@ -19,7 +19,7 @@ var ErrEligibleSequencer = errors.New("validator build requires an empty eligibl
 
 // ProductionHeaders authenticates both parent anchors and the signed execution
 // time. Only an auction has a bidder. Index zero is an ordinary winning index.
-func (n Round) ProductionHeaders(c protocol.BuildContext, bid *protocol.Bid) (*types.Header, *types.Header, error) {
+func (n Round) ProductionHeaders(c protocol.BuildContext, bid *BidTerms) (*types.Header, *types.Header, error) {
 	parent := n.Chain.CurrentHeader()
 	expected, err := NewBuildContext(n.Head, n.Native.ValidatorKey, n.Image, parent, c.PublicationPlan, c.OpenTime, n.Native.Execution.MaxCandidateBytes)
 	if err != nil {
@@ -36,7 +36,7 @@ func (n Round) ProductionHeaders(c protocol.BuildContext, bid *protocol.Bid) (*t
 	}
 	beneficiary := n.Native.Validator
 	if bid != nil {
-		beneficiary, err = n.Native.SequencerBeneficiary(bid.SequencerIndex, c.OpenTime)
+		beneficiary, err = n.Native.SequencerBeneficiary(bid.index, c.OpenTime)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -56,7 +56,7 @@ func (n Round) ProductionHeaders(c protocol.BuildContext, bid *protocol.Bid) (*t
 	return parent, h, err
 }
 
-func (n Round) evaluateValidator(ctx context.Context, r *protocol.ReplayRecord, witnesses []protocol.KeyRevealSidecar, finalized bool) (state.BidState, *execution.Candidate, error) {
+func (n Round) evaluateValidator(ctx context.Context, r *protocol.ReplayRecord, check revealCheck) (state.BidState, *execution.Candidate, error) {
 	var zero state.BidState
 	if _, err := r.CheckPayload(); err != nil {
 		return zero, nil, invalidDecision{err}
@@ -67,15 +67,11 @@ func (n Round) evaluateValidator(ctx context.Context, r *protocol.ReplayRecord, 
 	}
 	c := r.BuildContext()
 	request := n.newRequestContext(c.ExecutionTime)
-	if finalized {
-		err = request.ApplyFinalizedKeyReveals(input.KeyReveals, nil)
-	} else {
-		err = request.AuthenticateKeyRevealCommitments(input.KeyReveals, witnesses)
-	}
+	err = check(&request, input.KeyReveals, nil)
 	if err != nil {
 		return zero, nil, err
 	}
-	transition, err := n.preExecuteNormal(ctx, c, nil, &input, request, nil)
+	transition, err := n.preExecuteNormal(ctx, c, nil, &input, request)
 	if err != nil {
 		return zero, nil, err
 	}
@@ -108,7 +104,7 @@ func (n *Auction) produceValidator(ctx context.Context, clock Clock, s *rolesign
 	}
 	var transition *CandidateTransition
 	for retry := 0; ; retry++ {
-		transition, err = n.preExecuteNormal(ctx, c, nil, &input, request, nil)
+		transition, err = n.preExecuteNormal(ctx, c, nil, &input, request)
 		if err == nil {
 			break
 		}

@@ -832,7 +832,7 @@ func TestFinalizedSnapshotSignatureRange(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	o, err := dst.open(next.Open.OpenTime+1, next.Open.Attempt)
+	o, err := dst.open(next.BuildContext().OpenTime+1, next.Attempt())
 	if err != nil {
 		t.Fatal(err)
 	}

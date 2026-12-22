@@ -63,7 +63,7 @@ func keyRequestContext(parent *BidState) RequestContext {
 func consumeKeyRequestBlock(t *testing.T, parent BidState, reveals []protocol.KeyRevealCommitment, requests ...protocol.HubRequest) (BidState, EndBlockResolution) {
 	t.Helper()
 	ctx := keyRequestContext(&parent)
-	if err := ctx.ApplyFinalizedKeyReveals(reveals, nil); err != nil {
+	if err := ctx.ReplayKeyReveals(reveals, nil); err != nil {
 		t.Fatal(err)
 	}
 	next := parent.beginHeight()
@@ -525,7 +525,7 @@ func TestPendingKeyDeadline(t *testing.T) {
 		expired bool
 	}{{12, false}, {13, true}, {14, true}} {
 		ctx.Height = tc.height
-		err := ctx.ApplyFinalizedKeyReveals([]protocol.KeyRevealCommitment{reveal}, nil)
+		err := ctx.ReplayKeyReveals([]protocol.KeyRevealCommitment{reveal}, nil)
 		var fault *KeyRevealFault
 		if tc.expired {
 			if !errors.As(err, &fault) || fault.Locator.Stage != protocol.KeyRevealFaultStatus {
@@ -543,7 +543,7 @@ func TestPendingKeyDeadline(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctx.Parent = &bad
-	if err := ctx.ApplyFinalizedKeyReveals([]protocol.KeyRevealCommitment{reveal}, nil); err == nil || errors.Is(err, ErrInvalidKeyReveal) {
+	if err := ctx.ReplayKeyReveals([]protocol.KeyRevealCommitment{reveal}, nil); err == nil || errors.Is(err, ErrInvalidKeyReveal) {
 		t.Fatalf("inconsistent deadline was attributed to the candidate: %v", err)
 	}
 

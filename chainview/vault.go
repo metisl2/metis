@@ -93,12 +93,13 @@ func (n *View) VaultFlows(h *types.Header) (*execution.VaultFlows, error) {
 	if err != nil {
 		return nil, err
 	}
-	bid := record.Winner.Bid
-	if record.Header.Kind != uint8(protocol.Normal) || record.Header.ExecutionHash != h.Hash() || record.Validator != nil && h.Coinbase != common.Address(native.Validator) || record.Validator == nil && (bid.ExecutionHash != h.Hash() || common.Address(native.Members[bid.SequencerIndex].Beneficiary) != h.Coinbase) {
+	auction, won := record.Auction()
+	bid := auction.Winner.Bid
+	if record.Header.Kind != uint8(protocol.Normal) || record.Header.ExecutionHash != h.Hash() || !won && h.Coinbase != common.Address(native.Validator) || won && (bid.ExecutionHash != h.Hash() || common.Address(native.Members[bid.SequencerIndex].Beneficiary) != h.Coinbase) {
 		return nil, errors.New("vault history differs from installed NORMAL")
 	}
 	rewards := nativeState.Rewards{Coinbase: h.Coinbase, ValidatorBeneficiary: common.Address(native.Validator), BidGwei: bid.Amount}
-	if record.Validator == nil && native.Custody.RewardPoolGwei >= native.FixedReward {
+	if won && native.Custody.RewardPoolGwei >= native.FixedReward {
 		rewards.PaidFixedRewardGwei = native.FixedReward
 	}
 	return ComputeVaultFlows(n.image, before, after, block, receipts, daPrice, native.Custody.PendingPenaltyGwei, rewards, requests)

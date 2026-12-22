@@ -15,10 +15,16 @@ func TestBidJournalLifecycle(t *testing.T) {
 	db := rawdb.NewMemoryDatabase()
 	defer func() { _ = db.Close() }()
 	var r protocol.ReplayRecord
+	var auction protocol.AuctionBuild
 	r.Header.Height = 2
-	r.Open = protocol.Open{Height: 2, Attempt: 2}
+	auction.Open = protocol.Open{Height: 2, Attempt: 2}
+	body, bodyErr := auction.Body()
+	if bodyErr != nil {
+		t.Fatal(bodyErr)
+	}
+	r.ResultBody = body
 	for _, attempt := range []uint64{1, 2} {
-		o := r.Open
+		o := auction.Open
 		o.Attempt = attempt
 		id, err := o.AuctionID()
 		if err != nil {
