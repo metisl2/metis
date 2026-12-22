@@ -499,13 +499,12 @@ func (terms daTerms) reserveTxBudget(tx *types.Transaction, balance *big.Int) er
 	return nil
 }
 
-// Estimate accepts the sender and canonical envelope (the signature may be empty).
-func (p *Pool) Estimate(ctx context.Context, from common.Address, raw []byte, now uint64) (protocol.BuildContext, *execution.FeeEstimate, error) {
+// Estimate simulates a signed or unsigned envelope on the caller's pinned view.
+func (p *Pool) Estimate(ctx context.Context, view View, from common.Address, raw []byte, now uint64) (protocol.BuildContext, *execution.FeeEstimate, error) {
 	tx := new(types.Transaction)
 	if err := tx.UnmarshalBinary(raw); err != nil {
 		return protocol.BuildContext{}, nil, err
 	}
-	view := p.current()
 	parent := view.ExecutionChain().CurrentHeader()
 	source, err := p.installedSource(view, parent, true)
 	if err != nil {

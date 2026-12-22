@@ -18,6 +18,7 @@ import (
 	"github.com/metisl2/metis/internal/nodeversion"
 	"github.com/metisl2/metis/protocol"
 	"github.com/metisl2/metis/state"
+	"github.com/metisl2/metis/txpool"
 )
 
 type Pool interface {
@@ -25,17 +26,14 @@ type Pool interface {
 	PooledTransactionAt(common.Hash, protocol.Head) (*types.Transaction, bool)
 	PendingAccount(common.Address) (nextNonce uint64, ready, queued types.Transactions, err error)
 
-	Estimate(context.Context, common.Address, []byte, uint64) (protocol.BuildContext, *execution.FeeEstimate, error)
+	Estimate(context.Context, txpool.View, common.Address, []byte, uint64) (protocol.BuildContext, *execution.FeeEstimate, error)
 }
 
 // InstalledView provides the installed history selected for one RPC request.
 type InstalledView interface {
-	EstimateContext() execution.NormalContext
-	ExecutionParameters() protocol.ExecutionParameters
+	txpool.View
 	SettlementView() (protocol.SettlementView, error)
-	ExecutionChain() execution.Chain
 	NewLogMatcher() filtermaps.MatcherBackend
-	Head() protocol.Head
 	ExecutionWitness(context.Context, *types.Header) (*stateless.ExtWitness, error)
 	TransactionPrefixWitness(context.Context, *types.Header, uint64) (*execution.TransactionInterval, error)
 	SystemCalls(context.Context, uint64) (*execution.SystemCalls, error)
@@ -111,7 +109,9 @@ func (a *ethAPI) GetTransactionReceipt(hash common.Hash) (*FeeReceipt, error) {
 	return ReadReceipt(a.read().ExecutionChain(), hash)
 }
 func (a *metisAPI) EstimateTransactionFees(ctx context.Context, from common.Address, raw hexutil.Bytes) (*FeeEstimate, error) {
-	open, e, err := a.eth.pool.Estimate(ctx, from, raw, a.clock.Now())
+	view, closeView := a.eth.openState()
+	defer closeView()
+	open, e, err := a.eth.pool.Estimate(ctx, view, from, raw, a.clock.Now())
 	if revert, ok := errors.AsType[execution.FeeRevert](err); ok {
 		return nil, callRevert{revert.Data}
 	}

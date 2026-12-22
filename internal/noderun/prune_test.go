@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"maps"
 	"math/big"
 	"net/http"
@@ -32,6 +33,7 @@ import (
 	"github.com/metisl2/metis/node"
 	"github.com/metisl2/metis/p2p"
 	"github.com/metisl2/metis/protocol"
+	metisrpc "github.com/metisl2/metis/rpc"
 	chainsnapshot "github.com/metisl2/metis/snapshot"
 	"github.com/metisl2/metis/storage"
 )
@@ -738,8 +740,20 @@ func TestFinalizedAutomaticStateRotation(t *testing.T) {
 		t.Fatalf("block lookup during exclusive state access: %v", queryErr)
 	}
 	var balance hexutil.Big
-	address := common.HexToAddress("0x6813Eb9362372EEF6200f3b1dbC3f819671cBA69")
-	if err := client.CallContext(ctx, &balance, "eth_getBalance", address, head.ExecutionHash); err != nil {
+	key, err := crypto.ToECDSA(common.LeftPadBytes([]byte{3}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	from := crypto.PubkeyToAddress(key.PublicKey)
+	if err := client.CallContext(ctx, &balance, "eth_getBalance", from, head.ExecutionHash); err != nil {
+		t.Fatal(err)
+	}
+	transfer := &types.DynamicFeeTx{
+		ChainID: full.node.InstalledView().ExecutionChain().Config().ChainID, To: &from, Gas: 21000,
+		GasTipCap: big.NewInt(1), GasFeeCap: new(big.Int).Add(canonical.BaseFee, big.NewInt(2_000_000_000)),
+	}
+	raw, err := types.NewTx(transfer).MarshalBinary()
+	if err != nil {
 		t.Fatal(err)
 	}
 	readHead := func() error {
@@ -753,11 +767,19 @@ func TestFinalizedAutomaticStateRotation(t *testing.T) {
 			return errors.New("RPC execution head changed during rotation")
 		}
 		var gotBalance hexutil.Big
-		if err := client.CallContext(ctx, &gotBalance, "eth_getBalance", address, head.ExecutionHash); err != nil {
+		if err := client.CallContext(ctx, &gotBalance, "eth_getBalance", from, head.ExecutionHash); err != nil {
 			return err
 		}
 		if gotBalance.ToInt().Cmp(balance.ToInt()) != 0 {
 			return errors.New("RPC account balance changed during rotation")
+		}
+		var estimate metisrpc.FeeEstimate
+		if err := client.CallContext(ctx, &estimate, "metis_estimateTransactionFees", from, hexutil.Bytes(raw)); err != nil {
+			return err
+		}
+		// EIP-2780 charges only the base cost for a self-transfer.
+		if estimate.Parent != head.BlockID || estimate.Gas != 12_000 {
+			return fmt.Errorf("fee estimate during rotation: parent %s, gas %d", estimate.Parent, estimate.Gas)
 		}
 		return nil
 	}
@@ -791,11 +813,6 @@ func TestFinalizedAutomaticStateRotation(t *testing.T) {
 		t.Fatalf("rotated state at H%d/E%d, head %+v", anchor.H, anchor.E, full.node.Head())
 	}
 	// The joint head is unchanged, but the old PathDB has been closed.
-	key, err := crypto.ToECDSA(common.LeftPadBytes([]byte{3}, 32))
-	if err != nil {
-		t.Fatal(err)
-	}
-	from := crypto.PubkeyToAddress(key.PublicKey)
 	chain := full.node.InstalledView().ExecutionChain()
 	header := chain.CurrentHeader()
 	db, err := chain.StateAt(header.Root, header.Number, header.Time)
@@ -806,7 +823,8 @@ func TestFinalizedAutomaticStateRotation(t *testing.T) {
 	if err := db.Error(); err != nil {
 		t.Fatal(err)
 	}
-	signed, err := types.SignNewTx(key, types.LatestSigner(chain.Config()), &types.DynamicFeeTx{ChainID: chain.Config().ChainID, Nonce: nonce, To: &from, Gas: 21000, GasTipCap: big.NewInt(1), GasFeeCap: new(big.Int).Add(header.BaseFee, big.NewInt(2_000_000_000))})
+	transfer.Nonce = nonce
+	signed, err := types.SignNewTx(key, types.LatestSigner(chain.Config()), transfer)
 	if err != nil {
 		t.Fatal(err)
 	}

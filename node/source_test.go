@@ -713,7 +713,7 @@ func checkPublicationFees(t *testing.T, n *Node, signer *rolesigner.Signer, pare
 	if _, _, _, err := pool.PendingAccount(from); err != nil {
 		t.Fatal(err)
 	}
-	open, estimate, err := pool.Estimate(t.Context(), from, raw, now)
+	open, estimate, err := pool.Estimate(t.Context(), view, from, raw, now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -730,7 +730,7 @@ func checkPublicationFees(t *testing.T, n *Node, signer *rolesigner.Signer, pare
 	if err = n.cl.Delete(key); err != nil {
 		t.Fatal(err)
 	}
-	again, quote, estimateErr := pool.Estimate(t.Context(), from, raw, now)
+	again, quote, estimateErr := pool.Estimate(t.Context(), n.InstalledView(), from, raw, now)
 	if err = n.cl.Put(key, record); err != nil {
 		t.Fatal(err)
 	}

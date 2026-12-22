@@ -202,7 +202,7 @@ func checkNormalEnvironment(t *testing.T, f *requestHistory) {
 		// Only the expected parent payout reaches STOP.
 		code := append([]byte{0x41, 0x73}, address.Bytes()...)
 		code = append(code, 0x14, 0x60, 0x1d, 0x57, 0x5f, 0x5f, 0xfd, 0x5b, 0)
-		if _, _, err := pool.Estimate(ctx, fixtureAddress(f.other), f.resourceTx(0, 500000, nil, code), f.clock.Now()); err != nil {
+		if _, _, err := pool.Estimate(ctx, f.replica.InstalledView(), fixtureAddress(f.other), f.resourceTx(0, 500000, nil, code), f.clock.Now()); err != nil {
 			t.Fatal(err)
 		}
 	}

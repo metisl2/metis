@@ -340,7 +340,7 @@ func archivedOriginEviction(t *testing.T, mode string, indexed bool) {
 		tx := types.NewTx(&types.DynamicFeeTx{ChainID: cfg.Domain.ChainID, Nonce: nonce, Gas: stale.Gas(), GasFeeCap: stale.GasFeeCap(), GasTipCap: stale.GasTipCap(), To: &cfg.Dispatcher, Data: data})
 		raw, e := tx.MarshalBinary()
 		check(e)
-		_, _, e = pool.Estimate(ctx, cfg.Domain.Sender, raw, clock.Now())
+		_, _, e = pool.Estimate(ctx, n.InstalledView(), cfg.Domain.Sender, raw, clock.Now())
 		return e
 	}
 	if e = estimate(old.Data); !errors.Is(e, vm.ErrExecutionReverted) {
