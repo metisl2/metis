@@ -61,7 +61,7 @@ func collectSnapshotSources(s *chainsnapshot.Base, n *History, through uint64) e
 	return nil
 }
 
-func (n *Node) authenticateSnapshot(s *chainsnapshot.Base, trust chainsnapshot.Trust, accepted checkpoint.VerifiedAccepted, indexSources bool) (*installedBase, error) {
+func (n *installer) authenticateSnapshot(s *chainsnapshot.Base, trust chainsnapshot.Trust, accepted checkpoint.VerifiedAccepted, indexSources bool) (*installedBase, error) {
 	verified, err := s.Authenticate(n.image, accepted, n.ExecutionChain(), func(hash common.Hash, height uint64) *types.Header {
 		return storage.ReadExecutionHeader(n.el, hash, height)
 	})
@@ -80,7 +80,7 @@ func (n *Node) authenticateSnapshot(s *chainsnapshot.Base, trust chainsnapshot.T
 	return &installedBase{s.Header, verified.Head, verified.Native, sourceState{verified.Anchor, verified.Published, verified.Applied}, verified.OriginStorageRoot, trust, s.Sources}, nil
 }
 
-func (n *Node) indexSnapshotSource(parent, childRoot common.Hash, child l1source.Anchor, history *l1source.History) error {
+func (n *installer) indexSnapshotSource(parent, childRoot common.Hash, child l1source.Anchor, history *l1source.History) error {
 	raw, err := json.Marshal(history)
 	if err != nil {
 		return err
@@ -194,7 +194,7 @@ func (n *History) EarliestExecutionState() uint64 {
 	}
 	return n.image.Execution.Number
 }
-func (n *Node) useBase(b *installedBase) {
+func (n *workingState) useBase(b *installedBase) {
 	n.base = b
 	n.parentHead, n.parentLedger = protocol.Head{}, nil
 	native := b.Native
@@ -235,10 +235,6 @@ func (n *Node) installSnapshot(s *chainsnapshot.Snapshot, trust chainsnapshot.Tr
 	if err != nil {
 		return err
 	}
-	encoded, err := protocol.MarshalSSZ(&b.Head)
-	if err != nil {
-		return err
-	}
 	rows := n.cl.NewBatch()
 	defer rows.Close()
 	if n.frozen.OutboxDomain != (common.Hash{}) && h.E != n.image.Execution.Number {
@@ -249,7 +245,7 @@ func (n *Node) installSnapshot(s *chainsnapshot.Snapshot, trust chainsnapshot.Tr
 	if err = rows.Put([]byte(snapshotBaseKey), data); err != nil {
 		return err
 	}
-	if err = storage.PublishHead(n.cl, rows, encoded, h.H, h.BlockID, false); err != nil {
+	if err = storage.PublishRecord(n.cl, rows, b.Head); err != nil {
 		return err
 	}
 	n.useBase(b)

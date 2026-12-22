@@ -40,12 +40,13 @@ func TestLoadedGateway(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	n, img, err := openNode(dir, filepath.Join(root, "source"))
+	nChain, img, err := openNode(dir, filepath.Join(root, "source"))
 	if err != nil {
 		t.Fatal(err)
 	}
+	n := nChain.node
 	defer func() { _ = n.Close() }()
-	s := service{node: n, mu: n.Coordinator(), stateGeneration: newStateGeneration()}
+	s := service{liveChain: nChain, stateGeneration: newStateGeneration()}
 	s.metrics, err = telemetry.New(ctx, telemetry.Config{}, "gateway", os.Stderr)
 	if err != nil {
 		t.Fatal(err)

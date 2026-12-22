@@ -86,15 +86,16 @@ func run(ctx context.Context, dir string, cfg *runtimeConfig, obs telemetry.Conf
 
 	defer telemetry.Log(ctx, slog.LevelInfo, "node stopped")
 
-	n, err := openNodeImage(ctx, dir, img)
+	chain, err := openNodeImage(ctx, dir, img)
 	if err != nil {
 		return err
 	}
+	n := chain.node
 	defer func() { _ = n.Close() }()
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	s := &service{
-		dataDir: dir, metrics: metrics, node: n, mu: n.Coordinator(), stateGeneration: newStateGeneration(), image: img,
+		dataDir: dir, metrics: metrics, liveChain: chain, stateGeneration: newStateGeneration(), image: img,
 		role: cfg.Role, observer: cfg.Role == ObserverRole, syncMode: cfg.syncMode(),
 		archives: cfg.archives, retention: cfg.retention, gateways: cfg.gateways,
 		historyWake: make(chan struct{}, 1), signatureWake: make(chan struct{}, 1),
@@ -197,10 +198,10 @@ func (s *service) openHost(cfg *runtimeConfig, dir string) error {
 }
 
 func (s *service) bootstrap(ctx context.Context, sourceDir string, count uint64) error {
-	before := s.node.Head().H
-	err := s.node.ReplayDirectory(ctx, sourceDir, count, s.signer)
-	s.finishInstall(before, err)
-	return err
+	return s.withWriter(func(w chainWriter) error {
+		_, err := w.apply(func() error { return s.node.ReplayDirectory(ctx, sourceDir, count, s.signer) })
+		return err
+	})
 }
 
 // The member's peer ID and role index are fixed for the lifetime of this service.
@@ -235,14 +236,18 @@ func (s *service) operate(ctx context.Context, gateway bool) error {
 	}
 	q := s.schedule()
 	for ctx.Err() == nil {
-		s.mu.Lock()
-		if s.role == ValidatorRole {
-			if err := s.restoreResult(ctx); err != nil && ctx.Err() == nil {
-				telemetry.Log(ctx, slog.LevelWarn, "result recovery failed", "result", telemetry.Result(err))
+		var auth consensus.RouteAuthority
+		recoverErr := s.withWriter(func(w chainWriter) error {
+			var err error
+			if s.role == ValidatorRole {
+				err = w.restoreResult(ctx)
 			}
+			auth = s.node.RouteAuthority()
+			return err
+		})
+		if recoverErr != nil && ctx.Err() == nil {
+			telemetry.Log(ctx, slog.LevelWarn, "result recovery failed", "result", telemetry.Result(recoverErr))
 		}
-		auth := s.node.RouteAuthority()
-		s.mu.Unlock()
 		var err error
 		r, err = s.operatorRoute(ctx, auth, r, wallClock{}.Now())
 		if err != nil {
@@ -326,70 +331,77 @@ func (s *service) produce(ctx context.Context, r protocol.SignedRoute, q *syncSc
 	prepare.Wait()
 	finish(telemetry.Result(ctx.Err()))
 	telemetry.Log(ctx, slog.LevelInfo, "auction prepared", "targets", len(active), "slowest_us", slowest.Microseconds(), "elapsed_us", time.Since(started).Microseconds())
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.node.Head() != auth.Head {
-		s.setProduction(auth.Head, "blocked", "auction parent changed during route discovery")
-		return errors.New("auction parent changed during route discovery")
-	}
-	s.setProduction(auth.Head, "checking_duties", "")
-	defer s.l1Offer.Store(nil)
-	height := s.node.Head().H + 1
-	telemetry.Height(ctx, height)
-	defer func() {
-		s.finishInstall(auth.Head.H, retErr)
-		if retErr != nil && !errors.Is(retErr, errSyncing) && ctx.Err() == nil {
-			result := telemetry.Result(retErr)
-			if errors.Is(retErr, rolesigner.ErrAttemptClosed) {
-				result = "closed_without_selection"
-			}
-			s.reportDuty(auth.Head, s.pendingDuty(auth.Head), "blocked", result)
-			telemetry.Log(ctx, slog.LevelWarn, "production failed", "height", height, "result", result)
+	return s.withWriter(func(w chainWriter) (retErr error) {
+		if s.node.Head() != auth.Head {
+			s.setProduction(auth.Head, "blocked", "auction parent changed during route discovery")
+			return errors.New("auction parent changed during route discovery")
 		}
-	}()
-	raw, err := s.node.ProduceBlock(ctx, wallClock{}, s.signer, metisnode.Production{
-		Offers: offers, Pool: s.pool,
-		BeforeOpen:      func() error { return s.checkFreshOpen(q) },
-		OnRecovery:      s.reportRecovery,
-		OnPublicAuction: func(a protocol.PublicAuction) { s.offerAuction(a, r) },
+		s.setProduction(auth.Head, "checking_duties", "")
+		defer s.l1Offer.Store(nil)
+		height := s.node.Head().H + 1
+		telemetry.Height(ctx, height)
+		defer func() {
+			if retErr != nil && !errors.Is(retErr, errSyncing) && ctx.Err() == nil {
+				result := telemetry.Result(retErr)
+				if errors.Is(retErr, rolesigner.ErrAttemptClosed) {
+					result = "closed_without_selection"
+				}
+				s.reportDuty(auth.Head, s.pendingDuty(auth.Head), "blocked", result)
+				telemetry.Log(ctx, slog.LevelWarn, "production failed", "height", height, "result", result)
+			}
+		}()
+		_, err := w.apply(func() error {
+			raw, err := s.node.ProduceBlock(ctx, wallClock{}, s.signer, metisnode.Production{
+				Offers: offers, Pool: s.pool,
+				BeforeOpen:      func() error { return s.checkFreshOpen(q) },
+				OnRecovery:      s.reportRecovery,
+				OnPublicAuction: func(a protocol.PublicAuction) { s.offerAuction(a, r) },
+			})
+			if errors.Is(err, rolesigner.ErrAttemptClosed) && s.l1Archive != nil {
+				return errors.Join(err, s.l1Archive.ReconcilePins(s.node.Head().H, s.l1SigningIntent))
+			}
+			if err != nil {
+				return err
+			}
+			return s.node.Import(ctx, raw)
+		})
+		if err != nil {
+			return err
+		}
+		s.reportDuty(auth.Head, "", "installed", "")
+		return nil
 	})
-	if errors.Is(err, rolesigner.ErrAttemptClosed) && s.l1Archive != nil {
-		return errors.Join(err, s.l1Archive.ReconcilePins(s.node.Head().H, s.l1SigningIntent))
-	}
-	if err != nil {
-		return err
-	}
-	if err := s.node.Import(ctx, raw); err != nil {
-		return err
-	}
-	s.reportDuty(auth.Head, "", "installed", "")
-	return nil
 }
 
 // Called under the node coordinator before route discovery. Only a signed
 // Result can be recovered locally. Other auction duties still need routes.
-func (s *service) restoreResult(ctx context.Context) error {
+func (s chainWriter) restoreResult(ctx context.Context) error {
 	parent := s.node.Head()
-	raw, err := s.node.ResumeSignedResult(ctx, s.signer)
-	if err == nil && raw == nil {
+	raw, resumeErr := s.node.ResumeSignedResult(ctx, s.signer)
+	if resumeErr == nil && raw == nil {
 		return nil
 	}
-	if err == nil {
-		s.reportRecovery(protocol.ResultSigning)
-		err = s.node.Import(ctx, raw)
-		if err == nil {
-			s.statusMu.Lock()
-			s.production.LastRecoveredResultH, s.production.Duty = s.node.Head().H, ""
-			s.production.update(parent, "recovered_result", "")
-			s.statusMu.Unlock()
+	result, err := s.apply(func() error {
+		if resumeErr != nil {
+			return resumeErr
 		}
-	}
+		s.reportRecovery(protocol.ResultSigning)
+		return s.node.Import(ctx, raw)
+	})
 	if err != nil {
 		s.reportDuty(parent, s.pendingDuty(parent), "blocked", "signed result recovery failed")
+		return err
 	}
-	s.finishInstall(parent.H, err)
-	return err
+	if !result.advanced() {
+		return nil
+	}
+	s.statusMu.Lock()
+	defer s.statusMu.Unlock()
+	s.production.LastRecoveredResultH, s.production.Duty = result.After.H, ""
+	s.production.update(parent, "recovered_result", "")
+	return nil
 }
+
 func (s *service) offerAuction(a protocol.PublicAuction, route protocol.SignedRoute) {
 	if s.l1Archive != nil {
 		_, parent := s.node.PublishedL1Anchor()
@@ -431,7 +443,7 @@ func (s *service) close() {
 	s.roleKey = nil
 }
 
-func openNodeImage(ctx context.Context, dir string, img *genesis.Image) (*metisnode.Node, error) {
+func openNodeImage(ctx context.Context, dir string, img *genesis.Image) (*liveChain, error) {
 	if err := metisnode.ResumeSnapshot(dir, img); err != nil {
 		return nil, err
 	}
@@ -443,7 +455,13 @@ func openNodeImage(ctx context.Context, dir string, img *genesis.Image) (*metisn
 			return nil, err
 		}
 	}
-	return metisnode.OpenNodeContext(ctx, dir, img)
+	chain := new(liveChain)
+	n, err := chain.mu.Open(ctx, dir, img)
+	if err != nil {
+		return nil, err
+	}
+	chain.node = n
+	return chain, nil
 }
 
 func (s *service) updateGateway(ctx context.Context) error {

@@ -13,8 +13,8 @@ import (
 func (n *Node) StartLogIndex() { n.ConfigureLogIndex(context.Background(), 0, false) }
 
 func (n *Node) ConfigureLogIndex(ctx context.Context, history uint64, disabled bool) {
-	n.Coordinator().Lock()
-	defer n.Coordinator().Unlock()
+	n.runtime.coordinator.Lock()
+	defer n.runtime.coordinator.Unlock()
 
 	if n.runtime.logIndex.Load() != nil {
 		return

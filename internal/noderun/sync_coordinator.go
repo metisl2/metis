@@ -58,7 +58,7 @@ func (s *service) admitStep(ctx context.Context, height uint64) error {
 // Run at most one atomic range or record for this parent. Each caller
 // rechecks its own target after the shared step completes.
 func (s *service) pullStep(ctx context.Context, id peer.ID, parent protocol.Head, urgent bool, run func(context.Context) error) error {
-	return s.syncer.pull(ctx, s.mu, s.node.Head, id, parent, urgent, run)
+	return s.syncer.pull(ctx, &s.mu.Mutex, s.node.Head, id, parent, urgent, run)
 }
 
 func (q *syncCoordinator) pull(ctx context.Context, mu *sync.Mutex, head func() protocol.Head, id peer.ID, parent protocol.Head, urgent bool, run func(context.Context) error) error {

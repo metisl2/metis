@@ -388,8 +388,8 @@ func TestPoolRepricesAtCommonHead(t *testing.T) {
 	}
 	change := func(next uint64, parentPending hexutil.Uint64) {
 		prev := n.daPrice()
-		n.Coordinator().Lock()
-		defer n.Coordinator().Unlock()
+		n.runtime.coordinator.Lock()
+		defer n.runtime.coordinator.Unlock()
 		n.afterSync = func(stage string) {
 			if stage != "consensus" {
 				return

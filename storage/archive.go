@@ -253,27 +253,30 @@ func PrepareRecord(db ethdb.KeyValueStore, rows ethdb.Batch, record []byte, exec
 	return db.SyncKeyValue()
 }
 
-// PublishHead commits source rows, the joint head and height index together
-// with retirement of the pending record and any observed header.
-func PublishHead(db ethdb.KeyValueStore, rows ethdb.Batch, head []byte, h uint64, id common.Hash, clearObservation bool) error {
-	if err := ClearObservedAuction(rows); err != nil {
-		return err
-	}
-	if clearObservation {
-		if err := rows.Delete([]byte(observedHeaderKey)); err != nil {
+// PublishRecord completes a pending single record or installs a snapshot.
+func PublishRecord(db ethdb.KeyValueStore, rows ethdb.Batch, head protocol.Head) error {
+	for _, key := range []string{observedHeaderKey, PendingExecutionRootKey, PendingRecordKey} {
+		if err := rows.Delete([]byte(key)); err != nil {
 			return err
 		}
 	}
-	if err := rows.Put([]byte(CommonHeadKey), head); err != nil {
+	if err := rows.Put(CommitKey(head.H), head.BlockID[:]); err != nil {
 		return err
 	}
-	if err := rows.Put(CommitKey(h), id[:]); err != nil {
+	return PublishHead(db, rows, head)
+}
+
+// PublishHead selects the new common head atomically with the caller's
+// commit indices and journal cleanup. Range progress never calls it.
+func PublishHead(db ethdb.KeyValueStore, rows ethdb.Batch, head protocol.Head) error {
+	raw, err := protocol.MarshalSSZ(&head)
+	if err != nil {
 		return err
 	}
-	if err := rows.Delete([]byte(PendingExecutionRootKey)); err != nil {
+	if err := ClearObservedAuction(rows); err != nil {
 		return err
 	}
-	if err := rows.Delete([]byte(PendingRecordKey)); err != nil {
+	if err := rows.Put([]byte(CommonHeadKey), raw); err != nil {
 		return err
 	}
 	if err := rows.Write(); err != nil {

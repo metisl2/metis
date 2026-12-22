@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"maps"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core"
@@ -16,6 +15,7 @@ import (
 	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/da"
 	"github.com/metisl2/metis/internal/telemetry"
+	"github.com/metisl2/metis/l1source"
 	"github.com/metisl2/metis/protocol"
 	"github.com/metisl2/metis/storage"
 )
@@ -506,8 +506,7 @@ func (n *Node) checkPendingRange() error {
 // prepareEvidenceRange replays the heights of j once and summarizes each of
 // spans, which partition them in order.
 func (n *Node) prepareEvidenceRange(ctx context.Context, j protocol.SignaturePublicValues, spans [][2]uint64, intent *rangeInstallIntent, keys map[protocol.Hash]protocol.SigningKey, load func(uint64) (EvidenceHeight, error)) ([]da.BatchManifest, error) {
-	work := *n
-	work.verified = maps.Clone(n.verified)
+	work := n.fork()
 	base := n.Records().HistoryBaseHeight()
 	var prefix ArchiveCursor
 	if j.StartHeight <= base {
@@ -546,10 +545,7 @@ func (n *Node) prepareEvidenceRange(ctx context.Context, j protocol.SignaturePub
 			}
 			return input.Record, err
 		}
-		step, err := work.preflightReplay(ctx, &input, &outbox)
-		if work.halted {
-			n.markHalted()
-		}
+		step, err := work.preflightReplay(ctx, &input, &outbox, n.haltSource)
 		if err != nil {
 			return input.Record, err
 		}
@@ -570,7 +566,7 @@ func (n *Node) stageEvidenceStep(intent *rangeInstallIntent, step rangeStep) err
 	return nil
 }
 
-func (n *Node) evidenceStep(height uint64) (rangeStep, error) {
+func (n *installer) evidenceStep(height uint64) (rangeStep, error) {
 	var step rangeStep
 	raw, err := n.cl.Get(rangeStepKey(height))
 	if err != nil {
@@ -621,13 +617,13 @@ func (n *History) checkRangeKeys(input *EvidenceHeight, keys map[protocol.Hash]p
 	return nil
 }
 
-func (work *Node) preflightReplay(ctx context.Context, input *EvidenceHeight, outbox *protocol.OutboxCheckpoint) (rangeStep, error) {
+func (work *workingState) preflightReplay(ctx context.Context, input *EvidenceHeight, outbox *protocol.OutboxCheckpoint, halt func(*l1source.History) error) (rangeStep, error) {
 	r := &input.Record
 	work.replaySource = nil
 	if len(input.Source) > 0 && r.BuildContext().PublicationPlan == work.source.parentRoot {
 		return rangeStep{}, errors.New("unexpected history witness for inherited plan")
 	}
-	if err := work.prepareReplaySource(input.Source, r.BuildContext().PublicationPlan); err != nil {
+	if err := work.prepareReplaySource(input.Source, r.BuildContext().PublicationPlan, halt); err != nil {
 		return rangeStep{}, err
 	}
 	anchor, err := work.planned(r.BuildContext().PublicationPlan)
@@ -859,8 +855,7 @@ func (n *Node) finishEvidenceRange(ctx context.Context, intent rangeInstallInten
 	if intent.Parent != n.head || intent.StagedThrough != j.EndHeight || intent.StagedThrough <= intent.Parent.H {
 		return errors.New("signature intent parent mismatch")
 	}
-	work := *n
-	work.verified = maps.Clone(n.verified)
+	work := installer{workingState: n.fork(), afterSync: n.afterSync}
 	// The recovered prefix and newly committed suffix are published together.
 	// Keep only their accounting values until the final batch succeeds.
 	var samples []productionSample
@@ -879,7 +874,7 @@ func (n *Node) finishEvidenceRange(ctx context.Context, intent rangeInstallInten
 		if err != nil {
 			return err
 		}
-		if err := work.commitReplayStep(ctx, step, &intent, collect); err != nil {
+		if err := work.commitReplayStep(ctx, step, &intent, collect, n.haltSource); err != nil {
 			return err
 		}
 		if n.afterSync != nil {
@@ -897,9 +892,6 @@ func (n *Node) finishEvidenceRange(ctx context.Context, intent rangeInstallInten
 	if err := n.indexRangeCoverage(batch, j, &intent); err != nil {
 		return err
 	}
-	if err := storage.ClearObservedAuction(batch); err != nil {
-		return err
-	}
 	if err := clearRangeSteps(batch); err != nil {
 		return err
 	}
@@ -908,17 +900,7 @@ func (n *Node) finishEvidenceRange(ctx context.Context, intent rangeInstallInten
 			return err
 		}
 	}
-	head, err := protocol.MarshalSSZ(&work.head)
-	if err != nil {
-		return err
-	}
-	if err := batch.Put([]byte(storage.CommonHeadKey), head); err != nil {
-		return err
-	}
-	if err := batch.Write(); err != nil {
-		return err
-	}
-	if err := n.cl.SyncKeyValue(); err != nil {
+	if err := storage.PublishHead(n.cl, batch, work.head); err != nil {
 		return err
 	}
 	n.installedState, n.source, n.frozen, n.verified = work.installedState, work.source, work.frozen, work.verified
@@ -931,7 +913,7 @@ func (n *Node) finishEvidenceRange(ctx context.Context, intent rangeInstallInten
 	return nil
 }
 
-func (work *Node) restoreRangeProgress(ctx context.Context, end uint64, collect func(*protocol.ReplayRecord, transition)) error {
+func (work *installer) restoreRangeProgress(ctx context.Context, end uint64, collect func(*protocol.ReplayRecord, transition)) error {
 	has, err := work.cl.Has([]byte(rangeProgressKey))
 	if err != nil {
 		return err
@@ -955,7 +937,7 @@ func (work *Node) restoreRangeProgress(ctx context.Context, end uint64, collect 
 	return nil
 }
 
-func (work *Node) commitReplayStep(ctx context.Context, step rangeStep, intent *rangeInstallIntent, collect func(*protocol.ReplayRecord, transition)) error {
+func (work *installer) commitReplayStep(ctx context.Context, step rangeStep, intent *rangeInstallIntent, collect func(*protocol.ReplayRecord, transition), halt func(*l1source.History) error) error {
 	if root := work.durablePathRoot(); root != work.head.ExecutionRoot {
 		if root != step.Head.ExecutionRoot {
 			return errors.New("unexpected pending signature path root")
@@ -972,7 +954,7 @@ func (work *Node) commitReplayStep(ctx context.Context, step rangeStep, intent *
 		return err
 	}
 	work.replaySource = nil
-	if err := work.prepareReplaySource(step.Source, r.BuildContext().PublicationPlan); err != nil {
+	if err := work.prepareReplaySource(step.Source, r.BuildContext().PublicationPlan, halt); err != nil {
 		return err
 	}
 	next, err := work.verifyAcceptedReplay(ctx, &r)
@@ -1002,7 +984,7 @@ func (work *Node) commitReplayStep(ctx context.Context, step rangeStep, intent *
 	return nil
 }
 
-func (n *Node) stageRangeProgress(rows ethdb.Batch, next transition) error {
+func (n *installer) stageRangeProgress(rows ethdb.Batch, next transition) error {
 	h := next.head.H
 	if err := n.carrySource(next, rows); err != nil {
 		return err

@@ -215,9 +215,9 @@ func TestFinalizedStateRotation(t *testing.T) {
 		if stage == "state-prepared" {
 			observer.FinalizedRecords = nil
 			writeObserver()
-			n.Coordinator().Lock()
+			n.runtime.coordinator.Lock()
 			cleanup, err := n.PublishStateRotation(t.Context(), job)
-			n.Coordinator().Unlock()
+			n.runtime.coordinator.Unlock()
 			if cleanup != nil || err == nil || !strings.Contains(err.Error(), "waiting for the verified finalized checkpoint") || n.StateAnchor() != job.parent {
 				t.Fatal("state rotation used a withdrawn finalized checkpoint", err)
 			}
@@ -233,9 +233,9 @@ func TestFinalizedStateRotation(t *testing.T) {
 				os.Exit(73)
 			}
 		}
-		n.Coordinator().Lock()
+		n.runtime.coordinator.Lock()
 		cleanup, err := n.PublishStateRotation(t.Context(), job)
-		n.Coordinator().Unlock()
+		n.runtime.coordinator.Unlock()
 		if stage == "finality-replaced" {
 			if cleanup != nil || !errors.Is(err, consensus.ErrSafetyHalt) || !n.Halted() || n.StateAnchor() != job.parent {
 				t.Fatal("state rotation did not halt on a replacement finalized identity", err)

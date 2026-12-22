@@ -18,10 +18,11 @@ import (
 
 func TestCommittedWaitsForUnsignedHistory(t *testing.T) {
 	t.Chdir("../..")
-	n, _, err := openNode(t.TempDir(), "spec/genesis")
+	nChain, _, err := openNode(t.TempDir(), "spec/genesis")
 	if err != nil {
 		t.Fatal(err)
 	}
+	n := nChain.node
 	t.Cleanup(func() { _ = n.Close() })
 	raw, err := os.ReadFile("spec/testvectors/normal.ssz")
 	if err != nil {
@@ -39,7 +40,7 @@ func TestCommittedWaitsForUnsignedHistory(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	s := service{node: n, mu: n.Coordinator()}
+	s := service{liveChain: nChain}
 	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/committed/1", nil)
 	req.SetPathValue("height", "1")
 	w := httptest.NewRecorder()
@@ -54,10 +55,11 @@ func TestCommittedWaitsForUnsignedHistory(t *testing.T) {
 
 func TestPenaltyExportDuringCoordination(t *testing.T) {
 	t.Chdir("../..")
-	n, _, err := openNode(t.TempDir(), "spec/genesis")
+	nChain, _, err := openNode(t.TempDir(), "spec/genesis")
 	if err != nil {
 		t.Fatal(err)
 	}
+	n := nChain.node
 	defer func() { _ = n.Close() }()
 	dir := unpackHistory(t, "consensus")
 	if err := n.ReplayDirectory(t.Context(), dir, 5, nil); err != nil {
@@ -67,7 +69,7 @@ func TestPenaltyExportDuringCoordination(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := service{node: n, mu: n.Coordinator()}
+	s := service{liveChain: nChain}
 	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/archive/5", nil)
 	req.SetPathValue("height", "5")
 	w := httptest.NewRecorder()

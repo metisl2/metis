@@ -166,7 +166,7 @@ func (n *Node) KeyRevealSidecar(ref protocol.KeyRevealCommitment) (QueuedKeyReve
 
 // archiveKeyReveals records only the verified inputs of a NORMAL transition.
 // The CL archive sync makes the PoP durable before CommonHead advances.
-func (n *Node) archiveKeyReveals(rows ethdb.KeyValueWriter, c *execution.Candidate, height uint64) error {
+func (n *installer) archiveKeyReveals(rows ethdb.KeyValueWriter, c *execution.Candidate, height uint64) error {
 	network := protocol.NetworkInstanceID(n.image.NetworkInstanceID())
 	keys := storage.NewPublicKeyStore(n.cl, network)
 	for _, sidecar := range c.KeyRevealWitnesses {

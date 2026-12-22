@@ -148,7 +148,7 @@ func TestConcurrentCommonHeadRPC(t *testing.T) {
 		installCtx, stop := context.WithCancel(ctx)
 		go func() {
 			defer close(done)
-			n.Coordinator().Lock()
+			n.runtime.coordinator.Lock()
 			n.afterSync = func(stage string) {
 				if slices.Contains(stages, stage) {
 					select {
@@ -163,7 +163,7 @@ func TestConcurrentCommonHeadRPC(t *testing.T) {
 			}
 			err := n.Import(installCtx, raw)
 			n.afterSync = nil
-			n.Coordinator().Unlock()
+			n.runtime.coordinator.Unlock()
 			result <- err
 		}()
 		t.Cleanup(func() { stop(); <-done })

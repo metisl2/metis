@@ -768,7 +768,7 @@ func TestActiveObjectsAtInstalledParent(t *testing.T) {
 	}
 	// The other gateway has seen only its own Notice. Installing the archived
 	// result must detect the conflict even without a competing announcement.
-	if err := other.install(t.Context(), storage.SignedReplay{Record: raw}, nil); !errors.Is(err, consensus.ErrSafetyHalt) {
+	if err := replayFixture(t.Context(), other, storage.SignedReplay{Record: raw}, p2p.PublicationArrival{}); !errors.Is(err, consensus.ErrSafetyHalt) {
 		t.Fatalf("final record conflicts with cached Notice: %v", err)
 	}
 	if other.node.Head() != parent || len(other.node.RouteAuthority().Sequencers) != 0 {
@@ -1017,7 +1017,7 @@ func TestDelayedNoticeGossipAfterResult(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, s := range nodes {
-		if err := s.install(t.Context(), storage.SignedReplay{Record: raw}, nil); err != nil {
+		if err := replayFixture(t.Context(), s, storage.SignedReplay{Record: raw}, p2p.PublicationArrival{}); err != nil {
 			t.Fatal(err)
 		}
 		s.active.Serve(s.host)
@@ -1587,7 +1587,7 @@ func TestHeaderQueueRecovery(t *testing.T) {
 			t.Fatal(err)
 		}
 		arrival := p2p.PublicationArrival{Received: time.Unix(int64(header.Header.Time), 0)}
-		if err := gateway.installReceived(ctx, replay, nil, arrival); err != nil {
+		if err := replayFixture(ctx, gateway, replay, arrival); err != nil {
 			t.Fatal(err)
 		}
 	}

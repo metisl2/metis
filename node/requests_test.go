@@ -1789,8 +1789,8 @@ func TestRetainedPenaltyArchive(t *testing.T) {
 	view := n.History()
 	done := make(chan error, 1)
 	go func() {
-		n.Coordinator().Lock()
-		defer n.Coordinator().Unlock()
+		n.runtime.coordinator.Lock()
+		defer n.runtime.coordinator.Unlock()
 		done <- n.Import(t.Context(), f.steps[penalty.H].Record)
 	}()
 	during, err := view.ExportArchive(t.Context(), penalty.H)

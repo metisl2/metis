@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ethereum/go-ethereum/common"
 	pubsub "github.com/libp2p/go-libp2p-pubsub"
 	pb "github.com/libp2p/go-libp2p-pubsub/pb"
 	"github.com/libp2p/go-libp2p/core/peer"
@@ -36,6 +37,60 @@ func TestUninstalledHeaderConflict(t *testing.T) {
 	bundle, err := b.node.ExportSignedReplay(1)
 	if err != nil {
 		t.Fatal(err)
+	}
+	for _, scenario := range []string{"advance_and_halt", "overlap", "halt_only"} {
+		t.Run(scenario, func(t *testing.T) {
+			local := serviceAtGenesis(t, "spec/genesis", "")
+			local.historyWake = make(chan struct{}, 1)
+			local.signatureWake = make(chan struct{}, 1)
+			if scenario == "advance_and_halt" {
+				wrong := b.node.Head().BlockAnchor()
+				wrong.BlockID[0] ^= 1
+				id := common.Hash{42}
+				if err := local.node.PublishSettlement(protocol.SettlementFacts{Network: local.image.NetworkInstanceID(), Genesis: local.image.Commitments.GenesisBlockID, Instance: common.Hash{1}, DATracking: true, Finalized: &wrong, FinalizedID: id, FinalizedRecords: []protocol.FinalizedRange{{Head: wrong, ID: id}}}); err != nil {
+					t.Fatal(err)
+				}
+			} else if scenario == "overlap" {
+				if err := local.node.Import(t.Context(), bundle.Record); err != nil {
+					t.Fatal(err)
+				}
+			}
+			record, err := protocol.DecodeRecord(bundle.Record)
+			if err != nil {
+				t.Fatal(err)
+			}
+			auction := protocol.PublicAuction{Open: record.Open}
+			ref, err := p2p.AuctionReference(&auction)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err = local.active.PutVerified(ref, &auction); err != nil {
+				t.Fatal(err)
+			}
+			if scenario == "halt_only" {
+				if err := local.node.ObserveNextHeader(second, nil); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var result installResult
+			err = local.withWriter(func(w chainWriter) error {
+				var e error
+				result, e = w.apply(func() error {
+					if scenario == "halt_only" {
+						return local.node.ObserveNextHeader(first, nil)
+					}
+					return local.node.Import(t.Context(), bundle.Record)
+				})
+				return e
+			})
+			advance, halt := scenario == "advance_and_halt", scenario != "overlap"
+			if result.advanced() != advance || result.Halted != halt || errors.Is(err, consensus.ErrSafetyHalt) != halt || !halt && err != nil || !result.refreshRoutes(err) || result.After != local.node.History().Head() {
+				t.Fatalf("published result %+v, err %v", result, err)
+			}
+			if (len(local.historyWake) == 1) != advance || (len(local.signatureWake) == 1) != advance || (local.active.Read(ref) != nil) != (scenario == "halt_only") {
+				t.Fatal("maintenance or auction disagrees with published progress")
+			}
+		})
 	}
 	t.Run("unsupported protocol preserves peer and local head", func(t *testing.T) {
 		local := serviceAtGenesis(t, "spec/genesis", "")
@@ -83,7 +138,7 @@ func TestUninstalledHeaderConflict(t *testing.T) {
 			default:
 				t.Fatal("late header did not wake history sync")
 			}
-			if err := local.install(t.Context(), bundle, nil); err != nil {
+			if err := replayFixture(t.Context(), local, bundle, p2p.PublicationArrival{}); err != nil {
 				t.Fatal(err)
 			}
 			if err := local.node.Close(); err != nil {
@@ -104,7 +159,7 @@ func TestUninstalledHeaderConflict(t *testing.T) {
 		if got := local.acceptGossipHeader(second, early); got != pubsub.ValidationIgnore {
 			t.Fatal(got)
 		}
-		if err := local.installReceived(t.Context(), bundle, nil, p2p.PublicationArrival{Received: direct}); err != nil || local.node.Head().H != 1 ||
+		if err := replayFixture(t.Context(), local, bundle, p2p.PublicationArrival{Received: direct}); err != nil || local.node.Head().H != 1 ||
 			!local.evidence.HeaderReceived.Equal(early) || local.evidence.HeaderTiming != consensus.ErrReceiptTime.Error() || len(local.headers) != 0 {
 			t.Fatalf("direct publication replaced the earlier overflow receipt: %+v, %v", local.evidence, err)
 		}
@@ -118,7 +173,7 @@ func TestUninstalledHeaderConflict(t *testing.T) {
 		if got := local.acceptGossipHeader(invalid, received); got != pubsub.ValidationReject {
 			t.Fatal("invalid overflow was not rejected", got)
 		}
-		if err := local.installReceived(t.Context(), bundle, nil, p2p.PublicationArrival{Received: received}); err != nil || !local.evidence.HeaderReceived.Equal(received) {
+		if err := replayFixture(t.Context(), local, bundle, p2p.PublicationArrival{Received: received}); err != nil || !local.evidence.HeaderReceived.Equal(received) {
 			t.Fatal("direct receipt after invalid gossip", local.evidence, err)
 		}
 		select {
@@ -133,22 +188,22 @@ func TestUninstalledHeaderConflict(t *testing.T) {
 	t.Run("live publication after historical installation", func(t *testing.T) {
 		local := serviceAtDataDir(t, t.TempDir(), "spec/genesis", "")
 		local.headers = make(chan protocol.SignedHeader, 1)
-		if err := local.install(t.Context(), bundle, nil); err != nil || len(local.headers) != 0 {
+		if err := replayFixture(t.Context(), local, bundle, p2p.PublicationArrival{}); err != nil || len(local.headers) != 0 {
 			t.Fatal("historical replay originated gossip", err)
 		}
 		received := time.Unix(int64(second.Header.Time), 123)
-		if err := local.installReceived(t.Context(), bundle, nil, p2p.PublicationArrival{Received: received}); err != nil || len(local.headers) != 1 || !local.evidence.HeaderReceived.Equal(received) {
+		if err := replayFixture(t.Context(), local, bundle, p2p.PublicationArrival{Received: received}); err != nil || len(local.headers) != 1 || !local.evidence.HeaderReceived.Equal(received) {
 			t.Fatal("timely publication did not announce installed head", err)
 		}
 	})
 	for _, path := range []string{"gossip", "import"} {
 		t.Run(path, func(t *testing.T) {
 			dir := t.TempDir()
-			n, img, err := openNode(dir, "spec/genesis")
+			nChain, img, err := openNode(dir, "spec/genesis")
 			if err != nil {
 				t.Fatal(err)
 			}
-			local := &service{node: n, mu: n.Coordinator(), host: a.host}
+			local := &service{liveChain: nChain, host: a.host}
 			defer func() { _ = local.node.Close() }()
 			send := func(h protocol.SignedHeader) pubsub.ValidationResult {
 				raw, err := protocol.MarshalSSZ(&h)
@@ -177,7 +232,7 @@ func TestUninstalledHeaderConflict(t *testing.T) {
 				if send(second) != pubsub.ValidationIgnore {
 					t.Fatal("second signed result accepted")
 				}
-			} else if err := local.install(t.Context(), bundle, nil); !errors.Is(err, consensus.ErrSafetyHalt) {
+			} else if err := replayFixture(t.Context(), local, bundle, p2p.PublicationArrival{}); !errors.Is(err, consensus.ErrSafetyHalt) {
 				t.Fatalf("import returned %v", err)
 			}
 			restart()

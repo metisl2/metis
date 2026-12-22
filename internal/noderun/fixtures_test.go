@@ -6,15 +6,20 @@ import (
 
 	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/jsonfile"
-	metisnode "github.com/metisl2/metis/node"
+	"github.com/metisl2/metis/p2p"
+	"github.com/metisl2/metis/storage"
 )
+
+func replayFixture(ctx context.Context, s *service, b storage.SignedReplay, a p2p.PublicationArrival) error {
+	return s.withWriter(func(w chainWriter) error { _, err := w.replay(ctx, b, nil, a); return err })
+}
 
 const developmentArtifacts = "contracts/out"
 
-func openNode(dir, sourceDir string) (*metisnode.Node, *genesis.Image, error) {
+func openNode(dir, sourceDir string) (*liveChain, *genesis.Image, error) {
 	return openNodeWithMaterials(context.Background(), dir, sourceDir, developmentArtifacts)
 }
-func openNodeWithMaterials(ctx context.Context, dir, sourceDir, artifacts string) (*metisnode.Node, *genesis.Image, error) {
+func openNodeWithMaterials(ctx context.Context, dir, sourceDir, artifacts string) (*liveChain, *genesis.Image, error) {
 	img, err := genesis.BuildInstalled(sourceDir, artifacts)
 	if err != nil {
 		return nil, nil, err

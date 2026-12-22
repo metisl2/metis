@@ -123,13 +123,16 @@ func (n *Node) resumeProduction(ctx context.Context, validator *rolesigner.Signe
 		if err != nil {
 			return nil, err
 		}
-		// Import compares any signed retry with the pending canonical record and
-		// installs the exact bytes already reserved by the joint commit.
-		if sealed == nil {
-			sealed = raw
-		}
-		if err = n.Import(ctx, sealed); err != nil {
-			return nil, err
+		// The caller installs once. Preserve the exact bytes owned by the
+		// outstanding commit even for an equivalent signature representation.
+		if sealed != nil && !bytes.Equal(sealed, raw) {
+			signed, err := protocol.DecodeRecord(sealed)
+			if err != nil {
+				return nil, err
+			}
+			if err = n.checkConflict(raw, sealed, signed); err != nil {
+				return nil, err
+			}
 		}
 		return raw, nil
 	}
@@ -261,7 +264,7 @@ func (n *Node) ImportLive(ctx context.Context, data []byte, received uint64) err
 	return n.Import(ctx, data)
 }
 
-func (n *Node) round() consensus.Round {
+func (n *workingState) round() consensus.Round {
 	keys := storage.NewPublicKeyStore(n.cl, protocol.NetworkInstanceID(n.image.NetworkInstanceID()))
 	return consensus.Round{
 		Head: n.head, Native: n.native, Image: n.image, Chain: n,
@@ -281,15 +284,15 @@ func (n *Node) verify(ctx context.Context, r *protocol.Record) (transition, erro
 	return n.verifiedTransition(r.BuildContext().PublicationPlan, result)
 }
 
-func (n *Node) verificationRound() consensus.Round {
-	replay := *n
-	parent := *n.native
+func (n *workingState) verificationRound() consensus.Round {
+	round := n.round()
+	parent := *round.Native
 	parent.Tree.Track()
-	replay.native = &parent
-	return replay.round()
+	round.Native = &parent
+	return round
 }
 
-func (n *Node) verifiedTransition(plan common.Hash, result consensus.VerifiedResult) (transition, error) {
+func (n *workingState) verifiedTransition(plan common.Hash, result consensus.VerifiedResult) (transition, error) {
 	anchor, err := n.planned(plan)
 	if err != nil {
 		return transition{}, err

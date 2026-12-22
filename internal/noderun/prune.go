@@ -329,31 +329,37 @@ func (s *service) replayProvenArchiveHeight(ctx context.Context, id peer.ID, cur
 			return cur, nil, err
 		}
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if proof != nil {
-		err = s.node.InstallSignatureRange(ctx, s.proofVerifier, proof, nil)
-	} else {
-		err = s.node.InstallFinalizedRange(ctx, m, nil)
-	}
+	var next metisnode.ArchiveCursor
+	err = s.withWriter(func(w chainWriter) error {
+		_, err := w.apply(func() error {
+			if proof != nil {
+				return s.node.InstallSignatureRange(ctx, s.proofVerifier, proof, nil)
+			}
+			return s.node.InstallFinalizedRange(ctx, m, nil)
+		})
+		if err != nil {
+			return err
+		}
+		view := s.node.History()
+		local, err := view.Records().InstalledReplay(h)
+		if err != nil {
+			return err
+		}
+		if !local.EqualInputs(r) {
+			return errors.New("archive canonical replay differs from installed evidence")
+		}
+		next, _, err = view.AdvanceProvenArchiveCursor(ctx, cur, r, b)
+		if err != nil {
+			return err
+		}
+		head, err := view.Records().InstalledHeadAt(h)
+		if err != nil || next.Head != head {
+			return errors.Join(err, errors.New("archive witness produced different installed state"))
+		}
+		return nil
+	})
 	if err != nil {
 		return cur, nil, err
-	}
-	view := s.node.History()
-	local, err := view.Records().InstalledReplay(h)
-	if err != nil {
-		return cur, nil, err
-	}
-	if !local.EqualInputs(r) {
-		return cur, nil, errors.New("archive canonical replay differs from installed evidence")
-	}
-	next, _, err := view.AdvanceProvenArchiveCursor(ctx, cur, r, b)
-	if err != nil {
-		return cur, nil, err
-	}
-	head, err := view.Records().InstalledHeadAt(h)
-	if err != nil || next.Head != head {
-		return cur, nil, errors.Join(err, errors.New("archive witness produced different installed state"))
 	}
 	return next, r, nil
 }

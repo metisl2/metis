@@ -315,10 +315,11 @@ func TestRecoverPersistedResultWithoutGatewayLease(t *testing.T) {
 	t.Chdir("../..")
 	dir, journal := t.TempDir(), t.TempDir()
 	ctx := t.Context()
-	n, img, err := openNodeWithMaterials(ctx, dir, "spec/genesis", developmentArtifacts)
+	nChain, img, err := openNodeWithMaterials(ctx, dir, "spec/genesis", developmentArtifacts)
 	if err != nil {
 		t.Fatal(err)
 	}
+	n := nChain.node
 	anchor := img.Anchor()
 	facts := l1source.ArchivedFacts{anchor.Finality: anchor}
 	v, err := testkeys.Open(journal, auctionFixtureKey(t, 1).Private, facts)

@@ -109,44 +109,18 @@ type service struct {
 	headerWake             chan struct{}
 	inventoryWake          chan struct{}
 	evidence               publicEvidence
-	mu                     *sync.Mutex
-	node                   *metisnode.Node
-	host                   *p2p.Host
-	signer                 *rolesigner.Signer
-	signerJournal          string
-	roleKey                signing.Key
-	pool                   *txpool.Pool
-	gateways               []peer.AddrInfo
-	history                *p2p.HistoryServer
-	index                  uint64
+	*liveChain
+	host          *p2p.Host
+	signer        *rolesigner.Signer
+	signerJournal string
+	roleKey       signing.Key
+	pool          *txpool.Pool
+	gateways      []peer.AddrInfo
+	history       *p2p.HistoryServer
+	index         uint64
 }
 
-// finishInstall runs before releasing the coordinator. A replay can cover an
-// already installed height, or publish a prefix before reporting an error.
-// Route revocation must also be visible on a halt with no height change.
-func (s *service) finishInstall(before uint64, err error) {
-	after := s.node.Head().H
-	if err == nil || after > before || s.node.Halted() || errors.Is(err, consensus.ErrSafetyHalt) {
-		s.host.Update(s.node.RouteAuthority())
-	}
-	if err == nil || after > before {
-		s.active.Installed(after)
-	}
-	if after > before {
-		s.signalHistory()
-	}
-}
-
-func (s *service) install(ctx context.Context, b storage.SignedReplay, matches func(protocol.ResultHeader) bool) error {
-	return s.installReceived(ctx, b, matches, p2p.PublicationArrival{})
-}
-
-func (s *service) installReceived(ctx context.Context, b storage.SignedReplay, matches func(protocol.ResultHeader) bool, arrival p2p.PublicationArrival) error {
-	before := s.node.Head().H
-	observed, err := s.active.Observed(before + 1)
-	if err != nil {
-		return err
-	}
+func (s chainWriter) replay(ctx context.Context, b storage.SignedReplay, matches func(protocol.ResultHeader) bool, arrival p2p.PublicationArrival) (installResult, error) {
 	var first time.Time
 	var retain func(protocol.SignedHeader) error
 	if !arrival.Received.IsZero() && s.headers != nil {
@@ -156,21 +130,28 @@ func (s *service) installReceived(ctx context.Context, b storage.SignedReplay, m
 			return err
 		}
 	}
-	signed, err := s.node.ReplaySigned(ctx, b, matches, s.signer, observed, retain)
-	s.finishInstall(before, err)
+	var signed protocol.SignedHeader
+	result, err := s.apply(func() error {
+		observed, err := s.active.Observed(s.node.Head().H + 1)
+		if err != nil {
+			return err
+		}
+		signed, err = s.node.ReplaySigned(ctx, b, matches, s.signer, observed, retain)
+		return err
+	})
 	if errors.Is(err, metisnode.ErrInvalidSignedReplay) {
-		return p2p.ErrInvalidBundle
+		return result, p2p.ErrInvalidBundle
 	}
 	if err != nil {
-		return err
+		return result, err
 	}
 	// History may already have installed this height before the publication.
-	if retain != nil && signed.Header.Height == s.node.Head().H {
+	if retain != nil && signed.Header.Height == result.After.H {
 		if err := s.checkLiveHeader(signed, first); err != nil {
 			if errors.Is(err, consensus.ErrReceiptTime) {
-				return nil
+				return result, nil
 			}
-			return err
+			return result, err
 		}
 		select {
 		case s.headers <- signed:
@@ -180,7 +161,7 @@ func (s *service) installReceived(ctx context.Context, b storage.SignedReplay, m
 			}
 		}
 	}
-	return nil
+	return result, nil
 }
 
 func (s *service) verifyValidator(id peer.ID, route protocol.SignedRoute) error {
@@ -221,12 +202,13 @@ func (s *service) handlers(ctx context.Context, gateway bool) {
 		}
 		s.host.ServeRecovery(s.recoverDecision)
 		s.host.ServePublication(ctx, s.mesh, func(ctx context.Context, p peer.ID, msg *p2p.ReplayPublication, arrival p2p.PublicationArrival) error {
-			s.mu.Lock()
-			defer s.mu.Unlock()
-			if err := s.verifyValidator(p, msg.Route); err != nil {
+			return s.withWriter(func(w chainWriter) error {
+				if err := s.verifyValidator(p, msg.Route); err != nil {
+					return err
+				}
+				_, err := w.replay(ctx, msg.Replay, nil, arrival)
 				return err
-			}
-			return s.installReceived(ctx, msg.Replay, nil, arrival)
+			})
 		})
 	} else if s.observer {
 		return
@@ -358,19 +340,16 @@ func (s *service) historyStep(ctx context.Context, g peer.AddrInfo, remote proto
 		return false, nil
 	}
 	return s.host.SyncHistory(ctx, g.ID, remote, s, tryRange, func(ctx context.Context, height uint64, b storage.SignedReplay) error {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		if err := s.admitStep(ctx, height); err != nil {
+		return s.withWriter(func(w chainWriter) error {
+			if err := s.admitStep(ctx, height); err != nil {
+				return err
+			}
+			result, err := w.replay(ctx, b, func(header protocol.ResultHeader) bool { return header.Height == height }, p2p.PublicationArrival{})
+			if err == nil && result.advanced() {
+				s.setProgress(syncProgress{State: syncingHistory, Source: g.ID})
+			}
 			return err
-		}
-		before := s.node.Head().H
-		if err := s.install(ctx, b, func(header protocol.ResultHeader) bool { return header.Height == height }); err != nil {
-			return err
-		}
-		if height > before {
-			s.setProgress(syncProgress{State: syncingHistory, Source: g.ID})
-		}
-		return nil
+		})
 	}, destination, publication)
 }
 

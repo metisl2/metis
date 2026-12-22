@@ -80,7 +80,7 @@ func (n *History) VerifyStateCheckpoint(trust chainsnapshot.Trust, reg checkpoin
 
 // StateRotation owns a private state pair until the coordinator publishes it.
 type StateRotation struct {
-	working  *Node
+	working  *installer
 	snapshot durableSnapshot
 	dir      string
 	parent   protocol.Head
@@ -112,7 +112,7 @@ func (n *History) PrepareStateRotation(ctx context.Context, trust chainsnapshot.
 	backend := *n.installedBackend
 	backend.stateDB, backend.trie, backend.stateDir = db, td, dir
 	backend.db = elstate.NewDatabase(td, n.code)
-	job.working = &Node{
+	job.working = &installer{
 		installedBackend: &backend,
 		frozen:           n.image.FrozenExecution(), verified: make(map[common.Hash]l1source.Anchor),
 	}
@@ -167,7 +167,7 @@ func (r *StateRotation) replay(ctx context.Context, target protocol.Head) error 
 	return n.stateDB.SyncKeyValue()
 }
 
-func (n *Node) replayStateRotationRecord(ctx context.Context) error {
+func (n *installer) replayStateRotationRecord(ctx context.Context) error {
 	h := n.head.H + 1
 	next, _, err := n.verifyStoredTransition(ctx, h)
 	if err != nil {

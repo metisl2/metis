@@ -882,8 +882,8 @@ func TestInterruptedCommit(t *testing.T) {
 			if n.Head() != wantHead || err != nil || !bytes.Equal(raw, want) {
 				t.Fatalf("recovered head/record mismatch: %v", err)
 			}
-			parent.Coordinator().Lock()
-			defer parent.Coordinator().Unlock()
+			parent.runtime.coordinator.Lock()
+			defer parent.runtime.coordinator.Unlock()
 			if got, err := parent.VerifyWitness(t.Context(), raw, w); err != nil || got != wantHead {
 				t.Fatalf("recovered witness: head %v, error %v", got, err)
 			}

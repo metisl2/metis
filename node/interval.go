@@ -69,7 +69,7 @@ func replayInterval[T any](ctx context.Context, n *Node, b storage.ReplayBundle,
 	if r.Header.Height != n.head.H+1 || protocol.CommitResult(r.Header.Kind) != protocol.Normal {
 		return nil, errors.New("expected next NORMAL")
 	}
-	if err := n.prepareReplaySource(b.Source, r.BuildContext().PublicationPlan); err != nil {
+	if err := n.prepareReplaySource(b.Source, r.BuildContext().PublicationPlan, n.haltSource); err != nil {
 		return nil, err
 	}
 	defer func() { n.replaySource = nil }()

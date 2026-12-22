@@ -143,31 +143,30 @@ func (s *service) checkLiveHeader(h protocol.SignedHeader, first time.Time) erro
 
 // The sync coordinator holds the node lock across installation and evidence publication.
 func (s *service) installPublicHeader(ctx context.Context, id peer.ID, h protocol.SignedHeader, b storage.SignedReplay) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err := s.admitStep(ctx, h.Header.Height); err != nil {
-		return err
-	}
-	before := s.node.Head().H
-	err := s.install(ctx, b, func(header protocol.ResultHeader) bool { return header == h.Header })
-	if err == nil && s.node.Head().H > before {
-		if step, _ := ctx.Value(stepKey{}).(*historyStep); step != nil && s.syncer.active == step {
-			step.parent = s.node.Head()
+	return s.withWriter(func(w chainWriter) error {
+		if err := s.admitStep(ctx, h.Header.Height); err != nil {
+			return err
 		}
-		if s.evidence.HistoryPeer != id.String() {
-			telemetry.Log(ctx, slog.LevelInfo, "history source changed", "height", h.Header.Height)
-		}
-		s.setProgress(syncProgress{syncingHistory, id, ""})
+		result, err := w.replay(ctx, b, func(header protocol.ResultHeader) bool { return header == h.Header }, p2p.PublicationArrival{})
+		if err == nil && result.advanced() {
+			if step, _ := ctx.Value(stepKey{}).(*historyStep); step != nil && s.syncer.active == step {
+				step.parent = result.After
+			}
+			if s.evidence.HistoryPeer != id.String() {
+				telemetry.Log(ctx, slog.LevelInfo, "history source changed", "height", h.Header.Height)
+			}
+			s.setProgress(syncProgress{syncingHistory, id, ""})
 
-		s.evidence.HistoryPeer = id.String()
-		if h.Header.Height == 1 {
-			s.evidence.FirstSource = id.String()
+			s.evidence.HistoryPeer = id.String()
+			if h.Header.Height == 1 {
+				s.evidence.FirstSource = id.String()
+			}
+			if s.evidence.FirstSource == id.String() && s.evidence.FirstSourceThrough+1 == h.Header.Height {
+				s.evidence.FirstSourceThrough = h.Header.Height
+			}
 		}
-		if s.evidence.FirstSource == id.String() && s.evidence.FirstSourceThrough+1 == h.Header.Height {
-			s.evidence.FirstSourceThrough = h.Header.Height
-		}
-	}
-	return err
+		return err
+	})
 }
 
 func (s *service) refreshPublicHistory(ctx context.Context, id peer.ID) (bool, error) {

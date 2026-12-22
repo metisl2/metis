@@ -143,19 +143,22 @@ func (s *service) publishStateRotation(ctx context.Context, job *metisnode.State
 		return err
 	}
 	defer s.stateGeneration.Release(stateWriterWeight)
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	current, err := s.node.History().Records().InstalledHeadAt(target.H)
-	if err != nil || current != target {
-		return errors.Join(err, errors.New("installed recovery target changed before state rotation"))
-	}
-	publish := func() (func() error, error) { return s.node.PublishStateRotation(ctx, job) }
-	if s.pool != nil {
-		return s.pool.SwitchState(publish)
-	}
-	cleanup, err := publish()
-	if cleanup != nil {
-		err = errors.Join(err, cleanup())
-	}
-	return err
+	return s.withWriter(func(w chainWriter) error {
+		current, err := s.node.History().Records().InstalledHeadAt(target.H)
+		if err != nil || current != target {
+			return errors.Join(err, errors.New("installed recovery target changed before state rotation"))
+		}
+		publish := func() (func() error, error) { return s.node.PublishStateRotation(ctx, job) }
+		_, err = w.apply(func() error {
+			if s.pool != nil {
+				return s.pool.SwitchState(publish)
+			}
+			cleanup, err := publish()
+			if cleanup != nil {
+				err = errors.Join(err, cleanup())
+			}
+			return err
+		})
+		return err
+	})
 }

@@ -20,7 +20,7 @@ import (
 	"github.com/metisl2/metis/storage"
 )
 
-func (n *Node) encodeWitness(el *stateless.Witness, next *state.BidState) ([]byte, error) {
+func (n *installer) encodeWitness(el *stateless.Witness, next *state.BidState) ([]byte, error) {
 	parent, err := n.native.WitnessParent(next)
 	if err != nil {
 		return nil, err
@@ -110,7 +110,7 @@ func (n *History) GenesisArchiveCursor() ArchiveCursor {
 }
 
 // CurrentArchiveCursor returns the verified inputs at the current recovery head.
-func (n *Node) CurrentArchiveCursor() ArchiveCursor {
+func (n *workingState) CurrentArchiveCursor() ArchiveCursor {
 	return ArchiveCursor{n.head, n.source.parent, n.source.applied, n.frozen.OriginStorageRoot}
 }
 
@@ -187,7 +187,7 @@ type nativeSnapshot struct {
 	Proof  state.Frontier
 }
 
-func (n *Node) storeNative(s state.BidState) error {
+func (n *installer) storeNative(s state.BidState) error {
 	s, err := s.WitnessParent(nil)
 	if err != nil {
 		return err

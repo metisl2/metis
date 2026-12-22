@@ -924,10 +924,11 @@ func TestRestartRestoresObservedSyncTarget(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	n, _, err := openNodeWithMaterials(ctx, dir, "spec/genesis", developmentArtifacts)
+	nChain, _, err := openNodeWithMaterials(ctx, dir, "spec/genesis", developmentArtifacts)
 	if err != nil {
 		t.Fatal(err)
 	}
+	n := nChain.node
 	if err = errors.Join(n.ObserveNextHeader(signed, nil), n.Close()); err != nil {
 		t.Fatal(err)
 	}

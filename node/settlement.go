@@ -32,8 +32,8 @@ func (h *History) PublishedSettlement() *SettlementSample { return h.settlementS
 
 // PublishSettlement installs an immutable view from the local L1 verifier.
 func (n *Node) PublishSettlement(view protocol.SettlementFacts) error {
-	n.Coordinator().Lock()
-	defer n.Coordinator().Unlock()
+	n.runtime.coordinator.Lock()
+	defer n.runtime.coordinator.Unlock()
 	history := *n.runtime.published.Load()
 	projected, err := n.projectUnderCoordinator(history, view)
 	if err != nil {
@@ -256,8 +256,8 @@ func (n *History) haltOnSettlementConflict(view protocol.SettlementFacts) error 
 // A conflict at a published height remains a conflict as the installed history
 // extends. Serialize the halt with live installation and signing.
 func (n *Node) persistSettlementConflict(raw []byte) error {
-	n.Coordinator().Lock()
-	defer n.Coordinator().Unlock()
+	n.runtime.coordinator.Lock()
+	defer n.runtime.coordinator.Unlock()
 	return n.haltOnConflict(raw)
 }
 

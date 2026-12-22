@@ -20,6 +20,7 @@ import (
 
 	"github.com/metisl2/metis/internal/jsonfile"
 	"github.com/metisl2/metis/l1source"
+	"github.com/metisl2/metis/p2p"
 	metisrpc "github.com/metisl2/metis/rpc"
 	"github.com/metisl2/metis/txpool"
 )
@@ -131,9 +132,7 @@ func TestSettlementWithoutBlobAccess(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		lagging.mu.Lock()
-		err = lagging.install(t.Context(), bundle, nil)
-		lagging.mu.Unlock()
+		err = replayFixture(t.Context(), lagging, bundle, p2p.PublicationArrival{})
 		if err != nil {
 			t.Fatal(err)
 		}

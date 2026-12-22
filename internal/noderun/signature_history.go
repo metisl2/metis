@@ -206,34 +206,33 @@ func (s *service) installDownloadedHistory(ctx context.Context, from peer.ID, pa
 		return err
 	}
 	defer s.stateGeneration.Release(stateWriterWeight)
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err := s.admitStep(ctx, parent.H+1); err != nil {
-		return err
-	}
-	if s.node.Head() != parent || s.stopping {
-		return errors.New("signature sync parent or signing role changed")
-	}
-	var err error
-	install := func() error {
-		if m != nil {
-			return s.node.InstallFinalizedRange(ctx, m, load)
-		}
-		return s.node.InstallSignatureRange(ctx, s.proofVerifier, a, load)
-	}
-	if s.signer != nil {
-		if err := s.revokeOnHalt(s.node.CheckSigningHistory(s.signer)); err != nil {
+	return s.withWriter(func(w chainWriter) error {
+		if err := s.admitStep(ctx, parent.H+1); err != nil {
 			return err
 		}
-		err = s.signer.InstallIdleRange(parent.H+1, end, install)
-	} else {
-		err = install()
-	}
-	s.finishInstall(parent.H, err)
-	if err == nil {
-		s.setProgress(syncProgress{syncingHistory, from, ""})
-	}
-	return err
+		if s.node.Head() != parent || s.stopping {
+			return errors.New("signature sync parent or signing role changed")
+		}
+		install := func() error {
+			if m != nil {
+				return s.node.InstallFinalizedRange(ctx, m, load)
+			}
+			return s.node.InstallSignatureRange(ctx, s.proofVerifier, a, load)
+		}
+		_, err := w.apply(func() error {
+			if s.signer == nil {
+				return install()
+			}
+			if err := s.node.CheckSigningHistory(s.signer); err != nil {
+				return err
+			}
+			return s.signer.InstallIdleRange(parent.H+1, end, install)
+		})
+		if err == nil {
+			s.setProgress(syncProgress{syncingHistory, from, ""})
+		}
+		return err
+	})
 }
 
 // The record and auxiliary material may come from different peers. Header

@@ -25,7 +25,7 @@ type replaySource struct {
 	history l1source.History
 }
 
-func (n *Node) prepareReplaySource(raw []byte, target common.Hash) error {
+func (n *workingState) prepareReplaySource(raw []byte, target common.Hash, halt func(*l1source.History) error) error {
 	if len(raw) == 0 {
 		return nil
 	}
@@ -33,7 +33,7 @@ func (n *Node) prepareReplaySource(raw []byte, target common.Hash) error {
 	if err := json.Unmarshal(raw, &h); err != nil {
 		return err
 	}
-	source, err := n.verifySourceHistory(&h, target)
+	source, err := n.verifySourceHistory(&h, target, halt)
 	if err != nil {
 		return err
 	}
@@ -45,7 +45,7 @@ func (n *Node) prepareReplaySource(raw []byte, target common.Hash) error {
 			if errors.Is(err, l1source.ErrFinalityConflict) {
 				proof, readErr := n.l1Archive.Conflict()
 				if proof != nil {
-					return errors.Join(err, n.haltSource(proof))
+					return errors.Join(err, halt(proof))
 				}
 				return errors.Join(err, readErr)
 			}
@@ -83,7 +83,7 @@ func (n *Node) ReplaySigned(ctx context.Context, b storage.SignedReplay, matches
 	if r.Header.Height != n.head.H+1 {
 		return signed, errors.New("nonconsecutive history")
 	}
-	if err := n.prepareReplaySource(b.Source, r.BuildContext().PublicationPlan); err != nil {
+	if err := n.prepareReplaySource(b.Source, r.BuildContext().PublicationPlan, n.haltSource); err != nil {
 		return signed, err
 	}
 	defer func() { n.replaySource = nil }()
@@ -119,7 +119,7 @@ func (n *Node) ReplayBundle(ctx context.Context, b storage.ReplayBundle, signer 
 }
 
 func (n *Node) replayNext(ctx context.Context, b storage.ReplayBundle, r *protocol.Record, signer *rolesigner.Signer, observed *protocol.PublicAuction) error {
-	if err := n.prepareReplaySource(b.Source, r.BuildContext().PublicationPlan); err != nil {
+	if err := n.prepareReplaySource(b.Source, r.BuildContext().PublicationPlan, n.haltSource); err != nil {
 		return err
 	}
 	defer func() { n.replaySource = nil }()

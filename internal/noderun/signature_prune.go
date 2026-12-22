@@ -118,33 +118,33 @@ func (s *service) reclaimSignatures(ctx context.Context, view *node.History, p n
 	}
 	var changed, compaction, retired bool
 	reclaim := func() error {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		if s.node.Halted() || s.stopping || ctx.Err() != nil {
-			return errors.New("signature maintenance stopped")
-		}
-		h := s.node.Head().H
-		if h < m.EndHeight || h-m.EndHeight < s.retention.SignatureHistory {
-			return errors.New("signature retention window changed")
-		}
-		if err := attach(); err != nil {
-			return err
-		}
-		if err := s.checkSignatureDuties(coverage); err != nil {
-			return err
-		}
-		var gc, retirement error
-		if p.Through < m.EndHeight {
-			gc = s.node.PruneSignatureBatch(ctx, coverage, s.retention.SignatureHistory)
-			changed = gc == nil
-			compaction = changed
-		}
-		if s.signer != nil && s.signer.RetiredThrough() < m.EndHeight && !s.node.Halted() {
-			retirement = s.node.ReconcileSigningBatch(s.signer, coverage, s.retention.SignatureHistory, true)
-			retired = retirement == nil
-			changed = changed || retired
-		}
-		return errors.Join(gc, retirement)
+		return s.withWriter(func(w chainWriter) error {
+			if s.node.Halted() || s.stopping || ctx.Err() != nil {
+				return errors.New("signature maintenance stopped")
+			}
+			h := s.node.Head().H
+			if h < m.EndHeight || h-m.EndHeight < s.retention.SignatureHistory {
+				return errors.New("signature retention window changed")
+			}
+			if _, err := w.apply(attach); err != nil {
+				return err
+			}
+			if err := s.checkSignatureDuties(coverage); err != nil {
+				return err
+			}
+			var gc, retirement error
+			if p.Through < m.EndHeight {
+				gc = s.node.PruneSignatureBatch(ctx, coverage, s.retention.SignatureHistory)
+				changed = gc == nil
+				compaction = changed
+			}
+			if s.signer != nil && s.signer.RetiredThrough() < m.EndHeight && !s.node.Halted() {
+				retirement = s.node.ReconcileSigningBatch(s.signer, coverage, s.retention.SignatureHistory, true)
+				retired = retirement == nil
+				changed = changed || retired
+			}
+			return errors.Join(gc, retirement)
+		})
 	}
 	if s.history == nil {
 		err = reclaim()

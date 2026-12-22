@@ -101,10 +101,11 @@ func serviceAtGenesis(t *testing.T, sourceDir, mode string) *service {
 
 func serviceAtDataDir(t *testing.T, dir, sourceDir, mode string) *service {
 	t.Helper()
-	n, img, err := openNodeWithMaterials(t.Context(), dir, sourceDir, developmentArtifacts)
+	nChain, img, err := openNodeWithMaterials(t.Context(), dir, sourceDir, developmentArtifacts)
 	if err != nil {
 		t.Fatal(err)
 	}
+	n := nChain.node
 	t.Cleanup(func() { _ = n.Close() })
 	key, _, err := lpcrypto.GenerateEd25519Key(rand.Reader)
 	if err != nil {
@@ -121,7 +122,7 @@ func serviceAtDataDir(t *testing.T, dir, sourceDir, mode string) *service {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = h.Close() })
-	return &service{dataDir: dir, observer: mode != "", retention: historySettings{Mode: mode}, node: n, mu: n.Coordinator(), stateGeneration: newStateGeneration(), host: h, image: img}
+	return &service{dataDir: dir, observer: mode != "", retention: historySettings{Mode: mode}, liveChain: nChain, stateGeneration: newStateGeneration(), host: h, image: img}
 }
 
 func TestOpenCatchesUpThroughSecondGateway(t *testing.T) {

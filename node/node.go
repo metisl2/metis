@@ -86,32 +86,54 @@ type nodeRuntime struct {
 	keyRevealCounts     map[uint64]int
 	preferredKeyReveals map[uint64]protocol.KeyRevealCommitment
 	keyRevealsPrunedAt  uint64
-	coordinator         sync.Mutex
+	coordinator         *Coordinator
 	published           atomic.Pointer[History]
 	logIndex            atomic.Pointer[filtermaps.FilterMaps]
 	logDisabled         atomic.Bool
 }
 
-// Node's working state is driven serially by its in-process coordinator.
-type Node struct {
-	replayEvidence   retainedRange
-	replaySource     *replaySource
-	l1Archive        *l1source.Archive
-	l1AnchorMaturity time.Duration
+// workingState owns one replay cursor. It has no publication pointer,
+// signing state, notification hooks or installation methods.
+type workingState struct {
 	installedView
-	runtime *nodeRuntime
-	source  sourceState
-	frozen  execution.NormalContext
+	source         sourceState
+	frozen         execution.NormalContext
+	replayEvidence retainedRange
+	replaySource   *replaySource
+	verified       map[common.Hash]l1source.Anchor
+	l1Archive      *l1source.Archive
+}
+
+// fork shares the append-only readers and immutable parent. L1 observations
+// are scoped to the working parent and must not leak into sibling previews.
+func (w *workingState) fork() workingState {
+	return workingState{
+		installedView: History{installedState: w.installedState, installedBackend: w.installedBackend},
+		source:        w.source, frozen: w.frozen, verified: maps.Clone(w.verified), l1Archive: w.l1Archive,
+	}
+}
+
+// An installer can advance durable state without publishing a new head.
+// Single-record and range commits have distinct recovery journals.
+type installer struct {
+	workingState
+	afterSync func(string)
+}
+
+// Node alone publishes the committed state and coordinates live duties.
+type Node struct {
+	installer
+	runtime          *nodeRuntime
+	l1AnchorMaturity time.Duration
+	observed         *protocol.SignedHeader
 	// OnExecutionHead receives the newly visible interval (previous, current]
 	// under the coordinator, once per atomic execution advance.
 	OnExecutionHead func(previous, current uint64)
-	verified        map[common.Hash]l1source.Anchor
-	observed        *protocol.SignedHeader
-	afterSync       func(string)
 }
 
-// Coordinator serializes live node writes, including settlement conflict handling.
-func (n *Node) Coordinator() *sync.Mutex { return &n.runtime.coordinator }
+// Coordinator is owned by the online runtime. Settlement, log indexing and
+// block installation use the same critical section for a live chain.
+type Coordinator struct{ sync.Mutex }
 
 // History loads the latest published view without taking the coordinator.
 func (n *Node) History() *History {
@@ -225,10 +247,15 @@ func OpenNode(dir string, image *genesis.Image) (*Node, error) {
 
 // OpenNodeContext includes startup WAL replay in the caller's cancellation and telemetry scope.
 func OpenNodeContext(ctx context.Context, dir string, image *genesis.Image) (*Node, error) {
-	return openNode(ctx, dir, image, false)
+	return new(Coordinator).Open(ctx, dir, image)
 }
 
-func openNode(ctx context.Context, dir string, image *genesis.Image, readOnlyExecution bool) (*Node, error) {
+// Open binds this node to the runtime coordinator before WAL recovery.
+func (c *Coordinator) Open(ctx context.Context, dir string, image *genesis.Image) (*Node, error) {
+	return c.openNode(ctx, dir, image, false)
+}
+
+func (c *Coordinator) openNode(ctx context.Context, dir string, image *genesis.Image, readOnlyExecution bool) (*Node, error) {
 	if err := image.VerifyBase(dir); err != nil {
 		return nil, err
 	}
@@ -254,21 +281,21 @@ func openNode(ctx context.Context, dir string, image *genesis.Image, readOnlyExe
 	if err != nil {
 		return nil, errors.Join(err, el.Close(), cl.Close())
 	}
-	n, err := loadNodeState(ctx, image, cl, el, stateDB, trieDB, stateDir)
+	n, err := c.loadNodeState(ctx, image, cl, el, stateDB, trieDB, stateDir)
 	if err == nil {
 		n.discardInactiveStateDirectories()
 	}
 	return n, err
 }
 
-func loadNodeState(ctx context.Context, image *genesis.Image, cl *pebble.Database, el ethdb.Database, stateDB ethdb.Database, trieDB *triedb.Database, stateDir string) (*Node, error) {
+func (c *Coordinator) loadNodeState(ctx context.Context, image *genesis.Image, cl *pebble.Database, el ethdb.Database, stateDB ethdb.Database, trieDB *triedb.Database, stateDir string) (*Node, error) {
 	frozen := image.FrozenExecution()
 	backend := &installedBackend{
 		cl: cl, el: el, stateDB: stateDB, trie: trieDB, stateDir: stateDir, image: image, config: image.RuntimeChainConfig(), outboxDomain: frozen.OutboxDomain,
 	}
 	n := &Node{
 		installedBackend: backend,
-		runtime:          &nodeRuntime{metrics: telemetry.From(ctx)}, frozen: frozen, verified: make(map[common.Hash]l1source.Anchor),
+		runtime:          &nodeRuntime{coordinator: c, metrics: telemetry.From(ctx)}, frozen: frozen, verified: make(map[common.Hash]l1source.Anchor),
 	}
 	n.settlement = settlementBackend{new(atomic.Pointer[protocol.SettlementFacts]), n.persistSettlementConflict}
 	n.source = sourceState{image.Anchor(), n.image.GenesisAnchorRoot(), n.image.GenesisAnchorRoot()}
@@ -404,7 +431,7 @@ func (n *Node) rewindPendingPathState(ctx context.Context, data []byte) error {
 	return nil
 }
 
-func (n *Node) durablePathRoot() common.Hash {
+func (n *installer) durablePathRoot() common.Hash {
 	if node := rawdb.ReadAccountTrieNode(n.stateDB, nil); len(node) != 0 {
 		return crypto.Keccak256Hash(node)
 	}
@@ -514,7 +541,7 @@ func (n *Node) prepareRecord(data []byte, plan, executionRoot common.Hash) error
 	return storage.PrepareRecord(n.cl, rows, data, executionRoot)
 }
 
-func (n *Node) retainReplaySource(rows ethdb.Batch, plan common.Hash) error {
+func (n *installer) retainReplaySource(rows ethdb.Batch, plan common.Hash) error {
 	if plan == n.source.parentRoot {
 		return nil
 	}
@@ -534,7 +561,7 @@ func (n *Node) retainReplaySource(rows ethdb.Batch, plan common.Hash) error {
 	return rows.Put(key, raw)
 }
 
-func (n *Node) installExecution(next transition) error {
+func (n *installer) installExecution(next transition) error {
 	c := next.candidate
 	if next.head.E == n.head.E {
 		if next.head.ExecutionHash != n.head.ExecutionHash || next.head.ExecutionRoot != n.head.ExecutionRoot {
@@ -558,7 +585,7 @@ func (n *Node) installExecution(next transition) error {
 	return nil
 }
 
-func (n *Node) commitExecutionState(c *execution.Candidate) error {
+func (n *installer) commitExecutionState(c *execution.Candidate) error {
 	b := c.Block
 	if b.Root() != n.head.ExecutionRoot {
 		// An interrupted installation can leave the signed successor's
@@ -590,7 +617,7 @@ func (n *Node) commitExecutionState(c *execution.Candidate) error {
 	return n.stateDB.SyncKeyValue()
 }
 
-func (n *Node) checkInstalled(h protocol.Head) error {
+func (n *installer) checkInstalled(h protocol.Head) error {
 	b := storage.ReadExecutionHeader(n.el, h.ExecutionHash, h.E)
 	if b == nil || b.Root != h.ExecutionRoot {
 		return errors.New("missing installed execution header")
@@ -632,7 +659,7 @@ func (n *History) NativeAtHead(h protocol.Head) (state.BidState, error) {
 	return (&consensus.Witness{Parent: h, NativeValues: native.Values, Proof: native.Proof}).NativeParent(n.image)
 }
 
-func (n *Node) archiveVaultFlows(rows ethdb.KeyValueWriter, c *execution.Candidate) error {
+func (n *installer) archiveVaultFlows(rows ethdb.KeyValueWriter, c *execution.Candidate) error {
 	before, err := n.openExecutionState(n.head.ExecutionRoot)
 	if err != nil {
 		return err
@@ -652,7 +679,7 @@ func (n *Node) archiveVaultFlows(rows ethdb.KeyValueWriter, c *execution.Candida
 	return rows.Put(storage.VaultFlowKey(c.Block.Hash()), raw)
 }
 
-func (n *Node) archiveTransition(next transition, plan common.Hash, replay *protocol.ReplayRecord, signed *protocol.Record, intent *rangeInstallIntent) error {
+func (n *installer) archiveTransition(next transition, plan common.Hash, replay *protocol.ReplayRecord, signed *protocol.Record, intent *rangeInstallIntent) error {
 	var elWitness *stateless.Witness
 	if next.candidate != nil {
 		elWitness = next.candidate.Witness
@@ -721,7 +748,7 @@ func (n *Node) archiveTransition(next transition, plan common.Hash, replay *prot
 	return n.cl.SyncKeyValue()
 }
 
-func (n *Node) archiveRecordSource(rows ethdb.Batch, next transition, plan common.Hash) error {
+func (n *installer) archiveRecordSource(rows ethdb.Batch, next transition, plan common.Hash) error {
 	if plan != n.source.parentRoot {
 		if err := n.retainReplaySource(rows, plan); err != nil {
 			return err
@@ -743,10 +770,6 @@ func (n *Node) archiveRecordSource(rows ethdb.Batch, next transition, plan commo
 }
 
 func (n *Node) publish(next transition, plan common.Hash, replay *protocol.ReplayRecord, signed *protocol.Record) error {
-	encoded, err := protocol.MarshalSSZ(&next.head)
-	if err != nil {
-		return err
-	}
 	if err := n.archiveTransition(next, plan, replay, signed, nil); err != nil {
 		return err
 	}
@@ -756,21 +779,21 @@ func (n *Node) publish(next transition, plan common.Hash, replay *protocol.Repla
 	if rawdb.ReadHeadBlockHash(n.el) != next.head.ExecutionHash || rawdb.ReadHeadHeaderHash(n.el) != next.head.ExecutionHash {
 		return errors.New("installed execution tip differs from successor")
 	}
-	if err = n.checkInstalled(next.head); err != nil {
+	if err := n.checkInstalled(next.head); err != nil {
 		return err
 	}
 	rows := n.cl.NewBatch()
 	defer rows.Close()
-	if err = n.carrySource(next, rows); err != nil {
+	if err := n.carrySource(next, rows); err != nil {
 		return err
 	}
-	if err = storage.PublishHead(n.cl, rows, encoded, next.head.H, next.head.BlockID, n.observed != nil); err != nil {
+	if err := storage.PublishRecord(n.cl, rows, next.head); err != nil {
 		return err
 	}
 	n.observed = nil
 	next.native.Tree.EndTrace()
 	n.advance(next)
-	err = n.publishAdvance()
+	err := n.publishAdvance()
 	if n.afterSync != nil {
 		n.afterSync("published")
 	}
@@ -797,7 +820,7 @@ func (n *Node) PreExecuteNormal(ctx context.Context, o *protocol.Open, index uin
 	return n.round().PreExecuteNormal(ctx, o, index, input, witnesses...)
 }
 
-func (n *Node) openCandidateState(root common.Hash) (*elstate.StateDB, error) {
+func (n *workingState) openCandidateState(root common.Hash) (*elstate.StateDB, error) {
 	db, err := elstate.New(root, n.db)
 	if err != nil {
 		// Restore and historical replays execute without committing.
@@ -837,7 +860,7 @@ func (n *Node) restoreHead() error {
 	return nil
 }
 
-func (n *Node) daPrice() uint64 {
+func (n *workingState) daPrice() uint64 {
 	return n.round().DAPrice()
 }
 
@@ -845,7 +868,7 @@ func (n *Node) frozenExecution() execution.NormalContext {
 	return n.round().FrozenExecution()
 }
 
-func (n *Node) replayTo(ctx context.Context, height uint64, observe func(*protocol.ReplayRecord, transition)) error {
+func (n *workingState) replayTo(ctx context.Context, height uint64, observe func(*protocol.ReplayRecord, transition)) error {
 	for n.head.H < height {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -883,7 +906,7 @@ func copyNativeRoles(native state.BidState) state.BidState {
 	return native
 }
 
-func (n *History) replayedNode(ctx context.Context, height uint64) (_ *Node, retErr error) {
+func (n *History) replayedNode(ctx context.Context, height uint64) (_ *workingState, retErr error) {
 	if n.base != nil && height < n.base.Head.H {
 		return nil, execution.HistoryUnavailable("CL ledger", "H", n.base.Head.H)
 	}
@@ -905,7 +928,7 @@ func (n *History) replayedNode(ctx context.Context, height uint64) (_ *Node, ret
 	if err != nil {
 		return nil, err
 	}
-	replay := &Node{
+	replay := &workingState{
 		head: n.Records().GenesisHead(), native: &native, installedBackend: &backend,
 		frozen: n.image.FrozenExecution(), source: sourceState{n.image.Anchor(), n.image.GenesisAnchorRoot(), n.image.GenesisAnchorRoot()},
 		verified: make(map[common.Hash]l1source.Anchor),

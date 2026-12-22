@@ -354,7 +354,7 @@ func TestSigningNodeWitnessEviction(t *testing.T) {
 	if err := s.node.Close(); err != nil {
 		t.Fatal(err)
 	}
-	reopened, err := node.OpenNode(s.dataDir, s.image)
+	reopened, err := s.mu.Open(t.Context(), s.dataDir, s.image)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -377,7 +377,7 @@ func TestSigningNodeWitnessEviction(t *testing.T) {
 	if err := reopened.CheckSigningHistory(s.signer); err != nil {
 		t.Fatalf("signer history after Witness eviction: %v", err)
 	}
-	s.node, s.mu = reopened, reopened.Coordinator()
+	s.node = reopened
 	if err := s.bootstrap(t.Context(), fixture, 3); err != nil {
 		t.Fatal(err)
 	}

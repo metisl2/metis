@@ -32,10 +32,11 @@ func TestMigrationNodeStartup(t *testing.T) {
 	if err := o.Close(); err != nil {
 		t.Fatal(err)
 	}
-	node, _, err := openNodeWithMaterials(t.Context(), dir, network, artifacts)
+	nodeChain, _, err := openNodeWithMaterials(t.Context(), dir, network, artifacts)
 	if err != nil {
 		t.Fatal(err)
 	}
+	node := nodeChain.node
 	head := node.Head()
 	if err := node.Close(); err != nil {
 		t.Fatal(err)

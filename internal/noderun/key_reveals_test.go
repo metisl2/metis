@@ -49,10 +49,11 @@ func TestKeyRevealPropagation(t *testing.T) {
 	good := serviceAtGenesis(t, genesisDir, "")
 	gateways := []peer.AddrInfo{{ID: bad.host.ID(), Addrs: bad.host.Addrs()}, {ID: good.host.ID(), Addrs: good.host.Addrs()}}
 	core := func() *service {
-		n, _, err := openNodeWithMaterials(ctx, t.TempDir(), genesisDir, developmentArtifacts)
+		nChain, _, err := openNodeWithMaterials(ctx, t.TempDir(), genesisDir, developmentArtifacts)
 		if err != nil {
 			t.Fatal(err)
 		}
+		n := nChain.node
 		t.Cleanup(func() { _ = n.Close() })
 		key, _, err := lpcrypto.GenerateEd25519Key(rand.Reader)
 		if err != nil {
@@ -63,7 +64,7 @@ func TestKeyRevealPropagation(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { _ = h.Close() })
-		return &service{node: n, mu: n.Coordinator(), host: h}
+		return &service{liveChain: nChain, host: h}
 	}
 	a, b := core(), core()
 	install := func(s *service, step int) {
