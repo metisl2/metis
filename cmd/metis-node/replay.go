@@ -110,8 +110,8 @@ func signedReplayCommand() *cobra.Command {
 		}
 		if *batch != "" {
 			err = replay.SignedBatch(cmd.Context(), cmd.OutOrStdout(), img, *dir, *history, *records, *batch, *resume)
-			if mismatch, ok := errors.AsType[da.BlobMismatch](err); ok {
-				_, outputErr := fmt.Fprintln(cmd.OutOrStdout(), int(mismatch))
+			if pos, ok := errors.AsType[*da.BlobError](err); ok && errors.Is(err, da.ErrBlobMismatch) {
+				_, outputErr := fmt.Fprintln(cmd.OutOrStdout(), pos.Index)
 				return &cli.ExitError{Code: 3, Cause: errors.Join(err, outputErr)}
 			}
 			if errors.Is(err, replay.ErrCandidate) {

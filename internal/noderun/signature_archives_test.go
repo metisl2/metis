@@ -25,6 +25,7 @@ import (
 	"github.com/metisl2/metis/internal/jsonfile"
 	"github.com/metisl2/metis/internal/l1sync"
 	"github.com/metisl2/metis/internal/recoveryarchive"
+	"github.com/metisl2/metis/internal/replay/settled"
 	"github.com/metisl2/metis/l1source/checkpoint"
 	"github.com/metisl2/metis/node"
 	"github.com/metisl2/metis/protocol"
@@ -181,10 +182,21 @@ func TestIndependentSignatureArchiveRecovery(t *testing.T) {
 		}
 		return nil
 	}
-	for _, a := range pair {
-		if err := recover(a.Root); err == nil {
-			t.Fatal("pooled complementary archives")
+	for i, a := range pair {
+		err := recover(a.Root)
+		gap, ok := errors.AsType[*settled.Gap](err)
+		if !ok || gap.Height != m.StartHeight || gap.BatchID != id || !errors.Is(err, os.ErrNotExist) ||
+			(i == 0 && (gap.BlobIndex == nil || *gap.BlobIndex != 0)) || (i == 1 && gap.BlobIndex != nil) {
+			t.Errorf("mount %d must report its own missing material: %v", i, err)
 		}
+	}
+	wrong := bytes.Clone(encoded)
+	wrong[len(wrong)-1] ^= 1
+	put(pair[1].Root, manifestKey, wrong)
+	if err := recover(pair[1].Root); err == nil {
+		t.Fatal("wrong manifest accepted")
+	} else if gap, ok := errors.AsType[*settled.Gap](err); !ok || gap.Height != m.StartHeight || gap.BatchID != id || gap.BlobIndex != nil || !strings.Contains(gap.Error(), "archived manifest differs") {
+		t.Errorf("wrong manifest position: %v", err)
 	}
 	put(pair[1].Root, manifestKey, encoded)
 	for i := range blobs {
@@ -197,8 +209,9 @@ func TestIndependentSignatureArchiveRecovery(t *testing.T) {
 	}
 	blobs[0][100] ^= 1
 	put(pair[1].Root, dastore.BlobKey(m.NetworkInstanceID, id, 0), blobs[0][:])
-	if err := recover(pair[1].Root); err == nil {
-		t.Fatal("corrupt blob accepted")
+	err = recover(pair[1].Root)
+	if gap, ok := errors.AsType[*settled.Gap](err); !ok || gap.Height != m.StartHeight || gap.BatchID != id || gap.BlobIndex == nil || *gap.BlobIndex != 0 || !errors.Is(err, da.ErrBlobMismatch) {
+		t.Fatal("corrupt blob position or cause lost", err)
 	}
 	f := protocol.FinalizedRange{BatchCommitment: commitment, Head: head.BlockAnchor(), Outbox: &box}
 	if _, err := recoveryarchive.Verify(t.Context(), img, "missing-route", pair[0].Root, f); err == nil {

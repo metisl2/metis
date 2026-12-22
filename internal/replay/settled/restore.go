@@ -110,8 +110,8 @@ func replayBatch(ctx context.Context, image *genesis.Image, n *metisnode.Node, h
 		return read(batch, i)
 	})
 	if err != nil {
-		if i, ok := errors.AsType[da.BlobMismatch](err); ok {
-			return bad(m.StartHeight, new(int(i)), err)
+		if pos, ok := errors.AsType[*da.BlobError](err); ok {
+			return bad(m.StartHeight, new(pos.Index), err)
 		}
 		return bad(m.StartHeight, nil, err)
 	}

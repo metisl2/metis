@@ -84,12 +84,12 @@ func TestTwoBlobRecovery(t *testing.T) {
 			t.Fatal("lost ordered record", err)
 		}
 		_, _, err = RecoverLocatedBatch(manifest, hashes, v1Schedule, func(i int) (MatchedBlob, error) { return positions[0], nil })
-		if !errors.Is(err, BlobMismatch(1)) {
+		if pos, ok := errors.AsType[*BlobError](err); !ok || pos.Index != 1 || !errors.Is(err, ErrBlobMismatch) {
 			t.Fatal("reused position", err)
 		}
 		unavailable := errors.New("missing source")
 		_, _, err = RecoverLocatedBatch(manifest, hashes, v1Schedule, func(i int) (MatchedBlob, error) { return MatchedBlob{}, unavailable })
-		if !errors.Is(err, unavailable) || !errors.Is(err, BlobMismatch(0)) {
+		if pos, ok := errors.AsType[*BlobError](err); !ok || pos.Index != 0 || !errors.Is(err, unavailable) || errors.Is(err, ErrBlobMismatch) {
 			t.Fatal("lost material error", err)
 		}
 	})

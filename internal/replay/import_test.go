@@ -43,10 +43,15 @@ func TestReadBatchIndexedBlobMismatch(t *testing.T) {
 	}
 	schedule := v1Schedule
 	path := filepath.Join(dir, "0.blob")
+	_, _, err = readBatch(dir, schedule)
+	if pos, ok := errors.AsType[*da.BlobError](err); !ok || pos.Index != 0 || !errors.Is(err, os.ErrNotExist) || errors.Is(err, da.ErrBlobMismatch) {
+		t.Fatalf("missing carrier reported as invalid: %v", err)
+	}
 	if err := os.WriteFile(path, make([]byte, len(data)), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := readBatch(dir, schedule); !errors.Is(err, da.BlobMismatch(0)) {
+	_, _, err = readBatch(dir, schedule)
+	if pos, ok := errors.AsType[*da.BlobError](err); !ok || pos.Index != 0 || !errors.Is(err, da.ErrBlobMismatch) {
 		t.Fatalf("wrong carrier did not identify the Blob to retry: %v", err)
 	}
 	if err := os.WriteFile(path, data, 0600); err != nil {

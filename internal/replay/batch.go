@@ -143,10 +143,10 @@ func readBatch(path string, schedule protocol.Schedule) (da.BatchManifest, []pro
 		path := filepath.Join(path, fmt.Sprintf("%d.blob", i))
 		b, err := os.ReadFile(path) // #nosec G304 -- caller-selected retrieval directory.
 		if err != nil {
-			return da.BatchManifest{}, nil, err
+			return da.BatchManifest{}, nil, &da.BlobError{Index: i, Err: err}
 		}
 		if len(b) != len(blobs[i]) {
-			return da.BatchManifest{}, nil, da.BlobMismatch(i)
+			return da.BatchManifest{}, nil, &da.BlobError{Index: i, Err: da.ErrBlobMismatch}
 		}
 		copy(blobs[i][:], b)
 	}

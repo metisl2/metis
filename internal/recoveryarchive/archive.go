@@ -90,12 +90,15 @@ func RestoreSettlement(ctx context.Context, image *genesis.Image, root string, w
 	for _, b := range s.Batches {
 		m := b.Manifest
 		raw, err := readArchiveObject(filepath.Join(root, dastore.ManifestKey(m.NetworkInstanceID, b.BatchID)), da.ManifestABIBytes)
-		if err != nil {
-			return err
+		if err == nil {
+			var expected []byte
+			expected, err = m.ABIEncode()
+			if err == nil && !bytes.Equal(expected, raw) {
+				err = errors.New("archived manifest differs from publication")
+			}
 		}
-		expected, err := m.ABIEncode()
-		if err != nil || !bytes.Equal(expected, raw) {
-			return errors.Join(err, errors.New("archived manifest differs from publication"))
+		if err != nil {
+			return &settled.Gap{Height: m.StartHeight, BatchID: b.BatchID, Cause: err}
 		}
 	}
 	read := func(b l1sync.BatchPublication, i int) (da.MatchedBlob, error) {

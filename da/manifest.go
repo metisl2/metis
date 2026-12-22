@@ -307,7 +307,7 @@ func MatchBlob(data []byte, expected common.Hash) (MatchedBlob, error) {
 	copy(b.blob[:], data)
 	hash, err := versionedHash(&b.blob)
 	if err != nil || hash != expected {
-		return MatchedBlob{}, errors.Join(errors.New("blob differs from Manifest"), err)
+		return MatchedBlob{}, errors.Join(ErrBlobMismatch, err)
 	}
 	b.hash = hash
 	return b, nil
@@ -330,11 +330,11 @@ func blobHashes(blobs []kzg4844.Blob, expected []common.Hash) ([]common.Hash, er
 	for i := range blobs {
 		hash, err := versionedHash(&blobs[i])
 		if err != nil {
-			return nil, errors.Join(BlobMismatch(i), err)
+			return nil, &BlobError{i, errors.Join(ErrBlobMismatch, err)}
 		}
 		hashes[i] = hash
 		if expected != nil && hashes[i] != expected[i] {
-			return nil, BlobMismatch(i)
+			return nil, &BlobError{i, ErrBlobMismatch}
 		}
 	}
 	return hashes, nil
@@ -371,10 +371,17 @@ func (m *BatchManifest) appendReplayRecord(r *protocol.ReplayRecord, height uint
 	return nil
 }
 
-// BlobMismatch identifies a retrieved position that can be retried from another source.
-type BlobMismatch int
+// ErrBlobMismatch applies only to retrieved bytes that fail verification.
+var ErrBlobMismatch = errors.New("blob differs from Manifest")
 
-func (i BlobMismatch) Error() string { return fmt.Sprintf("blob %d differs from manifest", int(i)) }
+// BlobError locates a read or verification failure in the ordered index.
+type BlobError struct {
+	Index int
+	Err   error
+}
+
+func (e *BlobError) Error() string { return fmt.Sprintf("blob %d: %v", e.Index, e.Err) }
+func (e *BlobError) Unwrap() error { return e.Err }
 
 func validateReplayContext(r *protocol.ReplayRecord) error {
 	h := r.Header
@@ -448,8 +455,11 @@ func RecoverLocatedBatch(m BatchManifest, expected []common.Hash, schedule proto
 	blobs := make([]kzg4844.Blob, len(expected))
 	for i, hash := range expected {
 		b, err := read(i)
-		if err != nil || b.hash != hash {
-			return nil, nil, errors.Join(BlobMismatch(i), err)
+		if err != nil {
+			return nil, nil, &BlobError{i, err}
+		}
+		if b.hash != hash {
+			return nil, nil, &BlobError{i, ErrBlobMismatch}
 		}
 		blobs[i] = b.blob
 	}

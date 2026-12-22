@@ -269,7 +269,7 @@ func (l *Live) BlobBytes(ctx context.Context, id common.Hash, i int) ([]byte, er
 		hashes, e := da.BlobHashes([]kzg4844.Blob{b})
 		err = e
 		if err == nil && hashes[0] != p.BlobVersionedHashes[i] {
-			err = da.BlobMismatch(i)
+			err = &da.BlobError{Index: i, Err: da.ErrBlobMismatch}
 		}
 	}
 	if err != nil {
