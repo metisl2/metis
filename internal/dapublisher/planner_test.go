@@ -49,7 +49,7 @@ func TestPublicationReasons(t *testing.T) {
 func TestBranchPublicationLimit(t *testing.T) {
 	chain := *params.AllDevChainProtocolChanges
 	chain.BlobScheduleConfig = &params.BlobScheduleConfig{Prague: &params.BlobConfig{Target: 2, Max: 4, UpdateFraction: 1}}
-	a := account{view: settlementView{Chain: &chain, Head: &types.Header{}}}
+	a := publicationAction{publicationRound: &publicationRound{account: &account{}, view: settlementView{Chain: &chain, Head: &types.Header{}}}}
 	a.task = &publicationObservation{BatchHashes: make([]common.Hash, 9)}
 	if publicationReason(a.checkCapacity()) != "blob_capacity" {
 		t.Fatal("six Blobs exceed block limit")
@@ -185,7 +185,7 @@ func TestPublisherRanges(t *testing.T) {
 	task := Task{BatchID: id, GroupIndex: 1}
 	type fixture struct {
 		server  *rpc.Server
-		a       *account
+		a       *publicationRound
 		backend *rangeRPC
 		permit  Permission
 		root    string
@@ -217,12 +217,14 @@ func TestPublisherRanges(t *testing.T) {
 		view.GenesisHash, view.ChainID, view.Address, view.Instance = domain.Genesis, "777", common.Address{3}, common.Hash{17}
 		budget := big.NewInt(1e9)
 		cfg := Configuration{Domain: domain, DailyBudgetWei: budget, MinBalanceWei: new(big.Int), Prepared: api.URL, TaskDirectory: filepath.Join(root, "queue"), Network: "test", Route: "test"}
-		a := account{client: client, view: view, permit: filepath.Join(root, "permit"), Configuration: cfg}
+		a := publicationRound{account: &account{client: client, permit: filepath.Join(root, "permit"), Configuration: cfg}, view: view}
 		open := func() {
 			var e error
-			a.manager, e = txmanager.Open(root, domain, client, signer, a.authorize)
+			a.manager, e = txmanager.Open(root, domain, client, signer)
 			check(e)
-			a.manager.BeforeBroadcast = func(context.Context, *types.Transaction) (txmanager.View, error) { return v, txmanager.ErrArchive }
+			a.archive = func(*publicationAction, context.Context, *types.Transaction) (txmanager.View, error) {
+				return v, txmanager.ErrArchive
+			}
 		}
 		open()
 		t.Cleanup(func() { _ = a.manager.Close() })
@@ -439,7 +441,7 @@ func TestPublisherRanges(t *testing.T) {
 		p.MaxNetworkFeeWei = big.NewInt(3*50000 + 4*2*131072)
 		f.write(a.permit, p)
 
-		if err := a.process(ctx, task, 0, nil, txmanager.Operation{}); !errors.Is(err, txmanager.ErrArchive) {
+		if err := a.process(ctx, task, 0, nil); !errors.Is(err, txmanager.ErrArchive) {
 			t.Fatal(err)
 		}
 		r, err := a.manager.Record(0)
@@ -462,10 +464,10 @@ func TestPublisherRanges(t *testing.T) {
 		f.open()
 		a.Prepared = ""
 		f.backend.mask.SetInt64(0)
-		if err := a.process(ctx, task, 0, nil, txmanager.Operation{}); !errors.Is(err, errRegistrationMissing) || a.task.RegistrationMissingSince.IsZero() {
+		if err := a.process(ctx, task, 0, nil); !errors.Is(err, errRegistrationMissing) || a.reported.RegistrationMissingSince.IsZero() {
 			t.Fatal("unreported registration loss", err)
 		}
-		since := a.task.RegistrationMissingSince
+		since := a.reported.RegistrationMissingSince
 		monitor := newMonitor(t, f.root)
 		var after string
 		blocked := a.round(ctx, &task, &after, monitor)
@@ -487,13 +489,13 @@ func TestPublisherRanges(t *testing.T) {
 			t.Fatal("changed blocked nonce")
 		}
 		f.backend.mask.SetInt64(63)
-		if err := a.process(ctx, task, 0, nil, txmanager.Operation{}); !errors.Is(err, txmanager.ErrArchive) || !a.task.RegistrationMissingSince.IsZero() {
+		if err := a.process(ctx, task, 0, nil); !errors.Is(err, txmanager.ErrArchive) || !a.reported.RegistrationMissingSince.IsZero() {
 			t.Fatal("failed to resume", err)
 		}
 		// Recovered registration permits a fee bump, never a method change.
 		p.MaxNetworkFeeWei = p.CumulativeBudgetWei
 		f.write(a.permit, p)
-		a.manager.BeforeBroadcast = func(context.Context, *types.Transaction) (txmanager.View, error) {
+		a.archive = func(*publicationAction, context.Context, *types.Transaction) (txmanager.View, error) {
 			return txmanager.View{Block: a.view.Head}, nil
 		}
 		op := txmanager.Operation{Action: txmanager.Replace, ExpectedHash: r.Versions[0].Hash, ID: "replace-compact", Apply: true}
@@ -539,7 +541,7 @@ func TestPublisherRanges(t *testing.T) {
 		f.backend.unfinalized = true
 		f.write(f.a.permit, f.permit)
 
-		if err := f.a.process(t.Context(), task, 0, nil, txmanager.Operation{}); !errors.Is(err, txmanager.ErrArchive) {
+		if err := f.a.process(t.Context(), task, 0, nil); !errors.Is(err, txmanager.ErrArchive) {
 			t.Fatal(err)
 		}
 		r, err := f.a.manager.Record(0)
@@ -647,7 +649,7 @@ func TestPublisherRanges(t *testing.T) {
 		b.mask.SetInt64(0)
 		b.logs = nil
 		clear(b.receipts)
-		a.manager.BeforeBroadcast = func(context.Context, *types.Transaction) (txmanager.View, error) {
+		a.archive = func(*publicationAction, context.Context, *types.Transaction) (txmanager.View, error) {
 			return txmanager.View{Block: b.head}, nil
 		}
 		*f.permit.FirstGroup, *f.permit.LastGroup = 0, 0
@@ -682,7 +684,7 @@ func TestPublisherRanges(t *testing.T) {
 		monitor := newMonitor(t, f.root)
 		var after string
 		round := func() error { return a.round(ctx, nil, &after, monitor) }
-		a.manager.BeforeBroadcast = func(context.Context, *types.Transaction) (txmanager.View, error) {
+		a.archive = func(*publicationAction, context.Context, *types.Transaction) (txmanager.View, error) {
 			return txmanager.View{Block: a.view.Head}, nil
 		}
 		f.check(round())
@@ -879,7 +881,7 @@ func TestPublisherRanges(t *testing.T) {
 		f := setup(t)
 		a := f.a
 		f.write(a.permit, f.permit)
-		if e := a.process(t.Context(), Task{BatchID: id}, 0, nil, txmanager.Operation{}); !errors.Is(e, txmanager.ErrArchive) {
+		if e := a.process(t.Context(), Task{BatchID: id}, 0, nil); !errors.Is(e, txmanager.ErrArchive) {
 			t.Fatal(e)
 		}
 		r, e := a.manager.Record(0)
@@ -1053,7 +1055,7 @@ func TestPublisherRanges(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 			defer cancel()
 			monitor := newMonitor(t, f.root)
-			a.manager.BeforeBroadcast = func(context.Context, *types.Transaction) (txmanager.View, error) {
+			a.archive = func(*publicationAction, context.Context, *types.Transaction) (txmanager.View, error) {
 				cancel()
 				return txmanager.View{}, txmanager.ErrArchive
 			}
@@ -1097,7 +1099,7 @@ func TestPublisherRanges(t *testing.T) {
 			}
 			backend := &openingHook{WorkingKey: signer}
 			var err error
-			a.manager, err = txmanager.Open(f.root, a.Domain, a.client, backend, a.authorize)
+			a.manager, err = txmanager.Open(f.root, a.Domain, a.client, backend)
 			f.check(err)
 			f.check(a.manager.ConfigurePublication(true))
 			permit := f.permit
@@ -1148,7 +1150,7 @@ func TestPublisherRanges(t *testing.T) {
 					change()
 				}
 			}
-			a.manager.BeforeBroadcast = func(context.Context, *types.Transaction) (txmanager.View, error) {
+			a.archive = func(*publicationAction, context.Context, *types.Transaction) (txmanager.View, error) {
 				if strings.HasPrefix(scenario, "archive") {
 					change()
 				}
@@ -1245,7 +1247,7 @@ func TestPublisherRanges(t *testing.T) {
 					f.check(e)
 					snapshot, e = a.manager.Snapshot(0, nil)
 					f.check(e)
-					if original.ID != record.ID || original.Intent.Authorization != record.Intent.Authorization || original.PublicationSource != txmanager.Indexed || original.Included != nil || snapshot.NextNonce != 0 || snapshot.Counters.CanonicalFeeWei.Sign() != 0 || snapshot.Counters.Reorg != 1 || b.broadcasts != 1 || a.task.Nonce == nil || *a.task.Nonce != 0 {
+					if original.ID != record.ID || original.Intent.Authorization != record.Intent.Authorization || original.PublicationSource != txmanager.Indexed || original.Included != nil || snapshot.NextNonce != 0 || snapshot.Counters.CanonicalFeeWei.Sign() != 0 || snapshot.Counters.Reorg != 1 || b.broadcasts != 1 || a.reported.Nonce == nil || *a.reported.Nonce != 0 {
 						t.Fatal("reorg lost original liability", snapshot)
 					}
 				}
@@ -1352,7 +1354,7 @@ func TestPublisherRanges(t *testing.T) {
 				}
 				a.source, a.live, a.Prepared = nil, nil, ""
 				a.KeystoreFile, a.PasswordFile = signer.KeystoreFile, signer.PasswordFile
-				a.manager.BeforeBroadcast = func(context.Context, *types.Transaction) (txmanager.View, error) {
+				a.archive = func(*publicationAction, context.Context, *types.Transaction) (txmanager.View, error) {
 					return txmanager.View{Block: a.view.Head}, nil
 				}
 				original := record.Versions[0]
@@ -1386,8 +1388,11 @@ func TestPublisherRanges(t *testing.T) {
 						t.Fatal(action, "apply above budget", e, b.broadcasts)
 					}
 					f.write(a.permit, permit)
-					f.check(a.preview(ctx, io.Discard, op, r))
-					if a.duplicate || b.broadcasts != i {
+					var preview bytes.Buffer
+					f.check(a.preview(ctx, &preview, op, r))
+					var report struct{ DuplicateSpend *bool }
+					f.check(json.Unmarshal(preview.Bytes(), &report))
+					if report.DuplicateSpend == nil || *report.DuplicateSpend || b.broadcasts != i {
 						t.Fatal(action, "uncovered preview")
 					}
 					f.check(apply(permit, "allowed"))
@@ -1433,7 +1438,7 @@ func TestPublisherRanges(t *testing.T) {
 		f := setup(t)
 		a := f.a
 		f.write(a.permit, f.permit)
-		if e := a.process(t.Context(), task, 0, nil, txmanager.Operation{}); !errors.Is(e, txmanager.ErrArchive) {
+		if e := a.process(t.Context(), task, 0, nil); !errors.Is(e, txmanager.ErrArchive) {
 			t.Fatal(e)
 		}
 		prior, e := a.manager.Record(0)
@@ -1547,7 +1552,7 @@ func TestPublisherRanges(t *testing.T) {
 		b.head.ParentHash = previous.Hash()
 		f.check(a.manager.Close())
 		hook := &openingHook{WorkingKey: signer, hook: func() { b.priorHead.Extra = []byte("replaced coverage") }}
-		a.manager, e = txmanager.Open(f.root, a.Domain, a.client, hook, a.authorize)
+		a.manager, e = txmanager.Open(f.root, a.Domain, a.client, hook)
 		f.check(e)
 		f.check(a.manager.ConfigurePublication(true))
 		if e = round(); !errors.Is(e, errViewChanged) || hook.opens != 1 || hook.calls != 0 || a.progress.Known || b.broadcasts != 0 {
@@ -1579,7 +1584,7 @@ func TestPublisherRanges(t *testing.T) {
 			b.logs[i].BlockHash = b.head.Hash()
 		}
 		b.missing[refs[65].ID] = true
-		a.manager.BeforeBroadcast = func(context.Context, *types.Transaction) (txmanager.View, error) {
+		a.archive = func(*publicationAction, context.Context, *types.Transaction) (txmanager.View, error) {
 			return txmanager.View{Block: b.head}, nil
 		}
 		f.check(round())
@@ -1667,7 +1672,6 @@ func TestPublisherRanges(t *testing.T) {
 		a, ctx, permit, write := f.a, t.Context(), f.permit, f.write
 		check := f.check
 
-		a.resident = true
 		write(a.permit, permit)
 		file := filepath.Join(f.root, "config")
 		write(file, a.Configuration)
@@ -1702,7 +1706,7 @@ func TestPublisherRanges(t *testing.T) {
 				permit.MaxNetworkFeeWei = big.NewInt(3000000 + 4*2*131072)
 			case "queue", "reorg":
 				backend.unfinalized = true
-				a.resident = true
+
 				file := filepath.Join(f.root, "config")
 				write(file, a.Configuration)
 				for _, g := range []uint32{0, 1, 0} {
@@ -1712,12 +1716,12 @@ func TestPublisherRanges(t *testing.T) {
 			write(a.permit, permit)
 			var after string
 			var monitor *telemetry.Worker
-			if a.resident {
+			if scenario == "queue" || scenario == "reorg" {
 				monitor = newMonitor(t, f.root)
 				err = a.round(ctx, nil, &after, monitor)
 			} else {
 
-				err = a.process(ctx, task, 0, nil, txmanager.Operation{})
+				err = a.process(ctx, task, 0, nil)
 			}
 			if scenario == "budget" {
 				if !errors.Is(err, txmanager.ErrBudget) {
@@ -1726,7 +1730,7 @@ func TestPublisherRanges(t *testing.T) {
 				if _, err = a.manager.Record(0); !errors.Is(err, pebble.ErrNotFound) {
 					t.Fatal("budget allocated nonce")
 				}
-				if err = a.process(ctx, Task{BatchID: id, GroupIndex: 1}, 0, nil, txmanager.Operation{}); !errors.Is(err, txmanager.ErrArchive) {
+				if err = a.process(ctx, Task{BatchID: id, GroupIndex: 1}, 0, nil); !errors.Is(err, txmanager.ErrArchive) {
 					t.Fatal(err)
 				}
 				record, e := a.manager.Record(0)
@@ -1756,7 +1760,7 @@ func TestPublisherRanges(t *testing.T) {
 				if e := a.round(ctx, nil, &after, monitor); e != nil && !errors.Is(e, txmanager.ErrArchive) {
 					t.Fatal(e)
 				}
-				a.manager.BeforeBroadcast = func(context.Context, *types.Transaction) (txmanager.View, error) { return v, nil }
+				a.archive = func(*publicationAction, context.Context, *types.Transaction) (txmanager.View, error) { return v, nil }
 				op := txmanager.Operation{Action: txmanager.Replay, ExpectedHash: version.Hash, Apply: true, ID: "send-first"}
 				check(a.manager.Apply(op, permit.Authorization, io.Discard, func(out io.Writer) error { return a.applyTransaction(ctx, out, op) }))
 				backend.nonce = 1
@@ -1779,16 +1783,16 @@ func TestPublisherRanges(t *testing.T) {
 					t.Fatal("expected compact continuation")
 				}
 				if scenario == "queue" {
-					a.task = a.position(id, 1)
-					check(a.task.load(a.manager))
+					a.reported = a.position(id, 1)
+					check(a.reported.load(a.manager))
 					log := backend.receipts[version.Hash].Logs[0]
 					log.Data, e = event.Inputs.NonIndexed().Pack(uint32(1))
 					check(e)
-					if a.compactEvidence(ctx, 1, head, &backend.mask) {
+					if (&publicationAction{publicationRound: a, task: a.reported}).compactEvidence(ctx, 1, head, &backend.mask) {
 						t.Fatal("wrong group on the only local Full granted Compact eligibility")
 					}
 					backend.unfinalized = false
-					if !a.compactEvidence(ctx, 1, head, &backend.mask) {
+					if !(&publicationAction{publicationRound: a, task: a.reported}).compactEvidence(ctx, 1, head, &backend.mask) {
 						t.Fatal("failed to use independent finalized coverage")
 					}
 					backend.unfinalized = true
@@ -1803,10 +1807,10 @@ func TestPublisherRanges(t *testing.T) {
 					backend.head = types.CopyHeader(head)
 					backend.head.Extra = []byte("new branch")
 					delete(backend.receipts, version.Hash)
-					a.resident = false
+
 					high := Task{BatchID: id, GroupIndex: 1}
 					e = a.round(ctx, &high, &after, monitor)
-					if !errors.Is(e, txmanager.ErrBusy) || !strings.Contains(e.Error(), "resolve nonce 0 before compact nonce 1") || a.task != nil && !a.task.RegistrationMissingSince.IsZero() {
+					if !errors.Is(e, txmanager.ErrBusy) || !strings.Contains(e.Error(), "resolve nonce 0 before compact nonce 1") || a.reported != nil && !a.reported.RegistrationMissingSince.IsZero() {
 						t.Fatal("higher nonce misreported registration loss", e)
 					}
 					snap, e := a.manager.Snapshot(0, nil)
@@ -1833,7 +1837,7 @@ func TestPublisherRanges(t *testing.T) {
 				return
 			}
 			if scenario == "failure" || scenario == "success" || scenario == "compact failure" {
-				a.manager.BeforeBroadcast = func(context.Context, *types.Transaction) (txmanager.View, error) { return v, nil }
+				a.archive = func(*publicationAction, context.Context, *types.Transaction) (txmanager.View, error) { return v, nil }
 				op := txmanager.Operation{Action: txmanager.Replay, ExpectedHash: version.Hash, ID: "broadcast", Apply: true}
 				check(a.manager.Apply(op, permit.Authorization, io.Discard, func(out io.Writer) error { return a.applyTransaction(ctx, out, op) }))
 				backend.nonce = 1
@@ -1857,11 +1861,11 @@ func TestPublisherRanges(t *testing.T) {
 					receipt.BlockHash, receipt.BlockNumber = backend.head.Hash(), backend.head.Number
 				}
 				backend.receipts[version.Hash] = receipt
-				a.resident = true
+
 				for range 2 {
 					n, e := a.manager.Reconcile(ctx, v)
 					check(e)
-					e = a.process(ctx, task, n, nil, txmanager.Operation{})
+					e = a.process(ctx, task, n, nil)
 					if scenario == "success" {
 						check(e)
 					} else if e == nil {
@@ -1882,8 +1886,10 @@ func TestPublisherRanges(t *testing.T) {
 					permit.Authorization = common.Hash{2}
 					write(a.permit, permit)
 					a.Prepared = api.URL
-					a.manager.BeforeBroadcast = func(context.Context, *types.Transaction) (txmanager.View, error) { return v, txmanager.ErrArchive }
-					if e := a.process(ctx, task, 1, nil, txmanager.Operation{}); !errors.Is(e, txmanager.ErrArchive) {
+					a.archive = func(*publicationAction, context.Context, *types.Transaction) (txmanager.View, error) {
+						return v, txmanager.ErrArchive
+					}
+					if e := a.process(ctx, task, 1, nil); !errors.Is(e, txmanager.ErrArchive) {
 						t.Fatal("failed to renew compact position", e)
 					}
 					fresh, e := a.manager.Record(1)
@@ -1899,7 +1905,7 @@ func TestPublisherRanges(t *testing.T) {
 			addPeer := func(offset, count uint32) { peerCoverage(f.backend, view, offset, count) }
 			op := txmanager.Operation{Action: txmanager.ActionReconcile, RetireUnexposed: true, ExpectedHash: version.Hash}
 			backend.mask.SetInt64(4)
-			if e := a.process(ctx, task, 0, nil, txmanager.Operation{}); e == nil || backend.broadcasts != 0 {
+			if e := a.process(ctx, task, 0, nil); e == nil || backend.broadcasts != 0 {
 				t.Fatal("partial bitmap did not pause")
 			}
 			if err := a.retire(ctx, io.Discard, op, record); err == nil {
@@ -1927,8 +1933,8 @@ func TestPublisherRanges(t *testing.T) {
 			}
 			backend.mask.SetInt64(0)
 			addPeer(pub.Offset, uint32(want))
-			check(a.process(ctx, task, 0, nil, txmanager.Operation{}))
-			if !a.task.operatorRecoveryRequired || backend.broadcasts != 0 {
+			check(a.process(ctx, task, 0, nil))
+			if !a.reported.operatorRecoveryRequired || backend.broadcasts != 0 {
 				t.Fatal("unexposed duplicate not paused")
 			}
 			if scenario == "retire" || scenario == "retire tail" {
@@ -1996,8 +2002,8 @@ func TestPublisherRanges(t *testing.T) {
 			backend.mask.SetInt64(0)
 			backend.logs = nil
 			check(a.preview(ctx, io.Discard, op, record))
-			a.manager.BeforeBroadcast = func(context.Context, *types.Transaction) (txmanager.View, error) { return v, nil }
-			beforeReplacement, e := a.task.tracked(true)
+			a.archive = func(*publicationAction, context.Context, *types.Transaction) (txmanager.View, error) { return v, nil }
+			beforeReplacement, e := a.reported.tracked(true)
 			check(e)
 			op.Apply, op.ID = true, "replay-range"
 			check(a.manager.Apply(op, permit.Authorization, io.Discard, func(out io.Writer) error { return a.applyTransaction(ctx, out, op) }))

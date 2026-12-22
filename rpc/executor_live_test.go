@@ -347,7 +347,7 @@ func checkExecutorDelivery(t *testing.T, work, url string) {
 		t.Fatal(err)
 	}
 	defer func() { _ = x.Close() }()
-	m, err := txmanager.Open(cfg.JournalRoot, cfg.Domain, client, nil, nil)
+	m, err := txmanager.Open(cfg.JournalRoot, cfg.Domain, client, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

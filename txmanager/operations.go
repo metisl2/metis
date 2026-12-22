@@ -55,7 +55,7 @@ func (reader *Manager) checkOperationNonce(ctx context.Context, v View, expected
 
 // Preview performs online checks against a read-only journal without a signer.
 func (m *Manager) Preview(ctx context.Context, c Chain, authorize Authorize, keyID string, v View, i Intent, tx *types.Transaction) (*Reservation, error) {
-	reader := &Manager{readOnly: true, db: m.db, domain: m.domain, chain: c, authorize: authorize}
+	reader := Submission{Manager: &Manager{readOnly: true, db: m.db, domain: m.domain, chain: c}, Authorize: authorize}
 	n := tx.Nonce()
 	if err := reader.checkOperationNonce(ctx, v, n); err != nil {
 		return nil, err
@@ -347,7 +347,7 @@ func (m *Manager) operation(op Operation, auth common.Hash) (operationEntry, boo
 // RecordedOperation checks the local binding before opening any live dependencies.
 // Apply checks again under the writer lock before starting a new operation.
 func RecordedOperation(root string, d Domain, op Operation, auth common.Hash, out io.Writer) (bool, error) {
-	m, err := openJournal(root, d, nil, nil, nil, true)
+	m, err := openJournal(root, d, nil, nil, true)
 	if err != nil {
 		return false, err
 	}
@@ -372,6 +372,7 @@ func (m *Manager) Apply(op Operation, auth common.Hash, out io.Writer, run func(
 		}
 		return entry.write(out, op.ID)
 	}
+	defer func() { m.OperationID = "" }()
 	var buf bytes.Buffer
 	e = run(&buf)
 	if err := m.finish(buf.Bytes(), e); err != nil {

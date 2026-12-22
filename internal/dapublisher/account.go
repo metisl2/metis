@@ -60,35 +60,72 @@ type intake struct {
 	State string
 }
 
+// The account owns the connection, durable nonce coordinator and long-lived
+// scan progress. Selection and spending authority never live on this object.
 type account struct {
-	resident bool
-	source   prepared.Source
-	live     *prepared.Live
-	progress progress
-	plan     *selectionPlan
-	wake     <-chan struct{}
-
-	result       *publicationResult
-	confirmation *confirmationProgress
-	duplicate    bool
-	intake       *intake
 	Configuration
-	readView             func(context.Context) (settlementView, error)
-	permit               string
-	client               *ethclient.Client
-	manager              *txmanager.Manager
-	view                 settlementView
-	task                 *publicationObservation
-	action               txmanager.Action
-	manual               bool
-	acknowledgeDuplicate bool
-	signatureOnly        bool
-	rotating             bool
-	watchAfter           string
-	queueAfter           string
+	source                 prepared.Source
+	live                   *prepared.Live
+	wake                   <-chan struct{}
+	readView               func(context.Context) (settlementView, error)
+	permit                 string
+	client                 *ethclient.Client
+	manager                *txmanager.Manager
+	archive                func(*publicationAction, context.Context, *types.Transaction) (txmanager.View, error)
+	progress               progress
+	intake                 *intake
+	watchAfter, queueAfter string
 }
 
-func (a *account) sample(ctx context.Context) error {
+// reported is for status and watch rotation only. No spend check reads it.
+type publicationRound struct {
+	confirmation *confirmationProgress
+	*account
+	view     settlementView
+	plan     *selectionPlan
+	reported *publicationObservation
+	result   *publicationResult
+}
+
+type observationMode uint8
+
+const (
+	primary observationMode = iota
+	unavailableBalance
+	rotating
+	operator
+)
+
+type positionCheck struct {
+	*publicationRound
+	task *publicationObservation
+	mode observationMode
+}
+
+// The record is the liability returned by reconciliation, including any
+// earlier signed versions. Only the chosen position receives an action.
+type publicationAction struct {
+	nonce     uint64
+	record    txmanager.Record
+	operation txmanager.Operation
+	*publicationRound
+	task                     *publicationObservation
+	selection                *selectionPlan
+	action                   txmanager.Action
+	signatureOnly, duplicate bool
+}
+
+func (a *publicationAction) submission() txmanager.Submission {
+	s := txmanager.Submission{Manager: a.manager, Authorize: a.authorize}
+	if archive := a.archive; archive != nil {
+		s.BeforeBroadcast = func(ctx context.Context, tx *types.Transaction) (txmanager.View, error) {
+			return archive(a, ctx, tx)
+		}
+	}
+	return s
+}
+
+func (a *publicationRound) sample(ctx context.Context) error {
 	if a.readView != nil {
 		v, err := a.readView(ctx)
 		if err != nil {
@@ -113,7 +150,7 @@ func (a *account) workingKey() signing.WorkingKey {
 	return signing.WorkingKey{Sender: a.Domain.Sender, KeystoreFile: a.KeystoreFile, PasswordFile: a.PasswordFile, KMSKeyARN: a.KMSKeyARN}
 }
 
-func (a *account) open(ctx context.Context, init bool) error {
+func (a *publicationRound) open(ctx context.Context, init bool) error {
 	if a.Domain.Validate() != nil || !a.Domain.AllowReorg || a.Domain.GenesisHeight != 0 || a.JournalRoot == "" || a.RPC == "" {
 		return errors.New("invalid Ethereum account configuration")
 	}
@@ -132,7 +169,6 @@ func (a *account) open(ctx context.Context, init bool) error {
 		return txmanager.Initialize(ctx, a.JournalRoot, a.Domain, a.client, txmanager.View{Block: a.view.Head})
 	}
 	var key txmanager.Backend
-	var authorize txmanager.Authorize
 	if a.permit != "" {
 		k := a.workingKey()
 		if err = k.Validate(); err != nil {
@@ -144,9 +180,8 @@ func (a *account) open(ctx context.Context, init bool) error {
 			}
 		}
 		key = k
-		authorize = a.authorize
 	}
-	m, err := txmanager.Open(a.JournalRoot, a.Domain, a.client, key, authorize)
+	m, err := txmanager.Open(a.JournalRoot, a.Domain, a.client, key)
 	if err != nil {
 		return err
 	}
@@ -155,11 +190,11 @@ func (a *account) open(ctx context.Context, init bool) error {
 		return err
 	}
 	m.Policy = policy
-	m.BeforeBroadcast = a.archiveAndResample
+	a.archive = (*publicationAction).archiveAndResample
 	return nil
 }
 
-func (a *account) archiveAndResample(ctx context.Context, tx *types.Transaction) (txmanager.View, error) {
+func (a *publicationAction) archiveAndResample(ctx context.Context, tx *types.Transaction) (txmanager.View, error) {
 	archive, err := dastore.Open(ctx, a.ArchiveConfig)
 	if err == nil {
 		err = a.archivePublication(ctx, archive, tx)
@@ -173,8 +208,8 @@ func (a *account) archiveAndResample(ctx context.Context, tx *types.Transaction)
 
 // Keep the observation round pinned. In particular, the authenticated Gloas
 // execution head can differ from the signing RPC's latest block.
-func (a *account) publicationView(ctx context.Context) (txmanager.View, error) {
-	latest := *a
+func (a *publicationRound) publicationView(ctx context.Context) (txmanager.View, error) {
+	latest := publicationRound{account: a.account, view: a.view}
 	if err := latest.sample(ctx); err != nil {
 		a.progress.Known = false
 		return txmanager.View{}, err
@@ -188,7 +223,7 @@ func (a *account) publicationView(ctx context.Context) (txmanager.View, error) {
 // Carrier verification and optional registration reads can span several
 // blocks. Reuse their result only on a canonical extension with unchanged
 // coverage and nonce. The signer and broadcaster still recheck authorization.
-func (a *account) refreshForSpend(ctx context.Context, nonce uint64, mask *big.Int) error {
+func (a *publicationAction) refreshForSpend(ctx context.Context, nonce uint64, mask *big.Int) error {
 	current, err := a.publicationView(ctx)
 	if err != nil {
 		return err
@@ -230,19 +265,15 @@ func (a *account) close() {
 	}
 }
 
-func (a *account) permission() (Permission, error) {
-	var index *uint32
-	if a.task != nil {
-		index = &a.task.GroupIndex
-	}
-	return a.permissionFor(index)
+func (a *publicationAction) permission() (Permission, error) {
+	return a.permissionFor(&a.task.GroupIndex)
 }
 
 func (p Permission) covers(index uint32) bool { return index >= *p.FirstGroup && index <= *p.LastGroup }
 
 var errPermission = errors.New("invalid publication permission or group")
 
-func (a *account) permissionFor(index *uint32) (Permission, error) {
+func (a *publicationRound) permissionFor(index *uint32) (Permission, error) {
 	p, err := jsonfile.Strict[Permission](a.permit)
 	if err != nil {
 		return p, errors.Join(errPermission, err)
@@ -258,7 +289,7 @@ func (a *account) permissionFor(index *uint32) (Permission, error) {
 	return p, nil
 }
 
-func (a *account) authorize(ctx context.Context, v txmanager.View, i txmanager.Intent, tx *types.Transaction) (*txmanager.SpendingApproval, error) {
+func (a *publicationAction) authorize(ctx context.Context, v txmanager.View, i txmanager.Intent, tx *types.Transaction) (*txmanager.SpendingApproval, error) {
 	p, err := a.permission()
 	if err != nil {
 		return nil, err
@@ -270,7 +301,7 @@ func (a *account) authorize(ctx context.Context, v txmanager.View, i txmanager.I
 	if tx.Gas() > p.GasLimit || tx.GasTipCap().Cmp(p.TipCapWei) > 0 || tx.GasFeeCap().Cmp(p.FeeCapWei) > 0 || tx.BlobGasFeeCap().Cmp(p.BlobFeeCapWei) > 0 {
 		return nil, txmanager.ErrFeeCap
 	}
-	if !a.manual && !a.action.Permitted(p.AllowRebroadcast, p.AllowAutoReplace) {
+	if !a.manual() && !a.action.Permitted(p.AllowRebroadcast, p.AllowAutoReplace) {
 		return nil, fmt.Errorf("%w: publication recovery permission revoked", errPermission)
 	}
 	if _, err = o.frozenPublication(tx); err != nil {
@@ -297,7 +328,7 @@ func (a *account) authorize(ctx context.Context, v txmanager.View, i txmanager.I
 	if err := a.checkCoverage(ctx, head, p, tx.Nonce(), isCompact(tx), mask); err != nil {
 		return nil, err
 	}
-	if !a.manual && head.Hash() != a.view.Head.Hash() {
+	if !a.manual() && head.Hash() != a.view.Head.Hash() {
 		blob, err := a.client.BlobBaseFee(ctx)
 		if err != nil {
 			return nil, err
@@ -334,7 +365,7 @@ const (
 	amsterdamRegistrationGas uint64 = 400_000
 )
 
-func (a *account) checkPublicationGas(ctx context.Context, head *types.Header, tx *types.Transaction) error {
+func (a *publicationAction) checkPublicationGas(ctx context.Context, head *types.Header, tx *types.Transaction) error {
 	// Estimation can clamp the gas allowance without rejecting the supplied
 	// limit. Blob replacements must retain this exact signed limit.
 	rules := a.view.Chain.Rules(head.Number, head.Difficulty.Sign() == 0, head.Time)
@@ -366,7 +397,7 @@ func (a *account) checkPublicationGas(ctx context.Context, head *types.Header, t
 	return nil
 }
 
-func (a *account) checkCoverage(ctx context.Context, head *types.Header, p Permission, nonce uint64, compact bool, mask *big.Int) error {
+func (a *publicationAction) checkCoverage(ctx context.Context, head *types.Header, p Permission, nonce uint64, compact bool, mask *big.Int) error {
 	o := a.task
 	a.duplicate = false
 	if compact {
@@ -391,7 +422,7 @@ func (a *account) checkCoverage(ctx context.Context, head *types.Header, p Permi
 		}
 		return nil
 	}
-	if !a.manual {
+	if !a.manual() {
 		return errViewChanged
 	}
 	receipt, err := a.lookupCarrier(ctx, o, head)
@@ -405,7 +436,7 @@ func (a *account) checkCoverage(ctx context.Context, head *types.Header, p Permi
 	return a.checkDuplicate(p, nonce)
 }
 
-func (a *account) checkDuplicate(p Permission, nonce uint64) error {
+func (a *publicationAction) checkDuplicate(p Permission, nonce uint64) error {
 	o := a.task
 	if !p.AllowDuplicateSpend || o.Nonce == nil || *o.Nonce != nonce {
 		return fmt.Errorf("%w: group already covered", errPermission)
@@ -414,7 +445,7 @@ func (a *account) checkDuplicate(p Permission, nonce uint64) error {
 	if err != nil {
 		return err
 	}
-	if !a.acknowledgeDuplicate {
+	if !a.operation.AcknowledgeDuplicate {
 		return fmt.Errorf("%w: duplicate publication requires --ack-duplicate-spend", errPermission)
 	}
 	if a.action == txmanager.ActionResumeSigning {
@@ -431,7 +462,7 @@ func (a *account) checkDuplicate(p Permission, nonce uint64) error {
 	return errors.New("unexposed version cannot duplicate coverage")
 }
 
-func (a *account) checkCanonical(ctx context.Context, height uint64, hash common.Hash) error {
+func (a *publicationRound) checkCanonical(ctx context.Context, height uint64, hash common.Hash) error {
 	h, err := a.client.HeaderByNumber(ctx, new(big.Int).SetUint64(height))
 	if err != nil {
 		return err
@@ -442,7 +473,7 @@ func (a *account) checkCanonical(ctx context.Context, height uint64, hash common
 	return nil
 }
 
-func (a *account) loadIndex(ctx context.Context, o *publicationObservation) error {
+func (a *publicationRound) loadIndex(ctx context.Context, o *publicationObservation) error {
 	if len(o.BatchHashes) == 0 {
 		if a.source == nil && a.Prepared == "" {
 			return errors.New("new publication requires a Prepared URL")
@@ -462,7 +493,7 @@ func (a *account) loadIndex(ctx context.Context, o *publicationObservation) erro
 	return nil
 }
 
-func (a *account) observe(ctx context.Context, o *publicationObservation) error {
+func (a *publicationRound) observe(ctx context.Context, o *publicationObservation) error {
 	if err := a.loadIndex(ctx, o); err != nil {
 		return err
 	}
@@ -486,10 +517,10 @@ func (a *account) observe(ctx context.Context, o *publicationObservation) error 
 
 // A lost response leaves no signed predecessor for a fee bump. Retry
 // only the frozen digest, then let a later round price any replacement.
-func (a *account) planRecovery(p Permission, r txmanager.Record, old *types.Transaction, blob *big.Int) error {
+func (a *publicationAction) planRecovery(p Permission, r txmanager.Record, old *types.Transaction, blob *big.Int) error {
 	overBase := a.view.Head.BaseFee.Cmp(old.GasFeeCap()) > 0 || blob.Cmp(old.BlobGasFeeCap()) > 0
 	last := r.Versions[len(r.Versions)-1]
-	if !a.manual {
+	if !a.manual() {
 		policy := a.manager.Policy
 		a.action = r.Decide(time.Now(), policy, p.AllowRebroadcast, p.AllowAutoReplace, overBase)
 		if a.action == txmanager.Wait && overBase && len(last.Raw) != 0 && len(last.History) == 0 && !r.CanAutoReplace(policy, p.AllowAutoReplace) {
@@ -503,7 +534,7 @@ func (a *account) planRecovery(p Permission, r txmanager.Record, old *types.Tran
 	return nil
 }
 
-func (a *account) prepare(ctx context.Context, n uint64, p Permission, r txmanager.Record) (*types.Transaction, error) {
+func (a *publicationAction) prepare(ctx context.Context, n uint64, p Permission, r txmanager.Record) (*types.Transaction, error) {
 	o := a.task
 	a.signatureOnly = false
 	var old *types.Transaction
@@ -514,12 +545,12 @@ func (a *account) prepare(ctx context.Context, n uint64, p Permission, r txmanag
 		if err != nil {
 			return nil, err
 		}
-		if a.manual && a.action != txmanager.Replace && len(last.Raw) != 0 {
+		if a.manual() && a.action != txmanager.Replace && len(last.Raw) != 0 {
 			return old, nil
 		}
 	}
 	var compact bool
-	if !a.manual {
+	if !a.manual() {
 		mask, err := a.bitmap(ctx, o, a.view.Head)
 		if err != nil {
 			return nil, err
@@ -548,7 +579,7 @@ func (a *account) prepare(ctx context.Context, n uint64, p Permission, r txmanag
 		return nil, err
 	}
 	q, err := txmanager.MarketQuote(a.view.Head.BaseFee, tip, blob, txmanager.Quote{Tip: p.TipCapWei, Fee: p.FeeCapWei, Blob: p.BlobFeeCapWei}, old, a.manager.Policy.PriceBumpPercent)
-	if errors.Is(err, txmanager.ErrFeeCap) && !a.manual && a.action == txmanager.Replace && r.ReplayAfterFeeCap(time.Now(), a.manager.Policy, p.AllowRebroadcast, old, a.view.Head.BaseFee, blob) {
+	if errors.Is(err, txmanager.ErrFeeCap) && !a.manual() && a.action == txmanager.Replace && r.ReplayAfterFeeCap(time.Now(), a.manager.Policy, p.AllowRebroadcast, old, a.view.Head.BaseFee, blob) {
 		a.action = txmanager.Replay
 		return old, nil
 	}
@@ -602,32 +633,33 @@ func (o *publicationObservation) adopt(n uint64, r txmanager.Record) {
 	}
 }
 
-func (a *account) process(ctx context.Context, t Task, next uint64, reconcileErr error, op txmanager.Operation) (err error) {
-	o := a.position(t.BatchID, t.GroupIndex)
-	a.task = o
-
-	a.action = ""
-	a.manual = op.Action != ""
-	a.acknowledgeDuplicate = op.AcknowledgeDuplicate
+// inspect updates the watch and verifies coverage without any submission
+// callbacks. A non-nil record hands final persistence to the selected action.
+func (a *positionCheck) inspect(ctx context.Context, next uint64, reconcileErr error) (eligible *txmanager.Record, err error) {
+	o := a.task
 	m := a.manager
 	if err = o.load(m); err != nil {
 		if errors.Is(err, errInvalidRange) {
-			return errors.Join(err, o.saveTracked(m, false))
+			return nil, errors.Join(err, o.saveTracked(m, false))
 		}
-		return err
+		return nil, err
 	}
 	if err = o.saveTracked(m, true); err != nil {
-		return err
+		return nil, err
 	}
 	watch := true
-	defer func() { err = errors.Join(err, o.saveTracked(m, watch)) }()
+	defer func() {
+		if eligible == nil {
+			err = errors.Join(err, o.saveTracked(m, watch))
+		}
+	}()
 
 	r, err := a.loadPosition(next, reconcileErr)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	observe := ctx
-	if a.rotating {
+	if a.mode == rotating {
 		var cancel context.CancelFunc
 		observe, cancel = context.WithTimeout(ctx, m.Policy.RPCTimeout)
 		defer cancel()
@@ -636,38 +668,78 @@ func (a *account) process(ctx context.Context, t Task, next uint64, reconcileErr
 		// A singleton can enter the rotation before Prepared is available.
 		// Only a verified Manifest can prove the group will never exist.
 		watch = !errors.Is(err, errInvalidRange)
-		return errors.Join(reconcileErr, err)
+		return nil, errors.Join(reconcileErr, err)
 	}
 	if reconcileErr != nil {
-		return reconcileErr
+		return nil, reconcileErr
 	}
 	if err = a.verifyLocalCoverage(observe, r); err != nil {
-		return err
+		return nil, err
 	}
 	if o.Nonce != nil && r.Included == nil {
 		if wait, e := a.observePending(observe, next, r); wait || e != nil {
-			return e
+			return nil, e
 		}
 	}
-	if o.Included != nil && !a.manual {
-		if a.rotating {
+	if o.Included != nil && a.mode != operator {
+		if a.mode == rotating {
 			var cancel context.CancelFunc
 			ctx, cancel = context.WithTimeout(ctx, m.Policy.RPCTimeout)
 			defer cancel()
 		}
 		final, err := a.finalizedCoverage(ctx, r.Included)
 		watch = !final
-		return err
+		return nil, err
 	}
-	if !a.manual && a.permit == "" {
-		return nil
+	if a.mode == rotating || a.mode == unavailableBalance || (a.mode == primary && a.permit == "") {
+		return nil, nil
 	}
-	return a.sendPosition(ctx, next, r, op)
+	return &r, nil
 }
 
-func (a *account) observePending(ctx context.Context, next uint64, r txmanager.Record) (bool, error) {
+func (a *publicationRound) watch(ctx context.Context, t Task, next uint64, reconcileErr error) error {
+	o := a.position(t.BatchID, t.GroupIndex)
+	if a.reported == nil {
+		a.reported = o
+	}
+	_, err := (&positionCheck{a, o, rotating}).inspect(ctx, next, reconcileErr)
+	return err
+}
+
+func (a *publicationRound) choose(ctx context.Context, t Task, next uint64, reconcileErr error, op txmanager.Operation) (*publicationAction, error) {
+	o := a.position(t.BatchID, t.GroupIndex)
+	a.reported = o
+	mode := primary
+	if op.Action != "" {
+		mode = operator
+	}
+	checked := positionCheck{a, o, mode}
+	record, err := checked.inspect(ctx, next, reconcileErr)
+	if err != nil || record == nil {
+		return nil, err
+	}
+	// Spending can refresh its own head without moving the observation
+	// round used for other groups. The liability stays on the same account.
+	fixed := &publicationRound{account: a.account, view: a.view}
+	return &publicationAction{publicationRound: fixed, task: o, selection: a.plan, nonce: next, record: *record, operation: op}, nil
+}
+
+func (a *publicationAction) commit(ctx context.Context) (err error) {
+	defer func() { err = errors.Join(err, a.task.saveTracked(a.manager, true)) }()
+	return a.sendPosition(ctx, a.nonce, a.record)
+}
+
+func (a *publicationRound) process(ctx context.Context, t Task, next uint64, reconcileErr error) error {
+	action, err := a.choose(ctx, t, next, reconcileErr, txmanager.Operation{})
+	if err != nil || action == nil {
+		return err
+	}
+	return action.commit(ctx)
+}
+
+func (a *positionCheck) observePending(ctx context.Context, next uint64, r txmanager.Record) (bool, error) {
 	o := a.task
-	if !a.rotating {
+	if a.mode != rotating {
 		if !o.matches(r.Intent.Publication) {
 			return true, txmanager.ErrBusy
 		}
@@ -675,7 +747,7 @@ func (a *account) observePending(ctx context.Context, next uint64, r txmanager.R
 			return true, err
 		}
 	}
-	if a.manual {
+	if a.mode == operator {
 		return false, nil
 	}
 	last := r.Versions[len(r.Versions)-1]
@@ -689,7 +761,7 @@ func (a *account) observePending(ctx context.Context, next uint64, r txmanager.R
 
 // Finality may have advanced on a different branch since observe. Retire
 // the watch only if both the carrier and any local charge survived.
-func (a *account) finalizedCoverage(ctx context.Context, local *txmanager.Inclusion) (bool, error) {
+func (a *positionCheck) finalizedCoverage(ctx context.Context, local *txmanager.Inclusion) (bool, error) {
 	height, err := a.manager.CheckpointEthereumFinality(ctx, txmanager.View{Block: a.view.Head})
 	if err != nil {
 		return false, err
@@ -712,7 +784,7 @@ func (a *account) finalizedCoverage(ctx context.Context, local *txmanager.Inclus
 	return true, nil
 }
 
-func (a *account) loadPosition(next uint64, reconcileErr error) (r txmanager.Record, err error) {
+func (a *positionCheck) loadPosition(next uint64, reconcileErr error) (r txmanager.Record, err error) {
 	o, m := a.task, a.manager
 	if reconcileErr == nil && (o.Nonce == nil || *o.Nonce != next) {
 		// Several rounds may have been reverted together. Recover the lowest
@@ -758,7 +830,7 @@ func (a *account) loadPosition(next uint64, reconcileErr error) (r txmanager.Rec
 	return r, nil
 }
 
-func (a *account) verifyLocalCoverage(ctx context.Context, r txmanager.Record) error {
+func (a *positionCheck) verifyLocalCoverage(ctx context.Context, r txmanager.Record) error {
 	o := a.task
 	if r.Included != nil && !r.Included.External && r.Included.Status == types.ReceiptStatusSuccessful {
 		if o.Included == nil {
@@ -784,7 +856,9 @@ func (a *account) verifyLocalCoverage(ctx context.Context, r txmanager.Record) e
 	return nil
 }
 
-func (a *account) sendPosition(ctx context.Context, next uint64, r txmanager.Record, op txmanager.Operation) error {
+func (a *publicationAction) manual() bool { return a.operation.Action != "" }
+
+func (a *publicationAction) sendPosition(ctx context.Context, next uint64, r txmanager.Record) error {
 	o := a.task
 	p, err := a.permission()
 	if err != nil {
@@ -794,7 +868,7 @@ func (a *account) sendPosition(ctx context.Context, next uint64, r txmanager.Rec
 		return errSource
 	}
 	if r.Included != nil {
-		if a.manual || (!r.Included.External && r.Included.Status != types.ReceiptStatusFailed) || p.Authorization == r.Intent.Authorization {
+		if a.manual() || (!r.Included.External && r.Included.Status != types.ReceiptStatusFailed) || p.Authorization == r.Intent.Authorization {
 			return errors.New("consumed group requires verified coverage or renewed publication authority")
 		}
 		return a.submitPosition(ctx, next, p, txmanager.Record{})
@@ -803,18 +877,18 @@ func (a *account) sendPosition(ctx context.Context, next uint64, r txmanager.Rec
 		if next != *o.Nonce || p.Authorization != r.Intent.Authorization {
 			return txmanager.ErrBusy
 		}
-		if a.manual {
-			a.action = r.ManualAction(op.Action)
+		if a.manual() {
+			a.action = r.ManualAction(a.operation.Action)
 		}
-	} else if a.manual {
+	} else if a.manual() {
 		return txmanager.ErrBusy
 	}
 	return a.submitPosition(ctx, next, p, r)
 }
 
-func (a *account) checkPositionSpend(ctx context.Context, v txmanager.View, p Permission, r txmanager.Record, intent txmanager.Intent, tx *types.Transaction) (*types.Transaction, error) {
-	err := a.manager.CheckSpend(ctx, v, intent, tx)
-	if a.manual || a.action != txmanager.Replace || !errors.Is(err, txmanager.ErrBudget) {
+func (a *publicationAction) checkPositionSpend(ctx context.Context, v txmanager.View, p Permission, r txmanager.Record, intent txmanager.Intent, tx *types.Transaction) (*types.Transaction, error) {
+	err := a.submission().CheckSpend(ctx, v, intent, tx)
+	if a.manual() || a.action != txmanager.Replace || !errors.Is(err, txmanager.ErrBudget) {
 		return tx, err
 	}
 	old, e := r.Versions[len(r.Versions)-1].Request()
@@ -829,10 +903,10 @@ func (a *account) checkPositionSpend(ctx context.Context, v txmanager.View, p Pe
 		return nil, err
 	}
 	a.action = txmanager.Replay
-	return old, a.manager.CheckSpend(ctx, v, intent, old)
+	return old, a.submission().CheckSpend(ctx, v, intent, old)
 }
 
-func (a *account) submitPosition(ctx context.Context, next uint64, p Permission, r txmanager.Record) error {
+func (a *publicationAction) submitPosition(ctx context.Context, next uint64, p Permission, r txmanager.Record) error {
 	m := a.manager
 	if err := a.checkCapacity(); err != nil {
 		return err
@@ -858,9 +932,9 @@ func (a *account) submitPosition(ctx context.Context, next uint64, p Permission,
 		}
 	}
 	if a.signatureOnly {
-		err = m.RecoverPublicationSignature(ctx, v, next)
+		err = a.submission().RecoverPublicationSignature(ctx, v, next)
 	} else {
-		_, err = m.Submit(ctx, v, intent, tx, a.action == txmanager.Replace)
+		_, err = a.submission().Submit(ctx, v, intent, tx, a.action == txmanager.Replace)
 	}
 	current, e := m.Record(next)
 	if errors.Is(e, pebble.ErrNotFound) {
@@ -877,7 +951,7 @@ func (a *account) submitPosition(ctx context.Context, next uint64, p Permission,
 	return errors.Join(err, e)
 }
 
-func (a *account) approvedPublication(ctx context.Context, v txmanager.View, p Permission, r txmanager.Record, tx *types.Transaction) (*types.Transaction, txmanager.Intent, error) {
+func (a *publicationAction) approvedPublication(ctx context.Context, v txmanager.View, p Permission, r txmanager.Record, tx *types.Transaction) (*types.Transaction, txmanager.Intent, error) {
 	o := a.task
 	fresh := len(r.Versions) == 0
 	var err error
@@ -904,7 +978,7 @@ func (a *account) approvedPublication(ctx context.Context, v txmanager.View, p P
 	return tx, intent, nil
 }
 
-func (a *account) authorizeSource(ctx context.Context, head *types.Header, p Permission, i txmanager.Intent, nonce uint64, mask *big.Int) error {
+func (a *publicationAction) authorizeSource(ctx context.Context, head *types.Header, p Permission, i txmanager.Intent, nonce uint64, mask *big.Int) error {
 	record, readErr := a.manager.Record(nonce)
 	frozen := readErr == nil
 	if frozen {
@@ -916,16 +990,16 @@ func (a *account) authorizeSource(ctx context.Context, head *types.Header, p Per
 	}
 	// A manual operation targets the exact journaled request. Its original
 	// authorization and on-chain coverage still apply after Accepted advances.
-	if a.Indexed && a.manual && !frozen {
+	if a.Indexed && a.manual() && !frozen {
 		return txmanager.ErrBusy
 	}
-	if a.Indexed && !a.manual {
+	if a.Indexed && !a.manual() {
 		return a.revalidate(ctx, head, p, frozen, mask)
 	}
 	return nil
 }
 
-func (a *account) fillPublication(ctx context.Context, tx *types.BlobTx, compact bool) error {
+func (a *publicationAction) fillPublication(ctx context.Context, tx *types.BlobTx, compact bool) error {
 	o := a.task
 	if a.source == nil && a.Prepared == "" {
 		return errors.New("new publication requires a Prepared URL")

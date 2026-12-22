@@ -66,7 +66,7 @@ func TestQueuedPositionIdentity(t *testing.T) {
 	if e != nil || json.Unmarshal(b, &got) != nil || got.BatchID != task.BatchID || got.GroupIndex == nil || *got.GroupIndex != task.GroupIndex || got.Route != "settlement" {
 		t.Fatal("changed queued identity", e)
 	}
-	a := account{Configuration: c}
+	a := publicationRound{account: &account{Configuration: c}}
 	a.Route = "other"
 	if e := a.ingest(t.Context()); e == nil || a.intake.State != "rejected" {
 		t.Fatal("conflicting target accepted", e)
@@ -91,14 +91,14 @@ func TestQueuedPermissionRange(t *testing.T) {
 	if err := txmanager.Initialize(t.Context(), dir, domain, client, txmanager.View{Block: h}); err != nil {
 		t.Fatal(err)
 	}
-	m, err := txmanager.Open(dir, domain, client, nil, nil)
+	m, err := txmanager.Open(dir, domain, client, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = m.Close() }()
 	zero := new(big.Int)
 	cfg := Configuration{Network: "approved", Route: "route", Domain: domain, TaskDirectory: filepath.Join(dir, "queue"), DailyBudgetWei: zero, MinBalanceWei: zero}
-	a := account{Configuration: cfg, manager: m, permit: filepath.Join(dir, "permit")}
+	a := publicationRound{account: &account{Configuration: cfg, manager: m, permit: filepath.Join(dir, "permit")}}
 	write := func(path string, value []byte, e error) {
 		t.Helper()
 		if e != nil {

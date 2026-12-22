@@ -105,7 +105,7 @@ func TestAccountDomainIsolation(t *testing.T) {
 		if err := Initialize(ctx, root, d, chain, View{genesis}); err != nil {
 			t.Fatal(tc, err)
 		}
-		m, err := Open(root, d, chain, nil, nil)
+		m, err := Open(root, d, chain, nil)
 		if err != nil {
 			t.Fatal(tc, err)
 		}
@@ -216,8 +216,8 @@ func TestJournalOnGeth(t *testing.T) {
 	active := policy
 	shorter := expires.Add(-30 * time.Minute)
 	var backend Backend = openingSigner{worker, func() { expires = shorter }}
-	open := func() *Manager {
-		m, err := Open(dir, d, chain, backend, func(c context.Context, v View, i Intent, t *types.Transaction) (*SpendingApproval, error) {
+	open := func() *Submission {
+		m, err := openSender(dir, d, chain, backend, func(c context.Context, v View, i Intent, t *types.Transaction) (*SpendingApproval, error) {
 			return active(c, v, i, t)
 		})
 		if err != nil {
@@ -236,7 +236,7 @@ func TestJournalOnGeth(t *testing.T) {
 	if _, e := m.Submit(ctx, view(), intent, first, false); e == nil || worker.calls != 0 {
 		t.Fatal("empty approval reached signer", e)
 	}
-	if other, e := Open(dir, d, chain, nil, nil); e == nil {
+	if other, e := Open(dir, d, chain, nil); e == nil {
 		_ = other.Close()
 		t.Fatal("duplicate writer")
 	}
@@ -620,7 +620,7 @@ func TestPreviewPendingAttribution(t *testing.T) {
 		return testApproval(), nil
 	}
 	signer := signing.Transaction{Key: local}
-	m, err := Open(dir, d, chain, signer, approve)
+	m, err := openSender(dir, d, chain, signer, approve)
 	check(err)
 	intent := Intent{Purpose: "execute", ProtocolVersion: 1, Authorization: common.Hash{2}, Messages: []common.Hash{{3}}}
 	tx := types.NewTx(&types.DynamicFeeTx{ChainID: id, Nonce: 7, Gas: params.TxGas, GasTipCap: big.NewInt(params.GWei), GasFeeCap: big.NewInt(3 * params.GWei), To: &sender})
@@ -646,7 +646,7 @@ func TestPreviewPendingAttribution(t *testing.T) {
 		}
 	}
 	check(reader.Close())
-	m, err = Open(dir, d, chain, signer, approve)
+	m, err = openSender(dir, d, chain, signer, approve)
 	check(err)
 	defer func() { _ = m.Close() }()
 	r, err := m.Record(7)
@@ -692,7 +692,7 @@ func TestPreviewAfterEthereumReorg(t *testing.T) {
 		return testApproval(), nil
 	}
 	signer := signing.Transaction{Key: local}
-	m, err := Open(dir, d, chain, signer, approve)
+	m, err := openSender(dir, d, chain, signer, approve)
 	check(err)
 	intent := Intent{Purpose: "execute", ProtocolVersion: 1, Authorization: common.Hash{2}, Messages: []common.Hash{{3}}}
 	call := func(n uint64, to common.Address) *types.Transaction {
@@ -734,7 +734,7 @@ func TestPreviewAfterEthereumReorg(t *testing.T) {
 		t.Errorf("preview did not require reconciliation after reorg: %v", err)
 	}
 	check(reader.Close())
-	m, err = Open(dir, d, chain, signer, approve)
+	m, err = openSender(dir, d, chain, signer, approve)
 	check(err)
 	defer func() { _ = m.Close() }()
 	prior, err := m.Record(7)
@@ -787,7 +787,7 @@ func TestFrozenReservePreviewTransitions(t *testing.T) {
 		q.DA.ReserveWei.SetUint64(price)
 		return q, nil
 	}
-	m, e := Open(dir, d, chain, signing.Transaction{Key: backend}, approve)
+	m, e := openSender(dir, d, chain, signing.Transaction{Key: backend}, approve)
 	check(e)
 	defer func() { _ = m.Close() }()
 	intent := Intent{Purpose: "execute", ProtocolVersion: 1, Authorization: common.Hash{2}, Messages: []common.Hash{{3}}}
@@ -875,7 +875,7 @@ func TestFinalizedCheckpointTransitions(t *testing.T) {
 	d := Domain{Genesis: genesis.Hash(), ChainID: id, Sender: sender, AllowReorg: true}
 	dir := t.TempDir()
 	check(Initialize(ctx, dir, d, chain, View{Block: genesis}))
-	m, err := Open(dir, d, chain, nil, nil)
+	m, err := Open(dir, d, chain, nil)
 	check(err)
 	defer func() { _ = m.Close() }()
 	node.Commit()
@@ -901,7 +901,7 @@ func TestFinalizedCheckpointTransitions(t *testing.T) {
 	step("lagging tag", tip, genesis, ErrNewView, false)
 	step("short view", genesis, genesis, ErrNewView, false)
 	check(m.Close())
-	m, err = Open(dir, d, chain, nil, nil)
+	m, err = Open(dir, d, chain, nil)
 	check(err)
 	step("still lagging", tip, genesis, ErrNewView, false)
 	step("caught up", tip, anchor, nil, false)
@@ -941,7 +941,7 @@ func TestResolveExternalFinalityConflict(t *testing.T) {
 	dir := t.TempDir()
 	chain := &lostResponse{Chain: client.(Chain), finalOverride: genesis}
 	check(Initialize(ctx, dir, d, chain, View{genesis}))
-	m, err := Open(dir, d, chain, signing.Transaction{Key: signer}, func(context.Context, View, Intent, *types.Transaction) (*SpendingApproval, error) {
+	m, err := openSender(dir, d, chain, signing.Transaction{Key: signer}, func(context.Context, View, Intent, *types.Transaction) (*SpendingApproval, error) {
 		return testApproval(), nil
 	})
 	check(err)
@@ -971,7 +971,7 @@ func TestResolveExternalFinalityConflict(t *testing.T) {
 	check(m.Close())
 	// The RPC recovers and supplies a valid local receipt after restart.
 	chain.Chain, chain.finalOverride = client.(Chain), genesis
-	m, err = Open(dir, d, chain, nil, nil)
+	m, err = openSender(dir, d, chain, nil, nil)
 	check(err)
 	n, err := m.Reconcile(ctx, View{head})
 	check(err)
@@ -1016,9 +1016,9 @@ func TestMetisUnknownNonceHistory(t *testing.T) {
 			dir := t.TempDir()
 			check(Initialize(ctx, dir, d, chain, genesis))
 			backend := &observedSigner{backend: signing.Transaction{Key: signer}}
-			open := func() *Manager {
+			open := func() *Submission {
 				t.Helper()
-				m, err := Open(dir, d, chain, backend, func(context.Context, View, Intent, *types.Transaction) (*SpendingApproval, error) {
+				m, err := openSender(dir, d, chain, backend, func(context.Context, View, Intent, *types.Transaction) (*SpendingApproval, error) {
 					return testApproval(), nil
 				})
 				check(err)
@@ -1141,7 +1141,7 @@ func testSuccessiveForks(t *testing.T, delay bool) {
 	d := Domain{Genesis: genesis.Block.Hash(), ChainID: id, Sender: sender, AllowReorg: true}
 	dir := t.TempDir()
 	check(Initialize(ctx, dir, d, chain, genesis))
-	m, e := Open(dir, d, chain, signing.Transaction{Key: signer}, func(context.Context, View, Intent, *types.Transaction) (*SpendingApproval, error) {
+	m, e := openSender(dir, d, chain, signing.Transaction{Key: signer}, func(context.Context, View, Intent, *types.Transaction) (*SpendingApproval, error) {
 		return testApproval(), nil
 	})
 	check(e)
@@ -1206,7 +1206,7 @@ func testSuccessiveForks(t *testing.T, delay bool) {
 		anchor = view()
 		check(m.Close())
 		chain.Chain = client.(Chain)
-		m, e = Open(dir, d, chain, nil, nil)
+		m, e = openSender(dir, d, chain, nil, nil)
 		check(e)
 	}
 	n, e := m.Reconcile(ctx, view())
@@ -1253,7 +1253,7 @@ func TestUnknownNonceReorg(t *testing.T) {
 	d := Domain{Genesis: genesis.Block.Hash(), ChainID: id, Sender: sender, AllowReorg: true}
 	dir := t.TempDir()
 	check(Initialize(ctx, dir, d, chain, genesis))
-	m, err := Open(dir, d, chain, nil, nil)
+	m, err := Open(dir, d, chain, nil)
 	check(err)
 	defer func() { _ = m.Close() }()
 	send := func(n uint64, to common.Address) {
@@ -1315,7 +1315,7 @@ func TestUnknownNonceReorg(t *testing.T) {
 		if e := Initialize(ctx, dir, d, chain, view()); e != nil {
 			t.Fatal(e)
 		}
-		wallet, e := Open(dir, d, chain, nil, nil)
+		wallet, e := Open(dir, d, chain, nil)
 		if e != nil {
 			t.Fatal(e)
 		}
@@ -1342,7 +1342,7 @@ func TestUnknownNonceReorg(t *testing.T) {
 	node.Commit()
 	freeze(6)
 	check(m.Close())
-	m, err = Open(dir, d, chain, nil, nil)
+	m, err = Open(dir, d, chain, nil)
 	check(err)
 	check(node.Fork(genesis.Block.Hash()))
 	node.Rollback()
@@ -1379,4 +1379,12 @@ func TestUnknownNonceReorg(t *testing.T) {
 	if _, e := m.ReconcileOperator(ctx, view(), op); !errors.Is(e, ErrReorg) {
 		t.Fatal("history conflict cleared", e)
 	}
+}
+
+func openSender(root string, d Domain, c Chain, backend Backend, authorize Authorize) (*Submission, error) {
+	m, err := Open(root, d, c, backend)
+	if err != nil {
+		return nil, err
+	}
+	return &Submission{Manager: m, Authorize: authorize}, nil
 }

@@ -189,7 +189,7 @@ func TestAccountAndPermissionExposure(t *testing.T) {
 	if err := createJournal(root, d); err != nil {
 		t.Fatal(err)
 	}
-	m, err := Open(root, d, feeCut{}, nil, nil)
+	m, err := Open(root, d, feeCut{}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

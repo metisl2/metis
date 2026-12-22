@@ -21,14 +21,14 @@ func (t Task) valid() bool {
 	return t.BatchID != (common.Hash{}) && t.GroupIndex < da.MaxGroups && (!t.All || t.GroupIndex == 0)
 }
 
-func (a *account) position(batch common.Hash, g uint32) *publicationObservation {
+func (a *publicationRound) position(batch common.Hash, g uint32) *publicationObservation {
 	// Loading an existing Watch restores its original dispatch mode. Discovery
 	// may select the same group without consuming an explicit queue entry.
 	return &publicationObservation{Indexed: a.Indexed, BatchID: batch, GroupIndex: g, Publisher: a.Domain.Sender, Network: a.view.Network, Target: a.view.SettlementTarget}
 }
 
 // Only frozen transaction facts are converted back to a group number.
-func (a *account) fromPublication(p *txmanager.Publication) (*publicationObservation, error) {
+func (a *publicationRound) fromPublication(p *txmanager.Publication) (*publicationObservation, error) {
 	if p == nil || p.Target != a.view.Key() || p.Network != a.view.Network || p.Offset >= da.MaxBatchBlobs || p.Offset%da.BlobsPerGroup != 0 {
 		return nil, txmanager.ErrBusy
 	}
@@ -58,7 +58,7 @@ func (o *publicationObservation) covered(bitmap *big.Int) bool {
 
 var errCapacity = errors.New("insufficient Ethereum Blob capacity for complete group")
 
-func (a *account) checkCapacity() error {
+func (a *publicationAction) checkCapacity() error {
 	limit := min(params.BlobTxMaxBlobs, eip4844.MaxBlobsPerBlock(a.view.Chain, a.view.Head.Time))
 	if len(a.task.hashes()) > limit {
 		return errCapacity

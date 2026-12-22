@@ -136,7 +136,7 @@ func (m *Manager) authorizeSpend(ctx context.Context, view View, id common.Hash,
 }
 
 // CheckSpend runs the same authorization before a scheduler reserves its queue rows.
-func (m *Manager) CheckSpend(ctx context.Context, view View, intent Intent, tx *types.Transaction) error {
+func (m Submission) CheckSpend(ctx context.Context, view View, intent Intent, tx *types.Transaction) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	_, err := m.authorizedReservation(ctx, view, intent, tx, nil)

@@ -463,7 +463,7 @@ func (round *scanRound) submitReserved(ctx context.Context, marks []scheduler.Re
 	if err := round.queue.Reserve(marks, revisit, round.nonce); err != nil {
 		return common.Hash{}, err
 	}
-	hash, err := round.manager.Submit(ctx, round.view, intent, tx, round.recovery == txmanager.Replace)
+	hash, err := round.worker.submission(round.manager).Submit(ctx, round.view, intent, tx, round.recovery == txmanager.Replace)
 	if err == nil {
 		round.budgetBlock = ""
 		round.submitted = true

@@ -43,7 +43,7 @@ Maintain a persistent due-time index with limited concurrency, per-round budgets
 ```text
 SelectReadyMessages -> ResolveAuthenticatedRoots -> GroupByEpochAndRootIdentity
     -> SplitContiguousRanges -> BuildFullProofs -> ComputeResourceEnvelope
-    -> SimulateAtPinnedTargetView -> FinalizeBatch -> TxManager.Submit
+    -> SimulateAtPinnedTargetView -> FinalizeBatch -> Submission.Submit
 ```
 
 The same Range contains only complete consecutive Envelopes with the same Epoch and RootIdentity. For example, 102, 104–106, and 108–109 are three separate single-leaf/RangeProof items. If the ABI supports multiple segments, they should be combined into a single transaction in a fixed order. Duplicate MessageID, position jumps, or implicit reordering are not allowed across ranges. If the ABI only supports a single segment, they should be submitted separately without bypassing the contract through guesswork interfaces or wrappers. The Dispatcher processes verified members in order. Members already terminal at inclusion are skipped. The worker reconciles their stored outcomes with zero newly earned fees in its receipt. Legal waits remain unconsumed. The actual behavior of Generic/Asset/Caller and the inheritance of the main specification §6.5–6.11 from cross-entry locks do not require additional independent system transactions.
@@ -60,6 +60,8 @@ Build a single direct Ethereum execution transaction for the selected message or
 ### 9.1 Shared Libraries and Coordination Domains
 
 For sharing purposes, Go `txmanager` coordinates accounts and `internal/signing` signs frozen requests; the DA Tool is reusable and does not depend on Executor business or DB. `NonceDomain=(ChainInstance, ChainID, SenderAddress)` includes actual network instances/Genesis; legacy signatures with the same ChainID can still be replayed on the old chain, and offline isolation does not affect the EVM signing domain. Deployment should avoid reusing work accounts/signing capabilities across old and new chains, and legacy signatures should be handled according to the main specification G-H. Each domain has a fencing local coordinator; normally, there is a maximum number of transactions not included in the transaction (this counts as one transaction in the multi-substitution version of Nonce); the next Nonce can be assigned only after actual inclusion, without waiting for finalized status. Two domains operate concurrently. Other processes/human wallets must not share accounts with the same coordinator; a default independent work account is used (L1 DA Publisher, Prover, L1 Execution Account, and L2 Operator are separate). V1 uses ordinary activated EVM signing transactions, with EIP-1559 being prioritized; the protocol permissions of the contract Operator remain valid, but direct EOA signing with local Keystore/KMS cannot impersonate the contract msg.sender. Verification of the contract call adaptation is required for use, and arbitrary contract wallets are not supported by default.
+
+The Manager owns the account journal, signer backend and nonce reconciliation. Each Submission binds its own spending authorization and any required pre-broadcast work. A scheduler preflight, a signer retry and the final send must evaluate the business checks for the selected action. No callback from a previous decision is retained on the Manager.
 
 ### 9.2 Transaction Intent and Signing Preimage
 

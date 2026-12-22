@@ -20,7 +20,7 @@ var errRegistrationMissing = errors.New("compact publication requires canonical 
 // A peer's provisional registration alone cannot support a new compact
 // signature. The account has already reconciled through head. Missing
 // historical evidence leaves the full publication path available.
-func (a *account) compactEvidence(ctx context.Context, nonce uint64, head *types.Header, mask *big.Int) bool {
+func (a *publicationAction) compactEvidence(ctx context.Context, nonce uint64, head *types.Header, mask *big.Int) bool {
 	// A confirmed local full call is sufficient even when the provider
 	// cannot serve historical state. Keep the two proof sources independent.
 	if nonce > 0 && a.lowerFullPublication(ctx, nonce, head, mask) {
@@ -37,7 +37,7 @@ func (a *account) compactEvidence(ctx context.Context, nonce uint64, head *types
 	return err == nil && coverage.Sign() != 0
 }
 
-func (a *account) lowerFullPublication(ctx context.Context, nonce uint64, head *types.Header, mask *big.Int) bool {
+func (a *publicationAction) lowerFullPublication(ctx context.Context, nonce uint64, head *types.Header, mask *big.Int) bool {
 	ctx, cancel := context.WithTimeout(ctx, a.manager.Policy.RPCTimeout)
 	defer cancel()
 	// The registering Full may have opened any group in this Batch.
@@ -57,7 +57,7 @@ func (a *account) lowerFullPublication(ctx context.Context, nonce uint64, head *
 	return false
 }
 
-func (a *account) confirmFull(ctx context.Context, head *types.Header, o *publicationObservation, r txmanager.Record) bool {
+func (a *publicationRound) confirmFull(ctx context.Context, head *types.Header, o *publicationObservation, r txmanager.Record) bool {
 	inc := r.Included
 	if inc == nil || inc.External || inc.Status != types.ReceiptStatusSuccessful || inc.Height > head.Number.Uint64() {
 		return false
@@ -96,7 +96,7 @@ func compactNonceGap(next, nonce uint64) error {
 
 // A compact nonce whose registration disappeared cannot be repaired by a
 // higher nonce from the same account. Keep watching the original liability.
-func (a *account) checkRegistration(ctx context.Context, next uint64, r txmanager.Record) error {
+func (a *positionCheck) checkRegistration(ctx context.Context, next uint64, r txmanager.Record) error {
 	tx, err := r.Versions[len(r.Versions)-1].Request()
 	if err != nil {
 		return err

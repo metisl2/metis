@@ -230,7 +230,7 @@ func (w *worker) runOperation(ctx context.Context, out io.Writer, op txmanager.O
 	if p.Indexed {
 		hash, err = w.submitManualMessages(ctx, v, r, tx, action == txmanager.Replace)
 	} else {
-		hash, err = m.Submit(ctx, v, r.Intent, tx, action == txmanager.Replace)
+		hash, err = w.submission(m).Submit(ctx, v, r.Intent, tx, action == txmanager.Replace)
 	}
 	if err != nil {
 		return err
@@ -374,7 +374,7 @@ func (w *worker) cancelOperation(ctx context.Context, out io.Writer, op txmanage
 			Reservation *txmanager.Reservation
 		}{r.Public(), q, risk})
 	}
-	hash, err := m.Cancel(ctx, v, op.Nonce, op.Intent, p.Authorization, q.Fee, q.Tip)
+	hash, err := w.submission(m).Cancel(ctx, v, op.Nonce, op.Intent, p.Authorization, q.Fee, q.Tip)
 	if err != nil {
 		return err
 	}
@@ -434,7 +434,7 @@ func (w *worker) submitManualMessages(ctx context.Context, v txmanager.View, r t
 		return common.Hash{}, err
 	}
 	// Only the journal owns the result once a send may have occurred.
-	return w.manager.Submit(ctx, v, r.Intent, tx, replace)
+	return w.submission(w.manager).Submit(ctx, v, r.Intent, tx, replace)
 }
 
 func (w *worker) bindManualMessages(ctx context.Context, q *scheduler.Queue, nonce uint64) error {

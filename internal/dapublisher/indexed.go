@@ -34,14 +34,14 @@ type selectionPlan struct {
 	head   *types.Header
 }
 
-func (a *account) preparedSource() prepared.Source {
+func (a *publicationRound) preparedSource() prepared.Source {
 	if a.source != nil {
 		return a.source
 	}
 	return prepared.Remote(a.Prepared)
 }
 
-func (a *account) page(parent context.Context, c prepared.Cursor) (prepared.Page, error) {
+func (a *publicationRound) page(parent context.Context, c prepared.Cursor) (prepared.Page, error) {
 	ctx, cancel := context.WithTimeout(parent, a.manager.Policy.RPCTimeout)
 	defer cancel()
 	p, e := a.preparedSource().Selected(ctx, c)
@@ -71,7 +71,7 @@ func (a *account) page(parent context.Context, c prepared.Cursor) (prepared.Page
 	return p, nil
 }
 
-func (a *account) resetProgress() {
+func (a *publicationRound) resetProgress() {
 	a.progress = progress{}
 	a.confirmation = nil
 	if a.live != nil {
@@ -79,7 +79,7 @@ func (a *account) resetProgress() {
 	}
 }
 
-func (a *account) prefix(ctx context.Context, h *types.Header) error {
+func (a *publicationRound) prefix(ctx context.Context, h *types.Header) error {
 	proof := a.progress.evidence
 	if proof == nil {
 		return nil
@@ -91,7 +91,7 @@ func (a *account) prefix(ctx context.Context, h *types.Header) error {
 }
 
 // Authenticate peer coverage before making any missing group eligible.
-func (a *account) inspectBatch(ctx context.Context, ref prepared.Ref) (*big.Int, error) {
+func (a *publicationRound) inspectBatch(ctx context.Context, ref prepared.Ref) (*big.Int, error) {
 	p, e := readPreparedManifest(ctx, a.preparedSource(), ref.ID, 0, a.view.Network)
 	if e != nil {
 		return nil, e
@@ -114,14 +114,14 @@ func (a *account) inspectBatch(ctx context.Context, ref prepared.Ref) (*big.Int,
 	return mask, nil
 }
 
-func (a *account) confirmBatch(ctx context.Context, o *publicationObservation, mask *big.Int) error {
+func (a *publicationRound) confirmBatch(ctx context.Context, o *publicationObservation, mask *big.Int) error {
 	t := Task{BatchID: o.BatchID, All: true}
 	a.result = newResult(t)
 	end := uint32(da.GroupCount(len(o.BatchHashes))) // #nosec G115 -- at most 43 groups.
 	for g := range end {
 		a.result.MissingGroups = append(a.result.MissingGroups, g)
 	}
-	if e := a.confirmRequest(ctx, t, end, mask); e != nil {
+	if _, e := a.confirmRequest(ctx, t, end, mask); e != nil {
 		return e
 	}
 	for _, g := range a.result.MissingGroups {
@@ -132,7 +132,7 @@ func (a *account) confirmBatch(ctx context.Context, o *publicationObservation, m
 	return nil
 }
 
-func (a *account) discover(ctx context.Context, occupied bool) (task *Task, err error) {
+func (a *publicationRound) discover(ctx context.Context, occupied bool) (task *Task, err error) {
 	start := prepared.Start(a.view.Network, a.view.SettlementTarget, a.view.Anchor)
 	p := &a.progress
 	defer func() {
@@ -188,7 +188,7 @@ func (a *account) discover(ctx context.Context, occupied bool) (task *Task, err 
 	}
 }
 
-func (a *account) planMissing(ref prepared.Ref, mask *big.Int, occupied bool) (*Task, error) {
+func (a *publicationRound) planMissing(ref prepared.Ref, mask *big.Int, occupied bool) (*Task, error) {
 	p := &a.progress
 	a.plan = &selectionPlan{p.cursor, ref, mask, a.view.Head}
 	// Keep the selection and coverage evidence for recovery. Only a free
@@ -219,9 +219,9 @@ func (a *account) planMissing(ref prepared.Ref, mask *big.Int, occupied bool) (*
 
 // The exact parent boundary lets a frozen nonce recover independently of
 // an earlier gap. A new request must also retain the entire Included prefix.
-func (a *account) revalidate(ctx context.Context, h *types.Header, permit Permission, frozen bool, mask *big.Int) error {
+func (a *publicationAction) revalidate(ctx context.Context, h *types.Header, permit Permission, frozen bool, mask *big.Int) error {
 	o := a.task
-	plan := a.plan
+	plan := a.selection
 	if plan == nil || plan.ref.ID != o.BatchID {
 		return prepared.ErrChanged
 	}
@@ -261,7 +261,7 @@ func (a *account) revalidate(ctx context.Context, h *types.Header, permit Permis
 	return nil
 }
 
-func (a *account) checkSelected(ctx context.Context, c prepared.Cursor, ref prepared.Ref) error {
+func (a *publicationRound) checkSelected(ctx context.Context, c prepared.Cursor, ref prepared.Ref) error {
 	page, err := a.page(ctx, c)
 	if err != nil {
 		a.resetProgress()
@@ -273,7 +273,7 @@ func (a *account) checkSelected(ctx context.Context, c prepared.Cursor, ref prep
 	return nil
 }
 
-func (a *account) recoveryPlan(ctx context.Context, o *publicationObservation) error {
+func (a *publicationRound) recoveryPlan(ctx context.Context, o *publicationObservation) error {
 	start := prepared.Start(a.view.Network, a.view.SettlementTarget, a.view.Anchor)
 	page, e := a.page(ctx, start)
 	if e != nil {
@@ -289,8 +289,7 @@ func (a *account) recoveryPlan(ctx context.Context, o *publicationObservation) e
 	if e != nil {
 		return e
 	}
-	observer := *a
-	observer.confirmation = nil
+	observer := publicationRound{account: a.account, view: a.view}
 	if e = observer.confirmBatch(ctx, o, mask); e != nil {
 		return e
 	}
@@ -298,7 +297,7 @@ func (a *account) recoveryPlan(ctx context.Context, o *publicationObservation) e
 	return nil
 }
 
-func (a *account) runIndexed(parent, ctx context.Context, n uint64, reconcileErr error, process func(context.Context, Task, bool) error) error {
+func (a *publicationRound) runIndexed(parent, ctx context.Context, n uint64, reconcileErr error, process func(context.Context, Task) error) error {
 	a.plan = nil
 	if reconcileErr != nil {
 		return reconcileErr
@@ -314,17 +313,15 @@ func (a *account) runIndexed(parent, ctx context.Context, n uint64, reconcileErr
 		if e != nil {
 			return e
 		}
-		if e = process(parent, Task{BatchID: pending.BatchID, GroupIndex: pending.GroupIndex}, true); e != nil {
+		if e = a.watch(parent, Task{BatchID: pending.BatchID, GroupIndex: pending.GroupIndex}, n, reconcileErr); e != nil {
 			return e
 		}
 	}
 	scan, cancel := context.WithTimeout(ctx, min(time.Minute, 3*a.manager.Policy.RPCTimeout))
 	// Discovery checks inclusion, not finality. Only a task processed by
 	// the worker can be skipped during the independent watch rotation.
-	blocking := a.task
 	task, discoveryErr := a.discover(scan, occupied)
 	cancel()
-	a.task = blocking
 	if occupied {
 		if r.PublicationSource != txmanager.Indexed {
 			return errSource
@@ -338,5 +335,5 @@ func (a *account) runIndexed(parent, ctx context.Context, n uint64, reconcileErr
 	} else if discoveryErr != nil || task == nil {
 		return discoveryErr
 	}
-	return errors.Join(process(ctx, *task, false), discoveryErr)
+	return errors.Join(process(ctx, *task), discoveryErr)
 }

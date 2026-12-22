@@ -112,7 +112,7 @@ func localTakeover(t *testing.T, boundary string) {
 	if err := Initialize(ctx, dir, domain, backend.Client().(Chain), View{genesis}); err != nil {
 		t.Fatal(err)
 	}
-	m, err := Open(dir, domain, chain, nil, nil)
+	m, err := Open(dir, domain, chain, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -162,7 +162,7 @@ func localTakeover(t *testing.T, boundary string) {
 	child(boundary)
 	backend.Commit()
 	child("exit-included")
-	m, err = Open(dir, domain, chain, nil, nil)
+	m, err = Open(dir, domain, chain, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -243,7 +243,7 @@ func runTakeoverCoordinator(t *testing.T, mode string) {
 	domain := Domain{Genesis: genesis.Hash(), ChainID: id, AllowReorg: true, Sender: common.HexToAddress(os.Getenv("METIS_TEST_TAKEOVER_SENDER"))}
 	dir := filepath.Join(root, "journal")
 	if mode == "contend" {
-		m, err := Open(dir, domain, c, nil, nil)
+		m, err := Open(dir, domain, c, nil)
 		if err == nil {
 			_ = m.Close()
 			t.Fatal("second process acquired active journal")
@@ -255,7 +255,7 @@ func runTakeoverCoordinator(t *testing.T, mode string) {
 	}
 	if strings.HasPrefix(mode, "exit-") {
 		w := exitingWorker{c, fileSigner{filepath.Join(root, "old.json"), filepath.Join(root, "old.password"), domain.Sender}, mode}
-		m, err := Open(dir, domain, &lostResponse{Chain: w}, w, takeoverPolicy)
+		m, err := openSender(dir, domain, &lostResponse{Chain: w}, w, takeoverPolicy)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -284,7 +284,7 @@ func runTakeoverCoordinator(t *testing.T, mode string) {
 		t.Fatal(err)
 	}
 	signing := &observedSigner{backend: replacement}
-	m, err := Open(dir, domain, c, signing, takeoverPolicy)
+	m, err := openSender(dir, domain, c, signing, takeoverPolicy)
 	if err != nil {
 		t.Fatal(err)
 	}

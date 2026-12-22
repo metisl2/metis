@@ -171,12 +171,12 @@ func TestDisabledPrincipalBeforeBroadcast(t *testing.T) {
 		backend.statuses[messages[0].ID] = bridge.StatusDisabled
 		backend.balance = 11
 	}}
-	w.manager, err = txmanager.Open(root, domain, chain, signer, authorize)
+	w.manager, err = txmanager.Open(root, domain, chain, signer)
 	check(err)
 	defer func() { check(w.manager.Close()) }()
 	intent := txmanager.Intent{Purpose: purpose, Authorization: common.Hash{1}, ProtocolVersion: 1, Messages: messageIDs(messages)}
 	tx := types.NewTx(&types.DynamicFeeTx{ChainID: domain.ChainID, To: &w.cfg.Dispatcher, Gas: params.TxGas, GasTipCap: big.NewInt(params.GWei), GasFeeCap: big.NewInt(3 * params.GWei)})
-	_, err = w.manager.Submit(ctx, view, intent, tx, false)
+	_, err = (txmanager.Submission{Manager: w.manager, Authorize: authorize}).Submit(ctx, view, intent, tx, false)
 	if !errors.Is(err, errWaiting) || !strings.Contains(err.Error(), "insufficient native reserve") {
 		t.Fatal("expected original 13 wei exposure", err)
 	}

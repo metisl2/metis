@@ -216,7 +216,7 @@ func canonicalReceipt(ctx context.Context, client *ethclient.Client, hash common
 	return receipt, nil
 }
 
-func (a *account) lookupCarrier(ctx context.Context, o *publicationObservation, head *types.Header) (*types.Receipt, error) {
+func (a *publicationRound) lookupCarrier(ctx context.Context, o *publicationObservation, head *types.Header) (*types.Receipt, error) {
 	p := o.frozenPosition()
 	contract, err := registryABI()
 	if err != nil {
@@ -257,7 +257,7 @@ func (a *account) lookupCarrier(ctx context.Context, o *publicationObservation, 
 // Give each known hash a turn before historical logs. If a lookup exhausts
 // a fresh round, resume after it. A later hash that got only the tail of a
 // round can retry first on the next one.
-func (a *account) knownRegistration(ctx context.Context, o *publicationObservation, p frozenPosition, event abi.Event, number *big.Int, s *carrierSearch) (*types.Receipt, error) {
+func (a *publicationRound) knownRegistration(ctx context.Context, o *publicationObservation, p frozenPosition, event abi.Event, number *big.Int, s *carrierSearch) (*types.Receipt, error) {
 	count := len(o.SignedVersions)
 	if known := o.Included; known != nil && !slices.Contains(o.SignedVersions, known.TxHash) {
 		count++
@@ -297,7 +297,7 @@ func (a *account) knownRegistration(ctx context.Context, o *publicationObservati
 
 // Reuse completed pages across head advances only while the original
 // sampled head is still canonical. RPC failures leave the cursor intact.
-func (a *account) resumeSearch(ctx context.Context, o *publicationObservation, head *types.Header) (*carrierSearch, error) {
+func (a *publicationRound) resumeSearch(ctx context.Context, o *publicationObservation, head *types.Header) (*carrierSearch, error) {
 	height := head.Number.Uint64()
 	if s := o.Search; s != nil && s.AnchorHeight <= height {
 		err := a.checkCanonical(ctx, s.AnchorHeight, s.AnchorHash)
@@ -316,7 +316,7 @@ var errCarrierUnavailable = errors.New("registered publication has no canonical 
 
 // Search newest first. Geth can enforce a smaller rpc.rangelimit than
 // the normal log window. Retry the same upper bound with a shorter page.
-func (a *account) searchRegistration(ctx context.Context, o *publicationObservation, p frozenPosition, event abi.Event, s *carrierSearch, checkedReceipts bool) (*types.Receipt, error) {
+func (a *publicationRound) searchRegistration(ctx context.Context, o *publicationObservation, p frozenPosition, event abi.Event, s *carrierSearch, checkedReceipts bool) (*types.Receipt, error) {
 	start := a.view.FromBlock
 	query := ethereum.FilterQuery{Addresses: []common.Address{p.registry}, Topics: [][]common.Hash{{event.ID}, {p.batch}}}
 	var lookupErr error
@@ -417,7 +417,7 @@ func (p frozenPosition) carrierReceipt(ctx context.Context, client *ethclient.Cl
 	return receipt, nil
 }
 
-func (a *account) bitmap(ctx context.Context, o *publicationObservation, head *types.Header) (*big.Int, error) {
+func (a *publicationRound) bitmap(ctx context.Context, o *publicationObservation, head *types.Header) (*big.Int, error) {
 	contract, err := registryABI()
 	if err != nil {
 		return nil, err
@@ -441,7 +441,7 @@ func (a *account) bitmap(ctx context.Context, o *publicationObservation, head *t
 	return bitmap, nil
 }
 
-func (a *account) archivePublication(ctx context.Context, archive *dastore.Store, tx *types.Transaction) error {
+func (a *publicationAction) archivePublication(ctx context.Context, archive *dastore.Store, tx *types.Transaction) error {
 	o := a.task
 	sidecar, err := o.frozenPublication(tx)
 	if err != nil {

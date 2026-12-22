@@ -84,7 +84,7 @@ func withdrawDuringArchiveSignature(t *testing.T, w worker, p scheduler.Permissi
 		if err := txmanager.Initialize(ctx, root, w.cfg.Domain, w.client, view); err != nil {
 			t.Fatal(err)
 		}
-		m, err := txmanager.Open(root, w.cfg.Domain, metisFeeChain{w.client}, key, w.spendingQuote)
+		m, err := txmanager.Open(root, w.cfg.Domain, metisFeeChain{w.client}, key)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -140,7 +140,7 @@ func recoverLostCancellation(t *testing.T, sc scheduler.Configuration, permit sc
 	defer c.Close()
 	signer := &lostCancellation{Backend: backend}
 	w := worker{cfg: sc, client: c, permit: write("cancel.json", permit)}
-	m, e := txmanager.Open(sc.JournalRoot, sc.Domain, metisFeeChain{c}, signer, w.spendingQuote)
+	m, e := txmanager.Open(sc.JournalRoot, sc.Domain, metisFeeChain{c}, signer)
 	if e != nil {
 		t.Fatal(e)
 	}

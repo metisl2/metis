@@ -566,7 +566,7 @@ func TestSignedBridgeArchive(t *testing.T) {
 	if pool.PooledTransaction(archived.Hash()) != nil {
 		t.Fatal("signed despite insufficient DA budget")
 	}
-	observer, err := txmanager.Open(cfg.JournalRoot, cfg.Domain, metisFeeChain{client}, nil, nil)
+	observer, err := txmanager.Open(cfg.JournalRoot, cfg.Domain, metisFeeChain{client}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2024,7 +2024,7 @@ func TestSignedBridgeArchive(t *testing.T) {
 			checkQueue(t)
 		})
 	}
-	m, err := txmanager.Open(cfg.JournalRoot, cfg.Domain, metisFeeChain{client}, nil, nil)
+	m, err := txmanager.Open(cfg.JournalRoot, cfg.Domain, metisFeeChain{client}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2365,7 +2365,7 @@ func TestSignedBridgeArchive(t *testing.T) {
 					Cumulative: p.CumulativeBudgetWei, MinimumBalance: cfg.MinBalanceWei, DA: quote,
 				}, nil
 			}
-			m, err := txmanager.Open(outage.JournalRoot, cfg.Domain, chain, observer.workingKey(), authorize)
+			m, err := txmanager.Open(outage.JournalRoot, cfg.Domain, chain, observer.workingKey())
 			check(err)
 			defer func() { _ = m.Close() }()
 			r, err := m.Record(archived.Nonce())
@@ -2427,7 +2427,7 @@ func TestSignedBridgeArchive(t *testing.T) {
 			chain.pending++
 			checkBlocked(txmanager.ErrUnattributedPending, now.Add(-time.Second))
 			chain.pending = next
-			_, err = m.Submit(ctx, view, r.Intent, tx, false)
+			_, err = (txmanager.Submission{Manager: m, Authorize: authorize}).Submit(ctx, view, r.Intent, tx, false)
 			check(err)
 			chain.pending++
 			checkBlocked(txmanager.ErrUnattributedPending, later)

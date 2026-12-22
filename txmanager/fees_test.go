@@ -45,7 +45,7 @@ func TestDAExposureAndReceiptAcrossVersions(t *testing.T) {
 		t.Fatal(err)
 	}
 	open := func() *Manager {
-		m, err := openJournal(dir, domain, chain, nil, nil, false)
+		m, err := openJournal(dir, domain, chain, nil, false)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -84,7 +84,7 @@ func TestDAExposureAndReceiptAcrossVersions(t *testing.T) {
 		t.Fatal(err)
 	}
 	// These synthetic liabilities intentionally lack authentic signatures.
-	if bad, e := Open(dir, domain, chain, nil, nil); e == nil {
+	if bad, e := Open(dir, domain, chain, nil); e == nil {
 		_ = bad.Close()
 		t.Fatal("opened unauthenticated pending records")
 	}
@@ -166,7 +166,7 @@ func TestSpendingLimitsAcrossReconciliation(t *testing.T) {
 		t.Fatal(err)
 	}
 	open := func() *Manager {
-		m, err := openJournal(dir, domain, chain, nil, nil, false)
+		m, err := openJournal(dir, domain, chain, nil, false)
 		if err != nil {
 			t.Fatal(err)
 		}

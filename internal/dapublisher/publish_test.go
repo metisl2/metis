@@ -548,7 +548,7 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		return &txmanager.SpendingApproval{Expires: time.Now().Add(time.Hour), Daily: big.NewInt(1e9), Cumulative: big.NewInt(1e9), Balance: big.NewInt(1e9), MinimumBalance: new(big.Int)}, nil
 	}
 	open := func() *txmanager.Manager {
-		m, e := txmanager.Open(dir, domain, client, signer, authorize)
+		m, e := txmanager.Open(dir, domain, client, signer)
 		if e != nil {
 			t.Fatal(e)
 		}
@@ -564,11 +564,14 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 	first := build(2)
 	malformed := *sidecar
 	malformed.Proofs = malformed.Proofs[:1]
-	if _, e := m.Submit(ctx, v, intent, first.WithBlobTxSidecar(&malformed), false); e == nil || backend.broadcasts != 0 {
+	if _, e := (txmanager.Submission{Manager: m, Authorize: authorize}).Submit(ctx, v, intent, first.WithBlobTxSidecar(&malformed), false); e == nil || backend.broadcasts != 0 {
 		t.Fatal("accepted incomplete cell proofs", e)
 	}
 	denyBroadcast := func(context.Context, *types.Transaction) (txmanager.View, error) {
 		return txmanager.View{}, txmanager.ErrArchive
+	}
+	denyArchive := func(_ *publicationAction, ctx context.Context, tx *types.Transaction) (txmanager.View, error) {
+		return denyBroadcast(ctx, tx)
 	}
 	t.Run("correct KMS ARN after restart", func(t *testing.T) {
 		endpoint := testrustack.Configure(t)
@@ -581,18 +584,18 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		if err := txmanager.Initialize(ctx, root, d, client, v); err != nil {
 			t.Fatal(err)
 		}
-		open := func(arn string) *txmanager.Manager {
+		open := func(arn string) *txmanager.Submission {
 			key := signing.WorkingKey{Sender: address, KMSKeyARN: arn}
-			journal, err := txmanager.Open(root, d, client, key, authorize)
+			mgr, err := txmanager.Open(root, d, client, key)
 			if err != nil {
 				t.Fatal(err)
 			}
-			journal.BeforeBroadcast = denyBroadcast
+			journal := &txmanager.Submission{Manager: mgr, Authorize: authorize, BeforeBroadcast: denyBroadcast}
 			return journal
 		}
 		var revokeOnLookup atomic.Bool
 		var signs atomic.Int32
-		var active atomic.Pointer[txmanager.Manager]
+		var active atomic.Pointer[txmanager.Submission]
 		proxy := httptest.NewServer(testrustack.Observe(t, endpoint, func(req *http.Request) {
 			if req.Header.Get("X-Amz-Target") == "TrentService.GetPublicKey" && revokeOnLookup.Swap(false) {
 				revoked.Store(true)
@@ -632,8 +635,7 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 			t.Fatal("corrected KMS key could not sign at original nonce", err, signs.Load())
 		}
 	})
-	m.BeforeBroadcast = denyBroadcast
-	hash, e := m.Submit(ctx, v, intent, first, false)
+	hash, e := (txmanager.Submission{Manager: m, Authorize: authorize, BeforeBroadcast: denyBroadcast}).Submit(ctx, v, intent, first, false)
 	if e == nil || backend.broadcasts != 0 || hash == (common.Hash{}) {
 		t.Fatal("missing archive did not block broadcast", e)
 	}
@@ -649,7 +651,7 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 	if e != nil || !reflect.DeepEqual(old.BlobTxSidecar(), sidecar) {
 		t.Fatal("sidecar unavailable", e)
 	}
-	if _, err := m.Cancel(ctx, v, nonce, r.ID, common.Hash{8}, big.NewInt(5), big.NewInt(5)); err == nil || backend.broadcasts != 0 {
+	if _, err := (txmanager.Submission{Manager: m, Authorize: authorize}).Cancel(ctx, v, nonce, r.ID, common.Hash{8}, big.NewInt(5), big.NewInt(5)); err == nil || backend.broadcasts != 0 {
 		t.Fatal("self-cancelled a reserved blob publication", err)
 	}
 	changed := intent
@@ -658,18 +660,18 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 	position := *intent.Publication
 	position.Target = wrongTarget.Key()
 	changed.Publication = &position
-	if _, err := m.Submit(ctx, v, changed, old, false); !errors.Is(err, txmanager.ErrBusy) || backend.broadcasts != 0 {
+	if _, err := (txmanager.Submission{Manager: m, Authorize: authorize}).Submit(ctx, v, changed, old, false); !errors.Is(err, txmanager.ErrBusy) || backend.broadcasts != 0 {
 		t.Fatal("reused an outstanding nonce for a different settlement instance", err)
 	}
 	revoked.Store(true)
-	if _, e = m.Submit(ctx, v, intent, old, false); e == nil || backend.broadcasts != 0 {
+	if _, e = (txmanager.Submission{Manager: m, Authorize: authorize}).Submit(ctx, v, intent, old, false); e == nil || backend.broadcasts != 0 {
 		t.Fatal("revoked replay")
 	}
 	revoked.Store(false)
-	if got, e := m.Submit(ctx, v, intent, old, false); e == nil || got != hash || !bytes.Equal(backend.raw, r.Versions[0].Raw) {
+	if got, e := (txmanager.Submission{Manager: m, Authorize: authorize}).Submit(ctx, v, intent, old, false); e == nil || got != hash || !bytes.Equal(backend.raw, r.Versions[0].Raw) {
 		t.Fatal("lost reply or changed replay", e)
 	}
-	if _, e = m.Submit(ctx, v, intent, build(5), true); e == nil || backend.broadcasts != 2 {
+	if _, e = (txmanager.Submission{Manager: m, Authorize: authorize}).Submit(ctx, v, intent, build(5), true); e == nil || backend.broadcasts != 2 {
 		t.Fatal("replacement not attempted", e)
 	}
 	if err = m.Close(); err != nil {
@@ -686,7 +688,7 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer monitor.Close()
-		a := account{Domain: domain, TaskDirectory: t.TempDir(), client: client, view: view, manager: m}
+		a := publicationRound{account: &account{Configuration: Configuration{Domain: domain, TaskDirectory: t.TempDir()}, client: client, manager: m}, view: view}
 		// The worker stopped between saving this position and writing
 		// its signing request. Another position acquired the nonce.
 		different := manifest
@@ -709,7 +711,7 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		if err = watched.load(m); err != nil || watched.Nonce != nil || watched.LastCheckedAt.IsZero() || a.task.BatchID != id || backend.broadcasts != 2 {
+		if err = watched.load(m); err != nil || watched.Nonce != nil || watched.LastCheckedAt.IsZero() || a.reported.BatchID != id || backend.broadcasts != 2 {
 			t.Fatal("stalled coverage", err)
 		}
 	})
@@ -760,7 +762,7 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 	backend.receipts[unrelated.TxHash] = &types.Receipt{Status: types.ReceiptStatusSuccessful, TxHash: unrelated.TxHash, BlockHash: header.Hash(), BlockNumber: header.Number, Logs: []*types.Log{&unrelated}}
 	backend.receipts[external.Hash()] = &types.Receipt{Status: types.ReceiptStatusSuccessful, TxHash: external.Hash(), BlockHash: header.Hash(), BlockNumber: header.Number, Logs: []*types.Log{&entry}}
 	o := publicationObservation{BatchID: id, Publisher: sender, Network: view.Network, Target: view.SettlementTarget, Manifest: manifest, BatchBlobCount: len(hashes), BatchHashes: hashes}
-	a := account{client: client, view: view}
+	a := publicationRound{account: &account{client: client}, view: view}
 	t.Run("journal carrier without log search", func(t *testing.T) {
 		saved := backend.receipts[hash]
 		newer := r.Versions[1].Hash
@@ -802,27 +804,27 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		}
 		root := t.TempDir()
 		check(txmanager.Initialize(ctx, root, domain, client, v))
-		journal, e := txmanager.Open(root, domain, client, nil, nil)
+		journal, e := txmanager.Open(root, domain, client, nil)
 		check(e)
 		defer func() { _ = journal.Close() }()
 		waiting := publicationObservation{BatchID: id, Publisher: sender, Network: view.Network, Target: view.SettlementTarget, Manifest: manifest, BatchBlobCount: len(hashes), BatchHashes: hashes}
 		check(waiting.saveTracked(journal, true))
 		check(journal.Close())
-		journal, e = txmanager.Open(root, domain, client, nil, nil)
+		journal, e = txmanager.Open(root, domain, client, nil)
 		check(e)
 		monitor, e := telemetry.StartWorker("", filepath.Join(root, "status.json"), "publisher")
 		check(e)
 		defer monitor.Close()
 		inbox := filepath.Join(root, "inbox")
 		check(os.WriteFile(inbox, []byte("not a directory"), 0600))
-		worker := account{Domain: domain, TaskDirectory: inbox, client: client, view: view, manager: journal}
+		worker := publicationRound{account: &account{Configuration: Configuration{Domain: domain, TaskDirectory: inbox}, client: client, manager: journal}, view: view}
 		var after string
 		e = worker.round(ctx, nil, &after, monitor)
 		if pathErr, ok := errors.AsType[*os.PathError](e); !ok || pathErr.Path != inbox {
 			t.Errorf("missing inbox failure: %v", e)
 		}
 		check(journal.Close())
-		journal, e = txmanager.Open(root, domain, client, nil, nil)
+		journal, e = txmanager.Open(root, domain, client, nil)
 		check(e)
 		check(waiting.load(journal))
 		watched, e := journal.NextTask("")
@@ -845,7 +847,7 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 			t.Fatal("lost unfinished task", watched)
 		}
 	})
-	approve := func(t *testing.T, a *account, permit Permission) {
+	approve := func(t *testing.T, a *publicationAction, permit Permission) {
 		t.Helper()
 		data, err := json.Marshal(permit)
 		if err != nil {
@@ -884,26 +886,27 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		defer func() { check(o.save(m)) }()
 		check(m.Close())
 		budget := big.NewInt(1e9)
-		worker := account{task: &task, view: view, Domain: domain, client: client, DailyBudgetWei: budget, MinBalanceWei: new(big.Int), permit: filepath.Join(dir, "renew-permit"), Prepared: servePrepared(t)}
+		worker := publicationAction{task: &task, publicationRound: &publicationRound{view: view, account: &account{Configuration: Configuration{Domain: domain, DailyBudgetWei: budget, MinBalanceWei: new(big.Int), Prepared: servePrepared(t)}, client: client, permit: filepath.Join(dir, "renew-permit")}}}
 		permit := Permission{Target: task.Target, FirstGroup: &task.GroupIndex, LastGroup: &task.GroupIndex, Authorization: common.Hash{2}, Expires: time.Now().Add(time.Hour), GasLimit: 400000, FeeCapWei: budget, TipCapWei: budget, BlobFeeCapWei: budget, CumulativeBudgetWei: budget, MaxNetworkFeeWei: budget}
 		approve(t, &worker, permit)
 		// Stop at the manager's second spending check, after preflight
 		// persisted the nonce proposal and before the first signing request.
 		var calls int
 		stop := errors.New("stop before signing")
-		m, err = txmanager.Open(dir, domain, client, signer, func(ctx context.Context, v txmanager.View, i txmanager.Intent, tx *types.Transaction) (*txmanager.SpendingApproval, error) {
+		m, err = txmanager.Open(dir, domain, client, signer)
+		worker.readView = func(ctx context.Context) (settlementView, error) {
 			calls++
 			if calls == 2 {
-				return nil, stop
+				return settlementView{}, stop
 			}
-			return worker.authorize(ctx, v, i, tx)
-		})
+			return view, nil
+		}
 		check(err)
 		worker.manager = m
 		logs := backend.logs
 		backend.logs = nil
 		defer func() { backend.logs = logs }()
-		if e := worker.sendPosition(ctx, next, r, txmanager.Operation{}); !errors.Is(e, stop) {
+		if e := worker.sendPosition(ctx, next, r); !errors.Is(e, stop) {
 			t.Fatal("did not reach interruption", e)
 		}
 		raw, e := m.Task(task.key())
@@ -919,12 +922,12 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		worker.manager = m
 		worker.task = &publicationObservation{BatchID: id, Network: view.Network, Target: view.SettlementTarget, Publisher: sender}
 		check(worker.task.load(m))
-		consumed, e := worker.loadPosition(next, nil)
+		consumed, e := (&positionCheck{worker.publicationRound, worker.task, primary}).loadPosition(next, nil)
 		check(e)
 		permit.Authorization = intent.Authorization
 		approve(t, &worker, permit)
 		before := backend.broadcasts
-		if e = worker.sendPosition(ctx, next, consumed, txmanager.Operation{}); e == nil || !strings.Contains(e.Error(), "renewed publication authority") || backend.broadcasts != before {
+		if e = worker.sendPosition(ctx, next, consumed); e == nil || !strings.Contains(e.Error(), "renewed publication authority") || backend.broadcasts != before {
 			t.Fatal("old permit accepted after restart", e)
 		}
 	})
@@ -936,9 +939,8 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		nonce = 2
 		a.manager = m
 		a.Domain = domain
-		m.BeforeBroadcast = denyBroadcast
 		retired := priced(6, 2, 4)
-		h, err := m.Submit(ctx, v, intent, retired, false)
+		h, err := (txmanager.Submission{Manager: m, Authorize: authorize, BeforeBroadcast: denyBroadcast}).Submit(ctx, v, intent, retired, false)
 		if !errors.Is(err, txmanager.ErrArchive) {
 			t.Fatal(err)
 		}
@@ -990,7 +992,7 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		backend.head, backend.nonce = head, hexutil.Uint64(nonce+1)
 		backend.receipts[occupant.Hash()] = &types.Receipt{TxHash: occupant.Hash(), BlockNumber: head.Number, BlockHash: head.Hash(), Logs: []*types.Log{}, GasUsed: 21000, EffectiveGasPrice: big.NewInt(2)}
 		check(m.Close())
-		m, e = txmanager.Open(dir, domain, externalBlockChain{client, block, nonce}, nil, nil)
+		m, e = txmanager.Open(dir, domain, externalBlockChain{client, block, nonce}, nil)
 		check(e)
 		fork := txmanager.View{Block: head}
 		if _, e = m.Reconcile(ctx, fork); !errors.Is(e, txmanager.ErrUnknownNonce) {
@@ -1003,7 +1005,6 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		check(m.Close())
 		m = open()
 		a.manager = m
-		m.BeforeBroadcast = denyBroadcast
 		delete(backend.receipts, occupant.Hash())
 		backend.head, backend.nonce = types.CopyHeader(head), hexutil.Uint64(nonce)
 		backend.head.Extra = []byte{1}
@@ -1053,15 +1054,15 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		if snap, err := m.Snapshot(0, nil); err != nil || snap.Pending != 0 || snap.NextNonce != nonce {
 			t.Fatal("lost cursor", err)
 		}
-		if _, err = m.Submit(ctx, v, intent, retired, false); err == nil || errors.Is(err, txmanager.ErrArchive) {
+		if _, err = (txmanager.Submission{Manager: m, Authorize: authorize, BeforeBroadcast: denyBroadcast}).Submit(ctx, v, intent, retired, false); err == nil || errors.Is(err, txmanager.ErrArchive) {
 			t.Fatal("retired signing request reused", err)
 		}
-		if nextHash, err := m.Submit(ctx, v, intent, priced(3, 1, 2), false); !errors.Is(err, txmanager.ErrArchive) || nextHash == h {
+		if nextHash, err := (txmanager.Submission{Manager: m, Authorize: authorize, BeforeBroadcast: denyBroadcast}).Submit(ctx, v, intent, priced(3, 1, 2), false); !errors.Is(err, txmanager.ErrArchive) || nextHash == h {
 			t.Fatal("new occupation blocked", err)
 		}
 		// A 100% bump of all three caps would recreate the retired digest.
 		_, previewErr := m.Preview(ctx, client, authorize, signer.KeyID(), v, intent, retired)
-		_, submitErr := m.Submit(ctx, v, intent, retired, true)
+		_, submitErr := (txmanager.Submission{Manager: m, Authorize: authorize, BeforeBroadcast: denyBroadcast}).Submit(ctx, v, intent, retired, true)
 		if submitErr == nil || !strings.Contains(submitErr.Error(), "retired") || previewErr == nil || previewErr.Error() != submitErr.Error() {
 			t.Fatal("retired replacement digest", previewErr, submitErr)
 		}
@@ -1083,7 +1084,7 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 	if err = a.observe(ctx, &restored); err != nil || restored.Included != nil || len(restored.PastInclusions) != 1 || restored.PastInclusions[0].TxHash != external.Hash() || backend.broadcasts != 2 {
 		t.Fatal("orphaned peer retained", err)
 	}
-	newAccount := func(t *testing.T) (*account, Permission) {
+	newAccount := func(t *testing.T) (*publicationAction, Permission) {
 		t.Helper()
 		backend.logs = nil
 		dir := t.TempDir()
@@ -1093,9 +1094,9 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		}
 		budget := big.NewInt(1000000000)
 		task := publicationObservation{BatchID: id, Publisher: sender, Network: view.Network, Target: view.SettlementTarget, Nonce: &nonce, Authorization: intent.Authorization, Manifest: manifest, BatchBlobCount: len(hashes), BatchHashes: hashes}
-		a := account{JournalRoot: dir, Domain: domain, DailyBudgetWei: budget, MinBalanceWei: new(big.Int), client: client, view: view, task: &task, manual: true, permit: filepath.Join(dir, "permit")}
+		a := publicationAction{task: &task, operation: txmanager.Operation{Action: txmanager.Replay}, publicationRound: &publicationRound{view: view, account: &account{Configuration: Configuration{JournalRoot: dir, Domain: domain, DailyBudgetWei: budget, MinBalanceWei: new(big.Int)}, client: client, permit: filepath.Join(dir, "permit")}}}
 		permit := Permission{Target: task.Target, FirstGroup: &task.GroupIndex, LastGroup: &task.GroupIndex, Authorization: intent.Authorization, Expires: time.Now().Add(time.Hour), GasLimit: 400000, FeeCapWei: budget, TipCapWei: budget, BlobFeeCapWei: budget, CumulativeBudgetWei: budget, MaxNetworkFeeWei: budget}
-		m, err := txmanager.Open(dir, domain, client, signer, a.authorize)
+		m, err := txmanager.Open(dir, domain, client, signer)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1111,19 +1112,19 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		prepared := servePrepared(t)
 		t.Run("authorization revoked on descendant before signing", func(t *testing.T) {
 			a, p := newAccount(t)
-			a.manual, a.task.Nonce, a.Prepared = false, nil, prepared
+			a.operation.Action, a.task.Nonce, a.Prepared = "", nil, prepared
 			approve(t, a, p)
 			before := backend.broadcasts
 			defer func() { backend.head = nil; backend.priorHead = nil; backend.revoked = false }()
 			next := types.CopyHeader(header)
 			next.ParentHash, next.Number = header.Hash(), big.NewInt(11)
 			backend.priorHead, backend.head, backend.revoked = header, next, true
-			a.manager.BeforeBroadcast = denyBroadcast
-			if e := a.sendPosition(ctx, nonce, txmanager.Record{}, txmanager.Operation{}); !errors.Is(e, errViewChanged) {
+			a.archive = denyArchive
+			if e := a.sendPosition(ctx, nonce, txmanager.Record{}); !errors.Is(e, errViewChanged) {
 				t.Fatal("signed against stale ancestor", e)
 			}
 			a.view.Head = next
-			if e := a.sendPosition(ctx, nonce, txmanager.Record{}, txmanager.Operation{}); e == nil || !strings.Contains(e.Error(), "revoked") {
+			if e := a.sendPosition(ctx, nonce, txmanager.Record{}); e == nil || !strings.Contains(e.Error(), "revoked") {
 				t.Fatal("missed revocation", e)
 			}
 			if _, e := a.manager.Record(nonce); !errors.Is(e, pebble.ErrNotFound) || backend.broadcasts != before {
@@ -1132,15 +1133,15 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		})
 		t.Run("scheduled Amsterdam reserve", func(t *testing.T) {
 			a, p := newAccount(t)
-			a.manual, a.task.Nonce, a.Prepared = false, nil, prepared
+			a.operation.Action, a.task.Nonce, a.Prepared = "", nil, prepared
 			cfg := *a.view.Chain
 			activation := header.Time + 12
 			cfg.AmsterdamTime = &activation
 			a.view.Chain = &cfg
 			p.GasLimit = 300_000
 			approve(t, a, p)
-			a.manager.BeforeBroadcast = denyBroadcast
-			if e := a.sendPosition(ctx, nonce, txmanager.Record{}, txmanager.Operation{}); e == nil || !strings.Contains(e.Error(), "below registration reserve 400000") {
+			a.archive = denyArchive
+			if e := a.sendPosition(ctx, nonce, txmanager.Record{}); e == nil || !strings.Contains(e.Error(), "below registration reserve 400000") {
 				t.Fatal("froze insufficient gas", e)
 			}
 			if _, e := a.manager.Record(nonce); !errors.Is(e, pebble.ErrNotFound) {
@@ -1148,20 +1149,20 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 			}
 			p.GasLimit = 400_000
 			approve(t, a, p)
-			if e := a.sendPosition(ctx, nonce, txmanager.Record{}, txmanager.Operation{}); !errors.Is(e, txmanager.ErrArchive) {
+			if e := a.sendPosition(ctx, nonce, txmanager.Record{}); !errors.Is(e, txmanager.ErrArchive) {
 				t.Fatal(e)
 			}
 		})
 		t.Run("Amsterdam announced after freeze", func(t *testing.T) {
 			a, p := newAccount(t)
-			a.manual, a.task.Nonce, a.Prepared = false, nil, prepared
+			a.operation.Action, a.task.Nonce, a.Prepared = "", nil, prepared
 			cfg := *a.view.Chain
 			cfg.AmsterdamTime = nil
 			a.view.Chain = &cfg
 			p.GasLimit = 300_000
 			approve(t, a, p)
-			a.manager.BeforeBroadcast = denyBroadcast
-			if e := a.sendPosition(ctx, nonce, txmanager.Record{}, txmanager.Operation{}); !errors.Is(e, txmanager.ErrArchive) {
+			a.archive = denyArchive
+			if e := a.sendPosition(ctx, nonce, txmanager.Record{}); !errors.Is(e, txmanager.ErrArchive) {
 				t.Fatal(e)
 			}
 			r, e := a.manager.Record(nonce)
@@ -1175,7 +1176,7 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 			a.view.Head = next
 			defer func() { backend.head = nil; backend.accept = false; backend.revoked = false }()
 			backend.head, backend.accept = next, true
-			a.manager.BeforeBroadcast = func(context.Context, *types.Transaction) (txmanager.View, error) {
+			a.archive = func(*publicationAction, context.Context, *types.Transaction) (txmanager.View, error) {
 				return txmanager.View{Block: next}, nil
 			}
 			replay := func(id string) error {
@@ -1194,7 +1195,7 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		})
 		t.Run("block limit falls before broadcast", func(t *testing.T) {
 			a, p := newAccount(t)
-			a.manual, a.task.Nonce, a.Prepared = false, nil, prepared
+			a.operation.Action, a.task.Nonce, a.Prepared = "", nil, prepared
 			cfg := *a.view.Chain
 			cfg.AmsterdamTime = new(uint64)
 			a.view.Chain = &cfg
@@ -1202,11 +1203,11 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 			approve(t, a, p)
 			before := backend.broadcasts
 			defer func() { backend.head = nil }()
-			a.manager.BeforeBroadcast = func(context.Context, *types.Transaction) (txmanager.View, error) {
+			a.archive = func(*publicationAction, context.Context, *types.Transaction) (txmanager.View, error) {
 				backend.head = &types.Header{ParentHash: header.Hash(), Number: big.NewInt(11), GasLimit: header.GasLimit - 1, Difficulty: new(big.Int), BaseFee: big.NewInt(1)}
 				return txmanager.View{Block: backend.head}, nil
 			}
-			err := a.sendPosition(ctx, nonce, txmanager.Record{}, txmanager.Operation{})
+			err := a.sendPosition(ctx, nonce, txmanager.Record{})
 			if !errors.Is(err, txpool.ErrGasLimit) || backend.broadcasts != before {
 				t.Fatal("broadcast above the new block limit", err)
 			}
@@ -1234,7 +1235,7 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				a, p := newAccount(t)
-				a.manual, a.task.Nonce, a.Prepared = false, nil, prepared
+				a.operation.Action, a.task.Nonce, a.Prepared = "", nil, prepared
 				if tc.amsterdam {
 					cfg := *a.view.Chain
 					cfg.AmsterdamTime = new(uint64)
@@ -1242,8 +1243,8 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 				}
 				p.GasLimit = tc.gas
 				approve(t, a, p)
-				a.manager.BeforeBroadcast = denyBroadcast
-				err := a.sendPosition(ctx, nonce, txmanager.Record{}, txmanager.Operation{})
+				a.archive = denyArchive
+				err := a.sendPosition(ctx, nonce, txmanager.Record{})
 				r, lookup := a.manager.Record(nonce)
 				if tc.rejection == "" {
 					if !errors.Is(err, txmanager.ErrArchive) || lookup != nil || len(r.Versions) != 1 || len(r.Versions[0].Raw) == 0 {
@@ -1255,7 +1256,7 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 			})
 		}
 	})
-	checkRoundStatus := func(t *testing.T, a *account, want string) {
+	checkRoundStatus := func(t *testing.T, a *publicationAction, want string) {
 		t.Helper()
 		path := filepath.Join(a.JournalRoot, "status.json")
 		monitor, err := telemetry.StartWorker("", path, "publisher")
@@ -1327,8 +1328,8 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		}
 		a, permit := newAccount(t)
 		approve(t, a, permit)
-		a.manager.BeforeBroadcast = denyBroadcast
-		hash, err := a.manager.Submit(ctx, v, intent, build(2), false)
+		a.archive = denyArchive
+		hash, err := a.submission().Submit(ctx, v, intent, build(2), false)
 		if !errors.Is(err, txmanager.ErrArchive) {
 			t.Fatal(err)
 		}
@@ -1361,7 +1362,7 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		}
 		check(a.manager.Close())
 		backend.head, backend.logs, a.view.Head = nil, nil, header
-		a.manager, err = txmanager.Open(a.JournalRoot, domain, client, signer, a.authorize)
+		a.manager, err = txmanager.Open(a.JournalRoot, domain, client, signer)
 		check(err)
 		_, err = a.manager.Reconcile(ctx, v)
 		check(err)
@@ -1375,7 +1376,7 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		if s.Frozen == nil || s.Frozen.Reason != "history_conflict" || s.Frozen.Head != carrier.BlockHash {
 			t.Fatal("forgot retirement conflict on restart", s.Frozen)
 		}
-		if _, err := a.manager.Submit(ctx, v, intent, build(5), true); err == nil || !strings.Contains(err.Error(), "account frozen") {
+		if _, err := a.submission().Submit(ctx, v, intent, build(5), true); err == nil || !strings.Contains(err.Error(), "account frozen") {
 			t.Fatal("signed after finality conflict", err)
 		}
 	})
@@ -1435,23 +1436,23 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		if err := waiting.saveTracked(a.manager, true); err != nil {
 			t.Fatal(err)
 		}
-		if err := a.process(ctx, Task{BatchID: id}, next, nil, txmanager.Operation{}); err != nil {
+		if err := a.process(ctx, Task{BatchID: id}, next, nil); err != nil {
 			t.Fatal(err)
 		}
-		if key, err := a.manager.NextTask(""); err != nil || key != waiting.key() || a.task.Included == nil {
+		if key, err := a.manager.NextTask(""); err != nil || key != waiting.key() || a.reported.Included == nil {
 			t.Fatal("lost watch before carrier finality", key, err)
 		}
 		backend.reorgAtFinal = backend.head // finalized advances to 11 during observation
-		if err := a.process(ctx, Task{BatchID: id}, next, nil, txmanager.Operation{}); err != nil {
+		if err := a.process(ctx, Task{BatchID: id}, next, nil); err != nil {
 			t.Fatal(err)
 		}
-		if key, err := a.manager.NextTask(""); err != nil || key != "" || a.task.Included == nil {
+		if key, err := a.manager.NextTask(""); err != nil || key != "" || a.reported.Included == nil {
 			t.Fatal("finalized carrier still watched", key, err)
 		}
 		if err := a.manager.Close(); err != nil {
 			t.Fatal(err)
 		}
-		a.manager, err = txmanager.Open(a.JournalRoot, domain, client, signer, a.authorize)
+		a.manager, err = txmanager.Open(a.JournalRoot, domain, client, signer)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1479,7 +1480,7 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		branch := types.CopyHeader(header)
 		branch.Extra = []byte("new canonical branch")
 		backend.reorgAtFinal = branch
-		err := worker.process(ctx, Task{BatchID: id}, nonce, nil, txmanager.Operation{})
+		err := worker.process(ctx, Task{BatchID: id}, nonce, nil)
 		watched, e := worker.manager.NextTask("")
 		if !errors.Is(err, errViewChanged) || e != nil || watched != waiting.key() {
 			t.Fatal("retired peer coverage from the old branch", watched, err, e)
@@ -1509,7 +1510,7 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		search := func() error {
 			backend.logEnds = nil
 			worker.view.Head, worker.view.FromBlock = backend.head, 8
-			return worker.process(ctx, Task{BatchID: id}, nonce, nil, txmanager.Operation{})
+			return worker.process(ctx, Task{BatchID: id}, nonce, nil)
 		}
 		for pass, want := range []uint64{17, 17, 15} {
 			switch pass {
@@ -1524,7 +1525,7 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 				t.Fatal("wrong search page after restart", pass, backend.logEnds, err)
 			}
 			check(worker.manager.Close())
-			worker.manager, err = txmanager.Open(worker.JournalRoot, domain, client, nil, nil)
+			worker.manager, err = txmanager.Open(worker.JournalRoot, domain, client, nil)
 			check(err)
 		}
 		backend.stopAfterPage = false
@@ -1572,16 +1573,16 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		before := backend.broadcasts
 		openWith := func(key txmanager.Backend) {
 			check(a.manager.Close())
-			m, e := txmanager.Open(a.JournalRoot, domain, client, key, a.authorize)
+			m, e := txmanager.Open(a.JournalRoot, domain, client, key)
 			check(e)
 			a.manager = m
 		}
 		lost := &lostPublicationSignature{Backend: signer}
 		openWith(lost)
-		a.manual = false
+		a.operation.Action = ""
 		a.task.Nonce = nil
 		a.Prepared = servePrepared(t)
-		if err := a.sendPosition(ctx, nonce, txmanager.Record{}, txmanager.Operation{}); err == nil || lost.hash == (common.Hash{}) {
+		if err := a.sendPosition(ctx, nonce, txmanager.Record{}); err == nil || lost.hash == (common.Hash{}) {
 			t.Fatal("missing lost signature", err)
 		}
 		check(a.manager.Close())
@@ -1600,7 +1601,7 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		if report.SigningVersion != 1 || report.SigningDigest != lost.digest || bytes.Contains(out.Bytes(), []byte("Unsigned")) {
 			t.Fatal("wrong pending signing request")
 		}
-		m, e := txmanager.Open(a.JournalRoot, domain, client, signer, a.authorize)
+		m, e := txmanager.Open(a.JournalRoot, domain, client, signer)
 		check(e)
 		a.manager = m
 		t.Run("exhausted signing status", func(t *testing.T) {
@@ -1613,7 +1614,7 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		r, e := m.Record(nonce)
 		check(e)
 		exposure := r.PendingExposure().OperatingTotalWei
-		if r.Versions[0].SigningAttempts != 1 || exposure.Sign() <= 0 || a.task.Nonce == nil || *a.task.Nonce != nonce || a.task.Included == nil || backend.broadcasts != before {
+		if r.Versions[0].SigningAttempts != 1 || exposure.Sign() <= 0 || a.reported.Nonce == nil || *a.reported.Nonce != nonce || a.reported.Included == nil || backend.broadcasts != before {
 			t.Fatal("coverage changed liability or retried signing")
 		}
 		op := txmanager.Operation{Action: txmanager.ActionResumeSigning, Nonce: nonce, Intent: report.ID, ExpectedDigest: report.SigningDigest, Version: report.SigningVersion, AcknowledgeDuplicate: true, Apply: true}
@@ -1676,7 +1677,7 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		if !quote.DuplicateSpend || quote.Reservation == nil || quote.Reservation.OperatingTotalWei.Cmp(exposure) != 0 || backend.broadcasts != before {
 			t.Fatal("preview omitted duplicate risk or changed exposure")
 		}
-		m.BeforeBroadcast = denyBroadcast
+		a.archive = denyArchive
 		if err := apply("recover"); !errors.Is(err, txmanager.ErrArchive) {
 			t.Fatal("archive check bypassed", err)
 		}
@@ -1692,7 +1693,7 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		if snapshot.SignLimitError != nil {
 			t.Fatal("saved signature still blocked by the attempt limit")
 		}
-		m.BeforeBroadcast = nil
+		a.archive = nil
 		if err := apply("recover"); err == nil || backend.broadcasts != before {
 			t.Fatal("operation replayed", err)
 		}
@@ -1729,24 +1730,24 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 			t.Fatal(err)
 		}
 		lost := &lostPublicationSignature{Backend: signer}
-		m, err := txmanager.Open(a.JournalRoot, domain, client, lost, a.authorize)
+		m, err := txmanager.Open(a.JournalRoot, domain, client, lost)
 		if err != nil {
 			t.Fatal(err)
 		}
 		a.manager = m
 		before := backend.broadcasts
-		if _, err = m.Submit(ctx, v, intent, build(2), false); err == nil || lost.hash == (common.Hash{}) {
+		if _, err = a.submission().Submit(ctx, v, intent, build(2), false); err == nil || lost.hash == (common.Hash{}) {
 			t.Fatal("missing lost response", err)
 		}
 		if err = m.Close(); err != nil {
 			t.Fatal(err)
 		}
-		m, err = txmanager.Open(a.JournalRoot, domain, client, signer, a.authorize)
+		m, err = txmanager.Open(a.JournalRoot, domain, client, signer)
 		if err != nil {
 			t.Fatal(err)
 		}
 		a.manager = m
-		m.BeforeBroadcast = denyBroadcast
+		a.archive = denyArchive
 		apply := func(op txmanager.Operation) error {
 			return m.Apply(op, permit.Authorization, io.Discard, func(out io.Writer) error { return a.applyTransaction(ctx, out, op) })
 		}
@@ -1766,7 +1767,7 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 				t.Fatal("missing uncovered recovery preview", err)
 			}
 			m.Policy.BumpCooldown = 0
-			resume := func() error { return a.process(ctx, Task{BatchID: id}, nonce, nil, txmanager.Operation{}) }
+			resume := func() error { return a.process(ctx, Task{BatchID: id}, nonce, nil) }
 			limit := permit.CumulativeBudgetWei
 			permit.CumulativeBudgetWei = big.NewInt(1)
 			approve(t, a, permit)
@@ -1789,7 +1790,7 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 			}
 			permit.AllowAutoReplace = true
 			approve(t, a, permit)
-			m.BeforeBroadcast = func(context.Context, *types.Transaction) (txmanager.View, error) { return v, nil }
+			a.archive = func(*publicationAction, context.Context, *types.Transaction) (txmanager.View, error) { return v, nil }
 			backend.accept = true
 			if err := resume(); err != nil {
 				t.Fatal("uncovered replacement", err)
@@ -1810,7 +1811,7 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 			recover := txmanager.Operation{Action: txmanager.ActionResumeSigning, Nonce: nonce, Intent: r.ID, Version: 1, ExpectedDigest: lost.digest, AcknowledgeDuplicate: true, Apply: true, ID: "recover"}
 			if earlyRise {
 				backend.blobBase = 9
-				m.BeforeBroadcast = nil
+				a.archive = nil
 				preview := recover
 				preview.ID, preview.Apply = "", false
 				var out bytes.Buffer
@@ -1871,10 +1872,10 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 			}
 			backend.accept = true
 			defer func() { backend.accept = false }()
-			m.BeforeBroadcast = func(context.Context, *types.Transaction) (txmanager.View, error) {
+			a.archive = func(*publicationAction, context.Context, *types.Transaction) (txmanager.View, error) {
 				return v, nil
 			}
-		} else if _, err = m.Submit(ctx, v, intent, build(2), false); !errors.Is(err, txmanager.ErrArchive) {
+		} else if _, err = a.submission().Submit(ctx, v, intent, build(2), false); !errors.Is(err, txmanager.ErrArchive) {
 			t.Fatal("missing archive outage", err)
 		}
 		err = apply(bump)
@@ -1896,7 +1897,7 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 			return
 		}
 		backend.logs = []types.Log{entry}
-		m.BeforeBroadcast = nil
+		a.archive = nil
 		version, digest := r.InterruptedPublication()
 		if version != 2 || digest != r.Versions[1].Digest {
 			t.Fatal("lost recovery target after replacement")
@@ -1915,12 +1916,12 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		m, task := a.manager, a.task
 		approve(t, a, permit)
 		before := backend.broadcasts
-		original, err := m.Submit(ctx, v, intent, build(2), false)
+		original, err := a.submission().Submit(ctx, v, intent, build(2), false)
 		if err == nil || backend.broadcasts != before+1 {
 			t.Fatal("missing first attempt", err)
 		}
 		backend.logs = []types.Log{entry}
-		if _, err = m.Submit(ctx, v, intent, build(5), true); err == nil || backend.broadcasts != before+1 {
+		if _, err = a.submission().Submit(ctx, v, intent, build(5), true); err == nil || backend.broadcasts != before+1 {
 			t.Fatal("unapproved duplicate spend", err)
 		}
 		permit.AllowDuplicateSpend = true
@@ -1939,7 +1940,11 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		if err = a.preview(ctx, io.Discard, replay, pending); err == nil || !strings.Contains(err.Error(), "--ack-duplicate-spend") {
 			t.Fatal("duplicate replay without acknowledgement", err)
 		}
-		if _, err = m.Submit(ctx, v, intent, build(5), true); err == nil || !strings.Contains(err.Error(), "--ack-duplicate-spend") || backend.broadcasts != before+1 {
+		if task.Nonce != nil {
+			t.Fatal("preview mutated the detached task")
+		}
+		task.adopt(nonce, pending)
+		if _, err = a.submission().Submit(ctx, v, intent, build(5), true); err == nil || !strings.Contains(err.Error(), "--ack-duplicate-spend") || backend.broadcasts != before+1 {
 			t.Fatal("duplicate bump without acknowledgement", err)
 		}
 		replay.AcknowledgeDuplicate = true
@@ -1979,7 +1984,7 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		}
 		defer func() { backend.accept, backend.sendErr, backend.pending = false, nil, nil }()
 		backend.accept = true
-		original, err := a.manager.Submit(ctx, v, intent, build(2), false)
+		original, err := a.submission().Submit(ctx, v, intent, build(2), false)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -2003,7 +2008,7 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		if err := a.manager.Close(); err != nil {
 			t.Fatal(err)
 		}
-		a.manager, err = txmanager.Open(a.JournalRoot, domain, client, signer, a.authorize)
+		a.manager, err = txmanager.Open(a.JournalRoot, domain, client, signer)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -2041,11 +2046,11 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		if err := a.task.save(a.manager); err != nil {
 			t.Fatal(err)
 		}
-		original, err := a.manager.Submit(ctx, v, intent, build(2), false)
+		original, err := a.submission().Submit(ctx, v, intent, build(2), false)
 		if err == nil || original == (common.Hash{}) {
 			t.Fatal("expected an earlier broadcast attempt", err)
 		}
-		a.manager.BeforeBroadcast = denyBroadcast
+		a.archive = denyArchive
 		op := txmanager.Operation{Action: txmanager.Replace, Nonce: nonce, ExpectedHash: original, Apply: true, ID: "archive-failed"}
 		err = a.manager.Apply(op, permit.Authorization, io.Discard, func(out io.Writer) error { return a.applyTransaction(ctx, out, op) })
 		if !errors.Is(err, txmanager.ErrArchive) {
@@ -2054,7 +2059,7 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		if err := a.manager.Close(); err != nil {
 			t.Fatal(err)
 		}
-		a.manager, err = txmanager.Open(a.JournalRoot, domain, client, signer, a.authorize)
+		a.manager, err = txmanager.Open(a.JournalRoot, domain, client, signer)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -2076,7 +2081,7 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		if err := a.task.save(m); err != nil {
 			t.Fatal(err)
 		}
-		original, err := m.Submit(ctx, v, intent, build(2), false)
+		original, err := a.submission().Submit(ctx, v, intent, build(2), false)
 		if err == nil || original == (common.Hash{}) {
 			t.Fatal("expected lost broadcast response", err)
 		}
@@ -2105,7 +2110,7 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 			t.Fatal(err)
 		}
 		lost := &lostPublicationSignature{Backend: signer}
-		m, err = txmanager.Open(a.JournalRoot, domain, client, lost, a.authorize)
+		m, err = txmanager.Open(a.JournalRoot, domain, client, lost)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -2123,7 +2128,7 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		if err = m.Close(); err != nil {
 			t.Fatal(err)
 		}
-		m, err = txmanager.Open(a.JournalRoot, domain, client, signer, a.authorize)
+		m, err = txmanager.Open(a.JournalRoot, domain, client, signer)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -2153,19 +2158,19 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 	})
 	t.Run("external nonce consumed without coverage", func(t *testing.T) {
 		a, permit := newAccount(t)
-		a.manual = false
+		a.operation.Action = ""
 		prior := uint64(1)
 		a.task.Nonce = &prior
 		record := txmanager.Record{PublicationSource: txmanager.Explicit, Intent: intent, Included: &txmanager.Inclusion{External: true, Status: types.ReceiptStatusSuccessful}}
 		before := backend.broadcasts
 		approve(t, a, permit)
-		if err := a.sendPosition(ctx, nonce, record, txmanager.Operation{}); err == nil || backend.broadcasts != before {
+		if err := a.sendPosition(ctx, nonce, record); err == nil || backend.broadcasts != before {
 			t.Fatal("spent with previous permission", err)
 		}
 		a.Prepared = servePrepared(t)
 		permit.Authorization = common.Hash{2}
 		approve(t, a, permit)
-		err := a.sendPosition(ctx, nonce, record, txmanager.Operation{})
+		err := a.sendPosition(ctx, nonce, record)
 		fresh, e := a.manager.Record(nonce)
 		if e != nil || fresh.Intent.Authorization != permit.Authorization || backend.broadcasts != before+1 || *a.task.Nonce != nonce {
 			t.Fatal("renewal failed", err, e)
@@ -2192,7 +2197,7 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 				t.Fatalf("cursor %d, want %d: %v", got, next, e)
 			}
 		}
-		run := func(next uint64) error { return a.process(ctx, task, next, nil, txmanager.Operation{}) }
+		run := func(next uint64) error { return a.process(ctx, task, next, nil) }
 		approve(t, a, permit)
 		check(run(nonce))
 		var first types.Transaction
@@ -2210,7 +2215,7 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 			backend.nonce = hexutil.Uint64(later)
 			check(a.manager.Close())
 			block := types.NewBlockWithHeader(head).WithBody(types.Body{Transactions: []*types.Transaction{&first, occupant}})
-			a.manager, e = txmanager.Open(a.JournalRoot, domain, externalBlockChain{client, block, nonce}, signer, a.authorize)
+			a.manager, e = txmanager.Open(a.JournalRoot, domain, externalBlockChain{client, block, nonce}, signer)
 			check(e)
 			if _, err := a.manager.Reconcile(ctx, view); !errors.Is(err, txmanager.ErrUnknownNonce) {
 				t.Fatal("unknown occupant", err)
@@ -2220,7 +2225,7 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 			_, err = a.manager.ResolveExternal(ctx, view, gap, func(txmanager.Record, common.Hash) error { return nil })
 			check(err)
 			check(a.manager.Close())
-			a.manager, e = txmanager.Open(a.JournalRoot, domain, client, signer, a.authorize)
+			a.manager, e = txmanager.Open(a.JournalRoot, domain, client, signer)
 			check(e)
 			step(later)
 		}
@@ -2239,7 +2244,7 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		file := a.permit
 		a.permit = ""
 		check(run(nonce))
-		if a.task.Nonce == nil || *a.task.Nonce != nonce {
+		if a.reported.Nonce == nil || *a.reported.Nonce != nonce {
 			t.Fatal("lost lowest obligation")
 		}
 		a.permit = file
@@ -2275,7 +2280,7 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		otherID, e := other.ID()
 		check(e)
 		a.Prepared = serveBatch(t, other)
-		if err := a.process(ctx, Task{BatchID: otherID}, gap, nil, txmanager.Operation{}); !errors.Is(err, txmanager.ErrBusy) || backend.broadcasts != before {
+		if err := a.process(ctx, Task{BatchID: otherID}, gap, nil); !errors.Is(err, txmanager.ErrBusy) || backend.broadcasts != before {
 			t.Fatal("unrelated task filled the gap", err)
 		}
 		// Return to the exact block before testing a distinct inclusion.
@@ -2330,7 +2335,7 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		for i := range uint64(2) {
 			permit.Authorization = common.Hash{byte(i + 1)}
 			approve(t, a, permit)
-			if e := a.process(ctx, task, nonce+i, nil, txmanager.Operation{}); e != nil {
+			if e := a.process(ctx, task, nonce+i, nil); e != nil {
 				t.Fatal(e)
 			}
 			r, e := a.manager.Record(nonce + i)
@@ -2350,7 +2355,7 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		reconcile(nonce)
 		file := a.permit
 		a.permit = ""
-		if e := a.process(ctx, task, nonce, nil, txmanager.Operation{}); e != nil || a.task.Nonce == nil || *a.task.Nonce != nonce {
+		if e := a.process(ctx, task, nonce, nil); e != nil || a.reported.Nonce == nil || *a.reported.Nonce != nonce {
 			t.Fatal("did not restore first round", e)
 		}
 		head.Extra = nil
@@ -2361,12 +2366,12 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		a.permit = file
 		before := backend.broadcasts
 		approve(t, a, permit)
-		if e := a.process(ctx, task, nonce+2, nil, txmanager.Operation{}); e == nil || !strings.Contains(e.Error(), "renewed publication authority") || backend.broadcasts != before {
+		if e := a.process(ctx, task, nonce+2, nil); e == nil || !strings.Contains(e.Error(), "renewed publication authority") || backend.broadcasts != before {
 			t.Fatal("reused second authorization", e)
 		}
 		permit.Authorization = common.Hash{3}
 		approve(t, a, permit)
-		if e := a.process(ctx, task, nonce+2, nil, txmanager.Operation{}); e != nil || backend.broadcasts != before+1 {
+		if e := a.process(ctx, task, nonce+2, nil); e != nil || backend.broadcasts != before+1 {
 			t.Fatal("fresh authorization", e)
 		}
 	})
@@ -2384,7 +2389,7 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		approve(t, a, permit)
 		backend.accept = true
 		defer func() { backend.accept = false }()
-		check(a.process(ctx, task, nonce, nil, txmanager.Operation{}))
+		check(a.process(ctx, task, nonce, nil))
 		first, err := a.manager.Record(nonce)
 		check(err)
 		old := first.Versions[0]
@@ -2408,17 +2413,17 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 			backend.logs = []types.Log{entry}
 			backend.reorgAtFinal = types.CopyHeader(head)
 			backend.reorgAtFinal.Extra = []byte("orphaned local receipt")
-			err := a.process(ctx, task, next, nil, txmanager.Operation{})
+			err := a.process(ctx, task, next, nil)
 			key, e := a.manager.NextTask("")
-			if !errors.Is(err, errViewChanged) || e != nil || key != a.task.key() || a.task.Included == nil || a.task.Included.TxHash != external.Hash() {
+			if !errors.Is(err, errViewChanged) || e != nil || key != a.reported.key() || a.reported.Included == nil || a.reported.Included.TxHash != external.Hash() {
 				t.Fatal("lost watch after local reorg", key, err, e)
 			}
 			return
 		}
 		permit.Authorization = common.Hash{2}
 		approve(t, a, permit)
-		a.manager.BeforeBroadcast = denyBroadcast
-		if err := a.process(ctx, task, next, nil, txmanager.Operation{}); !errors.Is(err, txmanager.ErrArchive) {
+		a.archive = denyArchive
+		if err := a.process(ctx, task, next, nil); !errors.Is(err, txmanager.ErrArchive) {
 			t.Fatal("retry did not stop at archive", err)
 		}
 		retry, err := a.manager.Record(next)
@@ -2476,7 +2481,7 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		defer func() { delete(backend.receipts, occupant.Hash()) }()
 		block := types.NewBlockWithHeader(head).WithBody(types.Body{Transactions: []*types.Transaction{occupant}})
 		check(a.manager.Close())
-		a.manager, e = txmanager.Open(a.JournalRoot, domain, externalBlockChain{client, block, nonce}, signer, a.authorize)
+		a.manager, e = txmanager.Open(a.JournalRoot, domain, externalBlockChain{client, block, nonce}, signer)
 		check(e)
 		fork := txmanager.View{Block: head}
 		if _, e = a.manager.Reconcile(ctx, fork); !errors.Is(e, txmanager.ErrUnknownNonce) {
@@ -2488,8 +2493,8 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		check(e)
 		permit.Authorization = common.Hash{3}
 		approve(t, a, permit)
-		a.manager.BeforeBroadcast = denyBroadcast
-		if e = a.process(ctx, task, next+1, nil, txmanager.Operation{}); !errors.Is(e, txmanager.ErrArchive) {
+		a.archive = denyArchive
+		if e = a.process(ctx, task, next+1, nil); !errors.Is(e, txmanager.ErrArchive) {
 			t.Fatal("third round", e)
 		}
 		third, e := a.manager.Record(next + 1)
@@ -2522,9 +2527,9 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		check(err)
 		file := a.permit
 		a.permit = ""
-		check(a.process(ctx, task, rewound, nil, txmanager.Operation{}))
+		check(a.process(ctx, task, rewound, nil))
 		a.permit = file
-		if a.task.Nonce == nil || *a.task.Nonce != nonce {
+		if a.reported.Nonce == nil || *a.reported.Nonce != nonce {
 			t.Fatal("temporary fork did not restore the first round")
 		}
 		head.Extra = nil
@@ -2543,8 +2548,9 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		}
 		check(a.manager.Apply(op, common.Hash{}, io.Discard, func(out io.Writer) error { return a.applyTransaction(ctx, out, op) }))
 		check(a.manager.Close())
-		a.manager, err = txmanager.Open(a.JournalRoot, domain, client, signer, a.authorize)
+		a.manager, err = txmanager.Open(a.JournalRoot, domain, client, signer)
 		check(err)
+		a.archive = nil
 		previous := publicationObservation{Network: view.Network, Target: view.SettlementTarget, BatchID: id, Publisher: sender}
 		check(previous.load(a.manager))
 		if previous.Nonce == nil || *previous.Nonce != nonce || previous.Authorization != intent.Authorization || !reflect.DeepEqual(previous.SignedVersions, []common.Hash{old.Hash}) {
@@ -2560,7 +2566,7 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		check(err)
 		permit.Authorization = intent.Authorization
 		approve(t, a, permit)
-		if e := a.process(ctx, task, next, nil, txmanager.Operation{}); e == nil || !strings.Contains(e.Error(), "renewed publication authority") || backend.broadcasts != before {
+		if e := a.process(ctx, task, next, nil); e == nil || !strings.Contains(e.Error(), "renewed publication authority") || backend.broadcasts != before {
 			t.Fatal("reused first authority after two retirements", e)
 		}
 		delete(backend.receipts, old.Hash)
@@ -2576,7 +2582,7 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		approve(t, a, permit)
 		op = txmanager.Operation{Action: txmanager.Replay, Apply: true, ID: "replay-prior", Nonce: nonce, ExpectedHash: old.Hash}
 		check(a.manager.Apply(op, permit.Authorization, io.Discard, func(out io.Writer) error { return a.applyTransaction(ctx, out, op) }))
-		if backend.broadcasts != before+1 || !bytes.Equal(backend.raw, old.Raw) || a.task.Included != nil {
+		if backend.broadcasts != before+1 || !bytes.Equal(backend.raw, old.Raw) || a.reported.Included != nil {
 			t.Fatal("failed to restore original signed blob")
 		}
 	}
@@ -2586,9 +2592,9 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 	t.Run("coverage on a different target", func(t *testing.T) {
 		a, permit := newAccount(t)
 		approve(t, a, permit)
-		a.manager.BeforeBroadcast = denyBroadcast
+		a.archive = denyArchive
 		before := backend.broadcasts
-		if _, err := a.manager.Submit(ctx, v, intent, build(2), false); !errors.Is(err, txmanager.ErrArchive) {
+		if _, err := a.submission().Submit(ctx, v, intent, build(2), false); !errors.Is(err, txmanager.ErrArchive) {
 			t.Fatal(err)
 		}
 		defer func() { backend.instance = common.Hash{}; backend.logs = nil }()
@@ -2641,7 +2647,7 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		if err := a.manager.Close(); err != nil {
 			t.Fatal(err)
 		}
-		a.manager, err = txmanager.Open(a.JournalRoot, domain, a.client, signer, a.authorize)
+		a.manager, err = txmanager.Open(a.JournalRoot, domain, a.client, signer)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -2662,12 +2668,12 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 	t.Run("tightened limits after archive failure", func(t *testing.T) {
 		a, permit := newAccount(t)
 		approve(t, a, permit)
-		a.manager.BeforeBroadcast = denyBroadcast
+		a.archive = denyArchive
 		if err := a.task.save(a.manager); err != nil {
 			t.Fatal(err)
 		}
 		before := backend.broadcasts
-		if _, err := a.manager.Submit(ctx, v, intent, build(2), false); !errors.Is(err, txmanager.ErrArchive) {
+		if _, err := a.submission().Submit(ctx, v, intent, build(2), false); !errors.Is(err, txmanager.ErrArchive) {
 			t.Fatal(err)
 		}
 		for _, limit := range []string{"gas", "fee", "tip", "blob"} {
@@ -2683,7 +2689,7 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 				p.BlobFeeCapWei = big.NewInt(1)
 			}
 			approve(t, a, p)
-			err := a.process(ctx, Task{BatchID: id}, nonce, nil, txmanager.Operation{})
+			err := a.process(ctx, Task{BatchID: id}, nonce, nil)
 			if txmanager.Reason(err) != "fee_cap" || backend.broadcasts != before {
 				t.Errorf("%s limit did not block recovery with fee_cap: %v", limit, err)
 			}
@@ -2692,11 +2698,11 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 	t.Run("fee block after archive failure", func(t *testing.T) {
 		a, permit := newAccount(t)
 		approve(t, a, permit)
-		a.manager.BeforeBroadcast = denyBroadcast
+		a.archive = denyArchive
 		if err := a.task.save(a.manager); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := a.manager.Submit(ctx, v, intent, build(2), false); !errors.Is(err, txmanager.ErrArchive) {
+		if _, err := a.submission().Submit(ctx, v, intent, build(2), false); !errors.Is(err, txmanager.ErrArchive) {
 			t.Fatal(err)
 		}
 		defer func() { backend.head, backend.blobBase = nil, 0 }()
@@ -2724,13 +2730,13 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		before := backend.broadcasts
 		backend.accept = true
 		defer func() { backend.head = nil; backend.blobBase = 0; backend.accept = false }()
-		a.manager.BeforeBroadcast = func(context.Context, *types.Transaction) (txmanager.View, error) {
+		a.archive = func(*publicationAction, context.Context, *types.Transaction) (txmanager.View, error) {
 			backend.head = &types.Header{ParentHash: header.Hash(), Number: big.NewInt(11), GasLimit: header.GasLimit, Difficulty: new(big.Int), BaseFee: big.NewInt(4)}
 			backend.blobBase = 3
 			return txmanager.View{Block: backend.head}, nil
 		}
 		task := Task{BatchID: id}
-		if err := a.process(ctx, task, nonce, nil, txmanager.Operation{}); !errors.Is(err, txmanager.ErrFeeCap) || !errors.Is(err, errViewChanged) || backend.broadcasts != before {
+		if err := a.process(ctx, task, nonce, nil); !errors.Is(err, txmanager.ErrFeeCap) || !errors.Is(err, errViewChanged) || backend.broadcasts != before {
 			t.Fatal("expected replanning before initial broadcast", err)
 		}
 		original, err := a.manager.Record(nonce)
@@ -2741,12 +2747,12 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		a.Prepared = ""
 		permit.MaxNetworkFeeWei = original.PendingExposure().OperatingTotalWei
 		approve(t, a, permit)
-		if err := a.process(ctx, task, nonce, nil, txmanager.Operation{}); !errors.Is(err, txmanager.ErrBudget) || backend.broadcasts != before {
+		if err := a.process(ctx, task, nonce, nil); !errors.Is(err, txmanager.ErrBudget) || backend.broadcasts != before {
 			t.Fatal("over-budget initial replacement", err)
 		}
 		permit.MaxNetworkFeeWei = permit.CumulativeBudgetWei
 		approve(t, a, permit)
-		if err := a.process(ctx, task, nonce, nil, txmanager.Operation{}); err != nil {
+		if err := a.process(ctx, task, nonce, nil); err != nil {
 			t.Fatal(err)
 		}
 		r, err := a.manager.Record(nonce)
@@ -2766,7 +2772,7 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		peer := backend.receipts[external.Hash()]
 		defer func() { backend.head = nil; backend.logs = nil; backend.receipts[external.Hash()] = peer }()
 		before := backend.broadcasts
-		a.manager.BeforeBroadcast = func(context.Context, *types.Transaction) (txmanager.View, error) {
+		a.archive = func(*publicationAction, context.Context, *types.Transaction) (txmanager.View, error) {
 			head := &types.Header{ParentHash: header.Hash(), Number: big.NewInt(11), GasLimit: header.GasLimit, Difficulty: new(big.Int), BaseFee: big.NewInt(1)}
 			backend.head = head
 			log := entry
@@ -2831,7 +2837,7 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		request := intent
 		request.Publication = &pub
 		before := backend.broadcasts
-		hash, err := a.manager.Submit(ctx, v, request, tx, false)
+		hash, err := a.submission().Submit(ctx, v, request, tx, false)
 		if !errors.Is(err, txmanager.ErrArchive) || hash == (common.Hash{}) {
 			t.Fatal("missing signed version", err)
 		}
@@ -2894,7 +2900,7 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		a.manager.Policy.RPCTimeout = 100 * time.Millisecond
 		cycle, cancel := context.WithTimeout(ctx, 5*time.Second)
 		defer cancel()
-		if _, err = a.manager.Submit(cycle, v, request, tx, false); !errors.Is(err, txmanager.ErrArchive) || !errors.Is(err, context.DeadlineExceeded) || cycle.Err() != nil || backend.broadcasts != before {
+		if _, err = a.submission().Submit(cycle, v, request, tx, false); !errors.Is(err, txmanager.ErrArchive) || !errors.Is(err, context.DeadlineExceeded) || cycle.Err() != nil || backend.broadcasts != before {
 			t.Fatal("missing Blob should time out independently of the cycle", err, cycle.Err())
 		}
 		missing.Store(false)
@@ -2914,7 +2920,7 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		}
 		recovery, cancel := context.WithTimeout(ctx, 30*time.Second)
 		defer cancel()
-		if got, err := a.manager.Submit(recovery, v, request, tx, false); err != nil || got != hash || backend.broadcasts != before+1 || preparedReads.Load() != 1 {
+		if got, err := a.submission().Submit(recovery, v, request, tx, false); err != nil || got != hash || backend.broadcasts != before+1 || preparedReads.Load() != 1 {
 			t.Fatal("signed recovery at the new head", got, err, backend.broadcasts, preparedReads.Load())
 		}
 		r, err := a.manager.Record(nonce)
@@ -2936,7 +2942,7 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 			if _, e := a.manager.Reconcile(ctx, v); e != nil {
 				return e
 			}
-			return a.process(ctx, task, nonce, nil, txmanager.Operation{})
+			return a.process(ctx, task, nonce, nil)
 		}
 		if err := send(); err != nil {
 			t.Fatal(err)
@@ -2985,7 +2991,7 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		p := &a.manager.Policy
 		p.Backoff, p.StaleAfter, p.BumpCooldown = 0, 0, 0
 		task := Task{BatchID: id}
-		if err := a.process(ctx, task, nonce, nil, txmanager.Operation{}); err != nil {
+		if err := a.process(ctx, task, nonce, nil); err != nil {
 			t.Fatal(err)
 		}
 		before, raw := backend.broadcasts, backend.raw
@@ -2996,7 +3002,7 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		// commitment. With the original commitment it can recover offline.
 		detached := publicationObservation{Network: view.Network, Target: view.SettlementTarget, Publisher: sender, BatchID: id, Manifest: manifest, BatchBlobCount: len(hashes), BatchHashes: []common.Hash{{9}}}
 		a.task = &detached
-		if _, err := a.loadPosition(nonce, nil); err != nil || detached.Nonce != nil {
+		if _, err := (&positionCheck{a.publicationRound, &detached, primary}).loadPosition(nonce, nil); err != nil || detached.Nonce != nil {
 			t.Fatal("adopted an unrelated commitment", err)
 		}
 		detached.BatchHashes = hashes
@@ -3012,7 +3018,7 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 			t.Fatal("manual replacement changed into replay", err)
 		}
 		backend.revoked = true
-		if err := a.process(ctx, task, nonce, nil, txmanager.Operation{}); err == nil || !strings.Contains(err.Error(), "publisher authorization revoked") || backend.broadcasts != before {
+		if err := a.process(ctx, task, nonce, nil); err == nil || !strings.Contains(err.Error(), "publisher authorization revoked") || backend.broadcasts != before {
 			t.Fatal("replay bypassed simulation", err)
 		}
 		backend.revoked = false
@@ -3025,24 +3031,24 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 			{"execution", 4, 1}, {"blob", 1, 3},
 		} {
 			t.Run(tc.name+" fee rises during archive", func(t *testing.T) {
-				defer func() { backend.head = nil; backend.blobBase = 0; a.manager.BeforeBroadcast = nil }()
-				a.manager.BeforeBroadcast = func(context.Context, *types.Transaction) (txmanager.View, error) {
+				defer func() { backend.head = nil; backend.blobBase = 0; a.archive = nil }()
+				a.archive = func(*publicationAction, context.Context, *types.Transaction) (txmanager.View, error) {
 					backend.head = &types.Header{ParentHash: header.Hash(), Number: big.NewInt(11), GasLimit: header.GasLimit, Difficulty: new(big.Int), BaseFee: big.NewInt(tc.base)}
 					backend.blobBase = tc.blob
 					return txmanager.View{Block: backend.head}, nil
 				}
-				if err := a.process(ctx, task, nonce, nil, txmanager.Operation{}); !errors.Is(err, txmanager.ErrFeeCap) || backend.broadcasts != before {
+				if err := a.process(ctx, task, nonce, nil); !errors.Is(err, txmanager.ErrFeeCap) || backend.broadcasts != before {
 					t.Fatal("replayed above signed fee cap", err, backend.broadcasts)
 				}
 			})
 		}
 		t.Run("transaction returns to pool during archive", func(t *testing.T) {
-			defer func() { backend.pending = nil; a.manager.BeforeBroadcast = nil }()
-			a.manager.BeforeBroadcast = func(_ context.Context, tx *types.Transaction) (txmanager.View, error) {
+			defer func() { backend.pending = nil; a.archive = nil }()
+			a.archive = func(action *publicationAction, _ context.Context, tx *types.Transaction) (txmanager.View, error) {
 				backend.pending = tx
 				return v, nil
 			}
-			if err := a.process(ctx, task, nonce, nil, txmanager.Operation{}); err != nil {
+			if err := a.process(ctx, task, nonce, nil); err != nil {
 				t.Fatal(err)
 			}
 			r, err := a.manager.Record(nonce)
@@ -3055,14 +3061,14 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		}
 		// The transaction disappeared again. Lose the first replay response.
 		backend.accept = false
-		if err := a.process(ctx, task, nonce, nil, txmanager.Operation{}); err == nil || backend.broadcasts != before+1 || !bytes.Equal(raw, backend.raw) {
+		if err := a.process(ctx, task, nonce, nil); err == nil || backend.broadcasts != before+1 || !bytes.Equal(raw, backend.raw) {
 			t.Fatal("expected lost response for the first exact replay", err)
 		}
 		if _, err := a.manager.Reconcile(ctx, v); err != nil {
 			t.Fatal(err)
 		}
 		backend.accept = true
-		if err := a.process(ctx, task, nonce, nil, txmanager.Operation{}); err != nil {
+		if err := a.process(ctx, task, nonce, nil); err != nil {
 			t.Fatal("capped replacement blocked replay after response loss", err)
 		}
 		r, err := a.manager.Record(nonce)
@@ -3117,7 +3123,7 @@ func TestCoveredPositionDoesNotReadPreparedBlob(t *testing.T) {
 	observation := publicationObservation{BatchID: batchID, Target: da.SettlementTarget{Address: to}}
 	backend.head = types.CopyHeader(head)
 	backend.head.Number = big.NewInt(17)
-	a := account{client: client, view: settlementView{Head: backend.head, FromBlock: 8}, Prepared: prepared.URL}
+	a := publicationRound{account: &account{client: client, Configuration: Configuration{Prepared: prepared.URL}}, view: settlementView{Head: backend.head, FromBlock: 8}}
 	err = a.observe(t.Context(), &observation)
 	if err != nil || observation.Included == nil || observation.Included.TxHash != carrier.Hash() {
 		t.Fatalf("expected existing carrier without signing: %v, %+v", err, observation.Included)
@@ -3350,7 +3356,7 @@ func TestPublishDevelopmentEL(t *testing.T) {
 	}
 	cfg.Prepared = os.Getenv("METIS_DA_ANVIL_PREPARED")
 	cfg.ArchiveConfig = os.Getenv("METIS_DA_ARCHIVE_CONFIG")
-	a := account{Configuration: cfg, view: view, permit: os.Getenv("METIS_DA_ANVIL_PERMISSION")}
+	a := publicationRound{account: &account{Configuration: cfg, permit: os.Getenv("METIS_DA_ANVIL_PERMISSION")}, view: view}
 	if _, err = os.Stat(cfg.Domain.Directory(cfg.JournalRoot)); errors.Is(err, os.ErrNotExist) {
 		if err = a.open(t.Context(), true); err != nil {
 			t.Fatal(err)
@@ -3390,10 +3396,10 @@ func TestPublishDevelopmentEL(t *testing.T) {
 	}
 	defer monitor.Close()
 	var archive time.Duration
-	a.manager.BeforeBroadcast = func(ctx context.Context, tx *types.Transaction) (txmanager.View, error) {
+	a.archive = func(action *publicationAction, ctx context.Context, tx *types.Transaction) (txmanager.View, error) {
 		start := time.Now()
 		defer func() { archive += time.Since(start) }()
-		return a.archiveAndResample(ctx, tx)
+		return action.archiveAndResample(ctx, tx)
 	}
 	start := time.Now()
 	if err = a.poll(ctx, io.Discard, &request, monitor); err != nil {

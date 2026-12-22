@@ -47,6 +47,7 @@ const poolTransactionLimit = 128 << 10
 const signatureEncodingGrowth = 2*common.HashLength + 1
 
 type worker struct {
+	beforeBroadcast                  func(context.Context, *types.Transaction) (txmanager.View, error)
 	observeAfter                     *scheduler.Reservation
 	observeThrough                   time.Time
 	preview                          bool
@@ -114,12 +115,16 @@ var errTerminal = fmt.Errorf("%w: message already terminal", errWaiting)
 var errNoExecutableTarget = fmt.Errorf("%w: target code unavailable", errWaiting)
 
 func (w *worker) authorize(ctx context.Context, view txmanager.View, intent txmanager.Intent, tx *types.Transaction) error {
-	err := w.manager.CheckSpend(ctx, view, intent, tx)
+	err := w.submission(w.manager).CheckSpend(ctx, view, intent, tx)
 	if errors.Is(err, txmanager.ErrBudget) {
 		w.budgetBlock = txmanager.Reason(err)
 		return fmt.Errorf("%w: %w", errWaiting, err)
 	}
 	return err
+}
+
+func (w *worker) submission(m *txmanager.Manager) txmanager.Submission {
+	return txmanager.Submission{Manager: m, Authorize: w.spendingQuote, BeforeBroadcast: w.beforeBroadcast}
 }
 
 func (w *worker) spendingQuote(ctx context.Context, view txmanager.View, intent txmanager.Intent, tx *types.Transaction) (*txmanager.SpendingApproval, error) {
@@ -426,16 +431,14 @@ func (w *worker) open(ctx context.Context) (result error) {
 		return err
 	}
 	var backend txmanager.Backend
-	var authorize txmanager.Authorize
 	if w.permit != "" {
 		key := w.workingKey()
 		if err = key.Validate(); err != nil {
 			return err
 		}
 		backend = key
-		authorize = w.spendingQuote
 	}
-	manager, err := txmanager.Open(cfg.JournalRoot, cfg.Domain, metisFeeChain{c}, backend, authorize)
+	manager, err := txmanager.Open(cfg.JournalRoot, cfg.Domain, metisFeeChain{c}, backend)
 	if err != nil {
 		return err
 	}
@@ -666,7 +669,7 @@ func (w *worker) prepared(ctx context.Context, manager *txmanager.Manager, view 
 			tx, err = w.authorizeExecution(ctx, view, p, intent, tx)
 		}
 		if err == nil {
-			hash, err = manager.Submit(ctx, view, intent, tx, w.recovery == txmanager.Replace)
+			hash, err = w.submission(manager).Submit(ctx, view, intent, tx, w.recovery == txmanager.Replace)
 		}
 		if err == nil || errors.Is(err, txmanager.ErrBudget) {
 			w.budgetBlock = txmanager.Reason(err)

@@ -252,23 +252,24 @@ func TestWorkingKMSPermissionExpiresDuringOpen(t *testing.T) {
 		t.Fatal(err)
 	}
 	expires := time.Now().Add(time.Second)
-	m, err := txmanager.Open(dir, domain, chain, key, func(context.Context, txmanager.View, txmanager.Intent, *types.Transaction) (*txmanager.SpendingApproval, error) {
+	m, err := txmanager.Open(dir, domain, chain, key)
+	authorize := func(context.Context, txmanager.View, txmanager.Intent, *types.Transaction) (*txmanager.SpendingApproval, error) {
 		return transferApproval(head.Hash(), expires), nil
-	})
+	}
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = m.Close() }()
 	tx := types.NewTx(&types.DynamicFeeTx{ChainID: id, To: &sender, Gas: params.TxGas, GasTipCap: big.NewInt(params.GWei), GasFeeCap: big.NewInt(2 * params.GWei)})
 	intent := txmanager.Intent{Purpose: "test-transfer", ProtocolVersion: 1, Authorization: common.Hash{2}, Messages: []common.Hash{{3}}}
-	if _, err = m.Submit(ctx, view, intent, tx, false); !errors.Is(err, context.DeadlineExceeded) || reads.Load() != 1 || signs.Load() != 0 {
+	if _, err = (txmanager.Submission{Manager: m, Authorize: authorize}).Submit(ctx, view, intent, tx, false); !errors.Is(err, context.DeadlineExceeded) || reads.Load() != 1 || signs.Load() != 0 {
 		t.Fatal("expired permission during KMS initialization", reads.Load(), signs.Load(), err)
 	}
 	if _, err := m.Record(0); !errors.Is(err, pebble.ErrNotFound) {
 		t.Fatal("public key timeout reserved a signing attempt", err)
 	}
 	expires = time.Now().Add(time.Hour)
-	if _, err = m.Submit(ctx, view, intent, tx, false); err != nil || signs.Load() != 1 {
+	if _, err = (txmanager.Submission{Manager: m, Authorize: authorize}).Submit(ctx, view, intent, tx, false); err != nil || signs.Load() != 1 {
 		t.Fatal("authorized retry", err, signs.Load())
 	}
 }

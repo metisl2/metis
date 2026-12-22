@@ -49,18 +49,19 @@ func included(t *testing.T, addr common.Address, worker txmanager.Backend) {
 	if err := txmanager.Initialize(ctx, dir, txmanager.Domain{Genesis: genesis.Hash(), ChainID: chain, Sender: addr}, client.(txmanager.Chain), txmanager.View{Block: genesis}); err != nil {
 		t.Fatal(err)
 	}
-	m, err := txmanager.Open(dir, txmanager.Domain{Genesis: genesis.Hash(), ChainID: chain, Sender: addr}, testChain{client.(txmanager.Chain)}, worker, func(_ context.Context, _ txmanager.View, _ txmanager.Intent, requested *types.Transaction) (*txmanager.SpendingApproval, error) {
+	m, err := txmanager.Open(dir, txmanager.Domain{Genesis: genesis.Hash(), ChainID: chain, Sender: addr}, testChain{client.(txmanager.Chain)}, worker)
+	authorize := func(_ context.Context, _ txmanager.View, _ txmanager.Intent, requested *types.Transaction) (*txmanager.SpendingApproval, error) {
 		if requested.Hash() != tx.Hash() {
 			return nil, errors.New("unexpected test transaction")
 		}
 		return transferApproval(genesis.Hash(), time.Now().Add(time.Hour)), nil
-	})
+	}
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = m.Close() }()
 	intent := txmanager.Intent{Purpose: "test-transfer", ProtocolVersion: 1, Authorization: common.HexToHash("0x2"), Messages: []common.Hash{common.HexToHash("0x3")}}
-	hash, err := m.Submit(ctx, txmanager.View{Block: genesis}, intent, tx, false)
+	hash, err := (txmanager.Submission{Manager: m, Authorize: authorize}).Submit(ctx, txmanager.View{Block: genesis}, intent, tx, false)
 	if err != nil {
 		t.Fatal(err)
 	}

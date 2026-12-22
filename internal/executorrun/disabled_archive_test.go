@@ -65,7 +65,7 @@ func verifyDisabledRecovery(t *testing.T, cfg scheduler.Configuration, permit sc
 	submitted := broadcast != ""
 	interrupted := errors.New("restart before first broadcast")
 	if !submitted {
-		w.manager.BeforeBroadcast = func(context.Context, *types.Transaction) (txmanager.View, error) {
+		w.beforeBroadcast = func(context.Context, *types.Transaction) (txmanager.View, error) {
 			return txmanager.View{}, interrupted
 		}
 	}

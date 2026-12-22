@@ -35,7 +35,7 @@ func TestManualOperationRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 	open := func() *Manager {
-		m, e := Open(dir, d, feeCut{}, nil, nil)
+		m, e := Open(dir, d, feeCut{}, nil)
 		if e != nil {
 			t.Fatal(e)
 		}
