@@ -68,15 +68,23 @@ func (r *Record) BuildContext() BuildContext { return productionContext(r.Valida
 
 func (r *ReplayRecord) BuildContext() BuildContext { return productionContext(r.Validator, &r.Open) }
 
-func (r *ReplayRecord) ResultBody() (ResultBody, error) {
+func (r *ReplayRecord) checkProduction() error {
 	if r.Validator != nil {
 		if r.Open != (Open{}) || r.Winner != (ReplayBid{}) || r.Selection != (Selection{}) || !r.Decision.Equal(AuctionDecision{}) {
-			return ResultBody{}, errProduction
+			return errProduction
 		}
-		return ResultBody{r.Validator.Context, Production{Variant: ValidatorSelector, Data: ValidatorProduction{r.Validator.Payload}}}, nil
+		return nil
 	}
-	if _, err := r.Decision.KeyRevealFault(); err != nil {
+	_, err := r.Decision.KeyRevealFault()
+	return err
+}
+
+func (r *ReplayRecord) ResultBody() (ResultBody, error) {
+	if err := r.checkProduction(); err != nil {
 		return ResultBody{}, err
+	}
+	if r.Validator != nil {
+		return ResultBody{r.Validator.Context, Production{Variant: ValidatorSelector, Data: ValidatorProduction{r.Validator.Payload}}}, nil
 	}
 	o := r.Open
 	a := AuctionProduction{o.Attempt, o.BidDeadline, o.SelectionDeadline, o.RevealWindow, r.Winner.Bid, r.Winner.Descriptor, r.Selection, r.Decision.DecisionWindowStart, r.Decision.Predicate, r.Decision.Evidence}

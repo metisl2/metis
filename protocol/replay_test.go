@@ -2,6 +2,7 @@ package protocol
 
 import (
 	"bytes"
+	"errors"
 	"testing"
 
 	dynssz "github.com/pk910/dynamic-ssz"
@@ -104,5 +105,35 @@ func TestReplayRecordEqualInputsAllocations(t *testing.T) {
 	})
 	if allocs != 0 {
 		t.Fatalf("comparing maximum-size inputs allocated %v times per call", allocs)
+	}
+}
+
+func TestValidatorProductionExcludesAuction(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		edit func(*Record)
+	}{
+		{"open", func(r *Record) { r.Open.Attempt = 1 }},
+		{"bid", func(r *Record) { r.Winner.Bid.Amount = 1 }},
+		{"descriptor", func(r *Record) { r.Winner.Descriptor.OriginalByteLength = 1 }},
+		{"selection", func(r *Record) { r.Selection.SignedTime = 1 }},
+		{"decision", func(r *Record) { r.Decision.DecisionWindowStart = 1 }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := Record{Validator: &ValidatorBuild{}}
+			tc.edit(&r)
+			if _, err := r.ReplayInputs(); !errors.Is(err, errProduction) {
+				t.Fatalf("signed record: %v", err)
+			}
+			replay := ReplayRecord{Validator: r.Validator, Open: r.Open, Winner: ReplayBid{r.Winner.Bid, r.Winner.Descriptor}, Selection: r.Selection, Decision: r.Decision}
+			if _, err := replay.ResultBody(); !errors.Is(err, errProduction) {
+				t.Fatalf("replay record: %v", err)
+			}
+		})
+	}
+	r := Record{Validator: &ValidatorBuild{}}
+	r.Winner.Signature = NativeSignature{1}
+	if _, err := r.ReplayInputs(); !errors.Is(err, errProduction) {
+		t.Fatal("dropped a winner signature from a self build", err)
 	}
 }

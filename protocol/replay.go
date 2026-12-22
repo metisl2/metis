@@ -49,17 +49,20 @@ type ReplayBid struct {
 }
 
 func (r *Record) ReplayInputs() (ReplayRecord, error) {
-	if r.Validator != nil && (r.Open != (Open{}) || r.Winner.Bid != (Bid{}) || r.Winner.Descriptor != (ObjectDescriptor{}) || len(r.Winner.Signature) != 0 || r.Selection != (Selection{}) || !r.Decision.Equal(AuctionDecision{})) {
+	// The detached signature is absent from ReplayBid. Reject it before
+	// projecting the remaining fields onto the shared production rules.
+	if r.Validator != nil && len(r.Winner.Signature) != 0 {
 		return ReplayRecord{}, errProduction
 	}
-	if _, err := r.Decision.KeyRevealFault(); err != nil {
-		return ReplayRecord{}, err
-	}
-	return ReplayRecord{
+	replay := ReplayRecord{
 		Validator: r.Validator, Open: r.Open,
 		Winner:    ReplayBid{Bid: r.Winner.Bid, Descriptor: r.Winner.Descriptor},
 		Selection: r.Selection, OriginalInput: r.OriginalInput, Decision: r.Decision, Header: r.Header,
-	}, nil
+	}
+	if err := replay.checkProduction(); err != nil {
+		return ReplayRecord{}, err
+	}
+	return replay, nil
 }
 
 // HistoryEvidenceRange covers one signature proof or a whole finalized settlement.
