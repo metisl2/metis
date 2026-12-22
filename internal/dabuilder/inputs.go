@@ -8,15 +8,13 @@ import (
 	"os"
 	"path/filepath"
 
-	"github.com/metisl2/metis/internal/prepared"
-
-	"github.com/metisl2/metis/internal/settlementview"
-
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/crypto/kzg4844"
 
 	"github.com/metisl2/metis/da"
 	"github.com/metisl2/metis/genesis"
+	"github.com/metisl2/metis/internal/prepared"
+	"github.com/metisl2/metis/internal/settlementview"
 	metisnode "github.com/metisl2/metis/node"
 	"github.com/metisl2/metis/protocol"
 	"github.com/metisl2/metis/prover"
@@ -46,17 +44,9 @@ func ExportInputs(ctx context.Context, out io.Writer, db, dir, source, route str
 	if err != nil {
 		return err
 	}
-	selected := make([]da.Prepared, len(ids))
-	manifests := make(da.SettledManifests, len(ids))
-	for i, id := range ids {
-		p, err := a.Get(id)
-		if err != nil {
-			return err
-		}
-		if view.Network != p.Manifest.NetworkInstanceID {
-			return errors.New("settlement target is for a different Metis network")
-		}
-		selected[i], manifests[i] = p, p.Manifest
+	selected, manifests, err := loadPreparedRange(a, view.Network, ids)
+	if err != nil {
+		return err
 	}
 	claims, err := manifests.Claims(img.Schedule)
 	if err != nil {
@@ -124,6 +114,22 @@ func ExportInputs(ctx context.Context, out io.Writer, db, dir, source, route str
 		Facts                    []prover.HistoryFact
 		da.SettlementClaims
 	}{selected, prepared.Target(view), parent, post, parentBox, postBox, facts, claims})
+}
+
+func loadPreparedRange(a *da.Archive, network common.Hash, ids []common.Hash) ([]da.Prepared, da.SettledManifests, error) {
+	selected := make([]da.Prepared, len(ids))
+	manifests := make(da.SettledManifests, len(ids))
+	for i, id := range ids {
+		p, err := a.Get(id)
+		if err != nil {
+			return nil, nil, err
+		}
+		if network != p.Manifest.NetworkInstanceID {
+			return nil, nil, errors.New("settlement target is for a different Metis network")
+		}
+		selected[i], manifests[i] = p, p.Manifest
+	}
+	return selected, manifests, nil
 }
 
 func exportBatches(ctx context.Context, n *metisnode.Node, a *da.Archive, prepared []da.Prepared, schedule protocol.Schedule, blobsOut, transitions *os.File) ([]prover.HistoryFact, error) {
