@@ -278,6 +278,9 @@ func testEndpointReplacement(t *testing.T, ctx context.Context, cores []*Host, g
 	if d := prepare(); d.circuit != nil || len(d.prepared[0]) != 1 || calls.Load() != 1 {
 		t.Fatal("expected only the unreachable signed endpoint")
 	}
+	if addrs := v.Peerstore().Addrs(peer.ID(old.Record.Peer)); len(addrs) != 0 {
+		t.Fatalf("failed dial retained circuit addresses %v", addrs)
+	}
 	prepare()
 	if calls.Load() != 2 {
 		t.Fatal("exhausted routes did not trigger discovery")
@@ -285,6 +288,9 @@ func testEndpointReplacement(t *testing.T, ctx context.Context, cores []*Host, g
 	d := prepare()
 	if d.circuit == nil || d.circuit.RemotePeer() != seq.ID() || calls.Load() != 2 {
 		t.Fatal("replacement not reused or redundant lookup")
+	}
+	if addrs := v.Peerstore().Addrs(seq.ID()); len(addrs) != 0 {
+		t.Fatalf("successful dial retained circuit addresses %v", addrs)
 	}
 	seq.ServeBids(ctx, func(context.Context, peer.ID, protocol.SignedRoute, *protocol.SignedOpen) (protocol.SignedBid, error) {
 		return protocol.SignedBid{}, errors.New("signer unavailable")

@@ -22,6 +22,7 @@ import (
 	"github.com/libp2p/go-libp2p/core/host"
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
+	"github.com/libp2p/go-libp2p/core/peerstore"
 	libprotocol "github.com/libp2p/go-libp2p/core/protocol"
 	rcmgr "github.com/libp2p/go-libp2p/p2p/host/resource-manager"
 	"github.com/libp2p/go-libp2p/p2p/muxer/yamux"
@@ -573,14 +574,13 @@ func (h *Host) dialCircuit(ctx context.Context, g peer.AddrInfo, p peer.ID, pref
 	if err != nil {
 		return nil, err
 	}
-	info := peer.AddrInfo{ID: p}
-	for _, a := range addrs {
-		info.Addrs = append(info.Addrs, a.Encapsulate(ma.StringCast("/p2p-circuit")))
+	for i, a := range addrs {
+		addrs[i] = a.Encapsulate(ma.StringCast("/p2p-circuit"))
 	}
 	// libp2p may reuse the old circuit or another cached address. Restrict
 	// this role dial to the verified route, including after relay failover.
 	matches := func(c network.Conn) bool {
-		return slices.ContainsFunc(info.Addrs, func(addr ma.Multiaddr) bool { return addr.Equal(c.RemoteMultiaddr()) })
+		return slices.ContainsFunc(addrs, func(addr ma.Multiaddr) bool { return addr.Equal(c.RemoteMultiaddr()) })
 	}
 	if preferred != nil && preferred.RemotePeer() == p && !preferred.IsClosed() && matches(preferred) {
 		return preferred, h.waitCircuit(ctx, preferred)
@@ -610,8 +610,15 @@ func (h *Host) dialCircuit(ctx context.Context, g peer.AddrInfo, p peer.ID, pref
 			return nil, err
 		}
 	}
-	h.Peerstore().ClearAddrs(p)
-	if err := h.Connect(ctx, info); err != nil {
+	// Identify can expire Connect's temporary addresses while finishing
+	// the previous circuit's disconnect. Pin only the verified route for
+	// this serialized dial and release it on both success and failure.
+	store := h.Peerstore()
+	store.ClearAddrs(p)
+	store.AddAddrs(p, addrs, peerstore.PermanentAddrTTL)
+	err = h.Connect(ctx, peer.AddrInfo{ID: p})
+	store.SetAddrs(p, addrs, 0)
+	if err != nil {
 		return nil, err
 	}
 	for _, c := range h.Network().ConnsToPeer(p) {

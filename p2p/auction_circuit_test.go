@@ -82,14 +82,15 @@ func preferOtherCircuit(t *testing.T, ctx context.Context, cores []*Host, backup
 	}
 }
 
-func testAuctionPaths(t *testing.T, ctx context.Context, cores, gateways []*Host, gs []peer.AddrInfo, routes []protocol.SignedRoute, auth consensus.RouteAuthority) {
+func testAuctionPaths(t *testing.T, ctx context.Context, cores, gateways []*Host, gs []peer.AddrInfo, routes []protocol.SignedRoute, auth consensus.RouteAuthority, cleanup *delayedDisconnectGate) {
 	v, s := cores[0], cores[1]
 	packet := maximumSelectionPacket()
 	for _, tc := range []struct {
-		name                                       string
-		backup, recovery, disconnect, revoke, dual bool
+		name                                                    string
+		backup, lateCleanup, recovery, disconnect, revoke, dual bool
 	}{
 		{name: "bid backup", backup: true},
+		{name: "bid backup during primary cleanup", backup: true, lateCleanup: true},
 		{name: "recovery backup", backup: true, recovery: true},
 		{name: "disconnected", disconnect: true},
 		{name: "revoked", revoke: true},
@@ -103,7 +104,10 @@ func testAuctionPaths(t *testing.T, ctx context.Context, cores, gateways []*Host
 			d := AuctionCircuit{Host: v, Gateways: gs, Route: routes[0]}
 			var statuses, opens atomic.Int32
 			s.handleStream(ctx, status, nil, func(ctx context.Context, st network.Stream) error {
-				if statuses.Add(1) == 1 && tc.backup {
+				statuses.Add(1)
+				via, _ := st.Conn().RemoteMultiaddr().ValueForProtocol(ma.P_P2P)
+				if tc.backup && via == gs[0].ID.String() {
+					cleanup.pending.Store(tc.lateCleanup)
 					return errors.New("primary Status unavailable")
 				}
 				return s.acceptStatus(ctx, st)
@@ -124,8 +128,19 @@ func testAuctionPaths(t *testing.T, ctx context.Context, cores, gateways []*Host
 			if tc.backup {
 				expectedGateway = gs[1].ID
 			}
-			if selected == nil || d.gateway != expectedGateway || !v.isReady(selected) {
-				t.Fatal("wrong prepared path")
+			if tc.lateCleanup && cleanup.pending.Swap(false) {
+				t.Fatal("backup dial did not run the pending primary cleanup")
+			}
+			if selected == nil {
+				var candidates []int
+				for _, routes := range d.prepared {
+					candidates = append(candidates, len(routes))
+				}
+				t.Fatalf("no prepared circuit, Status attempts=%d candidates per gateway=%v", statuses.Load(), candidates)
+			}
+			via, _ := selected.RemoteMultiaddr().ValueForProtocol(ma.P_P2P)
+			if d.gateway != expectedGateway || via != expectedGateway.String() || !v.isReady(selected) {
+				t.Fatalf("gateway=%s via=%s want=%s ready=%v Status attempts=%d", d.gateway, via, expectedGateway, v.isReady(selected), statuses.Load())
 			}
 			if tc.disconnect {
 				if err := selected.Close(); err != nil {

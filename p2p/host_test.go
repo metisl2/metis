@@ -20,6 +20,7 @@ import (
 	lpcrypto "github.com/libp2p/go-libp2p/core/crypto"
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
+	"github.com/libp2p/go-libp2p/core/peerstore"
 	"github.com/libp2p/go-libp2p/core/sec"
 	"github.com/libp2p/go-libp2p/p2p/muxer/yamux"
 	"github.com/libp2p/go-libp2p/p2p/net/swarm"
@@ -73,6 +74,24 @@ func TestCoreGatewayEndpoints(t *testing.T) {
 			}
 		})
 	}
+}
+
+// InterceptPeerDial runs after Connect publishes the route and before the
+// swarm reads it. Finish the previous connection's Identify cleanup here.
+type delayedDisconnectGate struct {
+	coreGate
+	store   peerstore.AddrBook
+	pending atomic.Bool
+}
+
+func (g *delayedDisconnectGate) InterceptPeerDial(p peer.ID) bool {
+	if _, gateway := g.coreGate[p]; !gateway && g.pending.Swap(false) {
+		// A disconnect can already have promoted the new addresses. Identify
+		// expires these too when the hidden peer announces no listen addresses.
+		g.store.UpdateAddrs(p, peerstore.RecentlyConnectedAddrTTL, peerstore.TempAddrTTL)
+		g.store.UpdateAddrs(p, peerstore.TempAddrTTL, 0)
+	}
+	return g.coreGate.InterceptPeerDial(p)
 }
 
 func TestDedicatedRelays(t *testing.T) {
@@ -231,10 +250,18 @@ func TestDedicatedRelays(t *testing.T) {
 	})
 	var cores []*Host
 	var routes []protocol.SignedRoute
+	var cleanup delayedDisconnectGate
 	for i := range 2 {
 		h := create(nil, gs)
 		cores = append(cores, h)
 		defer func() { _ = h.Close() }()
+		if i == 0 {
+			// Install before the hidden validator opens its first connection.
+			cleanup.coreGate, cleanup.store = h.gate, h.Peerstore()
+			if err := swarm.WithConnectionGater(&cleanup)(h.Network().(*swarm.Swarm)); err != nil {
+				t.Fatal(err)
+			}
+		}
 		id := protocol.ValidatorRoute()
 		if i > 0 {
 			id = protocol.SequencerRoute(uint64(i - 1))
@@ -308,7 +335,7 @@ func TestDedicatedRelays(t *testing.T) {
 		t.Fatalf("unexpected TCP fallback endpoint or negotiation: %s %s %+v", tcp.RemotePeer(), tcp.RemoteMultiaddr(), connState)
 	}
 	t.Run("warm routes", func(t *testing.T) { testWarmRoutes(t, ctx, cores, gateways, gs, routes, auth) })
-	t.Run("auction paths", func(t *testing.T) { testAuctionPaths(t, ctx, cores, gateways, gs, routes, auth) })
+	t.Run("auction paths", func(t *testing.T) { testAuctionPaths(t, ctx, cores, gateways, gs, routes, auth, &cleanup) })
 	t.Run("TestBidUpdateCircuitLossDuringExchange", func(t *testing.T) { testReverseCircuitLoss(t, ctx, cores, gateways, gs, routes[1]) })
 	t.Run("TestWarmRouteEndpointReplacement", func(t *testing.T) {
 		old := create(nil, gs)
