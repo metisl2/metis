@@ -73,13 +73,13 @@ func Restore(ctx context.Context, image *genesis.Image, n *metisnode.Node, histo
 	for _, batch := range settlement.Batches {
 		id, err := batch.Manifest.ID()
 		if err != nil || id != batch.BatchID {
-			return protocol.Head{}, &Gap{batch.Manifest.StartHeight, batch.BatchID, nil, errors.Join(err, errors.New("Manifest differs from registered BatchID"))}
+			return protocol.Head{}, &Gap{batch.Manifest.StartHeight, batch.BatchID, nil, errors.Join(err, errors.New("settlement Manifest differs from registered BatchID"))}
 		}
 		manifests = append(manifests, batch.Manifest)
 	}
 	claims, err := manifests.Claims(image.Schedule)
 	if err != nil || claims.BatchCommitment != settlement.Accepted.BatchCommitment {
-		return protocol.Head{}, &Gap{last.Manifest.EndHeight, last.BatchID, nil, errors.Join(err, errors.New("Batch commitment or execution rules differ from Accepted"))}
+		return protocol.Head{}, &Gap{last.Manifest.EndHeight, last.BatchID, nil, errors.Join(err, errors.New("settlement Batch commitment or execution rules differ from Accepted"))}
 	}
 	for _, batch := range settlement.Batches {
 		if gap := replayBatch(ctx, image, n, history, batch, read); gap != nil {
