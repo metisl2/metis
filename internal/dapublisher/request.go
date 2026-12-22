@@ -65,6 +65,30 @@ func (a *publicationRound) pending(out io.Writer, t Task) {
 
 var errInvalidRange = errors.New("request exceeds frozen Batch")
 
+// Resolve the frozen batch before computing coverage. A single-group
+// request keeps its own watch and reports an invalid range durably.
+func (a *publicationRound) requestedPosition(ctx context.Context, t *Task) (*publicationObservation, error) {
+	first := a.position(t.BatchID, t.GroupIndex)
+	if !t.All {
+		a.reported = first
+	}
+	if err := first.load(a.manager); err != nil {
+		if errors.Is(err, errInvalidRange) {
+			err = errors.Join(err, first.saveTracked(a.manager, false))
+		}
+		return nil, err
+	}
+	if err := a.loadIndex(ctx, first); err != nil {
+		if !t.All {
+			if e := first.saveTracked(a.manager, !errors.Is(err, errInvalidRange)); e != nil {
+				return nil, e
+			}
+		}
+		return nil, err
+	}
+	return first, nil
+}
+
 // Permission is checked for every missing group before any new watches
 // become eligible for the resident worker. Covered groups are read-only.
 func (a *publicationRound) nextRequested(ctx context.Context, t *Task, n uint64, reconcileErr error) (*Task, error) {
@@ -83,22 +107,8 @@ func (a *publicationRound) nextRequested(ctx context.Context, t *Task, n uint64,
 			return nil, err
 		}
 	}
-	first := a.position(t.BatchID, t.GroupIndex)
-	if !t.All {
-		a.reported = first
-	}
-	if err = first.load(a.manager); err != nil {
-		if errors.Is(err, errInvalidRange) {
-			err = errors.Join(err, first.saveTracked(a.manager, false))
-		}
-		return nil, err
-	}
-	if err = a.loadIndex(ctx, first); err != nil {
-		if !t.All {
-			if e := first.saveTracked(a.manager, !errors.Is(err, errInvalidRange)); e != nil {
-				return nil, e
-			}
-		}
+	first, err := a.requestedPosition(ctx, t)
+	if err != nil {
 		return nil, err
 	}
 	total := len(first.BatchHashes)

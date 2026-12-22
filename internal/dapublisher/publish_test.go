@@ -688,7 +688,7 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer monitor.Close()
-		a := publicationRound{account: &account{Configuration: Configuration{Domain: domain, TaskDirectory: t.TempDir()}, client: client, manager: m}, view: view}
+		a := publicationRound{account: &account{Domain: domain, TaskDirectory: t.TempDir(), client: client, manager: m}, view: view}
 		// The worker stopped between saving this position and writing
 		// its signing request. Another position acquired the nonce.
 		different := manifest
@@ -817,7 +817,7 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		defer monitor.Close()
 		inbox := filepath.Join(root, "inbox")
 		check(os.WriteFile(inbox, []byte("not a directory"), 0600))
-		worker := publicationRound{account: &account{Configuration: Configuration{Domain: domain, TaskDirectory: inbox}, client: client, manager: journal}, view: view}
+		worker := publicationRound{account: &account{Domain: domain, TaskDirectory: inbox, client: client, manager: journal}, view: view}
 		var after string
 		e = worker.round(ctx, nil, &after, monitor)
 		if pathErr, ok := errors.AsType[*os.PathError](e); !ok || pathErr.Path != inbox {
@@ -886,7 +886,7 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		defer func() { check(o.save(m)) }()
 		check(m.Close())
 		budget := big.NewInt(1e9)
-		worker := publicationAction{task: &task, publicationRound: &publicationRound{view: view, account: &account{Configuration: Configuration{Domain: domain, DailyBudgetWei: budget, MinBalanceWei: new(big.Int), Prepared: servePrepared(t)}, client: client, permit: filepath.Join(dir, "renew-permit")}}}
+		worker := publicationAction{task: &task, publicationRound: &publicationRound{view: view, account: &account{Domain: domain, DailyBudgetWei: budget, MinBalanceWei: new(big.Int), Prepared: servePrepared(t), client: client, permit: filepath.Join(dir, "renew-permit")}}}
 		permit := Permission{Target: task.Target, FirstGroup: &task.GroupIndex, LastGroup: &task.GroupIndex, Authorization: common.Hash{2}, Expires: time.Now().Add(time.Hour), GasLimit: 400000, FeeCapWei: budget, TipCapWei: budget, BlobFeeCapWei: budget, CumulativeBudgetWei: budget, MaxNetworkFeeWei: budget}
 		approve(t, &worker, permit)
 		// Stop at the manager's second spending check, after preflight
@@ -1094,7 +1094,7 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		}
 		budget := big.NewInt(1000000000)
 		task := publicationObservation{BatchID: id, Publisher: sender, Network: view.Network, Target: view.SettlementTarget, Nonce: &nonce, Authorization: intent.Authorization, Manifest: manifest, BatchBlobCount: len(hashes), BatchHashes: hashes}
-		a := publicationAction{task: &task, operation: txmanager.Operation{Action: txmanager.Replay}, publicationRound: &publicationRound{view: view, account: &account{Configuration: Configuration{JournalRoot: dir, Domain: domain, DailyBudgetWei: budget, MinBalanceWei: new(big.Int)}, client: client, permit: filepath.Join(dir, "permit")}}}
+		a := publicationAction{task: &task, operation: txmanager.Operation{Action: txmanager.Replay}, publicationRound: &publicationRound{view: view, account: &account{JournalRoot: dir, Domain: domain, DailyBudgetWei: budget, MinBalanceWei: new(big.Int), client: client, permit: filepath.Join(dir, "permit")}}}
 		permit := Permission{Target: task.Target, FirstGroup: &task.GroupIndex, LastGroup: &task.GroupIndex, Authorization: intent.Authorization, Expires: time.Now().Add(time.Hour), GasLimit: 400000, FeeCapWei: budget, TipCapWei: budget, BlobFeeCapWei: budget, CumulativeBudgetWei: budget, MaxNetworkFeeWei: budget}
 		m, err := txmanager.Open(dir, domain, client, signer)
 		if err != nil {
@@ -3123,7 +3123,7 @@ func TestCoveredPositionDoesNotReadPreparedBlob(t *testing.T) {
 	observation := publicationObservation{BatchID: batchID, Target: da.SettlementTarget{Address: to}}
 	backend.head = types.CopyHeader(head)
 	backend.head.Number = big.NewInt(17)
-	a := publicationRound{account: &account{client: client, Configuration: Configuration{Prepared: prepared.URL}}, view: settlementView{Head: backend.head, FromBlock: 8}}
+	a := publicationRound{account: &account{client: client, Prepared: prepared.URL}, view: settlementView{Head: backend.head, FromBlock: 8}}
 	err = a.observe(t.Context(), &observation)
 	if err != nil || observation.Included == nil || observation.Included.TxHash != carrier.Hash() {
 		t.Fatalf("expected existing carrier without signing: %v, %+v", err, observation.Included)
