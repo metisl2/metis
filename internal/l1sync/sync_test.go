@@ -223,7 +223,7 @@ func TestSettlementAcceptedDropsOrphanWhenReplacementUnavailable(t *testing.T) {
 	s.view = protocol.SettlementFacts{Network: n.RouteAuthority().Instance, Genesis: n.Head().BlockID, Instance: common.Hash{5}}
 	s.route.FromBlock = 1
 	var record checkpoint.VerifiedAccepted
-	record.StateAnchor = protocol.StateAnchor{BlockAnchor: protocol.BlockAnchor{H: 1, BlockID: common.Hash{4}}}
+	record.StateAnchor = protocol.StateAnchor{H: 1, BlockID: common.Hash{4}}
 	if err := s.setAccepted(point(old), &record, common.Hash{6}); err != nil {
 		t.Fatal(err)
 	}

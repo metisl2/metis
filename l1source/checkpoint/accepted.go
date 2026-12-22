@@ -228,7 +228,7 @@ func VerifyAcceptedRecord(route AcceptedRoute, h uint64, id common.Hash, record 
 		return result, errors.New("accepted identity mismatch")
 	}
 	result.BatchCommitment, result.ProofConfigHash = record[0], record[1]
-	result.StateAnchor = protocol.StateAnchor{Outbox: outbox, BlockAnchor: protocol.BlockAnchor{H: h, E: e, BlockID: record[3], ConsensusRoot: record[4], ExecutionHash: record[6], ExecutionRoot: record[7]}}
+	result.StateAnchor = protocol.StateAnchor{Outbox: outbox, H: h, E: e, BlockID: record[3], ConsensusRoot: record[4], ExecutionHash: record[6], ExecutionRoot: record[7]}
 	return result, nil
 }
 

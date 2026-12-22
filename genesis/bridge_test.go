@@ -177,9 +177,9 @@ func checkAcceptedOutbox(t *testing.T, image *Image) {
 		EpochCapacity: b.EpochCapacity, Epoch: 1, EpochStartNonce: b.EpochCapacity,
 		EpochCount: 1, RootGlobalCount: b.EpochCapacity + 1, Root: common.Hash{1},
 	}
-	post := checkpoint.VerifiedAccepted{StateAnchor: protocol.StateAnchor{Outbox: protocol.OutboxCheckpoint{
+	post := checkpoint.VerifiedAccepted{Outbox: protocol.OutboxCheckpoint{
 		Present: true, Identity: domain, Root: root.Root, Count: root.RootGlobalCount,
-	}}}
+	}}
 	if err := image.VerifyAcceptedRoot(post, root, bridge.OutboxOpening{}); err != nil {
 		t.Fatal(err)
 	}

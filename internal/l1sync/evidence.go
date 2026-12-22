@@ -78,7 +78,7 @@ type publicationAnchor struct {
 }
 
 func (a publicationAnchor) anchor() protocol.StateAnchor {
-	return protocol.StateAnchor{Outbox: a.Outbox, BlockAnchor: protocol.BlockAnchor{H: a.ConsensusHeight, E: a.ExecutionHeight, BlockID: a.ConsensusBlockID, ConsensusRoot: a.ConsensusStateRoot, ExecutionHash: a.ExecutionBlockHash, ExecutionRoot: a.ExecutionStateRoot}}
+	return protocol.StateAnchor{Outbox: a.Outbox, H: a.ConsensusHeight, E: a.ExecutionHeight, BlockID: a.ConsensusBlockID, ConsensusRoot: a.ConsensusStateRoot, ExecutionHash: a.ExecutionBlockHash, ExecutionRoot: a.ExecutionStateRoot}
 }
 
 type publicationIndex struct {

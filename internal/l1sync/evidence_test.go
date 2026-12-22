@@ -219,7 +219,7 @@ func TestPublicationProofConfigurations(t *testing.T) {
 				Data: bytes.Join([][]byte{height[:], height[:], anchor(h - 1), anchor(h), config[:], offset[:], count[:], id[:]}, nil)},
 		})
 		target = checkpoint.VerifiedAccepted{BatchCommitment: commitment, ProofConfigHash: config,
-			StateAnchor: protocol.StateAnchor{BlockAnchor: protocol.BlockAnchor{H: h, E: h, BlockID: word(10 + h), ConsensusRoot: word(20 + h), ExecutionHash: word(30 + h), ExecutionRoot: word(40 + h)}}}
+			H: h, E: h, BlockID: word(10 + h), ConsensusRoot: word(20 + h), ExecutionHash: word(30 + h), ExecutionRoot: word(40 + h)}
 	}
 	got, err := verifyPublicationRanges(img, rangeAcceptedEvent, r, ranges, carriers, target, lastID)
 	if err != nil || len(got) != 2 || got[0].Accepted.ProofConfigHash != word(71) || got[1].Accepted.ProofConfigHash != word(72) {
