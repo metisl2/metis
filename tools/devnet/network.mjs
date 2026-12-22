@@ -32,15 +32,11 @@ export const publicNodes = [...nodes, "archive", "archive-b", "full"];
 // The fixture's DA parameters give ceil(1 + 222082 / 1000) wei per DA gas.
 export const fixturePublishedL1 = { executionNumber: 63, daGasPrice: 224n };
 
-function checkNetworkMode(root, publicNetwork) {
-  const members = publicNetwork ? publicNodes : nodes;
-  let complete = true;
-  for (const name of publicNodes) {
+function readTopology(root, publicNetwork) {
+  const configs = new Map();
+  for (const name of [...publicNodes, "validator-next"]) {
     const path = join(root, name, "network.json");
-    if (!existsSync(path)) {
-      if (members.includes(name)) complete = false;
-      continue;
-    }
+    if (!existsSync(path)) continue;
     const config = JSON.parse(readFileSync(path, "utf8"));
     if (config.Network)
       throw Error(
@@ -52,8 +48,21 @@ function checkNetworkMode(root, publicNetwork) {
     if ((config.Public ?? false) !== publicNetwork) {
       throw Error("devnet mode differs from existing configuration in " + path);
     }
+    configs.set(name, config);
   }
-  return complete;
+  let members = publicNetwork ? publicNodes : nodes;
+  if (
+    !publicNetwork &&
+    !configs.has("relay-b") &&
+    configs.get("validator")?.Gateways?.length === 1
+  ) {
+    members = nodes.filter((name) => name !== "relay-b");
+  }
+  // The handover scenario reassigns the second Sequencer's directory and ports.
+  if (!configs.has("sequencer-b") && configs.has("validator-next")) {
+    members = members.map((name) => (name === "sequencer-b" ? "validator-next" : name));
+  }
+  return { publicNetwork, members, initialized: members.every((name) => configs.has(name)) };
 }
 
 export function prepareFixture(root, port, publicNetwork = false) {
@@ -61,7 +70,10 @@ export function prepareFixture(root, port, publicNetwork = false) {
 }
 
 export function prepare(root, port, publicNetwork = false, fixture) {
-  const initialized = checkNetworkMode(root, publicNetwork);
+  prepareNetwork(root, port, readTopology(root, publicNetwork), fixture);
+}
+
+function prepareNetwork(root, port, { publicNetwork, initialized }, fixture) {
   const source = join(root, "source");
   mkdirSync(source, { recursive: true });
   if (!existsSync(join(source, "commitments.json"))) {
@@ -112,7 +124,8 @@ export async function start(
   bootstrap = existsSync(join(source, "2.ssz")) ? 2 : 0,
   readyTimeoutMs = 30_000,
 ) {
-  const directory = join(root, name);
+  // The CLI and fixture scripts must match the same --dir in the running command.
+  const directory = resolve(root, name);
   const { AdminPort } = JSON.parse(readFileSync(join(directory, "network.json"), "utf8"));
   const pidPath = join(directory, "pid");
   let pid = livePid(directory);
@@ -166,7 +179,7 @@ export async function start(
 }
 
 export async function stop(root, name) {
-  const directory = join(root, name);
+  const directory = resolve(root, name);
   const pid = livePid(directory);
   if (!pid) {
     rmSync(join(directory, "pid"), { force: true });
@@ -285,10 +298,9 @@ async function main() {
   if (values.help) return console.log(usage);
   if (!["start", "stop", "restart", "status", "export", "prune"].includes(action))
     throw Error(usage);
-  const members = values.public ? publicNodes : nodes;
-  if (selected.some((name) => !members.includes(name))) throw Error("unknown node");
   const root = resolve(values.dir ?? (values.public ? "build/public-devnet" : "build/core-devnet"));
-  if (action !== "start" && action !== "restart") checkNetworkMode(root, values.public ?? false);
+  const topology = readTopology(root, values.public ?? false);
+  if (selected.some((name) => !topology.members.includes(name))) throw Error("unknown node");
   if (values.network && action !== "export") throw Error("--network requires export");
   if (action === "prune") {
     if (
@@ -327,8 +339,9 @@ async function main() {
     }
     return exportHistory(root, selected[0], height, resolve(values.output), values.network);
   }
-  if (action === "start" || action === "restart") prepare(root, values["base-port"], values.public);
-  for (const name of selected.length ? selected : members) {
+  if (action === "start" || action === "restart")
+    prepareNetwork(root, values["base-port"], topology);
+  for (const name of selected.length ? selected : topology.members) {
     if (action === "stop" || action === "restart") await stop(root, name);
     if (action === "start" || action === "restart") await start(root, name);
     if (action === "status") {

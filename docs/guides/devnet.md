@@ -36,6 +36,12 @@ build/metis-node replay signed --network "$records" --records "$records" \
   --expected-head "$records/head.json"
 ```
 
+To resume a stopped private run, use `node tools/devnet/network.mjs restart --dir "$run"`.
+Check `node tools/devnet/network.mjs status --dir "$run"` for one Gateway (`relay-a`)
+and advancing heads. The launcher keeps the saved ports and Sequencer indices.
+After `--handover`, the successor occupies the `validator-next` directory in place
+of `sequencer-b`. Use `node tools/devnet/network.mjs stop --dir "$run"` to stop the run.
+
 ## Five-Process Core Devnet
 
 `make core-devnet-up` starts the Validator, two Sequencers, and two dedicated Relays. Each process keeps its own identity and database under `build/core-devnet`. First startup reuses authenticated Fulu evidence, generates a local network instance ID, and starts live auctions from that instance's Genesis. Restarts reuse the same network directory. Once the Validator's H reaches 4, export as shown below, using a path that does not already exist. A normal empty candidate bids 1 Gwei, and a candidate with pending transactions bids 2 Gwei. Signing and charging are subject to economic eligibility in the parent state.

@@ -493,10 +493,13 @@ async function checkIndexChange() {
     const cfg = json(path);
     const previousIndex = cfg.Index;
     assert.notEqual(previousIndex, Number(accepted.Entity));
-    await stop(root, name);
+    // Exercise the operator CLI against members started by this script.
+    const memberArgs = [name, "--dir", root, ...(isPublic ? ["--public"] : [])];
+    execFileSync(process.execPath, ["tools/devnet/network.mjs", "stop", ...memberArgs]);
     cfg.Index = Number(accepted.Entity);
     writeFileSync(path, JSON.stringify(cfg));
-    await start(root, name);
+    execFileSync(process.execPath, ["tools/devnet/network.mjs", "start", ...memberArgs]);
+    assert.deepEqual(json(path), cfg);
     const route = await waitForGateways(name, expectedGateways);
     return { previousIndex, index: cfg.Index, usage, route };
   }
