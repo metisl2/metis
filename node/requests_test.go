@@ -61,6 +61,7 @@ type requestStep struct {
 	FalseNormal            hexutil.Bytes                  `json:",omitempty"`
 	WrongPayoutHeader      hexutil.Bytes                  `json:",omitempty"`
 	CandidateHeader        hexutil.Bytes                  `json:",omitempty"`
+	CandidateRequests      []hexutil.Bytes                `json:",omitzero"`
 	FalseKeyRevealPenalty  hexutil.Bytes                  `json:",omitempty"`
 	WrongKeyRevealFault    hexutil.Bytes                  `json:",omitempty"`
 	Record, Header         hexutil.Bytes
@@ -395,6 +396,10 @@ func (f *requestHistory) installRecord(raw []byte) {
 		}
 	case PenaltyOpening:
 		step.CandidateHeader = o.Header
+		step.CandidateRequests = make([]hexutil.Bytes, len(o.Requests))
+		for i, req := range o.Requests {
+			step.CandidateRequests[i] = req
+		}
 	case nil:
 		if protocol.CommitResult(input.Header.Kind) == protocol.Normal {
 			f.t.Fatal("missing NORMAL execution")

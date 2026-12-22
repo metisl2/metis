@@ -148,9 +148,11 @@ Supply 1–64 complete Prepared BatchIDs in execution order from a closed node a
 ```sh
 metis-da inputs export "$FIRST_BATCH_ID" "$SECOND_BATCH_ID" \
   --archive "$PREPARED" --datadir "$CLOSED_NODE" --network "$SOURCE" --route "$ROUTE" \
-  --blobs range.blobs > range.inputs.json
+  --blobs range.blobs --transitions range.jsonl > range.inputs.json
 cargo run --locked --quiet -p metis-da-blob --bin verify-da -- range.inputs.json range.blobs
 ```
+
+For State replay, keep the closed node’s Witnesses, UPDATE histories, execution openings and candidate openings through the requested range. Use distinct output paths. Consume the files only after a successful exit. `range.jsonl` contains one [unsigned transition](../design/da-settlement/proven-replay.md) per height. Pass its lines in order to `StateReplay::advance_export` under the approved parent, starting a Batch at each Manifest boundary. A missing Witness stops the export at that H. Omit `--transitions` for publication checks that need only the summary and Blobs. The stream cannot authorize signatures.
 
 Check the ordered list, packed range, Blob count, BatchCommitment, folded replay and RangePublicationCommitment. The second command checks complete KZG commitments natively. Obtain the approved proof for the same data, State and signatures and one registered checkpoint covering all required facts. The 896-byte public values bind P at [64,96), prefix at [96,128), list, replay and publication at [128,224), checkpoint at [224,256), then parent and post. Compare every `publishedBitmap(id)` to the full mask derived from that Batch’s Blob count. Wait on missing positions. Recheck the live parent, approval, authorization and coverage immediately before submitting `acceptRange(P, (ids, range, replay, checkpoint, post), proof)`.
 

@@ -22,8 +22,12 @@ import (
 	"github.com/metisl2/metis/prover"
 )
 
-// Export verified range inputs for the development verifier fixture.
-func ExportInputs(ctx context.Context, out io.Writer, db, dir, source, route, blobFile string, ids []common.Hash) error {
+// InputFiles selects optional local artifacts for the same frozen range.
+type InputFiles struct{ Blobs, Transitions string }
+
+// ExportInputs verifies Prepared data against the installed node and
+// publishes each requested output only after checking the complete range.
+func ExportInputs(ctx context.Context, out io.Writer, db, dir, source, route string, files InputFiles, ids []common.Hash) error {
 	img, err := genesis.BuildApproved(source, "contracts/out")
 	if err != nil {
 		return err
@@ -58,15 +62,30 @@ func ExportInputs(ctx context.Context, out io.Writer, db, dir, source, route, bl
 	if err != nil {
 		return err
 	}
-	var blobsOut *os.File
-	if blobFile != "" {
-		blobsOut, err = os.CreateTemp(filepath.Dir(blobFile), ".blobs-*")
+	type output struct {
+		path string
+		file *os.File
+	}
+	blobs, transitions := output{path: files.Blobs}, output{path: files.Transitions}
+	outputs := []*output{&blobs, &transitions}
+	for _, o := range outputs {
+		if o.path == "" {
+			continue
+		}
+		o.path, err = filepath.Abs(o.path)
 		if err != nil {
 			return err
 		}
-		defer func() { _ = blobsOut.Close(); _ = os.Remove(blobsOut.Name()) }()
+		if o == &transitions && o.path == blobs.path {
+			return errors.New("blob and transition outputs must differ")
+		}
+		o.file, err = os.CreateTemp(filepath.Dir(o.path), ".inputs-*")
+		if err != nil {
+			return err
+		}
+		defer func() { _ = o.file.Close(); _ = os.Remove(o.file.Name()) }()
 	}
-	facts, err := exportBatches(ctx, n, a, selected, img.Schedule, blobsOut)
+	facts, err := exportBatches(ctx, n, a, selected, img.Schedule, blobs.file, transitions.file)
 	if err != nil {
 		return err
 	}
@@ -86,11 +105,14 @@ func ExportInputs(ctx context.Context, out io.Writer, db, dir, source, route, bl
 	if err != nil {
 		return err
 	}
-	if blobsOut != nil {
-		if err := blobsOut.Close(); err != nil {
+	for _, output := range outputs {
+		if output.file == nil {
+			continue
+		}
+		if err := output.file.Close(); err != nil {
 			return err
 		}
-		if err := os.Rename(blobsOut.Name(), blobFile); err != nil {
+		if err := os.Rename(output.file.Name(), output.path); err != nil {
 			return err
 		}
 	}
@@ -104,7 +126,7 @@ func ExportInputs(ctx context.Context, out io.Writer, db, dir, source, route, bl
 	}{selected, prepared.Target(view), parent, post, parentBox, postBox, facts, claims})
 }
 
-func exportBatches(ctx context.Context, n *metisnode.Node, a *da.Archive, prepared []da.Prepared, schedule protocol.Schedule, blobsOut *os.File) ([]prover.HistoryFact, error) {
+func exportBatches(ctx context.Context, n *metisnode.Node, a *da.Archive, prepared []da.Prepared, schedule protocol.Schedule, blobsOut, transitions *os.File) ([]prover.HistoryFact, error) {
 	var facts []prover.HistoryFact
 	for _, p := range prepared {
 		if err := ctx.Err(); err != nil {
@@ -121,7 +143,7 @@ func exportBatches(ctx context.Context, n *metisnode.Node, a *da.Archive, prepar
 		if err != nil {
 			return nil, err
 		}
-		current, err := rangeFacts(n, p.Manifest, records)
+		current, err := rangeFacts(ctx, n, records, transitions)
 		if err != nil {
 			return nil, err
 		}
@@ -155,17 +177,23 @@ func recoverPrepared(a *da.Archive, p da.Prepared, schedule protocol.Schedule) (
 	return blobs, records, nil
 }
 
-func rangeFacts(n *metisnode.Node, m da.BatchManifest, records []protocol.ReplayRecord) ([]prover.HistoryFact, error) {
-	view := n.InstalledView()
+func rangeFacts(ctx context.Context, n *metisnode.Node, records []protocol.ReplayRecord, transitions *os.File) ([]prover.HistoryFact, error) {
+	view := n.History()
 	var facts []prover.HistoryFact
 	for i := range records {
 		decoded := &records[i]
-		inputs, err := view.InstalledReplay(m.StartHeight + uint64(i))
-		if err != nil {
-			return nil, err
-		}
-		if !inputs.EqualInputs(decoded) {
-			return nil, errors.New("replay inputs differ from installed history")
+		if transitions != nil {
+			if err := view.WriteTransition(ctx, transitions, decoded); err != nil {
+				return nil, err
+			}
+		} else {
+			inputs, err := view.Records().InstalledReplay(decoded.Header.Height)
+			if err != nil {
+				return nil, err
+			}
+			if !inputs.EqualInputs(decoded) {
+				return nil, errors.New("replay inputs differ from installed history")
+			}
 		}
 		input, err := n.SourceInput(decoded.BuildContext().PublicationPlan)
 		if err != nil {

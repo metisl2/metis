@@ -7,7 +7,6 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/metisl2/metis/da"
 	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/node"
 	"github.com/metisl2/metis/protocol"
@@ -38,12 +37,11 @@ func TestRangeFactsUnsignedInputs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	manifest := da.BatchManifest{StartHeight: r.Header.Height}
 	inputs, err := r.ReplayInputs()
 	if err != nil {
 		t.Fatal(err)
 	}
-	want, err := rangeFacts(n, manifest, []protocol.ReplayRecord{inputs})
+	want, err := rangeFacts(t.Context(), n, []protocol.ReplayRecord{inputs}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -66,14 +64,25 @@ func TestRangeFactsUnsignedInputs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got, err := rangeFacts(n, manifest, []protocol.ReplayRecord{candidate}); err != nil || !slices.Equal(got, want) {
+	if got, err := rangeFacts(t.Context(), n, []protocol.ReplayRecord{candidate}, nil); err != nil || !slices.Equal(got, want) {
 		t.Fatalf("equivalent replay inputs gave %v, %v", got, err)
 	}
+	file, err := os.CreateTemp(t.TempDir(), "transitions")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = file.Close() }()
+	if got, err := rangeFacts(t.Context(), n, []protocol.ReplayRecord{candidate}, file); err != nil || !slices.Equal(got, want) {
+		t.Fatal("transition export changed historical facts", err)
+	}
 	candidate.OriginalInput[0] ^= 1
-	if _, err := rangeFacts(n, manifest, []protocol.ReplayRecord{candidate}); err == nil {
+	if _, err := rangeFacts(t.Context(), n, []protocol.ReplayRecord{candidate}, file); err == nil {
+		t.Fatal("exported different replay inputs")
+	}
+	if _, err := rangeFacts(t.Context(), n, []protocol.ReplayRecord{candidate}, nil); err == nil {
 		t.Fatal("accepted different replay inputs")
 	}
-	if n.Halted() || n.Head().H != manifest.StartHeight {
+	if n.Halted() || n.Head().H != r.Header.Height {
 		t.Fatal("range verification changed the node")
 	}
 }

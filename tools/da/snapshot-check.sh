@@ -63,5 +63,10 @@ go test -count=1 ./p2p -run '^TestSnapshotHeaderRange$'
 cp "$work/history/"*.ssz "$work/history/"*.rlp "$work/history/head.json" "$work/source/"*.json "$work/source/execution.l2state" "$run/"
 cp "$result" "$run/accepted.json"
 go run ./cmd/metis-node genesis inspect records --network "$work/source" > "$run/genesis_state.json"
+# Verify the actual State-proof inputs across the two frozen Batch domains.
+go run ./cmd/metis-da inputs export "$(jq -er .ID "$work/fulu.batch.json")" "$(jq -er .ID "$work/gloas.batch.json")" \
+  --route "$work/route.json" --archive "$work/archive" --network "$work/source" --datadir "$run/archive" \
+  --transitions "$run/both.jsonl" > "$run/both.json"
+cargo test --locked -p metis-execution-stf --test normal -- --ignored --exact exported_snapshot_batches
 METIS_MIXED_HISTORY="$run" cargo test --locked -p metis-protocol --test consensus finalized_snapshot_interval -- --ignored
 METIS_MIXED_HISTORY="$run" cargo test --locked -p metis-execution-stf --lib snapshot::finalized_snapshot_normal -- --ignored --exact

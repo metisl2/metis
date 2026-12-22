@@ -817,6 +817,53 @@ impl<'a> StateReplay<'a> {
         self.parent.cursor.head()
     }
 
+    /// Consume one line emitted by `metis-da inputs export --transitions`.
+    /// The approved parent and Batch scope come from this cursor. This
+    /// transport contains no authority to authenticate a signature.
+    pub fn advance_export(&mut self, line: &[u8]) -> Result<UnsignedResult> {
+        use ssz::{Decode, Encode};
+
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "PascalCase", deny_unknown_fields)]
+        struct Row {
+            replay: Bytes,
+            witness: Bytes,
+            header: Bytes,
+            requests: Vec<Bytes>,
+            #[serde(rename = "BAL")]
+            bal: Option<Bytes>,
+            source: Option<serde_json::Value>,
+        }
+
+        let row: Row = serde_json::from_slice(line)?;
+        let inputs = ReplayInputs::from_ssz_bytes(&row.replay)
+            .map_err(|e| anyhow::anyhow!("replay SSZ: {e:?}"))?;
+        ensure!(
+            inputs.as_ssz_bytes() == row.replay,
+            "noncanonical replay inputs"
+        );
+        if inputs.header.kind == 1 {
+            let header: Header = decode_exact(&row.header)?;
+            let bal = row.bal.context("missing NORMAL access list")?;
+            ensure!(
+                Some(keccak256(&bal)) == header.block_access_list_hash,
+                "NORMAL access list mismatch"
+            );
+        } else {
+            ensure!(
+                row.bal.is_none(),
+                "unexpected access list on CL-only height"
+            );
+        }
+        self.advance(
+            inputs,
+            &row.witness,
+            &row.header,
+            &row.requests,
+            row.source.as_ref(),
+        )
+    }
+
     pub fn advance(
         &mut self,
         input: ReplayInputs,

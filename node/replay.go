@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/rlp"
 
@@ -300,6 +302,38 @@ func (n *History) TransitionWitness(ctx context.Context, record *protocol.Replay
 		return TransitionWitness{}, fmt.Errorf("replay at H%d differs from installed history", h)
 	}
 	return n.openTransition(ctx, &local)
+}
+
+// WriteTransition streams one conditional STF input. The decision in
+// Replay selects the execution opening. An inherited EL head never supplies
+// requests for a CL-only decision. Signing material is intentionally absent.
+func (n *History) WriteTransition(ctx context.Context, out io.Writer, record *protocol.ReplayRecord) error {
+	material, err := n.TransitionWitness(ctx, record)
+	if err != nil {
+		return err
+	}
+	raw, err := protocol.MarshalSSZ(record)
+	if err != nil {
+		return err
+	}
+	var opening consensus.CandidateOpening
+	var bal hexutil.Bytes
+	switch o := material.Opening.(type) {
+	case NormalOpening:
+		opening, bal = o.CandidateOpening, o.BAL
+	case PenaltyOpening:
+		opening = consensus.CandidateOpening(o)
+	}
+	requests := make([]hexutil.Bytes, len(opening.Requests))
+	for i, b := range opening.Requests {
+		requests[i] = b
+	}
+	return json.NewEncoder(out).Encode(struct {
+		Replay, Witness, Header hexutil.Bytes
+		Requests                []hexutil.Bytes
+		BAL                     hexutil.Bytes   `json:",omitempty"`
+		Source                  json.RawMessage `json:",omitempty"`
+	}{raw, material.Witness, opening.Header, requests, bal, material.Source})
 }
 
 func (n *History) openTransition(ctx context.Context, record *protocol.ReplayRecord) (out TransitionWitness, err error) {

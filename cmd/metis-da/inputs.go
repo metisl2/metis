@@ -19,6 +19,7 @@ func rangeCommand() *cobra.Command {
 	source := cmd.Flags().String("network", "", "approved Genesis network directory")
 	route := cmd.Flags().String("route", "", "approved Ethereum settlement route")
 	blobFile := cmd.Flags().String("blobs", "", "write verified blobs in manifest order")
+	transitions := cmd.Flags().String("transitions", "", "write one unsigned State replay input per height as JSON lines")
 	cli.RequireFlags(cmd, "archive", "datadir", "network", "route")
 	cmd.RunE = cli.WithSignals(func(cmd *cobra.Command, args []string) error {
 		if *db == "" || *dir == "" || *source == "" || *route == "" {
@@ -30,7 +31,7 @@ func rangeCommand() *cobra.Command {
 				return err
 			}
 		}
-		return dabuilder.ExportInputs(cmd.Context(), cmd.OutOrStdout(), *db, *dir, *source, *route, *blobFile, ids)
+		return dabuilder.ExportInputs(cmd.Context(), cmd.OutOrStdout(), *db, *dir, *source, *route, dabuilder.InputFiles{Blobs: *blobFile, Transitions: *transitions}, ids)
 	})
 	return cmd
 }

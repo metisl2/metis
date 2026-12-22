@@ -36,6 +36,7 @@ import (
 	"github.com/metisl2/metis/internal/testkeys"
 	"github.com/metisl2/metis/l1source"
 	"github.com/metisl2/metis/protocol"
+	"github.com/metisl2/metis/storage"
 )
 
 func TestMaximumNormalRevealDictionary(t *testing.T) {
@@ -1153,6 +1154,68 @@ func TestExecutionBlockSize(t *testing.T) {
 	}
 	mismatch.block(attributedOffer(mismatch, raw, common.Hash{1}))
 	exportExecutionPenalty(t, mismatch, cursor, "oversized-wrong-hash.json.gz", consensus.InvalidExecutionBlockSize, false)
+}
+
+// The parent uses the enabled Outbox fixture. H2 pauses new sends and
+// publishes an UPDATE. H3 executes a Hub request but loses its candidate,
+// leaving E2 (and its requests) installed. Retire the signatures before
+// exporting the exact same conditional inputs consumed by the Rust STF.
+func TestPenaltyTransitionExport(t *testing.T) {
+	f := newOutboxHistory(t, false)
+	parent := f.n.CurrentArchiveCursor()
+	domain := f.n.frozen.OutboxDomain
+	pause, err := fixtureContractABI(t, "L2Outbox").Pack("pauseSending", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner, err := crypto.ToECDSA(common.LeftPadBytes([]byte{4}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.normal(f.tx(3, crypto.PubkeyToAddress(owner.PublicKey), 100_000_000, ""), f.signedTx(4, f.n.frozen.Outbox, 0, pause))
+	if receipts := rawdb.ReadReceipts(f.n.el, f.n.Head().ExecutionHash, 2, f.n.CurrentHeader().Time, f.n.config); len(receipts) != 2 || receipts[1].Status != 1 {
+		t.Fatal("Outbox pause failed")
+	}
+	before := f.n.Head()
+	tx := f.tx(3, f.n.frozen.Hub, 30, "topUpBid", uint64(0))
+	raw, err := protocol.MarshalSSZ(&protocol.CandidateInput{Transactions: [][]byte{tx}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.block(attributedOffer(f, raw, common.Hash{1}))
+	last := f.steps[2]
+	if f.n.Head().E != before.E || !bytes.Equal(last.Header, f.steps[1].Header) || len(last.Requests) != 1 || len(f.steps[1].Requests) != 1 || !bytes.Equal(last.Requests[0], f.steps[1].Requests[0]) || len(last.CandidateRequests) != 2 || last.CandidateRequests[0][0] != protocol.HubRequestType || !bytes.Equal(last.CandidateRequests[1], last.Requests[0]) {
+		t.Fatalf("wrong installed or candidate request families: %d %d", len(last.Requests), len(last.CandidateRequests))
+	}
+	view := f.n.History()
+	var rows []json.RawMessage
+	for h := uint64(1); h <= 3; h++ {
+		r, err := view.Records().InstalledReplay(h)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := f.n.cl.Delete(storage.SignatureSidecarKey(h)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := view.ExportArchive(t.Context(), h); !errors.Is(err, storage.ErrSignedRecordUnavailable) {
+			t.Fatal("signed archive remained available", err)
+		}
+		var row bytes.Buffer
+		if err := view.WriteTransition(t.Context(), &row, &r); err != nil {
+			t.Fatal(err)
+		}
+		rows = append(rows, row.Bytes())
+	}
+	data, err := json.Marshal(struct {
+		Parent, Head                       protocol.Head
+		Domain, Applied, OriginStorageRoot common.Hash
+		Rows                               []json.RawMessage
+		Signed                             []requestStep
+	}{parent.Head, f.n.Head(), domain, parent.Applied, parent.OriginStorageRoot, rows, f.steps[1:]})
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkVector(t, "METIS_EXECUTION_VECTOR_EXPORT", "execution-parameters", "penalty-transitions.json.gz", data)
 }
 
 func TestExecutionHashArchive(t *testing.T) {
