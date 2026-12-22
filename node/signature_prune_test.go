@@ -75,6 +75,20 @@ func TestFinalizedSignaturePrune(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	export := func() []byte {
+		t.Helper()
+		view := n.History()
+		input, err := view.Records().InstalledReplay(head.H)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var row bytes.Buffer
+		if err := view.WriteTransition(t.Context(), &row, &input); err != nil {
+			t.Fatal(err)
+		}
+		return row.Bytes()
+	}
+	wantRow := export()
 	pin := common.Hash{7}
 	if err := n.PinSignatureRange(pin, 1, 1); err != nil {
 		t.Fatal(err)
@@ -148,6 +162,9 @@ func TestFinalizedSignaturePrune(t *testing.T) {
 		}
 		if got, err := protocol.MarshalSSZ(&replay); err != nil || !bytes.Equal(got, wantReplay) {
 			t.Fatal("changed authenticated replay at pruned height", err)
+		}
+		if !bytes.Equal(export(), wantRow) {
+			t.Fatal("signature pruning changed conditional transition bytes")
 		}
 		fees.assertBlock(t, n)
 		fees.assertTxLookup(t, n, true)
