@@ -390,19 +390,10 @@ Single-leaf walk k=1 logical OR historical rules specifies the single-leaf encod
 
 Raw Tile Cache is separate from Verified Node Cache. Unverified RootRef values are recalculated for internal consistency only; only an independently verified RootIdentity and a successful full membership proof can verify the actual used full subtree and the verified input nodes. It records the tree domain,Epoch,BridgeVersion,level/index,hash, and the source of the authentication root/evidence; unverified Tiles/suffixes are not promoted to trusted status, nor are they granted access based on the same path/HTTPS or content hash. Dynamic boundary nodes are cached based on the specific C/RootIdentity or recalculated directly; cross-root marking cannot be marked as stable. Fully stable nodes can be reused across the same authentication history; if the real authentication history conflicts, the process stops. Incorrect caches can be isolated and retrieved from alternative sources; if verification fails, no signing or execution occurs. The SDK does not need to persist the entire tree, and the browser can cache according to resource policies.
 
-```go
-// logical interfaces, not frozen ABI
-ReadTile(ctx, ref TileRef) ([]byte, error)
-ReadEnvelope(ctx, treeID Hash, epoch uint64, index uint64) (Envelope, error)
-ResolveRootRef(ctx, treeID Hash, nonce uint64) (RootRef, error)
-ListHistoricalRootRefs(ctx, treeID Hash, epoch uint64, cursor, budget) (RootRefPage, error)
-ListRootEvidence(ctx, rootIdentityID Hash, cursor, budget) (EvidencePage, error)
-BuildProof(ctx, root RootRef, nonce uint64) (ProofPackage, error)
-BuildRangeProof(ctx, root RootRef, startNonce, count uint64) (ProofPackage, error)
-ResolveRootEvidence(ctx, root RootRef, targetView BlockRef) (EvidencePackage, error)
-BuildExecutionTransactions(ctx, packages []ProofPackage, targetView BlockRef) (TransactionPlan, error)
-```
+The [Go delivery client](../../../sdk/bridgeclient/plan.go) derives the tree and Epoch capacity from the approved network. `PlanDelivery` takes ordered source intervals and returns a single unsigned transaction. Split at Epoch boundaries, deduplicate roots by full identity in first-use order and reject duplicate source positions. If splitting exceeds 32 ranges or 256 messages, `SplitRequired` identifies the first excluded position. Only the caller can authorize separate transactions. `PlanProtectedGeneric` accepts one source nonce and requires a successful Generic target call.
+
+One plan shares a budget for static HTTP requests, catalog pages and Envelope bytes across mirrors and Epochs. The HTTP counter includes redirects and Tiles. Ethereum RPC reads use the plan deadline. The Go client uses the caller’s deadline when present and otherwise sets 30 seconds. A different opening for the same root must pass the same checks as the preferred opening.
 
 Go serves the Executor, CLI and independent clients. TypeScript serves browsers, Node.js and dApps. For sends, bind the authorized source domain, mapping commitments, fee version and exact value to the reviewed quote. ERC20 approvals name the L1 BridgeEscrow for locks or L2Outbox for burns. An instance or fee change requires a new quote and confirmation.
 
-For execution, obtain a covering RootRef, validate its identity, open the Envelope and verify the range using static Tiles. Read the exact root cache at the approved Dispatcher in a pinned canonical view. On a miss, verify the Accepted record and any historical opening, then include the evidence in the execution call. Recheck permissions, fees and message state before signing. The wallet authorizes and funds the transaction. Local membership verification alone cannot establish Ethereum finality. Follow §6.1 when a reference is stale or lacks coverage. An immutable root always retains its original count.
+For execution, obtain a covering RootRef, validate its identity, open the Envelope and verify the range using static Tiles. Read the exact root cache at the approved Dispatcher in a pinned canonical view. On a miss, verify the Accepted record and any historical opening, then include the evidence in the execution call. Simulate the exact calldata and destination at that block with the intended payer, gas limit and EIP-1559 fees. The Go client returns no signable data if simulation reverts or the pinned block loses canonicality before return. Ordinary simulation can succeed with a waiting or failed message. Recheck the block, permissions, fees and message state before signing. The wallet authorizes and funds the transaction. Local membership verification alone cannot establish Ethereum finality. Follow §6.1 when a reference is stale or lacks coverage. An immutable root always retains its original count.

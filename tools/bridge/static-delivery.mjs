@@ -6,7 +6,7 @@ import { withObjectFault } from "./static-outage.mjs";
 import { bridgeMessageID } from "@metisl2/sdk/bridge";
 const exec = promisify(execFile);
 import { readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import {
   createPublicClient,
   createWalletClient,
@@ -14,12 +14,18 @@ import {
   http,
   decodeAbiParameters,
   decodeFunctionData,
+  encodeFunctionData,
   parseEther,
   parseEventLogs,
   keccak256,
 } from "viem";
 import { generatePrivateKey, privateKeyToAccount, mnemonicToAccount } from "viem/accounts";
-import { bridgeTreeID, rootProofCodec, staticExecution } from "@metisl2/sdk/static-execution";
+import {
+  bridgeTreeID,
+  discoverStaticBatch,
+  rootProofCodec,
+  staticExecution,
+} from "@metisl2/sdk/static-execution";
 import { parseProtocolJSON, stringifyProtocolJSON } from "../da/protocol-json.mjs";
 const [work, origin, range] = process.argv.slice(2);
 const file = (p) => join(work, p),
@@ -152,6 +158,26 @@ async function compareGo(base, ref, tx, nonce = 0, width = 1) {
   assert.deepEqual(go.MessageIDs, canonicals.map(bridgeMessageID));
   return go.MessageIDs[0];
 }
+async function checkPublicPlan(base, tx, refs, ids, protectedData) {
+  const input = "delivery-plan-" + range + ".json";
+  save(input, {
+    origin: base,
+    payer: wallet.account.address,
+    to: tx.to,
+    data: tx.data,
+    protected: protectedData,
+    start: 0,
+    count: ids.length,
+    refs,
+    ids,
+  });
+  const { stdout } = await exec(
+    "go",
+    ["test", "-count=1", "-v", "./sdk/bridgeclient", "-run", "^TestPublicDeliveryPlan$"],
+    { env: { ...process.env, METIS_PLAN_INPUT: resolve(file(input)) } },
+  );
+  assert.match(stdout, /--- PASS: TestPublicDeliveryPlan/);
+}
 const send = async (tx) => {
   assert.equal(tx.value, "0x0");
   const hash = await wallet.sendTransaction({ ...tx, value: BigInt(tx.value) });
@@ -181,6 +207,27 @@ if (range === "asset-return") {
     assert.equal(tx.to.toLowerCase(), suite.l1Dispatcher.toLowerCase());
     await compareGo(origin, delivery.rootRef, tx, nonce);
     save("static-execute-" + epoch + ".json", tx);
+  }
+  if (process.env.METIS_BRIDGE_ASSET === "asset") {
+    // The complete interval exercises automatic splitting. Leave nonce 1
+    // pending on chain for the mapping retirement and refund checks.
+    await fundWallet();
+    const multi = await discoverStaticBatch(new URL(origin), l1, config, [
+      { tree, epoch: 0n, nonce: 0n, width: 2n },
+      { tree, epoch: 1n, nonce: 2n, width: 1n },
+    ]);
+    const [tx] = multi.transactions;
+    const {
+      args: [{ roots, ranges }],
+    } = decodeFunctionData({ abi, data: tx.data });
+    assert.equal(roots.length, 2);
+    assert.deepEqual(
+      ranges.map((r) => r.startNonce),
+      [0n, 2n],
+    );
+    const ids = ranges.flatMap((r) => r.envelopes.map(bridgeMessageID));
+    assert.equal(new Set(ids).size, 3);
+    await checkPublicPlan(origin, tx, multi.rootRefs, ids);
   }
   process.exit(0);
 }
@@ -325,6 +372,14 @@ assert.deepEqual(
 );
 const [deliver] = first.transactions;
 const messageID = await compareGo(origin, first.rootRef, deliver);
+const protectedData = encodeFunctionData({
+  abi,
+  functionName: "executeGenericOrRevert",
+  args: decodeFunctionData({ abi, data: deliver.data }).args,
+});
+await withObjectFault(origin, missing(preferred), (base) =>
+  checkPublicPlan(base, deliver, [alt.rootRef], [messageID], protectedData),
+);
 const execution = await send(deliver);
 
 const { identity, digest, proof } = firstProof(execution, alt.rootIdentity);

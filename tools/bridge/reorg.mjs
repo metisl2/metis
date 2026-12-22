@@ -305,6 +305,38 @@ await wait(send(dispatcher, delivery));
 await check("later-block", proof.acceptedID, true);
 await revert(before);
 await check("delivery-orphaned", proof.acceptedID, false);
+if (asset) {
+  // Exercise the exact cross-epoch calldata agreed by both clients while
+  // both mappings are active. The main chain keeps nonce 1 for its refund.
+  const snap = await rpc("evm_snapshot");
+  const plan = load("delivery-plan-asset-return");
+  const batch = await wait(send(dispatcher, plan.data));
+  const delivered = parseEventLogs({
+    abi: bridgeABI,
+    eventName: "MessageExecuted",
+    logs: batch.logs,
+    strict: true,
+  });
+  assert.deepEqual(
+    delivered.map((e) => e.args.messageID),
+    plan.ids,
+  );
+  const repeat = await wait(send(dispatcher, plan.data));
+  assert.equal(repeat.logs.length, 0);
+  for (const id of plan.ids) assert.equal(await atBridge("messageStatus", id), 1);
+  // The three independent source amounts are 4566, 127 and 1.
+  const released = 4694n;
+  assert.equal(
+    await read("DevelopmentERC20", cfg.l1Token, "balanceOf", businessOwner.address),
+    states[0].balance + released,
+  );
+  assert.equal(
+    await read("L1BridgeEscrow", cfg.l1Escrow, "lockedPrincipal", cfg.l1Token),
+    states[0].liability - released,
+  );
+  await revert(snap);
+  for (const id of plan.ids) assert.equal(await atBridge("messageStatus", id), 0);
+}
 // On a separate branch, activate V2 and V3 before the first use of the
 // already accepted V1 root. The original nine rollback observations below
 // remain on their unchanged schedule.
