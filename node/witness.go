@@ -55,7 +55,7 @@ func (n *Node) VerifyAuctionWitness(ctx context.Context, record, encoded []byte,
 func (n *Node) verifyAuctionWitness(ctx context.Context, r *protocol.Record, encoded []byte, signer *rolesigner.Signer, observed *protocol.PublicAuction) (protocol.Head, error) {
 	// Resolve independently authenticated source material outside the isolated
 	// witness database, then verify signing obligations in the live node.
-	anchor, err := n.planned(r.BuildContext().PublicationPlan)
+	anchor, err := n.working().planned(r.BuildContext().PublicationPlan)
 	if err != nil {
 		return protocol.Head{}, err
 	}
@@ -92,7 +92,7 @@ func (n *History) replayWitness(ctx context.Context, r *protocol.Record, encoded
 		Planned: func(common.Hash) (l1source.Anchor, error) { return anchor, nil },
 	}
 	return round.VerifyWitness(ctx, r, encoded, func(disk ethdb.Database) core.ChainContext {
-		return &History{head: parent, installedBackend: &installedBackend{image: n.image, config: n.config, el: disk}}
+		return executionHeaders{parent, n.config, disk, n.image.Execution.Number}
 	})
 }
 
@@ -110,7 +110,11 @@ func (n *History) GenesisArchiveCursor() ArchiveCursor {
 }
 
 // CurrentArchiveCursor returns the verified inputs at the current recovery head.
-func (n *workingState) CurrentArchiveCursor() ArchiveCursor {
+func (n *Node) CurrentArchiveCursor() ArchiveCursor {
+	return n.working().archiveCursor()
+}
+
+func (n *workingState) archiveCursor() ArchiveCursor {
 	return ArchiveCursor{n.head, n.source.parent, n.source.applied, n.frozen.OriginStorageRoot}
 }
 
@@ -124,7 +128,7 @@ func (n *History) ArchiveCursorAt(ctx context.Context, height uint64) (ArchiveCu
 	if err != nil {
 		return ArchiveCursor{}, err
 	}
-	return replay.CurrentArchiveCursor(), nil
+	return replay.archiveCursor(), nil
 }
 
 // AdvanceArchiveCursor checks the signed bundle against the authenticated parent.
@@ -169,7 +173,7 @@ func (n *History) advanceArchiveCursor(cur ArchiveCursor, plan common.Hash, b st
 	frozen.OriginStorageRoot = cur.OriginStorageRoot
 	round := consensus.Round{Head: cur.Head, Image: n.image, Frozen: frozen, Published: cur.Published, ParentPublication: parentRoot, AppliedPublication: cur.Applied, Planned: func(common.Hash) (l1source.Anchor, error) { return anchor, nil }}
 	next, err := replay(round, func(disk ethdb.Database) core.ChainContext {
-		return &History{head: cur.Head, installedBackend: &installedBackend{image: n.image, config: n.config, el: disk}}
+		return executionHeaders{cur.Head, n.config, disk, n.image.Execution.Number}
 	})
 	if err != nil {
 		return cur, nil, err

@@ -60,7 +60,7 @@ func QueueTransition(ctx context.Context, chain core.ChainContext, db *state.Sta
 	defer fresh.StopPrefetcher()
 	system := vm.NewEVM(block, fresh, chain.Config(), vm.Config{})
 	defer system.Release()
-	c.State = fresh
+	c.postState = fresh
 	out := &QueueInterval{ProtocolVersion: frozen.Schedule.VersionAt(header.Time), PreRoot: root, ChainID: chain.Config().ChainID.Uint64(), Number: header.Number.Uint64(), Slot: *header.SlotNumber, Timestamp: header.Time, GasLimit: header.GasLimit, BaseFee: (*hexutil.Big)(header.BaseFee), Coinbase: header.Coinbase}
 	capture := func(evm *vm.EVM, addr common.Address, input []byte, post uint32) ([]byte, vm.GasBudget, error) {
 		pre, err := prefixStateRoot(fresh, evm.GetRules(), false)

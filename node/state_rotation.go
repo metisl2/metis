@@ -169,7 +169,7 @@ func (r *StateRotation) replay(ctx context.Context, target protocol.Head) error 
 
 func (n *installer) replayStateRotationRecord(ctx context.Context) error {
 	h := n.head.H + 1
-	next, _, err := n.verifyStoredTransition(ctx, h)
+	next, _, err := n.working().verifyStoredTransition(ctx, h)
 	if err != nil {
 		return fmt.Errorf("state rotation at %d: %w", h, err)
 	}
@@ -186,7 +186,7 @@ func (n *installer) replayStateRotationRecord(ctx context.Context) error {
 		return err
 	}
 	next.native.Tree.EndTrace()
-	n.advance(next)
+	n.working().advance(next)
 	return nil
 }
 

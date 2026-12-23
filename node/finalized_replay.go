@@ -35,7 +35,7 @@ func (n *Node) ApplyAcceptedReplay(ctx context.Context, replay *protocol.ReplayR
 	if pending != nil {
 		return errors.New("pending native commit in accepted replay workspace")
 	}
-	next, err := n.verifyAcceptedReplay(ctx, replay)
+	next, err := n.working().verifyAcceptedReplay(ctx, replay)
 	if err != nil {
 		return err
 	}

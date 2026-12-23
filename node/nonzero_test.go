@@ -323,6 +323,30 @@ func TestInterruptedPrincipalPayments(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		stage := os.Getenv("METIS_PAYMENT_STAGE")
+		if path := os.Getenv("METIS_PAYMENT_RANGE"); path != "" {
+			source, err := OpenNode(path, img)
+			if err != nil {
+				t.Fatal(err)
+			}
+			verifier, proof, load := installedTestRange(t, source, 1, 2)
+			parent := n.Head()
+			var heights, notifications int
+			n.OnExecutionHead = func(uint64, uint64) { notifications++ }
+			n.afterSync = func(point string) {
+				if n.History().Head() != parent || notifications != 0 {
+					t.Fatal("exposed a partial range")
+				}
+				if point == "signature-height" {
+					heights++
+					point += "-" + strconv.Itoa(heights)
+				}
+				if stage == point || stage == "range-trie" && point == "trie" {
+					os.Exit(crashExit)
+				}
+			}
+			t.Fatal("missed range interruption", n.InstallSignatureRange(t.Context(), verifier, &proof, load))
+		}
 		validator := signerWithSource(t, filepath.Join(dir, "validator"), 1, true, img.Schedule)
 		signatures := 0
 		validator.OnSigningStage = func(p protocol.SigningPurpose, event string) {
@@ -344,7 +368,7 @@ func TestInterruptedPrincipalPayments(t *testing.T) {
 			t.Fatal("signed result changed on retry", signatures, err)
 		}
 		n.afterSync = func(point string) {
-			if point == os.Getenv("METIS_PAYMENT_STAGE") {
+			if point == stage {
 				os.Exit(crashExit)
 			}
 		}
@@ -364,14 +388,51 @@ func TestInterruptedPrincipalPayments(t *testing.T) {
 		t.Fatal("incorrect principal amounts", p)
 	}
 	f.selfBuild()
+	if f.n.Records().GenesisHead().E != 41 || first.H != 1 || first.E != 42 || f.n.Head().H != 2 || f.n.Head().E != 43 {
+		t.Fatal("expected migration at E41 and two NORMAL successors")
+	}
 	verifier, proof, load := installedTestRange(t, f.n, 1, 2)
+	t.Run("independent previews", func(t *testing.T) {
+		n := installed(t, t.TempDir(), img)
+		defer func() { _ = n.Close() }()
+		parent := n.Head()
+		cursor := n.native.Ledger.Meta.NextIndex
+		n.OnExecutionHead = func(uint64, uint64) { t.Error("preview published execution") }
+		bad, good := n.fork(), n.fork()
+		input, err := load(1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		broken := input
+		broken.Witness = nil
+		var box protocol.OutboxCheckpoint
+		if _, err := bad.preflightReplay(t.Context(), &broken, &box, n.haltSource); err == nil {
+			t.Fatal("accepted missing witness")
+		}
+		step, err := good.preflightReplay(t.Context(), &input, &box, n.haltSource)
+		if err != nil || step.Head != first || good.Head() != first {
+			t.Fatal("sibling preview did not recover the exact successor", err)
+		}
+		if bad.Head() != parent || n.Head() != parent || n.History().Head() != parent || n.native.Ledger.Meta.NextIndex != cursor {
+			t.Fatal("preview changed its sibling or the installed payment cursor")
+		}
+		if _, err := n.Records().InstalledHeadAt(1); err == nil {
+			t.Fatal("preview left a canonical height")
+		}
+	})
 	check := func(t *testing.T, n *Node, want protocol.Head) {
 		t.Helper()
-		if n.Head() != want || n.native.Ledger.Meta.NextIndex != 2 || n.native.Custody.UnpaidPrincipalGwei != 16 {
+		if n.Head() != want || n.History().Head() != want || n.native.Ledger.Meta.NextIndex != 2 || n.native.Custody.UnpaidPrincipalGwei != 16 {
 			t.Fatalf("recovered H%d with different head or payment cursor", want.H)
 		}
-		if !bytes.Equal(rawdb.ReadReceiptsRLP(n.el, first.ExecutionHash, first.E), receipts) {
-			t.Fatal("payment block receipts changed")
+		for _, h := range []protocol.Head{first, want} {
+			got, err := n.Records().InstalledHeadAt(h.H)
+			if err != nil || got != h || !bytes.Equal(rawdb.ReadReceiptsRLP(n.el, h.ExecutionHash, h.E), rawdb.ReadReceiptsRLP(f.n.el, h.ExecutionHash, h.E)) {
+				t.Fatalf("head or receipt changed at H%d: %v", h.H, err)
+			}
+			if h == want {
+				break
+			}
 		}
 		payments := rawdb.ReadBlock(n.el, first.ExecutionHash, first.E).Withdrawals()
 		if len(payments) != 2 {
@@ -384,21 +445,38 @@ func TestInterruptedPrincipalPayments(t *testing.T) {
 			}
 		}
 	}
+	crash := func(t *testing.T, stage string, isRange bool) string {
+		t.Helper()
+		dir := t.TempDir()
+		if err := img.Install(dir); err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestInterruptedPrincipalPayments$")
+		cmd.Env = append(os.Environ(), "METIS_PAYMENT_CRASH_DIR="+dir, "METIS_PAYMENT_NETWORK="+network, "METIS_PAYMENT_STAGE="+stage)
+		if isRange {
+			path := t.TempDir()
+			source := installed(t, path, img)
+			for _, step := range f.steps {
+				if err := source.Import(t.Context(), step.Record); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := source.Close(); err != nil {
+				t.Fatal(err)
+			}
+			cmd.Env = append(cmd.Env, "METIS_PAYMENT_RANGE="+path)
+		} else if err := os.WriteFile(filepath.Join(dir, "payment.tx"), tx, 0600); err != nil {
+			t.Fatal(err)
+		}
+		t.Parallel()
+		if out, err := cmd.CombinedOutput(); err == nil || cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != crashExit {
+			t.Fatalf("payment crash %v: %s", err, out)
+		}
+		return dir
+	}
 	for _, stage := range []string{"prepare", "trie", "execution", "consensus", "published"} {
 		t.Run(stage, func(t *testing.T) {
-			dir := t.TempDir()
-			if err := img.Install(dir); err != nil {
-				t.Fatal(err)
-			}
-			t.Parallel()
-			if err := os.WriteFile(filepath.Join(dir, "payment.tx"), tx, 0600); err != nil {
-				t.Fatal(err)
-			}
-			cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestInterruptedPrincipalPayments$")
-			cmd.Env = append(os.Environ(), "METIS_PAYMENT_CRASH_DIR="+dir, "METIS_PAYMENT_NETWORK="+network, "METIS_PAYMENT_STAGE="+stage)
-			if out, err := cmd.CombinedOutput(); err == nil || cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != crashExit {
-				t.Fatalf("payment crash %v: %s", err, out)
-			}
+			dir := crash(t, stage, false)
 			if stage == "trie" {
 				checkUnmatchedPaymentRoot(t, dir, img)
 			}
@@ -433,36 +511,7 @@ func TestInterruptedPrincipalPayments(t *testing.T) {
 	}
 	for _, stage := range []string{"signature-intent", "range-trie", "signature-height-1", "signature-height-2"} {
 		t.Run(stage, func(t *testing.T) {
-			dir := t.TempDir()
-			n := installed(t, dir, img)
-			t.Parallel()
-			parent := n.Head()
-			var installs int
-			n.afterSync = func(point string) {
-				if n.History().Head() != parent {
-					t.Fatal("exposed a partial range")
-				}
-				if point == "signature-height" {
-					installs++
-					point += "-" + strconv.Itoa(installs)
-				}
-				if stage == point || stage == "range-trie" && point == "trie" {
-					panic(stage)
-				}
-			}
-			func() {
-				defer func() {
-					if r := recover(); r != stage {
-						t.Fatalf("missed interruption %s: %v", stage, r)
-					}
-				}()
-				if err := n.InstallSignatureRange(t.Context(), verifier, &proof, load); err != nil {
-					t.Fatal(err)
-				}
-			}()
-			if err := n.Close(); err != nil {
-				t.Fatal(err)
-			}
+			dir := crash(t, stage, true)
 			n, err := OpenNode(dir, img)
 			if err != nil {
 				t.Fatal(err)

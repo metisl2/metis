@@ -194,8 +194,12 @@ func (n *History) EarliestExecutionState() uint64 {
 	}
 	return n.image.Execution.Number
 }
-func (n *workingState) useBase(b *installedBase) {
+func (n *installer) useBase(b *installedBase) {
 	n.base = b
+	n.working().useBase(b)
+}
+
+func (n *workingState) useBase(b *installedBase) {
 	n.parentHead, n.parentLedger = protocol.Head{}, nil
 	native := b.Native
 	n.head, n.native, n.source = b.Head, &native, b.Source

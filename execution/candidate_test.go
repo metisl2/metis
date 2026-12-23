@@ -121,6 +121,14 @@ func TestCandidateTransactions(t *testing.T) {
 	run := func(txs types.Transactions) (*execution.Candidate, error) {
 		return execution.ExecuteNormal(t.Context(), bc, parent, execution.CollectFrom(db.Database(), nil), h, txs, frozen)
 	}
+	postState := func(t *testing.T, c *execution.Candidate) *state.StateDB {
+		t.Helper()
+		result, err := c.StateFor(db.Database().TrieDB())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return result
+	}
 	t.Run("creation receipts and block-wide log positions", func(t *testing.T) {
 		emit := []byte{byte(vm.PUSH0), byte(vm.PUSH0), byte(vm.LOG0)}
 		creates := types.Transactions{sign(0, nil, bytes.Repeat(emit, 2), 0), sign(1, nil, emit, 0)}
@@ -148,8 +156,8 @@ func TestCandidateTransactions(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if candidate.Receipts[0].Status != types.ReceiptStatusSuccessful || candidate.State.GetBalance(created).Uint64() != 17 ||
-			candidate.State.GetNonce(created) != 0 || len(candidate.State.GetCode(created)) != 0 {
+		if candidate.Receipts[0].Status != types.ReceiptStatusSuccessful || postState(t, candidate).GetBalance(created).Uint64() != 17 ||
+			postState(t, candidate).GetNonce(created) != 0 || len(postState(t, candidate).GetCode(created)) != 0 {
 			t.Fatal("EIP-8246 retained balance or deletion mismatch")
 		}
 	})
@@ -158,7 +166,7 @@ func TestCandidateTransactions(t *testing.T) {
 		// Return ADDRESS SELFDESTRUCT as runtime, then invoke it in a later transaction.
 		deploy := sign(0, nil, common.FromHex("0x6130ff5f526002601ef3"), 19)
 		existing, err := run(types.Transactions{deploy, sign(1, &factory, nil, 0)})
-		if err != nil || existing.Receipts[1].Status != types.ReceiptStatusSuccessful || existing.State.GetBalance(factory).Uint64() != 19 || !bytes.Equal(existing.State.GetCode(factory), common.FromHex("0x30ff")) {
+		if err != nil || existing.Receipts[1].Status != types.ReceiptStatusSuccessful || postState(t, existing).GetBalance(factory).Uint64() != 19 || !bytes.Equal(postState(t, existing).GetCode(factory), common.FromHex("0x30ff")) {
 			t.Fatal("pre-existing balance or code changed", err)
 		}
 
@@ -174,7 +182,7 @@ func TestCandidateTransactions(t *testing.T) {
 				status, want = types.ReceiptStatusFailed, 0
 			}
 			result, err := run(types.Transactions{sign(0, nil, code, 26)})
-			if err != nil || result.Receipts[0].Status != status || result.State.GetBalance(child).Uint64() != want || result.State.GetNonce(child) != 0 {
+			if err != nil || result.Receipts[0].Status != status || postState(t, result).GetBalance(child).Uint64() != want || postState(t, result).GetNonce(child) != 0 {
 				t.Fatal("post-destruction payment or reverted balance", revert, err)
 			}
 		}
@@ -204,11 +212,17 @@ func TestCandidateTransactions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !bytes.Equal(c.State.GetCode(addr), runtime) || c.State.GetBalance(receiver).Uint64() != 17 || !c.State.GetBalance(addr).IsZero() {
+	other := triedb.NewDatabase(rawdb.NewMemoryDatabase(), nil)
+	defer func() { _ = other.Close() }()
+	if got, err := c.StateFor(other); err == nil || got != nil {
+		t.Fatal("returned mutable candidate state to an unrelated database")
+	}
+	post := postState(t, c)
+	if !bytes.Equal(post.GetCode(addr), runtime) || post.GetBalance(receiver).Uint64() != 17 || !post.GetBalance(addr).IsZero() {
 		t.Fatal("candidate code/value")
 	}
 	for i, want := range []common.Hash{common.BigToHash(big.NewInt(1)), common.BigToHash(big.NewInt(8)), common.BigToHash(new(big.Int).SetUint64(h.Time)), {}, common.BytesToHash(coinbase.Bytes())} {
-		if got := c.State.GetState(addr, common.BigToHash(big.NewInt(int64(i)))); got != want {
+		if got := post.GetState(addr, common.BigToHash(big.NewInt(int64(i)))); got != want {
 			t.Fatalf("slot %d: %s want %s", i, got, want)
 		}
 	}
@@ -263,17 +277,17 @@ func TestCandidateTransactions(t *testing.T) {
 	}
 	beforeCall := new(big.Int).Mul(h.BaseFee, new(big.Int).SetUint64(c.Receipts[0].GasUsed+c.Receipts[1].GasUsed))
 	throughCall := new(big.Int).SetUint64((3*128 + uint64(len(init))) * fees.Price.Uint64())
-	if c.State.GetState(addr, common.BigToHash(big.NewInt(5))) != common.BigToHash(beforeCall) || c.State.GetState(addr, common.BigToHash(big.NewInt(6))) != common.BigToHash(throughCall) {
+	if post.GetState(addr, common.BigToHash(big.NewInt(5))) != common.BigToHash(beforeCall) || post.GetState(addr, common.BigToHash(big.NewInt(6))) != common.BigToHash(throughCall) {
 		t.Fatal("wrong intra-block fee visibility")
 	}
 	base := new(big.Int).Mul(new(big.Int).SetUint64(gas), h.BaseFee)
 	da := units * fees.Price.Uint64()
-	if c.State.GetBalance(fees.Treasury).ToBig().Cmp(base) != 0 || c.State.GetBalance(fees.OperationsVault).Uint64() != da || c.State.GetBalance(coinbase).Uint64() != gas*3 {
+	if post.GetBalance(fees.Treasury).ToBig().Cmp(base) != 0 || post.GetBalance(fees.OperationsVault).Uint64() != da || post.GetBalance(coinbase).Uint64() != gas*3 {
 		t.Fatal("fee settlement")
 	}
 	initial := db.GetBalance(sender).ToBig()
 	spend := new(big.Int).Add(base, new(big.Int).SetUint64(da+gas*3+17))
-	if new(big.Int).Sub(initial, c.State.GetBalance(sender).ToBig()).Cmp(spend) != 0 {
+	if new(big.Int).Sub(initial, post.GetBalance(sender).ToBig()).Cmp(spend) != 0 {
 		t.Fatal("sender debit")
 	}
 	if _, err = run(append(txs, txs[0])); !errors.Is(err, core.ErrNonceTooLow) {

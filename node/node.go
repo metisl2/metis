@@ -92,32 +92,70 @@ type nodeRuntime struct {
 	logDisabled         atomic.Bool
 }
 
-// workingState owns one replay cursor. It has no publication pointer,
-// signing state, notification hooks or installation methods.
-type workingState struct {
-	installedView
+// replayCursor advances with the parent. Source observations are local to a
+// branch, including during a trial that never reaches the installation log.
+type replayCursor struct {
 	source         sourceState
 	frozen         execution.NormalContext
 	replayEvidence retainedRange
 	replaySource   *replaySource
 	verified       map[common.Hash]l1source.Anchor
-	l1Archive      *l1source.Archive
 }
 
-// fork shares the append-only readers and immutable parent. L1 observations
-// are scoped to the working parent and must not leak into sibling previews.
-func (w *workingState) fork() workingState {
-	return workingState{
-		installedState: w.installedState, installedBackend: w.installedBackend,
-		source: w.source, frozen: w.frozen, verified: maps.Clone(w.verified), l1Archive: w.l1Archive,
+// workingState can execute and read history, but cannot commit, retain keys,
+// compact history or prepare a state rotation. The archive check can still
+// retain evidence of an authenticated conflict.
+type workingState struct {
+	*installedState
+	*replayCursor
+	image      *genesis.Image
+	config     *params.ChainConfig
+	cl         storage.SourceReader
+	el         ethdb.Reader
+	candidates execution.CandidateSource
+	publicKey  func(protocol.KeyRecord) ([]byte, error)
+	halted     bool
+	l1Archive  interface {
+		Witness(common.Hash, common.Hash) ([]byte, bool, error)
+		CheckReplayWitness(common.Hash, common.Hash, *l1source.History) error
+		Conflict() (*l1source.History, error)
 	}
 }
 
-// An installer can advance durable state without publishing a new head.
-// Single-record and range commits have distinct recovery journals.
+func (n *History) working(state *installedState, cursor *replayCursor) *workingState {
+	return &workingState{
+		installedState: state, replayCursor: cursor, image: n.image, config: n.config,
+		cl: n.cl, el: n.el, candidates: execution.CollectFrom(n.db, n.code), publicKey: n.PublicKey, halted: n.halted,
+	}
+}
+
+// Only the installer pairs a mutable cursor with the writable databases.
 type installer struct {
-	workingState
+	installedView
+	replayCursor
+	l1Archive *l1source.Archive
 	afterSync func(string)
+}
+
+func (n *installer) working() *workingState {
+	w := n.installedView.working(&n.installedState, &n.replayCursor)
+	if n.l1Archive != nil {
+		w.l1Archive = n.l1Archive
+	}
+	return w
+}
+
+func (c *replayCursor) branchCursor() replayCursor {
+	return replayCursor{source: c.source, frozen: c.frozen, verified: maps.Clone(c.verified)}
+}
+
+func (n *installer) fork() *workingState {
+	state := n.installedState
+	w := n.working()
+	w.installedState = &state
+	cursor := n.branchCursor()
+	w.replayCursor = &cursor
+	return w
 }
 
 // Node alone publishes the committed state and coordinates live duties.
@@ -211,25 +249,48 @@ func (n *History) openExecutionStateContext(ctx context.Context, root common.Has
 // Halted reports a durable authenticated history conflict.
 func (n *History) Halted() bool { return n.halted }
 
-func (n *History) Head() protocol.Head          { return n.head }
+func (n *installedState) Head() protocol.Head { return n.head }
+
+// executionHeaders bounds lookups to the parent used for this round.
+type executionHeaders struct {
+	head    protocol.Head
+	config  *params.ChainConfig
+	el      ethdb.Reader
+	genesis uint64
+}
+
+func (n *History) headers() executionHeaders {
+	return executionHeaders{n.head, n.config, n.el, n.image.Execution.Number}
+}
 func (n *History) Config() *params.ChainConfig  { return n.config }
-func (n *History) Engine() gethconsensus.Engine { return nil } // The authenticated candidate supplies the author.
-func (n *History) CurrentHeader() *types.Header {
+func (n *History) Engine() gethconsensus.Engine { return nil }
+func (n *History) CurrentHeader() *types.Header { return n.headers().CurrentHeader() }
+func (n *History) GetHeader(hash common.Hash, e uint64) *types.Header {
+	return n.headers().GetHeader(hash, e)
+}
+func (n *History) GetHeaderByNumber(e uint64) *types.Header { return n.headers().GetHeaderByNumber(e) }
+func (n *History) GetHeaderByHash(hash common.Hash) *types.Header {
+	return n.headers().GetHeaderByHash(hash)
+}
+
+func (n executionHeaders) Config() *params.ChainConfig  { return n.config }
+func (n executionHeaders) Engine() gethconsensus.Engine { return nil } // The authenticated candidate supplies the author.
+func (n executionHeaders) CurrentHeader() *types.Header {
 	return n.GetHeader(n.head.ExecutionHash, n.head.E)
 }
-func (n *History) GetHeader(hash common.Hash, e uint64) *types.Header {
-	if e < n.image.Execution.Number || e > n.head.E {
+func (n executionHeaders) GetHeader(hash common.Hash, e uint64) *types.Header {
+	if e < n.genesis || e > n.head.E {
 		return nil
 	}
 	return storage.ReadExecutionHeader(n.el, hash, e)
 }
-func (n *History) GetHeaderByNumber(e uint64) *types.Header {
-	if e < n.image.Execution.Number || e > n.head.E {
+func (n executionHeaders) GetHeaderByNumber(e uint64) *types.Header {
+	if e < n.genesis || e > n.head.E {
 		return nil
 	}
 	return n.GetHeader(rawdb.ReadCanonicalHash(n.el, e), e)
 }
-func (n *History) GetHeaderByHash(hash common.Hash) *types.Header {
+func (n executionHeaders) GetHeaderByHash(hash common.Hash) *types.Header {
 	e, ok := rawdb.ReadHeaderNumber(n.el, hash)
 	if !ok {
 		return nil
@@ -552,7 +613,7 @@ func (n *installer) retainReplaySource(rows ethdb.Batch, plan common.Hash) error
 	if err != nil || has {
 		return err
 	}
-	h, err := n.sourceHistory(plan)
+	h, err := n.working().sourceHistory(plan)
 	if err != nil {
 		return err
 	}
@@ -599,7 +660,11 @@ func (n *installer) commitExecutionState(c *execution.Candidate) error {
 			return err
 		}
 	}
-	root, err := c.State.Commit(n.config.Rules(b.Number(), true, b.Time()), b.NumberU64())
+	db, err := c.StateFor(n.trie)
+	if err != nil {
+		return err
+	}
+	root, err := db.Commit(n.config.Rules(b.Number(), true, b.Time()), b.NumberU64())
 	if err != nil {
 		return err
 	}
@@ -793,7 +858,7 @@ func (n *Node) publish(next transition, plan common.Hash, replay *protocol.Repla
 	}
 	n.observed = nil
 	next.native.Tree.EndTrace()
-	n.advance(next)
+	n.working().advance(next)
 	err := n.publishAdvance()
 	if n.afterSync != nil {
 		n.afterSync("published")
@@ -818,10 +883,10 @@ func (n *History) Export(h uint64) (record, witness []byte, err error) {
 }
 
 func (n *Node) PreExecuteNormal(ctx context.Context, o *protocol.Open, index uint64, input *protocol.Quote, witnesses ...protocol.KeyRevealSidecar) (*consensus.CandidateTransition, error) {
-	return n.round().PreExecuteNormal(ctx, o, index, input, witnesses...)
+	return n.fork().round().PreExecuteNormal(ctx, o, index, input, witnesses...)
 }
 
-func (n *workingState) openCandidateState(root common.Hash) (*elstate.StateDB, error) {
+func (n *Node) openCandidateState(root common.Hash) (*elstate.StateDB, error) {
 	db, err := elstate.New(root, n.db)
 	if err != nil {
 		// Restore and historical replays execute without committing.
@@ -842,7 +907,7 @@ func (n *Node) restoreHead() error {
 	// Eligibility belongs to the parent at OpenTime. The installed state
 	// may already have changed the roster or jailed the last member.
 	eligible := -1
-	if err = n.replayTo(context.Background(), published.H, func(r *protocol.ReplayRecord, next transition) {
+	if err = n.working().replayTo(context.Background(), published.H, func(r *protocol.ReplayRecord, next transition) {
 		if n.runtime.metrics != nil && next.head.H == published.H {
 			eligible = len(n.native.ActiveSequencerIndices(r.BuildContext().OpenTime))
 		}
@@ -861,7 +926,7 @@ func (n *Node) restoreHead() error {
 	return nil
 }
 
-func (n *workingState) daPrice() uint64 {
+func (n *installer) daPrice() uint64 {
 	return n.round().DAPrice()
 }
 
@@ -921,19 +986,14 @@ func (n *History) replayedNode(ctx context.Context, height uint64) (_ *workingSt
 			m.LedgerReplay.WithLabelValues(telemetry.Result(retErr)).Observe(time.Since(start).Seconds())
 		}()
 	}
-	// Replay owns its working state and can install the authenticated snapshot
-	// base without changing the backend seen by requests on the live node.
-	backend := *n.installedBackend
-	backend.settlement = settlementBackend{}
 	native, err := n.image.BidState()
 	if err != nil {
 		return nil, err
 	}
-	replay := &workingState{
-		head: n.Records().GenesisHead(), native: &native, installedBackend: &backend,
+	replay := n.working(&installedState{head: n.Records().GenesisHead(), native: &native}, &replayCursor{
 		frozen: n.image.FrozenExecution(), source: sourceState{n.image.Anchor(), n.image.GenesisAnchorRoot(), n.image.GenesisAnchorRoot()},
 		verified: make(map[common.Hash]l1source.Anchor),
-	}
+	})
 	if n.base != nil {
 		replay.useBase(n.base)
 	}

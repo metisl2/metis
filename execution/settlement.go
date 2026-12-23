@@ -24,15 +24,15 @@ func (c *Candidate) credit(to common.Address, wei *uint256.Int) error {
 	if to == (common.Address{}) {
 		return errors.New("zero settlement recipient")
 	}
-	want, overflow := new(uint256.Int).AddOverflow(c.State.GetBalance(to), wei)
+	want, overflow := new(uint256.Int).AddOverflow(c.postState.GetBalance(to), wei)
 	if overflow {
 		return errors.New("settlement balance overflow")
 	}
-	c.State.AddBalance(to, wei, tracing.BalanceChangeTransfer)
-	if !c.State.GetBalance(to).Eq(want) {
+	c.postState.AddBalance(to, wei, tracing.BalanceChangeTransfer)
+	if !c.postState.GetBalance(to).Eq(want) {
 		return errors.New("settlement credit mismatch")
 	}
-	return c.State.Error()
+	return c.postState.Error()
 }
 
 func (c *Candidate) payRewards(evm *vm.EVM, rewards native.Rewards, post uint32, delta *big.Int) error {
@@ -44,8 +44,8 @@ func (c *Candidate) payRewards(evm *vm.EVM, rewards native.Rewards, post uint32,
 		return nil
 	}
 	rules := evm.GetRules()
-	c.State.SetTxContext(common.Hash{}, 0, post)
-	c.State.Prepare(rules, params.SystemAddress, c.Header.Coinbase, nil, nil, nil)
+	c.postState.SetTxContext(common.Hash{}, 0, post)
+	c.postState.Prepare(rules, params.SystemAddress, c.Header.Coinbase, nil, nil, nil)
 	for _, payment := range [...]struct {
 		to   common.Address
 		gwei uint64
@@ -62,8 +62,8 @@ func (c *Candidate) payRewards(evm *vm.EVM, rewards native.Rewards, post uint32,
 		}
 		delta.Add(delta, wei.ToBig())
 	}
-	c.Accesses.Merge(c.State.Finalise(rules))
-	return c.State.Error()
+	c.Accesses.Merge(c.postState.Finalise(rules))
+	return c.postState.Error()
 }
 
 func (c *Candidate) resolveDeposit(evm *vm.EVM, escrow common.Address, r protocol.HubRequest, accepted bool, post uint32, delta *big.Int, call systemCaller) error {
@@ -72,19 +72,19 @@ func (c *Candidate) resolveDeposit(evm *vm.EVM, escrow common.Address, r protoco
 		return err
 	}
 	want := DepositRecord{Payer: r.Applicant, Refund: r.Recipient, AmountGwei: r.GweiAmount, Status: before}
-	held, err := ReadDeposit(c.State, escrow, r.Sequence)
+	held, err := ReadDeposit(c.postState, escrow, r.Sequence)
 	if err != nil {
 		return err
 	}
 	if held != want {
 		return errors.New("escrow differs from pending deposit")
 	}
-	liability, err := ReadEscrowLiability(c.State, escrow)
+	liability, err := ReadEscrowLiability(c.postState, escrow)
 	if err != nil {
 		return err
 	}
 	wei := new(uint256.Int).Mul(uint256.NewInt(r.GweiAmount), uint256.NewInt(params.GWei))
-	balance := new(uint256.Int).Set(c.State.GetBalance(escrow))
+	balance := new(uint256.Int).Set(c.postState.GetBalance(escrow))
 	if balance.Lt(liability) || liability.Lt(wei) {
 		return errors.New("insufficient escrow backing")
 	}
@@ -106,25 +106,25 @@ func (c *Candidate) resolveDeposit(evm *vm.EVM, escrow common.Address, r protoco
 		return err
 	}
 	want.Status = after
-	held, err = ReadDeposit(c.State, escrow, r.Sequence)
+	held, err = ReadDeposit(c.postState, escrow, r.Sequence)
 	if err != nil {
 		return err
 	}
-	remaining, err := ReadEscrowLiability(c.State, escrow)
+	remaining, err := ReadEscrowLiability(c.postState, escrow)
 	if err != nil {
 		return err
 	}
-	if len(out) != 0 || held != want || !remaining.Eq(liability) || !balance.Eq(c.State.GetBalance(escrow)) {
+	if len(out) != 0 || held != want || !remaining.Eq(liability) || !balance.Eq(c.postState.GetBalance(escrow)) {
 		return errors.New("unexpected deposit settlement")
 	}
 	if after == DepositRefundable || after == DepositRefunded && r.Applicant == escrow {
-		return c.State.Error()
+		return c.postState.Error()
 	}
 	rules := evm.GetRules()
-	c.State.SetTxContext(common.Hash{}, 0, post)
-	c.State.Prepare(rules, params.SystemAddress, c.Header.Coinbase, &escrow, nil, nil)
-	c.State.SubBalance(escrow, wei, tracing.BalanceChangeTransfer)
-	if !c.State.GetBalance(escrow).Eq(balance.Sub(balance, wei)) {
+	c.postState.SetTxContext(common.Hash{}, 0, post)
+	c.postState.Prepare(rules, params.SystemAddress, c.Header.Coinbase, &escrow, nil, nil)
+	c.postState.SubBalance(escrow, wei, tracing.BalanceChangeTransfer)
+	if !c.postState.GetBalance(escrow).Eq(balance.Sub(balance, wei)) {
 		return errors.New("escrow debit mismatch")
 	}
 	if accepted {
@@ -132,8 +132,8 @@ func (c *Candidate) resolveDeposit(evm *vm.EVM, escrow common.Address, r protoco
 	} else if err := c.credit(r.Applicant, wei); err != nil {
 		return err
 	}
-	c.Accesses.Merge(c.State.Finalise(rules))
-	return c.State.Error()
+	c.Accesses.Merge(c.postState.Finalise(rules))
+	return c.postState.Error()
 }
 
 // Encode the ABI array of five-word static tuples. The queue cursor remains
@@ -152,7 +152,7 @@ func (c *Candidate) syncSequencers(evm *vm.EVM, hub common.Address, updates []na
 	data[67] = byte(len(updates)) // #nosec G115 -- at most 48 updates.
 	var last [native.MaxIdentityUpdates]uint64
 	for i, u := range updates {
-		_, prior, err := ReadHubIdentity(c.State, hub, u.Index)
+		_, prior, err := ReadHubIdentity(c.postState, hub, u.Index)
 		if err != nil {
 			return err
 		}
@@ -176,7 +176,7 @@ func (c *Candidate) syncSequencers(evm *vm.EVM, hub common.Address, updates []na
 		return errors.New("unexpected identity synchronization output")
 	}
 	for i, u := range updates {
-		got, seq, err := ReadHubIdentity(c.State, hub, u.Index)
+		got, seq, err := ReadHubIdentity(c.postState, hub, u.Index)
 		if err != nil {
 			return err
 		}

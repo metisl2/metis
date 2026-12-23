@@ -91,7 +91,7 @@ func (n *Node) authenticatedReplay(h uint64, allowOffline bool) (protocol.Replay
 		if len(ref) != 2*common.HashLength || !bytes.Equal(ref[common.HashLength:], digest[:]) {
 			return r, errors.New("invalid signer replay identity")
 		}
-		if err := n.checkRetainedRange(h, common.Hash(ref[:common.HashLength]), final); err != nil {
+		if err := n.working().checkRetainedRange(h, common.Hash(ref[:common.HashLength]), final); err != nil {
 			return r, err
 		}
 		err = protocol.UnmarshalSSZ(&r, raw)
@@ -124,7 +124,7 @@ func (n *Node) verifySigningRetirement(a rolesigner.SigningRetirement) error {
 		if err != nil || outbox != *f.Outbox {
 			return errors.Join(err, errors.New("signer retirement Outbox mismatch"))
 		}
-		return n.checkRetainedRange(a.Through, a.AcceptedID, true)
+		return n.working().checkRetainedRange(a.Through, a.AcceptedID, true)
 	}
 	return errors.New("signer retirement awaits matching authenticated finalized history")
 }

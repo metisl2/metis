@@ -81,7 +81,7 @@ func TransactionPrefix(ctx context.Context, chain Chain, db *state.StateDB, pare
 	userEVM := vm.NewEVM(block, fresh, chain.Config(), vm.Config{})
 	defer userEVM.Release()
 	defer context.AfterFunc(ctx, userEVM.Cancel)()
-	candidate.State = fresh
+	candidate.postState = fresh
 	out := &TransactionInterval{Public: IntervalPublic{
 		ProtocolVersion: frozen.Schedule.VersionAt(header.Time), PreRoot: root,
 		ChainID: chain.Config().ChainID.Uint64(), Number: header.Number.Uint64(), Slot: *header.SlotNumber,
@@ -109,7 +109,7 @@ func TransactionPrefix(ctx context.Context, chain Chain, db *state.StateDB, pare
 }
 
 func (out *TransactionInterval) replayPrefix(ctx context.Context, candidate *Candidate, evm *vm.EVM, fees Fees, headers *witnessHeaders, missingBlockHash func() error, txs types.Transactions, receipts types.Receipts) error {
-	fresh, header := candidate.State, candidate.Header
+	fresh, header := candidate.postState, candidate.Header
 	pool := core.NewGasPool(header.GasLimit)
 	signer := types.MakeSigner(evm.ChainConfig(), header.Number, header.Time)
 	for i, tx := range txs {

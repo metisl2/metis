@@ -46,7 +46,7 @@ func OriginTransition(ctx context.Context, chain core.ChainContext, db *state.St
 	defer fresh.StopPrefetcher()
 	system := vm.NewEVM(block, fresh, chain.Config(), vm.Config{})
 	defer system.Release()
-	candidate.State = fresh
+	candidate.postState = fresh
 	originRoot := fresh.GetStorageRoot(frozen.Origin)
 	gas, err := candidate.applyOrigin(system, frozen)
 	if err != nil {

@@ -86,7 +86,7 @@ func (n *Node) ReplaySigned(ctx context.Context, b storage.SignedReplay, matches
 	if r.Header.Height != n.head.H+1 {
 		return signed, errors.New("nonconsecutive history")
 	}
-	if err := n.prepareReplaySource(b.Source, r.BuildContext().PublicationPlan, n.haltSource); err != nil {
+	if err := n.working().prepareReplaySource(b.Source, r.BuildContext().PublicationPlan, n.haltSource); err != nil {
 		return signed, err
 	}
 	defer func() { n.replaySource = nil }()
@@ -122,7 +122,7 @@ func (n *Node) ReplayBundle(ctx context.Context, b storage.ReplayBundle, signer 
 }
 
 func (n *Node) replayNext(ctx context.Context, b storage.ReplayBundle, r *protocol.Record, signer *rolesigner.Signer, observed *protocol.PublicAuction) error {
-	if err := n.prepareReplaySource(b.Source, r.BuildContext().PublicationPlan, n.haltSource); err != nil {
+	if err := n.working().prepareReplaySource(b.Source, r.BuildContext().PublicationPlan, n.haltSource); err != nil {
 		return err
 	}
 	defer func() { n.replaySource = nil }()

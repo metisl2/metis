@@ -83,7 +83,7 @@ func (n *Node) StageReplayHistory(h *l1source.History, r *protocol.ReplayRecord)
 }
 
 func (n *Node) stageHistory(h *l1source.History, target common.Hash) error {
-	source, err := n.verifySourceHistory(h, target, n.haltSource)
+	source, err := n.working().verifySourceHistory(h, target, n.haltSource)
 	if err != nil {
 		return err
 	}
@@ -273,7 +273,7 @@ func (n *Node) SourceInput(root common.Hash) ([]byte, error) {
 			return nil, err
 		}
 		if !has {
-			a, err := n.planned(root)
+			a, err := n.working().planned(root)
 			if err != nil {
 				return nil, err
 			}
@@ -313,7 +313,7 @@ func (n *Node) prepareBuild(ctx context.Context, clock consensus.Clock, s *roles
 	}
 	a := n.source.parent
 	if has {
-		observed, err := n.observation(proposed)
+		observed, err := n.working().observation(proposed)
 		if err != nil {
 			return protocol.BuildContext{}, err
 		}
@@ -342,7 +342,7 @@ func (n *Node) prepareBuild(ctx context.Context, clock consensus.Clock, s *roles
 	}
 	// Recheck the selected history under the rules of this Attempt before
 	// signing. Keep the old root available to already signed attempts.
-	h, err := n.sourceHistory(root)
+	h, err := n.working().sourceHistory(root)
 	if err != nil {
 		return protocol.BuildContext{}, err
 	}

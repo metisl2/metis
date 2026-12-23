@@ -160,6 +160,15 @@ func TestArchivedBatchGasRollback(t *testing.T) {
 		t.Fatal("expected an included failing transaction and no retained logs", err)
 	}
 
+	trie := before.Database().TrieDB()
+	goodState, err := good.StateFor(trie)
+	if err != nil {
+		t.Fatal(err)
+	}
+	badState, err := bad.StateFor(trie)
+	if err != nil {
+		t.Fatal(err)
+	}
 	config, err := jsonfile.Read[scheduler.Configuration](filepath.Join(work, "executor-config.json"))
 	if err != nil || tx.To() == nil || *tx.To() != config.Dispatcher {
 		t.Fatal("wrong dispatcher", err)
@@ -207,7 +216,7 @@ func TestArchivedBatchGasRollback(t *testing.T) {
 		slot := crypto.Keccak256Hash(id[:], cacheBase[:])
 		ref := common.BigToHash(new(big.Int).Add(slot.Big(), big.NewInt(1)))
 		for _, k := range []common.Hash{slot, ref} {
-			if before.GetState(config.Dispatcher, k) != (common.Hash{}) || bad.State.GetState(config.Dispatcher, k) != (common.Hash{}) || good.State.GetState(config.Dispatcher, k) == (common.Hash{}) {
+			if before.GetState(config.Dispatcher, k) != (common.Hash{}) || badState.GetState(config.Dispatcher, k) != (common.Hash{}) || goodState.GetState(config.Dispatcher, k) == (common.Hash{}) {
 				t.Fatal("root cache or evidence ref not rolled back", id, k)
 			}
 		}
@@ -222,11 +231,11 @@ func TestArchivedBatchGasRollback(t *testing.T) {
 				t.Fatal(err)
 			}
 			slot := crypto.Keccak256Hash(id.MessageID[:], make([]byte, 32))
-			actual := good.State.GetState(config.Dispatcher, slot).Big().Uint64()
-			if actual != uint64(bridge.StatusSucceeded) && actual != uint64(bridge.StatusFailed) || before.GetState(config.Dispatcher, slot) != (common.Hash{}) || bad.State.GetState(config.Dispatcher, slot) != (common.Hash{}) {
+			actual := goodState.GetState(config.Dispatcher, slot).Big().Uint64()
+			if actual != uint64(bridge.StatusSucceeded) && actual != uint64(bridge.StatusFailed) || before.GetState(config.Dispatcher, slot) != (common.Hash{}) || badState.GetState(config.Dispatcher, slot) != (common.Hash{}) {
 				t.Fatal("message did not roll back", id.MessageID, actual)
 			}
-			if bad.State.GetStorageRoot(call.Target) != before.GetStorageRoot(call.Target) {
+			if badState.GetStorageRoot(call.Target) != before.GetStorageRoot(call.Target) {
 				t.Fatal("callback storage changed in reverted batch", call.Target)
 			}
 			messageIDs[id.MessageID] = true
@@ -252,7 +261,7 @@ func TestArchivedBatchGasRollback(t *testing.T) {
 		}
 		slot := common.BigToHash(index)
 		prior := before.GetState(config.FeeLedger, slot)
-		if prior != bad.State.GetState(config.FeeLedger, slot) || new(big.Int).Sub(good.State.GetState(config.FeeLedger, slot).Big(), prior.Big()).Cmp(delta) != 0 {
+		if prior != badState.GetState(config.FeeLedger, slot) || new(big.Int).Sub(goodState.GetState(config.FeeLedger, slot).Big(), prior.Big()).Cmp(delta) != 0 {
 			t.Fatal("fee ledger totals differ from committed outcomes", field.Label, slot)
 		}
 		delete(deltas, field.Label)
@@ -265,9 +274,9 @@ func TestArchivedBatchGasRollback(t *testing.T) {
 		t.Fatal("expected fee-paying operator")
 	}
 	executionFee := new(big.Int).Mul(new(big.Int).SetUint64(bad.Receipts[0].GasUsed), execution.EffectiveGasPrice(bad.Header.BaseFee, tx.GasFeeCap(), tx.GasTipCap()))
-	actualCost := new(big.Int).Sub(before.GetBalance(signed).ToBig(), bad.State.GetBalance(signed).ToBig())
-	vaultGain := new(big.Int).Sub(bad.State.GetBalance(frozen.OperationsVault).ToBig(), before.GetBalance(frozen.OperationsVault).ToBig())
-	if bad.State.GetNonce(signed) != before.GetNonce(signed)+1 || actualCost.Cmp(new(big.Int).Add(executionFee, fee)) != 0 || vaultGain.Cmp(fee) != 0 {
+	actualCost := new(big.Int).Sub(before.GetBalance(signed).ToBig(), badState.GetBalance(signed).ToBig())
+	vaultGain := new(big.Int).Sub(badState.GetBalance(frozen.OperationsVault).ToBig(), before.GetBalance(frozen.OperationsVault).ToBig())
+	if badState.GetNonce(signed) != before.GetNonce(signed)+1 || actualCost.Cmp(new(big.Int).Add(executionFee, fee)) != 0 || vaultGain.Cmp(fee) != 0 {
 		t.Fatal("reverted transaction did not pay actual execution/DA fees", actualCost, executionFee, fee, vaultGain)
 	}
 

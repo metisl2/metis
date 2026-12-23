@@ -72,7 +72,7 @@ func (candidate *Candidate) replayTransaction(ctx context.Context, evm *vm.EVM, 
 	if err != nil {
 		return err
 	}
-	if err := candidate.State.Error(); err != nil {
+	if err := candidate.postState.Error(); err != nil {
 		return err
 	}
 	got := candidate.Receipts[index]
@@ -98,7 +98,7 @@ func (candidate *Candidate) applyReplayTransaction(ctx context.Context, evm *vm.
 	if hooks == nil {
 		return candidate.applyTransaction(evm, signer, tx, fees, gas, index)
 	}
-	traced := vm.NewEVM(evm.Context, state.NewHookedState(candidate.State, hooks), evm.ChainConfig(), vm.Config{Tracer: hooks})
+	traced := vm.NewEVM(evm.Context, state.NewHookedState(candidate.postState, hooks), evm.ChainConfig(), vm.Config{Tracer: hooks})
 	defer traced.Release()
 	defer context.AfterFunc(ctx, traced.Cancel)()
 	if hooks.OnTxStart != nil {

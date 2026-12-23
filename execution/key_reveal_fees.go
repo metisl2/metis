@@ -49,7 +49,7 @@ func (c *Candidate) resolveKeyRevealFee(evm *vm.EVM, frozen NormalContext, resol
 	if resolution.Action != native.KeyRevealFeeSettle {
 		return errors.New("invalid key reveal fee payout for action")
 	}
-	db, rules := c.State, evm.GetRules()
+	db, rules := c.postState, evm.GetRules()
 	db.SetTxContext(common.Hash{}, 0, post)
 	db.Prepare(rules, params.SystemAddress, c.Header.Coinbase, &frozen.Escrow, nil, nil)
 	escrow := db.GetBalance(frozen.Escrow)

@@ -65,7 +65,7 @@ func settlementContext(t *testing.T) (*Candidate, *vm.EVM) {
 	block := vm.BlockContext{BlockNumber: big.NewInt(1), Time: 1, SlotNum: 1, CanTransfer: core.CanTransfer, Transfer: core.Transfer, Random: new(common.Hash), CostPerStateByte: params.CostPerStateByte}
 	evm := vm.NewEVM(block, db, &config, vm.Config{})
 	t.Cleanup(evm.Release)
-	return &Candidate{State: db, Header: &types.Header{Coinbase: common.Address{0: 1}}, Accesses: bal.NewConstructionBlockAccessList()}, evm
+	return &Candidate{postState: db, Header: &types.Header{Coinbase: common.Address{0: 1}}, Accesses: bal.NewConstructionBlockAccessList()}, evm
 }
 
 func installSettlementRuntime(t *testing.T, db *state.StateDB, addr common.Address, name string) {
@@ -86,13 +86,13 @@ func installSettlementRuntime(t *testing.T, db *state.StateDB, addr common.Addre
 func TestIdentityUpdateLimit(t *testing.T) {
 	hub := protocol.RequestHubAddress()
 	c, evm := settlementContext(t)
-	installSettlementRuntime(t, c.State, hub, "L2RequestHub")
+	installSettlementRuntime(t, c.postState, hub, "L2RequestHub")
 	var updates []native.IdentityUpdate
 	for i := range uint64(80) {
 		u := native.IdentityUpdate{Index: i, Owner: common.Address{19: byte(i + 1)}, Exiting: i < 16}
 		if i < 64 {
 			for slot, word := range HubIdentitySlots(u) {
-				c.State.SetState(hub, slot, word)
+				c.postState.SetState(hub, slot, word)
 			}
 		}
 		switch {
@@ -106,10 +106,10 @@ func TestIdentityUpdateLimit(t *testing.T) {
 		}
 		updates = append(updates, u)
 	}
-	c.State.Finalise(evm.GetRules())
+	c.postState.Finalise(evm.GetRules())
 	for _, count := range []int{1, 16, 17, 32, 33, 47} {
-		partial := &Candidate{State: c.State.Copy(), Header: c.Header, Accesses: bal.NewConstructionBlockAccessList()}
-		machine := vm.NewEVM(evm.Context, partial.State, evm.ChainConfig(), vm.Config{})
+		partial := &Candidate{postState: c.postState.Copy(), Header: c.Header, Accesses: bal.NewConstructionBlockAccessList()}
+		machine := vm.NewEVM(evm.Context, partial.postState, evm.ChainConfig(), vm.Config{})
 		err := partial.syncSequencers(machine, hub, updates[:count], 17, partial.systemCall)
 		machine.Release()
 		if err != nil {
@@ -119,12 +119,12 @@ func TestIdentityUpdateLimit(t *testing.T) {
 			want := update
 			if i >= count {
 				var err error
-				want, _, err = ReadHubIdentity(c.State, hub, update.Index)
+				want, _, err = ReadHubIdentity(c.postState, hub, update.Index)
 				if err != nil {
 					t.Fatal(err)
 				}
 			}
-			if got, _, err := ReadHubIdentity(partial.State, hub, update.Index); err != nil || got != want {
+			if got, _, err := ReadHubIdentity(partial.postState, hub, update.Index); err != nil || got != want {
 				t.Fatal("incorrect identity prefix", count, update.Index, got, want, err)
 			}
 		}
@@ -176,7 +176,7 @@ func TestEndBlockRewards(t *testing.T) {
 			}
 			want := new(big.Int).Add(new(big.Int).SetUint64(tc.fixed), new(big.Int).SetUint64(tc.bid))
 			want.Mul(want, big.NewInt(1_000_000_000))
-			if delta.Cmp(want) != 0 || c.Rewards != rewards || len(c.Receipts) != 0 || len(c.State.Logs()) != 0 {
+			if delta.Cmp(want) != 0 || c.Rewards != rewards || len(c.Receipts) != 0 || len(c.postState.Logs()) != 0 {
 				t.Fatal("incorrect settlement accounting")
 			}
 			totals := map[common.Address]*big.Int{a: new(big.Int).SetUint64(tc.fixed)}
@@ -187,12 +187,12 @@ func TestEndBlockRewards(t *testing.T) {
 			}
 			for address, value := range totals {
 				value.Mul(value, big.NewInt(1_000_000_000))
-				if c.State.GetBalance(address).ToBig().Cmp(value) != 0 || c.State.GetNonce(address) != 0 {
+				if c.postState.GetBalance(address).ToBig().Cmp(value) != 0 || c.postState.GetNonce(address) != 0 {
 					t.Fatal("wrong immediate credit")
 				}
 				account := c.Accesses.Accounts[address]
 				if value.Sign() == 0 {
-					if c.State.Exist(address) || account != nil {
+					if c.postState.Exist(address) || account != nil {
 						t.Fatal("zero payment touched recipient")
 					}
 				} else if account == nil || len(account.BalanceChanges) != 1 || account.BalanceChanges[3] == nil || account.BalanceChanges[3].ToBig().Cmp(value) != 0 {
@@ -207,53 +207,53 @@ func TestMemberRefundEndBlock(t *testing.T) {
 	for _, kind := range []protocol.RequestKind{protocol.TopUp, protocol.TopUpBid} {
 		c, evm := settlementContext(t)
 		hub, escrow := protocol.RequestHubAddress(), common.HexToAddress("0x4200000000000000000000000000000000001101")
-		installSettlementRuntime(t, c.State, hub, "L2RequestHub")
-		installSettlementRuntime(t, c.State, escrow, "L2DepositEscrow")
+		installSettlementRuntime(t, c.postState, hub, "L2RequestHub")
+		installSettlementRuntime(t, c.postState, escrow, "L2DepositEscrow")
 		owner := c.Header.Coinbase
 		for slot, word := range HubIdentitySlots(native.IdentityUpdate{Index: 0, Owner: owner}) {
-			c.State.SetState(hub, slot, word)
+			c.postState.SetState(hub, slot, word)
 		}
-		c.State.SetCode(owner, common.FromHex("0x5f5ffd"), tracing.CodeChangeGenesis)
-		c.State.SetBalance(owner, uint256.NewInt(3_000_000_000), tracing.BalanceIncreaseGenesisBalance)
-		c.State.Finalise(evm.GetRules())
+		c.postState.SetCode(owner, common.FromHex("0x5f5ffd"), tracing.CodeChangeGenesis)
+		c.postState.SetBalance(owner, uint256.NewInt(3_000_000_000), tracing.BalanceIncreaseGenesisBalance)
+		c.postState.Finalise(evm.GetRules())
 		data := make([]byte, 36)
 		copy(data, common.FromHex("0x699aeb77"))
 		if kind == protocol.TopUpBid {
 			copy(data, common.FromHex("0x422bd408"))
 		}
-		c.State.Prepare(evm.GetRules(), owner, owner, &hub, nil, nil)
-		c.State.SetTxContext(common.Hash{}, 0, 1)
+		c.postState.Prepare(evm.GetRules(), owner, owner, &hub, nil, nil)
+		c.postState.SetTxContext(common.Hash{}, 0, 1)
 		evm.SetTxContext(vm.TxContext{Origin: owner, GasPrice: new(uint256.Int)})
 		if _, _, err := evm.Call(owner, hub, data, vm.NewGasBudget(5_000_000, 0), uint256.NewInt(3_000_000_000)); err != nil {
 			t.Fatal(err)
 		}
-		c.Accesses.Merge(c.State.Finalise(evm.GetRules()))
+		c.Accesses.Merge(c.postState.Finalise(evm.GetRules()))
 		schedule, _ := protocol.NewSchedule(1, 0, nil)
-		queued, err := ReadQueuedRequest(c.State, hub, 1, schedule)
+		queued, err := ReadQueuedRequest(c.postState, hub, 1, schedule)
 		if err != nil || queued.Kind != kind || queued.Applicant != owner || queued.Recipient != owner || queued.GweiAmount != 3 || queued.Entity != 0 {
 			t.Fatal("queued deposit", err, queued)
 		}
-		if _, last, err := ReadHubIdentity(c.State, hub, 0); err != nil || last != 1 {
+		if _, last, err := ReadHubIdentity(c.postState, hub, 0); err != nil || last != 1 {
 			t.Fatal("missing request slot")
 		}
 		frozen := NormalContext{Hub: hub, Escrow: escrow, Schedule: schedule}
 		ledger := native.BidState{HasSequencerIndex: true, Members: map[uint64]native.Member{0: {Owner: native.Address(owner)}}}
-		if err := AuditHub(c.State, frozen, &ledger, 1, c.Header.Time); err != nil {
+		if err := AuditHub(c.postState, frozen, &ledger, 1, c.Header.Time); err != nil {
 			t.Fatal(err)
 		}
-		wrong := c.State.Copy()
+		wrong := c.postState.Copy()
 		wrong.SetCode(hub, []byte{0}, tracing.CodeChangeUnspecified)
 		if err := AuditHub(wrong, frozen, &ledger, 1, c.Header.Time); err == nil {
 			t.Fatal("accepted wrong Hub code hash")
 		}
 		for _, slot := range []common.Hash{mappingSlot(0, HubSequencerSlot), mappingSlot(1, HubQueueSlot)} {
-			bad := c.State.Copy()
+			bad := c.postState.Copy()
 			bad.SetState(hub, slot, common.Hash{})
 			if err := AuditHub(bad, frozen, &ledger, 1, c.Header.Time); err == nil {
 				t.Fatalf("inconsistent Hub slot %s accepted", slot)
 			}
 		}
-		bad := c.State.Copy()
+		bad := c.postState.Copy()
 		bad.SetState(escrow, common.Hash{31: escrowLiabilitySlot}, common.Hash{})
 		if err := AuditHub(bad, frozen, &ledger, 1, c.Header.Time); err == nil {
 			t.Fatal("inconsistent Escrow liability accepted")
@@ -272,11 +272,11 @@ func TestMemberRefundEndBlock(t *testing.T) {
 		if err := c.endBlock(evm, frozen, native.BidPayment{}, 2, delta, c.systemCall); err != nil {
 			t.Fatal(err)
 		}
-		held, err := ReadDeposit(c.State, escrow, 1)
-		if err != nil || held.Status != DepositRefunded || !c.State.GetBalance(escrow).IsZero() || c.State.GetBalance(owner).Uint64() != 5_000_000_000 || delta.Int64() != 2_000_000_000 {
+		held, err := ReadDeposit(c.postState, escrow, 1)
+		if err != nil || held.Status != DepositRefunded || !c.postState.GetBalance(escrow).IsZero() || c.postState.GetBalance(owner).Uint64() != 5_000_000_000 || delta.Int64() != 2_000_000_000 {
 			t.Fatal("member refund", held, err, delta)
 		}
-		if liability, err := ReadEscrowLiability(c.State, escrow); err != nil || !liability.IsZero() {
+		if liability, err := ReadEscrowLiability(c.postState, escrow); err != nil || !liability.IsZero() {
 			t.Fatal("unsettled liability")
 		}
 		if err := c.resolveDeposit(evm, escrow, queued, false, 2, delta, c.systemCall); err == nil {

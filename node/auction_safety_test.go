@@ -42,6 +42,13 @@ func (c *limitedParentReads) CurrentHeader() *types.Header {
 func TestPreExecuteNormalReusesParent(t *testing.T) {
 	t.Parallel()
 	f := newRequestNodes(t, testgenesis.Approved(t))
+	parent, cursor := f.n.Head(), f.n.native.Ledger.Meta.NextIndex
+	f.n.OnExecutionHead = func(uint64, uint64) { t.Error("preview notified subscribers") }
+	for _, signer := range []*rolesigner.Signer{f.val, f.seq, f.other} {
+		signer.OnSigningStage = func(p protocol.SigningPurpose, stage string) {
+			t.Errorf("preview reached %s signing at %s", p, stage)
+		}
+	}
 	open, err := f.n.open(f.clock.Now(), protocol.FirstAttempt)
 	if err != nil {
 		t.Fatal(err)
@@ -54,6 +61,15 @@ func TestPreExecuteNormalReusesParent(t *testing.T) {
 		t.Fatal("accepted a mismatched parent state root", err)
 	}
 	input := protocol.Quote{BidGwei: 1}
+	broken := input
+	broken.Transactions = [][]byte{{0x01}}
+	if next, err := f.n.PreExecuteNormal(t.Context(), &open, 0, &broken); err == nil || next != nil {
+		t.Fatal("accepted a truncated transaction", err)
+	}
+	valid, err := f.n.PreExecuteNormal(t.Context(), &open, 0, &input)
+	if err != nil {
+		t.Fatal(err)
+	}
 	// The old path dereferenced a third read after two successful checks.
 	for _, reads := range []int{2, 1, 0} {
 		round := f.n.round()
@@ -68,9 +84,12 @@ func TestPreExecuteNormalReusesParent(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%d available parent reads: %v", reads, err)
 		}
-		if next.Execution.Block.ParentHash() != open.Parent.ExecutionHash {
-			t.Fatal("candidate did not extend the checked parent")
+		if next.Execution.Block.ParentHash() != open.Parent.ExecutionHash || next.Execution.Block.Hash() != valid.Execution.Block.Hash() {
+			t.Fatal("candidate did not extend the checked parent deterministically")
 		}
+	}
+	if f.n.Head() != parent || f.n.History().Head() != parent || f.n.native.Ledger.Meta.NextIndex != cursor {
+		t.Fatal("pre-execution advanced the installed parent")
 	}
 }
 

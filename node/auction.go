@@ -10,7 +10,6 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 
 	"github.com/metisl2/metis/consensus"
-	"github.com/metisl2/metis/execution"
 	"github.com/metisl2/metis/internal/telemetry"
 	"github.com/metisl2/metis/protocol"
 	rolesigner "github.com/metisl2/metis/signer"
@@ -265,24 +264,25 @@ func (n *Node) ImportLive(ctx context.Context, data []byte, received uint64) err
 	return n.Import(ctx, data)
 }
 
+func (n *installer) round() consensus.Round {
+	return n.working().round()
+}
+
 func (n *workingState) round() consensus.Round {
-	keys := storage.NewPublicKeyStore(n.cl, protocol.NetworkInstanceID(n.image.NetworkInstanceID()))
 	return consensus.Round{
-		Head: n.head, Native: n.native, Image: n.image, Chain: n,
+		Head: n.head, Native: n.native, Image: n.image, Chain: executionHeaders{n.head, n.config, n.el, n.image.Execution.Number},
 		Planned: n.planned, ParentPublication: n.source.parentRoot, Published: n.source.parent, AppliedPublication: n.source.applied,
-		Frozen: n.frozen, Candidates: execution.CollectFrom(n.db, n.code),
-		PublicKey: func(ref protocol.KeyRecord) ([]byte, error) {
-			return keys.Get(ref.Algorithm, ref.KeyID)
-		},
+		Frozen: n.frozen, Candidates: n.candidates, PublicKey: n.publicKey,
 	}
 }
 
 func (n *Node) verify(ctx context.Context, r *protocol.Record) (transition, error) {
-	result, err := n.verificationRound().Verify(ctx, r)
+	w := n.working()
+	result, err := w.verificationRound().Verify(ctx, r)
 	if err != nil {
 		return transition{}, err
 	}
-	return n.transitionFrom(r.BuildContext().PublicationPlan, result.Successor)
+	return w.transitionFrom(r.BuildContext().PublicationPlan, result.Successor)
 }
 
 func (n *workingState) verificationRound() consensus.Round {
@@ -307,7 +307,7 @@ func (n *Node) auction() *consensus.Auction {
 
 func (p Production) auction(n *Node) *consensus.Auction {
 	return &consensus.Auction{
-		Round: n.round(), Halted: n.halted, Pool: p.Pool,
+		Round: n.fork().round(), Halted: n.halted, Pool: p.Pool,
 		PrepareBuild: func(ctx context.Context, clock consensus.Clock, signer *rolesigner.Signer) (protocol.BuildContext, error) {
 			return n.prepareBuild(ctx, clock, signer, p.BeforeOpen)
 		},

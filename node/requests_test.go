@@ -721,7 +721,7 @@ func checkHubBacklog(t *testing.T, f *requestHistory) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if pre.Execution.State.GetCodeHash(hub) != protocol.V1Rules().HubCodeHash || len(pre.Execution.ExecutionRequests) != 1 {
+		if candidateState(t, f.n, pre.Execution).GetCodeHash(hub) != protocol.V1Rules().HubCodeHash || len(pre.Execution.ExecutionRequests) != 1 {
 			t.Fatal("discarded candidate changed Hub identity or request count")
 		}
 		out := pre.Execution.ExecutionRequests[0]
@@ -2433,7 +2433,7 @@ func TestInvalidKeyReveal(t *testing.T) {
 				t.Fatal(err)
 			}
 			inputs.Header = r.Header
-			if _, err := verifier.verificationRound().ReplayConditional(t.Context(), &inputs); err == nil {
+			if _, err := verifier.working().verificationRound().ReplayConditional(t.Context(), &inputs); err == nil {
 				t.Fatalf("finalized replay with incorrect fault locator: %v", err)
 			}
 		}

@@ -71,7 +71,12 @@ func StoreSource(db ethdb.KeyValueStore, parent, root, newest common.Hash, input
 	return db.SyncKeyValue()
 }
 
-func PublishedSource(db ethdb.KeyValueStore, slot uint64) ([]byte, error) {
+type SourceReader interface {
+	ethdb.KeyValueReader
+	ethdb.Iteratee
+}
+
+func PublishedSource(db SourceReader, slot uint64) ([]byte, error) {
 	interval := db.NewIterator([]byte(publishedSourcePrefix), binary.BigEndian.AppendUint64(nil, slot))
 	defer interval.Release()
 	if !interval.Next() {

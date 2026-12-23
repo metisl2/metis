@@ -19,6 +19,7 @@ import (
 	"github.com/ethereum/go-ethereum/core/types/bal"
 	"github.com/ethereum/go-ethereum/core/vm"
 	"github.com/ethereum/go-ethereum/params"
+	"github.com/ethereum/go-ethereum/triedb"
 	"github.com/holiman/uint256"
 
 	"github.com/metisl2/metis/internal/abimethod"
@@ -135,10 +136,19 @@ type Candidate struct {
 	Outbox                 protocol.OutboxCheckpoint
 	Block                  *types.Block
 	Witness                *stateless.Witness
-	State                  *state.StateDB
+	postState              *state.StateDB
 	Header                 *types.Header
 	Receipts               types.Receipts
 	Accesses               *bal.ConstructionBlockAccessList
+}
+
+// StateFor returns the mutable post-state only to the owner of the backing
+// trie. A preview can carry the result without gaining a database handle.
+func (c *Candidate) StateFor(trie *triedb.Database) (*state.StateDB, error) {
+	if trie == nil || c.postState.Database().TrieDB() != trie {
+		return nil, errors.New("candidate belongs to a different execution state")
+	}
+	return c.postState, nil
 }
 
 // CandidateSource binds parent access to the witness lifecycle. Only the
@@ -351,7 +361,7 @@ func (candidate *Candidate) endBlock(evm *vm.EVM, frozen NormalContext, bid nati
 	if err != nil {
 		return err
 	}
-	exported, allocated, err := ReadHubCursors(candidate.State, frozen.Hub)
+	exported, allocated, err := ReadHubCursors(candidate.postState, frozen.Hub)
 	if err != nil {
 		return err
 	}
@@ -386,7 +396,7 @@ func (candidate *Candidate) endBlock(evm *vm.EVM, frozen NormalContext, bid nati
 const systemGasLimit = 5_000_000
 
 func (candidate *Candidate) systemCall(evm *vm.EVM, addr common.Address, data []byte, post uint32) ([]byte, vm.GasBudget, error) {
-	db := candidate.State
+	db := candidate.postState
 	rules := evm.GetRules()
 	db.SetTxContext(common.Hash{}, 0, post)
 	db.Prepare(rules, params.SystemAddress, candidate.Header.Coinbase, &addr, vm.ActivePrecompiles(rules), nil)
@@ -410,7 +420,7 @@ func (candidate *Candidate) checkSupply(parentState *state.StateDB, expected *bi
 			continue
 		}
 		delta.Sub(delta, parentState.GetBalance(account.Address).ToBig())
-		delta.Add(delta, candidate.State.GetBalance(account.Address).ToBig())
+		delta.Add(delta, candidate.postState.GetBalance(account.Address).ToBig())
 	}
 	if err := parentState.Error(); err != nil {
 		return err
@@ -418,7 +428,7 @@ func (candidate *Candidate) checkSupply(parentState *state.StateDB, expected *bi
 	if delta.Cmp(expected) != 0 {
 		return fmt.Errorf("execution balance delta %s, expected %s", delta, expected)
 	}
-	return candidate.State.Error()
+	return candidate.postState.Error()
 }
 
 func (candidate *Candidate) applyTransactions(evm *vm.EVM, txs types.Transactions, fees Fees) error {
@@ -435,7 +445,7 @@ func (candidate *Candidate) applyTransactions(evm *vm.EVM, txs types.Transaction
 }
 
 func (candidate *Candidate) applyTransaction(evm *vm.EVM, signer types.Signer, tx *types.Transaction, fees Fees, pool *core.GasPool, index int) (*tracing.TxGasUsage, error) {
-	db, h := candidate.State, candidate.Header
+	db, h := candidate.postState, candidate.Header
 	msg, err := core.TransactionToMessage(tx, signer, h.BaseFee)
 	if err != nil {
 		return nil, &TransactionError{index, err}
@@ -522,7 +532,7 @@ func beforeOrigin(ctx context.Context, chain core.ChainContext, parent, h *types
 	if err := frozen.verifyRequestContracts(db, parent.Time); err != nil {
 		return nil, err
 	}
-	candidate := &Candidate{daEnvelopeUnits: frozen.Schedule.RulesAt(h.Time).DAEnvelopeUnits, traceSystemCall: frozen.TraceSystemCall, State: db, Header: h, Accesses: db.Finalise(evm.GetRules()), Witness: db.Witness()}
+	candidate := &Candidate{daEnvelopeUnits: frozen.Schedule.RulesAt(h.Time).DAEnvelopeUnits, traceSystemCall: frozen.TraceSystemCall, postState: db, Header: h, Accesses: db.Finalise(evm.GetRules()), Witness: db.Witness()}
 	if err := candidate.upgradePredeploys(evm, frozen, upgrades); err != nil {
 		return nil, err
 	}

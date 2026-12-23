@@ -572,11 +572,11 @@ func TestSourceInstallRecovery(t *testing.T) {
 		BeaconSlot: first.Beacon[0].Slot, Finality: first.Beacon[0].Hash(),
 		Number: first.Execution[0].Number.Uint64(), Execution: first.Execution[0].Hash(),
 	}
-	if err := n.checkOlderSource(ancestor); !errors.Is(err, l1source.ErrNotSuccessor) {
+	if err := n.working().checkOlderSource(ancestor); !errors.Is(err, l1source.ErrNotSuccessor) {
 		t.Fatal("lost an intermediate historical ancestor", err)
 	}
 	ancestor.Finality[0] ^= 1
-	if err := n.checkOlderSource(ancestor); !errors.Is(err, l1source.ErrFinalityConflict) {
+	if err := n.working().checkOlderSource(ancestor); !errors.Is(err, l1source.ErrFinalityConflict) {
 		t.Fatal("missed contradiction within an already published interval", err)
 	}
 }
@@ -619,10 +619,18 @@ func TestFrozenSourceAttempt(t *testing.T) {
 	if err = n.StageHistory(&second); err != nil {
 		t.Fatal(err)
 	}
+	// A cold auction may authenticate the UPDATE for its own candidate.
+	// A later auction must still obtain the witness independently.
+	clear(n.verified)
+	if _, err := n.auction().PreExecuteNormal(t.Context(), &open, 0, &protocol.Quote{BidGwei: 1}); err != nil {
+		t.Fatal(err)
+	}
 	if err = n.cl.Delete(storage.SourceWitnessKey(n.source.parentRoot, open.PublicationPlan)); err != nil {
 		t.Fatal(err)
 	}
-	clear(n.verified)
+	if _, err := n.auction().ValidateOpen(open); err == nil {
+		t.Fatal("a different auction reused the trial UPDATE without its witness")
+	}
 	_, normative, err := s.Intent(open.Height, protocol.OpenSigning, open.Attempt)
 	if err != nil {
 		t.Fatal(err)
@@ -677,7 +685,7 @@ func TestFrozenSourceAttempt(t *testing.T) {
 	if err = n.cl.Put(missing, raw); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = n.planned(secondRoot); err != nil {
+	if _, err = n.working().planned(secondRoot); err != nil {
 		t.Fatal("publishing the older signed plan lost the later authenticated successor", err)
 	}
 	fixtureFor(s).source = archivedSource{Finalized: true, Canonical: true, ExecutionOptimistic: new(bool), ExecutionHash: secondAnchor.Execution, ExecutionNumber: secondAnchor.Number, BeaconRoot: secondAnchor.Finality}

@@ -85,10 +85,10 @@ type PredeployState struct {
 func (s *PredeployState) ReplaceCode(address common.Address, code []byte) {
 	c := s.candidate
 	rules := s.evm.GetRules()
-	c.State.SetTxContext(common.Hash{}, 0, 0)
-	c.State.Prepare(rules, params.SystemAddress, c.Header.Coinbase, &address, nil, nil)
-	c.State.SetCode(address, code, tracing.CodeChangeUnspecified)
-	c.Accesses.Merge(c.State.Finalise(rules))
+	c.postState.SetTxContext(common.Hash{}, 0, 0)
+	c.postState.Prepare(rules, params.SystemAddress, c.Header.Coinbase, &address, nil, nil)
+	c.postState.SetCode(address, code, tracing.CodeChangeUnspecified)
+	c.Accesses.Merge(c.postState.Finalise(rules))
 }
 
 func (s *PredeployState) SystemCall(address common.Address, data []byte) ([]byte, error) {
@@ -101,7 +101,7 @@ func (c *Candidate) upgradePredeploys(evm *vm.EVM, f NormalContext, steps []prot
 		if err := f.Predeploys.Apply(step.Version, &PredeployState{c, evm}); err != nil {
 			return fmt.Errorf("apply predeploy transition to V%d: %w", step.Version, err)
 		}
-		if err := f.verifyRequestContracts(c.State, step.Timestamp); err != nil {
+		if err := f.verifyRequestContracts(c.postState, step.Timestamp); err != nil {
 			return err
 		}
 	}

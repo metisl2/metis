@@ -378,7 +378,7 @@ func (f *requestHistory) checkDiscardedFork(release forkRelease) {
 		}
 		t.Logf("%s execution=%d state=%d", name, calls[i].ExecutionGas, calls[i].StateGas)
 	}
-	db := tr.Execution.State
+	db := candidateState(t, n, tr.Execution)
 	first := common.Hash{31: 33}
 	inherited := crypto.Keccak256Hash(n.image.NetworkInstanceID().Bytes(), common.Hash{31: 16}.Bytes(), first[:], common.BigToHash(big.NewInt(1016*params.GWei)).Bytes())
 	if db.GetCodeHash(hub) != n.image.Schedule.Rules(3).HubCodeHash || db.GetState(hub, common.Hash{31: 9}) != first || db.GetState(hub, common.Hash{31: 10}) != inherited {

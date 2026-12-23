@@ -631,7 +631,7 @@ func (work *workingState) preflightReplay(ctx context.Context, input *EvidenceHe
 		return rangeStep{}, err
 	}
 	next, err := work.round().ReplayProofWitness(ctx, r, input.Witness, func(disk ethdb.Database) core.ChainContext {
-		return &History{head: work.head, installedBackend: &installedBackend{image: work.image, config: work.config, el: disk}}
+		return executionHeaders{work.head, work.config, disk, work.image.Execution.Number}
 	})
 	if err != nil {
 		return rangeStep{}, fmt.Errorf("signature witness H%d: %w", r.Header.Height, err)
@@ -855,7 +855,10 @@ func (n *Node) finishEvidenceRange(ctx context.Context, intent rangeInstallInten
 	if intent.Parent != n.head || intent.StagedThrough != j.EndHeight || intent.StagedThrough <= intent.Parent.H {
 		return errors.New("signature intent parent mismatch")
 	}
-	work := installer{workingState: n.fork(), afterSync: n.afterSync}
+	work := installer{
+		installedState: n.installedState, installedBackend: n.installedBackend,
+		replayCursor: n.branchCursor(), l1Archive: n.l1Archive, afterSync: n.afterSync,
+	}
 	// The recovered prefix and newly committed suffix are published together.
 	// Keep only their accounting values until the final batch succeeds.
 	var samples []productionSample
@@ -930,7 +933,7 @@ func (work *installer) restoreRangeProgress(ctx context.Context, end uint64, col
 		if h <= work.head.H || h > end {
 			return errors.New("invalid signature progress height")
 		}
-		if err := work.replayTo(ctx, h, collect); err != nil {
+		if err := work.working().replayTo(ctx, h, collect); err != nil {
 			return err
 		}
 	}
@@ -950,11 +953,12 @@ func (work *installer) commitReplayStep(ctx context.Context, step rangeStep, int
 	if err := protocol.UnmarshalSSZ(&r, step.Record); err != nil {
 		return err
 	}
-	work.replaySource = nil
-	if err := work.prepareReplaySource(step.Source, r.BuildContext().PublicationPlan, halt); err != nil {
+	view := work.working()
+	view.replaySource = nil
+	if err := view.prepareReplaySource(step.Source, r.BuildContext().PublicationPlan, halt); err != nil {
 		return err
 	}
-	next, err := work.verifyAcceptedReplay(ctx, &r)
+	next, err := view.verifyAcceptedReplay(ctx, &r)
 	if err != nil {
 		return err
 	}
@@ -977,7 +981,7 @@ func (work *installer) commitReplayStep(ctx context.Context, step rangeStep, int
 	if collect != nil {
 		collect(&r, next)
 	}
-	work.advance(next)
+	view.advance(next)
 	return nil
 }
 

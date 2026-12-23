@@ -158,7 +158,7 @@ func checkNormalEnvironment(t *testing.T, f *requestHistory) {
 			if member == index {
 				want.Add(want, new(big.Int).SetUint64(transition.Execution.Receipts[0].GasUsed+params.GWei))
 			}
-			if got := transition.Execution.State.GetBalance(payout).ToBig(); got.Cmp(want) != 0 {
+			if got := candidateState(t, f.n, transition.Execution).GetBalance(payout).ToBig(); got.Cmp(want) != 0 {
 				t.Fatalf("bidder %d, payout %d: balance %v, want %v", index, member, got, want)
 			}
 		}
