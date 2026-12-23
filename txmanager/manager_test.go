@@ -23,6 +23,10 @@ import (
 	. "github.com/metisl2/metis/txmanager"
 )
 
+// A first payment to an empty account also pays for state growth on Amsterdam.
+const newAccountTransferGas = params.TxBaseCost2780 + params.ColdAccountAccessAmsterdam + params.TxValueCost2780 +
+	params.AccountCreationSize*params.CostPerStateByte
+
 type lostResponse struct {
 	Chain
 	lose          bool
@@ -229,7 +233,7 @@ func TestJournalOnGeth(t *testing.T) {
 	defer func() { _ = m.Close() }()
 	intent := Intent{Purpose: "execute", Authorization: common.HexToHash("0x01"), ProtocolVersion: 1, Messages: []common.Hash{common.HexToHash("0x02")}}
 	tx := func(n uint64, recipient common.Address) *types.Transaction {
-		return types.NewTx(&types.DynamicFeeTx{ChainID: chainID, Nonce: n, Gas: 50000, GasFeeCap: big.NewInt(3 * params.GWei), GasTipCap: big.NewInt(params.GWei), To: &recipient, Value: big.NewInt(9)})
+		return types.NewTx(&types.DynamicFeeTx{ChainID: chainID, Nonce: n, Gas: newAccountTransferGas, GasFeeCap: big.NewInt(3 * params.GWei), GasTipCap: big.NewInt(params.GWei), To: &recipient, Value: big.NewInt(9)})
 	}
 	first := tx(0, to)
 	active = func(context.Context, View, Intent, *types.Transaction) (*SpendingApproval, error) { return nil, nil }

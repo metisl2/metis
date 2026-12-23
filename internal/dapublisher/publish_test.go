@@ -483,7 +483,10 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 	if err = txmanager.Initialize(ctx, dir, domain, client, v); err != nil {
 		t.Fatal(err)
 	}
-	view := settlementView{Chain: params.AllDevChainProtocolChanges, Head: header, Network: common.Hash{17}}
+	// Start on Osaka. The fork-boundary cases schedule Amsterdam explicitly.
+	osaka := *params.AllDevChainProtocolChanges
+	osaka.AmsterdamTime, osaka.BogotaTime = nil, nil
+	view := settlementView{Chain: &osaka, Head: header, Network: common.Hash{17}}
 	view.Address, view.ChainID, view.GenesisHash = to, chain.String(), header.Hash()
 	view.Instance = common.Hash{17}
 	view.ProxyCodeHash = crypto.Keccak256Hash([]byte{7})

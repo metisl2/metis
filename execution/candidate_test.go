@@ -121,6 +121,27 @@ func TestCandidateTransactions(t *testing.T) {
 	run := func(txs types.Transactions) (*execution.Candidate, error) {
 		return execution.ExecuteNormal(t.Context(), bc, parent, execution.CollectFrom(db.Database(), nil), h, txs, frozen)
 	}
+	t.Run("creation receipts and block-wide log positions", func(t *testing.T) {
+		emit := []byte{byte(vm.PUSH0), byte(vm.PUSH0), byte(vm.LOG0)}
+		creates := types.Transactions{sign(0, nil, bytes.Repeat(emit, 2), 0), sign(1, nil, emit, 0)}
+		c, err := run(creates)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r := c.Receipts[1]
+		if r.ContractAddress != addr || r.TransactionIndex != 1 || r.BlockHash != c.Block.Hash() ||
+			r.BlockNumber.Cmp(h.Number) != 0 || r.EffectiveGasPrice.Cmp(new(big.Int).Add(h.BaseFee, big.NewInt(3))) != 0 {
+			t.Fatalf("second creation receipt: %+v", r)
+		}
+		if len(r.Logs) != 1 {
+			t.Fatalf("second creation emitted %d logs, want 1", len(r.Logs))
+		}
+		log := r.Logs[0]
+		if log.Index != 2 || log.TxIndex != 1 || log.TxHash != creates[1].Hash() ||
+			log.BlockHash != c.Block.Hash() || log.BlockNumber != h.Number.Uint64() || log.BlockTimestamp != h.Time {
+			t.Fatalf("second creation log: %+v", log)
+		}
+	})
 	t.Run("Amsterdam selfdestruct to self preserves creation value", func(t *testing.T) {
 		created := crypto.CreateAddress(sender, 0)
 		candidate, err := run(types.Transactions{sign(0, nil, common.FromHex("0x30ff"), 17)})

@@ -459,7 +459,13 @@ func (candidate *Candidate) applyTransaction(evm *vm.EVM, signer types.Signer, t
 	base := new(big.Int).Mul(new(big.Int).SetUint64(result.UsedGas), h.BaseFee)
 	db.AddBalance(fees.Treasury, uint256.MustFromBig(base), tracing.BalanceIncreaseRewardTransactionFee)
 	candidate.Accesses.Merge(db.Finalise(evm.GetRules()))
-	receipt := core.MakeReceipt(evm, result, db, h.Number, common.Hash{}, h.Time, tx, pool.CumulativeUsed(), nil)
+	receipt := core.MakeReceipt(result, db, tx, pool.CumulativeUsed(), nil)
+	// Bid pricing checks the transaction hash before block assembly. The
+	// final block hash is filled in once all transactions have executed.
+	receipt.DeriveFields(signer, types.DeriveReceiptContext{
+		BlockNumber: h.Number.Uint64(), BlockTime: h.Time, BaseFee: h.BaseFee,
+		Tx: tx, TxIndex: uint(index), GasUsed: result.UsedGas, LogIndex: db.LogCount() - uint(len(receipt.Logs)),
+	})
 	candidate.Receipts = append(candidate.Receipts, receipt)
 	return result.GasUsage, nil
 }

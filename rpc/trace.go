@@ -141,7 +141,7 @@ func newOpcodeTracer(ctx context.Context, conf logger.Config, remaining int, sto
 		}
 		l.OnOpcode(pc, op, gas, cost, scope, data, depth, err)
 	}
-	hooks.OnExitV2 = func(depth int, output []byte, gasLeft tracing.Gas, err error, reverted bool) {
+	hooks.OnExitV2 = func(depth int, output []byte, gasLeft tracing.Gas, usage tracing.FrameGasUsage, err error, reverted bool) {
 		if depth != 0 || ctx.Err() != nil {
 			return
 		}
@@ -150,7 +150,7 @@ func newOpcodeTracer(ctx context.Context, conf logger.Config, remaining int, sto
 			stop(errTraceTooLarge)
 			return
 		}
-		l.OnExit(depth, output, gasLeft, err, reverted)
+		l.OnExit(depth, output, gasLeft, usage, err, reverted)
 	}
 	return &tracers.Tracer{Hooks: hooks, GetResult: l.GetResult}
 }
@@ -203,14 +203,14 @@ func limitCallTracer(ctx context.Context, t *tracers.Tracer, options callTracerO
 			enter(d, op, from, to, input, gas, value)
 		}
 	}
-	t.OnExitV2 = func(d int, output []byte, gasLeft tracing.Gas, err error, reverted bool) {
+	t.OnExitV2 = func(d int, output []byte, gasLeft tracing.Gas, usage tracing.FrameGasUsage, err error, reverted bool) {
 		depth = max(0, d-1)
 		size := 2 * len(output)
 		if options.OnlyTopCall && d > 0 {
 			size = 0
 		}
 		if spend(size) {
-			exit(d, output, gasLeft, err, reverted)
+			exit(d, output, gasLeft, usage, err, reverted)
 		}
 	}
 	t.OnLog = func(entry *types.Log) {

@@ -11,6 +11,7 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/service/kms"
 	"github.com/aws/smithy-go"
+	"github.com/ethereum/go-ethereum"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
@@ -40,7 +41,12 @@ func included(t *testing.T, addr common.Address, worker txmanager.Backend) {
 		t.Fatal(err)
 	}
 	to := common.HexToAddress("0x2000")
-	tx := types.NewTx(&types.DynamicFeeTx{ChainID: chain, GasTipCap: big.NewInt(params.GWei), GasFeeCap: big.NewInt(2_000_000_000), Gas: 21000, To: &to, Value: big.NewInt(9)})
+	value := big.NewInt(9)
+	gas, err := client.EstimateGas(ctx, ethereum.CallMsg{From: addr, To: &to, Value: value})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx := types.NewTx(&types.DynamicFeeTx{ChainID: chain, GasTipCap: big.NewInt(params.GWei), GasFeeCap: big.NewInt(2_000_000_000), Gas: gas, To: &to, Value: value})
 	genesis, err := client.HeaderByNumber(ctx, big.NewInt(0))
 	if err != nil {
 		t.Fatal(err)

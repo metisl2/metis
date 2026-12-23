@@ -125,7 +125,8 @@ func (v DispatcherView) Delivery(ctx context.Context, msg bridge.Message) (Deliv
 	if err != nil {
 		return state, err
 	}
-	if addr, ok := types.ParseDelegation(code); ok {
+	// Match GenericDelivery._executable, which follows only EIP-7702.
+	if addr, ok := types.ParseDelegationForFork(code, false); ok {
 		code, err = v.Client.CodeAtHash(ctx, addr, v.Block)
 		if err != nil {
 			return state, err

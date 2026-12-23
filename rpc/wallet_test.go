@@ -194,6 +194,8 @@ func TestWalletEstimateAgainstGeth(t *testing.T) {
 		args   []any
 	}{
 		{"debug_traceCall", []any{map[string]any{"to": to}, h.Hash(), map[string]string{"tracer": "callTracer"}}},
+		// CREATE a child that writes a slot, exercising both gas dimensions on nested exit.
+		{"debug_traceCall", []any{map[string]any{"data": "0x66602a5f555f5ff35f52600760195ff05000"}, "latest", map[string]string{"tracer": "callTracer"}}},
 		{"debug_traceCall", []any{map[string]any{"data": "0x602a5f5260205ffd"}, "latest", nil}},
 		{"debug_traceCall", []any{map[string]any{"data": "0x602a5f555f5ff3"}, "latest", nil}},
 		{"debug_traceCall", []any{map[string]any{"data": "0x602a5f555f5f555f5ff3"}, "latest", nil}}, // Create and reset a storage slot in one call.

@@ -2111,7 +2111,7 @@ func TestReplayTransactionEnvelopes(t *testing.T) {
 	f.normal(sign(&types.LegacyTx{To: &addr, Gas: 8_000_000, GasPrice: price, Value: big.NewInt(1)}),
 		sign(&types.AccessListTx{ChainID: chain, Nonce: 1, To: &addr, Gas: 8_000_000, GasPrice: price, Value: big.NewInt(1), AccessList: types.AccessList{{Address: addr}}}),
 		setCode(2, 0, target))
-	if got := f.el().GetCode(addr); !bytes.Equal(got, types.AddressToDelegation(target)) {
+	if got := f.el().GetCode(addr); !bytes.Equal(got, types.AddressToEIP7702Delegation(target)) {
 		t.Fatalf("delegated code %x", got)
 	}
 	f.normal(setCode(3, 1, common.Address{}))

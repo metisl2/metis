@@ -39,7 +39,7 @@ func TestTraceCaptureLimit(t *testing.T) {
 		ctx, stop := context.WithCancelCause(t.Context())
 		defer stop(nil)
 		trace := newOpcodeTracer(ctx, logger.Config{}, 100, stop)
-		trace.EmitExit(0, make([]byte, 51), tracing.Gas{}, tracing.Gas{}, nil, false)
+		trace.EmitExit(0, make([]byte, 51), tracing.Gas{}, tracing.Gas{}, tracing.FrameGasUsage{}, nil, false)
 		if !errors.Is(context.Cause(ctx), errTraceTooLarge) {
 			t.Fatal("oversized return data reached the logger")
 		}
@@ -66,7 +66,7 @@ func TestTraceCaptureLimit(t *testing.T) {
 			if tc.inputSize == 0 && context.Cause(ctx) != nil {
 				t.Fatal("empty call input exhausted the budget")
 			}
-			trace.EmitExit(0, make([]byte, tc.outputSize), tracing.Gas{}, tracing.Gas{}, nil, false)
+			trace.EmitExit(0, make([]byte, tc.outputSize), tracing.Gas{}, tracing.Gas{}, tracing.FrameGasUsage{}, nil, false)
 			if !errors.Is(context.Cause(ctx), errTraceTooLarge) {
 				t.Fatal("oversized call frame reached the tracer")
 			}
