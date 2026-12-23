@@ -11,8 +11,10 @@ import (
 	"github.com/metisl2/metis/bridgeview"
 	"github.com/metisl2/metis/internal/settlementview"
 
+	"github.com/ethereum/go-ethereum"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/ethclient"
 	"github.com/ethereum/go-ethereum/rpc"
 
@@ -140,6 +142,7 @@ func TestArchivedEthereumRefund(t *testing.T) {
 	// Compare both directions to the actual payments built by the TypeScript
 	// wallet. Use the same destination block before and after each payment.
 	result, err := jsonfile.Read[struct {
+		Kind            string
 		RestoredMessage common.Hash
 		Restored        string
 	}](filepath.Join(work, "asset-result.json"))
@@ -151,36 +154,89 @@ func TestArchivedEthereumRefund(t *testing.T) {
 		t.Fatal("missing Metis payment", err)
 	}
 	l1Dispatcher, l2Dispatcher := image.RefundDispatchers()
-	ethereum := bridgeview.DispatcherView{Client: el, Dispatcher: l1Dispatcher.Account}
+	eth := bridgeview.DispatcherView{Client: el, Dispatcher: l1Dispatcher.Account}
 	metis := bridgeview.DispatcherView{Client: l2, Dispatcher: l2Dispatcher}
+	hub, ethDomain, _, _ := image.HubProfile()
+	metisDomain, _, _ := image.OutboxProfile()
 	for _, tc := range []struct {
-		direction   uint8
-		src, dst    bridgeview.DispatcherView
-		id, payment common.Hash
-		amount      string
+		name     string
+		outbox   common.Address
+		domain   bridge.SourceDomain
+		src, dst bridgeview.DispatcherView
+		id       common.Hash
+		payment  *types.Receipt
+		amount   string
 	}{
-		{bridge.EthereumToMetis, ethereum, metis, receipt.MessageID, included.BlockHash, receipt.Amount},
-		{bridge.MetisToEthereum, metis, ethereum, result.RestoredMessage, payments[0].Receipt.BlockHash, result.Restored},
+		{"ethereum", hub.Account, ethDomain, eth, metis, receipt.MessageID, included, receipt.Amount},
+		{"metis", genesis.OutboxAddress(), metisDomain, metis, eth, result.RestoredMessage, &payments[0].Receipt, result.Restored},
 	} {
 		candidate, err := index.RefundCandidate(tc.id)
 		if err != nil {
 			t.Fatal(err)
 		}
 		tc.dst.Block = candidate.TargetBlockHash
-		header, err := tc.src.Client.HeaderByHash(ctx, tc.payment)
+		header, err := tc.src.Client.HeaderByHash(ctx, tc.payment.BlockHash)
 		if err != nil {
 			t.Fatal(err)
+		}
+		var recipient common.Address
+		if result.Kind == "asset" {
+			// Bind the wallet's balance deltas to the original ERC20 append,
+			// independently of the index that supplied the refund candidate.
+			delta, err := jsonfile.Read[struct {
+				ID, SourceTransaction common.Hash
+				Recipient             common.Address
+			}](filepath.Join(work, "refund-"+tc.name+".json"))
+			if err != nil || delta.ID != tc.id {
+				t.Fatal("refund balance sample differs from payment", tc.id, err)
+			}
+			source, err := tc.src.Client.TransactionReceipt(ctx, delta.SourceTransaction)
+			if err != nil || source.Status != types.ReceiptStatusSuccessful {
+				t.Fatal("missing source transfer", delta.SourceTransaction, err)
+			}
+			var matches int
+			for _, log := range source.Logs {
+				if log.Address != tc.outbox || len(log.Topics) < 2 || log.Topics[0] != bridge.MessageAppendedID || log.Topics[1] != tc.id {
+					continue
+				}
+				_, _, raw, err := bridge.DecodeAppendLog(tc.domain, log.Topics, log.Data)
+				if err != nil || !bytes.Equal(raw, candidate.Envelope) {
+					t.Fatal("indexed refund differs from source envelope", tc.id, err)
+				}
+				matches++
+			}
+			if matches != 1 {
+				t.Fatalf("found %d source append events for %s", matches, tc.id)
+			}
+			t.Logf("source transaction %s message %s", delta.SourceTransaction, tc.id)
+			recipient = delta.Recipient
 		}
 		for _, paid := range []bool{false, true} {
 			tc.src.Block = header.ParentHash
 			if paid {
-				tc.src.Block = tc.payment
+				tc.src.Block = tc.payment.BlockHash
 			}
-			observed, err := tc.dst.InspectRefund(ctx, tc.src, tc.direction, tc.id, candidate)
+			observed, err := tc.dst.InspectRefund(ctx, tc.src, tc.domain.Direction, tc.id, candidate)
 			if err != nil || observed.Paid != paid || observed.Terms.Amount.String() != tc.amount {
 				t.Fatal("wallet and historical refund state differ", tc.id, paid, observed, err)
 			}
+			if result.Kind == "asset" && recipient != observed.Terms.RefundRecipient {
+				t.Fatal("refund recipient differs from the balance sample", tc.id, recipient)
+			}
+			recipient = observed.Terms.RefundRecipient
 		}
-		t.Logf("refund %s destination %s payment %s amount %s unpaid -> paid", tc.id, tc.dst.Block, tc.payment, tc.amount)
+		tx, pending, err := tc.src.Client.TransactionByHash(ctx, tc.payment.TxHash)
+		if err != nil || pending || tx.To() == nil || *tx.To() != tc.src.Dispatcher || tc.payment.Status != types.ReceiptStatusSuccessful {
+			t.Fatal("missing successful refund transaction", tc.id, err)
+		}
+		// Re-execute the exact wallet calldata at the paid source block. Only a
+		// Dispatcher rejection proves that an unrelated RPC failure did not mask it.
+		_, err = tc.src.Client.CallContractAtHash(ctx, ethereum.CallMsg{To: tx.To(), Data: tx.Data(), Gas: tx.Gas()}, tc.payment.BlockHash)
+		data, ok := ethclient.RevertErrorData(err)
+		if !ok || !bytes.Equal(data, crypto.Keccak256([]byte("InvalidDelivery()"))[:4]) {
+			t.Fatalf("duplicate refund %s: %x %v", tc.id, data, err)
+		}
+		t.Logf("refund %s target %s entitlement tx %s parent %s paid block %s payment tx %s recipient %s amount %s unpaid -> paid duplicate rejected %x",
+			tc.id, tc.dst.Block, candidate.TransactionHash, header.ParentHash, tc.payment.BlockHash, tx.Hash(), recipient, tc.amount, data)
 	}
 }

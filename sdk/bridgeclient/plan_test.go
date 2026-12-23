@@ -17,6 +17,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/ethclient"
 	"github.com/ethereum/go-ethereum/rpc"
 
@@ -31,17 +32,26 @@ func TestAtomicLimits(t *testing.T) {
 		t.Fatal("lost Epoch or request order", parts, err)
 	}
 	for _, c := range []struct{ capacity, n, safe uint64 }{{1, 33, 32}, {300, 257, 256}} {
-		_, err := splitRanges([]Range{{0, c.n}}, c.capacity)
+		partial, err := splitRanges([]Range{{0, c.n}}, c.capacity)
 		var split *SplitRequired
-		if !errors.As(err, &split) || split.RangeIndex != 0 || split.Nonce != c.safe {
+		if len(partial) != 0 || !errors.As(err, &split) || split.RangeIndex != 0 || split.Nonce != c.safe {
 			t.Fatal("wrong split", err)
 		}
 		if _, err := splitRanges([]Range{{0, c.safe}}, c.capacity); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if _, err := splitRanges([]Range{{math.MaxUint64, 2}}, 3); err == nil {
-		t.Fatal("wrapped a nonce")
+	// The first unprocessed position belongs to the caller's input, even
+	// after the first input has been subdivided across multiple Epochs.
+	partial, err := splitRanges([]Range{{0, 31}, {80, 2}}, 1)
+	var split *SplitRequired
+	if len(partial) != 0 || !errors.As(err, &split) || split.RangeIndex != 1 || split.Nonce != 81 {
+		t.Fatal("wrong second-input split", err)
+	}
+	for _, invalid := range [][]Range{nil, {{0, 0}}, {{math.MaxUint64, 2}}} {
+		if _, err := splitRanges(invalid, 3); err == nil {
+			t.Fatal("accepted an empty or overflowing interval", invalid)
+		}
 	}
 }
 
@@ -112,10 +122,26 @@ func TestPinnedDeliveryPlan(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	mirror := func(broken bool) *url.URL {
+	type mirrorConfig struct{ corrupt, catalogOnly bool }
+	mirror := func(cfg mirrorConfig) *url.URL {
+		page := []byte(`{"rootRef":"` + v.Next.Hex() + `"}`)
+		digest := crypto.Keccak256Hash(page)
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			path := strings.TrimPrefix(r.URL.Path, "/")
-			if (strings.Contains(path, "root-evidence") && (!broken || strings.HasSuffix(path, ".bin"))) || strings.Contains(path, "accepted") {
+			if cfg.catalogOnly {
+				switch path {
+				case dir + "latest.json":
+					http.NotFound(w, r)
+					return
+				case dir + "roots/index.json":
+					_ = json.NewEncoder(w).Encode(map[string]common.Hash{"page": digest})
+					return
+				case dir + "roots/pages/" + digest.Hex() + ".json":
+					_, _ = w.Write(page)
+					return
+				}
+			}
+			if (strings.Contains(path, "root-evidence") && (!cfg.corrupt || strings.HasSuffix(path, ".bin"))) || strings.Contains(path, "accepted") {
 				t.Error("cache hit required evidence")
 			}
 			data, ok := v.Objects[path]
@@ -123,7 +149,9 @@ func TestPinnedDeliveryPlan(t *testing.T) {
 				http.NotFound(w, r)
 				return
 			}
-			if broken && strings.HasPrefix(path, "v1/rootrefs/") {
+			if cfg.corrupt && cfg.catalogOnly && path == dir+"messages/0" {
+				data = make([]byte, len(data))
+			} else if cfg.corrupt && !cfg.catalogOnly && strings.HasPrefix(path, "v1/rootrefs/") {
 				data = []byte{42}
 			}
 			_, _ = w.Write(data)
@@ -143,7 +171,7 @@ func TestPinnedDeliveryPlan(t *testing.T) {
 	}
 	view := &ExecutionView{el: ethclient.NewClient(rpc.DialInProc(server)), dispatcher: b.to, cut: settlementview.View{ExecutionHead: b.head}}
 	defer view.Close()
-	c := Client{Mirrors: []*url.URL{mirror(true), mirror(false)}, Limits: Limits{StaticRequests: 100, CatalogPages: 4, EnvelopeBytes: 1 << 20}}
+	c := Client{Mirrors: []*url.URL{mirror(mirrorConfig{corrupt: true}), mirror(mirrorConfig{})}, Limits: Limits{StaticRequests: 100, CatalogPages: 4, EnvelopeBytes: 1 << 20}}
 	plan := func(entry entryPoint, parts ...Range) (DeliveryPlan, error) {
 		return c.planAt(t.Context(), view, v.Source, 3, parts, b.payer, Terms{900000, big.NewInt(5), big.NewInt(2)}, entry)
 	}
@@ -166,7 +194,7 @@ func TestPinnedDeliveryPlan(t *testing.T) {
 	if hexutil.Encode(safe.Data[:4]) != "0x5eefba96" || hexutil.Encode(single.Data[:4]) != "0x9d576988" || !bytes.Equal(single.Data[4:], safe.Data[4:]) {
 		t.Fatal("wrong Generic call")
 	}
-	if _, err = plan(ordinary, Range{0, 1}, Range{0, 1}); err == nil || b.simulations != 3 {
+	if p, err := plan(ordinary, Range{0, 1}, Range{0, 1}); err == nil || len(p.Data) != 0 || b.simulations != 3 {
 		t.Fatal("simulated overlap")
 	}
 	b.revert = true
@@ -179,7 +207,23 @@ func TestPinnedDeliveryPlan(t *testing.T) {
 		t.Fatal("released reorged plan", err)
 	}
 	c.Limits.StaticRequests = 1
-	if _, err = plan(ordinary, Range{0, 1}); !errors.Is(err, errStaticLimit) {
+	if p, err := plan(ordinary, Range{0, 1}); !errors.Is(err, errStaticLimit) || len(p.Data) != 0 {
 		t.Fatal("mirror reset request budget", err)
+	}
+	// Each mirror needs a catalog page and a full Envelope. The first
+	// supplies corrupt bytes, so only a shared budget for both can succeed.
+	b.reorg = false
+	c.Mirrors = []*url.URL{mirror(mirrorConfig{corrupt: true, catalogOnly: true}), mirror(mirrorConfig{catalogOnly: true})}
+	one := int64(len(v.Objects[dir+"messages/0"]))
+	before := b.simulations
+	for _, limits := range []Limits{{100, 1, 2 * one}, {100, 2, one}} {
+		c.Limits = limits
+		if p, err := plan(ordinary, Range{0, 1}); err == nil || len(p.Data) != 0 || b.simulations != before {
+			t.Fatal("mirror reset shared limits", limits, err)
+		}
+	}
+	c.Limits = Limits{100, 2, 2 * one}
+	if p, err := plan(ordinary, Range{0, 1}); err != nil || !bytes.Equal(p.Data, single.Data) || b.simulations != before+1 || p.Ranges[0].AcceptedID != (common.Hash{}) {
+		t.Fatal("cache fallback at exact budget", err)
 	}
 }

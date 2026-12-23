@@ -536,10 +536,15 @@ contract GenericDeliveryTest is SignedTransaction {
         );
         aux[0] = firstLeaf;
         vm.etch(target, hex"5f5ffd");
+        vm.expectEmit(true, false, false, true, address(delivery));
+        emit MessageState.MessageExecuted(id, MessageState.Status.Failed);
         delivery.execute(r, raw, aux);
         assertEq(uint8(delivery.messageStatus(id)), uint8(MessageState.Status.Failed));
         assertEq(vm.load(address(delivery), entitlementSlot(id)), bytes32(0));
+        assertEq(delivery.earned(), 2 * fee);
+        vm.recordLogs();
         delivery.execute(r, raw, aux);
+        assertEq(vm.getRecordedLogs().length, 0);
         assertEq(delivery.earned(), source.locked());
     }
 }

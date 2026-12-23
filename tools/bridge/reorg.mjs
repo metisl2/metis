@@ -342,10 +342,30 @@ if (asset) {
   assert.equal(repeatReceipt.logs.length, 0);
   const afterRepeat = await observe();
   assert.deepEqual(afterRepeat, after);
+  // The transactions disappear with this branch. Receipts do not contain calldata.
+  const transactions = [];
+  for (const mined of [receipt, repeatReceipt]) {
+    const tx = await rpc("eth_getTransactionByHash", mined.transactionHash);
+    assert.equal(tx.hash, mined.transactionHash);
+    assert.equal(tx.blockHash, mined.blockHash);
+    assert.equal(tx.to.toLowerCase(), plan.to.toLowerCase());
+    assert.equal(tx.from.toLowerCase(), mined.from.toLowerCase());
+    assert.equal(tx.input, plan.data);
+    transactions.push(tx);
+  }
   await revert(snap);
   const afterRevert = await observe();
   assert.deepEqual(afterRevert, before);
-  assetBatch = { messageIDs, receipt, repeatReceipt, before, after, afterRepeat, afterRevert };
+  assetBatch = {
+    messageIDs,
+    transactions,
+    receipt,
+    repeatReceipt,
+    before,
+    after,
+    afterRepeat,
+    afterRevert,
+  };
 }
 // On a separate branch, activate V2 and V3 before the first use of the
 // already accepted V1 root. The original nine rollback observations below

@@ -116,8 +116,10 @@ go run ./cmd/metis-node replay signed --network "$work/source" --datadir "$work/
 if [[ $mode == bridge ]]; then
   go test -count=1 ./rpc -run '^TestArchived(FeeClaimWallet|BatchGasRollback|ProofDuringBudgetPause)$'
 else
-  go test -count=1 ./rpc -run '^TestArchivedRefundWallet$'
-  go test -count=1 ./sdk/bridgeclient -run '^TestArchivedEthereumRefund$'
+  go test -count=1 -v ./rpc -run '^TestArchivedRefundWallet$' | tee "$work/refund-wallet.log"
+  grep -q '^--- PASS: TestArchivedRefundWallet (' "$work/refund-wallet.log"
+  go test -count=1 -v ./sdk/bridgeclient -run '^TestArchivedEthereumRefund$' | tee "$work/refund-state.log"
+  grep -q '^--- PASS: TestArchivedEthereumRefund (' "$work/refund-state.log"
 fi
 cargo test --locked -p metis-execution-stf --test normal bridge_ranges -- --ignored
 bash tools/da/replay-finalized.sh "$work" "$last" "$work/da-recovered" > "$work/da-recovered.json"

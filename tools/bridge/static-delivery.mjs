@@ -18,11 +18,13 @@ import {
   parseEther,
   parseEventLogs,
   keccak256,
+  toHex,
 } from "viem";
 import { generatePrivateKey, privateKeyToAccount, mnemonicToAccount } from "viem/accounts";
 import {
   bridgeTreeID,
   discoverStaticBatch,
+  discoverStaticExecution,
   rootProofCodec,
   staticExecution,
 } from "@metisl2/sdk/static-execution";
@@ -158,10 +160,13 @@ async function compareGo(base, ref, tx, nonce = 0, width = 1) {
   assert.deepEqual(go.MessageIDs, canonicals.map(bridgeMessageID));
   return go.MessageIDs[0];
 }
+const terms = { gas: 5_000_000, maxFeePerGas: 10_000_000_000, maxPriorityFeePerGas: 1_000_000_000 };
 async function checkPublicPlan(base, tx, refs, ids, protectedData) {
   const input = "delivery-plan-" + range + ".json";
   save(input, {
     origin: base,
+    chainID: chain.id,
+    ...terms,
     payer: wallet.account.address,
     to: tx.to,
     data: tx.data,
@@ -176,7 +181,11 @@ async function checkPublicPlan(base, tx, refs, ids, protectedData) {
     ["test", "-count=1", "-v", "./sdk/bridgeclient", "-run", "^TestPublicDeliveryPlan$"],
     { env: { ...process.env, METIS_PLAN_INPUT: resolve(file(input)) } },
   );
-  assert.match(stdout, /--- PASS: TestPublicDeliveryPlan/);
+  writeFileSync(file("delivery-plan-" + range + ".log"), stdout);
+  for (const suffix of ["", "/replaced", "/reorg"]) {
+    assert(stdout.includes("--- PASS: TestPublicDeliveryPlan" + suffix + " ("), stdout);
+  }
+  if (range === "enabled") assert.match(stdout, /protected=true static requests=/);
 }
 const send = async (tx) => {
   assert.equal(tx.value, "0x0");
@@ -377,10 +386,54 @@ const protectedData = encodeFunctionData({
   functionName: "executeGenericOrRevert",
   args: decodeFunctionData({ abi, data: deliver.data }).args,
 });
-await withObjectFault(origin, missing(preferred), (base) =>
-  checkPublicPlan(base, deliver, [alt.rootRef], [messageID], protectedData),
-);
-const execution = await send(deliver);
+// The wallet signs only after rebuilding the plan on a fresh canonical view.
+const signing = await withObjectFault(origin, missing(preferred), async (base) => {
+  await checkPublicPlan(base, deliver, [alt.rootRef], [messageID], protectedData);
+  const block = await l1.getBlock({ blockTag: "latest" });
+  const fresh = await discoverStaticExecution(
+    new URL(base),
+    l1,
+    config,
+    { tree, epoch: 0n, nonce: 0n, width: 1n },
+    undefined,
+    block,
+  );
+  assert.equal(fresh.rootRef, alt.rootRef);
+  assert.equal(fresh.transactions.length, 1);
+  const [tx] = fresh.transactions;
+  assert.equal(tx.to.toLowerCase(), deliver.to.toLowerCase());
+  assert.equal(tx.data, deliver.data);
+  assert.equal(tx.value, 0n);
+  const call = {
+    from: wallet.account.address,
+    to: tx.to,
+    data: tx.data,
+    gas: toHex(terms.gas),
+    maxFeePerGas: toHex(terms.maxFeePerGas),
+    maxPriorityFeePerGas: toHex(terms.maxPriorityFeePerGas),
+  };
+  const at = { blockHash: block.hash, requireCanonical: true };
+  const result = await l1.request({ method: "eth_call", params: [call, at] });
+  return { call, at, result };
+});
+const execution = await send({
+  to: signing.call.to,
+  data: signing.call.data,
+  value: "0x0",
+  gas: BigInt(signing.call.gas),
+  maxFeePerGas: BigInt(signing.call.maxFeePerGas),
+  maxPriorityFeePerGas: BigInt(signing.call.maxPriorityFeePerGas),
+});
+const transaction = await l1.request({
+  method: "eth_getTransactionByHash",
+  params: [execution.transactionHash],
+});
+assert.equal(transaction.input, signing.call.data);
+assert.equal(transaction.from.toLowerCase(), signing.call.from.toLowerCase());
+assert.equal(transaction.to.toLowerCase(), signing.call.to.toLowerCase());
+for (const term of Object.keys(terms))
+  assert.equal(BigInt(transaction[term]), BigInt(signing.call[term]));
+save("delivery-signing.json", { ...signing, transaction });
 
 const { identity, digest, proof } = firstProof(execution, alt.rootIdentity);
 const [opening] = decodeAbiParameters(rootProofCodec, proof);

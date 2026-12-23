@@ -632,6 +632,11 @@ export async function assetStep({
     );
     assert.equal(refund.status, "eligible");
     assert.equal(refund.recipient.toLowerCase(), entitlement.refundRecipient.toLowerCase());
+    const principal = async () => ({
+      balance: await readL1Token(refund.recipient),
+      locked: await read(l1, "L1BridgeEscrow", cfg.l1Escrow, "lockedPrincipal", [l1Token]),
+    });
+    const before = native ? undefined : await principal();
     if (existsSync(file("browser-refunds"))) {
       const payment = browserRefund("e2m", msg.transactionHash, entitlement.messageID);
       assert.equal((await l1.waitForTransactionReceipt({ hash: payment.hash })).status, "success");
@@ -644,6 +649,18 @@ export async function assetStep({
       await read(l1, "L1BridgeDispatcher", cfg.l1Dispatcher, "refundPaid", [entitlement.messageID]),
       true,
     );
+    if (before) {
+      const after = await principal();
+      assert.equal(after.balance - before.balance, pending);
+      assert.equal(before.locked - after.locked, pending);
+      save("refund-ethereum.json", {
+        sourceTransaction: msg.transactionHash,
+        id: entitlement.messageID,
+        recipient: refund.recipient,
+        before,
+        after,
+      });
+    }
     const baseline = load(file("asset-locked.json"));
     const outstanding = delivered - returned;
     const fees = BigInt(baseline.fees);
@@ -715,6 +732,13 @@ export async function assetStep({
     const refund = cli("prepare-refund", "m2e", entitlement.messageID, originID, refundIndex());
     assert.equal(refund.status, "eligible");
     assert.equal(refund.recipient.toLowerCase(), entitlement.refundRecipient.toLowerCase());
+    assert.equal(refund.recipient.toLowerCase(), l2Refund.toLowerCase());
+    const beforeRefund = native
+      ? undefined
+      : {
+          balance: await readL2Token(l2Refund),
+          supply: await read(l2, "BridgedERC20", token, "totalSupply"),
+        };
     if (existsSync(file("browser-refunds"))) {
       const payment = browserRefund("m2e", msg.transactionHash, entitlement.messageID);
       const raw = await l2.request({
@@ -737,6 +761,9 @@ export async function assetStep({
     const beforeClaim = await read(l2, "L2BridgeETH", a.L2ETH, "balanceOf", [m.FeeLedgerOwner]);
     await sign(8, a.L2FeeLedger, calldata("L2FeeLedger", "claimAllETH", [m.FeeLedgerOwner]));
     save("asset-refund-l2.json", {
+      sourceTransaction: msg.transactionHash,
+      recipient: refund.recipient,
+      beforeRefund,
       messageID: entitlement.messageID,
       originID,
       originBlock: origin.blockNumber,
@@ -745,7 +772,9 @@ export async function assetStep({
     });
   } else if (action === "asset-audit") {
     const { id } = await accepted("asset-refunded");
-    const { messageID, earned, beforeClaim } = load(file("asset-refund-l2.json"));
+    const { messageID, earned, beforeClaim, beforeRefund, sourceTransaction, recipient } = load(
+      file("asset-refund-l2.json"),
+    );
     assert.equal(await read(l2, "L2FeeLedger", a.L2FeeLedger, "claimableETHWei"), 0n);
     assert.equal(
       await read(l2, "L2FeeLedger", a.L2FeeLedger, "totalClaimedETHWei"),
@@ -760,18 +789,29 @@ export async function assetStep({
       await read(l2, "L2BridgeDispatcher", a.L2BridgeDispatcher, "refundPaid", [messageID]),
       true,
     );
-    assert.equal(await readL2Token(l2Refund), BigInt(base.initialL2Refund) + pendingReturn);
+    const balance = await readL2Token(l2Refund);
+    assert.equal(balance, BigInt(base.initialL2Refund) + pendingReturn);
     const outstanding = delivered - returned;
-    if (metis)
+    if (metis) {
       assert.equal(
         await l2.getBalance({ address: a.L2NativeReserve }),
         BigInt(base.initialReserve) - outstanding,
       );
-    else
-      assert.equal(
-        await read(l2, "BridgedERC20", token, "totalSupply"),
-        BigInt(base.initialSupply) + outstanding + (eth ? BigInt(earned) : 0n),
-      );
+    } else {
+      const supply = await read(l2, "BridgedERC20", token, "totalSupply");
+      assert.equal(supply, BigInt(base.initialSupply) + outstanding + (eth ? BigInt(earned) : 0n));
+      if (!native) {
+        assert.equal(balance - BigInt(beforeRefund.balance), pendingReturn);
+        assert.equal(supply - BigInt(beforeRefund.supply), pendingReturn);
+        save("refund-metis.json", {
+          sourceTransaction,
+          id: messageID,
+          recipient,
+          before: beforeRefund,
+          after: { balance, supply },
+        });
+      }
+    }
     const sealedRoots = [];
     if (native) assert.equal(m.GenericBridge.EpochCapacity, 1);
     for (const [src, dst, outbox, dispatcher, domain, instance, srcABI, dstABI] of native
