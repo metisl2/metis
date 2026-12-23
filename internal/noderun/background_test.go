@@ -55,7 +55,7 @@ func TestLoadedGateway(t *testing.T) {
 	if err = s.openHost(cfg, dir); err != nil {
 		t.Fatal(err)
 	}
-	defer s.close()
+	defer s.shutdown(stop, nil)
 	if err = s.openRole(ctx, cfg, dir, img); err != nil {
 		t.Fatal(err)
 	}
@@ -65,7 +65,6 @@ func TestLoadedGateway(t *testing.T) {
 	if err = s.startExchange(ctx, cfg.exchange); err != nil {
 		t.Fatal(err)
 	}
-	defer func() { stop(); s.workers.Wait(); _ = s.mesh.Routing.Close() }()
 	s.handlers(ctx, true)
 	var clients []*p2p.Host
 	fixture := map[peer.ID]bool{}

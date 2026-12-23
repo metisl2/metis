@@ -35,11 +35,7 @@ func startSettlementRPC(t *testing.T, s *service, work, dir string) string {
 	t.Helper()
 	s.retention.SettlementRoute = filepath.Join(work, "route.json")
 	ctx, cancel := context.WithCancel(t.Context())
-	t.Cleanup(func() {
-		cancel()
-		s.workers.Wait()
-		s.close()
-	})
+	t.Cleanup(func() { s.shutdown(cancel, nil) })
 	if err := s.startL1Collection(ctx); err != nil {
 		t.Fatal(err)
 	}

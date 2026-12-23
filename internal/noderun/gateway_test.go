@@ -595,6 +595,8 @@ func TestGatewayInstallInvalidatesEarlierGatewayFailure(t *testing.T) {
 
 func TestShutdownDrainsInstallation(t *testing.T) {
 	local := serviceAtGenesis(t, testGenesis, "")
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
 	v, err := testkeys.Open(t.TempDir(), auctionFixtureKey(t, 1).Private, l1source.ArchivedFacts{})
 	if err != nil {
 		t.Fatal(err)
@@ -604,6 +606,7 @@ func TestShutdownDrainsInstallation(t *testing.T) {
 	started, drained := make(chan struct{}), make(chan error, 1)
 	waiter := make(chan error, 1)
 	go func() {
+		// The caller stays alive so only the coordinator can stop the download.
 		waiter <- local.pullStep(t.Context(), "source", parent, false, func(ctx context.Context, _ *historyStep) error {
 			close(started)
 			<-ctx.Done()
@@ -618,11 +621,14 @@ func TestShutdownDrainsInstallation(t *testing.T) {
 	}()
 	<-started
 	done := make(chan struct{})
-	go func() { local.close(); close(done) }()
+	go func() { local.shutdown(cancel, nil); close(done) }()
 	select {
 	case <-done:
 	case <-time.After(5 * time.Second):
 		t.Fatal("shutdown could not drain installer")
+	}
+	if ctx.Err() == nil {
+		t.Fatal("service context survived shutdown")
 	}
 	select {
 	case err := <-drained:

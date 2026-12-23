@@ -56,7 +56,7 @@ func TestAuctionPeer(t *testing.T) {
 	if err = s.openHost(cfg, dir); err != nil {
 		t.Fatal(err)
 	}
-	defer s.close()
+	defer s.shutdown(stop, nil)
 	if err = s.openRole(ctx, cfg, dir, img); err != nil {
 		t.Fatal(err)
 	}
@@ -65,13 +65,6 @@ func TestAuctionPeer(t *testing.T) {
 		if err := s.startExchange(ctx, cfg.exchange); err != nil {
 			t.Fatal(err)
 		}
-		defer func() {
-			stop()
-			s.workers.Wait()
-			if s.mesh != nil {
-				_ = s.mesh.Routing.Close()
-			}
-		}()
 	}
 	s.handlers(ctx, false)
 	marker := func(action string, h uint64) string { return filepath.Join(root, fmt.Sprintf("%s-%d", action, h)) }

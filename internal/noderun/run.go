@@ -92,8 +92,6 @@ func run(ctx context.Context, dir string, cfg *runtimeConfig, obs telemetry.Conf
 	}
 	n := chain.node
 	defer func() { _ = n.Close() }()
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
 	s := &service{
 		dataDir: dir, metrics: metrics, liveChain: chain, image: img,
 		role: cfg.Role, observer: cfg.Role == ObserverRole, syncMode: cfg.syncMode(),
@@ -112,7 +110,9 @@ func run(ctx context.Context, dir string, cfg *runtimeConfig, obs telemetry.Conf
 	if err := s.openHost(cfg, dir); err != nil {
 		return err
 	}
-	defer s.close()
+	ctx, cancel := context.WithCancel(ctx)
+	var closeListeners func()
+	defer func() { s.shutdown(cancel, closeListeners) }()
 	if err := s.configureL1References(cfg.MemberConfig, dir); err != nil {
 		return err
 	}
@@ -127,12 +127,6 @@ func run(ctx context.Context, dir string, cfg *runtimeConfig, obs telemetry.Conf
 		s.workers.Go(func() { s.pool.MonitorCapacity(ctx) })
 	}
 	gateway := cfg.Role == GatewayRole
-	defer func() {
-		if s.mesh != nil {
-			_ = s.mesh.Routing.Close()
-		}
-	}()
-	defer func() { cancel(); s.workers.Wait() }()
 	if err = s.startExchange(ctx, cfg.exchange); err != nil {
 		return err
 	}
@@ -149,16 +143,14 @@ func run(ctx context.Context, dir string, cfg *runtimeConfig, obs telemetry.Conf
 	s.servePublicKeys(ctx, s.mesh != nil)
 	s.workers.Go(func() { s.recoverReplayPublicKeys(ctx) })
 	s.startKeyReveals(ctx, s.mesh != nil)
-	closeListeners, err := s.serveNodeListeners(ctx, dir, cfg)
+	closeListeners, err = s.serveNodeListeners(ctx, dir, cfg)
 	if err != nil {
 		return err
 	}
-	defer closeListeners()
 	telemetry.Log(ctx, slog.LevelInfo, "node ready")
 	s.workers.Go(func() { s.maintainHistory(ctx) })
 	s.workers.Go(func() { s.maintainSignatureHistory(ctx) })
 	s.signalHistory()
-	defer func() { cancel(); s.stopDownloads() }()
 	if cfg.Role == ObserverRole {
 		<-ctx.Done()
 		return nil
@@ -433,8 +425,18 @@ func (s *service) stopDownloads() {
 	s.syncer.workers.Wait()
 }
 
-func (s *service) close() {
+// Stop new work and drain accepted requests and workers before releasing
+// the shared pool and signer. Startup can fail before listeners are bound.
+func (s *service) shutdown(cancel context.CancelFunc, closeListeners func()) {
+	cancel()
 	s.stopDownloads()
+	if closeListeners != nil {
+		closeListeners()
+	}
+	s.workers.Wait()
+	if s.mesh != nil {
+		_ = s.mesh.Routing.Close()
+	}
 	if s.settlement != nil {
 		_ = s.settlement.Close()
 	}
