@@ -47,15 +47,15 @@ func Read(ctx context.Context, path string, image *genesis.Image) (View, error) 
 		return cut, err
 	}
 	c := image.Commitments
-	genesisHead := protocol.Head{E: image.Execution.Number, BlockID: c.GenesisBlockID, ConsensusRoot: c.ConsensusStateRoot,
+	genesisAnchor := protocol.BlockAnchor{E: image.Execution.Number, BlockID: c.GenesisBlockID, ConsensusRoot: c.ConsensusStateRoot,
 		ExecutionHash: c.ExecutionBlockHash, ExecutionRoot: c.ExecutionStateRoot}
 	ref := l1source.Reference{BeaconURL: config.Beacon, ExecutionURL: config.Execution}
-	return ReadAt(ctx, r, ref, image.SourceAuthority(), genesisHead)
+	return ReadAt(ctx, r, ref, image.SourceAuthority(), genesisAnchor)
 }
 
 // ReadAt requires an independently approved identity, authority and Genesis.
 // Read additionally verifies a supplied route file against the selected image.
-func ReadAt(ctx context.Context, r Identity, ref l1source.Reference, authority l1source.Authority, genesisHead protocol.Head) (View, error) {
+func ReadAt(ctx context.Context, r Identity, ref l1source.Reference, authority l1source.Authority, genesisAnchor protocol.BlockAnchor) (View, error) {
 	var cut View
 	if ref.BeaconURL == "" || ref.ExecutionURL == "" {
 		return cut, errors.New("settlement route requires Beacon and Execution endpoints")
@@ -88,7 +88,7 @@ func ReadAt(ctx context.Context, r Identity, ref l1source.Reference, authority l
 	at := header.Hash()
 	var record checkpoint.VerifiedAccepted
 	var id common.Hash
-	readErr := r.verifySettlement(ctx, el, at, genesisHead)
+	readErr := r.verifySettlement(ctx, el, at, genesisAnchor)
 	if readErr == nil {
 		record, id, readErr = r.Latest(ctx, el, at)
 	}
@@ -104,11 +104,11 @@ func ReadAt(ctx context.Context, r Identity, ref l1source.Reference, authority l
 	if readErr != nil || err != nil {
 		return cut, errors.Join(readErr, err)
 	}
-	head := record.StateAnchor
-	if head.H == 0 {
-		head = genesisHead.Anchor(protocol.OutboxCheckpoint{})
+	anchor := record.StateAnchor
+	if anchor.H == 0 {
+		anchor = protocol.StateAnchor{BlockAnchor: genesisAnchor}
 	}
-	return View{header, r.AcceptedRoute, r.GenesisHash, chainID.String(), ref.ExecutionURL, head, record, id, r.FromBlock}, nil
+	return View{header, r.AcceptedRoute, r.GenesisHash, chainID.String(), ref.ExecutionURL, anchor, record, id, r.FromBlock}, nil
 }
 
 // Recheck distinguishes a proved absence from a failed RPC call. The stored

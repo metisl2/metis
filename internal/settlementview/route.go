@@ -78,9 +78,9 @@ func word(n uint64) (w common.Hash) {
 	return w
 }
 
-func (r Identity) Verify(ctx context.Context, el *ethclient.Client, h *types.Header, head protocol.Head) error {
+func (r Identity) Verify(ctx context.Context, el *ethclient.Client, h *types.Header, genesisAnchor protocol.BlockAnchor) error {
 	at := h.Hash()
-	if err := r.verifySettlement(ctx, el, at, head); err != nil {
+	if err := r.verifySettlement(ctx, el, at, genesisAnchor); err != nil {
 		return err
 	}
 	if err := verifyProxy(ctx, el, at, "registry", genesis.BridgeDeployment{Account: r.Registry, CodeHash: r.RegistryCodeHash}); err != nil {
@@ -138,12 +138,12 @@ func (c View) VerifyDispatcher(ctx context.Context, el *ethclient.Client, image 
 	return nil
 }
 
-func (r Identity) verifySettlement(ctx context.Context, el *ethclient.Client, at common.Hash, head protocol.Head) error {
+func (r Identity) verifySettlement(ctx context.Context, el *ethclient.Client, at common.Hash, genesisAnchor protocol.BlockAnchor) error {
 	if err := verifyProxy(ctx, el, at, "settlement", genesis.BridgeDeployment{Account: r.Address, CodeHash: r.ProxyCodeHash}); err != nil {
 		return err
 	}
 	anchor := make([]byte, 0, 4*common.HashLength)
-	for _, hash := range []common.Hash{head.BlockID, head.ConsensusRoot, head.ExecutionHash, head.ExecutionRoot} {
+	for _, hash := range []common.Hash{genesisAnchor.BlockID, genesisAnchor.ConsensusRoot, genesisAnchor.ExecutionHash, genesisAnchor.ExecutionRoot} {
 		anchor = append(anchor, hash[:]...)
 	}
 	for _, check := range []struct {

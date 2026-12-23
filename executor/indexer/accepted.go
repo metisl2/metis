@@ -39,10 +39,17 @@ func (s Snapshot) MatchFinalized(final l1sync.FinalizedAccepted) error {
 	return nil
 }
 
-// Accepted headers are traversed backwards before advancing a single cursor.
-// Their SSZ commitments authenticate intermediate heads the primary does not yet know.
-func acceptedHeaders(ctx context.Context, archive *gethrpc.Client, image *genesis.Image, base protocol.Head, target checkpoint.VerifiedAccepted) ([]protocol.Head, error) {
-	var reverse []protocol.Head
+// The ResultHeader binds these fields of the Outbox block. The EL header
+// supplies the execution height and state root, or the indexed parent does
+// for a CL-only block.
+type acceptedHeader struct {
+	height, time                          uint64
+	blockID, consensusRoot, executionHash common.Hash
+}
+
+// Authenticate the whole ancestry backwards before advancing the index.
+func acceptedHeaders(ctx context.Context, archive *gethrpc.Client, image *genesis.Image, base protocol.Head, target checkpoint.VerifiedAccepted) ([]acceptedHeader, error) {
+	var reverse []acceptedHeader
 	id := target.BlockID
 	instance := image.NetworkInstanceID()
 	for n := target.H; n > base.H; n-- {
@@ -63,15 +70,13 @@ func acceptedHeaders(ctx context.Context, archive *gethrpc.Client, image *genesi
 		if common.Hash(protocol.DeriveBlockID(protocol.HeaderRoot(r))) != id {
 			return nil, errors.New("wrong header in Accepted consensus ancestry")
 		}
-		h := protocol.Head{H: n, BlockID: id, ConsensusRoot: hdr.ConsensusRoot, ExecutionHash: hdr.ExecutionHash}
-		if n == target.H {
-			h.E, h.ExecutionRoot = target.E, target.ExecutionRoot
-			if target.BlockAnchor != h.BlockAnchor() {
-				return nil, errors.New("archive header differs from Accepted postAnchor")
-			}
+		if n == target.H && (hdr.ConsensusRoot != target.ConsensusRoot || hdr.ExecutionHash != target.ExecutionHash) {
+			return nil, errors.New("archive header differs from Accepted postAnchor")
 		}
-		h.Time = hdr.Time
-		reverse = append(reverse, h)
+		reverse = append(reverse, acceptedHeader{
+			height: n, time: hdr.Time, blockID: id,
+			consensusRoot: hdr.ConsensusRoot, executionHash: hdr.ExecutionHash,
+		})
 		id = hdr.ParentID
 	}
 	if id != base.BlockID {
@@ -113,33 +118,32 @@ func (x *Index) SyncAccepted(ctx context.Context, archive *gethrpc.Client, final
 	if err = x.checkMetisCursor(p); err != nil {
 		return p.Snapshot, err
 	}
-	heads, err := acceptedHeaders(ctx, archive, image, p.Head, target)
+	headers, err := acceptedHeaders(ctx, archive, image, p.Head, target)
 	if err != nil {
 		return p.Snapshot, err
 	}
-	return x.applyAcceptedRange(ctx, archive, p, heads, final)
+	return x.applyAcceptedRange(ctx, archive, p, headers, final)
 }
 
-func (x *Index) applyAcceptedRange(ctx context.Context, archive *gethrpc.Client, p position, heads []protocol.Head, final l1sync.FinalizedAccepted) (Snapshot, error) {
+func (x *Index) applyAcceptedRange(ctx context.Context, archive *gethrpc.Client, p position, headers []acceptedHeader, final l1sync.FinalizedAccepted) (Snapshot, error) {
 	source := metisSource(final.Image())
 	target := final.Record()
-	for i, h := range slices.Backward(heads) {
-		b, err := readOutboxBlock(ctx, archive, hexutil.Uint64(h.H))
+	for i, header := range slices.Backward(headers) {
+		b, err := readOutboxBlock(ctx, archive, hexutil.Uint64(header.height))
 		if err != nil {
 			return p.Snapshot, err
 		}
-		observed := b.Head
+		h := b.Head
+		if h.H != header.height || h.Time != header.time || h.BlockID != header.blockID ||
+			h.ConsensusRoot != header.consensusRoot || h.ExecutionHash != header.executionHash {
+			return p.Snapshot, errors.New("archive block differs from authenticated ancestry")
+		}
 		var expected *protocol.OutboxCheckpoint
 		if i == 0 {
+			if h.E != target.E || h.ExecutionRoot != target.ExecutionRoot {
+				return p.Snapshot, errors.New("archive execution differs from Accepted postAnchor")
+			}
 			expected = &target.Outbox
-		} else {
-			// Intermediate ResultHeaders commit to ExecutionHash. Compare only
-			// their fields here. apply checks the original E and ExecutionRoot
-			// against that hash's header or the unchanged CL-only parent.
-			observed.E, observed.ExecutionRoot = 0, common.Hash{}
-		}
-		if observed != h {
-			return p.Snapshot, errors.New("archive block differs from authenticated ancestry")
 		}
 		if err = x.apply(p, b, source, expected); err != nil {
 			return p.Snapshot, err

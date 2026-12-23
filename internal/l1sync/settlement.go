@@ -234,8 +234,8 @@ func (s *Sync) pollAccepted(ctx context.Context, el *ethclient.Client, finalized
 	if at.Number < s.route.FromBlock {
 		return s.setAccepted(at, nil, common.Hash{})
 	}
-	genesis := s.node.History().Records().GenesisHead()
-	if err := s.route.Verify(ctx, el, h, genesis); err != nil {
+	genesisAnchor := s.node.History().Records().GenesisHead().BlockAnchor()
+	if err := s.route.Verify(ctx, el, h, genesisAnchor); err != nil {
 		return errors.Join(err, s.discardOrphanedAccepted(ctx, el))
 	}
 	record, id, err := s.route.Latest(ctx, el, at.Hash)

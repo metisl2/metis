@@ -59,7 +59,11 @@ func (a alteredArchive) GetOutboxBlock(ctx context.Context, height hexutil.Uint6
 	err := a.source.CallContext(ctx, &b, "metis_getOutboxBlock", height)
 	if err == nil && b != nil && uint64(height) == a.height {
 		switch a.change {
-		case "execution":
+		case "time":
+			b.Head.Time++
+		case "execution height":
+			b.Head.E++
+		case "execution root":
 			b.Head.ExecutionRoot[0] ^= 1
 		case "checkpoint":
 			b.Requests = append(b.Requests, []byte{protocol.OutboxRequestType, 0})
@@ -161,9 +165,27 @@ func TestAcceptedAbovePrimary(t *testing.T) {
 	if ready, err := installedForLive(x, target); err != nil || ready {
 		t.Fatal("live Accepted crossed uninstalled history", ready, err)
 	}
-	for _, change := range []string{"ancestry", "execution", "checkpoint"} {
+	// The last parent can be NORMAL or CL-only. Check its EL fields
+	// independently of the final Accepted anchor.
+	parent := target.H - 1
+	for _, tc := range []struct {
+		change string
+		height uint64
+	}{
+		{"ancestry", target.H},
+		{"time", parent},
+		{"execution height", parent},
+		{"execution root", parent},
+		{"time", target.H},
+		{"execution height", target.H},
+		{"execution root", target.H},
+		{"checkpoint", target.H},
+	} {
+		if tc.height <= lagHead {
+			continue // A single-block gap has no intermediate height.
+		}
 		server := gethrpc.NewServer()
-		if err := server.RegisterName("metis", alteredArchive{archive, target.H, change}); err != nil {
+		if err := server.RegisterName("metis", alteredArchive{archive, tc.height, tc.change}); err != nil {
 			t.Fatal(err)
 		}
 		client := gethrpc.DialInProc(server)
@@ -171,14 +193,14 @@ func TestAcceptedAbovePrimary(t *testing.T) {
 		client.Close()
 		server.Stop()
 		if err == nil || errors.Is(err, l1source.ErrFinalityConflict) {
-			t.Fatalf("%s mismatch must fail without freezing publication: %v", change, err)
+			t.Fatalf("H%d %s mismatch must fail without freezing publication: %v", tc.height, tc.change, err)
 		}
-		missing := target.H
-		if change == "ancestry" {
+		missing := tc.height
+		if tc.change == "ancestry" {
 			missing = lagHead + 1
 		}
 		if _, err = x.At(missing); !errors.Is(err, pebble.ErrNotFound) {
-			t.Fatalf("%s: installed unauthenticated height %d: %v", change, missing, err)
+			t.Fatalf("%s: installed unauthenticated height %d: %v", tc.change, missing, err)
 		}
 	}
 	got, err := x.SyncAccepted(t.Context(), archive, final)

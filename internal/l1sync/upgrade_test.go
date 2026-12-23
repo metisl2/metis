@@ -218,7 +218,7 @@ func TestProxyUpgradeHistory(t *testing.T) {
 	if err != nil || view.Finalized == nil || *view.Finalized != n.Head() || view.FinalizedID != first.AcceptedID {
 		t.Fatalf("new node lost historical Accepted: %+v %v", view, err)
 	}
-	if err = r.Verify(ctx, el, history.Evidence.Header, n.History().Records().GenesisHead()); err != nil {
+	if err = r.Verify(ctx, el, history.Evidence.Header, n.History().Records().GenesisHead().BlockAnchor()); err != nil {
 		t.Fatal(err)
 	}
 	cut := settlementview.View{AcceptedRoute: r.AcceptedRoute, ExecutionHead: history.Evidence.Header}

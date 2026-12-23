@@ -43,8 +43,8 @@ func TestCanonicalSettlement(t *testing.T) {
 		facts[i] = common.Hash(vector.PublicValues[i*32 : (i+1)*32])
 	}
 	parent, post := facts[8:18], facts[18:]
-	head := func(anchor []common.Hash) protocol.Head {
-		return protocol.Head{H: anchor[0].Big().Uint64(), E: anchor[3].Big().Uint64(),
+	blockAnchor := func(anchor []common.Hash) protocol.BlockAnchor {
+		return protocol.BlockAnchor{H: anchor[0].Big().Uint64(), E: anchor[3].Big().Uint64(),
 			BlockID: anchor[1], ConsensusRoot: anchor[2], ExecutionHash: anchor[4], ExecutionRoot: anchor[5]}
 	}
 	encode := func(words ...common.Hash) hexutil.Bytes {
@@ -70,7 +70,7 @@ func TestCanonicalSettlement(t *testing.T) {
 	for _, c := range []struct {
 		name, fork, missingMethod                                       string
 		genesis, reorg, wrongChain, wrongCode, wrongRecord, wrongConfig bool
-		deploymentPending                                               bool
+		deploymentPending, wrongGenesis                                 bool
 		wantError                                                       string
 	}{
 		{name: "Genesis", fork: "fulu", genesis: true},
@@ -81,6 +81,7 @@ func TestCanonicalSettlement(t *testing.T) {
 		{name: "execution height temporarily missing", fork: "gloas", missingMethod: "eth_getBlockByNumber", wantError: "execution height unavailable"},
 		{name: "deployment not yet visible", fork: "gloas", deploymentPending: true, wantError: "settlement deployment is ahead"},
 		{name: "wrong chain", fork: "fulu", wrongChain: true, wantError: "chain ID"},
+		{name: "wrong Genesis execution root", fork: "fulu", wrongGenesis: true, wantError: "genesisAnchor()"},
 		{name: "wrong proxy runtime", fork: "fulu", wrongCode: true, wantError: "route code"},
 		{name: "substituted proof configuration", fork: "fulu", wrongConfig: true, wantError: "identity mismatch"},
 		{name: "wrong AcceptedID", fork: "fulu", wrongRecord: true, wantError: "identity mismatch"},
@@ -95,7 +96,7 @@ func TestCanonicalSettlement(t *testing.T) {
 				slot = 17
 			}
 			p := testL1Pair{chain: []*types.Header{g, h}, fork: replacement, version: c.fork, beaconHash: h.Hash(), beaconSlot: slot}
-			genesisHead := head(parent)
+			genesisAnchor := blockAnchor(parent)
 			var image *genesis.Image
 			if c.genesis {
 				// Exercise the route reader with an execution origin independent
@@ -115,7 +116,7 @@ func TestCanonicalSettlement(t *testing.T) {
 				p.chain[0] = evidence.ExecutionGenesis
 				r.GenesisHash, r.Network, r.OutboxDomain = authority.Genesis, image.NetworkInstanceID(), image.FrozenExecution().OutboxDomain
 				g := image.Commitments
-				genesisHead = protocol.Head{E: 41, BlockID: g.GenesisBlockID, ConsensusRoot: g.ConsensusStateRoot, ExecutionHash: g.ExecutionBlockHash, ExecutionRoot: g.ExecutionStateRoot}
+				genesisAnchor = protocol.BlockAnchor{E: 41, BlockID: g.GenesisBlockID, ConsensusRoot: g.ConsensusStateRoot, ExecutionHash: g.ExecutionBlockHash, ExecutionRoot: g.ExecutionStateRoot}
 			}
 			required := rpc.BlockNumberOrHashWithHash(h.Hash(), true)
 			p.rpcReply = func(req testRPCRequest) (any, bool) {
@@ -162,7 +163,11 @@ func TestCanonicalSettlement(t *testing.T) {
 				case matches("settlementInstance()"):
 					return encode(r.Instance), true
 				case matches("genesisAnchor()"):
-					return encode(genesisHead.BlockID, genesisHead.ConsensusRoot, genesisHead.ExecutionHash, genesisHead.ExecutionRoot), true
+					root := genesisAnchor.ExecutionRoot
+					if c.wrongGenesis {
+						root[0] ^= 1
+					}
+					return encode(genesisAnchor.BlockID, genesisAnchor.ConsensusRoot, genesisAnchor.ExecutionHash, root), true
 				case matches("latestAcceptedHeight()"):
 					if c.genesis {
 						return encode(common.Hash{}), true
@@ -202,7 +207,7 @@ func TestCanonicalSettlement(t *testing.T) {
 				}
 				got, err = settlementview.Read(t.Context(), file, image)
 			} else {
-				got, err = settlementview.ReadAt(t.Context(), r.Identity, ref, auth, genesisHead)
+				got, err = settlementview.ReadAt(t.Context(), r.Identity, ref, auth, genesisAnchor)
 			}
 			if c.wantError != "" {
 				if err == nil || !strings.Contains(err.Error(), c.wantError) ||
@@ -211,14 +216,14 @@ func TestCanonicalSettlement(t *testing.T) {
 				}
 				return
 			}
-			want := head(post)
+			want := blockAnchor(post)
 			if c.genesis {
-				want = genesisHead
+				want = genesisAnchor
 			}
 			if err == nil && !c.genesis && got.Accepted.ProofConfigHash != facts[2] {
 				t.Fatal("lost Accepted proof configuration", got.Accepted.ProofConfigHash)
 			}
-			if err != nil || got.Anchor.BlockAnchor != want.BlockAnchor() {
+			if err != nil || got.Anchor.BlockAnchor != want {
 				t.Fatalf("canonical anchor = %+v, %v; want %+v", got.Anchor, err, want)
 			}
 		})
