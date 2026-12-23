@@ -21,6 +21,7 @@ import (
 // it authenticates only the endpoint of the second: the manifests are installed,
 // recovered and released together, and neither is accepted alone.
 func TestFinalizedSettlementOfSeveralBatches(t *testing.T) {
+	t.Parallel()
 	src := archivedSourceDirectory(t)
 	img := testgenesis.ApprovedFrom(t, src)
 	path := t.TempDir()

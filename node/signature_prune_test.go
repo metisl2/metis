@@ -22,6 +22,7 @@ import (
 )
 
 func TestFinalizedSignaturePrune(t *testing.T) {
+	t.Parallel()
 	src := archivedSourceDirectory(t)
 	img := testgenesis.ApprovedFrom(t, src)
 	dir := t.TempDir()
@@ -192,6 +193,7 @@ func TestFinalizedSignaturePrune(t *testing.T) {
 // Interrupt the actual Pebble process, including the interval after Write
 // returns and before the explicit sync. Either durable outcome is valid there.
 func TestSignaturePruneCrash(t *testing.T) {
+	t.Parallel()
 	const childDir = "METIS_TEST_PRUNE_CRASH_DIR"
 	const exitAtBoundary = 84
 	dir := os.Getenv(childDir)
@@ -253,6 +255,7 @@ func TestSignaturePruneCrash(t *testing.T) {
 	}
 	for _, stage := range []string{"signature-prune-staged", "signature-prune-written", "signature-prune-synced"} {
 		t.Run(stage, func(t *testing.T) {
+			t.Parallel()
 			dir := t.TempDir()
 			n := installed(t, dir, img)
 			if err := n.ReplayDirectory(t.Context(), src, 3, nil); err != nil {

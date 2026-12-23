@@ -11,10 +11,8 @@ import (
 )
 
 func TestMigrationNodeStartup(t *testing.T) {
-	t.Chdir("..")
-	img, network := testgenesis.Migrated(t)
-	const artifacts = "../contracts/out"
-	cfg := Config{Network: network, Artifacts: artifacts, Listen: "/ip4/127.0.0.1/udp/0/quic-v1", AdminPort: 24910}
+	img, network := testgenesis.MigrationFrom(t, testRoot, "network")
+	cfg := Config{Network: network, Artifacts: developmentArtifacts, Listen: "/ip4/127.0.0.1/udp/0/quic-v1", AdminPort: 24910}
 	dir := t.TempDir()
 	start := func() error {
 		return RunObserver(t.Context(), dir, &cfg, telemetry.Config{})
@@ -32,7 +30,7 @@ func TestMigrationNodeStartup(t *testing.T) {
 	if err := o.Close(); err != nil {
 		t.Fatal(err)
 	}
-	nodeChain, _, err := openNodeWithMaterials(t.Context(), dir, network, artifacts)
+	nodeChain, _, err := openNodeWithMaterials(t.Context(), dir, network, developmentArtifacts)
 	if err != nil {
 		t.Fatal(err)
 	}

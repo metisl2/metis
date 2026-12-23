@@ -61,8 +61,7 @@ func TestSyncRetrySchedule(t *testing.T) {
 }
 
 func TestProgressRecovery(t *testing.T) {
-	t.Chdir("../..")
-	local := serviceAtGenesis(t, "spec/genesis", HistoryFull)
+	local := serviceAtGenesis(t, testGenesis, HistoryFull)
 	source := archivedServices(t, "normal")[0]
 	// Keep first-commit indexing outside the Status and retry budget.
 	waitForPathHistory(t, local)
@@ -124,10 +123,9 @@ func TestProgressRecovery(t *testing.T) {
 }
 
 func TestAdvancingSyncTarget(t *testing.T) {
-	t.Chdir("../..")
 	ctx := t.Context()
 	g := archivedServices(t, "consensus")[0]
-	local := serviceAtGenesis(t, "spec/genesis", "")
+	local := serviceAtGenesis(t, testGenesis, "")
 	info := peer.AddrInfo{ID: g.host.ID(), Addrs: g.host.Addrs()}
 	if err := local.host.Connect(ctx, info); err != nil {
 		t.Fatal(err)
@@ -176,10 +174,9 @@ func TestProgressDuringCircuitPreparation(t *testing.T) { progressDuringPreparat
 func TestSecondaryPathBeforeOpen(t *testing.T)          { progressDuringPreparation(t, true) }
 
 func progressDuringPreparation(t *testing.T, dual bool) {
-	t.Chdir("../..")
 	ctx := t.Context()
 	g := archivedServices(t, "consensus")[0]
-	local := serviceAtGenesis(t, "spec/genesis", "")
+	local := serviceAtGenesis(t, testGenesis, "")
 	local.role = ValidatorRole
 	info := peer.AddrInfo{ID: g.host.ID(), Addrs: g.host.Addrs()}
 	local.gateways = []peer.AddrInfo{info}
@@ -319,11 +316,10 @@ func progressDuringPreparation(t *testing.T, dual bool) {
 }
 
 func TestChangedFailedTarget(t *testing.T) {
-	t.Chdir("../..")
 	ctx := t.Context()
-	local := serviceAtGenesis(t, "spec/genesis", "")
+	local := serviceAtGenesis(t, testGenesis, "")
 	g := archivedServices(t, "consensus")[0]
-	stable := serviceAtGenesis(t, "spec/genesis", "")
+	stable := serviceAtGenesis(t, testGenesis, "")
 	q := newSyncSchedule()
 	join := func(s *service) peer.AddrInfo {
 		info := peer.AddrInfo{ID: s.host.ID(), Addrs: s.host.Addrs()}
@@ -394,11 +390,10 @@ func TestChangedFailedTarget(t *testing.T) {
 }
 
 func TestEvidenceSourceCapabilities(t *testing.T) {
-	t.Chdir("../..")
 	ctx := t.Context()
-	local := serviceAtGenesis(t, "spec/genesis", HistoryFull)
-	source := serviceAtGenesis(t, "spec/genesis", HistoryArchive)
-	tx := serviceAtGenesis(t, "spec/genesis", "")
+	local := serviceAtGenesis(t, testGenesis, HistoryFull)
+	source := serviceAtGenesis(t, testGenesis, HistoryArchive)
+	tx := serviceAtGenesis(t, testGenesis, "")
 	tx.host.Handle(p2p.TransactionInventory, func(peer.ID, []byte) ([]byte, error) { return nil, nil })
 	for _, s := range []*service{source, tx} {
 		if err := local.host.Connect(ctx, peer.AddrInfo{ID: s.host.ID(), Addrs: s.host.Addrs()}); err != nil {
@@ -460,11 +455,10 @@ func outboundCount(t *testing.T, n *telemetry.Node, method string) uint64 {
 }
 
 func TestProgressDuringBackoffBeforeOpen(t *testing.T) {
-	t.Chdir("../..")
 	ctx := t.Context()
-	local := serviceAtGenesis(t, "spec/genesis", "")
+	local := serviceAtGenesis(t, testGenesis, "")
 	g := archivedServices(t, "consensus")[0]
-	stable := serviceAtGenesis(t, "spec/genesis", "")
+	stable := serviceAtGenesis(t, testGenesis, "")
 	q := newSyncSchedule()
 	for _, s := range []*service{g, stable} {
 		local.gateways = append(local.gateways, peer.AddrInfo{ID: s.host.ID(), Addrs: s.host.Addrs()})
@@ -528,10 +522,9 @@ func TestOpenCatchUpDuringBackgroundReplay(t *testing.T) { backgroundOverlap(t, 
 func TestLateReplayConflict(t *testing.T)                { backgroundOverlap(t, "normal") }
 
 func backgroundOverlap(t *testing.T, archive string) {
-	t.Chdir("../..")
 	ctx := t.Context()
 	// Let the local history indexer initialize while building the two archives.
-	local := serviceAtGenesis(t, "spec/genesis", "")
+	local := serviceAtGenesis(t, testGenesis, "")
 	gs := archivedServices(t, archive, "consensus")
 	waitForPathHistory(t, local)
 	slow, fast := gs[0], gs[1]
@@ -619,10 +612,9 @@ func backgroundOverlap(t *testing.T, archive string) {
 }
 
 func TestSignedHeaderBeforeAnnouncement(t *testing.T) {
-	t.Chdir("../..")
 	ctx := t.Context()
-	local := serviceAtGenesis(t, "spec/genesis", HistoryFull)
-	behind := serviceAtGenesis(t, "spec/genesis", HistoryArchive)
+	local := serviceAtGenesis(t, testGenesis, HistoryFull)
+	behind := serviceAtGenesis(t, testGenesis, HistoryArchive)
 	ahead := archivedServices(t, "normal")[0]
 	waitForPathHistory(t, local)
 	for _, g := range []*service{behind, ahead} {
@@ -756,14 +748,13 @@ func TestFailedPublicationWithSecondaryLease(t *testing.T)         { publication
 func TestSameHeadPublicationRequiresLeasedConnection(t *testing.T) { publicationPaths(t, true) }
 
 func publicationFixture(t *testing.T) (*service, *service, consensus.RouteAuthority) {
-	t.Chdir("../..")
 	ctx := t.Context()
 	local := archivedServices(t, "consensus")[0]
 	first := local.node.RouteAuthority()
 	if err := local.bootstrap(ctx, unpackHistory(t, "consensus"), 2); err != nil {
 		t.Fatal(err)
 	}
-	g := serviceAtGenesis(t, "spec/genesis", "")
+	g := serviceAtGenesis(t, testGenesis, "")
 	info := peer.AddrInfo{ID: g.host.ID(), Addrs: g.host.Addrs()}
 	local.gateways = []peer.AddrInfo{info}
 	local.role = ValidatorRole
@@ -840,7 +831,6 @@ func publicationPaths(t *testing.T, sameHead bool) {
 }
 
 func TestSecondaryPathRetry(t *testing.T) {
-	t.Chdir("../..")
 	ctx := t.Context()
 	nodes := archivedServices(t, "consensus", "consensus")
 	local, g := nodes[0], nodes[1]
@@ -883,9 +873,8 @@ func TestSecondaryPathRetry(t *testing.T) {
 }
 
 func TestRangeHeaderObservationTriggersSourceFailover(t *testing.T) {
-	t.Chdir("../..")
 	ctx := t.Context()
-	local := serviceAtGenesis(t, "spec/genesis", HistoryFull)
+	local := serviceAtGenesis(t, testGenesis, HistoryFull)
 	waitForPathHistory(t, local)
 	local.headerWake = make(chan struct{}, 1)
 	nodes := archivedServices(t, "consensus", "consensus")
@@ -936,7 +925,6 @@ func TestRangeHeaderObservationTriggersSourceFailover(t *testing.T) {
 }
 
 func TestRestartRestoresObservedSyncTarget(t *testing.T) {
-	t.Chdir("../..")
 	ctx := t.Context()
 	dir := t.TempDir()
 	source := archivedServices(t, "consensus")[0]
@@ -944,7 +932,7 @@ func TestRestartRestoresObservedSyncTarget(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	nChain, _, err := openNodeWithMaterials(ctx, dir, "spec/genesis", developmentArtifacts)
+	nChain, _, err := openNodeWithMaterials(ctx, dir, testGenesis, developmentArtifacts)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -952,7 +940,7 @@ func TestRestartRestoresObservedSyncTarget(t *testing.T) {
 	if err = errors.Join(n.ObserveNextHeader(signed, nil), n.Close()); err != nil {
 		t.Fatal(err)
 	}
-	local := serviceAtDataDir(t, dir, "spec/genesis", HistoryFull)
+	local := serviceAtDataDir(t, dir, testGenesis, HistoryFull)
 	source.host.Update(local.node.RouteAuthority())
 	source.host.Handle(p2p.HeadersByRange, local.headerExchange().ServeRange)
 	id := source.host.ID()
@@ -973,6 +961,7 @@ func TestRestartRestoresObservedSyncTarget(t *testing.T) {
 }
 
 func TestFailedHigherPathDoesNotBlockLeasedPublication(t *testing.T) {
+	t.Parallel()
 	local, g, _ := publicationFixture(t)
 	info := local.gateways[0]
 	claim := local.node.RouteAuthority()
@@ -997,6 +986,7 @@ func TestFailedHigherPathDoesNotBlockLeasedPublication(t *testing.T) {
 }
 
 func TestSecondaryProgressPreservesPublicationBackoff(t *testing.T) {
+	t.Parallel()
 	local, g, first := publicationFixture(t)
 	info := local.gateways[0]
 	secondary := additionalProgressHost(t, local, g, g.node.RouteAuthority())
@@ -1024,6 +1014,7 @@ func TestSecondaryProgressPreservesPublicationBackoff(t *testing.T) {
 }
 
 func TestCancelledPublicationDoesNotGrantReadiness(t *testing.T) {
+	t.Parallel()
 	local, g, _ := publicationFixture(t)
 	info := local.gateways[0]
 	ctx, cancel := context.WithCancel(t.Context())
@@ -1049,6 +1040,7 @@ func TestCancelledPublicationDoesNotGrantReadiness(t *testing.T) {
 }
 
 func TestSecondaryProgressPreservesDownloadBackoff(t *testing.T) {
+	t.Parallel()
 	local, g, first := publicationFixture(t)
 	info := local.gateways[0]
 	claim := local.node.RouteAuthority()
@@ -1162,7 +1154,7 @@ func TestUnleasedGatewayProgressDuringBackoff(t *testing.T) {
 	local, stable, _ := publicationFixture(t)
 	stable.host.Update(local.node.RouteAuthority())
 	awaitRemoteHead(t, local.host, stable.host.ID(), local.commonHead())
-	g := serviceAtGenesis(t, "spec/genesis", "")
+	g := serviceAtGenesis(t, testGenesis, "")
 	info := peer.AddrInfo{ID: g.host.ID(), Addrs: g.host.Addrs()}
 	local.gateways = append(local.gateways, info)
 	claim := local.node.RouteAuthority()
@@ -1198,9 +1190,8 @@ func TestUnleasedGatewayProgressDuringBackoff(t *testing.T) {
 }
 
 func TestSlowProductionCheckPreservesDueRetry(t *testing.T) {
-	t.Chdir("../..")
 	ctx := t.Context()
-	local := serviceAtGenesis(t, "spec/genesis", "")
+	local := serviceAtGenesis(t, testGenesis, "")
 	g := archivedServices(t, "consensus")[0]
 	info := peer.AddrInfo{ID: g.host.ID(), Addrs: g.host.Addrs()}
 	if err := local.host.Connect(ctx, info); err != nil {
@@ -1239,7 +1230,6 @@ func TestSlowProductionCheckPreservesDueRetry(t *testing.T) {
 }
 
 func TestOverlapFailureDoesNotDelayFirstDownload(t *testing.T) {
-	t.Chdir("../..")
 	ctx := t.Context()
 	local := archivedServices(t, "consensus")[0]
 	claim := local.node.RouteAuthority()
@@ -1247,7 +1237,7 @@ func TestOverlapFailureDoesNotDelayFirstDownload(t *testing.T) {
 	if err := local.bootstrap(ctx, unpackHistory(t, "consensus"), 2); err != nil {
 		t.Fatal(err)
 	}
-	source := serviceAtGenesis(t, "spec/genesis", "")
+	source := serviceAtGenesis(t, testGenesis, "")
 	source.host.Update(claim)
 	info := peer.AddrInfo{ID: source.host.ID(), Addrs: source.host.Addrs()}
 	if err := local.host.Connect(ctx, info); err != nil {

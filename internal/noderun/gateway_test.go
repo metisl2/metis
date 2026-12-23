@@ -43,13 +43,12 @@ func startTestGateways(t *testing.T, s *service, route protocol.SignedRoute) {
 }
 
 func TestDedicatedHistoryAdmission(t *testing.T) {
-	t.Chdir("../..")
 	ctx, cancel := context.WithCancel(t.Context())
-	local := serviceAtGenesis(t, "spec/genesis", "")
+	local := serviceAtGenesis(t, testGenesis, "")
 	local.role, local.syncMode = GatewayRole, "dedicated"
 	defer func() { cancel(); local.workers.Wait() }()
-	pending := serviceAtGenesis(t, "spec/genesis", "")
-	equal := serviceAtGenesis(t, "spec/genesis", "")
+	pending := serviceAtGenesis(t, testGenesis, "")
+	equal := serviceAtGenesis(t, testGenesis, "")
 	ahead := archivedServices(t, "consensus")[0]
 	entered, release := make(chan struct{}), make(chan struct{})
 	notify := sync.OnceFunc(func() { close(entered) })
@@ -114,12 +113,11 @@ func TestDedicatedHistoryAdmission(t *testing.T) {
 }
 
 func TestGatewayLifecycle(t *testing.T) {
-	t.Chdir("../..")
 	ctx := t.Context()
-	local := serviceAtGenesis(t, "spec/genesis", "")
+	local := serviceAtGenesis(t, testGenesis, "")
 	local.role = ValidatorRole
 	a := archivedServices(t, "consensus")[0]
-	b := serviceAtGenesis(t, "spec/genesis", "")
+	b := serviceAtGenesis(t, testGenesis, "")
 	for _, g := range []*service{a, b} {
 		local.gateways = append(local.gateways, peer.AddrInfo{ID: g.host.ID(), Addrs: g.host.Addrs()})
 	}
@@ -234,7 +232,6 @@ func TestGatewayLifecycle(t *testing.T) {
 }
 
 func TestPendingAuctionStatus(t *testing.T) {
-	t.Chdir("../..")
 	for _, tc := range []struct {
 		purpose protocol.SigningPurpose
 		duty    string
@@ -243,7 +240,7 @@ func TestPendingAuctionStatus(t *testing.T) {
 		{protocol.SelectionSigning, "selection"},
 	} {
 		t.Run(tc.duty, func(t *testing.T) {
-			s := serviceAtGenesis(t, "spec/genesis", "")
+			s := serviceAtGenesis(t, testGenesis, "")
 			s.role = ValidatorRole
 			parent := s.node.Head()
 			anchor := s.image.Anchor()
@@ -284,7 +281,7 @@ func TestPendingAuctionStatus(t *testing.T) {
 			s.maintainGateways(t.Context(), newSyncSchedule())
 			check(s, "blocked", tc.duty)
 			if tc.purpose == protocol.SelectionSigning {
-				bidder := serviceAtGenesis(t, "spec/genesis", "")
+				bidder := serviceAtGenesis(t, testGenesis, "")
 				bidder.role, bidder.signer = SequencerRole, seq
 				bidder.maintainGateways(t.Context(), newSyncSchedule())
 				check(bidder, "blocked", "bid")
@@ -312,10 +309,9 @@ func TestPendingAuctionStatus(t *testing.T) {
 }
 
 func TestRecoverPersistedResultWithoutGatewayLease(t *testing.T) {
-	t.Chdir("../..")
 	dir, journal := t.TempDir(), t.TempDir()
 	ctx := t.Context()
-	nChain, img, err := openNodeWithMaterials(ctx, dir, "spec/genesis", developmentArtifacts)
+	nChain, img, err := openNodeWithMaterials(ctx, dir, testGenesis, developmentArtifacts)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -338,7 +334,7 @@ func TestRecoverPersistedResultWithoutGatewayLease(t *testing.T) {
 	}
 
 	// Restart after signing, before Import, with no Gateway available.
-	local := serviceAtDataDir(t, dir, "spec/genesis", "")
+	local := serviceAtDataDir(t, dir, testGenesis, "")
 	local.role = ValidatorRole
 	local.signer, err = testkeys.Open(journal, auctionFixtureKey(t, 1).Private, facts)
 	if err != nil {
@@ -439,10 +435,9 @@ func TestValidatorUsableGatewayPaths(t *testing.T) {
 }
 
 func TestRetiredValidatorClearsUsableGateways(t *testing.T) {
-	t.Chdir("../..")
 	ctx := t.Context()
-	local := serviceAtGenesis(t, "spec/genesis", "")
-	g := serviceAtGenesis(t, "spec/genesis", "")
+	local := serviceAtGenesis(t, testGenesis, "")
+	g := serviceAtGenesis(t, testGenesis, "")
 	records := testarchive.Records(t, validatorRotationHistory)
 	for _, s := range []*service{local, g} {
 		if err := s.node.Import(ctx, records[0]); err != nil {
@@ -508,7 +503,6 @@ func TestRetiredValidatorClearsUsableGateways(t *testing.T) {
 func TestGatewayInstallInvalidatesEarlierGatewayFailure(t *testing.T) {
 	for _, mode := range []string{"fresh", "backoff", "conflicting H3"} {
 		t.Run(mode, func(t *testing.T) {
-			t.Chdir("../..")
 			ctx := t.Context()
 			nodes := archivedServices(t, "consensus", "consensus", "consensus")
 			local, a, b := nodes[0], nodes[1], nodes[2]
@@ -600,8 +594,7 @@ func TestGatewayInstallInvalidatesEarlierGatewayFailure(t *testing.T) {
 }
 
 func TestShutdownDrainsInstallation(t *testing.T) {
-	t.Chdir("../..")
-	local := serviceAtGenesis(t, "spec/genesis", "")
+	local := serviceAtGenesis(t, testGenesis, "")
 	v, err := testkeys.Open(t.TempDir(), auctionFixtureKey(t, 1).Private, l1source.ArchivedFacts{})
 	if err != nil {
 		t.Fatal(err)

@@ -17,7 +17,7 @@ func TestPrepareObserverAddresses(t *testing.T) {
 	c := Config{
 		History: HistoryConfig{Mode: HistoryArchive}, Listen: "/ip6/::/udp/0/quic-v1",
 		Announce: "/dns4/node.example/udp/4100/quic-v1", TCPListen: "/ip4/127.0.0.1/tcp/0", TCPAnnounce: "/dns4/node.example/tcp/4200", AdminPort: 12345,
-		Network: "../../spec/genesis", Artifacts: "../../contracts/out",
+		Network: testGenesis, Artifacts: developmentArtifacts,
 	}
 	dir := filepath.Join(root, "archive")
 	o, err := PrepareObserver(dir, &c, false)
@@ -67,7 +67,7 @@ func TestPrepareObserverIdentity(t *testing.T) {
 	dir := t.TempDir()
 	cfg := Config{
 		Listen: "/ip4/127.0.0.1/udp/0/quic-v1", AdminPort: 24910,
-		Network: "../../spec/genesis", Artifacts: "../../contracts/out",
+		Network: testGenesis, Artifacts: developmentArtifacts,
 	}
 	invalid := cfg
 	invalid.Network = filepath.Join(dir, "missing")
@@ -138,10 +138,9 @@ func TestPrepareObserverIdentity(t *testing.T) {
 }
 
 func TestCheckInstalledGenesis(t *testing.T) {
-	t.Chdir("../..")
 	dir := t.TempDir()
 	cfg := Config{Listen: "/ip4/127.0.0.1/udp/0/quic-v1", AdminPort: 24910,
-		Network: "spec/genesis", Artifacts: developmentArtifacts, RPC: DefaultRPCConfig()}
+		Network: testGenesis, Artifacts: developmentArtifacts, RPC: DefaultRPCConfig()}
 	o, err := PrepareObserver(dir, &cfg, false)
 	if err != nil {
 		t.Fatal(err)

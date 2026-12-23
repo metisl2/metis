@@ -422,6 +422,7 @@ func TestHeadUpdateFanout(t *testing.T) {
 }
 
 func TestStatusSilentRefresh(t *testing.T) {
+	t.Parallel()
 	a, b := newTransportPeer(t), newTransportPeer(t)
 	dropped := make(chan struct{}, 1)
 	b.handleStream(t.Context(), headUpdate, nil, func(context.Context, network.Stream) error { signal(dropped); return errors.New("lost update") })

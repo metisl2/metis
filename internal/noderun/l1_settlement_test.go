@@ -66,7 +66,7 @@ func TestSettlementWithoutBlobAccess(t *testing.T) {
 	if work == "" {
 		t.Skip("requires live cross-fork settlement")
 	}
-	t.Chdir("../..")
+
 	source := filepath.Join(work, "source")
 	archive := serviceAtDataDir(t, filepath.Join(work, "producer"), source, HistoryArchive)
 	archive.handlers(t.Context(), false)
@@ -179,7 +179,7 @@ func TestLiveSettlementReorg(t *testing.T) {
 	if work == "" {
 		t.Skip("requires the live L1 reorg driver")
 	}
-	t.Chdir("../..")
+
 	dir := filepath.Join(work, "online")
 	full := serviceAtDataDir(t, dir, filepath.Join(work, "source"), HistoryFull)
 	if err := full.bootstrap(t.Context(), filepath.Join(work, "history"), 5); err != nil {

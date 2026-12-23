@@ -912,6 +912,7 @@ func TestNormalDuringSettlementBacklog(t *testing.T) {
 }
 
 func TestMaximumCountPenalty(t *testing.T) {
+	t.Parallel()
 	f := newRequestHistory(t, testgenesis.Approved(t))
 	admin, err := crypto.ToECDSA(common.LeftPadBytes([]byte{4}, 32))
 	if err != nil {
@@ -1162,6 +1163,7 @@ func TestExecutionBlockSize(t *testing.T) {
 // leaving E2 (and its requests) installed. Retire the signatures before
 // exporting the exact same conditional inputs consumed by the Rust STF.
 func TestPenaltyTransitionExport(t *testing.T) {
+	t.Parallel()
 	f := newOutboxHistory(t, false)
 	parent := f.n.CurrentArchiveCursor()
 	domain := f.n.frozen.OutboxDomain
@@ -1242,6 +1244,7 @@ func TestPenaltyTransitionExport(t *testing.T) {
 }
 
 func TestExecutionHashArchive(t *testing.T) {
+	t.Parallel()
 	f := newOutboxHistory(t, false)
 	cursor := f.n.CurrentArchiveCursor()
 	raw, err := protocol.MarshalSSZ(&protocol.CandidateInput{})

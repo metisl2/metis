@@ -1790,6 +1790,7 @@ func TestRecommittedBeneficiary(t *testing.T) {
 }
 
 func TestRetainedPenaltyArchive(t *testing.T) {
+	t.Parallel()
 	f := newRequestNodes(t, testgenesis.Approved(t))
 	for range 12 {
 		f.normal()
@@ -2137,6 +2138,7 @@ func TestReplayTransactionEnvelopes(t *testing.T) {
 }
 
 func TestFinalizedKeyRotationRecovery(t *testing.T) {
+	t.Parallel()
 	f := newRequestNodes(t, testgenesis.Approved(t))
 	next := validatorSigner(t, t.TempDir(), 7)
 	t.Cleanup(func() { _ = next.Close() })
@@ -2867,6 +2869,7 @@ func sameReplayBytes(input protocol.ReplayRecord, signed []byte) bool {
 }
 
 func TestBusinessRejectedKeyAvailability(t *testing.T) {
+	t.Parallel()
 	img, _ := auctionGenesis(t, 50)
 	f := newRequestNodes(t, img)
 	const sequence = protocol.MaxKeyRevealsPerCandidate

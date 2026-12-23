@@ -18,11 +18,13 @@ import (
 
 func Migrated(t testing.TB) (*genesis.Image, string) {
 	t.Helper()
-	return MigrationFrom(t, "../spec/testvectors/migration/network")
+	return MigrationFrom(t, "..", "network")
 }
 
-func MigrationFrom(t testing.TB, vector string) (*genesis.Image, string) {
+func MigrationFrom(t testing.TB, root, variant string) (*genesis.Image, string) {
 	t.Helper()
+	vector := filepath.Join(root, "spec/testvectors/migration", variant)
+	artifacts := filepath.Join(root, "contracts/out")
 	network := t.TempDir()
 	dest, err := os.OpenRoot(network)
 	if err != nil {
@@ -32,7 +34,7 @@ func MigrationFrom(t testing.TB, vector string) (*genesis.Image, string) {
 	for _, name := range []string{"manifest.json", "commitments.json", "state-delta.json", "source.l2state", "baseline.l2state", "authority.json", "evidence.json"} {
 		src := vector
 		if name == "authority.json" || name == "evidence.json" {
-			src = "../spec/genesis"
+			src = filepath.Join(root, "spec/genesis")
 		}
 		b, err := fs.ReadFile(os.DirFS(src), name)
 		if err != nil {
@@ -61,11 +63,11 @@ func MigrationFrom(t testing.TB, vector string) (*genesis.Image, string) {
 		t.Fatal(err)
 	}
 	published := filepath.Join(t.TempDir(), "network")
-	if err := genesis.PublishMigration(network, published, "../contracts/out"); err != nil {
+	if err := genesis.PublishMigration(network, published, artifacts); err != nil {
 		t.Fatal(err)
 	}
 	network = published
-	img, err := genesis.BuildApproved(network, "../contracts/out")
+	img, err := genesis.BuildApproved(network, artifacts)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -13,8 +13,10 @@ import (
 )
 
 func TestPartialPublicationRetry(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []string{"unchanged", "delayed announcement", "lease interruption"} {
 		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
 			local, g, first := publicationFixture(t)
 			info := local.gateways[0]
 			var h1, h2 atomic.Int32
@@ -63,6 +65,7 @@ func TestPartialPublicationRetry(t *testing.T) {
 }
 
 func TestDelayedHeadAfterCompletePublication(t *testing.T) {
+	t.Parallel()
 	local, g, first := publicationFixture(t)
 	info := local.gateways[0]
 	var calls atomic.Int32
@@ -87,6 +90,7 @@ func TestDelayedHeadAfterCompletePublication(t *testing.T) {
 }
 
 func TestChangedPrefixDoesNotReusePublication(t *testing.T) {
+	t.Parallel()
 	local, g, first := publicationFixture(t)
 	info := local.gateways[0]
 	var calls atomic.Int32

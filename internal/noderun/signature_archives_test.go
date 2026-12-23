@@ -33,8 +33,8 @@ import (
 )
 
 func TestIndependentSignatureArchiveRecovery(t *testing.T) {
-	t.Chdir("../..")
-	src := serviceAtGenesis(t, "spec/genesis", "")
+	t.Parallel()
+	src := serviceAtGenesis(t, testGenesis, "")
 	img := src.image
 	archiveFile, err := os.Open(validatorRotationHistory)
 	if err != nil {
@@ -226,7 +226,7 @@ func TestFinalizedArchiveMaintenance(t *testing.T) {
 	if fixture == "" {
 		t.Skip("requires archived Fulu/Gloas settlement fixture")
 	}
-	t.Chdir("../..")
+
 	ctx := t.Context()
 	route := filepath.Join(fixture, "route.json")
 	source := filepath.Join(fixture, "source")
@@ -432,8 +432,8 @@ func TestFinalizedArchiveMaintenance(t *testing.T) {
 // A settlement of two Batches is restored from an archive as a whole: both
 // Batches in order, to the endpoint of the Accepted record.
 func TestArchiveRecoveryOfSeveralBatches(t *testing.T) {
-	t.Chdir("../..")
-	src := serviceAtGenesis(t, "spec/genesis", "")
+	t.Parallel()
+	src := serviceAtGenesis(t, testGenesis, "")
 	img := src.image
 	records := testarchive.Records(t, validatorRotationHistory)
 	root := t.TempDir()
@@ -533,7 +533,7 @@ func TestFinalizedArchiveMaintenanceOfSeveralBatches(t *testing.T) {
 	if fixture == "" || target == "" {
 		t.Skip("requires an archived run with a settlement of several Batches")
 	}
-	t.Chdir("../..")
+
 	ctx := t.Context()
 	route := filepath.Join(fixture, "route.json")
 	history := filepath.Join(fixture, "history")

@@ -17,14 +17,13 @@ import (
 )
 
 func TestCommittedWaitsForUnsignedHistory(t *testing.T) {
-	t.Chdir("../..")
-	nChain, _, err := openNode(t.TempDir(), "spec/genesis")
+	nChain, _, err := openNode(t.TempDir(), testGenesis)
 	if err != nil {
 		t.Fatal(err)
 	}
 	n := nChain.node
 	t.Cleanup(func() { _ = n.Close() })
-	raw, err := os.ReadFile("spec/testvectors/normal.ssz")
+	raw, err := os.ReadFile(testVectors + "/normal.ssz")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -54,8 +53,7 @@ func TestCommittedWaitsForUnsignedHistory(t *testing.T) {
 }
 
 func TestPenaltyExportDuringCoordination(t *testing.T) {
-	t.Chdir("../..")
-	nChain, _, err := openNode(t.TempDir(), "spec/genesis")
+	nChain, _, err := openNode(t.TempDir(), testGenesis)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -94,8 +92,7 @@ func TestPenaltyExportDuringCoordination(t *testing.T) {
 }
 
 func TestAdminDuringProduction(t *testing.T) {
-	t.Chdir("../..")
-	s := serviceAtGenesis(t, "spec/genesis", "")
+	s := serviceAtGenesis(t, testGenesis, "")
 	s.role = ValidatorRole
 	s.syncMode = MemberConfig{Role: s.role}.syncMode()
 	m, err := telemetry.New(t.Context(), telemetry.Config{}, string(s.role), io.Discard)
@@ -131,7 +128,7 @@ func TestAdminDuringProduction(t *testing.T) {
 	}
 	for _, stage := range []string{"initial", "installed"} {
 		if stage == "installed" {
-			raw, err := os.ReadFile("spec/testvectors/normal.ssz")
+			raw, err := os.ReadFile(testVectors + "/normal.ssz")
 			if err != nil {
 				t.Fatal(err)
 			}

@@ -26,8 +26,7 @@ import (
 )
 
 func TestMetricsDuringProduction(t *testing.T) {
-	t.Chdir("../..")
-	s := serviceAtGenesis(t, "spec/genesis", "")
+	s := serviceAtGenesis(t, testGenesis, "")
 	n, err := telemetry.New(t.Context(), telemetry.Config{}, "validator", io.Discard)
 	if err != nil {
 		t.Fatal(err)
@@ -64,9 +63,8 @@ metis_signature_pruned_through_height 0
 }
 
 func TestNodeOperationTraces(t *testing.T) {
-	t.Chdir("../..")
 	remote := archivedServices(t, "normal")[0]
-	local := serviceAtGenesis(t, "spec/genesis", "")
+	local := serviceAtGenesis(t, testGenesis, "")
 	info := peer.AddrInfo{ID: remote.host.ID(), Addrs: remote.host.Addrs()}
 	if err := local.host.Connect(t.Context(), info); err != nil {
 		t.Fatal(err)
@@ -143,8 +141,7 @@ func TestNodeOperationTraces(t *testing.T) {
 }
 
 func TestSignedOpenJailGauges(t *testing.T) {
-	t.Chdir("../..")
-	s := serviceAtGenesis(t, "spec/genesis", "")
+	s := serviceAtGenesis(t, testGenesis, "")
 	var logs bytes.Buffer
 	n, err := telemetry.New(t.Context(), telemetry.Config{}, "relay", &logs)
 	if err != nil {

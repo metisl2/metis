@@ -16,8 +16,7 @@ import (
 )
 
 func TestOperatorRotationJournal(t *testing.T) {
-	t.Chdir("../..")
-	s := serviceAtGenesis(t, "spec/genesis", "")
+	s := serviceAtGenesis(t, testGenesis, "")
 	dir := s.dataDir
 	passwordFile := "operator.password"
 	password := []byte("test")

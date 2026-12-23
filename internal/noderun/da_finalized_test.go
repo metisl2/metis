@@ -27,7 +27,7 @@ func TestDAFinalizedObserver(t *testing.T) {
 	if work == "" {
 		t.Skip("requires the live publication driver")
 	}
-	t.Chdir("../..")
+
 	dir := filepath.Join(work, "node")
 	s := serviceAtDataDir(t, dir, filepath.Join(work, "source"), HistoryFull)
 	if err := s.bootstrap(t.Context(), filepath.Join(work, "history"), 5); err != nil {
@@ -79,7 +79,7 @@ func TestDAFinalizedColdPrefix(t *testing.T) {
 	if work == "" {
 		t.Skip("requires early H3-H5 publication")
 	}
-	t.Chdir("../..")
+
 	dir := t.TempDir()
 	a, b, err := l1source.ReadReferences(filepath.Join(work, "sources.json"))
 	if err != nil {
@@ -188,7 +188,7 @@ func TestIndexedProducer(t *testing.T) {
 	if work == "" {
 		t.Skip("requires indexed-live.sh")
 	}
-	t.Chdir("../..")
+
 	s := serviceAtDataDir(t, filepath.Join(work, "producer"), filepath.Join(work, "source"), HistoryFull)
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /committed/{height}", func(w http.ResponseWriter, r *http.Request) {

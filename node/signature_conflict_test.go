@@ -16,6 +16,7 @@ import (
 )
 
 func TestOverlappingSignatureConflict(t *testing.T) {
+	t.Parallel()
 	src := archivedSourceDirectory(t)
 	img := testgenesis.ApprovedFrom(t, src)
 	native := installed(t, t.TempDir(), img)

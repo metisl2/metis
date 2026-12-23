@@ -32,7 +32,7 @@ import (
 
 // The two archives contain different signed results for H1 on the same Genesis.
 func TestSyncForkEvidence(t *testing.T) {
-	t.Chdir("../..")
+	t.Parallel()
 	nodes := archivedServices(t, "consensus", "normal", "normal")
 	remote := nodes[0]
 	info := peer.AddrInfo{ID: remote.host.ID(), Addrs: remote.host.Addrs()}
@@ -74,7 +74,7 @@ func TestSyncForkEvidence(t *testing.T) {
 func unpackHistory(t *testing.T, archive string) string {
 	t.Helper()
 	dir := t.TempDir()
-	testarchive.Extract(t, "spec/testvectors/"+archive+"-history.tar.gz", dir)
+	testarchive.Extract(t, testVectors+"/"+archive+"-history.tar.gz", dir)
 	return dir
 }
 
@@ -83,7 +83,7 @@ func archivedServices(t *testing.T, archives ...string) []*service {
 	t.Helper()
 	nodes := make([]*service, len(archives))
 	for i := range nodes {
-		nodes[i] = serviceAtGenesis(t, "spec/genesis", "")
+		nodes[i] = serviceAtGenesis(t, testGenesis, "")
 	}
 	for i, s := range nodes {
 		if err := s.bootstrap(t.Context(), unpackHistory(t, archives[i]), 1); err != nil {
@@ -126,7 +126,7 @@ func serviceAtDataDir(t *testing.T, dir, sourceDir, mode string) *service {
 }
 
 func TestOpenCatchesUpThroughSecondGateway(t *testing.T) {
-	t.Chdir("../..")
+	t.Parallel()
 	peersAtHeightOne := archivedServices(t, "consensus", "consensus", "consensus")
 	local := peersAtHeightOne[0]
 	first := peersAtHeightOne[1]
@@ -158,7 +158,7 @@ func TestOpenCatchesUpThroughSecondGateway(t *testing.T) {
 }
 
 func TestValidatorPublishesPrunedHistory(t *testing.T) {
-	t.Chdir("../..")
+	t.Parallel()
 	nodes := archivedServices(t, "consensus", "consensus", "consensus")
 	validator, gateway := nodes[0], nodes[1]
 	key, err := crypto.ToECDSA(common.LeftPadBytes([]byte{1}, 32))
@@ -224,7 +224,7 @@ func TestValidatorPublishesPrunedHistory(t *testing.T) {
 }
 
 func TestCrossNetworkHistory(t *testing.T) {
-	t.Chdir("../..")
+	t.Parallel()
 	source := unpackHistory(t, "source")
 	local := serviceAtGenesis(t, source, HistoryFull)
 	remote := serviceAtGenesis(t, source, HistoryArchive)
@@ -297,8 +297,7 @@ func TestCrossNetworkHistory(t *testing.T) {
 }
 
 func TestOperatorRouteRenewal(t *testing.T) {
-	t.Chdir("../..")
-	s := serviceAtGenesis(t, "spec/genesis", "")
+	s := serviceAtGenesis(t, testGenesis, "")
 	key, err := crypto.GenerateKey()
 	if err != nil {
 		t.Fatal(err)
@@ -368,11 +367,10 @@ func TestBackgroundOpenBid(t *testing.T) {
 }
 
 func testSlowOpen(t *testing.T, relayed bool, mode string) {
-	t.Chdir("../..")
 	ctx := t.Context()
 	nodes := archivedServices(t, "consensus", "consensus")
 	first, second := nodes[0], nodes[1]
-	local := serviceAtGenesis(t, "spec/genesis", "")
+	local := serviceAtGenesis(t, testGenesis, "")
 	local.role = SequencerRole
 	waitForPathHistory(t, local)
 	release, started := make(chan struct{}), make(chan struct{}, 1)

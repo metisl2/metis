@@ -99,7 +99,6 @@ func historicalValidatorRoute(t *testing.T, open protocol.Open, id peer.ID) prot
 }
 
 func TestHistoryFallback(t *testing.T) {
-	t.Chdir("../..")
 	source := archivedServices(t, "consensus")[0]
 	source.host.Handle(p2p.HeadersByRange, source.headerExchange().ServeRange)
 	info := peer.AddrInfo{ID: source.host.ID(), Addrs: source.host.Addrs()}
@@ -126,7 +125,7 @@ func TestHistoryFallback(t *testing.T) {
 			if mode == "public" {
 				history = HistoryFull
 			}
-			local := serviceAtGenesis(t, "spec/genesis", history)
+			local := serviceAtGenesis(t, testGenesis, history)
 			ctx := t.Context()
 			metrics, err := telemetry.New(ctx, telemetry.Config{}, mode, io.Discard)
 			if err != nil {
@@ -193,8 +192,8 @@ func TestHistoryFallback(t *testing.T) {
 }
 
 func TestPublicHistorySources(t *testing.T) {
-	t.Chdir("../..")
-	local := serviceAtGenesis(t, "spec/genesis", HistoryFull)
+	t.Parallel()
+	local := serviceAtGenesis(t, testGenesis, HistoryFull)
 	peersAtHeightOne := archivedServices(t, "consensus", "consensus", "normal")
 	source := peersAtHeightOne[0]
 	id := source.host.ID()
@@ -203,7 +202,14 @@ func TestPublicHistorySources(t *testing.T) {
 		t.Fatal(err)
 	}
 	awaitRemoteHead(t, local.host, id, source.commonHead())
-	local.syncSources(t.Context(), []peer.ID{id}, newSyncSchedule())
+	// Cancelling the fetch must leave the same source eligible for immediate retry.
+	q := newSyncSchedule()
+	cancelled, cancel := context.WithCancel(t.Context())
+	cancel()
+	if got := local.syncFrom(cancelled, id, q); got.State != waitingSource || local.commonHead().H != 0 || q.retry() != nil {
+		t.Fatalf("cancelled history fetch changed the head or delayed retry: %+v", got)
+	}
+	local.syncSources(t.Context(), []peer.ID{id}, q)
 	before := local.node.Head()
 	if before != source.node.Head() || local.evidence.FirstSource != id.String() || local.evidence.FirstSourceThrough != 1 {
 		t.Fatal("Full did not install H1 from the first source")
@@ -339,7 +345,6 @@ func TestPublicHistorySources(t *testing.T) {
 }
 
 func TestSubmitAndInventory(t *testing.T) {
-	t.Chdir("../..")
 	peersAtHeightOne := archivedServices(t, "consensus", "consensus")
 	receiver := peersAtHeightOne[0]
 	sender := peersAtHeightOne[1]
@@ -353,7 +358,7 @@ func TestSubmitAndInventory(t *testing.T) {
 	v, err := jsonfile.Read[struct {
 		Envelope        string
 		TransactionHash common.Hash
-	}]("spec/testvectors/public-wire.json")
+	}](testVectors + "/public-wire.json")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -399,7 +404,6 @@ func TestSubmitAndInventory(t *testing.T) {
 }
 
 func TestInstalledHeaderAnnouncement(t *testing.T) {
-	t.Chdir("../..")
 	peersAtHeightOne := archivedServices(t, "consensus", "normal")
 	local := peersAtHeightOne[0]
 	fork := peersAtHeightOne[1]
@@ -436,7 +440,7 @@ func TestInstalledHeaderAnnouncement(t *testing.T) {
 }
 
 func TestPublicGossipAdmission(t *testing.T) {
-	t.Chdir("../..")
+	t.Parallel()
 	s := archivedServices(t, "consensus")[0]
 	pool, err := txpool.New(s.node.InstalledView, nil)
 	if err != nil {
@@ -444,7 +448,7 @@ func TestPublicGossipAdmission(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = pool.Close() })
 	s.pool = pool
-	v, err := jsonfile.Read[struct{ Envelope string }]("spec/testvectors/public-wire.json")
+	v, err := jsonfile.Read[struct{ Envelope string }](testVectors + "/public-wire.json")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -494,7 +498,6 @@ func TestPublicGossipAdmission(t *testing.T) {
 }
 
 func TestInventoryBudgetCursor(t *testing.T) {
-	t.Chdir("../..")
 	peersAtHeightOne := archivedServices(t, "consensus", "consensus")
 	local := peersAtHeightOne[0]
 	pool, err := txpool.New(local.node.InstalledView, nil)
@@ -513,7 +516,7 @@ func TestInventoryBudgetCursor(t *testing.T) {
 	v, err := jsonfile.Read[struct {
 		Envelope        string
 		TransactionHash common.Hash
-	}]("spec/testvectors/public-wire.json")
+	}](testVectors + "/public-wire.json")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -574,7 +577,7 @@ func TestInventoryBudgetCursor(t *testing.T) {
 }
 
 func TestPublicInventorySources(t *testing.T) {
-	t.Chdir("../..")
+	t.Parallel()
 	peersAtHeightOne := archivedServices(t, "consensus", "consensus", "consensus")
 	local := peersAtHeightOne[0]
 	seed := peersAtHeightOne[1]
@@ -684,7 +687,6 @@ func TestPublicInventorySources(t *testing.T) {
 }
 
 func TestActiveObjectsAtInstalledParent(t *testing.T) {
-	t.Chdir("../..")
 	peersAtHeightOne := archivedServices(t, "consensus", "consensus", "consensus")
 	s := peersAtHeightOne[0]
 	parent := s.node.Head()
@@ -872,13 +874,12 @@ func TestActiveObjectsAtInstalledParent(t *testing.T) {
 	}
 }
 
-const validatorRotationHistory = "spec/testvectors/requests/TestOperatorRotation.json"
+const validatorRotationHistory = testVectors + "/requests/TestOperatorRotation.json"
 
 func TestGatewayPullsValidatorRotation(t *testing.T) {
-	t.Chdir("../..")
 	ctx := t.Context()
 	records := testarchive.Records(t, validatorRotationHistory)
-	source := serviceAtGenesis(t, "spec/genesis", "")
+	source := serviceAtGenesis(t, testGenesis, "")
 	for _, raw := range records[:2] {
 		if err := source.node.Import(ctx, raw); err != nil {
 			t.Fatal(err)
@@ -891,7 +892,7 @@ func TestGatewayPullsValidatorRotation(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			// B was stopped before the H2 rotation. Only A serves the missing record.
 			dir := t.TempDir()
-			stopped := serviceAtDataDir(t, dir, "spec/genesis", "")
+			stopped := serviceAtDataDir(t, dir, testGenesis, "")
 			if err := stopped.node.Import(ctx, records[0]); err != nil {
 				t.Fatal(err)
 			}
@@ -901,7 +902,7 @@ func TestGatewayPullsValidatorRotation(t *testing.T) {
 			if err := stopped.host.Close(); err != nil {
 				t.Fatal(err)
 			}
-			b := serviceAtDataDir(t, dir, "spec/genesis", "")
+			b := serviceAtDataDir(t, dir, testGenesis, "")
 			old := b.node.RouteAuthority().Validator
 			b.historyWake = make(chan struct{}, 1)
 			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
@@ -968,7 +969,6 @@ func TestGatewayPullsValidatorRotation(t *testing.T) {
 }
 
 func TestDelayedNoticeAfterValidatorRotation(t *testing.T) {
-	t.Chdir("../..")
 	records := testarchive.Records(t, validatorRotationHistory)
 	record, err := protocol.DecodeRecord(records[1])
 	if err != nil {
@@ -982,7 +982,7 @@ func TestDelayedNoticeAfterValidatorRotation(t *testing.T) {
 	}
 	for _, path := range []string{"direct selection", "gateway publication", "late Open", "late Selection"} {
 		t.Run(path, func(t *testing.T) {
-			s := serviceAtGenesis(t, "spec/genesis", "")
+			s := serviceAtGenesis(t, testGenesis, "")
 			for _, raw := range records[:2] {
 				if err := s.node.Import(t.Context(), raw); err != nil {
 					t.Fatal(err)
@@ -1035,7 +1035,6 @@ func TestDelayedNoticeAfterValidatorRotation(t *testing.T) {
 }
 
 func TestDelayedOpenGossipAfterResult(t *testing.T) {
-	t.Chdir("../..")
 	ctx := t.Context()
 	nodes := archivedServices(t, "consensus", "consensus")
 	relay, installed := nodes[0], nodes[1]
@@ -1087,7 +1086,6 @@ func TestDelayedOpenGossipAfterResult(t *testing.T) {
 }
 
 func TestDelayedNoticeGossipAfterResult(t *testing.T) {
-	t.Chdir("../..")
 	nodes := archivedServices(t, "consensus", "consensus")
 	gateway, downstream := nodes[0], nodes[1]
 	raw, err := os.ReadFile(filepath.Join(unpackHistory(t, "consensus"), "2.ssz"))
@@ -1144,9 +1142,8 @@ func TestDelayedNoticeGossipAfterResult(t *testing.T) {
 }
 
 func TestRangeCatchUpDoesNotTriggerInventoryFanout(t *testing.T) {
-	t.Chdir("../..")
 	ctx := t.Context()
-	local := serviceAtGenesis(t, "spec/genesis", HistoryFull)
+	local := serviceAtGenesis(t, testGenesis, HistoryFull)
 	waitForPathHistory(t, local)
 	local.headerWake = make(chan struct{}, 1)
 	local.inventoryWake = make(chan struct{}, 1)
@@ -1213,7 +1210,6 @@ func TestRangeCatchUpDoesNotTriggerInventoryFanout(t *testing.T) {
 }
 
 func TestPublicSecondaryCommitmentAfterPage(t *testing.T) {
-	t.Chdir("../..")
 	ctx := t.Context()
 	nodes := archivedServices(t, "consensus", "consensus")
 	local, source := nodes[0], nodes[1]
@@ -1254,7 +1250,6 @@ func TestPublicSecondaryCommitmentAfterPage(t *testing.T) {
 }
 
 func TestPublicReplacementDuringBackoff(t *testing.T) {
-	t.Chdir("../..")
 	ctx := t.Context()
 	nodes := archivedServices(t, "consensus", "consensus")
 	local, source := nodes[0], nodes[1]
@@ -1312,10 +1307,10 @@ type mismatchScenario struct {
 
 func preferredMismatch(t *testing.T, scenario mismatchScenario) {
 	t.Helper()
-	t.Chdir("../..")
+
 	ctx := t.Context()
 	local := archivedServices(t, "consensus")[0]
-	source := serviceAtGenesis(t, "spec/genesis", "")
+	source := serviceAtGenesis(t, testGenesis, "")
 	id := source.host.ID()
 	low := source.node.RouteAuthority()
 	high := low
@@ -1425,14 +1420,13 @@ func TestHistoricalComparisonCache(t *testing.T) {
 // Hold a reply on a real libp2p stream. A different peer's header range and
 // the local GossipSub header publisher must each progress before release.
 func TestPublicWorkIsolation(t *testing.T) {
-	t.Chdir("../..")
-	local := serviceAtGenesis(t, "spec/genesis", HistoryFull)
+	local := serviceAtGenesis(t, testGenesis, HistoryFull)
 	local.role = ObserverRole
 	var installs atomic.Int32
 	local.node.OnExecutionHead = func(_, _ uint64) { installs.Add(1) }
 	local.historyWake = make(chan struct{}, 1)
 	waitForPathHistory(t, local)
-	slow := serviceAtGenesis(t, "spec/genesis", "")
+	slow := serviceAtGenesis(t, testGenesis, "")
 	history := archivedServices(t, "consensus")[0]
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
@@ -1579,10 +1573,9 @@ func TestPublicWorkIsolation(t *testing.T) {
 // A pending Status handshake cannot be a history source. Other admitted
 // candidates remain usable even if the first configured peer is still dialing.
 func TestHistoryDuringSeedAdmission(t *testing.T) {
-	t.Chdir("../..")
-	local := serviceAtGenesis(t, "spec/genesis", HistoryFull)
-	seed := serviceAtGenesis(t, "spec/genesis", "")
-	ready := serviceAtGenesis(t, "spec/genesis", "")
+	local := serviceAtGenesis(t, testGenesis, HistoryFull)
+	seed := serviceAtGenesis(t, testGenesis, "")
+	ready := serviceAtGenesis(t, testGenesis, "")
 	ctx := t.Context()
 	entered, release := make(chan struct{}), make(chan struct{})
 	defer close(release)
@@ -1617,10 +1610,9 @@ func TestHistoryDuringSeedAdmission(t *testing.T) {
 // A page is a sequence of independent replay fetches. Losing the first
 // source after H1 must not send the history loop back through admission.
 func TestHistoryPageDisconnect(t *testing.T) {
-	t.Chdir("../..")
 	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
 	defer cancel()
-	local := serviceAtGenesis(t, "spec/genesis", HistoryFull)
+	local := serviceAtGenesis(t, testGenesis, HistoryFull)
 	waitForPathHistory(t, local)
 	sources := archivedServices(t, "consensus", "consensus")
 	a, b := sources[0], sources[1]
@@ -1660,10 +1652,9 @@ func TestHistoryPageDisconnect(t *testing.T) {
 }
 
 func TestHeaderQueueRecovery(t *testing.T) {
-	t.Chdir("../..")
 	ctx := t.Context()
-	gateway := serviceAtGenesis(t, "spec/genesis", "")
-	observer := serviceAtGenesis(t, "spec/genesis", HistoryFull)
+	gateway := serviceAtGenesis(t, testGenesis, "")
+	observer := serviceAtGenesis(t, testGenesis, HistoryFull)
 	source := archivedServices(t, "consensus")[0]
 	if err := source.bootstrap(ctx, unpackHistory(t, "consensus"), 2); err != nil {
 		t.Fatal(err)

@@ -14,7 +14,12 @@ func replayFixture(ctx context.Context, s *service, b storage.SignedReplay, a p2
 	return s.withWriter(func(w chainWriter) error { _, err := w.replay(ctx, b, nil, a); return err })
 }
 
-const developmentArtifacts = "contracts/out"
+const (
+	testRoot             = "../.."
+	testGenesis          = testRoot + "/spec/genesis"
+	testVectors          = testRoot + "/spec/testvectors"
+	developmentArtifacts = testRoot + "/contracts/out"
+)
 
 func openNode(dir, sourceDir string) (*liveChain, *genesis.Image, error) {
 	return openNodeWithMaterials(context.Background(), dir, sourceDir, developmentArtifacts)
@@ -34,7 +39,8 @@ func fixtureMember(dir, source string, role Role) (*runtimeConfig, error) {
 	if err != nil {
 		return nil, err
 	}
-	saved.Network, saved.Artifacts = source, developmentArtifacts
+	// The devnet scripts launch this binary from the repository root.
+	saved.Network, saved.Artifacts = source, "contracts/out"
 	return resolveRuntime(MemberConfig{
 		Config: saved.Config, Role: role, Public: saved.Public, Gateways: saved.Gateways, OperatorIndex: saved.Index,
 		FinalizedHistory: []string{filepath.Join(source, "1.history.json"), filepath.Join(source, "2.history.json")},

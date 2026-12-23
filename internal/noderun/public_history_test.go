@@ -24,7 +24,7 @@ import (
 )
 
 func TestUninstalledHeaderConflict(t *testing.T) {
-	t.Chdir("../..")
+	t.Parallel()
 	peersAtHeightOne := archivedServices(t, "normal", "consensus")
 	a := peersAtHeightOne[0]
 	b := peersAtHeightOne[1]
@@ -48,7 +48,7 @@ func TestUninstalledHeaderConflict(t *testing.T) {
 	defer func() { _ = validator.Close() }()
 	for _, scenario := range []string{"advance_and_halt", "overlap", "halt_only", "invalid"} {
 		t.Run(scenario, func(t *testing.T) {
-			local := serviceAtGenesis(t, "spec/genesis", "")
+			local := serviceAtGenesis(t, testGenesis, "")
 			local.historyWake = make(chan struct{}, 1)
 			local.signatureWake = make(chan struct{}, 1)
 			switch scenario {
@@ -116,7 +116,7 @@ func TestUninstalledHeaderConflict(t *testing.T) {
 		})
 	}
 	t.Run("unsupported protocol preserves peer and local head", func(t *testing.T) {
-		local := serviceAtGenesis(t, "spec/genesis", "")
+		local := serviceAtGenesis(t, testGenesis, "")
 		at := second.Header.ExecutionTime
 		schedule, err := protocol.NewSchedule(1, local.image.Execution.Timestamp, []protocol.ProtocolUpgrade{{Timestamp: at, Version: 2}})
 		if err != nil {
@@ -146,7 +146,7 @@ func TestUninstalledHeaderConflict(t *testing.T) {
 	} {
 		t.Run(tc.name+" gossip receipt survives replay and restart", func(t *testing.T) {
 			dir := t.TempDir()
-			local := serviceAtDataDir(t, dir, "spec/genesis", "")
+			local := serviceAtDataDir(t, dir, testGenesis, "")
 			local.headerWake = make(chan struct{}, 1)
 			raw, err := protocol.MarshalSSZ(&second)
 			if err != nil {
@@ -167,7 +167,7 @@ func TestUninstalledHeaderConflict(t *testing.T) {
 			if err := local.node.Close(); err != nil {
 				t.Fatal(err)
 			}
-			restarted := serviceAtDataDir(t, dir, "spec/genesis", "")
+			restarted := serviceAtDataDir(t, dir, testGenesis, "")
 			message.ValidatorData = time.Unix(int64(second.Header.Time), 0)
 			if got := restarted.headerExchange().ValidateGossip(t.Context(), b.host.ID(), message); got != pubsub.ValidationIgnore || restarted.evidence.HeaderTiming != tc.reason || !restarted.evidence.HeaderReceived.Equal(tc.receipt) || restarted.node.Head().H != 1 {
 				t.Fatal("retransmission changed original PBTS observation", got)
@@ -175,7 +175,7 @@ func TestUninstalledHeaderConflict(t *testing.T) {
 		})
 	}
 	t.Run("authenticated gossip keeps its early receipt", func(t *testing.T) {
-		local := serviceAtDataDir(t, t.TempDir(), "spec/genesis", "")
+		local := serviceAtDataDir(t, t.TempDir(), testGenesis, "")
 		local.headers = make(chan protocol.SignedHeader, 1)
 		direct := time.Unix(int64(second.Header.Time), 123)
 		early := direct.Add(-2 * time.Second)
@@ -188,7 +188,7 @@ func TestUninstalledHeaderConflict(t *testing.T) {
 		}
 	})
 	t.Run("invalid gossip before a timely direct publication", func(t *testing.T) {
-		local := serviceAtDataDir(t, t.TempDir(), "spec/genesis", "")
+		local := serviceAtDataDir(t, t.TempDir(), testGenesis, "")
 		local.headers = make(chan protocol.SignedHeader, 1)
 		received := time.Unix(int64(second.Header.Time), 123)
 		invalid := second
@@ -209,7 +209,7 @@ func TestUninstalledHeaderConflict(t *testing.T) {
 		}
 	})
 	t.Run("live publication after historical installation", func(t *testing.T) {
-		local := serviceAtDataDir(t, t.TempDir(), "spec/genesis", "")
+		local := serviceAtDataDir(t, t.TempDir(), testGenesis, "")
 		local.headers = make(chan protocol.SignedHeader, 1)
 		if err := replayFixture(t.Context(), local, bundle, p2p.PublicationArrival{}); err != nil || len(local.headers) != 0 {
 			t.Fatal("historical replay originated gossip", err)
@@ -222,7 +222,7 @@ func TestUninstalledHeaderConflict(t *testing.T) {
 	for _, path := range []string{"gossip", "import"} {
 		t.Run(path, func(t *testing.T) {
 			dir := t.TempDir()
-			nChain, img, err := openNode(dir, "spec/genesis")
+			nChain, img, err := openNode(dir, testGenesis)
 			if err != nil {
 				t.Fatal(err)
 			}

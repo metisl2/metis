@@ -173,7 +173,8 @@ func checkNonzeroLifecycle(t *testing.T, img *genesis.Image, network string) {
 }
 
 func TestLegacyValidatorRecovery(t *testing.T) {
-	img, network := testgenesis.MigrationFrom(t, "../spec/testvectors/migration/all-exiting")
+	t.Parallel()
+	img, network := testgenesis.MigrationFrom(t, "..", "all-exiting")
 	f := newRequestNodes(t, img)
 	if f.n.head.E != 41 || f.n.head.H != 0 || len(f.n.native.Registered) != 0 || !f.n.native.HasSequencerIndex || f.n.native.LastSequencerIndex != 1 || f.n.native.Custody.UnpaidPrincipalGwei != 26 ||
 		f.n.native.Members[0].PendingGwei != 22 || f.n.native.Members[1].PendingGwei != 4 {
@@ -349,7 +350,7 @@ func TestInterruptedPrincipalPayments(t *testing.T) {
 		}
 		t.Fatal("missed payment interruption", n.Import(t.Context(), raw))
 	}
-	img, network := testgenesis.MigrationFrom(t, "../spec/testvectors/migration/all-exiting")
+	img, network := testgenesis.MigrationFrom(t, "..", "all-exiting")
 	f := newRequestNodes(t, img)
 	tx := f.signedTx(3, common.HexToAddress("0xcafe"), 1, nil)
 	f.selfBuild(tx)

@@ -20,7 +20,7 @@ import (
 )
 
 func TestArchiveReplayCapacity(t *testing.T) {
-	t.Chdir("../..")
+	t.Parallel()
 	for _, tc := range []struct {
 		name, file       string
 		heights, gasUsed uint64
@@ -32,7 +32,8 @@ func TestArchiveReplayCapacity(t *testing.T) {
 		{"recovery", "requests/TestMaximumRecoveryRecords.json", 6, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			path := "spec/testvectors/" + tc.file
+			t.Parallel()
+			path := testVectors + "/" + tc.file
 			dir := t.TempDir()
 			var v struct {
 				Manifest json.RawMessage
@@ -51,7 +52,7 @@ func TestArchiveReplayCapacity(t *testing.T) {
 				if err := os.WriteFile(manifest, v.Manifest, 0600); err != nil {
 					t.Fatal(err)
 				}
-				testgenesis.FreshPackageFrom(t, manifest, "spec/genesis", developmentArtifacts)
+				testgenesis.FreshPackageFrom(t, manifest, testGenesis, developmentArtifacts)
 			} else {
 				testarchive.Extract(t, path, dir)
 			}

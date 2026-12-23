@@ -46,7 +46,6 @@ import (
 )
 
 func TestCheckedArchivePrune(t *testing.T) {
-	t.Chdir("../..")
 	peersAtHeightOne := archivedServices(t, "normal", "normal", "normal")
 	full := peersAtHeightOne[0]
 	full.observer = true
@@ -202,7 +201,6 @@ func TestCheckedArchivePrune(t *testing.T) {
 }
 
 func TestArchivePruneSignedConflict(t *testing.T) {
-	t.Chdir("../..")
 	peersAtHeightOne := archivedServices(t, "normal", "consensus")
 	full := peersAtHeightOne[0]
 	full.observer = true
@@ -227,7 +225,6 @@ func TestArchivePruneSignedConflict(t *testing.T) {
 }
 
 func TestHistoryPageAfterWitnessPrune(t *testing.T) {
-	t.Chdir("../..")
 	v, err := jsonfile.Read[struct {
 		HistoryPage struct {
 			Start, Count     uint64
@@ -235,7 +232,7 @@ func TestHistoryPageAfterWitnessPrune(t *testing.T) {
 			FirstSSZ         hexutil.Bytes
 			HeadersOffsetSSZ hexutil.Bytes
 		}
-	}]("spec/testvectors/public-wire.json")
+	}](testVectors + "/public-wire.json")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -267,7 +264,6 @@ func TestHistoryPageAfterWitnessPrune(t *testing.T) {
 }
 
 func TestGatewayFullWitnessPrune(t *testing.T) {
-	t.Chdir("../..")
 	peers := archivedServices(t, "normal", "normal", "normal")
 	gateway, first, second := peers[0], peers[1], peers[2]
 	gateway.retention = historySettings{Mode: HistoryFull, Witness: 1}
@@ -311,7 +307,7 @@ func TestGatewayFullWitnessPrune(t *testing.T) {
 	if has, err := gateway.node.Records().HasWitness(1); err != nil || has {
 		t.Fatalf("Witness after Gateway pruning = %t, error %v", has, err)
 	}
-	client := serviceAtGenesis(t, "spec/genesis", "")
+	client := serviceAtGenesis(t, testGenesis, "")
 	addr := connect(t, client, gateway)
 	if err := client.synchronize(t.Context(), addr, false); err != nil || client.commonHead() != gateway.commonHead() {
 		t.Fatalf("core pull after Gateway pruning: %v", err)
@@ -319,7 +315,6 @@ func TestGatewayFullWitnessPrune(t *testing.T) {
 }
 
 func TestSigningNodeWitnessEviction(t *testing.T) {
-	t.Chdir("../..")
 	fixture := unpackHistory(t, "source")
 	s := serviceAtGenesis(t, fixture, "")
 	s.retention = historySettings{Mode: HistoryFull, Witness: 1}
@@ -388,7 +383,6 @@ func TestSigningNodeWitnessEviction(t *testing.T) {
 }
 
 func TestAutomaticWitnessPruneResumesEachArchive(t *testing.T) {
-	t.Chdir("../..")
 	peersAtHeightOne := archivedServices(t, "normal", "normal", "normal", "normal")
 	full := peersAtHeightOne[0]
 	full.observer = true
@@ -451,8 +445,7 @@ func TestAutomaticWitnessPruneResumesEachArchive(t *testing.T) {
 }
 
 func TestCancelStateGenerationWait(t *testing.T) {
-	t.Chdir("../..")
-	full := serviceAtGenesis(t, "spec/genesis", HistoryFull)
+	full := serviceAtGenesis(t, testGenesis, HistoryFull)
 	synctest.Test(t, func(t *testing.T) {
 		if err := full.stateGeneration.Acquire(t.Context(), stateWriterWeight); err != nil {
 			t.Fatal(err)
@@ -501,7 +494,7 @@ func TestFinalizedAutomaticStateRotation(t *testing.T) {
 	if run == "" {
 		t.Skip("requires settlement snapshot archive")
 	}
-	t.Chdir("../..")
+
 	work := filepath.Dir(run)
 	source := filepath.Join(work, "source")
 	fullDir := t.TempDir()

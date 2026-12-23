@@ -24,12 +24,11 @@ import (
 // Compare the exact same three heights and execution inputs on loopback.
 // Time only the transfers and installation, with both endpoints in this process.
 func TestHistoryEvidenceCosts(t *testing.T) {
-	t.Chdir("../..")
 	ctx := t.Context()
 	src := unpackHistory(t, "consensus")
 	for _, mode := range []string{"native", "proof", "finalized", "mixed"} {
 		t.Run(mode, func(t *testing.T) {
-			sender := serviceAtGenesis(t, "spec/genesis", "")
+			sender := serviceAtGenesis(t, testGenesis, "")
 			if err := sender.bootstrap(ctx, src, 3); err != nil {
 				t.Fatal(err)
 			}
@@ -45,7 +44,7 @@ func TestHistoryEvidenceCosts(t *testing.T) {
 				}
 				raw = append(raw, record)
 			}
-			local := serviceAtGenesis(t, "spec/genesis", "")
+			local := serviceAtGenesis(t, testGenesis, "")
 			if err := local.host.Connect(ctx, peer.AddrInfo{ID: sender.host.ID(), Addrs: sender.host.Addrs()}); err != nil {
 				t.Fatal(err)
 			}

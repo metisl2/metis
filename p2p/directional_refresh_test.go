@@ -15,6 +15,7 @@ import (
 )
 
 func TestDirectionalRefresh(t *testing.T) {
+	t.Parallel()
 	t.Run("F1", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			st := connectionState{confirmed: time.Now()}
@@ -161,6 +162,7 @@ func TestDirectionalRefresh(t *testing.T) {
 }
 
 func TestSilentExchangeMinute(t *testing.T) {
+	t.Parallel()
 	a, b := newTransportPeer(t), newTransportPeer(t)
 	connectStatus(t, a, b)
 	type observation struct {
@@ -199,6 +201,7 @@ func TestSilentExchangeMinute(t *testing.T) {
 // A failed outbound exchange must not move the silence origin past an
 // accepted reverse Status received while the outbound stream was blocked.
 func TestSilenceAfterReverseConfirmation(t *testing.T) {
+	t.Parallel()
 	a, b := newTransportPeer(t), newTransportPeer(t)
 	c := connectStatus(t, a, b)
 	st := a.track(c)

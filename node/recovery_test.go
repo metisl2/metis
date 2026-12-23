@@ -140,7 +140,14 @@ func TestInterruptedConsensusOnlyInstall(t *testing.T) {
 				}()
 				dir := t.TempDir()
 				cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestMixedHistory$")
-				cmd.Env = append(os.Environ(), "METIS_MIXED_HISTORY=", "METIS_MIXED_SIGNER_DIR=", "METIS_MIXED_CRASH_DIR="+dir, "METIS_MIXED_CRASH_HEIGHT="+h, "METIS_MIXED_CRASH_STAGE="+stage)
+				// os.Exit bypasses the child's cleanup for its replica and signers.
+				cmd.Env = append(os.Environ(),
+					"TMPDIR="+t.TempDir(),
+					"METIS_MIXED_HISTORY=", "METIS_MIXED_SIGNER_DIR=",
+					"METIS_MIXED_CRASH_DIR="+dir,
+					"METIS_MIXED_CRASH_HEIGHT="+h,
+					"METIS_MIXED_CRASH_STAGE="+stage,
+				)
 				out, err := cmd.CombinedOutput()
 				var x *exec.ExitError
 				if !errors.As(err, &x) || x.ExitCode() != 73 {
@@ -580,6 +587,7 @@ func TestBidDeadlineAndAttemptRestart(t *testing.T) {
 }
 
 func TestSuccessiveCLOnlyRecoveryRounds(t *testing.T) {
+	t.Parallel()
 	img := testgenesis.Approved(t)
 	for _, tc := range []struct {
 		name string

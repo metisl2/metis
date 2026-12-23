@@ -30,7 +30,7 @@ func (c *nativeSigningClock) WaitUntil(ctx context.Context, at uint64) error {
 
 func TestKMSOperatorNormalReplay(t *testing.T) {
 	testrustack.Configure(t)
-	t.Chdir("../..")
+
 	client := testrustack.KMS(t, testrustack.Region)
 	arn, public := testrustack.CreateNativeKey(t, client)
 	network := rustackValidatorGenesis(t, client, arn, public.Bytes())
@@ -160,10 +160,9 @@ func TestKMSOperatorNormalReplay(t *testing.T) {
 
 func rustackValidatorGenesis(t *testing.T, client *kms.Client, arn string, publicKey []byte) string {
 	t.Helper()
-	const source = "spec/genesis"
 	network := t.TempDir()
 	for _, name := range []string{"authority.json", "evidence.json"} {
-		data, err := os.ReadFile(filepath.Join(source, name))
+		data, err := os.ReadFile(filepath.Join(testGenesis, name))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -171,7 +170,7 @@ func rustackValidatorGenesis(t *testing.T, client *kms.Client, arn string, publi
 			t.Fatal(err)
 		}
 	}
-	manifest, err := genesis.ReadManifest(filepath.Join(source, "manifest.json"))
+	manifest, err := genesis.ReadManifest(filepath.Join(testGenesis, "manifest.json"))
 	if err != nil {
 		t.Fatal(err)
 	}

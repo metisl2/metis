@@ -14,9 +14,8 @@ import (
 )
 
 func TestOvertakenHeadCommitment(t *testing.T) {
-	t.Chdir("../..")
 	ctx := t.Context()
-	local := serviceAtGenesis(t, "spec/genesis", HistoryFull)
+	local := serviceAtGenesis(t, testGenesis, HistoryFull)
 	waitForPathHistory(t, local)
 	source := archivedServices(t, "consensus")[0]
 	claim := source.node.RouteAuthority()
@@ -55,7 +54,6 @@ func TestOvertakenHeadCommitment(t *testing.T) {
 }
 
 func TestHistoricalBlockIDConfirmation(t *testing.T) {
-	t.Chdir("../..")
 	ctx := t.Context()
 	nodes := archivedServices(t, "consensus", "consensus")
 	local, source := nodes[0], nodes[1]
@@ -98,7 +96,6 @@ func watchStatusRefresh(host *p2p.Host) <-chan struct{} {
 // Both archives contain a signed H1 from the same Genesis. Check the
 // signature before deciding what an inconsistent page tip means.
 func TestSignedPageOverlap(t *testing.T) {
-	t.Chdir("../..")
 	ctx := t.Context()
 	nodes := archivedServices(t, "consensus", "normal")
 	local, source := nodes[0], nodes[1]

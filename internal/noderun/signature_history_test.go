@@ -90,7 +90,7 @@ func (s *service) pullFinalized(ctx context.Context, id peer.ID) error {
 }
 
 func TestMixedPublicHistory(t *testing.T) {
-	t.Chdir("../..")
+	t.Parallel()
 	ctx := t.Context()
 	nodes := archivedServices(t, "consensus", "consensus")
 	local, remote := nodes[0], nodes[1]
@@ -174,7 +174,7 @@ func TestMixedPublicHistory(t *testing.T) {
 		t.Fatalf("proof suffix has raw signatures: %v", err)
 	}
 	// A second observer can fetch the proof, replay and witness directly from a proof-only height.
-	mirror := serviceAtGenesis(t, "spec/genesis", "")
+	mirror := serviceAtGenesis(t, testGenesis, "")
 	if err := mirror.host.Connect(ctx, peer.AddrInfo{ID: local.host.ID(), Addrs: local.host.Addrs()}); err != nil {
 		t.Fatal(err)
 	}
@@ -331,7 +331,7 @@ func TestMixedPublicHistory(t *testing.T) {
 	if _, err := local.pruneWitnesses(ctx, 1, 2); err != nil {
 		t.Fatalf("Full Gateway could not independently verify its two Archives: %v", err)
 	}
-	stale := serviceAtGenesis(t, "spec/genesis", "")
+	stale := serviceAtGenesis(t, testGenesis, "")
 	stale.proofConfig, stale.proofVerifier = local.proofConfig, local.proofVerifier
 	key, err := crypto.ToECDSA(common.LeftPadBytes([]byte{1}, 32))
 	if err != nil {
@@ -366,7 +366,7 @@ func TestMixedPublicHistory(t *testing.T) {
 // Use the relay ACL of the fixture host to observe its cached authority.
 // The validator journal signed a different Selection at the installed H1.
 func testSigningConflict(t *testing.T, client, remote *service, view protocol.SettlementFacts) {
-	other := serviceAtGenesis(t, "spec/genesis", "")
+	other := serviceAtGenesis(t, testGenesis, "")
 	anchor := other.image.Anchor()
 	facts := l1source.ArchivedFacts{anchor.Finality: anchor}
 	v, err := testkeys.Open(t.TempDir(), auctionFixtureKey(t, 1).Private, facts)
@@ -430,12 +430,12 @@ func testSigningConflict(t *testing.T, client, remote *service, view protocol.Se
 }
 
 func TestProofHistoryPublicKeys(t *testing.T) {
-	t.Chdir("../..")
+	t.Parallel()
 	ctx := t.Context()
-	native := serviceAtGenesis(t, "spec/genesis", HistoryArchive)
-	source := serviceAtGenesis(t, "spec/genesis", HistoryArchive)
-	keyPeer := serviceAtGenesis(t, "spec/genesis", HistoryArchive)
-	client := serviceAtGenesis(t, "spec/genesis", HistoryFull)
+	native := serviceAtGenesis(t, testGenesis, HistoryArchive)
+	source := serviceAtGenesis(t, testGenesis, HistoryArchive)
+	keyPeer := serviceAtGenesis(t, testGenesis, HistoryArchive)
+	client := serviceAtGenesis(t, testGenesis, HistoryFull)
 	records := testarchive.Records(t, validatorRotationHistory)
 	for _, raw := range records[:2] {
 		if err := native.node.Import(ctx, raw); err != nil {
@@ -516,7 +516,7 @@ func TestProofHistoryPublicKeys(t *testing.T) {
 }
 
 func TestFinalizedSettlementPeer(t *testing.T) {
-	t.Chdir("../..")
+	t.Parallel()
 	ctx := t.Context()
 	nodes := archivedServices(t, "consensus", "consensus")
 	local, remote := nodes[0], nodes[1]

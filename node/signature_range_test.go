@@ -139,6 +139,7 @@ func TestScheduledRevealRecovery(t *testing.T) {
 }
 
 func TestSignatureRangeAtomicRecovery(t *testing.T) {
+	t.Parallel()
 	src := archivedSourceDirectory(t)
 	img := testgenesis.ApprovedFrom(t, src)
 	native := installed(t, t.TempDir(), img)
@@ -161,6 +162,7 @@ func TestSignatureRangeAtomicRecovery(t *testing.T) {
 		return EvidenceHeight{Record: r, Witness: b.Witness, Source: b.Source}, err
 	}
 	t.Run("checkpoint prefix", func(t *testing.T) {
+		t.Parallel()
 		n := installed(t, t.TempDir(), img)
 		defer func() { _ = n.Close() }()
 		if err := n.ReplayDirectory(t.Context(), src, 2, nil); err != nil {
@@ -191,6 +193,7 @@ func TestSignatureRangeAtomicRecovery(t *testing.T) {
 		}
 	})
 	t.Run("replace retained proof", func(t *testing.T) {
+		t.Parallel()
 		path := t.TempDir()
 		n := installed(t, path, img)
 		defer func() {
@@ -303,6 +306,7 @@ func TestSignatureRangeAtomicRecovery(t *testing.T) {
 		}
 	})
 	t.Run("retained dependency at startup", func(t *testing.T) {
+		t.Parallel()
 		for _, tc := range []struct {
 			name            string
 			native, corrupt bool
@@ -310,6 +314,7 @@ func TestSignatureRangeAtomicRecovery(t *testing.T) {
 			{"missing", false, false}, {"corrupt", false, true}, {"native fallback", true, false},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
 				path := t.TempDir()
 				n := installed(t, path, img)
 				if tc.native {
