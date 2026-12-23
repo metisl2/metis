@@ -20,14 +20,31 @@ func equalInputsSSZ(a, b *ReplayRecord) bool {
 	return bytes.Equal(left, right)
 }
 
-// Invalid decisions must not produce a serializable body.
-func auctionReplay(a AuctionBuild) *ReplayRecord {
-	body, _ := a.Body()
-	return &ReplayRecord{ResultBody: body}
+func TestReplayDecisionErrors(t *testing.T) {
+	locator := func(index uint8) DecisionEvidence {
+		return DecisionEvidence{Variant: KeyRevealFaultEvidenceSelector,
+			Data: KeyRevealFaultLocator{Index: index, Stage: KeyRevealFaultSequence}}
+	}
+	for _, tc := range []struct {
+		name     string
+		decision AuctionDecision
+	}{
+		{"missing fault", AuctionDecision{Predicate: InvalidKeyRevealPredicate}},
+		{"invalid locator", AuctionDecision{Predicate: InvalidKeyRevealPredicate, Evidence: locator(MaxKeyRevealsPerCandidate)}},
+		{"unexpected fault", AuctionDecision{Evidence: locator(0)}},
+		{"unknown selector", AuctionDecision{Evidence: DecisionEvidence{Variant: 2}}},
+		{"noncomparable data", AuctionDecision{Evidence: DecisionEvidence{Data: []byte{1}}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := (AuctionBuild{Decision: tc.decision}).Body(); !errors.Is(err, ErrKeyRevealFaultLocator) {
+				t.Fatalf("Body() returned %v, want ErrKeyRevealFaultLocator", err)
+			}
+		})
+	}
 }
 
 func TestReplayRecordEqualInputsNil(t *testing.T) {
-	invalid := auctionReplay(AuctionBuild{Decision: AuctionDecision{Predicate: InvalidKeyRevealPredicate}})
+	invalid := &ReplayRecord{OriginalInput: []byte{1}}
 	for _, tc := range []struct {
 		name string
 		a, b *ReplayRecord
@@ -48,6 +65,14 @@ func TestReplayRecordEqualInputsNil(t *testing.T) {
 }
 
 func TestReplayRecordEqualInputs(t *testing.T) {
+	auctionReplay := func(a AuctionBuild) *ReplayRecord {
+		t.Helper()
+		body, err := a.Body()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return &ReplayRecord{ResultBody: body}
+	}
 	zero := auctionReplay(AuctionBuild{})
 	fault := func(index uint8) *ReplayRecord {
 		return auctionReplay(AuctionBuild{Decision: AuctionDecision{
@@ -58,7 +83,6 @@ func TestReplayRecordEqualInputs(t *testing.T) {
 	}
 	maxInput := make([]byte, MaxCandidateBytes)
 	oversize := &ReplayRecord{ResultBody: ResultBody{AuctionBuild{}}, OriginalInput: make([]byte, MaxCandidateBytes+1)}
-	missing := auctionReplay(AuctionBuild{Decision: AuctionDecision{Predicate: InvalidKeyRevealPredicate}})
 	for _, tc := range []struct {
 		name string
 		a, b *ReplayRecord
@@ -74,14 +98,10 @@ func TestReplayRecordEqualInputs(t *testing.T) {
 		{"max input", &ReplayRecord{ResultBody: ResultBody{AuctionBuild{}}, OriginalInput: maxInput}, &ReplayRecord{ResultBody: ResultBody{AuctionBuild{}}, OriginalInput: bytes.Clone(maxInput)}},
 		{"same fault", fault(0), fault(0)},
 		{"different fault", fault(0), fault(1)},
-		{"missing fault", zero, missing},
-		{"invalid locator", zero, fault(MaxKeyRevealsPerCandidate)},
-		{"unexpected fault", zero, auctionReplay(AuctionBuild{Decision: AuctionDecision{Evidence: fault(0).Decision().Evidence}})},
-		{"unknown selector", zero, auctionReplay(AuctionBuild{Decision: AuctionDecision{Evidence: DecisionEvidence{Variant: 2}}})},
 		{"explicit none", zero, auctionReplay(AuctionBuild{Decision: AuctionDecision{Evidence: DecisionEvidence{Data: dynssz.None{}}}})},
-		{"noncomparable data", zero, auctionReplay(AuctionBuild{Decision: AuctionDecision{Evidence: DecisionEvidence{Data: []byte{1}}}})},
 		{"oversize after mismatch", &ReplayRecord{ResultBody: ResultBody{AuctionBuild{}}, Header: ResultHeader{Height: 1}}, oversize},
-		{"both invalid", missing, oversize},
+		{"empty body", zero, &ReplayRecord{}},
+		{"both invalid", &ReplayRecord{}, oversize},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			// Self-comparison distinguishes invalid records from ordinary mismatches.

@@ -18,7 +18,7 @@ Set `NODE_DIR` to the running member's data directory. The CLI reads its saved l
 ```sh
 build/metis-node status --datadir "$NODE_DIR" |
   jq '{Role, Head, LastAdvance, SyncMode, State, Reason, Source, ProgressObserved,
-       Remote, RangesAtH, Ranges, History, Settlement, Production}'
+       Remote, RangesAtH, Ranges, History, Settlement, SettlementCheck, Production}'
 ```
 
 `/ready` returns the process ID. Use `Head.H`, `Head.E` and `Head.BlockID` to identify the last installed state. During production both `/head` and `/status` continue to serve the last complete Head. `LastAdvance` first appears when H increases in this process, including completion of a pending write during startup. Restarting at an already published Head leaves it absent until the next advance. A `safety_halt` overrides normal progress.
@@ -30,7 +30,11 @@ build/metis-node status --datadir "$NODE_DIR" |
 | `publication` | A private Gateway with no pull seeds reports `receiving_publications`. If H stops advancing, check its Validator's production and publication paths. |
 | `gateways` | A Validator or Sequencer follows its configured Gateways. Check `Production` separately for a missing lease, unconfirmed history or inactive role. |
 
-`ProgressObserved` dates the sync report. During replay, `Source` identifies the peer selected for the active history step. If a peer advertises a higher Head but cannot supply history, check `Source` and `Reason` for that peer even when another peer matches the local Head. A late replay of installed heights does not change the source of an advance. `Remote` is the most recently observed peer claim and may come from a different peer than `Source`. Compare `RangesAtH` with H to spot lag in maintenance. `Settlement` shows the installed Safe and Finalized projections at the last local verifier publication, with `AtH` and `Observed`. It is absent until a verifier publishes. For current execution tags use `metis_getSettlementHeads` on a node exposing that RPC.
+`ProgressObserved` dates the sync report. During replay, `Source` identifies the peer selected for the active history step. If a peer advertises a higher Head but cannot supply history, check `Source` and `Reason` for that peer even when another peer matches the local Head. A late replay of installed heights does not change the source of an advance. `Remote` is the most recently observed peer claim and may come from a different peer than `Source`. `RangesAtH` equals the installed H used for this request. Compare `Ranges.LogIndexTo` with E to check indexing progress. History metrics use the most recent maintenance sample. `Settlement` shows the installed Safe and Finalized projections at the last local verifier publication, with `AtH` and `Observed`. It is absent until a verifier publishes.
+
+To check all locally covered finality records now, call `metis_getSettlementHeads` on a node exposing that RPC. The call also returns current execution tags. Check `SettlementCheck.Observed`, `AtH`, `FirstH`, `LastH` and `Error` for the latest full check or failed publication. The heights bound the requested local records, including when the check stopped early. Until a new publication succeeds, `Settlement` can still show the preceding successful sample. Investigate storage errors before relying on that sample.
+
+A write outside a verified signed append can trigger a full pass at the next publication. Without an observed write, the node reopens one old endpoint per publication. For a fixed set of N installed endpoints allow up to N successful polling rounds for a persistent read failure to surface. There is no wall-clock bound when polling stops. Use the full RPC check if that delay is too long.
 
 On a signing member, read `Production.Stage` and `Reason` with `ParentH` and `ParentBlockID`. `UsableGateways` was evaluated at `GatewaysAtH`. If present, `Duty` describes the sampled local reservation at `ParentH + 1`. A reservation may still lack a signature. `unknown` indicates a journal read error. Check the sample against the installed Head before acting.
 
@@ -56,7 +60,7 @@ Counters accumulate within one process lifetime. Histograms record one completed
 
 | Metric | Type | Meaning |
 | --- | --- | --- |
-| `metis_node_info{role}` | Gauge | One active series with value 1. Roles are `observer`, `validator`, `sequencer`, `gateway`. The configured `Retention.Mode` and sampled history `Ranges` appear in local status. |
+| `metis_node_info{role}` | Gauge | One active series with value 1. Roles are `observer`, `validator`, `sequencer`, `gateway`. The configured `Retention.Mode` and current history `Ranges` appear in local status. |
 | `metis_consensus_height`, `metis_slot_number`, `metis_execution_height` | Gauges | H, S and E from the installed CommonHead. A CL-only result advances H and S and preserves E. |
 | `metis_common_head_timestamp_seconds` | Gauge | Protocol timestamp of the installed head. |
 | `metis_head_last_advance_timestamp_seconds` | Gauge | Local Unix time of the last new installation in this process. Absent until this process first advances the head. Completing an interrupted WAL installation during startup counts as an advance. |

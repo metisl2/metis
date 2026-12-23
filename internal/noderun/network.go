@@ -82,8 +82,6 @@ type service struct {
 	metrics                *telemetry.Node
 	statusMu               sync.RWMutex // short snapshot copies only, independent of the node coordinator
 	ranges                 metisnode.HistoryRanges
-	rangesAtH              uint64
-	stateScheme            string
 	syncMode               string
 	progressAt             time.Time
 	production             productionStatus

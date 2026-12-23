@@ -62,6 +62,7 @@ type localStatus struct {
 	LastAdvance      time.Time                   `json:",omitzero"`
 	Remote           *telemetry.RemoteHead       `json:",omitempty"`
 	Settlement       *metisnode.SettlementSample `json:",omitempty"`
+	SettlementCheck  *metisnode.SettlementCheck  `json:",omitempty"`
 	StateScheme      string
 	Retention        historySettings
 	History          historyProgress
@@ -72,12 +73,11 @@ type localStatus struct {
 	syncProgress
 }
 
-// Caller holds the coordinator while reading history coverage.
+// Metrics use a maintenance sample so scrapes never wait for the log index.
 func (s *service) refreshHistoryRanges() {
-	ranges := s.node.HistoryRanges()
-	scheme, height := s.node.StateScheme(), s.node.Head().H
+	ranges := s.node.History().Ranges()
 	s.statusMu.Lock()
-	s.ranges, s.rangesAtH, s.stateScheme = ranges, height, scheme
+	s.ranges = ranges
 	s.statusMu.Unlock()
 }
 
@@ -92,13 +92,13 @@ func (s *service) nodeStatus(w http.ResponseWriter, _ *http.Request) {
 	out := localStatus{
 		PeerID: s.host.ID(), Role: s.role, SyncMode: s.syncMode,
 		Head: view.Head(), Slot: view.Head().H, L1Source: view.SourceStatus(),
-		LastAdvance: view.LastAdvance(), Settlement: view.PublishedSettlement(), Retention: s.retention,
+		LastAdvance: view.LastAdvance(), Settlement: view.PublishedSettlement(), SettlementCheck: view.LastSettlementCheck(), Retention: s.retention,
+		Ranges: view.Ranges(), RangesAtH: view.Head().H, StateScheme: view.StateScheme(),
 	}
 	if s.metrics != nil {
 		out.Remote = s.metrics.Remote()
 	}
 	s.statusMu.RLock()
-	out.Ranges, out.RangesAtH, out.StateScheme = s.ranges, s.rangesAtH, s.stateScheme
 	out.History, out.syncProgress, out.ProgressObserved = s.historyStatus, s.progress, s.progressAt
 	production := s.production
 	s.statusMu.RUnlock()

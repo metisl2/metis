@@ -187,6 +187,18 @@ func TestFinalityProjectionCost(t *testing.T) {
 		t.Fatalf("reopened the retained history: late %.2f, steady %.2f, batch %.2f", late, steady, batch)
 	}
 
+	// Losing the oldest match must invalidate the next publication, even
+	// when it is far from the next rotating check. Time the verified repair
+	// separately from steady state, outside the two storage edits.
+	last := n.History().PublishedSettlement()
+	withoutSettlementReplay(t, n, heads[0].H, func() {
+		if err := n.PublishSettlement(view); err == nil || n.Halted() || n.History().PublishedSettlement() != last {
+			t.Fatalf("published with missing Replay or halted: %v", err)
+		}
+	})
+	measure("first publication after repair", 1, func(int) { publish(total) }, nil)
+	verifyProjection(total)
+
 	// Only the first endpoint is installed. The rest cannot be state
 	// checkpoints yet, even when the verifier publishes them repeatedly.
 	ahead := make([]protocol.FinalizedRange, total)
@@ -206,4 +218,46 @@ func TestFinalityProjectionCost(t *testing.T) {
 	if pending >= total-1 {
 		t.Fatal("queried the checkpoint database for pending heights")
 	}
+
+	t.Run("growing history", func(t *testing.T) {
+		local := installed(t, t.TempDir(), n.image)
+		defer func() { _ = local.Close() }()
+		dir := t.TempDir()
+		testarchive.Extract(t, "../spec/testvectors/normal-history.tar.gz", dir)
+		appendThrough := func(h uint64) {
+			t.Helper()
+			if err := local.ReplayDirectory(t.Context(), dir, h, nil); err != nil {
+				t.Fatal(err)
+			}
+		}
+		const matched = 16
+		appendThrough(matched + 1)
+		facts := protocol.SettlementFacts{Network: view.Network, Genesis: view.Genesis, Instance: view.Instance}
+		for h := uint64(1); h <= matched; h++ {
+			head, err := local.Records().InstalledHeadAt(h)
+			if err != nil {
+				t.Fatal(err)
+			}
+			facts.FinalizedRecords = append(facts.FinalizedRecords, protocol.FinalizedRange{Head: head.BlockAnchor(), ID: common.Hash{byte(h)}})
+		}
+		last := facts.FinalizedRecords[matched-1]
+		facts.Finalized, facts.FinalizedID = &last.Head, last.ID
+		republish := func(int) {
+			if err := local.PublishSettlement(facts); err != nil {
+				t.Fatal(err)
+			}
+		}
+		republish(0)
+		appendThrough(matched + 2)
+		if reads := measure("after signed append", 1, republish, nil); reads >= matched {
+			t.Errorf("rechecked the entire prefix after a signed append: %.0f reads", reads)
+		}
+		withoutSettlementReplay(t, local, 1, func() {
+			appendThrough(matched + 3)
+			if err := local.PublishSettlement(facts); err == nil || local.Halted() {
+				t.Fatal("signed append masked earlier history loss", err)
+			}
+		})
+		republish(0)
+	})
 }

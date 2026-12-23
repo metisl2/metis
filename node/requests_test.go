@@ -1835,6 +1835,7 @@ func TestRetainedPenaltyArchive(t *testing.T) {
 	for range 12 {
 		f.normal()
 	}
+	parent := f.n.Head()
 	raw, err := protocol.MarshalSSZ(&protocol.CandidateInput{Transactions: f.creationTransactions(1, 1000)})
 	if err != nil {
 		t.Fatal(err)
@@ -1884,11 +1885,19 @@ func TestRetainedPenaltyArchive(t *testing.T) {
 	if err != nil || !reflect.DeepEqual(before, after) {
 		t.Fatal("retained penalty depends on reclaimed parent", err)
 	}
+	// With a nonzero import the parent has no local Replay.
+	backend.historyBase = &installedBase{Head: parent, Source: sourceState{parentRoot: n.image.GenesisAnchorRoot()}}
+	if got, err := view.ExportArchive(t.Context(), penalty.H); err != nil || !reflect.DeepEqual(before, got) {
+		t.Fatal("retained penalty lost its imported publication", err)
+	}
 	if n.Head() != f.n.Head() || n.Head().E != penalty.E+1 || rawdb.ReadCanonicalHash(n.el, penalty.E+1) != n.Head().ExecutionHash || rawdb.HasHeader(n.el, crypto.Keccak256Hash(before.Candidate.Header), penalty.E+1) {
 		t.Fatal("penalty candidate entered canonical history")
 	}
 	if err := n.PruneWitnesses(penalty.H, penalty.H); err != nil {
 		t.Fatal(err)
+	}
+	if _, err := view.ExportArchive(t.Context(), penalty.H); err == nil {
+		t.Fatal("exported a pruned penalty archive")
 	}
 	if found, err := n.cl.Has(storage.CandidateKey(penalty.H)); err != nil || found {
 		t.Fatal("candidate outlived its Witness", err)

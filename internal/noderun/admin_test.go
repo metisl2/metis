@@ -151,16 +151,34 @@ func TestAdminDuringProduction(t *testing.T) {
 				SyncMode, PeerID, StateScheme string
 				Head                          protocol.Head
 				Slot, RangesAtH               uint64
+				Ranges                        metisnode.HistoryRanges
 				LastAdvance                   time.Time
 				Production                    *struct{ Stage string }
 			}
 			if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil || got.Role != ValidatorRole ||
 				got.PeerID != s.host.ID().String() || got.Head != want || got.Slot != want.H ||
-				got.SyncMode != "gateways" || got.StateScheme != s.node.StateScheme() || got.RangesAtH != 0 ||
+				got.SyncMode != "gateways" || got.StateScheme != s.node.StateScheme() || got.RangesAtH != want.H ||
+				got.Ranges.FirstRecord != want.H || got.Ranges.TransactionIndexFrom != 1 ||
 				got.LastAdvance.IsZero() != (stage == "initial") || got.Production == nil {
 				t.Fatalf("status %d %s, want %+v", w.Code, w.Body, want)
 			}
 		})
+	}
+}
+
+func TestStatusTransactionCoverage(t *testing.T) {
+	s := serviceAtGenesis(t, testGenesis, "")
+	if err := s.bootstrap(t.Context(), unpackHistory(t, "normal"), 2); err != nil {
+		t.Fatal(err)
+	}
+	s.refreshHistoryRanges()
+	for _, tc := range []struct{ window, first uint64 }{{1, 2}, {0, 1}} {
+		if changed, more, err := s.node.MaintainTransactionIndex(tc.window); err != nil || !changed || more {
+			t.Fatal("expected the transaction index to move", changed, more, err)
+		}
+		if status := readLocalStatus(t, s); status.Ranges.TransactionIndexFrom != tc.first || status.RangesAtH != 2 {
+			t.Fatalf("status before maintenance refresh: %+v, want first E%d", status.Ranges, tc.first)
+		}
 	}
 }
 

@@ -157,6 +157,11 @@ func (n *View) publicationAt(h *types.Header) (common.Hash, error) {
 	if n.base != nil && h.Hash() == n.base.ExecutionHash {
 		return n.base.Root, nil
 	}
+	// The imported block can precede the current state checkpoint. Its
+	// producing slot has no local Replay, including for inherited heads.
+	if n.base != nil && n.historyBase != nil && h.Hash() == n.historyBase.ExecutionHash {
+		return n.base.HistoryRoot, nil
+	}
 	if h.Number.Uint64() == n.image.Execution.Number {
 		return n.anchorRoot, nil
 	}

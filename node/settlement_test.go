@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core/rawdb"
 	"github.com/ethereum/go-ethereum/ethdb/pebble"
 
 	"github.com/metisl2/metis/consensus"
@@ -169,18 +170,25 @@ func TestSettlementViewMatchesInstalledLineage(t *testing.T) {
 		if tags, err := pinned.ExecutionAnchors(); err != nil || tags.Finalized == nil || *tags.Finalized != heads[1] {
 			t.Fatal("late record was not retried", tags, err)
 		}
-		withoutSettlementReplay(t, n, 2, func() {
-			if _, err := n.History().SettlementView(); err == nil {
-				t.Fatal("full projection skipped unavailable history")
-			}
-			for range view.FinalizedRecords {
-				if err := n.PublishSettlement(view); err != nil && !n.Halted() {
-					return
+		for _, h := range []uint64{1, 2} {
+			sample := n.History().PublishedSettlement()
+			withoutSettlementReplay(t, n, h, func() {
+				if err := n.PublishSettlement(view); err == nil || n.Halted() {
+					t.Errorf("first publication after missing H%d: %v, halted=%v", h, err, n.Halted())
 				}
-			}
-			t.Fatal("repeated observations missed unavailable history or halted")
-		})
-		write()
+				if n.History().PublishedSettlement() != sample {
+					t.Errorf("published a new sample despite missing H%d", h)
+				}
+				if _, err := n.History().SettlementView(); err == nil {
+					t.Errorf("full projection skipped missing H%d", h)
+				}
+				tags, err := pinned.ExecutionAnchors()
+				if err != nil || tags.Finalized == nil || *tags.Finalized != heads[1] {
+					t.Fatal("read error displaced the last matched predecessor", tags, err)
+				}
+			})
+			write()
+		}
 	})
 	t.Run("install across authenticated endpoints", func(t *testing.T) {
 		behind := installed(t, t.TempDir(), n.image)
@@ -420,6 +428,55 @@ func checkSnapshotAccepted(t *testing.T, n *Node, base *installedBase, tip proto
 				t.Fatalf("snapshot tags: %+v %v", tags, err)
 			}
 		})
+	}
+}
+
+func TestSettlementHistoryReadRecovery(t *testing.T) {
+	t.Parallel()
+	n := installed(t, t.TempDir(), testgenesis.Approved(t))
+	defer func() { _ = n.Close() }()
+	dir := t.TempDir()
+	testarchive.Extract(t, "../spec/testvectors/normal-history.tar.gz", dir)
+	if err := n.ReplayDirectory(t.Context(), dir, 4, nil); err != nil {
+		t.Fatal(err)
+	}
+	var records []protocol.FinalizedRange
+	for h := uint64(1); h <= 3; h++ {
+		head, err := n.Records().InstalledHeadAt(h)
+		if err != nil {
+			t.Fatal(err)
+		}
+		records = append(records, protocol.FinalizedRange{ID: common.Hash{byte(h)}, Head: head.BlockAnchor()})
+	}
+	view := protocol.SettlementFacts{Network: n.image.NetworkInstanceID(), Genesis: n.image.Commitments.GenesisBlockID,
+		Instance: common.Hash{2}, Finalized: &records[2].Head, FinalizedID: records[2].ID, FinalizedRecords: records}
+	publish := func() {
+		t.Helper()
+		if err := n.PublishSettlement(view); err != nil {
+			t.Fatal(err)
+		}
+	}
+	publish()
+	for _, r := range records {
+		h := r.Head
+		header := n.GetHeader(h.ExecutionHash, h.E)
+		if header == nil {
+			t.Fatal("missing fixture header")
+		}
+		sample := n.History().PublishedSettlement()
+		rawdb.DeleteHeader(n.el, h.ExecutionHash, h.E)
+		err := n.PublishSettlement(view)
+		if !errors.Is(err, storage.ErrInstalledHeaderUnavailable) || n.Halted() || n.History().PublishedSettlement() != sample {
+			t.Errorf("published after losing E%d at H%d: %v", h.E, h.H, err)
+		}
+		if check := n.History().LastSettlementCheck(); check == nil || check.Error == "" || check.AtH != 4 || check.FirstH != 1 || check.LastH != 3 || check.Observed.IsZero() {
+			t.Fatalf("missing failed check: %+v", check)
+		}
+		rawdb.WriteHeader(n.el, header)
+		publish()
+		if check := n.History().LastSettlementCheck(); check == nil || check.Error != "" {
+			t.Fatalf("stale failed check: %+v", check)
+		}
 	}
 }
 

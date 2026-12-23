@@ -70,7 +70,7 @@ func TestPublicDeliveryPlan(t *testing.T) {
 		MaxFeePerGas: hexutil.Uint64(input.MaxFeePerGas), MaxPriorityFeePerGas: hexutil.Uint64(input.MaxPriorityFeePerGas)}
 	ranges := []Range{{StartNonce: input.Start, Count: input.Count}}
 	ctx := t.Context()
-	check := func(protect bool, expected planCall) {
+	check := func(protect bool, expected planCall) DeliveryPlan {
 		t.Helper()
 		before := hits.Load()
 		var reads staticReadCounter
@@ -98,8 +98,45 @@ func TestPublicDeliveryPlan(t *testing.T) {
 		if n != input.Start+input.Count {
 			t.Fatal("truncated delivery")
 		}
+		return plan
 	}
-	check(false, want)
+	ordinary := check(false, want)
+	t.Run("exact and saved cold roots", func(t *testing.T) {
+		client := c
+		client.Mirrors = []*url.URL{second}
+		client.Limits.CatalogPages = 0
+		domain, _, ok := client.Network.OutboxProfile()
+		if !ok {
+			t.Fatal("missing approved Outbox")
+		}
+		exact := make([]Range, len(ordinary.Ranges))
+		for i, r := range ordinary.Ranges {
+			exact[i] = Range{StartNonce: r.StartNonce, Count: r.Count, RootRef: input.Refs[i]}
+		}
+		for _, saved := range []bool{false, true} {
+			if saved {
+				for i, r := range exact {
+					p, err := BuildRange(ctx, client.HTTP, second, domain, r.RootRef, r.StartNonce, r.Count, client.Limits.EnvelopeBytes)
+					if err != nil {
+						t.Fatal(err)
+					}
+					exact[i].Proof = &p
+				}
+			}
+			plan, err := probePublicPlan(t, client, exact, want, false, "")
+			if err != nil || !bytes.Equal(plan.Data, input.Data) || len(plan.Ranges) != len(exact) {
+				t.Fatalf("saved=%t: cold plan differs from wallet: %v", saved, err)
+			}
+			for i, r := range plan.Ranges {
+				if r.RootRef != input.Refs[i] || r.AcceptedID != ordinary.Ranges[i].AcceptedID {
+					t.Fatalf("saved=%t: wrong authentication for range %d", saved, i)
+				}
+			}
+		}
+		if plan, err := probePublicPlan(t, client, exact, want, false, "replaced"); err == nil || len(plan.Data) != 0 {
+			t.Fatal("saved proof bypassed a replaced Accepted record")
+		}
+	})
 	if len(input.Protected) > 0 {
 		guarded := want
 		guarded.Data = input.Protected

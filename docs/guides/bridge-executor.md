@@ -113,7 +113,19 @@ plan, err := client.PlanDelivery(ctx, []bridgeclient.Range{{StartNonce: first, C
 
 The client derives the source and tree from the image, splits Epochs in order, verifies membership and opens the exact root through the cache or an Accepted record. All ranges and mirrors share the request, catalog page and Envelope byte limits. `StaticRequests` counts static HTTP exchanges including Tile downloads and redirects. It excludes Ethereum RPC calls. Set a context deadline to bound the entire plan. Without one, the client applies a 30-second timeout. A cache hit needs no evidence object. An unavailable or invalid candidate can fall back within that budget. The first position beyond 32 segments or 256 messages is reported as `*bridgeclient.SplitRequired`. Decide explicitly whether separate transactions are acceptable.
 
-Inspect `ChainID`, `Payer`, `Terms`, `BlockHash`, ordered `Ranges` and their MessageIDs, `To` and `Data`. `Simulation` is the return data of the actual zero-value call with those fees, gas and payer. Ordinary simulation can succeed while a target fails or waits. Use `client.PlanProtectedGeneric(ctx, nonce, payer, terms)` for a single Generic whose target must succeed. Recheck the block before signing and rebuild after reorganization. Neither method signs or submits. `BuildRange` still opens a specified reference offline. For the exact-reference CLI use `view.PrepareReference` with an approved `OpenExecutionView` and close that view after use.
+To choose a specific immutable reference, set `RootRef` on each range. An exact range must fit in one Epoch. The client skips discovery for it and never substitutes a different root. For a batch, pass all ranges in the required execution order to one call. Leave `RootRef` zero only for ranges that should use discovery.
+
+```go
+ranges := []bridgeclient.Range{
+    {StartNonce: first, Count: 1, RootRef: firstRef, Proof: &saved},
+    {StartNonce: second, Count: 1, RootRef: secondRef},
+}
+plan, err := client.PlanDelivery(ctx, ranges, payer, terms)
+```
+
+Here `saved` is the proof previously downloaded by `BuildRange` for that exact interval and reference. The planner verifies it again and derives MessageIDs from its Envelopes. With proofs for every interval and all roots cached by the Dispatcher, you can omit mirrors and set the static request and catalog limits to zero. Keep a positive Envelope byte limit. Ethereum RPC is still required. On a cache miss, provide a mirror and request budget to obtain the opening and Accepted record. A missing opening fails the whole plan.
+
+Inspect `ChainID`, `Payer`, `Terms`, `BlockHash`, ordered `Ranges` and their MessageIDs, `To` and `Data`. `Simulation` is the return data of the actual zero-value call with those fees, gas and payer. Ordinary simulation can succeed while a target fails or waits. Use `client.PlanProtectedGeneric(ctx, nonce, payer, terms)` for a single Generic whose target must succeed. Recheck the block before signing and rebuild after reorganization. Neither method signs or submits. For the exact-reference CLI use `view.PrepareReference` with an approved `OpenExecutionView` and close that view after use.
 
 For an Ethereum principal refund, open `view, err := bridgeclient.OpenExecutionView(ctx, image, routeFile)` and defer `view.Close()` after checking the error. Obtain a `bridge.RefundCandidate` from the joined receipt index or the two original logs. Pass it with the selected height, AcceptedID, original MessageID and a Metis archive client to `view.PrepareRefund`. The client checks the Metis block against the record, requests the Dispatcher account and both storage proofs, and simulates the payment at the pinned Ethereum block. Review the returned recipient, base-unit amount and transaction. If the endpoint precedes the failure, wait for a later record. If it was replaced, reopen the view and review the new proof before signing. Refunds have no RootRef dependency.
 

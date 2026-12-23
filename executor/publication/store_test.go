@@ -120,25 +120,42 @@ func TestS3ConditionalDiscovery(t *testing.T) {
 		o.HTTPClient = fault
 		o.RetryMaxAttempts = 1
 	})
-	h := crypto.Keccak256Hash(tree[:])
-	uncertain := Manifest{Tree: h, Count: 1, RootIdentity: h, RootRef: h}
-	if err = transient.discover(ctx, ledger, uncertain); err == nil || !fault.dropped {
-		t.Fatal("expected lost catalog acknowledgment", err)
+	interrupt := func(h common.Hash) Manifest {
+		t.Helper()
+		fault.dropped = false
+		m := Manifest{Tree: h, Count: 1, RootIdentity: h, RootRef: h}
+		if err := transient.discover(ctx, ledger, m); err == nil || !fault.dropped {
+			t.Fatal("expected lost catalog acknowledgment", err)
+		}
+		return m
 	}
-	if err = s.discover(ctx, ledger, uncertain); err != nil {
+	// First retry with all immutable objects still present.
+	h := crypto.Keccak256Hash(tree[:])
+	if err := s.discover(ctx, ledger, interrupt(h)); err != nil {
 		t.Fatal(err)
 	}
+	checkAppend := func(h common.Hash) (catalogHead, []byte, []byte) {
+		t.Helper()
+		uDir := "v1/trees/" + h.Hex() + "/epochs/0/roots"
+		rawHead, _, err := s.read(ctx, uDir+"/index.json", metadataLimit)
+		var recovered catalogHead
+		if err != nil || json.Unmarshal(rawHead, &recovered) != nil {
+			t.Fatal("missing recovered head", err)
+		}
+		rawPage, _, err := s.read(ctx, uDir+"/pages/"+recovered.Page.Hex()+".json", metadataLimit)
+		var link catalogPage
+		if err != nil || crypto.Keccak256Hash(rawPage) != recovered.Page || json.Unmarshal(rawPage, &link) != nil || link.RootRef != h || link.Previous != nil {
+			t.Fatal("expected a single public append", err)
+		}
+		return recovered, rawHead, rawPage
+	}
+	checkAppend(h)
+
+	// A different interrupted append loses its page before the first retry.
+	h = crypto.Keccak256Hash(h[:])
+	uncertain := interrupt(h)
 	uDir := "v1/trees/" + h.Hex() + "/epochs/0/roots"
-	rawHead, _, err := s.read(ctx, uDir+"/index.json", metadataLimit)
-	var recovered catalogHead
-	if err != nil || json.Unmarshal(rawHead, &recovered) != nil {
-		t.Fatal("missing recovered head", err)
-	}
-	rawPage, _, err := s.read(ctx, uDir+"/pages/"+recovered.Page.Hex()+".json", metadataLimit)
-	var pageAfterRetry catalogPage
-	if err != nil || crypto.Keccak256Hash(rawPage) != recovered.Page || json.Unmarshal(rawPage, &pageAfterRetry) != nil || pageAfterRetry.RootRef != h || pageAfterRetry.Previous != nil {
-		t.Fatal("retry failed to recover the single public append", err)
-	}
+	recovered, rawHead, rawPage := checkAppend(h)
 	// Reopen the ledger and repair an actual missing link, preserving its digest.
 	if err = ledger.Close(); err != nil {
 		t.Fatal(err)
@@ -153,6 +170,35 @@ func TestS3ConditionalDiscovery(t *testing.T) {
 	}
 	if _, _, err = s.read(ctx, pagePath, metadataLimit); !code(err, "NoSuchKey", "NotFound") {
 		t.Fatal("page still present", err)
+	}
+	// The CAS committed before the member marker. The retry must check
+	// the saved page before restoring it and completing that same append.
+	if err = ledger.Set(pageKey(recovered.Page), []byte("{}"), pebble.Sync); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.discover(ctx, ledger, uncertain); err == nil || !strings.Contains(err.Error(), "catalog page digest mismatch") {
+		t.Errorf("invalid retained page: %v", err)
+	}
+	if _, _, err = s.read(ctx, pagePath, metadataLimit); !code(err, "NoSuchKey", "NotFound") {
+		t.Fatal("published a conflicting page", err)
+	}
+	if err = ledger.Set(pageKey(recovered.Page), rawPage, pebble.Sync); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.discover(ctx, ledger, uncertain); err != nil {
+		t.Fatal(err)
+	}
+	if head, _, err := s.read(ctx, uDir+"/index.json", metadataLimit); err != nil || !bytes.Equal(head, rawHead) {
+		t.Fatal("retry changed the single append", err)
+	}
+	if got, _, err := s.read(ctx, pagePath, metadataLimit); err != nil || !bytes.Equal(got, rawPage) {
+		t.Fatal("retry did not recover the original page", err)
+	}
+	if marker, _, err := s.read(ctx, uDir+"/members/"+h.Hex(), common.HashLength); err != nil || !bytes.Equal(marker, h[:]) {
+		t.Fatal("retry did not complete catalog membership", err)
+	}
+	if _, err = s.Client.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: &s.Bucket, Key: &pagePath}); err != nil {
+		t.Fatal(err)
 	}
 	if err = s.repairCatalog(ctx, ledger, uDir, h); err != nil {
 		t.Fatal(err)

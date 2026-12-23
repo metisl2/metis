@@ -68,7 +68,7 @@ func OpenExecutionView(ctx context.Context, image *genesis.Image, route string) 
 }
 
 // PrepareReference verifies an exact caller-selected immutable reference.
-// This is the low-level CLI path. PlanDelivery discovers and simulates instead.
+// The CLI uses this path. PlanDelivery can combine references and simulate the whole call.
 func (v *ExecutionView) PrepareReference(ctx context.Context, client *http.Client, origin *url.URL, domain bridge.SourceDomain, ref common.Hash, nonce, width uint64, budget int64) (Proof, Transaction, error) {
 	p, err := BuildRange(ctx, client, origin, domain, ref, nonce, width, budget)
 	if err != nil {
@@ -116,6 +116,9 @@ func (v *ExecutionView) opening(ctx context.Context, client *http.Client, origin
 		return proof, err
 	}
 	if !authenticated {
+		if origin == nil {
+			return proof, errors.New("uncached root requires a static evidence mirror")
+		}
 		raw, err := readObject(ctx, client, origin, fmt.Sprintf("v1/root-evidence/%s/%s.bin", root, p.Evidence), 1<<20)
 		if err != nil {
 			return proof, err

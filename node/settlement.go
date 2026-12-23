@@ -17,8 +17,14 @@ import (
 
 type settlementBackend struct {
 	current    *atomic.Pointer[settlementObservation]
+	check      *atomic.Pointer[SettlementCheck]
 	onConflict func([]byte) error
 }
+
+// Pebble records the cumulative logical WAL input for each open store.
+// Writes outside verified append operations invalidate match reuse. These
+// counters never authenticate records or survive a reopen.
+type historyWrites struct{ cl, el uint64 }
 
 // One atomic publication joins the verifier observation to its matched
 // prefix. A pinned reader may see newer observations, never a newer Local.
@@ -150,8 +156,39 @@ type SettlementSample struct {
 // PublishedSettlement returns the last projection without touching history storage.
 func (h *History) PublishedSettlement() *SettlementSample { return h.settlementSample }
 
+// SettlementCheck reports the last full check or failed publication.
+// FirstH and LastH delimit the requested local records, including on error.
+type SettlementCheck struct {
+	Observed           time.Time
+	AtH, FirstH, LastH uint64
+	Error              string `json:",omitempty"`
+}
+
+func (h *History) LastSettlementCheck() *SettlementCheck {
+	return h.settlement.check.Load()
+}
+
+func (h *History) recordSettlementCheck(facts protocol.SettlementFacts, err error) {
+	check := &SettlementCheck{AtH: h.head.H, Observed: time.Now()}
+	found := false
+	for i := range facts.FinalizedRecords {
+		at := facts.FinalizedRecords[i].Head.H
+		if h.hasConsensusHeight(at) {
+			if !found || at < check.FirstH {
+				check.FirstH = at
+			}
+			found = true
+			check.LastH = max(check.LastH, at)
+		}
+	}
+	if err != nil {
+		check.Error = err.Error()
+	}
+	h.settlement.check.Store(check)
+}
+
 // PublishSettlement installs an immutable view from the local L1 verifier.
-func (n *Node) PublishSettlement(view protocol.SettlementFacts) error {
+func (n *Node) PublishSettlement(view protocol.SettlementFacts) (err error) {
 	n.runtime.coordinator.Lock()
 	defer n.runtime.coordinator.Unlock()
 	history := *n.runtime.published.Load()
@@ -159,7 +196,16 @@ func (n *Node) PublishSettlement(view protocol.SettlementFacts) error {
 	// against that checkpoint before reusing any local matches.
 	trust, _ := history.StateCheckpointTrust()
 	observation := &settlementObservation{facts: view, baseID: trust.AcceptedID}
-	reused := observation.reuse(history.settlement.current.Load())
+	writes := n.runtime.historyWrites()
+	var reused []*finalizedMatch
+	if check := history.LastSettlementCheck(); writes == n.runtime.matchedAt && (check == nil || check.Error == "") {
+		reused = observation.reuse(history.settlement.current.Load())
+	}
+	defer func() {
+		if reused == nil || err != nil {
+			history.recordSettlementCheck(view, err)
+		}
+	}()
 	projected, err := n.projectUnderCoordinator(history, view, observation, reused)
 	if err != nil {
 		return err
@@ -186,6 +232,7 @@ func (n *Node) PublishSettlement(view protocol.SettlementFacts) error {
 	observation.schedule(history.head.H)
 	history.cacheDA(projected)
 	history.settlementSample = &SettlementSample{AtH: history.head.H, Observed: time.Now(), Safe: projected.Safe, Finalized: projected.Finalized}
+	n.runtime.matchedAt = writes
 	history.settlement.current.Store(observation)
 	n.runtime.published.Store(&history)
 	return nil
@@ -198,7 +245,9 @@ func (n *Node) HaltSettlement(evidence []byte) error {
 
 func (n *History) SettlementView() (protocol.SettlementView, error) {
 	if view := n.settlement.facts(); view != nil {
-		return n.projectSettlement(*view, nil, nil)
+		projected, err := n.projectSettlement(*view, nil, nil)
+		n.recordSettlementCheck(*view, err)
+		return projected, err
 	}
 	return n.snapshotView(), nil
 }

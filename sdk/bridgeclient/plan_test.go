@@ -28,40 +28,41 @@ import (
 )
 
 func TestAtomicLimits(t *testing.T) {
-	parts, err := splitRanges([]Range{{8, 3}, {0, 2}}, 3)
-	if err != nil || !slices.Equal(parts, []Range{{8, 1}, {9, 2}, {0, 2}}) {
+	parts, err := splitRanges([]Range{{StartNonce: 8, Count: 3}, {StartNonce: 0, Count: 2}}, 3)
+	if err != nil || !slices.Equal(parts, []Range{{StartNonce: 8, Count: 1}, {StartNonce: 9, Count: 2}, {StartNonce: 0, Count: 2}}) {
 		t.Fatal("lost Epoch or request order", parts, err)
 	}
 	for _, c := range []struct{ capacity, n, safe uint64 }{{1, 33, 32}, {300, 257, 256}} {
-		partial, err := splitRanges([]Range{{0, c.n}}, c.capacity)
+		partial, err := splitRanges([]Range{{StartNonce: 0, Count: c.n}}, c.capacity)
 		var split *SplitRequired
 		if len(partial) != 0 || !errors.As(err, &split) || split.RangeIndex != 0 || split.Nonce != c.safe {
 			t.Fatal("wrong split", err)
 		}
-		if _, err := splitRanges([]Range{{0, c.safe}}, c.capacity); err != nil {
+		if _, err := splitRanges([]Range{{StartNonce: 0, Count: c.safe}}, c.capacity); err != nil {
 			t.Fatal(err)
 		}
 	}
 	// The first unprocessed position belongs to the caller's input, even
 	// after the first input has been subdivided across multiple Epochs.
-	partial, err := splitRanges([]Range{{0, 31}, {80, 2}}, 1)
+	partial, err := splitRanges([]Range{{StartNonce: 0, Count: 31}, {StartNonce: 80, Count: 2}}, 1)
 	var split *SplitRequired
 	if len(partial) != 0 || !errors.As(err, &split) || split.RangeIndex != 1 || split.Nonce != 81 {
 		t.Fatal("wrong second-input split", err)
 	}
-	for _, invalid := range [][]Range{nil, {{0, 0}}, {{math.MaxUint64, 2}}} {
+	for _, invalid := range [][]Range{nil, {{Count: 0}}, {{StartNonce: math.MaxUint64, Count: 2}},
+		{{Count: 1, Proof: &Proof{}}}, {{StartNonce: 2, Count: 2, RootRef: common.Hash{1}}}} {
 		if _, err := splitRanges(invalid, 3); err == nil {
-			t.Fatal("accepted an empty or overflowing interval", invalid)
+			t.Fatal("accepted an invalid interval", invalid)
 		}
 	}
 }
 
 type planRPC struct {
-	head               *types.Header
-	to, payer          common.Address
-	cache, simulations int
-	data               []byte
-	reorg, revert      bool
+	head                *types.Header
+	to, payer           common.Address
+	cache, simulations  int
+	data                []byte
+	reorg, revert, cold bool
 }
 type planCall struct {
 	To, From                                common.Address
@@ -79,7 +80,9 @@ func (b *planRPC) Call(call planCall, at rpc.BlockNumberOrHash) (hexutil.Bytes, 
 		}
 		b.cache++
 		out := make([]byte, 64)
-		out[31] = 1
+		if !b.cold {
+			out[31] = 1
+		}
 		return out, nil
 	}
 	if call.From != b.payer || call.Gas != 900000 || call.MaxFeePerGas != 5 || call.MaxPriorityFeePerGas != 2 {
@@ -105,11 +108,11 @@ func (b *planRPC) GetBlockByNumber(h string, _ bool) (*types.Header, error) {
 
 func TestPinnedDeliveryPlan(t *testing.T) {
 	var v struct {
-		Source               bridge.SourceDomain
-		Next, NextRoot, Tree common.Hash
-		MessageIDs           []common.Hash
-		Objects              map[string]hexutil.Bytes
-		Batch                struct{ Cached hexutil.Bytes }
+		Source                      bridge.SourceDomain
+		First, Next, NextRoot, Tree common.Hash
+		MessageIDs                  []common.Hash
+		Objects                     map[string]hexutil.Bytes
+		Batch                       struct{ Cached hexutil.Bytes }
 	}
 	raw, err := os.ReadFile("../../spec/testvectors/executor/static-discovery.json")
 	if err != nil {
@@ -123,12 +126,17 @@ func TestPinnedDeliveryPlan(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	type mirrorConfig struct{ corrupt, catalogOnly bool }
+	type mirrorConfig struct{ corrupt, catalogOnly, immutableOnly bool }
 	mirror := func(cfg mirrorConfig) *url.URL {
 		page := []byte(`{"rootRef":"` + v.Next.Hex() + `"}`)
 		digest := crypto.Keccak256Hash(page)
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			path := strings.TrimPrefix(r.URL.Path, "/")
+			if cfg.immutableOnly && strings.HasSuffix(path, ".json") {
+				t.Error("exact reference consulted discovery")
+				http.NotFound(w, r)
+				return
+			}
 			if cfg.catalogOnly {
 				switch path {
 				case dir + "latest.json":
@@ -174,20 +182,24 @@ func TestPinnedDeliveryPlan(t *testing.T) {
 	defer view.Close()
 	c := Client{Mirrors: []*url.URL{mirror(mirrorConfig{corrupt: true}), mirror(mirrorConfig{})}, Limits: Limits{StaticRequests: 100, CatalogPages: 4, EnvelopeBytes: 1 << 20}}
 	plan := func(entry entryPoint, parts ...Range) (DeliveryPlan, error) {
+		parts, err := splitRanges(parts, 3)
+		if err != nil {
+			return DeliveryPlan{}, err
+		}
 		return c.planAt(t.Context(), view, v.Source, 3, parts, b.payer, Terms{900000, big.NewInt(5), big.NewInt(2)}, entry)
 	}
-	batch, err := plan(ordinary, Range{1, 1}, Range{0, 1})
+	batch, err := plan(ordinary, Range{StartNonce: 1, Count: 1}, Range{StartNonce: 0, Count: 1})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !bytes.Equal(batch.Data, v.Batch.Cached) || !bytes.Equal(b.data, batch.Data) || batch.Payer != b.payer || batch.To != b.to || batch.ChainID.Cmp(v.Source.TargetChainId) != 0 || batch.BlockHash != b.head.Hash() || b.simulations != 1 || b.cache != 1 || len(batch.Ranges) != 2 || batch.Ranges[0].MessageIDs[0] != v.MessageIDs[1] || batch.Ranges[1].RootRef != v.Next {
 		t.Fatal("wrong cached batch or simulation")
 	}
-	single, err := plan(ordinary, Range{0, 1})
+	single, err := plan(ordinary, Range{StartNonce: 0, Count: 1})
 	if err != nil {
 		t.Fatal(err)
 	}
-	safe, err := plan(protected, Range{0, 1})
+	safe, err := plan(protected, Range{StartNonce: 0, Count: 1})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -195,20 +207,20 @@ func TestPinnedDeliveryPlan(t *testing.T) {
 	if hexutil.Encode(safe.Data[:4]) != "0x5eefba96" || hexutil.Encode(single.Data[:4]) != "0x9d576988" || !bytes.Equal(single.Data[4:], safe.Data[4:]) {
 		t.Fatal("wrong Generic call")
 	}
-	if p, err := plan(ordinary, Range{0, 1}, Range{0, 1}); err == nil || len(p.Data) != 0 || b.simulations != 3 {
+	if p, err := plan(ordinary, Range{StartNonce: 0, Count: 1}, Range{StartNonce: 0, Count: 1}); err == nil || len(p.Data) != 0 || b.simulations != 3 {
 		t.Fatal("simulated overlap")
 	}
 	b.revert = true
-	if p, err := plan(protected, Range{0, 1}); err == nil || !strings.Contains(err.Error(), "GenericTargetFailed") || p.Data != nil {
+	if p, err := plan(protected, Range{StartNonce: 0, Count: 1}); err == nil || !strings.Contains(err.Error(), "GenericTargetFailed") || p.Data != nil {
 		t.Fatal("released reverted plan", err)
 	}
 	b.revert = false
 	b.reorg = true
-	if p, err := plan(ordinary, Range{0, 1}); !errors.Is(err, l1source.ErrReferencePending) || p.Data != nil {
+	if p, err := plan(ordinary, Range{StartNonce: 0, Count: 1}); !errors.Is(err, l1source.ErrReferencePending) || p.Data != nil {
 		t.Fatal("released reorged plan", err)
 	}
 	c.Limits.StaticRequests = 1
-	if p, err := plan(ordinary, Range{0, 1}); !errors.Is(err, errStaticLimit) || len(p.Data) != 0 {
+	if p, err := plan(ordinary, Range{StartNonce: 0, Count: 1}); !errors.Is(err, errStaticLimit) || len(p.Data) != 0 {
 		t.Fatal("mirror reset request budget", err)
 	}
 	// Each mirror needs a catalog page and a full Envelope. The first
@@ -219,12 +231,12 @@ func TestPinnedDeliveryPlan(t *testing.T) {
 	before := b.simulations
 	for _, limits := range []Limits{{100, 1, 2 * one}, {100, 2, one}} {
 		c.Limits = limits
-		if p, err := plan(ordinary, Range{0, 1}); err == nil || len(p.Data) != 0 || b.simulations != before {
+		if p, err := plan(ordinary, Range{StartNonce: 0, Count: 1}); err == nil || len(p.Data) != 0 || b.simulations != before {
 			t.Fatal("mirror reset shared limits", limits, err)
 		}
 	}
 	c.Limits = Limits{100, 2, 2 * one}
-	if p, err := plan(ordinary, Range{0, 1}); err != nil || !bytes.Equal(p.Data, single.Data) || b.simulations != before+1 || p.Ranges[0].AcceptedID != (common.Hash{}) {
+	if p, err := plan(ordinary, Range{StartNonce: 0, Count: 1}); err != nil || !bytes.Equal(p.Data, single.Data) || b.simulations != before+1 || p.Ranges[0].AcceptedID != (common.Hash{}) {
 		t.Fatal("cache fallback at exact budget", err)
 	}
 
@@ -255,10 +267,95 @@ func TestPinnedDeliveryPlan(t *testing.T) {
 	c.Mirrors = []*url.URL{origin}
 	c.Limits.EnvelopeBytes = 1 << 20
 	checks := b.cache
-	rotated, err := plan(ordinary, Range{1, 1}, Range{0, 1})
+	rotated, err := plan(ordinary, Range{StartNonce: 1, Count: 1}, Range{StartNonce: 0, Count: 1})
 	if err != nil || !usedAlternate.Load() || b.cache != checks+1 || !bytes.Equal(rotated.Data, v.Batch.Cached) ||
 		len(rotated.Ranges) != 2 || rotated.Ranges[0].RootRef != v.Next || rotated.Ranges[1].RootRef != v.Next ||
 		rotated.Ranges[0].AcceptedID != (common.Hash{}) || rotated.Ranges[1].AcceptedID != (common.Hash{}) {
 		t.Fatalf("changed the original authentication after rediscovery: %+v, %v", rotated.Ranges, err)
 	}
+
+	saveProofs := func(t *testing.T, origin *url.URL, parts []Range) {
+		t.Helper()
+		for i, r := range parts {
+			p, err := BuildRange(t.Context(), http.DefaultClient, origin, v.Source, r.RootRef, r.StartNonce, r.Count, 1<<20)
+			if err != nil {
+				t.Fatal(err)
+			}
+			parts[i].Proof = &p
+		}
+	}
+	t.Run("distinct exact roots", func(t *testing.T) {
+		origin := mirror(mirrorConfig{immutableOnly: true})
+		c.Mirrors = []*url.URL{origin}
+		c.Limits = Limits{StaticRequests: 32, EnvelopeBytes: 1 << 20}
+		parts := []Range{{StartNonce: 1, Count: 1, RootRef: v.Next}, {StartNonce: 0, Count: 1, RootRef: v.First}}
+		checks, calls := b.cache, b.simulations
+		exact, err := plan(ordinary, parts...)
+		if err != nil || len(exact.Ranges) != 2 || exact.Ranges[0].RootRef != v.Next || exact.Ranges[1].RootRef != v.First ||
+			exact.Ranges[0].Identity == exact.Ranges[1].Identity || b.cache != checks+2 || b.simulations != calls+1 {
+			t.Fatalf("expected one transaction with two authenticated roots: %+v, %v", exact.Ranges, err)
+		}
+		saveProofs(t, origin, parts)
+		c.Mirrors = nil
+		c.Limits.StaticRequests = 0
+		saved, err := plan(ordinary, parts...)
+		if err != nil || !bytes.Equal(saved.Data, exact.Data) || b.cache != checks+4 || b.simulations != calls+2 {
+			t.Fatal("lost a root or reused authentication across plans", err)
+		}
+	})
+
+	t.Run("exact references and saved proofs", func(t *testing.T) {
+		origin := mirror(mirrorConfig{immutableOnly: true})
+		c.Mirrors = []*url.URL{origin}
+		c.Limits = Limits{StaticRequests: 32, EnvelopeBytes: 1 << 20}
+		parts := []Range{{StartNonce: 1, Count: 1, RootRef: v.Next}, {StartNonce: 0, Count: 1, RootRef: v.Next}}
+		exact, err := plan(ordinary, parts...)
+		if err != nil || !bytes.Equal(exact.Data, v.Batch.Cached) {
+			t.Fatalf("exact batch without discovery: %v", err)
+		}
+		saveProofs(t, origin, parts)
+		c.Mirrors = nil
+		c.Limits.StaticRequests = 0
+		checks, calls := b.cache, b.simulations
+		saved, err := plan(ordinary, parts...)
+		if err != nil || !bytes.Equal(saved.Data, v.Batch.Cached) || b.cache != checks+1 || b.simulations != calls+1 || len(saved.Ranges) != 2 || saved.Ranges[0].MessageIDs[0] != v.MessageIDs[1] {
+			t.Fatal("cached delivery required a static server or lost caller order", err)
+		}
+		if p, err := plan(ordinary, parts[1]); err != nil || !bytes.Equal(p.Data, single.Data) {
+			t.Fatal("single saved proof", err)
+		}
+		calls = b.simulations
+		reject := func(input ...Range) {
+			t.Helper()
+			if got, err := plan(ordinary, input...); err == nil || got.Data != nil || b.simulations != calls {
+				t.Fatal("invalid proof reached simulation or returned calldata", err)
+			}
+		}
+		reject(parts[0], parts[0])
+		other := parts[0]
+		other.RootRef = ref
+		reject(other)
+		other = parts[0]
+		other.StartNonce = 0
+		reject(other)
+		parts[0].Proof.Aux[0][0] ^= 1
+		reject(parts...)
+		parts[0].Proof.Aux[0][0] ^= 1
+		parts[0].Proof.Envelopes[0][0] ^= 1
+		reject(parts...)
+		parts[0].Proof.Envelopes[0][0] ^= 1
+		parts[0].Proof.Identity.EpochCapacity++
+		reject(parts...)
+		parts[0].Proof.Identity.EpochCapacity--
+		c.Limits.EnvelopeBytes = one
+		reject(parts...)
+		c.Limits.EnvelopeBytes = 1 << 20
+		b.cold = true
+		reject(parts...)
+		b.cold = false
+		b.reorg = true
+		if p, err := plan(ordinary, parts...); !errors.Is(err, l1source.ErrReferencePending) || p.Data != nil {
+			t.Fatal("released saved proofs on a replaced view", err)
+		}
+	})
 }

@@ -147,11 +147,24 @@ func (n *Node) restoreSnapshotBase() error {
 		n.historyBase = base
 		return nil
 	}
-	head, err := earlier.head(n.image)
+	accepted, err := earlier.Base.Accepted(n.image, earlier.Trust)
 	if err != nil {
 		return err
 	}
-	n.historyBase = &installedBase{Header: earlier.Base.Header, Head: head, Trust: earlier.Trust}
+	head, err := earlier.Base.OpenHead(n.image, accepted.StateAnchor)
+	if err != nil {
+		return err
+	}
+	// The old EL state has been reclaimed. Bind the original publication
+	// to its accepted CL root without reopening that EL generation.
+	root := n.image.GenesisAnchorRoot()
+	if sources := earlier.Base.Sources; len(sources) != 0 {
+		root = sources[len(sources)-1].Root
+	}
+	if _, err := earlier.Base.NativeState(n.image, root, head.ConsensusRoot, accepted.Outbox); err != nil {
+		return err
+	}
+	n.historyBase = &installedBase{Header: earlier.Base.Header, Head: head, Trust: earlier.Trust, Source: sourceState{parentRoot: root}}
 	return nil
 }
 

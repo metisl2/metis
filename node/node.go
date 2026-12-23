@@ -81,6 +81,8 @@ type History struct {
 type installedView = History
 
 type nodeRuntime struct {
+	historyWrites       func() historyWrites
+	matchedAt           historyWrites // protected by the coordinator
 	metrics             *telemetry.Node
 	keyReveals          map[protocol.KeyRevealCommitment]QueuedKeyReveal // protected by coordinator
 	keyRevealCounts     map[uint64]int
@@ -349,6 +351,9 @@ func (c *Coordinator) openNode(ctx context.Context, dir string, image *genesis.I
 	}
 	n, err := c.loadNodeState(ctx, image, cl, el, stateDB, trieDB, stateDir)
 	if err == nil {
+		n.runtime.historyWrites = func() historyWrites {
+			return historyWrites{cl.Metrics().WAL.BytesIn, ekv.Metrics().WAL.BytesIn}
+		}
 		n.discardInactiveStateDirectories()
 	}
 	return n, err
@@ -363,7 +368,10 @@ func (c *Coordinator) loadNodeState(ctx context.Context, image *genesis.Image, c
 		installedBackend: backend,
 		runtime:          &nodeRuntime{coordinator: c, metrics: telemetry.From(ctx)}, frozen: frozen, verified: make(map[common.Hash]l1source.Anchor),
 	}
-	n.settlement = settlementBackend{new(atomic.Pointer[settlementObservation]), n.persistSettlementConflict}
+	n.settlement = settlementBackend{
+		current: new(atomic.Pointer[settlementObservation]), onConflict: n.persistSettlementConflict,
+		check: new(atomic.Pointer[SettlementCheck]),
+	}
 	n.source = sourceState{image.Anchor(), n.image.GenesisAnchorRoot(), n.image.GenesisAnchorRoot()}
 	native, err := image.BidState()
 	if err != nil {
@@ -529,6 +537,9 @@ func (n *Node) importRecord(ctx context.Context, data []byte, r *protocol.Record
 	}
 	ctx, end := telemetry.Start(ctx, "sync", "install")
 	defer func() { end(telemetry.Result(retErr)) }()
+	// A verified successor appends to permanent history. Carry the matched
+	// prefix across this commit only if neither store changed beforehand.
+	carryMatches := n.settlement.current.Load() != nil && n.runtime.matchedAt == n.runtime.historyWrites()
 	// A retry may only install the record which owns the outstanding commit.
 	saved, err := storage.PendingRecord(n.cl)
 	if err != nil {
@@ -587,6 +598,9 @@ func (n *Node) importRecord(ctx context.Context, data []byte, r *protocol.Record
 	}
 	if err = n.publish(next, plan, &replay, r); err != nil {
 		return err
+	}
+	if carryMatches {
+		n.runtime.matchedAt = n.runtime.historyWrites()
 	}
 	if metrics := telemetry.From(ctx); metrics != nil {
 		sampleProduction(&replay, parentRoles, next, n.frozen.Escrow, previousPublication).publish(ctx, metrics)
@@ -1014,6 +1028,9 @@ func (v *History) readView() *chainview.View {
 	if v.base != nil {
 		s := v.base.Source
 		base = &chainview.SourceBase{ExecutionHash: v.base.Head.ExecutionHash, Applied: s.applied, Root: s.parentRoot, Anchor: s.parent}
+		if v.historyBase != nil {
+			base.HistoryRoot = v.historyBase.Source.parentRoot
+		}
 	}
 	return chainview.New(v.Records(), v.ExecutionChain(), v, v.native, v.el, base, v.logIndex)
 }

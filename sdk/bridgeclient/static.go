@@ -2,8 +2,8 @@
 package bridgeclient
 
 import (
+	"bytes"
 	"context"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -53,17 +53,17 @@ func readRoot(ctx context.Context, client *http.Client, origin *url.URL, domain 
 	if err != nil {
 		return p, err
 	}
-	tag := crypto.Keccak256([]byte("METIS_ROOT_REF_V1"))
-	var format common.Hash
-	binary.BigEndian.PutUint32(format[28:], uint32(imt.TileFormatV1))
-	if len(raw) != 96 || crypto.Keccak256Hash(tag, crypto.Keccak256(raw)) != ref || common.Hash(raw[32:64]) != format {
+	if len(raw) != 3*common.HashLength {
 		return p, errors.New("invalid static RootRef")
 	}
 	rootID := common.Hash(raw[:32])
+	p.Evidence = common.Hash(raw[64:])
+	if !bytes.Equal(raw, imt.RootRefBytes(rootID, imt.TileFormatV1, p.Evidence)) || referenceID(raw) != ref {
+		return p, errors.New("invalid static RootRef")
+	}
 	if expectedRoot != (common.Hash{}) && rootID != expectedRoot {
 		return p, errCatalogRoot
 	}
-	p.Evidence = common.Hash(raw[64:])
 	raw, err = readObject(ctx, client, origin, "v1/roots/"+rootID.Hex()+"/root.bin", 288)
 	if err != nil {
 		return p, err
@@ -108,12 +108,9 @@ func openEnvelopes(ctx context.Context, client *http.Client, origin *url.URL, do
 				return p, err
 			}
 		}
-		env, c, err := bridge.DecodeAppended(domain, raw)
+		c, err := envelopeAt(domain, raw, nonce+i)
 		if err != nil {
 			return p, err
-		}
-		if env.SourceNonce != nonce+i {
-			return p, errors.New("unexpected Envelope nonce")
 		}
 		if i == uint64(len(p.Envelopes)) {
 			p.Envelopes = append(p.Envelopes, raw)
@@ -126,6 +123,49 @@ func openEnvelopes(ctx context.Context, client *http.Client, origin *url.URL, do
 		return p, err
 	}
 	p.Aux = aux
+	return p, nil
+}
+
+func referenceID(raw []byte) common.Hash {
+	return crypto.Keccak256Hash(crypto.Keccak256([]byte("METIS_ROOT_REF_V1")), crypto.Keccak256(raw))
+}
+
+func envelopeAt(domain bridge.SourceDomain, raw []byte, nonce uint64) (bridge.Commitments, error) {
+	env, c, err := bridge.DecodeAppended(domain, raw)
+	if err == nil && env.SourceNonce != nonce {
+		err = errors.New("unexpected Envelope nonce")
+	}
+	return c, err
+}
+
+// A saved proof is caller input. Rebuild message IDs from the canonical
+// envelopes and verify membership before consulting the Dispatcher cache.
+func (r Range) verifySaved(domain bridge.SourceDomain, tree common.Hash, remaining *int64) (Proof, error) {
+	p := *r.Proof
+	id, err := p.Identity.ID()
+	if err != nil {
+		return Proof{}, err
+	}
+	if imt.TreeID(p.Identity) != tree || p.StartNonce != r.StartNonce || uint64(len(p.Envelopes)) != r.Count ||
+		r.StartNonce < p.Identity.EpochStartNonce || referenceID(imt.RootRefBytes(id, imt.TileFormatV1, p.Evidence)) != r.RootRef {
+		return Proof{}, errRootCoverage
+	}
+	p.MessageIDs = make([]common.Hash, len(p.Envelopes))
+	leaves := make([]common.Hash, len(p.Envelopes))
+	for i, raw := range p.Envelopes {
+		if int64(len(raw)) > *remaining {
+			return Proof{}, errEnvelopeBudget
+		}
+		*remaining -= int64(len(raw))
+		c, err := envelopeAt(domain, raw, p.StartNonce+uint64(i))
+		if err != nil {
+			return Proof{}, err
+		}
+		p.MessageIDs[i], leaves[i] = c.MessageID, c.Leaf
+	}
+	if !imt.VerifyRange(p.Identity.Root, p.Identity.EpochCount, p.StartNonce-p.Identity.EpochStartNonce, leaves, p.Aux) {
+		return Proof{}, errors.New("invalid saved range proof")
+	}
 	return p, nil
 }
 

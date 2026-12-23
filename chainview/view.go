@@ -30,6 +30,7 @@ type Backend interface {
 
 type SourceBase struct {
 	ExecutionHash, Applied, Root common.Hash
+	HistoryRoot                  common.Hash // Publication at the original imported execution block.
 	Anchor                       l1source.Anchor
 }
 

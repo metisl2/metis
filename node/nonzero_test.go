@@ -196,13 +196,17 @@ func TestLegacyValidatorRecovery(t *testing.T) {
 		t.Fatal("snapshot lost retired members or outstanding principal")
 	}
 	f.clock = testClock(last.MatureAt)
-	for i := 1; i < 4; i++ {
+	// H2 matures the remaining four requests. H3 pays all 16 Gwei.
+	for i, unpaid := range []uint64{16, 0, 0} {
 		f.selfBuild()
-		if err := restored.Import(t.Context(), f.steps[i].Record); err != nil {
+		if err := restored.Import(t.Context(), f.steps[i+1].Record); err != nil {
 			t.Fatal(err)
 		}
 		if restored.Head() != f.n.Head() {
-			t.Fatalf("H%d diverged after snapshot", i+1)
+			t.Fatalf("H%d diverged after snapshot", i+2)
+		}
+		if got := restored.native.Custody.UnpaidPrincipalGwei; got != unpaid {
+			t.Fatalf("H%d restored unpaid principal = %d Gwei, want %d", i+2, got, unpaid)
 		}
 	}
 	// Payment order is FIFO for already due items, then maturity and

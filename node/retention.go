@@ -71,9 +71,11 @@ type HistoryRanges struct {
 	FirstRecord, WitnessPrunedThrough              uint64
 }
 
-func (n *Node) StateScheme() string { return n.trie.Scheme() }
+func (n *History) StateScheme() string { return n.trie.Scheme() }
 
-func (n *Node) HistoryRanges() HistoryRanges {
+// Ranges reads the permanent CL/EL stores and the published state
+// boundary. It needs neither the coordinator nor the retiring state trie.
+func (n *History) Ranges() HistoryRanges {
 	r := HistoryRanges{ELStateFrom: n.image.Execution.Number, ProofFrom: n.image.Execution.Number,
 		TransactionIndexFrom: n.image.Execution.Number + 1, TraceFrom: n.image.Execution.Number + 1,
 		FirstRecord: n.Records().FirstRecord()}
@@ -86,13 +88,16 @@ func (n *Node) HistoryRanges() HistoryRanges {
 	if tail := rawdb.ReadTxIndexTail(n.el); tail != nil {
 		r.TransactionIndexFrom = *tail
 	}
-	if matcher := n.InstalledView().NewLogMatcher(); matcher != nil {
+	if matcher := n.readView().NewLogMatcher(); matcher != nil {
 		defer matcher.Close()
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
 		defer cancel()
 		if coverage, err := matcher.SyncLogIndex(ctx); err == nil && !coverage.IndexedBlocks.IsEmpty() {
 			first, last := coverage.IndexedBlocks.First(), coverage.IndexedBlocks.Last()
-			r.LogIndexFrom, r.LogIndexTo = &first, &last
+			if first <= n.head.E {
+				last = min(last, n.head.E)
+				r.LogIndexFrom, r.LogIndexTo = &first, &last
+			}
 		}
 	}
 	if progress, err := n.WitnessPruneProgress(); err == nil {

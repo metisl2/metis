@@ -4,7 +4,6 @@ package publication
 import (
 	"bytes"
 	"context"
-	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -18,6 +17,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/crypto"
 
+	"github.com/metisl2/metis/executor/imt"
 	"github.com/metisl2/metis/protocol"
 )
 
@@ -111,11 +111,7 @@ type Manifest struct {
 }
 
 func (m Manifest) refBytes() []byte {
-	raw := make([]byte, 3*common.HashLength)
-	copy(raw, m.RootIdentity[:])
-	binary.BigEndian.PutUint32(raw[60:64], uint32(m.TileFormatVersion))
-	copy(raw[64:], m.Evidence[:])
-	return raw
+	return imt.RootRefBytes(m.RootIdentity, m.TileFormatVersion, m.Evidence)
 }
 
 type catalogHead struct {
@@ -230,7 +226,7 @@ func (s Store) appendPage(ctx context.Context, ledger *pebble.DB, dir string, re
 		if !code(err, "PreconditionFailed", "ConditionalRequestConflict") {
 			return nil, err
 		}
-		applied, err := s.appendApplied(ctx, dir, begin, page.Previous, ref)
+		applied, err := s.appendApplied(ctx, ledger, dir, begin, page.Previous, ref)
 		if err != nil || applied {
 			return nil, err
 		}
@@ -259,7 +255,7 @@ func pageKey(id common.Hash) []byte {
 	return append([]byte("catalog-page/"), id[:]...)
 }
 
-func (s Store) appendApplied(ctx context.Context, dir, begin string, at *common.Hash, ref common.Hash) (bool, error) {
+func (s Store) appendApplied(ctx context.Context, ledger *pebble.DB, dir, begin string, at *common.Hash, ref common.Hash) (bool, error) {
 	base, _, err := s.read(ctx, begin, common.HashLength)
 	if err != nil {
 		return false, err
@@ -269,15 +265,10 @@ func (s Store) appendApplied(ctx context.Context, dir, begin string, at *common.
 	}
 
 	for at != nil && *at != common.Hash(base) {
-		data, _, err := s.read(ctx, dir+"/pages/"+at.Hex()+".json", metadataLimit)
+		// A previous CAS can be visible before the member marker. Restore
+		// its exact link from the durable ledger before completing the append.
+		p, err := s.recoverPage(ctx, ledger, dir, *at)
 		if err != nil {
-			return false, err
-		}
-		if crypto.Keccak256Hash(data) != *at {
-			return false, errors.New("catalog page digest mismatch")
-		}
-		var p catalogPage
-		if err = json.Unmarshal(data, &p); err != nil {
 			return false, err
 		}
 		if p.RootRef == ref {

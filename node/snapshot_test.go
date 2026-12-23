@@ -333,7 +333,7 @@ func TestFinalizedSnapshot(t *testing.T) {
 		checkAnchorFees(t, n, client)
 	}
 	checkView(t, n)
-	if first := n.HistoryRanges().FirstRecord; first != 0 {
+	if first := n.History().Ranges().FirstRecord; first != 0 {
 		t.Fatalf("snapshot reported signed records before replay: %d", first)
 	}
 	if _, err := n.Records().InstalledHeadAt(1); err == nil {
@@ -401,7 +401,7 @@ func TestFinalizedSnapshot(t *testing.T) {
 		if _, err = n.ReplayBundle(ctx, storage.ReplayBundle{Record: b, Witness: w, Source: source}, nil, nil); err != nil {
 			t.Fatal(h, err)
 		}
-		if first := n.HistoryRanges().FirstRecord; first != base.Head.H+1 {
+		if first := n.History().Ranges().FirstRecord; first != base.Head.H+1 {
 			t.Fatalf("signed record coverage starts at %d, want %d", first, base.Head.H+1)
 		}
 		want, err := ref.Records().InstalledHeadAt(h)

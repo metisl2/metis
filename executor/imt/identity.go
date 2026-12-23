@@ -21,3 +21,12 @@ func TreeID(r bridge.RootIdentity) common.Hash {
 	fields[2][31] = Depth
 	return crypto.Keccak256Hash(treeTag[:], r.SourceDomain[:], r.OutboxInstanceId[:], fields[0][:], fields[1][:], fields[2][:])
 }
+
+// RootRefBytes encodes the immutable reference shared by publishers and clients.
+func RootRefBytes(root common.Hash, version protocol.TileFormatVersion, evidence common.Hash) []byte {
+	raw := make([]byte, 3*common.HashLength)
+	copy(raw, root[:])
+	binary.BigEndian.PutUint32(raw[60:64], uint32(version))
+	copy(raw[64:], evidence[:])
+	return raw
+}

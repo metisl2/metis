@@ -257,6 +257,62 @@ func TestFinalizedStateRotation(t *testing.T) {
 		t.Fatal("expected exit before cleanup")
 	}
 	archive := filepath.Join(work, "history")
+	crash := func(t *testing.T, dir, stage string) {
+		t.Helper()
+		cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestFinalizedStateRotation$")
+		cmd.Env = append(os.Environ(), "METIS_ROTATION_DIR="+dir, "METIS_ROTATION_CRASH="+stage)
+		out, err := cmd.CombinedOutput()
+		wantExit := 73
+		if stage == "finality-replaced" {
+			wantExit = 0
+		}
+		if cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != wantExit {
+			t.Fatalf("rotation did not reach %s: %s: %v", stage, out, err)
+		}
+	}
+	t.Run("imported history", func(t *testing.T) {
+		snap, err := jsonfile.Read[chainsnapshot.Snapshot](filepath.Join(run, "snapshot.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		dir := t.TempDir()
+		if err := InstallSnapshot(dir, img, &snap, trust); err != nil {
+			t.Fatal(err)
+		}
+		n, err := OpenNode(dir, img)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := n.ReplayDirectory(t.Context(), archive, tip.Height, nil); err != nil {
+			t.Fatal(err)
+		}
+		first := base.Header.Height + 1
+		before := make(map[uint64]Archive)
+		for h := first; h <= tip.Height; h++ {
+			before[h], err = n.ExportArchive(t.Context(), h)
+			if err != nil {
+				t.Fatal(h, err)
+			}
+		}
+		if err := n.Close(); err != nil {
+			t.Fatal(err)
+		}
+		crash(t, dir, publishedTip)
+		n, err = OpenNode(dir, img)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = n.Close() }()
+		if n.Records().FirstRecord() != first || n.StateAnchor().H != tip.Height {
+			t.Fatal("lost imported boundary or rotated state")
+		}
+		for h := first; h <= tip.Height; h++ {
+			got, err := n.ExportArchive(t.Context(), h)
+			if err != nil || !reflect.DeepEqual(before[h], got) {
+				t.Errorf("retained archive H%d differs after rotation: %v", h, err)
+			}
+		}
+	})
 	for _, stage := range []string{"state-prepared", "state-published", publishedTip, "finality-replaced"} {
 		t.Run(stage, func(t *testing.T) {
 			t.Parallel()
@@ -287,16 +343,7 @@ func TestFinalizedStateRotation(t *testing.T) {
 			if err := n.Close(); err != nil {
 				t.Fatal(err)
 			}
-			cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestFinalizedStateRotation$")
-			cmd.Env = append(os.Environ(), "METIS_ROTATION_DIR="+dir, "METIS_ROTATION_CRASH="+stage)
-			out, err := cmd.CombinedOutput()
-			wantExit := 73
-			if stage == "finality-replaced" {
-				wantExit = 0
-			}
-			if cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != wantExit {
-				t.Fatalf("rotation did not reach %s: %s: %v", stage, out, err)
-			}
+			crash(t, dir, stage)
 			if stage == "state-published" {
 				checkRotatedBatch(t, work, dir, img, historicalAnchor)
 			}

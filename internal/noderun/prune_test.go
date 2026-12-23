@@ -768,6 +768,12 @@ func TestFinalizedAutomaticStateRotation(t *testing.T) {
 		if err := s.publishStateRotation(ctx, job, target); err != nil || s.node.History().Head() != head || s.node.StateAnchor() != selected {
 			t.Fatal("failed to replay the extension over the prepared target", err)
 		}
+		status := readLocalStatus(t, s)
+		if status.Head != head || status.RangesAtH != head.H || status.Ranges.CLStateFrom != selected.H ||
+			status.Ranges.ELStateFrom != selected.E || status.Ranges.FirstRecord != 1 ||
+			status.SettlementCheck == nil || status.SettlementCheck.LastH != selected.H || status.SettlementCheck.Error != "" {
+			t.Fatalf("status after rotation: %+v, check %+v", status.Ranges, status.SettlementCheck)
+		}
 	})
 	t.Run("Gateway", func(t *testing.T) {
 		gateway := serviceAtGenesis(t, source, "")
