@@ -752,7 +752,92 @@ func TestPublisherRanges(t *testing.T) {
 			t.Fatal("secondary coverage failed to recover after restart")
 		}
 	})
+	coverGroup := func(f fixture, index uint32) {
+		offset := index * da.BlobsPerGroup
+		peerCoverage(f.backend, f.a.view, offset, min(da.BlobsPerGroup, uint32(len(hashes))-offset))
+	}
 	for _, group := range []uint32{0, 1} {
+		t.Run(fmt.Sprintf("peer coverage lost before secondary confirmation %d", group), func(t *testing.T) {
+			f := setup(t)
+			a, b, ctx := f.a, f.backend, t.Context()
+			f.write(a.permit, f.permit)
+			f.check(os.MkdirAll(a.TaskDirectory, 0700))
+			b.unfinalized = true
+			if err := a.process(ctx, Task{BatchID: id, GroupIndex: group}, 0, nil); !errors.Is(err, txmanager.ErrArchive) {
+				t.Fatal(err)
+			}
+			before, err := a.manager.Record(0)
+			f.check(err)
+			other := a.position(id, 1-group)
+			other.bindIndex(m, hashes, time.Now())
+			f.check(other.saveTracked(a.manager, true))
+			monitor := newMonitor(t, f.root)
+			var after string
+			coverGroup(f, group)
+			peer := b.logs[0].TxHash
+			remaining, err := da.GroupMask(len(hashes), int(other.GroupIndex))
+			f.check(err)
+			b.mask.Or(&b.mask, remaining)
+			a.watchAfter = a.position(id, group).key()
+			err = a.round(ctx, nil, &after, monitor)
+			if !errors.Is(err, errCarrierUnavailable) || a.statusReason(err) != "operator_recovery_required" {
+				t.Fatal("expected peer coverage of an unsent nonce", err)
+			}
+			f.check(a.manager.Close())
+			f.open()
+			// A partial bitmap cannot revoke the old observation.
+			b.head = types.CopyHeader(a.view.Head)
+			b.head.Extra = []byte("replacement")
+			b.mask.SetInt64(1)
+			b.logs = nil
+			clear(b.receipts)
+			all := &Task{BatchID: id, All: true}
+			if err = a.round(ctx, all, &after, monitor); err == nil || !strings.Contains(err.Error(), "partial Blob group") {
+				t.Fatal("expected an invalid bitmap", err)
+			}
+			owner := a.position(id, group)
+			f.check(owner.load(a.manager))
+			if owner.Included == nil || owner.Included.TxHash != peer || len(owner.PastInclusions) != 0 {
+				t.Fatal("revoked peer coverage without a valid observation")
+			}
+			// Only the unconfirmed other group is covered on the new branch.
+			b.mask.Set(remaining)
+			err = a.round(ctx, all, &after, monitor)
+			if !errors.Is(err, errCarrierUnavailable) {
+				t.Fatal(err)
+			}
+			f.check(a.publishStatus(monitor, err))
+			status, err := jsonfile.Read[struct {
+				CanSend     bool
+				LastError   string
+				ReservedWei string
+			}](filepath.Join(f.root, "worker.json"))
+			f.check(err)
+			var signed types.Transaction
+			f.check(signed.UnmarshalBinary(before.Versions[0].Raw))
+			if status.CanSend || status.LastError != "unavailable" || status.ReservedWei != signed.Cost().String() || b.broadcasts != 0 {
+				t.Fatalf("stale peer coverage after reorg: %+v, sends=%d", status, b.broadcasts)
+			}
+			f.check(owner.load(a.manager))
+			if owner.Included != nil || len(owner.PastInclusions) != 1 || owner.PastInclusions[0].TxHash != peer {
+				t.Fatal("lost the reorged inclusion history")
+			}
+			pending, err := a.manager.NextPending()
+			f.check(err)
+			if pending == nil || pending.ID != before.ID || pending.AutoReplacements != before.AutoReplacements ||
+				len(pending.Versions) != 1 || !bytes.Equal(pending.Versions[0].Raw, before.Versions[0].Raw) || pending.HasBroadcastAttempt() {
+				t.Fatal("changed the pending signed publication")
+			}
+			// Once the other carrier and archive return, send the original bytes.
+			coverGroup(f, other.GroupIndex)
+			a.archive = func(*publicationAction, context.Context, *types.Transaction) (txmanager.View, error) {
+				return txmanager.View{Block: b.head}, nil
+			}
+			f.check(a.round(ctx, all, &after, monitor))
+			if b.broadcasts != 1 || !bytes.Equal(b.raw, before.Versions[0].Raw) {
+				t.Fatal("did not recover the original signed publication")
+			}
+		})
 		t.Run(fmt.Sprintf("all groups pending %d", group), func(t *testing.T) {
 			f := setup(t)
 			a, b, ctx := f.a, f.backend, t.Context()
@@ -770,11 +855,7 @@ func TestPublisherRanges(t *testing.T) {
 			other := a.position(id, 1-group)
 			other.bindIndex(m, hashes, time.Now())
 			f.check(other.saveTracked(a.manager, true))
-			cover := func(index uint32) {
-				offset := index * 6
-				peerCoverage(b, a.view, offset, min(6, uint32(len(hashes))-offset))
-			}
-			cover(other.GroupIndex)
+			coverGroup(f, other.GroupIndex)
 			f.check(os.MkdirAll(a.TaskDirectory, 0700))
 			stale := f.permit
 			stale.Indexed = true
@@ -789,7 +870,7 @@ func TestPublisherRanges(t *testing.T) {
 				t.Fatal("other group lost coverage or acquired a nonce", other.Included, other.Nonce)
 			}
 			f.write(a.permit, f.permit)
-			cover(group)
+			coverGroup(f, group)
 			all := Task{BatchID: id, All: true}
 			for attempt := range 2 {
 				if attempt == 1 {

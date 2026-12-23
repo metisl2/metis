@@ -141,6 +141,9 @@ func (a *publicationRound) nextRequested(ctx context.Context, t *Task, n uint64,
 	if len(missing) > 0 {
 		for _, o := range missing {
 			o.Indexed = false
+			// This canonical bitmap already rules out the old inclusion,
+			// even if a different group's carrier cannot be confirmed.
+			o.reconcile(nil)
 		}
 		if err = savePositions(a.manager, missing, true); err != nil {
 			return nil, err
