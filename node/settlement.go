@@ -422,6 +422,30 @@ func (n *History) checkFinalizedRecords(view protocol.SettlementFacts, index *se
 	return nil
 }
 
+// ConflictingCheckpointID returns the locally authenticated ID when it
+// disagrees with a publication from the same Settlement instance. Rotating
+// state retains the IDs of earlier checkpoints independently of replay cursors.
+func (n *History) ConflictingCheckpointID(h uint64, id common.Hash) (*common.Hash, error) {
+	for _, base := range []*installedBase{n.base, n.historyBase} {
+		if base != nil && h == base.Head.H && id != base.Trust.AcceptedID {
+			return new(base.Trust.AcceptedID), nil
+		}
+	}
+	key := stateAcceptedIDKey(h)
+	exists, err := n.cl.Has(key)
+	if err != nil || !exists {
+		return nil, err
+	}
+	raw, err := n.cl.Get(key)
+	if err != nil {
+		return nil, err
+	}
+	if original := common.BytesToHash(raw); original != id {
+		return &original, nil
+	}
+	return nil, nil
+}
+
 // Check concrete finalized identities before selecting the locally installed prefix.
 func (n *History) checkSnapshotFinalized(view protocol.SettlementFacts, reused []*finalizedMatch, publishing bool) error {
 	if n.base != nil && view.Instance != n.base.Trust.Route.Instance {
@@ -434,20 +458,11 @@ func (n *History) checkSnapshotFinalized(view protocol.SettlementFacts, reused [
 		if publishing && h > n.head.H {
 			return nil
 		}
-		if (n.base != nil && h == n.base.Head.H && id != n.base.Trust.AcceptedID) ||
-			(n.historyBase != nil && h == n.historyBase.Head.H && id != n.historyBase.Trust.AcceptedID) {
-			return n.haltOnSettlementConflict(view)
-		}
-		key := stateAcceptedIDKey(h)
-		exists, err := n.cl.Has(key)
-		if err != nil || !exists {
-			return err
-		}
-		original, err := n.cl.Get(key)
+		original, err := n.ConflictingCheckpointID(h, id)
 		if err != nil {
 			return err
 		}
-		if common.BytesToHash(original) != id {
+		if original != nil {
 			return n.haltOnSettlementConflict(view)
 		}
 		return nil

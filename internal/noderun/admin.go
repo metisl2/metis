@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -107,12 +108,32 @@ func (s *service) adminHandler() http.Handler {
 }
 
 func (s *service) serveAdmin(ctx context.Context, port int) (func(), error) {
-	httpd := http.Server{BaseContext: func(net.Listener) context.Context { return ctx }, Handler: s.adminHandler(), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 20 * time.Second}
 	ln, err := new(net.ListenConfig).Listen(ctx, "tcp", fmt.Sprintf("127.0.0.1:%d", port))
 	if err != nil {
 		return nil, err
 	}
+	return serveAdminHTTP(ctx, ln, s.adminHandler()), nil
+}
 
+func serveAdminHTTP(ctx context.Context, ln net.Listener, handler http.Handler) func() {
+	// Close disconnects clients but cannot interrupt local compaction.
+	// StateNew runs in the accept loop, which Shutdown joins before Wait.
+	var clients sync.WaitGroup
+	httpd := http.Server{
+		BaseContext:       func(net.Listener) context.Context { return ctx },
+		Handler:           handler,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      20 * time.Second,
+		ConnState: func(_ net.Conn, state http.ConnState) {
+			switch state {
+			case http.StateNew:
+				clients.Add(1)
+			case http.StateClosed, http.StateHijacked:
+				clients.Done()
+			}
+		},
+	}
 	go func() {
 		if err := httpd.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			telemetry.Log(ctx, slog.LevelError, "admin server stopped unexpectedly")
@@ -121,10 +142,13 @@ func (s *service) serveAdmin(ctx context.Context, port int) (func(), error) {
 	return func() {
 		shutdown, stop := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 		defer stop()
-		_ = httpd.Shutdown(shutdown)
-		_ = httpd.Close()
-	}, nil
+		if err := httpd.Shutdown(shutdown); err != nil {
+			_ = httpd.Close()
+		}
+		clients.Wait()
+	}
 }
+
 func (s *service) publicStatus(w http.ResponseWriter, r *http.Request) {
 	if s.events == nil {
 		http.NotFound(w, r)

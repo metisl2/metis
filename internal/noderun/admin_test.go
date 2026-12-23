@@ -2,19 +2,76 @@ package noderun
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/metisl2/metis/internal/telemetry"
 	metisnode "github.com/metisl2/metis/node"
 	"github.com/metisl2/metis/protocol"
 )
+
+type adminPipeListener struct {
+	addr net.Addr
+	conn chan net.Conn
+}
+
+func (l adminPipeListener) Addr() net.Addr { return l.addr }
+func (l adminPipeListener) Close() error   { close(l.conn); return nil }
+func (l adminPipeListener) Accept() (net.Conn, error) {
+	c, ok := <-l.conn
+	if !ok {
+		return nil, net.ErrClosed
+	}
+	return c, nil
+}
+
+func TestShutdownDrainsAdminMaintenance(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		server, client := net.Pipe()
+		defer func() { _ = client.Close() }()
+		ln := adminPipeListener{server.LocalAddr(), make(chan net.Conn)}
+		entered, release := make(chan struct{}), make(chan struct{})
+		stop := serveAdminHTTP(ctx, ln, http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+			close(entered)
+			<-release // Local compaction runs to completion despite cancellation.
+		}))
+		ln.conn <- server
+		if _, err := io.WriteString(client, "POST /prune-signatures HTTP/1.1\r\nHost: localhost\r\n\r\n"); err != nil {
+			t.Fatal(err)
+		}
+		<-entered
+		cancel()
+		stopped := make(chan struct{})
+		go func() {
+			stop()
+			close(stopped)
+		}()
+		// Virtual time advances to the graceful shutdown deadline.
+		if _, err := client.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
+			t.Fatalf("expected forced disconnect: %v", err)
+		}
+		synctest.Wait()
+		select {
+		case <-stopped:
+			t.Error("released node stores while maintenance was still active")
+		default:
+		}
+		close(release)
+		<-stopped
+	})
+}
 
 func TestCommittedWaitsForUnsignedHistory(t *testing.T) {
 	nChain, _, err := openNode(t.TempDir(), testGenesis)

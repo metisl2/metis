@@ -757,6 +757,66 @@ func TestPublisherRanges(t *testing.T) {
 		peerCoverage(f.backend, f.a.view, offset, min(da.BlobsPerGroup, uint32(len(hashes))-offset))
 	}
 	for _, group := range []uint32{0, 1} {
+		t.Run(fmt.Sprintf("partial coverage with occupied nonce %d", group), func(t *testing.T) {
+			f := setup(t)
+			a, b, ctx := f.a, f.backend, t.Context()
+			b.unfinalized = true
+			f.write(a.permit, f.permit)
+			if err := a.process(ctx, Task{BatchID: id, GroupIndex: group}, 0, nil); !errors.Is(err, txmanager.ErrArchive) {
+				t.Fatal(err)
+			}
+			record, err := a.manager.Record(0)
+			f.check(err)
+			var signed types.Transaction
+			f.check(signed.UnmarshalBinary(record.Versions[0].Raw))
+			monitor := newMonitor(t, f.root)
+			var after string
+			other := Task{BatchID: id, GroupIndex: 1 - group}
+			coverGroup(f, other.GroupIndex)
+			peer := b.logs[0].TxHash
+			f.check(a.round(ctx, &other, &after, monitor))
+
+			// A replacement branch removes the other group's receipt.
+			// Its next request is blocked before it can enter process.
+			b.head = types.CopyHeader(a.view.Head)
+			b.head.Extra = []byte("replacement")
+			b.mask.SetInt64(0)
+			b.logs = nil
+			clear(b.receipts)
+			type report struct {
+				Task        publicationObservation
+				CanSend     bool
+				LastError   string
+				ReservedWei string
+			}
+			blocked := func(request Task) report {
+				t.Helper()
+				err := a.round(ctx, &request, &after, monitor)
+				if !errors.Is(err, txmanager.ErrBusy) || !slices.Equal(a.result.MissingGroups, []uint32{other.GroupIndex}) {
+					t.Fatalf("expected missing group %d: %+v, %v", other.GroupIndex, a.result, err)
+				}
+				f.check(a.publishStatus(monitor, err))
+				status, err := jsonfile.Read[report](filepath.Join(f.root, "worker.json"))
+				f.check(err)
+				if status.CanSend || status.ReservedWei != signed.Cost().String() || b.broadcasts != 0 {
+					t.Fatalf("blocked publication changed liability: %+v, sends=%d", status, b.broadcasts)
+				}
+				return status
+			}
+			reported := blocked(other).Task
+			saved := a.position(id, other.GroupIndex)
+			f.check(saved.load(a.manager))
+			for _, o := range []*publicationObservation{&reported, saved} {
+				if o.GroupIndex != other.GroupIndex || o.Included != nil || len(o.PastInclusions) != 1 || o.PastInclusions[0].TxHash != peer {
+					t.Fatalf("orphaned peer receipt: %+v", o)
+				}
+			}
+			// Only the signed, unsent group is now covered by a peer.
+			coverGroup(f, group)
+			if status := blocked(Task{BatchID: id, All: true}); status.LastError != "operator_recovery_required" {
+				t.Fatalf("hidden nonce recovery: %+v", status)
+			}
+		})
 		t.Run(fmt.Sprintf("peer coverage lost before secondary confirmation %d", group), func(t *testing.T) {
 			f := setup(t)
 			a, b, ctx := f.a, f.backend, t.Context()

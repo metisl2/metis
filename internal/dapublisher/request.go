@@ -170,11 +170,16 @@ func (a *publicationRound) missingGroups(first *publicationObservation, permit P
 	var missing []*publicationObservation
 	var denied []uint32
 	for _, g := range a.result.MissingGroups {
-		o := a.position(first.BatchID, g)
-		if err := o.load(a.manager); err != nil {
-			return nil, err
+		// A single-group request reports first even if nonce selection
+		// blocks processing. Reconcile that same observation on a reorg.
+		o := first
+		if g != first.GroupIndex {
+			o = a.position(first.BatchID, g)
+			if err := o.load(a.manager); err != nil {
+				return nil, err
+			}
+			o.bindIndex(first.Manifest, first.BatchHashes, first.PreparedAt)
 		}
-		o.bindIndex(first.Manifest, first.BatchHashes, first.PreparedAt)
 		if !o.covered(mask) {
 			if a.permit != "" && !permit.covers(g) {
 				denied = append(denied, g)
@@ -195,7 +200,7 @@ func (a *publicationRound) requestedNonce(t *Task, first *publicationObservation
 		if e != nil {
 			return nil, e
 		}
-		if o.BatchID != t.BatchID || o.GroupIndex < t.GroupIndex || o.GroupIndex >= end || o.covered(mask) {
+		if o.BatchID != t.BatchID || o.GroupIndex < t.GroupIndex || o.GroupIndex >= end {
 			if !t.All && first.Nonce != nil && *first.Nonce > n && mask.Sign() == 0 {
 				high, err := a.loadPositionForConfirmation(first)
 				if err != nil {
@@ -210,6 +215,11 @@ func (a *publicationRound) requestedNonce(t *Task, first *publicationObservation
 				}
 			}
 			return nil, txmanager.ErrBusy
+		}
+		if o.covered(mask) {
+			// Other groups are missing, but this nonce still owns the
+			// account. Keep ErrBusy and report its recovery requirement.
+			return nil, &observationFailure{error: txmanager.ErrBusy}
 		}
 		start = o.GroupIndex
 	} else if !errors.Is(e, pebble.ErrNotFound) {

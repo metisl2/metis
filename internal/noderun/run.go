@@ -451,14 +451,29 @@ func (s *service) shutdown(cancel context.CancelFunc, closeListeners func()) {
 	s.roleKey = nil
 }
 
+var errMigrationGenesis = errors.New("install verified migration Genesis offline before startup")
+
+// Only fresh networks can initialize their own stores on first startup.
+func genesisInstalled(dir string, img *genesis.Image) (bool, error) {
+	_, err := fs.Lstat(os.DirFS(dir), "genesis")
+	if !errors.Is(err, os.ErrNotExist) {
+		return err == nil, err
+	}
+	if img.Commitments.MigrationManifestHash != (common.Hash{}) {
+		return false, errMigrationGenesis
+	}
+	return false, nil
+}
+
 func openNodeImage(ctx context.Context, dir string, img *genesis.Image) (*liveChain, error) {
 	if err := metisnode.ResumeSnapshot(dir, img); err != nil {
 		return nil, err
 	}
-	if _, err := fs.Stat(os.DirFS(dir), "genesis"); errors.Is(err, os.ErrNotExist) {
-		if img.Commitments.MigrationManifestHash != (common.Hash{}) {
-			return nil, errors.New("install verified migration Genesis offline before startup")
-		}
+	installed, err := genesisInstalled(dir, img)
+	if err != nil {
+		return nil, err
+	}
+	if !installed {
 		if err := img.Install(dir); err != nil {
 			return nil, err
 		}

@@ -207,6 +207,56 @@ func TestS3ConditionalDiscovery(t *testing.T) {
 	if err != nil || !bytes.Equal(restored, rawPage) {
 		t.Fatal("page repair changed history", err)
 	}
+	t.Run("intervening append", func(t *testing.T) {
+		// Freeze B against the recovered head. C wins the first CAS,
+		// then B commits above C but loses its acknowledgement.
+		b, c := common.Hash{2}, common.Hash{3}
+		if _, err := s.appendPage(ctx, ledger, uDir, b, rawHead); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.catalog(ctx, ledger, uDir, c); err != nil {
+			t.Fatal(err)
+		}
+		raw, _, err := s.read(ctx, uDir+"/index.json", metadataLimit)
+		var head catalogHead
+		if err != nil || json.Unmarshal(raw, &head) != nil {
+			t.Fatal("missing intermediate head", err)
+		}
+		fault.dropped = false
+		if err := transient.catalog(ctx, ledger, uDir, b); err == nil || !fault.dropped {
+			t.Fatal("expected lost CAS acknowledgment", err)
+		}
+		path := uDir + "/pages/" + head.Page.Hex() + ".json"
+		link, _, err := s.read(ctx, path, metadataLimit)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.Client.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: &s.Bucket, Key: &path}); err != nil {
+			t.Fatal(err)
+		}
+		if err := ledger.Delete(pageKey(head.Page), pebble.Sync); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.catalog(ctx, ledger, uDir, b); !errors.Is(err, pebble.ErrNotFound) {
+			t.Fatalf("missing intermediate preimage: %v", err)
+		}
+		marker := uDir + "/members/" + b.Hex()
+		if _, _, err := s.read(ctx, marker, common.HashLength); !code(err, "NoSuchKey", "NotFound") {
+			t.Fatal("completed broken catalog", err)
+		}
+		if err := ledger.Set(pageKey(head.Page), link, pebble.Sync); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.catalog(ctx, ledger, uDir, b); err != nil {
+			t.Fatal(err)
+		}
+		if got, _, err := s.read(ctx, path, metadataLimit); err != nil || !bytes.Equal(got, link) {
+			t.Fatal("intermediate link not restored", err)
+		}
+		if got, _, err := s.read(ctx, marker, common.HashLength); err != nil || !bytes.Equal(got, b[:]) {
+			t.Fatal("repaired append not completed", err)
+		}
+	})
 	const n = 5
 	var wg sync.WaitGroup
 	m := make([]Manifest, n)
@@ -681,6 +731,7 @@ func TestS3LiveRewind(t *testing.T) {
 	intent := liveIntent{Accepted: v.AcceptedID, Task: Task{Height: 10, Manifest: m}}
 	// An uncertain PUT for another epoch never reached the store.
 	missing := intent
+	missing.Accepted[0] ^= 1
 	missing.Task.Manifest.Epoch++
 	missing.Task.Manifest.RootRef[0] ^= 1
 	if err := missing.save(db); err != nil {
@@ -723,10 +774,14 @@ func TestS3LiveRewind(t *testing.T) {
 	if _, _, err := store.read(ctx, livePath(missing.Task.Manifest), metadataLimit); !code(err, "NoSuchKey", "NotFound") {
 		t.Fatal("created a pointer for an unacknowledged upload", err)
 	}
-	for _, key := range []string{"live/" + m.RootRef.Hex(), string(promotionKey(m.RootRef))} {
-		if _, ok, err := taskValue[liveIntent](db, []byte(key)); err != nil || ok {
-			t.Fatal("retained branch intent", key, err)
-		}
+	if _, ok, err := taskValue[liveIntent](db, []byte("live/"+m.RootRef.Hex())); err != nil || ok {
+		t.Fatal("retained branch intent", err)
+	}
+	if err := PromoteLive(db); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, err := taskValue[Task](db, jobKey(intent.Task)); err != nil || ok {
+		t.Fatal("withdrawal authorized a permanent publication", err)
 	}
 	if material, ok, err := taskValue[liveIntent](db, []byte("material/"+m.RootRef.Hex())); err != nil || !ok || material.Task != intent.Task {
 		t.Fatal("lost proof material", err)
@@ -754,6 +809,25 @@ func TestS3LiveRewind(t *testing.T) {
 	}
 	if n, err := (publicationCursor{db, prefix}).get("envelopes"); err != nil || n != m.Count {
 		t.Fatal("changed permanent cursor", n, err)
+	}
+	// The same ID returns below a newer tip, so there is no second live PUT.
+	// Its exact task must be frozen independently of collection.
+	if err := db.Set(NativeHeightKey(intent.Task.Height), intent.Accepted[:], pebble.Sync); err != nil {
+		t.Fatal(err)
+	}
+	if err := PromoteLive(db); err != nil {
+		t.Fatal(err)
+	}
+	if job, ok, err := taskValue[Task](db, jobKey(intent.Task)); err != nil || !ok || job != intent.Task {
+		t.Fatal("lost withdrawn reference after native match", err)
+	}
+	for _, ref := range []common.Hash{m.RootRef, missing.Task.Manifest.RootRef} {
+		if _, ok, err := taskValue[liveIntent](db, promotionKey(ref)); err != nil || ok {
+			t.Fatal("retained settled promotion", ref, err)
+		}
+	}
+	if _, ok, err := taskValue[Task](db, jobKey(missing.Task)); err != nil || ok {
+		t.Fatal("promoted a different AcceptedID at the same height", err)
 	}
 	err = store.publishLive(ctx, db, m, func() error {
 		_ = Stop(db, "conflict before CAS", l1source.ErrFinalityConflict)

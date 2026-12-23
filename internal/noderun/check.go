@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"net"
 	"os"
-	"path/filepath"
 	"slices"
 	"strconv"
 
@@ -14,6 +13,7 @@ import (
 
 	"github.com/metisl2/metis/internal/l1sync"
 	"github.com/metisl2/metis/l1source"
+	"github.com/metisl2/metis/node"
 )
 
 // ConfigReport lists only public settings. Paths, peer identities, reference
@@ -57,13 +57,7 @@ func CheckObserver(dir string, requested *Config) (*ConfigReport, error) {
 		} else if !errors.Is(err, os.ErrNotExist) {
 			return nil, err
 		}
-	} else if _, err := os.Lstat(filepath.Join(dir, "genesis")); err == nil {
-		// The launcher can save network.json before the first installation.
-		// Once installed, check the same CL and EL commitments as startup.
-		if err := o.Image.VerifyBase(dir); err != nil {
-			return nil, fmt.Errorf("verify installed Genesis offline: %w", err)
-		}
-	} else if !errors.Is(err, os.ErrNotExist) {
+	} else if err := o.checkSavedGenesis(dir); err != nil {
 		return nil, err
 	}
 	if key, err := networkKey(dir, false); err == nil {
@@ -93,6 +87,27 @@ func CheckObserver(dir string, requested *Config) (*ConfigReport, error) {
 		}
 	}
 	return o.report(), nil
+}
+
+func (o *Observer) checkSavedGenesis(dir string) error {
+	installed, err := genesisInstalled(dir, o.Image)
+	if errors.Is(err, errMigrationGenesis) {
+		// Startup resumes an interrupted snapshot before opening Genesis.
+		// A rejected import leaves the configuration but no journal.
+		if err := node.CheckPendingSnapshot(dir, o.Image); errors.Is(err, os.ErrNotExist) {
+			return errMigrationGenesis
+		} else if err != nil {
+			return fmt.Errorf("check pending migration snapshot: %w", err)
+		}
+		return nil
+	}
+	if err != nil || !installed {
+		return err
+	}
+	if err := o.Image.VerifyBase(dir); err != nil {
+		return fmt.Errorf("verify installed Genesis offline: %w", err)
+	}
+	return nil
 }
 
 func (o *Observer) report() *ConfigReport {

@@ -9,13 +9,18 @@ import (
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/crypto/kzg4844"
 
+	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/da"
 	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/jsonfile"
+	"github.com/metisl2/metis/internal/l1sync"
 	metisnode "github.com/metisl2/metis/node"
 	"github.com/metisl2/metis/protocol"
+	"github.com/metisl2/metis/snapshot"
+	"github.com/metisl2/metis/storage"
 )
 
 func TestReadBatchIndexedBlobMismatch(t *testing.T) {
@@ -73,6 +78,9 @@ func TestSnapshotBatchReplayCursor(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Run("finalized identity", func(t *testing.T) {
+		testSnapshotFinalizedIdentity(t, img, run)
+	})
 	n, err := metisnode.OpenNode(filepath.Join(run, "full"), img)
 	if err != nil {
 		t.Fatal(err)
@@ -103,6 +111,73 @@ func TestSnapshotBatchReplayCursor(t *testing.T) {
 	err = installRecords(t.Context(), n, "", "", p.Manifest, records, &cursorRows)
 	if !errors.Is(err, ErrCandidate) || cursorRows.Len() != 0 || n.Head() != base || n.Halted() {
 		t.Fatalf("pre-anchor batch advanced replay: rows %q, error %v", cursorRows.Bytes(), err)
+	}
+}
+
+func testSnapshotFinalizedIdentity(t *testing.T, img *genesis.Image, run string) {
+	dst := t.TempDir()
+	stage, err := newReplayWorkspace(t.Context(), dst, img, false, filepath.Join(run, "full"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if stage.node != nil {
+			_ = stage.close()
+		}
+	})
+	trust, ok := stage.node.StateCheckpointTrust()
+	if !ok {
+		t.Fatal("missing authenticated checkpoint")
+	}
+	s, err := jsonfile.Read[snapshot.Snapshot](filepath.Join(run, "snapshot.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	record, err := s.Accepted(img, trust)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cursor := filepath.Join(stage.dir, "genesis", replayCheckpointFile)
+	pub := l1sync.SettlementPublication{Accepted: record, AcceptedID: trust.AcceptedID}
+	if _, through, err := resumeReplay(stage.node, cursor, []l1sync.SettlementPublication{pub}, true); err != nil || through != record.H {
+		t.Fatalf("matching checkpoint: H%d, %v", through, err)
+	}
+	stale := replayCheckpoint{AcceptedID: trust.AcceptedID, Head: stage.node.Head()}
+	stale.AcceptedID[0] ^= 1
+	if err := saveReplayCheckpoint(filepath.Dir(cursor), cursor, stale); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := resumeReplay(stage.node, cursor, []l1sync.SettlementPublication{pub}, false); err == nil || stage.node.Halted() {
+		t.Fatalf("stale cursor must fail without a halt: %v", err)
+	}
+	if _, _, err := resumeReplay(stage.node, cursor, []l1sync.SettlementPublication{pub}, true); err != nil {
+		t.Fatal(err)
+	}
+	// Model the output of the finality verifier. A different Settlement
+	// instance is not evidence against the imported checkpoint.
+	id := func(instance common.Hash) common.Hash {
+		return crypto.Keccak256Hash(crypto.Keccak256([]byte("METIS_ACCEPTED_V1")), trust.Route.Network[:], instance[:], pub.Accepted.RecordABI())
+	}
+	other := trust.Route.Instance
+	other[0] ^= 1
+	pub.AcceptedID = id(other)
+	if _, _, err := resumeReplay(stage.node, cursor, []l1sync.SettlementPublication{pub}, false); err == nil || stage.node.Halted() {
+		t.Fatalf("different instance must fail without a halt: %v", err)
+	}
+	pub.Accepted.ProofConfigHash[0] ^= 1
+	pub.AcceptedID = id(trust.Route.Instance)
+	if _, _, err := resumeReplay(stage.node, cursor, []l1sync.SettlementPublication{pub}, false); !errors.Is(err, consensus.ErrSafetyHalt) {
+		t.Fatalf("same state, conflicting AcceptedID: %v", err)
+	}
+	if err := stage.close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkConflict(dst); !errors.Is(err, consensus.ErrSafetyHalt) {
+		t.Fatalf("lost replay halt: %v", err)
+	}
+	raw, err := os.ReadFile(filepath.Join(dst, storage.ReplayConflictFile))
+	if err != nil || !bytes.Contains(raw, []byte(trust.AcceptedID.Hex())) || !bytes.Contains(raw, []byte(pub.AcceptedID.Hex())) {
+		t.Fatalf("missing conflict identities: %s, %v", raw, err)
 	}
 }
 

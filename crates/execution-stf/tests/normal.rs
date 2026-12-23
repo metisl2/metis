@@ -462,17 +462,33 @@ fn exported_penalty_shards() -> Result<()> {
             for key in ["Header", "Requests"] {
                 let mut bad = rows[i].clone();
                 bad.as_object_mut().unwrap().remove(key);
-                assert!(split.advance_export(&serde_json::to_vec(&bad)?).is_err());
+                let err = split
+                    .advance_export(&serde_json::to_vec(&bad)?)
+                    .unwrap_err();
+                assert!(
+                    err.to_string().contains(&format!("missing field `{key}`")),
+                    "{err}"
+                );
+                assert_eq!(split.head(), &before);
             }
-            for wrong in [
-                serde_json::json!([]),
-                serde_json::json!([req[1]]),
-                serde_json::json!([req[1], req[0]]),
-                serde_json::json!([req[0], "0x7101"]),
+            for (wrong, reason) in [
+                (serde_json::json!([]), "request opening mismatch"),
+                (serde_json::json!([req[1]]), "request opening mismatch"),
+                (
+                    serde_json::json!([req[1], req[0]]),
+                    "invalid request family order",
+                ),
+                (
+                    serde_json::json!([req[0], "0x7101"]),
+                    "request opening mismatch",
+                ),
             ] {
                 let mut bad = rows[i].clone();
                 bad["Requests"] = wrong;
-                assert!(split.advance_export(&serde_json::to_vec(&bad)?).is_err());
+                let err = split
+                    .advance_export(&serde_json::to_vec(&bad)?)
+                    .unwrap_err();
+                assert_eq!(err.to_string(), reason);
                 assert_eq!(split.head(), &before);
             }
         }

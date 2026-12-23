@@ -264,22 +264,22 @@ func (s Store) appendApplied(ctx context.Context, ledger *pebble.DB, dir, begin 
 		return false, errors.New("invalid catalog append anchor")
 	}
 
+	applied := false
 	for at != nil && *at != common.Hash(base) {
 		// A previous CAS can be visible before the member marker. Restore
-		// its exact link from the durable ledger before completing the append.
+		// every link back to the original anchor, including concurrent
+		// appends between our page and that anchor.
 		p, err := s.recoverPage(ctx, ledger, dir, *at)
 		if err != nil {
 			return false, err
 		}
-		if p.RootRef == ref {
-			return true, nil
-		}
+		applied = applied || p.RootRef == ref
 		at = p.Previous
 	}
 	if at == nil && common.Hash(base) != (common.Hash{}) {
 		return false, errors.New("catalog lost append anchor")
 	}
-	return false, nil
+	return applied, nil
 }
 
 func livePath(m Manifest) string {

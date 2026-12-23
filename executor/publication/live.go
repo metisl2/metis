@@ -146,9 +146,8 @@ func (l *Live) Rewind(ctx context.Context) error {
 			return repairResult(err, unavailable)
 		}
 		for ref := range e.displaced {
-			if err := db.Delete(promotionKey(ref), pebble.Sync); err != nil {
-				return repairResult(err, unavailable)
-			}
+			// A withdrawn endpoint can return below a newer tip without
+			// another live PUT. Only native evidence settles its promotion.
 			if err := db.Delete([]byte("live/"+ref.Hex()), pebble.Sync); err != nil {
 				return repairResult(err, unavailable)
 			}
@@ -310,11 +309,12 @@ func PromoteLive(db *pebble.DB) error {
 		}
 		match := bytes.Equal(id, intent.Accepted[:])
 		_ = closer.Close()
-		if !match {
-			continue
-		}
-		if err := Promote(db, intent.Task); err != nil {
-			return err
+		// A different finalized ID at this height rules out this live
+		// candidate. Its immutable material remains available for repair.
+		if match {
+			if err := Promote(db, intent.Task); err != nil {
+				return err
+			}
 		}
 		if err := db.Delete(it.Key(), pebble.Sync); err != nil {
 			return err

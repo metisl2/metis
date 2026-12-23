@@ -566,6 +566,9 @@ func TestFinalizedSnapshot(t *testing.T) {
 				if _, err := os.Stat(filepath.Join(dir, "genesis")); !errors.Is(err, os.ErrNotExist) {
 					t.Fatal("partially published databases")
 				}
+				if err := CheckPendingSnapshot(dir, img); err != nil {
+					t.Fatal("offline check rejected a resumable installation", err)
+				}
 			}
 			if err = ResumeSnapshot(dir, img); err != nil {
 				t.Fatal(err)

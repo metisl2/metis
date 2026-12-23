@@ -1,6 +1,7 @@
 package noderun
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -8,6 +9,8 @@ import (
 
 	"github.com/metisl2/metis/internal/telemetry"
 	"github.com/metisl2/metis/internal/testgenesis"
+	"github.com/metisl2/metis/node"
+	"github.com/metisl2/metis/snapshot"
 )
 
 func TestMigrationNodeStartup(t *testing.T) {
@@ -20,6 +23,26 @@ func TestMigrationNodeStartup(t *testing.T) {
 	if err := start(); err == nil || !strings.Contains(err.Error(), "install verified migration Genesis offline") {
 		t.Fatalf("uninstalled network: %v", err)
 	}
+	t.Run("rejected snapshot", func(t *testing.T) {
+		dir := t.TempDir()
+		o, err := PrepareObserver(dir, &cfg, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = node.InstallSnapshot(dir, o.Image, &snapshot.Snapshot{}, snapshot.Trust{})
+		if closeErr := o.Close(); closeErr != nil {
+			t.Fatal(closeErr)
+		}
+		if err == nil {
+			t.Fatal("accepted a snapshot for a different network")
+		}
+		if report, err := CheckObserver(dir, nil); !errors.Is(err, errMigrationGenesis) || report != nil {
+			t.Fatalf("offline check after failed import: %+v, %v", report, err)
+		}
+		if err := RunObserver(t.Context(), dir, nil, telemetry.Config{}); !errors.Is(err, errMigrationGenesis) {
+			t.Fatalf("startup after failed import: %v", err)
+		}
+	})
 	if err := img.Install(dir); err != nil {
 		t.Fatal(err)
 	}
@@ -29,6 +52,9 @@ func TestMigrationNodeStartup(t *testing.T) {
 	}
 	if err := o.Close(); err != nil {
 		t.Fatal(err)
+	}
+	if _, err := CheckObserver(dir, nil); err != nil {
+		t.Fatalf("installed migration: %v", err)
 	}
 	nodeChain, _, err := openNodeWithMaterials(t.Context(), dir, network, developmentArtifacts)
 	if err != nil {

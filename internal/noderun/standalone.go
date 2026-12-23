@@ -10,7 +10,6 @@ import (
 	"reflect"
 	"strings"
 
-	"github.com/ethereum/go-ethereum/common"
 	"github.com/gofrs/flock"
 
 	"github.com/metisl2/metis/consensus"
@@ -75,10 +74,9 @@ func resolveObserver(dir string, requested *Config, importingSnapshot bool) (*Ob
 	if err != nil {
 		return nil, false, err
 	}
-	migration := image.Commitments.MigrationManifestHash != (common.Hash{})
-	if fresh && migration && !importingSnapshot {
-		if _, err := os.Stat(filepath.Join(dir, "genesis")); err != nil {
-			return nil, false, fmt.Errorf("install verified migration Genesis offline before startup: %w", err)
+	if fresh && !importingSnapshot {
+		if _, err := genesisInstalled(dir, image); err != nil {
+			return nil, false, err
 		}
 	}
 	return &Observer{runtimeConfig: runtime, Image: image}, fresh, nil

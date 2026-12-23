@@ -48,6 +48,20 @@ func ResumeSnapshot(dir string, image *genesis.Image) error {
 	return runSnapshotJob(dir, image, nil, nil)
 }
 
+// CheckPendingSnapshot checks the journal and its authenticated endpoint
+// without resuming installation or cleaning up interrupted writes.
+func CheckPendingSnapshot(dir string, image *genesis.Image) error {
+	job, err := readSnapshotJob(filepath.Join(dir, snapshotInstallDir))
+	if err != nil {
+		return err
+	}
+	if err := checkSnapshotDirectory(dir, false); err != nil {
+		return err
+	}
+	_, err = job.Snapshot.Accepted(image, job.Trust)
+	return err
+}
+
 func runSnapshotJob(dir string, image *genesis.Image, requested *snapshotJob, afterSync func(string)) error {
 	pending := filepath.Join(dir, snapshotInstallDir)
 	if requested == nil {
@@ -88,13 +102,24 @@ func runSnapshotJob(dir string, image *genesis.Image, requested *snapshotJob, af
 	return discardSnapshotJob(dir, pending)
 }
 
-func loadSnapshotJob(dir, pending string, requested *snapshotJob) (*snapshotJob, error) {
+func readSnapshotJob(pending string) (*snapshotJob, error) {
 	saved, err := jsonfile.Read[snapshotJob](filepath.Join(pending, snapshotJobFile))
+	if err != nil {
+		return nil, err
+	}
+	if saved.Snapshot == nil {
+		return nil, errors.New("missing pending snapshot")
+	}
+	return &saved, nil
+}
+
+func loadSnapshotJob(dir, pending string, requested *snapshotJob) (*snapshotJob, error) {
+	saved, err := readSnapshotJob(pending)
 	if err == nil {
-		if saved.Snapshot == nil || requested != nil && saved.Trust != requested.Trust {
+		if requested != nil && saved.Trust != requested.Trust {
 			return nil, errors.New("different pending snapshot installation")
 		}
-		return &saved, checkSnapshotDirectory(dir, true)
+		return saved, checkSnapshotDirectory(dir, true)
 	}
 	if !errors.Is(err, os.ErrNotExist) {
 		return nil, err

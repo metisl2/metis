@@ -47,13 +47,14 @@ func (g *Gap) Error() string {
 // Conflict identifies incompatible history at an installed height. Only the
 // caller knows whether the publication has Ethereum finality.
 type Conflict struct {
-	Height           uint64
-	InstalledBlockID common.Hash
-	PublishedBlockID common.Hash
-	PublishedHeader  *protocol.ResultHeader     `json:",omitempty"`
-	InstalledHead    *protocol.Head             `json:",omitempty"`
-	InstalledOutbox  *protocol.OutboxCheckpoint `json:",omitempty"`
-	Reason           string
+	Height              uint64
+	InstalledAcceptedID *common.Hash `json:",omitempty"`
+	InstalledBlockID    common.Hash
+	PublishedBlockID    common.Hash
+	PublishedHeader     *protocol.ResultHeader     `json:",omitempty"`
+	InstalledHead       *protocol.Head             `json:",omitempty"`
+	InstalledOutbox     *protocol.OutboxCheckpoint `json:",omitempty"`
+	Reason              string
 }
 
 func (c *Conflict) Error() string { return c.Reason }

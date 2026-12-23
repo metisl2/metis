@@ -54,9 +54,6 @@ func Finalized(ctx context.Context, out io.Writer, image *genesis.Image, dir, hi
 	defer func() { err = errors.Join(err, stage.close()) }()
 	n := stage.node
 	last := settlements[len(settlements)-1]
-	if n.Head().H > last.Accepted.H {
-		return errors.New("destination is ahead of the finalized target")
-	}
 	result := replayResult{TargetAcceptedID: last.AcceptedID, CommonHead: n.Head(), VerifiedThrough: n.Head().H}
 	through := result.VerifiedThrough
 	checkpointPath := filepath.Join(stage.dir, "genesis", replayCheckpointFile)
@@ -116,11 +113,65 @@ func finalizedFailure(n *metisnode.Node, publication l1sync.SettlementPublicatio
 	return errors.Join(cause, n.HaltSettlement(raw))
 }
 
+// The verified prefix can overlap a snapshot or a state rotation before
+// the saved cursor. Compare those identities even if the state roots agree.
+func checkFinalizedCheckpoints(n *metisnode.Node, settlements []l1sync.SettlementPublication) error {
+	history := n.History()
+	trust, ok := history.StateCheckpointTrust()
+	if !ok {
+		return nil
+	}
+	base, _ := history.SnapshotHead()
+	through := history.StateAnchor().H
+	for _, publication := range settlements {
+		h := publication.Accepted.H
+		if h < base.H {
+			continue
+		}
+		if h > through {
+			break
+		}
+		original, err := history.ConflictingCheckpointID(h, publication.AcceptedID)
+		if err != nil {
+			return err
+		}
+		if original == nil {
+			continue
+		}
+		// A record verified for a different instance cannot establish
+		// a conflict against this checkpoint.
+		if err := publication.Accepted.CheckID(trust.Route, publication.AcceptedID); err != nil {
+			return fmt.Errorf("finalized record at H%d differs from checkpoint route: %w", h, err)
+		}
+		// Keep block and Outbox evidence for a state mismatch. Even if
+		// those openings are unavailable, the two IDs already conflict.
+		local, err := settled.Endpoint(n, publication)
+		conflict, ok := errors.AsType[*settled.Conflict](err)
+		if !ok {
+			conflict = &settled.Conflict{Height: h, PublishedBlockID: publication.Accepted.BlockID,
+				Reason: fmt.Sprintf("conflicting finalized AcceptedID at H%d", h)}
+			if err == nil {
+				conflict.InstalledHead, conflict.InstalledBlockID = &local, local.BlockID
+			}
+			err = errors.Join(err, conflict)
+		}
+		conflict.InstalledAcceptedID = original
+		return finalizedFailure(n, publication, err)
+	}
+	return nil
+}
+
 // resumeReplay returns the settlements after the saved cursor. The cursor is
 // always an Accepted endpoint, so it matches the end of one settlement and
 // never a Batch inside one. Heights installed past it are compared with the
 // accepted replay inputs again when the following settlement is replayed.
 func resumeReplay(n *metisnode.Node, path string, settlements []l1sync.SettlementPublication, seedSnapshot bool) ([]l1sync.SettlementPublication, uint64, error) {
+	if err := checkFinalizedCheckpoints(n, settlements); err != nil {
+		return nil, 0, err
+	}
+	if n.Head().H > settlements[len(settlements)-1].Accepted.H {
+		return nil, 0, errors.New("destination is ahead of the finalized target")
+	}
 	if seedSnapshot {
 		base, ok := n.SnapshotHead()
 		trust, trusted := n.StateCheckpointTrust()
@@ -147,8 +198,8 @@ func resumeReplay(n *metisnode.Node, path string, settlements []l1sync.Settlemen
 		if settlement.Accepted.H != saved.Head.H {
 			continue
 		}
-		// Compare the authenticated anchor even if the cursor names a
-		// different acceptance at this height. The ID alone proves nothing.
+		// The saved cursor alone cannot establish a conflict. Compare
+		// the installed anchor even when the cursor names another ID.
 		actual, err := settled.Endpoint(n, settlement)
 		if err != nil || actual != saved.Head {
 			return nil, 0, errors.Join(finalizedFailure(n, settlement, err), errors.New("replay checkpoint differs from installed history"))
