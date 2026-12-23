@@ -12,6 +12,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -225,5 +226,39 @@ func TestPinnedDeliveryPlan(t *testing.T) {
 	c.Limits = Limits{100, 2, 2 * one}
 	if p, err := plan(ordinary, Range{0, 1}); err != nil || !bytes.Equal(p.Data, single.Data) || b.simulations != before+1 || p.Ranges[0].AcceptedID != (common.Hash{}) {
 		t.Fatal("cache fallback at exact budget", err)
+	}
+
+	// The mirror changes evidence for the same root between two ranges.
+	// The second membership proof must reuse the first authentication.
+	alternate := slices.Clone(v.Objects["v1/rootrefs/"+v.Next.Hex()+".bin"])
+	alternate[len(alternate)-1] ^= 1
+	ref := crypto.Keccak256Hash(crypto.Keccak256([]byte("METIS_ROOT_REF_V1")), crypto.Keccak256(alternate))
+	var reads atomic.Int32
+	var usedAlternate atomic.Bool
+	rotating := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		path := strings.TrimPrefix(r.URL.Path, "/")
+		switch {
+		case path == dir+"latest.json" && reads.Add(1) == 2:
+			_ = json.NewEncoder(w).Encode(map[string]common.Hash{"rootRef": ref, "rootIdentity": v.NextRoot})
+		case path == "v1/rootrefs/"+ref.Hex()+".bin":
+			usedAlternate.Store(true)
+			_, _ = w.Write(alternate)
+		default:
+			_, _ = w.Write(v.Objects[path])
+		}
+	}))
+	defer rotating.Close()
+	origin, err := url.Parse(rotating.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.Mirrors = []*url.URL{origin}
+	c.Limits.EnvelopeBytes = 1 << 20
+	checks := b.cache
+	rotated, err := plan(ordinary, Range{1, 1}, Range{0, 1})
+	if err != nil || !usedAlternate.Load() || b.cache != checks+1 || !bytes.Equal(rotated.Data, v.Batch.Cached) ||
+		len(rotated.Ranges) != 2 || rotated.Ranges[0].RootRef != v.Next || rotated.Ranges[1].RootRef != v.Next ||
+		rotated.Ranges[0].AcceptedID != (common.Hash{}) || rotated.Ranges[1].AcceptedID != (common.Hash{}) {
+		t.Fatalf("changed the original authentication after rediscovery: %+v, %v", rotated.Ranges, err)
 	}
 }

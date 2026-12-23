@@ -60,7 +60,7 @@ func (e *SplitRequired) Error() string {
 type SelectedRange struct {
 	Range
 	Identity   bridge.RootIdentity
-	RootRef    common.Hash
+	RootRef    common.Hash // reference selected when the plan first authenticated this identity
 	AcceptedID common.Hash // zero when authenticated by the Dispatcher cache
 	MessageIDs []common.Hash
 }
@@ -197,25 +197,23 @@ func (c Client) planAt(ctx context.Context, v *ExecutionView, d bridge.SourceDom
 	terms.MaxFeePerGas = new(big.Int).Set(terms.MaxFeePerGas)
 	terms.MaxPriorityFeePerGas = new(big.Int).Set(terms.MaxPriorityFeePerGas)
 	plan := DeliveryPlan{ChainID: new(big.Int).Set(d.TargetChainId), Payer: payer, Terms: terms}
-	type authentication struct {
-		ref   common.Hash
-		proof bridge.RootProof
-	}
-	roots := make(map[bridge.RootIdentity]authentication)
+	roots := make(map[bridge.RootIdentity]rootAuthentication)
 	var selected []selection
 	for _, part := range parts {
 		var found selection
 		for _, origin := range c.Mirrors {
 			found, err = discoverRange(ctx, client, origin, d, tree, part.StartNonce/capacity, part.StartNonce, part.Count, &c.Limits,
-				func(ctx context.Context, ref common.Hash, p Proof) (bridge.RootProof, error) {
-					if proof, ok := roots[p.Identity]; ok {
-						return proof.proof, nil
+				func(ctx context.Context, candidate common.Hash, p Proof) (rootAuthentication, error) {
+					if auth, ok := roots[p.Identity]; ok {
+						return auth, nil
 					}
-					proof, err := v.opening(ctx, client, origin, p)
-					if err == nil {
-						roots[p.Identity] = authentication{ref, proof}
+					opening, err := v.opening(ctx, client, origin, p)
+					if err != nil {
+						return rootAuthentication{}, err
 					}
-					return proof, err
+					auth := rootAuthentication{ref: candidate, opening: opening}
+					roots[p.Identity] = auth
+					return auth, nil
 				})
 			if err == nil || ctx.Err() != nil {
 				break
@@ -228,7 +226,7 @@ func (c Client) planAt(ctx context.Context, v *ExecutionView, d bridge.SourceDom
 			return DeliveryPlan{}, fmt.Errorf("source nonce %d: %w", part.StartNonce, err)
 		}
 		selected = append(selected, found)
-		plan.Ranges = append(plan.Ranges, SelectedRange{part, found.Identity, roots[found.Identity].ref, found.opening.AcceptedID, found.MessageIDs})
+		plan.Ranges = append(plan.Ranges, SelectedRange{part, found.Identity, found.auth.ref, found.auth.opening.AcceptedID, found.MessageIDs})
 	}
 	data, err := deliveryCalldata(d, selected, entry)
 	if err != nil {
@@ -254,9 +252,9 @@ func deliveryCalldata(d bridge.SourceDomain, selected []selection, entry entryPo
 			if _, _, _, err = bridge.DecodeGeneric(d, p.Envelopes[0]); err != nil {
 				return nil, fmt.Errorf("protected delivery requires Generic: %w", err)
 			}
-			data, err = p.opening.ProtectedGenericCalldata(p.Identity, p.Envelopes[0], p.Aux)
+			data, err = p.auth.opening.ProtectedGenericCalldata(p.Identity, p.Envelopes[0], p.Aux)
 		} else {
-			data, err = p.opening.ExecutionCalldata(p.Identity, p.Envelopes, p.Aux)
+			data, err = p.auth.opening.ExecutionCalldata(p.Identity, p.Envelopes, p.Aux)
 		}
 	}
 	return data, err

@@ -16,7 +16,7 @@ func batchCalldata(ranges []selection) ([]byte, error) {
 		}
 		root, ok := opened[p.Identity]
 		if !ok {
-			proof := p.opening
+			proof := p.auth.opening
 			var err error
 			root.Identity = p.Identity
 			if proof.AcceptedID != (common.Hash{}) {

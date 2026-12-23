@@ -18,15 +18,20 @@ import (
 	"github.com/metisl2/metis/protocol/bridge"
 )
 
-type selection struct {
-	Proof
+// Keep the first selected RootRef with the opening or Dispatcher cache hit.
+// Later ranges may discover different evidence for the same RootIdentity.
+type rootAuthentication struct {
 	ref     common.Hash
 	opening bridge.RootProof
 }
 
+type selection struct {
+	Proof
+	auth rootAuthentication
+}
+
 // All candidates, ranges and mirrors charge the same request's budget.
-// A verified opening travels with the proof it authorized.
-func discoverRange(ctx context.Context, client *http.Client, origin *url.URL, d bridge.SourceDomain, tree common.Hash, epoch, nonce, width uint64, limits *Limits, open func(context.Context, common.Hash, Proof) (bridge.RootProof, error)) (selection, error) {
+func discoverRange(ctx context.Context, client *http.Client, origin *url.URL, d bridge.SourceDomain, tree common.Hash, epoch, nonce, width uint64, limits *Limits, open func(context.Context, common.Hash, Proof) (rootAuthentication, error)) (selection, error) {
 	var zero common.Hash
 	seen := map[common.Hash]bool{}
 	uncovered := map[common.Hash]bool{}
@@ -65,10 +70,10 @@ func discoverRange(ctx context.Context, client *http.Client, origin *url.URL, d 
 		p, err = openEnvelopes(ctx, client, origin, d, p, nonce, width, &limits.EnvelopeBytes)
 		envelopes = p.Envelopes
 		if err == nil {
-			var opening bridge.RootProof
-			opening, err = open(ctx, ref, p)
+			var auth rootAuthentication
+			auth, err = open(ctx, ref, p)
 			if err == nil {
-				return selection{Proof: p, ref: ref, opening: opening}, nil
+				return selection{Proof: p, auth: auth}, nil
 			}
 		}
 		last = err

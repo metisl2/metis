@@ -90,9 +90,9 @@ func TestDiscoverRange(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, err = discoverRange(t.Context(), s.Client(), origin, v.Source, otherTree, 0, 0, 1, &Limits{EnvelopeBytes: 1 << 20, CatalogPages: 1}, func(context.Context, hash, Proof) (bridge.RootProof, error) {
+		_, err = discoverRange(t.Context(), s.Client(), origin, v.Source, otherTree, 0, 0, 1, &Limits{EnvelopeBytes: 1 << 20, CatalogPages: 1}, func(context.Context, hash, Proof) (rootAuthentication, error) {
 			t.Fatal("misfiled root reached certification")
-			return bridge.RootProof{}, nil
+			return rootAuthentication{}, nil
 		})
 		if err == nil || !strings.Contains(err.Error(), "unexpected discovery tree") {
 			t.Fatal(err)
@@ -159,28 +159,28 @@ func TestDiscoverRange(t *testing.T) {
 				t.Fatal(err)
 			}
 			attempts := map[hash]int{}
-			found, err := discoverRange(t.Context(), s.Client(), origin, v.Source, v.Tree, 0, tc.nonce, tc.width, &Limits{EnvelopeBytes: budget, CatalogPages: tc.pages}, func(_ context.Context, ref hash, _ Proof) (bridge.RootProof, error) {
+			found, err := discoverRange(t.Context(), s.Client(), origin, v.Source, v.Tree, 0, tc.nonce, tc.width, &Limits{EnvelopeBytes: budget, CatalogPages: tc.pages}, func(_ context.Context, ref hash, _ Proof) (rootAuthentication, error) {
 				attempts[ref]++
 				if ref != tc.usable {
-					return bridge.RootProof{}, errors.New("route unavailable")
+					return rootAuthentication{}, errors.New("route unavailable")
 				}
-				return bridge.RootProof{}, nil
+				return rootAuthentication{ref: ref}, nil
 			})
-			ref, proof := found.ref, found.Proof
+			ref, proof := found.auth.ref, found.Proof
 			if tc.name == "same root alternate evidence" {
 				one := int64(len(objects[dir+"/messages/0"]))
-				alt, budgetErr := discoverRange(t.Context(), s.Client(), origin, v.Source, v.Tree, 0, 0, 1, &Limits{EnvelopeBytes: one, CatalogPages: tc.pages}, func(_ context.Context, ref hash, _ Proof) (bridge.RootProof, error) {
+				alt, budgetErr := discoverRange(t.Context(), s.Client(), origin, v.Source, v.Tree, 0, 0, 1, &Limits{EnvelopeBytes: one, CatalogPages: tc.pages}, func(_ context.Context, ref hash, _ Proof) (rootAuthentication, error) {
 					if ref == v.Alternate {
-						return bridge.RootProof{}, nil
+						return rootAuthentication{ref: ref}, nil
 					}
-					return bridge.RootProof{}, errors.New("route unavailable")
+					return rootAuthentication{}, errors.New("route unavailable")
 				})
-				if budgetErr != nil || alt.ref != v.Alternate {
+				if budgetErr != nil || alt.auth.ref != v.Alternate {
 					t.Fatal("alternative evidence downloaded the same Envelope twice", alt, budgetErr)
 				}
 				// A partial response consumes its bytes, even if no proof can be built.
-				_, budgetErr = discoverRange(t.Context(), s.Client(), origin, v.Source, v.Tree, 0, 0, 1, &Limits{EnvelopeBytes: one - 1, CatalogPages: tc.pages}, func(context.Context, hash, Proof) (bridge.RootProof, error) {
-					return bridge.RootProof{}, errors.New("route unavailable")
+				_, budgetErr = discoverRange(t.Context(), s.Client(), origin, v.Source, v.Tree, 0, 0, 1, &Limits{EnvelopeBytes: one - 1, CatalogPages: tc.pages}, func(context.Context, hash, Proof) (rootAuthentication, error) {
+					return rootAuthentication{}, errors.New("route unavailable")
 				})
 				if budgetErr == nil || !strings.Contains(budgetErr.Error(), "envelope budget exhausted") {
 					t.Fatal("alternative evidence reset the download budget", budgetErr)

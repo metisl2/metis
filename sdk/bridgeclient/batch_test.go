@@ -90,7 +90,7 @@ func TestExecuteMessages(t *testing.T) {
 		}
 	}
 	opening := bridge.RootProof{Height: 2, AcceptedID: fixture.Batch.AcceptedID}
-	ranges[0].opening, ranges[1].opening = opening, opening
+	ranges[0].auth.opening, ranges[1].auth.opening = opening, opening
 	data, err := batchCalldata(ranges[:])
 	if err != nil || !bytes.Equal(data, fixture.Batch.First) {
 		t.Fatal("first authentication calldata differs", err)
@@ -100,7 +100,7 @@ func TestExecuteMessages(t *testing.T) {
 		len(decoded.Ranges) != 2 || decoded.Ranges[1].StartNonce != 1 {
 		t.Fatal("dispatcher batch lost root identity or source range", err)
 	}
-	ranges[0].opening, ranges[1].opening = bridge.RootProof{}, bridge.RootProof{}
+	ranges[0].auth.opening, ranges[1].auth.opening = bridge.RootProof{}, bridge.RootProof{}
 	data, err = batchCalldata([]selection{ranges[1], ranges[0]})
 	if err != nil || !bytes.Equal(data, fixture.Batch.Cached) {
 		t.Fatal("cached execution calldata differs", err)
