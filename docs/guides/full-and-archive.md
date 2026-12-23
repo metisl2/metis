@@ -168,6 +168,8 @@ build/metis-node history prune-witnesses --datadir data/full --from 2 --to 4
 build/metis-node status --datadir data/full
 ```
 
+If an Archive connection or transfer is interrupted, the command reports `503 Service Unavailable`. Check both Archives and retry the same interval once they are reachable. A failed verification leaves the local Witnesses and both Archive cursors in place. Check `Ranges.WitnessPrunedThrough` for the consecutive pruned prefix. For `409 Conflict`, inspect the reported cause, such as invalid evidence or another maintenance operation, before retrying.
+
 After deploying to independent hosts, record the on-site results in [Cross-Host Recovery Acceptance](../release.md#cross-host-recovery).
 
 ### Finalized signature retention

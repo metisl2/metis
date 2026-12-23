@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -28,6 +29,7 @@ import (
 	"github.com/metisl2/metis/txpool"
 
 	"github.com/ethereum/go-ethereum/common/hexutil"
+	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
 
 	"github.com/metisl2/metis/chainview"
@@ -45,6 +47,21 @@ import (
 	"github.com/metisl2/metis/storage"
 )
 
+func TestArchiveFetchInterruption(t *testing.T) {
+	t.Parallel()
+	expired, cancel := context.WithDeadline(t.Context(), time.Time{})
+	defer cancel()
+	for _, cause := range []error{network.ErrNoConn, os.ErrDeadlineExceeded} {
+		err := fmt.Errorf("archive request: %w", cause)
+		if got := archiveFetchError(t.Context(), "archive", err); !errors.Is(got, errArchiveUnavailable) || !errors.Is(got, cause) {
+			t.Errorf("archive interruption %v lost its retry status or cause: %v", cause, got)
+		}
+		if got := archiveFetchError(expired, "archive", err); !errors.Is(got, context.DeadlineExceeded) || errors.Is(got, errArchiveUnavailable) {
+			t.Errorf("caller deadline during %v reported as %v", cause, got)
+		}
+	}
+}
+
 func TestCheckedArchivePrune(t *testing.T) {
 	peersAtHeightOne := archivedServices(t, "normal", "normal", "normal")
 	full := peersAtHeightOne[0]
@@ -58,7 +75,7 @@ func TestCheckedArchivePrune(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	// Prime the P2P cache before all three requests.
+	// Prime the P2P cache before the pruning attempts.
 	obj, err := full.history.Object(1)
 	if err != nil {
 		t.Fatal(err)
@@ -78,6 +95,10 @@ func TestCheckedArchivePrune(t *testing.T) {
 	server := httptest.NewServer(mux)
 	defer server.Close()
 	full.archives = []peer.ID{first.host.ID(), second.host.ID()}
+	before, err := full.node.WitnessPruneProgress()
+	if err != nil {
+		t.Fatal(err)
+	}
 	post := func(ctx context.Context, want int) {
 		t.Helper()
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, server.URL+"/prune/1/1", nil)
@@ -90,7 +111,13 @@ func TestCheckedArchivePrune(t *testing.T) {
 		}
 		defer func() { _ = res.Body.Close() }()
 		if res.StatusCode != want {
-			t.Fatalf("status %d, want %d", res.StatusCode, want)
+			body, _ := io.ReadAll(res.Body)
+			t.Fatalf("status %d, want %d: %s", res.StatusCode, want, body)
+		}
+		if want != http.StatusOK {
+			if progress, err := full.node.WitnessPruneProgress(); err != nil || progress != before {
+				t.Fatalf("failed prune changed progress: %+v %v", progress, err)
+			}
 		}
 	}
 	// A valid manifest and record cannot replace a missing witness.
@@ -152,7 +179,48 @@ func TestCheckedArchivePrune(t *testing.T) {
 		t.Fatal("interrupted verification removed local copy", err)
 	}
 	second.host.Handle(p2p.History, second.history.Manifest)
+	if _, err := full.pruneWitnesses(ctx, 1, 1); !errors.Is(err, context.Canceled) || errors.Is(err, errArchiveUnavailable) {
+		t.Fatalf("caller cancellation reported as archive failure: %v", err)
+	}
+	// A chunk that fails manifest verification is a conflict, even when
+	// a reset at the same point would be retryable.
+	second.host.Handle(p2p.Chunk, func(peer.ID, []byte) ([]byte, error) { return []byte{0}, nil })
+	post(t.Context(), http.StatusConflict)
+
+	// Interrupt the second Archive after its manifest, with the first
+	// Archive's replay already complete. Neither cursor may be committed.
+	var servedFirst, interruptedAfterFirst atomic.Bool
+	first.host.Handle(p2p.Chunk, func(id peer.ID, raw []byte) ([]byte, error) {
+		data, err := first.history.Chunk(id, raw)
+		servedFirst.Store(err == nil)
+		return data, err
+	})
+	second.host.Handle(p2p.Chunk, func(peer.ID, []byte) ([]byte, error) {
+		interruptedAfterFirst.Store(servedFirst.Load())
+		return nil, errors.New("interrupt archive chunk")
+	})
+	post(t.Context(), http.StatusServiceUnavailable)
+	if !interruptedAfterFirst.Load() {
+		t.Fatal("did not interrupt the second Archive after the first served H1")
+	}
+	if _, err := full.node.ExportBundle(1); err != nil {
+		t.Fatal("interrupted transfer removed local witness", err)
+	}
+	first.host.Handle(p2p.Chunk, first.history.Chunk)
+	second.host.Handle(p2p.Chunk, second.history.Chunk)
 	post(t.Context(), http.StatusOK)
+	progress, err := full.node.WitnessPruneProgress()
+	if err != nil || progress.Through != 1 {
+		t.Fatalf("retry did not prune H1: %+v %v", progress, err)
+	}
+	for i, archive := range progress.Archives {
+		if archive.Peer != full.archives[i] || archive.Cursor.Head != full.node.Head() {
+			t.Fatalf("retry did not verify H1 on Archive %d: %+v", i, archive)
+		}
+	}
+	if has, err := full.node.Records().HasWitness(1); err != nil || has {
+		t.Fatal("verified witness still present after retry", err)
+	}
 	if _, err := full.history.Chunk("", chunk); err == nil {
 		t.Fatal("served cached pruned witness")
 	}
@@ -539,8 +607,8 @@ func TestFinalizedAutomaticStateRotation(t *testing.T) {
 	if err := full.node.PublishSettlement(initial); err != nil {
 		t.Fatal(err)
 	}
-	if err := full.maintainState(t.Context()); err == nil || full.node.StateAnchor().H != 0 {
-		t.Fatal("state rotation proceeded without Archive snapshots", err)
+	if err := full.maintainState(t.Context()); !errors.Is(err, errArchiveUnavailable) || full.node.StateAnchor().H != 0 {
+		t.Fatal("state rotation did not wait for Archive snapshots", err)
 	}
 	for _, archive := range archives {
 		if err := archive.node.PublishSettlement(initial); err != nil {
@@ -749,8 +817,8 @@ func TestFinalizedAutomaticStateRotation(t *testing.T) {
 	if err := os.WriteFile(snapPath, []byte("corrupt snapshot"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := full.maintainState(t.Context()); err == nil || full.node.StateAnchor().H != 0 {
-		t.Fatal("state rotation accepted a corrupt remote snapshot", err)
+	if err := full.maintainState(t.Context()); err == nil || errors.Is(err, errArchiveUnavailable) || full.node.StateAnchor().H != 0 {
+		t.Fatal("state rotation did not reject a corrupt remote snapshot", err)
 	}
 	if err := os.WriteFile(snapPath, original, 0600); err != nil {
 		t.Fatal(err)
@@ -766,7 +834,7 @@ func TestFinalizedAutomaticStateRotation(t *testing.T) {
 		}
 		return bundle, err
 	})
-	if err := full.maintainState(t.Context()); err == nil ||
+	if err := full.maintainState(t.Context()); err == nil || errors.Is(err, errArchiveUnavailable) ||
 		!strings.Contains(err.Error(), "replay height 2: rlp: too few elements") ||
 		full.node.StateAnchor().H != 0 {
 		t.Fatalf("expected Witness decoding at the unchanged rotation boundary: %v", err)

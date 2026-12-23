@@ -268,6 +268,15 @@ func TestMixedPublicHistory(t *testing.T) {
 	if err := local.host.Connect(ctx, peer.AddrInfo{ID: mirror.host.ID(), Addrs: mirror.host.Addrs()}); err != nil {
 		t.Fatal(err)
 	}
+	// The bundle alone cannot authenticate a proof-only height.
+	history := mirror.node.History()
+	mirror.history.ServeSignatureEvidence(func(uint64) (*protocol.ProofArtifact, error) {
+		return nil, errors.New("interrupt archive proof")
+	}, history.EvidenceCoverage)
+	if _, err := local.replayArchive(ctx, mirror.host.ID(), local.node.History().GenesisArchiveCursor(), 2); !errors.Is(err, errArchiveUnavailable) || !p2p.HistoryInterrupted(err) {
+		t.Fatalf("interrupted archive proof: %v", err)
+	}
+	mirror.history.ServeSignatureEvidence(history.SignatureEvidence, history.EvidenceCoverage)
 	cursor, err := local.replayArchive(ctx, mirror.host.ID(), local.node.History().GenesisArchiveCursor(), 2)
 	if err != nil || cursor.Head != mirror.node.Head() {
 		t.Fatal("proof-only witness archive", err)
@@ -495,6 +504,11 @@ func TestProofHistoryPublicKeys(t *testing.T) {
 	if _, err := client.fetchRangeKeys(ctx, client.node.History(), []peer.ID{sourcePeer.ID}, &replay); !errors.Is(err, protocol.ErrPublicKeyUnavailable) {
 		t.Fatal("accepted substituted opening", err)
 	}
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := client.fetchRangeKeys(canceled, client.node.History(), []peer.ID{sourcePeer.ID}, &replay); !errors.Is(err, context.Canceled) {
+		t.Fatal("lost key lookup cancellation", err)
+	}
 	if err := client.host.Connect(ctx, peer.AddrInfo{ID: keyPeer.host.ID(), Addrs: keyPeer.host.Addrs()}); err != nil {
 		t.Fatal(err)
 	}
@@ -512,6 +526,32 @@ func TestProofHistoryPublicKeys(t *testing.T) {
 	}
 	if _, err := client.node.Records().InstalledRecord(2); !errors.Is(err, storage.ErrSignedRecordUnavailable) {
 		t.Fatal("proof receiver got signed record", err)
+	}
+
+	// State rotation must recover the keys from this Archive alone, even
+	// though the live node already obtained them from a different peer.
+	recovery, err := openNodeImage(ctx, t.TempDir(), client.image)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = recovery.node.Close() }()
+	if err := recovery.node.Import(ctx, records[0]); err != nil {
+		t.Fatal(err)
+	}
+	parent := recovery.node.Head()
+	restore := func() error { return client.restoreArchiveHeight(ctx, sourcePeer.ID, recovery.node) }
+	if err := restore(); !errors.Is(err, protocol.ErrPublicKeyUnavailable) || errors.Is(err, errArchiveUnavailable) || recovery.node.Head() != parent {
+		t.Fatalf("substituted archive key at H%d: %v", recovery.node.Head().H, err)
+	}
+	source.host.Handle(p2p.PublicKeysByID, func(peer.ID, []byte) ([]byte, error) {
+		return nil, errors.New("interrupt archive key response")
+	})
+	if err := restore(); !errors.Is(err, errArchiveUnavailable) || !p2p.HistoryInterrupted(err) || recovery.node.Head() != parent {
+		t.Fatalf("interrupted archive key at H%d: %v", recovery.node.Head().H, err)
+	}
+	source.host.ServePublicKeys(ctx, true, native.node.History().PublicKey)
+	if err := restore(); err != nil || recovery.node.Head() != native.node.Head() {
+		t.Fatalf("archive key retry at H%d: %v", recovery.node.Head().H, err)
 	}
 }
 

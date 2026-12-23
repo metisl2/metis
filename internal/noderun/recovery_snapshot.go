@@ -111,7 +111,7 @@ func (s *service) verifyRotationArchives(ctx context.Context, view *metisnode.Hi
 	prior, hasPrior := view.StateCheckpointTrust()
 	for _, archive := range s.archives {
 		if err := s.mesh.ConnectArchive(ctx, s.host, archive); err != nil {
-			return fmt.Errorf("%w: %s: %w", errArchiveUnavailable, archive, err)
+			return archiveUnavailable(ctx, archive, err)
 		}
 		if _, err := s.recoverArchiveRange(ctx, archive, prior, hasPrior, anchor); err != nil {
 			return fmt.Errorf("archive %s old state through H%d: %w", archive, anchor.H, err)
@@ -163,7 +163,7 @@ func (s *service) restoreArchiveHeight(ctx context.Context, archive peer.ID, n *
 	h := n.Head().H + 1
 	bundle, err := s.host.FetchBundle(ctx, archive, h)
 	if err != nil {
-		return err
+		return archiveFetchError(ctx, archive, err)
 	}
 	if len(bundle.Record) > 0 {
 		signed, err := n.ReplayBundle(ctx, bundle, nil, nil)
@@ -191,7 +191,7 @@ func (s *service) restoreArchiveHeight(ctx context.Context, archive peer.ID, n *
 	if protocol.CommitResult(r.Header.Kind) == protocol.Normal {
 		keys, err := s.fetchRangeKeys(ctx, n.History(), []peer.ID{archive}, r)
 		if err != nil {
-			return err
+			return archiveFetchError(ctx, archive, err)
 		}
 		for id, key := range keys {
 			if err := n.RetainPublicKey(protocol.KeyRecord{Algorithm: key.Algorithm, KeyID: id}, key.PublicKey); err != nil {
@@ -217,7 +217,9 @@ func (s *service) fetchRecoverySnapshot(ctx context.Context, work string, archiv
 	defer func() { _ = os.Remove(file.Name()) }() // #nosec G703 -- temporary file created in the private recovery workspace.
 
 	err = s.host.FetchRecoverySnapshot(ctx, archive, accepted, registered, file)
-	if err == nil {
+	if err != nil {
+		err = archiveFetchError(ctx, archive, err)
+	} else {
 		_, err = file.Seek(0, io.SeekStart)
 	}
 	if err == nil {

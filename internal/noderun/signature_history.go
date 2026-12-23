@@ -321,15 +321,21 @@ func (s *service) fetchRangeKeys(ctx context.Context, view *metisnode.History, p
 		if _, err := view.PublicKey(ref); err == nil {
 			continue
 		}
+		var fetchErr error
 		for _, id := range peers {
 			openings, err := s.host.FetchPublicKeys(ctx, id, []protocol.KeyRecord{ref})
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
 			if err == nil && len(openings) == 1 {
 				keys[ref.KeyID] = protocol.SigningKey{Algorithm: ref.Algorithm, PublicKey: openings[0].PublicKey}
 				break
 			}
+			fetchErr = err
 		}
 		if _, ok := keys[ref.KeyID]; !ok {
-			return nil, protocol.ErrPublicKeyUnavailable
+			// Keep the last attempt's cause for single-Archive recovery.
+			return nil, errors.Join(protocol.ErrPublicKeyUnavailable, fetchErr)
 		}
 	}
 	return keys, nil

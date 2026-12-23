@@ -5,12 +5,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"slices"
 	"strconv"
 	"sync"
 	"time"
 
+	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
 
 	"github.com/metisl2/metis/da"
@@ -29,6 +31,23 @@ var (
 	errArchiveUnavailable = errors.New("archive unavailable")
 	errPruneInterval      = errors.New("invalid installed witness interval")
 )
+
+func archiveUnavailable(ctx context.Context, id peer.ID, err error) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return fmt.Errorf("%w: %s: %w", errArchiveUnavailable, id, err)
+}
+
+// Classify transport failures at the fetch boundary, before local replay
+// and verification can return errors of their own.
+func archiveFetchError(ctx context.Context, id peer.ID, err error) error {
+	timeout, ok := errors.AsType[net.Error](err)
+	if p2p.HistoryInterrupted(err) || errors.Is(err, network.ErrNoConn) || (ok && timeout.Timeout()) {
+		return archiveUnavailable(ctx, id, err)
+	}
+	return err
+}
 
 func (s *service) verifiedWitnessArchives(height uint64) []peer.ID {
 	s.mu.Lock()
@@ -72,7 +91,7 @@ func (s *service) replayArchive(ctx context.Context, id peer.ID, cur metisnode.A
 			continue
 		}
 		if err != nil {
-			return cur, err
+			return cur, archiveFetchError(ctx, id, err)
 		}
 		if len(bundle.Record) == 0 {
 			cur, _, err = s.replayProvenArchiveHeight(ctx, id, cur, bundle)
@@ -152,7 +171,7 @@ func (s *service) verifyArchives(ctx context.Context, progress metisnode.Witness
 	})
 	for i, id := range s.archives {
 		if err := s.mesh.ConnectArchive(ctx, s.host, id); err != nil {
-			return progress, fmt.Errorf("%w: %s: %w", errArchiveUnavailable, id, err)
+			return progress, archiveUnavailable(ctx, id, err)
 		}
 		cur, err := archiveCursor(view, previous, id)
 		if err != nil {
@@ -294,14 +313,14 @@ func (s *service) replayProvenArchiveHeight(ctx context.Context, id peer.ID, cur
 	h := cur.Head.H + 1
 	page, err := s.host.HistoryAvailability(ctx, id, p2p.AvailabilityRequest{Height: h})
 	if err != nil {
-		return cur, nil, err
+		return cur, nil, archiveFetchError(ctx, id, err)
 	}
 	if page.Record.Height != h || page.Record.Parent != cur.Head.BlockID {
 		return cur, nil, errors.New("archive replay identity mismatch")
 	}
 	r, err := s.host.FetchReplayRecord(ctx, id, page.Record)
 	if err != nil {
-		return cur, nil, err
+		return cur, nil, archiveFetchError(ctx, id, err)
 	}
 	var end uint64
 	var proof *protocol.ProofArtifact
@@ -309,7 +328,7 @@ func (s *service) replayProvenArchiveHeight(ctx context.Context, id peer.ID, cur
 	if page.FinalizedRange.Start != 0 {
 		m, err = s.host.FetchFinalizedManifest(ctx, id, page.FinalizedRange.ID)
 		if err != nil {
-			return cur, nil, err
+			return cur, nil, archiveFetchError(ctx, id, err)
 		}
 		end = m.Last().EndHeight
 		if m.First().StartHeight > h || end < h {
@@ -321,7 +340,7 @@ func (s *service) replayProvenArchiveHeight(ctx context.Context, id peer.ID, cur
 		}
 		proof, err = s.host.FetchSignatureEvidence(ctx, id, h, s.proofConfig.MaxProofBytes(), maxSignatureSyncHeights, false)
 		if err != nil {
-			return cur, nil, err
+			return cur, nil, archiveFetchError(ctx, id, err)
 		}
 		j, err := protocol.ParseSignaturePublicValues(proof.PublicValues)
 		if err != nil || j.StartHeight > h || j.EndHeight < h {
