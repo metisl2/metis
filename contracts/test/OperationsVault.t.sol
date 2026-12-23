@@ -243,7 +243,7 @@ contract OperationsVaultTest is Test {
         // Supply an approved route and adapter plan. The Outbox and Reserve execute the actual lock.
         bytes32 asset = keccak256("native asset");
         AssetRoute memory route = AssetRoute(
-            keccak256("mapping"), L2_NATIVE_RESERVE, makeAddr("adapter"), 50000, 3, makeAddr("escrow"), NATIVE_METIS
+            keccak256("mapping"), L2_NATIVE_RESERVE, makeAddr("adapter"), 3, makeAddr("escrow"), NATIVE_METIS
         );
         vm.mockCall(
             L2_ASSET_ADAPTER_REGISTRY, abi.encodeCall(AssetMappingRegistry.route, (asset, 1)), abi.encode(route)
@@ -290,6 +290,60 @@ contract OperationsVaultTest is Test {
         assertEq(vault.availableBalance(), 13);
         (, count) = source.checkpoint();
         assertEq(count, 1);
+    }
+
+    function testSourceLimitsAndOwnership() external {
+        OperationsSource source = deploySource();
+        source.enable();
+        bytes32 domain = source.sourceDomain();
+        assertEq(source.maxTargetGas(), 100000);
+        assertEq(source.maxDataBytes(), 4096);
+        source.setGenericLimits(160000, 4096);
+        bytes memory data = new bytes(4096);
+        (, uint256 fee, uint64 version, uint64 size, uint64 units) = source.quoteGenericFee(address(42), data, 160000);
+        assertEq(fee, 13);
+        assertEq(version, 1);
+        assertEq(size, 0);
+        assertEq(units, 0);
+        vm.expectRevert(GenericOutbox.InvalidSend.selector);
+        source.quoteGenericFee(address(42), data, 160001);
+        vm.expectRevert(GenericOutbox.InvalidSend.selector);
+        source.quoteGenericFee(address(42), new bytes(4097), 160000);
+        source.quoteGenericFee(address(42), "", 0);
+        address next = makeAddr("new owner");
+        source.transferOwnership(next);
+        vm.startPrank(next);
+        vm.expectRevert();
+        source.setGenericLimits(1, 0);
+        source.acceptOwnership();
+        vm.expectRevert(GenericOutbox.InvalidSend.selector);
+        source.setGenericLimits(0, 1);
+        assertEq(source.maxTargetGas(), 160000);
+        assertEq(source.maxDataBytes(), 4096);
+        source.pauseSending(true);
+        vm.expectEmit(false, false, false, true, address(source));
+        emit GenericOutbox.GenericLimitsUpdated(1, 0);
+        source.setGenericLimits(1, 0);
+        assertTrue(source.sendingPaused());
+        source.pauseSending(false);
+        vm.stopPrank();
+        vm.expectRevert();
+        source.setGenericLimits(1, 2);
+        vm.expectRevert(GenericOutbox.InvalidSend.selector);
+        source.quoteGenericFee(address(42), hex"00", 0);
+        vm.expectRevert(GenericOutbox.InvalidSend.selector);
+        source.sendGeneric{value: fee}(address(42), data, 160000, domain, version);
+        (, uint64 count) = source.checkpoint();
+        assertEq(count, 0);
+        assertEq(address(vault).balance, 0);
+        source.sendGeneric{value: fee}(address(42), "", 0, domain, version);
+        vm.startPrank(next);
+        source.setGenericLimits(160001, 4097);
+        source.setFixedFee(17);
+        vm.stopPrank();
+        assertEq(source.feeVersion(), 2);
+        source.sendGeneric{value: 17}(address(42), new bytes(4097), 160001, domain, 2);
+        assertEq(address(vault).balance, 30);
     }
 
     function testSendingAndCollection() external {

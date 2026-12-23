@@ -11,6 +11,7 @@ export function Generic({
   target,
   setTarget,
   data,
+  dataBytes,
   setData,
   gas,
   setGas,
@@ -20,6 +21,7 @@ export function Generic({
   target: string;
   setTarget: (v: string) => void;
   data: string;
+  dataBytes?: bigint;
   setData: (v: string) => void;
   gas: string;
   setGas: (v: string) => void;
@@ -97,7 +99,10 @@ export function Generic({
         />
       </label>
       <div className="field-head">
-        <span>{t("Call data", "调用数据")}</span>
+        <span>
+          {t("Call data", "调用数据")}
+          {dataBytes !== undefined && ` · ${dataBytes} ${t("bytes", "字节")}`}
+        </span>
         <div className="seg small">
           {(["raw", "abi"] as const).map((m) => (
             <button

@@ -32,11 +32,6 @@ abstract contract GenericOutbox is ReentrancyGuardTransient, AssetEndpoint {
 
     /// @notice Bridge direction of this source.
     B.Direction public immutable direction;
-    /// @notice Maximum requested target gas for a Generic message.
-    uint64 public immutable maxTargetGas;
-    /// @notice Maximum Generic payload calldata length in bytes.
-    uint64 public immutable maxDataBytes;
-
     /// @notice Source domain for all epochs.
     bytes32 public immutable sourceDomain;
     /// @notice Outbox instance bound to this domain.
@@ -49,6 +44,11 @@ abstract contract GenericOutbox is ReentrancyGuardTransient, AssetEndpoint {
 
     /// @notice Current source fee version. A send must bind this version.
     uint64 public feeVersion;
+    /// @notice Maximum requested target gas for a Generic message.
+    uint64 public maxTargetGas;
+    /// @notice Maximum Generic payload calldata length in bytes.
+    uint64 public maxDataBytes;
+
     /// @notice Base source service fee in wei of the source native currency.
     uint256 public baseFee;
     /// @notice Source fee in wei per canonical envelope byte. Zero on Metis.
@@ -73,34 +73,33 @@ abstract contract GenericOutbox is ReentrancyGuardTransient, AssetEndpoint {
     /// @param root Final root of the sealed epoch.
     /// @param globalCount Cumulative leaf count at the end of that epoch.
     event EpochSealed(bytes32 indexed domain, uint64 indexed epoch, bytes32 root, uint64 globalCount);
-    /// @notice Records the new version and rates of the source fee schedule.
-    /// @param sourceDomain Domain selected when the schedule changed.
-    /// @param version New fee schedule version.
-    /// @param baseFee Base fee in wei.
-    /// @param bytePrice Fee in wei per canonical envelope byte.
-    /// @param gasPrice Fee in wei per billed service gas unit.
-    event FeeConfigUpdated(
-        bytes32 indexed sourceDomain, uint64 indexed version, uint256 baseFee, uint256 bytePrice, uint256 gasPrice
-    );
     /// @notice The source configuration, send terms, route or outbound operation is invalid.
     error InvalidSend();
 
-    /// @notice Configure the local source domain and Generic message limits.
+    /// @notice Bind the local source domain.
     /// @param descriptor Source descriptor.
-    /// @param maxTargetGas_ Maximum execution gas a new Generic envelope may request at target CALL entry.
-    /// @param maxDataBytes_ Maximum length of Generic target calldata.
-    constructor(B.SourceDomain memory descriptor, uint64 maxTargetGas_, uint64 maxDataBytes_) {
+    constructor(B.SourceDomain memory descriptor) {
         require(
             descriptor.sourceChainId == block.chainid && descriptor.outboxInstanceId != 0
-                && descriptor.sourceNetworkInstanceId != 0 && descriptor.targetNetworkInstanceId != 0
-                && maxTargetGas_ != 0,
+                && descriptor.sourceNetworkInstanceId != 0 && descriptor.targetNetworkInstanceId != 0,
             InvalidSend()
         );
         sourceDomain = B.domain(descriptor);
         outboxInstance = descriptor.outboxInstanceId;
         direction = descriptor.direction;
-        maxTargetGas = maxTargetGas_;
-        maxDataBytes = maxDataBytes_;
+    }
+
+    /// @notice Records both admission limits for subsequent Generic messages.
+    /// @param maxTargetGas Maximum requested execution gas.
+    /// @param maxDataBytes Maximum destination calldata length.
+    event GenericLimitsUpdated(uint64 maxTargetGas, uint64 maxDataBytes);
+
+    /// @dev Apply identical admission rules at initialization and on Owner changes.
+    function _setGenericLimits(uint64 gasLimit, uint64 dataLimit) internal {
+        require(gasLimit != 0, InvalidSend());
+        maxTargetGas = gasLimit;
+        maxDataBytes = dataLimit;
+        emit GenericLimitsUpdated(gasLimit, dataLimit);
     }
 
     /// @dev Record the owner-authorized send pause state.
@@ -134,7 +133,6 @@ abstract contract GenericOutbox is ReentrancyGuardTransient, AssetEndpoint {
         baseFee = base;
         bytePrice = perByte;
         gasPrice = perGas;
-        emit FeeConfigUpdated(sourceDomain, feeVersion, base, perByte, perGas);
     }
 
     /// @notice Read the latest tree commitment for the current domain.
@@ -310,8 +308,11 @@ abstract contract GenericOutbox is ReentrancyGuardTransient, AssetEndpoint {
         return StorageSlot.getBytes32Slot(keccak256(abi.encode(keccak256("METIS_SOURCE_PRINCIPAL_SLOT_V1"), id)));
     }
 
-    /// @dev Build an asset envelope and price it using the registered route's service gas units.
-    function _assetEnvelope(B.AssetTransfer memory a, AssetRoute memory r) private view returns (B.Envelope memory e) {
+    /// @dev Read the source pricing weight before any external principal disposition.
+    function _assetUnits() internal view virtual returns (uint64);
+
+    /// @dev Freeze all fee fields for the quote or send.
+    function _assetEnvelope(B.AssetTransfer memory a) private view returns (B.Envelope memory e) {
         require(
             a.amount != 0 && a.recipient != address(0) && a.refundRecipient != address(0) && feeVersion != 0,
             InvalidSend()
@@ -324,7 +325,7 @@ abstract contract GenericOutbox is ReentrancyGuardTransient, AssetEndpoint {
             B.SourceFee(feeVersion, baseFee, 0, 0),
             abi.encode(a)
         );
-        _price(e, r.serviceGasUnits);
+        _price(e, _assetUnits());
     }
 
     /// @notice Quote the current source fee and mapping commitment for an asset transfer.
@@ -341,7 +342,7 @@ abstract contract GenericOutbox is ReentrancyGuardTransient, AssetEndpoint {
     {
         B.AssetTransfer memory a = B.AssetTransfer(assetId, version, direction, 1, address(this), address(this));
         AssetRoute memory r = _checkedRoute(a);
-        return (sourceDomain, r.commitment, _assetEnvelope(a, r).sourceFee);
+        return (sourceDomain, r.commitment, _assetEnvelope(a).sourceFee);
     }
 
     /// @notice Lock or burn exact source principal, pay the source fee and append an asset message.
@@ -374,7 +375,7 @@ abstract contract GenericOutbox is ReentrancyGuardTransient, AssetEndpoint {
             InvalidSend()
         );
 
-        B.Envelope memory e = _assetEnvelope(a, r);
+        B.Envelope memory e = _assetEnvelope(a);
         bool native = direction == B.Direction.EthereumToMetis ? r.assetType == NATIVE_ETH : r.assetType == NATIVE_METIS;
         require(msg.value == e.sourceFee.amountWei + (native ? amount : 0), InvalidSend());
         AssetOperation operation = originalOperation(direction, r.assetType);
@@ -426,8 +427,7 @@ abstract contract GenericOutbox is ReentrancyGuardTransient, AssetEndpoint {
         EntitlementProof calldata proof
     ) external view returns (AssetDisposition memory ctx) {
         AssetRoute memory r = _registry().route(entitlement.assetId, entitlement.mappingVersion);
-        (B.Envelope memory e, B.AssetTransfer memory a) =
-            B.decodeSourceAsset(raw, entitlement.sourceDomain, direction, r.serviceGasUnits);
+        (B.Envelope memory e, B.AssetTransfer memory a) = B.decodeSourceAsset(raw, entitlement.sourceDomain, direction);
         bytes32 id = B.messageID(e);
         require(
             entitlement.messageID == id && entitlement.assetId == a.assetId

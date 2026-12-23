@@ -34,6 +34,25 @@ Just before requesting a signature, the wallet rechecks the source sending switc
 
 The local Ethereum minimal preset uses 128-second sync committee periods. If the entire network is offline across several periods, validators may produce no signed committee updates for the gap. A signing node's L1 collector then reports `missing committee update` and cannot authenticate newer history from its stored checkpoint. Preserve that deployment and its wallet records. A fresh local deployment has its own Genesis and separate assets. Keeping the Ethereum validators online preserves continuity for longer interruptions of the bridge workers.
 
+## Change source limits and fees
+
+Select the approved network pair and direction. Use the business Owner of the Ethereum Hub proxy for deposits and the Metis Outbox Owner for withdrawals. Complete two-step ownership acceptance before changing that source. Set `SOURCE_RPC` and `OUTBOX` from the selected deployment. Set `BLOCK` to a confirmed block number on that source chain. Use the same number for all ownership, limit and pricing reads before submitting the change.
+
+```sh
+cast chain-id --rpc-url "$SOURCE_RPC"
+cast call "$OUTBOX" 'owner()(address)' --rpc-url "$SOURCE_RPC" --block "$BLOCK"
+for getter in maxTargetGas maxDataBytes feeVersion; do
+  cast call "$OUTBOX" "$getter()(uint64)" --rpc-url "$SOURCE_RPC" --block "$BLOCK"
+done
+```
+
+1. Before raising a ceiling, exercise the maximum gas and calldata together on the applicable destination fork. Include first root authentication, Caller creation, cold access, an empty state gas reservoir, return and accounting. Measure the whole signed transaction, execution and state gas against the destination and Executor budgets. Keep the current ceilings if no delivery path fits.
+2. Submit `setGenericLimits(uint64,uint64)` through the selected Owner with the target gas ceiling and calldata byte ceiling, including the selector. Gas ceiling must be positive. A zero byte ceiling admits only empty calldata. User target gas may be zero. Both controlled devnet sources start at 160,000 gas and 4,096 bytes. Read other initial values from the deployment. Check `GenericLimitsUpdated` and both getters at the receipt block. The fee version stays unchanged. Existing quotes remain usable if the call still fits and rates are unchanged.
+3. On Ethereum read `baseFee()`, `bytePrice()`, `gasPrice()` and `assetServiceGasUnits()`. To reprice, submit `setFees(uint256,uint256,uint256,uint64)` with all four values in that order. The last value starts at 50,000 and may be zero. It applies to every asset and mapping version. On Metis use `setFixedFee(uint256)` for the fixed native fee. Verify the source's `FeeConfigUpdated`, getters and exactly one version increment, even for identical settings. Obtain fresh quotes on that source for every pending signature. Changing only the asset units preserves the Generic amount but invalidates its previous version too.
+4. Recheck `quoteAssetFee(assetId,version)` or `quoteGenericFee(target,data,targetGasLimit)`. The browser measures encoded bytes for raw hex and ABI forms. Use **Refresh quote** after a limit change. Review changed terms again after an allowance or before signing. Check the exact fee plus any native principal. For historical deliveries and principal refunds retain the original `MessageAppended` bytes and proof. Match the locked fee to the version carried in the Envelope, including when a token callback changed rates in the same transaction.
+
+Correct a mistake with a new Owner transaction. Never roll back the version or reset a deployment. Lowering a ceiling stops new oversized sends. Assess each outstanding message with its original target budget and keep unresolved deliveries visible.
+
 ## Pause the bridge or disable a message
 
 Use the Owner of each affected contract. An ownership nominee must accept ownership first. Use the deployment's L1 proxy addresses and L2 predeploy addresses. Verify the network IDs against the deployment manifest before signing. The four switches are independent.
@@ -111,7 +130,7 @@ terms := bridgeclient.Terms{Gas: gasLimit, MaxFeePerGas: feeCap, MaxPriorityFeeP
 plan, err := client.PlanDelivery(ctx, []bridgeclient.Range{{StartNonce: first, Count: count}}, payer, terms)
 ```
 
-The client derives the source and tree from the image, splits Epochs in order, verifies membership and opens the exact root through the cache or an Accepted record. All ranges and mirrors share the request, catalog page and Envelope byte limits. `StaticRequests` counts static HTTP exchanges including Tile downloads and redirects. It excludes Ethereum RPC calls. Set a context deadline to bound the entire plan. Without one, the client applies a 30-second timeout. A cache hit needs no evidence object. An unavailable or invalid candidate can fall back within that budget. The first position beyond 32 segments or 256 messages is reported as `*bridgeclient.SplitRequired`. Decide explicitly whether separate transactions are acceptable.
+The client derives the source and tree from the image, splits Epochs in order, verifies membership and opens the exact root through the cache or an Accepted record. All ranges and mirrors share the request, catalog page and Envelope byte limits. `StaticRequests` counts static HTTP exchanges including Tile downloads and redirects. It excludes Ethereum RPC calls. Set a context deadline to bound the entire plan. Without one, the client applies a 30-second timeout. A cache hit needs no evidence object. An unavailable or invalid candidate can fall back within that budget. The first position requiring segment 33 returns `*bridgeclient.SplitRequired`. An individual segment can contain 257 or more messages within its Epoch. Fetch budgets, transaction size, gas and spending limits still apply. The SDK leaves the decision to send separate transactions to the caller.
 
 To choose a specific immutable reference, set `RootRef` on each range. An exact range must fit in one Epoch. The client skips discovery for it and never substitutes a different root. For a batch, pass all ranges in the required execution order to one call. Leave `RootRef` zero only for ranges that should use discovery.
 

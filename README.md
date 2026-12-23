@@ -36,7 +36,7 @@ The status output lists one Validator, two Sequencers, and two Relays. Stop the 
 - [Node RPC Methods, Role Access and Read Consistency](docs/guides/node-rpc.md)
 - [Node Logs, Metrics and Traces](docs/guides/node-observability.md)
 - [Replay DA and Settlement](docs/guides/da-settlement.md)
-- [Browser Bridge, Dual-Chain Devnet and Executor](docs/guides/bridge-executor.md)
+- [Browser Bridge, Dual-Chain Devnet and Executor](docs/guides/bridge-executor.md) · [Change source limits and fees](docs/guides/bridge-executor.md#change-source-limits-and-fees)
 
 ### Development and Protocol
 

@@ -61,6 +61,9 @@ if [[ $mode =~ ^(asset|eth|metis)$ ]]; then
   step asset-activate-l2
   settle asset-enabled gloas
   step asset-send-l1
+  if [[ $mode == asset ]]; then
+    jq -e '(.sends | map(.fee.amountWei)) == ["50545","60545"] and .fees == "111090"' "$work/asset-locked.json" >/dev/null
+  fi
   project "$(jq -er .block "$work/asset-locked.json")"
   if [[ $mode == eth && ${METIS_BRIDGE_MIXED:-} != 1 ]]; then
     METIS_INDEX_SEALED="$PWD/$work" go test -count=1 -v ./executor/indexer -run '^TestEthereumSealedOpening$'
@@ -100,6 +103,7 @@ step
 settle alternate gloas
 cp "$work/window/settlement-gloas.json" "$work/static-alternate-registration.json"
 step deliver-l1
+jq -e '(.l1Update and .l2Update) and .reduced == ["120000","1024"]' "$work/generic-limits.json" >/dev/null
 bash tools/bridge/reorg.sh "$work" alternate
 project "$(jq -er .block "$work/l1-send.json")"
 bash tools/bridge/joint-spending.sh "$work"

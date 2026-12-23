@@ -5,6 +5,7 @@ import { readFileSync } from "node:fs";
 import { createServer } from "node:http";
 import test from "node:test";
 import {
+  concatHex,
   createPublicClient,
   custom,
   decodeAbiParameters,
@@ -23,7 +24,7 @@ import {
 } from "viem";
 import { batchCommitment } from "./settlement.ts";
 import { outboxRootSlot } from "./outbox-opening.ts";
-import { bridgeTreeSlot, bridgeMessageID, rootIdentityType } from "./bridge.ts";
+import { bridgeLeaf, bridgeTreeSlot, bridgeMessageID, rootIdentityType } from "./bridge.ts";
 import { tilePath } from "./imt.ts";
 import { StaticReader } from "./static-reader.ts";
 import {
@@ -302,6 +303,15 @@ test("static wallet discovery and execution", async (t) => {
       () => staticExecution(origin, client, { ...config, genesisHash: zeroHash }, wanted, v.first),
       /target chain/,
     );
+    const firstMessage = objects.get(dir + "/messages/0")!;
+    for (const offset of [255, 287]) {
+      firstMessage[offset] ^= 1;
+      await assert.rejects(
+        () => staticExecution(origin, client, config, wanted, v.first),
+        /fee basis/,
+      );
+      firstMessage[offset] ^= 1;
+    }
     const expectedMessageID = bridgeMessageID(v.objects[dir + "/messages/0"]);
     await assert.rejects(
       () =>
@@ -372,6 +382,75 @@ test("static wallet discovery and execution", async (t) => {
           { ...wanted, nonce: 1n },
         ]),
       /overlapping source positions/,
+    );
+  });
+  await t.test("257 messages fit one cached Epoch with sufficient reads", async () => {
+    const [base] = decodeAbiParameters(
+      [rootIdentityType],
+      v.objects[`v1/roots/${v.nextRoot}/root.bin`],
+    );
+    const identity = { ...base, epochCapacity: 300n, epochCount: 257n, rootGlobalCount: 257n };
+    const tree = bridgeTreeID(identity);
+    const leaves: Hash[] = [];
+    const source = hexToBytes(v.objects[dir + "/messages/0"]);
+    for (let i = 0; i < 257; i++) {
+      const raw = source.slice();
+      new DataView(raw.buffer).setBigUint64(88, BigInt(i));
+      objects.set(`v1/trees/${tree}/epochs/0/messages/${i}`, raw);
+      leaves.push(bridgeLeaf(toHex(raw)));
+    }
+    // Compute a full depth-32 root independent of the tile reader.
+    const empty: Hash[] = [zeroHash];
+    const hash = (a: Hash, b: Hash) => keccak256(concatHex([a, b]));
+    for (let i = 0; i < 32; i++) empty.push(hash(empty[i], empty[i]));
+    function subtree(index: number, depth: number): Hash {
+      if (index >= leaves.length) return empty[depth];
+      if (depth === 0) return leaves[index];
+      return hash(subtree(index, depth - 1), subtree(index + 2 ** (depth - 1), depth - 1));
+    }
+    identity.root = subtree(0, 32);
+    const staged = staticRootObjects(
+      identity,
+      {
+        height: 2n,
+        acceptedID: v.batch.acceptedID,
+        outboxAccount: [],
+        tree: { count: [], root: [] },
+      },
+      [
+        zeroHash,
+        zeroHash,
+        {
+          consensusHeight: 2n,
+          consensusBlockID: zeroHash,
+          consensusStateRoot: zeroHash,
+          executionHeight: 2n,
+          executionBlockHash: zeroHash,
+          executionStateRoot: zeroHash,
+          outbox: {
+            present: true,
+            identity: identity.sourceDomain,
+            root: identity.root,
+            count: 257n,
+          },
+        },
+      ],
+    );
+    for (const [key, value] of Object.entries(staged.objects)) objects.set(key, hexToBytes(value));
+    const request = { ...wanted, tree, width: 257n, rootRef: staged.manifest.rootRef };
+    const read = (requests: number) =>
+      discoverStaticBatch(origin, client, config, [request], new StaticReader({ requests }));
+    await assert.rejects(() => read(258), /read budget/);
+    const result = await read(259);
+    assert.equal(result.transactions.length, 1);
+    assert.ok(
+      result.transactions[0].data.includes(
+        toHex(objects.get(`v1/trees/${tree}/epochs/0/messages/256`)!).slice(2),
+      ),
+    );
+    await assert.rejects(
+      () => discoverStaticBatch(origin, client, config, Array(33).fill(request)),
+      /range count/,
     );
   });
   await t.test(

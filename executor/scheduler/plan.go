@@ -27,7 +27,7 @@ type Prepared struct {
 
 // Decode verifies the encoded intent and leaf against its stated root. The
 // dispatcher authenticates the source root by historical proof or root cache.
-func Decode(method abi.Method, domain bridge.SourceDomain, dispatcher common.Address, call Prepared, assetServiceGas uint64) (bridge.Message, error) {
+func Decode(method abi.Method, domain bridge.SourceDomain, dispatcher common.Address, call Prepared) (bridge.Message, error) {
 	if method.Sig != ExecuteSignature || domain.Direction != bridge.EthereumToMetis || call.To != dispatcher || call.Value.ToInt().Sign() != 0 || !bytes.HasPrefix(call.Data, method.ID) {
 		return bridge.Message{}, errors.New("expected Ethereum-to-Metis dispatcher execute call")
 	}
@@ -44,7 +44,7 @@ func Decode(method abi.Method, domain bridge.SourceDomain, dispatcher common.Add
 		return bridge.Message{}, err
 	}
 	raw := args[2].([]byte)
-	msg, leaf, err := bridge.DecodeMessage(domain, raw, assetServiceGas)
+	msg, leaf, err := bridge.DecodeMessage(domain, raw)
 	if err != nil {
 		return bridge.Message{}, err
 	}
@@ -92,15 +92,12 @@ func decodeRange(root bridge.RootIdentity, domain bridge.SourceDomain, raws [][]
 	messages := make([]bridge.Message, len(raws))
 	leaves := make([]common.Hash, len(raws))
 	for i, raw := range raws {
-		env, _, err := bridge.DecodeAppended(domain, raw)
+		var err error
+		messages[i], leaves[i], err = bridge.DecodeMessage(domain, raw)
 		if err != nil {
 			return nil, err
 		}
-		messages[i], leaves[i], err = bridge.DecodeMessage(domain, raw, env.SourceFee.ServiceGasUnits)
-		if err != nil {
-			return nil, err
-		}
-		if i > 0 && (messages[i-1].SourceNonce == math.MaxUint64 || env.SourceNonce != messages[i-1].SourceNonce+1) {
+		if i > 0 && (messages[i-1].SourceNonce == math.MaxUint64 || messages[i].SourceNonce != messages[i-1].SourceNonce+1) {
 			return nil, errors.New("range source nonces are not consecutive")
 		}
 	}

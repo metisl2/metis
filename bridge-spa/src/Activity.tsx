@@ -253,9 +253,12 @@ export function MessageDetail({
           return;
         }
         const parsed =
-          receipt.status === "success" ? parseBridgeReceipt(receipt, r.from.outbox) : [];
-        if (parsed.some((m) => r.from.instance.domain !== m.sourceDomain))
-          throw Error("Message source domain is outside this deployment");
+          receipt.status === "success"
+            ? parseBridgeReceipt(receipt, r.from.outbox, {
+                direction: item.direction,
+                domain: r.from.instance.domain,
+              })
+            : [];
         if (!current) return;
         setMessages(parsed);
         const m = parsed.find((m) => m.messageID === selected) ?? parsed[0];
@@ -537,9 +540,10 @@ export function MessageDetail({
           prepare={async (reviewed) => {
             await verifyRoute(r);
             const receipt = await r.source.getTransactionReceipt({ hash: item.hash });
-            const m = parseBridgeReceipt(receipt, r.from.outbox).find(
-              (m) => m.messageID === selected,
-            );
+            const m = parseBridgeReceipt(receipt, r.from.outbox, {
+              direction: item.direction,
+              domain: r.from.instance.domain,
+            }).find((m) => m.messageID === selected);
             if (
               !m ||
               receipt.status !== "success" ||

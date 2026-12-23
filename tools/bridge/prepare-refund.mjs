@@ -47,6 +47,7 @@ const plan = await prepareRefund(
     target: inbound ? l2 : l1,
     sourceDispatcher: inbound ? cfg.l1Dispatcher : system.L2BridgeDispatcher,
     targetDispatcher: inbound ? system.L2BridgeDispatcher : cfg.l1Dispatcher,
+    sourceDomain: cfg.outboxInstances[direction].domain,
     sourceOutbox: inbound ? cfg.l1Hub : system.L2Outbox,
     settlement: cfg.settlement,
     l1Origin: system.L1Origin,

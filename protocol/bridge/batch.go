@@ -12,7 +12,6 @@ import (
 )
 
 const MaxBatchRanges = 32
-const MaxBatchMessages = 256
 const ExecuteMessagesSignature = "executeMessages((((bytes32,bytes32,uint32,uint64,uint64,uint64,uint64,uint64,bytes32),bytes)[],(uint32,uint64,bytes[],bytes32[])[]))"
 
 type RootInput struct {
@@ -107,7 +106,7 @@ func (b ExecutionBatch) CheckPositions() error {
 	used := make([]bool, len(b.Roots))
 	for _, part := range b.Ranges {
 		n := len(part.Envelopes)
-		if int64(part.RootIndex) >= int64(len(b.Roots)) || n == 0 || n > MaxBatchMessages-len(seen) || uint64(n)-1 > math.MaxUint64-part.StartNonce {
+		if int64(part.RootIndex) >= int64(len(b.Roots)) || n == 0 || uint64(n)-1 > math.MaxUint64-part.StartNonce {
 			return errors.New("invalid range index or batch message interval")
 		}
 		used[part.RootIndex] = true

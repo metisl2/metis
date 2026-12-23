@@ -15,15 +15,13 @@ import {
   type PublicClient,
 } from "viem";
 import {
-  bridgeEnvelope,
   bridgeVersionV1,
   bridgeLeaf,
-  messageIdentity,
   bridgeRootIdentityID,
-  genericKind,
   rootIdentityType,
   type RootIdentity,
 } from "./bridge.ts";
+import { parseWalletMessage } from "./wallet.ts";
 import { verifyOutboxOpening } from "./outbox-opening.ts";
 import { StaticReader } from "./static-reader.ts";
 import { staticRangeProof, tileFormatV1 } from "./imt.ts";
@@ -320,16 +318,15 @@ async function buildExecution(
   for (let offset = 0n; offset < width; offset++) {
     const path = `v1/trees/${tree}/epochs/${r.epoch}/messages/${index + offset}`;
     const raw = await reader.envelope(origin, path, remaining, (bytes) => {
-      const decoded = bridgeEnvelope(toHex(bytes));
-      const [sourceDomain, sourceNonce, , kind] = decoded;
-      if (wanted.requireGenericSuccess && kind !== genericKind)
+      const message = parseWalletMessage(toHex(bytes), {
+        direction: "m2e",
+        domain: r.sourceDomain,
+      });
+      if (wanted.requireGenericSuccess && message.kind !== "generic")
         throw Error("protected delivery requires a Generic envelope");
-      if (sourceDomain !== r.sourceDomain || sourceNonce !== wanted.nonce + offset)
+      if (message.sourceNonce !== wanted.nonce + offset)
         throw Error("Envelope differs from requested source position");
-      if (
-        wanted.expectedMessageID !== undefined &&
-        messageIdentity(...decoded) !== wanted.expectedMessageID
-      )
+      if (wanted.expectedMessageID !== undefined && message.messageID !== wanted.expectedMessageID)
         throw Error("published message differs from source receipt");
     });
     const canonical = toHex(raw);
@@ -532,8 +529,7 @@ export async function discoverStaticBatch(
 ) {
   // Both fresh Dispatchers apply the same workload bounds before any target call.
   if (!wanted.length || wanted.length > 32) throw Error("invalid execution batch range count");
-  const messageCount = wanted.reduce((n, span) => n + (span.width ?? 1n), 0n);
-  if (wanted.some((r) => (r.width ?? 1n) < 1n) || messageCount > 256n)
+  if (wanted.some((r) => (r.width ?? 1n) < 1n))
     throw Error("invalid execution batch message count");
   const roots: { identity: RootIdentity; authenticationEvidence: Hex }[] = [];
   const ranges: {

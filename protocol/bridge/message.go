@@ -132,8 +132,7 @@ func decodeDomainEnvelope(domain common.Hash, raw []byte) (Envelope, error) {
 }
 
 // DecodeAppended reconstructs the commitments of a canonical envelope emitted
-// by an authenticated source Outbox. For assets the source has already priced
-// the historical mapping; callers validating an unexecuted transfer use DecodeAsset.
+// by a source Outbox. Authentication of inclusion belongs to the caller.
 func DecodeAppended(d SourceDomain, raw []byte) (Envelope, Commitments, error) {
 	e, err := decodeEnvelope(d, raw)
 	if err != nil {
@@ -165,7 +164,7 @@ func (e Envelope) appendedCommitments(direction uint8, raw []byte) (Commitments,
 	var ids Commitments
 	var err error
 	if e.MessageType == AssetTransferKind {
-		_, ids, err = e.openAsset(direction, raw, e.SourceFee.ServiceGasUnits)
+		_, ids, err = e.openAsset(direction, raw)
 	} else {
 		_, ids, err = e.openGeneric(direction, raw)
 	}
@@ -196,21 +195,24 @@ func (e Envelope) openGeneric(direction uint8, raw []byte) (GenericCall, Commitm
 	if err != nil || !bytes.Equal(payload, e.Payload) || c.Target == (common.Address{}) {
 		return c, Commitments{}, errors.New("invalid generic payload")
 	}
-	ids, err := e.commitments(direction, raw, c.TargetGasLimit)
+	if direction == EthereumToMetis && e.SourceFee.ServiceGasUnits != c.TargetGasLimit {
+		return c, Commitments{}, errors.New("invalid bridge fee basis")
+	}
+	ids, err := e.commitments(direction, raw)
 	return c, ids, err
 }
 
-// DecodeAsset uses the service gas rule of the authenticated historical mapping.
-func DecodeAsset(d SourceDomain, raw []byte, mappingServiceGasUnits uint64) (Envelope, AssetTransfer, Commitments, error) {
+// DecodeAsset retains the original E→M source weight across mapping and price changes.
+func DecodeAsset(d SourceDomain, raw []byte) (Envelope, AssetTransfer, Commitments, error) {
 	e, err := decodeEnvelope(d, raw)
 	if err != nil {
 		return e, AssetTransfer{}, Commitments{}, err
 	}
-	a, ids, err := e.openAsset(d.Direction, raw, mappingServiceGasUnits)
+	a, ids, err := e.openAsset(d.Direction, raw)
 	return e, a, ids, err
 }
 
-func (e Envelope) openAsset(direction uint8, raw []byte, units uint64) (AssetTransfer, Commitments, error) {
+func (e Envelope) openAsset(direction uint8, raw []byte) (AssetTransfer, Commitments, error) {
 	var a AssetTransfer
 	if e.MessageType != AssetTransferKind {
 		return a, Commitments{}, errors.New("invalid bridge envelope")
@@ -224,18 +226,16 @@ func (e Envelope) openAsset(direction uint8, raw []byte, units uint64) (AssetTra
 	if err != nil || !bytes.Equal(payload, e.Payload) || a.Direction != direction || a.AssetId == (common.Hash{}) || a.Amount.Sign() == 0 || a.Recipient == (common.Address{}) || a.RefundRecipient == (common.Address{}) {
 		return a, Commitments{}, errors.New("invalid asset payload")
 	}
-	ids, err := e.commitments(direction, raw, units)
+	ids, err := e.commitments(direction, raw)
 	return a, ids, err
 }
 
-func (e Envelope) commitments(direction uint8, raw []byte, units uint64) (Commitments, error) {
+func (e Envelope) commitments(direction uint8, raw []byte) (Commitments, error) {
 	var size uint64
 	if direction == EthereumToMetis {
 		size = uint64(len(raw))
-	} else {
-		units = 0
 	}
-	if e.SourceFee.CanonicalMessageBytes != size || e.SourceFee.ServiceGasUnits != units {
+	if e.SourceFee.CanonicalMessageBytes != size || (direction == MetisToEthereum && e.SourceFee.ServiceGasUnits != 0) {
 		return Commitments{}, errors.New("invalid bridge fee basis")
 	}
 	// The canonical round trip has already checked these ABI types.

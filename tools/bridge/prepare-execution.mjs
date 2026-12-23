@@ -1,4 +1,4 @@
-// Open one Generic message using its historical evidence or a certified dispatcher root.
+// Open one bridge message using its historical evidence or a certified dispatcher root.
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import {
@@ -7,6 +7,7 @@ import {
   decodeFunctionResult,
   encodeFunctionData,
   http,
+  isAddressEqual,
   keccak256,
   zeroHash,
 } from "viem";
@@ -18,6 +19,7 @@ import {
   bridgeVersionV1,
 } from "@metisl2/sdk/bridge";
 import { tileProof, verifyProof } from "@metisl2/sdk/imt";
+import { parseAppendedMessage } from "@metisl2/sdk/wallet";
 
 const [file, direction, position, reference, evidenceID] = process.argv.slice(2);
 const cached = reference === "cached";
@@ -144,12 +146,14 @@ for (
     const n = log.args.sourceNonce;
     if (n < start || n >= start + epochCount) continue;
     assert.equal(n, start + BigInt(leaves.length));
-    const raw = log.args.envelope;
-    leaves.push(bridgeLeaf(raw));
-    if (n === nonce) canonical = raw;
+    if (n === nonce) {
+      assert(isAddressEqual(log.address, source), "unexpected source Outbox");
+      canonical = parseAppendedMessage(log.args, { domain, direction }).envelope;
+    }
+    leaves.push(bridgeLeaf(log.args.envelope));
   }
 }
-assert.equal(BigInt(leaves.length), epochCount);
+assert.equal(BigInt(leaves.length), epochCount, "incomplete source epoch");
 const tiers = [leaves];
 let row = leaves;
 for (let level = 1; row.length >= 2; level++) {
@@ -161,7 +165,7 @@ for (let level = 1; row.length >= 2; level++) {
 const aux = tileProof(epochCount, index, zeroHash, (level, tile) =>
   tiers[level / 8].slice(Number(tile) * 256, (Number(tile) + 1) * 256),
 );
-assert(verifyProof(root, leaves[Number(index)], epochCount, index, aux));
+assert(verifyProof(root, leaves[Number(index)], epochCount, index, aux), "invalid message proof");
 
 const countSlot = bridgeTreeSlot(domain);
 const rootSlot = outboxRootSlot(domain, epoch, sealed);

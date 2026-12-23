@@ -49,7 +49,7 @@ func (r *reserveRPC) Call(_ context.Context, call struct{ Input hexutil.Bytes },
 	if common.BytesToHash(call.Input[4:36]) == r.mint {
 		token = common.Address{7}
 	}
-	out := make([]byte, 7*common.HashLength)
+	out := make([]byte, 6*common.HashLength)
 	out[0] = 1
 	copy(out[44:64], token[:])
 	return out, nil

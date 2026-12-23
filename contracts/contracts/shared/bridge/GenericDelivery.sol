@@ -78,13 +78,12 @@ abstract contract GenericDelivery is MessageState, IGenericDispatcher, Reentranc
     }
 
     /// @dev All roots must be used. Ranges execute in the supplied order with disjoint positions per source domain.
-    ///      A batch contains 1 to 32 ranges and at most 256 messages.
+    ///      A batch contains 1 to 32 ranges.
     struct ExecutionBatch {
         RootInput[] roots;
         MessageRange[] ranges;
     }
     uint256 internal constant MAX_BATCH_RANGES = 32;
-    uint256 internal constant MAX_BATCH_MESSAGES = 256;
 
     /// @dev Cached root authentication and reference to the evidence first used.
     struct CertifiedRoot {
@@ -246,14 +245,11 @@ abstract contract GenericDelivery is MessageState, IGenericDispatcher, Reentranc
         );
 
         uint256 usedRoots = 0;
-        uint256 messageCount = 0;
         for (uint256 i; i < n; ++i) {
             MessageRange calldata part = batch.ranges[i];
             require(part.rootIndex < batch.roots.length, InvalidDelivery());
             RootIdentity calldata r = batch.roots[part.rootIndex].identity;
             uint256 width = part.envelopes.length;
-            messageCount += width;
-            require(messageCount <= MAX_BATCH_MESSAGES, InvalidDelivery());
             uint256 end = uint256(part.startNonce) + width;
             for (uint256 j; j < i; ++j) {
                 MessageRange calldata prev = batch.ranges[j];
@@ -288,7 +284,7 @@ abstract contract GenericDelivery is MessageState, IGenericDispatcher, Reentranc
         if (e.messageType == B.MessageType.AssetTransfer) {
             B.AssetTransfer memory a = B.assetAction(e, sourceDirection);
             AssetRoute memory route = _checkedRoute(a);
-            B.validateFee(e.sourceFee, a.direction, size, route.serviceGasUnits);
+            B.validateFee(e.sourceFee, a.direction, size);
             require(
                 StorageSlot.getBytes32Slot(assetPreparationSlot(e.sourceDomain, a.assetId, a.mappingVersion)).value
                     == route.commitment,

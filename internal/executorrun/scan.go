@@ -580,15 +580,15 @@ func (round *scanRound) process(ctx context.Context, job candidate) (bool, error
 	if err != nil {
 		return false, err
 	}
-	env, commit, err := bridge.DecodeAppended(job.source, raw)
+	msg, leaf, err := bridge.DecodeMessage(job.source, raw)
 	if err != nil {
 		return false, err
 	}
-	if env.SourceNonce != item.Nonce {
+	if msg.SourceNonce != item.Nonce {
 		return false, errors.New("indexed source nonce mismatch")
 	}
 
-	state, err := w.dispatcherAt(view.Block.Hash()).MessageStatus(ctx, commit.MessageID)
+	state, err := w.dispatcherAt(view.Block.Hash()).MessageStatus(ctx, msg.ID)
 	if err != nil {
 		return false, err
 	}
@@ -598,25 +598,21 @@ func (round *scanRound) process(ctx context.Context, job candidate) (bool, error
 		}
 		return false, nil
 	}
-	if ready, err := round.singleTargetReady(ctx, &job, env, raw, commit.Leaf); !ready || err != nil {
+	if ready, err := round.singleTargetReady(ctx, &job, msg, leaf); !ready || err != nil {
 		return false, err
 	}
 
-	member := batchMember{job, raw, commit, env.SourceFee.ServiceGasUnits}
+	member := batchMember{job, raw, msg.ID, leaf}
 	return round.submitBatch(ctx, ctx, []batchMember{member}, nil, nil)
 }
 
 // singleTargetReady applies the local wait policy before preparing a transaction.
-func (round *scanRound) singleTargetReady(ctx context.Context, job *candidate, env bridge.Envelope, raw []byte, leaf common.Hash) (bool, error) {
+func (round *scanRound) singleTargetReady(ctx context.Context, job *candidate, msg bridge.Message, leaf common.Hash) (bool, error) {
 	item := job.item
-	if env.MessageType != bridge.GenericCallKind || !round.waitForTarget(item) {
+	if msg.MessageType != bridge.GenericCallKind || !round.waitForTarget(item) {
 		return true, nil
 	}
-	msg, _, err := bridge.DecodeMessage(job.source, raw, env.SourceFee.ServiceGasUnits)
-	if err != nil {
-		return false, err
-	}
-	err = round.indexedMessageReady(ctx, job, msg, leaf)
+	err := round.indexedMessageReady(ctx, job, msg, leaf)
 	if job.deferred {
 		return false, nil
 	}

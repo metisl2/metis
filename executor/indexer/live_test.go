@@ -134,7 +134,7 @@ func TestInstalledBridgeArchive(t *testing.T) {
 			}
 			env, _, ids, err := bridge.DecodeGeneric(domain, raw)
 			if err != nil {
-				env, _, ids, err = bridge.DecodeAsset(domain, raw, 0)
+				env, _, ids, err = bridge.DecodeAsset(domain, raw)
 			}
 			if err != nil || env.SourceNonce != nonce {
 				t.Fatal(nonce, err)

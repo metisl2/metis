@@ -232,7 +232,7 @@ func (w *worker) permittedMessages(p scheduler.Permission, intent txmanager.Inte
 		if !bytes.Equal(operation.Call.Data, tx.Data()) {
 			continue
 		}
-		messages, err := w.decodeCall(w.cfg.Source, operation.Call, operation.AssetServiceGas)
+		messages, err := w.decodeCall(w.cfg.Source, operation.Call)
 		if err != nil {
 			return nil, err
 		}
@@ -243,14 +243,14 @@ func (w *worker) permittedMessages(p scheduler.Permission, intent txmanager.Inte
 	return nil, errors.New("message has no current spending permission")
 }
 
-func (w *worker) decodeCall(source bridge.SourceDomain, call scheduler.Prepared, units uint64) ([]bridge.Message, error) {
+func (w *worker) decodeCall(source bridge.SourceDomain, call scheduler.Prepared) ([]bridge.Message, error) {
 	if w.batchMethod.Sig == bridge.ExecuteMessagesSignature && bytes.HasPrefix(call.Data, w.batchMethod.ID) {
 		return scheduler.DecodeBatch(w.batchMethod, w.sources(), w.cfg.Dispatcher, call)
 	}
 	if w.rangeMethod.Sig != "" && bytes.HasPrefix(call.Data, w.rangeMethod.ID) {
 		return scheduler.DecodeRange(w.rangeMethod, source, w.cfg.Dispatcher, call)
 	}
-	msg, err := scheduler.Decode(w.method, source, w.cfg.Dispatcher, call, units)
+	msg, err := scheduler.Decode(w.method, source, w.cfg.Dispatcher, call)
 	if err != nil {
 		return nil, err
 	}
@@ -620,7 +620,7 @@ type preparedJob struct {
 func (w *worker) preparedJobs(tasks []scheduler.Task) ([]preparedJob, error) {
 	jobs := make([]preparedJob, 0, len(tasks))
 	for _, task := range tasks {
-		messages, err := w.decodeCall(w.cfg.Source, task.Call, task.AssetServiceGas)
+		messages, err := w.decodeCall(w.cfg.Source, task.Call)
 		if err != nil {
 			return nil, err
 		}

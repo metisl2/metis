@@ -723,6 +723,7 @@ var (
 	totalSupplyMethod            = abimethod.New("totalSupply()")
 	genesisExecutionHeightMethod = abimethod.New("genesisExecutionHeight()")
 	sourceDomainMethod           = abimethod.New("sourceDomain()")
+	feeVersionMethod             = abimethod.New("feeVersion()")
 	baseFeeMethod                = abimethod.New("baseFee()")
 	maxTargetGasMethod           = abimethod.New("maxTargetGas()")
 	maxDataBytesMethod           = abimethod.New("maxDataBytes()")
@@ -818,6 +819,7 @@ func (i *Image) checkContracts(cfg *runtime.Config) error {
 			{a.L2Outbox, genesisExecutionHeightMethod, nil, number(m.ExecutionGenesisHeight)},
 			{a.L2BridgeDispatcher, genesisExecutionHeightMethod, nil, number(m.ExecutionGenesisHeight)},
 			{a.L2Outbox, sourceDomainMethod, nil, outboxDomain[:]},
+			{a.L2Outbox, feeVersionMethod, nil, number(1)},
 			{a.L2Outbox, baseFeeMethod, nil, common.LeftPadBytes(b.FixedFeeWei.Bytes(), 32)},
 			{a.L2Outbox, maxTargetGasMethod, nil, number(b.MaxTargetGas)},
 			{a.L2Outbox, maxDataBytesMethod, nil, number(b.MaxDataBytes)},

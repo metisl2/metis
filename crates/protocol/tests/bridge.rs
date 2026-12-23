@@ -1,4 +1,5 @@
 use alloy_primitives::{B256, U256, hex};
+use alloy_sol_types::SolValue;
 use metis_protocol::bridge::{SourceDomain, decode_generic};
 use serde_json::Value;
 
@@ -32,6 +33,9 @@ fn generic_messages() {
         ] {
             assert_eq!(id, v[name].as_str().unwrap().parse::<B256>().unwrap());
         }
+        let mut wrong = e;
+        wrong.sourceFee.serviceGasUnits += 1;
+        assert!(decode_generic(&source, &wrong.abi_encode()).is_err());
         let mut other = source.clone();
         other.outboxInstanceId = word(6);
         assert!(decode_generic(&other, &raw).is_err());
@@ -46,7 +50,6 @@ fn generic_messages() {
 
 #[test]
 fn asset_messages() {
-    use alloy_sol_types::SolValue;
     use metis_protocol::bridge::decode_asset;
     let cases: Vec<Value> =
         serde_json::from_str(include_str!("../../../spec/testvectors/bridge/asset.json")).unwrap();
@@ -63,7 +66,7 @@ fn asset_messages() {
             direction: direction as u8,
         };
         let raw = hex::decode(v["canonical"].as_str().unwrap().trim_start_matches("0x")).unwrap();
-        let (mut e, mut asset, ids) = decode_asset(&source, &raw, 50000).unwrap();
+        let (mut e, mut asset, ids) = decode_asset(&source, &raw).unwrap();
         assert_eq!(asset.amount, (U256::from(1) << 96) + U256::from(1));
         for (field, id) in [
             ("messageID", ids.message_id),
@@ -73,12 +76,28 @@ fn asset_messages() {
             assert_eq!(id, v[field].as_str().unwrap().parse::<B256>().unwrap());
         }
         assert!(decode_generic(&source, &raw).is_err());
+        assert_eq!(
+            e.sourceFee.serviceGasUnits.to_string(),
+            v["serviceGasUnits"].as_str().unwrap()
+        );
+        assert!(decode_asset(&source, &[raw.as_slice(), &[0]].concat()).is_err());
+        let mut other = e.clone();
+        other.sourceFee.serviceGasUnits += 1;
+        let changed = decode_asset(&source, &other.abi_encode());
         if direction == 0 {
-            assert!(decode_asset(&source, &raw, 50001).is_err());
+            let (_, _, different) = changed.unwrap();
+            assert_ne!(ids.message_id, different.message_id);
+            assert_ne!(ids.leaf, different.leaf);
+            assert_eq!(ids.source_key, different.source_key);
+        } else {
+            assert!(changed.is_err());
         }
+        other = e.clone();
+        other.sourceFee.canonicalMessageBytes += 1;
+        assert!(decode_asset(&source, &other.abi_encode()).is_err());
         asset.direction = 1 - source.direction;
         e.payload = asset.abi_encode().into();
-        assert!(decode_asset(&source, &e.abi_encode(), 50000).is_err());
+        assert!(decode_asset(&source, &e.abi_encode()).is_err());
     }
 }
 
@@ -143,7 +162,6 @@ fn root_identity() {
 
 #[test]
 fn static_root_references() -> anyhow::Result<()> {
-    use alloy_sol_types::SolValue;
     use metis_protocol::bridge::{RootIdentity, root_ref_id};
     // The Generic route in tools/bridge/deploy.sh fixes the capacity independently of the proof.
     const CAPACITY: u64 = 3;

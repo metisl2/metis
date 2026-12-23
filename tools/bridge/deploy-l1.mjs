@@ -71,6 +71,7 @@ const config = genesisConfig(
     baseFee: 1,
     perByteFee: 1,
     perGasFee: 1,
+    assetServiceGasUnits: 50000,
     issuanceWei: issuance,
     funding: {
       upgradeOwnerWei: parseGwei("10000000"),

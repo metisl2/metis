@@ -251,7 +251,7 @@ func (w *worker) repriceOperation(ctx context.Context, v txmanager.View, p sched
 		}
 	} else {
 		for _, task := range p.Tasks {
-			messages, e := w.decodeCall(w.cfg.Source, task.Call, task.AssetServiceGas)
+			messages, e := w.decodeCall(w.cfg.Source, task.Call)
 			if e != nil {
 				return nil, e
 			}
@@ -398,17 +398,13 @@ func (w *worker) decodeIndexedCall(tx *types.Transaction, expected []common.Hash
 				continue
 			}
 			for _, raw := range part.envelopes {
-				env, commit, e := bridge.DecodeAppended(src, raw)
-				if e != nil {
-					return nil, nil, e
-				}
-				msg, _, e := bridge.DecodeMessage(src, raw, env.SourceFee.ServiceGasUnits)
+				msg, leaf, e := bridge.DecodeMessage(src, raw)
 				if e != nil {
 					return nil, nil, e
 				}
 				messages = append(messages, msg)
-				job := candidate{source: src, item: scheduler.Due{Nonce: env.SourceNonce}, root: bridge.RootIdentity{SourceDomain: domain}}
-				members = append(members, batchMember{job, raw, commit, env.SourceFee.ServiceGasUnits})
+				job := candidate{source: src, item: scheduler.Due{Nonce: msg.SourceNonce}, root: bridge.RootIdentity{SourceDomain: domain}}
+				members = append(members, batchMember{job, raw, msg.ID, leaf})
 			}
 		}
 	}

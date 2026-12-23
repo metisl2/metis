@@ -66,15 +66,28 @@ function deployStandardToken(
 /// @dev Exercises production source principal and epoch logic with directly supplied test commitments.
 contract AssetSourceFixture is GenericOutbox, LegacyDisposition {
     AssetMappingRegistry private immutable registry;
+    uint64 private assetUnits;
     /// @dev Ethereum escrow holding source-side fixture principal.
     L1BridgeEscrow public immutable escrow;
 
     /// @dev Initialize the source fixture with its local registry and custody pool.
-    constructor(B.SourceDomain memory d, AssetMappingRegistry r, L1BridgeEscrow pool) GenericOutbox(d, 100000, 4096) {
+    constructor(B.SourceDomain memory d, AssetMappingRegistry r, L1BridgeEscrow pool) GenericOutbox(d) {
+        _setGenericLimits(100000, 4096);
         registry = r;
         escrow = pool;
         _initializeTree(3);
+        if (d.direction == B.Direction.EthereumToMetis) assetUnits = 50000;
         _setFee(13, 0, 0);
+    }
+
+    function _assetUnits() internal view override returns (uint64) {
+        return assetUnits;
+    }
+
+    /// @dev Exercise a later Hub price without changing either registry.
+    function setFees(uint256 base, uint256 perByte, uint256 perGas, uint64 units) external {
+        _setFee(base, perByte, perGas);
+        assetUnits = units;
     }
 
     /// @dev Quote a distinct fee for the next source message.
@@ -238,6 +251,62 @@ contract TransferFeeFixture is ERC20 {
 }
 
 abstract contract AssetLifecycleFixture is Test {
+    function _repriceDeposit(AssetSourceFixture hub, AssetSourceFixture outbox, bytes32 asset) internal {
+        hub.setFees(1, 1, 1, 60000);
+        (,, B.SourceFee memory next) = hub.quoteAssetFee(asset, 1);
+        assertEq(next.amountWei, 60545);
+        assertEq(next.serviceGasUnits, 60000);
+        (,, B.SourceFee memory reverse) = outbox.quoteAssetFee(asset, 1);
+        assertEq(reverse.feeVersion, 1);
+        assertEq(reverse.amountWei, 13);
+        assertEq(reverse.serviceGasUnits, 0);
+        assertEq(reverse.canonicalMessageBytes, 0);
+    }
+
+    /// @dev Exercise a one-leaf deposit with a new price at retirement and another at refund.
+    function _refundRepricedDeposit(
+        AssetSourceFixture hub,
+        AssetTargetFixture l1,
+        AssetTargetFixture l2,
+        bytes memory raw,
+        bytes32 id
+    ) internal {
+        B.Envelope memory e = abi.decode(raw, (B.Envelope));
+        B.AssetTransfer memory a = abi.decode(e.payload, (B.AssetTransfer));
+        assertEq(B.messageID(e), id);
+        assertEq(e.sourceFee.serviceGasUnits, 50000);
+        assertEq(e.sourceFee.amountWei, 50545);
+        hub.setFees(1, 1, 1, 60000);
+        (, bytes32 commitment, B.SourceFee memory price) = hub.quoteAssetFee(a.assetId, 1);
+        assertEq(price.amountWei, 60545);
+        hub.close(a.assetId, 1, 0);
+        bytes32 closure = vm.load(address(hub), closureSlot(e.sourceDomain, a.assetId, 1));
+        l2.retire(
+            RetirementBoundary(
+                e.sourceDomain, hub.outboxInstance(), a.assetId, 1, commitment, B.Direction.EthereumToMetis, 1
+            ),
+            closure
+        );
+        _deliver(hub, l2, raw);
+        _deliver(hub, l2, raw);
+        assertEq(uint8(l2.messageStatus(id)), uint8(MessageState.Status.Failed));
+        assertEq(l2.earned(), 50545);
+        RefundEntitlement memory entitlement = RefundEntitlement(
+            e.sourceDomain, id, a.assetId, 1, a.amount, a.refundRecipient, hub.sourceAssetCommitment(id), closure
+        );
+        assertEq(vm.load(address(l2), entitlementSlot(id)), refundCommitment(entitlement));
+        (bytes32 root, EntitlementProof memory proof) = _opening(l2, id);
+        hub.setFees(1, 1, 1, 0);
+        (, bytes32 current, B.SourceFee memory latest) = hub.quoteAssetFee(a.assetId, 1);
+        assertEq(current, commitment);
+        assertEq(latest.amountWei, 545);
+        l1.refund(raw, entitlement, root, proof);
+        assertTrue(l1.refundPaid(id));
+        vm.expectRevert(GenericDelivery.InvalidDelivery.selector);
+        l1.refund(raw, entitlement, root, proof);
+        assertEq(l2.earned(), 50545);
+    }
+
     function _deliver(AssetSourceFixture source, AssetTargetFixture target, bytes memory raw) internal {
         (GenericDelivery.RootIdentity memory r, bytes32[] memory aux) = _deliveryProof(source, raw);
         target.execute(r, raw, aux);
@@ -382,7 +451,6 @@ contract FreshERC20BridgeTest is AssetLifecycleFixture {
             address(a2).codehash,
             6,
             3,
-            50000,
             address(escrow)
         );
         B.SourceDomain memory e2m = B.SourceDomain(
@@ -458,6 +526,30 @@ contract FreshERC20BridgeTest is AssetLifecycleFixture {
         outbox.enable(asset, 1, l1Registry.route(asset, 1).commitment);
     }
 
+    function testETHRepricedRetiredDeposit() external {
+        _registerNative(true);
+        hub.setFees(1, 1, 1, 50000);
+        (bytes memory raw, bytes32 id) = _send(hub);
+        assertEq(address(escrow).balance, amount);
+        _refundRepricedDeposit(hub, l1, l2, raw, id);
+        assertEq(refundRecipient.balance, amount);
+        assertEq(address(escrow).balance, 0);
+        assertEq(L2BridgeETH(L2_ETH).totalSupply(), 0);
+    }
+
+    function testMETISRepricedRetiredDeposit() external {
+        _registerNative(false);
+        metisToken.approve(address(escrow), amount);
+        hub.setFees(1, 1, 1, 50000);
+        (bytes memory raw, bytes32 id) = _send(hub);
+        assertEq(escrow.lockedPrincipal(address(metisToken)), 2 * amount);
+        _refundRepricedDeposit(hub, l1, l2, raw, id);
+        assertEq(metisToken.balanceOf(refundRecipient), amount);
+        assertEq(escrow.lockedPrincipal(address(metisToken)), amount);
+        assertEq(L2_NATIVE_RESERVE.balance, 4 * amount);
+        assertEq(metisToken.totalSupply(), 4 * amount);
+    }
+
     function testETHNativeValueAndHistoricalBurnRelease() external {
         _registerNative(true);
         bytes32 domain = hub.sourceDomain();
@@ -467,7 +559,9 @@ contract FreshERC20BridgeTest is AssetLifecycleFixture {
         hub.sendAsset{value: amount + 13}(asset, 1, amount, address(this), nativeTransferAddress(), domain, 1);
         (bytes memory raw,) = _send(hub);
         assertEq(address(escrow).balance, amount);
+        _repriceDeposit(hub, outbox, asset);
         _deliver(hub, l2, raw);
+        assertEq(l2.earned(), 13);
         L2BridgeETH(L2_ETH).approve(address(outbox), amount);
         (raw,) = _send(outbox);
         assertEq(L2BridgeETH(L2_ETH).totalSupply(), 0);
@@ -533,6 +627,7 @@ contract FreshERC20BridgeTest is AssetLifecycleFixture {
         outbox.sendAsset{value: 13}(asset, 1, amount, address(this), refundRecipient, domain, 1);
         (bytes memory raw, bytes32 id) = _send(outbox);
         assertEq(L2_NATIVE_RESERVE.balance, 5 * amount);
+        _repriceDeposit(hub, outbox, asset);
         bytes32 commitment = l2Registry.route(asset, 1).commitment;
         assertEq(
             outbox.sourceAssetCommitment(id),
@@ -934,7 +1029,6 @@ contract FreshERC20BridgeTest is AssetLifecycleFixture {
         ERC20Adapter replacement = new ERC20Adapter(l2Registry);
         mappingConfig.l2Adapter = address(replacement);
         mappingConfig.l2AdapterCode = address(replacement).codehash;
-        mappingConfig.serviceGasUnits = 60000;
         l2Registry.register(mappingConfig);
         l1Registry.register(mappingConfig);
         l1.prepare(asset, 2);
@@ -1035,7 +1129,9 @@ contract FreshERC20BridgeTest is AssetLifecycleFixture {
     function testTwoChainsMustMatchEntireDescriptor() external {
         mappingConfig.version = 2;
         l1Registry.register(mappingConfig);
-        mappingConfig.serviceGasUnits++;
+        ERC20Adapter replacement = new ERC20Adapter(l2Registry);
+        mappingConfig.l2Adapter = address(replacement);
+        mappingConfig.l2AdapterCode = address(replacement).codehash;
         l2Registry.register(mappingConfig);
         l2.prepare(asset, 2);
         bytes32 remote = l2Registry.route(asset, 2).commitment;

@@ -56,6 +56,7 @@ export type RefundRoute = {
   target: PublicClient;
   direction: Direction;
   sourceOutbox: Address;
+  sourceDomain: Hash;
   sourceDispatcher: Address;
   targetDispatcher: Address;
   settlement: Address;
@@ -201,7 +202,10 @@ export async function prepareRefund(
   }
   if (!eventData) return { status: "no-entitlement-at-anchor", messageID };
   if (!envelope) throw Error("missing original Envelope");
-  const message = parseWalletMessage(envelope);
+  const message = parseWalletMessage(envelope, {
+    direction: route.direction,
+    domain: route.sourceDomain,
+  });
   const [entitlement] = decodeAbiParameters([entitlementEvent.inputs[1]], eventData);
   if (
     message.kind !== "asset" ||
@@ -210,7 +214,6 @@ export async function prepareRefund(
     message.sourceDomain !== entitlement.sourceDomain ||
     message.asset.assetId !== entitlement.assetId ||
     message.asset.mappingVersion !== entitlement.mappingVersion ||
-    message.asset.direction !== (inbound ? 0 : 1) ||
     message.asset.amount !== entitlement.amount ||
     !isAddressEqual(message.asset.refundRecipient, entitlement.refundRecipient)
   ) {

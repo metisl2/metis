@@ -123,27 +123,30 @@ library BridgeCodec {
             action.target != address(0) && keccak256(envelope.payload) == keccak256(abi.encode(action)),
             InvalidEnvelope()
         );
-        validateFee(envelope.sourceFee, direction, size, action.targetGasLimit);
+        validateFee(envelope.sourceFee, direction, size);
+        if (direction == Direction.EthereumToMetis) {
+            require(envelope.sourceFee.serviceGasUnits == action.targetGasLimit, InvalidEnvelope());
+        }
     }
 
     /// @dev Decode a canonical asset envelope using a complete source descriptor.
-    function decodeAsset(bytes calldata raw, SourceDomain memory descriptor, uint64 serviceGasUnits)
+    function decodeAsset(bytes calldata raw, SourceDomain memory descriptor)
         internal
         pure
         returns (Envelope memory envelope, AssetTransfer memory asset)
     {
-        return decodeSourceAsset(raw, domain(descriptor), descriptor.direction, serviceGasUnits);
+        return decodeSourceAsset(raw, domain(descriptor), descriptor.direction);
     }
 
-    /// @dev Decode a canonical asset envelope for a known source domain and validate the route's fee units.
-    function decodeSourceAsset(bytes calldata raw, bytes32 source, Direction direction, uint64 serviceGasUnits)
+    /// @dev Decode a canonical asset envelope for a known source domain and validate its directional fee fields.
+    function decodeSourceAsset(bytes calldata raw, bytes32 source, Direction direction)
         internal
         pure
         returns (Envelope memory envelope, AssetTransfer memory asset)
     {
         envelope = decodeEnvelope(raw, source);
         asset = assetAction(envelope, direction);
-        validateFee(envelope.sourceFee, direction, raw.length, serviceGasUnits);
+        validateFee(envelope.sourceFee, direction, raw.length);
     }
 
     /// @dev Decode the canonical asset payload and require its direction, nonzero principal and payees.
@@ -175,12 +178,12 @@ library BridgeCodec {
         );
     }
 
-    /// @dev Require length and gas units for Ethereum-to-Metis fees and zero units for fixed Metis-to-Ethereum fees.
+    /// @dev Require length for Ethereum-to-Metis fees and zero units for fixed Metis-to-Ethereum fees.
     // Any invalid envelope or fee invalidates the entire range.
     // forge-lint: disable-next-item(require-revert-in-loop)
-    function validateFee(SourceFee memory fee, Direction direction, uint256 size, uint64 gasUnits) internal pure {
+    function validateFee(SourceFee memory fee, Direction direction, uint256 size) internal pure {
         if (direction == Direction.EthereumToMetis) {
-            require(fee.canonicalMessageBytes == size && fee.serviceGasUnits == gasUnits, InvalidEnvelope());
+            require(fee.canonicalMessageBytes == size, InvalidEnvelope());
         } else {
             require(fee.canonicalMessageBytes == 0 && fee.serviceGasUnits == 0, InvalidEnvelope());
         }

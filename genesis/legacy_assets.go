@@ -45,7 +45,6 @@ type LegacyAssetApproval struct {
 		L1Token, L2Token, L1Adapter, L2Adapter                 common.Address
 		L1TokenCode, L2TokenCode, L1AdapterCode, L2AdapterCode common.Hash
 		Decimals, Directions                                   uint8
-		ServiceGasUnits                                        uint64
 		L1Escrow                                               common.Address
 	}
 	Acceptance struct {

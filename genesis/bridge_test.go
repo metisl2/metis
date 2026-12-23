@@ -49,6 +49,42 @@ func TestBridgeDispatcherLayout(t *testing.T) {
 	}
 }
 
+func TestBridgeOutboxLayout(t *testing.T) {
+	type location struct {
+		Slot   string
+		Offset int
+	}
+	for _, name := range []string{"L1BridgeHub", "L2Outbox", "LegacyL2Outbox"} {
+		artifact, err := jsonfile.Read[struct {
+			StorageLayout struct {
+				Storage []struct {
+					Label string
+					location
+				}
+			}
+		}](filepath.Join("../contracts/out", strings.TrimPrefix(name, "Legacy")+".sol", name+".json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := map[string]location{"sendingPaused": {"2", 0}, "feeVersion": {"2", 1}, "maxTargetGas": {"2", 9}, "maxDataBytes": {"2", 17}, "baseFee": {"3", 0}}
+		if name == "L1BridgeHub" {
+			want["receiverCodeHash"] = location{"6", 0}
+			want["assetServiceGasUnits"] = location{"7", 0}
+		} else {
+			want["settlement"] = location{"8", 0}
+			want["receiver"] = location{"12", 0}
+		}
+		for _, field := range artifact.StorageLayout.Storage {
+			if expected, ok := want[field.Label]; ok && field.location == expected {
+				delete(want, field.Label)
+			}
+		}
+		if len(want) != 0 {
+			t.Fatalf("%s missing expected storage locations %v", name, want)
+		}
+	}
+}
+
 func TestGenericBridgeGenesis(t *testing.T) {
 	authority, err := jsonfile.Read[l1source.Authority](authorityPath)
 	if err != nil {
@@ -97,11 +133,35 @@ func TestGenericBridgeGenesis(t *testing.T) {
 
 	t.Run("fixed Accepted Outbox", func(t *testing.T) { checkAcceptedOutbox(t, i) })
 
-	// Approval and the installed EL dump must describe the same L1 route.
+	t.Run("custom limits", func(t *testing.T) {
+		custom := *bridge
+		custom.MaxTargetGas++
+		custom.MaxDataBytes = 0
+		path := writeManifest(t, func(m *Manifest) { m.GenericBridge = &custom })
+		dir := freshNetwork(t, path)
+		image, err := Generate(dir, "../contracts/out")
+		if err != nil {
+			t.Fatal(err)
+		}
+		approved, err := json.Marshal(image.Commitments)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = os.WriteFile(filepath.Join(dir, "commitments.json"), approved, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := BuildApproved(dir, ""); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	// Approval and the installed EL dump must describe the same bridge.
 	for _, test := range []struct {
 		name, message string
 		mutate        func(*GenericBridge)
 	}{
+		{"target gas", "Generic limits differ", func(b *GenericBridge) { b.MaxTargetGas++ }},
+		{"data bytes", "Generic limits differ", func(b *GenericBridge) { b.MaxDataBytes = 0 }},
 		{"fee", "baseFee() differs", func(b *GenericBridge) { b.FixedFeeWei = big.NewInt(14) }},
 		{"proxy address", "receiver differs", func(b *GenericBridge) { b.Receiver.Account[0] ^= 1 }},
 		{"proxy code", "receiver differs", func(b *GenericBridge) { b.Receiver.CodeHash[0] ^= 1 }},

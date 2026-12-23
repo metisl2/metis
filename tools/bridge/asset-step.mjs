@@ -9,6 +9,7 @@ import {
   getContractAddress,
   keccak256,
   parseAbiParameters,
+  parseEventLogs,
   stringToHex,
   zeroAddress,
   zeroHash,
@@ -194,6 +195,35 @@ export async function assetStep({
   const outbound = await read(l2, "L2Outbox", a.L2Outbox, "sourceDomain");
   assert.equal(source, await read(l2, "L2BridgeDispatcher", a.L2BridgeDispatcher, "sourceDomain"));
   assert.equal(outbound, cfg.outboxInstances.m2e.domain);
+  const weight = async (units) => {
+    const before = await read(l1, "L1BridgeHub", cfg.l1Hub, "feeVersion");
+    const receipt = await sendL1("L1BridgeHub", cfg.l1Hub, "setFees", [1n, 1n, 1n, units]);
+    const logs = parseEventLogs({
+      abi: abi("L1BridgeHub"),
+      eventName: "FeeConfigUpdated",
+      strict: true,
+      logs: receipt.logs,
+    });
+    assert.equal(logs.length, 1);
+    const { args, transactionHash } = logs[0];
+    assert.equal(args.version, before + 1n);
+    assert.equal(args.sourceDomain, source);
+    assert.deepEqual(
+      [args.baseFee, args.bytePrice, args.gasPrice, args.assetServiceGasUnits],
+      [1n, 1n, 1n, units],
+    );
+    const at = (functionName, args = []) =>
+      l1.readContract({
+        address: cfg.l1Hub,
+        abi: abi("L1BridgeHub"),
+        functionName,
+        args,
+        blockNumber: receipt.blockNumber,
+      });
+    assert.equal(await at("assetServiceGasUnits"), units);
+    assert.equal(await at("feeVersion"), args.version);
+    return { ...args, transactionHash };
+  };
   if (action === "asset-register") {
     const code = async (client, address) => keccak256(await client.getCode({ address }));
     const mapping = {
@@ -213,12 +243,10 @@ export async function assetStep({
       l2AdapterCode: await code(l2, adapter),
       decimals: native ? 18 : 6,
       directions: 3,
-      serviceGasUnits: 50000n,
       l1Escrow: cfg.l1Escrow,
     };
     for (const version of versions) {
       mapping.version = version;
-      if (!native && version === 2) mapping.serviceGasUnits = 60000n;
       if (!native) {
         for (const [client, registry, account] of [
           [l1, cfg.l1Registry, address],
@@ -338,7 +366,28 @@ export async function assetStep({
     }
   } else if (action === "asset-send-l1" || action === "asset-enable-l1") {
     const { height, id, record } = await accepted("asset-enabled");
+    const units = await read(l1, "L1BridgeHub", cfg.l1Hub, "assetServiceGasUnits");
+    const globalVersion = await read(l1, "L1BridgeHub", cfg.l1Hub, "feeVersion");
     for (const version of versions) {
+      const [quotedDomain, commitment, fee] = await read(
+        l1,
+        "L1BridgeHub",
+        cfg.l1Hub,
+        "quoteAssetFee",
+        [asset, version],
+      );
+      assert.equal(quotedDomain, source);
+      assert.equal(fee.feeVersion, globalVersion);
+      assert.equal(fee.serviceGasUnits, units);
+      assert.equal(
+        commitment,
+        (
+          await read(l2, "AssetMappingRegistry", a.L2AssetAdapterRegistry, "route", [
+            asset,
+            version,
+          ])
+        ).commitment,
+      );
       const key = assetSlot("ASSET_RECEIVE_PREPARED", source, asset, version);
       const p = await opening(
         l2,
@@ -395,7 +444,13 @@ export async function assetStep({
       genericFee = 0n,
       failedFee = 0n,
       waitingFee = 0n;
+    const initialRates = await events(l1, "L1BridgeHub", cfg.l1Hub, "FeeConfigUpdated");
+    assert.equal(initialRates.length, 1);
+    assert.equal(initialRates[0].args.assetServiceGasUnits, 50000n);
+    const prices = [{ ...initialRates[0].args, transactionHash: initialRates[0].transactionHash }],
+      sends = [];
     for (const amount of [delivered, pending]) {
+      if (!native && amount === pending) prices.push(await weight(60000n));
       const tx = cli(
         "prepare-send",
         "e2m",
@@ -406,8 +461,30 @@ export async function assetStep({
         metis ? l2Recipient : m.LiquidRecipient,
         native ? l1Refund : address,
       );
-      await txL1(tx);
-      fees += BigInt(tx.value) - (eth ? amount : 0n);
+      const sent = await txL1(tx);
+      const [append] = parseEventLogs({
+        abi: abi("L1BridgeHub"),
+        eventName: "MessageAppended",
+        logs: sent.logs,
+        strict: true,
+      });
+      const msg = parseWalletMessage(append.args.envelope, { direction: "e2m", domain: source });
+      const expectedUnits = !native && amount === pending ? 60000n : 50000n;
+      assert.equal(msg.asset.mappingVersion, 1);
+      assert.equal(msg.asset.amount, amount);
+      assert.equal(msg.messageID, append.args.messageID);
+      assert.equal(msg.fee.serviceGasUnits, expectedUnits);
+      assert.equal(msg.fee.canonicalMessageBytes, 544n);
+      assert.equal(msg.fee.feeVersion, prices.at(-1).version);
+      assert.equal(msg.fee.amountWei, expectedUnits + 545n);
+      assert.equal(BigInt(tx.value), msg.fee.amountWei + (eth ? amount : 0n));
+      sends.push({
+        hash: sent.transactionHash,
+        messageID: msg.messageID,
+        envelope: msg.envelope,
+        fee: msg.fee,
+      });
+      fees += msg.fee.amountWei;
       if (mixed && amount === delivered) {
         const generic = cli(
           "prepare-send",
@@ -434,6 +511,14 @@ export async function assetStep({
         fees += genericFee + failedFee + waitingFee;
       }
     }
+    if (!native) {
+      prices.push(await weight(70000n));
+      assert.equal(fees, 111090n);
+      assert.equal(
+        (await read(l1, "AssetMappingRegistry", cfg.l1Registry, "route", [asset, 1])).commitment,
+        left.commitment,
+      );
+    }
     const closed = await sendL1("L1BridgeHub", cfg.l1Hub, "closeAssetSending", [
       source,
       asset,
@@ -458,6 +543,8 @@ export async function assetStep({
     }
     save("asset-locked.json", {
       block: closed.blockHash,
+      prices,
+      sends,
       before,
       fees,
       genericFee,
@@ -498,7 +585,10 @@ export async function assetStep({
       );
       assert.equal(BigInt(failedResult.EarnedWei), BigInt(baseline.failedFee));
       assert.equal(BigInt(assetResult.EarnedWei), 0n);
-      const assetFee = parseWalletMessage(sourceLogs[0].args.envelope).fee.amountWei;
+      const assetFee = parseWalletMessage(sourceLogs[0].args.envelope, {
+        direction: "e2m",
+        domain: source,
+      }).fee.amountWei;
       const workerFee = BigInt(genericResult.EarnedWei) + BigInt(failedResult.EarnedWei);
       const amount = assetFee + workerFee;
       const accruals = await events(l2, "L2FeeLedger", a.L2FeeLedger, "ExecutorFeeAccrued");
@@ -622,6 +712,10 @@ export async function assetStep({
     const msgs = await events(l1, "L1BridgeHub", cfg.l1Hub, "MessageAppended");
     const msg = msgs.find(({ args }) => args.messageID === entitlement.messageID);
     assert.equal(msg.args.sourceNonce, mixed ? 4n : 1n);
+    const original = load(file("asset-locked.json")).sends[1];
+    assert.equal(msg.args.envelope, original.envelope);
+    assert.equal(msg.args.messageID, original.messageID);
+    if (!native) save("asset-retired-weight.json", await weight(80000n));
     const refund = cli(
       "prepare-refund",
       "e2m",

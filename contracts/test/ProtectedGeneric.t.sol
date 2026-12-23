@@ -117,14 +117,7 @@ contract ProtectedGenericTest is SignedTransaction {
         address impl = deployCode(
             "L1BridgeHub.sol:L1BridgeHub",
             abi.encode(
-                outbound,
-                makeAddr("registry"),
-                makeAddr("escrow"),
-                address(this),
-                makeAddr("receiver"),
-                uint64(0),
-                uint64(100000),
-                uint64(4096)
+                outbound, makeAddr("registry"), makeAddr("escrow"), address(this), makeAddr("receiver"), uint64(0)
             )
         );
         L1BridgeHub hub = L1BridgeHub(
@@ -132,7 +125,9 @@ contract ProtectedGenericTest is SignedTransaction {
                 new TransparentUpgradeableProxy(
                     impl,
                     makeAddr("upgrade owner"),
-                    abi.encodeCall(L1BridgeHub.initialize, (address(this), 3, 1, 0, 0, bytes32(uint256(7))))
+                    abi.encodeCall(
+                        L1BridgeHub.initialize, (address(this), 3, 100000, 4096, 1, 0, 0, 50000, bytes32(uint256(7)))
+                    )
                 )
             )
         );

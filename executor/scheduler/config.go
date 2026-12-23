@@ -29,8 +29,7 @@ type Configuration struct {
 }
 
 type Task struct {
-	Call            Prepared
-	AssetServiceGas uint64
+	Call Prepared
 }
 
 type Cancellation struct {

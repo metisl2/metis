@@ -48,7 +48,7 @@ func DecodeRefund(direction uint8, id common.Hash, envelope, event []byte) (Refu
 	if err != nil {
 		return RefundEntitlement{}, err
 	}
-	asset, ids, err := e.openAsset(direction, envelope, e.SourceFee.ServiceGasUnits)
+	asset, ids, err := e.openAsset(direction, envelope)
 	if err != nil {
 		return RefundEntitlement{}, err
 	}

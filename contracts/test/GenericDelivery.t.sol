@@ -21,6 +21,10 @@ import {EpochIMT} from "../contracts/shared/proofs/EpochIMT.sol";
 // Component fixture for an already prepared source and authenticated epoch.
 /// @dev Generic Outbox fixture with direct test activation and fee accounting.
 contract SourceFixture is GenericOutbox {
+    function _assetUnits() internal pure override returns (uint64) {
+        return 0;
+    }
+
     function _takePrincipal(AssetDisposition memory) internal pure override {
         StdConstants.VM.assertTrue(false, "unexpected asset disposition in Generic fixture");
     }
@@ -32,7 +36,8 @@ contract SourceFixture is GenericOutbox {
     uint256 public locked;
 
     /// @dev Deploy a source that accepts Generic messages under the test's configured domain.
-    constructor(B.SourceDomain memory source, uint64 maxGas) GenericOutbox(source, maxGas, 4096) {
+    constructor(B.SourceDomain memory source, uint64 maxGas) GenericOutbox(source) {
+        _setGenericLimits(maxGas, 4096);
         _initializeTree(3);
         if (source.direction == B.Direction.EthereumToMetis) _setFee(10, 2, 3);
         else _setFee(10, 0, 0);
@@ -41,6 +46,11 @@ contract SourceFixture is GenericOutbox {
     /// @dev Enable the test's Generic send path for the supplied domain.
     function enable(bytes32 domain) external {
         _enableGeneric(domain);
+    }
+
+    /// @dev Reduce both limits while an earlier Generic call is in transit.
+    function lowerLimits() external {
+        _setGenericLimits(1, 0);
     }
 
     /// @dev Reapply the original quote so the price is unchanged but the version advances.
@@ -83,8 +93,15 @@ contract DeliveryFixture is GenericDelivery {
     uint256 public earned;
 
     /// @dev Deploy the target and prepare receiving for its test domain.
-    constructor(B.SourceDomain memory source, GenericCallerFactory factory) GenericDelivery(source, 3, factory) {
+    constructor(B.SourceDomain memory source, GenericCallerFactory factory, uint64 capacity)
+        GenericDelivery(source, capacity, factory)
+    {
         _prepare(sourceDomain);
+    }
+
+    /// @dev Import a checkpoint authenticated by the test before processing a cached batch.
+    function certify(RootIdentity calldata r) external {
+        _certify(_identity(r), r.root);
     }
 
     /// @dev Validate the supplied root identity and execute the proven range.
@@ -134,7 +151,7 @@ contract GenericDeliveryTest is SignedTransaction {
         source.enable(domain);
         address expectedDispatcher = vm.computeCreateAddress(address(this), vm.getNonce(address(this)) + 1);
         factory = new GenericCallerFactory(IGenericDispatcher(expectedDispatcher));
-        delivery = new DeliveryFixture(d, factory);
+        delivery = new DeliveryFixture(d, factory, 3);
         assertEq(address(delivery), expectedDispatcher);
         target = makeAddr("target");
     }
@@ -408,11 +425,113 @@ contract GenericDeliveryTest is SignedTransaction {
             }
             batch.ranges[i] = part;
         }
+        bytes[] memory last = batch.ranges[1].envelopes;
+        batch.ranges[1].envelopes = new bytes[](0);
+        vm.expectRevert(GenericDelivery.InvalidDelivery.selector);
+        delivery.executeMessages(batch);
+        batch.ranges[1].envelopes = last;
+        batch.ranges[1].rootIndex = 1;
+        vm.expectRevert(GenericDelivery.InvalidDelivery.selector);
+        delivery.executeMessages(batch);
+        batch.ranges[1].rootIndex = 0;
+        GenericDelivery.RootInput[] memory roots = batch.roots;
+        batch.roots = new GenericDelivery.RootInput[](2);
+        batch.roots[0] = roots[0];
+        batch.roots[1] = roots[0];
+        vm.expectRevert(GenericDelivery.InvalidDelivery.selector);
+        delivery.executeMessages(batch);
+        assertEq(delivery.earned(), 0);
+        batch.roots = roots;
         delivery.executeMessages(batch);
         assertEq(uint8(delivery.messageStatus(ids[0])), uint8(MessageState.Status.Succeeded));
         assertEq(uint8(delivery.messageStatus(ids[1])), uint8(MessageState.Status.None));
         assertEq(uint8(delivery.messageStatus(ids[2])), uint8(MessageState.Status.Succeeded));
         assertEq(delivery.earned(), 2 * fee);
+    }
+
+    // Nodes 512..1023 are the first 512 leaves. Outside that subtree the siblings are empty.
+    function _wideRange(bytes[] memory raws, bytes32[] memory nodes, uint64 start, uint64 end)
+        private
+        pure
+        returns (GenericDelivery.MessageRange memory part)
+    {
+        part.startNonce = start;
+        part.envelopes = new bytes[](end - start);
+        for (uint64 i = start; i < end; ++i) part.envelopes[i - start] = raws[i];
+        bytes32[] memory aux = new bytes32[](64);
+        uint256 used;
+        bytes32 empty;
+        for (uint256 level; level < 32; level++) {
+            uint256 offset = 512 >> level;
+            if (start & 1 != 0) aux[used++] = nodes[offset + start - 1];
+            if (end & 1 != 0) aux[used++] = level < 9 ? nodes[offset + end] : empty;
+            start >>= 1;
+            end = (end + 1) >> 1;
+            empty = Hashes.efficientKeccak256(empty, empty);
+        }
+        assembly ("memory-safe") { mstore(aux, used) }
+        part.auxiliaryHashes = aux;
+    }
+
+    function testWideEpochOneAndThirtyTwoRanges() external {
+        B.SourceDomain memory d = B.SourceDomain(
+            block.chainid,
+            bytes32(uint256(2)),
+            block.chainid,
+            bytes32(uint256(3)),
+            outbox,
+            1,
+            B.Direction.EthereumToMetis
+        );
+        address dispatcher = vm.computeCreateAddress(address(this), vm.getNonce(address(this)) + 1);
+        factory = new GenericCallerFactory(IGenericDispatcher(dispatcher));
+        delivery = new DeliveryFixture(d, factory, 300);
+        vm.etch(target, hex"00");
+        (, fee, version, size,) = source.quoteGenericFee(target, "", 10000);
+        bytes[] memory raws = new bytes[](257);
+        bytes32[] memory nodes = new bytes32[](1024);
+        for (uint64 i; i < 257; ++i) {
+            raws[i] = abi.encode(
+                B.Envelope(
+                    domain,
+                    i,
+                    address(this),
+                    B.MessageType.GenericCall,
+                    B.SourceFee(version, fee, size, 10000),
+                    abi.encode(B.GenericCall(target, "", 10000))
+                )
+            );
+            nodes[512 + i] = B.leaf(raws[i]);
+        }
+        for (uint256 i = 511; i > 0; --i) nodes[i] = Hashes.efficientKeccak256(nodes[i * 2], nodes[i * 2 + 1]);
+        bytes32 empty;
+        bytes32 root = nodes[1];
+        for (uint256 i; i < 32; ++i) {
+            if (i >= 9) root = Hashes.efficientKeccak256(root, empty);
+            empty = Hashes.efficientKeccak256(empty, empty);
+        }
+        GenericDelivery.ExecutionBatch memory batch;
+        batch.roots = new GenericDelivery.RootInput[](1);
+        batch.roots[0].identity = GenericDelivery.RootIdentity(domain, outbox, 1, 300, 0, 0, 257, 257, root);
+        delivery.certify(batch.roots[0].identity);
+        batch.ranges = new GenericDelivery.MessageRange[](33);
+        for (uint64 i; i < 33; ++i) batch.ranges[i] = _wideRange(raws, nodes, i, i + 1);
+        vm.expectRevert(GenericDelivery.InvalidDelivery.selector);
+        delivery.executeMessages(batch);
+        batch.ranges = new GenericDelivery.MessageRange[](32);
+        for (uint64 i; i < 32; ++i) batch.ranges[31 - i] = _wideRange(raws, nodes, i * 8, i == 31 ? 257 : i * 8 + 8);
+        bytes32 saved = batch.ranges[31].auxiliaryHashes[0];
+        batch.ranges[31].auxiliaryHashes[0] = bytes32(uint256(42));
+        vm.expectRevert(EpochIMT.InvalidRange.selector);
+        delivery.executeMessages(batch);
+        assertEq(delivery.earned(), 0);
+        batch.ranges[31].auxiliaryHashes[0] = saved;
+        delivery.executeMessages(batch);
+        assertEq(delivery.earned(), 257 * fee);
+        batch.ranges = new GenericDelivery.MessageRange[](1);
+        batch.ranges[0] = _wideRange(raws, nodes, 0, 257);
+        delivery.executeMessages(batch);
+        assertEq(delivery.earned(), 257 * fee);
     }
 
     function testHistoricCallbackBudget() external {
@@ -436,6 +555,9 @@ contract GenericDeliveryTest is SignedTransaction {
         GenericDelivery.RootIdentity memory r = GenericDelivery.RootIdentity(domain, outbox, 1, 3, 0, 0, 1, 1, root);
         bytes32[] memory aux = new bytes32[](32);
         for (uint256 i = 1; i < aux.length; ++i) aux[i] = Hashes.efficientKeccak256(aux[i - 1], aux[i - 1]);
+        source.lowerLimits();
+        vm.expectRevert(GenericOutbox.InvalidSend.selector);
+        source.quoteGenericFee(address(token), data, historicBudget);
         bytes memory input = abi.encodeCall(delivery.execute, (r, raw, aux));
         address caller = factory.callerAddress(domain, address(this));
         (bool delivered,) = address(delivery).call{gas: historicBudget}(input);

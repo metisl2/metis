@@ -10,6 +10,7 @@ import {
   encodeEventTopics,
   erc20Abi,
   getAddress,
+  hexToBytes,
   getFunctionSelector,
   parseAbi,
   parseAbiParameters,
@@ -23,6 +24,7 @@ import {
   estimateWalletTransaction,
   messageAppended,
   parseBridgeReceipt,
+  parseWalletMessage,
   prepareAssetSend,
   prepareGenericSend,
   type Direction,
@@ -41,6 +43,34 @@ const assetABI = parseAbi([
   "function sendAsset(bytes32,uint32,uint256,address,address,bytes32,uint64) payable returns (bytes32)",
 ]);
 
+test("known routes enforce direction-specific fees while raw receipts remain inspectable", () => {
+  for (const kind of ["asset", "generic"]) {
+    const vectors: {
+      canonical: Hex;
+      messageID: Hash;
+      sourceDomain: Hash;
+      descriptor: { direction: number };
+    }[] = JSON.parse(
+      readFileSync(new URL(`../spec/testvectors/bridge/${kind}.json`, import.meta.url), "utf8"),
+    );
+    for (const v of vectors) {
+      const direction: Direction = v.descriptor.direction === 0 ? "e2m" : "m2e";
+      const route = { direction, domain: v.sourceDomain };
+      assert.equal(parseWalletMessage(v.canonical, route).messageID, v.messageID);
+      const changed = hexToBytes(v.canonical);
+      changed[255] ^= 1;
+      assert.throws(() => parseWalletMessage(toHex(changed), route), /fee basis/);
+      changed[255] ^= 1;
+      changed[287] ^= 1;
+      const raw = toHex(changed);
+      assert.notEqual(parseWalletMessage(raw).messageID, v.messageID);
+      if (direction === "e2m" && kind === "asset")
+        assert.equal(parseWalletMessage(raw, route).fee.serviceGasUnits, 50001n);
+      else assert.throws(() => parseWalletMessage(raw, route), /fee basis|fee units/);
+    }
+  }
+});
+
 test("source values and allowance spenders follow the native side of each route", async () => {
   const pairs: [Direction, number, boolean][] = [
     ["e2m", 2, true],
@@ -52,21 +82,25 @@ test("source values and allowance spenders follow the native side of each route"
   ];
   for (const [direction, kind, native] of pairs) {
     const spender = direction === "e2m" ? escrow : outbox;
-    let allowed = 0n;
+    let allowed = 0n,
+      version = 3n,
+      amountWei = 7n;
     let allowanceReads = 0;
-    const head = toHex(13, { size: 32 });
-    const fixed = { blockHash: head, requireCanonical: true };
+    let height = 3;
+    const fixed = () => ({ blockHash: toHex(10 + height, { size: 32 }), requireCanonical: true });
     let paused = false,
       enabled = commitment,
       closure: Hash = zeroHash;
     const client = createPublicClient({
+      cacheTime: 0,
       transport: custom(
         {
           async request({ method, params }) {
-            if (method === "eth_getBlockByNumber") return { hash: head, number: "0x3" };
+            if (method === "eth_getBlockByNumber")
+              return { hash: fixed().blockHash, number: toHex(height) };
             if (method === "eth_getStorageAt") {
               assert.equal(params[0], outbox);
-              assert.deepEqual(params[2], fixed);
+              assert.deepEqual(params[2], fixed());
               // Solidity route slot tags for domain 11, asset 0 and version 1.
               switch (params[1]) {
                 case "0x4379b35f8afc99c04b25086683fca15303959e123e22a4ab51d62969463c6e01":
@@ -77,13 +111,22 @@ test("source values and allowance spenders follow the native side of each route"
               throw Error("unexpected Outbox slot");
             }
             assert.equal(method, "eth_call");
-            assert.deepEqual(params[1], fixed);
+            assert.deepEqual(params[1], fixed());
             const [{ data, to }] = params;
             switch (data.slice(0, 10)) {
               case getFunctionSelector("quoteAssetFee(bytes32,uint32)"):
                 return encodeAbiParameters(
                   parseAbiParameters("bytes32,bytes32,(uint64,uint256,uint64,uint64)"),
-                  [domain, commitment, [3n, 7n, 88n, 19n]],
+                  [
+                    domain,
+                    commitment,
+                    [
+                      version,
+                      amountWei,
+                      direction === "e2m" ? 544n : 0n,
+                      direction === "e2m" ? 50000n : 0n,
+                    ],
+                  ],
                 );
               case getFunctionSelector(
                 "checkedRoute((bytes32,uint32,uint8,uint256,address,address))",
@@ -101,8 +144,8 @@ test("source values and allowance spenders follow the native side of each route"
                   throw Error("InvalidMapping");
                 assert.deepEqual([payee, refundPayee], [address(9), address(10)]);
                 return encodeAbiParameters(
-                  parseAbiParameters("(bytes32,address,address,uint64,uint8,address,uint8)"),
-                  [[commitment, token, address(6), 19n, 3, escrow, kind]],
+                  parseAbiParameters("(bytes32,address,address,uint8,address,uint8)"),
+                  [[commitment, token, address(6), 3, escrow, kind]],
                 );
               }
               case getFunctionSelector("allowance(address,address)"):
@@ -155,21 +198,34 @@ test("source values and allowance spenders follow the native side of each route"
         functionName: "approve",
         args: [spender, 51n],
       });
+      height++;
       allowed = 51n;
-      assert.equal((await prepareAssetSend(client, input)).approval, undefined);
+      version++;
+      amountWei++;
+      const updated = await prepareAssetSend(client, input);
+      assert.equal(updated.approval, undefined);
+      assert.equal(updated.transaction.value, 8n);
+      assert.equal(
+        decodeFunctionData({ abi: assetABI, data: updated.transaction.data }).args.at(-1),
+        4n,
+      );
+      assert.notEqual(updated.transaction.data, quote.transaction.data);
       allowed = 0n;
       for (const blocked of ["paused", "disabled", "retired"]) {
+        height++;
         paused = blocked === "paused";
         enabled = blocked === "disabled" ? zeroHash : commitment;
-        closure = blocked === "retired" ? head : zeroHash;
+        closure = blocked === "retired" ? fixed().blockHash : zeroHash;
         await assert.rejects(() => prepareAssetSend(client, input), /sending is/);
       }
     } else assert.equal(quote.approval, undefined);
+    height++;
     paused = true;
     await assert.rejects(
       prepareAssetSend(client, { ...input, account: undefined }),
       /sending is paused/,
     );
+    height++;
     paused = false;
     const reads = allowanceReads;
     await assert.rejects(
@@ -191,11 +247,17 @@ test("source values and allowance spenders follow the native side of each route"
 test("generic quote binds calldata, target gas, domain, tariff and fee", async () => {
   let paused = false;
   const client = createPublicClient({
+    cacheTime: 0,
     transport: custom({
       async request({ method, params }) {
-        if (method === "eth_getBlockByNumber") return { hash: domain, number: "0x3" };
+        const height = paused ? 4 : 3;
+        const hash = toHex(height, { size: 32 });
+        if (method === "eth_getBlockByNumber") return { hash, number: toHex(height) };
         assert.equal(method, "eth_call");
-        assert.deepEqual(params[1], { blockHash: domain, requireCanonical: true });
+        assert.deepEqual(params[1], { blockHash: hash, requireCanonical: true });
+        if (params[0].data === getFunctionSelector("maxTargetGas()"))
+          return toHex(19, { size: 32 });
+        if (params[0].data === getFunctionSelector("maxDataBytes()")) return toHex(1, { size: 32 });
         if (params[0].data === getFunctionSelector("sendingPaused()"))
           return toHex(paused ? 1 : 0, { size: 32 });
         return encodeAbiParameters(parseAbiParameters("bytes32,uint256,uint64,uint64,uint64"), [
@@ -214,6 +276,15 @@ test("generic quote binds calldata, target gas, domain, tariff and fee", async (
     data: "0x12",
     targetGasLimit: 19n,
   });
+  assert.deepEqual([result.maxTargetGas, result.maxDataBytes], [19n, 1n]);
+  for (const [data, targetGasLimit] of [
+    ["0x1234", 19n],
+    ["0x", 20n],
+  ] as const)
+    await assert.rejects(
+      prepareGenericSend(client, { outbox, target: address(9), data, targetGasLimit }),
+      /Generic limit exceeded/,
+    );
   paused = true;
   await assert.rejects(
     prepareGenericSend(client, { outbox, target: address(9), data: "0x12", targetGasLimit: 19n }),

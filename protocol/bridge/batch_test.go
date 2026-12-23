@@ -8,12 +8,13 @@ import (
 )
 
 func TestBatchPositions(t *testing.T) {
-	// Eight messages per range fill both independent limits.
+	// 257 positions in 32 descending ranges, including nonce 256.
 	parts := make([]Segment, 32)
 	for i := range parts {
 		parts[i] = Segment{Root: RootInput{Identity: RootIdentity{SourceDomain: common.Hash{1}, Root: common.Hash{byte(i % 2)}}},
 			Range: MessageRange{StartNonce: uint64(31-i) * 8, Envelopes: make([][]byte, 8)}}
 	}
+	parts[0].Range.Envelopes = make([][]byte, 9)
 	data, err := EncodeBatch(parts)
 	if err != nil {
 		t.Fatal(err)
@@ -23,9 +24,19 @@ func TestBatchPositions(t *testing.T) {
 		t.Fatal("wrong batch shape", err)
 	}
 	for i, p := range got.Ranges {
-		if p.StartNonce != uint64(31-i)*8 || p.RootIndex != uint32(i%2) || len(p.Envelopes) != 8 {
+		if p.StartNonce != uint64(31-i)*8 || p.RootIndex != uint32(i%2) || len(p.Envelopes) != len(parts[i].Range.Envelopes) {
 			t.Fatalf("range %d lost order", i)
 		}
+	}
+	got.Ranges[0].RootIndex = 2
+	if got.CheckPositions() == nil {
+		t.Fatal("accepted out-of-bounds root index")
+	}
+	for i := range got.Ranges {
+		got.Ranges[i].RootIndex = 0
+	}
+	if got.CheckPositions() == nil {
+		t.Fatal("accepted unused second root")
 	}
 	reject := func(in []Segment) {
 		t.Helper()
@@ -33,9 +44,10 @@ func TestBatchPositions(t *testing.T) {
 			t.Fatal("accepted invalid positions")
 		}
 	}
-	reject(append(parts, Segment{Root: parts[0].Root, Range: MessageRange{StartNonce: 256, Envelopes: [][]byte{{1}}}}))
-	parts[0].Range.Envelopes = make([][]byte, 9)
+	reject(append(parts, Segment{Root: parts[0].Root, Range: MessageRange{StartNonce: 257, Envelopes: [][]byte{{1}}}}))
+	parts[0].Range.Envelopes = nil
 	reject(parts)
+	parts[0].Range.Envelopes = make([][]byte, 9)
 	parts[0].Range.StartNonce = math.MaxUint64
 	reject(parts[:1])
 	parts[0].Range.StartNonce = parts[1].Range.StartNonce

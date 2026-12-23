@@ -76,6 +76,41 @@ contract LegacyEndpointFixture is LegacyDisposition {
 }
 
 contract LegacyAssetTest is Test {
+    function testFrozenMappingApproval() external pure {
+        ERC20Mapping memory m = ERC20Mapping(
+            bytes32(uint256(1)),
+            bytes32(uint256(2)),
+            0x8db63705e16e9c0fb2eebcd97b31b2a258d213551554af20bbc20eb09621254d,
+            1,
+            1,
+            2,
+            address(10),
+            address(11),
+            address(12),
+            address(13),
+            bytes32(uint256(14)),
+            bytes32(uint256(15)),
+            bytes32(uint256(16)),
+            bytes32(uint256(17)),
+            6,
+            3,
+            address(18)
+        );
+        LegacyAssetMappingRegistry.FundingAcceptance memory values = LegacyAssetMappingRegistry.FundingAcceptance(
+            bytes32(uint256(19)), bytes32(uint256(20)), bytes32(uint256(21)), 100, 100
+        );
+        bytes32 leaf = keccak256(
+            abi.encode(
+                keccak256("METIS_LEGACY_MAPPING_APPROVAL_V1"), m, LEGACY_TOKEN_CONTROLLER, bytes32(uint256(22)), values
+            )
+        );
+        assertEq(leaf, 0x42c6aae227c90a1baaa0627e36f5b953b55e0ef293842ac3aabba66467797823);
+        assertEq(
+            keccak256(abi.encode(keccak256("METIS_ASSET_MAPPING_V1"), m, leaf)),
+            0x2e71a111ecb8af33d3728ee0434e2f81b7148ccb13d32af4690b50b9405247ee
+        );
+    }
+
     HistoricalRepresentation token;
     LegacyAssetMappingRegistry registry = LegacyAssetMappingRegistry(L2_ASSET_ADAPTER_REGISTRY);
     ERC20Mapping mappingConfig;
@@ -109,7 +144,6 @@ contract LegacyAssetTest is Test {
             address(adapter).codehash,
             6,
             3,
-            100,
             address(6)
         );
         acceptance = LegacyAssetMappingRegistry.FundingAcceptance(
@@ -279,7 +313,6 @@ contract LegacyAssetLifecycleTest is AssetLifecycleFixture {
             address(a2).codehash,
             6,
             3,
-            100,
             address(escrow)
         );
         approval = LegacyAssetMappingRegistry.FundingAcceptance(
@@ -353,9 +386,12 @@ contract LegacyAssetLifecycleTest is AssetLifecycleFixture {
         assertEq(escrow.lockedPrincipal(address(underlying)), 70);
         assertEq(token.totalSupply(), 70);
         underlying.approve(address(escrow), 30);
+        hub.setFees(1, 1, 1, 50000);
         (bytes memory deposit,) = send(hub);
+        _repriceDeposit(hub, outbox, route.assetId);
         _deliver(hub, l2, deposit);
         _deliver(hub, l2, deposit);
+        assertEq(l2.earned(), 50545);
         assertEq(token.balanceOf(L2_OUTBOX), 7);
         assertEq(token.balanceOf(address(this)), 93);
         assertEq(token.totalSupply(), 100);
@@ -385,9 +421,22 @@ contract LegacyAssetLifecycleTest is AssetLifecycleFixture {
         assertEq(fresh.totalSupply(), 0);
     }
 
+    function testLegacyRepricedRetiredDeposit() external {
+        underlying.approve(address(escrow), 30);
+        hub.setFees(1, 1, 1, 50000);
+        (bytes memory raw, bytes32 id) = send(hub);
+        assertEq(escrow.lockedPrincipal(address(underlying)), 130);
+        _refundRepricedDeposit(hub, l1, l2, raw, id);
+        assertEq(underlying.balanceOf(refund), 30);
+        assertEq(underlying.balanceOf(address(escrow)), 100);
+        assertEq(escrow.lockedPrincipal(address(underlying)), 100);
+        assertEq(token.totalSupply(), 100);
+    }
+
     function testLegacyRefundAfterRetirement() external {
         token.approve(L2_OUTBOX, 30);
         (bytes memory raw, bytes32 id) = send(outbox);
+        _repriceDeposit(hub, outbox, route.assetId);
         bytes32 domain = outbox.sourceDomain();
         bytes32 asset = route.assetId;
         outbox.close(asset, 1, 2);
@@ -401,6 +450,7 @@ contract LegacyAssetLifecycleTest is AssetLifecycleFixture {
         RefundEntitlement memory entitlement =
             RefundEntitlement(domain, id, asset, 1, 30, refund, outbox.sourceAssetCommitment(id), closure);
         (bytes32 root, EntitlementProof memory proof) = _opening(l1, id);
+        hub.setFees(1, 1, 1, 0);
         l2.refund(raw, entitlement, root, proof);
         vm.expectRevert(GenericDelivery.InvalidDelivery.selector);
         l2.refund(raw, entitlement, root, proof);

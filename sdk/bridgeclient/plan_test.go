@@ -32,13 +32,16 @@ func TestAtomicLimits(t *testing.T) {
 	if err != nil || !slices.Equal(parts, []Range{{StartNonce: 8, Count: 1}, {StartNonce: 9, Count: 2}, {StartNonce: 0, Count: 2}}) {
 		t.Fatal("lost Epoch or request order", parts, err)
 	}
-	for _, c := range []struct{ capacity, n, safe uint64 }{{1, 33, 32}, {300, 257, 256}} {
-		partial, err := splitRanges([]Range{{StartNonce: 0, Count: c.n}}, c.capacity)
+	if wide, err := splitRanges([]Range{{Count: 257}}, 300); err != nil || !slices.Equal(wide, []Range{{Count: 257}}) {
+		t.Fatal("single epoch width", wide, err)
+	}
+	{
+		partial, err := splitRanges([]Range{{StartNonce: 0, Count: 33}}, 1)
 		var split *SplitRequired
-		if len(partial) != 0 || !errors.As(err, &split) || split.RangeIndex != 0 || split.Nonce != c.safe {
+		if len(partial) != 0 || !errors.As(err, &split) || split.RangeIndex != 0 || split.Nonce != 32 {
 			t.Fatal("wrong split", err)
 		}
-		if _, err := splitRanges([]Range{{StartNonce: 0, Count: c.safe}}, c.capacity); err != nil {
+		if _, err := splitRanges([]Range{{StartNonce: 0, Count: 32}}, 1); err != nil {
 			t.Fatal(err)
 		}
 	}

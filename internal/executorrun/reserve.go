@@ -70,7 +70,7 @@ func (w *worker) nativeRelease(ctx context.Context, view txmanager.View, msg bri
 	if err != nil {
 		return false, err
 	}
-	if len(raw) != 7*common.HashLength {
+	if len(raw) != 6*common.HashLength {
 		return false, errors.New("invalid target asset mapping")
 	}
 	if common.BytesToAddress(raw[32:64]) != reserve {

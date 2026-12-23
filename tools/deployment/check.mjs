@@ -390,6 +390,7 @@ const bridge = {
   baseFee: 1,
   perByteFee: 1,
   perGasFee: 1,
+  assetServiceGasUnits: 50000,
   issuanceWei: "1000000000000000000",
   receiverCodeHash: id("receiver"),
   outboxCodeHash: id("outbox"),
@@ -419,6 +420,57 @@ assert.equal(
     args: [suite.contracts.Escrow.address],
   }),
   29n,
+);
+// Simulate a restart before writing route files and a second restart after the
+// business owner has changed both admission and prices. Export reads deployment state.
+const hubABI = JSON.parse(readFileSync("contracts/out/L1BridgeHub.sol/L1BridgeHub.json")).abi;
+const hub = suite.contracts.Hub.address;
+for (const [functionName, args] of [
+  ["setFees", [1n, 1n, 1n, 60000n]],
+  ["setGenericLimits", [120000n, 1024n]],
+]) {
+  const hash = await client.request({
+    method: "eth_sendTransaction",
+    params: [
+      {
+        from: bridge.owner,
+        to: hub,
+        data: encodeFunctionData({ abi: hubABI, functionName, args }),
+      },
+    ],
+  });
+  assert.equal((await client.waitForTransactionReceipt({ hash })).status, "success");
+}
+const resumed = await deployLocal("bridge", join(work, "bridge-fixtures"), bridge, url, []);
+assert.deepEqual(resumed.record, suite);
+assert.equal(await nonce(), afterBridge + 2);
+for (const [functionName, expected] of [
+  ["feeVersion", 2n],
+  ["assetServiceGasUnits", 60000n],
+  ["maxTargetGas", 120000n],
+  ["maxDataBytes", 1024n],
+]) {
+  assert.equal(await client.readContract({ address: hub, abi: hubABI, functionName }), expected);
+}
+const rates = await client.getContractEvents({
+  address: hub,
+  abi: hubABI,
+  eventName: "FeeConfigUpdated",
+  fromBlock: 0n,
+  strict: true,
+});
+assert.deepEqual(
+  rates.map(({ args: r }) => [
+    r.version,
+    r.baseFee,
+    r.bytePrice,
+    r.gasPrice,
+    r.assetServiceGasUnits,
+  ]),
+  [
+    [1n, 1n, 1n, 1n, 50000n],
+    [2n, 1n, 1n, 1n, 60000n],
+  ],
 );
 const full = {
   ...bridge,

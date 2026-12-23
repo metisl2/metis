@@ -1,6 +1,7 @@
 package rpc_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"math/big"
@@ -119,12 +120,41 @@ func runBridgeLiveStep(t *testing.T) {
 	if action == "deliver-l2" || action == "asset-deliver-l2" || action == "asset-retirement-delivery" {
 		txs = executorDelivery(t, work, server.URL, n, image, pool, seq)
 	} else if action != "" {
-		cmd := exec.CommandContext(t.Context(), "node", "tools/bridge/live-step.mjs", work, server.URL, action)
-		cmd.Dir = ".."
-		cmd.Stderr = os.Stderr
-		out, err := cmd.Output()
-		if err != nil {
-			t.Fatal(err)
+		resumeRegistration := action == "asset-register" && os.Getenv("METIS_BRIDGE_ASSET") == "asset"
+		if resumeRegistration {
+			t.Setenv("METIS_BRIDGE_CEREMONY", action)
+		}
+		prepare := func() []byte {
+			cmd := exec.CommandContext(t.Context(), "node", "tools/bridge/live-step.mjs", work, server.URL, action)
+			cmd.Dir = ".."
+			cmd.Stderr = os.Stderr
+			out, err := cmd.Output()
+			if err != nil {
+				t.Fatal(err)
+			}
+			return out
+		}
+		out := prepare()
+		if resumeRegistration {
+			// Both registrations reached L1. Restart before committing the L2 signature list.
+			registrations := func() [2]common.Hash {
+				var hashes [2]common.Hash
+				for i := range hashes {
+					raw, err := os.ReadFile(filepath.Join(work, action+"."+strconv.Itoa(i)+".tx"))
+					if err != nil {
+						t.Fatal(err)
+					}
+					hashes[i] = crypto.Keccak256Hash(common.FromHex(string(raw)))
+				}
+				return hashes
+			}
+			before := registrations()
+			restarted := prepare()
+			if registrations() != before || !bytes.Equal(out, restarted) {
+				t.Fatal("restarted registration changed confirmed Ethereum transactions or Metis signatures")
+			}
+			t.Log("reused confirmed registrations", before)
+			out = restarted
 		}
 		var signed []hexutil.Bytes
 		if err = json.Unmarshal(out, &signed); err != nil {

@@ -11,7 +11,6 @@ import {
   bytesToHex,
   concatHex,
   createPublicClient,
-  decodeAbiParameters,
   encodeAbiParameters,
   fromRlp,
   http,
@@ -27,10 +26,10 @@ import {
   messageStatusSlot,
   bridgeEnvelope,
   bridgeLeaf,
-  bridgeMessageID,
   bridgeSourceDomain,
   bridgeTreeSlot,
 } from "@metisl2/sdk/bridge";
+import { parseWalletMessage } from "@metisl2/sdk/wallet";
 import { outboxRootSlot } from "@metisl2/sdk/outbox-opening";
 import { parseProtocolJSON } from "../da/protocol-json.mjs";
 
@@ -197,17 +196,12 @@ for (const direction of [0, 1]) {
     empty = word(BigInt(base) + 1n);
   const roots = [];
   for (let nonce = 0; nonce < group.length; nonce++) {
-    const wire = group[nonce],
-      [, n, , kind, , payload] = bridgeEnvelope(wire);
-    assert.equal(n, BigInt(nonce), "gap in source envelope history");
-    if (kind === 1) {
-      const [assetID, , assetDirection, amount] = decodeAbiParameters(
-        parseAbiParameters("bytes32,uint32,uint8,uint256,address,address"),
-        payload,
-      );
-      if (assetID === asset) {
-        assert.equal(assetDirection, direction);
-        const messageID = bridgeMessageID(wire),
+    const msg = parseWalletMessage(group[nonce], { domain, direction: L1 ? "e2m" : "m2e" });
+    assert.equal(msg.sourceNonce, BigInt(nonce), "gap in source envelope history");
+    if (msg.kind === "asset") {
+      const { assetId, amount } = msg.asset;
+      if (assetId === asset) {
+        const messageID = msg.messageID,
           outcome = messageStatusSlot(messageID),
           entitlement = hash("bytes32,bytes32", [tag("REFUND_ENTITLEMENT_SLOT"), messageID]),
           paid = hash("bytes32,uint256", [messageID, paidSlots[direction]]);

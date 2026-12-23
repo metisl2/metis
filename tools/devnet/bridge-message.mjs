@@ -49,9 +49,10 @@ export async function messageStatus(id, pair, l1, l2, acceptedExecution) {
     }
     if (!log) continue;
     const receipt = await source.getTransactionReceipt({ hash: log.transactionHash });
-    const m = parseBridgeReceipt(receipt, from.outbox).find(
-      (item) => item.messageID.toLowerCase() === id.toLowerCase(),
-    );
+    const m = parseBridgeReceipt(receipt, from.outbox, {
+      direction,
+      domain: from.instance.domain,
+    }).find((item) => item.messageID.toLowerCase() === id.toLowerCase());
     const instance = from.instance;
     if (instance.domain !== m?.sourceDomain)
       throw Error("Message does not belong to the approved source instance");
@@ -77,6 +78,7 @@ export async function messageStatus(id, pair, l1, l2, acceptedExecution) {
           direction,
           sourceDispatcher: from.dispatcher,
           targetDispatcher: to.dispatcher,
+          sourceDomain: from.instance.domain,
           sourceOutbox: from.outbox,
           settlement: pair.proof.settlement,
           l1Origin: pair.l1Origin,

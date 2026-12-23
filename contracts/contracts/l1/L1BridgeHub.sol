@@ -29,6 +29,26 @@ contract L1BridgeHub is GenericOutbox, Ownable2StepUpgradeable {
     bytes32 public receiverCodeHash;
     /// @notice Metis genesis execution height excluded from bootstrap evidence.
     uint64 public immutable genesisExecutionHeight;
+
+    /// @notice Billed gas units for every new asset transfer, independent of the mapping version.
+    uint64 public assetServiceGasUnits;
+
+    /// @notice Records the new version and rates of the source fee schedule.
+    /// @param sourceDomain Domain selected when the schedule changed.
+    /// @param version New fee schedule version.
+    /// @param baseFee Base fee in wei.
+    /// @param bytePrice Fee in wei per canonical envelope byte.
+    /// @param gasPrice Fee in wei per billed service gas unit.
+    /// @param assetServiceGasUnits Billed gas units shared by all assets.
+    event FeeConfigUpdated(
+        bytes32 indexed sourceDomain,
+        uint64 indexed version,
+        uint256 baseFee,
+        uint256 bytePrice,
+        uint256 gasPrice,
+        uint64 assetServiceGasUnits
+    );
+
     bytes32 private transient feeMessage;
     uint256 private transient feeAmount;
     bool private transient lockingFee;
@@ -37,23 +57,19 @@ contract L1BridgeHub is GenericOutbox, Ownable2StepUpgradeable {
     /// @param acceptedID Accepted ID proving receiver preparation.
     event SendEnabled(bytes32 indexed sourceDomain, bytes32 indexed acceptedID);
 
-    /// @dev Bridge dependencies, bootstrap height and Generic message limits for the implementation.
+    /// @dev Bridge dependencies and bootstrap height for the implementation.
     struct Config {
         AssetMappingRegistry registry;
         L1BridgeEscrow escrow;
         L1Settlement settlement;
         address receiver;
         uint64 genesisExecutionHeight;
-        uint64 maxTargetGas;
-        uint64 maxDataBytes;
     }
 
     /// @notice Bind the implementation to the Ethereum-to-Metis route.
     /// @param descriptor Fixed source domain descriptor.
-    /// @param cfg Registry, escrow, settlement, receiver and source limits.
-    constructor(B.SourceDomain memory descriptor, Config memory cfg)
-        GenericOutbox(descriptor, cfg.maxTargetGas, cfg.maxDataBytes)
-    {
+    /// @param cfg Registry, escrow, settlement, receiver and genesis height.
+    constructor(B.SourceDomain memory descriptor, Config memory cfg) GenericOutbox(descriptor) {
         require(
             descriptor.direction == B.Direction.EthereumToMetis && address(cfg.escrow) != address(0)
                 && cfg.receiver != address(0) && cfg.settlement.network() == descriptor.targetNetworkInstanceId,
@@ -70,23 +86,30 @@ contract L1BridgeHub is GenericOutbox, Ownable2StepUpgradeable {
     /// @notice Set the proxy owner, initial fees, Outbox tree capacity and approved receiver code hash.
     /// @param admin Initial business owner.
     /// @param capacity Maximum leaves per Outbox epoch.
+    /// @param gasLimit Initial Generic target gas ceiling.
+    /// @param dataLimit Initial Generic calldata byte ceiling.
     /// @param base Base ETH fee in wei.
     /// @param perByte ETH fee in wei per canonical envelope byte.
     /// @param perGas ETH fee in wei per billed service gas unit.
+    /// @param assetUnits Initial billed gas units for all assets.
     /// @param approvedReceiverCode Expected Metis Dispatcher code hash.
     function initialize(
         address admin,
         uint64 capacity,
+        uint64 gasLimit,
+        uint64 dataLimit,
         uint256 base,
         uint256 perByte,
         uint256 perGas,
+        uint64 assetUnits,
         bytes32 approvedReceiverCode
     ) external initializer {
         require(approvedReceiverCode != 0, InvalidSend());
         receiverCodeHash = approvedReceiverCode;
         __Ownable_init(admin);
         _initializeTree(capacity);
-        _setFee(base, perByte, perGas);
+        _setGenericLimits(gasLimit, dataLimit);
+        _setFees(base, perByte, perGas, assetUnits);
     }
 
     /// @notice Always reverts. Transfer ownership through the two-step process.
@@ -94,12 +117,32 @@ contract L1BridgeHub is GenericOutbox, Ownable2StepUpgradeable {
         revert OwnableInvalidOwner(address(0));
     }
 
+    /// @notice Update both ceilings for new Generic messages without changing the fee version.
+    /// @param gasLimit Maximum gas requested at target entry, strictly positive.
+    /// @param dataLimit Maximum target calldata length in bytes, including any selector.
+    function setGenericLimits(uint64 gasLimit, uint64 dataLimit) external onlyOwner {
+        _setGenericLimits(gasLimit, dataLimit);
+    }
+
+    /// @dev Read the common asset weight for a new quote or send.
+    function _assetUnits() internal view override returns (uint64) {
+        return assetServiceGasUnits;
+    }
+
     /// @notice As owner, update the ETH fee schedule and advance its version.
     /// @param base Base fee in wei.
     /// @param perByte Fee in wei per canonical envelope byte.
     /// @param perGas Fee in wei per billed service gas unit.
-    function setFees(uint256 base, uint256 perByte, uint256 perGas) external onlyOwner {
+    /// @param assetUnits Gas weight shared by all asset transfers, including zero.
+    function setFees(uint256 base, uint256 perByte, uint256 perGas, uint64 assetUnits) external onlyOwner {
+        _setFees(base, perByte, perGas, assetUnits);
+    }
+
+    /// @dev Initialization and later changes each publish one complete fee snapshot.
+    function _setFees(uint256 base, uint256 perByte, uint256 perGas, uint64 assetUnits) private {
         _setFee(base, perByte, perGas);
+        assetServiceGasUnits = assetUnits;
+        emit FeeConfigUpdated(sourceDomain, feeVersion, base, perByte, perGas, assetUnits);
     }
 
     /// @notice As owner, set whether new messages are paused.

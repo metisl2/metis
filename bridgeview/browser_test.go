@@ -75,11 +75,7 @@ func TestBrowserMessageStatus(t *testing.T) {
 			src.Direction, src.OutboxInstanceId = bridge.MetisToEthereum, pair.L2.Instance.ID
 			dst = ethereum
 		}
-		env, _, err := bridge.DecodeAppended(src, m.Envelope)
-		if err != nil {
-			t.Fatal(err)
-		}
-		msg, _, err := bridge.DecodeMessage(src, m.Envelope, env.SourceFee.ServiceGasUnits)
+		msg, _, err := bridge.DecodeMessage(src, m.Envelope)
 		if err != nil || msg.ID != m.MessageID {
 			t.Fatal("source envelope mismatch", m.MessageID, err)
 		}

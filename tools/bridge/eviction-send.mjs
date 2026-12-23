@@ -36,7 +36,13 @@ const call = JSON.parse(
     "e2m",
     target,
     data,
-    String(m.GenericBridge.MaxTargetGas),
+    String(
+      await l1.readContract({
+        address: m.GenericBridge.Hub.Account,
+        abi: read("contracts/out/L1BridgeHub.sol/L1BridgeHub.json").abi,
+        functionName: "maxTargetGas",
+      }),
+    ),
   ]),
 );
 const hash = await wallet.sendTransaction({

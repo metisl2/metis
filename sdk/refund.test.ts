@@ -7,6 +7,7 @@ import {
   decodeAbiParameters,
   encodeAbiParameters,
   getFunctionSelector,
+  hexToBytes,
   parseAbiParameters,
   toEventSelector,
   toHex,
@@ -213,6 +214,7 @@ for (const direction of ["e2m", "m2e"] as const) {
         source,
         target,
         direction,
+        sourceDomain: v.sourceDomain,
         sourceOutbox: sourceAccount,
         sourceDispatcher: sourceAccount,
         targetDispatcher: targetAccount,
@@ -222,6 +224,16 @@ for (const direction of ["e2m", "m2e"] as const) {
         targetFromBlock: 0n,
       };
       const build = () => prepareRefund(route, v.messageID, undefined, async () => candidate);
+      const wrongBasis = hexToBytes(v.canonical);
+      wrongBasis[inbound ? 255 : 287] ^= 1;
+      await assert.rejects(
+        () =>
+          prepareRefund(route, v.messageID, undefined, async () => ({
+            ...candidate,
+            envelope: toHex(wrongBasis),
+          })),
+        /fee basis/,
+      );
       const result = await build();
       assert.equal(result.status, "eligible");
       if (result.status === "eligible") {

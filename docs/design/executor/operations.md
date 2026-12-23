@@ -12,6 +12,8 @@ See [working accounts](../../guides/working-accounts.md) for the shared CLI, loc
 
 ### 12.1 Independent Pebble v2
 
+Manual tasks, indexed candidates and recovered transactions decode the fee of each authenticated Envelope independently. No mapping gas input belongs in a permit. Preserve authorization ID, charged amounts, Intent, nonce and order across restart. A smaller scan window cannot split a reservation. Wait for sufficient permission to resume the whole batch.
+
 A dedicated Pebble v2 instance per Executor, with its module Namespace isolated from dual-chain/network/tree instances, not sharing nodes or DA/Prover databases, and requiring no PostgreSQL/Redis/Kafka or distributed transactions. Single-write coordination and atomic conditional updates (Pebble WriteBatch is not a general-purpose CAS; lock/transaction coordination must ensure mutual exclusion for read-modify-write operations); multiple Workers prepare in parallel under a bounded budget, with continuous source submissions and serial processing of intra-domain Journals. The keys below are for logical illustration; precise sorting codes, Schema versions, and migration details remain to be finalized.
 
 | Namespace | Data |

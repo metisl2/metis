@@ -2,6 +2,7 @@ package genesis
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"math/big"
 
@@ -67,6 +68,15 @@ func (i *Image) checkBridgeBindings(dispatcher []byte, read func(common.Address,
 	}
 	if !matchesSettlement(a.L2Outbox, outboxSettlement) || !matchesSettlement(a.L2BridgeDispatcher, dispatcherSettlement) {
 		return errors.New("bridge settlement differs from manifest")
+	}
+	// Slot 2 packs pause, feeVersion and both limits, starting at the low byte.
+	// This checks only the Genesis baseline, including hashed-key state packages.
+	var limits common.Hash
+	limits[30] = 1
+	binary.BigEndian.PutUint64(limits[15:23], b.MaxTargetGas)
+	binary.BigEndian.PutUint64(limits[7:15], b.MaxDataBytes)
+	if read(a.L2Outbox, common.Hash{31: 2}) != limits {
+		return errors.New("L2Outbox initial pause, fee version or Generic limits differ from manifest")
 	}
 	// The packed tree word at Genesis contains only capacity, with zero count.
 	outbound, err := b.domain(i.manifest, i.origin, bridge.MetisToEthereum).Hash()
@@ -137,7 +147,7 @@ func (b GenericBridge) deployments(m Manifest, o origin) []deployment {
 }
 
 func (b GenericBridge) validate() error {
-	if b.L1METISToken == (common.Address{}) || b.Owner == (common.Address{}) || b.FixedFeeWei == nil || b.FixedFeeWei.Sign() < 0 || b.FixedFeeWei.BitLen() > 256 || b.L1OutboxInstanceID == (common.Hash{}) || b.L2OutboxInstanceID == (common.Hash{}) {
+	if b.MaxTargetGas == 0 || b.L1METISToken == (common.Address{}) || b.Owner == (common.Address{}) || b.FixedFeeWei == nil || b.FixedFeeWei.Sign() < 0 || b.FixedFeeWei.BitLen() > 256 || b.L1OutboxInstanceID == (common.Hash{}) || b.L2OutboxInstanceID == (common.Hash{}) {
 		return errors.New("invalid Generic bridge manifest")
 	}
 	if b.L1BridgeVersion != bridge.Version1 || b.L2BridgeVersion != bridge.Version1 {

@@ -29,6 +29,16 @@ contract L2Outbox is GenericOutbox, BusinessOwner {
     /// @param amountWei Amount received by the operations vault, including zero.
     event BridgeFeeCollected(bytes32 indexed messageId, uint256 amountWei);
 
+    /// @notice Records the new version and rates of the source fee schedule.
+    /// @param sourceDomain Domain selected when the schedule changed.
+    /// @param version New fee schedule version.
+    /// @param baseFee Base fee in wei.
+    /// @param bytePrice Fee in wei per canonical envelope byte.
+    /// @param gasPrice Fee in wei per billed service gas unit.
+    event FeeConfigUpdated(
+        bytes32 indexed sourceDomain, uint64 indexed version, uint256 baseFee, uint256 bytePrice, uint256 gasPrice
+    );
+
     AcceptedStorage.Route private settlement;
     DeploymentProof.Deployment private receiver;
 
@@ -61,7 +71,7 @@ contract L2Outbox is GenericOutbox, BusinessOwner {
         Config memory cfg,
         AcceptedStorage.Route memory route,
         DeploymentProof.Deployment memory target
-    ) GenericOutbox(descriptor, cfg.maxTargetGas, cfg.maxDataBytes) BusinessOwner(admin) {
+    ) GenericOutbox(descriptor) BusinessOwner(admin) {
         require(
             descriptor.direction == B.Direction.MetisToEthereum && route.network == descriptor.sourceNetworkInstanceId
                 && route.instance != 0 && route.deployment.account != address(0) && route.deployment.codeHash != 0
@@ -72,7 +82,8 @@ contract L2Outbox is GenericOutbox, BusinessOwner {
         receiver = target;
         genesisExecutionHeight = cfg.genesisE;
         _initializeTree(cfg.capacity);
-        _setFee(cfg.fixedFee, 0, 0);
+        _setGenericLimits(cfg.maxTargetGas, cfg.maxDataBytes);
+        _setFixedFee(cfg.fixedFee);
     }
 
     /// @dev Proof of the receiver deployment and its Generic or asset preparation slot.
@@ -142,10 +153,28 @@ contract L2Outbox is GenericOutbox, BusinessOwner {
         _enableAsset(domain, asset, version, bytes32(commitment));
     }
 
+    /// @notice Update both ceilings for new Generic messages without changing the fee version.
+    /// @param gasLimit Maximum gas requested at target entry, strictly positive.
+    /// @param dataLimit Maximum target calldata length in bytes, including any selector.
+    function setGenericLimits(uint64 gasLimit, uint64 dataLimit) external onlyOwner {
+        _setGenericLimits(gasLimit, dataLimit);
+    }
+
+    /// @dev Metis charges only the fixed native fee.
+    function _assetUnits() internal pure override returns (uint64) {
+        return 0;
+    }
+
     /// @notice As owner, set the fixed service fee and advance its version.
     /// @param fee Fixed fee in native METIS wei.
     function setFixedFee(uint256 fee) external onlyOwner {
+        _setFixedFee(fee);
+    }
+
+    /// @dev Preserve the Metis fixed fee and its event independently of the Ethereum schedule.
+    function _setFixedFee(uint256 fee) private {
         _setFee(fee, 0, 0);
+        emit FeeConfigUpdated(sourceDomain, feeVersion, fee, 0, 0);
     }
 
     /// @notice As owner, set whether new messages are paused.

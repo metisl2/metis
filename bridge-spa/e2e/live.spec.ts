@@ -313,7 +313,10 @@ test("browser transfers all fresh assets and generic calls through the persisten
     const tx = await confirm(page, sent);
     expect(tx.to).toBe(getAddress(from.outbox));
     const receipt = await source.waitForTransactionReceipt({ hash: tx.hash });
-    const messages = parseBridgeReceipt(receipt, from.outbox);
+    const messages = parseBridgeReceipt(receipt, from.outbox, {
+      direction,
+      domain: from.instance.domain,
+    });
     expect(messages).toHaveLength(1);
     const message = messages[0];
     expect(getAddress(message.sourceSender)).toBe(account.address);

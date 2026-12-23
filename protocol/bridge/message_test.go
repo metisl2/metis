@@ -55,6 +55,15 @@ func TestGenericVectors(t *testing.T) {
 			t.Fatalf("direction %d: %+v %v", i, ids, err)
 		}
 		checkRecordedDelivery(t, d.Direction, e, v.MessageID, v.Canonical)
+		wrong := e
+		wrong.SourceFee.ServiceGasUnits++
+		wire, err := messageArgs.Pack(wrong)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, _, err := DecodeGeneric(d, wire); err == nil {
+			t.Fatal("accepted wrong Generic units")
+		}
 		other := d
 		other.BridgeVersion = 2
 		if _, err := other.Hash(); err == nil {
@@ -77,7 +86,8 @@ func TestGenericVectors(t *testing.T) {
 
 func TestAssetVectors(t *testing.T) {
 	var cases []struct {
-		Canonical hexutil.Bytes
+		ServiceGasUnits uint64 `json:",string"`
+		Canonical       hexutil.Bytes
 		Commitments
 	}
 	data, err := os.ReadFile("../../spec/testvectors/bridge/asset.json")
@@ -92,21 +102,39 @@ func TestAssetVectors(t *testing.T) {
 	}
 	for i, v := range cases {
 		d := SourceDomain{SourceChainId: big.NewInt(1), SourceNetworkInstanceId: common.BigToHash(big.NewInt(2)), TargetChainId: big.NewInt(3), TargetNetworkInstanceId: common.BigToHash(big.NewInt(4)), OutboxInstanceId: common.BigToHash(big.NewInt(5)), BridgeVersion: 1, Direction: uint8(i)}
-		e, a, ids, err := DecodeAsset(d, v.Canonical, 50000)
-		if err != nil || ids != v.Commitments || a.MappingVersion != 3 || a.Amount.String() != "79228162514264337593543950337" || a.Direction != d.Direction {
+		e, a, ids, err := DecodeAsset(d, v.Canonical)
+		if err != nil || ids != v.Commitments || e.SourceFee.ServiceGasUnits != v.ServiceGasUnits || a.MappingVersion != 3 || a.Amount.String() != "79228162514264337593543950337" || a.Direction != d.Direction {
 			t.Fatalf("direction %d: %+v %v", i, ids, err)
 		}
 		checkRecordedDelivery(t, d.Direction, e, v.MessageID, v.Canonical)
 		if _, _, _, err := DecodeGeneric(d, v.Canonical); err == nil {
 			t.Fatal("asset accepted as a generic call")
 		}
-		if _, _, _, err := DecodeAsset(d, append(v.Canonical, 0), 50000); err == nil {
+		if _, _, _, err := DecodeAsset(d, append(v.Canonical, 0)); err == nil {
 			t.Fatal("accepted trailing bytes")
 		}
+		other := e
+		other.SourceFee.ServiceGasUnits++
+		wire, err := messageArgs.Pack(other)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _, changed, err := DecodeAsset(d, wire)
 		if d.Direction == EthereumToMetis {
-			if _, _, _, err := DecodeAsset(d, v.Canonical, 50001); err == nil {
-				t.Fatal("accepted wrong historical fee basis")
+			if err != nil || changed.MessageID == ids.MessageID || changed.Leaf == ids.Leaf || changed.SourceKey != ids.SourceKey {
+				t.Fatal("new source weight must bind a different message", err)
 			}
+		} else if err == nil {
+			t.Fatal("accepted M2E service units")
+		}
+		other = e
+		other.SourceFee.CanonicalMessageBytes++
+		wire, err = messageArgs.Pack(other)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, _, err := DecodeAsset(d, wire); err == nil {
+			t.Fatal("accepted wrong canonical length")
 		}
 		for _, alter := range []func(*AssetTransfer){
 			func(a *AssetTransfer) { a.Direction = 1 - a.Direction },
@@ -125,7 +153,7 @@ func TestAssetVectors(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, _, _, err := DecodeAsset(d, wire, 50000); err == nil || err.Error() != "invalid asset payload" {
+			if _, _, _, err := DecodeAsset(d, wire); err == nil || err.Error() != "invalid asset payload" {
 				t.Fatalf("bad asset accepted or wrong reason: %v", err)
 			}
 		}

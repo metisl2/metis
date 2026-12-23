@@ -159,14 +159,17 @@ pub fn decode_generic(
         action.abi_encode() == e.payload && action.target != Address::ZERO,
         "invalid generic payload"
     );
-    let ids = commitments(&e, raw, source.direction, action.targetGasLimit)?;
+    ensure!(
+        source.direction != 0 || e.sourceFee.serviceGasUnits == action.targetGasLimit,
+        "invalid generic fee units"
+    );
+    let ids = commitments(&e, raw, source.direction)?;
     Ok((e, action, ids))
 }
 
 pub fn decode_asset(
     source: &SourceDomain,
     raw: &[u8],
-    mapping_service_gas_units: u64,
 ) -> Result<(Envelope, AssetTransfer, Commitments)> {
     let e = decode_envelope(source, raw, 1)?;
     let asset = AssetTransfer::abi_decode_validate(&e.payload)?;
@@ -179,22 +182,18 @@ pub fn decode_asset(
             && asset.refundRecipient != Address::ZERO,
         "invalid asset payload"
     );
-    let ids = commitments(&e, raw, source.direction, mapping_service_gas_units)?;
+    let ids = commitments(&e, raw, source.direction)?;
     Ok((e, asset, ids))
 }
 
-fn commitments(e: &Envelope, raw: &[u8], direction: u8, units: u64) -> Result<Commitments> {
+fn commitments(e: &Envelope, raw: &[u8], direction: u8) -> Result<Commitments> {
     let domain = e.sourceDomain;
-    let basis = match direction {
-        0 => (u64::try_from(raw.len())?, units),
-        1 => (0, 0),
-        _ => anyhow::bail!("invalid bridge direction"),
-    };
     ensure!(
-        (
-            e.sourceFee.canonicalMessageBytes,
-            e.sourceFee.serviceGasUnits
-        ) == basis,
+        match direction {
+            0 => e.sourceFee.canonicalMessageBytes == u64::try_from(raw.len())?,
+            1 => e.sourceFee.canonicalMessageBytes == 0 && e.sourceFee.serviceGasUnits == 0,
+            _ => anyhow::bail!("invalid bridge direction"),
+        },
         "invalid bridge fee basis"
     );
     let payload = keccak256(

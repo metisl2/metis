@@ -362,6 +362,10 @@ Cross-entry mutual exclusion: Sends lock for coverage asset callbacks, fees, App
 <a id="sc-c"></a>
 ## Appendix C. ABI, Events, and Storage Layout
 
+For SC09–SC17 initialize the Hub proxy with `initialize(address,uint64,uint64,uint64,uint256,uint256,uint256,uint64,bytes32)` in Owner, capacity, maxTargetGas, maxDataBytes, base, byte, gas, asset units, receiver code hash order. L2 Genesis installs the two limits in Outbox storage. Verify the deployment inputs and read back both getters at initialization. Each source business Owner alone calls `setGenericLimits(uint64,uint64)`. Hub initialization and each update emit `GenericLimitsUpdated(uint64,uint64)`. Slot 2 packs sendingPaused, feeVersion and the two ceilings at byte offsets 0, 1, 9 and 17 from the low end.
+
+Install the four Hub rates together at version 1, including 50,000 initial asset units. Only the Hub business Owner may call `setFees(uint256,uint256,uint256,uint64)`. Read back `assetServiceGasUnits()` at slot 7 after receiverCodeHash. Verify `FeeConfigUpdated(bytes32 indexed sourceDomain,uint64 indexed version,uint256 baseFee,uint256 bytePrice,uint256 gasPrice,uint64 assetServiceGasUnits)` against all four getters. Verify the global version and quote across enabled versions. The 17-word ERC20Mapping ends with decimals, directions and l1Escrow. AssetRoute returns commitment, token, adapter, directions, l1Escrow and assetType. Rebuild Legacy approval leaves from the same descriptor and preserve controller and funding checks. Rebuild development deployments together. Changing a weight requires no mapping action.
+
 ### C.1 Interface and Complete Preimage
 
 The interfaces in the document are logical ABIs; binding is generated from frozen ABI JSON/Schema. The canonical bytes must be able to be recovered from real transactions/Receipts/Replays. The outer standard ABI and the inner canonical object are validated separately; non-canonical inner bytes are not accepted. The native request `request_data` and EIP-7685 type encoding are independent of the ordinary bridge ABI. The system call output should support deterministic replay, without relying on Solidity Event or RPC Trace.

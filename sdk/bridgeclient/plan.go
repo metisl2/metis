@@ -103,7 +103,6 @@ func splitRanges(input []Range, capacity uint64) ([]Range, error) {
 		return nil, errors.New("missing delivery ranges or Epoch capacity")
 	}
 	var out []Range
-	var messages uint64
 	for i, r := range input {
 		if r.Count == 0 || r.Count > math.MaxUint64-r.StartNonce {
 			return nil, errors.New("invalid source interval")
@@ -115,14 +114,13 @@ func splitRanges(input []Range, capacity uint64) ([]Range, error) {
 			return nil, errors.New("exact RootRef cannot span Epochs")
 		}
 		for r.Count > 0 {
-			if len(out) == bridge.MaxBatchRanges || messages == bridge.MaxBatchMessages {
+			if len(out) == bridge.MaxBatchRanges {
 				return nil, &SplitRequired{i, r.StartNonce}
 			}
-			n := min(r.Count, capacity-r.StartNonce%capacity, bridge.MaxBatchMessages-messages)
+			n := min(r.Count, capacity-r.StartNonce%capacity)
 			part := r
 			part.Count = n
 			out = append(out, part)
-			messages += n
 			r.Count -= n
 			r.StartNonce += n
 		}

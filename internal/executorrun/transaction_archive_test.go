@@ -425,7 +425,7 @@ func TestSignedBridgeArchive(t *testing.T) {
 		return result.Big()
 	}
 	if envelope.MessageType == bridge.AssetTransferKind {
-		_, asset, _, err := bridge.DecodeAsset(cfg.Source, raw, envelope.SourceFee.ServiceGasUnits)
+		_, asset, _, err := bridge.DecodeAsset(cfg.Source, raw)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -436,7 +436,7 @@ func TestSignedBridgeArchive(t *testing.T) {
 		principal, recipient, token = asset.Amount, asset.Recipient, info.Token
 		prior = balance(node.Head().ExecutionHash)
 	}
-	p := scheduler.Permission{CumulativeBudgetWei: big.NewInt(2e18), AcceptUnboundedDA: true, Authorization: common.HexToHash("0x01"), Expires: time.Now().Add(time.Hour), MaxNetworkFeeWei: big.NewInt(1e18), FeeCapWei: archived.GasFeeCap(), TipCapWei: archived.GasTipCap(), GasLimit: archived.Gas(), Tasks: []scheduler.Task{{AssetServiceGas: envelope.SourceFee.ServiceGasUnits, Call: scheduler.Prepared{To: cfg.Dispatcher, Data: archived.Data()}}}}
+	p := scheduler.Permission{CumulativeBudgetWei: big.NewInt(2e18), AcceptUnboundedDA: true, Authorization: common.HexToHash("0x01"), Expires: time.Now().Add(time.Hour), MaxNetworkFeeWei: big.NewInt(1e18), FeeCapWei: archived.GasFeeCap(), TipCapWei: archived.GasTipCap(), GasLimit: archived.Gas(), Tasks: []scheduler.Task{{Call: scheduler.Prepared{To: cfg.Dispatcher, Data: archived.Data()}}}}
 	write := archiveWriter(t)
 	// At the real pre-delivery CommonHead the full gas reservation alone
 	// fits this limit. Adding DA must keep the message unreserved and unsigned.
@@ -494,7 +494,7 @@ func TestSignedBridgeArchive(t *testing.T) {
 		if err = executionLoop(ctx, io.Discard, io.Discard, faultFile, permitFile, time.Second, time.Minute, true); err != nil {
 			t.Fatal(err)
 		}
-		msg, _, err := bridge.DecodeMessage(cfg.Source, raw, envelope.SourceFee.ServiceGasUnits)
+		msg, _, err := bridge.DecodeMessage(cfg.Source, raw)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -559,7 +559,7 @@ func TestSignedBridgeArchive(t *testing.T) {
 		t.Fatal(err)
 	}
 	stale := p
-	stale.Tasks = []scheduler.Task{{AssetServiceGas: envelope.SourceFee.ServiceGasUnits, Call: scheduler.Prepared{To: cfg.Dispatcher, Data: append(method.ID[:4:4], repacked...)}}}
+	stale.Tasks = []scheduler.Task{{Call: scheduler.Prepared{To: cfg.Dispatcher, Data: append(method.ID[:4:4], repacked...)}}}
 	if err = executionLoop(ctx, io.Discard, io.Discard, cfgFileForPolicy, write("stale-origin.json", stale), time.Second, time.Minute, true); err != nil {
 		t.Fatal(err)
 	}
@@ -1390,7 +1390,7 @@ func TestSignedBridgeArchive(t *testing.T) {
 				})
 			}
 		}
-		for _, bound := range []string{"bytes", "DA"} {
+		for _, bound := range []string{"bytes", "DA", "messages"} {
 			splitPool, url := newPool(t)
 			sc := cfg
 			sc.RPC = url
@@ -1400,9 +1400,13 @@ func TestSignedBridgeArchive(t *testing.T) {
 			idx.Queue = t.TempDir()
 			sc.Indexed = &idx
 			permit := p
-			if bound == "bytes" {
+			switch bound {
+			case "messages":
+				permit.MaxMessages = 1
+			case "bytes":
+				permit.MaxMessages = 0
 				permit.MaxCalldataBytes = uint64(len(archived.Data()) - 1)
-			} else {
+			case "DA":
 				permit.MaxNetworkFeeWei = new(big.Int).Sub(estimate.Required.ToInt(), big.NewInt(1))
 			}
 			// This archive starts with a proved no-code Generic at nonce zero.
@@ -1515,9 +1519,9 @@ func TestSignedBridgeArchive(t *testing.T) {
 			if err != nil || len(ready) != 1 {
 				t.Fatal("wrong number of submissions after splitting", bound, err)
 			}
-			messages, err := w.decodeCall(w.cfg.Source, scheduler.Prepared{To: cfg.Dispatcher, Data: ready[0].Data()}, envelope.SourceFee.ServiceGasUnits)
+			messages, err := w.decodeCall(w.cfg.Source, scheduler.Prepared{To: cfg.Dispatcher, Data: ready[0].Data()})
 			want := 1
-			if method.Sig == bridge.ExecuteMessagesSignature {
+			if method.Sig == bridge.ExecuteMessagesSignature && bound != "messages" {
 				want = 2
 			}
 			if err != nil || len(messages) != want {
@@ -1760,7 +1764,7 @@ func TestSignedBridgeArchive(t *testing.T) {
 			if err != nil || len(pending) != 1 || pending[0].Nonce() != archived.Nonce() || pending[0].Gas() != bump.GasLimit || pending[0].GasFeeCap().Cmp(bump.FeeCapWei) > 0 || pending[0].GasFeeCap().Cmp(archived.GasFeeCap()) <= 0 || pending[0].GasTipCap().Cmp(archived.GasTipCap()) <= 0 {
 				t.Fatal("expected the authorized same-nonce fee replacement", err)
 			}
-			replaced, err := w.decodeCall(w.cfg.Source, scheduler.Prepared{To: cfg.Dispatcher, Data: pending[0].Data()}, envelope.SourceFee.ServiceGasUnits)
+			replaced, err := w.decodeCall(w.cfg.Source, scheduler.Prepared{To: cfg.Dispatcher, Data: pending[0].Data()})
 			if err != nil || len(replaced) != len(raws) {
 				t.Fatal("replacement did not preserve the complete batch", err)
 			}
@@ -2509,7 +2513,7 @@ func TestSignedBridgeArchive(t *testing.T) {
 	if mixed {
 		terminal := p
 		terminal.Indexed = false
-		terminal.Tasks = []scheduler.Task{{AssetServiceGas: envelope.SourceFee.ServiceGasUnits, Call: scheduler.Prepared{To: cfg.Dispatcher, Data: archived.Data()}}}
+		terminal.Tasks = []scheduler.Task{{Call: scheduler.Prepared{To: cfg.Dispatcher, Data: archived.Data()}}}
 		w.permit = write("terminal.json", terminal)
 		nonce, err := client.NonceAtHash(ctx, sender, view.Block.Hash())
 		if err != nil {

@@ -42,13 +42,15 @@ export type BridgeTx = { to: Address; value: bigint; data: Hex };
 const outboxABI = parseAbi([
   "struct Fee {uint64 feeVersion; uint256 amountWei; uint64 canonicalMessageBytes; uint64 serviceGasUnits;}",
   "function quoteAssetFee(bytes32 asset,uint32 version) view returns (bytes32 domain,bytes32 mappingCommitment,Fee fee)",
+  "function maxTargetGas() view returns (uint64)",
+  "function maxDataBytes() view returns (uint64)",
   "function sendingPaused() view returns (bool)",
   "function sendAsset(bytes32 asset,uint32 version,uint256 amount,address recipient,address refundRecipient,bytes32 expectedDomain,uint64 expectedVersion) payable returns (bytes32)",
   "function quoteGenericFee(address target,bytes data,uint64 gasLimit) view returns (bytes32 domain,uint256 fee,uint64 version,uint64 canonicalMessageBytes,uint64 serviceGasUnits)",
   "function sendGeneric(address target,bytes data,uint64 gasLimit,bytes32 expectedDomain,uint64 expectedVersion) payable returns (bytes32)",
 ]);
 export const assetRouteABI = parseAbi([
-  "struct Route {bytes32 commitment; address token; address adapter; uint64 serviceGasUnits; uint8 directions; address l1Escrow; uint8 assetType;}",
+  "struct Route {bytes32 commitment; address token; address adapter; uint8 directions; address l1Escrow; uint8 assetType;}",
   "function route(bytes32 asset,uint32 version) view returns (Route)",
   "function checkedRoute((bytes32 assetId,uint32 mappingVersion,uint8 direction,uint256 amount,address recipient,address refundRecipient) asset) view returns (Route)",
 ]);
@@ -203,12 +205,39 @@ export async function prepareAssetSend(
   };
 }
 
+export async function readGenericLimits(client: PublicClient, address: Address, blockHash: Hash) {
+  const fixed = { address, abi: outboxABI, blockHash, requireCanonical: true } as const;
+  const [maxTargetGas, maxDataBytes] = await Promise.all([
+    client.readContract({ ...fixed, functionName: "maxTargetGas" }),
+    client.readContract({ ...fixed, functionName: "maxDataBytes" }),
+  ]);
+  return { maxTargetGas, maxDataBytes };
+}
+
+export type GenericLimits = Awaited<ReturnType<typeof readGenericLimits>>;
+
+export class GenericLimitExceeded extends Error {
+  readonly limits: GenericLimits;
+  constructor(limits: GenericLimits) {
+    super(
+      `Generic limit exceeded. Maximum target gas ${limits.maxTargetGas}, calldata ${limits.maxDataBytes} bytes`,
+    );
+    this.limits = limits;
+  }
+}
+
 export async function prepareGenericSend(
   client: PublicClient,
   input: { outbox: Address; target: Address; data: Hex; targetGasLimit: bigint },
 ) {
   const args = [input.target, input.data, input.targetGasLimit] as const;
   const { hash: blockHash } = await client.getBlock();
+  const limits = await readGenericLimits(client, input.outbox, blockHash);
+  if (
+    input.targetGasLimit > limits.maxTargetGas ||
+    BigInt((input.data.length - 2) / 2) > limits.maxDataBytes
+  )
+    throw new GenericLimitExceeded(limits);
   const [[domain, fee, feeVersion, canonicalMessageBytes, serviceGasUnits], paused] =
     await Promise.all([
       client.readContract({
@@ -231,12 +260,33 @@ export async function prepareGenericSend(
       args: [...args, domain, feeVersion],
     }),
   };
-  return { transaction, domain, fee, feeVersion, canonicalMessageBytes, serviceGasUnits };
+  return {
+    transaction,
+    domain,
+    fee,
+    feeVersion,
+    canonicalMessageBytes,
+    serviceGasUnits,
+    ...limits,
+  };
 }
 
-export function parseWalletMessage(envelope: Hex) {
+type MessageSource = { direction: Direction; domain: Hash };
+
+/** A raw parse has no source authority. Supply the approved route to check the fee basis. */
+export function parseWalletMessage(envelope: Hex, source?: MessageSource) {
   const decoded = bridgeEnvelope(envelope);
   const [sourceDomain, sourceNonce, sourceSender, kind, fee, payload] = decoded;
+  if (source) {
+    if (sourceDomain !== source.domain) throw Error("Source domain differs from original Envelope");
+    if (sourceSender === zeroAddress) throw Error("invalid source sender");
+    if (
+      source.direction === "e2m"
+        ? fee.canonicalMessageBytes !== BigInt((envelope.length - 2) / 2)
+        : fee.canonicalMessageBytes !== 0n || fee.serviceGasUnits !== 0n
+    )
+      throw Error("invalid bridge fee basis");
+  }
   const base = {
     messageID: messageIdentity(...decoded),
     envelope,
@@ -247,7 +297,16 @@ export function parseWalletMessage(envelope: Hex) {
   };
   if (kind === assetKind) {
     const [asset] = decodeAbiParameters(assetType, payload);
-    if (encodeAbiParameters(assetType, [asset]) !== payload || asset.direction > 1)
+    if (
+      encodeAbiParameters(assetType, [asset]) !== payload ||
+      asset.direction > 1 ||
+      (source &&
+        (asset.direction !== (source.direction === "e2m" ? 0 : 1) ||
+          asset.assetId === zeroHash ||
+          asset.amount === 0n ||
+          asset.recipient === zeroAddress ||
+          asset.refundRecipient === zeroAddress))
+    )
       throw Error("invalid asset payload");
     return { ...base, kind: "asset" as const, asset };
   }
@@ -256,17 +315,36 @@ export function parseWalletMessage(envelope: Hex) {
     if (encodeAbiParameters(actionType, generic) !== payload)
       throw Error("invalid generic payload");
     const [{ target, data, targetGasLimit }] = generic;
+    if (source && target === zeroAddress) throw Error("invalid generic target");
+    if (source?.direction === "e2m" && fee.serviceGasUnits !== targetGasLimit)
+      throw Error("invalid Generic fee units");
     return { ...base, kind: "generic" as const, generic: { target, data, targetGasLimit } };
   }
   throw Error("unknown bridge message kind");
 }
 export type WalletMessage = ReturnType<typeof parseWalletMessage>;
 
+/** Bind the indexed MessageAppended fields to the original source bytes. */
+export function parseAppendedMessage(
+  args: { messageID: Hash; sourceDomain: Hash; sourceNonce: bigint; envelope: Hex },
+  source?: MessageSource,
+) {
+  const message = parseWalletMessage(args.envelope, source);
+  if (
+    message.messageID !== args.messageID ||
+    message.sourceDomain !== args.sourceDomain ||
+    message.sourceNonce !== args.sourceNonce
+  )
+    throw Error("source event differs from canonical envelope");
+  return message;
+}
+
 export function parseBridgeReceipt(
   receipt: Pick<TransactionReceipt, "status"> & {
     logs: readonly Pick<Log, "address" | "topics" | "data">[];
   },
   outbox: Address,
+  source?: MessageSource,
 ): WalletMessage[] {
   if (receipt.status !== "success") throw Error("source transaction reverted");
   return receipt.logs
@@ -277,14 +355,7 @@ export function parseBridgeReceipt(
         topics: log.topics,
         data: log.data,
       });
-      const message = parseWalletMessage(args.envelope);
-      if (
-        message.messageID !== args.messageID ||
-        message.sourceDomain !== args.sourceDomain ||
-        message.sourceNonce !== args.sourceNonce
-      )
-        throw Error("source event differs from canonical envelope");
-      return message;
+      return parseAppendedMessage(args, source);
     });
 }
 

@@ -396,7 +396,7 @@ func checkExecutorDelivery(t *testing.T, work, url string) {
 			t.Fatal("wrong per-message outcome or fees", settled)
 		}
 		if retired {
-			checkRetiredPrincipal(t, work, client, cfg, raw, envelope, r)
+			checkRetiredPrincipal(t, work, client, cfg, raw, r)
 		}
 		total.Add(total, envelope.SourceFee.AmountWei)
 		results = append(results, settled)
@@ -425,9 +425,9 @@ func checkExecutorDelivery(t *testing.T, work, url string) {
 
 // Exercise both workers in one process while the proof worker's source rejects
 // reads. The caller checks the independent transaction in the real public pool.
-func checkRetiredPrincipal(t *testing.T, work string, c *ethclient.Client, cfg scheduler.Configuration, raw []byte, env bridge.Envelope, r txmanager.Record) {
+func checkRetiredPrincipal(t *testing.T, work string, c *ethclient.Client, cfg scheduler.Configuration, raw []byte, r txmanager.Record) {
 	t.Helper()
-	_, asset, _, err := bridge.DecodeAsset(cfg.Source, raw, env.SourceFee.ServiceGasUnits)
+	_, asset, _, err := bridge.DecodeAsset(cfg.Source, raw)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -527,7 +527,7 @@ func submitDuringProofOutage(t *testing.T, work string) {
 		LastError   string
 	}](filepath.Join(work, "executor-nonce.status.json"))
 	if err != nil || account.LastError != "" || account.Height == nil || account.NextNonce == nil || account.Pending == nil || len(account.Pending.Versions) != 1 {
-		t.Fatalf("missing pending version during proof outage: %+v %v", account, err)
+		t.Fatalf("missing pending version during proof outage: %+v %v, executor output: %s", account, err, output)
 	}
 	exposure := account.Pending.Versions[0].Reservation
 	if exposure == nil || exposure.DAExposure != txmanager.UnboundedDA || exposure.OperatingTotalWei == nil || exposure.OperatingTotalWei.Sign() <= 0 || exposure.OperatingTotalWei.String() != account.ReservedWei {

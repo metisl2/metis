@@ -140,10 +140,11 @@ export function genericCommitments(source: BridgeSource, message: GenericMessage
 export function assetCommitments(
   source: BridgeSource,
   message: AssetMessage,
-  mappingServiceGasUnits: bigint,
+  serviceGasUnits: bigint,
 ) {
+  if (source.direction === 1 && serviceGasUnits !== 0n) throw Error("invalid fixed fee units");
   const payload = encodeAbiParameters(assetType, [{ ...message, direction: source.direction }]);
-  return commitments(source, message, assetKind, payload, mappingServiceGasUnits);
+  return commitments(source, message, assetKind, payload, serviceGasUnits);
 }
 
 function commitments(

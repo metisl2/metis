@@ -46,16 +46,14 @@ struct ERC20Mapping {
     bytes32 l2AdapterCode;
     uint8 decimals;
     uint8 directions;
-    uint64 serviceGasUnits;
     address l1Escrow;
 }
 
-/// @dev Local projection of the shared mapping, including custody token, adapter and fee policy.
+/// @dev Local projection of the shared mapping, including custody token, adapter and directions.
 struct AssetRoute {
     bytes32 commitment;
     address token;
     address adapter;
-    uint64 serviceGasUnits;
     uint8 directions;
     address l1Escrow;
     uint8 assetType;
@@ -255,8 +253,7 @@ contract AssetMappingRegistry is Ownable2StepUpgradeable {
         commitment = migrationApproval == 0
             ? keccak256(abi.encode(domain, m))
             : keccak256(abi.encode(domain, m, migrationApproval));
-        routes[m.assetId][m.version] =
-            AssetRoute(commitment, token, adapter, m.serviceGasUnits, m.directions, m.l1Escrow, m.assetType);
+        routes[m.assetId][m.version] = AssetRoute(commitment, token, adapter, m.directions, m.l1Escrow, m.assetType);
         latestVersion[m.assetId] = m.version;
         emit AssetMappingRegistered(m.assetId, m.version, commitment, m);
     }

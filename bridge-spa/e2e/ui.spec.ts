@@ -4,6 +4,7 @@ import {
   decodeAbiParameters,
   encodeAbiParameters,
   encodeEventTopics,
+  keccak256,
   parseAbiParameters,
   slice,
   toFunctionSelector,
@@ -255,6 +256,9 @@ test("re-quotes Generic on changed tariff, verifies wallet genesis, then saves t
 }) => {
   const txHash = h(111),
     account = addr(11);
+  let maxTargetGas = 160000,
+    maxDataBytes = 4096;
+  let height = 3;
   let feeVersion = 1,
     pauseAfterSimulation = false,
     sendingPaused = false,
@@ -266,6 +270,8 @@ test("re-quotes Generic on changed tariff, verifies wallet genesis, then saves t
   await page.route("**/rpc/*", (route) => {
     const { id, method, params } = route.request().postDataJSON();
     const chain = Number(new URL(route.request().url()).pathname.split("/").pop());
+    const latest = h(100 + height);
+    const fixed = { blockHash: latest, requireCanonical: true };
     let result: unknown;
     switch (method) {
       case "eth_chainId":
@@ -273,13 +279,8 @@ test("re-quotes Generic on changed tariff, verifies wallet genesis, then saves t
         break;
       case "eth_getBlockByNumber":
         result = {
-          number: "0x0",
-          hash:
-            params[0] === "0x2"
-              ? h(71)
-              : params[0] === "latest" && sendingPaused
-                ? h(73)
-                : h(chain),
+          number: params[0] === "latest" ? toHex(height) : params[0],
+          hash: params[0] === "0x2" ? h(71) : params[0] === "latest" ? latest : h(chain),
           transactions: [],
           baseFeePerGas: "0x1",
         };
@@ -294,24 +295,35 @@ test("re-quotes Generic on changed tariff, verifies wallet genesis, then saves t
         result = "0x0";
         break;
       case "eth_call":
-        if (params[0].data === toFunctionSelector("sendingPaused()"))
+        if (params[0].data === toFunctionSelector("sendingPaused()")) {
+          expect(params[1]).toEqual(fixed);
           result = h(sendingPaused ? 1 : 0);
-        else if (
+        } else if (
           params[0].data.startsWith(
             toFunctionSelector("sendGeneric(address,bytes,uint64,bytes32,uint64)"),
           )
         ) {
-          if (pauseAfterSimulation) sendingPaused = true;
+          if (pauseAfterSimulation) {
+            height++;
+            sendingPaused = true;
+          }
           result = "0x";
-        } else if (params[0].data === toFunctionSelector("maxTargetGas()")) {
-          expect(chain).toBe(config.l1.chainId);
+        } else if (
+          params[0].data === toFunctionSelector("maxTargetGas()") ||
+          params[0].data === toFunctionSelector("maxDataBytes()")
+        ) {
           expect(params[0].to).toBe(config.l1.outbox);
-          result = toHex(160000, { size: 32 });
+          expect(params[1]).toEqual(fixed);
+          result = toHex(
+            params[0].data === toFunctionSelector("maxTargetGas()") ? maxTargetGas : maxDataBytes,
+            { size: 32 },
+          );
         } else if (
           params[0].data.startsWith(toFunctionSelector("quoteGenericFee(address,bytes,uint64)"))
         ) {
           expect(chain).toBe(config.l1.chainId);
           expect(params[0].to).toBe(config.l1.outbox);
+          expect(params[1]).toEqual(fixed);
           const [target, data, gas] = decodeAbiParameters(
             parseAbiParameters("address,bytes,uint64"),
             slice(params[0].data, 4),
@@ -441,11 +453,32 @@ test("re-quotes Generic on changed tariff, verifies wallet genesis, then saves t
   await page.getByLabel("Target execution gas").fill("160001");
   await expect(page.getByRole("alert")).toContainText("exceeds the source Outbox maximum");
   await expect(review).toBeDisabled();
+  height++;
+  maxTargetGas = 170000;
+  maxDataBytes = 2;
+  await page.getByRole("button", { name: "Refresh quote" }).click();
+  await expect(page.getByRole("alert")).toContainText("Calldata exceeds");
+  await expect(page.getByText("Call data · 3 bytes")).toBeVisible();
+  height++;
+  maxDataBytes = 3;
+  await page.getByRole("button", { name: "Refresh quote" }).click();
+  await expect(page.getByText("Quoted service fee · 0.000000000000160002 ETH")).toBeVisible();
   await page.getByLabel("Target execution gas").fill("90000");
   await expect(page.getByText("Quoted service fee · 0.000000000000090001 ETH")).toBeVisible();
   await page.getByRole("button", { name: "Review transaction" }).click();
   const confirm = page.getByRole("button", { name: "Confirm in wallet" });
   await expect(confirm).toBeVisible();
+  height++;
+  maxDataBytes = 0;
+  await confirm.click();
+  await expect(page.getByRole("alert")).toContainText("Generic limit exceeded");
+  await expect(page.getByText("Transaction data")).toHaveCount(0);
+  expect(await page.evaluate(() => sessionStorage.getItem("sent"))).toBeNull();
+  height++;
+  maxDataBytes = 5;
+  await page.getByRole("button", { name: "Retry simulation" }).click();
+  await expect(confirm).toBeVisible();
+  height++;
   feeVersion = 2;
   await confirm.click();
   await expect(page.getByRole("alert")).toContainText("Quote changed");
@@ -460,6 +493,7 @@ test("re-quotes Generic on changed tariff, verifies wallet genesis, then saves t
   await expect(page.getByRole("alert")).toContainText("Bridge sending is paused");
   expect(await page.evaluate(() => sessionStorage.getItem("rejected-signature"))).toBeNull();
   pauseAfterSimulation = false;
+  height++;
   sendingPaused = false;
   await confirm.click();
   await expect(page.getByRole("alert")).toContainText("rejected");
@@ -476,6 +510,102 @@ test("re-quotes Generic on changed tariff, verifies wallet genesis, then saves t
   await page.reload();
   await expect(page.getByText("Target call failed permanently")).toBeVisible();
   await expect(page.getByRole("button", { name: "Refund principal" })).toHaveCount(0);
+});
+
+test("manual ABI bytes and late quotes stay with their source deployment", async ({ page }) => {
+  const second = {
+    ...config,
+    name: "Other deployment",
+    proof: { ...config.proof, instance: h(17) },
+    l1: { ...config.l1, outbox: addr(44) },
+    l2: { ...config.l2, outbox: addr(45) },
+  };
+  await page.route("**/bridge-config.json", (route) =>
+    route.fulfill({ json: { pairs: [config, second] } }),
+  );
+  let ceiling = 35;
+  let quoted!: () => void, proceed!: () => void, finished!: () => void;
+  const started = new Promise<void>((resolve) => {
+    quoted = resolve;
+  });
+  const delayed = new Promise<void>((resolve) => {
+    proceed = resolve;
+  });
+  const replied = new Promise<void>((resolve) => {
+    finished = resolve;
+  });
+  await page.route("**/rpc/*", async (route) => {
+    const { id, method, params } = route.request().postDataJSON();
+    const chain = Number(route.request().url().split("/").pop());
+    const height = chain === 1 && ceiling === 36 ? 2 : 1;
+    const hash = h(chain * 100 + height);
+    let result: unknown;
+    let pending = false;
+    if (method === "eth_chainId") result = toHex(chain);
+    else if (method === "eth_getBlockByNumber")
+      result =
+        params[0] === "0x0"
+          ? { number: "0x0", hash: h(chain), transactions: [] }
+          : { number: toHex(height), hash, transactions: [] };
+    else if (method === "eth_call") {
+      expect(params[1]).toEqual({ blockHash: hash, requireCanonical: true });
+      const { to, data } = params[0];
+      const other = [addr(44), addr(45)].includes(to.toLowerCase());
+      if (data === toFunctionSelector("maxDataBytes()"))
+        result = h(other ? 12 : chain === 1 ? ceiling : 0);
+      else if (data === toFunctionSelector("maxTargetGas()"))
+        result = h(other ? 20 : chain === 1 ? 160000 : 90);
+      else if (data === toFunctionSelector("sendingPaused()")) result = h(0);
+      else if (data.startsWith(toFunctionSelector("quoteGenericFee(address,bytes,uint64)"))) {
+        const [, bytes] = decodeAbiParameters(
+          parseAbiParameters("address,bytes,uint64"),
+          slice(data, 4),
+        );
+        expect(bytes).toBe(toFunctionSelector("set(uint256)") + h(42).slice(2));
+        quoted();
+        await delayed;
+        pending = true;
+        result = encodeAbiParameters(parseAbiParameters("bytes32,uint256,uint64,uint64,uint64"), [
+          instance.domain,
+          111n,
+          1n,
+          576n,
+          1n,
+        ]);
+      }
+    }
+    await route.fulfill({ json: { jsonrpc: "2.0", id, result } });
+    if (pending) finished();
+  });
+  await page.goto("/");
+  await page.getByRole("button", { name: "Messages", exact: true }).click();
+  await page.getByLabel("Target contract").fill(addr(17));
+  await page.getByRole("button", { name: "ABI", exact: true }).click();
+  await page.getByLabel("Contract ABI (JSON)").fill(
+    JSON.stringify([
+      {
+        type: "function",
+        name: "set",
+        inputs: [{ type: "uint256", name: "value" }],
+        outputs: [],
+      },
+    ]),
+  );
+  await page.getByLabel("value · uint256").fill("42");
+  await page.getByLabel("Target execution gas").fill("1");
+  await expect(page.getByText("Call data · 36 bytes")).toBeVisible();
+  await expect(page.getByRole("alert")).toContainText("Calldata exceeds");
+  ceiling = 36;
+  await page.getByRole("button", { name: "Refresh quote" }).click();
+  await started;
+  await page.getByRole("button", { name: "Withdraw", exact: true }).click();
+  await expect(page.getByText("Source Outbox maximum · 90 gas · 0 bytes")).toBeVisible();
+  await page.getByLabel("Deployment", { exact: true }).selectOption({ label: "Other deployment" });
+  await expect(page.getByText("Source Outbox maximum · 20 gas · 12 bytes")).toBeVisible();
+  proceed();
+  await replied;
+  await expect(page.getByText("Source Outbox maximum · 20 gas · 12 bytes")).toBeVisible();
+  await expect(page.getByText(/Quoted service fee/)).toHaveCount(0);
 });
 
 test("ABI lookup uses the destination chain and a late response cannot replace manually entered calldata", async ({
@@ -517,6 +647,7 @@ test("ABI lookup uses the destination chain and a late response cannot replace m
   await page.getByRole("button", { name: "ABI", exact: true }).click();
   await page.getByRole("button", { name: "Fetch verified ABI" }).click();
   await expect(page.getByRole("combobox", { name: /Function/ })).toHaveValue("0");
+  await expect(page.getByText("Call data · 4 bytes")).toBeVisible();
   await page.getByRole("button", { name: "Hex", exact: true }).click();
   await expect(page.getByLabel("Calldata")).toHaveValue("0x313ce567");
   await page.getByRole("button", { name: "ABI", exact: true }).click();
@@ -537,7 +668,13 @@ async function installBridgeWallet(page: Page, account: string) {
   await page.addInitScript(
     ({ account, genesis, tx, retry }) => {
       const provider = {
-        request: async ({ method, params }: { method: string; params?: { data: string }[] }) => {
+        request: async ({
+          method,
+          params,
+        }: {
+          method: string;
+          params?: { data: string; value: string }[];
+        }) => {
           if (method === "eth_accounts" || method === "eth_requestAccounts") return [account];
           if (method === "eth_chainId") return "0x1";
           if (method === "eth_getBlockByNumber")
@@ -545,6 +682,7 @@ async function installBridgeWallet(page: Page, account: string) {
           if (method === "eth_sendTransaction") {
             const next = sessionStorage.getItem("signedTransaction") ? retry : tx;
             sessionStorage.setItem("signedTransaction", params![0].data);
+            sessionStorage.setItem("signedValue", params![0].value);
             return next;
           }
           throw Error(method);
@@ -969,3 +1107,152 @@ for (const replaced of [true, false])
       await expect(page.getByText("Transaction no longer canonical")).toHaveCount(2);
     },
   );
+
+test("review a changed deposit behind an unchanged approval, then quote at the approval block", async ({
+  page,
+}) => {
+  const account = addr(10),
+    token = addr(50),
+    commitment = h(33);
+  const asset = { assetId: h(27), version: 1, symbol: "UNIT" };
+  const enabled = keccak256(
+    encodeAbiParameters(parseAbiParameters("bytes32,bytes32,bytes32,uint32"), [
+      keccak256(toHex("METIS_ASSET_SEND_ENABLED_V1")),
+      instance.domain,
+      asset.assetId,
+      asset.version,
+    ]),
+  );
+  const approve = toFunctionSelector("approve(address,uint256)");
+  const send = toFunctionSelector(
+    "sendAsset(bytes32,uint32,uint256,address,address,bytes32,uint64)",
+  );
+  // Blocks 1 and 2 have zero gas price. The weight update changes only the fee version in sendAsset.
+  let height = 1;
+  const { receipt } = assetReceipt(vectors[0], h(73), account);
+  await page.route("**/bridge-config.json", (route) =>
+    route.fulfill({ json: { pairs: [{ ...config, assets: [asset] }] } }),
+  );
+  await page.route("**/rpc/*", (route) => {
+    const { id, method, params } = route.request().postDataJSON();
+    const chain = Number(route.request().url().split("/").pop());
+    const fixed = { blockHash: h(90 + height), requireCanonical: true };
+    let result: unknown;
+    switch (method) {
+      case "eth_chainId":
+        result = toHex(chain);
+        break;
+      case "eth_getBlockByNumber":
+        result =
+          params[0] === "0x0"
+            ? { number: "0x0", hash: h(chain), transactions: [] }
+            : {
+                number: toHex(height),
+                hash: fixed.blockHash,
+                transactions: [],
+                baseFeePerGas: "0x1",
+              };
+        break;
+      case "eth_getStorageAt":
+        expect(params[2]).toEqual(fixed);
+        result = params[1] === enabled ? commitment : h(0);
+        break;
+      case "eth_call": {
+        const selector = params[0].data.slice(0, 10);
+        if (selector === toFunctionSelector("decimals()")) result = h(0);
+        else if (selector === approve || selector === send) result = h(1);
+        else {
+          if (selector !== toFunctionSelector("route(bytes32,uint32)"))
+            expect(params[1]).toEqual(fixed);
+          switch (selector) {
+            case toFunctionSelector("sendingPaused()"):
+              result = h(0);
+              break;
+            case toFunctionSelector("allowance(address,address)"):
+              result = h(height === 3 ? 51 : 0);
+              break;
+            case toFunctionSelector("quoteAssetFee(bytes32,uint32)"):
+              result = encodeAbiParameters(
+                parseAbiParameters("bytes32,bytes32,uint64,uint256,uint64,uint64"),
+                [
+                  instance.domain,
+                  commitment,
+                  BigInt(height),
+                  height === 3 ? 60545n : 545n,
+                  544n,
+                  height === 1 ? 50000n : 60000n,
+                ],
+              );
+              break;
+            case toFunctionSelector("route(bytes32,uint32)"):
+            case toFunctionSelector("checkedRoute((bytes32,uint32,uint8,uint256,address,address))"):
+              result = encodeAbiParameters(
+                parseAbiParameters("bytes32,address,address,uint8,address,uint8"),
+                [commitment, token, addr(7), 3, config.escrow, 1],
+              );
+              break;
+            default:
+              throw Error(selector);
+          }
+        }
+        break;
+      }
+      case "eth_maxPriorityFeePerGas":
+        result = "0x1";
+        break;
+      case "eth_estimateGas":
+        result = "0x12345";
+        break;
+      case "eth_blockNumber":
+        result = toHex(height);
+        break;
+      case "eth_getTransactionReceipt":
+        if (params[0] === h(73)) {
+          height = 3;
+          result = { ...receipt, to: token, blockNumber: "0x3", blockHash: h(93), logs: [] };
+        } else result = null;
+        break;
+      case "eth_getTransactionByHash":
+        result = null;
+        break;
+      default:
+        throw Error(method);
+    }
+    return route.fulfill({ json: { jsonrpc: "2.0", id, result } });
+  });
+  await installBridgeWallet(page, account);
+  await page.goto("/");
+  const button = (name: string) => page.getByRole("button", { name, exact: true });
+  const signed = () => page.evaluate(() => sessionStorage.getItem("signedTransaction"));
+  await button("Connect wallet").first().click();
+  await button("Bridge wallet").click();
+  await page.getByLabel("Amount", { exact: true }).fill("51");
+  await button("Review transaction").click();
+  const confirm = button("Confirm in wallet");
+  await expect(confirm).toBeVisible();
+  await expect(page.getByText("Approve exact amount")).toBeVisible();
+  height = 2;
+  await confirm.click();
+  await expect(page.getByRole("alert")).toContainText("Quote changed");
+  expect(await signed()).toBeNull();
+  await confirm.click();
+  await expect(page.getByText(/Allowance confirmed/)).toBeVisible();
+  expect(await signed()).toBe(
+    approve +
+      encodeAbiParameters(parseAbiParameters("address,uint256"), [config.escrow, 51n]).slice(2),
+  );
+  await button("Review transaction").click();
+  await expect(page.getByRole("dialog")).toContainText("0.000000000000060545 ETH");
+  await expect(page.getByText("Approve exact amount")).toHaveCount(0);
+  await confirm.click();
+  await expect
+    .poll(signed)
+    .toBe(
+      send +
+        encodeAbiParameters(
+          parseAbiParameters("bytes32,uint32,uint256,address,address,bytes32,uint64"),
+          [asset.assetId, 1, 51n, account, account, instance.domain, 3n],
+        ).slice(2),
+    );
+  expect(await page.evaluate(() => sessionStorage.getItem("signedValue"))).toBe(toHex(60545));
+});

@@ -41,7 +41,7 @@ function descriptorDomain(d) {
     word(d.direction),
   );
 }
-function envelope(d, m, mappingServiceGasUnits) {
+function envelope(d, m, serviceGasUnits) {
   const sourceDomain = descriptorDomain(d);
   const payload = m.assetId
     ? encode(
@@ -67,7 +67,7 @@ function envelope(d, m, mappingServiceGasUnits) {
     ]);
   if (d.direction === 0) {
     fee[2] = BigInt((pack().length - 2) / 2);
-    fee[3] = BigInt(mappingServiceGasUnits ?? m.targetGasLimit);
+    fee[3] = BigInt(serviceGasUnits ?? m.targetGasLimit);
   }
   const canonical = pack();
   const payloadHash = keccak256(
@@ -111,12 +111,12 @@ function vector(direction, asset) {
         refundRecipient: address(12),
       }
     : { ...sender, target: address(11), data: "0xaabbcc", targetGasLimit: "65537" };
-  const mappingServiceGasUnits = asset ? "50000" : undefined;
+  const serviceGasUnits = asset ? (direction === 0 ? "50000" : "0") : undefined;
   return {
     descriptor,
     message,
-    mappingServiceGasUnits,
-    ...envelope(descriptor, message, mappingServiceGasUnits),
+    serviceGasUnits,
+    ...envelope(descriptor, message, serviceGasUnits),
   };
 }
 function discovery(work) {

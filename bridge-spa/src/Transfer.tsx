@@ -5,7 +5,6 @@ import {
   getAddress,
   isAddress,
   isHex,
-  parseAbi,
   parseUnits,
   type Address,
   type Hash,
@@ -14,6 +13,9 @@ import {
   prepareAssetSend,
   prepareGenericSend,
   readSendingPaused,
+  readGenericLimits,
+  GenericLimitExceeded,
+  type GenericLimits,
   type Direction,
 } from "@metisl2/sdk/wallet";
 import { deploymentKey, type Pair } from "./config";
@@ -23,8 +25,6 @@ import { Generic } from "./Generic";
 import { Button } from "./ui/button";
 import type { Injected } from "./wallet";
 import { description, type HistoryItem, type Translate } from "./shared";
-
-const gasLimitABI = parseAbi(["function maxTargetGas() view returns (uint64)"]);
 
 function parseAmount(input: string, decimals: number) {
   if (!/^\d+(\.\d+)?$/.test(input) || (input.split(".")[1]?.length ?? 0) > decimals)
@@ -84,18 +84,20 @@ export function Transfer({
     [error, setError] = useState("");
   const [approved, setApproved] = useState(false);
   const [check, setCheck] = useState<{ decimals: number; commitment: Hash }>();
-  const [maxGas, setMaxGas] = useState<bigint>();
+  const [limits, setLimits] = useState<GenericLimits>();
   const [quote, setQuote] = useState<{ fee: bigint } | { error: string }>();
   const budget = /^\d+$/.test(draft.gas ?? "") ? BigInt(draft.gas) : undefined;
   const target = draft.target && isAddress(draft.target) ? getAddress(draft.target) : undefined;
   const targetError = t("Check the target address or its checksum.", "请核对目标地址或其校验和。");
-  const overLimit = maxGas !== undefined && budget !== undefined && budget > maxGas;
+  const bytes = isHex(data) && data.length % 2 === 0 ? BigInt((data.length - 2) / 2) : undefined;
+  const overGas = limits && budget !== undefined && budget > limits.maxTargetGas;
+  const overData = limits && bytes !== undefined && bytes > limits.maxDataBytes;
   const [loading, setLoading] = useState(true);
   const [refresh, setRefresh] = useState(0);
   useEffect(() => {
     let current = true;
     setCheck(undefined);
-    setMaxGas(undefined);
+    setLimits(undefined);
     setError("");
     setLoading(true);
     (async () => {
@@ -105,12 +107,9 @@ export function Transfer({
         const value = await inspectAsset(pair, r, asset);
         if (current) setCheck(value);
       } else {
-        const limit = await r.source.readContract({
-          address: r.from.outbox,
-          abi: gasLimitABI,
-          functionName: "maxTargetGas",
-        });
-        if (current) setMaxGas(limit);
+        const head = await r.source.getBlock();
+        const value = await readGenericLimits(r.source, r.from.outbox, head.hash);
+        if (current) setLimits(value);
       }
     })()
       .catch((e) => {
@@ -130,26 +129,31 @@ export function Transfer({
       !target ||
       !isHex(data) ||
       data.length % 2 ||
-      maxGas === undefined ||
-      budget === undefined ||
-      budget > maxGas
+      loading ||
+      !limits ||
+      budget === undefined
     )
       return;
     let current = true;
     const timer = setTimeout(() => {
       prepareGenericSend(r.source, { outbox: r.from.outbox, target, data, targetGasLimit: budget })
-        .then(({ fee }) => {
-          if (current) setQuote({ fee });
+        .then(({ fee, domain, maxTargetGas, maxDataBytes }) => {
+          if (!current) return;
+          if (domain !== r.from.instance.domain) throw Error("Unapproved source domain");
+          setLimits({ maxTargetGas, maxDataBytes });
+          setQuote({ fee });
         })
         .catch((cause) => {
-          if (current) setQuote({ error: description(cause, t) });
+          if (!current) return;
+          if (cause instanceof GenericLimitExceeded) setLimits(cause.limits);
+          else setQuote({ error: description(cause, t) });
         });
     }, 200);
     return () => {
       current = false;
       clearTimeout(timer);
     };
-  }, [kind, r, target, data, budget, maxGas, t]);
+  }, [kind, r, target, data, budget, loading, refresh, t]);
   useEffect(() => {
     if (!draft.approval) return;
     let current = true;
@@ -239,6 +243,7 @@ export function Transfer({
             <Row label={t("Destination caller", "目标链调用者")}>{caller}</Row>
             <Row label={t("Target call value", "目标调用金额")}>0</Row>
             <Row label={t("Target execution gas", "目标执行 gas")}>{draft.gas}</Row>
+            <Row label={t("Calldata bytes", "调用数据字节数")}>{bytes?.toString()}</Row>
             <Row label="Calldata">
               <code>{data}</code>
             </Row>
@@ -356,6 +361,7 @@ export function Transfer({
             target={draft.target ?? ""}
             setTarget={(v) => field("target", v)}
             data={data}
+            dataBytes={bytes}
             setData={(v) => field("data", v)}
             gas={draft.gas ?? ""}
             setGas={(v) => field("gas", v)}
@@ -365,12 +371,21 @@ export function Transfer({
               {targetError}
             </p>
           )}
-          {maxGas !== undefined && (
+          {limits && (
             <p className="hint">
-              {t("Source Outbox maximum", "源 Outbox 上限")} · {maxGas.toString()} gas
+              {t("Source Outbox maximum", "源 Outbox 上限")} · {limits.maxTargetGas.toString()} gas
+              · {limits.maxDataBytes.toString()} {t("bytes", "字节")}{" "}
+              <button type="button" disabled={loading} onClick={() => setRefresh((n) => n + 1)}>
+                {t("Refresh quote", "刷新报价")}
+              </button>
             </p>
           )}
-          {overLimit && (
+          {overData && (
+            <p className="error" role="alert">
+              {t("Calldata exceeds the source Outbox maximum.", "调用数据超出源 Outbox 上限。")}
+            </p>
+          )}
+          {overGas && (
             <p className="error" role="alert">
               {t(
                 "Target execution gas exceeds the source Outbox maximum.",
@@ -378,7 +393,9 @@ export function Transfer({
               )}
             </p>
           )}
-          {quote &&
+          {!overData &&
+            !overGas &&
+            quote &&
             ("fee" in quote ? (
               <p className="hint">
                 {t("Quoted service fee", "预计桥服务费")} · {formatEther(quote.fee)} {r.symbol}
@@ -418,7 +435,14 @@ export function Transfer({
           !!account &&
           (loading ||
             !!draft.approval ||
-            (kind === "asset" ? !check || !amount : !target || maxGas === undefined || overLimit))
+            (kind === "asset"
+              ? !check || !amount
+              : !target ||
+                !limits ||
+                bytes === undefined ||
+                budget === undefined ||
+                overGas ||
+                overData))
         }
         onClick={() => (account ? setReview(true) : connect())}
       >
@@ -438,7 +462,10 @@ export function Transfer({
           net={r.from}
           symbol={r.symbol}
           prepare={build}
-          close={() => setReview(false)}
+          close={() => {
+            setReview(false);
+            setRefresh((n) => n + 1);
+          }}
           submitted={(hash, action) => {
             setReview(false);
             if (action === "approve") {

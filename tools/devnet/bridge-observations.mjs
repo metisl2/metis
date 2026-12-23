@@ -96,7 +96,10 @@ for (const entry of run.messages) {
   const [from, to] = inbound ? [l1, l2] : [l2, l1];
   const source = await receipt(from.chainId, sourceReceipt);
   const delivery = await receipt(to.chainId, targetReceipt);
-  const msg = parseBridgeReceipt(source, from.outbox).find((m) => m.messageID === messageID);
+  const msg = parseBridgeReceipt(source, from.outbox, {
+    direction,
+    domain: from.instance.domain,
+  }).find((m) => m.messageID === messageID);
   assert.equal(msg.envelope, entry.envelope);
   const results = emitted(delivery, to.dispatcher, "MessageExecuted");
   assert.deepEqual(

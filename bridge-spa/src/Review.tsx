@@ -87,12 +87,16 @@ export function Review({
     try {
       await switchNetwork(provider, net, symbol);
       const next = await makeStep(step).catch((cause) => {
-        if (active.current) setReady(false);
+        if (active.current) {
+          setReady(false);
+          setStep(undefined);
+        }
         throw cause;
       });
       if (!active.current) return;
       if (
         next.action !== step.action ||
+        next.approvalFor?.to !== step.approvalFor?.to ||
         next.approvalFor?.data !== step.approvalFor?.data ||
         next.approvalFor?.value !== step.approvalFor?.value ||
         next.transaction.data !== step.transaction.data ||

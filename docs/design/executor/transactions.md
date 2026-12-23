@@ -10,6 +10,8 @@ Implementation entries: [executor/scheduler](../../../executor/scheduler) / [txm
 
 ### 8.1 E→M Automatic Scheduling and Message Status
 
+Size new batches from the actual ScanLimit window. A positive MaxMessages further restricts it. Keep at most 32 ranges and evaluate signed size, calldata, gas, DA, fee, balance and spending constraints before submission. Shrink unreserved candidates when necessary. Defer fee-cap failures. A single unaffordable transaction leaves the messages pending.
+
 Scan messages with continuous indices and valid authentication paths in the order defined by SourceNonce; each message is treated as an independent entity, legal pending items or in-transit items can be skipped, and subsequent messages can continue. Multiple instances and Epoch use a bounded fair round robin mechanism, with the earliest available item prioritized (within the same level based on nonce); low-cost items are not permanently starved based on revenue. The scanning cursor is only locally accelerated, and periodic checks are performed to identify missed items and items whose timeout has expired. Ready/Waiting tasks are reconstructed from authoritative target states and durable journals; it is not assumed that prior consumption occurred based on task completion or the maximum nonce executed. Local scheduling reservations and atomic updates for each MessageID are handled separately; late workers cannot overwrite new states. Versions replaced by the same nonce still reflect the same business intent.
 
 | Local Logic Status | Behavior (not a chain-based enum) |

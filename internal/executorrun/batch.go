@@ -18,9 +18,8 @@ import (
 
 type batchMember struct {
 	candidate
-	raw        []byte
-	commit     bridge.Commitments
-	serviceGas uint64
+	raw      []byte
+	id, leaf common.Hash
 }
 
 // Indexed versions and their broadcast histories are append-only. A later
@@ -138,7 +137,7 @@ func (round *scanRound) restoreMessages(ctx context.Context, messages []bridge.M
 }
 
 func (round *scanRound) planBatch(ctx context.Context, jobs []candidate) (bool, error) {
-	limit := uint64(bridge.MaxBatchMessages)
+	limit := uint64(len(jobs))
 	if round.permission.MaxMessages != 0 {
 		limit = min(limit, round.permission.MaxMessages)
 	}
@@ -192,7 +191,7 @@ func (round *scanRound) resumeBatch(ctx context.Context, reserved []scheduler.Re
 		return errWaiting
 	}
 	for i, m := range members {
-		if m.commit.MessageID != frozen[i] {
+		if m.id != frozen[i] {
 			return errors.New("reserved queue rows differ from frozen intent")
 		}
 	}
@@ -209,18 +208,14 @@ func (round *scanRound) readyBatch(ctx context.Context, jobs []candidate, limit 
 		if err != nil {
 			return nil, err
 		}
-		env, commit, err := bridge.DecodeAppended(job.source, raw)
+		message, leaf, err := bridge.DecodeMessage(job.source, raw)
 		if err != nil {
 			return nil, err
 		}
-		if env.SourceNonce != job.item.Nonce {
+		if message.SourceNonce != job.item.Nonce {
 			return nil, errors.New("indexed batch nonce mismatch")
 		}
-		message, _, err := bridge.DecodeMessage(job.source, raw, env.SourceFee.ServiceGasUnits)
-		if err != nil {
-			return nil, err
-		}
-		err = round.indexedMessageReady(ctx, &jobs[i], message, commit.Leaf)
+		err = round.indexedMessageReady(ctx, &jobs[i], message, leaf)
 		// Preserve the frozen order. Only an already signed version can
 		// carry a disabled member, and it cannot be repriced.
 		reserved := job.item.TransactionNonce != nil
@@ -239,7 +234,7 @@ func (round *scanRound) readyBatch(ctx context.Context, jobs []candidate, limit 
 		if err != nil {
 			return nil, err
 		}
-		members = append(members, batchMember{job, raw, commit, env.SourceFee.ServiceGasUnits})
+		members = append(members, batchMember{job, raw, message.ID, leaf})
 		if uint64(len(members)) == limit {
 			break
 		}
@@ -281,7 +276,7 @@ func (round *scanRound) segmentCalldata(ctx context.Context, members []batchMemb
 	leaves := make([]common.Hash, len(members))
 	raws := make([][]byte, len(members))
 	for i, m := range members {
-		raws[i], leaves[i] = m.raw, m.commit.Leaf
+		raws[i], leaves[i] = m.raw, m.leaf
 	}
 	return round.calldata(ctx, members[0].candidate, raws, leaves)
 }
@@ -293,7 +288,7 @@ func (round *scanRound) buildSegment(ctx context.Context, members []batchMember)
 	leaves := make([]common.Hash, len(members))
 	for i, m := range members {
 		part.Envelopes = append(part.Envelopes, m.raw)
-		leaves[i] = m.commit.Leaf
+		leaves[i] = m.leaf
 	}
 	opening, err := round.openSegment(ctx, members[0].candidate, leaves)
 	if err != nil {
@@ -319,7 +314,7 @@ func (round *scanRound) submitBatch(ctx, check context.Context, members []batchM
 		ids = make([]common.Hash, len(members))
 		marks = make([]scheduler.Reservation, len(members))
 		for i, m := range members {
-			ids[i] = m.commit.MessageID
+			ids[i] = m.id
 			marks[i] = scheduler.Reservation{Domain: m.root.SourceDomain, Due: m.item}
 		}
 	}
@@ -372,7 +367,7 @@ func (round *scanRound) prepareExecution(ctx, check context.Context, members []b
 	}
 	// A frozen single message can use any of the three dispatcher methods.
 	call := scheduler.Prepared{To: round.cfg.Dispatcher, Data: tx.Data()}
-	messages, err := round.decodeCall(members[0].source, call, members[0].serviceGas)
+	messages, err := round.decodeCall(members[0].source, call)
 	if err != nil {
 		return nil, err
 	}

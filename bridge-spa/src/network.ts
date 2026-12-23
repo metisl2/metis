@@ -135,6 +135,7 @@ export async function refund(p: Pair, r: Route, id: Hex, anchor?: RefundAnchor) 
       source: r.source,
       target: r.target,
       direction: r.inbound ? "e2m" : "m2e",
+      sourceDomain: r.from.instance.domain,
       sourceOutbox: r.from.outbox,
       sourceDispatcher: r.from.dispatcher,
       targetDispatcher: r.to.dispatcher,

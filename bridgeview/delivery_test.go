@@ -56,17 +56,16 @@ func (r controlRPC) Call(call controlRead, at rpc.BlockNumberOrHash) (hexutil.By
 func TestDeliveryControls(t *testing.T) {
 	for _, kind := range []string{"asset", "generic"} {
 		vectors, err := jsonfile.Read[[]struct {
-			Descriptor             struct{ Direction uint8 }
-			Canonical              hexutil.Bytes
-			MappingServiceGasUnits uint64 `json:",string"`
-			MessageID              common.Hash
+			Descriptor struct{ Direction uint8 }
+			Canonical  hexutil.Bytes
+			MessageID  common.Hash
 		}]("../spec/testvectors/bridge/" + kind + ".json")
 		if err != nil || len(vectors) != 2 {
 			t.Fatal(err, len(vectors))
 		}
 		for _, v := range vectors {
 			domain := bridge.SourceDomain{SourceChainId: big.NewInt(1), SourceNetworkInstanceId: common.Hash{31: 2}, TargetChainId: big.NewInt(3), TargetNetworkInstanceId: common.Hash{31: 4}, OutboxInstanceId: common.Hash{31: 5}, BridgeVersion: 1, Direction: v.Descriptor.Direction}
-			msg, _, err := bridge.DecodeMessage(domain, v.Canonical, v.MappingServiceGasUnits)
+			msg, _, err := bridge.DecodeMessage(domain, v.Canonical)
 			if err != nil {
 				t.Fatal(err)
 			}

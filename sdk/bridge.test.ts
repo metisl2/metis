@@ -69,21 +69,28 @@ test("AssetTransfer commitments bind a full-width principal and both recipients"
     "feeVersion",
     "amountWei",
     "amount",
-    "mappingServiceGasUnits",
+    "serviceGasUnits",
   ]);
   const cases = JSON.parse(
     readFileSync(new URL("../spec/testvectors/bridge/asset.json", import.meta.url), "utf8"),
     (key, value) => (integers.has(key) ? BigInt(value) : value),
   );
-  for (const { descriptor, message, mappingServiceGasUnits, ...expected } of cases) {
-    assert.deepEqual(assetCommitments(descriptor, message, mappingServiceGasUnits), expected);
+  for (const { descriptor, message, serviceGasUnits, ...expected } of cases) {
+    assert.deepEqual(assetCommitments(descriptor, message, serviceGasUnits), expected);
+    if (descriptor.direction === 1) {
+      assert.throws(() => assetCommitments(descriptor, message, 1n), /fixed fee units/);
+    } else {
+      const changed = assetCommitments(descriptor, message, 60000n);
+      assert.notEqual(changed.messageID, expected.messageID);
+      assert.notEqual(changed.leaf, expected.leaf);
+    }
     const swapped = {
       ...message,
       recipient: message.refundRecipient,
       refundRecipient: message.recipient,
     };
     assert.notEqual(
-      assetCommitments(descriptor, swapped, mappingServiceGasUnits).messageID,
+      assetCommitments(descriptor, swapped, serviceGasUnits).messageID,
       expected.messageID,
     );
   }
