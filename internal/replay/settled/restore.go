@@ -44,6 +44,20 @@ func (g *Gap) Error() string {
 	return fmt.Sprintf("replay stopped at H%d, Batch %s: %s", g.Height, g.BatchID, g.Cause)
 }
 
+// Conflict identifies incompatible history at an installed height. Only the
+// caller knows whether the publication has Ethereum finality.
+type Conflict struct {
+	Height           uint64
+	InstalledBlockID common.Hash
+	PublishedBlockID common.Hash
+	PublishedHeader  *protocol.ResultHeader     `json:",omitempty"`
+	InstalledHead    *protocol.Head             `json:",omitempty"`
+	InstalledOutbox  *protocol.OutboxCheckpoint `json:",omitempty"`
+	Reason           string
+}
+
+func (c *Conflict) Error() string { return c.Reason }
+
 // BlobReader fetches one position in a caller-authenticated publication.
 type BlobReader func(l1sync.BatchPublication, int) (da.MatchedBlob, error)
 
@@ -116,8 +130,12 @@ func replayBatch(ctx context.Context, image *genesis.Image, n *metisnode.Node, h
 		return bad(m.StartHeight, nil, err)
 	}
 	parent, err := n.Records().BlockIDAt(m.StartHeight - 1)
-	if err != nil || parent != m.ParentBlockID {
-		return bad(m.StartHeight, nil, errors.Join(err, errors.New("accepted publication differs from the installed parent")))
+	if err != nil {
+		return bad(m.StartHeight, nil, err)
+	}
+	if parent != m.ParentBlockID {
+		return bad(m.StartHeight, nil, &Conflict{Height: m.StartHeight - 1, InstalledBlockID: parent,
+			PublishedBlockID: m.ParentBlockID, Reason: "accepted publication differs from the installed parent"})
 	}
 	for id, key := range keys {
 		if err := n.History().RetainPublicKey(protocol.KeyRecord{Algorithm: key.Algorithm, KeyID: id}, key.PublicKey); err != nil {
@@ -145,7 +163,26 @@ func Apply(ctx context.Context, n *metisnode.Node, history string, height uint64
 			return err
 		}
 		if !installed.EqualInputs(input) {
-			return errors.New("installed record differs from accepted replay inputs")
+			// A damaged local opening or two encodings of the same block
+			// do not establish a pair of conflicting authenticated blocks.
+			id, err := n.Records().BlockIDAt(height)
+			if err != nil {
+				return err
+			}
+			local, err := protocol.HashTreeRoot(&installed.Header)
+			if err != nil || common.Hash(protocol.DeriveBlockID(protocol.HeaderRoot(local))) != id {
+				return errors.Join(err, errors.New("installed replay header differs from its commit"))
+			}
+			root, err := protocol.HashTreeRoot(&input.Header)
+			if err != nil {
+				return err
+			}
+			incoming := common.Hash(protocol.DeriveBlockID(protocol.HeaderRoot(root)))
+			const reason = "installed record differs from accepted replay inputs"
+			if incoming == id {
+				return errors.New(reason)
+			}
+			return &Conflict{Height: height, InstalledBlockID: id, PublishedBlockID: incoming, PublishedHeader: &input.Header, Reason: reason}
 		}
 		return nil
 	}
@@ -159,8 +196,25 @@ func Apply(ctx context.Context, n *metisnode.Node, history string, height uint64
 // settlement's last height with its Accepted record.
 func Endpoint(n *metisnode.Node, settlement l1sync.SettlementPublication) (protocol.Head, error) {
 	head, match, err := n.History().MatchAnchor(settlement.Accepted.StateAnchor)
+	const reason = "replayed endpoint differs from Accepted"
+	if err == nil && match == metisnode.AnchorMismatch {
+		a := settlement.Accepted
+		local, err := n.Records().InstalledHeadAt(a.H)
+		if err != nil {
+			return protocol.Head{}, err
+		}
+		conflict := &Conflict{Height: a.H, InstalledBlockID: local.BlockID, PublishedBlockID: a.BlockID, InstalledHead: &local, Reason: reason}
+		if local.BlockAnchor() == a.BlockAnchor {
+			box, err := n.InstalledOutbox(local)
+			if err != nil {
+				return protocol.Head{}, err
+			}
+			conflict.InstalledOutbox = &box
+		}
+		return protocol.Head{}, conflict
+	}
 	if err != nil || match != metisnode.AnchorMatched {
-		return head, errors.Join(err, errors.New("replayed endpoint differs from Accepted"))
+		return head, errors.Join(err, errors.New(reason))
 	}
 	return head, nil
 }

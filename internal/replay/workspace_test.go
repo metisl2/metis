@@ -135,8 +135,16 @@ func TestUnsignedReplayWorkspace(t *testing.T) {
 			}
 			other := inputs[0]
 			other.Header.Time++
-			if err := settled.Apply(t.Context(), stage.node, "", 1, &other); err == nil {
-				t.Fatal("accepted mismatched installed replay inputs")
+			err := settled.Apply(t.Context(), stage.node, "", 1, &other)
+			conflict, ok := errors.AsType[*settled.Conflict](err)
+			if !ok || conflict.PublishedHeader == nil || *conflict.PublishedHeader != other.Header || stage.node.Halted() {
+				t.Fatal("unverified overlap must be rejected without halting")
+			}
+			other = inputs[0]
+			other.OriginalInput = append([]byte{1}, other.OriginalInput...)
+			err = settled.Apply(t.Context(), stage.node, "", 1, &other)
+			if _, ok := errors.AsType[*settled.Conflict](err); ok || err == nil || stage.node.Halted() {
+				t.Fatal("damaged input with an unchanged header is not a conflicting block")
 			}
 		}
 		for i := range inputs {
@@ -345,6 +353,12 @@ func TestReplaySettlementOfSeveralBatches(t *testing.T) {
 	if _, _, err := resumeReplay(n, interior, settlements, false); err == nil {
 		t.Fatal("resumed from the end of an interior Batch")
 	}
+	if err := saveReplayCheckpoint(filepath.Dir(interior), interior, replayCheckpoint{second.AcceptedID, installed(1)}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := resumeReplay(n, interior, settlements, false); err == nil || n.Halted() {
+		t.Fatal("a wrong cursor ID alone must fail without a halt")
+	}
 
 	with := func(change func(*l1sync.SettlementPublication)) l1sync.SettlementPublication {
 		changed := second
@@ -378,8 +392,16 @@ func TestReplaySettlementOfSeveralBatches(t *testing.T) {
 			batches[3].BatchID, "replayed endpoint differs from Accepted"},
 	} {
 		_, gap := replayToCheckpoint(t.Context(), image, n, "", cursor, test.settlement, sources)
-		if gap == nil || gap.BatchID != test.batch || !strings.Contains(gap.Cause.Error(), test.reason) {
+		if gap == nil || gap.BatchID != test.batch || !strings.Contains(gap.Cause.Error(), test.reason) || n.Halted() {
 			t.Fatalf("%s: %v", test.name, gap)
+		}
+		conflict, ok := errors.AsType[*settled.Conflict](gap)
+		if ok != (test.settlement.Accepted.StateAnchor != second.Accepted.StateAnchor) {
+			t.Fatalf("%s: wrong conflict classification: %v", test.name, gap)
+		}
+		if ok && (conflict.InstalledHead == nil || *conflict.InstalledHead != installed(6) ||
+			(test.settlement.Accepted.Outbox != second.Accepted.Outbox && (conflict.InstalledOutbox == nil || *conflict.InstalledOutbox != second.Accepted.Outbox))) {
+			t.Fatalf("%s: missing local endpoint evidence", test.name)
 		}
 		wantCursorAtFirst()
 	}

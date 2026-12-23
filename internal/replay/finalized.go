@@ -75,6 +75,7 @@ func Finalized(ctx context.Context, out io.Writer, image *genesis.Image, dir, hi
 	for _, settlement := range settlements {
 		head, gap := replayToCheckpoint(ctx, image, n, history, checkpointPath, settlement, sources)
 		if gap != nil {
+			gap.Cause = finalizedFailure(n, settlement, gap.Cause)
 			result.Gap = gap
 			return gap
 		}
@@ -96,6 +97,23 @@ func Finalized(ctx context.Context, out io.Writer, image *genesis.Image, dir, hi
 	}
 	result.CommonHead, result.VerifiedThrough = head, through
 	return err
+}
+
+// Only Finalized has authenticated the complete publication prefix. A Safe
+// view, unavailable opening or saved cursor alone cannot establish a halt.
+func finalizedFailure(n *metisnode.Node, publication l1sync.SettlementPublication, cause error) error {
+	conflict, ok := errors.AsType[*settled.Conflict](cause)
+	if !ok {
+		return cause
+	}
+	raw, err := json.Marshal(struct {
+		Conflict    *settled.Conflict
+		Publication l1sync.SettlementPublication
+	}{conflict, publication})
+	if err != nil {
+		return errors.Join(cause, err)
+	}
+	return errors.Join(cause, n.HaltSettlement(raw))
 }
 
 // resumeReplay returns the settlements after the saved cursor. The cursor is
@@ -126,12 +144,17 @@ func resumeReplay(n *metisnode.Node, path string, settlements []l1sync.Settlemen
 		return nil, 0, err
 	}
 	for i, settlement := range settlements {
-		if settlement.AcceptedID != saved.AcceptedID || settlement.Accepted.H != saved.Head.H {
+		if settlement.Accepted.H != saved.Head.H {
 			continue
 		}
+		// Compare the authenticated anchor even if the cursor names a
+		// different acceptance at this height. The ID alone proves nothing.
 		actual, err := settled.Endpoint(n, settlement)
 		if err != nil || actual != saved.Head {
-			return nil, 0, errors.Join(err, errors.New("replay checkpoint differs from installed history"))
+			return nil, 0, errors.Join(finalizedFailure(n, settlement, err), errors.New("replay checkpoint differs from installed history"))
+		}
+		if settlement.AcceptedID != saved.AcceptedID {
+			break
 		}
 		return settlements[i+1:], actual.H, nil
 	}

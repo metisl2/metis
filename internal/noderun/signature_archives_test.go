@@ -4,6 +4,9 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -14,17 +17,20 @@ import (
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/crypto/kzg4844"
+	"github.com/ethereum/go-ethereum/ethdb/pebble"
 
 	"github.com/metisl2/metis/internal/testarchive"
 	"github.com/metisl2/metis/internal/testkeys"
 	"github.com/metisl2/metis/l1source"
 
 	"github.com/metisl2/metis/chainview"
+	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/da"
 	"github.com/metisl2/metis/internal/dastore"
 	"github.com/metisl2/metis/internal/jsonfile"
 	"github.com/metisl2/metis/internal/l1sync"
 	"github.com/metisl2/metis/internal/recoveryarchive"
+	"github.com/metisl2/metis/internal/replay"
 	"github.com/metisl2/metis/internal/replay/settled"
 	"github.com/metisl2/metis/l1source/checkpoint"
 	"github.com/metisl2/metis/node"
@@ -245,6 +251,9 @@ func TestFinalizedArchiveMaintenance(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Run("finalized replay overlap", func(t *testing.T) {
+		checkFinalizedOverlap(t, s, fixture, batches)
+	})
 	deployment, err := jsonfile.Read[struct{ Instance common.Hash }](route)
 	if err != nil {
 		t.Fatal(err)
@@ -427,6 +436,106 @@ func TestFinalizedArchiveMaintenance(t *testing.T) {
 	}
 	t.Logf("Through H%d, %d sidecars, %d logical bytes; last CL and signer compaction file deltas %+d and %+d bytes", p.Through, p.RemovedSidecars, p.ReleasedBytes, s.lastSignatureDiskDelta, s.lastSignerDiskDelta)
 
+}
+
+func checkFinalizedOverlap(t *testing.T, s *service, fixture string, publications []l1sync.SettlementPublication) {
+	ctx := t.Context()
+	dst, history := t.TempDir(), filepath.Join(fixture, "history")
+	// Match signed H1-H2 to the first finalized settlement. A missing Blob
+	// must allow the same destination to be retried.
+	if _, err := replay.Signed(ctx, s.image, dst, history, history, 2, false, nil); err != nil {
+		t.Fatal(err)
+	}
+	resume := func(p []l1sync.SettlementPublication, sources replay.BlobSources) error {
+		return replay.Finalized(ctx, io.Discard, s.image, dst, history, "", true, p, sources)
+	}
+	if err := resume(publications, replay.BlobSources{}); err == nil || errors.Is(err, consensus.ErrSafetyHalt) {
+		t.Fatalf("missing evidence: %v", err)
+	}
+	source := func(name string, p l1sync.SettlementPublication) replay.BlobSources {
+		t.Helper()
+		blob, err := os.ReadFile(filepath.Join(fixture, name+".blobs"))
+		if err != nil || len(blob) != len(kzg4844.Blob{}) {
+			t.Fatalf("expected one %s Blob: %v", name, err)
+		}
+		index := p.Batches[0].BeaconBlobs[0][0].Index
+		data := make([]hexutil.Bytes, index+1)
+		data[index] = blob
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_ = json.NewEncoder(w).Encode(map[string][]hexutil.Bytes{"data": data})
+		}))
+		t.Cleanup(server.Close)
+		return replay.BlobSources{Beacon: []l1source.Reference{{BeaconURL: server.URL}}}
+	}
+	if err := resume(publications[:1], source("fulu", publications[0])); err != nil {
+		t.Fatal(err)
+	}
+	cursor := filepath.Join(dst, "genesis", "da-replay-checkpoint.json")
+	before, err := os.ReadFile(cursor)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Extend that same parent with an independently signed local H3.
+	n, err := node.OpenNode(dst, s.image)
+	if err != nil {
+		t.Fatal(err)
+	}
+	anchor, _ := n.PublishedL1Anchor()
+	facts := l1source.ArchivedFacts{anchor.Finality: anchor}
+	v, err := testkeys.Open(t.TempDir(), auctionFixtureKey(t, 1).Private, facts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seq, err := testkeys.Open(t.TempDir(), auctionFixtureKey(t, 2).Private, facts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clock := nativeSigningClock(n.Head().Time + 1)
+	raw, err := n.Produce(ctx, &clock, v, seq, protocol.Quote{BidGwei: 30})
+	if err = errors.Join(err, v.Close(), seq.Close()); err != nil {
+		t.Fatal(err)
+	}
+	if err := n.Import(ctx, raw); err != nil {
+		t.Fatal(err)
+	}
+	local := n.Head()
+	if err := n.Close(); err != nil {
+		t.Fatal(err)
+	}
+	official, err := s.node.Records().InstalledHeadAt(3)
+	if err != nil || local.H != 3 || local.BlockID == official.BlockID {
+		t.Fatalf("expected two distinct H3 records: %v", err)
+	}
+	err = resume(publications, source("gloas", publications[1]))
+	gap, ok := errors.AsType[*settled.Gap](err)
+	if !errors.Is(err, consensus.ErrSafetyHalt) || !ok || gap.Height != 3 || gap.BatchID != publications[1].Batches[0].BatchID {
+		t.Fatalf("expected a finalized conflict at H3: %v", err)
+	}
+	if after, err := os.ReadFile(cursor); err != nil || !bytes.Equal(before, after) {
+		t.Fatalf("changed the H2 replay cursor: %v", err)
+	}
+	db, err := pebble.New(filepath.Join(dst, "genesis", "cl"), 16, 16, "", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	evidence, err := storage.ReadConflictEvidence(db)
+	if err = errors.Join(err, db.Close()); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []common.Hash{local.BlockID, official.BlockID, gap.BatchID, publications[1].AcceptedID} {
+		if !bytes.Contains(evidence, []byte(id.Hex())) {
+			t.Fatalf("missing conflict identity %s", id)
+		}
+	}
+	reopened, err := node.OpenNode(dst, s.image)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = reopened.Close() }()
+	if !reopened.Halted() || reopened.Head() != local {
+		t.Fatal("lost the halt or replaced the local signed head")
+	}
 }
 
 // A settlement of two Batches is restored from an archive as a whole: both
