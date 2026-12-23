@@ -153,6 +153,7 @@ try {
           "TestExecutionBlockSize",
           "TestExecutionHashArchive",
           "TestPenaltyTransitionExport",
+          "TestScheduledHubBacklog",
         ].join("|") +
         ")$",
     ],
@@ -256,6 +257,7 @@ try {
     "oversized-wrong-hash.json.gz",
     "wrong-hash.json",
     "penalty-transitions.json.gz",
+    "scheduled-backlog.json.gz",
     "stale-open.json.gz",
   ]) {
     copyFileSync(join(work, file), join(vectors, "execution-parameters", file));

@@ -3,6 +3,9 @@ name = "metis-execution-stf"
 version = "0.1.0"
 edition = "2024"
 
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(metis_test_versions)"] }
+
 [dependencies]
 metis-da-fees.workspace = true
 alloy-consensus = { workspace = true, features = ["k256"] }

@@ -19,6 +19,8 @@ Run `cargo test --locked -p metis-execution-stf` from the repository root to ver
 
 ## Reproduction
 
+The [scheduled backlog check](../../docs/plans/m5.md#conditional-replay-from-installed-inputs) uses an isolated debug build with synthetic V2 and V3 rules. Run its command separately from the standard V1 tests. Regenerate the shared transitions with the [history refresh procedure](../../docs/development.md) after a Genesis change.
+
 Run `cargo test --locked -p metis-execution-stf --test normal capacity_batch` with `METIS_CAPACITY_RUN` unset to verify both bundled two-Batch archives. Both use the current 254-bit packing. The tests verify the full Blob streams, transaction and event encodings, and signed and unsigned replay against the accepted endpoints.
 
 For a [live run](../../docs/development.md#da-packing-and-settlement-fixtures), set `RUN` to its export directory. Run `METIS_CAPACITY_RUN="$RUN" cargo test --locked -p metis-execution-stf --test normal` with the matching arguments below. Each live directory contains one scenario.

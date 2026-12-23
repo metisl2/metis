@@ -344,6 +344,21 @@ func TestFinalizedSnapshot(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = ref.Close() }()
+	// Supply the independently authenticated snapshot context to the Rust
+	// replay gate. The Prepared parent alone lacks the source and Origin state.
+	if len(base.Sources) != 0 || n.frozen.Outbox != (common.Address{}) {
+		t.Fatal("expected the Genesis publication and no bridge at H2")
+	}
+	parent, err := json.Marshal(struct {
+		Head                                  protocol.Head
+		Published, Applied, OriginStorageRoot common.Hash
+	}{base.Head, base.Source.parentRoot, base.Source.applied, base.OriginStorageRoot})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(run, "approved-parent.json"), parent, 0600); err != nil {
+		t.Fatal(err)
+	}
 	for e := ref.image.Execution.Number + 1; e <= ref.head.E; e++ {
 		header := ref.GetHeaderByNumber(e)
 		prefix := filepath.Join(run, fmt.Sprint(*header.SlotNumber))

@@ -120,10 +120,29 @@ impl ProtocolVersion {
         }
         match self {
             Self::V1 => Ok(&V1),
+            #[cfg(metis_test_versions)]
+            Self(2 | 3) => Ok(&BACKLOG_RULES[self.0 as usize - 2]),
             _ => anyhow::bail!("unsupported protocol version {}", self.0),
         }
     }
 }
+
+// The cross-crate replay test needs the same two synthetic releases as
+// node.TestScheduledHubBacklog. No network activates them in the client.
+#[cfg(all(metis_test_versions, not(debug_assertions)))]
+compile_error!("test protocol versions require a debug build");
+
+#[cfg(metis_test_versions)]
+static BACKLOG_RULES: LazyLock<[ProtocolRules; 2]> = LazyLock::new(|| {
+    let mut v2 = V1.clone();
+    v2.protocol_version = ProtocolVersion(2);
+    v2.enrollment_algorithms = &[];
+    v2.da_envelope_units += 1;
+    let mut v3 = v2.clone();
+    v3.protocol_version = ProtocolVersion(3);
+    v3.auth_version[0] ^= 1;
+    [v2, v3]
+});
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize)]
 #[serde(rename_all = "PascalCase", deny_unknown_fields)]

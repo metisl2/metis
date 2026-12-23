@@ -42,6 +42,7 @@ import (
 	"github.com/metisl2/metis/internal/testkeys"
 	"github.com/metisl2/metis/l1source"
 	"github.com/metisl2/metis/protocol"
+	"github.com/metisl2/metis/prover"
 	metisrpc "github.com/metisl2/metis/rpc"
 	rolesigner "github.com/metisl2/metis/signer"
 	chainsnapshot "github.com/metisl2/metis/snapshot"
@@ -648,12 +649,51 @@ func TestScheduledHubBacklog(t *testing.T) {
 	img.Schedule = upgradeSchedule(t, start, start+10, start+25)
 	f := newRequestNodes(t, img)
 	checkHubBacklog(t, f)
+	var vector struct {
+		Upgrades []protocol.ProtocolUpgrade
+		Prefixes []common.Hash
+		Rows     []json.RawMessage
+		Heads    []protocol.Head
+		Batches  []da.BatchManifest
+	}
+	vector.Upgrades = img.Schedule.Upgrades()
 	for i, want := range []protocol.ProtocolVersion{1, 2, 3, 3, 3} {
 		r, err := protocol.DecodeRecord(f.steps[i].Record)
 		if err != nil || r.Open.ProtocolVersion != want || r.Header.ExecutionTime != r.Open.ExecutionTime {
 			t.Fatalf("H%d want V%d: %v", i+1, want, err)
 		}
+		inputs, err := r.ReplayInputs()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var row bytes.Buffer
+		if err := f.n.History().WriteTransition(t.Context(), &row, &inputs); err != nil {
+			t.Fatal(err)
+		}
+		head, err := f.n.Records().InstalledHeadAt(r.Header.Height)
+		if err != nil {
+			t.Fatal(err)
+		}
+		vector.Rows = append(vector.Rows, row.Bytes())
+		vector.Heads = append(vector.Heads, head)
 	}
+	for i, end := range []uint64{1, 2, 5} {
+		prefix, err := prover.ScheduleCommitment(img.Schedule, protocol.ProtocolVersion(i+1))
+		if err != nil {
+			t.Fatal(err)
+		}
+		batch, err := da.SummarizeReplayRange(uint64(i+1), end, f.n.Records().InstalledReplay, img.Schedule)
+		if err != nil {
+			t.Fatal(err)
+		}
+		vector.Prefixes = append(vector.Prefixes, prefix)
+		vector.Batches = append(vector.Batches, batch)
+	}
+	data, err := json.Marshal(vector)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkVector(t, "METIS_EXECUTION_VECTOR_EXPORT", "execution-parameters", "scheduled-backlog.json.gz", data)
 }
 
 func checkHubBacklog(t *testing.T, f *requestHistory) {

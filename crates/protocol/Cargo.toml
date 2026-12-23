@@ -4,6 +4,9 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(metis_test_versions)"] }
+
 [dependencies]
 alloy-consensus.workspace = true
 alloy-primitives = { workspace = true, features = ["serde"] }
