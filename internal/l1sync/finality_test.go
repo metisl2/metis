@@ -285,6 +285,29 @@ func TestRestoreFinalizedSettlementVersions(t *testing.T) {
 	if len(got) != 2 || got[0].HistoryVersion != 1 || got[0].BatchCommitment != word(7) || got[1].HistoryVersion != 2 || got[1].BatchCommitment != word(8) {
 		t.Fatal("lost finalized version or Batch commitment at restart", got)
 	}
+	// A later checkpoint can promote an old endpoint while the tip stays
+	// fixed. A failed publication must leave the old observation intact.
+	promoted := s.finalized[1]
+	promoted.BeaconSlot++
+	promoted.Range.RegisteredID = word(17)
+	anchor := l1source.Anchor{Number: 3, Execution: word(13)}
+	if err := s.retainFinalized(anchor, promoted, finalityProof{L1: anchor}); err != nil {
+		t.Fatal(err)
+	}
+	s.node = unavailablePublisher{n}
+	if err := s.publishFinalized(); err == nil {
+		t.Fatal("unexpected publication success")
+	}
+	if old := n.History().FinalizedCandidates(0); !slices.Equal(old, got) {
+		t.Fatal("failed promotion changed the installed observation")
+	}
+	s.node = n
+	if err := s.publishFinalized(); err != nil {
+		t.Fatal(err)
+	}
+	if next := n.History().FinalizedCandidates(0); len(next) != 2 || next[0] != promoted.Range || next[1] != got[1] {
+		t.Fatal("checkpoint promotion was lost or displaced the tip", next)
+	}
 	delete(s.route.rules.Versions, 2)
 	if err := s.restore(); err == nil || !strings.Contains(err.Error(), "unsupported history version") {
 		t.Fatal("reopened H2 under H1-only rules", err)

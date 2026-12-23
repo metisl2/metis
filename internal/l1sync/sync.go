@@ -37,9 +37,12 @@ type Sync struct {
 	openHistory          func() (*node.History, func())
 	db                   *pebble.Database
 
-	mu        sync.Mutex // serializes publication of the independent observations
-	view      protocol.SettlementFacts
-	finalized map[uint64]finalizedRecord // owned by PollSettlement after startup
+	mu   sync.Mutex // serializes publication of the independent observations
+	view protocol.SettlementFacts
+
+	// PollSettlement owns both after startup. Published slices are immutable.
+	finalized map[uint64]finalizedRecord
+	ordered   []protocol.FinalizedRange
 
 	safe      l1Point
 	safeLocal protocol.Head
@@ -145,7 +148,7 @@ func (s *Sync) restore() error {
 		if record.Range.BatchCommitment == (common.Hash{}) {
 			return errors.New("missing Batch commitment in settlement index")
 		}
-		s.finalized[record.Range.Head.H] = record
+		s.indexFinalized(record)
 	}
 	if err := iter.Error(); err != nil {
 		return err

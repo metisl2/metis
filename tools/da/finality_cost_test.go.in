@@ -116,7 +116,7 @@ func TestFinalityProjectionCost(t *testing.T) {
 	}
 	// Exclude full verification of observations from the timing and
 	// counters. Count every direct mutation, batch edit and batch commit.
-	measure := func(label string, samples int, run func(int), verify func(int)) {
+	measure := func(label string, samples int, run func(int), verify func(int)) float64 {
 		var reads, writes, allocated uint64
 		elapsed := make([]time.Duration, samples)
 		runtime.GC()
@@ -137,8 +137,13 @@ func TestFinalityProjectionCost(t *testing.T) {
 			}
 		}
 		slices.Sort(elapsed)
-		t.Logf("%s samples=%d p50=%v p95=%v reads/call=%.2f bytes/call=%d writes=%d", label, samples,
-			elapsed[samples/2], elapsed[samples*95/100], float64(reads)/float64(samples), allocated/uint64(samples), writes)
+		readsPerCall := float64(reads) / float64(samples)
+		t.Logf("%s samples=%d p50=%v p95=%v max=%v reads/call=%.2f bytes/call=%d writes=%d", label, samples,
+			elapsed[samples/2], elapsed[samples*95/100], elapsed[samples-1], readsPerCall, allocated/uint64(samples), writes)
+		if writes != 0 {
+			t.Errorf("%s mutated installed history", label)
+		}
+		return readsPerCall
 	}
 	for _, count := range []int{1, 100, total} {
 		t.Logf("matched endpoints=%d", count)
@@ -168,7 +173,37 @@ func TestFinalityProjectionCost(t *testing.T) {
 	for count := 9890; count < 9900; count++ {
 		publish(count)
 	}
-	measure("late 9900..10000", 101, func(i int) { publish(9900 + i) }, func(i int) {
+	late := measure("late 9900..10000", 101, func(i int) { publish(9900 + i) }, func(i int) {
 		verifyProjection(9900 + i)
 	})
+	steady := measure("unchanged", 21, func(int) { publish(total) }, nil)
+	verifyProjection(total)
+	publish(7900)
+	batch := measure("late batches of 100", 21, func(i int) { publish(8000 + 100*i) }, func(i int) {
+		verifyProjection(8000 + 100*i)
+	})
+	// Even one database read per retained endpoint is a full rescan.
+	if late >= 9899 || steady >= total || batch >= 7900 {
+		t.Fatalf("reopened the retained history: late %.2f, steady %.2f, batch %.2f", late, steady, batch)
+	}
+
+	// Only the first endpoint is installed. The rest cannot be state
+	// checkpoints yet, even when the verifier publishes them repeatedly.
+	ahead := make([]protocol.FinalizedRange, total)
+	ahead[0] = tip
+	for i := 1; i < total; i++ {
+		ahead[i].Head.H = n.head.H + uint64(i)
+		binary.BigEndian.PutUint64(ahead[i].ID[24:], ahead[i].Head.H)
+	}
+	view.FinalizedRecords = ahead
+	view.Finalized, view.FinalizedID = &ahead[total-1].Head, ahead[total-1].ID
+	pending := measure("one installed, 9999 pending", 21, func(int) {
+		if err := n.PublishSettlement(view); err != nil {
+			t.Fatal(err)
+		}
+	}, nil)
+	verifyProjection(1)
+	if pending >= total-1 {
+		t.Fatal("queried the checkpoint database for pending heights")
+	}
 }
