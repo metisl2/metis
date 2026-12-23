@@ -78,7 +78,7 @@ func (a *publicationRound) requestedPosition(ctx context.Context, t *Task) (*pub
 		}
 		return nil, err
 	}
-	if err := a.loadIndex(ctx, first); err != nil {
+	if err := a.reader().loadIndex(ctx, first); err != nil {
 		if !t.All {
 			if e := first.saveTracked(a.manager, !errors.Is(err, errInvalidRange)); e != nil {
 				return nil, e
@@ -124,7 +124,7 @@ func (a *publicationRound) nextRequested(ctx context.Context, t *Task, n uint64,
 	for i := t.GroupIndex; i < end; i++ {
 		a.result.MissingGroups = append(a.result.MissingGroups, i)
 	}
-	mask, err := a.bitmap(ctx, first, a.view.Head)
+	mask, err := a.reader().bitmap(ctx, first, a.view.Head)
 	if err != nil {
 		return nil, err
 	}
@@ -132,7 +132,7 @@ func (a *publicationRound) nextRequested(ctx context.Context, t *Task, n uint64,
 	if err != nil {
 		return nil, err
 	}
-	if err = a.checkCanonical(ctx, a.view.Head.Number.Uint64(), a.view.Head.Hash()); err != nil {
+	if err = a.reader().checkCanonical(ctx, a.view.Head.Number.Uint64(), a.view.Head.Hash()); err != nil {
 		return nil, err
 	}
 	if err = first.saveIndex(a.manager); err != nil {
@@ -147,6 +147,9 @@ func (a *publicationRound) nextRequested(ctx context.Context, t *Task, n uint64,
 		}
 	}
 	if covered, err := a.confirmRequest(ctx, *t, end, mask); err != nil {
+		if t.All {
+			return nil, &observationFailure{error: err}
+		}
 		return nil, err
 	} else if covered != nil {
 		a.reported = covered
@@ -246,7 +249,7 @@ func (a *publicationRound) validateConfirmation(ctx context.Context, saved *conf
 	checks, checkCtx := errgroup.WithContext(ctx)
 	checks.SetLimit(8)
 	for height, hash := range blocks {
-		checks.Go(func() error { return a.checkCanonical(checkCtx, height, hash) })
+		checks.Go(func() error { return a.reader().checkCanonical(checkCtx, height, hash) })
 	}
 	return checks.Wait()
 }
@@ -307,7 +310,7 @@ func (a *publicationRound) confirmRequest(ctx context.Context, t Task, end uint3
 	if err := a.validateConfirmation(ctx, progress, mask); err != nil {
 		return nil, err
 	}
-	if err := a.checkCanonical(ctx, a.view.Head.Number.Uint64(), a.view.Head.Hash()); err != nil {
+	if err := a.reader().checkCanonical(ctx, a.view.Head.Number.Uint64(), a.view.Head.Hash()); err != nil {
 		return nil, err
 	}
 	var confirmed *publicationObservation
@@ -325,7 +328,7 @@ func (a *publicationRound) confirmGroup(ctx context.Context, o *publicationObser
 	if err != nil {
 		return false, err
 	}
-	receipt, err := a.lookupCarrier(ctx, o, a.view.Head)
+	receipt, err := a.reader().lookupCarrier(ctx, o, a.view.Head)
 	if err != nil {
 		return false, errors.Join(err, o.save(a.manager))
 	}
@@ -333,7 +336,7 @@ func (a *publicationRound) confirmGroup(ctx context.Context, o *publicationObser
 		return false, nil
 	}
 	o.reconcile(receipt)
-	check := positionCheck{a.publicationReader, o, primary}
+	check := positionCheck{a.reader(), o, primary}
 	if o.Nonce != nil && r.Included == nil {
 		if _, err = check.observePending(ctx, *o.Nonce, r); err != nil {
 			return false, err

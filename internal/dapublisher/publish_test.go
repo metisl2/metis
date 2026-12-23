@@ -787,12 +787,12 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 			backend.receipts[winner] = &types.Receipt{Status: types.ReceiptStatusSuccessful, TxHash: winner, BlockHash: header.Hash(), BlockNumber: header.Number, Logs: []*types.Log{&local}}
 			observed := o
 			observed.adopt(nonce, r)
-			if err := a.observe(ctx, &observed); err != nil || observed.Included == nil || observed.Included.TxHash != winner || backend.logCalls != 0 {
+			if err := a.reader().observe(ctx, &observed); err != nil || observed.Included == nil || observed.Included.TxHash != winner || backend.logCalls != 0 {
 				t.Fatal("failed to use signed version", winner, observed.Included, backend.logCalls, err)
 			}
 		}
 	})
-	if err = a.observe(ctx, &o); err != nil || o.Included == nil || o.Included.TxHash != external.Hash() {
+	if err = a.reader().observe(ctx, &o); err != nil || o.Included == nil || o.Included.TxHash != external.Hash() {
 		t.Fatal("missing competing carrier", err)
 	}
 	if err = o.save(m); err != nil {
@@ -925,7 +925,7 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		worker.manager = m
 		worker.task = &publicationObservation{BatchID: id, Network: view.Network, Target: view.SettlementTarget, Publisher: sender}
 		check(worker.task.load(m))
-		consumed, e := (&positionCheck{worker.publicationReader, worker.task, primary}).loadPosition(next, nil)
+		consumed, e := (&positionCheck{worker.reader(), worker.task, primary}).loadPosition(next, nil)
 		check(e)
 		permit.Authorization = intent.Authorization
 		approve(t, &worker, permit)
@@ -1084,7 +1084,7 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 	if err = restored.load(m); err != nil {
 		t.Fatal(err)
 	}
-	if err = a.observe(ctx, &restored); err != nil || restored.Included != nil || len(restored.PastInclusions) != 1 || restored.PastInclusions[0].TxHash != external.Hash() || backend.broadcasts != 2 {
+	if err = a.reader().observe(ctx, &restored); err != nil || restored.Included != nil || len(restored.PastInclusions) != 1 || restored.PastInclusions[0].TxHash != external.Hash() || backend.broadcasts != 2 {
 		t.Fatal("orphaned peer retained", err)
 	}
 	newAccount := func(t *testing.T) (*publicationAction, Permission) {
@@ -3005,7 +3005,7 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		// commitment. With the original commitment it can recover offline.
 		detached := publicationObservation{Network: view.Network, Target: view.SettlementTarget, Publisher: sender, BatchID: id, Manifest: manifest, BatchBlobCount: len(hashes), BatchHashes: []common.Hash{{9}}}
 		a.task = &detached
-		if _, err := (&positionCheck{a.publicationReader, &detached, primary}).loadPosition(nonce, nil); err != nil || detached.Nonce != nil {
+		if _, err := (&positionCheck{a.reader(), &detached, primary}).loadPosition(nonce, nil); err != nil || detached.Nonce != nil {
 			t.Fatal("adopted an unrelated commitment", err)
 		}
 		detached.BatchHashes = hashes
@@ -3127,7 +3127,7 @@ func TestCoveredPositionDoesNotReadPreparedBlob(t *testing.T) {
 	backend.head = types.CopyHeader(head)
 	backend.head.Number = big.NewInt(17)
 	a := publicationRound{account: &account{client: client, Prepared: prepared.URL}, view: settlementView{Head: backend.head, FromBlock: 8}}
-	err = a.observe(t.Context(), &observation)
+	err = a.reader().observe(t.Context(), &observation)
 	if err != nil || observation.Included == nil || observation.Included.TxHash != carrier.Hash() {
 		t.Fatalf("expected existing carrier without signing: %v, %+v", err, observation.Included)
 	}
@@ -3135,7 +3135,7 @@ func TestCoveredPositionDoesNotReadPreparedBlob(t *testing.T) {
 	if calls < 2 {
 		t.Fatal("carrier behind first log page not searched")
 	}
-	if err = a.observe(t.Context(), &observation); err != nil || backend.logCalls != calls || observation.Included == nil {
+	if err = a.reader().observe(t.Context(), &observation); err != nil || backend.logCalls != calls || observation.Included == nil {
 		t.Fatal("rescanned known carrier", err, backend.logCalls)
 	}
 	t.Run("overlapping peer carriers", func(t *testing.T) {
@@ -3146,12 +3146,12 @@ func TestCoveredPositionDoesNotReadPreparedBlob(t *testing.T) {
 		backend.logs = []types.Log{unavailable, log}
 		fresh := observation
 		fresh.Included = nil
-		if err := a.observe(t.Context(), &fresh); err != nil || fresh.Included == nil || fresh.Included.TxHash != carrier.Hash() {
+		if err := a.reader().observe(t.Context(), &fresh); err != nil || fresh.Included == nil || fresh.Included.TxHash != carrier.Hash() {
 			t.Fatal("first lookup hid complete peer evidence", err)
 		}
 		backend.logs = []types.Log{unavailable}
 		fresh.Included = nil
-		if err := a.observe(t.Context(), &fresh); err == nil || !strings.Contains(err.Error(), "incomplete lookup") || fresh.Included != nil {
+		if err := a.reader().observe(t.Context(), &fresh); err == nil || !strings.Contains(err.Error(), "incomplete lookup") || fresh.Included != nil {
 			t.Fatal("lost peer lookup failure", err)
 		}
 	})
@@ -3201,7 +3201,7 @@ func TestCoveredPositionDoesNotReadPreparedBlob(t *testing.T) {
 		observe := func() error {
 			ctx, stop := context.WithTimeout(t.Context(), time.Second)
 			defer stop()
-			return worker.observe(ctx, &position)
+			return worker.reader().observe(ctx, &position)
 		}
 		if err := observe(); !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatal("missing log timeout", err)
@@ -3273,7 +3273,7 @@ func TestCoveredPositionDoesNotReadPreparedBlob(t *testing.T) {
 		worker.client = client
 		fresh := observation
 		fresh.Included = nil
-		if err := worker.observe(interrupted, &fresh); !errors.Is(err, context.Canceled) || attempts.Load() != 1 {
+		if err := worker.reader().observe(interrupted, &fresh); !errors.Is(err, context.Canceled) || attempts.Load() != 1 {
 			t.Fatal("missing interruption", err)
 		}
 		raw, err := json.Marshal(fresh)
@@ -3294,7 +3294,7 @@ func TestCoveredPositionDoesNotReadPreparedBlob(t *testing.T) {
 				tc.position.Included = nil
 				ctx, stop := context.WithTimeout(t.Context(), 2*time.Second)
 				defer stop()
-				if err := worker.observe(ctx, &tc.position); err != nil || tc.position.Included == nil || tc.position.Included.TxHash != carrier.Hash() || attempts.Load()-before != tc.want {
+				if err := worker.reader().observe(ctx, &tc.position); err != nil || tc.position.Included == nil || tc.position.Included.TxHash != carrier.Hash() || attempts.Load()-before != tc.want {
 					t.Fatal("stalled candidate blocked peer", attempts.Load(), err)
 				}
 			})
@@ -3310,7 +3310,7 @@ func TestCoveredPositionDoesNotReadPreparedBlob(t *testing.T) {
 				}
 				for range 3 {
 					ctx, stop := context.WithTimeout(t.Context(), time.Second)
-					err := worker.observe(ctx, &position)
+					err := worker.reader().observe(ctx, &position)
 					stop()
 					if err == nil && position.Included != nil && position.Included.TxHash == carrier.Hash() {
 						return
@@ -3330,7 +3330,7 @@ func TestCoveredPositionDoesNotReadPreparedBlob(t *testing.T) {
 	})
 	// A reorg removes the carrier even if the bitmap stays set.
 	backend.receipts[carrier.Hash()].BlockHash = common.Hash{99}
-	if err = a.observe(t.Context(), &observation); err == nil || backend.logCalls == calls {
+	if err = a.reader().observe(t.Context(), &observation); err == nil || backend.logCalls == calls {
 		t.Fatal("stale carrier accepted", err)
 	}
 }

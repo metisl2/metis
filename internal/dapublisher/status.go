@@ -88,7 +88,7 @@ func (o *publicationObservation) key() string {
 	return fmt.Sprintf("publication/%s/%s/%s/group/%03d", o.Network, o.Target.Key(), o.BatchID, o.GroupIndex)
 }
 
-func (o *publicationObservation) load(m *txmanager.Manager) error {
+func (o *publicationObservation) load(m observationJournal) error {
 	b, err := m.Task(o.key())
 	if err == nil {
 		var stored publicationObservation
@@ -150,7 +150,7 @@ type batchIndex struct {
 func (o *publicationObservation) indexKey() string { return "batch-index/" + o.BatchID.Hex() }
 
 // Persist the immutable index once per Batch, before any group can reference it.
-func (o *publicationObservation) saveIndex(m *txmanager.Manager) error {
+func (o *publicationObservation) saveIndex(m observationJournal) error {
 	if len(o.BatchHashes) == 0 {
 		return nil
 	}
@@ -164,7 +164,7 @@ func (o *publicationObservation) saveIndex(m *txmanager.Manager) error {
 	return m.SaveTask(o.indexKey(), b)
 }
 
-func (o *publicationObservation) save(m *txmanager.Manager) error {
+func (o *publicationObservation) save(m observationJournal) error {
 	if err := o.saveIndex(m); err != nil {
 		return err
 	}
@@ -180,7 +180,7 @@ func (o *publicationObservation) tracked(active bool) (txmanager.TrackedTask, er
 	return txmanager.TrackedTask{Key: o.key(), Data: b, Active: active}, err
 }
 
-func savePositions(m *txmanager.Manager, positions []*publicationObservation, active bool) error {
+func savePositions(m observationJournal, positions []*publicationObservation, active bool) error {
 	if err := positions[0].saveIndex(m); err != nil {
 		return err
 	}
@@ -195,7 +195,7 @@ func savePositions(m *txmanager.Manager, positions []*publicationObservation, ac
 	return m.SaveTrackedTasks(updates...)
 }
 
-func (o *publicationObservation) saveTracked(m *txmanager.Manager, active bool) error {
+func (o *publicationObservation) saveTracked(m observationJournal, active bool) error {
 	return savePositions(m, []*publicationObservation{o}, active)
 }
 

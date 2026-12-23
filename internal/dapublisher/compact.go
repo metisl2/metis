@@ -30,10 +30,10 @@ func (a *publicationAction) compactEvidence(ctx context.Context, nonce uint64, h
 	defer cancel()
 	final, err := a.client.HeaderByNumber(ctx, big.NewInt(int64(rpc.FinalizedBlockNumber)))
 	if err != nil || final.Number.Cmp(head.Number) > 0 || final.Number.Uint64() < a.view.FromBlock ||
-		a.checkCanonical(ctx, final.Number.Uint64(), final.Hash()) != nil || a.view.verifyTarget(ctx, a.client, final.Hash()) != nil {
+		a.reader().checkCanonical(ctx, final.Number.Uint64(), final.Hash()) != nil || a.view.verifyTarget(ctx, a.client, final.Hash()) != nil {
 		return false
 	}
-	coverage, err := a.bitmap(ctx, a.task, final)
+	coverage, err := a.reader().bitmap(ctx, a.task, final)
 	return err == nil && coverage.Sign() != 0
 }
 

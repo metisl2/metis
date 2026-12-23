@@ -77,15 +77,46 @@ type account struct {
 	watchAfter, queueAfter string
 }
 
-// A position observer can read the account and one settlement view. It
-// cannot select a spending action or change which group the round reports.
+// An observer persists watches and checks existing liabilities. The account
+// alone owns the signer, spending permission, submission and archive hook.
+type observationJournal interface {
+	Task(string) ([]byte, error)
+	SaveTask(string, []byte) error
+	SaveTrackedTasks(...txmanager.TrackedTask) error
+	Record(uint64) (txmanager.Record, error)
+	CheckpointEthereumFinality(context.Context, txmanager.View) (uint64, error)
+}
+
+type carrierReader interface {
+	HeaderByNumber(context.Context, *big.Int) (*types.Header, error)
+	TransactionByHash(context.Context, common.Hash) (*types.Transaction, bool, error)
+	TransactionReceipt(context.Context, common.Hash) (*types.Receipt, error)
+	FilterLogs(context.Context, ethereum.FilterQuery) ([]types.Log, error)
+	CallContractAtHash(context.Context, ethereum.CallMsg, common.Hash) ([]byte, error)
+}
+
 type publicationReader struct {
-	*account
-	view settlementView
+	client  carrierReader
+	source  prepared.Source
+	view    settlementView
+	policy  txmanager.Policy
+	journal observationJournal
+}
+
+func (a *publicationRound) reader() publicationReader {
+	r := publicationReader{client: a.client, view: a.view}
+	if a.source != nil || a.Prepared != "" {
+		r.source = a.preparedSource()
+	}
+	if a.manager != nil {
+		r.journal, r.policy = a.manager, a.manager.Policy
+	}
+	return r
 }
 
 type publicationRound struct {
-	publicationReader
+	*account
+	view         settlementView
 	confirmation *confirmationProgress
 	plan         *selectionPlan
 	reported     *publicationObservation
@@ -96,7 +127,7 @@ type observationMode uint8
 
 const (
 	primary observationMode = iota
-	unavailableBalance
+	observeOnly
 	rotating
 	operator
 )
@@ -240,7 +271,7 @@ func (a *publicationAction) refreshForSpend(ctx context.Context, nonce uint64, m
 	if current.Block.Number.Cmp(previous.Number) <= 0 {
 		return errViewChanged
 	}
-	if err := a.checkCanonical(ctx, previous.Number.Uint64(), previous.Hash()); err != nil {
+	if err := a.reader().checkCanonical(ctx, previous.Number.Uint64(), previous.Hash()); err != nil {
 		return err
 	}
 	next, err := a.manager.Reconcile(ctx, current)
@@ -250,7 +281,7 @@ func (a *publicationAction) refreshForSpend(ctx context.Context, nonce uint64, m
 	if next != nonce {
 		return errViewChanged
 	}
-	coverage, err := a.bitmap(ctx, a.task, current.Block)
+	coverage, err := a.reader().bitmap(ctx, a.task, current.Block)
 	if err != nil {
 		return err
 	}
@@ -323,7 +354,7 @@ func (a *publicationAction) authorize(ctx context.Context, v txmanager.View, i t
 	if head.Hash() != v.Block.Hash() {
 		return nil, errViewChanged
 	}
-	mask, err := a.bitmap(ctx, o, head)
+	mask, err := a.reader().bitmap(ctx, o, head)
 	if err != nil {
 		return nil, err
 	}
@@ -430,7 +461,7 @@ func (a *publicationAction) checkCoverage(ctx context.Context, head *types.Heade
 	if !a.manual() {
 		return errViewChanged
 	}
-	receipt, err := a.lookupCarrier(ctx, o, head)
+	receipt, err := a.reader().lookupCarrier(ctx, o, head)
 	if err != nil {
 		return err
 	}
@@ -467,7 +498,7 @@ func (a *publicationAction) checkDuplicate(p Permission, nonce uint64) error {
 	return errors.New("unexposed version cannot duplicate coverage")
 }
 
-func (a *publicationReader) checkCanonical(ctx context.Context, height uint64, hash common.Hash) error {
+func (a publicationReader) checkCanonical(ctx context.Context, height uint64, hash common.Hash) error {
 	h, err := a.client.HeaderByNumber(ctx, new(big.Int).SetUint64(height))
 	if err != nil {
 		return err
@@ -478,18 +509,18 @@ func (a *publicationReader) checkCanonical(ctx context.Context, height uint64, h
 	return nil
 }
 
-func (a *publicationReader) loadIndex(ctx context.Context, o *publicationObservation) error {
+func (a publicationReader) loadIndex(ctx context.Context, o *publicationObservation) error {
 	if len(o.BatchHashes) == 0 {
-		if a.source == nil && a.Prepared == "" {
+		if a.source == nil {
 			return errors.New("new publication requires a Prepared URL")
 		}
 		read := ctx
-		if a.manager != nil {
+		if a.policy.RPCTimeout > 0 {
 			var cancel context.CancelFunc
-			read, cancel = context.WithTimeout(ctx, a.manager.Policy.RPCTimeout)
+			read, cancel = context.WithTimeout(ctx, a.policy.RPCTimeout)
 			defer cancel()
 		}
-		prepared, err := readPreparedManifest(read, a.preparedSource(), o.BatchID, o.GroupIndex, o.Network)
+		prepared, err := readPreparedManifest(read, a.source, o.BatchID, o.GroupIndex, o.Network)
 		if err != nil {
 			return err
 		}
@@ -498,7 +529,7 @@ func (a *publicationReader) loadIndex(ctx context.Context, o *publicationObserva
 	return nil
 }
 
-func (a *publicationReader) observe(ctx context.Context, o *publicationObservation) error {
+func (a publicationReader) observe(ctx context.Context, o *publicationObservation) error {
 	if err := a.loadIndex(ctx, o); err != nil {
 		return err
 	}
@@ -556,7 +587,7 @@ func (a *publicationAction) prepare(ctx context.Context, n uint64, p Permission,
 	}
 	var compact bool
 	if !a.manual() {
-		mask, err := a.bitmap(ctx, o, a.view.Head)
+		mask, err := a.reader().bitmap(ctx, o, a.view.Head)
 		if err != nil {
 			return nil, err
 		}
@@ -642,7 +673,7 @@ func (o *publicationObservation) adopt(n uint64, r txmanager.Record) {
 // callbacks. A non-nil record hands final persistence to the selected action.
 func (a *positionCheck) inspect(ctx context.Context, next uint64, reconcileErr error) (eligible *txmanager.Record, err error) {
 	o := a.task
-	m := a.manager
+	m := a.journal
 	if err = o.load(m); err != nil {
 		if errors.Is(err, errInvalidRange) {
 			return nil, errors.Join(err, o.saveTracked(m, false))
@@ -666,7 +697,7 @@ func (a *positionCheck) inspect(ctx context.Context, next uint64, reconcileErr e
 	observe := ctx
 	if a.mode == rotating {
 		var cancel context.CancelFunc
-		observe, cancel = context.WithTimeout(ctx, m.Policy.RPCTimeout)
+		observe, cancel = context.WithTimeout(ctx, a.policy.RPCTimeout)
 		defer cancel()
 	}
 	if err = a.observe(observe, o); err != nil {
@@ -689,14 +720,14 @@ func (a *positionCheck) inspect(ctx context.Context, next uint64, reconcileErr e
 	if o.Included != nil && a.mode != operator {
 		if a.mode == rotating {
 			var cancel context.CancelFunc
-			ctx, cancel = context.WithTimeout(ctx, m.Policy.RPCTimeout)
+			ctx, cancel = context.WithTimeout(ctx, a.policy.RPCTimeout)
 			defer cancel()
 		}
 		final, err := a.finalizedCoverage(ctx, r.Included)
 		watch = !final
 		return nil, err
 	}
-	if a.mode == rotating || a.mode == unavailableBalance || (a.mode == primary && a.permit == "") {
+	if a.mode == rotating || a.mode == observeOnly {
 		return nil, nil
 	}
 	return &r, nil
@@ -707,7 +738,7 @@ func (a *publicationRound) watch(ctx context.Context, t Task, next uint64, recon
 	if a.reported == nil {
 		a.reported = o
 	}
-	_, err := (&positionCheck{a.publicationReader, o, rotating}).inspect(ctx, next, reconcileErr)
+	_, err := (&positionCheck{a.reader(), o, rotating}).inspect(ctx, next, reconcileErr)
 	return err
 }
 
@@ -717,8 +748,10 @@ func (a *publicationRound) choose(ctx context.Context, t Task, next uint64, reco
 	mode := primary
 	if op.Action != "" {
 		mode = operator
+	} else if a.permit == "" {
+		mode = observeOnly
 	}
-	checked := positionCheck{a.publicationReader, o, mode}
+	checked := positionCheck{a.reader(), o, mode}
 	record, err := checked.inspect(ctx, next, reconcileErr)
 	if err != nil || record == nil {
 		return nil, err
@@ -755,13 +788,13 @@ func (a *positionCheck) observePending(ctx context.Context, next uint64, r txman
 	if a.mode == operator {
 		return false, nil
 	}
-	return o.Included != nil || r.ManualRecoveryRequired(time.Now(), a.manager.Policy), nil
+	return o.Included != nil || r.ManualRecoveryRequired(time.Now(), a.policy), nil
 }
 
 // Finality may have advanced on a different branch since observe. Retire
 // the watch only if both the carrier and any local charge survived.
 func (a *positionCheck) finalizedCoverage(ctx context.Context, local *txmanager.Inclusion) (bool, error) {
-	height, err := a.manager.CheckpointEthereumFinality(ctx, txmanager.View{Block: a.view.Head})
+	height, err := a.journal.CheckpointEthereumFinality(ctx, txmanager.View{Block: a.view.Head})
 	if err != nil {
 		return false, err
 	}
@@ -784,7 +817,7 @@ func (a *positionCheck) finalizedCoverage(ctx context.Context, local *txmanager.
 }
 
 func (a *positionCheck) loadPosition(next uint64, reconcileErr error) (r txmanager.Record, err error) {
-	o, m := a.task, a.manager
+	o, m := a.task, a.journal
 	if reconcileErr == nil && (o.Nonce == nil || *o.Nonce != next) {
 		// Several rounds may have been reverted together. Recover the lowest
 		// outstanding round first even if the task last pointed at a later one.

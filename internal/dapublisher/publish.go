@@ -192,7 +192,7 @@ func (p frozenPosition) matchesReceipt(event abi.Event, r *types.Receipt) bool {
 	return slices.ContainsFunc(r.Logs, func(l *types.Log) bool { return p.matches(event, l) })
 }
 
-func canonicalReceipt(ctx context.Context, client *ethclient.Client, hash common.Hash) (*types.Receipt, error) {
+func canonicalReceipt(ctx context.Context, client carrierReader, hash common.Hash) (*types.Receipt, error) {
 	receipt, err := client.TransactionReceipt(ctx, hash)
 	if errors.Is(err, ethereum.NotFound) {
 		return nil, nil
@@ -216,7 +216,7 @@ func canonicalReceipt(ctx context.Context, client *ethclient.Client, hash common
 	return receipt, nil
 }
 
-func (a *publicationReader) lookupCarrier(ctx context.Context, o *publicationObservation, head *types.Header) (*types.Receipt, error) {
+func (a publicationReader) lookupCarrier(ctx context.Context, o *publicationObservation, head *types.Header) (*types.Receipt, error) {
 	p := o.frozenPosition()
 	contract, err := registryABI()
 	if err != nil {
@@ -257,7 +257,7 @@ func (a *publicationReader) lookupCarrier(ctx context.Context, o *publicationObs
 // Give each known hash a turn before historical logs. If a lookup exhausts
 // a fresh round, resume after it. A later hash that got only the tail of a
 // round can retry first on the next one.
-func (a *publicationReader) knownRegistration(ctx context.Context, o *publicationObservation, p frozenPosition, event abi.Event, number *big.Int, s *carrierSearch) (*types.Receipt, error) {
+func (a publicationReader) knownRegistration(ctx context.Context, o *publicationObservation, p frozenPosition, event abi.Event, number *big.Int, s *carrierSearch) (*types.Receipt, error) {
 	count := len(o.SignedVersions)
 	if known := o.Included; known != nil && !slices.Contains(o.SignedVersions, known.TxHash) {
 		count++
@@ -297,7 +297,7 @@ func (a *publicationReader) knownRegistration(ctx context.Context, o *publicatio
 
 // Reuse completed pages across head advances only while the original
 // sampled head is still canonical. RPC failures leave the cursor intact.
-func (a *publicationReader) resumeSearch(ctx context.Context, o *publicationObservation, head *types.Header) (*carrierSearch, error) {
+func (a publicationReader) resumeSearch(ctx context.Context, o *publicationObservation, head *types.Header) (*carrierSearch, error) {
 	height := head.Number.Uint64()
 	if s := o.Search; s != nil && s.AnchorHeight <= height {
 		err := a.checkCanonical(ctx, s.AnchorHeight, s.AnchorHash)
@@ -316,7 +316,7 @@ var errCarrierUnavailable = errors.New("registered publication has no canonical 
 
 // Search newest first. Geth can enforce a smaller rpc.rangelimit than
 // the normal log window. Retry the same upper bound with a shorter page.
-func (a *publicationReader) searchRegistration(ctx context.Context, o *publicationObservation, p frozenPosition, event abi.Event, s *carrierSearch, checkedReceipts bool) (*types.Receipt, error) {
+func (a publicationReader) searchRegistration(ctx context.Context, o *publicationObservation, p frozenPosition, event abi.Event, s *carrierSearch, checkedReceipts bool) (*types.Receipt, error) {
 	start := a.view.FromBlock
 	query := ethereum.FilterQuery{Addresses: []common.Address{p.registry}, Topics: [][]common.Hash{{event.ID}, {p.batch}}}
 	var lookupErr error
@@ -361,7 +361,7 @@ func (a *publicationReader) searchRegistration(ctx context.Context, o *publicati
 
 // Leave time for overlapping carriers. Save the first timeout for a
 // full-window retry while continuing to look for a faster proof.
-func (p frozenPosition) searchPage(ctx context.Context, client *ethclient.Client, event abi.Event, s *carrierSearch, logs []types.Log) (*types.Receipt, error) {
+func (p frozenPosition) searchPage(ctx context.Context, client carrierReader, event abi.Event, s *carrierSearch, logs []types.Log) (*types.Receipt, error) {
 	var lookupErr error
 	for i, entry := range logs {
 		if ctx.Err() != nil {
@@ -396,7 +396,7 @@ func (p frozenPosition) searchPage(ctx context.Context, client *ethclient.Client
 	return nil, lookupErr
 }
 
-func (p frozenPosition) carrierReceipt(ctx context.Context, client *ethclient.Client, event abi.Event, hash, block common.Hash, through uint64) (*types.Receipt, error) {
+func (p frozenPosition) carrierReceipt(ctx context.Context, client carrierReader, event abi.Event, hash, block common.Hash, through uint64) (*types.Receipt, error) {
 	receipt, err := canonicalReceipt(ctx, client, hash)
 	if err != nil || receipt == nil || receipt.BlockNumber.Uint64() > through || receipt.BlockHash != block {
 		return nil, err
@@ -417,7 +417,7 @@ func (p frozenPosition) carrierReceipt(ctx context.Context, client *ethclient.Cl
 	return receipt, nil
 }
 
-func (a *publicationReader) bitmap(ctx context.Context, o *publicationObservation, head *types.Header) (*big.Int, error) {
+func (a publicationReader) bitmap(ctx context.Context, o *publicationObservation, head *types.Header) (*big.Int, error) {
 	contract, err := registryABI()
 	if err != nil {
 		return nil, err

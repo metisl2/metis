@@ -157,7 +157,7 @@ func (a *publicationRound) acceptTask(ctx context.Context, name string, permissi
 		}
 	}
 	if err == nil {
-		err = a.loadIndex(ctx, o)
+		err = a.reader().loadIndex(ctx, o)
 	}
 	if err == nil {
 		err = o.saveTracked(a.manager, true)
@@ -342,6 +342,30 @@ func (a *publicationRound) recoveryReason() string {
 	return ""
 }
 
+// A failed coverage check must reach the caller, but an existing block on
+// the nonce owner takes priority in the worker status.
+type observationFailure struct {
+	error
+	primary error
+}
+
+func (e *observationFailure) Unwrap() error { return e.error }
+
+func (a *publicationRound) statusReason(err error) string {
+	if failure, ok := errors.AsType[*observationFailure](err); ok {
+		if failure.primary != nil {
+			return publicationReason(failure.primary)
+		}
+		if reason := a.recoveryReason(); reason != "" {
+			return reason
+		}
+	}
+	if err != nil {
+		return publicationReason(err)
+	}
+	return a.recoveryReason()
+}
+
 func (a *publicationRound) publishStatus(monitor *telemetry.Worker, err error) error {
 	deployment := "Standalone"
 	if a.live != nil {
@@ -384,11 +408,7 @@ func (a *publicationRound) publishStatus(monitor *telemetry.Worker, err error) e
 	if selected != nil && !selected.Known {
 		enabled = false
 	}
-	reason := publicationReason(err)
-	if reason == "" {
-		reason = a.recoveryReason()
-	}
-	return monitor.Publish(a.manager, a.DailyBudgetWei, a.BalanceWarningWei, task, enabled, reason)
+	return monitor.Publish(a.manager, a.DailyBudgetWei, a.BalanceWarningWei, task, enabled, a.statusReason(err))
 }
 
 func (a *publicationRound) publishResult(out io.Writer, t *Task, err error) error {
@@ -445,7 +465,7 @@ func (a *publicationRound) round(parent context.Context, t *Task, after *string,
 		if balanceErr != nil {
 			o := a.position(task.BatchID, task.GroupIndex)
 			a.reported = o
-			_, err := (&positionCheck{a.publicationReader, o, unavailableBalance}).inspect(ctx, n, reconcileErr)
+			_, err := (&positionCheck{a.reader(), o, observeOnly}).inspect(ctx, n, reconcileErr)
 			return err
 		}
 		return a.process(ctx, task, n, reconcileErr)
@@ -493,14 +513,24 @@ func (a *publicationRound) runQueued(parent, ctx context.Context, after *string,
 	}
 	return a.rotate(parent, ctx, after, n, occupied, primaryErr, reconcileErr, process)
 }
+
 func (a *publicationRound) rotate(parent, ctx context.Context, after *string, n uint64, occupied bool, primaryErr, reconcileErr error, process func(context.Context, Task) error) error {
 	// A stalled nonce may pause sends while other groups still need observation.
 	if occupied {
 		after = &a.watchAfter
 	}
+	combine := func(watchErr error) error {
+		if watchErr == nil {
+			return primaryErr
+		}
+		if occupied {
+			return &observationFailure{errors.Join(primaryErr, watchErr), primaryErr}
+		}
+		return watchErr
+	}
 	key, err := a.manager.NextTask(*after)
 	if err != nil || key == "" {
-		return errors.Join(primaryErr, reconcileErr, err)
+		return combine(errors.Join(reconcileErr, err))
 	}
 	*after = key
 	if a.reported != nil && key == a.reported.key() {
@@ -508,21 +538,21 @@ func (a *publicationRound) rotate(parent, ctx context.Context, after *string, n 
 	}
 	raw, err := a.manager.Task(key)
 	if err != nil {
-		return errors.Join(primaryErr, err)
+		return combine(err)
 	}
 	var o publicationObservation
 	if err = json.Unmarshal(raw, &o); err != nil {
-		return errors.Join(primaryErr, err)
+		return combine(err)
 	}
 	if o.Target != a.view.SettlementTarget || o.Network != a.view.Network || o.Publisher != a.Domain.Sender || key != o.key() {
-		return errors.Join(primaryErr, txmanager.ErrBusy)
+		return combine(txmanager.ErrBusy)
 	}
 	if occupied || o.Indexed {
 		// Rotate through coverage independently of the lowest unresolved nonce.
 		// Only the priority task may sign or broadcast in this round.
 		// Coverage and finality each get a fresh RPC window even after
 		// the send deadline expires. Shutdown still cancels both.
-		return errors.Join(primaryErr, a.watch(parent, Task{BatchID: o.BatchID, GroupIndex: o.GroupIndex}, n, reconcileErr))
+		return combine(a.watch(parent, Task{BatchID: o.BatchID, GroupIndex: o.GroupIndex}, n, reconcileErr))
 	}
 	err = process(ctx, Task{BatchID: o.BatchID, GroupIndex: o.GroupIndex})
 	return err
@@ -644,7 +674,7 @@ func (a *publicationRound) preview(ctx context.Context, out io.Writer, op txmana
 	}
 	decision := publicationAction{publicationRound: a, task: o, operation: op, action: r.ManualAction(op.Action)}
 	decision.task.adopt(op.Nonce, r)
-	if err := decision.observe(ctx, decision.task); err != nil {
+	if err := decision.reader().observe(ctx, decision.task); err != nil {
 		return err
 	}
 	p, err := decision.permission()
@@ -739,7 +769,7 @@ func (a *publicationRound) observeExternal(ctx context.Context, r txmanager.Reco
 	if err != nil {
 		return err
 	}
-	if err = a.observe(ctx, o); err != nil {
+	if err = a.reader().observe(ctx, o); err != nil {
 		return err
 	}
 	return o.saveTracked(a.manager, true)
@@ -754,7 +784,7 @@ func (a *publicationRound) retire(ctx context.Context, out io.Writer, op txmanag
 	if err != nil {
 		return err
 	}
-	if err = a.observe(ctx, o); err != nil {
+	if err = a.reader().observe(ctx, o); err != nil {
 		return err
 	}
 	if o.Included == nil {

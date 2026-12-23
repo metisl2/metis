@@ -34,7 +34,7 @@ type selectionPlan struct {
 	head   *types.Header
 }
 
-func (a *publicationReader) preparedSource() prepared.Source {
+func (a *account) preparedSource() prepared.Source {
 	if a.source != nil {
 		return a.source
 	}
@@ -87,7 +87,7 @@ func (a *publicationRound) prefix(ctx context.Context, h *types.Header) error {
 	if proof.Number.Cmp(h.Number) > 0 {
 		return errViewChanged
 	}
-	return a.checkCanonical(ctx, proof.Number.Uint64(), proof.Hash())
+	return a.reader().checkCanonical(ctx, proof.Number.Uint64(), proof.Hash())
 }
 
 // Authenticate peer coverage before making any missing group eligible.
@@ -101,7 +101,7 @@ func (a *publicationRound) inspectBatch(ctx context.Context, ref prepared.Ref) (
 	}
 	o := a.position(ref.ID, 0)
 	o.bindIndex(p.Manifest, p.BlobVersionedHashes, p.PreparedAt)
-	mask, e := a.bitmap(ctx, o, a.view.Head)
+	mask, e := a.reader().bitmap(ctx, o, a.view.Head)
 	if e != nil {
 		return nil, e
 	}
@@ -244,7 +244,7 @@ func (a *publicationAction) revalidate(ctx context.Context, h *types.Header, per
 		if plan.head.Number.Cmp(h.Number) > 0 {
 			return errViewChanged
 		}
-		if e := a.checkCanonical(ctx, plan.head.Number.Uint64(), plan.head.Hash()); e != nil {
+		if e := a.reader().checkCanonical(ctx, plan.head.Number.Uint64(), plan.head.Hash()); e != nil {
 			return e
 		}
 	}
@@ -285,7 +285,7 @@ func (a *publicationRound) recoveryPlan(ctx context.Context, o *publicationObser
 	if e = a.checkSelected(ctx, start, ref); e != nil {
 		return e
 	}
-	mask, e := a.bitmap(ctx, o, a.view.Head)
+	mask, e := a.reader().bitmap(ctx, o, a.view.Head)
 	if e != nil {
 		return e
 	}
