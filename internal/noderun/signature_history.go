@@ -219,8 +219,8 @@ func (s *service) installDownloadedHistory(ctx context.Context, step *historySte
 		if err := step.admit(ctx, s, parent.H+1); err != nil {
 			return err
 		}
-		if s.node.Head() != parent || s.stopping {
-			return errors.New("signature sync parent or signing role changed")
+		if s.node.Head() != parent {
+			return errors.New("signature sync parent changed")
 		}
 		result, err := w.installRange(ctx, end, a, m, load)
 		if result.advanced() && step == s.syncer.active {

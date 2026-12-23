@@ -1,17 +1,12 @@
 package bridgeclient
 
 import (
-	"errors"
-
 	"github.com/ethereum/go-ethereum/common"
 
 	"github.com/metisl2/metis/protocol/bridge"
 )
 
 func batchCalldata(ranges []selection) ([]byte, error) {
-	if len(ranges) == 0 || len(ranges) > bridge.MaxBatchRanges {
-		return nil, errors.New("invalid execution batch range count")
-	}
 	var segments []bridge.Segment
 	opened := make(map[bridge.RootIdentity]bridge.RootInput)
 	for _, p := range ranges {
