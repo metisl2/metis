@@ -266,15 +266,11 @@ func (l *Live) BlobBytes(ctx context.Context, id common.Hash, i int) ([]byte, er
 	}
 	b, err := l.archive.Blob(id, uint32(i)) // #nosec G115 -- bounded by the frozen hash list.
 	if err == nil {
-		hashes, e := da.BlobHashes([]kzg4844.Blob{b})
-		err = e
-		if err == nil && hashes[0] != p.BlobVersionedHashes[i] {
-			err = &da.BlobError{Index: i, Err: da.ErrBlobMismatch}
-		}
+		_, err = da.MatchBlob(b[:], p.BlobVersionedHashes[i])
 	}
 	if err != nil {
 		l.failed(id)
-		return nil, errors.Join(ErrNotAvailable, err)
+		return nil, errors.Join(ErrNotAvailable, &da.BlobError{Index: i, Err: err})
 	}
 	return b[:], nil
 }

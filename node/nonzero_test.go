@@ -1,15 +1,21 @@
 package node
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core"
+	"github.com/ethereum/go-ethereum/core/rawdb"
+	"github.com/ethereum/go-ethereum/ethdb/pebble"
 	"github.com/ethereum/go-ethereum/params"
 
 	"github.com/metisl2/metis/consensus"
@@ -20,6 +26,7 @@ import (
 	"github.com/metisl2/metis/protocol"
 	metisrpc "github.com/metisl2/metis/rpc"
 	"github.com/metisl2/metis/state"
+	"github.com/metisl2/metis/storage"
 )
 
 func TestNonzeroExecutionGenesis(t *testing.T) {
@@ -299,5 +306,194 @@ func TestLegacyValidatorRecovery(t *testing.T) {
 	auction, err := protocol.DecodeRecord(f.steps[6].Record)
 	if err != nil || auction.Validator != nil || auction.Open.ValidatorKeyID != next.Key().ID(protocol.NetworkInstanceID(img.NetworkInstanceID())) || auction.Winner.Bid.SequencerIndex != 2 || auction.Winner.Bid.Amount != 0 || f.n.head.E != 48 {
 		t.Fatal("first auction after joint activation", err)
+	}
+}
+
+// Exercise the same H1 payments through the signed WAL and a two-height
+// evidence range. Only the producing Validator has a signing duty.
+func TestInterruptedPrincipalPayments(t *testing.T) {
+	const crashExit = 73
+	if dir := os.Getenv("METIS_PAYMENT_CRASH_DIR"); dir != "" {
+		img, err := genesis.BuildInstalled(os.Getenv("METIS_PAYMENT_NETWORK"), "../contracts/out")
+		if err != nil {
+			t.Fatal(err)
+		}
+		n, err := OpenNode(dir, img)
+		if err != nil {
+			t.Fatal(err)
+		}
+		validator := signerWithSource(t, filepath.Join(dir, "validator"), 1, true, img.Schedule)
+		signatures := 0
+		validator.OnSigningStage = func(p protocol.SigningPurpose, event string) {
+			if p == protocol.ResultSigning && event == "signed" {
+				signatures++
+			}
+		}
+		tx, err := os.ReadFile(filepath.Join(dir, "payment.tx"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		clock := testClock(n.Head().Time)
+		raw, err := n.ProduceBlock(t.Context(), &clock, validator, Production{Pool: fixedSelection{transactions: [][]byte{tx}}})
+		if err != nil || signatures != 1 {
+			t.Fatal("result signatures", signatures, err)
+		}
+		recovered, err := n.ResumeSignedResult(t.Context(), validator)
+		if err != nil || signatures != 1 || !bytes.Equal(raw, recovered) {
+			t.Fatal("signed result changed on retry", signatures, err)
+		}
+		n.afterSync = func(point string) {
+			if point == os.Getenv("METIS_PAYMENT_STAGE") {
+				os.Exit(crashExit)
+			}
+		}
+		t.Fatal("missed payment interruption", n.Import(t.Context(), raw))
+	}
+	img, network := testgenesis.MigrationFrom(t, "../spec/testvectors/migration/all-exiting")
+	f := newRequestNodes(t, img)
+	tx := f.signedTx(3, common.HexToAddress("0xcafe"), 1, nil)
+	f.selfBuild(tx)
+	first := f.n.Head()
+	block := rawdb.ReadBlock(f.n.el, first.ExecutionHash, first.E)
+	receipts := rawdb.ReadReceiptsRLP(f.n.el, first.ExecutionHash, first.E)
+	if len(block.Transactions()) != 1 || len(receipts) == 0 || len(block.Withdrawals()) != 2 {
+		t.Fatalf("H1 transactions=%d receipt bytes=%d payments=%d", len(block.Transactions()), len(receipts), len(block.Withdrawals()))
+	}
+	if p := block.Withdrawals(); p[0].Amount != 9 || p[1].Amount != 1 {
+		t.Fatal("incorrect principal amounts", p)
+	}
+	f.selfBuild()
+	verifier, proof, load := installedTestRange(t, f.n, 1, 2)
+	check := func(t *testing.T, n *Node, want protocol.Head) {
+		t.Helper()
+		if n.Head() != want || n.native.Ledger.Meta.NextIndex != 2 || n.native.Custody.UnpaidPrincipalGwei != 16 {
+			t.Fatalf("recovered H%d with different head or payment cursor", want.H)
+		}
+		if !bytes.Equal(rawdb.ReadReceiptsRLP(n.el, first.ExecutionHash, first.E), receipts) {
+			t.Fatal("payment block receipts changed")
+		}
+		payments := rawdb.ReadBlock(n.el, first.ExecutionHash, first.E).Withdrawals()
+		if len(payments) != 2 {
+			t.Fatal("missing or repeated payment", payments)
+		}
+		for i, seq := range []uint64{1, 4} {
+			r := requestAt(t, n.native, seq)
+			if r.Status != state.Paid || r.QueuePosition != uint64(i) || payments[i].Index != uint64(i) || *payments[i] != *block.Withdrawals()[i] {
+				t.Fatalf("request %d and withdrawal %d diverged", seq, i)
+			}
+		}
+	}
+	for _, stage := range []string{"prepare", "trie", "execution", "consensus", "published"} {
+		t.Run(stage, func(t *testing.T) {
+			dir := t.TempDir()
+			if err := img.Install(dir); err != nil {
+				t.Fatal(err)
+			}
+			t.Parallel()
+			if err := os.WriteFile(filepath.Join(dir, "payment.tx"), tx, 0600); err != nil {
+				t.Fatal(err)
+			}
+			cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestInterruptedPrincipalPayments$")
+			cmd.Env = append(os.Environ(), "METIS_PAYMENT_CRASH_DIR="+dir, "METIS_PAYMENT_NETWORK="+network, "METIS_PAYMENT_STAGE="+stage)
+			if out, err := cmd.CombinedOutput(); err == nil || cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != crashExit {
+				t.Fatalf("payment crash %v: %s", err, out)
+			}
+			if stage == "trie" {
+				checkUnmatchedPaymentRoot(t, dir, img)
+			}
+			n, err := OpenNode(dir, img)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = n.Close() }()
+			check(t, n, first)
+			if raw, err := n.Records().InstalledRecord(1); err != nil || !bytes.Equal(raw, f.steps[0].Record) {
+				t.Fatal("different signed input", err)
+			}
+			validator := signerWithSource(t, filepath.Join(dir, "validator"), 1, true, img.Schedule)
+			defer func() { _ = validator.Close() }()
+			validator.OnSigningStage = func(p protocol.SigningPurpose, event string) {
+				if event == "signed" {
+					t.Fatalf("re-signed %s", p)
+				}
+			}
+			if raw, err := n.ResumeSignedResult(t.Context(), validator); err != nil || raw != nil {
+				t.Fatal("unexpected pending signature after recovery", err)
+			}
+			if err := n.Import(t.Context(), f.steps[0].Record); err != nil {
+				t.Fatal(err)
+			}
+			check(t, n, first)
+			if err := n.Import(t.Context(), f.steps[1].Record); err != nil {
+				t.Fatal(err)
+			}
+			check(t, n, f.n.Head())
+		})
+	}
+	for _, stage := range []string{"signature-intent", "range-trie", "signature-height-1", "signature-height-2"} {
+		t.Run(stage, func(t *testing.T) {
+			dir := t.TempDir()
+			n := installed(t, dir, img)
+			t.Parallel()
+			parent := n.Head()
+			var installs int
+			n.afterSync = func(point string) {
+				if n.History().Head() != parent {
+					t.Fatal("exposed a partial range")
+				}
+				if point == "signature-height" {
+					installs++
+					point += "-" + strconv.Itoa(installs)
+				}
+				if stage == point || stage == "range-trie" && point == "trie" {
+					panic(stage)
+				}
+			}
+			func() {
+				defer func() {
+					if r := recover(); r != stage {
+						t.Fatalf("missed interruption %s: %v", stage, r)
+					}
+				}()
+				if err := n.InstallSignatureRange(t.Context(), verifier, &proof, load); err != nil {
+					t.Fatal(err)
+				}
+			}()
+			if err := n.Close(); err != nil {
+				t.Fatal(err)
+			}
+			n, err := OpenNode(dir, img)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = n.Close() }()
+			check(t, n, f.n.Head())
+			if err := n.InstallSignatureRange(t.Context(), verifier, &proof, nil); err != nil {
+				t.Fatal(err)
+			}
+			check(t, n, f.n.Head())
+		})
+	}
+}
+
+// Only the pending record's verified successor may already be durable.
+func checkUnmatchedPaymentRoot(t *testing.T, dir string, img *genesis.Image) {
+	t.Helper()
+	other := t.TempDir()
+	if err := os.CopyFS(other, os.DirFS(dir)); err != nil {
+		t.Fatal(err)
+	}
+	cl, err := pebble.New(filepath.Join(other, "genesis", "cl"), 16, 16, "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := errors.Join(cl.Put([]byte(storage.PendingExecutionRootKey), common.Hash{}.Bytes()), cl.Close()); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := OpenNode(other, img); err == nil {
+		_ = n.Close()
+		t.Fatal("accepted an unmatched durable payment state")
+	} else if !strings.Contains(err.Error(), "path state ahead of recoverable common head") {
+		t.Fatalf("unexpected recovery error: %v", err)
 	}
 }

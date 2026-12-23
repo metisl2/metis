@@ -198,8 +198,7 @@ func (s *service) openHost(cfg *runtimeConfig, dir string) error {
 
 func (s *service) bootstrap(ctx context.Context, sourceDir string, count uint64) error {
 	return s.withWriter(func(w chainWriter) error {
-		_, err := w.apply(func() error { return s.node.ReplayDirectory(ctx, sourceDir, count, s.signer) })
-		return err
+		return w.replayDirectory(ctx, sourceDir, count)
 	})
 }
 

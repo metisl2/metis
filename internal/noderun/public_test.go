@@ -29,6 +29,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus/testutil"
 
 	"github.com/metisl2/metis/consensus"
+	"github.com/metisl2/metis/da"
 	"github.com/metisl2/metis/internal/jsonfile"
 	"github.com/metisl2/metis/internal/telemetry"
 	"github.com/metisl2/metis/internal/testarchive"
@@ -103,8 +104,24 @@ func TestHistoryFallback(t *testing.T) {
 	source.host.Handle(p2p.HeadersByRange, source.headerExchange().ServeRange)
 	info := peer.AddrInfo{ID: source.host.ID(), Addrs: source.host.Addrs()}
 	target := source.commonHead()
-	for _, mode := range []string{"gateway", "public"} {
-		t.Run(mode, func(t *testing.T) {
+	raw, err := source.node.Records().InstalledRecord(target.H)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, _, err := da.BuildBatch([][]byte{raw}, source.image.Schedule)
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoded, err := m.ABIEncode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ mode, cause string }{
+		{"gateway", "missing"}, {"public", "missing"},
+		{"gateway", "mismatch"}, {"public", "mismatch"},
+	} {
+		t.Run(tc.mode+"/"+tc.cause, func(t *testing.T) {
+			mode := tc.mode
 			history := ""
 			if mode == "public" {
 				history = HistoryFull
@@ -122,6 +139,15 @@ func TestHistoryFallback(t *testing.T) {
 			awaitRemoteHead(t, local.host, info.ID, target)
 			head, id := target.BlockAnchor(), common.Hash{42}
 			fact := protocol.FinalizedRange{Head: head, ID: id, BatchCommitment: common.Hash{1}}
+			wantRequests := int32(1)
+			if tc.cause == "mismatch" {
+				local.retention.FinalityEvidence = t.TempDir()
+				path := filepath.Join(local.retention.FinalityEvidence, fact.BatchCommitment.Hex()+".manifest.abi")
+				if err := os.WriteFile(path, encoded, 0600); err != nil {
+					t.Fatal(err)
+				}
+				wantRequests = 0
+			}
 			if err := local.node.PublishSettlement(protocol.SettlementFacts{Network: local.image.NetworkInstanceID(), Genesis: local.image.Commitments.GenesisBlockID, Instance: common.Hash{1}, DATracking: true, Finalized: &head, FinalizedID: id, FinalizedRecords: []protocol.FinalizedRange{fact}}); err != nil {
 				t.Fatal(err)
 			}
@@ -131,18 +157,26 @@ func TestHistoryFallback(t *testing.T) {
 				return nil, p2p.ErrMissingHistory
 			})
 			source.host.Handle(p2p.Chunk, func(peer.ID, []byte) ([]byte, error) { return []byte{0}, nil })
+			var diagnosis string
 			if mode == "public" {
 				local.syncSources(ctx, []peer.ID{info.ID}, newSyncSchedule())
-				if !strings.Contains(local.progress.Reason, p2p.ErrInvalidBundle.Error()) || !strings.Contains(local.progress.Reason, p2p.ErrMissingHistory.Error()) {
-					t.Errorf("public diagnosis %q", local.progress.Reason)
-				}
+				diagnosis = local.progress.Reason
 			} else {
 				err = local.syncTarget(ctx, info, target, nil)
-				if !errors.Is(err, p2p.ErrInvalidBundle) || errors.Is(err, p2p.ErrMissingHistory) || !needsConfirmation(err, local.commonHead(), target) || !strings.Contains(err.Error(), p2p.ErrMissingHistory.Error()) {
-					t.Errorf("gateway diagnosis %v", err)
+				if !errors.Is(err, p2p.ErrInvalidBundle) || errors.Is(err, p2p.ErrMissingHistory) || !needsConfirmation(err, local.commonHead(), target) {
+					t.Fatalf("gateway classification %v", err)
+				}
+				diagnosis = err.Error()
+			}
+			for _, detail := range []string{p2p.ErrInvalidBundle.Error(), p2p.ErrMissingHistory.Error(), "finalized H1", fact.BatchCommitment.Hex()} {
+				if !strings.Contains(diagnosis, detail) {
+					t.Errorf("missing %q in %q", detail, diagnosis)
 				}
 			}
-			if attempts.Load() != 1 || local.commonHead().H != 0 || testutil.ToFloat64(metrics.Failures.WithLabelValues("invalid_bundle")) != 1 || testutil.ToFloat64(metrics.Failures.WithLabelValues("missing_history")) != 0 {
+			if tc.cause == "mismatch" && !strings.Contains(diagnosis, "commitment mismatch") {
+				t.Errorf("lost candidate error in %q", diagnosis)
+			}
+			if attempts.Load() != wantRequests || local.commonHead().H != 0 || testutil.ToFloat64(metrics.Failures.WithLabelValues("invalid_bundle")) != 1 || testutil.ToFloat64(metrics.Failures.WithLabelValues("missing_history")) != 0 {
 				t.Errorf("wrong fallback metric or progress after %d attempts", attempts.Load())
 			}
 			source.host.Handle(p2p.Chunk, source.history.Chunk)
@@ -151,7 +185,7 @@ func TestHistoryFallback(t *testing.T) {
 			} else if err := local.syncTarget(ctx, info, target, nil); err != nil {
 				t.Fatal(err)
 			}
-			if attempts.Load() != 2 || local.commonHead() != target || testutil.ToFloat64(metrics.Failures.WithLabelValues("invalid_bundle")) != 1 {
+			if attempts.Load() != 2*wantRequests || local.commonHead() != target || testutil.ToFloat64(metrics.Failures.WithLabelValues("invalid_bundle")) != 1 {
 				t.Fatal("signed retry did not clear fallback or retain the failure count", attempts.Load(), local.commonHead(), local.progress)
 			}
 		})
@@ -1492,10 +1526,14 @@ func TestPublicWorkIsolation(t *testing.T) {
 
 	join, stopJoin := context.WithTimeout(ctx, 5*time.Second)
 	defer stopJoin()
-	for !slices.Contains(local.mesh.Blocks.ListPeers(), history.host.ID()) {
+	// ListPeers can report a subscription before GossipSub forwards to it.
+	// JoinPublic's default tag tracer protects the peer on GRAFT for this topic.
+	receiverID := history.host.ID()
+	meshTag := "pubsub:" + local.mesh.Blocks.String()
+	for !slices.Contains(local.mesh.Blocks.ListPeers(), receiverID) || !local.host.ConnManager().IsProtected(receiverID, meshTag) {
 		select {
 		case <-join.Done():
-			t.Fatal("header peer did not join")
+			t.Fatal("history peer did not join the block topic mesh")
 		case <-time.After(10 * time.Millisecond):
 		}
 	}

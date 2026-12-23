@@ -15,9 +15,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/cockroachdb/pebble/v2"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/ethereum/go-ethereum/ethclient"
 	gethrpc "github.com/ethereum/go-ethereum/rpc"
 
 	"github.com/ethereum/go-ethereum/common/hexutil"
@@ -27,6 +29,7 @@ import (
 	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/jsonfile"
 	"github.com/metisl2/metis/internal/l1sync"
+	"github.com/metisl2/metis/internal/settlementview"
 	"github.com/metisl2/metis/l1source"
 	metisnode "github.com/metisl2/metis/node"
 	"github.com/metisl2/metis/protocol"
@@ -279,12 +282,92 @@ func verifyFirstProofPublication(t *testing.T, work string, image *genesis.Image
 	if err != nil || len(paths) != 2 {
 		t.Fatal("expected live tasks for both epochs", paths, err)
 	}
+	var last publication.Task
 	for _, path := range paths {
 		task, err := jsonfile.Read[publication.Task](path)
 		if err != nil {
 			t.Fatal(err)
 		}
 		verifyLivePromotion(t, work, image, idx, db, store, r, scratch, task)
+		if task.Manifest.Epoch == 1 {
+			last = task
+		}
+	}
+	cut, err := settlementview.Read(ctx, filepath.Join(scratch, "route.json"), image)
+	if err != nil {
+		t.Fatal(err)
+	}
+	el, err := ethclient.DialContext(ctx, cut.Execution)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer el.Close()
+	c.Store = r
+	verifyLiveRetry(t, c, image, idx, cut, el, last)
+}
+
+// Interrupt staging between the two epochs while an earlier publication
+// is withdrawn. On restart the sealed proof is no longer available.
+func verifyLiveRetry(t *testing.T, c proofConfig, image *genesis.Image, idx *indexer.Index, cut settlementview.View, el *ethclient.Client, last publication.Task) {
+	t.Helper()
+	ctx := t.Context()
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	c.Database, c.EvidenceWork = filepath.Join(t.TempDir(), "retry"), t.TempDir()
+	store, db, err := c.Store.open(ctx, c.Database)
+	check(err)
+	defer func() {
+		if db != nil {
+			_ = db.Close()
+		}
+	}()
+	pub := publication.Publisher{Image: image, Index: idx, Ledger: db, Store: store}
+	live, err := pub.OpenLive(ctx, cut, el)
+	check(err)
+	check(live.Publish(ctx, last))
+	m := last.Manifest
+	key := fmt.Sprintf("v1/trees/%s/epochs/%d/live.json", m.Tree, m.Epoch)
+	head, err := store.Client.HeadObject(ctx, &s3.HeadObjectInput{Bucket: &store.Bucket, Key: &key})
+	check(err)
+	_, err = store.Client.PutObject(ctx, &s3.PutObjectInput{
+		Bucket: &store.Bucket, Key: &key, IfMatch: head.ETag, Body: strings.NewReader("null"),
+	})
+	check(err)
+	// Both directories are private to the test. Keep the predecessor's
+	// stage separate from the new endpoint's partially staged inbox.
+	ref := m.RootRef.Hex()
+	check(os.Remove(filepath.Join(last.Stage, "v1/rootrefs", ref+".bin")))
+	blocked := filepath.Join(c.EvidenceWork, "executor-live", cut.AcceptedID.Hex(), ref+".json")
+	check(os.MkdirAll(blocked, 0700))
+	var monitor proofMonitor
+	err = publishLiveView(ctx, c, pub, cut, el)
+	check(monitor.write(c, idx, err))
+	status, err := jsonfile.Read[proofMonitor](c.Database + ".status.json")
+	check(err)
+	if !strings.Contains(status.LastError, "restore live "+ref) || !strings.Contains(status.LastError, blocked) {
+		t.Fatal("expected both predecessor and inbox errors", status.LastError)
+	}
+	check(db.Close())
+	check(os.Remove(blocked))
+	store, db, err = c.Store.open(ctx, c.Database)
+	check(err)
+	pub.Store, pub.Ledger = store, db
+	c.RPC, c.ArchiveRPC = "", ""
+	if err := publishLiveView(ctx, c, pub, cut, el); !errors.Is(err, publication.ErrLiveRepairPending) {
+		t.Fatal("missing predecessor diagnostic before replacement", err)
+	}
+	check(publishLiveView(ctx, c, pub, cut, el))
+	obj, err := store.Client.GetObject(ctx, &s3.GetObjectInput{Bucket: &store.Bucket, Key: &key})
+	check(err)
+	defer func() { _ = obj.Body.Close() }()
+	var got publication.Manifest
+	check(json.NewDecoder(obj.Body).Decode(&got))
+	if got != m {
+		t.Fatal("failed to resume at the second epoch", got)
 	}
 }
 

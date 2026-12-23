@@ -850,7 +850,7 @@ func (n *History) EvidenceCoverage(h uint64) (signature, finalized protocol.Hist
 }
 
 // Only the final CL batch selects the successor CommonHead. Progress names the
-// last synced execution/archive pair and allows an interrupted trie write to rewind.
+// last synced execution/archive pair. Replay verifies any durable successor.
 func (n *Node) finishEvidenceRange(ctx context.Context, intent rangeInstallIntent, j protocol.SignaturePublicValues) error {
 	if intent.Parent != n.head || intent.StagedThrough != j.EndHeight || intent.StagedThrough <= intent.Parent.H {
 		return errors.New("signature intent parent mismatch")
@@ -943,9 +943,6 @@ func (work *installer) commitReplayStep(ctx context.Context, step rangeStep, int
 			return errors.New("unexpected pending signature path root")
 		}
 		if err := storage.WaitPathHistory(ctx, work.trie); err != nil {
-			return err
-		}
-		if err := work.trie.Recover(work.head.ExecutionRoot); err != nil {
 			return err
 		}
 	}

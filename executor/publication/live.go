@@ -79,8 +79,13 @@ func (l *Live) Publish(ctx context.Context, t Task) error {
 		return err
 	}
 	if exists && prev.Ready {
-		// Reuse the acknowledged PUT only after rechecking its opening.
-		return p.Store.setLive(ctx, p.Ledger, m, &m, false, current)
+		// Check the acknowledged object only when changing the pointer.
+		return p.Store.publishLive(ctx, p.Ledger, m, func() error {
+			if err := p.Store.verifyLiveRef(ctx, m); err != nil {
+				return err
+			}
+			return current()
+		})
 	}
 	intent := liveIntent{Block: cut.ExecutionHead.Number.Uint64(), Hash: cut.ExecutionHead.Hash(), Accepted: cut.AcceptedID, Post: cut.Accepted, Task: t}
 	if err := intent.save(p.Ledger); err != nil {
@@ -90,90 +95,159 @@ func (l *Live) Publish(ctx context.Context, t Task) error {
 	if err := upload.write(ctx, cursor); err != nil {
 		return err
 	}
-	if err := p.Store.setLive(ctx, p.Ledger, m, &m, false, current); err != nil {
+	if err := p.Store.publishLive(ctx, p.Ledger, m, current); err != nil {
 		return err
 	}
 	intent.Ready = true
 	return intent.save(p.Ledger)
 }
 
+// ErrLiveRepairPending means all displaced references have been handled.
+// A newly installed endpoint can publish while a predecessor is unavailable.
+var ErrLiveRepairPending = errors.New("live predecessor repair pending")
+
+// Preserve earlier diagnostics when a later epoch stops reconciliation.
+// Only a completed pass may expose ErrLiveRepairPending to errors.Is.
+func repairResult(stop error, pending []error) error {
+	if stop == nil {
+		return errors.Join(pending...)
+	}
+	if len(pending) != 0 {
+		return fmt.Errorf("%w\n%s", stop, errors.Join(pending...).Error())
+	}
+	return stop
+}
+
 // Rewind removes only displaced pointers, restoring a still-canonical
 // predecessor when the new tip has not yet been installed locally.
 func (l *Live) Rewind(ctx context.Context) error {
-	p, cut, el := l.publisher, l.cut, l.el
-	db := p.Ledger
+	db := l.publisher.Ledger
 	// Rebuild the contiguous prefix on this branch. Never forget immutable
 	// material or the permanent archive cursor.
-	for _, prefix := range []string{"live-covered", "live-staged"} {
+	for _, prefix := range []string{"live-covered", "live-staged", "live-repair"} {
 		if err := db.DeleteRange([]byte(prefix+"/"), []byte(prefix+"0"), pebble.Sync); err != nil {
 			return err
 		}
 	}
-	check := func() error { return cut.Current(ctx, el) }
-	// Revisit old epochs and the predecessor tree even after a Genesis fallback.
-	it, err := db.NewIter(&pebble.IterOptions{LowerBound: []byte("live/"), UpperBound: []byte("live0")})
+	epochs, err := l.classifyEpochs(ctx)
 	if err != nil {
 		return err
 	}
-	defer func() { _ = it.Close() }()
-	type epoch struct {
-		tree   common.Hash
-		number uint64
-	}
-	best := map[epoch]liveIntent{}
-	var withdrawn []liveIntent
-	for it.First(); it.Valid(); it.Next() {
-		var intent liveIntent
-		if err = json.Unmarshal(it.Value(), &intent); err != nil {
-			return err
-		}
-		valid, err := cut.Recheck(ctx, el, intent.Task.Height, intent.Accepted)
-		if err != nil {
-			return err
-		}
-		m := intent.Task.Manifest
-		if valid {
-			k := epoch{m.Tree, m.Epoch}
-			if intent.Ready && intent.Task.Height > best[k].Task.Height {
-				best[k] = intent
-			}
-		} else {
-			withdrawn = append(withdrawn, intent)
-		}
-	}
-	if err = it.Error(); err != nil {
-		return err
-	}
-	// Prefer a still valid lower endpoint even when the replacement tip has
-	// not been installed locally. Only replace the displaced reference.
 	var unavailable []error
-	for _, intent := range withdrawn {
-		m := intent.Task.Manifest
-		var next *Manifest
-		if older, ok := best[epoch{m.Tree, m.Epoch}]; ok {
-			if err := p.verifyRetained(older); err != nil {
-				// A missing replacement cannot keep a displaced pointer live.
-				// Retain its material and report it after all withdrawals.
-				unavailable = append(unavailable, fmt.Errorf("restore live %s: %w", older.Task.Manifest.RootRef, err))
-			} else {
-				next = &older.Task.Manifest
+	for path, e := range epochs {
+		err := l.restoreEpoch(ctx, path, e)
+		if errors.Is(err, ErrLiveRepairPending) {
+			unavailable = append(unavailable, err)
+			// Pin the surviving intent before forgetting the displaced ones.
+			if saveErr := db.Set(repairKey(e.best.Task.Manifest.RootRef), nil, pebble.Sync); saveErr != nil {
+				return repairResult(saveErr, unavailable)
 			}
+		} else if err != nil {
+			return repairResult(err, unavailable)
 		}
-		if err := p.Store.setLive(ctx, db, m, next, true, check); err != nil {
-			return err
-		}
-		if err := db.Delete(promotionKey(m.RootRef), pebble.Sync); err != nil {
-			return err
-		}
-		if err := db.Delete([]byte("live/"+m.RootRef.Hex()), pebble.Sync); err != nil {
-			return err
+		for ref := range e.displaced {
+			if err := db.Delete(promotionKey(ref), pebble.Sync); err != nil {
+				return repairResult(err, unavailable)
+			}
+			if err := db.Delete([]byte("live/"+ref.Hex()), pebble.Sync); err != nil {
+				return repairResult(err, unavailable)
+			}
 		}
 	}
 	return errors.Join(unavailable...)
 }
 
+func repairKey(ref common.Hash) []byte { return []byte("live-repair/" + ref.Hex()) }
+
+// RetryRepairs runs only on a verified extension. Accepted records are
+// append-only there, so the surviving intents still belong to this branch.
+func (l *Live) RetryRepairs(ctx context.Context) error {
+	db := l.publisher.Ledger
+	var unavailable []error
+	err := visitRetained(db, "live-repair", func(ref, _ []byte) error {
+		intent, ok, err := taskValue[liveIntent](db, append([]byte("live/"), ref...))
+		if err != nil {
+			return err
+		}
+		if !ok || !intent.Ready {
+			return fmt.Errorf("missing ready live predecessor %s", ref)
+		}
+		m := intent.Task.Manifest
+		// Nothing is displaced on an extension. Only an explicit null
+		// can be filled, even if another publisher wins a CAS retry.
+		err = l.restoreEpoch(ctx, livePath(m), &liveEpoch{best: &intent, displaced: map[common.Hash]bool{}})
+		if errors.Is(err, ErrLiveRepairPending) {
+			unavailable = append(unavailable, err)
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		return db.Delete(repairKey(m.RootRef), pebble.Sync)
+	})
+	return repairResult(err, unavailable)
+}
+
+func (l *Live) restoreEpoch(ctx context.Context, path string, e *liveEpoch) error {
+	p := l.publisher
+	err := p.Store.updateLive(ctx, p.Ledger, path, e.displaced, func() (*Manifest, error) {
+		if e.best == nil {
+			return nil, nil
+		}
+		if err := p.verifyRetained(ctx, *e.best); err != nil {
+			return nil, fmt.Errorf("restore live %s: %w", e.best.Task.Manifest.RootRef, err)
+		}
+		return &e.best.Task.Manifest, nil
+	}, func() error { return l.cut.Current(ctx, l.el) })
+	if errors.Is(err, errMissingLivePointer) {
+		if e.best == nil {
+			return nil // An uncertain PUT may never have reached the bucket.
+		}
+		return fmt.Errorf("%w: restore live %s: %w %s", ErrLiveRepairPending, e.best.Task.Manifest.RootRef, err, path)
+	}
+	return err
+}
+
+type liveEpoch struct {
+	best      *liveIntent
+	displaced map[common.Hash]bool
+}
+
+func (l *Live) classifyEpochs(ctx context.Context) (map[string]*liveEpoch, error) {
+	// Revisit old epochs and the predecessor tree even after a Genesis fallback.
+	it, err := l.publisher.Ledger.NewIter(&pebble.IterOptions{LowerBound: []byte("live/"), UpperBound: []byte("live0")})
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = it.Close() }()
+	epochs := make(map[string]*liveEpoch)
+	for it.First(); it.Valid(); it.Next() {
+		var intent liveIntent
+		if err = json.Unmarshal(it.Value(), &intent); err != nil {
+			return nil, err
+		}
+		valid, err := l.cut.Recheck(ctx, l.el, intent.Task.Height, intent.Accepted)
+		if err != nil {
+			return nil, err
+		}
+		m := intent.Task.Manifest
+		path := livePath(m)
+		e := epochs[path]
+		if e == nil {
+			e = &liveEpoch{displaced: make(map[common.Hash]bool)}
+			epochs[path] = e
+		}
+		if !valid {
+			e.displaced[m.RootRef] = true
+		} else if intent.Ready && (e.best == nil || intent.Task.Height > e.best.Task.Height) {
+			e.best = &intent
+		}
+	}
+	return epochs, it.Error()
+}
+
 // Recheck the frozen proof before restoring a displaced predecessor.
-func (p Publisher) verifyRetained(intent liveIntent) error {
+func (p Publisher) verifyRetained(ctx context.Context, intent liveIntent) error {
 	_, f, err := p.freeze(intent.Task)
 	if err != nil {
 		return err
@@ -181,7 +255,10 @@ func (p Publisher) verifyRetained(intent liveIntent) error {
 	if f.Proof.AcceptedID != intent.Accepted {
 		return errors.New("retained live reference changed")
 	}
-	return f.verifyLive(p.Image, intent.Post)
+	if err := f.verifyLive(p.Image, intent.Post); err != nil {
+		return err
+	}
+	return p.Store.verifyLiveRef(ctx, intent.Task.Manifest)
 }
 
 // Record uncertain writes and keep the original opening through withdrawal.

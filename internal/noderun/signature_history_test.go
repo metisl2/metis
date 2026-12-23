@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -223,6 +224,30 @@ func TestMixedPublicHistory(t *testing.T) {
 	if err := local.node.InstallFinalizedRange(ctx, da.SettledManifests{wrong}, nil); err == nil || local.node.Head() != parentHead || local.node.Halted() {
 		t.Fatalf("unmatched manifest changed history: %v", err)
 	}
+	// A well-formed local file can still be for a different commitment or
+	// height. Neither failure should mask the next usable candidate.
+	local.retention.FinalityEvidence = t.TempDir()
+	badID, badEnd := f, f
+	badID.BatchCommitment = common.Hash{9}
+	badEnd.Head.H++
+	if err := os.WriteFile(filepath.Join(local.retention.FinalityEvidence, badID.BatchCommitment.Hex()+".manifest.abi"), encoded, 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		candidates []protocol.FinalizedRange
+		want       string
+	}{
+		{nil, p2p.ErrMissingHistory.Error()},
+		{[]protocol.FinalizedRange{badID}, "commitment mismatch"},
+		{[]protocol.FinalizedRange{badID, badEnd}, "range H3-H3"},
+	} {
+		err := local.pullStep(ctx, remote.host.ID(), parentHead, false, func(ctx context.Context, step *historyStep) error {
+			return local.syncFinalizedRange(ctx, step, tc.candidates)
+		})
+		if !errors.Is(err, p2p.ErrMissingHistory) || !strings.Contains(err.Error(), tc.want) || local.commonHead() != parentHead {
+			t.Errorf("exhausted candidates, want %q with unchanged head, got %v", tc.want, err)
+		}
+	}
 	advance(3)
 	page, err = remote.host.HistoryAvailability(ctx, local.host.ID(), p2p.AvailabilityRequest{Height: 3})
 	if err != nil || page.FinalizedRange != (protocol.HistoryEvidenceRange{Start: 3, End: 3, ID: batch}) || page.HasRawSignatures || page.SignatureRange != (protocol.HistoryEvidenceRange{}) {
@@ -249,6 +274,16 @@ func TestMixedPublicHistory(t *testing.T) {
 	}
 	if _, err := local.recoverArchiveRange(ctx, mirror.host.ID(), snapshot.Trust{}, false, cursor.Head); err != nil {
 		t.Fatal("proof-only recovery workspace", err)
+	}
+	// A later valid candidate in the same step supersedes the diagnostic.
+	if err := mirror.node.PublishSettlement(view); err != nil {
+		t.Fatal(err)
+	}
+	err = mirror.pullStep(ctx, local.host.ID(), parentHead, false, func(ctx context.Context, step *historyStep) error {
+		return mirror.syncFinalizedRange(ctx, step, []protocol.FinalizedRange{badEnd, f})
+	})
+	if err != nil || mirror.commonHead() != observed {
+		t.Fatal("failed to use the next finalized candidate", err)
 	}
 	var prefix [][]byte
 	for h := uint64(1); h <= 2; h++ {

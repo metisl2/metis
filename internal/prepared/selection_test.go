@@ -2,6 +2,7 @@ package prepared
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -156,6 +157,97 @@ func TestSelectedBacklog(t *testing.T) {
 	}
 }
 
+func serveSelected(t *testing.T, live *Live) (string, context.CancelFunc, <-chan error) {
+	t.Helper()
+	stop, shutdown := context.WithCancel(t.Context())
+	t.Cleanup(shutdown)
+	rd, wr := io.Pipe()
+	defer func() { _ = rd.Close() }()
+	done := make(chan error, 1)
+	go func() {
+		err := ServeOnline(stop, nil, "127.0.0.1:0", "", wr, live)
+		_ = wr.CloseWithError(err)
+		done <- err
+	}()
+	addr, err := bufio.NewReader(rd).ReadString('\n')
+	if err != nil {
+		t.Fatal(err)
+	}
+	return strings.TrimSpace(addr), shutdown, done
+}
+
+type blobReader struct {
+	hashes []common.Hash
+	second kzg4844.Blob
+	err    error
+}
+
+func (s *blobReader) Get(id common.Hash) (da.Prepared, error) {
+	return da.Prepared{ID: id, BlobVersionedHashes: s.hashes}, nil
+}
+
+func (s *blobReader) Blob(_ common.Hash, index uint32) (kzg4844.Blob, error) {
+	if index == 1 {
+		return s.second, s.err
+	}
+	return kzg4844.Blob{}, nil
+}
+
+func TestSelectedBlobPosition(t *testing.T) {
+	second := kzg4844.Blob{31: 1}
+	hashes, err := da.BlobHashes([]kzg4844.Blob{{}, second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := common.Hash{8}
+	for _, tc := range []struct {
+		name       string
+		blob       kzg4844.Blob
+		read, want error
+	}{
+		{"valid", second, nil, nil},
+		{"missing", kzg4844.Blob{}, io.ErrUnexpectedEOF, io.ErrUnexpectedEOF},
+		{"invalid field", kzg4844.Blob{0xff}, nil, da.ErrBlobMismatch},
+		{"wrong hash", kzg4844.Blob{}, nil, da.ErrBlobMismatch},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			live := NewLive(&blobReader{hashes, tc.blob, tc.read})
+			raw, err := live.BlobBytes(t.Context(), id, 1)
+			if tc.want == nil {
+				if err != nil || !bytes.Equal(raw, second[:]) {
+					t.Fatal("wrong second blob", err)
+				}
+				return
+			}
+			position, ok := errors.AsType[*da.BlobError](err)
+			if !ok || position.Index != 1 || !errors.Is(err, ErrNotAvailable) || !errors.Is(err, tc.want) ||
+				errors.Is(err, da.ErrBlobMismatch) != (tc.read == nil) {
+				t.Errorf("second blob: %v", err)
+			}
+			addr, shutdown, done := serveSelected(t, live)
+			defer func() {
+				shutdown()
+				if err := <-done; err != nil {
+					t.Error(err)
+				}
+			}()
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://"+addr+"/batches/"+id.Hex()+"/blobs/1", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = resp.Body.Close() }()
+			body, err := io.ReadAll(resp.Body)
+			if err != nil || resp.StatusCode != http.StatusNotFound || !bytes.Contains(body, []byte("blob 1:")) || bytes.Contains(body, []byte("blob 0:")) {
+				t.Fatalf("status %d: %s, %v", resp.StatusCode, body, err)
+			}
+		})
+	}
+}
+
 // A slow reader owns the frozen bytes until ServeOnline finishes draining.
 type heldManifest struct {
 	started, release chan struct{}
@@ -179,20 +271,7 @@ func TestDrainSelectedReader(t *testing.T) {
 	if err := live.Extend(c, nil, time.Now().Add(time.Minute)); err != nil {
 		t.Fatal(err)
 	}
-	stop, shutdown := context.WithCancel(t.Context())
-	defer shutdown()
-	rd, wr := io.Pipe()
-	defer func() { _ = rd.Close() }()
-	done := make(chan error, 1)
-	go func() {
-		err := ServeOnline(stop, nil, "127.0.0.1:0", "", wr, live)
-		_ = wr.CloseWithError(err)
-		done <- err
-	}()
-	addr, err := bufio.NewReader(rd).ReadString('\n')
-	if err != nil {
-		t.Fatal(err)
-	}
+	addr, shutdown, done := serveSelected(t, live)
 	if h := live.Health(); !h.Ready || h.API != "Running" || h.Publisher != "Running" {
 		t.Fatal(h)
 	}
@@ -200,7 +279,7 @@ func TestDrainSelectedReader(t *testing.T) {
 	if h := live.Health(); h.Ready || h.State != "Ready" || !h.DiskPaused {
 		t.Fatal(h)
 	}
-	if _, err = live.Selected(t.Context(), c); err != nil {
+	if _, err := live.Selected(t.Context(), c); err != nil {
 		t.Fatal(err)
 	}
 	live.Capacity(2, 1, time.Now(), false, 1)
@@ -209,7 +288,6 @@ func TestDrainSelectedReader(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	addr = strings.TrimSpace(addr)
 	id := common.Hash{9}
 	result := make(chan error, 1)
 	go func() {
@@ -241,10 +319,10 @@ func TestDrainSelectedReader(t *testing.T) {
 	default:
 	}
 	close(store.release)
-	if err = <-result; err != nil {
+	if err := <-result; err != nil {
 		t.Fatal(err)
 	}
-	if err = <-done; err != nil {
+	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
 }

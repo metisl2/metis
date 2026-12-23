@@ -402,13 +402,13 @@ func (n *Node) restorePending(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if err := n.rewindPendingPathState(ctx, data); err != nil || n.halted {
+	if err := n.checkPendingPathState(ctx, data); err != nil || n.halted {
 		return err
 	}
 	return n.Import(ctx, data)
 }
 
-func (n *Node) rewindPendingPathState(ctx context.Context, data []byte) error {
+func (n *Node) checkPendingPathState(ctx context.Context, data []byte) error {
 	record, err := protocol.DecodeRecord(data)
 	if err != nil {
 		return err
@@ -427,13 +427,10 @@ func (n *Node) rewindPendingPathState(ctx context.Context, data []byte) error {
 	if record.BuildContext().Parent != n.head || !bytes.Equal(expected, durableRoot[:]) {
 		return errors.New("path state ahead of recoverable common head")
 	}
-	if err := storage.WaitPathHistory(ctx, n.trie); err != nil {
-		return err
-	}
-	if err := n.trie.Recover(n.head.ExecutionRoot); err != nil {
-		return fmt.Errorf("restore published path state: %w", err)
-	}
-	return nil
+	// Replay from the historical parent, retaining the exact durable
+	// successor for commitExecutionState. Reverting the first path layer
+	// would also remove the index needed to append that layer again.
+	return storage.WaitPathHistory(ctx, n.trie)
 }
 
 func (n *installer) durablePathRoot() common.Hash {

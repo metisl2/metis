@@ -190,6 +190,12 @@ async function discovery(head, tip, id, digest) {
   }
   return pointer?.rootRef ?? null;
 }
+async function assetFunds() {
+  return {
+    balance: await read("DevelopmentERC20", cfg.l1Token, "balanceOf", businessOwner.address),
+    liability: await read("L1BridgeEscrow", cfg.l1Escrow, "lockedPrincipal", cfg.l1Token),
+  };
+}
 async function check(label, id, paid) {
   const head = await publicClient.getBlock();
   const tip = await read("L1Settlement", settlement, "latestAcceptedHeight");
@@ -205,8 +211,7 @@ async function check(label, id, paid) {
   if (!paid) assert.equal(digest, zeroHash);
   let balance, liability;
   if (asset) {
-    balance = await read("DevelopmentERC20", cfg.l1Token, "balanceOf", businessOwner.address);
-    liability = await read("L1BridgeEscrow", cfg.l1Escrow, "lockedPrincipal", cfg.l1Token);
+    ({ balance, liability } = await assetFunds());
     if (states.length) {
       const delta = paid ? 4566n : 0n;
       assert.equal(balance, states[0].balance + delta);
@@ -300,42 +305,47 @@ await check("same-block", proof.acceptedID, true);
 await revert(base);
 base = await rpc("evm_snapshot");
 await wait(send(settlement, original.input, prover));
-const before = await rpc("evm_snapshot");
+const beforeDelivery = await rpc("evm_snapshot");
 await wait(send(dispatcher, delivery));
 await check("later-block", proof.acceptedID, true);
-await revert(before);
+await revert(beforeDelivery);
 await check("delivery-orphaned", proof.acceptedID, false);
+let assetBatch;
 if (asset) {
-  // Exercise the exact cross-epoch calldata agreed by both clients while
-  // both mappings are active. The main chain keeps nonce 1 for its refund.
+  // Retain the receipts and all three outcomes before discarding this branch.
+  // The main chain keeps nonce 1 for the separate refund.
   const snap = await rpc("evm_snapshot");
   const plan = load("delivery-plan-asset-return");
-  const batch = await wait(send(dispatcher, plan.data));
+  const observe = async () => ({
+    ...(await assetFunds()),
+    status: await Promise.all(plan.ids.map((id) => atBridge("messageStatus", id))),
+  });
+  const before = await observe();
+  assert.deepEqual(before.status, [0, 0, 0]);
+  assert.equal(before.balance, states[0].balance);
+  assert.equal(before.liability, states[0].liability);
+  const receipt = await wait(send(dispatcher, plan.data));
   const delivered = parseEventLogs({
     abi: bridgeABI,
     eventName: "MessageExecuted",
-    logs: batch.logs,
+    logs: receipt.logs,
     strict: true,
   });
-  assert.deepEqual(
-    delivered.map((e) => e.args.messageID),
-    plan.ids,
-  );
-  const repeat = await wait(send(dispatcher, plan.data));
-  assert.equal(repeat.logs.length, 0);
-  for (const id of plan.ids) assert.equal(await atBridge("messageStatus", id), 1);
-  // The three independent source amounts are 4566, 127 and 1.
-  const released = 4694n;
-  assert.equal(
-    await read("DevelopmentERC20", cfg.l1Token, "balanceOf", businessOwner.address),
-    states[0].balance + released,
-  );
-  assert.equal(
-    await read("L1BridgeEscrow", cfg.l1Escrow, "lockedPrincipal", cfg.l1Token),
-    states[0].liability - released,
-  );
+  const messageIDs = delivered.map((e) => e.args.messageID);
+  assert.deepEqual(messageIDs, plan.ids);
+  const after = await observe();
+  const released = 4566n + 127n + 1n;
+  assert.deepEqual(after.status, [1, 1, 1]);
+  assert.equal(after.balance, before.balance + released);
+  assert.equal(after.liability, before.liability - released);
+  const repeatReceipt = await wait(send(dispatcher, plan.data));
+  assert.equal(repeatReceipt.logs.length, 0);
+  const afterRepeat = await observe();
+  assert.deepEqual(afterRepeat, after);
   await revert(snap);
-  for (const id of plan.ids) assert.equal(await atBridge("messageStatus", id), 0);
+  const afterRevert = await observe();
+  assert.deepEqual(afterRevert, before);
+  assetBatch = { messageIDs, receipt, repeatReceipt, before, after, afterRepeat, afterRevert };
 }
 // On a separate branch, activate V2 and V3 before the first use of the
 // already accepted V1 root. The original nine rollback observations below
@@ -389,7 +399,7 @@ await check("replacement", replacement, true);
 assert.notEqual(states.at(-1).digest, states[1].digest);
 writeFileSync(
   join(work, range + "-branches.json"),
-  stringifyProtocolJSON({ root, message, schedule, states }),
+  stringifyProtocolJSON({ root, message, schedule, states, assetBatch }),
 );
 
 // Only the historical V1 proof has been pinned. The later development

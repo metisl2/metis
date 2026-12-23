@@ -50,7 +50,18 @@ Run `metis-executor status --help` for index cursor and resource queries. To rep
 
 For completed permanent jobs, rebuild rechecks the bucket, restores full and exact Partial cursors and repairs missing catalog pages from their hash-verified bytes in the ledger. If those bytes are unavailable, recover the ledger or the original objects from backup. After interruption only the reverified contiguous prefix counts toward permanent coverage.
 
-Archive repair checks native evidence, the approved historical deployment, exact record bytes and the direct or historical Outbox opening against indexed history. It works independently of current execution availability. After a reorg, a missing predecessor can leave `live.json` at `null`. Restore the indexed history and staged bytes named by the live repair error. The service retains the predecessor and can republish it after verification. Track missing first proof events separately. Check `v1/first-proofs/{digest}.bin` against the Ethereum event and protected cache on the canonical branch. The [object and recovery rules](../../docs/design/executor/indexing.md#6-incremental-releases-object-storage-and-cdn) describe replacement and CAS semantics.
+Archive repair checks native evidence, the approved historical deployment, exact record bytes and the direct or historical Outbox opening against indexed history. It works independently of current execution availability.
+
+### Recover Live Discovery
+
+After a reorg, an unavailable predecessor can leave `live.json` at JSON `null`. Restore the indexed history and staged files named in `lastError`. Polls that reach the repair step report the affected RootRef alongside later errors in the same pass. If the service cannot establish a canonical view, resolve that error first. On the same branch a restart resumes staged Epochs and retries the outstanding predecessors.
+
+Check the configured S3 origin directly if the bucket lost objects. Keep the ledger and a verified backup of the stage and index.
+
+* **Missing `live.json`**. A 404 with an acknowledged predecessor reports `missing live pointer`. An installed current endpoint can publish normally. To allow predecessor recovery, confirm the previous withdrawal from backup and restore its exact JSON `null` using a conditional create (`If-None-Match: *`, `Cache-Control: no-cache`). If another writer has created the object, leave it in place. Rebuild leaves live pointers untouched.
+* **Missing `v1/rootrefs/{rootRef}.bin`**. Stop the service and run `metis-executor publication rebuild --config run/service.json` with the original store and restored local inputs. Check the 96 bytes against the staged object before restarting. A conflicting object blocks recovery. Investigate the discrepancy and recover from a verified backup. Restoring the predecessor checks the RootRef again. Normal polling does not audit unchanged pointers or rescan every Tile and Envelope.
+
+After recovery check that the next live poll replaces the explicit `null` with the verified Manifest or retains a newer publication. A subsequent successful check clears the repair error. Track missing first proof events separately. Check `v1/first-proofs/{digest}.bin` against the Ethereum event and protected cache on the canonical branch. The [object and recovery rules](../../docs/design/executor/indexing.md#6-incremental-releases-object-storage-and-cdn) describe replacement and CAS semantics.
 
 ## Build Wallet Transactions from Static Data
 

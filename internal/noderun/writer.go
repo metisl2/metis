@@ -57,3 +57,47 @@ func (w chainWriter) apply(install func() error) (installResult, error) {
 	}
 	return result, err
 }
+
+// A directory can install a prefix before the next file fails. Publish the
+// observed progress once, under the same coordinator as online replay.
+func (w chainWriter) replayDirectory(ctx context.Context, dir string, through uint64) error {
+	s := w.service
+	_, err := w.apply(func() error { return s.node.ReplayDirectory(ctx, dir, through, s.signer) })
+	return err
+}
+
+// Recheck eligibility under the coordinator after preparing the attachment
+// on a pinned history view. Pruning may only follow a successful attachment.
+func (w chainWriter) attachFinalized(ctx context.Context, end uint64, attach func() error) error {
+	s := w.service
+	if s.node.Halted() || ctx.Err() != nil {
+		return errors.New("signature maintenance stopped")
+	}
+	h := s.node.Head().H
+	if h < end || h-end < s.retention.SignatureHistory {
+		return errors.New("signature retention window changed")
+	}
+	_, err := w.apply(attach)
+	return err
+}
+
+// replaceState has drained readers before granting this writer.
+func (w chainWriter) rotateState(ctx context.Context, job *metisnode.StateRotation, target protocol.Head) error {
+	s := w.service
+	current, err := s.node.History().Records().InstalledHeadAt(target.H)
+	if err != nil || current != target {
+		return errors.Join(err, errors.New("installed recovery target changed before state rotation"))
+	}
+	publish := func() (func() error, error) { return s.node.PublishStateRotation(ctx, job) }
+	_, err = w.apply(func() error {
+		if s.pool != nil {
+			return s.pool.SwitchState(publish)
+		}
+		cleanup, err := publish()
+		if cleanup != nil {
+			err = errors.Join(err, cleanup())
+		}
+		return err
+	})
+	return err
+}

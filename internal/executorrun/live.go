@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math/big"
 	"os"
 	"path/filepath"
@@ -45,31 +46,43 @@ func liveCycle(ctx context.Context, c proofConfig, image *genesis.Image, index *
 	}
 	defer el.Close()
 	pub := publication.Publisher{Image: image, Index: index, Ledger: db, Store: store}
+	return publishLiveView(ctx, c, pub, cut, el)
+}
+
+func publishLiveView(ctx context.Context, c proofConfig, pub publication.Publisher, cut settlementview.View, el *ethclient.Client) (result error) {
 	live, err := pub.OpenLive(ctx, cut, el)
 	if err != nil {
 		return err
 	}
 	var faults []error
-	if err := collectFirstProofs(ctx, cut, el, image, db, store); err != nil {
+	// The monitor replaces the whole live status on each pass. Keep earlier
+	// faults even if a later staging, task or ledger operation stops the pass.
+	defer func() { result = errors.Join(append(faults, result)...) }()
+	if err := collectFirstProofs(ctx, cut, el, pub.Image, pub.Ledger, pub.Store); err != nil {
 		faults = append(faults, err)
 	}
-	if err := reconcileLive(ctx, cut, el, db, live); err != nil {
-		return errors.Join(err, errors.Join(faults...))
+	if err := reconcileLive(ctx, cut, el, pub.Ledger, live); err != nil {
+		if !errors.Is(err, publication.ErrLiveRepairPending) {
+			return err
+		}
+		// Withdrawal completed. A newly installed tip may supply the
+		// missing coverage. Keep reporting the fault until rechecked.
+		faults = append(faults, err)
 	}
 	if cut.Accepted.H == 0 {
-		return errors.Join(faults...)
+		return nil
 	}
 	// A live observation cannot authorize Archive catch-up.
-	ready, err := installedForLive(index, cut.Accepted)
+	ready, err := installedForLive(pub.Index, cut.Accepted)
 	if err != nil || !ready {
-		return errors.Join(append(faults, err)...)
+		return err
 	}
 	c.Inbox = filepath.Join(c.EvidenceWork, "executor-live", cut.AcceptedID.Hex())
 	if err = publication.EnsureStagingDir(c.Inbox); err != nil {
 		return err
 	}
 	d := readyEvidence{AcceptedID: cut.AcceptedID, Height: cut.Accepted.H}
-	staged := stageEndpoint(ctx, c, image, index, db, d, cut.Accepted, true)
+	staged := stageEndpoint(ctx, c, pub.Image, pub.Index, pub.Ledger, d, cut.Accepted, true)
 	faults = append(faults, staged)
 	complete := staged == nil
 	covered := make(map[common.Hash]uint64)
@@ -98,12 +111,12 @@ func liveCycle(ctx context.Context, c proofConfig, image *genesis.Image, index *
 	// Only a fully published prefix can be reused at the next Accepted.
 	if complete {
 		for tree, next := range covered {
-			if err := db.Set(liveCoverageKey(tree), binary.BigEndian.AppendUint64(nil, next), pebble.Sync); err != nil {
+			if err := pub.Ledger.Set(liveCoverageKey(tree), binary.BigEndian.AppendUint64(nil, next), pebble.Sync); err != nil {
 				return err
 			}
 		}
 	}
-	return errors.Join(faults...)
+	return nil
 }
 
 var liveCursor = []byte("live-cursor")
@@ -118,16 +131,31 @@ func reconcileLive(ctx context.Context, cut settlementview.View, el *ethclient.C
 	if err != nil {
 		return err
 	}
-	if !extends {
-		if err := live.Rewind(ctx); err != nil {
+	if extends {
+		err = live.RetryRepairs(ctx)
+	} else {
+		// An interrupted rewind must still recheck the full branch, even
+		// if the old head becomes canonical again before the restart.
+		if err := db.Delete(liveCursor, pebble.Sync); err != nil {
 			return err
 		}
+		err = live.Rewind(ctx)
 	}
-	if err := cut.Canonical(ctx, el); err != nil {
+	if err != nil && !errors.Is(err, publication.ErrLiveRepairPending) {
 		return err
 	}
-	point, _ := json.Marshal(scanPoint{end, cut.ExecutionHead.Hash()})
-	return db.Set(liveCursor, point, pebble.Sync)
+	// Pending predecessors are durable now. Pin the branch before
+	// staging new epochs so an ordinary retry keeps that progress.
+	pinErr := cut.Canonical(ctx, el)
+	if pinErr == nil {
+		point, _ := json.Marshal(scanPoint{end, cut.ExecutionHead.Hash()})
+		pinErr = db.Set(liveCursor, point, pebble.Sync)
+	}
+	if pinErr != nil && err != nil {
+		// Keep the diagnostic without advertising permission to proceed.
+		return fmt.Errorf("%w\n%s", pinErr, err.Error())
+	}
+	return errors.Join(pinErr, err)
 }
 
 func installedForLive(index *indexer.Index, post checkpoint.VerifiedAccepted) (bool, error) {

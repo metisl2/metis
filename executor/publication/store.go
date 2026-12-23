@@ -79,6 +79,10 @@ func (s Store) put(ctx context.Context, key string, data []byte, match string, i
 // compare never overwrites the object, even when its length and ETag look right.
 func (s Store) immutable(ctx context.Context, key string, data []byte) error {
 	writeErr := s.put(ctx, key, data, "", true)
+	return s.verifyImmutable(ctx, key, data, writeErr)
+}
+
+func (s Store) verifyImmutable(ctx context.Context, key string, data []byte, writeErr error) error {
 	actual, _, err := s.read(ctx, key, int64(len(data)))
 	if err != nil {
 		return fmt.Errorf("verify %s: %w", key, errors.Join(writeErr, err))
@@ -291,17 +295,41 @@ func livePath(m Manifest) string {
 	return fmt.Sprintf("v1/trees/%s/epochs/%d/live.json", m.Tree, m.Epoch)
 }
 
-// On every CAS retry, withdraw only a displaced reference and recheck
-// canonicality immediately before replacing the pointer.
-func (s Store) setLive(ctx context.Context, ledger *pebble.DB, expected Manifest, next *Manifest, conditional bool, canonical func() error) error {
-	return s.update(ctx, ledger, livePath(expected), func(raw []byte) ([]byte, error) {
+// Reusing an acknowledged upload must never recreate a lost object.
+func (s Store) verifyLiveRef(ctx context.Context, m Manifest) error {
+	return s.verifyImmutable(ctx, fmt.Sprintf(rootRefObjectPath, m.RootRef), m.refBytes(), nil)
+}
+
+func (s Store) publishLive(ctx context.Context, ledger *pebble.DB, m Manifest, canonical func() error) error {
+	return s.updateLive(ctx, ledger, livePath(m), nil, func() (*Manifest, error) { return &m, nil }, canonical)
+}
+
+var errMissingLivePointer = errors.New("missing live pointer")
+
+// A rewind may only replace one of its displaced references or an explicit
+// null left by a withdrawal. Recheck that condition on every CAS retry.
+func (s Store) updateLive(ctx context.Context, ledger *pebble.DB, path string, displaced map[common.Hash]bool, choose func() (*Manifest, error), canonical func() error) error {
+	var repair error
+	err := s.update(ctx, ledger, path, func(raw []byte) ([]byte, error) {
+		repair = nil
 		var prior *Manifest
-		if len(raw) > 0 {
+		if raw != nil {
 			if err := json.Unmarshal(raw, &prior); err != nil {
 				return nil, err
 			}
+		} else if displaced != nil {
+			return nil, errMissingLivePointer
 		}
-		if conditional && (prior == nil || prior.RootRef != expected.RootRef) {
+		if displaced != nil && prior != nil && !displaced[prior.RootRef] {
+			return nil, nil
+		}
+		next, fault := choose()
+		if fault != nil {
+			// Missing material must not keep a displaced reference live.
+			repair = fault
+			next = nil
+		}
+		if next == nil && prior == nil {
 			return nil, nil
 		}
 		if prior != nil && next != nil {
@@ -317,4 +345,9 @@ func (s Store) setLive(ctx context.Context, ledger *pebble.DB, expected Manifest
 		}
 		return json.Marshal(next)
 	})
+	// Only a completed withdrawal allows the new endpoint to proceed.
+	if err != nil || repair == nil {
+		return errors.Join(err, repair)
+	}
+	return fmt.Errorf("%w: %w", ErrLiveRepairPending, repair)
 }

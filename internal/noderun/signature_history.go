@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/gob"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -73,6 +74,7 @@ func (s *service) finalizedManifest(id common.Hash) ([]byte, error) {
 
 func (s *service) syncFinalizedRange(ctx context.Context, step *historyStep, candidates []protocol.FinalizedRange) error {
 	from, parent := step.from, step.parent
+	last := p2p.ErrMissingHistory
 	for _, f := range candidates {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -83,19 +85,25 @@ func (s *service) syncFinalizedRange(ctx context.Context, step *historyStep, can
 			m, err = da.DecodeSettledManifests(raw)
 		}
 		if err != nil {
+			// The peer client checks the requested commitment on receipt.
 			m, err = s.host.FetchFinalizedManifest(ctx, from, f.BatchCommitment)
+		} else if id, idErr := m.ID(); idErr != nil {
+			err = idErr
+		} else if id != f.BatchCommitment {
+			err = fmt.Errorf("commitment mismatch: got %s", id)
 		}
-		if err != nil {
-			continue
+		if err == nil {
+			start, end := m.First().StartHeight, m.Last().EndHeight
+			if start <= parent.H+1 && end == f.Head.H {
+				return s.syncEvidenceSuffix(ctx, step, start, end, nil, m)
+			}
+			err = fmt.Errorf("range H%d-H%d cannot extend H%d to H%d", start, end, parent.H, f.Head.H)
 		}
-		id, err := m.ID()
-		start, end := m.First().StartHeight, m.Last().EndHeight
-		if err != nil || id != f.BatchCommitment || start > parent.H+1 || end != f.Head.H {
-			continue
-		}
-		return s.syncEvidenceSuffix(ctx, step, start, end, nil, m)
+		// Keep one candidate for diagnosis. Exhaustion is still a missing
+		// range, regardless of the candidate's transport or decoding error.
+		last = fmt.Errorf("%w (finalized H%d %s: %s)", p2p.ErrMissingHistory, f.Head.H, f.BatchCommitment, err.Error())
 	}
-	return p2p.ErrMissingHistory
+	return last
 }
 
 func (s *service) syncEvidenceSuffix(ctx context.Context, step *historyStep, start, end uint64, a *protocol.ProofArtifact, m da.SettledManifests) error {

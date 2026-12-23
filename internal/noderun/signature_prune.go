@@ -120,14 +120,7 @@ func (s *service) reclaimSignatures(ctx context.Context, view *node.History, p n
 	var changed, compaction, retired bool
 	reclaim := func() error {
 		return s.withWriter(func(w chainWriter) error {
-			if s.node.Halted() || s.stopping || ctx.Err() != nil {
-				return errors.New("signature maintenance stopped")
-			}
-			h := s.node.Head().H
-			if h < m.EndHeight || h-m.EndHeight < s.retention.SignatureHistory {
-				return errors.New("signature retention window changed")
-			}
-			if _, err := w.apply(attach); err != nil {
+			if err := w.attachFinalized(ctx, m.EndHeight, attach); err != nil {
 				return err
 			}
 			if err := s.checkSignatureDuties(coverage); err != nil {

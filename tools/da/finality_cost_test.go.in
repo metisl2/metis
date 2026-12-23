@@ -1,0 +1,174 @@
+package node
+
+import (
+	"encoding/binary"
+	"os"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/ethdb/pebble"
+	gethrpc "github.com/ethereum/go-ethereum/rpc"
+
+	"github.com/metisl2/metis/internal/testarchive"
+	"github.com/metisl2/metis/internal/testgenesis"
+	"github.com/metisl2/metis/protocol"
+	metisrpc "github.com/metisl2/metis/rpc"
+	"github.com/metisl2/metis/storage"
+)
+
+// Append only the two row types used to match a CL-only observation. These
+// rows represent projection cost, without signing or verifying L1 history.
+func matchedHistory(t *testing.T, n *Node, count int) []protocol.Head {
+	t.Helper()
+	dir := t.TempDir()
+	names := []string{"1.ssz", "2.ssz", "3.ssz"}
+	testarchive.Extract(t, "../spec/testvectors/consensus-history.tar.gz", dir, names...)
+	for _, name := range names {
+		raw, err := os.ReadFile(filepath.Join(dir, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := n.Import(t.Context(), raw); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r, err := n.Records().InstalledReplay(3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.OriginalInput = nil
+	rows := n.cl.NewBatch()
+	defer rows.Close()
+	heads := make([]protocol.Head, count)
+	for i := range heads {
+		heads[i] = n.head
+		r.Header.Height++
+		r.Header.Time++
+		root, err := protocol.HashTreeRoot(&r.Header)
+		if err != nil {
+			t.Fatal(err)
+		}
+		id := common.Hash(protocol.DeriveBlockID(protocol.HeaderRoot(root)))
+		raw, err := protocol.MarshalSSZ(&r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := rows.Put(storage.ReplayKey(r.Header.Height), raw); err != nil {
+			t.Fatal(err)
+		}
+		if err := rows.Put(storage.CommitKey(r.Header.Height), id[:]); err != nil {
+			t.Fatal(err)
+		}
+		n.head.H, n.head.Time, n.head.BlockID = r.Header.Height, r.Header.Time, id
+	}
+	if err := rows.Write(); err != nil {
+		t.Fatal(err)
+	}
+	if err := n.publishInstalledView(); err != nil {
+		t.Fatal(err)
+	}
+	return heads
+}
+
+func TestFinalityProjectionCost(t *testing.T) {
+	const total = 10000
+	n := installed(t, t.TempDir(), testgenesis.Approved(t))
+	defer func() { _ = n.Close() }()
+	heads := matchedHistory(t, n, total)
+	records := make([]protocol.FinalizedRange, total)
+	for i, h := range heads {
+		records[i].Head = h.BlockAnchor()
+		binary.BigEndian.PutUint64(records[i].ID[24:], h.H)
+	}
+	tip := records[total-1]
+	view := protocol.SettlementFacts{Network: n.image.NetworkInstanceID(), Genesis: n.image.Commitments.GenesisBlockID,
+		Instance: common.Hash{1}, Finalized: &tip.Head, FinalizedID: tip.ID}
+	server, err := metisrpc.NewServer(n.InstalledView, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Stop()
+	client := gethrpc.DialInProc(server)
+	defer client.Close()
+	publish := func(count int) {
+		view.FinalizedRecords = records[total-count:]
+		if err := n.PublishSettlement(view); err != nil {
+			t.Fatal(err)
+		}
+	}
+	anchors := func() {
+		a, err := n.History().ExecutionAnchors()
+		if err != nil || a.Finalized == nil || *a.Finalized != heads[total-1] || a.Safe == nil || *a.Safe != heads[total-1] {
+			t.Fatal("incorrect installed tip", err)
+		}
+	}
+	verifyProjection := func(count int) {
+		anchors()
+		full, err := n.History().SettlementView()
+		if err != nil || full.Finalized == nil || *full.Finalized != heads[total-1] ||
+			len(full.FinalizedRecords) != count || full.FinalizedRecords[0].Head != records[total-count].Head {
+			t.Fatal("wrong projection", count, err)
+		}
+	}
+	// Exclude full verification of observations from the timing and
+	// counters. Count every direct mutation, batch edit and batch commit.
+	measure := func(label string, samples int, run func(int), verify func(int)) {
+		var reads, writes, allocated uint64
+		elapsed := make([]time.Duration, samples)
+		runtime.GC()
+		for i := range samples {
+			var before, after runtime.MemStats
+			runtime.ReadMemStats(&before)
+			pebble.MetisReads.Store(0)
+			pebble.MetisWrites.Store(0)
+			start := time.Now()
+			run(i)
+			elapsed[i] = time.Since(start)
+			reads += pebble.MetisReads.Load()
+			writes += pebble.MetisWrites.Load()
+			runtime.ReadMemStats(&after)
+			allocated += after.TotalAlloc - before.TotalAlloc
+			if verify != nil {
+				verify(i)
+			}
+		}
+		slices.Sort(elapsed)
+		t.Logf("%s samples=%d p50=%v p95=%v reads/call=%.2f bytes/call=%d writes=%d", label, samples,
+			elapsed[samples/2], elapsed[samples*95/100], float64(reads)/float64(samples), allocated/uint64(samples), writes)
+	}
+	for _, count := range []int{1, 100, total} {
+		t.Logf("matched endpoints=%d", count)
+		measure("publish", 1, func(int) { publish(count) }, nil)
+		verifyProjection(count)
+		for _, tag := range []string{"anchors", "finalized", "safe"} {
+			query := func(int) {
+				if tag == "anchors" {
+					anchors()
+					return
+				}
+				var got struct {
+					Hash   common.Hash
+					Number string
+				}
+				if err := client.CallContext(t.Context(), &got, "eth_getBlockByNumber", tag, false); err != nil ||
+					got.Hash != heads[0].ExecutionHash || got.Number != "0x1" {
+					t.Fatalf("%s: wrong execution block %+v: %v", tag, got, err)
+				}
+			}
+			for range 10 {
+				query(0)
+			}
+			measure(tag, 101, query, nil)
+		}
+	}
+	for count := 9890; count < 9900; count++ {
+		publish(count)
+	}
+	measure("late 9900..10000", 101, func(i int) { publish(9900 + i) }, func(i int) {
+		verifyProjection(9900 + i)
+	})
+}
