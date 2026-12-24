@@ -73,7 +73,7 @@ contract FreshERC20BridgeTest is BridgeFixture {
         token.approve(address(escrow), 30);
         bytes32 id = hub.sendAsset{value: 17}(a, em, 1);
         hub.setAssetSendingPaused(c, true);
-        hub.closeAssetSending(c);
+        hub.closeAssetSending(c, 0);
         hub.setFees(5, 5, 5, 5);
         (bytes32 state, StateOpening memory p) = _slot(address(hub), _route(em, c));
         l2.retireAssetReceiving(c, _apply(state), p);
@@ -161,7 +161,7 @@ contract FreshERC20BridgeTest is BridgeFixture {
         hub.sendAsset{value: 47}(t, em, 1);
         vm.expectRevert();
         hub.sendAsset{value: 47}(t, em, 1);
-        hub.closeAssetSending(c);
+        hub.closeAssetSending(c, 0);
         assertEq(uint256(vm.load(address(hub), _route(em, c))), (count << 8) | 2);
         (bytes32 state, StateOpening memory p) = _slot(address(hub), _route(em, c));
         l2.retireAssetReceiving(c, _apply(state), p);
@@ -199,7 +199,9 @@ contract FreshERC20BridgeTest is BridgeFixture {
         _deposit(first, first);
         AssetTransfer memory a = AssetTransfer(first, 20, USER, RETURN);
         bytes32 id = hub.sendAsset{value: 37}(a, em, 1);
-        hub.closeAssetSending(first);
+        vm.expectRevert();
+        hub.closeAssetSending(first, second);
+        hub.closeAssetSending(first, 0);
         l2.executeMessages(_range(true, 0, address(this), a), 0, true);
         assertEq(IERC20(L2_ETH).balanceOf(USER), 20);
         (bytes32 state, StateOpening memory p) = _slot(address(hub), _route(em, first));

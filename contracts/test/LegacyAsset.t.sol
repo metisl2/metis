@@ -5,12 +5,15 @@ import {ITransparentUpgradeableProxy} from "@openzeppelin/contracts/proxy/transp
 import {ProxyAdmin} from "@openzeppelin/contracts/proxy/transparent/ProxyAdmin.sol";
 import {Hashes} from "@openzeppelin/contracts/utils/cryptography/Hashes.sol";
 import {ERC20} from "@openzeppelin/contracts/token/ERC20/ERC20.sol";
+import {DevelopmentERC20} from "../contracts/dev/l1/DevelopmentERC20.sol";
 import {BridgeFixture} from "./BridgeFixture.sol";
 import {L1BridgeEscrow, LegacyL1BridgeEscrow} from "../contracts/l1/L1BridgeEscrow.sol";
 import {L1AssetMappingRegistry} from "../contracts/shared/bridge/AssetMappingRegistry.sol";
 import {LEGACY_TOKEN_CONTROLLER} from "../contracts/l2/bridge/LegacyTokenController.sol";
 import {L2_OUTBOX, L2_ASSET_MAPPING_REGISTRY} from "../contracts/l2/system/SystemAddresses.sol";
 import {
+    LegacyPair,
+    ILegacyRegistryInitializer,
     AssetKind,
     AssetTransfer,
     Registration,
@@ -76,6 +79,21 @@ abstract contract LegacyFixture is BridgeFixture {
         entry.proof = new bytes32[](0);
     }
 
+    function _preserved() internal view virtual returns (LegacyPair[] memory tokens) {
+        tokens = new LegacyPair[](1);
+        tokens[0] = LegacyPair(address(token), address(legacy));
+    }
+
+    function _rejectReplacement() internal {
+        Registration[] memory ordinary = new Registration[](1);
+        ordinary[0] =
+            Registration(address(token), address(rep), 9, 3, 6, address(token).codehash, address(rep).codehash);
+        vm.expectRevert();
+        r1.register(ordinary);
+        vm.expectRevert();
+        r2.register(ordinary);
+    }
+
     function _custody(address h, address d, address r) internal override {
         OpeningBacking[] memory opening = new OpeningBacking[](1);
         opening[0] = OpeningBacking(address(token), _funding());
@@ -88,7 +106,9 @@ abstract contract LegacyFixture is BridgeFixture {
         impl = deployCode(
             "LegacyAssetMappingRegistry.sol:LegacyL1AssetMappingRegistry", abi.encode(domain, metis, approvalRoot)
         );
-        r1 = L1AssetMappingRegistry(_proxy(impl, abi.encodeCall(L1AssetMappingRegistry.initialize, (address(this)))));
+        r1 = L1AssetMappingRegistry(
+            _proxy(impl, abi.encodeCall(ILegacyRegistryInitializer.initialize, (address(this), _preserved())))
+        );
     }
 
     function _leaf(LegacyRegistration memory entry) internal view returns (bytes32) {
@@ -106,16 +126,77 @@ abstract contract LegacyFixture is BridgeFixture {
         );
     }
 
+    function _replaceApprovalRoot(bytes32 root) internal {
+        ProxyAdmin admin = ProxyAdmin(vm.computeCreateAddress(address(r1), 1));
+        address impl =
+            deployCode("LegacyAssetMappingRegistry.sol:LegacyL1AssetMappingRegistry", abi.encode(domain, metis, root));
+        ITransparentUpgradeableProxy proxy = ITransparentUpgradeableProxy(address(r1));
+        vm.prank(USER);
+        vm.expectRevert();
+        admin.upgradeAndCall(proxy, impl, "");
+        admin.upgradeAndCall(proxy, impl, "");
+        // Model the approved L2 code installation without reinitializing any storage.
+        address next = deployCode(
+            "LegacyAssetMappingRegistry.sol:LegacyL2AssetMappingRegistry",
+            abi.encode(address(this), domain, metis, root, _preserved())
+        );
+        vm.etch(address(r2), next.code);
+        assertEq(r1.assetDomain(), r2.assetDomain());
+        assertEq(r1.owner(), address(this));
+        assertEq(r2.owner(), address(this));
+    }
+
     function _registerL2() internal override {
         deployCodeTo(
             "LegacyAssetMappingRegistry.sol:LegacyL2AssetMappingRegistry",
-            abi.encode(address(this), domain, metis, approvalRoot),
+            abi.encode(address(this), domain, metis, approvalRoot, _preserved()),
             L2_ASSET_MAPPING_REGISTRY
         );
     }
 }
 
 contract LegacyAssetTest is LegacyFixture {
+    function testOneWayAndReplacementLeavesFailEvenWithMatchingApprovalRoot() external {
+        token.transfer(address(escrow), 100);
+        LegacyRegistration[] memory entries = new LegacyRegistration[](1);
+        for (uint8 mask = 1; mask <= 3; ++mask) {
+            entries[0] = _entry();
+            entries[0].registration.directions = mask;
+            if (mask == 3) {
+                HistoricalRepresentation replacement = new HistoricalRepresentation(address(token));
+                entries[0].registration.l2Asset = address(replacement);
+                entries[0].registration.l2CodeHash = address(replacement).codehash;
+            }
+            _replaceApprovalRoot(_leaf(entries[0]));
+            vm.expectRevert();
+            ILegacyAdmission(address(r1)).registerLegacy(entries);
+            vm.expectRevert();
+            ILegacyAdmission(address(r2)).registerLegacy(entries);
+        }
+    }
+
+    function testPendingInventoryBlocksSubstitutionButNotUnrelatedStandardAssets() external {
+        _replaceApprovalRoot(0);
+        _rejectReplacement();
+        token = new DevelopmentERC20("Other", "O", address(this));
+        _installStandard();
+        Registration[] memory hijack = new Registration[](1);
+        hijack[0] =
+            Registration(address(token), address(legacy), 1, 3, 6, address(token).codehash, address(legacy).codehash);
+        vm.expectRevert();
+        r1.register(hijack);
+        vm.expectRevert();
+        r2.register(hijack);
+        bytes32 standard = _both(AssetKind.Standard);
+        token.approve(address(escrow), 9);
+        AssetTransfer memory deposit = AssetTransfer(standard, 9, USER, RETURN);
+        hub.sendAsset{value: 17}(deposit, em, 1);
+        l2.executeMessages(_range(true, 0, address(this), deposit), 0, true);
+        assertEq(rep.balanceOf(USER), 9);
+        assertEq(legacy.totalSupply(), 100);
+        assertEq(escrow.lockedPrincipal(address(token)), 9);
+    }
+
     function _admit() private {
         LegacyRegistration[] memory entries = new LegacyRegistration[](1);
         entries[0] = _entry();
@@ -129,6 +210,7 @@ contract LegacyAssetTest is LegacyFixture {
     function testFundingShortfallAndFrozenAdmission() external {
         LegacyRegistration[] memory entries = new LegacyRegistration[](1);
         entries[0] = _entry();
+        _rejectReplacement();
         token.transfer(address(escrow), 99);
         vm.expectRevert();
         ILegacyAdmission(address(r1)).registerLegacy(entries);
@@ -147,10 +229,7 @@ contract LegacyAssetTest is LegacyFixture {
 
     function testOpeningRedemptionBurnFromOutboxAndNewDeposit() external {
         _admit();
-        bytes32 fresh = _register(AssetKind.Standard, 2, 2);
-        _withdrawal(fresh);
-        vm.expectRevert();
-        outbox.closeAssetSending(c, fresh);
+        _rejectReplacement();
         _deposit(c, c);
         legacy.transfer(L2_OUTBOX, 7);
         legacy.approve(L2_OUTBOX, 30);
@@ -171,6 +250,39 @@ contract LegacyAssetTest is LegacyFixture {
         assertEq(escrow.lockedPrincipal(address(token)), 100);
     }
 
+    function testFullExitDoesNotRetireOriginalToken() external {
+        _admit();
+        _deposit(c, c);
+        legacy.approve(L2_OUTBOX, 100);
+        AssetTransfer memory t = AssetTransfer(c, 100, USER, RETURN);
+        outbox.sendAsset{value: 13}(t, me, 1);
+        l1.executeMessages(_range(false, 0, address(this), t), 0, true);
+        assertEq(legacy.totalSupply(), 0);
+        assertEq(escrow.lockedPrincipal(address(token)), 0);
+        _rejectReplacement();
+        vm.expectRevert();
+        hub.closeAssetSending(c, 0);
+        vm.expectRevert();
+        outbox.closeAssetSending(c, 0);
+        vm.deal(USER, 30);
+        vm.startPrank(USER);
+        token.approve(address(escrow), 100);
+        hub.sendAsset{value: 17}(t, em, 1);
+        vm.stopPrank();
+        l2.executeMessages(_range(true, 0, USER, t), 0, true);
+        assertEq(legacy.balanceOf(USER), 100);
+        assertEq(legacy.totalSupply(), 100);
+        assertEq(escrow.lockedPrincipal(address(token)), 100);
+        vm.startPrank(USER);
+        legacy.approve(L2_OUTBOX, 100);
+        outbox.sendAsset{value: 13}(t, me, 1);
+        vm.stopPrank();
+        l1.executeMessages(_range(false, 1, USER, t), 0, true);
+        assertEq(token.balanceOf(USER), 100);
+        assertEq(legacy.totalSupply(), 0);
+        assertEq(escrow.lockedPrincipal(address(token)), 0);
+    }
+
     function testCancelledWithdrawalRemintsActualLegacyRepresentation() external {
         _admit();
         AssetTransfer memory a = AssetTransfer(c, 30, USER, RETURN);
@@ -187,6 +299,92 @@ contract LegacyAssetTest is LegacyFixture {
         assertEq(rep.totalSupply(), 0);
         vm.expectRevert();
         l2.refundAsset(0, address(this), a, origin, p);
+    }
+
+    function testCancelledLegacyDepositRefundsOnlyOriginalUnderlyingWhilePaused() external {
+        _admit();
+        _deposit(c, c);
+        AssetTransfer memory a = AssetTransfer(c, 11, USER, RETURN);
+        token.approve(address(escrow), 11);
+        bytes32 id = hub.sendAsset{value: 17}(a, em, 1);
+        assertEq(escrow.lockedPrincipal(address(token)), 111);
+        hub.setAssetSendingPaused(c, true);
+        outbox.setAssetSendingPaused(c, true);
+        MessageRange[] memory rr = _range(true, 0, address(this), a);
+        vm.prank(USER);
+        l2.cancelAsset(rr[0]);
+        (bytes32 state, StateOpening memory proof) = _slot(address(l2), _m(id, 0));
+        (uint64 h, bytes32 accepted) = _accept(state);
+        l1.refundAsset(0, address(this), a, h, accepted, proof);
+        assertEq(token.balanceOf(RETURN), 11);
+        assertEq(legacy.balanceOf(USER), 0);
+        assertEq(legacy.totalSupply(), 100);
+        assertEq(escrow.lockedPrincipal(address(token)), 100);
+        vm.expectRevert();
+        l1.refundAsset(0, address(this), a, h, accepted, proof);
+    }
+
+    function testBothLastPathsSurvivePauseAndReplacementWithOutstandingTransfers() external {
+        _admit();
+        _deposit(c, c);
+        vm.expectRevert();
+        hub.closeAssetSending(c, 0);
+        vm.expectRevert();
+        hub.closeAssetSending(c, c);
+        hub.setAssetSendingPaused(c, true);
+        outbox.setAssetSendingPaused(c, true);
+        vm.expectRevert();
+        hub.closeAssetSending(c, 0);
+        vm.expectRevert();
+        outbox.closeAssetSending(c, 0);
+        hub.setAssetSendingPaused(c, false);
+        outbox.setAssetSendingPaused(c, false);
+        token.approve(address(escrow), 20);
+        legacy.approve(L2_OUTBOX, 20);
+        AssetTransfer memory t = AssetTransfer(c, 10, USER, RETURN);
+        hub.sendAsset{value: 17}(t, em, 1);
+        outbox.sendAsset{value: 13}(t, me, 1);
+
+        LegacyRegistration[] memory entries = new LegacyRegistration[](1);
+        entries[0] = _entry();
+        entries[0].registration.generation = 2;
+        entries[0].funding = FundingAcceptance("including in-flight", "next block", "new evidence", 110, 110);
+        bytes32 next = _leaf(entries[0]);
+        _replaceApprovalRoot(next);
+        ILegacyAdmission(address(r1)).registerLegacy(entries);
+        ILegacyAdmission(address(r2)).registerLegacy(entries);
+        vm.expectRevert();
+        outbox.closeAssetSending(c, next);
+        _withdrawal(next);
+        vm.expectRevert();
+        hub.closeAssetSending(c, next);
+        _deposit(next, next);
+        hub.setAssetSendingPaused(next, true);
+        outbox.setAssetSendingPaused(next, true);
+        vm.expectRevert();
+        hub.closeAssetSending(c, next);
+        vm.expectRevert();
+        outbox.closeAssetSending(c, next);
+        hub.setAssetSendingPaused(next, false);
+        outbox.setAssetSendingPaused(next, false);
+        hub.closeAssetSending(c, next);
+        outbox.closeAssetSending(c, next);
+        vm.expectRevert();
+        hub.closeAssetSending(next, c);
+        vm.expectRevert();
+        outbox.closeAssetSending(next, c);
+
+        l2.executeMessages(_range(true, 0, address(this), t), 0, true);
+        l1.executeMessages(_range(false, 0, address(this), t), 0, true);
+        t.mappingCommitment = next;
+        hub.sendAsset{value: 17}(t, em, 1);
+        outbox.sendAsset{value: 13}(t, me, 1);
+        l2.executeMessages(_range(true, 1, address(this), t), 0, true);
+        l1.executeMessages(_range(false, 1, address(this), t), 0, true);
+        assertEq(legacy.balanceOf(USER), 20);
+        assertEq(token.balanceOf(USER), 20);
+        assertEq(legacy.totalSupply(), 100);
+        assertEq(escrow.lockedPrincipal(address(token)), 100);
     }
 
     function testInexactBurnRevertsTransferAndAllowance() external {
@@ -212,6 +410,12 @@ contract LegacySiblingsTest is LegacyFixture {
 
     function _funding() internal pure override returns (uint256) {
         return 200;
+    }
+
+    function _preserved() internal view override returns (LegacyPair[] memory tokens) {
+        tokens = new LegacyPair[](2);
+        tokens[0] = LegacyPair(address(token), address(legacy));
+        tokens[1] = LegacyPair(address(token), address(second));
     }
 
     function _second() private view returns (LegacyRegistration memory entry) {
@@ -261,26 +465,19 @@ contract LegacySiblingsTest is LegacyFixture {
         assertEq(token.balanceOf(USER), 60);
         vm.expectRevert();
         outbox.closeAssetSending(c, other);
-    }
-
-    function _replaceApprovalRoot(bytes32 root) private {
-        ProxyAdmin admin = ProxyAdmin(vm.computeCreateAddress(address(r1), 1));
-        address impl =
-            deployCode("LegacyAssetMappingRegistry.sol:LegacyL1AssetMappingRegistry", abi.encode(domain, metis, root));
-        ITransparentUpgradeableProxy proxy = ITransparentUpgradeableProxy(address(r1));
-        vm.prank(USER);
+        _deposit(c, c);
+        _deposit(other, other);
         vm.expectRevert();
-        admin.upgradeAndCall(proxy, impl, "");
-        admin.upgradeAndCall(proxy, impl, "");
-        // Model the approved L2 code installation without reinitializing any storage.
-        address next = deployCode(
-            "LegacyAssetMappingRegistry.sol:LegacyL2AssetMappingRegistry",
-            abi.encode(address(this), domain, metis, root)
-        );
-        vm.etch(address(r2), next.code);
-        assertEq(r1.assetDomain(), r2.assetDomain());
-        assertEq(r1.owner(), address(this));
-        assertEq(r2.owner(), address(this));
+        hub.closeAssetSending(c, other);
+        token.approve(address(escrow), 18);
+        for (uint64 i; i < 2; ++i) {
+            AssetTransfer memory t = AssetTransfer(i == 0 ? c : other, 9, USER, RETURN);
+            hub.sendAsset{value: 17}(t, em, 1);
+            l2.executeMessages(_range(true, i, address(this), t), 0, true);
+        }
+        assertEq(legacy.balanceOf(USER), 9);
+        assertEq(second.balanceOf(USER), 9);
+        assertEq(escrow.lockedPrincipal(address(token)), 158);
     }
 
     function testOldApprovalCannotBeReusedAgainstReducedBacking() external {
@@ -296,14 +493,10 @@ contract LegacySiblingsTest is LegacyFixture {
         ILegacyAdmission(address(r1)).registerLegacy(entries);
         assertEq(second.totalSupply(), 100);
         assertEq(escrow.lockedPrincipal(address(token)), 170);
-        bytes32 ordinary = _register(AssetKind.Standard, 2, 3);
-        _withdrawal(ordinary);
-        vm.expectRevert();
-        outbox.closeAssetSending(c, ordinary);
+        _rejectReplacement();
         // Only a separately approved generation can cover the residual debt.
         entries[0] = _second();
         entries[0].registration.generation = 3;
-        entries[0].registration.directions = 2;
         entries[0].funding = FundingAcceptance("170 due", "new block", "new evidence", 170, 170);
         bytes32 revised = _leaf(entries[0]);
         vm.expectRevert();
@@ -314,14 +507,13 @@ contract LegacySiblingsTest is LegacyFixture {
         ILegacyAdmission(address(r1)).registerLegacy(entries);
         ILegacyAdmission(address(r2)).registerLegacy(entries);
         _redeem(second, revised, 1);
-        vm.expectRevert();
-        l2.prepareAssetReceiving(revised, revised);
-        _deposit(ordinary, ordinary);
+        _rejectReplacement();
+        _deposit(c, c);
         token.approve(address(escrow), 9);
-        AssetTransfer memory deposit = AssetTransfer(ordinary, 9, USER, RETURN);
+        AssetTransfer memory deposit = AssetTransfer(c, 9, USER, RETURN);
         hub.sendAsset{value: 17}(deposit, em, 1);
         l2.executeMessages(_range(true, 0, address(this), deposit), 0, true);
-        assertEq(rep.balanceOf(USER), 9);
+        assertEq(legacy.balanceOf(USER), 9);
         assertEq(escrow.lockedPrincipal(address(token)), 149);
         // The earlier registration and authorization path still redeem.
         legacy.approve(L2_OUTBOX, 10);
@@ -329,13 +521,14 @@ contract LegacySiblingsTest is LegacyFixture {
         outbox.sendAsset{value: 13}(exit, me, 1);
         l1.executeMessages(_range(false, 2, address(this), exit), 0, true);
         assertEq(token.balanceOf(USER), 70);
-        assertEq(legacy.totalSupply(), 60);
+        assertEq(legacy.totalSupply(), 69);
         assertEq(second.totalSupply(), 70);
         assertEq(escrow.lockedPrincipal(address(token)), 139);
-        _refundWithdrawalOnly(revised);
+        _refundBeforeDepositEnabled(revised);
+        _deposit(revised, revised);
     }
 
-    function _refundWithdrawalOnly(bytes32 revised) private {
+    function _refundBeforeDepositEnabled(bytes32 revised) private {
         AssetTransfer memory t = AssetTransfer(revised, 6, USER, RETURN);
         second.approve(L2_OUTBOX, 6);
         bytes32 id = outbox.sendAsset{value: 13}(t, me, 1);
@@ -349,8 +542,8 @@ contract LegacySiblingsTest is LegacyFixture {
         l2.refundAsset(3, address(this), t, origin, proof);
         assertEq(second.balanceOf(RETURN), 6);
         assertEq(second.totalSupply(), 70);
-        assertEq(legacy.totalSupply(), 60);
-        assertEq(rep.totalSupply(), 9);
+        assertEq(legacy.totalSupply(), 69);
+        assertEq(rep.totalSupply(), 0);
         assertEq(escrow.lockedPrincipal(address(token)), 139);
         vm.expectRevert();
         l2.refundAsset(3, address(this), t, origin, proof);

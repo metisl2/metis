@@ -38,13 +38,21 @@
     "refTag":"METIS_ROOT_REF_V1","ref":"bytes32,uint64,uint64,bytes32,uint32,bytes32","refPath":"v1/rootrefs/{rootRefID}.bin",
     "evidenceTag":"METIS_ROOT_EVIDENCE_V1","evidence":"AcceptedRecord,bytes","evidencePath":"v1/root-evidence/{evidenceID}.bin"
   },
+  "legacyERC20": {
+    "directions":3,
+    "preservedPair":["L1Token","L2Asset"],
+    "registrySlots":["bindings","routes","underlying","legacyL2CodeHash","legacyUnderlying","hasLegacyToken"],
+    "allowStandardForInheritedUnderlying":false,
+    "closeAssetSending":"closeAssetSending(bytes32,bytes32)",
+    "requireEnabledSameTokenSuccessor":["EthereumToMetis","MetisToEthereum"]
+  },
   "legacyController":"0x4200000000000000000000000000000000000010",
   "nativeTransfer":"0x8028b52B2d58dc3034aca121E53Fc9c0F51c6657",
   "deployment": {
     "shared":["sourceChainId","sourceNetworkInstanceId","targetChainId","targetNetworkInstanceId","outboxInstanceId","bridgeVersion","direction","capacity","registryOwner","outboxOwner","dispatcherOwner","vaultOwner","feeVersion","maxTargetGas","maxDataBytes","factory","nativeTransfer","registry","outbox","dispatcher","vault","l1METIS","genesisExecutionHeight","settlement","settlementInstance"],
     "ethereum":["escrow","baseFee","bytePrice","gasPrice","assetFee","proxyAdmins","implementations","upgradeOwners"],
     "metis":["nativeReserve","l2ETH","fixedFee","origin"],
-    "legacy":["legacyController","legacyControllerCodeHash","approvalRoot","openingBacking"],
+    "legacy":["legacyController","legacyControllerCodeHash","approvalRoot","preservedTokens","openingBacking"],
     "historical":["activationBlock","blockHash","runtimeCodeHash","layout","abi","protocolVersion"]
   }
 }

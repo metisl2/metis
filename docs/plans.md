@@ -32,6 +32,7 @@ The [CLI responsibilities work package](plans/cli.md) tracks the four production
 - **M5** [EndBlock replay resources](plans/m5.md#registration-endblock-and-identity-replay-resources) · [Blob coverage](plans/m5.md#fixed-six-blob-publication) · [Indexed publication](plans/m5.md#indexed-publication) · [Recovery CPU and I/O](plans/m5.md#recovery-cpu-and-io) · [Settlement and finality](plans/m5.md#continuous-settlement-and-record-specific-finality) · [V1 settlement archives](plans/m5.md#m529-settlement-archives) · [Maximum Batch gas](plans/m5.md#single-transaction-settlement-and-resource-bounds) · [Proven Replay §12 matrix](plans/m5.md#proven-replay-acceptance-matrix) · [Native verification and P2P measurements](plans/m5.md#repository-performance-measurements) · [Dual-archive retention and signer retirement](plans/m5.md#signature-retention-and-signer-retirement) · [Online mixed-evidence installation](plans/m5.md#canonical-history-storage) · [Finalized unsigned recovery](plans/m5.md#offline-finalized-unsigned-recovery) · [Safe replay and rollback](plans/m5.md#nonfinal-accepted-unsigned-recovery)
 - **M6** [Bridge messages, principal, fees and refunds](plans/m6.md#bridge-protocol-revision)
 - **M7** [Delivery, recovery and wallet verification](plans/m7.md#bridge-protocol-revision)
+- **M9** [Original token deposits, withdrawals and protected upgrades](plans/m9.md#historical-assets-and-sc17)
 
 ### Cross-Stage Evidence
 

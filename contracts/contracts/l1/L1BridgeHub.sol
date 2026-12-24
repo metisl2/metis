@@ -1,7 +1,17 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.39;
 
-import {IL1Outbox, IRegistry, SourceDomain, Direction, AssetTransfer, StateOpening} from "../shared/bridge/Bridge.sol";
+import {
+    IL1Outbox,
+    IRegistry,
+    SourceDomain,
+    Direction,
+    AssetTransfer,
+    AssetKind,
+    SendStatus,
+    StateOpening
+} from "../shared/bridge/Bridge.sol";
+import {Principal} from "../shared/bridge/Principal.sol";
 import {GenericOutbox} from "../shared/bridge/GenericOutbox.sol";
 import {OutboxStorage, IAcceptedRecords} from "../shared/proofs/OutboxStorage.sol";
 import {DeploymentProof} from "../shared/proofs/DeploymentProof.sol";
@@ -99,7 +109,18 @@ contract L1BridgeHub is GenericOutbox, IL1Outbox {
         _enableAsset(c, _read(h, id, OutboxStorage.routeSlot(sourceDomain, c), p, true));
     }
 
-    function closeAssetSending(bytes32 c) external onlyOwner nonReentrant {
+    function closeAssetSending(bytes32 c, bytes32 successor) external onlyOwner nonReentrant {
+        Principal.Asset memory asset = Principal.resolve(registry, c, true);
+        if (asset.kind == AssetKind.Legacy) {
+            // The registry fixes one underlying, kind and precision for this exact token.
+            require(
+                c != successor && sendRoute[sourceDomain][successor].status == SendStatus.Enabled
+                    && Principal.resolve(registry, successor, true).representation == asset.representation,
+                InvalidRoute()
+            );
+        } else {
+            require(successor == 0, InvalidRoute());
+        }
         _close(c);
     }
 

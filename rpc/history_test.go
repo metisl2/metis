@@ -176,6 +176,7 @@ func checkNonzeroRPC(t *testing.T, image *genesis.Image) {
 		present     bool
 	}{
 		{"eth_getBlockByNumber", "earliest", true}, {"eth_getBlockByNumber", "latest", true},
+		{"eth_getBlockByNumber", "0x0", false},
 		{"eth_getBlockByNumber", hexutil.EncodeUint64(g), true}, {"eth_getBlockByNumber", hexutil.EncodeUint64(g - 1), false},
 		{"eth_getBlockByNumber", hexutil.EncodeUint64(g + 1), false}, {"eth_getBlockByHash", image.Commitments.ExecutionBlockHash.Hex(), true},
 		{"eth_getBlockByHash", (common.Hash{}).Hex(), false},

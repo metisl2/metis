@@ -7,6 +7,7 @@ import {
   epochRoot,
   checkLegacyInventory,
   checkLegacyActivation,
+  legacyPaths,
 } from "./solvency.mjs";
 import { appliedOrigin } from "./accounting-history.mjs";
 
@@ -121,13 +122,16 @@ test("a partial admission cannot move a shared underlying", () => {
       L2Asset: "T",
       Generation: 1,
       Decimals: 6,
-      Directions: 2,
+      Directions: 3,
       L1CodeHash: "h1",
       L2CodeHash: "h2",
     },
     Funding: { TotalLiability: 100, AttributableBacking: 105 },
   };
-  const migration = { PreservedTokens: ["T", "U"], AssetApprovals: [approval] };
+  const migration = {
+    PreservedTokens: ["T", "U"].map((L2Asset) => ({ L1Token: "A", L2Asset })),
+    AssetApprovals: [approval],
+  };
   const inventory = {
     Tokens: [
       { L1Token: "A", L2Asset: "T", Supply: 30 },
@@ -142,11 +146,11 @@ test("a partial admission cannot move a shared underlying", () => {
     l2Asset: "T",
     generation: 1,
     decimals: 6,
-    directions: 2,
+    directions: 3,
     l1CodeHash: "h1",
     l2CodeHash: "h2",
   };
-  const approved = new Map([["C", { commitment: "C", registration }]]);
+  const approved = new Map([["C", { commitment: "C", kind: 4, registration }]]);
   const routes = [approved, new Map()];
   const check = (msgs = []) =>
     checkLegacyInventory(migration, inventory, routes, assets, msgs, ["C"]);
@@ -154,13 +158,64 @@ test("a partial admission cannot move a shared underlying", () => {
     check().inherited.map((t) => t.approvals),
     [[1], []],
   );
+  const bad = (kind, changes) =>
+    new Map([["X", { kind, registration: { ...registration, ...changes } }]]);
+  routes[1] = bad(3, { l2Asset: "other" });
+  assert.throws(() => check(), /substitutes/);
+  routes[1] = bad(4, { directions: 2 });
+  assert.throws(() => check(), /lacks a direction/);
+  routes[1] = bad(4, { l2Asset: "other" });
+  assert.throws(() => check(), /substitutes/);
+  routes[1] = new Map();
+  inventory.Tokens[1].L1Token = "B";
+  assert.throws(() => check(), /pair differs/);
+  inventory.Tokens[1].L1Token = "A";
   const moved = [{ token: "a" }];
   assert.throws(() => check(moved), /before all inherited registrations/);
   routes[1] = approved;
   assert.equal(check(moved).approvals[0].metis, "C");
+  const standard = bad(3, { l1Token: "unrelated", l2Asset: "other" });
+  const mixed = new Map([...approved, ...standard]);
+  assert.equal(
+    checkLegacyInventory(migration, inventory, [mixed, mixed], assets, moved, ["C"]).approvals
+      .length,
+    1,
+  );
+  // A reservation records a liability. A later generation for the same token
+  // or its pending sibling still needs its own authenticated approval.
+  for (const l2Asset of ["T", "U"]) {
+    const extra = {
+      commitment: "D",
+      kind: 4,
+      registration: { ...registration, l2Asset, generation: 2 },
+    };
+    const upgraded = new Map([...approved, ["D", extra]]);
+    for (const sides of [
+      [approved, upgraded],
+      [upgraded, approved],
+      [upgraded, upgraded],
+    ]) {
+      assert.throws(
+        () => checkLegacyInventory(migration, inventory, sides, assets, moved, ["C"]),
+        /frozen approval domain/,
+      );
+    }
+  }
+  const pending = { PreservedTokens: migration.PreservedTokens };
+  assert.throws(
+    () => checkLegacyInventory(pending, inventory, routes, assets, [], []),
+    /frozen approval domain/,
+  );
+  const altered = new Map([
+    ["C", { commitment: "C", kind: 4, registration: { ...registration, generation: 2 } }],
+  ]);
+  assert.throws(
+    () => checkLegacyInventory(migration, inventory, [altered, approved], assets, [], ["C"]),
+    /differs from inherited approval/,
+  );
   // Identical seven fields on both chains cannot substitute for the frozen
   // approval if the controller, domain or funding produced a different C.
-  const stale = new Map([["D", { commitment: "D", registration }]]);
+  const stale = new Map([["D", { commitment: "D", kind: 4, registration }]]);
   assert.throws(
     () => checkLegacyInventory(migration, inventory, [stale, stale], assets, moved, ["C"]),
     /frozen approval domain/,
@@ -174,6 +229,30 @@ test("a partial admission cannot move a shared underlying", () => {
   assert.throws(() => check(), /supply exceeds/);
   inventory.Tokens.pop();
   assert.throws(() => check(), /incomplete inherited/);
+});
+
+test("each historical token retains its own source path at every closure", () => {
+  const routes = new Map(
+    ["A1", "A2", "B1"].map((c) => [c, { kind: 4, registration: { l2Asset: c[0] } }]),
+  );
+  const event = (commitment, status, cutoff = 0n) => ({ commitment, status, cutoff });
+  const changes = [event("A1", 1), event("B1", 1)];
+  const words = { A1: 0x902n, A2: 1n, B1: 1n };
+  const read = (c) => words[c];
+  const close = event("A1", 2, 9n);
+  assert.throws(
+    () => legacyPaths(routes, [...changes, close, event("A2", 1)], read),
+    /last historical/,
+  );
+  changes.push(event("A2", 1), event("A2", 3));
+  assert.throws(() => legacyPaths(routes, [...changes, close], read), /last historical/);
+  changes.push(event("A2", 1), close);
+  const paths = legacyPaths(routes, changes, read);
+  assert.deepEqual(paths.get("a"), [close, event("A2", 1)]);
+  assert.deepEqual(paths.get("b"), [event("B1", 1)]);
+  assert.throws(() => legacyPaths(routes, [...changes, event("A1", 1)], read), /transition/);
+  words.A1 = 0x802n;
+  assert.throws(() => legacyPaths(routes, changes, read), /route word/);
 });
 
 test("the same-block registration order must precede activation of a shared underlying", () => {

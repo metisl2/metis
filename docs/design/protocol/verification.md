@@ -522,7 +522,7 @@ Verify the [asset and custody rules](../contracts/assets.md), exact principal, p
 - Any address can initiate E→M asset delivery through a regular transaction, **without NORMAL mandatory floor, service queue, or bounded recheck**; Blocking such as Reserve/Pause must be based on the source and actual business verification, and no false terminal state can be created. Native METIS delivery or refund has been handled through NativeTransfer transit deployed according to §6.6.5, and is permanently consumed/really paid in the same standard transaction; M→E is still executed by the Ethereum public transaction, and L2 does not promise its block entry time
 - Refunds require an authenticated cancellation result under Accepted on Ethereum or a retained Applied origin on Metis. Verify the remote deployment, original domain and sender, local Recorded debit and the matching cutoff for retirement.
 - Anyone may resubmit after a payout failure. Pay exactly the frozen `refundRecipient`. Use NativeTransfer for ETH and native METIS. Commit the source debit transition, actual payment and PrincipalRefunded together. Reusing historical evidence cannot disburse twice. No principal refund changes the source service fee.
-- Verify disjoint Registry, Outbox, Dispatcher and Vault powers. Neither operating funds nor a business owner can authorize a principal payment. Retain the last equivalent withdrawal path and one binding per representation.
+- Verify disjoint Registry, Outbox, Dispatcher and Vault powers. Neither operating funds nor a business owner can authorize a principal payment. Retain the last equivalent withdrawal path, the last deposit path for each original Legacy ERC20 and one binding per representation.
 
 ##### T19G | Bidirectional Generic Messages and One-Time Execution
 
@@ -672,7 +672,7 @@ G-H. PreCutover only applies when the old State transitions to the new Genesis; 
 | E→M Source and Execution | L1 instance global SourceNonce/32 layer Keccak Epoch IMT; public regular Metis transaction Solidity complete Account/Storage MPT/historical proxy code and storage layout, RootIdentity and complete Envelope, single leaf/RangeProof/historical sealed/last Epoch, Asset/Generic single real call/permanent terminal state and unique consumption, execution boundary per §6.5.4 | Solidity ABI/CodeHash/StorageProof and cache layout, targetGasLimit and sufficient forwarding by Caller, worst-case cost for batch Gas/Proof/DA/ZK, recovery of old message history proofs |
 | E→M cost | Exact source ETH settlement to L1OperationsVault by price version and actual requested gas and data, or the flat asset rate. | Source receipt and log, price history and independent vault reconciliation |
 | M→E Costs/Execution | Source L2 real fixed METIS Fee enters the operations vault; current OperationsVault Owner ordinary transaction withdrawal; Ethereum public execution strict verification of Accepted records or authenticated roots, batch Caller/final state | Ethereum Solidity contracts, Gas/Proof/historical versions, Vault permissions/balance/rollback |
-| Assets and refunds | Exact principal, separate histories and terminal outcomes, original refund payee, last withdrawal preserved | Verified balances, supplies, pending principal and authenticated results under one cut |
+| Assets and refunds | Exact principal, separate histories and terminal outcomes, original refund payee, last withdrawal and last Legacy ERC20 deposit preserved per representation | Verified balances, supplies, pending principal and authenticated results under one cut |
 
 The validity of specific protocols, cost units, maximum safety limits, economic initialization, Fork, Version, ABI, forward and backward compatibility, and empirical records for historical migration should be frozen in an approved release. Proof and cost parameters must not rely on Go native execution time, cache hits, or self-reported data; the root/history cache of Bridge cannot generate authenticity independently. The [DA and Proof Specification](../da-settlement/README.md) defines internal encoding/Guest/aggregation/historical authentication and engineering acceptance; this document does not redefine its algorithm.
 
@@ -1118,9 +1118,9 @@ Appendix D defines 79 valid acceptance cases in V01–V81, with V14 and V49 rema
 
 ##### V23 | Permanent decommissioning and refunds of assets
 
-- Check source closure at its actual next nonce, including zero. Require another Enabled equivalent withdrawal before closing withdrawals. A paused or different representation is ineligible. Verify against the permanent route through older and newer generations.
+- Check source closure at its actual next nonce, including zero. Require another Enabled equivalent path in the same direction before closing withdrawals or Legacy ERC20 deposits. A paused or different representation is ineligible. Verify against the permanent route through older and newer generations.
 - Exercise recipient cancellation, permissionless retirement cancellation, disablement, pauses, successful delivery before retirement and both orders of competing operations. Verify the exclusive cutoff and retirement priority. Preserve terminal outcomes and reject replay.
-- Authenticate the unique remote result on the original source. A payment failure reverts debit consumption. Refund exactly once to refundRecipient, including on withdrawal-only routes. Verify all balances, allowances, liabilities and logs.
+- Authenticate the unique remote result on the original source. A payment failure reverts debit consumption. Refund exactly once to refundRecipient, including while the opposite direction is paused or awaiting activation. Verify all balances, allowances, liabilities and logs.
 
 #### D.4 Recovery, Upgrade, Genesis, and Load
 
@@ -1440,6 +1440,9 @@ For the current Hub, verify the deployed runtime, layout, permissions, queue, fu
 - If a future Fork changes SELFDESTRUCT semantics, first run actual differential tests and pass the upgrade gate. Per-transaction `CREATE + SELFDESTRUCT` must not be silently reintroduced, and NativeTransfer must never serve as a long-term Vault.
 
 #### D.11 Migration of Old Chain State to New Chain – Consensus/Execution Validation (Only for `legacy-migrate`)
+
+- Reconcile each original ERC20 pair with the frozen inventory and both Registry storage roots. Include zero supply, pending approvals and an empty approval root. Reject a standard registration for any such underlying before and after admission. Reject an apparently valid single-direction approval and any replacement token, including after a protected upgrade.
+- Exercise deposit, withdrawal and cancellation refunds on the original contracts. With two original tokens for one underlying, reconcile each supply and the shared custody. Close a generation only with a distinct Enabled path for the same token and direction. Verify pause, recovery, old transfers in flight and the successor in both directions.
 
 ##### V62 | Compliance Period and Contract Status Compatibility Fix
 

@@ -222,6 +222,7 @@ test("full source quote determines exact approval and value on both sides", asyn
       const value = native ? 105n : 5n;
       const quote = [domain, 4n, 5n, value, approvalToken, spender, 1, false] as const;
       let actual: readonly unknown[] = quote;
+      let directions = 3;
       let allowance = 0n;
       let reads = 0;
       const client = {
@@ -232,7 +233,7 @@ test("full source quote determines exact approval and value on both sides", asyn
           if (functionName === "route") {
             assert.equal(address, registry);
             assert.deepEqual(args, [commitment]);
-            return [l1, l2, kind, 18, 9, 3];
+            return [l1, l2, kind, 18, 9, directions];
           }
           if (functionName === "quoteAsset") {
             assert.equal(address, outbox);
@@ -265,8 +266,15 @@ test("full source quote determines exact approval and value on both sides", asyn
         recipient: account,
         refundRecipient: token,
       };
+      if (kind === 4) {
+        directions = inbound ? 1 : 2;
+        await assert.rejects(prepareAssetSend(client, input), /source route/);
+        assert.equal(reads, 0);
+        directions = 3;
+      }
       const plan = await prepareAssetSend(client, input);
       assert.equal(plan.transaction.value, value);
+      assert.equal(plan.legacyToken, kind === 4 ? l2 : undefined);
       const send = decodeFunctionData({ abi: outboxABI, data: plan.transaction.data });
       assert.deepEqual(send.args, [
         { mappingCommitment: commitment, amount: 100n, recipient: account, refundRecipient: token },

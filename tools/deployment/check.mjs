@@ -1,5 +1,6 @@
 // Driven by check.sh with a disposable, unlocked Anvil.
 import { deriveLegacyLeaves, legacyBatch, checkBatch } from "./legacy.mjs";
+import { checkOpening } from "./genesis.mjs";
 import { businessOwner } from "../bridge/accounts.mjs";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
@@ -472,6 +473,7 @@ assert.deepEqual(
 const priorToken = suite.contracts.METIS.address;
 for (const [name, legacy] of [
   ["legacy-empty", { approvedMappings: zeroHash, tokens: [], amounts: [] }],
+  ["legacy-pending", { approvedMappings: zeroHash, tokens: [], amounts: [] }],
   [
     "legacy-opening",
     {
@@ -493,7 +495,7 @@ for (const [name, legacy] of [
     L1Token: priorToken,
     L2Asset: owner,
     Generation: 1,
-    Directions: 2,
+    Directions: 3,
     Decimals: 18,
     L1CodeHash: keccak256(await client.getCode({ address: priorToken })),
     L2CodeHash: id("inherited token"),
@@ -509,6 +511,7 @@ for (const [name, legacy] of [
       L1METISToken: predicted(11).Account,
     },
     Migration: {
+      PreservedTokens: name === "legacy-empty" ? [] : [{ L1Token: priorToken, L2Asset: owner }],
       ApprovedMappings: zeroHash,
       AssetApprovals: opening
         ? [
@@ -530,7 +533,7 @@ for (const [name, legacy] of [
     const { rows } = deriveLegacyLeaves(manifest, genesisHash, controller);
     legacy.approvedMappings = manifest.Migration.ApprovedMappings = rows[0].leaf;
   }
-  await plan(name, { ...bridge, legacy, nonce: start }, "bridge");
+  await plan(name, { ...bridge, legacy: checkOpening(legacy, manifest), nonce: start }, "bridge");
   const record = await broadcast(name);
   const address = record.contracts.Escrow.address;
   const abi = parseAbi([
@@ -557,11 +560,41 @@ for (const [name, legacy] of [
   const preflight = (block) =>
     checkBatch(client, block, registry, owner, batch, legacy.approvedMappings, runtime);
   const initial = (await client.getBlock()).hash;
+  const simulatedFailure = /revert|InvalidMapping/i;
+  const replace = (blockHash) =>
+    client.call({
+      account: owner,
+      to: registry,
+      blockHash,
+      requireCanonical: true,
+      data: encodeFunctionData({
+        abi: JSON.parse(
+          readFileSync(
+            "contracts/out/LegacyAssetMappingRegistry.sol/LegacyL1AssetMappingRegistry.json",
+          ),
+        ).abi,
+        functionName: "register",
+        args: [
+          [
+            [
+              priorToken,
+              upgradeOwner,
+              2,
+              3,
+              18,
+              registration.L1CodeHash,
+              id("standard representation"),
+            ],
+          ],
+        ],
+      }),
+    });
+  if (name === "legacy-empty") await replace(initial);
+  else await assert.rejects(replace(initial), simulatedFailure);
   if (!opening) {
     assert.equal(await preflight(initial), null);
     continue;
   }
-  const simulatedFailure = /revert|InvalidMapping/i;
   await assert.rejects(preflight(initial), simulatedFailure);
   const submit = async (from, to, data) => {
     const hash = await client.request({
@@ -583,32 +616,8 @@ for (const [name, legacy] of [
   );
   const calls = await preflight(funded);
   assert.equal(calls.data, batch.data);
-  // The approved generation 1 cannot be installed after generation 2.
-  const advanced = await submit(
-    owner,
-    registry,
-    encodeFunctionData({
-      abi: JSON.parse(
-        readFileSync(
-          "contracts/out/LegacyAssetMappingRegistry.sol/LegacyL1AssetMappingRegistry.json",
-        ),
-      ).abi,
-      functionName: "register",
-      args: [
-        [
-          [
-            priorToken,
-            upgradeOwner,
-            2,
-            2,
-            18,
-            registration.L1CodeHash,
-            id("standard representation"),
-          ],
-        ],
-      ],
-    }),
-  );
+  const advanced = await submit(owner, registry, calls.data);
+  await assert.rejects(replace(advanced), simulatedFailure);
   await assert.rejects(preflight(advanced), simulatedFailure);
   assert.deepEqual(await preflight(funded), calls);
   await assert.rejects(preflight(initial), simulatedFailure);

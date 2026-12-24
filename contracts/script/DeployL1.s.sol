@@ -21,6 +21,8 @@ import {
     Direction,
     AssetDomain,
     OpeningBacking,
+    LegacyPair,
+    ILegacyRegistryInitializer,
     IRegistry,
     ILegacyBacking
 } from "../contracts/shared/bridge/Bridge.sol";
@@ -320,7 +322,15 @@ contract DeployL1 is Script {
                 == proxy(
                     "Registry",
                     impl,
-                    abi.encodeCall(L1AssetMappingRegistry.initialize, (configAddress(".registryOwner")))
+                    legacy
+                        ? abi.encodeCall(
+                            ILegacyRegistryInitializer.initialize,
+                            (
+                                configAddress(".registryOwner"),
+                                abi.decode(vm.parseJson(cfg, ".legacy.preservedTokens"), (LegacyPair[]))
+                            )
+                        )
+                        : abi.encodeCall(L1AssetMappingRegistry.initialize, (configAddress(".registryOwner")))
                 ),
             "registry prediction"
         );

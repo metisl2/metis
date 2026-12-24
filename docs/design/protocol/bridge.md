@@ -11,7 +11,7 @@ One append-only stream per direction orders both asset transfers and zero-value 
 | A source position binds one action, its actual sender and one immutable identity | [Source and destination codecs](../contracts/messages.md#sc-8) |
 | Each authenticated message succeeds at most once. A reverted call consumes nothing | [Dispatcher](../contracts/messages.md#sc-11) |
 | The sum of deliveries and refunds per principal is at most one | [Destination result and source debit](../contracts/assets.md#sc-17) |
-| Deposits require an equivalent withdrawal. Permanent closure preserves at least one withdrawal for the same rights | [Lifecycle](../contracts/assets.md#sc-16) |
+| Deposits require an equivalent withdrawal. Permanent closure preserves a withdrawal for the same rights and a deposit for each original Legacy ERC20 | [Lifecycle](../contracts/assets.md#sc-16) |
 | Every underlying covers all issued rights and unsettled transfers independently | [Solvency](../contracts/assets.md#sc-18) |
 
 ### 6.1 Business boundaries, unique messages, and authentic authorization
@@ -40,7 +40,7 @@ Successful zero-value CALL and exact principal settlement both commit Succeeded.
 
 ### 6.7 Permanent decommissioning and refunds of assets
 
-The target recipient can cancel before success. After authenticated retirement anyone can cancel below the exclusive cutoff. Only proof of a terminal cancellation authorizes refund of the recorded principal to its original refund recipient. Publication delays, elapsed time and absence of success have no such effect. See [refund ordering](../contracts/assets.md#sc-17).
+Permanent closure requires a distinct Enabled successor for the same representation and direction for all withdrawals and for Legacy ERC20 deposits. Protect each original token separately, even at zero supply. A temporary pause preserves the route. The target recipient can cancel before success. After authenticated retirement anyone can cancel below the exclusive cutoff. Only proof of a terminal cancellation authorizes refund of the recorded principal to its original refund recipient. Publication delays, elapsed time and absence of success have no such effect. See [refund ordering](../contracts/assets.md#sc-17).
 
 ### 6.8 Bridge Service Fees and Fund Management
 
@@ -48,7 +48,7 @@ At append the source Vault receives the exact local service fee. Delivery, cance
 
 ### 6.9 Business Suspension, Governance, and Post-Upgrade Debt
 
-Use two-step transferable business ownership and separate upgrade authority. Preserve historical domains, layouts, balances, Caller addresses including undeployed ones, message preimages, result and debit slots and the ability to authenticate future cancellations. Each deployment fixes the domain and capacity. No runtime instance switch is permitted.
+Use two-step transferable business ownership and separate upgrade authority. Preserve historical domains, layouts, balances, Caller addresses including undeployed ones, message preimages, result and debit slots and the ability to authenticate future cancellations. Preserve [both directions for each original Legacy ERC20](legacy.md#bridge-inventory-and-opening-commitments), including across domain or implementation changes. Each deployment fixes the domain and capacity. No runtime instance switch is permitted.
 
 Before an incompatible protocol transition, authenticate the last root and count of each outgoing domain and the new initial checkpoint. Retain complete data and either readable historical trees under later projections or prior authenticated coverage of every needed root. An empty, exactly full or permanently partial final Epoch must remain usable. With capacity 300 and final count 305 the final five leaves open against count 305 with no auxiliaries. Old domains retain writable results and debits and one source of principal. Rehearse first delivery, first Caller deployment, later cancellation, refund and replay after projection eviction. Require formal activation evidence for the actual pair of versions.
 

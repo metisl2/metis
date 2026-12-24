@@ -58,6 +58,17 @@ export const messageAppended = parseAbiItem(
 const appendedTopic = toEventSelector(messageAppended);
 const nativeETH = 1,
   nativeMETIS = 2;
+export const legacyERC20Kind = 4;
+
+export function supportsAssetDirection(kind: number, mask: number, direction: Direction) {
+  if (kind === legacyERC20Kind) return mask === 3;
+  return (
+    kind >= nativeETH &&
+    kind < legacyERC20Kind &&
+    mask <= 3 &&
+    (mask & (direction === "e2m" ? 1 : 2)) !== 0
+  );
+}
 
 export function isNativePrincipal(direction: Direction, assetType: number) {
   return assetType === (direction === "e2m" ? nativeETH : nativeMETIS);
@@ -123,9 +134,7 @@ export async function prepareAssetSend(
   if (
     domain !== input.domain ||
     !feeVersion ||
-    kind < 1 ||
-    kind > 4 ||
-    !(directions & (inbound ? 1 : 2)) ||
+    !supportsAssetDirection(kind, directions, input.direction) ||
     (l1Token === zeroAddress) !== (kind === nativeETH) ||
     l2Asset === zeroAddress
   )
@@ -177,6 +186,7 @@ export async function prepareAssetSend(
     feeVersion,
     mappingCommitment,
     nativePrincipal,
+    legacyToken: kind === legacyERC20Kind ? l2Asset : undefined,
     approvalToken,
     spender,
   };

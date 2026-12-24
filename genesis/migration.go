@@ -48,7 +48,7 @@ type FinalMigrationManifest struct {
 	L2ETHHolders                     []common.Address
 
 	Principals      []MigrationPrincipal `json:",omitempty"`
-	PreservedTokens []common.Address     `json:",omitempty"`
+	PreservedTokens []LegacyPair         `json:",omitempty"`
 	ToolVersion     string
 
 	SourceGenesis, SourceBlockHash, LegacySourceRoot, L2StateFinalRoot                    common.Hash
@@ -650,7 +650,8 @@ func (v migrationInventories) checkSupply(m Manifest, total, funded *big.Int) er
 	for _, p := range ref.Principals {
 		custody.Add(custody, wei(p.AmountGwei))
 	}
-	for _, token := range ref.PreservedTokens {
+	for _, pair := range ref.PreservedTokens {
+		token := pair.L2Asset
 		k := crypto.Keccak256Hash(token[:])
 		a, exists := v.source[k]
 		if !exists || a.CodeHash == types.EmptyCodeHash || !v.approved[k] || a != v.target[k] || a != v.base[k] {

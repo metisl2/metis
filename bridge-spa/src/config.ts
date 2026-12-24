@@ -24,6 +24,7 @@ const endpoint = z
 const chain = z.object({
   name: z.string().min(1),
   chainId: z.number().int().positive(),
+  genesisHeight: z.number().int().nonnegative().default(0),
   genesisHash: hash,
   rpc: endpoint,
   explorerApi: endpoint.optional(),
@@ -69,6 +70,10 @@ const pair = z
   .refine(
     (p) => p.l1.chainId !== p.l2.chainId,
     "Source and destination must have distinct chain IDs",
+  )
+  .refine(
+    (p) => p.l1.genesisHeight === 0 && p.l2.fromBlock >= p.l2.genesisHeight,
+    "Invalid Ethereum genesis height or Metis history start",
   );
 export type Pair = z.infer<typeof pair>;
 export type Network = Pair["l1"];

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.39;
 
+import {L2_ETH, L2_NATIVE_RESERVE} from "../../l2/system/SystemAddresses.sol";
 import {L1BridgeEscrow} from "../../l1/L1BridgeEscrow.sol";
 import {MerkleProof} from "@openzeppelin/contracts/utils/cryptography/MerkleProof.sol";
 import {AssetMappingRegistry} from "./AssetMappingRegistry.sol";
@@ -10,6 +11,8 @@ import {
     Registration,
     FundingAcceptance,
     LegacyRegistration,
+    LegacyPair,
+    ILegacyRegistryInitializer,
     ILegacyAdmission
 } from "./Bridge.sol";
 import {LegacyTokenController, ILegacyToken, LEGACY_TOKEN_CONTROLLER} from "../../l2/bridge/LegacyTokenController.sol";
@@ -18,6 +21,8 @@ abstract contract LegacyAssetMappingRegistry is AssetMappingRegistry, ILegacyAdm
     address private constant WRAPPED_METIS = 0xDeadDeAddeAddEAddeadDEaDDEAdDeaDDeAD0000;
     bytes32 public immutable approvedMappings;
     mapping(bytes32 => bytes32) public legacyL2CodeHash;
+    mapping(address => address) public legacyUnderlying;
+    mapping(address => bool) public hasLegacyToken;
 
     constructor(address admin, AssetDomain memory d, address metis, bool ethereum, bytes32 approved)
         AssetMappingRegistry(admin, d, metis, ethereum)
@@ -25,11 +30,32 @@ abstract contract LegacyAssetMappingRegistry is AssetMappingRegistry, ILegacyAdm
         approvedMappings = approved;
     }
 
+    // Reserve the complete inventory before any registration, including zero-supply
+    // tokens and tokens awaiting funding. Approval alone can be an empty subset.
+    function _preserve(LegacyPair[] memory tokens) internal {
+        for (uint256 i; i < tokens.length; ++i) {
+            LegacyPair memory t = tokens[i];
+            require(
+                t.l1Token != address(0) && t.l1Token != metisToken && t.l2Asset != address(0) && t.l2Asset != L2_ETH
+                    && t.l2Asset != L2_NATIVE_RESERVE && t.l2Asset != WRAPPED_METIS
+                    && legacyUnderlying[t.l2Asset] == address(0),
+                InvalidMapping()
+            );
+            legacyUnderlying[t.l2Asset] = t.l1Token;
+            hasLegacyToken[t.l1Token] = true;
+        }
+    }
+
     function _kind(Registration calldata m, bool inherited) internal view override returns (AssetKind kind) {
         require(m.l2Asset != WRAPPED_METIS, InvalidMapping());
         kind = super._kind(m, inherited);
-        if (!inherited) {
-            require(kind == AssetKind.Standard, InvalidMapping());
+        if (kind == AssetKind.Legacy) {
+            require(legacyUnderlying[m.l2Asset] == m.l1Token && m.directions == 3, InvalidMapping());
+        } else if (!inherited) {
+            require(
+                kind == AssetKind.Standard && !hasLegacyToken[m.l1Token] && legacyUnderlying[m.l2Asset] == address(0),
+                InvalidMapping()
+            );
             if (!onEthereum) {
                 try ILegacyToken(m.l2Asset).l2Bridge() returns (address bridge) {
                     require(bridge != LEGACY_TOKEN_CONTROLLER, InvalidMapping());
@@ -81,18 +107,21 @@ abstract contract LegacyAssetMappingRegistry is AssetMappingRegistry, ILegacyAdm
     }
 }
 
-contract LegacyL1AssetMappingRegistry is LegacyAssetMappingRegistry {
+contract LegacyL1AssetMappingRegistry is LegacyAssetMappingRegistry, ILegacyRegistryInitializer {
     constructor(AssetDomain memory d, address metis, bytes32 approved)
         LegacyAssetMappingRegistry(address(0), d, metis, true, approved)
     {}
 
-    function initialize(address admin) external initializer {
+    function initialize(address admin, LegacyPair[] calldata tokens) external initializer {
         _initializeOwner(admin);
+        _preserve(tokens);
     }
 }
 
 contract LegacyL2AssetMappingRegistry is LegacyAssetMappingRegistry {
-    constructor(address admin, AssetDomain memory d, address metis, bytes32 approved)
+    constructor(address admin, AssetDomain memory d, address metis, bytes32 approved, LegacyPair[] memory tokens)
         LegacyAssetMappingRegistry(admin, d, metis, false, approved)
-    {}
+    {
+        _preserve(tokens);
+    }
 }

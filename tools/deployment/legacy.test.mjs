@@ -19,6 +19,9 @@ const fixture = (generations, root) => ({
   },
   Migration: {
     ApprovedMappings: root,
+    PreservedTokens: [
+      { L1Token: v.Approval.Registration.L1Token, L2Asset: v.Approval.Registration.L2Asset },
+    ],
     AssetApprovals: generations.map((Generation) => ({
       ...v.Approval,
       Registration: { ...v.Approval.Registration, Generation },
@@ -58,6 +61,23 @@ test("Legacy preflight uses original leaves, complete proofs and increasing gene
     /no approval/,
   );
 });
+test("the original contract is reserved before approval and cannot be restricted to one direction", () => {
+  const m = fixture([], zeroHash);
+  const opening = { approvedMappings: zeroHash, tokens: [], amounts: [] };
+  assert.deepEqual(checkOpening(opening, m).preservedTokens, m.Migration.PreservedTokens);
+  m.Migration.PreservedTokens.push(m.Migration.PreservedTokens[0]);
+  assert.throws(() => checkOpening(opening, m), /duplicate inherited/);
+  const active = fixture([1], v.Root);
+  const batch = () => legacyBatch(active, v.L1Network, v.ControllerCodeHash, token);
+  for (const mask of [1, 2]) {
+    active.Migration.AssetApprovals[0].Registration.Directions = mask;
+    assert.throws(batch, /both directions/);
+  }
+  active.Migration.AssetApprovals[0].Registration.Directions = 3;
+  active.Migration.PreservedTokens[0].L2Asset = v.L1Hub;
+  assert.throws(batch, /original token pair/);
+});
+
 test("an installed higher generation prevents the pinned registration simulation", async () => {
   const pending = batch([7, 1, 3], v.ThreeLeafRoot);
   const owner = v.L1Hub;
@@ -68,8 +88,16 @@ test("an installed higher generation prevents the pinned registration simulation
       assert.deepEqual(ref, at);
       return "0x42";
     },
-    async readContract({ functionName, blockHash, requireCanonical }) {
+    async readContract({ functionName, args, blockHash, requireCanonical }) {
       assert.deepEqual({ blockHash, requireCanonical }, at);
+      if (functionName === "hasLegacyToken") {
+        assert.deepEqual(args, [token]);
+        return true;
+      }
+      if (functionName === "legacyUnderlying") {
+        assert.deepEqual(args, [v.Approval.Registration.L2Asset]);
+        return token;
+      }
       return { assetDomain: v.Domain, approvedMappings: v.ThreeLeafRoot, owner }[functionName];
     },
     async call(request) {
@@ -93,6 +121,9 @@ test("an installed higher generation prevents the pinned registration simulation
   const plan = await simulate();
   assert.equal(plan.data, pending.data);
   assert.equal(plan.blockHash, v.L2Network);
+  const read = client.readContract;
+  client.readContract = async (q) => (q.functionName === "legacyUnderlying" ? v.L1Hub : read(q));
+  await assert.rejects(simulate(), /reservation differs/);
   client.getCode = async () => "0x43";
   await assert.rejects(simulate(), /runtime differs/);
 });

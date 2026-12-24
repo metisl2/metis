@@ -1096,11 +1096,20 @@ for (const replaced of [true, false])
 
 test("review a changed deposit behind an unchanged approval, then quote at the approval block", async ({
   page,
-}) => {
+}) => reviewDeposit(page, false));
+
+test("distinguish same-symbol Legacy contracts before approval and deposit", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await reviewDeposit(page, true);
+});
+
+async function reviewDeposit(page: Page, legacy: boolean) {
   const account = addr(10),
     token = addr(50),
     commitment = h(33);
   const asset = { mappingCommitment: commitment, symbol: "UNIT" };
+  const assets = legacy ? [{ ...asset, mappingCommitment: h(32) }, asset] : [asset];
+  const l2 = legacy ? { ...config.l2, genesisHeight: 41, fromBlock: 41 } : config.l2;
 
   const approve = toFunctionSelector("approve(address,uint256)");
   const send = toFunctionSelector("sendAsset((bytes32,uint256,address,address),bytes32,uint64)");
@@ -1108,7 +1117,7 @@ test("review a changed deposit behind an unchanged approval, then quote at the a
   let height = 1;
   const { receipt } = assetReceipt(vectors[0], h(73), account);
   await page.route("**/bridge-config.json", (route) =>
-    route.fulfill({ json: { pairs: [{ ...config, assets: [asset] }] } }),
+    route.fulfill({ json: { pairs: [{ ...config, l2, assets }] } }),
   );
   await page.route("**/rpc/*", (route) => {
     const { id, method, params } = route.request().postDataJSON();
@@ -1122,17 +1131,19 @@ test("review a changed deposit behind an unchanged approval, then quote at the a
       case "eth_chainId":
         result = toHex(chain);
         break;
-      case "eth_getBlockByNumber":
+      case "eth_getBlockByNumber": {
+        const genesis = legacy && chain === 3 ? 41 : 0;
         result =
-          params[0] === "0x0"
-            ? { number: "0x0", hash: h(chain), transactions: [] }
+          params[0] === toHex(genesis)
+            ? { number: toHex(genesis), hash: h(chain), transactions: [] }
             : {
-                number: toHex(height),
+                number: toHex(genesis + height),
                 hash: fixed.blockHash,
                 transactions: [],
                 baseFeePerGas: "0x1",
               };
         break;
+      }
       case "eth_getStorageAt":
         throw Error("no private route slots");
 
@@ -1160,7 +1171,14 @@ test("review a changed deposit behind an unchanged approval, then quote at the a
             case toFunctionSelector("route(bytes32)"):
               result = encodeAbiParameters(
                 parseAbiParameters("address,address,uint8,uint8,uint32,uint8"),
-                [token, addr(7), 3, 0, 1, 3],
+                [
+                  token,
+                  addr(params[0].data.endsWith(h(32).slice(2)) ? 8 : 7),
+                  legacy ? 4 : 3,
+                  0,
+                  1,
+                  3,
+                ],
               );
               break;
 
@@ -1199,11 +1217,22 @@ test("review a changed deposit behind an unchanged approval, then quote at the a
   const signed = () => page.evaluate(() => sessionStorage.getItem("signedTransaction"));
   await button("Connect wallet").first().click();
   await button("Bridge wallet").click();
+  if (legacy) {
+    const select = page.getByLabel("Asset", { exact: true });
+    await expect(page.getByText(addr(8), { exact: true })).toBeVisible();
+    const options = await select.locator("option").allTextContents();
+    expect(new Set(options).size).toBe(2);
+    await select.selectOption(commitment);
+    await expect(page.getByText(addr(7), { exact: true })).toBeVisible();
+    await expect(page.getByText(addr(8), { exact: true })).toHaveCount(0);
+    expect(await page.evaluate(() => document.body.scrollWidth <= window.innerWidth)).toBe(true);
+  }
   await page.getByLabel("Amount", { exact: true }).fill("51");
   await button("Review transaction").click();
   const confirm = button("Confirm in wallet");
   await expect(confirm).toBeVisible();
   await expect(page.getByText("Approve exact amount")).toBeVisible();
+  if (legacy) await expect(page.getByRole("dialog")).toContainText(addr(7));
   height = 2;
   await confirm.click();
   await expect(page.getByRole("alert")).toContainText("Quote changed");
@@ -1216,6 +1245,7 @@ test("review a changed deposit behind an unchanged approval, then quote at the a
   );
   await button("Review transaction").click();
   await expect(page.getByRole("dialog")).toContainText("0.000000000000060545 ETH");
+  if (legacy) await expect(page.getByRole("dialog")).toContainText(addr(7));
   await expect(page.getByText("Approve exact amount")).toHaveCount(0);
   await confirm.click();
   await expect
@@ -1232,7 +1262,7 @@ test("review a changed deposit behind an unchanged approval, then quote at the a
         ]).slice(2),
     );
   expect(await page.evaluate(() => sessionStorage.getItem("signedValue"))).toBe(toHex(60545));
-});
+}
 
 for (const cancel of [true, false]) {
   test(

@@ -2,11 +2,13 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { createPublicClient, http, isAddressEqual, zeroAddress } from "viem";
-import { assetRouteABI } from "@metisl2/sdk/wallet";
+import { assetRouteABI, legacyERC20Kind } from "@metisl2/sdk/wallet";
+import { preservedTokens } from "../deployment/legacy.mjs";
 import assert from "node:assert/strict";
 
 const [work, l1RPC, l2RPC, mirror, ...kinds] = process.argv.slice(2);
-if (!mirror) throw Error("usage: site-config.mjs WORK L1_RPC L2_RPC MIRROR [eth metis asset]");
+if (!mirror)
+  throw Error("usage: site-config.mjs WORK L1_RPC L2_RPC MIRROR [eth metis asset legacy]");
 const load = (path) => JSON.parse(readFileSync(path, "utf8"));
 const suite = load(join(work, "bridge.json"));
 const route = load(join(work, "route.json"));
@@ -14,13 +16,15 @@ const manifest = load(join(work, "source/manifest.json"));
 const system = load("spec/protocol/v1.json").SystemAddresses;
 const bridge = manifest.GenericBridge;
 const [eth, metis] = await Promise.all(
-  [l1RPC, l2RPC].map(async (rpc) => {
+  [l1RPC, l2RPC].map(async (rpc, index) => {
+    const genesisHeight = index === 0 ? 0 : (manifest.ExecutionGenesisHeight ?? 0);
+    assert(Number.isSafeInteger(genesisHeight) && genesisHeight >= 0, "invalid genesis height");
     const client = createPublicClient({ transport: http(rpc) });
     const [chainId, genesis] = await Promise.all([
       client.getChainId(),
-      client.getBlock({ blockNumber: 0n }),
+      client.getBlock({ blockNumber: BigInt(genesisHeight) }),
     ]);
-    return { chainId, genesisHash: genesis.hash };
+    return { chainId, genesisHeight, genesisHash: genesis.hash };
   }),
 );
 if (
@@ -41,13 +45,32 @@ const specs = {
 };
 const ethereum = createPublicClient({ transport: http(l1RPC) });
 const target = createPublicClient({ transport: http(l2RPC) });
+const original = manifest.Migration ? preservedTokens(manifest) : [];
+const selected = (kinds.length ? kinds : Object.keys(specs)).flatMap((kind) => {
+  if (kind === "legacy") {
+    assert(
+      original.length && isAddressEqual(suite.l1Registry, bridge.Registry.Account),
+      "missing original registry or tokens",
+    );
+    const list = load(join(work, "asset-legacy-routes.json"));
+    assert(Array.isArray(list) && list.length, "missing Legacy routes");
+    return list.map(({ mappingCommitment, symbol }) => ({
+      mappingCommitment,
+      symbol,
+      type: legacyERC20Kind,
+    }));
+  }
+  assert(Object.hasOwn(specs, kind), "unknown asset kind");
+  const [type, token, symbol] = specs[kind];
+  const {
+    commitments: [mappingCommitment],
+    token: l2Asset,
+  } = load(join(work, "asset-" + kind + "-routes.json"));
+  return [{ mappingCommitment, symbol, type, token, l2Asset }];
+});
 const assets = await Promise.all(
-  (kinds.length ? kinds : Object.keys(specs)).map(async (kind) => {
-    const [type, token, symbol] = specs[kind];
-    const {
-      commitments: [mappingCommitment],
-      token: l2Asset,
-    } = load(join(work, "asset-" + kind + "-routes.json"));
+  selected.map(async ({ mappingCommitment, symbol, type, token, l2Asset }) => {
+    assert(typeof symbol === "string" && symbol.length, "missing asset symbol");
     const route = async (client, address) =>
       client.readContract({
         address,
@@ -60,14 +83,15 @@ const assets = await Promise.all(
       route(target, system.L2AssetMappingRegistry),
     ]);
     assert.deepEqual(l, r);
-    assert(
-      isAddressEqual(l[0], token) &&
-        isAddressEqual(l[1], l2Asset) &&
-        l[2] === type &&
-        l[4] === 1 &&
-        l[5] === 3,
-      "unexpected mapping for " + symbol,
-    );
+    const matches =
+      type === legacyERC20Kind
+        ? l[4] > 0 &&
+          original.some(
+            ({ L1Token, L2Asset }) =>
+              isAddressEqual(l[0], L1Token) && isAddressEqual(l[1], L2Asset),
+          )
+        : l[4] === 1 && isAddressEqual(l[0], token) && isAddressEqual(l[1], l2Asset);
+    assert(matches && l[2] === type && l[5] === 3, "unexpected mapping for " + symbol);
     return { mappingCommitment, symbol };
   }),
 );
@@ -101,7 +125,7 @@ console.log(
             dispatcher: system.L2BridgeDispatcher,
             registry: system.L2AssetMappingRegistry,
             factory: system.L2CallerFactory,
-            fromBlock: 0,
+            fromBlock: metis.genesisHeight,
             instance: instance("m2e"),
           },
           proof: {

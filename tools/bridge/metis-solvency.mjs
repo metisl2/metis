@@ -1,5 +1,6 @@
 // Reconstruct all outstanding principal at a single finalized Ethereum / Accepted cut.
 import { legacyApprovals } from "../deployment/legacy.mjs";
+import { routeSlot } from "./openings.mjs";
 import { verifiedCheckpoint, nativeAccepted } from "../da/native.mjs";
 import { historyRules, checkpointRuleFlags } from "../genesis/checkpoint.mjs";
 import { checkpointRecoveryCommand } from "../go-command.mjs";
@@ -40,6 +41,7 @@ import {
   epochRoot,
   checkLegacyInventory,
   checkLegacyActivation,
+  legacyPaths,
 } from "./solvency.mjs";
 
 const lower = (a) => a.toLowerCase();
@@ -196,6 +198,19 @@ async function run() {
   });
   const routeKey = (c) => hash("bytes32,uint256", [c, 1n]);
   const bindingKey = (asset) => hash("address,uint256", [asset, 0n]);
+  const reservations = (inventory.Tokens ?? []).map(({ L1Token, L2Asset }) => {
+    const pair = hash("address,uint256", [
+      L2Asset,
+      layout("LegacyAssetMappingRegistry", "legacyUnderlying"),
+    ]);
+    const reserved = hash("address,uint256", [
+      L1Token,
+      layout("LegacyAssetMappingRegistry", "hasLegacyToken"),
+    ]);
+    need(registries[0], pair);
+    need(registries[0], reserved);
+    return { pair, reserved, L1Token };
+  });
   for (const [c, { registration: r }] of registrations[0]) {
     need(registries[0], routeKey(c));
     need(registries[0], bindingKey(r.l2Asset));
@@ -313,6 +328,10 @@ async function run() {
       direction,
     });
     const leaves = [];
+    if (L1) {
+      for (const [c, { kind }] of registrations[0])
+        if (kind === 4) need(outboxes[0], routeSlot(domain, c));
+    }
     for (const log of events(
       logs[direction],
       outboxes[direction],
@@ -332,7 +351,7 @@ async function run() {
       assert(row.registration.directions & (1 << direction), "wrong mapping direction");
       const debit = hash("bytes32,uint256", [messageID, 3n]),
         outcome = messageStatusSlot(messageID),
-        sourceRoute = hash("bytes32,bytes32", [c, hash("bytes32,uint256", [domain, 1n])]);
+        sourceRoute = routeSlot(domain, c);
       if (L1) {
         need(outboxes[0], debit);
         need(outboxes[0], sourceRoute);
@@ -434,6 +453,14 @@ async function run() {
   assert.equal(BigInt(verified.E), BigInt(head.number), "different execution height");
   const words = [l1Word, l2Word];
   for (const i of [0, 1]) {
+    for (const { pair, reserved, L1Token } of reservations) {
+      assert.equal(
+        BigInt(words[i](registries[i], pair)),
+        BigInt(L1Token),
+        "original token reservation differs",
+      );
+      assert.equal(BigInt(words[i](registries[i], reserved)), 1n, "underlying not reserved");
+    }
     const { base, count, roots, domain } = trees[i];
     const packed = BigInt(words[i](outboxes[i], base));
     assert.equal(packed, capacity | (count << 64n), "source history incomplete");
@@ -539,15 +566,21 @@ async function run() {
     messages,
     approved.map(({ leaf }) => leaf),
   );
-  if (legacy.approvals.length) {
+  if (legacy.approvals.length || legacy.inherited.length) {
     for (const i of [0, 1]) {
       const outbox = art(i === 0 ? "L1BridgeHub" : "L2Outbox");
       const dispatcher = art(i === 0 ? "L1BridgeDispatcher" : "L2BridgeDispatcher");
+      const sending = events(logs[i], outboxes[i], outbox.abi, "SendRouteChanged");
       const changes = [
-        ...events(logs[i], outboxes[i], outbox.abi, "SendRouteChanged"),
+        ...sending,
         ...events(logs[i], dispatchers[i], dispatcher.abi, "ReceiveRouteChanged"),
       ];
       checkLegacyActivation(legacy.approvals, registrations[i], changes, logs[i]);
+      const paths = legacyPaths(registrations[i], sending, (c) =>
+        BigInt(words[i](outboxes[i], routeSlot(trees[i].domain, c))),
+      );
+      for (const row of legacy.inherited)
+        row[i === 0 ? "deposits" : "withdrawals"] = paths.get(row.asset) ?? [];
     }
   }
   const mappings = [...new Set(registrations.flatMap((m) => [...m.keys()]))].map((c) => ({

@@ -139,7 +139,7 @@ func (b GenericBridge) deployments(m Manifest, o origin) []deployment {
 	registry := deployment{"L2AssetMappingRegistry", a.L2AssetMappingRegistry, []any{b.RegistryOwner, b.assetDomain(o.EthereumNetworkIdentity, m.Instance), b.L1METISToken}}
 	if m.Migration != nil {
 		registry.name = "LegacyL2AssetMappingRegistry"
-		registry.args = append(registry.args, m.Migration.ApprovedMappings)
+		registry.args = append(registry.args, m.Migration.ApprovedMappings, m.Migration.PreservedTokens)
 	}
 	return []deployment{
 		registry,

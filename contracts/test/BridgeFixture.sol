@@ -216,6 +216,11 @@ abstract contract BridgeFixture is Test {
         vm.store(L2_BRIDGE_DISPATCHER, bytes32(uint256(6)), address(hub).codehash);
         vm.store(L2_OUTBOX, bytes32(uint256(10)), address(l1).codehash);
         _registerL2();
+        _installStandard();
+        records.install(1, me, 0, 0, 0);
+    }
+
+    function _installStandard() internal {
         bytes32 salt = keccak256(abi.encode(keccak256("METIS_BRIDGED_ERC20_CREATE2_V1"), E, address(token)));
         bytes memory init = bytes.concat(
             vm.getCode("out/BridgedERC20.sol/BridgedERC20.json"),
@@ -226,7 +231,6 @@ abstract contract BridgeFixture is Test {
         assembly ("memory-safe") { canonical := create2(0, add(init, 32), mload(init), salt) }
         require(canonical != address(0));
         rep = BridgedERC20(canonical);
-        records.install(1, me, 0, 0, 0);
     }
 
     function _bootstrap() internal {

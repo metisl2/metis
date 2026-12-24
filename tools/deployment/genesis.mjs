@@ -1,5 +1,6 @@
-// Build deployment inputs from the same fresh network directory used by metis-node.
+// Build deployment inputs from the same network directory used by metis-node.
 import assert from "node:assert/strict";
+import { preservedTokens } from "./legacy.mjs";
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -36,6 +37,7 @@ export function checkOpening(legacy, m) {
       "opening below approved backing",
     );
   }
+  return { ...legacy, preservedTokens: preservedTokens(m) };
 }
 
 export function genesisConfig(stage, settings, local) {
@@ -68,7 +70,7 @@ export function genesisConfig(stage, settings, local) {
   const b = candidate.GenericBridge;
   if (stage === "bridge") {
     assert.equal(Boolean(settings.legacy), Boolean(m.Migration), "bridge deployment mode");
-    if (m.Migration) checkOpening(settings.legacy, m);
+    if (m.Migration) settings = { ...settings, legacy: checkOpening(settings.legacy, m) };
   }
   const chainId = local?.chainId ?? authority.chain.chainId;
   const genesisHash = local?.genesisHash ?? authority.genesis;

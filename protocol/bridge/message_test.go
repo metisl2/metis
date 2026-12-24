@@ -40,6 +40,26 @@ func descriptor(direction uint8) SourceDomain {
 	word := func(n int64) common.Hash { return common.BigToHash(big.NewInt(n)) }
 	return SourceDomain{SourceChainId: big.NewInt(1 + 2*n), TargetChainId: big.NewInt(3 - 2*n), SourceNetworkInstanceId: word(2 + 2*n), TargetNetworkInstanceId: word(4 - 2*n), OutboxInstanceId: word(5 + n), BridgeVersion: 1, Direction: direction}
 }
+func TestOriginalTokenRouteDirections(t *testing.T) {
+	// Six independent ABI words for underlying, original token, kind, precision,
+	// generation and direction mask. One-way routes remain valid for Standard.
+	for _, kind := range []byte{3, 4} {
+		for _, mask := range []byte{1, 2, 3} {
+			var raw []byte
+			for _, field := range []byte{7, 8, kind, 6, 1, mask} {
+				raw = append(raw, common.Hash{31: field}.Bytes()...)
+			}
+			for _, direction := range []byte{EthereumToMetis, MetisToEthereum} {
+				route, err := DecodeRoute(raw, direction)
+				want := mask == 3 || (kind == 3 && mask == 1<<direction)
+				if (err == nil) != want || (want && (route.Representation != (common.Address{19: 8}) || route.Directions != mask)) {
+					t.Fatalf("kind %d mask %d direction %d returned %+v, %v", kind, mask, direction, route, err)
+				}
+			}
+		}
+	}
+}
+
 func TestMessageVectors(t *testing.T) {
 	for _, kind := range []string{"asset", "generic"} {
 		for i, v := range vectors(t, kind) {

@@ -406,10 +406,15 @@ func checkFinalizedMigration(t *testing.T, fixture migrationFixture) {
 			t.Fatal(err)
 		}
 		checkInstalledAssetRights(t, img, installed, legacyHolder)
-		ref.PreservedTokens = ref.PreservedTokens[1:]
-		write("manifest.json", m)
-		if _, err := Build(filepath.Join(dir, "manifest.json"), authorityPath, evidencePath, "../contracts/out"); err == nil || !strings.Contains(err.Error(), "historical inventory") {
-			t.Fatalf("omitted approved representation: %v", err)
+		// Even the pending token is bound in the installed Registry state.
+		tokens := ref.PreservedTokens
+		for i := range tokens {
+			ref.PreservedTokens = []LegacyPair{tokens[i]}
+			write("manifest.json", m)
+			_, err := Build(filepath.Join(dir, "manifest.json"), authorityPath, evidencePath, "../contracts/out")
+			if err == nil || !strings.Contains(err.Error(), "migration system account differs at "+systemAddresses.L2AssetMappingRegistry.Hex()) {
+				t.Fatalf("omitted historical representation with only %v retained: %v", tokens[i], err)
+			}
 		}
 		return
 	}
@@ -492,9 +497,10 @@ func TestFrozenMappingApproval(t *testing.T) {
 		t.Fatal(err)
 	}
 	m.Migration.AssetApprovals[0].Registration.Directions = 1
-	if err := check(); err == nil || !strings.Contains(err.Error(), "mapping root") {
+	if err := check(); err == nil || !strings.Contains(err.Error(), "both directions") {
 		t.Fatalf("unapproved direction: %v", err)
 	}
+	m.Migration.AssetApprovals[0].Registration.Directions = 3
 	m.Migration.PreservedTokens = nil
 	if err := check(); err == nil || !strings.Contains(err.Error(), "historical inventory") {
 		t.Fatalf("unapproved token: %v", err)

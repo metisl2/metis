@@ -20,18 +20,45 @@ import { parseProtocolJSON, stringifyProtocolJSON } from "../da/protocol-json.mj
 
 const read = (file) => parseProtocolJSON(readFileSync(file));
 const project = (file) => read(new URL("../../" + file, import.meta.url));
-const { legacyController, nativeTransfer } = project("spec/protocol/bridge.json");
+const { legacyController, legacyERC20, nativeTransfer } = project("spec/protocol/bridge.json");
 const { SystemAddresses: system } = project("spec/protocol/v1.json");
-const { abi } = project(
-  "contracts/out/LegacyAssetMappingRegistry.sol/LegacyL1AssetMappingRegistry.json",
-);
+const registryABI = () =>
+  project("contracts/out/LegacyAssetMappingRegistry.sol/LegacyL1AssetMappingRegistry.json").abi;
 const tag = (s) => keccak256(stringToHex("METIS_" + s + "_V1"));
 const pair = (a, b) => keccak256(concatHex([a, b].sort()));
 const hash = (types, values) => keccak256(encodeAbiParameters(parseAbiParameters(types), values));
 
+// Reservations include pending and zero-supply contracts, independently of
+// the approval tree and the set of funded opening balances.
+export function preservedTokens({ Migration: m, GenericBridge: b }) {
+  const pairs = m.PreservedTokens ?? [];
+  const assets = new Map();
+  for (const { L1Token, L2Asset } of pairs) {
+    const asset = L2Asset.toLowerCase();
+    assert(!assets.has(asset), "duplicate inherited token");
+    assert(
+      !isAddressEqual(L1Token, zeroAddress) && !isAddressEqual(L1Token, b.L1METISToken),
+      "reserved underlying",
+    );
+    assets.set(asset, L1Token);
+  }
+  for (const { Registration: r } of m.AssetApprovals ?? []) {
+    if (isAddressEqual(r.L1Token, zeroAddress) || isAddressEqual(r.L1Token, b.L1METISToken))
+      continue;
+    assert.equal(r.Directions, legacyERC20.directions, "Legacy ERC20 requires both directions");
+    assert.equal(
+      assets.get(r.L2Asset.toLowerCase())?.toLowerCase(),
+      r.L1Token.toLowerCase(),
+      "not an original token pair",
+    );
+  }
+  return pairs;
+}
+
 export function deriveLegacyLeaves(manifest, genesisHash, controllerHash) {
   const { GenericBridge: b, Migration: m } = manifest;
   assert(b && m, "Legacy bridge required");
+  preservedTokens(manifest);
   const domain = hash(
     "bytes32,bytes32,bytes32,address,address,address,address,address,address,address,address,address",
     [
@@ -109,7 +136,10 @@ export function legacyApprovals(manifest, genesisHash, controllerHash) {
 
 export function legacyBatch(manifest, genesisHash, controllerHash, underlying) {
   const { domain, rows, positions, tree } = legacyApprovals(manifest, genesisHash, controllerHash);
-  if (!rows.length) return { domain, commitments: [], data: null };
+  const pairs = (manifest.Migration.PreservedTokens ?? []).filter((p) =>
+    isAddressEqual(p.L1Token, underlying),
+  );
+  if (!rows.length) return { domain, pairs, commitments: [], data: null };
   const selected = rows
     .filter((r) => isAddressEqual(r.registration[0], underlying))
     .sort((a, b) => a.registration[2] - b.registration[2]);
@@ -125,22 +155,35 @@ export function legacyBatch(manifest, genesisHash, controllerHash, underlying) {
   });
   return {
     domain,
+    pairs,
     commitments: selected.map((r) => r.leaf),
-    data: encodeFunctionData({ abi, functionName: "registerLegacy", args: [entries] }),
+    data: encodeFunctionData({
+      abi: registryABI(),
+      functionName: "registerLegacy",
+      args: [entries],
+    }),
   };
 }
 
 // Both calls are read-only simulations against explicitly pinned blocks. A
-// previously installed generation, even an ordinary one, must cause rejection.
+// previously installed generation must cause rejection.
 export async function checkBatch(client, block, registry, owner, batch, root, codeHash) {
+  const abi = registryABI();
   const at = { blockHash: block, requireCanonical: true };
-  const call = (method) =>
-    client.readContract({ abi, address: registry, functionName: method, ...at });
+  const call = (method, args = []) =>
+    client.readContract({ abi, address: registry, functionName: method, args, ...at });
   const runtime = await client.getCode({ address: registry, ...at });
   assert(runtime && keccak256(runtime) === codeHash, "registry runtime differs");
   assert.equal(await call("assetDomain"), batch.domain, "asset domain differs");
   assert.equal(await call("approvedMappings"), root, "registry approval root differs");
   assert(isAddressEqual(await call("owner"), owner), "registry owner differs");
+  if (batch.pairs.length)
+    assert(await call("hasLegacyToken", [batch.pairs[0].L1Token]), "unreserved underlying");
+  for (const { L1Token, L2Asset } of batch.pairs)
+    assert(
+      isAddressEqual(await call("legacyUnderlying", [L2Asset]), L1Token),
+      "original token reservation differs",
+    );
   if (!batch.data) return null;
   await client.call({ to: registry, account: owner, data: batch.data, ...at });
   return { blockHash: block, from: owner, to: registry, data: batch.data };

@@ -30,6 +30,9 @@ const (
 	AssetLegacy
 )
 
+// BothDirections is the immutable registration mask of every historical ERC20.
+const BothDirections = 1<<EthereumToMetis | 1<<MetisToEthereum
+
 func RouteCall(c common.Hash) []byte {
 	raw, _ := encodeDelivery("route", abi.Arguments{word}, c)
 	return raw
@@ -41,7 +44,11 @@ func DecodeRoute(raw []byte, direction uint8) (Route, error) {
 		return Route{}, err
 	}
 	r := Route{fields[0].(common.Address), fields[1].(common.Address), fields[2].(uint8), fields[3].(uint8), fields[4].(uint32), fields[5].(uint8)}
-	if direction > MetisToEthereum || r.Kind < AssetETH || r.Kind > AssetLegacy || r.Generation == 0 || r.Directions > 3 || r.Directions&(1<<direction) == 0 || (r.Underlying == (common.Address{})) != (r.Kind == AssetETH) || r.Representation == (common.Address{}) || (r.Kind <= AssetMETIS && r.Decimals != 18) {
+	if direction > MetisToEthereum || r.Directions > BothDirections || r.Directions&(1<<direction) == 0 ||
+		(r.Kind == AssetLegacy && r.Directions != BothDirections) ||
+		r.Kind < AssetETH || r.Kind > AssetLegacy || r.Generation == 0 ||
+		(r.Underlying == (common.Address{})) != (r.Kind == AssetETH) || r.Representation == (common.Address{}) ||
+		(r.Kind <= AssetMETIS && r.Decimals != 18) {
 		return Route{}, errors.New("invalid asset route or direction")
 	}
 	return r, nil

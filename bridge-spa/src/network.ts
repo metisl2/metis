@@ -8,7 +8,14 @@ import {
   type Hash,
   type PublicClient,
 } from "viem";
-import { assetRouteABI, outboxABI, type Direction, type WalletMessage } from "@metisl2/sdk/wallet";
+import {
+  assetRouteABI,
+  legacyERC20Kind,
+  outboxABI,
+  supportsAssetDirection,
+  type Direction,
+  type WalletMessage,
+} from "@metisl2/sdk/wallet";
 import type { Asset, Network, Pair } from "./config";
 
 export function connectPair(pair: Pair, direction: Direction) {
@@ -26,12 +33,15 @@ export function connectPair(pair: Pair, direction: Direction) {
   };
 }
 export type Route = ReturnType<typeof connectPair>;
-export async function verifyNetwork(client: PublicClient, net: Network) {
+export async function matchesNetwork(client: PublicClient, net: Network) {
   const [id, genesis] = await Promise.all([
     client.getChainId(),
-    client.getBlock({ blockNumber: 0n }),
+    client.getBlock({ blockNumber: BigInt(net.genesisHeight) }),
   ]);
-  if (id !== net.chainId || genesis.hash !== net.genesisHash)
+  return id === net.chainId && genesis.hash === net.genesisHash;
+}
+export async function verifyNetwork(client: PublicClient, net: Network) {
+  if (!(await matchesNetwork(client, net)))
     throw Error("RPC network identity mismatch: " + net.name);
 }
 export async function verifyRoute(route: Route) {
@@ -43,7 +53,16 @@ export async function verifyRoute(route: Route) {
 const routeAbi = parseAbi([
   "function callerAddress(bytes32 sourceDomain,address sourceSender) view returns (address)",
 ]);
-export async function inspectAsset(_pair: Pair, r: Route, asset: Asset) {
+export async function inspectAsset(
+  r: {
+    inbound: boolean;
+    from: Pick<Network, "registry">;
+    to: Pick<Network, "registry">;
+    source: PublicClient;
+    target: PublicClient;
+  },
+  asset: Asset,
+) {
   async function route(client: PublicClient, address: Address) {
     return client.readContract({
       abi: assetRouteABI,
@@ -58,9 +77,16 @@ export async function inspectAsset(_pair: Pair, r: Route, asset: Asset) {
     route(r.source, r.from.registry),
     route(r.target, r.to.registry),
   ]);
-  if (local.some((v, i) => v !== remote[i]) || !(local[5] & (r.inbound ? 1 : 2)))
+  if (
+    local.some((v, i) => v !== remote[i]) ||
+    !supportsAssetDirection(local[2], local[5], r.inbound ? "e2m" : "m2e")
+  )
     throw Error("Asset route mismatch");
-  return { decimals: local[3], commitment: asset.mappingCommitment };
+  return {
+    decimals: local[3],
+    commitment: asset.mappingCommitment,
+    legacyToken: local[2] === legacyERC20Kind ? local[1] : undefined,
+  };
 }
 
 export function targetCaller(r: Route, domain: Hex, account: Address) {

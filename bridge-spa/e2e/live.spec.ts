@@ -542,7 +542,9 @@ test("browser transfers all fresh assets and generic calls through the persisten
       await resume();
     }
     expect((await l1.getBlock({ blockNumber: 0n })).hash).toBe(p.l1.genesisHash);
-    expect((await l2.getBlock({ blockNumber: 0n })).hash).toBe(p.l2.genesisHash);
+    expect((await l2.getBlock({ blockNumber: BigInt(p.l2.genesisHeight) })).hash).toBe(
+      p.l2.genesisHash,
+    );
     for (const [ref, digest] of restoredRefs) {
       const object = await fetch(proofOrigin + "/v1/rootrefs/" + ref + ".bin");
       expect(object.ok).toBe(true);

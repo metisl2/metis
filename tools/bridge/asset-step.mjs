@@ -425,7 +425,7 @@ export async function assetStep({
       prices.push(await changeAssetFee(70000n));
       assert.equal(fees, 110000n);
     }
-    const closed = await sendL1("L1BridgeHub", cfg.l1Hub, "closeAssetSending", [asset]);
+    const closed = await sendL1("L1BridgeHub", cfg.l1Hub, "closeAssetSending", [asset, zeroHash]);
     assert.equal(await readL1Token(cfg.l1Escrow), initialEscrow + delivered + pending);
     if (!eth) assert.equal(await readL1Token(address), before - delivered - pending);
     assert.equal(await l1.getBalance({ address: cfg.l1Vault }), initialVault + fees);

@@ -505,6 +505,12 @@ async function state(
         "approvedMappings",
         c.legacy.approvedMappings,
       );
+      for (const { L1Token, L2Asset } of c.legacy.preservedTokens) {
+        await check("Registry", "LegacyL1AssetMappingRegistry", "legacyUnderlying", L1Token, [
+          L2Asset,
+        ]);
+        await check("Registry", "LegacyL1AssetMappingRegistry", "hasLegacyToken", true, [L1Token]);
+      }
       for (const [i, token] of c.legacy.tokens.entries())
         await check("Escrow", "L1BridgeEscrow", "lockedERC20", c.legacy.amounts[i], [token]);
     }

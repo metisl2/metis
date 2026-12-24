@@ -19,6 +19,7 @@ import (
 	"github.com/ethereum/go-ethereum/params"
 
 	"github.com/metisl2/metis/internal/abimethod"
+	"github.com/metisl2/metis/protocol/bridge"
 )
 
 var (
@@ -27,12 +28,11 @@ var (
 	decimalsMethod = abimethod.New("decimals()")
 )
 
-// Values follow AssetKind. Only pre-existing representations are admitted here.
-const (
-	nativeETHAsset   uint8 = 1
-	nativeMETISAsset uint8 = 2
-	legacyERC20Asset uint8 = 4
-)
+// LegacyPair binds an original ERC20 to its underlying before either registry
+// accepts a route. Several historical contracts can share the same underlying.
+type LegacyPair struct {
+	L1Token, L2Asset common.Address
+}
 
 // LegacyAssetApproval is the frozen part of one registerLegacy entry. The proof
 // is derived from the complete list and is never included in the leaf.
@@ -52,11 +52,11 @@ type LegacyAssetApproval struct {
 func (a LegacyAssetApproval) kind(m Manifest) uint8 {
 	switch a.Registration.L1Token {
 	case common.Address{}:
-		return nativeETHAsset
+		return bridge.AssetETH
 	case m.GenericBridge.L1METISToken:
-		return nativeMETISAsset
+		return bridge.AssetMETIS
 	default:
-		return legacyERC20Asset
+		return bridge.AssetLegacy
 	}
 }
 
@@ -174,7 +174,7 @@ func (m Manifest) legacyInventory(evm *vm.EVM) ([]LegacySupply, error) {
 	}
 	approved := make(map[common.Address]historicalTokenIdentity)
 	for _, a := range ref.AssetApprovals {
-		if a.kind(m) != legacyERC20Asset {
+		if a.kind(m) != bridge.AssetLegacy {
 			continue
 		}
 		d := a.Registration
@@ -186,9 +186,10 @@ func (m Manifest) legacyInventory(evm *vm.EVM) ([]LegacySupply, error) {
 	}
 	inventory := make([]LegacySupply, 0, len(ref.PreservedTokens))
 	seen := make(map[common.Address]bool)
-	for _, token := range ref.PreservedTokens {
+	for _, pair := range ref.PreservedTokens {
+		token := pair.L2Asset
 		if seen[token] {
-			continue
+			return nil, errors.New("duplicate historical ERC20 representation")
 		}
 		seen[token] = true
 		if token == wrappedMetis || token == systemAddresses.L2ETH || token == systemAddresses.L2NativeReserve || token == (common.Address{}) {
@@ -197,6 +198,9 @@ func (m Manifest) legacyInventory(evm *vm.EVM) ([]LegacySupply, error) {
 		entry, err := readLegacySupply(evm, token, approved)
 		if err != nil {
 			return nil, err
+		}
+		if entry.L1Token != pair.L1Token {
+			return nil, fmt.Errorf("historical underlying differs at %s", token)
 		}
 		if m.GenericBridge != nil && entry.L1Token == m.GenericBridge.L1METISToken {
 			return nil, errors.New("inherited ERC20 uses reserved METIS underlying")
@@ -210,11 +214,11 @@ func (a LegacyAssetApproval) verifyRepresentation(m Manifest, accounts map[commo
 	d := a.Registration
 	fixed := systemAddresses
 	switch a.kind(m) {
-	case nativeETHAsset:
+	case bridge.AssetETH:
 		if d.L2Asset != fixed.L2ETH || d.L1CodeHash != (common.Hash{}) || d.Decimals != 18 {
 			return errors.New("invalid legacy native ETH mapping")
 		}
-	case nativeMETISAsset:
+	case bridge.AssetMETIS:
 		if d.L2Asset != fixed.L2NativeReserve || d.L1CodeHash == (common.Hash{}) || d.Decimals != 18 {
 			return errors.New("invalid legacy native METIS mapping")
 		}
@@ -222,7 +226,10 @@ func (a LegacyAssetApproval) verifyRepresentation(m Manifest, accounts map[commo
 		if d.L1CodeHash == (common.Hash{}) {
 			return errors.New("missing legacy ERC20 underlying code hash")
 		}
-		if !slices.Contains(m.Migration.PreservedTokens, d.L2Asset) || d.L2Asset == wrappedMetis || d.L2Asset == (common.Address{}) ||
+		if d.Directions != bridge.BothDirections {
+			return errors.New("historical ERC20 requires both directions")
+		}
+		if !slices.Contains(m.Migration.PreservedTokens, LegacyPair{d.L1Token, d.L2Asset}) || d.L2Asset == wrappedMetis || d.L2Asset == (common.Address{}) ||
 			d.L2Asset == fixed.L2ETH || d.L2Asset == fixed.L2NativeReserve {
 			return errors.New("approved token outside preserved historical inventory")
 		}
@@ -256,7 +263,7 @@ func approvalRoot(leaves []common.Hash) common.Hash {
 
 func (approval LegacyAssetApproval) verifyAcceptance() error {
 	a := approval.Funding
-	if approval.Registration.Directions == 0 || approval.Registration.Directions > 3 {
+	if approval.Registration.Directions == 0 || approval.Registration.Directions > bridge.BothDirections {
 		return errors.New("invalid legacy mapping directions")
 	}
 	if a.LiabilityRoot == (common.Hash{}) || a.BackingBlockHash == (common.Hash{}) || a.SettlementEvidence == (common.Hash{}) ||
@@ -341,9 +348,9 @@ func (m Manifest) verifyOpeningDebt(evm *vm.EVM, debts map[common.Address]*big.I
 	for _, a := range ref.AssetApprovals {
 		var required *big.Int
 		switch a.kind(m) {
-		case nativeETHAsset:
+		case bridge.AssetETH:
 			required = ref.L2ETHSupplyWei.ToBig() // checked against the installed L2ETH totalSupply
-		case nativeMETISAsset:
+		case bridge.AssetMETIS:
 			required = new(big.Int).Sub(wei(m.SupplyGwei), evm.StateDB.GetBalance(systemAddresses.L2NativeReserve).ToBig())
 		default:
 			required = debts[a.Registration.L1Token]

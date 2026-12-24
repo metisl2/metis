@@ -24,7 +24,7 @@ import { Review, Row, type Step } from "./Review";
 import { Generic } from "./Generic";
 import { Button } from "./ui/button";
 import type { Injected } from "./wallet";
-import { description, type HistoryItem, type Translate } from "./shared";
+import { description, short, type HistoryItem, type Translate } from "./shared";
 
 function parseAmount(input: string, decimals: number) {
   if (!/^\d+(\.\d+)?$/.test(input) || (input.split(".")[1]?.length ?? 0) > decimals)
@@ -82,7 +82,7 @@ export function Transfer({
   const [review, setReview] = useState(false),
     [error, setError] = useState("");
   const [approved, setApproved] = useState(false);
-  const [check, setCheck] = useState<{ decimals: number; commitment: Hash }>();
+  const [check, setCheck] = useState<Awaited<ReturnType<typeof inspectAsset>>>();
   const [limits, setLimits] = useState<GenericLimits>();
   const [quote, setQuote] = useState<{ fee: bigint } | { error: string }>();
   const budget = /^\d+$/.test(draft.gas ?? "") ? BigInt(draft.gas) : undefined;
@@ -103,7 +103,7 @@ export function Transfer({
       await verifyRoute(r);
       if (kind === "asset") {
         if (!asset) throw Error(t("No configured assets", "尚未配置资产"));
-        const value = await inspectAsset(pair, r, asset);
+        const value = await inspectAsset(r, asset);
         if (current) setCheck(value);
       } else {
         const head = await r.source.getBlock();
@@ -182,7 +182,7 @@ export function Transfer({
     await verifyRoute(r);
     let step: Step, domain: Hash;
     if (kind === "asset") {
-      const mapping = await inspectAsset(pair, r, asset);
+      const mapping = await inspectAsset(r, asset);
       const value = parseAmount(amount, mapping.decimals);
       const payee = getAddress(recipient || account);
       const refundRecipient = getAddress(draft.refundRecipient || account);
@@ -198,7 +198,10 @@ export function Transfer({
         recipient: payee,
         refundRecipient,
       });
-      if (result.mappingCommitment !== mapping.commitment)
+      if (
+        result.mappingCommitment !== mapping.commitment ||
+        result.legacyToken !== mapping.legacyToken
+      )
         throw Error("Mapping commitment changed");
       domain = result.domain;
       step = {
@@ -217,6 +220,9 @@ export function Transfer({
             <Row label={t("Principal", "本金")}>
               {amount} {asset.symbol}
             </Row>
+            {mapping.legacyToken && (
+              <Row label={t("Original Metis token", "Metis 原代币合约")}>{mapping.legacyToken}</Row>
+            )}
             {result.approval && (
               <Row label={t("Allowance spender", "授权对象")}>{result.spender}</Row>
             )}
@@ -353,7 +359,9 @@ export function Transfer({
                 >
                   {pair.assets.map((a) => (
                     <option key={a.mappingCommitment} value={a.mappingCommitment}>
-                      {a.symbol}
+                      {pair.assets.some((b) => b !== a && b.symbol === a.symbol)
+                        ? `${a.symbol} · ${short(a.mappingCommitment)}`
+                        : a.symbol}
                     </option>
                   ))}
                 </select>
@@ -361,6 +369,11 @@ export function Transfer({
               </span>
             </span>
           </label>
+          {check?.legacyToken && check.commitment === asset?.mappingCommitment && (
+            <p className="hint">
+              {t("Original Metis token", "Metis 原代币合约")} <code>{check.legacyToken}</code>
+            </p>
+          )}
           <label>
             {t("Destination recipient", "目标链收款人")}
             <input

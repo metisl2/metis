@@ -174,7 +174,7 @@ flowchart LR
 
 For formal launch, operators record native proof of one specific Accepted-finalized endpoint on this network and Settlement instance with cumulative E greater than Genesis E. Keep the signed deployment and historical evidence available for reuse. A consensus-only endpoint carrying a previously advanced execution anchor qualifies.
 
-Enable each direction, instance, asset and MappingVersion or Generic version separately. Verify receiving readiness before sending. Ethereum reads the exact Accepted endpoint and checks the L2 opening. Metis checks the historical deployment and readiness at an applied L1Origin. Preserve pause, backing and retirement checks for each route. An ordinary enable transaction cannot establish the network launch milestone.
+Enable each direction, instance, asset commitment or Generic version separately. Apply one bidirectional approval to each [original Legacy ERC20](legacy.md#bridge-inventory-and-opening-commitments). Enable its withdrawal before its deposit and retain both through upgrades. Verify receiving readiness before sending. Ethereum reads the exact Accepted endpoint and checks the L2 opening. Metis checks the historical deployment and readiness at an applied L1Origin. Preserve pause, backing and retirement checks for each route. An ordinary enable transaction cannot establish the network launch milestone.
 
 The following are the logical conditions derived from direction, bridge instance, and applicable asset mapping or feature version, and do not require separate storage as independent fields.
 
@@ -182,7 +182,7 @@ The following are the logical conditions derived from direction, bridge instance
 | --- | --- |
 | `ReceivePrepared` | Corresponding to the established irreversible historical reception preparation fact of RECEIVE_ENABLED. |
 | `SendEnabled` | The initial send access is satisfied, and the corresponding version is not permanently disabled for sending; for actual sending, check local suspension and business conditions additionally. |
-| `DeliveryPaused` | This local normal delivery is restricted due to a suspension; no cancellation of historical deliveries is possible |
+| `DeliveryPaused` | A local pause restricts ordinary delivery. Historical cancellation and refund remain available under their usual proofs. |
 | `Retired` | The corresponding mapping direction has already completed §6.7 two-phase permanent decommissioning; normal delivery cannot be restored. |
 | `RefundAllowed` | After verifying the irreversible target state, refund rights, original liability, current unpaid amount, and the inherent safety conditions of this refund entry per §6.7, the eligibility for this refund is confirmed. |
 

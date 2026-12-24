@@ -3,6 +3,10 @@
 import assert from "node:assert/strict";
 import { bridgeStatus } from "@metisl2/sdk/bridge";
 import { concatHex, keccak256, zeroHash } from "viem";
+import bridge from "../../spec/protocol/bridge.json" with { type: "json" };
+
+const standardKind = bridge.assetKind.indexOf("Standard");
+const legacyKind = bridge.assetKind.indexOf("Legacy");
 
 export function epochRoot(leaves) {
   let row = leaves;
@@ -117,19 +121,46 @@ export function checkLegacyInventory(
   messages,
   commitments,
 ) {
-  const preserved = new Set((migration?.PreservedTokens ?? []).map((a) => a.toLowerCase()));
+  const pairs = migration?.PreservedTokens ?? [];
+  const preserved = new Map(pairs.map((p) => [p.L2Asset.toLowerCase(), p.L1Token.toLowerCase()]));
+  assert.equal(preserved.size, pairs.length, "duplicate historical contract");
+  const reserved = new Set(preserved.values());
+  const entries = migration?.AssetApprovals ?? [];
+  assert.equal(commitments.length, entries.length, "incomplete approval commitments");
+  const approved = new Set(commitments);
+  // A preserved pair can be pending. Every inherited registration observed on
+  // either chain must also have an authenticated leaf, even before activation.
+  for (const chain of registrations) {
+    for (const [c, { kind, registration: r }] of chain) {
+      const token = r.l1Token.toLowerCase(),
+        asset = r.l2Asset.toLowerCase();
+      if (kind === legacyKind || reserved.has(token) || preserved.has(asset)) {
+        assert(
+          kind === legacyKind && preserved.get(asset) === token,
+          "registration substitutes a historical token",
+        );
+        assert.equal(
+          r.directions,
+          bridge.legacyERC20.directions,
+          "historical token lacks a direction",
+        );
+      }
+      if (migration && kind !== standardKind)
+        assert(approved.has(c), "registration outside the frozen approval domain");
+    }
+  }
   const inherited = (inventory.Tokens ?? []).map((t) => ({
     token: t.L1Token.toLowerCase(),
     asset: t.L2Asset.toLowerCase(),
     supply: BigInt(t.Supply),
     approvals: [],
   }));
-  for (const row of inherited)
-    assert(preserved.delete(row.asset), "unexpected or duplicated inherited representation");
+  for (const row of inherited) {
+    assert.equal(preserved.get(row.asset), row.token, "historical pair differs");
+    preserved.delete(row.asset);
+  }
   assert.equal(preserved.size, 0, "incomplete inherited representation inventory");
   const approvals = [];
-  const entries = migration?.AssetApprovals ?? [];
-  assert.equal(commitments.length, entries.length, "incomplete approval commitments");
   for (const [index, { Registration: r, Funding: f }] of entries.entries()) {
     const token = r.L1Token.toLowerCase(),
       asset = r.L2Asset.toLowerCase();
@@ -138,16 +169,14 @@ export function checkLegacyInventory(
       row?.representations.some((a) => a.asset === asset),
       "missing approved representation",
     );
-    const matches = registrations.map((entries) =>
-      [...entries.values()].find(
-        ({ registration: d }) => d.l1Token.toLowerCase() === token && d.generation === r.Generation,
-      ),
-    );
     const expected = commitments[index];
+    const matches = registrations.map((chain) => chain.get(expected));
     for (const { registration: d, commitment } of matches.filter(Boolean)) {
       assert.equal(commitment, expected, "registration outside the frozen approval domain");
       assert(
-        d.l2Asset.toLowerCase() === asset &&
+        d.l1Token.toLowerCase() === token &&
+          d.l2Asset.toLowerCase() === asset &&
+          d.generation === r.Generation &&
           d.decimals === r.Decimals &&
           d.directions === r.Directions &&
           d.l1CodeHash === r.L1CodeHash &&
@@ -202,4 +231,49 @@ export function checkLegacyActivation(approvals, registrations, changes, history
       );
     }
   }
+}
+
+// Replay each source separately. A later activation must not mask a point
+// where the last path was permanently closed. Pauses retain the entitlement.
+export function legacyPaths(registrations, changes, read) {
+  const states = new Map();
+  const paths = new Map();
+  for (const [commitment, { kind, registration }] of registrations) {
+    if (kind !== legacyKind) continue;
+    const asset = registration.l2Asset.toLowerCase();
+    const path = { commitment, status: 0, cutoff: 0n };
+    if (!paths.has(asset)) paths.set(asset, []);
+    paths.get(asset).push(path);
+    states.set(commitment, { asset, path });
+  }
+  for (const { commitment, status, cutoff } of changes) {
+    const state = states.get(commitment);
+    if (!state) continue;
+    const { asset, path } = state;
+    const old = BigInt(path.status);
+    const next = BigInt(status);
+    if (next === sendStatus.closed) {
+      assert(old === sendStatus.enabled || old === sendStatus.paused, "invalid historical closure");
+      assert(
+        paths.get(asset).some((p) => p !== path && BigInt(p.status) === sendStatus.enabled),
+        "last historical path closed",
+      );
+    } else {
+      assert(
+        cutoff === 0n &&
+          ((next === sendStatus.enabled && (old === 0n || old === sendStatus.paused)) ||
+            (next === sendStatus.paused && old === sendStatus.enabled)),
+        "invalid historical route transition",
+      );
+    }
+    path.status = status;
+    path.cutoff = cutoff;
+  }
+  for (const { path } of states.values())
+    assert.equal(
+      read(path.commitment),
+      (path.cutoff << 8n) | BigInt(path.status),
+      "historical route word differs",
+    );
+  return paths;
 }

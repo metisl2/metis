@@ -137,6 +137,11 @@ struct FundingAcceptance {
     uint256 attributableBacking;
 }
 
+struct LegacyPair {
+    address l1Token;
+    address l2Asset;
+}
+
 struct LegacyRegistration {
     Registration registration;
     FundingAcceptance funding;
@@ -172,7 +177,13 @@ interface IRegistry {
         returns (address l1Token, address l2Asset, AssetKind kind, uint8 decimals, uint32 generation, uint8 directions);
 }
 
+interface ILegacyRegistryInitializer {
+    function initialize(address admin, LegacyPair[] calldata tokens) external;
+}
+
 interface ILegacyAdmission {
+    function legacyUnderlying(address l2Asset) external view returns (address);
+    function hasLegacyToken(address l1Token) external view returns (bool);
     function registerLegacy(LegacyRegistration[] calldata entries) external;
     function legacyL2CodeHash(bytes32 commitment) external view returns (bytes32);
 }
@@ -257,6 +268,7 @@ interface IOutbox is IPrincipalAuthority {
     function setGenericLimits(uint64 maxTargetGas, uint64 maxDataBytes) external;
     function pauseSending(bool paused) external;
     function setAssetSendingPaused(bytes32 commitment, bool paused) external;
+    function closeAssetSending(bytes32 commitment, bytes32 successor) external;
 }
 
 interface IL1Outbox is IOutbox {
@@ -265,7 +277,6 @@ interface IL1Outbox is IOutbox {
     function enableGenericSending(uint64 height, bytes32 acceptedID, StateOpening calldata opening) external;
     function enableAssetSending(bytes32 commitment, uint64 height, bytes32 acceptedID, StateOpening calldata opening)
         external;
-    function closeAssetSending(bytes32 commitment) external;
     function consumeRefund(
         uint64 nonce,
         address sender,
@@ -290,7 +301,6 @@ interface IL2Outbox is IOutbox {
     function executionCheckpoint() external view returns (bytes32 domain, bytes32 root, uint64 count);
     function enableGenericSending(bytes32 originID, StateOpening calldata opening) external;
     function enableAssetSending(bytes32 commitment, bytes32 originID, StateOpening calldata opening) external;
-    function closeAssetSending(bytes32 commitment, bytes32 successor) external;
     function consumeRefund(
         uint64 nonce,
         address sender,

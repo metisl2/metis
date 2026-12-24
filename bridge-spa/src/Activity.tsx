@@ -288,7 +288,7 @@ export function MessageDetail({
           let formatted = "";
           if (asset) {
             try {
-              const a = await inspectAsset(pair, r, asset);
+              const a = await inspectAsset(r, asset);
               formatted = formatUnits(m.asset.amount, a.decimals) + " " + asset.symbol;
             } catch {
               // Show the canonical base-unit amount when historical token metadata is unavailable.

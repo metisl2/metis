@@ -180,6 +180,7 @@ test("deployed business interfaces preserve wire types, indexed fields and payab
     ...["LegacyL1AssetMappingRegistry", "LegacyL2AssetMappingRegistry"].flatMap((name) =>
       ["IRegistry", "ILegacyAdmission"].map((iface) => [iface, name, "LegacyAssetMappingRegistry"]),
     ),
+    ["ILegacyRegistryInitializer", "LegacyL1AssetMappingRegistry", "LegacyAssetMappingRegistry"],
     ["IEscrow", "L1BridgeEscrow"],
     ["IEscrow", "LegacyL1BridgeEscrow", "L1BridgeEscrow"],
     ["ILegacyBacking", "LegacyL1BridgeEscrow", "L1BridgeEscrow"],
@@ -205,6 +206,30 @@ test("compiler layouts preserve raw proof keys, counters and packed status words
   const spec = read("spec/protocol/bridge.json");
   const slots = (fields) => fields.map((f) => [f.label, Number(f.slot), f.offset]);
   const check = (fields, expected) => assert.deepEqual(slots(fields), expected);
+  const policy = spec.legacyERC20;
+  assert.equal(policy.directions, 3);
+  assert.equal(policy.allowStandardForInheritedUnderlying, false);
+  assert.deepEqual(policy.requireEnabledSameTokenSuccessor, spec.direction);
+  for (const side of ["L1", "L2"]) {
+    const registry = compiled(
+      "Legacy" + side + "AssetMappingRegistry",
+      "LegacyAssetMappingRegistry",
+    );
+    check(
+      registry.storageLayout.storage,
+      policy.registrySlots.map((name, i) => [name, i, 0]),
+    );
+    const ctor = registry.abi.find((f) =>
+      side === "L1" ? f.name === "initialize" : f.type === "constructor",
+    );
+    assert.deepEqual(
+      ctor.inputs.at(-1).components.map((p) => p.name.toLowerCase()),
+      policy.preservedPair.map((key) => key.toLowerCase()),
+    );
+    const outbox = compiled(side === "L1" ? "L1BridgeHub" : "L2Outbox");
+    const close = outbox.abi.find((f) => f.name === "closeAssetSending");
+    assert.equal(toFunctionSelector(close), toFunctionSelector(policy.closeAssetSending));
+  }
   const packed = (type, name, first) => {
     const fields = Object.values(type).find((x) => x.label === "struct " + name).members;
     check(fields, [
