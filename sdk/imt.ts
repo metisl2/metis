@@ -9,8 +9,8 @@ const tileCapacity = 256n;
 export type ReadTile = (level: number, index: bigint, count: bigint) => readonly Hash[];
 
 /** Reconstructs a historical single-leaf proof from h=8 immutable tile prefixes. */
-export function tileProof(count: bigint, index: bigint, emptyLeaf: Hash, read: ReadTile): Hash[] {
-  return tileRangeProof(count, index, 1n, emptyLeaf, read);
+export function tileProof(count: bigint, index: bigint, read: ReadTile): Hash[] {
+  return tileRangeProof(count, index, 1n, read);
 }
 
 /** Returns the ordered left and right boundary nodes consumed by EpochIMT.verifyRange. */
@@ -18,18 +18,15 @@ export function tileRangeProof(
   count: bigint,
   start: bigint,
   width: bigint,
-  emptyLeaf: Hash,
   read: ReadTile,
 ): Hash[] {
   if (count > 1n << 32n || start < 0n || width <= 0n || start + width > count)
     throw new RangeError("invalid historical extent");
   const pair = (left: Hash, right: Hash) => keccak256(concatHex([left, right]));
-  const empty = [emptyLeaf];
-  for (let l = 0; l < depth; l++) empty.push(pair(empty[l], empty[l]));
+
   const cache = new Map<string, readonly Hash[]>();
   function subtree(level: number, i: bigint): Hash {
     const start = i << BigInt(level);
-    if (start >= count) return empty[level];
     if (level % tileHeight === 0 && (i + 1n) << BigInt(level) <= count) {
       const tile = i / tileCapacity;
       const key = level + "/" + tile;
@@ -44,13 +41,16 @@ export function tileRangeProof(
       }
       return nodes[Number(i % tileCapacity)];
     }
-    return pair(subtree(level - 1, i * 2n), subtree(level - 1, i * 2n + 1n));
+    const left = subtree(level - 1, i * 2n);
+    return start + (1n << BigInt(level - 1)) >= count
+      ? left
+      : pair(left, subtree(level - 1, i * 2n + 1n));
   }
   const aux: Hash[] = [];
   let end = start + width;
-  for (let level = 0; level < depth; level++) {
+  for (let level = 0, n = count; n > 1n; level++, n = (n + 1n) >> 1n) {
     if (start & 1n) aux.push(subtree(level, start - 1n));
-    if (end & 1n) aux.push(subtree(level, end));
+    if (end < n && end & 1n) aux.push(subtree(level, end));
     start >>= 1n;
     end = (end + 1n) >> 1n;
   }
@@ -64,14 +64,44 @@ export function verifyProof(
   index: bigint,
   siblings: readonly Hash[],
 ): boolean {
-  if (siblings.length !== depth || count > 1n << 32n || index < 0n || index >= count) return false;
-  for (let l = 0; l < depth; l++) {
-    const sibling = siblings[l];
-    leaf = keccak256(
-      concatHex(((index >> BigInt(l)) & 1n) === 0n ? [leaf, sibling] : [sibling, leaf]),
-    );
+  return verifyRange(root, count, index, [leaf], siblings);
+}
+
+export function verifyRange(
+  root: Hash,
+  count: bigint,
+  start: bigint,
+  leaves: readonly Hash[],
+  aux: readonly Hash[],
+): boolean {
+  if (
+    count > 1n << 32n ||
+    start < 0n ||
+    leaves.length === 0 ||
+    start + BigInt(leaves.length) > count ||
+    aux.length > 64
+  )
+    return false;
+  let row = [...leaves],
+    used = 0;
+  while (count > 1n) {
+    const end = start + BigInt(row.length);
+    if (start & 1n) {
+      if (used === aux.length) return false;
+      row.unshift(aux[used++]);
+    }
+    if (end & 1n && end < count) {
+      if (used === aux.length) return false;
+      row.push(aux[used++]);
+    }
+    const next: Hash[] = [];
+    for (let i = 0; i < row.length; i += 2)
+      next.push(i + 1 === row.length ? row[i] : keccak256(concatHex([row[i], row[i + 1]])));
+    start >>= 1n;
+    count = (count + 1n) >> 1n;
+    row = next;
   }
-  return leaf === root;
+  return used === aux.length && row.length === 1 && row[0] === root;
 }
 
 export interface TileSpace {
@@ -106,7 +136,6 @@ export async function staticRangeProof(
   origin: URL,
   space: TileSpace,
   root: Hash,
-  emptyLeaf: Hash,
   count: bigint,
   start: bigint,
   leaves: readonly Hash[],
@@ -140,27 +169,16 @@ export async function staticRangeProof(
   }
   let left = start,
     end = start + width;
-  for (let level = 0; level < depth; level++) {
+  for (let level = 0, n = count; n > 1n; level++, n = (n + 1n) >> 1n) {
     if (left & 1n) await load(level, left - 1n);
-    if (end & 1n) await load(level, end);
+    if (end < n && end & 1n) await load(level, end);
     left >>= 1n;
     end = (end + 1n) >> 1n;
   }
-  const aux = tileRangeProof(count, start, width, emptyLeaf, (level, index) =>
+  const aux = tileRangeProof(count, start, width, (level, index) =>
     tiles.get(level + "/" + index)!,
   );
-  let row = [...leaves],
-    used = 0;
-  left = start;
-  for (let level = 0; level < depth; level++) {
-    if (left & 1n) row.unshift(aux[used++]);
-    if (row.length % 2) row.push(aux[used++]);
-    const next: Hash[] = [];
-    for (let i = 0; i < row.length; i += 2) next.push(keccak256(concatHex([row[i], row[i + 1]])));
-    row = next;
-    left >>= 1n;
-  }
-  if (row[0] !== root || used !== aux.length)
+  if (!verifyRange(root, count, start, leaves, aux))
     throw new Error("range does not open authenticated root");
   return aux;
 }

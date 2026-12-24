@@ -79,15 +79,28 @@ func fixtureInventory(alloc types.GenesisAlloc) (map[common.Address]*migrationAc
 	return inventory, records, counts
 }
 
+type migrationFixture uint8
+
+const (
+	initialMigration migrationFixture = iota
+	historicalExits
+	historicalAssets
+)
+
 func TestFinalizedMigration(t *testing.T) {
-	checkFinalizedMigration(t, false)
+	checkFinalizedMigration(t, initialMigration)
 }
 
 func TestMigrationWithoutRegisteredMembers(t *testing.T) {
-	checkFinalizedMigration(t, true)
+	checkFinalizedMigration(t, historicalExits)
 }
 
-func checkFinalizedMigration(t *testing.T, allExiting bool) {
+func TestMigrationAssetContinuity(t *testing.T) {
+	checkFinalizedMigration(t, historicalAssets)
+}
+
+func checkFinalizedMigration(t *testing.T, fixture migrationFixture) {
+	allExiting := fixture == historicalExits
 	legacyHolder := common.HexToAddress("0xF7Edc8FA1eCc32967F827C9043FcAe6ba73afA5c")
 	m, err := jsonfile.Read[Manifest](manifestPath)
 	if err != nil {
@@ -104,7 +117,7 @@ func checkFinalizedMigration(t *testing.T, allExiting bool) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	m.GenericBridge = &GenericBridge{Owner: m.HubOwner, L1METISToken: common.HexToAddress("0x7890"), L1ChainID: authority.Chain.ChainID.Uint64(), Settlement: route, Hub: route, Receiver: route, Escrow: route, HistoryRegistry: route, HistoryInstance: common.Hash{7}, HistoryVersion: 1, SettlementInstance: common.HexToHash("0x44"), L1BridgeVersion: 1, L2BridgeVersion: 1, L1OutboxInstanceID: common.HexToHash("0x66"), L2OutboxInstanceID: common.HexToHash("0x77"), EpochCapacity: 300, MaxTargetGas: 100000, MaxDataBytes: 4096, FixedFeeWei: big.NewInt(13)}
+	m.GenericBridge = &GenericBridge{RegistryOwner: m.HubOwner, DispatcherOwner: m.TreasuryOwner, OutboxOwner: m.OperationsVaultOwner, Registry: route, L1METISToken: common.HexToAddress("0x7890"), L1ChainID: authority.Chain.ChainID.Uint64(), Settlement: route, Hub: route, Receiver: route, Escrow: route, HistoryRegistry: route, HistoryInstance: common.Hash{7}, HistoryVersion: 1, SettlementInstance: common.HexToHash("0x44"), L1BridgeVersion: 1, L2BridgeVersion: 1, L1OutboxInstanceID: common.HexToHash("0x66"), L2OutboxInstanceID: common.HexToHash("0x77"), EpochCapacity: 300, MaxTargetGas: 100000, MaxDataBytes: 4096, FixedFeeWei: big.NewInt(13)}
 	dir := t.TempDir()
 	write := func(name string, v any) []byte {
 		t.Helper()
@@ -147,7 +160,7 @@ func checkFinalizedMigration(t *testing.T, allExiting bool) {
 			ref.Principals = append(ref.Principals, MigrationPrincipal{ID: crypto.Keccak256Hash([]byte(p.name)), Entity: 0, Applicant: legacyHolder, Recipient: m.TreasuryOwner, AmountGwei: p.amount, MatureAt: p.at})
 		}
 	}
-	ref.Principals = append(ref.Principals, MigrationPrincipal{ID: crypto.Keccak256Hash([]byte("later principal")), Entity: 1, Applicant: legacyHolder, Recipient: m.FeeLedgerOwner, AmountGwei: 4, MatureAt: ref.SourceFinalTimestamp + 3600})
+	ref.Principals = append(ref.Principals, MigrationPrincipal{ID: crypto.Keccak256Hash([]byte("later principal")), Entity: 1, Applicant: legacyHolder, Recipient: common.HexToAddress("0xf1f6619b38a98d6de0800f1defc0a6399eb6d30c"), AmountGwei: 4, MatureAt: ref.SourceFinalTimestamp + 3600})
 	for j := range m.Sequencers {
 		m.LiquidGwei += m.Sequencers[j].BidBalanceGwei
 		m.Sequencers[j].BidBalanceGwei = 0
@@ -178,6 +191,17 @@ func checkFinalizedMigration(t *testing.T, allExiting bool) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	var preserved types.GenesisAlloc
+	if fixture == historicalAssets {
+		// The Controller is fixed before the approval. The final Registry is
+		// constructed only after freezing the inherited liability and its leaf.
+		preserved = inheritedRepresentations(t, m, fresh.origin.EthereumNetworkIdentity, legacyHolder, target.Alloc[legacyController].Code)
+		target, err = executionGenesis(m, fresh.origin, "../contracts/out")
+		if err != nil {
+			t.Fatal(err)
+		}
+		maps.Copy(target.Alloc, preserved)
+	}
 	l2eth := systemAddresses.L2ETH
 	funding := m.RewardPoolGwei + principal
 	for _, s := range m.Sequencers {
@@ -203,6 +227,19 @@ func checkFinalizedMigration(t *testing.T, allExiting bool) {
 		m.LiquidRecipient:               {Balance: new(big.Int).Sub(wei(m.LiquidGwei+funding), big.NewInt(19))},
 		systemAddresses.L2NativeReserve: {Balance: wei(m.ReserveGwei)},
 	}
+	if fixture == historicalAssets {
+		balances[common.Hash{31: 3}] = common.Hash{'E', 't', 'h', 'e', 'r', 31: 10}
+		balances[common.Hash{31: 4}] = common.Hash{'W', 'E', 'T', 'H', 31: 8}
+		bridgeSlots := map[common.Hash]common.Hash{
+			{}: common.BytesToHash(oldMessenger[:]), {31: 1}: common.BytesToHash(oldTokenBridge[:]),
+		}
+		for _, alloc := range []types.GenesisAlloc{source, target.Alloc} {
+			controller := alloc[legacyController]
+			controller.Storage = bridgeSlots
+			alloc[legacyController] = controller
+		}
+	}
+	maps.Copy(source, preserved)
 	base := maps.Clone(source)
 	legacyCoin := wrap
 	legacyCoin.Code = []byte{3}
@@ -336,7 +373,7 @@ func checkFinalizedMigration(t *testing.T, allExiting bool) {
 	if allExiting {
 		out = os.Getenv("M9_EXIT_VECTOR_DIR")
 	}
-	if out != "" {
+	if out != "" && fixture != historicalAssets {
 		write("commitments.json", img.Commitments)
 		write("records.json", img.Records)
 		for _, name := range []string{"manifest.json", "commitments.json", "records.json", "state-delta.json", "source.l2state", "baseline.l2state"} {
@@ -363,6 +400,18 @@ func checkFinalizedMigration(t *testing.T, allExiting bool) {
 	}
 	if err := img.VerifyBase(installed); err != nil {
 		t.Fatal(err)
+	}
+	if fixture == historicalAssets {
+		if err := img.Verify(installed); err != nil {
+			t.Fatal(err)
+		}
+		checkInstalledAssetRights(t, img, installed, legacyHolder)
+		ref.PreservedTokens = ref.PreservedTokens[1:]
+		write("manifest.json", m)
+		if _, err := Build(filepath.Join(dir, "manifest.json"), authorityPath, evidencePath, "../contracts/out"); err == nil || !strings.Contains(err.Error(), "historical inventory") {
+			t.Fatalf("omitted approved representation: %v", err)
+		}
+		return
 	}
 	if allExiting {
 		return
@@ -433,23 +482,16 @@ func checkFinalizedMigration(t *testing.T, allExiting bool) {
 }
 
 func TestFrozenMappingApproval(t *testing.T) {
-	v, err := jsonfile.Read[struct {
-		Approval                 LegacyAssetApproval
-		Root, ControllerCodeHash common.Hash
-	}]("../spec/testvectors/migration/asset-approval.json")
-	if err != nil {
-		t.Fatal(err)
-	}
-	a := v.Approval.Mapping
-	m := Manifest{GenericBridge: &GenericBridge{}, Instance: a.L2Network, Migration: &FinalMigrationManifest{PreservedTokens: []common.Address{a.L2Token}, AssetApprovals: []LegacyAssetApproval{v.Approval}, ApprovedMappings: v.Root}}
-	inventory := map[common.Hash]migrationAccount{crypto.Keccak256Hash(a.L2Token[:]): {CodeHash: a.L2TokenCode}}
+	v := readApprovalVector(t)
+	m := v.manifest()
+	inventory := v.inventory()
 	check := func() error {
-		return m.verifyMappingApprovals("../contracts/out", a.L1Network, v.ControllerCodeHash, inventory)
+		return m.verifyMappingApprovals("../contracts/out", v.L1Network, v.ControllerCodeHash, inventory)
 	}
 	if err := check(); err != nil {
 		t.Fatal(err)
 	}
-	m.Migration.AssetApprovals[0].Mapping.Directions = 1
+	m.Migration.AssetApprovals[0].Registration.Directions = 1
 	if err := check(); err == nil || !strings.Contains(err.Error(), "mapping root") {
 		t.Fatalf("unapproved direction: %v", err)
 	}

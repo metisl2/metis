@@ -3,7 +3,7 @@ package publication
 import (
 	"bytes"
 	"context"
-	"encoding/binary"
+
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -566,11 +566,11 @@ func TestS3LiveRewindRestore(t *testing.T) {
 	if err := os.CopyFS(stage, os.DirFS(filepath.Join(work, "static-stage"))); err != nil {
 		t.Fatal(err)
 	}
-	proof, err := os.ReadFile(filepath.Join(stage, fmt.Sprintf(evidenceObjectPath, a.RootIdentity, a.Evidence)))
+	proof, err := os.ReadFile(filepath.Join(stage, fmt.Sprintf(evidenceObjectPath, a.Evidence)))
 	if err != nil {
 		t.Fatal(err)
 	}
-	opening, err := bridge.DecodeRootProof(proof)
+	_, opening, err := bridge.DecodeRootEvidence(proof)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -601,9 +601,13 @@ func TestS3LiveRewindRestore(t *testing.T) {
 	task := Task{Height: post.H, Manifest: a, Stage: stage}
 	// Keep this fixture independent of tests for the first upload.
 	refKey := fmt.Sprintf(rootRefObjectPath, a.RootRef)
+	refBytes, err := os.ReadFile(filepath.Join(stage, refKey))
+	if err != nil {
+		t.Fatal(err)
+	}
 	putRef := func() {
 		t.Helper()
-		if err := store.put(ctx, refKey, a.refBytes(), "", true); err != nil {
+		if err := store.put(ctx, refKey, refBytes, "", true); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -681,7 +685,7 @@ func TestS3LiveRewindRestore(t *testing.T) {
 	if err := tip.Publish(ctx, task); err == nil || !strings.Contains(err.Error(), refKey) {
 		t.Fatal("reused a missing RootRef at the current endpoint", err)
 	}
-	wrong := a.refBytes()
+	wrong := bytes.Clone(refBytes)
 	wrong[0] ^= 1
 	if err := store.put(ctx, refKey, wrong, "", true); err != nil {
 		t.Fatal(err)
@@ -720,7 +724,14 @@ func TestS3LiveRewind(t *testing.T) {
 		t.Fatal(err)
 	}
 	m := v.Manifest
-	proof := v.Objects[fmt.Sprintf(evidenceObjectPath, m.RootIdentity, m.Evidence)]
+	_, opening, err := bridge.DecodeRootEvidence(v.Objects[fmt.Sprintf(evidenceObjectPath, m.Evidence)])
+	if err != nil {
+		t.Fatal(err)
+	}
+	proof, err := opening.EncodeABI()
+	if err != nil {
+		t.Fatal(err)
+	}
 	if len(proof) == 0 {
 		t.Fatal("missing first proof fixture")
 	}
@@ -870,13 +881,17 @@ func TestS3RejectedStageLeavesAcceptedKeyAvailable(t *testing.T) {
 		t.Fatal(err)
 	}
 	stage := filepath.Join(work, "static-stage")
-	evidence, err := os.ReadFile(filepath.Join(stage, "v1/root-evidence", m.RootIdentity.Hex(), m.Evidence.Hex()+".bin"))
+	evidence, err := os.ReadFile(filepath.Join(stage, "v1/root-evidence", m.Evidence.Hex()+".bin"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	recordKey := "v1/accepted/" + common.Hash(evidence[64:96]).Hex() + "/record.bin"
+	recordKey := fmt.Sprintf(evidenceObjectPath, m.Evidence)
+	_, opening, err := bridge.DecodeRootEvidence(evidence)
+	if err != nil {
+		t.Fatal(err)
+	}
 	pub := Publisher{Index: idx, Ledger: db, Store: store}
-	task := Task{Height: binary.BigEndian.Uint64(evidence[56:64]), Stage: stage, Manifest: m}
+	task := Task{Height: opening.Height, Stage: stage, Manifest: m}
 	deny := errors.New("frozen Accepted binding rejected")
 	_, err = pub.prepare(task, func(frozenEvidence) error { return deny })
 	if !errors.Is(err, deny) {

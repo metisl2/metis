@@ -8,7 +8,7 @@ import {
   stringToHex,
 } from "viem";
 
-export function standardTokenDeployment(assetId, underlying, name, symbol, decimals) {
+export function standardTokenDeployment(l1Network, underlying, name, symbol, decimals) {
   const factory = "0x4e59b44847b379578588920cA78FbF26c0B4956C";
   const standard = JSON.parse(
     readFileSync(
@@ -22,8 +22,8 @@ export function standardTokenDeployment(assetId, underlying, name, symbol, decim
   });
   const salt = keccak256(
     encodeAbiParameters(
-      [{ type: "bytes32" }, { type: "bytes32" }],
-      [keccak256(stringToHex("METIS_BRIDGED_ERC20_CREATE2_V1")), assetId],
+      [{ type: "bytes32" }, { type: "bytes32" }, { type: "address" }],
+      [keccak256(stringToHex("METIS_BRIDGED_ERC20_CREATE2_V1")), l1Network, underlying],
     ),
   );
   const address = getContractAddress({

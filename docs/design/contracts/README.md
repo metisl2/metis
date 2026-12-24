@@ -27,10 +27,10 @@ This specification defines the permissions, funds, historical layout, and deploy
 
 ## [Assets, Expenses, Refunds, and Payments](assets.md)
 
-- [12. Asset Mapping, Adapter, Escrow, and Reserve](assets.md#sc-12)
+- [12. Asset Mapping, Escrow, and Reserve](assets.md#sc-12)
 - [13. L2ETH and Token Representation](assets.md#sc-13)
 - [14. Guarantees provided by GenericCaller, CREATE2, and Gas](assets.md#sc-14)
-- [15. Bridge Fees, Fee Ledger and Operating Funds](assets.md#sc-15)
+- [15. Bridge Fees and Operating Funds](assets.md#sc-15)
 - [16. Bootstrap, Lifecycle, and Pause](assets.md#sc-16)
 - [17. Permanent decommissioning of assets and refunds](assets.md#sc-17)
 - [18. Conservation of Funds and Cross-Chain Solvency](assets.md#sc-18)

@@ -1,57 +1,32 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.39;
 
-import {NativeTransfer, nativeTransferAddress} from "../../shared/NativeTransfer.sol";
 import {
-    AssetDisposition,
-    AssetOperation,
-    InvalidAssetDisposition,
-    requireDisposition
-} from "../../shared/bridge/AssetDisposition.sol";
-import {L2_OUTBOX, L2_BRIDGE_DISPATCHER} from "../system/SystemAddresses.sol";
+    AssetKind,
+    AssetTransfer,
+    IReserve,
+    IRegistry,
+    Payout,
+    IPrincipalAuthority
+} from "../../shared/bridge/Bridge.sol";
+import {Principal} from "../../shared/bridge/Principal.sol";
+import {L2_OUTBOX, L2_BRIDGE_DISPATCHER, L2_ASSET_MAPPING_REGISTRY} from "../system/SystemAddresses.sol";
 
-/// @notice Holds native METIS principal for the fixed Outbox and Dispatcher.
-contract L2NativeReserve {
-    /// @notice Approved native transfer helper used for principal payments.
-    NativeTransfer public immutable forwarder;
-
-    /// @notice Bind the reserve to the deployed native forwarder after checking its runtime code hash.
-    constructor() {
-        address deployed = nativeTransferAddress();
-        require(deployed.codehash == keccak256(type(NativeTransfer).runtimeCode), InvalidAssetDisposition());
-        forwarder = NativeTransfer(deployed);
+contract L2NativeReserve is IReserve {
+    function _check(bytes32 c, bool deposit) private view {
+        Principal.Asset memory a = Principal.resolve(IRegistry(L2_ASSET_MAPPING_REGISTRY), c, deposit);
+        require(a.kind == AssetKind.METIS && a.representation == address(this), IRegistry.InvalidMapping());
     }
 
-    /// @notice Lock native METIS for the active Outbox disposition.
-    /// @param ctx Authenticated lock specifying this reserve and the exact payable amount.
-    function lockNative(AssetDisposition calldata ctx) external payable {
-        requireDisposition(L2_OUTBOX, ctx, AssetOperation.Lock);
-        require(ctx.token == address(this) && msg.value == ctx.amount, InvalidAssetDisposition());
+    function lockNative(bytes32 id, bytes32 c, address payer, uint256 amount) external payable {
+        _check(c, false);
+        require(msg.value == amount, IPrincipalAuthority.InvalidPrincipal());
+        Principal.consume(L2_OUTBOX, Principal.debit(msg.sig, id, c, address(this), payer, amount));
     }
 
-    /// @notice Release native METIS principal for an active Dispatcher delivery.
-    /// @param ctx Authenticated delivery specifying this reserve and the message recipient.
-    function releaseNative(AssetDisposition calldata ctx) external {
-        requireDisposition(L2_BRIDGE_DISPATCHER, ctx, AssetOperation.Release);
-        require(ctx.account == ctx.recipient, InvalidAssetDisposition());
-        _pay(ctx);
-    }
-
-    /// @notice Refund locked native METIS for an active Dispatcher refund.
-    /// @param ctx Authenticated refund specifying this reserve and the original refund recipient.
-    function refundNative(AssetDisposition calldata ctx) external {
-        requireDisposition(L2_BRIDGE_DISPATCHER, ctx, AssetOperation.RefundLock);
-        require(ctx.account == ctx.refundRecipient, InvalidAssetDisposition());
-        _pay(ctx);
-    }
-
-    /// @dev Verify reserve backing and transfer through the approved forwarder without invoking recipient code.
-    function _pay(AssetDisposition calldata ctx) private {
-        require(
-            ctx.token == address(this) && ctx.account != address(this) && ctx.account != address(forwarder)
-                && ctx.amount <= address(this).balance,
-            InvalidAssetDisposition()
-        );
-        forwarder.forward{value: ctx.amount}(payable(ctx.account));
+    function payNative(bytes32 id, Payout purpose, AssetTransfer calldata t) external {
+        _check(t.mappingCommitment, purpose == Payout.Delivery);
+        Principal.consume(L2_BRIDGE_DISPATCHER, Principal.payout(msg.sig, id, purpose, address(this), t));
+        Principal.forward(Principal.payee(purpose, t), t.amount);
     }
 }

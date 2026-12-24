@@ -4,7 +4,7 @@
 
 Verify the system caller, request source, and actual fund transfer.
 
-Implementation entry: [contracts/contracts/shared/access](../../../contracts/contracts/shared/access) / [contracts/contracts/l2/requests](../../../contracts/contracts/l2/requests) / [contracts/contracts/l2/system](../../../contracts/contracts/l2/system). Development evidence: [M1 Fee Ledger Ownership at Genesis](../../plans/m1.md#fee-ledger-ownership-at-genesis) / [M4 Installed Height System Calls, Source, and Permissions](../../plans/m4.md#installed-system-calls-sources-and-permissions-at-the-height).
+See [access control](../../../contracts/contracts/shared/access), [requests](../../../contracts/contracts/l2/requests), [system contracts](../../../contracts/contracts/l2/system) and the [bridge evidence](../../plans/m6.md#bridge-protocol-revision).
 
 <a id="sc-0"></a>
 ## 0. Specification level, design boundaries, and implementation baseline
@@ -21,18 +21,18 @@ Inherits the levels of Protocol Invariant, Protocol Semantics, Implementation Ba
 
 | Field | Implementation Baseline |
 | --- | --- |
-| Solidity Project | Unified Foundry project; OpenZeppelin Contracts / Contracts Upgradeable (only applicable to L1 Proxy); fixed dependencies, reproducible builds; internal library, abstract contracts, shared cross-language vectors |
+| Solidity Project | Unified Foundry project; OpenZeppelin Contracts / Contracts Upgradeable with namespaced owner storage; fixed dependencies, reproducible builds; internal library, abstract contracts, shared cross-language vectors |
 | L2 Predeploy | Directly install Runtime Code for fixed accounts; no proxy usage required; code updated at the native STF test boundaries for hard forks; regular Owners do not have permission to modify the code. |
 | L1 Upgrade | The designated core physical contract adopts ERC-1967 Transparent Proxy; the business Owner and the upgraded Owner of ProxyAdmin are separated in authority; the external Owner implements governance independently, without developing a dedicated governance contract. |
-| Immutable Deployment | Versioned Proof Verifier, Asset Adapter, Historical L1 CallerFactory, Dynamic GenericCaller, BridgedERC20, NativeTransfer; L2 Fixed Factory based on hard fork and retains historical derived capabilities |
+| Immutable Deployment | Versioned Proof Verifier, Historical L1 CallerFactory, Dynamic GenericCaller, BridgedERC20, NativeTransfer; L2 Fixed Factory based on hard fork and retains historical derived capabilities |
 | Permissions | Independent Ownable two-stage ownership transition; renunciation is prohibited; Owner-only local controls; minimum direct caller authentication; no general writable address Registry |
 | Storage | For cross-chain authentication fields, explicitly define namespaces, slots, and versions; other internal states use a compatible Solidity layout; deployment and historical proof explanations are bound to the actual CodeHash. |
-| Core System | L1Origin Single-portion Ring History, RequestHub Unique Mapping FIFO, DepositEscrow Real Trust and Refund Mechanism, Treasury and OperationsVault real balances, independent Fee Ledger |
+| Core System | L1Origin retains 16 projections. The RequestHub FIFO, DepositEscrow, Treasury and operations balances remain independent of bridge activation. |
 | L1 Settlement | Separate publisher and prover roles. Authenticate actual transaction Blob positions at publication. Accept 1–64 consecutive Batches under one proof, with KZG verification in the DA Guest and ordered publication masks read from Settlement. |
 | Historical authentication | The Registry authenticates finality through EIP-4788 and fork-specific SSZ and retains the nonzero history version per checkpoint ID. Native finality independently authenticates each Accepted endpoint under a finalized Ethereum root. |
-| Bridge Data | Standard ABI Canonical Envelope; Independent Keccak domain; 32-level Epoch IMT, complete Envelope events, RootIdentity cache, strict Account/Storage MPT, continuous RangeProof (same algorithm with k=1), multi-Root/multi-Range ABI |
-| Business Execution | Public E→M and M→E execution; Single MessageState mapping; Actual 1:1 delivery of assets; Generic: Independent CREATE2 Caller, sufficient Gas, zero value, true CALL success status; Shared entry lock |
-| Costs and Lifecycle | Source rate snapshot, precise msg.value and expectedSourceDomain/expectedFeeVersion; E→M unified ledger ETH Wei Earn/Claim; M→E shared OperationsVault; bootstrap-first, target preparation; two-stage permanent decommissioning and true state proof refunds |
+| Bridge Data | Canonical ABI, domain-separated message IDs, ordered actual-length trees up to depth 32, events containing the sender and payload, authentication cache by count and root. |
+| Business Execution | Permissionless proof submission, real principal movements and Generic calls via source-specific Caller identities. Terminal results survive replay. A failing action reverts the entire batch. |
+| Costs and Lifecycle | Check the source domain, fee version and exact native value. Pay fees to the local operations vault. Require receive preparation before activation and an equivalent withdrawal path before deposit preparation. |
 | Old Asset Bridge Continuity | Only for legacy migration; the old bridge must be closed first and all fund transfers must be settled; real L1 assets are moved to Escrow; L2ETH is compatible with the old layout; the original L2StandardBridge is installed at the same location with the LegacyTokenController; the old representation indicates Token Code/Storage/address remain unchanged; a unified mapping and settlement of the new bridge are implemented without introducing the old message protocol. |
 | Acceptance | SC01–SC16; legacy: SC17; main specification T work package and G-A–G-G (legacy: G-H), in conjunction with V/DZ/EX/P2P; activation requires evidence from prototypes, real proofs, both chains’ states, and audits |
 
@@ -41,10 +41,10 @@ Inherits the levels of Protocol Invariant, Protocol Semantics, Implementation Ba
 | Authoritative | Actual Status | Contract Responsibilities and Boundaries |
 | --- | --- | --- |
 | CL Native Consensus SMT | Native Validator/Sequencer, Parent Native Configuration, Bond/Reward/Bid, Jail/Slash/Exit, Custody, MaturityHeap/FIFO, Unique L1Anchor, L2 Outbox checkpoint | Solidity only provides genuine native request sources, fund escrow, and general source projections; it does not replicate native qualifications/economic ledgers |
-| Metis EVM MPT | Actual Balance/Code/Storage, L1Origin, Hub, Escrow, Bridge Service/State/Refund, FeeLedger, Vault, Outbox | Only legitimate NORMAL conversions modify EL; full ZK covers all actually enabled services. |
+| Metis EVM MPT | Actual Balance/Code/Storage, L1Origin, Hub, Escrow, Bridge Service/State/Refund, Vault, Outbox | Only legitimate NORMAL conversions modify EL; full ZK covers all actually enabled services. |
 | Ethereum History | Truly finalized Beacon/Execution history and historical contract storage | EIP-4788 and Authentication History/Accepted Proof; L2 services utilize the applied L1Origin |
 | L1Settlement | Official publication and one [Accepted record](settlement.md#53-stateanchor-and-atomic-acceptrange) per complete range | Ethereum effects may follow acceptance immediately and share its reorg risk. Node finality requires native evidence. |
-| Source: Outbox | Actual locked capital/lock fees or destruction related to global nonce and Epoch IMT | Root authentication does not represent consumption, payment, or current mutable permissions |
+| Source: Outbox | Actual principal lock or burn and local fee receipt related to global nonce and Epoch IMT | Root authentication does not represent consumption, payment, or current mutable permissions |
 | Executor/SDK/P2P/DA Archive | Off-chain indexing, preimage, authentication materials, Tiles, tasks, network and recovery | Only for auxiliary data retrieval and construction; no on-chain privileges, no new DA, Root, or Finality authority |
 
 There is no guarantee of forced inclusion, uninterrupted Executor operation, asset exit after a permanent chain halt, or indefinite availability of historical materials; short-term operational failures and L1 source inheritance do not separately block legal NORMAL. Regular transactions (including E→M Proof calldata, refunds, governance and Claims) pay the actual Execution Gas and independent DA Fee. There are no bridge-specific system transactions, no DA exemption, no public timeout takeover, no automatic reimbursement, no timeout refunds or any governance sweep. The signed native history, fund responsibilities, message consumption and true finalization facts cannot be retroactively redefined.
@@ -60,9 +60,9 @@ flowchart TD
     H1["L1BridgeHub: send / IMT"] --> ES["L1BridgeEscrow"]
     H1 -->|"Historical MPT + IMT"| D2["L2BridgeDispatcher"]
     O --> D2
-    D2 --> FL["L2FeeLedger"]
-    FL --> ETH["L2ETH"]
-    D2 --> A2["L2 Adapter / Reserve / Caller"]
+    H1 --> V1["L1OperationsVault"]
+    D2 --> ETH["L2ETH"]
+    D2 --> A2["L2 Reserve / Caller"]
     H2["L2Outbox: send / IMT"] -->|"EndBlock checkpoint"| CL
     D2 --> LC["LegacyTokenController (legacy only)"]
     H2 --> LC
@@ -74,7 +74,7 @@ flowchart TD
     S --> D1["L1BridgeDispatcher"]
     S -->|"Accepted endpoint"| H1
     D1 --> ES
-    D1 --> A1["L1 Adapter / Caller"]
+    D1 --> A1["L1 Caller"]
     H2 --> V["L2OperationsVault"]
     HUB -->|"KeyReveal DA fee"| V
     EL["Ordinary DA fee"] --> V
@@ -90,7 +90,7 @@ The cross-chain connections in the diagram indicate authentication facts and Pro
 | Security Level | Physical Implementation Rules |
 | --- | --- |
 | P0: Protocol Consensus Trust Boundary | L1Origin, L2RequestHub, L1Settlement, HistoryRegistry, and Approved Verifier/Routing. Native Source, Request ordering, Official DA/Acceptance of Proof, and Root/Message Identity rules are activated only according to the checked protocol version. |
-| P1: Funds and Irreversible Consumption | Two Source Bridges, Dispatcher, Escrow/Reserve, Asset Registry/Adapter, Factory, L2ETH/FeeLedger, Applicable LegacyTokenController, DepositEscrow, Treasury, L2OperationsVault. Protect all funds and historical claims, paid amounts, identities, and final state |
+| P1: Funds and Irreversible Consumption | Two Source Bridges, Dispatcher, Escrow/Reserve, Asset Registry, Factory, L2ETH/Applicable LegacyTokenController, DepositEscrow, Treasury, L2OperationsVault. Protect all funds and paid amounts, identities, and final state |
 | P2: General non-privileged operation | Auxiliary functions that do not hold funds or alter trust boundaries; ordinary parameter management is limited to defined business domains. When co-located with the core system, it follows the highest level of protection. |
 | P3: Immutable Auxiliary | NativeTransfer, historical GenericCaller, and other immutable/dynamic code; historical identities and derived capabilities can still be verified |
 
@@ -108,7 +108,7 @@ Fixed L2 Predeploy dependencies use compile-time addresses; L1 dependencies util
 
 `MetisOwnable2Step` Utilizes the two-stage transfer semantics of the OpenZeppelin Ownable series and prohibits active renounce. The current non-zero Owner can nominate a non-zero `pendingOwner`, cancel the nomination, or replace it. Only the actually nominated address is valid, and the pendingOwner is cleared upon success. Permissions remain with the original Owner before acceptance; after acceptance, the next independent call reads the new Owner. The L1 Proxy implementation uses the applicable initializer and the Upgradeable base library; the Implementation locks the initialization, and the Proxy performs an atomic initialization during the first deployment. The L2 initializes through a real Genesis initial state/hard fork-checked conversion, without exposing the public initializer. The two-stage entity ownership follows the same rules; the effectiveness of native CL entities and historical nominations follow §4.
 
-Only the current local Owner can pause or resume sending or ordinary delivery. Only the destination Dispatcher Owner can restrict or restore an unconsumed message. These controls leave eligible retirement, refunds, historical claims, vault withdrawals and native requests available. See §16–17.
+Only the current local Owner can pause or resume sending or ordinary delivery. Only the destination Dispatcher Owner can restrict or restore an unconsumed message. These controls leave eligible retirement, refunds, vault withdrawals and native requests available. See §16–17.
 
 ```solidity
 // Logical interface/implementation pattern; actual source and ABI fixed by the protocol version.
@@ -127,7 +127,7 @@ System write entry is non-payable; the actual caller, target, selector, CodeHash
 
 ### 2.2 Reentry Protection and Failure Boundaries
 
-The independent ReentrancyGuard for a single contract is used for independent fund entry points such as Vault/Treasury/Claim. The shared sending/execution lock and active business context shared by multiple contracts are described in §11–14 and §17; this does not add an independent global LockRegistry. V1 uses a conventional Storage lock. For exit, errors, and outer rollbacks, the lock and context must be recovered; the valid identity that can return the previous message without being in an inactive state is preserved. A failed external call cannot be converted into a false fund delivery via a catch block; only the failure bit of a genuine Generic target CALL can be captured as the specification business terminal state.
+Each Outbox and Dispatcher holds its own business lock. Escrow serializes ERC20 operations and LegacyTokenController serializes historical mint and burn windows. The principal callback only validates and clears the transient authorization. Allow a Generic application to send a reply using its local Outbox. See [principal authority](assets.md#sc-12).
 
 ### 2.3 Shared Components and Encoding
 
@@ -135,16 +135,16 @@ Adhere to the unified Hash Policy per Main Specification §9.3.1: Metis custom A
 
 | Component | Input and Responsibilities | Constraints |
 | --- | --- | --- |
-| `BridgeTypes` / `BridgeCodecLib` | Standard types such as Envelope, SourceDomain, Mapping, RootIdentity, Proof, and Refund | Standard ABI; check enum/bit width, offset, boundaries, length, trailing bytes, and specification reencoding consistency |
-| `BridgeHashLib` | SourceDomain/SourceKey/AssetID/MessageID/Leaf/RootIdentity/Commitment | Independent Keccak Domain; self-derived IDs are not accepted |
-| `EpochIMTLib` / `RangeProofLib` | Real incremental Append, fixed 32-layer root and consecutive leaf proof | Maintain left-right order, explicit empty auxiliary nodes, fully consumed |
+| `Bridge.sol` | SourceDomain, Envelope, Registration, results and proof types | Shared ABI across both directions |
+| `BridgeCodec` | Source domain, source key, message ID, canonical payloads, active call commitment | Domain-separated Ethereum Keccak-256 |
+| `EpochIMT` | Append and contiguous range verification with odd-node promotion | Actual epoch size, maximum depth 32 |
 | `RLPReaderLib` / `MPTProofLib` | Ethereum Accounts and Storage Presence/Non-presence Proof | Historical standard RLP/Trie, strict encoding and complete authentication path |
 | `SSZProofLib` | Beacon Header/State/Checkpoint Bounded Branch | SHA-256, actual history Schema/gindex, not native Consensus SMT |
 | [BlobCoverage](../../../contracts/contracts/l1/BlobCoverage.sol) | Contiguous transaction `BLOBHASH` slice, position-bound Merkle proof and publication mask | The DA Guest verifies KZG commitments from complete canonical Blobs. L1 checks the aggregate proof against its actual publication masks. |
 | [BatchManifest](../../../contracts/contracts/l1/BatchManifest.sol) and [SettlementRange](../../../contracts/contracts/l1/SettlementRange.sol) | BatchID, ordered Batch and publication commitments, AcceptedID | Domain-separated Keccak-256. Use the [specified encodings](settlement.md#ordered-commitments), including the fixed-width count for the Batch list and the dynamic ABI offset for masks. |
 | `HistoryHashLib` | CheckpointID and other Metis custom historical identity attributes | Keccak-256 + independent domain; shares a standardized ABI per DA/ZK §10, does not replace the standard Beacon SSZ proof |
-| `GasEnvelopeLib` | History: Under fork, layer-by-layer sufficient resources are called. | Do not use ServiceGasUnits or simulation instead of actual inspection |
-| `AssetTransferLib` | SafeERC20, true balance difference, standard native payment | Real 1:1, restricted access; funds cannot be used independently |
+| `GasEnvelope` | Exact final CALL with a separate caller reserve | Verify the active fork and delegation costs |
+| `Principal` | Asset resolution, one-use authorization, exact token and native payment | Each fund checks its local binding |
 
 Internal libraries have no independent contract identity or business authority. Verify runtime size, deployment cost and worst-case call resources under the applicable fork. Review and freeze any required repartitioning without weakening the dependency checks. Each commitment uses its specified ABI, fixed-width concatenation or upstream encoding. Native SSZ/SMT, Ethereum Beacon SSZ, Ethereum RLP/MPT, KZG and bridge Keccak IMT remain independent. Solidity, Go, Rust and TypeScript use shared protocol vectors.
 <a id="sc-3"></a>
@@ -163,11 +163,18 @@ struct Origin {
     bytes32 ethereumNetworkIdentity;
     bytes32 authenticationVersion;
 }
-// logical storage
+struct Entry {
+    uint64 blockNumber;
+    uint64 timestamp;
+    bytes32 blockHash;
+    bytes32 stateRoot;
+    bytes32 authenticationVersion;
+}
 uint64 latestSequence;
-uint64 recordCount;
-mapping(uint256 => Origin) records;
-mapping(bytes32 => uint256) recordIndexes; // OriginIdentity -> encoded slot reference
+bytes32 ethereumNetworkIdentity;
+Entry[16] records;
+mapping(bytes32 => uint8) slotPlusOne;
+
 ```
 
 Based on actual usage frequency, the circular position is advanced. The capacity `CAPACITY = 16` includes latest, independent of Outbox K, wall clock, and the number of consecutive L1 blocks. The Genesis installation maintains the same initial projection and index/valid count as the actual projection. `OriginIdentity = Keccak256(abi.encode(DOMAIN_L1_ORIGIN, ethereumNetworkIdentity, authenticationVersion, blockNumber, blockHash, stateRoot, timestamp))`: DOMAIN_L1_ORIGIN is the bytes32 ASCII label `METIS_L1_ORIGIN` padded with trailing zeros. All fields participate in authentication. The version is the actual projection authentication schema and rule identity, not the caller's self-report. The index uses the complete OriginIdentity (with clear existence and slot 0 encoding). Different authentication versions can record in the same L1 block. Before coverage, only the index pointing to the evicted position and the complete old identity are deleted. If the same identity re-enters the circular history, the latest position is used as the index, and the old position cannot delete a new index that remains valid. The latest pointer dereferencing records are unique, without creating a complete copy. Historical queries locate by OriginIdentity and recalculate the complete identity in the slots; if the eviction/absence/misleading field or hash indicates a clear failure, no zero root/latest root fallback is returned. Capacity, position, and count use validated integers, without re-winding. `K_origin`: The authentication version and record encoding are frozen by the approved rules. After upgrading, if the new projection identity changes like the Anchor, it is applied normally once.
@@ -197,9 +204,9 @@ Complete comparison of project identities and versions, not just Number/Root. Th
 
 The core vault inherits BusinessOwner. Genesis sets its nonzero OperationsVaultOwner and clears pendingOwner. Only the current owner can nominate, replace or cancel a successor. Acceptance transfers control of the entire balance. Renunciation is disabled. No other contract derives authority from this role.
 
-### 3.3 L2FeeLedger Ownership (P1)
+### 3.3 Local service payments
 
-The Fee Ledger uses BusinessOwner’s two-step ownership transfer. The current Owner controls the outstanding fee balance until the nominee accepts ownership. Any address may submit E→M delivery. SC05/13/14, T03/T17, V13/V21/V75.
+The Ethereum OperationsVault is immutable and receives ETH from its Outbox. Metis reuses the native OperationsVault. Each Vault has independent two-step ownership with renunciation disabled. No Dispatcher or delivery signer acquires rights over service payments. See [§15](assets.md#sc-15).
 
 ### 3.4 L2Treasury (P1)
 

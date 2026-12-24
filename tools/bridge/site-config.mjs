@@ -1,15 +1,9 @@
 // Emit only public wallet configuration for an approved bridge deployment.
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import {
-  createPublicClient,
-  encodeAbiParameters,
-  http,
-  keccak256,
-  parseAbiParameters,
-  stringToHex,
-  zeroAddress,
-} from "viem";
+import { createPublicClient, http, isAddressEqual, zeroAddress } from "viem";
+import { assetRouteABI } from "@metisl2/sdk/wallet";
+import assert from "node:assert/strict";
 
 const [work, l1RPC, l2RPC, mirror, ...kinds] = process.argv.slice(2);
 if (!mirror) throw Error("usage: site-config.mjs WORK L1_RPC L2_RPC MIRROR [eth metis asset]");
@@ -41,22 +35,43 @@ const instance = (direction) => ({
   capacity: bridge.EpochCapacity,
 });
 const specs = {
-  eth: [2, zeroAddress, "ETH"],
-  metis: [3, suite.l1MetisToken, "METIS"],
-  asset: [1, suite.l1Token, "DUSD"],
+  eth: [1, zeroAddress, "ETH"],
+  metis: [2, suite.l1MetisToken, "METIS"],
+  asset: [3, suite.l1Token, "DUSD"],
 };
-const assets = (kinds.length ? kinds : Object.keys(specs)).map((kind) => {
-  const [type, token, symbol] = specs[kind];
-  const assetId = keccak256(
-    encodeAbiParameters(parseAbiParameters("bytes32,bytes32,uint8,address"), [
-      keccak256(stringToHex("METIS_ASSET_ID_V1")),
-      route.genesisHash,
-      type,
-      token,
-    ]),
-  );
-  return { assetId, version: 1, symbol };
-});
+const ethereum = createPublicClient({ transport: http(l1RPC) });
+const target = createPublicClient({ transport: http(l2RPC) });
+const assets = await Promise.all(
+  (kinds.length ? kinds : Object.keys(specs)).map(async (kind) => {
+    const [type, token, symbol] = specs[kind];
+    const {
+      commitments: [mappingCommitment],
+      token: l2Asset,
+    } = load(join(work, "asset-" + kind + "-routes.json"));
+    const route = async (client, address) =>
+      client.readContract({
+        address,
+        abi: assetRouteABI,
+        functionName: "route",
+        args: [mappingCommitment],
+      });
+    const [l, r] = await Promise.all([
+      route(ethereum, suite.l1Registry),
+      route(target, system.L2AssetMappingRegistry),
+    ]);
+    assert.deepEqual(l, r);
+    assert(
+      isAddressEqual(l[0], token) &&
+        isAddressEqual(l[1], l2Asset) &&
+        l[2] === type &&
+        l[4] === 1 &&
+        l[5] === 3,
+      "unexpected mapping for " + symbol,
+    );
+    return { mappingCommitment, symbol };
+  }),
+);
+
 console.log(
   JSON.stringify(
     {
@@ -84,7 +99,7 @@ console.log(
             rpc: process.env.BRIDGE_PUBLIC_L2_RPC ?? l2RPC,
             outbox: system.L2Outbox,
             dispatcher: system.L2BridgeDispatcher,
-            registry: system.L2AssetAdapterRegistry,
+            registry: system.L2AssetMappingRegistry,
             factory: system.L2CallerFactory,
             fromBlock: 0,
             instance: instance("m2e"),

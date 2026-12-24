@@ -1,17 +1,16 @@
-// Construct an unsigned L2 enableReceiving transaction from archived EIP-1186 openings.
+// Construct an unsigned one-time Bootstrap transaction from archived EIP-1186 openings.
+import { bootstrap } from "./openings.mjs";
 import { readFileSync } from "node:fs";
 import { encodeFunctionData, toHex } from "viem";
 import { acceptedSlots } from "../da/accepted-layout.mjs";
 import { parseProtocolJSON } from "../da/protocol-json.mjs";
 
-const [evidenceFile, originIdentity, acceptedID, domain] = process.argv.slice(2);
-if (!evidenceFile || !originIdentity || !acceptedID || !domain)
-  throw Error(
-    "usage: node tools/bridge/prepare-receive.mjs EVIDENCE ORIGIN_ID ACCEPTED_ID SOURCE_DOMAIN",
-  );
+const [evidenceFile, originIdentity, acceptedID] = process.argv.slice(2);
+if (!evidenceFile || !originIdentity || !acceptedID)
+  throw Error("usage: node tools/bridge/prepare-receive.mjs EVIDENCE ORIGIN_ID ACCEPTED_ID");
 const evidence = parseProtocolJSON(readFileSync(evidenceFile));
 const load = (path) => JSON.parse(readFileSync(new URL(path, import.meta.url)));
-const { abi } = load("../../contracts/out/L2BridgeDispatcher.sol/L2BridgeDispatcher.json");
+const { abi } = load("../../contracts/out/L2Outbox.sol/L2Outbox.json");
 const protocol = load("../../spec/protocol/v1.json");
 const positions = acceptedSlots(evidence.Height);
 const slots = new Map(evidence.Proxy.storageProof.map((entry) => [BigInt(entry.key), entry]));
@@ -36,18 +35,15 @@ const record = {
     outbox: { present: words[8] === 1n, identity: word(9), root: word(10), count: words[11] },
   },
 };
-const proof = {
-  account: evidence.Proxy.accountProof,
-  config: positions.config.map((key) => opening(key).proof),
-  record: positions.record.map((key) => opening(key).proof),
-};
+const proof = bootstrap(evidence.Proxy, evidence.Height);
+
 console.log(
   JSON.stringify({
-    to: protocol.SystemAddresses.L2BridgeDispatcher,
+    to: protocol.SystemAddresses.L2Outbox,
     data: encodeFunctionData({
       abi,
-      functionName: "enableReceiving",
-      args: [domain, originIdentity, acceptedID, record, proof],
+      functionName: "proveBootstrap",
+      args: [originIdentity, acceptedID, record, proof],
     }),
   }),
 );

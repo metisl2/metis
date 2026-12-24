@@ -73,30 +73,31 @@ type SelectedRange struct {
 
 type DeliveryPlan struct {
 	Transaction
-	ChainID    *big.Int
-	Payer      common.Address
-	Terms      Terms
-	Ranges     []SelectedRange
-	Simulation hexutil.Bytes
+	ChainID         *big.Int
+	Payer           common.Address
+	Nonce           uint64
+	ExecutionBudget *big.Int
+	Terms           Terms
+	Ranges          []SelectedRange
+	Simulation      hexutil.Bytes
 }
 
-// PlanDelivery preserves caller order. Successful simulation of an ordinary
-// call does not imply that a Generic target succeeded.
-func (c Client) PlanDelivery(ctx context.Context, ranges []Range, payer common.Address, terms Terms) (DeliveryPlan, error) {
-	return c.plan(ctx, ranges, payer, terms, ordinary)
+type ExecutionOptions struct {
+	GasFloor   uint64
+	RequireAll bool
+	Cancel     bool
 }
 
-// PlanProtectedGeneric reverts the complete call on a failed Generic target.
-func (c Client) PlanProtectedGeneric(ctx context.Context, nonce uint64, payer common.Address, terms Terms) (DeliveryPlan, error) {
-	return c.plan(ctx, []Range{{StartNonce: nonce, Count: 1}}, payer, terms, protected)
+func (c Client) PrepareExecution(ctx context.Context, ranges []Range, payer common.Address, terms Terms, gasFloor uint64, requireAll bool) (DeliveryPlan, error) {
+	return c.plan(ctx, ranges, payer, terms, ExecutionOptions{GasFloor: gasFloor, RequireAll: requireAll})
 }
 
-type entryPoint uint8
-
-const (
-	ordinary entryPoint = iota
-	protected
-)
+func (c Client) PrepareCancellation(ctx context.Context, one Range, payer common.Address, terms Terms) (DeliveryPlan, error) {
+	if one.Count != 1 {
+		return DeliveryPlan{}, errors.New("expected one cancellation")
+	}
+	return c.plan(ctx, []Range{one}, payer, terms, ExecutionOptions{Cancel: true})
+}
 
 func splitRanges(input []Range, capacity uint64) ([]Range, error) {
 	if len(input) == 0 || capacity == 0 {
@@ -128,7 +129,7 @@ func splitRanges(input []Range, capacity uint64) ([]Range, error) {
 	return out, nil
 }
 
-func (c Client) plan(ctx context.Context, ranges []Range, payer common.Address, terms Terms, entry entryPoint) (DeliveryPlan, error) {
+func (c Client) plan(ctx context.Context, ranges []Range, payer common.Address, terms Terms, entry ExecutionOptions) (DeliveryPlan, error) {
 	if c.Network == nil || c.Route == "" {
 		return DeliveryPlan{}, errors.New("missing approved deployment")
 	}
@@ -200,10 +201,17 @@ func (c Client) staticReads(parts []Range) (*http.Client, *staticTransport, erro
 	return &client, tr, nil
 }
 
-func (c Client) planAt(ctx context.Context, v *ExecutionView, d bridge.SourceDomain, capacity uint64, parts []Range, payer common.Address, terms Terms, entry entryPoint) (DeliveryPlan, error) {
+func (terms Terms) validate(payer common.Address) error {
 	if payer == (common.Address{}) || terms.Gas == 0 || terms.MaxFeePerGas == nil || terms.MaxPriorityFeePerGas == nil ||
 		terms.MaxPriorityFeePerGas.Sign() < 0 || terms.MaxFeePerGas.Cmp(terms.MaxPriorityFeePerGas) < 0 || terms.MaxFeePerGas.BitLen() > 256 {
-		return DeliveryPlan{}, errors.New("invalid payer or EIP-1559 terms")
+		return errors.New("invalid payer or EIP-1559 terms")
+	}
+	return nil
+}
+
+func (c Client) planAt(ctx context.Context, v *ExecutionView, d bridge.SourceDomain, capacity uint64, parts []Range, payer common.Address, terms Terms, entry ExecutionOptions) (DeliveryPlan, error) {
+	if err := terms.validate(payer); err != nil {
+		return DeliveryPlan{}, err
 	}
 	client, tr, err := c.staticReads(parts)
 	if err != nil {
@@ -248,7 +256,7 @@ func (c Client) planAt(ctx context.Context, v *ExecutionView, d bridge.SourceDom
 		selected = append(selected, found)
 		plan.Ranges = append(plan.Ranges, SelectedRange{part.StartNonce, part.Count, found.Identity, found.auth.ref, found.auth.opening.AcceptedID, found.MessageIDs})
 	}
-	data, err := deliveryCalldata(d, selected, entry)
+	data, err := batchCalldata(selected, entry)
 	if err != nil {
 		return DeliveryPlan{}, err
 	}
@@ -304,35 +312,23 @@ func (r *planReader) selectAt(ctx context.Context, origin *url.URL, part Range, 
 	return selection{Proof: proof, auth: auth}, nil
 }
 
-func deliveryCalldata(d bridge.SourceDomain, selected []selection, entry entryPoint) ([]byte, error) {
-	if len(selected) == 0 {
-		return nil, errors.New("empty delivery")
-	}
-	if entry == protected && (len(selected) != 1 || len(selected[0].Envelopes) != 1) {
-		return nil, errors.New("protected delivery requires one message")
-	}
-	var err error
-	var data []byte
-	if len(selected) > 1 {
-		data, err = batchCalldata(selected)
-	} else {
-		p := selected[0]
-		if entry == protected {
-			if _, _, _, err = bridge.DecodeGeneric(d, p.Envelopes[0]); err != nil {
-				return nil, fmt.Errorf("protected delivery requires Generic: %w", err)
-			}
-			data, err = p.auth.opening.ProtectedGenericCalldata(p.Identity, p.Envelopes[0], p.Aux)
-		} else {
-			data, err = p.auth.opening.ExecutionCalldata(p.Identity, p.Envelopes, p.Aux)
-		}
-	}
-	return data, err
-}
-
 func (v *ExecutionView) simulate(ctx context.Context, plan DeliveryPlan, data []byte) (DeliveryPlan, error) {
 	payer, terms := plan.Payer, plan.Terms
 	var err error
 	at := rpc.BlockNumberOrHashWithHash(v.cut.ExecutionHead.Hash(), true)
+	var balance hexutil.Big
+	if err = v.el.Client().CallContext(ctx, &balance, "eth_getBalance", payer, at); err != nil {
+		return DeliveryPlan{}, err
+	}
+	plan.ExecutionBudget = new(big.Int).Mul(new(big.Int).SetUint64(terms.Gas), terms.MaxFeePerGas)
+	if balance.ToInt().Cmp(plan.ExecutionBudget) < 0 {
+		return DeliveryPlan{}, errors.New("insufficient balance for Ethereum execution budget")
+	}
+	var nonce hexutil.Uint64
+	if err = v.el.Client().CallContext(ctx, &nonce, "eth_getTransactionCount", payer, at); err != nil {
+		return DeliveryPlan{}, err
+	}
+	plan.Nonce = uint64(nonce)
 	args := map[string]any{"from": payer, "to": v.dispatcher, "data": hexutil.Bytes(data), "gas": hexutil.Uint64(terms.Gas),
 		"maxFeePerGas": (*hexutil.Big)(terms.MaxFeePerGas), "maxPriorityFeePerGas": (*hexutil.Big)(terms.MaxPriorityFeePerGas)}
 	if err = v.el.Client().CallContext(ctx, &plan.Simulation, "eth_call", args, at); err != nil {

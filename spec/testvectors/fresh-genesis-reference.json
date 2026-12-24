@@ -2,7 +2,13 @@
   "bridge": {
     "ManifestOverrides": {
       "GenericBridge": {
-        "Owner": "0x1eff47bc3a10a45d4b230b5d10e37751fe6aa718",
+        "RegistryOwner": "0x1eff47bc3a10a45d4b230b5d10e37751fe6aa718",
+        "OutboxOwner": "0xe57bfe9f44b819898f47bf37e5af72a0783e1141",
+        "DispatcherOwner": "0xe1ab8145f7e55dc933d51a18c793f901a3a0b276",
+        "Registry": {
+          "Account": "0x0000000000000000000000000000000000001234",
+          "CodeHash": "0x0000000000000000000000000000000000000000000000000000000000001111"
+        },
         "L1METISToken": "0x0000000000000000000000000000000000007890",
         "L1ChainID": 754157,
         "Settlement": {
@@ -40,17 +46,23 @@
     },
     "Commitments": {
       "ConsensusStateRoot": "0x2c568126401cdb837ae50cb683a368d3cb07dba72cb7c2874aa9d3be4b061f67",
-      "ExecutionStateRoot": "0x984aa75f3ab67e47842614db5bb48f8e1a54fda046b2c5766cfff889de9a15b1",
-      "GenesisBlockID": "0xcffa854fcaf389fbeafbdceefc48833ad3d0fa0afbba9bde64e559579aa29e5d",
-      "ExecutionBlockHash": "0x07be0e035324f2c55e4d920c3eb78407136912db744af68c4458fd70cac22c9b"
+      "ExecutionStateRoot": "0x3ef309cb3ba7c39ab9e419053be121937a6603b5c07ef397d72e5a2f361e6bd2",
+      "GenesisBlockID": "0x35b5b366cb206d02936e0241f7f7f2cd4833e9e0122a82ce79a95cbcb3cf8208",
+      "ExecutionBlockHash": "0x1de45f7d0ca4558fed6aebd60dc0dc44b84d9a5a2955ba6825ff7cdb4f8120f6"
     },
-    "DumpSHA256": "cd96618aeb3fbd4fe1545de248e2c78a85eaeaedf0316ba6fd327399c45b7ef0"
+    "DumpSHA256": "fc2c844acef1c393ea5a1c0bbf93f8b42f6c04a1107aa81b35d255ce0b0599fa"
   },
   "nonzero": {
     "ManifestOverrides": {
       "ExecutionGenesisHeight": 41,
       "GenericBridge": {
-        "Owner": "0x1eff47bc3a10a45d4b230b5d10e37751fe6aa718",
+        "RegistryOwner": "0x1eff47bc3a10a45d4b230b5d10e37751fe6aa718",
+        "OutboxOwner": "0xe57bfe9f44b819898f47bf37e5af72a0783e1141",
+        "DispatcherOwner": "0xe1ab8145f7e55dc933d51a18c793f901a3a0b276",
+        "Registry": {
+          "Account": "0x0000000000000000000000000000000000001234",
+          "CodeHash": "0x0000000000000000000000000000000000000000000000000000000000001111"
+        },
         "L1METISToken": "0x0000000000000000000000000000000000007890",
         "L1ChainID": 754157,
         "Settlement": {
@@ -88,10 +100,10 @@
     },
     "Commitments": {
       "ConsensusStateRoot": "0x2c568126401cdb837ae50cb683a368d3cb07dba72cb7c2874aa9d3be4b061f67",
-      "ExecutionStateRoot": "0x8dcbdc3f6de9c633ef13cfbf892050df05c14a3966e23df28ca2833ead9e0091",
-      "GenesisBlockID": "0x064ca9f0e029af4aaac61b20111cf73123f7d4ddac9e098ca90d165e4f36261c",
-      "ExecutionBlockHash": "0x2db17599a3d30d1ef383655f0498b87a7a51bde5a2f000665c877087d568a684"
+      "ExecutionStateRoot": "0x975a904bb7806748e66b226f15bb497830665b206f56800b2b2a99410113f772",
+      "GenesisBlockID": "0x37f9b70a1317fb20729837568f3702c635092a5a348af0bb78f3646e0f289504",
+      "ExecutionBlockHash": "0xd591a433daf950a46d808336db474335ac7faf6a2bd1acb1393f2f0240450e63"
     },
-    "DumpSHA256": "9064be121d37d4d7873431c6a4c38222205332105b041d51f3bc881c709fe058"
+    "DumpSHA256": "6205bddd0a0c2ddcf3aac80d5cd14abc08235db3aa3d9c9a9f383169d1365caf"
   }
 }

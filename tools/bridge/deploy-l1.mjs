@@ -9,7 +9,7 @@ import { businessOwner as account, upgradeOwner } from "./accounts.mjs";
 import { bridgeSourceDomain } from "@metisl2/sdk/bridge";
 import { parseProtocolJSON } from "../da/protocol-json.mjs";
 
-const [work, manifestFile, runtimesFile, kind] = process.argv.slice(2);
+const [work, manifestFile, runtimesFile] = process.argv.slice(2);
 if (!runtimesFile)
   throw Error("usage: node tools/bridge/deploy-l1.mjs WORK GENESIS_MANIFEST GENESIS_CODE_HASHES");
 const json = (p) => parseProtocolJSON(readFileSync(p));
@@ -55,8 +55,7 @@ function instance(descriptor) {
 }
 const settlementDir = resolve(work, "settlement-deployment");
 const issuance = parseGwei(String(m.ReserveGwei));
-const backing =
-  kind === "metis" ? parseGwei(String(BigInt(m.SupplyGwei) - BigInt(m.ReserveGwei))) : 0n;
+const backing = parseGwei(String(BigInt(m.SupplyGwei) - BigInt(m.ReserveGwei)));
 assert(issuance >= backing, "fixed METIS issuance cannot support Genesis circulation");
 const config = genesisConfig(
   "bridge",
@@ -71,11 +70,15 @@ const config = genesisConfig(
     baseFee: 1,
     perByteFee: 1,
     perGasFee: 1,
-    assetServiceGasUnits: 50000,
+    assetFee: 50000,
+    registryOwner: account.address,
+    dispatcherOwner: account.address,
+    outboxOwner: account.address,
+    vaultOwner: account.address,
     issuanceWei: issuance,
     funding: {
       upgradeOwnerWei: parseGwei("10000000"),
-      backingWei: kind === "metis" ? backing : undefined,
+      backingWei: backing,
     },
   },
   { manifest: m, chainId: chain.id, genesisHash: route.genesisHash, hashes: json(runtimesFile) },
@@ -93,13 +96,12 @@ const {
   Registry: registry,
   CallerFactory: factory,
   Escrow: escrow,
-  ERC20Adapter: adapter,
+  Vault: vault,
   DevelopmentERC20: asset,
   METIS: metis,
 } = c;
 const nativeTransfer = c.NativeTransfer.address;
-const funding =
-  kind === "metis" ? await reader.getBlock({ blockNumber: BigInt(deploymentBlock) }) : undefined;
+const funding = await reader.getBlock({ blockNumber: BigInt(deploymentBlock) });
 const binding = (entry) => ({ Account: entry.address, CodeHash: entry.codeHash });
 console.log(
   JSON.stringify({
@@ -109,7 +111,7 @@ console.log(
     upgradeOwner: upgradeOwner.address,
     l1Hub: hub.address,
     l1Registry: registry.address,
-    l1Adapter: adapter.address,
+    l1Vault: vault.address,
     l1Token: asset.address,
     l1MetisToken: metis.address,
     l1HubFromBlock: hub.blockNumber,
@@ -121,6 +123,7 @@ console.log(
     epochCapacity: b.EpochCapacity,
     outboxInstances: { e2m: instance(e2m), m2e: instance(m2e) },
     Hub: binding(hub),
+    Registry: binding(registry),
     Receiver: binding(receiver),
     Escrow: binding(escrow),
   }),

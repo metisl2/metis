@@ -49,16 +49,17 @@ export function Review({
   const makeStep = async (reviewed?: Step) => {
     await verifyNetwork(client, net);
     const next = await prepare(reviewed);
-    return {
-      ...next,
-      fees: await estimateWalletTransaction(
-        client,
-        net.chainId,
-        symbol === "METIS",
-        account,
-        next.transaction,
-      ),
-    };
+    const fees = await estimateWalletTransaction(
+      client,
+      net.chainId,
+      symbol === "METIS",
+      account,
+      next.transaction,
+    );
+    const balance = await client.getBalance({ address: account });
+    if (balance < next.transaction.value + fees.execution + fees.da)
+      throw Error(t("Insufficient balance for value and fees", "余额不足以支付本金与费用"));
+    return { ...next, fees };
   };
   useEffect(() => {
     active.current = true;
@@ -145,6 +146,7 @@ export function Review({
             <Row label={t("Transaction value", "交易附带金额")}>
               {formatEther(step.transaction.value)} {symbol}
             </Row>
+            <Row label={t("Transaction gas limit", "交易 Gas 上限")}>{String(step.fees.gas)}</Row>
             <Row label={t("Execution fee budget", "执行费预算")}>
               {formatEther(step.fees.execution)} {symbol}
             </Row>

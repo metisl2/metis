@@ -4,9 +4,39 @@ import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { bridgeSourceDomain } from "@metisl2/sdk/bridge";
-import { zeroHash } from "viem";
+import { isAddressEqual, zeroAddress, zeroHash } from "viem";
 import { parseProtocolJSON } from "../da/protocol-json.mjs";
 import { beaconPreset, requireGenesisForks } from "../l1/preset.mjs";
+
+// Every inherited token sharing an underlying claims the same opening, once.
+// Unapproved liabilities may also require custody, independently of admission.
+export function checkOpening(legacy, m) {
+  assert.equal(legacy.approvedMappings, m.Migration.ApprovedMappings, "approved mappings");
+  assert.equal(legacy.tokens.length, legacy.amounts.length, "opening length");
+  const balances = new Map();
+  let previous = zeroAddress;
+  for (const [i, raw] of legacy.tokens.entries()) {
+    const token = raw.toLowerCase();
+    const balance = BigInt(legacy.amounts[i]);
+    assert(
+      token > previous && !isAddressEqual(token, m.GenericBridge.L1METISToken) && balance > 0n,
+      "invalid opening",
+    );
+    balances.set(token, balance);
+    previous = token;
+  }
+  for (const { Registration: r, Funding: f } of m.Migration.AssetApprovals ?? []) {
+    if (
+      isAddressEqual(r.L1Token, zeroAddress) ||
+      isAddressEqual(r.L1Token, m.GenericBridge.L1METISToken)
+    )
+      continue;
+    assert(
+      (balances.get(r.L1Token.toLowerCase()) ?? 0n) >= BigInt(f.AttributableBacking),
+      "opening below approved backing",
+    );
+  }
+}
 
 export function genesisConfig(stage, settings, local) {
   requireGenesisForks(settings);
@@ -36,7 +66,10 @@ export function genesisConfig(stage, settings, local) {
   assert.equal(candidate.Instance, m.Instance, "candidate network instance");
   assert.equal(candidate.ChainID, m.ChainID, "candidate L2 chain ID");
   const b = candidate.GenericBridge;
-  assert(!m.Migration, "fresh Genesis required");
+  if (stage === "bridge") {
+    assert.equal(Boolean(settings.legacy), Boolean(m.Migration), "bridge deployment mode");
+    if (m.Migration) checkOpening(settings.legacy, m);
+  }
   const chainId = local?.chainId ?? authority.chain.chainId;
   const genesisHash = local?.genesisHash ?? authority.genesis;
   const common = {
@@ -149,6 +182,7 @@ export function genesisConfig(stage, settings, local) {
           Hub: b.Hub,
           Dispatcher: b.Receiver,
           Escrow: b.Escrow,
+          Registry: b.Registry,
         }
       : {},
     approvedMETIS: b.L1METISToken,

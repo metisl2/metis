@@ -3,6 +3,8 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import {
   bridgeStatus,
+  bridgeEnvelope,
+  bridgeMessageID,
   isTerminal,
   messageStatusSlot,
   assetCommitments,
@@ -10,20 +12,29 @@ import {
   genericCommitments,
 } from "./bridge.ts";
 
-test("Generic commitments for both source fee bases", () => {
+test("Generic commitments for both directions", () => {
   const integers = new Set([
     "sourceChainId",
     "targetChainId",
     "sourceNonce",
     "feeVersion",
     "amountWei",
-    "targetGasLimit",
+    "targetGas",
   ]);
   const cases = JSON.parse(
     readFileSync(new URL("../spec/testvectors/bridge/generic.json", import.meta.url), "utf8"),
     (name, value) => (integers.has(name) ? BigInt(value) : value),
   );
-  for (const { descriptor, message, ...expected } of cases) {
+  for (const {
+    descriptor,
+    message,
+    sourceDomain,
+    canonical,
+    messageID,
+    leaf,
+    sourceKey,
+  } of cases) {
+    const expected = { sourceDomain, canonical, messageID, leaf, sourceKey };
     assert.deepEqual(genericCommitments(descriptor, message), expected);
     assert.throws(
       () => genericCommitments({ ...descriptor, bridgeVersion: 2 }, message),
@@ -75,24 +86,25 @@ test("AssetTransfer commitments bind a full-width principal and both recipients"
     readFileSync(new URL("../spec/testvectors/bridge/asset.json", import.meta.url), "utf8"),
     (key, value) => (integers.has(key) ? BigInt(value) : value),
   );
-  for (const { descriptor, message, serviceGasUnits, ...expected } of cases) {
-    assert.deepEqual(assetCommitments(descriptor, message, serviceGasUnits), expected);
-    if (descriptor.direction === 1) {
-      assert.throws(() => assetCommitments(descriptor, message, 1n), /fixed fee units/);
-    } else {
-      const changed = assetCommitments(descriptor, message, 60000n);
-      assert.notEqual(changed.messageID, expected.messageID);
-      assert.notEqual(changed.leaf, expected.leaf);
-    }
+  for (const {
+    descriptor,
+    message,
+    sourceDomain,
+    canonical,
+    messageID,
+    leaf,
+    sourceKey,
+  } of cases) {
+    const expected = { sourceDomain, canonical, messageID, leaf, sourceKey };
+    assert.deepEqual(assetCommitments(descriptor, message), expected);
+    assert.notEqual(bridgeMessageID(sourceDomain, message.sourceNonce + 1n, canonical), messageID);
+
     const swapped = {
       ...message,
       recipient: message.refundRecipient,
       refundRecipient: message.recipient,
     };
-    assert.notEqual(
-      assetCommitments(descriptor, swapped, serviceGasUnits).messageID,
-      expected.messageID,
-    );
+    assert.notEqual(assetCommitments(descriptor, swapped).messageID, expected.messageID);
   }
 });
 
@@ -106,4 +118,15 @@ test("both Dispatcher proofs use the slot-zero status mapping", () => {
   assert.equal(messageStatusSlot(vector.messageID), vector.slot);
   assert.deepEqual(bridgeStatus, vector.status);
   assert.deepEqual(Object.values(bridgeStatus).filter(isTerminal), vector.terminal);
+});
+
+test("reject malformed archives", () => {
+  const wire = JSON.parse(
+    readFileSync(new URL("../spec/testvectors/bridge/wire.json", import.meta.url), "utf8"),
+  );
+  for (const { reason, raw } of wire.bad) assert.throws(() => bridgeEnvelope(raw), reason);
+  assert.equal(
+    bridgeMessageID(wire.maxNonce.sourceDomain, (1n << 64n) - 1n, wire.maxNonce.canonical),
+    wire.maxNonce.messageID,
+  );
 });

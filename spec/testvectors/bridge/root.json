@@ -1,14 +1,14 @@
 {
   "identity": {
-    "sourceDomain": "0xcc1f604e1dadacb91b240110f7d5254848e5f411f688633528c330fe1079081d",
-    "outboxInstanceId": "0x0000000000000000000000000000000000000000000000000000000000000001",
+    "sourceDomain": "0x880452095ec93db0c85027741f053dd4289226df8e63193c5b6bbfa9bdca2b75",
+    "outboxInstanceId": "0x0000000000000000000000000000000000000000000000000000000000000006",
     "bridgeVersion": 1,
-    "epochCapacity": 3,
-    "epoch": 0,
-    "epochStartNonce": 0,
-    "epochCount": 3,
-    "rootGlobalCount": 3,
-    "root": "0xb98a70e56303260d824648853815aa24179d5d06932a8b22d82de1e588866aed"
+    "epochCapacity": 7,
+    "epoch": 1,
+    "epochStartNonce": 7,
+    "epochCount": 2,
+    "rootGlobalCount": 9,
+    "root": "0x4aa9eb94ed2bb7decfd7e2b2f59ac52057b63de616e835245096f1153983bdf7"
   },
-  "id": "0x9da9ba9fac9e8d293c489c90d8058c09988c16e928fc36b7a1aba8821aabb2a5"
+  "id": "0xd7d96b7f2b6d1e06bad6906af89b42e97e53cc1bacacb811d7076d2bc640d5fd"
 }

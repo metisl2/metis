@@ -1,4 +1,3 @@
-import { settlementRecord } from "@metisl2/sdk/static-execution";
 import { test, expect, type Page } from "@playwright/test";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -13,12 +12,13 @@ import {
   encodeFunctionData,
   erc20Abi,
   formatUnits,
+  encodeAbiParameters,
+  parseAbiParameters,
   getAddress,
   http,
   isAddressEqual,
   keccak256,
   toHex,
-  zeroHash,
   type Abi,
   type Hash,
   parseAbi,
@@ -34,8 +34,13 @@ import {
   type Direction,
   type WalletMessage,
 } from "@metisl2/sdk/wallet";
-import { messageStatusSlot, bridgeRootIdentityID, type RootIdentity } from "@metisl2/sdk/bridge";
-import { bridgeTreeID } from "@metisl2/sdk/static-execution";
+import { messageStatusSlot, bridgeRootIdentityID } from "@metisl2/sdk/bridge";
+import {
+  bridgeTreeID,
+  readRootRef,
+  settlementRecord,
+  decodeAcceptedOpening,
+} from "@metisl2/sdk/static-execution";
 import { installLiveWallet, connect, confirm, type Sent } from "./live-wallet";
 import type { Pair, Network } from "../src/config";
 
@@ -49,17 +54,18 @@ const localMake = (target: string, args: string[] = []) =>
 const controls = parseAbi([
   "function owner() view returns (address)",
   "function pauseDelivery(bool)",
-  "function deliveryPaused() view returns (bool)",
+  "function paused() view returns (bool)",
   "function pauseSending(bool)",
-  "function sendingPaused() view returns (bool)",
   "function setMessageDisabled(bytes32,bool)",
   "event MessageDisabled(bytes32 indexed messageID,bool disabled)",
 ]);
 const receiver = parseAbi([
-  "function messageStatus(bytes32) view returns (uint8)",
+  "function result(bytes32) view returns (uint8,uint64)",
   "function sourceDomain() view returns (bytes32)",
   "function callerAddress(bytes32,address) view returns (address)",
-  "event MessageExecuted(bytes32 indexed messageID,uint8 status)",
+  "event MessageExecuted(bytes32 indexed messageID)",
+  "event RootAuthenticated(uint64 indexed rootCount,bytes32 indexed root,bytes proof)",
+  "function authenticatedRoots(uint64,bytes32) view returns(bytes32)",
 ]);
 type Entry = { direction: Direction; tx: Sent; message: WalletMessage };
 async function openMessage(page: Page, entry: Entry) {
@@ -92,12 +98,14 @@ test("browser transfers all fresh assets and generic calls through the persisten
   const beneficiary = privateKeyToAccount(generatePrivateKey()).address;
   const sent = await installLiveWallet(page, p, account, site);
   const readStatus = (entry: Entry) =>
-    (entry.direction === "e2m" ? l2 : l1).readContract({
-      address: entry.direction === "e2m" ? p.l2.dispatcher : p.l1.dispatcher,
-      abi: receiver,
-      functionName: "messageStatus",
-      args: [entry.message.messageID],
-    });
+    (entry.direction === "e2m" ? l2 : l1)
+      .readContract({
+        address: entry.direction === "e2m" ? p.l2.dispatcher : p.l1.dispatcher,
+        abi: receiver,
+        functionName: "result",
+        args: [entry.message.messageID],
+      })
+      .then(([code]) => code);
   // The status command reads the current head. Record each stage before the next Owner action.
   const observations: { messageID: Hash; targetBlock: Hash; status: number; stage: string }[] = [];
   async function observe(entry: Entry, status: number, stage: string | RegExp) {
@@ -168,7 +176,7 @@ test("browser transfers all fresh assets and generic calls through the persisten
           blockHash: receipt.blockHash,
           requireCanonical: true,
         }),
-      ).toBe(toHex(enabled ? 3 : 0, { size: 32 }));
+      ).toBe(toHex(enabled ? 4 : 0, { size: 32 }));
     } else {
       expect(
         await client.readContract({
@@ -176,7 +184,7 @@ test("browser transfers all fresh assets and generic calls through the persisten
           abi: controls,
           blockHash: receipt.blockHash,
           requireCanonical: true,
-          functionName: method === "pauseSending" ? "sendingPaused" : "deliveryPaused",
+          functionName: "paused",
         }),
       ).toBe(enabled);
     }
@@ -211,16 +219,16 @@ test("browser transfers all fresh assets and generic calls through the persisten
             address: net.registry,
             abi: assetRouteABI,
             functionName: "route",
-            args: [a.assetId, a.version],
+            args: [a.mappingCommitment],
           });
         }),
       );
-      expect(ethereum.commitment).toBe(metis.commitment);
+      expect(ethereum).toEqual(metis);
       const decimals =
-        ethereum.assetType === 2
+        ethereum[2] === 1
           ? 18
           : await l1.readContract({
-              address: ethereum.token,
+              address: ethereum[0],
               abi: erc20Abi,
               functionName: "decimals",
             });
@@ -229,8 +237,8 @@ test("browser transfers all fresh assets and generic calls through the persisten
       return { ...a, ethereum, metis, decimals, deposit: 7n * unit, withdraw: 3n * unit };
     }),
   );
-  expect(assets.map((a) => a.ethereum.assetType).sort()).toEqual([1, 2, 3]);
-  const standard = assets.find((a) => a.ethereum.assetType === 1)!;
+  expect(assets.map((a) => a.ethereum[2]).sort()).toEqual([1, 2, 3]);
+  const standard = assets.find((a) => a.ethereum[2] === 3)!;
   await test.step("fund a new wallet on both chains", async () => {
     await localMake("bridge-devnet-fund", ["ADDRESS=" + account.address]);
     await page.goto(site.href);
@@ -263,7 +271,7 @@ test("browser transfers all fresh assets and generic calls through the persisten
       .click();
     const principal = asset ? (inbound ? asset.deposit : asset.withdraw) : 0n;
     const payee = inbound ? account.address : beneficiary;
-    const targetToken = inbound ? standard.metis.token : standard.ethereum.token;
+    const targetToken = inbound ? standard.metis[1] : standard.ethereum[0];
     const marker = inbound ? 2n : 3n;
     const genericData = failing
       ? "0xffffffff"
@@ -273,9 +281,7 @@ test("browser transfers all fresh assets and generic calls through the persisten
           args: [account.address, account.address, marker],
         });
     if (asset) {
-      await page
-        .getByLabel("Asset", { exact: true })
-        .selectOption(asset.assetId + "." + asset.version);
+      await page.getByLabel("Asset", { exact: true }).selectOption(asset.mappingCommitment);
       await page.getByLabel("Amount", { exact: true }).fill(formatUnits(principal, asset.decimals));
       await page.getByLabel("Destination recipient").fill(payee);
     } else {
@@ -285,10 +291,10 @@ test("browser transfers all fresh assets and generic calls through the persisten
     }
     const review = page.getByRole("button", { name: "Review transaction", exact: true });
     await review.click();
-    const native = asset?.ethereum.assetType === (inbound ? 2 : 3);
+    const native = asset?.ethereum[2] === (inbound ? 1 : 2);
     if (asset && !native) {
       const approval = await confirm(page, sent);
-      expect(approval.to).toBe(getAddress((inbound ? asset.ethereum : asset.metis).token));
+      expect(approval.to).toBe(getAddress(inbound ? asset.ethereum[0] : asset.metis[1]));
       expect(decodeFunctionData({ abi: erc20Abi, data: approval.data })).toEqual({
         functionName: "approve",
         args: [getAddress(inbound ? p.escrow : from.outbox), principal],
@@ -320,7 +326,7 @@ test("browser transfers all fresh assets and generic calls through the persisten
     expect(messages).toHaveLength(1);
     const message = messages[0];
     expect(getAddress(message.sourceSender)).toBe(account.address);
-    expect(tx.value).toBe(message.fee.amountWei + (native ? principal : 0n));
+    expect(tx.value).toBe(message.feeAmount + (native ? principal : 0n));
     expect(from.instance.domain).toBe(message.sourceDomain);
     expect(await source.getTransaction({ hash: tx.hash }).then((t) => getAddress(t.from))).toBe(
       account.address,
@@ -328,9 +334,8 @@ test("browser transfers all fresh assets and generic calls through the persisten
     if (asset) {
       if (message.kind !== "asset") throw Error("expected an asset append");
       expect(message.asset).toMatchObject({
-        assetId: asset.assetId,
-        mappingVersion: asset.version,
-        direction: inbound ? 0 : 1,
+        mappingCommitment: asset.mappingCommitment,
+
         recipient: payee,
         refundRecipient: account.address,
         amount: principal,
@@ -340,7 +345,7 @@ test("browser transfers all fresh assets and generic calls through the persisten
       expect(message.generic).toEqual({
         target: getAddress(targetToken),
         data: genericData,
-        targetGasLimit: 100000n,
+        targetGas: 100000n,
       });
       const caller = await dest.readContract({
         address: target.factory,
@@ -355,10 +360,10 @@ test("browser transfers all fresh assets and generic calls through the persisten
   };
   const entries: Entry[] = [];
   const beforeL2 = await Promise.all(
-    assets.map((a) => balance(l2, a.ethereum.assetType === 3, a.metis.token, account.address)),
+    assets.map((a) => balance(l2, a.ethereum[2] === 2, a.metis[1], account.address)),
   );
   const beforeL1 = await Promise.all(
-    assets.map((a) => balance(l1, a.ethereum.assetType === 2, a.ethereum.token, beneficiary)),
+    assets.map((a) => balance(l1, a.ethereum[2] === 1, a.ethereum[0], beneficiary)),
   );
   await test.step("hold a deposit before authentication, then resume automatic delivery", async () => {
     await control(p.l2, "pauseDelivery", true);
@@ -369,7 +374,7 @@ test("browser transfers all fresh assets and generic calls through the persisten
     await control(p.l2, "pauseDelivery", false);
     await expect(page.getByText("This message is disabled")).toBeVisible();
     await control(p.l1, "pauseSending", true);
-    expect(await readStatus(entry)).toBe(3);
+    expect(await readStatus(entry)).toBe(4);
     await control(p.l2, "setMessageDisabled", false, entry.message.messageID);
     await control(p.l1, "pauseSending", false);
   });
@@ -382,7 +387,7 @@ test("browser transfers all fresh assets and generic calls through the persisten
         .toBe(1);
     await observe(entries[0], 1, "succeeded");
     for (const [i, a] of assets.entries())
-      expect(await balance(l2, a.ethereum.assetType === 3, a.metis.token, account.address)).toBe(
+      expect(await balance(l2, a.ethereum[2] === 2, a.metis[1], account.address)).toBe(
         beforeL2[i] + a.deposit,
       );
   });
@@ -412,7 +417,7 @@ test("browser transfers all fresh assets and generic calls through the persisten
     });
     const wallet = createWalletClient({ account, chain, transport: http(rpc) });
     const hash = await wallet.writeContract({
-      address: (inbound ? standard.metis : standard.ethereum).token,
+      address: inbound ? standard.metis[1] : standard.ethereum[0],
       abi: erc20Abi,
       functionName: "approve",
       args: [caller, 10n],
@@ -424,11 +429,13 @@ test("browser transfers all fresh assets and generic calls through the persisten
     send("e2m", undefined, true));
   entries.push(goodCall, failedCall);
   await test.step("verify executor outcomes, asset credits and source-scoped caller effect", async () => {
-    for (const entry of [goodCall, failedCall])
-      await expect
-        .poll(() => readStatus(entry), { timeout: 8 * 60_000, intervals: [1000, 3000] })
-        .toBe(entry === failedCall ? 2 : 1);
-    await expect(page.getByText("Target call failed permanently", { exact: true })).toBeVisible();
+    await expect
+      .poll(() => readStatus(goodCall), { timeout: 8 * 60_000, intervals: [1000, 3000] })
+      .toBe(1);
+    expect(await readStatus(failedCall)).toBe(0);
+    await expect(page.getByLabel("Gas floor for this attempt")).toBeVisible();
+    await expect(page.getByText("Delivery proof or simulation unavailable")).toBeVisible();
+
     await expect(page.getByRole("button", { name: "Refund principal" })).toHaveCount(0);
     const caller = await l2.readContract({
       address: p.l2.factory,
@@ -438,7 +445,7 @@ test("browser transfers all fresh assets and generic calls through the persisten
     });
     expect(
       await l2.readContract({
-        address: standard.metis.token,
+        address: standard.metis[1],
         abi: erc20Abi,
         functionName: "allowance",
         args: [account.address, caller],
@@ -452,6 +459,7 @@ test("browser transfers all fresh assets and generic calls through the persisten
   entries.push(...withdrawals);
   const proofOrigin = new URL(p.mirror, site).href.replace(/\/$/, "");
   const restoredRefs = new Map<Hash, Hash>();
+  const firstSeen = new Map<Hash, { live?: number; latest?: number }>();
   const proofCoverage: {
     messageID: Hash;
     transaction: Hash;
@@ -474,34 +482,43 @@ test("browser transfers all fresh assets and generic calls through the persisten
     await control(p.l1, "setMessageDisabled", true, held.message.messageID);
     await control(p.l2, "pauseSending", false);
     await expect(page.getByText("This message is disabled")).toBeVisible();
-    expect(await readStatus(held)).toBe(3);
-    await observe(held, 3, "message-disabled");
+    expect(await readStatus(held)).toBe(4);
+    await observe(held, 4, "message-disabled");
+    const instance = p.l2.instance;
+    const capacity = BigInt(instance.capacity);
+    const tree = bridgeTreeID({
+      sourceDomain: instance.domain,
+      bridgeVersion: instance.bridgeVersion,
+      epochCapacity: capacity,
+    });
+    const epochs = new Set([0n, ...withdrawals.map((x) => x.message.sourceNonce / capacity)]);
+    const start = performance.now();
     await expect
       .poll(
         async () => {
-          for (const entry of withdrawals) {
-            const instance = p.l2.instance;
-            const capacity = BigInt(instance.capacity);
-            const tree = bridgeTreeID({
-              sourceDomain: instance.domain,
-              outboxInstanceId: instance.id,
-              bridgeVersion: instance.bridgeVersion,
-              epochCapacity: capacity,
-            });
-            for (const epoch of [0n, entry.message.sourceNonce / capacity]) {
-              const catalog = await fetch(
-                proofOrigin + "/v1/trees/" + tree + "/epochs/" + epoch + "/latest.json",
-              );
+          for (const epoch of epochs) {
+            const base = proofOrigin + "/v1/trees/" + tree + "/epochs/" + epoch + "/";
+            for (const name of ["live", "latest"] as const) {
+              const catalog = await fetch(base + name + ".json");
               if (catalog.status === 404) continue;
               expect(catalog.ok).toBe(true);
-              const { rootRef } = (await catalog.json()) as { rootRef: Hash };
-              if (restoredRefs.has(rootRef)) continue;
+              const { rootRef, rootIdentity } = (await catalog.json()) as {
+                rootRef: Hash;
+                rootIdentity: Hash;
+              };
+              const seen = firstSeen.get(rootRef) ?? {};
+              if (seen[name] !== undefined) continue;
               const object = await fetch(proofOrigin + "/v1/rootrefs/" + rootRef + ".bin");
               expect(object.ok).toBe(true);
-              restoredRefs.set(
-                rootRef,
-                keccak256(toHex(new Uint8Array(await object.arrayBuffer()))),
-              );
+              const bytes = toHex(new Uint8Array(await object.arrayBuffer()));
+              const ref = readRootRef(bytes);
+              expect(ref.rootID).toBe(rootIdentity);
+              expect(ref.identity.sourceDomain).toBe(instance.domain);
+              expect(ref.identity.epochCapacity).toBe(capacity);
+              expect(ref.identity.epoch).toBe(epoch);
+              seen[name] = Math.round(performance.now() - start);
+              firstSeen.set(rootRef, seen);
+              if (name === "latest") restoredRefs.set(rootRef, keccak256(bytes));
             }
           }
           return restoredRefs.size;
@@ -509,15 +526,20 @@ test("browser transfers all fresh assets and generic calls through the persisten
         { timeout: 12 * 60_000, intervals: [2000, 5000] },
       )
       .toBeGreaterThan(0);
+    // Compile while both validators still sign. Rebuilding the fixture and SPA while
+    // stopped can span multiple epochs on the three-second minimal-preset network.
+    const restartOptions = { cwd: root, timeout: 15 * 60_000, maxBuffer: 8 * 1024 * 1024 };
+    await localMake("bridge-devnet-build");
+    const resume = () => run("bash", ["tools/devnet/bridge.sh", "up"], restartOptions);
     await localMake("bridge-devnet-down");
     try {
-      await localMake("bridge-devnet-up");
+      await resume();
     } catch (error) {
       // Keep the wallet and its pending messages when a restarted HTTP service
       // briefly resets or refuses a connection during its first readiness probe.
       const stderr = (error as { stderr?: string }).stderr ?? "";
       if (!/curl: \((7|28|52|56)\)/.test(stderr)) throw error;
-      await localMake("bridge-devnet-up");
+      await resume();
     }
     expect((await l1.getBlock({ blockNumber: 0n })).hash).toBe(p.l1.genesisHash);
     expect((await l2.getBlock({ blockNumber: 0n })).hash).toBe(p.l2.genesisHash);
@@ -534,7 +556,7 @@ test("browser transfers all fresh assets and generic calls through the persisten
     ).toBeVisible();
     await expect(page.getByText("This message is disabled")).toBeVisible();
     await expect(page.getByRole("button", { name: "Execute on Ethereum" })).toHaveCount(0);
-    await observe(held, 3, "message-disabled");
+    await observe(held, 4, "message-disabled");
     await control(p.l1, "pauseDelivery", true);
     await control(p.l1, "setMessageDisabled", false, held.message.messageID);
     await expect(page.getByText("Destination delivery is paused")).toBeVisible();
@@ -557,38 +579,88 @@ test("browser transfers all fresh assets and generic calls through the persisten
       const receipt = await l1.waitForTransactionReceipt({ hash: tx.hash });
       expect(receipt.status).toBe("success");
       const relay = decodeFunctionData({ abi: relayABI, data: tx.data });
-      expect(relay.functionName).toBe(
-        entry.message.kind === "generic" ? "executeGenericOrRevert" : "execute",
-      );
+      expect(relay.functionName).toBe("executeMessages");
       expect((await l1.getTransaction({ hash: tx.hash })).gas).toBe(tx.gas);
-      const [identity, opening, canonical] = relay.args as [
-        RootIdentity,
-        { acceptedID: Hash; height: bigint },
-        Hash,
-        Hash[],
+      const [ranges, floor, strict] = relay.args as [
+        {
+          rootCount: bigint;
+          rootProof: Hash;
+          startNonce: bigint;
+          messages: { sourceSender: Address; messageType: number; payload: Hash }[];
+        }[],
+        bigint,
+        boolean,
       ];
-      expect(canonical).toBe(entry.message.envelope);
-      const rootIdentity = bridgeRootIdentityID(identity);
-      const base =
-        proofOrigin + "/v1/trees/" + bridgeTreeID(identity) + "/epochs/" + identity.epoch + "/";
+      expect(strict).toBe(true);
+      expect(floor).toBe(0n);
+      expect(ranges).toHaveLength(1);
+      const range = ranges[0],
+        msg = range.messages[0];
+      expect(range.startNonce).toBe(entry.message.sourceNonce);
+      expect(
+        encodeAbiParameters(parseAbiParameters("address,uint8,bytes"), [
+          msg.sourceSender,
+          msg.messageType,
+          msg.payload,
+        ]),
+      ).toBe(entry.message.envelope);
+
+      const epoch = range.startNonce / BigInt(p.l2.instance.capacity);
+      const tree = bridgeTreeID({
+        sourceDomain: entry.message.sourceDomain,
+        epochCapacity: BigInt(p.l2.instance.capacity),
+        bridgeVersion: 1,
+      });
+      const base = proofOrigin + "/v1/trees/" + tree + "/epochs/" + epoch + "/";
       const candidates = await Promise.all(
         ["latest", "live"].map(async (name) => {
-          const response = await fetch(base + name + ".json");
-          return response.ok ? await response.json() : null;
+          const res = await fetch(base + name + ".json");
+          if (!res.ok) return;
+          const c = await res.json();
+          const obj = await fetch(proofOrigin + "/v1/rootrefs/" + c.rootRef + ".bin");
+          if (!obj.ok) return;
+          const ref = readRootRef(toHex(new Uint8Array(await obj.arrayBuffer())));
+          if (ref.identity.rootGlobalCount === range.rootCount && ref.rootID === c.rootIdentity)
+            return { ...c, ...ref };
         }),
       );
-      const published = candidates.find((candidate) => candidate?.rootIdentity === rootIdentity);
+      const published = candidates.find(Boolean);
       expect(published).toBeTruthy();
-      if (opening.acceptedID !== zeroHash) {
-        const [, id] = await l1.readContract({
-          address: p.proof.settlement,
-          abi: settlementRecord,
-          functionName: "readAcceptedRecord",
-          args: [opening.height],
+      const identity = published.identity,
+        rootIdentity = bridgeRootIdentityID(identity);
+
+      // First authentication is durable even if the wallet used a cached root.
+      const authenticated = await l1.getContractEvents({
+        address: p.l1.dispatcher,
+        abi: receiver,
+        eventName: "RootAuthenticated",
+        args: { rootCount: range.rootCount, root: identity.root },
+        fromBlock: BigInt(p.l1.fromBlock),
+        toBlock: receipt.blockNumber,
+        strict: true,
+      });
+      expect(authenticated).toHaveLength(1);
+      const first = authenticated[0];
+      const opening = decodeAcceptedOpening(first.args.proof);
+      if (range.rootProof !== "0x") expect(first.args.proof).toBe(range.rootProof);
+      expect(
+        await l1.readContract({
+          address: p.l1.dispatcher,
+          abi: receiver,
+          functionName: "authenticatedRoots",
+          args: [range.rootCount, identity.root],
           blockNumber: receipt.blockNumber,
-        });
-        expect(id).toBe(opening.acceptedID);
-      }
+        }),
+      ).toBe(keccak256(first.args.proof));
+      const [, id] = await l1.readContract({
+        address: p.proof.settlement,
+        abi: settlementRecord,
+        functionName: "readAcceptedRecord",
+        args: [opening.height],
+        blockNumber: first.blockNumber,
+      });
+      expect(id).toBe(opening.acceptedID);
+
       proofCoverage.push({
         messageID: entry.message.messageID,
         transaction: tx.hash,
@@ -605,7 +677,6 @@ test("browser transfers all fresh assets and generic calls through the persisten
       });
       expect(results.map((log) => log.args)).toContainEqual({
         messageID: entry.message.messageID,
-        status: 1,
       });
       await expect(page.getByText("Delivered successfully", { exact: true })).toBeVisible();
       await expect(execute).toBeHidden();
@@ -614,7 +685,7 @@ test("browser transfers all fresh assets and generic calls through the persisten
 
   expect(executed).toBe(4);
   for (const [i, a] of assets.entries())
-    expect(await balance(l1, a.ethereum.assetType === 2, a.ethereum.token, beneficiary)).toBe(
+    expect(await balance(l1, a.ethereum[2] === 1, a.ethereum[0], beneficiary)).toBe(
       beforeL1[i] + a.withdraw,
     );
   const last = withdrawals.at(-1)!;
@@ -627,7 +698,7 @@ test("browser transfers all fresh assets and generic calls through the persisten
   });
   expect(
     await l1.readContract({
-      address: standard.ethereum.token,
+      address: standard.ethereum[0],
       abi: erc20Abi,
       functionName: "allowance",
       args: [account.address, caller],
@@ -664,6 +735,7 @@ test("browser transfers all fresh assets and generic calls through the persisten
     observations,
     receipts,
     proofCoverage,
+    firstVisibleMs: Object.fromEntries(firstSeen),
     restoredRootRefs: Object.fromEntries(restoredRefs),
     messages: await Promise.all(
       entries.map(async (e) => {
@@ -678,7 +750,7 @@ test("browser transfers all fresh assets and generic calls through the persisten
           toBlock: "latest",
           strict: true,
         });
-        expect(logs).toHaveLength(1);
+        expect(logs).toHaveLength(e === failedCall ? 0 : 1);
         return {
           direction: e.direction,
           sourceReceipt: e.tx.hash,
@@ -686,8 +758,9 @@ test("browser transfers all fresh assets and generic calls through the persisten
           sourceDomain: e.message.sourceDomain,
           sourceNonce: String(e.message.sourceNonce),
           envelope: e.message.envelope,
-          status: logs[0].args.status,
-          targetReceipt: logs[0].transactionHash,
+          status: await readStatus(e),
+          targetReceipt: logs[0]?.transactionHash,
+          targetBlock: logs[0]?.blockHash ?? (await destination.getBlock()).hash,
         };
       }),
     ),

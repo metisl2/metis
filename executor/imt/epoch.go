@@ -19,22 +19,16 @@ type Frontier [Depth + 1]common.Hash
 
 type Epoch struct {
 	capacity, count uint64
-	empty           [Depth + 1]common.Hash
 	frontier        Frontier
 	nodes           [Depth / TileHeight][]common.Hash
 }
 
-// NewEpoch takes the immutable capacity and empty leaf of the bridge instance.
-func NewEpoch(capacity uint64, empty common.Hash) (*Epoch, error) {
+// NewEpoch takes the immutable capacity of the bridge instance.
+func NewEpoch(capacity uint64) (*Epoch, error) {
 	if capacity == 0 || capacity > 1<<Depth {
 		return nil, errors.New("invalid epoch capacity")
 	}
-	e := &Epoch{capacity: capacity}
-	e.empty[0] = empty
-	for level := range Depth {
-		e.empty[level+1] = pair(e.empty[level], e.empty[level])
-	}
-	return e, nil
+	return &Epoch{capacity: capacity}, nil
 }
 
 func pair(a, b common.Hash) common.Hash { return crypto.Keccak256Hash(a[:], b[:]) }
@@ -68,33 +62,24 @@ func (f *Frontier) Append(count uint64, leaf common.Hash, stable func(uint8, com
 	}
 }
 
-func (e *Epoch) Root() common.Hash {
-	return e.frontier.root(e.count, &e.empty)
-}
+func (e *Epoch) Root() common.Hash { return e.frontier.Root(e.count) }
 
-// Root returns the padded root from a durable frontier.
-func (f *Frontier) Root(count uint64, emptyLeaf common.Hash) common.Hash {
-	var empty [Depth + 1]common.Hash
-	empty[0] = emptyLeaf
-	for level := range Depth {
-		empty[level+1] = pair(empty[level], empty[level])
-	}
-	return f.root(count, &empty)
-}
-
-func (f *Frontier) root(count uint64, empty *[Depth + 1]common.Hash) common.Hash {
-	if count == 1<<Depth {
-		return f[Depth]
-	}
-	node := empty[0]
-	for level := range Depth {
-		if (count>>level)&1 != 0 {
-			node = pair(f[level], node)
-		} else {
-			node = pair(node, empty[level])
+// Root folds complete peaks from right to left. A zero hash can be a real leaf.
+func (f *Frontier) Root(count uint64) common.Hash {
+	var root common.Hash
+	first := true
+	for level := 0; count != 0; level++ {
+		if count&1 != 0 {
+			if first {
+				root = f[level]
+				first = false
+			} else {
+				root = pair(f[level], root)
+			}
 		}
+		count >>= 1
 	}
-	return node
+	return root
 }
 
 // Tile returns only the stable prefix at the requested historical count.
@@ -111,13 +96,14 @@ func (e *Epoch) Tile(count uint64, level uint8, index uint64) ([]common.Hash, er
 }
 func (e *Epoch) subtree(count, index uint64, level int) common.Hash {
 	first := index << level
-	if first >= count {
-		return e.empty[level]
-	}
 	if first+(1<<level) <= count && level%TileHeight == 0 {
 		return e.nodes[level/TileHeight][index]
 	}
-	return pair(e.subtree(count, index*2, level-1), e.subtree(count, index*2+1, level-1))
+	left := e.subtree(count, index*2, level-1)
+	if first+(1<<(level-1)) >= count {
+		return left
+	}
+	return pair(left, e.subtree(count, index*2+1, level-1))
 }
 
 // RangeProof opens a contiguous nonempty interval at a historical count.
@@ -127,11 +113,11 @@ func (e *Epoch) RangeProof(count, start, width uint64) ([]common.Hash, error) {
 	}
 	end := start + width
 	aux := make([]common.Hash, 0, Depth)
-	for level := range Depth {
+	for level, n := 0, count; n > 1; level, n = level+1, (n+1)/2 {
 		if start&1 != 0 {
 			aux = append(aux, e.subtree(count, start-1, level))
 		}
-		if end&1 != 0 {
+		if end&1 != 0 && end < n {
 			aux = append(aux, e.subtree(count, end, level))
 		}
 		start >>= 1
@@ -140,47 +126,38 @@ func (e *Epoch) RangeProof(count, start, width uint64) ([]common.Hash, error) {
 	return aux, nil
 }
 
-// Proof returns the 32 ordered siblings for a historical count.
-func (e *Epoch) Proof(count, index uint64) ([Depth]common.Hash, error) {
-	aux, err := e.RangeProof(count, index, 1)
-	if err != nil {
-		return [Depth]common.Hash{}, err
-	}
-	return [Depth]common.Hash(aux), nil
+// Proof returns only the existing siblings at the historical count.
+func (e *Epoch) Proof(count, index uint64) ([]common.Hash, error) {
+	return e.RangeProof(count, index, 1)
 }
 
-// Verify checks both the historical extent and the fixed-depth opening.
-func Verify(root, leaf common.Hash, count, index uint64, p [Depth]common.Hash) bool {
-	if index >= count || count > 1<<Depth {
-		return false
-	}
-	for level, sibling := range p {
-		if index&(1<<level) == 0 {
-			leaf = pair(leaf, sibling)
-		} else {
-			leaf = pair(sibling, leaf)
-		}
-	}
-	return leaf == root
+func Verify(root, leaf common.Hash, count, index uint64, p []common.Hash) bool {
+	return VerifyRange(root, count, index, []common.Hash{leaf}, p)
 }
 
 // VerifyRange consumes the two possible boundary nodes at each level, in order.
 func VerifyRange(root common.Hash, count, start uint64, leaves, aux []common.Hash) bool {
+	h, ok := RangeRoot(count, start, leaves, aux)
+	return ok && h == root
+}
+
+func RangeRoot(count, start uint64, leaves, aux []common.Hash) (common.Hash, bool) {
 	if count > 1<<Depth || start >= count || len(leaves) == 0 || uint64(len(leaves)) > count-start {
-		return false
+		return common.Hash{}, false
 	}
 	row := append([]common.Hash(nil), leaves...)
-	for range Depth {
+	for count > 1 {
+		end := start + uint64(len(row))
 		if start&1 != 0 {
 			if len(aux) == 0 {
-				return false
+				return common.Hash{}, false
 			}
 			row = append([]common.Hash{aux[0]}, row...)
 			aux = aux[1:]
 		}
-		if len(row)%2 != 0 {
+		if end%2 != 0 && end < count {
 			if len(aux) == 0 {
-				return false
+				return common.Hash{}, false
 			}
 			row = append(row, aux[0])
 			aux = aux[1:]
@@ -188,8 +165,12 @@ func VerifyRange(root common.Hash, count, start uint64, leaves, aux []common.Has
 		for i := 0; i < len(row)/2; i++ {
 			row[i] = pair(row[i*2], row[i*2+1])
 		}
-		row = row[:len(row)/2]
+		if len(row)%2 != 0 {
+			row[len(row)/2] = row[len(row)-1]
+		}
+		row = row[:(len(row)+1)/2]
+		count = (count + 1) / 2
 		start >>= 1
 	}
-	return len(aux) == 0 && len(row) == 1 && row[0] == root
+	return row[0], len(aux) == 0 && len(row) == 1
 }

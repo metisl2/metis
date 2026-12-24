@@ -2,7 +2,7 @@ package bridgeclient
 
 import (
 	"bytes"
-	"encoding/binary"
+
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -75,7 +75,7 @@ func TestExecuteMessages(t *testing.T) {
 			}
 		}
 		for _, ref := range []reference{v.Unsupported, v.BadPadding} {
-			if ref.ID == v.Valid.ID || common.Hash(ref.Raw[:32]) != v.RootIdentity || common.Hash(ref.Raw[64:]) != v.Evidence {
+			if ref.ID == v.Valid.ID || !bytes.Equal(ref.Raw[:128], v.Valid.Raw[:128]) || common.Hash(ref.Raw[160:]) != v.Evidence {
 				t.Fatal("wrong tile isolation fixture")
 			}
 			fixture.Objects["v1/rootrefs/"+ref.ID.Hex()+".bin"] = ref.Raw
@@ -93,28 +93,28 @@ func TestExecuteMessages(t *testing.T) {
 	}
 	opening := bridge.RootProof{Height: 2, AcceptedID: fixture.Batch.AcceptedID}
 	ranges[0].auth.opening, ranges[1].auth.opening = opening, opening
-	data, err := batchCalldata(ranges[:])
+	data, err := batchCalldata(ranges[:], ExecutionOptions{})
 	if err != nil || !bytes.Equal(data, fixture.Batch.First) {
 		t.Fatal("first authentication calldata differs", err)
 	}
 	decoded, err := bridge.BatchInputs(bridge.ExecuteMessagesMethod(), data)
-	if err != nil || len(decoded.Roots) != 1 || decoded.Roots[0].Identity != ranges[0].Identity ||
-		len(decoded.Ranges) != 2 || decoded.Ranges[1].StartNonce != 1 {
+	if err != nil || len(decoded.Ranges) != 2 || decoded.Ranges[0].RootCount != ranges[0].Identity.RootGlobalCount || len(decoded.Ranges[0].RootProof) != 64 || len(decoded.Ranges[1].RootProof) != 0 ||
+		decoded.Ranges[1].StartNonce != 1 {
 		t.Fatal("dispatcher batch lost root identity or source range", err)
 	}
 	ranges[0].auth.opening, ranges[1].auth.opening = bridge.RootProof{}, bridge.RootProof{}
-	data, err = batchCalldata([]selection{ranges[1], ranges[0]})
+	data, err = batchCalldata([]selection{ranges[1], ranges[0]}, ExecutionOptions{})
 	if err != nil || !bytes.Equal(data, fixture.Batch.Cached) {
 		t.Fatal("cached execution calldata differs", err)
 	}
 	for _, invalid := range [][]selection{nil, {ranges[0], ranges[0]}, make([]selection, bridge.MaxBatchRanges+1), {{}}} {
-		if _, err = batchCalldata(invalid); err == nil {
+		if _, err = batchCalldata(invalid, ExecutionOptions{}); err == nil {
 			t.Fatal("accepted invalid execution batch")
 		}
 	}
 
 	t.Run("wide epoch", func(t *testing.T) {
-		epoch, err := imt.NewEpoch(300, common.Hash{})
+		epoch, err := imt.NewEpoch(300)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -124,8 +124,8 @@ func TestExecuteMessages(t *testing.T) {
 		var budget int64
 		for i := range uint64(257) {
 			raw := bytes.Clone(ranges[0].Envelopes[0])
-			binary.BigEndian.PutUint64(raw[88:96], i)
-			_, c, err := bridge.DecodeAppended(fixture.Source, raw)
+
+			_, c, err := bridge.DecodeAppended(fixture.Source, i, raw)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -140,12 +140,12 @@ func TestExecuteMessages(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		id, err := p.Identity.ID()
+		_, err = p.Identity.ID()
 		if err != nil {
 			t.Fatal(err)
 		}
 		tree := imt.TreeID(p.Identity)
-		r := Range{Count: 257, Proof: &p, RootRef: referenceID(imt.RootRefBytes(id, imt.TileFormatV1, p.Evidence))}
+		r := Range{Count: 257, Proof: &p, RootRef: referenceID(imt.RootRefBytes(p.Identity, imt.TileFormatV1, p.Evidence))}
 		remaining := budget - 1
 		if _, err := r.verifySaved(fixture.Source, tree, &remaining); !errors.Is(err, errEnvelopeBudget) {
 			t.Fatal("short envelope budget", err)
@@ -155,12 +155,12 @@ func TestExecuteMessages(t *testing.T) {
 		if err != nil || remaining != 0 {
 			t.Fatal("exact envelope budget", remaining, err)
 		}
-		data, err := batchCalldata([]selection{{Proof: verified}})
+		data, err := batchCalldata([]selection{{Proof: verified}}, ExecutionOptions{})
 		if err != nil {
 			t.Fatal(err)
 		}
 		decoded, err := bridge.BatchInputs(bridge.ExecuteMessagesMethod(), data)
-		if err != nil || len(decoded.Ranges) != 1 || len(decoded.Ranges[0].Envelopes) != 257 || !bytes.Equal(decoded.Ranges[0].Envelopes[256], p.Envelopes[256]) {
+		if err != nil || len(decoded.Ranges) != 1 || len(decoded.Ranges[0].Messages) != 257 || !bytes.Equal(decoded.Ranges[0].Messages[256].Payload, p.Envelopes[256][128:]) {
 			t.Fatal("atomic wide batch", err)
 		}
 		remaining = budget
@@ -172,7 +172,7 @@ func TestExecuteMessages(t *testing.T) {
 		p.Envelopes[256][223] ^= 1
 		remaining = budget
 		if _, err := r.verifySaved(fixture.Source, tree, &remaining); err == nil {
-			t.Fatal("changed fee accepted under original proof")
+			t.Fatal("changed message accepted under original proof")
 		}
 	})
 }

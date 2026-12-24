@@ -475,7 +475,7 @@ func TestValidatorOutbox(t *testing.T) {
 	if len(receipts) != 1 || receipts[0].Status != types.ReceiptStatusSuccessful {
 		t.Fatal("failed bridge transaction", receipts)
 	}
-	tree, err := imt.NewEpoch(capacity, common.Hash{})
+	tree, err := imt.NewEpoch(capacity)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -484,11 +484,11 @@ func TestValidatorOutbox(t *testing.T) {
 			continue
 		}
 		env, ids, raw, err := bridge.DecodeAppendLog(domain, log.Topics, log.Data)
-		if err != nil || env.SourceNonce != 0 || env.SourceFee.AmountWei.Cmp(big.NewInt(1)) != 0 {
+		if err != nil || env.SourceNonce != 0 || env.FeeVersion != 1 || env.FeeAmount.Cmp(big.NewInt(1)) != 0 {
 			t.Fatal("invalid append", err)
 		}
-		_, call, _, err := bridge.DecodeGeneric(domain, raw)
-		if err != nil || call.Target != target || call.TargetGasLimit != 50000 || !bytes.Equal(call.Data, payload) {
+		_, call, _, err := bridge.DecodeGeneric(domain, env.SourceNonce, raw)
+		if err != nil || call.Target != target || call.TargetGas != 50000 || !bytes.Equal(call.Data, payload) {
 			t.Fatal("wrong bridge message", err)
 		}
 		if err := tree.Append(ids.Leaf); err != nil {

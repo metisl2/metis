@@ -9,7 +9,7 @@ import { json } from "node:stream/consumers";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual, promisify } from "node:util";
-import { encodeEventTopics, parseAbi, toHex } from "viem";
+import { encodeFunctionData, encodeEventTopics, parseAbi, toHex } from "viem";
 import { createBridgeSite } from "./bridge-site.mjs";
 
 async function listen(t, server) {
@@ -175,11 +175,9 @@ test("recover the exact activation receipt after inclusion without submitting ag
     block = toHex(4, { size: 32 });
   const receiver = toHex(5, { size: 20 });
   const topics = encodeEventTopics({
-    abi: parseAbi([
-      "event ReceivePrepared(bytes32 indexed sourceDomain, bytes32 indexed acceptedID)",
-    ]),
-    eventName: "ReceivePrepared",
-    args: { sourceDomain: domain, acceptedID },
+    abi: parseAbi(["event GenericPrepared(bytes32 indexed domain)"]),
+    eventName: "GenericPrepared",
+    args: { domain },
   });
   const methods = [];
   const eth = await listen(
@@ -190,23 +188,34 @@ test("recover the exact activation receipt after inclusion without submitting ag
       const result =
         method === "eth_call"
           ? toHex(1, { size: 32 })
-          : method === "eth_getLogs" &&
-              params[0].address === receiver &&
-              isDeepStrictEqual(params[0].topics, topics)
-            ? [
-                {
-                  address: receiver,
-                  topics,
-                  data: "0x",
-                  blockHash: block,
-                  transactionHash: transaction,
-                  logIndex: "0x0",
-                  blockNumber: "0x10",
-                  transactionIndex: "0x0",
-                  removed: false,
-                },
-              ]
-            : [];
+          : method === "eth_getTransactionByHash"
+            ? {
+                hash: transaction,
+                blockHash: block,
+                to: receiver,
+                input: encodeFunctionData({
+                  abi: parseAbi(["function prepareGenericReceiving(uint64,bytes32)"]),
+                  functionName: "prepareGenericReceiving",
+                  args: [24n, acceptedID],
+                }),
+              }
+            : method === "eth_getLogs" &&
+                params[0].address === receiver &&
+                isDeepStrictEqual(params[0].topics, topics)
+              ? [
+                  {
+                    address: receiver,
+                    topics,
+                    data: "0x",
+                    blockHash: block,
+                    transactionHash: transaction,
+                    logIndex: "0x0",
+                    blockNumber: "0x10",
+                    transactionIndex: "0x0",
+                    removed: false,
+                  },
+                ]
+              : [];
       res.end(JSON.stringify({ jsonrpc: "2.0", id, result }));
     }),
   );
@@ -232,7 +241,19 @@ test("recover the exact activation receipt after inclusion without submitting ag
     transaction,
     block,
   });
-  assert.deepEqual(methods, ["eth_call", "eth_getLogs"]);
+  assert.deepEqual(methods, ["eth_call", "eth_getLogs", "eth_getTransactionByHash"]);
+  writeFileSync(
+    join(work, "asset-bootstrap.accepted.json"),
+    JSON.stringify({ height: 25, acceptedID }),
+  );
+  await assert.rejects(
+    promisify(execFile)(
+      process.execPath,
+      ["tools/bridge/enable-l1-receive.mjs", work, "asset-bootstrap"],
+      { cwd: fileURLToPath(new URL("../..", import.meta.url)) },
+    ),
+    /activation receipt is for another Accepted record/,
+  );
 });
 
 test("resume a settlement with accepted parts after interruption before finality inputs", async (t) => {
@@ -304,6 +325,7 @@ test("retry worker initialization after a failed tx init, then preserve the jour
       GenericBridge: {
         L1ChainID: 1,
         L1BridgeVersion: 1,
+        EpochCapacity: 4,
         L1OutboxInstanceID: toHex(5, { size: 32 }),
       },
     },
@@ -337,5 +359,6 @@ test "$(wc -l < "${attempts}")" -eq 2
   assert.equal(config.Domain.FirstNonce, 7);
   assert.equal(config.ProtocolVersion, 1);
   assert.equal(config.Source.BridgeVersion, 1);
+  assert.equal(config.EpochCapacity, 4);
   assert.equal(config.Source.OutboxInstanceId, toHex(5, { size: 32 }));
 });

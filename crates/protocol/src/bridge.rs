@@ -26,24 +26,14 @@ sol! {
         uint64 rootGlobalCount;
         bytes32 root;
     }
-    struct SourceFee {
-        uint64 feeVersion;
-        uint256 amountWei;
-        uint64 canonicalMessageBytes;
-        uint64 serviceGasUnits;
-    }
-    struct Envelope {
-        bytes32 sourceDomain;
-        uint64 sourceNonce;
+struct Envelope {
         address sourceSender;
         uint8 messageType;
-        SourceFee sourceFee;
         bytes payload;
     }
     struct AssetTransfer {
-        bytes32 assetId;
-        uint32 mappingVersion;
-        uint8 direction;
+        bytes32 mappingCommitment;
+
         uint256 amount;
         address recipient;
         address refundRecipient;
@@ -51,7 +41,7 @@ sol! {
     struct GenericCall {
         address target;
         bytes data;
-        uint64 targetGasLimit;
+        uint64 targetGas;
     }
 }
 
@@ -77,15 +67,7 @@ impl SourceDomain {
             "invalid tree capacity"
         );
         Ok(keccak256(
-            (
-                keccak256(b"METIS_TREE_ID_V1"),
-                self.hash()?,
-                self.outboxInstanceId,
-                self.bridgeVersion,
-                capacity,
-                TREE_DEPTH,
-            )
-                .abi_encode_params(),
+            (keccak256(b"METIS_TREE_ID_V1"), self.hash()?, capacity).abi_encode_params(),
         ))
     }
 }
@@ -111,7 +93,14 @@ impl RootIdentity {
             "invalid root identity"
         );
         Ok(keccak256(
-            (keccak256(b"METIS_ROOT_IDENTITY_V1"), self.clone()).abi_encode_params(),
+            (
+                keccak256(b"METIS_ROOT_IDENTITY_V1"),
+                self.sourceDomain,
+                self.epochCapacity,
+                self.rootGlobalCount,
+                self.root,
+            )
+                .abi_encode_params(),
         ))
     }
 }
@@ -119,12 +108,19 @@ impl RootIdentity {
 /// Verify the static object against an authenticated root and evidence.
 /// Tile encoding is independent of the on-chain root and source tree.
 pub fn root_ref_id(raw: &[u8], root: B256, evidence: B256) -> Result<B256> {
-    ensure!(raw.len() == 96, "invalid root reference width");
-    let (id, version, proof) = <(B256, u32, B256)>::abi_decode_validate(raw)?;
+    ensure!(raw.len() == 192, "invalid root reference width");
+    let (s, k, r, h, version, proof) =
+        <(B256, u64, u64, B256, u32, B256)>::abi_decode_validate(raw)?;
     ensure!(
-        id == root && proof == evidence && crate::TileFormatVersion(version) == TILE_V1,
+        (1..=1u64 << TREE_DEPTH).contains(&k)
+            && r > 0
+            && keccak256((keccak256(b"METIS_ROOT_IDENTITY_V1"), s, k, r, h).abi_encode_params())
+                == root
+            && proof == evidence
+            && crate::TileFormatVersion(version) == TILE_V1,
         "unapproved root reference"
     );
+
     Ok(keccak256(
         (keccak256(b"METIS_ROOT_REF_V1"), keccak256(raw)).abi_encode_params(),
     ))
@@ -136,94 +132,67 @@ pub struct Commitments {
     pub source_key: B256,
 }
 
-fn decode_envelope(source: &SourceDomain, raw: &[u8], kind: u8) -> Result<Envelope> {
-    let domain = source.hash()?;
-    let e = Envelope::abi_decode_validate(raw)?;
+fn decode_envelope(raw: &[u8], kind: u8) -> Result<Envelope> {
+    let e = Envelope::abi_decode_params_validate(raw)?;
     ensure!(
-        e.abi_encode() == raw
-            && e.sourceDomain == domain
-            && e.sourceSender != Address::ZERO
-            && e.messageType == kind,
+        e.abi_encode_params() == raw && e.sourceSender != Address::ZERO && e.messageType == kind,
         "invalid bridge envelope"
     );
     Ok(e)
 }
-
 pub fn decode_generic(
     source: &SourceDomain,
+    nonce: u64,
     raw: &[u8],
 ) -> Result<(Envelope, GenericCall, Commitments)> {
-    let e = decode_envelope(source, raw, 2)?;
-    let action = GenericCall::abi_decode_validate(&e.payload)?;
+    let e = decode_envelope(raw, 2)?;
+    let action = GenericCall::abi_decode_params_validate(&e.payload)?;
     ensure!(
-        action.abi_encode() == e.payload && action.target != Address::ZERO,
+        action.abi_encode_params() == e.payload
+            && action.target != Address::ZERO
+            && action.targetGas != 0,
         "invalid generic payload"
     );
-    ensure!(
-        source.direction != 0 || e.sourceFee.serviceGasUnits == action.targetGasLimit,
-        "invalid generic fee units"
-    );
-    let ids = commitments(&e, raw, source.direction)?;
+    let ids = commitments(&e, source.hash()?, nonce);
     Ok((e, action, ids))
 }
-
 pub fn decode_asset(
     source: &SourceDomain,
+    nonce: u64,
     raw: &[u8],
 ) -> Result<(Envelope, AssetTransfer, Commitments)> {
-    let e = decode_envelope(source, raw, 1)?;
-    let asset = AssetTransfer::abi_decode_validate(&e.payload)?;
+    let e = decode_envelope(raw, 1)?;
+    let a = AssetTransfer::abi_decode_params_validate(&e.payload)?;
     ensure!(
-        asset.abi_encode() == e.payload
-            && asset.direction == source.direction
-            && asset.assetId != B256::ZERO
-            && !asset.amount.is_zero()
-            && asset.recipient != Address::ZERO
-            && asset.refundRecipient != Address::ZERO,
+        a.abi_encode_params() == e.payload
+            && a.mappingCommitment != B256::ZERO
+            && !a.amount.is_zero()
+            && a.recipient != Address::ZERO
+            && a.refundRecipient != Address::ZERO,
         "invalid asset payload"
     );
-    let ids = commitments(&e, raw, source.direction)?;
-    Ok((e, asset, ids))
+    let ids = commitments(&e, source.hash()?, nonce);
+    Ok((e, a, ids))
 }
-
-fn commitments(e: &Envelope, raw: &[u8], direction: u8) -> Result<Commitments> {
-    let domain = e.sourceDomain;
-    ensure!(
-        match direction {
-            0 => e.sourceFee.canonicalMessageBytes == u64::try_from(raw.len())?,
-            1 => e.sourceFee.canonicalMessageBytes == 0 && e.sourceFee.serviceGasUnits == 0,
-            _ => anyhow::bail!("invalid bridge direction"),
-        },
-        "invalid bridge fee basis"
-    );
-    let payload = keccak256(
-        (
-            keccak256(b"METIS_MESSAGE_PAYLOAD_V1"),
-            e.sourceSender,
-            e.sourceFee.clone(),
-            &e.payload,
-        )
-            .abi_encode_params(),
-    );
-    // The validated uint8 enum and this unsigned ABI word have identical encodings.
+fn commitments(e: &Envelope, domain: B256, nonce: u64) -> Commitments {
     let message_id = keccak256(
         (
             keccak256(b"METIS_MESSAGE_ID_V1"),
             domain,
-            e.sourceNonce,
+            nonce,
+            e.sourceSender,
             u64::from(e.messageType),
-            payload,
+            &e.payload,
         )
             .abi_encode_params(),
     );
-    let leaf = keccak256((keccak256(b"METIS_IMT_LEAF_V1"), raw).abi_encode_params());
     let source_key =
         keccak256((keccak256(b"METIS_SOURCE_KEY_V1"), domain, e.sourceSender).abi_encode_params());
-    Ok(Commitments {
+    Commitments {
         message_id,
-        leaf,
+        leaf: message_id,
         source_key,
-    })
+    }
 }
 
 /// Independent EIP-7685 family emitted by the bridge-enabled system contract.
@@ -245,14 +214,20 @@ pub fn checkpoint(domain: B256, raw: &[u8]) -> Result<Option<Checkpoint>> {
         domain != B256::ZERO && raw[..32] == domain[..] && raw[64..88] == [0u8; 24],
         "invalid checkpoint identity or count"
     );
+    let count = u64::from_be_bytes(raw[88..].try_into()?);
+    let root = B256::from_slice(&raw[32..64]);
+    ensure!(
+        count != 0 || root == B256::ZERO,
+        "nonzero empty Outbox root"
+    );
     Ok(Some(Checkpoint {
         identity: domain,
-        root: B256::from_slice(&raw[32..64]),
-        count: u64::from_be_bytes(raw[88..].try_into()?),
+        root,
+        count,
     }))
 }
 
-/// Verify the contiguous leaves inside an authenticated depth-32 epoch.
+/// Verify the contiguous leaves inside an authenticated variable-depth epoch.
 pub fn verify_range(
     root: B256,
     count: u64,
@@ -269,7 +244,9 @@ pub fn verify_range(
         "invalid range extent"
     );
     let mut nodes = aux.iter();
-    for _ in 0..TREE_DEPTH {
+    let mut n = count;
+    while n > 1 {
+        let end = start + leaves.len() as u64;
         let mut write = 0;
         let mut read = 0;
         if start & 1 != 0 {
@@ -281,6 +258,11 @@ pub fn verify_range(
             write = 1;
         }
         while read < leaves.len() {
+            if read + 1 == leaves.len() && end == n {
+                leaves[write] = leaves[read];
+                write += 1;
+                break;
+            }
             let right = if read + 1 < leaves.len() {
                 leaves[read + 1]
             } else {
@@ -294,6 +276,7 @@ pub fn verify_range(
         }
         leaves.truncate(write);
         start >>= 1;
+        n = n.div_ceil(2);
     }
     ensure!(
         nodes.next().is_none() && leaves.as_slice() == [root],

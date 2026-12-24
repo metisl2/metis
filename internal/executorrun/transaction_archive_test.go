@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -21,6 +22,7 @@ import (
 	"github.com/ethereum/go-ethereum/accounts/abi"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
+	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/ethclient"
@@ -41,15 +43,15 @@ import (
 	"github.com/metisl2/metis/protocol"
 	"github.com/metisl2/metis/protocol/bridge"
 	metisrpc "github.com/metisl2/metis/rpc"
+	"github.com/metisl2/metis/sdk/bridgeclient"
 	"github.com/metisl2/metis/storage"
 	"github.com/metisl2/metis/txmanager"
 	"github.com/metisl2/metis/txpool"
 )
 
 var (
-	authenticatedRootsSelector = abimethod.Selector("authenticatedRoots(bytes32)")
+	authenticatedRootsSelector = abimethod.Selector("authenticatedRoots(uint64,bytes32)")
 	balanceOfSelector          = abimethod.Selector("balanceOf(address)")
-	totalEarnedETHSelector     = abimethod.Selector("totalEarnedETHWei()")
 )
 
 type auctionClock uint64
@@ -198,7 +200,7 @@ func TestProductionFeeBudget(t *testing.T) {
 // its development work key, submit it to the public pool at its parent, then
 // independently install the archived NORMAL and reconcile its actual state.
 func TestSignedBridgeArchive(t *testing.T) {
-	messageStatusSelector := [4]byte(crypto.Keccak256([]byte("messageStatus(bytes32)")))
+	messageStatusSelector := [4]byte(crypto.Keccak256([]byte("result(bytes32)")))
 	work := os.Getenv("METIS_EXECUTOR_ARCHIVE")
 	if work == "" {
 		t.Skip("requires a signed bridge archive")
@@ -334,7 +336,7 @@ func TestSignedBridgeArchive(t *testing.T) {
 		RPC: http.URL, JournalRoot: t.TempDir(), DispatcherArtifact: filepath.Join(contracts, "L2BridgeDispatcher.sol", "L2BridgeDispatcher.json"),
 		Domain:     txmanager.Domain{GenesisHeight: genesisHead.E, Genesis: genesisHead.ExecutionHash, ChainID: img.Execution.Config.ChainID, Sender: sender, FirstNonce: archived.Nonce()},
 		Source:     bridge.SourceDomain{SourceChainId: img.SourceAuthority().Chain.ChainID, SourceNetworkInstanceId: img.SourceAuthority().Genesis, TargetChainId: img.Execution.Config.ChainID, TargetNetworkInstanceId: manifest.Instance, OutboxInstanceId: manifest.GenericBridge.L1OutboxInstanceID, BridgeVersion: manifest.GenericBridge.L1BridgeVersion, Direction: bridge.EthereumToMetis},
-		Dispatcher: addresses.L2BridgeDispatcher, FeeLedger: addresses.L2FeeLedger,
+		Dispatcher: addresses.L2BridgeDispatcher, EpochCapacity: manifest.GenericBridge.EpochCapacity,
 		DispatcherCodeHash: crypto.Keccak256Hash(code), ProtocolVersion: open.ProtocolVersion,
 		KeystoreFile: keyFile, PasswordFile: passfile,
 	}
@@ -350,48 +352,45 @@ func TestSignedBridgeArchive(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	args, err := method.Inputs.Unpack(archived.Data()[4:])
+	batch, err := bridge.BatchInputs(*method, archived.Data())
 	if err != nil {
 		t.Fatal(err)
 	}
 	var raws [][]byte
-	var batch bridge.ExecutionBatch
-	mixed := step == "asset-deliver-l2" && method.Sig == bridge.ExecuteMessagesSignature
-	switch method.Sig {
-	case bridge.ExecuteMessagesSignature:
-		batch, err = bridge.BatchInputs(*method, archived.Data())
-		if err != nil {
-			t.Fatal(err)
-		}
-		starts, widths := []uint64{1, 3}, []int{2, 1}
-		epochs := []uint64{0, 1}
+	var nonces []uint64
+	mixed := step == "asset-deliver-l2" && len(batch.Ranges) > 1
+	if len(batch.Ranges) > 1 {
+		starts, widths, epochs := []uint64{1, 3}, []int{2, 1}, []uint64{0, 1}
 		if mixed {
 			starts, widths, epochs = []uint64{0, 1, 3}, []int{1, 1, 1}, []uint64{0, 1, 3}
 		}
-		if len(batch.Roots) != len(epochs) || len(batch.Ranges) != len(starts) {
-			t.Fatal("missing cross-epoch grouped roots or ranges")
+		if len(batch.Ranges) != len(starts) {
+			t.Fatal("missing cross-epoch ranges")
 		}
 		for i, part := range batch.Ranges {
-			if part.RootIndex != uint32(i) || batch.Roots[i].Identity.Epoch != epochs[i] || part.StartNonce != starts[i] || len(part.Envelopes) != widths[i] {
+			if (part.RootCount-1)/cfg.EpochCapacity != epochs[i] || part.StartNonce != starts[i] || len(part.Messages) != widths[i] {
 				t.Fatal("unexpected authenticated range", i, part.StartNonce)
 			}
 		}
-		for _, part := range batch.Ranges {
-			raws = append(raws, part.Envelopes...)
+	}
+	for _, part := range batch.Ranges {
+		for i, e := range part.Messages {
+			raw, err := e.Archive()
+			if err != nil {
+				t.Fatal(err)
+			}
+			raws = append(raws, raw)
+			nonces = append(nonces, part.StartNonce+uint64(i))
 		}
-	case scheduler.ExecuteSignature:
-		raws = [][]byte{args[2].([]byte)}
-	case scheduler.ExecuteRangeSignature:
-		raws = args[2].([][]byte)
-	default:
-		t.Fatal("unknown archived execution method")
 	}
 	raw := raws[0]
-	envelope, commitments, err := bridge.DecodeAppended(cfg.Source, raw)
+	envelope, _, err := bridge.DecodeMessage(cfg.Source, nonces[0], raw)
 	if err != nil {
 		t.Fatal(err)
 	}
-	w := worker{out: io.Discard, diagnostics: io.Discard, cfg: cfg, client: client, method: receiver.Methods[purpose], rangeMethod: receiver.Methods["executeRange"], batchMethod: receiver.Methods["executeMessages"]}
+	commitments := envelope.Commitments(envelope.SourceDomain, envelope.SourceNonce)
+	w := worker{out: io.Discard, diagnostics: io.Discard, cfg: cfg, client: client, batchMethod: *method}
+
 	initAccount := func(sc scheduler.Configuration) {
 		t.Helper()
 		b, err := json.Marshal(sc)
@@ -425,7 +424,7 @@ func TestSignedBridgeArchive(t *testing.T) {
 		return result.Big()
 	}
 	if envelope.MessageType == bridge.AssetTransferKind {
-		_, asset, _, err := bridge.DecodeAsset(cfg.Source, raw)
+		_, asset, _, err := bridge.DecodeAsset(cfg.Source, nonces[0], raw)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -494,7 +493,7 @@ func TestSignedBridgeArchive(t *testing.T) {
 		if err = executionLoop(ctx, io.Discard, io.Discard, faultFile, permitFile, time.Second, time.Minute, true); err != nil {
 			t.Fatal(err)
 		}
-		msg, _, err := bridge.DecodeMessage(cfg.Source, raw)
+		msg, _, err := bridge.DecodeMessage(cfg.Source, nonces[0], raw)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -536,30 +535,23 @@ func TestSignedBridgeArchive(t *testing.T) {
 	if err = executionLoop(ctx, io.Discard, io.Discard, cfgFileForPolicy, write("gas.json", scarceGas), time.Second, time.Minute, true); err != nil {
 		t.Fatal(err)
 	}
-	if method.Sig == bridge.ExecuteMessagesSignature {
-		proofType := receiver.Methods[purpose].Inputs[1:2]
-		values, err := proofType.Unpack(batch.Roots[0].AuthenticationEvidence)
-		if err != nil {
-			t.Fatal(err)
-		}
-		staleOrigin := abi.ConvertType(values[0], new(originProof)).(*originProof)
-		staleOrigin.OriginIdentity = common.HexToHash("0xdead")
-		batch.Roots[0].AuthenticationEvidence, err = proofType.Pack(staleOrigin)
-		if err != nil {
-			t.Fatal(err)
-		}
-		args[0] = batch
-	} else {
-		staleOrigin := abi.ConvertType(args[1], new(originProof)).(*originProof)
-		staleOrigin.OriginIdentity = common.HexToHash("0xdead")
-		args[1] = *staleOrigin
+	// ABI dynamic bytes may share the input backing array. Fault injection
+	// must leave the original signed request and its permission unchanged.
+	invalid, err := bridge.BatchInputs(*method, bytes.Clone(archived.Data()))
+	if err != nil {
+		t.Fatal(err)
 	}
-	repacked, err := method.Inputs.Pack(args...)
+	if len(invalid.Ranges[0].RootProof) < 32 {
+		t.Fatal("missing Applied root opening")
+	}
+	copy(invalid.Ranges[0].RootProof, common.HexToHash("0xdead").Bytes())
+	repacked, err := invalid.Calldata()
 	if err != nil {
 		t.Fatal(err)
 	}
 	stale := p
-	stale.Tasks = []scheduler.Task{{Call: scheduler.Prepared{To: cfg.Dispatcher, Data: append(method.ID[:4:4], repacked...)}}}
+	stale.Tasks = []scheduler.Task{{Call: scheduler.Prepared{To: cfg.Dispatcher, Data: repacked}}}
+
 	if err = executionLoop(ctx, io.Discard, io.Discard, cfgFileForPolicy, write("stale-origin.json", stale), time.Second, time.Minute, true); err != nil {
 		t.Fatal(err)
 	}
@@ -594,6 +586,102 @@ func TestSignedBridgeArchive(t *testing.T) {
 			cfg.Indexed.EthereumRPC = seqReference.ExecutionURL
 			cfg.Indexed.BeaconURL = seqReference.BeaconURL
 		}
+		t.Run("independent Applied wallet", func(t *testing.T) {
+			index, err := indexer.OpenReadOnly(indexDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = index.Close() }()
+			baseWallet := bridgeclient.Wallet{Network: img, Metis: client}
+			wallet := bridgeclient.AppliedClient{Wallet: baseWallet, Index: index, EnvelopeBytes: 1 << 20}
+			if cfg.Indexed.EthereumRPC != "" {
+				wallet.Ethereum, err = ethclient.DialContext(ctx, cfg.Indexed.EthereumRPC)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer wallet.Ethereum.Close()
+			}
+			var ranges []bridgeclient.Range
+			var want []common.Hash
+			source, err := cfg.Source.Hash()
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, part := range batch.Ranges {
+				ranges = append(ranges, bridgeclient.Range{StartNonce: part.StartNonce, Count: uint64(len(part.Messages))})
+				for j, e := range part.Messages {
+					want = append(want, e.Commitments(source, part.StartNonce+uint64(j)).MessageID)
+				}
+			}
+			terms := bridgeclient.Terms{Gas: archived.Gas(), MaxFeePerGas: archived.GasFeeCap(), MaxPriorityFeePerGas: archived.GasTipCap()}
+			plan, err := wallet.PrepareExecution(ctx, ranges, sender, terms, 0, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(plan.MessageIDs, want) || plan.Transaction.Nonce() != archived.Nonce() || !bytes.Equal(plan.Transaction.Data(), archived.Data()) || plan.DAFee == nil || plan.ExecutionBudget.Cmp(archived.Cost()) != 0 {
+				t.Fatal("unsigned wallet differs from signed worker execution", plan.MessageIDs, want)
+			}
+			t.Logf("verified %d messages across %d ranges, execution budget %s, DA fee %s", len(want), len(ranges), plan.ExecutionBudget, plan.DAFee)
+			requireRevert := func(err error, reason string) {
+				t.Helper()
+				selector := abimethod.Selector(reason)
+				var revert gethrpc.DataError
+				if !errors.As(err, &revert) || revert.ErrorData() != hexutil.Encode(selector[:]) {
+					t.Fatalf("expected exact %s, got %v", reason, err)
+				}
+			}
+			checkSelfFunded := func(a bridgeclient.ActionPlan, id common.Hash, payer common.Address) {
+				t.Helper()
+				if a.Approval || a.Quote != nil || a.Transaction == nil || a.Payer != payer || a.Block != plan.Block ||
+					!slices.Equal(a.MessageIDs, []common.Hash{id}) || a.Transaction.Value().Sign() != 0 ||
+					a.Transaction.To() == nil || *a.Transaction.To() != cfg.Dispatcher ||
+					a.DAFee == nil || a.DAFee.Sign() <= 0 || a.ExecutionBudget.Cmp(a.Transaction.Cost()) != 0 {
+					t.Fatal("self-funded transaction changed payer, debit or message", a)
+				}
+			}
+			if envelope.MessageType == bridge.AssetTransferKind {
+				// Before retirement only the original recipient can cancel.
+				_, err = wallet.PrepareCancellation(ctx, ranges[0], sender, terms)
+				requireRevert(err, "InvalidCancellation()")
+				cancel, err := wallet.PrepareCancellation(ctx, ranges[0], recipient, terms)
+				if token == addresses.L2NativeReserve {
+					// The dedicated METIS beneficiary has no gas money before
+					// delivery. The plan must fail until independently funded.
+					if prior.Sign() != 0 || err == nil || err.Error() != core.ErrInsufficientFunds.Error() || cancel.Transaction != nil {
+						t.Fatal("expected native beneficiary to fail Metis fee estimation before delivery", prior, err)
+					}
+					t.Logf("empty native beneficiary %s rejected at fee estimation", recipient)
+					return
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				checkSelfFunded(cancel, want[0], recipient)
+				expected, err := batch.Ranges[0].Cancellation()
+				if err != nil || !bytes.Equal(expected, cancel.Transaction.Data()) {
+					t.Fatal("wallet changed the original transfer when cancelling", err)
+				}
+				t.Logf("only recipient %s can cancel %s, DA fee %s", recipient, want[0], cancel.DAFee)
+			} else if len(ranges) == 2 {
+				// The original last approval updates a warm slot in the
+				// batch. Submitted alone it needs extra gas for a cold write.
+				last := ranges[1:]
+				_, err := wallet.PrepareExecution(ctx, last, sender, terms, 0, true)
+				requireRevert(err, "CallFailed()")
+				const raised = 160_000
+				retry, err := wallet.PrepareExecution(ctx, last, sender, terms, raised, true)
+				if err != nil {
+					t.Fatal(err)
+				}
+				checkSelfFunded(retry, want[len(want)-1], sender)
+				changed := bridge.ExecutionBatch{Ranges: batch.Ranges[1:], GasFloor: raised, RequireAll: true}
+				expected, err := changed.Calldata()
+				if err != nil || !bytes.Equal(expected, retry.Transaction.Data()) {
+					t.Fatal("self-funded retry changed proof, envelope or gas policy", err)
+				}
+				t.Logf("standalone approval at floor %d, DA fee %s", raised, retry.DAFee)
+			}
+		})
 		p.Tasks = nil
 		if envelope.MessageType == bridge.AssetTransferKind {
 			p.MaxMessages = uint64(len(raws))
@@ -762,93 +850,71 @@ func TestSignedBridgeArchive(t *testing.T) {
 			})
 		}
 	}
-	if cfg.Indexed != nil && (method.Sig == scheduler.ExecuteSignature || !mixed && len(batch.Ranges) == 2) {
-		// Use the single asset proof, or the last Generic range (nonce 3)
-		// beyond the first discovery page. Both batch selectors accept one leaf.
-		for _, selector := range []string{"executeRange", "executeMessages"} {
-			t.Run("prepared single "+selector, func(t *testing.T) {
-				check := func(err error) {
-					t.Helper()
-					if err != nil {
-						t.Fatal(err)
-					}
+	if cfg.Indexed != nil && (len(raws) == 1 || !mixed && len(batch.Ranges) == 2) {
+		// Exercise one leaf beyond the first discovery page through the same ABI.
+		t.Run("prepared single executeMessages", func(t *testing.T) {
+			check := func(err error) {
+				t.Helper()
+				if err != nil {
+					t.Fatal(err)
 				}
-				var root bridge.RootInput
-				var part bridge.MessageRange
-				var proof originProof
-				if len(batch.Ranges) == 2 {
-					root, part = batch.Roots[1], batch.Ranges[1]
-					part.RootIndex = 0
-					if len(root.AuthenticationEvidence) != 0 {
-						values, err := w.method.Inputs[1:2].Unpack(root.AuthenticationEvidence)
-						check(err)
-						proof = *abi.ConvertType(values[0], new(originProof)).(*originProof)
-					}
-				} else {
-					args, err := method.Inputs.Unpack(archived.Data()[4:])
-					check(err)
-					root.Identity = abi.ConvertType(args[0], new(bridge.RootTuple)).(*bridge.RootTuple).Identity()
-					proof = *abi.ConvertType(args[1], new(originProof)).(*originProof)
-					if proof.OriginIdentity != (common.Hash{}) {
-						root.AuthenticationEvidence, err = w.method.Inputs[1:2].Pack(proof)
-						check(err)
-					}
-					part = bridge.MessageRange{StartNonce: envelope.SourceNonce, Envelopes: raws, AuxiliaryHashes: args[3].([][32]byte)}
-				}
-				method := receiver.Methods[selector]
-				var data []byte
-				var err error
-				if selector == "executeRange" {
-					data, err = method.Inputs.Pack(root.Identity, proof, part.Envelopes, part.AuxiliaryHashes)
-				} else {
-					data, err = method.Inputs.Pack(bridge.ExecutionBatch{Roots: []bridge.RootInput{root}, Ranges: []bridge.MessageRange{part}})
-				}
-				check(err)
-				task := preparedPermit
-				task.Tasks = []scheduler.Task{{Call: scheduler.Prepared{To: cfg.Dispatcher, Data: append(method.ID, data...)}}}
-				sc, idx, permit := cfg, *cfg.Indexed, p
-				sc.JournalRoot, sc.Indexed = t.TempDir(), nil
-				idx.Queue, idx.ScanLimit = t.TempDir(), 1
-				initAccount(sc)
-				first, url := freshPool(t, false, nil)
-				sc.RPC = url
-				var diag bytes.Buffer
-				signer := worker{cfg: sc, permit: write("single-task.json", task), out: io.Discard, diagnostics: &diag}
-				check(signer.open(ctx))
-				signer.manager.Policy.Backoff = 0
-				_, view, err := signer.head(ctx)
-				check(err)
-				err = signer.prepared(ctx, signer.manager, view, archived.Nonce())
-				signer.client.Close()
-				check(errors.Join(err, signer.manager.Close()))
-				_, signed, _, err := first.PendingAccount(sender)
-				if err != nil || len(signed) != 1 {
-					t.Fatal("missing Prepared single", err, diag.String())
-				}
-				empty, url := freshPool(t, true, nil)
-				sc.RPC, sc.Indexed, permit.AllowRebroadcast = url, &idx, true
-				replay := worker{cfg: sc, permit: write("single-index.json", permit), out: io.Discard, diagnostics: io.Discard}
-				check(replay.open(ctx))
-				defer replay.client.Close()
-				defer func() { _ = replay.manager.Close() }()
-				replay.manager.Policy.Backoff = 0
-				n, err := replay.manager.Reconcile(ctx, view)
-				check(err)
-				check(replay.scan(ctx, replay.manager, view, n, nil, nil, time.Now()))
-				q, err := scheduler.OpenQueue(idx.Queue, sc.Domain)
-				check(err)
-				defer func() { _ = q.Close() }()
-				held, err := q.ReservedBatch(n)
-				if err != nil || len(held) != 1 || held[0].Due.Nonce != part.StartNonce || held[0].Domain != root.Identity.SourceDomain {
-					t.Fatal("lost journal position", part.StartNonce, held, err)
-				}
-				r, err := replay.manager.Record(n)
-				check(err)
-				if empty.PooledTransaction(signed[0].Hash()) == nil || len(r.Versions) != 1 || r.Versions[0].SigningAttempts != 1 || r.Versions[0].Attempts != 2 {
-					t.Fatal("missing exact replay", replay.recovery)
-				}
-			})
-		}
+			}
+			part := batch.Ranges[0]
+			if len(part.Messages) == 2 {
+				// The last epoch's approval has gas for an update only. Use
+				// the first, cold approval and add its right sibling to the
+				// left sibling already supplied for [1,3).
+				sibling := part.Messages[1].Commitments(envelope.SourceDomain, part.StartNonce+1).Leaf
+				part.Messages = part.Messages[:1]
+				part.AuxiliaryHashes = append(slices.Clone(part.AuxiliaryHashes), sibling)
+			}
+			data, err := (bridge.ExecutionBatch{Ranges: []bridge.MessageRange{part}}).Calldata()
+			check(err)
+			task := preparedPermit
+			task.Tasks = []scheduler.Task{{Call: scheduler.Prepared{To: cfg.Dispatcher, Data: data}}}
+
+			sc, idx, permit := cfg, *cfg.Indexed, p
+			sc.JournalRoot, sc.Indexed = t.TempDir(), nil
+			idx.Queue, idx.ScanLimit = t.TempDir(), 1
+			initAccount(sc)
+			first, url := freshPool(t, false, nil)
+			sc.RPC = url
+			var diag bytes.Buffer
+			signer := worker{cfg: sc, permit: write("single-task.json", task), out: io.Discard, diagnostics: &diag}
+			check(signer.open(ctx))
+			signer.manager.Policy.Backoff = 0
+			_, view, err := signer.head(ctx)
+			check(err)
+			err = signer.prepared(ctx, signer.manager, view, archived.Nonce())
+			signer.client.Close()
+			check(errors.Join(err, signer.manager.Close()))
+			_, signed, _, err := first.PendingAccount(sender)
+			if err != nil || len(signed) != 1 {
+				t.Fatal("missing Prepared single", err, diag.String())
+			}
+			empty, url := freshPool(t, true, nil)
+			sc.RPC, sc.Indexed, permit.AllowRebroadcast = url, &idx, true
+			replay := worker{cfg: sc, permit: write("single-index.json", permit), out: io.Discard, diagnostics: io.Discard}
+			check(replay.open(ctx))
+			defer replay.client.Close()
+			defer func() { _ = replay.manager.Close() }()
+			replay.manager.Policy.Backoff = 0
+			n, err := replay.manager.Reconcile(ctx, view)
+			check(err)
+			check(replay.scan(ctx, replay.manager, view, n, nil, nil, time.Now()))
+			q, err := scheduler.OpenQueue(idx.Queue, sc.Domain)
+			check(err)
+			defer func() { _ = q.Close() }()
+			held, err := q.ReservedBatch(n)
+			if err != nil || len(held) != 1 || held[0].Due.Nonce != part.StartNonce || held[0].Domain != envelope.SourceDomain {
+				t.Fatal("lost journal position", part.StartNonce, held, err)
+			}
+			r, err := replay.manager.Record(n)
+			check(err)
+			if empty.PooledTransaction(signed[0].Hash()) == nil || len(r.Versions) != 1 || r.Versions[0].SigningAttempts != 1 || r.Versions[0].Attempts != 2 {
+				t.Fatal("missing exact replay", replay.recovery)
+			}
+		})
 	}
 	if cfg.Indexed != nil && len(raws) == 1 {
 		if envelope.MessageType == bridge.AssetTransferKind {
@@ -1147,7 +1213,7 @@ func TestSignedBridgeArchive(t *testing.T) {
 					return drop, drop
 				})
 				sc.RPC = url
-				verifyDisabledRecovery(t, sc, permit, img, history, delivery, &archived, raws, tc.broadcast, tc.disabled, original)
+				verifyDisabledRecovery(t, sc, permit, img, history, delivery, &archived, raws, nonces, tc.broadcast, tc.disabled, original)
 			})
 		}
 	}
@@ -1425,7 +1491,7 @@ func TestSignedBridgeArchive(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				_, _, waiting, err := bridge.DecodeGeneric(cfg.Source, raw)
+				_, _, waiting, err := bridge.DecodeGeneric(cfg.Source, 0, raw)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -1506,15 +1572,12 @@ func TestSignedBridgeArchive(t *testing.T) {
 				if err != nil || stop.Reason != "NoExecutableTarget" || stop.Message != waitingID || stop.Block != node.Head().ExecutionHash || stop.BlockTime-stop.FirstObserved != uint64(*idx.NoCodeWaitSeconds) {
 					t.Fatal("missing pinned local stop", stop, err)
 				}
-				outcome, err := w.readWord(ctx, cfg.Dispatcher, messageStatusSelector, waitingID[:], stop.Block)
-				if err != nil || outcome != (common.Hash{}) {
+				outcome, err := w.dispatcherAt(stop.Block).MessageStatus(ctx, waitingID)
+				if err != nil || outcome != bridge.StatusNone {
 					t.Fatal("stopped Generic consumed", outcome, err)
 				}
-				earned, err := w.readWord(ctx, cfg.FeeLedger, totalEarnedETHSelector, nil, stop.Block)
-				if err != nil || earned != (common.Hash{}) {
-					t.Fatal("unexpected fees at pre-delivery head", earned, err)
-				}
 			}
+
 			_, ready, _, err := splitPool.PendingAccount(sender)
 			if err != nil || len(ready) != 1 {
 				t.Fatal("wrong number of submissions after splitting", bound, err)
@@ -1528,7 +1591,7 @@ func TestSignedBridgeArchive(t *testing.T) {
 				t.Fatal("wrong prefix after splitting", bound, err)
 			}
 			for i, msg := range messages {
-				_, source, err := bridge.DecodeAppended(cfg.Source, raws[i])
+				_, source, err := bridge.DecodeAppended(cfg.Source, nonces[i], raws[i])
 				if err != nil || msg.ID != source.MessageID {
 					t.Fatal("different source message after splitting", bound, i, err)
 				}
@@ -1603,7 +1666,7 @@ func TestSignedBridgeArchive(t *testing.T) {
 			check(e)
 			indexed, e := x.Envelope(domain, 0)
 			check(errors.Join(e, x.Close()))
-			_, original, e := bridge.DecodeAppended(sc.Source, indexed)
+			_, original, e := bridge.DecodeAppended(sc.Source, 0, indexed)
 			check(e)
 			rows[0].ProposedMessage = original.MessageID
 			rows[0].ProposedMessage[0] ^= 1
@@ -1665,7 +1728,7 @@ func TestSignedBridgeArchive(t *testing.T) {
 		if restartNode != node {
 			// Only the publicly settled member is an asset. Neither replay nor
 			// replacement should query its route for principal reserves.
-			routeCall := []byte(hexutil.Encode(append(checkedRouteSelector[:], envelope.Payload...)))
+			routeCall := []byte(hexutil.Encode(bridge.RouteCall(envelope.Asset.MappingCommitment)))
 			handler = stdhttp.HandlerFunc(func(out stdhttp.ResponseWriter, req *stdhttp.Request) {
 				body, err := io.ReadAll(req.Body)
 				if err != nil {
@@ -1769,7 +1832,7 @@ func TestSignedBridgeArchive(t *testing.T) {
 				t.Fatal("replacement did not preserve the complete batch", err)
 			}
 			for i, raw := range raws {
-				_, commit, err := bridge.DecodeAppended(cfg.Source, raw)
+				_, commit, err := bridge.DecodeAppended(cfg.Source, nonces[i], raw)
 				if err != nil || replaced[i].ID != commit.MessageID {
 					t.Fatal("changed frozen message", i, err)
 				}
@@ -1860,13 +1923,14 @@ func TestSignedBridgeArchive(t *testing.T) {
 	}
 	verifyWithdrawn(workerReceipt.DAFee)
 	// The mixed archive's first message succeeded in the public transaction.
-	// The later worker receipt includes its outcome but earns no second fee.
-	workerCredit := func(i int, env bridge.Envelope) string {
+	// A competing public delivery leaves the worker no outcome for that ID.
+	workerAttribution := func(i int) bridge.MessageStatus {
 		if workerIndex == 1 && i == 0 {
-			return "0"
+			return bridge.StatusNone
 		}
-		return env.SourceFee.AmountWei.String()
+		return bridge.StatusSucceeded
 	}
+
 	if cfg.Indexed != nil {
 		outage.Indexed.ScanLimit = cfg.Indexed.ScanLimit
 		scanOutage(t, true, false)
@@ -1885,12 +1949,12 @@ func TestSignedBridgeArchive(t *testing.T) {
 			}
 			executionFee := new(big.Int).Sub(workerReceipt.TotalNetworkFee, workerReceipt.DAFee)
 			for i, raw := range raws {
-				env, id, err := bridge.DecodeAppended(cfg.Source, raw)
+				_, id, err := bridge.DecodeAppended(cfg.Source, nonces[i], raw)
 				check(err)
-				earned := workerCredit(i, env)
+				attributed := workerAttribution(i)
 				settled, err := q.Settled(archived.Hash(), id.MessageID)
-				if err != nil || settled.Block != workerReceipt.Receipt.BlockHash || settled.ExecutionFeeWei != executionFee.String() || settled.DAFeeWei != workerReceipt.DAFee.String() || settled.EarnedWei != earned {
-					t.Fatal("missing indexed receipt", env.SourceNonce, settled, err)
+				if err != nil || settled.Block != workerReceipt.Receipt.BlockHash || settled.ExecutionFeeWei != executionFee.String() || settled.DAFeeWei != workerReceipt.DAFee.String() || settled.Attributed != attributed {
+					t.Fatal("missing indexed receipt", nonces[i], settled, err)
 				}
 			}
 		}
@@ -1942,7 +2006,7 @@ func TestSignedBridgeArchive(t *testing.T) {
 
 			// Restart without the old source. The observation-only coordinator
 			// stops just after the new reservation, before signing.
-			idx.AdditionalSources = nil
+
 			journal, err := txmanager.ReadOnly(outage.JournalRoot, outage.Domain)
 			check(err)
 			defer func() { _ = journal.Close() }()
@@ -1979,7 +2043,7 @@ func TestSignedBridgeArchive(t *testing.T) {
 				t.Fatal("lost disabled source retry", retry)
 			}
 		})
-		t.Run("rebuild after removing additional source", func(t *testing.T) {
+		t.Run("rebuild settled outcomes after changing approved source", func(t *testing.T) {
 			check := func(err error) {
 				t.Helper()
 				if err != nil {
@@ -1990,8 +2054,7 @@ func TestSignedBridgeArchive(t *testing.T) {
 			observer.cfg, observer.permit = outage, ""
 			idx := *outage.Indexed
 			observer.cfg.Indexed = &idx
-			observer.cfg.Source.OutboxInstanceId[0] ^= 1
-			idx.AdditionalSources = []bridge.SourceDomain{cfg.Source}
+
 			idx.ScanLimit = 1
 			journal, err := txmanager.ReadOnly(outage.JournalRoot, outage.Domain)
 			check(err)
@@ -2012,13 +2075,13 @@ func TestSignedBridgeArchive(t *testing.T) {
 			rebuild()
 			// A new queue must import the same signed batch without granting
 			// the removed stream permission to replay its old transaction.
-			idx.AdditionalSources = nil
+			observer.cfg.Source.OutboxInstanceId[0] ^= 1
 			observer.permit = pFile
 			if _, _, err := observer.decodeIndexedCall(&archived, record.Intent.Messages); !errors.Is(err, txmanager.ErrBusy) {
 				t.Fatal("disabled source still eligible for delivery", err)
 			}
 			if _, err := observer.receipt(ctx, journal, archived.Nonce()); err != nil {
-				t.Error("could not allocate earned fees for the disabled source", err)
+				t.Error("could not reconstruct outcomes for the disabled source", err)
 			}
 			rebuild()
 		})
@@ -2045,7 +2108,7 @@ func TestSignedBridgeArchive(t *testing.T) {
 	if cfg.Indexed != nil {
 		future := time.Now().Add(10 * time.Second)
 		if err = w.scan(ctx, m, view, cursor, reconcileErr, nil, future); !errors.Is(err, txmanager.ErrUnknownNonce) {
-			t.Fatal("expected frozen account, while still reconciling earned fee", err)
+			t.Fatal("expected frozen account, while still reconciling actual network fees", err)
 		}
 		d, err := cfg.Source.Hash()
 		if err != nil {
@@ -2123,7 +2186,7 @@ func TestSignedBridgeArchive(t *testing.T) {
 						raw, e := x.Envelope(d, held.Nonce)
 						check(e)
 						check(x.Close())
-						_, commit, e := bridge.DecodeAppended(cfg.Source, raw)
+						_, commit, e := bridge.DecodeAppended(cfg.Source, held.Nonce, raw)
 						check(e)
 						held.ProposedMessage = commit.MessageID
 						if mode == "wrong proposal" {
@@ -2163,7 +2226,7 @@ func TestSignedBridgeArchive(t *testing.T) {
 						}
 						return
 					}
-					if e != nil || settled.Block != view.Block.Hash() || settled.Status != bridge.StatusSucceeded || settled.EarnedWei != workerCredit(0, envelope) {
+					if e != nil || settled.Block != view.Block.Hash() || settled.Status != bridge.StatusSucceeded || settled.Attributed != workerAttribution(0) {
 						t.Fatal("unbound row starved included receipt", settled, e)
 					}
 				})
@@ -2183,7 +2246,7 @@ func TestSignedBridgeArchive(t *testing.T) {
 				defer func() { _ = journal.Close() }()
 				observer := w
 				observer.manager = journal
-				last, lastID, err := bridge.DecodeAppended(cfg.Source, raws[2])
+				_, lastID, err := bridge.DecodeAppended(cfg.Source, nonces[2], raws[2])
 				check(err)
 				idx, permit := *cfg.Indexed, p
 				idx.Queue, idx.ScanLimit = t.TempDir(), 2
@@ -2198,7 +2261,7 @@ func TestSignedBridgeArchive(t *testing.T) {
 				later := future.Add(time.Hour)
 				check(q.Update(d, rows[0], &later, nil, nil))
 				prior := archived.Nonce()
-				check(q.Update(d, rows[last.SourceNonce], &future, &prior, nil))
+				check(q.Update(d, rows[nonces[2]], &future, &prior, nil))
 				check(q.Close())
 				// Model the first two messages as still executable. The third
 				// retains its real inclusion and durable account report.
@@ -2215,7 +2278,7 @@ func TestSignedBridgeArchive(t *testing.T) {
 							return
 						}
 						out.Header().Set("Content-Type", "application/json")
-						_, _ = fmt.Fprintf(out, `{"jsonrpc":"2.0","id":%s,"result":%q}`, call.ID, common.Hash{}.Hex())
+						_, _ = fmt.Fprintf(out, `{"jsonrpc":"2.0","id":%s,"result":%q}`, call.ID, hexutil.Encode(make([]byte, 64)))
 						return
 					}
 					req.Body = io.NopCloser(bytes.NewReader(body))
@@ -2233,7 +2296,7 @@ func TestSignedBridgeArchive(t *testing.T) {
 				check(err)
 				defer func() { _ = q.Close() }()
 				settled, err := q.Settled(archived.Hash(), lastID.MessageID)
-				if err != nil || settled.Block != view.Block.Hash() || settled.EarnedWei != last.SourceFee.AmountWei.String() {
+				if err != nil || settled.Block != view.Block.Hash() || settled.Attributed != workerAttribution(2) {
 					t.Fatal("capped batch starved receipt", settled, err)
 				}
 				rows, err = q.Ready(d, future.Add(time.Duration(idx.RetrySeconds)*time.Second), 4)
@@ -2259,28 +2322,28 @@ func TestSignedBridgeArchive(t *testing.T) {
 				record, e := m.Record(archived.Nonce())
 				check(e)
 				frozen := record.Intent.Messages[:2]
-				request := bridge.ExecutionBatch{Roots: batch.Roots[:1], Ranges: batch.Ranges[:1]}
+				request := bridge.ExecutionBatch{Ranges: batch.Ranges[:1]}
 				if single {
 					frozen = record.Intent.Messages[2:]
 					part := batch.Ranges[1]
-					part.RootIndex = 0
-					request = bridge.ExecutionBatch{Roots: batch.Roots[1:], Ranges: []bridge.MessageRange{part}}
+
+					request = bridge.ExecutionBatch{Ranges: []bridge.MessageRange{part}}
 				}
-				data, e := method.Inputs.Pack(request)
+				data, e := request.Calldata()
 				check(e)
 				next := archived.Nonce() + 1
-				tx := types.NewTx(&types.DynamicFeeTx{Nonce: next, ChainID: cfg.Domain.ChainID, To: &cfg.Dispatcher, Data: append(method.ID, data...)})
+				tx := types.NewTx(&types.DynamicFeeTx{Nonce: next, ChainID: cfg.Domain.ChainID, To: &cfg.Dispatcher, Data: data})
 				wire, e := tx.MarshalBinary()
 				check(e)
 				pending := txmanager.Record{Intent: txmanager.Intent{Messages: frozen}, Versions: []txmanager.Version{{Unsigned: wire}}}
-				last, lastID, e := bridge.DecodeAppended(cfg.Source, raws[2])
+				_, lastID, e := bridge.DecodeAppended(cfg.Source, nonces[2], raws[2])
 				check(e)
 				x, e := indexer.Open(idx.Directory)
 				check(e)
 				defer func() { _ = x.Close() }()
 				q, e := scheduler.OpenQueue(idx.Queue, cfg.Domain)
 				check(e)
-				check(q.Discover(d, last.SourceNonce+1, last.SourceNonce+1, future))
+				check(q.Discover(d, nonces[2]+1, nonces[2]+1, future))
 				rows, e := q.Ready(d, future, 8)
 				check(e)
 				later := future.Add(time.Hour)
@@ -2289,12 +2352,12 @@ func TestSignedBridgeArchive(t *testing.T) {
 				if single {
 					// During a single-message retry delay, page past unbound
 					// position 0 to settle the earlier receipt at position 1.
-					check(q.Reserve([]scheduler.Reservation{{Domain: d, Due: rows[last.SourceNonce]}}, later, next))
+					check(q.Reserve([]scheduler.Reservation{{Domain: d, Due: rows[nonces[2]]}}, later, next))
 					check(q.Update(d, rows[envelope.SourceNonce], &future, &prior, nil))
 				} else {
 					// The first binding is not due when recovery takes ownership.
 					check(q.Update(d, rows[envelope.SourceNonce], &later, &prior, nil))
-					check(q.Update(d, rows[last.SourceNonce], &future, &prior, nil))
+					check(q.Update(d, rows[nonces[2]], &future, &prior, nil))
 					want = append(want, lastID.MessageID)
 				}
 				schedule := func() error {
@@ -2452,7 +2515,7 @@ func TestSignedBridgeArchive(t *testing.T) {
 			}
 			settled, err := q.Settled(archived.Hash(), commitments.MessageID)
 			_ = q.Close()
-			if err != nil || settled.Status != bridge.StatusSucceeded || settled.EarnedWei != workerCredit(0, envelope) {
+			if err != nil || settled.Status != bridge.StatusSucceeded || settled.Attributed != workerAttribution(0) {
 				t.Fatal("missing receipt for rediscovered signed message", settled, err)
 			}
 			executionFee := new(big.Int).Sub(workerReceipt.TotalNetworkFee, workerReceipt.DAFee)
@@ -2503,8 +2566,7 @@ func TestSignedBridgeArchive(t *testing.T) {
 	var result struct {
 		Record         txmanager.Record
 		Statuses       map[common.Hash]bridge.MessageStatus
-		MessageEarned  map[common.Hash]*big.Int
-		EarnedWei      *big.Int
+		Attributed     map[common.Hash]bridge.MessageStatus
 		NetworkReceipt *metisrpc.FeeReceipt
 	}
 	if err = json.Unmarshal(buf.Bytes(), &result); err != nil {
@@ -2548,37 +2610,22 @@ func TestSignedBridgeArchive(t *testing.T) {
 		t.Fatal("canonical inclusion or fee mismatch")
 	}
 	id := result.Record.Intent.Messages[0]
-	total := new(big.Int)
 	for i, canonical := range raws {
-		env, commit, err := bridge.DecodeAppended(cfg.Source, canonical)
+		env, commit, err := bridge.DecodeAppended(cfg.Source, nonces[i], canonical)
 		if err != nil {
 			t.Fatal(err)
 		}
-		want := bridge.StatusSucceeded
 		if mixed && ((i == 0 && env.MessageType != bridge.AssetTransferKind) || (i > 0 && env.MessageType != bridge.GenericCallKind)) {
 			t.Fatal("wrong action type in mixed transaction", i)
 		}
-		if i == 1 && !mixed || i == 2 && mixed {
-			want = bridge.StatusFailed
+		if result.Record.Intent.Messages[i] != commit.MessageID || result.Statuses[commit.MessageID] != bridge.StatusSucceeded || result.Attributed[commit.MessageID] != workerAttribution(i) {
+			t.Fatal("incorrect settlement or transaction attribution", commit.MessageID)
 		}
-		if result.Record.Intent.Messages[i] != commit.MessageID || result.Statuses[commit.MessageID] != want {
-			t.Fatal("incorrect individual settlement", commit.MessageID)
-		}
-		amount := result.MessageEarned[commit.MessageID]
-		if workerIndex == 1 && i == 0 {
-			if !mixed || amount != nil {
-				t.Fatal("worker credited for the public asset delivery", commit.MessageID)
-			}
-			continue
-		}
-		if amount == nil || amount.Cmp(env.SourceFee.AmountWei) != 0 {
-			t.Fatal("wrong source fee credited for worker delivery", commit.MessageID, amount)
-		}
-		total.Add(total, env.SourceFee.AmountWei)
 	}
-	if commitments.MessageID != id || result.EarnedWei.Cmp(total) != 0 || result.Statuses[id] != bridge.StatusSucceeded || len(receipts[workerIndex+1].Receipt.Logs) != 0 {
-		t.Fatal("source fee, actual outcome or duplicate earn mismatch")
+	if commitments.MessageID != id || len(receipts[workerIndex+1].Receipt.Logs) != 0 {
+		t.Fatal("wrong message or duplicate execution")
 	}
+
 	if principal != nil {
 		after := balance(view.Block.Hash())
 		if new(big.Int).Sub(after, prior).Cmp(principal) != 0 {
@@ -2586,7 +2633,7 @@ func TestSignedBridgeArchive(t *testing.T) {
 		}
 		t.Logf("recipient=%s initial=%s final=%s principal=%s", recipient, prior, after, principal)
 	}
-	t.Logf("H%d/E%d tx=%s message=%s status=%d batch-earn=%s execution-fee=%s DA-fee=%s", height, view.Block.Number.Uint64(), archived.Hash(), id, result.Statuses[id], result.EarnedWei, result.Record.Included.ExecutionFee, workerReceipt.DAFee)
+	t.Logf("H%d/E%d tx=%s message=%s status=%d execution-fee=%s DA-fee=%s", height, view.Block.Number.Uint64(), archived.Hash(), id, result.Statuses[id], result.Record.Included.ExecutionFee, workerReceipt.DAFee)
 }
 
 func archiveWriter(t *testing.T) func(string, any) string {

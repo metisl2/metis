@@ -94,10 +94,8 @@ func (s Store) verifyImmutable(ctx context.Context, key string, data []byte, wri
 }
 
 const (
-	rootObjectPath     = "v1/roots/%s/root.bin"
 	rootRefObjectPath  = "v1/rootrefs/%s.bin"
-	evidenceObjectPath = "v1/root-evidence/%s/%s.bin"
-	acceptedObjectPath = "v1/accepted/%s/record.bin"
+	evidenceObjectPath = "v1/root-evidence/%s.bin"
 )
 
 type Manifest struct {
@@ -108,10 +106,6 @@ type Manifest struct {
 	RootIdentity      common.Hash                `json:"rootIdentity"`
 	Evidence          common.Hash                `json:"evidence"`
 	RootRef           common.Hash                `json:"rootRef"`
-}
-
-func (m Manifest) refBytes() []byte {
-	return imt.RootRefBytes(m.RootIdentity, m.TileFormatVersion, m.Evidence)
 }
 
 type catalogHead struct {
@@ -288,7 +282,15 @@ func livePath(m Manifest) string {
 
 // Reusing an acknowledged upload must never recreate a lost object.
 func (s Store) verifyLiveRef(ctx context.Context, m Manifest) error {
-	return s.verifyImmutable(ctx, fmt.Sprintf(rootRefObjectPath, m.RootRef), m.refBytes(), nil)
+	key := fmt.Sprintf(rootRefObjectPath, m.RootRef)
+	ref, _, err := s.read(ctx, key, imt.RootRefSize)
+	if err != nil {
+		return fmt.Errorf("read acknowledged RootRef %s: %w", key, err)
+	}
+	if len(ref) != imt.RootRefSize || tagged("ROOT_REF", ref) != m.RootRef {
+		return fmt.Errorf("invalid acknowledged RootRef %s", key)
+	}
+	return nil
 }
 
 func (s Store) publishLive(ctx context.Context, ledger *pebble.DB, m Manifest, canonical func() error) error {

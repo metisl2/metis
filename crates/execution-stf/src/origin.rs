@@ -153,7 +153,7 @@ mod tests {
         ] {
             let sample: OriginInterval = serde_json::from_str(raw)?;
             let p = sample.public;
-            assert_eq!((p.execution_gas, p.state_gas), (92_749, 97_920));
+            assert_eq!((p.execution_gas, p.state_gas), (91_694, 97_920));
             assert_eq!(execute(network(), p.context.clone(), sample.witness)?, p);
         }
         Ok(())

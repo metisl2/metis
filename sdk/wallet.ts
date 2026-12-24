@@ -8,12 +8,10 @@ import {
   isAddress,
   isHash,
   maxUint64,
-  keccak256,
   parseAbi,
   parseAbiItem,
   parseAbiParameters,
   serializeTransaction,
-  stringToHex,
   zeroHash,
   toEventSelector,
   zeroAddress,
@@ -33,33 +31,33 @@ import {
   isTerminal,
   type MessageStatus,
   messageIdentity,
-  genericKind,
+  envelopeType,
 } from "./bridge.ts";
 
 export type Direction = "e2m" | "m2e";
 export type BridgeTx = { to: Address; value: bigint; data: Hex };
 
-const outboxABI = parseAbi([
-  "struct Fee {uint64 feeVersion; uint256 amountWei; uint64 canonicalMessageBytes; uint64 serviceGasUnits;}",
-  "function quoteAssetFee(bytes32 asset,uint32 version) view returns (bytes32 domain,bytes32 mappingCommitment,Fee fee)",
+export const outboxABI = parseAbi([
+  "struct Asset {bytes32 mappingCommitment; uint256 amount; address recipient; address refundRecipient;}",
+  "function quoteAsset(Asset asset) view returns (bytes32,uint64,uint256,uint256,address,address,uint8,bool)",
   "function maxTargetGas() view returns (uint64)",
   "function maxDataBytes() view returns (uint64)",
-  "function sendingPaused() view returns (bool)",
-  "function sendAsset(bytes32 asset,uint32 version,uint256 amount,address recipient,address refundRecipient,bytes32 expectedDomain,uint64 expectedVersion) payable returns (bytes32)",
-  "function quoteGenericFee(address target,bytes data,uint64 gasLimit) view returns (bytes32 domain,uint256 fee,uint64 version,uint64 canonicalMessageBytes,uint64 serviceGasUnits)",
-  "function sendGeneric(address target,bytes data,uint64 gasLimit,bytes32 expectedDomain,uint64 expectedVersion) payable returns (bytes32)",
+  "function paused() view returns (bool)",
+  "function debit(bytes32 id) view returns (uint8)",
+  "function sendRoute(bytes32 domain,bytes32 commitment) view returns (uint8,uint64)",
+  "function sendAsset(Asset asset,bytes32 expectedDomain,uint64 expectedVersion) payable returns (bytes32)",
+  "function quoteGeneric(uint64 targetGas,uint256 dataLength) view returns (bytes32,uint64,uint256,bool,bool)",
+  "function sendGeneric(address target,bytes data,uint64 targetGas,bytes32 expectedDomain,uint64 expectedVersion) payable returns (bytes32)",
 ]);
 export const assetRouteABI = parseAbi([
-  "struct Route {bytes32 commitment; address token; address adapter; uint8 directions; address l1Escrow; uint8 assetType;}",
-  "function route(bytes32 asset,uint32 version) view returns (Route)",
-  "function checkedRoute((bytes32 assetId,uint32 mappingVersion,uint8 direction,uint256 amount,address recipient,address refundRecipient) asset) view returns (Route)",
+  "function route(bytes32 commitment) view returns (address l1Token,address l2Asset,uint8 kind,uint8 decimals,uint32 generation,uint8 directions)",
 ]);
 export const messageAppended = parseAbiItem(
-  "event MessageAppended(bytes32 indexed messageID,bytes32 indexed sourceDomain,uint64 indexed sourceNonce,bytes envelope)",
+  "event MessageAppended(bytes32 indexed messageID,uint64 indexed nonce,address indexed sourceSender,uint8 messageType,bytes payload,uint64 feeVersion,uint256 feeAmount)",
 );
 const appendedTopic = toEventSelector(messageAppended);
-const nativeETH = 2,
-  nativeMETIS = 3;
+const nativeETH = 1,
+  nativeMETIS = 2;
 
 export function isNativePrincipal(direction: Direction, assetType: number) {
   return assetType === (direction === "e2m" ? nativeETH : nativeMETIS);
@@ -69,7 +67,7 @@ export async function readSendingPaused(client: PublicClient, address: Address, 
   return client.readContract({
     address,
     abi: outboxABI,
-    functionName: "sendingPaused",
+    functionName: "paused",
     blockHash,
     requireCanonical: true,
   });
@@ -81,126 +79,105 @@ export async function prepareAssetSend(
     direction: Direction;
     outbox: Address;
     registry: Address;
-    escrow?: Address;
-    account?: Address;
-    assetId: Hash;
-    mappingVersion: number;
+    escrow: Address;
+    account: Address;
+    domain: Hash;
+    mappingCommitment: Hash;
     amount: bigint;
     recipient: Address;
     refundRecipient: Address;
   },
 ) {
+  const { mappingCommitment, amount, recipient, refundRecipient } = input;
   if (
-    input.amount <= 0n ||
-    input.recipient === zeroAddress ||
-    input.refundRecipient === zeroAddress
+    amount <= 0n ||
+    recipient === zeroAddress ||
+    refundRecipient === zeroAddress ||
+    mappingCommitment === zeroHash
   )
-    throw Error("positive principal and nonzero recipients required");
-  const args = [input.assetId, input.mappingVersion] as const;
+    throw Error("positive principal, mapping and nonzero recipients required");
+  const asset = { mappingCommitment, amount, recipient, refundRecipient };
   const inbound = input.direction === "e2m";
-  const head = await client.getBlock();
-  const fixed = { blockHash: head.hash, requireCanonical: true } as const;
-  const [[domain, mappingCommitment, quote], route, paused] = await Promise.all([
+  const fixed = { blockHash: (await client.getBlock()).hash, requireCanonical: true } as const;
+  const [
+    [domain, feeVersion, fee, value, approvalToken, spender, status, paused],
+    [l1Token, l2Asset, kind, , , directions],
+  ] = await Promise.all([
     client.readContract({
       address: input.outbox,
       abi: outboxABI,
-      functionName: "quoteAssetFee",
-      args,
+      functionName: "quoteAsset",
+      args: [asset],
       ...fixed,
     }),
     client.readContract({
       address: input.registry,
       abi: assetRouteABI,
-      functionName: "checkedRoute",
-      args: [
-        {
-          assetId: input.assetId,
-          mappingVersion: input.mappingVersion,
-          direction: inbound ? 0 : 1,
-          amount: input.amount,
-          recipient: input.recipient,
-          refundRecipient: input.refundRecipient,
-        },
-      ],
+      functionName: "route",
+      args: [mappingCommitment],
       ...fixed,
     }),
-    readSendingPaused(client, input.outbox, head.hash),
   ]);
   if (paused) throw Error("Bridge sending is paused");
+  if (status !== 1) throw Error("asset sending is disabled, paused or closed");
   if (
-    mappingCommitment !== route.commitment ||
-    (input.escrow && !isAddressEqual(input.escrow, route.l1Escrow))
+    domain !== input.domain ||
+    !feeVersion ||
+    kind < 1 ||
+    kind > 4 ||
+    !(directions & (inbound ? 1 : 2)) ||
+    (l1Token === zeroAddress) !== (kind === nativeETH) ||
+    l2Asset === zeroAddress
   )
     throw Error("source route differs from approved mapping");
-  const nativePrincipal = isNativePrincipal(input.direction, route.assetType);
-  const spender = inbound ? route.l1Escrow : input.outbox;
+  const nativePrincipal = isNativePrincipal(input.direction, kind);
+  const expectedToken = nativePrincipal ? zeroAddress : inbound ? l1Token : l2Asset;
+  const expectedSpender = nativePrincipal ? zeroAddress : inbound ? input.escrow : input.outbox;
+  if (
+    value !== fee + (nativePrincipal ? amount : 0n) ||
+    !isAddressEqual(approvalToken, expectedToken) ||
+    !isAddressEqual(spender, expectedSpender) ||
+    (!nativePrincipal && spender === zeroAddress)
+  )
+    throw Error("asset payment or approval differs from route");
   let approval: BridgeTx | undefined;
-  if (input.account && !nativePrincipal) {
+  if (!nativePrincipal) {
     const allowance = await client.readContract({
-      address: route.token,
+      address: approvalToken,
       abi: erc20Abi,
       functionName: "allowance",
       args: [input.account, spender],
       ...fixed,
     });
-    if (allowance < input.amount) {
-      // An approval succeeds even when the Outbox would reject the subsequent send.
-      const routeSlot = (tag: string) =>
-        client.getStorageAt({
-          address: input.outbox,
-          slot: keccak256(
-            encodeAbiParameters(parseAbiParameters("bytes32,bytes32,bytes32,uint32"), [
-              keccak256(stringToHex(tag)),
-              domain,
-              ...args,
-            ]),
-          ),
-          ...fixed,
-        });
-      const [enabled, closure] = await Promise.all([
-        routeSlot("METIS_ASSET_SEND_ENABLED_V1"),
-        routeSlot("METIS_ASSET_CLOSURE_SLOT_V1"),
-      ]);
-      if (enabled !== mappingCommitment || closure !== zeroHash)
-        throw Error("asset sending is disabled or closed");
+    if (allowance < amount)
       approval = {
-        to: route.token,
+        to: approvalToken,
         value: 0n,
         data: encodeFunctionData({
           abi: erc20Abi,
           functionName: "approve",
-          args: [spender, input.amount],
+          args: [spender, amount],
         }),
       };
-    }
   }
   const transaction: BridgeTx = {
     to: input.outbox,
-    value: quote.amountWei + (nativePrincipal ? input.amount : 0n),
+    value,
     data: encodeFunctionData({
       abi: outboxABI,
       functionName: "sendAsset",
-      args: [
-        ...args,
-        input.amount,
-        input.recipient,
-        input.refundRecipient,
-        domain,
-        quote.feeVersion,
-      ],
+      args: [asset, domain, feeVersion],
     }),
   };
   return {
     transaction,
     approval,
     domain,
-    fee: quote.amountWei,
-    feeVersion: quote.feeVersion,
-    canonicalMessageBytes: quote.canonicalMessageBytes,
-    serviceGasUnits: quote.serviceGasUnits,
+    fee,
+    feeVersion,
     mappingCommitment,
     nativePrincipal,
-    token: route.token,
+    approvalToken,
     spender,
   };
 }
@@ -228,29 +205,33 @@ export class GenericLimitExceeded extends Error {
 
 export async function prepareGenericSend(
   client: PublicClient,
-  input: { outbox: Address; target: Address; data: Hex; targetGasLimit: bigint },
+  input: { outbox: Address; domain: Hash; target: Address; data: Hex; targetGas: bigint },
 ) {
-  const args = [input.target, input.data, input.targetGasLimit] as const;
+  if (
+    input.target === zeroAddress ||
+    input.targetGas <= 0n ||
+    !/^0x([0-9a-f]{2})*$/i.test(input.data)
+  )
+    throw Error("invalid Generic request");
+  const args = [input.target, input.data, input.targetGas] as const;
   const { hash: blockHash } = await client.getBlock();
   const limits = await readGenericLimits(client, input.outbox, blockHash);
   if (
-    input.targetGasLimit > limits.maxTargetGas ||
+    input.targetGas > limits.maxTargetGas ||
     BigInt((input.data.length - 2) / 2) > limits.maxDataBytes
   )
     throw new GenericLimitExceeded(limits);
-  const [[domain, fee, feeVersion, canonicalMessageBytes, serviceGasUnits], paused] =
-    await Promise.all([
-      client.readContract({
-        address: input.outbox,
-        abi: outboxABI,
-        functionName: "quoteGenericFee",
-        args,
-        blockHash,
-        requireCanonical: true,
-      }),
-      readSendingPaused(client, input.outbox, blockHash),
-    ]);
-  if (paused) throw Error("Bridge sending is paused");
+  const [domain, feeVersion, fee, enabled, paused] = await client.readContract({
+    address: input.outbox,
+    abi: outboxABI,
+    functionName: "quoteGeneric",
+    args: [input.targetGas, BigInt((input.data.length - 2) / 2)],
+    blockHash,
+    requireCanonical: true,
+  });
+  if (domain !== input.domain || !feeVersion) throw Error("unapproved Generic quote");
+  if (paused || !enabled) throw Error("Generic sending is disabled or paused");
+
   const transaction: BridgeTx = {
     to: input.outbox,
     value: fee,
@@ -265,88 +246,70 @@ export async function prepareGenericSend(
     domain,
     fee,
     feeVersion,
-    canonicalMessageBytes,
-    serviceGasUnits,
     ...limits,
   };
 }
 
 type MessageSource = { direction: Direction; domain: Hash };
 
-/** A raw parse has no source authority. Supply the approved route to check the fee basis. */
-export function parseWalletMessage(envelope: Hex, source?: MessageSource) {
+export function parseWalletMessage(envelope: Hex, source: MessageSource & { nonce: bigint }) {
   const decoded = bridgeEnvelope(envelope);
-  const [sourceDomain, sourceNonce, sourceSender, kind, fee, payload] = decoded;
-  if (source) {
-    if (sourceDomain !== source.domain) throw Error("Source domain differs from original Envelope");
-    if (sourceSender === zeroAddress) throw Error("invalid source sender");
-    if (
-      source.direction === "e2m"
-        ? fee.canonicalMessageBytes !== BigInt((envelope.length - 2) / 2)
-        : fee.canonicalMessageBytes !== 0n || fee.serviceGasUnits !== 0n
-    )
-      throw Error("invalid bridge fee basis");
-  }
+  const [sourceSender, kind, payload] = decoded;
   const base = {
-    messageID: messageIdentity(...decoded),
+    messageID: messageIdentity(source.domain, source.nonce, ...decoded),
     envelope,
-    sourceDomain,
-    sourceNonce,
+    sourceDomain: source.domain,
+    sourceNonce: source.nonce,
     sourceSender,
-    fee,
   };
   if (kind === assetKind) {
-    const [asset] = decodeAbiParameters(assetType, payload);
-    if (
-      encodeAbiParameters(assetType, [asset]) !== payload ||
-      asset.direction > 1 ||
-      (source &&
-        (asset.direction !== (source.direction === "e2m" ? 0 : 1) ||
-          asset.assetId === zeroHash ||
-          asset.amount === 0n ||
-          asset.recipient === zeroAddress ||
-          asset.refundRecipient === zeroAddress))
-    )
-      throw Error("invalid asset payload");
-    return { ...base, kind: "asset" as const, asset };
+    const [mappingCommitment, amount, recipient, refundRecipient] = decodeAbiParameters(
+      assetType,
+      payload,
+    );
+    return {
+      ...base,
+      kind: "asset" as const,
+      asset: { mappingCommitment, amount, recipient, refundRecipient },
+    };
   }
-  if (kind === genericKind) {
-    const generic = decodeAbiParameters(actionType, payload);
-    if (encodeAbiParameters(actionType, generic) !== payload)
-      throw Error("invalid generic payload");
-    const [{ target, data, targetGasLimit }] = generic;
-    if (source && target === zeroAddress) throw Error("invalid generic target");
-    if (source?.direction === "e2m" && fee.serviceGasUnits !== targetGasLimit)
-      throw Error("invalid Generic fee units");
-    return { ...base, kind: "generic" as const, generic: { target, data, targetGasLimit } };
-  }
-  throw Error("unknown bridge message kind");
+  const [target, data, targetGas] = decodeAbiParameters(actionType, payload);
+  return { ...base, kind: "generic" as const, generic: { target, data, targetGas } };
 }
+
 export type WalletMessage = ReturnType<typeof parseWalletMessage>;
 
-/** Bind the indexed MessageAppended fields to the original source bytes. */
-export function parseAppendedMessage(
-  args: { messageID: Hash; sourceDomain: Hash; sourceNonce: bigint; envelope: Hex },
-  source?: MessageSource,
-) {
-  const message = parseWalletMessage(args.envelope, source);
-  if (
-    message.messageID !== args.messageID ||
-    message.sourceDomain !== args.sourceDomain ||
-    message.sourceNonce !== args.sourceNonce
-  )
-    throw Error("source event differs from canonical envelope");
-  return message;
+type Append = {
+  messageID: Hash;
+  nonce: bigint;
+  sourceSender: Address;
+  messageType: number;
+  payload: Hex;
+  feeVersion: bigint;
+  feeAmount: bigint;
+};
+export function parseAppendedMessage(args: Append, source: MessageSource) {
+  const raw = encodeAbiParameters(envelopeType, [
+    args.sourceSender,
+    args.messageType,
+    args.payload,
+  ]);
+  const message = parseWalletMessage(raw, { ...source, nonce: args.nonce });
+  if (message.messageID !== args.messageID || !args.feeVersion)
+    throw Error("source event differs from canonical envelope or pricing");
+  return { ...message, feeVersion: args.feeVersion, feeAmount: args.feeAmount };
 }
 
 export function parseBridgeReceipt(
-  receipt: Pick<TransactionReceipt, "status"> & {
-    logs: readonly Pick<Log, "address" | "topics" | "data">[];
-  },
+  receipt: Pick<TransactionReceipt, "status"> &
+    Partial<Pick<TransactionReceipt, "blockHash" | "transactionHash">> & {
+      logs: readonly (Pick<Log, "address" | "topics" | "data"> & Partial<Pick<Log, "logIndex">>)[];
+    },
   outbox: Address,
-  source?: MessageSource,
-): WalletMessage[] {
+  source: MessageSource,
+) {
   if (receipt.status !== "success") throw Error("source transaction reverted");
+  let nextNonce: bigint | undefined;
   return receipt.logs
     .filter((log) => isAddressEqual(log.address, outbox) && log.topics[0] === appendedTopic)
     .map((log) => {
@@ -355,7 +318,28 @@ export function parseBridgeReceipt(
         topics: log.topics,
         data: log.data,
       });
-      return parseAppendedMessage(args, source);
+      const eventBody = encodeAbiParameters(parseAbiParameters("uint8,bytes,uint64,uint256"), [
+        args.messageType,
+        args.payload,
+        args.feeVersion,
+        args.feeAmount,
+      ]);
+      if (
+        log.topics.length !== 4 ||
+        log.data.toLowerCase() !== eventBody ||
+        BigInt(log.topics[2]!) !== args.nonce ||
+        BigInt(log.topics[3]!) !== BigInt(args.sourceSender)
+      )
+        throw Error("noncanonical append event");
+      if (nextNonce !== undefined && args.nonce !== nextNonce)
+        throw Error("inconsistent append positions in source receipt");
+      nextNonce = args.nonce + 1n;
+      return {
+        ...parseAppendedMessage(args, source),
+        blockHash: receipt.blockHash,
+        transactionHash: receipt.transactionHash,
+        logIndex: log.logIndex,
+      };
     });
 }
 
@@ -446,62 +430,195 @@ export async function estimateWalletTransaction(
   };
 }
 
-const dispatchABI = parseAbi([
-  "function messageStatus(bytes32 messageID) view returns (uint8)",
-  "function deliveryPaused() view returns (bool)",
-  "function retirementCutoff(bytes32 assetId,uint32 version) view returns (uint64)",
+export const dispatchABI = parseAbi([
+  "function result(bytes32 id) view returns (uint8,uint64)",
+  "function paused() view returns (bool)",
+  "function receiveRoute(bytes32 domain,bytes32 commitment) view returns (uint8,uint64)",
+  "function isExecutableTarget(address target) view returns (bool)",
+  "event MessageExecuted(bytes32 indexed messageId)",
+  "event AssetCancelled(bytes32 indexed messageId,uint8 reason,uint64 cutoff)",
+  "event PrincipalRefunded(bytes32 indexed messageId,address indexed refundRecipient,uint256 amount)",
 ]);
 
 type Destination = { target: PublicClient; to: { dispatcher: Address } };
 
-export async function readMessageStatus(
-  r: Destination,
-  id: Hash,
-  blockHash: Hash,
-): Promise<MessageStatus> {
-  const status = await r.target.readContract({
+export async function readMessageResult(r: Destination, id: Hash, blockHash: Hash) {
+  const [code, cutoff] = await r.target.readContract({
     address: r.to.dispatcher,
     abi: dispatchABI,
-    functionName: "messageStatus",
+    functionName: "result",
     args: [id],
     blockHash,
     requireCanonical: true,
   });
-  if (status > bridgeStatus.disabled) throw Error("Unsupported bridge message status");
-  return status as MessageStatus;
+  if (code > bridgeStatus.disabled || (code === bridgeStatus.cancelledByRetirement) !== cutoff > 0n)
+    throw Error("unsupported message result");
+  return { code: code as MessageStatus, cutoff };
+}
+export async function readMessageStatus(r: Destination, id: Hash, blockHash: Hash) {
+  return (await readMessageResult(r, id, blockHash)).code;
 }
 
 export type DeliveryState = {
   blockHash: Hash;
   status: MessageStatus;
-  waiting?: "disabled" | "paused" | "target";
+  cutoff: bigint;
+  waiting?: "disabled" | "paused" | "target" | "unprepared";
   retirement?: boolean;
 };
-
-// Keep reversible restrictions separate from terminal results and from proof availability.
 export async function deliveryState(r: Destination, m: WalletMessage): Promise<DeliveryState> {
   const { hash: blockHash } = await r.target.getBlock();
-  const fixed = { blockHash, requireCanonical: true } as const;
-  const dispatcher = { address: r.to.dispatcher, abi: dispatchABI, ...fixed };
-  const status = await readMessageStatus(r, m.messageID, blockHash);
-  const state = { status, blockHash };
+  const dispatcher = {
+    address: r.to.dispatcher,
+    abi: dispatchABI,
+    blockHash,
+    requireCanonical: true,
+  } as const;
+  const { code: status, cutoff } = await readMessageResult(r, m.messageID, blockHash);
+  const state = { status, cutoff, blockHash };
+  if (
+    (status === bridgeStatus.cancelledByRecipient ||
+      status === bridgeStatus.cancelledByRetirement) &&
+    (m.kind !== "asset" ||
+      (status === bridgeStatus.cancelledByRetirement && m.sourceNonce >= cutoff))
+  )
+    throw Error("invalid cancellation result");
   if (isTerminal(status)) return state;
   if (m.kind === "asset") {
-    const cutoff = await r.target.readContract({
+    const [route, boundary] = await r.target.readContract({
       ...dispatcher,
-      functionName: "retirementCutoff",
-      args: [m.asset.assetId, m.asset.mappingVersion],
+      functionName: "receiveRoute",
+      args: [m.sourceDomain, m.asset.mappingCommitment],
     });
-    if (m.sourceNonce < cutoff) return { ...state, retirement: true };
+    if (route === 0) return { ...state, waiting: "unprepared" };
+    if (route === 2 && m.sourceNonce < boundary)
+      return { ...state, retirement: true, cutoff: boundary };
+    if (route !== 1 || boundary !== 0n) throw Error("invalid retirement boundary");
   }
   if (status === bridgeStatus.disabled) return { ...state, waiting: "disabled" };
-  if (await r.target.readContract({ ...dispatcher, functionName: "deliveryPaused" }))
+  if (await r.target.readContract({ ...dispatcher, functionName: "paused" }))
     return { ...state, waiting: "paused" };
-  if (m.kind === "generic") {
-    let code = await r.target.getCode({ address: m.generic.target, ...fixed });
-    if (code?.length === 48 && code.startsWith("0xef0100"))
-      code = await r.target.getCode({ address: ("0x" + code.slice(8)) as Address, ...fixed });
-    if (!code || code === "0x") return { ...state, waiting: "target" };
-  }
+  if (
+    m.kind === "generic" &&
+    !(await r.target.readContract({
+      ...dispatcher,
+      functionName: "isExecutableTarget",
+      args: [m.generic.target],
+    }))
+  )
+    return { ...state, waiting: "target" };
   return state;
+}
+
+/** Only matching logs emitted by the actual Dispatcher can attribute this transaction. */
+export function transactionEffect(
+  receipt: Pick<TransactionReceipt, "status" | "logs">,
+  dispatcher: Address,
+  m: WalletMessage,
+) {
+  if (receipt.status !== "success") return "reverted";
+  for (const log of receipt.logs) {
+    if (!isAddressEqual(log.address, dispatcher) || log.topics[1] !== m.messageID) continue;
+    if (
+      !dispatchABI.some(
+        (event) => event.type === "event" && toEventSelector(event) === log.topics[0],
+      )
+    )
+      continue;
+    const event = decodeEventLog({ abi: dispatchABI, topics: log.topics, data: log.data });
+    if (event.eventName === "MessageExecuted") return "executed";
+    if (m.kind !== "asset") throw Error("unexpected asset event");
+    if (event.eventName === "AssetCancelled") {
+      if (event.args.reason === bridgeStatus.cancelledByRecipient && !event.args.cutoff)
+        return "cancelledByRecipient";
+      if (
+        event.args.reason === bridgeStatus.cancelledByRetirement &&
+        m.sourceNonce < event.args.cutoff
+      )
+        return "cancelledByRetirement";
+      throw Error("incorrect cancellation event");
+    }
+    if (
+      isAddressEqual(event.args.refundRecipient, m.asset.refundRecipient) &&
+      event.args.amount === m.asset.amount
+    )
+      return "refunded";
+    throw Error("incorrect principal refund event");
+  }
+  return "skipped";
+}
+
+export type AttemptReference = {
+  hash: Hash;
+  action: "execute" | "cancel" | "refund";
+  sender: Address;
+  blockHash?: Hash;
+  blockNumber?: string;
+};
+export type MessageAttempt = AttemptReference & {
+  status: "pending" | "reverted" | "included" | "replaced" | "missing" | "unknown";
+  effect?: ReturnType<typeof transactionEffect>;
+  blockResult?: MessageStatus;
+  blockDebit?: number;
+};
+
+/** Recheck the saved transaction at its canonical block. Neither an included
+ * transaction nor the end-of-block result identifies the caller that delivered it.
+ */
+export async function observeAttempt(
+  client: PublicClient,
+  dispatcher: Address,
+  outbox: Address,
+  message: WalletMessage | undefined,
+  { hash, action, sender, blockHash, blockNumber }: AttemptReference,
+): Promise<MessageAttempt> {
+  const record: MessageAttempt = {
+    hash,
+    action,
+    sender,
+    blockHash,
+    blockNumber,
+    status: "unknown",
+  };
+  try {
+    const receipt = await client.getTransactionReceipt({ hash });
+    const canonical = await client.getBlock({ blockNumber: receipt.blockNumber });
+    if (canonical.hash !== receipt.blockHash) return { ...record, status: "replaced" };
+    if (receipt.transactionHash !== hash || !isAddressEqual(receipt.from, sender)) return record;
+    record.blockNumber = String(receipt.blockNumber);
+    record.blockHash = receipt.blockHash;
+    if (message) {
+      record.effect = transactionEffect(receipt, dispatcher, message);
+      if (action === "refund")
+        record.blockDebit = await client
+          .readContract({
+            address: outbox,
+            abi: outboxABI,
+            functionName: "debit",
+            args: [message.messageID],
+            blockHash: receipt.blockHash,
+            requireCanonical: true,
+          })
+          .catch(() => undefined);
+      else
+        record.blockResult = await readMessageStatus(
+          { target: client, to: { dispatcher } },
+          message.messageID,
+          receipt.blockHash,
+        ).catch(() => undefined);
+    }
+    record.status = receipt.status === "success" ? "included" : "reverted";
+  } catch (error) {
+    // A wallet may supply a client built from a separate viem installation.
+    if (error instanceof Error && error.name === "TransactionReceiptNotFoundError") {
+      try {
+        const tx = await client.getTransaction({ hash });
+        if (!tx.blockHash) record.status = "pending";
+      } catch (e) {
+        if (e instanceof Error && e.name === "TransactionNotFoundError")
+          record.status = blockHash ? "replaced" : "missing";
+      }
+    }
+  }
+  return record;
 }

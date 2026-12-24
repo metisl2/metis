@@ -1,8 +1,6 @@
 package indexer
 
 import (
-	"bytes"
-	"encoding/binary"
 	"encoding/json"
 	"errors"
 
@@ -11,14 +9,11 @@ import (
 	"github.com/cockroachdb/pebble/v2"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
-	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/trie"
 )
 
-var entitlementID = crypto.Keccak256Hash([]byte("RefundEntitlementCreated(bytes32,(bytes32,bytes32,bytes32,uint32,uint256,address,bytes32,bytes32))"))
-
 // RefundCandidate joins the authenticated target receipt to the source envelope
-// in this index. Eligibility and the source paid bit are checked at execution.
+// in this index. Eligibility and the source debit are checked at execution.
 func (x *Index) RefundCandidate(id common.Hash) (bridge.RefundCandidate, error) {
 	var result bridge.RefundCandidate
 	b, err := x.get(append([]byte("bridge/refund/"), id[:]...))
@@ -28,15 +23,15 @@ func (x *Index) RefundCandidate(id common.Hash) (bridge.RefundCandidate, error) 
 	if err = json.Unmarshal(b, &result); err != nil {
 		return result, err
 	}
-	p, err := x.get(append([]byte("tree/message-id/"), id[:]...))
+	if len(result.EventData) != 2*common.HashLength || result.MessageID != id {
+		return result, errors.New("refund event identity mismatch")
+	}
+	message, err := x.sourceMessage(id)
 	if err != nil {
 		return result, err
 	}
-	if len(p) != common.HashLength+8 || len(result.EventData) != 8*common.HashLength || result.MessageID != id || !bytes.Equal(p[:32], result.EventData[:32]) {
-		return result, errors.New("refund source domain mismatch")
-	}
-	result.Envelope, err = x.Envelope(common.Hash(p[:32]), binary.BigEndian.Uint64(p[32:]))
-	return result, err
+	result.SourceNonce, result.Envelope = message.SourceNonce, message.Envelope
+	return result, nil
 }
 
 // Check the transaction trie before binding an event to its transaction hash.
@@ -52,11 +47,14 @@ func indexRefunds(batch *pebble.Batch, header *types.Header, txs types.Transacti
 		for _, l := range r.Logs {
 			at := logIndex
 			logIndex++
-			if l.Address != dispatcher || len(l.Topics) == 0 || l.Topics[0] != entitlementID {
+			if l.Address != dispatcher || len(l.Topics) == 0 || l.Topics[0] != bridge.CancelledEvent {
 				continue
 			}
-			if r.Status != types.ReceiptStatusSuccessful || len(l.Topics) != 2 || len(l.Data) != 8*common.HashLength || common.Hash(l.Data[32:64]) != l.Topics[1] {
-				return false, errors.New("invalid refund entitlement event")
+			if r.Status != types.ReceiptStatusSuccessful || len(l.Topics) != 2 || len(l.Data) != 2*common.HashLength {
+				return false, errors.New("invalid asset cancellation event")
+			}
+			if _, err := bridge.DecodeOutcome(l.Topics[0], l.Data); err != nil {
+				return false, err
 			}
 			id := l.Topics[1]
 			c := bridge.RefundCandidate{MessageID: id, Dispatcher: l.Address, TargetNumber: header.Number.Uint64(), TargetBlockHash: header.Hash(), TransactionIndex: uint64(i), TransactionHash: tx.Hash(), LogIndex: at, EventData: l.Data}

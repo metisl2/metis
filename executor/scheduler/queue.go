@@ -257,9 +257,10 @@ func (q *Queue) Stopped(message common.Hash) (LocalStop, error) {
 }
 
 type Settlement struct {
-	Message, Transaction, Block          common.Hash
-	Status                               bridge.MessageStatus
-	ExecutionFeeWei, DAFeeWei, EarnedWei string
+	Message, Transaction, Block common.Hash
+	Status                      bridge.MessageStatus
+	Attributed                  bridge.MessageStatus
+	ExecutionFeeWei, DAFeeWei   string
 }
 
 // Update removes only the serviced due row. Included no-ops and reverts can

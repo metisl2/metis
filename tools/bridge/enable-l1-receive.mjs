@@ -2,7 +2,14 @@
 import assert from "node:assert/strict";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { createPublicClient, createWalletClient, defineChain, http } from "viem";
+import {
+  createPublicClient,
+  createWalletClient,
+  encodeFunctionData,
+  isAddressEqual,
+  defineChain,
+  http,
+} from "viem";
 import { mnemonicToAccount } from "viem/accounts";
 const [work, range = "first"] = process.argv.slice(2);
 const load = (path) => JSON.parse(readFileSync(path));
@@ -22,7 +29,7 @@ const wallet = createWalletClient({ chain, transport: http(el0), account });
 const receiver = { address: suite.l1Dispatcher, abi: abi("L1BridgeDispatcher") };
 const domain = suite.outboxInstances.m2e.domain;
 const prepared = () =>
-  client.readContract({ ...receiver, functionName: "receivePrepared", args: [domain] });
+  client.readContract({ ...receiver, functionName: "genericPrepared", args: [domain] });
 if (!(await prepared())) {
   const [, stored] = await client.readContract({
     address: suite.settlement,
@@ -33,8 +40,8 @@ if (!(await prepared())) {
   assert.equal(stored, acceptedID);
   const hash = await wallet.writeContract({
     ...receiver,
-    functionName: "enableReceiving",
-    args: [domain, BigInt(height), acceptedID],
+    functionName: "prepareGenericReceiving",
+    args: [BigInt(height), acceptedID],
   });
   const receipt = await client.waitForTransactionReceipt({ hash, pollingInterval: 500 });
   assert.equal(receipt.status, "success");
@@ -42,14 +49,27 @@ if (!(await prepared())) {
 }
 const events = await client.getContractEvents({
   ...receiver,
-  eventName: "ReceivePrepared",
-  args: { sourceDomain: domain, acceptedID },
+  eventName: "GenericPrepared",
+  args: { domain },
   fromBlock: BigInt(suite.l1HubFromBlock ?? 0),
   toBlock: "latest",
   strict: true,
 });
 assert.equal(events.length, 1, "missing activation for the selected Accepted record");
 const { transactionHash: transaction, blockHash: block } = events[0];
+// GenericPrepared binds the domain. The mined calldata also binds the selected Accepted record.
+const tx = await client.getTransaction({ hash: transaction });
+assert(isAddressEqual(tx.to, suite.l1Dispatcher));
+assert.equal(tx.blockHash, block);
+assert.equal(
+  tx.input,
+  encodeFunctionData({
+    abi: receiver.abi,
+    functionName: "prepareGenericReceiving",
+    args: [BigInt(height), acceptedID],
+  }),
+  "activation receipt is for another Accepted record",
+);
 writeFileSync(
   join(work, "l1-receive.json"),
   JSON.stringify({ height, acceptedID, domain, transaction, block }),

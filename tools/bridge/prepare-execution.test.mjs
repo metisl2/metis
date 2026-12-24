@@ -14,12 +14,12 @@ import {
   encodeAbiParameters,
   encodeEventTopics,
   hexToBytes,
-  keccak256,
+  toFunctionSelector,
   parseAbiParameters,
   toHex,
   zeroHash,
 } from "viem";
-import { bridgeLeaf, bridgeMessageID } from "@metisl2/sdk/bridge";
+import { bridgeMessageID, envelopeType } from "@metisl2/sdk/bridge";
 import { messageAppended } from "@metisl2/sdk/wallet";
 
 const read = (path) => JSON.parse(readFileSync(new URL(path, import.meta.url)));
@@ -28,7 +28,7 @@ const assets = read("../../spec/testvectors/bridge/asset.json");
 const cli = fileURLToPath(new URL("prepare-execution.mjs", import.meta.url));
 const word = (n) => toHex(n, { size: 32 });
 
-test("execution CLI checks the selected event and directional fees even under a matching cached root", async (t) => {
+test("execution CLI verifies source events and original bytes even under a matching cached root", async (t) => {
   const work = mkdtempSync(join(tmpdir(), "bridge-execute-"));
   t.after(() => rmSync(work, { recursive: true, force: true }));
   const file = join(work, "route.json");
@@ -41,11 +41,16 @@ test("execution CLI checks the selected event and directional fees even under a 
     if (method === "eth_getBlockByHash")
       result = { number: "0x0", hash: params[0], transactions: [] };
     else if (method === "eth_getLogs") result = [{ address: params[0].address, ...log }];
+    else if (method === "eth_getBlockByNumber")
+      result = { number: "0x0", hash: word(77), transactions: [] };
     else if (method === "eth_call") {
-      result = params[1].blockHash
-        ? concatHex([root, word(1), word(300)])
-        : concatHex([word(1), zeroHash]);
+      if (params[0].data === toFunctionSelector("checkpoint()"))
+        result = concatHex([root, word(1), word(300)]);
+      else if (params[0].data.startsWith(toFunctionSelector("authenticatedRoots(uint64,bytes32)")))
+        result = word(1);
+      else result = "0x";
     } else assert.fail(method);
+
     res.end(JSON.stringify({ jsonrpc: "2.0", id, result }));
   });
   await new Promise((ready) => server.listen(0, "127.0.0.1", ready));
@@ -64,34 +69,35 @@ test("execution CLI checks the selected event and directional fees even under a 
         l1RPC: rpc,
         l2RPC: rpc,
         l1HubFromBlock: 0,
+        epochCapacity: 300,
         outboxInstances: { [direction]: instance },
       }),
     );
-    // Position the vector at nonce zero, then change a single ABI word.
-    const bytes = hexToBytes(vector.canonical);
-    bytes.fill(0, 64, 96);
-    const words = { domain: 1, nonce: 2, version: 5, amount: 6, length: 7, units: 8 };
-    if (flip) bytes[words[flip] * 32 + 31] ^= 1;
-    const envelope = toHex(bytes);
+    const payloadRaw = hexToBytes(vector.payload);
+    if (flip === "amount") payloadRaw[63] ^= 1;
+    const payload = toHex(payloadRaw);
+    const sender = vector.message.sourceSender;
+    const envelope = encodeAbiParameters(envelopeType, [sender, vector.messageType, payload]);
+    const id = bridgeMessageID(sourceDomain ?? domain, 0n, envelope);
     log = {
       ...(emitter && { address: emitter }),
       topics: encodeEventTopics({
         abi: [messageAppended],
         args: {
-          messageID: messageID ?? bridgeMessageID(envelope),
-          sourceDomain: sourceDomain ?? domain,
-          sourceNonce: 0n,
+          messageID: messageID ?? id,
+          nonce: flip === "nonce" ? 1n : 0n,
+          sourceSender: sender,
         },
       }),
-      data: encodeAbiParameters(parseAbiParameters("bytes"), [envelope]),
+      data: encodeAbiParameters(parseAbiParameters("uint8,bytes,uint64,uint256"), [
+        vector.messageType,
+        payload,
+        flip === "version" ? 0n : 1n,
+        flip === "price" ? 20n : 10n,
+      ]),
     };
-    root = bridgeLeaf(envelope);
-    let empty = zeroHash;
-    for (let level = 0; level < 32; level++) {
-      root = keccak256(concatHex([root, empty]));
-      empty = keccak256(concatHex([empty, empty]));
-    }
-    if (originalRoot) root = originalRoot;
+    root = originalRoot ?? id;
+
     const { stdout } = await promisify(execFile)(process.execPath, [
       cli,
       file,
@@ -100,30 +106,25 @@ test("execution CLI checks the selected event and directional fees even under a 
       "cached",
       word(42),
     ]);
-    const name = descriptor.direction ? "L1BridgeDispatcher" : "L2BridgeDispatcher";
-    const { abi } = read("../../contracts/out/" + name + ".sol/" + name + ".json");
-    const call = decodeFunctionData({ abi, data: JSON.parse(stdout).data });
-    assert.equal(call.functionName, "execute");
-    assert.equal(call.args[2], envelope);
+    const { contracts } = await import("@metisl2/sdk/static-execution");
+    const call = decodeFunctionData({ abi: contracts, data: JSON.parse(stdout).data });
+    assert.equal(call.functionName, "executeMessages");
+    const [[range], gasFloor, requireAll] = call.args;
+    assert.equal(range.messages[0].payload, payload);
+    assert.equal(range.rootProof, "0x");
+    assert.equal(range.rootCount, 1n);
+    assert.equal(gasFloor, 0n);
+    assert.equal(requireAll, false);
+    assert.deepEqual(range.auxiliaryHashes, []);
     return root;
   }
-
-  await prepare(generic[0]);
-  await prepare(generic[1]);
+  for (const vector of [...generic, ...assets]) await prepare(vector);
   const originalRoot = await prepare(assets[0]);
-  for (const flip of ["version", "amount", "units"]) {
-    await assert.rejects(prepare(assets[0], { flip, originalRoot }), /invalid message proof/);
-  }
-  await prepare(assets[0], { flip: "units" }); // An authenticated historical asset weight may differ.
-  await prepare(assets[1]);
-  await assert.rejects(prepare(generic[0], { flip: "units" }), /invalid Generic fee units/);
-  await assert.rejects(prepare(generic[0], { flip: "length" }), /invalid bridge fee basis/);
-  await assert.rejects(prepare(generic[1], { flip: "units" }), /invalid bridge fee basis/);
-  await assert.rejects(prepare(assets[1], { flip: "length" }), /invalid bridge fee basis/);
-  await assert.rejects(prepare(generic[0], { flip: "domain" }), /Source domain differs/);
-  await assert.rejects(prepare(generic[0], { flip: "nonce" }), /source event differs/);
-  await assert.rejects(prepare(generic[0], { messageID: zeroHash }), /source event differs/);
-  // The event topic filter excludes a log from another domain before decoding.
-  await assert.rejects(prepare(generic[0], { sourceDomain: zeroHash }), /incomplete source epoch/);
-  await assert.rejects(prepare(generic[0], { emitter: dispatcher }), /unexpected source Outbox/);
+  assert.equal(await prepare(assets[0], { flip: "price" }), originalRoot);
+  await assert.rejects(prepare(assets[0], { flip: "amount", originalRoot }), /do not open/);
+  await assert.rejects(prepare(generic[0], { flip: "version" }), /source event/);
+  await assert.rejects(prepare(generic[0], { flip: "nonce" }), /incomplete/);
+  await assert.rejects(prepare(generic[0], { messageID: zeroHash }), /source event/);
+  await assert.rejects(prepare(generic[0], { sourceDomain: zeroHash }), /source event/);
+  await assert.rejects(prepare(generic[0], { emitter: dispatcher }), /inconsistent source/);
 });

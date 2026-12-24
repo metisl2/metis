@@ -19,9 +19,8 @@ type Addresses struct {
 	L2BridgeDispatcher     common.Address
 	L2Outbox               common.Address
 	L2NativeReserve        common.Address
-	L2AssetAdapterRegistry common.Address
+	L2AssetMappingRegistry common.Address
 	L2CallerFactory        common.Address
-	L2FeeLedger            common.Address
 }
 
 var systemAddresses = Addresses{
@@ -35,9 +34,8 @@ var systemAddresses = Addresses{
 	L2BridgeDispatcher:     common.HexToAddress("0x4200000000000000000000000000000000002000"),
 	L2Outbox:               common.HexToAddress("0x4200000000000000000000000000000000002001"),
 	L2NativeReserve:        common.HexToAddress("0x4200000000000000000000000000000000002100"),
-	L2AssetAdapterRegistry: common.HexToAddress("0x4200000000000000000000000000000000002101"),
+	L2AssetMappingRegistry: common.HexToAddress("0x4200000000000000000000000000000000002101"),
 	L2CallerFactory:        common.HexToAddress("0x4200000000000000000000000000000000002200"),
-	L2FeeLedger:            common.HexToAddress("0x4200000000000000000000000000000000002300"),
 }
 
 // SystemAddresses returns a copy of the protocol bindings.
@@ -59,5 +57,5 @@ func OriginAddress() common.Address { return systemAddresses.L1Origin }
 
 // AssetReserveAddresses returns the pinned Metis mapping registry and native custody account.
 func AssetReserveAddresses() (registry, reserve common.Address) {
-	return systemAddresses.L2AssetAdapterRegistry, systemAddresses.L2NativeReserve
+	return systemAddresses.L2AssetMappingRegistry, systemAddresses.L2NativeReserve
 }

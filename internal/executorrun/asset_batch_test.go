@@ -39,7 +39,7 @@ import (
 	"github.com/metisl2/metis/txmanager"
 )
 
-func mixedAssetEpoch(t *testing.T, chainID int64, count uint64) (bridge.SourceDomain, bridge.Segment, []common.Hash, *imt.Epoch) {
+func assetEpoch(t *testing.T, chainID int64, count uint64) (bridge.SourceDomain, bridge.Segment, []common.Hash, *imt.Epoch) {
 	t.Helper()
 	var vectors []struct{ Canonical hexutil.Bytes }
 	b, err := os.ReadFile("../../spec/testvectors/bridge/asset.json")
@@ -59,23 +59,16 @@ func mixedAssetEpoch(t *testing.T, chainID int64, count uint64) (bridge.SourceDo
 		t.Fatal(err)
 	}
 	capacity := max(uint64(300), count)
-	tree, err := imt.NewEpoch(capacity, common.Hash{})
+	tree, err := imt.NewEpoch(capacity)
 	if err != nil {
 		t.Fatal(err)
 	}
 	var segment bridge.Segment
 	var ids []common.Hash
-	weights := []uint64{50000, 60000}
 	for i := range count {
-		units := weights[i%2]
 		raw := bytes.Clone(vectors[0].Canonical)
-		// Keep one transfer payload and mapping across source positions and fee changes.
-		copy(raw[32:64], domain[:])
-		binary.BigEndian.PutUint64(raw[88:96], uint64(i))
-		binary.BigEndian.PutUint64(raw[184:192], uint64(i+1))
-		binary.BigEndian.PutUint64(raw[216:224], 545+units)
-		binary.BigEndian.PutUint64(raw[280:288], units)
-		_, c, err := bridge.DecodeAppended(d, raw)
+		_, c, err := bridge.DecodeAppended(d, i, raw)
+
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -99,15 +92,16 @@ func mixedAssetEpoch(t *testing.T, chainID int64, count uint64) (bridge.SourceDo
 	return d, segment, ids, tree
 }
 
-func TestMixedAssetFeeBatch(t *testing.T) {
-	d, segment, ids, _ := mixedAssetEpoch(t, 3, 257)
-	weights := []uint64{50000, 60000}
+func TestAssetBatchIdentity(t *testing.T) {
+	const count = 513
+	d, segment, ids, _ := assetEpoch(t, 3, count)
+
 	data, err := bridge.EncodeBatch([]bridge.Segment{segment})
 	if err != nil {
 		t.Fatal(err)
 	}
 	dispatcher := common.Address{19: 1}
-	w := worker{cfg: scheduler.Configuration{Source: d, Dispatcher: dispatcher}, batchMethod: bridge.ExecuteMessagesMethod()}
+	w := worker{cfg: scheduler.Configuration{Source: d, EpochCapacity: count, Dispatcher: dispatcher}, batchMethod: bridge.ExecuteMessagesMethod()}
 	task := scheduler.Task{Call: scheduler.Prepared{To: dispatcher, Data: data}}
 	permission := scheduler.Permission{Tasks: []scheduler.Task{task}}
 	key, err := crypto.GenerateKey()
@@ -127,22 +121,22 @@ func TestMixedAssetFeeBatch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	saved, err := w.recordedEnvelopes(tx, ids)
+	saved, err := w.recordedMessages(tx, ids)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for i := range 257 {
-		units := weights[i%2]
+	for i := range count {
 		if members[i].id != ids[i] || !bytes.Equal(members[i].raw, segment.Range.Envelopes[i]) {
 			t.Fatal("indexed position changed", i)
 		}
-		for _, e := range []bridge.Envelope{manual[i].Envelope, indexed[i].Envelope, saved[i]} {
-			if e.SourceFee.ServiceGasUnits != units || e.SourceFee.FeeVersion != uint64(i+1) || e.SourceFee.AmountWei.Cmp(new(big.Int).SetUint64(units+545)) != 0 {
-				t.Fatal("incorrect fee snapshot", e.SourceFee)
+		for _, msg := range []bridge.Message{manual[i], indexed[i], saved[i]} {
+			if msg.SourceNonce != uint64(i) || msg.ID != ids[i] || !bytes.Equal(msg.Payload, segment.Range.Envelopes[i][128:]) {
+				t.Fatal("changed message", i)
 			}
 		}
 	}
-	// This batch is structurally valid, but even the 257 raw Envelopes exceed 128 KiB.
+	// With the compact ABI, 513 raw asset archives already exceed the pool limit.
+
 	if _, err := w.checkBudget(t.Context(), protocol.Head{}, permission, request); !errors.Is(err, errWaiting) || !strings.Contains(err.Error(), "public pool byte limit") {
 		t.Fatal("oversized public transaction", err)
 	}
@@ -151,7 +145,7 @@ func TestMixedAssetFeeBatch(t *testing.T) {
 	if _, _, err = w.decodeIndexedCall(tx, reversed); !errors.Is(err, txmanager.ErrBusy) {
 		t.Fatal("reordered indexed intent", err)
 	}
-	if _, err = w.recordedEnvelopes(tx, reversed); err == nil {
+	if _, err = w.recordedMessages(tx, reversed); err == nil {
 		t.Fatal("reordered recorded intent accepted")
 	}
 }
@@ -215,7 +209,7 @@ type assetBatchRPC struct {
 func (r *assetBatchRPC) Call(ctx context.Context, call struct{ Input hexutil.Bytes }, block rpc.BlockNumberOrHash) (hexutil.Bytes, error) {
 	r.calls.Add(1)
 	if block.BlockHash != nil && *block.BlockHash == r.head && bytes.Equal(call.Input, r.cacheCall) {
-		result := make([]byte, 64)
+		result := make([]byte, 32)
 		result[31] = 1
 		return result, nil
 	}
@@ -286,7 +280,7 @@ func (r *assetBatchRPC) EstimateTransactionFees(sender common.Address, raw hexut
 	return metisrpc.FeeEstimate{
 		Parent: r.GetCommonHead().BlockID, Height: 1, ProtocolVersion: 1, ProductionSource: "auction", Coinbase: common.Address{7},
 		EstimatedOpenTime: next, ExecutionTime: next, Gas: hexutil.Uint64(tx.Gas()),
-		DAGasUsed: hexutil.Uint64(units), DAGasPrice: 1, DAFee: (*hexutil.Big)(fee), Total: cost, Required: cost,
+		ExecutionBudget: (*hexutil.Big)(tx.Cost()), DAGasUsed: hexutil.Uint64(units), DAGasPrice: 1, DAFee: (*hexutil.Big)(fee), Total: cost, Required: cost,
 	}, nil
 }
 
@@ -296,16 +290,13 @@ func checkSignedAssetBatch(t *testing.T, w *worker, raw []byte, want []common.Ha
 	if err := signed.UnmarshalBinary(raw); err != nil {
 		t.Fatal(err)
 	}
-	envelopes, err := w.recordedEnvelopes(&signed, want)
+	envelopes, err := w.recordedMessages(&signed, want)
 	if err != nil {
 		t.Fatal(err)
 	}
 	for i, e := range envelopes {
-		price := [2]int64{50545, 60545}[e.SourceNonce%2]
-		fee := e.SourceFee
-		if fee.AmountWei.Cmp(big.NewInt(price)) != 0 || fee.ServiceGasUnits != uint64(price-545) ||
-			fee.FeeVersion != e.SourceNonce+1 || !bytes.Equal(e.Payload, payload) {
-			t.Fatal("signed batch lost original fee or route", i)
+		if e.ID != want[i] || !bytes.Equal(e.Payload, payload) {
+			t.Fatal("signed batch lost original position or route", i)
 		}
 	}
 }
@@ -336,21 +327,33 @@ func TestBatchTransactionBytes(t *testing.T) {
 
 func TestAssetBatchSubmission(t *testing.T) {
 	for _, tc := range []struct {
-		name                   string
-		count, limit, gas      uint64
-		calldata, advanceAfter uint64
-		manual, disableOdd     bool
-		want                   int
+		name                              string
+		count, limit, gas                 uint64
+		calldata, advanceAfter            uint64
+		manual, disableOdd, rejectAdvance bool
+		want                              int
 	}{
 		{name: "manual restart", count: 2, manual: true, want: 2},
 		{name: "indexed restart", count: 2, limit: 2, want: 2},
-		{name: "pool bytes", count: 257, gas: 9_000_000, want: 212},
-		{name: "gas floor after byte selection", count: 257, want: 106},
-		{name: "exact calldata bytes", count: 257, calldata: 80132, want: 129},
-		{name: "one byte short", count: 257, calldata: 80131, want: 128},
-		// Advance by RPC count so a slow or busy test host cannot affect the result.
-		{name: "moving head", count: 4096, advanceAfter: 6000, gas: 9_000_000, want: 212},
-		{name: "drop proof with range", count: 7, disableOdd: true, calldata: 5200, want: 2},
+		// The shorter Envelope[] representation fits the original 257
+		// candidates under both earlier byte limits. A larger source still
+		// forces selection against the exact signed pool and calldata bounds.
+		{name: "257 pool candidates", count: 257, gas: 9_000_000, want: 257},
+		{name: "257 at prior calldata limit", count: 257, calldata: 80_132, want: 257},
+		{name: "257 below prior calldata limit", count: 257, calldata: 80_131, want: 257},
+		{name: "pool bytes", count: 513, gas: 9_000_000, want: 452},
+		{name: "gas floor after byte selection", count: 513, want: 226},
+		{name: "exact calldata bytes", count: 257, calldata: 37828, want: 129},
+		{name: "one byte short", count: 257, calldata: 37827, want: 128},
+		// The 129-message prefix needs 4 selector bytes, 13 ABI words,
+		// 129 nine-word tuples with offsets and eight auxiliary nodes.
+		// Advance between the bounded prefix and a full 4096-message scan.
+		// Use RPC counts to isolate this condition from wall-clock speed.
+		{name: "head changed before signing", count: 7, advanceAfter: 1, rejectAdvance: true},
+		{name: "moving head with calldata bound", count: 4096, advanceAfter: 6000, calldata: 80_132, gas: 9_000_000, want: 275},
+		{name: "moving head", count: 4096, advanceAfter: 6000, gas: 9_000_000, want: 452},
+		{name: "four disjoint ranges", count: 7, disableOdd: true, calldata: 5200, want: 4},
+		{name: "drop proof with range", count: 7, disableOdd: true, calldata: 1500, want: 2},
 		{name: "33 disjoint ranges", count: 65, disableOdd: true, want: 17},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -375,15 +378,15 @@ func TestAssetBatchSubmission(t *testing.T) {
 			check(err)
 			chainID, err := chain.ChainID(ctx)
 			check(err)
-			source, segment, ids, tree := mixedAssetEpoch(t, chainID.Int64(), tc.count)
+			source, segment, ids, tree := assetEpoch(t, chainID.Int64(), tc.count)
 			root := segment.Root.Identity
-			rootID, err := root.ID()
+			_, err = root.ID()
 			check(err)
-			first, _, err := bridge.DecodeMessage(source, segment.Range.Envelopes[0])
+			first, _, err := bridge.DecodeMessage(source, 0, segment.Range.Envelopes[0])
 			check(err)
 			backend := &assetBatchRPC{
-				header: header, cacheCall: bridge.RootAuthenticationCall(rootID),
-				head: header.Hash(), mint: first.Asset.AssetId, statuses: make(map[common.Hash]bridge.MessageStatus),
+				header: header, cacheCall: bridge.RootAuthenticationCall(root.RootGlobalCount, root.Root),
+				head: header.Hash(), mint: first.Asset.MappingCommitment, statuses: make(map[common.Hash]bridge.MessageStatus),
 			}
 			if tc.advanceAfter != 0 {
 				backend.advanceAfter = tc.advanceAfter
@@ -409,7 +412,7 @@ func TestAssetBatchSubmission(t *testing.T) {
 			client := ethclient.NewClient(rpc.DialInProc(server))
 			defer client.Close()
 			cfg := scheduler.Configuration{
-				Domain: txmanager.Domain{Genesis: genesis.Hash(), Sender: sender, ChainID: chainID}, Source: source, JournalRoot: t.TempDir(),
+				Domain: txmanager.Domain{Genesis: genesis.Hash(), Sender: sender, ChainID: chainID}, Source: source, EpochCapacity: root.EpochCapacity, JournalRoot: t.TempDir(),
 				Dispatcher: common.Address{42}, DispatcherArtifact: "../../contracts/out/L2BridgeDispatcher.sol/L2BridgeDispatcher.json",
 				DispatcherCodeHash: crypto.Keccak256Hash([]byte{0}), ProtocolVersion: 1, DailyBudgetWei: big.NewInt(params.Ether), MinBalanceWei: new(big.Int),
 			}
@@ -477,6 +480,19 @@ func TestAssetBatchSubmission(t *testing.T) {
 					jobs, err := round.due()
 					check(err)
 					result = round.schedule(ctx, jobs)
+					if tc.rejectAdvance {
+						if result == nil || !strings.Contains(result.Error(), "execution view advanced") {
+							t.Fatal("expected obsolete execution view to be rejected", result)
+						}
+						if _, err := m.Record(0); !errors.Is(err, pebble.ErrNotFound) || signatures != 0 {
+							t.Fatal("signed or reserved the stale view", signatures, err)
+						}
+						rows, err := q.ReservedBatch(0)
+						if err != nil || len(rows) != 0 {
+							t.Fatal("reserved a stale batch", rows, err)
+						}
+						return txmanager.Record{}
+					}
 					if result == nil || errors.Is(result, interrupted) {
 						rows, err := q.ReservedBatch(0)
 						check(err)
@@ -509,6 +525,9 @@ func TestAssetBatchSubmission(t *testing.T) {
 			}
 			restart := tc.count == 2
 			rec := run(restart)
+			if tc.rejectAdvance {
+				return
+			}
 			if restart {
 				if len(rec.Versions[0].Raw) == 0 || rec.HasBroadcastAttempt() {
 					t.Fatal("did not stop between signing and broadcast")
@@ -533,8 +552,14 @@ func TestAssetBatchSubmission(t *testing.T) {
 			if !pending || tx.Nonce() != 0 || tx.Size() > poolTransactionLimit || rec.Versions[0].Attempts != 1 {
 				t.Fatal("expected one submitted transaction", pending, tx.Size())
 			}
+			if tc.name == "exact calldata bytes" && uint64(len(tx.Data())) != tc.calldata {
+				t.Fatal("unexpected batch extent", len(tx.Data()))
+			}
 			if tc.calldata > 0 && uint64(len(tx.Data())) > tc.calldata {
 				t.Fatalf("calldata exceeded permission: %d", len(tx.Data()))
+			}
+			if tc.advanceAfter > 0 && backend.calls.Load() >= tc.advanceAfter {
+				t.Fatalf("planning exhausted the current head after %d calls", backend.calls.Load())
 			}
 			t.Logf("candidates=%d signed=%d size=%d calldata=%d signatures=%d calls=%d", tc.count, len(want), tx.Size(), len(tx.Data()), signatures, backend.calls.Load())
 		})

@@ -18,7 +18,7 @@ library DeploymentProof {
     /// @param stateRoot Authenticated execution state root.
     /// @param accountProof Account trie opening.
     /// @return Proven account storage root.
-    function storageRoot(Deployment memory approved, bytes32 stateRoot, bytes[] calldata accountProof)
+    function storageRoot(Deployment memory approved, bytes32 stateRoot, bytes[] memory accountProof)
         internal
         pure
         returns (bytes32)

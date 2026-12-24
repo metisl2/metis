@@ -13,15 +13,6 @@ import (
 	"github.com/metisl2/metis/txpool"
 )
 
-// Expose the installed archive to an isolated wallet fork at the signed Earn transaction.
-func TestArchivedFeeClaimWallet(t *testing.T) {
-	work := os.Getenv("METIS_BRIDGE_RUN")
-	if work == "" {
-		t.Skip("requires a Generic bridge archive with a fee accrual")
-	}
-	runArchiveCheck(t, work, "node", "tools/bridge/claim-wallet-check.mjs")
-}
-
 func TestArchivedRefundWallet(t *testing.T) {
 	work := os.Getenv("METIS_BRIDGE_RUN")
 	if work == "" {
@@ -30,10 +21,10 @@ func TestArchivedRefundWallet(t *testing.T) {
 	runArchiveCheck(t, work, "node", "tools/bridge/refund-wallet-check.mjs")
 }
 
-func TestArchivedMETISSolvency(t *testing.T) {
+func TestArchivedBridgeSolvency(t *testing.T) {
 	work := os.Getenv("METIS_BRIDGE_RUN")
 	if work == "" || os.Getenv("METIS_SOLVENCY_ARCHIVE") == "" {
-		t.Skip("requires a funded METIS archive and its authenticated snapshots")
+		t.Skip("requires a bridge archive and its authenticated snapshots")
 	}
 	runArchiveCheck(t, work, "node", "tools/bridge/metis-solvency-check.mjs")
 }

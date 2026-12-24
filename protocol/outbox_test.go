@@ -52,3 +52,18 @@ func TestOutboxRequestOpening(t *testing.T) {
 		})
 	}
 }
+
+func TestPresentEmptyOutbox(t *testing.T) {
+	domain := common.Hash{1}
+	family := make([]byte, 97)
+	family[0] = OutboxRequestType
+	copy(family[1:33], domain[:])
+	got, err := OutboxFromRequests([][]byte{family}, domain)
+	if err != nil || got != (OutboxCheckpoint{Present: true, Identity: domain}) {
+		t.Fatal("present empty checkpoint differs", got, err)
+	}
+	family[64] = 1
+	if _, err = OutboxFromRequests([][]byte{family}, domain); err == nil {
+		t.Fatal("accepted nonzero empty root")
+	}
+}

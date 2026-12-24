@@ -1,369 +1,363 @@
-// Reference ABI construction independent of the SDK. static-discovery takes
-// the isolated bridge gate directory, then derives H2 and cached calls with cast.
+// Independent ABI reference. Only the Keccak primitive and hex conversion
+// come from viem. Keep this file independent of contract artifacts and SDKs.
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
-import { execFileSync } from "node:child_process";
-import {
-  concatHex,
-  decodeAbiParameters,
-  encodeAbiParameters,
-  keccak256,
-  parseAbiParameters,
-  stringToHex,
-  toHex,
-  zeroHash,
-} from "viem";
-import { emit, readVector } from "./reference.mjs";
+import { concatHex, keccak256, stringToHex, toHex } from "viem";
+import { emit } from "./reference.mjs";
 
-const tag = (name) => keccak256(stringToHex("METIS_" + name + "_V1"));
 const word = (x) => toHex(BigInt(x), { size: 32 });
-const address = (x) => toHex(x, { size: 20 });
-const hash = (...words) => keccak256(concatHex(words));
-// The synthetic anchors use two BatchIDs. Even singleton records use the
-// list transcript, with the count encoded as a big-endian ABI word.
-const listCommitment = (end) =>
-  hash(keccak256(stringToHex("METIS_BATCHES_V2")), word(2), word(1), word(end));
-const encode = (types, ...args) => encodeAbiParameters(parseAbiParameters(types), args);
-const treeID = (domain, instance, capacity) =>
-  hash(tag("TREE_ID"), domain, instance, word(1), word(capacity), word(32));
-const proof = (h, id, account = [], count = [], root = []) =>
-  encode("(uint64,bytes32,bytes[],(bytes[],bytes[]))", [h, id, account, [count, root]]);
-function descriptorDomain(d) {
-  return hash(
-    tag("SOURCE_DOMAIN"),
-    word(d.sourceChainId),
-    d.sourceNetworkInstanceId,
-    word(d.targetChainId),
-    d.targetNetworkInstanceId,
-    d.outboxInstanceId,
-    word(d.bridgeVersion),
-    word(d.direction),
-  );
-}
-function envelope(d, m, serviceGasUnits) {
-  const sourceDomain = descriptorDomain(d);
-  const payload = m.assetId
-    ? encode(
-        "bytes32,uint32,uint8,uint256,address,address",
-        m.assetId,
-        m.mappingVersion,
-        d.direction,
-        BigInt(m.amount),
-        m.recipient,
-        m.refundRecipient,
-      )
-    : encode("(address,bytes,uint64)", [m.target, m.data, BigInt(m.targetGasLimit)]);
-  const kind = m.assetId ? 1 : 2;
-  const fee = [BigInt(m.feeVersion), BigInt(m.amountWei), 0n, 0n];
-  const pack = () =>
-    encode("(bytes32,uint64,address,uint8,(uint64,uint256,uint64,uint64),bytes)", [
-      sourceDomain,
-      BigInt(m.sourceNonce),
-      m.sourceSender,
-      kind,
-      fee,
-      payload,
-    ]);
-  if (d.direction === 0) {
-    fee[2] = BigInt((pack().length - 2) / 2);
-    fee[3] = BigInt(serviceGasUnits ?? m.targetGasLimit);
-  }
-  const canonical = pack();
-  const payloadHash = keccak256(
-    encode(
-      "bytes32,address,uint64,uint256,uint64,uint64,bytes",
-      tag("MESSAGE_PAYLOAD"),
-      m.sourceSender,
-      ...fee,
-      payload,
-    ),
-  );
-  const messageID = hash(
-    tag("MESSAGE_ID"),
-    sourceDomain,
-    word(m.sourceNonce),
-    word(kind),
-    payloadHash,
-  );
-  const leaf = keccak256(encode("bytes32,bytes", tag("IMT_LEAF"), canonical));
-  const sourceKey = hash(tag("SOURCE_KEY"), sourceDomain, word(m.sourceSender));
-  return { sourceDomain, canonical, messageID, leaf, sourceKey };
-}
-function vector(direction, asset) {
-  const descriptor = {
-    sourceChainId: "1",
-    sourceNetworkInstanceId: word(2),
-    targetChainId: "3",
-    targetNetworkInstanceId: word(4),
-    outboxInstanceId: word(5),
+const addr = (x) => toHex(BigInt(x), { size: 20 });
+const pack = (...v) => concatHex(v);
+const hash = (...v) => keccak256(pack(...v));
+const label = (name) => keccak256(stringToHex("METIS_" + name + "_V1"));
+const selector = (sig) => keccak256(stringToHex(sig)).slice(0, 10);
+const size = (raw) => (raw.length - 2) / 2;
+const body = (raw) => pack(word(size(raw)), raw.padEnd(2 + Math.ceil(size(raw) / 32) * 64, "0"));
+const dynamic = (heads, raw) => pack(...heads, word((heads.length + 1) * 32), body(raw));
+const key = (k, p) => hash(word(k), word(p));
+const max = (1n << 64n) - 1n;
+const sender = addr(8);
+const amount = (1n << 96n) + 1n;
+const controller = "0x4200000000000000000000000000000000000010";
+const reserve = "0x4200000000000000000000000000000000002100";
+const environment = [2, 4, 21, 22, 23, 24, 25, 26, 27, reserve, 29].map(word);
+const assetDomain = hash(label("ASSET_DOMAIN"), ...environment);
+const registration = [31, 32, 3, 3, 18, 33, 34].map(word);
+const funding = [35, 36, 37, 200, 210].map(word);
+const ordinary = pack(label("ASSET_MAPPING"), assetDomain, word(3), ...registration);
+const inherited = pack(
+  label("LEGACY_MAPPING_APPROVAL"),
+  assetDomain,
+  word(4),
+  ...registration,
+  word(controller),
+  word(38),
+  ...funding,
+);
+assert.equal(size(ordinary), 320);
+assert.equal(size(inherited), 544);
+const commitment = hash(ordinary);
+function descriptor(direction) {
+  return {
+    sourceChainId: direction ? "3" : "1",
+    sourceNetworkInstanceId: word(direction ? 4 : 2),
+    targetChainId: direction ? "1" : "3",
+    targetNetworkInstanceId: word(direction ? 2 : 4),
+    outboxInstanceId: word(direction ? 6 : 5),
     bridgeVersion: 1,
     direction,
   };
-  const sender = { sourceNonce: "7", sourceSender: address(8), feeVersion: "9", amountWei: "10" };
-  const message = asset
-    ? {
-        ...sender,
-        assetId: word(5),
-        mappingVersion: 3,
-        amount: String((1n << 96n) + 1n),
-        recipient: address(11),
-        refundRecipient: address(12),
-      }
-    : { ...sender, target: address(11), data: "0xaabbcc", targetGasLimit: "65537" };
-  const serviceGasUnits = asset ? (direction === 0 ? "50000" : "0") : undefined;
+}
+function source(d) {
+  return hash(label("SOURCE_DOMAIN"), ...Object.values(d).map(word));
+}
+function vector(direction, asset, data = "0xaabbcc", nonce = 7n) {
+  const d = descriptor(direction);
+  const S = source(d);
+  const messageType = asset ? 1 : 2;
+  const message = {
+    sourceNonce: String(nonce),
+    sourceSender: sender,
+    ...(asset
+      ? {
+          mappingCommitment: commitment,
+          amount: String(amount),
+          recipient: addr(11),
+          refundRecipient: addr(12),
+        }
+      : { target: addr(11), data, targetGas: "65537" }),
+  };
+  const payload = asset
+    ? pack(commitment, word(amount), word(11), word(12))
+    : pack(word(11), word(96), word(65537), body(data));
+  const heads = [word(sender), word(messageType)];
+  const canonical = dynamic(heads, payload);
+  const preimage = dynamic([label("MESSAGE_ID"), S, word(nonce), ...heads], payload);
+  const messageID = hash(preimage);
+  const event = {
+    topics: [
+      keccak256(stringToHex("MessageAppended(bytes32,uint64,address,uint8,bytes,uint64,uint256)")),
+      messageID,
+      word(nonce),
+      word(sender),
+    ],
+    data: pack(word(messageType), word(128), word(9), word(10), body(payload)),
+  };
   return {
-    descriptor,
+    descriptor: d,
     message,
-    serviceGasUnits,
-    ...envelope(descriptor, message, serviceGasUnits),
+    sourceDomain: S,
+    messageType,
+    payload,
+    canonical,
+    preimage,
+    messageID,
+    leaf: messageID,
+    sourceKey: hash(label("SOURCE_KEY"), S, word(sender)),
+    event,
   };
 }
-function discovery(work) {
-  const read = (path) => readFileSync(join(work, path));
-  const load = (path) => JSON.parse(read(path));
-  const { GenericBridge: b } = load("source/manifest.json");
-  const source = load("static-source-" + b.L2OutboxInstanceID + ".json");
-  const { messageID, secondMessage } = load("static-history-result.json");
-  const messageIDs = [messageID, secondMessage];
-  const { tree, rootRef: first, rootIdentity: firstRoot } = load("static-manifest.json");
-  const { rootRef: alternate } = load("static-alternate.json");
-  const { rootRef: next, rootIdentity: nextRoot } = load("static-history-manifest.json");
-  const objects = {};
-  const copy = (path) => {
-    objects[path] = toHex(read("static-stage/" + path));
-    return objects[path];
-  };
-  for (const key of [first, alternate, next]) copy("v1/rootrefs/" + key + ".bin");
-  copy("v1/roots/" + firstRoot + "/root.bin");
-  const raw = copy("v1/roots/" + nextRoot + "/root.bin");
-  const tuple = decodeAbiParameters(
-    parseAbiParameters("bytes32,bytes32,uint32,uint64,uint64,uint64,uint64,uint64,bytes32"),
-    raw,
-  );
-  assert.equal(hash(tag("ROOT_IDENTITY"), raw), nextRoot);
-  assert.equal(source.bridgeVersion, 1);
-  assert.equal(tuple[0], descriptorDomain(source));
-  assert.equal(tuple[1], source.outboxInstanceId);
-  assert.equal(tuple[2], source.bridgeVersion);
-  assert.equal(treeID(tuple[0], source.outboxInstanceId, b.EpochCapacity), tree);
-  const calls = ["activate", "extend-outbox"].map((step, i) => {
-    const event = load(step + ".receipts.json")
-      .flatMap((r) => r.Receipt.logs)
-      .find(
-        (log) =>
-          log.topics[0] === keccak256(stringToHex("MessageAppended(bytes32,bytes32,uint64,bytes)")),
+function principal() {
+  const actions = [];
+  for (const [name, token, fund] of [
+    ["ETH", 0, 24],
+    ["ERC20", 31, 24],
+    ["Native", reserve, reserve],
+    ["BridgeAsset", 32, 32],
+    ["BridgeAsset", 32, controller],
+  ]) {
+    for (const purpose of ["debit", "delivery", "refund"]) {
+      const debit = purpose === "debit";
+      const method = name === "BridgeAsset" ? (debit ? "burn" : "mint") : debit ? "lock" : "pay";
+      const sig =
+        method +
+        name +
+        (debit
+          ? "(bytes32,bytes32,address,uint256)"
+          : "(bytes32,uint8,(bytes32,uint256,address,address))");
+      const id = vector(
+        Number((name === "Native" || name === "BridgeAsset") === (purpose !== "delivery")),
+        true,
+      ).messageID;
+      const preimage = pack(
+        selector(sig).padEnd(66, "0"),
+        id,
+        commitment,
+        ...(debit ? [] : [word(Number(purpose === "refund"))]),
+        word(token),
+        word(debit ? 8 : purpose === "refund" ? 12 : 11),
+        word(amount),
       );
-    assert.equal(event.topics[1], messageIDs[i]);
-    assert.equal(event.topics[2], tuple[0]);
-    assert.equal(event.topics[3], word(i));
-    const [canonical] = decodeAbiParameters(parseAbiParameters("bytes"), event.data);
-    objects["v1/trees/" + tree + "/epochs/0/messages/" + i] = canonical;
-    return canonical;
+      const actionHash = hash(preimage);
+      actions.push({
+        sig,
+        id,
+        purpose,
+        token: addr(token),
+        fund: addr(fund),
+        preimage,
+        actionHash,
+        pending: hash(word(fund), actionHash),
+      });
+    }
+  }
+  return actions;
+}
+function replace(raw, i, v) {
+  return raw.slice(0, 2 + i * 64) + word(v).slice(2) + raw.slice(2 + (i + 1) * 64);
+}
+function wire() {
+  const g = vector(0, false),
+    a = vector(1, true);
+  assert.equal(size(g.canonical), 288);
+  assert.equal(size(a.canonical), 256);
+  const bad = [
+    ["tuple wrapper", pack(word(32), g.canonical)],
+    ["wrong offset", replace(g.canonical, 2, 128)],
+    ["zero sender", replace(g.canonical, 0, 0)],
+    ["dirty address", replace(g.canonical, 0, 1n << 160n)],
+    ["unknown type", replace(g.canonical, 1, 3)],
+    ["invalid type", replace(g.canonical, 1, 0)],
+    ["dirty enum", replace(g.canonical, 1, 258)],
+    ["truncated", g.canonical.slice(0, -2)],
+    ["trailing", pack(g.canonical, "0x00")],
+    ["nonzero padding", g.canonical.slice(0, -2) + "01"],
+    ["wrong data offset", replace(g.canonical, 5, 128)],
+    ["zero gas", replace(g.canonical, 6, 0)],
+    ["dirty gas", replace(g.canonical, 6, max + 1n)],
+    ["zero target", replace(g.canonical, 4, 0)],
+    ["zero commitment", replace(a.canonical, 4, 0)],
+    ["zero principal", replace(a.canonical, 5, 0)],
+    ["zero recipient", replace(a.canonical, 6, 0)],
+    ["zero refund recipient", replace(a.canonical, 7, 0)],
+  ].map(([reason, raw]) => ({ reason, raw }));
+  const S = a.sourceDomain,
+    id = a.messageID,
+    tree = key(S, 0);
+  const root = hash(id, vector(1, false, "0x", 8n).messageID);
+  const checkpoint = pack(S, root, word(9));
+  const record = pack(...[1, 2, 17, 4, 5, 13, 7, 8, 1, S, root, 9].map(word));
+  const acceptedID = hash(label("ACCEPTED"), word(2), word(1), record);
+  const proof = pack(word(17), acceptedID);
+  const evidence = pack(record, word(416), body(proof));
+  const evidenceID = hash(label("ROOT_EVIDENCE"), hash(evidence));
+  const ref = pack(S, word(7), word(9), root, word(1), evidenceID);
+  assert.equal(size(ref) + size(evidence), 704);
+  return {
+    environment,
+    assetDomain,
+    registration,
+    ordinary,
+    commitment,
+    controller,
+    controllerCodeHash: word(38),
+    funding,
+    inherited,
+    approval: hash(inherited),
+    salt: hash(label("BRIDGED_ERC20_CREATE2"), word(2), word(31)),
+    principal: principal(),
+    domains: Object.keys(g.descriptor).map((field, i) => {
+      const d = { ...g.descriptor, [field]: [9, word(9), 9, word(9), word(9), 2, 1][i] };
+      return {
+        field,
+        descriptor: d,
+        domain: source(d),
+        key: hash(label("SOURCE_KEY"), source(d), word(sender)),
+      };
+    }),
+    limits: [0, 1, 31, 32, 33, 64, 65, 4096, 4097].map((n) => {
+      const v = vector(0, false, "0x" + "ab".repeat(n));
+      return {
+        bytes: n,
+        byteLimit: 4096,
+        sendAllowed: n <= 4096,
+        archiveLength: size(v.canonical),
+        messageID: v.messageID,
+      };
+    }),
+    maxNonce: vector(0, false, "0x", max),
+    bad,
+    slots: {
+      domain: S,
+      commitment,
+      id,
+      tree,
+      header: word((1n << 127n) + 7n),
+      root: key(1, BigInt(tree) + 1n),
+      route: key(commitment, key(S, 1)),
+      generic: key(S, 2),
+      debit: key(id, 3),
+      result: key(id, 0),
+      cache: key(root, key(9, 3)),
+    },
+    words: {
+      closed42: word(0x2a02),
+      retired0: word(2),
+      cancelledByRecipient: word(2),
+      cancelledByRetirement: word(0x2a03),
+      cancelledAtMax: word((max << 8n) + 3n),
+      invalid: [5, 258, 260, 1n << 72n].map(word),
+    },
+    checkpoint,
+    request: pack("0x71", checkpoint),
+    static: {
+      treeID: hash(label("TREE_ID"), S, word(7)),
+      acceptedID,
+      record,
+      proof,
+      evidence,
+      evidenceID,
+      ref,
+      rootRefID: hash(label("ROOT_REF"), hash(ref)),
+    },
+  };
+}
+function ranges() {
+  // Split the interval at the largest power of two strictly below its length.
+  const leaf = word(1),
+    memo = new Map([[1, leaf]]);
+  function root(n) {
+    if (!memo.has(n)) {
+      const k = 2 ** Math.floor(Math.log2(n - 1));
+      memo.set(n, hash(root(k), root(n - k)));
+    }
+    return memo.get(n);
+  }
+  function example(n, a, b) {
+    const nodes = [];
+    function visit(start, width, level) {
+      const end = Math.min(start + 2 ** level, n);
+      if (start >= n) return;
+      if (start >= b || end <= a) {
+        nodes.push({ level, start, node: root(end - start) });
+        return;
+      }
+      if (level === 0) return;
+      visit(start, width / 2, level - 1);
+      visit(start + width / 2, width / 2, level - 1);
+    }
+    const h = Math.ceil(Math.log2(n));
+    visit(0, 2 ** h, h);
+    const aux = nodes.sort((u, v) => u.level - v.level || u.start - v.start).map((v) => v.node);
+    return { n, start: a, width: b - a, root: root(n), aux };
+  }
+  const cases = [
+    example(300, 0, 1),
+    example(300, 299, 300),
+    example(300, 0, 16),
+    example(300, 284, 300),
+    example(300, 0, 300),
+  ];
+  assert.deepEqual(
+    cases.map((c) => c.aux.length),
+    [9, 5, 5, 4, 0],
+  );
+  for (const n of [
+    255,
+    256,
+    257,
+    1025,
+    65537,
+    2 ** 24 + 1,
+    2 ** 31 - 1,
+    2 ** 31,
+    2 ** 31 + 1,
+    2 ** 32 - 1,
+    2 ** 32,
+  ]) {
+    for (const w of [1, 3, 16]) cases.push(example(n, 0, w), example(n, n - w, n));
+    const mid = Math.floor(n / 2);
+    cases.push(example(n, mid - 1, mid + 1));
+  }
+  assert.equal(cases.at(-1).aux.length, 62);
+  return { leaf, cases };
+}
+const kind = process.argv[2];
+function epochRoot(start, n) {
+  if (n === 0) return word(0);
+  if (n === 1) return word(start + 1);
+  const split = 2 ** Math.floor(Math.log2(n - 1));
+  return hash(epochRoot(start, split), epochRoot(start + split, n - split));
+}
+if (kind === "root") {
+  const g = vector(1, false, "0x", 8n),
+    a = vector(1, true);
+  const identity = {
+    sourceDomain: a.sourceDomain,
+    outboxInstanceId: a.descriptor.outboxInstanceId,
+    bridgeVersion: 1,
+    epochCapacity: 7,
+    epoch: 1,
+    epochStartNonce: 7,
+    epochCount: 2,
+    rootGlobalCount: 9,
+    root: hash(a.messageID, g.messageID),
+  };
+  emit({
+    identity,
+    id: hash(label("ROOT_IDENTITY"), identity.sourceDomain, word(7), word(9), identity.root),
   });
-  const leaves = calls.map((raw) => keccak256(encode("bytes32,bytes", tag("IMT_LEAF"), raw)));
-  objects["v1/tiles/1/" + tree + "/0/0/0.p/2"] = concatHex(leaves);
-  const zeroes = [zeroHash];
-  for (let i = 1; i < 32; i++) zeroes.push(hash(zeroes[i - 1], zeroes[i - 1]));
-  const digest = zeroes.slice(1).reduce((left, right) => hash(left, right), hash(...leaves));
-  assert.equal(digest, tuple[8]);
-  // An independent minimal H2 anchor exercises first use, then reversed cached ranges.
-  const acceptedID = hash(
-    tag("ACCEPTED"),
-    zeroHash,
-    zeroHash,
-    listCommitment(2),
-    word(7),
-    word(2),
-    zeroHash,
-    zeroHash,
-    word(2),
-    zeroHash,
-    zeroHash,
-    word(1),
-    tuple[0],
-    digest,
-    word(2),
-  );
-  function calldata(order, opening) {
-    const ranges = order.map(
-      (i) => "(0," + i + ",[" + calls[i] + "],[" + [leaves[1 - i], ...zeroes.slice(1)] + "])",
-    );
-    return execFileSync(
-      "cast",
-      [
-        "calldata",
-        "executeMessages((((bytes32,bytes32,uint32,uint64,uint64,uint64,uint64,uint64,bytes32),bytes)[],(uint32,uint64,bytes[],bytes32[])[]))",
-        "([((" + tuple + ")," + opening + ")],[" + ranges + "])",
-      ],
-      { encoding: "utf8" },
-    ).trim();
-  }
-  return {
-    source,
-    tree,
-    first,
-    alternate,
-    next,
-    firstRoot,
-    nextRoot,
-    messageIDs,
-    objects,
-    batch: {
-      acceptedID,
-      first: calldata([0, 1], proof(2, acceptedID)),
-      cached: calldata([1, 0], "0x"),
+} else if (kind === "message-status") {
+  const messageID = vector(1, true).messageID;
+  emit({
+    messageID,
+    slot: key(messageID, 0),
+    status: {
+      none: 0,
+      succeeded: 1,
+      cancelledByRecipient: 2,
+      cancelledByRetirement: 3,
+      disabled: 4,
     },
-  };
-}
-function tiles() {
-  const { next, nextRoot, tree, objects } = readVector("executor/static-discovery.json");
-  const [, version, evidence] = decodeAbiParameters(
-    parseAbiParameters("bytes32,uint32,bytes32"),
-    objects["v1/rootrefs/" + next + ".bin"],
+    terminal: [1, 2, 3],
+  });
+} else if (kind === "epoch")
+  emit(
+    [0, 1, 2, 3, 5, 7, 13, 255, 256, 257, 300].map((count) => ({
+      count,
+      root: epochRoot(0, count),
+    })),
   );
-  assert.equal(version, 1);
-  function reference(format) {
-    const raw = concatHex([nextRoot, word(format), evidence]);
-    return { raw, id: hash(tag("ROOT_REF"), keccak256(raw)) };
-  }
-  // Same root, evidence and message commitments. Format 2 is unimplemented.
-  const valid = reference(1);
-  assert.equal(valid.id, next);
-  return {
-    tree,
-    rootIdentity: nextRoot,
-    evidence,
-    full: "v1/tiles/1/" + tree + "/0/0/0",
-    partial: "v1/tiles/1/" + tree + "/0/0/0.p/2",
-    valid,
-    unsupported: reference(2),
-    badPadding: reference((1n << 32n) | 1n),
-  };
-}
-function encodeRoot(r) {
-  return concatHex(
-    [
-      r.sourceDomain,
-      r.outboxInstanceId,
-      r.bridgeVersion,
-      r.epochCapacity,
-      r.epoch,
-      r.epochStartNonce,
-      r.epochCount,
-      r.rootGlobalCount,
-      r.root,
-    ].map(word),
-  );
-}
-function stagedRoot() {
-  const r = readVector("bridge/root.json").identity;
-  const accepted = {
-    H: 17,
-    E: 13,
-    BlockID: word(2),
-    ConsensusRoot: word(3),
-    ExecutionHash: word(4),
-    ExecutionRoot: word(5),
-    Outbox: { present: true, identity: r.sourceDomain, root: r.root, count: 6 },
-    BatchCommitment: listCommitment(17),
-    ProofConfigHash: word(7),
-  };
-  const record = concatHex([
-    accepted.BatchCommitment,
-    accepted.ProofConfigHash,
-    word(17),
-    word(2),
-    word(3),
-    word(13),
-    word(4),
-    word(5),
-    word(1),
-    r.sourceDomain,
-    r.root,
-    word(6),
-  ]);
-  const acceptedID = hash(tag("ACCEPTED"), zeroHash, word(1), record);
-  const account = ["0xc20102", "0xc20304"],
-    count = ["0xc105"],
-    root = ["0xc20607"];
-  const raw = encodeRoot(r);
-  const rootIdentity = hash(tag("ROOT_IDENTITY"), raw);
-  const opening = proof(accepted.H, acceptedID, account, count, root);
-  const evidence = hash(tag("ROOT_EVIDENCE"), keccak256(opening));
-  const ref = concatHex([rootIdentity, word(1), evidence]);
-  const rootRef = hash(tag("ROOT_REF"), keccak256(ref));
-  const manifest = {
-    tree: treeID(r.sourceDomain, r.outboxInstanceId, r.epochCapacity),
-    epoch: String(r.epoch),
-    count: String(r.epochCount),
-    tileFormatVersion: 1,
-    rootIdentity,
-    evidence,
-    rootRef,
-  };
-  return {
-    accepted,
-    acceptedID,
-    account,
-    count,
-    root,
-    manifest,
-    objects: {
-      ["v1/roots/" + rootIdentity + "/root.bin"]: raw,
-      ["v1/accepted/" + acceptedID + "/record.bin"]: record,
-      ["v1/root-evidence/" + rootIdentity + "/" + evidence + ".bin"]: opening,
-      ["v1/rootrefs/" + rootRef + ".bin"]: ref,
-    },
-  };
-}
-// Keep real account, code, storage and canonical receipt evidence together.
-function replay(work, kind) {
-  const load = (name) => JSON.parse(readFileSync(join(work, name + ".json")));
-  const { rootVector, ...cache } = load("cache-vector");
-  if (kind === "cache") return cache;
-  if (kind === "bootstrap") {
-    const { acceptedID } = load("first.accepted");
-    // enableReceiving has sourceDomain, originIdentity and acceptedID as its first three fields.
-    const [, , embedded] = decodeAbiParameters(
-      parseAbiParameters("bytes32,bytes32,bytes32"),
-      "0x" + cache.enable.slice(10),
-    );
-    assert.equal(embedded, acceptedID);
-    return {
-      acceptedID,
-      calldata: cache.enable,
-      origin: cache.initial,
-      deployment: cache.deployment,
-    };
-  }
-  for (const key of ["epochCapacity", "epoch", "epochStartNonce", "epochCount", "rootGlobalCount"])
-    rootVector.identity[key] = BigInt(rootVector.identity[key]);
-  assert.equal(rootVector.identity.bridgeVersion, 1);
-  assert.equal(rootVector.id, hash(tag("ROOT_IDENTITY"), encodeRoot(rootVector.identity)));
-  return rootVector;
-}
-switch (process.argv[2]) {
-  case "cache":
-  case "bootstrap":
-  case "root":
-    emit(replay(process.argv[3], process.argv[2]));
-    break;
-  case "asset":
-  case "generic":
-    emit([0, 1].map((i) => vector(i, process.argv[2] === "asset")));
-    break;
-  case "static-discovery":
-    emit(discovery(process.argv[3]));
-    break;
-  case "tiles":
-    emit(tiles());
-    break;
-  case "staged-root":
-    emit(stagedRoot());
-    break;
-  default:
-    throw Error(
-      "expected generic, asset, root, cache, bootstrap, static-discovery, tiles or staged-root",
-    );
-}
+else if (kind === "wire") emit(wire());
+else if (kind === "ranges") emit(ranges());
+else if (["asset", "generic"].includes(kind)) emit([0, 1].map((d) => vector(d, kind === "asset")));
+else throw Error("expected epoch, wire, ranges, asset or generic");

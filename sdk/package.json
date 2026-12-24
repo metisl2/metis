@@ -7,13 +7,13 @@
     "./wallet": "./wallet.ts",
     "./refund": "./refund.ts",
     "./bridge": "./bridge.ts",
-    "./claim": "./claim.ts",
     "./imt": "./imt.ts",
     "./key-reveal": "./key-reveal.ts",
     "./execution": "./execution.ts",
     "./outbox-opening": "./outbox-opening.ts",
     "./settlement": "./settlement.ts",
-    "./static-execution": "./static-execution.ts"
+    "./static-execution": "./static-execution.ts",
+    "./delivery": "./delivery.ts"
   },
   "scripts": {
     "test": "node --test *.test.ts",

@@ -419,6 +419,7 @@ contract L1Settlement is Ownable2StepUpgradeable {
                 || post.executionHeight - parent.executionHeight > endHeight - parent.consensusHeight
                 || (post.outbox.present
                         ? outboxDomain == 0 || post.outbox.identity != outboxDomain
+                        || (post.outbox.count == 0 && post.outbox.root != 0)
                         : post.outbox.identity != 0 || post.outbox.root != 0 || post.outbox.count != 0)
                 || (parent.outbox.present
                     && (!post.outbox.present

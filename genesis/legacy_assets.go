@@ -12,6 +12,7 @@ import (
 
 	"github.com/ethereum/go-ethereum/accounts/abi"
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/core/vm"
 	"github.com/ethereum/go-ethereum/crypto"
@@ -26,30 +27,36 @@ var (
 	decimalsMethod = abimethod.New("decimals()")
 )
 
+// Values follow AssetKind. Only pre-existing representations are admitted here.
 const (
-	standardERC20Asset        = 1
-	nativeETHAsset            = 2
-	nativeMETISAsset          = 3
-	legacyERC20Representation = 2
-	l2ETHRepresentation       = 3
-	nativeMETISRepresentation = 4
+	nativeETHAsset   uint8 = 1
+	nativeMETISAsset uint8 = 2
+	legacyERC20Asset uint8 = 4
 )
 
-// LegacyAssetApproval uses the registerLegacy ABI. Both chains commit the same
-// descriptor, controller identity and funding acceptance before enabling a direction.
+// LegacyAssetApproval is the frozen part of one registerLegacy entry. The proof
+// is derived from the complete list and is never included in the leaf.
 type LegacyAssetApproval struct {
-	Mapping struct {
-		L1Network, L2Network, AssetId                          common.Hash
-		Version                                                uint32
-		AssetType, RepresentationKind                          uint8
-		L1Token, L2Token, L1Adapter, L2Adapter                 common.Address
-		L1TokenCode, L2TokenCode, L1AdapterCode, L2AdapterCode common.Hash
-		Decimals, Directions                                   uint8
-		L1Escrow                                               common.Address
+	Registration struct {
+		L1Token, L2Asset       common.Address
+		Generation             uint32
+		Directions, Decimals   uint8
+		L1CodeHash, L2CodeHash common.Hash
 	}
-	Acceptance struct {
+	Funding struct {
 		LiabilityRoot, BackingBlockHash, SettlementEvidence common.Hash
 		TotalLiability, AttributableBacking                 *big.Int
+	}
+}
+
+func (a LegacyAssetApproval) kind(m Manifest) uint8 {
+	switch a.Registration.L1Token {
+	case common.Address{}:
+		return nativeETHAsset
+	case m.GenericBridge.L1METISToken:
+		return nativeMETISAsset
+	default:
+		return legacyERC20Asset
 	}
 }
 
@@ -68,37 +75,37 @@ func (m Manifest) verifyMappingApprovals(artifacts string, l1, controllerHash co
 	if err != nil {
 		return err
 	}
-	domain := crypto.Keccak256([]byte("METIS_LEGACY_MAPPING_APPROVAL_V1"))
+	tag := crypto.Keccak256([]byte("METIS_LEGACY_MAPPING_APPROVAL_V1"))
+	domain := m.GenericBridge.assetDomain(l1, m.Instance).hash()
 	leaves := make([]common.Hash, 0, len(ref.AssetApprovals))
-	assetDomain := crypto.Keccak256([]byte("METIS_ASSET_ID_V1"))
-	type mappingVersion struct {
-		asset   common.Hash
-		version uint32
+	type generation struct {
+		token  common.Address
+		number uint32
 	}
-	versions := make(map[mappingVersion]bool)
+	seen := make(map[generation]bool)
 	for _, approval := range ref.AssetApprovals {
-		mapping, a := approval.Mapping, approval.Acceptance
-		if err := approval.verifyAcceptance(l1, m.Instance); err != nil {
+		d := approval.Registration
+		if err := approval.verifyAcceptance(); err != nil {
 			return err
 		}
-		id := crypto.Keccak256Hash(assetDomain, l1[:], common.LeftPadBytes([]byte{mapping.AssetType}, 32), common.LeftPadBytes(mapping.L1Token[:], 32))
-		version := mappingVersion{id, mapping.Version}
-		if id != mapping.AssetId || mapping.Version == 0 || versions[version] {
-			return errors.New("invalid or repeated legacy asset mapping version")
+		key := generation{d.L1Token, d.Generation}
+		if d.Generation == 0 || seen[key] {
+			return errors.New("invalid or repeated legacy asset generation")
 		}
-		versions[version] = true
+		seen[key] = true
 		if err := approval.verifyRepresentation(m, accounts); err != nil {
 			return err
 		}
-		descriptor, err := inputs[:1].Pack(mapping)
+		descriptor, err := inputs[:1].Pack(d)
 		if err != nil {
 			return err
 		}
-		funding, err := inputs[1:2].Pack(a)
+		funding, err := inputs[1:].Pack(approval.Funding)
 		if err != nil {
 			return err
 		}
-		leaves = append(leaves, crypto.Keccak256Hash(domain, descriptor, common.LeftPadBytes(legacyController[:], 32), controllerHash[:], funding))
+		kind := common.Hash{31: approval.kind(m)}
+		leaves = append(leaves, crypto.Keccak256Hash(tag, domain[:], kind[:], descriptor, common.LeftPadBytes(legacyController[:], 32), controllerHash[:], funding))
 	}
 
 	if approvalRoot(leaves) != ref.ApprovedMappings {
@@ -110,76 +117,127 @@ func (m Manifest) verifyMappingApprovals(artifacts string, l1, controllerHash co
 // checkOpeningLiabilities measures the minimum inherited debt at the accepted Genesis cut.
 // Every approval for an underlying covers its entire debt, regardless of representations or versions.
 func (m Manifest) checkOpeningLiabilities(evm *vm.EVM) error {
-	ref := m.Migration
-	// One L2 representation can have several versions. Verify each descriptor's identity and
-	// decimals against its token, and count each preserved token once even when still disabled.
-	approved := make(map[common.Address]historicalTokenIdentity)
-	debts := make(map[common.Address]*big.Int)
-	for _, a := range ref.AssetApprovals {
-		d := a.Mapping
-		if d.AssetType != standardERC20Asset {
-			continue
-		}
-		id := historicalTokenIdentity{d.L1Token, d.Decimals}
-		if prev, ok := approved[d.L2Token]; ok && prev != id {
-			return errors.New("conflicting approved historical token identity")
-		}
-		approved[d.L2Token] = id
-		debts[d.L1Token] = new(big.Int)
+	inventory, err := m.legacyInventory(evm)
+	if err != nil {
+		return err
 	}
-	if len(approved) != 0 {
-		seen := make(map[common.Address]bool)
-		for _, token := range ref.PreservedTokens {
-			if seen[token] {
-				continue
-			}
-			seen[token] = true
-			if err := addHistoricalDebt(evm, token, approved, debts); err != nil {
-				return err
-			}
+	debts := make(map[common.Address]*big.Int)
+	for _, record := range inventory {
+		total := debts[record.L1Token]
+		if total == nil {
+			total = new(big.Int)
+			debts[record.L1Token] = total
 		}
+		total.Add(total, record.Supply)
 	}
 	return m.verifyOpeningDebt(evm, debts)
 }
 
-func (approval LegacyAssetApproval) verifyRepresentation(m Manifest, accounts map[common.Hash]migrationAccount) error {
-	mapping := approval.Mapping
-	if mapping.L1Adapter == (common.Address{}) || mapping.L2Adapter == (common.Address{}) || mapping.L1Escrow == (common.Address{}) ||
-		mapping.L1AdapterCode == (common.Hash{}) || mapping.L2AdapterCode == (common.Hash{}) {
-		return errors.New("missing legacy mapping adapter or escrow")
+// LegacySupply records an actual historical token's debt, including unapproved holdings.
+type LegacySupply struct {
+	L1Token, L2Asset common.Address
+	Supply           *big.Int
+}
+
+// LegacyInventory binds the measured supplies to the initial approval domain.
+// Later upgrades do not change the C under which a token was first admitted.
+type LegacyInventory struct {
+	ControllerCodeHash common.Hash `json:",omitzero"`
+	ApprovedMappings   common.Hash `json:",omitzero"`
+	Tokens             []LegacySupply
+}
+
+// LegacyInventory reads every inherited token at the caller's authenticated state.
+func (i *Image) LegacyInventory(chain core.ChainContext, header *types.Header, db vm.StateDB) (LegacyInventory, error) {
+	if i.manifest.Migration == nil {
+		return LegacyInventory{}, nil
 	}
-	system := systemAddresses
-	switch mapping.AssetType {
-	case standardERC20Asset:
-		if mapping.RepresentationKind != legacyERC20Representation || !slices.Contains(m.Migration.PreservedTokens, mapping.L2Token) ||
-			mapping.L2Token == wrappedMetis || mapping.L2Token == (common.Address{}) ||
-			mapping.L2Token == system.L2ETH || mapping.L2Token == system.L2NativeReserve {
-			return errors.New("approved token outside preserved historical inventory")
+	// Use the authenticated header, including the post-Merge fork context,
+	// so getters execute under the same rules as the installed block.
+	block := core.NewEVMBlockContext(header, chain, &header.Coinbase)
+	evm := vm.NewEVM(block, db, chain.Config(), vm.Config{})
+	tokens, err := i.manifest.legacyInventory(evm)
+	if err != nil {
+		return LegacyInventory{}, err
+	}
+	return LegacyInventory{
+		ControllerCodeHash: crypto.Keccak256Hash(i.Execution.Alloc[legacyController].Code),
+		ApprovedMappings:   i.manifest.Migration.ApprovedMappings,
+		Tokens:             tokens,
+	}, nil
+}
+
+func (m Manifest) legacyInventory(evm *vm.EVM) ([]LegacySupply, error) {
+	ref := m.Migration
+	if ref == nil {
+		return nil, nil
+	}
+	approved := make(map[common.Address]historicalTokenIdentity)
+	for _, a := range ref.AssetApprovals {
+		if a.kind(m) != legacyERC20Asset {
+			continue
 		}
-		if mapping.L1Token == (common.Address{}) || mapping.L1Token == m.GenericBridge.L1METISToken || mapping.L1TokenCode == (common.Hash{}) {
-			return errors.New("invalid legacy ERC20 underlying")
+		d := a.Registration
+		id := historicalTokenIdentity{d.L1Token, d.Decimals}
+		if prev, ok := approved[d.L2Asset]; ok && prev != id {
+			return nil, errors.New("conflicting approved historical token identity")
 		}
+		approved[d.L2Asset] = id
+	}
+	inventory := make([]LegacySupply, 0, len(ref.PreservedTokens))
+	seen := make(map[common.Address]bool)
+	for _, token := range ref.PreservedTokens {
+		if seen[token] {
+			continue
+		}
+		seen[token] = true
+		if token == wrappedMetis || token == systemAddresses.L2ETH || token == systemAddresses.L2NativeReserve || token == (common.Address{}) {
+			return nil, errors.New("reserved asset in historical ERC20 inventory")
+		}
+		entry, err := readLegacySupply(evm, token, approved)
+		if err != nil {
+			return nil, err
+		}
+		if m.GenericBridge != nil && entry.L1Token == m.GenericBridge.L1METISToken {
+			return nil, errors.New("inherited ERC20 uses reserved METIS underlying")
+		}
+		inventory = append(inventory, entry)
+	}
+	return inventory, nil
+}
+
+func (a LegacyAssetApproval) verifyRepresentation(m Manifest, accounts map[common.Hash]migrationAccount) error {
+	d := a.Registration
+	fixed := systemAddresses
+	switch a.kind(m) {
 	case nativeETHAsset:
-		if mapping.RepresentationKind != l2ETHRepresentation || mapping.L2Token != system.L2ETH ||
-			mapping.L1Token != (common.Address{}) || mapping.L1TokenCode != (common.Hash{}) || mapping.Decimals != 18 {
+		if d.L2Asset != fixed.L2ETH || d.L1CodeHash != (common.Hash{}) || d.Decimals != 18 {
 			return errors.New("invalid legacy native ETH mapping")
 		}
 	case nativeMETISAsset:
-		if mapping.RepresentationKind != nativeMETISRepresentation || mapping.L2Token != system.L2NativeReserve ||
-			mapping.L1Token != m.GenericBridge.L1METISToken || mapping.L1TokenCode == (common.Hash{}) || mapping.Decimals != 18 {
+		if d.L2Asset != fixed.L2NativeReserve || d.L1CodeHash == (common.Hash{}) || d.Decimals != 18 {
 			return errors.New("invalid legacy native METIS mapping")
 		}
 	default:
-		return errors.New("unsupported legacy asset type")
+		if d.L1CodeHash == (common.Hash{}) {
+			return errors.New("missing legacy ERC20 underlying code hash")
+		}
+		if !slices.Contains(m.Migration.PreservedTokens, d.L2Asset) || d.L2Asset == wrappedMetis || d.L2Asset == (common.Address{}) ||
+			d.L2Asset == fixed.L2ETH || d.L2Asset == fixed.L2NativeReserve {
+			return errors.New("approved token outside preserved historical inventory")
+		}
 	}
-	key := crypto.Keccak256Hash(mapping.L2Token[:])
-	if account, exists := accounts[key]; !exists || account.CodeHash == types.EmptyCodeHash || account.CodeHash != mapping.L2TokenCode {
+	key := crypto.Keccak256Hash(d.L2Asset[:])
+	if account, exists := accounts[key]; !exists || account.CodeHash == (common.Hash{}) || account.CodeHash == types.EmptyCodeHash || account.CodeHash != d.L2CodeHash {
 		return errors.New("approved legacy representation code differs")
 	}
 	return nil
 }
 
 func approvalRoot(leaves []common.Hash) common.Hash {
+	if len(leaves) == 0 {
+		return common.Hash{}
+	}
 	// Complete binary tree with sorted leaves, as in OpenZeppelin's Merkle tree.
 	slices.SortFunc(leaves, func(a, b common.Hash) int { return bytes.Compare(a[:], b[:]) })
 	nodes := make([]common.Hash, 2*len(leaves)-1)
@@ -196,10 +254,10 @@ func approvalRoot(leaves []common.Hash) common.Hash {
 	return nodes[0]
 }
 
-func (approval LegacyAssetApproval) verifyAcceptance(l1, l2 common.Hash) error {
-	mapping, a := approval.Mapping, approval.Acceptance
-	if mapping.L2Network != l2 || mapping.L1Network != l1 || mapping.Directions == 0 || mapping.Directions > 3 {
-		return errors.New("invalid legacy mapping network or directions")
+func (approval LegacyAssetApproval) verifyAcceptance() error {
+	a := approval.Funding
+	if approval.Registration.Directions == 0 || approval.Registration.Directions > 3 {
+		return errors.New("invalid legacy mapping directions")
 	}
 	if a.LiabilityRoot == (common.Hash{}) || a.BackingBlockHash == (common.Hash{}) || a.SettlementEvidence == (common.Hash{}) ||
 		a.TotalLiability == nil || a.TotalLiability.Sign() < 0 || a.AttributableBacking == nil ||
@@ -211,7 +269,10 @@ func (approval LegacyAssetApproval) verifyAcceptance(l1, l2 common.Hash) error {
 
 func historicalWord(evm *vm.EVM, token common.Address, method abimethod.Method) (common.Hash, error) {
 	data, _, err := evm.StaticCall(common.Address{}, token, method.ID[:], vm.NewGasBudget(params.MaxTxGas, 0))
-	if err != nil || len(data) != common.HashLength {
+	if err != nil {
+		return common.Hash{}, fmt.Errorf("historical token %s %s: %w", token, method.Signature, err)
+	}
+	if len(data) != common.HashLength {
 		return common.Hash{}, fmt.Errorf("historical token %s %s returned an invalid word", token, method.Signature)
 	}
 	return common.BytesToHash(data), nil
@@ -222,42 +283,37 @@ type historicalTokenIdentity struct {
 	decimals   uint8
 }
 
-func addHistoricalDebt(evm *vm.EVM, token common.Address, approved map[common.Address]historicalTokenIdentity, debts map[common.Address]*big.Int) error {
+func readLegacySupply(evm *vm.EVM, token common.Address, approved map[common.Address]historicalTokenIdentity) (LegacySupply, error) {
 	word, err := historicalWord(evm, token, l1TokenMethod)
 	if err != nil {
-		return err
+		return LegacySupply{}, err
 	}
 	underlying := common.BytesToAddress(word[:])
 	if common.BytesToHash(underlying[:]) != word || underlying == (common.Address{}) {
-		return fmt.Errorf("invalid historical underlying at %s", token)
+		return LegacySupply{}, fmt.Errorf("invalid historical underlying at %s", token)
 	}
 	if id, ok := approved[token]; ok {
 		bridge, err := historicalWord(evm, token, l2BridgeMethod)
 		if err != nil {
-			return err
+			return LegacySupply{}, err
 		}
 		decimals, err := historicalWord(evm, token, decimalsMethod)
 		if err != nil {
-			return err
+			return LegacySupply{}, err
 		}
 		if underlying != id.underlying || bridge != common.BytesToHash(legacyController[:]) || decimals != common.BytesToHash([]byte{id.decimals}) {
-			return fmt.Errorf("approved historical identity or decimals differ at %s", token)
+			return LegacySupply{}, fmt.Errorf("approved historical identity or decimals differ at %s", token)
 		}
-	}
-	total := debts[underlying]
-	if total == nil {
-		return nil
 	}
 	supply, err := historicalWord(evm, token, totalSupplyMethod)
 	if err != nil {
-		return err
+		return LegacySupply{}, err
 	}
-	total.Add(total, supply.Big())
-	return nil
+	return LegacySupply{L1Token: underlying, L2Asset: token, Supply: supply.Big()}, nil
 }
 
 func legacyApprovalInputs(artifacts string) (abi.Arguments, error) {
-	raw, err := fs.ReadFile(os.DirFS(artifacts), "LegacyAssetMappingRegistry.sol/LegacyAssetMappingRegistry.json")
+	raw, err := fs.ReadFile(os.DirFS(artifacts), "LegacyAssetMappingRegistry.sol/LegacyL2AssetMappingRegistry.json")
 	if err != nil {
 		return nil, err
 	}
@@ -270,26 +326,30 @@ func legacyApprovalInputs(artifacts string) (abi.Arguments, error) {
 		return nil, err
 	}
 	inputs := contract.Methods["registerLegacy"].Inputs
-	if len(inputs) != 3 {
+	if len(inputs) != 1 || inputs[0].Type.T != abi.SliceTy || inputs[0].Type.Elem.T != abi.TupleTy {
 		return nil, errors.New("missing legacy registry acceptance ABI")
 	}
-	return inputs, nil
+	entry := inputs[0].Type.Elem
+	if !slices.Equal(entry.TupleRawNames, []string{"registration", "funding", "proof"}) {
+		return nil, errors.New("invalid registerLegacy entry")
+	}
+	return abi.Arguments{{Type: *entry.TupleElems[0]}, {Type: *entry.TupleElems[1]}}, nil
 }
 
 func (m Manifest) verifyOpeningDebt(evm *vm.EVM, debts map[common.Address]*big.Int) error {
 	ref := m.Migration
 	for _, a := range ref.AssetApprovals {
 		var required *big.Int
-		switch a.Mapping.AssetType {
+		switch a.kind(m) {
 		case nativeETHAsset:
 			required = ref.L2ETHSupplyWei.ToBig() // checked against the installed L2ETH totalSupply
 		case nativeMETISAsset:
 			required = new(big.Int).Sub(wei(m.SupplyGwei), evm.StateDB.GetBalance(systemAddresses.L2NativeReserve).ToBig())
 		default:
-			required = debts[a.Mapping.L1Token]
+			required = debts[a.Registration.L1Token]
 		}
-		if required == nil || a.Acceptance.TotalLiability.Cmp(required) < 0 {
-			return fmt.Errorf("approved liability below Genesis supply for asset %s", a.Mapping.AssetId)
+		if required == nil || a.Funding.TotalLiability.Cmp(required) < 0 {
+			return fmt.Errorf("approved liability below Genesis supply for asset %s", a.Registration.L1Token)
 		}
 	}
 	return nil

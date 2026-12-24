@@ -37,11 +37,11 @@ func TestIncrementalPublication(t *testing.T) {
 		t.Fatal(err)
 	}
 	envelope := fixture.Objects[fmt.Sprintf("v1/trees/%s/epochs/0/messages/0", fixture.Tree)]
-	if _, _, err = bridge.DecodeAppended(fixture.Source, envelope); err != nil {
+	if _, _, err = bridge.DecodeAppended(fixture.Source, 0, envelope); err != nil {
 		t.Fatal(err)
 	}
 	for _, base := range []uint64{1 << 16, 1 << 20} {
-		e, _ := imt.NewEpoch(base+imt.TileCapacity, common.Hash{})
+		e, _ := imt.NewEpoch(base + imt.TileCapacity)
 		space := imt.TileSpace{TileFormatVersion: imt.TileFormatV1, Tree: crypto.Keccak256Hash([]byte(fmt.Sprintf("M7 load %d", base)))}
 		appendLeaf := func(n uint64) {
 			var h common.Hash
@@ -102,12 +102,11 @@ func TestIncrementalPublication(t *testing.T) {
 			publish(base + i + 1)
 		}
 		count := base + imt.TileCapacity
-		// Set the ABI uint64 sourceNonce to this exact last position.
-		binary.BigEndian.PutUint64(envelope[88:96], count-1)
-		message, commit, err := bridge.DecodeAppended(fixture.Source, envelope)
-		if err != nil || message.SourceNonce != count-1 {
-			t.Fatal("invalid measured Envelope", err)
+		_, commit, err := bridge.DecodeAppended(fixture.Source, count-1, envelope)
+		if err != nil {
+			t.Fatal(err)
 		}
+
 		if err = e.Append(commit.Leaf); err != nil {
 			t.Fatal(err)
 		}
@@ -129,11 +128,11 @@ func TestIncrementalPublication(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, opened, err := bridge.DecodeAppended(fixture.Source, downloaded)
+		_, opened, err := bridge.DecodeAppended(fixture.Source, count-1, downloaded)
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, err = imt.ProofFromTiles(e.Root(), common.Hash{}, count, count-1, []common.Hash{opened.Leaf}, func(tile imt.Tile) ([]byte, error) {
+		_, err = imt.ProofFromTiles(e.Root(), count, count-1, []common.Hash{opened.Leaf}, func(tile imt.Tile) ([]byte, error) {
 			key, err := tile.Path(space)
 			if err != nil {
 				return nil, err

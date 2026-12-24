@@ -13,11 +13,11 @@ import (
 
 // StaticProof reconstructs boundary nodes from exact HTTP objects and checks
 // the supplied leaves against a root authenticated by the caller.
-func StaticProof(ctx context.Context, client *http.Client, origin *url.URL, space TileSpace, root, emptyLeaf common.Hash, count, start uint64, leaves []common.Hash) ([]common.Hash, error) {
+func StaticProof(ctx context.Context, client *http.Client, origin *url.URL, space TileSpace, root common.Hash, count, start uint64, leaves []common.Hash) ([]common.Hash, error) {
 	if space.TileFormatVersion != TileFormatV1 {
 		return nil, errors.New("unsupported tile format version")
 	}
-	return ProofFromTiles(root, emptyLeaf, count, start, leaves, func(t Tile) ([]byte, error) {
+	return ProofFromTiles(root, count, start, leaves, func(t Tile) ([]byte, error) {
 		path, err := t.Path(space)
 		if err != nil {
 			return nil, err
@@ -45,16 +45,16 @@ func StaticProof(ctx context.Context, client *http.Client, origin *url.URL, spac
 
 // ProofFromTiles checks a contiguous opening from independently supplied immutable
 // objects. A bounded per-proof cache reads each exact coordinate at most once.
-func ProofFromTiles(root, emptyLeaf common.Hash, count, start uint64, leaves []common.Hash, read func(Tile) ([]byte, error)) ([]common.Hash, error) {
+func ProofFromTiles(root common.Hash, count, start uint64, leaves []common.Hash, read func(Tile) ([]byte, error)) ([]common.Hash, error) {
 	width := uint64(len(leaves))
 	if count > 1<<Depth || start >= count || width == 0 || width > count-start {
 		return nil, errors.New("range outside historical extent")
 	}
-	resolve := tileResolver(count, emptyLeaf, read)
+	resolve := tileResolver(count, read)
 	aux := make([]common.Hash, 0, 2*Depth)
 	row := leaves
 	end := start + width
-	for level := range uint8(Depth) {
+	for level, n := uint8(0), count; n > 1; level, n = level+1, (n+1)/2 {
 		next := make([]common.Hash, 0, (len(row)+2)/2)
 		var left common.Hash
 		hasLeft := start%2 != 0
@@ -74,13 +74,15 @@ func ProofFromTiles(root, emptyLeaf common.Hash, count, start uint64, leaves []c
 			}
 			hasLeft = !hasLeft
 		}
-		if end%2 != 0 {
+		if end%2 != 0 && end < n {
 			h, err := resolve(level, end)
 			if err != nil {
 				return nil, err
 			}
 			aux = append(aux, h)
 			next = append(next, pair(left, h))
+		} else if hasLeft {
+			next = append(next, left)
 		}
 		row = next
 		start >>= 1
@@ -92,17 +94,12 @@ func ProofFromTiles(root, emptyLeaf common.Hash, count, start uint64, leaves []c
 	return aux, nil
 }
 
-func tileResolver(count uint64, emptyLeaf common.Hash, read func(Tile) ([]byte, error)) func(uint8, uint64) (common.Hash, error) {
-	empty := [Depth + 1]common.Hash{emptyLeaf}
-	for i := range Depth {
-		empty[i+1] = pair(empty[i], empty[i])
-	}
+func tileResolver(count uint64, read func(Tile) ([]byte, error)) func(uint8, uint64) (common.Hash, error) {
+
 	cache := make(tileCache)
 	var resolve func(uint8, uint64) (common.Hash, error)
 	resolve = func(level uint8, index uint64) (common.Hash, error) {
-		if index<<level >= count {
-			return empty[level], nil
-		}
+
 		if level%TileHeight == 0 && (index+1)<<level <= count {
 			t := Tile{level, index / TileCapacity, uint16(min(uint64(TileCapacity), (count>>level)-(index/TileCapacity)*TileCapacity))}
 			return cache.node(t, index, read)
@@ -110,6 +107,9 @@ func tileResolver(count uint64, emptyLeaf common.Hash, read func(Tile) ([]byte, 
 		left, err := resolve(level-1, index*2)
 		if err != nil {
 			return common.Hash{}, err
+		}
+		if (index*2+1)<<(level-1) >= count {
+			return left, nil
 		}
 		right, err := resolve(level-1, index*2+1)
 		if err != nil {

@@ -24,6 +24,7 @@ import (
 
 	"github.com/ethereum/go-ethereum/common/hexutil"
 
+	"github.com/metisl2/metis/executor/imt"
 	"github.com/metisl2/metis/executor/indexer"
 	"github.com/metisl2/metis/executor/publication"
 	"github.com/metisl2/metis/genesis"
@@ -33,6 +34,7 @@ import (
 	"github.com/metisl2/metis/l1source"
 	metisnode "github.com/metisl2/metis/node"
 	"github.com/metisl2/metis/protocol"
+	"github.com/metisl2/metis/protocol/bridge"
 	metisrpc "github.com/metisl2/metis/rpc"
 	"github.com/metisl2/metis/txpool"
 )
@@ -397,16 +399,23 @@ func verifyLivePromotion(t *testing.T, work string, image *genesis.Image, idx *i
 	t.Helper()
 	ctx := t.Context()
 	m := task.Manifest
-	firstDir := filepath.Join(work, "static-stage", "v1", "root-evidence", m.RootIdentity.Hex())
-	names, err := os.ReadDir(firstDir)
-	if err != nil || len(names) != 1 || names[0].Name() == m.Evidence.Hex()+".bin" {
-		t.Fatal("need a distinct first opening", names, err)
-	}
-	first, err := os.ReadFile(filepath.Join(firstDir, names[0].Name()))
+	bound, closer, err := db.Get([]byte("first/" + m.RootIdentity.Hex()))
 	if err != nil {
 		t.Fatal(err)
 	}
-	digest := crypto.Keccak256Hash(first)
+	if len(bound) != 2*common.HashLength {
+		_ = closer.Close()
+		t.Fatal("invalid retained first authentication")
+	}
+	digest := common.Hash(bound[common.HashLength:])
+	if err = closer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	first, err := firstStagedProof(work, image, m, digest)
+	if err != nil {
+		t.Fatal("need distinct first opening", err)
+	}
+
 	get := func(path string, want int) []byte {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, r.Endpoint+"/"+r.Bucket+"/v1/"+path, nil)
 		if err != nil {
@@ -490,4 +499,48 @@ func TestNativePublicationRestart(t *testing.T) {
 	if !errors.Is(err, l1source.ErrFinalityConflict) || !strings.Contains(err.Error(), "verified-pair") {
 		t.Fatal("lost conflict evidence across restart", err)
 	}
+}
+
+// Locate the first root by its full identity. The static evidence object
+// contains both the record and proof, but the cache authenticates only proof.
+func firstStagedProof(work string, image *genesis.Image, m publication.Manifest, digest common.Hash) ([]byte, error) {
+	stage := filepath.Join(work, "static-stage", "v1")
+	names, err := filepath.Glob(filepath.Join(stage, "rootrefs", "*.bin"))
+	if err != nil {
+		return nil, err
+	}
+	d, _, _ := image.OutboxProfile()
+	for _, path := range names {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			return nil, err
+		}
+		root, evidence, err := imt.ReadRootRef(raw, d)
+		if err != nil {
+			return nil, err
+		}
+		id, err := root.ID()
+		if err != nil {
+			return nil, err
+		}
+		if id != m.RootIdentity || evidence == m.Evidence {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(stage, "root-evidence", evidence.Hex()+".bin"))
+		if err != nil {
+			return nil, err
+		}
+		_, opening, err := bridge.DecodeRootEvidence(data)
+		if err != nil {
+			return nil, err
+		}
+		first, err := opening.EncodeABI()
+		if err != nil {
+			return nil, err
+		}
+		if crypto.Keccak256Hash(first) == digest {
+			return first, nil
+		}
+	}
+	return nil, errors.New("missing first proof")
 }

@@ -3,7 +3,7 @@ use alloy_consensus::{Transaction, TxEnvelope, transaction::SignerRecoverable};
 use alloy_eips::eip2718::Decodable2718;
 use alloy_primitives::U256;
 use alloy_sol_types::{SolCall, SolValue, sol};
-use metis_protocol::addresses::{L2_FEE_LEDGER, L2_OPERATIONS_VAULT};
+use metis_protocol::addresses::L2_OPERATIONS_VAULT;
 use serde_json::Value;
 
 sol! {
@@ -17,7 +17,7 @@ pub struct Authority {
     role_call: usize,
     old: [u8; 20],
     nominee: [u8; 20],
-    fee_owner: [u8; 20],
+    outsider: [u8; 20],
 }
 
 impl Authority {
@@ -28,7 +28,8 @@ impl Authority {
             old: address("OperationsVaultOwner"),
             nominee: alloy_primitives::address!("d41c057fd1c78805aac12b0a94a405c0461a6fbb")
                 .into_array(),
-            fee_owner: address("FeeLedgerOwner"),
+            outsider: alloy_primitives::address!("f1f6619b38a98d6de0800f1defc0a6399eb6d30c")
+                .into_array(),
         }
     }
 
@@ -39,8 +40,7 @@ impl Authority {
         let Some(recipient) = tx.to() else { return };
         let to = recipient.as_slice();
         let vault_address = L2_OPERATIONS_VAULT.as_slice();
-        let ledger = L2_FEE_LEDGER.as_slice();
-        if to != vault_address && to != ledger {
+        if to != vault_address {
             return;
         }
         assert!(tx.is_eip1559());
@@ -49,14 +49,14 @@ impl Authority {
         let call = tx.input().as_ref();
         let receipt = rlp_list(&receipt[1..]);
         let status = decode_exact::<u8>(receipt[0]).unwrap();
-        if to == vault_address && call.is_empty() {
+        if call.is_empty() {
             assert_eq!(status, 1);
             *vault = vault.checked_add(tx.value()).unwrap();
             return;
         }
         let old = self.old.into();
         let nominee = self.nominee.into();
-        let fee_owner = self.fee_owner.into();
+        let outsider = self.outsider.into();
         let recipient = alloy_primitives::U160::from(0xabcd)
             .to_be_bytes::<20>()
             .into();
@@ -84,12 +84,25 @@ impl Authority {
             ),
             4 => (vault_address, old, withdraw.abi_encode(), 0),
             5 => (vault_address, nominee, withdraw.abi_encode(), 1),
-            6 => (ledger, nominee, nominate.abi_encode(), 0),
-            7 => (ledger, fee_owner, nominate.abi_encode(), 1),
-            8 => (vault_address, fee_owner, withdraw.abi_encode(), 0),
-            9 => (ledger, nominee, acceptOwnershipCall {}.abi_encode(), 0),
-            10 => (ledger, old, acceptOwnershipCall {}.abi_encode(), 1),
-            11 => (ledger, fee_owner, nominate.abi_encode(), 0),
+            6 => (vault_address, outsider, nominate.abi_encode(), 0),
+            7 => (vault_address, nominee, nominate.abi_encode(), 1),
+            8 => (vault_address, outsider, withdraw.abi_encode(), 0),
+            9 => (
+                vault_address,
+                outsider,
+                acceptOwnershipCall {}.abi_encode(),
+                0,
+            ),
+            10 => (
+                vault_address,
+                nominee,
+                transferOwnershipCall {
+                    successor: alloy_primitives::Address::ZERO,
+                }
+                .abi_encode(),
+                1,
+            ),
+            11 => (vault_address, old, acceptOwnershipCall {}.abi_encode(), 0),
             _ => panic!("unexpected additional funds scenario call"),
         };
         assert_eq!(to, contract);
@@ -102,21 +115,26 @@ impl Authority {
             .into_iter()
             .map(rlp_list)
             .filter(|log| rlp_bytes(log[0]) == vault_address);
-        if matches!(self.role_call, 1 | 4) {
+        if matches!(self.role_call, 1 | 4 | 8 | 11) {
             let event = vault_events.next().expect("ownership event");
-            let signature = if self.role_call == 1 {
+            let signature = if self.role_call != 4 {
                 "OwnershipTransferStarted(address,address)"
             } else {
                 "OwnershipTransferred(address,address)"
             };
             let topics = rlp_list(event[1]);
             assert_eq!(rlp_bytes(topics[0]), keccak256(signature.as_bytes()).0);
-            assert_eq!(rlp_bytes(topics[1]), old.abi_encode());
-            assert_eq!(rlp_bytes(topics[2]), nominee.abi_encode());
+            let (from, to) = match self.role_call {
+                8 => (nominee, old),
+                11 => (nominee, alloy_primitives::Address::ZERO),
+                _ => (old, nominee),
+            };
+            assert_eq!(rlp_bytes(topics[1]), from.abi_encode());
+            assert_eq!(rlp_bytes(topics[2]), to.abi_encode());
             assert!(vault_events.next().is_none());
             return;
         }
-        if to != vault_address || status == 0 {
+        if status == 0 {
             assert!(vault_events.next().is_none());
             return;
         }

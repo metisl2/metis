@@ -257,7 +257,7 @@ if (action === "init") {
     },
     Dispatcher: system.L2BridgeDispatcher,
     DispatcherCodeHash: keccak256(await l2.getCode({ address: system.L2BridgeDispatcher })),
-    FeeLedger: system.L2FeeLedger,
+    EpochCapacity: m.GenericBridge.EpochCapacity,
     ProtocolVersion,
     KeystoreFile: path(keyFile),
     PasswordFile: path("operator.password"),
@@ -312,7 +312,7 @@ if (action === "init") {
     readFileSync("contracts/out/L2BridgeDispatcher.sol/L2BridgeDispatcher.json"),
   );
   const settlement = JSON.parse(readFileSync("contracts/out/L1Settlement.sol/L1Settlement.json"));
-  const [ethHead, metisHead, accepted, logs, checkpoint] = await Promise.all([
+  const [ethHead, metisHead, accepted, logs, cancellations, checkpoint] = await Promise.all([
     l1.getBlockNumber(),
     api(resolve(work), "validator", "/head"),
     l1.readContract({
@@ -328,9 +328,17 @@ if (action === "init") {
       toBlock: "latest",
       strict: true,
     }),
+    l2.getContractEvents({
+      address: system.L2BridgeDispatcher,
+      abi: dispatcher.abi,
+      eventName: "AssetCancelled",
+      fromBlock: BigInt(m.ExecutionGenesisHeight ?? 0),
+      toBlock: "latest",
+      strict: true,
+    }),
     l2.readContract({
       address: system.L2Outbox,
-      abi: parseAbi(["function checkpoint() view returns(bytes32,uint64)"]),
+      abi: parseAbi(["function checkpoint() view returns(bytes32,uint64,uint64)"]),
       functionName: "checkpoint",
     }),
   ]);
@@ -339,7 +347,11 @@ if (action === "init") {
     ethereum: ethHead,
     metis: metisHead.H,
     accepted: accepted.consensusHeight,
-    e2m: executionSummary(logs),
+    e2m: executionSummary(
+      [...logs, ...cancellations].sort(
+        (a, b) => Number(a.blockNumber - b.blockNumber) || a.logIndex - b.logIndex,
+      ),
+    ),
     m2e: { outboxCount: checkpoint[1] },
     routesReady: existsSync(path("routes-ready")),
   };
@@ -348,7 +360,7 @@ if (action === "init") {
       capacity = BigInt(m.GenericBridge.EpochCapacity);
     const tree = bridgeTreeID({
       sourceDomain: instance.domain,
-      outboxInstanceId: instance.id,
+
       bridgeVersion: instance.bridgeVersion,
       epochCapacity: capacity,
     });
@@ -412,7 +424,7 @@ if (action === "init") {
   const blockNumber = BigInt(head.E);
   const [, count] = await l2.readContract({
     address: system.L2Outbox,
-    abi: parseAbi(["function checkpoint() view returns(bytes32,uint64)"]),
+    abi: parseAbi(["function checkpoint() view returns(bytes32,uint64,uint64)"]),
     functionName: "checkpoint",
     blockNumber,
   });
@@ -424,7 +436,7 @@ if (action === "init") {
       ? await l2.getContractEvents({
           address: system.L2BridgeDispatcher,
           abi,
-          eventName: "RefundEntitlementCreated",
+          eventName: "AssetCancelled",
           fromBlock: BigInt(previous.execution) + 1n,
           toBlock: blockNumber,
           strict: true,

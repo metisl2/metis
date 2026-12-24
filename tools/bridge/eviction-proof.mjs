@@ -3,8 +3,7 @@ import { execFileSync } from "node:child_process";
 import { readFileSync, writeFileSync, mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { createPublicClient, http, decodeFunctionData } from "viem";
-import { bridgeRootIdentityID } from "@metisl2/sdk/bridge";
+import { createPublicClient, http, zeroHash } from "viem";
 const [work, rpc, nonce, cacheBlock] = process.argv.slice(2);
 const read = (p) => JSON.parse(readFileSync(p));
 const abi = (name) => read("contracts/out/" + name + ".sol/" + name + ".json").abi;
@@ -33,17 +32,12 @@ try {
       ...(cacheBlock ? ["cached", cacheBlock] : [id]),
     ]),
   );
-  const [identity, proof] = decodeFunctionData({
-    abi: abi("L2BridgeDispatcher"),
-    data: result.data,
-  }).args;
   console.log(
     JSON.stringify({
       ...result,
-      ref: proof.originIdentity,
+      count: JSON.rawJSON(result.count),
+      ref: cacheBlock ? zeroHash : id,
       block: cacheBlock ?? origin.blockHash,
-      root: bridgeRootIdentityID(identity),
-      count: Number(identity.rootGlobalCount),
     }),
   );
 } finally {

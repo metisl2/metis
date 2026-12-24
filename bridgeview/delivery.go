@@ -1,15 +1,14 @@
 package bridgeview
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"math/big"
 
-	"github.com/ethereum/go-ethereum"
 	"github.com/ethereum/go-ethereum/common"
-	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/ethclient"
+	"github.com/ethereum/go-ethereum/rpc"
 
 	"github.com/metisl2/metis/internal/abimethod"
 	"github.com/metisl2/metis/protocol/bridge"
@@ -24,15 +23,28 @@ type DispatcherView struct {
 }
 
 var (
-	statusSelector        = abimethod.Selector("messageStatus(bytes32)")
-	pausedSelector        = abimethod.Selector("deliveryPaused()")
-	sendingPausedSelector = abimethod.Selector("sendingPaused()")
-	cutoffSelector        = abimethod.Selector("retirementCutoff(bytes32,uint32)")
-	paidSelector          = abimethod.Selector("refundPaid(bytes32)")
+	statusSelector = abimethod.Selector("result(bytes32)")
+	pausedSelector = abimethod.Selector("paused()")
+
+	cutoffSelector = abimethod.Selector("receiveRoute(bytes32,bytes32)")
+	debitSelector  = abimethod.Selector("debit(bytes32)")
+	targetSelector = abimethod.Selector("isExecutableTarget(address)")
 )
 
+// Pin both the hash and its canonical membership. CallContractAtHash permits
+// a retained orphan, including a previously confirmed destination result.
+func readCanonical(ctx context.Context, client *ethclient.Client, address common.Address, block common.Hash, selector [4]byte, args []byte) ([]byte, error) {
+	call := struct {
+		To    common.Address `json:"to"`
+		Input hexutil.Bytes  `json:"input"`
+	}{address, append(selector[:], args...)}
+	var result hexutil.Bytes
+	err := client.Client().CallContext(ctx, &result, "eth_call", call, rpc.BlockNumberOrHashWithHash(block, true))
+	return result, err
+}
+
 func readWord(ctx context.Context, client *ethclient.Client, address common.Address, block common.Hash, selector [4]byte, args []byte) (*big.Int, error) {
-	result, err := client.CallContractAtHash(ctx, ethereum.CallMsg{To: &address, Data: append(selector[:], args...)}, block)
+	result, err := readCanonical(ctx, client, address, block, selector, args)
 	if err != nil {
 		return nil, err
 	}
@@ -42,12 +54,28 @@ func readWord(ctx context.Context, client *ethclient.Client, address common.Addr
 	return new(big.Int).SetBytes(result), nil
 }
 
-func (v DispatcherView) MessageStatus(ctx context.Context, id common.Hash) (bridge.MessageStatus, error) {
-	word, err := v.word(ctx, statusSelector, id[:])
+func (v DispatcherView) pair(ctx context.Context, selector [4]byte, args []byte) (uint8, uint64, error) {
+	data, err := readCanonical(ctx, v.Client, v.Dispatcher, v.Block, selector, args)
 	if err != nil {
-		return bridge.StatusNone, err
+		return 0, 0, err
 	}
-	return bridge.DecodeMessageStatus(word)
+	if len(data) != 64 || new(big.Int).SetBytes(data[:32]).BitLen() > 8 || !new(big.Int).SetBytes(data[32:]).IsUint64() {
+		return 0, 0, errors.New("invalid status and cutoff")
+	}
+	return data[31], new(big.Int).SetBytes(data[32:]).Uint64(), nil
+}
+func (v DispatcherView) Result(ctx context.Context, id common.Hash) (bridge.MessageResult, error) {
+	code, cutoff, err := v.pair(ctx, statusSelector, id[:])
+	if err != nil {
+		return bridge.MessageResult{}, err
+	}
+	word := new(big.Int).Lsh(new(big.Int).SetUint64(cutoff), 8)
+	return bridge.DecodeResult(word.Or(word, new(big.Int).SetUint64(uint64(code))))
+}
+
+func (v DispatcherView) MessageStatus(ctx context.Context, id common.Hash) (bridge.MessageStatus, error) {
+	r, err := v.Result(ctx, id)
+	return r.Code, err
 }
 
 func decodeFlag(word *big.Int, err error) (bool, error) {
@@ -62,7 +90,7 @@ func decodeFlag(word *big.Int, err error) (bool, error) {
 
 // SendingPaused checks the source Hub or Outbox at the selected source block.
 func SendingPaused(ctx context.Context, client *ethclient.Client, outbox common.Address, block common.Hash) (bool, error) {
-	return decodeFlag(readWord(ctx, client, outbox, block, sendingPausedSelector, nil))
+	return decodeFlag(readWord(ctx, client, outbox, block, pausedSelector, nil))
 }
 
 // DeliveryPaused reads the ordinary delivery switch independently of any message.
@@ -74,42 +102,106 @@ func (v DispatcherView) word(ctx context.Context, selector [4]byte, args []byte)
 	return readWord(ctx, v.Client, v.Dispatcher, v.Block, selector, args)
 }
 
-// RefundPaid reads the original source chain. A failed destination status
-// alone never authorizes payment. PrepareRefund verifies the entitlement.
-func (v DispatcherView) RefundPaid(ctx context.Context, id common.Hash) (bool, error) {
-	return decodeFlag(v.word(ctx, paidSelector, id[:]))
+type OutboxView struct {
+	Client *ethclient.Client
+	Outbox common.Address
+	Block  common.Hash
 }
 
-func (v DispatcherView) RetiredBefore(ctx context.Context, asset bridge.AssetTransfer, nonce uint64) (bool, error) {
-	version := common.BigToHash(new(big.Int).SetUint64(uint64(asset.MappingVersion)))
-	cutoff, err := v.word(ctx, cutoffSelector, append(asset.AssetId[:], version[:]...))
+func (v OutboxView) Debit(ctx context.Context, id common.Hash) (bridge.DebitStatus, error) {
+	n, err := readWord(ctx, v.Client, v.Outbox, v.Block, debitSelector, id[:])
+	if err != nil {
+		return 0, err
+	}
+	word := n.Uint64()
+	if n.BitLen() > 2 || word > 2 {
+		return 0, errors.New("invalid debit status")
+	}
+	return bridge.DebitStatus(word), nil
+}
+
+type receiveRoute struct {
+	status uint8
+	cutoff uint64
+}
+
+func (v DispatcherView) receiveRoute(ctx context.Context, msg bridge.Message) (receiveRoute, error) {
+	args := append(msg.SourceDomain[:], msg.Asset.MappingCommitment[:]...)
+	status, cutoff, err := v.pair(ctx, cutoffSelector, args)
+	return receiveRoute{status, cutoff}, err
+}
+
+func (route receiveRoute) retiredBefore(nonce uint64) (bool, error) {
+	switch {
+	case route.status == 1 && route.cutoff == 0:
+		return false, nil
+	case route.status == 2 && nonce < route.cutoff:
+		return true, nil
+	default:
+		return false, errors.New("unprepared route or invalid retirement boundary")
+	}
+}
+
+func (v DispatcherView) RetiredBefore(ctx context.Context, msg bridge.Message) (bool, error) {
+	route, err := v.receiveRoute(ctx, msg)
 	if err != nil {
 		return false, err
 	}
-	if !cutoff.IsUint64() {
-		return false, errors.New("invalid retirement cutoff")
-	}
-	return nonce < cutoff.Uint64(), nil
+	return route.retiredBefore(msg.SourceNonce)
 }
 
 // DeliveryState distinguishes a reversible wait from an irreversible result.
-// Retirement allows creation of a refund entitlement even while restricted.
+// Retirement permits cancellation even while restricted.
 type DeliveryState struct {
 	Status                          bridge.MessageStatus
+	Cutoff                          uint64
 	Retirement, Paused, MissingCode bool
 }
 
 // Delivery checks an authenticated source message decoded by bridge.DecodeMessage.
-// Failed is final for both kinds. Only an asset may have a refund entitlement.
 func (v DispatcherView) Delivery(ctx context.Context, msg bridge.Message) (DeliveryState, error) {
-	status, err := v.MessageStatus(ctx, msg.ID)
-	state := DeliveryState{Status: status}
+	return v.NewDeliveryBatch().Delivery(ctx, msg)
+}
+
+type routeKey struct {
+	source, mapping common.Hash
+}
+
+// DeliveryBatch shares control reads only for one sequential inspection at
+// one canonical block. It never caches a message's execution result.
+type DeliveryBatch struct {
+	view   DispatcherView
+	routes map[routeKey]receiveRoute
+	paused *bool
+}
+
+func (v DispatcherView) NewDeliveryBatch() *DeliveryBatch {
+	return &DeliveryBatch{view: v, routes: make(map[routeKey]receiveRoute)}
+}
+
+func (b *DeliveryBatch) Delivery(ctx context.Context, msg bridge.Message) (DeliveryState, error) {
+	v := b.view
+	result, err := v.Result(ctx, msg.ID)
+	if err == nil && !validResult(msg, result) {
+		return DeliveryState{}, errors.New("impossible result for source message")
+	}
+	status := result.Code
+	state := DeliveryState{Status: status, Cutoff: result.Cutoff}
 	if err != nil || status.IsTerminal() {
 		return state, err
 	}
 	isAsset := msg.MessageType == bridge.AssetTransferKind
 	if isAsset {
-		state.Retirement, err = v.RetiredBefore(ctx, msg.Asset, msg.SourceNonce)
+		key := routeKey{msg.SourceDomain, msg.Asset.MappingCommitment}
+		route, found := b.routes[key]
+		if !found {
+			route, err = v.receiveRoute(ctx, msg)
+			if err != nil {
+				return state, err
+			}
+			b.routes[key] = route
+		}
+		state.Retirement, err = route.retiredBefore(msg.SourceNonce)
 		if err != nil || state.Retirement {
 			return state, err
 		}
@@ -117,61 +209,50 @@ func (v DispatcherView) Delivery(ctx context.Context, msg bridge.Message) (Deliv
 	if status == bridge.StatusDisabled {
 		return state, nil
 	}
-	state.Paused, err = v.DeliveryPaused(ctx)
-	if err != nil || state.Paused || isAsset {
-		return state, err
-	}
-	code, err := v.Client.CodeAtHash(ctx, msg.GenericTarget, v.Block)
-	if err != nil {
-		return state, err
-	}
-	// Match GenericDelivery._executable, which follows only EIP-7702.
-	if addr, ok := types.ParseDelegationForFork(code, false); ok {
-		code, err = v.Client.CodeAtHash(ctx, addr, v.Block)
+	if b.paused == nil {
+		paused, err := v.DeliveryPaused(ctx)
 		if err != nil {
 			return state, err
 		}
+		b.paused = &paused
 	}
-	state.MissingCode = len(code) == 0
-	return state, nil
+	state.Paused = *b.paused
+	if state.Paused || isAsset {
+		return state, nil
+	}
+	target := common.BytesToHash(msg.GenericTarget[:])
+	executable, err := decodeFlag(v.word(ctx, targetSelector, target[:]))
+	state.MissingCode = !executable
+	return state, err
 }
 
-// PrincipalRefund is an observed entitlement, not authorization to spend.
-// An unpaid entitlement still needs a usable remote proof on the source chain.
 type PrincipalRefund struct {
-	Terms bridge.RefundEntitlement
-	Paid  bool
+	Terms  bridge.AssetTransfer
+	Result bridge.MessageResult
+	Paid   bool
 }
 
-// InspectRefund checks a candidate against the destination failure and
-// entitlement at one block and the paid bit at the selected source block.
-// The caller pins the approved Dispatchers for the original direction.
-func (v DispatcherView) InspectRefund(ctx context.Context, source DispatcherView, direction uint8, id common.Hash, candidate bridge.RefundCandidate) (PrincipalRefund, error) {
-	terms, err := candidate.Decode(v.Dispatcher, direction, id)
+// InspectRefund checks a destination cancellation and the corresponding
+// source debit. Both blocks must belong to the approved deployment.
+func (v DispatcherView) InspectRefund(ctx context.Context, source OutboxView, domain bridge.SourceDomain, id common.Hash, c bridge.RefundCandidate) (PrincipalRefund, error) {
+	expected, err := c.Decode(v.Dispatcher, domain, id)
 	if err != nil {
 		return PrincipalRefund{}, err
 	}
-	status, err := v.MessageStatus(ctx, id)
+	result, err := v.Result(ctx, id)
 	if err != nil {
 		return PrincipalRefund{}, err
 	}
-	if status != bridge.StatusFailed {
-		return PrincipalRefund{}, errors.New("asset has not failed on the destination")
+	if result != expected {
+		return PrincipalRefund{}, errors.New("unexpected cancellation result")
 	}
-	commitment, err := terms.Commitment()
+	debit, err := source.Debit(ctx, id)
 	if err != nil {
 		return PrincipalRefund{}, err
 	}
-	word, err := v.Client.StorageAtHash(ctx, v.Dispatcher, terms.Slots()[1], v.Block)
-	if err != nil {
-		return PrincipalRefund{}, err
+	if debit == bridge.DebitNone {
+		return PrincipalRefund{}, errors.New("missing source debit")
 	}
-	if !bytes.Equal(word, commitment[:]) {
-		return PrincipalRefund{}, errors.New("missing or mismatched refund commitment")
-	}
-	paid, err := source.RefundPaid(ctx, id)
-	if err != nil {
-		return PrincipalRefund{}, err
-	}
-	return PrincipalRefund{Terms: terms, Paid: paid}, nil
+	_, asset, _, err := bridge.DecodeAsset(domain, c.SourceNonce, c.Envelope)
+	return PrincipalRefund{asset, result, debit == bridge.DebitRefunded}, err
 }

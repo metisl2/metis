@@ -68,7 +68,6 @@ type Manifest struct {
 	KeyRevealDAFeeWei                        *hexutil.Big
 	TreasuryOwner                            common.Address
 	OperationsVaultOwner                     common.Address
-	FeeLedgerOwner                           common.Address
 	Economics                                economics
 	DA                                       protocol.DAParameters
 	MinBondGwei                              uint64
@@ -358,7 +357,7 @@ func (m Manifest) validateNativeGenesis() (custody, error) {
 	if m.Instance == zero || m.ChainID == 0 {
 		return custody{}, errors.New("missing network identity")
 	}
-	if slices.Contains([]common.Address{m.Validator.Beneficiary, m.HubOwner, m.TreasuryOwner, m.OperationsVaultOwner, m.FeeLedgerOwner}, common.Address{}) || m.Migration == nil && m.LiquidRecipient == (common.Address{}) {
+	if slices.Contains([]common.Address{m.Validator.Beneficiary, m.HubOwner, m.TreasuryOwner, m.OperationsVaultOwner}, common.Address{}) || m.Migration == nil && m.LiquidRecipient == (common.Address{}) {
 		return custody{}, errors.New("missing genesis role")
 	}
 	totalBond, err := m.validateMembers()

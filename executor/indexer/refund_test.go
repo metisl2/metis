@@ -9,6 +9,8 @@ import (
 	"os"
 	"testing"
 
+	"github.com/metisl2/metis/protocol/bridge"
+
 	"github.com/cockroachdb/pebble/v2"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
@@ -36,10 +38,10 @@ func TestRefundCandidateRequiresBothChains(t *testing.T) {
 	}
 	d := common.HexToAddress("0x03")
 	account := common.HexToAddress("0x04")
-	event := make([]byte, 8*common.HashLength)
-	copy(event, v.SourceDomain[:])
-	copy(event[32:], v.MessageID[:])
-	log := &types.Log{Address: account, Topics: []common.Hash{entitlementID, v.MessageID}, Data: event}
+	event := make([]byte, 64)
+	event[31] = 2
+
+	log := &types.Log{Address: account, Topics: []common.Hash{bridge.CancelledEvent, v.MessageID}, Data: event}
 	receipt := &types.Receipt{Status: types.ReceiptStatusSuccessful, Logs: []*types.Log{log}}
 	tx := types.NewTx(&types.LegacyTx{Gas: 21000})
 	txs := types.Transactions{tx}

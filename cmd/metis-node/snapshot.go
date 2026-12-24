@@ -25,7 +25,7 @@ func snapshotCommand() *cobra.Command {
 	// operation first, and leave flag validation to the selected operation.
 	cmd.PreRunE = cli.RequireSubcommand
 	dir := nodeDirFlag(cmd.PersistentFlags())
-	var route, registration, evidence string
+	var route, registration, evidence, inventory string
 	var accepted, registered common.Hash
 	var version uint32
 	cmd.PersistentFlags().StringVar(&route, "route", "", "locally approved settlement route JSON")
@@ -39,6 +39,7 @@ func snapshotCommand() *cobra.Command {
 	export.Long = "Export finalized state to a file. Specify the closed node directory with --datadir and provide the authenticated checkpoint and Accepted evidence."
 	export.Flags().StringVar(&registration, "registration", "", "registered checkpoint preimage JSON")
 	export.Flags().StringVar(&evidence, "accepted-evidence", "", "accepted finality opening JSON")
+	export.Flags().StringVar(&inventory, "legacy-inventory", "", "write the frozen approval domain and each inherited ERC20 supply at this execution block to a new JSON file")
 	cli.RequireFlags(export, "registration", "accepted-evidence")
 	imp := &cobra.Command{Use: "import SNAPSHOT.json", Args: cobra.ExactArgs(1), Short: "Install a finalized snapshot into a fresh node"}
 	readTrust := func() (chainsnapshot.Trust, error) {
@@ -59,7 +60,7 @@ func snapshotCommand() *cobra.Command {
 		if err != nil {
 			return err
 		}
-		return exportSnapshot(c.Context(), *dir, args[0], image, trust, registration, evidence)
+		return exportSnapshot(c.Context(), *dir, args[0], image, trust, registration, evidence, inventory)
 	})
 	readConfig := nodeConfigFlags(imp, dir)
 	imp.RunE = func(_ *cobra.Command, args []string) error {
@@ -86,7 +87,7 @@ func snapshotCommand() *cobra.Command {
 	return cmd
 }
 
-func exportSnapshot(ctx context.Context, dir, path string, image *genesis.Image, trust chainsnapshot.Trust, registration, evidence string) error {
+func exportSnapshot(ctx context.Context, dir, path string, image *genesis.Image, trust chainsnapshot.Trust, registration, evidence, inventory string) error {
 	reg, err := jsonfile.Read[checkpoint.Registration](registration)
 	if err != nil {
 		return err
@@ -104,11 +105,39 @@ func exportSnapshot(ctx context.Context, dir, path string, image *genesis.Image,
 	if err != nil {
 		return err
 	}
+	if inventory != "" {
+		chain := n.History().ExecutionChain()
+		header := s.Headers[0]
+		db, err := chain.StateAtContext(ctx, header.Root, header.Number)
+		if err != nil {
+			return err
+		}
+		rows, err := image.LegacyInventory(chain, header, db)
+		if err = errors.Join(err, db.Error()); err != nil {
+			return err
+		}
+		if err = writeSnapshotJSON(inventory, struct {
+			ExecutionHash common.Hash
+			genesis.LegacyInventory
+		}{header.Hash(), rows}); err != nil {
+			return err
+		}
+	}
+	if err := writeSnapshotJSON(path, s); err != nil {
+		if inventory != "" {
+			_ = os.Remove(inventory)
+		}
+		return err
+	}
+	return nil
+}
+
+func writeSnapshotJSON[T any](path string, value T) error {
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600) // #nosec G304 -- explicit operator-selected export path, created exclusively.
 	if err != nil {
 		return err
 	}
-	if err = errors.Join(json.NewEncoder(f).Encode(s), f.Close()); err != nil {
+	if err = errors.Join(json.NewEncoder(f).Encode(value), f.Close()); err != nil {
 		_ = os.Remove(path)
 	}
 	return err

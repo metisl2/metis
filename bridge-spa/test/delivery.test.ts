@@ -5,6 +5,7 @@ import {
   createPublicClient,
   custom,
   fromRlp,
+  concatHex,
   toFunctionSelector,
   toHex,
   zeroAddress,
@@ -15,22 +16,23 @@ import { estimateWalletTransaction, deliveryState, parseWalletMessage } from "@m
 
 import { description } from "../src/shared.ts";
 
-const asset = parseWalletMessage(
-  JSON.parse(
-    readFileSync(new URL("../../spec/testvectors/bridge/asset.json", import.meta.url), "utf8"),
-  )[0].canonical,
-);
-const generic = parseWalletMessage(
-  JSON.parse(
-    readFileSync(new URL("../../spec/testvectors/bridge/generic.json", import.meta.url), "utf8"),
-  )[0].canonical,
-);
-const net = { dispatcher: zeroAddress, fromBlock: 0, chainId: 1 };
-test("paused delivery still permits the retired asset entitlement below its exclusive nonce cutoff", async () => {
-  assert.equal(asset.kind, "asset");
-  const blockHash = toHex(42, { size: 32 });
-  let cutoff = asset.sourceNonce + 1n;
-  let status = 0;
+function parse(name: string) {
+  const v = JSON.parse(
+    readFileSync(
+      new URL("../../spec/testvectors/bridge/" + name + ".json", import.meta.url),
+      "utf8",
+    ),
+  )[0];
+  return parseWalletMessage(v.canonical, { direction: "e2m", domain: v.sourceDomain, nonce: 7n });
+}
+const asset = parse("asset"),
+  generic = parse("generic");
+const net = { dispatcher: zeroAddress, chainId: 1 };
+const word = (v: number | bigint) => toHex(v, { size: 32 });
+test("paused and disabled asset cancellation remains available below the exclusive retirement cutoff", async () => {
+  const blockHash = word(42);
+  let cutoff = asset.sourceNonce + 1n,
+    status = 0;
   const target = createPublicClient({
     transport: custom({
       request: async ({ method, params }) => {
@@ -38,51 +40,54 @@ test("paused delivery still permits the retired asset entitlement below its excl
         assert.equal(method, "eth_call");
         assert.deepEqual(params[1], { blockHash, requireCanonical: true });
         const selector = params[0].data.slice(0, 10);
-        if (selector === toFunctionSelector("messageStatus(bytes32)"))
-          return toHex(status, { size: 32 });
-        if (selector === toFunctionSelector("retirementCutoff(bytes32,uint32)"))
-          return toHex(cutoff, { size: 32 });
-        assert.equal(selector, toFunctionSelector("deliveryPaused()"));
-        return toHex(1, { size: 32 });
+        if (selector === toFunctionSelector("result(bytes32)"))
+          return concatHex([word(status), zeroHash]);
+        if (selector === toFunctionSelector("receiveRoute(bytes32,bytes32)"))
+          return concatHex([word(cutoff ? 2 : 1), word(cutoff)]);
+        assert.equal(selector, toFunctionSelector("paused()"));
+        return word(1);
       },
     }),
   });
-  const route = { target, to: net };
-  assert.equal((await deliveryState(route, generic)).waiting, "paused");
-  assert.equal((await deliveryState(route, asset)).retirement, true);
-  status = 3;
-  assert.equal((await deliveryState(route, generic)).waiting, "disabled");
-  assert.deepEqual(await deliveryState(route, asset), { blockHash, status, retirement: true });
-  cutoff = asset.sourceNonce;
-  assert.equal((await deliveryState(route, asset)).waiting, "disabled");
-  status = 0;
-  assert.equal((await deliveryState(route, asset)).waiting, "paused");
-  status = 2;
-  assert.deepEqual(await deliveryState(route, asset), { blockHash, status });
+  const r = { target, to: net };
+  assert.equal((await deliveryState(r, generic)).waiting, "paused");
+  assert.equal((await deliveryState(r, asset)).retirement, true);
   status = 4;
-  await assert.rejects(deliveryState(route, generic), /Unsupported bridge message status/);
+  assert.equal((await deliveryState(r, generic)).waiting, "disabled");
+  assert.deepEqual(await deliveryState(r, asset), { blockHash, status, cutoff, retirement: true });
+  cutoff = asset.sourceNonce;
+  await assert.rejects(deliveryState(r, asset), /boundary/);
+  cutoff = 0n;
+  assert.equal((await deliveryState(r, asset)).waiting, "disabled");
+  status = 0;
+  assert.equal((await deliveryState(r, asset)).waiting, "paused");
+  status = 2;
+  assert.deepEqual(await deliveryState(r, asset), { blockHash, status, cutoff });
+  status = 5;
+  await assert.rejects(deliveryState(r, generic), /unsupported/);
 });
-test("a missing delegated target waits without offering a paid execution", async () => {
-  assert.equal(generic.kind, "generic");
-  let delegateCode = "0x";
-  const client = createPublicClient({
+test("target eligibility is resolved by the Dispatcher at the selected block", async () => {
+  let callable = false;
+  const target = createPublicClient({
     transport: custom({
       request: async ({ method, params }) => {
         if (method === "eth_getBlockByNumber") return { hash: zeroHash, transactions: [] };
+        assert.equal(method, "eth_call");
         assert.deepEqual(params[1], { blockHash: zeroHash, requireCanonical: true });
-        if (method === "eth_call") return zeroHash;
-        assert.equal(method, "eth_getCode");
-        return params[0].toLowerCase() === generic.generic.target.toLowerCase()
-          ? "0xef0100" + zeroAddress.slice(2)
-          : delegateCode;
+        const sig = params[0].data.slice(0, 10);
+        if (sig === toFunctionSelector("result(bytes32)")) return concatHex([zeroHash, zeroHash]);
+        if (sig === toFunctionSelector("paused()")) return zeroHash;
+        assert.equal(sig, toFunctionSelector("isExecutableTarget(address)"));
+        return word(callable ? 1 : 0);
       },
     }),
   });
-  const route = { target: client, to: net };
-  assert.equal((await deliveryState(route, generic)).waiting, "target");
-  delegateCode = "0x00";
-  assert.equal((await deliveryState(route, generic)).waiting, undefined);
+  const r = { target, to: net };
+  assert.equal((await deliveryState(r, generic)).waiting, "target");
+  callable = true;
+  assert.equal((await deliveryState(r, generic)).waiting, undefined);
 });
+
 test("Metis fee request includes all twelve dynamic transaction fields and separates DA from execution", async () => {
   const estimate = {
     parentBlockId: "0x" + "12".repeat(32),
@@ -158,7 +163,7 @@ test("Metis fee request includes all twelve dynamic transaction fields and separ
 });
 
 test("wallet distinguishes target failure and skipped delivery", async () => {
-  let data: Hex = toFunctionSelector("GenericTargetFailed()");
+  let data: Hex = toFunctionSelector("CallFailed()");
   let estimateSucceeds = false;
   const client = createPublicClient({
     transport: custom(
@@ -185,7 +190,7 @@ test("wallet distinguishes target failure and skipped delivery", async () => {
   );
   // Delivery can become unavailable between estimation and the exact transaction simulation.
   estimateSucceeds = true;
-  data = toFunctionSelector("GenericNotDelivered()");
+  data = toFunctionSelector("InvalidDelivery()");
   await assert.rejects(estimate, (err) =>
     description(err, english).includes("waiting or already terminal"),
   );

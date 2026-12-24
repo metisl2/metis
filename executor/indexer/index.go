@@ -210,13 +210,13 @@ func checkRecoveredFrontier(root bridge.RootIdentity, frontier *imt.Frontier) er
 	}
 	if root.BridgeVersion != bridge.Version1 || root.EpochCapacity == 0 || root.EpochCapacity > 1<<imt.Depth || root.EpochCount > root.EpochCapacity || root.EpochCount > root.RootGlobalCount ||
 		root.EpochStartNonce != root.RootGlobalCount-root.EpochCount || root.EpochStartNonce/root.EpochCapacity != root.Epoch || root.EpochStartNonce%root.EpochCapacity != 0 ||
-		frontier.Root(root.EpochCount, common.Hash{}) != root.Root {
+		frontier.Root(root.EpochCount) != root.Root {
 		return errors.New("durable Outbox frontier mismatch")
 	}
 	return nil
 }
 
-var sealID = crypto.Keccak256Hash([]byte("EpochSealed(bytes32,uint64,bytes32,uint64)"))
+var sealID = crypto.Keccak256Hash([]byte("EpochSealed(uint64,bytes32)"))
 
 // The terminal archive block must match Accepted before either kind of
 // block can advance the durable cursor.
@@ -243,7 +243,10 @@ func (x *Index) apply(prev position, b *metisrpc.OutboxBlock, source metisOutbox
 	if _, err = indexRefunds(batch, h, txs, receipts, source.dispatcher); err != nil {
 		return err
 	}
-	if err = appendReceipts(batch, &p.Root, &p.Frontier, receipts, source.domain, source.id, source.capacity, source.outbox, b.Head.H); err != nil {
+	if err := indexAppliedProofs(batch, h, txs, receipts, source.dispatcher); err != nil {
+		return err
+	}
+	if err = appendReceipts(batch, &p.Root, &p.Frontier, receiptBlock{b.Head.ExecutionHash, txs, receipts}, source.domain, source.id, source.capacity, source.outbox, b.Head.H); err != nil {
 		return err
 	}
 	if err = checkCheckpoint(p.Checkpoint, prev.Checkpoint, p.Root); err != nil {
@@ -324,6 +327,14 @@ func blockContents(b *metisrpc.OutboxBlock) (types.Receipts, types.Transactions,
 	return receipts, txs, nil
 }
 
+// receiptBlock binds raw trie values to their authenticated containing block.
+// Log metadata from RPC is not part of the receipt trie.
+type receiptBlock struct {
+	hash         common.Hash
+	transactions types.Transactions
+	receipts     types.Receipts
+}
+
 type blockTree struct {
 	batch         *pebble.Batch
 	root          *bridge.RootIdentity
@@ -334,33 +345,45 @@ type blockTree struct {
 }
 
 func (t *blockTree) recordEpoch() error {
-	t.root.Root = t.frontier.Root(t.root.EpochCount, common.Hash{})
+	t.root.Root = t.frontier.Root(t.root.EpochCount)
 	raw, err := json.Marshal(t.root)
 	if err != nil {
 		return err
 	}
 	return t.batch.Set(binary.BigEndian.AppendUint64(domainKey("tree/epoch/", t.root.SourceDomain, t.root.Epoch), t.height), raw, nil)
 }
-func appendReceipts(batch *pebble.Batch, root *bridge.RootIdentity, frontier *imt.Frontier, receipts types.Receipts, domain bridge.SourceDomain, id common.Hash, capacity uint64, outbox common.Address, height uint64) error {
+func appendReceipts(batch *pebble.Batch, root *bridge.RootIdentity, frontier *imt.Frontier, events receiptBlock, domain bridge.SourceDomain, id common.Hash, capacity uint64, outbox common.Address, height uint64) error {
 	if root.SourceDomain == (common.Hash{}) {
 		*root = bridge.RootIdentity{SourceDomain: id, OutboxInstanceId: domain.OutboxInstanceId, BridgeVersion: domain.BridgeVersion, EpochCapacity: capacity}
 		*frontier = imt.Frontier{}
-		root.Root = frontier.Root(0, common.Hash{})
+		root.Root = frontier.Root(0)
 	} else if root.SourceDomain != id || root.OutboxInstanceId != domain.OutboxInstanceId || root.BridgeVersion != domain.BridgeVersion || root.EpochCapacity != capacity {
 		return errors.New("indexed Outbox instance changed")
 	}
 	t := blockTree{batch: batch, root: root, frontier: frontier, domain: domain, height: height}
-	for _, r := range receipts {
+	var logIndex uint64
+	for i, r := range events.receipts {
 		for _, log := range r.Logs {
+			at := logIndex
+			logIndex++
 			if log.Address != outbox || len(log.Topics) == 0 {
 				continue
+			}
+			if r.Status != types.ReceiptStatusSuccessful {
+				return errors.New("failed transaction emitted an Outbox log")
 			}
 			var err error
 			switch log.Topics[0] {
 			case sealID:
 				err = t.seal(log)
 			case bridge.MessageAppendedID:
-				err = t.append(log)
+				if i >= len(events.transactions) {
+					return errors.New("missing Outbox append transaction")
+				}
+				err = t.append(log, AppendReceipt{
+					BlockHash: events.hash, TransactionHash: events.transactions[i].Hash(),
+					TransactionIndex: uint64(i), LogIndex: at,
+				})
 			}
 			if err != nil {
 				return err
@@ -378,15 +401,15 @@ func appendReceipts(batch *pebble.Batch, root *bridge.RootIdentity, frontier *im
 
 func (t *blockTree) seal(log *types.Log) error {
 	r := t.root
-	expected := t.frontier.Root(r.EpochCount, common.Hash{})
-	if t.sealed || r.EpochCount != r.EpochCapacity || len(log.Topics) != 3 || log.Topics[1] != r.SourceDomain || log.Topics[2] != common.BigToHash(new(big.Int).SetUint64(r.Epoch)) || len(log.Data) != 64 || common.Hash(log.Data[:32]) != expected || common.Hash(log.Data[32:]) != common.BigToHash(new(big.Int).SetUint64(r.RootGlobalCount)) {
+	expected := t.frontier.Root(r.EpochCount)
+	if t.sealed || r.EpochCount != r.EpochCapacity || len(log.Topics) != 2 || log.Topics[1] != common.BigToHash(new(big.Int).SetUint64(r.Epoch)) || len(log.Data) != 32 || common.Hash(log.Data) != expected {
 		return errors.New("invalid Outbox epoch seal")
 	}
 	t.sealed = true
 	return nil
 }
 
-func (t *blockTree) append(log *types.Log) error {
+func (t *blockTree) append(log *types.Log, receipt AppendReceipt) error {
 	r := t.root
 	env, commit, raw, err := bridge.DecodeAppendLog(t.domain, log.Topics, log.Data)
 	if err != nil {
@@ -396,6 +419,14 @@ func (t *blockTree) append(log *types.Log) error {
 		return errors.New("outbox message identity mismatch")
 	}
 	if err = t.batch.Set(domainKey("tree/envelope/", r.SourceDomain, env.SourceNonce), raw, nil); err != nil {
+		return err
+	}
+	receipt.FeeVersion, receipt.FeeAmount = env.FeeVersion, env.FeeAmount
+	price, err := rlp.EncodeToBytes(receipt)
+	if err != nil {
+		return err
+	}
+	if err = t.batch.Set(append([]byte("tree/receipt/"), commit.MessageID[:]...), price, nil); err != nil {
 		return err
 	}
 	loc := binary.BigEndian.AppendUint64(bytes.Clone(r.SourceDomain[:]), env.SourceNonce)

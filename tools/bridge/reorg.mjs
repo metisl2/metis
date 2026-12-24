@@ -12,14 +12,17 @@ import {
   encodeFunctionData,
   parseEventLogs,
   keccak256,
-  encodeAbiParameters,
   size,
   sliceHex,
   stringToHex,
   zeroHash,
 } from "viem";
-import { bridgeMessageID, bridgeRootIdentityID } from "@metisl2/sdk/bridge";
-import { rootProofCodec } from "@metisl2/sdk/static-execution";
+import { messageIdentity } from "@metisl2/sdk/bridge";
+import {
+  encodeAcceptedOpening,
+  decodeAcceptedOpening,
+  readRootRef,
+} from "@metisl2/sdk/static-execution";
 import { businessOwner, upgradeOwner as prover } from "./accounts.mjs";
 import { batchCommitment } from "@metisl2/sdk/settlement";
 import { settlementConfig } from "../deployment/l1.mjs";
@@ -60,15 +63,42 @@ const dispatcher = cfg.l1Dispatcher,
 const bridgeABI = artifact("L1BridgeDispatcher").abi,
   settlementABI = artifact("L1Settlement").abi;
 const {
-  args: [identity, proof, raw, aux],
+  functionName,
+  args: [[part], gasFloor, requireAll],
 } = decodeFunctionData({ abi: bridgeABI, data: delivery });
+assert.equal(functionName, "executeMessages");
+const proof = decodeAcceptedOpening(part.rootProof);
 assert.equal(proof.acceptedID, record.acceptedID);
-const root = bridgeRootIdentityID(identity),
-  message = bridgeMessageID(raw);
+const manifest = load(asset ? "static-0" : "static-alternate");
+const { identity } = readRootRef(
+  "0x" +
+    readFileSync(join(work, "static-stage/v1/rootrefs/" + manifest.rootRef + ".bin")).toString(
+      "hex",
+    ),
+);
+assert.equal(identity.rootGlobalCount, part.rootCount);
+assert.equal(identity.sourceDomain, cfg.outboxInstances.m2e.domain);
+const root = identity.root;
+const { sourceSender, messageType, payload } = part.messages[0];
+const message = messageIdentity(
+  identity.sourceDomain,
+  part.startNonce,
+  sourceSender,
+  messageType,
+  payload,
+);
+const replacementArgs = (acceptedID) => [
+  [{ ...part, rootProof: encodeAcceptedOpening({ ...proof, acceptedID }) }],
+  gasFloor,
+  requireAll,
+];
+
 const read = (name, address, functionName, ...args) =>
   publicClient.readContract({ address, abi: artifact(name).abi, functionName, args });
 const atBridge = (method, ...args) => read("L1BridgeDispatcher", dispatcher, method, ...args);
 const height = BigInt(record.height);
+const status = async (id) => (await atBridge("result", id))[0];
+const cache = () => atBridge("authenticatedRoots", part.rootCount, root);
 // Both sibling records cover the same published Batch and ordered list.
 const { args } = decodeFunctionData({ abi: settlementABI, data: original.input });
 const claim = args[1];
@@ -133,7 +163,6 @@ const states = [];
 const digests = new Set();
 const start = Number(await publicClient.getBlockNumber());
 async function discovery(head, tip, id, digest) {
-  const manifest = load("static-0");
   const repair = id === null && digests.size > 0;
   if (repair) {
     // Remove only the two fixture objects in this gate's disposable bucket.
@@ -193,7 +222,7 @@ async function discovery(head, tip, id, digest) {
 async function assetFunds() {
   return {
     balance: await read("DevelopmentERC20", cfg.l1Token, "balanceOf", businessOwner.address),
-    liability: await read("L1BridgeEscrow", cfg.l1Escrow, "lockedPrincipal", cfg.l1Token),
+    liability: await read("L1BridgeEscrow", cfg.l1Escrow, "lockedERC20", cfg.l1Token),
   };
 }
 async function check(label, id, paid) {
@@ -204,8 +233,9 @@ async function check(label, id, paid) {
     assert.equal(tip, height);
     assert.equal(await accepted(), id);
   }
-  const [cached, digest] = await atBridge("authenticatedRoots", root);
-  const outcome = await atBridge("messageStatus", message);
+  const digest = await cache(),
+    cached = digest !== zeroHash;
+  const outcome = await status(message);
   assert.equal(cached, paid);
   assert.equal(outcome, paid ? 1 : 0);
   if (!paid) assert.equal(digest, zeroHash);
@@ -271,8 +301,8 @@ await wait(
 );
 const bad = encodeFunctionData({
   abi: bridgeABI,
-  functionName: "execute",
-  args: [identity, { ...proof, acceptedID: zeroHash }, raw, aux],
+  functionName: "executeMessages",
+  args: replacementArgs(zeroHash),
 });
 await wait(nested(bad), "reverted");
 await check("rolled-back", null, false);
@@ -280,13 +310,15 @@ let base = await rpc("evm_snapshot");
 const receipt = await wait(nested(delivery));
 const logs = parseEventLogs({
   abi: bridgeABI,
-  eventName: "FirstRootProof",
+  eventName: "RootAuthenticated",
   logs: receipt.logs,
   strict: true,
 });
 assert.equal(logs.length, 1);
-assert.equal(logs[0].args.proof, encodeAbiParameters(rootProofCodec, [proof]));
-assert.equal(logs[0].args.digest, keccak256(logs[0].args.proof));
+assert.equal(logs[0].args.proof, part.rootProof);
+assert.equal(logs[0].args.root, root);
+assert.equal(logs[0].args.rootCount, part.rootCount);
+assert.equal(await cache(), keccak256(logs[0].args.proof));
 await check("same-transaction", proof.acceptedID, true);
 await revert(base);
 await check("both-orphaned", null, false);
@@ -318,7 +350,7 @@ if (asset) {
   const plan = load("delivery-plan-asset-return");
   const observe = async () => ({
     ...(await assetFunds()),
-    status: await Promise.all(plan.ids.map((id) => atBridge("messageStatus", id))),
+    status: await Promise.all(plan.ids.map(status)),
   });
   const before = await observe();
   assert.deepEqual(before.status, [0, 0, 0]);
@@ -331,7 +363,7 @@ if (asset) {
     logs: receipt.logs,
     strict: true,
   });
-  const messageIDs = delivered.map((e) => e.args.messageID);
+  const messageIDs = delivered.map((e) => e.args.messageId);
   assert.deepEqual(messageIDs, plan.ids);
   const after = await observe();
   const released = 4566n + 127n + 1n;
@@ -410,8 +442,8 @@ await wait(
     dispatcher,
     encodeFunctionData({
       abi: bridgeABI,
-      functionName: "execute",
-      args: [identity, { ...proof, acceptedID: replacement }, raw, aux],
+      functionName: "executeMessages",
+      args: replacementArgs(replacement),
     }),
   ),
 );
@@ -480,17 +512,18 @@ async function exerciseHistoricalRoot() {
   assert.equal(await prefix(1), sliceHex(record.publicValues, 96, 128));
   assert.equal(await prefix(2), activations[0].prefix);
   assert.equal(await accepted(), proof.acceptedID);
-  assert.deepEqual(await atBridge("authenticatedRoots", root), [false, zeroHash]);
-  assert.equal(await atBridge("messageStatus", message), 0);
+  assert.equal(await cache(), zeroHash);
+  assert.equal(await status(message), 0);
   const balance = () => read("DevelopmentERC20", cfg.l1Token, "balanceOf", businessOwner.address);
-  const locked = () => read("L1BridgeEscrow", cfg.l1Escrow, "lockedPrincipal", cfg.l1Token);
+  const locked = () => read("L1BridgeEscrow", cfg.l1Escrow, "lockedERC20", cfg.l1Token);
   const paid = await wait(send(dispatcher, delivery));
-  const [cached, digest] = await atBridge("authenticatedRoots", root);
+  const digest = await cache(),
+    cached = digest !== zeroHash;
   assert.equal(cached, true);
-  assert.equal(digest, keccak256(encodeAbiParameters(rootProofCodec, [proof])));
+  assert.equal(digest, keccak256(part.rootProof));
   const replay = await wait(send(dispatcher, delivery));
   assert.equal(replay.logs.length, 0);
-  assert.equal(await atBridge("messageStatus", message), 1);
+  assert.equal(await status(message), 1);
   if (asset) {
     assert.equal(await balance(), states[0].balance + 4566n);
     assert.equal(await locked(), states[0].liability - 4566n);

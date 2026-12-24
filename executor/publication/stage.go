@@ -23,28 +23,28 @@ type Authentication struct {
 }
 
 func (a Authentication) objects(r bridge.RootIdentity, record []byte) (Manifest, map[string][]byte, error) {
-	root, err := r.EncodeABI()
-	if err != nil {
-		return Manifest{}, nil, err
-	}
+
 	rootID, err := r.ID()
 	if err != nil {
 		return Manifest{}, nil, err
 	}
-	evidence, err := (bridge.RootProof{Height: a.Height, AcceptedID: a.Accepted, OutboxAccount: a.Opening.Account, Tree: bridge.TreeProof{Count: a.Opening.Count, Root: a.Opening.Root}}).EncodeABI()
+	proof, err := (bridge.RootProof{Height: a.Height, AcceptedID: a.Accepted, OutboxAccount: a.Opening.Account, Tree: bridge.TreeProof{Count: a.Opening.Count, Root: a.Opening.Root}}).EncodeABI()
+	if err != nil {
+		return Manifest{}, nil, err
+	}
+	evidence, err := bridge.RootEvidence(record, proof)
 	if err != nil {
 		return Manifest{}, nil, err
 	}
 	id := tagged("ROOT_EVIDENCE", evidence)
 	m := Manifest{Tree: imt.TreeID(r), Epoch: r.Epoch, Count: r.EpochCount, TileFormatVersion: imt.TileFormatV1,
 		RootIdentity: rootID, Evidence: id}
-	ref := m.refBytes()
+	ref := imt.RootRefBytes(r, m.TileFormatVersion, m.Evidence)
 	m.RootRef = tagged("ROOT_REF", ref)
 	return m, map[string][]byte{
-		fmt.Sprintf(rootObjectPath, rootID):         root,
-		fmt.Sprintf(rootRefObjectPath, m.RootRef):   ref,
-		fmt.Sprintf(evidenceObjectPath, rootID, id): evidence,
-		fmt.Sprintf(acceptedObjectPath, a.Accepted): record,
+
+		fmt.Sprintf(rootRefObjectPath, m.RootRef): ref,
+		fmt.Sprintf(evidenceObjectPath, id):       evidence,
 	}, nil
 }
 

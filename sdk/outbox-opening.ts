@@ -13,12 +13,20 @@ import {
 } from "viem";
 import { bridgeTreeSlot, validateRootIdentity, type RootIdentity } from "./bridge.ts";
 
-export function outboxRootSlot(domain: Hash, epoch: bigint, sealed: boolean): Hash {
-  const base = BigInt(bridgeTreeSlot(domain));
-  return sealed
-    ? keccak256(encodeAbiParameters(parseAbiParameters("uint64,uint256"), [epoch, base + 35n]))
-    : toHex(base + 2n, { size: 32 });
+export function outboxRootSlot(domain: Hash, epoch: bigint): Hash {
+  return keccak256(
+    encodeAbiParameters(parseAbiParameters("uint64,uint256"), [
+      epoch,
+      BigInt.asUintN(256, BigInt(bridgeTreeSlot(domain)) + 1n),
+    ]),
+  );
 }
+export function storageTail(first: readonly Hex[], next: readonly Hex[]) {
+  if (!first.length || !next.length || first[0] !== next[0])
+    throw Error("missing shared storage root");
+  return next.slice(1);
+}
+
 /** Open the exact ordered wire proof expected by the Solidity secure trie. */
 async function open(root: Hash, key: Hex, nodes: readonly Hex[]) {
   if (!nodes.length || nodes.length > 65 || nodes.some((n) => (n.length - 2) / 2 > 17 * 33 + 3))
@@ -37,6 +45,23 @@ async function open(root: Hash, key: Hex, nodes: readonly Hex[]) {
     throw Error("noncanonical Outbox MPT path");
   return fromRlp(toHex(value), "hex");
 }
+export async function accountStorageRoot(
+  stateRoot: Hash,
+  outbox: Address,
+  codeHash: Hash,
+  account: readonly Hex[],
+) {
+  const fields = await open(stateRoot, outbox, account);
+  if (
+    !Array.isArray(fields) ||
+    fields.length !== 4 ||
+    fields[3] !== codeHash ||
+    typeof fields[2] !== "string" ||
+    !isHash(fields[2])
+  )
+    throw Error("historical Outbox account mismatch");
+  return fields[2];
+}
 export async function verifyOutboxOpening(
   stateRoot: Hash,
   outbox: Address,
@@ -47,28 +72,24 @@ export async function verifyOutboxOpening(
   roots: readonly Hex[],
 ) {
   validateRootIdentity(r);
-  const fields = await open(stateRoot, outbox, account);
-  if (
-    !Array.isArray(fields) ||
-    fields.length !== 4 ||
-    fields[3] !== codeHash ||
-    typeof fields[2] !== "string" ||
-    !isHash(fields[2])
-  )
-    throw Error("historical Outbox account mismatch");
-  const slot = await open(fields[2], bridgeTreeSlot(r.sourceDomain), counts);
+  const storageRoot = await accountStorageRoot(stateRoot, outbox, codeHash, account);
+  const slot = await open(storageRoot, bridgeTreeSlot(r.sourceDomain), counts);
   if (typeof slot !== "string") throw Error("invalid historical Outbox count");
   const packed = BigInt(slot),
     capacity = BigInt.asUintN(64, packed),
     count = BigInt.asUintN(64, packed >> 64n);
   const sealed = count !== r.rootGlobalCount;
   if (
+    packed >> 128n ||
     capacity !== r.epochCapacity ||
     count < r.rootGlobalCount ||
     (sealed && r.epochCount !== capacity)
   )
     throw Error("historical Outbox count mismatch");
-  const opened = await open(fields[2], outboxRootSlot(r.sourceDomain, r.epoch, sealed), roots);
+  const opened = await open(storageRoot, outboxRootSlot(r.sourceDomain, r.epoch), [
+    counts[0],
+    ...roots,
+  ]);
   if (typeof opened !== "string" || BigInt(opened) !== BigInt(r.root))
     throw Error("historical Outbox root mismatch");
 }

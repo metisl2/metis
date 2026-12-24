@@ -37,7 +37,7 @@ func TestHistoricalOutboxOpening(t *testing.T) {
 		{"current partial epoch", 2, 2, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			root := bridge.RootIdentity{SourceDomain: common.Hash{1}, EpochCapacity: 3, EpochCount: tc.rootCount,
+			root := bridge.RootIdentity{BridgeVersion: 1, SourceDomain: common.Hash{1}, EpochCapacity: 3, EpochCount: tc.rootCount,
 				RootGlobalCount: tc.rootCount, Root: common.Hash{2}}
 			outbox, code := common.Address{3}, common.Hash{4}
 			state, opening := outboxProof(t, outbox, code, root, tc.count, tc.sealed)
@@ -84,18 +84,13 @@ func outboxProof(t *testing.T, outbox common.Address, code common.Hash, root bri
 		return nodes
 	}
 	word := func(n uint64) []byte { return common.LeftPadBytes(binary.BigEndian.AppendUint64(nil, n), 32) }
-	domain := crypto.Keccak256Hash([]byte("METIS_OUTBOX_TREE_V1"))
-	countKey := crypto.Keccak256Hash(domain[:], root.SourceDomain[:])
+	countKey := crypto.Keccak256Hash(root.SourceDomain[:], word(0))
 	var slot uint256.Int
 	slot.SetBytes(countKey[:])
-	if sealed {
-		slot.AddUint64(&slot, 35)
-		base := slot.Bytes32()
-		slot.SetBytes(crypto.Keccak256(word(root.Epoch), base[:]))
-	} else {
-		slot.AddUint64(&slot, 2)
-	}
-	rootKey := slot.Bytes32()
+	slot.AddUint64(&slot, 1)
+	base := slot.Bytes32()
+	rootKey := crypto.Keccak256Hash(word(root.Epoch), base[:])
+
 	packed := append(binary.BigEndian.AppendUint64(nil, count), binary.BigEndian.AppendUint64(nil, root.EpochCapacity)...)
 	for _, entry := range []struct{ key, value []byte }{{countKey[:], packed}, {rootKey[:], root.Root[:]}} {
 		raw, err := rlp.EncodeToBytes(bytes.TrimLeft(entry.value, "\x00"))
@@ -111,7 +106,7 @@ func outboxProof(t *testing.T, outbox common.Address, code common.Hash, root bri
 	}
 	state.MustUpdate(crypto.Keccak256(outbox[:]), account)
 	return state.Hash(), bridge.OutboxOpening{
-		Account: prove(state, outbox[:]), Count: prove(storage, countKey[:]), Root: prove(storage, rootKey[:]),
+		Account: prove(state, outbox[:]), Count: prove(storage, countKey[:]), Root: prove(storage, rootKey[:])[1:],
 	}
 }
 
@@ -133,7 +128,7 @@ func (p *testOutboxProofRPC) GetProof(_ context.Context, account common.Address,
 }
 
 func TestHistoricalOutboxArchiveFallback(t *testing.T) {
-	id := bridge.RootIdentity{SourceDomain: common.Hash{1}, EpochCapacity: 3, EpochCount: 3, RootGlobalCount: 3, Root: common.Hash{2}}
+	id := bridge.RootIdentity{BridgeVersion: 1, SourceDomain: common.Hash{1}, EpochCapacity: 3, EpochCount: 3, RootGlobalCount: 3, Root: common.Hash{2}}
 	outbox, code, block := common.Address{3}, common.Hash{4}, common.Hash{5}
 	state, opening := outboxProof(t, outbox, code, id, 6, true)
 	var post checkpoint.VerifiedAccepted
@@ -158,7 +153,7 @@ func TestHistoricalOutboxArchiveFallback(t *testing.T) {
 			struct {
 				Key   common.Hash
 				Proof []hexutil.Bytes
-			}{bridge.OutboxRootSlot(tree, id.Epoch, true), convert(opening.Root)},
+			}{bridge.OutboxRootSlot(tree, id.Epoch), convert(append([][]byte{opening.Count[0]}, opening.Root...))},
 		)
 		target.proof = proof
 		server := rpc.NewServer()

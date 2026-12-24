@@ -61,8 +61,7 @@ const pair = z
     }),
     assets: z.array(
       z.object({
-        assetId: hash,
-        version: z.number().int().min(1).max(0xffffffff),
+        mappingCommitment: hash,
         symbol: z.string().min(1),
       }),
     ),

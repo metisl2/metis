@@ -1,468 +1,256 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.39;
 
-import {SafeCast} from "@openzeppelin/contracts/utils/math/SafeCast.sol";
-import {ReentrancyGuardTransient} from "@openzeppelin/contracts/utils/ReentrancyGuardTransient.sol";
-import {EpochIMT} from "../proofs/EpochIMT.sol";
-import {NATIVE_METIS, NATIVE_ETH} from "./AssetMappingRegistry.sol";
-import {MessageState, messageStatusSlot} from "./MessageState.sol";
-import {originalOperation} from "./AssetRetirement.sol";
-import {BridgeCodec as B} from "./BridgeCodec.sol";
-
-import {AssetEndpoint} from "./AssetEndpoint.sol";
-import {StateProof} from "../proofs/StateProof.sol";
+import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {
-    RetirementBoundary,
-    RefundEntitlement,
-    EntitlementProof,
-    boundaryID,
-    closureSlot,
-    entitlementSlot,
-    principalCommitment,
-    refundCommitment
-} from "./AssetRetirement.sol";
-import {AssetRoute} from "./AssetMappingRegistry.sol";
-import {AssetOperation, AssetDisposition} from "./AssetDisposition.sol";
-import {StorageSlot} from "@openzeppelin/contracts/utils/StorageSlot.sol";
+    IOutbox,
+    IRegistry,
+    IRepresentation,
+    IReserve,
+    IEscrow,
+    SourceDomain,
+    Envelope,
+    MessageType,
+    AssetKind,
+    AssetTransfer,
+    Direction,
+    SendRoute,
+    SendStatus,
+    DebitStatus
+} from "./Bridge.sol";
+import {BridgeCodec as B} from "./BridgeCodec.sol";
+import {BridgeOwner} from "./BridgeOwner.sol";
+import {Principal, PrincipalAuthority} from "./Principal.sol";
+import {EpochIMT} from "../proofs/EpochIMT.sol";
+import {OutboxStorage} from "../proofs/OutboxStorage.sol";
+import {LEGACY_TOKEN_CONTROLLER} from "../../l2/bridge/LegacyTokenController.sol";
 
-/// @notice Appends canonical Generic and asset messages to source-domain epoch trees and accounts for fees and
-///         principal.
-abstract contract GenericOutbox is ReentrancyGuardTransient, AssetEndpoint {
+abstract contract GenericOutbox is IOutbox, BridgeOwner, PrincipalAuthority {
     using EpochIMT for EpochIMT.Tree;
-
-    /// @notice Bridge direction of this source.
-    B.Direction public immutable direction;
-    /// @notice Source domain for all epochs.
-    bytes32 public immutable sourceDomain;
-    /// @notice Outbox instance bound to this domain.
-    bytes32 public immutable outboxInstance;
-
-    mapping(bytes32 => bool) internal enabled;
-    mapping(bytes32 => bool) internal hasEnabledAsset;
-    /// @notice Whether new Generic and asset sends are paused.
-    bool public sendingPaused;
-
-    /// @notice Current source fee version. A send must bind this version.
+    // Proof-bearing mappings occupy slots 0 through 3 on both chains.
+    mapping(bytes32 => EpochIMT.Tree) internal trees;
+    mapping(bytes32 => mapping(bytes32 => SendRoute)) public sendRoute;
+    mapping(bytes32 => bool) public genericEnabled;
+    mapping(bytes32 => DebitStatus) public debit;
+    bool public paused;
     uint64 public feeVersion;
-    /// @notice Maximum requested target gas for a Generic message.
     uint64 public maxTargetGas;
-    /// @notice Maximum Generic payload calldata length in bytes.
     uint64 public maxDataBytes;
 
-    /// @notice Base source service fee in wei of the source native currency.
-    uint256 public baseFee;
-    /// @notice Source fee in wei per canonical envelope byte. Zero on Metis.
-    uint256 public bytePrice;
-    /// @notice Source fee in wei per billed service gas unit. Zero on Metis.
-    uint256 public gasPrice;
+    bytes32 public immutable sourceDomain;
+    bool internal immutable deposit;
+    address public immutable escrow;
+    IRegistry public immutable registry;
+    address public immutable vault;
+    address public immutable dispatcher;
 
-    /// @notice Emitted when the owner changes the sending pause.
-    /// @param paused New sending pause state.
-    event SendingPaused(bool paused);
-    /// @notice Records a message's identifier and exact canonical envelope at its source nonce.
-    /// @param messageID Appended message identifier.
-    /// @param sourceDomain Domain of the source Outbox.
-    /// @param sourceNonce Zero-based position across the domain's epochs.
-    /// @param envelope Canonical ABI-encoded message bytes.
-    event MessageAppended(
-        bytes32 indexed messageID, bytes32 indexed sourceDomain, uint64 indexed sourceNonce, bytes envelope
-    );
-    /// @notice Emitted when the next append seals a full prior epoch.
-    /// @param domain Outbox source domain.
-    /// @param epoch Index of the sealed epoch.
-    /// @param root Final root of the sealed epoch.
-    /// @param globalCount Cumulative leaf count at the end of that epoch.
-    event EpochSealed(bytes32 indexed domain, uint64 indexed epoch, bytes32 root, uint64 globalCount);
-    /// @notice The source configuration, send terms, route or outbound operation is invalid.
-    error InvalidSend();
-
-    /// @notice Bind the local source domain.
-    /// @param descriptor Source descriptor.
-    constructor(B.SourceDomain memory descriptor) {
+    constructor(
+        address admin,
+        SourceDomain memory d,
+        IRegistry r,
+        address l1Escrow,
+        address operations,
+        address localDispatcher
+    ) BridgeOwner(admin) {
         require(
-            descriptor.sourceChainId == block.chainid && descriptor.outboxInstanceId != 0
-                && descriptor.sourceNetworkInstanceId != 0 && descriptor.targetNetworkInstanceId != 0,
+            d.sourceChainId == block.chainid && d.targetChainId != 0 && d.sourceNetworkInstanceId != 0
+                && d.targetNetworkInstanceId != 0 && d.outboxInstanceId != 0 && address(r) != address(0)
+                && l1Escrow != address(0) && operations != address(0) && localDispatcher != address(0),
             InvalidSend()
         );
-        sourceDomain = B.domain(descriptor);
-        outboxInstance = descriptor.outboxInstanceId;
-        direction = descriptor.direction;
+        sourceDomain = B.domain(d);
+        deposit = d.direction == Direction.EthereumToMetis;
+        registry = r;
+        escrow = l1Escrow;
+        vault = operations;
+        dispatcher = localDispatcher;
     }
 
-    /// @notice Records both admission limits for subsequent Generic messages.
-    /// @param maxTargetGas Maximum requested execution gas.
-    /// @param maxDataBytes Maximum destination calldata length.
-    event GenericLimitsUpdated(uint64 maxTargetGas, uint64 maxDataBytes);
+    function _init(uint64 capacity, uint64 gasLimit, uint64 byteLimit) internal {
+        trees[sourceDomain].initialize(capacity);
+        _limits(gasLimit, byteLimit);
+    }
 
-    /// @dev Apply identical admission rules at initialization and on Owner changes.
-    function _setGenericLimits(uint64 gasLimit, uint64 dataLimit) internal {
+    function checkpoint() external view returns (bytes32, uint64, uint64) {
+        EpochIMT.Tree storage tree = trees[sourceDomain];
+        return (tree.root(), tree.globalCount, tree.capacity);
+    }
+
+    function sealedRoot(uint64 epoch) external view returns (bytes32) {
+        return trees[sourceDomain].sealedRoot(epoch);
+    }
+
+    function _limits(uint64 gasLimit, uint64 byteLimit) private {
         require(gasLimit != 0, InvalidSend());
         maxTargetGas = gasLimit;
-        maxDataBytes = dataLimit;
-        emit GenericLimitsUpdated(gasLimit, dataLimit);
+        maxDataBytes = byteLimit;
+        emit GenericLimitsChanged(gasLimit, byteLimit);
     }
 
-    /// @dev Record the owner-authorized send pause state.
-    function _setSendingPaused(bool paused) internal {
-        sendingPaused = paused;
-        emit SendingPaused(paused);
+    function setGenericLimits(uint64 gasLimit, uint64 byteLimit) external onlyOwner {
+        _limits(gasLimit, byteLimit);
     }
 
-    /// @notice Report whether Generic sending was enabled for the current domain.
-    /// @dev Sending also requires the separate pause to be clear.
-    /// @return Whether Generic sending was enabled.
-    function sendEnabled() public view returns (bool) {
-        return enabled[sourceDomain];
+    function pauseSending(bool value) external onlyOwner {
+        paused = value;
+        emit SendingPaused(value);
     }
 
-    /// @dev Initialize the source tree with a fixed epoch capacity.
-    function _initializeTree(uint64 capacity) internal {
-        EpochIMT.treeAt(sourceDomain).initialize(capacity, 0);
+    function setAssetSendingPaused(bytes32 c, bool value) external onlyOwner {
+        SendRoute storage route = sendRoute[sourceDomain][c];
+        require(route.status == (value ? SendStatus.Enabled : SendStatus.Paused), InvalidRoute());
+        route.status = value ? SendStatus.Paused : SendStatus.Enabled;
+        emit SendRouteChanged(c, route.status, 0);
     }
 
-    /// @dev Permanently enable Generic sending for the source domain.
-    function _enableGeneric(bytes32 domain) internal {
-        require(domain == sourceDomain && !enabled[domain], InvalidSend());
-        enabled[domain] = true;
+    function _enableGeneric(uint256 word) internal {
+        require(word == 1 && !genericEnabled[sourceDomain], InvalidRoute());
+        genericEnabled[sourceDomain] = true;
+        emit GenericEnabled(sourceDomain);
     }
 
-    /// @dev Update the fee rates and advance their version, enforcing fixed fees on Metis.
-    function _setFee(uint256 base, uint256 perByte, uint256 perGas) internal {
-        require(direction == B.Direction.EthereumToMetis || (perByte == 0 && perGas == 0), InvalidSend());
-        ++feeVersion;
-        baseFee = base;
-        bytePrice = perByte;
-        gasPrice = perGas;
+    function _enableAsset(bytes32 c, uint256 word) internal {
+        require(word == 1 && sendRoute[sourceDomain][c].status == SendStatus.Disabled, InvalidRoute());
+        Principal.resolve(registry, c, deposit);
+        sendRoute[sourceDomain][c].status = SendStatus.Enabled;
+        emit SendRouteChanged(c, SendStatus.Enabled, 0);
     }
 
-    /// @notice Read the latest tree commitment for the current domain.
-    /// @return root Current epoch root.
-    /// @return globalCount Number of leaves appended across all epochs of this domain.
-    function checkpoint() external view returns (bytes32 root, uint64 globalCount) {
-        EpochIMT.Tree storage tree = EpochIMT.treeAt(sourceDomain);
-        return (tree.root, tree.globalCount);
+    function _close(bytes32 c) internal {
+        SendRoute storage route = sendRoute[sourceDomain][c];
+        require(route.status == SendStatus.Enabled || route.status == SendStatus.Paused, InvalidRoute());
+        route.status = SendStatus.Closed;
+        route.cutoff = trees[sourceDomain].globalCount;
+        emit SendRouteChanged(c, SendStatus.Closed, route.cutoff);
     }
 
-    /// @notice Read the tree commitment and capacity for the source domain.
-    /// @param domain Source domain.
-    /// @return root Current epoch root for the domain.
-    /// @return globalCount Number of leaves across all epochs for the domain.
-    /// @return capacity Maximum leaves in an epoch.
-    function checkpointFor(bytes32 domain) external view returns (bytes32 root, uint64 globalCount, uint64 capacity) {
-        require(domain == sourceDomain, InvalidSend());
-        EpochIMT.Tree storage tree = EpochIMT.treeAt(domain);
-        return (tree.root, tree.globalCount, tree.capacity);
+    function _genericFee(uint64 targetGas, uint256 length) internal view virtual returns (uint256);
+    function _assetFee() internal view virtual returns (uint256);
+
+    function quoteGeneric(uint64 targetGas, uint256 length) public view returns (bytes32, uint64, uint256, bool, bool) {
+        require(targetGas > 0 && targetGas <= maxTargetGas && length <= maxDataBytes, InvalidSend());
+        return (sourceDomain, feeVersion, _genericFee(targetGas, length), genericEnabled[sourceDomain], paused);
     }
 
-    /// @notice Read a sealed epoch root for the supplied domain.
-    /// @param domain Configured source domain.
-    /// @param epoch Index of an already sealed epoch.
-    /// @return Historical epoch root.
-    function sealedRoot(bytes32 domain, uint64 epoch) external view returns (bytes32) {
-        require(domain == sourceDomain, InvalidSend());
-        EpochIMT.Tree storage tree = EpochIMT.treeAt(domain);
-        require(tree.globalCount != 0 && epoch < (tree.globalCount - 1) / tree.capacity, InvalidSend());
-        return tree.sealedRoots[epoch];
+    function _asset(AssetTransfer calldata t) private view returns (Principal.Asset memory a) {
+        a = Principal.resolve(registry, t.mappingCommitment, deposit);
+        Principal.validatePayees(a.kind, t, deposit, escrow);
     }
 
-    /// @notice Quote the fee and version for submitting a Generic call.
-    /// @dev The quote can be read while sending is disabled or paused.
-    /// @param target Destination call address.
-    /// @param data Destination calldata.
-    /// @param targetGasLimit Requested call gas on the destination chain.
-    /// @return domain Current source domain.
-    /// @return amountWei Required source fee in wei.
-    /// @return version Current fee schedule version.
-    /// @return canonicalMessageBytes Billed envelope bytes, or zero for a fixed Metis fee.
-    /// @return serviceGasUnits Billed gas units, or zero for a fixed Metis fee.
-    function quoteGenericFee(address target, bytes calldata data, uint64 targetGasLimit)
+    function _native(AssetKind kind) private view returns (bool) {
+        return deposit ? kind == AssetKind.ETH : kind == AssetKind.METIS;
+    }
+
+    function quoteAsset(AssetTransfer calldata t)
         external
         view
-        returns (
-            bytes32 domain,
-            uint256 amountWei,
-            uint64 version,
-            uint64 canonicalMessageBytes,
-            uint64 serviceGasUnits
-        )
+        returns (bytes32, uint64, uint256, uint256, address, address, SendStatus, bool)
     {
-        B.Envelope memory e = _genericEnvelope(target, data, targetGasLimit);
+        Principal.Asset memory a = _asset(t);
+        bool native = _native(a.kind);
+        uint256 fee = _assetFee();
         return (
             sourceDomain,
-            e.sourceFee.amountWei,
-            e.sourceFee.feeVersion,
-            e.sourceFee.canonicalMessageBytes,
-            e.sourceFee.serviceGasUnits
+            feeVersion,
+            fee,
+            native ? fee + t.amount : fee,
+            native ? address(0) : (deposit ? a.underlying : a.representation),
+            native ? address(0) : (deposit ? escrow : address(this)),
+            sendRoute[sourceDomain][t.mappingCommitment].status,
+            paused
         );
     }
 
-    /// @dev Build and price a Generic envelope at the current domain and next nonce.
-    function _genericEnvelope(address target, bytes calldata data, uint64 targetGasLimit)
-        private
-        view
-        returns (B.Envelope memory e)
-    {
-        require(
-            target != address(0) && data.length <= maxDataBytes && targetGasLimit <= maxTargetGas && feeVersion != 0,
-            InvalidSend()
-        );
-        e = B.Envelope(
-            sourceDomain,
-            EpochIMT.treeAt(sourceDomain).globalCount,
-            msg.sender,
-            B.MessageType.GenericCall,
-            B.SourceFee(feeVersion, baseFee, 0, 0),
-            abi.encode(B.GenericCall(target, data, targetGasLimit))
-        );
-        _price(e, targetGasLimit);
+    function _admit(bytes32 expected, uint64 version) private view returns (uint64 nonce) {
+        require(!paused && expected == sourceDomain && version == feeVersion && version != 0, InvalidSend());
+        nonce = trees[sourceDomain].globalCount;
+        require(nonce < type(uint64).max, InvalidSend());
     }
 
-    /// @dev Add Ethereum byte and gas charges to the envelope's base fee.
-    function _price(B.Envelope memory e, uint64 units) private view {
-        if (direction == B.Direction.EthereumToMetis) {
-            uint64 size = SafeCast.toUint64(abi.encode(e).length);
-            e.sourceFee.canonicalMessageBytes = size;
-            e.sourceFee.serviceGasUnits = units;
-            e.sourceFee.amountWei += bytePrice * size + gasPrice * units;
-        }
-    }
-
-    /// @notice Pay the exact source fee and append a Generic message.
-    /// @param target Destination call address.
-    /// @param data Destination calldata.
-    /// @param targetGasLimit Gas requested for the target call.
-    /// @param expectedSourceDomain Domain returned by the source quote.
-    /// @param expectedFeeVersion Fee version returned by the source quote.
-    /// @return id Appended message identifier.
-    function sendGeneric(
-        address target,
-        bytes calldata data,
-        uint64 targetGasLimit,
-        bytes32 expectedSourceDomain,
-        uint64 expectedFeeVersion
-    ) external payable nonReentrant returns (bytes32 id) {
-        require(
-            sendEnabled() && !sendingPaused && expectedSourceDomain == sourceDomain && expectedFeeVersion == feeVersion,
-            InvalidSend()
-        );
-        B.Envelope memory e = _genericEnvelope(target, data, targetGasLimit);
-        require(msg.value == e.sourceFee.amountWei, InvalidSend());
-        return _append(e);
-    }
-
-    /// @dev Collect the fee and append the canonical message leaf, sealing a full prior epoch if needed.
-    function _append(B.Envelope memory e) private returns (bytes32 id) {
-        bytes memory canonical = abi.encode(e);
-        id = B.messageID(e);
-        _collectFee(id, e.sourceFee.amountWei);
-        EpochIMT.Tree storage tree = EpochIMT.treeAt(e.sourceDomain);
-        uint64 count = tree.globalCount;
-        if (count != 0 && count % tree.capacity == 0) {
-            emit EpochSealed(e.sourceDomain, count / tree.capacity - 1, tree.root, count);
-        }
-        tree.append(B.leaf(canonical));
-        emit MessageAppended(id, e.sourceDomain, count, canonical);
-    }
-
-    /// @dev Locate the storage slot committing to source enablement for a given mapping.
-    function _assetEnabledSlot(bytes32 domain, bytes32 asset, uint32 version)
-        internal
-        pure
-        returns (StorageSlot.Bytes32Slot storage)
-    {
-        return StorageSlot.getBytes32Slot(
-            keccak256(abi.encode(keccak256("METIS_ASSET_SEND_ENABLED_V1"), domain, asset, version))
-        );
-    }
-
-    /// @notice Records the approved mapping commitment enabled for a source domain.
-    /// @param domain Source domain enabled for the route.
-    /// @param asset Asset identifier.
-    /// @param version Enabled mapping version.
-    /// @param commitment Approved mapping commitment.
-    event AssetSendEnabled(bytes32 indexed domain, bytes32 indexed asset, uint32 indexed version, bytes32 commitment);
-
-    /// @dev Enable an asset mapping after its remote commitment matches the local route.
-    function _enableAsset(bytes32 domain, bytes32 asset, uint32 version, bytes32 commitment) internal {
-        require(domain == sourceDomain, InvalidSend());
-        AssetRoute memory r = _registry().route(asset, version);
-        require(
-            r.commitment == commitment && r.directions & (uint8(1) << uint8(direction)) != 0
-                && _assetEnabledSlot(domain, asset, version).value == 0,
-            InvalidSend()
-        );
-        _assetEnabledSlot(domain, asset, version).value = commitment;
-        hasEnabledAsset[domain] = true;
-        emit AssetSendEnabled(domain, asset, version, commitment);
-    }
-
-    /// @notice Read the source principal commitment associated with a message.
-    /// @param id Asset message identifier.
-    /// @return Principal commitment, or zero if absent.
-    function sourceAssetCommitment(bytes32 id) public view returns (bytes32) {
-        return _principalSlot(id).value;
-    }
-
-    /// @dev Locate the source principal commitment slot for a message.
-    function _principalSlot(bytes32 id) private pure returns (StorageSlot.Bytes32Slot storage) {
-        return StorageSlot.getBytes32Slot(keccak256(abi.encode(keccak256("METIS_SOURCE_PRINCIPAL_SLOT_V1"), id)));
-    }
-
-    /// @dev Read the source pricing weight before any external principal disposition.
-    function _assetUnits() internal view virtual returns (uint64);
-
-    /// @dev Freeze all fee fields for the quote or send.
-    function _assetEnvelope(B.AssetTransfer memory a) private view returns (B.Envelope memory e) {
-        require(
-            a.amount != 0 && a.recipient != address(0) && a.refundRecipient != address(0) && feeVersion != 0,
-            InvalidSend()
-        );
-        e = B.Envelope(
-            sourceDomain,
-            EpochIMT.treeAt(sourceDomain).globalCount,
-            msg.sender,
-            B.MessageType.AssetTransfer,
-            B.SourceFee(feeVersion, baseFee, 0, 0),
-            abi.encode(a)
-        );
-        _price(e, _assetUnits());
-    }
-
-    /// @notice Quote the current source fee and mapping commitment for an asset transfer.
-    /// @dev The quote uses placeholder payees. Actual sending also checks enablement, pause, closure and payees.
-    /// @param assetId Asset identifier.
-    /// @param version Registered mapping version.
-    /// @return domain Current source domain.
-    /// @return mappingCommitment Commitment to the approved route.
-    /// @return fee Version, amount and billed units of the source fee.
-    function quoteAssetFee(bytes32 assetId, uint32 version)
+    function sendGeneric(address target, bytes calldata data, uint64 targetGas, bytes32 expected, uint64 version)
         external
-        view
-        returns (bytes32 domain, bytes32 mappingCommitment, B.SourceFee memory fee)
+        payable
+        nonReentrant
+        returns (bytes32 id)
     {
-        B.AssetTransfer memory a = B.AssetTransfer(assetId, version, direction, 1, address(this), address(this));
-        AssetRoute memory r = _checkedRoute(a);
-        return (sourceDomain, r.commitment, _assetEnvelope(a).sourceFee);
+        uint64 nonce = _admit(expected, version);
+        (,, uint256 fee, bool enabled,) = quoteGeneric(targetGas, data.length);
+        require(enabled && target != address(0) && msg.value == fee, InvalidSend());
+        Envelope memory e = Envelope(msg.sender, MessageType.GenericCall, abi.encode(target, data, targetGas));
+        id = B.messageID(sourceDomain, nonce, e);
+        _append(id, nonce, e, version, fee);
     }
 
-    /// @notice Lock or burn exact source principal, pay the source fee and append an asset message.
-    /// @dev Supply exactly the source fee in msg.value, plus principal when the source asset is native.
-    /// @param assetId Asset identifier.
-    /// @param version Mapping version enabled for sending and still open on the current source domain.
-    /// @param amount Positive principal in smallest asset units.
-    /// @param recipient Destination principal recipient.
-    /// @param refundRecipient Source principal recipient if refunded.
-    /// @param expectedSourceDomain Domain returned by the source quote.
-    /// @param expectedFeeVersion Fee version returned by the source quote.
-    /// @return id Appended message identifier.
-    function sendAsset(
-        bytes32 assetId,
-        uint32 version,
-        uint256 amount,
-        address recipient,
-        address refundRecipient,
-        bytes32 expectedSourceDomain,
-        uint64 expectedFeeVersion
-    ) external payable nonReentrant returns (bytes32 id) {
-        require(
-            !sendingPaused && expectedSourceDomain == sourceDomain && expectedFeeVersion == feeVersion, InvalidSend()
-        );
-        B.AssetTransfer memory a = B.AssetTransfer(assetId, version, direction, amount, recipient, refundRecipient);
-        AssetRoute memory r = _checkedRoute(a);
-        require(
-            _assetEnabledSlot(sourceDomain, assetId, version).value == r.commitment
-                && StorageSlot.getBytes32Slot(closureSlot(sourceDomain, assetId, version)).value == 0,
-            InvalidSend()
-        );
-
-        B.Envelope memory e = _assetEnvelope(a);
-        bool native = direction == B.Direction.EthereumToMetis ? r.assetType == NATIVE_ETH : r.assetType == NATIVE_METIS;
-        require(msg.value == e.sourceFee.amountWei + (native ? amount : 0), InvalidSend());
-        AssetOperation operation = originalOperation(direction, r.assetType);
-        AssetDisposition memory ctx = _beginDisposition(e, a, r, operation);
-        _takePrincipal(ctx);
-        _finishDisposition();
-        id = _append(e);
-        _principalSlot(id).value = principalCommitment(e, a, r.commitment, r.assetType);
+    function sendAsset(AssetTransfer calldata t, bytes32 expected, uint64 version)
+        external
+        payable
+        nonReentrant
+        returns (bytes32 id)
+    {
+        uint64 nonce = _admit(expected, version);
+        require(sendRoute[sourceDomain][t.mappingCommitment].status == SendStatus.Enabled, InvalidRoute());
+        Principal.Asset memory a = _asset(t);
+        uint256 fee = _assetFee();
+        require(msg.value == (_native(a.kind) ? fee + t.amount : fee), InvalidSend());
+        Envelope memory e = Envelope(msg.sender, MessageType.AssetTransfer, abi.encode(t));
+        id = B.messageID(sourceDomain, nonce, e);
+        _take(id, t, a);
+        _append(id, nonce, e, version, fee);
     }
 
-    /// @notice Records the permanent closure and exclusive nonce boundary for an asset version and domain.
-    /// @param id Committed retirement boundary ID.
-    /// @param boundary Closed route and first excluded source nonce.
-    event AssetSendingClosed(bytes32 indexed id, RetirementBoundary boundary);
-
-    /// @dev Commit the next nonce as the closure cutoff, requiring a live compatible replacement for Metis-to-Ethereum.
-    function _closeAssetSending(bytes32 domain, bytes32 asset, uint32 version, uint32 successor) internal {
-        require(domain == sourceDomain, InvalidSend());
-        AssetRoute memory r = _registry().route(asset, version);
-        StorageSlot.Bytes32Slot storage closed = StorageSlot.getBytes32Slot(closureSlot(domain, asset, version));
-        require(_assetEnabledSlot(domain, asset, version).value == r.commitment && closed.value == 0, InvalidSend());
-        if (direction == B.Direction.MetisToEthereum) {
-            AssetRoute memory replacement = _registry().route(asset, successor);
-            require(
-                successor != version && replacement.token == r.token && replacement.l1Escrow == r.l1Escrow
-                    && _assetEnabledSlot(domain, asset, successor).value == replacement.commitment
-                    && StorageSlot.getBytes32Slot(closureSlot(domain, asset, successor)).value == 0,
-                InvalidSend()
+    function _take(bytes32 id, AssetTransfer calldata t, Principal.Asset memory a) private {
+        bytes32 c = t.mappingCommitment;
+        uint256 amount = t.amount;
+        if (deposit) {
+            bool eth = a.kind == AssetKind.ETH;
+            _authorize(
+                escrow,
+                Principal.debit(
+                    eth ? IEscrow.lockETH.selector : IEscrow.lockERC20.selector, id, c, a.underlying, msg.sender, amount
+                )
             );
+            if (eth) IEscrow(escrow).lockETH{value: amount}(id, c, msg.sender, amount);
+            else IEscrow(escrow).lockERC20(id, c, msg.sender, amount);
+        } else if (a.kind == AssetKind.METIS) {
+            _authorize(
+                a.representation,
+                Principal.debit(IReserve.lockNative.selector, id, c, a.representation, msg.sender, amount)
+            );
+            IReserve(a.representation).lockNative{value: amount}(id, c, msg.sender, amount);
+        } else {
+            address fund = a.representation;
+            if (a.kind == AssetKind.Legacy) {
+                Principal.transferExact(IERC20(a.representation), msg.sender, address(this), amount);
+                fund = LEGACY_TOKEN_CONTROLLER;
+            }
+            _authorize(
+                fund,
+                Principal.debit(IRepresentation.burnBridgeAsset.selector, id, c, a.representation, msg.sender, amount)
+            );
+            IRepresentation(fund).burnBridgeAsset(id, c, msg.sender, amount);
         }
-        RetirementBoundary memory boundary = RetirementBoundary(
-            domain, outboxInstance, asset, version, r.commitment, direction, EpochIMT.treeAt(domain).globalCount
-        );
-        closed.value = boundaryID(boundary);
-        emit AssetSendingClosed(closed.value, boundary);
+        _consumed();
     }
 
-    /// @notice Match the original asset send to a proven destination failure and refund entitlement.
-    /// @dev The caller supplies an already authenticated destination storage root.
-    /// @param raw Canonical original source asset envelope.
-    /// @param entitlement Terms recorded by the destination.
-    /// @param remoteStorageRoot Authenticated destination Dispatcher storage root.
-    /// @param proof Storage openings for the terminal outcome and entitlement.
-    /// @return ctx Exact principal refund disposition.
-    function verifyRefund(
-        bytes calldata raw,
-        RefundEntitlement calldata entitlement,
-        bytes32 remoteStorageRoot,
-        EntitlementProof calldata proof
-    ) external view returns (AssetDisposition memory ctx) {
-        AssetRoute memory r = _registry().route(entitlement.assetId, entitlement.mappingVersion);
-        (B.Envelope memory e, B.AssetTransfer memory a) = B.decodeSourceAsset(raw, entitlement.sourceDomain, direction);
-        bytes32 id = B.messageID(e);
-        require(
-            entitlement.messageID == id && entitlement.assetId == a.assetId
-                && entitlement.mappingVersion == a.mappingVersion && entitlement.amount == a.amount
-                && entitlement.refundRecipient == a.refundRecipient
-                && entitlement.sourceAssetCommitment == principalCommitment(e, a, r.commitment, r.assetType)
-                && sourceAssetCommitment(id) == entitlement.sourceAssetCommitment,
-            InvalidSend()
-        );
-        (, uint256 terminal) = StateProof.storageSlot(remoteStorageRoot, messageStatusSlot(id), proof.terminal);
-        (, uint256 value) = StateProof.storageSlot(remoteStorageRoot, entitlementSlot(id), proof.entitlement);
-        require(
-            terminal == uint256(MessageState.Status.Failed) && bytes32(value) == refundCommitment(entitlement),
-            InvalidSend()
-        );
-        AssetOperation op = originalOperation(direction, r.assetType) == AssetOperation.Lock
-            ? AssetOperation.RefundLock
-            : AssetOperation.RestoreBurn;
-        ctx = AssetDisposition(
-            id,
-            entitlement.sourceDomain,
-            e.sourceNonce,
-            r.commitment,
-            op,
-            r.token,
-            a.refundRecipient,
-            a.amount,
-            a.recipient,
-            a.refundRecipient
-        );
+    function _append(bytes32 id, uint64 nonce, Envelope memory e, uint64 version, uint256 fee) private {
+        if (fee != 0) {
+            (bool ok,) = vault.call{value: fee}("");
+            require(ok, InvalidSend());
+        }
+        trees[sourceDomain].append(id);
+        if (e.messageType == MessageType.AssetTransfer) debit[id] = DebitStatus.Recorded;
+        emit MessageAppended(id, nonce, e.sourceSender, e.messageType, e.payload, version, fee);
     }
 
-    /// @dev Lock or burn the principal specified by the active source disposition.
-    function _takePrincipal(AssetDisposition memory ctx) internal virtual;
+    function _refundable(uint64 nonce, address sender, AssetTransfer calldata t) internal view returns (bytes32 id) {
+        require(msg.sender == dispatcher, InvalidRefund());
+        id = B.messageID(sourceDomain, nonce, Envelope(sender, MessageType.AssetTransfer, abi.encode(t)));
+        require(debit[id] == DebitStatus.Recorded, InvalidRefund());
+    }
 
-    /// @dev Collect the exact service fee in the native currency of the source chain.
-    function _collectFee(bytes32 messageID, uint256 amount) internal virtual;
+    function _consume(bytes32 id, uint64 nonce, bytes32 c, uint256 word) internal {
+        SendRoute memory route = sendRoute[sourceDomain][c];
+        OutboxStorage.checkCancellation(word, nonce, route.status, route.cutoff);
+        debit[id] = DebitStatus.Refunded;
+    }
 }

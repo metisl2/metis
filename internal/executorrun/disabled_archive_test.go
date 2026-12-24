@@ -31,8 +31,8 @@ import (
 )
 
 // Fork the archive at the delivery parent. The Owner transactions, worker
-// journal, pool, block execution, fee ledger and settlement are real on this fork.
-func verifyDisabledRecovery(t *testing.T, cfg scheduler.Configuration, permit scheduler.Permission, img *genesis.Image, history string, delivery *protocol.Record, archived *types.Transaction, raws [][]byte, broadcast txmanager.Result, disabled int, first *txpool.Pool) {
+// journal, pool, block execution, network charges and settlement are real on this fork.
+func verifyDisabledRecovery(t *testing.T, cfg scheduler.Configuration, permit scheduler.Permission, img *genesis.Image, history string, delivery *protocol.Record, archived *types.Transaction, raws [][]byte, nonces []uint64, broadcast txmanager.Result, disabled int, first *txpool.Pool) {
 	ctx := t.Context()
 	check := func(err error) {
 		t.Helper()
@@ -42,11 +42,11 @@ func verifyDisabledRecovery(t *testing.T, cfg scheduler.Configuration, permit sc
 	}
 	nonce := archived.Nonce()
 	ids := make([]common.Hash, len(raws))
-	fees := make([]string, len(raws))
+
 	for i, raw := range raws {
-		env, c, err := bridge.DecodeAppended(cfg.Source, raw)
+		_, c, err := bridge.DecodeAppended(cfg.Source, nonces[i], raw)
 		check(err)
-		ids[i], fees[i] = c.MessageID, env.SourceFee.AmountWei.String()
+		ids[i] = c.MessageID
 	}
 	original, err := archived.MarshalBinary()
 	check(err)
@@ -178,6 +178,7 @@ func verifyDisabledRecovery(t *testing.T, cfg scheduler.Configuration, permit sc
 			t.Fatal("fresh batch failed to exclude only the disabled middle member", selected.Intent.Messages)
 		}
 		cfg = saved
+		install(restrict(false, ids[1])...)
 	}
 	install(restrict(true, ids...)...)
 	empty := openPool()
@@ -239,6 +240,18 @@ func verifyDisabledRecovery(t *testing.T, cfg scheduler.Configuration, permit sc
 	if !rejected.Load() || len(blocked.Versions) != 1 || blocked.Versions[0].Attempts != initial.Versions[0].Attempts || restarted.PooledTransaction(archived.Hash()) != nil {
 		t.Fatal("failed simulation must keep the signed batch pending")
 	}
+	if disabled == 0 && len(ids) == 3 {
+		// Without the first approval the 100,000-gas update must create
+		// a new slot on Amsterdam. Its revert now rolls back all members,
+		// so even exact recovery must wait without signing a replacement.
+		stalled := scan()
+		if len(stalled.Versions) != 1 || stalled.Versions[0].Attempts != initial.Versions[0].Attempts || restarted.PooledTransaction(archived.Hash()) != nil {
+			t.Fatal("submitted a batch that would revert with a cold approval")
+		}
+		install(append(restrict(false, ids[disabled]), restrict(true, ids[2])...)...)
+		disabled = 2
+		restarted = openPool()
+	}
 	sent := scan()
 	if len(sent.Versions) != 1 || sent.Versions[0].Attempts != initial.Versions[0].Attempts+1 || sent.Versions[0].SigningAttempts != 1 || !bytes.Equal(sent.Versions[0].Raw, original) || !slices.Equal(sent.Intent.Messages, ids) || restarted.PooledTransaction(archived.Hash()) == nil {
 		t.Fatal("expected exact signed transaction after recovery")
@@ -276,17 +289,13 @@ func verifyDisabledRecovery(t *testing.T, cfg scheduler.Configuration, permit sc
 	for i, id := range ids {
 		settled, err := q.Settled(archived.Hash(), id)
 		check(err)
-		// The middle target reverts. Without the first approval the
-		// 100,000-gas update must create a new slot and fails on Amsterdam.
-		wantStatus, wantFee := bridge.StatusSucceeded, fees[i]
-		switch {
-		case i == disabled && !submitted:
-			wantStatus, wantFee = bridge.StatusDisabled, "0"
-		case i == 1 || (i == 2 && !submitted && disabled == 0):
-			wantStatus = bridge.StatusFailed
+		wantStatus, wantAttributed := bridge.StatusSucceeded, bridge.StatusSucceeded
+		if i == disabled && !submitted {
+			wantStatus, wantAttributed = bridge.StatusDisabled, bridge.StatusNone
 		}
-		if settled.Status != wantStatus || settled.EarnedWei != wantFee {
-			t.Fatalf("member %d: got %+v, want status %d and fee %s", i, settled, wantStatus, wantFee)
+
+		if settled.Status != wantStatus || settled.Attributed != wantAttributed {
+			t.Fatalf("member %d: got %+v, want status %d and attribution %d", i, settled, wantStatus, wantAttributed)
 		}
 	}
 	check(q.Close())
@@ -334,7 +343,7 @@ func verifyDisabledRecovery(t *testing.T, cfg scheduler.Configuration, permit sc
 	check(err)
 	imported, err := restored.Settled(archived.Hash(), ids[1])
 	check(errors.Join(err, restored.Close()))
-	if cursor != nonce+1 || imported.EarnedWei != fees[1] {
+	if cursor != nonce+1 || imported.Attributed != bridge.StatusSucceeded {
 		t.Fatal("missing independent settlement", cursor, imported, scanErr)
 	}
 	cfg = saved
@@ -345,7 +354,7 @@ func verifyDisabledRecovery(t *testing.T, cfg scheduler.Configuration, permit sc
 	check(err)
 	final, err := q.Settled(retry.Versions[0].Hash, ids[disabled])
 	check(errors.Join(err, q.Close()))
-	if final.Status != bridge.StatusSucceeded || final.EarnedWei != fees[disabled] {
+	if final.Status != bridge.StatusSucceeded || final.Attributed != bridge.StatusSucceeded {
 		t.Fatal("restored delivery", final)
 	}
 	if disabled == 0 {

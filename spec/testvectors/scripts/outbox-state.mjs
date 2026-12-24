@@ -43,7 +43,7 @@ emit({
     "0x",
   ]).slice(2),
   cases: [
-    checkpoint(domain, root, 0),
+    checkpoint(domain, Buffer.alloc(32), 0),
     checkpoint(domain, root, 0x010203040506),
     checkpoint(Buffer.alloc(32, 0x12), root, 0x010203040506),
     checkpoint(domain, Buffer.alloc(32, 0x23), 0x010203040506),

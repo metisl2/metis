@@ -2,8 +2,8 @@
   "ExecutionGas": 0,
   "StateGas": 0,
   "ProtocolVersion": 1,
-  "PreRoot": "0xa6b40bb72580ef674a4ed562ca77759377838d604679ba11d3946ac6a319f6db",
-  "OriginStorageRoot": "0x84a9cacb44fe601fedf3d9446d50974276622ba5f0be7d55317e14bd580d33ac",
+  "PreRoot": "0x8c53c53056a0c876980d319a61b58c6636277a89c5651562e4aa8b4581aa06fa",
+  "OriginStorageRoot": "0xc9cbd39f0a8f895f976a0c284b6d82ac74216983ab4ad6303630695d63a050c3",
   "ChainID": 761001,
   "Number": 1,
   "Slot": 1,
@@ -12,5 +12,5 @@
   "BaseFee": "0x342770c0",
   "Coinbase": "0x2b5ad5c4795c026514f8317c7a215e218dccd6cf",
   "Projection": "0x",
-  "PostRoot": "0xa6b40bb72580ef674a4ed562ca77759377838d604679ba11d3946ac6a319f6db"
+  "PostRoot": "0x8c53c53056a0c876980d319a61b58c6636277a89c5651562e4aa8b4581aa06fa"
 }

@@ -63,7 +63,7 @@ writeFileSync(
     hash,
     number: Number(receipt.blockNumber),
     block: receipt.blockHash,
-    nonce: Number(event.args.sourceNonce),
-    message: event.args.messageID,
+    nonce: Number(event.args.nonce),
+    message: event.args.messageId,
   }),
 );

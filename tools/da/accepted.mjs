@@ -1,5 +1,6 @@
 // Permissionless evidence reader for an approved development Settlement deployment.
 import { checkHistoryCheckpoint, checkpointRuleFlags } from "../genesis/checkpoint.mjs";
+import { waitForRegistration } from "../genesis/registration-task.mjs";
 import { batchCommitment } from "@metisl2/sdk/settlement";
 import { acceptedSlots } from "./accepted-layout.mjs";
 import { parseProtocolJSON, stringifyProtocolJSON } from "./protocol-json.mjs";
@@ -103,13 +104,12 @@ export async function requestAcceptedFinalityEvidence(
   const client = createPublicClient({ transport: http(route.execution) });
   const rules = checkHistoryCheckpoint({ id: checkpoint, registration }, route, auth);
   const { record } = await readAcceptedRecord(route, id, blockHash);
-  assert.equal(
-    await client.readContract({
-      address: route.registry,
-      abi: abi("HistoryRegistry"),
-      functionName: "checkpointVersions",
-      args: [checkpoint],
-    }),
+  // A recent registration can leave the local head while the SSZ history
+  // is being built. Recheck the pinned ID on the proof reader itself.
+  await waitForRegistration(
+    client,
+    { address: route.registry, abi: abi("HistoryRegistry") },
+    checkpoint,
     rules.version,
   );
   assert.equal(

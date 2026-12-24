@@ -1,8 +1,10 @@
 # Executor and Proof Data Service Specification
 
+[The bridge wire profile](../../../spec/protocol/bridge.json) fixes the V1 message, proof and publication boundaries. Publisher and Worker are independent capabilities. Either direction is self-service. Permanent publication requires authenticated Metis history and a finalized Accepted endpoint.
+
 Article numbers are sequential within this specification.
 
-The service is responsible for automatically executing E→M and publishing proof data and performing on-demand execution for M→E. Each direction maintain their own work accounts, nonces, and fee budgets. EX01–EX16 apply to both fresh networks and networks initialized from legacy state; for the boundaries of old bridge historical tasks, refer to the [Contract Migration Specification](../contracts/deployment.md#sc-21). [Design Audit Index](../README.md) / [Specification Responsibilities](../protocol/architecture.md#04-implementation-and-document-boundaries).
+The default worker schedules E→M deliveries. M→E publication works without a signing key. Users can send, execute, cancel an asset and submit a refund in either direction with their own wallets. Separate the signing account, nonce journal and spending limits of each enabled worker. EX01–EX16 apply to fresh networks and networks initialized from legacy state. Follow the [contract migration specification](../contracts/deployment.md#sc-21) for historical liabilities and the [specification hierarchy](../protocol/architecture.md#02-specification-level-and-conflict-priority) for cross-component requirements.
 
 ## [Index, Proof Construction, and Publication](indexing.md)
 
@@ -20,7 +22,7 @@ The service is responsible for automatically executing E→M and publishing proo
 - [8. Message scheduling and adaptive batching](transactions.md#8-message-scheduling-and-adaptive-batching)
 - [9. Dual-Chain Transaction Manager](transactions.md#9-dual-chain-transaction-manager)
 - [10. Signing, Deployment, and Budget](transactions.md#10-signatures-deployment-and-budget)
-- [11. Refund, Claim, and Operational Reconciliation](transactions.md#11-refund-claim-and-operations-reconciliation)
+- [11. Cancellation, refunds and operating income](transactions.md#11-cancellation-refunds-and-operating-income)
 
 ## [Recovery, Service Interfaces, and Acceptance Criteria](operations.md)
 

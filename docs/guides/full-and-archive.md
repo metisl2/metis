@@ -146,6 +146,8 @@ build/metis-node snapshot import checkpoint.json --config full.json \
 build/metis-node run --datadir data/full
 ```
 
+For [bridge reconciliation](bridge-executor.md#verify-bridge-solvency-at-a-historical-checkpoint), append `--legacy-inventory inventory.json` to the export command. Both output paths must be new. The additional file binds `ExecutionHash` to the exported state and lists `L1Token`, `L2Asset` and integer `Supply` for every distinct inherited ERC20, even without an approved route. For Legacy, compare the frozen Genesis `ControllerCodeHash` and `ApprovedMappings` against the cutover record. A missing approval root field represents the all-zero root. An empty inventory is valid for Fresh. A missing or unreadable inherited representation stops export.
+
 The node accepts records starting at the height after the anchor. If installation is interrupted, restart with the same directory. You can import with either history mode. In archive mode the node retains history from the imported checkpoint onward. Query an Archive with the required coverage for earlier history. [M5.3.10 Acceptance Evidence](../plans/m5.md#archive-replay-and-settlement-tags)
 
 ## History Retention

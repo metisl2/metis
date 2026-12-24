@@ -4,29 +4,30 @@ import test from "node:test";
 import {
   createPublicClient,
   custom,
-  decodeAbiParameters,
   decodeFunctionData,
-  encodeAbiParameters,
-  encodeEventTopics,
   erc20Abi,
+  encodeAbiParameters,
+  parseAbiParameters,
+  toEventSelector,
+  type TransactionReceipt,
   getAddress,
   hexToBytes,
-  getFunctionSelector,
-  parseAbi,
-  parseAbiParameters,
   toHex,
   zeroHash,
   type Address,
-  type Hash,
+  type PublicClient,
+  zeroAddress,
   type Hex,
 } from "viem";
 import {
   estimateWalletTransaction,
-  messageAppended,
+  outboxABI,
   parseBridgeReceipt,
   parseWalletMessage,
   prepareAssetSend,
   prepareGenericSend,
+  transactionEffect,
+  observeAttempt,
   type Direction,
 } from "./wallet.ts";
 
@@ -36,315 +37,318 @@ const escrow = address(3),
   token = address(5);
 const domain = toHex(11, { size: 32 }),
   commitment = toHex(12, { size: 32 });
-const genericABI = parseAbi([
-  "function sendGeneric(address,bytes,uint64,bytes32,uint64) payable returns (bytes32)",
-]);
-const assetABI = parseAbi([
-  "function sendAsset(bytes32,uint32,uint256,address,address,bytes32,uint64) payable returns (bytes32)",
-]);
-
-test("known routes enforce direction-specific fees while raw receipts remain inspectable", () => {
-  for (const kind of ["asset", "generic"]) {
-    const vectors: {
-      canonical: Hex;
-      messageID: Hash;
-      sourceDomain: Hash;
-      descriptor: { direction: number };
-    }[] = JSON.parse(
-      readFileSync(new URL(`../spec/testvectors/bridge/${kind}.json`, import.meta.url), "utf8"),
+const assetVectors = JSON.parse(
+  readFileSync(new URL("../spec/testvectors/bridge/asset.json", import.meta.url), "utf8"),
+);
+const genericVectors = JSON.parse(
+  readFileSync(new URL("../spec/testvectors/bridge/generic.json", import.meta.url), "utf8"),
+);
+test("event prices are separate from canonical envelopes and positional identity", () => {
+  for (const v of [...assetVectors, ...genericVectors]) {
+    const direction: Direction = v.descriptor.direction ? "m2e" : "e2m";
+    const context = { domain: v.sourceDomain, direction, nonce: 7n };
+    assert.equal(parseWalletMessage(v.canonical, context).messageID, v.messageID);
+    assert.notEqual(
+      parseWalletMessage(v.canonical, { ...context, nonce: 8n }).messageID,
+      v.messageID,
     );
-    for (const v of vectors) {
-      const direction: Direction = v.descriptor.direction === 0 ? "e2m" : "m2e";
-      const route = { direction, domain: v.sourceDomain };
-      assert.equal(parseWalletMessage(v.canonical, route).messageID, v.messageID);
-      const changed = hexToBytes(v.canonical);
-      changed[255] ^= 1;
-      assert.throws(() => parseWalletMessage(toHex(changed), route), /fee basis/);
-      changed[255] ^= 1;
-      changed[287] ^= 1;
-      const raw = toHex(changed);
-      assert.notEqual(parseWalletMessage(raw).messageID, v.messageID);
-      if (direction === "e2m" && kind === "asset")
-        assert.equal(parseWalletMessage(raw, route).fee.serviceGasUnits, 50001n);
-      else assert.throws(() => parseWalletMessage(raw, route), /fee basis|fee units/);
+    const log = { address: outbox, ...v.event };
+    const nextID = parseWalletMessage(v.canonical, { ...context, nonce: 8n }).messageID;
+    const next = { ...log, topics: log.topics.with(1, nextID).with(2, toHex(8n, { size: 32 })) };
+    const source = { status: "success" as const, logs: [log, { ...log, address: token }, next] };
+    const parsed = parseBridgeReceipt(source, outbox, context);
+    assert.equal(parsed.length, 2);
+    assert.equal(parsed[0].messageID, v.messageID);
+    assert.equal(parsed[1].messageID, nextID);
+    for (const logs of [
+      [log, { ...log, address: token }, log],
+      [next, log],
+    ]) {
+      assert.throws(() => parseBridgeReceipt({ ...source, logs }, outbox, context), /positions/);
+    }
+    assert.equal(parsed[0].feeAmount, 10n);
+    assert.equal(parsed[0].feeVersion, 9n);
+    const changed = hexToBytes(log.data);
+    changed[127] = 11;
+    const [repriced] = parseBridgeReceipt(
+      { ...source, logs: [{ ...log, data: toHex(changed) }] },
+      outbox,
+      context,
+    );
+    assert.equal(repriced.messageID, v.messageID);
+    assert.equal(repriced.feeAmount, 11n);
+    changed[95] = 0;
+    assert.throws(
+      () =>
+        parseBridgeReceipt(
+          { ...source, logs: [{ ...log, data: toHex(changed) }] },
+          outbox,
+          context,
+        ),
+      /pricing/,
+    );
+    assert.throws(
+      () => parseBridgeReceipt(source, outbox, { ...context, domain: zeroHash }),
+      /source event/,
+    );
+    assert.throws(
+      () => parseBridgeReceipt({ ...source, status: "reverted" }, outbox, context),
+      /reverted/,
+    );
+    for (const i of [1, 2, 3])
+      assert.throws(() =>
+        parseBridgeReceipt(
+          { ...source, logs: [{ ...log, topics: log.topics.with(i, zeroHash) }] },
+          outbox,
+          context,
+        ),
+      );
+  }
+});
+
+test("only a matching Dispatcher event attributes execution, cancellation or a refund to this transaction", () => {
+  const v = assetVectors[0];
+  const message = parseWalletMessage(v.canonical, {
+    domain: v.sourceDomain,
+    direction: "e2m",
+    nonce: 7n,
+  });
+  assert(message.kind === "asset");
+  type Log = TransactionReceipt["logs"][number];
+  const event = (sig: string, data: Hex = "0x", indexed: Hex[] = []): Log => ({
+    address: outbox,
+    topics: [toEventSelector(sig), message.messageID, ...indexed],
+    data,
+    blockHash: domain,
+    blockNumber: 1n,
+    transactionHash: commitment,
+    transactionIndex: 0,
+    logIndex: 0,
+    removed: false,
+  });
+  const execution = event("MessageExecuted(bytes32)");
+  const effect = (...logs: Log[]) =>
+    transactionEffect({ status: "success", logs }, outbox, message);
+  assert.equal(effect(), "skipped");
+  assert.equal(
+    effect(
+      { ...execution, address: token },
+      { ...execution, topics: [execution.topics[0]!, zeroHash] },
+    ),
+    "skipped",
+  );
+  assert.equal(effect(execution), "executed");
+  assert.equal(
+    transactionEffect({ status: "reverted", logs: [execution] }, outbox, message),
+    "reverted",
+  );
+  const cancel = (reason: number, cutoff: bigint) =>
+    event(
+      "AssetCancelled(bytes32,uint8,uint64)",
+      encodeAbiParameters(parseAbiParameters("uint8,uint64"), [reason, cutoff]),
+    );
+  assert.equal(effect(cancel(2, 0n)), "cancelledByRecipient");
+  assert.equal(effect(cancel(3, 8n)), "cancelledByRetirement");
+  for (const bad of [cancel(2, 8n), cancel(3, 7n), cancel(4, 0n)])
+    assert.throws(() => effect(bad), /incorrect cancellation/);
+  const refund = (recipient: Address, amount: bigint) =>
+    event("PrincipalRefunded(bytes32,address,uint256)", toHex(amount, { size: 32 }), [
+      toHex(BigInt(recipient), { size: 32 }),
+    ]);
+  const { refundRecipient, amount } = message.asset;
+  assert.equal(effect(refund(refundRecipient, amount)), "refunded");
+  for (const bad of [refund(token, amount), refund(refundRecipient, amount + 1n)])
+    assert.throws(() => effect(bad), /incorrect principal refund/);
+});
+
+test("an inclusion block can show success by someone else, and a reorg removes attribution", async () => {
+  const v = genericVectors[0],
+    message = parseWalletMessage(v.canonical, {
+      domain: v.sourceDomain,
+      direction: "e2m",
+      nonce: 7n,
+    });
+  let canonical = domain,
+    delivered = false;
+  const reference = { hash: commitment, action: "execute" as const, sender: token };
+  const client = {
+    getTransactionReceipt: async () => ({
+      transactionHash: commitment,
+      from: token,
+      blockHash: domain,
+      blockNumber: 4n,
+      status: "success",
+      logs: delivered
+        ? [
+            {
+              address: escrow,
+              topics: [toEventSelector("MessageExecuted(bytes32)"), message.messageID],
+              data: "0x",
+            },
+          ]
+        : [],
+    }),
+    getBlock: async () => ({ hash: canonical }),
+    readContract: async ({ functionName, blockHash }: { functionName: string; blockHash: Hex }) => {
+      assert.equal(functionName, "result");
+      assert.equal(blockHash, domain);
+      return [1, 0n];
+    },
+  } as unknown as PublicClient;
+  const skipped = await observeAttempt(client, escrow, outbox, message, reference);
+  assert.equal(skipped.blockResult, 1);
+  assert.equal(skipped.effect, "skipped");
+  delivered = true;
+  const success = await observeAttempt(client, escrow, outbox, message, reference);
+  assert.equal(success.effect, "executed");
+  canonical = zeroHash;
+  const reorg = await observeAttempt(client, escrow, outbox, message, success);
+  assert.equal(reorg.status, "replaced");
+  assert.equal(reorg.effect, undefined);
+  assert.equal(reorg.blockResult, undefined);
+});
+
+test("full source quote determines exact approval and value on both sides", async () => {
+  const account = address(21),
+    registry = address(22);
+  for (const direction of ["e2m", "m2e"] as const) {
+    const inbound = direction === "e2m";
+    for (const kind of [1, 2, 3, 4]) {
+      const native = kind === (inbound ? 1 : 2);
+      const l1 = kind === 1 ? zeroAddress : token,
+        l2 = address(51);
+      const spender = native ? zeroAddress : inbound ? escrow : outbox;
+      const approvalToken = native ? zeroAddress : inbound ? l1 : l2;
+      const value = native ? 105n : 5n;
+      const quote = [domain, 4n, 5n, value, approvalToken, spender, 1, false] as const;
+      let actual: readonly unknown[] = quote;
+      let allowance = 0n;
+      let reads = 0;
+      const client = {
+        getBlock: async () => ({ hash: domain }),
+        readContract: async ({ functionName, address, args, blockHash, requireCanonical }: any) => {
+          assert.equal(blockHash, domain);
+          assert(requireCanonical);
+          if (functionName === "route") {
+            assert.equal(address, registry);
+            assert.deepEqual(args, [commitment]);
+            return [l1, l2, kind, 18, 9, 3];
+          }
+          if (functionName === "quoteAsset") {
+            assert.equal(address, outbox);
+            assert.deepEqual(args, [
+              {
+                mappingCommitment: commitment,
+                amount: 100n,
+                recipient: account,
+                refundRecipient: token,
+              },
+            ]);
+            return actual;
+          }
+          assert.equal(functionName, "allowance");
+          assert.equal(address, approvalToken);
+          assert.deepEqual(args, [account, spender]);
+          reads++;
+          return allowance;
+        },
+      } as unknown as PublicClient;
+      const input = {
+        direction,
+        account,
+        outbox,
+        registry,
+        escrow,
+        domain,
+        mappingCommitment: commitment,
+        amount: 100n,
+        recipient: account,
+        refundRecipient: token,
+      };
+      const plan = await prepareAssetSend(client, input);
+      assert.equal(plan.transaction.value, value);
+      const send = decodeFunctionData({ abi: outboxABI, data: plan.transaction.data });
+      assert.deepEqual(send.args, [
+        { mappingCommitment: commitment, amount: 100n, recipient: account, refundRecipient: token },
+        domain,
+        4n,
+      ]);
+      assert.equal(reads, native ? 0 : 1);
+      assert.equal(!!plan.approval, !native);
+      if (!native) {
+        assert.equal(plan.approval!.to, approvalToken);
+        assert.deepEqual(decodeFunctionData({ abi: erc20Abi, data: plan.approval!.data }).args, [
+          spender,
+          100n,
+        ]);
+        allowance = 100n;
+        assert.equal((await prepareAssetSend(client, input)).approval, undefined);
+      }
+      for (const [i, bad] of [
+        [0, zeroHash],
+        [1, 0n],
+        [3, value + 1n],
+        [4, registry],
+        [5, registry],
+        [6, 0],
+        [6, 2],
+        [6, 3],
+        [7, true],
+      ] as const) {
+        actual = (quote as readonly unknown[]).with(i, bad);
+        await assert.rejects(prepareAssetSend(client, input));
+      }
+      for (const change of [
+        { amount: 0n },
+        { recipient: zeroAddress },
+        { refundRecipient: zeroAddress },
+      ])
+        await assert.rejects(
+          prepareAssetSend(client, { ...input, ...change }),
+          /positive principal/,
+        );
     }
   }
 });
 
-test("source values and allowance spenders follow the native side of each route", async () => {
-  const pairs: [Direction, number, boolean][] = [
-    ["e2m", 2, true],
-    ["m2e", 2, false],
-    ["e2m", 3, false],
-    ["m2e", 3, true],
-    ["e2m", 1, false],
-    ["m2e", 1, false],
-  ];
-  for (const [direction, kind, native] of pairs) {
-    const spender = direction === "e2m" ? escrow : outbox;
-    let allowed = 0n,
-      version = 3n,
-      amountWei = 7n;
-    let allowanceReads = 0;
-    let height = 3;
-    const fixed = () => ({ blockHash: toHex(10 + height, { size: 32 }), requireCanonical: true });
-    let paused = false,
-      enabled = commitment,
-      closure: Hash = zeroHash;
-    const client = createPublicClient({
-      cacheTime: 0,
-      transport: custom(
-        {
-          async request({ method, params }) {
-            if (method === "eth_getBlockByNumber")
-              return { hash: fixed().blockHash, number: toHex(height) };
-            if (method === "eth_getStorageAt") {
-              assert.equal(params[0], outbox);
-              assert.deepEqual(params[2], fixed());
-              // Solidity route slot tags for domain 11, asset 0 and version 1.
-              switch (params[1]) {
-                case "0x4379b35f8afc99c04b25086683fca15303959e123e22a4ab51d62969463c6e01":
-                  return enabled;
-                case "0x340c36e93fe7faaf696ee5b3082682f6e8a9ca23fd6d629071894433f87396e7":
-                  return closure;
-              }
-              throw Error("unexpected Outbox slot");
-            }
-            assert.equal(method, "eth_call");
-            assert.deepEqual(params[1], fixed());
-            const [{ data, to }] = params;
-            switch (data.slice(0, 10)) {
-              case getFunctionSelector("quoteAssetFee(bytes32,uint32)"):
-                return encodeAbiParameters(
-                  parseAbiParameters("bytes32,bytes32,(uint64,uint256,uint64,uint64)"),
-                  [
-                    domain,
-                    commitment,
-                    [
-                      version,
-                      amountWei,
-                      direction === "e2m" ? 544n : 0n,
-                      direction === "e2m" ? 50000n : 0n,
-                    ],
-                  ],
-                );
-              case getFunctionSelector(
-                "checkedRoute((bytes32,uint32,uint8,uint256,address,address))",
-              ): {
-                const [[id, version, sourceDirection, amount, payee, refundPayee]] =
-                  decodeAbiParameters(
-                    parseAbiParameters("(bytes32,uint32,uint8,uint256,address,address)"),
-                    ("0x" + data.slice(10)) as Hex,
-                  );
-                assert.deepEqual(
-                  [id, version, sourceDirection, amount],
-                  [zeroHash, 1, direction === "e2m" ? 0 : 1, 51n],
-                );
-                if ((direction === "e2m" ? refundPayee : payee) === escrow)
-                  throw Error("InvalidMapping");
-                assert.deepEqual([payee, refundPayee], [address(9), address(10)]);
-                return encodeAbiParameters(
-                  parseAbiParameters("(bytes32,address,address,uint8,address,uint8)"),
-                  [[commitment, token, address(6), 3, escrow, kind]],
-                );
-              }
-              case getFunctionSelector("allowance(address,address)"):
-                allowanceReads++;
-                assert.deepEqual(decodeFunctionData({ abi: erc20Abi, data }).args, [
-                  address(7),
-                  spender,
-                ]);
-                assert.equal(to, token);
-                return toHex(allowed, { size: 32 });
-              case getFunctionSelector("sendingPaused()"):
-                return toHex(paused ? 1 : 0, { size: 32 });
-              default:
-                throw Error("unexpected RPC");
-            }
-          },
-        },
-        { retryCount: 0 },
-      ),
-    });
-    const input = {
-      direction,
-      outbox,
-      registry: address(8),
-      account: address(7),
-      escrow,
-      assetId: zeroHash,
-      mappingVersion: 1,
-      amount: 51n,
-      recipient: address(9),
-      refundRecipient: address(10),
-    };
-    const quote = await prepareAssetSend(client, input);
-    assert.deepEqual(decodeFunctionData({ abi: assetABI, data: quote.transaction.data }).args, [
-      zeroHash,
-      1,
-      51n,
-      address(9),
-      address(10),
-      domain,
-      3n,
-    ]);
-    assert.equal(quote.transaction.to, outbox);
-    assert.equal(quote.transaction.value, native ? 58n : 7n);
-    assert.equal(allowanceReads, native ? 0 : 1);
-    if (!native) {
-      assert(quote.approval);
-      assert.equal(quote.approval.to, token);
-      assert.deepEqual(decodeFunctionData({ abi: erc20Abi, data: quote.approval.data }), {
-        functionName: "approve",
-        args: [spender, 51n],
-      });
-      height++;
-      allowed = 51n;
-      version++;
-      amountWei++;
-      const updated = await prepareAssetSend(client, input);
-      assert.equal(updated.approval, undefined);
-      assert.equal(updated.transaction.value, 8n);
-      assert.equal(
-        decodeFunctionData({ abi: assetABI, data: updated.transaction.data }).args.at(-1),
-        4n,
-      );
-      assert.notEqual(updated.transaction.data, quote.transaction.data);
-      allowed = 0n;
-      for (const blocked of ["paused", "disabled", "retired"]) {
-        height++;
-        paused = blocked === "paused";
-        enabled = blocked === "disabled" ? zeroHash : commitment;
-        closure = blocked === "retired" ? fixed().blockHash : zeroHash;
-        await assert.rejects(() => prepareAssetSend(client, input), /sending is/);
-      }
-    } else assert.equal(quote.approval, undefined);
-    height++;
-    paused = true;
-    await assert.rejects(
-      prepareAssetSend(client, { ...input, account: undefined }),
-      /sending is paused/,
-    );
-    height++;
+test("Generic quote binds actual byte count, target gas, domain and fee version", async () => {
+  let enabled = true,
     paused = false;
-    const reads = allowanceReads;
-    await assert.rejects(
-      () =>
-        prepareAssetSend(client, {
-          ...input,
-          ...(direction === "e2m" ? { refundRecipient: escrow } : { recipient: escrow }),
-        }),
-      /InvalidMapping/,
-    );
-    assert.equal(allowanceReads, reads);
-    await assert.rejects(
-      () => prepareAssetSend(client, { ...input, escrow: address(18) }),
-      /approved mapping/,
-    );
-  }
-});
-
-test("generic quote binds calldata, target gas, domain, tariff and fee", async () => {
-  let paused = false;
-  const client = createPublicClient({
-    cacheTime: 0,
-    transport: custom({
-      async request({ method, params }) {
-        const height = paused ? 4 : 3;
-        const hash = toHex(height, { size: 32 });
-        if (method === "eth_getBlockByNumber") return { hash, number: toHex(height) };
-        assert.equal(method, "eth_call");
-        assert.deepEqual(params[1], { blockHash: hash, requireCanonical: true });
-        if (params[0].data === getFunctionSelector("maxTargetGas()"))
-          return toHex(19, { size: 32 });
-        if (params[0].data === getFunctionSelector("maxDataBytes()")) return toHex(1, { size: 32 });
-        if (params[0].data === getFunctionSelector("sendingPaused()"))
-          return toHex(paused ? 1 : 0, { size: 32 });
-        return encodeAbiParameters(parseAbiParameters("bytes32,uint256,uint64,uint64,uint64"), [
-          domain,
-          7n,
-          3n,
-          88n,
-          19n,
-        ]);
-      },
-    }),
-  });
-  const result = await prepareGenericSend(client, {
-    outbox,
-    target: address(9),
-    data: "0x12",
-    targetGasLimit: 19n,
-  });
-  assert.deepEqual([result.maxTargetGas, result.maxDataBytes], [19n, 1n]);
-  for (const [data, targetGasLimit] of [
-    ["0x1234", 19n],
-    ["0x", 20n],
-  ] as const)
-    await assert.rejects(
-      prepareGenericSend(client, { outbox, target: address(9), data, targetGasLimit }),
-      /Generic limit exceeded/,
-    );
-  paused = true;
-  await assert.rejects(
-    prepareGenericSend(client, { outbox, target: address(9), data: "0x12", targetGasLimit: 19n }),
-    /sending is paused/,
-  );
-  assert.equal(result.transaction.value, 7n);
-  assert.deepEqual(decodeFunctionData({ abi: genericABI, data: result.transaction.data }).args, [
-    address(9),
-    "0x12",
-    19n,
+  const client = {
+    getBlock: async () => ({ hash: domain }),
+    readContract: async ({ functionName, args, blockHash, requireCanonical }: any) => {
+      assert.equal(blockHash, domain);
+      assert(requireCanonical);
+      if (functionName === "maxTargetGas") return 23n;
+      if (functionName === "maxDataBytes") return 2n;
+      assert.equal(functionName, "quoteGeneric");
+      assert.deepEqual(args, [23n, 2n]);
+      return [domain, 3n, 77n, enabled, paused];
+    },
+  } as unknown as PublicClient;
+  const input = { outbox, domain, target: token, data: "0x1234" as const, targetGas: 23n };
+  const { transaction } = await prepareGenericSend(client, input);
+  assert.equal(transaction.value, 77n);
+  assert.deepEqual(decodeFunctionData({ abi: outboxABI, data: transaction.data }).args, [
+    token,
+    input.data,
+    23n,
     domain,
     3n,
   ]);
-});
-
-test("source receipts bind canonical append fields, keep all matching messages and ignore foreign emitters", () => {
-  const vectors = ["asset", "generic"].flatMap((kind) => {
-    const vectors: {
-      sourceDomain: Hash;
-      canonical: Hex;
-      messageID: Hash;
-      message: { sourceNonce: string };
-    }[] = JSON.parse(
-      readFileSync(
-        new URL("../spec/testvectors/bridge/" + kind + ".json", import.meta.url),
-        "utf8",
-      ),
-    );
-    return vectors.map((v) => ({ ...v, kind }));
-  });
-  const logs = vectors.map((v) => ({
-    address: outbox,
-    topics: encodeEventTopics({
-      abi: [messageAppended],
-      eventName: "MessageAppended",
-      args: {
-        messageID: v.messageID,
-        sourceDomain: v.sourceDomain,
-        sourceNonce: BigInt(v.message.sourceNonce),
-      },
-    }) as [Hex, Hex, Hex, Hex],
-    data: encodeAbiParameters(parseAbiParameters("bytes"), [v.canonical]),
-  }));
-  const messages = parseBridgeReceipt(
-    { status: "success", logs: [{ ...logs[0], address: escrow }, ...logs] },
-    outbox,
-  );
-  assert.deepEqual(
-    messages.map((m) => [m.kind, m.messageID]),
-    vectors.map((v) => [v.kind, v.messageID]),
-  );
-  for (const topic of [1, 2, 3]) {
-    const log = { ...logs[0], topics: [...logs[0].topics] as [Hex, Hex, Hex, Hex] };
-    log.topics[topic] = zeroHash;
-    assert.throws(
-      () => parseBridgeReceipt({ status: "success", logs: [log] }, outbox),
-      /source event/,
-    );
-  }
-  assert.throws(() => parseBridgeReceipt({ status: "reverted", logs }, outbox), /reverted/);
+  for (const change of [
+    { targetGas: 24n },
+    { data: "0x123456" as Hex },
+    { target: zeroAddress },
+    { targetGas: 0n },
+    { domain: zeroHash },
+  ])
+    await assert.rejects(prepareGenericSend(client, { ...input, ...change }));
+  enabled = false;
+  await assert.rejects(prepareGenericSend(client, input), /disabled/);
+  enabled = true;
+  paused = true;
+  await assert.rejects(prepareGenericSend(client, input), /paused/);
 });
 
 test("Ethereum wallet simulates the exact gas and fee terms before returning a quote", async () => {

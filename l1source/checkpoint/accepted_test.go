@@ -110,3 +110,17 @@ func TestReorgSettlementCursor(t *testing.T) {
 		}
 	}
 }
+
+func TestAcceptedEmptyOutbox(t *testing.T) {
+	domain := common.Hash{3}
+	var record [12]common.Hash
+	record[8], record[9] = word(1), domain
+	got, err := acceptedOutbox(domain, record)
+	if err != nil || !got.Present || got.Identity != domain || got.Root != (common.Hash{}) || got.Count != 0 {
+		t.Fatal("lost present empty checkpoint", got, err)
+	}
+	record[10] = word(1)
+	if _, err = acceptedOutbox(domain, record); err == nil {
+		t.Fatal("accepted nonzero empty root")
+	}
+}

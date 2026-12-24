@@ -14,7 +14,7 @@ import {
 import { dirname, join, resolve } from "node:path";
 import { createPublicClient, http, hexToBytes, zeroHash } from "viem";
 import { bridgeTreeSlot } from "@metisl2/sdk/bridge";
-import { verifyOutboxOpening, outboxRootSlot } from "@metisl2/sdk/outbox-opening";
+import { verifyOutboxOpening, outboxRootSlot, storageTail } from "@metisl2/sdk/outbox-opening";
 import { staticRootObjects } from "@metisl2/sdk/static-execution";
 import { nativeAccepted } from "../da/native.mjs";
 import { saveTask } from "../genesis/registration-task.mjs";
@@ -106,17 +106,19 @@ assert(epoch >= 0n && epoch <= last);
 const sealed = epoch < last;
 const epochCount = sealed ? capacity : count - epoch * capacity;
 if (sealed) {
-  const rootSlot = outboxRootSlot(instance.domain, epoch, sealed);
+  const rootSlot = outboxRootSlot(instance.domain, epoch);
   const raw = await proofAt([countSlot, rootSlot]);
   const field = (key) => raw.storageProof.find((x) => BigInt(x.key) === BigInt(key));
   opening.outboxAccount = raw.accountProof;
-  opening.tree = { count: field(countSlot).proof, root: field(rootSlot).proof };
+  opening.tree = {
+    count: field(countSlot).proof,
+    root: storageTail(field(countSlot).proof, field(rootSlot).proof),
+  };
   root = "0x" + BigInt(field(rootSlot).value).toString(16).padStart(64, "0");
 }
 assert(root !== zeroHash);
 const identity = {
   sourceDomain: instance.domain,
-  outboxInstanceId: instance.id,
   bridgeVersion: genesis.L2BridgeVersion,
   epochCapacity: capacity,
   epoch,

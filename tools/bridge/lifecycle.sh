@@ -62,7 +62,7 @@ if [[ $mode =~ ^(asset|eth|metis)$ ]]; then
   settle asset-enabled next
   step asset-send-l1
   if [[ $mode == asset ]]; then
-    jq -e '(.sends | map(.fee.amountWei)) == ["50545","60545"] and .fees == "111090"' "$work/asset-locked.json" >/dev/null
+    jq -e '(.sends | map(.feeAmount)) == ["50000","60000"] and .fees == "110000"' "$work/asset-locked.json" >/dev/null
   fi
   project "$(jq -er .block "$work/asset-locked.json")"
   if [[ $mode == eth && ${METIS_BRIDGE_MIXED:-} != 1 ]]; then
@@ -107,7 +107,7 @@ jq -e '(.l1Update and .l2Update) and .reduced == ["120000","1024"]' "$work/gener
 bash tools/bridge/reorg.sh "$work" alternate
 project "$(jq -er .block "$work/l1-send.json")"
 bash tools/bridge/joint-spending.sh "$work"
-step claim
+step vault
 step audit
 settle next next
 step extend-outbox
@@ -117,13 +117,17 @@ last=static-history
 count=2
 fi
 go run ./cmd/metis-node replay signed --network "$work/source" --datadir "$work/independent" --records "$work/history" --through "$(jq -er .H "$work/head.json")" --expected-head "$work/head.json"
+go test -count=1 -v ./rpc -run '^TestBridgeResourceArchive$' | tee "$work/bridge-resources.log"
+grep -q '^--- PASS: TestBridgeResourceArchive (' "$work/bridge-resources.log"
+node tools/bridge/ethereum-resources.mjs "$work" > "$work/ethereum-resources.json"
 if [[ $mode == bridge ]]; then
-  go test -count=1 ./rpc -run '^TestArchived(FeeClaimWallet|BatchGasRollback|ProofDuringBudgetPause)$'
+  go test -count=1 ./rpc -run '^TestArchived(BatchGasRollback|ProofDuringBudgetPause)$'
 else
   go test -count=1 -v ./rpc -run '^TestArchivedRefundWallet$' | tee "$work/refund-wallet.log"
   grep -q '^--- PASS: TestArchivedRefundWallet (' "$work/refund-wallet.log"
-  go test -count=1 -v ./sdk/bridgeclient -run '^TestArchivedEthereumRefund$' | tee "$work/refund-state.log"
+  go test -count=1 -v ./sdk/bridgeclient -run '^Test(ArchivedEthereumRefund|UnindexedWalletRefund)$' | tee "$work/refund-state.log"
   grep -q '^--- PASS: TestArchivedEthereumRefund (' "$work/refund-state.log"
+  grep -q '^--- PASS: TestUnindexedWalletRefund (' "$work/refund-state.log"
 fi
 cargo test --locked -p metis-execution-stf --test normal bridge_ranges -- --ignored
 bash tools/da/replay-finalized.sh "$work" "$last" "$work/da-recovered" > "$work/da-recovered.json"

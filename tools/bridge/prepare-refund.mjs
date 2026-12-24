@@ -2,6 +2,7 @@
 import { readFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { createPublicClient, http, isHash } from "viem";
+import { parseProtocolJSON } from "../da/protocol-json.mjs";
 import { prepareRefund } from "@metisl2/sdk/refund";
 
 const [routePath, direction, messageID, anchor, arg5, arg6] = process.argv.slice(2);
@@ -24,7 +25,7 @@ const l1 = createPublicClient({ transport: http(cfg.l1RPC) }),
   l2 = createPublicClient({ transport: http(cfg.l2RPC) });
 const candidate = indexDir
   ? async () =>
-      JSON.parse(
+      parseProtocolJSON(
         execFileSync(
           "go",
           [
@@ -52,7 +53,6 @@ const plan = await prepareRefund(
     settlement: cfg.settlement,
     l1Origin: system.L1Origin,
     sourceFromBlock: BigInt((inbound ? cfg.l1HubFromBlock : cfg.l2GenesisBlock) ?? 0),
-    targetFromBlock: BigInt((inbound ? cfg.l2GenesisBlock : cfg.l1DispatcherFromBlock) ?? 0),
   },
   messageID,
   inbound ? { height: BigInt(anchor), acceptedID: arg5 } : { originID: anchor },

@@ -10,7 +10,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"reflect"
 	"strconv"
 	"testing"
 	"time"
@@ -272,7 +271,6 @@ func archivedOriginEviction(t *testing.T, mode string, indexed bool) {
 		return new(big.Int).SetBytes(v)
 	}
 	origin := addresses.L1Origin
-	ledger := addresses.L2FeeLedger
 	capacity := int(word(origin, "CAPACITY()").Uint64())
 	var old, newProof evictionProof
 	var stale *types.Transaction
@@ -348,17 +346,21 @@ func archivedOriginEviction(t *testing.T, mode string, indexed bool) {
 	}
 	check(estimate(newProof.Data))
 	parent := n.Head().H
-	earned := func() *big.Int { return word(ledger, "totalEarnedETHWei()") }
-	outcome := func(id common.Hash) uint64 { return word(cfg.Dispatcher, "messageStatus(bytes32)", id).Uint64() }
-	root := func(id common.Hash) (bool, common.Hash) {
-		v, e := get(cfg.Dispatcher, "authenticatedRoots(bytes32)", id)
+	outcome := func(id common.Hash) uint64 {
+		data, e := get(cfg.Dispatcher, "result(bytes32)", id)
 		check(e)
-		if len(v) != 64 {
-			t.Fatal("cache layout")
+		if len(data) != 64 || common.BytesToHash(data[32:]) != (common.Hash{}) {
+			t.Fatal("unexpected Generic result or cutoff")
 		}
-		return v[31] == 1, common.BytesToHash(v[32:])
+		return new(big.Int).SetBytes(data[:32]).Uint64()
 	}
-	before := earned()
+	root := func(p evictionProof) (bool, common.Hash) {
+		v, e := get(cfg.Dispatcher, "authenticatedRoots(uint64,bytes32)", common.BigToHash(new(big.Int).SetUint64(p.Count)), p.Root)
+		check(e)
+		ok, digest, e := bridge.DecodeRootAuthentication(v)
+		check(e)
+		return ok, digest
+	}
 	block(nil)
 	if _, e = get(origin, "getOrigin(bytes32)", old.Ref); e == nil {
 		t.Fatal("BeginBlock retained expired origin")
@@ -368,7 +370,7 @@ func archivedOriginEviction(t *testing.T, mode string, indexed bool) {
 	}
 	_, e = call(newProof.To, newProof.Data)
 	check(e)
-	if ok, _ := root(old.Root); ok || outcome(first.Message) != 0 || earned().Cmp(before) != 0 {
+	if ok, _ := root(old); ok || outcome(first.Message) != 0 {
 		t.Fatal("stale candidate mutated state")
 	}
 	if indexed {
@@ -407,58 +409,49 @@ func archivedOriginEviction(t *testing.T, mode string, indexed bool) {
 	check(e)
 	contract, e := abi.JSON(bytes.NewReader(dispatcherABI.ABI))
 	check(e)
-	method := contract.Methods["execute"]
-	hub, _, _, configured := image.HubProfile()
-	if !configured {
-		t.Fatal("missing approved Hub deployment")
-	}
-	bindings := func(p evictionProof, want evictionSend) (common.Hash, *big.Int) {
-		args, e := method.Inputs.Unpack(p.Data[4:])
+	method := contract.Methods["executeMessages"]
+	bindings := func(p evictionProof, want evictionSend) common.Hash {
+		batch, e := bridge.BatchInputs(method, p.Data)
 		check(e)
-		if p.Ref == (common.Hash{}) {
-			field := abi.Arguments{method.Inputs[1]}
-			packed, e := field.Pack(args[1])
-			check(e)
-			empty, e := field.Pack(reflect.Zero(field[0].Type.GetType()).Interface())
-			check(e)
-			if !bytes.Equal(packed, empty) {
-				t.Fatal("cache hit carried authentication evidence")
-			}
+		if len(batch.Ranges) != 1 {
+			t.Fatal("expected single replacement range")
 		}
-		decoded, id, e := bridge.DecodeAppended(cfg.Source, args[2].([]byte))
+		r := batch.Ranges[0]
+		if r.StartNonce != want.Nonce || r.RootCount != p.Count || len(r.Messages) != 1 {
+			t.Fatal("prepared position differs from receipt")
+		}
+		domain, e := cfg.Source.Hash()
 		check(e)
-		if id.MessageID != want.Message || decoded.SourceNonce != want.Nonce {
+		if r.Messages[0].Commitments(domain, want.Nonce).MessageID != want.Message {
 			t.Fatal("prepared message differs from real source receipt")
 		}
-		hashTy, e := abi.NewType("bytes32", "", nil)
-		check(e)
-		addrTy, e := abi.NewType("address", "", nil)
-		check(e)
-		// The static Hub tuple occupies the two words between the origin and RootProof.
-		binding, e := (abi.Arguments{{Type: hashTy}, {Type: addrTy}, {Type: hashTy}, method.Inputs[1]}).Pack(p.Ref, hub.Account, hub.CodeHash, args[1])
-		check(e)
-		return crypto.Keccak256Hash(binding), decoded.SourceFee.AmountWei
+		if p.Ref == (common.Hash{}) {
+			if len(r.RootProof) != 0 {
+				t.Fatal("cache hit carried authentication evidence")
+			}
+		} else if len(r.RootProof) < 32 || common.BytesToHash(r.RootProof[:32]) != p.Ref {
+			t.Fatal("first proof uses another applied origin")
+		}
+		return crypto.Keccak256Hash(r.RootProof)
 	}
-	expectedRef, fee := bindings(newProof, first)
-	ok, ref := root(newProof.Root)
-	if !ok || ref != expectedRef || outcome(first.Message) != 1 || new(big.Int).Sub(earned(), before).Cmp(fee) != 0 {
-		t.Fatal("replacement failed to authenticate and earn", ref, expectedRef)
+	expectedRef := bindings(newProof, first)
+	ok, ref := root(newProof)
+	if !ok || ref != expectedRef || outcome(first.Message) != 1 {
+		t.Fatal("replacement failed to authenticate and execute", ref, expectedRef)
 	}
 	replacedAt := n.Head().H
 	var report struct {
-		Record    txmanager.Record
-		EarnedWei *big.Int
+		Record txmanager.Record
 	}
 	cli("tx", "reconcile", "--apply", "--operation-id", "settlement", "--nonce", strconv.FormatUint(nonce, 10))
 	check(json.Unmarshal(cli("tx", "report", "--nonce", strconv.FormatUint(nonce, 10)), &report))
 	record := report.Record
-	if len(record.Versions) != 2 || record.Versions[0].Hash != stale.Hash() || record.Versions[1].Hash != replacement.Hash() || record.Included == nil || record.Included.Hash != replacement.Hash() || record.Included.ExecutionFee.Sign() <= 0 || record.Included.ActualDAWei.Sign() <= 0 || report.EarnedWei.Cmp(fee) != 0 {
+	if len(record.Versions) != 2 || record.Versions[0].Hash != stale.Hash() || record.Versions[1].Hash != replacement.Hash() || record.Included == nil || record.Included.Hash != replacement.Hash() || record.Included.ExecutionFee.Sign() <= 0 || record.Included.ActualDAWei.Sign() <= 0 {
 		t.Fatal("replacement journal or fee accounting differs")
 	}
 	if indexed {
 		return
 	}
-	middle := earned()
 	if len(files) < anchor+2*capacity {
 		t.Fatal("missing authenticated successors for replacement origin")
 	}
@@ -481,14 +474,14 @@ func archivedOriginEviction(t *testing.T, mode string, indexed bool) {
 	if cached.Root != newProof.Root || cached.Ref != (common.Hash{}) {
 		t.Fatal("expected cached membership")
 	}
-	_, secondFee := bindings(cached, second)
+	bindings(cached, second)
 	cachedTx := send(cached, nonce+1, 1)
 	deliver(cachedTx)
-	ok, ref = root(newProof.Root)
-	if !ok || ref != expectedRef || outcome(second.Message) != 1 || new(big.Int).Sub(earned(), middle).Cmp(secondFee) != 0 {
+	ok, ref = root(newProof)
+	if !ok || ref != expectedRef || outcome(second.Message) != 1 {
 		t.Fatal("cached root failed to execute second leaf")
 	}
-	result, e := json.Marshal(map[string]any{"parentH": parent, "evictedH": parent + 1, "deliveredH": replacedAt, "cachedH": n.Head().H, "oldRoot": old.Root, "newRoot": newProof.Root, "oldOrigin": old.Ref, "newOrigin": newProof.Ref, "nonce": nonce, "replacementExecutionFee": record.Included.ExecutionFee.String(), "replacementDAFee": record.Included.ActualDAWei.String(), "stale": stale.Hash(), "replacement": replacement.Hash(), "cached": cachedTx.Hash(), "earned": new(big.Int).Sub(earned(), before).String()})
+	result, e := json.Marshal(map[string]any{"parentH": parent, "evictedH": parent + 1, "deliveredH": replacedAt, "cachedH": n.Head().H, "oldRoot": old.Root, "newRoot": newProof.Root, "oldOrigin": old.Ref, "newOrigin": newProof.Ref, "nonce": nonce, "replacementExecutionFee": record.Included.ExecutionFee.String(), "replacementDAFee": record.Included.ActualDAWei.String(), "stale": stale.Hash(), "replacement": replacement.Hash(), "cached": cachedTx.Hash(), "proofHash": expectedRef})
 	check(e)
 	t.Log(string(result))
 	file := filepath.Join(out, "result.json")

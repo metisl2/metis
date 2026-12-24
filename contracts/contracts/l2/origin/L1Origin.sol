@@ -21,16 +21,32 @@ contract L1Origin is SystemAccess {
     uint64 public constant CAPACITY = 16;
     /// @notice Sequence of the latest projection. The genesis record has sequence zero.
     uint64 public latestSequence;
-    /// @notice Number of occupied slots in the history ring.
-    uint64 public recordCount;
-    mapping(uint256 => Origin) private records;
-    /// @dev Stores slot + 1 so that a zero entry denotes an absent identity.
-    mapping(bytes32 => uint256) private indexes;
+    bytes32 public ethereumNetworkIdentity;
+
+    struct Entry {
+        uint64 blockNumber;
+        uint64 timestamp;
+        bytes32 blockHash;
+        bytes32 stateRoot;
+        bytes32 authenticationVersion;
+    }
+    Entry[16] private records;
+    mapping(bytes32 => uint8) private slotPlusOne;
+
+    function _read(uint256 index) private view returns (Origin memory) {
+        Entry storage e = records[index];
+        return
+            Origin(
+                e.blockNumber, e.timestamp, e.blockHash, e.stateRoot, ethereumNetworkIdentity, e.authenticationVersion
+            );
+    }
 
     /// @notice Store the initial Ethereum origin as history sequence zero.
     /// @param initial Genesis origin projection.
     constructor(Origin memory initial) {
-        append(initial);
+        require(initial.ethereumNetworkIdentity != 0);
+        ethereumNetworkIdentity = initial.ethereumNetworkIdentity;
+        _write(initial);
     }
 
     /// @notice Derive the historical lookup key from the full projection, including its network and authentication version.
@@ -53,16 +69,16 @@ contract L1Origin is SystemAccess {
     /// @notice Return the most recently applied L1 projection.
     /// @return Most recently applied origin projection.
     function latest() external view returns (Origin memory) {
-        return records[latestSequence % CAPACITY];
+        return _read(latestSequence % CAPACITY);
     }
 
     /// @notice Return the most recent retained record for this identity. Reverts if no matching record remains.
     /// @param id Historical origin identity.
     /// @return o Latest retained projection with this identity.
     function getOrigin(bytes32 id) public view returns (Origin memory o) {
-        uint256 encoded = indexes[id];
+        uint256 encoded = slotPlusOne[id];
         require(encoded != 0);
-        o = records[encoded - 1];
+        o = _read(encoded - 1);
         require(identity(o) == id);
     }
 
@@ -76,22 +92,20 @@ contract L1Origin is SystemAccess {
     /// @notice Apply the authenticated parent origin. Repeating the latest identity consumes no history slot.
     /// @param o Authenticated parent origin supplied by the system caller.
     function setOrigin(Origin calldata o) external onlySystem {
-        if (identity(o) != identity(records[latestSequence % CAPACITY])) append(o);
+        require(o.ethereumNetworkIdentity == ethereumNetworkIdentity);
+        if (identity(o) == identity(_read(latestSequence % CAPACITY))) return;
+        ++latestSequence;
+        _write(o);
     }
 
-    /// @dev Insert the next projection and evict the oldest ring entry when full.
-    function append(Origin memory o) private {
-        require(o.blockHash != 0 && o.stateRoot != 0 && o.ethereumNetworkIdentity != 0 && o.authenticationVersion != 0);
-        if (recordCount != 0) ++latestSequence;
-        uint256 slot = latestSequence % CAPACITY;
-        if (recordCount == CAPACITY) {
-            bytes32 old = identity(records[slot]);
-            // A later record can hold the same identity and own its index.
-            if (indexes[old] == slot + 1) delete indexes[old];
-        } else {
-            ++recordCount;
+    function _write(Origin memory o) private {
+        require(o.blockHash != 0 && o.stateRoot != 0 && o.authenticationVersion != 0);
+        uint8 index = uint8(latestSequence % CAPACITY);
+        if (latestSequence >= CAPACITY) {
+            bytes32 old = identity(_read(index));
+            if (slotPlusOne[old] == index + 1) delete slotPlusOne[old];
         }
-        records[slot] = o;
-        indexes[identity(o)] = slot + 1;
+        records[index] = Entry(o.blockNumber, o.timestamp, o.blockHash, o.stateRoot, o.authenticationVersion);
+        slotPlusOne[identity(o)] = index + 1;
     }
 }

@@ -144,6 +144,10 @@ contract L1SettlementTestOutbox is L1SettlementTestBase {
         fixture.pin(abi.encode(r.v), hex"aa");
         reject(r, L1Settlement.InvalidRange.selector);
         r.v.post.outbox.identity = domain;
+        r.v.post.outbox.count = 0;
+        fixture.pin(abi.encode(r.v), hex"aa");
+        reject(r, L1Settlement.InvalidRange.selector);
+        r.v.post.outbox.count = 1;
         fixture.pin(abi.encode(r.v), hex"aa");
         registry.acceptRange(r.v.proofConfigHash, claim(r), hex"aa");
         (, bytes32 first) = registry.readAcceptedRecord(1);

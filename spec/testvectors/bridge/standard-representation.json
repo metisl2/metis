@@ -4,9 +4,8 @@
   "name": "Fresh",
   "symbol": "F",
   "decimals": 6,
-  "assetId": "0x2cd34ee7d881f18d2b5daefdc18b5bd722fe0cb6b2ced0d571b69905a582655d",
   "factory": "0x4e59b44847b379578588920cA78FbF26c0B4956C",
-  "salt": "0xb970f3d1a15da4b893168f4c0e56aef9124fb605c6106046aebbdfa20ff65c4b",
-  "initCodeHash": "0x5d8a5e1cba82eb8bb37bfcb23f7241979e3a63d9b69b2eb3482e7fde1419cab0",
-  "address": "0x0fe9e6B00b005D09B123F559dAD9f89a0D10bB83"
+  "salt": "0xb5c6f5da65b60243bda1f2c4109d56787c455c862e11c38be6f7ffe168e3bec8",
+  "initCodeHash": "0xd850f4fb0d4c6069daa0f1d6c66dca963f7c4034fac4f3e71680e4ef50d46b36",
+  "address": "0x29E48c56145A087DA9E5738F965Bd455A476f4E8"
 }

@@ -1,4 +1,5 @@
 // Driven by check.sh with a disposable, unlocked Anvil.
+import { deriveLegacyLeaves, legacyBatch, checkBatch } from "./legacy.mjs";
 import { businessOwner } from "../bridge/accounts.mjs";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
@@ -386,7 +387,11 @@ const bridge = {
   baseFee: 1,
   perByteFee: 1,
   perGasFee: 1,
-  assetServiceGasUnits: 50000,
+  assetFee: 50000,
+  registryOwner: owner,
+  outboxOwner: config.owner,
+  dispatcherOwner: owner,
+  vaultOwner: owner,
   issuanceWei: "1000000000000000000",
   receiverCodeHash: id("receiver"),
   outboxCodeHash: id("outbox"),
@@ -442,7 +447,7 @@ assert.deepEqual(resumed.record, suite);
 assert.equal(await nonce(), afterBridge + 2);
 for (const [functionName, expected] of [
   ["feeVersion", 2n],
-  ["assetServiceGasUnits", 60000n],
+  ["assetFee", 60000n],
   ["maxTargetGas", 120000n],
   ["maxDataBytes", 1024n],
 ]) {
@@ -451,23 +456,163 @@ for (const [functionName, expected] of [
 const rates = await client.getContractEvents({
   address: hub,
   abi: hubABI,
-  eventName: "FeeConfigUpdated",
+  eventName: "FeesChanged",
   fromBlock: 0n,
   strict: true,
 });
 assert.deepEqual(
-  rates.map(({ args: r }) => [
-    r.version,
-    r.baseFee,
-    r.bytePrice,
-    r.gasPrice,
-    r.assetServiceGasUnits,
-  ]),
+  rates.map(({ args: r }) => [r.version, r.baseFee, r.bytePrice, r.gasPrice, r.assetFee]),
   [
     [1n, 1n, 1n, 1n, 50000n],
     [2n, 1n, 1n, 1n, 60000n],
   ],
 );
+// The development token from the first deployment acts as an existing
+// ERC20 for a different suite. Opening its ledger cannot transfer funds.
+const priorToken = suite.contracts.METIS.address;
+for (const [name, legacy] of [
+  ["legacy-empty", { approvedMappings: zeroHash, tokens: [], amounts: [] }],
+  [
+    "legacy-opening",
+    {
+      approvedMappings: zeroHash,
+      tokens: [priorToken],
+      amounts: ["9007199254740993"],
+    },
+  ],
+]) {
+  const start = await nonce();
+  const predicted = (offset) => ({
+    Account: getContractAddress({ from: deployer, nonce: BigInt(start + offset) }),
+  });
+  const controller = keccak256(
+    JSON.parse(readFileSync("contracts/out/LegacyTokenController.sol/LegacyTokenController.json"))
+      .deployedBytecode.object,
+  );
+  const registration = {
+    L1Token: priorToken,
+    L2Asset: owner,
+    Generation: 1,
+    Directions: 2,
+    Decimals: 18,
+    L1CodeHash: keccak256(await client.getCode({ address: priorToken })),
+    L2CodeHash: id("inherited token"),
+  };
+  const opening = BigInt(legacy.amounts[0] ?? 0);
+  const manifest = {
+    Instance: network,
+    GenericBridge: {
+      Escrow: predicted(1),
+      Hub: predicted(3),
+      Receiver: predicted(6),
+      Registry: predicted(8),
+      L1METISToken: predicted(11).Account,
+    },
+    Migration: {
+      ApprovedMappings: zeroHash,
+      AssetApprovals: opening
+        ? [
+            {
+              Registration: registration,
+              Funding: {
+                LiabilityRoot: id("approved liabilities"),
+                BackingBlockHash: genesisHash,
+                SettlementEvidence: id("approved evidence"),
+                TotalLiability: opening,
+                AttributableBacking: opening,
+              },
+            },
+          ]
+        : [],
+    },
+  };
+  if (opening) {
+    const { rows } = deriveLegacyLeaves(manifest, genesisHash, controller);
+    legacy.approvedMappings = manifest.Migration.ApprovedMappings = rows[0].leaf;
+  }
+  await plan(name, { ...bridge, legacy, nonce: start }, "bridge");
+  const record = await broadcast(name);
+  const address = record.contracts.Escrow.address;
+  const abi = parseAbi([
+    "function lockedERC20(address) view returns(uint256)",
+    "function balanceOf(address) view returns(uint256)",
+  ]);
+  assert.equal(
+    await client.readContract({ address, abi, functionName: "lockedERC20", args: [priorToken] }),
+    BigInt(legacy.amounts[0] ?? 0),
+  );
+  assert.equal(
+    await client.readContract({
+      address: priorToken,
+      abi,
+      functionName: "balanceOf",
+      args: [address],
+    }),
+    0n,
+  );
+  assert.deepEqual(await run("export", join(work, name), { url }), record);
+  const registry = record.contracts.Registry.address;
+  const runtime = keccak256(await client.getCode({ address: registry }));
+  const batch = legacyBatch(manifest, genesisHash, controller, priorToken);
+  const preflight = (block) =>
+    checkBatch(client, block, registry, owner, batch, legacy.approvedMappings, runtime);
+  const initial = (await client.getBlock()).hash;
+  if (!opening) {
+    assert.equal(await preflight(initial), null);
+    continue;
+  }
+  const simulatedFailure = /revert|InvalidMapping/i;
+  await assert.rejects(preflight(initial), simulatedFailure);
+  const submit = async (from, to, data) => {
+    const hash = await client.request({
+      method: "eth_sendTransaction",
+      params: [{ from, to, data }],
+    });
+    const receipt = await client.waitForTransactionReceipt({ hash });
+    assert.equal(receipt.status, "success");
+    return receipt.blockHash;
+  };
+  const funded = await submit(
+    deployer,
+    priorToken,
+    encodeFunctionData({
+      abi: parseAbi(["function transfer(address,uint256) returns(bool)"]),
+      functionName: "transfer",
+      args: [address, opening],
+    }),
+  );
+  const calls = await preflight(funded);
+  assert.equal(calls.data, batch.data);
+  // The approved generation 1 cannot be installed after generation 2.
+  const advanced = await submit(
+    owner,
+    registry,
+    encodeFunctionData({
+      abi: JSON.parse(
+        readFileSync(
+          "contracts/out/LegacyAssetMappingRegistry.sol/LegacyL1AssetMappingRegistry.json",
+        ),
+      ).abi,
+      functionName: "register",
+      args: [
+        [
+          [
+            priorToken,
+            upgradeOwner,
+            2,
+            2,
+            18,
+            registration.L1CodeHash,
+            id("standard representation"),
+          ],
+        ],
+      ],
+    }),
+  );
+  await assert.rejects(preflight(advanced), simulatedFailure);
+  assert.deepEqual(await preflight(funded), calls);
+  await assert.rejects(preflight(initial), simulatedFailure);
+}
 const full = {
   ...bridge,
   upgradeTimestamps: external.upgradeTimestamps,

@@ -2,7 +2,6 @@
 package bridgeclient
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -49,38 +48,28 @@ func readRoot(ctx context.Context, client *http.Client, origin *url.URL, domain 
 		return p, errors.New("invalid proof extent")
 	}
 
-	raw, err := readObject(ctx, client, origin, "v1/rootrefs/"+ref.Hex()+".bin", 96)
+	raw, err := readObject(ctx, client, origin, "v1/rootrefs/"+ref.Hex()+".bin", imt.RootRefSize)
 	if err != nil {
 		return p, err
 	}
-	if len(raw) != 3*common.HashLength {
+	r, evidence, err := imt.ReadRootRef(raw, domain)
+	if err != nil || referenceID(raw) != ref {
 		return p, errors.New("invalid static RootRef")
 	}
-	rootID := common.Hash(raw[:32])
-	p.Evidence = common.Hash(raw[64:])
-	if !bytes.Equal(raw, imt.RootRefBytes(rootID, imt.TileFormatV1, p.Evidence)) || referenceID(raw) != ref {
-		return p, errors.New("invalid static RootRef")
-	}
-	if expectedRoot != (common.Hash{}) && rootID != expectedRoot {
-		return p, errCatalogRoot
-	}
-	raw, err = readObject(ctx, client, origin, "v1/roots/"+rootID.Hex()+"/root.bin", 288)
-	if err != nil {
-		return p, err
-	}
-	r, err := bridge.DecodeRootIdentity(raw)
-	if err != nil {
-		return p, err
-	}
+	p.Evidence = evidence
 	id, err := r.ID()
 	if err != nil {
 		return p, err
 	}
+	if expectedRoot != (common.Hash{}) && id != expectedRoot {
+		return p, errCatalogRoot
+	}
+
 	source, err := domain.Hash()
 	if err != nil {
 		return p, err
 	}
-	if id != rootID || r.SourceDomain != source || r.OutboxInstanceId != domain.OutboxInstanceId || domain.BridgeVersion != r.BridgeVersion || nonce < r.EpochStartNonce || nonce >= r.RootGlobalCount || width > r.RootGlobalCount-nonce {
+	if r.SourceDomain != source || r.OutboxInstanceId != domain.OutboxInstanceId || domain.BridgeVersion != r.BridgeVersion || nonce < r.EpochStartNonce || nonce >= r.RootGlobalCount || width > r.RootGlobalCount-nonce {
 		return p, errRootCoverage
 	}
 	p.StartNonce, p.Identity = nonce, r
@@ -118,7 +107,7 @@ func openEnvelopes(ctx context.Context, client *http.Client, origin *url.URL, do
 		p.MessageIDs = append(p.MessageIDs, c.MessageID)
 		leaves = append(leaves, c.Leaf)
 	}
-	aux, err := imt.StaticProof(ctx, client, origin, imt.TileSpace{TileFormatVersion: imt.TileFormatV1, Tree: tree, Epoch: r.Epoch}, r.Root, common.Hash{}, r.EpochCount, start, leaves)
+	aux, err := imt.StaticProof(ctx, client, origin, imt.TileSpace{TileFormatVersion: imt.TileFormatV1, Tree: tree, Epoch: r.Epoch}, r.Root, r.EpochCount, start, leaves)
 	if err != nil {
 		return p, err
 	}
@@ -131,10 +120,8 @@ func referenceID(raw []byte) common.Hash {
 }
 
 func envelopeAt(domain bridge.SourceDomain, raw []byte, nonce uint64) (bridge.Commitments, error) {
-	env, c, err := bridge.DecodeAppended(domain, raw)
-	if err == nil && env.SourceNonce != nonce {
-		err = errors.New("unexpected Envelope nonce")
-	}
+	_, c, err := bridge.DecodeAppended(domain, nonce, raw)
+
 	return c, err
 }
 
@@ -142,12 +129,12 @@ func envelopeAt(domain bridge.SourceDomain, raw []byte, nonce uint64) (bridge.Co
 // envelopes and verify membership before consulting the Dispatcher cache.
 func (r Range) verifySaved(domain bridge.SourceDomain, tree common.Hash, remaining *int64) (Proof, error) {
 	p := *r.Proof
-	id, err := p.Identity.ID()
+	source, err := domain.Hash()
 	if err != nil {
 		return Proof{}, err
 	}
-	if imt.TreeID(p.Identity) != tree || p.StartNonce != r.StartNonce || uint64(len(p.Envelopes)) != r.Count ||
-		r.StartNonce < p.Identity.EpochStartNonce || referenceID(imt.RootRefBytes(id, imt.TileFormatV1, p.Evidence)) != r.RootRef {
+	if p.Identity.Validate() != nil || p.Identity.SourceDomain != source || p.Identity.OutboxInstanceId != domain.OutboxInstanceId || p.Identity.BridgeVersion != domain.BridgeVersion || imt.TreeID(p.Identity) != tree || p.StartNonce != r.StartNonce || uint64(len(p.Envelopes)) != r.Count ||
+		r.StartNonce < p.Identity.EpochStartNonce || referenceID(imt.RootRefBytes(p.Identity, imt.TileFormatV1, p.Evidence)) != r.RootRef {
 		return Proof{}, errRootCoverage
 	}
 	p.MessageIDs = make([]common.Hash, len(p.Envelopes))

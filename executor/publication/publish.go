@@ -172,20 +172,13 @@ func checkBundle(index *indexer.Index, s indexer.Snapshot, height uint64, stage 
 	if err != nil {
 		return nil, frozenEvidence{}, err
 	}
-	if len(ref) != 96 || tagged("ROOT_REF", ref) != m.RootRef || !bytes.Equal(ref, m.refBytes()) {
+	if len(ref) != imt.RootRefSize || tagged("ROOT_REF", ref) != m.RootRef {
 		return nil, frozenEvidence{}, errors.New("invalid staged RootRef")
 	}
-	root, err := read(fmt.Sprintf(rootObjectPath, id))
-	if err != nil {
-		return nil, frozenEvidence{}, err
-	}
-	d := tag("ROOT_IDENTITY")
-	if len(root) != 288 || crypto.Keccak256Hash(d[:], root) != id {
-		return nil, frozenEvidence{}, errors.New("invalid staged RootIdentity")
-	}
+
 	r := s.Root
-	if common.Hash(root[:32]) != r.SourceDomain || m.Epoch != r.Epoch {
-		r, _, err = index.EpochAt(common.Hash(root[:32]), m.Epoch, height)
+	if common.Hash(ref[:32]) != r.SourceDomain || m.Epoch != r.Epoch {
+		r, _, err = index.EpochAt(common.Hash(ref[:32]), m.Epoch, height)
 		if err != nil {
 			return nil, frozenEvidence{}, err
 		}
@@ -195,21 +188,18 @@ func checkBundle(index *indexer.Index, s indexer.Snapshot, height uint64, stage 
 		return nil, frozenEvidence{}, err
 	}
 	tree := imt.TreeID(r)
-	if !s.Checkpoint.Present || m.Tree != tree || m.TileFormatVersion != imt.TileFormatV1 || m.Epoch != r.Epoch || m.Count != r.EpochCount || m.Count == 0 || id != rootID {
+	if !s.Checkpoint.Present || m.Tree != tree || m.TileFormatVersion != imt.TileFormatV1 || m.Epoch != r.Epoch || m.Count != r.EpochCount || m.Count == 0 || id != rootID || !bytes.Equal(ref, imt.RootRefBytes(r, m.TileFormatVersion, m.Evidence)) {
 		return nil, frozenEvidence{}, errors.New("manifest differs from installed Outbox root")
 	}
-	evidence, err := read(fmt.Sprintf(evidenceObjectPath, id, m.Evidence))
+	evidence, err := read(fmt.Sprintf(evidenceObjectPath, m.Evidence))
 	if err != nil {
 		return nil, frozenEvidence{}, err
 	}
-	proof, err := bridge.DecodeRootProof(evidence)
+	record, proof, err := bridge.DecodeRootEvidence(evidence)
 	if err != nil || tagged("ROOT_EVIDENCE", evidence) != m.Evidence || proof.Height != height {
 		return nil, frozenEvidence{}, errors.New("invalid staged evidence")
 	}
-	record, err := read(fmt.Sprintf(acceptedObjectPath, proof.AcceptedID))
-	if err != nil {
-		return nil, frozenEvidence{}, err
-	}
+
 	return objects, frozenEvidence{
 		Snapshot: s, Root: r, Proof: proof,
 		Record: record,

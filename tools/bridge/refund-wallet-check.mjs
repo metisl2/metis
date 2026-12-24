@@ -5,6 +5,7 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   createPublicClient,
+  decodeFunctionData,
   createWalletClient,
   defineChain,
   http,
@@ -14,6 +15,7 @@ import {
   toFunctionSelector,
 } from "viem";
 import { privateKeyToAccount, generatePrivateKey } from "viem/accounts";
+import { accountStorageRoot } from "@metisl2/sdk/outbox-opening";
 import { businessOwner } from "./accounts.mjs";
 import { withWalletFork } from "./wallet-fork.mjs";
 const [work, l2RPC] = process.argv.slice(2);
@@ -68,7 +70,7 @@ await withWalletFork(source, receipt.blockNumber - 1n, chainID, async (rpc, scra
   };
   for (const indexed of [true, false])
     assert.deepEqual(request("asset-minted", indexed), {
-      status: "no-entitlement-at-anchor",
+      status: "no-cancellation-at-anchor",
       messageID: id,
     });
   const plan = request("asset-return", true);
@@ -139,7 +141,8 @@ await assert.rejects(
 // Reopen the same pinned Dispatcher under each actual applied origin.
 const l2 = createPublicClient({ transport: http(l2RPC) });
 const readJSON = (path) => JSON.parse(readFileSync(path));
-const { L1Origin, L2Outbox } = readJSON("spec/protocol/v1.json").SystemAddresses;
+const { L1Origin, L2Outbox, L2BridgeDispatcher } =
+  readJSON("spec/protocol/v1.json").SystemAddresses;
 const box = readJSON("contracts/out/L2Outbox.sol/L2Outbox.json");
 const origin = {
   address: L1Origin,
@@ -167,25 +170,33 @@ for (const step of ["asset-activate-l2", "asset-retire", "asset-refund-l2"]) {
   });
   assert.equal(p.codeHash, cfg.Receiver.CodeHash);
   const proof = p.accountProof;
-  const call = {
-    address: L2Outbox,
-    abi: box.abi,
-    functionName: "remoteReceiverStorageRoot",
-    args: [originID, proof],
-  };
-  assert.equal(await l2.readContract({ ...call, blockNumber }), p.storageHash);
+  assert.equal(
+    await accountStorageRoot(applied.stateRoot, cfg.l1Dispatcher, cfg.Receiver.CodeHash, proof),
+    p.storageHash,
+  );
   if (step === "asset-activate-l2") activationAccount = proof;
   if (step === "asset-refund-l2") {
     assert.equal(originID, load("asset-refund-l2.json").originID);
-    // The same proxy at activation has a proof under a different state root.
-    await assert.rejects(
-      l2.readContract({ ...call, blockNumber, args: [originID, activationAccount] }),
-      invalid,
-    );
-    // Vary one approved identity field at a time without changing the real MPT proof.
-    await withWalletFork(l2RPC, blockNumber, await l2.getChainId(), async (rpc) => {
+    const { transactionHash } = load(step + ".receipts.json")[0].Receipt;
+    const tx = await l2.getTransaction({ hash: transactionHash });
+    const abi = readJSON("contracts/out/L2BridgeDispatcher.sol/L2BridgeDispatcher.json").abi;
+    const { functionName, args } = decodeFunctionData({ abi, data: tx.input });
+    assert.equal(functionName, "refundAsset");
+    assert.equal(args[3], originID);
+    assert.deepEqual(args[4].account, proof);
+    const call = { address: L2BridgeDispatcher, abi, functionName, args };
+    // Reproduce the actual refund immediately before it consumed the debit.
+    await withWalletFork(l2RPC, blockNumber - 1n, await l2.getChainId(), async (rpc) => {
       const fork = createPublicClient({ transport: http(rpc) });
-      assert.equal(await fork.readContract(call), p.storageHash);
+      await fork.simulateContract(call);
+      await assert.rejects(
+        fork.simulateContract({
+          ...call,
+          args: args.with(4, { ...args[4], account: activationAccount }),
+        }),
+        invalid,
+      );
+
       const receiver = box.storageLayout.storage.find((entry) => entry.label === "receiver");
       const base = BigInt(receiver.slot);
       for (const [offset, value] of [
@@ -194,7 +205,7 @@ for (const step of ["asset-activate-l2", "asset-retire", "asset-refund-l2"]) {
       ]) {
         const stateDiff = [{ slot: toHex(base + offset, { size: 32 }), value }];
         await assert.rejects(
-          fork.readContract({ ...call, stateOverride: [{ address: L2Outbox, stateDiff }] }),
+          fork.simulateContract({ ...call, stateOverride: [{ address: L2Outbox, stateDiff }] }),
           invalid,
         );
       }

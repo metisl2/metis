@@ -21,7 +21,8 @@ type Configuration struct {
 	RPC, JournalRoot, DispatcherArtifact  string
 	Domain                                txmanager.Domain
 	Source                                bridge.SourceDomain
-	Dispatcher, FeeLedger                 common.Address
+	EpochCapacity                         uint64
+	Dispatcher                            common.Address
 	DispatcherCodeHash                    common.Hash
 	ProtocolVersion                       protocol.ProtocolVersion
 	KeystoreFile, PasswordFile, KMSKeyARN string
@@ -52,8 +53,7 @@ type Permission struct {
 }
 
 type IndexConfig struct {
-	AdditionalSources []bridge.SourceDomain
-	Directory, Queue  string
+	Directory, Queue string
 	// If set, acquire missing Ethereum history before scheduling.
 	Network, Contracts, EthereumRPC, BeaconURL string
 	ScanLimit                                  uint64

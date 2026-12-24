@@ -6,7 +6,6 @@ import (
 	"testing"
 
 	"github.com/cockroachdb/pebble/v2"
-	"github.com/ethereum/go-ethereum/common"
 
 	"github.com/metisl2/metis/executor/imt"
 	"github.com/metisl2/metis/protocol/bridge"
@@ -19,13 +18,13 @@ func TestPrebuiltTilePrefixesAcrossCommits(t *testing.T) {
 		t.Fatal(err)
 	}
 	event := *receipts[0].Logs[0]
-	values, err := eventData.Unpack(event.Data)
+	_, _, envelope, err := bridge.DecodeAppendLog(f.domain, event.Topics, event.Data)
 	if err != nil {
 		t.Fatal(err)
 	}
-	envelope := values[0].([]byte)
+
 	root := bridge.RootIdentity{SourceDomain: f.id, OutboxInstanceId: f.domain.OutboxInstanceId, BridgeVersion: 1, EpochCapacity: 600}
-	epoch, err := imt.NewEpoch(root.EpochCapacity, common.Hash{})
+	epoch, err := imt.NewEpoch(root.EpochCapacity)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -39,18 +38,15 @@ func TestPrebuiltTilePrefixesAcrossCommits(t *testing.T) {
 		batch := x.db.NewBatch()
 		tree := blockTree{batch: batch, root: &root, frontier: &frontier, domain: f.domain, height: count}
 		for n := root.EpochCount; n < count; n++ {
-			binary.BigEndian.PutUint64(envelope[88:96], n)
-			_, c, err := bridge.DecodeAppended(f.domain, envelope)
+
+			_, c, err := bridge.DecodeAppended(f.domain, n, envelope)
 			if err != nil {
 				t.Fatal(err)
 			}
 			event.Topics[1] = c.MessageID
-			binary.BigEndian.PutUint64(event.Topics[3][24:], n)
-			event.Data, err = eventData.Pack(envelope)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err = tree.append(&event); err != nil {
+			binary.BigEndian.PutUint64(event.Topics[2][24:], n)
+
+			if err = tree.append(&event, AppendReceipt{LogIndex: n}); err != nil {
 				t.Fatal(err)
 			}
 			if err = epoch.Append(c.Leaf); err != nil {

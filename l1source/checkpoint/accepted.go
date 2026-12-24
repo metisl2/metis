@@ -302,7 +302,7 @@ func acceptedOutbox(domain common.Hash, record [12]common.Hash) (protocol.Outbox
 			return result, errors.New("noncanonical absent Outbox")
 		}
 	case word(1):
-		if domain == (common.Hash{}) || record[9] != domain || !record[11].Big().IsUint64() {
+		if domain == (common.Hash{}) || record[9] != domain || !record[11].Big().IsUint64() || (record[11] == (common.Hash{}) && record[10] != (common.Hash{})) {
 			return result, errors.New("unexpected Outbox checkpoint")
 		}
 		result = protocol.OutboxCheckpoint{Present: true, Identity: record[9], Root: record[10], Count: record[11].Big().Uint64()}

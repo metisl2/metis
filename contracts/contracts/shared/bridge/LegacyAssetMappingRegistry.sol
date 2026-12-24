@@ -1,92 +1,98 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.39;
+
 import {L1BridgeEscrow} from "../../l1/L1BridgeEscrow.sol";
 import {MerkleProof} from "@openzeppelin/contracts/utils/cryptography/MerkleProof.sol";
-import {AssetMappingRegistry, ERC20Mapping, STANDARD_ERC20, NATIVE_ETH} from "./AssetMappingRegistry.sol";
+import {AssetMappingRegistry} from "./AssetMappingRegistry.sol";
+import {
+    AssetKind,
+    AssetDomain,
+    Registration,
+    FundingAcceptance,
+    LegacyRegistration,
+    ILegacyAdmission
+} from "./Bridge.sol";
 import {LegacyTokenController, ILegacyToken, LEGACY_TOKEN_CONTROLLER} from "../../l2/bridge/LegacyTokenController.sol";
 
-/// @notice Each leaf approves one fully specified mapping and its controller runtime after asset funding review.
-contract LegacyAssetMappingRegistry is AssetMappingRegistry {
-    uint8 private constant LEGACY_STANDARD_ERC20 = 2;
+abstract contract LegacyAssetMappingRegistry is AssetMappingRegistry, ILegacyAdmission {
     address private constant WRAPPED_METIS = 0xDeadDeAddeAddEAddeadDEaDDEAdDeaDDeAD0000;
     bytes32 public immutable approvedMappings;
+    mapping(bytes32 => bytes32) public legacyL2CodeHash;
 
-    struct Identity {
-        address token;
-        address underlying;
-        bytes32 codeHash;
-    }
-    mapping(bytes32 => Identity) public legacyIdentity;
-
-    constructor(
-        address admin,
-        bytes32 l1,
-        bytes32 l2,
-        bool ethereum,
-        address metis,
-        address sender,
-        address receiver,
-        bytes32 approved
-    ) AssetMappingRegistry(admin, l1, l2, ethereum, metis, sender, receiver) {
+    constructor(address admin, AssetDomain memory d, address metis, bool ethereum, bytes32 approved)
+        AssetMappingRegistry(admin, d, metis, ethereum)
+    {
         approvedMappings = approved;
     }
 
-    /// @dev Amounts refer to the same audited cut for the Ethereum underlying, including all
-    /// representations sharing that backing. The evidence binds ownership and actual transfer.
-    struct FundingAcceptance {
-        bytes32 liabilityRoot;
-        bytes32 backingBlockHash;
-        bytes32 settlementEvidence;
-        uint256 totalLiability;
-        uint256 attributableBacking;
-    }
-
-    event LegacyFundingAccepted(bytes32 indexed commitment, FundingAcceptance acceptance);
-
-    /// @notice New standard representations use ordinary registration. Inherited liabilities require frozen approval.
-    function register(ERC20Mapping calldata m) external override onlyOwner {
-        require(m.assetType == STANDARD_ERC20 && m.l2Token != WRAPPED_METIS, InvalidMapping());
-        if (!onEthereum) {
-            // An ordinary route cannot burn a token whose mint/burn authority remains the original bridge.
-            try ILegacyToken(m.l2Token).l2Bridge() returns (address bridge) {
-                require(bridge != LEGACY_TOKEN_CONTROLLER, InvalidMapping());
-            } catch {}
+    function _kind(Registration calldata m, bool inherited) internal view override returns (AssetKind kind) {
+        require(m.l2Asset != WRAPPED_METIS, InvalidMapping());
+        kind = super._kind(m, inherited);
+        if (!inherited) {
+            require(kind == AssetKind.Standard, InvalidMapping());
+            if (!onEthereum) {
+                try ILegacyToken(m.l2Asset).l2Bridge() returns (address bridge) {
+                    require(bridge != LEGACY_TOKEN_CONTROLLER, InvalidMapping());
+                } catch {}
+            }
         }
-        _register(m, BRIDGED_ERC20, bytes32(0));
     }
 
-    function registerLegacy(ERC20Mapping calldata m, FundingAcceptance calldata acceptance, bytes32[] calldata proof)
-        external
-        onlyOwner
-    {
-        require(
-            acceptance.liabilityRoot != 0 && acceptance.backingBlockHash != 0 && acceptance.settlementEvidence != 0
-                && acceptance.attributableBacking >= acceptance.totalLiability,
-            InvalidMapping()
-        );
+    function registerLegacy(LegacyRegistration[] calldata entries) external onlyOwner nonReentrant {
+        require(entries.length != 0 && approvedMappings != 0, InvalidMapping());
         bytes32 runtimeHash = keccak256(type(LegacyTokenController).runtimeCode);
-        bytes32 leaf = keccak256(
-            abi.encode(
-                keccak256("METIS_LEGACY_MAPPING_APPROVAL_V1"), m, LEGACY_TOKEN_CONTROLLER, runtimeHash, acceptance
-            )
-        );
-        require(
-            m.l2Token != WRAPPED_METIS && MerkleProof.verifyCalldata(proof, approvedMappings, leaf), InvalidMapping()
-        );
-        bool historicalToken = m.assetType == STANDARD_ERC20;
-        if (onEthereum) {
-            uint256 backing =
-                m.assetType == NATIVE_ETH ? m.l1Escrow.balance : L1BridgeEscrow(m.l1Escrow).lockedPrincipal(m.l1Token);
-            require(backing >= acceptance.attributableBacking, InvalidMapping());
-        } else if (historicalToken) {
+        for (uint256 i; i < entries.length; ++i) {
+            Registration calldata m = entries[i].registration;
+            FundingAcceptance calldata f = entries[i].funding;
+            AssetKind kind = _kind(m, true);
             require(
-                LEGACY_TOKEN_CONTROLLER.codehash == runtimeHash
-                    && ILegacyToken(m.l2Token).l2Bridge() == LEGACY_TOKEN_CONTROLLER,
+                f.liabilityRoot != 0 && f.backingBlockHash != 0 && f.settlementEvidence != 0
+                    && f.attributableBacking >= f.totalLiability,
                 InvalidMapping()
             );
+            bytes32 c = keccak256(
+                abi.encode(
+                    keccak256("METIS_LEGACY_MAPPING_APPROVAL_V1"),
+                    assetDomain,
+                    kind,
+                    m,
+                    LEGACY_TOKEN_CONTROLLER,
+                    runtimeHash,
+                    f
+                )
+            );
+            require(MerkleProof.verifyCalldata(entries[i].proof, approvedMappings, c), InvalidMapping());
+            if (onEthereum) {
+                require(
+                    L1BridgeEscrow(payable(l1Escrow)).lockedPrincipal(m.l1Token) >= f.attributableBacking,
+                    InvalidMapping()
+                );
+            } else if (kind == AssetKind.Legacy) {
+                ILegacyToken token = ILegacyToken(m.l2Asset);
+                require(
+                    LEGACY_TOKEN_CONTROLLER.codehash == runtimeHash && token.l2Bridge() == LEGACY_TOKEN_CONTROLLER
+                        && token.l1Token() == m.l1Token,
+                    InvalidMapping()
+                );
+                legacyL2CodeHash[c] = m.l2CodeHash;
+            }
+            _register(m, kind, c);
         }
-        bytes32 commitment = _register(m, LEGACY_STANDARD_ERC20, leaf);
-        if (historicalToken) legacyIdentity[commitment] = Identity(m.l2Token, m.l1Token, m.l2TokenCode);
-        emit LegacyFundingAccepted(commitment, acceptance);
     }
+}
+
+contract LegacyL1AssetMappingRegistry is LegacyAssetMappingRegistry {
+    constructor(AssetDomain memory d, address metis, bytes32 approved)
+        LegacyAssetMappingRegistry(address(0), d, metis, true, approved)
+    {}
+
+    function initialize(address admin) external initializer {
+        _initializeOwner(admin);
+    }
+}
+
+contract LegacyL2AssetMappingRegistry is LegacyAssetMappingRegistry {
+    constructor(address admin, AssetDomain memory d, address metis, bytes32 approved)
+        LegacyAssetMappingRegistry(admin, d, metis, false, approved)
+    {}
 }

@@ -10,7 +10,13 @@ test("default artifact reproduces the approved CREATE2 factory calldata and toke
       new URL("../../spec/testvectors/bridge/standard-representation.json", import.meta.url),
     ),
   );
-  const deployment = standardTokenDeployment(v.assetId, v.underlying, v.name, v.symbol, v.decimals);
+  const deployment = standardTokenDeployment(
+    v.l1Network,
+    v.underlying,
+    v.name,
+    v.symbol,
+    v.decimals,
+  );
   assert.equal(deployment.factory, v.factory);
   assert.equal(sliceHex(deployment.data, 0, 32), v.salt);
   assert.equal(keccak256(sliceHex(deployment.data, 32)), v.initCodeHash);

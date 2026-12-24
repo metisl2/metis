@@ -155,7 +155,7 @@ func TestPublicDeliveryPlan(t *testing.T) {
 	}
 	limited := c
 	limited.Limits.StaticRequests = 1
-	if plan, err := limited.PlanDelivery(ctx, ranges, input.Payer, want.terms()); !errors.Is(err, errStaticLimit) || len(plan.Data) != 0 {
+	if plan, err := limited.PrepareExecution(ctx, ranges, input.Payer, want.terms(), 0, false); !errors.Is(err, errStaticLimit) || len(plan.Data) != 0 {
 		t.Fatalf("exhausted static budget: %v", err)
 	}
 }
@@ -190,7 +190,7 @@ func probePublicPlan(t *testing.T, c Client, ranges []Range, want planCall, prot
 	var request []json.RawMessage
 	var result hexutil.Bytes
 	counts := make(map[string]int)
-	cache := bridge.RootAuthenticationCall(common.Hash{})[:4]
+	cache := bridge.RootAuthenticationCall(0, common.Hash{})[:4]
 	record := crypto.Keccak256([]byte("readAcceptedRecord(uint64)"))[:4]
 	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
@@ -229,7 +229,7 @@ func probePublicPlan(t *testing.T, c Client, ranges []Range, want planCall, prot
 		defer mu.Unlock()
 		counts[req.Method]++
 		switch req.Method {
-		case "eth_call", "eth_getCode":
+		case "eth_call", "eth_getCode", "eth_getBalance", "eth_getTransactionCount":
 			var at rpc.BlockNumberOrHash
 			if len(req.Params) != 2 || json.Unmarshal(req.Params[1], &at) != nil || at.BlockHash == nil || !at.RequireCanonical {
 				t.Error(req.Method, "outside canonical snapshot")
@@ -239,6 +239,13 @@ func probePublicPlan(t *testing.T, c Client, ranges []Range, want planCall, prot
 				pinned = *at.BlockHash
 			} else if pinned != *at.BlockHash {
 				t.Error("changed execution snapshot within a plan")
+			}
+			if req.Method == "eth_getBalance" || req.Method == "eth_getTransactionCount" {
+				var account common.Address
+				if json.Unmarshal(req.Params[0], &account) != nil || account != want.From {
+					t.Error("account differs from simulation payer")
+				}
+				break
 			}
 			if req.Method == "eth_getCode" {
 				break
@@ -301,9 +308,9 @@ func probePublicPlan(t *testing.T, c Client, ranges []Range, want planCall, prot
 	}
 	var plan DeliveryPlan
 	if protect {
-		plan, err = c.PlanProtectedGeneric(t.Context(), ranges[0].StartNonce, want.From, want.terms())
+		plan, err = c.PrepareExecution(t.Context(), ranges, want.From, want.terms(), 0, true)
 	} else {
-		plan, err = c.PlanDelivery(t.Context(), ranges, want.From, want.terms())
+		plan, err = c.PrepareExecution(t.Context(), ranges, want.From, want.terms(), 0, false)
 	}
 	mu.Lock()
 	defer mu.Unlock()
@@ -317,7 +324,7 @@ func probePublicPlan(t *testing.T, c Client, ranges []Range, want planCall, prot
 			fault, miss, changed = "replaced", false, false
 			pinned, request = common.Hash{}, nil
 			mu.Unlock()
-			retry, retryErr := c.PlanDelivery(t.Context(), ranges, want.From, want.terms())
+			retry, retryErr := c.PrepareExecution(t.Context(), ranges, want.From, want.terms(), 0, false)
 			mu.Lock()
 			if !miss || !changed || request != nil || retryErr == nil || len(retry.Data) != 0 {
 				t.Fatal("reused authentication after reorg", retryErr)
@@ -330,7 +337,7 @@ func probePublicPlan(t *testing.T, c Client, ranges []Range, want planCall, prot
 		return plan, err
 	}
 	terms := want.terms()
-	if counts["eth_getCode"] == 0 || request == nil || pinned != plan.BlockHash || !bytes.Equal(result, plan.Simulation) ||
+	if counts["eth_getBalance"] != 1 || counts["eth_getTransactionCount"] != 1 || plan.ExecutionBudget.Cmp(new(big.Int).Mul(new(big.Int).SetUint64(terms.Gas), terms.MaxFeePerGas)) != 0 || counts["eth_getCode"] == 0 || request == nil || pinned != plan.BlockHash || !bytes.Equal(result, plan.Simulation) ||
 		plan.Terms.Gas != terms.Gas || plan.Terms.MaxFeePerGas.Cmp(terms.MaxFeePerGas) != 0 ||
 		plan.Terms.MaxPriorityFeePerGas.Cmp(terms.MaxPriorityFeePerGas) != 0 {
 		t.Fatal("returned plan differs from the pinned simulation or original terms")

@@ -58,6 +58,8 @@ func withdrawDuringArchiveSignature(t *testing.T, w worker, p scheduler.Permissi
 	if err != nil {
 		t.Fatal(err)
 	}
+	var diagnostics bytes.Buffer
+	w.diagnostics = &diagnostics
 	var observers []*txmanager.Manager
 	for _, expired := range []bool{false, true} {
 		w.permit = filepath.Join(t.TempDir(), "permission.json")
@@ -95,7 +97,7 @@ func withdrawDuringArchiveSignature(t *testing.T, w worker, p scheduler.Permissi
 			reason = "expired or invalid operator spending permission"
 		}
 		if err = w.prepared(ctx, m, view, archived.Nonce()); err == nil || !strings.Contains(err.Error(), reason) {
-			t.Fatal("wrong rejection after keystore signed", err)
+			t.Fatal("wrong rejection after keystore signed", err, diagnostics.String())
 		}
 		r, err := m.Record(archived.Nonce())
 		if err != nil || len(r.Versions) != 1 || r.Versions[0].Hash != archived.Hash() || r.Versions[0].Attempts != 0 || r.Versions[0].SigningAttempts != 1 || r.Versions[0].BroadcastAccepted {

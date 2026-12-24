@@ -261,7 +261,7 @@ func testOriginRingCandidate(t *testing.T, f *requestHistory, combined bool) {
 	}
 	controlState := candidateState(t, n, candidate)
 	cfg.State = controlState
-	if !bytes.Equal(call("latest()", nil), frozen.ParentProjection) || new(big.Int).SetBytes(call("recordCount()", nil)).Uint64() != capacity {
+	if !bytes.Equal(call("latest()", nil), frozen.ParentProjection) || new(big.Int).SetBytes(call("latestSequence()", nil)).Uint64() < capacity-1 {
 		t.Fatal("wrong projection or ring count after eviction")
 	}
 	_, _, err = runtime.Call(frozen.Origin, append(crypto.Keccak256([]byte("getOrigin(bytes32)"))[:4], firstID...), cfg)

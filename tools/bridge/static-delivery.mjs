@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { withObjectFault } from "./static-outage.mjs";
-import { bridgeMessageID } from "@metisl2/sdk/bridge";
+import { bridgeMessageID, envelopeType, bridgeRootIdentityID } from "@metisl2/sdk/bridge";
 const exec = promisify(execFile);
 import { readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -12,7 +12,8 @@ import {
   createWalletClient,
   defineChain,
   http,
-  decodeAbiParameters,
+  encodeAbiParameters,
+  zeroHash,
   decodeFunctionData,
   encodeFunctionData,
   parseEther,
@@ -25,7 +26,8 @@ import {
   bridgeTreeID,
   discoverStaticBatch,
   discoverStaticExecution,
-  rootProofCodec,
+  decodeAcceptedOpening,
+  readRootRef,
   staticExecution,
 } from "@metisl2/sdk/static-execution";
 import { parseProtocolJSON, stringifyProtocolJSON } from "../da/protocol-json.mjs";
@@ -36,13 +38,11 @@ const file = (p) => join(work, p),
 const suite = load("bridge.json"),
   route = load("route.json"),
   genesis = load("source/manifest.json");
-const sources = load("sources.json"),
-  { acceptedID } = load(range + ".accepted.json");
+const sources = load("sources.json");
 const m = genesis.GenericBridge,
   instance = suite.outboxInstances.m2e;
 const tree = bridgeTreeID({
   sourceDomain: instance.domain,
-  outboxInstanceId: instance.id,
   bridgeVersion: instance.bridgeVersion,
   epochCapacity: BigInt(m.EpochCapacity),
 });
@@ -93,21 +93,37 @@ const plan = async (base, nonce = 0, width = 1) =>
 const { abi } = JSON.parse(
   readFileSync("contracts/out/L1BridgeDispatcher.sol/L1BridgeDispatcher.json"),
 );
-function firstProof(receipt, expectedRoot) {
+function readManifest(manifest) {
+  const raw =
+    "0x" +
+    readFileSync(file("static-stage/v1/rootrefs/" + manifest.rootRef + ".bin")).toString("hex");
+  const { identity } = readRootRef(raw);
+  assert.equal(bridgeRootIdentityID(identity), manifest.rootIdentity);
+  return identity;
+}
+function firstProof(receipt, manifest) {
   const events = parseEventLogs({
     abi,
-    eventName: "FirstRootProof",
+    eventName: "RootAuthenticated",
     logs: receipt.logs.filter(
       (log) => log.address.toLowerCase() === suite.l1Dispatcher.toLowerCase(),
     ),
     strict: true,
   });
   assert.equal(events.length, 1);
-  const { identity, digest, proof } = events[0].args;
-  assert.equal(identity, expectedRoot);
-  assert.equal(keccak256(proof), digest);
-  return events[0].args;
+  const { root, rootCount, proof } = events[0].args;
+  const identity = readManifest(manifest);
+  assert.equal(root, identity.root);
+  assert.equal(rootCount, identity.rootGlobalCount);
+  return { root, rootCount, proof, digest: keccak256(proof) };
 }
+const envelope = ({ sourceSender, messageType, payload }) =>
+  encodeAbiParameters(envelopeType, [sourceSender, messageType, payload]);
+const messages = (range) =>
+  range.messages.map((entry, i) =>
+    bridgeMessageID(instance.domain, range.startNonce + BigInt(i), envelope(entry)),
+  );
+
 async function compareGo(base, ref, tx, nonce = 0, width = 1) {
   const source = {
     sourceChainId: genesis.ChainID,
@@ -149,15 +165,22 @@ async function compareGo(base, ref, tx, nonce = 0, width = 1) {
     ).stdout,
   );
   const {
-    args: [identity, , raw, aux],
+    functionName,
+    args: [[range], floor, requireAll],
   } = decodeFunctionData({ abi, data: tx.data });
-  assert.equal(identity.sourceDomain, instance.domain);
-  const canonicals = width === 1 ? [raw] : raw;
+  assert.equal(functionName, "executeMessages");
+  assert.equal(range.startNonce, BigInt(nonce));
+  assert.equal(range.messages.length, width);
+  assert.equal(floor, 0n);
+  assert.equal(requireAll, false);
+  const canonicals = range.messages.map(envelope),
+    aux = range.auxiliaryHashes;
+
   assert.equal(go.Transaction.To.toLowerCase(), tx.to.toLowerCase());
   assert.equal(go.Transaction.Data, tx.data);
   assert.deepEqual(go.Envelopes, canonicals);
   assert.deepEqual(go.Aux, aux);
-  assert.deepEqual(go.MessageIDs, canonicals.map(bridgeMessageID));
+  assert.deepEqual(go.MessageIDs, messages(range));
   return go.MessageIDs[0];
 }
 const terms = { gas: 5_000_000, maxFeePerGas: 10_000_000_000, maxPriorityFeePerGas: 1_000_000_000 };
@@ -227,21 +250,21 @@ if (range === "asset-return") {
     ]);
     const [tx] = multi.transactions;
     const {
-      args: [{ roots, ranges }],
+      args: [ranges],
     } = decodeFunctionData({ abi, data: tx.data });
-    assert.equal(roots.length, 2);
+    assert.equal(ranges.length, 2);
     assert.deepEqual(
       ranges.map((r) => r.startNonce),
       [0n, 2n],
     );
-    const ids = ranges.flatMap((r) => r.envelopes.map(bridgeMessageID));
+    const ids = ranges.flatMap(messages);
     assert.equal(new Set(ids).size, 3);
     await checkPublicPlan(origin, tx, multi.rootRefs, ids);
   }
   process.exit(0);
 }
 const preferred = load("static-manifest.json");
-const missing = (m) => `v1/root-evidence/${m.rootIdentity}/${m.evidence}.bin`;
+const missing = (m) => `v1/root-evidence/${m.evidence}.bin`;
 if (range === "static-history") {
   const latest = load("static-history-manifest.json");
   assert.equal(latest.count, "2");
@@ -253,7 +276,7 @@ if (range === "static-history") {
   const messageID = await compareGo(origin, fallback.rootRef, tx);
   for (const [object, reason] of [
     [`v1/rootrefs/${latest.rootRef}.bin`, /RootRef identity mismatch/],
-    [`v1/accepted/${acceptedID}/record.bin`, /AcceptedRecord identity mismatch/],
+    [missing(latest), /root evidence identity mismatch/],
   ]) {
     await withObjectFault(
       origin,
@@ -306,42 +329,30 @@ if (range === "static-history") {
   );
   const decoded = decodeFunctionData({ abi, data: multi.transactions.at(-1).data });
   assert.equal(decoded.functionName, "executeMessages");
-  const [{ roots, ranges }] = decoded.args;
-  assert.equal(roots.length, 2);
+  const [ranges] = decoded.args;
   assert.equal(ranges.length, 2);
   for (const [i, part] of ranges.entries()) {
-    const [identity, , raw, auxiliary] = calls[i].args;
     assert.equal(part.startNonce, BigInt(i));
-    assert.deepEqual(roots[part.rootIndex].identity, identity);
-    assert.deepEqual(part.envelopes, [raw]);
-    assert.deepEqual(part.auxiliaryHashes, auxiliary);
+    assert.deepEqual(part, calls[i].args[0][0]);
   }
-  for (const dependency of multi.transactions.slice(0, -1)) await send(dependency);
+  assert.equal(ranges[0].rootProof, "0x");
   const delivered = await send(multi.transactions.at(-1));
-  assert.equal(roots[ranges[0].rootIndex].authenticationEvidence, "0x");
-  const { proof } = firstProof(delivered, latest.rootIdentity);
-  assert.equal(proof, roots[ranges[1].rootIndex].authenticationEvidence);
+  const { proof } = firstProof(delivered, latest);
+  assert.equal(proof, ranges[1].rootProof);
   const rangeReplay = await send(rangeTx);
   assert.equal(replay.logs.length, 0);
   assert.equal(rangeReplay.logs.length, 0);
-  assert.equal(
-    await l1.readContract({
-      address: suite.l1Dispatcher,
-      abi,
-      functionName: "messageStatus",
-      args: [secondMessage],
-    }),
-    1,
-  );
-  assert.equal(
-    await l1.readContract({
-      address: suite.l1Dispatcher,
-      abi,
-      functionName: "messageStatus",
-      args: [messageID],
-    }),
-    1,
-  );
+  for (const id of [secondMessage, messageID])
+    assert.deepEqual(
+      await l1.readContract({
+        address: suite.l1Dispatcher,
+        abi,
+        functionName: "result",
+        args: [id],
+      }),
+      [1, 0n],
+    );
+
   save("static-history-result.json", {
     account: wallet.account.address,
     funding,
@@ -365,13 +376,14 @@ if (range === "static-history") {
 const alt = load("static-alternate.json");
 assert.equal(preferred.rootIdentity, alt.rootIdentity);
 assert.notEqual(preferred.evidence, alt.evidence);
-const [already] = await l1.readContract({
+const current = readManifest(alt);
+const already = await l1.readContract({
   address: suite.l1Dispatcher,
   abi,
   functionName: "authenticatedRoots",
-  args: [alt.rootIdentity],
+  args: [current.rootGlobalCount, current.root],
 });
-assert.equal(already, false, "the pre-upgrade root must first authenticate after the upgrade");
+assert.equal(already, zeroHash, "the pre-upgrade root must first authenticate after the upgrade");
 const first = await withObjectFault(origin, missing(preferred), (base) => plan(base));
 assert.equal(first.rootRef, alt.rootRef);
 const funding = await fundWallet();
@@ -383,8 +395,8 @@ const [deliver] = first.transactions;
 const messageID = await compareGo(origin, first.rootRef, deliver);
 const protectedData = encodeFunctionData({
   abi,
-  functionName: "executeGenericOrRevert",
-  args: decodeFunctionData({ abi, data: deliver.data }).args,
+  functionName: "executeMessages",
+  args: [decodeFunctionData({ abi, data: deliver.data }).args[0], 0n, true],
 });
 // The wallet signs only after rebuilding the plan on a fresh canonical view.
 const signing = await withObjectFault(origin, missing(preferred), async (base) => {
@@ -435,17 +447,21 @@ for (const term of Object.keys(terms))
   assert.equal(BigInt(transaction[term]), BigInt(signing.call[term]));
 save("delivery-signing.json", { ...signing, transaction });
 
-const { identity, digest, proof } = firstProof(execution, alt.rootIdentity);
-const [opening] = decodeAbiParameters(rootProofCodec, proof);
+const { rootCount, root, digest, proof } = firstProof(execution, alt);
+const opening = decodeAcceptedOpening(proof);
 assert.equal(opening.acceptedID, load("alternate.accepted.json").acceptedID);
-const stored = await l1.readContract({
-  address: suite.l1Dispatcher,
-  abi,
-  functionName: "authenticatedRoots",
-  args: [identity],
-});
-assert.deepEqual(stored, [true, digest]);
-assert.equal(proof, "0x" + readFileSync(file("static-stage/" + missing(alt))).toString("hex"));
+assert.equal(
+  await l1.readContract({
+    address: suite.l1Dispatcher,
+    abi,
+    functionName: "authenticatedRoots",
+    args: [rootCount, root],
+  }),
+  digest,
+);
+const staged = "0x" + readFileSync(file("static-stage/" + missing(alt))).toString("hex");
+assert(staged.endsWith(proof.slice(2)));
+
 const cached = await plan(origin);
 assert.equal(cached.rootRef, preferred.rootRef);
 assert.equal(cached.transactions.length, 1);
