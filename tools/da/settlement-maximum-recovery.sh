@@ -11,20 +11,20 @@ for h in {1..6}; do
 done
 test "$(wc -c < "$work/history/6.ssz")" -eq 1059946
 go run ./cmd/metis-node replay signed --network "$work/source" --datadir "$work/producer" --records "$work/history" --through 6 > "$work/head.json"
-node tools/genesis/register-checkpoint.mjs "$work" settlement-gloas
+node tools/genesis/register-checkpoint.mjs "$work" settlement-next
 parent_height=0
 while (( parent_height < 5 )); do
   name="parent-$parent_height"
   bash tools/da/prepare-range.sh "$work" "$name" 5 --next
-  node tools/da/accept-local.mjs "$work" "$name" gloas
+  node tools/da/accept-local.mjs "$work" "$name" next
   parent_height=$(jq -er --argjson start "$parent_height" '.height | select(. > $start and . <= 5)' "$work/$name.accepted.json")
 done
 bash tools/da/prepare-range.sh "$work" maximum 6 --none
 jq -e '.Manifest.startHeight==6 and .Manifest.endHeight==6 and (.BlobVersionedHashes|length)==9' "$work/maximum.batch.json" >/dev/null
-node tools/da/accept-local.mjs "$work" maximum gloas
+node tools/da/accept-local.mjs "$work" maximum next
 slot=$(jq -er '.slot|tonumber' "$work/maximum.accepted.json")
-node tools/genesis/register-checkpoint.mjs "$work" settlement-gloas "$((slot+4))"
-node tools/da/accepted-evidence.mjs "$work" gloas maximum
+node tools/genesis/register-checkpoint.mjs "$work" settlement-next "$((slot+4))"
+node tools/da/accepted-evidence.mjs "$work" next maximum
 METIS_ACCEPTED_ARCHIVE="$PWD/$work" go test -count=1 ./cmd/metis-da -run '^TestReplayCheckpointAcceptedOutput$'
 bash tools/da/replay-finalized.sh "$work" maximum "$work/recovered" > "$work/recovered.json"
 jq -e --slurpfile head "$work/head.json" --slurpfile accepted "$work/maximum.accepted.json" '

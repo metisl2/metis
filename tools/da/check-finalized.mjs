@@ -27,13 +27,13 @@ const contract = {
 };
 const h2 = witnessHead(work, 2);
 if (step === "prefix") {
-  const batches = [read("fulu.batch.json"), read("gloas.batch.json")];
+  const batches = [read("first.batch.json"), read("next.batch.json")];
   const evidence = { network: route.network, instance: route.instance, fromBlock: route.fromBlock };
   const accepted = await el.getTransactionReceipt({
-    hash: read("fulu.accepted.json").transactionHash,
+    hash: read("first.accepted.json").transactionHash,
   });
   evidence.acceptedBlock = Number(accepted.blockNumber);
-  evidence.publicationBlocks = read("gloas.publication.json").carriers.map((c) => c.blockNumber);
+  evidence.publicationBlocks = read("next.publication.json").carriers.map((c) => c.blockNumber);
   assert.ok(evidence.publicationBlocks.length > 0);
   assert.ok(evidence.publicationBlocks.every((n) => n < evidence.acceptedBlock));
   for (const phase of ["authenticate", "restart"]) {

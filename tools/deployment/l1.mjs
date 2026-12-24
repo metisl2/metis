@@ -1,5 +1,6 @@
 // Run from the repository root. Each directory owns one stage and its Foundry journal.
 import { bridgeSourceDomain } from "@metisl2/sdk/bridge";
+import { requireGenesisForks } from "../l1/preset.mjs";
 import { genesisConfig } from "./genesis.mjs";
 import { blobRootDomain } from "../da/blob-coverage.mjs";
 import assert from "node:assert/strict";
@@ -196,9 +197,9 @@ function proofProfile(c, version) {
 // Never populate this approval from a Registry getter or the deployment settings.
 function checkGuestHistory(guest, c, commitment) {
   assert(guest, "independent Guest history approval required");
+  requireGenesisForks(guest);
   assert.equal(guest.genesisHash, c.genesisHash, "Guest Ethereum genesis");
   assert.equal(guest.historyVersion, c.historyVersion, "Guest history version");
-  assert.equal(BigInt(guest.gloasEpoch), BigInt(c.gloasEpoch), "Guest Gloas epoch");
   assert.equal(BigInt(guest.slotsPerEpoch), BigInt(c.slotsPerEpoch), "Guest Beacon preset");
   assert.equal(guest.settlementProgramCommitment, commitment, "Guest program commitment");
 }
@@ -262,7 +263,7 @@ async function network(client, c) {
 }
 
 // A verifier release is reusable across deployments. Check the selected Registry's actual
-// fork and preset alongside its identity at the same block as the Settlement route.
+// preset alongside its identity at the same block as the Settlement route.
 async function checkHistoryRegistry(client, address, blockNumber, c, rules = c) {
   const abi = json("contracts/out/HistoryRegistry.sol/HistoryRegistry.json").abi;
   const fields = {
@@ -272,7 +273,6 @@ async function checkHistoryRegistry(client, address, blockNumber, c, rules = c) 
   if (rules)
     Object.assign(fields, {
       historyVersion: rules.historyVersion,
-      gloasEpoch: BigInt(rules.gloasEpoch),
       slotsPerEpoch: BigInt(rules.slotsPerEpoch),
     });
   for (const [functionName, expected] of Object.entries(fields)) {
@@ -476,7 +476,7 @@ function forge(dir, stage, c, url, expected, options) {
         "--sender",
         c.deployer,
         "--hardfork",
-        c.hardfork,
+        "amsterdam",
         "--no-compile",
         "--cache-path",
         cache,
@@ -514,6 +514,7 @@ export async function run(action, dir, { stage, config, url, signing = [], file 
   const planFile = join(dir, "plan.json");
   const plan = action === "plan" ? { stage, config: { ...config } } : json(planFile);
   const c = plan.config;
+  requireGenesisForks(c);
   stage = plan.stage;
   assert(["settlement", "bridge"].includes(stage), "unknown stage");
   await network(client, c);
@@ -911,6 +912,7 @@ async function historyAction(client, read, blockNumber, c, registry, approval, c
 export async function upgradeAction(client, dir, c, approval, action) {
   await network(client, c);
   const plan = json(join(dir, "plan.json"));
+  requireGenesisForks(plan.config);
   assert.equal(plan.stage, "settlement");
   const deployment = json(join(dir, "addresses.json"));
   const { Settlement, HistoryRegistry, HistoryRegistryImplementation } = deployment.contracts;
@@ -977,12 +979,12 @@ export async function upgradeAction(client, dir, c, approval, action) {
   const initial = historyVersion === plan.config.historyVersion;
   const implementation = initial ? HistoryRegistryImplementation : approval.historyImplementation;
   assert(implementation, "approved Registry implementation required");
+  requireGenesisForks(implementation);
   const rules = initial
     ? c
     : {
         ...c,
         historyVersion,
-        gloasEpoch: implementation.gloasEpoch,
         slotsPerEpoch: implementation.slotsPerEpoch,
       };
   await checkRuntime(client, implementation, blockNumber);

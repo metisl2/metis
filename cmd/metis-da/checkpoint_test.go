@@ -19,43 +19,38 @@ import (
 	"github.com/metisl2/metis/l1source/checkpoint"
 )
 
-const archiveCheckpointNetwork = "0xb82fb01d1d88019c7b2c93996cc525080bb887be3616924ed01916eda0396e1e"
-
 func TestReplayCheckpointVerify(t *testing.T) {
-	vectors := filepath.Join("..", "..", "spec", "testvectors", "checkpoint-history")
-	for _, tt := range []struct {
-		name, id, want string
-	}{
-		{"fulu", "0xd6190ee1415d645652a87c931cc4aabf22d0c017abff4273314a96a2b0c0c6f0",
-			"17 0xc96d5d5c3446dc60ade9ae16663eb2816291ee1bb3fc4aaee7362e519e46b88c"},
-		{"gloas", "0xfe986fdf6ab640d8c5e014847f6abe8322c70e8a943d050a6346ecedf3953133",
-			"140 0x22c2b11a6211031740772cddfafeff555a2cf8ad098a279664185a6b61c0be03"},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			verify := func(version, network string, extra ...string) (string, error) {
+	vectors := filepath.Join("..", "..", "spec", "testvectors", "checkpoint-history", "minimal", "window")
+	result, err := jsonfile.Read[struct{ Network, RecentID, HistoricalID, Anchor string }](filepath.Join(vectors, "result.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, id := range map[string]string{"recent": result.RecentID, "historical": result.HistoricalID} {
+		t.Run(name, func(t *testing.T) {
+			verify := func(version, network, preset string) (string, error) {
 				var out bytes.Buffer
 				cmd := daCommand()
 				cmd.SetOut(&out)
 				args := []string{"settlement", "checkpoint", "verify",
-					"--checkpoint-id", tt.id, "--gloas-epoch", "6",
+					"--checkpoint-id", id, "--preset", preset,
 					"--history-version", version, "--ethereum-genesis-hash", network,
-					"--registration", filepath.Join(vectors, tt.name+"-registration.json"),
-					filepath.Join(vectors, tt.name+"-recent.json"),
+					"--registration", filepath.Join(vectors, name+"-registration.json"),
+					filepath.Join(vectors, name+"-opening.json"),
 				}
-				cmd.SetArgs(append(args, extra...))
+				cmd.SetArgs(args)
 				err := cmd.ExecuteContext(t.Context())
 				return strings.TrimSpace(out.String()), err
 			}
-			if got, err := verify("1", archiveCheckpointNetwork); err != nil || got != tt.want {
-				t.Fatalf("verified execution anchor %q, want %q: %v", got, tt.want, err)
+			if got, err := verify("1", result.Network, "minimal"); err != nil || got != result.Anchor {
+				t.Fatalf("verified execution anchor %q, want %q: %v", got, result.Anchor, err)
 			}
-			if _, err := verify("2", archiveCheckpointNetwork); err == nil {
+			if _, err := verify("2", result.Network, "minimal"); err == nil {
 				t.Fatal("accepted different authenticated checkpoint version")
 			}
-			if _, err := verify("1", common.Hash{1}.Hex()); err == nil {
+			if _, err := verify("1", common.Hash{1}.Hex(), "minimal"); err == nil {
 				t.Fatal("accepted different Ethereum execution network")
 			}
-			if _, err := verify("1", archiveCheckpointNetwork, "--preset", "minimal"); err == nil {
+			if _, err := verify("1", result.Network, "mainnet"); err == nil {
 				t.Fatal("accepted different Registry preset")
 			}
 		})
@@ -100,7 +95,7 @@ func TestReplayCheckpointAcceptedOutput(t *testing.T) {
 		cmd.SetOut(&out)
 		cmd.SetArgs([]string{"settlement", "checkpoint", "verify-accepted",
 			"--checkpoint-id", want.Checkpoint.Hex(), "--registration", filepath.Join(proofs, want.Checkpoint.Hex()+".registration.json"),
-			"--preset", string(auth.Preset), "--gloas-epoch", strconv.FormatUint(auth.GloasEpoch, 10),
+			"--preset", string(auth.Preset),
 			"--ethereum-genesis-hash", auth.Genesis.Hex(), "--history-version", strconv.FormatUint(uint64(registered.HistoryVersion), 10),
 			"--route", filepath.Join(dir, "route.json"), "--accepted-id", want.AcceptedID.Hex(), "--accepted-evidence",
 			filepath.Join(proofs, want.AcceptedID.Hex()+"."+want.Checkpoint.Hex()+".evidence.json"),

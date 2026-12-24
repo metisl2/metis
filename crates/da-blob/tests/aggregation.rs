@@ -52,12 +52,22 @@ fn settlement_joins_distinct_children_and_one_history() -> Result<()> {
     let config: ProofConfig = serde_json::from_str(include_str!(
         "../../../spec/testvectors/da/settlement-config.json"
     ))?;
-    let registration: HistoryCheckpoint = serde_json::from_str(include_str!(
-        "../../../spec/testvectors/checkpoint-history/window/historical-registration.json"
-    ))?;
     let facts: Value = serde_json::from_str(include_str!(
         "../../../spec/testvectors/da/history-facts.json"
     ))?;
+    // This aggregation fixture models a verified registration at the
+    // last fact in the second batch. It shares the fact vector's L1.
+    let last: HistoryFact = serde_json::from_value(facts["Batches"][1]["Facts"][0].clone())?;
+    assert_eq!(last.slot, 256);
+    let registration = HistoryCheckpoint {
+        network: serde_json::from_value(facts["EthereumGenesis"].clone())?,
+        instance: B256::repeat_byte(2),
+        epoch: 8,
+        slot: last.slot,
+        block_root: last.beacon_root,
+        state_root: B256::repeat_byte(3),
+        history_version: HistoryVersion::V1,
+    };
     let manifests = backlog["Ranges"].as_array().unwrap()[..2]
         .iter()
         .map(|v| BatchManifest::decode(&hex::decode(v["Manifest"].as_str().unwrap())?))

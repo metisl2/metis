@@ -5,14 +5,14 @@ export METIS_BRIDGE_RUN="$PWD/$work"
 mkdir -p "$work/history"
 step(){ METIS_BRIDGE_STEP="${1:-}" METIS_BRIDGE_SOURCE="${2:-}" go test -count=1 ./rpc -run '^TestBridgeLiveStep$'; }
 settle(){
-  local name=$1 fork=$2 slot min=1
+  local name=$1 checkpointName=$2 slot min=1
   if [[ -f "$work/current-origin.json" ]]; then min=$(jq -er .BeaconSlot "$work/current-origin.json"); fi
-  node tools/genesis/register-checkpoint.mjs "$work" "settlement-$fork" "$min"
+  node tools/genesis/register-checkpoint.mjs "$work" "settlement-$checkpointName" "$min"
   bash tools/da/prepare-range.sh "$work" "$name" "$(jq -er .H "$work/head.json")"
-  node tools/da/accept-local.mjs "$work" "$name" "$fork"
+  node tools/da/accept-local.mjs "$work" "$name" "$checkpointName"
   slot=$(jq -er '.slot|tonumber' "$work/$name.accepted.json")
-  node tools/genesis/register-checkpoint.mjs "$work" "settlement-$fork" "$((slot+4))"
-  node tools/da/accepted-evidence.mjs "$work" "$fork" "$name"
+  node tools/genesis/register-checkpoint.mjs "$work" "settlement-$checkpointName" "$((slot+4))"
+  node tools/da/accepted-evidence.mjs "$work" "$checkpointName" "$name"
 }
 project(){
   local target=$1 count=0 target_number el exported filename block deadline remaining
@@ -48,18 +48,18 @@ project(){
   step
 }
 
-last=gloas
+last=next
 snapshot=enabled
 mode=${2:-bridge}
 if [[ $mode =~ ^(asset|eth|metis)$ ]]; then
   export METIS_BRIDGE_ASSET="$mode"
   step asset-deploy
   step asset-register
-  settle asset-bootstrap gloas
+  settle asset-bootstrap next
   step asset-prepare-l1
   project "$(jq -er .block "$work/asset-prepared.json")"
   step asset-activate-l2
-  settle asset-enabled gloas
+  settle asset-enabled next
   step asset-send-l1
   if [[ $mode == asset ]]; then
     jq -e '(.sends | map(.fee.amountWei)) == ["50545","60545"] and .fees == "111090"' "$work/asset-locked.json" >/dev/null
@@ -69,39 +69,39 @@ if [[ $mode =~ ^(asset|eth|metis)$ ]]; then
     METIS_INDEX_SEALED="$PWD/$work" go test -count=1 -v ./executor/indexer -run '^TestEthereumSealedOpening$'
   fi
   step asset-deliver-l2
-  settle asset-minted gloas
+  settle asset-minted next
   step asset-burn
   step asset-retire
   if [[ $mode == asset ]]; then
     step asset-burn-v2
   fi
-  settle asset-return gloas
+  settle asset-return next
   step asset-release
   if [[ $mode == asset ]]; then bash tools/bridge/reorg.sh "$work" asset-return; fi
   last=asset-return
   project "$(jq -er .block "$work/asset-l1-terminal.json")"
   step asset-refund-l2
-  settle asset-refunded gloas
+  settle asset-refunded next
   step asset-audit
   last=asset-refunded
   if [[ $mode == asset ]]; then count=3; else count=2; fi
   snapshot=asset-minted
 else
 step
-settle fulu fulu
+settle first first
 node tools/bridge/enable-l1-receive.mjs "$work"
 project "$(jq -er .block "$work/l1-receive.json")"
 step activate
-settle enabled fulu
-cp "$work/window/settlement-fulu.json" "$work/static-first-registration.json"
+settle enabled first
+cp "$work/window/settlement-first.json" "$work/static-first-registration.json"
 slot=$(jq -er '.registration.Slot' "$work/static-first-registration.json")
-node tools/genesis/register-checkpoint.mjs "$work" settlement-fulu "$((slot+1))"
-node tools/da/accepted-evidence.mjs "$work" fulu enabled
+node tools/genesis/register-checkpoint.mjs "$work" settlement-first "$((slot+1))"
+node tools/da/accepted-evidence.mjs "$work" first enabled
 # Different checkpoints for the same record have identical static bytes.
 # Produce a second Accepted endpoint with the same Outbox for the alternative.
 step
-settle alternate gloas
-cp "$work/window/settlement-gloas.json" "$work/static-alternate-registration.json"
+settle alternate next
+cp "$work/window/settlement-next.json" "$work/static-alternate-registration.json"
 step deliver-l1
 jq -e '(.l1Update and .l2Update) and .reduced == ["120000","1024"]' "$work/generic-limits.json" >/dev/null
 bash tools/bridge/reorg.sh "$work" alternate
@@ -109,9 +109,9 @@ project "$(jq -er .block "$work/l1-send.json")"
 bash tools/bridge/joint-spending.sh "$work"
 step claim
 step audit
-settle gloas gloas
+settle next next
 step extend-outbox
-settle static-history gloas
+settle static-history next
 step static-history-audit
 last=static-history
 count=2

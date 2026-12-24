@@ -21,9 +21,6 @@ type settlementBeaconBlock struct {
 		Message struct {
 			Slot uint64 `json:"slot,string"`
 			Body struct {
-				Payload struct {
-					BlockHash common.Hash `json:"block_hash"`
-				} `json:"execution_payload"`
 				Bid struct {
 					Message struct {
 						ParentHash common.Hash `json:"parent_block_hash"`
@@ -35,7 +32,7 @@ type settlementBeaconBlock struct {
 	}
 }
 
-func (r Reference) settlementBlock(ctx context.Context, id string, authority Authority) (settlementBeaconBlock, error) {
+func (r Reference) settlementBlock(ctx context.Context, id string) (settlementBeaconBlock, error) {
 	var block settlementBeaconBlock
 	if err := r.beacon(ctx, "/eth/v2/beacon/blocks/"+id, &block); err != nil {
 		return block, err
@@ -43,12 +40,7 @@ func (r Reference) settlementBlock(ctx context.Context, id string, authority Aut
 	if block.Optimistic == nil || *block.Optimistic {
 		return block, fmt.Errorf("%w: Beacon block is not fully executed", ErrReferencePending)
 	}
-	epoch := block.Data.Message.Slot / authority.Preset.SlotsPerEpoch()
-	want := "fulu"
-	if epoch >= authority.GloasEpoch {
-		want = "gloas"
-	}
-	if epoch < authority.FuluEpoch || !strings.EqualFold(block.Version, want) {
+	if !strings.EqualFold(block.Version, gloas) {
 		return block, errors.New("unexpected settlement Beacon fork")
 	}
 	return block, nil
@@ -69,15 +61,11 @@ func (r Reference) SettlementHead(ctx context.Context, el *ethclient.Client, aut
 		}
 		id = root
 	}
-	block, err := r.settlementBlock(ctx, id, authority)
+	block, err := r.settlementBlock(ctx, id)
 	if err != nil {
 		return nil, err
 	}
-	body := block.Data.Message.Body
-	hash := body.Payload.BlockHash
-	if strings.EqualFold(block.Version, "gloas") {
-		hash = body.Bid.Message.ParentHash
-	}
+	hash := block.Data.Message.Body.Bid.Message.ParentHash
 	if hash == (common.Hash{}) {
 		return nil, fmt.Errorf("%w: missing Beacon execution block", ErrReferencePending)
 	}
@@ -98,6 +86,9 @@ func (r Reference) SettlementHead(ctx context.Context, el *ethclient.Client, aut
 	if canonical.Hash() != hash {
 		return nil, fmt.Errorf("%w: CL and EL settlement heads differ", ErrReferencePending)
 	}
+	if err := authority.validateExecutionFork(canonical, block.Data.Message.Slot); err != nil {
+		return nil, err
+	}
 	header = canonical
 	if !safe {
 		return header, nil
@@ -117,6 +108,9 @@ func (r Reference) SettlementHead(ctx context.Context, el *ethclient.Client, aut
 	}
 	if canonical.Hash() != end.Hash() {
 		return nil, fmt.Errorf("%w: EL Safe is not canonical", ErrReferencePending)
+	}
+	if err := authority.validateExecutionFork(end, block.Data.Message.Slot); err != nil {
+		return nil, err
 	}
 	return end, nil
 }

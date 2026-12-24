@@ -2,7 +2,7 @@
 # Exercise corrupt L1 evidence and retry after a rejected replay workspace.
 set -euo pipefail
 work=$1
-name=${2:-gloas}
+name=${2:-next}
 export COMPOSE_PROJECT_NAME=${COMPOSE_PROJECT_NAME:-"metis-$(basename "$work" | tr '[:upper:].' '[:lower:]-')"}
 source tools/da/archive-fixture.sh "$work"
 accepted=$(jq -er .acceptedID "$work/$name.accepted.json")

@@ -19,38 +19,12 @@ fi
 go build -o "$work/metis-l1-fixture" ./tools/devnet/l1-history
 l1_history=("$work/metis-l1-fixture" --network "$l1/source" --l1-references "$l1/sources.json" --seed-source-anchor)
 
-if [[ ${3:-} == gloas ]]; then
-  # Sample from the first post-fork attestation; the collector verifies its proof.
-  bn=$(jq -er .bn0 "$l1/sources.json")
-  fork_slot=$(curl -fsS "$bn/eth/v1/config/spec" | jq -er '.data | (.GLOAS_FORK_EPOCH|tonumber)*(.SLOTS_PER_EPOCH|tonumber)')
-  deadline=$((SECONDS+720))
-  until curl -fsS "$bn/eth/v1/beacon/light_client/finality_update" | jq -e --argjson start "$fork_slot" \
-    '.version=="gloas" and (.data.attested_header.beacon.slot|tonumber)>=$start' >/dev/null; do
-    ((SECONDS < deadline)) || { echo "Missing Gloas finality update" >&2; exit 1; }
-    sleep 1
-  done
-fi
-
 # The finalized endpoint can change between samples. Select a pair only once
 # two distinct signed observations authenticate the same finalized block.
 first=""
 while :; do
   sample=$(mktemp -d "$work/observation.XXXXXX")
   "${l1_history[@]}" --l1-history-dir "$sample" --count 1 --output "$sample/export" > "$sample/anchor.json"
-  if [[ ${3:-} == gloas ]]; then
-    if ! jq -e '.Evidence.light.version == "gloas"' "$sample/export/000001.history.json" >/dev/null; then
-      rm -rf "$sample"
-      sleep 1
-      continue
-    fi
-    if jq -e --argjson start "$fork_slot" '(.Evidence.light.data.finalized_header.beacon.slot|tonumber) < $start' "$sample/export/000001.history.json" >/dev/null; then
-      cp "$sample/export/000001.history.json" "$out/transition.history.json"
-      rm -rf "$sample"
-      sleep 1
-      continue
-    fi
-    [[ -s "$out/transition.history.json" ]] || { echo 'Missed Fulu finalized header in Gloas response' >&2; exit 1; }
-  fi
   if [[ -n "$first" ]] && jq -e --slurpfile old "$first/anchor.json" \
     '.Finality == $old[0].Finality and .Observation != $old[0].Observation' "$sample/anchor.json" >/dev/null; then
     cp "$first/export/000001.history.json" "$out/1.history.json"
@@ -65,13 +39,11 @@ done
 "${l1_history[@]}" --l1-history-dir "$first" --count 2 --output "$first/extended"
 cp "$first/extended/000002.history.json" "$out/2.history.json"
 cp "$l1/source"/{manifest.json,authority.json,evidence.json,commitments.json,execution.l2state} "$out/"
-if [[ ${3:-} == gloas ]]; then
-  bn=$(jq -er .bn1 "$l1/sources.json")
-  slot=$(jq -er .Evidence.light.data.finalized_header.beacon.slot "$out/2.history.json")
-  curl -fsS "$bn/eth/v2/beacon/blocks/$slot" |
-    jq -e '.data.message.body.signed_execution_payload_bid.message | {slot,block_hash,parent_block_hash}' > "$out/bid.json"
-  METIS_REPLAY_HISTORY_DIR="$out" go test -count=1 ./l1source -run '^TestGloasCapture$'
-fi
+bn=$(jq -er .bn1 "$l1/sources.json")
+slot=$(jq -er .Evidence.light.data.finalized_header.beacon.slot "$out/2.history.json")
+curl -fsS "$bn/eth/v2/beacon/blocks/$slot" |
+  jq -e '.data.message.body.signed_execution_payload_bid.message | {slot,block_hash,parent_block_hash}' > "$out/bid.json"
+METIS_REPLAY_HISTORY_DIR="$out" go test -count=1 ./l1source -run '^TestGloasCapture$'
 go run ./cmd/metis-node genesis inspect records --network "$out" > "$out/genesis_state.json"
 METIS_SOURCE_HISTORY="$out/1.history.json" METIS_ALTERNATE_HISTORY="$out/1.alternate.history.json" \
   METIS_MIXED_HISTORY="$out" METIS_GENESIS_SOURCE_DIR="$out" METIS_L1_SOURCES="$l1/sources.json" \

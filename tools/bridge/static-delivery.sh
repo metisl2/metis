@@ -7,9 +7,9 @@ trap m7_stop_store EXIT
 range=${3:-enabled}
 stage="$work/static-stage"
 height=$(jq -er .height "$work/$range.accepted.json")
-fork=fulu
-if [[ $range != enabled ]]; then fork=gloas; fi
-checkpoint=$(jq -er .id "$work/window/settlement-$fork.json")
+checkpointName=first
+if [[ $range != enabled ]]; then checkpointName=next; fi
+checkpoint=$(jq -er .id "$work/window/settlement-$checkpointName.json")
 db="$work/executor-db"
 if [[ $range == static-history ]]; then db="$work/history-executor-db"; fi
 # A new ephemeral S3 bucket must use its own publication ledger on a gate retry.

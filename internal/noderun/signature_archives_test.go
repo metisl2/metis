@@ -225,12 +225,12 @@ func TestIndependentSignatureArchiveRecovery(t *testing.T) {
 	}
 }
 
-// Run with a Fulu/Gloas settlement fixture produced by tools/da. The publication
+// Run with a two-range settlement fixture produced by tools/da. The publication
 // evidence and Blob files are read-only inputs; all deletion uses fresh stores.
 func TestFinalizedArchiveMaintenance(t *testing.T) {
 	fixture := os.Getenv("METIS_RETENTION_FIXTURE")
 	if fixture == "" {
-		t.Skip("requires archived Fulu/Gloas settlement fixture")
+		t.Skip("requires archived two-range settlement fixture")
 	}
 
 	ctx := t.Context()
@@ -242,11 +242,11 @@ func TestFinalizedArchiveMaintenance(t *testing.T) {
 	if err := s.bootstrap(ctx, history, 5); err != nil {
 		t.Fatal(err)
 	}
-	tail, err := jsonfile.Read[l1sync.SettlementPublication](filepath.Join(fixture, "gloas.verified-publication.json"))
+	tail, err := jsonfile.Read[l1sync.SettlementPublication](filepath.Join(fixture, "next.verified-publication.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	evidence := filepath.Join(fixture, "publication-evidence-gloas")
+	evidence := filepath.Join(fixture, "publication-evidence-next")
 	batches, err := l1sync.VerifyPublications(ctx, s.image, route, evidence, tail.Accepted.H, tail.AcceptedID)
 	if err != nil {
 		t.Fatal(err)
@@ -284,7 +284,7 @@ func TestFinalizedArchiveMaintenance(t *testing.T) {
 		if err := os.CopyFS(filepath.Join(a.Root, "history"), os.DirFS(history)); err != nil {
 			t.Fatal(err)
 		}
-		for j, name := range []string{"fulu", "gloas"} {
+		for j, name := range []string{"first", "next"} {
 			b := batches[j].Batches[0]
 			data, err := os.ReadFile(filepath.Join(fixture, name+".blobs"))
 			if err != nil {
@@ -467,7 +467,7 @@ func checkFinalizedOverlap(t *testing.T, s *service, fixture string, publication
 		t.Cleanup(server.Close)
 		return replay.BlobSources{Beacon: []l1source.Reference{{BeaconURL: server.URL}}}
 	}
-	if err := resume(publications[:1], source("fulu", publications[0])); err != nil {
+	if err := resume(publications[:1], source("first", publications[0])); err != nil {
 		t.Fatal(err)
 	}
 	cursor := filepath.Join(dst, "genesis", "da-replay-checkpoint.json")
@@ -507,7 +507,7 @@ func checkFinalizedOverlap(t *testing.T, s *service, fixture string, publication
 	if err != nil || local.H != 3 || local.BlockID == official.BlockID {
 		t.Fatalf("expected two distinct H3 records: %v", err)
 	}
-	err = resume(publications, source("gloas", publications[1]))
+	err = resume(publications, source("next", publications[1]))
 	gap, ok := errors.AsType[*settled.Gap](err)
 	if !errors.Is(err, consensus.ErrSafetyHalt) || !ok || gap.Height != 3 || gap.BatchID != publications[1].Batches[0].BatchID {
 		t.Fatalf("expected a finalized conflict at H3: %v", err)

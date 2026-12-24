@@ -158,7 +158,7 @@ def events(row, scheme, n):
 def schedule(scenario, n):
     if scenario == "reorg":
         return [(0, 6), (6, 6), (6, 6)]
-    if scenario in ("maxproof", "missing", "frozen"):
+    if scenario in ("maxproof", "missing"):
         return [(6, 6)]
     if scenario == "sparse":
         return [(12, 6), (0, 6)]
@@ -248,7 +248,7 @@ with (
                 method = "failedCompact"
             gas = int(receipt["gasUsed"], 16)
             blob = int(receipt["blobGasUsed"], 16)
-            assert gas <= (300000 if key[0] == "osaka" else 400000)
+            assert gas <= 400000
             assert blob == item["Count"] * 131072
             canonical = key[2] != "reorg" or i == 2
             registration_gas = 8 * (320 if scheme == "A" else 256) if len(expected) == 2 else 0
@@ -288,93 +288,87 @@ with (
         return items, values
 
     paired = 0
-    for fork in ("osaka", "amsterdam"):
-        original, layout, abi = settlement("A", fork)
-        current, new_layout, new_abi = settlement("C", fork)
-        assert new_layout == layout
-        assert current == original and abi == new_abi
-        assert current["publishDACompact(bytes32,uint64,bytes32[])"] == "cd12ea18"
-        assert "d1951ee2" in current.values()
-        for upgrades in (0, 16):
-            for n in sizes:
-                scenarios = ["normal"]
-                if n == 19:
-                    scenarios.append("missing")
-                    scenarios += ["sparse", "competition"]
-                if n == 193:
-                    scenarios.append("maxproof")
-                if n in (133, 193, 255):
-                    scenarios.append("reorg")
-                for scenario in scenarios:
-                    key = (fork, upgrades, scenario, n)
-                    left, a = costs(key, "A")
-                    right, c = costs(key, "C")
-                    assert len(left) == len(right) and a["blob"] == c["blob"]
-                    for x, y in zip(left, right):
-                        assert all(
-                            x[k] == y[k]
-                            for k in [
-                                "Offset",
-                                "Count",
-                                "Hashes",
-                                "Bitmap",
-                                "Sender",
-                                "Registry",
-                                "Nonce",
-                            ]
-                        )
-                        old, new = (bytes.fromhex(row["Data"][2:]) for row in (x, y))
-                        assert old[:4] == new[:4]
-                        if old[:4].hex() == "d1951ee2":
-                            assert old[4:228] == new[4:228]
-                        else:
-                            assert old[4:36] == new[4:36]
-                        delta = proof_nodes(old) - proof_nodes(new)
-                        assert len(old) - len(new) == 32 * delta
-                        assert x["BatchID"] != y["BatchID"] and x["Root"] != y["Root"]
-                        assert events(x, "A", n) == events(y, "C", n)
-                    if scenario == "missing":
-                        continue
-                    if scenario == "reorg":
-                        for rows in (left, right):
-                            assert (
-                                rows[1]["Receipt"]["transactionHash"]
-                                == rows[2]["Receipt"]["transactionHash"]
-                            )
-                            assert (
-                                len(rows[1]["Receipt"]["logs"]) == 1
-                                and len(rows[2]["Receipt"]["logs"]) == 2
-                            )
-                    if scenario == "normal":
-                        assert int(right[-1]["Bitmap"], 16) == (1 << n) - 1
-
-                    assert a["registrationDataGas"] - c["registrationDataGas"] == 512
-                    assert a["publicationDataGas"] - c["publicationDataGas"] == 256 * c["txs"]
-                    paired += 1
-                    diff = a["total"] - c["total"]
-                    summary.writerow(
-                        [
-                            *key,
-                            *a.values(),
-                            *c.values(),
-                            diff,
-                            round(100 * diff / a["total"], 4),
+    fork = "amsterdam"
+    original, layout, abi = settlement("A", fork)
+    current, new_layout, new_abi = settlement("C", fork)
+    assert new_layout == layout
+    assert current == original and abi == new_abi
+    assert current["publishDACompact(bytes32,uint64,bytes32[])"] == "cd12ea18"
+    assert "d1951ee2" in current.values()
+    for upgrades in (0, 16):
+        for n in sizes:
+            scenarios = ["normal"]
+            if n == 19:
+                scenarios.append("missing")
+                scenarios += ["sparse", "competition"]
+            if n == 193:
+                scenarios.append("maxproof")
+            if n in (133, 193, 255):
+                scenarios.append("reorg")
+            for scenario in scenarios:
+                key = (fork, upgrades, scenario, n)
+                left, a = costs(key, "A")
+                right, c = costs(key, "C")
+                assert len(left) == len(right) and a["blob"] == c["blob"]
+                for x, y in zip(left, right):
+                    assert all(
+                        x[k] == y[k]
+                        for k in [
+                            "Offset",
+                            "Count",
+                            "Hashes",
+                            "Bitmap",
+                            "Sender",
+                            "Registry",
+                            "Nonce",
                         ]
                     )
+                    old, new = (bytes.fromhex(row["Data"][2:]) for row in (x, y))
+                    assert old[:4] == new[:4]
+                    if old[:4].hex() == "d1951ee2":
+                        assert old[4:228] == new[4:228]
+                    else:
+                        assert old[4:36] == new[4:36]
+                    delta = proof_nodes(old) - proof_nodes(new)
+                    assert len(old) - len(new) == 32 * delta
+                    assert x["BatchID"] != y["BatchID"] and x["Root"] != y["Root"]
+                    assert events(x, "A", n) == events(y, "C", n)
+                if scenario == "missing":
+                    continue
+                if scenario == "reorg":
+                    for rows in (left, right):
+                        assert (
+                            rows[1]["Receipt"]["transactionHash"]
+                            == rows[2]["Receipt"]["transactionHash"]
+                        )
+                        assert (
+                            len(rows[1]["Receipt"]["logs"]) == 1
+                            and len(rows[2]["Receipt"]["logs"]) == 2
+                        )
+                if scenario == "normal":
+                    assert int(right[-1]["Bitmap"], 16) == (1 << n) - 1
 
-    assert paired == 120
-    for scheme in "AC":
-        for n in (193, 255):
-            costs(("amsterdam", 16, "frozen", n), scheme)
+                assert a["registrationDataGas"] - c["registrationDataGas"] == 512
+                assert a["publicationDataGas"] - c["publicationDataGas"] == 256 * c["txs"]
+                paired += 1
+                diff = a["total"] - c["total"]
+                summary.writerow(
+                    [
+                        *key,
+                        *a.values(),
+                        *c.values(),
+                        diff,
+                        round(100 * diff / a["total"], 4),
+                    ]
+                )
 
-# These executions are recovery checks, excluded from the paired cost totals.
+    assert paired == 60
+
+# Compare the exact same signed continuation before and after orphaning its registration.
 for scheme in "AC":
-    for n in (193, 255):
-        original = json.loads(
-            Path(f"receipts/osaka-16-reorg-{n}-{scheme}.json").read_text()
-        )[1]
-        (retry,) = json.loads(
-            Path(f"receipts/amsterdam-16-frozen-{n}-{scheme}.json").read_text()
+    for n in (133, 193, 255):
+        _, original, retry = json.loads(
+            Path(f"receipts/amsterdam-16-reorg-{n}-{scheme}.json").read_text()
         )
         before, after = original["Receipt"], retry["Receipt"]
         assert before["transactionHash"] == after["transactionHash"]
@@ -388,7 +382,7 @@ for scheme in "AC":
             original[k] == retry[k]
             for k in ["Offset", "Count", "Hashes", "Data", "BatchID", "Registry", "Root", "Proof", "Nonce", "Sender"]
         )
-        assert int(after["gasUsed"], 16) <= 300000
+        assert int(after["gasUsed"], 16) <= 400000
         print(
             f"{scheme} Frozen N={n}: {int(before['gasUsed'], 16)} -> {int(after['gasUsed'], 16)}"
         )

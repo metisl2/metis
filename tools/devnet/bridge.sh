@@ -59,7 +59,7 @@ if [[ ! -f "$work/network/consensus/genesis.ssz" ]]; then
   if [[ ! -x "$generator" && -z ${ETHGEN:-} ]]; then
     mkdir -p .local/bin; GOBIN="$PWD/.local/bin" go install github.com/islishude/eth-genesis-generator/cmd/ethgen@v0.0.3
   fi
-  "$generator" init --preset-base minimal --out "$work" --chain-id 754157 --validator-count 64 --fork fulu --fork-epoch gloas=16 --execution-contracts system,utils --consensus-param SLOT_DURATION_MS=2000 --prefund 0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266=100000000000000000000
+  "$generator" init --preset-base minimal --out "$work" --chain-id 754157 --validator-count 64 --fork gloas --execution-contracts system,utils --consensus-param SLOT_DURATION_MS=3000 --prefund 0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266=100000000000000000000
   "$generator" generate --config "$work/genesis.yaml" --out "$work/network"
   (umask 077; openssl rand -hex 32 > "$work/jwt")
 fi
@@ -68,6 +68,22 @@ if [[ -s "$work/beacon-resume.json" ]] && [[ $(docker inspect -f '{{.State.Runni
   bash tools/l1/up.sh
 elif [[ ! -s "$work/sources.json" ]] || ! curl -fsS --max-time 2 "$(jq -r .bn0 "$work/sources.json")/eth/v1/beacon/genesis" >/dev/null; then
   bash tools/l1/up.sh
+else
+  # A running L1 skips the startup checks in up.sh.
+  source tools/l1/prysm-preset.sh
+fi
+# A revalidated pre-shutdown tip alone does not show that Prysm resumed
+# proposing. Both execution clients must have installed a new block.
+if [[ -s "$work/beacon-resume.json" ]]; then
+  previous=$(jq -er '.envelope.signed_execution_payload_envelope.message.payload.block_number | tonumber' "$work/beacon-resume.json")
+  deadline=$((SECONDS+120))
+  for pair in el0 el1; do
+    rpc=$(jq -er ".$pair" "$work/sources.json")
+    until height=$(cast block-number --rpc-url "$rpc") && (( height > previous )); do
+      ((SECONDS < deadline)) || { echo "$pair did not advance beyond Ethereum block $previous after restart" >&2; exit 1; }
+      sleep 2
+    done
+  done
 fi
 if [[ ! -s "$work/bridge.json" ]]; then
   bash tools/l1/capture.sh "$work"

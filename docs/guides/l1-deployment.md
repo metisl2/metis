@@ -4,12 +4,11 @@ Run the commands from the repository root with the locked dependencies installed
 
 ## Settlement
 
-Prepare the approved fresh Genesis directory as described in [Genesis and Local Ethereum L1](genesis-and-l1.md). Save the following settings as `settlement.json`, substituting approved values for the placeholders. Select the hardfork active on the target L1 for simulation. The code deployed comes from the repository's pinned Solidity build.
+Prepare the approved fresh Genesis directory as described in [Genesis and Local Ethereum L1](genesis-and-l1.md). Save the following settings as `settlement.json`, substituting approved values for the placeholders. Deployment simulations use Amsterdam. Verify that the target L1 activated Amsterdam and Gloas at genesis. The code deployed comes from the repository's pinned Solidity build.
 
 ```json
 {
   "genesisDirectory": "network",
-  "hardfork": "osaka",
   "deployer": "<signing address>",
   "nonce": 0,
   "owner": "<L1 business owner>",
@@ -24,7 +23,6 @@ Prepare the approved fresh Genesis directory as described in [Genesis and Local 
   "guestHistory": {
     "genesisHash": "<Ethereum execution genesis hash>",
     "historyVersion": 1,
-    "gloasEpoch": "<approved decimal epoch>",
     "slotsPerEpoch": 32,
     "settlementProgramCommitment": "<approved bytes32>"
   },
@@ -49,9 +47,9 @@ The verifier release approves the proof program and the 256-byte `ProofConfigHas
 
 Here `D(label)` is the Keccak-256 digest of the label bytes. Each `uint32` occupies the final four bytes of its word, big-endian, after 28 zero bytes. Compute Keccak-256 of the entire ABI preimage. Changing the network, deployer nonce, Registry parameters or activation time leaves this hash unchanged for the same versions and program. Check the adapter address, runtime hash and `proofConfigHash()` against the approved release. Compare the initial schedule prefix independently and add both approved values as `proofConfigHash` and `scheduleCommitment` in `settlement.json`. The [real proof gate](../release.md#release-gates) precedes target deployment.
 
-Obtain `guestHistory` from a separate review of the exact Guest release. It must bind the same program commitment and the approved rules for the Ethereum execution genesis and history version. Compare these inputs to the selected Registry, Gloas activation epoch and Beacon preset. Use 8 slots per epoch for minimal or 32 for mainnet. Copying Registry getters into this approval would defeat the comparison. Recheck the deployment and Guest rules whenever either changes.
+Obtain `guestHistory` from a separate review of the exact Guest release. It must bind the same program commitment and the approved rules for the Ethereum execution genesis and history version. Compare these inputs to the selected Registry and Beacon preset. Use 8 slots per epoch for minimal or 32 for mainnet. Copying Registry getters into this approval would defeat the comparison. Recheck the deployment and Guest rules whenever either changes.
 
-The 896-byte public values bind the network, Settlement instance, proof configuration, schedule prefix, ordered Batch commitment, folded replay, range publication commitment and checkpoint ID separately. Parent and post anchors start at offsets 256 and 576. The checkpoint ID covers eight static ABI words in order, from `D("METIS_HISTORY_CHECKPOINT_V1")` through Ethereum execution genesis, Registry instance, finalized epoch and slot, Beacon block and state roots, and history version. The final word at `[224,256)` is a zero-padded big-endian `uint32`. The history rules independently fix the Beacon preset and fork schedule.
+The 896-byte public values bind the network, Settlement instance, proof configuration, schedule prefix, ordered Batch commitment, folded replay, range publication commitment and checkpoint ID separately. Parent and post anchors start at offsets 256 and 576. The checkpoint ID covers eight static ABI words in order, from `D("METIS_HISTORY_CHECKPOINT_V1")` through Ethereum execution genesis, Registry instance, finalized epoch and slot, Beacon block and state roots, and history version. The final word at `[224,256)` is a zero-padded big-endian `uint32`. The history rules independently fix the Beacon preset. Deployment simulation uses Amsterdam. Use a fresh chain with Amsterdam active on block 0 and Gloas active in epoch 0. Remove the old activation and simulation selectors before creating a new plan.
 
 For a target release, perform the [registered schedule comparison](genesis-and-l1.md#check-the-protocol-schedule) before approving the plan. The initial Registry implementation reports `historyVersion() == 1`. The planner reads the four Genesis commitments, initial protocol version and approved timestamp schedule, predicts the Registry proxy and computes the [three commitments](../design/contracts/settlement.md#72-production-configuration-binding). Supply the independently approved hashes above. The client registration supplies the versions and activation times. A V1 deployment can have an empty upgrade list. A bridgeless Genesis supports settlement alone.
 
@@ -61,7 +59,7 @@ go run ./cmd/metis-node genesis inspect protocol-schedule --network network
 node tools/deployment/l1.mjs plan settlement settlement.json build/deployment/settlement
 jq '{contracts, genesisBindings, ownerActions,
      approvedInputs: (.config | {network, genesisHash, historyInstance,
-       gloasEpoch, slotsPerEpoch, initialProtocolVersion, upgradeTimestamps,
+       slotsPerEpoch, initialProtocolVersion, upgradeTimestamps,
        upgradeVersions, historyVersion, scheduleCommitment,
        settlementProgramCommitment, proofConfigHash, guestHistory, anchor})}' \
   build/deployment/settlement/plan.json
@@ -145,12 +143,12 @@ Split publication and settlement at every activation by L2 execution time, inclu
 
 ## Upgrade the History Registry
 
-An Ethereum history rule change can proceed independently of the Metis schedule. Review the new history version against the Ethereum execution genesis, Gloas epoch, Beacon preset and all corresponding Guest releases. Deploy the approved compatible implementation with the same Ethereum genesis and Registry instance. For example, use the approved signer and constructor inputs for H2.
+An Ethereum history rule change can proceed independently of the Metis schedule. Review the new history version against the Ethereum execution genesis, Beacon preset and all corresponding Guest releases. Deploy the approved compatible implementation with the same Ethereum genesis and Registry instance. For example, use the approved signer and constructor inputs for H2.
 
 ```sh
 forge create --root contracts --rpc-url "$L1_RPC_URL" --account metis-deployer --broadcast \
   contracts/l1/HistoryRegistry.sol:HistoryRegistry \
-  --constructor-args "$GENESIS_HASH" "$HISTORY_INSTANCE" "$GLOAS_EPOCH" "$SLOTS_PER_EPOCH" 2
+  --constructor-args "$GENESIS_HASH" "$HISTORY_INSTANCE" "$SLOTS_PER_EPOCH" 2
 ```
 
 Pin the resulting address and independently checked runtime hash. Add these fields to each H2 proof approval and to `history.json`, copied from the original `settlement.json`.
@@ -161,7 +159,6 @@ Pin the resulting address and independently checked runtime hash. Add these fiel
   "historyImplementation": {
     "address": "<reviewed implementation>",
     "codeHash": "<reviewed runtime keccak256>",
-    "gloasEpoch": "<approved decimal epoch>",
     "slotsPerEpoch": 32
   }
 }
@@ -195,7 +192,7 @@ Require `ProofConfigDisabled`, the retained verifier and versions, and `enabled 
 
 A fresh Genesis with a bridge pins the Settlement, HistoryRegistry, Hub, Dispatcher, Escrow and METIS identities. Prepare a new instance with these circular dependencies in four steps.
 
-1. Start a disposable `anvil --fork-url "$L1_RPC_URL" --fork-block-number "$BLOCK" --chain-id "$L1_CHAIN_ID"` at the deployment starting state. Point `L1_RPC_URL` to this fork. Prepare a candidate manifest containing the intended GenericBridge parameters, including `L1OutboxInstanceID`, `L2OutboxInstanceID`, `L1BridgeVersion` and `L2BridgeVersion`, and the same initial protocol version, L2 chain ID and network instance as the preliminary fresh package. Add `candidateManifest` pointing to it in both stage settings. This rehearsal can use the preliminary L2 runtime hashes because the final L2 hashes are initializer storage on L1.
+1. Start a disposable `anvil --hardfork amsterdam --fork-url "$L1_RPC_URL" --fork-block-number "$BLOCK" --chain-id "$L1_CHAIN_ID"` at the deployment starting state. Point `L1_RPC_URL` to this fork. Prepare a candidate manifest containing the intended GenericBridge parameters, including `L1OutboxInstanceID`, `L2OutboxInstanceID`, `L1BridgeVersion` and `L2BridgeVersion`, and the same initial protocol version, L2 chain ID and network instance as the preliminary fresh package. Add `candidateManifest` pointing to it in both stage settings. This rehearsal can use the preliminary L2 runtime hashes because the final L2 hashes are initializer storage on L1.
 2. Plan and broadcast settlement on the fork. Execute any separate owner grants there. Set `settlementDirectory` to the verified fork deployment and use the ensuing deployer nonce for the bridge plan. Preserve the same order of transactions by that deployer on the target. The bridge plan only needs simulation to produce its Genesis bindings.
 3. Merge the two plans into the candidate manifest in a fresh network directory containing the approved authority and evidence. Generate the execution allocation from the matching precompiled contracts and review the new commitments.
 
@@ -216,7 +213,6 @@ The Hub proxy initializer takes the business Owner, Epoch capacity, both initial
 {
   "genesisDirectory": "network",
   "settlementDirectory": "build/deployment/settlement",
-  "hardfork": "osaka",
   "deployer": "<signing address>",
   "nonce": 0,
   "owner": "<L1 bridge business owner>",
@@ -257,7 +253,7 @@ node tools/deployment/l1.mjs export build/deployment/bridge \
   "build/deployment/bridge/broadcast/DeployL1.s.sol/$L1_CHAIN_ID/bridge-latest.json"
 ```
 
-For local acceptance, `bash tools/deployment/check.sh` exercises the deployment, exporter, proof approvals and retirement, protocol appends and Registry upgrade on Anvil. Inspect `build/l1-deployment.*/governance-receipts.json` for the calls and receipts. Run `bash tools/da/benchmark-coverage.sh` for signed Blob publication and development acceptance costs. Its `build/da-coverage-benchmark.*/range-64.json` contains the registration, 64 publication receipts, ordered Blob hashes, public values, calldata and final receipt. This case rebuilds Batches from the signed normal history, seeds Anvil's EIP-4788 observation and uses the captured Fulu branch with a 32-byte development proof. It measures L1 execution and excludes production Guest and aggregation costs.
+For local acceptance, `bash tools/deployment/check.sh` exercises the deployment, exporter, proof approvals and retirement, protocol appends and Registry upgrade on Anvil. Inspect `build/l1-deployment.*/governance-receipts.json` for the calls and receipts. Run `bash tools/da/benchmark-coverage.sh` for signed Blob publication and development acceptance costs. Its `build/da-coverage-benchmark.*/range-64.json` contains the registration, 64 publication receipts, ordered Blob hashes, public values, calldata and final receipt. This case rebuilds Batches from the signed normal history, seeds Anvil's EIP-4788 observation and uses the captured Gloas branch with a 32-byte development proof. It measures L1 execution and excludes production Guest and aggregation costs.
 
 A completed journal re-exports the original deployment at its receipt blocks. Compare the original hashes and the latest Owner settings separately. Never resubmit initialization or replay a price update to recreate the original settings. For a persistent bridge ceremony retain each numbered `.tx` and each stage's `.signed.json` with the same work directory and chain pair. If L1 registration was confirmed before the Metis list was saved, resume the same stage in order. Verify the stored chain, sender, destination, calldata, value and mined receipt before reusing it. Once the Metis signatures exist, resume those transactions. Stop on a mismatch and reconcile the journal.
 

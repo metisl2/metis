@@ -1,4 +1,4 @@
-// Export the Fulu H1–H2 fixture only after finalized replay has authenticated the two ranges.
+// Export the Gloas H1–H2 fixture only after finalized replay has authenticated the two ranges.
 import assert from "node:assert/strict";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -14,14 +14,14 @@ const work = process.argv[2];
 const read = (file) => readFileSync(join(work, file));
 const json = (file) => parseProtocolJSON(read(file));
 const abi = JSON.parse(readFileSync("contracts/out/L1Settlement.sol/L1Settlement.json")).abi;
-const evidence = "publication-evidence-gloas/";
+const evidence = "publication-evidence-next/";
 const { Ranges } = json(evidence + "publications.json");
 const route = json("route.json");
 const recovered = json("recovered.json");
 assert.equal(recovered.Gap ?? null, null);
 assert.deepEqual(recovered.CommonHead, json("head.json"));
 assert.equal(recovered.VerifiedThrough, 5);
-assert.equal(recovered.TargetAcceptedID, json("gloas.accepted.json").acceptedID);
+assert.equal(recovered.TargetAcceptedID, json("next.accepted.json").acceptedID);
 assert.equal(Ranges.length, 2);
 
 function transaction(log) {
@@ -115,27 +115,27 @@ function verifyRange(name) {
   };
 }
 
-const fulu = verifyRange("fulu");
-verifyRange("gloas");
-const { Prepared } = fulu;
+const first = verifyRange("first");
+verifyRange("next");
+const { Prepared } = first;
 
 assert.equal(Prepared.Manifest.startHeight, 1);
 assert.equal(Prepared.Manifest.endHeight, 2);
 
-const stream = unpackBlob(read("fulu.blobs"), Prepared.Manifest.encodedLength);
+const stream = unpackBlob(read("first.blobs"), Prepared.Manifest.encodedLength);
 const vector = {
-  manifest: fulu.manifest,
+  manifest: first.manifest,
   stream: toHex(stream),
   batchID: Prepared.ID,
   blobVersionedHashes: Prepared.BlobVersionedHashes,
-  batchCommitment: fulu.batchCommitment,
-  replayCommitment: fulu.replayCommitment,
-  range: fulu.range,
-  rangePublicationCommitment: fulu.rangePublicationCommitment,
-  calldata: fulu.calldata,
-  historyCheckpoint: fulu.historyCheckpoint,
-  registeredHistoryVersion: fulu.registeredHistoryVersion,
-  publicValues: fulu.publicValues,
-  acceptedID: fulu.acceptedID,
+  batchCommitment: first.batchCommitment,
+  replayCommitment: first.replayCommitment,
+  range: first.range,
+  rangePublicationCommitment: first.rangePublicationCommitment,
+  calldata: first.calldata,
+  historyCheckpoint: first.historyCheckpoint,
+  registeredHistoryVersion: first.registeredHistoryVersion,
+  publicValues: first.publicValues,
+  acceptedID: first.acceptedID,
 };
 writeFileSync(join(work, "accepted-range.json"), stringifyProtocolJSON(vector) + "\n");

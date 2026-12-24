@@ -26,7 +26,7 @@ const root = mkdtempSync(join(tmpdir(), "metis-node-"));
 const binary = resolve("build/metis-node");
 const fixture = join(root, "source");
 const trusted = join(root, "trusted");
-const basePort = Number(process.env.METIS_RECOVERY_BASE_PORT ?? 25100);
+const basePort = Number(process.env.METIS_RECOVERY_BASE_PORT ?? 25400);
 const nodes = new Map();
 const read = (path) => JSON.parse(readFileSync(path));
 const command = (name, action, ...args) =>

@@ -13,10 +13,10 @@ if [[ ${METIS_BRIDGE_ASSET:-} == metis && $anchor == asset-minted ]]; then
   METIS_SOLVENCY_ARCHIVE="$PWD/$run/archive" go test -count=1 ./rpc -run '^TestArchivedMETISSolvency$'
 fi
 accepted=$(jq -er .acceptedID "$work/$anchor.accepted.json")
-cpid=$(jq -er .id "$work/window/settlement-gloas.json")
+cpid=$(jq -er .id "$work/window/settlement-next.json")
 evidence="$work/accepted-finality"
-# Re-authenticate the historical Fulu record under the Gloas registry checkpoint.
-node tools/da/accepted-evidence.mjs "$work" gloas "$anchor"
+# Re-authenticate the earlier record under the Gloas registry checkpoint.
+node tools/da/accepted-evidence.mjs "$work" next "$anchor"
 version=$(jq -er .HistoryVersion "$evidence/$cpid.registration.json")
 trust=(--route "$work/route.json" --history-version "$version" --checkpoint-id "$cpid" --accepted-id "$accepted")
 full=(--history.mode full --network "$work/source" --listen /ip4/127.0.0.1/udp/0/quic-v1)

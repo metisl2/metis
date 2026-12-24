@@ -143,7 +143,7 @@ func TestCurrentReplayRange(t *testing.T) {
 	proofConfigHash := common.HexToHash("0xd6c75ceda28d17313fba0081020f917a89a05faea32e7e55cc16bc87cd62c6e8")
 	schedule := crypto.Keccak256Hash(crypto.Keccak256([]byte("METIS_SOURCE_PROFILE_SCHEDULE_V1")),
 		common.LeftPadBytes([]byte{1}, 32), common.LeftPadBytes([]byte{96}, 32), make([]byte, 32))
-	checkpoint := common.HexToHash("0x2e7ccdc71a4cdb755c784de8e211eb6cf5eb1cbcf2073c6b3bf51f634495997e")
+	checkpoint := common.HexToHash("0x62a900fdbfdd8e5976f6b4672ee91c730548d1ac28cc399cf5f17961a4443810")
 	// Independently encode a one-element list and the canonical dynamic
 	// bitmap array. The array offset is three words, then length and value.
 	one := common.LeftPadBytes([]byte{1}, 32)

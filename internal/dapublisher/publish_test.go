@@ -483,10 +483,9 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 	if err = txmanager.Initialize(ctx, dir, domain, client, v); err != nil {
 		t.Fatal(err)
 	}
-	// Start on Osaka. The fork-boundary cases schedule Amsterdam explicitly.
-	osaka := *params.AllDevChainProtocolChanges
-	osaka.AmsterdamTime, osaka.BogotaTime = nil, nil
-	view := settlementView{Chain: &osaka, Head: header, Network: common.Hash{17}}
+	chainConfig := *params.AllDevChainProtocolChanges
+	chainConfig.AmsterdamTime, chainConfig.BogotaTime = new(uint64), nil
+	view := settlementView{Chain: &chainConfig, Head: header, Network: common.Hash{17}}
 	view.Address, view.ChainID, view.GenesisHash = to, chain.String(), header.Hash()
 	view.Instance = common.Hash{17}
 	view.ProxyCodeHash = crypto.Keccak256Hash([]byte{7})
@@ -1134,35 +1133,10 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 				t.Fatal("reserved revoked spend", e)
 			}
 		})
-		t.Run("scheduled Amsterdam reserve", func(t *testing.T) {
+		t.Run("retry frozen publication on a new head", func(t *testing.T) {
 			a, p := newAccount(t)
 			a.operation.Action, a.task.Nonce, a.Prepared = "", nil, prepared
-			cfg := *a.view.Chain
-			activation := header.Time + 12
-			cfg.AmsterdamTime = &activation
-			a.view.Chain = &cfg
-			p.GasLimit = 300_000
-			approve(t, a, p)
-			a.archive = denyArchive
-			if e := a.sendPosition(ctx, nonce, txmanager.Record{}); e == nil || !strings.Contains(e.Error(), "below registration reserve 400000") {
-				t.Fatal("froze insufficient gas", e)
-			}
-			if _, e := a.manager.Record(nonce); !errors.Is(e, pebble.ErrNotFound) {
-				t.Fatal("reserved insufficient gas", e)
-			}
 			p.GasLimit = 400_000
-			approve(t, a, p)
-			if e := a.sendPosition(ctx, nonce, txmanager.Record{}); !errors.Is(e, txmanager.ErrArchive) {
-				t.Fatal(e)
-			}
-		})
-		t.Run("Amsterdam announced after freeze", func(t *testing.T) {
-			a, p := newAccount(t)
-			a.operation.Action, a.task.Nonce, a.Prepared = "", nil, prepared
-			cfg := *a.view.Chain
-			cfg.AmsterdamTime = nil
-			a.view.Chain = &cfg
-			p.GasLimit = 300_000
 			approve(t, a, p)
 			a.archive = denyArchive
 			if e := a.sendPosition(ctx, nonce, txmanager.Record{}); !errors.Is(e, txmanager.ErrArchive) {
@@ -1175,7 +1149,6 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 			saved := r.Versions[0]
 			next := types.CopyHeader(header)
 			next.ParentHash, next.Number, next.Time = header.Hash(), big.NewInt(11), header.Time+12
-			cfg.AmsterdamTime = &next.Time
 			a.view.Head = next
 			defer func() { backend.head = nil; backend.accept = false; backend.revoked = false }()
 			backend.head, backend.accept = next, true
@@ -1193,15 +1166,12 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 			}
 			backend.revoked = false
 			if e = replay("retry"); e != nil || backend.broadcasts != before+1 || !bytes.Equal(backend.raw, saved.Raw) {
-				t.Fatal("failed frozen fork replay", e)
+				t.Fatal("failed frozen publication replay", e)
 			}
 		})
 		t.Run("block limit falls before broadcast", func(t *testing.T) {
 			a, p := newAccount(t)
 			a.operation.Action, a.task.Nonce, a.Prepared = "", nil, prepared
-			cfg := *a.view.Chain
-			cfg.AmsterdamTime = new(uint64)
-			a.view.Chain = &cfg
 			p.GasLimit = header.GasLimit
 			approve(t, a, p)
 			before := backend.broadcasts
@@ -1222,28 +1192,19 @@ func TestWinningPublicationVersionAfterRestart(t *testing.T) {
 		for _, tc := range []struct {
 			name      string
 			gas       uint64
-			amsterdam bool
 			rejection string
 		}{
-			{"below intrinsic", params.TxGas - 1, false, core.ErrIntrinsicGas.Error()},
-			{"below estimate", 49_999, false, "estimated gas 50000 exceeds publication gas limit 49999"},
-			{"exact estimate below reserve", 50_000, false, "below registration reserve"},
-			{"minimum Osaka reserve", 300_000, false, ""},
-			{"below Amsterdam reserve", 399_999, true, "below registration reserve"},
-			{"minimum Amsterdam reserve", 400_000, true, ""},
-			{"Osaka cap", params.MaxTxGas, false, ""},
-			{"above Osaka cap", params.MaxTxGas + 1, false, core.ErrGasLimitTooHigh.Error()},
-			{"Amsterdam block limit", header.GasLimit, true, ""},
-			{"above block limit", header.GasLimit + 1, true, txpool.ErrGasLimit.Error()},
+			{"below calldata floor", params.TxGas - 1, core.ErrFloorDataGas.Error()},
+			{"below estimate", 49_999, "estimated gas 50000 exceeds publication gas limit 49999"},
+			{"exact estimate below reserve", 50_000, "below registration reserve"},
+			{"below Amsterdam reserve", 399_999, "below registration reserve"},
+			{"minimum Amsterdam reserve", 400_000, ""},
+			{"Amsterdam block limit", header.GasLimit, ""},
+			{"above block limit", header.GasLimit + 1, txpool.ErrGasLimit.Error()},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				a, p := newAccount(t)
 				a.operation.Action, a.task.Nonce, a.Prepared = "", nil, prepared
-				if tc.amsterdam {
-					cfg := *a.view.Chain
-					cfg.AmsterdamTime = new(uint64)
-					a.view.Chain = &cfg
-				}
 				p.GasLimit = tc.gas
 				approve(t, a, p)
 				a.archive = denyArchive

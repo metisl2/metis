@@ -19,7 +19,7 @@ export async function withWalletFork(archive, block, chainID, check) {
       "--chain-id",
       String(chainID),
       "--hardfork",
-      "osaka",
+      "amsterdam",
       "--no-storage-caching",
     ],
     { stdio: ["ignore", "pipe", "inherit"] },

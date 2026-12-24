@@ -90,14 +90,14 @@ func (s *Sync) Close() error { return s.db.Close() }
 func (s *Sync) restore() error {
 	const approval = "route"
 	// Finalized rows are published before the first L1 poll. Even with the
-	// same Genesis and Registry route, a changed H1 fork schedule would
+	// same Genesis and Registry route, a changed Beacon preset would
 	// reinterpret earlier registrations. Pin the approved H1 rules here.
 	// Independently approved later versions do not change those rules.
 	type indexIdentity struct {
 		settlementview.Identity
-		GloasEpoch, SlotsPerEpoch uint64
+		SlotsPerEpoch uint64
 	}
-	want := indexIdentity{s.route.Identity, s.authority.GloasEpoch, s.authority.Preset.SlotsPerEpoch()}
+	want := indexIdentity{s.route.Identity, s.authority.Preset.SlotsPerEpoch()}
 	key := []byte(approval)
 	has, err := s.db.Has(key)
 	if err != nil {

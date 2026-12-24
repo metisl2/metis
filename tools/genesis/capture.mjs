@@ -5,11 +5,11 @@ import { readFile, writeFile, mkdtemp, rm, link, copyFile } from "node:fs/promis
 import { dirname, join } from "node:path";
 import { execFileSync } from "node:child_process";
 
-const [authority, beacon, execution, referenceBeacon, referenceExecution, output] =
+const [authority, beacon, execution, referenceBeacon, referenceExecution, output, referenceOutput] =
   process.argv.slice(2);
 if (!output)
   throw Error(
-    "usage: node tools/genesis/capture.mjs AUTHORITY BEACON EL REFERENCE_BEACON REFERENCE_EL OUTPUT",
+    "usage: node tools/genesis/capture.mjs AUTHORITY BEACON EL REFERENCE_BEACON REFERENCE_EL OUTPUT [REFERENCE_OUTPUT]",
   );
 for (const [source, reference] of [
   [beacon, referenceBeacon],
@@ -48,6 +48,8 @@ const preset = beaconPreset(auth.preset);
 for (const url of [beacon, referenceBeacon]) {
   const { data: spec } = await json(url + "/eth/v1/config/spec");
   if (
+    spec.GLOAS_FORK_EPOCH !== "0" ||
+    spec.GLOAS_FORK_VERSION !== auth.lightClient.ForkVersion ||
     spec.PRESET_BASE !== (auth.preset ?? "mainnet") ||
     Number(spec.SYNC_COMMITTEE_SIZE) !== preset.committeeSize ||
     Number(spec.SLOTS_PER_EPOCH) !== preset.slotsPerEpoch ||
@@ -66,8 +68,8 @@ const base = beacon + "/eth/v1/beacon/light_client/";
 const bootstrap = await json(base + "bootstrap/" + auth.lightClient.Checkpoint);
 const light = await json(base + "finality_update");
 const finalized = light.data.finalized_header;
-const target =
-  light.version === "gloas" ? finalized.execution_block_hash : finalized.execution.block_hash;
+if (light.version !== "gloas") throw Error("Gloas finality required");
+const target = finalized.execution_block_hash;
 const header = await rpc(execution, "eth_getBlockByHash", [target, false]);
 const reference = await rpc(referenceExecution, "eth_getBlockByNumber", [header.number, false]);
 const checkpoint = await json(referenceBeacon + "/eth/v1/beacon/headers/" + finalized.beacon.slot);
@@ -109,6 +111,15 @@ try {
   execFileSync("go", ["run", "./cmd/metis-node", "genesis", "authenticate", "--network", stage], {
     stdio: "inherit",
   });
+  if (referenceOutput) {
+    const observed = {
+      beaconRoot: checkpoint.data.root,
+      beaconSlot: Number(checkpoint.data.header.message.slot),
+      executionHash: reference.hash,
+      executionNumber: Number(reference.number),
+    };
+    await writeFile(referenceOutput, JSON.stringify(observed, null, 2) + "\n");
+  }
   await link(file, output);
 } finally {
   await rm(stage, { recursive: true, force: true });

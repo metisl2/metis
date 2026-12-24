@@ -57,7 +57,6 @@ const route = {
 // These approval checks concern the deployment only. Each range below
 // selects its own rules by the proven checkpoint version.
 const initial = historyRules(auth, route.genesisHash, config.historyVersion);
-assert.equal(initial.gloasEpoch, BigInt(config.gloasEpoch));
 assert.equal(initial.slotsPerEpoch, config.slotsPerEpoch);
 const live = json("route.json");
 for (const field of ["address", "registry"])
@@ -72,7 +71,7 @@ if (capacity) {
   const first = [1, firstHeight, Number(firstBlobs)];
   const next = [firstHeight + 1, firstHeight + 1, 1];
   assert.equal(tail.height, firstHeight + 1);
-  if (!multi) expected.push({ name: "gloas", batches: [first] });
+  if (!multi) expected.push({ name: "next", batches: [first] });
   expected.push({ name: last, batches: multi ? [first, next] : [next] });
   for (let h = 1; h <= tail.height; h++) {
     for (const suffix of ["ssz", "witness.rlp", "header.rlp"]) files.push(`history/${h}.${suffix}`);

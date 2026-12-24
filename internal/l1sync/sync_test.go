@@ -66,10 +66,7 @@ func (p *testL1Pair) endpoints(t *testing.T) (l1source.Reference, *ethclient.Cli
 		case r.URL.Path == "/eth/v1/beacon/states/head/finality_checkpoints":
 			result = map[string]any{"execution_optimistic": p.optimistic, "data": map[string]any{"current_justified": map[string]any{"root": common.Hash{3}}}}
 		case strings.HasPrefix(r.URL.Path, "/eth/v2/beacon/blocks/"):
-			body := map[string]any{"execution_payload": map[string]any{"block_hash": p.beaconHash}}
-			if p.version == "gloas" {
-				body = map[string]any{"signed_execution_payload_bid": map[string]any{"message": map[string]any{"block_hash": common.Hash{99}, "parent_block_hash": p.beaconHash}}}
-			}
+			body := map[string]any{"signed_execution_payload_bid": map[string]any{"message": map[string]any{"block_hash": common.Hash{99}, "parent_block_hash": p.beaconHash}}}
 			message := map[string]any{"slot": slot(), "body": body}
 			result = map[string]any{"version": p.version, "execution_optimistic": p.optimistic, "data": map[string]any{"message": message}}
 		default:
@@ -142,20 +139,46 @@ func (p *testL1Pair) endpoints(t *testing.T) (l1source.Reference, *ethclient.Cli
 	return l1source.Reference{BeaconURL: server.URL, ExecutionURL: server.URL}, client
 }
 
+func settlementHeader(number uint64, parent common.Hash, fork byte) *types.Header {
+	return &types.Header{Number: new(big.Int).SetUint64(number), Difficulty: new(big.Int), ParentHash: parent, Extra: []byte{fork},
+		Time: 10 + 3*number, SlotNumber: &number, BlockAccessListHash: &common.Hash{}}
+}
+
+func TestSettlementSafeExecutionFork(t *testing.T) {
+	t.Parallel()
+	genesis := settlementHeader(0, common.Hash{}, 0)
+	older := settlementHeader(1, genesis.Hash(), 0)
+	older.SlotNumber, older.BlockAccessListHash = nil, nil
+	tip := settlementHeader(2, older.Hash(), 0)
+	p := testL1Pair{chain: []*types.Header{genesis, older, tip}, version: "gloas", beaconHash: tip.Hash(), beaconSlot: 3}
+	p.rpcReply = func(req testRPCRequest) (any, bool) {
+		return older, req.Method == "eth_getBlockByNumber" && string(req.Params[0]) == `"safe"`
+	}
+	ref, el := p.endpoints(t)
+	authority := l1source.Authority{Genesis: genesis.Hash(), Preset: l1source.Minimal, SlotSeconds: 3}
+	authority.BeaconGenesis.Time, authority.BeaconGenesis.Validators = 10, common.Hash{42}
+	if _, err := ref.SettlementHead(t.Context(), el, authority, true); err == nil || !strings.Contains(err.Error(), "execution fork differs from header") {
+		t.Fatalf("expected rejection of pre-Amsterdam EL Safe, got %v", err)
+	}
+	p.mu.Lock()
+	p.beaconSlot = *tip.SlotNumber
+	p.mu.Unlock()
+	if _, err := ref.SettlementHead(t.Context(), el, authority, false); err == nil || !strings.Contains(err.Error(), "earlier Beacon slot") {
+		t.Fatalf("expected rejection of same-slot execution, got %v", err)
+	}
+}
+
 func TestSettlementCommonSafeView(t *testing.T) {
 	t.Parallel()
-	newHeader := func(number uint64, parent common.Hash, fork byte) *types.Header {
-		return &types.Header{Number: new(big.Int).SetUint64(number), Difficulty: new(big.Int), ParentHash: parent, Extra: []byte{fork}}
-	}
-	genesis := newHeader(0, common.Hash{}, 0)
-	one := newHeader(1, genesis.Hash(), 0)
-	two := newHeader(2, one.Hash(), 0)
-	leftTip, rightTip := newHeader(3, two.Hash(), 1), newHeader(3, two.Hash(), 2)
-	left := testL1Pair{chain: []*types.Header{genesis, one, two, leftTip}, version: "fulu", beaconHash: leftTip.Hash(), beaconSlot: 12}
+	genesis := settlementHeader(0, common.Hash{}, 0)
+	one := settlementHeader(1, genesis.Hash(), 0)
+	two := settlementHeader(2, one.Hash(), 0)
+	leftTip, rightTip := settlementHeader(3, two.Hash(), 1), settlementHeader(3, two.Hash(), 2)
+	left := testL1Pair{chain: []*types.Header{genesis, one, two, leftTip}, version: "gloas", beaconHash: leftTip.Hash(), beaconSlot: 12}
 	right := testL1Pair{chain: []*types.Header{genesis, one, two, rightTip}, fork: leftTip, version: "gloas", beaconHash: rightTip.Hash(), beaconSlot: 17}
 	a, el0 := left.endpoints(t)
 	b, el1 := right.endpoints(t)
-	authority := l1source.Authority{Genesis: genesis.Hash(), GloasEpoch: 2, Preset: l1source.Minimal}
+	authority := l1source.Authority{Genesis: genesis.Hash(), Preset: l1source.Minimal, SlotSeconds: 3}
 	p, q := settlementReference{a, el0}, settlementReference{b, el1}
 	authority.BeaconGenesis.Time, authority.BeaconGenesis.Validators = 10, common.Hash{42}
 	finalized := l1source.Anchor{Number: 1, Execution: one.Hash()}
@@ -204,12 +227,12 @@ func TestSettlementCommonSafeView(t *testing.T) {
 
 func TestSettlementAcceptedDropsOrphanWhenReplacementUnavailable(t *testing.T) {
 	t.Parallel()
-	base := &types.Header{Number: big.NewInt(0), Difficulty: new(big.Int)}
-	old := &types.Header{Number: big.NewInt(1), Difficulty: new(big.Int), ParentHash: base.Hash()}
+	base := settlementHeader(0, common.Hash{}, 0)
+	old := settlementHeader(1, base.Hash(), 0)
 	winner := types.CopyHeader(old)
 	winner.Extra = []byte{2}
-	tip := &types.Header{Number: big.NewInt(2), Difficulty: new(big.Int), ParentHash: winner.Hash()}
-	p := testL1Pair{chain: []*types.Header{base, old}, version: "fulu", beaconHash: old.Hash(), beaconSlot: 1}
+	tip := settlementHeader(2, winner.Hash(), 0)
+	p := testL1Pair{chain: []*types.Header{base, old}, version: "gloas", beaconHash: old.Hash(), beaconSlot: 3}
 	p.onGenesis = func() {
 		p.chain = []*types.Header{base, winner, tip}
 		p.beaconHash = tip.Hash()
@@ -218,7 +241,7 @@ func TestSettlementAcceptedDropsOrphanWhenReplacementUnavailable(t *testing.T) {
 	primary, el := p.endpoints(t)
 	n := openTestSettlementNode(t)
 	s := Sync{primary: primary, node: n,
-		authority: l1source.Authority{Genesis: base.Hash(), GloasEpoch: 2, Preset: l1source.Minimal}}
+		authority: l1source.Authority{Genesis: base.Hash(), Preset: l1source.Minimal, SlotSeconds: 3}}
 	s.authority.BeaconGenesis.Time, s.authority.BeaconGenesis.Validators = 10, common.Hash{42}
 	s.view = protocol.SettlementFacts{Network: n.RouteAuthority().Instance, Genesis: n.Head().BlockID, Instance: common.Hash{5}}
 	s.route.FromBlock = 1

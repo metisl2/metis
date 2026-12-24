@@ -159,7 +159,7 @@ mod tests {
         Ok(())
     }
     #[test]
-    fn fulu_parent_projection() -> Result<()> {
+    fn gloas_parent_projection() -> Result<()> {
         for (encoded, public, updated) in [
             (
                 include_str!("../../../spec/testvectors/origin-interval/1.json"),

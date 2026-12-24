@@ -4,7 +4,7 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createPublicClient, createWalletClient, defineChain, http } from "viem";
 import { mnemonicToAccount } from "viem/accounts";
-const [work, range = "fulu"] = process.argv.slice(2);
+const [work, range = "first"] = process.argv.slice(2);
 const load = (path) => JSON.parse(readFileSync(path));
 const { el0 } = load(join(work, "sources.json"));
 const suite = load(join(work, "bridge.json"));

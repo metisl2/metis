@@ -19,7 +19,7 @@
     "cancunTime": 0,
     "pragueTime": 0,
     "osakaTime": 0,
-    "amsterdamTime": 1795939879,
+    "amsterdamTime": 0,
     "terminalTotalDifficulty": 0,
     "depositContractAddress": "0x4242424242424242424242424242424242424242",
     "blobSchedule": {
@@ -35,18 +35,15 @@
       }
     }
   },
-  "genesis": "0x08fc9373799eeb6abbee9353990bbb1c11cace1674b7aec0f17616aa5c1c5842",
+  "genesis": "0xf70cef4759323a1d161a191dd73ce935e864a17fba95f09cbe70b26a10da9e87",
   "beaconGenesis": {
-    "genesis_time": "1795939495",
-    "genesis_validators_root": "0x72e7b2153099f859727ac70b7b0d425f07a89b6da07c8de556afbadb30d0692c",
-    "genesis_fork_version": "0x000b81ed"
+    "genesis_time": "1798078248",
+    "genesis_validators_root": "0xfb78f1a0cf20e61906c5967e0a594aefb721286a583e7d54c6a79796d6aeeb54"
   },
+  "preset": "mainnet",
   "slotSeconds": 2,
-  "fuluEpoch": "0",
-  "gloasEpoch": "6",
   "lightClient": {
-    "Checkpoint": "0x71812da5655fbca3b7023a3640c083d2ee16c0dc10407a4f53391a630c13f2c0",
-    "ForkVersion": "0x060b81ed",
-    "GloasVersion": "0x070b81ed"
+    "Checkpoint": "0x06e53eb0ef22f449ca48c2e9339d177061cd2b05fb85d912951f86813b21ef7e",
+    "ForkVersion": "0x070b81ed"
   }
 }

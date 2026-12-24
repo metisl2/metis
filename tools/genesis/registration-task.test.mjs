@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -18,6 +20,17 @@ import {
   waitForRegistration,
   beaconRootWindowSlots,
 } from "./registration-task.mjs";
+
+test("reject an obsolete registration mode before opening a network or deployment", () => {
+  const command = fileURLToPath(new URL("./register-checkpoint.mjs", import.meta.url));
+  assert.throws(
+    () =>
+      execFileSync(process.execPath, [command, "unused", "settlement-gloas", "--range", "first"], {
+        stdio: "pipe",
+      }),
+    /unsupported checkpoint mode/,
+  );
+});
 
 test("recover before broadcast, after inclusion and after an orphaned registration", async (t) => {
   const dir = mkdtempSync(join(tmpdir(), "metis-registration-"));
@@ -379,15 +392,17 @@ test("checkpoint identity uses the registered version, independently of deployme
   const approved = {
     genesis: registration.Network,
     preset: "mainnet",
-    gloasEpoch: (1n << 64n) - 1n,
   };
   const cp = { id, registration };
   assert.equal(historyCheckpointID(registration), id);
   const rules = checkHistoryCheckpoint(cp, route, approved);
   assert.equal(rules.version, 1);
-  assert.equal(rules.gloasEpoch, approved.gloasEpoch);
   assert.equal(rules.slotsPerEpoch, 32);
-  const reported = { ...registration, GloasEpoch: 6, SlotsPerEpoch: 8 };
+  assert.throws(
+    () => checkHistoryCheckpoint(cp, route, { ...approved, gloasEpoch: "6" }),
+    /Unsupported fork setting/,
+  );
+  const reported = { ...registration, SlotsPerEpoch: 8 };
   assert.deepEqual(checkHistoryCheckpoint({ id, registration: reported }, route, approved), rules);
   for (const version of [0, 2]) {
     const next = { ...registration, HistoryVersion: version };

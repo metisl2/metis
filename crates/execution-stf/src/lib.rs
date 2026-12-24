@@ -727,7 +727,8 @@ mod tests {
         let oracle: serde_json::Value = serde_json::from_str(FULL)?;
         let audits: Vec<Audit> = serde_json::from_value(oracle["Audit"].clone())?;
         let p = &input.public.environment;
-        assert_eq!(p.block.da_price, 18_209);
+        // EL #63 at Genesis has base fee 222082 and blob base fee 1.
+        assert_eq!(p.block.da_price, 224);
         let sender = address!("6813eb9362372eef6200f3b1dbc3f819671cba69");
         let gas_limits = [16_777_216, 16_777_216, 16_777_216, 9_668_352];
         assert_eq!(input.witness.transactions.len(), gas_limits.len());

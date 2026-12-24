@@ -65,10 +65,8 @@ func hash(n int64) common.Hash                       { return common.BigToHash(b
 func dom(s string) common.Hash                       { return crypto.Keccak256Hash([]byte("METIS_" + s)) }
 
 type chain struct {
-	el      *ethclient.Client
-	fork    string
-	profile string // compiler target and publication gas limit
-	id      *big.Int
+	el *ethclient.Client
+	id *big.Int
 }
 
 func (c *chain) send(to *common.Address, data []byte, s *types.BlobTxSidecar) *types.Receipt {
@@ -76,7 +74,7 @@ func (c *chain) send(to *common.Address, data []byte, s *types.BlobTxSidecar) *t
 }
 func (c *chain) transact(signer *ecdsa.PrivateKey, to *common.Address, data []byte, s *types.BlobTxSidecar) *types.Receipt {
 	r, _ := c.mine(signer, to, data, s)
-	ok(r.Status == 1, fmt.Sprintf("revert %s %s %x", c.fork, r.TxHash, data[:4]))
+	ok(r.Status == 1, fmt.Sprintf("revert %s %x", r.TxHash, data[:4]))
 	return r
 }
 
@@ -85,17 +83,14 @@ func (c *chain) mine(signer *ecdsa.PrivateKey, to *common.Address, data []byte, 
 	n := must(c.el.NonceAt(ctx, from, nil))
 	var tx types.TxData
 	if s == nil {
-		tx = &types.DynamicFeeTx{ChainID: c.id, Nonce: n, To: to, Data: data, Gas: map[bool]uint64{true: 40000000, false: 15500000}[c.fork == "amsterdam" && to == nil], GasFeeCap: big.NewInt(3e9), GasTipCap: big.NewInt(1e9)}
+		tx = &types.DynamicFeeTx{ChainID: c.id, Nonce: n, To: to, Data: data, Gas: map[bool]uint64{true: 40000000, false: 15500000}[to == nil], GasFeeCap: big.NewInt(3e9), GasTipCap: big.NewInt(1e9)}
 	} else {
-		limit := uint64(300_000)
-		if c.profile == "amsterdam" {
-			limit = 400_000
-		}
+		const limit = 400_000
 		tx = &types.BlobTx{ChainID: uint256.MustFromBig(c.id), Nonce: n, To: *to, Gas: limit, GasFeeCap: uint256.NewInt(3e9), GasTipCap: uint256.NewInt(1e9), BlobFeeCap: uint256.NewInt(3e9), Data: data, Value: new(uint256.Int), Sidecar: s, BlobHashes: s.BlobHashes()}
 	}
 	signed := must(types.SignNewTx(signer, types.LatestSignerForChainID(c.id), tx))
 	if e := c.el.SendTransaction(ctx, signed); e != nil {
-		panic(fmt.Sprintf("%s tx nonce=%d %v", c.fork, n, e))
+		panic(fmt.Sprintf("tx nonce=%d %v", n, e))
 	}
 	for range 500 {
 		r, e := c.el.TransactionReceipt(ctx, signed.Hash())
@@ -127,7 +122,7 @@ func (c *chain) snapshot() func() {
 
 func (c *chain) deployTarget(scheme string, p da.Prepared, upgrades int) (artifact, common.Address) {
 	loadContract := func(name string) artifact {
-		return load(filepath.Join(scheme, "contracts", c.profile, name+".sol", name+".json"))
+		return load(filepath.Join(scheme, "contracts", "amsterdam", name+".sol", name+".json"))
 	}
 	a := loadContract("L1Settlement")
 	history := c.deploy(loadContract("PublicationFixture"))
@@ -245,7 +240,7 @@ func (c *chain) measure(a artifact, to common.Address, scheme string, upgrades i
 	if scenario == "reorg" {
 		ok(ev[1].Receipt.TxHash == ev[2].Receipt.TxHash, "frozen full retry")
 	}
-	tag := fmt.Sprintf("%s-%d-%s-%d-%s", c.fork, upgrades, scenario, m.BlobCount(), scheme)
+	tag := fmt.Sprintf("amsterdam-%d-%s-%d-%s", upgrades, scenario, m.BlobCount(), scheme)
 	if err := os.WriteFile("receipts/"+tag+".json", must(json.MarshalIndent(ev, "", "  ")), 0600); err != nil {
 		panic(err)
 	}
@@ -262,14 +257,11 @@ func main() {
 	default:
 		panic("expected scheme A or C")
 	}
-	var chains []*chain
-	for i, fork := range []string{"osaka", "amsterdam"} {
-		el := must(ethclient.Dial(os.Args[i+2]))
-		c := &chain{el: el, fork: fork, profile: fork, id: must(el.ChainID(ctx))}
-		for _, addr := range []common.Address{from, crypto.PubkeyToAddress(other.PublicKey)} {
-			c.rpc("anvil_setBalance", nil, addr, "0x3635c9adc5dea00000")
-		}
-		chains = append(chains, c)
+	el := must(ethclient.Dial(os.Args[2]))
+	defer el.Close()
+	c := &chain{el: el, id: must(el.ChainID(ctx))}
+	for _, addr := range []common.Address{from, crypto.PubkeyToAddress(other.PublicKey)} {
+		c.rpc("anvil_setBalance", nil, addr, "0x3635c9adc5dea00000")
 	}
 	files := must(filepath.Glob("batches/*.json"))
 	for _, file := range files {
@@ -312,41 +304,29 @@ func main() {
 		p.Manifest.BlobHashesRoot = da.BlobHashRoot(p.BlobVersionedHashes)
 		p.ID = must(p.Manifest.ID())
 		ok(p.Manifest.VerifyBlobHashes(p.BlobVersionedHashes) == nil, "local manifest")
-		runCases(chains, scheme, p, normal)
+		runCases(c, scheme, p, normal)
 	}
 }
 
-func runCases(chains []*chain, scheme string, p da.Prepared, normal []segment) {
+func runCases(c *chain, scheme string, p da.Prepared, normal []segment) {
 	n := p.Manifest.BlobCount()
-	for _, c := range chains {
-		for _, upgrades := range []int{0, 16} {
-			restore := c.snapshot()
-			a, to := c.deployTarget(scheme, p, upgrades)
-			c.measure(a, to, scheme, upgrades, p, "normal", normal)
-			if n == 19 {
-				c.measure(a, to, scheme, upgrades, p, "sparse", []segment{normal[2], normal[0]})
+	for _, upgrades := range []int{0, 16} {
+		restore := c.snapshot()
+		a, to := c.deployTarget(scheme, p, upgrades)
+		c.measure(a, to, scheme, upgrades, p, "normal", normal)
+		if n == 19 {
+			c.measure(a, to, scheme, upgrades, p, "sparse", []segment{normal[2], normal[0]})
 
-				c.measure(a, to, scheme, upgrades, p, "competition", normal)
-				c.measure(a, to, scheme, upgrades, p, "missing", normal[1:2])
-			}
-			if n == 193 {
-				c.measure(a, to, scheme, upgrades, p, "maxproof", normal[1:2])
-			}
-			if n == 255 || n == 133 || n == 193 {
-				worst := normal[1]
-				c.measure(a, to, scheme, upgrades, p, "reorg", []segment{normal[0], worst, worst})
-			}
-			restore()
+			c.measure(a, to, scheme, upgrades, p, "competition", normal)
+			c.measure(a, to, scheme, upgrades, p, "missing", normal[1:2])
 		}
-	}
-	// Replay the Osaka continuation as the first publication on Amsterdam.
-	// Preserve the deployed Osaka bytecode, proxy, nonce and signed gas limit.
-	if n == 193 || n == 255 {
-		replay := *chains[1]
-		replay.profile = "osaka"
-		defer replay.snapshot()()
-		a, to := replay.deployTarget(scheme, p, 16)
-		interval := normal[1]
-		replay.measure(a, to, scheme, 16, p, "frozen", []segment{interval})
+		if n == 193 {
+			c.measure(a, to, scheme, upgrades, p, "maxproof", normal[1:2])
+		}
+		if n == 255 || n == 133 || n == 193 {
+			worst := normal[1]
+			c.measure(a, to, scheme, upgrades, p, "reorg", []segment{normal[0], worst, worst})
+		}
+		restore()
 	}
 }

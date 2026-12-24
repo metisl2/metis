@@ -1,5 +1,5 @@
 // Rebuild the complete fixture replay prefix against an independently validated
-// Fulu CL/EL pair. The only shared inputs with a publisher are the deployment
+// Gloas CL/EL pair. The only shared inputs with a publisher are the deployment
 // configuration and the approved Metis Genesis.
 import { batchCommitment } from "@metisl2/sdk/settlement";
 import { checkedEvent } from "./publication-events.mjs";
@@ -132,17 +132,11 @@ assert.equal(genesis.genesis_validators_root, authority.beaconGenesis.genesis_va
 async function executionView(signed) {
   assert.equal(signed.execution_optimistic, false);
   const body = signed.data.message.body;
-  if (signed.version.toLowerCase() === "gloas") {
-    const bid = body.signed_execution_payload_bid.message;
-    const parent = await client.getBlock({ blockHash: bid.parent_block_hash });
-    assert.equal((await client.getBlock({ blockNumber: parent.number })).hash, parent.hash);
-    return parent;
-  }
-  assert.equal(signed.version.toLowerCase(), "fulu");
-  const payload = body.execution_payload;
-  const block = await client.getBlock({ blockNumber: BigInt(payload.block_number) });
-  assert.equal(block.hash, payload.block_hash);
-  return block;
+  assert.equal(signed.version.toLowerCase(), "gloas");
+  const bid = body.signed_execution_payload_bid.message;
+  const parent = await client.getBlock({ blockHash: bid.parent_block_hash });
+  assert.equal((await client.getBlock({ blockNumber: parent.number })).hash, parent.hash);
+  return parent;
 }
 
 async function safeView() {
@@ -283,10 +277,8 @@ async function derive(view) {
     const signed = await cl("/eth/v2/beacon/blocks/" + root);
     assert.equal(signed.execution_optimistic, false);
     const body = signed.data.message.body;
-    const carrier =
-      signed.version.toLowerCase() === "gloas"
-        ? body.signed_execution_payload_bid.message
-        : body.execution_payload;
+    assert.equal(signed.version.toLowerCase(), "gloas");
+    const carrier = body.signed_execution_payload_bid.message;
     assert.equal(carrier.block_hash, block.hash);
     const blobs = (await cl("/eth/v1/beacon/blobs/" + root)).data;
     const offsets = beaconOffsets(block.transactions, blobs.length);

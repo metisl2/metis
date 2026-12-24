@@ -171,7 +171,7 @@ func TestFinalizedStateRotation(t *testing.T) {
 	tip, err := jsonfile.Read[struct {
 		AcceptedID common.Hash
 		Height     uint64
-	}](filepath.Join(work, "gloas.accepted.json"))
+	}](filepath.Join(work, "next.accepted.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -413,12 +413,12 @@ func checkRotatedBatch(t *testing.T, work, dir string, img *genesis.Image, paren
 	inputs, err := jsonfile.Read[struct {
 		Target   da.SettlementTarget
 		Prepared []da.Prepared
-	}](filepath.Join(work, "gloas.inputs.json"))
+	}](filepath.Join(work, "next.inputs.json"))
 	if err != nil || len(inputs.Prepared) != 1 || inputs.Prepared[0].Parent != parent {
 		t.Fatal("expected the producer's batch at the historical checkpoint", err)
 	}
 	want := inputs.Prepared[0]
-	blobs, err := os.ReadFile(filepath.Join(work, "gloas.blobs"))
+	blobs, err := os.ReadFile(filepath.Join(work, "next.blobs"))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -107,7 +107,6 @@ contract DeployL1 is Script {
             abi.encode(
                 configHash(".genesisHash"),
                 configHash(".historyInstance"),
-                configUint64(".gloasEpoch"),
                 configUint64(".slotsPerEpoch"),
                 configUint(".historyVersion").toUint32()
             )

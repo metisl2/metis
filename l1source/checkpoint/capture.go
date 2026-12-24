@@ -5,9 +5,8 @@ import (
 	"fmt"
 	"math/bits"
 
-	"github.com/attestantio/go-eth2-client/spec/electra"
-	"github.com/attestantio/go-eth2-client/spec/fulu"
 	"github.com/attestantio/go-eth2-client/spec/gloas"
+	"github.com/ethereum/go-ethereum/beacon/params"
 	beacon "github.com/ethereum/go-ethereum/beacon/types"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
@@ -23,22 +22,12 @@ func (a Anchor) stateTree(raw []byte, slot uint64) (*treeproof.Node, error) {
 	if err != nil {
 		return nil, err
 	}
-	if a.gloas(slot) {
-		var s gloas.BeaconState
-		if err := d.UnmarshalSSZ(&s, raw); err != nil {
-			return nil, err
-		}
-		if uint64(s.Slot) != slot {
-			return nil, errors.New("wrong Gloas state slot")
-		}
-		return d.GetTree(&s)
-	}
-	var s fulu.BeaconState
+	var s gloas.BeaconState
 	if err := d.UnmarshalSSZ(&s, raw); err != nil {
 		return nil, err
 	}
 	if uint64(s.Slot) != slot {
-		return nil, errors.New("wrong Fulu state slot")
+		return nil, errors.New("wrong Gloas state slot")
 	}
 	return d.GetTree(&s)
 }
@@ -61,25 +50,13 @@ func (a Anchor) blockTree(raw []byte, slot uint64) (beacon.Header, *treeproof.No
 	if err != nil {
 		return h, nil, err
 	}
-	var tree *treeproof.Node
-
-	if a.gloas(slot) {
-		var b gloas.SignedBeaconBlock
-		if err = d.UnmarshalSSZ(&b, raw); err != nil {
-			return h, nil, err
-		}
-		m := b.Message
-		h = beacon.Header{Slot: uint64(m.Slot), ProposerIndex: uint64(m.ProposerIndex), ParentRoot: common.Hash(m.ParentRoot), StateRoot: common.Hash(m.StateRoot)}
-		tree, err = d.GetTree(m.Body)
-	} else {
-		var b electra.SignedBeaconBlock
-		if err = d.UnmarshalSSZ(&b, raw); err != nil {
-			return h, nil, err
-		}
-		m := b.Message
-		h = beacon.Header{Slot: uint64(m.Slot), ProposerIndex: uint64(m.ProposerIndex), ParentRoot: common.Hash(m.ParentRoot), StateRoot: common.Hash(m.StateRoot)}
-		tree, err = d.GetTree(m.Body)
+	var b gloas.SignedBeaconBlock
+	if err = d.UnmarshalSSZ(&b, raw); err != nil {
+		return h, nil, err
 	}
+	m := b.Message
+	h = beacon.Header{Slot: uint64(m.Slot), ProposerIndex: uint64(m.ProposerIndex), ParentRoot: common.Hash(m.ParentRoot), StateRoot: common.Hash(m.StateRoot)}
+	tree, err := d.GetTree(m.Body)
 	if err != nil {
 		return h, nil, err
 	}
@@ -111,7 +88,7 @@ func (a Anchor) Build(slot uint64, stateSSZ, blockSSZ, periodSSZ []byte, h *type
 	if err != nil {
 		return p, err
 	}
-	p.ExecutionBranch, err = branch(treeBody, a.executionIndex(slot))
+	p.ExecutionBranch, err = branch(treeBody, params.BodyIndexExecBlockHashGloas)
 	if err != nil {
 		return p, err
 	}
@@ -119,14 +96,14 @@ func (a Anchor) Build(slot uint64, stateSSZ, blockSSZ, periodSSZ []byte, h *type
 	if err != nil {
 		return p, err
 	}
-	field := a.blockRoots(a.Slot)
+	field := uint64(gloasBlockRoots)
 	if a.Slot-slot > slotsPerRoot {
 		end := (slot/slotsPerRoot + 1) * slotsPerRoot
 		period, err := a.stateTree(periodSSZ, end)
 		if err != nil {
 			return p, fmt.Errorf("historical period boundary: %w", err)
 		}
-		lower, err := branch(period, (a.blockRoots(end)<<vectorDepth)+slot%slotsPerRoot)
+		lower, err := branch(period, (uint64(gloasBlockRoots)<<vectorDepth)+slot%slotsPerRoot)
 		if err != nil {
 			return p, err
 		}
@@ -159,7 +136,7 @@ func (r Registration) VerifyBlock(registeredID common.Hash, version protocol.His
 	if h.Hash() != r.BlockRoot || h.StateRoot != r.StateRoot {
 		return errors.New("signed block differs from registered checkpoint")
 	}
-	index := a.executionIndex(r.Slot)
+	index := uint64(params.BodyIndexExecBlockHashGloas)
 	path, err := branch(tree, index)
 	if err != nil {
 		return err

@@ -88,7 +88,11 @@ func send(to *common.Address, data []byte, blob *types.BlobTxSidecar) *types.Rec
 	get(e)
 	var tx types.TxData
 	if blob == nil {
-		tx = &types.DynamicFeeTx{ChainID: chain, Nonce: n, To: to, Gas: 15_500_000, GasFeeCap: big.NewInt(3e9), GasTipCap: big.NewInt(1e9), Data: data}
+		gas := uint64(15_500_000)
+		if to == nil {
+			gas = 40_000_000
+		}
+		tx = &types.DynamicFeeTx{ChainID: chain, Nonce: n, To: to, Gas: gas, GasFeeCap: big.NewInt(3e9), GasTipCap: big.NewInt(1e9), Data: data}
 	} else {
 		tx = &types.BlobTx{ChainID: uint256.MustFromBig(chain), Nonce: n, To: *to, Gas: 1_500_000, GasFeeCap: uint256.NewInt(3e9), GasTipCap: uint256.NewInt(1e9), BlobFeeCap: uint256.NewInt(3e9), Value: new(uint256.Int), Data: data, BlobHashes: blob.BlobHashes(), Sidecar: blob}
 	}
@@ -140,7 +144,7 @@ type deployment struct {
 }
 
 // Only seed Anvil's EIP-4788 observation. The actual Registry authenticates
-// the captured Fulu branch, registers the checkpoint and selects its version.
+// the captured Gloas branch, registers the checkpoint and selects its version.
 func registerCheckpoint(registry common.Address, contract abi.ABI) (common.Hash, *types.Receipt) {
 	evidence, err := jsonfile.Read[l1source.Evidence]("spec/genesis/evidence.json")
 	get(err)
@@ -171,7 +175,7 @@ func newDeployment(artifactRoot string, network common.Hash, gen anchor) deploym
 		parent: state{0, gen.ConsensusBlockID, gen.ConsensusStateRoot, 0, gen.ExecutionBlockHash, gen.ExecutionStateRoot, outbox{}}}
 	genesis, err := el.HeaderByNumber(ctx, big.NewInt(0))
 	get(err)
-	registry := deploy(hr, genesis.Hash(), d.instance, ^uint64(0), uint64(32), uint32(checkpoint.HistoryV1))
+	registry := deploy(hr, genesis.Hash(), d.instance, uint64(32), uint32(checkpoint.HistoryV1))
 	d.verifier = deploy(ver)
 	impl := deploy(set, registry, h(0), true)
 	d.plan, err = protocol.NewSchedule(protocol.ProtocolV1, 0, nil)

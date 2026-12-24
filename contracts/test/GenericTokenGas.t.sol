@@ -7,20 +7,16 @@ import {BridgedERC20} from "../contracts/l2/assets/BridgedERC20.sol";
 
 /// @dev Ordinary transactions leave allowance and balances cold at the start of each callback.
 contract GenericTokenGasTest is SignedTransaction {
-    function testOsakaTokenCallbacks() external {
-        _callbacks("osaka", 500_000);
-    }
-
     function testAmsterdamEmptyReservoir() external {
-        _callbacks("amsterdam", 500_000);
+        _callbacks(500_000);
     }
 
     function testAmsterdamFundedReservoir() external {
-        _callbacks("amsterdam", 20_000_000);
+        _callbacks(20_000_000);
     }
 
-    function _callbacks(string memory fork, uint256 txGas) private {
-        vm.setEvmVersion(fork);
+    function _callbacks(uint256 txGas) private {
+        vm.setEvmVersion("amsterdam");
         vm.fee(0);
         vm.deal(vm.addr(1), 1 ether);
         ProofHarness caller = new ProofHarness();

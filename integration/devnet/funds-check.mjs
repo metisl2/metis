@@ -139,7 +139,7 @@ function receiptBytes(r) {
 }
 
 async function run() {
-  prepareFixture(root, "25190", true);
+  prepareFixture(root, "25300", true);
   for (const name of participants) await start(root, name);
   const { L1Source } = await waitFor(async () => {
     const status = await api(root, "full", "/status");

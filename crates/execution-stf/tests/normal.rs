@@ -2865,7 +2865,7 @@ fn capacity_single_batch() -> Result<()> {
     let dir = std::env::var_os("METIS_CAPACITY_RUN").context("missing METIS_CAPACITY_RUN")?;
     check_capacity(
         Fixture::Directory(dir.into()),
-        &[("gloas", &[256]), ("tail", &[1])],
+        &[("next", &[256]), ("tail", &[1])],
     )
 }
 
@@ -3176,9 +3176,9 @@ fn source_replay(sample: &str, fees: Option<&serde_json::Value>) -> Result<()> {
             let balance = decode_exact::<alloy_primitives::U256>(change[1])?;
             if h >= 4 {
                 let (price, charge, key) = if h == 4 {
-                    (224, 38_976, "UpdateHead")
+                    (5, 870, "UpdateHead")
                 } else {
-                    (5, 870, "NextHead")
+                    (2, 348, "NextHead")
                 };
                 assert_eq!(output.environment.da_price, price);
                 assert_eq!(output.results.len(), 1);
@@ -3335,10 +3335,10 @@ fn bridge_ranges() -> Result<()> {
     let mut updates = Vec::new();
     let mut execution = Vec::new();
     let generic = [
-        ("fulu", None),
+        ("first", None),
         ("enabled", Some(1)),
         ("alternate", Some(1)),
-        ("gloas", Some(1)),
+        ("next", Some(1)),
         ("static-history", Some(2)),
     ];
     // DUSD sends a third message under mapping v2 to open the next epoch.

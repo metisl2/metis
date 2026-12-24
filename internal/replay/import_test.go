@@ -87,7 +87,7 @@ func TestSnapshotBatchReplayCursor(t *testing.T) {
 	}
 	defer func() { _ = n.Close() }()
 	base, ok := n.SnapshotHead()
-	p, err := jsonfile.Read[da.Prepared](filepath.Join(work, "fulu.batch.json"))
+	p, err := jsonfile.Read[da.Prepared](filepath.Join(work, "first.batch.json"))
 	if err != nil || !ok || p.Manifest.EndHeight != base.H {
 		t.Fatalf("expected Batch ending at installed snapshot: %v", err)
 	}

@@ -868,24 +868,19 @@ fn publication_history() {
         NetworkCase::Fixture,
     );
     let authority: Value = serde_json::from_slice(&source_vector("authority.json")).unwrap();
-    if authority["lightClient"]["GloasVersion"].is_string() {
+    {
         let initial = metis_protocol::l1::authenticate(
             &authority,
             &serde_json::from_slice(&source_vector("evidence.json")).unwrap(),
         )
         .unwrap();
-        let transition: Value =
-            serde_json::from_slice(&source_vector("transition.history.json")).unwrap();
-        let mixed = metis_protocol::l1::successor(&authority, &initial, &transition).unwrap();
-        assert_eq!(transition["Evidence"]["light"]["version"], "gloas");
-        assert_eq!(mixed.fork_version, initial.fork_version);
         let first = metis_protocol::l1::successor(
             &authority,
             &initial,
             &serde_json::from_slice(&source_vector("1.history.json")).unwrap(),
         )
         .unwrap();
-        assert_ne!(mixed.fork_version, first.fork_version);
+        assert_eq!(initial.fork_version, first.fork_version);
         let bid: Value = serde_json::from_slice(&source_vector("bid.json")).unwrap();
         let mut second: Value = serde_json::from_slice(&source_vector("2.history.json")).unwrap();
         let proof =

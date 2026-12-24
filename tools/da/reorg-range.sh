@@ -4,7 +4,7 @@ work=$1
 compose=(docker compose -f tools/l1/compose.yaml -f tools/da/partition.yaml)
 route="$work/route.json"
 read -r bn0 bn1 el0 el1 < <(jq -r '[.bn0,.bn1,.el0,.el1]|@tsv' "$work/sources.json")
-node tools/genesis/register-checkpoint.mjs "$work" settlement-fulu
+node tools/genesis/register-checkpoint.mjs "$work" settlement-first
 jq --arg beacon "$bn0" --arg execution "$el0" '.beacon=$beacon|.execution=$execution' "$route" > "$work/minority.json"
 leftanchor(){ node tools/da/derive.mjs "$work/minority.json" "$work/source" --anchor; }
 source tools/da/archive-fixture.sh "$work"
@@ -15,7 +15,7 @@ observe() {
 }
 start_online() {
   rm -f "$work/online.stop" "$work/online.rpc"
-  METIS_ONLINE_REORG="$PWD/$work" go test -count=1 -v ./internal/noderun -run '^TestLiveSettlementReorg$' >>"$work/online.log" 2>&1 &
+  METIS_ONLINE_REORG="$PWD/$work" go test -timeout=20m -count=1 -v ./internal/noderun -run '^TestLiveSettlementReorg$' >>"$work/online.log" 2>&1 &
   online_pid=$!
 }
 stop_online() {
@@ -45,43 +45,75 @@ wait_online common '.SafeView!="0x0000000000000000000000000000000000000000000000
 go build -o "$METIS_DA_BIN" ./cmd/metis-da
 deadline=$((SECONDS+300))
 until (( $(cast block safe --field number --rpc-url "$el0") >= $(jq -r .fromBlock "$route") )) && observe common && jq -e '.verifiedReplay==null' "$work/common.da.json" >/dev/null; do ((SECONDS<deadline)) || exit 1; sleep 2; done
+# Prysm rewinds to its finalized state on restart. Before isolating
+# the primary, ensure the current committee proof is already finalized
+# on the common chain. Gloas initial sync backfills blocks but does not
+# reconstruct light-client updates for the rewound slots.
+if [[ $(jq -r .preset "$work/source/authority.json") == minimal ]]; then
+  period_slots=$(curl -fsS "$bn0/eth/v1/config/spec" | jq -er '.data | (.SLOTS_PER_EPOCH|tonumber) * (.EPOCHS_PER_SYNC_COMMITTEE_PERIOD|tonumber)')
+  slot=$(curl -fsS "$bn0/eth/v1/beacon/headers/head" | jq -er '.data.header.message.slot|tonumber')
+  period=$((slot / period_slots + 1))
+  deadline=$((SECONDS + 2 * period_slots * $(jq -r .slotSeconds "$work/source/authority.json")))
+  until signature=$(curl -fsS "$bn0/eth/v1/beacon/light_client/updates?start_period=$period&count=1" |
+    jq -er --argjson first "$((period * period_slots))" '.[0].data | select((.finalized_header.beacon.slot | tonumber?) >= $first) | .signature_slot') &&
+    curl -fsS "$bn0/eth/v1/beacon/headers/finalized" |
+    jq -e --argjson slot "$signature" '.finalized and (.data.header.message.slot | tonumber) >= $slot' >/dev/null; do
+    ((SECONDS < deadline)) || { echo "Missing finalized committee update for period $period" >&2; exit 1; }
+    sleep 2
+  done
+fi
 # Match the execution prefix before isolating validators.
 block=$(cast block-number --rpc-url "$el0")
 until (( $(cast block-number --rpc-url "$el1") >= block )); do sleep 1; done
-commonTime=$(cast block "$block" --rpc-url "$el0" --field timestamp)
-commonSlot=$(( (commonTime - $(jq -r .beaconGenesis.genesis_time "$work/source/authority.json")) / $(jq -r .slotSeconds "$work/source/authority.json") ))
 commonBlock=$(cast rpc --rpc-url "$el0" eth_getBlockByNumber "$(cast to-hex "$block")" false | jq -er .hash)
 test "$(cast rpc --rpc-url "$el1" eth_getBlockByNumber "$(cast to-hex "$block")" false | jq -er .hash)" = "$commonBlock"
 # Block only inter-pair packets. The private engine/validator connections and
 # host RPC endpoints stay reachable while both PoS branches produce blocks.
 peer_route() {
-  local action=$1 remote local_service remote_addr
-  for local_service in bn1 el1; do
-    for remote in bn0 el0; do
-      remote_addr=$(docker inspect "$("${compose[@]}" ps -q "$remote")" | jq -er --arg n "$METIS_PEER_NETWORK" '.[0].NetworkSettings.Networks[$n].IPAddress')
-      docker run --rm --network "container:$("${compose[@]}" ps -q "$local_service")" --cap-add NET_ADMIN --entrypoint ip ethereum/client-go:v1.17.11 route "$action" blackhole "$remote_addr/32"
-    done
+  local action=$1 local_service remote remote_addr
+  shift
+  for local_service in "$@"; do
+    case "$local_service" in
+      bn1) remote=bn0 ;;
+      el1) remote=el0 ;;
+    esac
+    remote_addr=$(docker inspect "$("${compose[@]}" ps -q "$remote")" | jq -er --arg n "$METIS_PEER_NETWORK" '.[0].NetworkSettings.Networks[$n].IPAddress')
+    docker run --rm --network "container:$("${compose[@]}" ps -q "$local_service")" --cap-add NET_ADMIN --entrypoint ip ethereum/client-go:v1.17.11 route "$action" blackhole "$remote_addr/32"
   done
 }
-peer_route add
+peer_route add bn1 el1
 # During the partition the publisher and its CL/EL view must use the same branch.
-METIS_DA_ROUTE="$work/minority.json" bash tools/da/prepare-range.sh "$work" fulu 2
-node tools/da/accept-local.mjs "$work" fulu
-cp "$work/fulu.accepted.json" "$work/orphan.accepted.json"
+METIS_DA_ROUTE="$work/minority.json" bash tools/da/prepare-range.sh "$work" first 2
+# A fee replacement may change the signed transaction hash. Compare
+# the frozen publication and sender nonce across the two inclusions.
+source tools/da/publisher.sh
+publication_intent() {
+  local tx
+  tx=$(single_carrier < "$2")
+  cast rpc --rpc-url "$1" eth_getTransactionByHash "$tx" | jq -e '
+    select(.type=="0x3") | {type,chainId,from,nonce,to,value,gas,input,accessList,blobVersionedHashes}'
+}
+publication_intent "$el0" "$work/first.publication.json" > "$work/orphan-intent.json"
+node tools/da/accept-local.mjs "$work" first
+cp "$work/first.accepted.json" "$work/orphan.accepted.json"
 orphan=$(jq -r .blockHash "$work/orphan.accepted.json")
 save_branch() {
-  local label=$1 hash=$2 timestamp slot
+  local label=$1 hash=$2 proof_rpc=$3 timestamp slot
   cast rpc --rpc-url "$el0" eth_getBlockByHash "$hash" false > "$work/$label.el.json"
   timestamp=$(jq -er .timestamp "$work/$label.el.json")
   slot=$(( (timestamp - $(jq -r .beaconGenesis.genesis_time "$work/source/authority.json")) / $(jq -r .slotSeconds "$work/source/authority.json") ))
   curl -fsS "$bn0/eth/v2/beacon/blocks/$slot" > "$work/$label.block.json"
-  jq -e --arg hash "$hash" '.execution_optimistic==false and .data.message.body.execution_payload.block_hash==$hash' "$work/$label.block.json" >/dev/null
-  cast rpc --rpc-url "$el0" eth_getProof "$(jq -r .address "$route")" '["0x0000000000000000000000000000000000000000000000000000000000000004"]' "$(jq -nc --arg h "$hash" '{blockHash:$h,requireCanonical:true}')" > "$work/$label.proof.json"
+  jq -e --arg hash "$hash" '.version=="gloas" and .execution_optimistic==false and .data.message.body.signed_execution_payload_bid.message.block_hash==$hash' "$work/$label.block.json" >/dev/null
+  cast rpc --rpc-url "$proof_rpc" eth_getProof "$(jq -r .address "$route")" '["0x0000000000000000000000000000000000000000000000000000000000000004"]' "$(jq -nc --arg h "$hash" '{blockHash:$h,requireCanonical:true}')" > "$work/$label.proof.json"
 }
-save_branch orphan "$orphan"
+save_branch orphan "$orphan" "$el0"
 height=$(cast rpc --rpc-url "$el0" eth_getBlockByHash "$orphan" false | jq -er .number)
-leftanchor > "$work/orphan-head.json"
-jq -e '.accepted.H=="2"' "$work/orphan-head.json" >/dev/null
+# A Gloas receipt identifies the payload of this slot. Wait for a
+# descendant bid to authenticate it as the executed parent.
+deadline=$((SECONDS+180))
+until leftanchor > "$work/orphan-head.json" && jq -e '.accepted.H=="2"' "$work/orphan-head.json" >/dev/null; do
+  ((SECONDS < deadline)); sleep 1
+done
 observe orphan
 wait_online orphan '.Accepted.H==2 and .Safe==null and .Finalized==null'
 jq -e '.Accepted.H==2 and .VerifiedReplay==null and .Finalized==null' "$work/orphan.labels.json" >/dev/null
@@ -93,7 +125,7 @@ curl -fsS "$bn0/eth/v1/beacon/headers/head" > "$work/orphan-beacon.json"
 (cd tools && node --input-type=module - "$el1") <<'JS'
 import {createWalletClient,createPublicClient,http,defineChain} from "viem";
 import {mnemonicToAccount} from "viem/accounts";
-const url=process.argv[2],chain=defineChain({id:754157,name:"Fulu",nativeCurrency:{name:"ETH",symbol:"ETH",decimals:18},rpcUrls:{default:{http:[url]}}});
+const url=process.argv[2],chain=defineChain({id:754157,name:"Gloas",nativeCurrency:{name:"ETH",symbol:"ETH",decimals:18},rpcUrls:{default:{http:[url]}}});
 for (const addressIndex of [0,1]) {
   const account=mnemonicToAccount("test test test test test test test test test test test junk",{addressIndex});
   const wallet=createWalletClient({account,chain,transport:http(url)});
@@ -102,45 +134,65 @@ for (const addressIndex of [0,1]) {
   if(receipt.status!=="success")throw Error("majority nonce replacement failed");
 }
 JS
-# Wait for majority votes before restoring the inter-node peer links.
+# Let the majority finalize beyond the orphan. Keep the execution peers
+# isolated until the frozen publication is submitted on the winning chain.
 orphanSlot=$(jq -r '.data.header.message.slot|tonumber' "$work/orphan-beacon.json")
-deadline=$((SECONDS+240))
-until (( $(curl -fsS "$bn1/eth/v1/beacon/headers/head" | jq -r '.data.header.message.slot|tonumber') > orphanSlot + 4 )); do ((SECONDS < deadline)); sleep 1; done
-peer_route del
-# Initiate the opposite direction too, so libp2p need not wait out the
-# outbound backoff accumulated while the two clients were partitioned.
+deadline=$((SECONDS+300))
+until curl -fsS "$bn1/eth/v1/beacon/headers/finalized" | jq -e --argjson slot "$orphanSlot" \
+    '.finalized and .execution_optimistic==false and (.data.header.message.slot|tonumber)>$slot' >/dev/null; do
+  ((SECONDS < deadline)); sleep 1
+done
+peer_route del bn1
+# Prysm's envelope broadcast only accepts its current head. Rejoin via
+# initial sync with the original CL database and EL, keeping the RPC port
+# stable so the running observer sees the actual branch replacement.
+# Use a fresh transport identity to avoid the stale session on the other
+# peer. The validator keys, finalized checkpoint and chain data stay put.
 right=$("${compose[@]}" ps -q bn1)
 right_ip=$(docker inspect "$right" | jq -er --arg net "$METIS_PEER_NETWORK" '.[0].NetworkSettings.Networks[$net].IPAddress')
 right_id=$(docker logs "$right" 2>&1 | sed -nE 's/.*Running node with peer id of ([[:alnum:]]+).*/\1/p' | tail -1)
-curl -fsS -H 'Content-Type: application/json' -d "$(jq -nc --arg a "/ip4/$right_ip/tcp/13000/p2p/$right_id" '{addr:$a}')" "$bn0/prysm/v1/node/trusted_peers"
-node tools/da/reconnect-fulu.mjs "$bn1" "$bn0" "$((commonSlot+1))"
-deadline=$((SECONDS+300))
-until leftanchor > "$work/reorg-head.json" && jq -e '.accepted.H=="0"' "$work/reorg-head.json" >/dev/null; do ((SECONDS < deadline)); sleep 1; done
+"${compose[@]}" stop validator
+"${compose[@]}" -f - up -d --no-deps bn0 <<YAML
+services:
+  bn0:
+    ports: !override ["127.0.0.1:${bn0##*:}:3500"]
+    command: ["--datadir=/beacon", "--execution-endpoint=http://el0:8551", "--p2p-local-ip=0.0.0.0", "--min-sync-peers=1", "--p2p-static-id=false", "--block-batch-limit-burst-factor=8", "--peer=/ip4/$right_ip/tcp/13000/p2p/$right_id"]
+YAML
+deadline=$((SECONDS+480))
+until curl -fs --max-time 5 "$bn0/eth/v1/node/syncing" | jq -e '.data | .is_syncing==false and .is_optimistic==false' >/dev/null &&
+  leftanchor > "$work/reorg-head.json" && jq -e '.accepted.H=="0"' "$work/reorg-head.json" >/dev/null; do
+  ((SECONDS < deadline)); sleep 2
+done
+"${compose[@]}" start validator
 observe winning
 wait_online winning '.Accepted==null and .Safe==null and .Finalized==null'
 jq -e '.Accepted==null and .VerifiedReplay==null and .Finalized==null' "$work/winning.labels.json" >/dev/null
 winner=$(cast rpc --rpc-url "$el0" eth_getBlockByNumber "$height" false | jq -er .hash)
 test "$winner" != "$orphan"
-save_branch winning "$winner"
+# EL0 authenticates the replacement hash. Its local state can be pruned
+# by the catch-up, so open that exact canonical block on the archive EL.
+save_branch winning "$winner" "$el1"
 METIS_SETTLEMENT_REORG="$PWD/$work" go test -count=1 ./l1source/checkpoint -run "^TestReorgSettlementCursor$"
 jq -n --arg before "$orphan" --arg after "$winner" --arg height "$height" '{height:$height,before:$before,after:$after}' > "$work/reorg.json"
 curl -fsS "$bn0/eth/v1/beacon/headers/head" > "$work/winning-beacon.json"
 # Reopen the builder on the winning chain and reuse the intact frozen task.
 "$work/metis-da" builder build --route "$route" --archive "$work/archive" --network "$work/source" --datadir "$work/producer" --through 2 > "$work/reorg-prepared.json"
 test ! -s "$work/reorg-prepared.json"
-id=$(jq -er .ID "$work/fulu.batch.json")
+id=$(jq -er .ID "$work/first.batch.json")
 "$METIS_DA_BIN" inputs export "$id" --route "$route" --archive "$work/archive" --network "$work/source" --datadir "$work/producer" > "$work/reorg-inputs.json"
-cmp "$work/fulu.inputs.json" "$work/reorg-inputs.json"
-# Resume submission on the winning EL, which already includes both replacement nonces.
+cmp "$work/first.inputs.json" "$work/reorg-inputs.json"
+# Resume submission on the winning EL after the development verifier and submitter nonces have been replaced.
 export METIS_L1_SOURCES="$PWD/$work/winning-sources.json"
 jq '.bn0=.bn1 | .el0=.el1' "$work/sources.json" > "$METIS_L1_SOURCES"
-source tools/da/publisher.sh
 publish_group publisher "$id" all http://127.0.0.1:0 "$route" "$el1" > "$work/reorg-publication.json"
-jq -e '.state=="included" and .count==.covered' "$work/reorg-publication.json" >/dev/null
-node tools/da/accept-local.mjs "$work" fulu
-jq -e --slurpfile old "$work/orphan.accepted.json" '.acceptedID==$old[0].acceptedID and .blockHash!=$old[0].blockHash' "$work/fulu.accepted.json" >/dev/null
-slot=$(jq -er '.slot|tonumber' "$work/fulu.accepted.json")
-node tools/genesis/register-checkpoint.mjs "$work" settlement-fulu "$((slot+4))"
+node tools/da/check-carriers.mjs "$work" "$route" "$el1" "$work/first.batch.json" "$work/reorg-publication.json"
+publication_intent "$el1" "$work/reorg-publication.json" > "$work/winning-intent.json"
+cmp "$work/orphan-intent.json" "$work/winning-intent.json"
+peer_route del el1
+node tools/da/accept-local.mjs "$work" first
+jq -e --slurpfile old "$work/orphan.accepted.json" '.acceptedID==$old[0].acceptedID and .blockHash!=$old[0].blockHash' "$work/first.accepted.json" >/dev/null
+slot=$(jq -er '.slot|tonumber' "$work/first.accepted.json")
+node tools/genesis/register-checkpoint.mjs "$work" settlement-first "$((slot+4))"
 node tools/da/accepted-evidence.mjs "$work" reorg
 wait_online settled '.Accepted.H==2 and .Finalized.H==2 and .AcceptedID==.FinalizedID and .Safe.H==2 and .SafeID==.AcceptedID'
 stop_online

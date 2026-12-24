@@ -60,7 +60,7 @@ func startSettlementRPC(t *testing.T, s *service, work, dir string) string {
 func TestSettlementWithoutBlobAccess(t *testing.T) {
 	work := os.Getenv("METIS_SETTLEMENT_GAP")
 	if work == "" {
-		t.Skip("requires live cross-fork settlement")
+		t.Skip("requires live settlement on Gloas")
 	}
 
 	source := filepath.Join(work, "source")
@@ -80,11 +80,11 @@ func TestSettlementWithoutBlobAccess(t *testing.T) {
 		t.Fatal("Full did not install the five signed records through P2P")
 	}
 
-	first, err := jsonfile.Read[struct{ AcceptedID common.Hash }](filepath.Join(work, "fulu.accepted.json"))
+	first, err := jsonfile.Read[struct{ AcceptedID common.Hash }](filepath.Join(work, "first.accepted.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	accepted, err := jsonfile.Read[struct{ AcceptedID common.Hash }](filepath.Join(work, "gloas.accepted.json"))
+	accepted, err := jsonfile.Read[struct{ AcceptedID common.Hash }](filepath.Join(work, "next.accepted.json"))
 	if err != nil {
 		t.Fatal(err)
 	}

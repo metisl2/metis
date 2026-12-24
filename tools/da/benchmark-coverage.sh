@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Check Blob publication and development acceptance workloads on Osaka.
+# Check Blob publication and development acceptance workloads on Amsterdam.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 mkdir -p build
 work=$(mktemp -d "$PWD/build/da-coverage-benchmark.XXXXXX")
 forge build --root contracts
-anvil --port 0 --hardfork osaka > "$work/anvil.log" 2>&1 &
+anvil --port 0 --hardfork amsterdam --gas-limit 60000000 > "$work/anvil.log" 2>&1 &
 pid=$!
 trap 'kill "$pid" 2>/dev/null || true; wait "$pid" || true' EXIT
 until listen=$(sed -n 's/^Listening on //p' "$work/anvil.log") && [[ -n "$listen" ]]; do

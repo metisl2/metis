@@ -33,7 +33,14 @@ func TestFinalizedInputs(t *testing.T) {
 		{"independent checkpoint", "wrong trusted light client bootstrap", func(a *Authority, _ *Evidence) { a.LightClient.Checkpoint[0] ^= 1 }},
 		{"network", "invalid Beacon finality signature", func(a *Authority, _ *Evidence) { a.BeaconGenesis.Validators[0] ^= 1 }},
 		{"execution network", "execution genesis differs from selected Ethereum network", func(a *Authority, _ *Evidence) { a.Genesis[0] ^= 1 }},
-		{"historical fork", "wrong trusted light client bootstrap", func(a *Authority, _ *Evidence) { a.LightClient.ForkVersion[0] ^= 1 }},
+		{"delayed execution activation", "expected Amsterdam at genesis", func(a *Authority, _ *Evidence) { *a.Chain.AmsterdamTime = 1 }},
+		{"old bootstrap", "wrong trusted light client bootstrap", func(_ *Authority, e *Evidence) { e.Bootstrap.Version = "fulu" }},
+		{"old execution genesis", "execution genesis differs from selected Ethereum network", func(a *Authority, e *Evidence) {
+			e.ExecutionGenesis.SlotNumber = nil
+			e.ExecutionGenesis.BlockAccessListHash = nil
+			a.Genesis = e.ExecutionGenesis.Hash()
+		}},
+		{"wrong signing fork", "wrong trusted light client bootstrap", func(a *Authority, _ *Evidence) { a.LightClient.ForkVersion[0] ^= 1 }},
 		{"finality branch", "root mismatch", func(_ *Authority, e *Evidence) { e.Light.Data.Branch[0][0] ^= 1 }},
 		{"execution branch", "root mismatch", func(_ *Authority, e *Evidence) { e.Light.Data.Finalized.Branch[0][0] ^= 1 }},
 		{"missing signature", "invalid finality signature participation or slot", func(_ *Authority, e *Evidence) { e.Light.Data.Aggregate = nil }},
@@ -62,12 +69,32 @@ func TestFinalizedInputs(t *testing.T) {
 	}
 }
 
+func TestRejectRetiredBeaconSchedule(t *testing.T) {
+	raw, err := os.ReadFile("../spec/genesis/authority.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var profile map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &profile); err != nil {
+		t.Fatal(err)
+	}
+	profile["gloasEpoch"] = json.RawMessage(`"1"`)
+	raw, err = json.Marshal(profile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var a Authority
+	if err := json.Unmarshal(raw, &a); err == nil {
+		t.Fatal("silently dropped delayed Gloas activation before the trusted checkpoint")
+	}
+}
+
 func TestCrossPeriodAnchor(t *testing.T) {
 	a, err := jsonfile.Read[Authority]("../spec/genesis/authority.json")
 	if err != nil {
 		t.Fatal(err)
 	}
-	a.LightClient.Checkpoint = common.HexToHash("0x04da30658a7a2c5eb07c67fa903c91b693ac8b7debafe2519c91949ac3db7e77")
+	a.LightClient.Checkpoint = common.HexToHash("0x9d1cf17e894113d1585e8feb027125bdd70b2f6fc827e31a2bb27f1e5f9ae6b1")
 	archive, err := os.ReadFile("../spec/testvectors/committee-transition.json")
 	if err != nil {
 		t.Fatal(err)
@@ -132,7 +159,7 @@ func TestCrossPeriodAnchor(t *testing.T) {
 				}
 				return
 			}
-			if err != nil || got.Execution != common.HexToHash("0xb5fbcb3878135e53cc556ee8fd94ed7a5bde78caf13838cc1602ddbde8ca0e38") {
+			if err != nil || got.Execution != common.HexToHash("0x19a69d140f7617b853c12c325bedd4b406fdeeb13fde80e099272ff4f2ab061e") {
 				t.Fatal("finalized execution anchor", got.Execution, err)
 			}
 		})
@@ -147,10 +174,10 @@ func TestGloasInheritedExecution(t *testing.T) {
 	defer func() { _ = f.Close() }()
 	var v struct {
 		Evidence
-		Authority                                  Authority
-		Parent, Child, Upgraded, ExecutionConflict json.RawMessage
-		ConflictingHeader                          *types.Header
-		WrongDomain                                *syncAggregate
+		Authority                        Authority
+		Parent, Child, ExecutionConflict json.RawMessage
+		ConflictingHeader                *types.Header
+		WrongDomain                      *syncAggregate
 	}
 	if err = json.NewDecoder(f).Decode(&v); err != nil {
 		t.Fatal(err)
@@ -162,13 +189,12 @@ func TestGloasInheritedExecution(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if parent.ForkVersion != developmentFuluVersion {
+	if parent.ForkVersion != developmentGloasVersion {
 		t.Fatal("attested fork overrode the finalized fork")
 	}
-	// The serving node may label the last legacy container with its new
-	// response version. It has no publishable fact, even with full participation.
+	// Reject the retired response version even with a valid Gloas payload.
 	stale := v.Evidence
-	stale.Light.Version = gloas
+	stale.Light.Version = "fulu"
 	if _, err := Authenticate(v.Authority, stale); err == nil {
 		t.Fatal("accepted mislabeled cached evidence")
 	}
@@ -201,19 +227,7 @@ func TestGloasInheritedExecution(t *testing.T) {
 	*v.Authority.Chain.AmsterdamTime = activation
 	v.Light.Data.Aggregate = v.WrongDomain
 	if _, err = Authenticate(v.Authority, v.Evidence); err == nil {
-		t.Fatal("accepted pre-fork signing domain across skipped slots")
-	}
-	// Decode into a fresh container: the Gloas wire header has no payload field.
-	var upgraded Candidate
-	if err = json.Unmarshal(v.Upgraded, &upgraded.Light); err != nil {
-		t.Fatal(err)
-	}
-	upgraded.Header = v.Header
-	check := v.Evidence
-	check.Candidate = upgraded
-	got, err := Authenticate(v.Authority, check)
-	if err != nil || got.Execution != parent.Execution || got.Finality != parent.Finality || got.Observation != parent.Observation || got.ForkVersion != parent.ForkVersion {
-		t.Fatal("Gloas container carrying Fulu headers", err)
+		t.Fatal("accepted wrong signing domain across skipped slots")
 	}
 	var h History
 	h.Evidence.ExecutionGenesis = v.ExecutionGenesis
@@ -256,7 +270,7 @@ func TestGloasInheritedExecution(t *testing.T) {
 func TestGloasCapture(t *testing.T) {
 	dir := os.Getenv("METIS_REPLAY_HISTORY_DIR")
 	if dir == "" {
-		t.Skip("requires the timed-fork capture")
+		t.Skip("requires live Gloas history")
 	}
 	a, err := jsonfile.Read[Authority](filepath.Join(dir, "authority.json"))
 	if err != nil {
@@ -270,24 +284,19 @@ func TestGloasCapture(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, tc := range []struct {
-		name string
-		fork string
-	}{
-		{"transition.history.json", fulu}, {"1.history.json", gloas}, {"2.history.json", gloas},
-	} {
-		h, err := jsonfile.Read[History](filepath.Join(dir, tc.name))
+	for _, name := range []string{"1.history.json", "2.history.json"} {
+		h, err := jsonfile.Read[History](filepath.Join(dir, name))
 		if err != nil {
 			t.Fatal(err)
 		}
 		endpoint, err := h.Successor(a, parent)
-		if err != nil || h.Evidence.Light.Version != gloas || a.fork(endpoint.BeaconSlot) != tc.fork {
-			t.Fatalf("%s: wrong transition endpoint: %v", tc.name, err)
+		if err != nil || h.Evidence.Light.Version != gloas || endpoint.ForkVersion != developmentGloasVersion {
+			t.Fatalf("%s: wrong transition endpoint: %v", name, err)
 		}
-		if tc.name == "1.history.json" {
+		if name == "1.history.json" {
 			parent = endpoint
 		}
-		if tc.name == "2.history.json" {
+		if name == "2.history.json" {
 			if !a.Chain.IsAmsterdam(h.Evidence.Header.Number, h.Evidence.Header.Time) {
 				t.Fatal("missing executed Amsterdam block")
 			}
@@ -309,28 +318,30 @@ func TestGloasCapture(t *testing.T) {
 		}
 		h.Evidence.Light.Data.Finalized.Branch[0][0] ^= 1
 		if _, err := Authenticate(a, h.Evidence); err == nil {
-			t.Fatal("accepted incorrect execution branch", tc.name)
+			t.Fatal("accepted incorrect execution branch", name)
 		}
 	}
 }
 
 func TestNonzeroGenesisFinalityLeaf(t *testing.T) {
-	const dir = "../spec/testvectors/checkpoint-history/window/"
-	a, err := jsonfile.Read[Authority](dir + "source/authority.json")
+	a, err := jsonfile.Read[Authority]("../spec/genesis/authority.json")
 	if err != nil {
 		t.Fatal(err)
 	}
-	raw, err := os.ReadFile(dir + "rejected-committee.json")
+	var fixture struct {
+		Evidence
+		ZeroCheckpointUpdate json.RawMessage
+	}
+	raw, err := os.ReadFile("../spec/testvectors/committee-transition.json")
 	if err != nil {
 		t.Fatal(err)
 	}
-	var e Evidence
-	if err = json.Unmarshal(raw, &e); err != nil {
+	if err := json.Unmarshal(raw, &fixture); err != nil {
 		t.Fatal(err)
 	}
-	if len(e.Updates) != 1 {
-		t.Fatal("expected period 0 update")
-	}
+	a.LightClient.Checkpoint = common.HexToHash("0x9d1cf17e894113d1585e8feb027125bdd70b2f6fc827e31a2bb27f1e5f9ae6b1")
+	e := fixture.Evidence
+	e.Updates = []json.RawMessage{fixture.ZeroCheckpointUpdate}
 	var u api.CommitteeUpdate
 	if err = json.Unmarshal(e.Updates[0], &u); err != nil {
 		t.Fatal(err)
@@ -341,11 +352,11 @@ func TestNonzeroGenesisFinalityLeaf(t *testing.T) {
 		t.Fatal("expected populated genesis header from slot 56 update")
 	}
 	branch := u.Update.FinalityBranch
-	fuluFinalizedRoot := beaconparams.StateIndexFinalBlock(fulu)
-	if err := merkle.VerifyNormalizedProof(h.StateRoot, fuluFinalizedRoot, branch, merkle.Value{}); err != nil {
+	finalizedRoot := beaconparams.StateIndexFinalBlock(gloas)
+	if err := merkle.VerifyNormalizedProof(h.StateRoot, finalizedRoot, branch, merkle.Value{}); err != nil {
 		t.Fatalf("zero checkpoint leaf: %v", err)
 	}
-	if err := merkle.VerifyNormalizedProof(h.StateRoot, fuluFinalizedRoot, branch, merkle.Value(fin.Hash())); err == nil {
+	if err := merkle.VerifyNormalizedProof(h.StateRoot, finalizedRoot, branch, merkle.Value(fin.Hash())); err == nil {
 		t.Fatal("returned genesis header matches zero checkpoint")
 	}
 	if _, err := Authenticate(a, e); err == nil || err.Error() != "invalid finalized header proof: root mismatch" {
@@ -375,69 +386,53 @@ func TestPrysmPeriodZeroCommittee(t *testing.T) {
 		t.Fatal("expected the independently confirmed slot 64 checkpoint")
 	}
 	cfg := &beaconparams.ChainConfig{GenesisTime: a.BeaconGenesis.Time, GenesisValidatorsRoot: a.BeaconGenesis.Validators}
-	cfg.AddFork("FULU", a.FuluEpoch, a.LightClient.ForkVersion)
-	cfg.AddFork("GLOAS", a.GloasEpoch, a.LightClient.GloasVersion)
+	cfg.AddFork("GLOAS", 0, a.LightClient.ForkVersion)
 	if _, err := a.nextCommittee(cfg, sample.Evidence.Bootstrap.Data.Committee, sample.Update, 0, 129); err != nil {
 		t.Fatal(err)
 	}
 }
 
 func TestPrysmPeriodOneFinality(t *testing.T) {
-	for _, tc := range []struct {
-		path, checkpoint string
-		slot             uint64
-		preset           Preset
-	}{
-		{"prysm-period-one.json", "0x3956e3466c246e27ca52cc89f67d56f819414733d4eaade06cec05f4123bbaed", 64, Mainnet},
-		{"minimal/period-one.json", "0x042fd1851ee5a644dae32e2d1b4ba367e1567f6ec50b5838ece8b8d4c6ba7b2f", 32, Minimal},
-	} {
-		t.Run(string(tc.preset), func(t *testing.T) {
-			raw, err := os.ReadFile(filepath.Join("../spec/testvectors/checkpoint-history", tc.path))
-			if err != nil {
-				t.Fatal(err)
-			}
-			var sample struct {
-				Authority Authority
-				Evidence  Evidence
-				Reference struct {
-					BeaconRoot      common.Hash
-					BeaconSlot      uint64
-					ExecutionHash   common.Hash
-					ExecutionNumber uint64
-				}
-			}
-			if err := json.Unmarshal(raw, &sample); err != nil {
-				t.Fatal(err)
-			}
-			e := sample.Evidence
-			if sample.Authority.LightClient.Checkpoint != common.HexToHash(tc.checkpoint) ||
-				e.Bootstrap.Data.Header.Beacon.Slot != tc.slot || len(e.Updates) != 1 ||
-				tc.preset.period(e.Light.Data.SignatureSlot) != 1 || tc.preset.period(e.Light.Data.Attested.Beacon.Slot) != 1 || tc.preset.period(e.Light.Data.Finalized.Beacon.Slot) != 1 {
-				t.Fatal("expected the original Fulu checkpoint and a period 1 finality update")
-			}
-			anchor, err := Authenticate(sample.Authority, e)
-			if err != nil {
-				t.Fatal(err)
-			}
-			ref := sample.Reference
-			if anchor.Finality != ref.BeaconRoot || anchor.BeaconSlot != ref.BeaconSlot || anchor.Execution != ref.ExecutionHash || anchor.Number != ref.ExecutionNumber {
-				t.Fatalf("anchor differs from reference CL/EL: %+v", anchor)
-			}
-			other := sample.Authority
-			if tc.preset == Minimal {
-				other.Preset = Mainnet
-			} else {
-				other.Preset = Minimal
-			}
-			if _, err := Authenticate(other, e); err == nil {
-				t.Fatal("accepted mismatched preset")
-			}
+	raw, err := os.ReadFile("../spec/testvectors/checkpoint-history/minimal/period-one.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sample struct {
+		Authority Authority
+		Evidence  Evidence
+		Reference struct {
+			BeaconRoot      common.Hash
+			BeaconSlot      uint64
+			ExecutionHash   common.Hash
+			ExecutionNumber uint64
+		}
+	}
+	if err := json.Unmarshal(raw, &sample); err != nil {
+		t.Fatal(err)
+	}
+	e := sample.Evidence
+	if sample.Authority.Preset != Minimal || sample.Authority.LightClient.Checkpoint != common.HexToHash("0xd547a524e68c4f6586edf7d325315726a131b36e6a83cf788233fb60e50cfe9a") ||
+		e.Bootstrap.Data.Header.Beacon.Slot != 16 || len(e.Updates) != 1 ||
+		Minimal.period(e.Light.Data.SignatureSlot) != 1 || Minimal.period(e.Light.Data.Attested.Beacon.Slot) != 1 || Minimal.period(e.Light.Data.Finalized.Beacon.Slot) != 1 {
+		t.Fatal("expected the original Gloas checkpoint and a period 1 finality update")
+	}
+	anchor, err := Authenticate(sample.Authority, e)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref := sample.Reference
+	if anchor.Finality != ref.BeaconRoot || anchor.BeaconSlot != ref.BeaconSlot || anchor.Execution != ref.ExecutionHash || anchor.Number != ref.ExecutionNumber {
+		t.Fatalf("anchor differs from reference CL/EL: %+v", anchor)
+	}
+	other := sample.Authority
+	other.Preset = Mainnet
+	if _, err := Authenticate(other, e); err == nil {
+		t.Fatal("accepted mismatched preset")
+	}
 
-			e.Updates = nil
-			if _, err := Authenticate(sample.Authority, e); err == nil || err.Error() != "missing serialized sync committee #1" {
-				t.Fatalf("missing period 0 transition: %v", err)
-			}
-		})
+	e.Updates = nil
+	if _, err := Authenticate(sample.Authority, e); err == nil || err.Error() != "missing serialized sync committee #1" {
+		t.Fatalf("missing period 0 transition: %v", err)
 	}
 }
 

@@ -663,7 +663,7 @@ func TestSettlementBlobCapacity(t *testing.T) {
 }
 
 // TestPublicationGasInputs uses the same signed NORMAL workload as the live
-// capacity test. Retain complete recovered inputs for replay on both forks.
+// capacity test. Retain complete recovered inputs for both publication schemes.
 func TestPublicationGasInputs(t *testing.T) {
 	sizes := []int{1, 2, 5, 6, 7, 8, 11, 12, 13, 18, 19, 24, 25, 65, 78, 79, 128, 129, 133, 193, 248, 249, 255, 256}
 	// A repeated size would overwrite the same JSON and Blob files.
@@ -856,7 +856,7 @@ func TestNormalDuringSettlementBacklog(t *testing.T) {
 	if work == "" {
 		t.Skip("requires prepared capacity range")
 	}
-	p, err := jsonfile.Read[da.Prepared](filepath.Join(work, "gloas.batch.json"))
+	p, err := jsonfile.Read[da.Prepared](filepath.Join(work, "next.batch.json"))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -1,20 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/../.."
+if (( $# )); then
+  echo 'usage: METIS_L1_DATA=DIR bash tools/l1/up.sh' >&2
+  exit 2
+fi
 work=${METIS_L1_DATA:-build/l1}
 compose=(docker compose -f tools/l1/compose.yaml)
-fork_args=(--fork fulu)
 ethgen_version=v0.0.3
-slot_seconds=3
-validators=128
-if [[ ${1:-} == gloas ]]; then
-  work=${2:-${METIS_L1_DATA:-build/l1-gloas}}
-  compose+=(-p "${COMPOSE_PROJECT_NAME:-metisl2-l1-gloas}")
-  fork_epoch=6
-  slot_seconds=2
-  validators=64
-  fork_args+=(--fork-epoch "gloas=$fork_epoch")
-fi
 mkdir -p "$(dirname "$work")"
 export METIS_L1_DATA
 METIS_L1_DATA=$(cd "$(dirname "$work")" && pwd)/$(basename "$work")
@@ -27,8 +20,8 @@ if [[ ! -e "$work/network/consensus/genesis.ssz" ]]; then
     mkdir -p "${generator%/*}"
     GOBIN="${generator%/*}" go install "github.com/islishude/eth-genesis-generator/cmd/ethgen@$ethgen_version"
   fi
-  "$generator" init --preset-base "${L1_PRESET:-minimal}" --out "$stage" --chain-id 754157 --validator-count "$validators" \
-    "${fork_args[@]}" --execution-contracts system,utils --consensus-param "SLOT_DURATION_MS=$((slot_seconds*1000))"
+  "$generator" init --preset-base "${L1_PRESET:-minimal}" --out "$stage" --chain-id 754157 --validator-count 128 \
+    --fork gloas --execution-contracts system,utils --consensus-param SLOT_DURATION_MS=3000
   "$generator" generate --config "$stage/genesis.yaml" --out "$stage/network"
   (umask 077; openssl rand -hex 32 > "$stage/jwt")
   [[ ! -e "$work" ]] || { echo "Incomplete $work; move it aside before creating a new chain." >&2; exit 1; }

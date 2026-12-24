@@ -323,7 +323,7 @@ function replay(work, kind) {
   const { rootVector, ...cache } = load("cache-vector");
   if (kind === "cache") return cache;
   if (kind === "bootstrap") {
-    const { acceptedID } = load("fulu.accepted");
+    const { acceptedID } = load("first.accepted");
     // enableReceiving has sourceDomain, originIdentity and acceptedID as its first three fields.
     const [, , embedded] = decodeAbiParameters(
       parseAbiParameters("bytes32,bytes32,bytes32"),

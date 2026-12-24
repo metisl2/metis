@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
-	"math"
 	"math/big"
 	"math/bits"
 
@@ -34,10 +33,15 @@ type Authority struct {
 		Validators common.Hash `json:"genesis_validators_root"`
 	}
 	SlotSeconds uint64
-	FuluEpoch   uint64 `json:",string"`
-	GloasEpoch  uint64 `json:",string"`
-
 	LightClient *LightClientAuthority `json:",omitempty"`
+}
+
+// The trusted network description must not silently discard an activation schedule.
+func (a *Authority) UnmarshalJSON(raw []byte) error {
+	type authority Authority
+	d := json.NewDecoder(bytes.NewReader(raw))
+	d.DisallowUnknownFields()
+	return d.Decode((*authority)(a))
 }
 
 // The Beacon API encodes integers as decimal strings. geth accepts that form
@@ -71,57 +75,21 @@ type lightHeader struct {
 	Branch             proofBranch     `json:"execution_branch"`
 }
 
-const (
-	fulu  = "fulu"
-	gloas = "gloas"
-)
+const gloas = "gloas"
 
-func (a Authority) fork(slot uint64) string {
-	if slot/a.Preset.SlotsPerEpoch() >= a.GloasEpoch {
-		return gloas
+func (h lightHeader) executionProof(wire string) (*beacon.GloasExecutionProof, error) {
+	if wire != gloas || h.ExecutionBlockHash == nil || len(h.Execution) != 0 || len(h.Branch) != bits.Len64(beaconparams.BodyIndexExecBlockHashGloas)-1 {
+		return nil, errors.New("invalid Gloas execution proof")
 	}
-	return fulu
+	return &beacon.GloasExecutionProof{ExecutionBlockHash: *h.ExecutionBlockHash, Branch: merkle.Values(h.Branch)}, nil
 }
 
-// Historical headers may be upgraded into the later light-client container.
-func (a Authority) supportsWire(version string, slot uint64) bool {
-	return version == a.fork(slot) || (version == gloas && a.GloasEpoch != math.MaxUint64)
-}
-
-func (a Authority) forkVersion(slot uint64) [4]byte {
-	if a.fork(slot) == gloas {
-		return developmentGloasVersion
-	}
-	return developmentFuluVersion
-}
-
-func (h lightHeader) executionProof(wire string) (beacon.ExecutionProof, error) {
-	switch wire {
-	case gloas:
-		if h.ExecutionBlockHash == nil || len(h.Execution) != 0 || len(h.Branch) != bits.Len64(beaconparams.BodyIndexExecBlockHashGloas)-1 {
-			return nil, errors.New("invalid Gloas execution proof")
-		}
-		return &beacon.GloasExecutionProof{ExecutionBlockHash: *h.ExecutionBlockHash, Branch: merkle.Values(h.Branch)}, nil
-	case fulu:
-		if h.ExecutionBlockHash != nil {
-			return nil, errors.New("wrong execution proof format")
-		}
-		header, err := beacon.ExecutionHeaderFromJSON(fulu, h.Execution)
-		if err != nil {
-			return nil, err
-		}
-		return &beacon.LegacyHeaderProof{PayloadHeader: header, Branch: merkle.Values(h.Branch)}, nil
-	default:
-		return nil, errors.New("unknown execution proof fork")
-	}
-}
-
-func (h lightHeader) executedHash(wire, historical string) (common.Hash, error) {
+func (h lightHeader) executedHash(wire string) (common.Hash, error) {
 	proof, err := h.executionProof(wire)
 	if err != nil {
 		return common.Hash{}, err
 	}
-	return proof.BlockHash(), proof.Validate(h.Beacon.BodyRoot, historical)
+	return proof.BlockHash(), proof.Validate(h.Beacon.BodyRoot, gloas)
 }
 
 type Candidate struct {
@@ -151,49 +119,42 @@ func (a Authority) validate() error {
 	if a.LightClient == nil {
 		return errors.New("trusted Beacon checkpoint required")
 	}
-	if !a.Preset.Valid() || a.Chain == nil || a.Chain.ChainID == nil || a.Chain.ChainID.Cmp(big.NewInt(L1ChainID)) != 0 || a.Genesis == (common.Hash{}) || a.BeaconGenesis.Validators == (common.Hash{}) || a.FuluEpoch != 0 ||
+	if !a.Preset.Valid() || a.Chain == nil || a.Chain.ChainID == nil || a.Chain.ChainID.Cmp(big.NewInt(L1ChainID)) != 0 || a.Genesis == (common.Hash{}) || a.BeaconGenesis.Validators == (common.Hash{}) ||
 		(a.SlotSeconds != developmentSlotSeconds && a.SlotSeconds != fastDevelopmentSlotSeconds) {
 		return errors.New("unsupported authority profile")
 	}
 	if err := a.Chain.CheckConfigForkOrder(); err != nil {
 		return err
 	}
-	if !a.Chain.IsOsaka(common.Big0, a.BeaconGenesis.Time) {
-		return errors.New("expected Osaka execution at Fulu genesis")
-	}
-	if a.GloasEpoch != math.MaxUint64 {
-		epochSeconds := a.SlotSeconds * a.Preset.SlotsPerEpoch()
-		if a.GloasEpoch == 0 || a.GloasEpoch > (math.MaxUint64-a.BeaconGenesis.Time)/epochSeconds || a.Chain.AmsterdamTime == nil || *a.Chain.AmsterdamTime != a.BeaconGenesis.Time+a.GloasEpoch*epochSeconds || !bytes.Equal(a.LightClient.GloasVersion, developmentGloasVersion[:]) {
-			return errors.New("inconsistent Gloas and Amsterdam schedule")
-		}
-	} else if a.Chain.AmsterdamTime != nil {
-		return errors.New("execution upgrade without Gloas")
+	if !a.Chain.IsOsaka(common.Big0, 0) || !a.Chain.IsAmsterdam(common.Big0, 0) {
+		return errors.New("expected Amsterdam at genesis")
 	}
 	return nil
 }
 
 // Authenticate binds the complete execution header to a signed finalized Beacon
-// header rooted at the caller's independent Fulu checkpoint.
+// header rooted at the caller's independent Gloas checkpoint.
 func Authenticate(a Authority, c Evidence) (Anchor, error) {
 	var out Anchor
 	if err := a.validate(); err != nil {
 		return out, err
 	}
-	if c.ExecutionGenesis == nil || c.ExecutionGenesis.Number == nil || c.ExecutionGenesis.Number.Sign() != 0 || c.ExecutionGenesis.Hash() != a.Genesis {
+	if c.ExecutionGenesis == nil || c.ExecutionGenesis.Number == nil || c.ExecutionGenesis.Number.Sign() != 0 || c.ExecutionGenesis.Hash() != a.Genesis ||
+		c.ExecutionGenesis.Time != a.BeaconGenesis.Time || c.ExecutionGenesis.SlotNumber == nil || *c.ExecutionGenesis.SlotNumber != 0 || c.ExecutionGenesis.BlockAccessListHash == nil {
 		return out, errors.New("execution genesis differs from selected Ethereum network")
 	}
 	d := c.Light.Data
 	observed, finalized := d.Attested.Beacon, d.Finalized.Beacon
-	if !a.supportsWire(c.Light.Version, observed.Slot) || observed.Slot < finalized.Slot {
+	if c.Light.Version != gloas || observed.Slot < finalized.Slot {
 		return out, errors.New("wrong fork or observation")
 	}
 	if err := a.verifyCommittee(c); err != nil {
 		return out, err
 	}
-	if err := merkle.VerifyNormalizedProof(observed.StateRoot, beaconparams.StateIndexFinalBlock(a.fork(observed.Slot)), merkle.Values(d.Branch), merkle.Value(finalized.Hash())); err != nil {
+	if err := merkle.VerifyNormalizedProof(observed.StateRoot, beaconparams.StateIndexFinalBlock(gloas), merkle.Values(d.Branch), merkle.Value(finalized.Hash())); err != nil {
 		return out, err
 	}
-	execution, err := d.Finalized.executedHash(c.Light.Version, a.fork(finalized.Slot))
+	execution, err := d.Finalized.executedHash(c.Light.Version)
 	if err != nil {
 		return out, err
 	}
@@ -213,15 +174,12 @@ func Authenticate(a Authority, c Evidence) (Anchor, error) {
 	}
 	return Anchor{
 		AuthenticationVersion: common.Hash(protocol.V1Rules().AuthenticationVersion),
-		Observation:           observed.Hash(), Finality: finalized.Hash(), BeaconSlot: finalized.Slot, ForkVersion: a.forkVersion(finalized.Slot),
+		Observation:           observed.Hash(), Finality: finalized.Hash(), BeaconSlot: finalized.Slot, ForkVersion: developmentGloasVersion,
 		Execution: execution, State: h.Root, Number: h.Number.Uint64(), Time: h.Time, BaseFee: new(big.Int).Set(h.BaseFee), BlobFee: blobFee,
 	}, nil
 }
 
-var (
-	developmentFuluVersion  = [4]byte{0x06, 0x0b, 0x81, 0xed}
-	developmentGloasVersion = [4]byte{0x07, 0x0b, 0x81, 0xed}
-)
+var developmentGloasVersion = [4]byte{0x07, 0x0b, 0x81, 0xed}
 
 type Evidence struct {
 	Candidate
@@ -230,19 +188,16 @@ type Evidence struct {
 	Updates          []json.RawMessage `json:"updates"`
 }
 
-// A Gloas body selects an earlier execution slot, including the last Osaka
-// payload at the fork boundary. EL fields are governed by that payload's time.
-func (a Authority) validateExecutionFork(h *types.Header, finalizedSlot uint64) error {
+// A Gloas bid authenticates the executed parent, possibly across skipped slots.
+func (a Authority) validateExecutionFork(h *types.Header, beaconSlot uint64) error {
 	if h.Time < a.BeaconGenesis.Time {
 		return errors.New("execution timestamp before genesis")
 	}
 	elapsed := h.Time - a.BeaconGenesis.Time
-	slot := elapsed / a.SlotSeconds
-	if elapsed%a.SlotSeconds != 0 || (a.fork(finalizedSlot) == fulu && slot != finalizedSlot) || (a.fork(finalizedSlot) == gloas && slot >= finalizedSlot) {
-		return errors.New("execution timestamp differs from historical fork")
+	if a.SlotSeconds == 0 || elapsed%a.SlotSeconds != 0 || elapsed/a.SlotSeconds >= beaconSlot {
+		return errors.New("execution timestamp must match an earlier Beacon slot")
 	}
-	amsterdam := a.Chain.IsAmsterdam(h.Number, h.Time)
-	if !a.Chain.IsOsaka(h.Number, h.Time) || (h.BlockAccessListHash != nil) != amsterdam || (h.SlotNumber != nil) != amsterdam || (amsterdam && *h.SlotNumber != slot) {
+	if h.BlockAccessListHash == nil || h.SlotNumber == nil || *h.SlotNumber != elapsed/a.SlotSeconds {
 		return errors.New("execution fork differs from header")
 	}
 	return nil

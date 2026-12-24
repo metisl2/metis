@@ -1,7 +1,6 @@
 package checkpoint
 
 import (
-	"math"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -11,7 +10,7 @@ import (
 	"github.com/metisl2/metis/protocol"
 )
 
-// Captured Fulu header, independently encoded by the deployment tools and
+// Captured Gloas header, independently encoded by the deployment tools and
 // registered through EIP-4788 in HistoryRegistry.t.sol.
 func TestHistoryVersionBinding(t *testing.T) {
 	v, err := jsonfile.Read[struct {
@@ -22,7 +21,7 @@ func TestHistoryVersionBinding(t *testing.T) {
 		t.Fatal(err)
 	}
 	route := RegistryRoute{HistoryInstance: v.Instance}
-	rules := ApprovedRules(l1source.Authority{Genesis: v.Network, GloasEpoch: math.MaxUint64, Preset: l1source.Mainnet})
+	rules := ApprovedRules(l1source.Authority{Genesis: v.Network, Preset: l1source.Mainnet})
 	anchor, err := route.Anchor(v.Registration, v.CheckpointID, HistoryV1, rules)
 	if err != nil || anchor.Slot != 64 || anchor.StateRoot != v.StateRoot {
 		t.Fatal("shared checkpoint", anchor, err)
@@ -50,15 +49,15 @@ func TestHistoryVersionBinding(t *testing.T) {
 }
 
 func TestIndependentHistoryUpgrade(t *testing.T) {
-	reg := fixture[Registration](t, "fulu-registration")
-	v1 := common.HexToHash("0xd6190ee1415d645652a87c931cc4aabf22d0c017abff4273314a96a2b0c0c6f0")
-	oldProof := fixture[Opening](t, "fulu-recent")
+	reg := fixture[Registration](t, "window/recent-registration")
+	v1 := common.HexToHash("0xc5ba85a16f1e814b89ab25326667583057fd4d102bfbde5d42a3e5f1720f4a43")
+	oldProof := fixture[Opening](t, "window/recent-opening")
 	route := RegistryRoute{HistoryInstance: reg.Instance}
-	rules := ApprovedRules(l1source.Authority{Genesis: reg.Network, GloasEpoch: math.MaxUint64, Preset: l1source.Mainnet})
+	rules := ApprovedRules(l1source.Authority{Genesis: reg.Network, Preset: l1source.Mainnet})
 	checkOld := func() {
 		t.Helper()
 		a, err := route.Anchor(reg, v1, 1, rules)
-		if err != nil || a.GloasEpoch != math.MaxUint64 {
+		if err != nil || a.Preset != l1source.Mainnet {
 			t.Fatal("lost old registration", err)
 		}
 		if _, err := a.Verify(oldProof); err != nil {
@@ -66,9 +65,8 @@ func TestIndependentHistoryUpgrade(t *testing.T) {
 		}
 	}
 	checkOld()
-	// Test-only H2 recognizes Gloas starting at epoch 6. Exercise the actual
-	// Gloas state branch, including a target block still using Fulu rules.
-	next := fixture[Registration](t, "gloas-registration")
+	// H2 can register the same header independently of H1.
+	next := reg
 	next.HistoryVersion = 2
 	v2, err := next.ID()
 	if err != nil {
@@ -77,13 +75,13 @@ func TestIndependentHistoryUpgrade(t *testing.T) {
 	if _, err := route.Anchor(next, v2, 2, rules); err == nil {
 		t.Fatal("production rules accepted H2")
 	}
-	rules.Versions[2] = BeaconRules{Preset: l1source.Mainnet, GloasEpoch: 6}
+	rules.Versions[2] = l1source.Mainnet
 	a, err := route.Anchor(next, v2, 2, rules)
 	if err != nil {
 		t.Fatal(err)
 	}
-	p := fixture[Opening](t, "gloas-recent")
-	header := fixture[struct{ Hash common.Hash }](t, "160.execution")
+	p := oldProof
+	header := fixture[struct{ Hash common.Hash }](t, "window/target.execution")
 	got, err := a.Verify(p)
 	if err != nil || got.Hash() != header.Hash {
 		t.Fatal("H2 proof", err)
@@ -92,14 +90,12 @@ func TestIndependentHistoryUpgrade(t *testing.T) {
 		t.Fatal("trusted H1 overridden by H2 preimage")
 	}
 	checkOld()
-	for _, wrong := range []BeaconRules{rules.Versions[1], {Preset: l1source.Minimal, GloasEpoch: 6}} {
-		rules.Versions[2] = wrong
-		a, err := route.Anchor(next, v2, 2, rules)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := a.Verify(p); err == nil {
-			t.Fatal("wrong history rules verified the same proof")
-		}
+	rules.Versions[2] = l1source.Minimal
+	a, err = route.Anchor(next, v2, 2, rules)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.Verify(p); err == nil {
+		t.Fatal("wrong history rules verified the same proof")
 	}
 }

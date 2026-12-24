@@ -29,7 +29,7 @@ source tools/da/publisher.sh
 api="http://$(cat "$work/$name.listen")"
 # The broadcaster's port can change when the persistent EL pair restarts.
 el=$(jq -er .el0 "$work/sources.json")
-if [[ ${METIS_CHECK_ARCHIVE_GATE:-0} == 1 && $name == fulu ]]; then
+if [[ ${METIS_CHECK_ARCHIVE_GATE:-0} == 1 && $name == first ]]; then
   publisher=$(jq -er .Domain.Sender "$work/publisher.account.json")
   nonce=$(cast nonce "$publisher" --block pending --rpc-url "$el")
   jq '.Bucket="missing-da-archive"' "$METIS_DA_ARCHIVE_CONFIG" > "$work/failed-archive.json"

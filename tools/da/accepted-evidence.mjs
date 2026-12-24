@@ -11,7 +11,7 @@ import { existsSync, readFileSync, renameSync, rmSync, writeFileSync, mkdirSync 
 import { join } from "node:path";
 import { createPublicClient, defineChain, http } from "viem";
 import { nativeAccepted } from "./native.mjs";
-const [work, mode = "cross-fork", selected] = process.argv.slice(2);
+const [work, mode = "ranges", selected] = process.argv.slice(2);
 const path = (n) => join(work, n);
 const load = (n) => parseProtocolJSON(readFileSync(path(n)));
 const save = (n, v) => saveTask(path(n), v, stringifyProtocolJSON);
@@ -30,7 +30,7 @@ if (demand) {
 }
 const { id, registration } =
   demand?.checkpoint ??
-  load("window/settlement-" + (mode === "reorg" || mode === "fulu" ? "fulu" : "gloas") + ".json");
+  load("window/settlement-" + (mode === "reorg" || mode === "first" ? "first" : "next") + ".json");
 const rules = checkHistoryCheckpoint({ id, registration }, route, auth);
 const dir = "accepted-finality";
 mkdirSync(path(dir), { recursive: true });
@@ -78,6 +78,7 @@ while (slot > 0) {
   if (res.ok) {
     const signed = await res.json();
     assert.equal(signed.execution_optimistic, false);
+    assert.equal(signed.version, "gloas");
     block = signed.data;
     break;
   }
@@ -85,8 +86,7 @@ while (slot > 0) {
   slot--;
 }
 const body = block.message.body;
-const blockHash =
-  body.execution_payload?.block_hash ?? body.signed_execution_payload_bid.message.parent_block_hash;
+const blockHash = body.signed_execution_payload_bid.message.parent_block_hash;
 const el = await client.request({ method: "eth_getBlockByHash", params: [blockHash, false] });
 // Long gaps in beacon block production can leave even a later registered
 // checkpoint pointing at an execution block preceding this acceptance.
@@ -133,7 +133,7 @@ async function openHistory() {
   }
 }
 const history = await openHistory();
-for (const name of selected ? [selected] : mode === "reorg" ? ["fulu"] : ["fulu", "gloas"]) {
+for (const name of selected ? [selected] : mode === "reorg" ? ["first"] : ["first", "next"]) {
   const { acceptedID, height } = demand ?? load(name + ".accepted.json");
   const { verified } = await requestAcceptedFinalityEvidence(
     path("route.json"),
@@ -145,7 +145,10 @@ for (const name of selected ? [selected] : mode === "reorg" ? ["fulu"] : ["fulu"
     history,
     blockHash,
   );
-  const native = nativeAccepted(work, acceptedID, id, true);
+  // A mined registration can take more than two minutes to finalize on
+  // a mainnet preset even with the local two-second slots.
+  const waitSeconds = Math.max(120, 4 * rules.slotsPerEpoch * auth.slotSeconds);
+  const native = nativeAccepted(work, acceptedID, id, `${waitSeconds}s`);
   assert.equal(BigInt(native.H), BigInt(height));
   assert.equal(native.BlockID, verified.BlockID);
   if (!demand) {

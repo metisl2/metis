@@ -47,12 +47,10 @@ func (p Preset) committeeProof(c *altair.SyncCommittee, root common.Hash, index 
 	return merkle.VerifyNormalizedProof(root, index, merkle.Values(branch), merkle.Value(leaf))
 }
 
-// LightClientAuthority pins the Fulu bootstrap and signing versions for the
-// trusted fork schedule. GloasVersion is required when Gloas is scheduled.
+// LightClientAuthority pins the Gloas bootstrap and signing version.
 type LightClientAuthority struct {
-	Checkpoint   common.Hash
-	ForkVersion  hexutil.Bytes
-	GloasVersion hexutil.Bytes `json:",omitempty"`
+	Checkpoint  common.Hash
+	ForkVersion hexutil.Bytes
 }
 
 type bootstrap struct {
@@ -70,15 +68,12 @@ func (a Authority) verifyCommittee(c Evidence) error {
 	lc := a.LightClient
 	b := c.Bootstrap.Data
 	d := c.Light.Data
-	if !slices.Equal(lc.ForkVersion, developmentFuluVersion[:]) || !a.supportsWire(c.Bootstrap.Version, b.Header.Beacon.Slot) || a.fork(b.Header.Beacon.Slot) != fulu || b.Committee == nil || b.Header.Beacon.Hash() != lc.Checkpoint || d.Finalized.Beacon.Slot < b.Header.Beacon.Slot || (d.Finalized.Beacon.Slot == b.Header.Beacon.Slot && d.Finalized.Beacon != b.Header.Beacon) {
+	if !slices.Equal(lc.ForkVersion, developmentGloasVersion[:]) || c.Bootstrap.Version != gloas || b.Committee == nil || b.Header.Beacon.Hash() != lc.Checkpoint || d.Finalized.Beacon.Slot < b.Header.Beacon.Slot || (d.Finalized.Beacon.Slot == b.Header.Beacon.Slot && d.Finalized.Beacon != b.Header.Beacon) {
 		return errors.New("wrong trusted light client bootstrap")
 	}
 	cfg := &params.ChainConfig{GenesisTime: a.BeaconGenesis.Time, GenesisValidatorsRoot: a.BeaconGenesis.Validators, Checkpoint: lc.Checkpoint}
-	cfg.AddFork("FULU", a.FuluEpoch, lc.ForkVersion)
-	if len(lc.GloasVersion) > 0 {
-		cfg.AddFork("GLOAS", a.GloasEpoch, lc.GloasVersion)
-	}
-	if err := a.Preset.committeeProof(b.Committee, b.Header.Beacon.StateRoot, params.StateIndexSyncCommittee(fulu), b.Branch); err != nil {
+	cfg.AddFork("GLOAS", 0, lc.ForkVersion)
+	if err := a.Preset.committeeProof(b.Committee, b.Header.Beacon.StateRoot, params.StateIndexSyncCommittee(gloas), b.Branch); err != nil {
 		return err
 	}
 	keys := b.Committee
@@ -100,7 +95,7 @@ func (a Authority) verifyCommittee(c Evidence) error {
 	if !d.Aggregate.quorum(a.Preset) || d.SignatureSlot <= d.Attested.Beacon.Slot {
 		return errors.New("invalid finality signature participation or slot")
 	}
-	if _, err := d.Attested.executedHash(c.Light.Version, a.fork(d.Attested.Beacon.Slot)); err != nil {
+	if _, err := d.Attested.executedHash(c.Light.Version); err != nil {
 		return err
 	}
 	if !a.verifySignature(cfg, keys, d.Attested.Beacon, d.SignatureSlot, d.Aggregate) {
@@ -109,8 +104,7 @@ func (a Authority) verifyCommittee(c Evidence) error {
 	return nil
 }
 
-// Sync committee signatures use the fork at signature_slot - 1, which can
-// differ from the attested header's fork when slots around activation are skipped.
+// Sync committee signatures use the domain at signature_slot - 1.
 func (a Authority) verifySignature(cfg *params.ChainConfig, keys *altair.SyncCommittee, h BeaconHeader, slot uint64, aggregate *syncAggregate) bool {
 	root, err := cfg.Forks.SigningRoot((slot-1)/a.Preset.SlotsPerEpoch(), h.Hash())
 	if err != nil {
@@ -155,7 +149,7 @@ func (a Authority) nextCommittee(cfg *params.ChainConfig, keys *altair.SyncCommi
 		return nil, errors.New("missing committee update header")
 	}
 	h, f := d.Attested.Beacon, d.Finalized.Beacon
-	if !a.supportsWire(u.Version, h.Slot) || a.Preset.period(h.Slot) != period || d.SignatureSlot <= h.Slot || d.SignatureSlot > target || !d.Aggregate.quorum(a.Preset) || f.Slot > h.Slot {
+	if u.Version != gloas || a.Preset.period(h.Slot) != period || d.SignatureSlot <= h.Slot || d.SignatureSlot > target || !d.Aggregate.quorum(a.Preset) || f.Slot > h.Slot {
 		return nil, errors.New("invalid historical committee transition")
 	}
 	if a.Preset.period(d.SignatureSlot) != period {
@@ -164,11 +158,10 @@ func (a Authority) nextCommittee(cfg *params.ChainConfig, keys *altair.SyncCommi
 	if a.Preset.period(f.Slot) != period {
 		return nil, errors.New("finalized header is from different period")
 	}
-	fork := a.fork(h.Slot)
-	if err := merkle.VerifyNormalizedProof(h.StateRoot, params.StateIndexFinalBlock(fork), merkle.Values(d.Finality), merkle.Value(f.Hash())); err != nil {
+	if err := merkle.VerifyNormalizedProof(h.StateRoot, params.StateIndexFinalBlock(gloas), merkle.Values(d.Finality), merkle.Value(f.Hash())); err != nil {
 		return nil, fmt.Errorf("invalid finalized header proof: %w", err)
 	}
-	if err := a.Preset.committeeProof(d.Next, h.StateRoot, params.StateIndexNextSyncCommittee(fork), d.Branch); err != nil {
+	if err := a.Preset.committeeProof(d.Next, h.StateRoot, params.StateIndexNextSyncCommittee(gloas), d.Branch); err != nil {
 		return nil, fmt.Errorf("invalid next sync committee proof: %w", err)
 	}
 	if !a.verifySignature(cfg, keys, h, d.SignatureSlot, d.Aggregate) {

@@ -2,7 +2,7 @@ services:
   el0:
     networks: [left, peers]
   bn0:
-    command: ["--datadir=/beacon", "--execution-endpoint=http://el0:8551", "--p2p-local-ip=0.0.0.0"]
+    command: ["--datadir=/beacon", "--execution-endpoint=http://el0:8551", "--p2p-local-ip=0.0.0.0", "--p2p-static-id=false"]
     networks: [left, peers]
   validator:
     networks: [left]
@@ -11,7 +11,7 @@ services:
       right: {gw_priority: 1}
       peers: {}
   bn1:
-    command: ["--datadir=/beacon", "--execution-endpoint=http://el1:8551", "--p2p-local-ip=0.0.0.0", "--peer=${BOOTNODE:-}"]
+    command: ["--datadir=/beacon", "--execution-endpoint=http://el1:8551", "--p2p-local-ip=0.0.0.0", "--block-batch-limit-burst-factor=8", "--peer=${BOOTNODE:-}"]
     networks:
       right: {gw_priority: 1}
       peers: {}

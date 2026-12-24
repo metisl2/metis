@@ -5,26 +5,12 @@ use std::{fs, path::Path};
 
 // Distinct approved networks for the captured openings. Neither the
 // registration nor its opening supplies the Beacon layout.
-const FULU_NETWORK: B256 =
-    b256!("b82fb01d1d88019c7b2c93996cc525080bb887be3616924ed01916eda0396e1e");
 const TEST_PROGRAM: &[HistoryRules] = &[
+    DEVELOPMENT_PROGRAM[0],
     HistoryRules {
-        genesis_hash: FULU_NETWORK,
-        version: HistoryVersion::V1,
-        preset: &MAINNET,
-        gloas_epoch: 6,
-    },
-    HistoryRules {
-        genesis_hash: b256!("08fc9373799eeb6abbee9353990bbb1c11cace1674b7aec0f17616aa5c1c5842"),
-        version: HistoryVersion::V1,
-        preset: &MAINNET,
-        gloas_epoch: 6,
-    },
-    HistoryRules {
-        genesis_hash: b256!("5874cecba0b6e4d0b4511320c50bb9fb8a06b37c975cd7d51172d50083f45d9a"),
+        genesis_hash: b256!("8acc689393e5a43544ced7b098fc3e795a2d0b251c7eccba6bad4212ffc96b2d"),
         version: HistoryVersion::V1,
         preset: &MINIMAL,
-        gloas_epoch: 6,
     },
 ];
 
@@ -43,7 +29,10 @@ fn check_opening(name: &str, opening: Value, registered: B256, fact: HistoryFact
         history_instance: c.instance,
     };
     let registration = c.verify(&route, registered, HistoryVersion::V1)?;
-    assert!(registration.for_program().is_err());
+    assert_eq!(
+        registration.for_program().is_ok(),
+        c.network == DEVELOPMENT_PROGRAM[0].genesis_hash
+    );
     let verified = registration.select(TEST_PROGRAM)?;
     let network = B256::repeat_byte(1);
     let mut facts = HistoryFacts::default();
@@ -104,51 +93,22 @@ fn check_opening(name: &str, opening: Value, registered: B256, fact: HistoryFact
 }
 
 #[test]
-fn registered_fulu_and_gloas_state() -> Result<()> {
-    // Go's registered-history fixtures. Both target blocks precede Gloas,
-    // even though the second checkpoint uses the new BeaconState layout.
-    for (name, slot, registered, beacon_root) in [
-        (
-            "fulu",
-            32,
-            b256!("d6190ee1415d645652a87c931cc4aabf22d0c017abff4273314a96a2b0c0c6f0"),
-            b256!("06838599ae84badb2c205cca2ad5f8294dee7529e93237b2707d96d6117830fd"),
-        ),
-        (
-            "gloas",
-            160,
-            b256!("fe986fdf6ab640d8c5e014847f6abe8322c70e8a943d050a6346ecedf3953133"),
-            b256!("3fe6b9a45ac0bebb064cc521cf9110d0c07d4bf209cb773c5c110651208cfd12"),
-        ),
-    ] {
-        let header = fixture(&format!("{slot}.execution"))?;
-        check_opening(
-            name,
-            fixture(&format!("{name}-recent"))?,
-            registered,
-            HistoryFact {
-                slot,
-                beacon_root,
-                execution_hash: serde_json::from_value(header["hash"].clone())?,
-            },
-        )?;
-    }
-    Ok(())
-}
-
-#[test]
 fn history_before_and_after_ring_eviction() -> Result<()> {
-    for (prefix, beacon_root) in [
+    for (prefix, beacon_root, record, kinds) in [
         (
             "window",
-            b256!("71812da5655fbca3b7023a3640c083d2ee16c0dc10407a4f53391a630c13f2c0"),
+            b256!("06e53eb0ef22f449ca48c2e9339d177061cd2b05fb85d912951f86813b21ef7e"),
+            "baseline",
+            &["recent"][..],
         ),
         (
             "minimal/window",
-            b256!("6a77667178bc31a7db857c197ca188265a501287020751bf210e8782c25aa22f"),
+            b256!("d547a524e68c4f6586edf7d325315726a131b36e6a83cf788233fb60e50cfe9a"),
+            "result",
+            &["recent", "historical"][..],
         ),
     ] {
-        let expected = fixture(&format!("{prefix}/result"))?;
+        let expected = fixture(&format!("{prefix}/{record}"))?;
         let (_, hash) = expected["anchor"]
             .as_str()
             .unwrap()
@@ -159,7 +119,7 @@ fn history_before_and_after_ring_eviction() -> Result<()> {
             beacon_root,
             execution_hash: hash.parse()?,
         };
-        for kind in ["recent", "historical"] {
+        for kind in kinds {
             let name = format!("{prefix}/{kind}");
             check_opening(
                 &name,
@@ -184,7 +144,7 @@ fn gloas_checkpoint_uses_completed_parent_execution() -> Result<()> {
     let block = &finalized["beacon"];
     let branch = &finalized["execution_branch"];
     // Synthetic registration of an independently authenticated finalized
-    // block at the first Gloas slot. No state branch is required for itself.
+    // Gloas block after skipped slots. No state branch is required for itself.
     let route = HistoryRoute {
         genesis_hash: serde_json::from_value(source["authority"]["genesis"].clone())?,
         history_instance: B256::repeat_byte(1),
@@ -196,7 +156,7 @@ fn gloas_checkpoint_uses_completed_parent_execution() -> Result<()> {
     let evidence: Value =
         serde_json::from_str(include_str!("../../../../../spec/genesis/evidence.json"))?;
     let initial = HistoryFact::from(&authenticate(&authority, &evidence)?);
-    let parent = &source["upgraded"]["data"]["finalized_header"];
+    let parent = &source["parent"]["data"]["finalized_header"];
     let h1 = HistoryCheckpoint {
         network: serde_json::from_value(authority["genesis"].clone())?,
         instance: route.history_instance,
@@ -209,19 +169,18 @@ fn gloas_checkpoint_uses_completed_parent_execution() -> Result<()> {
     let original = h1
         .verify(&route, h1.id()?, HistoryVersion::V1)?
         .for_program()?;
-    let normalized = parent["execution_branch"].as_array().unwrap();
-    let exact = json!(&normalized[2..]);
-    original.verify_checkpoint_block(initial, &parent["beacon"], &exact)?;
+    let exact = &parent["execution_branch"];
+    original.verify_checkpoint_block(initial, &parent["beacon"], exact)?;
+    let mut padded = exact.clone();
+    padded.as_array_mut().unwrap().insert(0, json!(B256::ZERO));
     assert!(
         original
-            .verify_checkpoint_block(initial, &parent["beacon"], &parent["execution_branch"])
+            .verify_checkpoint_block(initial, &parent["beacon"], &padded)
             .is_err()
     );
-    // This test Genesis reuses the development EL genesis but activates
-    // Gloas at epoch 5. Bind it to the separate H2 test program.
+    // The same Gloas rules can be authorized by separate H1 and H2 programs.
     let h2 = HistoryRules {
         version: HistoryVersion(2),
-        gloas_epoch: 5,
         ..DEVELOPMENT_PROGRAM[0]
     };
     let c = HistoryCheckpoint {
@@ -233,7 +192,7 @@ fn gloas_checkpoint_uses_completed_parent_execution() -> Result<()> {
         block_root: fact.beacon_root,
         history_version: h2.version,
     };
-    assert_eq!(c.slot, h2.gloas_epoch * h2.preset.slots_per_epoch);
+    assert_eq!(c.slot, c.epoch * h2.preset.slots_per_epoch);
     let registered = c.verify(&route, c.id()?, h2.version)?;
     assert!(registered.for_program().is_err());
     let verified = registered.select(&[h2])?;
@@ -260,14 +219,14 @@ fn gloas_checkpoint_uses_completed_parent_execution() -> Result<()> {
     let h1 = old
         .verify(&route, old.id()?, HistoryVersion::V1)?
         .for_program()?;
-    assert!(h1.verify_checkpoint_block(fact, block, branch).is_err());
-    original.verify_checkpoint_block(initial, &parent["beacon"], &exact)?;
+    h1.verify_checkpoint_block(fact, block, branch)?;
+    original.verify_checkpoint_block(initial, &parent["beacon"], exact)?;
     Ok(())
 }
 
 #[test]
 fn historical_program_remains_valid_after_independent_history_upgrade() -> Result<()> {
-    let reg = fixture("gloas-registration")?;
+    let reg = fixture("window/recent-registration")?;
     for (field, value) in [("GloasEpoch", 5), ("SlotsPerEpoch", 8)] {
         let mut supplied = reg.clone();
         supplied[field] = value.into();
@@ -275,15 +234,15 @@ fn historical_program_remains_valid_after_independent_history_upgrade() -> Resul
     }
     let old: HistoryCheckpoint = serde_json::from_value(reg)?;
     let route = HistoryRoute {
-        genesis_hash: FULU_NETWORK,
+        genesis_hash: DEVELOPMENT_PROGRAM[0].genesis_hash,
         history_instance: old.instance,
     };
     let new = HistoryCheckpoint {
         history_version: HistoryVersion(2),
         ..old.clone()
     };
-    let id = b256!("fe986fdf6ab640d8c5e014847f6abe8322c70e8a943d050a6346ecedf3953133");
-    let next = b256!("19966419fccd1aaf2acc7122ec04d55bbd239e9435940247223cbb4e6ebaaccf");
+    let id = b256!("c5ba85a16f1e814b89ab25326667583057fd4d102bfbde5d42a3e5f1720f4a43");
+    let next = b256!("b1210a2a35e4e111c24a85140a51052a6e9f1cd59cdc0798bd6704d8756bb5cc");
     let h1 = old.verify(&route, id, HistoryVersion::V1)?;
     let h2 = new.verify(&route, next, HistoryVersion(2))?;
     assert!(old.verify(&route, id, HistoryVersion(0)).is_err());
@@ -297,30 +256,25 @@ fn historical_program_remains_valid_after_independent_history_upgrade() -> Resul
     assert!(h2.select(TEST_PROGRAM).is_err());
     assert!(h1.select(&approval).is_err());
     let fact = HistoryFact {
-        slot: 160,
-        beacon_root: b256!("3fe6b9a45ac0bebb064cc521cf9110d0c07d4bf209cb773c5c110651208cfd12"),
-        execution_hash: serde_json::from_value(fixture("160.execution")?["hash"].clone())?,
+        slot: 64,
+        beacon_root: b256!("06e53eb0ef22f449ca48c2e9339d177061cd2b05fb85d912951f86813b21ef7e"),
+        execution_hash: serde_json::from_value(
+            fixture("window/target.execution")?["hash"].clone(),
+        )?,
     };
-    let opening = fixture("gloas-recent")?;
+    let opening = fixture("window/recent-opening")?;
     h1.select(TEST_PROGRAM)?.verify_opening(fact, &opening)?;
     h2.select(&approval)?.verify_opening(fact, &opening)?;
     h1.select(TEST_PROGRAM)?.verify_opening(fact, &opening)?;
-    for invalid in [
-        HistoryRules {
-            preset: &MINIMAL,
-            ..approval[0]
-        },
-        HistoryRules {
-            gloas_epoch: 7,
-            ..approval[0]
-        },
-    ] {
-        assert!(
-            h2.select(&[invalid])?
-                .verify_opening(fact, &opening)
-                .is_err()
-        );
-    }
+    let invalid = HistoryRules {
+        preset: &MINIMAL,
+        ..approval[0]
+    };
+    assert!(
+        h2.select(&[invalid])?
+            .verify_opening(fact, &opening)
+            .is_err()
+    );
     Ok(())
 }
 

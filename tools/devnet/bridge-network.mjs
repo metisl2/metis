@@ -96,7 +96,8 @@ async function submitRaw(raw) {
 }
 
 if (action === "init") {
-  prepare(resolve(work), Number(process.env.BRIDGE_BASE_PORT ?? 25100));
+  // Keep relay RPCs (base + 10 and + 11) clear of the site and S3 at 25110–25111.
+  prepare(resolve(work), Number(process.env.BRIDGE_BASE_PORT ?? 25200));
   for (const role of roles) {
     const name = role + "/network.json";
     save(name, {

@@ -203,9 +203,9 @@ func TestDAFinalizedSync(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// In source-history H1 publishes #63 over Genesis #31. The H2
-	// CL-only Open proposes #95 but inherits the H1 publication.
-	if pub.ExecutionNumber != 63 || pub.Head.E != 1 {
+	// In source-history H1 publishes #95 over Genesis #63. The H2
+	// CL-only Open proposes #127 but inherits the H1 publication.
+	if pub.ExecutionNumber != 95 || pub.Head.E != 1 {
 		t.Fatalf("wrong inherited publication: %+v", pub)
 	}
 	now := time.Unix(1000, 0)
@@ -526,14 +526,14 @@ func TestDAFinalizedSync(t *testing.T) {
 	before := len(b.filters)
 	s.primary, s.independent = right, left
 	tick()
-	if len(b.filters) == before || b.filters[before][0] != 63 {
+	if len(b.filters) == before || b.filters[before][0] != pub.ExecutionNumber {
 		t.Fatal("wrong inclusive scan start", pub.ExecutionNumber, b.filters)
 	}
 	if s.view.DAFinalized == nil || *s.view.DAFinalized != floor {
 		t.Fatal("truncated H3-H5")
 	}
-	s.route.FromBlock = 77
-	if _, start, err := s.daBase(); err != nil || start != 77 {
+	s.route.FromBlock = pub.ExecutionNumber + 1
+	if _, start, err := s.daBase(); err != nil || start != pub.ExecutionNumber+1 {
 		t.Fatal("ignored deployment lower bound", start, err)
 	}
 	s.route.FromBlock = 1

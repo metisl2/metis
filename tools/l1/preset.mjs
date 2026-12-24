@@ -1,3 +1,10 @@
+// A removed activation schedule must not silently select the genesis rules.
+export function requireGenesisForks(config) {
+  for (const key of ["fuluEpoch", "gloasEpoch", "hardfork"]) {
+    if (Object.hasOwn(config, key)) throw Error("Unsupported fork setting " + key);
+  }
+}
+
 // Trusted preset dimensions used by the source collectors and deployment tools.
 export function beaconPreset(name = "mainnet") {
   switch (name) {

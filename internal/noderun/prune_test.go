@@ -684,7 +684,7 @@ func TestFinalizedAutomaticStateRotation(t *testing.T) {
 		archive := archives[0]
 		tail, err := jsonfile.Read[struct {
 			AcceptedID common.Hash `json:"acceptedID"`
-		}](filepath.Join(work, "gloas.accepted.json"))
+		}](filepath.Join(work, "next.accepted.json"))
 		if err != nil {
 			t.Fatal(err)
 		}

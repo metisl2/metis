@@ -56,7 +56,7 @@ if [[ -n ${METIS_BEACON_RESUME:-} ]]; then
   "${compose[@]}" up -d validator
 fi
 for bn in "$bn0" "$bn1"; do
-  curl -fsS "$bn/eth/v1/config/spec" | jq -e --arg preset "$preset" '.data.PRESET_BASE == $preset' >/dev/null
+  curl -fsS "$bn/eth/v1/config/spec" | jq -e --arg preset "$preset" '.data | .PRESET_BASE == $preset and .GLOAS_FORK_EPOCH == "0"' >/dev/null
 done
 el0=$(endpoint el0 8545)
 el1=$(endpoint el1 8545)

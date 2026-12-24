@@ -1,11 +1,10 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.39;
 
-/// @notice Permissionless Fulu/Gloas finalized checkpoint registration from EIP-4788.
+/// @notice Permissionless Gloas finalized checkpoint registration from EIP-4788.
 contract HistoryRegistry {
     address internal constant BEACON_ROOTS = 0x000F3df6D732807Ef1319fB7B8bB8522d0Beac02;
     bytes32 internal constant DOMAIN = keccak256("METIS_HISTORY_CHECKPOINT_V1");
-    uint256 internal constant FULU_FINALIZED_ROOT = 169;
     uint256 internal constant GLOAS_FINALIZED_ROOT = 735;
 
     /// @dev Fields of a BeaconBlockHeader in SSZ order.
@@ -23,8 +22,6 @@ contract HistoryRegistry {
     bytes32 public immutable instance;
     /// @notice Nonzero version of the reviewed Ethereum history rules in this implementation.
     uint32 public immutable historyVersion;
-    /// @notice First epoch using the Gloas BeaconState layout.
-    uint64 public immutable gloasEpoch;
     /// @notice Slots per epoch for the configured Beacon preset.
     uint64 public immutable slotsPerEpoch;
     /// @notice Slot 0 retains the rules used at first registration. Zero means unregistered.
@@ -43,26 +40,18 @@ contract HistoryRegistry {
         bytes32 indexed id, uint64 epoch, uint64 slot, bytes32 blockRoot, bytes32 stateRoot, uint32 historyVersion
     );
 
-    /// @dev The deployment fixes the checkpoint identity parameters and the supported Beacon fork schedule.
+    /// @dev The deployment fixes the checkpoint identity parameters and the approved Beacon preset.
     /// @param network_ Ethereum execution genesis hash.
     /// @param instance_ History registry instance ID.
-    /// @param gloasEpoch_ First epoch using the Gloas layout.
     /// @param slotsPerEpoch_ Slots per epoch for the minimal or mainnet preset.
-    /// @param historyVersion_ Approved version of the rules, including the Beacon preset and fork schedule.
-    constructor(
-        bytes32 network_,
-        bytes32 instance_,
-        uint64 gloasEpoch_,
-        uint64 slotsPerEpoch_,
-        uint32 historyVersion_
-    ) {
+    /// @param historyVersion_ Approved version of the rules, including the Beacon preset and Gloas layout.
+    constructor(bytes32 network_, bytes32 instance_, uint64 slotsPerEpoch_, uint32 historyVersion_) {
         if ((slotsPerEpoch_ != 8 && slotsPerEpoch_ != 32) || network_ == 0 || instance_ == 0 || historyVersion_ == 0) {
             revert InvalidCheckpoint();
         }
         network = network_;
         instance = instance_;
         historyVersion = historyVersion_;
-        gloasEpoch = gloasEpoch_;
         slotsPerEpoch = slotsPerEpoch_;
     }
 
@@ -89,7 +78,7 @@ contract HistoryRegistry {
         if (!ok || data.length != 32 || abi.decode(data, (bytes32)) != headerRoot(observed)) {
             revert InvalidCheckpoint();
         }
-        uint256 index = observed.slot / slotsPerEpoch >= gloasEpoch ? GLOAS_FINALIZED_ROOT : FULU_FINALIZED_ROOT;
+        uint256 index = GLOAS_FINALIZED_ROOT;
         // The first sibling is the SSZ epoch of Checkpoint(epoch, root).
         if (
             branch.length == 0 || branch[0] != le64(epoch) || epoch > observed.slot / slotsPerEpoch
@@ -105,7 +94,7 @@ contract HistoryRegistry {
         if (index != 1 || node != observed.stateRoot) revert InvalidCheckpoint();
         // Eight static ABI words. Word 8 [224,256) is the immutable HistoryVersion as a
         // zero-padded big-endian uint32. The approved rules for this version fix the
-        // Beacon preset and fork schedule. A later implementation preserves all old entries.
+        // Beacon preset and Gloas layout. A later implementation preserves all old entries.
         id = keccak256(
             abi.encode(DOMAIN, network, instance, epoch, finalized.slot, blockRoot, finalized.stateRoot, historyVersion)
         );

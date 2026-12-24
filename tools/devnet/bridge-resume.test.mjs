@@ -56,6 +56,20 @@ test("stop retired Bridge workers on startup and remaining workers on shutdown",
   await bridge("down");
   assert.equal((await worker("status", "site")).stdout.trim(), "stopped");
   assert.throws(() => process.kill(site.pid, 0), { code: "ESRCH" });
+  // A saved restart point must not make status wait for the stopped L1.
+  writeFileSync(
+    join(work, "beacon-resume.json"),
+    JSON.stringify({
+      envelope: {
+        signed_execution_payload_envelope: { message: { payload: { block_number: "42" } } },
+      },
+    }),
+  );
+  writeFileSync(join(work, "bridge.json"), "{}");
+  mkdirSync(join(work, "sequencer-a"));
+  writeFileSync(join(work, "sequencer-a/network.json"), JSON.stringify({ AdminPort: 9999 }));
+  writeFileSync(join(work, "curl"), "#!/bin/sh\nexit 1\n", { mode: 0o700 });
+  assert.equal((await bridge("status")).stdout.trim(), "Metis node stopped");
 });
 
 test("wait for both Sequencers to apply the target through a transient RPC failure", async (t) => {

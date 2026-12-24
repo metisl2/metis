@@ -63,7 +63,7 @@ const config = genesisConfig(
   {
     genesisDirectory: join(work, "source"),
     settlementDirectory: settlementDir,
-    hardfork: "osaka",
+
     deployer: account.address,
     owner: account.address,
     upgradeOwner: upgradeOwner.address,

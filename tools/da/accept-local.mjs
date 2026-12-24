@@ -4,7 +4,6 @@ import {
   rangePublicationCommitment,
 } from "@metisl2/sdk/settlement";
 import { batchID, encodeManifest, packedManifest } from "./manifest.mjs";
-import { beaconPreset } from "../l1/preset.mjs";
 // Pin a native replay result on the isolated development verifier, then submit as the separate Prover.
 import { parseProtocolJSON, stringifyProtocolJSON } from "./protocol-json.mjs";
 import { readVerifiedInputs } from "./verified-inputs.mjs";
@@ -30,7 +29,7 @@ import {
 import { mnemonicToAccount } from "viem/accounts";
 import { parseArgs } from "node:util";
 const {
-  positionals: [work, name, fork = name],
+  positionals: [work, name, checkpointName = name],
   values: { resume, "proof-config-hash": selectedConfig },
 } = parseArgs({
   allowPositionals: true,
@@ -102,7 +101,7 @@ const anchor = (h, outbox) => ({
 const read = (functionName, args = []) =>
   reader.readContract({ ...settlement, functionName, args });
 const registration = load(
-  resume ? name + ".checkpoint.json" : "window/settlement-" + fork + ".json",
+  resume ? name + ".checkpoint.json" : "window/settlement-" + checkpointName + ".json",
 );
 await verifyRangeHistory(work, name, inputs.Facts, registration);
 const checkpoint = registration.id;
@@ -254,10 +253,9 @@ const block = await reader.getBlock({ blockHash: receipt.blockHash });
 const authority = load("source/authority.json");
 const slot =
   (block.timestamp - BigInt(authority.beaconGenesis.genesis_time)) / BigInt(authority.slotSeconds);
-assert.equal(
-  slot >= BigInt(beaconPreset(authority.preset).slotsPerEpoch) * BigInt(authority.gloasEpoch),
-  fork === "gloas",
-);
+const header = await reader.request({ method: "eth_getBlockByHash", params: [block.hash, false] });
+assert.equal(BigInt(header.slotNumber), slot);
+assert.ok(header.blockAccessListHash);
 saveTask(
   join(work, name + ".accepted.json"),
   {

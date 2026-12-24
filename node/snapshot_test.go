@@ -467,7 +467,7 @@ func TestFinalizedSnapshot(t *testing.T) {
 	early, err := jsonfile.Read[struct {
 		ID           common.Hash
 		Registration checkpoint.Registration
-	}](filepath.Join(work, "window", "settlement-fulu.json"))
+	}](filepath.Join(work, "window", "settlement-first.json"))
 	if err != nil {
 		t.Fatal(err)
 	}

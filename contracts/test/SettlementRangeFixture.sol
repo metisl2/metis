@@ -48,10 +48,7 @@ abstract contract SettlementRangeFixture is Test {
 
     function deploySettlement(bytes32 outboxDomain) internal {
         HistoryRegistry history = HistoryRegistry(
-            deployCode(
-                "HistoryRegistry.sol:HistoryRegistry",
-                abi.encode(NETWORK, INSTANCE, type(uint64).max, uint64(32), uint32(1))
-            )
+            deployCode("HistoryRegistry.sol:HistoryRegistry", abi.encode(NETWORK, INSTANCE, uint64(32), uint32(1)))
         );
         deploySettlementWithHistory(outboxDomain, history);
     }

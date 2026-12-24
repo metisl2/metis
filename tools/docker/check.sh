@@ -128,10 +128,10 @@ case "$target" in
       jq -e 'has("IDs") and (.IDs | length == 0)' <<< "$result" >/dev/null
       stop_container
     done
-    vector=$root/spec/testvectors/checkpoint-history/window
-    cpflags=(--checkpoint-id "$(jq -er .historicalID "$vector/result.json")" --gloas-epoch 6 \
+    vector=$root/spec/testvectors/checkpoint-history/minimal/window
+    cpflags=(--checkpoint-id "$(jq -er .historicalID "$vector/result.json")" \
       --ethereum-genesis-hash "$(jq -er .genesis "$vector/source/authority.json")" --history-version 1 \
-      --registration /vector/historical-registration.json)
+      --preset minimal --registration /vector/historical-registration.json)
     replay=(docker run --rm --network none --mount "type=bind,src=$vector,dst=/vector,readonly" "$image" settlement checkpoint)
     result=$("${replay[@]}" verify "${cpflags[@]}" /vector/historical-opening.json)
     [[ $result == "$(jq -er .anchor "$vector/result.json")" ]]

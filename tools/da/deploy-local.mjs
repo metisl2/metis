@@ -1,4 +1,4 @@
-// Deploy the publication route on the isolated, funded Fulu development chain.
+// Deploy the publication route on the isolated, funded Gloas development chain.
 import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { deployLocal } from "../deployment/l1.mjs";
@@ -32,7 +32,7 @@ const registrar = mnemonicToAccount("test test test test test test test test tes
 const registrationBudget = parseEther("1");
 const chain = defineChain({
   id: 754157,
-  name: "Replay DA local Fulu",
+  name: "Replay DA local Gloas",
   nativeCurrency: { name: "ETH", symbol: "ETH", decimals: 18 },
   rpcUrls: { default: { http: [el0] } },
 });
@@ -63,7 +63,7 @@ const config = genesisConfig(
   "settlement",
   {
     genesisDirectory: join(work, "source"),
-    hardfork: "osaka",
+
     owner: account.address,
     upgradeOwner: upgradeOwner.address,
     deployer: account.address,

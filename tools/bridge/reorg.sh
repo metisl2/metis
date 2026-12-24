@@ -6,7 +6,7 @@ range=$2
 el=$(jq -er .el1 "$work/sources.json")
 block=$(cast receipt --rpc-url "$el" "$(jq -er .transactionHash "$work/$range.accepted.json")" --json | jq -er .blockNumber)
 log="$work/$range-reorg.log"
-anvil --host 127.0.0.1 --port 0 --fork-url "$el" --fork-block-number "$((block-1))" --chain-id 754157 --hardfork osaka >"$log" 2>&1 &
+anvil --host 127.0.0.1 --port 0 --fork-url "$el" --fork-block-number "$((block-1))" --chain-id 754157 --hardfork amsterdam >"$log" 2>&1 &
 pid=$!
 cleanup(){
   kill "$pid" 2>/dev/null || true

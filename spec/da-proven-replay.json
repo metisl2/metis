@@ -80,7 +80,7 @@
     "compactEligibility": "For new signatures require canonical nonzero plus either finalized nonzero or successful canonical lower-nonce full publication by this sender for this network, target and BatchID. Missing optional evidence or a lookup timeout selects full publication when required checks pass.",
     "replacement": "Freeze the selector, calldata, gas limit, sidecar and ordered hashes. On zero canonical coverage resolve the lowest pending nonce first. If compact, wait for canonical registration without changing the frozen request.",
     "intentRange": "The ordered hash list is exactly the frozen group starting at offset=6*g with min(6,N-offset) entries. Preserve it on replacement.",
-    "registrationBudget": "Reserve for first registration and scheduled forks before freezing a full request. Simulate frozen sends under current rules at the signed gas limit.",
+    "registrationBudget": "Reserve for the first registration under Amsterdam before freezing a full request. Simulate frozen sends under current rules at the signed gas limit.",
     "check": "refresh the authenticated view before signing and after archival. Reconcile a changed view and verify the branch, proxy runtime CodeHash, network, instance, authorized destination, fees and frozen publication content"
   },
   "historicalAccepted": {
@@ -119,7 +119,7 @@
       "bytes": [[0,32,"domainHash"],[32,64,"Network"],[64,96,"Instance"],[96,128,"Epoch"],[128,160,"Slot"],[160,192,"BlockRoot"],[192,224,"StateRoot"],[224,256,"HistoryVersion"]],
       "integerEncoding": "unsigned big-endian with 24 zero bytes for uint64 and 28 for uint32. The SSZ checkpoint epoch sibling uses little-endian encoding.",
       "registration": "CheckpointRegistered(bytes32 indexed id,uint64 epoch,uint64 slot,bytes32 blockRoot,bytes32 stateRoot,uint32 historyVersion). Prove the version in checkpointVersions[id]. Zero means unregistered. Registry uses its own immutable Beacon rules. Repeating a valid registration preserves the original value.",
-      "witness": "Match approved Ethereum genesis and Registry instance. Recompute the ID and compare with public bytes [224,256). Resolve (Ethereum genesis, HistoryVersion) in the approved Guest program and VK. Reject unknown pairs and never take fork rules from the witness or Host. Use each object slot with the approved GloasEpoch and SlotsPerEpoch. Check History facts against actual State consumption.",
+      "witness": "Match approved Ethereum genesis and Registry instance. Recompute the ID and compare with public bytes [224,256). Resolve (Ethereum genesis, HistoryVersion) in the approved Guest program and VK. Reject unknown pairs and never take fork rules from the witness or Host. Require Amsterdam at execution genesis and Gloas from Beacon epoch zero. Apply the approved preset to every slot. Prove finalized_checkpoint.root at generalized index 735 with nine siblings. Check History facts against actual State consumption.",
       "vector": "testvectors/da/history-checkpoint.json"
     },
     "scheduleCommitment": {

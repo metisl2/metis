@@ -32,7 +32,6 @@ contract SettlementConfigTest is Test {
                 new HistoryRegistry(
                     vm.parseJsonBytes32(json, ".genesisHash"),
                     vm.parseJsonBytes32(json, ".historyInstance"),
-                    uint64(vm.parseJsonUint(json, ".gloasEpoch")),
                     uint64(vm.parseJsonUint(json, ".slotsPerEpoch")),
                     uint32(vm.parseJsonUint(json, ".historyVersion"))
                 )
@@ -68,9 +67,8 @@ contract SettlementConfigTest is Test {
         vm.expectRevert(L1Settlement.InvalidRange.selector);
         new TransparentUpgradeableProxy(address(implementation), address(this), init);
         // Reuse the same approved adapter and program under another Ethereum genesis,
-        // Registry instance, preset, fork epoch and Metis network.
-        HistoryRegistry alternate =
-            new HistoryRegistry(keccak256("other genesis"), keccak256("other instance"), 42, 32, 1);
+        // Registry instance, preset and Metis network.
+        HistoryRegistry alternate = new HistoryRegistry(keccak256("other genesis"), keccak256("other instance"), 32, 1);
         L1Settlement otherImplementation =
             L1Settlement(deployCode("L1Settlement.sol:L1Settlement", abi.encode(alternate, bytes32(0), false)));
         predicted = vm.computeCreateAddress(address(this), vm.getNonce(address(this)));

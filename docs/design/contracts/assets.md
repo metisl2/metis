@@ -201,7 +201,7 @@ The outer transaction must fund proof verification, first-use Caller deployment,
 
 Based on the actual CALL code loading rules, the targets are determined as follows: Normal non-empty codes can be executed; Direct Precompile access under the execution fork is executed according to standard semantics; Other empty code loading targets are in the WAITING state. When EIP-7702 is enabled, only one delegation is resolved according to historical rules, and Precompile to or treated as empty code by delegation still remains in the WAITING state; The delegation indicator itself is not considered a valid target code, and recursive parsing is not performed. The internal business forwarding in normal proxies is determined by the actual CALL, and it is not inferred whether the application operation has been completed.
 
-Source quotation and submission accept nonzero precompile addresses under the usual Generic fee and gas rules. On the controlled Osaka/Amsterdam deployment, the destination Dispatcher requires executable bytecode. Direct precompiles with empty bytecode therefore remain in WAITING with an open outcome.
+Source quotation and submission accept nonzero precompile addresses under the usual Generic fee and gas rules. On the controlled Amsterdam deployment, the destination Dispatcher requires executable bytecode. Direct precompiles with empty bytecode therefore remain in WAITING with an open outcome.
 
 ### 14.4 Results, returned data, and failures
 

@@ -36,9 +36,9 @@ while ((SECONDS < deadline)); do
      get "$bn0/eth/v1/beacon/light_client/finality_update" > /dev/null 2>&1; then
     jq -n --arg checkpoint "$checkpoint" --arg genesis "$genesis" --slurpfile beacon "$stage/beacon.json" \
       --slurpfile config "$stage/spec.json" --slurpfile el "$work/network/execution/genesis.json" \
-      '$config[0].data as $s | {chain:$el[0].config, genesis:$genesis, beaconGenesis:$beacon[0].data,
-        preset:$s.PRESET_BASE, slotSeconds:($s.SECONDS_PER_SLOT|tonumber), fuluEpoch:$s.FULU_FORK_EPOCH, gloasEpoch:$s.GLOAS_FORK_EPOCH,
-        lightClient:{Checkpoint:$checkpoint,ForkVersion:$s.FULU_FORK_VERSION}} | if $s.GLOAS_FORK_EPOCH != "18446744073709551615" then .lightClient.GloasVersion=$s.GLOAS_FORK_VERSION else . end' > "$stage/authority.json"
+      '$config[0].data as $s | {chain:$el[0].config, genesis:$genesis, beaconGenesis:($beacon[0].data | {genesis_time,genesis_validators_root}),
+        preset:$s.PRESET_BASE, slotSeconds:($s.SECONDS_PER_SLOT|tonumber),
+        lightClient:{Checkpoint:$checkpoint,ForkVersion:$s.GLOAS_FORK_VERSION}}' > "$stage/authority.json"
     if node tools/genesis/capture.mjs "$stage/authority.json" "$bn0" "$el0" "$bn1" "$el1" "$stage/evidence.json"; then
       go run ./cmd/metis-node genesis generate --network "$stage" > "$stage/commitments.json"
       rm "$stage/spec.json" "$stage/beacon.json"

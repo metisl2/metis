@@ -35,8 +35,7 @@ func checkpointCommand() *cobra.Command {
 	cmd.PersistentFlags().TextVar(&auth.Genesis, "ethereum-genesis-hash", common.Hash{}, "approved Ethereum execution genesis hash")
 	cmd.PersistentFlags().Uint32Var(&version, "history-version", 0, "authenticated HistoryRegistry.checkpointVersions[id]")
 	cmd.PersistentFlags().StringVar(&regPath, "registration", "", "registry ID preimage JSON")
-	cmd.PersistentFlags().Uint64Var(&auth.GloasEpoch, "gloas-epoch", 0, "approved Gloas epoch for this network and history version")
-	for _, name := range []string{"checkpoint-id", "registration", "gloas-epoch", "ethereum-genesis-hash", "history-version"} {
+	for _, name := range []string{"checkpoint-id", "registration", "ethereum-genesis-hash", "history-version"} {
 		_ = cmd.MarkPersistentFlagRequired(name)
 	}
 	rules := func() checkpoint.Rules {

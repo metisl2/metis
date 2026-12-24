@@ -61,7 +61,7 @@ const config = {
   chainId,
   genesisHash,
   network,
-  hardfork: "osaka",
+
   nonce: 0,
   development: true,
   deployer,
@@ -70,7 +70,6 @@ const config = {
   historyInstance: id("history"),
   historyVersion: 1,
   slotsPerEpoch: 8,
-  gloasEpoch: 100,
   outboxDomain,
   anchor: ["block", "state", "execution", "storage"].map(id),
   initialProtocolVersion: 1,
@@ -128,7 +127,6 @@ const otherDeployment = deriveSettlement({
   genesisHash: id("other execution genesis"),
   network: id("other Metis network"),
   historyInstance: id("other history instance"),
-  gloasEpoch: external.gloasEpoch + 1,
   slotsPerEpoch: 32,
 });
 assert.notEqual(otherDeployment.predictedHistoryRegistry, history);
@@ -169,15 +167,14 @@ await assert.rejects(
 external.guestHistory = {
   genesisHash,
   historyVersion: 1,
-  gloasEpoch: 100,
   slotsPerEpoch: 8,
   settlementProgramCommitment: expected.settlementProgramCommitment,
 };
 for (const [field, wrong, reason] of [
   ["genesisHash", id("other Ethereum genesis"), /Guest Ethereum genesis/],
   ["historyVersion", 2, /Guest history version/],
-  ["gloasEpoch", 101, /Guest Gloas epoch/],
   ["slotsPerEpoch", 32, /Guest Beacon preset/],
+  ["gloasEpoch", 6, /Unsupported fork setting/],
   ["settlementProgramCommitment", id("other program"), /Guest program commitment/],
 ]) {
   await assert.rejects(
@@ -335,7 +332,6 @@ delete missingProgram.config.settlementProgram;
 const deploymentMismatches = [
   ["network", id("wrong Metis network"), /Settlement.network/],
   ["historyInstance", id("wrong history instance"), /HistoryRegistry.instance/],
-  ["gloasEpoch", external.gloasEpoch + 1, /HistoryRegistry.gloasEpoch/],
   ["slotsPerEpoch", 32, /HistoryRegistry.slotsPerEpoch/],
 ];
 try {
@@ -707,9 +703,8 @@ assert.deepEqual(result.contracts.Settlement, verified.contracts.Settlement);
 const historyImplementation = {
   ...(await deployContract(
     JSON.parse(readFileSync("contracts/out/HistoryRegistry.sol/HistoryRegistry.json")),
-    [genesisHash, external.historyInstance, 120n, 8n, 2],
+    [genesisHash, external.historyInstance, 8n, 2],
   )),
-  gloasEpoch: 120,
   slotsPerEpoch: 8,
 };
 const historyRoutes = [];
@@ -733,7 +728,6 @@ for (const version of [1, 2, 3]) {
     guestHistory: {
       ...external.guestHistory,
       historyVersion: 2,
-      gloasEpoch: 120,
       settlementProgramCommitment: profile.settlementProgramCommitment,
     },
     rangeVerifier: await deployAdapter(profile.proofConfigHash),
@@ -745,10 +739,10 @@ for (const version of [1, 2, 3]) {
   );
   await assert.rejects(
     governance(
-      { ...route, guestHistory: { ...route.guestHistory, gloasEpoch: 121 } },
+      { ...route, guestHistory: { ...route.guestHistory, slotsPerEpoch: 32 } },
       "plan-proof",
     ),
-    /Guest Gloas epoch/,
+    /Guest Beacon preset/,
   );
   const hash = await submit(await governance(route, "plan-proof"));
   console.log("Approved proof pair", version, 2, hash);

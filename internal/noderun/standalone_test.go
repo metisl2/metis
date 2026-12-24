@@ -155,7 +155,7 @@ func TestCheckInstalledGenesis(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	saved.Network = unpackHistory(t, "source")
+	saved.Network = unpackHistory(t, "gloas")
 	data, err := json.Marshal(saved)
 	if err != nil {
 		t.Fatal(err)

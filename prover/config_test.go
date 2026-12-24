@@ -19,7 +19,7 @@ type configFixture struct {
 	ProofConfig
 	Network, GenesisHash, HistoryInstance common.Hash
 	History                               common.Address
-	GloasEpoch, SlotsPerEpoch             uint64
+	SlotsPerEpoch                         uint64
 	HistoryUpgrade                        struct {
 		HistoryVersion protocol.HistoryVersion
 		Prefixes       []expectedProofInputs
@@ -86,7 +86,6 @@ func TestProofInputs(t *testing.T) {
 	other.GenesisHash[0] ^= 1
 	other.History[0] ^= 1
 	other.HistoryInstance[0] ^= 1
-	other.GloasEpoch++
 	other.SlotsPerEpoch = 32
 	if got, err := other.Hash(1, da.DevelopmentCodecVersion); err != nil || got != f.Prefixes[0].ProofConfigHash {
 		t.Fatal("deployment changed reusable proof hash", got, err)

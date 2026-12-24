@@ -59,43 +59,41 @@ func TestCanonicalSettlement(t *testing.T) {
 	r.Address = common.Address{1}
 	proxy := hexutil.Bytes{5}
 	r.ProxyCodeHash = crypto.Keccak256Hash(proxy)
-	g := &types.Header{Number: big.NewInt(0), Difficulty: new(big.Int)}
-	h := &types.Header{Number: big.NewInt(1), Difficulty: new(big.Int), ParentHash: g.Hash()}
-	replacement := types.CopyHeader(h)
-	replacement.Extra = []byte{8}
+	g := settlementHeader(0, common.Hash{}, 0)
 	r.GenesisHash = g.Hash()
 	const chainID = 754157
-	auth := l1source.Authority{Genesis: g.Hash(), GloasEpoch: 2, Preset: l1source.Minimal, Chain: &params.ChainConfig{ChainID: big.NewInt(chainID)}}
+	auth := l1source.Authority{Genesis: g.Hash(), Preset: l1source.Minimal, SlotSeconds: 3, Chain: &params.ChainConfig{ChainID: big.NewInt(chainID)}}
 	auth.BeaconGenesis.Time, auth.BeaconGenesis.Validators = 10, common.Hash{42}
 	for _, c := range []struct {
 		name, fork, missingMethod                                       string
 		genesis, reorg, wrongChain, wrongCode, wrongRecord, wrongConfig bool
-		deploymentPending, wrongGenesis                                 bool
+		deploymentPending, wrongGenesis, legacyParent                   bool
 		wantError                                                       string
 	}{
-		{name: "Genesis", fork: "fulu", genesis: true},
-		{name: "Fulu Accepted", fork: "fulu"},
+		{name: "Genesis", fork: "gloas", genesis: true},
+		{name: "legacy fork", fork: "fulu", wantError: "unexpected settlement Beacon fork"},
+		{name: "pre-Amsterdam parent", fork: "gloas", legacyParent: true, wantError: "execution fork differs from header"},
 		{name: "Gloas parent Accepted", fork: "gloas"},
 		{name: "reorg after last call", fork: "gloas", reorg: true, wantError: "reorganized"},
-		{name: "execution hash temporarily missing", fork: "fulu", missingMethod: "eth_getBlockByHash", wantError: "execution block unavailable"},
+		{name: "execution hash temporarily missing", fork: "gloas", missingMethod: "eth_getBlockByHash", wantError: "execution block unavailable"},
 		{name: "execution height temporarily missing", fork: "gloas", missingMethod: "eth_getBlockByNumber", wantError: "execution height unavailable"},
 		{name: "deployment not yet visible", fork: "gloas", deploymentPending: true, wantError: "settlement deployment is ahead"},
-		{name: "wrong chain", fork: "fulu", wrongChain: true, wantError: "chain ID"},
-		{name: "wrong Genesis execution root", fork: "fulu", wrongGenesis: true, wantError: "genesisAnchor()"},
-		{name: "wrong proxy runtime", fork: "fulu", wrongCode: true, wantError: "route code"},
-		{name: "substituted proof configuration", fork: "fulu", wrongConfig: true, wantError: "identity mismatch"},
-		{name: "wrong AcceptedID", fork: "fulu", wrongRecord: true, wantError: "identity mismatch"},
+		{name: "wrong chain", fork: "gloas", wrongChain: true, wantError: "chain ID"},
+		{name: "wrong Genesis execution root", fork: "gloas", wrongGenesis: true, wantError: "genesisAnchor()"},
+		{name: "wrong proxy runtime", fork: "gloas", wrongCode: true, wantError: "route code"},
+		{name: "substituted proof configuration", fork: "gloas", wrongConfig: true, wantError: "identity mismatch"},
+		{name: "wrong AcceptedID", fork: "gloas", wrongRecord: true, wantError: "identity mismatch"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			r := r
 			if c.deploymentPending {
 				r.FromBlock = 2
 			}
-			slot := uint64(1)
-			if c.fork == "gloas" {
-				slot = 17
+			h := settlementHeader(1, g.Hash(), 0)
+			if c.legacyParent {
+				h.SlotNumber, h.BlockAccessListHash = nil, nil
 			}
-			p := testL1Pair{chain: []*types.Header{g, h}, fork: replacement, version: c.fork, beaconHash: h.Hash(), beaconSlot: slot}
+			p := testL1Pair{chain: []*types.Header{g, h}, version: c.fork, beaconSlot: 17}
 			genesisAnchor := blockAnchor(parent)
 			var image *genesis.Image
 			if c.genesis {
@@ -114,10 +112,15 @@ func TestCanonicalSettlement(t *testing.T) {
 				authority := image.SourceAuthority()
 				p.genesisAuthority = &authority
 				p.chain[0] = evidence.ExecutionGenesis
+				h.ParentHash = authority.Genesis
+				h.Time = authority.BeaconGenesis.Time + authority.SlotSeconds
 				r.GenesisHash, r.Network, r.OutboxDomain = authority.Genesis, image.NetworkInstanceID(), image.FrozenExecution().OutboxDomain
 				g := image.Commitments
 				genesisAnchor = protocol.BlockAnchor{E: 41, BlockID: g.GenesisBlockID, ConsensusRoot: g.ConsensusStateRoot, ExecutionHash: g.ExecutionBlockHash, ExecutionRoot: g.ExecutionStateRoot}
 			}
+			replacement := types.CopyHeader(h)
+			replacement.Extra = []byte{8}
+			p.beaconHash = h.Hash()
 			required := rpc.BlockNumberOrHashWithHash(h.Hash(), true)
 			p.rpcReply = func(req testRPCRequest) (any, bool) {
 				if req.Method == c.missingMethod && (req.Method == "eth_getBlockByHash" || string(req.Params[0]) == `"0x1"`) {

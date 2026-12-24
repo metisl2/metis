@@ -35,6 +35,11 @@ const events = parseAbi([
   "event ExecutorFeeAccrued(uint256 amountWei)",
   "event MessageExecuted(bytes32 indexed messageID, uint8 status)",
 ]);
+const controls = parseAbi([
+  "event MessageDisabled(bytes32 indexed messageID, bool disabled)",
+  "event SendingPaused(bool paused)",
+  "event DeliveryPaused(bool paused)",
+]);
 const clients = new Map(
   [l1, l2].map((net) => [
     net.chainId,
@@ -51,6 +56,7 @@ async function receipt(chainId, hash, blockHash) {
   if (!receipts[hash]) {
     const client = clients.get(chainId);
     const tx = await client.getTransactionReceipt({ hash });
+    assert.equal(tx.transactionHash, hash);
     assert.equal(tx.status, "success");
     const block = await client.getBlock({ blockNumber: tx.blockNumber });
     assert.equal(block.hash, tx.blockHash);
@@ -78,15 +84,46 @@ function emitted(tx, address, eventName) {
 }
 
 for (const op of run.operations) {
-  const tx = await receipt(op.chainId, op.hash, op.block);
+  const net = op.chainId === l1.chainId ? l1 : l2;
+  const tx = await receipt(op.chainId, op.hash);
+  // The wallet records the first inclusion. An Ethereum payload may
+  // subsequently be replaced. Require the same signed call to be final
+  // on both execution nodes before using a different receipt block.
+  if (tx.blockHash !== op.block) {
+    assert.equal(op.chainId, l1.chainId);
+    const { el0, el1 } = read("sources.json");
+    assert.notEqual(el0, el1);
+    for (const url of [el0, el1]) {
+      const client = createPublicClient({ transport: http(url) });
+      const final = await client.getBlock({ blockTag: "finalized" });
+      assert(final.number >= tx.blockNumber);
+      const block = await client.getBlock({ blockNumber: tx.blockNumber });
+      assert.equal(block.hash, tx.blockHash);
+      assert.equal(block.transactions[tx.transactionIndex], op.hash);
+    }
+    console.log("Final inclusion", op.hash, op.block, tx.blockHash);
+  }
   assert.deepEqual(parseEventLogs({ abi: events, logs: tx.logs }), []);
-  if (op.messageID)
+  const address = op.method === "pauseSending" ? net.outbox : net.dispatcher;
+  const logs = tx.logs.filter((log) => isAddressEqual(log.address, address));
+  const changes = parseEventLogs({ abi: controls, logs });
+  assert.equal(changes.length, 1);
+  if (op.messageID) {
+    assert.equal(changes[0].eventName, "MessageDisabled");
+    assert.deepEqual(changes[0].args, { messageID: op.messageID, disabled: op.enabled });
     await checkStatus(
-      op.chainId === l1.chainId ? l1 : l2,
+      net,
       op.messageID,
-      op.block,
+      tx.blockHash,
       op.enabled ? bridgeStatus.disabled : bridgeStatus.none,
     );
+  } else {
+    assert.equal(
+      changes[0].eventName,
+      op.method === "pauseSending" ? "SendingPaused" : "DeliveryPaused",
+    );
+    assert.equal(changes[0].args.paused, op.enabled);
+  }
 }
 for (const tx of run.receipts) await receipt(tx.chainId, tx.hash, tx.blockHash);
 
@@ -169,7 +206,20 @@ const workerBalance = (blockNumber) =>
   clients.get(l2.chainId).getBalance({ address: worker, blockNumber });
 costs.before = await workerBalance(blocks[0] - 1n);
 costs.after = await workerBalance(blocks.at(-1));
-assert.equal(costs.before - costs.after, costs.execution + costs.da);
+// The local worker is also a sequencer beneficiary. Credit every priority
+// fee paid to it during the balance interval, including unrelated calls.
+costs.tips = 0n;
+const metis = clients.get(l2.chainId);
+for (let blockNumber = blocks[0]; blockNumber <= blocks.at(-1); blockNumber++) {
+  const block = await metis.getBlock({ blockNumber });
+  if (!isAddressEqual(block.miner, worker)) continue;
+  for (const hash of block.transactions) {
+    const tx = await metis.getTransactionReceipt({ hash });
+    assert.equal(tx.blockHash, block.hash);
+    costs.tips += tx.gasUsed * (tx.effectiveGasPrice - block.baseFeePerGas);
+  }
+}
+assert.equal(costs.before + costs.tips - costs.after, costs.execution + costs.da);
 assert.equal(checks.length, 13);
 assert.equal(balances.length, 6);
 mkdirSync(output, { recursive: true });

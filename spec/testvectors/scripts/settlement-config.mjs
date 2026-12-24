@@ -11,7 +11,6 @@ const network = fill(0x11);
 const genesisHash = fill(0x22);
 const history = fill(0xab, 20);
 const historyInstance = fill(0x33);
-const gloasEpoch = 100;
 const slotsPerEpoch = 8;
 const historyVersion = 1;
 const initialProtocolVersion = 1;
@@ -54,7 +53,6 @@ emit({
   genesisHash: hex(genesisHash),
   history: hex(history),
   historyInstance: hex(historyInstance),
-  gloasEpoch,
   slotsPerEpoch,
   settlementProgram: {
     aggregationProgramID: hex(program[0]),

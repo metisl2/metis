@@ -1121,7 +1121,7 @@ contract L1SettlementTestVectors is L1SettlementTestBase {
         }
     }
 
-    function testPublishedFuluRangeVector() public {
+    function testPublishedFirstRangeVector() public {
         checkRangeVector(vm.readFile("../spec/testvectors/da/accepted-range.json"), 0);
     }
 

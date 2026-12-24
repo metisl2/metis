@@ -45,28 +45,20 @@ pragma solidity 0.8.39;
 import {TransparentUpgradeableProxy} from "@openzeppelin/contracts/proxy/transparent/TransparentUpgradeableProxy.sol";
 contract PublicationFixture { function historyVersion() external pure returns (uint32) { return 1; } }
 SOL
-  for fork in osaka amsterdam; do
-    forge build "$root/contracts/l1/L1Settlement.sol" "$root/contracts/PublicationFixture.sol" --root "$root" --evm-version "$fork" --out "$root/$fork" --skip test --skip script --no-lint
-  done
+  forge build "$root/contracts/l1/L1Settlement.sol" "$root/contracts/PublicationFixture.sol" --root "$root" --evm-version amsterdam --out "$root/amsterdam" --skip test --skip script --no-lint
 done
 cd "$work"
-pids=()
-urls=()
-trap 'kill "${pids[@]}" 2>/dev/null || true' EXIT
-for fork in osaka amsterdam; do
-  anvil --accounts 0 --host 127.0.0.1 --port 0 --hardfork "$fork" --gas-limit 60000000 --prune-history 64 > "$fork.log" 2>&1 &
-  pid=$!
-  pids+=("$pid")
-  until listen=$(sed -n 's/^Listening on //p' "$fork.log") && [[ -n "$listen" ]]; do
-    kill -0 "$pid"
-    sleep 0.1
-  done
-  urls+=("http://$listen")
+anvil --accounts 0 --host 127.0.0.1 --port 0 --hardfork amsterdam --gas-limit 60000000 --prune-history 64 > amsterdam.log 2>&1 &
+pid=$!
+trap 'kill "$pid" 2>/dev/null || true' EXIT
+until listen=$(sed -n 's/^Listening on //p' amsterdam.log) && [[ -n "$listen" ]]; do
+  kill -0 "$pid"
+  sleep 0.1
 done
 BENCH_PUBLISHER=$(openssl rand -hex 32)
 BENCH_OTHER=$(openssl rand -hex 32)
 export BENCH_PUBLISHER BENCH_OTHER
 for scheme in C A; do
-  "$scheme/compare" "$scheme" "${urls[@]}" | tee "$scheme/publication.txt"
+  "$scheme/compare" "$scheme" "http://$listen" | tee "$scheme/publication.txt"
 done
 python3 "$script/summarize.py"

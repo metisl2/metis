@@ -313,12 +313,12 @@ func checkSettlement(t *testing.T, m da.BatchManifest, batch common.Hash, schedu
 	config.HistoryVersion = registered
 	approved := SettlementRoute{
 		Network: m.NetworkInstanceID, Settlement: common.Hash{2}, Registry: config.History, HistoryInstance: config.HistoryInstance,
-		Rules:    checkpoint.ApprovedRules(l1source.Authority{Genesis: config.GenesisHash, Preset: l1source.Minimal, GloasEpoch: config.GloasEpoch}),
+		Rules:    checkpoint.ApprovedRules(l1source.Authority{Genesis: config.GenesisHash, Preset: l1source.Minimal}),
 		Programs: make(map[common.Hash]ApprovedProgram),
 	}
 	// H2 is injected only for these tests. Its approval does not move a
 	// Metis activation or replace the H1 deployment or checkpoint.
-	approved.Rules.Versions[2] = checkpoint.BeaconRules{Preset: l1source.Minimal, GloasEpoch: config.GloasEpoch + 1}
+	approved.Rules.Versions[2] = l1source.Minimal
 	p, err := config.Hash(version, m.DACodecVersion)
 	if err != nil {
 		t.Fatal(err)
@@ -428,7 +428,7 @@ func checkSettlement(t *testing.T, m da.BatchManifest, batch common.Hash, schedu
 	approved.Programs[p] = program
 	if registered == 2 {
 		h1 := approved
-		h1.Rules = checkpoint.ApprovedRules(l1source.Authority{Genesis: config.GenesisHash, Preset: l1source.Minimal, GloasEpoch: config.GloasEpoch})
+		h1.Rules = checkpoint.ApprovedRules(l1source.Authority{Genesis: config.GenesisHash, Preset: l1source.Minimal})
 		if parent.CheckSettlement(h1, registered, schedule, batches, raw, children, witness) == nil {
 			t.Fatal("program approval cannot add H2 support to an H1 verifier")
 		}
@@ -729,7 +729,7 @@ func TestMultiBatchSettlement(t *testing.T) {
 		t.Fatal(err)
 	}
 	route := SettlementRoute{Network: first.NetworkInstanceID, Settlement: common.Hash{2}, Registry: f.History, HistoryInstance: f.HistoryInstance,
-		Rules: checkpoint.ApprovedRules(l1source.Authority{Genesis: f.GenesisHash, Preset: l1source.Minimal, GloasEpoch: f.GloasEpoch}), Programs: map[common.Hash]ApprovedProgram{p: approved}}
+		Rules: checkpoint.ApprovedRules(l1source.Authority{Genesis: f.GenesisHash, Preset: l1source.Minimal}), Programs: map[common.Hash]ApprovedProgram{p: approved}}
 	witness := HistoryWitness{f.History, checkpoint.Registration{Network: f.GenesisHash, Instance: f.HistoryInstance, HistoryVersion: 1, Epoch: 2, Slot: 16, BlockRoot: common.Hash{4}, StateRoot: common.Hash{5}}}
 	id, err := witness.Registration.ID()
 	if err != nil {

@@ -213,7 +213,7 @@ func TestSettlementFinalizedRegistration(t *testing.T) {
 }
 
 func TestRegistryRetainsCheckpointVersions(t *testing.T) {
-	auth := l1source.Authority{Genesis: word(1), GloasEpoch: 12, Preset: l1source.Mainnet}
+	auth := l1source.Authority{Genesis: word(1), Preset: l1source.Mainnet}
 	r := route{rules: checkpoint.ApprovedRules(auth)}
 	r.Registry, r.RegistryCodeHash, r.HistoryInstance = common.Address{2}, word(3), word(4)
 	first := checkpoint.Registration{Network: auth.Genesis, Instance: r.HistoryInstance, HistoryVersion: 1,
@@ -238,11 +238,11 @@ func TestRegistryRetainsCheckpointVersions(t *testing.T) {
 	if _, err := r.verifyRegistration(root, two, proof, next); err == nil {
 		t.Fatal("mapping value installed unapproved local rules")
 	}
-	r.rules.Versions[2] = checkpoint.BeaconRules{GloasEpoch: 9, Preset: l1source.Mainnet}
-	if a, err := r.verifyRegistration(root, two, proof, next); err != nil || a.GloasEpoch != 9 {
+	r.rules.Versions[2] = l1source.Minimal
+	if a, err := r.verifyRegistration(root, two, proof, next); err != nil || a.Preset != l1source.Minimal {
 		t.Fatal("independent H2 registration", err)
 	}
-	if a, err := r.verifyRegistration(root, one, proof, first); err != nil || a.GloasEpoch != 12 {
+	if a, err := r.verifyRegistration(root, one, proof, first); err != nil || a.Preset != l1source.Mainnet {
 		t.Fatal("uncached H1 registration after H2", err)
 	}
 	if _, err := r.verifyRegistration(root, one, proof, next); err == nil {
@@ -257,7 +257,7 @@ func TestRestoreFinalizedSettlementVersions(t *testing.T) {
 	}
 	defer func() { _ = db.Close() }()
 	n := openTestSettlementNode(t)
-	authority := l1source.Authority{Genesis: word(1), GloasEpoch: 12, Preset: l1source.Mainnet}
+	authority := l1source.Authority{Genesis: word(1), Preset: l1source.Mainnet}
 	s := &Sync{db: db, authority: authority, route: route{rules: checkpoint.ApprovedRules(authority)}, node: n,
 		view:      protocol.SettlementFacts{Network: n.RouteAuthority().Instance, Genesis: n.Head().BlockID, Instance: word(2)},
 		finalized: make(map[uint64]finalizedRecord)}
@@ -268,7 +268,7 @@ func TestRestoreFinalizedSettlementVersions(t *testing.T) {
 	// under an independently approved H2 while retaining the first one.
 	for _, h := range []uint64{1, 2} {
 		if h == 2 {
-			s.route.rules.Versions[2] = checkpoint.BeaconRules{GloasEpoch: 9, Preset: l1source.Mainnet}
+			s.route.rules.Versions[2] = l1source.Mainnet
 		}
 		fact := protocol.FinalizedRange{ID: word(h + 2), RegisteredID: word(h + 4), BatchCommitment: word(h + 6),
 			HistoryVersion: protocol.HistoryVersion(h), Head: protocol.BlockAnchor{H: h, BlockID: word(h + 8)}, Outbox: new(protocol.OutboxCheckpoint)}
@@ -320,7 +320,7 @@ func TestRegistryFinalityConflict(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = db.Close() }()
-	authority := l1source.Authority{GloasEpoch: 6, Preset: l1source.Mainnet}
+	authority := l1source.Authority{Preset: l1source.Mainnet}
 	s := &Sync{db: db, authority: authority, node: openTestSettlementNode(t), finalized: make(map[uint64]finalizedRecord)}
 	if err := s.restore(); err != nil {
 		t.Fatal(err)
@@ -338,17 +338,10 @@ func TestRegistryFinalityConflict(t *testing.T) {
 		t.Fatal("missing conflicting execution anchors", err)
 	}
 	s.node = openTestSettlementNode(t)
-	// The same Ethereum Genesis and Fulu bootstrap can be reused with a
-	// different future Gloas activation. Never publish cached registrations
-	// or apply a cached halt under different approved Beacon rules.
-	for _, other := range []l1source.Authority{
-		{GloasEpoch: 7, Preset: l1source.Mainnet},
-		{GloasEpoch: 6, Preset: l1source.Minimal},
-	} {
-		s.authority = other
-		if err := s.restore(); err == nil || !strings.Contains(err.Error(), "different approved route") || s.node.History().Halted() {
-			t.Fatal("reused index under different Registry parameters", err)
-		}
+	// A cached halt is scoped to the independently approved Beacon preset.
+	s.authority = l1source.Authority{Preset: l1source.Minimal}
+	if err := s.restore(); err == nil || !strings.Contains(err.Error(), "different approved route") || s.node.History().Halted() {
+		t.Fatal("reused index under different Registry parameters", err)
 	}
 	s.authority = authority
 	if err := s.restore(); err == nil || !s.node.History().Halted() {

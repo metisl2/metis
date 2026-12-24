@@ -209,10 +209,7 @@ func TestIndexedProducer(t *testing.T) {
 		}
 		var height uint64
 		if b, e := os.ReadFile(filepath.Join(work, "through")); e == nil && json.Unmarshal(b, &height) == nil && height > s.node.Head().H {
-			s.mu.Lock()
-			err := s.bootstrap(t.Context(), filepath.Join(work, "history"), height)
-			s.mu.Unlock()
-			if err != nil {
+			if err := s.bootstrap(t.Context(), filepath.Join(work, "history"), height); err != nil {
 				t.Fatal(err)
 			}
 			head, err := json.Marshal(s.node.Head())

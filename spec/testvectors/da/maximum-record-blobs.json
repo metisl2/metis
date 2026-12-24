@@ -1,37 +1,37 @@
 {
   "Network": "0x6d657469732f66726573682f6c6f63616c000000000000000000000000000000",
   "Settlement": "0x0000000000000000000000000000000000000000000000000000000000000002",
-  "Batch": "0xad1fd2ba90c50046bed2688b5d012a50f409007874246fb757a43386b3cf6931",
+  "Batch": "0x46ab87ba31b58fe812e1703bedef3e0b76ea44e12f7a4b4b00401c573143c221",
   "Manifest": {
     "networkInstanceId": "0x6d657469732f66726573682f6c6f63616c000000000000000000000000000000",
     "daCodecVersion": 1,
-    "authListCommitment": "0xd21fffe00ca2f32f93ef410de80201b5b48f2f3377d9a2c032a806e0b0c52b5d",
+    "authListCommitment": "0x59437bf34db2f965cff3a9ee6a23f6f9826ba017d6ac74ed4f762a64f81ccedc",
     "startHeight": 1,
     "endHeight": 4,
-    "startExecutionTime": 1795873883,
-    "endExecutionTime": 1795873888,
-    "parentBlockId": "0x1c025525d5ab65a8075edbb78df3875e43911045600392ceb33367873cc2d8ff",
-    "lastBlockId": "0x190cb4a07ae3703d3caab3f1834f87035f4b9f6c12158af8446b7a00735fd529",
-    "replayCommitment": "0x65a6fa9d7fa3485fe090079839c2d408850d9da0957e1ec4d31989ae8a06f34f",
+    "startExecutionTime": 1798078375,
+    "endExecutionTime": 1798078380,
+    "parentBlockId": "0x576a23ce069fa0eb2eadab525a09df9b8fbf9b6645dfb2ebedfecd52344cecfb",
+    "lastBlockId": "0xaebdcbfbcca795fdee36541215817df89ce5c7e5c8628f2e2b3911bb6df570c4",
+    "replayCommitment": "0x77c6ddaf4abd698cc43b99c1ff98d35e1ce678b51c3934c061521a30bdf4d29b",
     "encodedLength": 1090829,
-    "blobHashesRoot": "0x229475a539fd9fc951ff4a76bed71e5af2b7fecb2a1ab3c7527c197281300eba"
+    "blobHashesRoot": "0xb40e98104976b3b2bc532689baf68bdf02af34c51b15d809dfb56822600c6ecf"
   },
   "ReframedManifest": {
     "networkInstanceId": "0x6d657469732f66726573682f6c6f63616c000000000000000000000000000000",
     "daCodecVersion": 1,
-    "authListCommitment": "0xd21fffe00ca2f32f93ef410de80201b5b48f2f3377d9a2c032a806e0b0c52b5d",
+    "authListCommitment": "0x59437bf34db2f965cff3a9ee6a23f6f9826ba017d6ac74ed4f762a64f81ccedc",
     "startHeight": 1,
     "endHeight": 4,
-    "startExecutionTime": 1795873883,
-    "endExecutionTime": 1795873888,
-    "parentBlockId": "0x1c025525d5ab65a8075edbb78df3875e43911045600392ceb33367873cc2d8ff",
-    "lastBlockId": "0x190cb4a07ae3703d3caab3f1834f87035f4b9f6c12158af8446b7a00735fd529",
-    "replayCommitment": "0x65a6fa9d7fa3485fe090079839c2d408850d9da0957e1ec4d31989ae8a06f34f",
+    "startExecutionTime": 1798078375,
+    "endExecutionTime": 1798078380,
+    "parentBlockId": "0x576a23ce069fa0eb2eadab525a09df9b8fbf9b6645dfb2ebedfecd52344cecfb",
+    "lastBlockId": "0xaebdcbfbcca795fdee36541215817df89ce5c7e5c8628f2e2b3911bb6df570c4",
+    "replayCommitment": "0x77c6ddaf4abd698cc43b99c1ff98d35e1ce678b51c3934c061521a30bdf4d29b",
     "encodedLength": 1090763,
-    "blobHashesRoot": "0xf506ecc2eb4e9f67348aca6f5347eaac1069017222a718ea3fcb6f23aaa69891"
+    "blobHashesRoot": "0xff7a23e363bded23e948bfe1c85437e1627c014d594d76ea53aa9df89924f941"
   },
   "BlobVersionedHashes": [
-    "0x01d80ba2d9fb2aaf3006a1b1bfb63d0d5d6f45c3a634e25c40ef1bbe2001260b",
+    "0x01c1500eaeebb8c1ff6d29b4a65b80c59951d856b0f25910aea2125ef047c420",
     "0x0193de4ec8468592459c995948fb173c9f3a292db250e6bdb1c83377d829ce5a",
     "0x0191b58a01fb677accdee09f322b33b3f631f99bdd7c015617f1dfef42455b62",
     "0x0176cc6ab57362c5ccebc7b9b46c5b2a3027cd5a75ee4f0eedc1e98cb04971a1",
@@ -42,7 +42,7 @@
     "0x01fd701917d430e984f546b8317b2dbc340750560a7ee82034fda27763f7eb43"
   ],
   "ReframedBlobVersionedHashes": [
-    "0x01d8383677519901b9f130f1274fd1ee1b8988d0f0417e9fbcf83b42e9007393",
+    "0x01d3e896cf98d5195ef8ee00dcd5ff6c3d2302c114d95a2f4b722e88adb584cf",
     "0x01adceeff5359c961ee14c3445433ffcc921c251b42082f938e52e0f0b76418e",
     "0x013c184225654e41930d834ac08a3783819a8e59f7d1df2b8219d9774b147052",
     "0x017821b6a2b2b62437cfb46101f9b1e77b320a81654c2cfa371a352f8d7f769f",

@@ -83,6 +83,7 @@ func TestSourceUpdateFees(t *testing.T) {
 		}
 		return state.GetBalance(n.frozen.OperationsVault).Uint64()
 	}
+	// Base fees 3100 and 47 with blob base fee 1 give ceil(1 + base/1000).
 	cases := [...]struct {
 		parentAnchor uint64
 		publishes    bool
@@ -91,8 +92,8 @@ func TestSourceUpdateFees(t *testing.T) {
 		head         *protocol.Head
 		txHash       common.Hash
 	}{
-		{63, true, 224, 38_976, &vector.UpdateInputs, &vector.UpdateHead, common.Hash{}},
-		{95, false, 5, 870, &vector.NextInputs, &vector.NextHead, common.Hash{}},
+		{95, true, 5, 870, &vector.UpdateInputs, &vector.UpdateHead, common.Hash{}},
+		{127, false, 2, 348, &vector.NextInputs, &vector.NextHead, common.Hash{}},
 	}
 	facts := l1source.ArchivedFacts{image.Anchor().Finality: image.Anchor()}
 	for height := uint64(1); height <= 5; height++ {
@@ -190,7 +191,7 @@ func TestSourceUpdateFees(t *testing.T) {
 		if output != "" {
 			*check.head = signed.head
 		}
-		if signed.head != *check.head || signed.source.parent.Number != 95 || vault(signed)-before != check.fee {
+		if signed.head != *check.head || signed.source.parent.Number != 127 || vault(signed)-before != check.fee {
 			t.Fatalf("H%d head, installed source or vault credit differs from the vector", height)
 		}
 		block := signed.ExecutionChain().GetBlock(signed.head.ExecutionHash, signed.head.E)

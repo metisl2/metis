@@ -39,7 +39,7 @@ func TestSafeDAReplayOnEthereum(t *testing.T) {
 	defer cancel()
 	accepted, err := jsonfile.Read[struct {
 		AcceptedID, BlockHash common.Hash
-	}](filepath.Join(work, "gloas.accepted.json"))
+	}](filepath.Join(work, "next.accepted.json"))
 	if err != nil {
 		t.Fatal(err)
 	}

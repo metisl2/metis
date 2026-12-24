@@ -394,12 +394,9 @@ func (a *publicationAction) authorize(ctx context.Context, v txmanager.View, i t
 	return &txmanager.SpendingApproval{Expires: p.Expires, Balance: balance, MinimumBalance: a.MinBalanceWei, Daily: a.DailyBudgetWei, Cumulative: p.CumulativeBudgetWei}, nil
 }
 
-// Local full-call floors include the proxy, cold first write, registration
+// The full-call floor includes the proxy, cold first write, registration
 // event and upgrade search. See the paired reorg receipts in M5.
-const (
-	osakaRegistrationGas     uint64 = 300_000
-	amsterdamRegistrationGas uint64 = 400_000
-)
+const registrationGas uint64 = 400_000
 
 func (a *publicationAction) checkPublicationGas(ctx context.Context, head *types.Header, tx *types.Transaction) error {
 	// Estimation can clamp the gas allowance without rejecting the supplied
@@ -996,15 +993,11 @@ func (a *publicationAction) approvedPublication(ctx context.Context, v txmanager
 		return nil, intent, err
 	}
 	// A full continuation can become a registration after a reorg.
-	// Reserve for scheduled forks only before freezing. Every send still
-	// requires successful simulation at the original gas limit.
+	// Reserve registration gas before freezing. Every send still requires
+	// successful simulation at the original gas limit.
 	if fresh && !isCompact(tx) {
-		floor := osakaRegistrationGas
-		if a.view.Chain.AmsterdamTime != nil {
-			floor = amsterdamRegistrationGas
-		}
-		if tx.Gas() < floor {
-			return nil, intent, fmt.Errorf("publication gas limit %d below registration reserve %d", tx.Gas(), floor)
+		if tx.Gas() < registrationGas {
+			return nil, intent, fmt.Errorf("publication gas limit %d below registration reserve %d", tx.Gas(), registrationGas)
 		}
 	}
 	return tx, intent, nil

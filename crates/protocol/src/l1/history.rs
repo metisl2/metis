@@ -1,9 +1,6 @@
 //! Native verification of registered history witnesses. The caller
 //! authenticates the approved Registry proxy and checkpointVersions[id].
-use super::{
-    DENEB_BLOCK_HASH, GLOAS_PARENT_HASH, MAINNET, Preset, beacon, branch, bytes, fixed, list, num,
-    word,
-};
+use super::{GLOAS_PARENT_HASH, MAINNET, Preset, beacon, branch, bytes, fixed, list, num, word};
 use crate::{HistoryVersion, proof_artifact::HistoryStatement};
 use alloy_primitives::{B256, Keccak256, b256, keccak256};
 use alloy_sol_types::SolValue;
@@ -12,8 +9,6 @@ use serde::Deserialize;
 use serde_json::Value;
 use std::collections::BTreeMap;
 
-const FULU_BLOCK_ROOTS: u64 = 69;
-const FULU_SUMMARIES: u64 = 91;
 const GLOAS_BLOCK_ROOTS: u64 = 352;
 const GLOAS_SUMMARIES: u64 = 2950;
 const SUMMARY_LIST_DEPTH: u32 = 24;
@@ -34,16 +29,14 @@ struct HistoryRules {
     genesis_hash: B256,
     version: HistoryVersion,
     preset: &'static Preset,
-    gloas_epoch: u64,
 }
 
 // Frozen inputs for the development H1 program only. No production network
 // is approved here. A new program may add rules without rebuilding this one.
 const DEVELOPMENT_PROGRAM: &[HistoryRules] = &[HistoryRules {
-    genesis_hash: b256!("077e7dfe3222ef119de9a439ec4eacc4841cdf53a0bf4b945cb3f639decdbf48"),
+    genesis_hash: b256!("f70cef4759323a1d161a191dd73ce935e864a17fba95f09cbe70b26a10da9e87"),
     version: HistoryVersion::V1,
     preset: &MAINNET,
-    gloas_epoch: u64::MAX,
 }];
 
 /// Network is the Ethereum execution genesis hash, instance is the Registry.
@@ -284,9 +277,8 @@ impl HistoryVerifier<'_> {
             .statement(required.commitment(network, self.registration.checkpoint.network)?))
     }
 
-    /// Verify a single exact fact. The checkpoint slot selects the state
-    /// layout. The requested slot independently selects the body layout.
-    /// From Gloas onwards the execution hash belongs to the completed parent.
+    /// Open the requested Beacon block in the registered Gloas state.
+    /// Its bid authenticates the completed execution parent.
     fn verify_opening(&self, required: HistoryFact, opening: &Value) -> Result<()> {
         let c = self.registration.checkpoint;
         let block = &opening["Block"];
@@ -329,21 +321,12 @@ impl HistoryVerifier<'_> {
     }
 
     fn verify_execution(&self, required: HistoryFact, block: &Value, proof: &Value) -> Result<()> {
-        let index = if self.gloas(required.slot) {
-            GLOAS_PARENT_HASH
-        } else {
-            DENEB_BLOCK_HASH
-        };
         branch(
             required.execution_hash.0,
             list(proof)?,
-            index as u64,
+            GLOAS_PARENT_HASH as u64,
             fixed(&block["body_root"])?,
         )
-    }
-
-    fn gloas(&self, slot: u64) -> bool {
-        slot / self.rules.preset.slots_per_epoch >= self.rules.gloas_epoch
     }
 
     fn block_index(&self, slot: u64, state: &[Value]) -> Result<u64> {
@@ -354,13 +337,8 @@ impl HistoryVerifier<'_> {
             count <= 1 << SUMMARY_LIST_DEPTH,
             "unsupported history extent"
         );
-        let (roots, summaries) = if self.gloas(checkpoint) {
-            (GLOAS_BLOCK_ROOTS, GLOAS_SUMMARIES)
-        } else {
-            (FULU_BLOCK_ROOTS, FULU_SUMMARIES)
-        };
         let field = if checkpoint - slot <= window {
-            roots
+            GLOAS_BLOCK_ROOTS
         } else {
             // Post-Capella genesis. Verify the length sibling above the
             // block vector, Summary container and 24-level SSZ list tree.
@@ -369,7 +347,7 @@ impl HistoryVerifier<'_> {
                 state.len() > length && fixed::<32>(&state[length])? == word(count),
                 "wrong historical summary extent"
             );
-            (((summaries * 2) << SUMMARY_LIST_DEPTH) + slot / window) * 2
+            (((GLOAS_SUMMARIES * 2) << SUMMARY_LIST_DEPTH) + slot / window) * 2
         };
         Ok(field * window + slot % window)
     }

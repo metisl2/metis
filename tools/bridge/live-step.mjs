@@ -1,6 +1,6 @@
 import { parseWalletMessage } from "@metisl2/sdk/wallet";
 import { prepareFeeClaim } from "@metisl2/sdk/claim";
-// Local ceremony for the signed Fulu bridge run. Both wallet CLIs produce ordinary calldata.
+// Local ceremony for the signed Gloas bridge run. Both wallet CLIs produce ordinary calldata.
 import { acceptedSlots } from "../da/accepted-layout.mjs";
 import { assetStep } from "./asset-step.mjs";
 import { cacheVector } from "./cache-vector.mjs";
@@ -285,7 +285,7 @@ if (action.startsWith("asset-")) {
   });
 } else if (action === "activate" || action === "activate-routes") {
   const { acceptedID, height } = load(
-    file(action === "activate" ? "fulu.accepted.json" : "asset-bootstrap.accepted.json"),
+    file(action === "activate" ? "first.accepted.json" : "asset-bootstrap.accepted.json"),
   );
   const [record, id] = await read(l1, "L1Settlement", cfg.settlement, "readAcceptedRecord", [
     BigInt(height),

@@ -20,7 +20,7 @@ assert(["safe", "maximum-recovery"].includes(scenario));
 const safe = scenario === "safe";
 const root = resolve(run);
 const work = mkdtempSync(join(tmpdir(), "publication-export-"));
-const evidence = safe ? "publication-evidence-gloas" : "publication-evidence-maximum";
+const evidence = safe ? "publication-evidence-next" : "publication-evidence-maximum";
 const selection = join(evidence, "publications.json");
 const input = JSON.parse(readFileSync(join(root, selection), "utf8"));
 const target = JSON.parse(readFileSync(join(root, "recovered.json"))).TargetAcceptedID;

@@ -7,7 +7,7 @@ if ! jq -e '.GenericBridge.Settlement.Account and .GenericBridge.Hub.Account' "$
   mkdir "$probe/source"
   cp "$work/source/"{manifest.json,authority.json,evidence.json,commitments.json,execution.l2state} "$probe/source/"
   el=$(jq -er .el0 "$work/sources.json")
-  anvil --host 127.0.0.1 --port 0 --fork-url "$el" --chain-id 754157 --hardfork osaka >"$probe/fork.log" 2>&1 &
+  anvil --host 127.0.0.1 --port 0 --fork-url "$el" --chain-id 754157 --hardfork amsterdam >"$probe/fork.log" 2>&1 &
   fork_pid=$!
   trap 'kill "$fork_pid" 2>/dev/null || true; wait "$fork_pid" || true' EXIT
   until listen=$(sed -n 's/^Listening on //p' "$probe/fork.log") && [[ -n "$listen" ]]; do kill -0 "$fork_pid"; sleep 0.1; done

@@ -51,7 +51,7 @@ func TestRecoveredSettlementRPC(t *testing.T) {
 			t.Fatalf("recovered joint commit at %d differs: %+v, %v", h, got, err)
 		}
 	}
-	opened, err := jsonfile.Read[l1sync.SettlementPublication](filepath.Join(dir, "gloas.verified-publication.json"))
+	opened, err := jsonfile.Read[l1sync.SettlementPublication](filepath.Join(dir, "next.verified-publication.json"))
 	if err != nil {
 		t.Fatal(err)
 	}

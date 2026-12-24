@@ -51,7 +51,7 @@ for (let h = 1; h <= 5; h++) {
     assert(header.canonical);
     const root = header.root;
     const signed = await cl("v2/beacon/blocks/" + root);
-    assert.equal(signed.message.body.execution_payload.block_hash, block.hash);
+    assert.equal(signed.message.body.signed_execution_payload_bid.message.block_hash, block.hash);
     const blobs = await cl("v1/beacon/blobs/" + root);
     const start = beaconOffsets(block.transactions, blobs.length).get(log.transactionHash);
     for (let i = 0; i < count; i++)

@@ -17,7 +17,7 @@ import {
     rangePublicationCommitment
 } from "../contracts/l1/SettlementRange.sol";
 
-/// @dev Checks settlement gas limits under Osaka and Amsterdam.
+/// @dev Checks settlement gas limits under Amsterdam.
 contract SettlementGasEnvelopeTest is SignedTransaction {
     bytes32 private constant NETWORK = keccak256("network");
     bytes32 private constant INSTANCE = keccak256("instance");
@@ -42,29 +42,20 @@ contract SettlementGasEnvelopeTest is SignedTransaction {
     }
 
     function testWorstCalldataByteCostFitsTransactionCap() external pure {
-        // Both forks charge at most 12 extra intrinsic gas when an ABI byte becomes nonzero.
+        // Amsterdam charges at most 12 extra intrinsic gas when an ABI byte becomes nonzero.
         assertEq(CALL_GAS + 12 * uint256(2692), 13_032_304);
         assertLt(uint256(13_032_304), 1 << 24);
     }
 
     /// forge-config: default.isolate = true
-    function testMaximumSettlementTransactionOsaka() external {
-        _run("osaka");
-    }
-
-    /// forge-config: default.isolate = true
     function testMaximumSettlementTransactionAmsterdam() external {
-        _run("amsterdam");
-    }
-
-    function _run(string memory fork) private {
-        vm.setEvmVersion(fork);
+        vm.setEvmVersion("amsterdam");
         assertTrue(vm.isIsolateMode());
         // Each path runs once signed and once as an isolated proxy call with the same calldata.
         vm.expectCall(address(0x0a), bytes(""), uint64(0));
         vm.fee(0);
         vm.deal(vm.addr(PROVER_KEY), 1 ether);
-        HistoryRegistry history = new HistoryRegistry(NETWORK, INSTANCE, type(uint64).max, 32, 1);
+        HistoryRegistry history = new HistoryRegistry(NETWORK, INSTANCE, 32, 1);
         verifier = new DevelopmentProofFixtures();
         L1Settlement implementation = new L1Settlement(history, INITIAL, true);
         registry = L1Settlement(

@@ -25,11 +25,11 @@ settle(){
       if [[ ! -s "$work/$part.accepted.json" ]]; then
         bash tools/da/prepare-range.sh "$work" "$part" "$h" --next
         if [[ ! -s "$work/$part.checkpoint.json" ]]; then
-          node tools/genesis/register-checkpoint.mjs "$work" settlement-gloas --range "$part"
-          cp "$work/window/settlement-gloas.json" "$work/$part.checkpoint.tmp"
+          node tools/genesis/register-checkpoint.mjs "$work" settlement-next --range "$part"
+          cp "$work/window/settlement-next.json" "$work/$part.checkpoint.tmp"
           mv "$work/$part.checkpoint.tmp" "$work/$part.checkpoint.json"
         fi
-        node tools/da/accept-local.mjs "$work" "$part" gloas --resume
+        node tools/da/accept-local.mjs "$work" "$part" next --resume
       fi
       end=$(jq -er '.height' "$work/$part.accepted.json")
       (( end > agreed && end <= h ))
@@ -46,8 +46,8 @@ settle(){
     done
   fi
   slot=$(jq -er '.slot|tonumber' "$work/$name.accepted.json")
-  node tools/genesis/register-checkpoint.mjs "$work" settlement-gloas "$((slot+4))"
-  node tools/da/accepted-evidence.mjs "$work" gloas "$name"
+  node tools/genesis/register-checkpoint.mjs "$work" settlement-next "$((slot+4))"
+  node tools/da/accepted-evidence.mjs "$work" next "$name"
   touch "$work/$name.complete"
 }
 case "$mode" in

@@ -303,7 +303,7 @@ assert.match(finalizedHelp, /Required flags\n.*--datadir/);
 const checkpointHelp = execute("metis-da", ["settlement", "checkpoint", "verify", "--help"]);
 assert.match(
   checkpointHelp,
-  /Required flags\n.*--checkpoint-id.*--ethereum-genesis-hash.*--gloas-epoch.*--history-version.*--registration/,
+  /Required flags\n.*--checkpoint-id.*--ethereum-genesis-hash.*--history-version.*--registration/,
 );
 assert.match(execute("metis-da", ["publisher", "publish", "--help"]), /S3 write access/);
 assert.match(

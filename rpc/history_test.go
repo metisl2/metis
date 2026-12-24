@@ -252,7 +252,7 @@ func checkNonzeroRPC(t *testing.T, image *genesis.Image) {
 }
 
 func TestRegisteredSourcePublication(t *testing.T) {
-	const archive = "../spec/testvectors/checkpoint-history/window/"
+	const archive = "../spec/testvectors/checkpoint-history/minimal/window/"
 	image, err := genesis.Build("../spec/genesis/manifest.json", archive+"source/authority.json", archive+"source/evidence.json", "../contracts/out")
 	if err != nil {
 		t.Fatal(err)
@@ -343,7 +343,7 @@ func TestHistoricalAppliedOrigin(t *testing.T) {
 	defer s.Stop()
 	client := rpc.DialInProc(s)
 	defer client.Close()
-	for height, number := range []uint64{31, 31, 31, 31, 63, 63} {
+	for height, number := range []uint64{63, 63, 63, 63, 95, 95} {
 		var applied *metisrpc.AppliedOrigin
 		var head *protocol.Head
 		arg := hexutil.EncodeUint64(uint64(height))
@@ -381,7 +381,7 @@ func TestHistoricalAppliedOrigin(t *testing.T) {
 		}
 		var published *protocol.SourcePublication
 		pubH := 0
-		if number == 63 {
+		if number == 95 {
 			pubH = 1
 		}
 		if err := client.Call(&published, "metis_getPublishedAnchor", hexutil.EncodeUint64(uint64(pubH)), applied.BlockHash); err != nil {

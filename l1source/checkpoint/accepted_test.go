@@ -85,7 +85,7 @@ func TestAcceptedEvidenceIdentity(t *testing.T) {
 func TestReorgSettlementCursor(t *testing.T) {
 	dir := os.Getenv("METIS_SETTLEMENT_REORG")
 	if dir == "" {
-		t.Skip("requires captured Fulu branches")
+		t.Skip("requires captured Gloas branches")
 	}
 	route, err := jsonfile.Read[AcceptedRoute](filepath.Join(dir, "route.json"))
 	if err != nil {

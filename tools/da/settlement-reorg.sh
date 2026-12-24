@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Split the two CL/EL pairs with disjoint validator keys on a funded Fulu genesis.
+# Split the two CL/EL pairs with disjoint validator keys on a funded Gloas genesis.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 mkdir -p build
@@ -16,8 +16,8 @@ if [[ ! -x "$generator" && -z ${ETHGEN:-} ]]; then
   mkdir -p .local/bin
   GOBIN="$PWD/.local/bin" go install github.com/islishude/eth-genesis-generator/cmd/ethgen@v0.0.3
 fi
-"$generator" init --preset-base "${L1_PRESET:-minimal}" --out "$work" --chain-id 754157 --validator-count 64 --fork fulu \
-  --execution-contracts system,utils --consensus-param SLOT_DURATION_MS=2000 \
+"$generator" init --preset-base "${L1_PRESET:-minimal}" --out "$work" --chain-id 754157 --validator-count 64 --fork gloas \
+  --execution-contracts system,utils --consensus-param SLOT_DURATION_MS=3000 \
   --prefund 0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266=100000000000000000000
 "$generator" generate --config "$work/genesis.yaml" --out "$work/network"
 (umask 077; openssl rand -hex 32 > "$work/jwt"; openssl rand -hex 32 > "$work/wallet-password.txt")

@@ -20,13 +20,13 @@ node tools/da/indexed-carriers.mjs "$work"
 echo 'V8-A passed'
 "$work/metis-da" inputs export "${ids[@]}" --route "$work/route.json" --archive "$work/archive" --network "$work/source" --datadir "$work/producer" --blobs "$work/indexed.blobs" > "$work/indexed.inputs.json"
 jq -e --slurpfile batches "$work"/1.batch.json '(.Prepared|length)==5 and .Prepared[0].ID==$batches[0].ID' "$work/indexed.inputs.json"
-node tools/genesis/register-checkpoint.mjs "$work" settlement-fulu --range indexed
-node tools/da/accept-local.mjs "$work" indexed fulu
+node tools/genesis/register-checkpoint.mjs "$work" settlement-first --range indexed
+node tools/da/accept-local.mjs "$work" indexed first
 jq -e --slurpfile inputs "$work/indexed.inputs.json" '.height==5 and .batches==[$inputs[0].Prepared[].ID]' "$work/indexed.accepted.json"
 accepted=$(jq -er .acceptedID "$work/indexed.accepted.json")
 node tools/genesis/register-checkpoint.mjs "$work" consume-accepted "$accepted"
-jq -e .checkpoint "$work/window/accepted-$accepted.json" > "$work/window/settlement-fulu.json"
-node tools/da/accepted-evidence.mjs "$work" fulu indexed
+jq -e .checkpoint "$work/window/accepted-$accepted.json" > "$work/window/settlement-first.json"
+node tools/da/accepted-evidence.mjs "$work" first indexed
 bash tools/da/replay-finalized.sh "$work" indexed "$work/da-recovered" > "$work/da-recovered.json"
 jq -e --slurpfile head "$work/head.json" --arg id "$accepted" '.CommonHead==$head[0] and .TargetAcceptedID==$id and .Gap==null' "$work/da-recovered.json"
 echo 'V8-B passed'

@@ -5,7 +5,7 @@ import { bytesToHex, fromRlp } from "viem";
 import { goCommand } from "../go-command.mjs";
 import { parseProtocolJSON } from "./protocol-json.mjs";
 
-export function nativeAccepted(work, id, checkpoint, collect = false) {
+export function nativeAccepted(work, id, checkpoint, collectWait) {
   return parseProtocolJSON(
     execFileSync(
       ...goCommand(process.env.METIS_DA_BIN, "./cmd/metis-da", [
@@ -17,7 +17,7 @@ export function nativeAccepted(work, id, checkpoint, collect = false) {
         checkpoint,
         "--accepted-id",
         id,
-        ...(collect ? ["--collect"] : []),
+        ...(collectWait ? ["--collect", "--wait", collectWait] : []),
       ]),
     ),
   );

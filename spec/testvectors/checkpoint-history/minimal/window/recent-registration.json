@@ -1,9 +1,9 @@
 {
-  "Network": "0x5874cecba0b6e4d0b4511320c50bb9fb8a06b37c975cd7d51172d50083f45d9a",
+  "Network": "0x8acc689393e5a43544ced7b098fc3e795a2d0b251c7eccba6bad4212ffc96b2d",
   "Instance": "0xebbbd86b9a6edb9edc20db1065c8bb3b5a4675923d56f81127f49faab043e677",
   "HistoryVersion": 1,
-  "Epoch": 6,
-  "Slot": 48,
-  "BlockRoot": "0xf48bbdc252f5727822e8fa07197692025f8dbf946615bdd5301874904db47ad5",
-  "StateRoot": "0x3d2b31b72c5bba3f1180eafda3e10ca3eb1096899a7e3371d5ec3f4c949dd333"
+  "Epoch": 3,
+  "Slot": 24,
+  "BlockRoot": "0xbc41ae19315f24ea8b8c925fd54a2301d4ed6f49b496f5abee3806eaf5dee648",
+  "StateRoot": "0xbe363223fae77cc94a75c721b97d56adddda1fa8ab5fe6b2c344351da7283fa9"
 }

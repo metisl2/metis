@@ -48,7 +48,7 @@ func TestProxyUpgradeHistory(t *testing.T) {
 	first, err := jsonfile.Read[struct {
 		Height                      uint64
 		AcceptedID, ProofConfigHash common.Hash
-	}](filepath.Join(work, "fulu.accepted.json"))
+	}](filepath.Join(work, "first.accepted.json"))
 	if err != nil {
 		t.Fatal(err)
 	}

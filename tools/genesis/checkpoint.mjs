@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
 import { encodeAbiParameters, keccak256, parseAbiParameters, stringToHex } from "viem";
-import { beaconPreset } from "../l1/preset.mjs";
+import { beaconPreset, requireGenesisForks } from "../l1/preset.mjs";
 
 const domain = keccak256(stringToHex("METIS_HISTORY_CHECKPOINT_V1"));
 const words = parseAbiParameters("bytes32,bytes32,bytes32,uint64,uint64,bytes32,bytes32,uint32");
 
 // Eight static ABI words, with big-endian integers padded on the left. The
-// final word has 28 zero bytes and a uint32 at [252,256). Fork and preset
+// final word has 28 zero bytes and a uint32 at [252,256). Beacon preset
 // parameters belong to the independently approved rules, never to this ID.
 export function historyCheckpointID(r) {
   return keccak256(
@@ -27,6 +27,7 @@ export function historyCheckpointID(r) {
 // prior entries when adding a reviewed version. A Registry implementation or
 // a witness cannot select new rules for an already registered checkpoint.
 export function historyRules(authority, network, version) {
+  requireGenesisForks(authority);
   assert.equal(network, authority.genesis, "checkpoint Ethereum genesis");
   const approved = new Map([[1, authority]]);
   const rules = approved.get(version);
@@ -35,7 +36,6 @@ export function historyRules(authority, network, version) {
     genesis: network,
     version,
     preset: rules.preset ?? "mainnet",
-    gloasEpoch: BigInt(rules.gloasEpoch),
     slotsPerEpoch: beaconPreset(rules.preset).slotsPerEpoch,
   };
 }
@@ -55,7 +55,5 @@ export function checkpointRuleFlags(rules) {
     String(rules.version),
     "--preset",
     rules.preset,
-    "--gloas-epoch",
-    String(rules.gloasEpoch),
   ];
 }

@@ -125,7 +125,7 @@ func TestPackedSettlementBlobs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Bind the registered Fulu bytes to the accepted public values, then
+	// Bind the registered first range to the accepted public values, then
 	// reconstruct the carrier and the position-specific KZG hashes.
 	m, err := DecodeManifest(vector.Manifest)
 	if err != nil {
@@ -148,7 +148,7 @@ func TestPackedSettlementBlobs(t *testing.T) {
 	}
 	records, err := RecoverIndexedBatch(m, blobs, vector.BlobVersionedHashes, v1Schedule)
 	if err != nil || len(records) != 2 || m.StartHeight != 1 || m.EndHeight != 2 {
-		t.Fatal("Fulu replay did not recover H1–H2", len(records), err)
+		t.Fatal("first range replay did not recover H1–H2", len(records), err)
 	}
 	claims, err := (SettledManifests{m}).Claims(v1Schedule)
 	if err != nil || claims != vector.SettlementClaims || common.Hash(vector.PublicValues[160:192]) != claims.ReplayCommitment || common.Hash(vector.PublicValues[192:224]) != claims.RangePublicationCommitment {
@@ -164,25 +164,14 @@ func TestMaximumDevelopmentSettlementGasComponents(t *testing.T) {
 	// Treat every ABI byte as nonzero to bound both zero/nonzero charging regimes.
 	data := bytes.Repeat([]byte{0xff}, calldataBytes)
 	from, to := common.Address{1}, common.Address{2}
-	for _, tc := range []struct {
-		name             string
-		amsterdam        bool
-		intrinsic, floor uint64
-	}{
-		{"Osaka", false, 64072, 128680},
-		{"Amsterdam", true, 58072, 187288},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			rules := params.Rules{IsIstanbul: true, IsOsaka: true, IsAmsterdam: tc.amsterdam}
-			intrinsic, err := core.IntrinsicGas(data, nil, nil, from, &to, common.U2560, rules)
-			if err != nil || intrinsic != tc.intrinsic {
-				t.Fatalf("intrinsic gas %d: %v", intrinsic, err)
-			}
-			floor, err := core.FloorDataGas(rules, from, &to, common.U2560, data, nil)
-			if err != nil || floor != tc.floor {
-				t.Fatalf("calldata floor %d: %v", floor, err)
-			}
-		})
+	rules := params.Rules{IsIstanbul: true, IsOsaka: true, IsAmsterdam: true}
+	intrinsic, err := core.IntrinsicGas(data, nil, nil, from, &to, common.U2560, rules)
+	if err != nil || intrinsic != 58072 {
+		t.Fatalf("intrinsic gas %d: %v", intrinsic, err)
+	}
+	floor, err := core.FloorDataGas(rules, from, &to, common.U2560, data, nil)
+	if err != nil || floor != 187288 {
+		t.Fatalf("calldata floor %d: %v", floor, err)
 	}
 	const newSlots = 13 // 12 Accepted words and the first latestAcceptedHeight.
 	if gas := newSlots * params.StorageCreationSize * params.CostPerStateByte; gas != 1272960 {

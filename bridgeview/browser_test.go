@@ -9,6 +9,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/ethclient"
+	"github.com/ethereum/go-ethereum/rpc"
 
 	"github.com/metisl2/metis/internal/jsonfile"
 	"github.com/metisl2/metis/protocol/bridge"
@@ -47,9 +48,9 @@ func TestBrowserMessageStatus(t *testing.T) {
 			Stage                  string
 		}
 		Operations []struct {
-			Method           string
-			MessageID, Block common.Hash
-			Enabled          bool
+			Method                 string
+			MessageID, Hash, Block common.Hash
+			Enabled                bool
 		}
 	}](filepath.Join(work, "browser-transactions.json"))
 	if err != nil || len(run.Messages) != 9 {
@@ -110,7 +111,26 @@ func TestBrowserMessageStatus(t *testing.T) {
 				if op.Enabled {
 					want = bridge.StatusDisabled
 				}
-				check(op.Block, want)
+				// The first Ethereum inclusion recorded by the browser may have
+				// been replaced. Resolve the original transaction on the canonical chain.
+				r, err := dst.Client.TransactionReceipt(ctx, op.Hash)
+				if err != nil || r.Status != 1 || r.TxHash != op.Hash {
+					t.Fatal("missing control receipt", op.Hash, err)
+				}
+				if r.BlockHash != op.Block {
+					if m.Direction != "m2e" {
+						t.Fatal("Metis control block changed", op.Hash)
+					}
+					final, err := dst.Client.HeaderByNumber(ctx, big.NewInt(int64(rpc.FinalizedBlockNumber)))
+					if err != nil || final.Number.Cmp(r.BlockNumber) < 0 {
+						t.Fatal("Ethereum control reinclusion not finalized", op.Hash, err)
+					}
+				}
+				header, err := dst.Client.HeaderByNumber(ctx, r.BlockNumber)
+				if err != nil || header.Hash() != r.BlockHash {
+					t.Fatal("noncanonical control block", op.Hash, err)
+				}
+				check(r.BlockHash, want)
 				controls++
 			}
 		}

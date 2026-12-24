@@ -11,7 +11,7 @@ export function blobCount(encodedLength) {
   return Math.ceil(Number(encodedLength) / blobPayloadBytes);
 }
 
-// Independently decode the single Blob in the finalized Fulu fixture.
+// Independently decode the single Blob in the finalized Gloas fixture.
 // The Manifest supplies the length. There is no special first group.
 export function unpackBlob(blob, length) {
   assert.equal(blob.length, blobBytes);

@@ -20,20 +20,17 @@ import (
 
 const (
 	summaryListDepth = 24
-	fuluBlockRoots   = 69
-	fuluSummaries    = 91
 	gloasBlockRoots  = 352
 	gloasSummaries   = 2950
 )
 
 type Anchor struct {
-	Preset     l1source.Preset
-	Slot       uint64
-	StateRoot  common.Hash
-	GloasEpoch uint64
+	Preset    l1source.Preset
+	Slot      uint64
+	StateRoot common.Hash
 }
 
-// Opening contains untrusted witnesses. The checkpoint and fork schedule are separate inputs.
+// Opening contains untrusted witnesses. The checkpoint and approved history rules are separate inputs.
 type Opening struct {
 	Block           l1source.BeaconHeader
 	StateBranch     []common.Hash
@@ -41,26 +38,9 @@ type Opening struct {
 	ExecutionRLP    hexutil.Bytes
 }
 
-func (a Anchor) gloas(slot uint64) bool { return slot/a.Preset.SlotsPerEpoch() >= a.GloasEpoch }
-func (a Anchor) blockRoots(slot uint64) uint64 {
-	if a.gloas(slot) {
-		return gloasBlockRoots
-	}
-	return fuluBlockRoots
-}
-func (a Anchor) executionIndex(slot uint64) uint64 {
-	if a.gloas(slot) {
-		return params.BodyIndexExecBlockHashGloas
-	}
-	return params.BodyIndexExecBlockHashDeneb
-}
-
 // summaryIndex identifies block_summary_root, the first field of the indexed Summary.
 func (a Anchor) summaryIndex(slot uint64) uint64 {
-	field := uint64(fuluSummaries)
-	if a.gloas(a.Slot) {
-		field = gloasSummaries
-	}
+	field := uint64(gloasSummaries)
 	return (((field * 2) << summaryListDepth) + slot/a.Preset.HistoricalSlots()) * 2
 }
 
@@ -79,7 +59,7 @@ func (a Anchor) Verify(p Opening) (*types.Header, error) {
 	if slot >= a.Slot || a.Slot/slotsPerRoot > 1<<summaryListDepth {
 		return nil, errors.New("block outside supported checkpoint history")
 	}
-	field := a.blockRoots(a.Slot)
+	field := uint64(gloasBlockRoots)
 	if a.Slot-slot > slotsPerRoot {
 		field = a.summaryIndex(slot)
 		// The vector, Summary container and list's 24-level data tree precede
@@ -98,7 +78,10 @@ func (a Anchor) Verify(p Opening) (*types.Header, error) {
 	if err := rlp.DecodeBytes(p.ExecutionRLP, &h); err != nil {
 		return nil, err
 	}
-	if err := verifyBranch(p.Block.BodyRoot, a.executionIndex(slot), p.ExecutionBranch, h.Hash()); err != nil {
+	if h.BlockAccessListHash == nil || h.SlotNumber == nil || *h.SlotNumber >= slot {
+		return nil, errors.New("invalid Amsterdam execution parent")
+	}
+	if err := verifyBranch(p.Block.BodyRoot, params.BodyIndexExecBlockHashGloas, p.ExecutionBranch, h.Hash()); err != nil {
 		return nil, err
 	}
 	return &h, nil

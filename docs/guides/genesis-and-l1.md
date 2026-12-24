@@ -65,7 +65,7 @@ Compare the complete output with the approved release. A new schedule must retai
 
 ### Capture Ethereum Genesis evidence
 
-To recapture evidence, run a local Fulu/Osaka PoS network with a Beacon node serving the light client API and a reference CL/EL pair that verifies finality and execution independently. Choose an independent trusted checkpoint for the new instance. Record the actual execution Genesis hash, chain configuration, Beacon Genesis, and fork schedule in the source authority file. The capture tool verifies the network of both pairs, checks the same finalized Beacon header’s non-optimistic status and verifies its execution block on the reference nodes, and writes the output file after offline verification succeeds. Each capture may produce a new valid Anchor.
+To recapture evidence, run a local Gloas/Amsterdam PoS network with a Beacon node serving the light client API and a reference CL/EL pair that verifies finality and execution independently. Choose an independent trusted checkpoint for the new instance. Record the actual execution Genesis hash, chain configuration, Beacon Genesis and preset in the source authority file. Both reference chains must use Gloas from epoch 0 and Amsterdam from execution block 0. A later trusted checkpoint cannot qualify an upgraded chain. Start with a new data directory and Compose project. Keep previous volumes separate and regenerate the source evidence, commitments and signed records together. The capture tool verifies the network of both pairs, checks the same finalized Beacon header’s non-optimistic status and verifies its execution block on the reference nodes, and writes the output file after offline verification succeeds. Each capture may produce a new valid Anchor.
 
 ```sh
 node tools/genesis/capture.mjs "$NETWORK/authority.json" "$BEACON" "$EXECUTION" \
@@ -107,9 +107,9 @@ Publication checks both streams against the approved frozen block and historical
 
 Install Docker Compose, Go, Bash, curl, jq, and OpenSSL. Live tests also require Node.js and the contract dependencies installed by `make bootstrap`.
 
-New L1 devnets use Ethereum's `minimal` preset by default. To use the mainnet preset, set `L1_PRESET=mainnet` on the chain creation command, for example `make contracts-build && L1_PRESET=mainnet bash tools/l1/window/run.sh`. On restart, the script reads the preset from the existing Genesis. Each preset uses matching Prysm Beacon and Validator builds. Each test scenario sets its own slot duration, fork epochs, and validator count.
+New L1 devnets use Ethereum's `minimal` preset by default. The settlement reorg and persistent bridge exercises use three-second slots on `minimal` by default. To use the mainnet preset, set `L1_PRESET=mainnet` on the chain creation command, for example `L1_PRESET=mainnet bash tools/l1/up.sh`. On restart, the script reads the preset from the existing Genesis. Each preset uses matching Prysm Beacon and Validator builds. Each test scenario sets its own slot duration and validator count.
 
-On first startup, `bash tools/l1/up.sh` installs and caches ethgen v0.0.3 at `.local/bin/ethgen` in the repository by default. It uses `--consensus-param SLOT_DURATION_MS=3000` to generate Fulu/Osaka Genesis data with 3-second slots and keys for 128 development validators. Two geth v1.17.11 execution nodes pair with Prysm Beacon nodes.
+On first startup, `bash tools/l1/up.sh` installs and caches ethgen v0.0.3 at `.local/bin/ethgen` in the repository by default. It uses `--consensus-param SLOT_DURATION_MS=3000` to generate Gloas/Amsterdam Genesis data with 3-second slots and keys for 128 development validators. Two geth v1.17.11 execution nodes pair with Prysm Beacon nodes.
 
 The `mainnet` preset uses the official Prysm v7.4.0 Beacon and Validator images. The `minimal` preset uses the ethPandaOps `develop-minimal-6272efe` images. Their version string reports `v7.3.3`, and the embedded commit `6272efe84ef5af291952f648574fc6efa2abe73c` matches the v7.4.0 release. [Prysm v7.4.0 release](https://github.com/OffchainLabs/prysm/releases/tag/v7.4.0)
 
@@ -133,7 +133,7 @@ go run ./cmd/metis-node replay signed --network build/l1/source --records "$HIST
 
 ## L1 Source Synchronization and the Public Publication Plan
 
-The Fulu-to-Gloas acceptance evidence covers devnet construction, cross-checking both sources before signing, and offline replay. [M4 Cross-Fork Source Acceptance](../plans/m4.md#gloas-cross-fork-source-publication)
+The [M4 source checks](../plans/m4.md#gloas-source-publication-and-parent-projection) cover genesis, independent confirmation before signing and offline replay. Expect the executed parent of the finalized bid. A new Beacon head can keep the same execution anchor.
 
 Configure `L1References` in each node's `network.json` with the two-pair sources file produced by `bash tools/l1/up.sh`. Standalone nodes can set it with `--l1-references`. Each configured node runs its own L1 collector. The Validator independently confirms through pair zero and the Sequencers through pair one. On an empty database each collector starts at the latest finalized endpoint it can authenticate and cross-confirm. Evidence connecting the installed Metis parent to that endpoint is assembled separately. On restart it resumes from the last committed collection checkpoint. Signers with the archived fixture use that evidence in the offline devnet.
 
@@ -154,12 +154,12 @@ Test capture with `go run ./tools/devnet/l1-history` requires a positive `--coun
 
 ### Recover history from a registered checkpoint
 
-Use `metis-da settlement checkpoint` with an independently authenticated ID and its nonzero `checkpointVersions[id]` from the approved HistoryRegistry proxy. Set `ETHEREUM_GENESIS_HASH` from the approved Ethereum network. Look up `PRESET` and `GLOAS_EPOCH` in the archived rules for that network and history version. Use the historical entry even after the Registry changes. Keep the seven registration fields `Network, Instance, HistoryVersion, Epoch, Slot, BlockRoot, StateRoot` in `registration.json`. A successful opening prints the authenticated execution block number and hash. The offline command relies on these operator-approved inputs. The proof Guest independently enforces rules bound to its program and verification key.
+Use `metis-da settlement checkpoint` with an independently authenticated ID and its nonzero `checkpointVersions[id]` from the approved HistoryRegistry proxy. Set `ETHEREUM_GENESIS_HASH` from the approved Ethereum network. Look up `PRESET` in the archived rules for that network and history version. Use the historical entry even after the Registry changes. Keep the seven registration fields `Network, Instance, HistoryVersion, Epoch, Slot, BlockRoot, StateRoot` in `registration.json`. A successful opening prints the authenticated execution block number and hash. The offline command relies on these operator-approved inputs. The proof Guest independently enforces rules bound to its program and verification key.
 
 ```sh
 metis-da settlement checkpoint verify --checkpoint-id "$CHECKPOINT_ID" \
   --ethereum-genesis-hash "$ETHEREUM_GENESIS_HASH" --history-version "$HISTORY_VERSION" \
-  --registration registration.json --preset "$PRESET" --gloas-epoch "$GLOAS_EPOCH" opening.json
+  --registration registration.json --preset "$PRESET" opening.json
 ```
 
 Use `build` to generate the opening from archived Beacon state, block and execution header data. Use `verify-block` to authenticate the registered checkpoint block and its execution hash. For `verify-accepted --route ROUTE --accepted-id ACCEPTED_ID --accepted-evidence EVIDENCE`, supply the locally approved L1Settlement route and the independently selected AcceptedID. Pass `--accounts` when additional L1 and L2 account openings are required. [Checkpoint fixtures and expected outputs](../plans/m0.md#registered-checkpoints-historical-execution-header-recovery)

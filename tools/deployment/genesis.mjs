@@ -6,9 +6,10 @@ import { join } from "node:path";
 import { bridgeSourceDomain } from "@metisl2/sdk/bridge";
 import { zeroHash } from "viem";
 import { parseProtocolJSON } from "../da/protocol-json.mjs";
-import { beaconPreset } from "../l1/preset.mjs";
+import { beaconPreset, requireGenesisForks } from "../l1/preset.mjs";
 
 export function genesisConfig(stage, settings, local) {
+  requireGenesisForks(settings);
   const dir = settings.genesisDirectory;
   const json = (file) => parseProtocolJSON(readFileSync(file));
   const genesis = (command) =>
@@ -86,7 +87,6 @@ export function genesisConfig(stage, settings, local) {
       ...common,
       slotsPerEpoch: beaconPreset(local && !local.beacon ? undefined : authority.preset)
         .slotsPerEpoch,
-      gloasEpoch: local && !local.beacon ? 2n ** 64n - 1n : authority.gloasEpoch,
       approved: b?.Settlement
         ? {
             Settlement: b.Settlement,
@@ -111,7 +111,7 @@ export function genesisConfig(stage, settings, local) {
   // with the original Registry deployment even when the proxy address is unchanged.
   if (!local) {
     const { config } = json(join(settings.settlementDirectory, "plan.json"));
-    assert.equal(BigInt(config.gloasEpoch), BigInt(authority.gloasEpoch), "Genesis Gloas epoch");
+    requireGenesisForks(config);
     assert.equal(
       config.slotsPerEpoch,
       beaconPreset(authority.preset).slotsPerEpoch,
