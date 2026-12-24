@@ -305,8 +305,8 @@ github.com/mattn/go-colorable v0.1.14 h1:9A9LHSqF/7dyVVX6g0U9cwm9pG3kP9gSzcuIPHP
 github.com/mattn/go-colorable v0.1.14/go.mod h1:6LmQG8QLFO4G5z1gPvYEzlUgJ2wF+stgPZH1UqBm1s8=
 github.com/mattn/go-isatty v0.0.24 h1:tGZZoVgT/KiqK1c8ocVLeDS8BSWMRd47J3Lbz7vsReI=
 github.com/mattn/go-isatty v0.0.24/go.mod h1:nMCL3Zebbrt45jsMDgnfIwz6ydEQApk5oEI3HqDio6A=
-github.com/metisl2/go-ethereum v0.0.0-20261223051249-739d20773e50 h1:NCGcF3EUHn+Xl+ePeUBTgNgF8sSAhszYnwhB1n489fI=
-github.com/metisl2/go-ethereum v0.0.0-20261223051249-739d20773e50/go.mod h1:z99SooYT833mR1qa1Nep7ll/elEH5VCsMowv6iIyqrQ=
+github.com/metisl2/go-ethereum v0.0.0-20261224015133-5083d04c1221 h1:MszS6n+MgKPLmVGZVCPJ3z3oqcJBXic7hYngPYFsywI=
+github.com/metisl2/go-ethereum v0.0.0-20261224015133-5083d04c1221/go.mod h1:z99SooYT833mR1qa1Nep7ll/elEH5VCsMowv6iIyqrQ=
 github.com/mikioh/tcp v0.0.0-20190314235350-803a9b46060c h1:bzE/A84HN25pxAuk9Eej1Kz9OUelF97nAc82bDquQI8=
 github.com/mikioh/tcp v0.0.0-20190314235350-803a9b46060c/go.mod h1:0SQS9kMwD2VsyFEB++InYyBJroV/FRmBgcydeSUcJms=
 github.com/mikioh/tcpinfo v0.0.0-20190314235526-30a79bb1804b h1:z78hV3sbSMAUoyUMM0I83AUIT6Hu17AWfgjzIbtrYFc=
