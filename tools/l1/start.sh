@@ -91,11 +91,11 @@ EL_PEER="${enode%@*}@$(peer_ip el0):30303"
 bn1=$(endpoint bn1 5052)
 wait_beacon "$bn1"
 for bn in "$bn0" "$bn1"; do
-  curl -fsS "$bn/eth/v1/config/spec" | jq -e '.data | .PRESET_BASE == "minimal" and (.GLOAS_FORK_EPOCH|tonumber) == 0' >/dev/null
+  curl -fsS --max-time 3 "$bn/eth/v1/config/spec" | jq -e '.data | .PRESET_BASE == "minimal" and (.GLOAS_FORK_EPOCH|tonumber) == 0' >/dev/null
 done
 # Check the exact registry before either validator can sign. The two
 # clients import disjoint directories from this same set.
-curl -fsS "$bn0/eth/v1/beacon/states/genesis/validators" |
+curl -fsS --max-time 3 "$bn0/eth/v1/beacon/states/genesis/validators" |
   jq -e --slurpfile keys "$work/validator-keys.json" '
     ($keys[0].prysm + $keys[0].lighthouse) as $all |
     ($all | length) == ($all | unique | length) and
@@ -121,6 +121,9 @@ if [[ -s "$work/beacon-resume.json" ]]; then
   bash tools/devnet/bridge-beacon.sh restore "$work" "$bn1" "$el1"
   bash tools/devnet/bridge-beacon.sh restore "$work" "$bn0" "$el0"
   check_resume_period "$(date +%s)"
+  # Once signing resumes the saved head is only a lower bound for finality.
+  # A subsequent unclean restart must rediscover the current common head.
+  mv "$work/beacon-resume.json" "$work/beacon-revalidated.json"
 fi
 "${compose[@]}" up -d validator validator-right
 jq -n --arg bn0 "$bn0" --arg bn1 "$bn1" --arg el0 "$el0" --arg el1 "$el1" \

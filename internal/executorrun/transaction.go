@@ -45,6 +45,7 @@ const purpose = "execute"
 // from the unsigned type-2 encoding sent to the estimator.
 const poolTransactionLimit = 128 << 10
 const signatureEncodingGrowth = 2*common.HashLength + 1
+const unsignedTransactionLimit = poolTransactionLimit - signatureEncodingGrowth
 
 type worker struct {
 	beforeBroadcast                  func(context.Context, *types.Transaction) (txmanager.View, error)
@@ -333,7 +334,7 @@ func (w *worker) nextDAFee(ctx context.Context, head protocol.Head, units uint64
 }
 
 func (w *worker) checkBudget(ctx context.Context, head protocol.Head, p scheduler.Permission, tx *types.Transaction) (*txmanager.SpendingApproval, error) {
-	if tx.Size()+signatureEncodingGrowth > poolTransactionLimit {
+	if tx.Size() > unsignedTransactionLimit {
 		return nil, fmt.Errorf("%w: transaction exceeds public pool byte limit", errWaiting)
 	}
 	balance, err := w.client.BalanceAtHash(ctx, w.cfg.Domain.Sender, head.ExecutionHash)

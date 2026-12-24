@@ -175,7 +175,12 @@ func newDeployment(artifactRoot string, network common.Hash, gen anchor) deploym
 		parent: state{0, gen.ConsensusBlockID, gen.ConsensusStateRoot, 0, gen.ExecutionBlockHash, gen.ExecutionStateRoot, outbox{}}}
 	genesis, err := el.HeaderByNumber(ctx, big.NewInt(0))
 	get(err)
-	registry := deploy(hr, genesis.Hash(), d.instance, uint64(32), uint32(checkpoint.HistoryV1))
+	authority, err := jsonfile.Read[l1source.Authority]("spec/genesis/authority.json")
+	get(err)
+	if !authority.Preset.Valid() {
+		panic("unsupported Beacon preset for benchmark checkpoint")
+	}
+	registry := deploy(hr, genesis.Hash(), d.instance, authority.Preset.SlotsPerEpoch(), uint32(checkpoint.HistoryV1))
 	d.verifier = deploy(ver)
 	impl := deploy(set, registry, h(0), true)
 	d.plan, err = protocol.NewSchedule(protocol.ProtocolV1, 0, nil)

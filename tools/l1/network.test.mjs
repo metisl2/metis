@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, relative } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
@@ -164,8 +164,7 @@ esac
 `,
     { mode: 0o700 },
   );
-  writeFileSync(join(work, "curl"), "#!/bin/sh\nexit 7\n", { mode: 0o700 });
-  await assert.rejects(
+  const down = () =>
     invoke("bash", ["tools/devnet/bridge.sh", "down"], {
       cwd,
       env: {
@@ -174,13 +173,27 @@ esac
         METIS_BRIDGE_WORK: work,
         COMPOSE_PROJECT_NAME: "closed",
       },
-    }),
-  );
+    });
+  writeFileSync(join(work, "curl"), "#!/bin/sh\nexit 7\n", { mode: 0o700 });
+  await assert.rejects(down());
   assert(existsSync(join(work, "stopped")), "both validator services must stop");
+  assert(!existsSync(join(work, "beacon-resume.json")));
+
+  // A stalled HTTP response must also reach the Compose shutdown path.
+  rmSync(join(work, "curl"));
+  rmSync(join(work, "stopped"));
+  const server = createServer((req) => assert.equal(req.url, "/eth/v1/config/spec"));
+  server.setTimeout(8_000, (socket) => socket.destroy());
+  await new Promise((ready) => server.listen(0, "127.0.0.1", ready));
+  t.after(() => server[Symbol.asyncDispose]());
+  const bn0 = "http://127.0.0.1:" + server.address().port;
+  writeFileSync(join(work, "sources.json"), JSON.stringify({ bn0, bn1: "right" }));
+  await assert.rejects(down(), /curl: \(28\)/);
+  assert(existsSync(join(work, "stopped")), "stalled Beacon left validators running");
   assert(!existsSync(join(work, "beacon-resume.json")));
 });
 
-test("a planned pause can cross a boundary but cannot lose a complete committee period", async (t) => {
+test("a planned pause needs slots for both a header and its later committee signature", async (t) => {
   const work = fixture(t);
   mkdirSync(join(work, "source"));
   const genesis = 1_700_000_000;
@@ -214,9 +227,101 @@ check_resume_period "$2"`,
     );
   await check(255);
   await check(256);
-  await check(319);
+  // Period 4 ends at 319. A header at 319 can only be signed in period 5.
+  await assert.rejects(check(319), /Missing sync committee period 4 after saved slot 238/);
   await assert.rejects(check(320), /Missing sync committee period 4 after saved slot 238/);
   await assert.rejects(check(512), /Missing sync committee period 4 after saved slot 238/);
+});
+
+test("an interrupted restart rediscovers the common tip before restarting both validators", async (t) => {
+  const work = fixture(t);
+  const write = (name, value) => writeFileSync(join(work, name), value);
+  const command = (name, script) =>
+    writeFileSync(join(work, name), "#!/bin/sh\nset -eu\n" + script, { mode: 0o700 });
+  for (const dir of ["network/consensus", "network/execution", "source"])
+    mkdirSync(join(work, dir), { recursive: true });
+  write("network/consensus/genesis.ssz", "fixture");
+  write("network/consensus/config.yaml", 'PRESET_BASE: "minimal"\nGLOAS_FORK_EPOCH: 0\n');
+  write("network/execution/genesis.json", '{"config":{"amsterdamTime":0,"osakaTime":0}}');
+  write("source/authority.json", '{"beaconGenesis":{"genesis_time":"1700000000"},"slotSeconds":3}');
+  write("validator-keys.json", '{"prysm":["a"],"lighthouse":["b"]}');
+  write("routes-ready", "");
+  write("route.json", "{}");
+  write("bridge.json", "{}");
+  command("date", "echo $((1700000000 + (TIP+1)*3))");
+  command("sleep", "exit 77"); // Unexpected wait for an old or mismatched head.
+  command(
+    "docker",
+    `
+case "$*" in
+  "inspect dual-"*|"volume inspect dual_validator-data") exit 1 ;;
+  "volume inspect dual_prysm-validator dual_lighthouse-validator") ;;
+  *" config --format json") echo '{"name":"dual"}' ;;
+  *" port "*) echo '127.0.0.1:1234' ;;
+  *" ps -q "*) echo peer ;;
+  "logs peer") echo 'Running node with peer id of test' ;;
+  "inspect peer") echo '[{"NetworkSettings":{"Networks":{"test":{"IPAddress":"127.0.0.1"}}}}]' ;;
+  *" exec -T el0 "*) echo '"enode://test@localhost"' ;;
+  *" up -d el"*) ;;
+  *" up -d validator validator-right") echo running > "$METIS_BRIDGE_WORK/validators" ;;
+  *" stop validator validator-right") echo stopped > "$METIS_BRIDGE_WORK/validators" ;;
+  *) echo "Unexpected Docker command $*" >&2; exit 33 ;;
+esac`,
+  );
+  command(
+    "curl",
+    `
+case "$*" in
+  */config/spec) echo '{"data":{"PRESET_BASE":"minimal","GLOAS_FORK_EPOCH":"0","SLOTS_PER_EPOCH":"8","EPOCHS_PER_SYNC_COMMITTEE_PERIOD":"8"}}' ;;
+  */genesis/validators) echo '{"data":[{"validator":{"pubkey":"a"}},{"validator":{"pubkey":"b"}}]}' ;;
+  */genesis) echo '{}' ;;
+  *eth_chainId*) echo '{"result":"0xb81ed"}' ;;
+  */headers/head) echo '{"execution_optimistic":false,"data":{"canonical":true,"root":"root'$TIP'"}}' ;;
+  */execution_payload_envelopes/root"$TIP") echo '{"data":{"message":{"beacon_block_root":"root'$TIP'","payload":{"slot_number":"'$TIP'","block_number":"'$HEIGHT'","block_hash":"hash'$HEIGHT'"}}}}' ;;
+  *) exit 33 ;;
+esac`,
+  );
+  command(
+    "cast",
+    `
+if [ "$1" = block-number ]; then echo $((HEIGHT+1)); else echo "hash$2"; fi`,
+  );
+  command(
+    "go",
+    `
+if [ "$1" = build ]; then exit 42; fi # Stop at the first Metis build.
+test "$1" = test
+test "$TIP" != 58 || exit 1
+cat > "$4" <<'EOF'
+#!/bin/sh
+echo "$METIS_COMMITTEE_AFTER" > "$METIS_BRIDGE_WORK/after"
+echo '--- PASS: TestLiveCommittee (0.01s)'
+EOF
+chmod +x "$4"`,
+  );
+  const up = (slot, height) =>
+    invoke("bash", ["tools/devnet/bridge.sh", "up"], {
+      cwd,
+      env: {
+        ...process.env,
+        PATH: work + ":" + process.env.PATH,
+        COMPOSE_PROJECT_NAME: "dual",
+        METIS_BRIDGE_WORK: relative(cwd, work),
+        TIP: String(slot),
+        HEIGHT: String(height),
+      },
+    });
+  const read = (file) => readFileSync(join(work, file), "utf8").trim();
+  await assert.rejects(up(58, 49), /Cannot authenticate finality/);
+  assert.equal(read("validators"), "stopped");
+  assert(!existsSync(join(work, "beacon-resume.json")));
+  assert.equal(JSON.parse(read("beacon-revalidated.json")).root, "root58");
+  // The validators produced blocks before the interruption. Both databases
+  // now agree on slot 121. New finality must exceed this newer execution.
+  await assert.rejects(up(121, 102), { code: 42 });
+  assert.equal(read("after"), "102");
+  assert.equal(JSON.parse(read("beacon-restored.json")).root, "root121");
+  assert.equal(read("validators"), "running");
 });
 
 test("Hoodi input rejects the activation slot and duplicate registrations before collection", async (t) => {

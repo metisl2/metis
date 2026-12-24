@@ -15,4 +15,9 @@ done
 mkdir "$work/history"
 tar -xzf spec/testvectors/normal-history.tar.gz -C "$work/history"
 go run ./tools/da/benchcoverage "http://$listen" merkle contracts/out "$work" | tee "$work/merkle.txt"
+# Check the Registry that actually emitted the checkpoint used by the 64-Batch range.
+registry=$(jq -er 'select(.registration.status=="0x1" and (.registration.logs|length)==1 and
+  (.publications|length)==64 and .acceptance.status=="0x1") | .registration.logs[0].address' "$work/range-64.json")
+expected=$(node -p 'require("./tools/l1/preset.mjs").beaconPreset(require("./spec/genesis/authority.json").preset).slotsPerEpoch')
+test "$(cast call --rpc-url "http://$listen" "$registry" 'slotsPerEpoch()(uint64)')" = "$expected"
 echo "Publication and acceptance evidence in $work"

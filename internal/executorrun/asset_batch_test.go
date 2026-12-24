@@ -12,18 +12,21 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/cockroachdb/pebble/v2"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
+	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/ethclient"
 	"github.com/ethereum/go-ethereum/ethclient/simulated"
 	"github.com/ethereum/go-ethereum/params"
 	"github.com/ethereum/go-ethereum/rpc"
+	"github.com/holiman/uint256"
 
 	"github.com/metisl2/metis/execution"
 	"github.com/metisl2/metis/executor/imt"
@@ -55,7 +58,8 @@ func mixedAssetEpoch(t *testing.T, chainID int64, count uint64) (bridge.SourceDo
 	if err != nil {
 		t.Fatal(err)
 	}
-	tree, err := imt.NewEpoch(300, common.Hash{})
+	capacity := max(uint64(300), count)
+	tree, err := imt.NewEpoch(capacity, common.Hash{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -83,7 +87,7 @@ func mixedAssetEpoch(t *testing.T, chainID int64, count uint64) (bridge.SourceDo
 	}
 	segment.Root.Identity = bridge.RootIdentity{
 		SourceDomain: domain, OutboxInstanceId: d.OutboxInstanceId, BridgeVersion: 1,
-		EpochCapacity: 300, EpochCount: count, RootGlobalCount: count, Root: tree.Root(),
+		EpochCapacity: capacity, EpochCount: count, RootGlobalCount: count, Root: tree.Root(),
 	}
 	aux, err := tree.RangeProof(count, 0, count)
 	if err != nil {
@@ -201,11 +205,15 @@ func assetEpochIndex(t *testing.T, segment bridge.Segment, tree *imt.Epoch) stri
 // account journal, queue, local signer and Geth pool for submission and restart.
 type assetBatchRPC struct {
 	reserveRPC
-	header    *types.Header
-	cacheCall []byte
+	header       *types.Header
+	cacheCall    []byte
+	calls        atomic.Uint64
+	advanceAfter uint64
+	next         *types.Header
 }
 
 func (r *assetBatchRPC) Call(ctx context.Context, call struct{ Input hexutil.Bytes }, block rpc.BlockNumberOrHash) (hexutil.Bytes, error) {
+	r.calls.Add(1)
 	if block.BlockHash != nil && *block.BlockHash == r.head && bytes.Equal(call.Input, r.cacheCall) {
 		result := make([]byte, 64)
 		result[31] = 1
@@ -228,10 +236,21 @@ func (r *assetBatchRPC) GetBalance(_ common.Address, block rpc.BlockNumberOrHash
 	return (*hexutil.Big)(big.NewInt(params.Ether)), nil
 }
 
-func (r *assetBatchRPC) MaxPriorityFeePerGas() hexutil.Uint64               { return params.GWei }
-func (r *assetBatchRPC) GetBlockByHash(_ common.Hash, _ bool) *types.Header { return r.header }
+func (r *assetBatchRPC) MaxPriorityFeePerGas() hexutil.Uint64 { return params.GWei }
+func (r *assetBatchRPC) GetBlockByHash(hash common.Hash, _ bool) *types.Header {
+	if r.next != nil && r.next.Hash() == hash {
+		return r.next
+	}
+	return r.header
+}
 
 func (r *assetBatchRPC) GetCommonHead() protocol.Head {
+	if r.next != nil && r.calls.Load() >= r.advanceAfter {
+		return protocol.Head{
+			E: r.next.Number.Uint64(), ExecutionHash: r.next.Hash(), ExecutionRoot: r.next.Root,
+			BlockID: common.Hash{2}, Time: r.next.Time,
+		}
+	}
 	return protocol.Head{
 		E: r.header.Number.Uint64(), ExecutionHash: r.head, ExecutionRoot: r.header.Root,
 		BlockID: common.Hash{1}, Time: r.header.Time,
@@ -246,9 +265,15 @@ func (r *assetBatchRPC) GetDAFeeConfig(_ hexutil.Uint64) protocol.DAFeeConfig {
 	}
 }
 
-func (r *assetBatchRPC) EstimateTransactionFees(_ common.Address, raw hexutil.Bytes) (metisrpc.FeeEstimate, error) {
+func (r *assetBatchRPC) EstimateTransactionFees(sender common.Address, raw hexutil.Bytes) (metisrpc.FeeEstimate, error) {
 	var tx types.Transaction
 	if err := tx.UnmarshalBinary(raw); err != nil {
+		return metisrpc.FeeEstimate{}, err
+	}
+	// Apply the simulated pool's calldata gas floor before signing, even
+	// though this fixture does not run the destination contracts.
+	rules := params.AllDevChainProtocolChanges.Rules(r.header.Number, true, r.header.Time)
+	if _, _, err := core.CheckIntrinsicGas(tx.Data(), tx.AccessList(), tx.SetCodeAuthorizations(), sender, tx.To(), uint256.MustFromBig(tx.Value()), tx.Gas(), rules, false); err != nil {
 		return metisrpc.FeeEstimate{}, err
 	}
 	units, err := execution.MeterDA(&tx, protocol.V1Rules().DAEnvelopeUnits)
@@ -285,16 +310,47 @@ func checkSignedAssetBatch(t *testing.T, w *worker, raw []byte, want []common.Ha
 	}
 }
 
+func TestBatchTransactionBytes(t *testing.T) {
+	// Measure the actual type-2 framing at this nonce and price. Both
+	// calldata lengths fit in 128 KiB, but only one leaves room to sign.
+	const poolBytes = 128 << 10
+	request := types.DynamicFeeTx{
+		ChainID: big.NewInt(1337), Nonce: 256, Gas: 9_000_000,
+		GasTipCap: big.NewInt(params.GWei), GasFeeCap: big.NewInt(5 * params.GWei),
+		To: &common.Address{42}, Data: make([]byte, poolBytes),
+	}
+	raw, err := types.NewTx(&request).MarshalBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	framing := len(raw) - len(request.Data)
+	request.Data = request.Data[:poolBytes-framing-65]
+	if err := checkBatchBytes(types.NewTx(&request), 0); err != nil {
+		t.Fatal(err)
+	}
+	request.Data = append(request.Data, 0)
+	if err := checkBatchBytes(types.NewTx(&request), 0); !errors.Is(err, batchByteExcess(1)) {
+		t.Fatalf("expected a one-byte transaction excess, got %v", err)
+	}
+}
+
 func TestAssetBatchSubmission(t *testing.T) {
 	for _, tc := range []struct {
-		name               string
-		count, limit       uint64
-		manual, disableOdd bool
-		want               int
+		name                   string
+		count, limit, gas      uint64
+		calldata, advanceAfter uint64
+		manual, disableOdd     bool
+		want                   int
 	}{
 		{name: "manual restart", count: 2, manual: true, want: 2},
 		{name: "indexed restart", count: 2, limit: 2, want: 2},
-		{name: "pool bytes", count: 257, want: 129},
+		{name: "pool bytes", count: 257, gas: 9_000_000, want: 212},
+		{name: "gas floor after byte selection", count: 257, want: 106},
+		{name: "exact calldata bytes", count: 257, calldata: 80132, want: 129},
+		{name: "one byte short", count: 257, calldata: 80131, want: 128},
+		// Advance by RPC count so a slow or busy test host cannot affect the result.
+		{name: "moving head", count: 4096, advanceAfter: 6000, gas: 9_000_000, want: 212},
+		{name: "drop proof with range", count: 7, disableOdd: true, calldata: 5200, want: 2},
 		{name: "33 disjoint ranges", count: 65, disableOdd: true, want: 17},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -329,6 +385,13 @@ func TestAssetBatchSubmission(t *testing.T) {
 				header: header, cacheCall: bridge.RootAuthenticationCall(rootID),
 				head: header.Hash(), mint: first.Asset.AssetId, statuses: make(map[common.Hash]bridge.MessageStatus),
 			}
+			if tc.advanceAfter != 0 {
+				backend.advanceAfter = tc.advanceAfter
+				backend.next = types.CopyHeader(header)
+				backend.next.ParentHash = header.Hash()
+				backend.next.Number.Add(header.Number, big.NewInt(1))
+				backend.next.Time++
+			}
 			var want []common.Hash
 			for i, id := range ids {
 				if tc.disableOdd && i%2 != 0 {
@@ -354,6 +417,10 @@ func TestAssetBatchSubmission(t *testing.T) {
 				Indexed: !tc.manual, Authorization: common.Hash{8}, AcceptUnboundedDA: true, AllowRebroadcast: true,
 				Expires: time.Now().Add(time.Hour), MaxNetworkFeeWei: big.NewInt(params.Ether), CumulativeBudgetWei: big.NewInt(params.Ether),
 				GasLimit: 8000000, FeeCapWei: big.NewInt(5 * params.GWei), TipCapWei: big.NewInt(2 * params.GWei), MaxMessages: tc.limit,
+				MaxCalldataBytes: tc.calldata,
+			}
+			if tc.gas != 0 {
+				permit.GasLimit = tc.gas
 			}
 			if tc.manual {
 				data, err := bridge.EncodeBatch([]bridge.Segment{segment})
@@ -466,7 +533,10 @@ func TestAssetBatchSubmission(t *testing.T) {
 			if !pending || tx.Nonce() != 0 || tx.Size() > poolTransactionLimit || rec.Versions[0].Attempts != 1 {
 				t.Fatal("expected one submitted transaction", pending, tx.Size())
 			}
-			t.Logf("candidates=%d signed=%d size=%d signatures=%d", tc.count, len(want), tx.Size(), signatures)
+			if tc.calldata > 0 && uint64(len(tx.Data())) > tc.calldata {
+				t.Fatalf("calldata exceeded permission: %d", len(tx.Data()))
+			}
+			t.Logf("candidates=%d signed=%d size=%d calldata=%d signatures=%d calls=%d", tc.count, len(want), tx.Size(), len(tx.Data()), signatures, backend.calls.Load())
 		})
 	}
 }

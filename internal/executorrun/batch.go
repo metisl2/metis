@@ -22,6 +22,35 @@ type batchMember struct {
 	id, leaf common.Hash
 }
 
+// Both batch methods encode canonical, word-aligned envelopes in bytes[].
+// Each entry contributes its offset and length in addition to its contents.
+func envelopeArrayBytes(raw []byte) uint64 {
+	return uint64(len(raw)) + 2*common.HashLength
+}
+
+// Only speculative batches may drop members to fit the encoded transaction.
+type batchByteExcess uint64
+
+func (n batchByteExcess) Error() string {
+	return fmt.Sprintf("candidate batch exceeds byte budget by %d bytes", n)
+}
+
+// The pool counts the entire priced transaction. A permission can impose a
+// separate, tighter limit on dispatcher calldata, including its proofs.
+func checkBatchBytes(tx *types.Transaction, calldataLimit uint64) error {
+	var excess uint64
+	if size := tx.Size(); size > unsignedTransactionLimit {
+		excess = size - unsignedTransactionLimit
+	}
+	if size := uint64(len(tx.Data())); calldataLimit != 0 && size > calldataLimit {
+		excess = max(excess, size-calldataLimit)
+	}
+	if excess != 0 {
+		return batchByteExcess(excess)
+	}
+	return nil
+}
+
 // Indexed versions and their broadcast histories are append-only. A later
 // failed operation must not hide an accepted attempt on an earlier version.
 func broadcastCount(r txmanager.Record) int {
@@ -156,9 +185,11 @@ func (round *scanRound) planBatch(ctx context.Context, jobs []candidate) (bool, 
 	if err != nil {
 		return false, err
 	}
-	for width := len(members); width >= 2; width = (width + 1) / 2 {
-		data, err := round.batchData(check, members[:width])
+	for len(members) >= 2 {
+		half := (len(members) + 1) / 2
+		data, err := round.batchData(check, members)
 		if errors.Is(err, errWaiting) && !retryableIO(err) {
+			members = members[:half]
 			continue
 		}
 		if err != nil {
@@ -167,10 +198,22 @@ func (round *scanRound) planBatch(ctx context.Context, jobs []candidate) (bool, 
 		if data == nil {
 			return false, nil
 		}
-		sent, err := round.submitBatch(ctx, check, members[:width], data, nil)
+		sent, err := round.submitBatch(ctx, check, members, data, nil)
+		if excess, ok := errors.AsType[batchByteExcess](err); ok {
+			// Dropping a range can also remove a large root proof. Try at
+			// least the usual half before shrinking further, and re-encode
+			// every shorter prefix with its own proof.
+			for removed := uint64(0); len(members) > half && removed < uint64(excess); {
+				last := len(members) - 1
+				removed += envelopeArrayBytes(members[last].raw)
+				members = members[:last]
+			}
+			continue
+		}
 		if err != nil || sent {
 			return sent, err
 		}
+		members = members[:half]
 	}
 	return false, nil
 }
@@ -200,13 +243,23 @@ func (round *scanRound) resumeBatch(ctx context.Context, reserved []scheduler.Re
 }
 
 func (round *scanRound) readyBatch(ctx context.Context, jobs []candidate, limit uint64) ([]batchMember, error) {
-	members := make([]batchMember, 0, min(uint64(len(jobs)), limit))
+	var members []batchMember
+	remaining := uint64(unsignedTransactionLimit)
+	if n := round.permission.MaxCalldataBytes; n != 0 {
+		remaining = min(remaining, n)
+	}
+	fresh := len(round.pending.Intent.Messages) == 0
 	versions := round.pending.Versions
 	signed := len(versions) > 0 && len(versions[len(versions)-1].Raw) != 0
 	for i, job := range jobs {
 		raw, err := round.index.Envelope(job.root.SourceDomain, job.item.Nonce)
 		if err != nil {
 			return nil, err
+		}
+		// Stop before another round of destination reads once even the
+		// envelopes alone cannot fit. Skipped messages consume no bytes.
+		if fresh && envelopeArrayBytes(raw) > remaining {
+			break
 		}
 		message, leaf, err := bridge.DecodeMessage(job.source, raw)
 		if err != nil {
@@ -235,6 +288,9 @@ func (round *scanRound) readyBatch(ctx context.Context, jobs []candidate, limit 
 			return nil, err
 		}
 		members = append(members, batchMember{job, raw, message.ID, leaf})
+		if fresh {
+			remaining -= envelopeArrayBytes(raw)
+		}
 		if uint64(len(members)) == limit {
 			break
 		}
@@ -364,6 +420,12 @@ func (round *scanRound) prepareExecution(ctx, check context.Context, members []b
 	tx, err := round.executionTx(ctx, round.manager, round.view, round.nonce, round.permission, calldata, intent.Messages, round.recovery == txmanager.Replace)
 	if err != nil {
 		return nil, err
+	}
+	// Check before per-message reserve reads. Never trim a frozen intent.
+	if len(members) > 1 && len(round.pending.Intent.Messages) == 0 {
+		if err := checkBatchBytes(tx, round.permission.MaxCalldataBytes); err != nil {
+			return nil, err
+		}
 	}
 	// A frozen single message can use any of the three dispatcher methods.
 	call := scheduler.Prepared{To: round.cfg.Dispatcher, Data: tx.Data()}

@@ -81,8 +81,9 @@ if [[ ! -s "$work/validator-keys.json" ]] || ! docker inspect "$project-"{el0,el
 fi
 # A revalidated pre-shutdown tip alone does not show that validators resumed
 # proposing. Both execution clients must have installed a new block.
-if [[ -s "$work/beacon-resume.json" ]]; then
-  previous=$(jq -er '.envelope.signed_execution_payload_envelope.message.payload.block_number | tonumber' "$work/beacon-resume.json")
+if [[ -s "$work/beacon-revalidated.json" ]]; then
+  trap 'docker compose -p "$project" -f tools/l1/compose.yaml stop validator validator-right' EXIT
+  previous=$(jq -er '.envelope.signed_execution_payload_envelope.message.payload.block_number | tonumber' "$work/beacon-revalidated.json")
   deadline=$((SECONDS+120))
   for pair in el0 el1; do
     rpc=$(jq -er ".$pair" "$work/sources.json")
@@ -97,7 +98,8 @@ if [[ -s "$work/beacon-resume.json" ]]; then
     echo "Cannot authenticate finality after the pause. Keep the original checkpoint and inspect $work/restored.committee.log." >&2
     exit 1
   }
-  mv "$work/beacon-resume.json" "$work/beacon-restored.json"
+  mv "$work/beacon-revalidated.json" "$work/beacon-restored.json"
+  trap - EXIT
 fi
 if [[ ! -s "$work/bridge.json" ]]; then
   bash tools/l1/capture.sh "$work"
