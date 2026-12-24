@@ -203,9 +203,9 @@ func TestDAFinalizedSync(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// In source-history H1 publishes #95 over Genesis #63. The H2
-	// CL-only Open proposes #127 but inherits the H1 publication.
-	if pub.ExecutionNumber != 95 || pub.Head.E != 1 {
+	// In source-history H1 publishes #25 over Genesis #1. The H2
+	// CL-only Open proposes #32 but inherits the H1 publication.
+	if pub.ExecutionNumber != 25 || pub.Head.E != 1 {
 		t.Fatalf("wrong inherited publication: %+v", pub)
 	}
 	now := time.Unix(1000, 0)

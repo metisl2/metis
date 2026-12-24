@@ -3,16 +3,16 @@
     "Finalized": true,
     "ExecutionOptimistic": false,
     "Canonical": true,
-    "BeaconRoot": "0x06e53eb0ef22f449ca48c2e9339d177061cd2b05fb85d912951f86813b21ef7e",
-    "ExecutionHash": "0x19a69d140f7617b853c12c325bedd4b406fdeeb13fde80e099272ff4f2ab061e",
-    "ExecutionNumber": 63
+    "BeaconRoot": "0x9bc74f2eca50ce4201c53004dac8309374481dfed8498ff8e6166b64eeda1235",
+    "ExecutionHash": "0xfe5295d792eacf1eb8214a88abfeab087f9a63e5271b96db64e8708251986097",
+    "ExecutionNumber": 1
   },
   "Sequencer": {
     "Finalized": true,
     "ExecutionOptimistic": false,
     "Canonical": true,
-    "BeaconRoot": "0x06e53eb0ef22f449ca48c2e9339d177061cd2b05fb85d912951f86813b21ef7e",
-    "ExecutionHash": "0x19a69d140f7617b853c12c325bedd4b406fdeeb13fde80e099272ff4f2ab061e",
-    "ExecutionNumber": 63
+    "BeaconRoot": "0x9bc74f2eca50ce4201c53004dac8309374481dfed8498ff8e6166b64eeda1235",
+    "ExecutionHash": "0xfe5295d792eacf1eb8214a88abfeab087f9a63e5271b96db64e8708251986097",
+    "ExecutionNumber": 1
   }
 }

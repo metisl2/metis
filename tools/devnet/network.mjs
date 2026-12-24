@@ -28,9 +28,9 @@ const memberCommand = ["run"];
 
 export const publicNodes = [...nodes, "archive", "archive-b", "full"];
 
-// The replayed Gloas prefix publishes EL #95 (base fee 3100, blob base fee 1).
-// The fixture's DA parameters give ceil(1 + 3100 / 1000) wei per DA gas.
-export const fixturePublishedL1 = { executionNumber: 95, daGasPrice: 5n };
+// The replayed Gloas prefix publishes EL #25 (base fee 35,497,794, blob base fee 1).
+// The fixture's DA parameters give ceil(1 + 35497794 / 1000) wei per DA gas.
+export const fixturePublishedL1 = { executionNumber: 25, daGasPrice: 35_499n };
 
 function readTopology(root, publicNetwork) {
   const configs = new Map();

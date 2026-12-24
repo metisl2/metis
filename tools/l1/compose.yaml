@@ -1,57 +1,98 @@
 name: metisl2-l1
 
-x-geth: &geth
-  image: ethereum/client-go:v1.17.11
-  ports: ["127.0.0.1::8545"]
-  entrypoint: ["/bin/sh", "-ec"]
-  command:
-    - |
-      geth --datadir "/work/$$NODE" init /work/network/execution/genesis.json
-      exec geth --datadir "/work/$$NODE" --networkid 754157 --syncmode full --nodiscover \
-        --http --http.addr 0.0.0.0 --http.api eth,net,web3 --miner.gasprice 1 \
-        --authrpc.addr 0.0.0.0 --authrpc.vhosts '*' --authrpc.jwtsecret /work/jwt
-
-x-beacon: &beacon
-  image: ${PRYSM_BEACON_IMAGE:-gcr.io/offchainlabs/prysm/beacon-chain:v7.4.0}
-  ports: ["127.0.0.1::3500"]
-  entrypoint:
-    - ${PRYSM_BEACON_ENTRY:-/beacon-chain}
-    - --accept-terms-of-use
-    - --chain-config-file=/work/network/consensus/config.yaml
-    - --genesis-state=/work/network/consensus/genesis.ssz
-    - --jwt-secret=/work/jwt
-    - --contract-deployment-block=0
-    - --min-sync-peers=0
-    - --minimum-peers-per-subnet=0
-    - --enable-light-client
-    - --subscribe-all-subnets
-    - --supernode
-    - --p2p-static-id
-    - --no-discovery
-    - --http-host=0.0.0.0
-    - --rpc-host=0.0.0.0
+x-lighthouse: &lighthouse
+  image: sigp/lighthouse:v8.4.0-rc.2
+  entrypoint: ["lighthouse", "--testnet-dir", "/work/network/consensus"]
 
 services:
   el0:
-    <<: *geth
-    volumes: ["${METIS_L1_DATA:-../../build/l1}:/work", "el0-chain:/work/el0"]
-    environment: {NODE: el0}
+    image: ethereum/client-go:v1.17.12
+    volumes: ["${METIS_L1_DATA:-../../build/l1}:/work", "geth-chain:/geth"]
+    ports: ["127.0.0.1::8545"]
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        geth --datadir /geth init /work/network/execution/genesis.json
+        exec geth --datadir /geth --networkid 754157 --syncmode full --nodiscover \
+          --http --http.addr 0.0.0.0 --http.api eth,net,web3 --miner.gasprice 1 \
+          --authrpc.addr 0.0.0.0 --authrpc.vhosts '*' --authrpc.jwtsecret /work/jwt
   el1:
-    <<: *geth
-    volumes: ["${METIS_L1_DATA:-../../build/l1}:/work", "el1-chain:/work/el1"]
-    environment:
-      NODE: el1
-      GETH_STATE_SCHEME: ${METIS_REFERENCE_STATE_SCHEME:-path}
-      GETH_GCMODE: ${METIS_REFERENCE_GCMODE:-full}
+    image: ghcr.io/paradigmxyz/reth:v2.12.1
+    volumes: ["${METIS_L1_DATA:-../../build/l1}:/work", "reth-chain:/reth"]
+    ports: ["127.0.0.1::8545"]
+    command:
+      - node
+      - --datadir=/reth
+      - --chain=/work/network/execution/genesis.json
+      - --disable-discovery
+      - --trusted-peers=${EL_PEER:-}
+      - --authrpc.addr=0.0.0.0
+      - --authrpc.jwtsecret=/work/jwt
+      - --http
+      - --http.addr=0.0.0.0
+      - --http.api=eth,net,web3
+      # Keep historical eth_getProof available for settlement and bridge recovery.
+      - --rpc.eth-proof-window=1209600
+  # ethPandaOps minimal builds of Prysm v7.4.1-rc.0. Pin both binaries to the release commit.
   bn0:
-    <<: *beacon
-    volumes: ["${METIS_L1_DATA:-../../build/l1}:/work", "bn0-chain:/beacon"]
-    # Restore the saved head so the validator resumes from its existing vote history.
-    command: ["--datadir=/beacon", "--execution-endpoint=http://el0:8551", "--sync-from=head"]
+    image: ethpandaops/prysm-beacon-chain:develop-minimal-7fc7f06
+    volumes: ["${METIS_L1_DATA:-../../build/l1}:/work", "prysm-chain:/beacon"]
+    ports: ["127.0.0.1::3500"]
+    entrypoint:
+      - /entrypoint.sh
+      - --accept-terms-of-use
+      - --chain-config-file=/work/network/consensus/config.yaml
+      - --genesis-state=/work/network/consensus/genesis.ssz
+      - --jwt-secret=/work/jwt
+      - --contract-deployment-block=0
+      - --minimum-peers-per-subnet=0
+      - --enable-light-client
+      - --subscribe-all-subnets
+      - --supernode
+      - --slots-per-archive-point=8
+      - --p2p-static-id
+      - --no-discovery
+      - --http-host=0.0.0.0
+      - --rpc-host=0.0.0.0
+    command: ["--datadir=/beacon", "--execution-endpoint=http://el0:8551", "--min-sync-peers=${METIS_MIN_SYNC_PEERS:-0}"]
   bn1:
-    <<: *beacon
-    volumes: ["${METIS_L1_DATA:-../../build/l1}:/work", "bn1-chain:/beacon"]
-    command: ["--datadir=/beacon", "--execution-endpoint=http://el1:8551", "--peer=${BOOTNODE:-}", "--sync-from=head"]
+    <<: *lighthouse
+    volumes: ["${METIS_L1_DATA:-../../build/l1}:/work", "lighthouse-chain:/beacon"]
+    ports: ["127.0.0.1::5052"]
+    command:
+      - bn
+      - --datadir=/beacon
+      - --execution-endpoint=http://el1:8551
+      - --execution-jwt=/work/jwt
+      - --archive
+      - --allow-insecure-genesis-sync
+      - --http
+      - --http-address=0.0.0.0
+      - --boot-nodes=${BOOTNODE:-}
+      - --trusted-peers=${PRYSM_PEER:-}
+      - --target-peers=1
+      - --disable-upnp
+      - --subscribe-all-subnets
+      - --supernode
+  validator:
+    image: ethpandaops/prysm-validator:develop-minimal-7fc7f06
+    volumes: ["${METIS_L1_DATA:-../../build/l1}:/work", "prysm-validator:/validator-data"]
+    command:
+      - --accept-terms-of-use
+      - --chain-config-file=/work/network/consensus/config.yaml
+      - --datadir=/validator-data
+      - --wallet-dir=/work/wallet
+      - --wallet-password-file=/work/wallet-password.txt
+      - --beacon-rpc-provider=bn0:4000
+      - --suggested-fee-recipient=0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266
+  validator-right:
+    <<: *lighthouse
+    volumes: ["${METIS_L1_DATA:-../../build/l1}:/work", "lighthouse-validator:/validator-data"]
+    command:
+      - vc
+      - --datadir=/validator-data
+      - --beacon-nodes=http://bn1:5052
+      - --suggested-fee-recipient=0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266
   da-archive:
     image: rustfs/rustfs:1.1.0
     profiles: [da]
@@ -62,21 +103,11 @@ services:
       RUSTFS_ACCESS_KEY: metis-da
       RUSTFS_SECRET_KEY: metis-da-development
     volumes: ["da-archive-data:/data"]
-  validator:
-    image: ${PRYSM_VALIDATOR_IMAGE:-gcr.io/offchainlabs/prysm/validator:v7.4.0}
-    volumes: ["${METIS_L1_DATA:-../../build/l1}:/work", "validator-data:/validator-data"]
-    command:
-      - --accept-terms-of-use
-      - --chain-config-file=/work/network/consensus/config.yaml
-      - --datadir=/validator-data
-      - --wallet-dir=/work/wallet
-      - --wallet-password-file=/work/wallet-password.txt
-      - --beacon-rpc-provider=bn0:4000
-      - --suggested-fee-recipient=0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266
 volumes:
-  el0-chain: {}
-  el1-chain: {}
-  bn0-chain: {}
-  bn1-chain: {}
-  validator-data: {}
+  geth-chain: {}
+  reth-chain: {}
+  prysm-chain: {}
+  lighthouse-chain: {}
+  prysm-validator: {}
+  lighthouse-validator: {}
   da-archive-data: {}

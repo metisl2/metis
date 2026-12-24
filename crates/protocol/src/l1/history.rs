@@ -1,6 +1,9 @@
 //! Native verification of registered history witnesses. The caller
 //! authenticates the approved Registry proxy and checkpointVersions[id].
-use super::{GLOAS_PARENT_HASH, MAINNET, Preset, beacon, branch, bytes, fixed, list, num, word};
+use super::{
+    GLOAS_PARENT_HASH, HOODI_GENESIS, HOODI_GLOAS_SLOT, MAINNET, MINIMAL, Preset, beacon, branch,
+    bytes, fixed, list, num, word,
+};
 use crate::{HistoryVersion, proof_artifact::HistoryStatement};
 use alloy_primitives::{B256, Keccak256, b256, keccak256};
 use alloy_sol_types::SolValue;
@@ -33,11 +36,18 @@ struct HistoryRules {
 
 // Frozen inputs for the development H1 program only. No production network
 // is approved here. A new program may add rules without rebuilding this one.
-const DEVELOPMENT_PROGRAM: &[HistoryRules] = &[HistoryRules {
-    genesis_hash: b256!("f70cef4759323a1d161a191dd73ce935e864a17fba95f09cbe70b26a10da9e87"),
-    version: HistoryVersion::V1,
-    preset: &MAINNET,
-}];
+const DEVELOPMENT_PROGRAM: &[HistoryRules] = &[
+    HistoryRules {
+        genesis_hash: b256!("371a1b088ca19a07133eeb71aadb520d35b3857ab2097707c54aaae5f99531e6"),
+        version: HistoryVersion::V1,
+        preset: &MINIMAL,
+    },
+    HistoryRules {
+        genesis_hash: HOODI_GENESIS,
+        version: HistoryVersion::V1,
+        preset: &MAINNET,
+    },
+];
 
 /// Network is the Ethereum execution genesis hash, instance is the Registry.
 #[derive(Clone, Deserialize)]
@@ -224,6 +234,12 @@ impl<'a> RegisteredCheckpoint<'a> {
             anyhow::bail!("unapproved Ethereum genesis or History version")
         };
         ensure!(matches.next().is_none(), "ambiguous History rules");
+        if c.network == HOODI_GENESIS {
+            ensure!(
+                c.slot > HOODI_GLOAS_SLOT && c.epoch >= HOODI_GLOAS_SLOT / MAINNET.slots_per_epoch,
+                "pre-upgrade Hoodi registration"
+            );
+        }
         Ok(HistoryVerifier {
             registration: *self,
             rules,
@@ -292,7 +308,24 @@ impl HistoryVerifier<'_> {
         branch(root, state, self.block_index(slot, state)?, c.state_root.0)?;
         // Match the exact RLP of the independently authenticated header.
         // Hash equality also binds the state root and all historical fees.
-        let hash = keccak256(bytes(&opening["ExecutionRLP"])?);
+        let rlp = bytes(&opening["ExecutionRLP"])?;
+        let hash = keccak256(&rlp);
+        if c.network == HOODI_GENESIS {
+            // Decode the slot without narrowing the independent uint256 base fee.
+            let fields: Vec<alloy_primitives::Bytes> = alloy_rlp::decode_exact(&rlp)?;
+            ensure!(
+                fields.len() == 23
+                    && fields[21].len() == 32
+                    && fields[22].len() <= 8
+                    && fields[22].first() != Some(&0),
+                "Amsterdam header required"
+            );
+            let parent = alloy_primitives::U64::from_be_slice(&fields[22]).to::<u64>();
+            ensure!(
+                (HOODI_GLOAS_SLOT..slot).contains(&parent),
+                "pre-upgrade Hoodi execution parent"
+            );
+        }
         ensure!(
             hash == required.execution_hash,
             "unexpected historical execution"
@@ -321,6 +354,10 @@ impl HistoryVerifier<'_> {
     }
 
     fn verify_execution(&self, required: HistoryFact, block: &Value, proof: &Value) -> Result<()> {
+        ensure!(
+            self.rules.genesis_hash != HOODI_GENESIS || required.slot > HOODI_GLOAS_SLOT,
+            "pre-upgrade Hoodi historical fact"
+        );
         branch(
             required.execution_hash.0,
             list(proof)?,

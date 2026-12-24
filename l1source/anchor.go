@@ -6,6 +6,7 @@ import (
 	"errors"
 	"math/big"
 	"math/bits"
+	"reflect"
 
 	"github.com/ethereum/go-ethereum/beacon/merkle"
 	beaconparams "github.com/ethereum/go-ethereum/beacon/params"
@@ -19,6 +20,11 @@ import (
 )
 
 const (
+	// Hoodi is the sole checkpoint-only network. Execution genesis is an
+	// identity commitment, never an eligible historical execution payload.
+	HoodiGloasEpoch            = 143616
+	HoodiGloasSlot             = HoodiGloasEpoch * beaconparams.EpochLength
+	HoodiSlotSeconds           = 12
 	L1ChainID                  = 754157
 	developmentSlotSeconds     = 3
 	fastDevelopmentSlotSeconds = 2
@@ -119,6 +125,15 @@ func (a Authority) validate() error {
 	if a.LightClient == nil {
 		return errors.New("trusted Beacon checkpoint required")
 	}
+	if a.Genesis == params.HoodiGenesisHash {
+		cl := beaconparams.HoodiLightConfig
+		if a.Preset != Mainnet || a.SlotSeconds != HoodiSlotSeconds ||
+			a.BeaconGenesis.Time != cl.GenesisTime || a.BeaconGenesis.Validators != cl.GenesisValidatorsRoot ||
+			!reflect.DeepEqual(a.Chain, params.HoodiChainConfig) {
+			return errors.New("wrong Hoodi network profile")
+		}
+		return nil
+	}
 	if !a.Preset.Valid() || a.Chain == nil || a.Chain.ChainID == nil || a.Chain.ChainID.Cmp(big.NewInt(L1ChainID)) != 0 || a.Genesis == (common.Hash{}) || a.BeaconGenesis.Validators == (common.Hash{}) ||
 		(a.SlotSeconds != developmentSlotSeconds && a.SlotSeconds != fastDevelopmentSlotSeconds) {
 		return errors.New("unsupported authority profile")
@@ -140,7 +155,8 @@ func Authenticate(a Authority, c Evidence) (Anchor, error) {
 		return out, err
 	}
 	if c.ExecutionGenesis == nil || c.ExecutionGenesis.Number == nil || c.ExecutionGenesis.Number.Sign() != 0 || c.ExecutionGenesis.Hash() != a.Genesis ||
-		c.ExecutionGenesis.Time != a.BeaconGenesis.Time || c.ExecutionGenesis.SlotNumber == nil || *c.ExecutionGenesis.SlotNumber != 0 || c.ExecutionGenesis.BlockAccessListHash == nil {
+		(a.Genesis != params.HoodiGenesisHash && (c.ExecutionGenesis.Time != a.BeaconGenesis.Time ||
+			c.ExecutionGenesis.SlotNumber == nil || *c.ExecutionGenesis.SlotNumber != 0 || c.ExecutionGenesis.BlockAccessListHash == nil)) {
 		return out, errors.New("execution genesis differs from selected Ethereum network")
 	}
 	d := c.Light.Data
@@ -174,7 +190,7 @@ func Authenticate(a Authority, c Evidence) (Anchor, error) {
 	}
 	return Anchor{
 		AuthenticationVersion: common.Hash(protocol.V1Rules().AuthenticationVersion),
-		Observation:           observed.Hash(), Finality: finalized.Hash(), BeaconSlot: finalized.Slot, ForkVersion: developmentGloasVersion,
+		Observation:           observed.Hash(), Finality: finalized.Hash(), BeaconSlot: finalized.Slot, ForkVersion: [4]byte(a.LightClient.ForkVersion),
 		Execution: execution, State: h.Root, Number: h.Number.Uint64(), Time: h.Time, BaseFee: new(big.Int).Set(h.BaseFee), BlobFee: blobFee,
 	}, nil
 }
@@ -196,6 +212,9 @@ func (a Authority) validateExecutionFork(h *types.Header, beaconSlot uint64) err
 	elapsed := h.Time - a.BeaconGenesis.Time
 	if a.SlotSeconds == 0 || elapsed%a.SlotSeconds != 0 || elapsed/a.SlotSeconds >= beaconSlot {
 		return errors.New("execution timestamp must match an earlier Beacon slot")
+	}
+	if a.Genesis == params.HoodiGenesisHash && elapsed/a.SlotSeconds < HoodiGloasSlot {
+		return errors.New("execution parent precedes Hoodi Amsterdam")
 	}
 	if h.BlockAccessListHash == nil || h.SlotNumber == nil || *h.SlotNumber != elapsed/a.SlotSeconds {
 		return errors.New("execution fork differs from header")

@@ -3176,9 +3176,9 @@ fn source_replay(sample: &str, fees: Option<&serde_json::Value>) -> Result<()> {
             let balance = decode_exact::<alloy_primitives::U256>(change[1])?;
             if h >= 4 {
                 let (price, charge, key) = if h == 4 {
-                    (5, 870, "UpdateHead")
+                    (35_499, 6_176_826, "UpdateHead")
                 } else {
-                    (2, 348, "NextHead")
+                    (13_941, 2_425_734, "NextHead")
                 };
                 assert_eq!(output.environment.da_price, price);
                 assert_eq!(output.results.len(), 1);

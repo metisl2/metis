@@ -79,7 +79,7 @@ func TestArchivedFinality(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if tip.Number != 127 {
+	if tip.Number != 32 {
 		t.Fatalf("unexpected exported execution end %d", tip.Number)
 	}
 }

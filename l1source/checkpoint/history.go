@@ -25,9 +25,10 @@ const (
 )
 
 type Anchor struct {
-	Preset    l1source.Preset
-	Slot      uint64
-	StateRoot common.Hash
+	Preset             l1source.Preset
+	Slot               uint64
+	StateRoot          common.Hash
+	firstExecutionSlot uint64
 }
 
 // Opening contains untrusted witnesses. The checkpoint and approved history rules are separate inputs.
@@ -56,7 +57,7 @@ func (a Anchor) Verify(p Opening) (*types.Header, error) {
 	slotsPerRoot := a.Preset.HistoricalSlots()
 	vectorDepth := bits.TrailingZeros64(slotsPerRoot)
 	slot := p.Block.Slot
-	if slot >= a.Slot || a.Slot/slotsPerRoot > 1<<summaryListDepth {
+	if slot <= a.firstExecutionSlot || slot >= a.Slot || a.Slot/slotsPerRoot > 1<<summaryListDepth {
 		return nil, errors.New("block outside supported checkpoint history")
 	}
 	field := uint64(gloasBlockRoots)
@@ -78,7 +79,7 @@ func (a Anchor) Verify(p Opening) (*types.Header, error) {
 	if err := rlp.DecodeBytes(p.ExecutionRLP, &h); err != nil {
 		return nil, err
 	}
-	if h.BlockAccessListHash == nil || h.SlotNumber == nil || *h.SlotNumber >= slot {
+	if h.BlockAccessListHash == nil || h.SlotNumber == nil || *h.SlotNumber < a.firstExecutionSlot || *h.SlotNumber >= slot {
 		return nil, errors.New("invalid Amsterdam execution parent")
 	}
 	if err := verifyBranch(p.Block.BodyRoot, params.BodyIndexExecBlockHashGloas, p.ExecutionBranch, h.Hash()); err != nil {

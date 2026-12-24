@@ -65,7 +65,7 @@ Compare the complete output with the approved release. A new schedule must retai
 
 ### Capture Ethereum Genesis evidence
 
-To recapture evidence, run a local Gloas/Amsterdam PoS network with a Beacon node serving the light client API and a reference CL/EL pair that verifies finality and execution independently. Choose an independent trusted checkpoint for the new instance. Record the actual execution Genesis hash, chain configuration, Beacon Genesis and preset in the source authority file. Both reference chains must use Gloas from epoch 0 and Amsterdam from execution block 0. A later trusted checkpoint cannot qualify an upgraded chain. Start with a new data directory and Compose project. Keep previous volumes separate and regenerate the source evidence, commitments and signed records together. The capture tool verifies the network of both pairs, checks the same finalized Beacon header’s non-optimistic status and verifies its execution block on the reference nodes, and writes the output file after offline verification succeeds. Each capture may produce a new valid Anchor.
+To recapture evidence, run a local Gloas/Amsterdam PoS network with a Beacon node serving the light client API and a reference CL/EL pair that verifies finality and execution independently. Choose an independent trusted checkpoint for the new instance. Record the actual execution Genesis hash, chain configuration, Beacon Genesis and preset in the source authority file. Both reference chains must use Gloas from epoch 0 and Amsterdam from execution block 0. Local chains with a delayed fork are unsupported. The [Hoodi field procedure](../release.md#hoodi-on-site-acceptance) has its own pinned network and trusted checkpoint requirements. Start with a new data directory and Compose project. Keep previous volumes separate and regenerate the source evidence, commitments and signed records together. The capture tool verifies the network of both pairs, checks the same finalized Beacon header’s non-optimistic status and verifies its execution block on the reference nodes, and writes the output file after offline verification succeeds. Each capture may produce a new valid Anchor.
 
 ```sh
 node tools/genesis/capture.mjs "$NETWORK/authority.json" "$BEACON" "$EXECUTION" \
@@ -107,28 +107,35 @@ Publication checks both streams against the approved frozen block and historical
 
 Install Docker Compose, Go, Bash, curl, jq, and OpenSSL. Live tests also require Node.js and the contract dependencies installed by `make bootstrap`.
 
-New L1 devnets use Ethereum's `minimal` preset by default. The settlement reorg and persistent bridge exercises use three-second slots on `minimal` by default. To use the mainnet preset, set `L1_PRESET=mainnet` on the chain creation command, for example `L1_PRESET=mainnet bash tools/l1/up.sh`. On restart, the script reads the preset from the existing Genesis. Each preset uses matching Prysm Beacon and Validator builds. Each test scenario sets its own slot duration and validator count.
+All local networks use `minimal` with Amsterdam and Gloas active at genesis. The [Compose configuration](../../tools/l1/compose.yaml) connects two execution peers and two Beacon peers. Each Beacon node uses its own execution engine. Both pairs sign and propose on one chain.
 
-On first startup, `bash tools/l1/up.sh` installs and caches ethgen v0.0.3 at `.local/bin/ethgen` in the repository by default. It uses `--consensus-param SLOT_DURATION_MS=3000` to generate Gloas/Amsterdam Genesis data with 3-second slots and keys for 128 development validators. Two geth v1.17.11 execution nodes pair with Prysm Beacon nodes.
+| Loopback endpoints in `sources.json` | Execution | Beacon and validator | Regular keys |
+| --- | --- | --- | ---: |
+| `el0` and `bn0` | Geth v1.17.12 | Prysm v7.4.1-rc.0 | 64 |
+| `el1` and `bn1` | Reth v2.12.1 | Lighthouse v8.4.0-rc.2 | 64 |
 
-The `mainnet` preset uses the official Prysm v7.4.0 Beacon and Validator images. The `minimal` preset uses the ethPandaOps `develop-minimal-6272efe` images. Their version string reports `v7.3.3`, and the embedded commit `6272efe84ef5af291952f648574fc6efa2abe73c` matches the v7.4.0 release. [Prysm v7.4.0 release](https://github.com/OffchainLabs/prysm/releases/tag/v7.4.0)
+Use the ethPandaOps `prysm-beacon-chain` and `prysm-validator` images tagged `develop-minimal-7fc7f06`. Both embed the [Prysm release commit](https://github.com/OffchainLabs/prysm/releases/tag/v7.4.1-rc.0). The other client pins follow the [Hoodi client list](https://blog.ethereum.org/2026/12/01/glamsterdam-hoodi-reschedule#client-releases) with Geth fixed at v1.17.12. The script caches ethgen v0.0.3 in `.local/bin/ethgen`. It creates a 128-validator chain with three-second slots. The checkpoint, DA, settlement and bridge fixtures supply their own 64-validator genesis, normally split 32/32. The partition test gives 16 keys to Prysm and 48 to Lighthouse.
 
-The Prysm Validator imports the EIP-2335 keys and submits duties to the primary Beacon node over gRPC. The two Beacon nodes peer at fixed addresses and serve the light client API. Node databases and validator slashing protection records are stored in their respective Compose volumes. Wallets and captured evidence are stored in the devnet directory. To upgrade an existing local chain, run the same startup command with the same Compose project and devnet directory. Both Beacon nodes resume from their saved heads with `--sync-from=head` so the Validator can continue signing alongside its existing slashing protection history.
+For the first run choose a new data directory and a unique lowercase Compose project. Keep the previous project and wallet separate. A legacy wallet may already contain every validator key. Startup rejects that wallet, missing signing histories and reuse with a different project. Never copy keys from an existing network into a second running validator.
 
 ```sh
-bash tools/l1/up.sh
+export METIS_L1_DATA="$PWD/build/l1-dual"
+export COMPOSE_PROJECT_NAME=metis-l1-dual
 make contracts-build
+docker compose -f tools/l1/compose.yaml pull
+bash tools/l1/up.sh
 bash tools/l1/capture.sh
 bash tools/l1/normal-live.sh
+node tools/l1/check-duties.mjs "$METIS_L1_DATA"
 docker compose -f tools/l1/compose.yaml down
 ```
 
-`bash tools/l1/up.sh` writes the loopback API addresses of both pairs to `build/l1/sources.json`. The capture script waits for both pairs to confirm the same executed finalized checkpoint, uses the existing capture tool to verify proofs, and writes the chain's authority, evidence, and Metis Genesis commitments to `build/l1/source/`. `normal-live.sh` then signs, exports, and independently replays 100 NORMAL blocks against the live chain. First finality takes several epochs. To prepare only the source, run `bash tools/l1/up.sh && make contracts-build && bash tools/l1/capture.sh`. [Compose Configuration](../../tools/l1/compose.yaml) / [History Authentication and Capture](../../tools/genesis/capture.mjs)
+Startup compares the disjoint public keys in `validator-keys.json` with the genesis registry before enabling the validators. The wallets and their signing histories belong to separate clients. Preserve the data directory and the project volumes together. `capture.sh` waits for finality and verifies the same finalized Beacon root and executed parent on both pairs. It writes the authority, evidence and Metis commitments under `$METIS_L1_DATA/source`. `normal-live.sh` signs, exports and independently replays 100 NORMAL blocks. The duty check reports a common finalized root and positive proposal and rewarded vote counts for each group. The check excludes genesis and waits up to four epochs for both groups to have a finalized proposal and positive source and target rewards. The earliest sample ends at finalized slot 24.
 
-`docker compose -f tools/l1/compose.yaml down` stops this project's containers and preserves chain data. Run `bash tools/l1/up.sh` later to resume the same chain. To reverify exported records after stopping L1, use the history directory printed by the live test and a new database directory.
+`docker compose -f tools/l1/compose.yaml down` stops this project's containers and preserves chain data. Run `bash tools/l1/up.sh` later to resume the same chain. On restart Prysm waits for Lighthouse to replay any blocks above its finalized state. Wait for both `/eth/v1/node/syncing` endpoints to report `is_syncing=false` and `is_optimistic=false`. A pause spanning a whole unsigned committee period can leave the original checkpoint without a valid path to new finality. To reverify exported records after stopping L1, use the history directory printed by the live test and a new database directory.
 
 ```sh
-go run ./cmd/metis-node replay signed --network build/l1/source --records "$HISTORY_DIR" --datadir build/live-replay --through "$(jq -er .H "$HISTORY_DIR/head.json")" --expected-head "$HISTORY_DIR/head.json"
+go run ./cmd/metis-node replay signed --network "$METIS_L1_DATA/source" --records "$HISTORY_DIR" --datadir build/live-replay --through "$(jq -er .H "$HISTORY_DIR/head.json")" --expected-head "$HISTORY_DIR/head.json"
 ```
 
 ## L1 Source Synchronization and the Public Publication Plan
@@ -162,4 +169,4 @@ metis-da settlement checkpoint verify --checkpoint-id "$CHECKPOINT_ID" \
   --registration registration.json --preset "$PRESET" opening.json
 ```
 
-Use `build` to generate the opening from archived Beacon state, block and execution header data. Use `verify-block` to authenticate the registered checkpoint block and its execution hash. For `verify-accepted --route ROUTE --accepted-id ACCEPTED_ID --accepted-evidence EVIDENCE`, supply the locally approved L1Settlement route and the independently selected AcceptedID. Pass `--accounts` when additional L1 and L2 account openings are required. [Checkpoint fixtures and expected outputs](../plans/m0.md#registered-checkpoints-historical-execution-header-recovery)
+Use `build` to generate the opening from archived Beacon state, block and execution header data. Use `verify-block` to match the registered block to an independently authenticated execution hash. Supply an execution header opening when verifying the parent’s fork and slot. For `verify-accepted --route ROUTE --accepted-id ACCEPTED_ID --accepted-evidence EVIDENCE`, supply the locally approved L1Settlement route and the independently selected AcceptedID. Pass `--accounts` when additional L1 and L2 account openings are required. [Checkpoint fixtures and expected outputs](../plans/m0.md#registered-checkpoints-historical-execution-header-recovery)

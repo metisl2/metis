@@ -1,4 +1,5 @@
 import { beaconPreset } from "../l1/preset.mjs";
+import { checkReference } from "./reference.mjs";
 // Fetch the light-client proof from a serving node and confirm the same finalized,
 // fully executed history on independently operated reference CL and EL clients.
 import { readFile, writeFile, mkdtemp, rm, link, copyFile } from "node:fs/promises";
@@ -44,13 +45,20 @@ for (const url of [execution, referenceExecution]) {
   )
     throw Error("EL network mismatch");
 }
+const hoodi = JSON.parse(
+  await readFile(new URL("../../spec/protocol/hoodi.json", import.meta.url)),
+);
+const publicNetwork = auth.genesis === hoodi.genesis;
 const preset = beaconPreset(auth.preset);
+if (auth.preset !== (publicNetwork ? hoodi.preset : "minimal"))
+  throw Error("unsupported capture network or preset");
 for (const url of [beacon, referenceBeacon]) {
   const { data: spec } = await json(url + "/eth/v1/config/spec");
   if (
-    spec.GLOAS_FORK_EPOCH !== "0" ||
+    spec.GLOAS_FORK_EPOCH !== String(publicNetwork ? hoodi.gloasEpoch : 0) ||
+    Number(spec.SECONDS_PER_SLOT) !== auth.slotSeconds ||
     spec.GLOAS_FORK_VERSION !== auth.lightClient.ForkVersion ||
-    spec.PRESET_BASE !== (auth.preset ?? "mainnet") ||
+    spec.PRESET_BASE !== auth.preset ||
     Number(spec.SYNC_COMMITTEE_SIZE) !== preset.committeeSize ||
     Number(spec.SLOTS_PER_EPOCH) !== preset.slotsPerEpoch ||
     Number(spec.EPOCHS_PER_SYNC_COMMITTEE_PERIOD) !== preset.epochsPerPeriod ||
@@ -73,13 +81,7 @@ const target = finalized.execution_block_hash;
 const header = await rpc(execution, "eth_getBlockByHash", [target, false]);
 const reference = await rpc(referenceExecution, "eth_getBlockByNumber", [header.number, false]);
 const checkpoint = await json(referenceBeacon + "/eth/v1/beacon/headers/" + finalized.beacon.slot);
-if (
-  reference.hash !== target ||
-  !checkpoint.finalized ||
-  checkpoint.execution_optimistic !== false ||
-  !checkpoint.data.canonical
-)
-  throw Error("reference clients have not finalized this execution");
+if (header.hash !== target) throw Error("primary execution hash differs from finalized payload");
 for (const [field, v] of Object.entries(finalized.beacon)) {
   if (checkpoint.data.header.message[field] !== v)
     throw Error("reference finalized Beacon header mismatch");
@@ -108,9 +110,13 @@ try {
     JSON.stringify({ light, header, executionGenesis, bootstrap, updates }, null, 2) + "\n",
   );
   await copyFile(authority, join(stage, "authority.json"));
-  execFileSync("go", ["run", "./cmd/metis-node", "genesis", "authenticate", "--network", stage], {
-    stdio: "inherit",
-  });
+  const result = execFileSync(
+    "go",
+    ["run", "./cmd/metis-node", "genesis", "authenticate", "--network", stage],
+    { stdio: ["ignore", "pipe", "inherit"] },
+  );
+  checkReference(JSON.parse(result), checkpoint, reference);
+  process.stdout.write(result);
   if (referenceOutput) {
     const observed = {
       beaconRoot: checkpoint.data.root,

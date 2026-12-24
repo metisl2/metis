@@ -72,6 +72,11 @@ const chain = defineChain({
   rpcUrls: { default: { http: [el0] } },
 });
 const reader = createPublicClient({ chain, transport: http(el0) });
+assert.equal(
+  await reader.getChainId(),
+  chain.id,
+  "registration requires the local development chain",
+);
 const account = audit
   ? undefined
   : settlementRun
@@ -121,6 +126,7 @@ async function mined(hash) {
   throw Error("timed out waiting for " + hash);
 }
 const { data: spec } = await (await fetch(bn0 + "/eth/v1/config/spec")).json();
+assert.equal(spec.PRESET_BASE, "minimal", "local checkpoint registration requires minimal");
 assert.equal(spec.GLOAS_FORK_EPOCH, "0", "Gloas genesis required");
 const windowSlots = Number(spec.SLOTS_PER_HISTORICAL_ROOT);
 mkdirSync(directory, { recursive: true });
@@ -445,6 +451,18 @@ async function opening(checkpoint, target, name, period) {
     execFileSync(...checkpointRecoveryCommand([command, ...args, ...flags]), {
       encoding: "utf8",
     });
+  if (name === "recent") {
+    // The registered block itself is outside its state's historical ring.
+    const path = "/eth/v2/beacon/blocks/" + checkpoint.registration.BlockRoot;
+    await beaconBytes(path, "recent.block.ssz");
+    const signed = await (await fetch(bn0 + path)).json();
+    assert.equal(signed.version, "gloas");
+    const parent = signed.data.message.body.signed_execution_payload_bid.message.parent_block_hash;
+    const block = await reader.request({ method: "eth_getBlockByHash", params: [parent, false] });
+    assert.equal(block.hash, parent);
+    save("recent.execution", block);
+    run("verify-block", join(directory, "recent.block.ssz"), parent);
+  }
   const proof = join(directory, name + "-opening.json");
   writeFileSync(
     proof,
@@ -744,19 +762,6 @@ if (audit) {
     assert.equal(hash, evidence.header.hash);
     const el = await reader.request({ method: "eth_getBlockByHash", params: [hash, false] });
     save("target.execution", el);
-    // Keep the registered block as a separate direct execution proof.
-    if (spec.PRESET_BASE === "mainnet") {
-      const registeredPath = "/eth/v2/beacon/blocks/" + recent.registration.BlockRoot;
-      await beaconBytes(registeredPath, "recent.block.ssz");
-      const signed = await (await fetch(bn0 + registeredPath)).json();
-      assert.equal(signed.version, "gloas");
-      const parent =
-        signed.data.message.body.signed_execution_payload_bid.message.parent_block_hash;
-      save(
-        "recent.execution",
-        await reader.request({ method: "eth_getBlockByHash", params: [parent, false] }),
-      );
-    }
     const anchor = await opening(recent, target, "recent", []);
     assert.equal(anchor, BigInt(el.number) + " " + hash);
     save("baseline", { network, registry: address, recentID: recent.id, target, anchor });

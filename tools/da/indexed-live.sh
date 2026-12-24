@@ -23,13 +23,12 @@ if [[ ! -x "$generator" ]]; then
   mkdir -p .local/bin
   GOBIN="$PWD/.local/bin" go install github.com/islishude/eth-genesis-generator/cmd/ethgen@v0.0.3
 fi
-"$generator" init --preset-base "${L1_PRESET:-minimal}" --out "$work" --chain-id 754157 --validator-count 64 --fork gloas \
+"$generator" init --preset-base minimal --out "$work" --chain-id 754157 --validator-count 64 --fork gloas \
   --execution-contracts system,utils --consensus-param SLOT_DURATION_MS=2000 \
   --prefund 0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266=100000000000000000000
 "$generator" generate --config "$work/genesis.yaml" --out "$work/network"
 (umask 077; openssl rand -hex 32 > "$work/jwt")
-# Historical Safe views require state even before geth flushes its path history.
-METIS_REFERENCE_STATE_SCHEME=hash METIS_REFERENCE_GCMODE=archive METIS_L1_DATA="$work" bash tools/l1/up.sh
+METIS_L1_DATA="$work" bash tools/l1/up.sh
 bash tools/l1/capture.sh "$work"
 node tools/da/deploy-local.mjs "$work"
 mkdir "$work/history"

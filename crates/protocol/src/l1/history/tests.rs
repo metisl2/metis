@@ -6,7 +6,11 @@ use std::{fs, path::Path};
 // Distinct approved networks for the captured openings. Neither the
 // registration nor its opening supplies the Beacon layout.
 const TEST_PROGRAM: &[HistoryRules] = &[
-    DEVELOPMENT_PROGRAM[0],
+    HistoryRules {
+        genesis_hash: b256!("f70cef4759323a1d161a191dd73ce935e864a17fba95f09cbe70b26a10da9e87"),
+        version: HistoryVersion::V1,
+        preset: &MAINNET,
+    },
     HistoryRules {
         genesis_hash: b256!("8acc689393e5a43544ced7b098fc3e795a2d0b251c7eccba6bad4212ffc96b2d"),
         version: HistoryVersion::V1,
@@ -234,7 +238,7 @@ fn historical_program_remains_valid_after_independent_history_upgrade() -> Resul
     }
     let old: HistoryCheckpoint = serde_json::from_value(reg)?;
     let route = HistoryRoute {
-        genesis_hash: DEVELOPMENT_PROGRAM[0].genesis_hash,
+        genesis_hash: TEST_PROGRAM[0].genesis_hash,
         history_instance: old.instance,
     };
     let new = HistoryCheckpoint {
@@ -316,5 +320,114 @@ fn shared_facts_are_ordered_and_deduplicated() -> Result<()> {
     }
     assert_eq!(union.commitment(network, genesis)?, expected);
     assert_ne!(union.commitment(genesis, network)?, expected);
+    Ok(())
+}
+
+#[test]
+fn hoodi_history_parent() -> Result<()> {
+    let sample: Value = serde_json::from_str(include_str!(
+        "../../../../../spec/testvectors/hoodi-boundary.json"
+    ))?;
+    let route = HistoryRoute {
+        genesis_hash: HOODI_GENESIS,
+        history_instance: B256::repeat_byte(1),
+    };
+    for (v, valid) in [(&sample, true), (&sample["before"], false)] {
+        let block = &v["light"]["data"]["finalized_header"]["beacon"];
+        let registration = HistoryCheckpoint {
+            network: route.genesis_hash,
+            instance: route.history_instance,
+            epoch: 143_617,
+            slot: num(&block["slot"])?,
+            block_root: beacon(block)?.into(),
+            state_root: serde_json::from_value(block["state_root"].clone())?,
+            history_version: HistoryVersion::V1,
+        };
+        let verifier = registration
+            .verify(&route, registration.id()?, HistoryVersion::V1)?
+            .for_program()?;
+        let opening = &v["opening"];
+        let fact = HistoryFact {
+            slot: HOODI_GLOAS_SLOT + 1,
+            beacon_root: beacon(&opening["Block"])?.into(),
+            execution_hash: serde_json::from_value(v["header"]["hash"].clone())?,
+        };
+        let result = verifier.verify_opening(fact, opening);
+        if valid {
+            result?;
+        } else {
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                "pre-upgrade Hoodi execution parent"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires explicitly collected Hoodi evidence"]
+fn hoodi_history() -> Result<()> {
+    let dir = std::env::var("METIS_HOODI_EVIDENCE")?;
+    let read = |file: &str| -> Result<Value> {
+        Ok(serde_json::from_slice(&fs::read(
+            Path::new(&dir).join(format!("{file}.json")),
+        )?)?)
+    };
+    let authority = read("authority")?;
+    let evidence = read("evidence")?;
+    let tip = authenticate(&authority, &evidence)?;
+    let request = read("request")?;
+    ensure!(
+        fixed::<32>(&authority["genesis"])? == HOODI_GENESIS.0
+            && fixed::<32>(&request["checkpoint"])?
+                == fixed::<32>(&authority["lightClient"]["Checkpoint"])?,
+        "wrong Hoodi trust checkpoint"
+    );
+    let period_slots = MAINNET.slots_per_epoch * MAINNET.epochs_per_period;
+    let start = num(&evidence["bootstrap"]["data"]["header"]["beacon"]["slot"])?;
+    let signed = num(&evidence["light"]["data"]["signature_slot"])?;
+    ensure!(
+        signed / period_slots > start / period_slots,
+        "expected a signed committee transition"
+    );
+    let reference = read("reference")?;
+    ensure!(
+        fixed::<32>(&reference["beaconRoot"])? == tip.finalized
+            && reference["beaconSlot"] == tip.slot
+            && fixed::<32>(&reference["executionHash"])? == tip.execution
+            && reference["executionNumber"] == tip.number,
+        "reference differs from authenticated Hoodi tip"
+    );
+    let route = HistoryRoute {
+        genesis_hash: HOODI_GENESIS,
+        history_instance: serde_json::from_value(request["historyInstance"].clone())?,
+    };
+    let records = read("registrations")?;
+    let mut target = None;
+    for name in ["recent", "historical"] {
+        ensure!(
+            fixed::<32>(&records[name]["transaction"])? == fixed::<32>(&request[name])?
+                && request["recent"] != request["historical"],
+            "wrong registration transaction"
+        );
+        let c: HistoryCheckpoint = serde_json::from_value(records[name]["registration"].clone())?;
+        let id = serde_json::from_value(records[name]["id"].clone())?;
+        let verifier = c.verify(&route, id, HistoryVersion::V1)?.for_program()?;
+        let opening = read(&format!("{name}-opening"))?;
+        let fact = HistoryFact {
+            slot: serde_json::from_value(request["targetSlot"].clone())?,
+            beacon_root: beacon(&opening["Block"])?.into(),
+            execution_hash: serde_json::from_value(read("target.execution")?["hash"].clone())?,
+        };
+        ensure!(
+            c.slot <= tip.slot
+                && c.slot > fact.slot
+                && (c.slot - fact.slot > MAINNET.historical_slots) == (name == "historical"),
+            "wrong Hoodi window"
+        );
+        verifier.verify_opening(fact, &opening)?;
+        ensure!(target.get_or_insert(fact) == &fact, "target differs");
+    }
     Ok(())
 }

@@ -124,16 +124,16 @@ After installing the locked dependencies above, start Docker with Compose v2 or 
 | --- | --- | --- |
 | Bridge | `make contracts-build && bash tools/da/settlement-live.sh bridge` | `bridge_ranges` |
 | Snapshot | `make contracts-build && bash tools/da/settlement-live.sh snapshot` | `TestDAFinalizedColdPrefix`, `TestDAFinalizedSnapshot`, `finalized_snapshot_interval`, `snapshot::finalized_snapshot_normal` |
-| Safe replay | `make contracts-build && L1_PRESET=minimal bash tools/da/settlement-live.sh safe` | `TestSafeDAReplayOnEthereum` must pass before the finalized recovery and fault checks finish |
-| DA finalized | `make contracts-build && L1_PRESET=minimal bash tools/da/live-check.sh` | `DA finalized stages 1-6 passed` and independent Safe replay |
+| Safe replay | `make contracts-build && bash tools/da/settlement-live.sh safe` | `TestSafeDAReplayOnEthereum` must pass before the finalized recovery and fault checks finish |
+| DA finalized | `make contracts-build && bash tools/da/live-check.sh` | `DA finalized stages 1-6 passed` and independent Safe replay |
 
 The DA job uses no Prover or acceptance. Check `build/replay-da.*/da-stage-{1..6}.json` for the raw settlement results, authenticated scans and masks. Expect null, H2, H2, H2, H5 and H5 including the first offline read. The Snapshot job publishes H3–5 before accepting H2. Compare `authenticate` and `restart` in `da-prefix.json`. Both must show Finalized H2, DA H5 and complete bitmaps at their respective authenticated execution hashes. The restart retains authenticated H2 and clears only the DA index. The imported Snapshot test checks two distinct ways to close the H3 gap, a separate publication and a higher locally matched Finalized endpoint. See [M5](plans/m5.md#finalized-publication-progress).
 
 ## Dependency Updates
 
-[Dependabot](../.github/dependabot.yml) checks Go modules, the Cargo and pnpm workspaces, GitHub Actions, the root Dockerfile, and both Layer 1 Compose files for version updates weekly. Related packages share a pull request according to the package-name rules in the configuration. For example, OpenTelemetry modules update together, and AWS SDK modules and Smithy form their own group. Dependencies outside the configured groups receive individual pull requests.
+[Dependabot](../.github/dependabot.yml) checks Go modules, the Cargo and pnpm workspaces, GitHub Actions, the root Dockerfile, and the shared Layer 1 Compose file for version updates weekly. Related packages share a pull request according to the package-name rules in the configuration. For example, OpenTelemetry modules update together, and AWS SDK modules and Smithy form their own group. Dependencies outside the configured groups receive individual pull requests.
 
-Review these pull requests with the corresponding [Check jobs](#github-actions). When changing a Layer 1 client image, also review the tags in the [Prysm images](../tools/l1/prysm-images.sh) and [reorg helper](../tools/da/reorg-range.sh) where applicable. Update Soldeer dependencies through `contracts/foundry.toml` and commit the resulting `contracts/soldeer.lock`.
+Review these pull requests with the corresponding [Check jobs](#github-actions). When changing a Layer 1 client image, check the [shared client pins](../tools/l1/compose.yaml) and verify that both ethPandaOps Prysm minimal images use the same release commit. The four existing CI scenarios use this Compose file. Update Soldeer dependencies through `contracts/foundry.toml` and commit the resulting `contracts/soldeer.lock`.
 
 ## Docker Images
 
@@ -271,9 +271,9 @@ node spec/testvectors/scripts/native-signatures.mjs | cmp - spec/testvectors/nat
 
 #### Refresh Ethereum development evidence
 
-Use separate empty directories and Compose projects for `mainnet` and `minimal`. These are local Beacon presets. Never point either collection at a delayed-activation chain. Run `make contracts-build` once. For a fresh two-pair network use `bash tools/l1/up.sh` followed by `bash tools/l1/capture.sh "$L1"` with `METIS_L1_DATA` set to `$L1`. A running [historical window](plans/m0.md#prysm-devnet-regression) also exposes the required `source/` and `sources.json`. Keep both pairs running until the independent observations have been exported.
+Use separate empty directories and Compose projects for the two independent `minimal` sources. Both client pairs must activate Amsterdam and Gloas at genesis. [Hoodi on-site acceptance](release.md#hoodi-on-site-acceptance) runs separately on request. Run `make contracts-build` once. For a fresh two-pair network use `bash tools/l1/up.sh` followed by `bash tools/l1/capture.sh "$L1"` with `METIS_L1_DATA` set to `$L1`. A running [historical window](plans/m0.md#prysm-devnet-regression) also exposes the required `source/` and `sources.json`. Keep both pairs running until the independent observations have been exported.
 
-For the mainnet-preset source, copy the approved `authority.json` and `evidence.json` from `$L1/source` into `spec/genesis`. Keep the approved Metis manifest and state. Check that both observations confirm the authenticated finalized Beacon root and the same executed parent hash.
+For the development Genesis source, copy the approved `authority.json` and `evidence.json` from `$L1/source` into `spec/genesis`. Keep the approved Metis manifest and state. Check that both observations confirm the authenticated finalized Beacon root and the same executed parent hash.
 
 ```sh
 node tools/genesis/export-references.mjs spec/genesis "$L1/sources.json" > spec/testvectors/l1-reference.json
@@ -281,7 +281,7 @@ go run ./cmd/metis-node genesis generate --network spec/genesis > spec/genesis/c
 go run ./cmd/metis-node genesis build --network spec/genesis
 ```
 
-Set `KIND=source` for the mainnet preset and `KIND=gloas` for minimal. Run once for each corresponding live `$L1` with an unused output directory. The two archives must each include two successive execution observations, an alternate witness for the first update and the authenticated bid. Regenerate the committee and inheritance samples with `node spec/testvectors/scripts/committee-transition.mjs` when replacing the mainnet-preset source. The script writes both JSON files under `spec/testvectors`.
+Set `KIND=source` for the development Genesis and `KIND=gloas` for the independent Gloas fixture. Run once for each corresponding live `$L1` with an unused output directory. The two archives must each include two successive execution observations, an alternate witness for the first update and the authenticated bid. Regenerate the committee and inheritance samples with `node spec/testvectors/scripts/committee-transition.mjs` when replacing the development source. The script writes both JSON files under `spec/testvectors`. After updating the signed DA and state shard inputs regenerate `spec/testvectors/da/statements.json` with `node spec/testvectors/scripts/statements.mjs` and compare the statement digests in Go and Rust.
 
 ```sh
 bash tools/l1/source-history.sh "$L1" "build/$KIND-history"

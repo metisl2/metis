@@ -2,7 +2,7 @@ services:
   el0:
     networks: [left, peers]
   bn0:
-    command: ["--datadir=/beacon", "--execution-endpoint=http://el0:8551", "--p2p-local-ip=0.0.0.0", "--p2p-static-id=false"]
+    command: ["--datadir=/beacon", "--execution-endpoint=http://el0:8551", "--p2p-local-ip=0.0.0.0", "--min-sync-peers=0"]
     networks: [left, peers]
   validator:
     networks: [left]
@@ -11,27 +11,12 @@ services:
       right: {gw_priority: 1}
       peers: {}
   bn1:
-    command: ["--datadir=/beacon", "--execution-endpoint=http://el1:8551", "--p2p-local-ip=0.0.0.0", "--block-batch-limit-burst-factor=8", "--peer=${BOOTNODE:-}"]
     networks:
       right: {gw_priority: 1}
       peers: {}
   validator-right:
-    extends:
-      file: compose.yaml
-      service: validator
     networks: [right]
-    volumes: ["validator-right:/validator-data"]
-    command:
-      - --accept-terms-of-use
-      - --chain-config-file=/work/network/consensus/config.yaml
-      - --datadir=/validator-data
-      - --wallet-dir=/work/wallet-right
-      - --wallet-password-file=/work/wallet-password.txt
-      - --beacon-rpc-provider=bn1:4000
-      - --suggested-fee-recipient=0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266
 networks:
   left: {}
   right: {}
   peers: {}
-volumes:
-  validator-right: {}

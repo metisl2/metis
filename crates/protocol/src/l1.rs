@@ -14,6 +14,10 @@ use std::{cmp::Ordering, fmt};
 
 pub mod history;
 
+const HOODI_GENESIS: alloy_primitives::B256 =
+    alloy_primitives::b256!("bbe312868b376a3001692a646dd2d7d1e4406380dfd86b98aa8a34d1557c971b");
+const HOODI_GLOAS_SLOT: u64 = 143_616 * MAINNET.slots_per_epoch;
+
 struct Preset {
     historical_slots: u64,
     slots_per_epoch: u64,
@@ -199,9 +203,29 @@ struct ExecutionHeader {
 }
 
 fn execution(h: &Value) -> Result<ExecutionHeader> {
+    decode_execution(h, false)
+}
+
+// Only the pinned Hoodi block zero uses the older identity header layout.
+// Every authenticated payload and intermediate header still requires Amsterdam.
+fn decode_execution(h: &Value, hoodi_genesis: bool) -> Result<ExecutionHeader> {
     let base_fee = quantity(&h["baseFeePerGas"])?;
     let excess_blob_gas = quantity(&h["excessBlobGas"])?.try_into()?;
-    let slot = quantity(&h["slotNumber"])?.try_into()?;
+    let (requests_hash, block_access_list_hash, slot_number) = if hoodi_genesis {
+        ensure!(
+            h["slotNumber"].is_null()
+                && h["requestsHash"].is_null()
+                && h["blockAccessListHash"].is_null(),
+            "unexpected Hoodi genesis fields"
+        );
+        (None, None, None)
+    } else {
+        (
+            Some(fixed::<32>(&h["requestsHash"])?.into()),
+            Some(fixed::<32>(&h["blockAccessListHash"])?.into()),
+            Some(quantity(&h["slotNumber"])?.try_into()?),
+        )
+    };
     let narrow_fee = u64::try_from(base_fee).ok();
     let header = Header {
         parent_hash: fixed::<32>(&h["parentHash"])?.into(),
@@ -224,9 +248,9 @@ fn execution(h: &Value) -> Result<ExecutionHeader> {
         blob_gas_used: Some(quantity(&h["blobGasUsed"])?.try_into()?),
         excess_blob_gas: Some(excess_blob_gas),
         parent_beacon_block_root: Some(fixed::<32>(&h["parentBeaconBlockRoot"])?.into()),
-        requests_hash: Some(fixed::<32>(&h["requestsHash"])?.into()),
-        block_access_list_hash: Some(fixed::<32>(&h["blockAccessListHash"])?.into()),
-        slot_number: Some(slot),
+        requests_hash,
+        block_access_list_hash,
+        slot_number,
     };
     let hash = if narrow_fee.is_some() {
         header.hash_slow().0
@@ -244,7 +268,7 @@ fn execution(h: &Value) -> Result<ExecutionHeader> {
         state: header.state_root.0,
         number: header.number,
         time: header.timestamp,
-        slot,
+        slot: slot_number.unwrap_or_default(),
         base_fee,
         excess_blob_gas,
     })
@@ -262,6 +286,30 @@ pub struct Anchor {
     pub base_fee: U256,
     pub blob_fee: U256,
 }
+// The empty Gloas header commits a zero leaf in a genesis committee
+// transition. A populated header always commits its Beacon header root.
+fn transition_leaf(header: &Value, period: u64) -> Result<Root> {
+    let h = &header["beacon"];
+    if period == 0
+        && num(&h["slot"])? == 0
+        && num(&h["proposer_index"])? == 0
+        && ["parent_root", "state_root", "body_root"]
+            .iter()
+            .all(|key| fixed::<32>(&h[key]).ok() == Some([0; 32]))
+    {
+        let proof = list(&header["execution_branch"])?;
+        ensure!(
+            header.get("execution").is_none()
+                && fixed::<32>(&header["execution_block_hash"])? == [0; 32]
+                && proof.len() == GLOAS_PARENT_HASH.ilog2() as usize
+                && proof.iter().all(|v| fixed::<32>(v).ok() == Some([0; 32])),
+            "invalid empty Gloas checkpoint"
+        );
+        return Ok([0; 32]);
+    }
+    beacon(h)
+}
+
 // A transition authenticates the next committee from finality in the current period.
 fn verify_committee_slots(
     period_slots: u64,
@@ -309,26 +357,42 @@ pub fn authenticate(auth: &Value, e: &Value) -> Result<Anchor> {
                 .all(|key| matches!(key.as_str(), "Checkpoint" | "ForkVersion")),
         "unsupported authority"
     );
-    ensure!(config["chainId"] == 754157, "unsupported chain");
-    ensure!(
-        config["osakaTime"] == 0 && config["amsterdamTime"] == 0,
-        "Amsterdam genesis required"
-    );
     let genesis_time = num(&genesis["genesis_time"])?;
     let duration = auth["slotSeconds"].as_u64().context("slot duration")?;
-    ensure!(matches!(duration, 2 | 3), "slot duration");
     let fork = fixed::<4>(&auth["lightClient"]["ForkVersion"])?;
-    ensure!(fork == [7, 11, 129, 237], "unsupported fork");
+    let hoodi = fixed::<32>(&auth["genesis"])? == HOODI_GENESIS.0;
+    let first_slot = if hoodi {
+        let network: Value =
+            serde_json::from_str(include_str!("../../../spec/protocol/hoodi.json"))?;
+        ensure!(
+            config == &network["chain"]
+                && genesis == &network["beaconGenesis"]
+                && auth["preset"] == network["preset"]
+                && auth["slotSeconds"] == network["slotSeconds"]
+                && fork == fixed::<4>(&network["forkVersion"])?,
+            "wrong Hoodi network profile"
+        );
+        HOODI_GLOAS_SLOT
+    } else {
+        ensure!(config["chainId"] == 754157, "unsupported chain");
+        ensure!(
+            config["osakaTime"] == 0 && config["amsterdamTime"] == 0,
+            "Amsterdam genesis required"
+        );
+        ensure!(matches!(duration, 2 | 3), "slot duration");
+        ensure!(fork == [7, 11, 129, 237], "unsupported fork");
+        0
+    };
     let mut domain = [0; 32];
     domain[0] = 7;
     domain[4..]
         .copy_from_slice(&pair(chunks(&fork), fixed(&genesis["genesis_validators_root"])?)[..28]);
-    let genesis_header = execution(&e["executionGenesis"])?;
+    let genesis_header = decode_execution(&e["executionGenesis"], hoodi)?;
     ensure!(
         genesis_header.hash == fixed::<32>(&auth["genesis"])?
             && genesis_header.number == 0
             && genesis_header.slot == 0
-            && genesis_header.time == genesis_time,
+            && (hoodi || genesis_header.time == genesis_time),
         "execution genesis"
     );
     let boot = &e["bootstrap"]["data"];
@@ -336,6 +400,7 @@ pub fn authenticate(auth: &Value, e: &Value) -> Result<Anchor> {
     let checkpoint = beacon(start)?;
     ensure!(
         e["bootstrap"]["version"] == GLOAS
+            && num(&start["slot"])? >= first_slot
             && checkpoint == fixed::<32>(&auth["lightClient"]["Checkpoint"])?,
         "checkpoint"
     );
@@ -368,7 +433,7 @@ pub fn authenticate(auth: &Value, e: &Value) -> Result<Anchor> {
         attest(u, keys, domain, preset.committee_size)?;
         let root = fixed(&h["state_root"])?;
         state_branch(
-            beacon(f)?,
+            transition_leaf(&u["finalized_header"], period)?,
             &u["finality_branch"],
             GLOAS_FINALIZED_ROOT,
             root,
@@ -413,7 +478,10 @@ pub fn authenticate(auth: &Value, e: &Value) -> Result<Anchor> {
         .context("execution timestamp")?;
     let el_slot = elapsed / duration;
     ensure!(
-        elapsed.is_multiple_of(duration) && el_slot < slot && el.slot == el_slot,
+        elapsed.is_multiple_of(duration)
+            && el_slot >= first_slot
+            && el_slot < slot
+            && el.slot == el_slot,
         "execution timestamp"
     );
     let blob_fee = blob_base_fee(config, time, el.excess_blob_gas)?;
@@ -600,7 +668,7 @@ mod tests {
 
     #[test]
     fn execution_hash_preserves_wide_london_fees() -> Result<()> {
-        // geth v1.17.11 types.Header.Hash on the same source header.
+        // Metis go-ethereum types.Header.Hash on the same source header.
         let evidence: Value =
             serde_json::from_str(include_str!("../../../spec/genesis/evidence.json"))?;
         let mut h = evidence["header"].clone();
@@ -612,19 +680,19 @@ mod tests {
         h["baseFeePerGas"] = "0x0".into();
         assert_eq!(
             execution(&h)?.hash,
-            hex!("c180fc08acca2012e9e1d9bc3caea1f7a8e12d66bba48932138091f6b772d4da")
+            hex!("15b5b14496bfb5231ef6d602c2d18d9c75064fef6042590f8e391ecff424e3cf")
         );
         h["baseFeePerGas"] = format!("0x{}", "ff".repeat(32)).into();
         let max_fee = execution(&h)?;
         assert_eq!(max_fee.base_fee, U256::MAX);
         assert_eq!(
             max_fee.hash,
-            hex!("9e167e6e793829ca8726c0e25e96283d035dd931544f39cb0172658cfdece5e9")
+            hex!("5a0a014b27ce196db070b42a00f6def337ff3c2bb982f82c53583c8750aea1fa")
         );
         h["baseFeePerGas"] = "0x10000000000000000".into();
         assert_eq!(
             execution(&h)?.hash,
-            hex!("c46aa9f21d689af5bc0332652e4335487f78373be3ac9995b7f496813a7818a3")
+            hex!("6723153d45b606efeb4d9180ef8aae19a19152b23359ec215338cd8cce9d615d")
         );
         h["blockAccessListHash"] = Value::Null;
         h["slotNumber"] = "0xc".into();
@@ -632,7 +700,7 @@ mod tests {
         h["blockAccessListHash"] = format!("0x{}", "00".repeat(32)).into();
         assert_eq!(
             execution(&h)?.hash,
-            hex!("98116ea52b791a4cc399a2132e6bc336ad62f5ab432a4ee0075533d020877c25")
+            hex!("503fe5c4946ee637a0db04fb76571963e5a3ab94fdb5e279d883d1f37a0b35e6")
         );
         h["slotNumber"] = Value::Null;
         assert!(execution(&h).is_err());

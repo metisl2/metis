@@ -343,7 +343,7 @@ func TestHistoricalAppliedOrigin(t *testing.T) {
 	defer s.Stop()
 	client := rpc.DialInProc(s)
 	defer client.Close()
-	for height, number := range []uint64{63, 63, 63, 63, 95, 95} {
+	for height, number := range []uint64{1, 1, 1, 1, 25, 25} {
 		var applied *metisrpc.AppliedOrigin
 		var head *protocol.Head
 		arg := hexutil.EncodeUint64(uint64(height))
@@ -381,7 +381,7 @@ func TestHistoricalAppliedOrigin(t *testing.T) {
 		}
 		var published *protocol.SourcePublication
 		pubH := 0
-		if number == 95 {
+		if number == 25 {
 			pubH = 1
 		}
 		if err := client.Call(&published, "metis_getPublishedAnchor", hexutil.EncodeUint64(uint64(pubH)), applied.BlockHash); err != nil {

@@ -23,8 +23,6 @@ jobs:
       fail-fast: false
       matrix:
         scenario: [bridge, snapshot, da-finalized, safe]
-    env:
-      L1_PRESET: minimal
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
@@ -72,8 +70,6 @@ jobs:
         run: |
           go build ./cmd/metis-node ./cmd/metis-da ./cmd/metis-executor ./tools/devnet/command ./tools/devnet/l1-history
           go test -c -o "$RUNNER_TEMP/" ./node ./rpc
-          preset=$L1_PRESET
-          source tools/l1/prysm-images.sh
           docker compose -f tools/l1/compose.yaml --profile da pull
       - name: Run live settlement and verify Rust replay
         shell: bash

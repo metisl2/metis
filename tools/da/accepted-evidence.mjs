@@ -145,8 +145,7 @@ for (const name of selected ? [selected] : mode === "reorg" ? ["first"] : ["firs
     history,
     blockHash,
   );
-  // A mined registration can take more than two minutes to finalize on
-  // a mainnet preset even with the local two-second slots.
+  // Allow for finality after the registration transaction is mined.
   const waitSeconds = Math.max(120, 4 * rules.slotsPerEpoch * auth.slotSeconds);
   const native = nativeAccepted(work, acceptedID, id, `${waitSeconds}s`);
   assert.equal(BigInt(native.H), BigInt(height));

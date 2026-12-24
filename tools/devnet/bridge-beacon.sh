@@ -1,49 +1,88 @@
 #!/usr/bin/env bash
-# Preserve Prysm's actual Gloas tip and revalidate its signed envelope on both execution clients.
+# Preserve the agreed Gloas tip and revalidate its signed envelope on both execution clients.
 set -euo pipefail
 action=$1
 work=$2
 record="$work/beacon-resume.json"
+head_root() {
+  curl -fsS --max-time 4 "$1/eth/v1/beacon/headers/head" |
+    jq -er 'select(.execution_optimistic==false and .data.canonical).data.root'
+}
+
+save_tip() {
+  local root other blobs
+  root=$(head_root "$bn0") || return 1
+  other=$(head_root "$bn1") || return 1
+  [[ $root == "$other" ]] || return 1
+  # Only a planned pause may need to rebroadcast an envelope on restart.
+  # Wait for an empty block so the saved envelope needs no blob sidecars.
+  if [[ $action == capture ]]; then
+    blobs=$(curl -fsS --max-time 5 "$bn0/eth/v2/beacon/blocks/$root" |
+      jq -er 'select(.version=="gloas").data.message.body.signed_execution_payload_bid.message.blob_kzg_commitments | arrays | length') || return 1
+    if ((blobs)); then return 2; fi
+  fi
+  curl -fsS --max-time 5 "$bn0/eth/v1/beacon/execution_payload_envelopes/$root" |
+    jq -e --arg root "$root" --arg mode "$action" '
+      select(.data.message.beacon_block_root==$root) |
+      {root:$root,envelope:({signed_execution_payload_envelope:.data} +
+        (if $mode=="capture" then {kzg_proofs:[],blobs:[]} else {} end))}' > "$record.tmp" || return 1
+  mv "$record.tmp" "$record"
+}
+
+if [[ $action == recover ]]; then
+  # After an unclean stop, rediscover the agreed executed head from both
+  # retained databases while both validators are still offline.
+  bn0=$3
+  bn1=$4
+  for ((i=0;i<120;i++)); do
+    if save_tip; then exit 0; fi
+    sleep 1
+  done
+  echo 'No common executed Gloas head after unclean shutdown. Both validators remain stopped.' >&2
+  exit 1
+fi
 if [[ $action == capture ]]; then
   project=${COMPOSE_PROJECT_NAME:?}
-  validator="$project-validator-1"
-  if [[ $(docker inspect -f '{{.State.Running}}' "$validator") != true ]]; then
-    [[ -s "$record" ]] && exit 0
-    echo 'Cannot capture an agreed Ethereum head from stopped validators' >&2; exit 1
+  validators=("$project-validator-1" "$project-validator-right-1")
+  running=$(docker inspect "${validators[@]}" | jq -er '[.[] | select(.State.Running)] | length')
+  if ((running == 0)) && [[ -s "$record" ]]; then exit 0; fi
+  if ((running != 2)); then
+    echo 'Cannot plan a pause without both running validators.' >&2
+    exit 1
   fi
   bn0=$(jq -er .bn0 "$work/sources.json")
   bn1=$(jq -er .bn1 "$work/sources.json")
-  # Let any just-published blobs enter the chain before looking for an empty tip.
+  source tools/l1/committee.sh
+  check_committee shutdown
   for ((attempt=0;attempt<12;attempt++)); do
-    docker stop "$validator" >/dev/null
+    docker stop "${validators[@]}" >/dev/null
     for ((i=0;i<45;i++)); do
-      root=$(curl -fsS "$bn0/eth/v1/beacon/headers/head" | jq -er 'select(.execution_optimistic==false).data.root') || { sleep 1; continue; }
-      other=$(curl -fsS "$bn1/eth/v1/beacon/headers/head" | jq -er 'select(.execution_optimistic==false).data.root') || { sleep 1; continue; }
-      if [[ $root == "$other" ]]; then
-        if curl -fsS "$bn0/eth/v2/beacon/blocks/$root" | jq -e '.version=="gloas" and .data.message.body.signed_execution_payload_bid.message.blob_kzg_commitments==[]' >/dev/null; then
-          if curl -fsS "$bn0/eth/v1/beacon/execution_payload_envelopes/$root" |
-            jq -e --arg root "$root" 'select(.data.message.beacon_block_root==$root) | {root:$root,envelope:{signed_execution_payload_envelope:.data,kzg_proofs:[],blobs:[]}}' > "$record.tmp"; then
-            mv "$record.tmp" "$record"; exit 0
-          fi
-        fi
-        break
-      fi
+      if save_tip; then exit 0; else status=$?; fi
+      if ((status == 2)); then break; fi
       sleep 1
     done
-    docker start "$validator" >/dev/null
+    # Resume only to produce a blob-free block, never on an API outage.
+    if ((status != 2 || attempt == 11)); then break; fi
+    docker start "${validators[@]}" >/dev/null
     sleep 4
   done
   echo 'Timed out waiting for both reference chains to agree on an executed Gloas head' >&2; exit 1
 fi
 [[ $action == restore ]]
 bn=$3
+el=$4
 root=$(jq -er .root "$record")
+number=$(jq -er '.envelope.signed_execution_payload_envelope.message.payload.block_number' "$record")
+hash=$(jq -er '.envelope.signed_execution_payload_envelope.message.payload.block_hash' "$record")
 for ((i=0;i<120;i++)); do
   header=$(curl -fsS --max-time 4 "$bn/eth/v1/beacon/headers/head") || { sleep 1; continue; }
   if [[ $(jq -r .data.root <<<"$header") == "$root" ]]; then
-    if jq -e '.execution_optimistic==false' <<<"$header" >/dev/null; then exit 0; fi
-    jq -c .envelope "$record" | curl -fsS --max-time 10 -H 'Content-Type: application/json' -H 'Eth-Consensus-Version: gloas' -H 'Eth-Blob-Data-Included: true' --data-binary @- "$bn/eth/v1/beacon/execution_payload_envelopes" >/dev/null || true
+    if jq -e '.execution_optimistic==false and .data.canonical' <<<"$header" >/dev/null &&
+      [[ $(cast block "$number" --field hash --rpc-url "$el") == "$hash" ]]; then exit 0; fi
+    if jq -e '.envelope.blobs == []' "$record" >/dev/null; then
+      jq -c .envelope "$record" | curl -fsS --max-time 10 -H 'Content-Type: application/json' -H 'Eth-Consensus-Version: gloas' -H 'Eth-Blob-Data-Included: true' --data-binary @- "$bn/eth/v1/beacon/execution_payload_envelopes" >/dev/null || true
+    fi
   fi
   sleep 1
 done
-echo "Prysm did not revalidate the saved Ethereum head $root" >&2; exit 1
+echo "Beacon node $bn did not revalidate the saved Ethereum head $root" >&2; exit 1

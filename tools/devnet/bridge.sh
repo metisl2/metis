@@ -14,7 +14,6 @@ if [[ -s "$work/compose-project" ]]; then
   fi
 fi
 export COMPOSE_PROJECT_NAME="$project" METIS_L1_DATA="$PWD/$work" METIS_L1_SOURCES="$PWD/$work/sources.json"
-export METIS_REFERENCE_STATE_SCHEME=hash METIS_REFERENCE_GCMODE=archive
 export AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=test AWS_DEFAULT_REGION=us-east-1
 unset AWS_SESSION_TOKEN AWS_PROFILE
 worker(){ node tools/devnet/bridge-process.mjs "$1" "$work" "${@:2}"; }
@@ -44,12 +43,22 @@ case "${1:-}" in
     stop_workers
     if [[ -d "$work/validator" ]]; then node tools/devnet/network.mjs stop --dir "$work"; fi
     if docker container inspect "$project-origin" >/dev/null 2>&1; then docker stop -t 45 "$project-origin" >/dev/null; fi
+    capture_status=0
     if [[ -f "$work/routes-ready" ]]; then
-      bash tools/devnet/bridge-beacon.sh capture "$work"
+      bash tools/devnet/bridge-beacon.sh capture "$work" || capture_status=$?
     fi
+    # Even an unreachable Beacon API must not leave the validators signing.
     docker compose -p "$project" -f tools/l1/compose.yaml --profile da stop
-    exit ;;
-  up) stop_workers site publish executor ;;
+    if ((capture_status)); then
+      echo "Stopped the devnet without a verified shutdown. Check the Beacon nodes before restart." >&2
+    fi
+    exit "$capture_status" ;;
+  up)
+    if [[ -e "$work/wallet-imported" ]]; then
+      echo "Use a new METIS_BRIDGE_WORK and Compose project for dual validators." >&2
+      exit 1
+    fi
+    stop_workers site publish executor ;;
   *) echo 'usage: bridge.sh up|status|fund ADDRESS|down' >&2; exit 2 ;;
 esac
 mkdir -p "$work" "$work/site" "$work/window"
@@ -63,16 +72,14 @@ if [[ ! -f "$work/network/consensus/genesis.ssz" ]]; then
   "$generator" generate --config "$work/genesis.yaml" --out "$work/network"
   (umask 077; openssl rand -hex 32 > "$work/jwt")
 fi
-if [[ -s "$work/beacon-resume.json" ]] && [[ $(docker inspect -f '{{.State.Running}}' "$project-validator-1" 2>/dev/null || true) != true ]]; then
-  export METIS_BEACON_RESUME="$PWD/$work/beacon-resume.json"
+if [[ ! -s "$work/validator-keys.json" ]] || ! docker inspect "$project-"{el0,el1,bn0,bn1,validator,validator-right}"-1" 2>/dev/null |
+  jq -e 'length == 6 and all(.[]; .State.Running)' >/dev/null; then
+  if [[ -s "$work/validator-keys.json" ]]; then
+    docker compose -p "$project" -f tools/l1/compose.yaml stop validator validator-right
+  fi
   bash tools/l1/up.sh
-elif [[ ! -s "$work/sources.json" ]] || ! curl -fsS --max-time 2 "$(jq -r .bn0 "$work/sources.json")/eth/v1/beacon/genesis" >/dev/null; then
-  bash tools/l1/up.sh
-else
-  # A running L1 skips the startup checks in up.sh.
-  source tools/l1/prysm-preset.sh
 fi
-# A revalidated pre-shutdown tip alone does not show that Prysm resumed
+# A revalidated pre-shutdown tip alone does not show that validators resumed
 # proposing. Both execution clients must have installed a new block.
 if [[ -s "$work/beacon-resume.json" ]]; then
   previous=$(jq -er '.envelope.signed_execution_payload_envelope.message.payload.block_number | tonumber' "$work/beacon-resume.json")
@@ -84,6 +91,13 @@ if [[ -s "$work/beacon-resume.json" ]]; then
       sleep 2
     done
   done
+  bn0=$(jq -er .bn0 "$work/sources.json")
+  source tools/l1/committee.sh
+  check_committee restored "$previous" || {
+    echo "Cannot authenticate finality after the pause. Keep the original checkpoint and inspect $work/restored.committee.log." >&2
+    exit 1
+  }
+  mv "$work/beacon-resume.json" "$work/beacon-restored.json"
 fi
 if [[ ! -s "$work/bridge.json" ]]; then
   bash tools/l1/capture.sh "$work"

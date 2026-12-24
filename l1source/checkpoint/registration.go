@@ -6,6 +6,7 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/ethereum/go-ethereum/params"
 
 	"github.com/metisl2/metis/l1source"
 	"github.com/metisl2/metis/protocol"
@@ -74,7 +75,14 @@ func (r Registration) Anchor(registeredID common.Hash, version protocol.HistoryV
 	if id != registeredID {
 		return Anchor{}, errors.New("checkpoint preimage differs from registered id")
 	}
-	return Anchor{Preset: preset, Slot: r.Slot, StateRoot: r.StateRoot}, nil
+	anchor := Anchor{Preset: preset, Slot: r.Slot, StateRoot: r.StateRoot}
+	if r.Network == params.HoodiGenesisHash {
+		if preset != l1source.Mainnet || r.Slot <= l1source.HoodiGloasSlot || r.Epoch < l1source.HoodiGloasEpoch {
+			return Anchor{}, errors.New("invalid Hoodi Gloas registration")
+		}
+		anchor.firstExecutionSlot = l1source.HoodiGloasSlot
+	}
+	return anchor, nil
 }
 
 // RegistryRoute is the approved proxy and instance. Its initial implementation

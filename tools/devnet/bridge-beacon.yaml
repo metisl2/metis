@@ -1,5 +1,0 @@
-services:
-  bn0:
-    command: ["--datadir=/beacon", "--execution-endpoint=http://el0:8551", "--sync-from=${METIS_RESUME_ROOT}"]
-  bn1:
-    command: ["--datadir=/beacon", "--execution-endpoint=http://el1:8551", "--peer=${BOOTNODE:-}", "--sync-from=${METIS_RESUME_ROOT}"]

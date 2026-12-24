@@ -2,6 +2,7 @@
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import assert from "node:assert/strict";
+import { checkReference } from "./reference.mjs";
 
 const [network, sources] = process.argv.slice(2);
 const { bn0, el0, bn1, el1 } = JSON.parse(readFileSync(sources));
@@ -26,12 +27,7 @@ async function observe(cl, el) {
   });
   assert.ok(execution.ok);
   const { result } = await execution.json();
-  assert.equal(header.finalized, true);
-  assert.equal(header.execution_optimistic, false);
-  assert.equal(header.data.canonical, true);
-  assert.equal(header.data.root, anchor.Finality);
-  assert.equal(result.hash, anchor.Execution);
-  assert.equal(Number(result.number), anchor.Number);
+  checkReference(anchor, header, result);
   return {
     Finalized: header.finalized,
     ExecutionOptimistic: header.execution_optimistic,

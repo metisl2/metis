@@ -9,7 +9,7 @@ fn gloas_genesis() {
         serde_json::from_str(include_str!("../../../spec/genesis/evidence.json")).unwrap();
     assert_eq!(
         e["header"]["mixHash"],
-        "0xd2d53266db31ec6f49cd9e152b478463427d986e594b03236725dd7603c82d80"
+        "0x371a1b088ca19a07133eeb71aadb520d35b3857ab2097707c54aaae5f99531e6"
     );
     let anchor = authenticate(&auth, &e).unwrap();
     assert_eq!(
@@ -40,11 +40,17 @@ fn committee_transition() {
     let mut auth: Value =
         serde_json::from_str(include_str!("../../../spec/genesis/authority.json")).unwrap();
     auth["lightClient"]["Checkpoint"] =
-        "0x9d1cf17e894113d1585e8feb027125bdd70b2f6fc827e31a2bb27f1e5f9ae6b1".into();
+        "0x7ae5f5b237cfb77c0f61ac98b0c24b5fc762a2f7735e8a20897e7a991dccf2e3".into();
     let archive = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../spec/testvectors/committee-transition.json");
     let e: Value = serde_json::from_slice(&std::fs::read(archive).unwrap()).unwrap();
     assert!(authenticate(&auth, &e).is_ok());
+    let mut empty = e.clone();
+    empty["updates"][0] = e["emptyCheckpointUpdate"].clone();
+    authenticate(&auth, &empty).unwrap();
+    empty["updates"][0]["data"]["finalized_header"]["execution_branch"][0] =
+        e["header"]["hash"].clone();
+    assert!(authenticate(&auth, &empty).is_err());
     for (path, replacement) in [
         ("/updates", serde_json::json!([])),
         ("/updates/0", e["zeroCheckpointUpdate"].clone()),
@@ -200,4 +206,47 @@ fn prysm_period_one_finality() {
     let mut wrong = sample["authority"].clone();
     wrong["preset"] = "mainnet".into();
     assert!(authenticate(&wrong, &sample["evidence"]).is_err());
+}
+
+#[test]
+fn hoodi_checkpoint_boundary() {
+    let mut e: Value = serde_json::from_str(include_str!(
+        "../../../spec/testvectors/hoodi-boundary.json"
+    ))
+    .unwrap();
+    e["executionGenesis"] =
+        serde_json::from_str(include_str!("../../../spec/testvectors/hoodi-genesis.json")).unwrap();
+    let auth = &e["authority"];
+    let result = authenticate(auth, &e).unwrap();
+    assert_eq!(result.time, 1_797_361_944);
+    assert_eq!(result.fork_version, [0x80, 0, 9, 0x10]);
+    for (path, replacement) in [
+        ("/authority/genesis", e["header"]["hash"].clone()),
+        ("/authority/chain/chainId", 1.into()),
+        ("/authority/chain/amsterdamTime", 0.into()),
+        (
+            "/authority/beaconGenesis/genesis_validators_root",
+            e["header"]["hash"].clone(),
+        ),
+        ("/authority/preset", "minimal".into()),
+        ("/authority/slotSeconds", 3.into()),
+        (
+            "/authority/lightClient/Checkpoint",
+            e["header"]["hash"].clone(),
+        ),
+        ("/authority/lightClient/ForkVersion", "0x070b81ed".into()),
+        ("/executionGenesis/timestamp", "0x1".into()),
+        ("/bootstrap/data/header/beacon/slot", "4595711".into()),
+    ] {
+        let mut bad = e.clone();
+        *bad.pointer_mut(path).unwrap() = replacement;
+        assert!(authenticate(&bad["authority"], &bad).is_err(), "{path}");
+    }
+    let mut early = e.clone();
+    early["header"] = e["before"]["header"].clone();
+    early["light"] = e["before"]["light"].clone();
+    assert_eq!(
+        authenticate(auth, &early).unwrap_err().to_string(),
+        "execution timestamp"
+    );
 }

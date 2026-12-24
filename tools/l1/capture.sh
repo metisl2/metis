@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-work=${1:-build/l1}
+work=${1:-${METIS_L1_DATA:-build/l1}}
 mkdir -p "$work"
 stage=$(mktemp -d "$work/capture.XXXXXX")
 trap 'rm -rf "$stage"' EXIT

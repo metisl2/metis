@@ -29,6 +29,41 @@ Use the frozen wire method versions and approved deployment topology. Configure 
 2. Stop the Full node and restart it with its original directory. Interrupt the second Archive and verify that installation continues from public history sources. Isolate all available history sources and confirm the Common Head stays at the last installed height.
 3. Interrupt one Relay under real auction and historical traffic. Verify delivery and recovery through the remaining Relay. Restore connections one at a time, then check the subsequent Common Head, original signing obligations, and archived objects at heights before the interruption. Record actual recovery time and whether it met the target.
 
+## Hoodi On-Site Acceptance
+
+**Status `todo`.** Run only for a separately authorized Ethereum field exercise. Development, CI and PR verification use local `minimal` networks. The public exercise requires its own evidence and cannot approve an M8 deployment.
+
+Use [Hoodi](../spec/protocol/hoodi.json) only. Check the [execution configuration](https://github.com/ethereum/go-ethereum/blob/v1.17.12/params/chainspecs/hoodi.json) and [Beacon configuration](https://github.com/eth-clients/hoodi/blob/main/metadata/config.yaml) against the pinned genesis identities, chain ID 560048, `mainnet` preset, 12-second slots, Gloas epoch 143616, fork version `0x80000910` and Amsterdam timestamp 1797361944. Independently approve a trusted finalized Gloas checkpoint in a committee period before the final observation. Reject earlier execution parents, incomplete transitions or a mismatched network.
+
+Prepare a local JSON input with these fields. Keep authenticated endpoint URLs outside the release record.
+
+| Field | Required input |
+| --- | --- |
+| `sources` | An object with `bn0`, `el0`, `bn1` and `el1` URLs for two independently operated CL/EL pairs. Both must serve the finalized target, canonical execution blocks, receipts, historical `eth_call` and block-hash-pinned `eth_getProof`. The primary Beacon node must also serve bootstrap, light-client updates and archived SSZ blocks and states. |
+| `checkpoint` | Independently confirmed 32-byte trusted Beacon block root. Record the trust source and slot separately. |
+| `registry`, `registryCodeHash`, `historyInstance` | Approved HistoryRegistry proxy address, runtime code hash and 32-byte instance ID for History V1. |
+| `targetSlot` | Numeric Beacon slot after 4595712 with an executed Amsterdam parent. |
+| `recent`, `historical` | Distinct transaction hashes of successful direct `registerFinalizedCheckpoint` calls to this instance. The first registration must cover the target in the recent ring and the second in a historical summary. |
+
+Prefer existing registrations. For a new target the 8,192-slot window spans 27 hours 18 minutes 24 seconds, plus finalization time. A new deployment or registration requires a separate transaction authorization, account and test funds. Keep local development keys off public networks.
+
+From the repository root use a fresh output directory with room for the archived Beacon states. This command only reads public network data. It re-executes the original calldata locally on each RPC provider with `eth_call` against the registration block, including the EIP-4788 root lookup.
+
+```sh
+make contracts-build
+node tools/l1/hoodi.mjs "$HOODI_INPUT" "$HOODI_OUTPUT"
+```
+
+Record the client versions, trusted checkpoint source, independently confirmed finalized Beacon root and execution hash from `reference.json`, both registrations with receipts and transaction hashes, and the authenticated proxy and storage proofs. Require matching roots and executed parent on both pairs, the full signed committee chain with at least two-thirds participation, and two different IDs recovering one target. Preserve `result.json`, `verification.log`, the SSZ inputs and both openings. Compare `request.json` with the independently approved inputs before offline replay. Both implementations check the requested trust root, a signed committee transition, the finalized reference, the registration identities and the target windows. Go also verifies both providers’ Registry proofs against the authenticated state root.
+
+```sh
+export METIS_HOODI_EVIDENCE="$(cd "$HOODI_OUTPUT" && pwd)"
+go test -count=1 ./l1source/checkpoint -run '^TestHoodiRegistry$'
+cargo test --locked -p metis-protocol --lib -- --ignored --exact l1::history::tests::hoodi_history
+```
+
+Keep this item open if either source, registration, historical state, execution proof or replay result is unavailable. Local results and the synthetic Hoodi boundary fixtures establish no public-network result.
+
 ## AWS KMS On-Site Acceptance
 
 M0.11, M7.8, T25 / EX12, EX15. Prepare one actual secp256k1 key, its expected Ethereum address, and two AWS shared-config profiles. Both identities need `kms:GetPublicKey`. Grant `kms:Sign` only to the signing identity.

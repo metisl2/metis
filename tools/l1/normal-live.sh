@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-history=$(mktemp -d "$PWD/build/l1/normal-history.XXXXXX")
-METIS_L1_SOURCES="$PWD/build/l1/sources.json" \
-METIS_GENESIS_SOURCE_DIR="$PWD/build/l1/source" \
+work=$(cd "${METIS_L1_DATA:-build/l1}" && pwd)
+history=$(mktemp -d "$work/normal-history.XXXXXX")
+METIS_L1_SOURCES="$work/sources.json" \
+METIS_GENESIS_SOURCE_DIR="$work/source" \
 METIS_HISTORY_EXPORT="$history" \
 go test -v -count=1 -run '^TestIndependentHistory$' ./node
-cp build/l1/source/manifest.json build/l1/source/authority.json build/l1/source/evidence.json build/l1/source/commitments.json build/l1/source/execution.l2state "$history/"
+cp "$work"/source/manifest.json "$work"/source/authority.json "$work"/source/evidence.json "$work"/source/commitments.json "$work"/source/execution.l2state "$history/"
 go run ./cmd/metis-node replay signed --network "$history" --records "$history" --datadir "$history/replay" --through "$(jq -er .H "$history/head.json")" --expected-head "$history/head.json"
 echo "HISTORY_DIR=$history"

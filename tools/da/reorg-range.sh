@@ -49,19 +49,19 @@ until (( $(cast block safe --field number --rpc-url "$el0") >= $(jq -r .fromBloc
 # the primary, ensure the current committee proof is already finalized
 # on the common chain. Gloas initial sync backfills blocks but does not
 # reconstruct light-client updates for the rewound slots.
-if [[ $(jq -r .preset "$work/source/authority.json") == minimal ]]; then
-  period_slots=$(curl -fsS "$bn0/eth/v1/config/spec" | jq -er '.data | (.SLOTS_PER_EPOCH|tonumber) * (.EPOCHS_PER_SYNC_COMMITTEE_PERIOD|tonumber)')
-  slot=$(curl -fsS "$bn0/eth/v1/beacon/headers/head" | jq -er '.data.header.message.slot|tonumber')
-  period=$((slot / period_slots + 1))
-  deadline=$((SECONDS + 2 * period_slots * $(jq -r .slotSeconds "$work/source/authority.json")))
-  until signature=$(curl -fsS "$bn0/eth/v1/beacon/light_client/updates?start_period=$period&count=1" |
-    jq -er --argjson first "$((period * period_slots))" '.[0].data | select((.finalized_header.beacon.slot | tonumber?) >= $first) | .signature_slot') &&
-    curl -fsS "$bn0/eth/v1/beacon/headers/finalized" |
-    jq -e --argjson slot "$signature" '.finalized and (.data.header.message.slot | tonumber) >= $slot' >/dev/null; do
-    ((SECONDS < deadline)) || { echo "Missing finalized committee update for period $period" >&2; exit 1; }
-    sleep 2
-  done
-fi
+source tools/l1/committee.sh
+# Isolate only once a finalized checkpoint in the current period exists.
+# Leave enough slots for minority proposals, majority finality and catch-up
+# before a whole unobserved committee period could elapse.
+deadline=$((SECONDS+2*period_slots*slot_seconds))
+while true; do
+  head=$(curl -fsS "$bn0/eth/v1/beacon/headers/head" | jq -er '.data.header.message.slot|tonumber')
+  finalized=$(curl -fsS "$bn0/eth/v1/beacon/headers/finalized" | jq -er '.data.header.message.slot|tonumber')
+  if (( finalized / period_slots == head / period_slots && head % period_slots < period_slots / 2 )); then break; fi
+  ((SECONDS < deadline)) || { echo "No common finalized partition window" >&2; exit 1; }
+  sleep 2
+done
+check_committee common
 # Match the execution prefix before isolating validators.
 block=$(cast block-number --rpc-url "$el0")
 until (( $(cast block-number --rpc-url "$el1") >= block )); do sleep 1; done
@@ -69,6 +69,7 @@ commonBlock=$(cast rpc --rpc-url "$el0" eth_getBlockByNumber "$(cast to-hex "$bl
 test "$(cast rpc --rpc-url "$el1" eth_getBlockByNumber "$(cast to-hex "$block")" false | jq -er .hash)" = "$commonBlock"
 # Block only inter-pair packets. The private engine/validator connections and
 # host RPC endpoints stay reachable while both PoS branches produce blocks.
+geth_image=$(docker inspect -f '{{.Config.Image}}' "$("${compose[@]}" ps -q el0)")
 peer_route() {
   local action=$1 local_service remote remote_addr
   shift
@@ -78,7 +79,7 @@ peer_route() {
       el1) remote=el0 ;;
     esac
     remote_addr=$(docker inspect "$("${compose[@]}" ps -q "$remote")" | jq -er --arg n "$METIS_PEER_NETWORK" '.[0].NetworkSettings.Networks[$n].IPAddress')
-    docker run --rm --network "container:$("${compose[@]}" ps -q "$local_service")" --cap-add NET_ADMIN --entrypoint ip ethereum/client-go:v1.17.11 route "$action" blackhole "$remote_addr/32"
+    docker run --rm --network "container:$("${compose[@]}" ps -q "$local_service")" --cap-add NET_ADMIN --entrypoint ip "$geth_image" route "$action" blackhole "$remote_addr/32"
   done
 }
 peer_route add bn1 el1
@@ -146,17 +147,22 @@ peer_route del bn1
 # Prysm's envelope broadcast only accepts its current head. Rejoin via
 # initial sync with the original CL database and EL, keeping the RPC port
 # stable so the running observer sees the actual branch replacement.
-# Use a fresh transport identity to avoid the stale session on the other
-# peer. The validator keys, finalized checkpoint and chain data stay put.
-right=$("${compose[@]}" ps -q bn1)
-right_ip=$(docker inspect "$right" | jq -er --arg net "$METIS_PEER_NETWORK" '.[0].NetworkSettings.Networks[$net].IPAddress')
-right_id=$(docker logs "$right" 2>&1 | sed -nE 's/.*Running node with peer id of ([[:alnum:]]+).*/\1/p' | tail -1)
+# Lighthouse must dial Prysm again after the partition. Restart both
+# transports with the same identities and databases. Preserve RPC ports
+# for the running observer and keep the ELs isolated.
 "${compose[@]}" stop validator
-"${compose[@]}" -f - up -d --no-deps bn0 <<YAML
+"${compose[@]}" -f - up -d --force-recreate --no-deps bn0 <<YAML
 services:
   bn0:
     ports: !override ["127.0.0.1:${bn0##*:}:3500"]
-    command: ["--datadir=/beacon", "--execution-endpoint=http://el0:8551", "--p2p-local-ip=0.0.0.0", "--min-sync-peers=1", "--p2p-static-id=false", "--block-batch-limit-burst-factor=8", "--peer=/ip4/$right_ip/tcp/13000/p2p/$right_id"]
+    command: ["--datadir=/beacon", "--execution-endpoint=http://el0:8551", "--p2p-local-ip=0.0.0.0", "--min-sync-peers=1", "--block-batch-limit-burst-factor=8"]
+YAML
+left_ip=$(docker inspect "$("${compose[@]}" ps -q bn0)" | jq -er --arg net "$METIS_PEER_NETWORK" '.[0].NetworkSettings.Networks[$net].IPAddress')
+export BOOTNODE="/ip4/$left_ip/tcp/13000/p2p/$PRYSM_PEER"
+"${compose[@]}" -f - up -d --force-recreate --no-deps bn1 <<YAML
+services:
+  bn1:
+    ports: !override ["127.0.0.1:${bn1##*:}:5052"]
 YAML
 deadline=$((SECONDS+480))
 until curl -fs --max-time 5 "$bn0/eth/v1/node/syncing" | jq -e '.data | .is_syncing==false and .is_optimistic==false' >/dev/null &&
@@ -191,6 +197,10 @@ cmp "$work/orphan-intent.json" "$work/winning-intent.json"
 peer_route del el1
 node tools/da/accept-local.mjs "$work" first
 jq -e --slurpfile old "$work/orphan.accepted.json" '.acceptedID==$old[0].acceptedID and .blockHash!=$old[0].blockHash' "$work/first.accepted.json" >/dev/null
+# The publisher used the winning branch while isolated. Finality again
+# requires separate authenticated witnesses from both CL/EL pairs.
+export METIS_L1_SOURCES="$PWD/$work/sources.json"
+check_committee reunited
 slot=$(jq -er '.slot|tonumber' "$work/first.accepted.json")
 node tools/genesis/register-checkpoint.mjs "$work" settlement-first "$((slot+4))"
 node tools/da/accepted-evidence.mjs "$work" reorg

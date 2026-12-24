@@ -82,7 +82,7 @@ const manifest = Buffer.concat([
   blocks[0],
   blocks[2],
   replay[6],
-  raw("0xf3012ee68911cbe6ecafe852bd31d6bb47002ff4340e9137a1e5f99483387efe"),
+  raw("0x3bc0b26cd2136d5a560249c724072f1e85a554248eb9758a3a38bbcff752df45"),
 ]);
 assert.equal(manifest.length, 256);
 const batch = hash(

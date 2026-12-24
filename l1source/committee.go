@@ -13,6 +13,7 @@ import (
 	"github.com/ethereum/go-ethereum/beacon/params"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
+	elparams "github.com/ethereum/go-ethereum/params"
 	bls "github.com/protolambda/bls12-381-util"
 )
 
@@ -68,11 +69,16 @@ func (a Authority) verifyCommittee(c Evidence) error {
 	lc := a.LightClient
 	b := c.Bootstrap.Data
 	d := c.Light.Data
-	if !slices.Equal(lc.ForkVersion, developmentGloasVersion[:]) || c.Bootstrap.Version != gloas || b.Committee == nil || b.Header.Beacon.Hash() != lc.Checkpoint || d.Finalized.Beacon.Slot < b.Header.Beacon.Slot || (d.Finalized.Beacon.Slot == b.Header.Beacon.Slot && d.Finalized.Beacon != b.Header.Beacon) {
+	epoch, version := uint64(0), developmentGloasVersion[:]
+	if a.Genesis == elparams.HoodiGenesisHash {
+		fork := params.HoodiLightConfig.ForkAtEpoch(HoodiGloasEpoch)
+		epoch, version = fork.Epoch, fork.Version
+	}
+	if b.Header.Beacon.Slot < epoch*a.Preset.SlotsPerEpoch() || !slices.Equal(lc.ForkVersion, version) || c.Bootstrap.Version != gloas || b.Committee == nil || b.Header.Beacon.Hash() != lc.Checkpoint || d.Finalized.Beacon.Slot < b.Header.Beacon.Slot || (d.Finalized.Beacon.Slot == b.Header.Beacon.Slot && d.Finalized.Beacon != b.Header.Beacon) {
 		return errors.New("wrong trusted light client bootstrap")
 	}
 	cfg := &params.ChainConfig{GenesisTime: a.BeaconGenesis.Time, GenesisValidatorsRoot: a.BeaconGenesis.Validators, Checkpoint: lc.Checkpoint}
-	cfg.AddFork("GLOAS", 0, lc.ForkVersion)
+	cfg.AddFork("GLOAS", epoch, version)
 	if err := a.Preset.committeeProof(b.Committee, b.Header.Beacon.StateRoot, params.StateIndexSyncCommittee(gloas), b.Branch); err != nil {
 		return err
 	}
@@ -158,7 +164,17 @@ func (a Authority) nextCommittee(cfg *params.ChainConfig, keys *altair.SyncCommi
 	if a.Preset.period(f.Slot) != period {
 		return nil, errors.New("finalized header is from different period")
 	}
-	if err := merkle.VerifyNormalizedProof(h.StateRoot, params.StateIndexFinalBlock(gloas), merkle.Values(d.Finality), merkle.Value(f.Hash())); err != nil {
+	// The genesis checkpoint is a zero leaf only for the complete empty
+	// LightClientHeader. It authenticates a committee, never a payload.
+	leaf := merkle.Value(f.Hash())
+	if period == 0 && f == (BeaconHeader{}) {
+		proof, err := d.Finalized.executionProof(gloas)
+		if err != nil || proof.BlockHash() != (common.Hash{}) || slices.ContainsFunc(d.Finalized.Branch, func(v merkle.Value) bool { return v != (merkle.Value{}) }) {
+			return nil, errors.New("invalid empty Gloas checkpoint")
+		}
+		leaf = merkle.Value{}
+	}
+	if err := merkle.VerifyNormalizedProof(h.StateRoot, params.StateIndexFinalBlock(gloas), merkle.Values(d.Finality), leaf); err != nil {
 		return nil, fmt.Errorf("invalid finalized header proof: %w", err)
 	}
 	if err := a.Preset.committeeProof(d.Next, h.StateRoot, params.StateIndexNextSyncCommittee(gloas), d.Branch); err != nil {

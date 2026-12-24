@@ -10,7 +10,6 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/ethereum/go-ethereum/beacon/light/api"
 	"github.com/ethereum/go-ethereum/beacon/merkle"
 	beaconparams "github.com/ethereum/go-ethereum/beacon/params"
 	beacon "github.com/ethereum/go-ethereum/beacon/types"
@@ -94,7 +93,7 @@ func TestCrossPeriodAnchor(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	a.LightClient.Checkpoint = common.HexToHash("0x9d1cf17e894113d1585e8feb027125bdd70b2f6fc827e31a2bb27f1e5f9ae6b1")
+	a.LightClient.Checkpoint = common.HexToHash("0x7ae5f5b237cfb77c0f61ac98b0c24b5fc762a2f7735e8a20897e7a991dccf2e3")
 	archive, err := os.ReadFile("../spec/testvectors/committee-transition.json")
 	if err != nil {
 		t.Fatal(err)
@@ -116,7 +115,7 @@ func TestCrossPeriodAnchor(t *testing.T) {
 				t.Fatal(err)
 			}
 			e := fixture.Evidence
-			if len(e.Updates) != 1 || e.Bootstrap.Data.Header.Beacon.SyncPeriod() != 0 || e.Light.Data.SignatureSlot != 8193 {
+			if len(e.Updates) != 1 || a.Preset.period(e.Bootstrap.Data.Header.Beacon.Slot) != 0 || e.Light.Data.SignatureSlot != 65 {
 				t.Fatal("wrong period fixture")
 			}
 			switch tc.name {
@@ -159,7 +158,7 @@ func TestCrossPeriodAnchor(t *testing.T) {
 				}
 				return
 			}
-			if err != nil || got.Execution != common.HexToHash("0x19a69d140f7617b853c12c325bedd4b406fdeeb13fde80e099272ff4f2ab061e") {
+			if err != nil || got.Execution != common.HexToHash("0xfe5295d792eacf1eb8214a88abfeab087f9a63e5271b96db64e8708251986097") {
 				t.Fatal("finalized execution anchor", got.Execution, err)
 			}
 		})
@@ -330,7 +329,8 @@ func TestNonzeroGenesisFinalityLeaf(t *testing.T) {
 	}
 	var fixture struct {
 		Evidence
-		ZeroCheckpointUpdate json.RawMessage
+		ZeroCheckpointUpdate  json.RawMessage
+		EmptyCheckpointUpdate json.RawMessage
 	}
 	raw, err := os.ReadFile("../spec/testvectors/committee-transition.json")
 	if err != nil {
@@ -339,19 +339,28 @@ func TestNonzeroGenesisFinalityLeaf(t *testing.T) {
 	if err := json.Unmarshal(raw, &fixture); err != nil {
 		t.Fatal(err)
 	}
-	a.LightClient.Checkpoint = common.HexToHash("0x9d1cf17e894113d1585e8feb027125bdd70b2f6fc827e31a2bb27f1e5f9ae6b1")
+	a.LightClient.Checkpoint = common.HexToHash("0x7ae5f5b237cfb77c0f61ac98b0c24b5fc762a2f7735e8a20897e7a991dccf2e3")
 	e := fixture.Evidence
 	e.Updates = []json.RawMessage{fixture.ZeroCheckpointUpdate}
-	var u api.CommitteeUpdate
+	var u struct {
+		Data struct {
+			Attested  lightHeader  `json:"attested_header"`
+			Finalized *lightHeader `json:"finalized_header"`
+			Branch    proofBranch  `json:"finality_branch"`
+		}
+	}
 	if err = json.Unmarshal(e.Updates[0], &u); err != nil {
 		t.Fatal(err)
 	}
-	fin := u.Update.FinalizedHeader
-	h := u.Update.AttestedHeader.Header
-	if fin == nil || fin.Slot != 0 || *fin == (beacon.Header{}) || h.Slot != 56 {
+	if u.Data.Finalized == nil {
+		t.Fatal("missing finalized header")
+	}
+	fin := &u.Data.Finalized.Beacon.Header
+	h := u.Data.Attested.Beacon
+	if fin.Slot != 0 || *fin == (beacon.Header{}) || h.Slot != 56 {
 		t.Fatal("expected populated genesis header from slot 56 update")
 	}
-	branch := u.Update.FinalityBranch
+	branch := merkle.Values(u.Data.Branch)
 	finalizedRoot := beaconparams.StateIndexFinalBlock(gloas)
 	if err := merkle.VerifyNormalizedProof(h.StateRoot, finalizedRoot, branch, merkle.Value{}); err != nil {
 		t.Fatalf("zero checkpoint leaf: %v", err)
@@ -361,6 +370,33 @@ func TestNonzeroGenesisFinalityLeaf(t *testing.T) {
 	}
 	if _, err := Authenticate(a, e); err == nil || err.Error() != "invalid finalized header proof: root mismatch" {
 		t.Fatalf("unexpected collector result: %v", err)
+	}
+	e.Updates[0] = fixture.EmptyCheckpointUpdate
+	if _, err := Authenticate(a, e); err != nil {
+		t.Fatal("canonical empty checkpoint", err)
+	}
+	var update struct {
+		Version string                     `json:"version"`
+		Data    map[string]json.RawMessage `json:"data"`
+	}
+	if err = json.Unmarshal(e.Updates[0], &update); err != nil {
+		t.Fatal(err)
+	}
+	var empty lightHeader
+	if err = json.Unmarshal(update.Data["finalized_header"], &empty); err != nil || empty.ExecutionBlockHash == nil {
+		t.Fatal("malformed empty checkpoint", err)
+	}
+	empty.ExecutionBlockHash[0] = 1
+	update.Data["finalized_header"], err = json.Marshal(empty)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.Updates[0], err = json.Marshal(update)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Authenticate(a, e); err == nil {
+		t.Fatal("populated execution hash with empty checkpoint")
 	}
 }
 

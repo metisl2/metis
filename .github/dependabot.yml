@@ -65,12 +65,10 @@ updates:
       interval: weekly
 
   - package-ecosystem: docker-compose
-    directories:
-      - "/tools/l1"
-      - "/tools/l1/window"
+    directory: "/tools/l1"
     schedule:
       interval: weekly
     groups:
       prysm:
         patterns:
-          ["offchainlabs/prysm/beacon-chain", "offchainlabs/prysm/validator"]
+          ["ethpandaops/prysm-beacon-chain", "ethpandaops/prysm-validator"]
