@@ -407,16 +407,13 @@ func (round *scanRound) prepareExecution(ctx, check context.Context, members []b
 			return nil, err
 		}
 	}
-	// A frozen single message can use any of the three dispatcher methods.
-	call := scheduler.Prepared{To: round.cfg.Dispatcher, Data: tx.Data()}
-	messages, err := round.decodeCall(members[0].source, call)
-	if err != nil {
+	if err := round.bindIndexedCall(members[0].source, tx, intent.Messages); err != nil {
+		// Stop planning on a source mismatch. ErrBusy would allow a split.
+		if errors.Is(err, txmanager.ErrBusy) {
+			return nil, errors.New("dispatcher messages differ from selected source")
+		}
 		return nil, err
 	}
-	if !slices.Equal(intent.Messages, messageIDs(messages)) {
-		return nil, errors.New("dispatcher messages differ from selected source")
-	}
-	round.indexedMessages, round.indexedData = messages, tx.Data()
 	return round.authorizeExecution(check, round.view, round.permission, intent, tx)
 }
 

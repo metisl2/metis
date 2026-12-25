@@ -325,7 +325,7 @@ docker run -d --name metis-executor \
   run --config /config/service.json
 ```
 
-To enable E→M spending, initialize the working account once and append `--permission /config/permission.json` to the container command. Without permission the worker only observes the account.
+To enable E→M spending, initialize the working account once and append `--permission /config/permission.json` to the container command. Without permission the worker only observes the account. For [Prepared worker tasks](../../cmd/metis-executor/transactions.md), generate the execution call without `--gas-floor` or `--require-all`. Both options are available for self-funded delivery.
 
 For automatic publication, point `Proof.EvidenceWork` at the shared working directory. Keep the [T21 collector](da-settlement.md#native-registration-evidence) running. The Executor reads the canonical CL/EL pair for live coverage and independently verifies the native evidence for the permanent queue. See the [publication guide](../../cmd/metis-executor/publication.md) for restart and repair.
 

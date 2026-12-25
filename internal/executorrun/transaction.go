@@ -251,6 +251,24 @@ func (w *worker) decodeCall(source bridge.SourceDomain, call scheduler.Prepared)
 	return scheduler.DecodeBatch(w.batchMethod, source, w.cfg.EpochCapacity, w.cfg.Dispatcher, call)
 }
 
+// Only bind the indexed spending permission after checking the final calldata.
+// The original journal entry may have come from a Prepared task.
+func (w *worker) bindIndexedCall(source bridge.SourceDomain, tx *types.Transaction, expected []common.Hash) error {
+	if tx.To() == nil {
+		return errors.New("missing indexed dispatcher")
+	}
+	call := scheduler.Prepared{To: *tx.To(), Value: hexutil.Big(*tx.Value()), Data: tx.Data()}
+	messages, err := w.decodeCall(source, call)
+	if err != nil {
+		return err
+	}
+	if !slices.Equal(messageIDs(messages), expected) {
+		return fmt.Errorf("%w: indexed transaction differs from intent", txmanager.ErrBusy)
+	}
+	w.indexedMessages, w.indexedData = messages, tx.Data()
+	return nil
+}
+
 func messageIDs(msgs []bridge.Message) []common.Hash {
 	ids := make([]common.Hash, len(msgs))
 	for i, m := range msgs {
@@ -584,11 +602,9 @@ func (w *worker) authorizeExecution(ctx context.Context, view txmanager.View, p 
 	}
 	if p.Indexed {
 		// The bump may have regenerated proofs at a newer origin.
-		_, messages, e := w.decodeIndexedCall(old, intent.Messages)
-		if e != nil {
+		if e := w.bindIndexedCall(w.cfg.Source, old, intent.Messages); e != nil {
 			return nil, e
 		}
-		w.indexedMessages, w.indexedData = messages, old.Data()
 	}
 	w.recovery = txmanager.Replay
 	return old, w.authorize(ctx, view, intent, old)
@@ -819,7 +835,8 @@ func (w *worker) recordedMessages(tx *types.Transaction, expected []common.Hash)
 	if tx.To() == nil {
 		return nil, errors.New("missing recorded dispatcher")
 	}
-	messages, err := w.decodeCall(w.cfg.Source, scheduler.Prepared{To: *tx.To(), Value: hexutil.Big(*tx.Value()), Data: tx.Data()})
+	call := scheduler.Prepared{To: *tx.To(), Value: hexutil.Big(*tx.Value()), Data: tx.Data()}
+	messages, err := scheduler.DecodeRecordedBatch(w.batchMethod, &w.cfg, call)
 	if err != nil {
 		return nil, err
 	}

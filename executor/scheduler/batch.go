@@ -22,6 +22,16 @@ type Prepared struct {
 // Reconstruct every proposed root. Authentication against the remote state or
 // cache is performed by the Dispatcher during the mandatory pinned simulation.
 func DecodeBatch(method abi.Method, source bridge.SourceDomain, capacity uint64, dispatcher common.Address, call Prepared) ([]bridge.Message, error) {
+	return decodeBatch(method, source, capacity, dispatcher, call, false)
+}
+
+// DecodeRecordedBatch recovers positions for reconciliation only. Previously
+// signed strict requests still bind their original messages in the journal.
+func DecodeRecordedBatch(method abi.Method, cfg *Configuration, call Prepared) ([]bridge.Message, error) {
+	return decodeBatch(method, cfg.Source, cfg.EpochCapacity, cfg.Dispatcher, call, true)
+}
+
+func decodeBatch(method abi.Method, source bridge.SourceDomain, capacity uint64, dispatcher common.Address, call Prepared, recorded bool) ([]bridge.Message, error) {
 	if call.To != dispatcher || call.Value.ToInt().Sign() != 0 || source.Direction != bridge.EthereumToMetis || capacity == 0 || capacity > 1<<imt.Depth {
 		return nil, errors.New("invalid batch destination, source, capacity or value")
 	}
@@ -31,6 +41,9 @@ func DecodeBatch(method abi.Method, source bridge.SourceDomain, capacity uint64,
 	}
 	if b.GasFloor != 0 {
 		return nil, errors.New("executor requires original target gas")
+	}
+	if b.RequireAll && !recorded {
+		return nil, errors.New("executor requires ordinary delivery (requireAll=false)")
 	}
 	roots := map[uint64]common.Hash{}
 	var messages []bridge.Message

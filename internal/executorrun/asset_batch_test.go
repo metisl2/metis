@@ -150,6 +150,42 @@ func TestAssetBatchIdentity(t *testing.T) {
 	}
 }
 
+func TestPreparedBatchPolicy(t *testing.T) {
+	source, segment, ids, _ := assetEpoch(t, 3, 2)
+	batch, err := bridge.BuildBatch([]bridge.Segment{segment})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := scheduler.Configuration{Dispatcher: common.Address{42}, Source: source, EpochCapacity: segment.Root.Identity.EpochCapacity}
+	w := worker{cfg: cfg, batchMethod: bridge.ExecuteMessagesMethod()}
+	intent := txmanager.Intent{Messages: ids}
+	for _, tc := range []struct {
+		name       string
+		gasFloor   uint64
+		requireAll bool
+		rejection  string
+	}{
+		{name: "strict", requireAll: true, rejection: "requireAll=false"},
+		{name: "raised gas", gasFloor: 1, rejection: "original target gas"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			batch.GasFloor, batch.RequireAll = tc.gasFloor, tc.requireAll
+			data, err := batch.Calldata()
+			if err != nil {
+				t.Fatal(err)
+			}
+			task := scheduler.Task{Call: scheduler.Prepared{To: cfg.Dispatcher, Data: data}}
+			p := scheduler.Permission{Tasks: []scheduler.Task{task}}
+			tx := types.NewTx(&types.DynamicFeeTx{To: &cfg.Dispatcher, ChainID: source.TargetChainId, Data: data})
+			// A replacement can carry the same ordered IDs and exact permission
+			// bytes while changing how the Dispatcher treats a skipped member.
+			if _, err := w.permittedMessages(p, intent, tx); err == nil || !strings.Contains(err.Error(), tc.rejection) {
+				t.Fatalf("expected %q, got %v", tc.rejection, err)
+			}
+		})
+	}
+}
+
 // Seed just the published epoch, canonical bytes and tiles. The scheduler reads
 // these through the regular index and verifies each proof against the cached root.
 func assetEpochIndex(t *testing.T, segment bridge.Segment, tree *imt.Epoch) string {
@@ -301,6 +337,85 @@ func checkSignedAssetBatch(t *testing.T, w *worker, raw []byte, want []common.Ha
 	}
 }
 
+// A signature saved by an earlier worker still needs reconciliation. Changing
+// the permission to Indexed must not make the strict bytes eligible for replay.
+func checkStrictRecovery(t *testing.T, w *worker, view txmanager.View, permit scheduler.Permission, ids []common.Hash, payload []byte) {
+	t.Helper()
+	ctx := t.Context()
+	intent := txmanager.Intent{Purpose: purpose, ProtocolVersion: w.cfg.ProtocolVersion, Authorization: permit.Authorization, Messages: ids}
+	tx := types.NewTx(&types.DynamicFeeTx{
+		ChainID: w.cfg.Domain.ChainID, To: &w.cfg.Dispatcher, Data: permit.Tasks[0].Call.Data,
+		Gas: permit.GasLimit, GasTipCap: big.NewInt(params.GWei), GasFeeCap: big.NewInt(3 * params.GWei),
+	})
+	head, _, err := w.head(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	interrupted := errors.New("stop after strict signature")
+	submission := txmanager.Submission{
+		Manager: w.manager,
+		BeforeBroadcast: func(context.Context, *types.Transaction) (txmanager.View, error) {
+			return view, interrupted
+		},
+		Authorize: func(context.Context, txmanager.View, txmanager.Intent, *types.Transaction) (*txmanager.SpendingApproval, error) {
+			return w.checkBudget(ctx, head, permit, tx)
+		},
+	}
+	hash, err := submission.Submit(ctx, view, intent, tx, false)
+	if !errors.Is(err, interrupted) || hash == (common.Hash{}) {
+		t.Fatal("expected a durable signature before broadcast", err)
+	}
+	run := func(id string, action txmanager.Action, permission scheduler.Permission) error {
+		t.Helper()
+		w.permit = archiveWriter(t)("permission.json", permission)
+		op := txmanager.Operation{Action: action, Apply: true, ExpectedHash: hash, ID: id}
+		p, err := w.operationPermission(op)
+		if err != nil {
+			return err
+		}
+		return w.manager.Apply(op, p.Authorization, io.Discard, func(out io.Writer) error {
+			return w.runOperation(ctx, out, op, p)
+		})
+	}
+	if err := run("strict-replacement", txmanager.Replace, permit); err == nil || !strings.Contains(err.Error(), "requireAll=false") {
+		t.Fatal("expected strict replacement rejection", err)
+	}
+	indexed := permit
+	indexed.Indexed, indexed.Tasks = true, nil
+	w.cfg.MaxRetrySeconds = 1
+	w.cfg.Indexed = &scheduler.IndexConfig{Queue: t.TempDir(), RetrySeconds: 1}
+	if err := run("indexed-replay", txmanager.Replay, indexed); err == nil || !strings.Contains(err.Error(), "requireAll=false") {
+		t.Fatal("expected strict rebroadcast rejection", err)
+	}
+	record, err := w.manager.Record(0)
+	if err != nil || len(record.Versions) != 1 || record.Versions[0].Hash != hash || record.HasBroadcastAttempt() {
+		t.Fatal("recovery changed the saved signature or attempted a broadcast", err)
+	}
+	checkSignedAssetBatch(t, w, record.Versions[0].Raw, ids, payload)
+
+	// The operator can explicitly authorize ordinary delivery at the same nonce.
+	batch, err := bridge.BatchInputs(w.batchMethod, tx.Data())
+	if err != nil {
+		t.Fatal(err)
+	}
+	batch.RequireAll = false
+	permit.Tasks[0].Call.Data, err = batch.Calldata()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := run("ordinary-replacement", txmanager.Replace, permit); err != nil {
+		t.Fatal(err)
+	}
+	updated, err := w.manager.Record(0)
+	if err != nil || len(updated.Versions) != 2 || updated.Versions[0].Hash != hash || updated.Versions[1].Attempts != 1 {
+		t.Fatal("missing ordinary replacement or lost original signature", err)
+	}
+	replacement, err := updated.Versions[1].Request()
+	if err != nil || !bytes.Equal(replacement.Data(), permit.Tasks[0].Call.Data) {
+		t.Fatal("replacement differs from the authorized ordinary batch", err)
+	}
+}
+
 func TestBatchTransactionBytes(t *testing.T) {
 	// Measure the actual type-2 framing at this nonce and price. Both
 	// calldata lengths fit in 128 KiB, but only one leaves room to sign.
@@ -331,9 +446,11 @@ func TestAssetBatchSubmission(t *testing.T) {
 		count, limit, gas                 uint64
 		calldata, advanceAfter            uint64
 		manual, disableOdd, rejectAdvance bool
+		strict                            bool
 		want                              int
 	}{
 		{name: "manual restart", count: 2, manual: true, want: 2},
+		{name: "strict prepared", count: 2, manual: true, strict: true},
 		{name: "indexed restart", count: 2, limit: 2, want: 2},
 		// The shorter Envelope[] representation fits the original 257
 		// candidates under both earlier byte limits. A larger source still
@@ -426,7 +543,10 @@ func TestAssetBatchSubmission(t *testing.T) {
 				permit.GasLimit = tc.gas
 			}
 			if tc.manual {
-				data, err := bridge.EncodeBatch([]bridge.Segment{segment})
+				batch, err := bridge.BuildBatch([]bridge.Segment{segment})
+				check(err)
+				batch.RequireAll = tc.strict
+				data, err := batch.Calldata()
 				check(err)
 				permit.Tasks = []scheduler.Task{{Call: scheduler.Prepared{To: cfg.Dispatcher, Data: data}}}
 			} else {
@@ -452,12 +572,22 @@ func TestAssetBatchSubmission(t *testing.T) {
 				data, err := json.Marshal(permit)
 				check(err)
 				check(os.WriteFile(w.permit, data, 0600))
-				if stop {
+				if stop && !tc.strict {
 					w.beforeBroadcast = func(context.Context, *types.Transaction) (txmanager.View, error) { return view, interrupted }
 				}
 				var result error
 				if tc.manual {
 					result = w.prepared(ctx, m, view, 0)
+					if tc.strict {
+						if _, err := m.Record(0); !errors.Is(err, pebble.ErrNotFound) || signatures != 0 {
+							t.Fatalf("strict batch reserved or signed: signatures=%d journal=%v", signatures, err)
+						}
+						if result == nil || !strings.Contains(result.Error(), "requireAll=false") {
+							t.Fatal("expected strict delivery rejection", result)
+						}
+						checkStrictRecovery(t, &w, view, permit, ids, first.Payload)
+						return txmanager.Record{}
+					}
 				} else {
 					idx, err := indexer.OpenReadOnly(cfg.Indexed.Directory)
 					check(err)
@@ -525,7 +655,7 @@ func TestAssetBatchSubmission(t *testing.T) {
 			}
 			restart := tc.count == 2
 			rec := run(restart)
-			if tc.rejectAdvance {
+			if tc.rejectAdvance || tc.strict {
 				return
 			}
 			if restart {

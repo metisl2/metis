@@ -208,12 +208,9 @@ func (w *worker) runOperation(ctx context.Context, out io.Writer, op txmanager.O
 		}
 	}
 	if p.Indexed {
-		// Bind approval to the messages decoded from the final calldata.
-		_, messages, e := w.decodeIndexedCall(tx, r.Intent.Messages)
-		if e != nil {
-			return e
+		if err := w.bindIndexedCall(w.cfg.Source, tx, r.Intent.Messages); err != nil {
+			return err
 		}
-		w.indexedMessages, w.indexedData = messages, tx.Data()
 	}
 	if !op.Apply {
 		risk, e := m.Preview(ctx, metisFeeChain{w.client}, w.spendingQuote, w.workingKey().KeyID(), v, r.Intent, tx)
