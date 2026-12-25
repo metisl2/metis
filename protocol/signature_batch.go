@@ -77,11 +77,40 @@ func InitialAuthListCommitment(network common.Hash, version ProtocolVersion, sta
 
 // AppendAuthHeight commits the original obligation order at one height.
 func (r *ReplayRecord) AppendAuthHeight(prior common.Hash) (common.Hash, error) {
-	roots, err := r.AuthRoots()
+	auth, err := r.Obligations()
 	if err != nil {
 		return common.Hash{}, err
 	}
-	input := binary.BigEndian.AppendUint64(nil, r.Header.Height)
+	return auth.Append(prior)
+}
+
+// ReplayObligations keeps the two ordered lists together so dictionary checks,
+// parent linkage and the authorization fold can share one candidate opening.
+type ReplayObligations struct {
+	roles   []AuthStatement
+	reveals []KeyRevealAuthStatement
+}
+
+func (r *ReplayRecord) Obligations() (ReplayObligations, error) {
+	list, err := r.AuthStatements()
+	if err != nil {
+		return ReplayObligations{}, err
+	}
+	reveals, err := r.KeyRevealAuthStatements()
+	return ReplayObligations{list, reveals}, err
+}
+
+func (a ReplayObligations) BlockID() common.Hash {
+	return common.Hash(a.roles[len(a.roles)-1].ObjectID)
+}
+func (a ReplayObligations) Reveals() []KeyRevealAuthStatement { return a.reveals }
+
+func (a ReplayObligations) Append(prior common.Hash) (common.Hash, error) {
+	roots, err := a.roots()
+	if err != nil {
+		return common.Hash{}, err
+	}
+	input := binary.BigEndian.AppendUint64(nil, a.roles[0].Height)
 	input = append(input, byte(len(roots))) // #nosec G115 -- at most two ordinary signatures and MaxKeyRevealsPerCandidate PoPs.
 	for _, root := range roots {
 		input = append(input, root[:]...)
@@ -92,14 +121,15 @@ func (r *ReplayRecord) AppendAuthHeight(prior common.Hash) (common.Hash, error) 
 // AuthRoots keeps the winning Bid and Result first,
 // then appends the request-bound proof obligations in candidate order.
 func (r *ReplayRecord) AuthRoots() ([]common.Hash, error) {
-	list, err := r.AuthStatements()
+	auth, err := r.Obligations()
 	if err != nil {
 		return nil, err
 	}
-	reveals, err := r.KeyRevealAuthStatements()
-	if err != nil {
-		return nil, err
-	}
+	return auth.roots()
+}
+
+func (a ReplayObligations) roots() ([]common.Hash, error) {
+	list, reveals := a.roles, a.reveals
 	roots := make([]common.Hash, 0, len(list)+len(reveals))
 	for i := range list {
 		root, err := HashTreeRoot(&list[i])

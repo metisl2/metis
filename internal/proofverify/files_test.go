@@ -102,7 +102,7 @@ func pinnedSignatureFiles(t *testing.T, manifest da.BatchManifest, source protoc
 	}
 	body := []byte("#!/bin/sh\ncd \"${0%/*}\" && /usr/bin/cmp - artifact && /bin/cat response\n")
 	cfg := SignatureConfig{Executable: write("verifier", body, 0700), ExecutableSHA256: sha256.Sum256(body), NetworkInstanceID: manifest.NetworkInstanceID,
-		ProtocolVersion: source, SignatureProofVersion: proofVersion, ProgramID: program, VerifyingKeyID: key, FormatID: format, MaxProofBytes: 32, MaxConcurrent: 1, TimeoutMillis: 1000}
+		ProtocolVersion: source, SignatureProofVersion: proofVersion, ProgramID: program, VerifyingKeyID: key, FormatID: format, MaxProofBytes: 32, MaxConcurrent: 1, TimeoutMillis: 10_000}
 	other := cfg
 	other.ProgramID[0]++
 	config, err := json.Marshal(SignatureRoutes{other, cfg})

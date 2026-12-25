@@ -2236,6 +2236,7 @@ dependencies = [
  "alloy-sol-types",
  "anyhow",
  "ethereum_ssz",
+ "flate2",
  "metis-protocol",
  "ruzstd",
  "serde",
@@ -2272,9 +2273,11 @@ dependencies = [
  "metis-da-blob",
  "metis-da-fees",
  "metis-protocol",
+ "ml-dsa",
  "serde",
  "serde_json",
  "tar",
+ "tree_hash",
 ]
 
 [[package]]

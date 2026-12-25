@@ -18,6 +18,7 @@ import (
 	"github.com/klauspost/compress/zstd"
 
 	"github.com/metisl2/metis/internal/testarchive"
+	"github.com/metisl2/metis/internal/testda"
 	"github.com/metisl2/metis/protocol"
 )
 
@@ -43,14 +44,19 @@ func TestProvenReplayExpandedBudget(t *testing.T) {
 		padding := MaxBatchBytes - emptyCarrierOverhead - heights*(segmentRecordExtentBytes+base)
 		t.Run(fmt.Sprintf("%d-heights-%d-bytes", heights, MaxBatchBytes+extra), func(t *testing.T) {
 			var batch batchStream
+			var wires [][]byte
 			for i := range heights {
 				record := template
 				record.Open.ProtocolVersion = 1
-				record.Open.Parent.Time = batch.previousTime
-				record.Header.Time = batch.previousTime + 1
-				record.Open.OpenTime, record.Open.ExecutionTime, record.Header.ExecutionTime = record.Header.Time, record.Header.Time, record.Header.Time
+				record.Open.Parent = batch.previous.parent
+				start := record.Open.Parent.Time + 1
+				record.Open.OpenTime, record.Open.ExecutionTime, record.Header.ExecutionTime = start, start, start
+				record.Open.Pacing, record.Open.Attempt = 1, 1
+				record.Open.BidDeadline, record.Open.SelectionDeadline, record.Open.RevealWindow = start+2, start+3, 2
+				record.Selection.SignedTime, record.Selection.RevealDeadline = start+2, start+4
+				record.Decision.DecisionWindowStart, record.Header.Time = start+2, start+2
 				record.Header.Height, record.Open.Height = uint64(i+1), uint64(i+1)
-				record.Header.ParentID, record.Open.Parent.BlockID = batch.previous, batch.previous
+				record.Header.ParentID = record.Open.Parent.BlockID
 
 				size := padding / heights
 				if i == heights-1 {
@@ -58,16 +64,7 @@ func TestProvenReplayExpandedBudget(t *testing.T) {
 				}
 				record.OriginalInput = make([]byte, size)
 				record.Winner.Descriptor = protocol.DescribeObject(protocol.CandidateObject, protocol.NativeSSZ, record.OriginalInput)
-				id, err := record.Open.AuctionID()
-				if err != nil {
-					t.Fatal(err)
-				}
-				record.Winner.Bid.AuctionID = id
-				record.Winner.Bid.Payload = protocol.PayloadCommitment(protocol.Hash(id), record.Winner.Descriptor, nil)
-				record.Header.BodyRoot, err = record.BodyRoot()
-				if err != nil {
-					t.Fatal(err)
-				}
+				testda.RecommitRecord(t, &record)
 				raw, err := protocol.MarshalSSZ(&record)
 				if err != nil {
 					t.Fatal(err)
@@ -83,20 +80,18 @@ func TestProvenReplayExpandedBudget(t *testing.T) {
 					if err != nil {
 						t.Fatal(err)
 					}
-					value, err = protocol.MarshalSSZ(&inputs)
-					if err != nil {
-						t.Fatal(err)
-					}
 					if batch.segment.count > 0 {
 						if err := batch.seal(); err != nil {
 							t.Fatal(err)
 						}
 					}
-				}
-				if _, err := batch.append(value, true); err != nil {
+					if err := batch.segment.append(appendCompact(nil, &inputs, 0), true); err != nil {
+						t.Fatal(err)
+					}
+				} else if _, err := batch.commit(value, true); err != nil {
 					t.Fatal(err)
 				}
-				batch.records = append(batch.records, raw)
+				wires = append(wires, raw)
 			}
 			if batch.segment.count > 0 {
 				if err := batch.seal(); err != nil {
@@ -111,13 +106,13 @@ func TestProvenReplayExpandedBudget(t *testing.T) {
 				name := []string{"expanded-limit.bin", "expanded-overflow.bin"}[extra]
 				checkSegmentVector(t, name, frame)
 			}
-			m, err := replayManifest(batch.records, v1Schedule)
+			m, err := replayManifest(wires, v1Schedule)
 			if err != nil {
 				t.Fatal(err)
 			}
 			m.EncodedLength = uint64(len(frame))
 			matched, err := m.MatchPublication(t.Context(), v1Schedule, func(h uint64) (protocol.ReplayRecord, error) {
-				record, err := protocol.DecodeRecord(batch.records[h-1])
+				record, err := protocol.DecodeRecord(wires[h-1])
 				if err != nil {
 					return protocol.ReplayRecord{}, err
 				}
@@ -134,7 +129,7 @@ func TestProvenReplayExpandedBudget(t *testing.T) {
 			} else if err == nil || err.Error() != "batch expanded byte budget exceeded" {
 				t.Fatalf("one byte over expanded budget: %v", err)
 			} else {
-				checkOverflowSplit(t, batch.records)
+				checkOverflowSplit(t, wires)
 			}
 			if heights > 1024 {
 				// A complete settlement can exceed the standalone signature
@@ -170,7 +165,7 @@ func checkOverflowSplit(t *testing.T, records [][]byte) {
 		if err != nil || p.Manifest.StartHeight != span[0] || p.Manifest.EndHeight != span[1] || p.Manifest.ParentBlockID != parent.BlockID {
 			t.Fatalf("expected H%d–H%d, got H%d–H%d: %v", span[0], span[1], p.Manifest.StartHeight, p.Manifest.EndHeight, err)
 		}
-		parent = protocol.Head{H: span[1], Time: span[1], BlockID: p.Manifest.LastBlockID}
+		parent = protocol.Head{H: span[1], Time: span[1] * 3, BlockID: p.Manifest.LastBlockID}
 	}
 }
 
@@ -197,13 +192,15 @@ func TestSegmentBlob(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	frame := encoder.EncodeAll(raw, nil)
+	compact := appendCompact(nil, &replay, 0)
+	body := append(binary.LittleEndian.AppendUint32(nil, uint32(len(compact))), compact...)
+	frame := encoder.EncodeAll(body, nil)
 	if err := encoder.Close(); err != nil {
 		t.Fatal(err)
 	}
 	segment := binary.LittleEndian.AppendUint16(nil, 1)
 	segment = binary.LittleEndian.AppendUint32(segment, 1)
-	segment = binary.LittleEndian.AppendUint64(segment, uint64(len(raw)))
+	segment = binary.LittleEndian.AppendUint64(segment, uint64(len(body)))
 	segment = binary.LittleEndian.AppendUint64(segment, uint64(len(frame)))
 	segment = append(segment, frame...)
 	plain, _, err := BuildBatch([][]byte{record}, v1Schedule)
@@ -319,10 +316,7 @@ func TestMaximumRecoveryCarriers(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		encoded, err := protocol.MarshalSSZ(&replay)
-		if err != nil {
-			t.Fatal(err)
-		}
+		encoded := appendCompact(nil, &replay, 0)
 		var encoder segmentEncoder
 		if err = encoder.append(encoded, c.compress); err != nil {
 			t.Fatal(err)
@@ -357,11 +351,13 @@ func TestUncompressedRecordBudget(t *testing.T) {
 	if len(stream)-segmentHeaderSize > MaxSegmentBytes || total > MaxBatchBytes {
 		t.Fatal(total)
 	}
-	if err := visitSegments(stream, MaxBatchBytes-segmentStreamExtentBytes-dictionaryBytes, func(record []byte) error {
-		if len(record) != protocol.MaxRecordBytes {
-			t.Fatal(len(record))
-		}
-		return nil
+	if err := visitSegments(stream, MaxBatchBytes-segmentStreamExtentBytes-dictionaryBytes, func(body []byte, count uint32) error {
+		return visitSegmentRecords(body, count, func(record []byte) error {
+			if len(record) != protocol.MaxRecordBytes {
+				t.Fatal(len(record))
+			}
+			return nil
+		})
 	}); err != nil {
 		t.Fatal(err)
 	}

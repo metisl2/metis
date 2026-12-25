@@ -130,15 +130,52 @@ For an invalid KeyReveal ruling, retain the complete candidate bytes bound by th
 
 [Proven Replay](proven-replay.md) publishes the unsigned inputs. ReplayCommitment covers their canonical SSZ, and the Manifest carries AuthListCommitment. The independent Signature Proof arrives off-chain and final aggregation binds it to the historically authorized obligations. The publisher can freeze, archive and publish while the signature proof is pending.
 
+### 3.4 CompactRecord (DA Codec 1)
+
+Codec 1 has one Segment representation. Reconstruct §3.1 before hashing, storage, signing checks or State replay. The [machine specification](../../../spec/da-proven-replay.json) and [vectors](../../../spec/testvectors/da/compact.json) use `b` for one byte, `B` for 32 original bytes and `u` for an unsigned little-endian **eight-byte** integer. Times are absolute seconds. Square brackets denote exactly the conditions on the right.
+
+```text
+b tag
+[B network, u H, B parentID, u parentE, u parentTime,
+ B parentConsensusRoot, B parentExecutionHash]             first in Segment
+[B parentExecutionRoot]                                   first or previous NORMAL
+B validatorKeyID, u openTime, u executionTime, B publicationPlan,
+u maxCandidateBytes, B consensusRoot
+Auction (01 NORMAL, 02 NO_REVEAL, 03 INVALID_PAYLOAD):
+  u attempt, u sequencerIndex, u amountGwei, B sequencerKeyID, B bidExecutionHash
+  [u committedLength, B committedHash]                     02
+  u signedTime, u decisionWindowStart, u resultTime
+  [b predicate, [b faultIndex, b faultStage]]             03, inner only predicate 3
+Validator (05 NORMAL):
+  B executionHash, u resultTime
+tail                                                      all remaining bytes
+```
+
+Reject any other whole-byte tag. Let `f` be the prefix size, `c = f + len(tail)` and `replayBytes = inputOffset + len(tail)`. Sizes exclude the enclosing four-byte extent.
+
+| Tag | First | After NORMAL | After CL-only | SSZ inputOffset |
+| --- | ---: | ---: | ---: | ---: |
+| 01 | 417 | 265 | 233 | 804 |
+| 02 | 457 | 305 | 273 | 804 |
+| 03, predicate 1, 2, 4 or 5 | 418 | 266 | 234 | 804 |
+| 03, predicate 3 | 420 | 268 | 236 | 806 |
+| 05 | 345 | 193 | 161 | 522 |
+
+1. Each Segment starts independently. Require H ≥ 1 and set parent H to H−1 and parent BlockID to parentID. On subsequent records copy the network, increment the previous H and take its BlockID, time, CL root and execution hash. Advance E by one only after NORMAL. Inherit the parent execution root only after CL-only. Check the same links between Segments. State authenticates the first parent and every actual EL state root. A Blob or proof boundary leaves this state intact.
+2. Copy the network, H and execution time into both contexts. Select the supported rules **before** reconstructing the body, at each execution time under the approved schedule. Apply §5.1. V1 fixes pacing at one second and bounds MaxCandidateBytes to 1–8 MiB. Use checked arithmetic for every time, counter, size and conversion.
+3. Auction requires a positive Attempt and representable OpenTime + 8. Rebuild Open with bid and selection deadlines at +2 and +3 seconds; SignedTime lies in this closed interval. RevealWindow is two seconds. Preserve the original Selection, including RevealDeadline = SignedTime + 2. Require DecisionWindowStart equal to SignedTime or strictly later than RevealDeadline + 1. Require a representable start + 2 and a result at or after start, and at or after start + 2 for NO_REVEAL. Derive the NORMAL execution hash from the Bid. CL-only retains the parent execution hash and the separate original Bid declaration.
+4. NO_REVEAL has empty tail and carries the committed length and hash. Otherwise use the entire delivered tail to derive the candidate descriptor (type 1, native codec 1). Require length 1 through MaxCandidateBytes. Preserve even malformed predicate 1 bytes. Require canonical candidate SSZ in the other delivered cases. Only predicate 3 has Evidence selector 1: index below both 16 and the reveal count, stage 1–7. Other cases have selector 0; only INVALID has nonzero predicate. State establishes fault priority and the actual invalidity. Follow §3.3 for ordered obligations.
+5. Apply the [native derivations](../protocol/consensus.md#25-production-block-authentication-content-and-hash-no-loop-rules) in order: AuctionID from Open or Validator context tree root, Payload from this binding and descriptor, BidID and Selection for auctions, Decision, BodyRoot, Header, BlockID. Verify all omitted fields on the signed source. The SSZ header is 185 bytes; body offset 193, production offset 296 within the body, Evidence offset 313 within the auction. Compare source and restored unsigned SSZ byte for byte.
+
 ## 4. Segment, Compression, and Blob Packing
 
 ```text
-CanonicalReplayRecord[] → record-aligned segments
+CanonicalReplayRecord[] → Segment-local CompactRecord[] → record-aligned segments
 BatchStream = LE32(segment stream length) || segment stream || PublicKeyDictionary
 BatchStream → ordered blobs
 ```
 
-A Segment is a complete continuous Record without crossing over other Segments; Segment/Record can span across Blob boundaries. There are no independent Frame layers or compression contexts that cross across Batches. A Segment is an independent compression and decoding unit, while a Blob is merely the physical carrying unit of BatchStream; their boundaries are independent.
+A Segment contains one or more consecutive complete records. Each Segment starts a fresh compression context and a fresh coding predecessor. A Blob boundary may fall inside the header, compressed frame, record or dictionary. It has no effect on either context.
 
 ```rust
 struct SegmentHeader {
@@ -148,15 +185,16 @@ struct SegmentHeader {
     encoded_length: u64,
 }
 // Segment = canonical header || encoded record stream
-// Record stream = repeated canonical bounded record_length || record_bytes
-// Integer order, width and height, fixed encoding of Header is defined by the DA codec version
+// Record stream = repeated LE32(compact_length) || CompactRecord
 ```
 
-Zstandard + NONE is a candidate implementation baseline (Go/Rust versions, windowing, acceptable frame subset, dictionary disabled, compression level and maximum decompression limit are pending confirmation). The compressed output does not need to be unique; the decoded result must be unique. There are no cross-Segment dictionaries or states. NONE requires the declared length to match the actual length. If Zstd cannot meet the real Guest proofing budget, a lighter algorithm should be selected before activation, and the corresponding codec version should be registered. The Host decompression results cannot replace Guest validation.
+The development Builder uses single-threaded Zstandard at `SpeedBestCompression` with a 16 MiB window when compression is enabled. The exact compressed bytes belong to the frozen publication. Other conforming encoders can produce different frames for the same plain body. The Guest must decode and validate the actual frame independently. Its resource budget remains a production gate.
 
-The development Segment header is 22 bytes. It encodes the codec (LE16), Record count (LE32), expanded length (LE64), and encoded length (LE64) in that order. The expanded body contains exactly that many records, each as LE32(byte length) followed by its canonical bytes. Each signed or unsigned record is limited to 12 MiB. The maximum expansion size for Segment is 16 MiB, while both the Batch encoding and expansion have a limit of 31.75 MiB. Codec 0 carries the raw record stream. Codec 1 carries exactly one Zstd frame with no dictionary. When compression is enabled, the Builder selects Zstd only if it is smaller than the raw stream. The recovery end checks boundary, tail padding, ordered KZG commitment, true parent tail, and ReplayCommitment within the batch. [Recovery Acceptance](../../plans/m5.md#replay-da-release-and-independent-recovery)
+The 22-byte header carries codecID (LE16), positive count (LE32), compact body size q (LE64) and encoded size e (LE64). The body contains exactly count repetitions of `LE32(c) || CompactRecord`. CodecID 0 carries those bytes directly (q=e). CodecID 1 carries one complete Zstd frame. Reject dictionary ID flags even for ID zero, reserved bits, windows over 16 MiB, skippable or concatenated frames, trailing bytes and truncation. Verify any declared content size and checksum and require exactly q output bytes. The Builder uses Zstd only when strictly shorter. Receivers accept any conforming frame.
 
-Both byte budgets charge the four-byte segment stream extent and the complete uncompressed [public-key dictionary](proven-replay.md#publication-and-proof-inputs). The encoded budget also charges each segment header and encoded body. The expanded budget adds each segment's uncompressed record stream, including each four-byte record length. The receiver checks the remaining budget before decompressing each segment. Signed records and proof resources have independent retention and admission requirements.
+Charge `q = Σ(4+c)` and `r = Σ(4+replayBytes)` separately, each positive and at most 16 MiB per Segment. Signed and canonical unsigned records are each limited to 12 MiB. Let d include the count and all uncompressed [dictionary](proven-replay.md#publication-and-proof-inputs) entries. Independently require `L = 4 + Σ(22+e) + d`, `Q = 4 + Σq + d` and `R = 4 + Σr + d` each at most 33,292,288 bytes. Smaller local expansion limits constrain Q and R together.
+
+Check L, extent, dictionary and remaining Q before decompressing. Preflight each entire Segment by walking the bounded lengths, preceding Kind, tag and conditional predicate. Verify prefix and tail extents, replayBytes, count, exact exhaustion, r and remaining R before decoding candidates, hashing or delivering **any** record from that Segment. Earlier callbacks must remain provisional until all final checks succeed.
 
 The normal construction of DA Tool employs Segment-local Streaming Compression: each newly accepted complete Record (including the specified length prefix) is written incrementally in H order to the same active Segment Encoder, with its compression context preserved while waiting for subsequent Records; existing inputs are not re-compressed, flushed, or the Encoder is reset due to polling, arrival of new Records, or reaching the Blob capacity limit. This compression stream is only terminated upon Segment sealing, and necessary intermediate flushes are considered local optimizations that must be factored into the compression ratio and resource costs; the length after flushing shall not be regarded as the exact length of the terminated compression stream. When using Zstd, each Segment contains only one complete Frame that conforms to the codec specification; NONE simply appends to the standard Record stream. The Header of an active Segment can be temporarily stored or reserved for backfilling, and upon sealing, a standard Header is generated based on the actual `record_count`, `uncompressed_length`, `encoded_length`, and final `codec_id`, after which the complete Segment is appended to BatchStream. Unsealed outputs are merely local temporary data. If the codec version allows both Zstd and NONE, a valid Codec can be selected according to §7.1.1 at the time of Segment sealing; the Codec selection does not alter the standard Record stream, nor is it required that Decoders/Guests verify whether the compression is efficient or reproduce the Encoder’s selection process.
 
@@ -239,6 +277,8 @@ Check `1 <= EncodedLength <= 31.75 MiB` before deriving `1 <= N <= 256`. Build o
 
 ### 5.2 Batch-local Rolling Accumulator
 
+`RecordLength` below is BE32(replayBytes) from §3.4. Only the carrier uses LE32(c). The auxiliary record-stream digest uses LE32(replayBytes) followed by reconstructed SSZ.
+
 ```text
 A0 = Keccak256(DOMAIN_INIT || NetworkInstanceID || StartHeight || EndHeight || ParentBlockID)
 RecordHash_i = Keccak256(DOMAIN_RECORD || Height_i || RecordLength_i || CanonicalReplayRecord_i)
@@ -313,20 +353,22 @@ Starting with the locally reconstructable `BuildCursor`, the Batch is divided ac
 
 #### 7.1.1 Incremental Batch Builder
 
+Compare the source declaration to VersionAt first. Close the existing Batch on a change before requiring local support or inspecting enrollment for the new version. Charge R including each newly referenced key once. If r forces a seal, check the previous exact soft target before accepting the candidate. Select the new prefix after this decision. Reserve the active NONE body and header plus sealed bytes, extent and complete dictionary. Since each record saves at least 177 bytes and each nonempty Segment costs 22 header bytes, this bound is at most R minus 155 bytes per record. Retain the explicit reservation and final Blob checks. A restart must include the entire durable prefix, preserving its deadline.
+
 ```text
 Collecting: sealed segments + at most one active segment
     -> SealSegment: finish encoder, select codec, validate lengths, finalize header
-    -> DecideBatch: exact length of sealed Segment stream
+    -> DecideBatch: exact BatchStream length including extent and dictionary
     -> Collecting (next segment) or FinalizeBatch
     -> Prepared: complete immutable Manifest / Blob / Accumulator
     -> Archived -> Publication (§7.2, §14.2)
 ```
 
 - **Acceptance and continuity.** For each height verify the installed record, actual parent and child identities, historical protocol version and remaining resource budget (§15.2). Retain the start and end heights, parent and last BlockIDs, sealed segments, byte and record counts and recoverable preimages (§14.1 and §14.2). Advance the durable cursor only after successful encoding and persistence. Compress each record at most once during normal collection. Seal the current batch before the first record of a different version. Preserve the applicable codec and route for all frozen work.
-- **Segment SealSegment**: Triggered by local Segment target, soft capacity estimation-based precise length check, protocol hard limits, Batch sealing, or a protocol upgrade, to end the active compression stream at the full Record boundary. After obtaining the actual length including the full Frame end overhead, the codec selected within the approved codec version is determined, and a complete Segment is generated according to §4. The precise BatchStream length is updated; the next Segment uses a separate Encoder and does not share the dictionary or state of the previous Segment. Sealing a non-empty Segment does not equate to sealing a Batch, and the selected codec and the complete bytes remain unchanged from the normal build path. The durable, recoverable specification Record stream is preserved to support NONE rollback and fault recovery. It is prohibited to simulate Encoder rollback, truncate Records, or produce unfinished compression Frames by truncating the compressed output.
-- **Codec Selection and Fallback**: If both Codecs are available and a complete Zstd candidate has been generated, compare its length (including the Header) with the NONE encapsulation length. When choosing either Codec, all hard constraints of the current Batch and remaining resources (§15.2) must be checked. If Zstd exceeds the acceptance budget, does not meet the acceptable Frame subset, or exceeds the decompression resource limits, if NONE is valid under the current codec version and meets all hard constraints, NONE will be used. When using the NONE budget, compression can be stopped after reaching the local temporary compression output limit, and NONE can be completed directly from the specification Record stream without re-compression. If Zstd is greater than or equal to NONE, and NONE meets all hard constraints, NONE is prioritized by default, unless there are other benefits supported by actual testing. If Zstd only slightly reduces encoding, and both options have no impact on the actual number of Blobs for the collected data, NONE can be chosen based on the measured Guest decompression/verification costs, Blob publishing costs, and local operation costs. This local cost comparison does not guarantee the same number of Blobs after additional additions, and there is no requirement to predict the global optimum or search for Codec combinations covering all Segments. Any cost choice must not change the accepted Record, budget guarantee, or skip resource verification; sealed Segments will not be re-compressed due to changes in subsequent costs.
+- **SealSegment.** Finish the active encoder at a complete record boundary for a size check, hard limit, version boundary or Batch finalization. Include the frame end overhead in the actual length. Keep the sealed bytes fixed and start the next Segment with a fresh coding predecessor and compression context. Preserve the Batch dictionary, historical continuity checks and canonical byte count. Retain the installed source for restart. Never truncate a record or a compressed frame.
+- **Codec selection.** The Go Builder retains the compact plain body while compressing. With compression enabled, choose the completed Zstd frame only if it is strictly shorter than that body. Both encodings have the same 22-byte header cost. Use NONE on ties, on expansion or when compression is disabled. Enforce §4 and §15.2 for the selected bytes. An encoder or verification error stops preparation. Receivers independently validate the actual codec and bytes without comparing compression ratios.
 - **Blob Utilization and Two-Tier Capacity Management.** Each Blob has an effective capacity of `C = 130048` bytes. Set the local soft target using the capacity of a whole number of Blobs and an allowed amount of unused capacity in the last Blob. The Hard Capacity Budget ensures valid admission and final encoding (§15.2). The Soft Capacity Estimate guides Segment sealing and Batch utilization decisions. A sealed Segment's length is known exactly. An active Segment's emitted length excludes some internal buffering and finalization overhead. Combine it with raw input size, historical compression ratios, and measured finalization overhead to estimate its final length. This estimate provides neither an exact length nor a safe upper bound. During normal waits, avoid repeating full compression, Close/Reset, or forced Flush at every H. There is no requirement to roll back the compressor to meet a soft target. A Batch may exceed the soft target within the protocol's hard limits.
-- **Precise Decision (DecideBatch)**: SealSegment can be triggered when the soft estimate approaches the local capacity target, rather than directly deciding FinalizeBatch based on the estimate. Only when there are no active segments and the batch is non-empty, the actual total length `L` of the fully sealed segments is used to calculate `N = ceil(L / C)` and the tail waste `W = N * C - L` (using safe integer operations) as the basis for the final decision based on the soft target. If the local target and tail tolerance are met, FinalizeBatch is prioritized; if sealing results in the batch spanning a new blob and the tail waste is significant (e.g., estimated at 780,000 bytes but actual at 780,289 bytes), and provided the remaining hard resources, number of segments, and wait budget allow it without other mandatory sealing conditions, waiting continues or the next segment is started to fill the remaining space. The sealed segments are not re-compressed, nor is the blob padded between segments. The hard budget is checked again only before actually accepting the next complete record; if not acceptable, it is handled according to the following hard limit rules. The soft target does not require detecting the exact length for each record, nor does it guarantee hitting an integer blob capacity or the globally optimal compression ratio; segment sealing frequency and compression context loss are included in performance measurements.
+- **Precise decision (DecideBatch).** An estimate can trigger sealing. Once all Segments of a nonempty Batch are sealed, use the complete `L` from §4, including the extent and current dictionary. Calculate `N = ceil(L / C)` and tail waste `W = N * C - L` with checked arithmetic. Finalize when the soft target and tail tolerance are met. Otherwise continue collecting within the hard limits and deadline. Keep sealed Segments unchanged and leave no padding between them. Measure sealing frequency and compression loss at Segment boundaries.
 
 The Go Builder uses a fixed **six-Blob soft target** in both online and offline collection. It starts checking the active Segment near `6 × 130,048 − 16,256 = 764,032` bytes. After sealing, count the extent, all Segment headers and payloads and the entire public-key dictionary. Finalize on size only when at least six Blobs are occupied and the last has at most 16,256 unused bytes. An exact multiple of Blob capacity has no waste. For example, a Record taking the stream directly to 780,289 bytes occupies one byte in Blob seven. Continue filling that Blob, subject to the mandatory limits below. If admitting another Record requires closing a Segment, check the sealed size before adding the new Record or its dictionary entries. On restart, replay the entire durable prefix before allowing a soft cut. Publisher transaction grouping is independent of this target.
 
@@ -336,6 +378,8 @@ The development encoder estimates its active frame from bytes already emitted, i
 - **Batch Finalization**: Seal the last non-empty Segment, perform hard limits, specification decoding, continuous H and header identity verification on the actual complete BatchStream, then perform unified packing according to §4. Only fill in zeros at the end of BatchStream. The number of Blobs is calculated based on the exact `encoded_length`, without additional Blobs being added for each Segment. Generate KZG Commitment, Versioned Hash, Sidecar, and Manifest/BatchID. `A0` includes the final EndHeight (§5.2), so incremental caching is possible during collection. `RecordHash_i` can be used, but the temporary Accumulator with an undetermined EndHeight must not be treated as the final ReplayCommitment. After freezing the range, the cached RecordHash can be folded in accordance with the specification A0 (or recalculated from the specification Record), without requiring recompression. All final products are independently verified, and the Prepared frozen record is atomically persisted, updating the local continuous task coverage (§7.1.2, §14.2). A Batch that is not sealed or an individual Blob that is only partially filled cannot be broadcast as a formal Publication, nor can it be considered as a frozen proof task input.
 
 The above build, caching, soft targets, and waiting strategies are local engineering rules of the DA Tool, and do not add any Wire fields or new consensus validity conditions. The specification Decoder/Guest still validates the final bytes and the complete Batch according to §3–6, without requiring the reproduction of the specific compression process of the Encoder.
+
+The archive records the collection's compression setting privately at freeze. A normal retry reuses the original bytes. To repair a missing or damaged artifact, rebuild the original interval separately from the active collection using the retained signed source and original setting. Require the identical Manifest, BatchID, ordered full-Blob commitments and pinned input identities before publishing the repair atomically. Preserve `PreparedAt`. A different valid signature cannot replace the pinned sidecar. Missing source data, released inputs or a mismatch prevent repair. Replanning under §7.1.2 preserves the original task and outstanding duties.
 
 #### 7.1.2 Local Build Cursor and Asynchronous Scheduling
 

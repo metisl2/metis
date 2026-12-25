@@ -106,7 +106,7 @@ func TestSelectionAndCloseAreExclusive(t *testing.T) {
 		}
 		r := protocol.Record{Open: o}
 		r.Winner.Bid.AuctionID = id
-		r.Selection, err = selection(&o, &r.Winner.Bid, 7)
+		r.Selection, err = o.SelectBid(&r.Winner.Bid, 7)
 		if err != nil {
 			t.Fatal(err)
 		}

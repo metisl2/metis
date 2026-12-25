@@ -25,6 +25,41 @@ type Open struct {
 	MaxCandidateBytes                                                                              uint64
 }
 
+const (
+	BidWindowSeconds       = 2
+	SelectionWindowSeconds = 1
+	revealWindowSeconds    = 2
+	ResultPacingSeconds    = 1
+)
+
+var ErrOpenTime = errors.New("invalid Open height or time")
+
+func (c BuildContext) AuctionOpen(attempt uint64) (Open, error) {
+	if attempt == 0 || c.OpenTime > math.MaxUint64-8 {
+		return Open{}, ErrOpenTime
+	}
+	return Open{ValidatorKeyID: c.ValidatorKeyID, NetworkInstanceID: c.NetworkInstanceID, ProtocolVersion: c.ProtocolVersion,
+		Parent: c.Parent, Height: c.Height, Attempt: attempt, OpenTime: c.OpenTime, ExecutionTime: c.ExecutionTime,
+		BidDeadline: c.OpenTime + BidWindowSeconds, SelectionDeadline: c.OpenTime + BidWindowSeconds + SelectionWindowSeconds,
+		RevealWindow: revealWindowSeconds, Pacing: c.Pacing, PublicationPlan: c.PublicationPlan, MaxCandidateBytes: c.MaxCandidateBytes}, nil
+}
+
+func (o *Open) SelectBid(bid *Bid, now uint64) (Selection, error) {
+	selection, _, err := o.selectBid(bid, now)
+	return selection, err
+}
+
+func (o *Open) selectBid(bid *Bid, now uint64) (Selection, common.Hash, error) {
+	if now < o.BidDeadline || now > o.SelectionDeadline || now > math.MaxUint64-o.RevealWindow {
+		return Selection{}, common.Hash{}, errors.New("selection outside deadline")
+	}
+	root, err := HashTreeRoot(bid)
+	if err != nil {
+		return Selection{}, common.Hash{}, err
+	}
+	return Selection{AuctionID: bid.AuctionID, WinningBid: bidID(root), SignedTime: now, RevealDeadline: now + o.RevealWindow}, root, nil
+}
+
 // Quote is local to a bidding attempt. Only CandidateInput is delivered.
 type Quote struct {
 	BidGwei uint64
@@ -121,21 +156,22 @@ type DeliveryAuthorization struct {
 }
 
 func (s *Selection) SelectionID() (common.Hash, error) {
-	return auctionObjectID("METIS_SELECTION_ID", s)
-}
-
-func (b *Bid) BidID() (common.Hash, error) {
-	return auctionObjectID("METIS_BID_ID", b)
-}
-
-// Both objects include AuctionID, which binds the network, protocol version, parent and attempt.
-func auctionObjectID[T Bid | Selection](domain string, object *T) (common.Hash, error) {
-	root, err := HashTreeRoot(object)
+	root, err := HashTreeRoot(s)
 	if err != nil {
 		return common.Hash{}, err
 	}
-	return domainID(domain, root[:]), nil
+	return domainID("METIS_SELECTION_ID", root[:]), nil
 }
+
+func (b *Bid) BidID() (common.Hash, error) {
+	root, err := HashTreeRoot(b)
+	if err != nil {
+		return common.Hash{}, err
+	}
+	return bidID(root), nil
+}
+
+func bidID(root common.Hash) common.Hash { return domainID("METIS_BID_ID", root[:]) }
 
 // AuctionRecord carries the original validator signatures during an active auction.
 type AuctionRecord struct {

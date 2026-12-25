@@ -9,6 +9,6 @@
   "parentBlockId": "0x05e56975d08ec9c08db613f3e30e265a1cfb45bf0c439749484c05141e67a938",
   "lastBlockId": "0x00aa484cd8573a16ac9589bd36ab69b1b21d922cfdc4282367b8489e96f59aa0",
   "replayCommitment": "0xd76a6169d7140e893738f2abcb1c9d9c4593dec37ca41525a3f3d59be1abca87",
-  "encodedLength": 196874,
-  "blobHashesRoot": "0xd0bad4d4f610bba216f6a37263476aa756b59afae6a2039e8d3f3a250ddfc077"
+  "encodedLength": 196100,
+  "blobHashesRoot": "0xd0d7cb80cece7facc9b1ee82515c2f9bbdc6daa28e22e4c8e263b651cc4a7a0d"
 }

@@ -351,6 +351,37 @@ pub struct ReplayInputs {
     pub original_input: CandidateBytes,
 }
 
+/// Derived in one pass from the original candidate and the transmitted fields.
+/// Full SSZ inputs use the separate verification path and retain their commitments.
+pub struct ReconstructedReplay {
+    inputs: ReplayInputs,
+    roles: Vec<AuthStatement>,
+    reveals: Vec<KeyRevealAuthStatement>,
+}
+
+impl ReconstructedReplay {
+    pub fn inputs(&self) -> &ReplayInputs {
+        &self.inputs
+    }
+    pub fn into_inputs(self) -> ReplayInputs {
+        self.inputs
+    }
+    pub fn block_id(&self) -> Root {
+        self.roles[self.roles.len() - 1].object_id
+    }
+    pub fn reveal_keys(&self) -> impl Iterator<Item = (u16, Root)> + '_ {
+        self.reveals.iter().map(|r| (r.algorithm, r.context.key_id))
+    }
+    pub fn auth_roots(&self) -> Vec<Root> {
+        use tree_hash::TreeHash;
+        self.roles
+            .iter()
+            .map(|r| r.tree_hash_root().0)
+            .chain(self.reveals.iter().map(|r| r.tree_hash_root().0))
+            .collect()
+    }
+}
+
 pub struct ReplayIdentity<'a> {
     pub schedule: crate::ReplaySchedule<'a>,
     pub parent_execution_time: u64,
@@ -416,6 +447,105 @@ pub fn execution_time(parent_el_time: u64, open_time: u64) -> anyhow::Result<u64
 }
 
 impl ReplayInputs {
+    /// Fill fields omitted by the DA projection. Derive all identities locally;
+    /// callers supply only retained fields and the selected schedule.
+    pub fn reconstruct(
+        mut self,
+        schedule: crate::ReplaySchedule<'_>,
+    ) -> anyhow::Result<ReconstructedReplay> {
+        use anyhow::{Context, ensure};
+        use tree_hash::TreeHash;
+        self.verify_scheduled_time(schedule)?;
+        self.body.key_reveal_fault()?;
+        let c = &self.body.context;
+        let h = &mut self.header;
+        ensure!(
+            c.height.checked_sub(1) == Some(c.parent.h)
+                && h.height == c.height
+                && h.network_instance_id == c.network_instance_id
+                && h.parent_id == c.parent.block_id
+                && c.pacing == 1
+                && (MIN_CANDIDATE_BYTES..=MAX_CANDIDATE_BYTES).contains(&c.max_candidate_bytes),
+            "invalid compact context"
+        );
+        ensure!(
+            (h.kind == 2) == self.original_input.is_empty()
+                && self.original_input.len() as u64 <= c.max_candidate_bytes,
+            "invalid delivery length"
+        );
+        let mut bid_identity = None;
+        let payload = match &mut self.body.production {
+            Production::Validator(v) => {
+                ensure!(h.kind == 1, "validator may only produce NORMAL");
+                v.payload = crate::payload::payload_commitment(
+                    crate::Hash(c.tree_hash_root().0),
+                    ObjectDescriptor::new(1, 1, &self.original_input),
+                    &[],
+                )
+                .0;
+                v.payload
+            }
+            Production::Auction(a) => {
+                ensure!(
+                    a.attempt != 0 && c.open_time.checked_add(8).is_some(),
+                    "invalid frozen Open context"
+                );
+                a.bid_deadline = c.open_time + 2;
+                a.selection_deadline = c.open_time + 3;
+                a.reveal_window = 2;
+                let signed = a.selection.signed_time;
+                ensure!(
+                    (a.bid_deadline..=a.selection_deadline).contains(&signed),
+                    "invalid selection window"
+                );
+                a.selection.reveal_deadline = signed
+                    .checked_add(a.reveal_window)
+                    .context("reveal overflow")?;
+                let end = decision_deadline(
+                    signed,
+                    a.selection.reveal_deadline,
+                    a.reveal_window,
+                    a.decision_window_start,
+                )?;
+                ensure!(
+                    h.time >= a.decision_window_start && (h.kind != 2 || h.time >= end),
+                    "premature auction result"
+                );
+                if h.kind != 2 {
+                    a.descriptor = ObjectDescriptor::new(1, 1, &self.original_input);
+                }
+                ensure!(
+                    a.descriptor.object_type == 1
+                        && a.descriptor.codec_version == 1
+                        && (1..=c.max_candidate_bytes).contains(&a.descriptor.original_length),
+                    "invalid candidate descriptor"
+                );
+                let id = a.open(c).auction_id();
+                a.bid.auction_id = id.0;
+                a.bid.payload = crate::payload::payload_commitment(id, a.descriptor, &[]).0;
+                let root = a.bid.tree_hash_root().0;
+                let bid_id = auction_id_for(b"METIS_BID_ID", root);
+                bid_identity = Some((root, bid_id));
+                a.selection.auction_id = id.0;
+                a.selection.winning_bid = bid_id;
+                h.execution_hash = if h.kind == 1 {
+                    a.bid.execution_hash
+                } else {
+                    c.parent.execution_hash
+                };
+                a.bid.payload
+            }
+        };
+        h.body_root = self.body.root();
+        let reveals = self.reveal_inputs(payload)?;
+        let roles = self.role_inputs(bid_identity);
+        Ok(ReconstructedReplay {
+            inputs: self,
+            roles,
+            reveals,
+        })
+    }
+
     /// Minimum framing for a Validator record, excluding candidate bytes.
     pub fn minimum_ssz_bytes() -> usize {
         use ssz::Encode;
@@ -567,11 +697,14 @@ impl ReplayInputs {
     }
 
     pub(crate) fn key_reveal_auth_inputs(&self) -> anyhow::Result<Vec<KeyRevealAuthStatement>> {
+        self.reveal_inputs(self.check_payload()?)
+    }
+
+    fn reveal_inputs(&self, payload: Root) -> anyhow::Result<Vec<KeyRevealAuthStatement>> {
         use crate::key_reveal::{KeyRevealFaultStage, KeyRevealOutcome};
         use anyhow::{anyhow, ensure};
         use ssz::{Decode, Encode};
 
-        let payload = self.check_payload()?;
         match (self.header.kind, self.body.predicate()) {
             (2, 0) if self.original_input.is_empty() => return Ok(Vec::new()),
             (3, INVALID_CANDIDATE_SSZ) => return Ok(Vec::new()),
@@ -655,6 +788,14 @@ impl ReplayInputs {
     }
 
     pub(crate) fn auth_statements(&self) -> anyhow::Result<Vec<AuthStatement>> {
+        use tree_hash::TreeHash;
+        Ok(self.role_inputs(self.body.auction().map(|a| {
+            let root = a.bid.tree_hash_root().0;
+            (root, auction_id_for(b"METIS_BID_ID", root))
+        })))
+    }
+
+    fn role_inputs(&self, bid_identity: Option<(Root, Root)>) -> Vec<AuthStatement> {
         use crate::{Hash, HeaderRoot, derive_block_id};
         use tree_hash::TreeHash;
         let o = &self.body.context;
@@ -679,15 +820,15 @@ impl ReplayInputs {
             })
         };
         let key = o.validator_key_id;
-        if let Some(auction) = self.body.auction() {
+        if let (Some(auction), Some((root, id))) = (self.body.auction(), bid_identity) {
             let bid = &auction.bid;
             add(
                 BID_SIGNING,
                 b"METIS_BID_SIGN",
                 bid.sequencer_index,
                 bid.sequencer_key_id,
-                bid.id(),
-                bid.tree_hash_root().0,
+                id,
+                root,
             );
         }
         let header = self.header.tree_hash_root().0;
@@ -699,7 +840,7 @@ impl ReplayInputs {
             derive_block_id(HeaderRoot(Hash(header))).0.0,
             header,
         );
-        Ok(statements)
+        statements
     }
 }
 

@@ -452,9 +452,29 @@ impl RangeReplay {
         requests: &[Bytes],
         history: Option<&serde_json::Value>,
     ) -> Result<Option<super::normal::Public>> {
+        self.advance_signed(
+            ReplaySchedule::client(self.instance),
+            raw,
+            witness,
+            header,
+            requests,
+            history,
+        )
+    }
+
+    /// Reuse the exact schedule authenticated for DA and the signature journal.
+    pub fn advance_signed(
+        &mut self,
+        schedule: ReplaySchedule<'_>,
+        raw: &[u8],
+        witness: &[u8],
+        header: &[u8],
+        requests: &[Bytes],
+        history: Option<&serde_json::Value>,
+    ) -> Result<Option<super::normal::Public>> {
         let signed = ReplayRecord::decode_canonical(raw)?;
         let (public, _) = self.advance_inputs(
-            ReplaySchedule::client(self.instance),
+            schedule,
             signed.replay_inputs(),
             Evidence::Signed(&signed),
             witness,

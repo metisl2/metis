@@ -344,7 +344,7 @@ func (n *Auction) signOpen(ctx context.Context, clock Clock, s *rolesigner.Signe
 		if buildErr != nil {
 			return o, nil, buildErr
 		}
-		o, err = AuctionOpen(c, attempt)
+		o, err = c.AuctionOpen(attempt)
 		if err != nil {
 			return
 		}
@@ -416,7 +416,7 @@ func (n *Auction) Produce(ctx context.Context, clock Clock, validator *rolesigne
 			}
 			return raw, err
 		}
-		o, err := AuctionOpen(c, attempt)
+		o, err := c.AuctionOpen(attempt)
 		if err != nil {
 			return nil, err
 		}

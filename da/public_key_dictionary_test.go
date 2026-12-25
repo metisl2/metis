@@ -89,25 +89,30 @@ func TestPublicKeyDictionary(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		keys, delta, err := PublicKeyDictionary(nil).additions(signed, &input, v1Schedule.Rules(1).Enrollment)
+		refs, err := input.KeyRevealAuthStatements()
+		if err != nil {
+			t.Fatal(err)
+		}
+		keys, delta, err := PublicKeyDictionary(nil).additions(signed, refs, v1Schedule.Rules(1).Enrollment)
 		if err != nil || len(keys) == 0 || delta != len(keys)*entry {
 			t.Fatal("new Batch key cost", delta, err)
 		}
-		_, again, err := keys.additions(signed, &input, v1Schedule.Rules(1).Enrollment)
+		_, again, err := keys.additions(signed, refs, v1Schedule.Rules(1).Enrollment)
 		if err != nil || again != 0 {
 			t.Fatal("duplicate key cost", again, err)
 		}
 		for _, encodedBudget := range []bool{true, false} {
 			for extra := range 2 {
-				b := batchStream{previous: signed.Header.ParentID, previousTime: signed.Open.Parent.Time}
+				b := batchStream{previous: replayLink{parent: signed.Open.Parent}}
 				available := MaxBatchBytes - emptyCarrierOverhead - delta - segmentRecordExtentBytes - len(encoded)
 				if encodedBudget {
+					available += len(encoded) - len(appendCompact(nil, &input, 0))
 					b.stream = make([]byte, available-segmentHeaderSize+extra)
 				} else {
 					b.total = available + extra
 				}
 				admitted, err := b.admit(signed.Header.Height, wire, v1Schedule, false)
-				if err != nil || (admitted != nil) != (extra == 0) {
+				if (err != nil) != (encodedBudget && extra == 1) || (admitted != nil) != (extra == 0) {
 					t.Fatalf("encoded=%t extra=%d admission: %v", encodedBudget, extra, err)
 				}
 				if extra > 0 && len(b.keys) != 0 {

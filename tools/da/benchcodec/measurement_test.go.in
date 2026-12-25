@@ -1,0 +1,431 @@
+// Copy into da/ in each checkout. Only the checkout's own codec handles carriers.
+package da
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"encoding/json"
+	"fmt"
+	"io"
+	"math/rand/v2"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/crypto/kzg4844"
+
+	"github.com/metisl2/metis/internal/testarchive"
+	"github.com/metisl2/metis/internal/testda"
+	"github.com/metisl2/metis/protocol"
+)
+
+var trial int
+
+func TestMeasureCodec(t *testing.T) {
+	dir, vectors := os.Getenv("OUTPUT"), os.Getenv("VECTORS")
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	write := func(name string, value []byte) { check(os.WriteFile(filepath.Join(dir, name), value, 0600)) }
+	raw, _ := mixedRecords(t)
+	consensus := [][]byte{raw[1], raw[2], raw[3], raw[4], raw[5]}
+	samples := []struct {
+		name    string
+		records [][]byte
+	}{
+		{"short", consensus[:2]}, {"consensus", consensus},
+		{"validator", testarchive.Records(t, vectors+"/production/mixed.json")},
+		{"rotation", testarchive.Records(t, vectors+"/requests/TestConsecutiveKeyRotations.json")},
+		{"recovery", testarchive.Records(t, vectors+"/requests/TestMaximumRecoveryRecords.json")},
+		{"evidence", testarchive.Records(t, vectors+"/requests/TestMaximumEvidenceRecord.json")},
+		{"pair", pairFixtureRecords(t)},
+		// Supplemental control: two NORMAL obligations share a single opening.
+		{"duplicate", testarchive.Records(t, vectors+"/requests/TestRejectedKeyRevealReplay.json")},
+	}
+	tmp := t.TempDir()
+	testarchive.Extract(t, vectors+"/settlement-capacity/history-256.tar.gz", tmp)
+	var capacity [][]byte
+	for i := 1; i <= 69; i++ {
+		wire, err := os.ReadFile(fmt.Sprintf("%s/history/%d.ssz", tmp, i))
+		check(err)
+		capacity = append(capacity, wire)
+	}
+	samples = append(samples, struct {
+		name    string
+		records [][]byte
+	}{"capacity", capacity})
+	// A structural boundary probe only. It has no valid signature after editing.
+	boundary, err := protocol.DecodeRecord(raw[1])
+	check(err)
+	boundary.Header.Kind = uint8(protocol.InvalidPayload)
+	boundary.Header.ExecutionHash = boundary.Open.Parent.ExecutionHash
+	boundary.Decision.Predicate = protocol.InvalidCandidateSSZPredicate
+	boundary.OriginalInput = make([]byte, 129400)
+	_, err = rand.NewChaCha8([32]byte{42}).Read(boundary.OriginalInput)
+	check(err)
+	boundary.Winner.Descriptor = protocol.DescribeObject(protocol.CandidateObject, protocol.NativeSSZ, boundary.OriginalInput)
+	testda.RecommitRecord(t, boundary)
+	wire, err := protocol.MarshalSSZ(boundary)
+	check(err)
+	samples = append(samples, struct {
+		name    string
+		records [][]byte
+	}{"boundary", [][]byte{wire}})
+	csv, err := os.Create(filepath.Join(dir, fmt.Sprintf("go-%d.csv", trial)))
+	check(err)
+	defer csv.Close()
+	defer func() { trial++ }()
+	heights, err := os.Create(filepath.Join(dir, "heights.csv"))
+	check(err)
+	defer heights.Close()
+	fmt.Fprintln(heights, "sample,mode,batch,segment,height,delivered,wire,canonical,recordPermutations")
+	fmt.Fprintln(csv, "sample,mode,start,end,L,Q,R,ssz,blobs,tx,tail,groups,nonzero,segments,collectNs,waitNs,readNs,decodeNs,recoverNs,allocs,bytes,heapInUse,decodeAllocs,decodeBytes,recoverAllocs,recoverBytes,kzgNs,foldNs,dictNs,permutations,kzgAllocs,kzgBytes,foldAllocs,foldBytes,dictAllocs,dictBytes,encodeNs,encodeAllocs,encodeBytes")
+	le := binary.LittleEndian
+	for _, sample := range samples {
+		wires := sample.records
+		parents := make([]protocol.Head, len(wires))
+		var semantic bytes.Buffer
+		for i, wire := range wires {
+			r, err := protocol.DecodeRecord(wire)
+			check(err)
+			parents[i] = r.BuildContext().Parent
+			input, err := r.ReplayInputs()
+			check(err)
+			roots, err := input.AuthRoots()
+			check(err)
+			claims, err := input.AuthStatements()
+			check(err)
+			data, err := protocol.MarshalSSZ(&input)
+			check(err)
+			if !bytes.Equal(data, wire[16:le.Uint32(wire[4:])]) {
+				t.Fatal("projection")
+			}
+			rh, err := protocol.ReplayRecordHash(r.Header.Height, data)
+			check(err)
+			semantic.Write(wire)
+			semantic.Write(data)
+			check(json.NewEncoder(&semantic).Encode([]any{rh, claims, roots}))
+		}
+		write(sample.name+".semantic", semantic.Bytes())
+		for _, mode := range []string{"fixed", "builder", "plain"} {
+			a, err := OpenArchive(t.TempDir(), false)
+			check(err)
+			for start := 0; start < len(wires); {
+				var p Prepared
+				var blobs []kzg4844.Blob
+				var wait, read time.Duration
+				runtime.GC()
+				var before, after runtime.MemStats
+				runtime.ReadMemStats(&before)
+				then := time.Now()
+				if mode == "fixed" {
+					// One NONE segment per height; compress exactly those segment bodies.
+					end := len(wires)
+					if sample.name == "capacity" {
+						end = min(start+32, end)
+					}
+					m, plain, err := BuildBatch(wires[start:end], v1Schedule)
+					check(err)
+					wire, err := Unpack(plain, int(m.EncodedLength))
+					check(err)
+					n := le.Uint32(wire)
+					keys, err := decodeDictionary(wire[4+n:])
+					check(err)
+					var segments []byte
+					for body := wire[4 : 4+n]; len(body) > 0; {
+						size := le.Uint64(body[14:])
+						var encoder segmentEncoder
+						check(encoder.append(body[26:22+size], true))
+						segments, err = encoder.seal(segments)
+						check(err)
+						body = body[22+size:]
+					}
+					p.Manifest, blobs, p.BlobVersionedHashes, err = packManifest(m, segments, keys)
+					check(err)
+					p.ID, err = p.Manifest.ID()
+					check(err)
+				} else {
+					p, err = a.Collect(t.Context(), parents[start], SettlementTarget{Instance: common.Hash{4}}, v1Schedule,
+						CollectionPolicy{Through: uint64(len(wires)), MaxWait: time.Minute, Compress: mode == "builder"},
+						func(_ context.Context, h uint64) ([]byte, error) { return wires[h-1], nil })
+					check(err)
+					wait = p.FinalizationStartedAt.Sub(p.CollectionStartedAt)
+					begin := time.Now()
+					blobs = make([]kzg4844.Blob, len(p.BlobVersionedHashes))
+					for i := range blobs {
+						blobs[i], err = a.Blob(p.ID, uint32(i))
+						check(err)
+					}
+					read = time.Since(begin)
+				}
+				elapsed := time.Since(then) - read
+				runtime.ReadMemStats(&after)
+				m := p.Manifest
+				stream, err := Unpack(blobs, int(m.EncodedLength))
+				check(err)
+				var b, d, e, k, f, keys runtime.MemStats
+				runtime.ReadMemStats(&b)
+				then = time.Now()
+				_, err = DecodeProvenReplay(stream, v1Schedule)
+				check(err)
+				decode := time.Since(then)
+				runtime.ReadMemStats(&d)
+				then = time.Now()
+				got, err := RecoverIndexedBatch(m, blobs, p.BlobVersionedHashes, v1Schedule)
+				check(err)
+				recoverTime := time.Since(then)
+				runtime.ReadMemStats(&e)
+				then = time.Now()
+				_, err = blobHashes(blobs, p.BlobVersionedHashes)
+				check(err)
+				kzg := time.Since(then)
+				runtime.ReadMemStats(&k)
+				then = time.Now()
+				check(m.VerifyReplayCommitments(got, v1Schedule))
+				fold := time.Since(then)
+				runtime.ReadMemStats(&f)
+				n := le.Uint32(stream)
+				then = time.Now()
+				dict, err := decodeDictionary(stream[4+n:])
+				check(err)
+				for id, key := range dict {
+					check(protocol.ValidatePublicKeyPreimage(protocol.NetworkInstanceID(m.NetworkInstanceID), key.Algorithm, id, key.PublicKey))
+				}
+				dictionary := time.Since(then)
+				runtime.ReadMemStats(&keys)
+				if sample.name == "duplicate" {
+					refs, err := got[1].KeyRevealAuthStatements()
+					check(err)
+					if len(refs) != 2 || refs[0].Context.KeyID != refs[1].Context.KeyID || len(dict) != 1 {
+						t.Fatal("expected two obligations for one key")
+					}
+				}
+				base := fmt.Sprintf("%s-%s-%d", sample.name, mode, start)
+				manifest, err := json.Marshal(p)
+				check(err)
+				write(base+".json", manifest)
+				write(base+".stream", stream)
+				var packed bytes.Buffer
+				nonzero := 0
+				for i := range blobs {
+					packed.Write(blobs[i][:])
+					for j := 0; j < len(blobs[i]); j += 32 {
+						if [32]byte(blobs[i][j:j+32]) != ([32]byte{}) {
+							nonzero++
+						}
+					}
+				}
+				write(base+".blobs", packed.Bytes())
+				q := len(stream) - int(n)
+				r := q
+				var segments []string
+				var encode time.Duration
+				var encodeAllocs, encodeBytes uint64
+				next := 0
+				for body := stream[4 : 4+n]; len(body) > 0; {
+					size := le.Uint64(body[14:])
+					q += int(le.Uint64(body[6:]))
+					segments = append(segments, fmt.Sprintf("%d:%d:%d:%d", le.Uint32(body[2:]), le.Uint16(body), le.Uint64(body[6:]), size))
+					plain, err := decodeBody(le.Uint16(body), body[22:22+size], le.Uint64(body[6:]))
+					check(err)
+					var rows [][]byte
+					for range le.Uint32(body[2:]) {
+						length := le.Uint32(plain)
+						rows = append(rows, plain[4:4+length])
+						record := &got[next]
+						canonical := record.SizeSSZ()
+						fmt.Fprintf(heights, "%s,%s,%d,%d,%d,%d,%d,%d,%d\n", sample.name, mode, m.StartHeight, len(segments), record.Header.Height, len(record.OriginalInput), length, canonical, (44+canonical)/136+1)
+						next++
+						plain = plain[4+length:]
+					}
+					if len(plain) != 0 {
+						t.Fatal("segment extent")
+					}
+					// Replay exactly this layout to isolate incremental framing
+					// and compression from source validation, storage and KZG.
+					var enc segmentEncoder
+					var unsealed, sealed runtime.MemStats
+					runtime.ReadMemStats(&unsealed)
+					then = time.Now()
+					for _, row := range rows {
+						if err := enc.append(row, mode != "plain"); err != nil {
+							t.Fatal(err)
+						}
+					}
+					encoded, err := enc.seal(nil)
+					encode += time.Since(then)
+					runtime.ReadMemStats(&sealed)
+					encodeAllocs += sealed.Mallocs - unsealed.Mallocs
+					encodeBytes += sealed.TotalAlloc - unsealed.TotalAlloc
+					if err != nil || !bytes.Equal(encoded, body[:22+size]) {
+						t.Fatal("different frame", err)
+					}
+					body = body[22+size:]
+				}
+				var steps bytes.Buffer
+				steps.Write(stream[4+n:])
+				state := m
+				state.LastBlockID = m.ParentBlockID
+				state.ReplayCommitment = m.InitialReplayCommitment()
+				state.AuthListCommitment = protocol.InitialAuthListCommitment(m.NetworkInstanceID, 1, m.StartHeight, m.EndHeight, m.ParentBlockID)
+				ssz, permutations := 0, 0
+				for i := range got {
+					check(state.appendReplayRecord(&got[i], m.StartHeight+uint64(i)))
+					steps.Write(state.ReplayCommitment[:])
+					steps.Write(state.AuthListCommitment[:])
+					steps.Write(state.LastBlockID[:])
+					data, err := protocol.MarshalSSZ(&got[i])
+					check(err)
+					wire := wires[start+i]
+					if !bytes.Equal(data, wire[16:le.Uint32(wire[4:])]) {
+						t.Fatal("recovery")
+					}
+					ssz += len(data)
+					permutations += (44+len(data))/136 + 1
+					r += 4 + len(data)
+				}
+				if int(m.EndHeight) != start+len(got) {
+					t.Fatal("range")
+				}
+				check(m.CheckReplayCommitments(state))
+				write(base+".fold", steps.Bytes())
+				fmt.Fprintf(csv, "%s,%s,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%s,%d,%d,%d,%d,%d,%d,%d,%d,",
+					sample.name, mode, m.StartHeight, m.EndHeight, len(stream), q, r, ssz, len(blobs), (len(blobs)+5)/6, len(blobs)*BlobCapacity-len(stream), (len(stream)+126)/127, nonzero, strings.Join(segments, ";"), elapsed, wait, read, decode, recoverTime, after.Mallocs-before.Mallocs, after.TotalAlloc-before.TotalAlloc, after.HeapInuse)
+				fmt.Fprintf(csv, "%d,%d,%d,%d,%d,%d,%d,%d,", d.Mallocs-b.Mallocs, d.TotalAlloc-b.TotalAlloc, e.Mallocs-d.Mallocs, e.TotalAlloc-d.TotalAlloc, kzg, fold, dictionary, permutations)
+				fmt.Fprintf(csv, "%d,%d,%d,%d,%d,%d,%d,%d,%d\n", k.Mallocs-e.Mallocs, k.TotalAlloc-e.TotalAlloc, f.Mallocs-k.Mallocs, f.TotalAlloc-k.TotalAlloc, keys.Mallocs-f.Mallocs, keys.TotalAlloc-f.TotalAlloc, encode, encodeAllocs, encodeBytes)
+				start += len(got)
+			}
+			check(a.Close())
+		}
+	}
+}
+
+// Run separately with -covermode=count. Only open the saved carriers and
+// call the indexed receiver: source preparation would double-count work.
+func TestRecoveryWork(t *testing.T) {
+	dir := os.Getenv("OUTPUT")
+	files, err := filepath.Glob(filepath.Join(dir, "*-builder-*.json"))
+	if err != nil || len(files) == 0 {
+		t.Fatal(err)
+	}
+	for _, name := range files {
+		if strings.HasPrefix(filepath.Base(name), "boundary-") || strings.HasPrefix(filepath.Base(name), "duplicate-") {
+			continue
+		}
+		input, err := os.ReadFile(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var p Prepared
+		if err := json.Unmarshal(input, &p); err != nil {
+			t.Fatal(err)
+		}
+		file, err := os.Open(strings.TrimSuffix(name, ".json") + ".blobs")
+		if err != nil {
+			t.Fatal(err)
+		}
+		blobs := make([]kzg4844.Blob, len(p.BlobVersionedHashes))
+		for i := range blobs {
+			if _, err := io.ReadFull(file, blobs[i][:]); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := file.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := RecoverIndexedBatch(p.Manifest, blobs, p.BlobVersionedHashes, v1Schedule); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// Count actual encoder entries in a separate instrumented process. The
+// collector waits inside the loader while the source reports no successor.
+func TestCollectionPolls(t *testing.T) {
+	dir := os.Getenv("OUTPUT")
+	raw, heads := mixedRecords(t)
+	a, err := OpenArchive(t.TempDir(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	var polls int
+	p, err := a.Collect(t.Context(), heads[0], SettlementTarget{}, v1Schedule,
+		CollectionPolicy{Through: 5, Compress: true, MaxWait: time.Minute},
+		func(ctx context.Context, h uint64) ([]byte, error) {
+			if h == 5 {
+				for range 10 {
+					// Probe the durable cursor without advancing the source.
+					active, err := a.pendingCollection()
+					if err != nil || active.End != 4 || ctx.Err() != nil {
+						t.Fatal("lost pending prefix", err, ctx.Err())
+					}
+					polls++
+				}
+			}
+			return raw[h], nil
+		})
+	if err != nil || polls != 10 || len(p.BlobVersionedHashes) != 1 {
+		t.Fatal(err, polls)
+	}
+	blob, err := a.Blob(p.ID, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := os.ReadFile(filepath.Join(dir, "consensus-builder-0.blobs"))
+	if err != nil || !bytes.Equal(want, blob[:]) {
+		t.Fatal("idle collection differs from immediate input", err)
+	}
+	t.Logf("empty probes=%d", polls)
+}
+
+// Contrast one streaming pass with closing another copy of the H1-H4
+// prefix on each probe. No file I/O, KZG, record projection or sleep is timed.
+func TestRecompression(t *testing.T) {
+	s, err := os.ReadFile(filepath.Join(os.Getenv("OUTPUT"), "consensus-builder-0.stream"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	le := binary.LittleEndian
+	frame := s[4 : 4+le.Uint32(s)]
+	body, err := decodeBody(le.Uint16(frame), frame[22:], le.Uint64(frame[6:]))
+	if err != nil || le.Uint32(frame[2:]) != 5 {
+		t.Fatal("expected single frame", err)
+	}
+	var rows [][]byte
+	for len(body) > 0 {
+		end := 4 + le.Uint32(body)
+		rows = append(rows, body[4:end])
+		body = body[end:]
+	}
+	for _, probes := range []int{0, 10} {
+		input := 0
+		start := time.Now()
+		for i := 0; i <= probes; i++ {
+			n := 4
+			if i == probes {
+				n++
+			}
+			var enc segmentEncoder
+			for _, r := range rows[:n] {
+				if err := enc.append(r, true); err != nil {
+					t.Fatal(err)
+				}
+			}
+			input += enc.raw.Len()
+			out, err := enc.seal(nil)
+			if err != nil || i == probes && !bytes.Equal(out, frame) {
+				t.Fatal(err)
+			}
+		}
+		t.Logf("extra=%d input=%d ns=%d", probes, input, time.Since(start))
+	}
+}

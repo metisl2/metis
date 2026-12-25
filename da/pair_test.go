@@ -44,10 +44,10 @@ func TestTwoBlobRecovery(t *testing.T) {
 			t.Fatal(err)
 		}
 		start := 4 + len(segments) + segmentHeaderSize + 4
-		if start < BlobCapacity && start+len(unsigned) > BlobCapacity {
+		segments = appendRecordSegment(segments, &inputs)
+		if start < BlobCapacity && 4+len(segments) > BlobCapacity {
 			crossHeight = first + i
 		}
-		segments = appendRecordSegment(segments, unsigned)
 		history.records = append(history.records, inputs)
 		if i == 0 {
 			firstEnd = len(segments)
