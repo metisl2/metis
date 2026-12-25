@@ -32,6 +32,8 @@ import {
   discoverStaticBatch,
   discoverStaticExecution,
   staticExecution,
+  verifyPublishedRange,
+  decodeAcceptedOpening,
   staticRootObjects,
   readRootRef,
   encodeAcceptedOpening,
@@ -223,17 +225,17 @@ test("static wallet discovery and execution", async (t) => {
           outboxReads++;
           return outboxCode;
         }
-        if (cold) {
-          if (params[0].data.startsWith(getFunctionSelector("readAcceptedRecord(uint64)"))) {
-            settlementReads++;
-            return settlementReplies.get(BigInt("0x" + params[0].data.slice(10)));
-          }
+        if (params[0].data.startsWith(getFunctionSelector("readAcceptedRecord(uint64)"))) {
+          settlementReads++;
+          return settlementReplies.get(BigInt("0x" + params[0].data.slice(10)));
         }
         return "0x";
       },
     }),
   });
-  const { identity: nextIdentity } = readRootRef(v.objects["v1/rootrefs/" + v.next + ".bin"]);
+  const rawNext = v.objects["v1/rootrefs/" + v.next + ".bin"];
+  assert.throws(() => readRootRef(rawNext, v.first), /RootRef identity mismatch/);
+  const { identity: nextIdentity } = readRootRef(rawNext, v.next);
   const { sourceDomain } = nextIdentity;
   const wanted = { tree: v.tree, epoch: 0n, nonce: 0n };
   await t.test("tile format changes only the offline reference", async () => {
@@ -538,6 +540,34 @@ test("static wallet discovery and execution", async (t) => {
       assert.equal(firstUse.length, 1);
       const second = stage(3n);
       settlementReplies.set(3n, second.recordReply(second.acceptedID));
+      await t.test(
+        "publication requires mirror evidence even for an authenticated root",
+        async () => {
+          cold = false;
+          const verify = () => verifyPublishedRange(origin, client, config, wanted, first.ref);
+          try {
+            objects.delete(key);
+            await staticExecution(origin, client, config, wanted, first.ref);
+            await assert.rejects(verify, /unavailable static object v1\/root-evidence/);
+            objects.set(key, original.with(63, 8));
+            await assert.rejects(verify, /root evidence identity mismatch/);
+            objects.set(key, original);
+            settlementReplies.set(2n, first.recordReply(zeroHash));
+            await assert.rejects(verify, /differs from target settlement/);
+            settlementReplies.set(2n, first.recordReply(first.acceptedID));
+            const a = await verify();
+            const b = await verifyPublishedRange(origin, client, config, wanted, second.ref);
+            assert.equal(a.rootID, b.rootID);
+            assert.equal(decodeAcceptedOpening(a.proof).acceptedID, first.acceptedID);
+            assert.equal(decodeAcceptedOpening(b.proof).acceptedID, second.acceptedID);
+            assert.notEqual(first.acceptedID, second.acceptedID);
+          } finally {
+            objects.set(key, original);
+            settlementReplies.set(2n, first.recordReply(first.acceptedID));
+            cold = true;
+          }
+        },
+      );
       const livePath = dir + "/live.json",
         permanentPath = dir + "/latest.json";
       objects.set(livePath, json({ rootRef: second.ref, rootIdentity: v.nextRoot }));
@@ -654,6 +684,18 @@ test("static wallet discovery and execution", async (t) => {
             /proof|node|trie/i,
           );
           assert.equal(outboxReads, 4);
+          const published = await verifyPublishedRange(
+            origin,
+            client,
+            config,
+            span,
+            historical.ref,
+          );
+          assert.equal(decodeAcceptedOpening(published.proof).height, 6n);
+          await assert.rejects(
+            () => verifyPublishedRange(origin, client, config, span, bad.ref),
+            /proof|node|trie/i,
+          );
         },
       );
     },

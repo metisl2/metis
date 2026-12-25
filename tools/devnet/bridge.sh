@@ -19,7 +19,7 @@ unset AWS_SESSION_TOKEN AWS_PROFILE
 worker(){ node tools/devnet/bridge-process.mjs "$1" "$work" "${@:2}"; }
 net(){ node tools/devnet/bridge-network.mjs "$work" "$@"; }
 stop_workers(){
-  local record name keep
+  local record name keep failed=0
   for record in "$work"/*.process.json; do
     [[ -f "$record" ]] || continue
     name=${record##*/}
@@ -27,8 +27,9 @@ stop_workers(){
     for keep in "$@"; do
       if [[ "$name" == "$keep" ]]; then continue 2; fi
     done
-    worker stop "$name"
+    worker stop "$name" || failed=1
   done
+  return "$failed"
 }
 case "${1:-}" in
   fund) [[ -n ${2:-} ]] || { echo 'Pass ADDRESS=0x…' >&2; exit 2; }; net fund "$2"; exit ;;
@@ -40,19 +41,19 @@ case "${1:-}" in
     exit ;;
   down)
     [[ -d "$work" ]] || exit 0
-    stop_workers
-    if [[ -d "$work/validator" ]]; then node tools/devnet/network.mjs stop --dir "$work"; fi
-    if docker container inspect "$project-origin" >/dev/null 2>&1; then docker stop -t 45 "$project-origin" >/dev/null; fi
-    capture_status=0
+    failed=0
+    stop_workers || failed=1
+    if [[ -d "$work/validator" ]]; then node tools/devnet/network.mjs stop --dir "$work" || failed=1; fi
+    if docker container inspect "$project-origin" >/dev/null 2>&1; then docker stop -t 45 "$project-origin" >/dev/null || failed=1; fi
     if [[ -f "$work/routes-ready" ]]; then
-      bash tools/devnet/bridge-beacon.sh capture "$work" || capture_status=$?
+      bash tools/devnet/bridge-beacon.sh capture "$work" || {
+        echo "Could not verify shutdown. Check the Beacon nodes before restart." >&2
+        failed=1
+      }
     fi
     # Even an unreachable Beacon API must not leave the validators signing.
     docker compose -p "$project" -f tools/l1/compose.yaml --profile da stop
-    if ((capture_status)); then
-      echo "Stopped the devnet without a verified shutdown. Check the Beacon nodes before restart." >&2
-    fi
-    exit "$capture_status" ;;
+    exit "$failed" ;;
   up)
     if [[ -e "$work/wallet-imported" ]]; then
       echo "Use a new METIS_BRIDGE_WORK and Compose project for dual validators." >&2
@@ -124,7 +125,7 @@ else
   mkdir -p "$work/store-origin"
   docker run -d --name "$container" --user "$(id -u):$(id -g)" \
     -p "127.0.0.1:${endpoint##*:}:4566" -e SERVICES=s3 -e RUSTACK_SNAPSHOT_DIR=/snapshot \
-    -v "$PWD/$work/store-origin:/snapshot" ghcr.io/islishude/rustack:v0.0.1 --snapshot bridge >/dev/null
+    -v "$PWD/$work/store-origin:/snapshot" ghcr.io/islishude/rustack:v0.0.2 --snapshot bridge >/dev/null
 fi
 [[ "http://$(docker port "$container" 4566/tcp)" == "$endpoint" ]] || { echo "Unexpected port for persisted S3 store" >&2; exit 1; }
 curl -fsS --retry 20 --retry-all-errors --retry-delay 1 "$endpoint/_health/ready" >/dev/null

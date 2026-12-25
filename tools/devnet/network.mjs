@@ -190,9 +190,11 @@ export async function stop(root, name) {
   } catch (error) {
     if (error.code !== "ESRCH") throw error;
   }
-  const deadline = performance.now() + 15_000;
+  // The admin server alone can spend 15s draining requests, before database close.
+  const deadline = performance.now() + 60_000;
   while (livePid(directory) === pid) {
-    if (performance.now() >= deadline) throw Error(name + " did not shut down");
+    if (performance.now() >= deadline)
+      throw Error(name + " did not shut down. See " + join(directory, "node.log"));
     await sleep(100);
   }
   rmSync(join(directory, "pid"), { force: true });
@@ -356,8 +358,16 @@ async function main() {
   }
   if (action === "start" || action === "restart")
     prepareNetwork(root, values["base-port"], topology);
-  for (const name of selected.length ? selected : topology.members) {
-    if (action === "stop" || action === "restart") await stop(root, name);
+  const members = selected.length ? selected : topology.members;
+  if (action === "stop") {
+    // Signal all members before waiting. One slow exit must not strand the rest.
+    const results = await Promise.allSettled(members.map((name) => stop(root, name)));
+    const failures = results.flatMap((r) => (r.status === "rejected" ? [r.reason] : []));
+    if (failures.length) throw new AggregateError(failures, "Failed to stop devnet members");
+    return;
+  }
+  for (const name of members) {
+    if (action === "restart") await stop(root, name);
     if (action === "start" || action === "restart") await start(root, name);
     if (action === "status") {
       const state = livePid(join(root, name))

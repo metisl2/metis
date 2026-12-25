@@ -21,7 +21,7 @@ import {
 } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { bridgeTreeID } from "@metisl2/sdk/static-execution";
-import { businessOwner } from "../bridge/accounts.mjs";
+import { businessOwner, devnetOwner } from "../bridge/accounts.mjs";
 import { parseProtocolJSON, stringifyProtocolJSON } from "../da/protocol-json.mjs";
 import { api, prepare, start, waitFor, writeArchiveRecord } from "./network.mjs";
 
@@ -84,6 +84,7 @@ async function confirm(client, hash) {
     timeout: 180000,
     pollingInterval: 500,
   });
+  assert.equal(receipt.transactionHash, hash);
   assert.equal(receipt.status, "success", "transaction reverted: " + hash);
   return receipt;
 }
@@ -196,6 +197,41 @@ if (action === "init") {
     await confirm(l1, await ethWallet.sendTransaction({ account: sender, to, value: ethTopUp }));
   console.log("Funded " + to);
   if (reserve) save("faucet.json", { address: bank.address });
+} else if (action === "handover") {
+  // Complete the two-step transfer before the background publisher starts.
+  const abi = parseAbi([
+    "function owner() view returns (address)",
+    "function transferOwnership(address)",
+    "function acceptOwnership()",
+  ]);
+  const to = devnetOwner.address;
+  const topUp = parseEther("0.1") - (await l1.getBalance({ address: to }));
+  if (topUp > 0n) await confirm(l1, await ethWallet.sendTransaction({ to, value: topUp }));
+  for (const address of [suite.l1Hub, suite.l1Dispatcher]) {
+    const owner = () => l1.readContract({ address, abi, functionName: "owner" });
+    const current = await owner();
+    if (current === to) continue;
+    assert.equal(current, businessOwner.address);
+    await confirm(
+      l1,
+      await ethWallet.writeContract({
+        address,
+        abi,
+        functionName: "transferOwnership",
+        args: [to],
+      }),
+    );
+    await confirm(
+      l1,
+      await ethWallet.writeContract({
+        address,
+        abi,
+        account: devnetOwner,
+        functionName: "acceptOwnership",
+      }),
+    );
+    assert.equal(await owner(), to);
+  }
 } else if (action === "executor") {
   const keyFile = "operator-keystore/executor-v1.json";
   if (!existsSync(path("operator.password")))

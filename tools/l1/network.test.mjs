@@ -191,6 +191,69 @@ esac
   await assert.rejects(down(), /curl: \(28\)/);
   assert(existsSync(join(work, "stopped")), "stalled Beacon left validators running");
   assert(!existsSync(join(work, "beacon-resume.json")));
+
+  // One corrupt member record must not leave the other nodes or the L1 signers running.
+  rmSync(join(work, "stopped"));
+  rmSync(join(work, "routes-ready"));
+  for (const name of ["validator", "sequencer-b"]) mkdirSync(join(work, name));
+  writeFileSync(join(work, "validator/pid"), "invalid");
+  writeFileSync(join(work, "sequencer-b/pid"), "99999999");
+  await assert.rejects(down(), /invalid pid/);
+  assert(existsSync(join(work, "validator/pid")));
+  assert(!existsSync(join(work, "sequencer-b/pid")));
+  assert(existsSync(join(work, "stopped")));
+});
+
+test("a planned pause avoids a late Gloas head and a block with sidecars", async (t) => {
+  const work = fixture(t);
+  mkdirSync(join(work, "source"));
+  writeFileSync(join(work, "source/authority.json"), '{"slotSeconds":3}');
+  writeFileSync(join(work, "sources.json"), '{"bn0":"left","bn1":"right"}');
+  const command = (name, body) =>
+    writeFileSync(join(work, name), "#!/bin/sh\nset -eu\n" + body + "\n", { mode: 0o700 });
+  command(
+    "go",
+    `echo '#!/bin/sh' > "$4"
+echo 'echo "--- PASS: TestLiveCommittee (0.01s)"' >> "$4"
+chmod +x "$4"`,
+  );
+  command(
+    "docker",
+    `case "$1" in
+  inspect) echo '[{"State":{"Running":true}},{"State":{"Running":true}}]' ;;
+  stop) cat "$WORK/slot" >> "$WORK/stops" ;;
+  *) exit 33 ;;
+esac`,
+  );
+  // At 566 the saved head could not be replayed after Lighthouse advanced
+  // finality from 544 to 552. Slot 568 still requires a blob sidecar.
+  writeFileSync(join(work, "slot"), "566\n");
+  command("sleep", 'echo $(($(cat "$WORK/slot")+1)) > "$WORK/slot"');
+  command(
+    "curl",
+    `n=$(cat "$WORK/slot")
+case "$*" in
+  */config/spec) echo '{"data":{"SLOTS_PER_EPOCH":"8","EPOCHS_PER_SYNC_COMMITTEE_PERIOD":"8"}}' ;;
+  */headers/head) echo '{"execution_optimistic":false,"data":{"canonical":true,"root":"r'$n'"}}' ;;
+  */blocks/*)
+    blobs='[]'
+    if [ "$n" = 568 ]; then blobs='["blob"]'; fi
+    echo '{"version":"gloas","data":{"message":{"slot":"'$n'","body":{"signed_execution_payload_bid":{"message":{"blob_kzg_commitments":'$blobs'}}}}}}' ;;
+  */execution_payload_envelopes/r"$n") echo '{"data":{"message":{"beacon_block_root":"r'$n'"}}}' ;;
+  *) exit 33 ;;
+esac`,
+  );
+  await invoke("bash", ["tools/devnet/bridge-beacon.sh", "capture", work], {
+    cwd,
+    env: {
+      ...process.env,
+      PATH: work + ":" + process.env.PATH,
+      WORK: work,
+      COMPOSE_PROJECT_NAME: "dual",
+    },
+  });
+  assert.equal(JSON.parse(readFileSync(join(work, "beacon-resume.json"))).root, "r569");
+  assert.equal(readFileSync(join(work, "stops"), "utf8"), "569\n");
 });
 
 test("a planned pause needs slots for both a header and its later committee signature", async (t) => {

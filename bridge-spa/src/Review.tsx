@@ -3,7 +3,7 @@ import { useEffect, useRef, useState, type ReactNode } from "react";
 import { formatEther, isAddressEqual, type Address, type EIP1193Provider, type Hash } from "viem";
 import { ArrowUpRight, LoaderCircle } from "lucide-react";
 import { estimateWalletTransaction, type BridgeTx } from "@metisl2/sdk/wallet";
-import { verifyNetwork, type Route } from "./network";
+import { verifyNetwork, type AssetMapping, type Route } from "./network";
 import type { Network } from "./config";
 import { sendChecked, switchNetwork } from "./wallet";
 import { Modal } from "./ui/dialog";
@@ -14,6 +14,7 @@ export type Step = {
   transaction: BridgeTx;
   beforeSend?: () => Promise<void>;
   approvalFor?: BridgeTx;
+  mapping?: AssetMapping;
   refundAnchor?: RefundAnchor;
   action: string;
   summary: ReactNode;
@@ -95,7 +96,14 @@ export function Review({
         throw cause;
       });
       if (!active.current) return;
+      const checkState = async () => {
+        await next.beforeSend?.();
+        if (!active.current) throw Error("Review closed");
+      };
       if (
+        next.mapping?.commitment !== step.mapping?.commitment ||
+        next.mapping?.legacyToken !== step.mapping?.legacyToken ||
+        next.mapping?.decimals !== step.mapping?.decimals ||
         next.action !== step.action ||
         next.approvalFor?.to !== step.approvalFor?.to ||
         next.approvalFor?.data !== step.approvalFor?.data ||
@@ -103,9 +111,12 @@ export function Review({
         next.transaction.data !== step.transaction.data ||
         next.transaction.value !== step.transaction.value ||
         !isAddressEqual(next.transaction.to, step.transaction.to) ||
-        next.fees.execution > step.fees.execution ||
-        next.fees.da > step.fees.da
+        next.fees.gas !== step.fees.gas ||
+        next.fees.execution !== step.fees.execution ||
+        next.fees.da !== step.fees.da
       ) {
+        // A lower estimate can also mean the destination stopped accepting delivery.
+        await checkState();
         setStep(next);
         setError(
           t("Quote changed. Review the updated transaction.", "报价已变更，请核对更新后的交易。"),
@@ -118,10 +129,7 @@ export function Review({
         account,
         next.transaction,
         next.fees,
-        async () => {
-          await next.beforeSend?.();
-          if (!active.current) throw Error("Review closed");
-        },
+        checkState,
       );
       submitted(hash, next.action);
     } catch (e) {
@@ -143,6 +151,14 @@ export function Review({
         <>
           <div className="review-lines">
             {step.summary}
+            {step.mapping?.legacyToken && (
+              <Row label={t("Original Metis token", "Metis 原代币合约")}>
+                {step.mapping.legacyToken}
+              </Row>
+            )}
+            {step.mapping && (
+              <Row label={t("Mapping commitment", "映射承诺")}>{step.mapping.commitment}</Row>
+            )}
             <Row label={t("Transaction value", "交易附带金额")}>
               {formatEther(step.transaction.value)} {symbol}
             </Row>

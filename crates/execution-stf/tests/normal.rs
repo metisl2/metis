@@ -3355,7 +3355,13 @@ fn bridge_ranges() -> Result<()> {
         ("asset-return", Some(returned)),
         ("asset-refunded", Some(returned)),
     ];
-    let batches = if asset_result { &asset } else { &generic };
+    let batches: &[_] = if asset_result {
+        &asset
+    } else if dir.join("empty.accepted.json").is_file() {
+        &[("first", None), ("empty", Some(0)), ("one", Some(1))]
+    } else {
+        &generic
+    };
     for &(name, count) in batches {
         let accepted = json(&format!("{name}.accepted.json"))?;
         let pv: Bytes = serde_json::from_value(accepted["publicValues"].clone())?;

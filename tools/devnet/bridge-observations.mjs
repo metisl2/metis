@@ -12,6 +12,7 @@ import {
   parseEventLogs,
   toFunctionSelector,
   toHex,
+  zeroHash,
 } from "viem";
 import { bridgeStatus, messageStatusSlot } from "@metisl2/sdk/bridge";
 import { prepareFromHistory } from "@metisl2/sdk/delivery";
@@ -221,8 +222,23 @@ for (const entry of run.messages) {
     assert.equal(message.envelope, entry.envelope);
     assert(isAddressEqual(transaction.to, to.dispatcher));
     assert.equal(transaction.value, 0n);
-    if (signedRange && action === "execute")
-      assert.equal(transaction.data, encodeDelivery(signedRange, options));
+    if (signedRange && action === "execute") {
+      // A different transaction may have authenticated this root since signing.
+      // Only the proof can disappear, and only with a cache entry at this parent.
+      let expected = signedRange;
+      if (signedRange.rootProof !== "0x") {
+        const digest = await target.readContract({
+          address: to.dispatcher,
+          abi: contracts,
+          functionName: "authenticatedRoots",
+          args: [identity.rootGlobalCount, identity.root],
+          blockHash: targetBlockHash,
+          requireCanonical: true,
+        });
+        if (digest !== zeroHash) expected = { ...signedRange, rootProof: "0x" };
+      }
+      assert.equal(transaction.data, encodeDelivery(expected, options));
+    }
     rehearsals.push({ messageID, targetBlockHash, action, options, identity, transaction });
   }
 
@@ -269,9 +285,22 @@ for (const hash of Object.keys(inboundFees)) {
   costs.execution += execution;
   costs.da += da;
 }
-// Include undelivered calls when reconciling source fees. This run starts with a fresh Vault.
+// Earlier wallet sessions may already have paid the Vault. Include undelivered
+// calls, and bound the balance comparison to this session's source receipts.
+const ethereum = clients.get(l1.chainId);
+function feeBlocks(fees) {
+  return Object.keys(fees)
+    .map((hash) => receipts[hash].blockNumber)
+    .sort((a, b) => Number(a - b));
+}
+const chargedBlocks = feeBlocks(chargedOnEthereum);
+const from = chargedBlocks[0] - 1n;
+const through = chargedBlocks.at(-1);
+const before = await ethereum.getBalance({ address: l1Vault, blockNumber: from });
+const after = await ethereum.getBalance({ address: l1Vault, blockNumber: through });
 const total = Object.values(chargedOnEthereum).reduce((a, b) => a + b, 0n);
-assert.equal(await clients.get(l1.chainId).getBalance({ address: l1Vault }), total);
+assert.equal(after - before, total);
+const vault = { from, through, before, after, total };
 const operations = {};
 const metis = clients.get(l2.chainId);
 for (const [hash, fee] of Object.entries(outboundFees)) {
@@ -298,9 +327,7 @@ for (const [hash, fee] of Object.entries(outboundFees)) {
 }
 for (const { flow, fees } of Object.values(operations)) assert.equal(BigInt(flow.BridgeFees), fees);
 
-const blocks = Object.keys(inboundFees)
-  .map((hash) => receipts[hash].blockNumber)
-  .sort((a, b) => Number(a - b));
+const blocks = feeBlocks(inboundFees);
 const workerBalance = (blockNumber) =>
   clients.get(l2.chainId).getBalance({ address: worker, blockNumber });
 costs.before = await workerBalance(blocks[0] - 1n);
@@ -326,13 +353,14 @@ save("receipts.json", receipts);
 save("balances.json", balances);
 save("ts-status.json", checks);
 save("history-rehearsals.json", rehearsals);
-save("fees.json", { chargedOnEthereum, inboundFees, outboundFees, operations, costs });
+save("fees.json", { vault, chargedOnEthereum, inboundFees, outboundFees, operations, costs });
 console.log({
   receipts: Object.keys(receipts).length,
   checks: checks.length,
   rehearsals: rehearsals.length,
   balances: balances.length,
   costs,
+  vault,
   inboundFees,
   outboundFees,
 });

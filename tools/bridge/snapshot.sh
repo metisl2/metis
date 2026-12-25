@@ -33,4 +33,5 @@ if [[ $anchor == enabled ]]; then
   METIS_BRIDGE_RUN="$PWD/$work" METIS_INDEX_ARCHIVE="$PWD/$run/archive" METIS_INDEX_SNAPSHOT="$PWD/$run/full" \
     go test -count=1 -v ./executor/indexer -run '^TestInstalledBridgeArchive$'
 fi
-METIS_BRIDGE_ANCHOR="$anchor" METIS_BRIDGE_RUN="$PWD/$work" METIS_BRIDGE_SNAPSHOT="$PWD/$run/full" go test -count=1 ./rpc -run '^TestBridgeSnapshotContinuation$'
+METIS_BRIDGE_ANCHOR="$anchor" METIS_BRIDGE_RUN="$PWD/$work" METIS_BRIDGE_SNAPSHOT="$PWD/$run/full" go test -count=1 -v ./rpc -run '^TestBridgeSnapshotContinuation$' | tee "$run/continuation.log"
+grep -q '^--- PASS: TestBridgeSnapshotContinuation (' "$run/continuation.log"

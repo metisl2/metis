@@ -69,6 +69,7 @@ case "$mode" in
       if [[ "$kind" == eth ]]; then METIS_BRIDGE_MIXED=1 METIS_BRIDGE_ASSET="$kind" net stage asset-enable-l1
       else METIS_BRIDGE_ASSET="$kind" net stage asset-enable-l1; fi
     done
+    net handover
     touch "$work/routes-ready"
     ;;
   publish)

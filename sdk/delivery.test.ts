@@ -25,7 +25,7 @@ import {
   prepareFromHistory,
   messageView,
 } from "./delivery.ts";
-import { contracts } from "./static-execution.ts";
+import { contracts, encodeDelivery } from "./static-execution.ts";
 import { outboxRootSlot } from "./outbox-opening.ts";
 import { parseWalletMessage } from "./wallet.ts";
 
@@ -320,6 +320,17 @@ for (const d of ["e2m", "m2e"] as const) {
       assert.equal(cachedCall.functionName, "executeMessages");
       assert.equal(cachedCall.args[0][0].rootProof, "0x");
       assert.equal(simulated.length, 2);
+      if (d === "m2e") {
+        const terms = { gasFloor: floor, requireAll: all };
+        const { transaction } = await prepareFromHistory(route, 0n, {
+          ...terms,
+          account: payer,
+          anchor: { height: 8n, acceptedID: id },
+          targetBlockHash: targetHead,
+        });
+        assert.equal(transaction.data, encodeDelivery({ ...part, rootProof: "0x" }, terms));
+        assert.notEqual(transaction.data, tx.data);
+      }
     },
   );
   test(

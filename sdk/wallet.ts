@@ -12,6 +12,7 @@ import {
   parseAbiItem,
   parseAbiParameters,
   serializeTransaction,
+  size,
   zeroHash,
   toEventSelector,
   zeroAddress,
@@ -366,11 +367,21 @@ type MetisFees = [
       coinbase: Address;
       protocolVersion: Hex;
       gas: Hex;
+      daGasUsed: Hex;
+      daGasPrice: Hex;
       daFee: Hex;
       executionFeeBudget: Hex;
+      estimatedTotalNetworkFee: Hex;
+      requiredBalance: Hex;
     };
   },
 ];
+function feeQuantity(value: Hex) {
+  if (typeof value !== "string" || !/^0x(0|[1-9a-f][0-9a-f]*)$/i.test(value))
+    throw Error("incomplete Metis fee estimate");
+  return BigInt(value);
+}
+
 export async function estimateWalletTransaction(
   client: PublicClient,
   chainId: number,
@@ -394,7 +405,7 @@ export async function estimateWalletTransaction(
   // The node decodes the full typed envelope, including its three signature fields.
   const nonce = await client.getTransactionCount({ address: account, blockTag: "pending" });
   const raw = serializeTransaction(
-    { ...tx, ...priced, type: "eip1559", chainId, nonce },
+    { to: tx.to, data: tx.data, value: tx.value, ...priced, type: "eip1559", chainId, nonce },
     { r: zeroHash, s: zeroHash, yParity: 0 },
   );
   const quote = await client.request<MetisFees[0]>({
@@ -403,12 +414,12 @@ export async function estimateWalletTransaction(
   });
   const metis = {
     parentBlockId: quote.parentBlockId,
-    height: BigInt(quote.height),
-    executionTime: BigInt(quote.executionTime),
-    estimatedOpenTime: BigInt(quote.estimatedOpenTime),
+    height: feeQuantity(quote.height),
+    executionTime: feeQuantity(quote.executionTime),
+    estimatedOpenTime: feeQuantity(quote.estimatedOpenTime),
     productionSource: quote.productionSource,
     coinbase: quote.coinbase,
-    protocolVersion: BigInt(quote.protocolVersion),
+    protocolVersion: feeQuantity(quote.protocolVersion),
   };
   if (
     !isHash(metis.parentBlockId) ||
@@ -426,17 +437,31 @@ export async function estimateWalletTransaction(
     metis.protocolVersion !== 1n
   )
     throw Error("unsupported Metis fee estimate context");
-  const limit = BigInt(quote.gas);
+  const limit = feeQuantity(quote.gas);
   if (limit <= 0n || limit > maxUint64) throw Error("invalid Metis gas estimate");
   const execution = limit * priced.maxFeePerGas;
-  if (execution !== BigInt(quote.executionFeeBudget))
+  if (execution !== feeQuantity(quote.executionFeeBudget))
     throw Error("inconsistent Metis execution fee budget");
+  // V1 type 2 with an empty access list. Gas and signature widths do not change the meter.
+  const units = 128n + BigInt(size(tx.data));
+  const price = feeQuantity(quote.daGasPrice);
+  const da = units * price;
+  const total = feeQuantity(quote.estimatedTotalNetworkFee);
+  if (
+    price > maxUint64 ||
+    units !== feeQuantity(quote.daGasUsed) ||
+    da !== feeQuantity(quote.daFee) ||
+    tx.value + execution + da !== feeQuantity(quote.requiredBalance) ||
+    total < da ||
+    total > execution + da
+  )
+    throw Error("inconsistent Metis fee estimate");
   return {
     ...priced,
     metis,
     gas: limit,
     execution,
-    da: BigInt(quote.daFee),
+    da,
   };
 }
 

@@ -263,12 +263,15 @@ if (action.startsWith("asset-")) {
     cli,
   });
 } else if (action === "activate" || action === "activate-routes") {
-  if (action === "activate")
+  // A mixed deployment already proved bootstrap while enabling assets.
+  const [, stage] = await read(l2, "L2Outbox", a.L2Outbox, "bootstrap");
+  const genericBootstrap = stage === 0 || action === "activate";
+  if (genericBootstrap)
     execFileSync("node", ["tools/bridge/native-backing.mjs", work, l2RPC, "generic"], {
       stdio: ["ignore", "ignore", "inherit"],
     });
   const { acceptedID, height } = load(
-    file(action === "activate" ? "first.accepted.json" : "asset-bootstrap.accepted.json"),
+    file(genericBootstrap ? "first.accepted.json" : "asset-bootstrap.accepted.json"),
   );
   const [record, id] = await read(l1, "L1Settlement", cfg.settlement, "readAcceptedRecord", [
     BigInt(height),
@@ -281,7 +284,6 @@ if (action.startsWith("asset-")) {
     opening(l1, route.address, [...config, ...slots], origin.blockHash),
     opening(l1, cfg.l1Dispatcher, [ready], origin.blockHash),
   ]);
-  const [, stage] = await read(l2, "L2Outbox", a.L2Outbox, "bootstrap");
   if (stage === 0)
     await sign(
       3,

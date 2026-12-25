@@ -48,8 +48,6 @@ project(){
   step
 }
 
-last=next
-snapshot=enabled
 mode=${2:-bridge}
 if [[ $mode =~ ^(asset|eth|metis)$ ]]; then
   export METIS_BRIDGE_ASSET="$mode"
@@ -78,7 +76,6 @@ if [[ $mode =~ ^(asset|eth|metis)$ ]]; then
   settle asset-return next
   step asset-release
   if [[ $mode == asset ]]; then bash tools/bridge/reorg.sh "$work" asset-return; fi
-  last=asset-return
   project "$(jq -er .block "$work/asset-l1-terminal.json")"
   step asset-refund-l2
   settle asset-refunded next
@@ -87,47 +84,65 @@ if [[ $mode =~ ^(asset|eth|metis)$ ]]; then
   if [[ $mode == asset ]]; then count=3; else count=2; fi
   snapshot=asset-minted
 else
-step
-settle first first
-node tools/bridge/enable-l1-receive.mjs "$work"
-project "$(jq -er .block "$work/l1-receive.json")"
-step activate
-settle enabled first
-cp "$work/window/settlement-first.json" "$work/static-first-registration.json"
-slot=$(jq -er '.registration.Slot' "$work/static-first-registration.json")
-node tools/genesis/register-checkpoint.mjs "$work" settlement-first "$((slot+1))"
-node tools/da/accepted-evidence.mjs "$work" first enabled
-# Different checkpoints for the same record have identical static bytes.
-# Produce a second Accepted endpoint with the same Outbox for the alternative.
-step
-settle alternate next
-cp "$work/window/settlement-next.json" "$work/static-alternate-registration.json"
-step deliver-l1
-jq -e '(.l1Update and .l2Update) and .reduced == ["120000","1024"]' "$work/generic-limits.json" >/dev/null
-bash tools/bridge/reorg.sh "$work" alternate
-project "$(jq -er .block "$work/l1-send.json")"
-bash tools/bridge/joint-spending.sh "$work"
-step vault
-step audit
-settle next next
-step extend-outbox
-settle static-history next
-step static-history-audit
-last=static-history
-count=2
+  step
+  settle first first
+  node tools/bridge/enable-l1-receive.mjs "$work"
+  project "$(jq -er .block "$work/l1-receive.json")"
+
+  if [[ $mode == bridge-empty ]]; then
+    # Accept the empty checkpoint, retain it for another NORMAL, then append nonce zero.
+    step activate-routes
+    settle empty next
+    jq -e '.PostOutbox.present and .PostOutbox.count == 0 and .PostOutbox.root == ("0x" + ("0" * 64))' "$work/empty.inputs.json" >/dev/null
+    step
+    step extend-outbox
+    settle one next
+    snapshot=empty
+    last=one
+    count=1
+  else
+    step activate
+    settle enabled first
+    cp "$work/window/settlement-first.json" "$work/static-first-registration.json"
+    slot=$(jq -er '.registration.Slot' "$work/static-first-registration.json")
+    node tools/genesis/register-checkpoint.mjs "$work" settlement-first "$((slot+1))"
+    node tools/da/accepted-evidence.mjs "$work" first enabled
+    # Different checkpoints for the same record have identical static bytes.
+    # Produce a second Accepted endpoint with the same Outbox for the alternative.
+    step
+    settle alternate next
+    cp "$work/window/settlement-next.json" "$work/static-alternate-registration.json"
+    step deliver-l1
+    jq -e '(.l1Update and .l2Update) and .reduced == ["120000","1024"]' "$work/generic-limits.json" >/dev/null
+    bash tools/bridge/reorg.sh "$work" alternate
+    project "$(jq -er .block "$work/l1-send.json")"
+    bash tools/bridge/joint-spending.sh "$work"
+    step vault
+    step audit
+    settle next next
+    step extend-outbox
+    settle static-history next
+    step static-history-audit
+    last=static-history
+    count=2
+    snapshot=enabled
+  fi
 fi
+
 go run ./cmd/metis-node replay signed --network "$work/source" --datadir "$work/independent" --records "$work/history" --through "$(jq -er .H "$work/head.json")" --expected-head "$work/head.json"
 go test -count=1 -v ./rpc -run '^TestBridgeResourceArchive$' | tee "$work/bridge-resources.log"
 grep -q '^--- PASS: TestBridgeResourceArchive (' "$work/bridge-resources.log"
-node tools/bridge/ethereum-resources.mjs "$work" > "$work/ethereum-resources.json"
-if [[ $mode == bridge ]]; then
-  go test -count=1 ./rpc -run '^TestArchived(BatchGasRollback|ProofDuringBudgetPause)$'
-else
-  go test -count=1 -v ./rpc -run '^TestArchivedRefundWallet$' | tee "$work/refund-wallet.log"
-  grep -q '^--- PASS: TestArchivedRefundWallet (' "$work/refund-wallet.log"
-  go test -count=1 -v ./sdk/bridgeclient -run '^Test(ArchivedEthereumRefund|UnindexedWalletRefund)$' | tee "$work/refund-state.log"
-  grep -q '^--- PASS: TestArchivedEthereumRefund (' "$work/refund-state.log"
-  grep -q '^--- PASS: TestUnindexedWalletRefund (' "$work/refund-state.log"
+if [[ $mode != bridge-empty ]]; then
+  node tools/bridge/ethereum-resources.mjs "$work" > "$work/ethereum-resources.json"
+  if [[ $mode == bridge ]]; then
+    go test -count=1 ./rpc -run '^TestArchived(BatchGasRollback|ProofDuringBudgetPause)$'
+  else
+    go test -count=1 -v ./rpc -run '^TestArchivedRefundWallet$' | tee "$work/refund-wallet.log"
+    grep -q '^--- PASS: TestArchivedRefundWallet (' "$work/refund-wallet.log"
+    go test -count=1 -v ./sdk/bridgeclient -run '^Test(ArchivedEthereumRefund|UnindexedWalletRefund)$' | tee "$work/refund-state.log"
+    grep -q '^--- PASS: TestArchivedEthereumRefund (' "$work/refund-state.log"
+    grep -q '^--- PASS: TestUnindexedWalletRefund (' "$work/refund-state.log"
+  fi
 fi
 cargo test --locked -p metis-execution-stf --test normal bridge_ranges -- --ignored
 bash tools/da/replay-finalized.sh "$work" "$last" "$work/da-recovered" > "$work/da-recovered.json"

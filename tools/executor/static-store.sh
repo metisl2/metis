@@ -5,7 +5,7 @@ m7_stop_store() {
   m7_store_id=
 }
 m7_start_store() {
-  m7_store_id=$(docker run --rm -d -e SERVICES=s3 -p 127.0.0.1::4566 ghcr.io/islishude/rustack:v0.0.1) || return 1
+  m7_store_id=$(docker run --rm -d -e SERVICES=s3 -p 127.0.0.1::4566 ghcr.io/islishude/rustack:v0.0.2) || return 1
   M7_ORIGIN=http://$(docker port "$m7_store_id" 4566/tcp) || return 1
   export M7_ORIGIN
   curl -fsS --retry 10 --retry-connrefused --retry-delay 1 "$M7_ORIGIN/_health/ready" >/dev/null || return 1

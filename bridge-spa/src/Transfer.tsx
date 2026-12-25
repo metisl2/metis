@@ -19,7 +19,7 @@ import {
   type Direction,
 } from "@metisl2/sdk/wallet";
 import { deploymentKey, type Pair } from "./config";
-import { inspectAsset, targetCaller, verifyRoute, type Route } from "./network";
+import { inspectAsset, targetCaller, verifyRoute, type AssetMapping, type Route } from "./network";
 import { Review, Row, type Step } from "./Review";
 import { Generic } from "./Generic";
 import { Button } from "./ui/button";
@@ -82,7 +82,7 @@ export function Transfer({
   const [review, setReview] = useState(false),
     [error, setError] = useState("");
   const [approved, setApproved] = useState(false);
-  const [check, setCheck] = useState<Awaited<ReturnType<typeof inspectAsset>>>();
+  const [check, setCheck] = useState<AssetMapping>();
   const [limits, setLimits] = useState<GenericLimits>();
   const [quote, setQuote] = useState<{ fee: bigint } | { error: string }>();
   const budget = /^\d+$/.test(draft.gas ?? "") ? BigInt(draft.gas) : undefined;
@@ -206,6 +206,7 @@ export function Transfer({
       domain = result.domain;
       step = {
         action: result.approval ? "approve" : "send",
+        mapping,
         transaction: result.approval ?? result.transaction,
         approvalFor: result.approval ? result.transaction : undefined,
         summary: (
@@ -220,9 +221,6 @@ export function Transfer({
             <Row label={t("Principal", "本金")}>
               {amount} {asset.symbol}
             </Row>
-            {mapping.legacyToken && (
-              <Row label={t("Original Metis token", "Metis 原代币合约")}>{mapping.legacyToken}</Row>
-            )}
             {result.approval && (
               <Row label={t("Allowance spender", "授权对象")}>{result.spender}</Row>
             )}

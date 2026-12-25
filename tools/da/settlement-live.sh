@@ -12,7 +12,7 @@ if [[ ${1:-} == capacity-range ]]; then
   esac
 fi
 bridge=false
-if [[ ${1:-} =~ ^(bridge|asset|eth|metis|browser-refunds)$ ]]; then
+if [[ ${1:-} =~ ^(bridge|bridge-empty|asset|eth|metis|browser-refunds)$ ]]; then
   bridge=true
   if ! command -v aws >/dev/null; then
     echo "Install the AWS CLI (aws) for local bridge delivery before running $1." >&2
@@ -48,7 +48,7 @@ fi
 METIS_L1_DATA="$work" bash tools/l1/up.sh
 bash tools/l1/capture.sh "$work"
 if [[ $bridge == true ]]; then
-  bash tools/bridge/deploy.sh "$work" "$1"
+  bash tools/bridge/deploy.sh "$work" "${1%-empty}"
   bash tools/bridge/lifecycle.sh "$work" "$1"
   exit
 fi

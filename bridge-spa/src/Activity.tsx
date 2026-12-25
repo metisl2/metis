@@ -29,6 +29,7 @@ import {
   verifyRoute,
   verifyNetwork,
   delivery,
+  type AssetMapping,
   type Route,
 } from "./network";
 import { Review, Row } from "./Review";
@@ -170,7 +171,16 @@ export function MessageDetail({
   const [cancel, setCancel] = useState(false),
     [floor, setFloor] = useState("0");
   const [review, setReview] = useState(false),
-    [amount, setAmount] = useState("");
+    [mapping, setMapping] = useState<AssetMapping>();
+  function principal(
+    asset: Extract<WalletMessage, { kind: "asset" }>["asset"],
+    route: AssetMapping | undefined,
+  ) {
+    const token = pair.assets.find((a) => a.mappingCommitment === asset.mappingCommitment);
+    return token && route
+      ? formatUnits(asset.amount, route.decimals) + " " + token.symbol
+      : asset.amount.toString() + " " + t("base units", "最小单位");
+  }
   const pendingKey = [
     "metis.bridge.step",
     item.deployment,
@@ -265,7 +275,7 @@ export function MessageDetail({
         setMessages(parsed);
         const m = parsed.find((m) => m.messageID === selected) ?? parsed[0];
         if (m?.messageID !== selected) {
-          setAmount("");
+          setMapping(undefined);
           setSelected(m?.messageID);
           setReview(false);
           setState({ status: "waiting" });
@@ -283,18 +293,9 @@ export function MessageDetail({
         if (!value.action) setReview(false);
         setError("");
         if (m?.kind === "asset") {
-          const asset = pair.assets.find((a) => a.mappingCommitment === m.asset.mappingCommitment);
-          // Token metadata is optional. The proved outcome and principal come from the message.
-          let formatted = "";
-          if (asset) {
-            try {
-              const a = await inspectAsset(r, asset);
-              formatted = formatUnits(m.asset.amount, a.decimals) + " " + asset.symbol;
-            } catch {
-              // Show the canonical base-unit amount when historical token metadata is unavailable.
-            }
-          }
-          if (current) setAmount(formatted);
+          // A receipt remains readable without metadata. Signing requires both Registries.
+          const route = await inspectAsset(r, m.asset).catch(() => undefined);
+          if (current) setMapping(route);
         }
       } catch (e) {
         if (!current) return;
@@ -481,7 +482,7 @@ export function MessageDetail({
             value={selected}
             onChange={(e) => {
               setReview(false);
-              setAmount("");
+              setMapping(undefined);
               setState({ status: "waiting" });
               setCancel(false);
               setFloor("0");
@@ -506,12 +507,13 @@ export function MessageDetail({
           <Row label={t("Fee version", "费率版本")}>{String(message.feeVersion)}</Row>
           {message.kind === "asset" ? (
             <>
-              <Row label={t("Principal", "本金")}>
-                {amount || message.asset.amount.toString() + " " + t("base units", "最小单位")}
+              <Row label={t("Principal", "本金")}>{principal(message.asset, mapping)}</Row>
+              <Row label={t("Mapping commitment", "映射承诺")}>
+                {message.asset.mappingCommitment}
               </Row>
-              {!amount && (
-                <Row label={t("Mapping commitment", "映射承诺")}>
-                  {message.asset.mappingCommitment}
+              {mapping?.legacyToken && (
+                <Row label={t("Original Metis token", "Metis 原代币合约")}>
+                  {mapping.legacyToken}
                 </Row>
               )}
               <Row label={t("Recipient", "收款人")}>{message.asset.recipient}</Row>
@@ -623,7 +625,9 @@ export function MessageDetail({
                 t("State changed. Refresh message details.", "状态已变更，请刷新消息详情。"),
               );
             const action = latest.action.action;
+            const checked = m.kind === "asset" ? await inspectAsset(r, m.asset) : undefined;
             return {
+              mapping: checked,
               transaction: latest.action.tx,
               beforeSend: async () => {
                 // Proof discovery and estimation can span several destination blocks.
@@ -667,7 +671,7 @@ export function MessageDetail({
                     <Row label={t("Refund address", "退款地址")}>{m.asset.refundRecipient}</Row>
                   )}
                   {m.kind === "asset" && (
-                    <Row label={t("Principal", "本金")}>{amount || String(m.asset.amount)}</Row>
+                    <Row label={t("Principal", "本金")}>{principal(m.asset, checked)}</Row>
                   )}
                   {m.kind === "generic" && (
                     <>

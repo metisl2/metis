@@ -6,7 +6,9 @@ For a local transfer, [start the browser devnet](#use-the-bridge-in-a-browser) a
 
 Run the local site and its two chains from the repository root. The first start builds the approved Genesis, funds the bridge and activates its routes. Setup requires Gloas and Amsterdam at genesis. The [dual-client L1](genesis-and-l1.md) uses `minimal` with three-second slots and 32 keys on each of Prysm and Lighthouse. When switching from a single wallet use a fresh directory and Compose project. Preserve each validator’s signing protection volume.
 
-For a planned stop, `make bridge-devnet-down` first waits for both Beacon nodes to authenticate the committee transitions from the original trusted checkpoint, including a finalized signature for the current period. It then stops both validators and saves the signed envelope for a common executed tip without blobs in `beacon-resume.json`. Keep the data directory and both signing protection volumes.
+For a planned stop, `make bridge-devnet-down` stops workers and signals all Metis members, allowing up to 60 seconds for request draining and database closure. If a stop fails, inspect the reported worker or member log. The command continues shutting down the remaining services and returns a failure. Confirm the processes have stopped before restarting. The local Prysm validator uses immediate shutdown on the short-slot preset.
+
+The shutdown procedure waits for both Beacon nodes to authenticate the committee transitions from the original trusted checkpoint, including a finalized signature for the current period. Leave both validators running while the command waits for a block without blobs in the first half of an eight-slot epoch. A late pause can advance Lighthouse finality on restart before its archive can serve the previous checkpoint to Prysm. The command stops both validators, checks the common executed tip again and saves its signed envelope in `beacon-resume.json`. Keep the data directory and both signing protection volumes.
 
 The initial Beacon configuration request times out after three seconds. If the committee check or tip capture fails, `make bridge-devnet-down` still stops the Compose project and returns an error. Check the Beacon logs and keep both databases. Without a saved tip, the next start waits for both clients to report the same canonical, fully executed head from their retained data. It cannot rebroadcast a missing envelope or reconstruct blob sidecars. If the heads cannot be reconciled, both validators stay offline.
 
@@ -35,7 +37,7 @@ Open the site URL printed by the startup command. Connect an injected Ethereum w
 
 ### Verify a fresh development deployment
 
-Use a dedicated fresh deployment for this check. The browser test funds a temporary wallet, operates both Owners' pause controls and restarts the local network with four pending withdrawals. Keep the same directory and Compose project for the whole run. Run these commands after the routes are ready and before stopping the services.
+Use a dedicated fresh deployment for this check. During setup the Ethereum Hub and Dispatcher transfer ownership to a dedicated local control account before the settlement publisher starts. The development proof signer keeps its own nonce sequence. For deployments created with the earlier shared signer, use a new work directory and Compose project for this check. Leave the existing deployment intact. The browser test funds a temporary wallet, operates both Owners' pause controls and restarts the local network with four pending withdrawals. Keep the same directory and Compose project for the whole run. Run these commands after the routes are ready and before stopping the services.
 
 ```sh
 pnpm --dir bridge-spa browser-live
@@ -45,14 +47,45 @@ METIS_BROWSER_RUN="$PWD/${METIS_BRIDGE_WORK:-build/bridge-devnet}" go test -coun
 
 Inspect `browser-transactions.json` for nine source messages. Eight should have an execution receipt. The Generic call to a missing selector should remain pending and reproduce `CallFailed()` when simulated. Compare the receipt, storage and account checks in `message-observations/`. The script independently reconstructs each delivery from source RPC history at the parent of its destination block. It also simulates cancellation by each asset recipient and sets the gas floor to twice the original target budget for both successful Generic calls. These simulations produce unsigned calldata in `history-rehearsals.json` and submit no wallet transactions. To prepare a new transaction, read the current head and simulate again.
 
-The browser records the first time it sees each RootRef in `live.json` or `latest.json` as milliseconds from the start of its publication check in `firstVisibleMs`. A live reference may be available while finality evidence is still being collected. The test waits for a permanent reference before stopping, then checks the object against the saved digest in `restoredRootRefs` after restart. Before the final shutdown, check the four entries in `proofCoverage` against the applicable `user-<height>.accepted.json` and wait for the corresponding `user-<height>.complete`. Use `make bridge-devnet-status MESSAGE_ID=0x…` to compare an executed withdrawal with the pending Generic call.
+Check all twelve submitted control hashes against mined senders, destinations, calldata, events and pinned state. A replacement transaction fails the control check. In `message-observations/fees.json`, compare the Ethereum Vault balance immediately before the first charged block with its balance at the last charged block. The difference must cover exactly the current session's source fees, including the pending call. Keep unrelated sends and Vault withdrawals outside this interval.
+
+The browser records the first verified observation of each RootRef in `firstVisibleMs`, measured from the start of the publication check. Before restarting, it waits for at least one permanent reference, saves `first-shutdown.committee.log` and compares the restored bytes with `restoredRootRefs`. A missing pointer or a withdrawn `live.json` can coexist with a valid permanent reference. Each advertised candidate must serve its RootRef, message, required Tiles and RootEvidence. The browser opens these against Settlement even if the Dispatcher already cached the root.
+
+For each delivered withdrawal, the browser allows up to 12 minutes for either catalog to cover the exact root. It also waits up to 12 minutes for permanent coverage of the complete set. Inspect `proofCoverage` for the first authenticating transaction and its Accepted ID, and for the mirror's independently verified reference and Accepted ID. Compare each root identity with `permanent`. Two valid proofs of one root may open different Accepted heights.
+
+Keep both services running. Wait for each corresponding `user-<height>.complete` marker and `last-settlement.json` covering the last withdrawal. The marker records registration. Check the permanent references separately. Run the following block in Bash before the final shutdown. A missing record or an unsuccessful verification leaves acceptance pending.
+
+```sh
+set -eu
+work=${METIS_BRIDGE_WORK:-build/bridge-devnet}
+run="$work/browser-transactions.json"
+test -s "$work/first-shutdown.committee.log"
+jq -e '.permanent as $p | (.proofCoverage | length) == 4 and
+  all(.proofCoverage[]; $p[.rootIdentity].rootRef != null)' "$run"
+ids=$(jq -er '[.proofCoverage[] | .acceptedID, .mirrorAcceptedID] +
+  [.permanent[].acceptedID] | unique[]' "$run")
+for id in $ids; do
+  h=$(jq -r --arg id "$id" 'select(.acceptedID == $id) | .height' "$work"/user-*.accepted.json | sort -u)
+  test -f "$work/user-$h.complete"
+  for evidence in "$work/accepted-finality/$id".*.evidence.json; do
+    test -s "$evidence"
+    checkpoint=${evidence#*"$id."}
+    "$work/metis-da" settlement verify-registration --work "$work" \
+      --accepted-id "$id" --checkpoint-id "${checkpoint%.evidence.json}"
+  done
+done
+make bridge-devnet-status MESSAGE_ID="$(jq -r '.messages[-1].messageID' "$run")"
+make bridge-devnet-status MESSAGE_ID="$(jq -r '.messages[] | select(.status == 0) | .messageID' "$run")"
+```
+
+Expect the last withdrawal to have executed and the failed Generic call to remain pending. Preserve the output with the initial stop and `restored.committee.log`. Then run `make bridge-devnet-down` and retain the new `shutdown.committee.log`.
 
 ### Send and recover a transfer
 
-For each inherited ERC20, use its registered `mappingCommitment` in the site's `assets` list. A single Ethereum token can have several historical Metis contracts. When symbols match, the selector includes part of the commitment. Check the full **Original Metis token** address when selecting the asset and again in each signing dialog. Both deposits and withdrawals use that contract. A mismatch between the Registries or a one-way Legacy entry blocks a new transfer.
+For each inherited ERC20, use its registered `mappingCommitment` in the site's `assets` list. A single Ethereum token can have several historical Metis contracts. When symbols match, the selector includes part of the commitment. Check the full **Original Metis token** address when selecting the asset and again in each signing dialog. Both deposits and withdrawals use that contract. Activity uses the original commitment even when the asset is absent from the current list. Check the address and commitment again when executing, cancelling or claiming a refund. A missing or inconsistent Registry entry or a one-way Legacy entry blocks signing. A closed send path can still have payments due.
 
 1. Select **Deposit** or **Withdraw**, a mapping, the principal, a destination recipient and a source refund address. The default refund address is your connected account. Verify it even when the destination belongs to someone else. For an ERC20, approve the exact amount to the Ethereum Escrow or Metis Outbox if prompted. Wait for inclusion and review the fresh quote before signing the send.
-2. Review each transaction separately. The dialog shows the attached value, outer gas limit and execution fee budget. Metis transactions also show the DA fee. The service fee applies once on the source send. The approval dialog previews the later send fee. Leave enough native balance for the value and both applicable network costs.
+2. Review each transaction separately. The dialog shows the attached value, outer gas limit and execution fee budget. Metis transactions also show the DA fee. The browser checks the estimated units, price multiplication and required balance for each request. Review and confirm again if the gas limit, execution budget or DA fee changes, even when the total stays the same or decreases. If the estimate is incomplete or inconsistent, check the RPC and retry simulation before signing. The service fee applies once on the source send. The approval dialog previews the later send fee. Leave enough native balance for the value and both applicable network costs.
 3. Open **Activity**. On another device, select the deployment and source network, import the source transaction hash and choose the individual message. The source receipt identifies the message and price. A confirmed source send can still be pending on the destination.
 4. The configured worker normally delivers deposits. For either direction you can submit from Activity once the destination can verify a covering root. Pay the destination network fee from the connected wallet. The site can recover from the configured source RPC when the mirror is offline. Ethereum uses an Accepted record and Metis uses an applied L1 origin. The source endpoint must retain the historical block, original logs and any required storage proofs.
 5. Check the destination outcome and finality. A pending asset can be [cancelled and refunded](#cancel-and-refund-principal) under the rules below.

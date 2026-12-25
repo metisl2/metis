@@ -20,6 +20,9 @@ import {
 
 const addr = (i: number) => toHex(i, { size: 20 });
 const h = (i: number) => toHex(i, { size: 32 });
+// The historical token is deliberately absent from the current list of new sends.
+const originalToken = addr(71);
+const legacyRoute = concatHex([h(70), h(71), h(4), h(6), h(1), h(3)]);
 const vectors = ["asset", "generic"].map(
   (name) =>
     JSON.parse(
@@ -676,7 +679,7 @@ async function installBridgeWallet(page: Page, account: string, chainId = 1) {
           params,
         }: {
           method: string;
-          params?: { data: string; value: string }[];
+          params?: { data: string; value: string; gas: string }[];
         }) => {
           if (method === "eth_accounts" || method === "eth_requestAccounts") return [account];
           if (method === "eth_chainId") return network;
@@ -685,6 +688,7 @@ async function installBridgeWallet(page: Page, account: string, chainId = 1) {
           if (method === "eth_sendTransaction") {
             const next = sessionStorage.getItem("signedTransaction") ? retry : tx;
             sessionStorage.setItem("signedTransaction", params![0].data);
+            sessionStorage.setItem("signedGas", params![0].gas);
             sessionStorage.setItem("signedValue", params![0].value);
             return next;
           }
@@ -817,7 +821,8 @@ for (const change of ["disable", "pause", "retire"] as const)
           break;
         case "eth_call": {
           const data = params[0].data;
-          if (data.startsWith(toFunctionSelector("result(bytes32)")))
+          if (data.startsWith(toFunctionSelector("route(bytes32)"))) result = legacyRoute;
+          else if (data.startsWith(toFunctionSelector("result(bytes32)")))
             result = concatHex([h(changed && change !== "pause" ? 4 : 0), h(0)]);
           else if (data.startsWith(toFunctionSelector("receiveRoute(bytes32,bytes32)")))
             result =
@@ -846,6 +851,8 @@ for (const change of ["disable", "pause", "retire"] as const)
     await button("Execute on Ethereum").click();
     const confirm = button("Confirm in wallet");
     await expect(confirm).toBeEnabled();
+    await expect(page.getByRole("dialog")).toContainText(originalToken);
+    await expect(page.getByRole("dialog")).toContainText(v.message.mappingCommitment);
     confirming = true;
     await confirm.click();
     if (change === "retire") {
@@ -992,7 +999,8 @@ for (const replaced of [true, false])
             break;
           case "eth_call": {
             const data = params[0].data as string;
-            if (data.startsWith(toFunctionSelector("result(bytes32)")))
+            if (data.startsWith(toFunctionSelector("route(bytes32)"))) result = legacyRoute;
+            else if (data.startsWith(toFunctionSelector("result(bytes32)")))
               result = concatHex([h(2), h(0)]);
             else if (data.startsWith(toFunctionSelector("debit(bytes32)")))
               result = h((params[1]?.blockHash === h(44) ? settled : refunded) ? 2 : 1);
@@ -1029,6 +1037,8 @@ for (const replaced of [true, false])
       await page.getByRole("button", { name: "Refund principal" }).click();
       const confirm = page.getByRole("button", { name: "Confirm in wallet" });
       await expect(confirm).toBeEnabled();
+      await expect(page.getByRole("dialog")).toContainText(originalToken);
+      await expect(page.getByRole("dialog")).toContainText(v.message.mappingCommitment);
       const reviewed = simulations.at(-1);
       expect(reviewed).toContain(accepted.slice(2));
       if (!replaced) {
@@ -1264,14 +1274,21 @@ async function reviewDeposit(page: Page, legacy: boolean) {
   expect(await page.evaluate(() => sessionStorage.getItem("signedValue"))).toBe(toHex(60545));
 }
 
-for (const cancel of [true, false]) {
+for (const scenario of ["cancel", "reprice", "generic"] as const) {
+  const cancel = scenario !== "generic";
   test(
-    cancel
-      ? "recipient can cancel a disabled deposit without the worker"
-      : "self-funded Generic deposit uses a larger gas floor and the complete Metis estimate",
+    scenario === "reprice"
+      ? "changing reviewed gas or fees requires another confirmation even within budget"
+      : cancel
+        ? "recipient can cancel a disabled deposit without the worker"
+        : "self-funded Generic deposit uses a larger gas floor and the complete Metis estimate",
     async ({ page }) => {
+      let gas = 131072n,
+        priority = scenario === "reprice" ? 2n : 1n,
+        price = 3n;
       const v = vectors[cancel ? 0 : 1];
       const account = getAddress(cancel ? v.message.recipient : addr(27));
+      let mismatch = false;
       const source = h(72);
       const { receipt, log } = assetReceipt(v, source, account);
       const root = bridgeMessageID(v.sourceDomain, 0n, v.canonical);
@@ -1315,12 +1332,21 @@ for (const cancel of [true, false]) {
             result = [log];
             break;
           case "eth_maxPriorityFeePerGas":
+            result = toHex(priority);
+            break;
           case "eth_getTransactionCount":
             result = "0x1";
             break;
           case "eth_call": {
             const data = params[0].data;
             switch (data.slice(0, 10)) {
+              case toFunctionSelector("route(bytes32)"):
+                expect(data.slice(10)).toBe(v.message.mappingCommitment.slice(2));
+                result =
+                  mismatch && chain === 1
+                    ? concatHex([h(70), h(72), h(4), h(6), h(1), h(3)])
+                    : legacyRoute;
+                break;
               case toFunctionSelector("result(bytes32)"):
                 result = concatHex([h(cancel ? 4 : 0), h(0)]);
                 break;
@@ -1378,6 +1404,9 @@ for (const cancel of [true, false]) {
             expect(fields[5]).toBe(config.l2.dispatcher);
             expect(fields[6]).toBe("0x");
             estimated.push(fields[7] as Hex);
+            const units = 128n + BigInt(((fields[7] as Hex).length - 2) / 2);
+            const budget = gas * BigInt(fields[3] as Hex);
+            const da = price * units;
             result = {
               parentBlockId: h(44),
               height: "0x12",
@@ -1386,9 +1415,13 @@ for (const cancel of [true, false]) {
               productionSource: "validator",
               coinbase: addr(33),
               protocolVersion: "0x1",
-              gas: "0x20000",
-              executionFeeBudget: toHex(0x20000n * BigInt(fields[3] as Hex)),
-              daFee: "0x13",
+              gas: toHex(gas),
+              executionFeeBudget: toHex(budget),
+              daGasUsed: toHex(units),
+              daGasPrice: toHex(price),
+              daFee: scenario === "cancel" && estimated.length === 2 ? "0x0" : toHex(da),
+              estimatedTotalNetworkFee: toHex(budget + da),
+              requiredBalance: toHex(budget + da),
             };
             break;
           }
@@ -1421,16 +1454,53 @@ for (const cancel of [true, false]) {
       if (cancel) {
         await expect(dialog).toContainText("Delivery may win the race");
         await expect(dialog).toContainText(getAddress(v.message.refundRecipient));
+        await expect(dialog).toContainText(originalToken);
+        await expect(dialog).toContainText(v.message.mappingCommitment);
+      }
+      const signed = () => page.evaluate(() => sessionStorage.getItem("signedTransaction"));
+      if (scenario === "reprice") {
+        await expect(dialog).toContainText("131072");
+        await expect(dialog).toContainText("0.000000000000393216 METIS");
+        // Raise the limit with an unchanged budget, then lower each cost independently.
+        for (const [limit, tip, unitPrice, displayed] of [
+          [196608n, 1n, 3n, "196608"],
+          [122880n, 1n, 3n, "122880"],
+          [122880n, 1n, 2n, "0.000000000000001416 METIS"],
+          [122880n, 1n, 4n, "0.000000000000002832 METIS"],
+          [122880n, 2n, 4n, "0.00000000000036864 METIS"],
+          [122880n, 1n, 4n, "0.00000000000024576 METIS"],
+        ] as const) {
+          gas = limit;
+          priority = tip;
+          price = unitPrice;
+          await button("Confirm in wallet").click();
+          await expect(dialog).toContainText(displayed);
+          await expect(dialog.getByRole("alert")).toContainText("Quote changed");
+          expect(await signed()).toBeNull();
+        }
+      } else if (cancel) {
+        // Only the second estimate understates DA. No wallet submission is allowed.
+        await button("Confirm in wallet").click();
+        await expect(dialog.getByRole("alert")).toBeVisible();
+        expect(await signed()).toBeNull();
+        await button("Retry simulation").click();
+        await expect(dialog).toContainText(originalToken);
+        mismatch = true;
+        await button("Confirm in wallet").click();
+        await expect(dialog.getByRole("alert")).toBeVisible();
+        expect(await signed()).toBeNull();
+        mismatch = false;
+        await button("Retry simulation").click();
       } else {
         await expect(dialog).toContainText("Forwarded gas");
         await expect(dialog).toContainText("700000");
       }
       await button("Confirm in wallet").click();
-      const signed = () => page.evaluate(() => sessionStorage.getItem("signedTransaction"));
       await expect.poll(signed).not.toBeNull();
+      expect(await page.evaluate(() => sessionStorage.getItem("signedGas"))).toBe(toHex(gas));
       const data = (await signed()) as Hex;
       expect(simulated).toContain(data);
-      expect(estimated).toEqual([data, data]);
+      expect(estimated).toEqual(Array(scenario === "reprice" ? 8 : cancel ? 5 : 2).fill(data));
       const call = decodeFunctionData({ abi: contracts, data });
       expect(call.functionName).toBe(cancel ? "cancelAsset" : "executeMessages");
       if (call.functionName === "executeMessages")

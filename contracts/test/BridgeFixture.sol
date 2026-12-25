@@ -151,24 +151,24 @@ abstract contract BridgeFixture is Test {
         );
     }
 
-    function _installL2(address h, address d, address e) internal {
+    function _outboxArgs(address d, address e, uint64 genesisE) internal view returns (bytes memory) {
         DeploymentProof.Deployment memory account = DeploymentProof.Deployment(
             vm.parseJsonAddress(vector, ".settlement.who"), vm.parseJsonBytes32(vector, ".settlement.code")
         );
         AcceptedStorage.Route memory settlement =
             AcceptedStorage.Route(account, M, vm.parseJsonBytes32(vector, ".instance"));
-        deployCodeTo(
-            "L2Outbox.sol:L2Outbox",
-            abi.encode(
-                address(this),
-                outbound,
-                L2Outbox.Config(160000, 4096, fixtureCapacity, 10, 13),
-                settlement,
-                DeploymentProof.Deployment(d, bytes32("proxy")),
-                e
-            ),
-            L2_OUTBOX
+        return abi.encode(
+            address(this),
+            outbound,
+            L2Outbox.Config(160000, 4096, fixtureCapacity, genesisE, 13),
+            settlement,
+            DeploymentProof.Deployment(d, bytes32("proxy")),
+            e
         );
+    }
+
+    function _installL2(address h, address d, address e) internal {
+        deployCodeTo("L2Outbox.sol:L2Outbox", _outboxArgs(d, e, 10), L2_OUTBOX);
         deployCodeTo(
             "L2BridgeDispatcher.sol:L2BridgeDispatcher",
             abi.encode(address(this), inbound, DeploymentProof.Deployment(h, bytes32("proxy")), fixtureCapacity, e),

@@ -53,6 +53,7 @@ export async function verifyRoute(route: Route) {
 const routeAbi = parseAbi([
   "function callerAddress(bytes32 sourceDomain,address sourceSender) view returns (address)",
 ]);
+export type AssetMapping = Awaited<ReturnType<typeof inspectAsset>>;
 export async function inspectAsset(
   r: {
     inbound: boolean;
@@ -61,7 +62,7 @@ export async function inspectAsset(
     source: PublicClient;
     target: PublicClient;
   },
-  asset: Asset,
+  asset: Pick<Asset, "mappingCommitment">,
 ) {
   async function route(client: PublicClient, address: Address) {
     return client.readContract({

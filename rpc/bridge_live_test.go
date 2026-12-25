@@ -304,8 +304,8 @@ func TestBridgeSnapshotContinuation(t *testing.T) {
 	switch os.Getenv("METIS_BRIDGE_ANCHOR") {
 	case "asset-return":
 		wantCount = 3 // Mapping v2 opens the next epoch after two v1 burns.
-	case "asset-minted":
-		wantCount = 0 // Source enabled, ERC20 minted, first outbound burn still pending.
+	case "asset-minted", "empty":
+		wantCount = 0 // Asset or Generic sending enabled before the first outbound message.
 	}
 	if err != nil || !box.Present || box.Count != wantCount {
 		t.Fatalf("installed Outbox %+v: %v", box, err)

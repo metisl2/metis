@@ -1,7 +1,11 @@
 # Sourced after selecting the local work directory and primary Beacon endpoint.
 # A running head alone does not establish that both clients retained a
 # complete chain of signed updates from the original trusted checkpoint.
-period_slots=$(curl -fsS --max-time 3 "$bn0/eth/v1/config/spec" | jq -er '.data | (.SLOTS_PER_EPOCH|tonumber) * (.EPOCHS_PER_SYNC_COMMITTEE_PERIOD|tonumber)')
+read -r epoch_slots period_epochs < <(
+  curl -fsS --max-time 3 "$bn0/eth/v1/config/spec" |
+    jq -er '.data | [.SLOTS_PER_EPOCH, .EPOCHS_PER_SYNC_COMMITTEE_PERIOD] | map(tonumber) | @tsv'
+)
+period_slots=$((epoch_slots * period_epochs))
 slot_seconds=$(jq -er .slotSeconds "$work/source/authority.json")
 # The saved tip is the last possible proposal before both signers stopped.
 # Even an immediate proposal needs a strictly later signature in the same

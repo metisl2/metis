@@ -187,7 +187,11 @@ test("Metis fee request includes all twelve dynamic transaction fields and separ
     protocolVersion: "0x1",
     gas: "0x5300",
     executionFeeBudget: "0xa600",
+    daGasUsed: "0x80",
+    daGasPrice: "0x2",
     daFee: "0x100",
+    estimatedTotalNetworkFee: "0xa700",
+    requiredBalance: "0xa700",
   };
   const client = createPublicClient({
     transport: custom({
@@ -233,6 +237,7 @@ test("Metis fee request includes all twelve dynamic transaction fields and separ
   estimate.coinbase = "0x" + "31".repeat(20);
   estimate.gas = "0x5500";
   estimate.executionFeeBudget = "0xaa00";
+  estimate.requiredBalance = "0xab00";
   const auction = await prepare();
   assert.deepEqual(auction.metis, {
     ...quote.metis,

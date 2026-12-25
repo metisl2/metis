@@ -66,7 +66,9 @@ export function decodeAcceptedOpening(raw: Hex) {
   if (encodeAcceptedOpening(proof) !== raw) throw Error("noncanonical RootProof");
   return proof;
 }
-export function readRootRef(raw: Hex) {
+export function readRootRef(raw: Hex, expectedRef?: Hash) {
+  if (expectedRef !== undefined && tagged("ROOT_REF", raw) !== expectedRef)
+    throw Error("RootRef identity mismatch");
   const ref = decodeAbiParameters(refCodec, raw);
   if (encodeAbiParameters(refCodec, ref) !== raw) throw Error("noncanonical RootRef");
   const [sourceDomain, epochCapacity, rootGlobalCount, root, tileFormatVersion, evidenceID] = ref;
@@ -346,20 +348,18 @@ export async function staticExecution(
   return [transaction];
 }
 
-async function buildExecution(
+async function openRange(
   plan: ExecutionPlan,
   wanted: DeliveryRequest,
   rootRef: Hash,
   expectedRoot?: Hash,
 ) {
   if (!isHash(rootRef)) throw Error("invalid root reference");
-  const { origin, client, route, reader } = plan;
+  const { origin, reader } = plan;
   await plan.checkChain();
-  const binary = async (path: string, limit = 2 * 1024 * 1024) =>
-    toHex(await reader.read(origin, path, limit));
-  const raw = await binary(`v1/rootrefs/${rootRef}.bin`, 192);
-  if (tagged("ROOT_REF", raw) !== rootRef) throw Error("RootRef identity mismatch");
-  const { identity: r, tileFormatVersion, evidenceID, rootID } = readRootRef(raw);
+  const raw = toHex(await reader.read(origin, `v1/rootrefs/${rootRef}.bin`, 192));
+  const ref = readRootRef(raw, rootRef);
+  const { identity: r, tileFormatVersion, rootID } = ref;
   if (expectedRoot && rootID !== expectedRoot)
     throw new CatalogRootMismatch("entry belongs to another root");
   if (tileFormatVersion !== tileFormatV1) throw Error("unsupported tile format version");
@@ -402,7 +402,94 @@ async function buildExecution(
     canonicals.map((raw, i) => bridgeMessageID(r.sourceDomain, wanted.nonce + BigInt(i), raw)),
     reader,
   );
+  return { ref, bytes: raw, canonicals, aux };
+}
+
+// Check a mirror independently of the receiver cache, even after delivery.
+export async function verifyPublishedRange(
+  origin: URL,
+  client: PublicClient,
+  route: StaticExecutionRoute,
+  wanted: MessageRange,
+  rootRef: Hash,
+) {
+  const plan = executionPlan(origin, client, route, new StaticReader());
+  const { ref, bytes } = await openRange(plan, wanted, rootRef);
+  return { ...ref, bytes, proof: await readRootEvidence(plan, ref) };
+}
+
+async function readRootEvidence(
+  plan: ExecutionPlan,
+  { identity: r, evidenceID }: ReturnType<typeof readRootRef>,
+) {
+  const { origin, client, route, reader } = plan;
   const { fixed, verifySealed } = await plan.checkedRoute();
+  const blob = toHex(
+    await reader.read(origin, `v1/root-evidence/${evidenceID}.bin`, 2 * 1024 * 1024),
+  );
+  if (tagged("ROOT_EVIDENCE", blob) !== evidenceID) throw Error("root evidence identity mismatch");
+  const evidence = decodeAbiParameters(evidenceCodec, blob);
+  if (encodeAbiParameters(evidenceCodec, evidence) !== blob)
+    throw Error("noncanonical RootEvidence");
+  const [batchCommitment, proofConfigHash, post, proof] = evidence;
+  const record = encodeAbiParameters(recordCodec, [batchCommitment, proofConfigHash, post]);
+  const opening = decodeAcceptedOpening(proof);
+  const { height, acceptedID } = opening;
+
+  const acceptedCodec = [
+    ...parseAbiParameters("bytes32,bytes32,bytes32,bytes32,bytes32"),
+    recordCodec[2],
+  ] as const;
+  const computed = keccak256(
+    encodeAbiParameters(acceptedCodec, [
+      tag("ACCEPTED"),
+      route.network,
+      route.instance,
+      batchCommitment,
+      proofConfigHash,
+      post,
+    ]),
+  );
+  if (computed !== acceptedID || post.consensusHeight !== height || !post.outbox.present)
+    throw Error("AcceptedRecord identity mismatch");
+  if (post.outbox.identity !== r.sourceDomain) throw Error("wrong Accepted Outbox domain");
+  if (post.outbox.count === r.rootGlobalCount) {
+    if (proof.length !== 130 || post.outbox.root !== r.root)
+      throw Error("root differs from Accepted checkpoint");
+  } else {
+    if (post.outbox.count <= r.rootGlobalCount || r.epochCount !== r.epochCapacity)
+      throw Error("invalid sealed Epoch");
+    await verifySealed(post.executionStateRoot, r, opening);
+  }
+  const [installed, installedID] = await client.readContract({
+    address: route.settlement,
+    abi: settlementRecord,
+    functionName: "readAcceptedRecord",
+    args: [height],
+    ...fixed,
+  });
+  if (
+    installedID !== acceptedID ||
+    encodeAbiParameters(recordCodec, [
+      installed.batchCommitment,
+      installed.proofConfigHash,
+      installed.postAnchor,
+    ]) !== record
+  )
+    throw Error("AcceptedRecord differs from target settlement");
+  return proof;
+}
+
+async function buildExecution(
+  plan: ExecutionPlan,
+  wanted: DeliveryRequest,
+  rootRef: Hash,
+  expectedRoot?: Hash,
+) {
+  const { client, route } = plan;
+  const { ref, canonicals, aux } = await openRange(plan, wanted, rootRef, expectedRoot);
+  const { identity: r, rootID } = ref;
+  const { fixed } = await plan.checkedRoute();
   const digest = await client.readContract({
     ...fixed,
     address: route.dispatcher,
@@ -410,62 +497,7 @@ async function buildExecution(
     functionName: "authenticatedRoots",
     args: [r.rootGlobalCount, r.root],
   });
-  let authenticationEvidence: Hex = "0x";
-  if (digest === zeroHash) {
-    const blob = await binary(`v1/root-evidence/${evidenceID}.bin`);
-    if (tagged("ROOT_EVIDENCE", blob) !== evidenceID)
-      throw Error("root evidence identity mismatch");
-    const evidence = decodeAbiParameters(evidenceCodec, blob);
-    if (encodeAbiParameters(evidenceCodec, evidence) !== blob)
-      throw Error("noncanonical RootEvidence");
-    const [batchCommitment, proofConfigHash, post, proof] = evidence;
-    const record = encodeAbiParameters(recordCodec, [batchCommitment, proofConfigHash, post]);
-    const opening = decodeAcceptedOpening(proof);
-    const { height, acceptedID } = opening;
-
-    const acceptedCodec = [
-      ...parseAbiParameters("bytes32,bytes32,bytes32,bytes32,bytes32"),
-      recordCodec[2],
-    ] as const;
-    const computed = keccak256(
-      encodeAbiParameters(acceptedCodec, [
-        tag("ACCEPTED"),
-        route.network,
-        route.instance,
-        batchCommitment,
-        proofConfigHash,
-        post,
-      ]),
-    );
-    if (computed !== acceptedID || post.consensusHeight !== height || !post.outbox.present)
-      throw Error("AcceptedRecord identity mismatch");
-    if (post.outbox.identity !== r.sourceDomain) throw Error("wrong Accepted Outbox domain");
-    if (post.outbox.count === r.rootGlobalCount) {
-      if (proof.length !== 130 || post.outbox.root !== r.root)
-        throw Error("root differs from Accepted checkpoint");
-    } else {
-      if (post.outbox.count <= r.rootGlobalCount || r.epochCount !== r.epochCapacity)
-        throw Error("invalid sealed Epoch");
-      await verifySealed(post.executionStateRoot, r, opening);
-    }
-    const [installed, installedID] = await client.readContract({
-      address: route.settlement,
-      abi: settlementRecord,
-      functionName: "readAcceptedRecord",
-      args: [height],
-      ...fixed,
-    });
-    if (
-      installedID !== acceptedID ||
-      encodeAbiParameters(recordCodec, [
-        installed.batchCommitment,
-        installed.proofConfigHash,
-        installed.postAnchor,
-      ]) !== record
-    )
-      throw Error("AcceptedRecord differs from target settlement");
-    authenticationEvidence = proof;
-  }
+  const authenticationEvidence = digest === zeroHash ? await readRootEvidence(plan, ref) : "0x";
   const range = {
     rootCount: r.rootGlobalCount,
     rootProof: authenticationEvidence,

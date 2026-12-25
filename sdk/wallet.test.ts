@@ -6,7 +6,9 @@ import {
   custom,
   decodeFunctionData,
   erc20Abi,
+  encodeFunctionData,
   encodeAbiParameters,
+  fromRlp,
   parseAbiParameters,
   toEventSelector,
   type TransactionReceipt,
@@ -398,4 +400,95 @@ test("Ethereum wallet simulates the exact gas and fee terms before returning a q
   });
   assert.equal(quote.gas, 0x45678n);
   assert.equal(simulated, true);
+});
+
+test("check the Metis DA meter and balance for each approval and asset send", async () => {
+  const sender = address(9);
+  const approval = encodeFunctionData({
+    abi: erc20Abi,
+    functionName: "approve",
+    args: [outbox, 51n],
+  });
+  const send = encodeFunctionData({
+    abi: outboxABI,
+    functionName: "sendAsset",
+    args: [
+      { mappingCommitment: domain, amount: 51n, recipient: sender, refundRecipient: sender },
+      domain,
+      1n,
+    ],
+  });
+  for (const [to, data, value, units, da, required] of [
+    [token, approval, 0n, 196n, 588n, 120588n],
+    [outbox, send, 13n, 324n, 972n, 120985n],
+  ] as const) {
+    let changes: Record<string, Hex | undefined> = {};
+    const client = createPublicClient({
+      transport: custom({
+        request: async ({ method, params }) => {
+          if (method === "eth_getBlockByNumber") return { baseFeePerGas: "0x1", transactions: [] };
+          if (method === "eth_maxPriorityFeePerGas") return "0x1";
+          if (method === "eth_getTransactionCount") return "0x1";
+          assert.equal(method, "metis_estimateTransactionFees");
+          const fields = fromRlp(("0x" + params[1].slice(4)) as Hex);
+          assert.ok(Array.isArray(fields));
+          assert.deepEqual(fields.slice(5), [
+            to,
+            value ? "0x0d" : "0x",
+            data,
+            [],
+            "0x",
+            "0x",
+            "0x",
+          ]);
+          return {
+            parentBlockId: domain,
+            height: "0x2d",
+            executionTime: "0x3",
+            estimatedOpenTime: "0x2",
+            productionSource: "validator",
+            coinbase: address(33),
+            protocolVersion: "0x1",
+            gas: toHex(60000n),
+            executionFeeBudget: toHex(120000n),
+            daGasUsed: toHex(units),
+            daGasPrice: "0x3",
+            daFee: toHex(da),
+            requiredBalance: toHex(required),
+            estimatedTotalNetworkFee: toHex(120000n + da),
+            ...changes,
+          };
+        },
+      }),
+    });
+    const price = () => estimateWalletTransaction(client, 1088, true, sender, { to, value, data });
+    assert.equal((await price()).da, da);
+    const quoteAt = (rate: bigint) => ({
+      daGasPrice: toHex(rate),
+      daFee: toHex(rate * units),
+      requiredBalance: toHex(120000n + value + rate * units),
+      estimatedTotalNetworkFee: toHex(120000n + rate * units),
+    });
+    changes = quoteAt(0n);
+    assert.equal((await price()).da, 0n);
+    for (const invalid of [
+      { daFee: "0x0" },
+      {
+        daGasUsed: "0x1",
+        daFee: "0x3",
+        requiredBalance: toHex(120003n + value),
+        estimatedTotalNetworkFee: toHex(120003n),
+      },
+      { daGasPrice: undefined },
+      { daGasUsed: undefined },
+      { requiredBalance: "0x1" },
+      quoteAt(1n << 64n),
+      { daFee: "0x" },
+      { estimatedTotalNetworkFee: toHex(da - 1n) },
+      { estimatedTotalNetworkFee: toHex(120001n + da) },
+    ] as const) {
+      changes = invalid;
+      await assert.rejects(price, /Metis fee estimate/);
+    }
+  }
 });

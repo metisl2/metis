@@ -2,7 +2,8 @@
 pragma solidity 0.8.39;
 
 import {BridgeFixture} from "./BridgeFixture.sol";
-import {StateOpening, StateOpenings, BootstrapStage, AssetKind} from "../contracts/shared/bridge/Bridge.sol";
+import {L2Outbox} from "../contracts/l2/bridge/L2Outbox.sol";
+import {IOutbox, StateOpening, StateOpenings, BootstrapStage, AssetKind} from "../contracts/shared/bridge/Bridge.sol";
 import {AcceptedRecord, acceptedID} from "../contracts/l1/SettlementRange.sol";
 import {L1Origin} from "../contracts/l2/origin/L1Origin.sol";
 import {SYSTEM_CALLER} from "../contracts/l2/system/SystemAddresses.sol";
@@ -41,6 +42,29 @@ contract BridgeBootstrapTest is BridgeFixture {
         assertEq(s, me);
         assertEq(root, 0);
         assertEq(g, 0);
+    }
+
+    function testBootstrapRequiresPostGenesisExecutionHeight() external {
+        StateOpenings memory p;
+        (p.account, p.values) = abi.decode(vm.parseJsonBytes(vector, ".bootstrap"), (bytes[], bytes[][]));
+        AcceptedRecord memory record = abi.decode(vm.parseJsonBytes(vector, ".record"), (AcceptedRecord));
+        bytes32 id = vm.parseJsonBytes32(vector, ".acceptedID");
+        assertEq(acceptedID(M, vm.parseJsonBytes32(vector, ".instance"), record), id);
+        assertEq(record.postAnchor.executionHeight, 42);
+        assertEq(p.values.length, 14);
+        // Keep the same authenticated record and opening. Only Genesis E changes.
+        for (uint64 g = 41; g <= 43; ++g) {
+            L2Outbox candidate =
+                L2Outbox(deployCode("L2Outbox.sol:L2Outbox", _outboxArgs(address(l1), address(escrow), g)));
+            assertEq(candidate.genesisExecutionHeight(), g);
+            if (g >= 42) vm.expectRevert(IOutbox.InvalidRoute.selector);
+            candidate.proveBootstrap(bootstrapID, id, record, p);
+            (uint64 blockNumber, BootstrapStage stage) = candidate.bootstrap();
+            assertEq(blockNumber, g == 41 ? 80 : 0);
+            assertEq(uint8(stage), g == 41 ? 1 : 0);
+            (bytes32 source, bytes32 root, uint64 count) = candidate.executionCheckpoint();
+            assertEq(abi.encode(source, root, count), new bytes(96));
+        }
     }
 
     function testHistoricalIdentityAndRecordOpening() external {
