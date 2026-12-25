@@ -1,15 +1,20 @@
 // Driven by check.sh with a disposable, unlocked Anvil.
-import { businessOwner } from "../bridge/accounts.mjs";
+import { deriveLegacyLeaves, legacyBatch, checkBatch } from "./legacy.mjs";
+import { checkOpening } from "./genesis.mjs";
+import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
+import * as accounts from "../bridge/accounts.mjs";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { createServer } from "node:http";
 import assert from "node:assert/strict";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   createPublicClient,
+  concatHex,
   decodeEventLog,
   decodeFunctionData,
+  erc20Abi,
   encodeDeployData,
   encodeFunctionData,
   getContractAddress,
@@ -39,6 +44,7 @@ for (const { protocolVersion, scheduleCommitment, proofConfigHash } of [
   });
 }
 const [work, url] = process.argv.slice(2);
+const sources = { el0: url, el1: url };
 const client = createPublicClient({ transport: http(url) });
 const [deployer, upgradeOwner, owner] = await client.request({ method: "eth_accounts" });
 const chainId = await client.getChainId();
@@ -134,22 +140,16 @@ assert.equal(otherDeployment.proofConfigHash, expected.proofConfigHash);
 const adapter = JSON.parse(
   readFileSync("contracts/out/SettlementVerifierFixture.sol/SettlementVerifierFixture.json"),
 );
+async function send(transaction) {
+  const hash = await client.request({ method: "eth_sendTransaction", params: [transaction] });
+  const receipt = await client.waitForTransactionReceipt({ hash });
+  assert.equal(receipt.transactionHash, hash);
+  assert.equal(receipt.status, "success");
+  return receipt;
+}
 const deployContract = async (artifact, args) => {
-  const hash = await client.request({
-    method: "eth_sendTransaction",
-    params: [
-      {
-        from: owner,
-        data: encodeDeployData({
-          abi: artifact.abi,
-          bytecode: artifact.bytecode.object,
-          args,
-        }),
-      },
-    ],
-  });
-  const { contractAddress: address, status } = await client.waitForTransactionReceipt({ hash });
-  assert.equal(status, "success");
+  const data = encodeDeployData({ abi: artifact.abi, bytecode: artifact.bytecode.object, args });
+  const { contractAddress: address } = await send({ from: owner, data });
   return { address, codeHash: keccak256(await client.getCode({ address })) };
 };
 const deployAdapter = (configHash) => deployContract(adapter, [configHash]);
@@ -276,31 +276,18 @@ await assert.rejects(
   /missing broadcast receipt/,
 );
 assert(!existsSync(record("external")));
-for (const action of independent.ownerActions) {
-  const hash = await client.request({
-    method: "eth_sendTransaction",
-    params: [{ from: owner, to: action.to, data: action.data }],
-  });
-  assert.equal((await client.waitForTransactionReceipt({ hash })).status, "success");
-}
+for (const { to, data } of independent.ownerActions) await send({ from: owner, to, data });
 // Separate owner grants count only in a state with the approved governance still in place.
-const transfer = async (next) => {
-  const hash = await client.request({
-    method: "eth_sendTransaction",
-    params: [
-      {
-        from: owner,
-        to: independent.contracts.Settlement.address,
-        data: encodeFunctionData({
-          abi: parseAbi(["function transferOwnership(address)"]),
-          functionName: "transferOwnership",
-          args: [next],
-        }),
-      },
-    ],
+const transfer = (next) =>
+  send({
+    from: owner,
+    to: independent.contracts.Settlement.address,
+    data: encodeFunctionData({
+      abi: parseAbi(["function transferOwnership(address)"]),
+      functionName: "transferOwnership",
+      args: [next],
+    }),
   });
-  assert.equal((await client.waitForTransactionReceipt({ hash })).status, "success");
-};
 await transfer(deployer);
 await assert.rejects(run("export", join(work, "external"), { url }), /pending owner/);
 assert(!existsSync(record("external")));
@@ -386,12 +373,16 @@ const bridge = {
   baseFee: 1,
   perByteFee: 1,
   perGasFee: 1,
-  assetServiceGasUnits: 50000,
+  assetFee: 50000,
+  registryOwner: owner,
+  outboxOwner: config.owner,
+  dispatcherOwner: owner,
+  vaultOwner: owner,
   issuanceWei: "1000000000000000000",
   receiverCodeHash: id("receiver"),
   outboxCodeHash: id("outbox"),
   factoryCodeHash: keccak256(await client.getCode({ address: factory })),
-  funding: { upgradeOwnerWei: 7, backingWei: 29 },
+  funding: { backingWei: 29 },
 };
 for (const [field, value, message] of [
   ["anchor", [id("different allocation"), ...bridge.anchor.slice(1)], /settlement anchor/],
@@ -405,7 +396,7 @@ for (const [field, value, message] of [
 await plan("bridge-fixtures", bridge, "bridge");
 const suite = await broadcast("bridge-fixtures");
 const afterBridge = await nonce();
-const retryBridge = await deployLocal("bridge", join(work, "bridge-fixtures"), bridge, url, []);
+const retryBridge = await deployLocal("bridge", join(work, "bridge-fixtures"), bridge, sources, []);
 assert.deepEqual(retryBridge.record, suite);
 assert.equal(await nonce(), afterBridge);
 assert.equal(
@@ -425,24 +416,21 @@ for (const [functionName, args] of [
   ["setFees", [1n, 1n, 1n, 60000n]],
   ["setGenericLimits", [120000n, 1024n]],
 ]) {
-  const hash = await client.request({
-    method: "eth_sendTransaction",
-    params: [
-      {
-        from: bridge.owner,
-        to: hub,
-        data: encodeFunctionData({ abi: hubABI, functionName, args }),
-      },
-    ],
+  await send({
+    from: bridge.owner,
+    to: hub,
+    data: encodeFunctionData({ abi: hubABI, functionName, args }),
   });
-  assert.equal((await client.waitForTransactionReceipt({ hash })).status, "success");
 }
-const resumed = await deployLocal("bridge", join(work, "bridge-fixtures"), bridge, url, []);
+const addresses = record("bridge-fixtures");
+renameSync(addresses, addresses + ".before-restart");
+const resumed = await deployLocal("bridge", join(work, "bridge-fixtures"), bridge, sources, []);
 assert.deepEqual(resumed.record, suite);
+assert.deepEqual(JSON.parse(readFileSync(addresses)), suite);
 assert.equal(await nonce(), afterBridge + 2);
 for (const [functionName, expected] of [
   ["feeVersion", 2n],
-  ["assetServiceGasUnits", 60000n],
+  ["assetFee", 60000n],
   ["maxTargetGas", 120000n],
   ["maxDataBytes", 1024n],
 ]) {
@@ -451,23 +439,252 @@ for (const [functionName, expected] of [
 const rates = await client.getContractEvents({
   address: hub,
   abi: hubABI,
-  eventName: "FeeConfigUpdated",
+  eventName: "FeesChanged",
   fromBlock: 0n,
   strict: true,
 });
 assert.deepEqual(
-  rates.map(({ args: r }) => [
-    r.version,
-    r.baseFee,
-    r.bytePrice,
-    r.gasPrice,
-    r.assetServiceGasUnits,
-  ]),
+  rates.map(({ args: r }) => [r.version, r.baseFee, r.bytePrice, r.gasPrice, r.assetFee]),
   [
     [1n, 1n, 1n, 1n, 50000n],
     [2n, 1n, 1n, 1n, 60000n],
   ],
 );
+const controller = keccak256(
+  JSON.parse(readFileSync("contracts/out/LegacyTokenController.sol/LegacyTokenController.json"))
+    .deployedBytecode.object,
+);
+const registryABI = JSON.parse(
+  readFileSync("contracts/out/LegacyAssetMappingRegistry.sol/LegacyL1AssetMappingRegistry.json"),
+).abi;
+const escrowABI = parseAbi(["function lockedERC20(address) view returns(uint256)"]);
+// A separate holder pays the predicted proxy before approval, preserving the deployer nonce.
+// Two original contracts can be admitted. The third is still a funded liability.
+const underlying = await deployContract(
+  JSON.parse(readFileSync("contracts/out/DevelopmentERC20.sol/DevelopmentERC20.json")),
+  ["Inherited", "OLD", owner],
+);
+const historical = JSON.parse(
+  readFileSync("contracts/out/LegacyAsset.t.sol/HistoricalRepresentation.json"),
+);
+const originals = [];
+for (let i = 0; i < 3; i++) {
+  const original = await deployContract(historical, [underlying.address]);
+  const supply = await client.readContract({
+    address: original.address,
+    abi: erc20Abi,
+    functionName: "totalSupply",
+  });
+  assert.equal(supply, 100n);
+  originals.push(original);
+}
+const existing = suite.contracts.METIS.address;
+const pending = { address: owner, codeHash: id("inherited token") };
+for (const { name, priorToken, inventory, approved, opening, prefunded = false } of [
+  { name: "legacy-empty", priorToken: existing, inventory: [], approved: 0, opening: 0n },
+  { name: "legacy-pending", priorToken: existing, inventory: [pending], approved: 0, opening: 0n },
+  {
+    name: "legacy-opening",
+    priorToken: existing,
+    inventory: [pending],
+    approved: 1,
+    opening: 9007199254740993n,
+  },
+  {
+    name: "legacy-prefunded",
+    priorToken: underlying.address,
+    inventory: originals,
+    approved: 2,
+    opening: 300n,
+    prefunded: true,
+  },
+]) {
+  const start = await nonce();
+  const predicted = (offset) => ({
+    Account: getContractAddress({ from: deployer, nonce: BigInt(start + offset) }),
+  });
+  const escrow = predicted(1).Account;
+  const balance = (account, blockHash) =>
+    client.readContract({
+      address: priorToken,
+      abi: erc20Abi,
+      functionName: "balanceOf",
+      args: [account],
+      blockHash,
+      requireCanonical: true,
+    });
+  const fund = (from) =>
+    send({
+      from,
+      to: priorToken,
+      data: encodeFunctionData({
+        abi: erc20Abi,
+        functionName: "transfer",
+        args: [escrow, opening],
+      }),
+    });
+  let payment;
+  if (prefunded) {
+    const startBlock = (await client.getBlock()).hash;
+    assert.equal(await balance(escrow, startBlock), 0n);
+    payment = await fund(owner);
+    const backing = payment.blockHash;
+    assert.equal(
+      await client.getCode({ address: escrow, blockHash: backing, requireCanonical: true }),
+      undefined,
+    );
+    assert.equal(await balance(escrow, backing), 300n);
+    assert.equal((await balance(owner, startBlock)) - (await balance(owner, backing)), 300n);
+    assert.equal(await nonce(), start);
+  }
+  const l1CodeHash = keccak256(await client.getCode({ address: priorToken }));
+  const decimals = await client.readContract({
+    address: priorToken,
+    abi: erc20Abi,
+    functionName: "decimals",
+  });
+  const legacy = {
+    approvedMappings: zeroHash,
+    tokens: opening ? [priorToken] : [],
+    amounts: opening ? [String(opening)] : [],
+  };
+  const manifest = {
+    Instance: network,
+    GenericBridge: {
+      Escrow: predicted(1),
+      Hub: predicted(3),
+      Receiver: predicted(6),
+      Registry: predicted(8),
+      L1METISToken: predicted(11).Account,
+    },
+    Migration: {
+      PreservedTokens: inventory.map(({ address }) => ({ L1Token: priorToken, L2Asset: address })),
+      ApprovedMappings: zeroHash,
+      AssetApprovals: inventory.slice(0, approved).map(({ address, codeHash }, i) => ({
+        Registration: {
+          L1Token: priorToken,
+          L2Asset: address,
+          Generation: i + 1,
+          Directions: 3,
+          Decimals: decimals,
+          L1CodeHash: l1CodeHash,
+          L2CodeHash: codeHash,
+        },
+        Funding: {
+          LiabilityRoot: id("approved liabilities"),
+          BackingBlockHash: payment?.blockHash ?? genesisHash,
+          SettlementEvidence: id("approved evidence"),
+          TotalLiability: opening,
+          AttributableBacking: opening,
+        },
+      })),
+    },
+  };
+  if (opening) {
+    const { rows } = deriveLegacyLeaves(manifest, genesisHash, controller);
+    const leaves = rows.map(({ leaf }) => leaf).sort();
+    legacy.approvedMappings = manifest.Migration.ApprovedMappings =
+      leaves.length === 1 ? leaves[0] : keccak256(concatHex(leaves));
+    assert.throws(
+      () => checkOpening({ ...legacy, amounts: [String(opening - 1n)] }, manifest),
+      /below approved backing/,
+    );
+  }
+  await plan(name, { ...bridge, legacy: checkOpening(legacy, manifest), nonce: start }, "bridge");
+  const record = await broadcast(name);
+  const address = record.contracts.Escrow.address;
+  assert.equal(address.toLowerCase(), escrow.toLowerCase());
+  const initial = (await client.getBlock()).hash;
+  assert.equal(
+    await client.readContract({
+      address,
+      abi: escrowABI,
+      functionName: "lockedERC20",
+      args: [priorToken],
+      blockHash: initial,
+      requireCanonical: true,
+    }),
+    opening,
+  );
+  assert.equal(await balance(address, initial), prefunded ? opening : 0n);
+  assert.deepEqual(await run("export", join(work, name), { url }), record);
+  const registry = record.contracts.Registry.address;
+  const runtime = keccak256(await client.getCode({ address: registry }));
+  const batch = legacyBatch(manifest, genesisHash, controller, priorToken);
+  const preflight = (block) =>
+    checkBatch(client, block, registry, owner, batch, legacy.approvedMappings, runtime);
+  const simulatedFailure = /revert|InvalidMapping/i;
+  const replace = (blockHash) =>
+    client.call({
+      account: owner,
+      to: registry,
+      blockHash,
+      requireCanonical: true,
+      data: encodeFunctionData({
+        abi: registryABI,
+        functionName: "register",
+        args: [
+          [
+            [
+              priorToken,
+              upgradeOwner,
+              approved + 1,
+              3,
+              decimals,
+              l1CodeHash,
+              id("standard representation"),
+            ],
+          ],
+        ],
+      }),
+    });
+  if (!inventory.length) await replace(initial);
+  else await assert.rejects(replace(initial), simulatedFailure);
+  if (!opening) {
+    assert.equal(await preflight(initial), null);
+    continue;
+  }
+  if (!prefunded) await assert.rejects(preflight(initial), simulatedFailure);
+  payment ??= await fund(deployer);
+  const funded = prefunded ? initial : payment.blockHash;
+  const calls = await preflight(funded);
+  assert.equal(calls.data, batch.data);
+  const registration = await send({ from: owner, to: registry, data: calls.data });
+  const advanced = registration.blockHash;
+  assert.equal(registration.logs.length, approved);
+  await assert.rejects(replace(advanced), simulatedFailure);
+  await assert.rejects(preflight(advanced), simulatedFailure);
+  assert.deepEqual(await preflight(funded), calls);
+  if (!prefunded) await assert.rejects(preflight(initial), simulatedFailure);
+  assert.equal(await balance(address, advanced), opening);
+  assert.equal(batch.commitments.length, approved);
+  for (const [i, commitment] of batch.commitments.entries()) {
+    const [base, original, kind, precision, version, directions] = await client.readContract({
+      address: registry,
+      abi: registryABI,
+      functionName: "route",
+      args: [commitment],
+      blockHash: advanced,
+      requireCanonical: true,
+    });
+    assert.deepEqual(
+      [base.toLowerCase(), original.toLowerCase(), kind, precision, version, directions],
+      [priorToken.toLowerCase(), inventory[i].address.toLowerCase(), 4, decimals, i + 1, 3],
+    );
+  }
+  writeFileSync(
+    join(work, name, "opening.json"),
+    stringifyProtocolJSON({
+      manifest,
+      opening,
+      payment,
+      initial,
+      calls,
+      registration,
+      commitments: batch.commitments,
+    }),
+  );
+}
 const full = {
   ...bridge,
   upgradeTimestamps: external.upgradeTimestamps,
@@ -518,12 +735,7 @@ await assert.rejects(
 // A fresh plan must see the new entry. The frozen V1 bridge export must not.
 const governanceReceipts = [];
 async function submit({ from, to, data }) {
-  const hash = await client.request({
-    method: "eth_sendTransaction",
-    params: [{ from, to, data }],
-  });
-  const receipt = await client.waitForTransactionReceipt({ hash });
-  assert.equal(receipt.status, "success");
+  const receipt = await send({ from, to, data });
   if (to === fixture.contracts.Settlement.address || to === verified.contracts.Settlement.address) {
     const call = decodeFunctionData({ abi: settlementABI, data });
     assert.equal(receipt.logs.length, 1);
@@ -541,7 +753,7 @@ async function submit({ from, to, data }) {
     }
   }
   governanceReceipts.push({ from, to, data, receipt });
-  return hash;
+  return receipt.transactionHash;
 }
 const settlementABI = JSON.parse(
   readFileSync("contracts/out/L1Settlement.sol/L1Settlement.json"),
@@ -820,14 +1032,32 @@ assert.deepEqual(await run("export", join(work, "bridge"), { url }), result);
 // from the confirmed prefix and keep its original creation receipt.
 const recovery = join(work, "recovery");
 const recoveryNonce = await nonce();
+const publisher = privateKeyToAccount(generatePrivateKey());
 const recoveryConfig = {
   ...config,
   nonce: recoveryNonce,
-  funding: { relay: owner, relayWei: 19, registrar: upgradeOwner, registrarWei: 23 },
+  provers: [accounts.prover.address],
+  publishers: [publisher.address],
+  funding: {
+    upgradeOwnerWei: 7,
+    proverWei: 19,
+    publisherWei: 11,
+    registrar: accounts.registrar.address,
+    registrarWei: 23,
+  },
 };
-const balanceBefore = await client.getBalance({ address: owner });
+const recipients = [accounts.upgradeOwner, accounts.prover, accounts.registrar, publisher];
+assert.equal(
+  new Set([accounts.deployer, accounts.devnetOwner, ...recipients].map((a) => a.address)).size,
+  6,
+);
+const balances = () =>
+  Promise.all(recipients.map(({ address }) => client.getBalance({ address, cacheTime: 0 })));
+const balanceBefore = await balances();
 await plan("recovery", recoveryConfig);
 let sent = 0;
+let historyPruned = false;
+let laggingHash;
 
 const proxy = createServer(async (req, res) => {
   const chunks = [];
@@ -835,12 +1065,24 @@ const proxy = createServer(async (req, res) => {
   const body = Buffer.concat(chunks);
   const message = JSON.parse(body);
   res.setHeader("content-type", "application/json");
-  if (message.method === "eth_sendRawTransaction" && sent++ > 0) {
+  if (message.method === "eth_getTransactionReceipt" && message.params[0] === laggingHash) {
+    if (req.url === "/archive") laggingHash = undefined;
+    res.end(JSON.stringify({ jsonrpc: "2.0", id: message.id, result: null }));
+    return;
+  }
+  const unavailable =
+    historyPruned && message.method === "eth_getCode" && message.params[1].startsWith("0x");
+  if (unavailable || (message.method === "eth_sendRawTransaction" && sent++ > 0)) {
     res.end(
       JSON.stringify({
         jsonrpc: "2.0",
         id: message.id,
-        error: { code: -32000, message: "injected submission interruption" },
+        error: {
+          code: -32000,
+          message: unavailable
+            ? "historical state unavailable on el0"
+            : "injected submission interruption",
+        },
       }),
     );
     return;
@@ -863,7 +1105,7 @@ try {
         "broadcast",
         recovery,
         "--private-key",
-        "0x" + Buffer.from(businessOwner.getHdKey().privateKey).toString("hex"),
+        "0x" + Buffer.from(accounts.deployer.getHdKey().privateKey).toString("hex"),
         "--slow",
       ],
       {
@@ -884,17 +1126,73 @@ try {
   );
   const first = JSON.parse(readFileSync(partialJournal)).transactions[0].hash;
   assert(first);
-  const retry = () =>
-    deployLocal("settlement", recovery, recoveryConfig, url, [
-      "--private-key",
-      "0x" + Buffer.from(businessOwner.getHdKey().privateKey).toString("hex"),
-      "--slow",
-    ]);
-  await retry();
+  const completed = await deployLocal("settlement", recovery, recoveryConfig, sources, [
+    "--private-key",
+    "0x" + Buffer.from(accounts.deployer.getHdKey().privateKey).toString("hex"),
+    "--slow",
+  ]);
   const completedNonce = await nonce();
-  await retry();
+  const endpoint = "http://127.0.0.1:" + proxy.address().port;
+  // The archive may still be importing the Settlement block when Bridge planning starts.
+  laggingHash = suite.contracts.Settlement.transactionHash;
+  assert(laggingHash);
+  await assert.rejects(
+    deployLocal(
+      "bridge",
+      join(work, "lagging-plan"),
+      { ...bridge, outboxDomain: zeroHash },
+      { el0: url, el1: endpoint + "/archive" },
+      [],
+    ),
+    /settlement Outbox domain/,
+  );
+  assert.equal(laggingHash, undefined);
+  laggingHash = first;
+  await assert.rejects(
+    deployLocal(
+      "settlement",
+      recovery,
+      recoveryConfig,
+      { el0: url, el1: endpoint + "/stalled" },
+      [],
+    ),
+    { name: "WaitForTransactionReceiptTimeoutError" },
+  );
+  laggingHash = undefined;
+  // A delayed retry must still verify both completed journals at their original blocks.
+  historyPruned = true;
+
+  await assert.rejects(
+    deployLocal("settlement", recovery, recoveryConfig, { el0: endpoint, el1: endpoint }, []),
+    /historical state unavailable on el0/,
+  );
+  const delayed = { el0: endpoint, el1: url };
+  const settlementExport = await deployLocal("settlement", recovery, recoveryConfig, delayed, []);
+  assert.deepEqual(settlementExport.record, completed.record);
+  const bridgeExport = await deployLocal(
+    "bridge",
+    join(work, "bridge-fixtures"),
+    bridge,
+    delayed,
+    [],
+  );
+  assert.deepEqual(bridgeExport.record, suite);
+  // A new bridge plan also has to read the old Settlement block before validating its domain.
+  await assert.rejects(
+    deployLocal(
+      "bridge",
+      join(work, "delayed-plan"),
+      { ...bridge, outboxDomain: zeroHash },
+      delayed,
+      [],
+    ),
+    /settlement Outbox domain/,
+  );
   assert.equal(await nonce(), completedNonce);
-  assert.equal(await client.getBalance({ address: owner }), balanceBefore + 19n);
+  assert.deepEqual(
+    (await balances()).map((v, i) => v - balanceBefore[i]),
+    [7n, 19n, 23n, 11n],
+  );
   const recovered = JSON.parse(readFileSync(record("recovery")));
   assert.equal(recovered.contracts.HistoryRegistryImplementation.transactionHash, first);
   assert.notEqual(recovered.contracts.HistoryRegistry.transactionHash, first);

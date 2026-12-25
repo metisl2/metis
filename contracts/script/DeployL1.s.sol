@@ -1,13 +1,33 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.39;
 
-import {NATIVE_TRANSFER_SALT, DETERMINISTIC_FACTORY} from "../contracts/shared/NativeTransfer.sol";
+import {
+    NATIVE_TRANSFER_SALT,
+    DETERMINISTIC_FACTORY,
+    nativeTransferAddress
+} from "../contracts/shared/NativeTransfer.sol";
 import {Script} from "forge-std/Script.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {SafeCast} from "@openzeppelin/contracts/utils/math/SafeCast.sol";
 import {BridgeCodec as B} from "../contracts/shared/bridge/BridgeCodec.sol";
-import {L2_OUTBOX, L2_BRIDGE_DISPATCHER} from "../contracts/l2/system/SystemAddresses.sol";
-import {AssetMappingRegistry} from "../contracts/shared/bridge/AssetMappingRegistry.sol";
+import {
+    L2_OUTBOX,
+    L2_BRIDGE_DISPATCHER,
+    L2_ASSET_MAPPING_REGISTRY,
+    L2_NATIVE_RESERVE
+} from "../contracts/l2/system/SystemAddresses.sol";
+import {
+    SourceDomain,
+    Direction,
+    AssetDomain,
+    OpeningBacking,
+    LegacyPair,
+    ILegacyRegistryInitializer,
+    IRegistry,
+    ILegacyBacking
+} from "../contracts/shared/bridge/Bridge.sol";
+import {IAcceptedRecords} from "../contracts/shared/proofs/OutboxStorage.sol";
+import {L1AssetMappingRegistry} from "../contracts/shared/bridge/AssetMappingRegistry.sol";
 import {L1BridgeHub} from "../contracts/l1/L1BridgeHub.sol";
 import {L1BridgeEscrow} from "../contracts/l1/L1BridgeEscrow.sol";
 import {L1BridgeDispatcher} from "../contracts/l1/L1BridgeDispatcher.sol";
@@ -81,8 +101,12 @@ contract DeployL1 is Script {
     }
 
     function deploy(string memory name, string memory artifact, bytes memory args) private returns (address) {
-        string memory source =
-            keccak256(bytes(artifact)) == keccak256("ERC20Adapter") ? "AssetMappingRegistry" : artifact;
+        string memory source = artifact;
+        bytes32 kind = keccak256(bytes(artifact));
+        if (kind == keccak256("L1AssetMappingRegistry")) source = "AssetMappingRegistry";
+        if (kind == keccak256("LegacyL1AssetMappingRegistry")) source = "LegacyAssetMappingRegistry";
+        if (kind == keccak256("LegacyL1BridgeEscrow")) source = "L1BridgeEscrow";
+
         string memory path = string.concat(vm.projectRoot(), "/out/", source, ".sol/", artifact, ".json");
         return record(name, deployCode(path, args), false);
     }
@@ -162,8 +186,16 @@ contract DeployL1 is Script {
             if (signer == owner) L1Settlement(target).setProver(provers[i], true);
         }
         if (development && vm.keyExistsJson(cfg, ".funding")) {
-            fund(configAddress(".funding.relay"), configUint(".funding.relayWei"));
+            fund(adminOwner, configUint(".funding.upgradeOwnerWei"));
+            uint256 proverWei = configUint(".funding.proverWei");
+            for (uint256 i; i < provers.length; ++i) {
+                fund(provers[i], proverWei);
+            }
             fund(configAddress(".funding.registrar"), configUint(".funding.registrarWei"));
+            uint256 publisherWei = configUint(".funding.publisherWei");
+            for (uint256 i; i < publishers.length; ++i) {
+                fund(publishers[i], publisherWei);
+            }
         }
     }
 
@@ -178,23 +210,23 @@ contract DeployL1 is Script {
 
     function bridge() external stage {
         L1Settlement target = L1Settlement(configAddress(".settlement"));
-        B.SourceDomain memory e2m = B.SourceDomain(
+        SourceDomain memory e2m = SourceDomain(
             block.chainid,
             configHash(".genesisHash"),
             configUint(".l2ChainId"),
             configHash(".network"),
             configHash(".l1OutboxInstance"),
             configUint(".l1BridgeVersion").toUint32(),
-            B.Direction.EthereumToMetis
+            Direction.EthereumToMetis
         );
-        B.SourceDomain memory m2e = B.SourceDomain(
+        SourceDomain memory m2e = SourceDomain(
             e2m.targetChainId,
             e2m.targetNetworkInstanceId,
             block.chainid,
             e2m.sourceNetworkInstanceId,
             configHash(".l2OutboxInstance"),
             configUint(".l2BridgeVersion").toUint32(),
-            B.Direction.MetisToEthereum
+            Direction.MetisToEthereum
         );
         require(B.domain(m2e) == configHash(".outboxDomain"), "settlement outbox domain");
         uint64 capacity = configUint64(".epochCapacity");
@@ -202,18 +234,35 @@ contract DeployL1 is Script {
         address receiver = predicted(6);
         address registry = predicted(8);
         address metis = development ? predicted(11) : externalContract("METIS", ".metis");
-        address impl = deploy("EscrowImplementation", "L1BridgeEscrow", abi.encode(hub, receiver, metis));
-        address escrow = proxy("Escrow", impl, abi.encodeWithSignature("hub()"));
+        bool legacy = vm.keyExistsJson(cfg, ".legacy");
+        bytes memory init = abi.encodeWithSignature("hub()");
+        if (legacy) {
+            address[] memory tokens = vm.parseJsonAddressArray(cfg, ".legacy.tokens");
+            uint256[] memory amounts = vm.parseJsonUintArray(cfg, ".legacy.amounts");
+            require(tokens.length == amounts.length, "opening length");
+            OpeningBacking[] memory entries = new OpeningBacking[](tokens.length);
+            for (uint256 i; i < tokens.length; ++i) entries[i] = OpeningBacking(tokens[i], amounts[i]);
+            init = abi.encodeCall(ILegacyBacking.initializeLegacyBacking, (entries));
+        }
+        address impl = deploy(
+            "EscrowImplementation",
+            legacy ? "LegacyL1BridgeEscrow" : "L1BridgeEscrow",
+            abi.encode(hub, receiver, metis, registry)
+        );
+        address escrow = proxy("Escrow", impl, init);
+        require(escrow == predicted(1) && L1BridgeEscrow(payable(escrow)).hub() == hub, "escrow prediction");
+
         impl = deploy(
             "HubImplementation",
             "L1BridgeHub",
             abi.encode(
                 e2m,
                 L1BridgeHub.Config(
-                    AssetMappingRegistry(registry),
-                    L1BridgeEscrow(payable(escrow)),
-                    target,
-                    L2_BRIDGE_DISPATCHER,
+                    IRegistry(registry),
+                    escrow,
+                    IAcceptedRecords(address(target)),
+                    receiver,
+                    predicted(9),
                     configUint64(".genesisHeight")
                 )
             )
@@ -226,14 +275,14 @@ contract DeployL1 is Script {
                     abi.encodeCall(
                         L1BridgeHub.initialize,
                         (
-                            owner,
+                            configAddress(".outboxOwner"),
                             capacity,
                             configUint64(".maxTargetGas"),
                             configUint64(".maxDataBytes"),
                             configUint(".baseFee"),
                             configUint(".perByteFee"),
                             configUint(".perGasFee"),
-                            configUint64(".assetServiceGasUnits"),
+                            configUint(".assetFee"),
                             configHash(".receiverCodeHash")
                         )
                     )
@@ -244,27 +293,60 @@ contract DeployL1 is Script {
         impl = deploy(
             "DispatcherImplementation",
             "L1BridgeDispatcher",
-            abi.encode(m2e, capacity, factory, target, configUint64(".genesisHeight"), registry, hub, L2_OUTBOX)
+            abi.encode(m2e, capacity, factory, target, configUint64(".genesisHeight"), registry, hub, escrow)
         );
         require(
             receiver
                 == proxy(
                     "Dispatcher",
                     impl,
-                    abi.encodeCall(L1BridgeDispatcher.initialize, (owner, configHash(".outboxCodeHash")))
+                    abi.encodeCall(
+                        L1BridgeDispatcher.initialize,
+                        (configAddress(".dispatcherOwner"), configHash(".outboxCodeHash"))
+                    )
                 ),
             "dispatcher prediction"
         );
+        AssetDomain memory d = AssetDomain(
+            e2m.sourceNetworkInstanceId,
+            e2m.targetNetworkInstanceId,
+            registry,
+            hub,
+            receiver,
+            escrow,
+            L2_ASSET_MAPPING_REGISTRY,
+            L2_OUTBOX,
+            L2_BRIDGE_DISPATCHER,
+            L2_NATIVE_RESERVE,
+            nativeTransferAddress()
+        );
         impl = deploy(
             "RegistryImplementation",
-            "AssetMappingRegistry",
-            abi.encode(owner, e2m.sourceNetworkInstanceId, e2m.targetNetworkInstanceId, true, metis, hub, receiver)
+            legacy ? "LegacyL1AssetMappingRegistry" : "L1AssetMappingRegistry",
+            legacy ? abi.encode(d, metis, configHash(".legacy.approvedMappings")) : abi.encode(d, metis)
         );
         require(
-            registry == proxy("Registry", impl, abi.encodeCall(AssetMappingRegistry.initialize, (owner))),
+            registry
+                == proxy(
+                    "Registry",
+                    impl,
+                    legacy
+                        ? abi.encodeCall(
+                            ILegacyRegistryInitializer.initialize,
+                            (
+                                configAddress(".registryOwner"),
+                                abi.decode(vm.parseJson(cfg, ".legacy.preservedTokens"), (LegacyPair[]))
+                            )
+                        )
+                        : abi.encodeCall(L1AssetMappingRegistry.initialize, (configAddress(".registryOwner")))
+                ),
             "registry prediction"
         );
-        deploy("ERC20Adapter", "ERC20Adapter", abi.encode(registry));
+        require(
+            predicted(9) == deploy("Vault", "L1OperationsVault", abi.encode(configAddress(".vaultOwner"))),
+            "vault prediction"
+        );
+
         if (development) {
             deploy("DevelopmentERC20", "DevelopmentERC20", abi.encode("Development USD", "DUSD", owner));
             require(
@@ -284,13 +366,10 @@ contract DeployL1 is Script {
         }
         require(forwarder.codehash == keccak256(vm.getDeployedCode(artifact)), "NativeTransfer code");
         record("NativeTransfer", forwarder, reused);
-        if (development && vm.keyExistsJson(cfg, ".funding")) {
-            fund(adminOwner, configUint(".funding.upgradeOwnerWei"));
-            if (vm.keyExistsJson(cfg, ".funding.backingWei")) {
-                uint256 backing = configUint(".funding.backingWei");
-                require(IERC20(metis).transfer(escrow, backing), "development METIS funding");
-                require(IERC20(metis).balanceOf(escrow) == backing, "development METIS backing");
-            }
+        if (development && vm.keyExistsJson(cfg, ".funding.backingWei")) {
+            uint256 backing = configUint(".funding.backingWei");
+            require(IERC20(metis).transfer(escrow, backing), "development METIS funding");
+            require(IERC20(metis).balanceOf(escrow) == backing, "development METIS backing");
         }
     }
 }

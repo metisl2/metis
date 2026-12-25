@@ -148,9 +148,11 @@ test-go-recovery-race: contracts-build
 	go test -race -count=1 -v ./node -run '^Test(InterruptedCommit|InterruptedConsensusOnlyInstall|InterruptedRecovery|PreparedDeliveryRestart|RecoveryConflictsWithDurableJudgment|SourceInstallRecovery|CommonHeadRPCVisibility|ConcurrentCommonHeadRPC)$$'
 	go test -race -count=1 -v ./internal/noderun -run '^Test(CrossNetworkHistory|PublicHistorySources)$$'
 
-.PHONY: bridge-devnet-up bridge-devnet-down bridge-devnet-status bridge-devnet-fund
-bridge-devnet-up: devnet-fixture-build
+.PHONY: bridge-devnet-build bridge-devnet-up bridge-devnet-down bridge-devnet-status bridge-devnet-fund
+bridge-devnet-build: devnet-fixture-build
 	pnpm --filter @metisl2/bridge-spa build
+
+bridge-devnet-up: bridge-devnet-build
 	bash tools/devnet/bridge.sh up
 
 bridge-devnet-down:

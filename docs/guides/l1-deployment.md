@@ -190,7 +190,7 @@ Require `ProofConfigDisabled`, the retained verifier and versions, and `enabled 
 
 ## Bridge and Genesis bindings
 
-A fresh Genesis with a bridge pins the Settlement, HistoryRegistry, Hub, Dispatcher, Escrow and METIS identities. Prepare a new instance with these circular dependencies in four steps.
+A fresh Genesis with a bridge pins the Settlement, HistoryRegistry, Hub, Dispatcher, Registry, Escrow and METIS identities. Prepare a new instance with these circular dependencies in four steps.
 
 1. Start a disposable `anvil --hardfork amsterdam --fork-url "$L1_RPC_URL" --fork-block-number "$BLOCK" --chain-id "$L1_CHAIN_ID"` at the deployment starting state. Point `L1_RPC_URL` to this fork. Prepare a candidate manifest containing the intended GenericBridge parameters, including `L1OutboxInstanceID`, `L2OutboxInstanceID`, `L1BridgeVersion` and `L2BridgeVersion`, and the same initial protocol version, L2 chain ID and network instance as the preliminary fresh package. Add `candidateManifest` pointing to it in both stage settings. This rehearsal can use the preliminary L2 runtime hashes because the final L2 hashes are initializer storage on L1.
 2. Plan and broadcast settlement on the fork. Execute any separate owner grants there. Set `settlementDirectory` to the verified fork deployment and use the ensuing deployer nonce for the bridge plan. Preserve the same order of transactions by that deployer on the target. The bridge plan only needs simulation to produce its Genesis bindings.
@@ -205,9 +205,9 @@ go run ./cmd/metis-node genesis generate --network network --artifacts contracts
 
 4. Publish the reviewed `network/candidate-commitments.json` as `network/commitments.json`. On the target, remove `candidateManifest`, use the approved final `genesisDirectory`, restore the original starting nonce and plan settlement in a new directory. Broadcast and verify it. Repeat the bridge plan with its target settlement directory and expected nonce. A chain, code hash, Genesis binding or nonce mismatch requires a new plan. A changed deployer nonce can also require regenerating Genesis.
 
-The bridge plan derives the L1 Dispatcher’s source descriptor from Genesis and passes it only to the implementation constructor. The proxy initialization takes the owner and the L2 Outbox code hash. Regenerate any unbroadcast plan that encodes the former three-argument initializer.
+The L1 Dispatcher constructor binds the incoming domain. Initialize its proxy with the Dispatcher owner and the L2 Outbox runtime hash. The Hub initializer takes the Outbox owner, epoch capacity, both limits, four fee parameters and the L2 Dispatcher runtime hash. For Generic sends the price in wei is baseFee plus perByteFee times the data length plus perGasFee times the requested target gas. Each asset transfer pays the flat assetFee in wei. Keep these source prices separate from the fees paid by the submitting account.
 
-The Hub proxy initializer takes the business Owner, Epoch capacity, both initial Generic limits, the four fee parameters below and the approved receiver code hash. Both sources start with the limits from the manifest. The first three prices are in wei, wei per canonical byte and wei per billed gas unit. The fourth parameter is the shared L1 asset weight.
+Configure each L1 business role below. The development fixture can use one business account. The roles on Metis come from the approved Genesis fields RegistryOwner, OutboxOwner, DispatcherOwner and OperationsVaultOwner. Compare the final manifest against the deployment plan before activation.
 
 ```json
 {
@@ -215,13 +215,17 @@ The Hub proxy initializer takes the business Owner, Epoch capacity, both initial
   "settlementDirectory": "build/deployment/settlement",
   "deployer": "<signing address>",
   "nonce": 0,
-  "owner": "<L1 bridge business owner>",
+  "owner": "<deployment business account>",
+  "registryOwner": "<L1 registry owner>",
+  "outboxOwner": "<L1 Hub owner>",
+  "dispatcherOwner": "<L1 Dispatcher owner>",
+  "vaultOwner": "<L1 operations vault owner>",
   "upgradeOwner": "<independent bridge upgrade owner>",
   "metis": {"address": "<existing METIS>", "codeHash": "<approved runtime keccak256>"},
   "baseFee": "1",
   "perByteFee": "1",
   "perGasFee": "1",
-  "assetServiceGasUnits": "50000"
+  "assetFee": "50000"
 }
 ```
 
@@ -231,19 +235,17 @@ node tools/deployment/l1.mjs broadcast build/deployment/bridge --account metis-d
 jq '.contracts | map_values(.address)' build/deployment/bridge/addresses.json
 ```
 
-The bridge stage includes the previously verified settlement records. It installs the escrow, Hub, Dispatcher, asset registry, caller factory and ERC20 adapter, and verifies the canonical NativeTransfer deployment at its fixed factory. It checks the four Genesis anchor roots, initial protocol version and fixed Outbox domain against Settlement. Both bridge directions start disabled. Backing and activation on the target follow the separate release gates.
+The bridge stage includes the previously verified settlement records. It installs the escrow, Hub, Dispatcher, asset registry, caller factory and L1 operations vault, and verifies the canonical NativeTransfer deployment at its fixed factory. It checks the four Genesis anchor roots, initial protocol version and fixed Outbox domain against Settlement. Both bridge directions start disabled. Backing and activation on the target follow the separate release gates.
 
 Before planning, broadcasting or resuming the bridge, install the approved client registration. It must preserve the original Settlement plan, including any future approvals. The tool reads the upgrade count and every installed timestamp and version at one L1 block. The installed entries must match the beginning of the registration exactly. An uninstalled suffix may await governance only while its first timestamp exceeds both the block timestamp plus one second and `latestAcceptedExecutionTime`. If an entry is missing past that cutoff, stop deployment and reconcile the release with governance. Never change a prior approval to bypass the check.
 
 For example, a bridge plan can include V3 while V2 is installed and V3 still has time for its governance transaction. If governance installs V3 before broadcast, the tool checks its exact activation time. An unregistered or differently timed V3 stops submission. Export repeats the check at the recorded bridge deployment block, so later appends leave both archived deployments reproducible.
 
-Verify the Hub's initialization events and read `maxTargetGas`, `maxDataBytes`, `feeVersion` (1), all four rates and `sendingPaused` (false) at the deployment block. Check Metis against the Genesis manifest and actual Outbox storage. Follow [source administration](bridge-executor.md#change-source-limits-and-fees) for subsequent updates. Registration, enablement and version changes leave the fee schedule untouched.
+Verify the Hub's initialization events and read `maxTargetGas`, `maxDataBytes`, `feeVersion` (1), all four rates and `paused` (false) at the deployment block. Check Metis against the Genesis manifest and actual Outbox storage. Follow [source administration](bridge-executor.md#change-source-limits-and-fees) for subsequent updates. Registration, enablement and version changes leave the fee schedule untouched.
 
 ## Export and recovery
 
 `plan.json` contains simulated addresses, runtime hashes and the transaction sequence. `addresses.json` is published atomically after verification of every successful receipt against the plan and RPC. Each entry contains the address, runtime hash and reuse flag. New deployments carry the initcode hash, creating transaction hash and block number. Each proxy also records its implementation, ERC-1967 admin and admin owner. The deployment block identifies the historical state used to verify initialization. Separate owner grants are checked at the recorded authorization block.
-
-Rebuild unbroadcast plans and controlled networks together for the new Hub initializer, 17-word mapping tuple and Legacy approval root. Keep old deployments, signed work and liabilities separate. A deployed transition requires a separate storage, replay and outstanding liability review.
 
 Keep each stage's `plan.json`, `broadcast/` and private Foundry `cache/` together for recovery. After an interrupted submission, resume the same journal with the original signer. After successful submission, the independent exporter can read a specific broadcast file without a signer. It can run again after bridge activation using the recorded deployment blocks. On the local two-node L1, use the archive endpoint from `sources.json.el1` for later exports.
 
@@ -257,16 +259,61 @@ For local acceptance, `bash tools/deployment/check.sh` exercises the deployment,
 
 A completed journal re-exports the original deployment at its receipt blocks. Compare the original hashes and the latest Owner settings separately. Never resubmit initialization or replay a price update to recreate the original settings. For a persistent bridge ceremony retain each numbered `.tx` and each stage's `.signed.json` with the same work directory and chain pair. If L1 registration was confirmed before the Metis list was saved, resume the same stage in order. Verify the stored chain, sender, destination, calldata, value and mined receipt before reusing it. Once the Metis signatures exist, resume those transactions. Stop on a mismatch and reconcile the journal.
 
-The existing DA and bridge scenarios call the same Foundry stages and additionally prepare their funded accounts, development proof verifiers, tokens and scenario-specific METIS backing. Their existing `route.json` and `bridge.json` remain the inputs to the DA tools and Executor.
+### Local Ethereum roles
 
-To recover an interrupted local deployment, rerun the same local entry point with its original work directory and scenario. It reuses the approved Genesis and resumes the saved Foundry journal. Local account funding and METIS backing are transactions in that journal. A completed journal can regenerate the route files without sending funds again.
+Use a fresh directory and Compose project for the local DA and bridge scenarios. The [development accounts](../../tools/bridge/accounts.mjs) are public test keys for isolated chains only. The indices below apply to Ethereum. Metis Genesis, Executor keys and temporary browser wallets are independent.
+
+| Index | Responsibility | Initial gas source |
+| --- | --- | --- |
+| 0 | Deploy contracts, fund wallets, pin development proofs, own Settlement, Registry and Vault. Also own Hub and Dispatcher in one-shot scenarios | 100 test ETH at Genesis |
+| 1 | Own ProxyAdmins, approve proof configurations and append upgrades | 1 test ETH at settlement deployment |
+| 2 | Register checkpoints | 1 test ETH at settlement deployment, or at Genesis for the standalone checkpoint and historical window fixtures |
+| 3 | Own the persistent Hub and Dispatcher from proxy creation and operate both routes | Funded to 0.1 test ETH before setup |
+| 4 | Submit `acceptRange` | 1 test ETH at settlement deployment |
+
+Check `settlement-deployment/plan.json` and use the deployment block in `settlement-deployment/addresses.json` for historical reads. Expect `authorizedProvers` to return true only for account 4 among these accounts. The two generated publisher wallets each receive 1 test ETH and only the DA publisher grant. Keep both encrypted keystores and password files with the plan. The settlement journal records these payments. The bridge journal separately records METIS backing. The resulting `route.json` and `bridge.json` supply the DA tools and Executor.
+
+Opening balances and spending budgets are independent. Each publisher account file sets `DailyBudgetWei`, the publication permit sets `CumulativeBudgetWei`, and the route records `registrationBudgetWei`. Each currently specifies 1 test ETH. Changing the initial Gas funding leaves these values unchanged.
+
+Keep the original work directory private. Before planning, the script publishes each complete wallet as `publisher.keys/` or `relay.keys/` with its address, encrypted keystore and password. A retry reuses these directories. An interrupted temporary directory has no grant. Missing committed files or a conflict with the planned publisher addresses stops recovery. Restore the original wallet material before retrying.
+
+For a persistent bridge, run `make bridge-devnet-up` with the original `METIS_BRIDGE_WORK` and Compose project. The one-shot `settlement-live.sh` and `settlement-reorg.sh` scripts create a new network on each invocation. To resume only the deployment phase while the original chain is running, set `WORK` to its repository-relative directory, verify `sources.json` and the approved `source/`, and stop other writers. Run the applicable command from the repository root.
+
+- For settlement alone run `node tools/da/deploy-local.mjs "$WORK"`.
+- For a bridge run `bash tools/bridge/deploy.sh "$WORK" "$KIND"` with the original deployment kind (`bridge`, `asset`, `eth`, `metis` or `devnet`). Use `bridge` for `bridge-empty` and `eth` for `browser-refunds`.
+
+The saved Foundry journals include account funding and METIS backing. A completed deployment regenerates route files without repeating payments. Keep the original chain, plan and journal together. These commands do not resume the rest of a one-shot scenario.
+
+Keep both execution endpoints in `sources.json` synchronized to the original chain. New broadcasts and partial journal resumes use `el0`. Completed journals use `el1` to verify receipts and state at the original blocks, including Settlement verification before Bridge planning or recovery. When the endpoints differ, export waits up to 15 seconds per receipt for the archive to catch up. It requires the original transaction hash. If a receipt times out or historical state is unavailable, check archive synchronization and access, then retry with the saved journals. Re-exporting both completed journals should reproduce the same route files and leave the deployer nonce unchanged.
 
 ## Register a standard ERC20
 
-1. Select the L1 underlying, both network identities and approved adapters. Read the actual underlying code hash and precision. Derive the AssetID from the L1 network identity, standard ERC20 type and underlying address. On a migrated chain, register the approved earlier historical versions in order.
-2. For a first standard listing, identify the release that installed the current L2 Registry. Compare the runtime code hash at `L2AssetAdapterRegistry` with the approved deployment record. Use a clean checkout of that release with its pinned Foundry, compiler and dependencies. Run `make contracts-build` with the default profile and `node --test tools/bridge/standard-token.test.mjs` there. The tool reads `contracts/out/BridgedERC20.sol/BridgedERC20.json` relative to its own checkout. The test checks the release vector. Before spending gas, verify that the artifact’s `bytecode.object` (creation code, excluding the `0x` prefix) is embedded in the installed Registry runtime returned by `eth_getCode`. Stop on any mismatch.
+1. In a migration, check `hasLegacyToken(underlying)` on both Registries first. For a reserved underlying follow [the inherited procedure](#preflight-inherited-assets) and use its original contracts. Otherwise obtain the Ethereum execution genesis hash, underlying address, actual code hash, decimals, name and symbol. Check the approved L2 Registry and canonical factory runtime hashes.
+2. Use `standardTokenDeployment(l1Network, underlying, name, symbol, decimals)` from [the deployment helper](../../tools/bridge/standard-token.mjs). Send its data to the returned factory on Metis if the computed address has no code. Check the actual token runtime, metadata and underlying at that address. Use the default build of BridgedERC20 throughout.
+3. Both Registry owners call `register` with the same list of [registration fields](../../contracts/contracts/shared/bridge/Bridge.sol). Set the permissions to 1 for deposits, 2 for withdrawals or 3 for both. Increase the generation for every new mapping of that underlying. Check each AssetRegistered commitment and both route queries. Keep the old commitments with the approval records.
+4. Confirm the post-Genesis Accepted record and prove Bootstrap once on Metis. Prepare the withdrawal on Ethereum, then prove its Prepared word from a retained Applied origin to the Metis Outbox. Check that the resulting withdrawal is Enabled.
+5. To allow deposits, call `prepareAssetReceiving` on Metis with the deposit and enabled equivalent withdrawal commitments. Use an Accepted endpoint covering this preparation to call `enableAssetSending` on the Hub. Check the route, pause and exact quote before approving Escrow or Outbox. Preserve the last equivalent withdrawal when closing a generation. Use `closeAssetSending(C, successor)` with zero on Ethereum for a standard deposit and an Enabled equivalent withdrawal on Metis.
 
-   In that same checkout, use `standardTokenDeployment(assetId, underlying, name, symbol, decimals)` from [the deployment tool](../../tools/bridge/standard-token.mjs). It returns the factory, calldata and predicted L2 address. Any funded L2 account may submit that calldata to the factory with zero value. An existing deployment at the predicted address can be reused. Check its code, immutable underlying, precision and display metadata. The first accepted address permanently identifies the standard representation.
-3. Prepare the same 17-word `ERC20Mapping` for both Registry owners. It ends with decimals, directions and L1 escrow. Get the weight and version from a current Hub quote after registration. Review the L1 precision against the L2 constructor parameters and simulate `register(mapping)` on both chains from their respective owners before signing. Each owner submits its local transaction. Compare the returned `route(assetId, version).commitment` from both registries and read `standardRepresentation(assetId)` on L2. Record the deployment address and both registration receipts.
-4. For deposits, have the L2 Dispatcher owner call `prepareAsset`, then the L1 Hub owner call `enableAssetSending` with the exact Accepted record and L2 readiness opening after the network launch gate. For withdrawals, have the L1 Dispatcher owner prepare, then the L2 Outbox owner enable with the applied L1Origin and historical proxy/storage openings. See the [two-direction DUSD rehearsal](../../tools/bridge/asset-step.mjs).
-5. For a later ordinary version, reuse the bound L2 address, submit the revised descriptor and repeat preparation and activation. Verify the replacement withdrawal route is enabled before closing the old one. Keep original envelopes and historical proofs for in-flight delivery and refunds. Each approved historical representation must retain its own eligible redemption path.
+## Preflight inherited assets
+
+In `manifest.json`, list every historical ERC20 in `Migration.PreservedTokens` as an object with `L1Token` and `L2Asset` addresses. Use one row per original L2 contract, including siblings, pending approvals and zero supply. Compare each pair with the source state. Rebuild prelaunch packages that used bare addresses. The bridge deployment derives `legacy.preservedTokens` from the manifest. Inspect the planned proxy initializer and verify `legacyUnderlying(L2Asset)` and `hasLegacyToken(L1Token)` on both chains before registration. Preserve the entire inventory during upgrades.
+
+Reconcile all original contracts sharing an underlying, including those awaiting approval. Before freezing the root, check the approved Escrow address and actual funding block against [the opening rules](../design/contracts/deployment.md#216-historical-assets-and-bidirectional-continuity). When checking the local Anvil rehearsal, compare `opening.json` in `legacy-prefunded` and `legacy-opening` with each deployment’s `addresses.json`. The former has 300 units at the predicted proxy before approval. The latter exercises a shortfall after ledger initialization and must fail preflight until separately funded.
+
+For a Legacy deployment set `legacy.approvedMappings` to the Genesis root, including the all-zero root. Supply `legacy.tokens` in strictly ascending address order, with positive base-unit amounts at matching indices in `legacy.amounts`. Use exact decimal strings for large amounts. Exclude ETH and designated METIS. Use two empty arrays when there are no ordinary balances. Each underlying must cover the attributable backing in every approved leaf for that token. Do not sum repeated attestations of the same balance. Compare the initialized proxy ledger with actual custody and the full liability inventory, including unapproved tokens.
+
+Use the approved network directory and the same build that produced Genesis. Pin both finalized block hashes after funding, verify the deployment and both Registry owners, and supply the Ethereum Registry business owner. Use trusted archival RPCs for this simulation. The approved Ethereum genesis, both chain IDs, Registry runtimes, domains, approval roots, owners and Metis controller runtime must match.
+
+```sh
+go run ./cmd/metis-node genesis inspect code-hashes --network "$NETWORK" > "$HASHES"
+L1_RPC_URL="$ETHEREUM_RPC" L2_RPC_URL="$METIS_RPC" node tools/deployment/legacy.mjs \
+  "$NETWORK" "$HASHES" "$TOKEN" "$ETHEREUM_BLOCK_HASH" "$METIS_BLOCK_HASH" "$L1_REGISTRY_OWNER"
+```
+
+For each underlying, the command rebuilds the full approval tree and simulates one `registerLegacy` batch per chain. Inspect the returned ordered commitments and unsigned `from`, `to`, `data` and block hashes. A zero root with no approvals still checks the selected reservations and returns no registration calls. Missing approval, insufficient opening or an intervening higher generation stops the preflight. Reconcile new evidence and governance approval before proceeding. Never edit the historical descriptors to fit a later state.
+
+Every original ERC20 uses `Directions = 3`. Apply the single approval to both directions. Register the complete approved set first, then enable each original token's withdrawal, prepare its deposit against an Enabled withdrawal for that same token, and enable the Hub deposit. Confirm both directions using the original balances, supply, allowances, Escrow principal and receipts. ETH and designated METIS retain their own activation rules.
+
+For temporary interruptions call `setAssetSendingPaused(C, true)` and resume with `false` when the recorded condition clears. To retire a Legacy generation, first enable a different commitment for the same original token in each affected direction. Call `closeAssetSending(C, successor)` separately on each source. Check its cutoff and authenticate the matching closure on the receiver before retiring it. A sibling contract or paused successor cannot take over. Continue serving earlier receipts, cancellations and refunds.
+
+Follow the [cutover gates](../legacy-cutover.md) before submitting either call through governance. Verify each registered commitment on both chains before allowing exits or registering a newer generation. If one side already succeeded, reconcile its receipt and storage against the approved batch. Recheck the other side at a fresh pinned block before completing it. A successful simulation grants no authority, transfers no backing and enables no route.

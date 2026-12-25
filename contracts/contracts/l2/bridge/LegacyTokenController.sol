@@ -2,8 +2,18 @@
 pragma solidity 0.8.39;
 
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
-import {AssetOperation, InvalidAssetDisposition} from "../../shared/bridge/AssetDisposition.sol";
-import {L2_OUTBOX, L2_BRIDGE_DISPATCHER, L2_ASSET_ADAPTER_REGISTRY} from "../system/SystemAddresses.sol";
+import {ReentrancyGuardTransient} from "@openzeppelin/contracts/utils/ReentrancyGuardTransient.sol";
+import {
+    AssetKind,
+    AssetTransfer,
+    IRegistry,
+    ILegacyAdmission,
+    IRepresentation,
+    Payout,
+    IPrincipalAuthority
+} from "../../shared/bridge/Bridge.sol";
+import {Principal} from "../../shared/bridge/Principal.sol";
+import {L2_OUTBOX, L2_BRIDGE_DISPATCHER, L2_ASSET_MAPPING_REGISTRY} from "../system/SystemAddresses.sol";
 
 address constant LEGACY_TOKEN_CONTROLLER = 0x4200000000000000000000000000000000000010;
 
@@ -14,66 +24,50 @@ interface ILegacyToken is IERC20 {
     function burn(address account, uint256 amount) external;
 }
 
-interface ILegacyRegistry {
-    function legacyIdentity(bytes32 commitment)
-        external
-        view
-        returns (address token, address underlying, bytes32 codeHash);
-}
-
-interface ILegacyDisposition {
-    function consumeLegacyDisposition(AssetOperation operation, address token, address account, uint256 amount)
-        external
-        returns (bytes32 commitment);
-}
-
-/// @notice Historical bridge address; retained storage fields carry no disposition authority.
-contract LegacyTokenController {
+contract LegacyTokenController is IRepresentation, ReentrancyGuardTransient {
+    // Two historical slots remain readable and confer no authority.
     // forge-lint: disable-next-line(uninitialized-state)
     address public messenger;
     // forge-lint: disable-next-line(uninitialized-state)
     address public l1TokenBridge;
 
-    function mintBridgeAsset(address token, address recipient, uint256 amount) external {
-        _dispose(AssetOperation.Mint, token, recipient, amount);
-    }
-
-    function restoreBridgeBurn(address token, address recipient, uint256 amount) external {
-        _dispose(AssetOperation.RestoreBurn, token, recipient, amount);
-    }
-
-    function burnBridgeAsset(address token, uint256 amount) external {
-        _dispose(AssetOperation.Burn, token, L2_OUTBOX, amount);
-    }
-
-    // Exact token balance changes enforce one-for-one bridge accounting.
-    // forge-lint: disable-next-item(incorrect-strict-equality)
-    function _dispose(AssetOperation operation, address token, address account, uint256 amount) private {
-        bool burn = operation == AssetOperation.Burn;
-        require(msg.sender == (burn ? L2_OUTBOX : L2_BRIDGE_DISPATCHER), InvalidAssetDisposition());
-        bytes32 commitment = ILegacyDisposition(msg.sender).consumeLegacyDisposition(operation, token, account, amount);
-        (address approved, address underlying, bytes32 codeHash) =
-            ILegacyRegistry(L2_ASSET_ADAPTER_REGISTRY).legacyIdentity(commitment);
-        ILegacyToken asset = ILegacyToken(token);
+    function _token(bytes32 c, bool deposit) private view returns (ILegacyToken token) {
+        Principal.Asset memory a = Principal.resolve(IRegistry(L2_ASSET_MAPPING_REGISTRY), c, deposit);
+        token = ILegacyToken(a.representation);
         require(
-            token == approved && token.codehash == codeHash && asset.l1Token() == underlying
-                && asset.l2Bridge() == address(this),
-            InvalidAssetDisposition()
+            address(this) == LEGACY_TOKEN_CONTROLLER && a.kind == AssetKind.Legacy
+                && address(token).codehash == ILegacyAdmission(L2_ASSET_MAPPING_REGISTRY).legacyL2CodeHash(c)
+                && token.l1Token() == a.underlying && token.l2Bridge() == address(this),
+            IRegistry.InvalidMapping()
         );
-        uint256 balance = asset.balanceOf(account);
-        uint256 supply = asset.totalSupply();
-        if (burn) {
-            asset.burn(account, amount);
-            require(
-                asset.balanceOf(account) == balance - amount && asset.totalSupply() == supply - amount,
-                InvalidAssetDisposition()
-            );
-        } else {
-            asset.mint(account, amount);
-            require(
-                asset.balanceOf(account) == balance + amount && asset.totalSupply() == supply + amount,
-                InvalidAssetDisposition()
-            );
-        }
+    }
+
+    // An exact burn must reduce both the outbox balance and total supply.
+    function burnBridgeAsset(bytes32 id, bytes32 c, address payer, uint256 amount) external nonReentrant {
+        ILegacyToken token = _token(c, false);
+        Principal.consume(L2_OUTBOX, Principal.debit(msg.sig, id, c, address(token), payer, amount));
+        uint256 balance = token.balanceOf(L2_OUTBOX);
+        uint256 supply = token.totalSupply();
+        token.burn(L2_OUTBOX, amount);
+        // forge-lint: disable-next-item(incorrect-strict-equality)
+        require(
+            token.balanceOf(L2_OUTBOX) == balance - amount && token.totalSupply() == supply - amount,
+            IPrincipalAuthority.InvalidPrincipal()
+        );
+    }
+
+    // An exact mint must increase both recipient balance and total supply.
+    function mintBridgeAsset(bytes32 id, Payout purpose, AssetTransfer calldata t) external nonReentrant {
+        ILegacyToken token = _token(t.mappingCommitment, purpose == Payout.Delivery);
+        Principal.consume(L2_BRIDGE_DISPATCHER, Principal.payout(msg.sig, id, purpose, address(token), t));
+        address recipient = Principal.payee(purpose, t);
+        uint256 balance = token.balanceOf(recipient);
+        uint256 supply = token.totalSupply();
+        token.mint(recipient, t.amount);
+        // forge-lint: disable-next-item(incorrect-strict-equality)
+        require(
+            token.balanceOf(recipient) == balance + t.amount && token.totalSupply() == supply + t.amount,
+            IPrincipalAuthority.InvalidPrincipal()
+        );
     }
 }

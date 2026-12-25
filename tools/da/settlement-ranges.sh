@@ -28,6 +28,11 @@ for name in first next; do
     source tools/da/archive-fixture.sh "$work"
   fi
   node tools/da/accept-local.mjs "$work" "$name"
+  if [[ $name == first && -z ${2:-} ]]; then
+    # Simulate interruption after inclusion but before the local receipt was saved.
+    cp "$work/window/settlement-first.json" "$work/first.checkpoint.json"
+    node tools/da/check-local-resume.mjs "$work" first
+  fi
   if [[ ${2:-} == snapshot && $name == first ]]; then
     block=$(cast receipt "$(jq -er .transactionHash "$work/first.accepted.json")" blockNumber --rpc-url "$el")
     jq -e --argjson block "$block" '(.carriers|length)>0 and all(.carriers[]; .blockNumber < $block)' "$work/next.publication.json" >/dev/null

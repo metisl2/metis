@@ -1,0 +1,58 @@
+{
+  "bridgeVersion": 1,
+  "fork": "amsterdam",
+  "abi": "contracts/contracts/shared/bridge/Bridge.sol",
+  "limits": {"maxRanges": 32, "maxAuxiliaryHashes": 64, "maxCapacity": 4294967296, "originCapacity": 16},
+  "direction": ["EthereumToMetis","MetisToEthereum"],
+  "messageType": ["Invalid","AssetTransfer","GenericCall"],
+  "assetKind": ["Unknown","ETH","METIS","Standard","Legacy"],
+  "debit": ["None","Recorded","Refunded"],
+  "result": ["None","Succeeded","CancelledByRecipient","CancelledByRetirement","Disabled"],
+  "send": ["Disabled","Enabled","Closed","Paused"],
+  "receive": ["Unprepared","Prepared","Retired"],
+  "payout": ["Delivery","Refund"],
+  "bootstrap": ["Unverified","Verified","SendEnabledOnce"],
+  "outboxSlots": ["trees","sendRoute","genericEnabled","debit"],
+  "dispatcherSlots": ["result","receiveRoute","genericPrepared","authenticatedRoots"],
+  "tree": {"capacityOffset":0,"globalCountOffset":64,"rootsSlot":1,"frontierSlot":2,"frontierLength":32,"emptyRoot":0,"leaf":"messageID","odd":"promote"},
+  "packed": {"codeBits":8,"cutoffBits":64,"cutoffOffset":8,"allowCutoff":{"send":2,"receive":2,"result":3}},
+  "proof": {
+    "applied":"bytes32,bytes[],bytes[],bytes[]",
+    "acceptedExact":"uint64,bytes32",
+    "acceptedHistorical":"uint64,bytes32,bytes[],bytes[],bytes[]",
+    "storageOrder":["header","epochRoot"],
+    "shareFirstStorageNode":true,
+    "settlement":{"networkSlot":5,"instanceSlot":6,"recordsSlot":12,"recordWords":12}
+  },
+  "checkpoint": {"selector":"0x2265bd78","requestType":"0x71","abi":"bytes32,bytes32,uint64","absentReturnBytes":96},
+  "principal": {
+    "debit":["selector","id","commitment","token","payer","amount"],
+    "payout":["selector","id","commitment","purpose","token","recipient","amount"],
+    "pending":["fund","actionHash"],
+    "nativeETH":"0x0000000000000000000000000000000000000000",
+    "nativeMETIS":"0x4200000000000000000000000000000000002100"
+  },
+  "publication": {
+    "directory":"v1","tileFormatVersion":1,"tileLevels":[0,8,16,24],"tileWidth":256,
+    "treeTag":"METIS_TREE_ID_V1","tree":"bytes32,uint64",
+    "refTag":"METIS_ROOT_REF_V1","ref":"bytes32,uint64,uint64,bytes32,uint32,bytes32","refPath":"v1/rootrefs/{rootRefID}.bin",
+    "evidenceTag":"METIS_ROOT_EVIDENCE_V1","evidence":"AcceptedRecord,bytes","evidencePath":"v1/root-evidence/{evidenceID}.bin"
+  },
+  "legacyERC20": {
+    "directions":3,
+    "preservedPair":["L1Token","L2Asset"],
+    "registrySlots":["bindings","routes","underlying","legacyL2CodeHash","legacyUnderlying","hasLegacyToken"],
+    "allowStandardForInheritedUnderlying":false,
+    "closeAssetSending":"closeAssetSending(bytes32,bytes32)",
+    "requireEnabledSameTokenSuccessor":["EthereumToMetis","MetisToEthereum"]
+  },
+  "legacyController":"0x4200000000000000000000000000000000000010",
+  "nativeTransfer":"0x8028b52B2d58dc3034aca121E53Fc9c0F51c6657",
+  "deployment": {
+    "shared":["sourceChainId","sourceNetworkInstanceId","targetChainId","targetNetworkInstanceId","outboxInstanceId","bridgeVersion","direction","capacity","registryOwner","outboxOwner","dispatcherOwner","vaultOwner","feeVersion","maxTargetGas","maxDataBytes","factory","nativeTransfer","registry","outbox","dispatcher","vault","l1METIS","genesisExecutionHeight","settlement","settlementInstance"],
+    "ethereum":["escrow","baseFee","bytePrice","gasPrice","assetFee","proxyAdmins","implementations","upgradeOwners"],
+    "metis":["nativeReserve","l2ETH","fixedFee","origin"],
+    "legacy":["legacyController","legacyControllerCodeHash","approvalRoot","preservedTokens","openingBacking"],
+    "historical":["activationBlock","blockHash","runtimeCodeHash","layout","abi","protocolVersion"]
+  }
+}

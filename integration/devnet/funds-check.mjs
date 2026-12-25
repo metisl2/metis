@@ -44,7 +44,7 @@ const stage = destination ? mkdtempSync(destination + ".tmp-") : root;
 const archive = join(stage, "history");
 const profile = JSON.parse(readFileSync("spec/protocol/v1.json"));
 const manifest = JSON.parse(readFileSync("spec/genesis/manifest.json"));
-const { L2OperationsVault: vault, L2FeeLedger: ledger } = profile.SystemAddresses;
+const { L2OperationsVault: vault } = profile.SystemAddresses;
 const abi = parseAbi([
   "function owner() view returns (address)",
   "function pendingOwner() view returns (address)",
@@ -54,9 +54,8 @@ const abi = parseAbi([
 ]);
 const data = (functionName, ...args) => encodeFunctionData({ abi, functionName, args });
 const account = (id) => privateKeyToAccount(toHex(id, { size: 32 }));
-const [payer, old, nominee, feeOwner] = [3, 6, 7, 8].map(account);
+const [payer, old, nominee, outsider] = [3, 6, 7, 8].map(account);
 assert.equal(old.address.toLowerCase(), manifest.OperationsVaultOwner.toLowerCase());
-assert.equal(feeOwner.address.toLowerCase(), manifest.FeeLedgerOwner.toLowerCase());
 const recipient = "0x000000000000000000000000000000000000abcd";
 const daUnits = (input) => 128n + BigInt((input.length - 2) / 2);
 const nonce = new Map([[payer, 1]]);
@@ -152,7 +151,7 @@ async function run() {
   );
   const livePrice = fixturePublishedL1.daGasPrice;
   assert.equal(Number(await rpc("eth_chainId")), manifest.ChainID);
-  for (const who of [old, nominee, feeOwner])
+  for (const who of [old, nominee, outsider])
     await send(payer, who.address, "0x", 5000000000000000n, 1);
   await send(payer, vault, "0x", 321n, 1);
   const transfer = await send(old, vault, data("transferOwnership", nominee.address), 0n, 1);
@@ -172,20 +171,20 @@ async function run() {
   );
   assert.equal(await balance(vault, emptied), 0n);
   const nominate = data("transferOwnership", old.address);
-  await send(nominee, ledger, nominate, 0n, 0);
-  const nominated = await send(feeOwner, ledger, nominate, 0n, 1);
-  await send(feeOwner, vault, withdraw, 0n, 0);
-  await send(nominee, ledger, data("acceptOwnership"), 0n, 0);
-  const handedOver = await send(old, ledger, data("acceptOwnership"), 0n, 1);
-  await send(feeOwner, ledger, nominate, 0n, 0);
+  await send(outsider, vault, nominate, 0n, 0);
+  const nominated = await send(nominee, vault, nominate, 0n, 1);
+  await send(outsider, vault, withdraw, 0n, 0);
+  await send(outsider, vault, data("acceptOwnership"), 0n, 0);
+  const cancelled = await send(nominee, vault, data("transferOwnership", zeroAddress), 0n, 1);
+  await send(old, vault, data("acceptOwnership"), 0n, 0);
   assert.equal(await call(vault, data("owner"), transfer), old.address.toLowerCase());
   assert.equal(await call(vault, data("pendingOwner"), transfer), nominee.address.toLowerCase());
   assert.equal(await call(vault, data("owner"), accept), nominee.address.toLowerCase());
   assert.equal(await call(vault, data("pendingOwner"), accept), zeroAddress);
-  assert.equal(await call(ledger, data("owner"), nominated), feeOwner.address.toLowerCase());
-  assert.equal(await call(ledger, data("pendingOwner"), nominated), old.address.toLowerCase());
-  assert.equal(await call(ledger, data("owner"), handedOver), old.address.toLowerCase());
-  assert.equal(await call(ledger, data("pendingOwner"), handedOver), zeroAddress);
+  assert.equal(await call(vault, data("owner"), nominated), nominee.address.toLowerCase());
+  assert.equal(await call(vault, data("pendingOwner"), nominated), old.address.toLowerCase());
+  assert.equal(await call(vault, data("owner"), cancelled), nominee.address.toLowerCase());
+  assert.equal(await call(vault, data("pendingOwner"), cancelled), zeroAddress);
   for (const [ref, owner, pendingOwner] of [
     [transfer, old.address, nominee.address],
     [accept, nominee.address, zeroAddress],

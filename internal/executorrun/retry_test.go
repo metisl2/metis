@@ -44,7 +44,7 @@ func TestExecutionStopDuringRPC(t *testing.T) {
 		Domain:             txmanager.Domain{Genesis: head.Hash(), ChainID: big.NewInt(1337), Sender: common.Address{1}},
 		Source:             bridge.SourceDomain{TargetChainId: big.NewInt(1337), BridgeVersion: 1},
 		DispatcherArtifact: "../../contracts/out/L2BridgeDispatcher.sol/L2BridgeDispatcher.json",
-		Dispatcher:         common.Address{2}, DispatcherCodeHash: common.Hash{3}, FeeLedger: common.Address{4}, ProtocolVersion: 1,
+		Dispatcher:         common.Address{2}, DispatcherCodeHash: common.Hash{3}, EpochCapacity: 300, ProtocolVersion: 1,
 	}
 	if err := txmanager.Initialize(t.Context(), cfg.JournalRoot, cfg.Domain, client, txmanager.View{Block: head}); err != nil {
 		t.Fatal(err)
@@ -333,7 +333,7 @@ func TestPreparedOccupiesIndexedReservation(t *testing.T) {
 		// No Dispatcher call was made by the Geth transfer. Supply the
 		// Metis receipt fields and a zero outcome in the account report.
 		total := new(big.Int).Add(r.Included.ExecutionFee, big.NewInt(17))
-		saved := receiptReport{Record: r, Statuses: map[common.Hash]bridge.MessageStatus{msg.ID: bridge.StatusNone}, NetworkReceipt: &metisrpc.FeeReceipt{TransactionHash: hash, BlockHash: r.Included.Block, DAFee: (*hexutil.Big)(big.NewInt(17)), TotalNetworkFee: (*hexutil.Big)(total)}}
+		saved := receiptReport{Record: r, Statuses: map[common.Hash]bridge.MessageStatus{msg.ID: bridge.StatusNone}, NetworkReceipt: &metisrpc.FeeReceipt{TransactionHash: hash, BlockHash: r.Included.Block, Status: hexutil.Uint64(r.Included.Status), DAFee: (*hexutil.Big)(big.NewInt(17)), TotalNetworkFee: (*hexutil.Big)(total)}}
 		data, e := json.Marshal(saved)
 		check(e)
 		check(m.Settle(7, data))
@@ -347,7 +347,7 @@ func TestPreparedOccupiesIndexedReservation(t *testing.T) {
 		check(e)
 		old, e := q.Settled(hash, msg.ID)
 		check(e)
-		if old.Block != r.Included.Block || old.Status != bridge.StatusNone || old.ExecutionFeeWei != r.Included.ExecutionFee.String() || old.DAFeeWei != "17" || old.EarnedWei != "0" {
+		if old.Block != r.Included.Block || old.Status != bridge.StatusNone || old.ExecutionFeeWei != r.Included.ExecutionFee.String() || old.DAFeeWei != "17" || old.Attributed != bridge.StatusNone {
 			t.Fatal("lost network charges", old)
 		}
 		held, e := q.ReservedBatch(next)

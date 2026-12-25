@@ -106,7 +106,7 @@ contract BatchManifestTest is GroupVectors {
         BatchManifest memory reframed = readManifest(json, ".ReframedManifest");
         assertEq(blobRoot(vm.parseJsonBytes32Array(json, ".ReframedBlobVersionedHashes")), reframed.blobHashesRoot);
         assertEq(reframed.replayCommitment, m.replayCommitment);
-        assertEq(batchId(reframed), 0x275efc72be03558b3fb8e7ff31e3e777a2cf507bd009ed6d648fccca41866944);
+        assertEq(batchId(reframed), vm.parseJsonBytes32(json, ".ReframedBatch"));
         assertNotEq(batchId(reframed), expected);
     }
 

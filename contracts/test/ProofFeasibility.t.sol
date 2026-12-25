@@ -29,7 +29,9 @@ contract ProofHarness {
 
     /// @dev Verify an individual position in an epoch root.
     function leaf(bytes32 root, uint64 count, uint64 index, bytes32 value, bytes32[] calldata siblings) external pure {
-        EpochIMT.verifyLeaf(root, count, index, value, siblings);
+        bytes32[] memory row = new bytes32[](1);
+        row[0] = value;
+        require(EpochIMT.rangeRoot(count, index, row, siblings) == root, EpochIMT.InvalidRange());
     }
 
     /// @dev Verify consecutive positions using the supplied boundary hashes.
@@ -37,38 +39,33 @@ contract ProofHarness {
         external
         pure
     {
-        EpochIMT.verifyRange(root, count, start, leaves, aux);
+        require(EpochIMT.rangeRoot(count, start, leaves, aux) == root, EpochIMT.InvalidRange());
     }
 
     /// @dev Initialize the fixture tree for the selected capacity.
     function init(uint64 capacity) external {
-        tree.initialize(capacity, 0);
+        tree.initialize(capacity);
     }
 
     /// @dev Append a leaf and expose the resulting current root.
     function append(bytes32 leafHash) external returns (bytes32) {
         tree.append(leafHash);
-        return tree.root;
+        return tree.root();
     }
 
     /// @dev Expose the current root and cumulative leaf count.
     function checkpoint() external view returns (bytes32, uint64) {
-        return (tree.root, tree.globalCount);
+        return (tree.root(), tree.globalCount);
     }
 
     /// @dev Read a prior epoch's sealed root.
     function sealedRoot(uint64 epoch) external view returns (bytes32) {
-        return tree.sealedRoots[epoch];
+        return tree.sealedRoot(epoch);
     }
 
     /// @dev Run a zero-value target call with the fixture's gas budget and reserve.
     function exact(address target, bytes calldata input, uint64 gasLimit, uint64 reserve) external returns (bool) {
         return GasEnvelope.callExact(target, input, gasLimit, reserve);
-    }
-
-    /// @dev Invoke a fixture Caller and decode its typed boolean result.
-    function dispatch(address caller, bytes calldata action, uint64 callerGas, uint64 reserve) external returns (bool) {
-        return GasEnvelope.callCaller(caller, action, callerGas, reserve);
     }
 }
 
@@ -78,7 +75,7 @@ contract ProofHarness {
 contract FullEpochBoundary is ProofHarness {
     /// @dev Populate the frontier and count for the final leaf at depth 32.
     function prepare() external {
-        EpochIMT.initialize(tree, uint64(1) << 32, 0);
+        EpochIMT.initialize(tree, uint64(1) << 32);
         tree.globalCount = (uint64(1) << 32) - 1;
         bytes32 node;
         for (uint256 level; level < 32; ++level) {
@@ -95,18 +92,18 @@ contract ProofFeasibilityTest is Test {
     function testOrderedTreeAndRollover() external {
         harness.init(300);
         (bytes32 empty,) = harness.checkpoint();
-        assertEq(empty, hex"27ae5ba08d7291c96c8cbddcc148bf48a6d68c7974b94356f53754ef6171d757");
+        assertEq(empty, hex"0000000000000000000000000000000000000000000000000000000000000000");
         bytes32 root;
         for (uint256 n = 1; n <= 300; ++n) {
             root = harness.append(bytes32(n));
-            if (n == 255) assertEq(root, hex"2d347304053d7aff6d3ce1f0a3b0e0995288375b1fc5fe4a7d4792dd309090c7");
-            if (n == 256) assertEq(root, hex"6912a8b63123ee05c3c06b3d2bdc03e52f27196a5de273f46e035c214572ad85");
-            if (n == 257) assertEq(root, hex"4a39afd34616e73f475f7bb4fc004a771fc506de49f12e04be8912c4b49fe61d");
+            if (n == 255) assertEq(root, hex"01cb7ef13c26313882dadece31e9b5f074a40f965fb2f2a05eb826851b9caae0");
+            if (n == 256) assertEq(root, hex"82ccd71e240adc7c42a07bc902154cae179b52889190ecf926f86ad4ae6255fe");
+            if (n == 257) assertEq(root, hex"73dd9d0e1de1524b1f28a8ffc4ca9cb58768b18fe9f455f061b5151a61799e13");
         }
-        assertEq(root, hex"097c51707efcf1e5294a5f33ca8b0b4926a4c740953bab603951ab6b8730c035");
+        assertEq(root, hex"0c1418965e898a1a58acfb7c8aacbb526f9810b113e2afefa2374e085491c8ab");
         assertEq(harness.sealedRoot(0), bytes32(0));
         assertEq(
-            harness.append(bytes32(uint256(1))), hex"21db8421fb719c4d28af3cda6aeee3388f75e2cc467bfc7b950d32a425f7d355"
+            harness.append(bytes32(uint256(1))), hex"0000000000000000000000000000000000000000000000000000000000000001"
         );
         assertEq(harness.sealedRoot(0), root);
     }
@@ -114,7 +111,7 @@ contract ProofFeasibilityTest is Test {
     function testFullDepthAndUnitEpochs() external {
         FullEpochBoundary boundary = new FullEpochBoundary();
         boundary.prepare();
-        (bytes32 zeroRoot,) = boundary.checkpoint();
+        bytes32 zeroRoot = hex"27ae5ba08d7291c96c8cbddcc148bf48a6d68c7974b94356f53754ef6171d757";
         assertEq(boundary.append(0), zeroRoot);
         assertEq(boundary.sealedRoot(0), bytes32(0));
         bytes32 first = boundary.append(bytes32(uint256(1)));
@@ -123,6 +120,19 @@ contract ProofFeasibilityTest is Test {
         assertEq(harness.append(bytes32(uint256(1))), first);
         harness.append(bytes32(uint256(2)));
         assertEq(harness.sealedRoot(0), first);
+    }
+
+    function testCountOverflowAndLargeRange() external {
+        harness.init(1);
+        vm.store(address(harness), 0, bytes32((uint256(type(uint64).max) << 64) | 1));
+        vm.expectRevert(EpochIMT.InvalidEpoch.selector);
+        harness.append(bytes32(uint256(1)));
+        string memory json = vm.readFile("../spec/testvectors/bridge/ranges.json");
+        bytes32[] memory aux = vm.parseJsonBytes32Array(json, ".cases[81].aux");
+        assertEq(aux.length, 62);
+        bytes32[] memory leaves = new bytes32[](2);
+        leaves[0] = leaves[1] = bytes32(uint256(1));
+        harness.range(vm.parseJsonBytes32(json, ".cases[81].root"), uint64(1) << 32, (uint64(1) << 31) - 1, leaves, aux);
     }
 
     function testLastLeafOfFullEpoch() external {
@@ -156,20 +166,11 @@ contract ProofFeasibilityTest is Test {
         for (uint256 i = 1; i <= 5; ++i) root = harness.append(bytes32(i));
         bytes32[] memory leaves = new bytes32[](3);
         for (uint256 i; i < 3; ++i) leaves[i] = bytes32(i + 2);
-        // Opening positions [1,3]: left neighbour at level 0, then the right
-        // subtree at level 2 containing the last leaf, then empty right subtrees.
-        bytes32[] memory aux = new bytes32[](31);
+        // Leaf five promotes twice before joining the four-leaf left subtree.
+        bytes32[] memory aux = new bytes32[](2);
         aux[0] = bytes32(uint256(1));
-        bytes32 empty = Hashes.efficientKeccak256(0, 0);
-        aux[1] = Hashes.efficientKeccak256(Hashes.efficientKeccak256(bytes32(uint256(5)), 0), empty);
-        empty = Hashes.efficientKeccak256(empty, empty);
-        for (uint256 i = 2; i < 31; ++i) {
-            empty = Hashes.efficientKeccak256(empty, empty);
-            aux[i] = empty;
-        }
-        assertEq(
-            keccak256(abi.encodePacked(aux)), hex"8fd3daf3e5b187a5d6324a28260fdb628dfdcf8559f8a82c0f5e52a491838129"
-        );
+        aux[1] = bytes32(uint256(5));
+
         harness.range(root, 5, 1, leaves, aux);
         (aux[0], aux[1]) = (aux[1], aux[0]);
         vm.expectRevert(EpochIMT.InvalidRange.selector);
@@ -204,20 +205,18 @@ contract ProofFeasibilityTest is Test {
         assertTrue(harness.exact(authority, "", budget, 3000));
     }
 
-    function testTwoLayerGasAndTypedOutcome() external {
+    function testTwoLayerGasAndIgnoredReturnData() external {
         address target = makeAddr("target");
         vm.etch(target, hex"5a5f5500");
-        uint64 targetGas = 120000;
-        bytes memory action = abi.encodeCall(harness.exact, (target, bytes(""), targetGas, 3000));
-        assertTrue(harness.dispatch(address(harness), action, 150000, 5000));
-        assertEq(uint256(vm.load(target, 0)), targetGas - 2);
-        vm.expectRevert(GasEnvelope.InvalidCallerResult.selector);
-        harness.dispatch(address(harness), action, 100000, 5000);
-        vm.etch(target, hex"fe"); // Invalid opcode consumes the target budget.
-        assertFalse(harness.dispatch(address(harness), action, 150000, 5000));
-        vm.etch(target, hex"6101005ff3"); // 256 bytes cannot encode Caller.success.
-        vm.expectRevert(GasEnvelope.InvalidCallerResult.selector);
-        harness.dispatch(target, "", 150000, 5000);
+        uint64 budget = 120000;
+        bytes memory action = abi.encodeCall(harness.exact, (target, bytes(""), budget, 3000));
+        assertTrue(harness.exact(address(harness), action, 150000, 5000));
+        assertEq(uint256(vm.load(target, 0)), budget - 2);
+        assertFalse(harness.exact(address(harness), action, 100000, 5000));
+        vm.etch(target, hex"fe");
+        assertFalse(harness.exact(target, "", budget, 3000));
+        vm.etch(target, hex"6101005ff3");
+        assertTrue(harness.exact(target, "", budget, 3000));
     }
 
     function testEmbeddedBranchAndCanonicalPath() external {

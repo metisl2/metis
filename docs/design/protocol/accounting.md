@@ -8,7 +8,7 @@
 
 ### 4.1 Ownership, units and conservation
 
-The CL tree owns whole Gwei of active Bond, bidding principal, unpaid principal, the reward pool and pending Treasury penalties. All EL accounts, including DepositEscrow and the bridge reserve, hold actual native wei. Locked deposits are EL funds until acceptance and debit. OperationsVault owns ordinary DA, KeyReveal DA and M→E fees. L1 ETH reserves, L2ETH and FeeLedger rights have separate accounting.
+The CL tree owns whole Gwei of active Bond, bidding principal, unpaid principal, the reward pool and pending Treasury penalties. All EL accounts, including DepositEscrow and the bridge reserve, hold actual native wei. Locked deposits are EL funds until acceptance and debit. OperationsVault owns ordinary DA, KeyReveal DA and M→E fees. L1 ETH reserves, L2ETH and L1 operations funds have separate accounting.
 
 For each NORMAL, let D be principal and pool funding accepted and actually debited from Escrow, P the entire parent penalty, W the paid parent FIFO prefix, R the fixed payout and B the winning SignedBid amount. For a Validator build use B = R = 0, even when the pool is funded. Coinbase receives transaction priority fees and settled KeyReveal Tips. Q denotes newly reserved principal. D, P, W, R, B, Q and the CL balances are in Gwei. EL and total supply changes are in wei. Convert to wide integers before summing or multiplying.
 
@@ -69,7 +69,7 @@ These development rules replace the earlier state layout in place. Rebuild appro
 
 #### 4.9.1 Ownership of funds and actual payments
 
-Ordinary DA fees (§3.8), fixed KeyReveal DA fees and fixed M→E service fees (§6.8.2) share the actual native balance of L2OperationsVault. Pricing and attribution remain independent. No historical DA, Executor or Prover role earns a private claim. Treasury income, ETH service claims in FeeLedger, Reserve principal and DepositEscrow liabilities remain separate.
+Ordinary DA fees (§3.8), fixed KeyReveal DA fees and fixed M→E service fees (§6.8.2) share the actual native balance of L2OperationsVault. Pricing and attribution remain independent. No historical DA, Executor or Prover role earns a private claim. Treasury income, Ethereum operations funds, Reserve principal and DepositEscrow liabilities remain separate.
 
 #### 4.9.2 Authorization and reconciliation
 

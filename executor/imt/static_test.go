@@ -14,7 +14,7 @@ import (
 )
 
 func TestImmutablePublicationAndStaticReader(t *testing.T) {
-	e, err := NewEpoch(600, common.Hash{})
+	e, err := NewEpoch(600)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -81,13 +81,13 @@ func TestImmutablePublicationAndStaticReader(t *testing.T) {
 	for _, c := range []uint64{300, 301, 350, 512, 600} {
 		s := uint64(253)
 		end := s + 5
-		ref, _ := NewEpoch(c, common.Hash{})
+		ref, _ := NewEpoch(c)
 		for _, h := range leaves[:c] {
 			if err = ref.Append(h); err != nil {
 				t.Fatal(err)
 			}
 		}
-		p, err := StaticProof(context.Background(), api.Client(), origin, space, ref.Root(), common.Hash{}, c, s, leaves[s:end])
+		p, err := StaticProof(context.Background(), api.Client(), origin, space, ref.Root(), c, s, leaves[s:end])
 		want, _ := e.RangeProof(c, s, end-s)
 		if err != nil || !reflect.DeepEqual(p, want) {
 			t.Fatal(c, err)
@@ -98,13 +98,13 @@ func TestImmutablePublicationAndStaticReader(t *testing.T) {
 	if !bytes.Equal(objects[key], expected) {
 		t.Fatal("historical partial changed")
 	}
-	ref300, _ := NewEpoch(300, common.Hash{})
+	ref300, _ := NewEpoch(300)
 	for _, leaf := range leaves[:300] {
 		if err := ref300.Append(leaf); err != nil {
 			t.Fatal(err)
 		}
 	}
-	_, err = ProofFromTiles(ref300.Root(), common.Hash{}, 300, 0, leaves[:1], func(ti Tile) ([]byte, error) {
+	_, err = ProofFromTiles(ref300.Root(), 300, 0, leaves[:1], func(ti Tile) ([]byte, error) {
 		data, e := e.Bytes(ti)
 		if e == nil && ti.Width < TileCapacity {
 			// Unauthenticated, wider local tile: its entire suffix may be malicious.
@@ -121,7 +121,7 @@ func TestImmutablePublicationAndStaticReader(t *testing.T) {
 	for _, h := range proof {
 		root = pair(root, h)
 	}
-	if _, err = StaticProof(context.Background(), api.Client(), origin, space, root, common.Hash{}, 300, 0, leaves[:1]); err == nil {
+	if _, err = StaticProof(context.Background(), api.Client(), origin, space, root, 300, 0, leaves[:1]); err == nil {
 		t.Fatal("accepted corrupt tile")
 	}
 }
@@ -138,14 +138,14 @@ func TestFullDepthStaticBoundary(t *testing.T) {
 	}
 	var coords []Tile
 	f.Append(count-1, one, func(uint8, common.Hash) {})
-	if f.Root(count, common.Hash{}) != root {
+	if f.Root(count) != root {
 		t.Fatal("full-depth frontier")
 	}
 	var empty [Depth]common.Hash
 	for i := 1; i < Depth; i++ {
 		empty[i] = pair(empty[i-1], empty[i-1])
 	}
-	aux, err := ProofFromTiles(root, common.Hash{}, count, count-1, []common.Hash{one}, func(tile Tile) ([]byte, error) {
+	aux, err := ProofFromTiles(root, count, count-1, []common.Hash{one}, func(tile Tile) ([]byte, error) {
 		coords = append(coords, tile)
 		if tile.Width != TileCapacity || tile.Index != ((count>>tile.Level)/TileCapacity)-1 {
 			t.Fatal(tile)

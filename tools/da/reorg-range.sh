@@ -125,10 +125,9 @@ curl -fsS "$bn0/eth/v1/beacon/headers/head" > "$work/orphan-beacon.json"
 # mempool reinclusion observably distinct from an independent retry.
 (cd tools && node --input-type=module - "$el1") <<'JS'
 import {createWalletClient,createPublicClient,http,defineChain} from "viem";
-import {mnemonicToAccount} from "viem/accounts";
+import {deployer, prover} from "./bridge/accounts.mjs";
 const url=process.argv[2],chain=defineChain({id:754157,name:"Gloas",nativeCurrency:{name:"ETH",symbol:"ETH",decimals:18},rpcUrls:{default:{http:[url]}}});
-for (const addressIndex of [0,1]) {
-  const account=mnemonicToAccount("test test test test test test test test test test test junk",{addressIndex});
+for (const account of [deployer, prover]) {
   const wallet=createWalletClient({account,chain,transport:http(url)});
   const hash=await wallet.sendTransaction({to:account.address,value:1n});
   const receipt=await createPublicClient({chain,transport:http(url)}).waitForTransactionReceipt({hash});

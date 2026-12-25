@@ -21,7 +21,7 @@ import {
 } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { bridgeTreeID } from "@metisl2/sdk/static-execution";
-import { businessOwner } from "../bridge/accounts.mjs";
+import { deployer, devnetOwner } from "../bridge/accounts.mjs";
 import { parseProtocolJSON, stringifyProtocolJSON } from "../da/protocol-json.mjs";
 import { api, prepare, start, waitFor, writeArchiveRecord } from "./network.mjs";
 
@@ -71,7 +71,7 @@ const chain = (id, name, url) =>
 const recipient = privateKeyToAccount(toHex(3n, { size: 32 }));
 const ethWallet = createWalletClient({
   chain: chain(m.GenericBridge.L1ChainID, "ETH", sources.el0),
-  account: businessOwner,
+  account: deployer,
   transport: http(sources.el0),
 });
 const erc20 = parseAbi([
@@ -84,6 +84,7 @@ async function confirm(client, hash) {
     timeout: 180000,
     pollingInterval: 500,
   });
+  assert.equal(receipt.transactionHash, hash);
   assert.equal(receipt.status, "success", "transaction reverted: " + hash);
   return receipt;
 }
@@ -96,6 +97,18 @@ async function submitRaw(raw) {
 }
 
 if (action === "init") {
+  if (!existsSync(path("routes-ready"))) {
+    const { outboxOwner, dispatcherOwner } = load("bridge-deployment/plan.json").config;
+    const to = getAddress(outboxOwner);
+    assert.equal(to, devnetOwner.address, "unexpected devnet Hub owner");
+    assert.equal(
+      getAddress(dispatcherOwner),
+      devnetOwner.address,
+      "unexpected devnet Dispatcher owner",
+    );
+    const topUp = parseEther("0.1") - (await l1.getBalance({ address: to }));
+    if (topUp > 0n) await confirm(l1, await ethWallet.sendTransaction({ to, value: topUp }));
+  }
   // Keep relay RPCs (base + 10 and + 11) clear of the site and S3 at 25110–25111.
   prepare(resolve(work), Number(process.env.BRIDGE_BASE_PORT ?? 25200));
   for (const role of roles) {
@@ -155,7 +168,7 @@ if (action === "init") {
   // A Geth account with pending blobs cannot simultaneously enter the regular transaction pool.
   const bank = privateKeyToAccount(toHex(23, { size: 32 }));
   const to = action === "faucet" ? bank.address : getAddress(arg);
-  const sender = action === "faucet" ? businessOwner : bank;
+  const sender = action === "faucet" ? deployer : bank;
   const reserve = action === "faucet";
   const tokens = [
     [suite.l1Token, (reserve ? 25000n : 100n) * 10n ** 6n],
@@ -257,7 +270,7 @@ if (action === "init") {
     },
     Dispatcher: system.L2BridgeDispatcher,
     DispatcherCodeHash: keccak256(await l2.getCode({ address: system.L2BridgeDispatcher })),
-    FeeLedger: system.L2FeeLedger,
+    EpochCapacity: m.GenericBridge.EpochCapacity,
     ProtocolVersion,
     KeystoreFile: path(keyFile),
     PasswordFile: path("operator.password"),
@@ -312,7 +325,7 @@ if (action === "init") {
     readFileSync("contracts/out/L2BridgeDispatcher.sol/L2BridgeDispatcher.json"),
   );
   const settlement = JSON.parse(readFileSync("contracts/out/L1Settlement.sol/L1Settlement.json"));
-  const [ethHead, metisHead, accepted, logs, checkpoint] = await Promise.all([
+  const [ethHead, metisHead, accepted, logs, cancellations, checkpoint] = await Promise.all([
     l1.getBlockNumber(),
     api(resolve(work), "validator", "/head"),
     l1.readContract({
@@ -328,9 +341,17 @@ if (action === "init") {
       toBlock: "latest",
       strict: true,
     }),
+    l2.getContractEvents({
+      address: system.L2BridgeDispatcher,
+      abi: dispatcher.abi,
+      eventName: "AssetCancelled",
+      fromBlock: BigInt(m.ExecutionGenesisHeight ?? 0),
+      toBlock: "latest",
+      strict: true,
+    }),
     l2.readContract({
       address: system.L2Outbox,
-      abi: parseAbi(["function checkpoint() view returns(bytes32,uint64)"]),
+      abi: parseAbi(["function checkpoint() view returns(bytes32,uint64,uint64)"]),
       functionName: "checkpoint",
     }),
   ]);
@@ -339,7 +360,11 @@ if (action === "init") {
     ethereum: ethHead,
     metis: metisHead.H,
     accepted: accepted.consensusHeight,
-    e2m: executionSummary(logs),
+    e2m: executionSummary(
+      [...logs, ...cancellations].sort(
+        (a, b) => Number(a.blockNumber - b.blockNumber) || a.logIndex - b.logIndex,
+      ),
+    ),
     m2e: { outboxCount: checkpoint[1] },
     routesReady: existsSync(path("routes-ready")),
   };
@@ -348,7 +373,7 @@ if (action === "init") {
       capacity = BigInt(m.GenericBridge.EpochCapacity);
     const tree = bridgeTreeID({
       sourceDomain: instance.domain,
-      outboxInstanceId: instance.id,
+
       bridgeVersion: instance.bridgeVersion,
       epochCapacity: capacity,
     });
@@ -412,7 +437,7 @@ if (action === "init") {
   const blockNumber = BigInt(head.E);
   const [, count] = await l2.readContract({
     address: system.L2Outbox,
-    abi: parseAbi(["function checkpoint() view returns(bytes32,uint64)"]),
+    abi: parseAbi(["function checkpoint() view returns(bytes32,uint64,uint64)"]),
     functionName: "checkpoint",
     blockNumber,
   });
@@ -424,7 +449,7 @@ if (action === "init") {
       ? await l2.getContractEvents({
           address: system.L2BridgeDispatcher,
           abi,
-          eventName: "RefundEntitlementCreated",
+          eventName: "AssetCancelled",
           fromBlock: BigInt(previous.execution) + 1n,
           toBlock: blockNumber,
           strict: true,

@@ -5,18 +5,21 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { createPublicClient, defineChain, bytesToHex, http, parseGwei } from "viem";
-import { businessOwner as account, upgradeOwner } from "./accounts.mjs";
+import { deployer, devnetOwner, upgradeOwner } from "./accounts.mjs";
 import { bridgeSourceDomain } from "@metisl2/sdk/bridge";
 import { parseProtocolJSON } from "../da/protocol-json.mjs";
 
 const [work, manifestFile, runtimesFile, kind] = process.argv.slice(2);
 if (!runtimesFile)
-  throw Error("usage: node tools/bridge/deploy-l1.mjs WORK GENESIS_MANIFEST GENESIS_CODE_HASHES");
+  throw Error(
+    "usage: node tools/bridge/deploy-l1.mjs WORK GENESIS_MANIFEST GENESIS_CODE_HASHES [KIND]",
+  );
 const json = (p) => parseProtocolJSON(readFileSync(p));
 const m = json(manifestFile),
   b = m.GenericBridge;
 const route = json(join(work, "route.json"));
-const { el0 } = json(join(work, "sources.json"));
+const sources = json(join(work, "sources.json"));
+const { el0 } = sources;
 const chain = defineChain({
   id: 754157,
   name: "Metis local Ethereum development",
@@ -55,27 +58,30 @@ function instance(descriptor) {
 }
 const settlementDir = resolve(work, "settlement-deployment");
 const issuance = parseGwei(String(m.ReserveGwei));
-const backing =
-  kind === "metis" ? parseGwei(String(BigInt(m.SupplyGwei) - BigInt(m.ReserveGwei))) : 0n;
+const backing = parseGwei(String(BigInt(m.SupplyGwei) - BigInt(m.ReserveGwei)));
 assert(issuance >= backing, "fixed METIS issuance cannot support Genesis circulation");
+const bridgeOwner = kind === "devnet" ? devnetOwner : deployer;
 const config = genesisConfig(
   "bridge",
   {
     genesisDirectory: join(work, "source"),
     settlementDirectory: settlementDir,
 
-    deployer: account.address,
-    owner: account.address,
+    deployer: deployer.address,
+    owner: deployer.address,
     upgradeOwner: upgradeOwner.address,
-    nonce: await reader.getTransactionCount({ address: account.address, blockTag: "pending" }),
+    nonce: await reader.getTransactionCount({ address: deployer.address, blockTag: "pending" }),
     baseFee: 1,
     perByteFee: 1,
     perGasFee: 1,
-    assetServiceGasUnits: 50000,
+    assetFee: 50000,
+    registryOwner: deployer.address,
+    dispatcherOwner: bridgeOwner.address,
+    outboxOwner: bridgeOwner.address,
+    vaultOwner: deployer.address,
     issuanceWei: issuance,
     funding: {
-      upgradeOwnerWei: parseGwei("10000000"),
-      backingWei: kind === "metis" ? backing : undefined,
+      backingWei: backing,
     },
   },
   { manifest: m, chainId: chain.id, genesisHash: route.genesisHash, hashes: json(runtimesFile) },
@@ -83,9 +89,9 @@ const config = genesisConfig(
 const dir = join(work, "bridge-deployment");
 const {
   record: { contracts: c, deploymentBlock },
-} = await deployLocal("bridge", dir, config, el0, [
+} = await deployLocal("bridge", dir, config, sources, [
   "--private-key",
-  bytesToHex(account.getHdKey().privateKey),
+  bytesToHex(deployer.getHdKey().privateKey),
 ]);
 const {
   Hub: hub,
@@ -93,13 +99,12 @@ const {
   Registry: registry,
   CallerFactory: factory,
   Escrow: escrow,
-  ERC20Adapter: adapter,
+  Vault: vault,
   DevelopmentERC20: asset,
   METIS: metis,
 } = c;
 const nativeTransfer = c.NativeTransfer.address;
-const funding =
-  kind === "metis" ? await reader.getBlock({ blockNumber: BigInt(deploymentBlock) }) : undefined;
+const funding = await reader.getBlock({ blockNumber: BigInt(deploymentBlock) });
 const binding = (entry) => ({ Account: entry.address, CodeHash: entry.codeHash });
 console.log(
   JSON.stringify({
@@ -109,7 +114,7 @@ console.log(
     upgradeOwner: upgradeOwner.address,
     l1Hub: hub.address,
     l1Registry: registry.address,
-    l1Adapter: adapter.address,
+    l1Vault: vault.address,
     l1Token: asset.address,
     l1MetisToken: metis.address,
     l1HubFromBlock: hub.blockNumber,
@@ -121,6 +126,7 @@ console.log(
     epochCapacity: b.EpochCapacity,
     outboxInstances: { e2m: instance(e2m), m2e: instance(m2e) },
     Hub: binding(hub),
+    Registry: binding(registry),
     Receiver: binding(receiver),
     Escrow: binding(escrow),
   }),

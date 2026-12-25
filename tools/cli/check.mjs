@@ -64,9 +64,9 @@ const tree = {
   "metis-executor": {
     run: null,
     status: null,
-    index: { metis: null, ethereum: null },
+    index: { metis: null, ethereum: null, message: null },
     publication: { publish: null, rebuild: null },
-    proof: { open: null },
+    proof: { open: null, applied: null },
     tx: { ...tx, cancel: null },
     "refund-candidate": null,
     reserve: { list: null, recover: null },
@@ -297,6 +297,13 @@ execute(
   /required.*accepted-id.*checkpoint-id/,
 );
 execute("metis-executor", ["index", "ethereum", "--through", "1"], /unknown flag/);
+execute("metis-executor", ["index", "message"], /db and a 32-byte message-id required/);
+execute(
+  "metis-executor",
+  ["index", "message", "--db", "absent", "--message-id", "0x01"],
+  /32-byte message-id/,
+);
+execute("metis-executor", ["proof", "applied"], /required.*db/);
 const finalizedHelp = execute("metis-node", ["replay", "finalized", "--help"]);
 assert.match(finalizedHelp, /at least one of --archive-config and --l1-references/);
 assert.match(finalizedHelp, /Required flags\n.*--datadir/);

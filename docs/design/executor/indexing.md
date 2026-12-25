@@ -14,10 +14,10 @@ Inherits the specification hierarchy from the main specification §0.2. The main
 
 **Hash boundaries:** Inherit the main specification §9.3.1; custom TreeID/EvidenceID/RootRefID/IntentID, object content summaries, and other custom cryptographic hashes use Keccak-256. RootIdentityID/AcceptedID/MessageID reuse their respective unique identifiers from the specification. The Tile node continues to use the bridge Keccak IMT; standard SSZ/MPT, Ethereum transaction signatures, and external storage/signature interface algorithms maintain their original semantics. ETag or SDK summaries must not be regarded as independent on-chain authorities.
 
-- The Executor Service is a background process. The service signs E→M deliveries using its locally configured signer and spending permission. The Fee Ledger Owner controls accumulated service fees. The L1 Execution Account pays for the gas itself and publicly executes M→E.
+- Worker signing requires a local signer and spending permission. Source Vault funds have a separate owner. M→E publication works without a worker key and users can execute with their own wallets.
 - Both directions accept permissionless ordinary transactions. Both directions' targets are verified by Solidity members, authentication roots, and current business status; CDN, caching, service responses, RPC tags, and transaction receipts do not constitute independent sources, consumption, or payment authority. CL does not maintain individual message queues or cursors; P2P has no privileged channels; complete ZK authentication and real L2 preimages along with all state changes are included, without authentication for off-chain scheduling or Tile publishing.
 - E→M Only uses the real root that has been applied with L1Origin, or the legally valid on-chain root cache; M→E for initial authentication must be bound to a specific Accepted record, or reuse a protected authenticated RootIdentity. Root coverage does not equal the target being executed. Different needs must be distinguished for common Generic real CALL failures, legal waits, protocol errors, and the state where assets are permanently retired.
-- Only the original on-chain entry determines the true final state, rewards, refunds, and permissions. There are no automatic payments, cross-chain reimbursements, forced execution, timeout refunds, chain shutdowns, public takeovers, or disguised asset misappropriation. Bridge operation failures do not turn legitimate NORMAL states into illegal ones. The permanent retention of immutable data is an archival operation obligation, not an unconditional, permanently available cryptographic guarantee.
+- Only the original on-chain entry determines the final state, principal refunds and permissions. There are no automatic payments, cross-chain reimbursements, forced execution, timeout refunds, chain shutdowns, public takeovers, or disguised asset misappropriation. Bridge operation failures do not turn legitimate NORMAL states into illegal ones. The permanent retention of immutable data is an archival operation obligation, not an unconditional, permanently available cryptographic guarantee.
 
 ### 0.2 Selected implementation baseline
 
@@ -25,7 +25,7 @@ Inherits the specification hierarchy from the main specification §0.2. The main
 |---|---|
 | Bidirectional Service | E→M Active Scheduling; M→E Active Indexing, Generating/Publishing Authentication and Tile Data; the client can construct and submit its own transaction on demand |
 | Source data | E→M indexing verifies finalized Ethereum history. M→E live discovery matches a branch-local Accepted record to installed Metis history. Only native Accepted-finalized evidence authorizes independent archive backfill and permanent publication. |
-| IMT | Inherit a 32-layer Keccak Epoch IMT with incremental Frontier; stable nodes are permanently recoverable, eliminating the need to store the entire tree for each Root repeatedly |
+| IMT | Actual-length Keccak Epoch tree with an incremental frontier and permanent complete subtrees. A singleton root is its message ID. |
 | Tile | SumDB concept; h=8, baseLevel=0/8/16/24, total 256×32 bytes, Partial Width independent addressing, Raw Binary; Root unrelated addressing, Go/TS client construction |
 | Publish | S3-compatible storage and HTTP CDN. Publish live coverage immediately. Bound permanent collection, retain exact frozen tasks and retry missing evidence independently. Stop affected publication on authenticated conflicts. Complete each sealed epoch and retain immutable historical objects. |
 | Authentication materials | Exact Accepted record and canonical RootProof, independent native verification for permanent publication |
@@ -33,14 +33,14 @@ Inherits the specification hierarchy from the main specification §0.2. The main
 | Transaction Management | Share the Go Library; each coordinator for a NonceDomain and normal transactions are not included in the transaction; they will be included and then advanced; persistent signing original text, replacement/cancellation/Reorg recovery |
 | Persistence | Independent Pebble v2, with module-based Namespace; atomic index submission, task Journal, conditional writing of external objects, and CAS-based index discovery; independent backup and redundant recovery |
 | Run | `metis-executor run` selects proof publication, authorized execution, or both through its service configuration. Worker accounts and budgets are scoped independently. Signers use Local Keystore or AWS KMS. |
-| Funding Support | Automatic index for two-way refund eligibility; Proof/submission based on needs; Claim queries, reconciliation, unsigned transactions; No ownership or governance keys |
+| Funding support | Link source receipts to Vault revenue. Reconcile worker network costs independently. Build unsigned refund plans from the original message and one authenticated result slot. |
 | Delivery | T25, EX01–EX16; Access control for the corresponding direction bridge production, does not block the core bootstrap-first; optional for independent inspection execution |
 
 ### 0.3 Terminology
 
 | Name | Standard Meaning |
 |---|---|
-| TreeID | Identifies the approved source domain, Outbox instance, BridgeVersion, EpochCapacity and depth |
+| TreeID | Identifies S and K. S already binds both networks, direction, Outbox instance and bridge version. |
 | EpochCount / RootGlobalCount | Inherit from main specification §6.10; count corresponding to the root rather than the latest Outbox count |
 | StableNode / Frontier | Immutable Hash of the fully filled subtree / Incremental calculation state for the current append boundary |
 | TileFormatVersion / TileRef | Independent offline encoding and object coordinate for a tree, Epoch, level, index and width |
@@ -124,7 +124,7 @@ IndexNextBlock(verifiedParent, block):
     persist atomic block index update + cursor with sync; then signal progress
 ```
 
-The event is merely a positioning/extraction interface and cannot replace the actual lock resources/fees and actual appends with the success of logs or the self-report of SourceNonce. Events that have activated ABI cannot provide a complete Envelope; they must rely on deterministic preimages (including indirect calls) derived from actual transactions, verified Replays, execution outputs, etc., to verify the corresponding historical state. Missing fields are not guessed, but rather inferred based on the outer target of calldata or event hash. T17/T18/T25 ensure the complete recoverable nature of historical outputs. When filtering logs as a fast path, continuous SourceNonce and authentication root/count are still verified. The complete data path can verify ReceiptRoot and the association with the original transaction. If the original text, blocks, root mismatch, incorrect historical code, or insufficient resources are present, the corresponding index is paused for repair. Incorrect source input is rejected first, and real historical conflicts are not automatically triggered due to ordinary RPC conflicts. Actual conflicts in authentication history are stopped safely according to the main specification.
+The V1 `MessageAppended` event supplies the complete canonical envelope even for indirect calls. Authenticate the emitting address, transaction and receipt tries, source domain, nonce and recomputed message ID. Store sender, kind and payload as the envelope. Retain block hash, transaction hash, log index, fee version and amount as separate receipt metadata. Verify continuous nonce order and the resulting count and root before advancing the cursor. Missing bytes or a mismatched historical deployment stop the affected index until a verified source or replay resolves the gap.
 
 The source reading adapter freezes the deterministic extraction rules and verification vectors of the `RecoverCanonicalEnvelope(blockRef, appendPosition)` procedure for the selected historical ABI. Events that can recover all canonical bytes from the active ABI with a complete authentication receipt are prioritized; if an event only provides a summary or missing fields, the verifiable Replay/execution output or other clear deterministic recovery paths defined by the approved implementation are used. Indirect calls, multiple appends within the same transaction, historical upgrades, and source GC must demonstrate full recoverability; no RPC Trace, self-reported calldata, or permanent online Trace services are considered the only reliable source. The on-chain event ABI and verifiable Replay/execution output are defined by the approved historical implementation and the T17/T18 interfaces; the source reading adapter recovers according to these rules, and if the output cannot be closed, it reports that the interface dependency is incomplete and blocks the corresponding Executor acceptance without creating an Envelope.
 
@@ -137,35 +137,12 @@ IndexedCount only represents all previously available and authenticated counts;A
 
 ### 3.1 Trees and Arithmetic
 
-Follow main §6.1.1, §6.10–6.11 and contract §8–10. The complete SourceDomain, BridgeVersion and capacity K are immutable within the Outbox instance. Preserve the prior root, messages, proofs and tile paths when installing a new instance. V1 hashes the complete canonical Envelope under its leaf domain. Nodes use `Keccak256(left || right)`. Start with the zero bytes32 empty leaf, then recursively hash equal empty children. Depth is 32 for all `1 ≤ K ≤ 2^32`, including non-powers of two.
-
-For zero global count, Epoch and EpochCount are zero. Otherwise use `Epoch = floor((globalCount − 1) / K)` and `EpochCount = globalCount − Epoch * K`. Nonce n selects Epoch `floor(n / K)` and position `n % K`. Check `EpochStartNonce = Epoch * K` and `RootGlobalCount = EpochStartNonce + EpochCount` without uint64 overflow. Use exact integers, including TypeScript bigint. A full tree remains current through the next successful append, which seals it with its existing identity.
+Follow [the actual-length tree](../contracts/messages.md#sc-9) with id as leaf and no padding. Validate the approved descriptor, each canonical append event and the historical position. Keep fee version, amount and receipt coordinates separate from the archive.
 
 ### 3.2 Append and Stable Nodes
 
-`Node(level,index)` Coverage in the half-open interval `[index*2^level,(index+1)*2^level)`. When `end <= EpochCount` occurs, the node is fully filled; it remains unchanged permanently within the added authentication history. Boundary nodes across the Count boundary change with the addition, and empty subtrees can be derived according to the protocol. It is prohibited to label partially filled boundary nodes after zero filling as stable nodes.
+Emit only aligned complete subtrees. Carry through the binary frontier and fold occupied peaks from smallest to largest, putting each larger peak on the left. The final carry of a full tree is a real completed subtree. Never store a promoted partial right branch as a complete node.
 
-```text
-Append(envelope):
-    require exact next global nonce and actual successful source append
-    if currentEpochCount == K:
-        seal previous epoch's real root and count; start next empty epoch
-    i = currentEpochCount
-    carry = CanonicalLeafHash(envelope); save stable node (0,i)
-    // binary-carry merge with preceding complete subtree only
-    level = 0; j = i
-    while j is odd:
-        carry = Keccak256(frontier[level] || carry)
-        clear consumed frontier[level]; j = j >> 1; level++
-        if level in {8,16,24}: save stable node (level,j)
-    set frontier[level] = carry  // level=32 valid only for full 2^32 tree
-    increment epochCount and globalCount with checked arithmetic
-    derive root by folding complete frontier subtrees with canonical empty subtrees to depth 32
-    // if count==2^32, frontier[32] itself is full root
-    verify root/count against actual source state at block boundary
-```
-
-Logic Frontier stores the complete subtree required for the binary decomposition of each count (with a special case of level32 using a value of 2^32 full), and the specific internal layout is pending finalization. A single append operation uses O(d) hashing; batch appends and failed rollbacks are not advanced. The entire tree is not rewritten for each historical root. The stable layers 0, 8, 16, and 24 are physically saved, while other stable layers are determined based on the ordered nodes within a Tile. The level32 root is verified using the actual RootIdentity/Frontier and the complete nodes; the level32 Tile is not made publicly available. If K is less than 2^32 or the final shutdown of the instance results in a partial root, the specification uses an empty-filling semantics for the retained count, without creating an artificial Append operation. Nodes from old instances or sealed Epochs, as well as their preimages, remain recoverable. The main specification’s constraints on K and the boundaries of historical upgrades are not affected by the TileFormatVersion.
 ## 4. Immutable Merkle Tiles
 
 ### 4.1 Fixed Layering and Encoding
@@ -185,7 +162,7 @@ type TileRef struct {
 }
 ```
 
-TreeID commits to the approved source, version, capacity and depth. Its exact ABI is defined in [Static Object Encoding](#develop-static-object-encoding). A change in Epoch, checkpoint, root, proof or tile encoding retains this identity.
+TreeID commits to the approved source domain and capacity. See [Static Object Encoding](#develop-static-object-encoding). Epoch, checkpoint, root, proof and tile encoding changes preserve this identity.
 
 Concatenate exact 32-byte nodes in ascending index order starting at `TileIndex * 256`. A complete file contains 8,192 bytes. A partial file contains exactly `32 * Width` bytes for `1 ≤ Width < 256`. Do not emit an empty file, header, padding, internal root or suffix. Verify the decoded HTTP body length and all coordinates and resource bounds.
 
@@ -251,13 +228,13 @@ The Executor stages canonical objects from verified Metis history. The live bran
 ### 5.1 Identity Separation and Object Model
 
 ```text
-RootIdentity = (SourceDomain, OutboxInstanceID, BridgeVersion,
-                EpochCapacity, Epoch, EpochStartNonce,
-                EpochCount, RootGlobalCount, Root)  // main §6.10.1
-RootIdentityID = Keccak256(abi.encode(DOMAIN_ROOT_IDENTITY, RootIdentity))
-EvidenceID     = K(abi.encode(D(ROOT_EVIDENCE), K(RootEvidence)))
-RootRef        = abi.encode(RootIdentityID, uint32(TileFormatVersion), EvidenceID)
-RootRefID      = K(abi.encode(D(ROOT_REF), K(RootRef)))
+RootIdentity = (bytes32 S, uint64 K, uint64 R, bytes32 root)
+RootIdentityID = K(abi.encode(D(ROOT_IDENTITY),RootIdentity))
+RootEvidence = abi.encode(AcceptedRecord record,bytes rootProof)
+EvidenceID = K(abi.encode(D(ROOT_EVIDENCE),K(RootEvidence)))
+RootRef = abi.encode(S,K,R,root,uint32(tileFormatVersion),EvidenceID)
+RootRefID = K(abi.encode(D(ROOT_REF),K(RootRef)))
+
 ```
 
 Use the exact contract §10.2 ABI, checking the approved historical Outbox instance, source domain, bridge version, capacity and Epoch geometry before cache lookup. Anchor or Accepted evidence and offline formats are separate immutable dependencies. New evidence or a different tile format yields a separate RootRef without overwriting the original object. A cache hit authenticates only the root. Still verify membership, current permissions, consumption, fees and principal obligations. Verify all object lengths and content against the authenticated root and approved evidence.
@@ -270,7 +247,7 @@ E→M AnchorRef binds the fully applied OriginIdentity (including the authentica
 
 **BeginBlock and initial authentication timing.** The pre-simulation fixed value represents the currently installed EL state; the next actual NORMAL step first executes the EL conversion that has expired but has not been applied, according to the main specification §3.12.3/§5.6.2, and then applies the projection of the parent Anchor in BeginBlock. Even if the L1 block remains unchanged, changes in the projection authentication version may occupy a new ring position. An initial authentication transaction that has not yet cached the RootIdentity may reference `AnchorRef=A`. If A was evicted from the ring history before this transaction was included, the proof cannot be queried from the source; the hit path that has been legally cached with the RootIdentity no longer relies on A. The CL-only H does not move the EL ring record. The Executor reads the Published and Applied identities, available history records, and applicable `K_origin` from the same authentication CommonHead, to verify the current availability and foreseeable updates of the initial authentication proof. A successful simulation does not guarantee that the records before inclusion will always be retained.
 
-When not cached, prioritize the coverage message and retain the available applied Anchor with a larger remaining amount (taking into account proof construction costs). For sources that are known to be subject to eviction in the next NORMAL phase, select a new root or construct a proof after the new applied Anchor takes effect. If the first authentication source is evicted, rebuild the applicable proof using the current available applied L1Origin as the same legal root, or choose another legal root that still covers the original message; if no material is available, wait. Before signing, broadcasting, and replacement, recheck the applied identity and foreseeable updates, and do not use the unapplied CL Anchor in advance. Updates to the Proof with the same nonce comply with the freezing business intent and responsibility of all signature versions in §9. Actual outer rollback shall not reach a terminal state or Earn. `K_origin` Is configured according to the main specification and active rules; if the first authentication is evicted, retry proof generation, continue using the cached root after the old Anchor is evicted, and for continuous UPDATE, INHERIT/CL-only, and transaction queuing, follow the verification requirements of EX07/EX09/EX11.
+For an uncached root, prefer a retained Applied origin with enough remaining history for inclusion. If the next NORMAL can evict it, wait or choose another covering root. Before signing, broadcasting and replacement, recheck the Applied identity. Never authorize an uninstalled projection. Rebuild proofs under the current origin after expiry while preserving the signed versions and intent described in §9. A cached root remains usable after eviction. Apply EX07, EX09 and EX11 across updates, inherited origins, CL-only progress and queue delays.
 
 #### Develop static object encoding
 
@@ -279,14 +256,13 @@ Let $ D(X) $ be the Keccak-256 hash of the UTF-8 string $ `METIS_X_V1` $. Each t
 | Identity or Object | Encoding |
 | --- | --- |
 | TileFormatVersion | `uint32(1)` for RAW, height 8 and capacity 256. See §4.1 for full and partial paths. |
-| TreeID | `K(abi.encode(D(TREE_ID), sourceDomain, outboxInstanceId, uint32(bridgeVersion), uint64(epochCapacity), uint8(32)))`. BridgeVersion 1 selects the leaf, empty and ordered node rules. |
-| RootIdentity | root.bin is the ABI tuple of the contract RootIdentity; the ID follows the contract's naming convention. |
-| AcceptedRecord | `record.bin` encodes `(bytes32 batchCommitment, bytes32 proofConfigHash, postAnchor)` with the exact Settlement ABI. |
-| RootEvidence | `abi.encode(proof)` with a single dynamic tuple `(uint64 height, bytes32 acceptedID, bytes[] outboxAccount, (bytes[] count, bytes[] root) tree)`. The first word is 32. Empty arrays for direct checkpoint access yield 320 bytes. |
-| EvidenceID | `K(abi.encode(D(ROOT_EVIDENCE), K(RootEvidence)))` |
-| RootRef | `abi.encode(bytes32 rootIdentityID, uint32 tileFormatVersion, bytes32 evidenceID)` occupies exactly 96 bytes. Reject nonzero padding in the high 28 bytes of the second word. RootRefID is `K(abi.encode(D(ROOT_REF), K(RootRef)))`. |
+| TreeID | `K(abi.encode(D(TREE_ID),S,uint64(K)))` |
+| RootEvidence | Full 384-byte record, offset 416, proof length and padded exact or historical proof. The first-proof digest hashes only the proof. |
+| RootRef | Exactly 192 bytes. Reject dirty padding or unsupported version. A cache hit still requires matching root identity and membership. |
 
-The [discovery](../../../spec/testvectors/executor/static-discovery.json), [tile](../../../spec/testvectors/imt/tiles.json) and [proof](../../../spec/testvectors/executor/root-proof.json) vectors give the exact paths, reference bytes and batch calldata. Recompute [AcceptedID](../../../contracts/contracts/l1/SettlementRange.sol) as `K(abi.encode(D(ACCEPTED), network, settlementInstance, record.batchCommitment, record.proofConfigHash, record.postAnchor))`. The first record word commits to the ordered list of BatchIDs, including its count even for a singleton. Use the full post-anchor at the final height of the range. H can advance independently of execution height. The Settlement network identifies the Metis network instance. The Registry network is the Ethereum execution genesis hash.
+The [encoding fixtures](../../../spec/testvectors/bridge/wire.json) use synthetic records.
+
+Recompute [AcceptedID](../../../contracts/contracts/l1/SettlementRange.sol) as `K(abi.encode(D(ACCEPTED), network, settlementInstance, record.batchCommitment, record.proofConfigHash, record.postAnchor))`. The first record word commits to the ordered list of BatchIDs, including its count even for a singleton. Use the full post-anchor at the final height of the range. H can advance independently of execution height. The Settlement network identifies the Metis network instance. The Registry network is the Ethereum execution genesis hash.
 
 ### 5.3 M→E record selection
 
@@ -314,11 +290,9 @@ Paths below are relative to `v1/`. Let `epochDir` be `trees/{treeID}/epochs/{epo
 |---|---|
 | Complete or exact-width partial tile | §4.1 |
 | Canonical Envelope | `{epochDir}/messages/{leafIndex}` |
-| AcceptedRecord | `accepted/{acceptedID}/record.bin` |
-| RootIdentity | `roots/{rootIdentityID}/root.bin` |
-| RootEvidence | `root-evidence/{rootIdentityID}/{evidenceID}.bin` |
+| RootEvidence | `root-evidence/{evidenceID}.bin` |
 | RootRef | `rootrefs/{rootRefID}.bin` |
-| First authentication bytes | `first-proofs/{firstEvidenceRef}.bin` |
+| First authentication bytes | `first-proofs/{keccak256(rootProof)}.bin` |
 | Permanent and live preferences | `{epochDir}/latest.json` and `{epochDir}/live.json` |
 | Permanent catalogs | `{epochDir}/roots/index.json` and `root-evidence/{rootIdentityID}/index.json` |
 
@@ -338,68 +312,32 @@ Persist intent and dependencies before any upload. Bind the publication ledger t
 
 ### 6.3 First authentication
 
-The first Ethereum cache insertion emits the full canonical tuple including calls made by third parties or inside another contract, batches and WAITING. Match its Keccak digest to the protected cache at the pinned block. Index branch associations separately from permanent bytes and rebuild them after rollback. Independent archival evidence for the same identity may have a different digest. Require neither a first call nor a test transaction to archive a root. Report missing first bytes independently of permanent progress.
+On Ethereum, `RootAuthenticated(R, root, proof)` records the first proof bytes even for nested or third-party transactions. Verify the digest against the canonical cache at a pinned block. Keep branch membership separate from permanent bytes. Rebuild branch associations after rollback. Independent archive evidence for the same root may have a different digest. Publishing an authenticated root does not require a prior delivery.
+
+On Metis the event carries a proof digest. Join authenticated receipts to authenticated transactions by index. For direct execution or cancellation recover the exact matching bytes. For nested or unavailable inputs retain a separate missing-proof record with block, transaction, count, root and digest. Accept a recovered trace preimage only if its Keccak digest matches the indexed event. The pending archive repair neither grants execution rights nor prevents source indexing.
 
 ## 7. Client-side Proof Construction
 
 ### 7.1 Node Resolver
 
-Specify RootRef to fix C=EpochCount, TreeID, Epoch, and TileFormatVersion. This verifies the identity and count of the full root. Only nodes within the valid depth range are parsed; all multiplications and shifts are bounded. Requests for auxiliary nodes (level 0..31) are calculated recursively using the following method. The root level32 is only used for full recalculation or reconciliation with Frontier. It cannot directly return RootRef.Root as the calculation result.
-
-```text
-ResolveNode(level, index, C):
-    require 0 <= level <= 32 and 0 <= index < 2^(32-level)
-    start = index * 2^level; end = start + 2^level
-    if start >= C: return CanonicalEmptyHash(level)
-    if end <= C and level < 32:
-        b = floor(level / 8)*8; delta = level-b
-        first = index * 2^delta
-        tile = floor(first/256); offset = first%256; n = 2^delta
-        N = floor(C/2^b); requiredWidth = min(256, N-tile*256)
-        require offset+n <= requiredWidth
-        hashes = ReadTileOrVerifiedPrefix(b, tile, requiredWidth)[offset:offset+n]
-        return FoldCompleteSubtree(hashes, delta) // left/right Keccak, delta=0 returns hash
-    // either partially filled, or full root level 32: derive, never fetch a level32 tile
-    require level > 0
-    return Keccak256(ResolveNode(level-1, index*2,C) ||
-                     ResolveNode(level-1, index*2+1,C))
-```
-
-The base alignment of a complete node ensures that the required consecutive 2^delta Hash does not cross a Tile; when the required prefix is sufficient, it is allowed to use a wider valid object at the same coordinate, and the Hash after borrowing C for filling historical boundaries will never be used; the unverified suffix of the wider object remains untrustworthy. The boundary is recursively divided into complete subtrees and empty subtrees. Cases where K is not a perfect square, there are no complete nodes at the upper level, the value reaches 2^32, and the mixing of historical C and new widths are all included in the testing. The client first calculates the budget-based/duplication request positions, and can download in parallel, with limits on the maximum number of Tile/Envelope/Proof requests, bytes, and CPU; Go and TS use the same specification for empty values, and Keccak and integer rules.
+Read complete nodes from immutable exact-width prefixes. Split incomplete subtrees recursively and promote an unpaired left subtree unchanged. Use only nodes present at the selected R.
 
 ### 7.2 Single Leaf and Contiguous RangeProof
 
-```text
-BuildRangeProof(rootRef,startNonce,k):
-    verify RootIdentity consistency and historical BridgeVersion
-    s = startNonce - EpochStartNonce (checked)
-    require k>0, s<C, k<=C-s
-    load full canonical Envelope for nonce startNonce..startNonce+k-1
-    known = map indexed at s+i -> CanonicalLeafHash(envelope_i)
-    aux = []
-    for level=0..31:
-        next = {}
-        for each pair intersecting known in increasing left index:
-            for missing child (in canonical order):
-                value = ResolveNode(level, missingIndex, C); append aux(value)
-            next[parentIndex] = Keccak256(left || right)
-        known = next
-    require known == {0: RootIdentity.Root}
-    return canonical full Envelopes and aux in required order
-```
-
-Single-leaf walk k=1 logical OR historical rules specifies the single-leaf encoding; direction/version/Nonce/position/leaf identity and real Envelope verification. RangeProof can only be continuous leaves within the same Epoch and RootIdentity, not across Epochs or discontinuous segments. It does not arbitrarily omit specification empty nodes, change auxiliary order, or introduce arbitrary flags. The main specification §6.11 requires explicit empty auxiliary hash, full consumption, and rejection of redundancy/disordered arrangements; the number of auxiliary keys per document is conservatively ≤64 (actually based on position), and the resource limit is fixed according to the applicable BridgeVersion. If Proof is successful, only the members are authenticated. For RootRef, independent authentication must be obtained simultaneously to establish a trusted cache; the target Solidity still verifies the complete Proof and current business operations.
+Use the same [range algorithm](../contracts/messages.md#sc-9) for width one. Recompute every id, recover the root, require exact auxiliary consumption and compare to the complete authenticated identity. Rebuild when changing coverage roots.
 
 ### 7.3 Client Caching and SDK API
 
 Raw Tile Cache is separate from Verified Node Cache. Unverified RootRef values are recalculated for internal consistency only; only an independently verified RootIdentity and a successful full membership proof can verify the actual used full subtree and the verified input nodes. It records the tree domain,Epoch,BridgeVersion,level/index,hash, and the source of the authentication root/evidence; unverified Tiles/suffixes are not promoted to trusted status, nor are they granted access based on the same path/HTTPS or content hash. Dynamic boundary nodes are cached based on the specific C/RootIdentity or recalculated directly; cross-root marking cannot be marked as stable. Fully stable nodes can be reused across the same authentication history; if the real authentication history conflicts, the process stops. Incorrect caches can be isolated and retrieved from alternative sources; if verification fails, no signing or execution occurs. The SDK does not need to persist the entire tree, and the browser can cache according to resource policies.
 
-The [Go delivery client](../../../sdk/bridgeclient/plan.go) derives the tree and Epoch capacity from the approved network. `PlanDelivery` takes ordered source intervals and returns a single unsigned transaction. Split at Epoch boundaries, deduplicate roots by full identity in first-use order and reject duplicate source positions. If splitting exceeds 32 ranges, `SplitRequired` identifies the first excluded position. Only the caller can authorize separate transactions. `PlanProtectedGeneric` accepts one source nonce and requires a successful Generic target call.
+The [Go static client](../../../sdk/bridgeclient/plan.go) derives its tree and Epoch capacity from the approved network. `PrepareExecution` accepts ordered intervals, a payer, network terms, gas floor and strictness. `PrepareCancellation` accepts a single asset position. Split at Epoch boundaries, deduplicate root proofs by complete identity in first-use order and reject overlapping positions. `SplitRequired` identifies the first position beyond 32 ranges. Only the caller can authorize a separate transaction. For E→M, [AppliedClient](../../../sdk/bridgeclient/applied.go) verifies the indexed Ethereum block against the retained Metis projection, constructs membership from local tiles and supplies a state opening on cache miss.
 
-A caller can pin an immutable RootRef for any single-Epoch interval and optionally supply its saved membership proof. Only unpinned intervals use discovery. Check the reference, approved tree, canonical Envelope nonces and membership for every interval, including a second interval with the same root. Recompute MessageIDs and charge saved Envelopes to the same byte budget. The first authentication of a RootIdentity within this plan determines its reported reference and opening. No authentication carries over to a new plan. A saved proof removes static reads on a cache hit. A miss still requires the exact evidence and Accepted record.
+A caller can pin an immutable RootRef for any single-Epoch interval and optionally supply its saved membership proof. Only unpinned intervals use discovery. Check the reference, approved tree, canonical envelopes at the selected nonces and membership for every interval, including a second interval with the same root. Recompute MessageIDs and charge saved Envelopes to the same byte budget. The first authentication of a RootIdentity within this plan determines its reported reference and opening. No authentication carries over to a new plan. A saved proof removes static reads on a cache hit. A miss still requires the exact evidence and Accepted record.
 
 One plan shares a budget for static HTTP requests, catalog pages and Envelope bytes across mirrors and Epochs. The HTTP counter includes redirects and Tiles. Ethereum RPC reads use the plan deadline. The Go client uses the caller’s deadline when present and otherwise sets 30 seconds. A different opening for the same root must pass the same checks as the preferred opening.
 
 Go serves the Executor, CLI and independent clients. TypeScript serves browsers, Node.js and dApps. For sends, bind the authorized source domain, mapping commitments, fee version and exact value to the reviewed quote. ERC20 approvals name the L1 BridgeEscrow for locks or L2Outbox for burns. An instance or fee change requires a new quote and confirmation.
 
-For execution, obtain a covering RootRef, validate its identity, open the Envelope and verify the range using static Tiles. Read the exact root cache at the approved Dispatcher in a pinned canonical view. On a miss, verify the Accepted record and any historical opening, then include the evidence in the execution call. Simulate the exact calldata and destination at that block with the intended payer, gas limit and EIP-1559 fees. The Go client returns no signable data if simulation reverts or the pinned block loses canonicality before return. Ordinary simulation can succeed with a waiting or failed message. Recheck the block, permissions, fees and message state before signing. The wallet authorizes and funds the transaction. Local membership verification alone cannot establish Ethereum finality. Follow §6.1 when a reference is stale or lacks coverage. An immutable root always retains its original count.
+For execution, obtain a covering RootRef, validate its identity, open the Envelope and verify the range using static Tiles. Read the exact root cache at the approved Dispatcher in a pinned canonical view. On a miss, verify the Accepted record and any historical opening, then include the evidence in the execution call. Simulate the exact calldata and destination at that block with the intended payer, gas limit and EIP-1559 fees. The Go client returns no signable data if simulation reverts or the pinned block loses canonicality before return. Ordinary simulation can succeed with skipped members. A Generic target revert aborts the entire execution. Recheck the block, permissions, fees and message state before signing. The wallet authorizes and funds the transaction. Local membership verification alone cannot establish Ethereum finality. Follow §6.1 when a reference is stale or lacks coverage. An immutable root always retains its original count.
+
+Treat delivery, live publication and permanent publication as separate observations. A transaction built from verified RPC history may execute before either catalog covers its root. Check publication against the submitted range’s tree, Epoch and count. For publication verification read the referenced RootRef, Envelope, any required Tiles and RootEvidence from the mirror even on a Dispatcher cache hit. Check the opening against the installed Accepted record and the same root identity. A withdrawn `live.json` containing JSON `null` leaves any permanent candidate usable. Missing coverage remains pending until the observation deadline. A missing or inconsistent dependency of an advertised manifest fails verification. Check the first `RootAuthenticated` proof against the pinned cache digest. Require byte equality with the submitted proof when that transaction first authenticates the root. A later delivery or a mirror may use another valid opening of the same root. Publication lag alone never authorizes another payment.

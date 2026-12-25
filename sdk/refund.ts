@@ -1,45 +1,47 @@
 import {
-  decodeAbiParameters,
   encodeAbiParameters,
   encodeFunctionData,
   isAddressEqual,
-  keccak256,
   parseAbi,
   parseAbiParameters,
-  stringToHex,
   type Address,
   type Hash,
   type Hex,
   type PublicClient,
 } from "viem";
-import { messageStatusSlot } from "./bridge.ts";
+import { bridgeStatus, messageStatusSlot } from "./bridge.ts";
 import { settlementRecord } from "./static-execution.ts";
-import { messageAppended, parseWalletMessage, type BridgeTx, type Direction } from "./wallet.ts";
+import {
+  messageAppended,
+  readMessageResult,
+  parseAppendedMessage,
+  parseWalletMessage,
+  outboxABI,
+  type WalletMessage,
+  type BridgeTx,
+  type Direction,
+} from "./wallet.ts";
 
-const originABI = parseAbi([
+export const originABI = parseAbi([
   "struct Origin {uint64 blockNumber; uint64 timestamp; bytes32 blockHash; bytes32 stateRoot; bytes32 ethereumNetworkIdentity; bytes32 authenticationVersion;}",
   "function latest() view returns (Origin)",
   "function identity(Origin o) pure returns (bytes32)",
   "function getOrigin(bytes32 id) view returns (Origin)",
 ]);
 const common = [
-  "struct Entitlement {bytes32 sourceDomain; bytes32 messageID; bytes32 assetId; uint32 mappingVersion; uint256 amount; address refundRecipient; bytes32 sourceAssetCommitment; bytes32 retirementBoundaryID;}",
-  "struct Proof {bytes[] terminal; bytes[] entitlement;}",
+  "struct Asset { bytes32 mappingCommitment; uint256 amount; address recipient; address refundRecipient; }",
+  "struct Opening { bytes[] account; bytes[] value; }",
 ] as const;
-const ethereumRefund = parseAbi([
+export const ethereumRefund = parseAbi([
   ...common,
-  "function refund(bytes raw,Entitlement entitlement,uint64 height,bytes32 accepted,bytes[] receiverAccount,Proof proof)",
+  "function refundAsset(uint64 nonce,address sender,Asset asset,uint64 height,bytes32 acceptedID,Opening opening)",
 ]);
-const metisRefund = parseAbi([
+export const metisRefund = parseAbi([
   ...common,
-  "function refund(bytes raw,Entitlement entitlement,bytes32 origin,bytes[] receiverAccount,Proof proof)",
+  "function refundAsset(uint64 nonce,address sender,Asset asset,bytes32 originID,Opening opening)",
 ]);
-const [entitlementEvent, refundPaid, latestHeight] = parseAbi([
-  ...common,
-  "event RefundEntitlementCreated(bytes32 indexed id,Entitlement entitlement)",
-  "function refundPaid(bytes32 id) view returns (bool)",
-  "function latestAcceptedHeight() view returns (uint64)",
-]);
+export const latestHeight = parseAbi(["function latestAcceptedHeight() view returns (uint64)"]);
+
 const pageSize = 1024n;
 
 // Walk back to the deployment boundary. RPC failures must remain distinguishable from absence.
@@ -62,18 +64,19 @@ export type RefundRoute = {
   settlement: Address;
   l1Origin: Address;
   sourceFromBlock: bigint;
-  targetFromBlock: bigint;
+  original?: WalletMessage;
 };
 export type RefundAnchor = { height: bigint; acceptedID: Hash } | { originID: Hash };
 export type RefundCandidate = {
   messageID: Hash;
   dispatcher: Address;
   targetNumber: string | number;
+  sourceNonce: number | string;
   eventData: Hex;
   envelope: Hex;
 };
 export type RefundPlan =
-  | { status: "paid" | "pending-anchor" | "no-entitlement-at-anchor"; messageID: Hash }
+  | { status: "paid" | "pending-anchor" | "no-cancellation-at-anchor"; messageID: Hash }
   | {
       status: "eligible";
       messageID: Hash;
@@ -83,7 +86,7 @@ export type RefundPlan =
       amount: bigint;
     };
 
-/** The source dispatcher authenticates the remote historical opening, original message and paid bit in a pinned call. */
+/** The source dispatcher authenticates the remote historical opening, original message and source debit in a pinned call. */
 export async function prepareRefund(
   route: RefundRoute,
   messageID: Hash,
@@ -96,16 +99,15 @@ export async function prepareRefund(
     throw Error("refund anchor direction mismatch");
   const head = await source.getBlock();
   const fixed = { blockHash: head.hash, requireCanonical: true } as const;
-  if (
-    await source.readContract({
-      address: sourceDispatcher,
-      abi: [refundPaid],
-      functionName: "refundPaid",
-      args: [messageID],
-      ...fixed,
-    })
-  )
-    return { status: "paid", messageID };
+  const debit = await source.readContract({
+    ...fixed,
+    address: route.sourceOutbox,
+    abi: outboxABI,
+    functionName: "debit",
+    args: [messageID],
+  });
+  if (debit === 2) return { status: "paid", messageID };
+  if (debit !== 1) throw Error("source debit not recorded");
 
   let anchor: RefundAnchor, hash: Hash, stateRoot: Hash;
   if (inbound) {
@@ -115,7 +117,7 @@ export async function prepareRefund(
       (await source.readContract({
         ...fixed,
         address: route.settlement,
-        abi: [latestHeight],
+        abi: latestHeight,
         functionName: "latestAcceptedHeight",
       }));
     if (!height) return { status: "pending-anchor", messageID };
@@ -156,109 +158,99 @@ export async function prepareRefund(
   const historical = await target.getBlock({ blockHash: hash });
   if (historical.hash !== hash || historical.stateRoot !== stateRoot)
     throw Error("destination block differs from authenticated anchor");
-  let eventData: Hex | undefined, envelope: Hex | undefined;
+  const result = await readMessageResult(
+    { target, to: { dispatcher: targetDispatcher } },
+    messageID,
+    hash,
+  );
+  if (
+    result.code !== bridgeStatus.cancelledByRecipient &&
+    result.code !== bridgeStatus.cancelledByRetirement
+  )
+    return { status: "no-cancellation-at-anchor", messageID };
+  const context = { domain: route.sourceDomain, direction: route.direction };
+  let message: WalletMessage | undefined;
   if (indexedCandidate) {
-    const candidate = await indexedCandidate();
+    const c = await indexedCandidate();
     if (
-      candidate.messageID !== messageID ||
-      !isAddressEqual(candidate.dispatcher, targetDispatcher)
+      c.messageID !== messageID ||
+      !isAddressEqual(c.dispatcher, targetDispatcher) ||
+      BigInt(c.targetNumber) > historical.number ||
+      c.eventData !==
+        encodeAbiParameters(parseAbiParameters("uint8,uint64"), [result.code, result.cutoff])
     )
-      throw Error("refund index candidate differs from requested message");
-    if (BigInt(candidate.targetNumber) <= historical.number) {
-      eventData = candidate.eventData;
-      envelope = candidate.envelope;
-    }
+      throw Error("refund index differs from anchored cancellation");
+    message = parseWalletMessage(c.envelope, { ...context, nonce: BigInt(c.sourceNonce) });
+  } else if (route.original) {
+    message = parseWalletMessage(route.original.envelope, {
+      ...context,
+      nonce: route.original.sourceNonce,
+    });
   } else {
-    for (const page of blockPages(route.targetFromBlock, historical.number)) {
-      const logs = await target.getLogs({
-        address: targetDispatcher,
-        event: entitlementEvent,
-        args: { id: messageID },
+    for (const page of blockPages(route.sourceFromBlock, head.number)) {
+      const logs = await source.getLogs({
+        address: route.sourceOutbox,
+        event: messageAppended,
+        args: { messageID },
         strict: true,
         ...page,
       });
-      if (logs.length > 1) throw Error("duplicate refund entitlements");
+      if (logs.length > 1) throw Error("duplicate original messages");
       if (logs.length) {
-        eventData = logs[0].data;
+        message = parseAppendedMessage(logs[0].args, context);
         break;
       }
     }
-    if (eventData) {
-      for (const page of blockPages(route.sourceFromBlock, head.number)) {
-        const logs = await source.getLogs({
-          address: route.sourceOutbox,
-          event: messageAppended,
-          args: { messageID },
-          strict: true,
-          ...page,
-        });
-        if (logs.length > 1) throw Error("duplicate original messages");
-        if (logs.length) {
-          envelope = logs[0].args.envelope;
-          break;
-        }
-      }
-    }
   }
-  if (!eventData) return { status: "no-entitlement-at-anchor", messageID };
-  if (!envelope) throw Error("missing original Envelope");
-  const message = parseWalletMessage(envelope, {
-    direction: route.direction,
-    domain: route.sourceDomain,
-  });
-  const [entitlement] = decodeAbiParameters([entitlementEvent.inputs[1]], eventData);
-  if (
-    message.kind !== "asset" ||
-    entitlement.messageID !== messageID ||
-    message.messageID !== messageID ||
-    message.sourceDomain !== entitlement.sourceDomain ||
-    message.asset.assetId !== entitlement.assetId ||
-    message.asset.mappingVersion !== entitlement.mappingVersion ||
-    message.asset.amount !== entitlement.amount ||
-    !isAddressEqual(message.asset.refundRecipient, entitlement.refundRecipient)
-  ) {
-    throw Error("refund entitlement differs from original Envelope");
+  if (!message || message.kind !== "asset" || message.messageID !== messageID)
+    throw Error("missing or inconsistent original asset");
+  const { sourceNonce, sourceSender, asset } = message;
+  if (result.code === bridgeStatus.cancelledByRetirement) {
+    const [status, cutoff] = await source.readContract({
+      ...fixed,
+      address: route.sourceOutbox,
+      abi: outboxABI,
+      functionName: "sendRoute",
+      args: [route.sourceDomain, asset.mappingCommitment],
+    });
+    if (status !== 2 || cutoff !== result.cutoff || sourceNonce >= cutoff)
+      throw Error("retirement boundary mismatch");
   }
-  const terminalSlot = messageStatusSlot(messageID);
-  const entitlementSlot = keccak256(
-    encodeAbiParameters(parseAbiParameters("bytes32,bytes32"), [
-      keccak256(stringToHex("METIS_REFUND_ENTITLEMENT_SLOT_V1")),
-      messageID,
-    ]),
-  );
-  const proof = await target.getProof({
+  const key = messageStatusSlot(messageID);
+  const { accountProof, storageProof } = await target.getProof({
     address: targetDispatcher,
     blockHash: hash,
     requireCanonical: true,
-    storageKeys: [terminalSlot, entitlementSlot],
+    storageKeys: [key],
   });
-  const slot = (key: Hash) => {
-    const result = proof.storageProof.find((x) => BigInt(x.key) === BigInt(key));
-    if (!result) throw Error("missing refund storage opening");
-    return result;
-  };
-  const slots = { terminal: slot(terminalSlot).proof, entitlement: slot(entitlementSlot).proof };
-  let data: Hex;
-  if ("acceptedID" in anchor) {
-    data = encodeFunctionData({
-      abi: ethereumRefund,
-      functionName: "refund",
-      args: [envelope, entitlement, anchor.height, anchor.acceptedID, proof.accountProof, slots],
-    });
-  } else {
-    data = encodeFunctionData({
-      abi: metisRefund,
-      functionName: "refund",
-      args: [envelope, entitlement, anchor.originID, proof.accountProof, slots],
-    });
-  }
+  if (
+    storageProof.length !== 1 ||
+    BigInt(storageProof[0].key) !== BigInt(key) ||
+    !accountProof.length ||
+    !storageProof[0].proof.length ||
+    storageProof[0].value !== (BigInt(result.code) | (result.cutoff << 8n))
+  )
+    throw Error("missing or inconsistent result opening");
+  const opening = { account: accountProof, value: storageProof[0].proof };
+  const data =
+    "acceptedID" in anchor
+      ? encodeFunctionData({
+          abi: ethereumRefund,
+          functionName: "refundAsset",
+          args: [sourceNonce, sourceSender, asset, anchor.height, anchor.acceptedID, opening],
+        })
+      : encodeFunctionData({
+          abi: metisRefund,
+          functionName: "refundAsset",
+          args: [sourceNonce, sourceSender, asset, anchor.originID, opening],
+        });
   await source.call({ to: sourceDispatcher, data, ...fixed });
   return {
     status: "eligible",
     messageID,
     anchor,
-    recipient: entitlement.refundRecipient,
-    amount: entitlement.amount,
+    recipient: asset.refundRecipient,
+    amount: asset.amount,
     transaction: { to: sourceDispatcher, value: 0n, data },
   };
 }

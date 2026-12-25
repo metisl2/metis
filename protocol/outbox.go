@@ -23,16 +23,22 @@ func ParseOutboxRequest(data []byte, domain common.Hash) (OutboxCheckpoint, erro
 	if len(data) != 96 || domain == (common.Hash{}) || common.Hash(data[:32]) != domain || !bytes.Equal(data[64:88], make([]byte, 24)) {
 		return OutboxCheckpoint{}, errors.New("invalid Outbox checkpoint request")
 	}
-	return OutboxCheckpoint{true, domain, common.Hash(data[32:64]), binary.BigEndian.Uint64(data[88:])}, nil
+	root, count := common.Hash(data[32:64]), binary.BigEndian.Uint64(data[88:])
+	if count == 0 && root != (common.Hash{}) {
+		return OutboxCheckpoint{}, errors.New("nonzero empty Outbox root")
+	}
+	return OutboxCheckpoint{true, domain, root, count}, nil
 }
 
 func OutboxFromRequests(requests [][]byte, domain common.Hash) (OutboxCheckpoint, error) {
 	var result OutboxCheckpoint
+	var previous byte
 	for i, req := range requests {
-		if len(req) < 2 || (i > 0 && requests[i-1][0] >= req[0]) {
+		if len(req) < 2 || (i > 0 && previous >= req[0]) {
 			return result, errors.New("noncanonical execution request family")
 		}
-		switch req[0] {
+		previous = req[0]
+		switch previous {
 		case HubRequestType, KeyRevealRequestType:
 			continue
 		case OutboxRequestType:

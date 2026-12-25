@@ -38,32 +38,26 @@ func (r *noCodeRPC) Call(_ context.Context, call struct{ Input hexutil.Bytes }, 
 	}
 	var word common.Hash
 	switch {
-	case bytes.Equal(call.Input, crypto.Keccak256([]byte("deliveryPaused()"))[:4]):
+	case bytes.Equal(call.Input, crypto.Keccak256([]byte("paused()"))[:4]):
 		if r.paused {
 			word[31] = 1
 		}
-	case bytes.HasPrefix(call.Input, crypto.Keccak256([]byte("messageStatus(bytes32)"))[:4]):
+	case bytes.HasPrefix(call.Input, crypto.Keccak256([]byte("result(bytes32)"))[:4]):
 		if r.disabled {
-			word[31] = 3
+			word[31] = 4
+		}
+		return append(word[:], make([]byte, 32)...), nil
+	case bytes.Equal(call.Input, append(crypto.Keccak256([]byte("isExecutableTarget(address)"))[:4], common.LeftPadBytes(r.target[:], 32)...)):
+		if r.failRead {
+			return nil, errors.New("target read unavailable")
+		}
+		if len(r.code) > 0 && (!bytes.HasPrefix(r.code, []byte{0xef, 1, 0}) || len(r.delegateCode) > 0) {
+			word[31] = 1
 		}
 	default:
 		return nil, errors.New("unexpected dispatcher call")
 	}
 	return word[:], nil
-}
-
-func (r *noCodeRPC) GetCode(_ context.Context, addr common.Address, block rpc.BlockNumberOrHash) (hexutil.Bytes, error) {
-	if block.BlockHash == nil || *block.BlockHash != r.head || r.failRead {
-		return nil, errors.New("target read unavailable")
-	}
-	switch addr {
-	case r.target:
-		return r.code, nil
-	case r.delegate:
-		return r.delegateCode, nil
-	default:
-		return nil, errors.New("unexpected address")
-	}
 }
 
 func TestNoCodeWaitPolicy(t *testing.T) {
@@ -178,7 +172,12 @@ func checkMissingNoCodeProof(t *testing.T, w worker, x *indexer.Index, domain, m
 		t.Fatal(err)
 	}
 	now := time.Unix(1000, 0)
-	round := scanRound{worker: &w, index: x, queue: q, view: view, number: math.MaxUint64, retry: now.Add(time.Second)}
+	manager, err := txmanager.Open(w.cfg.JournalRoot, w.cfg.Domain, metisFeeChain{w.client}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = manager.Close() }()
+	round := scanRound{worker: &w, manager: manager, index: x, queue: q, view: view, number: math.MaxUint64, retry: now.Add(time.Second)}
 	if err = q.Discover(domain, 1, 1, now); err != nil {
 		t.Fatal(err)
 	}

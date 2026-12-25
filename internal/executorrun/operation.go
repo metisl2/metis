@@ -208,12 +208,9 @@ func (w *worker) runOperation(ctx context.Context, out io.Writer, op txmanager.O
 		}
 	}
 	if p.Indexed {
-		// Bind approval to the messages decoded from the final calldata.
-		_, messages, e := w.decodeIndexedCall(tx, r.Intent.Messages)
-		if e != nil {
-			return e
+		if err := w.bindIndexedCall(w.cfg.Source, tx, r.Intent.Messages); err != nil {
+			return err
 		}
-		w.indexedMessages, w.indexedData = messages, tx.Data()
 	}
 	if !op.Apply {
 		risk, e := m.Preview(ctx, metisFeeChain{w.client}, w.spendingQuote, w.workingKey().KeyID(), v, r.Intent, tx)
@@ -382,35 +379,20 @@ func (w *worker) cancelOperation(ctx context.Context, out io.Writer, op txmanage
 }
 
 func (w *worker) decodeIndexedCall(tx *types.Transaction, expected []common.Hash) ([]batchMember, []bridge.Message, error) {
+	messages, err := w.recordedMessages(tx, expected)
+	if err != nil {
+		return nil, nil, err
+	}
 	var members []batchMember
-	var messages []bridge.Message
-	segments, e := w.executionSegments(tx)
-	if e != nil {
-		return nil, nil, e
-	}
-	for _, part := range segments {
-		for _, src := range w.sources() {
-			domain, e := src.Hash()
-			if e != nil {
-				return nil, nil, e
-			}
-			if domain != part.domain {
-				continue
-			}
-			for _, raw := range part.envelopes {
-				msg, leaf, e := bridge.DecodeMessage(src, raw)
-				if e != nil {
-					return nil, nil, e
-				}
-				messages = append(messages, msg)
-				job := candidate{source: src, item: scheduler.Due{Nonce: msg.SourceNonce}, root: bridge.RootIdentity{SourceDomain: domain}}
-				members = append(members, batchMember{job, raw, msg.ID, leaf})
-			}
+	for _, msg := range messages {
+		raw, err := msg.Archive()
+		if err != nil {
+			return nil, nil, err
 		}
+		job := candidate{source: w.cfg.Source, item: scheduler.Due{Nonce: msg.SourceNonce}, root: bridge.RootIdentity{SourceDomain: msg.SourceDomain, EpochCapacity: w.cfg.EpochCapacity}}
+		members = append(members, batchMember{job, raw, msg.ID, msg.ID})
 	}
-	if !slices.Equal(messageIDs(messages), expected) {
-		return nil, nil, txmanager.ErrBusy
-	}
+
 	return members, messages, nil
 }
 
@@ -452,9 +434,18 @@ func (w *worker) settle(ctx context.Context, n uint64, out io.Writer) error {
 	if err := w.report(ctx, w.manager, n, &b); err != nil {
 		return err
 	}
+	// Persist the local paid-attempt policy before clearing the outstanding
+	// settlement. Repeating this write after a crash has the same effect.
+	record, err := w.manager.Record(n)
+	if err != nil {
+		return err
+	}
+	if err := recordRevert(w.manager, record); err != nil {
+		return err
+	}
 	if err := w.manager.Settle(n, b.Bytes()); err != nil {
 		return err
 	}
-	_, err := out.Write(b.Bytes())
+	_, err = out.Write(b.Bytes())
 	return err
 }

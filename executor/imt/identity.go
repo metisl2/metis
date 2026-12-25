@@ -2,6 +2,7 @@ package imt
 
 import (
 	"encoding/binary"
+	"errors"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/crypto"
@@ -11,22 +12,43 @@ import (
 )
 
 const TileFormatV1 protocol.TileFormatVersion = 1
+const RootRefSize = 6 * common.HashLength
 
 var treeTag = crypto.Keccak256Hash([]byte("METIS_TREE_ID_V1"))
 
 func TreeID(r bridge.RootIdentity) common.Hash {
-	var fields [3]common.Hash
-	binary.BigEndian.PutUint32(fields[0][28:], uint32(r.BridgeVersion))
-	binary.BigEndian.PutUint64(fields[1][24:], r.EpochCapacity)
-	fields[2][31] = Depth
-	return crypto.Keccak256Hash(treeTag[:], r.SourceDomain[:], r.OutboxInstanceId[:], fields[0][:], fields[1][:], fields[2][:])
+	var k common.Hash
+	binary.BigEndian.PutUint64(k[24:], r.EpochCapacity)
+	return crypto.Keccak256Hash(treeTag[:], r.SourceDomain[:], k[:])
 }
 
-// RootRefBytes encodes the immutable reference shared by publishers and clients.
-func RootRefBytes(root common.Hash, version protocol.TileFormatVersion, evidence common.Hash) []byte {
-	raw := make([]byte, 3*common.HashLength)
-	copy(raw, root[:])
-	binary.BigEndian.PutUint32(raw[60:64], uint32(version))
-	copy(raw[64:], evidence[:])
+func RootRefBytes(r bridge.RootIdentity, version protocol.TileFormatVersion, evidence common.Hash) []byte {
+	raw := make([]byte, RootRefSize)
+	copy(raw, r.SourceDomain[:])
+	binary.BigEndian.PutUint64(raw[56:64], r.EpochCapacity)
+	binary.BigEndian.PutUint64(raw[88:96], r.RootGlobalCount)
+	copy(raw[96:], r.Root[:])
+	binary.BigEndian.PutUint32(raw[156:160], uint32(version))
+	copy(raw[160:], evidence[:])
 	return raw
+}
+
+// ReadRootRef checks ABI padding before deriving the local epoch fields.
+func ReadRootRef(raw []byte, d bridge.SourceDomain) (bridge.RootIdentity, common.Hash, error) {
+	var r bridge.RootIdentity
+	var evidence common.Hash
+	if len(raw) != RootRefSize {
+		return r, evidence, errors.New("invalid RootRef size")
+	}
+	k, n := binary.BigEndian.Uint64(raw[56:64]), binary.BigEndian.Uint64(raw[88:96])
+	r, err := bridge.NewRootIdentity(d, k, n, common.Hash(raw[96:128]))
+	if err != nil {
+		return r, evidence, err
+	}
+
+	evidence = common.Hash(raw[160:])
+	if string(raw) != string(RootRefBytes(r, TileFormatV1, evidence)) {
+		return r, evidence, errors.New("invalid RootRef encoding or tile version")
+	}
+	return r, evidence, nil
 }

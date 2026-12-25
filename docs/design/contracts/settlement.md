@@ -108,6 +108,8 @@ An Accepted opening authenticates the proxy account, slots 5 and 6 and all twelv
 
 ### 5.3 StateAnchor and Atomic acceptRange
 
+The [bridge](messages.md#sc-10) reads the exact Accepted endpoint and ID. Keep historical records and the two identity slots readable across upgrades. A present zero-count checkpoint uses the zero root. Only an approved domain transition may change identity.
+
 ```solidity
 struct OutboxCheckpoint {
     bool present;

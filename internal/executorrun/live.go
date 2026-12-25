@@ -1,6 +1,7 @@
 package executorrun
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"encoding/json"
@@ -177,7 +178,7 @@ var proofEventData = func() abi.Arguments {
 	return abi.Arguments{{Type: b}}
 }()
 
-var firstTopic = crypto.Keccak256Hash([]byte("FirstRootProof(bytes32,bytes32,bytes)"))
+var firstTopic = crypto.Keccak256Hash([]byte("RootAuthenticated(uint64,bytes32,bytes)"))
 
 type scanPoint struct {
 	Number uint64
@@ -222,7 +223,7 @@ func collectFirstProofs(ctx context.Context, cut settlementview.View, el *ethcli
 				}
 				checked = log.BlockHash
 			}
-			if err := retainFirstProof(ctx, el, db, change, store, cut.ExecutionHead.Hash(), log); err != nil {
+			if err := retainFirstProof(ctx, el, db, change, store, image, cut.ExecutionHead.Hash(), log); err != nil {
 				return err
 			}
 		}
@@ -239,7 +240,7 @@ func collectFirstProofs(ctx context.Context, cut settlementview.View, el *ethcli
 }
 
 // Retain first authentication separately from subsequent proofs for the same root.
-func retainFirstProof(ctx context.Context, el *ethclient.Client, db *pebble.DB, change *pebble.Batch, store publication.Store, at common.Hash, log types.Log) error {
+func retainFirstProof(ctx context.Context, el *ethclient.Client, db *pebble.DB, change *pebble.Batch, store publication.Store, image *genesis.Image, at common.Hash, log types.Log) error {
 	if log.Removed || len(log.Topics) != 3 {
 		return errors.New("inconsistent first proof event")
 	}
@@ -248,11 +249,17 @@ func retainFirstProof(ctx context.Context, el *ethclient.Client, db *pebble.DB, 
 		return err
 	}
 	proof := vals[0].([]byte)
-	id, digest := log.Topics[1], log.Topics[2]
-	if _, err = bridge.DecodeRootProof(proof); err != nil || crypto.Keccak256Hash(proof) != digest {
-		return errors.New("invalid first proof bytes")
+	canonical, err := proofEventData.Pack(proof)
+	count, root := log.Topics[1].Big(), log.Topics[2]
+	if err != nil || !bytes.Equal(canonical, log.Data) || !count.IsUint64() || count.Sign() == 0 {
+		return errors.New("invalid first proof event")
 	}
-	input := bridge.RootAuthenticationCall(id)
+	digest := crypto.Keccak256Hash(proof)
+	if _, err = bridge.DecodeRootProof(proof); err != nil {
+		return err
+	}
+	input := bridge.RootAuthenticationCall(count.Uint64(), root)
+
 	var state hexutil.Bytes
 	if err = el.Client().CallContext(ctx, &state, "eth_call", map[string]any{"to": log.Address, "data": hexutil.Bytes(input)}, rpc.BlockNumberOrHashWithHash(at, true)); err != nil {
 		return err
@@ -269,6 +276,15 @@ func retainFirstProof(ctx context.Context, el *ethclient.Client, db *pebble.DB, 
 		return err
 	}
 	if err = store.PublishFirstProof(ctx, digest, proof); err != nil {
+		return err
+	}
+	d, capacity, _ := image.OutboxProfile()
+	identity, err := bridge.NewRootIdentity(d, capacity, count.Uint64(), root)
+	if err != nil {
+		return err
+	}
+	id, err := identity.ID()
+	if err != nil {
 		return err
 	}
 	if err = change.Set([]byte("first/"+id.Hex()), append(log.BlockHash.Bytes(), digest[:]...), nil); err != nil {

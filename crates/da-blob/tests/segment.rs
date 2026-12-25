@@ -315,6 +315,7 @@ fn maximum_signed_record_matches_geth_blobs() -> anyhow::Result<()> {
         alternate.encoded_length as usize,
         "reframed byte stream"
     );
+    assert_eq!(alternate.id(), hash(&vector["ReframedBatch"]));
     assert_ne!(alternate.id(), id);
     assert_eq!(alternate.replay_commitment, manifest.replay_commitment);
     alternate.bind_replay(

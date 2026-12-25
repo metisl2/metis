@@ -103,8 +103,9 @@ func TestSolidityHistoryProof(t *testing.T) {
 		got := check(false, "storageSlot", p.StorageHash, slot, storagePath)
 		// The L1Origin ring advances once in the authenticated source archive.
 		want := make([]byte, 64)
-		copy(want[:32], one[:])
-		binary.BigEndian.PutUint64(want[48:56], uint64(height)) // recordCount
+		if height > 1 {
+			copy(want[:32], one[:])
+		}
 		binary.BigEndian.PutUint64(want[56:], uint64(height-1)) // latestSequence
 		if !bytes.Equal(got, want) {
 			t.Fatalf("E%d unexpected ring sequence: %x", height, got)
@@ -136,7 +137,7 @@ func TestSolidityIMTAgainstGo(t *testing.T) {
 	n := installed(t, t.TempDir(), testgenesis.Approved(t))
 	defer func() { _ = n.Close() }()
 	check := solidityChecker(t, n)
-	tree, err := imt.NewEpoch(300, common.Hash{})
+	tree, err := imt.NewEpoch(300)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -152,25 +153,15 @@ func TestSolidityIMTAgainstGo(t *testing.T) {
 	for _, r := range [][2]uint64{{0, 1}, {255, 1}, {251, 13}, {256, 44}, {0, 300}} {
 		start, width := r[0], r[1]
 		end := start + width - 1
-		left, err := tree.Proof(300, start)
+		aux, err := tree.RangeProof(300, start, width)
 		if err != nil {
 			t.Fatal(err)
 		}
-		right, err := tree.Proof(300, end)
-		if err != nil {
-			t.Fatal(err)
-		}
-		var aux []common.Hash
-		for level := range imt.Depth {
-			if (start>>level)&1 == 1 {
-				aux = append(aux, left[level])
-			}
-			if (end>>level)&1 == 0 {
-				aux = append(aux, right[level])
-			}
-		}
+
 		check(false, "range", root, uint64(300), start, leaves[start:end+1], aux)
-		check(true, "range", root, uint64(300), start, leaves[start:end+1], aux[:len(aux)-1])
+		if len(aux) != 0 {
+			check(true, "range", root, uint64(300), start, leaves[start:end+1], aux[:len(aux)-1])
+		}
 		check(true, "range", root, uint64(300), start, leaves[start:end+1], append(aux, common.Hash{}))
 	}
 }

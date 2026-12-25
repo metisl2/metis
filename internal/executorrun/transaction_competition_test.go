@@ -3,7 +3,6 @@ package executorrun
 import (
 	"bytes"
 	"context"
-	"math/big"
 	"slices"
 	"testing"
 
@@ -101,44 +100,34 @@ func checkFreshMixedReceipt(t *testing.T, cfg scheduler.Configuration, fresh *ty
 	if fresh.Status != types.ReceiptStatusSuccessful {
 		t.Fatal("fresh asset and Generic batch reverted")
 	}
-	total := new(big.Int)
-	for _, raw := range envelopes {
-		env, _, err := bridge.DecodeAppended(cfg.Source, raw)
-		if err != nil {
-			t.Fatal(err)
-		}
-		total.Add(total, env.SourceFee.AmountWei)
-	}
-	rootAuthenticated := crypto.Keccak256Hash([]byte("RootAuthenticated(bytes32,bytes32)"))
+	rootAuthenticated := crypto.Keccak256Hash([]byte("RootAuthenticated(uint64,bytes32,bytes32)"))
+
 	isRoot := func(l *types.Log) bool {
 		return l.Address == cfg.Dispatcher && len(l.Topics) > 0 && l.Topics[0] == rootAuthenticated
 	}
 	var expected []*types.Log
 	for _, r := range split {
 		for _, l := range r.Logs {
-			if l.Address != cfg.FeeLedger && !isRoot(l) {
+			if !isRoot(l) {
 				expected = append(expected, l)
 			}
 		}
 	}
-	var accruals int
+	var outcomes int
 	for _, l := range fresh.Logs {
 		if isRoot(l) {
 			continue
 		}
-		if l.Address == cfg.FeeLedger {
-			if len(l.Topics) != 1 || l.Topics[0] != crypto.Keccak256Hash([]byte("ExecutorFeeAccrued(uint256)")) || new(big.Int).SetBytes(l.Data).Cmp(total) != 0 {
-				t.Fatal("fresh mixed batch credited the wrong service fee", l)
-			}
-			accruals++
-			continue
+		if l.Address == cfg.Dispatcher && len(l.Topics) == 2 && l.Topics[0] == bridge.ExecutedEvent {
+			outcomes++
 		}
+
 		if len(expected) == 0 || expected[0].Address != l.Address || !slices.Equal(expected[0].Topics, l.Topics) || !bytes.Equal(expected[0].Data, l.Data) {
 			t.Fatal("fresh mixed batch effects differ from the split deliveries", l)
 		}
 		expected = expected[1:]
 	}
-	if len(expected) != 0 || accruals != 1 {
-		t.Fatal("missing mixed delivery event or fee accrual", len(expected), accruals)
+	if len(expected) != 0 || outcomes != len(envelopes) {
+		t.Fatal("missing mixed delivery event", len(expected), outcomes)
 	}
 }

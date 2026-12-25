@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/metisl2/metis/executor/imt"
+
 	"github.com/cockroachdb/pebble/v2"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
@@ -188,15 +190,16 @@ func TestFrozenRouteAtFinalizedDeployment(t *testing.T) {
 		return data
 	}
 	var f frozenEvidence
-	f.Root, err = bridge.DecodeRootIdentity(read("v1/roots/" + m.RootIdentity.Hex() + "/root.bin"))
+	domain, _, _ := image.OutboxProfile()
+	f.Root, _, err = imt.ReadRootRef(read("v1/rootrefs/"+m.RootRef.Hex()+".bin"), domain)
 	if err != nil {
 		t.Fatal(err)
 	}
-	f.Proof, err = bridge.DecodeRootProof(read("v1/root-evidence/" + m.RootIdentity.Hex() + "/" + m.Evidence.Hex() + ".bin"))
+	f.Record, f.Proof, err = bridge.DecodeRootEvidence(read("v1/root-evidence/" + m.Evidence.Hex() + ".bin"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	f.Record = read("v1/accepted/" + f.Proof.AcceptedID.Hex() + "/record.bin")
+
 	final, err := nativeRecord(work, image, f.Proof.AcceptedID)
 	if err != nil {
 		t.Fatal(err)

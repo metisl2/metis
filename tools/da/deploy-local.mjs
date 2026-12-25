@@ -2,34 +2,26 @@
 import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { deployLocal } from "../deployment/l1.mjs";
-import { businessOwner as account, upgradeOwner } from "../bridge/accounts.mjs";
+import { deployer, upgradeOwner, registrar, prover, localFundingWei } from "../bridge/accounts.mjs";
 import { genesisConfig } from "../deployment/genesis.mjs";
 import { parseProtocolJSON, stringifyProtocolJSON } from "./protocol-json.mjs";
-import { readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, renameSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   bytesToHex,
   createPublicClient,
-  createWalletClient,
   defineChain,
   parseEther,
   http,
   keccak256,
   stringToHex,
 } from "viem";
-import { mnemonicToAccount } from "viem/accounts";
 const [work, manifestPath = join(work, "source/manifest.json")] = process.argv.slice(2);
 const json = (p) => JSON.parse(readFileSync(p));
-const { bn1, el0, el1 } = json(join(work, "sources.json"));
+const sources = json(join(work, "sources.json"));
+const { bn1, el0, el1 } = sources;
 const manifest = parseProtocolJSON(readFileSync(manifestPath));
 const network = manifest.Instance;
-const relay = mnemonicToAccount("test test test test test test test test test test test junk", {
-  addressIndex: 1,
-});
-const registrar = mnemonicToAccount("test test test test test test test test test test test junk", {
-  addressIndex: 2,
-});
-const registrationBudget = parseEther("1");
 const chain = defineChain({
   id: 754157,
   name: "Replay DA local Gloas",
@@ -38,44 +30,58 @@ const chain = defineChain({
 });
 const reader = createPublicClient({ chain, transport: http(el0) });
 const genesisHash = (await reader.getBlock({ blockNumber: 0n })).hash;
+const dir = join(work, "settlement-deployment");
+// deployLocal compares the complete configuration, including both senders, to the saved plan.
+const planned = existsSync(join(dir, "plan.json"));
 const wallets = ["publisher", "relay"].map((name) => {
-  const KeystoreFile = join(work, name + ".keystore.json"),
-    PasswordFile = join(work, name + ".password");
-  writeFileSync(PasswordFile, randomBytes(32).toString("hex"), { mode: 0o600, flag: "wx" });
-  const { Address } = JSON.parse(
-    execFileSync("go", [
-      "run",
-      "./cmd/metis-key",
-      "generate",
-      "--algorithm",
-      "secp256k1",
-      "--light",
-      "--key-file",
-      KeystoreFile,
-      "--password-file",
-      PasswordFile,
-    ]),
-  );
+  const keys = join(work, name + ".keys");
+  // Publish a complete wallet atomically, even before the deployment dry run.
+  if (!existsSync(keys) && !planned) {
+    const tmp = mkdtempSync(keys + ".");
+    const password = join(tmp, "password");
+    writeFileSync(password, randomBytes(32).toString("hex"), { mode: 0o600, flag: "wx" });
+    const { Address } = JSON.parse(
+      execFileSync("go", [
+        "run",
+        "./cmd/metis-key",
+        "generate",
+        "--algorithm",
+        "secp256k1",
+        "--light",
+        "--key-file",
+        join(tmp, "keystore.json"),
+        "--password-file",
+        password,
+      ]),
+    );
+    writeFileSync(join(tmp, "address"), Address);
+    renameSync(tmp, keys);
+  }
+  const KeystoreFile = join(keys, "keystore.json");
+  const PasswordFile = join(keys, "password");
+  if (!existsSync(KeystoreFile) || !existsSync(PasswordFile))
+    throw Error("missing local " + name + " key material");
+  const Address = readFileSync(join(keys, "address"), "utf8");
   return { name, KeystoreFile, PasswordFile, Address };
 });
-const dir = join(work, "settlement-deployment");
 const config = genesisConfig(
   "settlement",
   {
     genesisDirectory: join(work, "source"),
 
-    owner: account.address,
+    owner: deployer.address,
     upgradeOwner: upgradeOwner.address,
-    deployer: account.address,
-    nonce: await reader.getTransactionCount({ address: account.address, blockTag: "pending" }),
+    deployer: deployer.address,
+    nonce: await reader.getTransactionCount({ address: deployer.address, blockTag: "pending" }),
     historyInstance: keccak256(stringToHex("Metis.Dev.HistoryRegistry")),
     publishers: wallets.map((w) => w.Address),
-    provers: [relay.address],
+    provers: [prover.address],
     funding: {
-      relay: relay.address,
+      upgradeOwnerWei: localFundingWei,
       registrar: registrar.address,
-      relayWei: parseEther("1"),
-      registrarWei: registrationBudget,
+      proverWei: localFundingWei,
+      publisherWei: localFundingWei,
+      registrarWei: localFundingWei,
     },
   },
   { manifest, chainId: chain.id, genesisHash, beacon: bn1 },
@@ -84,21 +90,14 @@ const { outboxDomain } = config;
 const {
   plan,
   record: { contracts: c },
-} = await deployLocal("settlement", dir, config, el0, [
+} = await deployLocal("settlement", dir, config, sources, [
   "--private-key",
-  bytesToHex(account.getHdKey().privateKey),
+  bytesToHex(deployer.getHdKey().privateKey),
 ]);
 const { address, blockNumber, codeHash: proxyCodeHash } = c.Settlement;
 const registry = c.HistoryRegistry.address;
 const { SettlementInstance: instance } = plan.genesisBindings;
-writeFileSync(join(work, "registrar.key"), bytesToHex(registrar.getHdKey().privateKey), {
-  mode: 0o600,
-});
-const funder = createWalletClient({ account, chain, transport: http(el0) });
 for (const { name, KeystoreFile, PasswordFile, Address } of wallets) {
-  const hash = await funder.sendTransaction({ to: Address, value: parseEther("1") });
-  if ((await reader.waitForTransactionReceipt({ hash })).status !== "success")
-    throw Error("test publisher funding failed");
   writeFileSync(
     join(work, name + ".account.json"),
     stringifyProtocolJSON({
@@ -151,7 +150,7 @@ writeFileSync(
     registry,
     registryCodeHash: c.HistoryRegistry.codeHash,
     registrar: registrar.address,
-    registrationBudgetWei: String(registrationBudget),
+    registrationBudgetWei: String(parseEther("1")),
     historyVersion: config.historyVersion,
     historyInstance: config.historyInstance,
     instance,

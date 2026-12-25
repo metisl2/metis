@@ -22,9 +22,9 @@ type HubOpening struct {
 	CountProof, RootProof [][]byte
 }
 
-func hubKeys(domain common.Hash) (common.Hash, common.Hash) {
+func hubKeys(domain common.Hash, epoch uint64) (common.Hash, common.Hash) {
 	slot := bridge.OutboxTreeSlot(domain)
-	return slot, bridge.OutboxRootSlot(slot, 0, false)
+	return slot, bridge.OutboxRootSlot(slot, epoch)
 }
 
 func hubOpening(proxy checkpoint.AccountOpening, count, root common.Hash) (HubOpening, error) {
@@ -40,7 +40,9 @@ func hubOpening(proxy checkpoint.AccountOpening, count, root common.Hash) (HubOp
 	if len(o.Account) == 0 || len(o.CountProof) == 0 || len(o.RootProof) == 0 {
 		return HubOpening{}, errors.New("incomplete historical Hub proof")
 	}
-	return o, nil
+	var err error
+	o.RootProof, err = bridge.StorageTail(o.CountProof, o.RootProof)
+	return o, err
 }
 
 // EthereumOpening returns the exact locally retained proof for the active root
@@ -80,7 +82,7 @@ func (x *Index) ethereumOpening(s EthereumSnapshot, domain common.Hash, epoch ui
 	if err = json.Unmarshal(raw, &b); err != nil {
 		return HubOpening{}, err
 	}
-	count, root := hubKeys(domain)
+	count, root := hubKeys(domain, epoch)
 	return hubOpening(b.Hub, count, root)
 }
 
@@ -108,8 +110,8 @@ func (x *Index) HistoricalEthereumOpening(ctx context.Context, client *ethclient
 	if !ok {
 		return empty, HubOpening{}, errors.New("missing historical Hub configuration")
 	}
-	countSlot, _ := hubKeys(domain)
-	sealedSlot := bridge.OutboxRootSlot(countSlot, epoch, true)
+	countSlot, _ := hubKeys(domain, epoch)
+	sealedSlot := bridge.OutboxRootSlot(countSlot, epoch)
 	keys := []common.Hash{countSlot, sealedSlot}
 	block := rpc.BlockNumberOrHashWithHash(s.BlockHash, true)
 	var proxy checkpoint.AccountOpening

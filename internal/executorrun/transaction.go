@@ -48,21 +48,21 @@ const signatureEncodingGrowth = 2*common.HashLength + 1
 const unsignedTransactionLimit = poolTransactionLimit - signatureEncodingGrowth
 
 type worker struct {
-	beforeBroadcast                  func(context.Context, *types.Transaction) (txmanager.View, error)
-	observeAfter                     *scheduler.Reservation
-	observeThrough                   time.Time
-	preview                          bool
-	budgetBlock                      string
-	recovery                         txmanager.Action
-	manager                          *txmanager.Manager
-	monitor                          *telemetry.Worker
-	cfg                              scheduler.Configuration
-	client                           *ethclient.Client
-	method, rangeMethod, batchMethod abi.Method
-	permit                           string
-	out, diagnostics                 io.Writer
-	indexedMessages                  []bridge.Message
-	indexedData                      []byte
+	beforeBroadcast  func(context.Context, *types.Transaction) (txmanager.View, error)
+	observeAfter     *scheduler.Reservation
+	observeThrough   time.Time
+	preview          bool
+	budgetBlock      string
+	recovery         txmanager.Action
+	manager          *txmanager.Manager
+	monitor          *telemetry.Worker
+	cfg              scheduler.Configuration
+	client           *ethclient.Client
+	batchMethod      abi.Method
+	permit           string
+	out, diagnostics io.Writer
+	indexedMessages  []bridge.Message
+	indexedData      []byte
 }
 
 func (w *worker) head(ctx context.Context) (protocol.Head, txmanager.View, error) {
@@ -180,8 +180,11 @@ func (w *worker) spendingQuote(ctx context.Context, view txmanager.View, intent 
 func (w *worker) checkPendingReserves(ctx context.Context, view txmanager.View, tx *types.Transaction, messages []bridge.Message) error {
 	var pending []bridge.Message
 	disabled := 0
+	// A quote, signing request and broadcast each get an independent
+	// inspection. Never share this batch across a head or permission read.
+	checks := w.dispatcherAt(view.Block.Hash()).NewDeliveryBatch()
 	for _, msg := range messages {
-		err := w.messageReady(ctx, view, msg)
+		err := deliveryReady(checks.Delivery(ctx, msg))
 		switch {
 		case errors.Is(err, errTerminal):
 			continue
@@ -245,25 +248,25 @@ func (w *worker) permittedMessages(p scheduler.Permission, intent txmanager.Inte
 }
 
 func (w *worker) decodeCall(source bridge.SourceDomain, call scheduler.Prepared) ([]bridge.Message, error) {
-	if w.batchMethod.Sig == bridge.ExecuteMessagesSignature && bytes.HasPrefix(call.Data, w.batchMethod.ID) {
-		return scheduler.DecodeBatch(w.batchMethod, w.sources(), w.cfg.Dispatcher, call)
-	}
-	if w.rangeMethod.Sig != "" && bytes.HasPrefix(call.Data, w.rangeMethod.ID) {
-		return scheduler.DecodeRange(w.rangeMethod, source, w.cfg.Dispatcher, call)
-	}
-	msg, err := scheduler.Decode(w.method, source, w.cfg.Dispatcher, call)
-	if err != nil {
-		return nil, err
-	}
-	return []bridge.Message{msg}, nil
+	return scheduler.DecodeBatch(w.batchMethod, source, w.cfg.EpochCapacity, w.cfg.Dispatcher, call)
 }
 
-func (w *worker) sources() []bridge.SourceDomain {
-	sources := []bridge.SourceDomain{w.cfg.Source}
-	if w.cfg.Indexed != nil {
-		sources = append(sources, w.cfg.Indexed.AdditionalSources...)
+// Only bind the indexed spending permission after checking the final calldata.
+// The original journal entry may have come from a Prepared task.
+func (w *worker) bindIndexedCall(source bridge.SourceDomain, tx *types.Transaction, expected []common.Hash) error {
+	if tx.To() == nil {
+		return errors.New("missing indexed dispatcher")
 	}
-	return sources
+	call := scheduler.Prepared{To: *tx.To(), Value: hexutil.Big(*tx.Value()), Data: tx.Data()}
+	messages, err := w.decodeCall(source, call)
+	if err != nil {
+		return err
+	}
+	if !slices.Equal(messageIDs(messages), expected) {
+		return fmt.Errorf("%w: indexed transaction differs from intent", txmanager.ErrBusy)
+	}
+	w.indexedMessages, w.indexedData = messages, tx.Data()
+	return nil
 }
 
 func messageIDs(msgs []bridge.Message) []common.Hash {
@@ -290,7 +293,10 @@ func (w *worker) dispatcherAt(block common.Hash) bridgeview.DispatcherView {
 }
 
 func (w *worker) messageReady(ctx context.Context, view txmanager.View, msg bridge.Message) error {
-	state, err := w.dispatcherAt(view.Block.Hash()).Delivery(ctx, msg)
+	return deliveryReady(w.dispatcherAt(view.Block.Hash()).Delivery(ctx, msg))
+}
+
+func deliveryReady(state bridgeview.DeliveryState, err error) error {
 	if err != nil {
 		return err
 	}
@@ -379,26 +385,17 @@ func (w *worker) checkBudget(ctx context.Context, head protocol.Head, p schedule
 		}
 		return nil, fmt.Errorf("%w: prospective NORMAL simulation: %w", errWaiting, err)
 	}
-	if estimate.DAFee == nil || estimate.Total == nil || estimate.Required == nil || estimate.Parent != head.BlockID || uint64(estimate.ProtocolVersion) != uint64(w.cfg.ProtocolVersion) || estimate.ExecutionTime == 0 || uint64(estimate.ExecutionTime) < head.Time || uint64(estimate.Height) != head.H+1 {
-		return nil, errors.New("fee simulation used a different parent or protocol version")
-	}
-	if estimate.ProductionSource != "auction" && estimate.ProductionSource != "validator" || estimate.Coinbase == (common.Address{}) || uint64(estimate.EstimatedOpenTime) < head.Time || estimate.ExecutionTime < estimate.EstimatedOpenTime || estimate.ExecutionTime-estimate.EstimatedOpenTime > 1 {
-		return nil, errors.New("invalid production context for fee simulation")
-	}
 	if uint64(estimate.Gas) > tx.Gas() {
 		return nil, fmt.Errorf("%w: required gas exceeds transaction limit", errWaiting)
 	}
-	if uint64(estimate.DAGasUsed) != units {
-		return nil, errors.New("fee quote differs from transaction DA meter")
+	estimated, err := bridgeview.EstimatedDA(head, w.cfg.ProtocolVersion, tx, units, estimate)
+	if err != nil {
+		return nil, err
 	}
-	estimated := estimate.DAFee.ToInt()
 	if estimated.Cmp(fee) != 0 {
 		return nil, errors.New("fee simulation differs from parent DA quote")
 	}
-	verifiedRequired := new(big.Int).Add(cost, estimated)
-	if verifiedRequired.Cmp(estimate.Required.ToInt()) != 0 {
-		return nil, errors.New("simulated DA and signed-field costs do not match required balance")
-	}
+
 	if err := checkFunds(new(big.Int).Add(minimum, estimated), balance, p.MaxNetworkFeeWei); err != nil {
 		return nil, err
 	}
@@ -411,7 +408,7 @@ func (w *worker) workingKey() signing.WorkingKey {
 
 func (w *worker) open(ctx context.Context) (result error) {
 	cfg := w.cfg
-	if cfg.Domain.AllowReorg || cfg.Source.TargetChainId == nil || cfg.Domain.ChainID == nil || cfg.Source.TargetChainId.Cmp(cfg.Domain.ChainID) != 0 || cfg.ProtocolVersion != protocol.ProtocolV1 || cfg.DispatcherCodeHash == (common.Hash{}) || cfg.FeeLedger == (common.Address{}) || cfg.Dispatcher == (common.Address{}) {
+	if cfg.Domain.AllowReorg || cfg.Source.TargetChainId == nil || cfg.Domain.ChainID == nil || cfg.Source.TargetChainId.Cmp(cfg.Domain.ChainID) != 0 || cfg.ProtocolVersion != protocol.ProtocolV1 || cfg.DispatcherCodeHash == (common.Hash{}) || cfg.EpochCapacity == 0 || cfg.EpochCapacity > 1<<32 || cfg.Source.Direction != bridge.EthereumToMetis || cfg.Dispatcher == (common.Address{}) {
 		return errors.New("invalid Metis execution domain")
 	}
 	policy, err := cfg.Recovery.Policy(false)
@@ -484,6 +481,9 @@ func (w *worker) cycle(ctx context.Context) (result error) {
 	}
 	if due {
 		if err = w.settle(ctx, n, io.Discard); err != nil {
+			return errors.Join(blocked, err)
+		}
+		if _, more, err := manager.Unsettled(); err != nil || more {
 			return errors.Join(blocked, err)
 		}
 	}
@@ -602,11 +602,9 @@ func (w *worker) authorizeExecution(ctx context.Context, view txmanager.View, p 
 	}
 	if p.Indexed {
 		// The bump may have regenerated proofs at a newer origin.
-		_, messages, e := w.decodeIndexedCall(old, intent.Messages)
-		if e != nil {
+		if e := w.bindIndexedCall(w.cfg.Source, old, intent.Messages); e != nil {
 			return nil, e
 		}
-		w.indexedMessages, w.indexedData = messages, old.Data()
 	}
 	w.recovery = txmanager.Replay
 	return old, w.authorize(ctx, view, intent, old)
@@ -634,7 +632,6 @@ func (w *worker) preparedJobs(tasks []scheduler.Task) ([]preparedJob, error) {
 }
 
 func (w *worker) prepared(ctx context.Context, manager *txmanager.Manager, view txmanager.View, next uint64) error {
-	cfg := w.cfg
 	p, err := w.readPermit()
 	if err != nil {
 		return err
@@ -651,6 +648,16 @@ func (w *worker) prepared(ctx context.Context, manager *txmanager.Manager, view 
 		return err
 	}
 	for _, j := range jobs {
+		if len(r.Intent.Messages) == 0 {
+			allowed, err := w.preparedRetry(manager, p, j.messages)
+			if err != nil {
+				return err
+			}
+			if !allowed {
+				continue
+			}
+		}
+
 		ids := messageIDs(j.messages)
 		if slices.Equal(r.Intent.Messages, ids) {
 			if err := w.checkPreparedReplacement(ctx, view, r, p, j.messages); err != nil || w.recovery == txmanager.Wait {
@@ -664,17 +671,7 @@ func (w *worker) prepared(ctx context.Context, manager *txmanager.Manager, view 
 		if err != nil {
 			return err
 		}
-		intent := txmanager.Intent{Purpose: purpose, ProtocolVersion: cfg.ProtocolVersion, Authorization: p.Authorization, Messages: ids}
-		var hash common.Hash
-		if w.recovery == txmanager.Replace {
-			tx, err = w.authorizeExecution(ctx, view, p, intent, tx)
-		}
-		if err == nil {
-			hash, err = w.submission(manager).Submit(ctx, view, intent, tx, w.recovery == txmanager.Replace)
-		}
-		if err == nil || errors.Is(err, txmanager.ErrBudget) {
-			w.budgetBlock = txmanager.Reason(err)
-		}
+		hash, err := w.submitPrepared(ctx, manager, view, p, tx, ids)
 		if errors.Is(err, errWaiting) || errors.Is(err, txmanager.ErrBudget) || errors.Is(err, txmanager.ErrBusy) {
 			_, _ = fmt.Fprintf(w.diagnostics, "%s: %v\n", j.messages[0].ID, err)
 			continue
@@ -692,9 +689,8 @@ type receiptReport struct {
 	AccountExposure txmanager.PendingExposure
 	Record          txmanager.Record
 	NetworkReceipt  *metisrpc.FeeReceipt
-	EarnedWei       *big.Int
+	Attributed      map[common.Hash]bridge.MessageStatus
 	Statuses        map[common.Hash]bridge.MessageStatus
-	MessageEarned   map[common.Hash]*big.Int
 }
 
 func (w *worker) report(ctx context.Context, manager *txmanager.Manager, n uint64, out io.Writer) error {
@@ -731,7 +727,7 @@ func decodeSettlement(data []byte, rec txmanager.Record) (receiptReport, error) 
 		return receiptReport{}, err
 	}
 	inc := saved.Record.Included
-	if inc == nil || inc.Hash != rec.Included.Hash || inc.Block != rec.Included.Block || saved.Record.ID != rec.ID || !slices.Equal(saved.Record.Intent.Messages, rec.Intent.Messages) {
+	if inc == nil || inc.Hash != rec.Included.Hash || inc.Block != rec.Included.Block || inc.Status != rec.Included.Status || inc.External != rec.Included.External || saved.Record.ID != rec.ID || !slices.Equal(saved.Record.Intent.Messages, rec.Intent.Messages) {
 		return receiptReport{}, errors.New("settlement differs from nonce journal")
 	}
 	if err := validateNetworkReceipt(rec, saved.NetworkReceipt); err != nil {
@@ -742,11 +738,16 @@ func decodeSettlement(data []byte, rec txmanager.Record) (receiptReport, error) 
 			return receiptReport{}, errors.New("settlement missing or invalid message status")
 		}
 	}
+	for id, status := range saved.Attributed {
+		if inc.External || inc.Status != types.ReceiptStatusSuccessful || !status.IsTerminal() || !slices.Contains(rec.Intent.Messages, id) || saved.Statuses[id] != status {
+			return receiptReport{}, errors.New("settlement attributes an inconsistent execution")
+		}
+	}
 	return saved, nil
 }
 
 func validateNetworkReceipt(rec txmanager.Record, r *metisrpc.FeeReceipt) error {
-	if r == nil || r.BlockHash != rec.Included.Block || r.TransactionHash != rec.Included.Hash || r.DAFee == nil || r.TotalNetworkFee == nil || new(big.Int).Add(rec.Included.ExecutionFee, r.DAFee.ToInt()).Cmp(r.TotalNetworkFee.ToInt()) != 0 {
+	if r == nil || r.BlockHash != rec.Included.Block || r.TransactionHash != rec.Included.Hash || uint64(r.Status) != rec.Included.Status || r.DAFee == nil || r.TotalNetworkFee == nil || new(big.Int).Add(rec.Included.ExecutionFee, r.DAFee.ToInt()).Cmp(r.TotalNetworkFee.ToInt()) != 0 {
 		return errors.New("receipt inclusion or execution/DA fee mismatch")
 	}
 	if rec.Included.ActualDAWei != nil && r.DAFee.ToInt().Cmp(rec.Included.ActualDAWei) != 0 {
@@ -775,171 +776,74 @@ func (w *worker) receipt(ctx context.Context, manager *txmanager.Manager, n uint
 	if err := validateNetworkReceipt(rec, r); err != nil {
 		return receiptReport{}, err
 	}
-	var executed map[common.Hash]bridge.MessageStatus
-	if rec.Included.External {
-		result.EarnedWei = new(big.Int)
-	} else {
-		executed, err = w.executionEvents(&result)
-	}
-	if err != nil {
-		return receiptReport{}, err
-	}
-	result.Statuses = make(map[common.Hash]bridge.MessageStatus)
-	for _, id := range rec.Intent.Messages {
-		value, err := w.dispatcherAt(r.BlockHash).MessageStatus(ctx, id)
+	var outcomes map[common.Hash]bridge.MessageResult
+	if !rec.Included.External {
+		outcomes, err = w.executionEvents(&result)
 		if err != nil {
 			return receiptReport{}, err
 		}
-		result.Statuses[id] = value
-		if event, ok := executed[id]; ok && event != value {
-			return receiptReport{}, errors.New("execution event differs from installed status")
+		result.Attributed = make(map[common.Hash]bridge.MessageStatus, len(outcomes))
+	}
+
+	result.Statuses = make(map[common.Hash]bridge.MessageStatus)
+	for _, id := range rec.Intent.Messages {
+		value, err := w.dispatcherAt(r.BlockHash).Result(ctx, id)
+		if err != nil {
+			return receiptReport{}, err
+		}
+		result.Statuses[id] = value.Code
+		if event, ok := outcomes[id]; ok {
+			if event != value {
+				return receiptReport{}, errors.New("execution event differs from installed result or cutoff")
+			}
+			result.Attributed[id] = event.Code
 		}
 	}
 	return result, nil
 }
 
-func (w *worker) executionEvents(result *receiptReport) (map[common.Hash]bridge.MessageStatus, error) {
+func (w *worker) executionEvents(result *receiptReport) (map[common.Hash]bridge.MessageResult, error) {
+	executed := make(map[common.Hash]bridge.MessageResult)
 	r := result.NetworkReceipt
-	result.EarnedWei = new(big.Int)
-	executed := make(map[common.Hash]bridge.MessageStatus)
-	accrued := false
 	for _, log := range r.Logs {
-		switch {
-		case len(log.Topics) == 0:
+		if log == nil {
+			return nil, errors.New("missing transaction log")
+		}
+		if len(log.Topics) == 0 || log.Address != w.cfg.Dispatcher {
 			continue
-		case len(log.Topics) == 2 && log.Address == w.cfg.Dispatcher && log.Topics[0] == crypto.Keccak256Hash([]byte("MessageExecuted(bytes32,uint8)")):
-			id := log.Topics[1]
-			if _, seen := executed[id]; seen || !slices.Contains(result.Record.Intent.Messages, id) || len(log.Data) != 32 {
-				return nil, errors.New("unexpected message outcome event")
-			}
-			status, err := bridge.DecodeMessageStatus(new(big.Int).SetBytes(log.Data))
-			if err != nil || !status.IsTerminal() {
-				return nil, errors.New("non-terminal execution event")
-			}
-			executed[id] = status
-		case log.Address == w.cfg.FeeLedger && log.Topics[0] == crypto.Keccak256Hash([]byte("ExecutorFeeAccrued(uint256)")):
-			if len(log.Topics) != 1 || len(log.Data) != 32 || accrued {
-				return nil, errors.New("unexpected fee accrual event")
-			}
-			result.EarnedWei.SetBytes(log.Data)
-			accrued = true
 		}
-	}
-	if len(executed) == 0 {
-		if accrued {
-			return nil, errors.New("fee accrual without an executed message")
+		if log.Topics[0] != bridge.ExecutedEvent && log.Topics[0] != bridge.CancelledEvent {
+			continue
 		}
-		return executed, nil
-	}
-	return executed, w.allocateEarned(result, executed)
-}
-
-func (w *worker) allocateEarned(result *receiptReport, executed map[common.Hash]bridge.MessageStatus) error {
-	included, err := includedTransaction(result.Record)
-	if err != nil {
-		return err
-	}
-	messages := result.Record.Intent.Messages
-	envelopes, err := w.recordedEnvelopes(included, messages)
-	if err != nil {
-		return err
-	}
-	result.MessageEarned = make(map[common.Hash]*big.Int)
-	total := new(big.Int)
-	for i, env := range envelopes {
-		id := messages[i]
-		if _, ok := executed[id]; ok {
-			result.MessageEarned[id] = env.SourceFee.AmountWei
-			total.Add(total, env.SourceFee.AmountWei)
+		if len(log.Topics) != 2 || uint64(r.Status) != types.ReceiptStatusSuccessful || log.Removed || log.TxHash != r.TransactionHash || log.BlockHash != r.BlockHash || uint64(log.TxIndex) != uint64(r.TransactionIndex) {
+			return nil, errors.New("delivery event does not match its successful receipt")
 		}
-	}
-	if len(result.MessageEarned) != len(executed) || total.Cmp(result.EarnedWei) != 0 {
-		return errors.New("fee ledger accrual differs from actual executed envelopes")
-	}
-	return nil
-}
-
-// Queue recovery and settlement follow the ordered journal intent even after an
-// operator removes a source from the active scheduling configuration.
-func (w *worker) recordedEnvelopes(tx *types.Transaction, expected []common.Hash) ([]bridge.Envelope, error) {
-	parts, err := w.executionSegments(tx)
-	if err != nil {
-		return nil, err
-	}
-	envelopes := make([]bridge.Envelope, 0, len(expected))
-	for _, part := range parts {
-		for _, raw := range part.envelopes {
-			if len(envelopes) >= len(expected) {
-				return nil, errors.New("extra envelope in journaled delivery")
-			}
-			env, err := bridge.DecodeRecordedDelivery(part.domain, expected[len(envelopes)], raw)
-			if err != nil {
-				return nil, err
-			}
-			envelopes = append(envelopes, env)
+		id := log.Topics[1]
+		if _, seen := executed[id]; seen || !slices.Contains(result.Record.Intent.Messages, id) {
+			return nil, errors.New("unexpected message outcome event")
 		}
-	}
-	if len(envelopes) != len(expected) {
-		return nil, errors.New("incomplete journaled delivery")
-	}
-	return envelopes, nil
-}
-
-type executionSegment struct {
-	domain    common.Hash
-	envelopes [][]byte
-}
-
-func (w *worker) executionSegments(tx *types.Transaction) ([]executionSegment, error) {
-	if w.batchMethod.Sig == bridge.ExecuteMessagesSignature && bytes.HasPrefix(tx.Data(), w.batchMethod.ID) {
-		batch, err := bridge.BatchInputs(w.batchMethod, tx.Data())
+		outcome, err := bridge.DecodeOutcome(log.Topics[0], log.Data)
 		if err != nil {
 			return nil, err
 		}
-		parts := make([]executionSegment, len(batch.Ranges))
-		for i, r := range batch.Ranges {
-			if int64(r.RootIndex) >= int64(len(batch.Roots)) {
-				return nil, errors.New("invalid execution root index")
-			}
-			parts[i] = executionSegment{batch.Roots[r.RootIndex].Identity.SourceDomain, r.Envelopes}
-		}
-		return parts, nil
+		executed[id] = outcome
 	}
-	method := w.method
-	if w.rangeMethod.Sig == scheduler.ExecuteRangeSignature && bytes.HasPrefix(tx.Data(), w.rangeMethod.ID) {
-		method = w.rangeMethod
+	return executed, nil
+}
+
+func (w *worker) recordedMessages(tx *types.Transaction, expected []common.Hash) ([]bridge.Message, error) {
+	if tx.To() == nil {
+		return nil, errors.New("missing recorded dispatcher")
 	}
-	if len(tx.Data()) < 4 || !bytes.Equal(method.ID, tx.Data()[:4]) {
-		return nil, errors.New("unknown execution selector")
-	}
-	args, err := method.Inputs.Unpack(tx.Data()[4:])
+	call := scheduler.Prepared{To: *tx.To(), Value: hexutil.Big(*tx.Value()), Data: tx.Data()}
+	messages, err := scheduler.DecodeRecordedBatch(w.batchMethod, &w.cfg, call)
 	if err != nil {
 		return nil, err
 	}
-	var raws [][]byte
-	switch method.Sig {
-	case scheduler.ExecuteSignature:
-		raws = [][]byte{args[2].([]byte)}
-	case scheduler.ExecuteRangeSignature:
-		raws = args[2].([][]byte)
-	default:
-		return nil, errors.New("unexpected dispatcher method")
+	if !slices.Equal(messageIDs(messages), expected) {
+		return nil, fmt.Errorf("%w: recorded transaction differs from intent", txmanager.ErrBusy)
 	}
-	root := abi.ConvertType(args[0], new(bridge.RootTuple)).(*bridge.RootTuple).Identity()
-	return []executionSegment{{root.SourceDomain, raws}}, nil
-}
-
-func includedTransaction(record txmanager.Record) (*types.Transaction, error) {
-	for _, v := range record.Versions {
-		if v.Hash == record.Included.Hash {
-			var tx types.Transaction
-			if err := tx.UnmarshalBinary(v.Raw); err != nil {
-				return nil, err
-			}
-			return &tx, nil
-		}
-	}
-	return nil, errors.New("included transaction absent from signed versions")
+	return messages, nil
 }
 
 type metisFeeChain struct{ *ethclient.Client }
@@ -969,11 +873,40 @@ func (w *worker) loadMethods() error {
 	if err != nil {
 		return err
 	}
-	method := api.Methods[purpose]
-	if method.Sig != scheduler.ExecuteSignature {
+	method := api.Methods["executeMessages"]
+	if method.Sig != bridge.ExecuteMessagesSignature {
 		return errors.New("incompatible dispatcher ABI")
 	}
-	w.method = method
-	w.rangeMethod, w.batchMethod = api.Methods["executeRange"], api.Methods["executeMessages"]
+	w.batchMethod = method
 	return nil
+}
+
+func (w *worker) preparedRetry(manager *txmanager.Manager, p scheduler.Permission, messages []bridge.Message) (bool, error) {
+	for _, msg := range messages {
+		allowed, err := retryAllowed(manager, p, msg, len(messages) > 1)
+		if err != nil {
+			return false, err
+		}
+		if !allowed {
+			_, _ = fmt.Fprintf(w.diagnostics, "message=%s prior paid revert requires isolation or renewed authorization\n", msg.ID)
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+func (w *worker) submitPrepared(ctx context.Context, manager *txmanager.Manager, view txmanager.View, p scheduler.Permission, tx *types.Transaction, ids []common.Hash) (common.Hash, error) {
+	var err error
+	intent := txmanager.Intent{Purpose: purpose, ProtocolVersion: w.cfg.ProtocolVersion, Authorization: p.Authorization, Messages: ids}
+	var hash common.Hash
+	if w.recovery == txmanager.Replace {
+		tx, err = w.authorizeExecution(ctx, view, p, intent, tx)
+	}
+	if err == nil {
+		hash, err = w.submission(manager).Submit(ctx, view, intent, tx, w.recovery == txmanager.Replace)
+	}
+	if err == nil || errors.Is(err, txmanager.ErrBudget) {
+		w.budgetBlock = txmanager.Reason(err)
+	}
+	return hash, err
 }

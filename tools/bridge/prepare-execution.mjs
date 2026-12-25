@@ -1,214 +1,74 @@
-// Open one bridge message using its historical evidence or a certified dispatcher root.
-import assert from "node:assert/strict";
+// Build one unsigned execution or cancellation using authenticated source history.
 import { readFileSync } from "node:fs";
-import {
-  concatHex,
-  createPublicClient,
-  decodeFunctionResult,
-  encodeFunctionData,
-  http,
-  isAddressEqual,
-  keccak256,
-  zeroHash,
-} from "viem";
-import { outboxRootSlot } from "@metisl2/sdk/outbox-opening";
-import {
-  bridgeLeaf,
-  bridgeRootIdentityID,
-  bridgeTreeSlot,
-  bridgeVersionV1,
-} from "@metisl2/sdk/bridge";
-import { tileProof, verifyProof } from "@metisl2/sdk/imt";
-import { parseAppendedMessage } from "@metisl2/sdk/wallet";
+import { createPublicClient, http, isHash, isAddress } from "viem";
+import { prepareFromHistory } from "@metisl2/sdk/delivery";
 
-const [file, direction, position, reference, evidenceID] = process.argv.slice(2);
-const cached = reference === "cached";
+const [file, direction, position, reference, ...rest] = process.argv.slice(2);
+const inbound = direction === "e2m",
+  cached = reference === "cached";
 if (
   !file ||
   !["e2m", "m2e"].includes(direction) ||
-  !position ||
-  !reference ||
-  ((cached || direction === "m2e") && !evidenceID)
+  !/^\d+$/.test(position) ||
+  !(cached || (inbound ? isHash(reference) : /^\d+$/.test(reference)))
 )
   throw Error(
-    "usage: node tools/bridge/prepare-execution.mjs ROUTE e2m NONCE ORIGIN_ID | ROUTE m2e NONCE ACCEPTED_HEIGHT ACCEPTED_ID | ROUTE e2m|m2e NONCE cached SOURCE_BLOCK_HASH",
+    "usage: prepare-execution.mjs ROUTE e2m|m2e NONCE (ORIGIN_ID | HEIGHT ACCEPTED_ID | cached BLOCK_HASH) [--gas-floor GAS | --cancel RECIPIENT] [--require-all]",
   );
-const cfg = JSON.parse(readFileSync(file)),
-  inbound = direction === "e2m";
-const instance = cfg.outboxInstances[direction];
-assert.equal(instance.bridgeVersion, bridgeVersionV1, "unsupported bridge version");
-const addresses = JSON.parse(
+const cfg = JSON.parse(readFileSync(file));
+const system = JSON.parse(
   readFileSync(new URL("../../spec/protocol/v1.json", import.meta.url)),
 ).SystemAddresses;
-const abi = (name) =>
-  JSON.parse(
-    readFileSync(
-      new URL("../../contracts/out/" + name + ".sol/" + name + ".json", import.meta.url),
-    ),
-  ).abi;
+const instance = cfg.outboxInstances[direction];
+if (instance.bridgeVersion !== 1) throw Error("unsupported bridge version");
+const anchor = cached
+  ? { cachedBlockHash: rest.shift() }
+  : inbound
+    ? { originID: reference }
+    : { height: BigInt(reference), acceptedID: rest.shift() };
+if (
+  (cached && !isHash(anchor.cachedBlockHash)) ||
+  (!cached && !inbound && !isHash(anchor.acceptedID))
+)
+  throw Error("invalid delivery anchor");
+const options = { anchor };
+while (rest.length) {
+  const key = rest.shift();
+  if (key === "--gas-floor") options.gasFloor = BigInt(rest.shift());
+  else if (key === "--cancel") {
+    options.cancel = true;
+    options.account = rest.shift();
+  } else if (key === "--require-all") options.requireAll = true;
+  else throw Error("unknown delivery option");
+}
+if (
+  options.cancel &&
+  (!isAddress(options.account) || options.gasFloor !== undefined || options.requireAll)
+)
+  throw Error("cancellation requires a recipient and no delivery options");
 const l1 = createPublicClient({ transport: http(cfg.l1RPC) }),
   l2 = createPublicClient({ transport: http(cfg.l2RPC) });
-const target = inbound ? addresses.L2BridgeDispatcher : cfg.l1Dispatcher;
-const source = inbound ? cfg.l1Hub : addresses.L2Outbox;
-const sourceClient = inbound ? l1 : l2;
-const sourceABI = abi(inbound ? "L1BridgeHub" : "L2Outbox");
-const targetABI = abi(inbound ? "L2BridgeDispatcher" : "L1BridgeDispatcher");
-let blockHash, stateRoot, accepted;
-if (cached) {
-  blockHash = evidenceID;
-} else if (inbound) {
-  const origin = await l2.readContract({
-    address: addresses.L1Origin,
-    abi: abi("L1Origin"),
-    functionName: "getOrigin",
-    args: [reference],
-  });
-  blockHash = origin.blockHash;
-  stateRoot = origin.stateRoot;
-} else {
-  const [record, id] = await l1.readContract({
-    address: cfg.settlement,
-    abi: abi("L1Settlement"),
-    functionName: "readAcceptedRecord",
-    args: [BigInt(reference)],
-  });
-  assert.equal(id, evidenceID);
-  accepted = record.postAnchor.outbox;
-  assert(accepted.present);
-  blockHash = record.postAnchor.executionBlockHash;
-  stateRoot = record.postAnchor.executionStateRoot;
-}
-const block = await sourceClient.getBlock({ blockHash });
-if (!cached) assert.equal(block.stateRoot, stateRoot);
-const fixed = { blockHash, requireCanonical: true };
-const at = async (functionName, args = []) => {
-  const data = encodeFunctionData({ abi: sourceABI, functionName, args });
-  const raw = await sourceClient.request({
-    method: "eth_call",
-    params: [{ to: source, data }, fixed],
-  });
-  return decodeFunctionResult({ abi: sourceABI, functionName, data: raw });
-};
-const { domain } = instance;
-const [currentRoot, count, capacity] = await at("checkpointFor", [domain]);
-if (accepted) {
-  assert.equal(accepted.identity, domain);
-  assert.equal(accepted.root, currentRoot);
-  assert.equal(accepted.count, count);
-}
-const nonce = BigInt(position);
-assert(capacity > 0n && capacity <= 1n << 32n && nonce >= 0n && nonce < count);
-const epoch = nonce / capacity,
-  start = epoch * capacity,
-  index = nonce - start;
-const sealed = epoch < (count - 1n) / capacity;
-const epochCount = sealed ? capacity : count - start;
-const root = sealed ? await at("sealedRoot", [domain, epoch]) : currentRoot;
-const identity = {
-  sourceDomain: domain,
-  outboxInstanceId: instance.id,
-  bridgeVersion: instance.bridgeVersion,
-  epochCapacity: capacity,
-  epoch,
-  epochStartNonce: start,
-  epochCount,
-  rootGlobalCount: start + epochCount,
-  root,
-};
-if (cached) {
-  const [authenticated] = await (inbound ? l2 : l1).readContract({
-    address: target,
-    abi: targetABI,
-    functionName: "authenticatedRoots",
-    args: [bridgeRootIdentityID(identity)],
-  });
-  assert(authenticated, "source block root has not been authenticated by the dispatcher");
-}
-const event = sourceABI.find((x) => x.type === "event" && x.name === "MessageAppended");
-const leaves = [];
-let canonical;
-// Read bounded log pages, accepting only the selected epoch's ordered prefix.
-for (
-  let from = BigInt(inbound ? cfg.l1HubFromBlock : (cfg.l2GenesisBlock ?? 0));
-  from <= block.number;
-  from += 1024n
-) {
-  const until = from + 1023n;
-  const logs = await sourceClient.getLogs({
-    address: source,
-    event,
-    args: { sourceDomain: domain },
-    fromBlock: from,
-    toBlock: until < block.number ? until : block.number,
-    strict: true,
-  });
-  for (const log of logs) {
-    const n = log.args.sourceNonce;
-    if (n < start || n >= start + epochCount) continue;
-    assert.equal(n, start + BigInt(leaves.length));
-    if (n === nonce) {
-      assert(isAddressEqual(log.address, source), "unexpected source Outbox");
-      canonical = parseAppendedMessage(log.args, { domain, direction }).envelope;
-    }
-    leaves.push(bridgeLeaf(log.args.envelope));
-  }
-}
-assert.equal(BigInt(leaves.length), epochCount, "incomplete source epoch");
-const tiers = [leaves];
-let row = leaves;
-for (let level = 1; row.length >= 2; level++) {
-  row = Array.from({ length: Math.floor(row.length / 2) }, (_, i) =>
-    keccak256(concatHex([row[2 * i], row[2 * i + 1]])),
-  );
-  if (level % 8 === 0) tiers.push(row);
-}
-const aux = tileProof(epochCount, index, zeroHash, (level, tile) =>
-  tiers[level / 8].slice(Number(tile) * 256, (Number(tile) + 1) * 256),
+const { transaction, identity } = await prepareFromHistory(
+  {
+    source: inbound ? l1 : l2,
+    target: inbound ? l2 : l1,
+    direction,
+    domain: instance.domain,
+    capacity: BigInt(cfg.epochCapacity),
+    outbox: inbound ? cfg.l1Hub : system.L2Outbox,
+    dispatcher: inbound ? system.L2BridgeDispatcher : cfg.l1Dispatcher,
+    settlement: cfg.settlement,
+    l1Origin: system.L1Origin,
+    fromBlock: BigInt((inbound ? cfg.l1HubFromBlock : cfg.l2GenesisBlock) ?? 0),
+  },
+  BigInt(position),
+  options,
 );
-assert(verifyProof(root, leaves[Number(index)], epochCount, index, aux), "invalid message proof");
-
-const countSlot = bridgeTreeSlot(domain);
-const rootSlot = outboxRootSlot(domain, epoch, sealed);
-const getProof = (address, slots) =>
-  sourceClient.request({ method: "eth_getProof", params: [address, slots, fixed] });
-let proof;
-if (cached && inbound) {
-  proof = {
-    originIdentity: zeroHash,
-    account: [],
-    tree: { count: [], root: [] },
-  };
-} else if (!cached && (inbound || sealed)) {
-  const opening = await getProof(source, [countSlot, rootSlot]);
-  const slot = (key) => {
-    const entry = opening.storageProof.find((x) => BigInt(x.key) === BigInt(key));
-    assert(entry);
-    return entry;
-  };
-  const tree = { count: slot(countSlot).proof, root: slot(rootSlot).proof };
-  if (inbound) {
-    proof = {
-      originIdentity: reference,
-      account: opening.accountProof,
-      tree,
-    };
-  } else
-    proof = {
-      height: BigInt(reference),
-      acceptedID: evidenceID,
-      outboxAccount: opening.accountProof,
-      tree,
-    };
-} else
-  proof = {
-    height: cached ? 0n : BigInt(reference),
-    acceptedID: cached ? zeroHash : evidenceID,
-    outboxAccount: [],
-    tree: { count: [], root: [] },
-  };
-const data = encodeFunctionData({
-  abi: targetABI,
-  functionName: "execute",
-  args: [identity, proof, canonical, aux],
-});
-console.log(JSON.stringify({ to: target, data, value: "0x0" }));
+console.log(
+  JSON.stringify({
+    ...transaction,
+    value: "0x0",
+    root: identity.root,
+    count: String(identity.rootGlobalCount),
+  }),
+);

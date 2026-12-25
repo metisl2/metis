@@ -8,13 +8,14 @@ import {
   concatHex,
   createPublicClient,
   custom,
-  decodeAbiParameters,
+  decodeFunctionData,
   stringToHex,
   encodeAbiParameters,
   getFunctionSelector,
   hexToBytes,
   keccak256,
   parseAbiParameters,
+  RpcRequestError,
   toHex,
   toRlp,
   zeroAddress,
@@ -24,7 +25,7 @@ import {
 } from "viem";
 import { batchCommitment } from "./settlement.ts";
 import { outboxRootSlot } from "./outbox-opening.ts";
-import { bridgeLeaf, bridgeTreeSlot, bridgeMessageID, rootIdentityType } from "./bridge.ts";
+import { bridgeTreeSlot, bridgeMessageID } from "./bridge.ts";
 import { tilePath } from "./imt.ts";
 import { StaticReader } from "./static-reader.ts";
 import {
@@ -32,29 +33,24 @@ import {
   discoverStaticBatch,
   discoverStaticExecution,
   staticExecution,
+  verifyPublishedRange,
+  decodeAcceptedOpening,
   staticRootObjects,
-  rootProofCodec,
+  readRootRef,
+  encodeAcceptedOpening,
+  contracts,
 } from "./static-execution.ts";
 
-test("RootProof is one dynamic tuple, including the outer offset", () => {
+test("exact and historical root proofs have flat ABI preimages", () => {
   const vectors = JSON.parse(
     readFileSync(new URL("../spec/testvectors/executor/root-proof.json", import.meta.url), "utf8"),
   );
   for (const v of vectors) {
-    const raw = encodeAbiParameters(rootProofCodec, [{ ...v, height: BigInt(v.height) }]);
+    const raw = encodeAcceptedOpening({ ...v, height: BigInt(v.height) });
     assert.equal(raw, v.encoded);
     assert.equal(keccak256(raw), v.digest);
-    assert.equal(
-      keccak256(
-        encodeAbiParameters(parseAbiParameters("bytes32,bytes32"), [
-          keccak256(stringToHex("METIS_ROOT_EVIDENCE_V1")),
-          v.digest,
-        ]),
-      ),
-      v.evidenceID,
-    );
   }
-  assert.equal(hexToBytes(vectors[0].encoded).length, 320);
+  assert.equal(hexToBytes(vectors[0].encoded).length, 64);
 });
 
 test("staged RootRef matches the shared byte vector", () => {
@@ -182,6 +178,7 @@ test("static wallet discovery and execution", async (t) => {
   const twoCandidates = { chain: 1, genesis: 1, head: 1, code: 2, getter: 4, roots: 2 };
   let rejectNextCode = false;
   let onCacheRead: (() => void) | undefined;
+  let simulate: ((data: Hex) => void) | undefined;
   const client = createPublicClient({
     transport: custom({
       request: async ({ method, params }) => {
@@ -217,10 +214,10 @@ test("static wallet discovery and execution", async (t) => {
             ? toHex(20, { size: 32 })
             : zeroHash;
         }
-        if (params[0].data.startsWith(getFunctionSelector("authenticatedRoots(bytes32)"))) {
+        if (params[0].data.startsWith(getFunctionSelector("authenticatedRoots(uint64,bytes32)"))) {
           reads.roots++;
           onCacheRead?.();
-          return encodeAbiParameters(parseAbiParameters("bool,bytes32"), [!cold, zeroHash]);
+          return cold ? zeroHash : v.tree;
         }
         if (params[0].data === getFunctionSelector("outbox()")) {
           outboxReads++;
@@ -230,16 +227,19 @@ test("static wallet discovery and execution", async (t) => {
           outboxReads++;
           return outboxCode;
         }
-        if (cold) {
-          if (params[0].data.startsWith(getFunctionSelector("readAcceptedRecord(uint64)"))) {
-            settlementReads++;
-            return settlementReplies.get(BigInt("0x" + params[0].data.slice(10)));
-          }
+        if (params[0].data.startsWith(getFunctionSelector("readAcceptedRecord(uint64)"))) {
+          settlementReads++;
+          return settlementReplies.get(BigInt("0x" + params[0].data.slice(10)));
         }
+        simulate?.(params[0].data);
         return "0x";
       },
     }),
   });
+  const rawNext = v.objects["v1/rootrefs/" + v.next + ".bin"];
+  assert.throws(() => readRootRef(rawNext, v.first), /RootRef identity mismatch/);
+  const { identity: nextIdentity } = readRootRef(rawNext, v.next);
+  const { sourceDomain } = nextIdentity;
   const wanted = { tree: v.tree, epoch: 0n, nonce: 0n };
   await t.test("tile format changes only the offline reference", async () => {
     const tiles = JSON.parse(
@@ -253,14 +253,14 @@ test("static wallet discovery and execution", async (t) => {
     assert.equal(tiles.valid.raw, v.objects[`v1/rootrefs/${v.next}.bin`]);
     for (const ref of [tiles.unsupported, tiles.badPadding]) {
       assert.notEqual(ref.id, v.next);
-      assert.equal(ref.raw.slice(0, 66), v.nextRoot);
+      assert.equal(ref.raw.slice(0, 258), tiles.valid.raw.slice(0, 258));
       assert.equal(ref.raw.slice(-64), tiles.evidence.slice(2));
       objects.set("v1/rootrefs/" + ref.id + ".bin", hexToBytes(ref.raw));
       await assert.rejects(
         () => staticExecution(origin, client, config, wanted, ref.id),
         ref === tiles.unsupported
           ? /unsupported tile format version/
-          : /32-bit unsigned integer range/,
+          : /32-bit unsigned integer range|noncanonical RootRef/,
       );
     }
   });
@@ -291,6 +291,50 @@ test("static wallet discovery and execution", async (t) => {
       );
     }
   });
+  await t.test("batch simulation preserves effects across dependent ranges", async (t) => {
+    const path = "v1/rootrefs/" + v.next + ".bin";
+    objects.set(path, hexToBytes(rawNext));
+    t.after(() => {
+      objects.delete(path);
+      simulate = undefined;
+    });
+    const calls: Hex[] = [];
+    simulate = (data) => {
+      calls.push(data);
+      const call = decodeFunctionData({ abi: contracts, data });
+      assert.equal(call.functionName, "executeMessages");
+      // The target needs the credit from message 1 to process message 0.
+      // Each eth_call starts from the same pinned state.
+      let credited = false;
+      for (const range of call.args[0]) {
+        if (range.startNonce === 1n) credited = true;
+        else if (!credited)
+          throw new RpcRequestError({
+            url: origin.href,
+            body: { method: "eth_call", data },
+            error: { code: 3, message: "execution reverted: missing credit" },
+          });
+      }
+    };
+    const credit = { ...wanted, nonce: 1n };
+    const spend = { ...wanted, rootRef: v.next };
+    for (const ranges of [
+      [credit, spend],
+      [{ ...credit, rootRef: v.next }, wanted],
+    ]) {
+      const batch = await discoverStaticBatch(origin, client, config, ranges);
+      assert.equal(batch.transactions[0].data, v.batch.cached);
+      assert.deepEqual(calls.splice(0), [v.batch.cached]);
+    }
+    await assert.rejects(
+      () => discoverStaticBatch(origin, client, config, [spend, credit]),
+      /missing credit/,
+    );
+    await assert.rejects(
+      () => staticExecution(origin, client, config, wanted, v.next),
+      /missing credit/,
+    );
+  });
   await t.test("catalog placement, cached roots and overlapping ranges", async () => {
     await assert.rejects(() => discoverStaticExecution(origin, client, config, wanted));
     catalog(dir + "/roots", v.first);
@@ -304,15 +348,15 @@ test("static wallet discovery and execution", async (t) => {
       /target chain/,
     );
     const firstMessage = objects.get(dir + "/messages/0")!;
-    for (const offset of [255, 287]) {
+    for (const offset of [31, 223]) {
       firstMessage[offset] ^= 1;
       await assert.rejects(
         () => staticExecution(origin, client, config, wanted, v.first),
-        /fee basis/,
+        /does not open/,
       );
       firstMessage[offset] ^= 1;
     }
-    const expectedMessageID = bridgeMessageID(v.objects[dir + "/messages/0"]);
+    const expectedMessageID = bridgeMessageID(sourceDomain, 0n, v.objects[dir + "/messages/0"]);
     await assert.rejects(
       () =>
         staticExecution(
@@ -333,16 +377,15 @@ test("static wallet discovery and execution", async (t) => {
     const protectedPlan = await discoverStaticExecution(origin, client, config, {
       ...wanted,
       expectedMessageID,
-      requireGenericSuccess: true,
+      requireAll: true,
     });
     const protectedTx = protectedPlan.transactions[0];
-    assert.equal(
-      protectedTx.data.slice(0, 10),
-      getFunctionSelector(
-        "executeGenericOrRevert((bytes32,bytes32,uint32,uint64,uint64,uint64,uint64,uint64,bytes32),(uint64,bytes32,bytes[],(bytes[],bytes[])),bytes,bytes32[])",
-      ),
-    );
-    assert.equal(protectedTx.data.slice(10), selected.transactions[0].data.slice(10));
+    const strict = decodeFunctionData({ abi: contracts, data: protectedTx.data });
+    const ordinary = decodeFunctionData({ abi: contracts, data: selected.transactions[0].data });
+    assert.equal(strict.functionName, "executeMessages");
+    assert.equal(strict.args[2], true);
+    assert.equal(ordinary.args[2], false);
+    assert.deepEqual(strict.args[0], ordinary.args[0]);
     objects.set(
       "v1/rootrefs/" + v.next + ".bin",
       hexToBytes(v.objects["v1/rootrefs/" + v.next + ".bin"]),
@@ -351,10 +394,8 @@ test("static wallet discovery and execution", async (t) => {
     assert.equal(range.rootRef, v.next);
     assert.equal(range.transactions.length, 1);
     assert.equal(
-      range.transactions[0].data.slice(0, 10),
-      getFunctionSelector(
-        "executeRange((bytes32,bytes32,uint32,uint64,uint64,uint64,uint64,uint64,bytes32),(uint64,bytes32,bytes[],(bytes[],bytes[])),bytes[],bytes32[])",
-      ),
+      decodeFunctionData({ abi: contracts, data: range.transactions[0].data }).functionName,
+      "executeMessages",
     );
     // A caller may change the selected deployment while a plan is in flight.
     const selection = { ...config };
@@ -370,10 +411,9 @@ test("static wallet discovery and execution", async (t) => {
     assert.deepEqual(batch.rootRefs, [v.next, v.next]);
     assert.equal(batch.transactions.length, 1);
     assert.equal(batch.transactions[0].data, v.batch.cached);
-    const protectedRequest = { ...wanted, requireGenericSuccess: true };
     await assert.rejects(
-      () => discoverStaticBatch(origin, client, config, [protectedRequest]),
-      /protected delivery/,
+      () => staticExecution(origin, client, config, { ...wanted, cancel: true }, v.first),
+      /one asset/,
     );
     await assert.rejects(
       () =>
@@ -385,30 +425,22 @@ test("static wallet discovery and execution", async (t) => {
     );
   });
   await t.test("257 messages fit one cached Epoch with sufficient reads", async () => {
-    const [base] = decodeAbiParameters(
-      [rootIdentityType],
-      v.objects[`v1/roots/${v.nextRoot}/root.bin`],
-    );
+    const base = nextIdentity;
     const identity = { ...base, epochCapacity: 300n, epochCount: 257n, rootGlobalCount: 257n };
     const tree = bridgeTreeID(identity);
     const leaves: Hash[] = [];
     const source = hexToBytes(v.objects[dir + "/messages/0"]);
     for (let i = 0; i < 257; i++) {
       const raw = source.slice();
-      new DataView(raw.buffer).setBigUint64(88, BigInt(i));
       objects.set(`v1/trees/${tree}/epochs/0/messages/${i}`, raw);
-      leaves.push(bridgeLeaf(toHex(raw)));
+      leaves.push(bridgeMessageID(sourceDomain, BigInt(i), toHex(raw)));
     }
-    // Compute a full depth-32 root independent of the tile reader.
-    const empty: Hash[] = [zeroHash];
-    const hash = (a: Hash, b: Hash) => keccak256(concatHex([a, b]));
-    for (let i = 0; i < 32; i++) empty.push(hash(empty[i], empty[i]));
-    function subtree(index: number, depth: number): Hash {
-      if (index >= leaves.length) return empty[depth];
-      if (depth === 0) return leaves[index];
-      return hash(subtree(index, depth - 1), subtree(index + 2 ** (depth - 1), depth - 1));
+    function subtree(index: number, n: number): Hash {
+      if (n === 1) return leaves[index];
+      const left = 2 ** Math.floor(Math.log2(n - 1));
+      return keccak256(concatHex([subtree(index, left), subtree(index + left, n - left)]));
     }
-    identity.root = subtree(0, 32);
+    identity.root = subtree(0, 257);
     const staged = staticRootObjects(
       identity,
       {
@@ -440,8 +472,8 @@ test("static wallet discovery and execution", async (t) => {
     const request = { ...wanted, tree, width: 257n, rootRef: staged.manifest.rootRef };
     const read = (requests: number) =>
       discoverStaticBatch(origin, client, config, [request], new StaticReader({ requests }));
-    await assert.rejects(() => read(258), /read budget/);
-    const result = await read(259);
+    await assert.rejects(() => read(257), /read budget/);
+    const result = await read(258);
     assert.equal(result.transactions.length, 1);
     assert.ok(
       result.transactions[0].data.includes(
@@ -458,10 +490,7 @@ test("static wallet discovery and execution", async (t) => {
     async (t) => {
       // A valid static record can arrive before the target RPC has installed it.
       cold = true;
-      const [identity] = decodeAbiParameters(
-        [rootIdentityType],
-        v.objects[`v1/roots/${v.nextRoot}/root.bin`],
-      );
+      const identity = nextIdentity;
       const anchor =
         "(uint64 consensusHeight,bytes32 consensusBlockID,bytes32 consensusStateRoot,uint64 executionHeight,bytes32 executionBlockHash,bytes32 executionStateRoot,(bool present,bytes32 identity,bytes32 root,uint64 count) outbox)";
       function stage(
@@ -543,18 +572,49 @@ test("static wallet discovery and execution", async (t) => {
         /differs from target settlement/,
       );
       settlementReplies.set(2n, first.recordReply(first.acceptedID));
-      const key = "v1/accepted/" + first.acceptedID + "/record.bin";
+      const key =
+        "v1/root-evidence/" +
+        readRootRef(toHex(objects.get("v1/rootrefs/" + first.ref + ".bin")!)).evidenceID +
+        ".bin";
       const original = objects.get(key)!;
       objects.set(key, original.with(63, 8));
       await assert.rejects(
         () => staticExecution(origin, client, config, wanted, first.ref),
-        /AcceptedRecord identity mismatch/,
+        /root evidence identity mismatch/,
       );
       objects.set(key, original);
       const firstUse = await staticExecution(origin, client, config, wanted, first.ref);
       assert.equal(firstUse.length, 1);
       const second = stage(3n);
       settlementReplies.set(3n, second.recordReply(second.acceptedID));
+      await t.test(
+        "publication requires mirror evidence even for an authenticated root",
+        async () => {
+          cold = false;
+          const verify = () => verifyPublishedRange(origin, client, config, wanted, first.ref);
+          try {
+            objects.delete(key);
+            await staticExecution(origin, client, config, wanted, first.ref);
+            await assert.rejects(verify, /unavailable static object v1\/root-evidence/);
+            objects.set(key, original.with(63, 8));
+            await assert.rejects(verify, /root evidence identity mismatch/);
+            objects.set(key, original);
+            settlementReplies.set(2n, first.recordReply(zeroHash));
+            await assert.rejects(verify, /differs from target settlement/);
+            settlementReplies.set(2n, first.recordReply(first.acceptedID));
+            const a = await verify();
+            const b = await verifyPublishedRange(origin, client, config, wanted, second.ref);
+            assert.equal(a.rootID, b.rootID);
+            assert.equal(decodeAcceptedOpening(a.proof).acceptedID, first.acceptedID);
+            assert.equal(decodeAcceptedOpening(b.proof).acceptedID, second.acceptedID);
+            assert.notEqual(first.acceptedID, second.acceptedID);
+          } finally {
+            objects.set(key, original);
+            settlementReplies.set(2n, first.recordReply(first.acceptedID));
+            cold = true;
+          }
+        },
+      );
       const livePath = dir + "/live.json",
         permanentPath = dir + "/latest.json";
       objects.set(livePath, json({ rootRef: second.ref, rootIdentity: v.nextRoot }));
@@ -600,8 +660,8 @@ test("static wallet discovery and execution", async (t) => {
       settlementReplies.set(3n, second.recordReply(zeroHash));
       const protectedRequest = {
         ...wanted,
-        expectedMessageID: bridgeMessageID(v.objects[dir + "/messages/0"]),
-        requireGenericSuccess: true,
+        expectedMessageID: bridgeMessageID(sourceDomain, 0n, v.objects[dir + "/messages/0"]),
+        requireAll: true,
       };
       objects.set(dir + "/latest.json", json({ rootRef: second.ref, rootIdentity: v.nextRoot }));
       catalog("v1/root-evidence/" + v.nextRoot, first.ref);
@@ -614,7 +674,10 @@ test("static wallet discovery and execution", async (t) => {
       assert.equal(envelopeReads, 1);
       assert.equal(fallback.rootRef, first.ref);
       assert.equal(fallback.transactions.length, 1);
-      assert.equal(fallback.transactions[0].data.slice(10), firstUse[0].data.slice(10));
+      assert.deepEqual(
+        decodeFunctionData({ abi: contracts, data: fallback.transactions[0].data }).args[0],
+        decodeFunctionData({ abi: contracts, data: firstUse[0].data }).args[0],
+      );
       corruptNextEnvelope = true;
       const retry = await discoverStaticExecution(origin, client, config, protectedRequest);
       assert.equal(retry.rootRef, first.ref);
@@ -633,7 +696,7 @@ test("static wallet discovery and execution", async (t) => {
           const state = await createMPT();
           const key = (word: Hex) => hexToBytes(keccak256(word));
           const counts = key(bridgeTreeSlot(sealed.sourceDomain));
-          const roots = key(outboxRootSlot(sealed.sourceDomain, sealed.epoch, true));
+          const roots = key(outboxRootSlot(sealed.sourceDomain, sealed.epoch));
           await storage.put(counts, toRlp(toHex((3n << 64n) | 2n), "bytes"));
           await storage.put(roots, toRlp(sealed.root, "bytes"));
           await state.put(
@@ -644,7 +707,7 @@ test("static wallet discovery and execution", async (t) => {
             outboxAccount: (await createMerkleProof(state, key(outbox))).map((n) => toHex(n)),
             tree: {
               count: (await createMerkleProof(storage, counts)).map((n) => toHex(n)),
-              root: (await createMerkleProof(storage, roots)).map((n) => toHex(n)),
+              root: (await createMerkleProof(storage, roots)).slice(1).map((n) => toHex(n)),
             },
           };
           const opening = { root: sealed, stateRoot: toHex(state.root()), proof };
@@ -665,9 +728,21 @@ test("static wallet discovery and execution", async (t) => {
                 span,
                 { ...span, nonce: 1n, rootRef: bad.ref },
               ]),
-            /invalid MPT proof extent/,
+            /proof|node|trie/i,
           );
           assert.equal(outboxReads, 4);
+          const published = await verifyPublishedRange(
+            origin,
+            client,
+            config,
+            span,
+            historical.ref,
+          );
+          assert.equal(decodeAcceptedOpening(published.proof).height, 6n);
+          await assert.rejects(
+            () => verifyPublishedRange(origin, client, config, span, bad.ref),
+            /proof|node|trie/i,
+          );
         },
       );
     },

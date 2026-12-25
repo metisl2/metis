@@ -12,11 +12,11 @@ import (
 	"testing"
 
 	"github.com/cockroachdb/pebble/v2"
-	"github.com/ethereum/go-ethereum/accounts/abi"
+
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/core/types"
-	"github.com/ethereum/go-ethereum/crypto"
+
 	gethrpc "github.com/ethereum/go-ethereum/rpc"
 	"github.com/ethereum/go-ethereum/trie"
 
@@ -56,7 +56,13 @@ func indexCase(t *testing.T) receiptCase {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var cases []struct{ Canonical hexutil.Bytes }
+	var cases []struct {
+		Canonical hexutil.Bytes
+		Event     struct {
+			Data   hexutil.Bytes
+			Topics []common.Hash
+		}
+	}
 	if err = json.Unmarshal(b, &cases); err != nil {
 		t.Fatal(err)
 	}
@@ -68,26 +74,21 @@ func indexCase(t *testing.T) receiptCase {
 	}
 	// Reuse the cross-language M→E envelope, now at the first nonce.
 	raw := cases[1].Canonical
-	clear(raw[64:96])
-	_, _, commit, err := bridge.DecodeGeneric(domain, raw)
+
+	_, _, commit, err := bridge.DecodeGeneric(domain, 0, raw)
 	if err != nil {
 		t.Fatal(err)
 	}
-	data, err := eventData.Pack([]byte(raw))
-	if err != nil {
-		t.Fatal(err)
-	}
+	data := cases[1].Event.Data
+
 	outbox := common.HexToAddress("0x01")
-	receipt := &types.Receipt{Status: types.ReceiptStatusSuccessful, Logs: []*types.Log{{Address: outbox, Topics: []common.Hash{bridge.MessageAppendedID, commit.MessageID, id, {}}, Data: data}}}
+	receipt := &types.Receipt{Status: types.ReceiptStatusSuccessful, Logs: []*types.Log{{Address: outbox, Topics: []common.Hash{bridge.MessageAppendedID, commit.MessageID, {}, cases[1].Event.Topics[3]}, Data: data}}}
 	rawReceipt, err := receipt.MarshalBinary()
 	if err != nil {
 		t.Fatal(err)
 	}
-	root, empty := commit.Leaf, common.Hash{}
-	for range imt.Depth {
-		root = crypto.Keccak256Hash(root[:], empty[:])
-		empty = crypto.Keccak256Hash(empty[:], empty[:])
-	}
+	root := commit.Leaf
+
 	var base position
 	base.Head = protocol.Head{ExecutionHash: hash(42)}
 	tx := types.NewTx(&types.LegacyTx{Gas: 21000})
@@ -158,6 +159,12 @@ func TestAtomicReceiptIndex(t *testing.T) {
 			if _, err = x.Envelope(id, 0); !errors.Is(err, pebble.ErrNotFound) {
 				t.Fatal("failure persisted envelope", err)
 			}
+			if _, err = x.Message(f.leaf); !errors.Is(err, pebble.ErrNotFound) {
+				t.Fatal("failure exposed source receipt", err)
+			}
+			if _, err = x.get(append([]byte("tree/receipt/"), f.leaf[:]...)); !errors.Is(err, pebble.ErrNotFound) {
+				t.Fatal("failure persisted source receipt", err)
+			}
 		})
 	}
 	block := getBlock(root)
@@ -194,6 +201,14 @@ func TestAtomicReceiptIndex(t *testing.T) {
 	p, err := x.cursor()
 	if err != nil || p.Head != block.Head || p.Root.Root != root {
 		t.Fatal(p, err)
+	}
+	msg, err := x.Message(f.leaf)
+	if err != nil || msg.MessageID != f.leaf || msg.SourceDomain != id || msg.SourceNonce != 0 {
+		t.Fatal("missing indexed source message after reopen", msg, err)
+	}
+	tx := types.NewTx(&types.LegacyTx{Gas: 21000})
+	if r := msg.Receipt; r.BlockHash != block.Head.ExecutionHash || r.TransactionHash != tx.Hash() || r.TransactionIndex != 0 || r.LogIndex != 0 || r.FeeVersion != 9 || r.FeeAmount.Cmp(big.NewInt(10)) != 0 {
+		t.Fatal("wrong source occurrence or charge", r)
 	}
 	nodes, err := x.Tile(id, 0, 1, 0, 0)
 	if err != nil || !bytes.Equal(nodes, f.leaf[:]) {
@@ -291,10 +306,68 @@ func TestIncompletePrimaryReceiptRecoveredFromArchive(t *testing.T) {
 	}
 }
 
-var eventData = func() abi.Arguments {
-	t, err := abi.NewType("bytes", "", nil)
+func TestIndexedReceiptPositions(t *testing.T) {
+	f := indexCase(t)
+	b := f.block(f.root)
+	receipts, txs, err := blockContents(b)
 	if err != nil {
-		panic(err)
+		t.Fatal(err)
 	}
-	return abi.Arguments{{Type: t}}
-}()
+	first := receipts[0].Logs[0]
+	// RPC metadata is outside the trie. Reconstruct every coordinate from
+	// authenticated order, counting logs from other contracts too.
+	first.BlockHash, first.TxHash, first.Index, first.TxIndex = common.Hash{1}, common.Hash{2}, 99, 99
+	_, _, envelope, err := bridge.DecodeAppendLog(f.domain, first.Topics, first.Data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, next, err := bridge.DecodeAppended(f.domain, 1, envelope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second := *first
+	second.Topics = append([]common.Hash(nil), first.Topics...)
+	second.Topics[1] = next.MessageID
+	second.Topics[2][31] = 1
+	second.Data = bytes.Clone(first.Data)
+	second.Data[95] = 10 // a new fee version can make the service free
+	clear(second.Data[96:128])
+	receipts[0].Logs = append(receipts[0].Logs, &second)
+	receipts = append(types.Receipts{{Status: types.ReceiptStatusSuccessful, Logs: []*types.Log{{Address: common.Address{1}}}}}, receipts...)
+	txs = append(types.Transactions{types.NewTx(&types.LegacyTx{Gas: 30000})}, txs...)
+	b.Header.TxHash = types.DeriveSha(txs, trie.NewStackTrie(nil))
+	b.Header.ReceiptHash = types.DeriveSha(receipts, trie.NewStackTrie(nil))
+	events := receiptBlock{b.Header.Hash(), txs, receipts}
+
+	x, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = x.Close() }()
+	index := func() error {
+		batch := x.db.NewBatch()
+		defer func() { _ = batch.Close() }()
+		if err := appendReceipts(batch, new(bridge.RootIdentity), new(imt.Frontier), events, f.domain, f.id, f.capacity, f.outbox, 1); err != nil {
+			return err
+		}
+		return batch.Commit(pebble.Sync)
+	}
+	receipts[1].Status = types.ReceiptStatusFailed
+	if index() == nil {
+		t.Fatal("indexed a reverted source transaction")
+	}
+	receipts[1].Status = types.ReceiptStatusSuccessful
+	if err = index(); err != nil {
+		t.Fatal(err)
+	}
+	for i, id := range []common.Hash{f.leaf, next.MessageID} {
+		msg, err := x.Message(id)
+		if err != nil || msg.SourceNonce != uint64(i) || !bytes.Equal(msg.Envelope, envelope) {
+			t.Fatal("source preimage lost", msg, err)
+		}
+		r := msg.Receipt
+		if r.BlockHash != events.hash || r.TransactionHash != txs[1].Hash() || r.TransactionIndex != 1 || r.LogIndex != uint64(i+1) || r.FeeVersion != uint64(9+i) || r.FeeAmount.Cmp(big.NewInt(int64(10-10*i))) != 0 {
+			t.Fatal("wrong source occurrence or service charge", r)
+		}
+	}
+}

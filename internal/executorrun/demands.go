@@ -203,7 +203,7 @@ func stageEpochs(ctx context.Context, c proofConfig, index *indexer.Index, ledge
 
 func (b *demandBundle) openHistorical(ctx context.Context, c proofConfig, root bridge.RootIdentity, count uint64) (bridge.OutboxOpening, error) {
 	keys := [2]common.Hash{bridge.OutboxTreeSlot(root.SourceDomain)}
-	keys[1] = bridge.OutboxRootSlot(keys[0], root.Epoch, true)
+	keys[1] = bridge.OutboxRootSlot(keys[0], root.Epoch)
 	at := rpc.BlockNumberOrHashWithHash(b.accepted.ExecutionHash, true)
 	var failures []error
 	for _, endpoint := range []string{c.RPC, c.ArchiveRPC} {
@@ -247,7 +247,8 @@ func loadOutboxOpening(ctx context.Context, endpoint string, outbox common.Addre
 			opening.Root = bridge.ABIByteSlices(word.Proof)
 		}
 	}
-	return opening, nil
+	opening.Root, err = bridge.StorageTail(opening.Count, opening.Root)
+	return opening, err
 }
 
 func demandSnapshot(ctx context.Context, c proofConfig, index *indexer.Index, accepted l1sync.FinalizedAccepted) (indexer.Snapshot, error) {

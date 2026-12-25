@@ -9,7 +9,8 @@ import { json } from "node:stream/consumers";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual, promisify } from "node:util";
-import { encodeEventTopics, parseAbi, toHex } from "viem";
+import { encodeFunctionData, encodeEventTopics, parseAbi, toHex } from "viem";
+import { deployer, devnetOwner, prover } from "../bridge/accounts.mjs";
 import { createBridgeSite } from "./bridge-site.mjs";
 
 async function listen(t, server) {
@@ -70,6 +71,51 @@ test("stop retired Bridge workers on startup and remaining workers on shutdown",
   writeFileSync(join(work, "sequencer-a/network.json"), JSON.stringify({ AdminPort: 9999 }));
   writeFileSync(join(work, "curl"), "#!/bin/sh\nexit 1\n", { mode: 0o700 });
   assert.equal((await bridge("status")).stdout.trim(), "Metis node stopped");
+});
+
+test("validate both persistent bridge owners before funding the planned address", async (t) => {
+  const work = mkdtempSync(join(tmpdir(), "bridge-funding-"));
+  t.after(() => rmSync(work, { recursive: true, force: true }));
+  const requests = [];
+  const el0 = await listen(
+    t,
+    createServer(async (req, res) => {
+      const { id, method, params } = await json(req);
+      requests.push([method, params[0]]);
+      // Stop at the balance query, before sending funds or starting members.
+      res.end(
+        JSON.stringify({ jsonrpc: "2.0", id, error: { code: -32602, message: "balance probe" } }),
+      );
+    }),
+  );
+  for (const dir of ["source", "bridge-deployment"]) mkdirSync(join(work, dir));
+  for (const [name, value] of Object.entries({
+    "bridge.json": {},
+    "route.json": {},
+    "source/manifest.json": { GenericBridge: { L1ChainID: 754157 } },
+    "source/commitments.json": {},
+    "sources.json": { el0 },
+  }))
+    writeFileSync(join(work, name), JSON.stringify(value));
+  const init = (outboxOwner, dispatcherOwner) => {
+    writeFileSync(
+      join(work, "bridge-deployment/plan.json"),
+      JSON.stringify({ config: { outboxOwner, dispatcherOwner } }),
+    );
+    return promisify(execFile)(
+      process.execPath,
+      ["tools/devnet/bridge-network.mjs", work, "init"],
+      {
+        cwd: fileURLToPath(new URL("../..", import.meta.url)),
+      },
+    );
+  };
+  const owner = devnetOwner.address.toLowerCase();
+  await assert.rejects(init(deployer.address, deployer.address), /unexpected devnet Hub owner/);
+  await assert.rejects(init(owner, deployer.address), /unexpected devnet Dispatcher owner/);
+  assert.deepEqual(requests, []);
+  await assert.rejects(init(owner, owner), /balance probe/);
+  assert.deepEqual(requests, [["eth_getBalance", devnetOwner.address]]);
 });
 
 test("wait for both Sequencers to apply the target through a transient RPC failure", async (t) => {
@@ -173,13 +219,12 @@ test("recover the exact activation receipt after inclusion without submitting ag
     acceptedID = toHex(2, { size: 32 }),
     transaction = toHex(3, { size: 32 }),
     block = toHex(4, { size: 32 });
+  let signer = devnetOwner.address;
   const receiver = toHex(5, { size: 20 });
   const topics = encodeEventTopics({
-    abi: parseAbi([
-      "event ReceivePrepared(bytes32 indexed sourceDomain, bytes32 indexed acceptedID)",
-    ]),
-    eventName: "ReceivePrepared",
-    args: { sourceDomain: domain, acceptedID },
+    abi: parseAbi(["event GenericPrepared(bytes32 indexed domain)"]),
+    eventName: "GenericPrepared",
+    args: { domain },
   });
   const methods = [];
   const eth = await listen(
@@ -190,27 +235,41 @@ test("recover the exact activation receipt after inclusion without submitting ag
       const result =
         method === "eth_call"
           ? toHex(1, { size: 32 })
-          : method === "eth_getLogs" &&
-              params[0].address === receiver &&
-              isDeepStrictEqual(params[0].topics, topics)
-            ? [
-                {
-                  address: receiver,
-                  topics,
-                  data: "0x",
-                  blockHash: block,
-                  transactionHash: transaction,
-                  logIndex: "0x0",
-                  blockNumber: "0x10",
-                  transactionIndex: "0x0",
-                  removed: false,
-                },
-              ]
-            : [];
+          : method === "eth_getTransactionByHash"
+            ? {
+                hash: transaction,
+                blockHash: block,
+                from: signer,
+                to: receiver,
+                input: encodeFunctionData({
+                  abi: parseAbi(["function prepareGenericReceiving(uint64,bytes32)"]),
+                  functionName: "prepareGenericReceiving",
+                  args: [24n, acceptedID],
+                }),
+              }
+            : method === "eth_getLogs" &&
+                params[0].address === receiver &&
+                isDeepStrictEqual(params[0].topics, topics)
+              ? [
+                  {
+                    address: receiver,
+                    topics,
+                    data: "0x",
+                    blockHash: block,
+                    transactionHash: transaction,
+                    logIndex: "0x0",
+                    blockNumber: "0x10",
+                    transactionIndex: "0x0",
+                    removed: false,
+                  },
+                ]
+              : [];
       res.end(JSON.stringify({ jsonrpc: "2.0", id, result }));
     }),
   );
+  mkdirSync(join(work, "bridge-deployment"));
   for (const [name, value] of Object.entries({
+    "bridge-deployment/plan.json": { config: { dispatcherOwner: devnetOwner.address } },
     "bridge.json": {
       l1Dispatcher: receiver,
       l1HubFromBlock: "7",
@@ -220,11 +279,13 @@ test("recover the exact activation receipt after inclusion without submitting ag
     "sources.json": { el0: eth },
   }))
     writeFileSync(join(work, name), JSON.stringify(value));
-  await promisify(execFile)(
-    process.execPath,
-    ["tools/bridge/enable-l1-receive.mjs", work, "asset-bootstrap"],
-    { cwd: fileURLToPath(new URL("../..", import.meta.url)) },
-  );
+  const resume = () =>
+    promisify(execFile)(
+      process.execPath,
+      ["tools/bridge/enable-l1-receive.mjs", work, "asset-bootstrap"],
+      { cwd: fileURLToPath(new URL("../..", import.meta.url)) },
+    );
+  await resume();
   assert.deepEqual(JSON.parse(readFileSync(join(work, "l1-receive.json"))), {
     height: 24,
     acceptedID,
@@ -232,7 +293,25 @@ test("recover the exact activation receipt after inclusion without submitting ag
     transaction,
     block,
   });
-  assert.deepEqual(methods, ["eth_call", "eth_getLogs"]);
+  assert.deepEqual(methods, ["eth_call", "eth_getLogs", "eth_getTransactionByHash"]);
+  signer = deployer.address;
+  await assert.rejects(resume(), /activation signer changed/);
+  const changeOwner = (owner) =>
+    writeFileSync(
+      join(work, "bridge-deployment/plan.json"),
+      JSON.stringify({ config: { dispatcherOwner: owner.address } }),
+    );
+  changeOwner(prover);
+  await assert.rejects(resume(), /unknown local bridge owner/);
+  changeOwner(deployer);
+  await resume();
+  changeOwner(devnetOwner);
+  signer = devnetOwner.address;
+  writeFileSync(
+    join(work, "asset-bootstrap.accepted.json"),
+    JSON.stringify({ height: 25, acceptedID }),
+  );
+  await assert.rejects(resume(), /activation receipt is for another Accepted record/);
 });
 
 test("resume a settlement with accepted parts after interruption before finality inputs", async (t) => {
@@ -304,6 +383,7 @@ test("retry worker initialization after a failed tx init, then preserve the jour
       GenericBridge: {
         L1ChainID: 1,
         L1BridgeVersion: 1,
+        EpochCapacity: 4,
         L1OutboxInstanceID: toHex(5, { size: 32 }),
       },
     },
@@ -337,5 +417,55 @@ test "$(wc -l < "${attempts}")" -eq 2
   assert.equal(config.Domain.FirstNonce, 7);
   assert.equal(config.ProtocolVersion, 1);
   assert.equal(config.Source.BridgeVersion, 1);
+  assert.equal(config.EpochCapacity, 4);
   assert.equal(config.Source.OutboxInstanceId, toHex(5, { size: 32 }));
+});
+
+test("reuse complete publication wallets after interruption before the settlement plan", async (t) => {
+  const work = mkdtempSync(join(tmpdir(), "settlement-init-"));
+  t.after(() => rmSync(work, { recursive: true, force: true }));
+  const el0 = await listen(
+    t,
+    createServer(async (req, res) => {
+      const { id, method } = await json(req);
+      const result = {
+        eth_getBlockByNumber: { hash: toHex(12, { size: 32 }), transactions: [] },
+        eth_getTransactionCount: "0x0",
+      }[method];
+      assert.ok(result, method);
+      res.end(JSON.stringify({ jsonrpc: "2.0", id, result }));
+    }),
+  );
+  mkdirSync(join(work, "source"));
+  writeFileSync(join(work, "sources.json"), JSON.stringify({ el0 }));
+  writeFileSync(join(work, "source/manifest.json"), "{}");
+  writeFileSync(join(work, "source/authority.json"), "{}");
+  // Interrupt the second key generation, then stop just before the dry run.
+  writeFileSync(
+    join(work, "go"),
+    `#!/bin/sh
+set -eu
+while [ "$1" != --key-file ]; do shift; done
+case "$2" in
+  */relay.keys.*/*) if [ ! -e "$WORK/retry" ]; then echo interrupted >&2; exit 1; fi ;;
+esac
+echo key > "$2"
+echo '{"Address":"0x0000000000000000000000000000000000000001"}'
+`,
+    { mode: 0o700 },
+  );
+  const deploy = () =>
+    promisify(execFile)(process.execPath, ["tools/da/deploy-local.mjs", work], {
+      cwd: fileURLToPath(new URL("../..", import.meta.url)),
+      env: { ...process.env, WORK: work, PATH: work + ":" + process.env.PATH },
+    });
+  await assert.rejects(deploy(), /interrupted/);
+  const password = readFileSync(join(work, "publisher.keys/password"));
+  writeFileSync(join(work, "retry"), "");
+  await assert.rejects(deploy(), /ENOENT.*commitments.json/);
+  writeFileSync(join(work, "go"), "#!/bin/sh\nexit 1\n");
+  await assert.rejects(deploy(), /ENOENT.*commitments.json/);
+  assert.deepEqual(readFileSync(join(work, "publisher.keys/password")), password);
+  rmSync(join(work, "relay.keys/password"));
+  await assert.rejects(deploy(), /missing local relay key material/);
 });

@@ -1,7 +1,8 @@
-import { parseWalletMessage } from "@metisl2/sdk/wallet";
-import { prepareFeeClaim } from "@metisl2/sdk/claim";
+import { parseAppendedMessage } from "@metisl2/sdk/wallet";
+import { genericSlot as readySlot, bootstrap, single } from "./openings.mjs";
 // Local ceremony for the signed Gloas bridge run. Both wallet CLIs produce ordinary calldata.
 import { acceptedSlots } from "../da/accepted-layout.mjs";
+import { deployer, bridgeOwner } from "./accounts.mjs";
 import { assetStep } from "./asset-step.mjs";
 import { cacheVector } from "./cache-vector.mjs";
 import { compatibleUpgrade } from "./compatible-upgrade.mjs";
@@ -14,17 +15,14 @@ import {
   createWalletClient,
   defineChain,
   encodeFunctionData,
-  encodeAbiParameters,
   http,
   keccak256,
-  parseAbiParameters,
   parseTransaction,
   recoverTransactionAddress,
   isAddressEqual,
-  stringToHex,
   toHex,
 } from "viem";
-import { privateKeyToAccount, mnemonicToAccount } from "viem/accounts";
+import { privateKeyToAccount } from "viem/accounts";
 import { parseProtocolJSON } from "../da/protocol-json.mjs";
 const [work, l2RPC, action] = process.argv.slice(2);
 const load = (p) => parseProtocolJSON(readFileSync(p));
@@ -48,11 +46,7 @@ const chain = defineChain({
 });
 const l1 = createPublicClient({ chain, transport: http(l1RPC) }),
   l2 = createPublicClient({ transport: http(l2RPC) });
-const wallet = createWalletClient({
-  chain,
-  transport: http(submissionRPC),
-  account: mnemonicToAccount("test test test test test test test test test test test junk"),
-});
+const { config: owners } = load(file("bridge-deployment/plan.json"));
 const read = (client, name, address, functionName, args = []) =>
   client.readContract({ abi: abi(name), address, functionName, args });
 const calldata = (name, functionName, args) =>
@@ -82,7 +76,8 @@ const sign = async (id, to, data, value = 0n) => {
 };
 // Persistent bootstrap may be interrupted between Ethereum inclusion and saving the next L2 transaction.
 let operation = 0;
-const txL1 = async ({ to, data, value }) => {
+const txL1 = async ({ to, data, value }, account = deployer) => {
+  const wallet = createWalletClient({ chain, transport: http(submissionRPC), account });
   const request = { to, data, value: BigInt(value ?? 0) };
   let hash;
   if (process.env.METIS_BRIDGE_CEREMONY) {
@@ -121,18 +116,12 @@ const opening = (client, address, slots, blockHash) =>
     params: [address, slots, { blockHash, requireCanonical: true }],
   });
 
-const readySlot = (domain) =>
-  keccak256(
-    encodeAbiParameters(parseAbiParameters("bytes32,bytes32"), [
-      keccak256(stringToHex("METIS_GENERIC_RECEIVE_PREPARED_V1")),
-      domain,
-    ]),
+const parsed = (args, direction) =>
+  parseAppendedMessage(
+    { ...args, messageID: args.messageId },
+    { domain: cfg.outboxInstances[direction].domain, direction },
   );
-const entry = (p, key) => {
-  const x = p.storageProof.find((r) => BigInt(r.key) === BigInt(key));
-  assert(x);
-  return x;
-};
+
 const cli = (script, ...args) =>
   JSON.parse(
     execFileSync("node", ["tools/bridge/" + script + ".mjs", file("wallet-route.json"), ...args], {
@@ -152,22 +141,18 @@ async function checkLimits(client, name, address, [gasLimit, byteLimit]) {
   assert.equal(await read(client, name, address, "maxTargetGas"), gasLimit);
   assert.equal(await read(client, name, address, "maxDataBytes"), byteLimit);
   assert.equal(await read(client, name, address, "feeVersion"), 1n);
-  const quote = (gas, bytes) =>
-    read(client, name, address, "quoteGenericFee", [
-      m.LiquidRecipient,
-      "0x" + "ff".repeat(Number(bytes)),
-      gas,
-    ]);
+  const quote = (gas, bytes) => read(client, name, address, "quoteGeneric", [gas, bytes]);
+
   await quote(gasLimit, byteLimit);
   await assert.rejects(quote(gasLimit + 1n, 0n), /InvalidSend/);
-  await assert.rejects(quote(0n, byteLimit + 1n), /InvalidSend/);
+  await assert.rejects(quote(1n, byteLimit + 1n), /InvalidSend/);
 }
 async function checkReduction(client, name, address) {
   await checkLimits(client, name, address, reduced);
   const logs = await client.getContractEvents({
     address,
     abi: abi(name),
-    eventName: "GenericLimitsUpdated",
+    eventName: "GenericLimitsChanged",
     fromBlock: 0n,
     strict: true,
   });
@@ -208,21 +193,13 @@ async function auditOperations(messages, withdrawals) {
       strict: true,
     });
   const appends = await logs("MessageAppended");
-  const fees = await logs("BridgeFeeCollected");
   assert.equal(appends.length, messages);
-  assert.equal(fees.length, messages);
   const byBlock = new Map();
-  for (const [index, log] of appends.entries()) {
-    const msg = parseWalletMessage(log.args.envelope, {
-      direction: "m2e",
-      domain: cfg.outboxInstances.m2e.domain,
-    });
-    const fee = fees[index];
-    assert.equal(fee.transactionHash, log.transactionHash);
-    assert.equal(fee.args.messageId, log.args.messageID);
-    assert.equal(msg.messageID, fee.args.messageId);
-    assert.equal(msg.fee.amountWei, fixed);
-    assert.equal(fee.args.amountWei, fixed);
+  for (const log of appends) {
+    const msg = parsed(log.args, "m2e");
+    assert.equal(msg.feeAmount, fixed);
+    assert.equal(msg.feeVersion, 1n);
+
     byBlock.set(log.blockHash, (byBlock.get(log.blockHash) ?? 0n) + fixed);
   }
   let total = 0n;
@@ -248,7 +225,7 @@ if (action === "asset-release" || action === "asset-audit")
   await auditOperations(process.env.METIS_BRIDGE_ASSET === "asset" ? 3 : 2, 0);
 if (action.startsWith("asset-")) {
   const asset = process.env.METIS_BRIDGE_ASSET;
-  if (action === "asset-prepare-l1" && (asset === "eth" || asset === "metis")) {
+  if (action === "asset-prepare-l1" && ["eth", "metis", "asset"].includes(asset)) {
     execFileSync("node", ["tools/bridge/native-backing.mjs", work, l2RPC, asset], {
       stdio: ["ignore", "ignore", "inherit"],
     });
@@ -267,7 +244,7 @@ if (action.startsWith("asset-")) {
     abi,
     l1,
     l2,
-    wallet,
+    owners,
     file,
     load,
     save,
@@ -280,12 +257,19 @@ if (action.startsWith("asset-")) {
     origin,
     originID,
     readySlot,
-    entry,
+    parsed,
     cli,
   });
 } else if (action === "activate" || action === "activate-routes") {
+  // A mixed deployment already proved bootstrap while enabling assets.
+  const [, stage] = await read(l2, "L2Outbox", a.L2Outbox, "bootstrap");
+  const genericBootstrap = stage === 0 || action === "activate";
+  if (genericBootstrap)
+    execFileSync("node", ["tools/bridge/native-backing.mjs", work, l2RPC, "generic"], {
+      stdio: ["ignore", "ignore", "inherit"],
+    });
   const { acceptedID, height } = load(
-    file(action === "activate" ? "first.accepted.json" : "asset-bootstrap.accepted.json"),
+    file(genericBootstrap ? "first.accepted.json" : "asset-bootstrap.accepted.json"),
   );
   const [record, id] = await read(l1, "L1Settlement", cfg.settlement, "readAcceptedRecord", [
     BigInt(height),
@@ -298,27 +282,23 @@ if (action.startsWith("asset-")) {
     opening(l1, route.address, [...config, ...slots], origin.blockHash),
     opening(l1, cfg.l1Dispatcher, [ready], origin.blockHash),
   ]);
-  assert.equal(BigInt(entry(d, ready).value), 1n);
-  const proof = {
-    account: p.accountProof,
-    config: config.map((k) => entry(p, k).proof),
-    record: slots.map((k) => entry(p, k).proof),
-  };
-  const boot = [originID, acceptedID, record, proof];
+  if (stage === 0)
+    await sign(
+      3,
+      a.L2Outbox,
+      calldata("L2Outbox", "proveBootstrap", [originID, id, record, bootstrap(p, height)]),
+    );
   await sign(
     3,
     a.L2BridgeDispatcher,
-    calldata("L2BridgeDispatcher", "enableReceiving", [cfg.outboxInstances.e2m.domain, ...boot]),
+    calldata("L2BridgeDispatcher", "prepareGenericReceiving", []),
   );
   await sign(
     3,
     a.L2Outbox,
-    calldata("L2Outbox", "enableSending", [
-      domain,
-      ...boot,
-      { account: d.accountProof, prepared: entry(d, ready).proof },
-    ]),
+    calldata("L2Outbox", "enableGenericSending", [originID, single(d, ready, 1n)]),
   );
+
   if (action === "activate") {
     assert.equal(m.GenericBridge.MaxTargetGas, 160_000);
     for (const [client, name, address] of [
@@ -328,11 +308,20 @@ if (action.startsWith("asset-")) {
       await checkLimits(client, name, address, [160000n, 4096n]);
     }
     const targetData = maxData("DevelopmentERC20", "approve", [m.LiquidRecipient, 1n]);
-    const send = cli("prepare-send", "m2e", cfg.l1Token, targetData, gas);
-    await sign(3, send.to, send.data, BigInt(send.value));
+    // All three activations precede this send in the same NORMAL candidate.
+    const [quoted, version, price] = await read(l2, "L2Outbox", a.L2Outbox, "quoteGeneric", [
+      BigInt(gas),
+      BigInt((targetData.length - 2) / 2),
+    ]);
+    assert.equal(quoted, domain);
+    await sign(
+      3,
+      a.L2Outbox,
+      calldata("L2Outbox", "sendGeneric", [cfg.l1Token, targetData, BigInt(gas), domain, version]),
+      price,
+    );
     await sign(3, a.L2Outbox, calldata("L2Outbox", "setGenericLimits", reduced));
-    for (const address of [worker, m.FeeLedgerOwner])
-      await sign(3, address, "0x", 80000000000000000n);
+    await sign(3, worker, "0x", 80000000000000000n);
   }
 } else if (action === "deliver-l1") {
   const l2Update = await checkReduction(l2, "L2Outbox", a.L2Outbox);
@@ -357,7 +346,7 @@ if (action.startsWith("asset-")) {
   assert.equal((await accepted())[1], alternate.acceptedID);
   await compatibleUpgrade(work, l1, submissionRPC, "Settlement", b.Settlement, accepted);
   const prepared = () =>
-    read(l1, "L1BridgeDispatcher", cfg.l1Dispatcher, "receivePrepared", [
+    read(l1, "L1BridgeDispatcher", cfg.l1Dispatcher, "genericPrepared", [
       cfg.outboxInstances.m2e.domain,
     ]);
   assert.equal(await prepared(), true);
@@ -376,17 +365,16 @@ if (action.startsWith("asset-")) {
   )[0];
   const done = await l1.getTransactionReceipt({ hash: result.execution });
   assert.equal(done.status, "success");
-  assert.equal(
-    await read(l1, "L1BridgeDispatcher", cfg.l1Dispatcher, "messageStatus", [msg.args.messageID]),
-    1,
+  const sent = parsed(msg.args, "m2e");
+  assert.deepEqual(
+    await read(l1, "L1BridgeDispatcher", cfg.l1Dispatcher, "result", [sent.messageID]),
+    [1, 0n],
   );
   const caller = await read(l1, "GenericCallerFactory", cfg.l1Factory, "callerAddress", [
-    msg.args.sourceDomain,
-    parseWalletMessage(msg.args.envelope, {
-      direction: "m2e",
-      domain: cfg.outboxInstances.m2e.domain,
-    }).sourceSender,
+    sent.sourceDomain,
+    sent.sourceSender,
   ]);
+
   assert.equal(
     await read(l1, "DevelopmentERC20", cfg.l1Token, "allowance", [caller, m.LiquidRecipient]),
     1n,
@@ -398,18 +386,20 @@ if (action.startsWith("asset-")) {
   const domain = await read(l1, "L1BridgeHub", cfg.l1Hub, "sourceDomain");
   const ready = readySlot(domain);
   const p = await opening(l2, a.L2BridgeDispatcher, [ready], record.postAnchor.executionBlockHash);
-  await txL1({
-    to: cfg.l1Hub,
-    data: calldata("L1BridgeHub", "enableSending", [
-      domain,
-      BigInt(height),
-      acceptedID,
-      p.accountProof,
-      entry(p, ready).proof,
-    ]),
-  });
-  // An EOA remains a legal waiting Generic target. Its earlier nonce must
-  // not block execution or earn a fee from the later, ready message.
+  await txL1(
+    {
+      to: cfg.l1Hub,
+      data: calldata("L1BridgeHub", "enableGenericSending", [
+        BigInt(height),
+        acceptedID,
+        single(p, ready, 1n),
+      ]),
+    },
+    bridgeOwner(owners.outboxOwner),
+  );
+  // A waiting EOA does not block a later ready message.
+  const beforeVault = await l1.getBalance({ address: cfg.l1Vault });
+
   assert.equal(await l2.getCode({ address: worker }), undefined);
   const waiting = cli("prepare-send", "e2m", worker, "0x", gas);
   await txL1(waiting);
@@ -421,9 +411,9 @@ if (action.startsWith("asset-")) {
     gas,
   );
   await txL1(send);
-  // A real Generic target revert consumes the adjacent message permanently.
-  const failed = cli("prepare-send", "e2m", a.L1Origin, "0xffffffff", gas);
-  await txL1(failed);
+  const probe = cli("prepare-send", "e2m", a.L1Origin, calldata("L1Origin", "latest", []), gas);
+  await txL1(probe);
+
   const nextEpoch = cli(
     "prepare-send",
     "e2m",
@@ -433,10 +423,13 @@ if (action.startsWith("asset-")) {
   );
   const receipt = await txL1(nextEpoch);
   assert.equal(
-    await read(l1, "L1BridgeEscrow", cfg.l1Escrow, "totalLockedFeeWei"),
-    BigInt(send.value) + BigInt(waiting.value) + BigInt(failed.value) + BigInt(nextEpoch.value),
+    (await l1.getBalance({ address: cfg.l1Vault })) - beforeVault,
+    BigInt(send.value) + BigInt(waiting.value) + BigInt(probe.value) + BigInt(nextEpoch.value),
   );
-  await txL1({ to: cfg.l1Hub, data: calldata("L1BridgeHub", "setGenericLimits", reduced) });
+  await txL1(
+    { to: cfg.l1Hub, data: calldata("L1BridgeHub", "setGenericLimits", reduced) },
+    bridgeOwner(owners.outboxOwner),
+  );
   const l1Update = await checkReduction(l1, "L1BridgeHub", cfg.l1Hub);
   save("generic-limits.json", { l1Update, l2Update, reduced });
   const upgraded = await compatibleUpgrade(work, l1, submissionRPC, "Hub", b.Hub, () =>
@@ -445,8 +438,8 @@ if (action.startsWith("asset-")) {
       read(l1, "L1BridgeHub", cfg.l1Hub, "maxTargetGas"),
       read(l1, "L1BridgeHub", cfg.l1Hub, "maxDataBytes"),
       read(l1, "L1BridgeHub", cfg.l1Hub, "feeVersion"),
-      read(l1, "L1BridgeHub", cfg.l1Hub, "assetServiceGasUnits"),
-      read(l1, "L1BridgeHub", cfg.l1Hub, "sealedRoot", [domain, 0n]),
+      read(l1, "L1BridgeHub", cfg.l1Hub, "assetFee"),
+      read(l1, "L1BridgeHub", cfg.l1Hub, "sealedRoot", [0n]),
     ]),
   );
   save("l1-send.json", {
@@ -455,22 +448,12 @@ if (action.startsWith("asset-")) {
     sentAt: receipt.blockHash,
     batch: true,
     multi: true,
-    fee: BigInt(send.value) + BigInt(failed.value) + BigInt(nextEpoch.value),
+    fee: BigInt(send.value) + BigInt(probe.value) + BigInt(nextEpoch.value),
     transaction: receipt.transactionHash,
     m2eExecution: done.transactionHash,
-    m2eMessage: msg.args.messageID,
+    m2eMessage: sent.messageID,
   });
-} else if (action === "claim") {
-  const { fee } = load(file("l1-send.json"));
-  assert.equal(await read(l2, "L2FeeLedger", a.L2FeeLedger, "claimableETHWei", []), BigInt(fee));
-  const claim = await prepareFeeClaim(
-    l2,
-    (await l2.getBlock()).hash,
-    a.L2FeeLedger,
-    m.FeeLedgerOwner,
-  );
-  assert.equal(claim.from.toLowerCase(), m.FeeLedgerOwner.toLowerCase());
-  await sign(8, claim.to, claim.data);
+} else if (action === "vault") {
   await auditOperations(1, 0);
   assert.equal(await l2.getBalance({ address: vaultRecipient }), 0n);
   await sign(3, m.OperationsVaultOwner, "0x", 80000000000000000n);
@@ -497,15 +480,11 @@ if (action.startsWith("asset-")) {
     fromBlock: 0n,
     strict: true,
   });
-  const [first, update] = messages.map((msg) =>
-    parseWalletMessage(msg.args.envelope, {
-      direction: "m2e",
-      domain: cfg.outboxInstances.m2e.domain,
-    }),
-  );
-  assert.equal(first.generic.targetGasLimit, BigInt(gas));
+  const [first, update] = messages.map((log) => parsed(log.args, "m2e"));
+
+  assert.equal(first.generic.targetGas, BigInt(gas));
   assert.equal((first.generic.data.length - 2) / 2, 4096);
-  assert.equal(update.generic.targetGasLimit, BigInt(historicalTargetGas));
+  assert.equal(update.generic.targetGas, BigInt(historicalTargetGas));
   assert.equal(first.sourceSender, update.sourceSender);
   const caller = await read(l1, "GenericCallerFactory", cfg.l1Factory, "callerAddress", [
     first.sourceDomain,
@@ -515,11 +494,7 @@ if (action.startsWith("asset-")) {
   await auditOperations(2, 1);
 } else if (action === "audit") {
   const { fee, block, waiting, batch, multi } = load(file("l1-send.json"));
-  assert.equal(
-    await read(l2, "L2BridgeETH", a.L2ETH, "balanceOf", [m.FeeLedgerOwner]),
-    BigInt(fee),
-  );
-  assert.equal(await read(l2, "L2FeeLedger", a.L2FeeLedger, "totalClaimedETHWei"), BigInt(fee));
+
   await auditOperations(1, 1);
   assert.equal(
     await l2.getBalance({ address: vaultRecipient }),
@@ -532,48 +507,26 @@ if (action.startsWith("asset-")) {
     fromBlock: BigInt(cfg.l1HubFromBlock),
   });
   assert.equal(logs.length, multi ? 4 : batch ? 3 : waiting ? 2 : 1);
-  if (waiting) {
-    assert.equal(
-      await read(l2, "L2BridgeDispatcher", a.L2BridgeDispatcher, "messageStatus", [
-        logs[0].args.messageID,
-      ]),
-      0,
-    );
+  const sent = logs.map((log) => parsed(log.args, "e2m"));
+  for (const [i, msg] of sent.entries()) {
+    const result = await read(l2, "L2BridgeDispatcher", a.L2BridgeDispatcher, "result", [
+      msg.messageID,
+    ]);
+    assert.deepEqual(result, [waiting && i === 0 ? 0 : 1, 0n]);
   }
-  if (batch) {
-    assert.equal(
-      await read(l2, "L2BridgeDispatcher", a.L2BridgeDispatcher, "messageStatus", [
-        logs[2].args.messageID,
-      ]),
-      2,
-    );
-  }
-  if (multi)
-    assert.equal(
-      await read(l2, "L2BridgeDispatcher", a.L2BridgeDispatcher, "messageStatus", [
-        logs[3].args.messageID,
-      ]),
-      1,
-    );
-  const delivered = logs[waiting ? 1 : 0].args;
   assert.equal(
-    await read(l2, "L2BridgeDispatcher", a.L2BridgeDispatcher, "messageStatus", [
-      delivered.messageID,
-    ]),
-    1,
+    await l1.getBalance({ address: cfg.l1Vault }),
+    sent.reduce((n, m) => n + m.feeAmount, 0n),
   );
-  const first = parseWalletMessage(delivered.envelope, {
-    direction: "e2m",
-    domain: cfg.outboxInstances.e2m.domain,
-  });
-  assert.equal(first.generic.targetGasLimit, BigInt(gas));
+  const first = sent[waiting ? 1 : 0],
+    delivered = first;
+
+  assert.equal(first.generic.targetGas, BigInt(gas));
   assert.equal((first.generic.data.length - 2) / 2, 4096);
   if (multi)
     assert.equal(
-      parseWalletMessage(logs[3].args.envelope, {
-        direction: "e2m",
-        domain: cfg.outboxInstances.e2m.domain,
-      }).generic.targetGasLimit,
+      sent[3].generic.targetGas,
+
       BigInt(historicalTargetGas),
     );
   const caller = await read(l2, "GenericCallerFactory", a.L2CallerFactory, "callerAddress", [
@@ -585,7 +538,7 @@ if (action.startsWith("asset-")) {
   await l2.call({ account: worker, to: cached.to, data: cached.data });
   save("cache-vector.json", {
     ...(await cacheVector(l2, a, m, cfg, route, abi, cached.data, load(file("upgrade-Hub.json")))),
-    fee: Number(first.fee.amountWei),
+    fee: Number(first.feeAmount),
     messageID: delivered.messageID,
   });
   save("bridge-result.json", {

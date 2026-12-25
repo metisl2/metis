@@ -33,16 +33,16 @@ type reserveRPC struct {
 func (r *reserveRPC) Call(_ context.Context, call struct{ Input hexutil.Bytes }, block rpc.BlockNumberOrHash) (hexutil.Bytes, error) {
 	if block.BlockHash != nil && *block.BlockHash == r.head && len(call.Input) >= 4 {
 		switch [4]byte(call.Input) {
-		case [4]byte(crypto.Keccak256([]byte("retirementCutoff(bytes32,uint32)"))):
-			return make([]byte, 32), nil
-		case [4]byte(crypto.Keccak256([]byte("messageStatus(bytes32)"))):
+		case [4]byte(crypto.Keccak256([]byte("receiveRoute(bytes32,bytes32)"))):
+			return append(common.LeftPadBytes([]byte{1}, 32), make([]byte, 32)...), nil
+		case [4]byte(crypto.Keccak256([]byte("result(bytes32)"))):
 			status := r.statuses[common.BytesToHash(call.Input[4:])]
-			return common.LeftPadBytes([]byte{byte(status)}, 32), nil
-		case [4]byte(crypto.Keccak256([]byte("deliveryPaused()"))):
+			return append(common.LeftPadBytes([]byte{byte(status)}, 32), make([]byte, 32)...), nil
+		case [4]byte(crypto.Keccak256([]byte("paused()"))):
 			return make([]byte, 32), nil
 		}
 	}
-	if block.BlockHash == nil || *block.BlockHash != r.head || len(call.Input) != 4+6*common.HashLength {
+	if block.BlockHash == nil || *block.BlockHash != r.head || len(call.Input) != 4+common.HashLength || [4]byte(call.Input) != [4]byte(crypto.Keccak256([]byte("route(bytes32)"))) {
 		return nil, errors.New("unexpected route read")
 	}
 	_, token := genesis.AssetReserveAddresses()
@@ -50,22 +50,12 @@ func (r *reserveRPC) Call(_ context.Context, call struct{ Input hexutil.Bytes },
 		token = common.Address{7}
 	}
 	out := make([]byte, 6*common.HashLength)
-	out[0] = 1
+	out[31], out[95], out[127], out[159], out[191] = 1, 2, 18, 1, 3
+	if token == (common.Address{7}) {
+		out[95] = 3
+	}
 	copy(out[44:64], token[:])
 	return out, nil
-}
-
-func (r *reserveRPC) GetStorageAt(_ context.Context, _ common.Address, key common.Hash, block rpc.BlockNumberOrHash) (common.Hash, error) {
-	if block.BlockHash == nil || *block.BlockHash != r.head {
-		return common.Hash{}, errors.New("unpinned cutoff")
-	}
-	for _, asset := range []common.Hash{{1}, {2}} {
-		domain, version := common.Hash{}, common.BigToHash(big.NewInt(1))
-		if key == crypto.Keccak256Hash(crypto.Keccak256([]byte("METIS_ASSET_RECEIVE_PREPARED_V1")), domain[:], asset[:], version[:]) {
-			return common.Hash{1}, nil
-		}
-	}
-	return common.Hash{}, nil
 }
 
 func (r *reserveRPC) GetBalance(_ context.Context, target common.Address, block rpc.BlockNumberOrHash) (*hexutil.Big, error) {
@@ -124,13 +114,12 @@ func reserveWorker(t *testing.T, backend *reserveRPC) *worker {
 }
 
 func releaseMessage(id byte, asset common.Hash, amount int64) bridge.Message {
-	payload := make([]byte, 6*common.HashLength)
+	payload := make([]byte, 4*common.HashLength)
 	copy(payload, asset[:])
 	return bridge.Message{
-		MessageType: bridge.AssetTransferKind,
-		Payload:     payload,
-		ID:          common.Hash{id},
-		Asset:       bridge.AssetTransfer{AssetId: asset, MappingVersion: 1, Amount: big.NewInt(amount)},
+		MessageType: bridge.AssetTransferKind, Payload: payload,
+		ID:    common.Hash{id},
+		Asset: bridge.AssetTransfer{MappingCommitment: asset, Amount: big.NewInt(amount)},
 	}
 }
 

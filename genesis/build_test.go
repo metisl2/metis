@@ -19,6 +19,7 @@ import (
 	"github.com/ethereum/go-ethereum/params"
 
 	"github.com/metisl2/metis/internal/jsonfile"
+	"github.com/metisl2/metis/internal/testarchive"
 	"github.com/metisl2/metis/internal/testkeys"
 	"github.com/metisl2/metis/protocol"
 	"github.com/metisl2/metis/state"
@@ -29,6 +30,43 @@ const (
 	authorityPath = "../spec/genesis/authority.json"
 	evidencePath  = "../spec/genesis/evidence.json"
 )
+
+// The current development archives carry signed histories for standalone
+// replay. Receipt verification alone does not read their Genesis manifests.
+func TestSettlementFixtureGenesis(t *testing.T) {
+	for _, archive := range []struct{ name, opening string }{
+		{"history.tar.gz", "capacity.inputs.json"},
+		{"history-256.tar.gz", "capacity.inputs.json"},
+		{"maximum-recovery-history.tar.gz", "parent-0.inputs.json"},
+	} {
+		t.Run(archive.name, func(t *testing.T) {
+			dir := t.TempDir()
+			testarchive.Extract(t, filepath.Join("../spec/testvectors/settlement-capacity", archive.name), dir, archive.opening,
+				"source/manifest.json", "source/authority.json", "source/evidence.json", "source/commitments.json")
+			source := func(file string) string { return filepath.Join(dir, "source", file+".json") }
+			img, err := Build(source("manifest"), source("authority"), source("evidence"), "../contracts/out")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := img.CheckCommitments(source("commitments")); err != nil {
+				t.Fatal(err)
+			}
+			first, err := jsonfile.Read[struct{ Parent protocol.Head }](filepath.Join(dir, archive.opening))
+			if err != nil {
+				t.Fatal(err)
+			}
+			c := img.Commitments
+			want := protocol.Head{
+				E: img.Execution.Number, Time: img.Execution.Timestamp,
+				BlockID: c.GenesisBlockID, ConsensusRoot: c.ConsensusStateRoot,
+				ExecutionHash: c.ExecutionBlockHash, ExecutionRoot: c.ExecutionStateRoot,
+			}
+			if first.Parent != want {
+				t.Fatalf("first settlement starts from another Genesis: have %+v, want %+v", first.Parent, want)
+			}
+		})
+	}
+}
 
 func image(t *testing.T, m string) *Image {
 	t.Helper()
@@ -236,7 +274,6 @@ func TestRejectGenesisInputs(t *testing.T) {
 			m.Sequencers[1].Key = m.Sequencers[0].Key
 			signFixtureRole(t, m.Instance, 1, m.Sequencers[1].Owner, &m.Sequencers[1].Role)
 		}},
-		{"missing fee ledger owner", "missing genesis role", func(m *Manifest) { m.FeeLedgerOwner = common.Address{} }},
 		{"double counted bond", "native supply mismatch", func(m *Manifest) { m.SupplyGwei += m.Sequencers[0].BondGwei }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -253,7 +290,7 @@ func TestRejectDatabaseMismatch(t *testing.T) {
 	if err := i.Install(dir); err != nil {
 		t.Fatal(err)
 	}
-	foreign := image(t, writeManifest(t, func(m *Manifest) { m.OperationsVaultOwner = m.FeeLedgerOwner }))
+	foreign := image(t, writeManifest(t, func(m *Manifest) { m.OperationsVaultOwner = m.TreasuryOwner }))
 	other := t.TempDir()
 	if err := foreign.Install(other); err != nil {
 		t.Fatal(err)
@@ -330,15 +367,11 @@ func TestRejectInvalidCommittedPredeploy(t *testing.T) {
 		}},
 		{"wrong operations vault owner", fmt.Sprintf("predeploy %s owner() differs", systemAddresses.L2OperationsVault), func(i *Image) {
 			acc := i.Execution.Alloc[systemAddresses.L2OperationsVault]
-			acc.Storage[common.Hash{}] = common.BytesToHash(i.manifest.FeeLedgerOwner[:])
+			acc.Storage[common.Hash{}] = common.BytesToHash(i.manifest.TreasuryOwner[:])
 		}},
 		{"pending operations owner", fmt.Sprintf("predeploy %s pendingOwner() differs", systemAddresses.L2OperationsVault), func(i *Image) {
 			acc := i.Execution.Alloc[systemAddresses.L2OperationsVault]
-			acc.Storage[common.HexToHash("0x01")] = common.BytesToHash(i.manifest.FeeLedgerOwner[:])
-		}},
-		{"wrong fee ledger owner", fmt.Sprintf("predeploy %s owner() differs", systemAddresses.L2FeeLedger), func(i *Image) {
-			acc := i.Execution.Alloc[systemAddresses.L2FeeLedger]
-			acc.Storage[common.Hash{}] = common.BytesToHash(i.manifest.OperationsVaultOwner[:])
+			acc.Storage[common.HexToHash("0x01")] = common.BytesToHash(i.manifest.TreasuryOwner[:])
 		}},
 		{"wrong L1Origin", fmt.Sprintf("predeploy %s latest() differs", systemAddresses.L1Origin), func(i *Image) {
 			acc := i.Execution.Alloc[systemAddresses.L1Origin]

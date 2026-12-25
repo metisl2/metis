@@ -77,6 +77,9 @@ func openOutboxWord(storage, slot common.Hash, nodes [][]byte) (common.Hash, err
 type OutboxOpening struct{ Account, Count, Root [][]byte }
 
 func VerifyOutboxOpening(state common.Hash, outbox common.Address, code common.Hash, id RootIdentity, opening OutboxOpening) (uint64, error) {
+	if err := id.Validate(); err != nil {
+		return 0, err
+	}
 	raw, err := openOrderedTrie(state, outbox[:], opening.Account)
 	if err != nil {
 		return 0, err
@@ -96,12 +99,20 @@ func VerifyOutboxOpening(state common.Hash, outbox common.Address, code common.H
 	capacity := binary.BigEndian.Uint64(packed[24:])
 	count := binary.BigEndian.Uint64(packed[16:24])
 	sealed := count != id.RootGlobalCount
-	if capacity != id.EpochCapacity || count < id.RootGlobalCount || (sealed && id.EpochCount != capacity) {
+	if packed.Big().BitLen() > 128 || capacity != id.EpochCapacity || count < id.RootGlobalCount || (sealed && id.EpochCount != capacity) {
 		return 0, errors.New("historical Outbox count differs")
 	}
-	root, err := openOutboxWord(account.Root, OutboxRootSlot(tree, id.Epoch, sealed), opening.Root)
+	root, err := openOutboxWord(account.Root, OutboxRootSlot(tree, id.Epoch), append([][]byte{opening.Count[0]}, opening.Root...))
 	if err == nil && root != id.Root {
 		err = errors.New("historical Outbox root differs")
 	}
 	return count, err
+}
+
+// StorageTail removes exactly one shared root node from a second full RPC path.
+func StorageTail(first, second [][]byte) ([][]byte, error) {
+	if len(first) == 0 || len(second) == 0 || !bytes.Equal(first[0], second[0]) {
+		return nil, errors.New("missing shared storage root")
+	}
+	return second[1:], nil
 }

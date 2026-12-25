@@ -22,6 +22,7 @@ config="$work/network/consensus/config.yaml"
 grep -q '^PRESET_BASE: "minimal"$' "$config" && grep -q '^GLOAS_FORK_EPOCH: 0$' "$config" &&
   jq -e '.config.osakaTime == 0 and .config.amsterdamTime == 0' "$work/network/execution/genesis.json" >/dev/null ||
   { echo "Expected minimal Gloas/Amsterdam genesis. Use a new L1 data directory." >&2; exit 1; }
+L1_FEE_RECIPIENT=$(node tools/bridge/accounts.mjs)
 project=$("${compose[@]}" config --format json | jq -er .name)
 if [[ -e "$work/wallet-imported" ]] || docker volume inspect "${project}_validator-data" >/dev/null 2>&1; then
   echo 'Use a fresh data directory and Compose project for dual validators.' >&2; exit 1
@@ -80,7 +81,7 @@ fi
 "${compose[@]}" up -d el0 bn0
 bn0=$(endpoint bn0 3500)
 wait_beacon "$bn0"
-export PRYSM_PEER BOOTNODE EL_PEER
+export PRYSM_PEER BOOTNODE EL_PEER L1_FEE_RECIPIENT
 # Prysm has no ENR for the identity endpoint when discovery is disabled.
 PRYSM_PEER=$(docker logs "$("${compose[@]}" ps -q bn0)" 2>&1 | sed -nE 's/.*Running node with peer id of ([[:alnum:]]+).*/\1/p' | tail -1)
 [[ -n $PRYSM_PEER ]]

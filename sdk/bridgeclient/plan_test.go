@@ -61,11 +61,11 @@ func TestAtomicLimits(t *testing.T) {
 }
 
 type planRPC struct {
-	head                *types.Header
-	to, payer           common.Address
-	cache, simulations  int
-	data                []byte
-	reorg, revert, cold bool
+	head                             *types.Header
+	to, payer                        common.Address
+	cache, simulations               int
+	data                             []byte
+	reorg, revert, cold, underfunded bool
 }
 type planCall struct {
 	To, From                                common.Address
@@ -73,16 +73,33 @@ type planCall struct {
 	Data                                    hexutil.Bytes
 }
 
+func (b *planRPC) GetBalance(payer common.Address, at rpc.BlockNumberOrHash) (hexutil.Uint64, error) {
+	if payer != b.payer || !at.RequireCanonical || at.BlockHash == nil || *at.BlockHash != b.head.Hash() {
+		return 0, errors.New("wrong account or balance view")
+	}
+	if b.underfunded {
+		return 4499999, nil
+	}
+	return 4500000, nil
+}
+
+func (b *planRPC) GetTransactionCount(payer common.Address, at rpc.BlockNumberOrHash) (hexutil.Uint64, error) {
+	if payer != b.payer || !at.RequireCanonical || at.BlockHash == nil || *at.BlockHash != b.head.Hash() {
+		return 0, errors.New("wrong account or nonce view")
+	}
+	return 13, nil
+}
+
 func (b *planRPC) Call(call planCall, at rpc.BlockNumberOrHash) (hexutil.Bytes, error) {
 	if !at.RequireCanonical || at.BlockHash == nil || *at.BlockHash != b.head.Hash() || call.To != b.to {
 		return nil, errors.New("unbound call")
 	}
 	if call.From == (common.Address{}) {
-		if len(call.Data) != 36 {
+		if len(call.Data) != 68 {
 			return nil, errors.New("unexpected cache call")
 		}
 		b.cache++
-		out := make([]byte, 64)
+		out := make([]byte, 32)
 		if !b.cold {
 			out[31] = 1
 		}
@@ -94,7 +111,7 @@ func (b *planRPC) Call(call planCall, at rpc.BlockNumberOrHash) (hexutil.Bytes, 
 	b.simulations++
 	b.data = call.Data
 	if b.revert {
-		return nil, errors.New("GenericTargetFailed")
+		return nil, errors.New("CallFailed")
 	}
 	return []byte{}, nil
 }
@@ -184,12 +201,13 @@ func TestPinnedDeliveryPlan(t *testing.T) {
 	view := &ExecutionView{el: ethclient.NewClient(rpc.DialInProc(server)), dispatcher: b.to, cut: settlementview.View{ExecutionHead: b.head}}
 	defer view.Close()
 	c := Client{Mirrors: []*url.URL{mirror(mirrorConfig{corrupt: true}), mirror(mirrorConfig{})}, Limits: Limits{StaticRequests: 100, CatalogPages: 4, EnvelopeBytes: 1 << 20}}
-	plan := func(entry entryPoint, parts ...Range) (DeliveryPlan, error) {
-		parts, err := splitRanges(parts, 3)
+	ordinary, protected := ExecutionOptions{}, ExecutionOptions{RequireAll: true}
+	plan := func(entry ExecutionOptions, parts ...Range) (DeliveryPlan, error) {
+		parts, err := splitRanges(parts, 7)
 		if err != nil {
 			return DeliveryPlan{}, err
 		}
-		return c.planAt(t.Context(), view, v.Source, 3, parts, b.payer, Terms{900000, big.NewInt(5), big.NewInt(2)}, entry)
+		return c.planAt(t.Context(), view, v.Source, 7, parts, b.payer, Terms{900000, big.NewInt(5), big.NewInt(2)}, entry)
 	}
 	batch, err := plan(ordinary, Range{StartNonce: 1, Count: 1}, Range{StartNonce: 0, Count: 1})
 	if err != nil {
@@ -198,6 +216,14 @@ func TestPinnedDeliveryPlan(t *testing.T) {
 	if !bytes.Equal(batch.Data, v.Batch.Cached) || !bytes.Equal(b.data, batch.Data) || batch.Payer != b.payer || batch.To != b.to || batch.ChainID.Cmp(v.Source.TargetChainId) != 0 || batch.BlockHash != b.head.Hash() || b.simulations != 1 || b.cache != 1 || len(batch.Ranges) != 2 || batch.Ranges[0].MessageIDs[0] != v.MessageIDs[1] || batch.Ranges[1].RootRef != v.Next {
 		t.Fatal("wrong cached batch or simulation")
 	}
+	if batch.ExecutionBudget.Uint64() != 4500000 || batch.Nonce != 13 {
+		t.Fatal("wrong Ethereum execution budget or account nonce")
+	}
+	b.underfunded = true
+	if p, err := plan(ordinary, Range{Count: 1}); err == nil || p.Data != nil || b.simulations != 1 {
+		t.Fatal("released underfunded Ethereum plan", err)
+	}
+	b.underfunded = false
 	single, err := plan(ordinary, Range{StartNonce: 0, Count: 1})
 	if err != nil {
 		t.Fatal(err)
@@ -207,14 +233,14 @@ func TestPinnedDeliveryPlan(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Independent L1BridgeDispatcher artifact method identifiers.
-	if hexutil.Encode(safe.Data[:4]) != "0x5eefba96" || hexutil.Encode(single.Data[:4]) != "0x9d576988" || !bytes.Equal(single.Data[4:], safe.Data[4:]) {
+	if hexutil.Encode(safe.Data[:4]) != "0xcb1b3e65" || hexutil.Encode(single.Data[:4]) != "0xcb1b3e65" || safe.Data[99] != 1 || single.Data[99] != 0 || !bytes.Equal(single.Data[100:], safe.Data[100:]) {
 		t.Fatal("wrong Generic call")
 	}
 	if p, err := plan(ordinary, Range{StartNonce: 0, Count: 1}, Range{StartNonce: 0, Count: 1}); err == nil || len(p.Data) != 0 || b.simulations != 3 {
 		t.Fatal("simulated overlap")
 	}
 	b.revert = true
-	if p, err := plan(protected, Range{StartNonce: 0, Count: 1}); err == nil || !strings.Contains(err.Error(), "GenericTargetFailed") || p.Data != nil {
+	if p, err := plan(protected, Range{StartNonce: 0, Count: 1}); err == nil || !strings.Contains(err.Error(), "CallFailed") || p.Data != nil {
 		t.Fatal("released reverted plan", err)
 	}
 	b.revert = false

@@ -34,7 +34,7 @@ library StateProof {
     /// @return result Decoded account, or the zero-valued struct for proven absence.
     // The nonce bound and both hash lengths are checked before conversion.
     // forge-lint: disable-next-item(unsafe-typecast)
-    function account(bytes32 root, address who, bytes[] calldata proof)
+    function account(bytes32 root, address who, bytes[] memory proof)
         internal
         pure
         returns (bool exists, Account memory result)
@@ -64,7 +64,7 @@ library StateProof {
     // Reject malformed nodes and paths anywhere in the opening.
     // The canonical nonzero word is at most 32 bytes.
     // forge-lint: disable-next-item(require-revert-in-loop, unsafe-typecast)
-    function storageSlot(bytes32 storageRoot, bytes32 rawSlot, bytes[] calldata proof)
+    function storageSlot(bytes32 storageRoot, bytes32 rawSlot, bytes[] memory proof)
         internal
         pure
         returns (bool exists, uint256 value)
@@ -80,6 +80,21 @@ library StateProof {
         value = uint256(bytes32(data)) >> (8 * (32 - data.length));
     }
 
+    /// @dev A later path under this same storage root omits exactly the first node.
+    function storageTail(bytes32 root, bytes32 slot, bytes memory first, bytes[] memory tail)
+        internal
+        pure
+        returns (bool, uint256)
+    {
+        // Reject an overlong sibling path before allocating the reconstructed proof.
+        // forge-lint: disable-next-line(require-revert-in-loop)
+        require(tail.length <= KEY_NIBBLES, InvalidProof());
+        bytes[] memory proof = new bytes[](tail.length + 1);
+        proof[0] = first;
+        for (uint256 i; i < tail.length; ++i) proof[i + 1] = tail[i];
+        return storageSlot(root, slot, proof);
+    }
+
     /// @dev Read an RLP unsigned integer of up to 32 bytes with no leading zero.
     function _uint(Memory.Slice field) private pure returns (uint256) {
         bytes memory data = field.readBytes();
@@ -92,7 +107,7 @@ library StateProof {
     // Reject malformed nodes and paths anywhere in the opening.
     // Inspect the first RLP byte and compare the full length-checked 32-byte reference.
     // forge-lint: disable-next-item(require-revert-in-loop, unsafe-typecast)
-    function _open(bytes32 root, bytes32 key, bytes[] calldata proof) private pure returns (bool, bytes memory) {
+    function _open(bytes32 root, bytes32 key, bytes[] memory proof) private pure returns (bool, bytes memory) {
         if (proof.length == 0) {
             require(root == EMPTY_TRIE, InvalidProof());
             return (false, "");
@@ -136,7 +151,7 @@ library StateProof {
                     return (false, "");
                 }
                 require(ref.length == 32 && next < proof.length, InvalidProof());
-                bytes calldata encoded = proof[next++];
+                bytes memory encoded = proof[next++];
                 require(
                     encoded.length >= 32 && encoded.length <= MAX_NODE_BYTES && keccak256(encoded) == bytes32(ref),
                     InvalidProof()

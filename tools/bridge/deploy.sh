@@ -18,7 +18,7 @@ if ! jq -e '.GenericBridge.Settlement.Account and .GenericBridge.Hub.Account' "$
 
   # The disabled L2 runtime hashes live in initializer storage and do not change L1 bytecode.
   "${genesis[@]}" inspect code-hashes --network "$probe/source" > "$probe/core-code.json"
-  jq --arg kind "${2:-bridge}" 'if $kind == "metis" then .LiquidGwei -= (600000000 - .ReserveGwei) | .ReserveGwei=600000000 else . end | .GenericBridge={L1ChainID:754157,Owner:.LiquidRecipient,L1BridgeVersion:1,L2BridgeVersion:1,L1OutboxInstanceID:"0x0000000000000000000000000000000000000000000000000000000000000001",L2OutboxInstanceID:"0x0000000000000000000000000000000000000000000000000000000000000002",EpochCapacity:(if $kind=="eth" or $kind=="metis" then 1 elif $kind=="bridge" then 3 else 2 end),MaxTargetGas:160000,MaxDataBytes:4096,FixedFeeWei:13}' "$work/l2-bridge-genesis/manifest.json" > "$probe/candidate-manifest.json"
+  jq --arg kind "${2:-bridge}" '.LiquidGwei -= (600000000 - .ReserveGwei) | .ReserveGwei=600000000 | .GenericBridge={L1ChainID:754157,RegistryOwner:.LiquidRecipient,OutboxOwner:.LiquidRecipient,DispatcherOwner:.LiquidRecipient,L1BridgeVersion:1,L2BridgeVersion:1,L1OutboxInstanceID:"0x0000000000000000000000000000000000000000000000000000000000000001",L2OutboxInstanceID:"0x0000000000000000000000000000000000000000000000000000000000000002",EpochCapacity:(if $kind=="eth" or $kind=="metis" or $kind=="devnet" then 1 elif $kind=="bridge" then 3 else 2 end),MaxTargetGas:160000,MaxDataBytes:4096,FixedFeeWei:13}' "$work/l2-bridge-genesis/manifest.json" > "$probe/candidate-manifest.json"
   node tools/da/deploy-local.mjs "$probe" "$probe/candidate-manifest.json"
   node tools/bridge/deploy-l1.mjs "$probe" "$probe/candidate-manifest.json" "$probe/core-code.json" "${2:-bridge}" > "$probe/bridge.json"
   approved="$probe/approved"
@@ -39,7 +39,7 @@ pending=$(mktemp "$work/bridge.json.XXXXXX")
 node tools/bridge/deploy-l1.mjs "$work" "$work/source/manifest.json" "$work/code.json" "${2:-bridge}" > "$pending"
 jq -e --slurpfile m "$work/source/manifest.json" '
   $m[0].GenericBridge as $b |
-  .Hub == $b.Hub and .Escrow == $b.Escrow and .Receiver == $b.Receiver and
+  .Registry == $b.Registry and .Hub == $b.Hub and .Escrow == $b.Escrow and .Receiver == $b.Receiver and
   .l1MetisToken == $b.L1METISToken
 ' "$pending" >/dev/null
 jq -e --slurpfile m "$work/source/manifest.json" '

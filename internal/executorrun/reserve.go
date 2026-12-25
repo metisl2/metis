@@ -3,7 +3,6 @@ package executorrun
 
 import (
 	"context"
-	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -23,13 +22,10 @@ import (
 
 	"github.com/metisl2/metis/executor/scheduler"
 	"github.com/metisl2/metis/genesis"
-	"github.com/metisl2/metis/internal/abimethod"
 	"github.com/metisl2/metis/internal/jsonfile"
 	"github.com/metisl2/metis/protocol/bridge"
 	"github.com/metisl2/metis/txmanager"
 )
-
-var checkedRouteSelector = abimethod.Selector("checkedRoute((bytes32,uint32,uint8,uint256,address,address))")
 
 type reserveIncident struct {
 	Block               common.Hash
@@ -39,8 +35,7 @@ type reserveIncident struct {
 
 func incidentKey(msg bridge.Message) []byte {
 	key := append([]byte("incident/"), msg.SourceDomain[:]...)
-	key = append(key, msg.Asset.AssetId[:]...)
-	return binary.BigEndian.AppendUint32(key, msg.Asset.MappingVersion)
+	return append(key, msg.Asset.MappingCommitment[:]...)
 }
 
 func (w *worker) incidents() (*pebble.DB, error) {
@@ -61,7 +56,7 @@ func (w *worker) incidents() (*pebble.DB, error) {
 func (w *worker) nativeRelease(ctx context.Context, view txmanager.View, msg bridge.Message) (bool, error) {
 	registry, reserve := genesis.AssetReserveAddresses()
 	// DecodeMessage already verified the canonical static AssetTransfer tuple.
-	data := append(checkedRouteSelector[:], msg.Payload...)
+	data := bridge.RouteCall(msg.Asset.MappingCommitment)
 	block := view.Block.Hash()
 	raw, err := w.client.CallContractAtHash(ctx, ethereum.CallMsg{To: &registry, Data: data}, block)
 	if e, ok := errors.AsType[rpc.Error](err); ok && e.ErrorCode() == 3 {
@@ -70,22 +65,19 @@ func (w *worker) nativeRelease(ctx context.Context, view txmanager.View, msg bri
 	if err != nil {
 		return false, err
 	}
-	if len(raw) != 6*common.HashLength {
-		return false, errors.New("invalid target asset mapping")
-	}
-	if common.BytesToAddress(raw[32:64]) != reserve {
-		return false, nil
-	}
-	version := common.BigToHash(new(big.Int).SetUint64(uint64(msg.Asset.MappingVersion)))
-	preparation := crypto.Keccak256Hash(crypto.Keccak256([]byte("METIS_ASSET_RECEIVE_PREPARED_V1")), msg.SourceDomain[:], msg.Asset.AssetId[:], version[:])
-	prepared, err := w.client.StorageAtHash(ctx, w.cfg.Dispatcher, preparation, block)
+	route, err := bridge.DecodeRoute(raw, bridge.EthereumToMetis)
 	if err != nil {
 		return false, err
 	}
-	if common.BytesToHash(raw[:32]) == (common.Hash{}) || common.BytesToHash(prepared) != common.BytesToHash(raw[:32]) {
-		return false, fmt.Errorf("%w: native asset mapping has no matching receive preparation", errWaiting)
+	native := route.Representation == reserve
+	if native != (route.Kind == bridge.AssetMETIS) {
+		return false, errors.New("inconsistent native mapping")
 	}
-	retired, err := w.dispatcherAt(view.Block.Hash()).RetiredBefore(ctx, msg.Asset, msg.SourceNonce)
+	if !native {
+		return false, nil
+	}
+
+	retired, err := w.dispatcherAt(view.Block.Hash()).RetiredBefore(ctx, msg)
 	return !retired, err
 }
 
@@ -107,7 +99,7 @@ func (w *worker) checkReserves(ctx context.Context, view txmanager.View, message
 			_, closer, err := db.Get(incidentKey(msg))
 			if err == nil {
 				_ = closer.Close()
-				return fmt.Errorf("%w: reserve quarantined for %s version %d", errWaiting, msg.Asset.AssetId, msg.Asset.MappingVersion)
+				return fmt.Errorf("%w: reserve quarantined for %s", errWaiting, msg.Asset.MappingCommitment)
 			}
 			if !errors.Is(err, pebble.ErrNotFound) {
 				return err

@@ -22,7 +22,7 @@ func TestEpoch(t *testing.T) {
 	if err = json.Unmarshal(raw, &cases); err != nil {
 		t.Fatal(err)
 	}
-	e, err := NewEpoch(300, common.Hash{})
+	e, err := NewEpoch(300)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -61,7 +61,7 @@ func TestEpoch(t *testing.T) {
 }
 
 func TestHistoricalRange(t *testing.T) {
-	e, err := NewEpoch(7, common.Hash{})
+	e, err := NewEpoch(7)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -71,16 +71,13 @@ func TestHistoricalRange(t *testing.T) {
 		}
 	}
 	aux, err := e.RangeProof(5, 1, 3)
-	if err != nil || len(aux) != 31 {
+	if err != nil || len(aux) != 2 {
 		t.Fatal(len(aux), err)
 	}
-	digest := crypto.NewKeccakState()
-	for _, node := range aux {
-		digest.Write(node[:])
-	}
-	if common.BytesToHash(digest.Sum(nil)) != common.HexToHash("0x8fd3daf3e5b187a5d6324a28260fdb628dfdcf8559f8a82c0f5e52a491838129") {
+	if aux[0] != common.BigToHash(big.NewInt(1)) || aux[1] != common.BigToHash(big.NewInt(5)) {
 		t.Fatal("wrong boundary nodes")
 	}
+
 	root := e.subtree(5, 0, Depth)
 	leaves := []common.Hash{common.BigToHash(big.NewInt(2)), common.BigToHash(big.NewInt(3)), common.BigToHash(big.NewInt(4))}
 	if !VerifyRange(root, 5, 1, leaves, aux) || VerifyRange(root, 5, 2, leaves, aux) || VerifyRange(root, 5, 1, leaves, aux[1:]) || VerifyRange(root, 5, 1, leaves, append(aux, common.Hash{})) {
@@ -89,6 +86,95 @@ func TestHistoricalRange(t *testing.T) {
 	for _, v := range [][3]uint64{{5, 3, 3}, {5, 1, 0}, {8, 0, 1}, {5, 1, ^uint64(0)}} {
 		if _, err = e.RangeProof(v[0], v[1], v[2]); err == nil {
 			t.Fatalf("accepted %v", v)
+		}
+	}
+}
+
+func referenceRoot(leaves []common.Hash) common.Hash {
+	if len(leaves) == 0 {
+		return common.Hash{}
+	}
+	if len(leaves) == 1 {
+		return leaves[0]
+	}
+	split := 1
+	for split*2 < len(leaves) {
+		split *= 2
+	}
+	left, right := referenceRoot(leaves[:split]), referenceRoot(leaves[split:])
+	return crypto.Keccak256Hash(left[:], right[:])
+}
+
+func TestAllIntervals(t *testing.T) {
+	e, _ := NewEpoch(65537)
+	leaves := make([]common.Hash, 65537)
+	for i := range leaves {
+		leaves[i] = common.BigToHash(big.NewInt(int64(i + 1)))
+		if err := e.Append(leaves[i]); err != nil {
+			t.Fatal(err)
+		}
+		n := uint64(i + 1)
+		if n > 32 && n != 255 && n != 256 && n != 257 && n != 300 && n != 1025 && n != 65537 {
+			continue
+		}
+		root := referenceRoot(leaves[:n])
+		if root != e.Root() {
+			t.Fatal("frontier", n)
+		}
+		check := func(a, b uint64) {
+			aux, err := e.RangeProof(n, a, b-a)
+			row := leaves[a:b]
+			if err != nil || !VerifyRange(root, n, a, row, aux) || VerifyRange(root, n, a, row, append(aux, common.Hash{})) || len(aux) > 0 && VerifyRange(root, n, a, row, aux[:len(aux)-1]) {
+				t.Fatal(n, a, b, err)
+			}
+			row[0][0] ^= 1
+			if VerifyRange(root, n, a, row, aux) {
+				t.Fatal("corrupt leaf", n, a, b)
+			}
+			row[0][0] ^= 1
+		}
+		if n <= 32 {
+			for a := range n {
+				for b := a + 1; b <= n; b++ {
+					check(a, b)
+				}
+			}
+		} else {
+			check(0, n)
+			for _, w := range []uint64{1, 3, 16} {
+				check(0, w)
+				check(n-w, n)
+			}
+			if n > 256 {
+				check(255, 257)
+			}
+		}
+	}
+}
+
+func TestLargeRangeVectors(t *testing.T) {
+	raw, err := os.ReadFile("../../spec/testvectors/bridge/ranges.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var v struct {
+		Leaf  common.Hash
+		Cases []struct {
+			N, Start, Width uint64
+			Root            common.Hash
+			Aux             []common.Hash
+		}
+	}
+	if err = json.Unmarshal(raw, &v); err != nil || len(v.Cases) == 0 {
+		t.Fatal(err)
+	}
+	for _, c := range v.Cases {
+		row := make([]common.Hash, c.Width)
+		for i := range row {
+			row[i] = v.Leaf
+		}
+		if !VerifyRange(c.Root, c.N, c.Start, row, c.Aux) || VerifyRange(c.Root, c.N, c.Start, row, append(c.Aux, common.Hash{})) || len(c.Aux) > 0 && VerifyRange(c.Root, c.N, c.Start, row, c.Aux[1:]) {
+			t.Fatal(c.N, c.Start, c.Width)
 		}
 	}
 }

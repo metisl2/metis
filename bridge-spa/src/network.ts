@@ -1,9 +1,7 @@
 import type { RefundAnchor } from "@metisl2/sdk/refund";
 import {
   createPublicClient,
-  erc20Abi,
   http,
-  isAddressEqual,
   parseAbi,
   type Address,
   type Hex,
@@ -12,7 +10,9 @@ import {
 } from "viem";
 import {
   assetRouteABI,
-  isNativePrincipal,
+  legacyERC20Kind,
+  outboxABI,
+  supportsAssetDirection,
   type Direction,
   type WalletMessage,
 } from "@metisl2/sdk/wallet";
@@ -33,12 +33,15 @@ export function connectPair(pair: Pair, direction: Direction) {
   };
 }
 export type Route = ReturnType<typeof connectPair>;
-export async function verifyNetwork(client: PublicClient, net: Network) {
+export async function matchesNetwork(client: PublicClient, net: Network) {
   const [id, genesis] = await Promise.all([
     client.getChainId(),
-    client.getBlock({ blockNumber: 0n }),
+    client.getBlock({ blockNumber: BigInt(net.genesisHeight) }),
   ]);
-  if (id !== net.chainId || genesis.hash !== net.genesisHash)
+  return id === net.chainId && genesis.hash === net.genesisHash;
+}
+export async function verifyNetwork(client: PublicClient, net: Network) {
+  if (!(await matchesNetwork(client, net)))
     throw Error("RPC network identity mismatch: " + net.name);
 }
 export async function verifyRoute(route: Route) {
@@ -48,40 +51,45 @@ export async function verifyRoute(route: Route) {
   ]);
 }
 const routeAbi = parseAbi([
-  "function refundPaid(bytes32 messageID) view returns (bool)",
   "function callerAddress(bytes32 sourceDomain,address sourceSender) view returns (address)",
 ]);
-export async function inspectAsset(pair: Pair, r: Route, asset: Asset) {
+export type AssetMapping = Awaited<ReturnType<typeof inspectAsset>>;
+export async function inspectAsset(
+  r: {
+    inbound: boolean;
+    from: Pick<Network, "registry">;
+    to: Pick<Network, "registry">;
+    source: PublicClient;
+    target: PublicClient;
+  },
+  asset: Pick<Asset, "mappingCommitment">,
+) {
+  async function route(client: PublicClient, address: Address) {
+    return client.readContract({
+      abi: assetRouteABI,
+      address,
+      functionName: "route",
+      args: [asset.mappingCommitment],
+      blockHash: (await client.getBlock()).hash,
+      requireCanonical: true,
+    });
+  }
   const [local, remote] = await Promise.all([
-    r.source.readContract({
-      abi: assetRouteABI,
-      address: r.from.registry,
-      functionName: "route",
-      args: [asset.assetId, asset.version],
-    }),
-    r.target.readContract({
-      abi: assetRouteABI,
-      address: r.to.registry,
-      functionName: "route",
-      args: [asset.assetId, asset.version],
-    }),
+    route(r.source, r.from.registry),
+    route(r.target, r.to.registry),
   ]);
   if (
-    local.commitment !== remote.commitment ||
-    !isAddressEqual(local.l1Escrow, pair.escrow) ||
-    !(local.directions & (r.inbound ? 1 : 2))
+    local.some((v, i) => v !== remote[i]) ||
+    !supportsAssetDirection(local[2], local[5], r.inbound ? "e2m" : "m2e")
   )
     throw Error("Asset route mismatch");
-  const native = isNativePrincipal(r.inbound ? "e2m" : "m2e", local.assetType);
-  const decimals = native
-    ? 18
-    : await r.source.readContract({
-        abi: erc20Abi,
-        address: local.token,
-        functionName: "decimals",
-      });
-  return { decimals, commitment: local.commitment };
+  return {
+    decimals: local[3],
+    commitment: asset.mappingCommitment,
+    legacyToken: local[2] === legacyERC20Kind ? local[1] : undefined,
+  };
 }
+
 export function targetCaller(r: Route, domain: Hex, account: Address) {
   return r.target.readContract({
     abi: routeAbi,
@@ -91,44 +99,54 @@ export function targetCaller(r: Route, domain: Hex, account: Address) {
   });
 }
 
-export const paid = (r: Route, id: Hex, blockHash?: Hash) =>
-  r.source.readContract({
-    address: r.from.dispatcher,
-    abi: routeAbi,
-    functionName: "refundPaid",
+export const paid = async (r: Route, id: Hash, blockHash?: Hash) =>
+  (await r.source.readContract({
+    address: r.from.outbox,
+    abi: outboxABI,
+    functionName: "debit",
     args: [id],
-    ...(blockHash ? { blockHash, requireCanonical: true } : {}),
-  });
-export async function withdrawal(p: Pair, r: Route, m: WalletMessage) {
-  const instance = r.from.instance;
-  if (instance.domain !== m.sourceDomain) throw Error("Unknown source domain");
-  const capacity = BigInt(instance.capacity);
-  const { bridgeTreeID, discoverStaticExecution } = await import("@metisl2/sdk/static-execution");
-  const plan = await discoverStaticExecution(
-    new URL(p.mirror),
-    r.target,
-    {
-      ...p.proof,
-      dispatcher: p.l1.dispatcher,
-      chainId: p.l1.chainId,
-      genesisHash: p.l1.genesisHash,
+    blockHash: blockHash ?? (await r.source.getBlock()).hash,
+    requireCanonical: true,
+  })) === 2;
+
+export async function delivery(
+  p: Pair,
+  r: Route,
+  m: WalletMessage,
+  account: Address | undefined,
+  gasFloor: bigint,
+  cancel: boolean,
+) {
+  const { prepareExecution, prepareCancellation } = await import("@metisl2/sdk/delivery");
+  const route = {
+    source: r.source,
+    target: r.target,
+    direction: r.inbound ? ("e2m" as const) : ("m2e" as const),
+    domain: r.from.instance.domain,
+    capacity: BigInt(r.from.instance.capacity),
+    fromBlock: BigInt(r.from.fromBlock),
+    outbox: r.from.outbox,
+    dispatcher: r.to.dispatcher,
+    settlement: p.proof.settlement,
+    l1Origin: p.l1Origin,
+    static: {
+      mirrors: [new URL(p.mirror)],
+      route: {
+        ...p.proof,
+        dispatcher: p.l1.dispatcher,
+        chainId: p.l1.chainId,
+        genesisHash: p.l1.genesisHash,
+      },
     },
-    {
-      tree: bridgeTreeID({
-        sourceDomain: m.sourceDomain,
-        outboxInstanceId: instance.id,
-        epochCapacity: capacity,
-        bridgeVersion: instance.bridgeVersion,
-      }),
-      nonce: m.sourceNonce,
-      epoch: m.sourceNonce / capacity,
-      expectedMessageID: m.messageID,
-      requireGenericSuccess: m.kind === "generic",
-    },
-  );
-  return { tx: plan.transactions[0] };
+  };
+  if (cancel) {
+    if (!account) throw Error("Connect wallet to cancel");
+    return prepareCancellation(route, m, { account });
+  }
+  return prepareExecution(route, m, { account, gasFloor });
 }
-export async function refund(p: Pair, r: Route, id: Hex, anchor?: RefundAnchor) {
+
+export async function refund(p: Pair, r: Route, m: WalletMessage, anchor?: RefundAnchor) {
   const { prepareRefund } = await import("@metisl2/sdk/refund");
   return prepareRefund(
     {
@@ -142,9 +160,9 @@ export async function refund(p: Pair, r: Route, id: Hex, anchor?: RefundAnchor) 
       settlement: p.proof.settlement,
       l1Origin: p.l1Origin,
       sourceFromBlock: BigInt(r.from.fromBlock),
-      targetFromBlock: BigInt(r.to.fromBlock),
+      original: m,
     },
-    id,
+    m.messageID,
     anchor,
   );
 }

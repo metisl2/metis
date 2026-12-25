@@ -9,12 +9,12 @@ export function description(err: unknown, t: Translate) {
       (e) => typeof e === "object" && e !== null && "data" in e && typeof e.data === "string",
     );
     if (raw && "data" in raw) {
-      if (raw.data === toFunctionSelector("GenericTargetFailed()"))
+      if (raw.data === toFunctionSelector("CallFailed()"))
         return t(
           "The target call would fail. This delivery can be retried.",
           "目标调用预计失败，消息仍可重试。",
         );
-      if (raw.data === toFunctionSelector("GenericNotDelivered()"))
+      if (raw.data === toFunctionSelector("InvalidDelivery()"))
         return t(
           "The message is waiting or already terminal. Refresh its status.",
           "消息正在等待或已到达终态，请刷新状态。",

@@ -48,13 +48,15 @@
     "SourceChainID": 761001,
     "SourceFinalTimestamp": 1798091377,
     "ToolCommit": "8c4faa6cc955b39f56189df893afdda2f93443da",
-    "TargetExecutionGenesisRoot": "0xa4fa488575af569b18c3c72b98807d957d283f1e878316fc19396dc2c2c198db",
-    "StateDeltaReceipt": "0x6fe2abd1ccac208d8b3dc0c9dacd5a6a148e11872ca3aab1389c358d7c8abd34",
+    "TargetExecutionGenesisRoot": "0xa6a98f4d9457ddb5d1b40dfb0002d8cdc1a3bd77afd2839dc3d27fa1c38c1953",
+    "StateDeltaReceipt": "0xe7987169b1de453233c0a0502edc95bcdfc50fd1dba9f6fabca3f0072e22bfe8",
     "ApprovedMappings": "0x0000000000000000000000000000000000000000000000000000000000000000",
     "WrappedMetisCodeHash": "0xcea5a3b6288194aea4394940c1c8078185ab163d286655da2f9b391eeb37a5b3"
   },
   "GenericBridge": {
-    "Owner": "0x1eff47bc3a10a45d4b230b5d10e37751fe6aa718",
+    "RegistryOwner": "0x1eff47bc3a10a45d4b230b5d10e37751fe6aa718",
+    "OutboxOwner": "0xe57bfe9f44b819898f47bf37e5af72a0783e1141",
+    "DispatcherOwner": "0xe1ab8145f7e55dc933d51a18c793f901a3a0b276",
     "L1METISToken": "0x0000000000000000000000000000000000007890",
     "L1ChainID": 754157,
     "Settlement": {
@@ -70,6 +72,10 @@
       "CodeHash": "0x0000000000000000000000000000000000000000000000000000000000001111"
     },
     "Escrow": {
+      "Account": "0x0000000000000000000000000000000000001234",
+      "CodeHash": "0x0000000000000000000000000000000000000000000000000000000000001111"
+    },
+    "Registry": {
       "Account": "0x0000000000000000000000000000000000001234",
       "CodeHash": "0x0000000000000000000000000000000000000000000000000000000000001111"
     },
@@ -124,7 +130,6 @@
   "KeyRevealDAFeeWei": "0x77000",
   "TreasuryOwner": "0xe1ab8145f7e55dc933d51a18c793f901a3a0b276",
   "OperationsVaultOwner": "0xe57bfe9f44b819898f47bf37e5af72a0783e1141",
-  "FeeLedgerOwner": "0xf1f6619b38a98d6de0800f1defc0a6399eb6d30c",
   "Economics": {
     "SlashBPS": 50,
     "FixedRewardGwei": 1,

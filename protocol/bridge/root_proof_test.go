@@ -13,14 +13,14 @@ import (
 
 func TestRootAuthenticationResponse(t *testing.T) {
 	digest := crypto.Keccak256Hash([]byte("first proof"))
-	hit := append(common.LeftPadBytes([]byte{1}, 32), digest[:]...)
+	hit := digest[:]
 	if ok, got, err := DecodeRootAuthentication(hit); err != nil || !ok || got != digest {
 		t.Fatal("wrong first proof", ok, got, err)
 	}
-	if ok, _, err := DecodeRootAuthentication(make([]byte, 64)); err != nil || ok {
+	if ok, _, err := DecodeRootAuthentication(make([]byte, 32)); err != nil || ok {
 		t.Fatal("wrong cache miss", ok, err)
 	}
-	for _, raw := range [][]byte{hit[:63], append(hit, 0), append(common.LeftPadBytes([]byte{2}, 32), digest[:]...), append([]byte{1}, hit[1:]...)} {
+	for _, raw := range [][]byte{hit[:31], append(hit, 0), append(common.LeftPadBytes([]byte{2}, 32), digest[:]...)} {
 		if _, _, err := DecodeRootAuthentication(raw); err == nil {
 			t.Fatalf("accepted malformed cache response %x", raw)
 		}
@@ -28,42 +28,54 @@ func TestRootAuthenticationResponse(t *testing.T) {
 }
 
 func TestRootProofVector(t *testing.T) {
-	raw, err := os.ReadFile("../../spec/testvectors/executor/root-proof.json")
+	raw, err := os.ReadFile("../../spec/testvectors/bridge/openings.json")
 	if err != nil {
 		t.Fatal(err)
 	}
-	var vectors []struct {
-		Height                         uint64
-		AcceptedID, Digest, EvidenceID common.Hash
-		Encoded                        hexutil.Bytes
+	var f struct {
+		StateRoot, Source, Root, OriginID, AcceptedID common.Hash
+		Exact, Historical, Applied                    hexutil.Bytes
+		Hub                                           struct {
+			Who               common.Address
+			Code              common.Hash
+			Account           []hexutil.Bytes
+			Paths, Compressed [][]hexutil.Bytes
+		}
 	}
-	if err = json.Unmarshal(raw, &vectors); err != nil {
+	if err = json.Unmarshal(raw, &f); err != nil {
 		t.Fatal(err)
 	}
-	if len(vectors) != 2 || len(vectors[0].Encoded) != 320 {
-		t.Fatal("expected direct and historical tuple fixtures")
-	}
-	for _, v := range vectors {
-		p, err := DecodeRootProof(v.Encoded)
-		if err != nil || p.AcceptedID != v.AcceptedID || p.Height != v.Height {
-			t.Fatal("invalid tuple", err)
+	for _, v := range []hexutil.Bytes{f.Exact, f.Historical} {
+		p, err := DecodeRootProof(v)
+		if err != nil || p.AcceptedID != f.AcceptedID || p.Height != 17 {
+			t.Fatal(p, err)
 		}
-		if len(p.OutboxAccount) > 0 && (!bytes.Equal(p.Tree.Count[0], []byte{0xab}) || !bytes.Equal(p.Tree.Root[0], []byte{0xab, 0xcd, 0xef})) {
-			t.Fatal("incorrect tree order")
-		}
-		if crypto.Keccak256Hash(v.Encoded) != v.Digest || crypto.Keccak256Hash(crypto.Keccak256([]byte("METIS_ROOT_EVIDENCE_V1")), v.Digest[:]) != v.EvidenceID {
-			t.Fatal("proof digest or domain mismatch")
-		}
-		for _, envelopes := range [][]hexutil.Bytes{{{1}}, {{1}, {2}}} {
-			data, err := p.ExecutionCalldata(RootIdentity{}, envelopes, nil)
-			if err != nil || len(data) < 4 {
-				t.Fatal("Dispatcher calldata", err)
-			}
-		}
-		for _, bad := range [][]byte{v.Encoded[32:], append(bytes.Clone(v.Encoded), 0)} {
+		for _, bad := range [][]byte{v[32:], append(bytes.Clone(v), 0)} {
 			if _, err := DecodeRootProof(bad); err == nil {
-				t.Fatal("accepted flattened or noncanonical tuple")
+				t.Fatal("accepted invalid proof")
 			}
 		}
 	}
+	h := f.Hub
+	account, header, tail := ABIByteSlices(h.Account), ABIByteSlices(h.Paths[0]), ABIByteSlices(h.Compressed[1])
+	wire, err := AppliedProof(f.OriginID, account, header, tail)
+	if err != nil || !bytes.Equal(wire, f.Applied) {
+		t.Fatal("applied proof", err)
+	}
+	r := RootIdentity{SourceDomain: f.Source, BridgeVersion: 1, EpochCapacity: 3, EpochCount: 3, RootGlobalCount: 3, Root: f.Root}
+	check := func(proof OutboxOpening, want bool) {
+		t.Helper()
+		g, err := VerifyOutboxOpening(f.StateRoot, h.Who, h.Code, r, proof)
+		if (err == nil) != want || want && g != 4 {
+			t.Fatal("unexpected opening", g, err)
+		}
+	}
+	valid := OutboxOpening{account, header, tail}
+	check(valid, true)
+	check(OutboxOpening{account, header, ABIByteSlices(h.Paths[1])}, false)
+	check(OutboxOpening{account, header, nil}, false)
+	check(OutboxOpening{account, header, append(tail, header[0])}, false)
+	r.EpochCount = 2
+	r.RootGlobalCount = 2
+	check(valid, false)
 }

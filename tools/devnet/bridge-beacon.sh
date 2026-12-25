@@ -9,17 +9,28 @@ head_root() {
     jq -er 'select(.execution_optimistic==false and .data.canonical).data.root'
 }
 
+# Late votes can advance Lighthouse finality across a pause before its
+# archive catches up. Prysm then cannot replay the prior checkpoint.
+# Use the first half of a minimal epoch and an envelope without sidecars.
+pause_candidate() {
+  local decision
+  decision=$(curl -fsS --max-time 5 "$bn0/eth/v2/beacon/blocks/$1" |
+    jq -er --argjson slots "$epoch_slots" '
+      select(.version=="gloas").data.message |
+      (.slot | tonumber) as $slot |
+      (.body.signed_execution_payload_bid.message.blob_kzg_commitments | arrays | length) as $blobs |
+      if ($slot % $slots) * 2 < $slots and $blobs == 0 then "ready" else "wait" end') || return 1
+  [[ $decision == ready ]] || return 2
+}
+
 save_tip() {
-  local root other blobs
+  local root other
   root=$(head_root "$bn0") || return 1
   other=$(head_root "$bn1") || return 1
   [[ $root == "$other" ]] || return 1
-  # Only a planned pause may need to rebroadcast an envelope on restart.
-  # Wait for an empty block so the saved envelope needs no blob sidecars.
+  # A final proposal can arrive between the precheck and stopping both signers.
   if [[ $action == capture ]]; then
-    blobs=$(curl -fsS --max-time 5 "$bn0/eth/v2/beacon/blocks/$root" |
-      jq -er 'select(.version=="gloas").data.message.body.signed_execution_payload_bid.message.blob_kzg_commitments | arrays | length') || return 1
-    if ((blobs)); then return 2; fi
+    pause_candidate "$root" || return $?
   fi
   curl -fsS --max-time 5 "$bn0/eth/v1/beacon/execution_payload_envelopes/$root" |
     jq -e --arg root "$root" --arg mode "$action" '
@@ -55,18 +66,25 @@ if [[ $action == capture ]]; then
   source tools/l1/committee.sh
   check_committee shutdown
   for ((attempt=0;attempt<12;attempt++)); do
+    # Wait while both validators can still propose and attest.
+    pause_candidate head || {
+      status=$?
+      if ((status != 2)); then exit 1; fi
+      sleep "$slot_seconds"
+      continue
+    }
     docker stop "${validators[@]}" >/dev/null
     for ((i=0;i<45;i++)); do
       if save_tip; then exit 0; else status=$?; fi
       if ((status == 2)); then break; fi
       sleep 1
     done
-    # Resume only to produce a blob-free block, never on an API outage.
+    # Resume only for a new candidate, never on an API outage.
     if ((status != 2 || attempt == 11)); then break; fi
     docker start "${validators[@]}" >/dev/null
     sleep 4
   done
-  echo 'Timed out waiting for both reference chains to agree on an executed Gloas head' >&2; exit 1
+  echo 'Timed out waiting for a common, executed, blob-free Gloas head early in the epoch' >&2; exit 1
 fi
 [[ $action == restore ]]
 bn=$3

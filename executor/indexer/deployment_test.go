@@ -29,10 +29,10 @@ func TestGovernedBridgeProxy(t *testing.T) {
 		t.Fatal(err)
 	}
 	route := genesis.BridgeDeployment{Account: common.Address{1}, CodeHash: common.Hash{2}}
-	treeSlot, rootSlot := hubKeys(id)
+	treeSlot, rootSlot := hubKeys(id, 0)
 	const capacity = 3
 	var frontier imt.Frontier
-	empty := frontier.Root(0, common.Hash{})
+	empty := frontier.Root(0)
 	account := checkpoint.OpenedAccount{CodeHash: route.CodeHash, Words: map[common.Hash]common.Hash{
 		treeSlot: common.BigToHash(big.NewInt(capacity)), rootSlot: empty,
 	}}

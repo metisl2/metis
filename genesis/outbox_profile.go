@@ -2,12 +2,24 @@ package genesis
 
 import (
 	"errors"
+	"math/big"
 
 	"github.com/ethereum/go-ethereum/common"
 
 	"github.com/metisl2/metis/l1source/checkpoint"
 	"github.com/metisl2/metis/protocol/bridge"
 )
+
+// BridgeProfile returns the approved deployments and source parameters.
+// The caller receives an independent fee value, including for a zero-price bridge.
+func (i *Image) BridgeProfile() (GenericBridge, bool) {
+	if i.manifest.GenericBridge == nil {
+		return GenericBridge{}, false
+	}
+	b := *i.manifest.GenericBridge
+	b.FixedFeeWei = new(big.Int).Set(b.FixedFeeWei)
+	return b, true
+}
 
 // OutboxProfile returns the source identity and capacity deployed by this Genesis.
 func (i *Image) OutboxProfile() (bridge.SourceDomain, uint64, bool) {

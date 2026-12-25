@@ -1,18 +1,19 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
-import { encodeAbiParameters, encodeEventTopics, zeroAddress, zeroHash } from "viem";
-import { messageAppended } from "@metisl2/sdk/wallet";
+import { zeroAddress, zeroHash } from "viem";
+
 import { executionSummary, messageStatus } from "./bridge-message.mjs";
 
-test("the deposit summary separates failed executions from successful deliveries", () => {
+test("the deposit summary separates asset cancellations from successful deliveries", () => {
   const logs = [1, 1, 1, 1, 2].map((status, i) => ({
-    args: { messageID: i, status },
+    eventName: status === 1 ? "MessageExecuted" : "AssetCancelled",
+    args: { messageId: i, reason: status },
     transactionHash: zeroHash,
   }));
   assert.deepEqual(executionSummary(logs), {
     succeeded: 4,
-    failed: 1,
+    cancelled: 1,
     lastMessage: 4,
     lastStatus: 2,
     transaction: zeroHash,
@@ -31,31 +32,23 @@ for (const v of vectors) {
       transactionHash: zeroHash,
       blockNumber: 7n,
       address: net.outbox,
-      topics: encodeEventTopics({
-        abi: [messageAppended],
-        eventName: "MessageAppended",
-        args: {
-          messageID: v.messageID,
-          sourceDomain: v.sourceDomain,
-          sourceNonce: BigInt(v.message.sourceNonce),
-        },
-      }),
-      data: encodeAbiParameters([{ type: "bytes" }], [v.canonical]),
+      ...v.event,
     };
+
     const source = {
       getBlockNumber: async () => log.blockNumber,
       getLogs: async () => [log],
       getTransactionReceipt: async () => ({ status: "success", logs: [log] }),
     };
-    let cutoff = BigInt(v.message.sourceNonce);
+    let cutoff = 0n;
     const target = {
       getBlockNumber: source.getBlockNumber,
       getLogs: async () => [],
       getBlock: async () => ({ hash: zeroHash }),
       async readContract({ functionName }) {
         if (functionName === "latest") return { blockNumber: log.blockNumber };
-        if (functionName === "messageStatus") return 3;
-        if (functionName === "retirementCutoff") return cutoff;
+        if (functionName === "result") return [4, 0n];
+        if (functionName === "receiveRoute") return cutoff ? [2, cutoff] : [1, 0n];
         throw Error("unexpected read " + functionName);
       },
     };
@@ -68,7 +61,7 @@ for (const v of vectors) {
         0n,
       );
     assert.equal((await read()).stage, "message-disabled");
-    cutoff++;
+    cutoff = BigInt(v.message.sourceNonce) + 1n;
     const result = await read();
     assert.equal(result.retirement, true);
     assert.equal(result.stage, inbound ? "waiting-for-retirement" : "waiting-for-settlement");

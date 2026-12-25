@@ -22,8 +22,8 @@ import (
 )
 
 func TestBridgeDispatcherLayout(t *testing.T) {
-	for _, name := range []string{"L1BridgeDispatcher", "L2BridgeDispatcher", "LegacyL2BridgeDispatcher"} {
-		file := strings.TrimPrefix(name, "Legacy") + ".sol"
+	for _, name := range []string{"L1BridgeDispatcher", "L2BridgeDispatcher"} {
+		file := name + ".sol"
 		artifact, err := jsonfile.Read[struct {
 			StorageLayout struct {
 				Storage []struct{ Label, Slot string }
@@ -36,14 +36,14 @@ func TestBridgeDispatcherLayout(t *testing.T) {
 		for _, field := range artifact.StorageLayout.Storage {
 			slots[field.Label] = field.Slot
 		}
-		if slots["messageStatus"] != "0" {
+		if slots["result"] != "0" || slots["receiveRoute"] != "1" || slots["genericPrepared"] != "2" || slots["authenticatedRoots"] != "3" || slots["paused"] != "4" {
 			t.Fatalf("%s status layout %v", name, slots)
 		}
 		if name == "L1BridgeDispatcher" {
-			if slots["outboxCodeHash"] != "10" {
+			if slots["outboxCodeHash"] != "5" {
 				t.Fatal(name, slots)
 			}
-		} else if slots["settlement"] != "11" || slots["sourceHub"] != "15" {
+		} else if slots["sourceHub"] != "5" {
 			t.Fatal(name, slots)
 		}
 	}
@@ -54,7 +54,7 @@ func TestBridgeOutboxLayout(t *testing.T) {
 		Slot   string
 		Offset int
 	}
-	for _, name := range []string{"L1BridgeHub", "L2Outbox", "LegacyL2Outbox"} {
+	for _, name := range []string{"L1BridgeHub", "L2Outbox"} {
 		artifact, err := jsonfile.Read[struct {
 			StorageLayout struct {
 				Storage []struct {
@@ -62,17 +62,23 @@ func TestBridgeOutboxLayout(t *testing.T) {
 					location
 				}
 			}
-		}](filepath.Join("../contracts/out", strings.TrimPrefix(name, "Legacy")+".sol", name+".json"))
+		}](filepath.Join("../contracts/out", name+".sol", name+".json"))
 		if err != nil {
 			t.Fatal(err)
 		}
-		want := map[string]location{"sendingPaused": {"2", 0}, "feeVersion": {"2", 1}, "maxTargetGas": {"2", 9}, "maxDataBytes": {"2", 17}, "baseFee": {"3", 0}}
+		want := map[string]location{
+			"trees": {"0", 0}, "sendRoute": {"1", 0}, "genericEnabled": {"2", 0}, "debit": {"3", 0},
+			"paused": {"4", 0}, "feeVersion": {"4", 1}, "maxTargetGas": {"4", 9}, "maxDataBytes": {"4", 17},
+		}
 		if name == "L1BridgeHub" {
-			want["receiverCodeHash"] = location{"6", 0}
-			want["assetServiceGasUnits"] = location{"7", 0}
+			want["baseFee"] = location{"6", 0}
+			want["assetFee"] = location{"9", 0}
+			want["receiverCodeHash"] = location{"5", 0}
 		} else {
-			want["settlement"] = location{"8", 0}
-			want["receiver"] = location{"12", 0}
+			want["settlement"] = location{"5", 0}
+			want["receiver"] = location{"9", 0}
+			want["bootstrap"] = location{"11", 0}
+			want["fixedFee"] = location{"12", 0}
 		}
 		for _, field := range artifact.StorageLayout.Storage {
 			if expected, ok := want[field.Label]; ok && field.location == expected {
@@ -95,12 +101,12 @@ func TestGenericBridgeGenesis(t *testing.T) {
 	route := BridgeDeployment{common.HexToAddress("0x1234"), common.HexToHash("0x1111")}
 	bridge := &GenericBridge{
 		L1METISToken: common.HexToAddress("0x7890"), L1ChainID: authority.Chain.ChainID.Uint64(),
-		Settlement: route, Hub: route, Receiver: route, Escrow: route, HistoryRegistry: route, HistoryInstance: common.Hash{7}, HistoryVersion: 1, SettlementInstance: common.HexToHash("0x44"),
+		Settlement: route, Hub: route, Receiver: route, Escrow: route, Registry: route, HistoryRegistry: route, HistoryInstance: common.Hash{7}, HistoryVersion: 1, SettlementInstance: common.HexToHash("0x44"),
 		L1BridgeVersion: 1, L2BridgeVersion: 1, L1OutboxInstanceID: common.HexToHash("0x66"), L2OutboxInstanceID: common.HexToHash("0x77"),
 		EpochCapacity: 300, MaxTargetGas: 100000, MaxDataBytes: 4096, FixedFeeWei: new(big.Int).Lsh(big.NewInt(1), 200),
 	}
 	path := writeManifest(t, func(m *Manifest) {
-		bridge.Owner = m.HubOwner
+		bridge.RegistryOwner, bridge.DispatcherOwner, bridge.OutboxOwner = m.HubOwner, m.TreasuryOwner, m.OperationsVaultOwner
 		m.GenericBridge = bridge
 	})
 	network := freshNetwork(t, path)
@@ -129,6 +135,15 @@ func TestGenericBridgeGenesis(t *testing.T) {
 	}
 	if i.FrozenExecution().OutboxDomain == (common.Hash{}) {
 		t.Fatal("missing EndBlock domain")
+	}
+
+	profile, ok := i.BridgeProfile()
+	if !ok || profile.Registry != bridge.Registry || profile.Escrow != bridge.Escrow {
+		t.Fatal("approved bridge profile differs")
+	}
+	profile.FixedFeeWei.SetUint64(0)
+	if i.manifest.GenericBridge.FixedFeeWei.Cmp(bridge.FixedFeeWei) != 0 {
+		t.Fatal("exposed mutable fee configuration")
 	}
 
 	t.Run("fixed Accepted Outbox", func(t *testing.T) { checkAcceptedOutbox(t, i) })
@@ -160,9 +175,15 @@ func TestGenericBridgeGenesis(t *testing.T) {
 		name, message string
 		mutate        func(*GenericBridge)
 	}{
+		{"missing Registry owner", "invalid Generic bridge manifest", func(b *GenericBridge) { b.RegistryOwner = common.Address{} }},
+		{"missing Dispatcher owner", "invalid Generic bridge manifest", func(b *GenericBridge) { b.DispatcherOwner = common.Address{} }},
+		{"missing Outbox owner", "invalid Generic bridge manifest", func(b *GenericBridge) { b.OutboxOwner = common.Address{} }},
+		{"missing Registry proxy", "missing historical bridge deployment", func(b *GenericBridge) { b.Registry = BridgeDeployment{} }},
+		{"wrong Registry proxy", "assetDomain() differs", func(b *GenericBridge) { b.Registry.Account[0] ^= 1 }},
+		{"wrong Registry owner", "owner() differs", func(b *GenericBridge) { b.RegistryOwner = b.OutboxOwner }},
 		{"target gas", "Generic limits differ", func(b *GenericBridge) { b.MaxTargetGas++ }},
 		{"data bytes", "Generic limits differ", func(b *GenericBridge) { b.MaxDataBytes = 0 }},
-		{"fee", "baseFee() differs", func(b *GenericBridge) { b.FixedFeeWei = big.NewInt(14) }},
+		{"fee", "fixedFee() differs", func(b *GenericBridge) { b.FixedFeeWei = big.NewInt(14) }},
 		{"proxy address", "receiver differs", func(b *GenericBridge) { b.Receiver.Account[0] ^= 1 }},
 		{"proxy code", "receiver differs", func(b *GenericBridge) { b.Receiver.CodeHash[0] ^= 1 }},
 		{"source Hub", "source Hub differs", func(b *GenericBridge) { b.Hub.CodeHash[0] ^= 1 }},
@@ -191,7 +212,7 @@ func TestGenericBridgeGenesis(t *testing.T) {
 				}
 			}
 			mixed, err := BuildApproved(network, "")
-			if err == nil && test.name == "fee" {
+			if err == nil {
 				err = mixed.Install(t.TempDir())
 			}
 			if err == nil || !strings.Contains(err.Error(), test.message) {

@@ -5,8 +5,6 @@ pragma solidity 0.8.39;
 library GasEnvelope {
     /// @notice The available gas cannot deliver the requested budget while retaining the reserve.
     error InsufficientCallGas();
-    /// @notice The protocol Caller failed or returned an invalid ABI boolean.
-    error InvalidCallerResult();
 
     // Amsterdam cold access to both the target and its EIP-7702 implementation.
     uint256 internal constant COLD_ACCOUNT_GAS = 3000;
@@ -40,29 +38,5 @@ library GasEnvelope {
             }
             success := call(targetGas, target, 0, input, data.length, 0, 0)
         }
-    }
-
-    /// @notice The protocol Caller must successfully return exactly one ABI boolean.
-    /// @param caller Protocol Caller address.
-    /// @param input ABI-encoded Caller invocation.
-    /// @param callerGas Requested gas for the Caller.
-    /// @param reserve Gas reserved for the calling frame.
-    /// @return success Boolean returned by the protocol Caller.
-    function callCaller(address caller, bytes calldata input, uint64 callerGas, uint64 reserve)
-        internal
-        returns (bool success)
-    {
-        require(callExact(caller, input, callerGas, reserve), InvalidCallerResult());
-        uint256 size;
-        uint256 result = 0;
-        assembly ("memory-safe") {
-            size := returndatasize()
-            if eq(size, 32) {
-                returndatacopy(0, 0, 32)
-                result := mload(0)
-            }
-        }
-        require(size == 32 && result <= 1, InvalidCallerResult());
-        return result == 1;
     }
 }

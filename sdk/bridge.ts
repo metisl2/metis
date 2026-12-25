@@ -4,6 +4,7 @@ import {
   keccak256,
   parseAbiParameters,
   stringToHex,
+  zeroHash,
   type Address,
   type Hash,
   type Hex,
@@ -12,10 +13,8 @@ import {
 const descriptorType = parseAbiParameters(
   "(uint256 sourceChainId, bytes32 sourceNetworkInstanceId, uint256 targetChainId, bytes32 targetNetworkInstanceId, bytes32 outboxInstanceId, uint32 bridgeVersion, uint8 direction)",
 )[0];
-const feeType = parseAbiParameters(
-  "(uint64 feeVersion, uint256 amountWei, uint64 canonicalMessageBytes, uint64 serviceGasUnits)",
-)[0];
-export const actionType = parseAbiParameters("(address target, bytes data, uint64 targetGasLimit)");
+export const actionType = parseAbiParameters("address target,bytes data,uint64 targetGas");
+
 const hashType = { type: "bytes32" } as const;
 const bytesType = { type: "bytes" } as const;
 const addressType = { type: "address" } as const;
@@ -24,13 +23,18 @@ const kindType = { type: "uint8" } as const;
 export const bridgeStatus = {
   none: 0,
   succeeded: 1,
-  failed: 2,
-  disabled: 3,
+  cancelledByRecipient: 2,
+  cancelledByRetirement: 3,
+  disabled: 4,
 } as const;
 export type MessageStatus = (typeof bridgeStatus)[keyof typeof bridgeStatus];
 
 export function isTerminal(status: MessageStatus) {
-  return status === bridgeStatus.succeeded || status === bridgeStatus.failed;
+  return (
+    status === bridgeStatus.succeeded ||
+    status === bridgeStatus.cancelledByRecipient ||
+    status === bridgeStatus.cancelledByRetirement
+  );
 }
 
 export function messageStatusSlot(messageID: Hash) {
@@ -41,11 +45,9 @@ export const bridgeVersionV1 = 1;
 export const assetKind = 1;
 export const genericKind = 2;
 export const assetType = parseAbiParameters(
-  "(bytes32 assetId, uint32 mappingVersion, uint8 direction, uint256 amount, address recipient, address refundRecipient)",
+  "bytes32 mappingCommitment,uint256 amount,address recipient,address refundRecipient",
 );
-const envelopeType = [
-  { type: "tuple", components: [hashType, nonceType, addressType, kindType, feeType, bytesType] },
-] as const;
+export const envelopeType = [addressType, kindType, bytesType] as const;
 
 export interface BridgeSource {
   sourceChainId: bigint;
@@ -59,7 +61,6 @@ export interface BridgeSource {
 
 export interface RootIdentity {
   sourceDomain: Hash;
-  outboxInstanceId: Hash;
   bridgeVersion: number;
   epochCapacity: bigint;
   epoch: bigint;
@@ -68,10 +69,6 @@ export interface RootIdentity {
   rootGlobalCount: bigint;
   root: Hash;
 }
-
-export const rootIdentityType = parseAbiParameters(
-  "(bytes32 sourceDomain, bytes32 outboxInstanceId, uint32 bridgeVersion, uint64 epochCapacity, uint64 epoch, uint64 epochStartNonce, uint64 epochCount, uint64 rootGlobalCount, bytes32 root)",
-)[0];
 
 export function validateRootIdentity(r: RootIdentity) {
   if (r.bridgeVersion !== bridgeVersionV1) throw Error("unsupported bridge version");
@@ -89,20 +86,26 @@ export function validateRootIdentity(r: RootIdentity) {
 export function bridgeRootIdentityID(identity: RootIdentity) {
   validateRootIdentity(identity);
   return keccak256(
-    encodeAbiParameters([hashType, rootIdentityType], [tag("ROOT_IDENTITY"), identity]),
+    encodeAbiParameters(
+      [hashType, hashType, nonceType, nonceType, hashType],
+      [
+        tag("ROOT_IDENTITY"),
+        identity.sourceDomain,
+        identity.epochCapacity,
+        identity.rootGlobalCount,
+        identity.root,
+      ],
+    ),
   );
 }
 
 interface SourceMessage {
   sourceNonce: bigint;
   sourceSender: Address;
-  feeVersion: bigint;
-  amountWei: bigint;
 }
 
 export interface AssetMessage extends SourceMessage {
-  assetId: Hash;
-  mappingVersion: number;
+  mappingCommitment: Hash;
   amount: bigint;
   recipient: Address;
   refundRecipient: Address;
@@ -111,14 +114,12 @@ export interface AssetMessage extends SourceMessage {
 export interface GenericMessage extends SourceMessage {
   target: Address;
   data: Hex;
-  targetGasLimit: bigint;
+  targetGas: bigint;
 }
 
 const tag = (name: string) => keccak256(stringToHex("METIS_" + name + "_V1"));
 const domainTag = tag("SOURCE_DOMAIN");
-const payloadTag = tag("MESSAGE_PAYLOAD");
 const idTag = tag("MESSAGE_ID");
-const leafTag = tag("IMT_LEAF");
 const keyTag = tag("SOURCE_KEY");
 
 export function bridgeSourceDomain(source: BridgeSource) {
@@ -127,113 +128,65 @@ export function bridgeSourceDomain(source: BridgeSource) {
   return keccak256(encodeAbiParameters([hashType, descriptorType], [domainTag, source]));
 }
 
-export function genericCommitments(source: BridgeSource, message: GenericMessage) {
+export function genericCommitments(source: BridgeSource, m: GenericMessage) {
   return commitments(
     source,
-    message,
+    m,
     genericKind,
-    encodeAbiParameters(actionType, [message]),
-    message.targetGasLimit,
+    encodeAbiParameters(actionType, [m.target, m.data, m.targetGas]),
   );
 }
-
-export function assetCommitments(
-  source: BridgeSource,
-  message: AssetMessage,
-  serviceGasUnits: bigint,
-) {
-  if (source.direction === 1 && serviceGasUnits !== 0n) throw Error("invalid fixed fee units");
-  const payload = encodeAbiParameters(assetType, [{ ...message, direction: source.direction }]);
-  return commitments(source, message, assetKind, payload, serviceGasUnits);
+export function assetCommitments(source: BridgeSource, m: AssetMessage) {
+  return commitments(
+    source,
+    m,
+    assetKind,
+    encodeAbiParameters(assetType, [m.mappingCommitment, m.amount, m.recipient, m.refundRecipient]),
+  );
 }
-
-function commitments(
-  source: BridgeSource,
-  message: SourceMessage,
-  kind: number,
-  payload: Hex,
-  gasUnits: bigint,
-) {
+function commitments(source: BridgeSource, m: SourceMessage, kind: number, payload: Hex) {
   const sourceDomain = bridgeSourceDomain(source);
-  const fee = {
-    feeVersion: message.feeVersion,
-    amountWei: message.amountWei,
-    canonicalMessageBytes: 0n,
-    serviceGasUnits: source.direction === 0 ? gasUnits : 0n,
-  };
-  const encode = () =>
-    encodeAbiParameters(envelopeType, [
-      [sourceDomain, message.sourceNonce, message.sourceSender, kind, fee, payload],
-    ]);
-  if (source.direction === 0) fee.canonicalMessageBytes = BigInt((encode().length - 2) / 2);
-  const canonical = encode();
-  const messageID = messageIdentity(
-    sourceDomain,
-    message.sourceNonce,
-    message.sourceSender,
-    kind,
-    fee,
-    payload,
-  );
-  const leaf = bridgeLeaf(canonical);
+  const canonical = encodeAbiParameters(envelopeType, [m.sourceSender, kind, payload]);
+  const messageID = bridgeMessageID(sourceDomain, m.sourceNonce, canonical);
   const sourceKey = keccak256(
-    encodeAbiParameters(
-      [hashType, hashType, addressType],
-      [keyTag, sourceDomain, message.sourceSender],
-    ),
+    encodeAbiParameters([hashType, hashType, addressType], [keyTag, sourceDomain, m.sourceSender]),
   );
-  return { sourceDomain, canonical, messageID, leaf, sourceKey };
+  return { sourceDomain, canonical, messageID, leaf: messageID, sourceKey };
 }
 
 export function bridgeEnvelope(raw: Hex) {
-  const [envelope] = decodeAbiParameters(envelopeType, raw);
-  if (encodeAbiParameters(envelopeType, [envelope]) !== raw)
-    throw Error("noncanonical bridge Envelope");
-  return envelope;
+  const decoded = decodeAbiParameters(envelopeType, raw);
+  const [sender, kind, payload] = decoded;
+  if (encodeAbiParameters(envelopeType, decoded) !== raw.toLowerCase() || !BigInt(sender))
+    throw Error("invalid bridge envelope");
+  if (kind === assetKind) {
+    const asset = decodeAbiParameters(assetType, payload);
+    if (encodeAbiParameters(assetType, asset) !== payload || asset.some((x) => !BigInt(x)))
+      throw Error("invalid asset payload");
+  } else if (kind === genericKind) {
+    const call = decodeAbiParameters(actionType, payload);
+    if (encodeAbiParameters(actionType, call) !== payload || !BigInt(call[0]) || !call[2])
+      throw Error("invalid generic payload");
+  } else throw Error("unsupported message type");
+  return decoded;
 }
-
-export function bridgeMessageID(raw: Hex) {
-  return messageIdentity(...bridgeEnvelope(raw));
+export function bridgeMessageID(domain: Hash, nonce: bigint, raw: Hex) {
+  return messageIdentity(domain, nonce, ...bridgeEnvelope(raw));
 }
-
-/** Derive the message ID from the fields of a decoded canonical envelope. */
 export function messageIdentity(
-  sourceDomain: Hash,
+  domain: Hash,
   nonce: bigint,
   sender: Address,
   kind: number,
-  fee: {
-    feeVersion: bigint;
-    amountWei: bigint;
-    canonicalMessageBytes: bigint;
-    serviceGasUnits: bigint;
-  },
   payload: Hex,
 ) {
-  const payloadHash = keccak256(
-    encodeAbiParameters(
-      [hashType, addressType, feeType, bytesType],
-      [payloadTag, sender, fee, payload],
-    ),
-  );
   return keccak256(
     encodeAbiParameters(
-      [hashType, hashType, nonceType, kindType, hashType],
-      [idTag, sourceDomain, nonce, kind, payloadHash],
+      [hashType, hashType, nonceType, addressType, kindType, bytesType],
+      [idTag, domain, nonce, sender, kind, payload],
     ),
   );
 }
-
-/** Source storage namespace for a single Genesis-approved Outbox instance. */
-export function bridgeTreeSlot(sourceDomain: Hash): Hash {
-  return keccak256(
-    encodeAbiParameters(
-      [hashType, hashType],
-      [keccak256(stringToHex("METIS_OUTBOX_TREE_V1")), sourceDomain],
-    ),
-  );
-}
-
-export function bridgeLeaf(canonical: Hex): Hash {
-  return keccak256(encodeAbiParameters([hashType, bytesType], [leafTag, canonical]));
+export function bridgeTreeSlot(domain: Hash) {
+  return keccak256(encodeAbiParameters([hashType, hashType], [domain, zeroHash]));
 }

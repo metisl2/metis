@@ -176,6 +176,7 @@ func checkNonzeroRPC(t *testing.T, image *genesis.Image) {
 		present     bool
 	}{
 		{"eth_getBlockByNumber", "earliest", true}, {"eth_getBlockByNumber", "latest", true},
+		{"eth_getBlockByNumber", "0x0", false},
 		{"eth_getBlockByNumber", hexutil.EncodeUint64(g), true}, {"eth_getBlockByNumber", hexutil.EncodeUint64(g - 1), false},
 		{"eth_getBlockByNumber", hexutil.EncodeUint64(g + 1), false}, {"eth_getBlockByHash", image.Commitments.ExecutionBlockHash.Hex(), true},
 		{"eth_getBlockByHash", (common.Hash{}).Hex(), false},
@@ -374,8 +375,8 @@ func TestHistoricalAppliedOrigin(t *testing.T) {
 			}
 		case 4:
 			frozen := img.FrozenExecution()
-			if len(calls.Calls) != 2 || calls.Calls[0].To != frozen.Origin || calls.Calls[0].ExecutionGas != 99_352 ||
-				calls.Calls[0].StateGas != 587520 || calls.Calls[1].To != frozen.Hub {
+			if len(calls.Calls) != 2 || calls.Calls[0].To != frozen.Origin || calls.Calls[0].ExecutionGas != 87_657 ||
+				calls.Calls[0].StateGas != 587_520 || calls.Calls[1].To != frozen.Hub {
 				t.Fatal("wrong parent projection or Hub call", calls)
 			}
 		}

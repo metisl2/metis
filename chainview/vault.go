@@ -20,7 +20,6 @@ import (
 )
 
 var (
-	bridgeFeeCollected    = crypto.Keccak256Hash([]byte("BridgeFeeCollected(bytes32,uint256)"))
 	treasuryWithdrawal    = crypto.Keccak256Hash([]byte("Withdrawal(address,uint256)"))
 	operationsWithdrawal  = crypto.Keccak256Hash([]byte("Withdrawal(address,address,uint256)"))
 	rewardDeposit         = crypto.Keccak256Hash([]byte("RewardPoolDeposit(uint64,uint64)"))
@@ -223,25 +222,27 @@ func classifyVaultReceipts(domain bridge.SourceDomain, enabled bool, flows *exec
 
 func classifyVaultLogs(domain bridge.SourceDomain, enabled bool, flows *execution.VaultFlows, logs []*types.Log) error {
 	treasury, vault := genesis.FeeVaultAddresses()
-	// _collectFee precedes each append. An EpochSealed log can intervene.
-	var pending *types.Log
+	var last uint64
+	var appended bool
 	for _, l := range logs {
 		if len(l.Topics) == 0 {
 			continue
 		}
 		switch {
-		case l.Address == genesis.OutboxAddress() && l.Topics[0] == bridgeFeeCollected:
-			if !enabled || pending != nil || len(l.Topics) != 2 || len(l.Data) != 32 {
-				return errors.New("invalid bridge fee collection")
-			}
-			pending = l
 		case l.Address == genesis.OutboxAddress() && l.Topics[0] == bridge.MessageAppendedID:
-			amount, err := matchedBridgeFee(domain, pending, l)
+			if !enabled {
+				return errors.New("unexpected bridge append")
+			}
+			env, _, _, err := bridge.DecodeAppendLog(domain, l.Topics, l.Data)
 			if err != nil {
 				return err
 			}
-			flows.OperationsVault.BridgeFees.Add(&flows.OperationsVault.BridgeFees, amount)
-			pending = nil
+			if appended && env.SourceNonce != last+1 {
+				return errors.New("nonconsecutive vault bridge append")
+			}
+			appended, last = true, env.SourceNonce
+			flows.OperationsVault.BridgeFees.Add(&flows.OperationsVault.BridgeFees, env.FeeAmount)
+
 		case l.Address == genesis.RequestHubAddress() && l.Topics[0] == keyRevealFeeSubmitted:
 			if len(l.Topics) != 4 || len(l.Data) != 64 {
 				return errors.New("invalid key reveal fee submission log")
@@ -260,24 +261,7 @@ func classifyVaultLogs(domain bridge.SourceDomain, enabled bool, flows *executio
 			flows.Treasury.RewardDeposits.Add(&flows.Treasury.RewardDeposits, amount.Mul(amount, big.NewInt(params.GWei)))
 		}
 	}
-	if pending != nil {
-		return errors.New("bridge fee without append")
-	}
 	return nil
-}
-
-func matchedBridgeFee(domain bridge.SourceDomain, payment, appended *types.Log) (*big.Int, error) {
-	if payment == nil {
-		return nil, errors.New("missing matching bridge fee")
-	}
-	env, ids, _, err := bridge.DecodeAppendLog(domain, appended.Topics, appended.Data)
-	if err != nil {
-		return nil, err
-	}
-	if ids.MessageID != payment.Topics[1] || env.SourceFee.AmountWei.Cmp(new(big.Int).SetBytes(payment.Data)) != 0 {
-		return nil, errors.New("bridge fee differs from appended envelope")
-	}
-	return env.SourceFee.AmountWei, nil
 }
 
 func recordWithdrawal(flow *execution.VaultFlow, log *types.Log, topics int) error {

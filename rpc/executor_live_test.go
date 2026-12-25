@@ -74,7 +74,7 @@ func executorDelivery(t *testing.T, work, url string, n *metisnode.Node, img *ge
 		t.Fatal(err)
 	}
 	number := uint64(origin.BlockNumber)
-	_, domain, _, ok := img.HubProfile()
+	_, domain, capacity, ok := img.HubProfile()
 	if !ok {
 		t.Fatal("missing historical Ethereum hub")
 	}
@@ -133,7 +133,7 @@ func executorDelivery(t *testing.T, work, url string, n *metisnode.Node, img *ge
 	cfg := scheduler.Configuration{MaxRetrySeconds: 60, ReserveDirectory: filepath.Join(work, "reserve-incidents"), DailyBudgetWei: big.NewInt(2e18), MinBalanceWei: new(big.Int),
 		RPC: url, JournalRoot: filepath.Join(work, prefix+"nonce"), DispatcherArtifact: "contracts/out/L2BridgeDispatcher.sol/L2BridgeDispatcher.json",
 		Domain: txmanager.Domain{GenesisHeight: manifest.ExecutionGenesisHeight, Genesis: img.Commitments.ExecutionBlockHash, ChainID: img.Execution.Config.ChainID, Sender: sender, FirstNonce: first},
-		Source: domain, Dispatcher: dispatcher, FeeLedger: addresses.L2FeeLedger, DispatcherCodeHash: crypto.Keccak256Hash(code), ProtocolVersion: version,
+		Source: domain, Dispatcher: dispatcher, EpochCapacity: capacity, DispatcherCodeHash: crypto.Keccak256Hash(code), ProtocolVersion: version,
 		KeystoreFile: keyFile, PasswordFile: password, Indexed: &scheduler.IndexConfig{Network: filepath.Join(work, "source"), Contracts: "contracts/out", EthereumRPC: reference.ExecutionURL, BeaconURL: reference.BeaconURL, Directory: indexDir, Queue: filepath.Join(work, "executor-schedule"), ScanLimit: 8, RetrySeconds: 1},
 	}
 	permit := scheduler.Permission{CumulativeBudgetWei: big.NewInt(2e18), AcceptUnboundedDA: true, Indexed: true, Authorization: common.HexToHash("0x01"), Expires: time.Now().Add(time.Hour), MaxNetworkFeeWei: big.NewInt(1e18), FeeCapWei: big.NewInt(2000000000), TipCapWei: big.NewInt(1), GasLimit: 8000000}
@@ -195,7 +195,7 @@ func executorDelivery(t *testing.T, work, url string, n *metisnode.Node, img *ge
 	if err != nil {
 		t.Fatal(err)
 	}
-	// The independent duplicate is a contract negative: it cannot earn twice.
+	// The independent duplicate is a contract negative: it cannot duplicate the business outcome.
 	tx := ready[0]
 	second, err := types.SignNewTx(key, types.LatestSignerForChainID(tx.ChainId()), &types.DynamicFeeTx{ChainID: tx.ChainId(), Nonce: first + 1, Gas: tx.Gas(), GasFeeCap: tx.GasFeeCap(), GasTipCap: tx.GasTipCap(), To: tx.To(), Data: tx.Data()})
 	if err != nil {
@@ -226,12 +226,10 @@ func executorDelivery(t *testing.T, work, url string, n *metisnode.Node, img *ge
 			t.Fatal("expected a mixed multi-range batch", err)
 		}
 		part := batch.Ranges[0]
-		if part.StartNonce != 0 || len(part.Envelopes) != 1 {
+		if part.StartNonce != 0 || len(part.Messages) != 1 {
 			t.Fatal("expected a single asset in the first epoch")
 		}
-		root := batch.Roots[part.RootIndex]
-		part.RootIndex = 0
-		data, err = api.Pack(method.Name, bridge.ExecutionBatch{Roots: []bridge.RootInput{root}, Ranges: []bridge.MessageRange{part}})
+		data, err = api.Pack(method.Name, []bridge.MessageRange{part}, batch.GasFloor, batch.RequireAll)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -301,7 +299,6 @@ func checkExecutorDelivery(t *testing.T, work, url string) {
 	var expectedRemaining []uint64
 	expectedCount := 1
 	mixed := os.Getenv("METIS_BRIDGE_MIXED") == "1"
-	var genericFee string
 	switch os.Getenv("METIS_BRIDGE_STEP") {
 	case "asset-retirement-delivery":
 		sourceNonce = 1
@@ -317,13 +314,11 @@ func checkExecutorDelivery(t *testing.T, work, url string) {
 		}
 	default:
 		source, err := jsonfile.Read[struct {
-			Fee                   string
 			Waiting, Batch, Multi bool
 		}](filepath.Join(work, "l1-send.json"))
 		if err != nil {
 			t.Fatal(err)
 		}
-		genericFee = source.Fee
 		if source.Multi {
 			expectedCount = 3
 		} else if source.Batch {
@@ -359,7 +354,6 @@ func checkExecutorDelivery(t *testing.T, work, url string) {
 	if len(r.Intent.Messages) != expectedCount {
 		t.Fatalf("expected %d messages in the same transaction, got %v", expectedCount, r.Intent.Messages)
 	}
-	total := new(big.Int)
 	var results []scheduler.Settlement
 	for i, id := range r.Intent.Messages {
 		nonce := sourceNonce + uint64(i)
@@ -370,7 +364,7 @@ func checkExecutorDelivery(t *testing.T, work, url string) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		envelope, commitments, err := bridge.DecodeAppended(cfg.Source, raw)
+		envelope, commitments, err := bridge.DecodeAppended(cfg.Source, nonce, raw)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -380,29 +374,22 @@ func checkExecutorDelivery(t *testing.T, work, url string) {
 		}
 		want := bridge.StatusSucceeded
 		if retired {
-			want = bridge.StatusFailed
+			want = bridge.StatusCancelledByRetirement
 		}
 		if mixed && !retired && ((i == 0 && envelope.MessageType != bridge.AssetTransferKind) || (i > 0 && envelope.MessageType != bridge.GenericCallKind)) {
 			t.Fatal("mixed execution needs one asset and one Generic")
 		}
-		if i == 1 && !mixed || i == 2 && mixed {
-			want = bridge.StatusFailed
-		}
-		wantEarned := envelope.SourceFee.AmountWei.String()
+		attributed := want
 		if mixed && !retired && i == 0 {
-			wantEarned = "0"
+			attributed = bridge.StatusNone
 		}
-		if settled.Message != commitments.MessageID || settled.Message != id || settled.Status != want || settled.EarnedWei != wantEarned || settled.ExecutionFeeWei != r.Included.ExecutionFee.String() || settled.DAFeeWei == "0" {
+		if settled.Message != commitments.MessageID || settled.Message != id || settled.Status != want || settled.Attributed != attributed || settled.ExecutionFeeWei != r.Included.ExecutionFee.String() || settled.DAFeeWei == "0" {
 			t.Fatal("wrong per-message outcome or fees", settled)
 		}
 		if retired {
-			checkRetiredPrincipal(t, work, client, cfg, raw, r)
+			checkRetiredPrincipal(t, work, client, cfg, nonce, raw, r)
 		}
-		total.Add(total, envelope.SourceFee.AmountWei)
 		results = append(results, settled)
-	}
-	if genericFee != "" && total.String() != genericFee {
-		t.Fatal("aggregate ledger accrual differs from source escrow", total, genericFee)
 	}
 	if expectedCount > 1 {
 		data, err := json.Marshal(results)
@@ -425,9 +412,9 @@ func checkExecutorDelivery(t *testing.T, work, url string) {
 
 // Exercise both workers in one process while the proof worker's source rejects
 // reads. The caller checks the independent transaction in the real public pool.
-func checkRetiredPrincipal(t *testing.T, work string, c *ethclient.Client, cfg scheduler.Configuration, raw []byte, r txmanager.Record) {
+func checkRetiredPrincipal(t *testing.T, work string, c *ethclient.Client, cfg scheduler.Configuration, nonce uint64, raw []byte, r txmanager.Record) {
 	t.Helper()
-	_, asset, _, err := bridge.DecodeAsset(cfg.Source, raw)
+	_, asset, _, err := bridge.DecodeAsset(cfg.Source, nonce, raw)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -463,15 +450,18 @@ func checkRetiredPrincipal(t *testing.T, work string, c *ethclient.Client, cfg s
 	if err != nil {
 		t.Fatal(err)
 	}
-	created := crypto.Keccak256Hash([]byte("RefundEntitlementCreated(bytes32,(bytes32,bytes32,bytes32,uint32,uint256,address,bytes32,bytes32))"))
 	found := 0
 	for _, event := range receipt.Logs {
-		if event.Address == cfg.Dispatcher && len(event.Topics) == 2 && event.Topics[0] == created && event.Topics[1] == r.Intent.Messages[0] {
+		if event.Address == cfg.Dispatcher && len(event.Topics) == 2 && event.Topics[0] == bridge.CancelledEvent && event.Topics[1] == r.Intent.Messages[0] {
+			outcome, err := bridge.DecodeOutcome(event.Topics[0], event.Data)
+			if err != nil || outcome.Code != bridge.StatusCancelledByRetirement || outcome.Cutoff <= nonce {
+				t.Fatal("invalid retirement cancellation", outcome, err)
+			}
 			found++
 		}
 	}
 	if found != 1 {
-		t.Fatal("expected exactly one retired-message refund entitlement", found)
+		t.Fatal("expected exactly one retirement cancellation", found)
 	}
 }
 

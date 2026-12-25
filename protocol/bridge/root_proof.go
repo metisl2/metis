@@ -7,26 +7,18 @@ import (
 	"github.com/ethereum/go-ethereum/accounts/abi"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
-
-	"github.com/metisl2/metis/internal/abimethod"
 )
 
-var authenticatedRootsSelector = abimethod.Selector("authenticatedRoots(bytes32)")
-
-// RootAuthenticationCall reads a complete RootIdentityID on either Dispatcher.
-func RootAuthenticationCall(id common.Hash) []byte {
-	return append(authenticatedRootsSelector[:], id[:]...)
-}
-
-// DecodeRootAuthentication decodes the canonical (bool, bytes32) cache entry.
 func DecodeRootAuthentication(raw []byte) (bool, common.Hash, error) {
-	if len(raw) != 2*common.HashLength || !bytes.Equal(raw[:31], make([]byte, 31)) || raw[31] > 1 {
-		return false, common.Hash{}, errors.New("invalid Dispatcher root cache response")
+	if len(raw) != common.HashLength {
+		return false, common.Hash{}, errors.New("invalid root proof digest")
 	}
-	return raw[31] == 1, common.Hash(raw[32:]), nil
+	h := common.Hash(raw)
+	return h != (common.Hash{}), h, nil
 }
 
-// RootProof is the single dynamic tuple supplied to L1BridgeDispatcher.
+// RootProof opens the specified Ethereum Settlement endpoint.
+
 type RootProof struct {
 	Height        uint64
 	AcceptedID    common.Hash
@@ -35,37 +27,49 @@ type RootProof struct {
 }
 type TreeProof struct{ Count, Root [][]byte }
 
-var rootProofABI = abi.Arguments{{Type: abiType("tuple",
-	field("height", "uint64"), field("acceptedID", "bytes32"), field("outboxAccount", "bytes[]"),
-	abi.ArgumentMarshaling{Name: "tree", Type: "tuple", Components: []abi.ArgumentMarshaling{{Name: "count", Type: "bytes[]"}, {Name: "root", Type: "bytes[]"}}},
-)}}
+var path = abi.Argument{Type: abiType("bytes[]")}
+var historicalArgs = abi.Arguments{nonceArg, word, path, path, path}
 
-func (p RootProof) EncodeABI() ([]byte, error) { return rootProofABI.Pack(p) }
+func (p RootProof) EncodeABI() ([]byte, error) {
+	if p.Height == 0 || p.AcceptedID == (common.Hash{}) {
+		return nil, errors.New("missing accepted endpoint")
+	}
+	if len(p.OutboxAccount) == 0 {
+		if len(p.Tree.Count)+len(p.Tree.Root) != 0 {
+			return nil, errors.New("extra storage paths")
+		}
+		return historicalArgs[:2].Pack(p.Height, p.AcceptedID)
+	}
+	if len(p.Tree.Count) == 0 {
+		return nil, errors.New("missing header proof")
+	}
+	return historicalArgs.Pack(p.Height, p.AcceptedID, p.OutboxAccount, p.Tree.Count, p.Tree.Root)
+}
+func AppliedProof(origin common.Hash, account, header, tail [][]byte) ([]byte, error) {
+	if origin == (common.Hash{}) || len(account) == 0 || len(header) == 0 {
+		return nil, errors.New("missing applied proof")
+	}
+	return (abi.Arguments{word, path, path, path}).Pack(origin, account, header, tail)
+}
 func DecodeRootProof(raw []byte) (RootProof, error) {
-	values, err := rootProofABI.Unpack(raw)
+	args := historicalArgs
+	if len(raw) == 64 {
+		args = args[:2]
+	}
+	v, err := unpack(args, raw)
 	if err != nil {
 		return RootProof{}, err
 	}
-	p := *abi.ConvertType(values[0], new(RootProof)).(*RootProof)
+	p := RootProof{Height: v[0].(uint64), AcceptedID: v[1].([32]byte)}
+	if len(args) > 2 {
+		p.OutboxAccount = v[2].([][]byte)
+		p.Tree = TreeProof{v[3].([][]byte), v[4].([][]byte)}
+	}
 	canonical, err := p.EncodeABI()
-	if err != nil || !bytes.Equal(raw, canonical) {
-		return RootProof{}, errors.New("noncanonical RootProof")
+	if err != nil || !bytes.Equal(canonical, raw) {
+		return RootProof{}, errors.New("invalid root proof")
 	}
 	return p, nil
-}
-
-// ExecuteMessagesMethod is shared by both Dispatchers. The bytes for a
-// previously uncached root depend on the direction of the message.
-func ExecuteMessagesMethod() abi.Method {
-	roots := abi.ArgumentMarshaling{Name: "roots", Type: "tuple[]", Components: []abi.ArgumentMarshaling{
-		{Name: "identity", Type: "tuple", Components: rootFields},
-		field("authenticationEvidence", "bytes"),
-	}}
-	ranges := abi.ArgumentMarshaling{Name: "ranges", Type: "tuple[]", Components: []abi.ArgumentMarshaling{
-		field("rootIndex", "uint32"), field("startNonce", "uint64"), field("envelopes", "bytes[]"), field("auxiliaryHashes", "bytes32[]"),
-	}}
-	args := abi.Arguments{{Type: abiType("tuple", roots, ranges)}}
-	return abi.NewMethod("executeMessages", "executeMessages", abi.Function, "nonpayable", false, false, args, nil)
 }
 
 // ABIByteSlices adapts RPC hex values to the concrete bytes[] type
@@ -76,28 +80,6 @@ func ABIByteSlices(values []hexutil.Bytes) [][]byte {
 		out[i] = b
 	}
 	return out
-}
-
-// ExecutionCalldata builds the direct Ethereum Dispatcher entry point.
-func (p RootProof) ExecutionCalldata(root RootIdentity, envelopes []hexutil.Bytes, aux []common.Hash) ([]byte, error) {
-	if len(envelopes) == 1 {
-		return p.single("execute", root, envelopes[0], aux)
-	}
-	if len(envelopes) == 0 {
-		return nil, errors.New("invalid message range")
-	}
-	args := abi.Arguments{rootArgs[1], rootProofABI[0], {Type: abiType("bytes[]")}, {Type: abiType("bytes32[]")}}
-	return encodeDelivery("executeRange", args, root, p, ABIByteSlices(envelopes), aux)
-}
-
-// ProtectedGenericCalldata selects the atomic Generic entry point on Ethereum.
-func (p RootProof) ProtectedGenericCalldata(root RootIdentity, canonical hexutil.Bytes, aux []common.Hash) ([]byte, error) {
-	return p.single("executeGenericOrRevert", root, canonical, aux)
-}
-
-func (p RootProof) single(name string, root RootIdentity, envelope hexutil.Bytes, aux []common.Hash) ([]byte, error) {
-	args := abi.Arguments{rootArgs[1], rootProofABI[0], rawBytes, {Type: abiType("bytes32[]")}}
-	return encodeDelivery(name, args, root, p, []byte(envelope), aux)
 }
 
 func encodeDelivery(name string, args abi.Arguments, values ...any) ([]byte, error) {

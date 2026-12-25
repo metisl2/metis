@@ -1,4 +1,4 @@
-// Capture the two submitted ordinary transactions and their applied origins for offline replay.
+// Recover the exact first root proof and the bootstrapping transaction from a fresh chain.
 import { bridgeRootIdentityID } from "@metisl2/sdk/bridge";
 import assert from "node:assert/strict";
 import {
@@ -6,6 +6,8 @@ import {
   decodeAbiParameters,
   decodeFunctionData,
   encodeFunctionData,
+  keccak256,
+  parseAbiParameters,
 } from "viem";
 
 export async function cacheVector(
@@ -18,51 +20,43 @@ export async function cacheVector(
   direct,
   hubUpgrade,
 ) {
-  const address = system.L2BridgeDispatcher,
-    receiver = abi("L2BridgeDispatcher"),
+  const receiver = abi("L2BridgeDispatcher"),
     originABI = abi("L1Origin");
-  const transaction = async (eventName) => {
-    const logs = await client.getContractEvents({
-      address,
-      abi: receiver,
-      eventName,
-      fromBlock: 0n,
-      strict: true,
-    });
-    if (new Set(logs.map((log) => log.transactionHash)).size !== 1)
-      throw Error("expected one transaction for " + eventName);
-    return (await client.getTransaction({ hash: logs[0].transactionHash })).input;
-  };
-  const enable = await transaction("ReceivePrepared"),
-    execute = await transaction("MessageExecuted");
+  const logs = (address, abi, eventName) =>
+    client.getContractEvents({ address, abi, eventName, fromBlock: 0n, strict: true });
   const {
-    args: [, start],
-  } = decodeFunctionData({ abi: receiver, data: enable });
+    args: [[one]],
+  } = decodeFunctionData({ abi: receiver, data: direct });
+  assert.equal(one.rootProof, "0x");
+  const roots = await logs(system.L2BridgeDispatcher, receiver, "RootAuthenticated");
+  const matching = roots.filter((e) => e.args.rootCount === one.rootCount);
+  assert.equal(matching.length, 1);
+  const [
+    {
+      args: { root, proofHash },
+      transactionHash,
+    },
+  ] = matching;
+  const execute = (await client.getTransaction({ hash: transactionHash })).input;
   const {
-    args: [directIdentity, , envelope, aux],
-  } = decodeFunctionData({
-    abi: receiver,
-    data: direct,
-  });
-  const call = decodeFunctionData({ abi: receiver, data: execute });
-  let [identity, proof] = call.args;
-  if (call.functionName === "executeMessages") {
-    const batch = call.args[0];
-    const id = bridgeRootIdentityID(directIdentity);
-    const root = batch.roots.find((entry) => bridgeRootIdentityID(entry.identity) === id);
-    assert(root, "selected message root missing from executed batch");
-    identity = root.identity;
-    [proof] = decodeAbiParameters(
-      [receiver.find((entry) => entry.name === "execute").inputs[1]],
-      root.authenticationEvidence,
-    );
-  }
-  assert.deepEqual(directIdentity, identity);
+    functionName,
+    args: [ranges],
+  } = decodeFunctionData({ abi: receiver, data: execute });
+  assert.equal(functionName, "executeMessages");
+  const part = ranges.find(
+    (r) => r.rootCount === one.rootCount && keccak256(r.rootProof) === proofHash,
+  );
+  assert(part, "proof bytes missing from original transaction");
+  const [originID] = decodeAbiParameters(parseAbiParameters("bytes32"), part.rootProof);
+  const bootstrap = await logs(system.L2Outbox, abi("L2Outbox"), "BootstrapVerified");
+  assert.equal(bootstrap.length, 1);
+  const enable = (await client.getTransaction({ hash: bootstrap[0].transactionHash })).input;
   const single = encodeFunctionData({
     abi: receiver,
-    functionName: "execute",
-    args: [identity, proof, envelope, aux],
+    functionName: "executeMessages",
+    args: [[{ ...one, rootProof: part.rootProof }], 0n, false],
   });
+  await client.call({ to: system.L2BridgeDispatcher, data: single });
   const applied = async (id) => {
     const origin = await client.readContract({
       address: system.L1Origin,
@@ -70,10 +64,10 @@ export async function cacheVector(
       functionName: "getOrigin",
       args: [id],
     });
-    if (id === proof.originIdentity)
+    if (id === originID)
       assert(
         origin.blockNumber >= BigInt(hubUpgrade.number),
-        "first delivery must prove the upgraded Hub",
+        "delivery must prove the upgraded Hub",
       );
     return encodeAbiParameters(originABI.find((f) => f.name === "getOrigin").outputs, [origin]);
   };
@@ -87,23 +81,35 @@ export async function cacheVector(
     b.L1BridgeVersion,
     0,
   ];
-  const binding = (x) => [x.Account, x.CodeHash];
   const deployment = encodeAbiParameters(receiver.find((f) => f.type === "constructor").inputs, [
-    b.Owner,
+    b.DispatcherOwner,
     domain,
-    0,
-    [binding(b.Settlement), manifest.Instance, b.SettlementInstance],
-    binding(bridge.Hub),
+    [bridge.Hub.Account, bridge.Hub.CodeHash],
     b.EpochCapacity,
+    bridge.l1Escrow,
   ]);
+  const epochCapacity = BigInt(b.EpochCapacity),
+    epoch = one.startNonce / epochCapacity,
+    epochStartNonce = epoch * epochCapacity;
+  const identity = {
+    sourceDomain: bridge.outboxInstances.e2m.domain,
+    bridgeVersion: b.L1BridgeVersion,
+    epochCapacity,
+    epoch,
+    epochStartNonce,
+    epochCount: one.rootCount - epochStartNonce,
+    rootGlobalCount: one.rootCount,
+    root,
+  };
   return {
-    rootVector: { identity, id: bridgeRootIdentityID(identity) },
+    rootVector: { identity, id: bridgeRootIdentityID(identity), proofHash },
     chainId: manifest.ChainID,
-    owner: b.Owner,
+    owner: b.DispatcherOwner,
     deployment,
-    initial: await applied(start),
-    origin: await applied(proof.originIdentity),
+    initial: await applied(bootstrap[0].args.originID),
+    origin: await applied(originID),
     enable,
     execute: single,
+    transactionHash,
   };
 }

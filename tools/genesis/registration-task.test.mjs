@@ -206,23 +206,23 @@ test("pending facts and outstanding signatures drive the budget and window alert
 
 test("an independent history reader must observe registration before use", async (t) => {
   const contract = { address: "registry" };
-  let reads = 0;
-  await waitForRegistration(
-    {
-      readContract: async (call) => {
-        assert.deepEqual(call, {
-          ...contract,
-          functionName: "checkpointVersions",
-          args: ["checkpoint"],
-        });
-        return ++reads === 2 ? 2 : 0;
-      },
+  // The proof reader can lose sight of an inclusion after the first
+  // registration check, while fetching the history branch.
+  const versions = [2, 0, 2];
+  const reader = {
+    readContract: async (call) => {
+      assert.deepEqual(call, {
+        ...contract,
+        functionName: "checkpointVersions",
+        args: ["checkpoint"],
+      });
+      return versions.shift();
     },
-    contract,
-    "checkpoint",
-    2,
-  );
-  assert.equal(reads, 2);
+  };
+  assert.equal(await waitForRegistration(reader, contract, "checkpoint", 2), 2);
+  assert.equal(await waitForRegistration(reader, contract, "checkpoint", 2), 2);
+  assert.deepEqual(versions, []);
+
   await assert.rejects(
     waitForRegistration({ readContract: () => 2 }, contract, "old", 1),
     /registered History version mismatch/,

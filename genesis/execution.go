@@ -39,7 +39,7 @@ func disabledPredeploys(m Manifest) []common.Address {
 	if m.GenericBridge != nil {
 		return nil
 	}
-	return []common.Address{a.L2BridgeDispatcher, a.L2Outbox, a.L2NativeReserve, a.L2AssetAdapterRegistry, a.L2CallerFactory}
+	return []common.Address{a.L2BridgeDispatcher, a.L2Outbox, a.L2NativeReserve, a.L2AssetMappingRegistry, a.L2CallerFactory}
 }
 
 func wei(gwei uint64) *big.Int {
@@ -70,7 +70,6 @@ func executionGenesis(m Manifest, o origin, artifacts string) (*core.Genesis, er
 		{"L2DepositEscrow", a.L2DepositEscrow, nil},
 		{"L2Treasury", a.L2Treasury, []any{m.TreasuryOwner}},
 		{"L2OperationsVault", a.L2OperationsVault, []any{m.OperationsVaultOwner}},
-		{"L2FeeLedger", a.L2FeeLedger, []any{m.FeeLedgerOwner}},
 	}
 	db, err := evmstate.New(types.EmptyRootHash, evmstate.NewDatabaseForTesting())
 	if err != nil {
@@ -164,6 +163,9 @@ func deployNativeTransfer(env runtime.Config, artifacts string, alloc types.Gene
 	db.SetNonce(factory, f.Nonce, tracing.NonceChangeGenesis)
 	salt := crypto.Keccak256Hash([]byte(nativeTransferSalt))
 	addr := crypto.CreateAddress2(factory, salt, crypto.Keccak256(artifact.Bytecode.Object))
+	if addr != nativeTransferAddress {
+		return errors.New("NativeTransfer creation code differs from the approved deployment")
+	}
 	if _, exists := alloc[addr]; exists {
 		return errors.New("NativeTransfer collides with Genesis allocation")
 	}
@@ -183,8 +185,8 @@ func construct(env runtime.Config, dir string, s deployment) (types.Account, err
 	db := env.State
 	var a types.Account
 	source := s.name
-	if source == "LegacyL2Outbox" || source == "LegacyL2BridgeDispatcher" {
-		source = strings.TrimPrefix(source, "Legacy")
+	if source == "L2AssetMappingRegistry" || source == "LegacyL2AssetMappingRegistry" {
+		source = strings.Replace(source, "L2", "", 1)
 	}
 	data, err := os.ReadFile(filepath.Join(dir, source+".sol", s.name+".json")) // #nosec G304 -- artifact names are fixed by the predeploy table.
 	if err != nil {
@@ -240,7 +242,7 @@ type compiledContract struct {
 // The solc source-unit identity binds artifacts to the fixed Solidity addresses.
 const addressSourcePath = "contracts/l2/system/SystemAddresses.sol"
 
-var addressSourceHash = common.HexToHash("0x110ba526d0ebb93badca94a0612da0ae523a82e476a37314342da1191876fad1")
+var addressSourceHash = common.HexToHash("0xa47eb6159c04132b536d9f1ff11a326abe3efe70ef3a0089c86f14efa3e8572a")
 
 func readArtifact(data []byte, name string) (compiledContract, error) {
 	var artifact compiledContract

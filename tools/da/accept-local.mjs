@@ -26,7 +26,7 @@ import {
   stringToHex,
   size,
 } from "viem";
-import { mnemonicToAccount } from "viem/accounts";
+import { deployer, prover } from "../bridge/accounts.mjs";
 import { parseArgs } from "node:util";
 const {
   positionals: [work, name, checkpointName = name],
@@ -47,10 +47,6 @@ const chain = defineChain({
 });
 const reader = createPublicClient({ chain, transport: http(el0) });
 const wallet = createWalletClient({ chain, transport: http(el0) });
-const account = (i) =>
-  mnemonicToAccount("test test test test test test test test test test test junk", {
-    addressIndex: i,
-  });
 const abi = (n) => json("contracts/out/" + n + ".sol/" + n + ".json").abi;
 const settlement = { address: route.address, abi: abi("L1Settlement") };
 const { inputs, blobCount } = readVerifiedInputs(work, name, route.network);
@@ -177,26 +173,35 @@ const valuesType = {
 const publicValues = encodeAbiParameters([valuesType], [values]);
 assert.equal(size(publicValues), 896);
 const proof = keccak256(publicValues);
-async function send(contract, signer, functionName, args) {
+async function send(contract, account, functionName, args) {
   const hash = await wallet.writeContract({
     ...contract,
-    account: account(signer),
+    account,
     functionName,
     args,
   });
-  const receipt = await reader.waitForTransactionReceipt({
+  return reader.waitForTransactionReceipt({
     hash,
     pollingInterval: 500,
     timeout: 120000,
   });
+}
+function checkReceipt(receipt, account) {
   assert.equal(receipt.status, "success");
-  return receipt;
+  assert.equal(
+    receipt.from.toLowerCase(),
+    account.address.toLowerCase(),
+    "local settlement signer changed",
+  );
 }
 if (!previous.length)
-  await send({ address: verifier, abi: abi("DevelopmentProofFixtures") }, 0, "pin", [
-    publicValues,
-    proof,
-  ]);
+  checkReceipt(
+    await send({ address: verifier, abi: abi("DevelopmentProofFixtures") }, deployer, "pin", [
+      publicValues,
+      proof,
+    ]),
+    deployer,
+  );
 const claim = {
   batches,
   range,
@@ -207,7 +212,8 @@ const claim = {
 const args = [proofConfigHash, claim, proof];
 const receipt = previous.length
   ? await reader.getTransactionReceipt({ hash: previous[0].transactionHash })
-  : await send(settlement, 1, "acceptRange", args);
+  : await send(settlement, prover, "acceptRange", args);
+checkReceipt(receipt, prover);
 const [acceptance] = parseEventLogs({
   abi: settlement.abi,
   eventName: "RangeAccepted",

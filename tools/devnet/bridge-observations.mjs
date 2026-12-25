@@ -4,14 +4,19 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   createPublicClient,
+  decodeFunctionData,
   erc20Abi,
   http,
   isAddressEqual,
   parseAbi,
   parseEventLogs,
+  toFunctionSelector,
   toHex,
+  zeroHash,
 } from "viem";
 import { bridgeStatus, messageStatusSlot } from "@metisl2/sdk/bridge";
+import { prepareFromHistory } from "@metisl2/sdk/delivery";
+import { contracts, decodeAcceptedOpening, encodeDelivery } from "@metisl2/sdk/static-execution";
 import {
   assetRouteABI,
   isNativePrincipal,
@@ -27,14 +32,14 @@ const save = (name, value) =>
     join(output, name),
     JSON.stringify(value, (_, v) => (typeof v === "bigint" ? v.toString() : v), 2) + "\n",
   );
-const { l1, l2, assets } = read("site/bridge-config.json").pairs[0];
+const { l1, l2, assets, l1Origin, proof } = read("site/bridge-config.json").pairs[0];
 const run = read("browser-transactions.json");
-const { L2FeeLedger } = JSON.parse(readFileSync("spec/protocol/v1.json")).SystemAddresses;
+const { l1Vault } = read("bridge.json");
 const events = parseAbi([
-  "event BridgeFeeCollected(bytes32 indexed messageId, uint256 amountWei)",
-  "event ExecutorFeeAccrued(uint256 amountWei)",
-  "event MessageExecuted(bytes32 indexed messageID, uint8 status)",
+  "event MessageExecuted(bytes32 indexed messageID)",
+  "event AssetCancelled(bytes32 indexed messageID,uint8 reason,uint64 cutoff)",
 ]);
+
 const controls = parseAbi([
   "event MessageDisabled(bytes32 indexed messageID, bool disabled)",
   "event SendingPaused(bool paused)",
@@ -49,7 +54,9 @@ const clients = new Map(
 const receipts = {},
   balances = [],
   checks = [],
+  rehearsals = [],
   inboundFees = {},
+  chargedOnEthereum = {},
   outboundFees = {};
 
 async function receipt(chainId, hash, blockHash) {
@@ -132,37 +139,121 @@ for (const entry of run.messages) {
   const inbound = direction === "e2m";
   const [from, to] = inbound ? [l1, l2] : [l2, l1];
   const source = await receipt(from.chainId, sourceReceipt);
-  const delivery = await receipt(to.chainId, targetReceipt);
+  const target = clients.get(to.chainId);
+  const route = {
+    source: clients.get(from.chainId),
+    target,
+    direction,
+    domain: from.instance.domain,
+    capacity: BigInt(from.instance.capacity),
+    fromBlock: BigInt(from.fromBlock),
+    outbox: from.outbox,
+    dispatcher: to.dispatcher,
+    settlement: proof.settlement,
+    l1Origin,
+  };
+
   const msg = parseBridgeReceipt(source, from.outbox, {
     direction,
     domain: from.instance.domain,
   }).find((m) => m.messageID === messageID);
   assert.equal(msg.envelope, entry.envelope);
+  assert.equal(msg.sourceNonce, BigInt(entry.sourceNonce));
+  if (inbound) chargedOnEthereum[sourceReceipt] = msg.feeAmount;
+  else outboundFees[sourceReceipt] = msg.feeAmount;
+  if (!targetReceipt) {
+    assert(inbound && msg.kind === "generic" && status === bridgeStatus.none);
+    await checkStatus(to, messageID, entry.targetBlock, status);
+    // A missing proof or a paused route must not pass as the failed target call.
+    const expected = toFunctionSelector("CallFailed()");
+    await assert.rejects(
+      prepareFromHistory(route, msg.sourceNonce, {
+        account: run.account,
+        targetBlockHash: entry.targetBlock,
+        expectedMessageID: messageID,
+        requireAll: true,
+      }),
+      (error) => !!error.walk?.((cause) => cause.data === expected),
+    );
+    continue;
+  }
+  const delivery = await receipt(to.chainId, targetReceipt, entry.targetBlock);
+  assert.equal(status, bridgeStatus.succeeded);
   const results = emitted(delivery, to.dispatcher, "MessageExecuted");
   assert.deepEqual(
     results.filter((e) => e.messageID === messageID),
-    [{ messageID, status }],
+    [{ messageID }],
   );
   await checkStatus(to, messageID, delivery.blockHash, status);
 
-  if (inbound) {
-    inboundFees[targetReceipt] = (inboundFees[targetReceipt] ?? 0n) + msg.fee.amountWei;
-  } else {
-    assert.deepEqual(emitted(source, from.outbox, "BridgeFeeCollected"), [
-      { messageId: messageID, amountWei: msg.fee.amountWei },
-    ]);
-    outboundFees[sourceReceipt] = msg.fee.amountWei;
+  // Replay a user's alternatives at the canonical parent of the actual delivery.
+  // Only RPCs are available here. No index, mirror or worker is used to form a call.
+  const targetBlockHash = (await target.getBlock({ blockHash: delivery.blockHash })).parentHash;
+  const historical = { targetBlockHash, expectedMessageID: messageID };
+  let signedRange;
+  if (!inbound) {
+    // Freeze the same Accepted record even if later heights also cover this withdrawal.
+    const signed = await target.getTransaction({ hash: targetReceipt });
+    const call = decodeFunctionData({ abi: contracts, data: signed.input });
+    assert.equal(call.functionName, "executeMessages");
+    const [ranges, floor, strict] = call.args;
+    assert.equal(ranges.length, 1);
+    assert.equal(floor, 0n);
+    assert(strict);
+    [signedRange] = ranges;
+    if (signedRange.rootProof !== "0x") {
+      const { height, acceptedID } = decodeAcceptedOpening(signedRange.rootProof);
+      historical.anchor = { height, acceptedID };
+    }
   }
+  for (const action of msg.kind === "asset" ? ["execute", "cancel"] : ["execute"]) {
+    const options =
+      action === "cancel"
+        ? { cancel: true, account: msg.asset.recipient }
+        : {
+            account: run.account,
+            gasFloor: msg.kind === "generic" ? msg.generic.targetGas * 2n : 0n,
+            requireAll: true,
+          };
+    const { transaction, identity, message } = await prepareFromHistory(route, msg.sourceNonce, {
+      ...historical,
+      ...options,
+    });
+    assert.equal(message.envelope, entry.envelope);
+    assert(isAddressEqual(transaction.to, to.dispatcher));
+    assert.equal(transaction.value, 0n);
+    if (signedRange && action === "execute") {
+      // A different transaction may have authenticated this root since signing.
+      // Only the proof can disappear, and only with a cache entry at this parent.
+      let expected = signedRange;
+      if (signedRange.rootProof !== "0x") {
+        const digest = await target.readContract({
+          address: to.dispatcher,
+          abi: contracts,
+          functionName: "authenticatedRoots",
+          args: [identity.rootGlobalCount, identity.root],
+          blockHash: targetBlockHash,
+          requireCanonical: true,
+        });
+        if (digest !== zeroHash) expected = { ...signedRange, rootProof: "0x" };
+      }
+      assert.equal(transaction.data, encodeDelivery(expected, options));
+    }
+    rehearsals.push({ messageID, targetBlockHash, action, options, identity, transaction });
+  }
+
+  if (inbound) inboundFees[targetReceipt] = (inboundFees[targetReceipt] ?? 0n) + msg.feeAmount;
+
   if (msg.kind !== "asset") continue;
-  const { assetId, mappingVersion, amount, recipient: owner } = msg.asset;
-  const { symbol } = assets.find((a) => a.assetId === assetId);
-  const target = clients.get(to.chainId);
+  const { mappingCommitment, amount, recipient: owner } = msg.asset;
+
+  const { symbol } = assets.find((a) => a.mappingCommitment === mappingCommitment);
   const block = delivery.blockNumber;
-  const { token, assetType } = await target.readContract({
+  const [l1Token, l2Asset, assetType] = await target.readContract({
     address: to.registry,
     abi: assetRouteABI,
     functionName: "route",
-    args: [assetId, mappingVersion],
+    args: [mappingCommitment],
     blockNumber: block,
   });
   // On the destination, the native principal is the reverse route's source currency.
@@ -174,7 +265,7 @@ for (const entry of run.messages) {
           abi: erc20Abi,
           functionName: "balanceOf",
           args: [owner],
-          address: token,
+          address: inbound ? l2Asset : l1Token,
           blockNumber,
         });
   const before = await balance(block - 1n),
@@ -185,7 +276,7 @@ for (const entry of run.messages) {
 // This fresh deployment has one worker. Count each network debit once even for a batch.
 const worker = read("worker.json").Domain.Sender;
 const costs = { execution: 0n, da: 0n };
-for (const [hash, expected] of Object.entries(inboundFees)) {
+for (const hash of Object.keys(inboundFees)) {
   const tx = receipts[hash];
   assert(isAddressEqual(tx.from, worker));
   const execution = tx.gasUsed * tx.effectiveGasPrice;
@@ -193,15 +284,50 @@ for (const [hash, expected] of Object.entries(inboundFees)) {
   assert.equal(execution + da, BigInt(tx.totalNetworkFee));
   costs.execution += execution;
   costs.da += da;
-  const accruals = emitted(tx, L2FeeLedger, "ExecutorFeeAccrued");
-  assert.equal(
-    accruals.reduce((sum, event) => sum + event.amountWei, 0n),
-    expected,
-  );
 }
-const blocks = Object.keys(inboundFees)
-  .map((hash) => receipts[hash].blockNumber)
-  .sort((a, b) => Number(a - b));
+// Earlier wallet sessions may already have paid the Vault. Include undelivered
+// calls, and bound the balance comparison to this session's source receipts.
+const ethereum = clients.get(l1.chainId);
+function feeBlocks(fees) {
+  return Object.keys(fees)
+    .map((hash) => receipts[hash].blockNumber)
+    .sort((a, b) => Number(a - b));
+}
+const chargedBlocks = feeBlocks(chargedOnEthereum);
+const from = chargedBlocks[0] - 1n;
+const through = chargedBlocks.at(-1);
+const before = await ethereum.getBalance({ address: l1Vault, blockNumber: from });
+const after = await ethereum.getBalance({ address: l1Vault, blockNumber: through });
+const total = Object.values(chargedOnEthereum).reduce((a, b) => a + b, 0n);
+assert.equal(after - before, total);
+const vault = { from, through, before, after, total };
+const operations = {};
+const metis = clients.get(l2.chainId);
+for (const [hash, fee] of Object.entries(outboundFees)) {
+  const { blockHash, blockNumber } = receipts[hash];
+  if (!operations[blockHash]) {
+    const summary = await metis.request({
+      method: "metis_getFeeVaults",
+      params: [toHex(blockNumber)],
+    });
+    assert.equal(summary.BlockHash, blockHash);
+    const flow = summary.Flows.OperationsVault;
+    assert.equal(
+      BigInt(flow.Opening) +
+        BigInt(flow.BridgeFees) +
+        BigInt(flow.DAFeeWei) +
+        BigInt(flow.ExternalIn) -
+        BigInt(flow.Withdrawals),
+      BigInt(flow.Closing),
+    );
+    assert.equal(BigInt(summary.OperationsVaultBalanceWei), BigInt(flow.Closing));
+    operations[blockHash] = { flow, fees: 0n };
+  }
+  operations[blockHash].fees += fee;
+}
+for (const { flow, fees } of Object.values(operations)) assert.equal(BigInt(flow.BridgeFees), fees);
+
+const blocks = feeBlocks(inboundFees);
 const workerBalance = (blockNumber) =>
   clients.get(l2.chainId).getBalance({ address: worker, blockNumber });
 costs.before = await workerBalance(blocks[0] - 1n);
@@ -209,7 +335,6 @@ costs.after = await workerBalance(blocks.at(-1));
 // The local worker is also a sequencer beneficiary. Credit every priority
 // fee paid to it during the balance interval, including unrelated calls.
 costs.tips = 0n;
-const metis = clients.get(l2.chainId);
 for (let blockNumber = blocks[0]; blockNumber <= blocks.at(-1); blockNumber++) {
   const block = await metis.getBlock({ blockNumber });
   if (!isAddressEqual(block.miner, worker)) continue;
@@ -222,16 +347,20 @@ for (let blockNumber = blocks[0]; blockNumber <= blocks.at(-1); blockNumber++) {
 assert.equal(costs.before + costs.tips - costs.after, costs.execution + costs.da);
 assert.equal(checks.length, 13);
 assert.equal(balances.length, 6);
+assert.equal(rehearsals.length, 14);
 mkdirSync(output, { recursive: true });
 save("receipts.json", receipts);
 save("balances.json", balances);
 save("ts-status.json", checks);
-save("fees.json", { inboundFees, outboundFees, costs });
+save("history-rehearsals.json", rehearsals);
+save("fees.json", { vault, chargedOnEthereum, inboundFees, outboundFees, operations, costs });
 console.log({
   receipts: Object.keys(receipts).length,
   checks: checks.length,
+  rehearsals: rehearsals.length,
   balances: balances.length,
   costs,
+  vault,
   inboundFees,
   outboundFees,
 });

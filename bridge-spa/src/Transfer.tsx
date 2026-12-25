@@ -19,12 +19,12 @@ import {
   type Direction,
 } from "@metisl2/sdk/wallet";
 import { deploymentKey, type Pair } from "./config";
-import { inspectAsset, targetCaller, verifyRoute, type Route } from "./network";
+import { inspectAsset, targetCaller, verifyRoute, type AssetMapping, type Route } from "./network";
 import { Review, Row, type Step } from "./Review";
 import { Generic } from "./Generic";
 import { Button } from "./ui/button";
 import type { Injected } from "./wallet";
-import { description, type HistoryItem, type Translate } from "./shared";
+import { description, short, type HistoryItem, type Translate } from "./shared";
 
 function parseAmount(input: string, decimals: number) {
   if (!/^\d+(\.\d+)?$/.test(input) || (input.split(".")[1]?.length ?? 0) > decimals)
@@ -78,12 +78,11 @@ export function Transfer({
   const amount = draft.amount ?? "",
     recipient = draft.recipient ?? "",
     data = draft.data ?? "0x";
-  const asset =
-    pair.assets.find((a) => a.assetId + "." + a.version === draft.asset) ?? pair.assets[0];
+  const asset = pair.assets.find((a) => a.mappingCommitment === draft.asset) ?? pair.assets[0];
   const [review, setReview] = useState(false),
     [error, setError] = useState("");
   const [approved, setApproved] = useState(false);
-  const [check, setCheck] = useState<{ decimals: number; commitment: Hash }>();
+  const [check, setCheck] = useState<AssetMapping>();
   const [limits, setLimits] = useState<GenericLimits>();
   const [quote, setQuote] = useState<{ fee: bigint } | { error: string }>();
   const budget = /^\d+$/.test(draft.gas ?? "") ? BigInt(draft.gas) : undefined;
@@ -104,7 +103,7 @@ export function Transfer({
       await verifyRoute(r);
       if (kind === "asset") {
         if (!asset) throw Error(t("No configured assets", "尚未配置资产"));
-        const value = await inspectAsset(pair, r, asset);
+        const value = await inspectAsset(r, asset);
         if (current) setCheck(value);
       } else {
         const head = await r.source.getBlock();
@@ -136,7 +135,13 @@ export function Transfer({
       return;
     let current = true;
     const timer = setTimeout(() => {
-      prepareGenericSend(r.source, { outbox: r.from.outbox, target, data, targetGasLimit: budget })
+      prepareGenericSend(r.source, {
+        outbox: r.from.outbox,
+        target,
+        data,
+        domain: r.from.instance.domain,
+        targetGas: budget,
+      })
         .then(({ fee, domain, maxTargetGas, maxDataBytes }) => {
           if (!current) return;
           if (domain !== r.from.instance.domain) throw Error("Unapproved source domain");
@@ -177,26 +182,31 @@ export function Transfer({
     await verifyRoute(r);
     let step: Step, domain: Hash;
     if (kind === "asset") {
-      const mapping = await inspectAsset(pair, r, asset);
+      const mapping = await inspectAsset(r, asset);
       const value = parseAmount(amount, mapping.decimals);
       const payee = getAddress(recipient || account);
+      const refundRecipient = getAddress(draft.refundRecipient || account);
       const result = await prepareAssetSend(r.source, {
         direction,
         outbox: r.from.outbox,
         registry: r.from.registry,
         escrow: pair.escrow,
         account,
-        assetId: asset.assetId,
-        mappingVersion: asset.version,
+        mappingCommitment: asset.mappingCommitment,
+        domain: r.from.instance.domain,
         amount: value,
         recipient: payee,
-        refundRecipient: account,
+        refundRecipient,
       });
-      if (result.mappingCommitment !== mapping.commitment)
+      if (
+        result.mappingCommitment !== mapping.commitment ||
+        result.legacyToken !== mapping.legacyToken
+      )
         throw Error("Mapping commitment changed");
       domain = result.domain;
       step = {
         action: result.approval ? "approve" : "send",
+        mapping,
         transaction: result.approval ?? result.transaction,
         approvalFor: result.approval ? result.transaction : undefined,
         summary: (
@@ -215,8 +225,14 @@ export function Transfer({
               <Row label={t("Allowance spender", "授权对象")}>{result.spender}</Row>
             )}
             <Row label={t("Recipient", "收款人")}>{payee}</Row>
-            <Row label={t("Refund address", "退款地址")}>{account}</Row>
-            <Row label={t("Bridge service fee", "桥服务费")}>
+            <Row label={t("Refund address", "退款地址")}>{refundRecipient}</Row>
+            <Row
+              label={
+                result.approval
+                  ? t("Service fee for later send", "后续发送服务费")
+                  : t("Bridge service fee", "桥服务费")
+              }
+            >
               {formatEther(result.fee)} {r.symbol}
             </Row>
           </>
@@ -230,7 +246,8 @@ export function Transfer({
         outbox: r.from.outbox,
         target,
         data,
-        targetGasLimit: budget,
+        domain: r.from.instance.domain,
+        targetGas: budget,
       });
       domain = result.domain;
       const caller = await targetCaller(r, domain, account);
@@ -239,6 +256,12 @@ export function Transfer({
         transaction: result.transaction,
         summary: (
           <>
+            <p>
+              {t(
+                "This call remains authorized indefinitely. Anyone can retry with more gas. You cannot cancel it or recover the service fee.",
+                "消息授权长期有效，任何人都可提高 Gas 重试。无法主动取消，服务费不退。",
+              )}
+            </p>
             <Row label={t("Target contract", "目标合约")}>{target}</Row>
             <Row label={t("Destination caller", "目标链调用者")}>{caller}</Row>
             <Row label={t("Target call value", "目标调用金额")}>0</Row>
@@ -329,12 +352,14 @@ export function Transfer({
               <span className="asset-select">
                 <select
                   aria-label={t("Asset", "资产")}
-                  value={asset ? asset.assetId + "." + asset.version : ""}
+                  value={asset ? asset.mappingCommitment : ""}
                   onChange={(e) => field("asset", e.target.value)}
                 >
                   {pair.assets.map((a) => (
-                    <option key={a.assetId + "." + a.version} value={a.assetId + "." + a.version}>
-                      {a.symbol}
+                    <option key={a.mappingCommitment} value={a.mappingCommitment}>
+                      {pair.assets.some((b) => b !== a && b.symbol === a.symbol)
+                        ? `${a.symbol} · ${short(a.mappingCommitment)}`
+                        : a.symbol}
                     </option>
                   ))}
                 </select>
@@ -342,6 +367,11 @@ export function Transfer({
               </span>
             </span>
           </label>
+          {check?.legacyToken && check.commitment === asset?.mappingCommitment && (
+            <p className="hint">
+              {t("Original Metis token", "Metis 原代币合约")} <code>{check.legacyToken}</code>
+            </p>
+          )}
           <label>
             {t("Destination recipient", "目标链收款人")}
             <input
@@ -350,6 +380,15 @@ export function Transfer({
               placeholder={account ?? t("Connected wallet address", "已连接钱包地址")}
               value={recipient}
               onChange={(e) => field("recipient", e.target.value)}
+            />
+          </label>
+          <label>
+            {t("Refund address on source chain", "源链退款地址")}
+            <input
+              type="text"
+              placeholder={account ?? "0x…"}
+              value={draft.refundRecipient ?? ""}
+              onChange={(e) => field("refundRecipient", e.target.value)}
             />
           </label>
         </>

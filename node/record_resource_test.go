@@ -202,10 +202,10 @@ func TestMaximumEvidenceRecord(t *testing.T) {
 		}
 	}
 	vector, err := json.MarshalIndent(struct {
-		Network, Settlement, Batch                       common.Hash
+		Network, Settlement, Batch, ReframedBatch        common.Hash
 		Manifest, ReframedManifest                       da.BatchManifest
 		BlobVersionedHashes, ReframedBlobVersionedHashes []common.Hash
-	}{r.Header.NetworkInstanceID, common.HexToHash("0x02"), batch, manifest, alternate, blobHashes, reframedHashes}, "", "  ")
+	}{r.Header.NetworkInstanceID, common.HexToHash("0x02"), batch, repackedID, manifest, alternate, blobHashes, reframedHashes}, "", "  ")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1014,7 +1014,7 @@ func newOutboxHistory(t *testing.T, emptyRegistry bool) *requestHistory {
 	}
 	route := genesis.BridgeDeployment{Account: common.HexToAddress("0x1234"), CodeHash: common.Hash{1}}
 	m.GenericBridge = &genesis.GenericBridge{
-		Owner: m.HubOwner, L1METISToken: common.HexToAddress("0x7890"), L1ChainID: auth.Chain.ChainID.Uint64(),
+		RegistryOwner: m.OperationsVaultOwner, DispatcherOwner: m.TreasuryOwner, OutboxOwner: m.HubOwner, Registry: route, L1METISToken: common.HexToAddress("0x7890"), L1ChainID: auth.Chain.ChainID.Uint64(),
 		Settlement: route, Hub: route, Receiver: route, HistoryRegistry: route, Escrow: route, HistoryInstance: common.Hash{7}, HistoryVersion: 1, SettlementInstance: common.Hash{3},
 		L1BridgeVersion: 1, L2BridgeVersion: 1, L1OutboxInstanceID: common.Hash{5}, L2OutboxInstanceID: common.Hash{6},
 		EpochCapacity: 300, MaxTargetGas: 100000, MaxDataBytes: 4096, FixedFeeWei: big.NewInt(1),
@@ -1033,7 +1033,7 @@ func newOutboxHistory(t *testing.T, emptyRegistry bool) *requestHistory {
 	f := newRequestNodes(t, img)
 	h := f.n.CurrentHeader()
 	h.GasLimit = 600_000_000
-	// Pin an isolated parent with GenericOutbox.enabled[domain] at mapping slot zero.
+	// Pin an isolated parent after Generic activation with SendEnabledOnce and an empty tree.
 	// The candidate must execute the real L2Outbox checkpoint call.
 	for _, n := range []*Node{f.n, f.replica} {
 		db, err := n.openExecutionState(n.head.ExecutionRoot)
@@ -1041,7 +1041,10 @@ func newOutboxHistory(t *testing.T, emptyRegistry bool) *requestHistory {
 			t.Fatal(err)
 		}
 		domain := n.frozen.OutboxDomain
-		db.SetState(n.frozen.Outbox, crypto.Keccak256Hash(domain[:], make([]byte, 32)), common.BigToHash(big.NewInt(1)))
+		db.SetState(n.frozen.Outbox, bridge.GenericSlot(domain), common.Hash{31: 1})
+		bootstrap := common.BigToHash(new(big.Int).SetUint64(img.Anchor().Number))
+		bootstrap[23] = 2 // BootstrapStage.SendEnabledOnce follows the uint64 origin block
+		db.SetState(n.frozen.Outbox, common.Hash{31: 11}, bootstrap)
 		h.Root, err = db.Commit(n.config.Rules(h.Number, true, h.Time), h.Number.Uint64())
 		if err != nil {
 			t.Fatal(err)
@@ -1189,6 +1192,9 @@ func TestPenaltyTransitionExport(t *testing.T) {
 	source, capacity, ok := f.n.image.OutboxProfile()
 	if !ok || len(f.steps[0].Requests) != 1 || len(f.steps[1].Requests) != 1 || !bytes.Equal(f.steps[0].Requests[0], f.steps[1].Requests[0]) {
 		t.Fatal("paused Outbox lost the unchanged checkpoint")
+	}
+	if got := f.steps[0].Requests[0]; len(got) != 97 || got[0] != protocol.OutboxRequestType || !bytes.Equal(got[1:33], domain[:]) || !bytes.Equal(got[33:], make([]byte, 64)) {
+		t.Fatal("first enabled checkpoint must be present with zero root and count")
 	}
 	checkpoints, err := json.Marshal(struct {
 		Source                      bridge.SourceDomain

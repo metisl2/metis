@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createWalletClient, http, keccak256, parseAbi, parseEventLogs } from "viem";
-import { businessOwner, upgradeOwner } from "./accounts.mjs";
+import { deployer, upgradeOwner, prover } from "./accounts.mjs";
 import { stringifyProtocolJSON } from "../da/protocol-json.mjs";
 
 const adminABI = parseAbi([
@@ -28,7 +28,7 @@ export async function compatibleUpgrade(work, client, rpc, name, approved, state
     await client.readContract({ address: admin, abi: adminABI, functionName: "owner" }),
     upgradeOwner.address,
   );
-  assert.notEqual(businessOwner.address, upgradeOwner.address);
+  assert.notEqual(deployer.address, upgradeOwner.address);
   const before = await state();
   const original = await client.getTransaction({ hash: implementation.transactionHash });
   assert.equal(original.to, null);
@@ -42,9 +42,7 @@ export async function compatibleUpgrade(work, client, rpc, name, approved, state
     return receipt;
   };
   const wallet = createWalletClient({ chain: client.chain, transport: http(rpc) });
-  const deployed = await wait(
-    wallet.sendTransaction({ account: businessOwner, data: original.input }),
-  );
+  const deployed = await wait(wallet.sendTransaction({ account: deployer, data: original.input }));
   const next = deployed.contractAddress;
   assert.ok(next && next.toLowerCase() !== implementation.address.toLowerCase());
   assert.equal(
@@ -57,13 +55,16 @@ export async function compatibleUpgrade(work, client, rpc, name, approved, state
     functionName: "upgradeAndCall",
     args: [address, next, "0x"],
   };
-  await assert.rejects(
-    client.simulateContract({ ...request, account: businessOwner }),
-    (error) =>
-      error.walk((e) => e.data?.errorName === "OwnableUnauthorizedAccount")?.data.args[0] ===
-      businessOwner.address,
-  );
+  for (const account of [deployer, prover]) {
+    await assert.rejects(
+      client.simulateContract({ ...request, account }),
+      (error) =>
+        error.walk((e) => e.data?.errorName === "OwnableUnauthorizedAccount")?.data.args[0] ===
+        account.address,
+    );
+  }
   const receipt = await wait(wallet.writeContract({ ...request, account: upgradeOwner }));
+  assert.equal(receipt.from.toLowerCase(), upgradeOwner.address.toLowerCase());
   const events = parseEventLogs({
     abi: adminABI,
     eventName: "Upgraded",
@@ -83,7 +84,7 @@ export async function compatibleUpgrade(work, client, rpc, name, approved, state
       address,
       admin,
       upgradeOwner: upgradeOwner.address,
-      deniedOwner: businessOwner.address,
+      deniedOwner: deployer.address,
       previous: implementation.address,
       next,
       proxyCodeHash: approved.CodeHash,

@@ -1,6 +1,7 @@
 package bridge
 
 import (
+	"bytes"
 	"encoding/json"
 	"math/big"
 	"os"
@@ -8,155 +9,147 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
+
+	"github.com/metisl2/metis/protocol"
 )
 
-func checkRecordedDelivery(t *testing.T, direction uint8, env Envelope, id common.Hash, raw []byte) {
+type reference struct {
+	Canonical    hexutil.Bytes
+	SourceDomain common.Hash
+	Commitments
+	Event struct {
+		Topics []common.Hash
+		Data   hexutil.Bytes
+	}
+}
+
+func vectors(t *testing.T, name string) []reference {
 	t.Helper()
-	got, err := DecodeRecordedDelivery(env.SourceDomain, id, raw)
-	if direction != EthereumToMetis {
-		if err == nil {
-			t.Fatal("accepted reverse delivery for Metis settlement")
-		}
-		return
-	}
-	if err != nil || got.MessageType != env.MessageType || got.SourceFee.AmountWei.Cmp(env.SourceFee.AmountWei) != 0 {
-		t.Fatal("lost settlement type or source fee", err)
-	}
-	other := env.SourceDomain
-	other[0] ^= 1
-	if _, err := DecodeRecordedDelivery(other, id, raw); err == nil {
-		t.Fatal("accepted envelope from a different root domain")
-	}
-	id[0] ^= 1
-	if _, err := DecodeRecordedDelivery(env.SourceDomain, id, raw); err == nil {
-		t.Fatal("accepted a different journaled message")
-	}
-}
-
-func TestGenericVectors(t *testing.T) {
-	var cases []struct {
-		Canonical hexutil.Bytes
-		Commitments
-	}
-	data, err := os.ReadFile("../../spec/testvectors/bridge/generic.json")
+	data, err := os.ReadFile("../../spec/testvectors/bridge/" + name + ".json")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = json.Unmarshal(data, &cases); err != nil {
+	var v []reference
+	if err = json.Unmarshal(data, &v); err != nil || len(v) != 2 {
 		t.Fatal(err)
 	}
-	if len(cases) != 2 {
-		t.Fatal("both directions required")
-	}
-	for i, v := range cases {
-		d := SourceDomain{SourceChainId: big.NewInt(1), SourceNetworkInstanceId: common.BigToHash(big.NewInt(2)), TargetChainId: big.NewInt(3), TargetNetworkInstanceId: common.BigToHash(big.NewInt(4)), OutboxInstanceId: common.BigToHash(big.NewInt(5)), BridgeVersion: 1, Direction: uint8(i)}
-		e, c, ids, err := DecodeGeneric(d, v.Canonical)
-		if err != nil || ids != v.Commitments || e.SourceNonce != 7 || c.TargetGasLimit != 65537 {
-			t.Fatalf("direction %d: %+v %v", i, ids, err)
-		}
-		checkRecordedDelivery(t, d.Direction, e, v.MessageID, v.Canonical)
-		wrong := e
-		wrong.SourceFee.ServiceGasUnits++
-		wire, err := messageArgs.Pack(wrong)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, _, _, err := DecodeGeneric(d, wire); err == nil {
-			t.Fatal("accepted wrong Generic units")
-		}
-		other := d
-		other.BridgeVersion = 2
-		if _, err := other.Hash(); err == nil {
-			t.Fatal("accepted unknown bridge version")
-		}
-		other = d
-		other.OutboxInstanceId[31]++
-		if _, _, _, err := DecodeGeneric(other, v.Canonical); err == nil {
-			t.Fatal("replayed envelope in another instance")
-		}
-		if _, _, _, err = DecodeGeneric(d, append(v.Canonical, 0)); err == nil {
-			t.Fatal("accepted trailing bytes")
-		}
-		d.Direction = 1 - d.Direction
-		if _, _, _, err = DecodeGeneric(d, v.Canonical); err == nil {
-			t.Fatal("accepted other domain")
+	return v
+}
+func descriptor(direction uint8) SourceDomain {
+	n := int64(direction)
+	word := func(n int64) common.Hash { return common.BigToHash(big.NewInt(n)) }
+	return SourceDomain{SourceChainId: big.NewInt(1 + 2*n), TargetChainId: big.NewInt(3 - 2*n), SourceNetworkInstanceId: word(2 + 2*n), TargetNetworkInstanceId: word(4 - 2*n), OutboxInstanceId: word(5 + n), BridgeVersion: 1, Direction: direction}
+}
+func TestOriginalTokenRouteDirections(t *testing.T) {
+	// Six independent ABI words for underlying, original token, kind, precision,
+	// generation and direction mask. One-way routes remain valid for Standard.
+	for _, kind := range []byte{3, 4} {
+		for _, mask := range []byte{1, 2, 3} {
+			var raw []byte
+			for _, field := range []byte{7, 8, kind, 6, 1, mask} {
+				raw = append(raw, common.Hash{31: field}.Bytes()...)
+			}
+			for _, direction := range []byte{EthereumToMetis, MetisToEthereum} {
+				route, err := DecodeRoute(raw, direction)
+				want := mask == 3 || (kind == 3 && mask == 1<<direction)
+				if (err == nil) != want || (want && (route.Representation != (common.Address{19: 8}) || route.Directions != mask)) {
+					t.Fatalf("kind %d mask %d direction %d returned %+v, %v", kind, mask, direction, route, err)
+				}
+			}
 		}
 	}
 }
 
-func TestAssetVectors(t *testing.T) {
-	var cases []struct {
-		ServiceGasUnits uint64 `json:",string"`
-		Canonical       hexutil.Bytes
-		Commitments
+func TestMessageVectors(t *testing.T) {
+	for _, kind := range []string{"asset", "generic"} {
+		for i, v := range vectors(t, kind) {
+			d := descriptor(uint8(i))
+			e, c, raw, err := DecodeAppendLog(d, v.Event.Topics, v.Event.Data)
+			if err != nil || e.SourceDomain != v.SourceDomain || c != v.Commitments || !bytes.Equal(raw, v.Canonical) || e.SourceNonce != 7 || e.FeeVersion != 9 || e.FeeAmount.Cmp(big.NewInt(10)) != 0 {
+				t.Fatal(kind, i, c, err)
+			}
+			if kind == "generic" {
+				call, err := e.Generic()
+				if err != nil || call.TargetGas != 65537 || !bytes.Equal(call.Data, []byte{0xaa, 0xbb, 0xcc}) {
+					t.Fatal(call, err)
+				}
+				if _, err = e.Asset(); err == nil {
+					t.Fatal("generic accepted as asset")
+				}
+			} else {
+				a, err := e.Asset()
+				if err != nil || a.Amount.String() != "79228162514264337593543950337" {
+					t.Fatal(a, err)
+				}
+				if _, err = e.Generic(); err == nil {
+					t.Fatal("asset accepted as generic")
+				}
+				a.Recipient, a.RefundRecipient = a.RefundRecipient, a.Recipient
+				payload, _ := assetArgs.Pack(a)
+				swapped := e.Envelope
+				swapped.Payload = payload
+				if swapped.Commitments(v.SourceDomain, 7).MessageID == c.MessageID {
+					t.Fatal("payees not bound")
+				}
+			}
+			if _, err = DecodeRecordedDelivery(v.SourceDomain, 7, c.MessageID, raw); err != nil {
+				t.Fatal(err)
+			}
+			if _, err = DecodeRecordedDelivery(v.SourceDomain, 8, c.MessageID, raw); err == nil {
+				t.Fatal("wrong nonce")
+			}
+			next := e.Commitments(v.SourceDomain, 8)
+			if next.SourceKey != c.SourceKey || next.MessageID == c.MessageID {
+				t.Fatal("wrong position binding")
+			}
+			other := v.SourceDomain
+			other[0] ^= 1
+			if _, err = DecodeRecordedDelivery(other, 7, c.MessageID, raw); err == nil {
+				t.Fatal("wrong domain")
+			}
+			for _, version := range []uint32{0, 2} {
+				bad := d
+				bad.BridgeVersion = protocol.BridgeVersion(version)
+				if _, _, err := DecodeAppended(bad, 7, raw); err == nil {
+					t.Fatal("unsupported version")
+				}
+			}
+			for j := range v.Event.Topics {
+				v.Event.Topics[j][0] ^= 1
+				if _, _, _, err = DecodeAppendLog(d, v.Event.Topics, v.Event.Data); err == nil {
+					t.Fatal("bad topic", j)
+				}
+				v.Event.Topics[j][0] ^= 1
+			}
+			v.Event.Data[127] ^= 1
+			if m, got, _, err := DecodeAppendLog(d, v.Event.Topics, v.Event.Data); err != nil || got != c || m.FeeAmount.Cmp(e.FeeAmount) == 0 {
+				t.Fatal("fee altered identity", err)
+			}
+		}
 	}
-	data, err := os.ReadFile("../../spec/testvectors/bridge/asset.json")
+}
+func TestBadArchives(t *testing.T) {
+	data, err := os.ReadFile("../../spec/testvectors/bridge/wire.json")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = json.Unmarshal(data, &cases); err != nil {
+	var w struct {
+		Bad []struct {
+			Reason string
+			Raw    hexutil.Bytes
+		}
+		MaxNonce reference
+	}
+	if err = json.Unmarshal(data, &w); err != nil || len(w.Bad) == 0 {
 		t.Fatal(err)
 	}
-	if len(cases) != 2 {
-		t.Fatal("expected both directions")
+	for _, v := range w.Bad {
+		if _, err = DecodeEnvelope(v.Raw); err == nil {
+			t.Fatal(v.Reason)
+		}
 	}
-	for i, v := range cases {
-		d := SourceDomain{SourceChainId: big.NewInt(1), SourceNetworkInstanceId: common.BigToHash(big.NewInt(2)), TargetChainId: big.NewInt(3), TargetNetworkInstanceId: common.BigToHash(big.NewInt(4)), OutboxInstanceId: common.BigToHash(big.NewInt(5)), BridgeVersion: 1, Direction: uint8(i)}
-		e, a, ids, err := DecodeAsset(d, v.Canonical)
-		if err != nil || ids != v.Commitments || e.SourceFee.ServiceGasUnits != v.ServiceGasUnits || a.MappingVersion != 3 || a.Amount.String() != "79228162514264337593543950337" || a.Direction != d.Direction {
-			t.Fatalf("direction %d: %+v %v", i, ids, err)
-		}
-		checkRecordedDelivery(t, d.Direction, e, v.MessageID, v.Canonical)
-		if _, _, _, err := DecodeGeneric(d, v.Canonical); err == nil {
-			t.Fatal("asset accepted as a generic call")
-		}
-		if _, _, _, err := DecodeAsset(d, append(v.Canonical, 0)); err == nil {
-			t.Fatal("accepted trailing bytes")
-		}
-		other := e
-		other.SourceFee.ServiceGasUnits++
-		wire, err := messageArgs.Pack(other)
-		if err != nil {
-			t.Fatal(err)
-		}
-		_, _, changed, err := DecodeAsset(d, wire)
-		if d.Direction == EthereumToMetis {
-			if err != nil || changed.MessageID == ids.MessageID || changed.Leaf == ids.Leaf || changed.SourceKey != ids.SourceKey {
-				t.Fatal("new source weight must bind a different message", err)
-			}
-		} else if err == nil {
-			t.Fatal("accepted M2E service units")
-		}
-		other = e
-		other.SourceFee.CanonicalMessageBytes++
-		wire, err = messageArgs.Pack(other)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, _, _, err := DecodeAsset(d, wire); err == nil {
-			t.Fatal("accepted wrong canonical length")
-		}
-		for _, alter := range []func(*AssetTransfer){
-			func(a *AssetTransfer) { a.Direction = 1 - a.Direction },
-			func(a *AssetTransfer) { a.Amount = big.NewInt(0) },
-			func(a *AssetTransfer) { a.Recipient = common.Address{} },
-			func(a *AssetTransfer) { a.RefundRecipient = common.Address{} },
-			func(a *AssetTransfer) { a.AssetId = common.Hash{} },
-		} {
-			bad := a
-			alter(&bad)
-			e.Payload, err = assetArgs.Pack(bad)
-			if err != nil {
-				t.Fatal(err)
-			}
-			wire, err := messageArgs.Pack(e)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if _, _, _, err := DecodeAsset(d, wire); err == nil || err.Error() != "invalid asset payload" {
-				t.Fatalf("bad asset accepted or wrong reason: %v", err)
-			}
-		}
+	if _, c, err := DecodeAppended(descriptor(0), ^uint64(0), w.MaxNonce.Canonical); err != nil || c != w.MaxNonce.Commitments {
+		t.Fatal(c, err)
 	}
 }
 
@@ -188,11 +181,8 @@ func TestRootIdentity(t *testing.T) {
 	} {
 		other := v.Identity
 		change(&other)
-		raw, err := other.EncodeABI()
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err = DecodeRootIdentity(raw); err == nil {
+		if _, err := other.ID(); err == nil {
+
 			t.Fatal("accepted invalid root identity", other)
 		}
 	}

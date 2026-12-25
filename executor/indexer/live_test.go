@@ -12,12 +12,15 @@ import (
 	"testing"
 
 	"github.com/cockroachdb/pebble/v2"
+
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/ethclient"
 	gethrpc "github.com/ethereum/go-ethereum/rpc"
 
 	"github.com/metisl2/metis/executor/imt"
 	"github.com/metisl2/metis/genesis"
+	"github.com/metisl2/metis/internal/jsonfile"
 	"github.com/metisl2/metis/l1source"
 	metisnode "github.com/metisl2/metis/node"
 	"github.com/metisl2/metis/protocol/bridge"
@@ -123,7 +126,7 @@ func TestInstalledBridgeArchive(t *testing.T) {
 			t.Fatal(result, want, err)
 		}
 		domain, capacity, _ := image.OutboxProfile()
-		epoch, err := imt.NewEpoch(capacity, common.Hash{})
+		epoch, err := imt.NewEpoch(capacity)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -132,12 +135,16 @@ func TestInstalledBridgeArchive(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			env, _, ids, err := bridge.DecodeGeneric(domain, raw)
+			_, _, ids, err := bridge.DecodeGeneric(domain, nonce, raw)
 			if err != nil {
-				env, _, ids, err = bridge.DecodeAsset(domain, raw)
+				_, _, ids, err = bridge.DecodeAsset(domain, nonce, raw)
 			}
-			if err != nil || env.SourceNonce != nonce {
+			if err != nil {
 				t.Fatal(nonce, err)
+			}
+			message, err := x.Message(ids.MessageID)
+			if err != nil || message.SourceNonce != nonce || !bytes.Equal(message.Envelope, raw) || message.SourceDomain != want.Identity || message.Receipt.FeeVersion == 0 {
+				t.Fatal("missing source receipt after archive recovery", nonce, err)
 			}
 			if err = epoch.Append(ids.Leaf); err != nil {
 				t.Fatal(err)
@@ -201,6 +208,7 @@ func TestEthereumSealedOpening(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	checkLockedSources(t, work, preview, client)
 	want, proof, err := preview.HistoricalEthereumOpening(t.Context(), client, image, s.Number, s.Root.SourceDomain, 0)
 	if err = errors.Join(err, preview.Close()); err != nil {
 		t.Fatal(err)
@@ -228,4 +236,45 @@ func TestEthereumSealedOpening(t *testing.T) {
 		t.Fatal("sealed opening after archive offline", err)
 	}
 	t.Logf("finalized header %d epoch 0 count 1 root %s", s.Number, root.Root)
+}
+
+// Compare the index to the wallet's recorded source transactions. Query the
+// original receipts independently to locate the exact log in each block.
+func checkLockedSources(t *testing.T, work string, index *Index, client *ethclient.Client) {
+	t.Helper()
+	wallet, err := jsonfile.Read[struct {
+		Sends []struct {
+			Hash, MessageID common.Hash
+			Envelope        hexutil.Bytes
+			FeeVersion      uint64 `json:"feeVersion,string"`
+			FeeAmount       string
+		}
+	}](filepath.Join(work, "asset-locked.json"))
+	if err != nil || len(wallet.Sends) != 2 {
+		t.Fatal("missing wallet deposits", err)
+	}
+	for _, send := range wallet.Sends {
+		msg, err := index.Message(send.MessageID)
+		if err != nil || !bytes.Equal(msg.Envelope, send.Envelope) {
+			t.Fatal("wallet source bytes", send.MessageID, err)
+		}
+		at := msg.Receipt
+		if at.TransactionHash != send.Hash || at.FeeVersion != send.FeeVersion || at.FeeAmount.String() != send.FeeAmount {
+			t.Fatal("wallet source charge", at, send)
+		}
+		r, err := client.TransactionReceipt(t.Context(), send.Hash)
+		if err != nil || r.BlockHash != at.BlockHash || uint64(r.TransactionIndex) != at.TransactionIndex {
+			t.Fatal("wallet source block", send.Hash, err)
+		}
+		found := false
+		for _, l := range r.Logs {
+			if uint64(l.Index) == at.LogIndex && len(l.Topics) == 4 && l.Topics[0] == bridge.MessageAppendedID && l.Topics[1] == send.MessageID {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatal("wallet source log", send.Hash, at)
+		}
+		t.Logf("source nonce %d, transaction %s, log %d, service fee v%d %s", msg.SourceNonce, at.TransactionHash, at.LogIndex, at.FeeVersion, at.FeeAmount)
+	}
 }

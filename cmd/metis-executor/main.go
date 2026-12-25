@@ -21,9 +21,9 @@ func main() { cli.Execute(executorCommand()) }
 func executorCommand() *cobra.Command {
 	root := cli.Group("metis-executor", "Operate cross-chain message execution",
 		serveCommand(), statusCommand(), transactionCommand(), refundCandidateCommand(), reserveCommand(),
-		cli.Group("index", "Index verified cross-chain messages", metisIndexCommand(), ethereumIndexCommand()),
+		cli.Group("index", "Index verified cross-chain messages", metisIndexCommand(), ethereumIndexCommand(), messageCommand()),
 		cli.Group("publication", "Publish proofs or rebuild publication indexes", publishCommand(), rebuildCommand()),
-		cli.Group("proof", "Inspect historical openings", proofCommand()))
+		cli.Group("proof", "Inspect historical openings", proofCommand(), appliedCommand()))
 	for _, group := range root.Commands() {
 		for _, command := range group.Commands() {
 			command.RunE = cli.WithSignals(command.RunE)

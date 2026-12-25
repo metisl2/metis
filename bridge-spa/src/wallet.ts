@@ -10,6 +10,7 @@ import {
   type Hash,
 } from "viem";
 import type { Network } from "./config";
+import { matchesNetwork } from "./network.ts";
 
 export type Injected = { info: { uuid: string; name: string }; provider: EIP1193Provider };
 export function useWallet() {
@@ -91,23 +92,18 @@ export async function sendChecked(
   beforeSend: () => Promise<void>,
 ) {
   const client = createPublicClient({ transport: custom(provider), cacheTime: 0 });
-  const [id, genesis, accounts] = await Promise.all([
-    client.getChainId(),
-    client.getBlock({ blockNumber: 0n }),
+  const [matches, accounts] = await Promise.all([
+    matchesNetwork(client, network),
     provider.request({ method: "eth_accounts" }),
   ]);
-  if (
-    id !== network.chainId ||
-    genesis.hash !== network.genesisHash ||
-    !accounts.some((a) => isAddressEqual(a, account))
-  )
+  if (!matches || !accounts.some((a) => isAddressEqual(a, account)))
     throw Error("Wallet account or network changed");
   await beforeSend();
   return provider.request({
     method: "eth_sendTransaction",
     params: [
       {
-        chainId: numberToHex(id),
+        chainId: numberToHex(network.chainId),
         from: account,
         to: tx.to,
         data: tx.data,

@@ -38,7 +38,8 @@ import { parseProtocolJSON, stringifyProtocolJSON } from "../da/protocol-json.mj
 
 const json = (path) => parseProtocolJSON(readFileSync(path));
 const addr = (value) => getAddress(value.toLowerCase());
-const implementationSlot = "0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc";
+export const implementationSlot =
+  "0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc";
 
 const adminSlot = toHex(BigInt(keccak256(stringToHex("eip1967.proxy.admin"))) - 1n, { size: 32 });
 const domain = (name) => keccak256(stringToHex(name));
@@ -227,7 +228,7 @@ const proxies = {
   Hub: "L1BridgeHub",
   Dispatcher: "L1BridgeDispatcher",
   Escrow: "L1BridgeEscrow",
-  Registry: "AssetMappingRegistry",
+  Registry: "L1AssetMappingRegistry",
 };
 function save(path, value) {
   if (existsSync(path)) {
@@ -294,7 +295,7 @@ async function state(
       blockNumber,
       address: contracts[name].address,
       abi: json(
-        `contracts/out/${artifact === "ERC20Adapter" ? "AssetMappingRegistry" : artifact}.sol/${artifact}.json`,
+        `contracts/out/${artifact.replace(/^(Legacy)?L1AssetMappingRegistry$/, "$1AssetMappingRegistry")}.sol/${artifact}.json`,
       ).abi,
       functionName: fn,
       args,
@@ -330,7 +331,13 @@ async function state(
     equal(implementation, contracts[name + "Implementation"].address, name + " implementation");
     equal(owner, c.upgradeOwner, name + " upgrade owner");
     if (name !== "Escrow" && name !== "HistoryRegistry") {
-      equal(await read(name, proxies[name], "owner"), c.owner, name + " business owner");
+      const business = {
+        Registry: c.registryOwner,
+        Hub: c.outboxOwner,
+        Dispatcher: c.dispatcherOwner,
+        Settlement: c.owner,
+      };
+      equal(await read(name, proxies[name], "owner"), business[name], name + " business owner");
       equal(await read(name, proxies[name], "pendingOwner"), zeroAddress, name + " pending owner");
     }
     const adminCode = await client.getCode({ address: admin, blockNumber });
@@ -425,33 +432,88 @@ async function state(
       ["Dispatcher", "L1BridgeDispatcher", "sourceDomain", c.outboxDomain],
       ["Dispatcher", "L1BridgeDispatcher", "outbox", addresses.L2Outbox],
       ["Dispatcher", "L1BridgeDispatcher", "genesisExecutionHeight", c.genesisHeight],
-      ["Hub", "L1BridgeHub", "sendEnabled", false],
+      ["Hub", "L1BridgeHub", "dispatcher", contracts.Dispatcher.address],
+      ["Hub", "L1BridgeHub", "registry", contracts.Registry.address],
+      ["Hub", "L1BridgeHub", "vault", contracts.Vault.address],
+      ["Dispatcher", "L1BridgeDispatcher", "localHub", contracts.Hub.address],
+      ["Dispatcher", "L1BridgeDispatcher", "escrow", contracts.Escrow.address],
+      ["Dispatcher", "L1BridgeDispatcher", "registry", contracts.Registry.address],
+      ["Dispatcher", "L1BridgeDispatcher", "paused", false],
+      ["Escrow", "L1BridgeEscrow", "registry", contracts.Registry.address],
+      ["Vault", "L1OperationsVault", "owner", c.vaultOwner],
+      ["Vault", "L1OperationsVault", "pendingOwner", zeroAddress],
       ["Hub", "L1BridgeHub", "escrow", contracts.Escrow.address],
       ["Hub", "L1BridgeHub", "settlement", c.settlement],
       ["Hub", "L1BridgeHub", "receiverCodeHash", c.receiverCodeHash],
       ["Dispatcher", "L1BridgeDispatcher", "outboxCodeHash", c.outboxCodeHash],
       ["Dispatcher", "L1BridgeDispatcher", "settlement", c.settlement],
-      ["Dispatcher", "L1BridgeDispatcher", "callerFactory", contracts.CallerFactory.address],
+      ["Dispatcher", "L1BridgeDispatcher", "factory", contracts.CallerFactory.address],
       ["CallerFactory", "GenericCallerFactory", "dispatcher", contracts.Dispatcher.address],
       ["Escrow", "L1BridgeEscrow", "hub", contracts.Hub.address],
       ["Escrow", "L1BridgeEscrow", "dispatcher", contracts.Dispatcher.address],
       ["Escrow", "L1BridgeEscrow", "metisToken", contracts.METIS.address],
-      ["Registry", "AssetMappingRegistry", "source", contracts.Hub.address],
-      ["Registry", "AssetMappingRegistry", "dispatcher", contracts.Dispatcher.address],
-      ["Registry", "AssetMappingRegistry", "metisToken", contracts.METIS.address],
-      ["ERC20Adapter", "ERC20Adapter", "registry", contracts.Registry.address],
+      [
+        "Registry",
+        "L1AssetMappingRegistry",
+        "assetDomain",
+        keccak256(
+          encodeAbiParameters(
+            parseAbiParameters(
+              "bytes32,bytes32,bytes32,address,address,address,address,address,address,address,address,address",
+            ),
+            [
+              keccak256(stringToHex("METIS_ASSET_DOMAIN_V1")),
+              c.genesisHash,
+              c.network,
+              contracts.Registry.address,
+              contracts.Hub.address,
+              contracts.Dispatcher.address,
+              contracts.Escrow.address,
+              addresses.L2AssetMappingRegistry,
+              addresses.L2Outbox,
+              addresses.L2BridgeDispatcher,
+              addresses.L2NativeReserve,
+              contracts.NativeTransfer.address,
+            ],
+          ),
+        ),
+      ],
+      ["Registry", "L1AssetMappingRegistry", "metisToken", contracts.METIS.address],
+
       ["Hub", "L1BridgeHub", "feeVersion", 1],
-      ["Hub", "L1BridgeHub", "sendingPaused", false],
+      ["Hub", "L1BridgeHub", "paused", false],
       ["Hub", "L1BridgeHub", "baseFee", c.baseFee],
       ["Hub", "L1BridgeHub", "gasPrice", c.perGasFee],
-      ["Hub", "L1BridgeHub", "assetServiceGasUnits", c.assetServiceGasUnits],
+      ["Hub", "L1BridgeHub", "assetFee", c.assetFee],
       ["Hub", "L1BridgeHub", "bytePrice", c.perByteFee],
       ["Hub", "L1BridgeHub", "maxTargetGas", c.maxTargetGas],
       ["Hub", "L1BridgeHub", "maxDataBytes", c.maxDataBytes],
       ["Dispatcher", "L1BridgeDispatcher", "epochCapacity", c.epochCapacity],
     ])
       await check(name, artifact, fn, expected);
-    await check("Dispatcher", "L1BridgeDispatcher", "receivePrepared", false, [c.outboxDomain]);
+    await check("Dispatcher", "L1BridgeDispatcher", "genericPrepared", false, [c.outboxDomain]);
+    await check("Hub", "L1BridgeHub", "genericEnabled", false, [sourceDomain]);
+    assert.deepEqual(await read("Hub", "L1BridgeHub", "checkpoint"), [
+      zeroHash,
+      0n,
+      BigInt(c.epochCapacity),
+    ]);
+    if (c.legacy) {
+      await check(
+        "Registry",
+        "LegacyL1AssetMappingRegistry",
+        "approvedMappings",
+        c.legacy.approvedMappings,
+      );
+      for (const { L1Token, L2Asset } of c.legacy.preservedTokens) {
+        await check("Registry", "LegacyL1AssetMappingRegistry", "legacyUnderlying", L1Token, [
+          L2Asset,
+        ]);
+        await check("Registry", "LegacyL1AssetMappingRegistry", "hasLegacyToken", true, [L1Token]);
+      }
+      for (const [i, token] of c.legacy.tokens.entries())
+        await check("Escrow", "L1BridgeEscrow", "lockedERC20", c.legacy.amounts[i], [token]);
+    }
   }
 }
 
@@ -507,10 +569,16 @@ function forge(dir, stage, c, url, expected, options) {
   }
 }
 
-export async function run(action, dir, { stage, config, url, signing = [], file } = {}) {
+export async function run(
+  action,
+  dir,
+  { stage, config, url, archiveUrl = url, signing = [], file } = {},
+) {
   dir = resolve(dir);
   assert(url, "L1_RPC_URL required");
-  const client = createPublicClient({ transport: http(url) });
+  // The bridge also exports its completed Settlement journal before planning or resuming.
+  const archiveExport = action === "export" && archiveUrl !== url;
+  const client = createPublicClient({ transport: http(archiveExport ? archiveUrl : url) });
   const planFile = join(dir, "plan.json");
   const plan = action === "plan" ? { stage, config: { ...config } } : json(planFile);
   const c = plan.config;
@@ -566,7 +634,7 @@ export async function run(action, dir, { stage, config, url, signing = [], file 
         !earlier.config.development && earlier.config.settlementProgram,
         "production bridge requires a bound production Settlement configuration",
       );
-    const prior = await run("export", c.settlementDirectory, { url });
+    const prior = await run("export", c.settlementDirectory, { url, archiveUrl });
     previous = prior.contracts;
     assert.equal(prior.network, c.network);
 
@@ -635,6 +703,7 @@ export async function run(action, dir, { stage, config, url, signing = [], file 
               Hub: binding("Hub"),
               Receiver: binding("Dispatcher"),
               Escrow: binding("Escrow"),
+              Registry: binding("Registry"),
               L1METISToken: plan.contracts.METIS.address,
             };
       for (const [name, binding] of Object.entries(c.approved ?? {})) {
@@ -719,7 +788,16 @@ export async function run(action, dir, { stage, config, url, signing = [], file 
       hash && broadcast.receipts.some((r) => r.transactionHash === hash),
       "missing broadcast receipt",
     );
-    const receipt = await client.getTransactionReceipt({ hash });
+    // The archive may still be importing the block mined on the submission endpoint.
+    const receipt = archiveExport
+      ? await client.waitForTransactionReceipt({
+          hash,
+          checkReplacement: false,
+          pollingInterval: 500,
+          timeout: 15_000,
+        })
+      : await client.getTransactionReceipt({ hash });
+    assert.equal(receipt.transactionHash, hash);
     assert.equal(receipt.status, "success", hash);
     if (receipt.blockNumber > deploymentBlock) deploymentBlock = receipt.blockNumber;
     const tx = await client.getTransaction({ hash });
@@ -778,11 +856,12 @@ export async function run(action, dir, { stage, config, url, signing = [], file 
 }
 
 // Local callers may restart after any mined transaction or before writing their route files.
-export async function deployLocal(stage, dir, config, url, signing) {
+export async function deployLocal(stage, dir, config, { el0, el1 }, signing) {
+  const rpc = { url: el0, archiveUrl: el1 };
   const planPath = join(dir, "plan.json");
   const plan = existsSync(planPath)
     ? json(planPath)
-    : await run("plan", dir, { stage, config, url });
+    : await run("plan", dir, { stage, config, ...rpc });
   assert.equal(plan.stage, stage);
   assert.deepEqual(
     parseProtocolJSON(stringifyProtocolJSON(plan.config)),
@@ -797,7 +876,7 @@ export async function deployLocal(stage, dir, config, url, signing) {
     const log = json(path);
     action = log.receipts.length === plan.transactions.length ? "export" : "resume";
   }
-  const record = await run(action, dir, { url, signing });
+  const record = await run(action, dir, { ...rpc, signing });
   return { plan, record };
 }
 

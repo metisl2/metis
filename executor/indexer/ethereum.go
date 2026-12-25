@@ -183,7 +183,21 @@ func (x *Index) applyEthereum(ctx context.Context, client *ethclient.Client, ima
 		return err
 	}
 	block := gethrpc.BlockNumberOrHashWithHash(h.Hash(), true)
-	treeSlot, rootSlot := hubKeys(id)
+	materials := ethereumBlock{Header: h}
+	if err = materials.readReceipts(ctx, client, block); err != nil {
+		return err
+	}
+	// Derive the active epoch from complete source receipts, then verify
+	// the predicted header and root against the authenticated state below.
+	count := p.Root.RootGlobalCount
+	for _, receipt := range materials.Receipts {
+		for _, log := range receipt.Logs {
+			if log.Address == route.Account && len(log.Topics) > 0 && log.Topics[0] == bridge.MessageAppendedID {
+				count++
+			}
+		}
+	}
+	treeSlot, rootSlot := hubKeys(id, (max(count, 1)-1)/capacity)
 	keys := []common.Hash{treeSlot, rootSlot}
 	var hub checkpoint.AccountOpening
 	if err = client.Client().CallContext(ctx, &hub, "eth_getProof", route.Account, keys, block); err != nil {
@@ -199,11 +213,8 @@ func (x *Index) applyEthereum(ctx context.Context, client *ethclient.Client, ima
 	}
 	batch := x.db.NewBatch()
 	defer func() { _ = batch.Close() }()
-	// Keep the actual authenticated inputs locally even if the provider prunes.
-	materials := ethereumBlock{Header: h, Hub: hub}
-	if err = materials.readReceipts(ctx, client, block); err != nil {
-		return err
-	}
+	materials.Hub = hub
+
 	if err = materials.indexEthereumEvents(ctx, client, image, batch, block); err != nil {
 		return err
 	}
@@ -274,7 +285,7 @@ func (materials *ethereumBlock) indexEthereumEvents(ctx context.Context, client 
 func (materials *ethereumBlock) indexHub(batch *pebble.Batch, current *ethereumPosition, proxy *checkpoint.OpenedAccount, route genesis.BridgeDeployment, domain bridge.SourceDomain, id common.Hash, capacity uint64) error {
 	h := materials.Header
 	n := h.Number.Uint64()
-	treeSlot, rootSlot := hubKeys(id)
+	treeSlot := bridge.OutboxTreeSlot(id)
 	if proxy == nil {
 		return nil
 	}
@@ -286,11 +297,11 @@ func (materials *ethereumBlock) indexHub(batch *pebble.Batch, current *ethereumP
 		return errors.New("historical Ethereum Outbox capacity mismatch")
 	}
 	count := binary.BigEndian.Uint64(packed[16:24])
-	expected, ok := proxy.Words[rootSlot]
+	expected, ok := proxy.Words[bridge.OutboxRootSlot(treeSlot, (max(count, 1)-1)/capacity)]
 	if !ok {
 		return errors.New("missing historical Ethereum Outbox root")
 	}
-	if err := appendReceipts(batch, &current.Root, &current.Frontier, materials.Receipts, domain, id, capacity, route.Account, n); err != nil {
+	if err := appendReceipts(batch, &current.Root, &current.Frontier, receiptBlock{h.Hash(), materials.Transactions, materials.Receipts}, domain, id, capacity, route.Account, n); err != nil {
 		return err
 	}
 	if current.Root.Root != expected || current.Root.RootGlobalCount != count {

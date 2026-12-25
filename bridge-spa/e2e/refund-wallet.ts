@@ -4,8 +4,8 @@ import { execFileSync } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
 import { extname, join } from "node:path";
 import { chromium, expect } from "@playwright/test";
-import { mnemonicToAccount, privateKeyToAccount } from "viem/accounts";
-import { toHex, type Hash } from "viem";
+import { privateKeyToAccount } from "viem/accounts";
+import { toHex, type Hash, type LocalAccount } from "viem";
 import { installLiveWallet, connect, confirm } from "./live-wallet.ts";
 
 const [work, direction, sourceHash, id] = process.argv.slice(2);
@@ -22,7 +22,8 @@ const pair = cfg.pairs[0],
   base = new URL("http://bridge.localhost");
 const signer =
   direction === "e2m"
-    ? mnemonicToAccount("test test test test test test test test test test test junk")
+    ? ((await import(join(import.meta.dirname, "../../tools/bridge/accounts.mjs")))
+        .deployer as LocalAccount)
     : privateKeyToAccount(toHex(3, { size: 32 }));
 const browser = await chromium.launch({
   channel: process.env.BRIDGE_BROWSER_CHANNEL ?? "chromium",

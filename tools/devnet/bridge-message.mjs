@@ -10,17 +10,24 @@ const contracts = parseAbi([
 ]);
 
 export function executionSummary(logs) {
-  let succeeded = 0;
-  for (const { args } of logs) {
-    if (!isTerminal(args.status)) throw Error("Unexpected MessageExecuted status");
-    if (args.status === bridgeStatus.succeeded) succeeded++;
-  }
+  const status = (log) => {
+    if (log.eventName === "MessageExecuted") return bridgeStatus.succeeded;
+    if (
+      log.eventName !== "AssetCancelled" ||
+      ![bridgeStatus.cancelledByRecipient, bridgeStatus.cancelledByRetirement].includes(
+        log.args.reason,
+      )
+    )
+      throw Error("Unexpected Dispatcher event");
+    return log.args.reason;
+  };
+  const succeeded = logs.filter((l) => status(l) === bridgeStatus.succeeded).length;
   const last = logs.at(-1);
   return {
     succeeded,
-    failed: logs.length - succeeded,
-    lastMessage: last?.args.messageID,
-    lastStatus: last?.args.status,
+    cancelled: logs.length - succeeded,
+    lastMessage: last?.args.messageId,
+    lastStatus: last && status(last),
     transaction: last?.transactionHash,
   };
 }
@@ -68,9 +75,9 @@ export async function messageStatus(id, pair, l1, l2, acceptedExecution) {
       retirement,
     };
     if (status === bridgeStatus.succeeded) return { ...result, stage: "succeeded" };
-    if (status === bridgeStatus.failed && m.kind === "generic")
-      return { ...result, stage: "generic-failed-final" };
-    if (status === bridgeStatus.failed) {
+    if (isTerminal(status)) {
+      if (m.kind !== "asset") throw Error("Generic cannot be cancelled");
+
       const refund = await prepareRefund(
         {
           source,
@@ -100,6 +107,7 @@ export async function messageStatus(id, pair, l1, l2, acceptedExecution) {
         ...result,
         stage: {
           disabled: "message-disabled",
+          unprepared: "waiting-for-receiving-route",
           paused: "delivery-paused",
           target: "waiting-for-target-code",
         }[waiting],
@@ -120,7 +128,7 @@ export async function messageStatus(id, pair, l1, l2, acceptedExecution) {
     const capacity = BigInt(instance.capacity);
     const tree = bridgeTreeID({
       sourceDomain: m.sourceDomain,
-      outboxInstanceId: instance.id,
+
       epochCapacity: capacity,
       bridgeVersion: instance.bridgeVersion,
     });

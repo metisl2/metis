@@ -53,7 +53,7 @@ func TestFreshMETISBacking(t *testing.T) {
 			}
 			for _, contract := range []deployment{
 				{"DevelopmentMETIS", token, []any{holder, wei(tc.reserve)}},
-				{"L1BridgeEscrow", escrow, []any{common.HexToAddress("0x1003"), common.HexToAddress("0x1004"), token}},
+				{"L1BridgeEscrow", escrow, []any{common.HexToAddress("0x1003"), common.HexToAddress("0x1004"), token, common.HexToAddress("0x1005")}},
 			} {
 				account, err := construct(runtime.Config{ChainConfig: chain, State: db}, "../contracts/out", contract)
 				if err != nil {

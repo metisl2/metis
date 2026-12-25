@@ -68,7 +68,7 @@ func OpenExecutionView(ctx context.Context, image *genesis.Image, route string) 
 }
 
 // PrepareReference verifies an exact caller-selected immutable reference.
-// The CLI uses this path. PlanDelivery can combine references and simulate the whole call.
+// The CLI uses this path. PrepareExecution can combine references and simulate the whole call.
 func (v *ExecutionView) PrepareReference(ctx context.Context, client *http.Client, origin *url.URL, domain bridge.SourceDomain, ref common.Hash, nonce, width uint64, budget int64) (Proof, Transaction, error) {
 	p, err := BuildRange(ctx, client, origin, domain, ref, nonce, width, budget)
 	if err != nil {
@@ -81,7 +81,7 @@ func (v *ExecutionView) PrepareReference(ctx context.Context, client *http.Clien
 	if err != nil {
 		return Proof{}, Transaction{}, err
 	}
-	data, err := opening.ExecutionCalldata(p.Identity, p.Envelopes, p.Aux)
+	data, err := batchCalldata([]selection{{Proof: p, auth: rootAuthentication{opening: opening}}}, ExecutionOptions{})
 	if err != nil {
 		return Proof{}, Transaction{}, err
 	}
@@ -103,11 +103,11 @@ func (v *ExecutionView) transaction(ctx context.Context, data []byte) (Transacti
 // or by discovery under the exact source descriptor and tree ID.
 func (v *ExecutionView) opening(ctx context.Context, client *http.Client, origin *url.URL, p Proof) (bridge.RootProof, error) {
 	var proof bridge.RootProof
-	root, err := p.Identity.ID()
+	err := p.Identity.Validate()
 	if err != nil {
 		return proof, err
 	}
-	cache, err := v.call(ctx, v.dispatcher, bridge.RootAuthenticationCall(root))
+	cache, err := v.call(ctx, v.dispatcher, bridge.RootAuthenticationCall(p.Identity.RootGlobalCount, p.Identity.Root))
 	if err != nil {
 		return proof, err
 	}
@@ -119,14 +119,15 @@ func (v *ExecutionView) opening(ctx context.Context, client *http.Client, origin
 		if origin == nil {
 			return proof, errors.New("uncached root requires a static evidence mirror")
 		}
-		raw, err := readObject(ctx, client, origin, fmt.Sprintf("v1/root-evidence/%s/%s.bin", root, p.Evidence), 1<<20)
+		raw, err := readObject(ctx, client, origin, fmt.Sprintf("v1/root-evidence/%s.bin", p.Evidence), 1<<20)
 		if err != nil {
 			return proof, err
 		}
 		if crypto.Keccak256Hash(crypto.Keccak256([]byte("METIS_ROOT_EVIDENCE_V1")), crypto.Keccak256(raw)) != p.Evidence {
 			return proof, errors.New("RootEvidence identity mismatch")
 		}
-		proof, err = bridge.DecodeRootProof(raw)
+		var record []byte
+		record, proof, err = bridge.DecodeRootEvidence(raw)
 		if err != nil {
 			return proof, err
 		}
@@ -137,10 +138,10 @@ func (v *ExecutionView) opening(ctx context.Context, client *http.Client, origin
 		if id != proof.AcceptedID {
 			return proof, errors.New("accepted endpoint replaced")
 		}
-		record, err := readObject(ctx, client, origin, "v1/accepted/"+id.Hex()+"/record.bin", 384)
-		if err != nil {
-			return proof, err
+		if (post.Outbox.Count == p.Identity.RootGlobalCount) != (len(proof.OutboxAccount) == 0) {
+			return proof, errors.New("wrong proof shape for accepted checkpoint")
 		}
+
 		if !bytes.Equal(record, post.RecordABI()) {
 			return proof, errors.New("accepted record differs from Settlement")
 		}

@@ -8,6 +8,8 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/metisl2/metis/executor/imt"
+
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
 
@@ -69,8 +71,8 @@ func TestStageRootVector(t *testing.T) {
 	}
 	alternate := m
 	alternate.TileFormatVersion++
-	ref := alternate.refBytes()
-	if tagged("ROOT_REF", ref) == m.RootRef || !bytes.Equal(ref[:32], m.RootIdentity[:]) || !bytes.Equal(ref[64:], m.Evidence[:]) || alternate.Tree != m.Tree {
+	ref := imt.RootRefBytes(root.Identity, alternate.TileFormatVersion, m.Evidence)
+	if tagged("ROOT_REF", ref) == m.RootRef || !bytes.Equal(ref[:32], root.Identity.SourceDomain[:]) || !bytes.Equal(ref[160:], m.Evidence[:]) || alternate.Tree != m.Tree {
 		t.Fatal("tile format must isolate RootRefs and retain the on-chain identity")
 	}
 	for key, expected := range v.Objects {
@@ -83,19 +85,24 @@ func TestStageRootVector(t *testing.T) {
 	if err != nil || task != (Task{m, a.Height, stage, true}) {
 		t.Fatalf("staged task = %+v, %v", task, err)
 	}
-	// A provider can regenerate a proof for the same Accepted record and checkpoint.
-	// Both immutable RootRefs may be staged before the consumer reaches the Inbox.
-	a.Opening.Account = append(a.Opening.Account, []byte{2})
-	if err := a.Stage(root.Identity, record, stage, inbox, true); err != nil {
-		t.Fatalf("replacement proof could not stage its own RootRef: %v", err)
+	// A later Accepted endpoint can supply the same checkpoint. Both
+	// immutable references must survive retries without overwriting the first.
+	a.Height++
+	a.Accepted[0] ^= 1
+	next := v.Accepted
+	next.H = a.Height
+	if err := a.Stage(root.Identity, next.RecordABI(), stage, inbox, true); err != nil {
+		t.Fatal(err)
+	}
+	evidence := filepath.Join(stage, "v1/root-evidence", m.Evidence.Hex()+".bin")
+	if err := os.WriteFile(evidence, []byte{1}, 0600); err != nil {
+		t.Fatal(err)
+	}
+	a.Height, a.Accepted = v.Accepted.H, v.AcceptedID
+	if err := a.Stage(root.Identity, record, stage, inbox, true); err == nil {
+		t.Fatal("staging accepted conflicting evidence bytes")
 	}
 
-	// The same immutable Accepted key must reject different bytes before another
-	// task becomes visible, even if earlier writes in the retry succeed.
-	record[0] ^= 1
-	if err := a.Stage(root.Identity, record, stage, inbox, true); err == nil {
-		t.Fatal("staging accepted conflicting record")
-	}
 	files, err := os.ReadDir(inbox)
 	if err != nil || len(files) != 2 {
 		t.Fatalf("conflict exposed another task: %v, %v", files, err)

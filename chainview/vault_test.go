@@ -1,12 +1,12 @@
 package chainview
 
 import (
+	"bytes"
 	"encoding/json"
 	"math/big"
 	"os"
 	"testing"
 
-	"github.com/ethereum/go-ethereum/accounts/abi"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/core/types"
@@ -18,12 +18,9 @@ import (
 
 func TestOperationsVaultReceipts(t *testing.T) {
 	hash := func(n int64) common.Hash { return common.BigToHash(big.NewInt(n)) }
-	d := bridge.SourceDomain{SourceChainId: big.NewInt(1), TargetChainId: big.NewInt(3), SourceNetworkInstanceId: hash(2), TargetNetworkInstanceId: hash(4), OutboxInstanceId: hash(5), BridgeVersion: 1, Direction: bridge.MetisToEthereum}
+	d := bridge.SourceDomain{SourceChainId: big.NewInt(3), SourceNetworkInstanceId: hash(4), TargetChainId: big.NewInt(1), TargetNetworkInstanceId: hash(2), OutboxInstanceId: hash(6), BridgeVersion: 1, Direction: bridge.MetisToEthereum}
 	outbox := genesis.OutboxAddress()
-	dataType, err := abi.NewType("bytes", "", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
+
 	var logs []*types.Log
 	for _, kind := range []string{"generic", "asset"} {
 		raw, err := os.ReadFile("../spec/testvectors/bridge/" + kind + ".json")
@@ -31,36 +28,39 @@ func TestOperationsVaultReceipts(t *testing.T) {
 			t.Fatal(err)
 		}
 		var vectors []struct {
-			Canonical               hexutil.Bytes
-			MessageID, SourceDomain common.Hash
+			Canonical hexutil.Bytes
+			Event     struct {
+				Topics []common.Hash
+				Data   hexutil.Bytes
+			}
 		}
 		if err = json.Unmarshal(raw, &vectors); err != nil {
 			t.Fatal(err)
 		}
 		v := vectors[1]
-		nonce, amount := hash(7), hash(10)
 		if kind == "asset" {
-			// A second append at the next nonce, with a new fee version and zero price.
-			nonce, amount = hash(8), hash(0)
-			copy(v.Canonical[64:96], nonce[:])
-			copy(v.Canonical[160:192], hash(10).Bytes())
-			copy(v.Canonical[192:224], amount[:])
-			_, ids, err := bridge.DecodeAppended(d, v.Canonical)
+			e := &v.Event
+			_, c, err := bridge.DecodeAppended(d, 8, v.Canonical)
 			if err != nil {
 				t.Fatal(err)
 			}
-			v.MessageID = ids.MessageID
+			e.Topics[1], e.Topics[2] = c.MessageID, hash(8)
+			copy(e.Data[64:96], hash(10).Bytes())
+			clear(e.Data[96:128])
 		}
-		data, err := (abi.Arguments{{Type: dataType}}).Pack([]byte(v.Canonical))
-		if err != nil {
-			t.Fatal(err)
-		}
-		logs = append(logs, &types.Log{Address: outbox, Topics: []common.Hash{bridgeFeeCollected, v.MessageID}, Data: amount.Bytes()}, &types.Log{Address: outbox, Topics: []common.Hash{bridge.MessageAppendedID, v.MessageID, v.SourceDomain, nonce}, Data: data})
+		logs = append(logs, &types.Log{Address: outbox, Topics: v.Event.Topics, Data: v.Event.Data})
 	}
 	wrongID := *logs[0]
-	wrongID.Topics = []common.Hash{bridgeFeeCollected, logs[2].Topics[1]}
-	wrongAmount := *logs[0]
-	wrongAmount.Data = hash(9).Bytes()
+	wrongID.Topics = append([]common.Hash(nil), logs[0].Topics...)
+	wrongID.Topics[1] = logs[1].Topics[1]
+	wrongVersion := *logs[0]
+	wrongVersion.Data = bytes.Clone(logs[0].Data)
+	clear(wrongVersion.Data[64:96])
+	missingAmount := *logs[0]
+	missingAmount.Data = logs[0].Data[:96]
+	extra := *logs[0]
+	extra.Data = append(bytes.Clone(logs[0].Data), make([]byte, 32)...)
+
 	forged := *logs[0]
 	forged.Address = common.Address{1}
 	_, vault := genesis.FeeVaultAddresses()
@@ -73,11 +73,11 @@ func TestOperationsVaultReceipts(t *testing.T) {
 		{"generic and zero fee asset", logs, false, false, 10},
 		{"reverted", logs, true, false, 0},
 		{"other emitter", []*types.Log{&forged}, false, false, 0},
-		{"wrong price", []*types.Log{&wrongAmount, logs[1]}, false, true, 0},
+		{"zero fee version", []*types.Log{&wrongVersion, logs[1]}, false, true, 0},
 		{"wrong id", []*types.Log{&wrongID, logs[1]}, false, true, 0},
-		{"missing fee", logs[1:2], false, true, 0},
-		{"missing append", logs[:1], false, true, 0},
-		{"duplicate fee", append([]*types.Log{logs[0]}, logs...), false, true, 0},
+		{"missing amount", []*types.Log{&missingAmount}, false, true, 0},
+		{"trailing data", []*types.Log{&extra}, false, true, 0},
+		{"duplicate append", append([]*types.Log{logs[0]}, logs...), false, true, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := &types.Receipt{Status: types.ReceiptStatusSuccessful, CumulativeGasUsed: 21000, Logs: tc.events}

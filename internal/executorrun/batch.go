@@ -22,10 +22,9 @@ type batchMember struct {
 	id, leaf common.Hash
 }
 
-// Both batch methods encode canonical, word-aligned envelopes in bytes[].
-// Each entry contributes its offset and length in addition to its contents.
+// A dynamic tuple in Envelope[] adds one offset to its archived ABI bytes.
 func envelopeArrayBytes(raw []byte) uint64 {
-	return uint64(len(raw)) + 2*common.HashLength
+	return uint64(len(raw)) + common.HashLength
 }
 
 // Only speculative batches may drop members to fit the encoded transaction.
@@ -128,14 +127,11 @@ func (round *scanRound) restoreBatch(ctx context.Context) ([]scheduler.Reservati
 		return nil, err
 	}
 	frozen := round.pending.Intent.Messages
-	envelopes, err := round.recordedEnvelopes(tx, frozen)
+	messages, err := round.recordedMessages(tx, frozen)
 	if err != nil {
 		return nil, err
 	}
-	messages := make([]bridge.Message, len(envelopes))
-	for i, env := range envelopes {
-		messages[i] = bridge.Message{Envelope: env, ID: frozen[i]}
-	}
+
 	return round.restoreMessages(ctx, messages)
 }
 
@@ -160,7 +156,7 @@ func (round *scanRound) restoreMessages(ctx context.Context, messages []bridge.M
 		if r.Included == nil {
 			return nil, txmanager.ErrBusy
 		}
-		return round.messageSettlement(ctx, *old.TransactionNonce, *r, msg.Envelope, msg.ID)
+		return round.messageSettlement(ctx, *old.TransactionNonce, *r, msg.ID)
 	}
 	return rows, round.queue.RestoreBatch(rows, round.now, round.nonce, resolve)
 }
@@ -244,10 +240,8 @@ func (round *scanRound) resumeBatch(ctx context.Context, reserved []scheduler.Re
 
 func (round *scanRound) readyBatch(ctx context.Context, jobs []candidate, limit uint64) ([]batchMember, error) {
 	var members []batchMember
-	remaining := uint64(unsignedTransactionLimit)
-	if n := round.permission.MaxCalldataBytes; n != 0 {
-		remaining = min(remaining, n)
-	}
+	remaining := round.batchByteBudget()
+
 	fresh := len(round.pending.Intent.Messages) == 0
 	versions := round.pending.Versions
 	signed := len(versions) > 0 && len(versions[len(versions)-1].Raw) != 0
@@ -261,12 +255,16 @@ func (round *scanRound) readyBatch(ctx context.Context, jobs []candidate, limit 
 		if fresh && envelopeArrayBytes(raw) > remaining {
 			break
 		}
-		message, leaf, err := bridge.DecodeMessage(job.source, raw)
+		message, leaf, err := bridge.DecodeMessage(job.source, job.item.Nonce, raw)
 		if err != nil {
 			return nil, err
 		}
-		if message.SourceNonce != job.item.Nonce {
-			return nil, errors.New("indexed batch nonce mismatch")
+		eligible, err := round.batchEligible(fresh, message)
+		if err != nil {
+			return nil, err
+		}
+		if !eligible {
+			continue
 		}
 		err = round.indexedMessageReady(ctx, &jobs[i], message, leaf)
 		// Preserve the frozen order. Only an already signed version can
@@ -309,12 +307,7 @@ func (round *scanRound) batchData(ctx context.Context, members []batchMember) ([
 		for end < len(members) && contiguous(members[end-1], members[end]) {
 			end++
 		}
-		if i == 0 && end == len(members) {
-			return round.segmentCalldata(ctx, members)
-		}
-		if round.batchMethod.Sig != bridge.ExecuteMessagesSignature {
-			return nil, errWaiting
-		}
+
 		if len(segments) == bridge.MaxBatchRanges {
 			return nil, errWaiting
 		}
@@ -328,18 +321,9 @@ func (round *scanRound) batchData(ctx context.Context, members []batchMember) ([
 	return bridge.EncodeBatch(segments)
 }
 
-func (round *scanRound) segmentCalldata(ctx context.Context, members []batchMember) ([]byte, error) {
-	leaves := make([]common.Hash, len(members))
-	raws := make([][]byte, len(members))
-	for i, m := range members {
-		raws[i], leaves[i] = m.raw, m.leaf
-	}
-	return round.calldata(ctx, members[0].candidate, raws, leaves)
-}
-
-func (round *scanRound) buildSegment(ctx context.Context, members []batchMember) (bridge.RootInput, bridge.MessageRange, error) {
+func (round *scanRound) buildSegment(ctx context.Context, members []batchMember) (bridge.RootInput, bridge.RangeInput, error) {
 	var root bridge.RootInput
-	var part bridge.MessageRange
+	var part bridge.RangeInput
 	part.StartNonce = members[0].item.Nonce
 	leaves := make([]common.Hash, len(members))
 	for i, m := range members {
@@ -351,12 +335,8 @@ func (round *scanRound) buildSegment(ctx context.Context, members []batchMember)
 		return root, part, err
 	}
 	root.Identity = opening.root
-	if opening.proof.OriginIdentity != (common.Hash{}) {
-		root.AuthenticationEvidence, err = round.method.Inputs[1:2].Pack(opening.proof)
-		if err != nil {
-			return root, part, err
-		}
-	}
+	root.AuthenticationEvidence = opening.proof
+
 	for _, node := range opening.aux {
 		part.AuxiliaryHashes = append(part.AuxiliaryHashes, node)
 	}
@@ -427,16 +407,13 @@ func (round *scanRound) prepareExecution(ctx, check context.Context, members []b
 			return nil, err
 		}
 	}
-	// A frozen single message can use any of the three dispatcher methods.
-	call := scheduler.Prepared{To: round.cfg.Dispatcher, Data: tx.Data()}
-	messages, err := round.decodeCall(members[0].source, call)
-	if err != nil {
+	if err := round.bindIndexedCall(members[0].source, tx, intent.Messages); err != nil {
+		// Stop planning on a source mismatch. ErrBusy would allow a split.
+		if errors.Is(err, txmanager.ErrBusy) {
+			return nil, errors.New("dispatcher messages differ from selected source")
+		}
 		return nil, err
 	}
-	if !slices.Equal(intent.Messages, messageIDs(messages)) {
-		return nil, errors.New("dispatcher messages differ from selected source")
-	}
-	round.indexedMessages, round.indexedData = messages, tx.Data()
 	return round.authorizeExecution(check, round.view, round.permission, intent, tx)
 }
 
@@ -481,13 +458,10 @@ func verifyIndexedProposal(x *indexer.Index, old scheduler.Reservation) error {
 	if err != nil {
 		return err
 	}
-	env, err := bridge.DecodeRecordedDelivery(old.Domain, old.Due.ProposedMessage, raw)
-	if err != nil {
+	if _, err := bridge.DecodeRecordedDelivery(old.Domain, old.Due.Nonce, old.Due.ProposedMessage, raw); err != nil {
 		return errors.Join(errQueueProposal, err)
 	}
-	if env.SourceNonce != old.Due.Nonce {
-		return errQueueProposal
-	}
+
 	return nil
 }
 
@@ -525,4 +499,18 @@ func (round *scanRound) submitReserved(ctx context.Context, marks []scheduler.Re
 		err = round.queue.Reserve(marks, revisit, round.nonce)
 	}
 	return hash, err
+}
+
+func (round *scanRound) batchEligible(fresh bool, message bridge.Message) (bool, error) {
+	if !fresh {
+		return true, nil
+	}
+	return retryAllowed(round.manager, round.permission, message, true)
+}
+
+func (round *scanRound) batchByteBudget() uint64 {
+	if n := round.permission.MaxCalldataBytes; n != 0 {
+		return min(uint64(unsignedTransactionLimit), n)
+	}
+	return unsignedTransactionLimit
 }

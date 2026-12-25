@@ -1,6 +1,16 @@
 {
-  "messageID": "0x46138ed63cbd899edd1f7c5bc360674a7add4c987988157b4507db2cc8db3870",
-  "slot": "0x10331628c58a0b5eace06d50772e4edd7de4cb9429599d34cb70379e102187ef",
-  "status": { "none": 0, "succeeded": 1, "failed": 2, "disabled": 3 },
-  "terminal": [1, 2]
+  "messageID": "0x6bcf983498817f8eb6910ecc7f4b0a3b1f7c1ec015d1edd2dedc9ec68702ba30",
+  "slot": "0x438f5d8c69f63678f0b7c56fc0b6c7ce02fa9d65932fa2da9e79ea9c2b73a518",
+  "status": {
+    "none": 0,
+    "succeeded": 1,
+    "cancelledByRecipient": 2,
+    "cancelledByRetirement": 3,
+    "disabled": 4
+  },
+  "terminal": [
+    1,
+    2,
+    3
+  ]
 }
