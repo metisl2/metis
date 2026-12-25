@@ -480,7 +480,7 @@ async function readRootEvidence(
   return proof;
 }
 
-async function buildExecution(
+async function buildRange(
   plan: ExecutionPlan,
   wanted: DeliveryRequest,
   rootRef: Hash,
@@ -505,14 +505,23 @@ async function buildExecution(
     messages: canonicals.map(asEnvelope),
     auxiliaryHashes: aux,
   };
-  const data = encodeDelivery(range, wanted);
-  await client.call({ to: route.dispatcher, data, account: wanted.account, ...fixed });
+  return { rootRef, rootID, range };
+}
 
+async function buildExecution(
+  plan: ExecutionPlan,
+  wanted: DeliveryRequest,
+  rootRef: Hash,
+  expectedRoot?: Hash,
+) {
+  const { range } = await buildRange(plan, wanted, rootRef, expectedRoot);
+  const { fixed } = await plan.checkedRoute();
+  const to = plan.route.dispatcher;
+  const data = encodeDelivery(range, wanted);
+  await plan.client.call({ to, data, account: wanted.account, ...fixed });
   return {
     rootRef,
-    rootID,
-    range,
-    transaction: { to: route.dispatcher, data, value: 0n },
+    transaction: { to, data, value: 0n },
   };
 }
 
@@ -528,11 +537,16 @@ export async function discoverStaticExecution(
   const { rootRef, transaction } = await discover(
     executionPlan(origin, client, route, reader, view),
     wanted,
+    buildExecution,
   );
   return { rootRef, transactions: [transaction] };
 }
 
-async function discover(plan: ExecutionPlan, wanted: DeliveryRequest) {
+async function discover<T>(
+  plan: ExecutionPlan,
+  wanted: DeliveryRequest,
+  build: (...args: Parameters<typeof buildRange>) => Promise<T>,
+) {
   const { origin, reader } = plan;
   if (!isHash(wanted.tree) || wanted.epoch < 0n || wanted.nonce < 0n)
     throw Error("invalid message locator");
@@ -547,7 +561,7 @@ async function discover(plan: ExecutionPlan, wanted: DeliveryRequest) {
     if (typeof id !== "string" || !isHash(id) || tried.has(id)) return;
     tried.add(id);
     try {
-      return await buildExecution(plan, wanted, id, expectedRoot);
+      return await build(plan, wanted, id, expectedRoot);
     } catch (error) {
       if (error instanceof CatalogRootMismatch) tried.delete(id);
       if (error instanceof OutsideRootRange && expectedRoot) uncovered.add(expectedRoot);
@@ -617,11 +631,13 @@ export async function discoverStaticBatch(
   const plan = executionPlan(origin, client, route, reader);
   await plan.pin();
   const refs: Hash[] = [];
+  // Validate each range independently. Only the ordered transaction sees
+  // state changes made by preceding ranges.
   for (const request of wanted) {
     const { rootRef, rootID, range } =
       request.rootRef === undefined
-        ? await discover(plan, request)
-        : await buildExecution(plan, request, request.rootRef);
+        ? await discover(plan, request, buildRange)
+        : await buildRange(plan, request, request.rootRef);
     refs.push(rootRef);
     for (let i = 0; i < range.messages.length; i++) {
       const nonce = request.nonce + BigInt(i);

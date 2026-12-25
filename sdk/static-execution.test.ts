@@ -15,6 +15,7 @@ import {
   hexToBytes,
   keccak256,
   parseAbiParameters,
+  RpcRequestError,
   toHex,
   toRlp,
   zeroAddress,
@@ -177,6 +178,7 @@ test("static wallet discovery and execution", async (t) => {
   const twoCandidates = { chain: 1, genesis: 1, head: 1, code: 2, getter: 4, roots: 2 };
   let rejectNextCode = false;
   let onCacheRead: (() => void) | undefined;
+  let simulate: ((data: Hex) => void) | undefined;
   const client = createPublicClient({
     transport: custom({
       request: async ({ method, params }) => {
@@ -229,6 +231,7 @@ test("static wallet discovery and execution", async (t) => {
           settlementReads++;
           return settlementReplies.get(BigInt("0x" + params[0].data.slice(10)));
         }
+        simulate?.(params[0].data);
         return "0x";
       },
     }),
@@ -287,6 +290,50 @@ test("static wallet discovery and execution", async (t) => {
         /target deployment differs/,
       );
     }
+  });
+  await t.test("batch simulation preserves effects across dependent ranges", async (t) => {
+    const path = "v1/rootrefs/" + v.next + ".bin";
+    objects.set(path, hexToBytes(rawNext));
+    t.after(() => {
+      objects.delete(path);
+      simulate = undefined;
+    });
+    const calls: Hex[] = [];
+    simulate = (data) => {
+      calls.push(data);
+      const call = decodeFunctionData({ abi: contracts, data });
+      assert.equal(call.functionName, "executeMessages");
+      // The target needs the credit from message 1 to process message 0.
+      // Each eth_call starts from the same pinned state.
+      let credited = false;
+      for (const range of call.args[0]) {
+        if (range.startNonce === 1n) credited = true;
+        else if (!credited)
+          throw new RpcRequestError({
+            url: origin.href,
+            body: { method: "eth_call", data },
+            error: { code: 3, message: "execution reverted: missing credit" },
+          });
+      }
+    };
+    const credit = { ...wanted, nonce: 1n };
+    const spend = { ...wanted, rootRef: v.next };
+    for (const ranges of [
+      [credit, spend],
+      [{ ...credit, rootRef: v.next }, wanted],
+    ]) {
+      const batch = await discoverStaticBatch(origin, client, config, ranges);
+      assert.equal(batch.transactions[0].data, v.batch.cached);
+      assert.deepEqual(calls.splice(0), [v.batch.cached]);
+    }
+    await assert.rejects(
+      () => discoverStaticBatch(origin, client, config, [spend, credit]),
+      /missing credit/,
+    );
+    await assert.rejects(
+      () => staticExecution(origin, client, config, wanted, v.next),
+      /missing credit/,
+    );
   });
   await t.test("catalog placement, cached roots and overlapping ranges", async () => {
     await assert.rejects(() => discoverStaticExecution(origin, client, config, wanted));
