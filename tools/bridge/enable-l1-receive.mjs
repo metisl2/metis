@@ -10,7 +10,7 @@ import {
   defineChain,
   http,
 } from "viem";
-import { mnemonicToAccount } from "viem/accounts";
+import { bridgeOwner } from "./accounts.mjs";
 const [work, range = "first"] = process.argv.slice(2);
 const load = (path) => JSON.parse(readFileSync(path));
 const { el0 } = load(join(work, "sources.json"));
@@ -23,7 +23,8 @@ const chain = defineChain({
   nativeCurrency: { name: "Ether", symbol: "ETH", decimals: 18 },
   rpcUrls: { default: { http: [el0] } },
 });
-const account = mnemonicToAccount("test test test test test test test test test test test junk");
+const { dispatcherOwner } = load(join(work, "bridge-deployment/plan.json")).config;
+const account = bridgeOwner(dispatcherOwner);
 const client = createPublicClient({ chain, transport: http(el0) });
 const wallet = createWalletClient({ chain, transport: http(el0), account });
 const receiver = { address: suite.l1Dispatcher, abi: abi("L1BridgeDispatcher") };
@@ -59,6 +60,7 @@ assert.equal(events.length, 1, "missing activation for the selected Accepted rec
 const { transactionHash: transaction, blockHash: block } = events[0];
 // GenericPrepared binds the domain. The mined calldata also binds the selected Accepted record.
 const tx = await client.getTransaction({ hash: transaction });
+assert(isAddressEqual(tx.from, account.address), "activation signer changed");
 assert(isAddressEqual(tx.to, suite.l1Dispatcher));
 assert.equal(tx.blockHash, block);
 assert.equal(

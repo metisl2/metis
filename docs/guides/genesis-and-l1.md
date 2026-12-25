@@ -105,7 +105,7 @@ Publication checks both streams against the approved frozen block and historical
 
 ## Start Local Ethereum L1
 
-Install Docker Compose, Go, Bash, curl, jq, and OpenSSL. Live tests also require Node.js and the contract dependencies installed by `make bootstrap`.
+Install Docker Compose, Go, Bash, curl, jq, OpenSSL, Node.js and pnpm. Run `make bootstrap-js` before starting L1. Startup derives the local fee recipient before importing validator keys or starting services. Live contract tests also need Foundry and the contract dependencies installed by `make bootstrap`.
 
 All local networks use `minimal` with Amsterdam and Gloas active at genesis. The [Compose configuration](../../tools/l1/compose.yaml) connects two execution peers and two Beacon peers. Each Beacon node uses its own execution engine. Both pairs sign and propose on one chain.
 
@@ -116,12 +116,16 @@ All local networks use `minimal` with Amsterdam and Gloas active at genesis. The
 
 Use the ethPandaOps `prysm-beacon-chain` and `prysm-validator` images tagged `develop-minimal-7fc7f06`. Both embed the [Prysm release commit](https://github.com/OffchainLabs/prysm/releases/tag/v7.4.1-rc.0). The other client pins follow the [Hoodi client list](https://blog.ethereum.org/2026/12/01/glamsterdam-hoodi-reschedule#client-releases) with Geth fixed at v1.17.12. The script caches ethgen v0.0.3 in `.local/bin/ethgen`. It creates a 128-validator chain with three-second slots. The checkpoint, DA, settlement and bridge fixtures supply their own 64-validator genesis, normally split 32/32. The partition test gives 16 keys to Prysm and 48 to Lighthouse.
 
+The standalone `bash tools/l1/checkpoint-live.sh` and `bash tools/l1/window/run.sh` fixtures preallocate 1 test ETH to the [registrar](l1-deployment.md#local-ethereum-roles) at Genesis. Account 0 deploys the HistoryRegistry implementation and proxy. Account 2 pays for registration from its opening balance. The standalone check verifies the balance at block zero and exactly two deployer transactions.
+
+Standalone Registry deployment saves `window/registry-<Ethereum genesis hash>.json` only after both creation receipts arrive. If interrupted after either creation and before this file is saved, a retry on the same chain can repeat creation. Start a fresh standalone fixture in that case. Once saved, keep the record with its chain for reuse. The Settlement and Bridge Foundry journals cover separate deployments.
+
 For the first run choose a new data directory and a unique lowercase Compose project. Keep the previous project and wallet separate. A legacy wallet may already contain every validator key. Startup rejects that wallet, missing signing histories and reuse with a different project. Never copy keys from an existing network into a second running validator.
 
 ```sh
 export METIS_L1_DATA="$PWD/build/l1-dual"
 export COMPOSE_PROJECT_NAME=metis-l1-dual
-make contracts-build
+make bootstrap-js contracts-build
 docker compose -f tools/l1/compose.yaml pull
 bash tools/l1/up.sh
 bash tools/l1/capture.sh

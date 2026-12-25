@@ -76,6 +76,8 @@ abstract contract GenericDelivery is IDispatcher, BridgeOwner, PrincipalAuthorit
         emit DeliveryPaused(value);
     }
 
+    // The owner check only reads state and runs before entering the guard.
+    // forge-lint: disable-next-line(non-reentrant-not-first)
     function setMessageDisabled(bytes32 id, bool value) external onlyOwner nonReentrant {
         require(result[id].code == (value ? ResultCode.None : ResultCode.Disabled), InvalidDelivery());
         result[id].code = value ? ResultCode.Disabled : ResultCode.None;
@@ -104,16 +106,21 @@ abstract contract GenericDelivery is IDispatcher, BridgeOwner, PrincipalAuthorit
 
     function _authenticate(OutboxStorage.Claim memory claim, bytes calldata proof) internal virtual;
 
+    // Floor to the first nonce of the epoch. Any invalid leaf rejects the entire range.
     function _verify(MessageRange calldata part) private {
         uint64 r = part.rootCount;
+        // forge-lint: disable-next-line(require-revert-in-loop)
         require(r != 0, InvalidDelivery());
+        // forge-lint: disable-next-line(divide-before-multiply)
         uint64 base = ((r - 1) / epochCapacity) * epochCapacity;
+        // forge-lint: disable-next-item(require-revert-in-loop)
         require(
             part.startNonce >= base && part.startNonce < r && part.messages.length != 0
                 && part.messages.length <= r - part.startNonce,
             InvalidDelivery()
         );
         bytes32[] memory leaves = new bytes32[](part.messages.length);
+        // forge-lint: disable-next-item(require-revert-in-loop)
         for (uint64 i; i < leaves.length; ++i) {
             Envelope calldata e = part.messages[i];
             uint64 nonce = part.startNonce + i;
@@ -141,6 +148,7 @@ abstract contract GenericDelivery is IDispatcher, BridgeOwner, PrincipalAuthorit
         }
     }
 
+    // Invalid ranges and failed calls revert the batch. Strict delivery also rejects skips.
     function executeMessages(MessageRange[] calldata ranges, uint64 gasFloor, bool requireAll) external nonReentrant {
         require(ranges.length != 0 && ranges.length <= 32, InvalidDelivery());
         for (uint256 i; i < ranges.length; ++i) {
@@ -148,6 +156,7 @@ abstract contract GenericDelivery is IDispatcher, BridgeOwner, PrincipalAuthorit
             _verify(cur);
             for (uint256 j; j < i; ++j) {
                 MessageRange calldata other = ranges[j];
+                // forge-lint: disable-next-item(require-revert-in-loop)
                 require(
                     cur.startNonce + cur.messages.length <= other.startNonce
                         || other.startNonce + other.messages.length <= cur.startNonce,
@@ -159,6 +168,7 @@ abstract contract GenericDelivery is IDispatcher, BridgeOwner, PrincipalAuthorit
             MessageRange calldata cur = ranges[i];
             for (uint64 j; j < cur.messages.length; ++j) {
                 bool delivered = _deliver(cur.startNonce + j, cur.messages[j], gasFloor);
+                // forge-lint: disable-next-line(require-revert-in-loop)
                 require(delivered || !requireAll, InvalidDelivery());
             }
         }
@@ -168,6 +178,7 @@ abstract contract GenericDelivery is IDispatcher, BridgeOwner, PrincipalAuthorit
         return code == ResultCode.None || code == ResultCode.Disabled;
     }
 
+    // The guarded batch records success only after the call or payout succeeds.
     function _deliver(uint64 nonce, Envelope calldata e, uint64 gasFloor) private returns (bool) {
         bytes32 id = B.messageID(sourceDomain, nonce, e);
         ResultCode code = result[id].code;
@@ -188,6 +199,7 @@ abstract contract GenericDelivery is IDispatcher, BridgeOwner, PrincipalAuthorit
             _call(id, e.sourceSender, g, g.targetGas > gasFloor ? g.targetGas : gasFloor);
         }
         result[id].code = ResultCode.Succeeded;
+        // forge-lint: disable-next-line(reentrancy-events)
         emit MessageExecuted(id);
         return true;
     }
@@ -210,16 +222,21 @@ abstract contract GenericDelivery is IDispatcher, BridgeOwner, PrincipalAuthorit
         }
     }
 
+    // Guarded cancellation records the terminal result before emitting.
     function _cancel(bytes32 id, ResultCode code, uint64 cutoff) private {
         result[id] = MessageResult(code, cutoff);
+        // forge-lint: disable-next-line(reentrancy-events)
         emit AssetCancelled(id, code, cutoff);
     }
 
+    // A refund is final only after the guarded payout succeeds.
     function _refund(bytes32 id, AssetTransfer calldata t) internal {
         _pay(id, Payout.Refund, t);
+        // forge-lint: disable-next-line(reentrancy-events)
         emit PrincipalRefunded(id, t.refundRecipient, t.amount);
     }
 
+    // Each guarded delivery consumes a single payout authorization before recording success.
     function _pay(bytes32 id, Payout purpose, AssetTransfer memory t) private {
         Principal.Asset memory a =
             Principal.resolve(registry, t.mappingCommitment, purpose == Payout.Delivery ? deposit : !deposit);
@@ -231,18 +248,22 @@ abstract contract GenericDelivery is IDispatcher, BridgeOwner, PrincipalAuthorit
                     eth ? IEscrow.payETH.selector : IEscrow.payERC20.selector, id, purpose, a.underlying, t
                 )
             );
+            // forge-lint: disable-next-line(calls-loop, reentrancy-no-eth)
             if (eth) IEscrow(escrow).payETH(id, purpose, t);
+            // forge-lint: disable-next-line(calls-loop, reentrancy-no-eth)
             else IEscrow(escrow).payERC20(id, purpose, t);
         } else if (a.kind == AssetKind.METIS) {
             _authorize(
                 a.representation, Principal.payout(IReserve.payNative.selector, id, purpose, a.representation, t)
             );
+            // forge-lint: disable-next-line(calls-loop, reentrancy-no-eth)
             IReserve(a.representation).payNative(id, purpose, t);
         } else {
             address fund = a.kind == AssetKind.Legacy ? LEGACY_TOKEN_CONTROLLER : a.representation;
             _authorize(
                 fund, Principal.payout(IRepresentation.mintBridgeAsset.selector, id, purpose, a.representation, t)
             );
+            // forge-lint: disable-next-line(calls-loop, reentrancy-no-eth)
             IRepresentation(fund).mintBridgeAsset(id, purpose, t);
         }
         _consumed();
@@ -252,12 +273,16 @@ abstract contract GenericDelivery is IDispatcher, BridgeOwner, PrincipalAuthorit
         return (activeID, activeCaller, activeCommitment);
     }
 
+    // Guarded batch execution verifies the caller and requires each target call to succeed.
     function _call(bytes32 id, address sender, GenericCall memory g, uint64 effective) private {
+        // forge-lint: disable-next-line(calls-loop)
         address predicted = factory.callerAddress(sourceDomain, sender);
         activeID = id;
         activeCaller = predicted;
         activeCommitment = B.callHash(id, B.sourceKey(sourceDomain, sender), g.target, g.data, effective);
+        // forge-lint: disable-next-line(calls-loop, reentrancy-no-eth, require-revert-in-loop)
         require(factory.getOrCreate(sourceDomain, sender) == predicted, InvalidDelivery());
+        // forge-lint: disable-next-line(calls-loop, reentrancy-no-eth)
         IGenericCaller(predicted).execute(g.target, g.data, effective);
         activeID = 0;
         activeCaller = address(0);
@@ -268,6 +293,7 @@ abstract contract GenericDelivery is IDispatcher, BridgeOwner, PrincipalAuthorit
         return (uint160(target) >= 1 && uint160(target) <= 17) || uint160(target) == 0x100;
     }
 
+    // Extract the three-byte delegation marker and the following twenty-byte address.
     function isExecutableTarget(address target) public view returns (bool) {
         if (_precompile(target)) return true;
         uint256 size = target.code.length;
@@ -277,7 +303,9 @@ abstract contract GenericDelivery is IDispatcher, BridgeOwner, PrincipalAuthorit
             extcodecopy(target, 0, 0, 23)
             prefix := mload(0)
         }
+        // forge-lint: disable-next-line(unsafe-typecast)
         if (bytes3(prefix) != hex"ef0100") return true;
+        // forge-lint: disable-next-line(unsafe-typecast)
         address delegated = address(bytes20(prefix << 24));
         return !_precompile(delegated) && delegated.code.length != 0;
     }

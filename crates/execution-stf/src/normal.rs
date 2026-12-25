@@ -793,6 +793,66 @@ fn distribute_key_reveal_tip(
     Ok(())
 }
 
+#[derive(alloy_rlp::RlpDecodable)]
+struct ExtWitness {
+    headers: Vec<Header>,
+    codes: Vec<Bytes>,
+    nodes: Vec<Bytes>,
+    _keys: Vec<Bytes>,
+}
+
+pub(super) struct ParentExecution {
+    pub(super) header: Header,
+    ancestors: std::collections::BTreeMap<u64, B256>,
+    codes: Vec<Bytes>,
+    nodes: Vec<Bytes>,
+}
+
+impl ParentExecution {
+    pub(super) fn open(raw: &[u8], parent_hash: B256, parent_number: u64) -> Result<Self> {
+        let witness: ExtWitness = decode_exact(raw).context("invalid geth execution witness")?;
+        let (header, ancestors) =
+            authenticate_headers(witness.headers, parent_hash, parent_number)?;
+        Ok(Self {
+            header,
+            ancestors,
+            codes: witness.codes,
+            nodes: witness.nodes,
+        })
+    }
+}
+
+pub(super) fn authenticate_headers(
+    mut headers: Vec<Header>,
+    parent_hash: B256,
+    parent_number: u64,
+) -> Result<(Header, std::collections::BTreeMap<u64, B256>)> {
+    // geth FromExtWitness orders headers by height before checking their parent links.
+    headers.sort_unstable_by_key(|h| h.number);
+    let header = headers.pop().context("missing execution parent header")?;
+    ensure!(
+        header.mix_hash == B256::ZERO
+            && header.hash_slow() == parent_hash
+            && header.number == parent_number,
+        "execution parent mismatch"
+    );
+    let mut ancestors = std::collections::BTreeMap::from([(parent_number, parent_hash)]);
+    let mut expected_hash = header.parent_hash;
+    let mut number = parent_number;
+    for ancestor in headers.into_iter().rev() {
+        number = number.checked_sub(1).context("ancestor before genesis")?;
+        ensure!(
+            ancestor.mix_hash == B256::ZERO
+                && ancestor.number == number
+                && ancestor.hash_slow() == expected_hash,
+            "ancestor chain mismatch"
+        );
+        ancestors.insert(number, expected_hash);
+        expected_hash = ancestor.parent_hash;
+    }
+    Ok((header, ancestors))
+}
+
 #[cfg(test)]
 mod intervals;
 
@@ -1195,64 +1255,4 @@ mod tests {
         assert_eq!(db.account(vault)?.unwrap().balance, U256::MAX);
         Ok(())
     }
-}
-
-#[derive(alloy_rlp::RlpDecodable)]
-struct ExtWitness {
-    headers: Vec<Header>,
-    codes: Vec<Bytes>,
-    nodes: Vec<Bytes>,
-    _keys: Vec<Bytes>,
-}
-
-pub(super) struct ParentExecution {
-    pub(super) header: Header,
-    ancestors: std::collections::BTreeMap<u64, B256>,
-    codes: Vec<Bytes>,
-    nodes: Vec<Bytes>,
-}
-
-impl ParentExecution {
-    pub(super) fn open(raw: &[u8], parent_hash: B256, parent_number: u64) -> Result<Self> {
-        let witness: ExtWitness = decode_exact(raw).context("invalid geth execution witness")?;
-        let (header, ancestors) =
-            authenticate_headers(witness.headers, parent_hash, parent_number)?;
-        Ok(Self {
-            header,
-            ancestors,
-            codes: witness.codes,
-            nodes: witness.nodes,
-        })
-    }
-}
-
-pub(super) fn authenticate_headers(
-    mut headers: Vec<Header>,
-    parent_hash: B256,
-    parent_number: u64,
-) -> Result<(Header, std::collections::BTreeMap<u64, B256>)> {
-    // geth FromExtWitness orders headers by height before checking their parent links.
-    headers.sort_unstable_by_key(|h| h.number);
-    let header = headers.pop().context("missing execution parent header")?;
-    ensure!(
-        header.mix_hash == B256::ZERO
-            && header.hash_slow() == parent_hash
-            && header.number == parent_number,
-        "execution parent mismatch"
-    );
-    let mut ancestors = std::collections::BTreeMap::from([(parent_number, parent_hash)]);
-    let mut expected_hash = header.parent_hash;
-    let mut number = parent_number;
-    for ancestor in headers.into_iter().rev() {
-        number = number.checked_sub(1).context("ancestor before genesis")?;
-        ensure!(
-            ancestor.mix_hash == B256::ZERO
-                && ancestor.number == number
-                && ancestor.hash_slow() == expected_hash,
-            "ancestor chain mismatch"
-        );
-        ancestors.insert(number, expected_hash);
-        expected_hash = ancestor.parent_hash;
-    }
-    Ok((header, ancestors))
 }

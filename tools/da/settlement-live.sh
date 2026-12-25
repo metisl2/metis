@@ -40,9 +40,10 @@ if [[ ${1:-} == safe ]]; then
   # Compiling after acceptance can consume the entire nonfinal Safe window.
   go test -c -o "$work/safe.test" ./cmd/metis-node
 fi
+deployer_prefund=$(node tools/bridge/accounts.mjs deployer-prefund)
 "$generator" init --preset-base minimal --out "$work" --chain-id 754157 --validator-count 64 --fork gloas \
   --execution-contracts system,utils --consensus-param SLOT_DURATION_MS=2000 \
-  --prefund 0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266=100000000000000000000
+  --prefund "$deployer_prefund"
 "$generator" generate --config "$work/genesis.yaml" --out "$work/network"
 (umask 077; openssl rand -hex 32 > "$work/jwt")
 METIS_L1_DATA="$work" bash tools/l1/up.sh

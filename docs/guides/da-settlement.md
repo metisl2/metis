@@ -320,9 +320,13 @@ node tools/da/check-proof-delivery.mjs build/metis-node build/metis-da \
 
 The check recomputes the signature journal from installed history, invokes the locally pinned verifier, verifies L1 finality and the official publication prefix, matches the signature range to one complete Manifest from the authenticated ordered list and compares the aggregate bytes with the direct acceptance transaction. Its output includes the public ArtifactID, both verified versions, BatchID, BatchCommitment, AcceptedID and transaction hash. Repeat for each Batch using the same aggregate and AcceptedID, including when its internal height has no record. Use an approved production route and verifier for release evidence. The recursive child-program and VK negative fixtures belong to the external Guest delivery.
 
+## Recover a local development submission
+
+Use the original local deployment and the same verified inputs, Blobs and saved `PART.checkpoint.json`. Stop the submitting worker before manual recovery. Run `node tools/da/accept-local.mjs "$WORK" "$PART" next --resume` from the repository root. If a matching range was already included, the command checks the historical proof configuration, account 4 as the successful receipt sender, the exact calldata and the accepted record before rebuilding `PART.accepted.json`. If no matching acceptance exists, the command can pin and submit a new development proof. The independent finalized evidence reader accepts any protocol-authorized Prover.
+
 ## Native registration evidence
 
-These commands target the local Ethereum devnet (chain ID 754157) with the development HistoryRegistry instance and `HistoryVersion` 1 for Gloas from genesis. From the repository root run `make contracts-build`. Set `WORK` to the deployment directory containing the approved network in `source/`, `route.json`, `sources.json` with both CL/EL pairs, the funded registrar's `registrar.key` and the persistent `window/` journal. The account must match `route.registrar`. Keep these inputs private.
+These commands target the local Ethereum devnet (chain ID 754157) with the development HistoryRegistry instance and `HistoryVersion` 1 for Gloas from genesis. From the repository root run `make contracts-build`. Set `WORK` to the deployment directory containing the approved network in `source/`, `route.json`, `sources.json` with both CL/EL pairs and the persistent `window/` journal. The [local registrar](l1-deployment.md#local-ethereum-roles) uses Ethereum account 2 and must match `route.registrar`. Keep these inputs private.
 
 Use `node tools/genesis/register-checkpoint.mjs "$WORK" follow` for continuous maintenance. For one-shot collection, stop the worker using that journal first. Set `ACCEPTED_ID` to the exact ID emitted by Settlement. Omitting that argument processes all discovered endpoints and reports incomplete work if a later checkpoint is still needed. Retry with the same journal.
 

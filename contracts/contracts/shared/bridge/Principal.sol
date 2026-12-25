@@ -10,7 +10,9 @@ import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol
 abstract contract PrincipalAuthority is IPrincipalAuthority {
     bytes32 private transient pendingPrincipal;
 
+    // Every payout in a batch needs its own single-use authorization.
     function _authorize(address fund, bytes32 action) internal {
+        // forge-lint: disable-next-line(require-revert-in-loop)
         require(pendingPrincipal == 0, InvalidPrincipal());
         pendingPrincipal = keccak256(abi.encode(fund, action));
     }
@@ -22,7 +24,9 @@ abstract contract PrincipalAuthority is IPrincipalAuthority {
         pendingPrincipal = 0;
     }
 
+    // An unconsumed authorization invalidates the whole batch.
     function _consumed() internal view {
+        // forge-lint: disable-next-line(require-revert-in-loop)
         require(pendingPrincipal == 0, InvalidPrincipal());
     }
 }
@@ -37,9 +41,12 @@ library Principal {
         uint8 decimals;
     }
 
+    // Every transfer must resolve a valid route. Its commitment already binds the generation.
     function resolve(IRegistry registry, bytes32 c, bool deposit) internal view returns (Asset memory a) {
         uint8 mask;
+        // forge-lint: disable-next-line(calls-loop, unused-return)
         (a.underlying, a.representation, a.kind, a.decimals,, mask) = registry.route(c);
+        // forge-lint: disable-next-line(require-revert-in-loop)
         require(mask & (deposit ? 1 : 2) != 0, IRegistry.InvalidMapping());
     }
 
@@ -50,7 +57,9 @@ library Principal {
         return a.representation == b.representation;
     }
 
+    // Invalid payout purposes must revert the batch.
     function payee(Payout purpose, AssetTransfer memory t) internal pure returns (address) {
+        // forge-lint: disable-next-item(require-revert-in-loop)
         require(
             t.amount != 0 && t.recipient != address(0) && t.refundRecipient != address(0),
             IPrincipalAuthority.InvalidPrincipal()
@@ -58,9 +67,11 @@ library Principal {
         return purpose == Payout.Delivery ? t.recipient : t.refundRecipient;
     }
 
+    // Reject the batch if any transfer has an invalid recipient.
     function validatePayees(AssetKind kind, AssetTransfer memory t, bool deposit, address escrow) internal pure {
         address ethPayee = payee(deposit ? Payout.Refund : Payout.Delivery, t);
         address metisPayee = deposit ? t.recipient : t.refundRecipient;
+        // forge-lint: disable-next-item(require-revert-in-loop)
         require(
             ethPayee != escrow && (kind != AssetKind.ETH || ethPayee != nativeTransferAddress())
                 && (kind != AssetKind.METIS
@@ -102,6 +113,7 @@ library Principal {
     }
 
     // The caller holds the business lock throughout the three balance comparisons.
+    // Exact balance deltas exclude tokens that charge fees or change balances during transfer.
     function transferExact(IERC20 token, address from, address to, uint256 amount) internal {
         uint256 beforeFrom = token.balanceOf(from);
         uint256 beforeTo = token.balanceOf(to);
@@ -118,6 +130,7 @@ library Principal {
                 IPrincipalAuthority.InvalidPrincipal()
             );
         }
+        // forge-lint: disable-next-item(incorrect-strict-equality)
         require(
             token.balanceOf(from) == beforeFrom - amount && token.balanceOf(to) == beforeTo + amount
                 && token.totalSupply() == supply,

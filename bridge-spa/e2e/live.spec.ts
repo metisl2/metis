@@ -19,6 +19,7 @@ import {
   isAddressEqual,
   keccak256,
   toHex,
+  zeroAddress,
   type Abi,
   type Hash,
   parseAbi,
@@ -55,6 +56,7 @@ const localMake = (target: string, args: string[] = []) =>
 
 const controls = parseAbi([
   "function owner() view returns (address)",
+  "function pendingOwner() view returns (address)",
   "function pauseDelivery(bool)",
   "function paused() view returns (bool)",
   "function pauseSending(bool)",
@@ -128,13 +130,36 @@ test("browser transfers all fresh assets and generic calls through the persisten
       .toMatchObject({ messageID, status, stage: expect.stringMatching(stage) });
     observations.push(observed!);
   }
-  const { businessOwner, devnetOwner } = (await import(
-    join(root, "tools/bridge/accounts.mjs")
-  )) as {
-    businessOwner: LocalAccount;
+  const { deployer, devnetOwner } = (await import(join(root, "tools/bridge/accounts.mjs"))) as {
+    deployer: LocalAccount;
     devnetOwner: LocalAccount;
   };
-  expect(devnetOwner.address).not.toBe(businessOwner.address);
+  expect(devnetOwner.address).not.toBe(deployer.address);
+  await test.step("verify direct ownership from proxy creation through route activation", async () => {
+    const { contracts } = JSON.parse(
+      readFileSync(join(work, "bridge-deployment/addresses.json"), "utf8"),
+    );
+    const events = parseAbi([
+      "event OwnershipTransferred(address indexed previousOwner, address indexed newOwner)",
+      "event OwnershipTransferStarted(address indexed previousOwner, address indexed newOwner)",
+    ]);
+    for (const [address, deployment] of [
+      [p.l1.outbox, contracts.Hub],
+      [p.l1.dispatcher, contracts.Dispatcher],
+    ] as const) {
+      const blockNumber = BigInt(deployment.blockNumber);
+      const proxy = { address, abi: controls, blockNumber };
+      expect(await l1.readContract({ ...proxy, functionName: "owner" })).toBe(devnetOwner.address);
+      expect(await l1.readContract({ ...proxy, functionName: "pendingOwner" })).toBe(zeroAddress);
+      const logs = await l1.getLogs({ address, events, fromBlock: blockNumber, toBlock: "latest" });
+      expect(logs).toHaveLength(1);
+      expect(logs[0]).toMatchObject({
+        eventName: "OwnershipTransferred",
+        transactionHash: deployment.transactionHash,
+        args: { previousOwner: zeroAddress, newOwner: devnetOwner.address },
+      });
+    }
+  });
   const operations: {
     chainId: number;
     hash: Hash;

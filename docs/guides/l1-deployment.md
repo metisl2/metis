@@ -259,9 +259,32 @@ For local acceptance, `bash tools/deployment/check.sh` exercises the deployment,
 
 A completed journal re-exports the original deployment at its receipt blocks. Compare the original hashes and the latest Owner settings separately. Never resubmit initialization or replay a price update to recreate the original settings. For a persistent bridge ceremony retain each numbered `.tx` and each stage's `.signed.json` with the same work directory and chain pair. If L1 registration was confirmed before the Metis list was saved, resume the same stage in order. Verify the stored chain, sender, destination, calldata, value and mined receipt before reusing it. Once the Metis signatures exist, resume those transactions. Stop on a mismatch and reconcile the journal.
 
-The existing DA and bridge scenarios call the same Foundry stages and additionally prepare their funded accounts, development proof verifiers, tokens and scenario-specific METIS backing. Their existing `route.json` and `bridge.json` remain the inputs to the DA tools and Executor.
+### Local Ethereum roles
 
-To recover an interrupted local deployment, rerun the same local entry point with its original work directory and scenario. It reuses the approved Genesis and resumes the saved Foundry journal. Local account funding and METIS backing are transactions in that journal. A completed journal can regenerate the route files without sending funds again.
+Use a fresh directory and Compose project for the local DA and bridge scenarios. The [development accounts](../../tools/bridge/accounts.mjs) are public test keys for isolated chains only. The indices below apply to Ethereum. Metis Genesis, Executor keys and temporary browser wallets are independent.
+
+| Index | Responsibility | Initial gas source |
+| --- | --- | --- |
+| 0 | Deploy contracts, fund wallets, pin development proofs, own Settlement, Registry and Vault. Also own Hub and Dispatcher in one-shot scenarios | 100 test ETH at Genesis |
+| 1 | Own ProxyAdmins, approve proof configurations and append upgrades | 1 test ETH at settlement deployment |
+| 2 | Register checkpoints | 1 test ETH at settlement deployment, or at Genesis for the standalone checkpoint and historical window fixtures |
+| 3 | Own the persistent Hub and Dispatcher from proxy creation and operate both routes | Funded to 0.1 test ETH before setup |
+| 4 | Submit `acceptRange` | 1 test ETH at settlement deployment |
+
+Check `settlement-deployment/plan.json` and use the deployment block in `settlement-deployment/addresses.json` for historical reads. Expect `authorizedProvers` to return true only for account 4 among these accounts. The two generated publisher wallets each receive 1 test ETH and only the DA publisher grant. Keep both encrypted keystores and password files with the plan. The settlement journal records these payments. The bridge journal separately records METIS backing. The resulting `route.json` and `bridge.json` supply the DA tools and Executor.
+
+Opening balances and spending budgets are independent. Each publisher account file sets `DailyBudgetWei`, the publication permit sets `CumulativeBudgetWei`, and the route records `registrationBudgetWei`. Each currently specifies 1 test ETH. Changing the initial Gas funding leaves these values unchanged.
+
+Keep the original work directory private. Before planning, the script publishes each complete wallet as `publisher.keys/` or `relay.keys/` with its address, encrypted keystore and password. A retry reuses these directories. An interrupted temporary directory has no grant. Missing committed files or a conflict with the planned publisher addresses stops recovery. Restore the original wallet material before retrying.
+
+For a persistent bridge, run `make bridge-devnet-up` with the original `METIS_BRIDGE_WORK` and Compose project. The one-shot `settlement-live.sh` and `settlement-reorg.sh` scripts create a new network on each invocation. To resume only the deployment phase while the original chain is running, set `WORK` to its repository-relative directory, verify `sources.json` and the approved `source/`, and stop other writers. Run the applicable command from the repository root.
+
+- For settlement alone run `node tools/da/deploy-local.mjs "$WORK"`.
+- For a bridge run `bash tools/bridge/deploy.sh "$WORK" "$KIND"` with the original deployment kind (`bridge`, `asset`, `eth`, `metis` or `devnet`). Use `bridge` for `bridge-empty` and `eth` for `browser-refunds`.
+
+The saved Foundry journals include account funding and METIS backing. A completed deployment regenerates route files without repeating payments. Keep the original chain, plan and journal together. These commands do not resume the rest of a one-shot scenario.
+
+Keep both execution endpoints in `sources.json` synchronized to the original chain. New broadcasts and partial journal resumes use `el0`. Completed journals use `el1` to verify receipts and state at the original blocks, including Settlement verification before Bridge planning or recovery. When the endpoints differ, export waits up to 15 seconds per receipt for the archive to catch up. It requires the original transaction hash. If a receipt times out or historical state is unavailable, check archive synchronization and access, then retry with the saved journals. Re-exporting both completed journals should reproduce the same route files and leave the deployer nonce unchanged.
 
 ## Register a standard ERC20
 

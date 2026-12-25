@@ -56,11 +56,14 @@ contract L1BridgeDispatcher is GenericDelivery, IL1Dispatcher {
         );
     }
 
+    // The owner check only reads state and runs before entering the guard.
+    // forge-lint: disable-next-line(non-reentrant-not-first)
     function prepareGenericReceiving(uint64 height, bytes32 id) external onlyOwner nonReentrant {
         _postGenesis(height, id);
         _prepareGeneric();
     }
 
+    // forge-lint: disable-next-line(non-reentrant-not-first)
     function prepareAssetReceiving(bytes32 c, uint64 height, bytes32 id) external onlyOwner nonReentrant {
         _postGenesis(height, id);
         _prepareAsset(c);
@@ -69,6 +72,7 @@ contract L1BridgeDispatcher is GenericDelivery, IL1Dispatcher {
     function retireAssetReceiving(bytes32 c, uint64 height, bytes32 id, StateOpening calldata opening)
         external
         onlyOwner
+        // forge-lint: disable-next-line(non-reentrant-not-first)
         nonReentrant
     {
         bytes32 state = OutboxStorage.accepted(settlement, height, id).postAnchor.executionStateRoot;

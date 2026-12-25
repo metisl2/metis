@@ -21,7 +21,8 @@ import {
   keccak256,
   toHex,
 } from "viem";
-import { generatePrivateKey, privateKeyToAccount, mnemonicToAccount } from "viem/accounts";
+import { deployer } from "./accounts.mjs";
+import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 import {
   bridgeTreeID,
   discoverStaticBatch,
@@ -65,7 +66,6 @@ const chain = defineChain({
   nativeCurrency: { name: "Ether", symbol: "ETH", decimals: 18 },
   rpcUrls: { default: { http: [config.rpc] } },
 });
-const treasury = mnemonicToAccount("test test test test test test test test test test test junk");
 const wallet = createWalletClient({
   chain,
   transport: http(sources.el0),
@@ -218,7 +218,7 @@ const send = async (tx) => {
   return r;
 };
 async function fundWallet() {
-  const funder = createWalletClient({ chain, account: treasury, transport: http(sources.el0) });
+  const funder = createWalletClient({ chain, account: deployer, transport: http(sources.el0) });
   const funding = await funder.sendTransaction({
     to: wallet.account.address,
     value: parseEther("0.1"),

@@ -62,18 +62,25 @@ contract L2BridgeDispatcher is GenericDelivery, IL2Dispatcher {
         return sourceHub.codeHash;
     }
 
+    // Only the bootstrap stage controls activation.
     function _started() private view {
+        // forge-lint: disable-next-line(unused-return)
         (, BootstrapStage stage) = LOCAL.bootstrap();
         require(stage != BootstrapStage.Unverified, InvalidRoute());
     }
 
+    // The owner check only reads state and runs before entering the guard.
+    // forge-lint: disable-next-line(non-reentrant-not-first)
     function prepareGenericReceiving() external onlyOwner nonReentrant {
         _started();
         _prepareGeneric();
     }
 
+    // The owner check is read-only. Only the withdrawal status matters here.
+    // forge-lint: disable-next-line(non-reentrant-not-first)
     function prepareAssetReceiving(bytes32 c, bytes32 withdrawal) external onlyOwner nonReentrant {
         _started();
+        // forge-lint: disable-next-line(unused-return)
         (SendStatus status,) = LOCAL.sendRoute(LOCAL.sourceDomain(), withdrawal);
         require(status == SendStatus.Enabled && Principal.equivalent(registry, c, true, withdrawal), InvalidRoute());
         _prepareAsset(c);
@@ -88,6 +95,7 @@ contract L2BridgeDispatcher is GenericDelivery, IL2Dispatcher {
     function retireAssetReceiving(bytes32 c, bytes32 originID, StateOpening calldata opening)
         external
         onlyOwner
+        // forge-lint: disable-next-line(non-reentrant-not-first)
         nonReentrant
     {
         _retire(c, OutboxStorage.read(sourceHub, _state(originID), OutboxStorage.routeSlot(sourceDomain, c), opening));

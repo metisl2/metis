@@ -1,7 +1,8 @@
 // Driven by check.sh with a disposable, unlocked Anvil.
 import { deriveLegacyLeaves, legacyBatch, checkBatch } from "./legacy.mjs";
 import { checkOpening } from "./genesis.mjs";
-import { businessOwner } from "../bridge/accounts.mjs";
+import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
+import * as accounts from "../bridge/accounts.mjs";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { createServer } from "node:http";
@@ -43,6 +44,7 @@ for (const { protocolVersion, scheduleCommitment, proofConfigHash } of [
   });
 }
 const [work, url] = process.argv.slice(2);
+const sources = { el0: url, el1: url };
 const client = createPublicClient({ transport: http(url) });
 const [deployer, upgradeOwner, owner] = await client.request({ method: "eth_accounts" });
 const chainId = await client.getChainId();
@@ -380,7 +382,7 @@ const bridge = {
   receiverCodeHash: id("receiver"),
   outboxCodeHash: id("outbox"),
   factoryCodeHash: keccak256(await client.getCode({ address: factory })),
-  funding: { upgradeOwnerWei: 7, backingWei: 29 },
+  funding: { backingWei: 29 },
 };
 for (const [field, value, message] of [
   ["anchor", [id("different allocation"), ...bridge.anchor.slice(1)], /settlement anchor/],
@@ -394,7 +396,7 @@ for (const [field, value, message] of [
 await plan("bridge-fixtures", bridge, "bridge");
 const suite = await broadcast("bridge-fixtures");
 const afterBridge = await nonce();
-const retryBridge = await deployLocal("bridge", join(work, "bridge-fixtures"), bridge, url, []);
+const retryBridge = await deployLocal("bridge", join(work, "bridge-fixtures"), bridge, sources, []);
 assert.deepEqual(retryBridge.record, suite);
 assert.equal(await nonce(), afterBridge);
 assert.equal(
@@ -422,7 +424,7 @@ for (const [functionName, args] of [
 }
 const addresses = record("bridge-fixtures");
 renameSync(addresses, addresses + ".before-restart");
-const resumed = await deployLocal("bridge", join(work, "bridge-fixtures"), bridge, url, []);
+const resumed = await deployLocal("bridge", join(work, "bridge-fixtures"), bridge, sources, []);
 assert.deepEqual(resumed.record, suite);
 assert.deepEqual(JSON.parse(readFileSync(addresses)), suite);
 assert.equal(await nonce(), afterBridge + 2);
@@ -1030,14 +1032,32 @@ assert.deepEqual(await run("export", join(work, "bridge"), { url }), result);
 // from the confirmed prefix and keep its original creation receipt.
 const recovery = join(work, "recovery");
 const recoveryNonce = await nonce();
+const publisher = privateKeyToAccount(generatePrivateKey());
 const recoveryConfig = {
   ...config,
   nonce: recoveryNonce,
-  funding: { relay: owner, relayWei: 19, registrar: upgradeOwner, registrarWei: 23 },
+  provers: [accounts.prover.address],
+  publishers: [publisher.address],
+  funding: {
+    upgradeOwnerWei: 7,
+    proverWei: 19,
+    publisherWei: 11,
+    registrar: accounts.registrar.address,
+    registrarWei: 23,
+  },
 };
-const balanceBefore = await client.getBalance({ address: owner });
+const recipients = [accounts.upgradeOwner, accounts.prover, accounts.registrar, publisher];
+assert.equal(
+  new Set([accounts.deployer, accounts.devnetOwner, ...recipients].map((a) => a.address)).size,
+  6,
+);
+const balances = () =>
+  Promise.all(recipients.map(({ address }) => client.getBalance({ address, cacheTime: 0 })));
+const balanceBefore = await balances();
 await plan("recovery", recoveryConfig);
 let sent = 0;
+let historyPruned = false;
+let laggingHash;
 
 const proxy = createServer(async (req, res) => {
   const chunks = [];
@@ -1045,12 +1065,24 @@ const proxy = createServer(async (req, res) => {
   const body = Buffer.concat(chunks);
   const message = JSON.parse(body);
   res.setHeader("content-type", "application/json");
-  if (message.method === "eth_sendRawTransaction" && sent++ > 0) {
+  if (message.method === "eth_getTransactionReceipt" && message.params[0] === laggingHash) {
+    if (req.url === "/archive") laggingHash = undefined;
+    res.end(JSON.stringify({ jsonrpc: "2.0", id: message.id, result: null }));
+    return;
+  }
+  const unavailable =
+    historyPruned && message.method === "eth_getCode" && message.params[1].startsWith("0x");
+  if (unavailable || (message.method === "eth_sendRawTransaction" && sent++ > 0)) {
     res.end(
       JSON.stringify({
         jsonrpc: "2.0",
         id: message.id,
-        error: { code: -32000, message: "injected submission interruption" },
+        error: {
+          code: -32000,
+          message: unavailable
+            ? "historical state unavailable on el0"
+            : "injected submission interruption",
+        },
       }),
     );
     return;
@@ -1073,7 +1105,7 @@ try {
         "broadcast",
         recovery,
         "--private-key",
-        "0x" + Buffer.from(businessOwner.getHdKey().privateKey).toString("hex"),
+        "0x" + Buffer.from(accounts.deployer.getHdKey().privateKey).toString("hex"),
         "--slow",
       ],
       {
@@ -1094,17 +1126,73 @@ try {
   );
   const first = JSON.parse(readFileSync(partialJournal)).transactions[0].hash;
   assert(first);
-  const retry = () =>
-    deployLocal("settlement", recovery, recoveryConfig, url, [
-      "--private-key",
-      "0x" + Buffer.from(businessOwner.getHdKey().privateKey).toString("hex"),
-      "--slow",
-    ]);
-  await retry();
+  const completed = await deployLocal("settlement", recovery, recoveryConfig, sources, [
+    "--private-key",
+    "0x" + Buffer.from(accounts.deployer.getHdKey().privateKey).toString("hex"),
+    "--slow",
+  ]);
   const completedNonce = await nonce();
-  await retry();
+  const endpoint = "http://127.0.0.1:" + proxy.address().port;
+  // The archive may still be importing the Settlement block when Bridge planning starts.
+  laggingHash = suite.contracts.Settlement.transactionHash;
+  assert(laggingHash);
+  await assert.rejects(
+    deployLocal(
+      "bridge",
+      join(work, "lagging-plan"),
+      { ...bridge, outboxDomain: zeroHash },
+      { el0: url, el1: endpoint + "/archive" },
+      [],
+    ),
+    /settlement Outbox domain/,
+  );
+  assert.equal(laggingHash, undefined);
+  laggingHash = first;
+  await assert.rejects(
+    deployLocal(
+      "settlement",
+      recovery,
+      recoveryConfig,
+      { el0: url, el1: endpoint + "/stalled" },
+      [],
+    ),
+    { name: "WaitForTransactionReceiptTimeoutError" },
+  );
+  laggingHash = undefined;
+  // A delayed retry must still verify both completed journals at their original blocks.
+  historyPruned = true;
+
+  await assert.rejects(
+    deployLocal("settlement", recovery, recoveryConfig, { el0: endpoint, el1: endpoint }, []),
+    /historical state unavailable on el0/,
+  );
+  const delayed = { el0: endpoint, el1: url };
+  const settlementExport = await deployLocal("settlement", recovery, recoveryConfig, delayed, []);
+  assert.deepEqual(settlementExport.record, completed.record);
+  const bridgeExport = await deployLocal(
+    "bridge",
+    join(work, "bridge-fixtures"),
+    bridge,
+    delayed,
+    [],
+  );
+  assert.deepEqual(bridgeExport.record, suite);
+  // A new bridge plan also has to read the old Settlement block before validating its domain.
+  await assert.rejects(
+    deployLocal(
+      "bridge",
+      join(work, "delayed-plan"),
+      { ...bridge, outboxDomain: zeroHash },
+      delayed,
+      [],
+    ),
+    /settlement Outbox domain/,
+  );
   assert.equal(await nonce(), completedNonce);
-  assert.equal(await client.getBalance({ address: owner }), balanceBefore + 19n);
+  assert.deepEqual(
+    (await balances()).map((v, i) => v - balanceBefore[i]),
+    [7n, 19n, 23n, 11n],
+  );
   const recovered = JSON.parse(readFileSync(record("recovery")));
   assert.equal(recovered.contracts.HistoryRegistryImplementation.transactionHash, first);
   assert.notEqual(recovered.contracts.HistoryRegistry.transactionHash, first);

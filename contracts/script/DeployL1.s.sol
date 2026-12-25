@@ -186,8 +186,16 @@ contract DeployL1 is Script {
             if (signer == owner) L1Settlement(target).setProver(provers[i], true);
         }
         if (development && vm.keyExistsJson(cfg, ".funding")) {
-            fund(configAddress(".funding.relay"), configUint(".funding.relayWei"));
+            fund(adminOwner, configUint(".funding.upgradeOwnerWei"));
+            uint256 proverWei = configUint(".funding.proverWei");
+            for (uint256 i; i < provers.length; ++i) {
+                fund(provers[i], proverWei);
+            }
             fund(configAddress(".funding.registrar"), configUint(".funding.registrarWei"));
+            uint256 publisherWei = configUint(".funding.publisherWei");
+            for (uint256 i; i < publishers.length; ++i) {
+                fund(publishers[i], publisherWei);
+            }
         }
     }
 
@@ -358,13 +366,10 @@ contract DeployL1 is Script {
         }
         require(forwarder.codehash == keccak256(vm.getDeployedCode(artifact)), "NativeTransfer code");
         record("NativeTransfer", forwarder, reused);
-        if (development && vm.keyExistsJson(cfg, ".funding")) {
-            fund(adminOwner, configUint(".funding.upgradeOwnerWei"));
-            if (vm.keyExistsJson(cfg, ".funding.backingWei")) {
-                uint256 backing = configUint(".funding.backingWei");
-                require(IERC20(metis).transfer(escrow, backing), "development METIS funding");
-                require(IERC20(metis).balanceOf(escrow) == backing, "development METIS backing");
-            }
+        if (development && vm.keyExistsJson(cfg, ".funding.backingWei")) {
+            uint256 backing = configUint(".funding.backingWei");
+            require(IERC20(metis).transfer(escrow, backing), "development METIS funding");
+            require(IERC20(metis).balanceOf(escrow) == backing, "development METIS backing");
         }
     }
 }

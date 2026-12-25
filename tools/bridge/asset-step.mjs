@@ -1,4 +1,5 @@
 // Source and target transactions for a fresh, independently registered asset mapping.
+import { bridgeOwner, deployer } from "./accounts.mjs";
 import { existsSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import assert from "node:assert/strict";
@@ -39,7 +40,7 @@ export async function assetStep({
   route,
   l1,
   l2,
-  wallet,
+  owners,
   file,
   load,
   save,
@@ -57,8 +58,9 @@ export async function assetStep({
   abi,
 }) {
   const retirementWorker = privateKeyToAccount(toHex(11, { size: 32 })).address;
-  const address = wallet.account.address;
-  const sendL1 = (name, to, method, args) => txL1({ to, data: calldata(name, method, args) });
+  const address = deployer.address;
+  const sendL1 = (owner, name, to, method, args) =>
+    txL1({ to, data: calldata(name, method, args) }, bridgeOwner(owner));
   const kind = process.env.METIS_BRIDGE_ASSET ?? "asset";
   assert(["asset", "eth", "metis"].includes(kind));
   const eth = kind === "eth",
@@ -185,7 +187,12 @@ export async function assetStep({
   assert.equal(outbound, cfg.outboxInstances.m2e.domain);
   const changeAssetFee = async (amount) => {
     const before = await read(l1, "L1BridgeHub", cfg.l1Hub, "feeVersion");
-    const receipt = await sendL1("L1BridgeHub", cfg.l1Hub, "setFees", [1n, 1n, 1n, amount]);
+    const receipt = await sendL1(owners.outboxOwner, "L1BridgeHub", cfg.l1Hub, "setFees", [
+      1n,
+      1n,
+      1n,
+      amount,
+    ]);
     const logs = parseEventLogs({
       abi: abi("L1BridgeHub"),
       eventName: "FeesChanged",
@@ -236,7 +243,13 @@ export async function assetStep({
         [tag("ASSET_MAPPING"), domain, assetType, mapping],
       );
       // Keep each generation journaled separately across a ceremony restart.
-      const receipt = await sendL1("AssetMappingRegistry", cfg.l1Registry, "register", [[mapping]]);
+      const receipt = await sendL1(
+        owners.registryOwner,
+        "AssetMappingRegistry",
+        cfg.l1Registry,
+        "register",
+        [[mapping]],
+      );
       const logs = parseEventLogs({
         abi: abi("AssetMappingRegistry"),
         eventName: "AssetRegistered",
@@ -275,6 +288,7 @@ export async function assetStep({
     const { height, id } = await accepted("asset-bootstrap");
     for (const c of commitments) {
       const receipt = await sendL1(
+        owners.dispatcherOwner,
         "L1BridgeDispatcher",
         cfg.l1Dispatcher,
         "prepareAssetReceiving",
@@ -328,7 +342,7 @@ export async function assetStep({
         1n,
       );
     for (const c of commitments) {
-      await sendL1("L1BridgeHub", cfg.l1Hub, "enableAssetSending", [
+      await sendL1(owners.outboxOwner, "L1BridgeHub", cfg.l1Hub, "enableAssetSending", [
         c,
         height,
         id,
@@ -336,7 +350,7 @@ export async function assetStep({
       ]);
     }
     if (mixed)
-      await sendL1("L1BridgeHub", cfg.l1Hub, "enableGenericSending", [
+      await sendL1(owners.outboxOwner, "L1BridgeHub", cfg.l1Hub, "enableGenericSending", [
         height,
         id,
         await prepared(readySlot(source)),
@@ -352,7 +366,10 @@ export async function assetStep({
     const initialL2Refund = await readL2Token(l2Refund);
     const initialSupply = metis ? 0n : await read(l2, "BridgedERC20", token, "totalSupply");
     if (!eth)
-      await sendL1("DevelopmentERC20", l1Token, "approve", [cfg.l1Escrow, delivered + pending]);
+      await txL1({
+        to: l1Token,
+        data: calldata("DevelopmentERC20", "approve", [cfg.l1Escrow, delivered + pending]),
+      });
     let fees = 0n,
       genericFee = 0n,
       probeFee = 0n,
@@ -425,7 +442,10 @@ export async function assetStep({
       prices.push(await changeAssetFee(70000n));
       assert.equal(fees, 110000n);
     }
-    const closed = await sendL1("L1BridgeHub", cfg.l1Hub, "closeAssetSending", [asset, zeroHash]);
+    const closed = await sendL1(owners.outboxOwner, "L1BridgeHub", cfg.l1Hub, "closeAssetSending", [
+      asset,
+      zeroHash,
+    ]);
     assert.equal(await readL1Token(cfg.l1Escrow), initialEscrow + delivered + pending);
     if (!eth) assert.equal(await readL1Token(address), before - delivered - pending);
     assert.equal(await l1.getBalance({ address: cfg.l1Vault }), initialVault + fees);
@@ -567,7 +587,13 @@ export async function assetStep({
       // The pending withdrawal remains a liability until its proven retirement is refunded.
       const pendingID = (await events(l2, "L2Outbox", a.L2Outbox, "MessageAppended")).at(-1).args
         .messageId;
-      await sendL1("L1BridgeDispatcher", cfg.l1Dispatcher, "setMessageDisabled", [pendingID, true]);
+      await sendL1(
+        owners.dispatcherOwner,
+        "L1BridgeDispatcher",
+        cfg.l1Dispatcher,
+        "setMessageDisabled",
+        [pendingID, true],
+      );
     }
     const cutoff = mixed ? 5n : 2n;
     const key = routeSlot(source, asset);
@@ -668,12 +694,13 @@ export async function assetStep({
     }
     const key = routeSlot(outbound, asset);
     const p = await opening(l2, a.L2Outbox, [key], record.postAnchor.executionBlockHash);
-    await sendL1("L1BridgeDispatcher", cfg.l1Dispatcher, "retireAssetReceiving", [
-      asset,
-      height,
-      id,
-      single(p, key, 0x202n),
-    ]);
+    await sendL1(
+      owners.dispatcherOwner,
+      "L1BridgeDispatcher",
+      cfg.l1Dispatcher,
+      "retireAssetReceiving",
+      [asset, height, id, single(p, key, 0x202n)],
+    );
     const tx = cli("prepare-execution", "m2e", "1", String(height), id);
     const terminal = await txL1(tx);
     const replay = await txL1(tx);

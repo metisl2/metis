@@ -38,7 +38,7 @@ import {
   parseAbiParameters,
   stringToHex,
 } from "viem";
-import { mnemonicToAccount, privateKeyToAccount } from "viem/accounts";
+import { deployer, registrar, upgradeOwner } from "../bridge/accounts.mjs";
 
 const [work, mode] = process.argv.slice(2);
 const follow = mode === "follow";
@@ -77,11 +77,7 @@ assert.equal(
   chain.id,
   "registration requires the local development chain",
 );
-const account = audit
-  ? undefined
-  : settlementRun
-    ? privateKeyToAccount(readFileSync(join(work, "registrar.key"), "utf8").trim())
-    : mnemonicToAccount("test test test test test test test test test test test junk");
+const account = audit ? undefined : registrar;
 if (settlementRun && !audit)
   assert.equal(account.address, route.registrar, "incorrect registration account");
 const wallet = createWalletClient({ account, chain, transport: http(el0) });
@@ -146,23 +142,22 @@ if (!address) {
   const implementation = (
     await mined(
       await wallet.deployContract({
+        account: deployer,
         abi: artifact.abi,
         bytecode: artifact.bytecode.object,
         args: [network, instance, BigInt(spec.SLOTS_PER_EPOCH), 1],
       }),
     )
   ).contractAddress;
-  const admin = mnemonicToAccount("test test test test test test test test test test test junk", {
-    addressIndex: 2,
-  }).address;
   address = (
     await mined(
       await wallet.deployContract({
+        account: deployer,
         abi: proxy.abi,
         bytecode: proxy.bytecode.object,
         args: [
           implementation,
-          admin,
+          upgradeOwner.address,
           encodeFunctionData({ abi: artifact.abi, functionName: "historyVersion" }),
         ],
       }),
@@ -406,6 +401,7 @@ async function register(minSlot = 1n, demand) {
       if (completed) {
         if (!mode) {
           const first = await reader.getTransactionReceipt({ hash: keccak256(raw) });
+          assert.equal(first.from.toLowerCase(), registrar.address.toLowerCase());
           assert.equal(
             registeredCheckpoint(decodeEventLog({ abi: artifact.abi, ...first.logs[0] }).args).id,
             id,

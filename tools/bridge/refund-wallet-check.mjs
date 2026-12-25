@@ -16,7 +16,7 @@ import {
 } from "viem";
 import { privateKeyToAccount, generatePrivateKey } from "viem/accounts";
 import { accountStorageRoot } from "@metisl2/sdk/outbox-opening";
-import { businessOwner } from "./accounts.mjs";
+import { deployer } from "./accounts.mjs";
 import { withWalletFork } from "./wallet-fork.mjs";
 const [work, l2RPC] = process.argv.slice(2);
 const file = (p) => join(work, p),
@@ -54,7 +54,7 @@ await withWalletFork(source, receipt.blockNumber - 1n, chainID, async (rpc, scra
   });
   const fork = createPublicClient({ transport: http(rpc) });
   const gasFunding = await wallet.sendTransaction({
-    account: businessOwner,
+    account: deployer,
     to: wallet.account.address,
     value: parseEther("0.02"),
   });
@@ -123,7 +123,7 @@ const adminABI = parseAbi([
 ]);
 await assert.rejects(
   client.simulateContract({
-    account: businessOwner,
+    account: deployer,
     address: load("bridge-deployment/addresses.json").contracts.Dispatcher.admin,
     abi: adminABI,
     functionName: "upgradeAndCall",
@@ -135,7 +135,7 @@ await assert.rejects(
   }),
   (error) =>
     error.walk((e) => e.data?.errorName === "OwnableUnauthorizedAccount")?.data.args[0] ===
-    businessOwner.address,
+    deployer.address,
 );
 
 // Reopen the same pinned Dispatcher under each actual applied origin.

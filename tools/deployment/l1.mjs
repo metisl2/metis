@@ -569,10 +569,16 @@ function forge(dir, stage, c, url, expected, options) {
   }
 }
 
-export async function run(action, dir, { stage, config, url, signing = [], file } = {}) {
+export async function run(
+  action,
+  dir,
+  { stage, config, url, archiveUrl = url, signing = [], file } = {},
+) {
   dir = resolve(dir);
   assert(url, "L1_RPC_URL required");
-  const client = createPublicClient({ transport: http(url) });
+  // The bridge also exports its completed Settlement journal before planning or resuming.
+  const archiveExport = action === "export" && archiveUrl !== url;
+  const client = createPublicClient({ transport: http(archiveExport ? archiveUrl : url) });
   const planFile = join(dir, "plan.json");
   const plan = action === "plan" ? { stage, config: { ...config } } : json(planFile);
   const c = plan.config;
@@ -628,7 +634,7 @@ export async function run(action, dir, { stage, config, url, signing = [], file 
         !earlier.config.development && earlier.config.settlementProgram,
         "production bridge requires a bound production Settlement configuration",
       );
-    const prior = await run("export", c.settlementDirectory, { url });
+    const prior = await run("export", c.settlementDirectory, { url, archiveUrl });
     previous = prior.contracts;
     assert.equal(prior.network, c.network);
 
@@ -782,7 +788,16 @@ export async function run(action, dir, { stage, config, url, signing = [], file 
       hash && broadcast.receipts.some((r) => r.transactionHash === hash),
       "missing broadcast receipt",
     );
-    const receipt = await client.getTransactionReceipt({ hash });
+    // The archive may still be importing the block mined on the submission endpoint.
+    const receipt = archiveExport
+      ? await client.waitForTransactionReceipt({
+          hash,
+          checkReplacement: false,
+          pollingInterval: 500,
+          timeout: 15_000,
+        })
+      : await client.getTransactionReceipt({ hash });
+    assert.equal(receipt.transactionHash, hash);
     assert.equal(receipt.status, "success", hash);
     if (receipt.blockNumber > deploymentBlock) deploymentBlock = receipt.blockNumber;
     const tx = await client.getTransaction({ hash });
@@ -841,11 +856,12 @@ export async function run(action, dir, { stage, config, url, signing = [], file 
 }
 
 // Local callers may restart after any mined transaction or before writing their route files.
-export async function deployLocal(stage, dir, config, url, signing) {
+export async function deployLocal(stage, dir, config, { el0, el1 }, signing) {
+  const rpc = { url: el0, archiveUrl: el1 };
   const planPath = join(dir, "plan.json");
   const plan = existsSync(planPath)
     ? json(planPath)
-    : await run("plan", dir, { stage, config, url });
+    : await run("plan", dir, { stage, config, ...rpc });
   assert.equal(plan.stage, stage);
   assert.deepEqual(
     parseProtocolJSON(stringifyProtocolJSON(plan.config)),
@@ -860,7 +876,7 @@ export async function deployLocal(stage, dir, config, url, signing) {
     const log = json(path);
     action = log.receipts.length === plan.transactions.length ? "export" : "resume";
   }
-  const record = await run(action, dir, { url, signing });
+  const record = await run(action, dir, { ...rpc, signing });
   return { plan, record };
 }
 

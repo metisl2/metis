@@ -2,6 +2,7 @@ import { parseAppendedMessage } from "@metisl2/sdk/wallet";
 import { genericSlot as readySlot, bootstrap, single } from "./openings.mjs";
 // Local ceremony for the signed Gloas bridge run. Both wallet CLIs produce ordinary calldata.
 import { acceptedSlots } from "../da/accepted-layout.mjs";
+import { deployer, bridgeOwner } from "./accounts.mjs";
 import { assetStep } from "./asset-step.mjs";
 import { cacheVector } from "./cache-vector.mjs";
 import { compatibleUpgrade } from "./compatible-upgrade.mjs";
@@ -21,7 +22,7 @@ import {
   isAddressEqual,
   toHex,
 } from "viem";
-import { privateKeyToAccount, mnemonicToAccount } from "viem/accounts";
+import { privateKeyToAccount } from "viem/accounts";
 import { parseProtocolJSON } from "../da/protocol-json.mjs";
 const [work, l2RPC, action] = process.argv.slice(2);
 const load = (p) => parseProtocolJSON(readFileSync(p));
@@ -45,11 +46,7 @@ const chain = defineChain({
 });
 const l1 = createPublicClient({ chain, transport: http(l1RPC) }),
   l2 = createPublicClient({ transport: http(l2RPC) });
-const wallet = createWalletClient({
-  chain,
-  transport: http(submissionRPC),
-  account: mnemonicToAccount("test test test test test test test test test test test junk"),
-});
+const { config: owners } = load(file("bridge-deployment/plan.json"));
 const read = (client, name, address, functionName, args = []) =>
   client.readContract({ abi: abi(name), address, functionName, args });
 const calldata = (name, functionName, args) =>
@@ -79,7 +76,8 @@ const sign = async (id, to, data, value = 0n) => {
 };
 // Persistent bootstrap may be interrupted between Ethereum inclusion and saving the next L2 transaction.
 let operation = 0;
-const txL1 = async ({ to, data, value }) => {
+const txL1 = async ({ to, data, value }, account = deployer) => {
+  const wallet = createWalletClient({ chain, transport: http(submissionRPC), account });
   const request = { to, data, value: BigInt(value ?? 0) };
   let hash;
   if (process.env.METIS_BRIDGE_CEREMONY) {
@@ -246,7 +244,7 @@ if (action.startsWith("asset-")) {
     abi,
     l1,
     l2,
-    wallet,
+    owners,
     file,
     load,
     save,
@@ -388,14 +386,17 @@ if (action.startsWith("asset-")) {
   const domain = await read(l1, "L1BridgeHub", cfg.l1Hub, "sourceDomain");
   const ready = readySlot(domain);
   const p = await opening(l2, a.L2BridgeDispatcher, [ready], record.postAnchor.executionBlockHash);
-  await txL1({
-    to: cfg.l1Hub,
-    data: calldata("L1BridgeHub", "enableGenericSending", [
-      BigInt(height),
-      acceptedID,
-      single(p, ready, 1n),
-    ]),
-  });
+  await txL1(
+    {
+      to: cfg.l1Hub,
+      data: calldata("L1BridgeHub", "enableGenericSending", [
+        BigInt(height),
+        acceptedID,
+        single(p, ready, 1n),
+      ]),
+    },
+    bridgeOwner(owners.outboxOwner),
+  );
   // A waiting EOA does not block a later ready message.
   const beforeVault = await l1.getBalance({ address: cfg.l1Vault });
 
@@ -425,7 +426,10 @@ if (action.startsWith("asset-")) {
     (await l1.getBalance({ address: cfg.l1Vault })) - beforeVault,
     BigInt(send.value) + BigInt(waiting.value) + BigInt(probe.value) + BigInt(nextEpoch.value),
   );
-  await txL1({ to: cfg.l1Hub, data: calldata("L1BridgeHub", "setGenericLimits", reduced) });
+  await txL1(
+    { to: cfg.l1Hub, data: calldata("L1BridgeHub", "setGenericLimits", reduced) },
+    bridgeOwner(owners.outboxOwner),
+  );
   const l1Update = await checkReduction(l1, "L1BridgeHub", cfg.l1Hub);
   save("generic-limits.json", { l1Update, l2Update, reduced });
   const upgraded = await compatibleUpgrade(work, l1, submissionRPC, "Hub", b.Hub, () =>

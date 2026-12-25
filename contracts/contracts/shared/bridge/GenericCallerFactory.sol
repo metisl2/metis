@@ -21,10 +21,12 @@ contract GenericCallerFactory is IGenericCallerFactory {
         return Create2.computeAddress(BridgeCodec.sourceKey(source, sender), initHash);
     }
 
+    // Only the active caller address is needed to authorize creation.
     function getOrCreate(bytes32 source, address sender) external returns (address caller) {
         require(msg.sender == address(dispatcher), IGenericCaller.UnauthorizedCall());
         bytes32 key = BridgeCodec.sourceKey(source, sender);
         caller = callerAddress(source, sender);
+        // forge-lint: disable-next-line(unused-return)
         (, address active,) = dispatcher.activeGenericCall();
         require(caller == active, IGenericCaller.UnauthorizedCall());
         bytes32 expected = deployedCode[key];

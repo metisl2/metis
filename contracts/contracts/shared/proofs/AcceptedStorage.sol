@@ -26,6 +26,7 @@ library AcceptedStorage {
     /// @param record Claimed Accepted record at its recorded consensus height.
     /// @param id Expected Accepted ID.
     /// @param proof Historical deployment, configuration and Accepted record openings.
+    // Every storage opening must match the accepted record.
     function verify(
         bytes32 stateRoot,
         Route memory route,
@@ -50,6 +51,7 @@ library AcceptedStorage {
                 slot = bytes32(base + i);
             }
             (, uint256 value) = StateProof.storageTail(storageRoot, slot, first, proof.values[i + 2]);
+            // forge-lint: disable-next-line(require-revert-in-loop)
             require(bytes32(value) == words[i], StateProof.InvalidProof());
         }
     }

@@ -98,8 +98,10 @@ contract L1Origin is SystemAccess {
         _write(o);
     }
 
+    // The ring has sixteen slots.
     function _write(Origin memory o) private {
         require(o.blockHash != 0 && o.stateRoot != 0 && o.authenticationVersion != 0);
+        // forge-lint: disable-next-line(unsafe-typecast)
         uint8 index = uint8(latestSequence % CAPACITY);
         if (latestSequence >= CAPACITY) {
             bytes32 old = identity(_read(index));

@@ -117,14 +117,18 @@ contract L2Outbox is GenericOutbox, IL2Outbox {
         if (bootstrap.stage == BootstrapStage.Verified) bootstrap.stage = BootstrapStage.SendEnabledOnce;
     }
 
+    // The owner check only reads state and runs before entering the guard.
+    // forge-lint: disable-next-line(non-reentrant-not-first)
     function enableGenericSending(bytes32 originID, StateOpening calldata p) external onlyOwner nonReentrant {
         _enableGeneric(_prepared(originID, OutboxStorage.genericSlot(sourceDomain), p));
     }
 
+    // forge-lint: disable-next-line(non-reentrant-not-first)
     function enableAssetSending(bytes32 c, bytes32 originID, StateOpening calldata p) external onlyOwner nonReentrant {
         _enableAsset(c, _prepared(originID, OutboxStorage.routeSlot(sourceDomain, c), p));
     }
 
+    // forge-lint: disable-next-line(non-reentrant-not-first)
     function closeAssetSending(bytes32 c, bytes32 successor) external onlyOwner nonReentrant {
         require(
             c != successor && sendRoute[sourceDomain][successor].status == SendStatus.Enabled

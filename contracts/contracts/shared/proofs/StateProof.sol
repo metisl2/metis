@@ -86,6 +86,8 @@ library StateProof {
         pure
         returns (bool, uint256)
     {
+        // Reject an overlong sibling path before allocating the reconstructed proof.
+        // forge-lint: disable-next-line(require-revert-in-loop)
         require(tail.length <= KEY_NIBBLES, InvalidProof());
         bytes[] memory proof = new bytes[](tail.length + 1);
         proof[0] = first;

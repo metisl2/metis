@@ -5,18 +5,21 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { createPublicClient, defineChain, bytesToHex, http, parseGwei } from "viem";
-import { businessOwner as account, upgradeOwner } from "./accounts.mjs";
+import { deployer, devnetOwner, upgradeOwner } from "./accounts.mjs";
 import { bridgeSourceDomain } from "@metisl2/sdk/bridge";
 import { parseProtocolJSON } from "../da/protocol-json.mjs";
 
-const [work, manifestFile, runtimesFile] = process.argv.slice(2);
+const [work, manifestFile, runtimesFile, kind] = process.argv.slice(2);
 if (!runtimesFile)
-  throw Error("usage: node tools/bridge/deploy-l1.mjs WORK GENESIS_MANIFEST GENESIS_CODE_HASHES");
+  throw Error(
+    "usage: node tools/bridge/deploy-l1.mjs WORK GENESIS_MANIFEST GENESIS_CODE_HASHES [KIND]",
+  );
 const json = (p) => parseProtocolJSON(readFileSync(p));
 const m = json(manifestFile),
   b = m.GenericBridge;
 const route = json(join(work, "route.json"));
-const { el0 } = json(join(work, "sources.json"));
+const sources = json(join(work, "sources.json"));
+const { el0 } = sources;
 const chain = defineChain({
   id: 754157,
   name: "Metis local Ethereum development",
@@ -57,27 +60,27 @@ const settlementDir = resolve(work, "settlement-deployment");
 const issuance = parseGwei(String(m.ReserveGwei));
 const backing = parseGwei(String(BigInt(m.SupplyGwei) - BigInt(m.ReserveGwei)));
 assert(issuance >= backing, "fixed METIS issuance cannot support Genesis circulation");
+const bridgeOwner = kind === "devnet" ? devnetOwner : deployer;
 const config = genesisConfig(
   "bridge",
   {
     genesisDirectory: join(work, "source"),
     settlementDirectory: settlementDir,
 
-    deployer: account.address,
-    owner: account.address,
+    deployer: deployer.address,
+    owner: deployer.address,
     upgradeOwner: upgradeOwner.address,
-    nonce: await reader.getTransactionCount({ address: account.address, blockTag: "pending" }),
+    nonce: await reader.getTransactionCount({ address: deployer.address, blockTag: "pending" }),
     baseFee: 1,
     perByteFee: 1,
     perGasFee: 1,
     assetFee: 50000,
-    registryOwner: account.address,
-    dispatcherOwner: account.address,
-    outboxOwner: account.address,
-    vaultOwner: account.address,
+    registryOwner: deployer.address,
+    dispatcherOwner: bridgeOwner.address,
+    outboxOwner: bridgeOwner.address,
+    vaultOwner: deployer.address,
     issuanceWei: issuance,
     funding: {
-      upgradeOwnerWei: parseGwei("10000000"),
       backingWei: backing,
     },
   },
@@ -86,9 +89,9 @@ const config = genesisConfig(
 const dir = join(work, "bridge-deployment");
 const {
   record: { contracts: c, deploymentBlock },
-} = await deployLocal("bridge", dir, config, el0, [
+} = await deployLocal("bridge", dir, config, sources, [
   "--private-key",
-  bytesToHex(account.getHdKey().privateKey),
+  bytesToHex(deployer.getHdKey().privateKey),
 ]);
 const {
   Hub: hub,

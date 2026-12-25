@@ -42,7 +42,7 @@ library EpochIMT {
         uint64 n = g % k;
         if (n == 0 && g != 0) emit IOutbox.EpochSealed(epoch - 1, tree.roots[epoch - 1]);
         uint64 bits = n;
-        uint256 level;
+        uint256 level = 0;
         while (bits & 1 != 0) {
             node = Hashes.efficientKeccak256(tree.frontier[level], node);
             bits >>= 1;
@@ -59,20 +59,23 @@ library EpochIMT {
     }
 
     /// @dev Compute a range root in place, consuming siblings left then right on each level.
+    // Missing or surplus siblings invalidate the entire range proof.
     function rangeRoot(uint64 n, uint64 start, bytes32[] memory leaves, bytes32[] calldata aux)
         internal
         pure
         returns (bytes32)
     {
         uint256 width = leaves.length;
+        // forge-lint: disable-next-item(require-revert-in-loop)
         require(
             n <= MAX_CAPACITY && start < n && width != 0 && width <= n - start && aux.length <= 2 * DEPTH,
             InvalidRange()
         );
-        uint256 used;
+        uint256 used = 0;
+        // forge-lint: disable-next-item(require-revert-in-loop)
         while (n > 1) {
-            uint256 src;
-            uint256 dst;
+            uint256 src = 0;
+            uint256 dst = 0;
             if (start & 1 != 0) {
                 require(used < aux.length, InvalidRange());
                 leaves[dst++] = Hashes.efficientKeccak256(aux[used++], leaves[src++]);
@@ -93,6 +96,7 @@ library EpochIMT {
             n = (n + 1) >> 1;
             width = dst;
         }
+        // forge-lint: disable-next-line(require-revert-in-loop)
         require(used == aux.length && width == 1, InvalidRange());
         return leaves[0];
     }

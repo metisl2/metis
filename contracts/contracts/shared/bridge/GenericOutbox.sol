@@ -198,6 +198,7 @@ abstract contract GenericOutbox is IOutbox, BridgeOwner, PrincipalAuthority {
         _append(id, nonce, e, version, fee);
     }
 
+    // The registered native reserve receives exactly the authorized principal.
     function _take(bytes32 id, AssetTransfer calldata t, Principal.Asset memory a) private {
         bytes32 c = t.mappingCommitment;
         uint256 amount = t.amount;
@@ -216,6 +217,7 @@ abstract contract GenericOutbox is IOutbox, BridgeOwner, PrincipalAuthority {
                 a.representation,
                 Principal.debit(IReserve.lockNative.selector, id, c, a.representation, msg.sender, amount)
             );
+            // forge-lint: disable-next-line(arbitrary-send-eth)
             IReserve(a.representation).lockNative{value: amount}(id, c, msg.sender, amount);
         } else {
             address fund = a.representation;
@@ -232,6 +234,7 @@ abstract contract GenericOutbox is IOutbox, BridgeOwner, PrincipalAuthority {
         _consumed();
     }
 
+    // The guarded send emits only after principal collection and tree insertion.
     function _append(bytes32 id, uint64 nonce, Envelope memory e, uint64 version, uint256 fee) private {
         if (fee != 0) {
             (bool ok,) = vault.call{value: fee}("");
@@ -239,6 +242,7 @@ abstract contract GenericOutbox is IOutbox, BridgeOwner, PrincipalAuthority {
         }
         trees[sourceDomain].append(id);
         if (e.messageType == MessageType.AssetTransfer) debit[id] = DebitStatus.Recorded;
+        // forge-lint: disable-next-line(reentrancy-events)
         emit MessageAppended(id, nonce, e.sourceSender, e.messageType, e.payload, version, fee);
     }
 
@@ -248,9 +252,11 @@ abstract contract GenericOutbox is IOutbox, BridgeOwner, PrincipalAuthority {
         require(debit[id] == DebitStatus.Recorded, InvalidRefund());
     }
 
+    // The guarded refund emits PrincipalRefunded after payment. This is debit state, not a role.
     function _consume(bytes32 id, uint64 nonce, bytes32 c, uint256 word) internal {
         SendRoute memory route = sendRoute[sourceDomain][c];
         OutboxStorage.checkCancellation(word, nonce, route.status, route.cutoff);
+        // forge-lint: disable-next-line(missing-events-access-control)
         debit[id] = DebitStatus.Refunded;
     }
 }

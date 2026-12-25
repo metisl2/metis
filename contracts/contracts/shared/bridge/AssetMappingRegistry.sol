@@ -68,6 +68,8 @@ abstract contract AssetMappingRegistry is BridgeOwner, IRegistry {
         return (b.l1Token, r.l2Asset, b.kind, b.decimals, r.generation, r.directions);
     }
 
+    // The owner check only reads state and runs before entering the guard.
+    // forge-lint: disable-next-line(non-reentrant-not-first)
     function register(Registration[] calldata entries) external onlyOwner nonReentrant {
         require(entries.length != 0, InvalidMapping());
         for (uint256 i; i < entries.length; ++i) {
@@ -77,21 +79,27 @@ abstract contract AssetMappingRegistry is BridgeOwner, IRegistry {
         }
     }
 
+    // Reject the entire registration batch for an invalid asset kind.
     function _kind(Registration calldata m, bool inherited) internal view virtual returns (AssetKind) {
         if (m.l1Token == address(0)) {
+            // forge-lint: disable-next-line(require-revert-in-loop)
             require(m.l2Asset == L2_ETH && m.decimals == 18, InvalidMapping());
             return AssetKind.ETH;
         }
         if (m.l1Token == metisToken) {
+            // forge-lint: disable-next-line(require-revert-in-loop)
             require(m.l2Asset == L2_NATIVE_RESERVE && m.decimals == 18, InvalidMapping());
             return AssetKind.METIS;
         }
+        // forge-lint: disable-next-line(require-revert-in-loop)
         require(m.l2Asset != L2_ETH && m.l2Asset != L2_NATIVE_RESERVE, InvalidMapping());
         return inherited ? AssetKind.Legacy : AssetKind.Standard;
     }
 
+    // Registration checks each binding atomically, including reads of token metadata.
     function _register(Registration calldata m, AssetKind kind, bytes32 c) internal {
         Underlying storage u = underlying[m.l1Token];
+        // forge-lint: disable-next-item(require-revert-in-loop)
         require(
             address(this) == localRegistry && m.generation > u.maxGeneration && m.directions != 0 && m.directions <= 3
                 && m.l2Asset != address(0) && m.l2CodeHash != 0 && (m.l1Token == address(0)) == (m.l1CodeHash == 0)
@@ -100,9 +108,11 @@ abstract contract AssetMappingRegistry is BridgeOwner, IRegistry {
         );
         Binding memory b = bindings[m.l2Asset];
         if (b.kind == AssetKind.Unknown) bindings[m.l2Asset] = Binding(m.l1Token, kind, m.decimals);
+        // forge-lint: disable-next-line(require-revert-in-loop)
         else require(b.kind == kind && b.l1Token == m.l1Token && b.decimals == m.decimals, InvalidMapping());
         if (onEthereum) {
             if (kind != AssetKind.ETH) {
+                // forge-lint: disable-next-item(calls-loop, require-revert-in-loop)
                 require(
                     m.l1Token.code.length != 0 && m.l1Token.codehash == m.l1CodeHash
                         && IERC20Metadata(m.l1Token).decimals() == m.decimals,
@@ -110,7 +120,9 @@ abstract contract AssetMappingRegistry is BridgeOwner, IRegistry {
                 );
             }
         } else {
+            // forge-lint: disable-next-line(require-revert-in-loop)
             require(m.l2Asset.code.length != 0 && m.l2Asset.codehash == m.l2CodeHash, InvalidMapping());
+            // forge-lint: disable-next-line(calls-loop, require-revert-in-loop)
             if (kind != AssetKind.METIS) require(IERC20Metadata(m.l2Asset).decimals() == m.decimals, InvalidMapping());
             if (kind == AssetKind.Standard) {
                 if (u.standardL2 == address(0)) {
@@ -120,9 +132,11 @@ abstract contract AssetMappingRegistry is BridgeOwner, IRegistry {
                     bytes32 initHash = keccak256(
                         bytes.concat(
                             type(BridgedERC20).creationCode,
+                            // forge-lint: disable-next-line(calls-loop)
                             abi.encode(m.l1Token, token.name(), token.symbol(), m.decimals)
                         )
                     );
+                    // forge-lint: disable-next-item(calls-loop, require-revert-in-loop)
                     require(
                         token.l1Token() == m.l1Token
                             && m.l2Asset == Create2.computeAddress(salt, initHash, DETERMINISTIC_FACTORY),
@@ -130,6 +144,7 @@ abstract contract AssetMappingRegistry is BridgeOwner, IRegistry {
                     );
                     u.standardL2 = m.l2Asset;
                 } else {
+                    // forge-lint: disable-next-line(require-revert-in-loop)
                     require(u.standardL2 == m.l2Asset, InvalidMapping());
                 }
             }

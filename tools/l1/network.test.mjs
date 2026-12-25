@@ -58,6 +58,12 @@ esac
   genesis(1);
   await assert.rejects(up(), /minimal Gloas\/Amsterdam genesis/);
   genesis(0);
+  writeFileSync(join(work, "node"), "#!/bin/sh\necho 'missing local accounts' >&2\nexit 1\n", {
+    mode: 0o700,
+  });
+  await assert.rejects(up(), /missing local accounts/);
+  assert(!existsSync(join(work, "compose-project")));
+  rmSync(join(work, "node"));
   write("wallet-imported", "");
   await assert.rejects(up(), /fresh data directory and Compose project/);
   rmSync(join(work, "wallet-imported"));

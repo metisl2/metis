@@ -97,6 +97,8 @@ contract L1BridgeHub is GenericOutbox, IL1Outbox {
         );
     }
 
+    // The owner check only reads state and runs before entering the guard.
+    // forge-lint: disable-next-line(non-reentrant-not-first)
     function enableGenericSending(uint64 h, bytes32 id, StateOpening calldata p) external onlyOwner nonReentrant {
         _enableGeneric(_read(h, id, OutboxStorage.genericSlot(sourceDomain), p, true));
     }
@@ -104,11 +106,13 @@ contract L1BridgeHub is GenericOutbox, IL1Outbox {
     function enableAssetSending(bytes32 c, uint64 h, bytes32 id, StateOpening calldata p)
         external
         onlyOwner
+        // forge-lint: disable-next-line(non-reentrant-not-first)
         nonReentrant
     {
         _enableAsset(c, _read(h, id, OutboxStorage.routeSlot(sourceDomain, c), p, true));
     }
 
+    // forge-lint: disable-next-line(non-reentrant-not-first)
     function closeAssetSending(bytes32 c, bytes32 successor) external onlyOwner nonReentrant {
         Principal.Asset memory asset = Principal.resolve(registry, c, true);
         if (asset.kind == AssetKind.Legacy) {

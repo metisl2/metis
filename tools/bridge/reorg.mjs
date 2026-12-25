@@ -23,7 +23,7 @@ import {
   decodeAcceptedOpening,
   readRootRef,
 } from "@metisl2/sdk/static-execution";
-import { businessOwner, upgradeOwner as prover } from "./accounts.mjs";
+import { deployer, upgradeOwner, prover } from "./accounts.mjs";
 import { batchCommitment } from "@metisl2/sdk/settlement";
 import { settlementConfig } from "../deployment/l1.mjs";
 import { stringifyProtocolJSON } from "../da/protocol-json.mjs";
@@ -221,7 +221,7 @@ async function discovery(head, tip, id, digest) {
 }
 async function assetFunds() {
   return {
-    balance: await read("DevelopmentERC20", cfg.l1Token, "balanceOf", businessOwner.address),
+    balance: await read("DevelopmentERC20", cfg.l1Token, "balanceOf", deployer.address),
     liability: await read("L1BridgeEscrow", cfg.l1Escrow, "lockedERC20", cfg.l1Token),
   };
 }
@@ -267,14 +267,29 @@ const wait = async (hash, status = "success") => {
   assert.equal(r.status, status);
   return r;
 };
-const send = (to, data, account = businessOwner) =>
+const send = (to, data, account = deployer) =>
   wallet.sendTransaction({ to, account, data, gas: 6500000n });
+// Use the same valid calldata as the successful transaction in each direction.
+async function expectUnauthorized(account, data) {
+  const { functionName, args } = decodeFunctionData({ abi: settlementABI, data });
+  await assert.rejects(
+    publicClient.simulateContract({
+      address: settlement,
+      abi: settlementABI,
+      account,
+      functionName,
+      args,
+    }),
+    (error) =>
+      error.walk((e) => e.data?.errorName === "Unauthorized")?.data?.errorName === "Unauthorized",
+  );
+}
 const revert = async (snap) => assert.equal(await rpc("evm_revert", snap), true);
 const fixture = artifact("BridgeSequence");
 const wrapper = (
   await wait(
     wallet.deployContract({
-      account: businessOwner,
+      account: deployer,
       abi: fixture.abi,
       bytecode: fixture.bytecode.object,
     }),
@@ -292,7 +307,7 @@ const nested = (data) =>
 await wait(nested(delivery), "reverted");
 await wait(
   wallet.writeContract({
-    account: businessOwner,
+    account: deployer,
     address: settlement,
     abi: settlementABI,
     functionName: "setProver",
@@ -324,6 +339,7 @@ await revert(base);
 await check("both-orphaned", null, false);
 await wait(send(dispatcher, delivery), "reverted");
 base = await rpc("evm_snapshot");
+await expectUnauthorized(upgradeOwner, original.input);
 await rpc("evm_setAutomine", false);
 const first = await send(settlement, original.input, prover);
 const second = await send(dispatcher, delivery);
@@ -331,6 +347,7 @@ await rpc("evm_mine");
 await rpc("evm_setAutomine", true);
 const a = await wait(first),
   b = await wait(second);
+assert.equal(a.from.toLowerCase(), prover.address.toLowerCase());
 assert.equal(a.blockHash, b.blockHash);
 assert(a.transactionIndex < b.transactionIndex);
 await check("same-block", proof.acceptedID, true);
@@ -417,7 +434,7 @@ const values = record.publicValues.replace(prior.slice(2), changed.slice(2));
 const alternative = keccak256(values);
 await wait(
   wallet.writeContract({
-    account: businessOwner,
+    account: deployer,
     address: initial[0],
     abi: artifact("DevelopmentProofFixtures").abi,
     functionName: "pin",
@@ -466,7 +483,7 @@ async function exerciseHistoricalRoot() {
     const verifier = (
       await wait(
         wallet.deployContract({
-          account: businessOwner,
+          account: deployer,
           abi: deployment.abi,
           bytecode: deployment.bytecode.object,
         }),
@@ -481,14 +498,18 @@ async function exerciseHistoricalRoot() {
       args: [version, historyVersion, { verifier, configHash }, zeroHash],
     });
     await wait(send(settlement, approve), "reverted");
-    const approval = await wait(send(settlement, approve, prover));
+    await expectUnauthorized(prover, approve);
+    const approval = await wait(send(settlement, approve, upgradeOwner));
+    assert.equal(approval.from.toLowerCase(), upgradeOwner.address.toLowerCase());
     const append = encodeFunctionData({
       abi: settlementABI,
       functionName: "appendUpgrade",
       args: [{ version, timestamp }, configHash],
     });
     await wait(send(settlement, append), "reverted");
-    const installed = await wait(send(settlement, append, prover));
+    await expectUnauthorized(prover, append);
+    const installed = await wait(send(settlement, append, upgradeOwner));
+    assert.equal(installed.from.toLowerCase(), upgradeOwner.address.toLowerCase());
     const [active, v, h, enabled] = await config(configHash);
     assert.equal(active.toLowerCase(), verifier.toLowerCase());
     assert.deepEqual([v, h, enabled], [version, historyVersion, true]);
@@ -514,7 +535,7 @@ async function exerciseHistoricalRoot() {
   assert.equal(await accepted(), proof.acceptedID);
   assert.equal(await cache(), zeroHash);
   assert.equal(await status(message), 0);
-  const balance = () => read("DevelopmentERC20", cfg.l1Token, "balanceOf", businessOwner.address);
+  const balance = () => read("DevelopmentERC20", cfg.l1Token, "balanceOf", deployer.address);
   const locked = () => read("L1BridgeEscrow", cfg.l1Escrow, "lockedERC20", cfg.l1Token);
   const paid = await wait(send(dispatcher, delivery));
   const digest = await cache(),

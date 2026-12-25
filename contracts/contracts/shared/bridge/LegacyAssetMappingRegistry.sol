@@ -32,9 +32,11 @@ abstract contract LegacyAssetMappingRegistry is AssetMappingRegistry, ILegacyAdm
 
     // Reserve the complete inventory before any registration, including zero-supply
     // tokens and tokens awaiting funding. Approval alone can be an empty subset.
+    // Preserve all legacy bindings atomically.
     function _preserve(LegacyPair[] memory tokens) internal {
         for (uint256 i; i < tokens.length; ++i) {
             LegacyPair memory t = tokens[i];
+            // forge-lint: disable-next-item(require-revert-in-loop)
             require(
                 t.l1Token != address(0) && t.l1Token != metisToken && t.l2Asset != address(0) && t.l2Asset != L2_ETH
                     && t.l2Asset != L2_NATIVE_RESERVE && t.l2Asset != WRAPPED_METIS
@@ -46,27 +48,36 @@ abstract contract LegacyAssetMappingRegistry is AssetMappingRegistry, ILegacyAdm
         }
     }
 
+    // Each legacy binding must match the admitted token or the entire batch reverts.
     function _kind(Registration calldata m, bool inherited) internal view override returns (AssetKind kind) {
+        // forge-lint: disable-next-line(require-revert-in-loop)
         require(m.l2Asset != WRAPPED_METIS, InvalidMapping());
         kind = super._kind(m, inherited);
         if (kind == AssetKind.Legacy) {
+            // forge-lint: disable-next-line(require-revert-in-loop)
             require(legacyUnderlying[m.l2Asset] == m.l1Token && m.directions == 3, InvalidMapping());
         } else if (!inherited) {
+            // forge-lint: disable-next-item(require-revert-in-loop)
             require(
                 kind == AssetKind.Standard && !hasLegacyToken[m.l1Token] && legacyUnderlying[m.l2Asset] == address(0),
                 InvalidMapping()
             );
             if (!onEthereum) {
+                // forge-lint: disable-next-line(calls-loop)
                 try ILegacyToken(m.l2Asset).l2Bridge() returns (address bridge) {
+                    // forge-lint: disable-next-line(require-revert-in-loop)
                     require(bridge != LEGACY_TOKEN_CONTROLLER, InvalidMapping());
                 } catch {}
             }
         }
     }
 
+    // Owner authorization is read-only. Validate all token bindings atomically under the guard.
+    // forge-lint: disable-next-line(non-reentrant-not-first)
     function registerLegacy(LegacyRegistration[] calldata entries) external onlyOwner nonReentrant {
         require(entries.length != 0 && approvedMappings != 0, InvalidMapping());
         bytes32 runtimeHash = keccak256(type(LegacyTokenController).runtimeCode);
+        // forge-lint: disable-next-item(require-revert-in-loop)
         for (uint256 i; i < entries.length; ++i) {
             Registration calldata m = entries[i].registration;
             FundingAcceptance calldata f = entries[i].funding;
@@ -89,12 +100,14 @@ abstract contract LegacyAssetMappingRegistry is AssetMappingRegistry, ILegacyAdm
             );
             require(MerkleProof.verifyCalldata(entries[i].proof, approvedMappings, c), InvalidMapping());
             if (onEthereum) {
+                // forge-lint: disable-next-item(calls-loop)
                 require(
                     L1BridgeEscrow(payable(l1Escrow)).lockedPrincipal(m.l1Token) >= f.attributableBacking,
                     InvalidMapping()
                 );
             } else if (kind == AssetKind.Legacy) {
                 ILegacyToken token = ILegacyToken(m.l2Asset);
+                // forge-lint: disable-next-item(calls-loop)
                 require(
                     LEGACY_TOKEN_CONTROLLER.codehash == runtimeHash && token.l2Bridge() == LEGACY_TOKEN_CONTROLLER
                         && token.l1Token() == m.l1Token,

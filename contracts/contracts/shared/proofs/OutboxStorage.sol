@@ -44,8 +44,11 @@ library OutboxStorage {
         (, value) = StateProof.storageSlot(storageRoot, slot, p.value);
     }
 
+    // Decode the low status byte and the next 64 bits after checking padding.
     function closed(uint256 word) internal pure returns (uint64) {
+        // forge-lint: disable-next-line(unsafe-typecast)
         require(word >> 72 == 0 && uint8(word) == uint8(SendStatus.Closed), StateProof.InvalidProof());
+        // forge-lint: disable-next-line(unsafe-typecast)
         return uint64(word >> 8);
     }
 
@@ -65,6 +68,7 @@ library OutboxStorage {
         bytes32 root;
     }
 
+    // Extract the two 64-bit counters and reject nonzero high bits.
     function verify(bytes32 storageRoot, Claim memory c, bytes[] memory header, bytes[] memory tail)
         internal
         pure
@@ -72,7 +76,9 @@ library OutboxStorage {
     {
         bytes32 t = keccak256(abi.encode(c.source, uint256(0)));
         (, uint256 packed) = StateProof.storageSlot(storageRoot, t, header);
+        // forge-lint: disable-next-line(unsafe-typecast)
         g = uint64(packed >> 64);
+        // forge-lint: disable-next-item(unsafe-typecast)
         require(
             packed >> 128 == 0 && uint64(packed) == c.capacity && c.capacity != 0 && c.count != 0
                 && (g == c.count || (g > c.count && c.count % c.capacity == 0)),

@@ -81,11 +81,13 @@ contract LegacyL1BridgeEscrow is L1BridgeEscrow, ILegacyBacking, Initializable {
         _disableInitializers();
     }
 
+    // Opening balances must be strictly ordered and valid as a single set.
     function initializeLegacyBacking(OpeningBacking[] calldata entries) external initializer {
         require(address(this).code.length == 0, IPrincipalAuthority.InvalidPrincipal());
-        address last;
+        address last = address(0);
         for (uint256 i; i < entries.length; ++i) {
             OpeningBacking calldata e = entries[i];
+            // forge-lint: disable-next-line(require-revert-in-loop)
             require(e.token > last && e.token != metisToken && e.amount != 0, IPrincipalAuthority.InvalidPrincipal());
             lockedERC20[e.token] = e.amount;
             last = e.token;

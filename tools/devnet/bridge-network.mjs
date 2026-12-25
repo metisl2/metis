@@ -21,7 +21,7 @@ import {
 } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { bridgeTreeID } from "@metisl2/sdk/static-execution";
-import { businessOwner, devnetOwner } from "../bridge/accounts.mjs";
+import { deployer, devnetOwner } from "../bridge/accounts.mjs";
 import { parseProtocolJSON, stringifyProtocolJSON } from "../da/protocol-json.mjs";
 import { api, prepare, start, waitFor, writeArchiveRecord } from "./network.mjs";
 
@@ -71,7 +71,7 @@ const chain = (id, name, url) =>
 const recipient = privateKeyToAccount(toHex(3n, { size: 32 }));
 const ethWallet = createWalletClient({
   chain: chain(m.GenericBridge.L1ChainID, "ETH", sources.el0),
-  account: businessOwner,
+  account: deployer,
   transport: http(sources.el0),
 });
 const erc20 = parseAbi([
@@ -97,6 +97,18 @@ async function submitRaw(raw) {
 }
 
 if (action === "init") {
+  if (!existsSync(path("routes-ready"))) {
+    const { outboxOwner, dispatcherOwner } = load("bridge-deployment/plan.json").config;
+    const to = getAddress(outboxOwner);
+    assert.equal(to, devnetOwner.address, "unexpected devnet Hub owner");
+    assert.equal(
+      getAddress(dispatcherOwner),
+      devnetOwner.address,
+      "unexpected devnet Dispatcher owner",
+    );
+    const topUp = parseEther("0.1") - (await l1.getBalance({ address: to }));
+    if (topUp > 0n) await confirm(l1, await ethWallet.sendTransaction({ to, value: topUp }));
+  }
   // Keep relay RPCs (base + 10 and + 11) clear of the site and S3 at 25110–25111.
   prepare(resolve(work), Number(process.env.BRIDGE_BASE_PORT ?? 25200));
   for (const role of roles) {
@@ -156,7 +168,7 @@ if (action === "init") {
   // A Geth account with pending blobs cannot simultaneously enter the regular transaction pool.
   const bank = privateKeyToAccount(toHex(23, { size: 32 }));
   const to = action === "faucet" ? bank.address : getAddress(arg);
-  const sender = action === "faucet" ? businessOwner : bank;
+  const sender = action === "faucet" ? deployer : bank;
   const reserve = action === "faucet";
   const tokens = [
     [suite.l1Token, (reserve ? 25000n : 100n) * 10n ** 6n],
@@ -197,41 +209,6 @@ if (action === "init") {
     await confirm(l1, await ethWallet.sendTransaction({ account: sender, to, value: ethTopUp }));
   console.log("Funded " + to);
   if (reserve) save("faucet.json", { address: bank.address });
-} else if (action === "handover") {
-  // Complete the two-step transfer before the background publisher starts.
-  const abi = parseAbi([
-    "function owner() view returns (address)",
-    "function transferOwnership(address)",
-    "function acceptOwnership()",
-  ]);
-  const to = devnetOwner.address;
-  const topUp = parseEther("0.1") - (await l1.getBalance({ address: to }));
-  if (topUp > 0n) await confirm(l1, await ethWallet.sendTransaction({ to, value: topUp }));
-  for (const address of [suite.l1Hub, suite.l1Dispatcher]) {
-    const owner = () => l1.readContract({ address, abi, functionName: "owner" });
-    const current = await owner();
-    if (current === to) continue;
-    assert.equal(current, businessOwner.address);
-    await confirm(
-      l1,
-      await ethWallet.writeContract({
-        address,
-        abi,
-        functionName: "transferOwnership",
-        args: [to],
-      }),
-    );
-    await confirm(
-      l1,
-      await ethWallet.writeContract({
-        address,
-        abi,
-        account: devnetOwner,
-        functionName: "acceptOwnership",
-      }),
-    );
-    assert.equal(await owner(), to);
-  }
 } else if (action === "executor") {
   const keyFile = "operator-keystore/executor-v1.json";
   if (!existsSync(path("operator.password")))

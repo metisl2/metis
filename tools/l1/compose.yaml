@@ -87,7 +87,7 @@ services:
       - --wallet-dir=/work/wallet
       - --wallet-password-file=/work/wallet-password.txt
       - --beacon-rpc-provider=bn0:4000
-      - --suggested-fee-recipient=0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266
+      - --suggested-fee-recipient=${L1_FEE_RECIPIENT:-}
   validator-right:
     <<: *lighthouse
     volumes: ["${METIS_L1_DATA:-../../build/l1}:/work", "lighthouse-validator:/validator-data"]
@@ -95,7 +95,7 @@ services:
       - vc
       - --datadir=/validator-data
       - --beacon-nodes=http://bn1:5052
-      - --suggested-fee-recipient=0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266
+      - --suggested-fee-recipient=${L1_FEE_RECIPIENT:-}
   da-archive:
     image: rustfs/rustfs:1.1.0
     profiles: [da]

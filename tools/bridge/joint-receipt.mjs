@@ -14,7 +14,7 @@ import { parseProtocolJSON, stringifyProtocolJSON } from "../da/protocol-json.mj
 import { checkedEvent } from "../da/publication-events.mjs";
 import { blobGroupProof, groupBounds } from "../da/blob-coverage.mjs";
 import { batchID } from "../da/manifest.mjs";
-import { businessOwner } from "./accounts.mjs";
+import { deployer } from "./accounts.mjs";
 
 const [dir, action] = process.argv.slice(2);
 const read = (name) => parseProtocolJSON(readFileSync(join(dir, name + ".json")));
@@ -38,7 +38,7 @@ if (action === "fund") {
     await client.getTransactionCount({ address, blockTag: "pending" }),
     Number(before.nextNonce),
   );
-  const wallet = createWalletClient({ account: businessOwner, chain, transport });
+  const wallet = createWalletClient({ account: deployer, chain, transport });
   const hash = await wallet.sendTransaction({ to: address, value });
   assert.equal((await client.waitForTransactionReceipt({ hash })).status, "success");
 } else {

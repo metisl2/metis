@@ -69,7 +69,8 @@ if [[ ! -f "$work/network/consensus/genesis.ssz" ]]; then
   if [[ ! -x "$generator" && -z ${ETHGEN:-} ]]; then
     mkdir -p .local/bin; GOBIN="$PWD/.local/bin" go install github.com/islishude/eth-genesis-generator/cmd/ethgen@v0.0.3
   fi
-  "$generator" init --preset-base minimal --out "$work" --chain-id 754157 --validator-count 64 --fork gloas --execution-contracts system,utils --consensus-param SLOT_DURATION_MS=3000 --prefund 0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266=100000000000000000000
+  deployer_prefund=$(node tools/bridge/accounts.mjs deployer-prefund)
+  "$generator" init --preset-base minimal --out "$work" --chain-id 754157 --validator-count 64 --fork gloas --execution-contracts system,utils --consensus-param SLOT_DURATION_MS=3000 --prefund "$deployer_prefund"
   "$generator" generate --config "$work/genesis.yaml" --out "$work/network"
   (umask 077; openssl rand -hex 32 > "$work/jwt")
 fi
@@ -104,7 +105,7 @@ if [[ -s "$work/beacon-revalidated.json" ]]; then
 fi
 if [[ ! -s "$work/bridge.json" ]]; then
   bash tools/l1/capture.sh "$work"
-  bash tools/bridge/deploy.sh "$work" metis
+  bash tools/bridge/deploy.sh "$work" devnet
 fi
 # Compose may allocate new host ports after a stop. Settlement identity stays pinned to Genesis.
 jq --slurpfile s "$work/sources.json" '.execution=$s[0].el1 | .beacon=$s[0].bn1' "$work/route.json" > "$work/route.tmp"

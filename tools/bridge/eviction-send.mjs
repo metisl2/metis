@@ -11,7 +11,7 @@ import {
   encodeFunctionData,
   parseEventLogs,
 } from "viem";
-import { businessOwner } from "./accounts.mjs";
+import { deployer } from "./accounts.mjs";
 const [work, out] = process.argv.slice(2);
 const read = (p) => JSON.parse(readFileSync(p));
 const m = read(join(work, "source/manifest.json")),
@@ -23,7 +23,7 @@ const chain = defineChain({
   rpcUrls: { default: { http: [sources.el0] } },
 });
 const l1 = createPublicClient({ chain, transport: http(sources.el1) });
-const wallet = createWalletClient({ chain, transport: http(sources.el0), account: businessOwner });
+const wallet = createWalletClient({ chain, transport: http(sources.el0), account: deployer });
 const target = read("spec/protocol/v1.json").SystemAddresses.L1Origin;
 const data = encodeFunctionData({
   abi: read("contracts/out/L1Origin.sol/L1Origin.json").abi,

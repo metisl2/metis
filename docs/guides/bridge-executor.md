@@ -37,7 +37,11 @@ Open the site URL printed by the startup command. Connect an injected Ethereum w
 
 ### Verify a fresh development deployment
 
-Use a dedicated fresh deployment for this check. During setup the Ethereum Hub and Dispatcher transfer ownership to a dedicated local control account before the settlement publisher starts. The development proof signer keeps its own nonce sequence. For deployments created with the earlier shared signer, use a new work directory and Compose project for this check. Leave the existing deployment intact. The browser test funds a temporary wallet, operates both Owners' pause controls and restarts the local network with four pending withdrawals. Keep the same directory and Compose project for the whole run. Run these commands after the routes are ready and before stopping the services.
+Set `METIS_BRIDGE_WORK` to an unused repository-relative directory under `build/` and `COMPOSE_PROJECT_NAME` to an unused project name before starting the network. Keep existing deployments in their own directories and projects. Startup does not transfer ownership.
+
+The Ethereum Hub and Dispatcher start with local account 3 as Owner and no pending Owner. Before route setup, initialization checks that both planned Owners match account 3, then the deployer tops up the planned address to 0.1 test ETH. Setup reads `registryOwner`, `dispatcherOwner` and `outboxOwner` from the bridge plan. Account 3 prepares receiving, enables sending and signs the browser controls. A saved setup transaction must match the planned signer, chain, destination, calldata and value before reuse. Account 0 registers assets and pins development proofs. Account 1 governs upgrades and proof configurations. Account 2 registers checkpoints and account 4 submits settlement ranges. See the [local Ethereum roles](l1-deployment.md#local-ethereum-roles) for funding and permission checks. In `bridge-deployment/plan.json`, check `config.outboxOwner` and `config.dispatcherOwner` against account 3. The browser checks both creation blocks from `bridge-deployment/addresses.json` and expects only the initial ownership event for each proxy through setup.
+
+The browser test funds a temporary wallet, operates both Owners' pause controls and restarts the local network with four pending withdrawals. Keep the same directory and Compose project for the whole run. Run these commands after the routes are ready and before stopping the services.
 
 ```sh
 pnpm --dir bridge-spa browser-live
