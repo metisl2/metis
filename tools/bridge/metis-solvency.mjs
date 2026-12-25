@@ -34,7 +34,13 @@ import {
 } from "@metisl2/sdk/bridge";
 import { outboxRootSlot } from "@metisl2/sdk/outbox-opening";
 import { parseProtocolJSON } from "../da/protocol-json.mjs";
-import { archiveLogs, events, appliedOrigin, historyBufferBytes } from "./accounting-history.mjs";
+import {
+  archiveLogs,
+  events,
+  appliedOrigin,
+  ethereumOpenings,
+  historyBufferBytes,
+} from "./accounting-history.mjs";
 import {
   aggregate,
   classify,
@@ -386,27 +392,7 @@ async function run() {
   const openings = file(name + ".solvency-openings.json");
   if (endpoint !== "--offline") {
     const l1 = createPublicClient({ transport: http(read(file("sources.json")).el1) });
-    const block = { blockHash: l1Hash, requireCanonical: true };
-    const L1 = Object.fromEntries(
-      await Promise.all(
-        [...slots].map(async ([address, keys]) => {
-          // geth caps eth_getProof at 1024 storage keys per request.
-          const limit = 1024,
-            ordered = [...keys];
-          const page = (start) =>
-            l1.request({
-              method: "eth_getProof",
-              params: [address, ordered.slice(start, start + limit), block],
-            });
-          const opening = await page(0);
-          for (let start = limit; start < ordered.length; start += limit) {
-            const next = await page(start);
-            opening.storageProof.push(...next.storageProof);
-          }
-          return [address, opening];
-        }),
-      ),
-    );
+    const L1 = await ethereumOpenings(l1, l1Hash, slots, registrations[0].values());
     writeFileSync(openings, JSON.stringify({ L1, L2: {} }));
   }
   const verified = parseProtocolJSON(

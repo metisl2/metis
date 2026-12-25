@@ -50,3 +50,33 @@ export function appliedOrigin(word, network) {
   const slot = 2n + 4n * (sequence % 16n);
   return { number: String(BigInt.asUintN(64, BigInt(read(slot)))), hash: read(slot + 1n) };
 }
+
+export async function ethereumOpenings(l1, l1Hash, slots, registrations) {
+  const block = { blockHash: l1Hash, requireCanonical: true };
+  // An Ethereum registration can precede the first Accepted Metis supply.
+  // Its code hash still needs an account proof, even without a balance slot.
+  const accounts = new Set(slots.keys());
+  for (const { registration: r } of registrations) {
+    if (BigInt(r.l1Token)) accounts.add(r.l1Token.toLowerCase());
+  }
+  return Object.fromEntries(
+    await Promise.all(
+      [...accounts].map(async (address) => {
+        // geth caps eth_getProof at 1024 storage keys per request.
+        const limit = 1024,
+          ordered = [...(slots.get(address) ?? [])];
+        const page = (start) =>
+          l1.request({
+            method: "eth_getProof",
+            params: [address, ordered.slice(start, start + limit), block],
+          });
+        const opening = await page(0);
+        for (let start = limit; start < ordered.length; start += limit) {
+          const next = await page(start);
+          opening.storageProof.push(...next.storageProof);
+        }
+        return [address, opening];
+      }),
+    ),
+  );
+}

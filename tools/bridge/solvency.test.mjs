@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { keccak256, toHex, concatHex, zeroHash } from "viem";
+import { keccak256, toHex, concatHex, zeroAddress, zeroHash } from "viem";
 import {
   aggregate,
   classify,
@@ -9,7 +9,33 @@ import {
   checkLegacyActivation,
   legacyPaths,
 } from "./solvency.mjs";
-import { appliedOrigin } from "./accounting-history.mjs";
+import { appliedOrigin, ethereumOpenings } from "./accounting-history.mjs";
+
+test("Ethereum-only registration opens the underlying account before Metis has a supply", async () => {
+  const token = "0x322813Fd9A801c5507c9de605d63CEA4f2CE6c44";
+  const codeHash = "0x842e40c5f09aec7e7a203a12dbdb6249cfdea76619e8dcaca2c2eef1cd26b04f";
+  const active = toHex(8, { size: 20 });
+  const blockHash = toHex(41, { size: 32 });
+  const balance = toHex(9, { size: 32 });
+  const registrations = [token, active, zeroAddress].map((l1Token) => ({
+    registration: { l1Token },
+  }));
+  const requests = new Map();
+  const client = {
+    async request({ method, params: [address, keys, block] }) {
+      assert.equal(method, "eth_getProof");
+      assert.deepEqual(block, { blockHash, requireCanonical: true });
+      requests.set(address, keys);
+      return { address, codeHash };
+    },
+  };
+  const slots = new Map([[active, new Set([balance])]]);
+  const proofs = await ethereumOpenings(client, blockHash, slots, registrations);
+  assert.deepEqual(requests.get(token.toLowerCase()), []);
+  assert.equal(proofs[token.toLowerCase()].codeHash, codeHash);
+  assert.deepEqual(requests.get(active), [balance]);
+  assert(!requests.has(zeroAddress));
+});
 
 test("actual-length epoch root promotes a final odd leaf", () => {
   const [a, b, c] = [1, 2, 3].map((n) => toHex(n, { size: 32 }));
