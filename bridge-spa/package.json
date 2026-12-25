@@ -10,7 +10,7 @@
     "browser-live": "playwright test --config=e2e/live.config.ts"
   },
   "dependencies": {
-    "@fontsource-variable/dm-sans": "^5.3.0",
+    "@fontsource-variable/dm-sans": "^5.3.1",
     "@metisl2/sdk": "workspace:*",
     "@radix-ui/react-dialog": "^1.1.15",
     "@radix-ui/react-slot": "^1.2.3",
