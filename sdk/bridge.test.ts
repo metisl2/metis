@@ -1,6 +1,9 @@
 import { strict as assert } from "node:assert";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
+import { createMPTFromProof } from "@ethereumjs/mpt";
+import { fromRlp, hexToBytes, keccak256, toHex, type Hex } from "viem";
+import { accountStorageRoot } from "./outbox-opening.ts";
 import {
   bridgeStatus,
   bridgeEnvelope,
@@ -118,6 +121,37 @@ test("both Dispatcher proofs use the slot-zero status mapping", () => {
   assert.equal(messageStatusSlot(vector.messageID), vector.slot);
   assert.deepEqual(bridgeStatus, vector.status);
   assert.deepEqual(Object.values(bridgeStatus).filter(isTerminal), vector.terminal);
+});
+
+test("Dispatcher status at the orphaned and replacement Ethereum blocks", async () => {
+  const fixture = JSON.parse(
+    readFileSync(new URL("./testdata/dispatcher-reorg.json", import.meta.url), "utf8"),
+  );
+  const slot = messageStatusSlot(fixture.messageID);
+  assert.equal(slot, fixture.slot);
+  assert.notEqual(fixture.orphan694.blockHash, fixture.canonical694.blockHash);
+  // The captured state roots are inputs. Canonicality was checked by the live clients.
+  // Disabled is 4. A zero status has no entry in the storage trie.
+  for (const [block, expected] of [
+    [fixture.canonical692, "0x04"],
+    [fixture.orphan694, "0x04"],
+    [fixture.canonical694, null],
+  ] as const) {
+    const root = await accountStorageRoot(
+      block.stateRoot,
+      fixture.dispatcher,
+      fixture.codeHash,
+      block.account,
+    );
+    const nodes: Hex[] = block.storage;
+    assert.equal(keccak256(nodes[0]), root);
+    const trie = await createMPTFromProof(
+      nodes.map((node) => hexToBytes(node)),
+      { root: hexToBytes(root) },
+    );
+    const value = await trie.get(hexToBytes(keccak256(slot)), true);
+    assert.equal(value ? fromRlp(toHex(value), "hex") : null, expected, block.blockHash);
+  }
 });
 
 test("reject malformed archives", () => {
