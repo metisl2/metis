@@ -115,6 +115,12 @@ var codec = dynssz.NewDynSsz(nil)
 
 const originCapacity = 16
 
+// OriginCapacity is `L1Origin.CAPACITY`, the length of its record ring.
+func OriginCapacity() uint64 { return originCapacity }
+
+// SourceAnchorNamespace is the native namespace of the published L1 source.
+const SourceAnchorNamespace = sourceAnchor
+
 var (
 	v1                         = protocol.V1Rules()
 	operationsVaultCodeHash    = common.HexToHash("0xdf4e3efd386224853304afb82d5a7a7a17cf49c57c90876634a5d7ef77471473")

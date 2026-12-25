@@ -862,6 +862,26 @@ pub fn weighted_score(
     Ok(U256::from(amount) * (U256::from(BASIS_POINTS) * span + U256::from(boost_bps) * extra))
 }
 
+/// Check that the CL state with root `parent` publishes the L1 source whose
+/// value root is `source`: `frontier` must open the L1 anchor leaf against `parent`.
+pub fn authenticate_source(
+    network: NetworkInstanceID,
+    parent: Hash,
+    frontier: &[u8],
+    source: Root,
+) -> Result<()> {
+    let frontier = Frontier::open(network, parent, frontier).map_err(anyhow::Error::msg)?;
+    let published = frontier
+        .read(
+            path(network, namespace::L1_ANCHOR, &[]),
+            namespace::L1_ANCHOR,
+            |_| Ok(((), source)),
+        )
+        .map_err(anyhow::Error::msg)?;
+    ensure!(published.is_some(), "parent publishes no L1 source");
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

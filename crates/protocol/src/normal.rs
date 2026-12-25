@@ -25,6 +25,9 @@ pub const MAX_RECORD_BYTES: usize = 12 << 20;
 pub type TransactionBytes = VariableList<u8, U1048576>;
 pub type CandidateBytes = VariableList<u8, U8388608>;
 
+/// The algorithm and KeyID of each key reveal of a record, in order.
+pub type RevealKeys = Vec<(u16, Root)>;
+
 #[derive(
     Clone,
     Debug,
@@ -536,18 +539,29 @@ impl ReplayInputs {
     }
 
     pub fn auth_roots(&self) -> anyhow::Result<Vec<Root>> {
+        Ok(self.auth_obligations()?.0)
+    }
+
+    /// What [`auth_roots`](Self::auth_roots) returns, and with it the keys of
+    /// the key reveals those roots cover, which for a NORMAL are what
+    /// [`normal_reveal_keys`](Self::normal_reveal_keys) returns. Both come
+    /// from one reading of the candidate, which each of the two decodes and
+    /// hashes on its own.
+    pub fn auth_obligations(&self) -> anyhow::Result<(Vec<Root>, RevealKeys)> {
         use tree_hash::TreeHash;
-        let mut roots: Vec<_> = self
+
+        let reveals = self.key_reveal_auth_inputs()?;
+        let roots = self
             .auth_statements()?
             .iter()
             .map(|statement| statement.tree_hash_root().0)
+            .chain(reveals.iter().map(|statement| statement.tree_hash_root().0))
             .collect();
-        roots.extend(
-            self.key_reveal_auth_inputs()?
-                .into_iter()
-                .map(|statement| statement.tree_hash_root().0),
-        );
-        Ok(roots)
+        let keys = reveals
+            .iter()
+            .map(|statement| (statement.algorithm, statement.context.key_id))
+            .collect();
+        Ok((roots, keys))
     }
 
     /// Detached witnesses use the exact checked prefix, including a possible

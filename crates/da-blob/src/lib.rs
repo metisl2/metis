@@ -1,6 +1,7 @@
 //! Canonical Ethereum blobs bound to the V1 DA stream.
 pub use alloy_eips::eip4844::BYTES_PER_BLOB as BLOB_BYTES;
 use alloy_eips::eip4844::{FIELD_ELEMENT_BYTES_USIZE as ELEMENT_BYTES, FIELD_ELEMENTS_PER_BLOB};
+#[cfg(feature = "kzg")]
 use alloy_primitives::{B256, Keccak256};
 use anyhow::{Result, ensure};
 
@@ -13,6 +14,7 @@ pub const CAPACITY: usize = ELEMENTS / ELEMENTS_PER_GROUP * PAYLOAD_PER_GROUP;
 /// Recompute the commitment to all 4,096 Ethereum field elements with the
 /// standard trusted setup. The Host cannot substitute either the commitment
 /// or the trusted setup. EIP-4844 replaces byte 0 of SHA-256 with 0x01.
+#[cfg(feature = "kzg")]
 pub fn blob_versioned_hash(blob: &[u8; BLOB_BYTES]) -> Result<B256> {
     use alloy_eips::eip4844::{AsCkzg, Blob, env_settings::EnvKzgSettings, kzg_to_versioned_hash};
     let encoded: &Blob = blob.as_slice().try_into()?;
@@ -23,7 +25,8 @@ pub fn blob_versioned_hash(blob: &[u8; BLOB_BYTES]) -> Result<B256> {
 
 /// Each group carries four 31-byte tails and three bytes split over the
 /// prefixes. Check the last partial group in logical order, after decoding.
-fn unpack_payload(blob: &[u8; BLOB_BYTES], used: usize) -> Result<Vec<u8>> {
+/// The Blob itself is not authenticated here.
+pub fn unpack_payload(blob: &[u8; BLOB_BYTES], used: usize) -> Result<Vec<u8>> {
     ensure!(
         (1..=CAPACITY).contains(&used),
         "invalid blob payload length"
@@ -51,6 +54,7 @@ fn unpack_payload(blob: &[u8; BLOB_BYTES], used: usize) -> Result<Vec<u8>> {
     Ok(payload)
 }
 
+#[cfg(feature = "kzg")]
 fn unpack_blob(blob: &[u8; BLOB_BYTES], expected: B256, used: usize) -> Result<Vec<u8>> {
     let payload = unpack_payload(blob, used)?;
     ensure!(
@@ -64,6 +68,7 @@ pub const SEGMENT_CONTEXT_BYTES: usize = 136;
 
 /// Public context for a single-blob segment: network, settlement, BatchID,
 /// position, versioned hash and encoded length. Append the record stream digest.
+#[cfg(feature = "kzg")]
 pub fn segment_public_values(
     schedule: metis_protocol::ReplaySchedule<'_>,
     context: &[u8],
@@ -366,5 +371,6 @@ mod tests {
 }
 
 pub mod manifest;
+#[cfg(feature = "kzg")]
 pub mod pair;
 pub mod settlement;

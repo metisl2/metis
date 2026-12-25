@@ -161,7 +161,11 @@ func (e *rpcEndpoints) server(c RPCConfig, apis []gethrpc.API, modules []string)
 func (s *service) serveRPC(ctx context.Context, dir string, c RPCConfig, keyReveal bool) (func(), error) {
 	var events metisrpc.Subscriptions
 	var endpoints rpcEndpoints
-	apis := metisrpc.APIs(s.node.InstalledView, s.openRPCState, s.pool, wallClock{}, &events)
+	var opts []metisrpc.Option
+	if s.replayConfig != nil {
+		opts = append(opts, metisrpc.WithReplayConfig(*s.replayConfig))
+	}
+	apis := metisrpc.APIs(s.node.InstalledView, s.openRPCState, s.pool, wallClock{}, &events, opts...)
 	if keyReveal {
 		apis = append(apis, gethrpc.API{Namespace: "metis", Service: keyRevealRPC{s}})
 	}

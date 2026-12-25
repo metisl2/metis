@@ -12,7 +12,12 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{cmp::Ordering, fmt};
 
+mod authority;
 pub mod history;
+pub use authority::{
+    Authority, BLOB_FORKS, BeaconGenesis, BeaconPreset, BlobSchedule, BlobSchedules, Chain, Hex,
+    LightClient,
+};
 
 const HOODI_GENESIS: alloy_primitives::B256 =
     alloy_primitives::b256!("bbe312868b376a3001692a646dd2d7d1e4406380dfd86b98aa8a34d1557c971b");
@@ -274,7 +279,7 @@ fn decode_execution(h: &Value, hoodi_genesis: bool) -> Result<ExecutionHeader> {
     })
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Anchor {
     pub finalized: Root,
     pub fork_version: [u8; 4],
@@ -329,70 +334,179 @@ fn verify_committee_slots(
     );
     Ok(())
 }
+/// The pinned Hoodi profile an authority with Hoodi's genesis must match.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HoodiProfile {
+    chain: Chain,
+    beacon_genesis: BeaconGenesis,
+    preset: BeaconPreset,
+    slot_seconds: u64,
+    fork_version: Hex<4>,
+}
+
+/// The network of an authority: its preset and the first slot its evidence
+/// may come from. Gloas and Amsterdam are active from that slot on.
+struct Network<'a> {
+    auth: &'a Authority,
+    preset: &'static Preset,
+    hoodi: bool,
+    first_slot: u64,
+}
+
+impl<'a> Network<'a> {
+    fn new(auth: &'a Authority) -> Result<Self> {
+        let preset = match auth.preset {
+            BeaconPreset::Mainnet => &MAINNET,
+            BeaconPreset::Minimal => &MINIMAL,
+        };
+        let config = &auth.chain;
+        let fork = auth.light_client.fork_version;
+        let hoodi = auth.genesis.0 == HOODI_GENESIS.0;
+
+        let first_slot = if hoodi {
+            let network: HoodiProfile =
+                serde_json::from_str(include_str!("../../../spec/protocol/hoodi.json"))?;
+            ensure!(
+                config == &network.chain
+                    && auth.beacon_genesis == network.beacon_genesis
+                    && auth.preset == network.preset
+                    && auth.slot_seconds == network.slot_seconds
+                    && fork == network.fork_version,
+                "wrong Hoodi network profile"
+            );
+            HOODI_GLOAS_SLOT
+        } else {
+            ensure!(config.chain_id == 754157, "unsupported chain");
+            ensure!(
+                config.osaka_time == Some(0) && config.amsterdam_time == Some(0),
+                "Amsterdam genesis required"
+            );
+            ensure!(matches!(auth.slot_seconds, 2 | 3), "slot duration");
+            ensure!(fork.0 == [7, 11, 129, 237], "unsupported fork");
+            0
+        };
+
+        Ok(Self {
+            auth,
+            preset,
+            hoodi,
+            first_slot,
+        })
+    }
+
+    /// The Anchor of the evidence's finalized header: the header's root and
+    /// slot, the execution block its body proves, and that block's header
+    /// fields. Nothing here shows that the header is finalized.
+    fn anchor(&self, e: &Value) -> Result<Anchor> {
+        let auth = self.auth;
+        let f = &e["light"]["data"]["finalized_header"];
+        let slot = num(&f["beacon"]["slot"])?;
+        let finalized = beacon(&f["beacon"])?;
+        let executed = executed_hash(f)?;
+        let el = execution(&e["header"])?;
+        ensure!(el.hash == executed, "execution block hash");
+
+        let time = el.time;
+        let elapsed = time
+            .checked_sub(auth.beacon_genesis.genesis_time)
+            .context("execution timestamp")?;
+        let el_slot = elapsed / auth.slot_seconds;
+        ensure!(
+            elapsed.is_multiple_of(auth.slot_seconds)
+                && el_slot >= self.first_slot
+                && el_slot < slot
+                && el.slot == el_slot,
+            "execution timestamp"
+        );
+
+        let blob_fee = blob_base_fee(&auth.chain, time, el.excess_blob_gas)?;
+        Ok(Anchor {
+            finalized,
+            fork_version: auth.light_client.fork_version.0,
+            slot,
+            execution: el.hash,
+            number: el.number,
+            state: el.state,
+            time,
+            base_fee: el.base_fee,
+            blob_fee,
+        })
+    }
+}
+
+/// Who shows that an L1 source is finalized Ethereum history.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Finality {
+    /// The light client of the authority: sync-committee signatures from its
+    /// trusted checkpoint, and hash paths between successive sources.
+    LightClient,
+
+    /// The caller. Evidence is checked only for the association of its
+    /// finalized header with an execution header and that header's fields
+    /// ([`external`]). The caller must show, outside this crate, that the
+    /// execution block of every source it used is finalized history of the
+    /// authority's Ethereum, for example under a registered history
+    /// checkpoint. The Beacon root and slot of a source are then bound to its
+    /// execution block only as far as the header's body proves it.
+    External,
+}
+
+impl Finality {
+    /// The first source, from its evidence.
+    pub fn anchor(self, auth: &Authority, evidence: &Value) -> Result<Anchor> {
+        match self {
+            Self::LightClient => authenticate(auth, evidence),
+            Self::External => external(auth, evidence),
+        }
+    }
+
+    /// A source after `parent`, from its History.
+    pub fn successor(self, auth: &Authority, parent: &Anchor, history: &Value) -> Result<Anchor> {
+        match self {
+            Self::LightClient => successor(auth, parent, history),
+            Self::External => {
+                let child = external(auth, &history["Evidence"])?;
+                ensure!(
+                    child.slot > parent.slot && child.number > parent.number,
+                    "non-advancing anchor"
+                );
+                Ok(child)
+            }
+        }
+    }
+}
+
+/// The Anchor an evidence describes, without authenticating its finality: no
+/// sync-committee signature, finality branch or trusted checkpoint is read.
+/// The finalized header's body must prove the execution header's hash, and
+/// the time and fee fields come from that execution header as in
+/// [`authenticate`]. See [`Finality::External`] for what the caller owes.
+pub fn external(auth: &Authority, e: &Value) -> Result<Anchor> {
+    let network = Network::new(auth)?;
+    ensure!(e["light"]["version"] == GLOAS, "finalized fork");
+    network.anchor(e)
+}
+
 /// Verify the complete finalized Gloas association at the selected trusted checkpoint.
-pub fn authenticate(auth: &Value, e: &Value) -> Result<Anchor> {
-    let preset = match auth.get("preset") {
-        None => &MAINNET,
-        Some(v) if v == "mainnet" => &MAINNET,
-        Some(v) if v == "minimal" => &MINIMAL,
-        _ => anyhow::bail!("unsupported Beacon preset"),
-    };
+pub fn authenticate(auth: &Authority, e: &Value) -> Result<Anchor> {
+    let network = Network::new(auth)?;
+    let preset = network.preset;
     let period_slots = preset.slots_per_epoch * preset.epochs_per_period;
-    let config = &auth["chain"];
-    let genesis = &auth["beaconGenesis"];
-    // The trusted authority has no activation schedule. Reject unknown fields
-    // just as the node does, including schedules emitted by older exporters.
-    ensure!(
-        auth.as_object()
-            .context("authority")?
-            .keys()
-            .all(|key| matches!(
-                key.as_str(),
-                "preset" | "chain" | "genesis" | "beaconGenesis" | "slotSeconds" | "lightClient"
-            ))
-            && auth["lightClient"]
-                .as_object()
-                .context("light client")?
-                .keys()
-                .all(|key| matches!(key.as_str(), "Checkpoint" | "ForkVersion")),
-        "unsupported authority"
-    );
-    let genesis_time = num(&genesis["genesis_time"])?;
-    let duration = auth["slotSeconds"].as_u64().context("slot duration")?;
-    let fork = fixed::<4>(&auth["lightClient"]["ForkVersion"])?;
-    let hoodi = fixed::<32>(&auth["genesis"])? == HOODI_GENESIS.0;
-    let first_slot = if hoodi {
-        let network: Value =
-            serde_json::from_str(include_str!("../../../spec/protocol/hoodi.json"))?;
-        ensure!(
-            config == &network["chain"]
-                && genesis == &network["beaconGenesis"]
-                && auth["preset"] == network["preset"]
-                && auth["slotSeconds"] == network["slotSeconds"]
-                && fork == fixed::<4>(&network["forkVersion"])?,
-            "wrong Hoodi network profile"
-        );
-        HOODI_GLOAS_SLOT
-    } else {
-        ensure!(config["chainId"] == 754157, "unsupported chain");
-        ensure!(
-            config["osakaTime"] == 0 && config["amsterdamTime"] == 0,
-            "Amsterdam genesis required"
-        );
-        ensure!(matches!(duration, 2 | 3), "slot duration");
-        ensure!(fork == [7, 11, 129, 237], "unsupported fork");
-        0
-    };
     let mut domain = [0; 32];
     domain[0] = 7;
-    domain[4..]
-        .copy_from_slice(&pair(chunks(&fork), fixed(&genesis["genesis_validators_root"])?)[..28]);
-    let genesis_header = decode_execution(&e["executionGenesis"], hoodi)?;
+    domain[4..].copy_from_slice(
+        &pair(
+            chunks(&auth.light_client.fork_version.0),
+            auth.beacon_genesis.genesis_validators_root.0,
+        )[..28],
+    );
+    let genesis_header = decode_execution(&e["executionGenesis"], network.hoodi)?;
     ensure!(
-        genesis_header.hash == fixed::<32>(&auth["genesis"])?
+        genesis_header.hash == auth.genesis.0
             && genesis_header.number == 0
             && genesis_header.slot == 0
-            && (hoodi || genesis_header.time == genesis_time),
+            && (network.hoodi || genesis_header.time == auth.beacon_genesis.genesis_time),
         "execution genesis"
     );
     let boot = &e["bootstrap"]["data"];
@@ -400,8 +514,8 @@ pub fn authenticate(auth: &Value, e: &Value) -> Result<Anchor> {
     let checkpoint = beacon(start)?;
     ensure!(
         e["bootstrap"]["version"] == GLOAS
-            && num(&start["slot"])? >= first_slot
-            && checkpoint == fixed::<32>(&auth["lightClient"]["Checkpoint"])?,
+            && num(&start["slot"])? >= network.first_slot
+            && checkpoint == auth.light_client.checkpoint.0,
         "checkpoint"
     );
     let mut keys = &boot["current_sync_committee"];
@@ -469,50 +583,19 @@ pub fn authenticate(auth: &Value, e: &Value) -> Result<Anchor> {
         fixed(&h["beacon"]["state_root"])?,
     )?;
     executed_hash(h)?;
-    let executed = executed_hash(f)?;
-    let el = execution(&e["header"])?;
-    ensure!(el.hash == executed, "execution block hash");
-    let time = el.time;
-    let elapsed = time
-        .checked_sub(genesis_time)
-        .context("execution timestamp")?;
-    let el_slot = elapsed / duration;
-    ensure!(
-        elapsed.is_multiple_of(duration)
-            && el_slot >= first_slot
-            && el_slot < slot
-            && el.slot == el_slot,
-        "execution timestamp"
-    );
-    let blob_fee = blob_base_fee(config, time, el.excess_blob_gas)?;
-    Ok(Anchor {
-        finalized,
-        fork_version: fork,
-        slot,
-        execution: el.hash,
-        number: el.number,
-        state: el.state,
-        time,
-        base_fee: el.base_fee,
-        blob_fee,
-    })
+    network.anchor(e)
 }
-fn blob_base_fee(config: &Value, time: u64, excess: u64) -> Result<U256> {
+fn blob_base_fee(config: &Chain, time: u64, excess: u64) -> Result<U256> {
     let mut schedule = None;
-    for name in ["cancun", "prague", "bpo1", "bpo2", "bpo3", "bpo4", "bpo5"] {
-        if config[format!("{name}Time")]
-            .as_u64()
-            .is_some_and(|t| t <= time)
-            && !config["blobSchedule"][name].is_null()
-        {
-            schedule = Some(&config["blobSchedule"][name]);
+
+    for (activation, fork) in config.blob_forks() {
+        if activation.is_some_and(|t| t <= time) && fork.is_some() {
+            schedule = fork;
         }
     }
     let s = schedule.context("blob schedule")?;
-    ensure!(s["max"].as_u64().unwrap_or(0) > 0, "no blobs");
-    let den = s["baseFeeUpdateFraction"]
-        .as_u64()
-        .context("blob fee fraction")?;
+    ensure!(s.max > 0, "no blobs");
+    let den = s.base_fee_update_fraction;
     ensure!(den != 0, "zero fraction");
     // The running sum is bounded by a uint256 fee times a uint64
     // denominator. Multiplying a term by excess needs up to 384 bits.
@@ -546,13 +629,17 @@ impl fmt::Display for FinalityConflict {
 impl std::error::Error for FinalityConflict {}
 
 /// Verify the descending hash paths from a newly authenticated endpoint.
-pub fn successor(auth: &Value, parent: &Anchor, history: &Value) -> Result<Anchor> {
+pub fn successor(auth: &Authority, parent: &Anchor, history: &Value) -> Result<Anchor> {
     advancing_anchor(auth, parent, history)?.context("non-advancing anchor")
 }
 
 /// Authenticate a later Beacon observation. A repeated EL block leaves the
 /// published Anchor intact after the Beacon ancestry has been checked.
-pub fn advancing_anchor(auth: &Value, parent: &Anchor, history: &Value) -> Result<Option<Anchor>> {
+pub fn advancing_anchor(
+    auth: &Authority,
+    parent: &Anchor,
+    history: &Value,
+) -> Result<Option<Anchor>> {
     let evidence = &history["Evidence"];
     let child = authenticate(auth, evidence)?;
     let beacon_order = child.slot.cmp(&parent.slot);
@@ -612,13 +699,13 @@ pub fn advancing_anchor(auth: &Value, parent: &Anchor, history: &Value) -> Resul
 
 impl Anchor {
     /// SSZ root of the native source record (namespace 9).
-    pub fn value_root(&self, authority: &Value, authentication_version: Root) -> Result<Root> {
+    pub fn value_root(&self, authority: &Authority, authentication_version: Root) -> Result<Root> {
         let projection = container(&[
             word(self.number),
             word(self.time),
             self.execution,
             self.state,
-            fixed(&authority["genesis"])?,
+            authority.genesis.0,
             authentication_version,
         ]);
         Ok(container(&[
@@ -715,7 +802,7 @@ mod tests {
 
     #[test]
     fn blob_fee_keeps_wide_intermediates() {
-        let config = serde_json::json!({"cancunTime":0,"blobSchedule":{"cancun":{"max":6,"baseFeeUpdateFraction":1}}});
+        let config: Chain = serde_json::from_value(serde_json::json!({"chainId":1,"cancunTime":0,"blobSchedule":{"cancun":{"max":6,"baseFeeUpdateFraction":1}}})).unwrap();
         // Arbitrary precision integer series, crossing 128 and 256 bits.
         for (excess, expected) in [
             (100, "26881063886385033622813949849277693891518911"),
@@ -740,8 +827,7 @@ mod tests {
     #[test]
     fn historical_blob_fee() {
         // Cancun expected values are from geth eip4844.TestCalcBlobFee.
-        let mut config = serde_json::json!({"cancunTime":0,"pragueTime":0,"blobSchedule":{"cancun":{"max":6,"baseFeeUpdateFraction":3338477},"prague":{"max":9,"baseFeeUpdateFraction":5007716}},"bpo1Time":10});
-        config["blobSchedule"]["bpo1"] = config["blobSchedule"]["cancun"].clone();
+        let config: Chain = serde_json::from_value(serde_json::json!({"chainId":754157,"cancunTime":0,"pragueTime":0,"blobSchedule":{"cancun":{"max":6,"baseFeeUpdateFraction":3338477},"prague":{"max":9,"baseFeeUpdateFraction":5007716},"bpo1":{"max":6,"baseFeeUpdateFraction":3338477}},"bpo1Time":10})).unwrap();
         for (time, excess, expected) in [
             (9, 10 * 1024 * 1024, 8u64),
             (10, 10 * 1024 * 1024, 23),

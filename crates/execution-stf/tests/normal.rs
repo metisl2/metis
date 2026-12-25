@@ -72,7 +72,7 @@ fn exported_snapshot_batches() -> Result<()> {
     let read = |file: &str| -> Result<serde_json::Value> {
         Ok(serde_json::from_slice(&std::fs::read(run.join(file))?)?)
     };
-    let authority = read("authority.json")?;
+    let authority: metis_protocol::l1::Authority = serde_json::from_value(read("authority.json")?)?;
     let evidence = read("evidence.json")?;
     let initial = metis_protocol::l1::authenticate(&authority, &evidence)?;
     let identity: replay::GenesisIdentity = serde_json::from_value(read("manifest.json")?)?;
@@ -1192,7 +1192,7 @@ fn request_histories() -> Result<()> {
     let directory = std::env::var_os("METIS_REQUEST_HISTORY_DIR").map(Into::into);
     for (name, path) in history::cases(directory)? {
         let history = history::read(&path)?;
-        let authority: serde_json::Value =
+        let authority: metis_protocol::l1::Authority =
             serde_json::from_str(include_str!("../../../spec/genesis/authority.json"))?;
         let evidence: serde_json::Value =
             serde_json::from_str(include_str!("../../../spec/genesis/evidence.json"))?;
@@ -2591,21 +2591,13 @@ fn check_replayed_facts(range: &mut replay::RangeReplay, data: &serde_json::Valu
 
 fn archived_route(
     packed: serde_json::Value,
-    authority: &serde_json::Value,
+    authority: &metis_protocol::l1::Authority,
     network: B256,
 ) -> Result<(SettlementRoute, u64)> {
     let route: SettlementRoute = serde_json::from_value(packed)?;
     assert_eq!(route.network, network);
-    assert_eq!(
-        route.history.genesis_hash,
-        serde_json::from_value::<B256>(authority["genesis"].clone())?
-    );
-    Ok((
-        route,
-        authority["chain"]["chainId"]
-            .as_u64()
-            .context("missing Ethereum chain ID")?,
-    ))
+    assert_eq!(route.history.genesis_hash, B256::from(authority.genesis.0));
+    Ok((route, authority.chain.chain_id))
 }
 
 /// Check the archived preimage against both the deployment and the exact ID
@@ -2745,7 +2737,8 @@ fn maximum_recovery_settlement() -> Result<()> {
         Ok(serde_json::from_slice(&fixture.read(path)?)?)
     };
     let history = json("maximum.json")?;
-    let authority = json("source/authority.json")?;
+    let authority: metis_protocol::l1::Authority =
+        serde_json::from_value(json("source/authority.json")?)?;
     let evidence = json("source/evidence.json")?;
     let initial = metis_protocol::l1::authenticate(&authority, &evidence)?;
     let identity: replay::GenesisIdentity = serde_json::from_value(json("source/manifest.json")?)?;
@@ -2876,7 +2869,8 @@ fn check_capacity(history: Fixture, ranges: &[(&str, &[usize])]) -> Result<()> {
     let json =
         |path: &str| -> Result<serde_json::Value> { Ok(serde_json::from_slice(&read(path)?)?) };
     let identity: replay::GenesisIdentity = serde_json::from_value(json("source/manifest.json")?)?;
-    let authority = json("source/authority.json")?;
+    let authority: metis_protocol::l1::Authority =
+        serde_json::from_value(json("source/authority.json")?)?;
     let evidence = json("source/evidence.json")?;
     let initial = metis_protocol::l1::authenticate(&authority, &evidence)?;
     let (route, chain_id) =
@@ -2997,7 +2991,7 @@ fn source_replay(sample: &str, fees: Option<&serde_json::Value>) -> Result<()> {
     let json =
         |entry: &str| -> Result<serde_json::Value> { Ok(serde_json::from_slice(&read(entry)?)?) };
     let manifest = json("manifest.json")?;
-    let authority = json("authority.json")?;
+    let authority: metis_protocol::l1::Authority = serde_json::from_value(json("authority.json")?)?;
     let evidence = json("evidence.json")?;
     let initial = metis_protocol::l1::authenticate(&authority, &evidence)?;
     let commitments = json("commitments.json")?;
@@ -3230,7 +3224,8 @@ fn isolated_networks() -> Result<()> {
         let read = |name: &str| std::fs::read(path.join(name));
         let json =
             |name: &str| -> Result<serde_json::Value> { Ok(serde_json::from_slice(&read(name)?)?) };
-        let authority = json("authority.json")?;
+        let authority: metis_protocol::l1::Authority =
+            serde_json::from_value(json("authority.json")?)?;
         let evidence = json("evidence.json")?;
         let initial = metis_protocol::l1::authenticate(&authority, &evidence)?;
         let mut range = replay::RangeReplay::from_genesis(
@@ -3288,7 +3283,8 @@ fn bridge_ranges() -> Result<()> {
     let json = |p: &str| -> Result<serde_json::Value> {
         Ok(serde_json::from_slice(&std::fs::read(dir.join(p))?)?)
     };
-    let auth = json("source/authority.json")?;
+    let auth: metis_protocol::l1::Authority =
+        serde_json::from_value(json("source/authority.json")?)?;
     let proof = json("source/evidence.json")?;
     let initial = metis_protocol::l1::authenticate(&auth, &proof)?;
     let m = json("source/manifest.json")?;
@@ -3314,7 +3310,7 @@ fn bridge_ranges() -> Result<()> {
         sourceChainId: U256::from(chain),
         sourceNetworkInstanceId: instance,
         targetChainId: U256::from(b["L1ChainID"].as_u64().unwrap()),
-        targetNetworkInstanceId: serde_json::from_value(auth["genesis"].clone())?,
+        targetNetworkInstanceId: B256::from(auth.genesis.0),
         outboxInstanceId: serde_json::from_value(b["L2OutboxInstanceID"].clone())?,
         bridgeVersion: serde_json::from_value(b["L2BridgeVersion"].clone())?,
         direction: 1,
@@ -3476,5 +3472,274 @@ fn bridge_ranges() -> Result<()> {
             serde_json::from_value::<B256>(accepted["acceptedID"].clone())?
         );
     }
+    Ok(())
+}
+
+/// Record, Witness, header and History of one height.
+type Inputs = (Vec<u8>, Vec<u8>, Vec<u8>, Option<serde_json::Value>);
+
+/// Starting at a non-Genesis parent and replaying the rest of the archive
+/// reaches the same head as replaying it from Genesis. The parent's L1 source
+/// is opened by the next height's CL frontier, and its L1Origin record and
+/// execution header by the next height's execution witness.
+#[test]
+fn source_resume() -> Result<()> {
+    use alloy_primitives::U256;
+    use metis_protocol::l1::Finality;
+    use ssz::Encode;
+
+    // Only an archive whose height after the parent publishes a new source
+    // opens the parent's source leaf in its Witness. The other archives plan
+    // a successor and return to the published source without installing it,
+    // so no Witness of theirs opens the leaf; a node serves the opening for
+    // such a parent from its stored state.
+    for (sample, last, parent) in [
+        ("source-history.tar.gz", 5, 3),
+        ("gloas-history.tar.gz", 5, 3),
+    ] {
+        let archive = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../spec/testvectors")
+            .join(sample);
+        let history = Fixture::open(archive, None)?;
+        let read = |entry: &str| history.read(entry);
+        let json = |entry: &str| -> Result<serde_json::Value> {
+            Ok(serde_json::from_slice(&read(entry)?)?)
+        };
+        let manifest = json("manifest.json")?;
+        let authority: metis_protocol::l1::Authority =
+            serde_json::from_value(json("authority.json")?)?;
+        let evidence = json("evidence.json")?;
+        let initial = metis_protocol::l1::authenticate(&authority, &evidence)?;
+        let commitments = json("commitments.json")?;
+        let identity: replay::GenesisIdentity = serde_json::from_value(manifest.clone())?;
+        let schedule = metis_protocol::ReplaySchedule::client(identity.instance);
+        let mut genesis = replay::RangeReplay::from_genesis(
+            genesis_head(&commitments, initial.time)?,
+            identity,
+            None,
+            authority.clone(),
+            &evidence,
+        )?;
+        let execution_genesis = genesis.head().e;
+        let inputs = |h: u64| -> Result<Inputs> {
+            let raw = read(&format!("{h}.ssz"))?;
+            let r = ReplayRecord::decode_canonical(&raw)?;
+            let witness = read(&format!("{h}.witness.rlp"))?;
+            let header = match (r.header.kind, r.body.predicate()) {
+                (1, _) => read(&format!("{h}.header.rlp"))?,
+                (3, 2) => read(&format!("{h}.candidate-header.rlp"))?,
+                _ => vec![],
+            };
+            let history = read(&format!("{h}.history.json"))
+                .ok()
+                .map(|b| serde_json::from_slice(&b))
+                .transpose()?;
+            Ok((raw, witness, header, history))
+        };
+
+        // The same replay with finality left to the caller: the evidence
+        // holds no bootstrap, committee update or signature.
+        let bare = |e: &serde_json::Value| {
+            serde_json::json!({ "light": { "version": e["light"]["version"], "data": {
+                "finalized_header": e["light"]["data"]["finalized_header"],
+            } }, "header": e["header"] })
+        };
+        let bare_history = |h: &Option<serde_json::Value>| {
+            h.as_ref()
+                .map(|h| serde_json::json!({ "Evidence": bare(&h["Evidence"]) }))
+        };
+        let mut external = replay::RangeReplay::from_genesis(
+            genesis_head(&commitments, initial.time)?,
+            identity,
+            None,
+            authority.clone(),
+            &evidence,
+        )?
+        .into_state()
+        .with_finality(Finality::External)
+        .batch(identity.protocol_version, last)?;
+        let mut supplied = None;
+
+        for h in 1..=parent {
+            let (raw, witness, header, history) = inputs(h)?;
+            genesis.advance(&raw, &witness, &header, &[], history.as_ref())?;
+            external.advance(
+                ReplayRecord::decode_canonical(&raw)?.replay_inputs(),
+                &witness,
+                &header,
+                &[],
+                bare_history(&history).as_ref(),
+            )?;
+            assert_eq!(external.head(), genesis.head(), "{sample}: height {h}");
+
+            if history.is_some() {
+                supplied = history;
+            }
+        }
+
+        let parent_record = ReplayRecord::decode_canonical(&read(&format!("{parent}.ssz"))?)?;
+        let parent_header = parent_record.header.as_ssz_bytes();
+        let next = read(&format!("{}.witness.rlp", parent + 1))?;
+        let sections = metis_protocol::normal::WitnessSections::decode(&next)?;
+        let execution = rlp_list(sections.execution)?;
+
+        // The execution witness of the next height carries the execution
+        // header the parent names, and the state nodes its block reads.
+        let execution_header = rlp_list(execution[0])?
+            .into_iter()
+            .find(|raw| alloy_primitives::keccak256(raw).0 == parent_record.header.execution_hash)
+            .context("missing parent execution header")?;
+        let nodes = rlp_list(execution[2])?
+            .into_iter()
+            .map(|node| {
+                Ok(Bytes::from(
+                    Header::decode_bytes(&mut &node[..], false)?.to_vec(),
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let version = genesis.published_auth_version();
+        let approve =
+            |header: &[u8], execution_header: &[u8], published: metis_protocol::l1::Anchor| {
+                replay::approve_parent(
+                    schedule,
+                    identity.chain_id,
+                    execution_genesis,
+                    None,
+                    authority.clone(),
+                    replay::ParentEvidence {
+                        header,
+                        execution_header,
+                        outbox: genesis.outbox(),
+                        published,
+                        published_auth_version: version,
+                        source_frontier: sections.native_frontier,
+                        origin_nodes: nodes.clone(),
+                    },
+                )
+            };
+
+        // The parent has switched source but not yet projected it: its latest
+        // L1Origin record is still the Genesis source.
+        let rules = schedule.open_rules(parent_record.header.execution_time)?;
+        let (origin, _) = replay::latest_origin(
+            genesis.head().execution_root.into(),
+            nodes.clone(),
+            metis_protocol::addresses::L1_ORIGIN,
+            rules.origin_capacity,
+        )?;
+        assert_ne!(genesis.published(), &initial, "{sample}");
+        assert_eq!(
+            origin[..4],
+            [
+                U256::from(initial.number),
+                U256::from(initial.time),
+                U256::from_be_bytes(initial.execution),
+                U256::from_be_bytes(initial.state),
+            ],
+            "{sample}"
+        );
+
+        // A source other than the one the parent publishes is rejected.
+        let mut wrong = genesis.published().clone();
+        wrong.number += 1;
+        assert!(
+            approve(&parent_header, execution_header, wrong).is_err(),
+            "{sample}: wrong source accepted"
+        );
+
+        // So is an execution header other than the one the parent header
+        // names, and a parent header of another network.
+        let other = rlp_list(execution[0])?
+            .into_iter()
+            .find(|raw| *raw != execution_header);
+
+        for other in other
+            .into_iter()
+            .chain([&read(&format!("{parent}.ssz"))?[..]])
+        {
+            assert!(
+                approve(&parent_header, other, genesis.published().clone()).is_err(),
+                "{sample}: wrong execution header accepted"
+            );
+        }
+
+        let mut foreign = parent_record.header.clone();
+        foreign.network_instance_id[0] ^= 1;
+        assert!(
+            approve(
+                &foreign.as_ssz_bytes(),
+                execution_header,
+                genesis.published().clone()
+            )
+            .is_err(),
+            "{sample}: foreign parent header accepted"
+        );
+
+        // What the openings give is the parent a replay from Genesis holds.
+        // It has not projected its source, so only its applied root differs:
+        // the execution state does not hold the root of the source it shows.
+        let (state, opening) = approve(
+            &parent_header,
+            execution_header,
+            genesis.published().clone(),
+        )?;
+        let held = genesis.parent_state()?;
+        assert_ne!(state.applied, state.published, "{sample}");
+        assert_ne!(held.applied, held.published, "{sample}");
+        assert_eq!(
+            replay::ParentState {
+                applied: held.applied,
+                ..state.clone()
+            },
+            held,
+            "{sample}"
+        );
+        let reopen = || {
+            Ok::<_, anyhow::Error>(replay::ParentOpening {
+                consensus: opening.consensus.clone(),
+                execution: opening.execution.clone(),
+                published: opening.published.clone(),
+            })
+        };
+        let mut resumed = replay::RangeReplay::from_approved(state.clone(), reopen()?)?;
+        assert_eq!(resumed.head(), genesis.head());
+        let mut resumed_external = replay::StateParent::from_approved(schedule, state, opening)?
+            .with_finality(Finality::External)
+            .batch(identity.protocol_version, last)?;
+
+        for h in parent + 1..=last {
+            let (raw, witness, header, mut history) = inputs(h)?;
+            genesis.advance(&raw, &witness, &header, &[], history.as_ref())?;
+
+            // The pending successor is not carried across the start: its
+            // History is supplied again.
+            if h == parent + 1 && history.is_none() && supplied.is_some() {
+                history = supplied.take();
+            }
+
+            resumed.advance(&raw, &witness, &header, &[], history.as_ref())?;
+
+            for replay in [&mut external, &mut resumed_external] {
+                replay.advance(
+                    ReplayRecord::decode_canonical(&raw)?.replay_inputs(),
+                    &witness,
+                    &header,
+                    &[],
+                    bare_history(&history).as_ref(),
+                )?;
+                assert_eq!(replay.head(), genesis.head(), "{sample}: height {h}");
+            }
+
+            assert_eq!(resumed.head(), genesis.head(), "{sample}: height {h}");
+            assert_eq!(resumed.outbox(), genesis.outbox(), "{sample}: height {h}");
+        }
+
+        // Every replay ends at the same parent for the next height.
+        let end = genesis.parent_state()?;
+        assert_eq!(resumed.parent_state()?, end, "{sample}");
+        assert_eq!(external.seal_shard()?.post, end, "{sample}");
+        assert_eq!(resumed_external.seal_shard()?.post, end, "{sample}");
+    }
+
     Ok(())
 }

@@ -1,10 +1,20 @@
 use alloy_primitives::hex;
-use metis_protocol::l1::{FinalityConflict, advancing_anchor, authenticate};
+use metis_protocol::l1::{
+    Authority, BeaconPreset, Finality, FinalityConflict, Hex, advancing_anchor, authenticate,
+    external,
+};
 use serde_json::Value;
+
+/// The authority of a JSON document, read as the node reads it.
+fn authority(v: &Value) -> serde_json::Result<Authority> {
+    serde_json::from_value(v.clone())
+}
+
 #[test]
 fn gloas_genesis() {
-    let auth: Value =
+    let document: Value =
         serde_json::from_str(include_str!("../../../spec/genesis/authority.json")).unwrap();
+    let auth = authority(&document).unwrap();
     let mut e: Value =
         serde_json::from_str(include_str!("../../../spec/genesis/evidence.json")).unwrap();
     assert_eq!(
@@ -17,12 +27,12 @@ fn gloas_genesis() {
         e["header"]["hash"].as_str().unwrap()[2..]
     );
     for key in ["gloasEpoch", "GloasEpoch"] {
-        let mut scheduled = auth.clone();
+        let mut scheduled = document.clone();
         scheduled[key] = "1".into();
-        assert!(authenticate(&scheduled, &e).is_err());
+        assert!(authority(&scheduled).is_err());
     }
     let mut delayed = auth.clone();
-    delayed["chain"]["amsterdamTime"] = 1.into();
+    delayed.chain.amsterdam_time = Some(1);
     assert!(authenticate(&delayed, &e).is_err());
     let mut legacy = e.clone();
     legacy["bootstrap"]["version"] = "fulu".into();
@@ -35,12 +45,76 @@ fn gloas_genesis() {
     assert!(authenticate(&auth, &e).is_err());
 }
 
+/// Without the light client an evidence still gives the same Anchor, bound to
+/// its execution header, but its finality is the caller's to show.
+#[test]
+fn external_finality() {
+    let auth: Authority =
+        serde_json::from_str(include_str!("../../../spec/genesis/authority.json")).unwrap();
+    let e: Value =
+        serde_json::from_str(include_str!("../../../spec/genesis/evidence.json")).unwrap();
+    let anchor = authenticate(&auth, &e).unwrap();
+    assert_eq!(external(&auth, &e).unwrap(), anchor);
+    assert_eq!(Finality::External.anchor(&auth, &e).unwrap(), anchor);
+
+    // Only the finalized header and the execution header are read.
+    let mut bare = serde_json::json!({ "light": { "version": e["light"]["version"], "data": {
+        "finalized_header": e["light"]["data"]["finalized_header"],
+    } }, "header": e["header"] });
+    assert!(authenticate(&auth, &bare).is_err());
+    assert_eq!(external(&auth, &bare).unwrap(), anchor);
+
+    // The execution header is the one the finalized header's body proves, and
+    // every field of the Anchor comes from it.
+    for field in [
+        "baseFeePerGas",
+        "stateRoot",
+        "timestamp",
+        "number",
+        "excessBlobGas",
+    ] {
+        let mut changed = bare.clone();
+        changed["header"][field] = "0x11".into();
+        assert!(external(&auth, &changed).is_err(), "{field}");
+    }
+
+    // The finalized header's body proves the parent of its block, so the
+    // execution block is of an earlier slot than the finalized header.
+    let executed = e["header"]["slotNumber"].as_str().unwrap();
+    let executed = u64::from_str_radix(&executed[2..], 16).unwrap();
+    bare["light"]["data"]["finalized_header"]["beacon"]["slot"] = executed.to_string().into();
+    assert!(external(&auth, &bare).is_err(), "slot");
+
+    // A successor must advance in slot and in execution number.
+    let history = serde_json::json!({ "Evidence": e });
+    assert!(
+        Finality::External
+            .successor(&auth, &anchor, &history)
+            .is_err()
+    );
+    let mut older = anchor.clone();
+    older.slot -= 1;
+    assert!(
+        Finality::External
+            .successor(&auth, &older, &history)
+            .is_err()
+    );
+    older.number -= 1;
+    assert_eq!(
+        Finality::External
+            .successor(&auth, &older, &history)
+            .unwrap(),
+        anchor
+    );
+}
+
 #[test]
 fn committee_transition() {
-    let mut auth: Value =
+    let mut auth: Authority =
         serde_json::from_str(include_str!("../../../spec/genesis/authority.json")).unwrap();
-    auth["lightClient"]["Checkpoint"] =
-        "0x7ae5f5b237cfb77c0f61ac98b0c24b5fc762a2f7735e8a20897e7a991dccf2e3".into();
+    auth.light_client.checkpoint = Hex(hex!(
+        "7ae5f5b237cfb77c0f61ac98b0c24b5fc762a2f7735e8a20897e7a991dccf2e3"
+    ));
     let archive = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../spec/testvectors/committee-transition.json");
     let e: Value = serde_json::from_slice(&std::fs::read(archive).unwrap()).unwrap();
@@ -79,7 +153,7 @@ fn committee_transition() {
 
 #[test]
 fn normalized_state_branches_and_exact_payload_branches() {
-    let auth: Value =
+    let auth: Authority =
         serde_json::from_str(include_str!("../../../spec/genesis/authority.json")).unwrap();
     let evidence: Value =
         serde_json::from_str(include_str!("../../../spec/genesis/evidence.json")).unwrap();
@@ -108,7 +182,7 @@ fn gloas_inherit_and_skipped_signature_slots() {
     let archive = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../spec/testvectors/gloas-inherit.json");
     let v: Value = serde_json::from_slice(&std::fs::read(archive).unwrap()).unwrap();
-    let a = &v["authority"];
+    let a = &serde_json::from_value::<Authority>(v["authority"].clone()).unwrap();
     let mut e = v.clone();
     e["light"] = v["parent"].clone();
     let parent = authenticate(a, &e).unwrap();
@@ -171,8 +245,9 @@ fn prysm_period_one_finality() {
         "../../../spec/testvectors/checkpoint-history/minimal/period-one.json"
     ))
     .unwrap();
-    assert_eq!(sample["authority"]["preset"], "minimal");
-    let anchor = authenticate(&sample["authority"], &sample["evidence"]).unwrap();
+    let auth = authority(&sample["authority"]).unwrap();
+    assert_eq!(auth.preset, BeaconPreset::Minimal);
+    let anchor = authenticate(&auth, &sample["evidence"]).unwrap();
     let reference = &sample["reference"];
     assert_eq!(anchor.slot, reference["beaconSlot"].as_u64().unwrap());
     assert_eq!(
@@ -197,14 +272,12 @@ fn prysm_period_one_finality() {
         let mut malformed = sample["evidence"].clone();
         malformed["light"]["data"]["sync_aggregate"]["sync_committee_bits"] = mask.into();
         assert_eq!(
-            authenticate(&sample["authority"], &malformed)
-                .unwrap_err()
-                .to_string(),
+            authenticate(&auth, &malformed).unwrap_err().to_string(),
             reason
         );
     }
-    let mut wrong = sample["authority"].clone();
-    wrong["preset"] = "mainnet".into();
+    let mut wrong = auth.clone();
+    wrong.preset = BeaconPreset::Mainnet;
     assert!(authenticate(&wrong, &sample["evidence"]).is_err());
 }
 
@@ -216,7 +289,7 @@ fn hoodi_checkpoint_boundary() {
     .unwrap();
     e["executionGenesis"] =
         serde_json::from_str(include_str!("../../../spec/testvectors/hoodi-genesis.json")).unwrap();
-    let auth = &e["authority"];
+    let auth = &authority(&e["authority"]).unwrap();
     let result = authenticate(auth, &e).unwrap();
     assert_eq!(result.time, 1_797_361_944);
     assert_eq!(result.fork_version, [0x80, 0, 9, 0x10]);
@@ -240,7 +313,9 @@ fn hoodi_checkpoint_boundary() {
     ] {
         let mut bad = e.clone();
         *bad.pointer_mut(path).unwrap() = replacement;
-        assert!(authenticate(&bad["authority"], &bad).is_err(), "{path}");
+        let accepted =
+            authority(&bad["authority"]).is_ok_and(|auth| authenticate(&auth, &bad).is_ok());
+        assert!(!accepted, "{path}");
     }
     let mut early = e.clone();
     early["header"] = e["before"]["header"].clone();

@@ -2,6 +2,7 @@ package noderun
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io/fs"
 	"log/slog"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/common/hexutil"
 
 	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/genesis"
@@ -21,6 +23,7 @@ import (
 	metisnode "github.com/metisl2/metis/node"
 	"github.com/metisl2/metis/p2p"
 	"github.com/metisl2/metis/protocol"
+	metisrpc "github.com/metisl2/metis/rpc"
 	rolesigner "github.com/metisl2/metis/signer"
 	"github.com/metisl2/metis/txpool"
 )
@@ -66,6 +69,19 @@ func RunMember(ctx context.Context, dir string, cfg MemberConfig, obs telemetry.
 	return run(ctx, dir, runtime, obs, img)
 }
 
+// optionalReplayConfig reads the replay configuration of a network directory.
+// A standalone observer runs from an image without one.
+func optionalReplayConfig(network string, img *genesis.Image) (*metisrpc.ReplayConfig, error) {
+	if network == "" {
+		return nil, nil
+	}
+	replay, err := readReplayConfig(network, img)
+	if err != nil {
+		return nil, err
+	}
+	return &replay, nil
+}
+
 func openSignatureVerifier(path string) (proofverify.SignatureRoutes, proofverify.Verifiers, error) {
 	routes, err := jsonfile.Read[proofverify.SignatureRoutes](path)
 	if err != nil {
@@ -92,11 +108,16 @@ func run(ctx context.Context, dir string, cfg *runtimeConfig, obs telemetry.Conf
 	}
 	n := chain.node
 	defer func() { _ = n.Close() }()
+	replayConfig, err := optionalReplayConfig(cfg.Network, img)
+	if err != nil {
+		return err
+	}
 	s := &service{
 		dataDir: dir, metrics: metrics, liveChain: chain, image: img,
 		role: cfg.Role, observer: cfg.Role == ObserverRole, syncMode: cfg.syncMode(),
 		archives: cfg.archives, retention: cfg.retention, gateways: cfg.gateways,
 		historyWake: make(chan struct{}, 1), signatureWake: make(chan struct{}, 1),
+		replayConfig: replayConfig,
 	}
 	if cfg.SignatureVerifier != "" {
 		var v proofverify.Verifiers
@@ -485,6 +506,33 @@ func openNodeImage(ctx context.Context, dir string, img *genesis.Image) (*liveCh
 	}
 	chain.node = n
 	return chain, nil
+}
+
+// readReplayConfig keeps the exact network files for metis_getReplayConfig.
+// Provers consume authority.json and evidence.json as text, so the bytes are kept
+// verbatim; commitments.json must still match the authenticated image.
+func readReplayConfig(network string, img *genesis.Image) (metisrpc.ReplayConfig, error) {
+	var c metisrpc.ReplayConfig
+
+	for _, f := range []struct {
+		name string
+		dst  *hexutil.Bytes
+	}{{"manifest.json", &c.Manifest}, {"authority.json", &c.Authority}, {"evidence.json", &c.Evidence}, {"commitments.json", &c.Commitments}} {
+		raw, err := os.ReadFile(filepath.Join(network, f.name)) // #nosec G304 -- operator-selected network directory.
+		if err != nil {
+			return c, err
+		}
+		*f.dst = raw
+	}
+
+	var commitments genesis.Commitments
+	if err := json.Unmarshal(c.Commitments, &commitments); err != nil {
+		return c, err
+	}
+	if commitments != img.Commitments {
+		return c, errors.New("commitments.json differs from the installed image")
+	}
+	return c, nil
 }
 
 func (s *service) updateGateway(ctx context.Context) error {

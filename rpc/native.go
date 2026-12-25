@@ -22,6 +22,9 @@ type nativeAPI struct {
 	openState OpenState
 	read      func() historyView
 	replay    chan struct{}
+
+	// replayConfig is what metis_getReplayConfig serves, if the node has it.
+	replayConfig *ReplayConfig
 }
 
 func newNativeAPI(read func() historyView, open OpenState) *nativeAPI {

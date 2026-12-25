@@ -1,11 +1,13 @@
 //! Manifest identity, ordered Blob KZG commitments and batch-local canonical replay.
-use super::{BLOB_BYTES, CAPACITY, decode_segment, unpack_blob};
+#[cfg(feature = "kzg")]
+use super::{BLOB_BYTES, unpack_blob};
+use super::{CAPACITY, decode_segment};
 use alloy_primitives::{B256, aliases::U96, keccak256};
 use alloy_sol_types::SolValue;
 use anyhow::{Result, anyhow, ensure};
 use metis_protocol::{
     DACodecVersion, Hash, HeaderRoot, ProtocolVersion, ReplaySchedule, derive_block_id,
-    normal::{ReplayInputs, ReplayRecord},
+    normal::{ReplayInputs, ReplayRecord, RevealKeys},
     proof_artifact::{append_replay_height, initial_replay_commitment},
     signature_batch::{append_auth_height, initial_auth_list_commitment},
 };
@@ -233,6 +235,7 @@ impl BatchManifest {
 
     /// Authenticate every complete Blob and replay the unsigned records.
     /// The ordered, position-bound hash tree is committed by the BatchID.
+    #[cfg(feature = "kzg")]
     pub fn bind_replay(
         &self,
         expected_id: B256,
@@ -251,6 +254,7 @@ impl BatchManifest {
 
     /// Guest entry point. Pass the same journal-authenticated Witness
     /// prefix to DA, State and signature verification.
+    #[cfg(feature = "kzg")]
     pub fn bind_replay_with(
         &self,
         schedule: ReplaySchedule<'_>,
@@ -263,17 +267,35 @@ impl BatchManifest {
         let (hashes, blobs) = carriers;
         self.verify_blob_hashes(hashes)?;
         ensure!(blobs.len() == hashes.len(), "invalid carrier length");
-        let mut replay = ReplayAccumulator::with_schedule(self, schedule)?;
         let length = usize::try_from(self.encoded_length)?;
         let mut stream = Vec::with_capacity(length);
         for (blob, hash) in blobs.iter().zip(hashes) {
             let used = (length - stream.len()).min(CAPACITY);
             stream.extend(unpack_blob(blob, *hash, used)?);
         }
+        self.bind_stream_with(schedule, &stream, max_raw_bytes, visit)
+    }
+
+    /// Replay the unsigned records of the Batch stream. The caller has
+    /// unpacked `stream` from the complete ordered Blobs with
+    /// [`unpack_payload`](super::unpack_payload) and authenticated every Blob
+    /// against its versioned hash, for example by a KZG opening.
+    pub fn bind_stream_with(
+        &self,
+        schedule: ReplaySchedule<'_>,
+        stream: &[u8],
+        max_raw_bytes: usize,
+        visit: impl FnMut(ReplayInputs) -> Result<()>,
+    ) -> Result<metis_protocol::proof_artifact::AvailabilityStatement> {
+        ensure!(
+            u64::try_from(stream.len())? == self.encoded_length,
+            "stream length differs from Manifest"
+        );
+        let mut replay = ReplayAccumulator::with_schedule(self, schedule)?;
         visit_stream(
-            &stream,
+            stream,
             max_raw_bytes,
-            |inputs| replay.push_replay(inputs).map(|_| ()),
+            |inputs, encoded| replay.push_inputs(inputs, encoded).map(Some),
             visit,
         )?;
         replay.finish()?;
@@ -325,7 +347,7 @@ pub fn visit_proven_stream(
     visit_stream(
         stream,
         max_expanded_bytes,
-        ReplayInputs::verify_execution_time,
+        |inputs, _| inputs.verify_execution_time().map(|_| None),
         visit,
     )
 }
@@ -335,7 +357,7 @@ pub fn visit_proven_stream(
 pub(super) fn visit_stream(
     stream: &[u8],
     max_expanded_bytes: usize,
-    mut verify_record: impl FnMut(&ReplayInputs) -> Result<()>,
+    mut verify_record: impl FnMut(&ReplayInputs, &[u8]) -> Result<Option<RevealKeys>>,
     mut visit: impl FnMut(ReplayInputs) -> Result<()>,
 ) -> Result<PublicKeyDictionary<'_>> {
     ensure!(
@@ -384,7 +406,7 @@ pub(super) fn visit_stream(
     ensure!(rest.is_empty(), "trailing dictionary bytes");
     let mut seen = BTreeSet::new();
     let mut source = None;
-    visit_replay_segments(segments, budget, |inputs: ReplayInputs| {
+    visit_replay_segments(segments, budget, |inputs: ReplayInputs, encoded: &[u8]| {
         let identity = (
             inputs.body.context.network_instance_id,
             inputs.body.context.protocol_version,
@@ -393,11 +415,16 @@ pub(super) fn visit_stream(
             source.get_or_insert(identity) == &identity,
             "mixed dictionary source network or version"
         );
-        verify_record(&inputs)?;
+        let reveals = verify_record(&inputs, encoded)?;
         if inputs.header.kind == 1 {
             let policy =
                 metis_protocol::SignaturePolicy::enrollment(inputs.body.context.protocol_version)?;
-            for (expected_algorithm, id) in inputs.normal_reveal_keys()? {
+            let reveals = match reveals {
+                Some(keys) => keys,
+                None => inputs.normal_reveal_keys()?.collect(),
+            };
+
+            for (expected_algorithm, id) in reveals {
                 let &(algorithm, key) = keys
                     .get(&id)
                     .ok_or_else(|| anyhow!("missing public key dictionary entry"))?;
@@ -428,7 +455,7 @@ pub(super) fn visit_stream(
 fn visit_replay_segments(
     mut segments: &[u8],
     mut budget: usize,
-    mut visit: impl FnMut(ReplayInputs) -> Result<()>,
+    mut visit: impl FnMut(ReplayInputs, &[u8]) -> Result<()>,
 ) -> Result<()> {
     while !segments.is_empty() {
         let header = segments
@@ -457,7 +484,7 @@ fn visit_replay_segments(
             let inputs = ReplayInputs::from_ssz_bytes(bytes)
                 .map_err(|e| anyhow!("invalid replay inputs: {e:?}"))?;
             ensure!(inputs.as_ssz_bytes() == bytes, "noncanonical replay inputs");
-            visit(inputs)?;
+            visit(inputs, bytes)?;
             records = rest;
         }
         segments = tail;
@@ -538,7 +565,10 @@ impl<'a> ReplayAccumulator<'a> {
         Ok(self.digest)
     }
 
-    fn push_inputs(&mut self, r: &ReplayInputs, inputs: &[u8]) -> Result<()> {
+    /// `inputs` is the canonical encoding of `r`. Returns the keys of the key
+    /// reveals among the obligations folded, which a caller that opens them
+    /// would otherwise derive from the candidate a second time.
+    fn push_inputs(&mut self, r: &ReplayInputs, inputs: &[u8]) -> Result<RevealKeys> {
         r.verify_body_commitments()?;
         let h = &r.header;
         let height = self
@@ -569,13 +599,14 @@ impl<'a> ReplayAccumulator<'a> {
             "record context differs from batch time, version or header"
         );
         let digest = append_replay_height(self.digest, height, inputs)?;
-        self.auth = append_auth_height(self.auth, height, &r.auth_roots()?)?;
+        let (roots, reveals) = r.auth_obligations()?;
+        self.auth = append_auth_height(self.auth, height, &roots)?;
         self.digest = digest;
         self.parent_time = Some(h.time);
         self.parent = B256::from(derive_block_id(HeaderRoot(Hash(h.tree_hash_root().0))).0.0);
         self.count += 1;
 
-        Ok(())
+        Ok(reveals)
     }
 
     pub fn finish(self) -> Result<B256> {

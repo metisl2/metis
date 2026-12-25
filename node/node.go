@@ -810,6 +810,19 @@ func (n *installer) archiveTransition(next transition, plan common.Hash, replay 
 	if err != nil {
 		return err
 	}
+
+	// A candidate executed and rejected, for its hash or its block size,
+	// leaves no block; a replay outside the node needs its header.
+	if c := next.effect.Opening(); c != nil {
+		header, err := rlp.EncodeToBytes(c.Block.Header())
+		if err != nil {
+			return err
+		}
+		if err = rows.Put(storage.CandidateHeaderKey(next.head.H), header); err != nil {
+			return err
+		}
+	}
+
 	if err = n.archiveRecordSource(rows, next, plan); err != nil {
 		return err
 	}

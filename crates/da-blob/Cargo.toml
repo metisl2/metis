@@ -5,7 +5,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
-alloy-eips = { workspace = true, features = ["kzg"] }
+alloy-eips.workspace = true
 alloy-primitives = { workspace = true, features = ["serde"] }
 serde.workspace = true
 alloy-sol-types.workspace = true
@@ -15,3 +15,14 @@ metis-protocol.workspace = true
 ruzstd.workspace = true
 anyhow.workspace = true
 serde_json.workspace = true
+
+[features]
+default = ["kzg"]
+# Recompute Blob commitments with the standard trusted setup. A Guest that
+# authenticates its Blobs by a KZG opening builds without it.
+kzg = ["alloy-eips/kzg"]
+
+[[bin]]
+name = "verify-da"
+path = "src/bin/verify-da.rs"
+required-features = ["kzg"]
