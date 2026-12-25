@@ -224,7 +224,7 @@
     "batchRef": "BatchID for per-Batch tasks. BatchCommitment for History and SettlementAggregation.",
     "settlementStatus": {"method":"GetSettlementStatus","inputs":["SettlementTarget","BatchCommitment"],"observed":["Network","BatchCommitment","ProofConfigHash","AcceptedID","StartHeight","EndHeight","L1BlockHash","Finalized","Evidence"],"authority":"Independently authenticate the record and L1 view."},
     "dependencySSZFields": ["taskID:Bytes32", "programID:Bytes32", "verifyingKeyID:Bytes32", "formatID:Bytes32"],
-    "preparedInput": {"kinds": {"replay": 1, "signature": 2, "signerKeys": 3}, "id": "keccak256(uint8(kind) || SSZ(object))", "pin": ["batchID", "height", "kind"]},
+    "preparedInput": {"kinds": {"replay": 1, "signature": 2, "signerKeys": 3}, "id": "keccak256(uint8(kind) || SSZ(object))", "pin": ["batchID", "height", "kind"], "binding": "Replay height and canonical inputs from recovered Batch, sidecar RecordHash and signature count, signer KeyIDs in role order"},
     "taskStates": ["reserved", "waitingForInputs", "prepared", "running", "verified", "failed", "cancelled"],
     "statementEncoding": "K(K(UTF8(domain)) || SSZ(fields)). All fields are required and nonzero. Bare hash fields are Bytes32. K is Keccak256. Bind to the complete Inputs and approved ordered dependencies.",
     "historicalContext": "Authenticated parent CL consensus root of the entire signature range, supplied independently. Every SignatureLeaf and SignatureRecursive in the same tree binds this root. Verify the historical roles at each individual height.",
@@ -349,7 +349,7 @@
     "cursor": ["Through", "AcceptedID", "Archives", "RemovedSidecars", "ReleasedBytes"],
     "archiveReceiptPath": "GET /signature-coverage/<0x-prefixed BatchCommitment>",
     "archiveReceipt": ["BatchCommitment", "AcceptedID", "StartHeight", "EndHeight", "FailureDomains[2]"],
-    "preparedWitnessRelease": "target-scoped explicit closure, durable custodian pins, exact locally reclaimed finalized replay, fresh dual archive recovery and no outstanding object references",
+    "preparedWitnessRelease": "Target-scoped explicit closure requires exact locally reclaimed finalized replay, fresh dual archive recovery and no durable custodian pins. The last target permanently closes this BatchID in the archive. Other BatchIDs may independently pin identical bytes. Delete shared signing objects only after the final live reference closes.",
     "signingRetirementSSZ": ["NetworkInstanceID:Bytes32", "KeyID:Bytes32", "Through:uint64", "LastBlockID:Bytes32", "AcceptedID:Bytes32"],
     "retiredHeightRule": "reject consensus signing H <= Through before reservation and dispatch"
   },

@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
-	"github.com/ethereum/go-ethereum/crypto"
 
 	"github.com/metisl2/metis/protocol"
 )
@@ -96,10 +95,12 @@ func (a *Archive) Collect(ctx context.Context, parent protocol.Head, target Sett
 	}
 	if active.First.IsZero() && policy.ReadInstalled != nil {
 		p, ok, err := a.reusable(ctx, parent, slotKey(parent.H+1), policy.Through, schedule, policy.ReadInstalled)
-		if err != nil {
+		switch {
+		case errors.Is(err, errUnusableArtifact), errors.Is(err, ErrPreparedInputReleased):
+			// Another target's unusable batch cannot block a new collection.
+		case err != nil:
 			return Prepared{}, err
-		}
-		if ok {
+		case ok:
 			return p, a.selectPreparedTask(p, target, false)
 		}
 	}
@@ -161,7 +162,7 @@ func (batch *batchStream) finish(parent protocol.Head, end uint64) (BatchManifes
 			return BatchManifest{}, err
 		}
 		m.AuthListCommitment = auth
-		m.ReplayCommitment = crypto.Keccak256Hash(stepDomain[:], m.ReplayCommitment[:], step.hash[:])
+		m.ReplayCommitment = appendReplayHash(m.ReplayCommitment, step.hash)
 	}
 	return m, nil
 }
@@ -216,13 +217,17 @@ func (a *Archive) SealExpiredCollection(ctx context.Context, schedule protocol.S
 	if err != nil || pending.First.IsZero() {
 		return time.Time{}, protocol.Head{}, err
 	}
-	now := time.Now()
-	if !now.Before(pending.First) && now.Before(pending.Deadline) {
+	if !pending.expired() {
 		return pending.Deadline, pending.Parent, nil
 	}
 	// Through is the last durably accepted record; collection never calls a loader.
 	_, err = a.collectActive(ctx, pending, schedule, CollectionPolicy{Through: pending.End}, nil)
 	return time.Time{}, protocol.Head{}, err
+}
+
+func (active collection) expired() bool {
+	now := time.Now()
+	return !active.First.IsZero() && (now.Before(active.First) || !now.Before(active.Deadline))
 }
 
 func (active collection) read(ctx context.Context, a *Archive, h uint64, load func(context.Context, uint64) ([]byte, error)) ([]byte, error) {
@@ -237,8 +242,7 @@ func (active collection) read(ctx context.Context, a *Archive, h uint64, load fu
 		request := ctx
 		cancel := func() {}
 		if !active.First.IsZero() {
-			now := time.Now()
-			if !now.Before(active.Deadline) || now.Before(active.First) {
+			if active.expired() {
 				return nil, nil
 			}
 			request, cancel = context.WithDeadline(ctx, active.Deadline)
@@ -454,6 +458,11 @@ func (batch *batchStream) collect(ctx context.Context, a *Archive, active *colle
 			if len(batch.steps) == 0 {
 				return errors.New("first replay record exceeds batch capacity")
 			}
+			break
+		}
+		// Preflight may outlast the read deadline. Check before appending
+		// to the encoder, but always replay the entire durable prefix.
+		if !recorded && active.expired() {
 			break
 		}
 		full, err := batch.commit(encoded, active.Compress)

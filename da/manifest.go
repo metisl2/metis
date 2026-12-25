@@ -123,6 +123,10 @@ func (m BatchManifest) InitialReplayCommitment() common.Hash {
 	return crypto.Keccak256Hash(initDomain[:], m.NetworkInstanceID[:], binary.BigEndian.AppendUint64(nil, m.StartHeight), binary.BigEndian.AppendUint64(nil, m.EndHeight), m.ParentBlockID[:])
 }
 
+func appendReplayHash(prior, record common.Hash) common.Hash {
+	return crypto.Keccak256Hash(stepDomain[:], prior[:], record[:])
+}
+
 // BuildBatch seals installed records in independent NONE segments.
 func BuildBatch(records [][]byte, schedule protocol.Schedule) (BatchManifest, []kzg4844.Blob, error) {
 	if len(records) == 0 || uint64(len(records)) > maxBatchHeights {
@@ -396,7 +400,7 @@ func (m *BatchManifest) fold(r *protocol.ReplayRecord, height uint64, auth proto
 	if err != nil {
 		return err
 	}
-	m.ReplayCommitment = crypto.Keccak256Hash(stepDomain[:], m.ReplayCommitment[:], recordHash[:])
+	m.ReplayCommitment = appendReplayHash(m.ReplayCommitment, recordHash)
 	m.LastBlockID = auth.BlockID()
 	return nil
 }
