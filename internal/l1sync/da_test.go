@@ -15,9 +15,9 @@ import (
 	"github.com/ethereum/go-ethereum/ethdb/pebble"
 	"github.com/ethereum/go-ethereum/rpc"
 
-	"github.com/metisl2/metis/chainview"
 	"github.com/metisl2/metis/da"
 	"github.com/metisl2/metis/genesis"
+	"github.com/metisl2/metis/internal/publication"
 	"github.com/metisl2/metis/internal/testarchive"
 	"github.com/metisl2/metis/l1source"
 	"github.com/metisl2/metis/l1source/checkpoint"
@@ -141,7 +141,7 @@ func TestDARetry(t *testing.T) {
 			x := &daIndex{pending: make(map[common.Hash]*daCandidate), dirty: make(map[common.Hash]bool)}
 			s.da.index = x
 			turn := func() {
-				s.scanDA(t.Context(), 1, l1Point{100, word(33)}, mode == "repair", clock)
+				s.scanDA(t.Context(), 1, publication.Point{Number: 100, Hash: word(33)}, mode == "repair", clock)
 			}
 			expected := int64(2)
 			switch mode {
@@ -210,7 +210,7 @@ func TestDAFinalizedSync(t *testing.T) {
 	}
 	now := time.Unix(1000, 0)
 	clock := func() time.Time { return now }
-	target := l1source.Anchor{Number: pub.ExecutionNumber + 2*LogWindow + 55, Execution: word(90)}
+	target := l1source.Anchor{Number: pub.ExecutionNumber + 2*publication.LogWindow + 55, Execution: word(90)}
 	first, tail := daManifest(t, s, 1, 2), daManifest(t, s, 3, 5)
 	first.EncodedLength = 8*da.BlobCapacity + 1
 	for _, change := range []func(*da.BatchManifest){
@@ -233,7 +233,7 @@ func TestDAFinalizedSync(t *testing.T) {
 		id, _ := m.ID()
 		raw, _ := m.ABIEncode()
 		data := raw
-		return types.Log{Address: s.route.Address, BlockNumber: block, Topics: []common.Hash{batchRegistered, id}, Data: data}
+		return types.Log{Address: s.route.Address, BlockNumber: block, Topics: []common.Hash{publication.BatchRegistered, id}, Data: data}
 	}
 	t.Run("unknown tail before registration", func(t *testing.T) {
 		worker := daTestSync(t, n, image, daTestDB(t), instance)
@@ -248,7 +248,7 @@ func TestDAFinalizedSync(t *testing.T) {
 			manifest.BlobHashesRoot = da.BlobHashRoot(hashes[:total])
 			reg := registered(manifest, 120)
 			id := reg.Topics[1]
-			hint := types.Log{Address: s.route.Address, BlockNumber: 122, Topics: []common.Hash{daPublished, id}, Data: word(1).Bytes()}
+			hint := types.Log{Address: s.route.Address, BlockNumber: 122, Topics: []common.Hash{publication.DAPublished, id}, Data: word(1).Bytes()}
 			worker.discoverDA(t.Context(), hint)
 			if x.missing != 1 || x.pending[id] == nil || x.pending[id].Check || x.pending[id].Manifest.StartHeight != 0 {
 				t.Fatal("unbound publication granted evidence", total)
@@ -257,11 +257,11 @@ func TestDAFinalizedSync(t *testing.T) {
 			if x.missing != 0 || !x.pending[id].Check || x.pending[id].Manifest != manifest {
 				t.Fatal("missing registration", total)
 			}
-			b, err := parseRegistered(reg, worker.route)
+			b, err := publication.ParseRegistered(reg, worker.route)
 			if err != nil {
 				t.Fatal(err)
 			}
-			offset, count, err := b.publicationSlice(hint)
+			offset, count, err := b.PublicationSlice(hint)
 			if total == 6 {
 				if err == nil {
 					t.Fatal("accepted group 1 for six Blobs")
@@ -277,23 +277,23 @@ func TestDAFinalizedSync(t *testing.T) {
 				t.Fatal(total, offset, count, err)
 			}
 			lead := types.Log{BlockNumber: 121, Topics: hint.Topics, Data: word(0).Bytes()}
-			member := publicationMember{Register: reg, Blobs: []types.Log{lead, hint}}
-			carriers := map[l1Event]publicationCarrier{eventPoint(lead): {Hashes: hashes[:6]}, eventPoint(hint): {Hashes: hashes[6:9]}}
+			member := publication.Member{Register: reg, Blobs: []types.Log{lead, hint}}
+			carriers := map[publication.Event]publication.Carrier{publication.EventPoint(lead): {Hashes: hashes[:6]}, publication.EventPoint(hint): {Hashes: hashes[6:9]}}
 			accept := types.Log{BlockNumber: 123}
-			_, _, err = b.verifyPublicationCoverage(member, accept, carriers)
+			_, _, err = b.VerifyCoverage(member, accept, carriers)
 			if (err == nil) != (total == 9) {
 				t.Fatal("three-Blob tail", total, err)
 			}
 			if total == 12 {
-				carriers[eventPoint(hint)] = publicationCarrier{Hashes: hashes[6:]}
-				if _, _, err = b.verifyPublicationCoverage(member, accept, carriers); err != nil {
+				carriers[publication.EventPoint(hint)] = publication.Carrier{Hashes: hashes[6:]}
+				if _, _, err = b.VerifyCoverage(member, accept, carriers); err != nil {
 					t.Fatal(err)
 				}
 			}
 		}
 	})
-	publication := word(1).Bytes()
-	event := types.Log{Address: s.route.Address, BlockNumber: pub.ExecutionNumber + 1, Topics: []common.Hash{daPublished, id1}, Data: publication}
+	group := word(1).Bytes()
+	event := types.Log{Address: s.route.Address, BlockNumber: pub.ExecutionNumber + 1, Topics: []common.Hash{publication.DAPublished, id1}, Data: group}
 	slots := checkpoint.PublicationProofSlots([]common.Hash{id1, id2})
 	words := map[common.Hash]common.Hash{word(5): s.route.Network, word(6): instance, slots[2]: word(448), slots[3]: word(1)}
 	var p checkpoint.AccountOpening
@@ -372,7 +372,7 @@ func TestDAFinalizedSync(t *testing.T) {
 			t.Fatal("failed to recover registration", worker.DAStatus(), primary.filters, other.filters)
 		}
 		for _, pair := range []*testL1Pair{primary, other} {
-			if pair.filters[0] != [2]uint64{1, LogWindow} || !slices.Contains(pair.filters, [2]uint64{1, v.Scan}) {
+			if pair.filters[0] != [2]uint64{1, publication.LogWindow} || !slices.Contains(pair.filters, [2]uint64{1, v.Scan}) {
 				t.Fatal(pair.filters)
 			}
 		}
@@ -444,7 +444,7 @@ func TestDAFinalizedSync(t *testing.T) {
 		t.Fatal("did not isolate the failed proof group", s.DAStatus())
 	}
 	split = false
-	if a.filters[0] != [2]uint64{1, LogWindow} || len(b.filters) == 0 {
+	if a.filters[0] != [2]uint64{1, publication.LogWindow} || len(b.filters) == 0 {
 		t.Fatal(a.filters, b.filters)
 	}
 	if v := s.DAStatus(); v.Matched != 1 || v.Pending != 2 || s.view.DAFinalized != nil {
@@ -601,7 +601,7 @@ func TestDAFinalizedSync(t *testing.T) {
 			return ref
 		}
 		// Both ELs omit the registrations, including the targeted lookup.
-		hint := types.Log{Address: s.route.Address, BlockNumber: 149, Topics: []common.Hash{daPublished, id256}, Data: publication}
+		hint := types.Log{Address: s.route.Address, BlockNumber: 149, Topics: []common.Hash{publication.DAPublished, id256}, Data: group}
 		worker.primary = source(hint)
 		worker.independent = source()
 		step(0)
@@ -775,12 +775,12 @@ func checkSnapshotGap(t *testing.T, run string, image *genesis.Image, mode strin
 		if err != nil {
 			t.Fatal(err)
 		}
-		x.pending[id] = &daCandidate{Manifest: m, Proof: l1Point{42, word(42)}}
+		x.pending[id] = &daCandidate{Manifest: m, Proof: publication.Point{Number: 42, Hash: word(42)}}
 		x.history = append(x.history, id)
 		x.dirty[id] = true
 	}
 	m := daManifest(t, s, 3, 3)
-	if err := node.WithOfflineRecords(filepath.Join(run, "archive"), image, func(r chainview.Records) error {
+	if err := node.WithOfflineRecords(filepath.Join(run, "archive"), image, func(r node.OfflineRecords) error {
 		overlap, err := da.SummarizeReplayRange(1, 3, r.InstalledReplay, image.Schedule)
 		if err != nil {
 			return err
@@ -835,11 +835,11 @@ func TestDAStalledRepair(t *testing.T) {
 	s.da.stalledSince = time.Unix(1, 0)
 	now := time.Unix(1000, 0)
 	clock := func() time.Time { return now }
-	first := l1Point{LogWindow + 100, word(7)}
-	next := l1Point{first.Number + 1, word(8)}
+	first := publication.Point{Number: publication.LogWindow + 100, Hash: word(7)}
+	next := publication.Point{Number: first.Number + 1, Hash: word(8)}
 	data := word(0).Bytes()
-	repeat := func(at l1Point) types.Log {
-		return types.Log{Address: s.route.Address, BlockNumber: at.Number, Topics: []common.Hash{daPublished, at.Hash}, Data: data}
+	repeat := func(at publication.Point) types.Log {
+		return types.Log{Address: s.route.Address, BlockNumber: at.Number, Topics: []common.Hash{publication.DAPublished, at.Hash}, Data: data}
 	}
 	newer := repeat(next)
 	original := repeat(first)
@@ -848,7 +848,7 @@ func TestDAStalledRepair(t *testing.T) {
 	pair := &testL1Pair{logs: []types.Log{repeat(first), repeat(next), original, newer}}
 	s.primary, _ = pair.endpoints(t)
 	s.independent, _ = pair.endpoints(t)
-	scan := func(target l1Point, repair bool) {
+	scan := func(target publication.Point, repair bool) {
 		t.Helper()
 		if !s.scanDA(t.Context(), 95, target, repair, clock) {
 			t.Fatal("unexpected stalled scan", target, repair)

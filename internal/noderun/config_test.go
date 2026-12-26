@@ -17,16 +17,38 @@ func TestHistoryRetentionMode(t *testing.T) {
 		{"member default", HistoryConfig{}, "archive", 0, 0},
 		{"explicit archive", HistoryConfig{Mode: "archive"}, "archive", 0, 0},
 		{"full defaults", HistoryConfig{Mode: "full"}, "full", 1024, 65536},
-		{"full with explicit zero", HistoryConfig{Mode: "full", Witness: &zero, Logs: &zero}, "full", 0, 0},
+		{"full with explicit zero", HistoryConfig{Mode: "full", Witness: &zero, HistoryWitness: &zero, Logs: &zero}, "full", 0, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := Config{History: tc.history}
 			got, err := cfg.retention()
-			if err != nil || got.Mode != tc.mode || got.SignatureHistory != 1024 || got.Witness != tc.witness || got.Logs != tc.logs {
+			if err != nil || got.Mode != tc.mode || got.SignatureHistory != 1024 || got.HistoryWitness != 0 || got.Witness != tc.witness || got.Logs != tc.logs {
 				t.Fatalf("retention=%+v, want %s with %d Witness heights and %d log heights: %v",
 					got, tc.mode, tc.witness, tc.logs, err)
 			}
 		})
+	}
+}
+
+func TestMemberHistoryWitness(t *testing.T) {
+	for _, role := range []Role{ValidatorRole, SequencerRole, GatewayRole} {
+		w, sig, witness := uint64(3), uint64(2), uint64(4)
+		cfg := MemberConfig{Role: role, History: HistoryConfig{Mode: HistoryFull, HistoryWitness: &w, SignatureHistory: &sig, Witness: &witness}}
+		for _, window := range []uint64{3, 10, 1, 0} {
+			w = window
+			got, err := cfg.retention()
+			if err != nil || got.HistoryWitness != window || got.SignatureHistory != 2 || got.Witness != 4 {
+				t.Fatalf("%s independent retention %+v: %v", role, got, err)
+			}
+		}
+		cfg.History = HistoryConfig{HistoryWitness: &w}
+		if got, err := cfg.retention(); err != nil || got.Mode != HistoryArchive || got.HistoryWitness != 0 {
+			t.Fatalf("Archive %s: %+v, %v", role, got, err)
+		}
+		w = 1
+		if _, err := cfg.retention(); err == nil {
+			t.Fatalf("Archive %s accepted History reclamation", role)
+		}
 	}
 }
 

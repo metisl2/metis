@@ -1,4 +1,4 @@
-package l1sync
+package publication
 
 import (
 	"context"
@@ -25,13 +25,13 @@ import (
 	"github.com/metisl2/metis/protocol"
 )
 
-// SettlementPublication is one accepted range of the settlement contract: the
+// Settlement is one accepted range of the settlement contract: the
 // Accepted endpoint it recorded and the ordered Batches it settled. The
 // contract records an endpoint only at the end of the last Batch, so the
 // endpoint belongs to the settlement and not to any one Batch: a replay
 // compares its installed head and Outbox with Accepted only after it has
 // replayed every Batch in order.
-type SettlementPublication struct {
+type Settlement struct {
 	// AcceptedID identifies the Accepted record at Accepted.H.
 	AcceptedID common.Hash
 	// Accepted is the authenticated post-state. Its BatchCommitment is the settlement's
@@ -40,14 +40,14 @@ type SettlementPublication struct {
 	Accepted checkpoint.VerifiedAccepted
 	// Batches are the settled Batches in replay order. They are contiguous from
 	// the previous Accepted endpoint to Accepted.H and never empty.
-	Batches   []BatchPublication
-	finalized bool
+	Batches   []Batch
+	finalized *verifiedRange
 }
 
-// BatchPublication is one registered and completely published Batch of a
+// Batch is one registered and completely published Batch of a
 // settlement. BatchID is the Manifest's own ID, under which its Blobs are
 // archived.
-type BatchPublication struct {
+type Batch struct {
 	BatchID             common.Hash
 	Manifest            da.BatchManifest
 	BlobVersionedHashes []common.Hash
@@ -61,13 +61,10 @@ type BeaconBlobLocation struct {
 	Index     int
 }
 
-type publicationCarrier struct {
+type Carrier struct {
 	Hashes   []common.Hash
 	Location BeaconBlobLocation
 }
-
-// Finalized reports whether the complete finalized publication check succeeded.
-func (s SettlementPublication) Finalized() bool { return s.finalized }
 
 type publicationAnchor struct {
 	ConsensusHeight                        uint64
@@ -81,7 +78,7 @@ func (a publicationAnchor) anchor() protocol.StateAnchor {
 	return protocol.StateAnchor{Outbox: a.Outbox, H: a.ConsensusHeight, E: a.ExecutionHeight, BlockID: a.ConsensusBlockID, ConsensusRoot: a.ConsensusStateRoot, ExecutionHash: a.ExecutionBlockHash, ExecutionRoot: a.ExecutionStateRoot}
 }
 
-type publicationIndex struct {
+type Index struct {
 	Finality                 l1source.Evidence
 	RegisteredID, AcceptedID common.Hash
 	Registration             checkpoint.Registration
@@ -95,10 +92,10 @@ type publicationIndex struct {
 // and the publications that cover it.
 type publicationRange struct {
 	Accept  types.Log
-	Batches []publicationMember
+	Batches []Member
 }
 
-type publicationMember struct {
+type Member struct {
 	Register types.Log
 	Blobs    []types.Log
 }
@@ -198,7 +195,7 @@ func acceptedBatches(event abi.Event, log types.Log) ([]common.Hash, error) {
 	return ids, nil
 }
 
-func (index publicationIndex) verify(auth l1source.Authority, r route) (l1source.Anchor, checkpoint.VerifiedAccepted, error) {
+func (index Index) VerifyTarget(auth l1source.Authority, r Route) (l1source.Anchor, checkpoint.VerifiedAccepted, error) {
 	final, err := l1source.Authenticate(auth, index.Finality)
 	if err != nil {
 		return final, checkpoint.VerifiedAccepted{}, err
@@ -206,7 +203,7 @@ func (index publicationIndex) verify(auth l1source.Authority, r route) (l1source
 	if final.Number < r.FromBlock {
 		return final, checkpoint.VerifiedAccepted{}, errors.New("registration predates deployment")
 	}
-	anchor, err := r.verifyRegistration(final.State, index.RegisteredID, index.Registry, index.Registration)
+	anchor, err := r.VerifyRegistration(final.State, index.RegisteredID, index.Registry, index.Registration)
 	if err != nil {
 		return final, checkpoint.VerifiedAccepted{}, err
 	}
@@ -226,70 +223,13 @@ func evidenceWrite(dir, file string, value any) error {
 	return os.WriteFile(filepath.Join(dir, file), raw, 0600)
 }
 
-func CollectPublications(ctx context.Context, image *genesis.Image, routeFile, references, registeredFile, acceptedFile, dir string, registered, accepted common.Hash) error {
-	if _, err := os.Lstat(dir); !errors.Is(err, os.ErrNotExist) {
-		if err == nil {
-			return fmt.Errorf("publication evidence destination exists: %s", dir)
-		}
-		return err
-	}
-	r, err := readRoute(routeFile, image)
-	if err != nil {
-		return err
-	}
-	el, history, final, err := publicationReferences(ctx, image.SourceAuthority(), references)
-	if err != nil {
-		return err
-	}
-	defer el.Close()
-	if final.Number < r.FromBlock {
-		return errors.New("finalized execution predates settlement deployment")
-	}
-	index := publicationIndex{Finality: history.Evidence, RegisteredID: registered, AcceptedID: accepted}
-	index.Registration, err = jsonfile.Read[checkpoint.Registration](registeredFile)
-	if err != nil {
-		return err
-	}
-	index.Target, err = jsonfile.Read[checkpoint.AcceptedEvidence](acceptedFile)
-	if err != nil {
-		return err
-	}
-	index.Registry, err = registryProof(ctx, el.Client(), final.Execution, r.RegistryRoute, checkpoint.RegistrationSlot(registered))
-	if err != nil {
-		return err
-	}
-	_, target, err := index.verify(image.SourceAuthority(), r)
-	if err != nil {
-		return err
-	}
-	index.Ranges, err = collectPublicationRanges(ctx, el, rangeAcceptedEvent, r, final.Number, target.H)
-	if err != nil {
-		return err
-	}
-	work, err := os.MkdirTemp(filepath.Dir(dir), ".publications-*")
-	if err != nil {
-		return err
-	}
-	defer func() { _ = os.RemoveAll(work) }()
-	if err := archivePublicationBlocks(ctx, el, r, work, final, index.Ranges); err != nil {
-		return err
-	}
-	if err := evidenceWrite(work, "publications.json", index); err != nil {
-		return err
-	}
-	if _, err := VerifyPublications(ctx, image, routeFile, work, target.H, accepted); err != nil {
-		return err
-	}
-	return os.Rename(work, dir)
-}
-
 func publicationReferences(ctx context.Context, authority l1source.Authority, references string) (*ethclient.Client, *l1source.History, l1source.Anchor, error) {
 	var final l1source.Anchor
 	ref, independent, err := l1source.ReadReferences(references)
 	if err != nil {
 		return nil, nil, final, err
 	}
-	history, final, err := referenceFinality(ctx, authority, ref, independent)
+	history, final, err := ReferenceFinality(ctx, authority, ref, independent)
 	if err != nil {
 		return nil, nil, final, err
 	}
@@ -304,7 +244,7 @@ func publicationReferences(ctx context.Context, authority l1source.Authority, re
 		return nil, nil, final, err
 	}
 	defer second.Close()
-	match, err := canonicalOn(ctx, l1Point{final.Number, final.Execution}, el, second)
+	match, err := CanonicalOn(ctx, Point{final.Number, final.Execution}, el, second)
 	if err != nil || !match {
 		el.Close()
 		return nil, nil, final, errors.Join(err, l1source.ErrReferencePending)
@@ -314,7 +254,7 @@ func publicationReferences(ctx context.Context, authority l1source.Authority, re
 
 // Both callers check that the selected finalized anchor is canonical on both
 // execution references before they use it.
-func referenceFinality(ctx context.Context, authority l1source.Authority, primary, independent l1source.Reference) (*l1source.History, l1source.Anchor, error) {
+func ReferenceFinality(ctx context.Context, authority l1source.Authority, primary, independent l1source.Reference) (*l1source.History, l1source.Anchor, error) {
 	history, final, err := primary.FinalizedEvidence(ctx, authority)
 	if err != nil {
 		return nil, final, err
@@ -343,11 +283,11 @@ func newPublicationLogs() publicationLogs {
 	return publicationLogs{make(map[uint64]types.Log), make(map[common.Hash]types.Log), make(map[common.Hash][]types.Log)}
 }
 
-func readPublicationLogs(ctx context.Context, el *ethclient.Client, event abi.Event, r route, through uint64) (publicationLogs, error) {
+func readPublicationLogs(ctx context.Context, el *ethclient.Client, event abi.Event, r Route, through uint64) (publicationLogs, error) {
 	index := newPublicationLogs()
 	for first := r.FromBlock; first <= through; {
 		last := first + min(LogWindow-1, through-first)
-		query := ethereum.FilterQuery{FromBlock: new(big.Int).SetUint64(first), ToBlock: new(big.Int).SetUint64(last), Addresses: []common.Address{r.Address}, Topics: [][]common.Hash{{event.ID, batchRegistered, daPublished}}}
+		query := ethereum.FilterQuery{FromBlock: new(big.Int).SetUint64(first), ToBlock: new(big.Int).SetUint64(last), Addresses: []common.Address{r.Address}, Topics: [][]common.Hash{{event.ID, BatchRegistered, DAPublished}}}
 		var logs []types.Log
 		err := l1source.Request(ctx, func(ctx context.Context) error {
 			var err error
@@ -385,16 +325,16 @@ func (index publicationLogs) add(logs []types.Log, event abi.Event, address comm
 				return errors.New("duplicate Accepted endpoint in L1 log response")
 			}
 			index.byEnd[end] = log
-		case batchRegistered:
+		case BatchRegistered:
 			index.registration[log.Topics[1]] = log
-		case daPublished:
+		case DAPublished:
 			index.publications[log.Topics[1]] = append(index.publications[log.Topics[1]], log)
 		}
 	}
 	return nil
 }
 
-func collectPublicationRanges(ctx context.Context, el *ethclient.Client, event abi.Event, r route, through, target uint64) ([]publicationRange, error) {
+func collectPublicationRanges(ctx context.Context, el *ethclient.Client, event abi.Event, r Route, through, target uint64) ([]publicationRange, error) {
 	logs, err := readPublicationLogs(ctx, el, event, r, through)
 	if err != nil {
 		return nil, err
@@ -406,7 +346,7 @@ func collectPublicationRanges(ctx context.Context, el *ethclient.Client, event a
 // acceptance the registration and covering publications of each Batch it
 // settled. The result is evidence to verify, not a verdict: both callers pass
 // it to verifyPublicationRanges after authenticating every log it names.
-func (logs publicationLogs) ranges(event abi.Event, r route, target uint64) ([]publicationRange, error) {
+func (logs publicationLogs) ranges(event abi.Event, r Route, target uint64) ([]publicationRange, error) {
 	var ranges []publicationRange
 	for end := target; end != 0; {
 		a, ok := logs.byEnd[end]
@@ -427,7 +367,7 @@ func (logs publicationLogs) ranges(event abi.Event, r route, target uint64) ([]p
 			if err != nil {
 				return nil, err
 			}
-			entry.Batches = append(entry.Batches, publicationMember{Register: member.log, Blobs: selected})
+			entry.Batches = append(entry.Batches, Member{Register: member.log, Blobs: selected})
 		}
 		ranges = append(ranges, entry)
 		end = start - 1
@@ -438,7 +378,7 @@ func (logs publicationLogs) ranges(event abi.Event, r route, target uint64) ([]p
 
 // registeredBatch is a registered Manifest together with its registration log.
 type registeredBatch struct {
-	*batch
+	*registeredManifest
 	log types.Log
 }
 
@@ -447,7 +387,7 @@ type registeredBatch struct {
 // a Batch, so the IDs come from the event. The event is not authenticated
 // here: verifyPublicationRanges requires the IDs to have its commitment,
 // which only that list has.
-func (logs publicationLogs) settledBatches(event abi.Event, r route, accept types.Log, end uint64) ([]registeredBatch, error) {
+func (logs publicationLogs) settledBatches(event abi.Event, r Route, accept types.Log, end uint64) ([]registeredBatch, error) {
 	ids, err := acceptedBatches(event, accept)
 	if err != nil {
 		return nil, err
@@ -461,7 +401,7 @@ func (logs publicationLogs) settledBatches(event abi.Event, r route, accept type
 		if !ok {
 			return nil, fmt.Errorf("missing registration for Batch %s accepted at H%d", id, end)
 		}
-		b, err := parseRegistered(log, r)
+		b, err := ParseRegistered(log, r)
 		if err != nil {
 			return nil, err
 		}
@@ -470,15 +410,15 @@ func (logs publicationLogs) settledBatches(event abi.Event, r route, accept type
 	return members, nil
 }
 
-func (b *batch) selectPublications(registration, acceptance types.Log, logs []types.Log) ([]types.Log, error) {
-	covered := make([]bool, b.manifest.BlobCount())
+func (b *registeredManifest) selectPublications(registration, acceptance types.Log, logs []types.Log) ([]types.Log, error) {
+	covered := make([]bool, b.Manifest.BlobCount())
 	remaining := len(covered)
 	var selected []types.Log
 	for _, log := range logs {
 		if !earlierLog(registration, log) || !earlierLog(log, acceptance) {
 			continue
 		}
-		offset, count, err := b.publicationSlice(log)
+		offset, count, err := b.PublicationSlice(log)
 		if err != nil {
 			return nil, err
 		}
@@ -496,7 +436,7 @@ func (b *batch) selectPublications(registration, acceptance types.Log, logs []ty
 	return nil, fmt.Errorf("incomplete publication coverage for Batch %s", b.id)
 }
 
-func archivePublicationBlocks(ctx context.Context, el *ethclient.Client, r route, work string, final l1source.Anchor, ranges []publicationRange) error {
+func archivePublicationBlocks(ctx context.Context, el *ethclient.Client, r Route, work string, final l1source.Anchor, ranges []publicationRange) error {
 	reader := l1LogReader{el, make(map[common.Hash]executionBlock)}
 	blocks := make(map[uint64][]types.Log)
 	for _, batch := range ranges {
@@ -529,7 +469,7 @@ func archivePublicationBlocks(ctx context.Context, el *ethclient.Client, r route
 	return nil
 }
 
-func (reader l1LogReader) archiveBlock(ctx context.Context, r route, work string, header *types.Header, logs []types.Log) error {
+func (reader l1LogReader) archiveBlock(ctx context.Context, r Route, work string, header *types.Header, logs []types.Log) error {
 	var err error
 	var opened executionBlock
 	for _, log := range logs {
@@ -538,7 +478,7 @@ func (reader l1LogReader) archiveBlock(ctx context.Context, r route, work string
 			return err
 		}
 	}
-	proxy, err := r.proof(ctx, reader.el, header.Hash(), checkpoint.AcceptedProofSlots(0))
+	proxy, err := r.Proof(ctx, reader.el, header.Hash(), checkpoint.AcceptedProofSlots(0))
 	if err != nil {
 		return err
 	}
@@ -550,53 +490,10 @@ func (reader l1LogReader) archiveBlock(ctx context.Context, r route, work string
 	return nil
 }
 
-func VerifyPublications(ctx context.Context, image *genesis.Image, routeFile, dir string, through uint64, id common.Hash) ([]SettlementPublication, error) {
-	return verifyPublishedHistory(ctx, image, routeFile, dir, through, id, true)
-}
-
-// VerifyPublicationPrefix authenticates a retained publication index that may
-// extend past the requested finalized endpoint.
-func VerifyPublicationPrefix(ctx context.Context, image *genesis.Image, routeFile, dir string, through uint64, id common.Hash) ([]SettlementPublication, error) {
-	return verifyPublishedHistory(ctx, image, routeFile, dir, through, id, false)
-}
-
-func verifyPublishedHistory(ctx context.Context, image *genesis.Image, routeFile, dir string, through uint64, id common.Hash, exactEnd bool) ([]SettlementPublication, error) {
-	r, err := readRoute(routeFile, image)
-	if err != nil {
-		return nil, err
-	}
-	index, err := jsonfile.Read[publicationIndex](filepath.Join(dir, "publications.json"))
-	if err != nil {
-		return nil, err
-	}
-	final, target, err := index.verify(image.SourceAuthority(), r)
-	if err != nil {
-		return nil, err
-	}
-	if through == 0 || through > target.H || exactEnd && (target.H != through || id != index.AcceptedID) || final.Number < r.FromBlock {
-		return nil, errors.New("publication evidence authenticates a different target")
-	}
-	carriers, err := verifyPublicationBlocks(ctx, r, dir, final, index.Ranges)
-	if err != nil {
-		return nil, err
-	}
-	settlements, err := verifyPublicationRanges(image, rangeAcceptedEvent, r, index.Ranges, carriers, target, index.AcceptedID)
-	if err != nil {
-		return nil, err
-	}
-	for i := range settlements {
-		settlements[i].finalized = true
-		if settlements[i].Accepted.H == through && settlements[i].AcceptedID == id {
-			return settlements[:i+1], nil
-		}
-	}
-	return nil, errors.New("requested AcceptedID absent from finalized publication history")
-}
-
-func verifyPublicationRanges(image *genesis.Image, event abi.Event, r route, ranges []publicationRange, carriers map[l1Event]publicationCarrier, target checkpoint.VerifiedAccepted, id common.Hash) ([]SettlementPublication, error) {
+func verifyPublicationRanges(image *genesis.Image, event abi.Event, r Route, ranges []publicationRange, carriers map[Event]Carrier, target checkpoint.VerifiedAccepted, id common.Hash) ([]Settlement, error) {
 	gen := chainview.NewRecords(protocol.Head{}, image, nil, nil, common.Hash{}, nil).GenesisHead()
 	parent := checkpoint.VerifiedAccepted{StateAnchor: gen.Anchor(protocol.OutboxCheckpoint{})}
-	var result []SettlementPublication
+	var result []Settlement
 	var prior types.Log
 	for _, entry := range ranges {
 		if prior.BlockNumber != 0 && !earlierLog(prior, entry.Accept) {
@@ -617,18 +514,18 @@ func verifyPublicationRanges(image *genesis.Image, event abi.Event, r route, ran
 		}
 		manifests := make(da.SettledManifests, len(members))
 		for i, b := range members {
-			manifests[i] = b.manifest
+			manifests[i] = b.Manifest
 		}
 		if _, err := manifests.Claims(image.Schedule); err != nil {
 			return nil, err
 		}
-		settlement := SettlementPublication{AcceptedID: entry.Accept.Topics[1]}
+		settlement := Settlement{AcceptedID: entry.Accept.Topics[1]}
 		for i, b := range members {
-			hashes, locations, err := b.verifyPublicationCoverage(entry.Batches[i], entry.Accept, carriers)
+			hashes, locations, err := b.VerifyCoverage(entry.Batches[i], entry.Accept, carriers)
 			if err != nil {
 				return nil, err
 			}
-			settlement.Batches = append(settlement.Batches, BatchPublication{BatchID: b.id, Manifest: b.manifest, BlobVersionedHashes: hashes, BeaconBlobs: locations})
+			settlement.Batches = append(settlement.Batches, Batch{BatchID: b.id, Manifest: b.Manifest, BlobVersionedHashes: hashes, BeaconBlobs: locations})
 		}
 		// Each authenticated event supplies the proof configuration actually used.
 		parent = checkpoint.VerifiedAccepted{StateAnchor: after.anchor(), BatchCommitment: commitment, ProofConfigHash: config}
@@ -651,7 +548,7 @@ func verifyPublicationRanges(image *genesis.Image, event abi.Event, r route, ran
 // and the last ends at end on the post anchor's block. Their IDs must have
 // the event's Batch commitment: the archived list is untrusted, and the
 // commitment is the only thing that binds it to what the contract accepted.
-func (entry publicationRange) settled(r route, start, end uint64, before, after publicationAnchor) ([]*batch, error) {
+func (entry publicationRange) settled(r Route, start, end uint64, before, after publicationAnchor) ([]*registeredManifest, error) {
 	if len(entry.Batches) == 0 || len(entry.Batches) > da.MaxSettlementBatches {
 		return nil, fmt.Errorf("no registered Batch for the range accepted at H%d", end)
 	}
@@ -659,15 +556,15 @@ func (entry publicationRange) settled(r route, start, end uint64, before, after 
 	if err != nil || len(named) != len(entry.Batches) {
 		return nil, errors.New("registered Batch count differs from RangeAccepted")
 	}
-	members := make([]*batch, len(entry.Batches))
+	members := make([]*registeredManifest, len(entry.Batches))
 	ids := make([]common.Hash, len(entry.Batches))
 	height, blockID := start, before.ConsensusBlockID
 	for i, member := range entry.Batches {
-		b, err := parseRegistered(member.Register, r)
+		b, err := ParseRegistered(member.Register, r)
 		if err != nil {
 			return nil, err
 		}
-		m := b.manifest
+		m := b.Manifest
 		// Only the last Batch may reach end, and it must end there on the post
 		// anchor's block. No Batch can then follow one that already ended the
 		// range, and none extends past it.
@@ -687,12 +584,12 @@ func (entry publicationRange) settled(r route, start, end uint64, before, after 
 	return members, nil
 }
 
-func (b *batch) verifyPublicationCoverage(member publicationMember, accept types.Log, carriers map[l1Event]publicationCarrier) ([]common.Hash, [][]BeaconBlobLocation, error) {
-	hashes := make([]common.Hash, b.manifest.BlobCount())
+func (b *registeredManifest) VerifyCoverage(member Member, accept types.Log, carriers map[Event]Carrier) ([]common.Hash, [][]BeaconBlobLocation, error) {
+	hashes := make([]common.Hash, b.Manifest.BlobCount())
 	locations := make([][]BeaconBlobLocation, len(hashes))
 	for _, log := range member.Blobs {
-		offset, count, err := b.publicationSlice(log)
-		carrier := carriers[eventPoint(log)]
+		offset, count, err := b.PublicationSlice(log)
+		carrier := carriers[EventPoint(log)]
 		part := carrier.Hashes
 		if err != nil || !earlierLog(member.Register, log) || !earlierLog(log, accept) || len(part) != count {
 			return nil, nil, fmt.Errorf("invalid publication for Batch %s", b.id)
@@ -708,33 +605,13 @@ func (b *batch) verifyPublicationCoverage(member publicationMember, accept types
 			}
 		}
 	}
-	return hashes, locations, b.manifest.VerifyBlobHashes(hashes)
+	return hashes, locations, b.Manifest.VerifyBlobHashes(hashes)
 }
 
-func verifyPublicationBlocks(ctx context.Context, r route, dir string, final l1source.Anchor, ranges []publicationRange) (map[l1Event]publicationCarrier, error) {
-	return verifyPublicationChain(ctx, r, l1Point{final.Number, final.Execution}, ranges,
-		func(_ context.Context, number uint64) (*types.Header, error) {
-			return jsonfile.Read[*types.Header](filepath.Join(dir, fmt.Sprintf("%d.header.json", number)))
-		},
-		func(_ context.Context, h *types.Header, logs []types.Log, carriers map[l1Event]publicationCarrier) error {
-			data, err := jsonfile.Read[publicationBlock](filepath.Join(dir, fmt.Sprintf("%d.block.json", h.Number.Uint64())))
-			if err != nil {
-				return err
-			}
-			block := types.NewBlockWithHeader(h).WithBody(types.Body{Transactions: data.Transactions})
-			opened := executionBlock{block, data.Receipts}
-			if err := verifyExecutionBlock(h, opened); err != nil {
-				return err
-			}
-			return verifyPublicationBlock(r, h, opened, data.Proxy, logs, carriers)
-		},
-	)
-}
-
-func verifyPublicationChain(ctx context.Context, r route, tip l1Point, ranges []publicationRange,
+func verifyPublicationChain(ctx context.Context, r Route, tip Point, ranges []publicationRange,
 	headerAt func(context.Context, uint64) (*types.Header, error),
-	checkBlock func(context.Context, *types.Header, []types.Log, map[l1Event]publicationCarrier) error,
-) (map[l1Event]publicationCarrier, error) {
+	checkBlock func(context.Context, *types.Header, []types.Log, map[Event]Carrier) error,
+) (map[Event]Carrier, error) {
 	events := make(map[uint64][]types.Log)
 	for _, entry := range ranges {
 		for _, log := range entry.logs() {
@@ -744,7 +621,7 @@ func verifyPublicationChain(ctx context.Context, r route, tip l1Point, ranges []
 			events[log.BlockNumber] = append(events[log.BlockNumber], log)
 		}
 	}
-	carriers := make(map[l1Event]publicationCarrier)
+	carriers := make(map[Event]Carrier)
 	expected := tip.Hash
 	for number := tip.Number; number >= r.FromBlock; number-- {
 		if err := ctx.Err(); err != nil {
@@ -767,7 +644,7 @@ func verifyPublicationChain(ctx context.Context, r route, tip l1Point, ranges []
 	return carriers, nil
 }
 
-func verifyPublicationBlock(r route, h *types.Header, value executionBlock, proxy checkpoint.AccountOpening, logs []types.Log, carriers map[l1Event]publicationCarrier) error {
+func verifyPublicationBlock(r Route, h *types.Header, value executionBlock, proxy checkpoint.AccountOpening, logs []types.Log, carriers map[Event]Carrier) error {
 	if _, err := checkpoint.VerifyLatestAcceptedAt(h.Root, r.AcceptedRoute, proxy); err != nil {
 		return err
 	}
@@ -776,7 +653,7 @@ func verifyPublicationBlock(r route, h *types.Header, value executionBlock, prox
 
 // The caller authenticates the proxy and both block roots. Each wrapper log
 // then refers to the same transaction-local Blob list, regardless of g.
-func verifyPublicationLogs(h *types.Header, value executionBlock, logs []types.Log, carriers map[l1Event]publicationCarrier) error {
+func verifyPublicationLogs(h *types.Header, value executionBlock, logs []types.Log, carriers map[Event]Carrier) error {
 	transactions := value.block.Transactions()
 	firstBlob := make([]int, len(transactions))
 	var blobIndex int
@@ -792,13 +669,122 @@ func verifyPublicationLogs(h *types.Header, value executionBlock, logs []types.L
 		if err != nil {
 			return err
 		}
-		if log.Topics[0] == daPublished {
+		if log.Topics[0] == DAPublished {
 			transaction := transactions[tx]
 			if transaction.Type() != types.BlobTxType {
 				return errors.New("DA publication is not a Blob transaction")
 			}
-			carriers[eventPoint(log)] = publicationCarrier{transaction.BlobHashes(), BeaconBlobLocation{h.Time, firstBlob[tx]}}
+			carriers[EventPoint(log)] = Carrier{transaction.BlobHashes(), BeaconBlobLocation{h.Time, firstBlob[tx]}}
 		}
 	}
 	return nil
+}
+
+func VerifySafe(ctx context.Context, image *genesis.Image, r Route, right *ethclient.Client, header *types.Header, through uint64, id common.Hash) ([]Settlement, error) {
+	at := Point{header.Number.Uint64(), header.Hash()}
+	// The independent reference also serves the historical receipt and state
+	// openings, as in finalized publication collection.
+	proxy, err := r.Proof(ctx, right, at.Hash, checkpoint.AcceptedProofSlots(through))
+	if err != nil {
+		return nil, err
+	}
+	target, acceptedID, err := checkpoint.VerifyAcceptedAt(header.Root, r.AcceptedRoute, through, proxy)
+	if err != nil {
+		return nil, err
+	}
+	if acceptedID != id {
+		return nil, errors.New("common Safe view authenticates a different AcceptedID")
+	}
+	event := rangeAcceptedEvent
+	ranges, err := collectPublicationRanges(ctx, right, event, r, at.Number, through)
+	if err != nil {
+		return nil, err
+	}
+	carriers, err := verifyPublicationChain(ctx, r, at, ranges,
+		func(ctx context.Context, number uint64) (*types.Header, error) {
+			return l1source.ExecutionHeader(ctx, right, number)
+		},
+		func(ctx context.Context, h *types.Header, logs []types.Log, carriers map[Event]Carrier) error {
+			opened, err := readExecutionBlock(ctx, right, h)
+			if err != nil {
+				return err
+			}
+			proxy, err := r.Proof(ctx, right, h.Hash(), checkpoint.AcceptedProofSlots(0))
+			if err != nil {
+				return err
+			}
+			return verifyPublicationBlock(r, h, opened, proxy, logs, carriers)
+		},
+	)
+	if err != nil {
+		return nil, err
+	}
+	return verifyPublicationRanges(image, event, r, ranges, carriers, target, id)
+}
+
+// Collect publishes a complete evidence directory only after authenticating
+// the recorded execution ancestry, receipts and exact Accepted endpoint.
+func Collect(ctx context.Context, image *genesis.Image, routeFile, references, registeredFile, acceptedFile, dir string, registered, accepted common.Hash) error {
+	if _, err := os.Lstat(dir); !errors.Is(err, os.ErrNotExist) {
+		if err == nil {
+			return fmt.Errorf("publication evidence destination exists: %s", dir)
+		}
+		return err
+	}
+	r, err := ReadRoute(routeFile, image)
+	if err != nil {
+		return err
+	}
+	work, err := os.MkdirTemp(filepath.Dir(dir), ".publications-*")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = os.RemoveAll(work) }()
+	height, err := collect(ctx, image, r, references, registeredFile, acceptedFile, work, registered, accepted)
+	if err != nil {
+		return err
+	}
+	if _, err := VerifyFinalized(ctx, image, routeFile, work, height, accepted, ExactEndpoint); err != nil {
+		return err
+	}
+	return os.Rename(work, dir)
+}
+
+func collect(ctx context.Context, image *genesis.Image, r Route, references, registeredFile, acceptedFile, work string, registered, accepted common.Hash) (uint64, error) {
+	el, history, final, err := publicationReferences(ctx, image.SourceAuthority(), references)
+	if err != nil {
+		return 0, err
+	}
+	defer el.Close()
+	if final.Number < r.FromBlock {
+		return 0, errors.New("finalized execution predates settlement deployment")
+	}
+	index := Index{Finality: history.Evidence, RegisteredID: registered, AcceptedID: accepted}
+	index.Registration, err = jsonfile.Read[checkpoint.Registration](registeredFile)
+	if err != nil {
+		return 0, err
+	}
+	index.Target, err = jsonfile.Read[checkpoint.AcceptedEvidence](acceptedFile)
+	if err != nil {
+		return 0, err
+	}
+	index.Registry, err = RegistryProof(ctx, el.Client(), final.Execution, r.RegistryRoute, checkpoint.RegistrationSlot(registered))
+	if err != nil {
+		return 0, err
+	}
+	_, target, err := index.VerifyTarget(image.SourceAuthority(), r)
+	if err != nil {
+		return 0, err
+	}
+	index.Ranges, err = collectPublicationRanges(ctx, el, rangeAcceptedEvent, r, final.Number, target.H)
+	if err != nil {
+		return 0, err
+	}
+	if err := archivePublicationBlocks(ctx, el, r, work, final, index.Ranges); err != nil {
+		return 0, err
+	}
+	if err := evidenceWrite(work, "publications.json", index); err != nil {
+		return 0, err
+	}
+	return target.H, nil
 }

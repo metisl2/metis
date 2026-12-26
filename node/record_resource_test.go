@@ -47,11 +47,11 @@ func TestMaximumNormalRevealDictionary(t *testing.T) {
 	reveals := f.creationReveals(1, protocol.MaxKeyRevealsPerCandidate)
 	f.withReveals(reveals)
 	schedule := f.n.image.Schedule
-	m, blobs, err := da.BuildBatch([][]byte{f.steps[len(f.steps)-1].Record}, schedule)
+	m, blobs, err := da.BuildBatch([][]byte{f.steps[len(f.steps)-1].Record}, schedule, f.n.image.GenesisAnchorRoot(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	records, dictionary, err := da.RecoverBatchWithKeys(m, blobs, nil, schedule)
+	records, dictionary, err := da.RecoverBatchWithKeys(m, blobs, nil, schedule, f.n.image.GenesisAnchorRoot())
 	if err != nil || len(records) != 1 || len(dictionary) != 16 {
 		t.Fatalf("recovered %d records and %d keys: %v", len(records), len(dictionary), err)
 	}
@@ -100,11 +100,11 @@ func TestMaximumEvidenceRecord(t *testing.T) {
 		t.Fatal("incorrect signed maximum evidence")
 	}
 	schedule := f.n.image.Schedule
-	single, blobs, err := da.BuildBatch([][]byte{raw}, schedule)
+	single, blobs, err := da.BuildBatch([][]byte{raw}, schedule, f.n.image.GenesisAnchorRoot(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	singleRecords, err := da.RecoverBatch(single, blobs, schedule)
+	singleRecords, err := da.RecoverBatch(single, blobs, schedule, f.n.image.GenesisAnchorRoot())
 	if err != nil || len(singleRecords) != 1 || !sameReplayBytes(singleRecords[0], raw) {
 		t.Fatal("raw record recovery", err)
 	}
@@ -130,11 +130,11 @@ func TestMaximumEvidenceRecord(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	manifest, carriers, err := da.BuildBatch(records, schedule)
+	manifest, carriers, err := da.BuildBatch(records, schedule, f.n.image.GenesisAnchorRoot(), nil)
 	if err != nil || manifest.LastBlockID != f.replica.head.BlockID || len(carriers) != 9 {
 		t.Fatal("batch does not bind installed history", err)
 	}
-	if _, _, err := da.BuildBatch([][]byte{records[0], records[2]}, schedule); err == nil {
+	if _, _, err := da.BuildBatch([][]byte{records[0], records[2]}, schedule, f.n.image.GenesisAnchorRoot(), nil); err == nil {
 		t.Fatal("accepted skipped record")
 	}
 	batch, err := manifest.ID()
@@ -142,23 +142,34 @@ func TestMaximumEvidenceRecord(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Reframe the same history in one NONE segment for an independent carrier layout.
+	original, err := da.Unpack(carriers, int(manifest.EncodedLength))
+	if err != nil {
+		t.Fatal(err)
+	}
 	var body []byte
-	for _, signed := range records {
-		r, err := protocol.DecodeRecord(signed)
-		if err != nil {
-			t.Fatal(err)
+	rest := original[4 : 4+binary.LittleEndian.Uint32(original)]
+	var prior byte
+	for range records {
+		if binary.LittleEndian.Uint16(rest) != 0 || binary.LittleEndian.Uint32(rest[2:]) != 1 {
+			t.Fatal("expected one NONE record")
 		}
-		inputs, err := r.ReplayInputs()
-		if err != nil {
-			t.Fatal(err)
+		n := binary.LittleEndian.Uint32(rest[22:])
+		record := rest[26 : 26+n]
+		rest = rest[26+n:]
+		skip := 0
+		if prior != 0 {
+			skip = 152
+			if prior != byte(protocol.Normal) {
+				skip += 32
+			}
 		}
-		record, err := protocol.MarshalSSZ(&inputs)
-		if err != nil {
-			t.Fatal(err)
-		}
-
-		body = binary.LittleEndian.AppendUint32(body, uint32(len(record)))
-		body = append(body, record...)
+		body = binary.LittleEndian.AppendUint32(body, uint32(len(record)-skip))
+		body = append(body, record[0])
+		body = append(body, record[1+skip:]...)
+		prior = record[0] & 3
+	}
+	if len(rest) != 0 {
+		t.Fatal("extra records")
 	}
 	joined := binary.LittleEndian.AppendUint16(nil, 0)
 	joined = binary.LittleEndian.AppendUint32(joined, uint32(len(records)))
@@ -167,10 +178,6 @@ func TestMaximumEvidenceRecord(t *testing.T) {
 	stream := binary.LittleEndian.AppendUint32(nil, uint32(len(joined)+len(body)))
 	stream = append(stream, joined...)
 	stream = append(stream, body...)
-	original, err := da.Unpack(carriers, int(manifest.EncodedLength))
-	if err != nil {
-		t.Fatal(err)
-	}
 	stream = append(stream, original[4+binary.LittleEndian.Uint32(original):]...)
 	repacked, err := da.Pack(stream)
 	if err != nil {
@@ -196,9 +203,14 @@ func TestMaximumEvidenceRecord(t *testing.T) {
 		hashes []common.Hash
 		blobs  []kzg4844.Blob
 	}{{manifest, blobHashes, carriers}, {alternate, reframedHashes, repacked}} {
-		decoded, err := da.RecoverIndexedBatch(carrier.m, carrier.blobs, carrier.hashes, schedule)
+		decoded, err := da.RecoverIndexedBatch(carrier.m, carrier.blobs, carrier.hashes, schedule, f.n.image.GenesisAnchorRoot())
 		if err != nil || len(decoded) != len(records) {
 			t.Fatal("complete Blob recovery", len(decoded), err)
+		}
+		for i := range decoded {
+			if !sameReplayBytes(decoded[i], records[i]) {
+				t.Fatal("reframed replay", i)
+			}
 		}
 	}
 	vector, err := json.MarshalIndent(struct {
@@ -219,7 +231,7 @@ func TestMaximumEvidenceRecord(t *testing.T) {
 		t.Fatalf("maximum record Blob vector mismatch: %v", err)
 	}
 	blobs[0][3] ^= 1
-	if _, err := da.RecoverBatch(single, blobs, schedule); err == nil {
+	if _, err := da.RecoverBatch(single, blobs, schedule, f.n.image.GenesisAnchorRoot()); err == nil {
 		t.Fatal("accepted false record count")
 	}
 	t.Logf("record=%d segment=%d blobs=%d id=%s penaltyGwei=%d", len(raw), single.EncodedLength, len(blobs), f.replica.head.BlockID, f.replica.native.Custody.PendingPenaltyGwei)
@@ -628,7 +640,7 @@ func TestTwoBlobFixtureHistory(t *testing.T) {
 	}
 	f.normal(f.resourceTx(0, gas, &to, data))
 	first, second := f.steps[0].Record, f.steps[1].Record
-	_, blobs, err := da.BuildBatch([][]byte{first, second}, f.n.image.Schedule)
+	_, blobs, err := da.BuildBatch([][]byte{first, second}, f.n.image.Schedule, f.n.image.GenesisAnchorRoot(), nil)
 	if err != nil || len(blobs) != 2 {
 		t.Fatalf("two-Blob signed carrier: %d blobs, %v", len(blobs), err)
 	}
@@ -691,7 +703,35 @@ func buildCapacityHistory(t *testing.T, dir string, goal int) {
 	f := newRequestNodes(t, testgenesis.Approved(t))
 	to := fixtureAddress(f.other)
 	const lengthPrefixBytes = 4
-	encoded := lengthPrefixBytes
+	encoded, expanded := 2*lengthPrefixBytes, 2*lengthPrefixBytes
+	// All heights in this fixture are Auction NORMAL with an empty dictionary.
+	// Model the exact NONE seal points independently of BuildBatch's one-record segments.
+	segment := 0
+	account := func() int {
+		r, err := protocol.DecodeRecord(f.steps[len(f.steps)-1].Record)
+		if err != nil || r.Header.Kind != byte(protocol.Normal) || r.Validator != nil || len(r.KeyRevealWitnesses) != 0 {
+			t.Fatal("unexpected capacity source", err)
+		}
+		inputs, err := r.ReplayInputs()
+		if err != nil {
+			t.Fatal(err)
+		}
+		n := lengthPrefixBytes + inputs.SizeSSZ()
+		expanded += n
+		if segment+n > da.MaxSegmentBytes {
+			segment = 0
+		}
+		added := lengthPrefixBytes + 265 + len(inputs.OriginalInput)
+		if segment == 0 {
+			added += 152 + 22
+		}
+		segment += n
+		encoded += added
+		if encoded >= 6*da.BlobCapacity-da.BlobCapacity/8 {
+			segment = 0
+		}
+		return added
+	}
 	// Lower the base fee with light blocks. Keep intermediate batch tails away
 	// from the collector's soft sealing threshold so the real publisher can
 	// exercise the requested bitmap in this single range.
@@ -725,22 +765,10 @@ func buildCapacityHistory(t *testing.T, dir string, goal int) {
 		} else {
 			f.normal()
 		}
-		record, err := protocol.DecodeRecord(f.steps[len(f.steps)-1].Record)
-		if err != nil {
-			t.Fatal(err)
-		}
-		inputs, err := record.ReplayInputs()
-		if err != nil {
-			t.Fatal(err)
-		}
-		length, err := protocol.SizeSSZ(&inputs)
-		if err != nil {
-			t.Fatal(err)
-		}
+		length := account()
 		if nextTail <= 3*da.BlobCapacity/4 {
-			emptyRecordBytes = length + lengthPrefixBytes
+			emptyRecordBytes = length
 		}
-		encoded += length + lengthPrefixBytes
 	}
 	const blobsPerRecord = 7
 	fullRecords := (targetBlobs*da.BlobCapacity - da.BlobCapacity/2 - encoded) / (blobsPerRecord * da.BlobCapacity)
@@ -779,15 +807,9 @@ func buildCapacityHistory(t *testing.T, dir string, goal int) {
 			txs = append(txs, raw)
 		}
 		f.normal(txs...)
-		raw := f.steps[len(f.steps)-1].Record
-		m, _, err := da.BuildBatch([][]byte{raw}, f.n.image.Schedule)
-		if err != nil {
-			t.Fatal(err)
-		}
-		envelopeBytes = int(m.EncodedLength) - lengthPrefixBytes - size
-		encoded += int(m.EncodedLength) - lengthPrefixBytes
+		envelopeBytes = account() - size
 	}
-	if encoded > da.MaxBatchBytes || (encoded+da.BlobCapacity-1)/da.BlobCapacity != targetBlobs {
+	if expanded > da.MaxBatchBytes || encoded > da.MaxBatchBytes || (encoded+da.BlobCapacity-1)/da.BlobCapacity != targetBlobs {
 		t.Fatalf("encoded length %d", encoded)
 	}
 	archive, err := da.OpenArchive(t.TempDir(), false)
@@ -799,12 +821,16 @@ func buildCapacityHistory(t *testing.T, dir string, goal int) {
 	prepared, err := archive.Collect(
 		t.Context(), f.n.Records().GenesisHead(), da.SettlementTarget{},
 		f.n.image.Schedule,
-		da.CollectionPolicy{Through: last, MaxWait: time.Minute},
+		da.CollectionPolicy{Opening: f.n.History().PublishedOpening, Anchor: f.n.History().PublicationAnchor, Through: last, MaxWait: time.Minute},
 		func(_ context.Context, height uint64) ([]byte, error) { return f.steps[height-1].Record, nil },
 	)
 	if err != nil || prepared.Manifest.EndHeight != last || len(prepared.BlobVersionedHashes) != targetBlobs {
 		t.Fatalf("capacity fixture collection: H%d, %d Blobs: %v", prepared.Manifest.EndHeight, len(prepared.BlobVersionedHashes), err)
 	}
+	if prepared.Manifest.EncodedLength != uint64(encoded) {
+		t.Fatal("NONE layout", encoded, prepared.Manifest.EncodedLength)
+	}
+	t.Logf("H1-%d L=%d R=%d blobs=%d", last, encoded, expanded, targetBlobs)
 
 	if goal > 0 {
 		path := filepath.Join(dir, strconv.Itoa(goal))
@@ -815,9 +841,14 @@ func buildCapacityHistory(t *testing.T, dir string, goal int) {
 				t.Fatal(err)
 			}
 		}
-		records, err := da.RecoverIndexedBatch(prepared.Manifest, blobs, prepared.BlobVersionedHashes, f.n.image.Schedule)
+		records, err := da.RecoverIndexedBatch(prepared.Manifest, blobs, prepared.BlobVersionedHashes, f.n.image.Schedule, f.n.image.GenesisAnchorRoot())
 		if err != nil || len(records) != len(f.steps) {
 			t.Fatalf("recovery %v %d", err, len(records))
+		}
+		for i := range records {
+			if !sameReplayBytes(records[i], f.steps[i].Record) {
+				t.Fatal("capacity replay", i)
+			}
 		}
 		file, err := os.Create(path + ".blobs")
 		if err != nil {
@@ -958,20 +989,44 @@ func TestMaximumCountPenalty(t *testing.T) {
 func checkPenaltyCarrier(t *testing.T, f *requestHistory, step requestStep) protocol.ReplayRecord {
 	t.Helper()
 	schedule := f.n.image.Schedule
-	manifest, blobs, err := da.BuildBatch([][]byte{step.Record}, schedule)
+	// A penalty leaves the entering Published unchanged, even when it
+	// carries an UPDATE for an execution candidate that was discarded.
+	published := f.n.source.parentRoot
+	manifest, blobs, err := da.BuildBatch([][]byte{step.Record}, schedule, published, f.n.SourceInput)
 	if err != nil {
 		t.Fatal(err)
 	}
-	records, err := da.RecoverBatch(manifest, blobs, schedule)
-	if err != nil || len(records) != 1 || !sameReplayBytes(records[0], step.Record) {
+	records, _, err := da.RecoverBatchWithKeys(manifest, blobs, nil, schedule, published)
+	if err != nil || len(records) != 1 || !sameReplayBytes(records[0].ReplayRecord, step.Record) {
 		t.Fatal("lost penalty evidence in DA", err)
 	}
-	size, err := protocol.SizeSSZ(&records[0])
+	if plan := records[0].BuildContext().PublicationPlan; plan != published {
+		anchor, err := f.n.SourceInput(plan)
+		if err != nil || !bytes.Equal(records[0].Anchor, anchor) {
+			t.Fatal("lost uncommitted UPDATE in penalty carrier", err)
+		}
+	} else if len(records[0].Anchor) != 0 {
+		t.Fatal("unexpected Anchor for inherited penalty")
+	}
+	size, err := protocol.SizeSSZ(&records[0].ReplayRecord)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Logf("signed %d replay %d witness %d blobs %d", len(step.Record), size, len(step.Witness), len(blobs))
-	return records[0]
+	return records[0].ReplayRecord
+}
+
+// Keep the synthetic H0 visible after the first commit. Reopening the first
+// record's parent must return the head that actually authorized the record.
+func publishSyntheticParent(t *testing.T, n *Node) {
+	t.Helper()
+	if n.head.H != 0 {
+		t.Fatal("synthetic parent must precede installed history")
+	}
+	n.historyBase = &installedBase{Head: n.head, Source: n.source}
+	if err := n.publishInstalledView(); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // Use an isolated funded parent above the ordinary development Genesis limits.
@@ -988,9 +1043,7 @@ func (f *requestHistory) installResourceParent(h *types.Header) {
 		n.head.ExecutionHash = h.Hash()
 		n.head.ExecutionRoot = h.Root
 		rawdb.WriteCanonicalHash(n.el, h.Hash(), n.head.E)
-		if err := n.publishInstalledView(); err != nil {
-			f.t.Fatal(err)
-		}
+		publishSyntheticParent(f.t, n)
 	}
 }
 

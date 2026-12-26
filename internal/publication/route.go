@@ -1,4 +1,4 @@
-package l1sync
+package publication
 
 import (
 	"context"
@@ -22,35 +22,34 @@ import (
 	"github.com/metisl2/metis/l1source/checkpoint"
 )
 
-type route struct {
+type Route struct {
 	settlementview.Identity
 	// Never populate checkpoint verification rules from route JSON, a
 	// registration preimage or a publisher's proof witness.
-	rules checkpoint.Rules
+	Rules checkpoint.Rules `json:"-"`
 }
 
-// ValidateRoute checks the configured settlement and registry identities offline.
-func ValidateRoute(path string, image *genesis.Image) error {
-	_, err := readRoute(path, image)
-	return err
-}
-
-func readRoute(path string, image *genesis.Image) (route, error) {
-	r, err := jsonfile.Read[route](path)
+func ReadRoute(path string, image *genesis.Image) (Route, error) {
+	r, err := jsonfile.Read[Route](path)
 	if err != nil {
 		return r, err
 	}
+	return approveRoute(r.Identity, image)
+}
+
+func approveRoute(identity settlementview.Identity, image *genesis.Image) (Route, error) {
+	r := Route{Identity: identity}
 	if err := r.ValidateSettlement(image); err != nil {
 		return r, err
 	}
 	if r.Registry == (common.Address{}) || r.RegistryCodeHash == (common.Hash{}) || r.HistoryInstance == (common.Hash{}) || r.FromBlock == 0 {
 		return r, errors.New("incomplete settlement registry and log scan route")
 	}
-	r.rules = checkpoint.ApprovedRules(image.SourceAuthority())
+	r.Rules = checkpoint.ApprovedRules(image.SourceAuthority())
 	return r, nil
 }
 
-func (r route) proof(ctx context.Context, el *ethclient.Client, at common.Hash, slots []common.Hash) (proxy checkpoint.AccountOpening, err error) {
+func (r Route) Proof(ctx context.Context, el *ethclient.Client, at common.Hash, slots []common.Hash) (proxy checkpoint.AccountOpening, err error) {
 	block := rpc.BlockNumberOrHashWithHash(at, true)
 	err = l1source.Request(ctx, func(ctx context.Context) error {
 		return el.Client().CallContext(ctx, &proxy, "eth_getProof", r.Address, slots, block)
@@ -58,7 +57,7 @@ func (r route) proof(ctx context.Context, el *ethclient.Client, at common.Hash, 
 	return proxy, err
 }
 
-// settlementStart returns the first height of the settlement whose Accepted
+// SettlementStart returns the first height of the settlement whose Accepted
 // record carries commitment and ends at end. The proved storage record
 // authenticates the commitment, the commitment authenticates the Batch IDs
 // that RangeAccepted names, and the first ID authenticates its Manifest's
@@ -68,7 +67,7 @@ func (r route) proof(ctx context.Context, el *ethclient.Client, at common.Hash, 
 // from and the function returns the block it found the event in, so a caller
 // that walks the records back searches each stretch of the chain once: the
 // settlement before this one was accepted in that block or an earlier one.
-func (r route) settlementStart(ctx context.Context, el *ethclient.Client, from uint64, accepted, commitment common.Hash, end uint64) (start, block uint64, err error) {
+func (r Route) SettlementStart(ctx context.Context, el *ethclient.Client, from uint64, accepted, commitment common.Hash, end uint64) (start, block uint64, err error) {
 	var ids []common.Hash
 	block, found, err := r.findLog(ctx, el, from, func(log types.Log) bool {
 		named, err := acceptedBatches(rangeAcceptedEvent, log)
@@ -89,18 +88,18 @@ func (r route) settlementStart(ctx context.Context, el *ethclient.Client, from u
 	}
 	// A Batch is registered before the settlement that accepts it.
 	_, found, err = r.findLog(ctx, el, block, func(log types.Log) bool {
-		batch, err := parseRegistered(log, r)
+		batch, err := ParseRegistered(log, r)
 		if err != nil {
 			return false
 		}
 		// The last Batch of a settlement ends at the Accepted height, and
 		// the first is the last only when it is the only one.
-		if last := batch.manifest.EndHeight; len(ids) == 1 && last != end || len(ids) > 1 && last >= end {
+		if last := batch.Manifest.EndHeight; len(ids) == 1 && last != end || len(ids) > 1 && last >= end {
 			return false
 		}
-		start = batch.manifest.StartHeight
+		start = batch.Manifest.StartHeight
 		return true
-	}, batchRegistered, ids[0])
+	}, BatchRegistered, ids[0])
 	if err != nil {
 		return 0, 0, err
 	}
@@ -114,7 +113,7 @@ func (r route) settlementStart(ctx context.Context, el *ethclient.Client, from u
 // from back to the route's first block. It returns the block of the first log that
 // match accepts, and whether there is one. match is not called again after it
 // accepts a log.
-func (r route) findLog(ctx context.Context, el *ethclient.Client, from uint64, match func(types.Log) bool, topics ...common.Hash) (uint64, bool, error) {
+func (r Route) findLog(ctx context.Context, el *ethclient.Client, from uint64, match func(types.Log) bool, topics ...common.Hash) (uint64, bool, error) {
 	filter := make([][]common.Hash, len(topics))
 	for i, topic := range topics {
 		filter[i] = []common.Hash{topic}
@@ -148,4 +147,43 @@ func (r route) findLog(ctx context.Context, el *ethclient.Client, from uint64, m
 		last = first - 1
 	}
 	return 0, false, nil
+}
+
+// Use the version stored when this checkpoint was registered. Neither the
+// initial Registry version nor the current implementation selects old rules.
+func (r Route) VerifyRegistration(root, id common.Hash, proof checkpoint.RegistryOpening, reg checkpoint.Registration) (checkpoint.Anchor, error) {
+	version, err := r.CheckpointVersion(root, id, proof)
+	if err != nil || version == 0 {
+		return checkpoint.Anchor{}, errors.Join(err, errors.New("missing authenticated HistoryRegistry registration"))
+	}
+	return r.Anchor(reg, id, version, r.Rules)
+}
+
+func RegistryProof(ctx context.Context, client *rpc.Client, hash common.Hash, r checkpoint.RegistryRoute, key common.Hash) (checkpoint.RegistryOpening, error) {
+	var p checkpoint.RegistryOpening
+	at := rpc.BlockNumberOrHashWithHash(hash, true)
+	err := l1source.Request(ctx, func(ctx context.Context) error {
+		return client.CallContext(ctx, &p.Proxy, "eth_getProof", r.Registry, []common.Hash{key}, at)
+	})
+	return p, err
+}
+
+type Point struct {
+	Number uint64
+	Hash   common.Hash
+}
+
+func CanonicalOn(ctx context.Context, at Point, refs ...*ethclient.Client) (bool, error) {
+	var fetchErr error
+	for _, el := range refs {
+		h, err := l1source.ExecutionHeader(ctx, el, at.Number)
+		if err != nil {
+			fetchErr = errors.Join(fetchErr, err)
+			continue
+		}
+		if h.Hash() != at.Hash {
+			return false, nil
+		}
+	}
+	return fetchErr == nil, fetchErr
 }

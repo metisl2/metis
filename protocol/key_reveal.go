@@ -63,10 +63,15 @@ func NewKeyRevealSidecar(network NetworkInstanceID, sequence uint64, algorithm u
 	}, nil
 }
 
+func (s *KeyRevealSidecar) matchesKey(network NetworkInstanceID) bool {
+	return s != nil && len(s.PublicKey) <= MaxKeyPublicBytes && len(s.Proof) <= MaxKeyProofBytes &&
+		ConsensusKeyID(network, s.Reveal.Algorithm, s.PublicKey) == s.Reveal.KeyID
+}
+
 // MatchPreimages is used at transport boundaries, independently of policy or
 // request authorization. Both preimages must match the advertised bytes.
 func (s *KeyRevealSidecar) MatchPreimages(network NetworkInstanceID) bool {
-	if len(s.PublicKey) > MaxKeyPublicBytes || ConsensusKeyID(network, s.Reveal.Algorithm, s.PublicKey) != s.Reveal.KeyID {
+	if !s.matchesKey(network) {
 		return false
 	}
 	commitment, err := KeyRevealPoPCommitment(s.Proof)
@@ -110,6 +115,16 @@ func (l KeyRevealFaultLocator) Valid() bool {
 	return l.Index < MaxKeyRevealsPerCandidate && l.Stage >= KeyRevealFaultSequence && l.Stage <= KeyRevealFaultPoP
 }
 
+// WitnessCount includes the successful prefix. Only cryptographic failures
+// require an opening for the failing commitment itself.
+func (l KeyRevealFaultLocator) WitnessCount() int {
+	n := int(l.Index)
+	if l.Stage == KeyRevealFaultPublicKey || l.Stage == KeyRevealFaultPoP {
+		n++
+	}
+	return n
+}
+
 var ErrKeyRevealUnavailable = errors.New("key reveal preimage unavailable")
 
 // KeyRevealPoPCommitment binds the exact received bytes, including their length.
@@ -133,8 +148,7 @@ func (p SignaturePolicy) VerifyKeyRevealWitness(network NetworkInstanceID, revea
 	if !p.Allows(reveal.Algorithm) {
 		return 0, ErrUnsupportedSignatureAlgorithm
 	}
-	if sidecar == nil || sidecar.Reveal != reveal || len(sidecar.PublicKey) > MaxKeyPublicBytes || len(sidecar.Proof) > MaxKeyProofBytes ||
-		ConsensusKeyID(network, reveal.Algorithm, sidecar.PublicKey) != reveal.KeyID {
+	if !sidecar.matchesKey(network) || sidecar.Reveal != reveal {
 		return 0, ErrKeyRevealUnavailable
 	}
 	pub, err := parseNativePublicKey(reveal.Algorithm, sidecar.PublicKey)

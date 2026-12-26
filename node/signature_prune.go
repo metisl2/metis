@@ -135,24 +135,20 @@ func (n *Node) PruneSignatureBatch(ctx context.Context, coverage da.RecoveryCove
 	if err = ctx.Err(); err != nil {
 		return err
 	}
-	// Reopen the persisted certificate before replacing any native authentication.
-	raw, err := n.cl.Get(finalityEvidenceKey(id))
+	// The cursor must reauthenticate this exact certificate even when
+	// signing previously cached the same Accepted identity.
+	history := n.fork()
+	cert, err := history.reopenFinalized(id)
 	if err != nil {
 		return err
 	}
-	var cert finalizedRangeEvidence
-	if err = json.Unmarshal(raw, &cert); err != nil {
-		return err
-	}
-	commitment, err := s.ID()
-	if err != nil ||
-		!cert.Manifests.Equal(s) ||
-		cert.Record.BatchCommitment != commitment ||
-		cert.Record.ID != id ||
-		cert.Route == (common.Hash{}) ||
-		cert.Record.Outbox == nil ||
-		cert.Record.RegisteredID == (common.Hash{}) {
+	if !cert.Manifests.Equal(s) {
 		return errors.New("retained certificate differs from pruning target")
+	}
+	commitment := cert.Record.BatchCommitment
+	anchor := protocol.StateAnchor{BlockAnchor: cert.Record.Head, Outbox: *cert.Record.Outbox}
+	if _, match, err := n.MatchAnchor(anchor); err != nil || match != AnchorMatched {
+		return errors.Join(err, errors.New("signature replacement endpoint differs from installed state"))
 	}
 	rows := n.cl.NewBatch()
 	defer rows.Close()
@@ -160,7 +156,14 @@ func (n *Node) PruneSignatureBatch(ctx context.Context, coverage da.RecoveryCove
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if err := n.releaseHeight(rows, h, id, &p); err != nil {
+		stored, err := history.loadReplay(ctx, h)
+		if err != nil {
+			return err
+		}
+		if err := n.checkInstalledSource(stored); err != nil {
+			return err
+		}
+		if err := n.releaseHeight(rows, stored, id, &p); err != nil {
 			return err
 		}
 		if h == m.EndHeight {
@@ -168,18 +171,7 @@ func (n *Node) PruneSignatureBatch(ctx context.Context, coverage da.RecoveryCove
 		}
 	}
 	p.Through, p.AcceptedID, p.Archives = m.EndHeight, id, archives
-	raw, err = json.Marshal(p)
-	if err != nil {
-		return err
-	}
-	receipt, err := json.Marshal(SignatureArchiveReceipt{BatchCommitment: commitment, AcceptedID: id, StartHeight: m.StartHeight, EndHeight: m.EndHeight, FailureDomains: archives})
-	if err != nil {
-		return err
-	}
-	if err := rows.Put(archiveReceiptKey(commitment), receipt); err != nil {
-		return err
-	}
-	if err := rows.Put([]byte(signaturePruneKey), raw); err != nil {
+	if err := p.stageReceipt(rows, commitment, m.StartHeight); err != nil {
 		return err
 	}
 	if n.afterSync != nil {
@@ -202,22 +194,33 @@ func (n *Node) PruneSignatureBatch(ctx context.Context, coverage da.RecoveryCove
 	return nil
 }
 
-func (n *Node) releaseHeight(rows ethdb.Batch, h uint64, id common.Hash, p *SignatureProgress) error {
-	encoded, err := n.cl.Get(storage.ReplayKey(h))
+func (p SignatureProgress) stageReceipt(rows ethdb.Batch, commitment common.Hash, start uint64) error {
+	raw, err := json.Marshal(p)
 	if err != nil {
 		return err
 	}
-	digest, err := protocol.ReplayRecordHash(h, encoded)
+	receipt, err := json.Marshal(SignatureArchiveReceipt{BatchCommitment: commitment, AcceptedID: p.AcceptedID, StartHeight: start, EndHeight: p.Through, FailureDomains: p.Archives})
 	if err != nil {
 		return err
 	}
-	if err := rows.Put(storage.FinalizedReplayKey(h), append(id.Bytes(), digest[:]...)); err != nil {
+	if err := rows.Put(archiveReceiptKey(commitment), receipt); err != nil {
 		return err
 	}
-	for _, key := range [][]byte{storage.AuthenticatedReplayKey(h), storage.SignatureReplayKey(h)} {
-		if err := rows.Delete(key); err != nil {
-			return err
-		}
+	return rows.Put([]byte(signaturePruneKey), raw)
+}
+
+func (n *Node) releaseHeight(rows ethdb.Batch, stored installedReplay, id common.Hash, p *SignatureProgress) error {
+	// Automatic attachment verifies a match against installed history. It
+	// cannot turn an offline installation into online signer evidence.
+	if !stored.online {
+		return nil
+	}
+	h := stored.record.Header.Height
+	if err := rows.Put(storage.FinalizedReplayKey(h), append(id.Bytes(), stored.hash[:]...)); err != nil {
+		return err
+	}
+	if err := rows.Delete(storage.SignatureReplayKey(h)); err != nil {
+		return err
 	}
 	key := storage.SignatureSidecarKey(h)
 	has, err := n.cl.Has(key)
@@ -228,11 +231,7 @@ func (n *Node) releaseHeight(rows ethdb.Batch, h uint64, id common.Hash, p *Sign
 	if err != nil {
 		return err
 	}
-	var replay protocol.ReplayRecord
-	if err := protocol.UnmarshalSSZ(&replay, encoded); err != nil {
-		return err
-	}
-	refs, err := n.releasablePoPs(&replay)
+	refs, err := n.releasablePoPs(stored.record)
 	if err != nil {
 		return err
 	}
@@ -258,7 +257,7 @@ func (n *Node) releasablePoPs(replay *protocol.ReplayRecord) ([]protocol.KeyReve
 	}
 	refs := make([]protocol.KeyRevealCommitment, 0, len(obligations))
 	for _, o := range obligations {
-		ref := protocol.KeyRevealCommitment{Sequence: o.Context.Entity, Algorithm: o.Algorithm, KeyID: o.Context.KeyID, PoPCommitment: o.PoPCommitment}
+		ref := o.Commitment()
 		req, ok := n.native.Request(ref.Sequence)
 		if err := n.native.Tree.Err(); err != nil {
 			return nil, err
@@ -337,7 +336,7 @@ func (n *Node) ReconcileSigningBatch(s *rolesigner.Signer, coverage da.RecoveryC
 	}
 	return s.ReconcileBatch(m.StartHeight, a, func(h uint64) (protocol.ReplayRecord, error) {
 		r, err := n.signingReplay(h)
-		if err == nil {
+		if err == nil && retire {
 			_, err = n.releasablePoPs(&r)
 		}
 		return r, err

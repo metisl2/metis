@@ -36,27 +36,47 @@ fn finalized_snapshot_normal() -> anyhow::Result<()> {
     assert_eq!(parent.h, 3);
     assert_eq!(parent.execution_root, parent_root.0);
     let authority = json("authority.json")?;
-    let source = metis_protocol::l1::authenticate(&authority, &json("evidence.json")?)?;
+    let genesis = metis_protocol::l1::authenticate(&authority, &json("evidence.json")?)?;
+    let published = metis_protocol::l1::successor(&authority, &genesis, &json("1.history.json")?)?;
+    let approved = json("approved-parent.json")?;
+    let hash = |key: &str| serde_json::from_value::<B256>(approved[key].clone());
     let identity: crate::replay::GenesisIdentity = serde_json::from_value(manifest.clone())?;
     let rules = identity.protocol_version.rules()?;
     record.replay_inputs().verify_execution_time()?;
+    let version = rules.auth_version.0;
     assert_eq!(
-        record.body.context.publication_plan,
-        source.value_root(&authority, rules.auth_version.0)?
+        hash("Published")?.0,
+        published.value_root(&authority, version)?
     );
+    assert_eq!(hash("Applied")?.0, genesis.value_root(&authority, version)?);
+    // Neither CL-only retry has advanced Published. Verify each copy of B
+    // against A, including the one actually published by this NORMAL.
+    let plan = record.body.context.publication_plan;
+    for name in ["2.history.json", "3.history.json", "4.history.json"] {
+        let candidate = metis_protocol::l1::successor(&authority, &published, &json(name)?)?;
+        assert_eq!(candidate.value_root(&authority, version)?, plan);
+    }
+    let ethereum: B256 = serde_json::from_value(authority["genesis"].clone())?;
+    let mut projection = [0u8; 192];
+    projection[24..32].copy_from_slice(&published.number.to_be_bytes());
+    projection[56..64].copy_from_slice(&published.time.to_be_bytes());
+    projection[64..96].copy_from_slice(&published.execution);
+    projection[96..128].copy_from_slice(&published.state);
+    projection[128..160].copy_from_slice(&ethereum.0);
+    projection[160..].copy_from_slice(&version);
     let native = metis_protocol::native::NativeParent::open(
         metis_protocol::NetworkInstanceID(metis_protocol::Hash(record.header.network_instance_id)),
         metis_protocol::Hash(parent.consensus_root),
         &witness,
     )?;
-    let da_price = native.price(&source);
+    let da_price = native.price(&published);
     let penalty_gwei = native.penalty_gwei();
     let effects = native.apply(
         &record.replay_inputs(),
         Some(&record.key_reveal_witnesses),
         &[],
         metis_protocol::addresses::L2_REQUEST_HUB.into_array(),
-        None,
+        Some(plan),
         None,
     )?;
     assert_eq!(effects.root.0, record.header.consensus_root);
@@ -73,8 +93,8 @@ fn finalized_snapshot_normal() -> anyhow::Result<()> {
         chain_id: manifest["ChainID"].as_u64().unwrap(),
         execution_genesis: manifest["ExecutionGenesisHeight"].as_u64().unwrap_or(0),
         da_price,
-        projection: None,
-        origin_storage_root: None,
+        projection: Some(&projection),
+        origin_storage_root: Some(hash("OriginStorageRoot")?),
         withdrawals: &effects.withdrawals,
         key_reveal_bytes: &[],
         rewards: effects.rewards,

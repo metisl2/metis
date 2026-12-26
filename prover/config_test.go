@@ -1,12 +1,15 @@
 package prover
 
 import (
+	"maps"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
 
 	"github.com/metisl2/metis/da"
 	"github.com/metisl2/metis/internal/jsonfile"
+	"github.com/metisl2/metis/l1source"
+	"github.com/metisl2/metis/l1source/checkpoint"
 	"github.com/metisl2/metis/protocol"
 )
 
@@ -125,5 +128,79 @@ func TestProofInputs(t *testing.T) {
 	f.SettlementProgram.VerificationKeyCommitment = common.Hash{}
 	if _, err := f.Hash(1, da.DevelopmentCodecVersion); err == nil {
 		t.Fatal("missing approved program")
+	}
+}
+
+func TestRecoveryUsesApprovedHistoricalProgram(t *testing.T) {
+	f := proofFixture(t)
+	keys := map[TaskKind]ProgramRoute{}
+	for _, kind := range []TaskKind{DataAvailability, State, PublicSignatureRange, History} {
+		keys[kind] = ProgramRoute{ProgramID: common.Hash{byte(kind)}, VerifyingKeyID: common.Hash{byte(kind) + 10}, FormatID: common.Hash{byte(kind) + 20}}
+	}
+	p := ApprovedProgram{
+		ProofConfig: f.ProofConfig, Children: keys,
+		Aggregation: ProgramRoute{f.SettlementProgram.AggregationProgramID, f.SettlementProgram.VerificationKeyCommitment, f.SettlementProgram.BackendJournalSchema},
+	}
+	settlement := checkpoint.AcceptedRoute{Network: f.Network, Instance: common.Hash{3}}
+	registry := checkpoint.RegistryRoute{Registry: f.History, HistoryInstance: f.HistoryInstance}
+	rules := checkpoint.ApprovedRules(l1source.Authority{Genesis: f.GenesisHash, Preset: l1source.Minimal})
+	upgraded := p
+	upgraded.HistoryVersion = f.HistoryUpgrade.HistoryVersion
+	rules.Versions[upgraded.HistoryVersion] = l1source.Mainnet
+	current, old := f.HistoryUpgrade.Prefixes[0].ProofConfigHash, f.Prefixes[0].ProofConfigHash
+	route := SettlementRoute{Network: f.Network, Settlement: settlement.Instance, HistoryInstance: f.HistoryInstance, Registry: f.History, Rules: rules, Programs: map[common.Hash]ApprovedProgram{old: p, current: upgraded}}
+	permits := func(hash common.Hash) bool {
+		return route.ApprovesHistoricalProgram(settlement, registry, rules, hash, f.InitialProtocolVersion, da.DevelopmentCodecVersion)
+	}
+	if p.Enabled || !permits(old) || !permits(current) {
+		t.Fatal("disabled historical releases must retain approved semantics")
+	}
+	if permits(common.Hash{1}) || route.ApprovesHistoricalProgram(settlement, registry, rules, old, 2, da.DevelopmentCodecVersion) || route.ApprovesHistoricalProgram(settlement, registry, rules, old, f.InitialProtocolVersion, 42) {
+		t.Fatal("unapproved profile authorized History substitution")
+	}
+	for name, change := range map[string]func(*ApprovedProgram){
+		"wrong History":     func(x *ApprovedProgram) { x.HistoryVersion = upgraded.HistoryVersion },
+		"aggregate":         func(x *ApprovedProgram) { x.Aggregation.ProgramID[0]++ },
+		"key":               func(x *ApprovedProgram) { x.SettlementProgram.VerificationKeyCommitment[0]++ },
+		"child set":         func(x *ApprovedProgram) { x.SettlementProgram.ChildProgramsCommitment[0]++ },
+		"missing State":     func(x *ApprovedProgram) { delete(x.Children, State) },
+		"missing History":   func(x *ApprovedProgram) { delete(x.Children, History) },
+		"missing DA":        func(x *ApprovedProgram) { delete(x.Children, DataAvailability) },
+		"missing Signature": func(x *ApprovedProgram) { delete(x.Children, PublicSignatureRange) },
+		"incomplete DA key": func(x *ApprovedProgram) {
+			d := x.Children[DataAvailability]
+			d.VerifyingKeyID = common.Hash{}
+			x.Children[DataAvailability] = d
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			candidate := p
+			candidate.Children = maps.Clone(p.Children)
+			change(&candidate)
+			route.Programs[old] = candidate
+			if permits(old) || !permits(current) {
+				t.Fatal("historical approval escaped route pin")
+			}
+		})
+	}
+	route.Programs[old] = p
+	registry.HistoryInstance[0]++
+	if permits(old) {
+		t.Fatal("different Registry instance")
+	}
+	registry.HistoryInstance = route.HistoryInstance
+	settlement.Instance[0]++
+	if permits(old) {
+		t.Fatal("different settlement instance")
+	}
+	settlement.Instance = route.Settlement
+	settlement.Network[0]++
+	if permits(old) {
+		t.Fatal("different network")
+	}
+	settlement.Network = route.Network
+	delete(route.Programs, old)
+	if permits(old) || !permits(current) {
+		t.Fatal("removed release still authorizes recovery")
 	}
 }

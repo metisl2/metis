@@ -298,7 +298,7 @@ func TestUpdateOnRetriedOpen(t *testing.T) {
 	if err = snap.CaptureNative(*n.native); err != nil {
 		t.Fatal(err)
 	}
-	if err = collectSnapshotSources(&snap, n.History(), n.head.H); err != nil {
+	if err = collectSnapshotSources(&snap, n.History(), n.head.H, nil); err != nil {
 		t.Fatal(err)
 	}
 	base, err := replica.authenticateSnapshot(&snap, chainsnapshot.Trust{}, checkpoint.VerifiedAccepted{StateAnchor: replica.Head().Anchor(protocol.OutboxCheckpoint{})}, false)

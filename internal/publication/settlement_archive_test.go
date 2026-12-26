@@ -1,4 +1,4 @@
-package l1sync
+package publication
 
 import (
 	"bytes"
@@ -17,6 +17,7 @@ import (
 	"github.com/metisl2/metis/da"
 	"github.com/metisl2/metis/internal/jsonfile"
 	"github.com/metisl2/metis/internal/testarchive"
+	"github.com/metisl2/metis/internal/testda"
 	"github.com/metisl2/metis/l1source/checkpoint"
 	"github.com/metisl2/metis/protocol"
 	"github.com/metisl2/metis/prover"
@@ -87,17 +88,17 @@ func checkCapacityArchive(t *testing.T, archive string, height uint64, firstBlob
 	if err != nil {
 		t.Fatal(err)
 	}
-	route := checkpoint.AcceptedRoute{Network: manifests.First().NetworkInstanceID, Instance: in.Target.Instance}
+	Route := checkpoint.AcceptedRoute{Network: manifests.First().NetworkInstanceID, Instance: in.Target.Instance}
 	if in.Parent.Anchor(in.ParentOutbox) != before.anchor() || in.Post.Anchor(in.PostOutbox) != after.anchor() {
 		t.Fatal("wrong anchors in RangeAccepted")
 	}
 	record := checkpoint.VerifiedAccepted{StateAnchor: after.anchor(), BatchCommitment: claims.BatchCommitment, ProofConfigHash: p}
-	if err := record.CheckID(route, accepted.AcceptedID); err != nil {
+	if err := record.CheckID(Route, accepted.AcceptedID); err != nil {
 		t.Fatal(err)
 	}
 	parent := checkpoint.VerifiedAccepted{StateAnchor: before.anchor()}
 	journal := bytes.Join([][]byte{
-		route.Network[:], route.Instance[:], p[:], prefix[:], claims.BatchCommitment[:], claims.ReplayCommitment[:],
+		Route.Network[:], Route.Instance[:], p[:], prefix[:], claims.BatchCommitment[:], claims.ReplayCommitment[:],
 		claims.RangePublicationCommitment[:], historyID[:], parent.RecordABI()[64:], record.RecordABI()[64:],
 	}, nil)
 	if _, err := prover.Settlement(p, prefix, journal); err != nil || !bytes.Equal(journal, accepted.PublicValues) {
@@ -107,6 +108,7 @@ func checkCapacityArchive(t *testing.T, archive string, height uint64, firstBlob
 
 func checkCapacityHistory(t *testing.T, dir string, prepared []da.Prepared, ids []common.Hash, schedule protocol.Schedule, firstBlobs int) da.SettledManifests {
 	t.Helper()
+	published := testda.GenesisPublished(t, filepath.Join(dir, "source"))
 	carriers, err := os.Open(filepath.Join(dir, "capacity.blobs"))
 	if err != nil {
 		t.Fatal(err)
@@ -124,7 +126,7 @@ func checkCapacityHistory(t *testing.T, dir string, prepared []da.Prepared, ids 
 				t.Fatal(i, j, err)
 			}
 		}
-		replayed, err := da.RecoverIndexedBatch(batch.Manifest, blobs, batch.BlobVersionedHashes, schedule)
+		replayed, err := da.RecoverIndexedBatch(batch.Manifest, blobs, batch.BlobVersionedHashes, schedule, published)
 		if err != nil {
 			t.Fatal(i, err)
 		}

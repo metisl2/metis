@@ -44,10 +44,10 @@ func TestTwoBlobRecovery(t *testing.T) {
 			t.Fatal(err)
 		}
 		start := 4 + len(segments) + segmentHeaderSize + 4
-		if start < BlobCapacity && start+len(unsigned) > BlobCapacity {
+		segments = appendRecordSegment(segments, &inputs, nil)
+		if start < BlobCapacity && 4+len(segments) > BlobCapacity {
 			crossHeight = first + i
 		}
-		segments = appendRecordSegment(segments, unsigned)
 		history.records = append(history.records, inputs)
 		if i == 0 {
 			firstEnd = len(segments)
@@ -65,7 +65,7 @@ func TestTwoBlobRecovery(t *testing.T) {
 	}
 	settlement := common.HexToHash("0x02")
 	context := bytes.Join([][]byte{manifest.NetworkInstanceID[:], settlement[:], id[:], hashes[0][:], hashes[1][:]}, nil)
-	if _, err := RecoverIndexedBatch(manifest, blobs, hashes, v1Schedule); err != nil {
+	if _, err := RecoverIndexedBatch(manifest, blobs, hashes, v1Schedule, genesisPublished); err != nil {
 		t.Fatal(err)
 	}
 	t.Run("located copies stay bound to the ordered index", func(t *testing.T) {
@@ -79,16 +79,16 @@ func TestTwoBlobRecovery(t *testing.T) {
 			clear(input)
 			positions[i] = matched
 		}
-		got, _, err := RecoverLocatedBatch(manifest, hashes, v1Schedule, func(i int) (MatchedBlob, error) { return positions[i], nil })
+		got, _, err := RecoverLocatedBatch(manifest, hashes, v1Schedule, genesisPublished, func(i int) (MatchedBlob, error) { return positions[i], nil })
 		if err != nil || len(got) != 2 || !got[1].EqualInputs(&history.records[1]) {
 			t.Fatal("lost ordered record", err)
 		}
-		_, _, err = RecoverLocatedBatch(manifest, hashes, v1Schedule, func(i int) (MatchedBlob, error) { return positions[0], nil })
+		_, _, err = RecoverLocatedBatch(manifest, hashes, v1Schedule, genesisPublished, func(i int) (MatchedBlob, error) { return positions[0], nil })
 		if pos, ok := errors.AsType[*BlobError](err); !ok || pos.Index != 1 || !errors.Is(err, ErrBlobMismatch) {
 			t.Fatal("reused position", err)
 		}
 		unavailable := errors.New("missing source")
-		_, _, err = RecoverLocatedBatch(manifest, hashes, v1Schedule, func(i int) (MatchedBlob, error) { return MatchedBlob{}, unavailable })
+		_, _, err = RecoverLocatedBatch(manifest, hashes, v1Schedule, genesisPublished, func(i int) (MatchedBlob, error) { return MatchedBlob{}, unavailable })
 		if pos, ok := errors.AsType[*BlobError](err); !ok || pos.Index != 0 || !errors.Is(err, unavailable) || errors.Is(err, ErrBlobMismatch) {
 			t.Fatal("lost material error", err)
 		}
@@ -99,14 +99,14 @@ func TestTwoBlobRecovery(t *testing.T) {
 	if err != nil || short.VerifyBlobHashes(index) != nil {
 		t.Fatal("invalid shortened carrier", err)
 	}
-	if match, err := short.MatchPublication(t.Context(), v1Schedule, history.InstalledReplay); err != nil || !match {
+	if match, err := short.MatchPublication(t.Context(), v1Schedule, genesisPublished, history.InstalledReplay); err != nil || !match {
 		t.Fatal("expected a local history match", err)
 	}
-	if _, err := RecoverIndexedBatch(short, content, index, v1Schedule); err == nil {
+	if _, err := RecoverIndexedBatch(short, content, index, v1Schedule, genesisPublished); err == nil {
 		t.Fatal("recovered H1 as H1-H2")
 	}
 	blobs[0], blobs[1] = blobs[1], blobs[0]
-	if _, err := RecoverIndexedBatch(manifest, blobs, hashes, v1Schedule); err == nil {
+	if _, err := RecoverIndexedBatch(manifest, blobs, hashes, v1Schedule, genesisPublished); err == nil {
 		t.Fatal("accepted swapped Blobs")
 	}
 	blobs[0], blobs[1] = blobs[1], blobs[0]

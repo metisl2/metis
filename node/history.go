@@ -2,6 +2,7 @@ package node
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"time"
 
@@ -9,6 +10,7 @@ import (
 
 	"github.com/metisl2/metis/chainview"
 	"github.com/metisl2/metis/consensus"
+	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/protocol"
 	rolesigner "github.com/metisl2/metis/signer"
 	"github.com/metisl2/metis/storage"
@@ -38,7 +40,17 @@ func (n *Node) CheckSigningHistory(s *rolesigner.Signer) error {
 	if n.base != nil {
 		return errors.New("snapshot Full node cannot resume signing")
 	}
-	err := s.CheckHistory(n.head, n.Records().BlockIDAt, n.signingReplay, n.verifySigningRetirement)
+	// A signer may already have checked the same blocks on another store.
+	// Its watermark says nothing about this store's online authentication.
+	checked := func(h uint64) (common.Hash, error) {
+		if retired := s.RetiredThrough(); h > retired {
+			if err := n.checkSigningPrefix(retired+1, h); err != nil {
+				return common.Hash{}, err
+			}
+		}
+		return n.Records().BlockIDAt(h)
+	}
+	err := s.CheckHistory(n.head, checked, n.signingReplay, n.verifySigningRetirement)
 	if conflict, ok := errors.AsType[*rolesigner.HistoryConflict](err); ok {
 		return errors.Join(err, n.haltOnConflict(conflict.Evidence))
 	}
@@ -49,63 +61,61 @@ func (n *Node) signingReplay(h uint64) (protocol.ReplayRecord, error) {
 	return n.authenticatedReplay(h, false)
 }
 
+func (n *Node) checkSigningPrefix(from, through uint64) error {
+	return storage.CheckAcceptedReplays(n.cl, from, through, func(h uint64) error {
+		_, err := n.signingReplay(h)
+		return err
+	})
+}
+
 // Offline Accepted recovery can establish historical identity for conflict
 // detection. It does not authorize resumption of a local signing journal.
 func (n *Node) authenticatedReplay(h uint64, allowOffline bool) (protocol.ReplayRecord, error) {
-	var r protocol.ReplayRecord
-	data, err := n.Records().InstalledRecord(h)
-	if err == nil {
-		signed, err := protocol.DecodeRecord(data)
-		if err != nil {
-			return r, err
-		}
-		return signed.ReplayInputs()
+	if h == 0 || h > n.head.H || h <= n.Records().HistoryBaseHeight() {
+		return protocol.ReplayRecord{}, errors.New("height outside installed history")
 	}
-	if !errors.Is(err, storage.ErrSignedRecordUnavailable) {
-		return r, err
-	}
-	raw, err := n.cl.Get(storage.ReplayKey(h))
+	stored, err := n.working().loadReplay(context.Background(), h)
 	if err != nil {
-		return r, err
+		return protocol.ReplayRecord{}, err
 	}
-	digest, err := protocol.ReplayRecordHash(h, raw)
-	if err != nil {
-		return r, err
+	if !allowOffline && !stored.online {
+		return protocol.ReplayRecord{}, errors.New("missing authenticated online history for signer")
 	}
-	for _, final := range []bool{true, false} {
-		key := storage.SignatureReplayKey(h)
-		if final {
-			key = storage.FinalizedReplayKey(h)
-		}
-		has, err := n.cl.Has(key)
+	if err := n.checkInstalledSource(stored); err != nil {
+		return protocol.ReplayRecord{}, err
+	}
+	return *stored.record, nil
+}
+
+// Outside forward execution the current head need not be the record's
+// parent. Reopen the original Published and the exact candidate preimage
+// before relying on this record for a journal check or evidence replacement.
+func (n *Node) checkInstalledSource(stored installedReplay) error {
+	build := stored.record.BuildContext()
+	parent, err := n.InstalledPublication(build.Parent.H)
+	if err != nil || parent == nil || parent.Head != build.Parent {
+		return errors.Join(err, errors.New("installed replay parent unavailable"))
+	}
+	return stored.checkSourceInput(n.image, n.cl, parent.AnchorRoot)
+}
+
+func (s installedReplay) checkSourceInput(image *genesis.Image, db storage.SourceReader, published common.Hash) error {
+	if err := s.checkHistoryLink(db, published); err != nil {
+		return err
+	}
+	if update, _ := s.record.Publication(published); update {
+		plan := s.record.BuildContext().PublicationPlan
+		raw, err := image.ReadAnchorInput(db, plan)
 		if err != nil {
-			return r, err
+			return err
 		}
-		if !has {
-			continue
-		}
-		ref, err := n.cl.Get(key)
+		anchor, err := image.PublishedAnchor(raw, plan)
 		if err != nil {
-			return r, err
+			return err
 		}
-		if len(ref) != 2*common.HashLength || !bytes.Equal(ref[common.HashLength:], digest[:]) {
-			return r, errors.New("invalid signer replay identity")
-		}
-		if err := n.working().checkRetainedRange(h, common.Hash(ref[:common.HashLength]), final); err != nil {
-			return r, err
-		}
-		err = protocol.UnmarshalSSZ(&r, raw)
-		return r, err
+		return checkReplayEndpoint(image, db, anchor, s.record.Header.Height)
 	}
-	if !allowOffline {
-		return r, errors.New("missing authenticated online history for signer")
-	}
-	ref, err := n.cl.Get(storage.AuthenticatedReplayKey(h))
-	if err != nil || !bytes.Equal(ref, digest[:]) {
-		return r, errors.Join(err, errors.New("invalid Accepted replay identity"))
-	}
-	err = protocol.UnmarshalSSZ(&r, raw)
-	return r, err
+	return nil
 }
 
 func (n *Node) verifySigningRetirement(a rolesigner.SigningRetirement) error {
@@ -124,7 +134,12 @@ func (n *Node) verifySigningRetirement(a rolesigner.SigningRetirement) error {
 		if err != nil || outbox != *f.Outbox {
 			return errors.Join(err, errors.New("signer retirement Outbox mismatch"))
 		}
-		return n.working().checkRetainedRange(a.Through, a.AcceptedID, true)
+		if err := n.working().checkRetainedRange(a.Through, a.AcceptedID, true); err != nil {
+			return err
+		}
+		// The settlement certifies its range even when retired heights in
+		// this store were installed exclusively by offline replay.
+		return n.checkSigningPrefix(1, a.Through)
 	}
 	return errors.New("signer retirement awaits matching authenticated finalized history")
 }

@@ -99,7 +99,14 @@ func (s *service) rotateFinalizedState(ctx context.Context, view *metisnode.Hist
 		if err := s.verifyRotationArchives(ctx, view, trust, verified, target); err != nil {
 			return err
 		}
+		// Signature retirement runs independently of state maintenance.
+		// Protect local replay, then drop the reader before queuing the writer.
+		release, err := s.pin(ctx)
+		if err != nil {
+			return err
+		}
 		job, err := view.PrepareStateRotation(ctx, trust, reg, evidence)
+		release()
 		if err != nil {
 			return err
 		}

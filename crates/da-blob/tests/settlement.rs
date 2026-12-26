@@ -1,3 +1,5 @@
+#[path = "../../test-support/published.rs"]
+mod published;
 use alloy_primitives::B256;
 use anyhow::Result;
 use metis_da_blob::{
@@ -6,6 +8,7 @@ use metis_da_blob::{
 };
 use metis_protocol::proof_artifact::schedule_commitment;
 use metis_protocol::{DACodecVersion, HistoryVersion, ProtocolUpgrade, ProtocolVersion, Schedule};
+use published::opening;
 use serde_json::Value;
 
 #[test]
@@ -189,6 +192,21 @@ fn frozen_version_inputs() -> Result<()> {
     assert!(journal.witness_schedule(v2, &extended).is_err());
     assert!(journal.witness_schedule(v1, &approved).is_err());
     assert!(journal.witness_schedule(v2, &candidate).is_err());
+    // Both activation tables select the same release for every Open in
+    // this interval. A self-consistent replacement must fail Host admission.
+    let mut replacement = journal.clone();
+    replacement.scheduleCommitment =
+        metis_protocol::proof_artifact::schedule_commitment(&candidate, v2)?;
+    assert_ne!(replacement.scheduleCommitment, journal.scheduleCommitment);
+    assert_eq!(candidate.version_at(1002), v2);
+    assert_eq!(candidate.version_at(1099), v2);
+    replacement.witness_schedule(v2, &candidate)?;
+    replacement.statement(p, &candidate, std::slice::from_ref(&m))?;
+    assert!(
+        replacement
+            .statement(p, &approved, std::slice::from_ref(&m))
+            .is_err()
+    );
     assert!(
         journal
             .statement(p, &candidate, std::slice::from_ref(&m))
@@ -417,8 +435,14 @@ fn expanded_batch_span_is_independent_of_download_limits() -> Result<()> {
     let bytes = |field: &str| alloy_primitives::hex::decode(range[field].as_str().unwrap());
     let mut m = BatchManifest::decode(&bytes("manifest")?)?;
     // Keep the NO_REVEAL sample distinct from the minimum validator envelope.
+    let published = opening(
+        SettlementPublicValues::decode(&bytes("publicValues")?)?
+            .parent
+            .consensusStateRoot,
+    )
+    .parent_published_anchor_root;
     let mut shortest = None;
-    visit_proven_stream(&bytes("stream")?, MAX_BATCH_BYTES, |r| {
+    visit_proven_stream(&bytes("stream")?, published, MAX_BATCH_BYTES, |r, _| {
         if r.header.kind == 2 {
             shortest = Some(r.ssz_bytes_len());
         }

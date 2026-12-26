@@ -14,18 +14,24 @@ import (
 	"github.com/metisl2/metis/da"
 	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/prepared"
+	"github.com/metisl2/metis/internal/publication"
 	"github.com/metisl2/metis/internal/settlementview"
 	metisnode "github.com/metisl2/metis/node"
 	"github.com/metisl2/metis/protocol"
 	"github.com/metisl2/metis/prover"
 )
 
-// InputFiles selects optional local artifacts for the same frozen range.
-type InputFiles struct{ Blobs, Transitions string }
+// ExportOptions selects output files and, for a settled range, an optional
+// offline publication proof ending at the last selected Batch.
+type ExportOptions struct {
+	Blobs, Transitions string
+	L1Evidence         string
+	AcceptedID         common.Hash
+}
 
 // ExportInputs verifies Prepared data against the installed node and
 // publishes each requested output only after checking the complete range.
-func ExportInputs(ctx context.Context, out io.Writer, db, dir, source, route string, files InputFiles, ids []common.Hash) error {
+func ExportInputs(ctx context.Context, out io.Writer, db, dir, source, route string, opts ExportOptions, ids []common.Hash) error {
 	img, err := genesis.BuildApproved(source, "contracts/out")
 	if err != nil {
 		return err
@@ -40,11 +46,7 @@ func ExportInputs(ctx context.Context, out io.Writer, db, dir, source, route str
 		return err
 	}
 	defer func() { _ = a.Close() }()
-	view, err := settlementview.Read(ctx, route, img)
-	if err != nil {
-		return err
-	}
-	selected, manifests, err := loadPreparedRange(a, view.Network, ids)
+	selected, manifests, err := loadPreparedRange(a, img.NetworkInstanceID(), ids)
 	if err != nil {
 		return err
 	}
@@ -52,11 +54,15 @@ func ExportInputs(ctx context.Context, out io.Writer, db, dir, source, route str
 	if err != nil {
 		return err
 	}
+	target, err := opts.target(ctx, img, n.History(), route, manifests)
+	if err != nil {
+		return err
+	}
 	type output struct {
 		path string
 		file *os.File
 	}
-	blobs, transitions := output{path: files.Blobs}, output{path: files.Transitions}
+	blobs, transitions := output{path: opts.Blobs}, output{path: opts.Transitions}
 	outputs := []*output{&blobs, &transitions}
 	for _, o := range outputs {
 		if o.path == "" {
@@ -75,7 +81,7 @@ func ExportInputs(ctx context.Context, out io.Writer, db, dir, source, route str
 		}
 		defer func() { _ = o.file.Close(); _ = os.Remove(o.file.Name()) }()
 	}
-	facts, err := exportBatches(ctx, n, a, selected, img.Schedule, blobs.file, transitions.file)
+	facts, openings, err := exportBatches(ctx, n, a, selected, img.Schedule, blobs.file, transitions.file)
 	if err != nil {
 		return err
 	}
@@ -108,12 +114,64 @@ func ExportInputs(ctx context.Context, out io.Writer, db, dir, source, route str
 	}
 	return json.NewEncoder(out).Encode(struct {
 		Prepared                 []da.Prepared
+		PublishedOpenings        []genesis.PublishedOpening
 		Target                   da.SettlementTarget
 		Parent, Post             protocol.Head
 		ParentOutbox, PostOutbox protocol.OutboxCheckpoint
 		Facts                    []prover.HistoryFact
 		da.SettlementClaims
-	}{selected, prepared.Target(view), parent, post, parentBox, postBox, facts, claims})
+	}{selected, openings, target, parent, post, parentBox, postBox, facts, claims})
+}
+
+func (opts ExportOptions) target(ctx context.Context, img *genesis.Image, history *metisnode.History, route string, manifests da.SettledManifests) (da.SettlementTarget, error) {
+	var target da.SettlementTarget
+	if opts.L1Evidence == "" && opts.AcceptedID == (common.Hash{}) {
+		view, err := settlementview.Read(ctx, route, img)
+		if err != nil {
+			return target, err
+		}
+		return prepared.Target(view), nil
+	}
+	prefix, err := publication.VerifyFinalized(ctx, img, route, opts.L1Evidence, manifests.Last().EndHeight, opts.AcceptedID, publication.ExactEndpoint)
+	if err != nil {
+		return target, err
+	}
+	if err := matchFinalizedExport(history, prefix, manifests); err != nil {
+		return target, err
+	}
+	evidence, err := prefix[len(prefix)-1].FinalizedEvidence()
+	if err != nil {
+		return target, err
+	}
+	authority := img.SourceAuthority()
+	return da.SettlementTarget{ChainID: authority.Chain.ChainID.String(), GenesisHash: authority.Genesis, Address: evidence.Route.Address, Instance: evidence.Route.Instance}, nil
+}
+
+func matchFinalizedExport(history *metisnode.History, prefix []publication.Settlement, manifests da.SettledManifests) error {
+	// A local export may join several Accepted intervals. Check the exact
+	// published partition and every included endpoint, including its Outbox.
+	first, i := manifests.First().StartHeight, 0
+	for _, settlement := range prefix {
+		if settlement.Accepted.H < first {
+			continue
+		}
+		if _, match, err := history.MatchAnchor(settlement.Accepted.StateAnchor); err != nil || match != metisnode.AnchorMatched {
+			return errors.Join(err, errors.New("export differs from installed Accepted endpoint"))
+		}
+		for _, batch := range settlement.Batches {
+			if batch.Manifest.EndHeight < first {
+				continue
+			}
+			if i >= len(manifests) || manifests[i] != batch.Manifest {
+				return errors.New("prepared range differs from finalized publication")
+			}
+			i++
+		}
+	}
+	if i != len(manifests) {
+		return errors.New("incomplete finalized publication for Prepared range")
+	}
+	return nil
 }
 
 func loadPreparedRange(a *da.Archive, network common.Hash, ids []common.Hash) ([]da.Prepared, da.SettledManifests, error) {
@@ -132,55 +190,62 @@ func loadPreparedRange(a *da.Archive, network common.Hash, ids []common.Hash) ([
 	return selected, manifests, nil
 }
 
-func exportBatches(ctx context.Context, n *metisnode.Node, a *da.Archive, prepared []da.Prepared, schedule protocol.Schedule, blobsOut, transitions *os.File) ([]prover.HistoryFact, error) {
+func exportBatches(ctx context.Context, n *metisnode.Node, a *da.Archive, prepared []da.Prepared, schedule protocol.Schedule, blobsOut, transitions *os.File) ([]prover.HistoryFact, []genesis.PublishedOpening, error) {
+	openings := make([]genesis.PublishedOpening, len(prepared))
 	var facts []prover.HistoryFact
-	for _, p := range prepared {
+	for i, p := range prepared {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		parent, err := n.Records().InstalledHeadAt(p.Manifest.StartHeight - 1)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if parent != p.Parent {
-			return nil, errors.New("prepared parent differs from installed replay")
+			return nil, nil, errors.New("prepared parent differs from installed replay")
 		}
-		blobs, records, err := recoverPrepared(a, p, schedule)
+		blobs, records, opening, err := recoverPrepared(a, p, schedule)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
+		openings[i] = opening
 		current, err := rangeFacts(ctx, n, records, transitions)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		facts = append(facts, current...)
 		if blobsOut != nil {
 			for i := range blobs {
 				if _, err := blobsOut.Write(blobs[i][:]); err != nil {
-					return nil, err
+					return nil, nil, err
 				}
 			}
 		}
 	}
-	return prover.CanonicalFacts(facts)
+	facts, err := prover.CanonicalFacts(facts)
+	return facts, openings, err
 }
 
 // Process a single Batch at a time. Recovery recomputes each full Blob's KZG
 // commitment, verifies the ordered index and both canonical replay folds.
-func recoverPrepared(a *da.Archive, p da.Prepared, schedule protocol.Schedule) ([]kzg4844.Blob, []protocol.ReplayRecord, error) {
+func recoverPrepared(a *da.Archive, p da.Prepared, schedule protocol.Schedule) ([]kzg4844.Blob, []protocol.ReplayRecord, genesis.PublishedOpening, error) {
+	opening, err := a.PreparedOpening(p.ID)
+	if err != nil {
+		return nil, nil, genesis.PublishedOpening{}, err
+	}
 	blobs := make([]kzg4844.Blob, len(p.BlobVersionedHashes))
 	for i := range blobs {
 		blob, err := a.Blob(p.ID, uint32(i))
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, genesis.PublishedOpening{}, err
 		}
 		blobs[i] = blob
 	}
-	records, err := da.RecoverIndexedBatch(p.Manifest, blobs, p.BlobVersionedHashes, schedule)
+	records, err := da.RecoverIndexedBatch(p.Manifest, blobs, p.BlobVersionedHashes, schedule, opening.ParentPublishedAnchorRoot)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, genesis.PublishedOpening{}, err
 	}
-	return blobs, records, nil
+	return blobs, records, opening, nil
 }
 
 func rangeFacts(ctx context.Context, n *metisnode.Node, records []protocol.ReplayRecord, transitions *os.File) ([]prover.HistoryFact, error) {

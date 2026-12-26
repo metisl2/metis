@@ -150,3 +150,7 @@ Each settlement range covers one source protocol version. The full approved plan
 All precise ABI, encoding, versions, resources, and costs are based on empirical evidence referenced by the [DA and Proof Specification](../da-settlement/README.md); no mock data is used as a substitute. Missing information, unknown history, uncertain illegal activities, old parent anchors, unauthorized use, Reorg, and actual conflicts are strictly distinguished.
 
 ---
+
+### Carrier and program selection
+
+Select the [conditional carrier](../da-settlement/publication.md#35-conditional-l1anchor) by the approved DACodecVersion at publication. The historical ProofConfigHash separately selects the verified Settlement relation. Only full [Accepted-finalized evidence](../da-settlement/finality.md#accepted-finalized-recovery-of-l1anchor) and local approval for the exact deployment and program permit offline substitution for native UPDATE history.

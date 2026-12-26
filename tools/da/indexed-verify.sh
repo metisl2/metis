@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 work=$1
+export METIS_DA_BIN="$PWD/$work/metis-da"
 source tools/da/archive-fixture.sh "$work"
 endpoint=$(jq -er '.Endpoint+"/"+.Bucket' "$METIS_DA_ARCHIVE_CONFIG")
 ids=()
@@ -27,6 +28,11 @@ accepted=$(jq -er .acceptedID "$work/indexed.accepted.json")
 node tools/genesis/register-checkpoint.mjs "$work" consume-accepted "$accepted"
 jq -e .checkpoint "$work/window/accepted-$accepted.json" > "$work/window/settlement-first.json"
 node tools/da/accepted-evidence.mjs "$work" first indexed
+mv "$work/history" "$work/native-control"
+trap 'mv "$work/native-control" "$work/history"' EXIT
 bash tools/da/replay-finalized.sh "$work" indexed "$work/da-recovered" > "$work/da-recovered.json"
 jq -e --slurpfile head "$work/head.json" --arg id "$accepted" '.CommonHead==$head[0] and .TargetAcceptedID==$id and .Gap==null' "$work/da-recovered.json"
+mv "$work/native-control" "$work/history"
+trap - EXIT
+METIS_SETTLED_ANCHORS="$PWD/$work" go test -v -count=1 ./node -run '^TestSettledAnchorCarriers$'
 echo 'V8-B passed'

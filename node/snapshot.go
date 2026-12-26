@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/rawdb"
@@ -32,33 +33,74 @@ type installedBase struct {
 	Sources           []chainsnapshot.Source
 }
 
-func collectSnapshotSources(s *chainsnapshot.Base, n *History, through uint64) error {
+// External snapshots must be constructible from an independently verifiable
+// sequence of native proofs, including before the current state generation.
+func collectSnapshotSources(s *chainsnapshot.Base, n *History, through uint64, supplement func(uint64) (*l1source.History, error)) error {
 	first := uint64(1)
-	if n.base != nil {
-		first = n.base.Head.H + 1
-		s.Sources = append(s.Sources, n.base.Sources...)
+	root := n.image.GenesisAnchorRoot()
+	if n.historyBase != nil {
+		first = n.historyBase.Head.H + 1
+		root = n.historyBase.Source.parentRoot
+		s.Sources = append(s.Sources, n.historyBase.Sources...)
 	}
-	for i := first; i <= through; i++ {
-		raw, err := storage.ReadArchiveSource(n.cl, i)
+	for h := first; h <= through; h++ {
+		record, err := n.Records().InstalledReplay(h)
 		if err != nil {
 			return err
 		}
-		if len(raw) > 0 {
-			record, err := n.Records().InstalledReplay(i)
-			if err != nil {
-				return err
-			}
-			if protocol.CommitResult(record.Header.Kind) != protocol.Normal {
-				continue
-			}
-			var history l1source.History
-			if err = json.Unmarshal(raw, &history); err != nil {
-				return err
-			}
-			s.Sources = append(s.Sources, chainsnapshot.Source{Root: record.BuildContext().PublicationPlan, History: history})
+		_, next := record.Publication(root)
+		if next == root {
+			continue
 		}
+		history, err := n.snapshotHistory(h, root, next, supplement)
+		if err != nil {
+			return fmt.Errorf("snapshot missing native History at H%d: %w", h, err)
+		}
+		s.Sources = append(s.Sources, chainsnapshot.Source{Root: next, History: history})
+		root = next
+	}
+	if _, err := s.OpenSources(n.image); err != nil {
+		return fmt.Errorf("authenticate snapshot source chain: %w", err)
 	}
 	return nil
+}
+
+// A supplement can fill an absent proof only. OpenSources authenticates the
+// entire chain against the expected roots before export, without caching it.
+func (n *History) snapshotHistory(h uint64, root, next common.Hash, supplement func(uint64) (*l1source.History, error)) (l1source.History, error) {
+	var history l1source.History
+	if supplement != nil {
+		has, err := storage.HasArchivedSourceHistory(n.cl, root, next)
+		if err != nil {
+			return history, err
+		}
+		if !has {
+			src, err := supplement(h)
+			if err != nil {
+				return history, err
+			}
+			if src == nil {
+				return history, storage.ErrPublishedSourceMissing
+			}
+			return *src, nil
+		}
+	}
+	raw, carried, err := storage.ReadSourceHistory(n.cl, root, next)
+	if err != nil {
+		return history, err
+	}
+	if err := json.Unmarshal(raw, &history); err != nil || !carried {
+		return history, err
+	}
+	input, err := n.image.ReadAnchorInput(n.cl, root)
+	if err != nil {
+		return history, err
+	}
+	parent, err := n.image.PublishedAnchor(input, root)
+	if err != nil {
+		return history, err
+	}
+	return history.TrimAncestry(parent), nil
 }
 
 func (n *installer) authenticateSnapshot(s *chainsnapshot.Base, trust chainsnapshot.Trust, accepted checkpoint.VerifiedAccepted, indexSources bool) (*installedBase, error) {
@@ -104,7 +146,7 @@ func (n *installer) indexSnapshotSource(parent, childRoot common.Hash, child l1s
 	return nil
 }
 
-func (n *Node) restoreSnapshotBase() error {
+func (n *Node) restoreSnapshotBase(ctx context.Context) error {
 	generation, err := readStateGeneration(n.cl)
 	if err != nil {
 		return err
@@ -124,48 +166,66 @@ func (n *Node) restoreSnapshotBase() error {
 			return err
 		}
 	}
-	saved := generation.Snapshot
-	if saved == nil {
-		saved = earlier
+	saved := generation.Checkpoint
+	if earlier != nil {
+		n.historyBase, err = n.reopenImportedBase(earlier, saved)
+		if err != nil {
+			return err
+		}
 	}
 	if saved == nil {
+		if n.historyBase != nil {
+			n.useBase(n.historyBase)
+		}
 		return nil
 	}
 	h, err := saved.Base.Accepted(n.image, saved.Trust)
 	if err != nil {
 		return err
 	}
-	base, err := n.authenticateSnapshot(&saved.Base, saved.Trust, h, false)
+	base, err := n.authenticateCheckpoint(saved, h)
 	if err != nil {
+		return err
+	}
+	if err := n.verifyCheckpointHistory(ctx, base); err != nil {
 		return err
 	}
 	n.useBase(base)
-	if earlier == nil {
-		return nil
-	}
-	if earlier == saved {
-		n.historyBase = base
-		return nil
-	}
-	accepted, err := earlier.Base.Accepted(n.image, earlier.Trust)
-	if err != nil {
-		return err
-	}
-	head, err := earlier.Base.OpenHead(n.image, accepted.StateAnchor)
-	if err != nil {
-		return err
-	}
-	// The old EL state has been reclaimed. Bind the original publication
-	// to its accepted CL root without reopening that EL generation.
-	root := n.image.GenesisAnchorRoot()
-	if sources := earlier.Base.Sources; len(sources) != 0 {
-		root = sources[len(sources)-1].Root
-	}
-	if _, err := earlier.Base.NativeState(n.image, root, head.ConsensusRoot, accepted.Outbox); err != nil {
-		return err
-	}
-	n.historyBase = &installedBase{Header: earlier.Base.Header, Head: head, Trust: earlier.Trust, Source: sourceState{parentRoot: root}}
 	return nil
+}
+
+func (n *Node) reopenImportedBase(imported *durableSnapshot, saved *stateCheckpoint) (*installedBase, error) {
+	if saved == nil || imported.Base.Header.ExecutionHash == saved.Base.Header.ExecutionHash {
+		// With a CL-only suffix the original EL trie still authenticates Applied.
+		accepted, err := imported.Base.Accepted(n.image, imported.Trust)
+		if err != nil {
+			return nil, err
+		}
+		base, err := n.authenticateSnapshot(&imported.Base, imported.Trust, accepted, false)
+		if err != nil {
+			return nil, err
+		}
+		if base.Source.applied != imported.Applied || base.OriginStorageRoot != imported.OriginStorageRoot {
+			return nil, errors.New("imported L1Origin differs from installed snapshot")
+		}
+		return base, nil
+	}
+	// After a later NORMAL replaces the trie, earlier CL-only endpoints
+	// still need the projection verified at the original snapshot import.
+	sources, err := imported.Base.OpenSources(n.image)
+	if err != nil {
+		return nil, err
+	}
+	published, previous := sources.Tip(n.image)
+	if imported.OriginStorageRoot == (common.Hash{}) || imported.Applied != published.Root && imported.Applied != previous.Root {
+		return nil, errors.New("invalid imported L1Origin reference")
+	}
+	base, err := imported.nativeBase(n.image, published.Root)
+	if err != nil {
+		return nil, err
+	}
+	base.Source.parent = published.Anchor
+	return base, nil
 }
 
 func (s *durableSnapshot) head(image *genesis.Image) (protocol.Head, error) {
@@ -220,8 +280,9 @@ func (n *workingState) useBase(b *installedBase) {
 }
 
 type durableSnapshot struct {
-	Base  chainsnapshot.Base
-	Trust chainsnapshot.Trust
+	Base                       chainsnapshot.Base
+	Trust                      chainsnapshot.Trust
+	Applied, OriginStorageRoot common.Hash
 }
 
 func (n *Node) installSnapshot(s *chainsnapshot.Snapshot, trust chainsnapshot.Trust) error {
@@ -248,7 +309,7 @@ func (n *Node) installSnapshot(s *chainsnapshot.Snapshot, trust chainsnapshot.Tr
 	if err := n.restoreSnapshotPublicKeys(s); err != nil {
 		return err
 	}
-	data, err := json.Marshal(durableSnapshot{s.Base, trust})
+	data, err := json.Marshal(durableSnapshot{Base: s.Base, Trust: trust, Applied: b.Source.applied, OriginStorageRoot: b.OriginStorageRoot})
 	if err != nil {
 		return err
 	}
@@ -339,16 +400,52 @@ func (n *Node) installExecutionSnapshot(h protocol.StateAnchor, s *chainsnapshot
 	return nil
 }
 
-func (n *History) ExportSnapshot(ctx context.Context, trust chainsnapshot.Trust, reg checkpoint.Registration, evidence checkpoint.AcceptedEvidence) (*chainsnapshot.Snapshot, error) {
-	archive := chainsnapshot.Archive{Image: n.image, History: n.readView(), Execution: n.el, Trie: n.trie,
-		Replay: func(ctx context.Context, height uint64) (protocol.Head, state.BidState, error) {
-			replay, err := n.replayedNode(ctx, height)
-			if err != nil {
-				return protocol.Head{}, state.BidState{}, err
-			}
-			return replay.head, *replay.native, nil
-		},
-		CollectSources: func(base *chainsnapshot.Base, height uint64) error { return collectSnapshotSources(base, n, height) },
+type capturedState struct {
+	snapshot          chainsnapshot.Snapshot
+	accepted          checkpoint.VerifiedAccepted
+	source            sourceState
+	originStorageRoot common.Hash
+}
+
+func (n *History) captureState(ctx context.Context, trust chainsnapshot.Trust, reg checkpoint.Registration, evidence checkpoint.AcceptedEvidence) (*capturedState, error) {
+	var result capturedState
+	s := &result.snapshot
+	s.Registration, s.Evidence = reg, evidence
+	accepted, err := s.Accepted(n.image, trust)
+	if err != nil {
+		return nil, err
 	}
-	return archive.Export(ctx, trust, reg, evidence)
+	replay, err := n.replayedNode(ctx, accepted.H)
+	if err != nil {
+		return nil, fmt.Errorf("replay snapshot history to H%d: %w", accepted.H, err)
+	}
+	h := replay.head
+	box, err := n.InstalledOutbox(h)
+	if err != nil || h.Anchor(box) != accepted.StateAnchor {
+		return nil, errors.Join(err, errors.New("archive differs from finalized record"))
+	}
+	s.Header, err = n.InstalledResultHeader(h.H)
+	if err != nil {
+		return nil, err
+	}
+	archive := chainsnapshot.Archive{Image: n.image, History: n.readView(), Execution: n.el, Trie: n.trie}
+	if err = s.Capture(archive, h, *replay.native); err != nil {
+		return nil, err
+	}
+	result.accepted, result.source, result.originStorageRoot = accepted, replay.source, replay.frozen.OriginStorageRoot
+	return &result, nil
+}
+
+func (n *History) ExportSnapshot(ctx context.Context, trust chainsnapshot.Trust, reg checkpoint.Registration, evidence checkpoint.AcceptedEvidence, supplement func(uint64) (*l1source.History, error)) (*chainsnapshot.Snapshot, error) {
+	state, err := n.captureState(ctx, trust, reg, evidence)
+	if err != nil {
+		return nil, err
+	}
+	if err := collectSnapshotSources(&state.snapshot.Base, n, state.accepted.H, supplement); err != nil {
+		return nil, err
+	}
+	if publishedRoot(&state.snapshot.Base, n.image) != state.source.parentRoot {
+		return nil, errors.New("snapshot source chain differs from the installed publication")
+	}
+	return &state.snapshot, nil
 }

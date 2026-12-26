@@ -1,6 +1,7 @@
 package node
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -28,9 +29,58 @@ type replaySource struct {
 	history l1source.History
 }
 
+// ReplaySourceCursor checks native bundle availability ahead of installation.
+// Its tentative Published changes never enter the node's observation cache.
+type ReplaySourceCursor struct {
+	view   *History
+	source sourceState
+}
+
+// GenesisReplaySource starts a range that overlaps an imported snapshot.
+func (n *History) GenesisReplaySource() ReplaySourceCursor {
+	return ReplaySourceCursor{n, sourceState{parent: n.image.Anchor(), parentRoot: n.image.GenesisAnchorRoot()}}
+}
+
+// ReplaySourceAt opens the Published value of the installed range parent.
+func (n *History) ReplaySourceAt(head protocol.Head) (ReplaySourceCursor, error) {
+	if head == n.Records().GenesisHead() {
+		return n.GenesisReplaySource(), nil
+	}
+	installed, err := n.Records().InstalledHeadAt(head.H)
+	if err != nil || installed != head {
+		return ReplaySourceCursor{}, errors.Join(err, errors.New("history download parent unavailable"))
+	}
+	root, err := n.PublicationRoot(head)
+	if err != nil {
+		return ReplaySourceCursor{}, err
+	}
+	parent, err := n.working(&n.installedState, nil).sourceAnchor(root)
+	return ReplaySourceCursor{n, sourceState{parent: parent, parentRoot: root}}, err
+}
+
+// Next uses the installer's native verification without committing a record
+// or deciding a safety halt. CL-only retries must open the same parent again.
+func (c ReplaySourceCursor) Next(record *protocol.ReplayRecord, raw []byte) (ReplaySourceCursor, error) {
+	work := c.view.working(&c.view.installedState, &replayCursor{source: c.source})
+	conflict := func(*l1source.History) error { return l1source.ErrFinalityConflict }
+	if err := work.prepareReplaySource(raw, record.BuildContext().PublicationPlan, conflict); err != nil {
+		return c, err
+	}
+	if _, next := record.Publication(c.source.parentRoot); next != c.source.parentRoot {
+		c.source.parentRoot, c.source.parent = next, work.replaySource.anchor
+	}
+	return c, nil
+}
+
 func (n *workingState) prepareReplaySource(raw []byte, target common.Hash, halt func(*l1source.History) error) error {
-	if len(raw) == 0 {
+	if target == n.source.parentRoot {
+		if len(raw) != 0 {
+			return errors.New("unexpected history witness for inherited plan")
+		}
 		return nil
+	}
+	if len(raw) == 0 {
+		return fmt.Errorf("native UPDATE history not found: %w", storage.ErrPublishedSourceMissing)
 	}
 	var h l1source.History
 	if err := json.Unmarshal(raw, &h); err != nil {
@@ -44,7 +94,7 @@ func (n *workingState) prepareReplaySource(raw []byte, target common.Hash, halt 
 		return errors.New("replay source differs from signed publication plan")
 	}
 	if n.l1Archive != nil {
-		if err := n.l1Archive.CheckReplayWitness(n.source.parentRoot, source.root, &h); err != nil {
+		if err := n.l1Archive.CheckReplayWitness(n.source.parent, n.source.parentRoot, source.root, &h); err != nil {
 			if errors.Is(err, l1source.ErrFinalityConflict) {
 				proof, readErr := n.l1Archive.Conflict()
 				if proof != nil {
@@ -193,22 +243,82 @@ func (n *Node) ReplayArchive(ctx context.Context, through uint64, signer *rolesi
 	return nil
 }
 
-func (n *Node) ExportSignedReplay(h uint64) (storage.SignedReplay, error) {
-	record, err := n.Records().InstalledRecord(h)
+// nativeSource resolves exactly this installed record's UPDATE. A proof of
+// finality or a cached preimage cannot replace the native transport object.
+func (n *History) nativeSource(r *protocol.ReplayRecord) ([]byte, error) {
+	build := r.BuildContext()
+	parent, err := n.PublicationRoot(build.Parent)
+	if err != nil {
+		return nil, err
+	}
+	ref, raw, err := storage.ReadReferencedSource(n.cl, r.Header.Height)
+	if err != nil {
+		return nil, err
+	}
+	if update, _ := r.Publication(parent); !update {
+		if ref != nil {
+			return nil, errors.New("unexpected INHERIT history")
+		}
+		return nil, nil
+	}
+	if !bytes.Equal(ref, storage.ReplaySourceKey(parent, build.PublicationPlan)) {
+		return nil, fmt.Errorf("missing UPDATE history at H%d: %w", r.Header.Height, storage.ErrPublishedSourceMissing)
+	}
+	return raw, nil
+}
+
+// HasNativeSource includes INHERIT, whose transport needs no History.
+func (n *History) HasNativeSource(h uint64) (bool, error) {
+	r, err := n.Records().InstalledReplay(h)
+	if err != nil {
+		return false, err
+	}
+	_, err = n.nativeSource(&r)
+	if errors.Is(err, storage.ErrPublishedSourceMissing) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+func (n *History) replayMaterial(h uint64, requireSigned bool) (storage.SignedReplay, error) {
+	var b storage.SignedReplay
+	if h == 0 || h > n.head.H || h <= n.Records().HistoryBaseHeight() {
+		return b, errors.New("height outside installed history")
+	}
+	r, digest, err := storage.LoadReplay(n.cl, h)
+	if err != nil {
+		return b, err
+	}
+	signed, err := storage.LoadSignedRecord(n.cl, r, digest)
+	if err == nil {
+		b.Record, err = protocol.MarshalSSZ(signed)
+		if err != nil {
+			return storage.SignedReplay{}, err
+		}
+	} else if requireSigned || !errors.Is(err, storage.ErrSignedRecordUnavailable) {
+		return b, err
+	}
+	b.Source, err = n.nativeSource(r)
 	if err != nil {
 		return storage.SignedReplay{}, err
 	}
-	source, err := storage.ReadArchiveSource(n.cl, h)
-	return storage.SignedReplay{Record: record, Source: source}, err
+	return b, nil
+}
+
+func (n *Node) ExportSignedReplay(h uint64) (storage.SignedReplay, error) {
+	return n.replayMaterial(h, true)
 }
 
 func (n *History) ExportBundle(h uint64) (storage.ReplayBundle, error) {
-	record, witness, err := n.Export(h)
+	signed, err := n.replayMaterial(h, true)
 	if err != nil {
 		return storage.ReplayBundle{}, err
 	}
-	source, err := storage.ReadArchiveSource(n.cl, h)
-	return storage.ReplayBundle{Record: record, Witness: witness, Source: source}, err
+	witness, err := storage.ReadWitness(context.Background(), n.cl, h)
+	if err != nil {
+		return storage.ReplayBundle{}, err
+	}
+	return storage.ReplayBundle{Record: signed.Record, Witness: witness, Source: signed.Source}, nil
 }
 
 // ExportReplayPart reads only the base record/source or one bounded Witness segment.
@@ -234,14 +344,13 @@ func (n *Node) ExportReplayPart(h, part uint64) (storage.ReplayBundle, storage.W
 		}
 		return b, index, err
 	}
+	material, err := n.replayMaterial(h, false)
+	if err != nil {
+		return b, index, err
+	}
+	b.Record, b.Source = material.Record, material.Source
 	if index.Length == 0 {
-		b, err = n.ExportBundle(h)
-		if errors.Is(err, storage.ErrSignedRecordUnavailable) {
-			b.Witness, err = storage.ReadWitness(context.Background(), n.cl, h)
-			if err == nil {
-				b.Source, err = storage.ReadArchiveSource(n.cl, h)
-			}
-		}
+		b.Witness, err = storage.ReadWitness(context.Background(), n.cl, h)
 		if err != nil || len(b.Witness) <= storage.WitnessSegmentBytes {
 			return b, index, err
 		}
@@ -258,14 +367,7 @@ func (n *Node) ExportReplayPart(h, part uint64) (storage.ReplayBundle, storage.W
 		b.Witness = nil
 		return b, index, err
 	}
-	b.Record, err = n.Records().InstalledRecord(h)
-	if errors.Is(err, storage.ErrSignedRecordUnavailable) {
-		err = nil
-	}
-	if err == nil {
-		b.Source, err = storage.ReadArchiveSource(n.cl, h)
-	}
-	return b, index, err
+	return b, index, nil
 }
 
 // TransitionWitness is independent of the detached signing archive.
@@ -352,18 +454,9 @@ func (n *History) openTransition(ctx context.Context, record *protocol.ReplayRec
 	if err != nil {
 		return out, fmt.Errorf("witness: %w", err)
 	}
-	out.Source, err = storage.ReadArchiveSource(n.cl, h)
+	out.Source, err = n.nativeSource(record)
 	if err != nil {
 		return out, fmt.Errorf("source: %w", err)
-	}
-	if len(out.Source) == 0 {
-		parent, err := n.readView().InstalledPublication(h - 1)
-		if err != nil {
-			return out, fmt.Errorf("parent publication: %w", err)
-		}
-		if parent == nil || parent.AnchorRoot != record.BuildContext().PublicationPlan {
-			return out, errors.New("missing UPDATE history")
-		}
 	}
 	decision := record.Decision()
 	switch {

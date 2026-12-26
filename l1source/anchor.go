@@ -206,18 +206,35 @@ type Evidence struct {
 
 // A Gloas bid authenticates the executed parent, possibly across skipped slots.
 func (a Authority) validateExecutionFork(h *types.Header, beaconSlot uint64) error {
-	if h.Time < a.BeaconGenesis.Time {
-		return errors.New("execution timestamp before genesis")
+	if err := a.checkExecutionSlot(h.Time, beaconSlot); err != nil {
+		return err
 	}
 	elapsed := h.Time - a.BeaconGenesis.Time
+	if h.BlockAccessListHash == nil || h.SlotNumber == nil || *h.SlotNumber != elapsed/a.SlotSeconds {
+		return errors.New("execution fork differs from header")
+	}
+	return nil
+}
+
+// CheckAnchorSlot checks the supported network's Gloas endpoint relation.
+// Authentication of the payload and finality belongs to the evidence verifier.
+func (a Authority) CheckAnchorSlot(timestamp, beaconSlot uint64, fork [4]byte) error {
+	if a.LightClient == nil || fork != [4]byte(a.LightClient.ForkVersion) {
+		return errors.New("anchor fork differs from Beacon schedule")
+	}
+	return a.checkExecutionSlot(timestamp, beaconSlot)
+}
+
+func (a Authority) checkExecutionSlot(timestamp, beaconSlot uint64) error {
+	if timestamp < a.BeaconGenesis.Time {
+		return errors.New("execution timestamp before genesis")
+	}
+	elapsed := timestamp - a.BeaconGenesis.Time
 	if a.SlotSeconds == 0 || elapsed%a.SlotSeconds != 0 || elapsed/a.SlotSeconds >= beaconSlot {
 		return errors.New("execution timestamp must match an earlier Beacon slot")
 	}
 	if a.Genesis == params.HoodiGenesisHash && elapsed/a.SlotSeconds < HoodiGloasSlot {
 		return errors.New("execution parent precedes Hoodi Amsterdam")
-	}
-	if h.BlockAccessListHash == nil || h.SlotNumber == nil || *h.SlotNumber != elapsed/a.SlotSeconds {
-		return errors.New("execution fork differs from header")
 	}
 	return nil
 }

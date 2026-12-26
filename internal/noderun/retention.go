@@ -23,6 +23,7 @@ const (
 
 type HistoryConfig struct {
 	SignatureHistory  *uint64              `json:",omitempty"`
+	HistoryWitness    *uint64              `json:",omitempty"`
 	SignatureArchives []da.RecoveryArchive `json:",omitempty"`
 	Mode              string               `json:",omitempty"`
 	Witness           *uint64              `json:",omitempty"`
@@ -36,7 +37,7 @@ type HistoryConfig struct {
 }
 
 type historySettings struct {
-	SignatureHistory                            uint64
+	SignatureHistory, HistoryWitness            uint64
 	SignatureArchives                           []da.RecoveryArchive
 	Mode                                        string
 	Witness, CLState, State, Logs, Transactions uint64
@@ -74,14 +75,14 @@ func (c Config) retention() (historySettings, error) {
 	for _, value := range []struct {
 		configured *uint64
 		effective  *uint64
-	}{{c.History.SignatureHistory, &h.SignatureHistory}, {c.History.Witness, &h.Witness}, {c.History.CLState, &h.CLState},
+	}{{c.History.SignatureHistory, &h.SignatureHistory}, {c.History.HistoryWitness, &h.HistoryWitness}, {c.History.Witness, &h.Witness}, {c.History.CLState, &h.CLState},
 		{c.History.State, &h.State}, {c.History.Logs, &h.Logs}} {
 		if value.configured != nil {
 			*value.effective = *value.configured
 		}
 	}
-	if mode == HistoryArchive && (h.Witness != 0 || h.CLState != 0 || h.State != 0) {
-		return h, errors.New("archive history mode requires full Witness and state retention")
+	if mode == HistoryArchive && (h.HistoryWitness != 0 || h.Witness != 0 || h.CLState != 0 || h.State != 0) {
+		return h, errors.New("archive history mode requires full Witness and state retention, including L1 History")
 	}
 	if (h.CLState == 0) != (h.State == 0) {
 		return h, errors.New("state pruning requires two positive CL/EL windows")
@@ -134,6 +135,7 @@ func (s *service) maintainHistory(ctx context.Context) {
 			err := s.maintainRecoverySnapshots(taskCtx)
 			finishMaintenance(taskCtx, "recovery_snapshot", false, err, end)
 		}
+		s.runHistoryMaintenance(ctx)
 		if s.retention.Witness > 0 {
 			s.autoPruneWitnesses(ctx)
 		}
@@ -152,6 +154,25 @@ func (s *service) maintainHistory(ctx context.Context) {
 	}
 }
 
+// History and execution witnesses have separate ranges and failure modes.
+// Even after automatic reclamation is disabled, audit earlier retirements.
+func (s *service) runHistoryMaintenance(ctx context.Context) {
+	if s.retention.HistoryWitness == 0 {
+		if p, err := s.node.History().HistoryProgress(); err == nil && p.Through == 0 {
+			return
+		}
+	}
+	taskCtx, end := telemetry.Start(ctx, "maintenance", "history_witness")
+	changed, err := s.maintainHistoryWitness(taskCtx, false)
+	finishMaintenance(taskCtx, "history_witness", changed, err, end)
+	s.statusMu.Lock()
+	s.historyStatus.HistoryWaiting = errorText(err)
+	s.statusMu.Unlock()
+	if changed && err == nil {
+		s.signalHistory()
+	}
+}
+
 func errorText(err error) string {
 	if err == nil {
 		return ""
@@ -160,7 +181,7 @@ func errorText(err error) string {
 }
 
 type historyProgress struct {
-	IndexError, WitnessWaiting, StateWaiting, SignatureWaiting string
+	IndexError, WitnessWaiting, StateWaiting, SignatureWaiting, HistoryWaiting string
 }
 
 var errMaintenanceWaiting = errors.New("history maintenance waiting")

@@ -1,0 +1,46 @@
+// All paired samples inherit Published. Resolve the opening from the parent
+// before timing and give the Rust receiver the same private proof.
+package da
+
+import (
+	"testing"
+
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/crypto/kzg4844"
+
+	"github.com/metisl2/metis/internal/testda"
+	"github.com/metisl2/metis/protocol"
+)
+
+type measurementParent common.Hash
+
+func measureParent(t *testing.T, parent protocol.Head) measurementParent {
+	t.Helper()
+	o, err := testda.PublishedOpening(t.Context(), parent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return measurementParent(o.ParentPublishedAnchorRoot)
+}
+
+func measureCollection(p CollectionPolicy) CollectionPolicy {
+	p.Opening = testda.PublishedOpening
+	return p
+}
+
+func (p measurementParent) build(records [][]byte) (BatchManifest, []kzg4844.Blob, error) {
+	return BuildBatch(records, v1Schedule, common.Hash(p), nil)
+}
+
+func measureAppend(s *segmentEncoder, record []byte, compress bool) error {
+	return s.append(record, nil, compress)
+}
+
+func (p measurementParent) decode(stream []byte) error {
+	_, err := DecodeProvenReplay(stream, v1Schedule, common.Hash(p))
+	return err
+}
+
+func (p measurementParent) recover(m BatchManifest, blobs []kzg4844.Blob, hashes []common.Hash) ([]protocol.ReplayRecord, error) {
+	return RecoverIndexedBatch(m, blobs, hashes, v1Schedule, common.Hash(p))
+}

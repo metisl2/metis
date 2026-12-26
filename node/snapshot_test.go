@@ -344,11 +344,23 @@ func TestFinalizedSnapshot(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = ref.Close() }()
+	// The H2 candidate is not yet published. The H1 update is visible in
+	// CL, while L1Origin still reflects Genesis until the NORMAL at H4.
+	h1, err := ref.Records().InstalledReplay(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h2, err := ref.Records().InstalledReplay(2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(base.Sources) != 1 || base.Sources[0].Root != h1.BuildContext().PublicationPlan ||
+		base.Source.parentRoot != base.Sources[0].Root || base.Source.parentRoot == h2.BuildContext().PublicationPlan ||
+		base.Source.applied != img.GenesisAnchorRoot() || n.frozen.Outbox != (common.Address{}) {
+		t.Fatal("expected H1 Published, Genesis Applied, pending H2 UPDATE and no bridge")
+	}
 	// Supply the independently authenticated snapshot context to the Rust
 	// replay gate. The Prepared parent alone lacks the source and Origin state.
-	if len(base.Sources) != 0 || n.frozen.Outbox != (common.Address{}) {
-		t.Fatal("expected the Genesis publication and no bridge at H2")
-	}
 	parent, err := json.Marshal(struct {
 		Head                                  protocol.Head
 		Published, Applied, OriginStorageRoot common.Hash
@@ -393,7 +405,13 @@ func TestFinalizedSnapshot(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		source, err := storage.ReadArchiveSource(ref.cl, h)
+		if raw, err := storage.ReadArchiveSource(ref.cl, h); err != nil || len(raw) != 0 {
+			t.Fatal("unexpected native History on independently recovered node", h, err)
+		}
+		var source []byte
+		if h == 3 || h == 4 {
+			source, err = os.ReadFile(filepath.Join(work, "history", fmt.Sprintf("%d.history.json", h)))
+		}
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -482,6 +500,7 @@ func TestFinalizedSnapshot(t *testing.T) {
 			t.RegisteredID = early.ID
 		}},
 		{"ledger", "consensus root", func(s *chainsnapshot.Snapshot, _ *chainsnapshot.Trust) { s.Ledger[0].Data[0] ^= 1 }},
+		{"missing source", "consensus root", func(s *chainsnapshot.Snapshot, _ *chainsnapshot.Trust) { s.Sources = nil }},
 		{"storage", "storage root", func(s *chainsnapshot.Snapshot, _ *chainsnapshot.Trust) {
 			for i := range s.Accounts {
 				if len(s.Accounts[i].Slots) > 0 {
@@ -606,7 +625,7 @@ func TestSnapshotSourceContinuation(t *testing.T) {
 	if err := s.CaptureNative(*archive.native); err != nil {
 		t.Fatal(err)
 	}
-	if err := collectSnapshotSources(&s, archive.History(), h.H); err != nil {
+	if err := collectSnapshotSources(&s, archive.History(), h.H, nil); err != nil {
 		t.Fatal(err)
 	}
 	if len(s.Sources) != 1 || archive.source.applied == archive.source.parentRoot {
@@ -658,7 +677,7 @@ func restoreSnapshotAtHead(t *testing.T, src *Node, result protocol.ResultHeader
 	if err := snap.CaptureNative(*src.native); err != nil {
 		t.Fatal(err)
 	}
-	if err := collectSnapshotSources(&snap.Base, src.History(), head.H); err != nil {
+	if err := collectSnapshotSources(&snap.Base, src.History(), head.H, nil); err != nil {
 		t.Fatal(err)
 	}
 	for header := src.CurrentHeader(); header != nil; header = src.GetHeader(header.ParentHash, header.Number.Uint64()-1) {
@@ -729,7 +748,7 @@ func TestKeyRevealFeeAtNormalSnapshot(t *testing.T) {
 	if err := snap.CaptureNative(*n.native); err != nil {
 		t.Fatal(err)
 	}
-	if err := collectSnapshotSources(&snap, n.History(), head.H); err != nil {
+	if err := collectSnapshotSources(&snap, n.History(), head.H, nil); err != nil {
 		t.Fatal(err)
 	}
 	base, err := n.authenticateSnapshot(&snap, chainsnapshot.Trust{}, checkpoint.VerifiedAccepted{StateAnchor: head.Anchor(protocol.OutboxCheckpoint{})}, false)

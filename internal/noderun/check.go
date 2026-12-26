@@ -11,7 +11,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/libp2p/go-libp2p/core/peer"
 
-	"github.com/metisl2/metis/internal/l1sync"
+	"github.com/metisl2/metis/internal/publication"
 	"github.com/metisl2/metis/l1source"
 	"github.com/metisl2/metis/node"
 )
@@ -27,9 +27,9 @@ type ConfigReport struct {
 	AdminPort                                int
 	ReplayWitnessBytes                       uint64
 	History                                  struct {
-		Mode                                                          string
-		CLState, State, Witness, Logs, Transactions, SignatureHistory uint64
-		DisableLogs                                                   bool
+		Mode                                                                          string
+		CLState, State, Witness, Logs, Transactions, SignatureHistory, HistoryWitness uint64
+		DisableLogs                                                                   bool
 	}
 	RPC struct {
 		HTTP, WS             []string
@@ -77,7 +77,7 @@ func CheckObserver(dir string, requested *Config) (*ConfigReport, error) {
 		}
 	}
 	if o.retention.SettlementRoute != "" {
-		if err := l1sync.ValidateRoute(o.retention.SettlementRoute, o.Image); err != nil {
+		if _, err := publication.ReadRoute(o.retention.SettlementRoute, o.Image); err != nil {
 			return nil, err
 		}
 	}
@@ -118,6 +118,7 @@ func (o *Observer) report() *ConfigReport {
 	h := o.retention
 	r.History.Mode, r.History.CLState, r.History.State = h.Mode, h.CLState, h.State
 	r.History.Witness, r.History.Logs, r.History.Transactions = h.Witness, h.Logs, h.Transactions
+	r.History.HistoryWitness = h.HistoryWitness
 	r.History.SignatureHistory, r.History.DisableLogs = h.SignatureHistory, h.DisableLogs
 	r.Dependencies.Seeds, r.Dependencies.Archives, r.Dependencies.SignatureArchives = len(o.exchange.seeds), len(o.archives), len(h.SignatureArchives)
 	r.Dependencies.L1References, r.Dependencies.SettlementRoute = o.L1References != "", h.SettlementRoute != ""

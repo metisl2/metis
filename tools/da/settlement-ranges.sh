@@ -4,6 +4,10 @@ work=$1
 export METIS_DA_BIN="$PWD/$work/metis-da"
 export METIS_CHECK_ARCHIVE_GATE=1
 route="$work/route.json"
+if [[ ${2:-} == history-programs ]]; then
+  node tools/da/history-programs.mjs "$work" install
+  export METIS_RECOVERY_APPROVAL="$PWD/$work/history-approval.json"
+fi
 for name in first next; do
   through=2; if [[ "$name" == next ]]; then through=5; fi
   if [[ ${2:-} != snapshot || $name == first ]]; then
@@ -27,7 +31,12 @@ for name in first next; do
   if [[ ${2:-} == safe && $name == next ]]; then
     source tools/da/archive-fixture.sh "$work"
   fi
-  node tools/da/accept-local.mjs "$work" "$name"
+  if [[ ${2:-} == history-programs && $name == first ]]; then
+    node tools/da/accept-local.mjs "$work" first --proof-config-hash "$(jq -er .NativeProofConfigHash "$METIS_RECOVERY_APPROVAL")"
+    node tools/da/history-programs.mjs "$work" retire
+  else
+    node tools/da/accept-local.mjs "$work" "$name"
+  fi
   if [[ $name == first && -z ${2:-} ]]; then
     # Simulate interruption after inclusion but before the local receipt was saved.
     cp "$work/window/settlement-first.json" "$work/first.checkpoint.json"
@@ -61,16 +70,27 @@ nonce=$(cast nonce "$registrar" --rpc-url "$el")
 node tools/genesis/register-checkpoint.mjs "$work" consume-accepted "$accepted"
 test "$(cast nonce "$registrar" --rpc-url "$el")" = "$nonce"
 node tools/da/accepted-evidence.mjs "$work"
+if [[ ${2:-} == history-programs ]]; then
+  bash tools/da/replay-finalized.sh "$work" next "$work/recovered" --history "$work/history" > "$work/recovered.json"
+  jq -e --arg id "$accepted" --slurpfile expected "$work/head.json" '.TargetAcceptedID==$id and .CommonHead==$expected[0] and .VerifiedThrough==5 and .Gap==null' "$work/recovered.json" >/dev/null
+  METIS_HISTORY_PROGRAMS="$PWD/$work" go test -tags metis_dev_recovery -v -count=1 ./internal/noderun -run '^TestHistoricalProgramRetention$'
+  exit
+fi
+# No native replay files exist at the recovery input path during these runs.
+mv "$work/history" "$work/native-control"
+trap 'mv "$work/native-control" "$work/history"' EXIT
 bash tools/da/replay-finalized.sh "$work" next "$work/recovered" > "$work/recovered.json"
-jq -e --slurpfile expected "$work/head.json" '.CommonHead==$expected[0] and .VerifiedThrough==5 and .Gap==null' "$work/recovered.json" >/dev/null
+jq -e --arg id "$accepted" --slurpfile expected "$work/head.json" '.TargetAcceptedID==$id and .CommonHead==$expected[0] and .VerifiedThrough==5 and .Gap==null' "$work/recovered.json" >/dev/null
 if [[ ${2:-} == safe ]]; then
   "$work/metis-node" replay finalized --network "$work/source" --route "$work/route.json" \
     --l1-evidence "$work/publication-evidence-next" --l1-references "$work/sources.json" \
-    --accepted-id "$accepted" --through 5 --history "$work/history" \
+    --accepted-id "$accepted" --through 5 \
     --datadir "$work/recovered-from-beacon" > "$work/recovered-from-beacon.json"
   jq -e --slurpfile archive "$work/recovered.json" '. == $archive[0]' "$work/recovered-from-beacon.json" >/dev/null
 fi
-METIS_GENESIS_SOURCE_DIR="$PWD/$work/source" METIS_RECOVERED_SETTLEMENT="$PWD/$work" go test -count=1 ./rpc -run '^TestRecoveredSettlementRPC$'
+mv "$work/native-control" "$work/history"
+trap - EXIT
+METIS_GENESIS_SOURCE_DIR="$PWD/$work/source" METIS_RECOVERED_SETTLEMENT="$PWD/$work" go test -tags metis_dev_recovery -count=1 ./rpc -run '^TestRecoveredSettlementRPC$'
 METIS_ACCEPTED_ARCHIVE="$PWD/$work" go test -count=1 ./l1source/checkpoint -run '^TestAcceptedEvidenceIdentity$'
 
 node tools/genesis/register-checkpoint.mjs "$work" audit
@@ -82,7 +102,17 @@ sender=$(cast rpc eth_getTransactionByHash "$inclusion" --rpc-url "$el" | jq -er
 test "$(cast to-check-sum-address "$sender")" = "$payer"
 jq -e '.pending==[] and .alerts==[] and .nonce>=2' "$work/window/registration-status.json" >/dev/null
 
-METIS_RETENTION_FIXTURE="$PWD/$work" go test -v -count=1 ./internal/noderun -run '^TestFinalizedArchiveMaintenance$'
+checks=TestFinalizedArchiveMaintenance
+if [[ ${2:-} == safe || ${2:-} == snapshot ]]; then
+  METIS_SETTLED_ANCHORS="$PWD/$work" METIS_RETENTION_FIXTURE="$PWD/$work" \
+    go test -v -count=1 ./node -run '^Test(SettledAnchorCarriers|BoundOfflineSignaturePrune)$'
+  checks+='|TestRecoveredSigningHistory|TestOfflineReplayNeedsFinality|TestRecoveredInheritEndpoint|TestRecoveredHistoryBoundary|TestRecoveredFinalityHalt|TestRecoveredFinalitySuffix'
+fi
+if [[ ${2:-} == snapshot ]]; then
+  checks+='|TestFinalizedHistoryLifecycle|TestValidatorHistoryWitness|TestNativeOnlyHistoryWitness|TestHistoryAuditPreservesEvidence'
+  METIS_RETENTION_FIXTURE="$PWD/$work" go test -tags metis_dev_recovery -v -count=1 -timeout 20m ./node -run '^TestHistoryPruneCrash$'
+fi
+METIS_RETENTION_FIXTURE="$PWD/$work" go test -tags metis_dev_recovery -v -count=1 -timeout 30m ./internal/noderun -run "^($checks)$"
 METIS_SETTLEMENT_GAP="$PWD/$work" go test -count=1 ./internal/noderun -run '^TestSettlementWithoutBlobAccess$'
 if [[ -z ${2:-} || ${2:-} == safe ]]; then
   node tools/da/export-accepted-range.mjs "$work"
@@ -99,4 +129,17 @@ if [[ -z ${2:-} || ${2:-} == safe ]]; then
   if node tools/da/export-accepted-range.mjs "$altered" >"$altered/rejection.log" 2>&1; then exit 1; fi
   grep -q 'Blob KZG commitment differs from versioned hash' "$altered/rejection.log"
   test ! -e "$altered/accepted-range.json"
+fi
+if [[ ${2:-} == snapshot ]]; then
+  # A snapshot starting at H2 needs two later Accepted endpoints and live
+  # successors outside both retention windows.
+  METIS_ROTATION_SOURCE="$PWD/$work" go test -count=1 -v ./internal/noderun -run '^TestProduceRotationTail$'
+  bash tools/da/prepare-range.sh "$work" rotation 6
+  node tools/genesis/register-checkpoint.mjs "$work" settlement-rotation --range rotation
+  node tools/da/accept-local.mjs "$work" rotation
+  rotation=$(jq -er '.acceptedID | select(. != null)' "$work/rotation.accepted.json")
+  node tools/genesis/register-checkpoint.mjs "$work" consume-accepted "$rotation"
+  node tools/da/accepted-evidence.mjs "$work" accepted-demand "$rotation"
+  bash tools/da/replay-finalized.sh "$work" rotation "$work/recovered-rotation" > "$work/recovered-rotation.json"
+  jq -e --slurpfile inputs "$work/rotation.inputs.json" '.CommonHead == $inputs[0].Post and .VerifiedThrough==6 and .Gap==null' "$work/recovered-rotation.json" >/dev/null
 fi

@@ -9,6 +9,7 @@ import (
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/ethclient"
 
+	"github.com/metisl2/metis/internal/publication"
 	"github.com/metisl2/metis/l1source"
 	"github.com/metisl2/metis/l1source/checkpoint"
 	"github.com/metisl2/metis/node"
@@ -47,7 +48,7 @@ func commonSafeHead(ctx context.Context, authority l1source.Authority, finalized
 			return nil, l1source.ErrReferencePending
 		}
 	}
-	ok, err := canonicalOn(ctx, point(shared), left.el, right.el)
+	ok, err := publication.CanonicalOn(ctx, point(shared), left.el, right.el)
 	if err != nil {
 		return nil, err
 	}
@@ -57,7 +58,7 @@ func commonSafeHead(ctx context.Context, authority l1source.Authority, finalized
 	return shared, nil
 }
 
-func confirmSafeView(ctx context.Context, authority l1source.Authority, finalized l1source.Anchor, left, right settlementReference, at l1Point) error {
+func confirmSafeView(ctx context.Context, authority l1source.Authority, finalized l1source.Anchor, left, right settlementReference, at publication.Point) error {
 	end, err := commonSafeHead(ctx, authority, finalized, left, right)
 	if err != nil {
 		return err
@@ -121,41 +122,26 @@ func commonHeaderAt(ctx context.Context, left, right *ethclient.Client, height u
 	return l, nil
 }
 
-func canonicalOn(ctx context.Context, at l1Point, refs ...*ethclient.Client) (bool, error) {
-	var fetchErr error
-	for _, el := range refs {
-		h, err := l1source.ExecutionHeader(ctx, el, at.Number)
-		if err != nil {
-			fetchErr = errors.Join(fetchErr, err)
-			continue
-		}
-		if h.Hash() != at.Hash {
-			return false, nil
-		}
-	}
-	return fetchErr == nil, fetchErr
-}
-
 // Resample the previous view after sampling its replacement. L1 can switch
 // branches while the previously published view is canonical at poll start.
-func continuesView(ctx context.Context, previous, replacement l1Point, refs ...*ethclient.Client) (bool, error) {
+func continuesView(ctx context.Context, previous, replacement publication.Point, refs ...*ethclient.Client) (bool, error) {
 	if zeroPoint(previous) || previous.Number > replacement.Number {
 		return false, nil
 	}
 	if previous.Number == replacement.Number {
 		return previous == replacement, nil
 	}
-	return canonicalOn(ctx, previous, refs...)
+	return publication.CanonicalOn(ctx, previous, refs...)
 }
 
-func zeroPoint(p l1Point) bool { return p.Hash == (common.Hash{}) }
+func zeroPoint(p publication.Point) bool { return p.Hash == (common.Hash{}) }
 
 func (s *Sync) PollSafe(ctx context.Context) (err error) {
 	// A Safe view is revocable. Clear it if its current confirmation or the
 	// authenticated Accepted record cannot be reproduced.
 	defer func() {
 		if err != nil && !zeroPoint(s.safe) {
-			err = errors.Join(err, s.publishSafe(l1Point{}, protocol.Head{}, nil, common.Hash{}))
+			err = errors.Join(err, s.publishSafe(publication.Point{}, protocol.Head{}, nil, common.Hash{}))
 		}
 	}()
 	finalized, err := s.finalizedAnchor()
@@ -198,7 +184,7 @@ func (s *Sync) PollSafe(ctx context.Context) (err error) {
 
 func (s *Sync) safeAccepted(ctx context.Context, left *ethclient.Client, header *types.Header) (*checkpoint.VerifiedAccepted, common.Hash, error) {
 	at := point(header)
-	proxy, err := s.route.proof(ctx, left, at.Hash, checkpoint.AcceptedProofSlots(0))
+	proxy, err := s.route.Proof(ctx, left, at.Hash, checkpoint.AcceptedProofSlots(0))
 	if err != nil {
 		return nil, common.Hash{}, err
 	}
@@ -211,7 +197,7 @@ func (s *Sync) safeAccepted(ctx context.Context, left *ethclient.Client, header 
 	// Where to search the logs back from: the block of the settlement before.
 	from := at.Number
 	for height > 0 {
-		proof, err := s.route.proof(ctx, left, at.Hash, checkpoint.AcceptedProofSlots(height))
+		proof, err := s.route.Proof(ctx, left, at.Hash, checkpoint.AcceptedProofSlots(height))
 		if err != nil {
 			return nil, common.Hash{}, err
 		}
@@ -227,7 +213,7 @@ func (s *Sync) safeAccepted(ctx context.Context, left *ethclient.Client, header 
 			chosen, chosenID = &record, id
 			break
 		}
-		start, block, err := s.route.settlementStart(ctx, left, from, id, record.BatchCommitment, height)
+		start, block, err := s.route.SettlementStart(ctx, left, from, id, record.BatchCommitment, height)
 		if err != nil {
 			return nil, common.Hash{}, err
 		}
@@ -243,7 +229,7 @@ func (s *Sync) matchesInstalledSafe(record checkpoint.VerifiedAccepted) (bool, e
 	return match == node.AnchorMatched, err
 }
 
-func (s *Sync) publishSafe(at l1Point, local protocol.Head, record *checkpoint.VerifiedAccepted, id common.Hash) error {
+func (s *Sync) publishSafe(at publication.Point, local protocol.Head, record *checkpoint.VerifiedAccepted, id common.Hash) error {
 	var head *protocol.BlockAnchor
 	var outbox *protocol.OutboxCheckpoint
 	if record != nil {

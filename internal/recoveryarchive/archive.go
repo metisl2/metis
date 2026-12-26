@@ -6,15 +6,17 @@ import (
 	"context"
 	"errors"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 
+	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/crypto/kzg4844"
 
 	"github.com/metisl2/metis/da"
 	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/dastore"
-	"github.com/metisl2/metis/internal/l1sync"
+	"github.com/metisl2/metis/internal/publication"
 	"github.com/metisl2/metis/internal/replay/settled"
 	"github.com/metisl2/metis/node"
 	"github.com/metisl2/metis/protocol"
@@ -33,14 +35,48 @@ func readArchiveObject(path string, size int) ([]byte, error) {
 	return data, err
 }
 
-// Verify authenticates the publication history and restores its full prefix from root.
-func Verify(ctx context.Context, image *genesis.Image, route, root string, target protocol.FinalizedRange) (_ da.SettledManifests, err error) {
-	var empty da.SettledManifests
+// VerifyPair isolates the two restores, including their finality evidence,
+// Blobs and any native material needed by older ranges. Nothing from either
+// directory is installed locally during verification.
+func VerifyPair(ctx context.Context, image *genesis.Image, route string, pair []da.RecoveryArchive, target protocol.FinalizedRange, local *node.History) (node.RecoveredHistory, error) {
+	var first recovered
+	coverage, err := da.VerifyRecoveryPair(pair, target, func(archive da.RecoveryArchive) (da.SettledManifests, error) {
+		result, err := restore(ctx, image, route, archive.Root, target, local)
+		if err != nil {
+			return nil, err
+		}
+		if first.manifests == nil {
+			first = result
+		} else if (first.evidence == nil) != (result.evidence == nil) ||
+			(first.native == nil) != (result.native == nil) || first.proofConfig != result.proofConfig || first.evidence != nil && first.evidence.Route != result.evidence.Route ||
+			!maps.EqualFunc(first.anchors, result.anchors, bytes.Equal) {
+			return nil, errors.New("independent archives disagree on recovery authorization or Anchor inputs")
+		}
+		return result.manifests, nil
+	})
+	if err != nil {
+		return node.RecoveredHistory{}, err
+	}
+	return node.RecoveredHistory{Coverage: coverage, Evidence: first.evidence, Native: first.native, Anchors: first.anchors}, nil
+}
+
+type recovered struct {
+	manifests   da.SettledManifests
+	proofConfig common.Hash
+	evidence    *publication.Evidence
+	native      *publication.Settlement
+	anchors     map[common.Hash][]byte
+}
+
+// restore authenticates the publication history and restores its full prefix
+// from one archive. Compare the target before discarding the workspace.
+func restore(ctx context.Context, image *genesis.Image, route, root string, target protocol.FinalizedRange, local *node.History) (_ recovered, err error) {
+	var empty recovered
 	dirName := filepath.Join(root, "finality", target.ID.Hex())
 	if _, err := os.Stat(dirName); errors.Is(err, os.ErrNotExist) {
 		dirName = filepath.Join(root, "finality")
 	}
-	settlements, err := l1sync.VerifyPublicationPrefix(ctx, image, route, dirName, target.Head.H, target.ID)
+	settlements, err := publication.VerifyFinalized(ctx, image, route, dirName, target.Head.H, target.ID, publication.FinalizedPrefix)
 	if err != nil {
 		return empty, err
 	}
@@ -57,8 +93,10 @@ func Verify(ctx context.Context, image *genesis.Image, route, root string, targe
 		return empty, err
 	}
 	defer func() { err = errors.Join(err, workspace.Close()) }()
+	var result recovered
 	for _, s := range settlements {
-		if err := RestoreSettlement(ctx, image, root, workspace, s); err != nil {
+		result.evidence, err = RestoreSettlement(ctx, image, root, workspace, s)
+		if err != nil {
 			return empty, err
 		}
 	}
@@ -71,21 +109,31 @@ func Verify(ctx context.Context, image *genesis.Image, route, root string, targe
 	if err != nil || len(missing) > 0 {
 		return empty, errors.Join(err, errors.New("incomplete recovered public keys"))
 	}
-	// The caller ties the finalized range to the manifests of its settlement.
-	settled := make(da.SettledManifests, 0, len(last.Batches))
-	for _, b := range last.Batches {
-		settled = append(settled, b.Manifest)
+	result.proofConfig = last.Accepted.ProofConfigHash
+	// Complete native proofs can restore signatures under an unknown
+	// historical program. A later approval cannot advance History past it.
+	if !publication.KnownHistoryPrograms(settlements) {
+		result.evidence = nil
+	} else if last.NativeOnly() {
+		result.native = &last
 	}
-	return settled, nil
+	for _, b := range last.Batches {
+		result.manifests = append(result.manifests, b.Manifest)
+	}
+	result.anchors, err = local.CompareRecovered(ctx, workspace.History(), result.manifests)
+	if err != nil {
+		return empty, err
+	}
+	return result, nil
 }
 
 // RestoreSettlement replays the Batches of one settlement, in order, against a
 // publication authenticated by the caller, and checks the endpoint they reach.
-func RestoreSettlement(ctx context.Context, image *genesis.Image, root string, workspace *node.Node, s l1sync.SettlementPublication) error {
+func RestoreSettlement(ctx context.Context, image *genesis.Image, root string, workspace *node.Node, s publication.Settlement) (*publication.Evidence, error) {
 	// A mounted archive is an independent source. Never fill a missing
 	// object from a different mount or an already installed overlap.
 	if len(s.Batches) > 0 && s.Batches[0].Manifest.StartHeight != workspace.Head().H+1 {
-		return errors.New("archive does not extend the isolated workspace")
+		return nil, errors.New("archive does not extend the isolated workspace")
 	}
 	for _, b := range s.Batches {
 		m := b.Manifest
@@ -98,19 +146,27 @@ func RestoreSettlement(ctx context.Context, image *genesis.Image, root string, w
 			}
 		}
 		if err != nil {
-			return &settled.Gap{Height: m.StartHeight, BatchID: b.BatchID, Cause: err}
+			return nil, &settled.Gap{Height: m.StartHeight, BatchID: b.BatchID, Cause: err}
 		}
 	}
-	read := func(b l1sync.BatchPublication, i int) (da.MatchedBlob, error) {
+	read := func(b publication.Batch, i int) (da.MatchedBlob, error) {
 		data, err := readArchiveObject(filepath.Join(root, dastore.BlobKey(b.Manifest.NetworkInstanceID, b.BatchID, i)), len(kzg4844.Blob{}))
 		if err != nil {
 			return da.MatchedBlob{}, err
 		}
 		return da.MatchBlob(data, b.BlobVersionedHashes[i])
 	}
-	_, gap := settled.Restore(ctx, image, workspace, filepath.Join(root, "history"), s, read)
-	if gap != nil {
-		return gap
+	evidence, err := s.Recovery()
+	if err != nil {
+		return nil, err
 	}
-	return nil
+	history := ""
+	if evidence == nil {
+		history = filepath.Join(root, "history")
+	}
+	_, gap := settled.Restore(ctx, image, workspace, history, s, evidence, read)
+	if gap != nil {
+		return nil, gap
+	}
+	return evidence, nil
 }

@@ -73,13 +73,14 @@ func (n Records) InstalledReplay(height uint64) (protocol.ReplayRecord, error) {
 	if height == 0 || height > n.head.H || (n.historyBase != nil && height <= n.historyBase.H) {
 		return protocol.ReplayRecord{}, errors.New("height outside installed history")
 	}
-	raw, err := n.cl.Get(storage.ReplayKey(height))
+	replay, _, err := storage.LoadReplay(n.cl, height)
 	if err != nil {
 		return protocol.ReplayRecord{}, err
 	}
-	var replay protocol.ReplayRecord
-	err = protocol.UnmarshalSSZ(&replay, raw)
-	return replay, err
+	if replay.Header.NetworkInstanceID != n.image.NetworkInstanceID() {
+		return protocol.ReplayRecord{}, errors.New("installed replay belongs to another network")
+	}
+	return *replay, nil
 }
 
 func (n Records) SignedHeaderAt(height uint64) (protocol.SignedHeader, error) {

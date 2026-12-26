@@ -100,7 +100,7 @@ func (round Round) ReplayConditional(ctx context.Context, r *protocol.ReplayReco
 	if err := round.validateBid(&production.Open, auction, production.Winner.Bid, production.Winner.Descriptor); err != nil {
 		return Successor{}, err
 	}
-	selected, err := selection(&production.Open, &production.Winner.Bid, production.Selection.SignedTime)
+	selected, err := production.Open.SelectBid(&production.Winner.Bid, production.Selection.SignedTime)
 	if err != nil || selected != production.Selection {
 		return Successor{}, errors.Join(err, errors.New("selection differs from winner or deadline"))
 	}
@@ -258,7 +258,7 @@ func (n Round) PreExecuteNormal(ctx context.Context, o *protocol.Open, index uin
 	if err := n.Image.Schedule.CheckOpen(o); err != nil {
 		return nil, err
 	}
-	if expected, err := AuctionOpen(o.Context(), o.Attempt); err != nil || expected != *o {
+	if expected, err := o.Context().AuctionOpen(o.Attempt); err != nil || expected != *o {
 		return nil, errors.Join(errOpenMismatch, err)
 	}
 	return n.preExecuteNormal(ctx, o.Context(), FixedBid(index, input.BidGwei), &input.CandidateInput, request)

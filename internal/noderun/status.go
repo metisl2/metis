@@ -66,6 +66,8 @@ type localStatus struct {
 	StateScheme      string
 	Retention        historySettings
 	History          historyProgress
+	HistoryWitness   *metisnode.HistoryProgress `json:",omitempty"`
+	HistoryDiskDelta int64
 	Ranges           metisnode.HistoryRanges
 	RangesAtH        uint64
 	ProgressObserved time.Time         `json:",omitzero"`
@@ -100,8 +102,15 @@ func (s *service) nodeStatus(w http.ResponseWriter, _ *http.Request) {
 	}
 	s.statusMu.RLock()
 	out.History, out.syncProgress, out.ProgressObserved = s.historyStatus, s.progress, s.progressAt
+	out.HistoryDiskDelta = s.lastHistoryDiskDelta
 	production := s.production
 	s.statusMu.RUnlock()
+	if p, err := view.HistoryProgress(); err != nil {
+		out.History.HistoryWaiting = err.Error()
+	} else if p.Through != 0 {
+		out.HistoryWitness = &p
+		out.Ranges.HistoryPrunedThrough = p.Through
+	}
 	if out.State == "" {
 		out.State, out.Reason = waitingSource, "waiting for initial synchronization"
 	}

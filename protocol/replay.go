@@ -16,6 +16,28 @@ type ReplayRecord struct {
 	Header        ResultHeader
 }
 
+// CheckIdentity binds the duplicated fields of an unsigned record to its
+// archive height. The caller authenticates the network and full parent Head.
+func (r *ReplayRecord) CheckIdentity(height uint64) error {
+	c, h := r.BuildContext(), r.Header
+	if height == 0 || h.Height != height || c.Height != height || c.Parent.H != height-1 ||
+		h.NetworkInstanceID != c.NetworkInstanceID || h.ParentID != c.Parent.BlockID || h.ExecutionTime != c.ExecutionTime {
+		return errors.New("replay identity differs from height or build context")
+	}
+	return nil
+}
+
+// Publication derives the History obligation separately from AuthList.
+// CL-only results authenticate the candidate but leave Published unchanged.
+func (r *ReplayRecord) Publication(parent common.Hash) (update bool, published common.Hash) {
+	plan := r.BuildContext().PublicationPlan
+	published = parent
+	if CommitResult(r.Header.Kind) == Normal {
+		published = plan
+	}
+	return plan != parent, published
+}
+
 // EqualInputs compares canonical history bytes across storage and wire representations.
 // A nil record equals only another nil record. Oversized inputs and
 // noncanonical decision evidence never compare equal.

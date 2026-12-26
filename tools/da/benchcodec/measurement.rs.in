@@ -1,0 +1,99 @@
+use alloy_primitives::B256;
+use metis_da_blob::{
+    BLOB_BYTES,
+    manifest::{BatchManifest, MAX_BATCH_BYTES, ReplayAccumulator, visit_proven_stream},
+};
+use metis_protocol::{ProtocolVersion, ReplaySchedule, Schedule, normal::ReplayInputs};
+use std::{fs, hint::black_box, path::PathBuf, time::Instant};
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct Prepared {
+    #[serde(rename = "ID")]
+    id: B256,
+    parent: Parent,
+    manifest: BatchManifest,
+    blob_versioned_hashes: Vec<B256>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct Parent {
+    consensus_root: B256,
+}
+
+#[test]
+fn measure_codec() -> anyhow::Result<()> {
+    let dir = PathBuf::from(std::env::var("OUTPUT")?);
+    let mut csv = String::from("sample,round,frameNs,visitNs,canonicalFoldNs,fullNs,kzgNs\n");
+    let plan = Schedule::new(ProtocolVersion::V1, 0, vec![])?;
+    let fixture: serde_json::Value =
+        serde_json::from_slice(&fs::read(dir.join("settlement-config.json"))?)?;
+    let prefix = serde_json::from_value(fixture["prefixes"][0]["scheduleCommitment"].clone())?;
+    for row in fs::read_to_string(dir.join("measure.csv"))?.lines().skip(1) {
+        let mut fields = row.split(',');
+        let name = format!(
+            "{}-{}-{}",
+            fields.next().unwrap(),
+            fields.next().unwrap(),
+            fields.next().unwrap().parse::<u64>()? - 1
+        );
+        let file = |ext| fs::read(dir.join(format!("{name}.{ext}")));
+        let p: Prepared = serde_json::from_slice(&file("json")?)?;
+        let schedule = ReplaySchedule::from_witness(
+            p.manifest.network_instance_id,
+            ProtocolVersion::V1,
+            prefix,
+            &plan,
+        )?;
+        let packed = file("blobs")?;
+        let (blobs, rest) = packed.as_chunks::<BLOB_BYTES>();
+        assert!(rest.is_empty());
+        let s = file("stream")?;
+        let n = u32::from_le_bytes(s[..4].try_into()?) as usize;
+        let opening = load_opening(p.parent.consensus_root);
+        let mut records = Vec::new();
+        visit(&s, &opening, |r| {
+            records.push(r);
+            Ok(())
+        })?;
+        for round in 0..6 {
+            let start = Instant::now();
+            let mut segments = &s[4..4 + n];
+            while !segments.is_empty() {
+                let len = u64::from_le_bytes(segments[14..22].try_into()?) as usize;
+                black_box(decode_segment(&segments[..22 + len], 16 << 20)?);
+                segments = &segments[22 + len..];
+            }
+            let frame = start.elapsed().as_nanos();
+            let start = Instant::now();
+            visit(&s, &opening, |r| {
+                black_box(r);
+                Ok(())
+            })?;
+            let visit = start.elapsed().as_nanos();
+            let start = Instant::now();
+            let mut fold = ReplayAccumulator::new(&p.manifest)?;
+            for r in &records {
+                fold.push_replay(r)?;
+            }
+            fold.finish()?;
+            let canonical = start.elapsed().as_nanos();
+            let start = Instant::now();
+            bind(&p, schedule, blobs, &opening)?;
+            let full = start.elapsed().as_nanos();
+            let start = Instant::now();
+            for (blob, hash) in blobs.iter().zip(&p.blob_versioned_hashes) {
+                assert_eq!(metis_da_blob::blob_versioned_hash(blob)?, *hash);
+            }
+            let kzg = start.elapsed().as_nanos();
+            if round != 0 {
+                csv.push_str(&format!(
+                    "{name},{round},{frame},{visit},{canonical},{full},{kzg}\n"
+                ));
+            }
+        }
+    }
+    fs::write(dir.join("rust.csv"), csv)?;
+    Ok(())
+}

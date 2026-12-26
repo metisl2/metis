@@ -16,6 +16,7 @@ import (
 
 	"github.com/metisl2/metis/da"
 	"github.com/metisl2/metis/genesis"
+	"github.com/metisl2/metis/internal/testda"
 	"github.com/metisl2/metis/protocol"
 )
 
@@ -63,7 +64,7 @@ func TestBacklogSettlementVector(t *testing.T) {
 	}
 	parent := first.Open.Parent
 	for _, end := range []uint64{1, 2, 5} {
-		p, err := store.Collect(t.Context(), parent, da.SettlementTarget{Instance: crypto.Keccak256Hash([]byte("instance"))}, schedule, da.CollectionPolicy{Through: end, MaxWait: time.Minute, Compress: false}, func(_ context.Context, h uint64) ([]byte, error) { return history.Steps[h-1].Record, nil })
+		p, err := store.Collect(t.Context(), parent, da.SettlementTarget{Instance: crypto.Keccak256Hash([]byte("instance"))}, schedule, da.CollectionPolicy{Opening: testda.PublishedOpening, Through: end, MaxWait: time.Minute, Compress: false}, func(_ context.Context, h uint64) ([]byte, error) { return history.Steps[h-1].Record, nil })
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -91,8 +92,11 @@ func TestBacklogSettlementVector(t *testing.T) {
 		t.Fatal(err)
 	}
 	body = append(body, '\n')
-	const path = "spec/testvectors/da/backlog-ranges.json"
-	if os.Getenv("METIS_EXPORT_BACKLOG_VECTOR") == "1" {
+	path := "spec/testvectors/da/backlog-ranges.json"
+	if output := os.Getenv("METIS_EXPORT_BACKLOG_VECTOR"); output != "" {
+		if output != "1" {
+			path = output
+		}
 		if err = os.WriteFile(path, body, 0644); err != nil {
 			t.Fatal(err)
 		}

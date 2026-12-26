@@ -22,7 +22,7 @@ import (
 	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/jsonfile"
-	"github.com/metisl2/metis/internal/l1sync"
+	"github.com/metisl2/metis/internal/publication"
 	"github.com/metisl2/metis/internal/testkeys"
 	"github.com/metisl2/metis/l1source"
 	metisnode "github.com/metisl2/metis/node"
@@ -317,7 +317,7 @@ func TestBridgeSnapshotContinuation(t *testing.T) {
 	if err = n.ReplayDirectory(t.Context(), filepath.Join(work, "history"), tip.H, nil); err != nil || n.Head() != tip {
 		t.Fatal("post-snapshot replay", err)
 	}
-	proof, err := jsonfile.Read[l1sync.SettlementPublication](filepath.Join(work, "bridge-replay-publication.json"))
+	proof, err := jsonfile.Read[publication.Settlement](filepath.Join(work, "bridge-replay-publication.json"))
 	if err != nil {
 		t.Fatal(err)
 	}

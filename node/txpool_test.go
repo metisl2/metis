@@ -714,9 +714,7 @@ func TestPoolBidCandidateLimits(t *testing.T) {
 					rawdb.WriteHeader(n.el, genesis)
 					n.head.ExecutionHash = genesis.Hash()
 					rawdb.WriteCanonicalHash(n.el, n.head.ExecutionHash, n.head.E)
-					if err := n.publishInstalledView(); err != nil {
-						t.Fatal(err)
-					}
+					publishSyntheticParent(t, n)
 				}
 			}
 			if tc.targetBytes != 0 {

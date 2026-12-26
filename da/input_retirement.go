@@ -3,7 +3,6 @@ package da
 import (
 	"bytes"
 	"context"
-	"encoding/binary"
 	"errors"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -19,29 +18,27 @@ const releasedInputPrefix byte = 'x'
 
 var ErrPreparedInputReleased = errors.New("prepared signing witness retired")
 
-func (a *Archive) inputOwners(p Prepared) (map[string]bool, error) {
+func (a *Archive) checkWitnessOpen(id common.Hash) error {
+	closed, err := a.db.Has(objectKey(releasedInputPrefix, id))
+	if err != nil {
+		return err
+	}
+	if closed {
+		return ErrPreparedInputReleased
+	}
+	return nil
+}
+
+func (a *Archive) inputOwners(id common.Hash) (map[string]bool, error) {
 	owners := make(map[string]bool)
-	prefix := objectKey(inputOwnerPrefix, p.ID)
+	prefix := objectKey(inputOwnerPrefix, id)
 	it := a.db.NewIterator(prefix, nil)
+	defer it.Release()
 	for it.Next() {
 		if len(it.Value()) != 0 && len(it.Value()) != common.HashLength {
-			it.Release()
 			return nil, errUnusableArtifact
 		}
 		owners[string(it.Key()[len(prefix):])] = len(it.Value()) == 0
-	}
-	err := it.Error()
-	it.Release()
-	if err != nil || len(owners) > 0 {
-		return owners, err
-	}
-	// Older freezes recorded only the latest selection for each target and
-	// start. A superseded selection may still own the older batch.
-	prefix = binary.BigEndian.AppendUint64([]byte{'t'}, p.Manifest.StartHeight)
-	it = a.db.NewIterator(prefix, nil)
-	defer it.Release()
-	for it.Next() {
-		owners[string(it.Key()[len(prefix):])] = true
 	}
 	return owners, it.Error()
 }
@@ -64,7 +61,7 @@ func (a *Archive) selectPreparedTask(p Prepared, target SettlementTarget, select
 	}
 	tx := a.db.NewBatch()
 	defer tx.Close()
-	if err := a.retainTask(tx, p, target, true); err != nil {
+	if err := retainTask(tx, p, target); err != nil {
 		return err
 	}
 	if a.handoffErr = tx.Write(); a.handoffErr != nil {
@@ -74,25 +71,8 @@ func (a *Archive) selectPreparedTask(p Prepared, target SettlementTarget, select
 	return a.handoffErr
 }
 
-func (a *Archive) retainTask(tx ethdb.Batch, p Prepared, target SettlementTarget, existing bool) error {
-	prefix := objectKey(inputOwnerPrefix, p.ID)
-	if existing {
-		owners, err := a.inputOwners(p)
-		if err != nil {
-			return err
-		}
-		for owner, active := range owners {
-			if active {
-				if err := tx.Put(append(bytes.Clone(prefix), owner...), nil); err != nil {
-					return err
-				}
-			}
-		}
-	}
-	if err := tx.Put(append(prefix, target.Key()...), nil); err != nil {
-		return err
-	}
-	if err := tx.Delete(objectKey(releasedInputPrefix, p.ID)); err != nil {
+func retainTask(tx ethdb.Batch, p Prepared, target SettlementTarget) error {
+	if err := tx.Put(append(objectKey(inputOwnerPrefix, p.ID), target.Key()...), nil); err != nil {
 		return err
 	}
 	return tx.Put(taskSlot(p.Manifest.StartHeight, target), p.ID[:])
@@ -117,7 +97,7 @@ func (a *Archive) ReleasePreparedSignatures(ctx context.Context, id common.Hash,
 	if accepted == (common.Hash{}) || len(s) == 0 || s.Last().NetworkInstanceID != p.Manifest.NetworkInstanceID || p.Manifest.EndHeight > s.Last().EndHeight {
 		return errors.New("prepared range outside recovered finalized prefix")
 	}
-	owners, err := a.inputOwners(p)
+	owners, err := a.inputOwners(p.ID)
 	if err != nil {
 		return err
 	}
@@ -145,17 +125,14 @@ func (a *Archive) ReleasePreparedSignatures(ctx context.Context, id common.Hash,
 	}
 	tx := a.db.NewBatch()
 	defer tx.Close()
+	if err := tx.Put(append(objectKey(inputOwnerPrefix, id), target.Key()...), accepted[:]); err != nil {
+		return err
+	}
 	other := false
 	for owner, open := range owners {
-		key := append(objectKey(inputOwnerPrefix, id), owner...)
-		if owner == target.Key() {
-			err = tx.Put(key, accepted[:])
-		} else if open {
+		if open && owner != target.Key() {
 			other = true
-			err = tx.Put(key, nil)
-		}
-		if err != nil {
-			return err
+			break
 		}
 	}
 	if !other {
@@ -183,6 +160,7 @@ func (a *Archive) compactInputObjects() error { return a.db.Compact([]byte{'o'},
 
 func (a *Archive) matchedWitnessObjects(ctx context.Context, p Prepared, installed func(uint64) (protocol.ReplayRecord, error)) (map[common.Hash]bool, error) {
 	candidates := make(map[common.Hash]bool)
+	sum := p.Manifest.InitialReplayCommitment()
 	for h := p.Manifest.StartHeight; ; h++ {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -207,10 +185,24 @@ func (a *Archive) matchedWitnessObjects(ctx context.Context, p Prepared, install
 		if err != nil || len(ref) != common.HashLength {
 			return nil, errors.Join(err, errUnusableArtifact)
 		}
-		candidates[common.Hash(ref)] = true
+		// Only reclaim a signing object bound to this exact finalized replay.
+		id := common.Hash(ref)
+		sidecar, err := a.readInputObject(SignatureInput, id)
+		if err != nil {
+			return nil, err
+		}
+		hash, err := protocol.ReplayRecordHash(h, raw)
+		if err != nil || !matchesSidecar(sidecar, hash, r.SignatureCount()) {
+			return nil, errUnusableArtifact
+		}
+		sum = appendReplayHash(sum, hash)
+		candidates[id] = true
 		if h == p.Manifest.EndHeight {
 			break
 		}
+	}
+	if sum != p.Manifest.ReplayCommitment {
+		return nil, errUnusableArtifact
 	}
 	return candidates, nil
 }
@@ -277,24 +269,22 @@ func (a *Archive) SetPreparedWitnessPin(id, owner common.Hash, hold bool) error 
 		return err
 	}
 	if hold {
-		closed, err := a.db.Has(objectKey(releasedInputPrefix, id))
-		if err != nil {
-			return err
-		}
-		if closed {
-			return ErrPreparedInputReleased
-		}
+		sum := p.Manifest.InitialReplayCommitment()
 		for h := p.Manifest.StartHeight; ; h++ {
-			ref, err := a.readInputKey(proverInputRef(id, h, SignatureInput))
-			if err != nil || len(ref) != common.HashLength {
-				return errors.Join(err, errUnusableArtifact)
-			}
-			if _, err := a.readInputObject(SignatureInput, common.Hash(ref)); err != nil {
+			r, err := a.pinnedReplay(id, h)
+			if err != nil {
 				return err
 			}
+			if _, err := a.pinnedWitness(id, SignatureInput, r); err != nil {
+				return err
+			}
+			sum = appendReplayHash(sum, r.hash)
 			if h == p.Manifest.EndHeight {
 				break
 			}
+		}
+		if sum != p.Manifest.ReplayCommitment {
+			return errUnusableArtifact
 		}
 		if err := a.db.Put(key, nil); err != nil {
 			return err

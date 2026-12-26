@@ -3,6 +3,7 @@ package storage
 import (
 	"bytes"
 	"crypto/mldsa"
+	"encoding/binary"
 	"errors"
 	"testing"
 
@@ -110,9 +111,25 @@ func TestReleaseKeyRevealLastUse(t *testing.T) {
 	db := rawdb.NewMemoryDatabase()
 	defer func() { _ = db.Close() }()
 	network := protocol.NetworkInstanceID{1}
-	ref := protocol.KeyRevealCommitment{Sequence: 1, Algorithm: 1, KeyID: protocol.Hash{3}, PoPCommitment: protocol.Hash{4}}
-	if err := ArchiveKeyRevealPoP(db, network, ref, 9, []byte{1, 2}); err != nil {
+	proof := []byte{1, 2}
+	commitment, err := protocol.KeyRevealPoPCommitment(proof)
+	if err != nil {
 		t.Fatal(err)
+	}
+	ref := protocol.KeyRevealCommitment{Sequence: 1, Algorithm: 1, KeyID: protocol.Hash{3}, PoPCommitment: commitment}
+	for _, h := range []uint64{2, 9} {
+		if err := ArchiveKeyRevealPoP(db, network, ref, h, proof); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want := append([]byte("key-reveal-pop/"), network[:]...)
+	want = binary.LittleEndian.AppendUint64(want, 1)
+	want = binary.LittleEndian.AppendUint16(want, 1)
+	want = append(want, ref.KeyID[:]...)
+	want = append(want, commitment[:]...)
+	stored, err := db.Get(want)
+	if err != nil || !bytes.Equal(stored, append(binary.LittleEndian.AppendUint64(nil, 9), proof...)) {
+		t.Fatal("unexpected physical PoP identity or last use", err)
 	}
 	rows := db.NewBatch()
 	defer rows.Close()
@@ -120,6 +137,13 @@ func TestReleaseKeyRevealLastUse(t *testing.T) {
 		if n, err := ReleaseKeyRevealPoP(db, rows, network, ref, h); err != nil || n != 0 {
 			t.Fatal(n, err)
 		}
+	}
+	if err := rows.Write(); err != nil {
+		t.Fatal(err)
+	}
+	rows.Reset()
+	if got, err := ReadArchivedKeyRevealPoP(db, network, ref, 9); err != nil || !bytes.Equal(got, proof) {
+		t.Fatal("earlier release lost shared opening", err)
 	}
 	other := ref
 	other.PoPCommitment[0]++

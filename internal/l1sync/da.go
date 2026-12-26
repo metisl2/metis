@@ -10,6 +10,7 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 
+	"github.com/metisl2/metis/internal/publication"
 	"github.com/metisl2/metis/internal/telemetry"
 	"github.com/metisl2/metis/l1source"
 )
@@ -56,7 +57,7 @@ func (s *Sync) advanceDA(ctx context.Context, anchor l1source.Anchor, clock func
 	}
 	checked := false
 	if anchor.Number != 0 {
-		target := l1Point{anchor.Number, anchor.Execution}
+		target := publication.Point{Number: anchor.Number, Hash: anchor.Execution}
 		checked = s.scanDA(ctx, start, target, false, clock)
 		now := clock()
 		if local > x.prefix.Head.H && d.stalledSince.IsZero() {
@@ -140,7 +141,7 @@ func (s *Sync) daBase() (uint64, uint64, error) {
 		start = max(start, pub.ExecutionNumber)
 	}
 	if base.H > x.prefix.Head.H {
-		x.prefix.Head, x.prefix.AcceptedID, x.prefix.Proof = base, id, l1Point{}
+		x.prefix.Head, x.prefix.AcceptedID, x.prefix.Proof = base, id, publication.Point{}
 	}
 	return h.Head().H, start, nil
 }
@@ -202,7 +203,11 @@ func (s *Sync) matchCandidate(ctx context.Context, c *daCandidate) (match, wait 
 	if c.Tail == tail {
 		return true, false, nil
 	}
-	match, err = m.MatchPublication(ctx, s.da.schedule, r.InstalledReplay)
+	published, err := h.PublicationRoot(parent)
+	if err != nil {
+		return false, false, errors.Join(err, errors.New("missing installed Batch parent publication"))
+	}
+	match, err = m.MatchPublication(ctx, s.da.schedule, published, r.InstalledReplay)
 	if match {
 		c.Tail = tail
 	}

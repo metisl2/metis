@@ -163,7 +163,8 @@ func (r *frontierReader) walk(leaves []OpenedLeaf, level int) (*node, error) {
 
 // SnapshotProof adds the paths necessary to authenticate the bounded member
 // table and configuration. Dynamic ledger access comes from the actual replay.
-func (s BidState) SnapshotProof(next *BidState) (Frontier, error) {
+// Additional paths are for retained native snapshots only.
+func (s BidState) SnapshotProof(next *BidState, extra ...protocol.Hash) (Frontier, error) {
 	s.Tree.Track()
 	if err := s.RestoreCommitments(); err != nil {
 		return Frontier{}, err
@@ -172,6 +173,12 @@ func (s BidState) SnapshotProof(next *BidState) (Frontier, error) {
 		for p := range next.Tree.access {
 			s.Tree.access[p] = struct{}{}
 		}
+	}
+	for _, path := range extra {
+		s.Tree.touch(path)
+	}
+	if err := s.Tree.Err(); err != nil {
+		return Frontier{}, err
 	}
 	if len(s.Tree.access) > MaxFrontierLeaves {
 		return Frontier{}, errors.New("native transition exceeds leaf budget")

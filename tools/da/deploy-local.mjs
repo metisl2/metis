@@ -139,23 +139,39 @@ writeFileSync(
     CumulativeBudgetWei: parseEther("1"),
   }),
 );
+const identity = {
+  address,
+  genesisHash,
+  outboxDomain,
+  registry,
+  registryCodeHash: c.HistoryRegistry.codeHash,
+  historyInstance: config.historyInstance,
+  instance,
+  network,
+  proxyCodeHash,
+  fromBlock: blockNumber.toString(),
+};
 writeFileSync(
   join(work, "route.json"),
   stringifyProtocolJSON({
     execution: el1,
     beacon: bn1,
-    address,
-    genesisHash,
-    outboxDomain,
-    registry,
-    registryCodeHash: c.HistoryRegistry.codeHash,
+    ...identity,
     registrar: registrar.address,
     registrationBudgetWei: String(parseEther("1")),
     historyVersion: config.historyVersion,
-    historyInstance: config.historyInstance,
-    instance,
-    network,
-    proxyCodeHash,
-    fromBlock: blockNumber.toString(),
   }),
 );
+
+// Pin the development verifier independently of all subsequent publications.
+// Only explicitly tagged test binaries can read this deployment approval.
+const approval = stringifyProtocolJSON({
+  Route: identity,
+  ProtocolVersion: config.initialProtocolVersion,
+  HistoryVersion: config.historyVersion,
+  ProofConfigHash: plan.config.proofConfigHash,
+});
+const pin = join(work, "recovery-approval.json");
+if (existsSync(pin)) {
+  if (readFileSync(pin, "utf8") !== approval) throw Error("changed recovery approval");
+} else writeFileSync(pin, approval, { flag: "wx" });

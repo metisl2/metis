@@ -145,7 +145,8 @@ if [[ $mode != bridge-empty ]]; then
   fi
 fi
 cargo test --locked -p metis-execution-stf --test normal bridge_ranges -- --ignored
-bash tools/da/replay-finalized.sh "$work" "$last" "$work/da-recovered" > "$work/da-recovered.json"
+bash tools/da/replay-finalized.sh "$work" "$last" "$work/da-recovered" \
+  --history "$work/history" > "$work/da-recovered.json"
 cp "$work/$last.verified-publication.json" "$work/bridge-replay-publication.json"
 jq -e --slurpfile head "$work/head.json" --slurpfile accepted "$work/$last.accepted.json" '
   .CommonHead==$head[0] and .TargetAcceptedID==$accepted[0].acceptedID and .Gap==null

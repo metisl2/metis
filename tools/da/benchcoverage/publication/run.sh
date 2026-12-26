@@ -14,8 +14,14 @@ fi
 (cd "$work" && python3 "$script/summarize.py" --inputs)
 mkdir "$work"/{A,C,receipts}
 base=85ea9050772c55380c3045caeab86d2e68bde9d1
-sources=(go.mod go.sum da protocol contracts/contracts contracts/foundry.toml)
-git archive "$base" "${sources[@]}" | tar xf - -C "$work/A"
+sources=(go.mod go.sum contracts/contracts contracts/foundry.toml)
+git archive "$base" "${sources[@]}" da protocol | tar xf - -C "$work/A"
+# Follow the current carrier's local dependencies, including embedded specs.
+# Record the same sources in the input tree that we copy into the build.
+go list -deps -f '{{if and .Module .Module.Main}}{{.Dir}}{{end}}' ./da > "$work/packages"
+while IFS= read -r dir; do
+  sources+=("${dir#"$PWD"/}")
+done < "$work/packages"
 tar cf - "${sources[@]}" | tar xf - -C "$work/C"
 cp "$script/adapter_legacy.go.in" "$work/A/adapter.go"
 cp "$script/adapter.go" "$work/C/adapter.go"

@@ -2,22 +2,107 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { zstdDecompressSync } from "node:zlib";
 import { decodeFunctionData, encodeFunctionData } from "viem";
 import { blobGroupProof } from "./blob-coverage.mjs";
+import { blobCount, unpackBlob } from "./blob-packing.mjs";
 import { batchID, metadataCommitment, decodeManifest, encodeManifest } from "./manifest.mjs";
 import { parseProtocolJSON } from "./protocol-json.mjs";
 
-for (const name of ["merkle-group", "manifest-abi"]) {
+for (const name of [
+  "merkle-group",
+  "manifest-abi",
+  "compact",
+  "anchor",
+  "settlement-ranges",
+  "state-shards",
+  "statements",
+]) {
   test(`generator reproduces ${name}.json byte for byte`, () => {
     const cwd = new URL("../../spec/testvectors/", import.meta.url);
-    const generated = execFileSync(process.execPath, [`scripts/${name}.mjs`], { cwd });
-    assert.deepEqual(generated, readFileSync(new URL(`da/${name}.json`, cwd)));
+    const expected = readFileSync(new URL(`da/${name}.json`, cwd));
+    const generated = execFileSync(process.execPath, [`scripts/${name}.mjs`], {
+      cwd,
+      maxBuffer: expected.length,
+    });
+    assert.deepEqual(generated, expected);
   });
 }
 
 const vectors = parseProtocolJSON(
   readFileSync(new URL("../../spec/testvectors/da/manifest-abi.json", import.meta.url), "utf8"),
 );
+
+for (const [name, archive] of [
+  ["capacity", "history.tar.gz"],
+  ["maximum", "maximum-recovery-history.tar.gz"],
+]) {
+  test(`proof inputs cover the ordered ${name} carriers`, () => {
+    const root = new URL("../../spec/testvectors/", import.meta.url);
+    const index = JSON.parse(readFileSync(new URL(`da/proof-inputs-${name}.json`, root)));
+    assert.equal(index.Archive, archive);
+    const path = fileURLToPath(new URL(`settlement-capacity/${archive}`, root));
+    const file = (suffix) =>
+      execFileSync("tar", ["-xOzf", path, `${name}.${suffix}`], { maxBuffer: 256 * 131072 });
+    const accepted = JSON.parse(file("accepted.json"));
+    assert.equal(index.AcceptedPublicValues, accepted.publicValues);
+    assert.deepEqual(
+      index.Batches.map((b) => b.ID),
+      accepted.batches,
+    );
+    assert.deepEqual(
+      index.Children.map((c) => c.Kind),
+      [...accepted.batches.flatMap(() => [4, 5, 3]), 6],
+    );
+    const blobs = file("blobs");
+    let pos = 0;
+    for (const batch of index.Batches) {
+      const m = decodeManifest(batch.Manifest);
+      assert.equal(batchID(batch.Manifest), batch.ID);
+      assert.equal(batch.L, Number(m.encodedLength));
+      assert.equal(batch.FirstBlob, pos);
+      const count = blobCount(m.encodedLength);
+      assert.equal(BigInt(batch.Mask), (1n << BigInt(count)) - 1n);
+      const stream = Buffer.concat(
+        Array.from({ length: count }, (_, i) => {
+          const start = (pos + i) * 131072;
+          return unpackBlob(
+            blobs.subarray(start, start + 131072),
+            Math.min(130048, batch.L - i * 130048),
+          );
+        }),
+      );
+      pos += count;
+      const end = 4 + stream.readUInt32LE();
+      const overhead = 4 + stream.length - end;
+      let q = overhead;
+      let r = overhead;
+      let step = 0;
+      for (let offset = 4; offset < end;) {
+        const codec = stream.readUInt16LE(offset);
+        const n = stream.readUInt32LE(offset + 2);
+        const plain = Number(stream.readBigUInt64LE(offset + 6));
+        const length = Number(stream.readBigUInt64LE(offset + 14));
+        offset += 22;
+        const frame = stream.subarray(offset, offset + length);
+        offset += length;
+        assert.ok(offset <= end && (codec === 0 || codec === 1));
+        const body = codec === 0 ? frame : zstdDecompressSync(frame, { maxOutputLength: 16 << 20 });
+        assert.equal(body.length, plain);
+        q += body.length;
+        let cursor = 0;
+        for (let i = 0; i < n; i++) {
+          cursor += 4 + body.readUInt32LE(cursor);
+          r += 4 + batch.Steps[step++].SSZBytes;
+        }
+        assert.equal(cursor, body.length);
+      }
+      assert.deepEqual([q, r, step], [batch.Q, batch.R, batch.Steps.length]);
+    }
+    assert.equal(blobs.length, pos * 131072);
+  });
+}
 
 test("Manifest matches independent ABI, semantic fields and BatchID at full width", () => {
   for (const { name, manifest, abi, metadataCommitment: metadata, batchID: id } of vectors.cases) {

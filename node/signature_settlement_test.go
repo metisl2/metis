@@ -41,7 +41,11 @@ func TestFinalizedSettlementOfSeveralBatches(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		m, _, err := da.BuildBatch([][]byte{raw}, n.image.Schedule)
+		parent, err := n.History().InstalledPublication(h - 1)
+		if err != nil || parent == nil {
+			t.Fatal("missing parent publication", err)
+		}
+		m, _, err := da.BuildBatch([][]byte{raw}, n.image.Schedule, parent.AnchorRoot, n.SourceInput)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -287,7 +291,7 @@ func TestFinalizedSettlementOfSeveralBatches(t *testing.T) {
 			t.Fatal("lost halt or advanced before conflict resolution", err)
 		}
 		for h := uint64(1); h <= head.H; h++ {
-			step, err := conflict.evidenceStep(h)
+			step, err := readEvidenceStep(conflict.cl, h)
 			if err != nil || len(step.Record) == 0 || h == head.H && step.Outbox != box {
 				t.Fatal("lost replay evidence for disputed range", h, err)
 			}

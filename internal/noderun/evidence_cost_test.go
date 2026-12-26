@@ -143,7 +143,11 @@ func serveCostManifest(t *testing.T, sender *service, raw [][]byte, start, end i
 	t.Helper()
 	id := common.Hash{1}
 	schedule := sender.image.Schedule
-	m, _, err := da.BuildBatch(raw[start-1:end], schedule)
+	pub, err := sender.node.History().InstalledPublication(uint64(start - 1))
+	if err != nil || pub == nil {
+		t.Fatal("missing parent publication", err)
+	}
+	m, _, err := da.BuildBatch(raw[start-1:end], schedule, pub.AnchorRoot, sender.node.SourceInput)
 	if err != nil {
 		t.Fatal(err)
 	}

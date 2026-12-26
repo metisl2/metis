@@ -146,6 +146,8 @@ build/metis-node snapshot import checkpoint.json --config full.json \
 build/metis-node run --datadir data/full
 ```
 
+If a Published transition is missing, fetch the proof from a native Archive and save it as `H.history.json` in a directory named by `HISTORY`. Use the consensus height H of that publication. Add `--history "$HISTORY"` to the export command. Export checks the full native chain from Genesis against the expected Published roots. The supplied proofs apply only to this export. With missing or invalid evidence the command fails before writing the snapshot. For a permanent repair, see [native L1 History retention](#native-l1-history-retention).
+
 For [bridge reconciliation](bridge-executor.md#verify-bridge-solvency-at-a-historical-checkpoint), append `--legacy-inventory inventory.json` to the export command. Both output paths must be new. The additional file binds `ExecutionHash` to the exported state and lists `L1Token`, `L2Asset` and integer `Supply` for every distinct inherited ERC20, even without an approved route. For Legacy, compare the frozen Genesis `ControllerCodeHash` and `ApprovedMappings` against the cutover record. A missing approval root field represents the all-zero root. An empty inventory is valid for Fresh. A missing or unreadable inherited representation stops export.
 
 The node accepts records starting at the height after the anchor. If installation is interrupted, restart with the same directory. You can import with either history mode. In archive mode the node retains history from the imported checkpoint onward. Query an Archive with the required coverage for earlier history. [M5.3.10 Acceptance Evidence](../plans/m5.md#archive-replay-and-settlement-tags)
@@ -200,7 +202,36 @@ Maintenance advances one whole Accepted range at a time. Missing even one Blob o
 
 During shutdown the admin connection can close while local compaction is still running. The node waits for that operation before closing its stores. After restart, check the durable pruning height before retrying a disconnected request.
 
-A custodian that needs this node's original material reserves its range through the loopback admin API using `PUT /signature-pins/<owner>/<from>/<to>` with a unique 32-byte owner ID. A successful response means the entire native range is locally available and durably pinned. Release the pin with `DELETE /signature-pins/<owner>` only after fulfilling the duty or verifying the durable handoff. Pins survive restarts. Prepared Submitter batches hold their own content-addressed inputs. Preserve both originals independently whenever a penalty needs two signatures.
+A custodian that needs this node's signed records reserves the range through the loopback admin API using `PUT /signature-pins/<owner>/<from>/<to>` with a unique 32-byte owner ID. A new pin checks local signed records throughout the range and protects them across restarts. It also blocks History retirement in that range. Check availability of execution Witnesses and native UPDATE proofs separately. A pin cannot restore previously released data. Release the pin with `DELETE /signature-pins/<owner>` only after fulfilling the duty or verifying the durable handoff. Prepared Submitter batches hold their own content-addressed inputs. Preserve both originals independently whenever a penalty needs two signatures.
+
+### Native L1 History retention
+
+Keep the default `History.HistoryWitness = 0` until the [production release gates](../release.md#release-gates) pass for your deployment. Zero disables automatic removal, including on existing nodes with the field omitted. Archive mode requires zero and preserves installed native proofs. A Full node can reclaim those proofs while retaining the corresponding Anchor bytes, public keys and replay records.
+
+1. Configure Settlement observation and both [independent DA mounts](#finalized-signature-retention). Each mount must independently restore the full prefix. Include native proofs under `history/` for every legacy range that requires them. A recognized native-only range retains its local proofs. Missing or unapproved evidence blocks maintenance.
+2. For an Observer or Gateway, configure two distinct authorized Archive peers. Verify that they can serve every native UPDATE including unpublished CL-only candidates. Maintain this service after reclamation. Hidden Validator and Sequencer nodes use controlled copies at `native/` under **each** mount. Supply `H.ssz`, `H.witness.rlp` and, on every UPDATE, `H.history.json`. Match the Validator's original retained signed bytes. Keep the exclusive signer journal and all pending duties intact. Hidden nodes continue using their authorized Gateway paths.
+3. Set `History.Mode` to `full`. For initial standalone startup add `--history.l1-witness W`. For an existing stopped Observer edit `History.HistoryWitness` in `network.json`, check the effective settings with `metis-node config check --datadir "$NODE_DIR"`, then restart. For members edit the same field in the member launch configuration. Signing members keep complete CL and EL state. The signature and execution Witness settings remain independent.
+4. Choose W in consensus heights, counting CL-only results. At H105, W=3 allows a whole Accepted-finalized range ending at H102 and defers one ending at H103. Decreasing W requires all checks again. Raising W or setting zero only changes future removal. It leaves earlier progress and released data unchanged.
+5. Inspect the status and query a receipt using the 0x-prefixed BatchCommitment from the matching RangeAccepted event. Set `NODE_ADMIN` as in [Check the running node](#check-the-running-node).
+
+```sh
+build/metis-node status --datadir "$NODE_DIR" |
+  jq '{Retention, Ranges, History, HistoryWitness, HistoryDiskDelta}'
+curl -fsS "$NODE_ADMIN/history-coverage/$BATCH_COMMITMENT"
+```
+
+`Ranges.HistoryPrunedThrough` reports the last completely processed Accepted range. `Preserved` marks a verified native-only range with zero releases. `HistoryWitness.Released` and `Bytes` are cumulative distinct proof objects and logical bytes. `Retained` counts proofs still in use in the last pass. A candidate in `Deferred` awaits another check. If the latest receipt preserves a native-only range, deferred candidates from earlier ranges remain until a later eligible range permits another release. The receipt records the checked domains, native sources and result for that range. A shared proof remains until its last reference is released. Compare the separate signature and execution Witness cursors in `Ranges`. A compaction delta can be positive because other writes continue.
+
+When `History.HistoryWaiting` reports a gap, repair the indicated mount or peer, verify its identity, and make all required Blobs, finality evidence and native bundles available. Keep the peers and failure domains named in the last verified receipt available until a new verified range covers their replacements. Maintenance retries on progress and at 30-second intervals. It rechecks previous archive coverage hourly even after automatic release stops. A safety halt or unresolved signing obligation requires separate reconciliation.
+
+For a delayed observation inside a missing interval, obtain the native proof for the installed UPDATE that covers the slot. Stop the node and place the proof in `$HISTORY/$H.history.json`. Set `SOURCE` to the approved Genesis network directory. Run the following command once per missing height, including any retry whose own link is needed.
+
+```sh
+build/metis-node history restore-source --datadir "$NODE_DIR" --network "$SOURCE" \
+  --height "$H" --history "$HISTORY"
+```
+
+The command verifies the record, historical parent and exact candidate before retaining the proof. Restart the same node and retry the observation or export. For example, restoring a CL-only retry at H3 can confirm an observation between its endpoints. Exporting the original H4 record still requires its own link even when it used the same proof. An unsupported INHERIT supplement or an invalid proof fails. An uncovered interior observation stays unconfirmed. An independently authenticated conflict requires investigation of the recorded safety halt. Restoring proof coverage does not grant signing rights, recreate signatures or reset any cursor.
 
 ### Restarting a retired signer
 
@@ -211,3 +242,7 @@ A restored old Signer Journal cannot establish that it contains the latest unfin
 ### Recovery before automatic state rotation
 
 Each Archive persists a snapshot of the verified registered checkpoint C under `recovery-snapshots/<AcceptedID>.<RegisteredID>.json`. Before reclaiming state, the Full node independently restores C from each Archive and replays to the same pinned Common Head T. It also verifies the retired interval from its preceding recovery baseline through C using each Archive separately. Missing or invalid required data blocks reclamation. The Archives retain these materials after handoff. Confirm actual fault-domain independence and recovery time during release acceptance.
+
+An internal state checkpoint stays in its local database generation. On restart the node checks the registered Accepted endpoint, both state roots, the Outbox, CL Published and the L1Origin projection of Applied. At a consensus-only boundary the latest candidate can differ from both. A rotation preserves the original import boundary and the historical recovery evidence.
+
+For a transferable snapshot, keep the original authenticated snapshot or Genesis and the native L1 proofs of the published chain. An internal checkpoint cannot be distributed as an external snapshot. If export reports a gap, restore and verify the missing native history from an Archive before retrying. An independent DA restore alone supplies neither a native history service nor a transferable snapshot.

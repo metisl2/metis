@@ -2,9 +2,7 @@ package snapshot
 
 import (
 	"bytes"
-	"context"
 	"errors"
-	"fmt"
 	"slices"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -16,49 +14,31 @@ import (
 
 	"github.com/metisl2/metis/execution"
 	"github.com/metisl2/metis/genesis"
-	"github.com/metisl2/metis/l1source/checkpoint"
 	"github.com/metisl2/metis/protocol"
 	"github.com/metisl2/metis/state"
 )
 
-// Export reconstructs the finalized checkpoint from the locally retained history and execution state.
-func (a Archive) Export(ctx context.Context, trust Trust, reg checkpoint.Registration, evidence checkpoint.AcceptedEvidence) (*Snapshot, error) {
-	s := &Snapshot{Registration: reg, Evidence: evidence}
-	accepted, err := s.Accepted(a.Image, trust)
-	if err != nil {
-		return nil, err
-	}
-	h, native, err := a.Replay(ctx, accepted.H)
-	if err != nil {
-		return nil, fmt.Errorf("replay snapshot history to H%d: %w", accepted.H, err)
-	}
-	if accepted.BlockAnchor != h.BlockAnchor() {
-		return nil, errors.New("archive differs from finalized record")
-	}
+// Capture collects the CL state, EL accounts and independent block openings
+// of an authenticated head. The caller supplies the external source chain or
+// retains the local checkpoint's authenticated Published and Applied roots.
+func (s *Snapshot) Capture(a Archive, h protocol.Head, native state.BidState) error {
+	var err error
 	if a.Image.FrozenExecution().OutboxDomain != (common.Hash{}) && h.E != a.Image.Execution.Number {
 		s.OutboxRequests, err = a.History.ExecutionRequests(h.ExecutionHash)
 		if err != nil {
-			return nil, err
+			return err
 		}
 	}
-	record, err := a.History.InstalledReplay(h.H)
-	if err != nil {
-		return nil, err
-	}
-	s.Header = record.Header
 	if err := s.CaptureNative(native); err != nil {
-		return nil, err
+		return err
 	}
 	if err := a.capturePublicKeys(s); err != nil {
-		return nil, err
-	}
-	if err = a.CollectSources(&s.Base, h.H); err != nil {
-		return nil, err
+		return err
 	}
 	header := a.History.GetHeader(h.ExecutionHash, h.E)
 	for range blockHashWindow {
 		if header == nil {
-			return nil, errors.New("missing BLOCKHASH ancestor")
+			return errors.New("missing BLOCKHASH ancestor")
 		}
 		s.Headers = append(s.Headers, header)
 		if header.Number.Uint64() == a.Image.Execution.Number {
@@ -68,14 +48,14 @@ func (a Archive) Export(ctx context.Context, trust Trust, reg checkpoint.Registr
 	}
 	body := rawdb.ReadBody(a.Execution, h.ExecutionHash, h.E)
 	if body == nil {
-		return nil, errors.New("missing snapshot execution body")
+		return errors.New("missing snapshot execution body")
 	}
 	s.Body, err = rlp.EncodeToBytes(body)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	s.Accounts, err = execution.ExportState(a.Execution, a.Trie, h.ExecutionRoot)
-	return s, err
+	return err
 }
 
 func (a Archive) capturePublicKeys(s *Snapshot) error {
@@ -114,15 +94,12 @@ func (a Archive) capturePublicKeys(s *Snapshot) error {
 type Archive struct {
 	Image   *genesis.Image
 	History interface {
-		InstalledReplay(uint64) (protocol.ReplayRecord, error)
 		PublicKey(protocol.KeyRecord) ([]byte, error)
 		ExecutionRequests(common.Hash) ([][]byte, error)
 		GetHeader(common.Hash, uint64) *types.Header
 	}
-	Execution      ethdb.Database
-	Trie           *triedb.Database
-	Replay         func(context.Context, uint64) (protocol.Head, state.BidState, error)
-	CollectSources func(*Base, uint64) error
+	Execution ethdb.Database
+	Trie      *triedb.Database
 }
 
 const blockHashWindow = 256

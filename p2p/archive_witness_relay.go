@@ -6,6 +6,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/ethereum/go-ethereum/common/lru"
 	"github.com/libp2p/go-libp2p/core/peer"
 
 	"github.com/metisl2/metis/protocol"
@@ -80,7 +81,12 @@ func (h *Host) FetchRelayedBundle(ctx context.Context, gateway peer.ID, height u
 // Archive via its regular history service. Relayed requests cannot be relayed again.
 func (h *Host) ServeArchiveWitnessRelay(ctx context.Context, sources func(uint64) []peer.ID, connect func(context.Context, peer.ID) error) {
 	var forwarding sync.Mutex
-	h.handle(ctx, archiveWitnessRelay, func(ctx context.Context, _ peer.ID, raw []byte) ([]byte, error) {
+	type transfer struct {
+		requester peer.ID
+		height    uint64
+	}
+	recent := lru.NewCache[transfer, peer.ID](backgroundStreams)
+	h.handle(ctx, archiveWitnessRelay, func(ctx context.Context, requester peer.ID, raw []byte) ([]byte, error) {
 		var q archiveWitnessRequest
 		if err := Decode(raw, &q); err != nil {
 			return nil, err
@@ -94,7 +100,22 @@ func (h *Host) ServeArchiveWitnessRelay(ctx context.Context, sources func(uint64
 			return nil, errBackgroundBusy
 		}
 		defer forwarding.Unlock()
-		for _, id := range sources(height) {
+		// Only the receiver can tell whether a decoded base carries the
+		// required UPDATE source. On a repeated base request try the other
+		// verified Archive first. A chunk always names its original content
+		// and is checked against that manifest regardless of the serving peer.
+		archives := sources(height)
+		start := 0
+		key := transfer{requester, height}
+		if lastArchive, ok := recent.Get(key); len(archives) == 2 && ok {
+			if q.Kind == relayBundleManifest && archives[0] == lastArchive {
+				start = 1
+			} else if q.Kind != relayBundleManifest && archives[1] == lastArchive {
+				start = 1
+			}
+		}
+		for i := range archives {
+			id := archives[(start+i)%len(archives)]
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
@@ -106,6 +127,9 @@ func (h *Host) ServeArchiveWitnessRelay(ctx context.Context, sources func(uint64
 			response, err := h.Call(attempt, id, m, q.Request)
 			cancel()
 			if err == nil {
+				if q.Kind == relayBundleManifest {
+					recent.Add(key, id)
+				}
 				return response, nil
 			}
 		}

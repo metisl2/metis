@@ -11,6 +11,7 @@ import (
 	"github.com/metisl2/metis/internal/cli"
 	"github.com/metisl2/metis/internal/dastore"
 	"github.com/metisl2/metis/internal/l1sync"
+	"github.com/metisl2/metis/internal/publication"
 	"github.com/metisl2/metis/internal/replay"
 	"github.com/metisl2/metis/l1source"
 	"github.com/metisl2/metis/protocol"
@@ -55,7 +56,7 @@ func safeReplayCommand() *cobra.Command {
 			}
 		}
 		var head protocol.Head
-		view, err := l1sync.WithSafePublications(ctx, image, *route, *references, *through, id, func(batches []l1sync.SettlementPublication) error {
+		view, err := l1sync.WithSafePublications(ctx, image, *route, *references, *through, id, func(batches []publication.Settlement) error {
 			head, err = replay.Safe(ctx, image, *history, batches, sources)
 			return err
 		})

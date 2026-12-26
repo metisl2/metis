@@ -70,7 +70,7 @@ func TestRunConfig(t *testing.T) {
 		"Dir": "file-node", "Network": "approved", "Listen": "/ip4/127.0.0.1/udp/0/quic-v1",
 		"Seeds": ["` + seed(first) + `"], "Archives": ["` + first + `"], "ReplayWitnessBytes": 8192, "L1References": "file-pairs.json",
 		"sequencer": {"bid_updates_gwei": []},
-		"History": {"Witness": 0, "Logs": 50, "DisableLogs": true, "SignatureArchives": []}
+		"History": {"Witness": 0, "HistoryWitness":19, "Logs": 50, "DisableLogs": true, "SignatureArchives": []}
 	}`
 	config := filepath.Join(configs, "node.json")
 	if err := os.WriteFile(config, []byte(input), 0600); err != nil {
@@ -79,18 +79,18 @@ func TestRunConfig(t *testing.T) {
 	for _, tc := range []struct {
 		name, dir, mode, source, pairs string
 		flags, seeds, archives         []string
-		logs                           uint64
+		logs, historyWindow            uint64
 		disableLogs                    bool
 	}{
 		{
 			name: "JSON only", dir: "file-node", mode: "full", source: "approved", pairs: "file-pairs.json",
-			seeds: []string{seed(first)}, archives: []string{first}, logs: 50, disableLogs: true,
+			seeds: []string{seed(first)}, archives: []string{first}, logs: 50, historyWindow: 19, disableLogs: true,
 		},
 		{
 			name: "explicit flags override JSON", dir: "flag-node", mode: "archive", source: "override", pairs: "cli-pairs.json",
 			flags: []string{
 				"--datadir", "flag-node", "--history.mode", "archive", "--network", "override", "--history.logs=0",
-				"--history.logs.disable=false", "--l1-references", "cli-pairs.json", "--seed", seed(third), "--seed", seed(second),
+				"--history.logs.disable=false", "--history.l1-witness=0", "--l1-references", "cli-pairs.json", "--seed", seed(third), "--seed", seed(second),
 				"--archive-peer", third, "--archive-peer", second,
 			},
 			seeds: []string{seed(third), seed(second)}, archives: []string{third, second},
@@ -130,7 +130,7 @@ func TestRunConfig(t *testing.T) {
 			}
 			history := cfg.History
 			if history.Logs == nil || *history.Logs != tc.logs || history.DisableLogs != tc.disableLogs ||
-				history.Witness == nil || *history.Witness != 0 || history.CLState != nil || history.State != nil {
+				history.Witness == nil || *history.Witness != 0 || history.HistoryWitness == nil || *history.HistoryWitness != tc.historyWindow || history.CLState != nil || history.State != nil {
 				t.Fatalf("unexpected persisted retention settings: %s", raw)
 			}
 			keyPath := filepath.Join(work, tc.dir, "peer.key")
@@ -185,6 +185,8 @@ func TestRunRejectsInvalidConfigBeforeCreatingDirectory(t *testing.T) {
 		{"unknown field", `{"Archive": []}`, `unknown field "Archive"`},
 		{"removed role", `{"Role":"archive"}`, `unknown field "Role"`},
 		{"unknown nested field", `{"History": {"Windwo": 0}}`, `unknown field "Windwo"`},
+		{"archive history witness", `{"History":{"Mode":"archive","HistoryWitness":1}}`, "requires full Witness and state retention"},
+		{"invalid history witness", `{"History":{"HistoryWitness":-1}}`, "cannot unmarshal number"},
 		{"invalid type", `{"History": {"Witness": "0"}}`, "cannot unmarshal string"},
 		{"extra value", `{} {}`, "expected a single JSON object"},
 		{"null", `null`, "expected a JSON object"},
@@ -336,7 +338,7 @@ func TestConfigCheck(t *testing.T) {
 	if err := os.WriteFile(references, []byte(pairs), 0600); err != nil {
 		t.Fatal(err)
 	}
-	flags := []string{"--config", file, "--http", "--http.api=eth,metis", "--history.witness=13", "--l1-references", references, "--announce=/dns4/node.example/udp/4100/quic-v1"}
+	flags := []string{"--config", file, "--http", "--http.api=eth,metis", "--history.witness=13", "--history.l1-witness=27", "--l1-references", references, "--announce=/dns4/node.example/udp/4100/quic-v1"}
 	dataOut, err := check(flags...)
 	if err != nil {
 		t.Fatal(err)
@@ -346,8 +348,8 @@ func TestConfigCheck(t *testing.T) {
 		Announce                                          string
 		Dependencies                                      struct{ L1References bool }
 		History                                           struct {
-			Mode                    string
-			Witness, CLState, State uint64
+			Mode                                    string
+			Witness, HistoryWitness, CLState, State uint64
 		}
 		RPC struct {
 			HTTP, WS       []string
@@ -355,7 +357,7 @@ func TestConfigCheck(t *testing.T) {
 		}
 	}
 	if err := json.Unmarshal(dataOut, &result); err != nil || result.Role != "observer" || result.SyncMode != "public" || len(result.NetworkInstanceID) != 66 || len(result.GenesisBlockID) != 66 ||
-		result.History.Mode != "full" || result.History.Witness != 13 || result.History.CLState != 2048 || result.History.State != 1024 ||
+		result.History.Mode != "full" || result.History.Witness != 13 || result.History.HistoryWitness != 27 || result.History.CLState != 2048 || result.History.State != 1024 ||
 		!slices.Equal(result.RPC.HTTP, []string{"eth", "metis"}) || !slices.Equal(result.RPC.WS, []string{"eth", "net", "web3"}) || !result.RPC.IPC || !result.RPC.KeyReveal {
 		t.Fatalf("effective config %s: %v", dataOut, err)
 	}

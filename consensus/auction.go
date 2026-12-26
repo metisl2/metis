@@ -344,7 +344,7 @@ func (n *Auction) signOpen(ctx context.Context, clock Clock, s *rolesigner.Signe
 		if buildErr != nil {
 			return o, nil, buildErr
 		}
-		o, err = AuctionOpen(c, attempt)
+		o, err = c.AuctionOpen(attempt)
 		if err != nil {
 			return
 		}
@@ -416,7 +416,7 @@ func (n *Auction) Produce(ctx context.Context, clock Clock, validator *rolesigne
 			}
 			return raw, err
 		}
-		o, err := AuctionOpen(c, attempt)
+		o, err := c.AuctionOpen(attempt)
 		if err != nil {
 			return nil, err
 		}
@@ -480,11 +480,7 @@ func (n *Auction) produceAuction(ctx context.Context, clock Clock, validator *ro
 		r.KeyRevealWitnesses = nil
 	}
 	if fault, _ := body.KeyRevealFault(); fault != nil {
-		count := int(fault.Index)
-		if fault.Stage >= protocol.KeyRevealFaultPublicKey {
-			count++
-		}
-		r.KeyRevealWitnesses = r.KeyRevealWitnesses[:count]
+		r.KeyRevealWitnesses = r.KeyRevealWitnesses[:fault.WitnessCount()]
 	}
 	r.Header, err = n.Finalize(&r.Record, native, c, body, stamped)
 	if err != nil {

@@ -26,7 +26,11 @@ func BenchmarkReplayDictionary(b *testing.B) {
 				if err != nil {
 					b.Fatal(err)
 				}
-				added, _, err := keys.additions(r, &replay, v1Schedule.Rules(1).Enrollment)
+				refs, err := replay.KeyRevealAuthStatements()
+				if err != nil {
+					b.Fatal(err)
+				}
+				added, _, err := keys.additions(r, refs, v1Schedule.Rules(1).Enrollment)
 				if err != nil {
 					b.Fatal(err)
 				}
@@ -34,26 +38,23 @@ func BenchmarkReplayDictionary(b *testing.B) {
 				if protocol.CommitResult(r.Header.Kind) == protocol.Normal {
 					obligations += len(r.KeyRevealWitnesses)
 				}
-				raw, err := protocol.MarshalSSZ(&replay)
-				if err != nil {
-					b.Fatal(err)
-				}
+				raw := appendCompact(nil, &replay, 0)
 				var seg segmentEncoder
-				if err := seg.append(raw, codec == "ZSTD"); err != nil {
+				if err := seg.append(raw, nil, codec == "ZSTD"); err != nil {
 					b.Fatal(err)
 				}
 				segments, err = seg.seal(segments)
 				if err != nil {
 					b.Fatal(err)
 				}
-				expanded += len(raw) + segmentRecordExtentBytes
+				expanded += replay.SizeSSZ() + segmentRecordExtentBytes
 			}
 			framed, err := frameProvenSegments(segments, keys)
 			if err != nil {
 				b.Fatal(err)
 			}
 			for b.Loop() {
-				records, got, err := decodeProvenReplay(framed, v1Schedule)
+				records, got, err := decodeProvenReplay(framed, v1Schedule, genesisPublished)
 				if err != nil || len(got) != 14 || len(records) != len(history) {
 					b.Fatal("decoded wrong corpus", err)
 				}

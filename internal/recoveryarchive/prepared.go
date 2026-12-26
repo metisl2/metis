@@ -44,13 +44,11 @@ func ReleasePrepared(ctx context.Context, img *genesis.Image, n *node.Node, a *d
 			pair[i].Root = filepath.Join(filepath.Dir(archives), pair[i].Root)
 		}
 	}
-	covered, err := da.VerifyRecoveryPair(pair, f, func(a da.RecoveryArchive) (da.SettledManifests, error) {
-		return Verify(ctx, img, route, a.Root, f)
-	})
+	recovered, err := VerifyPair(ctx, img, route, pair, f, n.History())
 	if err != nil {
 		return err
 	}
 	authority := img.SourceAuthority()
 	target := da.SettlementTarget{ChainID: authority.Chain.ChainID.String(), GenesisHash: authority.Genesis, Address: dest.Address, Instance: dest.Instance}
-	return a.ReleasePreparedSignatures(ctx, id, target, covered, n.Records().InstalledReplay)
+	return a.ReleasePreparedSignatures(ctx, id, target, recovered.Coverage, n.Records().InstalledReplay)
 }

@@ -29,6 +29,44 @@ type commitSource struct {
 	schedule protocol.Schedule
 }
 
+func (s commitSource) material(ctx context.Context, height uint64, query string, limit int) ([]byte, error) {
+	u := fmt.Sprintf("%s/committed/%d?form=%s", strings.TrimRight(s.url, "/"), height, query)
+	for {
+		raw, err := prepared.ReadObject(ctx, u, limit)
+		if !prepared.TemporarilyUnavailable(err) {
+			return raw, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, context.Cause(ctx)
+		case <-time.After(time.Second):
+		}
+	}
+}
+
+func (s commitSource) opening(ctx context.Context, parent protocol.Head) (genesis.PublishedOpening, error) {
+	var entry struct {
+		Head    protocol.Head
+		Opening genesis.PublishedOpening
+	}
+	// 256 siblings plus a bitmap, hex encoded, and a complete Head.
+	raw, err := s.material(ctx, parent.H, "opening", 32<<10)
+	if err != nil {
+		return genesis.PublishedOpening{}, err
+	}
+	if err = json.Unmarshal(raw, &entry); err != nil {
+		return genesis.PublishedOpening{}, err
+	}
+	if entry.Head != parent {
+		return genesis.PublishedOpening{}, errors.New("opening parent differs from selected commit")
+	}
+	return entry.Opening, nil
+}
+
+func (s commitSource) anchor(ctx context.Context, h uint64, plan common.Hash) ([]byte, error) {
+	return s.material(ctx, h, "anchor&plan="+plan.Hex(), genesis.AnchorSSZBytes)
+}
+
 func (s commitSource) read(ctx context.Context, height uint64) (protocol.Head, []byte, error) {
 	return s.readCommit(ctx, height, false)
 }
@@ -106,13 +144,13 @@ func (s commitSource) verifyGenesis(ctx context.Context, img *genesis.Image) err
 }
 
 func (s commitSource) next(ctx context.Context, height uint64) ([]byte, error) {
-	_, raw, err := s.wait(ctx, height)
+	_, raw, err := s.wait(ctx, height, false)
 	return raw, err
 }
 
-func (s commitSource) wait(ctx context.Context, height uint64) (protocol.Head, []byte, error) {
+func (s commitSource) wait(ctx context.Context, height uint64, headerOnly bool) (protocol.Head, []byte, error) {
 	for {
-		if s.capacity != nil && !s.capacity.space() {
+		if !headerOnly && s.capacity != nil && !s.capacity.space() {
 			select {
 			case <-ctx.Done():
 				return protocol.Head{}, nil, context.Cause(ctx)
@@ -120,7 +158,12 @@ func (s commitSource) wait(ctx context.Context, height uint64) (protocol.Head, [
 				continue
 			}
 		}
-		head, raw, err := s.read(ctx, height)
+		head, raw, err := s.readCommit(ctx, height, headerOnly)
+		// A missing tail allows a shorter collection. An outage says
+		// nothing about the tail, and the signatures may be retired.
+		if headerOnly && errors.Is(err, prepared.ErrObjectNotFound) {
+			return protocol.Head{}, nil, nil
+		}
 		if !prepared.TemporarilyUnavailable(err) {
 			return head, raw, err
 		}
@@ -414,14 +457,13 @@ func collectWhileCurrent(ctx context.Context, a *da.Archive, src commitSource, d
 	poll := time.NewTicker(pollInterval)
 	defer poll.Stop()
 	go watchParent(collecting, stop, watched, changed, target, accepted, routeHead, poll.C)
-	probe := func(ctx context.Context, height uint64) ([]byte, error) {
-		_, raw, err := src.read(ctx, height)
-		if prepared.TemporarilyUnavailable(err) {
-			return nil, nil
-		}
-		return raw, err
+	// Never wait for another target's missing repair material. Only the
+	// selected target or the new collection can wait for signed inputs.
+	probe := func(height uint64) (protocol.Head, error) {
+		tail, _, err := src.wait(collecting, height, true)
+		return tail, err
 	}
-	policy := da.CollectionPolicy{Through: math.MaxUint64, MaxWait: duration, Compress: true, ReadInstalled: probe}
+	policy := da.CollectionPolicy{Opening: src.opening, Anchor: src.anchor, Through: math.MaxUint64, MaxWait: duration, Compress: true, InstalledHead: probe}
 	// An idle read reserves neither disk space nor backlog capacity. Durable records
 	// are read from the Archive, so only the first new input needs admission.
 	paused := errors.New("collection paused")

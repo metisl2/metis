@@ -118,7 +118,7 @@ func (n *View) normalReplayState(ctx context.Context, chain execution.Chain, h *
 }
 
 func (n *View) TraceProjection(parent *types.Header) ([]byte, error) {
-	current, err := n.publicationAt(parent)
+	current, err := n.PublicationRoot(parent)
 	if err != nil {
 		return nil, err
 	}
@@ -140,7 +140,7 @@ func (n *View) ParentProjection(parent *types.Header, current common.Hash, input
 	if older == nil {
 		return nil, errors.New("trace source parent unavailable")
 	}
-	applied, err := n.publicationAt(older)
+	applied, err := n.PublicationRoot(older)
 	if err != nil || current == applied {
 		return nil, err
 	}
@@ -153,7 +153,12 @@ func (n *View) ParentProjection(parent *types.Header, current common.Hash, input
 	return genesis.HistoricalProjection(input, current)
 }
 
-func (n *View) publicationAt(h *types.Header) (common.Hash, error) {
+// PublicationRoot reads the CL Published commitment inherited from an
+// installed execution block. It does not require its Anchor preimage.
+func (n *View) PublicationRoot(h *types.Header) (common.Hash, error) {
+	if h == nil || h.Number == nil {
+		return common.Hash{}, errors.New("missing publication header")
+	}
 	if n.base != nil && h.Hash() == n.base.ExecutionHash {
 		return n.base.Root, nil
 	}
@@ -164,6 +169,9 @@ func (n *View) publicationAt(h *types.Header) (common.Hash, error) {
 	}
 	if h.Number.Uint64() == n.image.Execution.Number {
 		return n.anchorRoot, nil
+	}
+	if h.SlotNumber == nil {
+		return common.Hash{}, errors.New("missing publication height")
 	}
 	r, err := n.InstalledReplay(*h.SlotNumber)
 	if err != nil {

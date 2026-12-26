@@ -319,6 +319,43 @@ Rebuild the checkpoint ID and the protocol and history version combinations with
 
 ### DA packing and settlement fixtures
 
+Codec 1 projects the installed signed record to [compact bytes](design/da-settlement/publication.md#34-compactrecord-da-codec-1) within each Segment. Compare the recovered canonical SSZ to the signed source before comparing identities. Preserve the native history, signature vectors, fee inputs and protocol commitments for fixed endpoints. Use a separate checkout and output directory for candidates. Review the seven production JSON files for changes outside `Batch`, check `reentry.blob.gz` against that same source, and inspect the output paths in [refresh-da.sh](../tools/genesis/refresh-da.sh) before running it. Regenerate derived physical identities only after verifying the input history. Keep the live `accepted-range.json` independent of the local `current-range.json`.
+
+Start with `make contracts-build` and `mkdir -p build`. Generate the reference bytes with `node spec/testvectors/scripts/compact.mjs > build/compact.json`. The generator uses native SSZ offsets, typed tree roots and the signed schedule history. It checks all 15 prefix lengths, 768 and 942 bytes for the two NONE layouts and the three scheduled streams. Check `da/compact.json` before updating `segment/`, `pair/`, `proven-stream.json`, the current and backlog ranges and `scheduled.json`. In `proven-stream.json`, `encodedBytes`, `compactExpandedBytes` and `expandedBytes` are L, Q and R respectively.
+
+Replay a real UPDATE history with `node spec/testvectors/scripts/anchor.mjs | cmp - spec/testvectors/da/anchor.json`. The reference extracts the signed SSZ and calculates all 81 choices of same Segment, new Segment or new Batch. It also emits five invalid NONE streams with consistent frame lengths. Go and Rust must reject them before the first callback. For the unsigned H101–H106 codec example, compare the three `retryStreams` against the six independent SSZ inputs in `retries`. Run `go test -count=1 ./da -run ^TestCompactAnchorRetryBatches$` and `cargo test --locked -p metis-da-blob --lib compact::tests::cross_batch_publication_retries -- --exact`. H103 starts a Batch and carries the same full UPDATE as H101 and H102. H106 starts another Batch with no additional Anchor bytes. The source and Gloas signed archives include separate H2, H3 and H4 copies of the authenticated A → B retry. Inspect each height when replacing the archives. Run `go test -count=1 ./node -run '^TestPublishedOpenings$'` to check each original parent against the full native tree. For a candidate export set `METIS_OPENINGS_EXPORT="$PWD/build/openings"`. The [accepted Genesis](../spec/testvectors/da/accepted-genesis.tar.gz) is the public source package from the deployment that produced the checked Accepted vector. Preserve that association when regenerating the live input. Opening proofs are private inputs to the verifier. Keep their order aligned with `Prepared` when packing settlement fixtures.
+
+Run `go test -count=1 ./storage ./node -run '^Test(ReplayEndpointOverlap|ReplaySourceReferenceWindow|OverlappingRetryCoverage)$'` for out-of-order UPDATEs. The [three-interval fixture](../node/testdata/overlapping-history.tar.gz) contains the public Genesis inputs and three authenticated successors at slots 48, 56 and 64. The test constructs a CL-only interval to slot 64 before publishing slot 48, then retries to slot 56. After releasing all references, only the first proof is restored. It must authenticate an interior observation without creating a published-slot entry. A truncated or incorrectly advanced lookup bound must produce a local error.
+
+For a new capture, select a fresh Gloas network directory as `L1` while both reference pairs are running. Use a new directory for the collector and export. Keep the original fixture to reproduce its exact slots.
+
+```sh
+run=$(mktemp -d build/intervals.XXXXXX)
+go run ./tools/devnet/l1-history --network "$L1/source" --l1-references "$L1/sources.json" \
+  --seed-source-anchor --l1-history-dir "$run/storage" --count 3 --output "$run/export"
+cp "$L1/source"/{authority.json,commitments.json,evidence.json,execution.l2state,manifest.json} "$run/export/"
+```
+
+The development settlement and indexed gates pin a deployment-specific program independently before publishing. Only the isolated binaries compiled with `-tags metis_dev_recovery` read `METIS_RECOVERY_APPROVAL`. The tests recheck the native source history and verify the actual KZG carrier, private openings and state. Omit the tag for ordinary builds. Keep the original native archive for signed and Safe controls.
+
+#### Scheduled replay in both builds
+
+Generate a candidate with `METIS_COMPACT_EXPORT="$PWD/build" go test -count=1 ./node -run '^TestScheduledHubBacklog$'`. Compare `build/scheduled.json` with the three independent streams in `build/compact.json` and check the Manifests, BatchIDs, versioned hashes and prefixes. After review, run the ordinary Go test without the export variable. Run each Rust filter once per build. Require one executed test each time. The default build verifies V1 and observes rejection of unsupported V2. Only the isolated debug build can process all five heights with the synthetic V2/V3 rules.
+
+```sh
+go test -count=1 ./node -run '^TestScheduledHubBacklog$'
+cargo test --locked -p metis-execution-stf --test normal scheduled_hub_backlog -- --exact
+cargo test --locked -p metis-da-blob --test segment scheduled_compact_replay -- --exact
+(
+  export RUSTFLAGS='--cfg metis_test_versions' CARGO_TARGET_DIR="$PWD/build/test-versions"
+  cargo test --locked -p metis-execution-stf --test normal scheduled_hub_backlog -- --exact
+  cargo test --locked -p metis-da-blob --test segment scheduled_compact_replay -- --exact
+  cargo test --locked -p metis-da-blob --test aggregation
+)
+```
+
+#### Packing and commitments
+
 Check [V1 packing](design/da-settlement/publication.md#41-254-bit-blob-packing) against the [shared group](../spec/testvectors/da/blob-packing.json). In a separate checkout of [OP Stack v1.13.2](https://github.com/ethereum-optimism/optimism/blob/v1.13.2/op-service/eth/blob.go), call `eth.Blob.FromData` with 123 zero bytes followed by the 127 decoded `input` bytes. OP adds four header bytes. Compare raw bytes `[128,256)` to `packed` and to the first 128 bytes of Metis `da.Pack(input)`. For a full-Blob differential check, repeat the input and truncate to N bytes. Compare OP's encoding with Metis packing of `0x00 || BE24(N) || data` for N = 1, 27, 28, 59, 60, 91, 92, 123, 124, 126, 127, 128, 130043 and 130044. Only this comparison adds the OP header.
 
 The [State shard generator](../spec/testvectors/scripts/state-shards.mjs) pins the ordered root of the six-record recovery history. When the carrier changes, rebuild the stream from the generator's unsigned records, with one NONE Segment per record and an empty dictionary. To obtain each headerless 130,048-byte payload's encoding independently, zero-extend the last payload and split it after 1,023 groups. Encode each part with OP after 123 zero bytes. Discard the first raw group from both results. Join the next 1,023 groups from the first result and the next group from the second. Compute each full KZG versioned hash and pass the ordered hashes to `blobHashRoot` in [blob-coverage.mjs](../tools/da/blob-coverage.mjs). Update the pinned root, regenerate `state-shards.json` with `node spec/testvectors/scripts/state-shards.mjs` and check it against the signed history with `go test -count=1 ./prover -run '^TestStateShardConnection$'`.
@@ -329,22 +366,60 @@ Generate a candidate with `node spec/testvectors/scripts/statements.mjs > build/
 
 ```sh
 node --test tools/da/*.test.mjs
-for name in merkle-group manifest-abi settlement-ranges statements state-shards; do
+for name in compact merkle-group manifest-abi settlement-ranges state-shards statements; do
   node "spec/testvectors/scripts/$name.mjs" | cmp - "spec/testvectors/da/$name.json" || exit 1
 done
 ```
 
 The `merkle-group` generator independently counts omitted siblings for every legal group in the base and candidate trees. It checks the distribution of proof lengths, per-group changes and the aggregate reduction for every Batch above six Blobs.
 
+Check the publication workload in a new directory. The test builds each signed history, freezes it, checks the intended height span and Blob count, then recovers and compares every record. With no destination it skips. Require all 24 cases, the ordered hashes in each JSON file and the complete Blob sizes.
+
+```sh
+(
+  set -eu
+  inputs=$(mktemp -d "$PWD/build/publication.XXXXXX")
+  METIS_PUBLICATION_INPUTS="$inputs" go test -count=1 -v -timeout=45m ./node -run '^TestPublicationGasInputs$'
+  for n in 1 2 5 6 7 8 11 12 13 18 19 24 25 65 78 79 128 129 133 193 248 249 255 256; do
+    test -s "$inputs/$n.json"
+    test "$(wc -c < "$inputs/$n.blobs")" -eq "$((n * 131072))"
+  done
+)
+```
+
+#### Development deployments
+
 Run `make contracts-build` and start each live gate with a fresh local deployment. Set `RUN` to its `build/settlement.*` directory. Verify the successful receipts, ordered Blob counts, independent `CommonHead` including both roots, `VerifiedThrough`, final `TargetAcceptedID` and empty `Gap` before copying any output. Each deployment has its own identity and checkpoint. Keep private deployment files out of the shared archives.
 
 | Command | Expected final height | Verified run output | Destination under `spec/testvectors/` |
 |---|---:|---|---|
-| `bash tools/da/settlement-live.sh safe` | 5 | `accepted-range.json` from H1–H2, followed by H3–H5 recovery through both the archive and Beacon | `da/accepted-range.json` |
+| `bash tools/da/settlement-live.sh safe` | 5 | H1–H2 acceptance and its public Genesis package, followed by H3–H5 recovery through both the archive and Beacon | `da/accepted-range.json`, `da/accepted-genesis.tar.gz` and regenerated `da/published-openings.json` |
 | `bash tools/da/settlement-live.sh capacity-range 133` | 40 | `capacity-range-history.tar.gz` for 133 + 1 | `settlement-capacity/history.tar.gz` |
 | `bash tools/da/settlement-live.sh capacity-range` | 70 | `capacity-range-history.tar.gz` for 256 + 1 | `settlement-capacity/history-256.tar.gz` |
 | `bash tools/da/settlement-live.sh capacity` | 70 | Separate 256 and 1 Blob acceptances | Local cost and replay evidence only |
 | `bash tools/da/settlement-live.sh maximum-recovery` | 6 | `maximum-recovery-history.tar.gz` with nine final Blobs | `settlement-capacity/maximum-recovery-history.tar.gz` |
+| `bash tools/da/settlement-live.sh history-programs` | 5 | Accept H2 with the native-only development verifier, disable that configuration and accept H5 with the DA recovery verifier. Reopen both archive receipts after restart. | Local only |
+| `bash tools/da/settlement-live.sh snapshot` | 5, then 6 and 8 | Recover H5 from an H2 snapshot and compare the signed and unsigned exports. Verify the next Accepted at H6 and continue native replay to H8 after rotation. | Local only |
+| `bash tools/da/settlement-live.sh bridge` | 18 | Enabled Outbox, two messages, H18/E17 recovery and Rust `bridge_ranges` | Local only |
+
+For each exported pair run `cargo run --locked --quiet -p metis-da-blob --bin verify-da -- "$RUN/$NAME.inputs.json" "$RUN/$NAME.blobs"` with the matching prefix, for example `first`, `next`, `maximum` or `capacity`. Compare the output network, ordered IDs, height and execution-time interval, three commitments and total Blob count to that run's Prepared list and acceptance. Exercise publication and branch replacement separately with `bash tools/da/live-check.sh`, `bash tools/da/indexed-live.sh` and `bash tools/da/settlement-reorg.sh`.
+
+The Safe gate runs `bash tools/da/replay-fault-check.sh "$RUN" next`. To repeat it after shutdown, keep both one-Blob exports, the closed producer, recovered node, Prepared archive, publication evidence and captured History including `2.alternate.history.json`. Run outside the original Compose environment with Docker and the AWS CLI available. Without a Compose project or archive config the script populates a disposable local bucket from the saved Blobs. It uses `inputs export --l1-evidence` with the H5 AcceptedID for both closed nodes. The live gate also compares that output with a direct L1 export.
+
+The snapshot gate runs the same fault check immediately after importing H2. Later rotation tests can advance the original directory. To repeat after shutdown, set `RUN` to the absolute deployment directory and `SNAPSHOT` to its completed `snapshot.*` subdirectory. Import a fresh H2 seed from the saved export. Malformed History must leave an H5 gap, zero published heights and no installed generation. Retrying from the same seed must reach the producer's H5 head.
+
+```sh
+seed=$(mktemp -d "$RUN/seed.XXXXXX")
+jq --arg dir "$seed/full" --arg net "$RUN/source" '.Dir=$dir | .Network=$net' \
+  "$SNAPSHOT/full.json" > "$seed/full.json"
+go run -tags metis_dev_recovery ./cmd/metis-node snapshot import \
+  --route "$RUN/route.json" --config "$seed/full.json" \
+  --history-version "$(jq -er .HistoryVersion "$SNAPSHOT/trust.json")" \
+  --accepted-id "$(jq -er .AcceptedID "$SNAPSHOT/trust.json")" \
+  --checkpoint-id "$(jq -er .RegisteredID "$SNAPSHOT/trust.json")" \
+  "$SNAPSHOT/snapshot.json"
+bash tools/da/replay-fault-check.sh "$RUN" next --snapshot-datadir "$seed/full"
+```
 
 For each Safe and maximum-recovery run, execute `node tools/da/check-publication-export.mjs "$RUN" safe` or `node tools/da/check-publication-export.mjs "$RUN" maximum-recovery` respectively. The check reorders the log selection in a private copy, then changes one input per case. Both exports must reject the old registration wrapper, two-word events, a different group, missing first publication, incorrect ordering and a changed registration, publication or acceptance log index. Keep the original receipts and blocks for independent verification.
 
@@ -352,15 +427,66 @@ Both exporters run the Rust `verify-da` binary through Cargo to check the ordere
 
 Re-export the first range with `node tools/da/export-accepted-range.mjs "$RUN"`. Compare the registered bytes, stream, BatchID, public values, receipt and AcceptedID with that deployment. To reproduce an archive, run `node tools/da/pack-settlement-fixture.mjs "$RUN"` with the same scenario arguments as the live gate. For independent replay, select the [matching Rust test](../crates/execution-stf/README.md#reproduction).
 
+When replacing the Safe vector, export only the five public Genesis files from the same run. Review the archive and the acceptance together, then install both under `spec/testvectors/da/` before regenerating the parent openings.
+
+```sh
+COPYFILE_DISABLE=1 tar -czf "$RUN/accepted-genesis.tar.gz" -C "$RUN/source" \
+  authority.json commitments.json evidence.json execution.l2state manifest.json
+tar -tzf "$RUN/accepted-genesis.tar.gz"
+```
+
+Run `METIS_OPENINGS_EXPORT="$PWD/build/openings" go test -count=1 ./node -run '^TestPublishedOpenings$'`. Review `build/openings/published-openings.json` against the previous parent roots and copy it to `spec/testvectors/da/published-openings.json`. Run `go test -count=1 ./da -run '^TestPackedSettlementBlobs$'` to verify that the new parent consensus root opens the Published value used to recover the first Batch.
+
 Keep a passing deployment-bound archive when its inputs are unchanged. For changed roots, export a complete new signed history. Use a fresh deployment and empty data directories for the entire build, including the node, proof programs and contracts. The protocol version alone cannot distinguish development builds. To roll back, restore the matching build and fixtures together.
 
-Unset `METIS_CAPACITY_RUN`, `METIS_RECOVERY_SETTLEMENT` and `METIS_MAX_RECORD_BLOBS`. After reviewing the four files, run `make check-blob`, `forge test --root contracts --match-contract '^L1SettlementTestVectors$'`, `go test -count=1 ./internal/l1sync ./prover`, `cargo test --locked -p metis-execution-stf --test normal capacity_batch` and `cargo test --locked -p metis-execution-stf --test normal maximum_recovery_settlement`. Use `bash tools/da/settlement-reorg.sh` for the separate branch replacement and restart check.
+Unset `METIS_CAPACITY_RUN`, `METIS_RECOVERY_SETTLEMENT` and `METIS_MAX_RECORD_BLOBS`. After reviewing the deployment fixtures, run `make check-blob`, `forge test --root contracts --match-contract '^L1SettlementTestVectors$'`, `go test -count=1 ./internal/l1sync ./internal/publication ./prover`, `cargo test --locked -p metis-execution-stf --test normal capacity_batch` and `cargo test --locked -p metis-execution-stf --test normal maximum_recovery_settlement`. Use `bash tools/da/settlement-reorg.sh` for the separate branch replacement and restart check.
 
 For a new development proof under a second approved program, supply `--proof-config-hash 0x...` to `node tools/da/accept-local.mjs WORK NAME FORK`. The script checks the enabled route on chain. In `--resume` mode, an existing receipt retains its own key even after disablement.
 
 Use the scenario-specific producers when refreshing the live archives for the wallet, five-process network, operating funds and L1 settlement. [Wallet](plans/m0.md#m05-wallet-transaction-interval-vector) · [Five-process network](plans/m4.md#development-of-the-five-process-core-network) · [Operating funds](plans/m4.md#cost-reconciliation-and-operating-funds) · [L1 capacity settlement](plans/m5.md#single-transaction-settlement-and-resource-bounds) · [L1 maximum recovery settlement](plans/m5.md#independent-publication-and-settlement-of-a-maximum-recovery-round-penalty-block)
 
 Use the [development plan](plans.md) to find milestone acceptance evidence for a height, network identity, or protocol behavior. To set up a devnet for ongoing use, see the [devnet guide](guides/devnet.md).
+
+#### Rebuild native proof inputs
+
+Use the two [fixture indices and archives](design/da-settlement/proof.md#native-delivery-fixtures) from one checkout. Install the locked JS and contract dependencies, then run the following from the root. The tests read only the bundled inputs. Check both Go subtests, both JS inventory cases, the Rust delivery test and all three archive replays. A clean run needs neither a running node nor prover credentials.
+
+```sh
+make contracts-build
+unset METIS_REPLAY_PROOF_INPUTS METIS_CAPACITY_RUN METIS_RECOVERY_SETTLEMENT
+go test -count=1 -v ./prover -run '^Test(ReplayProofInputs|StateShardConnection)$'
+node --test tools/da/manifest.test.mjs
+cargo test --locked -p metis-execution-stf --test delivery --test normal -- archived_proof_inputs capacity_batch maximum_recovery_settlement
+cargo test --locked -p metis-da-blob --test aggregation --test settlement --test segment
+cargo test --locked -p metis-protocol --test signature_batch --test state_shards
+```
+
+To refresh after a reviewed archive change, set `METIS_REPLAY_PROOF_INPUTS` to a new empty directory for `go test -count=1 ./prover -run '^TestReplayProofInputs$'`. Inspect both `proof-inputs-*.json` against the corresponding archive. Check each ordered member, the H39 intermediate state, facts, journals, dependencies and the distinction between accepted and synthetic public values. Copy only reviewed indices into `spec/testvectors/da/`, clear the variable and repeat the checks above. A production run additionally requires the [complete delivery and external checks](guides/da-settlement.md#checking-a-proof-delivery).
+
+#### Measure Codec 1
+
+Use separate checkouts, a fresh output path, Python 3.10 or later with assertions enabled, `/usr/bin/time` and the locked dependencies for each checkout. Build the old contract dependencies in its own checkout if necessary. The [driver](../tools/da/benchcodec/run.py) installs temporary Go and Rust test sources in both trees and removes them after compilation. Keep the original fixtures read-only and both trees idle during the run.
+
+To repeat the measurements in the [historical CSV](plans/m5-codec.csv), pin the driver, both implementations and the original capacity fixture. The driver at `5a8a1d87` reads the baseline's signed inputs. Compare layout and commitment fields separately from machine-dependent timings.
+
+```sh
+mkdir -p build
+git worktree add --detach build/codec-old c8f28ee00e5f6c263c142951562b46632bee1b74
+git worktree add --detach build/codec-compact 5a8a1d87bc53cb3742bf8d81686fdae703d0aae3
+python3 build/codec-compact/tools/da/benchcodec/run.py build/codec-old build/codec-compact build/codec-historical
+python3 build/codec-compact/tools/da/benchcodec/report.py build/codec-historical > build/codec-historical.csv
+```
+
+For a current comparison, keep the same `build/codec-old` checkout and run the commands below. Both versions use the current signed capacity fixture. Run `go test -count=1 ./node -run '^TestPublishedOpenings$'` to check the parent openings at all possible split heights. The historical Rust frame timer includes the legacy record boundary check. The current frame timer covers bounded decompression, with conditional record preflight included in the visit and full timers.
+
+```sh
+python3 tools/da/benchcodec/run.py build/codec-old . build/codec-run
+python3 tools/da/benchcodec/report.py build/codec-run > build/codec.csv
+go test -run '^$' -bench '^(BenchmarkReplayDictionary|BenchmarkPreparedHistory)$' -benchmem -count=5 ./da
+bash tools/da/indexed-backlog.sh
+```
+
+Repeat the last two commands in the baseline checkout. The driver runs each implementation separately in old/new order, first Go, then Rust release. Compare `*.semantic` (signed and canonical bytes, RecordHash, signing statements and roots) and `*.fold` (dictionary and each Replay, Auth and BlockID step) at common endpoints. Use `heights.csv` to compare delivered, wire and SSZ lengths by height after a split. `segments` in [the measured CSV](plans/m5-codec.csv) lists `count:codec:q:e` in order. `tx` counts groups of up to six positions per Batch. `groups` counts occupied 127-byte payload groups. `tail` sums unused payload bytes. All time columns are nanoseconds. `bytes` and `allocs` measure Go allocation deltas including archive reads for the Builder; `heapInUse` samples the heap after construction and reads. Check `go.log` and `rust.log` for whole-process peak resident memory. Use `go tool cover -html=build/codec-run/new/calls.out -o build/calls.html` in the matching tree to inspect the separate one-pass counts. The idle profile checks five appends and one seal across ten probes. See [measurement boundaries and results](plans/m5.md#compact-record-measurements).
 
 ### Publication gas comparison
 

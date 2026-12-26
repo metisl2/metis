@@ -11,8 +11,9 @@ import (
 )
 
 type VerifiedArchive struct {
-	Peer   peer.ID
-	Cursor ArchiveCursor
+	Peer         peer.ID `json:",omitempty"`
+	NativeDomain string  `json:",omitempty"`
+	Cursor       ArchiveCursor
 }
 
 type WitnessPruneProgress struct {
@@ -53,7 +54,8 @@ func (n *Node) PruneVerifiedWitnesses(from, to uint64, progress WitnessPruneProg
 		return fmt.Errorf("cannot prune requested history")
 	}
 	if progress.Genesis != n.image.Commitments.GenesisBlockID ||
-		progress.Archives[0].Peer == "" || progress.Archives[0].Peer == progress.Archives[1].Peer ||
+		progress.Archives[0].Peer == "" || progress.Archives[1].Peer == "" || progress.Archives[0].Peer == progress.Archives[1].Peer ||
+		progress.Archives[0].NativeDomain != "" || progress.Archives[1].NativeDomain != "" ||
 		progress.Archives[0].Cursor.Head.H < to || progress.Archives[1].Cursor.Head.H < to {
 		return fmt.Errorf("both Archives must cover the witness range")
 	}

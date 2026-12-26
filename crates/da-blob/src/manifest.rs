@@ -1,15 +1,15 @@
 //! Manifest identity, ordered Blob KZG commitments and batch-local canonical replay.
-use super::{BLOB_BYTES, CAPACITY, decode_segment, unpack_blob};
-use alloy_primitives::{B256, aliases::U96, keccak256};
+use super::{BLOB_BYTES, CAPACITY, decompress_segment, unpack_blob};
+use alloy_primitives::{B256, Bytes, aliases::U96, keccak256};
 use alloy_sol_types::SolValue;
 use anyhow::{Result, anyhow, ensure};
 use metis_protocol::{
     DACodecVersion, Hash, HeaderRoot, ProtocolVersion, ReplaySchedule, derive_block_id,
-    normal::{ReplayInputs, ReplayRecord},
+    normal::{ReconstructedReplay, ReplayInputs, ReplayRecord},
     proof_artifact::{append_replay_height, initial_replay_commitment},
     signature_batch::{append_auth_height, initial_auth_list_commitment},
 };
-use ssz::{Decode, Encode};
+use ssz::Encode;
 use std::collections::{BTreeMap, BTreeSet};
 use tree_hash::TreeHash;
 
@@ -23,6 +23,30 @@ const DICTIONARY_ENTRY_HEADER_BYTES: usize = 2 + 32 + 4;
 
 /// Batch-local canonical public keys indexed by their network-scoped KeyIDs.
 pub type PublicKeyDictionary<'a> = BTreeMap<[u8; 32], (u16, &'a [u8])>;
+
+/// Private input to one DA proof. No opening is carried by the Blob.
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "PascalCase", deny_unknown_fields)]
+pub struct PublishedOpening {
+    pub parent_published_anchor_root: B256,
+    pub proof: Bytes,
+}
+
+impl PublishedOpening {
+    pub fn verify(&self, network: B256, parent: [u8; 32]) -> Result<()> {
+        ensure!(
+            self.parent_published_anchor_root != B256::ZERO,
+            "missing parent Published root"
+        );
+        metis_protocol::native::verify_published(
+            metis_protocol::NetworkInstanceID(Hash(network.0)),
+            parent,
+            self.parent_published_anchor_root.0,
+            &self.proof,
+        )
+        .map_err(anyhow::Error::msg)
+    }
+}
 
 /// Semantic fields retained by replay, JSON archives and statement checks.
 /// Only the Solidity ABI and BatchID use the packed words below.
@@ -237,6 +261,7 @@ impl BatchManifest {
         &self,
         expected_id: B256,
         carriers: (&[B256], &[[u8; BLOB_BYTES]]),
+        opening: &PublishedOpening,
         max_raw_bytes: usize,
         visit: impl FnMut(ReplayInputs) -> Result<()>,
     ) -> Result<metis_protocol::proof_artifact::AvailabilityStatement> {
@@ -244,6 +269,7 @@ impl BatchManifest {
             ReplaySchedule::client(self.network_instance_id),
             expected_id,
             carriers,
+            opening,
             max_raw_bytes,
             visit,
         )
@@ -256,8 +282,9 @@ impl BatchManifest {
         schedule: ReplaySchedule<'_>,
         expected_id: B256,
         carriers: (&[B256], &[[u8; BLOB_BYTES]]),
+        opening: &PublishedOpening,
         max_raw_bytes: usize,
-        visit: impl FnMut(ReplayInputs) -> Result<()>,
+        mut visit: impl FnMut(ReplayInputs) -> Result<()>,
     ) -> Result<metis_protocol::proof_artifact::AvailabilityStatement> {
         ensure!(self.id() == expected_id, "unexpected batch");
         let (hashes, blobs) = carriers;
@@ -272,9 +299,18 @@ impl BatchManifest {
         }
         visit_stream(
             &stream,
+            BatchParent::Opening(opening),
             max_raw_bytes,
-            |inputs| replay.push_replay(inputs).map(|_| ()),
-            visit,
+            Some(schedule),
+            |row| {
+                replay.push_inputs(
+                    row.inputs(),
+                    &row.inputs().as_ssz_bytes(),
+                    || Ok(row.auth_roots()),
+                    row.block_id().into(),
+                )
+            },
+            |record, _| visit(record),
         )?;
         replay.finish()?;
         Ok(self.statement())
@@ -282,8 +318,12 @@ impl BatchManifest {
 }
 
 /// Frame encoded segments with their exact NORMAL reveal openings. Validate
-/// both byte budgets and the relation between the records and supplied keys.
-pub fn encode_proven_stream(segments: &[u8], keys: &PublicKeyDictionary<'_>) -> Result<Vec<u8>> {
+/// all three byte budgets and the relation between the records and supplied keys.
+pub fn encode_proven_stream(
+    segments: &[u8],
+    keys: &PublicKeyDictionary<'_>,
+    published: B256,
+) -> Result<Vec<u8>> {
     let mut size = STREAM_EXTENT_BYTES + DICTIONARY_COUNT_BYTES;
     ensure!(
         !segments.is_empty() && segments.len() <= MAX_BATCH_BYTES - size,
@@ -311,7 +351,7 @@ pub fn encode_proven_stream(segments: &[u8], keys: &PublicKeyDictionary<'_>) -> 
         stream.extend(u32::try_from(key.len())?.to_le_bytes());
         stream.extend_from_slice(key);
     }
-    visit_proven_stream(&stream, MAX_BATCH_BYTES, |_| Ok(()))?;
+    visit_proven_stream(&stream, published, MAX_BATCH_BYTES, |_, _| Ok(()))?;
     Ok(stream)
 }
 
@@ -319,25 +359,35 @@ pub fn encode_proven_stream(segments: &[u8], keys: &PublicKeyDictionary<'_>) -> 
 /// and use isolated state until the entire stream and its evidence pass.
 pub fn visit_proven_stream(
     stream: &[u8],
+    published: B256,
     max_expanded_bytes: usize,
-    visit: impl FnMut(ReplayInputs) -> Result<()>,
+    visit: impl FnMut(ReplayInputs, Option<&[u8]>) -> Result<()>,
 ) -> Result<PublicKeyDictionary<'_>> {
     visit_stream(
         stream,
+        BatchParent::Installed(published),
         max_expanded_bytes,
-        ReplayInputs::verify_execution_time,
+        None,
+        |_| Ok(()),
         visit,
     )
 }
 
+enum BatchParent<'a> {
+    Installed(B256),
+    Opening(&'a PublishedOpening),
+}
+
 // Verify the Open under the client or Witness schedule before selecting
 // enrollment rules. Expose the record only after checking its dictionary.
-pub(super) fn visit_stream(
-    stream: &[u8],
+fn visit_stream<'s>(
+    stream: &'s [u8],
+    parent: BatchParent<'_>,
     max_expanded_bytes: usize,
-    mut verify_record: impl FnMut(&ReplayInputs) -> Result<()>,
-    mut visit: impl FnMut(ReplayInputs) -> Result<()>,
-) -> Result<PublicKeyDictionary<'_>> {
+    schedule: Option<ReplaySchedule<'_>>,
+    mut verify_record: impl FnMut(&ReconstructedReplay) -> Result<()>,
+    mut visit: impl FnMut(ReplayInputs, Option<&[u8]>) -> Result<()>,
+) -> Result<PublicKeyDictionary<'s>> {
     ensure!(
         (STREAM_EXTENT_BYTES + 1..=MAX_BATCH_BYTES).contains(&stream.len()),
         "invalid Proven Replay stream extent"
@@ -384,7 +434,8 @@ pub(super) fn visit_stream(
     ensure!(rest.is_empty(), "trailing dictionary bytes");
     let mut seen = BTreeSet::new();
     let mut source = None;
-    visit_replay_segments(segments, budget, |inputs: ReplayInputs| {
+    visit_replay_segments(segments, parent, budget, schedule, |row, anchor| {
+        let inputs = row.inputs();
         let identity = (
             inputs.body.context.network_instance_id,
             inputs.body.context.protocol_version,
@@ -393,11 +444,11 @@ pub(super) fn visit_stream(
             source.get_or_insert(identity) == &identity,
             "mixed dictionary source network or version"
         );
-        verify_record(&inputs)?;
+        verify_record(&row)?;
         if inputs.header.kind == 1 {
             let policy =
                 metis_protocol::SignaturePolicy::enrollment(inputs.body.context.protocol_version)?;
-            for (expected_algorithm, id) in inputs.normal_reveal_keys()? {
+            for (expected_algorithm, id) in row.reveal_keys() {
                 let &(algorithm, key) = keys
                     .get(&id)
                     .ok_or_else(|| anyhow!("missing public key dictionary entry"))?;
@@ -419,7 +470,7 @@ pub(super) fn visit_stream(
                 }
             }
         }
-        visit(inputs)
+        visit(row.into_inputs(), anchor)
     })?;
     ensure!(seen.len() == keys.len(), "unreferenced dictionary entry");
     Ok(keys)
@@ -427,9 +478,17 @@ pub(super) fn visit_stream(
 
 fn visit_replay_segments(
     mut segments: &[u8],
+    parent: BatchParent<'_>,
     mut budget: usize,
-    mut visit: impl FnMut(ReplayInputs) -> Result<()>,
+    schedule: Option<ReplaySchedule<'_>>,
+    mut visit: impl FnMut(ReconstructedReplay, Option<&[u8]>) -> Result<()>,
 ) -> Result<()> {
+    let mut published = match parent {
+        BatchParent::Installed(root) => root.0,
+        BatchParent::Opening(opening) => opening.parent_published_anchor_root.0,
+    };
+    let mut remaining = budget;
+    let mut link = None;
     while !segments.is_empty() {
         let header = segments
             .get(..22)
@@ -443,22 +502,32 @@ fn visit_replay_segments(
             .ok_or_else(|| anyhow!("short segment"))?;
         let declared = usize::try_from(u64::from_le_bytes(header[6..14].try_into()?))?;
         ensure!(declared <= budget, "batch raw byte budget exceeded");
-        let raw = decode_segment(segment, MAX_SEGMENT_BYTES)?;
+        let count = u32::from_le_bytes(header[2..6].try_into()?);
+        let raw = decompress_segment(segment, MAX_SEGMENT_BYTES)?;
         budget -= raw.len();
-        let mut records = raw.as_slice();
-        // decode_segment has already checked every record extent and the segment count.
-        while !records.is_empty() {
-            let len = u32::from_le_bytes(records[..4].try_into()?);
-            ensure!(
-                (len as usize) <= metis_protocol::normal::MAX_RECORD_BYTES,
-                "oversized replay record"
-            );
-            let (bytes, rest) = records[4..].split_at(len as usize);
-            let inputs = ReplayInputs::from_ssz_bytes(bytes)
-                .map_err(|e| anyhow!("invalid replay inputs: {e:?}"))?;
-            ensure!(inputs.as_ssz_bytes() == bytes, "noncanonical replay inputs");
-            visit(inputs)?;
-            records = rest;
+        let checked = super::compact::preflight(&raw, count, published, MAX_SEGMENT_BYTES)?;
+        remaining = remaining
+            .checked_sub(checked.expanded)
+            .ok_or_else(|| anyhow!("batch raw byte budget exceeded"))?;
+        for (i, entry) in checked.records.into_iter().enumerate() {
+            let row = super::compact::restore(
+                entry.compact,
+                entry.prefix,
+                i == 0,
+                link.as_ref(),
+                schedule,
+            )?;
+            if link.is_none()
+                && let BatchParent::Opening(opening) = parent
+            {
+                // The first record has an explicit parent. The link spans all
+                // segments, so this check runs exactly once per Batch.
+                let c = &row.inputs().body.context;
+                opening.verify(c.network_instance_id.into(), c.parent.consensus_root)?;
+            }
+            entry.check_publication(row.inputs(), &mut published)?;
+            link = Some(super::compact::Link::next(&row)?);
+            visit(row, entry.anchor)?;
         }
         segments = tail;
     }
@@ -534,12 +603,21 @@ impl<'a> ReplayAccumulator<'a> {
     /// role authorization and the STF are separate relations.
     pub fn push_replay(&mut self, inputs: &ReplayInputs) -> Result<B256> {
         let raw = inputs.as_ssz_bytes();
-        self.push_inputs(inputs, &raw)?;
+        inputs.verify_body_commitments()?;
+        let block = derive_block_id(HeaderRoot(Hash(inputs.header.tree_hash_root().0)))
+            .0
+            .0;
+        self.push_inputs(inputs, &raw, || inputs.auth_roots(), block.into())?;
         Ok(self.digest)
     }
 
-    fn push_inputs(&mut self, r: &ReplayInputs, inputs: &[u8]) -> Result<()> {
-        r.verify_body_commitments()?;
+    fn push_inputs(
+        &mut self,
+        r: &ReplayInputs,
+        inputs: &[u8],
+        roots: impl FnOnce() -> Result<Vec<[u8; 32]>>,
+        block: B256,
+    ) -> Result<()> {
         let h = &r.header;
         let height = self
             .manifest
@@ -569,10 +647,10 @@ impl<'a> ReplayAccumulator<'a> {
             "record context differs from batch time, version or header"
         );
         let digest = append_replay_height(self.digest, height, inputs)?;
-        self.auth = append_auth_height(self.auth, height, &r.auth_roots()?)?;
+        self.auth = append_auth_height(self.auth, height, &roots()?)?;
         self.digest = digest;
         self.parent_time = Some(h.time);
-        self.parent = B256::from(derive_block_id(HeaderRoot(Hash(h.tree_hash_root().0))).0.0);
+        self.parent = block;
         self.count += 1;
 
         Ok(())
