@@ -61,7 +61,7 @@ func (a *Archive) selectPreparedTask(p Prepared, target SettlementTarget, select
 	}
 	tx := a.db.NewBatch()
 	defer tx.Close()
-	if err := retainTask(tx, p, target); err != nil {
+	if err := retainTask(tx, p, target, false); err != nil {
 		return err
 	}
 	if a.handoffErr = tx.Write(); a.handoffErr != nil {
@@ -71,8 +71,8 @@ func (a *Archive) selectPreparedTask(p Prepared, target SettlementTarget, select
 	return a.handoffErr
 }
 
-func retainTask(tx ethdb.Batch, p Prepared, target SettlementTarget) error {
-	if err := tx.Put(append(objectKey(inputOwnerPrefix, p.ID), target.Key()...), nil); err != nil {
+func retainTask(tx ethdb.Batch, p Prepared, target SettlementTarget, keepSelection bool) error {
+	if err := tx.Put(append(objectKey(inputOwnerPrefix, p.ID), target.Key()...), nil); err != nil || keepSelection {
 		return err
 	}
 	return tx.Put(taskSlot(p.Manifest.StartHeight, target), p.ID[:])

@@ -281,6 +281,24 @@ func checkAdmissionDeadline(t *testing.T, expireDuringPreflight bool) {
 	}
 }
 
+// Simulate downtime through the stored deadline without waiting on the clock.
+func expirePending(t *testing.T, a *Archive) collection {
+	t.Helper()
+	active, err := a.pendingCollection()
+	if err != nil || active.First.IsZero() {
+		t.Fatal("missing durable prefix", err)
+	}
+	active.Deadline = active.First
+	data, err := json.Marshal(active)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := a.db.Put([]byte(activeKey), data); err != nil {
+		t.Fatal(err)
+	}
+	return active
+}
+
 func TestDeadlineAndPreparedRestart(t *testing.T) {
 	input, err := os.ReadFile("../spec/testvectors/normal.ssz")
 	if err != nil {
@@ -341,23 +359,7 @@ func TestDeadlineAndPreparedRestart(t *testing.T) {
 	if !errors.Is(err, interrupted) {
 		t.Fatal(err)
 	}
-	var active collection
-	b, err := a.db.Get([]byte(activeKey))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err = json.Unmarshal(b, &active); err != nil {
-		t.Fatal(err)
-	}
-	// Persist an elapsed original deadline, as when the builder was offline.
-	active.Deadline = time.Now().Add(-time.Second)
-	b, err = json.Marshal(active)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err = a.db.Put([]byte(activeKey), b); err != nil {
-		t.Fatal(err)
-	}
+	active := expirePending(t, a)
 	if err = a.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -662,12 +664,32 @@ func TestPreparedCoverageAndBlockedSource(t *testing.T) {
 	target := SettlementTarget{Instance: common.Hash{4}}
 	installed := func(h uint64) (protocol.Head, error) { return heads[h], nil }
 	load := func(_ context.Context, h uint64) ([]byte, error) { return raw[h], nil }
-	interrupted := errors.New("interrupted after H2")
-	_, err = a.Collect(t.Context(), heads[0], target, v1Schedule, CollectionPolicy{Opening: testda.PublishedOpening, Through: 3, MaxWait: time.Minute, Compress: true}, func(_ context.Context, h uint64) ([]byte, error) {
+	interrupted := errors.New("source interrupted")
+	policy := CollectionPolicy{Opening: testda.PublishedOpening, Through: 3, MaxWait: time.Minute, Compress: true}
+	_, err = a.Collect(t.Context(), heads[0], target, v1Schedule, policy, func(ctx context.Context, h uint64) ([]byte, error) {
+		if h == 2 {
+			return nil, interrupted
+		}
+		return load(ctx, h)
+	})
+	if !errors.Is(err, interrupted) {
+		t.Fatal(err)
+	}
+	firstRecord, err := a.pendingCollection()
+	if err != nil || firstRecord.End != 1 {
+		t.Fatal("missing H1", err)
+	}
+	// A full backlog prevents a new Batch, but this one can still add H2.
+	policy.MaxWait = time.Hour
+	policy.CheckStart = func() error { return errors.New("no capacity for new work") }
+	_, err = a.Collect(t.Context(), heads[0], target, v1Schedule, policy, func(ctx context.Context, h uint64) ([]byte, error) {
+		if deadline, ok := ctx.Deadline(); !ok || !deadline.Equal(firstRecord.Deadline) {
+			t.Fatal("lost the original collection deadline")
+		}
 		if h == 3 {
 			return nil, interrupted
 		}
-		return raw[h], nil
+		return load(ctx, h)
 	})
 	if !errors.Is(err, interrupted) {
 		t.Fatal(err)
@@ -728,6 +750,62 @@ func TestPreparedCoverageAndBlockedSource(t *testing.T) {
 	}
 }
 
+func TestFrozenRepairWhileCollecting(t *testing.T) {
+	raw, heads := mixedRecords(t)
+	a, err := OpenArchive(t.TempDir(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = a.Close() }()
+	owner := SettlementTarget{Instance: common.Hash{1}}
+	other := SettlementTarget{Instance: common.Hash{2}}
+	load := func(_ context.Context, h uint64) ([]byte, error) { return raw[h], nil }
+	policy := CollectionPolicy{Through: 2, Opening: testda.PublishedOpening, MaxWait: time.Minute}
+	first, err := a.Collect(t.Context(), heads[0], owner, v1Schedule, policy, load)
+	if err != nil {
+		t.Fatal(err)
+	}
+	interrupted := errors.New("interrupted after H3")
+	policy.Through = 4
+	_, err = a.Collect(t.Context(), heads[2], other, v1Schedule, policy, func(ctx context.Context, h uint64) ([]byte, error) {
+		if h == 4 {
+			return nil, interrupted
+		}
+		return load(ctx, h)
+	})
+	if !errors.Is(err, interrupted) {
+		t.Fatal(err)
+	}
+	pending, err := a.pendingCollection()
+	if err != nil || pending.End != 3 || pending.Target != other {
+		t.Fatal("missing durable H3", err)
+	}
+	if err = a.db.Delete(binary.BigEndian.AppendUint32(objectKey('b', first.ID), 0)); err != nil {
+		t.Fatal(err)
+	}
+	policy.CheckStart = func() error { return errors.New("no capacity for new work") }
+	// A frozen retry can wait indefinitely for the source, including its
+	// first tail probe. H3 must already be safe before that wait begins.
+	blocked := errors.New("source unavailable")
+	_, err = a.Collect(t.Context(), heads[0], owner, v1Schedule, policy, func(ctx context.Context, h uint64) ([]byte, error) {
+		frozen, ok, err := a.selected(heads[2], taskSlot(3, other))
+		if err != nil || !ok || frozen.Manifest.EndHeight != 3 || frozen.Manifest.LastBlockID != heads[3].BlockID || !frozen.CollectionStartedAt.Equal(pending.First) {
+			t.Fatal("started upstream read before sealing the other target", err)
+		}
+		if h == 1 {
+			return nil, blocked
+		}
+		return load(ctx, h)
+	})
+	if !errors.Is(err, blocked) {
+		t.Fatal("masked repair failure", err)
+	}
+	repaired, err := a.Collect(t.Context(), heads[0], owner, v1Schedule, policy, load)
+	if err != nil || !reflect.DeepEqual(repaired, first) {
+		t.Fatal("repair changed frozen task", err)
+	}
+}
+
 func TestPreparedTailReplanned(t *testing.T) {
 	raw, heads := mixedRecords(t)
 	a, err := OpenArchive(t.TempDir(), false)
@@ -757,6 +835,81 @@ func TestPreparedTailReplanned(t *testing.T) {
 	}
 	if _, err := a.Get(origin.ID); err != nil {
 		t.Fatal("discarded old frozen artifact", err)
+	}
+}
+
+func TestFrozenRetryAfterMissingTail(t *testing.T) {
+	raw, heads := mixedRecords(t)
+	target := SettlementTarget{Instance: common.Hash{1}}
+	load := func(_ context.Context, h uint64) ([]byte, error) { return raw[h], nil }
+	for _, mode := range []string{"retry", "interrupted deadline freeze"} {
+		t.Run(mode, func(t *testing.T) {
+			dir := t.TempDir()
+			open := func() *Archive {
+				a, err := OpenArchive(dir, false)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return a
+			}
+			a := open()
+			defer func() { _ = a.Close() }()
+			policy := CollectionPolicy{Opening: testda.PublishedOpening, Through: 2, MaxWait: time.Minute}
+			first, err := a.Collect(t.Context(), heads[0], target, v1Schedule, policy, load)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// The source is behind. Start a replacement and interrupt it after H1.
+			policy.InstalledHead = func(uint64) (protocol.Head, error) { return protocol.Head{}, nil }
+			interrupted := errors.New("interrupted after H1")
+			_, err = a.Collect(t.Context(), heads[0], target, v1Schedule, policy, func(ctx context.Context, h uint64) ([]byte, error) {
+				if h == 2 {
+					return nil, interrupted
+				}
+				return load(ctx, h)
+			})
+			if !errors.Is(err, interrupted) {
+				t.Fatal(err)
+			}
+			// The source has caught up. The interrupted prefix must not replace
+			// the matching frozen selection, even on recovery of the seal intent.
+			policy.InstalledHead = func(h uint64) (protocol.Head, error) { return heads[h], nil }
+			if mode == "interrupted deadline freeze" {
+				expirePending(t, a)
+				failure := errors.New("freeze sync interrupted")
+				a.db = failPreparedSync{a.db, []byte(sealingKey), failure}
+				if _, _, err := a.SealExpiredCollection(t.Context(), v1Schedule); !errors.Is(err, failure) {
+					t.Fatal("missing freeze failure", err)
+				}
+				if err := a.Close(); err != nil {
+					t.Fatal(err)
+				}
+				a = open()
+			}
+			got, err := a.Collect(t.Context(), heads[0], target, v1Schedule, policy, load)
+			if err != nil || !reflect.DeepEqual(got, first) {
+				t.Fatal("lost original selection", got.Manifest.EndHeight, err)
+			}
+			short, ok, err := a.selected(heads[0], slotKey(1))
+			if err != nil || !ok || short.Manifest.EndHeight != 1 {
+				t.Fatal("lost sealed replacement", err)
+			}
+			owners, err := a.inputOwners(short.ID)
+			if err != nil || !owners[target.Key()] {
+				t.Fatal("lost custody of sealed replacement", err)
+			}
+			// When H2 is missing again, the local H1 can now be selected.
+			policy.InstalledHead = func(h uint64) (protocol.Head, error) {
+				if h == 2 {
+					return protocol.Head{}, nil
+				}
+				return heads[h], nil
+			}
+			got, err = a.Collect(t.Context(), heads[0], target, v1Schedule, policy, nil)
+			if err != nil || !reflect.DeepEqual(got, short) {
+				t.Fatal("failed to reuse available prefix", err)
+			}
+		})
 	}
 }
 
@@ -998,7 +1151,7 @@ func checkDurablePrefix(t *testing.T, raw map[uint64][]byte, parent protocol.Hea
 	}
 	active := collection{Parent: parent, Compress: compress, Opening: o}
 	for h := uint64(1); h <= 3; h++ {
-		if err = active.accept(a, h, raw[h], nil, time.Minute); err != nil {
+		if err = active.accept(a, h, raw[h], nil, CollectionPolicy{MaxWait: time.Minute}); err != nil {
 			t.Fatal(err)
 		}
 	}

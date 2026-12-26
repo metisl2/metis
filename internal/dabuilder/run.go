@@ -9,6 +9,7 @@ import (
 	"log"
 	"math"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -337,6 +338,11 @@ func (b *buildCursor) refresh(ctx context.Context) (err error) {
 		check, cancel := context.WithTimeout(ctx, probeTimeout)
 		defer cancel()
 		v, e := b.installed(check, h)
+		// A missing candidate tail ends coverage at the last verified Batch.
+		// The starting head itself must still be installed.
+		if h > b.head.H && errors.Is(e, prepared.ErrObjectNotFound) {
+			return protocol.Head{}, check.Err()
+		}
 		return v, errors.Join(e, check.Err())
 	}
 	var refs []prepared.Ref
@@ -456,25 +462,43 @@ func collectWhileCurrent(ctx context.Context, a *da.Archive, src commitSource, d
 	watched := make(chan struct{})
 	poll := time.NewTicker(pollInterval)
 	defer poll.Stop()
-	go watchParent(collecting, stop, watched, changed, target, accepted, routeHead, poll.C)
+	// A lagging source can catch up by proof alone. While a replacement
+	// waits for signatures, recheck the first missing frozen boundary.
+	var missing atomic.Uint64
+	current := func(ctx context.Context) (da.SettlementTarget, protocol.Head, error) {
+		next, parent, err := routeHead(ctx)
+		if h := missing.Load(); h != 0 && err == nil && next == target && parent == accepted {
+			check, cancel := context.WithTimeout(ctx, probeTimeout)
+			defer cancel()
+			if _, err = src.installedHead(check, h); err == nil {
+				err = changed
+			}
+		}
+		return next, parent, err
+	}
+	go watchParent(collecting, stop, watched, changed, target, accepted, current, poll.C)
 	// Never wait for another target's missing repair material. Only the
 	// selected target or the new collection can wait for signed inputs.
 	probe := func(height uint64) (protocol.Head, error) {
 		tail, _, err := src.wait(collecting, height, true)
+		if err == nil && tail.H == 0 {
+			if h := missing.Load(); h == 0 || height < h {
+				missing.Store(height)
+			}
+		}
 		return tail, err
 	}
 	policy := da.CollectionPolicy{Opening: src.opening, Anchor: src.anchor, Through: math.MaxUint64, MaxWait: duration, Compress: true, InstalledHead: probe}
-	// An idle read reserves neither disk space nor backlog capacity. Durable records
-	// are read from the Archive, so only the first new input needs admission.
+	// Waiting for a record, opening or UPDATE reserves no capacity. Avoid
+	// requesting more material when already paused, then recheck at admission.
 	paused := errors.New("collection paused")
-	load := func(ctx context.Context, height uint64) ([]byte, error) {
-		raw, err := src.next(ctx, height)
-		if err == nil && height == head.H+1 && src.capacity != nil && !src.capacity.canStart() {
-			return nil, paused
+	policy.CheckStart = func() error {
+		if src.capacity != nil && !src.capacity.canStart() {
+			return paused
 		}
-		return raw, err
+		return context.Cause(collecting)
 	}
-	_, err := a.Collect(collecting, head, target, src.schedule, policy, load)
+	_, err := a.Collect(collecting, head, target, src.schedule, policy, src.next)
 	stop(nil)
 	<-watched
 	cause := context.Cause(collecting)

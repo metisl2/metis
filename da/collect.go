@@ -23,6 +23,9 @@ type CollectionPolicy struct {
 	Through  uint64
 	MaxWait  time.Duration
 	Compress bool
+	// CheckStart checks capacity before requesting the opening and again
+	// before persisting the first record. Resumes and repairs skip it.
+	CheckStart func() error
 	// InstalledHead checks a frozen tail independently of signature retention.
 	// A zero Head means the source has not reached the height yet.
 	InstalledHead func(uint64) (protocol.Head, error)
@@ -39,6 +42,8 @@ type collection struct {
 	Deadline time.Time
 	End      uint64
 	Compress bool
+	// Decided at local sealing, after the last durable admission.
+	keepSelection bool
 }
 
 func recordKey(h uint64) []byte { return binary.BigEndian.AppendUint64([]byte{'r'}, h) }
@@ -52,6 +57,13 @@ func (a *Archive) Collect(ctx context.Context, parent protocol.Head, target Sett
 	}
 	a.writer.Lock()
 	defer a.writer.Unlock()
+	active, err := a.resumeCollection(ctx, parent, target, schedule, policy)
+	if err != nil {
+		return Prepared{}, err
+	}
+	if !active.First.IsZero() {
+		return a.collectActive(ctx, active, schedule, policy, load)
+	}
 	if p, ok, err := a.reusable(ctx, parent, taskSlot(parent.H+1, target), math.MaxUint64, schedule, policy, load); err != nil || ok {
 		if err == nil && p.Manifest.EndHeight > policy.Through {
 			return Prepared{}, fmt.Errorf("frozen batch ends at %d, exceeds requested end height %d", p.Manifest.EndHeight, policy.Through)
@@ -61,11 +73,7 @@ func (a *Archive) Collect(ctx context.Context, parent protocol.Head, target Sett
 		}
 		return p, err
 	}
-	active, err := a.resumeCollection(ctx, parent, target, schedule, policy)
-	if err != nil {
-		return Prepared{}, err
-	}
-	if active.First.IsZero() && (policy.InstalledHead != nil || policy.ReadInstalled != nil) {
+	if policy.InstalledHead != nil || policy.ReadInstalled != nil {
 		p, ok, err := a.reusable(ctx, parent, slotKey(parent.H+1), policy.Through, schedule, policy, policy.ReadInstalled)
 		switch {
 		case errors.Is(err, errUnusableArtifact), errors.Is(err, ErrPreparedInputReleased):
@@ -82,22 +90,37 @@ func (a *Archive) Collect(ctx context.Context, parent protocol.Head, target Sett
 func (a *Archive) resumeCollection(ctx context.Context, parent protocol.Head, target SettlementTarget, schedule protocol.Schedule, policy CollectionPolicy) (collection, error) {
 	active := collection{Parent: parent, Target: target, End: parent.H, Compress: policy.Compress}
 	previous, err := a.pendingCollection()
-	switch {
-	case err != nil || previous.First.IsZero():
+	if err != nil || previous.First.IsZero() {
 		return active, err
-	case previous.Parent == parent && previous.End <= policy.Through:
-		// Durable records and their deadline belong to the same source history.
-		previous.Target = target
-		return previous, nil
-	case previous.Target != target:
-		// Freeze the original target's durable prefix before replacing its collection.
-		_, err := a.collectActive(ctx, previous, schedule, CollectionPolicy{Through: previous.End}, nil)
-		return active, err
-	case previous.Parent == parent:
-		return collection{}, fmt.Errorf("durable collection ends at %d, exceeds requested end height %d", previous.End, policy.Through)
-	default:
-		return active, nil
 	}
+	if previous.Parent == parent && previous.End <= policy.Through {
+		// A new target can adopt the prefix and its original timer only if
+		// it has no frozen selection of its own at this boundary.
+		if _, frozen, err := a.selected(parent, taskSlot(parent.H+1, target)); err != nil {
+			return collection{}, err
+		} else if !frozen {
+			previous.Target = target
+			return previous, nil
+		}
+	} else if previous.Parent == parent && previous.Target == target {
+		return collection{}, fmt.Errorf("durable collection ends at %d, exceeds requested end height %d", previous.End, policy.Through)
+	}
+	// Even the tail probe for a frozen retry can block. Seal the displaced
+	// prefix under its original target before any upstream reads.
+	return active, a.sealPending(ctx, previous, schedule)
+}
+
+// A replacement can be interrupted while its frozen predecessor's tail is
+// missing upstream. Seal locally, but leave that task selected until a live
+// probe confirms it can be replaced. The new Batch remains available for reuse.
+func (a *Archive) sealPending(ctx context.Context, pending collection, schedule protocol.Schedule) error {
+	selected, err := a.db.Has(taskSlot(pending.Parent.H+1, pending.Target))
+	if err != nil {
+		return err
+	}
+	pending.keepSelection = selected
+	_, err = a.collectActive(ctx, pending, schedule, CollectionPolicy{Through: pending.End}, nil)
+	return err
 }
 
 func (a *Archive) collectActive(ctx context.Context, active collection, schedule protocol.Schedule, policy CollectionPolicy, load func(context.Context, uint64) ([]byte, error)) (Prepared, error) {
@@ -177,9 +200,7 @@ func (a *Archive) SealExpiredCollection(ctx context.Context, schedule protocol.S
 	if !pending.expired() {
 		return pending.Deadline, pending.Parent, nil
 	}
-	// Through is the last durably accepted record; collection never calls a loader.
-	_, err = a.collectActive(ctx, pending, schedule, CollectionPolicy{Through: pending.End}, nil)
-	return time.Time{}, protocol.Head{}, err
+	return time.Time{}, protocol.Head{}, a.sealPending(ctx, pending, schedule)
 }
 
 func (active collection) expired() bool {
@@ -213,10 +234,16 @@ func (active collection) read(ctx context.Context, a *Archive, h uint64, key []b
 	}
 	return raw, err
 }
-func (active *collection) accept(a *Archive, h uint64, raw, anchor []byte, wait time.Duration) error {
+
+func (active *collection) accept(a *Archive, h uint64, raw, anchor []byte, policy CollectionPolicy) error {
 	if active.First.IsZero() {
+		if policy.CheckStart != nil {
+			if err := policy.CheckStart(); err != nil {
+				return err
+			}
+		}
 		active.First = time.Now()
-		active.Deadline = active.First.Add(wait)
+		active.Deadline = active.First.Add(policy.MaxWait)
 	}
 	active.End = h
 	b, err := json.Marshal(active)
@@ -250,6 +277,11 @@ func (active *collection) accept(a *Archive, h uint64, raw, anchor []byte, wait 
 func (active *collection) prepare(ctx context.Context, a *Archive, batch *batchStream, h uint64, raw []byte, schedule protocol.Schedule, policy CollectionPolicy) (*admission, error) {
 	recorded := h <= active.End
 	first := len(batch.steps) == 0
+	if first && !recorded && policy.CheckStart != nil {
+		if err := policy.CheckStart(); err != nil {
+			return nil, err
+		}
+	}
 	open := func() (common.Hash, error) {
 		if !recorded {
 			if policy.Opening == nil {
@@ -324,10 +356,9 @@ func (batch *batchStream) collect(ctx context.Context, a *Archive, active *colle
 			return err
 		}
 		if !recorded {
-			err = active.accept(a, h, raw, encoded.anchor, policy.MaxWait)
-		}
-		if err != nil {
-			return err
+			if err := active.accept(a, h, raw, encoded.anchor, policy); err != nil {
+				return err
+			}
 		}
 		// A different segment layout on restart can hit the soft target
 		// earlier. Always include the complete durable prefix before freezing.

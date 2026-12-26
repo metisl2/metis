@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
-	"encoding/json"
 	"errors"
 	"reflect"
 	"strings"
@@ -33,7 +32,8 @@ func TestCollectionPublishedInputs(t *testing.T) {
 	}
 	policy := CollectionPolicy{Through: 5, MaxWait: time.Minute, Compress: true, Opening: testda.PublishedOpening, Anchor: material}
 	target := SettlementTarget{Instance: common.Hash{4}}
-	for _, bad := range []string{"missing opening", "other parent", "candidate as published", "missing UPDATE", "other UPDATE", "wrong head"} {
+	paused := errors.New("capacity exhausted during UPDATE")
+	for _, bad := range []string{"missing opening", "other parent", "candidate as published", "missing UPDATE", "other UPDATE", "wrong head", "capacity"} {
 		t.Run(bad, func(t *testing.T) {
 			a, err := OpenArchive(t.TempDir(), false)
 			if err != nil {
@@ -62,9 +62,18 @@ func TestCollectionPublishedInputs(t *testing.T) {
 				}
 			case "wrong head":
 				head.ExecutionHash[0] ^= 1
+			case "capacity":
+				var capacityErr error
+				p.Anchor = func(ctx context.Context, h uint64, plan common.Hash) ([]byte, error) {
+					capacityErr = paused
+					return material(ctx, h, plan)
+				}
+				p.CheckStart = func() error { return capacityErr }
 			}
 			if _, err := a.Collect(t.Context(), head, target, v1Schedule, p, load); err == nil {
 				t.Fatal("accepted invalid first input")
+			} else if bad == "capacity" && !errors.Is(err, paused) {
+				t.Fatal("expected rejection after fetching the UPDATE", err)
 			}
 			pending, err := a.pendingCollection()
 			if err != nil || !pending.First.IsZero() {
@@ -145,9 +154,9 @@ func TestCollectionPublishedInputs(t *testing.T) {
 	if !errors.Is(err, interrupted) {
 		t.Fatal(err)
 	}
-	active, err := a.pendingCollection()
-	if err != nil || active.End != 4 || !reflect.DeepEqual(active.Opening, opening) {
-		t.Fatal("wrong durable collection", err)
+	active := expirePending(t, a)
+	if active.End != 4 || !reflect.DeepEqual(active.Opening, opening) {
+		t.Fatal("wrong durable collection")
 	}
 	for h := uint64(2); h <= 4; h++ {
 		want, err := source.anchor(source.Records[h-1].Plan)
@@ -158,14 +167,6 @@ func TestCollectionPublishedInputs(t *testing.T) {
 		if err != nil || !bytes.Equal(raw, want) {
 			t.Fatalf("H%d UPDATE not durable: %v", h, err)
 		}
-	}
-	active.Deadline = time.Now().Add(-time.Second)
-	data, err := json.Marshal(active)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err = a.db.Put([]byte(activeKey), data); err != nil {
-		t.Fatal(err)
 	}
 	if err = a.Close(); err != nil {
 		t.Fatal(err)

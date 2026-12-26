@@ -47,7 +47,8 @@ func (t SettlementTarget) Key() string {
 
 type pendingFreeze struct {
 	Prepared
-	Target SettlementTarget
+	Target        SettlementTarget
+	KeepSelection bool
 }
 
 type Prepared struct {
@@ -96,7 +97,7 @@ func (a *Archive) resumeFreeze() error {
 	if _, err = a.checkedOpening(p.Prepared); err != nil {
 		return err
 	}
-	_, err = a.publishPrepared(p.Prepared, p.Target)
+	_, err = a.publishPrepared(p)
 	return err
 }
 
@@ -581,7 +582,8 @@ func (a *Archive) freeze(ctx context.Context, active collection, finalizing time
 		}
 		return Prepared{}, err
 	}
-	b, err := json.Marshal(pendingFreeze{p, active.Target})
+	intent := pendingFreeze{Prepared: p, Target: active.Target, KeepSelection: active.keepSelection}
+	b, err := json.Marshal(intent)
 	if err != nil {
 		return Prepared{}, err
 	}
@@ -629,12 +631,13 @@ func (a *Archive) freeze(ctx context.Context, active collection, finalizing time
 	if a.handoffErr = a.db.SyncKeyValue(); a.handoffErr != nil {
 		return Prepared{}, a.handoffErr
 	}
-	return a.publishPrepared(p, active.Target)
+	return a.publishPrepared(intent)
 }
 
 // publishPrepared completes a durable freeze, including one interrupted by restart.
 // The caller owns the handoff lock or has exclusive access during OpenArchive.
-func (a *Archive) publishPrepared(p Prepared, target SettlementTarget) (Prepared, error) {
+func (a *Archive) publishPrepared(intent pendingFreeze) (Prepared, error) {
+	p := intent.Prepared
 	key := objectKey('m', p.ID)
 	found, err := a.db.Has(key)
 	if err != nil {
@@ -671,7 +674,7 @@ func (a *Archive) publishPrepared(p Prepared, target SettlementTarget) (Prepared
 	if err = tx.Put(slotKey(p.Manifest.StartHeight), p.ID[:]); err != nil {
 		return Prepared{}, err
 	}
-	if err = retainTask(tx, p, target); err != nil {
+	if err = retainTask(tx, p, intent.Target, intent.KeepSelection); err != nil {
 		return Prepared{}, err
 	}
 	if err = clearCollection(tx); err != nil {
@@ -733,7 +736,7 @@ func (a *Archive) WalkCovered(anchor protocol.Head, target SettlementTarget, sch
 		if err != nil {
 			return anchor, err
 		}
-		if next.BlockID != p.Manifest.LastBlockID {
+		if next.H != p.Manifest.EndHeight || next.BlockID != p.Manifest.LastBlockID {
 			return anchor, nil
 		}
 		if err = a.verifyFrozen(p, schedule); err != nil {

@@ -59,7 +59,7 @@ func TestFollowTemporaryOutage(t *testing.T) {
 		t.Fatal(err)
 	}
 	dir := t.TempDir()
-	testarchive.Extract(t, "spec/testvectors/normal-history.tar.gz", dir, "1.header.rlp")
+	testarchive.Extract(t, "spec/testvectors/normal-history.tar.gz", dir, "1.header.rlp", "2.ssz")
 	headerBytes, err := os.ReadFile(filepath.Join(dir, "1.header.rlp"))
 	if err != nil {
 		t.Fatal(err)
@@ -71,7 +71,16 @@ func TestFollowTemporaryOutage(t *testing.T) {
 	h := rec.Header
 	head := protocol.Head{H: 1, E: el.Number.Uint64(), Time: h.Time, BlockID: common.Hash(protocol.DeriveBlockID(protocol.HeaderRoot(root))), ConsensusRoot: h.ConsensusRoot, ExecutionHash: h.ExecutionHash, ExecutionRoot: el.Root}
 	var contradiction atomic.Int32
+	var outage atomic.Bool
 	source := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/committed/0" && r.URL.Query().Get("form") == "header" {
+			_ = json.NewEncoder(w).Encode(struct{ Head protocol.Head }{rec.Open.Parent})
+			return
+		}
+		if r.URL.Path == "/committed/2" && outage.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
 		if r.URL.Path == "/committed/0" && r.URL.Query().Get("form") == "opening" {
 			o, e := testda.PublishedOpening(r.Context(), rec.Open.Parent)
 			if e != nil {
@@ -115,16 +124,58 @@ func TestFollowTemporaryOutage(t *testing.T) {
 	src := commitSource{url: source.URL, schedule: schedule}
 	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	defer cancel()
+	parent, target := rec.Open.Parent, da.SettlementTarget{Instance: common.Hash{4}}
+	frozenPair := func(t *testing.T) (*da.Archive, da.Prepared) {
+		t.Helper()
+		store, err := da.OpenArchive(t.TempDir(), false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = store.Close() })
+		policy := da.CollectionPolicy{Opening: testda.PublishedOpening, Through: 2, MaxWait: time.Minute}
+		original, err := store.Collect(ctx, parent, target, schedule, policy, func(_ context.Context, h uint64) ([]byte, error) {
+			if h == 1 {
+				return raw, nil
+			}
+			return os.ReadFile(filepath.Join(dir, "2.ssz"))
+		})
+		if err != nil || original.Manifest.EndHeight != 2 {
+			t.Fatal("missing original H1-H2", err)
+		}
+		return store, original
+	}
 	t.Run("uncommitted tail allows a shorter batch", func(t *testing.T) {
 		check, stop := context.WithTimeout(ctx, 2*time.Second)
 		defer stop()
 		if tail, _, err := src.wait(check, 2, true); err != nil || tail != (protocol.Head{}) {
 			t.Fatal("waited for an uncommitted tail", tail, err)
 		}
+		store, original := frozenPair(t)
+		start := preparedapi.Start(rec.Open.NetworkInstanceID, target, preparedapi.Project(common.Hash{}, parent))
+		b := buildCursor{archive: store, live: preparedapi.NewLive(store), installed: src.installedHead, schedule: schedule,
+			route: func(context.Context) (preparedapi.Cursor, protocol.Head, error) { return start, parent, nil }}
+		outage.Store(true)
+		err = b.refresh(ctx)
+		outage.Store(false)
+		if !preparedapi.TemporarilyUnavailable(err) {
+			t.Fatal("replanned during a source outage", err)
+		}
+		if err := b.refresh(ctx); err != nil || b.head != parent {
+			t.Fatal("missing H2 blocked replanning from the installed parent", err)
+		}
+		if err := collectWhileCurrent(ctx, store, src, 100*time.Millisecond, b.head, target, parent, b.probe); err != nil {
+			t.Fatal(err)
+		}
+		if err := b.refresh(ctx); err != nil || b.head != head {
+			t.Fatal("missing H1 selection", err)
+		}
+		if old, err := store.Get(original.ID); err != nil || !old.PreparedAt.Equal(original.PreparedAt) {
+			t.Fatal("lost original H1-H2", err)
+		}
 	})
 	// With no accepted record the collection must not impose a sealing deadline.
 	emptyCtx, stopEmpty := context.WithCancel(t.Context())
-	_, err = a.Collect(emptyCtx, rec.Open.Parent, da.SettlementTarget{Instance: common.Hash{4}}, schedule, da.CollectionPolicy{Opening: testda.PublishedOpening, Through: 2, MaxWait: time.Millisecond}, func(request context.Context, _ uint64) ([]byte, error) {
+	_, err = a.Collect(emptyCtx, parent, target, schedule, da.CollectionPolicy{Opening: testda.PublishedOpening, Through: 2, MaxWait: time.Millisecond}, func(request context.Context, _ uint64) ([]byte, error) {
 		if _, exists := request.Deadline(); exists {
 			t.Fatal("empty batch started its timer")
 		}
@@ -139,10 +190,54 @@ func TestFollowTemporaryOutage(t *testing.T) {
 	if err != nil || len(page.IDs) != 0 {
 		t.Fatal("empty batch published", page, err)
 	}
-	p, err := a.Collect(ctx, rec.Open.Parent, da.SettlementTarget{Instance: common.Hash{4}}, schedule, da.CollectionPolicy{Opening: src.opening, Anchor: src.anchor, Through: 2, MaxWait: 50 * time.Millisecond}, src.next)
+	p, err := a.Collect(ctx, parent, target, schedule, da.CollectionPolicy{Opening: src.opening, Anchor: src.anchor, Through: 2, MaxWait: 50 * time.Millisecond}, src.next)
 	if err != nil || p.Manifest.EndHeight != 1 || p.FinalizationStartedAt.Before(p.CollectionStartedAt.Add(50*time.Millisecond)) {
 		t.Fatal("missed independent deadline", p.Manifest.EndHeight, err)
 	}
+
+	t.Run("source catches up without signatures", func(t *testing.T) {
+		var caughtUp atomic.Bool
+		headers := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/committed/0" {
+				_ = json.NewEncoder(w).Encode(struct{ Head protocol.Head }{parent})
+				return
+			}
+			if r.URL.Query().Get("form") != "header" {
+				caughtUp.Store(true)
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			if !caughtUp.Load() {
+				http.NotFound(w, r)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(struct {
+				Head            protocol.Head
+				ResultHeader    *protocol.ResultHeader
+				ExecutionHeader *types.Header
+			}{head, &rec.Header, &el})
+		}))
+		defer headers.Close()
+		src := commitSource{url: headers.URL, schedule: schedule}
+		start := preparedapi.Start(rec.Open.NetworkInstanceID, target, preparedapi.Project(common.Hash{}, parent))
+		b := buildCursor{archive: a, live: preparedapi.NewLive(a), installed: src.installedHead, schedule: schedule,
+			route: func(context.Context) (preparedapi.Cursor, protocol.Head, error) { return start, parent, nil }}
+		if err := b.refresh(ctx); err != nil || b.head != parent {
+			t.Fatal("source did not start at Genesis", err)
+		}
+		check, cancel := context.WithTimeout(ctx, 2*pollInterval)
+		defer cancel()
+		if err := collectWhileCurrent(check, a, src, time.Minute, parent, target, parent, b.probe); err != nil {
+			t.Fatal("waited for a retired signature after the tail returned", err)
+		}
+		if err := b.refresh(ctx); err != nil || b.head != head {
+			t.Fatal("frozen batch not restored after catch-up", err)
+		}
+		page, err := b.live.Selected(ctx, start)
+		if err != nil || len(page.Batches) != 1 || page.Batches[0] != preparedapi.Reference(p) {
+			t.Fatal("changed frozen selection after catch-up", err)
+		}
+	})
 
 	t.Run("new target after source signature retirement", func(t *testing.T) {
 		var probes atomic.Int32
@@ -163,7 +258,7 @@ func TestFollowTemporaryOutage(t *testing.T) {
 			}{head, &rec.Header, &el})
 		}))
 		defer headers.Close()
-		target, parent := da.SettlementTarget{Instance: common.Hash{5}}, rec.Open.Parent
+		target := da.SettlementTarget{Instance: common.Hash{5}}
 		route := func(context.Context) (da.SettlementTarget, protocol.Head, error) { return target, parent, nil }
 		if err := collectWhileCurrent(ctx, a, commitSource{url: headers.URL, schedule: schedule}, time.Minute, parent, target, parent, route); err != nil {
 			t.Fatal(err)
@@ -185,11 +280,12 @@ func TestFollowTemporaryOutage(t *testing.T) {
 		})
 	}
 	t.Run("installed source matches admin source", func(t *testing.T) {
-		checkInstalledCollection(t, raw, rec.Open.Parent, schedule, a, p)
+		offline, _ := frozenPair(t)
+		checkInstalledCollection(t, raw, target, a, offline, p)
 	})
 }
 
-func checkInstalledCollection(t *testing.T, raw []byte, parent protocol.Head, schedule protocol.Schedule, a *da.Archive, p da.Prepared) {
+func checkInstalledCollection(t *testing.T, raw []byte, target da.SettlementTarget, a, offline *da.Archive, p da.Prepared) {
 	t.Helper()
 	img, err := genesis.BuildApproved("spec/genesis", "contracts/out")
 	if err != nil {
@@ -206,17 +302,15 @@ func checkInstalledCollection(t *testing.T, raw []byte, parent protocol.Head, sc
 	if err := errors.Join(n.Import(t.Context(), raw), n.Close()); err != nil {
 		t.Fatal(err)
 	}
-	offline, err := da.OpenArchive(t.TempDir(), false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = offline.Close() }()
 	if err := node.WithOfflineRecords(destination, img, func(records node.OfflineRecords) error {
-		fromDisk := func(_ context.Context, h uint64) ([]byte, error) {
-			return records.InstalledRecord(h)
+		// Only H1 is installed. The selected H1-H2 must stop coverage at
+		// Genesis and leave H1 available for a shorter offline build.
+		policy := offlinePolicy(records, p.Manifest.EndHeight, 50*time.Millisecond, false)
+		parent, err := offline.CoveredHead(p.Parent, target, img.Schedule, policy.InstalledHead)
+		if err != nil || parent != p.Parent {
+			t.Fatal("uncommitted tail blocked offline replanning", err)
 		}
-		local, err := offline.Collect(t.Context(), parent, da.SettlementTarget{Instance: common.Hash{4}},
-			schedule, da.CollectionPolicy{Opening: records.PublishedOpening, Anchor: records.PublicationAnchor, Through: p.Manifest.EndHeight, MaxWait: 50 * time.Millisecond}, fromDisk)
+		local, err := offline.Collect(t.Context(), parent, target, img.Schedule, policy, policy.ReadInstalled)
 		if err != nil {
 			return err
 		}
@@ -478,10 +572,14 @@ func TestBacklogAdmissionAfterIdleWait(t *testing.T) {
 		}
 	}
 	dir := t.TempDir()
-	testarchive.Extract(t, "spec/testvectors/normal-history.tar.gz", dir, "1.ssz", "2.ssz", "1.header.rlp")
+	// The CL-only H2 keeps H1's execution header. Its full committed Head
+	// is the parent in H3, so H2 can pass every check before persistence.
+	testarchive.Extract(t, "spec/testvectors/consensus-history.tar.gz", dir, "1.ssz", "2.ssz", "3.ssz", "1.header.rlp")
 	raw1, e := os.ReadFile(filepath.Join(dir, "1.ssz"))
 	check(t, e)
 	raw2, e := os.ReadFile(filepath.Join(dir, "2.ssz"))
+	check(t, e)
+	raw3, e := os.ReadFile(filepath.Join(dir, "3.ssz"))
 	check(t, e)
 	elRaw, e := os.ReadFile(filepath.Join(dir, "1.header.rlp"))
 	check(t, e)
@@ -491,16 +589,9 @@ func TestBacklogAdmissionAfterIdleWait(t *testing.T) {
 	check(t, e)
 	r2, e := protocol.DecodeRecord(raw2)
 	check(t, e)
-	// The vector only ships the H1 execution header. Supply a synthetic
-	// successor for the H2 admin response.
-	el.ParentHash = el.Hash()
-	el.Number.SetUint64(2)
-	r2.Header.ExecutionHash = el.Hash()
-	raw2, e = protocol.MarshalSSZ(r2)
+	r3, e := protocol.DecodeRecord(raw3)
 	check(t, e)
-	root, e := protocol.HashTreeRoot(&r2.Header)
-	check(t, e)
-	h2 := protocol.Head{H: 2, E: el.Number.Uint64(), Time: r2.Header.Time, BlockID: common.Hash(protocol.DeriveBlockID(protocol.HeaderRoot(root))), ConsensusRoot: r2.Header.ConsensusRoot, ExecutionHash: el.Hash(), ExecutionRoot: el.Root}
+	h2 := r3.Open.Parent
 	heads := []protocol.Head{r1.Open.Parent, r2.Open.Parent, h2}
 	a, e := da.OpenArchive(t.TempDir(), false)
 	check(t, e)
@@ -516,8 +607,13 @@ func TestBacklogAdmissionAfterIdleWait(t *testing.T) {
 	check(t, b.refresh(ctx))
 	page, e := live.Selected(ctx, start)
 	check(t, e)
-	for _, reason := range []string{"backlog", "disk"} {
-		t.Run(reason, func(t *testing.T) {
+	opening, e := testda.PublishedOpening(ctx, heads[1])
+	check(t, e)
+	for _, tc := range []struct{ reason, during string }{
+		{"backlog", "record"}, {"disk", "record"},
+		{"backlog", "opening"}, {"disk", "opening"},
+	} {
+		t.Run(tc.reason+"/"+tc.during, func(t *testing.T) {
 			live.Progress(page.Cursor)
 			limits := &Capacity{MinFreeBytes: 1, MaxPendingBatches: 1, live: live, dir: t.TempDir()}
 			if !limits.canCollect(b.head, protocol.Head{}, time.Time{}) {
@@ -526,18 +622,33 @@ func TestBacklogAdmissionAfterIdleWait(t *testing.T) {
 			if live.Pending() != 0 {
 				t.Fatal(live.Pending())
 			}
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.URL.Path != "/committed/2" {
-					w.WriteHeader(404)
-					return
-				}
-				// Capacity changes while the first read is outstanding.
-				if reason == "disk" {
+			loseCapacity := func() {
+				if tc.reason == "disk" {
 					if err := os.Remove(limits.dir); err != nil {
 						t.Error(err)
 					}
 				} else {
 					live.Progress(preparedapi.Cursor{})
+				}
+			}
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/committed/1" && r.URL.Query().Get("form") == "opening" {
+					if tc.during != "opening" {
+						t.Error("requested opening while already paused")
+					}
+					loseCapacity()
+					_ = json.NewEncoder(w).Encode(struct {
+						Head    protocol.Head
+						Opening genesis.PublishedOpening
+					}{heads[1], opening})
+					return
+				}
+				if r.URL.Path != "/committed/2" {
+					w.WriteHeader(404)
+					return
+				}
+				if tc.during == "record" {
+					loseCapacity()
 				}
 				_ = json.NewEncoder(w).Encode(struct {
 					Head            protocol.Head
@@ -554,7 +665,7 @@ func TestBacklogAdmissionAfterIdleWait(t *testing.T) {
 			deadline, _, e := a.SealExpiredCollection(ctx, v1Schedule)
 			check(t, e)
 			health := live.Health()
-			if health.BacklogPaused != (reason == "backlog") || health.DiskPaused != (reason == "disk") || len(list.IDs) != 1 || !deadline.IsZero() {
+			if health.BacklogPaused != (tc.reason == "backlog") || health.DiskPaused != (tc.reason == "disk") || len(list.IDs) != 1 || !deadline.IsZero() {
 				t.Fatal("new collection admitted at capacity", live.Health(), len(list.IDs), deadline)
 			}
 		})

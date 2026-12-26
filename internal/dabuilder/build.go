@@ -36,9 +36,10 @@ func Build(ctx context.Context, out io.Writer, db, dir, source, settlement strin
 			return err
 		}
 		target := cursor.Target
+		policy := offlinePolicy(records, through, duration, compress)
 		parent := anchor
 		if !next {
-			parent, err = a.CoveredHead(anchor, target, schedule, records.InstalledHeadAt)
+			parent, err = a.CoveredHead(anchor, target, schedule, policy.InstalledHead)
 			if err != nil {
 				return err
 			}
@@ -46,14 +47,8 @@ func Build(ctx context.Context, out io.Writer, db, dir, source, settlement strin
 		if through > records.Head().H {
 			return errors.New("requested range is not committed")
 		}
-		readInstalled := func(_ context.Context, h uint64) ([]byte, error) { return records.InstalledRecord(h) }
-		policy := da.CollectionPolicy{
-			Opening: records.PublishedOpening, Anchor: records.PublicationAnchor,
-			Through: through, MaxWait: duration, Compress: compress,
-			InstalledHead: records.InstalledHeadAt, ReadInstalled: readInstalled,
-		}
 		for parent.H < through {
-			p, err := a.Collect(ctx, parent, target, schedule, policy, readInstalled)
+			p, err := a.Collect(ctx, parent, target, schedule, policy, policy.ReadInstalled)
 			if err != nil {
 				return err
 			}
@@ -70,6 +65,22 @@ func Build(ctx context.Context, out io.Writer, db, dir, source, settlement strin
 		}
 		return nil
 	})
+}
+
+func offlinePolicy(records metisnode.OfflineRecords, through uint64, duration time.Duration, compress bool) da.CollectionPolicy {
+	return da.CollectionPolicy{
+		Opening: records.PublishedOpening, Anchor: records.PublicationAnchor,
+		Through: through, MaxWait: duration, Compress: compress,
+		InstalledHead: func(h uint64) (protocol.Head, error) {
+			// An archive can be ahead of this offline source. Only heights
+			// beyond its tip are absent; errors within its history must surface.
+			if h > records.Head().H {
+				return protocol.Head{}, nil
+			}
+			return records.InstalledHeadAt(h)
+		},
+		ReadInstalled: func(_ context.Context, h uint64) ([]byte, error) { return records.InstalledRecord(h) },
+	}
 }
 
 func settlementRoute(ctx context.Context, route string, img *genesis.Image, a *da.Archive, installed func(uint64) (protocol.Head, error)) (prepared.Cursor, protocol.Head, error) {
