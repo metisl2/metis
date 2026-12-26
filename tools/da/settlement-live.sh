@@ -62,7 +62,7 @@ if [[ ${1:-} == maximum-recovery ]]; then
 fi
 node tools/da/deploy-local.mjs "$work"
 export METIS_RECOVERY_APPROVAL="$PWD/$work/recovery-approval.json"
-if [[ ${1:-} != safe && ${1:-} != snapshot ]]; then mkdir "$work/history"; fi
+if [[ ${1:-} != safe && ${1:-} != snapshot && ${1:-} != history-programs ]]; then mkdir "$work/history"; fi
 if [[ ${1:-} == maximum-recovery ]]; then
   bash tools/da/settlement-maximum-recovery.sh "$work"
   exit
@@ -111,7 +111,7 @@ if [[ ${1:-} == capacity || ${1:-} == capacity-range ]]; then
   fi
   exit
 fi
-if [[ ${1:-} == safe || ${1:-} == snapshot ]]; then
+if [[ ${1:-} == safe || ${1:-} == snapshot || ${1:-} == history-programs ]]; then
   METIS_MIXED_SIGNER_DIR="$PWD/$work/mixed-signer" bash tools/l1/source-history.sh "$work" "$work/history"
 else
   METIS_GENESIS_SOURCE_DIR="$PWD/$work/source" METIS_MIXED_HISTORY="$PWD/$work/history" go test -count=1 -run '^TestMixedHistory$' ./node

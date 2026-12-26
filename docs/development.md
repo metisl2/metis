@@ -398,10 +398,28 @@ Run `make contracts-build` and start each live gate with a fresh local deploymen
 | `bash tools/da/settlement-live.sh capacity-range` | 70 | `capacity-range-history.tar.gz` for 256 + 1 | `settlement-capacity/history-256.tar.gz` |
 | `bash tools/da/settlement-live.sh capacity` | 70 | Separate 256 and 1 Blob acceptances | Local cost and replay evidence only |
 | `bash tools/da/settlement-live.sh maximum-recovery` | 6 | `maximum-recovery-history.tar.gz` with nine final Blobs | `settlement-capacity/maximum-recovery-history.tar.gz` |
+| `bash tools/da/settlement-live.sh history-programs` | 5 | Accept H2 with the native-only development verifier, disable that configuration and accept H5 with the DA recovery verifier. Reopen both archive receipts after restart. | Local only |
 | `bash tools/da/settlement-live.sh snapshot` | 5, then 6 and 8 | Recover H5 from an H2 snapshot and compare the signed and unsigned exports. Verify the next Accepted at H6 and continue native replay to H8 after rotation. | Local only |
 | `bash tools/da/settlement-live.sh bridge` | 18 | Enabled Outbox, two messages, H18/E17 recovery and Rust `bridge_ranges` | Local only |
 
 For each exported pair run `cargo run --locked --quiet -p metis-da-blob --bin verify-da -- "$RUN/$NAME.inputs.json" "$RUN/$NAME.blobs"` with the matching prefix, for example `first`, `next`, `maximum` or `capacity`. Compare the output network, ordered IDs, height and execution-time interval, three commitments and total Blob count to that run's Prepared list and acceptance. Exercise publication and branch replacement separately with `bash tools/da/live-check.sh`, `bash tools/da/indexed-live.sh` and `bash tools/da/settlement-reorg.sh`.
+
+The Safe gate runs `bash tools/da/replay-fault-check.sh "$RUN" next`. To repeat it after shutdown, keep both one-Blob exports, the closed producer, recovered node, Prepared archive, publication evidence and captured History including `2.alternate.history.json`. Run outside the original Compose environment with Docker and the AWS CLI available. Without a Compose project or archive config the script populates a disposable local bucket from the saved Blobs. It uses `inputs export --l1-evidence` with the H5 AcceptedID for both closed nodes. The live gate also compares that output with a direct L1 export.
+
+The snapshot gate runs the same fault check immediately after importing H2. Later rotation tests can advance the original directory. To repeat after shutdown, set `RUN` to the absolute deployment directory and `SNAPSHOT` to its completed `snapshot.*` subdirectory. Import a fresh H2 seed from the saved export. Malformed History must leave an H5 gap, zero published heights and no installed generation. Retrying from the same seed must reach the producer's H5 head.
+
+```sh
+seed=$(mktemp -d "$RUN/seed.XXXXXX")
+jq --arg dir "$seed/full" --arg net "$RUN/source" '.Dir=$dir | .Network=$net' \
+  "$SNAPSHOT/full.json" > "$seed/full.json"
+go run -tags metis_dev_recovery ./cmd/metis-node snapshot import \
+  --route "$RUN/route.json" --config "$seed/full.json" \
+  --history-version "$(jq -er .HistoryVersion "$SNAPSHOT/trust.json")" \
+  --accepted-id "$(jq -er .AcceptedID "$SNAPSHOT/trust.json")" \
+  --checkpoint-id "$(jq -er .RegisteredID "$SNAPSHOT/trust.json")" \
+  "$SNAPSHOT/snapshot.json"
+bash tools/da/replay-fault-check.sh "$RUN" next --snapshot-datadir "$seed/full"
+```
 
 For each Safe and maximum-recovery run, execute `node tools/da/check-publication-export.mjs "$RUN" safe` or `node tools/da/check-publication-export.mjs "$RUN" maximum-recovery` respectively. The check reorders the log selection in a private copy, then changes one input per case. Both exports must reject the old registration wrapper, two-word events, a different group, missing first publication, incorrect ordering and a changed registration, publication or acceptance log index. Keep the original receipts and blocks for independent verification.
 
@@ -449,11 +467,19 @@ To refresh after a reviewed archive change, set `METIS_REPLAY_PROOF_INPUTS` to a
 
 Use separate checkouts, a fresh output path, Python 3.10 or later with assertions enabled, `/usr/bin/time` and the locked dependencies for each checkout. Build the old contract dependencies in its own checkout if necessary. The [driver](../tools/da/benchcodec/run.py) installs temporary Go and Rust test sources in both trees and removes them after compilation. Keep the original fixtures read-only and both trees idle during the run.
 
-Both versions use the current signed capacity fixture. Run `go test -count=1 ./node -run '^TestPublishedOpenings$'` to check the parent openings at all possible split heights. The historical Rust frame timer includes the legacy record boundary check. The current frame timer covers bounded decompression, with conditional record preflight included in the visit and full timers.
+To repeat the measurements in the [historical CSV](plans/m5-codec.csv), pin the driver, both implementations and the original capacity fixture. The driver at `5a8a1d87` reads the baseline's signed inputs. Compare layout and commitment fields separately from machine-dependent timings.
 
 ```sh
 mkdir -p build
 git worktree add --detach build/codec-old c8f28ee00e5f6c263c142951562b46632bee1b74
+git worktree add --detach build/codec-compact 5a8a1d87bc53cb3742bf8d81686fdae703d0aae3
+python3 build/codec-compact/tools/da/benchcodec/run.py build/codec-old build/codec-compact build/codec-historical
+python3 build/codec-compact/tools/da/benchcodec/report.py build/codec-historical > build/codec-historical.csv
+```
+
+For a current comparison, keep the same `build/codec-old` checkout and run the commands below. Both versions use the current signed capacity fixture. Run `go test -count=1 ./node -run '^TestPublishedOpenings$'` to check the parent openings at all possible split heights. The historical Rust frame timer includes the legacy record boundary check. The current frame timer covers bounded decompression, with conditional record preflight included in the visit and full timers.
+
+```sh
 python3 tools/da/benchcodec/run.py build/codec-old . build/codec-run
 python3 tools/da/benchcodec/report.py build/codec-run > build/codec.csv
 go test -run '^$' -bench '^(BenchmarkReplayDictionary|BenchmarkPreparedHistory)$' -benchmem -count=5 ./da

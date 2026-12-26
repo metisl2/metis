@@ -58,6 +58,8 @@ cmp "$run/snapshot.json" "$run/repaired.json"
 jq -n --arg dir "$run/full" --arg network "$work/source" \
   '{Dir:$dir,History:{Mode:"archive"},Network:$network,Listen:"/ip4/127.0.0.1/udp/0/quic-v1"}' > "$run/full.json"
 "$node" snapshot import "${trust[@]}" --config "$run/full.json" "$run/snapshot.json"
+# Exercise the unadvanced H2 seed before the rotation tests replay it.
+bash tools/da/replay-fault-check.sh "$work" next --snapshot-datadir "$run/full"
 # The imported snapshot authenticates H2. Its suffix must be recoverable
 # with no access to the native history files used for the control run.
 (
@@ -65,7 +67,9 @@ jq -n --arg dir "$run/full" --arg network "$work/source" \
   trap 'mv "$run/native-control" "$work/history"' EXIT
   bash tools/da/replay-finalized.sh "$work" next "$run/da-recovered" --snapshot-datadir "$run/full" > "$run/da-recovered.json"
 )
-jq -e --slurpfile expected "$work/head.json"   '.CommonHead==$expected[0] and .VerifiedThrough==$expected[0].H and .Gap==null' "$run/da-recovered.json" >/dev/null
+jq -e --slurpfile next "$work/next.accepted.json" --slurpfile expected "$work/head.json" '
+  .TargetAcceptedID==$next[0].acceptedID and .CommonHead==$expected[0] and .VerifiedThrough==$expected[0].H and .Gap==null
+' "$run/da-recovered.json" >/dev/null
 prepare_standalone_node "$node" "$run/da-recovered" "$work/source" archive > "$run/da-status.json"
 jq -e --slurpfile expected "$work/head.json" '.Head==$expected[0] and .Ranges.FirstRecord==3' "$run/da-status.json" >/dev/null
 

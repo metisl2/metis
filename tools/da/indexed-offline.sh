@@ -5,6 +5,22 @@ work=${1:?Supply the directory printed by tools/da/indexed-live.sh}
 export METIS_RECOVERY_APPROVAL="$(cd "$work" && pwd)/recovery-approval.json"
 run=$(mktemp -d "$work/blob-fault.XXXXXX")
 echo "$run"
+# Check the exported Go heads against the records decoded from the five Batches.
+verify=(cargo run --quiet --locked -p metis-da-blob --bin verify-da --)
+"${verify[@]}" "$work/indexed.inputs.json" "$work/indexed.blobs" > "$run/verified.json"
+reject_head() {
+  jq "$1" "$work/indexed.inputs.json" > "$run/changed.inputs.json"
+  if "${verify[@]}" "$run/changed.inputs.json" "$work/indexed.blobs" > "$run/changed.log" 2>&1; then
+    echo "Verified inconsistent exported head: $1" >&2
+    exit 1
+  fi
+  grep -Fq "$2" "$run/changed.log"
+}
+reject_head '.Parent.ConsensusRoot = .Post.ConsensusRoot' 'unexpected range, endpoint'
+reject_head '.Prepared[1].Parent.ExecutionRoot = .Parent.ExecutionRoot' 'Prepared parent differs from replay'
+reject_head '.Parent.E += 1 | .Prepared[0].Parent = .Parent' 'Prepared parent differs from replay'
+reject_head '.Post.E += 1' 'Batch endpoint differs from replay'
+
 source tools/executor/static-store.sh
 cleanup() {
   if [[ -d "$run/native-control" ]]; then mv "$run/native-control" "$work/history"; fi
@@ -68,8 +84,8 @@ done
 jq -e '.Gap.Reason | contains("blob differs from Manifest")' "$run/late-corrupt.json" >/dev/null
 "${upload[@]}" "$work/4.0.blob" "s3://$M7_BUCKET/audit/$later"
 "${replay[@]}" > "$run/restored.json"
-jq -e --slurpfile original "$work/da-recovered.json" --slurpfile head "$work/head.json" '
-  .==$original[0] and .CommonHead==$head[0] and .VerifiedThrough==5 and .Gap==null
+jq -e --arg id "$accepted" --slurpfile original "$work/da-recovered.json" --slurpfile head "$work/head.json" '
+  .TargetAcceptedID==$id and .==$original[0] and .CommonHead==$head[0] and .VerifiedThrough==5 and .Gap==null
 ' "$run/restored.json" >/dev/null
 
 # The five Batches share one Accepted. Start with all native proofs present

@@ -4,6 +4,10 @@ work=$1
 export METIS_DA_BIN="$PWD/$work/metis-da"
 export METIS_CHECK_ARCHIVE_GATE=1
 route="$work/route.json"
+if [[ ${2:-} == history-programs ]]; then
+  node tools/da/history-programs.mjs "$work" install
+  export METIS_RECOVERY_APPROVAL="$PWD/$work/history-approval.json"
+fi
 for name in first next; do
   through=2; if [[ "$name" == next ]]; then through=5; fi
   if [[ ${2:-} != snapshot || $name == first ]]; then
@@ -27,7 +31,12 @@ for name in first next; do
   if [[ ${2:-} == safe && $name == next ]]; then
     source tools/da/archive-fixture.sh "$work"
   fi
-  node tools/da/accept-local.mjs "$work" "$name"
+  if [[ ${2:-} == history-programs && $name == first ]]; then
+    node tools/da/accept-local.mjs "$work" first --proof-config-hash "$(jq -er .NativeProofConfigHash "$METIS_RECOVERY_APPROVAL")"
+    node tools/da/history-programs.mjs "$work" retire
+  else
+    node tools/da/accept-local.mjs "$work" "$name"
+  fi
   if [[ $name == first && -z ${2:-} ]]; then
     # Simulate interruption after inclusion but before the local receipt was saved.
     cp "$work/window/settlement-first.json" "$work/first.checkpoint.json"
@@ -61,11 +70,17 @@ nonce=$(cast nonce "$registrar" --rpc-url "$el")
 node tools/genesis/register-checkpoint.mjs "$work" consume-accepted "$accepted"
 test "$(cast nonce "$registrar" --rpc-url "$el")" = "$nonce"
 node tools/da/accepted-evidence.mjs "$work"
+if [[ ${2:-} == history-programs ]]; then
+  bash tools/da/replay-finalized.sh "$work" next "$work/recovered" --history "$work/history" > "$work/recovered.json"
+  jq -e --arg id "$accepted" --slurpfile expected "$work/head.json" '.TargetAcceptedID==$id and .CommonHead==$expected[0] and .VerifiedThrough==5 and .Gap==null' "$work/recovered.json" >/dev/null
+  METIS_HISTORY_PROGRAMS="$PWD/$work" go test -tags metis_dev_recovery -v -count=1 ./internal/noderun -run '^TestHistoricalProgramRetention$'
+  exit
+fi
 # No native replay files exist at the recovery input path during these runs.
 mv "$work/history" "$work/native-control"
 trap 'mv "$work/native-control" "$work/history"' EXIT
 bash tools/da/replay-finalized.sh "$work" next "$work/recovered" > "$work/recovered.json"
-jq -e --slurpfile expected "$work/head.json" '.CommonHead==$expected[0] and .VerifiedThrough==5 and .Gap==null' "$work/recovered.json" >/dev/null
+jq -e --arg id "$accepted" --slurpfile expected "$work/head.json" '.TargetAcceptedID==$id and .CommonHead==$expected[0] and .VerifiedThrough==5 and .Gap==null' "$work/recovered.json" >/dev/null
 if [[ ${2:-} == safe ]]; then
   "$work/metis-node" replay finalized --network "$work/source" --route "$work/route.json" \
     --l1-evidence "$work/publication-evidence-next" --l1-references "$work/sources.json" \
@@ -91,10 +106,10 @@ checks=TestFinalizedArchiveMaintenance
 if [[ ${2:-} == safe || ${2:-} == snapshot ]]; then
   METIS_SETTLED_ANCHORS="$PWD/$work" METIS_RETENTION_FIXTURE="$PWD/$work" \
     go test -v -count=1 ./node -run '^Test(SettledAnchorCarriers|BoundOfflineSignaturePrune)$'
-  checks+='|TestRecoveredSigningHistory|TestOfflineReplayNeedsFinality|TestRecoveredInheritEndpoint|TestRecoveredHistoryBoundary|TestRecoveredFinalityHalt'
+  checks+='|TestRecoveredSigningHistory|TestOfflineReplayNeedsFinality|TestRecoveredInheritEndpoint|TestRecoveredHistoryBoundary|TestRecoveredFinalityHalt|TestRecoveredFinalitySuffix'
 fi
 if [[ ${2:-} == snapshot ]]; then
-  checks+='|TestFinalizedHistoryLifecycle|TestValidatorHistoryWitness|TestNativeOnlyHistoryWitness'
+  checks+='|TestFinalizedHistoryLifecycle|TestValidatorHistoryWitness|TestNativeOnlyHistoryWitness|TestHistoryAuditPreservesEvidence'
   METIS_RETENTION_FIXTURE="$PWD/$work" go test -tags metis_dev_recovery -v -count=1 -timeout 20m ./node -run '^TestHistoryPruneCrash$'
 fi
 METIS_RETENTION_FIXTURE="$PWD/$work" go test -tags metis_dev_recovery -v -count=1 -timeout 30m ./internal/noderun -run "^($checks)$"
