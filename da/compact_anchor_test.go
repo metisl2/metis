@@ -314,7 +314,7 @@ func TestCompactAnchorCarriers(t *testing.T) {
 		parent := v.records[0].BuildContext().Parent
 		batch := batchStream{published: genesisPublished, previous: replayLink{parent: parent}}
 		for i, r := range v.Records {
-			in, err := batch.admit(r.Height, v.wire[i], v1Schedule, true, read)
+			in, err := batch.admit(r.Height, v.wire[i], v1Schedule, true, nil, read)
 			if err != nil || in == nil || len(in.anchor) != r.AnchorBytes || batch.published != r.Parent || in.published != r.Published {
 				t.Fatalf("admission H%d: %v", i+1, err)
 			}

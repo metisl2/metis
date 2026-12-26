@@ -84,7 +84,7 @@ func TestFollowTemporaryOutage(t *testing.T) {
 			return
 		}
 		if r.URL.Path != "/committed/1" {
-			w.WriteHeader(503)
+			http.NotFound(w, r)
 			return
 		}
 		entry := struct {
@@ -115,6 +115,13 @@ func TestFollowTemporaryOutage(t *testing.T) {
 	src := commitSource{url: source.URL, schedule: schedule}
 	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	defer cancel()
+	t.Run("uncommitted tail allows a shorter batch", func(t *testing.T) {
+		check, stop := context.WithTimeout(ctx, 2*time.Second)
+		defer stop()
+		if tail, _, err := src.wait(check, 2, true); err != nil || tail != (protocol.Head{}) {
+			t.Fatal("waited for an uncommitted tail", tail, err)
+		}
+	})
 	// With no accepted record the collection must not impose a sealing deadline.
 	emptyCtx, stopEmpty := context.WithCancel(t.Context())
 	_, err = a.Collect(emptyCtx, rec.Open.Parent, da.SettlementTarget{Instance: common.Hash{4}}, schedule, da.CollectionPolicy{Opening: testda.PublishedOpening, Through: 2, MaxWait: time.Millisecond}, func(request context.Context, _ uint64) ([]byte, error) {
@@ -136,6 +143,38 @@ func TestFollowTemporaryOutage(t *testing.T) {
 	if err != nil || p.Manifest.EndHeight != 1 || p.FinalizationStartedAt.Before(p.CollectionStartedAt.Add(50*time.Millisecond)) {
 		t.Fatal("missed independent deadline", p.Manifest.EndHeight, err)
 	}
+
+	t.Run("new target after source signature retirement", func(t *testing.T) {
+		var probes atomic.Int32
+		headers := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/committed/1" || r.URL.Query().Get("form") != "header" {
+				t.Errorf("requested retired material: %s", r.URL)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			if probes.Add(1) == 1 {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(struct {
+				Head            protocol.Head
+				ResultHeader    *protocol.ResultHeader
+				ExecutionHeader *types.Header
+			}{head, &rec.Header, &el})
+		}))
+		defer headers.Close()
+		target, parent := da.SettlementTarget{Instance: common.Hash{5}}, rec.Open.Parent
+		route := func(context.Context) (da.SettlementTarget, protocol.Head, error) { return target, parent, nil }
+		if err := collectWhileCurrent(ctx, a, commitSource{url: headers.URL, schedule: schedule}, time.Minute, parent, target, parent, route); err != nil {
+			t.Fatal(err)
+		}
+		installed := func(h uint64) (protocol.Head, error) { return [2]protocol.Head{parent, head}[h], nil }
+		var reused da.Prepared
+		end, err := a.WalkCovered(parent, target, schedule, installed, func(batch da.Prepared, _ protocol.Head) { reused = batch })
+		if err != nil || end != head || reused.ID != p.ID || !reused.PreparedAt.Equal(p.PreparedAt) {
+			t.Fatal("missing original frozen batch on second route", end, err)
+		}
+	})
 
 	for i, name := range []string{"wrong execution number", "wrong execution root", "missing execution header", "substituted execution header"} {
 		t.Run(name, func(t *testing.T) {

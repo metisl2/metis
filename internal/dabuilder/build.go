@@ -47,7 +47,11 @@ func Build(ctx context.Context, out io.Writer, db, dir, source, settlement strin
 			return errors.New("requested range is not committed")
 		}
 		readInstalled := func(_ context.Context, h uint64) ([]byte, error) { return records.InstalledRecord(h) }
-		policy := da.CollectionPolicy{Opening: records.PublishedOpening, Anchor: records.PublicationAnchor, Through: through, MaxWait: duration, Compress: compress, ReadInstalled: readInstalled}
+		policy := da.CollectionPolicy{
+			Opening: records.PublishedOpening, Anchor: records.PublicationAnchor,
+			Through: through, MaxWait: duration, Compress: compress,
+			InstalledHead: records.InstalledHeadAt, ReadInstalled: readInstalled,
+		}
 		for parent.H < through {
 			p, err := a.Collect(ctx, parent, target, schedule, policy, readInstalled)
 			if err != nil {

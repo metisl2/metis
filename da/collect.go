@@ -23,8 +23,11 @@ type CollectionPolicy struct {
 	Through  uint64
 	MaxWait  time.Duration
 	Compress bool
-	// ReadInstalled probes a reusable batch tail without waiting for future records.
-	// A nil record with no error means the height is unavailable.
+	// InstalledHead checks a frozen tail independently of signature retention.
+	// A zero Head means the source has not reached the height yet.
+	InstalledHead func(uint64) (protocol.Head, error)
+	// ReadInstalled allows a nonblocking signed probe and repair of another
+	// target's selection. Omit it when material reads may wait for the source.
 	ReadInstalled func(context.Context, uint64) ([]byte, error)
 }
 
@@ -62,7 +65,7 @@ func (a *Archive) Collect(ctx context.Context, parent protocol.Head, target Sett
 	if err != nil {
 		return Prepared{}, err
 	}
-	if active.First.IsZero() && policy.ReadInstalled != nil {
+	if active.First.IsZero() && (policy.InstalledHead != nil || policy.ReadInstalled != nil) {
 		p, ok, err := a.reusable(ctx, parent, slotKey(parent.H+1), policy.Through, schedule, policy, policy.ReadInstalled)
 		switch {
 		case errors.Is(err, errUnusableArtifact), errors.Is(err, ErrPreparedInputReleased):
@@ -120,23 +123,30 @@ func (a *Archive) reusable(ctx context.Context, parent protocol.Head, slot []byt
 	if err != nil || !ok || p.Manifest.EndHeight > through {
 		return p, false, err
 	}
-	raw, err := load(ctx, p.Manifest.EndHeight)
-	if err != nil || raw == nil {
-		return p, false, err
-	}
-	r, err := protocol.DecodeRecord(raw)
-	if err != nil {
-		return p, false, err
-	}
-	root, err := protocol.HashTreeRoot(&r.Header)
-	if err != nil {
-		return p, false, err
-	}
-	if common.Hash(protocol.DeriveBlockID(protocol.HeaderRoot(root))) != p.Manifest.LastBlockID {
-		return p, false, nil
+	if policy.InstalledHead != nil {
+		tail, err := policy.InstalledHead(p.Manifest.EndHeight)
+		if err != nil || tail.H != p.Manifest.EndHeight || tail.BlockID != p.Manifest.LastBlockID {
+			return p, false, err
+		}
+	} else {
+		raw, err := load(ctx, p.Manifest.EndHeight)
+		if err != nil || raw == nil {
+			return p, false, err
+		}
+		r, err := protocol.DecodeRecord(raw)
+		if err != nil {
+			return p, false, err
+		}
+		root, err := protocol.HashTreeRoot(&r.Header)
+		if err != nil {
+			return p, false, err
+		}
+		if common.Hash(protocol.DeriveBlockID(protocol.HeaderRoot(root))) != p.Manifest.LastBlockID {
+			return p, false, nil
+		}
 	}
 	err = a.verifyFrozen(p, schedule)
-	if errors.Is(err, errUnusableArtifact) {
+	if errors.Is(err, errUnusableArtifact) && load != nil {
 		err = a.repair(ctx, p, schedule, policy, load)
 	}
 	return p, true, err
@@ -240,21 +250,21 @@ func (active *collection) accept(a *Archive, h uint64, raw, anchor []byte, wait 
 func (active *collection) prepare(ctx context.Context, a *Archive, batch *batchStream, h uint64, raw []byte, schedule protocol.Schedule, policy CollectionPolicy) (*admission, error) {
 	recorded := h <= active.End
 	first := len(batch.steps) == 0
-	if first && !recorded {
-		if policy.Opening == nil {
-			return nil, errors.New("missing Published opening source")
+	open := func() (common.Hash, error) {
+		if !recorded {
+			if policy.Opening == nil {
+				return common.Hash{}, errors.New("missing Published opening source")
+			}
+			opening, err := policy.Opening(ctx, active.Parent)
+			if err != nil {
+				return common.Hash{}, err
+			}
+			active.Opening = opening
 		}
-		opening, err := policy.Opening(ctx, active.Parent)
-		if err != nil {
-			return nil, err
-		}
-		active.Opening = opening
-	}
-	if first {
-		batch.published = active.Opening.ParentPublishedAnchorRoot
+		return active.Opening.ParentPublishedAnchorRoot, nil
 	}
 	unavailable := false
-	encoded, err := batch.admit(h, raw, schedule, recorded, func(plan common.Hash) ([]byte, error) {
+	encoded, err := batch.admit(h, raw, schedule, recorded, open, func(plan common.Hash) ([]byte, error) {
 		anchor, err := active.read(ctx, a, h, append(recordKey(h), 'a'), func(ctx context.Context, h uint64) ([]byte, error) {
 			if policy.Anchor == nil {
 				return nil, errors.New("missing UPDATE anchor source")

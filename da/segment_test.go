@@ -70,7 +70,7 @@ func TestProvenReplayExpandedBudget(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				value, err := batch.admit(record.Header.Height, raw, v1Schedule, false, nil)
+				value, err := batch.admit(record.Header.Height, raw, v1Schedule, false, nil, nil)
 				admitted := value != nil
 				if err != nil || admitted != (i < heights-1 || extra == 0) {
 					t.Fatalf("collector admission at height %d: %t, %v", i+1, admitted, err)

@@ -541,11 +541,14 @@ func stageCarrier(tx ethdb.Batch, id common.Hash, blobs []kzg4844.Blob, o genesi
 
 // Validate an existing freeze before persisting a new sealing intent. The
 // compression setting survives loss of the metadata and its original PreparedAt.
-func (a *Archive) checkFreeze(id common.Hash) (previouslyFrozen bool, err error) {
+func (a *Archive) checkFreeze(id common.Hash, parent protocol.Head) (previouslyFrozen bool, err error) {
 	if err := a.checkWitnessOpen(id); err != nil {
 		return false, err
 	}
-	if _, err := a.Get(id); !errors.Is(err, ErrPreparedInputNotFound) {
+	if prior, err := a.Get(id); !errors.Is(err, ErrPreparedInputNotFound) {
+		if err == nil && prior.Parent != parent {
+			return false, errUnusableArtifact
+		}
 		return err == nil, err
 	}
 	found, err := a.db.Has(objectKey('c', id))
@@ -571,7 +574,7 @@ func (a *Archive) freeze(ctx context.Context, active collection, finalizing time
 	if _, err = RecoverBatch(m, blobs, schedule, active.Opening.ParentPublishedAnchorRoot); err != nil {
 		return Prepared{}, err
 	}
-	previouslyFrozen, err := a.checkFreeze(id)
+	previouslyFrozen, err := a.checkFreeze(id, parent)
 	if err != nil {
 		if errors.Is(err, ErrPreparedInputReleased) || errors.Is(err, errUnusableArtifact) {
 			return Prepared{}, a.rejectDuplicate(err)
@@ -640,10 +643,14 @@ func (a *Archive) publishPrepared(p Prepared, target SettlementTarget) (Prepared
 	tx := a.db.NewBatch()
 	defer tx.Close()
 	if found {
-		p, err = a.prepared(p.ID)
+		prior, err := a.prepared(p.ID)
 		if err != nil {
 			return Prepared{}, err
 		}
+		if prior.Parent != p.Parent {
+			return Prepared{}, errUnusableArtifact
+		}
+		p = prior
 	} else {
 		p.PreparedAt = time.Now().UTC()
 		p.FinalizationDuration = p.PreparedAt.Sub(p.FinalizationStartedAt)
@@ -814,6 +821,19 @@ func (a *Archive) repairOpening(ctx context.Context, p Prepared, policy Collecti
 	return o, err
 }
 
+// A missing UPDATE prevents this repair. A source failure must propagate
+// even when probing a Batch selected by a different target.
+func (p CollectionPolicy) repairAnchor(ctx context.Context, h uint64, plan common.Hash) ([]byte, error) {
+	if p.Anchor == nil {
+		return nil, errUnusableArtifact
+	}
+	raw, err := p.Anchor(ctx, h, plan)
+	if err == nil && raw == nil {
+		return nil, errUnusableArtifact
+	}
+	return raw, err
+}
+
 // Repair in isolation: a different collection deadline, compression preference
 // or target must never change a frozen task or displace a durable collection.
 func (a *Archive) repair(ctx context.Context, p Prepared, schedule protocol.Schedule, policy CollectionPolicy, load func(context.Context, uint64) ([]byte, error)) error {
@@ -823,11 +843,12 @@ func (a *Archive) repair(ctx context.Context, p Prepared, schedule protocol.Sche
 	}
 	tx := a.db.NewBatch()
 	defer tx.Close()
-	o, err := a.repairOpening(ctx, p, policy)
-	if err != nil {
-		return err
+	var o genesis.PublishedOpening
+	opening := func() (common.Hash, error) {
+		o, err = a.repairOpening(ctx, p, policy)
+		return o.ParentPublishedAnchorRoot, err
 	}
-	batch := batchStream{previous: replayLink{parent: p.Parent}, published: o.ParentPublishedAnchorRoot}
+	batch := batchStream{previous: replayLink{parent: p.Parent}}
 	for h := p.Manifest.StartHeight; ; h++ {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -839,11 +860,8 @@ func (a *Archive) repair(ctx context.Context, p Prepared, schedule protocol.Sche
 		if wire == nil {
 			return errUnusableArtifact
 		}
-		in, err := batch.admit(h, wire, schedule, true, func(plan common.Hash) ([]byte, error) {
-			if policy.Anchor == nil {
-				return nil, errUnusableArtifact
-			}
-			return policy.Anchor(ctx, h, plan)
+		in, err := batch.admit(h, wire, schedule, true, opening, func(plan common.Hash) ([]byte, error) {
+			return policy.repairAnchor(ctx, h, plan)
 		})
 		if err != nil {
 			return err
@@ -933,6 +951,11 @@ func (a *Archive) selected(parent protocol.Head, key []byte) (Prepared, bool, er
 	}
 	p, err := a.Get(common.BytesToHash(id))
 	if errors.Is(err, ErrPreparedInputNotFound) {
+		return Prepared{}, false, errUnusableArtifact
+	}
+	// A genuinely different chain may replace the selection. The same
+	// parent BlockID must still describe the entire installed Head.
+	if err == nil && p.Parent.BlockID == parent.BlockID && p.Parent != parent {
 		return Prepared{}, false, errUnusableArtifact
 	}
 	return p, err == nil && p.Parent == parent, err

@@ -33,7 +33,7 @@ func TestPreparedMetadataReplanning(t *testing.T) {
 	load := func(_ context.Context, h uint64) ([]byte, error) { return raw[h], nil }
 	owner := SettlementTarget{Instance: common.Hash{1}}
 	next := SettlementTarget{Instance: common.Hash{2}}
-	for _, damage := range []string{"missing", "truncated", "wrong blob hash", "missing PreparedAt", "storage error"} {
+	for _, damage := range []string{"missing", "truncated", "wrong blob hash", "missing PreparedAt", "wrong parent", "storage error"} {
 		t.Run(damage, func(t *testing.T) {
 			dir := t.TempDir()
 			a, err := OpenArchive(dir, false)
@@ -71,11 +71,14 @@ func TestPreparedMetadataReplanning(t *testing.T) {
 				err = a.db.Delete(key)
 			case "truncated":
 				err = a.db.Put(key, original[:len(original)-1])
-			case "wrong blob hash", "missing PreparedAt":
+			case "wrong blob hash", "missing PreparedAt", "wrong parent":
 				bad := old
-				if damage == "wrong blob hash" {
+				switch damage {
+				case "wrong parent":
+					bad.Parent.ConsensusRoot[0] ^= 1
+				case "wrong blob hash":
 					bad.BlobVersionedHashes = []common.Hash{{}}
-				} else {
+				case "missing PreparedAt":
 					bad.PreparedAt = time.Time{}
 				}
 				data, marshalErr := json.Marshal(bad)
@@ -87,6 +90,11 @@ func TestPreparedMetadataReplanning(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			policy.Through = 1
+			if _, err := collect(owner); err == nil {
+				t.Error("returned damaged metadata for the original BatchID")
+			}
+			policy.Through = 2
 			if _, err := collect(owner); err == nil {
 				t.Error("accepted damaged metadata for the original task")
 			}
@@ -115,8 +123,13 @@ func TestPreparedMetadataReplanning(t *testing.T) {
 			if err != nil || !reflect.DeepEqual(page.IDs, []common.Hash{old.ID, independent.ID}) {
 				t.Error("duplicate changed the prepared index", page, err)
 			}
-			if _, err := a.Get(old.ID); err == nil {
+			if _, err := a.PreparedOpening(old.ID); err == nil {
 				t.Error("recreated missing or damaged metadata")
+			}
+			if damage != "wrong parent" {
+				if _, err := a.Get(old.ID); err == nil {
+					t.Error("returned malformed carrier metadata")
+				}
 			}
 			if got, err := a.Get(independent.ID); err != nil || !reflect.DeepEqual(got, independent) {
 				t.Error("independent batch changed", err)

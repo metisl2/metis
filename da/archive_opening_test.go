@@ -3,9 +3,11 @@ package da
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -91,6 +93,41 @@ func TestCollectionPublishedInputs(t *testing.T) {
 		frozen, err := a.Collect(t.Context(), parent, target, v1Schedule, p, load)
 		if err != nil || frozen.Manifest.EndHeight != 2 {
 			t.Fatal("failed to seal the complete prefix", frozen.Manifest.EndHeight, err)
+		}
+	})
+	t.Run("independent prefix after missing repair anchor", func(t *testing.T) {
+		a, err := OpenArchive(t.TempDir(), false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = a.Close() }()
+		start := source.records[0].BuildContext().Parent
+		p := policy
+		p.ReadInstalled = load
+		old, err := a.Collect(t.Context(), start, target, v1Schedule, p, load)
+		if err != nil || old.Manifest.EndHeight != 5 {
+			t.Fatal("original collection", err)
+		}
+		if err := a.db.Delete(binary.BigEndian.AppendUint32(objectKey('b', old.ID), 0)); err != nil {
+			t.Fatal(err)
+		}
+		p.Anchor = func(ctx context.Context, h uint64, plan common.Hash) ([]byte, error) {
+			if plan == source.Records[1].Plan {
+				return nil, nil
+			}
+			return material(ctx, h, plan)
+		}
+		if _, err := a.Collect(t.Context(), start, target, v1Schedule, p, load); err == nil {
+			t.Fatal("incomplete repair changed the original selection")
+		}
+		other := SettlementTarget{Instance: common.Hash{5}}
+		next, err := a.Collect(t.Context(), start, other, v1Schedule, p, load)
+		if err != nil || next.ID == old.ID || next.Manifest.EndHeight != 1 {
+			t.Fatal("failed to seal H1 independently", err)
+		}
+		restored, err := a.Collect(t.Context(), start, target, v1Schedule, policy, load)
+		if err != nil || !reflect.DeepEqual(restored, old) {
+			t.Fatal("lost original frozen task", err)
 		}
 	})
 	dir := t.TempDir()
@@ -185,6 +222,20 @@ func TestCollectionPublishedInputs(t *testing.T) {
 	if _, err = a.PreparedOpening(p.ID); err == nil {
 		t.Fatal("served missing opening")
 	}
+	t.Run("repair checks version before opening", func(t *testing.T) {
+		other, err := protocol.NewSchedule(2, 0, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rotated := policy
+		rotated.Opening = func(context.Context, protocol.Head) (genesis.PublishedOpening, error) {
+			t.Fatal("requested a retired opening for an incompatible Batch")
+			return genesis.PublishedOpening{}, nil
+		}
+		if _, err := a.Collect(t.Context(), parent, target, other, rotated, load); err == nil || !strings.Contains(err.Error(), "outside scheduled protocol version") {
+			t.Fatal("expected scheduled version mismatch", err)
+		}
+	})
 	wrong := policy
 	wrong.Anchor = func(context.Context, uint64, common.Hash) ([]byte, error) {
 		return source.anchor(source.Records[0].Plan)

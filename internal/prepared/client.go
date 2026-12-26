@@ -16,6 +16,9 @@ import (
 
 var ErrNotAvailable = errors.New("requested object is unavailable")
 
+// ErrObjectNotFound distinguishes a missing height from a temporary outage.
+var ErrObjectNotFound = fmt.Errorf("%w: HTTP 404", ErrNotAvailable)
+
 var errObjectTooLarge = errors.New("read exceeds object limit")
 
 func TemporarilyUnavailable(err error) bool {
@@ -39,7 +42,10 @@ func ReadObject(ctx context.Context, url string, maxBytes int) ([]byte, error) {
 		return nil, err
 	}
 	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusServiceUnavailable || resp.StatusCode == http.StatusBadGateway || resp.StatusCode == http.StatusGatewayTimeout {
+	if resp.StatusCode == http.StatusNotFound {
+		return nil, ErrObjectNotFound
+	}
+	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusServiceUnavailable || resp.StatusCode == http.StatusBadGateway || resp.StatusCode == http.StatusGatewayTimeout {
 		return nil, ErrNotAvailable
 	}
 	if resp.StatusCode == 409 {

@@ -393,7 +393,7 @@ func TestCompactSourceCommitments(t *testing.T) {
 				t.Fatal("direct projection", err)
 			}
 			b := batchStream{published: genesisPublished, previous: replayLink{parent: heads[0]}}
-			if _, err := b.admit(1, wire, v1Schedule, false, nil); err == nil || err.Error() != tc.want {
+			if _, err := b.admit(1, wire, v1Schedule, false, nil, nil); err == nil || err.Error() != tc.want {
 				t.Fatal("incremental admission", err)
 			}
 		})
@@ -522,7 +522,7 @@ func TestCompactSegmentLimits(t *testing.T) {
 	source := loadSourceRecords(t)
 	for _, extra := range []int{0, 1} {
 		b := batchStream{published: genesisPublished, previous: replayLink{parent: source.records[0].BuildContext().Parent}}
-		first, err := b.admit(1, source.wire[0], v1Schedule, false, source.anchor)
+		first, err := b.admit(1, source.wire[0], v1Schedule, false, nil, source.anchor)
 		if err != nil || first == nil {
 			t.Fatal(err)
 		}
@@ -531,12 +531,12 @@ func TestCompactSegmentLimits(t *testing.T) {
 		}
 		// Leave enough room for the record and all but (extra) Anchor bytes.
 		b.segmentExpanded = MaxSegmentBytes - (4 + 804 + 252) + extra
-		second, err := b.admit(2, source.wire[1], v1Schedule, false, source.anchor)
+		second, err := b.admit(2, source.wire[1], v1Schedule, false, nil, source.anchor)
 		if err != nil || second == nil || len(second.compact) != []int{305, 457}[extra] || len(second.anchor) != 252 || b.published != source.Anchors[1].Root {
 			t.Fatal("UPDATE did not select the correct Segment prefix", extra, err)
 		}
 		b.total = MaxBatchBytes - 8 - (4 + 804 + 252) + extra
-		second, err = b.admit(2, source.wire[1], v1Schedule, false, source.anchor)
+		second, err = b.admit(2, source.wire[1], v1Schedule, false, nil, source.anchor)
 		if err != nil || (second != nil) != (extra == 0) || b.published != source.Anchors[1].Root {
 			t.Fatal("UPDATE incorrectly reserved Batch capacity", extra, err)
 		}

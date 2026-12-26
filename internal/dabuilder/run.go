@@ -144,13 +144,13 @@ func (s commitSource) verifyGenesis(ctx context.Context, img *genesis.Image) err
 }
 
 func (s commitSource) next(ctx context.Context, height uint64) ([]byte, error) {
-	_, raw, err := s.wait(ctx, height)
+	_, raw, err := s.wait(ctx, height, false)
 	return raw, err
 }
 
-func (s commitSource) wait(ctx context.Context, height uint64) (protocol.Head, []byte, error) {
+func (s commitSource) wait(ctx context.Context, height uint64, headerOnly bool) (protocol.Head, []byte, error) {
 	for {
-		if s.capacity != nil && !s.capacity.space() {
+		if !headerOnly && s.capacity != nil && !s.capacity.space() {
 			select {
 			case <-ctx.Done():
 				return protocol.Head{}, nil, context.Cause(ctx)
@@ -158,7 +158,12 @@ func (s commitSource) wait(ctx context.Context, height uint64) (protocol.Head, [
 				continue
 			}
 		}
-		head, raw, err := s.read(ctx, height)
+		head, raw, err := s.readCommit(ctx, height, headerOnly)
+		// A missing tail allows a shorter collection. An outage says
+		// nothing about the tail, and the signatures may be retired.
+		if headerOnly && errors.Is(err, prepared.ErrObjectNotFound) {
+			return protocol.Head{}, nil, nil
+		}
 		if !prepared.TemporarilyUnavailable(err) {
 			return head, raw, err
 		}
@@ -452,14 +457,13 @@ func collectWhileCurrent(ctx context.Context, a *da.Archive, src commitSource, d
 	poll := time.NewTicker(pollInterval)
 	defer poll.Stop()
 	go watchParent(collecting, stop, watched, changed, target, accepted, routeHead, poll.C)
-	probe := func(ctx context.Context, height uint64) ([]byte, error) {
-		_, raw, err := src.read(ctx, height)
-		if prepared.TemporarilyUnavailable(err) {
-			return nil, nil
-		}
-		return raw, err
+	// Never wait for another target's missing repair material. Only the
+	// selected target or the new collection can wait for signed inputs.
+	probe := func(height uint64) (protocol.Head, error) {
+		tail, _, err := src.wait(collecting, height, true)
+		return tail, err
 	}
-	policy := da.CollectionPolicy{Opening: src.opening, Anchor: src.anchor, Through: math.MaxUint64, MaxWait: duration, Compress: true, ReadInstalled: probe}
+	policy := da.CollectionPolicy{Opening: src.opening, Anchor: src.anchor, Through: math.MaxUint64, MaxWait: duration, Compress: true, InstalledHead: probe}
 	// An idle read reserves neither disk space nor backlog capacity. Durable records
 	// are read from the Archive, so only the first new input needs admission.
 	paused := errors.New("collection paused")

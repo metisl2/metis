@@ -111,7 +111,7 @@ func TestPublicKeyDictionary(t *testing.T) {
 				} else {
 					b.total = available + extra
 				}
-				admitted, err := b.admit(signed.Header.Height, wire, v1Schedule, false, nil)
+				admitted, err := b.admit(signed.Header.Height, wire, v1Schedule, false, nil, nil)
 				if (err != nil) != (encodedBudget && extra == 1) || (admitted != nil) != (extra == 0) {
 					t.Fatalf("encoded=%t extra=%d admission: %v", encodedBudget, extra, err)
 				}

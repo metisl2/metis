@@ -456,6 +456,12 @@ func TestCollectionSourceBoundary(t *testing.T) {
 	if _, err := a.Collect(t.Context(), heads[1], SettlementTarget{}, schedule, CollectionPolicy{Opening: testda.PublishedOpening, Through: 2, MaxWait: time.Minute}, func(_ context.Context, h uint64) ([]byte, error) { return raw[h], nil }); err == nil || !strings.Contains(err.Error(), "unsupported protocol version") {
 		t.Fatal("unsupported first record did not stop the next batch", err)
 	}
+	// A rotated source may no longer serve the parent tree. This must
+	// not turn an unsupported first Open into a wait for missing material.
+	_, err = a.Collect(t.Context(), heads[1], SettlementTarget{}, schedule, CollectionPolicy{Through: 2, MaxWait: time.Minute}, func(_ context.Context, h uint64) ([]byte, error) { return raw[h], nil })
+	if err == nil || !strings.Contains(err.Error(), "unsupported protocol version") {
+		t.Fatal("opening lookup masked unsupported version", err)
+	}
 }
 
 func upgradeFixture(t *testing.T) (*protocol.Record, protocol.Schedule) {
@@ -641,7 +647,7 @@ func TestReplayExecutionTimes(t *testing.T) {
 	}
 	batch := batchStream{previous: replayLink{parent: r.Open.Parent}}
 	batch.previous.parent.Time = 1010
-	if _, err := batch.admit(r.Header.Height, wire, schedule, false, nil); err == nil {
+	if _, err := batch.admit(r.Header.Height, wire, schedule, false, nil, nil); err == nil {
 		t.Fatal("accepted rollback across batch boundary")
 	}
 }

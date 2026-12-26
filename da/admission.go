@@ -71,13 +71,14 @@ func (batch *batchStream) finish(parent protocol.Head, end uint64) (BatchManifes
 	return m, nil
 }
 
-func (b *batchStream) admit(h uint64, raw []byte, schedule protocol.Schedule, recorded bool, anchor func(common.Hash) ([]byte, error)) (*admission, error) {
+func (b *batchStream) admit(h uint64, raw []byte, schedule protocol.Schedule, recorded bool, opening func() (common.Hash, error), anchor func(common.Hash) ([]byte, error)) (*admission, error) {
 	r, err := protocol.DecodeRecord(raw)
 	if err != nil {
 		return nil, err
 	}
 	c := r.BuildContext()
-	if r.Header.ParentID != b.previous.parent.BlockID || r.Header.Height != h || c.Parent.Time != b.previous.parent.Time || len(b.steps) == 0 && c.Parent != b.previous.parent {
+	first := len(b.steps) == 0
+	if r.Header.ParentID != b.previous.parent.BlockID || r.Header.Height != h || c.Parent.Time != b.previous.parent.Time || first && c.Parent != b.previous.parent {
 		return nil, errors.New("source record does not extend installed history")
 	}
 	inputs, err := r.ReplayInputs()
@@ -90,7 +91,7 @@ func (b *batchStream) admit(h uint64, raw []byte, schedule protocol.Schedule, re
 	if schedule.VersionAt(c.ExecutionTime) != c.ProtocolVersion {
 		return nil, errors.New("open outside scheduled protocol version")
 	}
-	if len(b.steps) == 0 {
+	if first {
 		if _, err = schedule.RequireVersion(c.ExecutionTime); err != nil {
 			return nil, err
 		}
@@ -98,6 +99,12 @@ func (b *batchStream) admit(h uint64, raw []byte, schedule protocol.Schedule, re
 		return nil, errors.New("source network changed during collection")
 	} else if c.ProtocolVersion != b.version {
 		return nil, nil
+	}
+	if first && opening != nil {
+		b.published, err = opening()
+		if err != nil {
+			return nil, err
+		}
 	}
 	size, anchorBytes, published := replayEntrySize(&inputs, b.published)
 	auth, err := compactObligations(&inputs, b.previous)
