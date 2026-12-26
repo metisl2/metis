@@ -364,6 +364,11 @@ func (s *service) BlockIDAt(height uint64) (common.Hash, error) {
 func (s *service) historyPublication(ctx context.Context, height uint64) (p2p.ReplayPublication, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	// A retired Validator can sign catch-up routes for a lagging Gateway.
+	// A safety halt must stop those signatures even for locally held records.
+	if s.node.Halted() {
+		return p2p.ReplayPublication{}, consensus.ErrSafetyHalt
+	}
 	replay, err := s.node.ExportSignedReplay(height)
 	if errors.Is(err, storage.ErrPublishedSourceMissing) && s.role == ValidatorRole {
 		replay, err = s.recoveredPublication(ctx, height)

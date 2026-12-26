@@ -269,11 +269,8 @@ func TestCheckedArchivePrune(t *testing.T) {
 }
 
 func TestArchivePruneSignedConflict(t *testing.T) {
-	peersAtHeightOne := archivedServices(t, "normal", "consensus")
-	full := peersAtHeightOne[0]
-	full.observer = true
-	full.retention.Mode = HistoryFull
-	fork := peersAtHeightOne[1]
+	peersAtHeightOne := archivedServices(t, "normal", "normal", "consensus")
+	fork := peersAtHeightOne[2]
 	// The signature must reach the live Full even if the archive withholds its witness.
 	b, err := fork.node.ExportBundle(1)
 	if err != nil {
@@ -281,14 +278,28 @@ func TestArchivePruneSignedConflict(t *testing.T) {
 	}
 	b.Witness = nil
 	fork.host.ServeHistory(func(uint64) (storage.ReplayBundle, error) { return b, nil })
-	if err := full.host.Connect(t.Context(), peer.AddrInfo{ID: fork.host.ID(), Addrs: fork.host.Addrs()}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := full.replayArchive(t.Context(), fork.host.ID(), full.node.GenesisArchiveCursor(), full.node.Head().H); !errors.Is(err, consensus.ErrSafetyHalt) {
-		t.Fatal("signed conflict failed to halt Full", err)
-	}
-	if _, err := full.node.ExportBundle(1); err != nil || len(full.node.RouteAuthority().Sequencers) != 0 {
-		t.Fatal("lost witness or retained signing authority", err)
+	for i, name := range []string{"witness pruning", "state rotation"} {
+		t.Run(name, func(t *testing.T) {
+			full := peersAtHeightOne[i]
+			full.observer = true
+			full.retention.Mode = HistoryFull
+			if err := full.host.Connect(t.Context(), peer.AddrInfo{ID: fork.host.ID(), Addrs: fork.host.Addrs()}); err != nil {
+				t.Fatal(err)
+			}
+			before := full.node.Head()
+			var err error
+			if name == "state rotation" {
+				_, err = full.recoverArchiveRange(t.Context(), fork.host.ID(), chainsnapshot.Trust{}, false, before)
+			} else {
+				_, err = full.replayArchive(t.Context(), fork.host.ID(), full.node.GenesisArchiveCursor(), before.H)
+			}
+			if !errors.Is(err, consensus.ErrSafetyHalt) || !full.node.Halted() || full.node.Head() != before {
+				t.Fatal("signed conflict failed to halt Full at its installed head", err)
+			}
+			if _, err := full.node.ExportBundle(1); err != nil || len(full.node.RouteAuthority().Sequencers) != 0 {
+				t.Fatal("lost witness or retained signing authority", err)
+			}
+		})
 	}
 }
 

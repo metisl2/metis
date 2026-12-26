@@ -248,17 +248,14 @@ func (n *workingState) reopenFinalized(id common.Hash) (*finalizedRangeEvidence,
 	if err := json.Unmarshal(raw, &f); err != nil {
 		return nil, err
 	}
-	first, last, err := f.span()
+	_, last, err := f.span()
 	if err != nil || f.Record.ID != id || f.Record.RegisteredID == (common.Hash{}) || f.Route == (common.Hash{}) {
 		return nil, errors.Join(err, errors.New("retained finalized evidence mismatch"))
 	}
 	if f.Record.Head.H != last.EndHeight || f.Record.Head.BlockID != last.LastBlockID || f.Record.Outbox == nil {
 		return nil, errors.New("retained finalized endpoint mismatch")
 	}
-	j := protocol.SignaturePublicValues{
-		NetworkInstanceID: first.NetworkInstanceID, ProtocolVersion: n.image.Schedule.VersionAt(first.StartExecutionTime),
-		StartHeight: first.StartHeight, EndHeight: last.EndHeight, ParentBlockID: first.ParentBlockID, LastBlockID: last.LastBlockID,
-	}
+	j := finalizedJournal(f.Manifests, n.image.Schedule)
 	if err := n.checkReplayBindings(j, &f); err != nil {
 		return nil, err
 	}

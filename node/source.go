@@ -44,7 +44,7 @@ func (n *workingState) verifySourceHistory(h *l1source.History, target common.Ha
 	} else if errors.Is(err, l1source.ErrNotSuccessor) && child.BeaconSlot < n.source.parent.BeaconSlot {
 		err = n.checkOlderSource(child)
 	} else if err != nil && !errors.Is(err, l1source.ErrFinalityConflict) && child.BeaconSlot > n.source.parent.BeaconSlot {
-		if endpointErr := n.checkStagedEndpoint(child); endpointErr != nil {
+		if endpointErr := n.checkSourceObservation(child, nil, 0); endpointErr != nil {
 			err = endpointErr
 		}
 	}
@@ -199,9 +199,19 @@ func (n *Node) stageHistory(h *l1source.History, target common.Hash) error {
 	return nil
 }
 
-// A rejected forward observation may still contradict an authenticated staged endpoint.
-func (n *workingState) checkStagedEndpoint(child l1source.Anchor) error {
-	if _, err := n.replayCoverage(child, nil, 0); err != nil {
+// A historical UPDATE can supply an endpoint ahead of today's Published.
+// Check the current candidates too, even if its own ancestry is incomplete.
+func (n *workingState) checkSourceObservation(child l1source.Anchor, path *l1source.History, parentSlot uint64) error {
+	if _, err := n.replayCoverage(child, path, parentSlot); err != nil || child.BeaconSlot <= n.source.parent.BeaconSlot {
+		return err
+	}
+	compare := func(known *l1source.History) error {
+		// Only use incoming ancestry when it spans the candidate interval.
+		if path != nil && parentSlot <= n.source.parent.BeaconSlot {
+			_, err := path.CompareInterval(known)
+			return err
+		}
+		_, err := known.CheckEndpoint(child)
 		return err
 	}
 	// The rolling archive may predate this offline workspace. Reopen it
@@ -211,7 +221,7 @@ func (n *workingState) checkStagedEndpoint(child l1source.Anchor) error {
 		return err
 	}
 	if rolling != nil {
-		if _, err := rolling.CheckEndpoint(child); err != nil {
+		if err := compare(rolling); err != nil {
 			return err
 		}
 	}
@@ -223,8 +233,7 @@ func (n *workingState) checkStagedEndpoint(child l1source.Anchor) error {
 	if err != nil {
 		return err
 	}
-	_, err = known.CheckEndpoint(child)
-	return err
+	return compare(&known)
 }
 
 func loadEndpointRecord(image *genesis.Image, db ethdb.KeyValueReader, height uint64) (*protocol.ReplayRecord, error) {
@@ -272,6 +281,21 @@ func (n *workingState) sourceAnchor(root common.Hash) (l1source.Anchor, error) {
 func (n *workingState) replayCoverage(child l1source.Anchor, proof *l1source.History, parentSlot uint64) (bool, error) {
 	if proof == nil {
 		parentSlot = child.BeaconSlot
+	}
+	// An imported snapshot has native Published intervals but no replay
+	// records for its prefix. A later UPDATE can also span that boundary.
+	if n.historyBase != nil {
+		tip := n.historyBase.Source.parent
+		order, err := child.CompareFinalized(tip)
+		if err != nil || order == 0 {
+			return err == nil, err
+		}
+		if order < 0 {
+			return n.indexedCoverage(child)
+		}
+		if proof != nil && parentSlot < tip.BeaconSlot && !proof.Contains(tip) {
+			return false, l1source.ErrFinalityConflict
+		}
 	}
 	known := false
 	err := storage.VisitReplayEndpoints(n.cl, parentSlot, child.BeaconSlot, n.head.H, func(slot, h, earliest uint64) error {
@@ -368,6 +392,10 @@ func (n *workingState) publishedCoverage(child l1source.Anchor) (bool, error) {
 	if known, err := n.replayCoverage(child, nil, 0); err != nil || known {
 		return known, err
 	}
+	return n.indexedCoverage(child)
+}
+
+func (n *workingState) indexedCoverage(child l1source.Anchor) (bool, error) {
 	stored, err := storage.PublishedSource(n.cl, child.BeaconSlot)
 	if errors.Is(err, storage.ErrPublishedSourceMissing) {
 		return false, nil
@@ -693,11 +721,12 @@ type SourceStatus struct {
 	BeaconSlot, ExecutionNumber, L1ExecutionTime uint64
 }
 
-func (n *History) SourceStatus() SourceStatus { return n.sourceStatus }
+func (n *History) SourceStatus() SourceStatus { return n.publishedSource.status() }
 
-func (n *Node) SourceStatus() SourceStatus {
-	a := n.source.parent
-	return SourceStatus{n.source.parentRoot, n.source.applied, a.BeaconSlot, a.Number, a.Time}
+func (n *Node) SourceStatus() SourceStatus { return n.source.status() }
+
+func (s sourceState) status() SourceStatus {
+	return SourceStatus{s.parentRoot, s.applied, s.parent.BeaconSlot, s.parent.Number, s.parent.Time}
 }
 
 // OpenL1Archive attaches the rolling source namespace to the existing CL handle.

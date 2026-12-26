@@ -151,6 +151,25 @@ func (f *finalizedRangeEvidence) span() (first, last da.BatchManifest, err error
 	return f.Manifests.First(), f.Manifests.Last(), nil
 }
 
+// A finalized journal spans a nonempty, verified settlement. Only a single
+// Batch has an AuthListCommitment for the whole range; otherwise each
+// manifest authenticates its own list in checkEvidenceSummaries.
+func finalizedJournal(s da.SettledManifests, schedule protocol.Schedule) protocol.SignaturePublicValues {
+	m := s.Span()
+	j := protocol.SignaturePublicValues{
+		NetworkInstanceID: m.NetworkInstanceID,
+		ProtocolVersion:   schedule.VersionAt(m.StartExecutionTime),
+		StartHeight:       m.StartHeight,
+		EndHeight:         m.EndHeight,
+		ParentBlockID:     m.ParentBlockID,
+		LastBlockID:       m.LastBlockID,
+	}
+	if len(s) == 1 {
+		j.AuthListCommitment = s.First().AuthListCommitment
+	}
+	return j
+}
+
 func finalityEvidenceKey(id common.Hash) []byte {
 	return append([]byte("installed-finality/"), id[:]...)
 }
@@ -255,22 +274,9 @@ func (n *Node) finalizedRange(ctx context.Context, s da.SettledManifests, instal
 		return err
 	}
 	first, last := s.First(), s.Last()
-	source := n.image.Schedule.VersionAt(first.StartExecutionTime)
-	if source != n.image.Schedule.VersionAt(last.EndExecutionTime) {
+	j := finalizedJournal(s, n.image.Schedule)
+	if j.ProtocolVersion != n.image.Schedule.VersionAt(last.EndExecutionTime) {
 		return errors.New("settlement crosses an upgrade")
-	}
-	// The journal spans the settlement. Only one manifest has a list commitment
-	// for all of it; several are each compared with their own heights instead.
-	j := protocol.SignaturePublicValues{
-		StartHeight:       first.StartHeight,
-		EndHeight:         last.EndHeight,
-		ParentBlockID:     first.ParentBlockID,
-		LastBlockID:       last.LastBlockID,
-		NetworkInstanceID: first.NetworkInstanceID,
-		ProtocolVersion:   source,
-	}
-	if len(s) == 1 {
-		j.AuthListCommitment = first.AuthListCommitment
 	}
 	if install != nil && install.matched != nil {
 		if install.matched.cl != n.cl || last.EndHeight > n.head.H || first.NetworkInstanceID != n.image.NetworkInstanceID() || last.LastBlockID != end.Head.BlockID {
@@ -568,22 +574,22 @@ func (n *Node) prepareEvidenceRange(ctx context.Context, j protocol.SignaturePub
 		if err != nil {
 			return input.Record, err
 		}
+		// A download can stop at an independently contradictory source
+		// before fetching keys. Verify the step first, even in the prefix.
 		if h <= base {
-			if err := n.checkRangeKeys(&input, keys); err != nil {
+			prefix, _, err = n.AdvanceProvenArchiveCursor(ctx, prefix, &input.Record, storage.ReplayBundle{Source: input.Source, Witness: input.Witness})
+			if err != nil {
 				return input.Record, err
 			}
-			prefix, _, err = n.AdvanceProvenArchiveCursor(ctx, prefix, &input.Record, storage.ReplayBundle{Source: input.Source, Witness: input.Witness})
-			if err == nil && h == base && prefix.Head != n.historyBase.Head {
-				err = errors.New("reconstructed proof prefix differs from authenticated snapshot")
+			if h == base && prefix.Head != n.historyBase.Head {
+				return input.Record, errors.New("reconstructed proof prefix differs from authenticated snapshot")
 			}
-			return input.Record, err
+			return input.Record, n.checkRangeKeys(&input, keys)
 		}
 		step, err := work.preflightReplay(ctx, &input, &outbox, n.haltSource)
 		if err != nil {
 			return input.Record, err
 		}
-		// A download can end at an independently contradictory source,
-		// before fetching keys. Only a verified step may contribute keys.
 		if err := n.checkRangeKeys(&input, keys); err != nil {
 			return input.Record, err
 		}

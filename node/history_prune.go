@@ -132,8 +132,7 @@ func (n *Node) PruneHistoryBatch(ctx context.Context, recovered RecoveredHistory
 	rows := n.cl.NewBatch()
 	defer rows.Close()
 	if receipt.Preserved {
-		first, last := s.First(), s.Last()
-		j := protocol.SignaturePublicValues{NetworkInstanceID: first.NetworkInstanceID, ProtocolVersion: n.image.Schedule.VersionAt(first.StartExecutionTime), StartHeight: first.StartHeight, EndHeight: last.EndHeight, ParentBlockID: first.ParentBlockID, LastBlockID: last.LastBlockID}
+		j := finalizedJournal(s, n.image.Schedule)
 		if err := n.fork().checkReplayBindings(j, &finalizedRangeEvidence{Manifests: s}); err != nil {
 			return err
 		}

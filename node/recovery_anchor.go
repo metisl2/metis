@@ -53,15 +53,15 @@ func (n *Node) ValidateReplayHistory(r *protocol.ReplayRecord, src *l1source.His
 }
 
 func (n *workingState) validateUpdateHistory(build protocol.BuildContext, root common.Hash, src *l1source.History) error {
-	supplied := src != nil
 	parent, err := n.sourceAnchor(root)
 	if err != nil {
 		return err
 	}
+	var child l1source.Anchor
 	if src == nil {
-		data, carried, err := storage.ReadSourceHistory(n.cl, root, build.PublicationPlan)
-		if err != nil {
-			return err
+		data, carried, readErr := storage.ReadSourceHistory(n.cl, root, build.PublicationPlan)
+		if readErr != nil {
+			return readErr
 		}
 		var h l1source.History
 		if err = json.Unmarshal(data, &h); err != nil {
@@ -70,24 +70,9 @@ func (n *workingState) validateUpdateHistory(build protocol.BuildContext, root c
 		if carried {
 			h = h.TrimAncestry(parent)
 		}
-		src = &h
-	}
-	child, err := src.Successor(n.image.SourceAuthority(), parent)
-	// Successor returns a nonzero endpoint only after authentication.
-	if supplied && errors.Is(err, l1source.ErrNotSuccessor) && child.BeaconSlot < parent.BeaconSlot {
-		return n.checkOlderSource(child)
-	}
-	// Only a complete path proves intermediate slots. With a partial
-	// path the endpoint can still contradict an installed fact.
-	if supplied && child.BeaconSlot > parent.BeaconSlot && !errors.Is(err, l1source.ErrFinalityConflict) {
-		path := src
-		// A Beacon-only advance verifies ancestry before ErrNotSuccessor.
-		if err != nil && !errors.Is(err, l1source.ErrNotSuccessor) {
-			path = nil
-		}
-		if _, check := n.replayCoverage(child, path, parent.BeaconSlot); check != nil {
-			return check
-		}
+		child, err = h.Successor(n.image.SourceAuthority(), parent)
+	} else {
+		child, err = n.replaySuccessor(parent, src)
 	}
 	if err != nil {
 		return err
@@ -97,6 +82,29 @@ func (n *workingState) validateUpdateHistory(build protocol.BuildContext, root c
 		return errors.Join(err, errors.New("native History differs from UPDATE"))
 	}
 	return nil
+}
+
+// Compare a supplied proof with retained finality before matching the Plan.
+// Local replay of a stored proof does not provide an independent observation.
+func (n *workingState) replaySuccessor(parent l1source.Anchor, src *l1source.History) (l1source.Anchor, error) {
+	child, err := src.Successor(n.image.SourceAuthority(), parent)
+	// Successor returns a nonzero endpoint only after authentication.
+	if errors.Is(err, l1source.ErrNotSuccessor) && child.BeaconSlot < parent.BeaconSlot {
+		return child, n.checkOlderSource(child)
+	}
+	// Only a complete path proves intermediate slots. With a partial
+	// path the endpoint can still contradict an installed fact.
+	if child.BeaconSlot > parent.BeaconSlot && !errors.Is(err, l1source.ErrFinalityConflict) {
+		path := src
+		// A Beacon-only advance verifies ancestry before ErrNotSuccessor.
+		if err != nil && !errors.Is(err, l1source.ErrNotSuccessor) {
+			path = nil
+		}
+		if check := n.checkSourceObservation(child, path, parent.BeaconSlot); check != nil {
+			return child, check
+		}
+	}
+	return child, err
 }
 
 // A settlement can substitute for native UPDATE evidence only on a cursor
@@ -141,7 +149,7 @@ func (n *workingState) scopeForRange(verified map[common.Hash]publication.Settle
 		for i, b := range s.Batches {
 			cert.Manifests[i] = b.Manifest
 		}
-		j := protocol.SignaturePublicValues{NetworkInstanceID: first.NetworkInstanceID, ProtocolVersion: n.image.Schedule.VersionAt(first.StartExecutionTime), StartHeight: first.StartHeight, EndHeight: last.EndHeight, ParentBlockID: first.ParentBlockID, LastBlockID: last.LastBlockID}
+		j := finalizedJournal(cert.Manifests, n.image.Schedule)
 		if err := n.checkReplayBindings(j, cert); err != nil {
 			return recoveredRange{}, err
 		}
@@ -318,7 +326,7 @@ func (n *Node) ApplyRecoveredReplay(ctx context.Context, r *protocol.ReplayRecor
 	// conflicting native observation is an independent fact only after its
 	// own proof has been reopened. Keep damage to local inputs retryable.
 	if next.root != n.source.parentRoot {
-		if err = n.working().checkStagedEndpoint(next.anchor); err != nil {
+		if err = n.working().checkSourceObservation(next.anchor, nil, 0); err != nil {
 			if !errors.Is(err, l1source.ErrFinalityConflict) {
 				return err
 			}

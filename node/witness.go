@@ -2,7 +2,6 @@ package node
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -133,42 +132,31 @@ func (n *History) ArchiveCursorAt(ctx context.Context, height uint64) (ArchiveCu
 }
 
 // AdvanceArchiveCursor checks the signed bundle against the authenticated parent.
-// Only execution penalties return an isolated candidate opening.
-func (n *History) AdvanceArchiveCursor(ctx context.Context, cur ArchiveCursor, r *protocol.Record, b storage.ReplayBundle) (ArchiveCursor, *consensus.CandidateOpening, error) {
-	return n.advanceArchiveCursor(cur, r.BuildContext().PublicationPlan, b, func(round consensus.Round, headers func(ethdb.Database) core.ChainContext) (consensus.WitnessResult, error) {
+// Only execution penalties return an isolated candidate opening. The caller
+// serializes any authenticated finality conflict with installation and signing.
+func (n *History) AdvanceArchiveCursor(ctx context.Context, cur ArchiveCursor, r *protocol.Record, b storage.ReplayBundle, halt func(*l1source.History) error) (ArchiveCursor, *consensus.CandidateOpening, error) {
+	work := n.working(&n.installedState, &replayCursor{source: n.publishedSource})
+	return work.advanceArchiveCursor(cur, r.BuildContext().PublicationPlan, b, halt, func(round consensus.Round, headers func(ethdb.Database) core.ChainContext) (consensus.WitnessResult, error) {
 		return round.VerifyWitness(ctx, r, b.Witness, headers)
 	})
 }
 
-// AdvanceProvenArchiveCursor consumes a canonical record after authenticating
-// the archive's complete proof or finalized manifest against installed history.
-func (n *History) AdvanceProvenArchiveCursor(ctx context.Context, cur ArchiveCursor, r *protocol.ReplayRecord, b storage.ReplayBundle) (ArchiveCursor, *consensus.CandidateOpening, error) {
-	return n.advanceArchiveCursor(cur, r.BuildContext().PublicationPlan, b, func(round consensus.Round, headers func(ethdb.Database) core.ChainContext) (consensus.WitnessResult, error) {
+// AdvanceProvenArchiveCursor consumes a canonical record under the writer
+// after authenticating the archive's proof or finalized manifest.
+func (n *Node) AdvanceProvenArchiveCursor(ctx context.Context, cur ArchiveCursor, r *protocol.ReplayRecord, b storage.ReplayBundle) (ArchiveCursor, *consensus.CandidateOpening, error) {
+	return n.working().advanceArchiveCursor(cur, r.BuildContext().PublicationPlan, b, n.haltSource, func(round consensus.Round, headers func(ethdb.Database) core.ChainContext) (consensus.WitnessResult, error) {
 		return round.ReplayProofWitness(ctx, r, b.Witness, headers)
 	})
 }
 
-func (n *History) advanceArchiveCursor(cur ArchiveCursor, plan common.Hash, b storage.ReplayBundle, replay func(consensus.Round, func(ethdb.Database) core.ChainContext) (consensus.WitnessResult, error)) (ArchiveCursor, *consensus.CandidateOpening, error) {
+func (n *workingState) advanceArchiveCursor(cur ArchiveCursor, plan common.Hash, b storage.ReplayBundle, halt func(*l1source.History) error, replay func(consensus.Round, func(ethdb.Database) core.ChainContext) (consensus.WitnessResult, error)) (ArchiveCursor, *consensus.CandidateOpening, error) {
 	parentRoot, err := n.image.AnchorRoot(cur.Published)
 	if err != nil {
 		return cur, nil, err
 	}
-	anchor := cur.Published
-	if plan != parentRoot {
-		var history l1source.History
-		if err := json.Unmarshal(b.Source, &history); err != nil {
-			return cur, nil, err
-		}
-		anchor, err = history.Successor(n.image.SourceAuthority(), cur.Published)
-		if err != nil {
-			return cur, nil, err
-		}
-		anchor, err = n.image.ResolveOrigin(anchor, plan)
-		if err != nil {
-			return cur, nil, errors.New("archive source differs from signed publication plan")
-		}
-	} else if len(b.Source) != 0 {
-		return cur, nil, errors.New("unexpected archive source for inherited publication plan")
+	anchor, err := n.verifyArchiveSource(sourceState{parent: cur.Published, parentRoot: parentRoot}, plan, b.Source, halt)
+	if err != nil {
+		return cur, nil, err
 	}
 	frozen := n.image.FrozenExecution()
 	frozen.OriginStorageRoot = cur.OriginStorageRoot

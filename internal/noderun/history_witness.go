@@ -14,6 +14,7 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 
+	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/da"
 	"github.com/metisl2/metis/internal/recoveryarchive"
 	"github.com/metisl2/metis/l1source"
@@ -231,6 +232,9 @@ func (s *service) verifyHistoryArchives(ctx context.Context, view *node.History,
 
 func (s *service) replayNativeMount(ctx context.Context, view *node.History, dir string, previous os.FileInfo, through uint64) (node.ArchiveCursor, os.FileInfo, error) {
 	cur := view.GenesisArchiveCursor()
+	if through > view.Head().H {
+		return cur, nil, errPruneInterval
+	}
 	root, err := os.OpenRoot(filepath.Join(dir, "native"))
 	if err != nil {
 		return cur, nil, err
@@ -250,18 +254,19 @@ func (s *service) replayNativeMount(ctx context.Context, view *node.History, dir
 		if err != nil || len(b.Source) > storage.ReplaySourceLimit {
 			return cur, nil, errors.Join(err, fmt.Errorf("unavailable native bundle at height %d", h))
 		}
+		next, err := s.replaySignedArchiveHeight(ctx, view, base, cur, b)
+		if err != nil {
+			return cur, nil, err
+		}
 		if s.role == ValidatorRole {
-			// The emergency Gateway catch-up path must keep serving the
-			// node's own signed representation while it is retained.
+			// After checking for conflicts, require the original signed
+			// representation for emergency Gateway catch-up.
 			signed, err := view.Records().InstalledRecord(h)
 			if !errors.Is(err, storage.ErrSignedRecordUnavailable) && (err != nil || !bytes.Equal(signed, b.Record)) {
 				return cur, nil, errors.Join(err, fmt.Errorf("different Validator record at height %d", h))
 			}
 		}
-		cur, err = s.replaySignedArchiveHeight(ctx, view, base, cur, b)
-		if err != nil {
-			return cur, nil, err
-		}
+		cur = next
 	}
 	return cur, info, nil
 }
@@ -271,7 +276,7 @@ func (s *service) replayNativeMount(ctx context.Context, view *node.History, dir
 // acquire a signed representation through this path.
 func (s *service) recoveredPublication(ctx context.Context, height uint64) (storage.SignedReplay, error) {
 	var b storage.SignedReplay
-	if s.role != ValidatorRole || s.signer == nil || s.node.Halted() {
+	if s.role != ValidatorRole || s.signer == nil {
 		return b, storage.ErrPublishedSourceMissing
 	}
 	p, err := s.node.HistoryProgress()
@@ -298,32 +303,45 @@ func (s *service) recoveredPublication(ctx context.Context, height uint64) (stor
 		if i < 0 || p.Archives[i].NativeDomain != mount.FailureDomain || p.Archives[i].Peer != "" || p.Archives[i].Cursor.Head.H < height {
 			continue
 		}
-		source, err := readPublicationSource(mount.Root, height, signed)
-		if err != nil {
-			continue
-		}
-		var proof l1source.History
-		if json.Unmarshal(source, &proof) == nil && s.node.ValidateReplayHistory(&r, &proof) == nil {
+		source, err := s.publicationSource(mount.Root, &r, signed)
+		if err == nil {
 			return storage.SignedReplay{Record: signed, Source: source}, nil
+		}
+		if errors.Is(err, consensus.ErrSafetyHalt) {
+			return b, s.revokeOnHalt(err)
 		}
 	}
 	return b, storage.ErrPublishedSourceMissing
 }
 
-func readPublicationSource(dir string, height uint64, signed []byte) ([]byte, error) {
+// The coordinator is held. Authenticate a different signed header before
+// allowing a fallback to another mount, even when the proof is missing.
+func (s *service) publicationSource(dir string, r *protocol.ReplayRecord, signed []byte) ([]byte, error) {
 	root, err := os.OpenRoot(filepath.Join(dir, "native"))
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = root.Close() }()
-	name := strconv.FormatUint(height, 10)
+	name := strconv.FormatUint(r.Header.Height, 10)
 	record, err := root.ReadFile(name + ".ssz")
-	if err != nil || !bytes.Equal(record, signed) {
+	if err != nil {
+		return nil, err
+	}
+	if !bytes.Equal(record, signed) {
+		if other, err := protocol.DecodeRecord(record); err == nil && other.Header.Height == r.Header.Height {
+			if err := s.node.CheckInstalledRecordHeader(other); err != nil {
+				return nil, err
+			}
+		}
 		return nil, storage.ErrPublishedSourceMissing
 	}
 	source, err := root.ReadFile(name + ".history.json")
 	if err != nil || len(source) > storage.ReplaySourceLimit {
 		return nil, storage.ErrPublishedSourceMissing
 	}
-	return source, nil
+	var proof l1source.History
+	if err := json.Unmarshal(source, &proof); err != nil {
+		return nil, err
+	}
+	return source, s.node.ObserveReplayHistory(r, &proof)
 }

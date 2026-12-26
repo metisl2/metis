@@ -224,6 +224,8 @@ curl -fsS "$NODE_ADMIN/history-coverage/$BATCH_COMMITMENT"
 
 When `History.HistoryWaiting` reports a gap, repair the indicated mount or peer, verify its identity, and make all required Blobs, finality evidence and native bundles available. Keep the peers and failure domains named in the last verified receipt available until a new verified range covers their replacements. Maintenance retries on progress and at 30-second intervals. It rechecks previous archive coverage hourly even after automatic release stops. A safety halt or unresolved signing obligation requires separate reconciliation.
 
+If an Archive audit, state rotation or Validator publication reports `safety_halt`, preserve the node databases, signer journal and both Archive copies for investigation. An independently authenticated conflict stops the live node and revokes its routes, including when the conflict appears during recovery in a temporary directory. A halted Validator cannot sign a catch-up route even for locally retained records. Restart preserves the halt and the installed Common Head.
+
 For a delayed observation inside a missing interval, obtain the native proof for the installed UPDATE that covers the slot. Stop the node and place the proof in `$HISTORY/$H.history.json`. Set `SOURCE` to the approved Genesis network directory. Run the following command once per missing height, including any retry whose own link is needed.
 
 ```sh

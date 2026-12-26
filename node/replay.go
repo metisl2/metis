@@ -58,18 +58,48 @@ func (n *History) ReplaySourceAt(head protocol.Head) (ReplaySourceCursor, error)
 	return ReplaySourceCursor{n, sourceState{parent: parent, parentRoot: root}}, err
 }
 
-// Next uses the installer's native verification without committing a record
-// or deciding a safety halt. CL-only retries must open the same parent again.
+// Next checks the archive proof without committing a record or deciding a
+// safety halt. CL-only retries must open the same parent again.
 func (c ReplaySourceCursor) Next(record *protocol.ReplayRecord, raw []byte) (ReplaySourceCursor, error) {
-	work := c.view.working(&c.view.installedState, &replayCursor{source: c.source})
+	work := c.view.working(&c.view.installedState, &replayCursor{source: c.view.publishedSource})
 	conflict := func(*l1source.History) error { return l1source.ErrFinalityConflict }
-	if err := work.prepareReplaySource(raw, record.BuildContext().PublicationPlan, conflict); err != nil {
+	anchor, err := work.verifyArchiveSource(c.source, record.BuildContext().PublicationPlan, raw, conflict)
+	if err != nil {
 		return c, err
 	}
 	if _, next := record.Publication(c.source.parentRoot); next != c.source.parentRoot {
-		c.source.parentRoot, c.source.parent = next, work.replaySource.anchor
+		c.source.parentRoot, c.source.parent = next, anchor
 	}
 	return c, nil
+}
+
+// Verify the proof at the archive cursor's parent while retaining the live
+// view's Published and candidates for independent finality comparisons.
+func (n *workingState) verifyArchiveSource(cursor sourceState, plan common.Hash, raw []byte, halt func(*l1source.History) error) (l1source.Anchor, error) {
+	if plan == cursor.parentRoot {
+		if len(raw) != 0 {
+			return l1source.Anchor{}, errors.New("unexpected archive source for inherited publication plan")
+		}
+		return cursor.parent, nil
+	}
+	if n.halted {
+		return l1source.Anchor{}, consensus.ErrSafetyHalt
+	}
+	if len(raw) == 0 {
+		return l1source.Anchor{}, storage.ErrPublishedSourceMissing
+	}
+	var history l1source.History
+	if err := json.Unmarshal(raw, &history); err != nil {
+		return l1source.Anchor{}, err
+	}
+	anchor, err := n.replaySuccessor(cursor.parent, &history)
+	if errors.Is(err, l1source.ErrFinalityConflict) {
+		return l1source.Anchor{}, halt(&history)
+	}
+	if err != nil {
+		return l1source.Anchor{}, err
+	}
+	return n.image.ResolveOrigin(anchor, plan)
 }
 
 func (n *workingState) prepareReplaySource(raw []byte, target common.Hash, halt func(*l1source.History) error) error {

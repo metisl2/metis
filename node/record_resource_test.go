@@ -1336,7 +1336,7 @@ func exportExecutionPenalty(t *testing.T, f *requestHistory, cursor ArchiveCurso
 	verifier := installed(t, t.TempDir(), f.n.image)
 	defer func() { _ = verifier.Close() }()
 	history := verifier.History()
-	next, opening, err := history.AdvanceArchiveCursor(t.Context(), cursor, signed, bundle)
+	next, opening, err := history.AdvanceArchiveCursor(t.Context(), cursor, signed, bundle, verifier.haltSource)
 	if err != nil || next.Head != head || opening == nil || len(opening.Requests) != 1 || opening.Requests[0][0] != protocol.OutboxRequestType {
 		t.Fatalf("signed archive did not reconstruct Outbox: %v", err)
 	}
@@ -1345,7 +1345,7 @@ func exportExecutionPenalty(t *testing.T, f *requestHistory, cursor ArchiveCurso
 		t.Fatalf("stored candidate differs from signed replay: %v", err)
 	}
 	bundle.Record = nil
-	unsigned, other, err := history.AdvanceProvenArchiveCursor(t.Context(), cursor, &input, bundle)
+	unsigned, other, err := verifier.AdvanceProvenArchiveCursor(t.Context(), cursor, &input, bundle)
 	if err != nil || unsigned.Head != head || other == nil || !bytes.Equal(other.Header, opening.Header) || len(other.Requests) != 1 || !bytes.Equal(other.Requests[0], opening.Requests[0]) {
 		t.Fatalf("DA replay differs from signed candidate: %v", err)
 	}
@@ -1370,8 +1370,8 @@ func exportExecutionPenalty(t *testing.T, f *requestHistory, cursor ArchiveCurso
 			t.Fatal(err)
 		}
 		badInput := checkPenaltyCarrier(t, f, requestStep{Record: misclassified, Witness: bundle.Witness})
-		_, _, signedErr := history.AdvanceArchiveCursor(t.Context(), cursor, &wrong, bundle)
-		_, _, unsignedErr := history.AdvanceProvenArchiveCursor(t.Context(), cursor, &badInput, bundle)
+		_, _, signedErr := history.AdvanceArchiveCursor(t.Context(), cursor, &wrong, bundle, verifier.haltSource)
+		_, _, unsignedErr := verifier.AdvanceProvenArchiveCursor(t.Context(), cursor, &badInput, bundle)
 		for i, err := range []error{signedErr, unsignedErr} {
 			if err == nil || err.Error() != []string{"result body differs from replay", "result predicate differs from replay"}[i] {
 				t.Fatalf("predicate %d substituted for %d: %v", wrong.Decision.Predicate, predicate, err)

@@ -18,6 +18,7 @@ import (
 	metisnode "github.com/metisl2/metis/node"
 	"github.com/metisl2/metis/protocol"
 	chainsnapshot "github.com/metisl2/metis/snapshot"
+	"github.com/metisl2/metis/storage"
 )
 
 func (s *service) recoverySnapshotPath(accepted, registered common.Hash) string {
@@ -175,12 +176,19 @@ func (s *service) restoreArchiveHeight(ctx context.Context, reader *archiveReade
 		return archiveFetchError(ctx, archive, err)
 	}
 	if len(bundle.Record) > 0 {
-		signed, err := n.ReplayBundle(ctx, bundle, nil, nil)
+		// Replay from the isolated parent, but retain signed and L1
+		// conflicts on the live node before advancing the disposable store.
+		view := s.node.History()
+		base, _ := view.SnapshotHead()
+		next, err := s.replaySignedArchiveHeight(ctx, view, base, n.CurrentArchiveCursor(), bundle)
 		if err != nil {
+			return err
+		}
+		if _, err := n.ReplaySigned(ctx, storage.SignedReplay{Record: bundle.Record, Source: bundle.Source}, nil, nil, nil, nil); err != nil {
 			return fmt.Errorf("replay height %d: %w", h, err)
 		}
-		if signed.Header.Height != h {
-			return fmt.Errorf("archive returned height %d for %d", signed.Header.Height, h)
+		if n.Head() != next.Head {
+			return errors.New("restored archive state differs from authenticated witness")
 		}
 		return nil
 	}

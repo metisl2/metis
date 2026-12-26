@@ -17,6 +17,7 @@ import (
 
 	"github.com/metisl2/metis/da"
 	"github.com/metisl2/metis/internal/telemetry"
+	"github.com/metisl2/metis/l1source"
 	metisnode "github.com/metisl2/metis/node"
 	"github.com/metisl2/metis/p2p"
 	"github.com/metisl2/metis/protocol"
@@ -112,6 +113,9 @@ func (r *archiveReader) manifests(ctx context.Context, host *p2p.Host, h uint64,
 // A freshly imported Full first checks that the peer arrives at its snapshot.
 func (s *service) replayArchive(ctx context.Context, id peer.ID, cur metisnode.ArchiveCursor, through uint64) (metisnode.ArchiveCursor, error) {
 	view := s.node.History()
+	if through > view.Head().H {
+		return cur, errPruneInterval
+	}
 	base, _ := view.SnapshotHead()
 	reader := archiveReader{peer: id}
 	for cur.Head.H < through {
@@ -158,9 +162,9 @@ func (s *service) replaySignedArchiveHeight(ctx context.Context, view *metisnode
 	if err != nil {
 		return cur, err
 	}
-	next, _, err := view.AdvanceArchiveCursor(ctx, cur, r, bundle)
+	next, _, err := view.AdvanceArchiveCursor(ctx, cur, r, bundle, s.haltArchiveSource)
 	if err != nil {
-		return cur, fmt.Errorf("archive replay at height %d: %w", height, err)
+		return cur, fmt.Errorf("archive replay height %d: %w", height, err)
 	}
 	if local.H != 0 && next.Head != local {
 		return cur, fmt.Errorf("archive differs at height %d", height)
@@ -168,10 +172,18 @@ func (s *service) replaySignedArchiveHeight(ctx context.Context, view *metisnode
 	return next, nil
 }
 
+func (s *service) haltArchiveSource(proof *l1source.History) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.revokeOnHalt(s.node.HaltL1Source(proof))
+}
+
 func (s *service) installedArchiveHead(view *metisnode.History, base protocol.Head, r *protocol.Record) (protocol.Head, error) {
 	height := r.Header.Height
 	switch {
-	case height < base.H:
+	case height < base.H || height > view.Head().H:
+		// Independent recovery can start with no local history. The
+		// archive must still reproduce the authenticated recovery target.
 		return protocol.Head{}, nil
 	case height == base.H:
 		return base, nil
@@ -403,7 +415,7 @@ func (s *service) replayProvenArchiveHeight(ctx context.Context, reader *archive
 				return err
 			}
 		}
-		next, err = replayInstalledWitness(ctx, s.node.History(), cur, r, b)
+		next, err = s.replayInstalledWitness(ctx, cur, r, b)
 		return err
 	})
 	if err != nil {
@@ -416,8 +428,10 @@ func (s *service) replayProvenArchiveHeight(ctx context.Context, reader *archive
 }
 
 // A range proof authorizes installation. The archive must also serve the
-// exact installed inputs and a witness that reproduces the same head.
-func replayInstalledWitness(ctx context.Context, view *metisnode.History, cur metisnode.ArchiveCursor, r *protocol.ReplayRecord, b storage.ReplayBundle) (metisnode.ArchiveCursor, error) {
+// exact installed inputs and a witness that reproduces the same head. Called
+// under the writer so an authenticated source conflict can halt immediately.
+func (s *service) replayInstalledWitness(ctx context.Context, cur metisnode.ArchiveCursor, r *protocol.ReplayRecord, b storage.ReplayBundle) (metisnode.ArchiveCursor, error) {
+	view := s.node.History()
 	h := cur.Head.H + 1
 	local, err := view.Records().InstalledReplay(h)
 	if err != nil {
@@ -426,9 +440,9 @@ func replayInstalledWitness(ctx context.Context, view *metisnode.History, cur me
 	if !local.EqualInputs(r) {
 		return cur, errors.New("archive canonical replay differs from installed evidence")
 	}
-	next, _, err := view.AdvanceProvenArchiveCursor(ctx, cur, r, b)
+	next, _, err := s.node.AdvanceProvenArchiveCursor(ctx, cur, r, b)
 	if err != nil {
-		return cur, err
+		return cur, s.revokeOnHalt(err)
 	}
 	head, err := view.Records().InstalledHeadAt(h)
 	if err != nil || next.Head != head {
