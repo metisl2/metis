@@ -18,7 +18,7 @@ pub struct KeyRecord {
     pub key_id: [u8; 32],
 }
 
-#[derive(Clone, Debug, Decode, Encode)]
+#[derive(Clone, Debug, PartialEq, Eq, Decode, Encode)]
 pub struct SigningKey {
     pub algorithm: u16,
     pub public_key: VariableList<u8, U8192>,
@@ -66,29 +66,21 @@ impl SignaturePolicy {
     }
 
     pub fn verify(&self, key: &SigningKey, digest: &[u8; 32], raw: &[u8]) -> bool {
-        self.parse(key).is_some_and(|key| key.verify(digest, raw))
+        self.parse(key)
+            .is_some_and(|key| verify_ml_dsa_65(&key, digest, raw))
     }
 
     /// The expanded key, if the policy allows its algorithm and it is valid.
     /// Expanding costs more than a verification: a caller that sees a key
     /// again keeps it.
-    pub(crate) fn parse(&self, key: &SigningKey) -> Option<ParsedKey> {
+    pub(crate) fn parse(&self, key: &SigningKey) -> Option<VerifyingKey<MlDsa65>> {
         if !self.allows(key.algorithm) {
             return None;
         }
         match key.algorithm {
-            ML_DSA_65_ALGORITHM => parse_ml_dsa_65(&key.public_key).map(ParsedKey),
+            ML_DSA_65_ALGORITHM => parse_ml_dsa_65(&key.public_key),
             _ => None,
         }
-    }
-}
-
-/// A native public key ready to verify with.
-pub(crate) struct ParsedKey(VerifyingKey<MlDsa65>);
-
-impl ParsedKey {
-    pub(crate) fn verify(&self, digest: &[u8; 32], raw: &[u8]) -> bool {
-        verify_ml_dsa_65(&self.0, digest, raw)
     }
 }
 

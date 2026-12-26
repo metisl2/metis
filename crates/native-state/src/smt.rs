@@ -1,5 +1,5 @@
 use crate::{NetworkInstanceID, keccak256};
-use std::{borrow::Cow, cell::RefCell, collections::BTreeMap, sync::OnceLock};
+use std::{cell::RefCell, collections::BTreeMap};
 type Bytes = [u8; 32];
 type Result<T> = std::result::Result<T, &'static str>;
 pub(crate) const DEPTH: usize = 256;
@@ -7,24 +7,12 @@ pub(crate) const DEPTH: usize = 256;
 const LABEL: usize = 32;
 
 pub(crate) fn hash(label: &[u8], fields: &[&[u8]]) -> Bytes {
-    // Every fixed-size preimage fits: only an unusually long key does not.
-    let mut short = [0; 160];
-    let length = LABEL + fields.iter().map(|field| field.len()).sum::<usize>();
-    let mut long = Vec::new();
-    let input = if length <= short.len() {
-        &mut short[..length]
-    } else {
-        long.resize(length, 0);
-        &mut long[..]
-    };
-
-    input[..label.len()].copy_from_slice(label);
-    let mut at = LABEL;
+    let mut input = label.to_vec();
+    input.resize(LABEL, 0);
     for field in fields {
-        input[at..at + field.len()].copy_from_slice(field);
-        at += field.len();
+        input.extend_from_slice(field);
     }
-    keccak256(input).0
+    keccak256(&input).0
 }
 
 /// The preimage of a node, reused along a path. Aligned, so that children are
@@ -56,17 +44,13 @@ pub(crate) fn bit(key: &Bytes, level: usize) -> bool {
     key[level / 8] & (0x80 >> (level % 8)) != 0
 }
 
-#[derive(Clone, Copy)]
 pub(crate) struct Helpers<'a> {
     pub(crate) bits: &'a [u8],
     pub(crate) hashes: &'a [u8],
     pub(crate) index: usize,
 }
-impl<'a> Helpers<'a> {
-    pub(crate) fn next<'e>(&mut self, default: &'e Bytes) -> Result<&'e Bytes>
-    where
-        'a: 'e,
-    {
+impl Helpers<'_> {
+    pub(crate) fn next(&mut self, default: Bytes) -> Result<Bytes> {
         let i = self.index;
         self.index += 1;
         if self.bits.get(i / 8).ok_or("truncated proof")? & (1 << (i % 8)) == 0 {
@@ -83,19 +67,7 @@ impl<'a> Helpers<'a> {
 /// The roots of empty subtrees by height.
 pub(crate) type Empty = [Bytes; DEPTH + 1];
 
-/// The empty subtrees of `network`. Those of the first network asked for are
-/// kept: a replay opens one frontier per height, all of one network.
-pub(crate) fn empty_nodes(network: NetworkInstanceID) -> Cow<'static, Empty> {
-    static FIRST: OnceLock<(NetworkInstanceID, Empty)> = OnceLock::new();
-    let (first, empty) = FIRST.get_or_init(|| (network, compute_empty_nodes(network)));
-    if *first == network {
-        Cow::Borrowed(empty)
-    } else {
-        Cow::Owned(compute_empty_nodes(network))
-    }
-}
-
-fn compute_empty_nodes(network: NetworkInstanceID) -> Empty {
+pub(crate) fn empty_nodes(network: NetworkInstanceID) -> Empty {
     let mut empty = [[0; 32]; DEPTH + 1];
     let mut input = NodeInput::new();
     empty[0] = hash(b"METIS_STATE_EMPTY", &[&(network.0).0]);
@@ -226,7 +198,7 @@ fn stem(path: &Bytes, value: Bytes, to: usize, empty: &Empty, input: &mut NodeIn
 }
 
 /// The root at `level` of the only opened leaf below it, holding `value`.
-pub(crate) fn path_root(
+fn path_root(
     path: &Bytes,
     value: Bytes,
     level: usize,
@@ -259,23 +231,18 @@ pub(crate) fn path_root(
     Ok(root)
 }
 
-/// The root at `level` over `leaves`, in the order of their paths. `single`
-/// gives the root of a subtree with one leaf, by the index of the leaf from
-/// `first` on and the level, and takes the helpers of that subtree.
-pub(crate) fn root<'a, F>(
+/// The root at `level` over `leaves`, in the order of their paths, each holding
+/// what `value` gives for it.
+pub(crate) fn root(
     leaves: &[Leaf],
-    first: usize,
+    value: fn(&Leaf) -> Bytes,
     level: usize,
     empty: &Empty,
-    helpers: &mut Helpers<'a>,
-    single: &mut F,
-) -> Result<Bytes>
-where
-    F: FnMut(usize, &Leaf, usize, &mut Helpers<'a>) -> Result<Bytes>,
-{
+    helpers: &mut Helpers<'_>,
+) -> Result<Bytes> {
     match leaves {
-        [] => return helpers.next(&empty[DEPTH - level]).copied(),
-        [leaf] => return single(first, leaf, level, helpers),
+        [] => return helpers.next(empty[DEPTH - level]),
+        [leaf] => return path_root(&leaf.path, value(leaf), level, empty, helpers),
         _ => {}
     }
     // Two leaves of one path: the callers order them strictly.
@@ -283,9 +250,9 @@ where
         return Err("repeated leaf");
     }
     let (left, right) = leaves.split_at(leaves.partition_point(|v| !bit(&v.path, level)));
-    let l = root(left, first, level + 1, empty, helpers, single)?;
-    let r = root(right, first + left.len(), level + 1, empty, helpers, single)?;
-    Ok(NodeInput::new().hash(&l, &r))
+    let left = root(left, value, level + 1, empty, helpers)?;
+    let right = root(right, value, level + 1, empty, helpers)?;
+    Ok(NodeInput::new().hash(&left, &right))
 }
 
 #[cfg(test)]
@@ -307,7 +274,7 @@ mod tests {
         helpers: &mut Helpers<'a>,
     ) -> Result<(Bytes, Bytes)> {
         if leaves.is_empty() {
-            let h = *helpers.next(&empty[DEPTH - level])?;
+            let h = helpers.next(empty[DEPTH - level])?;
             return Ok((h, h));
         }
         if level == DEPTH {
@@ -360,7 +327,7 @@ mod tests {
     fn a_stem_is_the_hashes_it_replaces() {
         let networks = [1, 2].map(|n| {
             let network = NetworkInstanceID(Hash([n; 32]));
-            compute_empty_nodes(network)
+            empty_nodes(network)
         });
         let mut state = 0x9e37_79b9_7f4a_7c15u64;
         let mut next = |n: usize| {
@@ -393,7 +360,7 @@ mod tests {
 
     #[test]
     fn stems_kept_are_bounded() {
-        let empty = compute_empty_nodes(NetworkInstanceID(Hash([3; 32])));
+        let empty = empty_nodes(NetworkInstanceID(Hash([3; 32])));
         for i in 0..STEMS as u32 + 10 {
             let mut path = [0; 32];
             path[..4].copy_from_slice(&i.to_be_bytes());
@@ -435,7 +402,6 @@ mod tests {
             keccak256(&counter.to_le_bytes()).0
         };
         for round in 0..40usize {
-            // Alternate networks: only the first one's empty subtrees are kept.
             let network = NetworkInstanceID(Hash([(round % 3) as u8; 32]));
             let empty = empty_nodes(network);
             let mut all: Vec<_> = (0..round * 2).map(|_| (random(), random())).collect();
@@ -519,17 +485,6 @@ mod tests {
             }
             leaves[0].before[0] ^= 1;
             assert!(refused(&leaves, &bits, &hashes));
-        }
-    }
-
-    #[test]
-    fn a_long_preimage_hashes_as_a_short_one() {
-        for length in [0, 1, 127, 128, 129, 500] {
-            let field = vec![7; length];
-            let mut input = b"LABEL".to_vec();
-            input.resize(LABEL, 0);
-            input.extend_from_slice(&field);
-            assert_eq!(hash(b"LABEL", &[&field]), keccak256(&input).0);
         }
     }
 }

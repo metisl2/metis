@@ -2,7 +2,7 @@
 use crate::{
     ConsensusStateRoot, Hash, MAX_BOND_BOOST_BPS, MAX_SEQUENCERS, NetworkInstanceID,
     namespace::{AUCTION, BOND, DISCIPLINE, IDENTITY, LAST_INDEX, REGISTERED},
-    smt::{Helpers, Leaf, empty_nodes, hash, path_root, root},
+    smt::{Helpers, Leaf, empty_nodes, hash, root},
     state_path,
 };
 use serde::{Deserialize, Serialize};
@@ -199,14 +199,7 @@ pub fn execute(
         index: 0,
     };
     // The statement changes no leaf: the state before is the state after.
-    let state = root(
-        &leaves,
-        0,
-        0,
-        &empty,
-        &mut helpers,
-        &mut |_, leaf, level, helpers| path_root(&leaf.path, leaf.before, level, &empty, helpers),
-    )?;
+    let state = root(&leaves, |leaf| leaf.before, 0, &empty, &mut helpers)?;
     let slots = helpers.index;
     if !helpers.hashes.is_empty()
         || helpers.bits.len() != slots.div_ceil(8)

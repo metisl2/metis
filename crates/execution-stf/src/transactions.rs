@@ -9,9 +9,10 @@ use alloy_consensus::{
 use alloy_eips::eip2718::{Decodable2718, EIP1559_TX_TYPE_ID};
 use alloy_primitives::{Address, B256, Bytes, Signature};
 use alloy_rlp::{Decodable, EMPTY_STRING_CODE, Encodable, Header, encode_fixed_size};
-use alloy_trie::EMPTY_ROOT_HASH;
+use alloy_trie::{EMPTY_ROOT_HASH, root::adjust_index_for_rlp};
 use anyhow::{Result, ensure};
 use metis_protocol::keccak256_parts;
+use std::borrow::Cow;
 
 /// The envelope of a raw transaction and its sender: what `decode_2718_exact`
 /// and `recover_signer` give. The input of an EIP-1559 transaction is a slice
@@ -69,70 +70,57 @@ pub(crate) fn root(items: &[Bytes]) -> B256 {
     if items.is_empty() {
         return EMPTY_ROOT_HASH;
     }
-    let mut leaves: Vec<(Vec<u8>, &[u8])> = items
-        .iter()
-        .enumerate()
-        .map(|(index, item)| {
+    let leaves: Vec<(Vec<u8>, &[u8])> = (0..items.len())
+        .map(|i| {
+            // In the order of the keys.
+            let index = adjust_index_for_rlp(i, items.len());
             let key = encode_fixed_size(&index);
-            (
-                key.iter().flat_map(|b| [b >> 4, b & 15]).collect(),
-                item.as_ref(),
-            )
+            let nibbles = key.iter().flat_map(|b| [b >> 4, b & 15]).collect();
+            (nibbles, items[index].as_ref())
         })
         .collect();
-    leaves.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-    node(&leaves, 0, true)
-        .try_into_hash()
-        .expect("the root is always hashed")
+    let parts = node(&leaves, 0);
+    keccak256_parts(&parts.each_ref().map(|part| &part[..]))
+        .0
+        .into()
 }
 
-/// How a node appears in its parent: its hash, or itself if it is shorter.
-enum NodeRef {
-    Hash(B256),
-    Inline(Vec<u8>),
-}
-
-impl NodeRef {
-    /// The node that is a list of `head`, then `value` as a string if given.
-    fn new(head: &[u8], value: Option<&[u8]>, root: bool) -> Self {
-        // A single byte below 0x80 is its own encoding.
-        let mut value_head = Vec::with_capacity(9);
-        if let Some(value) = value
-            && !matches!(value, [byte] if *byte < EMPTY_STRING_CODE)
-        {
-            Header {
-                list: false,
-                payload_length: value.len(),
-            }
-            .encode(&mut value_head);
-        }
-        let value = value.unwrap_or_default();
-        let mut list = Vec::with_capacity(9);
+/// The encoding of a node that is a list of `head`, then `value` as a string if
+/// given: the list header, `head`, the string header and `value`.
+fn list(head: Vec<u8>, value: Option<&[u8]>) -> [Cow<'_, [u8]>; 4] {
+    let mut value_head = Vec::new();
+    // A single byte below 0x80 is its own encoding.
+    if let Some(value) = value
+        && !matches!(value, [byte] if *byte < EMPTY_STRING_CODE)
+    {
         Header {
-            list: true,
-            payload_length: head.len() + value_head.len() + value.len(),
+            list: false,
+            payload_length: value.len(),
         }
-        .encode(&mut list);
-        let parts = [&list[..], head, &value_head, value];
-        if !root && parts.iter().map(|p| p.len()).sum::<usize>() < 32 {
-            Self::Inline(parts.concat())
-        } else {
-            Self::Hash(keccak256_parts(&parts).0.into())
-        }
+        .encode(&mut value_head);
     }
-
-    fn encode(&self, out: &mut Vec<u8>) {
-        match self {
-            Self::Hash(hash) => hash.encode(out),
-            Self::Inline(node) => out.extend_from_slice(node),
-        }
+    let value = value.unwrap_or_default();
+    let mut list_head = Vec::new();
+    Header {
+        list: true,
+        payload_length: head.len() + value_head.len() + value.len(),
     }
+    .encode(&mut list_head);
+    [
+        list_head.into(),
+        head.into(),
+        value_head.into(),
+        value.into(),
+    ]
+}
 
-    fn try_into_hash(self) -> Option<B256> {
-        match self {
-            Self::Hash(hash) => Some(hash),
-            Self::Inline(_) => None,
-        }
+/// Appends a node as its parent has it: its hash, or itself if it is shorter.
+fn encode_child(node: &[Cow<'_, [u8]>; 4], out: &mut Vec<u8>) {
+    let parts = node.each_ref().map(|part| &part[..]);
+    if parts.iter().map(|part| part.len()).sum::<usize>() < 32 {
+        parts.iter().for_each(|part| out.extend_from_slice(part));
+    } else {
+        B256::from(keccak256_parts(&parts).0).encode(out);
     }
 }
 
@@ -151,12 +139,12 @@ fn encode_path(path: &[u8], leaf: bool, out: &mut Vec<u8>) {
 
 /// The node over sorted `leaves` that share their first `depth` nibbles. No
 /// key, being an RLP item, is a prefix of another, so no branch has a value.
-fn node(leaves: &[(Vec<u8>, &[u8])], depth: usize, root: bool) -> NodeRef {
+fn node<'a>(leaves: &[(Vec<u8>, &'a [u8])], depth: usize) -> [Cow<'a, [u8]>; 4] {
     let mut head = Vec::new();
     let (first, last) = (&leaves[0], &leaves[leaves.len() - 1]);
     if leaves.len() == 1 {
         encode_path(&first.0[depth..], true, &mut head);
-        return NodeRef::new(&head, Some(first.1), root);
+        return list(head, Some(first.1));
     }
     let shared = first.0[depth..]
         .iter()
@@ -165,8 +153,8 @@ fn node(leaves: &[(Vec<u8>, &[u8])], depth: usize, root: bool) -> NodeRef {
         .count();
     if shared > 0 {
         encode_path(&first.0[depth..depth + shared], false, &mut head);
-        node(leaves, depth + shared, false).encode(&mut head);
-        return NodeRef::new(&head, None, root);
+        encode_child(&node(leaves, depth + shared), &mut head);
+        return list(head, None);
     }
     let mut rest = leaves;
     for nibble in 0..16 {
@@ -174,12 +162,12 @@ fn node(leaves: &[(Vec<u8>, &[u8])], depth: usize, root: bool) -> NodeRef {
         if child.is_empty() {
             head.push(EMPTY_STRING_CODE);
         } else {
-            node(child, depth + 1, false).encode(&mut head);
+            encode_child(&node(child, depth + 1), &mut head);
         }
         rest = after;
     }
     head.push(EMPTY_STRING_CODE);
-    NodeRef::new(&head, None, root)
+    list(head, None)
 }
 
 #[cfg(test)]

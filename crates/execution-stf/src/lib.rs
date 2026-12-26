@@ -4,7 +4,7 @@ pub mod origin;
 pub mod replay;
 mod transactions;
 
-use alloy_consensus::{Receipt, Transaction, TxEnvelope};
+use alloy_consensus::{Receipt, Transaction};
 use alloy_eips::eip2718::Typed2718;
 use alloy_primitives::{Address, B256, Bytes, U256, keccak256};
 use alloy_rlp::{Encodable, decode_exact, encode};
@@ -540,16 +540,11 @@ fn execute_transaction(
         * U256::from(p.da_price);
     db.adjust_balance(sender, da, false)?;
     db.adjust_balance(p.operations_vault, da, true)?;
-    let unsigned = match envelope {
-        // The conversion below encodes and hashes the transaction again.
-        TxEnvelope::Eip1559(tx) => evm2::ethereum::TxEnvelope::Eip1559(tx.strip_signature()),
-        envelope => {
-            let signed: alloy_consensus::EthereumTxEnvelope<alloy_consensus::TxEip4844> =
-                envelope.into();
-            signed.into()
-        }
-    };
-    let user = alloy_consensus::transaction::Recovered::new_unchecked(unsigned, sender);
+    let signed: alloy_consensus::EthereumTxEnvelope<alloy_consensus::TxEip4844> = envelope.into();
+    let user = alloy_consensus::transaction::Recovered::new_unchecked(
+        evm2::ethereum::TxEnvelope::from(signed),
+        sender,
+    );
     let result = evm(db, spec_id, p.chain_id, p.evm_block())
         .transact(&user)?
         .detach();
@@ -602,7 +597,7 @@ fn execute_transaction(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloy_consensus::transaction::SignerRecoverable;
+    use alloy_consensus::{TxEnvelope, transaction::SignerRecoverable};
     use alloy_eips::eip2718::{Decodable2718, EIP1559_TX_TYPE_ID};
     use alloy_primitives::{Log, address};
 

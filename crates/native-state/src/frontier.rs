@@ -1,10 +1,9 @@
 //! Open the CL frontier carried in a Go Replay Witness and apply typed SSZ value roots.
 use crate::{
     Hash, NetworkInstanceID,
-    smt::{Empty, Helpers, Leaf, empty_nodes, hash, path_root, root},
+    smt::{Empty, Helpers, Leaf, empty_nodes, hash, root},
 };
 use alloy_rlp::Header;
-use std::borrow::Cow;
 type Root = [u8; 32];
 type Result<T> = std::result::Result<T, &'static str>;
 const MAX_LEAVES: usize = 4096;
@@ -12,20 +11,11 @@ const MAX_OPENED_VALUE_BYTES: usize = 2 + 4 + crate::MAX_PUBLIC_KEY_BYTES;
 
 pub struct Frontier<'a> {
     leaves: Vec<Leaf>,
-    preimages: Vec<Cow<'a, [u8]>>,
+    preimages: Vec<std::borrow::Cow<'a, [u8]>>,
     bits: &'a [u8],
     siblings: &'a [u8],
-    empty: Cow<'static, Empty>,
+    empty: Empty,
     parent: Hash,
-    /// By leaf, the subtree of the parent state it is the only opened leaf of.
-    subtrees: Vec<Subtree<'a>>,
-}
-
-/// A subtree with one opened leaf, as `open` hashed it.
-struct Subtree<'a> {
-    root: Root,
-    /// The helpers after those of the subtree.
-    next: Helpers<'a>,
 }
 
 impl<'a> Frontier<'a> {
@@ -44,7 +34,6 @@ impl<'a> Frontier<'a> {
             siblings: bytes(&mut proof)?,
             empty: empty_nodes(network),
             parent,
-            subtrees: Vec::new(),
         };
         if !input.is_empty() || !proof.is_empty() {
             return Err(malformed);
@@ -77,46 +66,29 @@ impl<'a> Frontier<'a> {
             });
             out.preimages.push(data.into());
         }
-        out.authenticate()?;
+        let (before, helpers) = out.root_of(|leaf| leaf.before)?;
+        let slots = helpers.index;
+        if !helpers.hashes.is_empty()
+            || out.bits.len() != slots.div_ceil(8)
+            || !slots.is_multiple_of(8) && out.bits[slots / 8] >> (slots % 8) != 0
+        {
+            return Err("noncanonical native frontier");
+        }
+        if before != parent {
+            return Err("native frontier parent root mismatch");
+        }
         Ok(out)
     }
 
-    /// Check the leaves and the helpers against the parent root, and keep the
-    /// root of every subtree with one leaf for [`Self::root`].
-    fn authenticate(&mut self) -> Result<()> {
+    /// The root with every leaf holding `value`, and what the proof has left.
+    fn root_of(&self, value: fn(&Leaf) -> Root) -> Result<(Hash, Helpers<'a>)> {
         let mut helpers = Helpers {
             bits: self.bits,
             hashes: self.siblings,
             index: 0,
         };
-        let mut subtrees = Vec::with_capacity(self.leaves.len());
-        let before = root(
-            &self.leaves,
-            0,
-            0,
-            &self.empty,
-            &mut helpers,
-            &mut |_, leaf, level, helpers| {
-                let root = path_root(&leaf.path, leaf.before, level, &self.empty, helpers)?;
-                subtrees.push(Subtree {
-                    root,
-                    next: *helpers,
-                });
-                Ok(root)
-            },
-        )?;
-        let slots = helpers.index;
-        if !helpers.hashes.is_empty()
-            || self.bits.len() != slots.div_ceil(8)
-            || !slots.is_multiple_of(8) && self.bits[slots / 8] >> (slots % 8) != 0
-        {
-            return Err("noncanonical native frontier");
-        }
-        if Hash(before) != self.parent {
-            return Err("native frontier parent root mismatch");
-        }
-        self.subtrees = subtrees;
-        Ok(())
+        let root = root(&self.leaves, value, 0, &self.empty, &mut helpers)?;
+        Ok((Hash(root), helpers))
     }
     fn index(&self, path: Root) -> Result<usize> {
         self.leaves
@@ -167,32 +139,12 @@ impl<'a> Frontier<'a> {
         self.preimages[i] = ssz.into();
         Ok(())
     }
-    /// The root with the leaves as written. Only the paths of changed leaves are
-    /// hashed again: `open` authenticated the others, and the shape of the proof.
+    /// The root with the leaves as written.
     pub fn root(&self) -> Result<Hash> {
         if self.leaves.iter().all(|leaf| leaf.after == leaf.before) {
             return Ok(self.parent);
         }
-        let mut helpers = Helpers {
-            bits: self.bits,
-            hashes: self.siblings,
-            index: 0,
-        };
-        root(
-            &self.leaves,
-            0,
-            0,
-            &self.empty,
-            &mut helpers,
-            &mut |i, leaf, level, helpers| {
-                if leaf.after == leaf.before {
-                    *helpers = self.subtrees[i].next;
-                    return Ok(self.subtrees[i].root);
-                }
-                path_root(&leaf.path, leaf.after, level, &self.empty, helpers)
-            },
-        )
-        .map(Hash)
+        Ok(self.root_of(|leaf| leaf.after)?.0)
     }
 }
 fn leaf_hash(path: Root, ns: u16, value: Root) -> Root {
