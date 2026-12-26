@@ -310,11 +310,14 @@ if (import.meta.main) {
     scheduled.flatMap((x) => x.lengths),
     [3197, 457, 457, 628, 273],
   );
+  const rows = matrix();
+  const noRevealStart = raw(rows[2].first).readBigUInt64LE(441);
+  const maxTime = (1n << 64n) - 1n;
   emit({
     same: hex(same),
     split: hex(split),
     ssz: records.map(hex),
-    matrix: matrix(),
+    matrix: rows,
     repeatedKey: repeatedKey(),
     large: matrix(true),
     scheduled,
@@ -322,19 +325,22 @@ if (import.meta.main) {
     invalid: [
       [0, 0, "81", "tag"],
       [0, 33, hex(u(0)), "height"],
-      [0, 217, hex(u(254)), "open"],
+      // Advance only Parent.Time past Open, leaving execution and selection valid.
+      [0, 81, hex(u(256)), "open"],
       [0, 225, hex(u(257)), "execution"],
       [0, 305, hex(u(0)), "attempt"],
       [0, 393, hex(u(256)), "early-selection"],
-      [0, 393, hex(u(259)), "late-selection"],
+      // Decision starts at signing, so only the selection deadline fails.
+      [0, 393, hex(Buffer.concat([u(259), u(259)])), "late-selection"],
       [0, 409, hex(u(261)), "early-result"],
       [0, 265, hex(u(1048575)), "candidate-limit"],
       [0, 265, hex(u(8388609)), "candidate-limit"],
       ...[1, 2, 3].map((n) => [0, 401, hex(u(258 + n)), "recovery"]),
-      [0, 401, hex(u(0xffffffffffffffffn)), "overflow"],
+      // Result equals Start. Only the checked addition of the window overflows.
+      [0, 401, hex(Buffer.concat([u(maxTime), u(maxTime)])), "overflow"],
       [2, 393, hex(u(0)), "length"],
       [2, 393, hex(u(1048577)), "length"],
-      [2, 449, hex(u(86400)), "no-reveal"],
+      [2, 449, hex(u(noRevealStart + 1n)), "no-reveal"],
       [4, 417, "00", "predicate"],
       [4, 417, "06", "predicate"],
       [12, 418, "10", "index"],

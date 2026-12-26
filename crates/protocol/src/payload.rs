@@ -1,5 +1,8 @@
 use crate::{Hash, keccak256};
 
+pub const CANDIDATE_OBJECT: u16 = 1;
+pub const NATIVE_SSZ: u16 = 1;
+
 #[derive(
     ssz_derive::Decode,
     ssz_derive::Encode,
@@ -31,6 +34,16 @@ impl ObjectDescriptor {
             original_length: original.len() as u64,
             original_hash: keccak256(&[&domain(b"METIS_OBJECT")[..], original].concat()).0,
         }
+    }
+
+    pub(crate) fn candidate(original: &[u8]) -> Self {
+        Self::new(CANDIDATE_OBJECT, NATIVE_SSZ, original)
+    }
+
+    pub(crate) fn is_candidate(&self, max_bytes: u64) -> bool {
+        self.object_type == CANDIDATE_OBJECT
+            && self.codec_version == NATIVE_SSZ
+            && (1..=max_bytes).contains(&self.original_length)
     }
 
     fn append(self, data: &mut Vec<u8>) {

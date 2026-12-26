@@ -942,11 +942,15 @@ mod tests {
             resolve(t)
         })?;
         assert_eq!(visited, [1102]);
-        let unsupported = execution_rules(&schedule, 990, 1101, |t| schedule.rules_at(t));
-        assert_eq!(
-            unsupported.err().unwrap().to_string(),
-            "unsupported protocol version 2 active at 1000"
-        );
+        let installed = execution_rules(&schedule, 990, 1101, |t| schedule.rules_at(t));
+        if cfg!(metis_test_versions) {
+            assert_eq!(installed?.protocol_version, ProtocolVersion(3));
+        } else {
+            assert_eq!(
+                installed.err().unwrap().to_string(),
+                "unsupported protocol version 2 active at 1000"
+            );
+        }
         Ok(())
     }
 

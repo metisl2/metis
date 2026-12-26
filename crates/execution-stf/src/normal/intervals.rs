@@ -208,7 +208,7 @@ fn installed_schedule_history() -> Result<()> {
     let witness = bytes(&after["Witness"])?;
     let header = bytes(&after["Header"])?;
     let parent = replay.head().clone();
-    // A V1-only client cannot reinterpret the V2 record or advance its cursor.
+    // A client without this activation cannot advance, even with V2 rules.
     assert_eq!(
         replay
             .advance(&raw, &witness, &header, &[], None)
@@ -234,7 +234,10 @@ fn installed_schedule_history() -> Result<()> {
         record.body.context.protocol_version,
         release.schedule.version_at(h.timestamp)
     );
-    assert!(release.schedule.rules_at(h.timestamp).is_err());
+    assert_eq!(
+        release.schedule.rules_at(h.timestamp).is_ok(),
+        cfg!(metis_test_versions)
+    );
     let input = metis_protocol::normal::Input::from_ssz_bytes(&record.original_input).unwrap();
     assert!(input.key_reveals.is_empty());
     let transactions: Vec<_> = input

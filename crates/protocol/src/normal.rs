@@ -8,9 +8,18 @@ use ssz_types::{
 use tree_hash_derive::TreeHash;
 
 type Root = [u8; 32];
+pub const RESULT_PACING_SECONDS: u64 = 1;
+const OPEN_TIME_HEADROOM_SECONDS: u64 = 8;
+const BID_WINDOW_SECONDS: u64 = 2;
+const SELECTION_WINDOW_SECONDS: u64 = 1;
+const REVEAL_WINDOW_SECONDS: u64 = 2;
 const NOTICE_LEAD_SECONDS: u64 = 1;
 const BID_SIGNING: u8 = 2;
 const BLOCK_SIGNING: u8 = 4;
+// ResultHeader.Kind values on the wire.
+pub const NORMAL: u8 = 1;
+pub const NO_REVEAL: u8 = 2;
+pub const INVALID_PAYLOAD: u8 = 3;
 pub const INVALID_CANDIDATE_SSZ: u8 = 1;
 pub const INVALID_EXECUTION_HASH: u8 = 2;
 pub const INVALID_KEY_REVEAL: u8 = 3;
@@ -464,35 +473,30 @@ impl ReplayInputs {
                 && h.height == c.height
                 && h.network_instance_id == c.network_instance_id
                 && h.parent_id == c.parent.block_id
-                && c.pacing == 1
+                && c.pacing == RESULT_PACING_SECONDS
                 && (MIN_CANDIDATE_BYTES..=MAX_CANDIDATE_BYTES).contains(&c.max_candidate_bytes),
             "invalid compact context"
         );
         ensure!(
-            (h.kind == 2) == self.original_input.is_empty()
+            (h.kind == NO_REVEAL) == self.original_input.is_empty()
                 && self.original_input.len() as u64 <= c.max_candidate_bytes,
             "invalid delivery length"
         );
         let mut bid_identity = None;
         let payload = match &mut self.body.production {
             Production::Validator(v) => {
-                ensure!(h.kind == 1, "validator may only produce NORMAL");
+                ensure!(h.kind == NORMAL, "validator may only produce NORMAL");
                 v.payload = crate::payload::payload_commitment(
                     crate::Hash(c.tree_hash_root().0),
-                    ObjectDescriptor::new(1, 1, &self.original_input),
+                    ObjectDescriptor::candidate(&self.original_input),
                     &[],
                 )
                 .0;
                 v.payload
             }
             Production::Auction(a) => {
-                ensure!(
-                    a.attempt != 0 && c.open_time.checked_add(8).is_some(),
-                    "invalid frozen Open context"
-                );
-                a.bid_deadline = c.open_time + 2;
-                a.selection_deadline = c.open_time + 3;
-                a.reveal_window = 2;
+                (a.bid_deadline, a.selection_deadline) = auction_deadlines(c.open_time, a.attempt)?;
+                a.reveal_window = REVEAL_WINDOW_SECONDS;
                 let signed = a.selection.signed_time;
                 ensure!(
                     (a.bid_deadline..=a.selection_deadline).contains(&signed),
@@ -508,16 +512,14 @@ impl ReplayInputs {
                     a.decision_window_start,
                 )?;
                 ensure!(
-                    h.time >= a.decision_window_start && (h.kind != 2 || h.time >= end),
+                    h.time >= a.decision_window_start && (h.kind != NO_REVEAL || h.time >= end),
                     "premature auction result"
                 );
-                if h.kind != 2 {
-                    a.descriptor = ObjectDescriptor::new(1, 1, &self.original_input);
+                if h.kind != NO_REVEAL {
+                    a.descriptor = ObjectDescriptor::candidate(&self.original_input);
                 }
                 ensure!(
-                    a.descriptor.object_type == 1
-                        && a.descriptor.codec_version == 1
-                        && (1..=c.max_candidate_bytes).contains(&a.descriptor.original_length),
+                    a.descriptor.is_candidate(c.max_candidate_bytes),
                     "invalid candidate descriptor"
                 );
                 let id = a.open(c).auction_id();
@@ -528,7 +530,7 @@ impl ReplayInputs {
                 bid_identity = Some((root, bid_id));
                 a.selection.auction_id = id.0;
                 a.selection.winning_bid = bid_id;
-                h.execution_hash = if h.kind == 1 {
+                h.execution_hash = if h.kind == NORMAL {
                     a.bid.execution_hash
                 } else {
                     c.parent.execution_hash
@@ -603,17 +605,20 @@ impl ReplayInputs {
         use anyhow::ensure;
         use tree_hash::TreeHash;
         let c = &self.body.context;
-        let actual = ObjectDescriptor::new(1, 1, &self.original_input);
+        let actual = ObjectDescriptor::candidate(&self.original_input);
         let (binding, descriptor, payload) = match &self.body.production {
             Production::Validator(v) => {
-                ensure!(self.header.kind == 1, "validator may only produce NORMAL");
+                ensure!(
+                    self.header.kind == NORMAL,
+                    "validator may only produce NORMAL"
+                );
                 (crate::Hash(c.tree_hash_root().0), actual, v.payload)
             }
             Production::Auction(a) => {
                 let auction = a.open(c).auction_id();
                 ensure!(a.bid.auction_id == auction.0, "incorrect auction ID");
                 ensure!(
-                    if self.header.kind == 2 {
+                    if self.header.kind == NO_REVEAL {
                         self.original_input.is_empty()
                     } else {
                         a.descriptor == actual
@@ -624,9 +629,7 @@ impl ReplayInputs {
             }
         };
         ensure!(
-            descriptor.object_type == 1
-                && descriptor.codec_version == 1
-                && (1..=c.max_candidate_bytes).contains(&descriptor.original_length),
+            descriptor.is_candidate(c.max_candidate_bytes),
             "invalid candidate descriptor"
         );
         ensure!(
@@ -689,7 +692,7 @@ impl ReplayInputs {
     /// Required DA openings for this NORMAL candidate, including keys whose
     /// authenticated requests are rejected by business rules.
     pub fn normal_reveal_keys(&self) -> anyhow::Result<impl Iterator<Item = (u16, Root)>> {
-        anyhow::ensure!(self.header.kind == 1, "expected NORMAL replay record");
+        anyhow::ensure!(self.header.kind == NORMAL, "expected NORMAL replay record");
         Ok(self
             .key_reveal_auth_inputs()?
             .into_iter()
@@ -706,11 +709,14 @@ impl ReplayInputs {
         use ssz::{Decode, Encode};
 
         match (self.header.kind, self.body.predicate()) {
-            (2, 0) if self.original_input.is_empty() => return Ok(Vec::new()),
-            (3, INVALID_CANDIDATE_SSZ) => return Ok(Vec::new()),
-            (1, 0)
-            | (3, INVALID_TRANSACTION_COUNT)
-            | (3, INVALID_EXECUTION_HASH | INVALID_EXECUTION_BLOCK_SIZE | INVALID_KEY_REVEAL) => {}
+            (NO_REVEAL, 0) if self.original_input.is_empty() => return Ok(Vec::new()),
+            (INVALID_PAYLOAD, INVALID_CANDIDATE_SSZ) => return Ok(Vec::new()),
+            (NORMAL, 0)
+            | (INVALID_PAYLOAD, INVALID_TRANSACTION_COUNT)
+            | (
+                INVALID_PAYLOAD,
+                INVALID_EXECUTION_HASH | INVALID_EXECUTION_BLOCK_SIZE | INVALID_KEY_REVEAL,
+            ) => {}
             _ => {
                 return Err(anyhow!(
                     "result differs from key reveal authentication schema"
@@ -1034,13 +1040,13 @@ impl ReplayInputs {
             "validator KeyID differs from parent binding"
         );
         ensure!(
-            o.pacing == 1
+            o.pacing == RESULT_PACING_SECONDS
                 && (MIN_CANDIDATE_BYTES..=MAX_CANDIDATE_BYTES).contains(&o.max_candidate_bytes),
             "invalid build context"
         );
         self.verify_body_commitments()?;
         self.check_payload()?;
-        if h.kind == 1 {
+        if h.kind == NORMAL {
             ensure!(
                 parent.e.checked_add(1).is_some(),
                 "execution height overflow"
@@ -1057,19 +1063,16 @@ impl ReplayInputs {
         };
         let o = body.open(o);
         ensure!(
-            o.attempt > 0
-                && o.open_time.checked_add(8).is_some()
-                && o.open_time.checked_add(2) == Some(o.bid_deadline)
-                && o.bid_deadline.checked_add(1) == Some(o.selection_deadline)
-                && o.reveal_window == 2,
+            auction_deadlines(o.open_time, o.attempt)? == (o.bid_deadline, o.selection_deadline)
+                && o.reveal_window == REVEAL_WINDOW_SECONDS,
             "invalid frozen Open context"
         );
         match h.kind {
-            1 => ensure!(
+            NORMAL => ensure!(
                 body.predicate == 0 && body.bid.execution_hash == h.execution_hash,
                 "invalid NORMAL execution anchor"
             ),
-            2 | 3 => ensure!(
+            NO_REVEAL | INVALID_PAYLOAD => ensure!(
                 h.execution_hash == parent.execution_hash,
                 "CL-only execution anchor changed"
             ),
@@ -1101,30 +1104,23 @@ impl ReplayInputs {
             start,
         )?;
         ensure!(
-            h.time >= start && (h.kind != 2 || h.time >= end),
+            h.time >= start && (h.kind != NO_REVEAL || h.time >= end),
             "result before authorized window"
         );
-        if h.kind == 2 {
-            ensure!(
-                self.original_input.is_empty() && body.predicate == 0,
-                "invalid NO_REVEAL input"
-            );
+        if h.kind == NO_REVEAL {
+            ensure!(body.predicate == 0, "invalid NO_REVEAL input");
         } else {
             use ssz::{Decode, Encode};
-            ensure!(
-                !self.original_input.is_empty()
-                    && body.descriptor == ObjectDescriptor::new(1, 1, &self.original_input),
-                "unattributable reveal bytes"
-            );
+            // check_payload already bound the nonempty bytes to the signed descriptor.
             let canonical = Input::from_ssz_bytes(&self.original_input)
                 .is_ok_and(|input| input.as_ssz_bytes().as_slice() == &self.original_input[..]);
             ensure!(
                 matches!(
                     (h.kind, body.predicate, canonical),
-                    (1, 0, true)
-                        | (3, INVALID_CANDIDATE_SSZ, false)
+                    (NORMAL, 0, true)
+                        | (INVALID_PAYLOAD, INVALID_CANDIDATE_SSZ, false)
                         | (
-                            3,
+                            INVALID_PAYLOAD,
                             INVALID_EXECUTION_HASH
                                 | INVALID_EXECUTION_BLOCK_SIZE
                                 | INVALID_TRANSACTION_COUNT
@@ -1137,6 +1133,15 @@ impl ReplayInputs {
         }
         Ok(Some(key))
     }
+}
+
+fn auction_deadlines(open_time: u64, attempt: u64) -> anyhow::Result<(u64, u64)> {
+    anyhow::ensure!(
+        attempt != 0 && open_time.checked_add(OPEN_TIME_HEADROOM_SECONDS).is_some(),
+        "invalid frozen Open context"
+    );
+    let bid = open_time + BID_WINDOW_SECONDS;
+    Ok((bid, bid + SELECTION_WINDOW_SECONDS))
 }
 
 fn decision_deadline(

@@ -467,7 +467,11 @@ mod tests {
         for q in v.queries {
             assert_eq!(s.version_at(q.time), q.version);
             assert_eq!(s.next_upgrade(q.time).map_or(0, |u| u.timestamp), q.next);
-            assert_eq!(s.rules_at(q.time).is_ok(), q.version == ProtocolVersion::V1);
+            if q.version == ProtocolVersion::V1 || cfg!(metis_test_versions) {
+                assert_eq!(s.rules_at(q.time)?.protocol_version, q.version);
+            } else {
+                assert!(s.rules_at(q.time).is_err());
+            }
         }
         assert_eq!(s.upgrades_between(990, 1100)?, v.upgrades);
         assert_eq!(s.upgrades_between(1000, 1100)?, &v.upgrades[1..]);

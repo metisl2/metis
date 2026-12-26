@@ -241,8 +241,8 @@
     },
     {
       "index": 0,
-      "offset": 217,
-      "bytes": "0xfe00000000000000",
+      "offset": 81,
+      "bytes": "0x0001000000000000",
       "reason": "open"
     },
     {
@@ -266,7 +266,7 @@
     {
       "index": 0,
       "offset": 393,
-      "bytes": "0x0301000000000000",
+      "bytes": "0x03010000000000000301000000000000",
       "reason": "late-selection"
     },
     {
@@ -308,7 +308,7 @@
     {
       "index": 0,
       "offset": 401,
-      "bytes": "0xffffffffffffffff",
+      "bytes": "0xffffffffffffffffffffffffffffffff",
       "reason": "overflow"
     },
     {
@@ -326,7 +326,7 @@
     {
       "index": 2,
       "offset": 449,
-      "bytes": "0x8051010000000000",
+      "bytes": "0x8c52010000000000",
       "reason": "no-reveal"
     },
     {

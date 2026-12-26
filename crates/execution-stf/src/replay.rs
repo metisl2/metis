@@ -11,7 +11,7 @@ use anyhow::{Context as _, Result, ensure};
 use metis_protocol::ReplaySchedule;
 use metis_protocol::l1::history::{HistoryFact, HistoryFacts};
 use metis_protocol::normal::{Bid, ReplayIdentity, ReplayInputs, ReplayRecord, WitnessSections};
-use metis_protocol::normal::{INVALID_EXECUTION_BLOCK_SIZE, INVALID_EXECUTION_HASH};
+use metis_protocol::normal::{INVALID_EXECUTION_BLOCK_SIZE, INVALID_EXECUTION_HASH, NORMAL};
 
 /// Network inputs come from the authenticated genesis. Source inputs must come
 /// from the parent's authenticated History Facts and L1Origin cursor.
@@ -153,7 +153,7 @@ impl<'a> ReplayWitness<'a> {
         let expected_gas = native.execution().next_gas_limit(prev.gas_limit)?;
         let mut head = record.header.head(parent.e, parent.execution_root);
         let hub = metis_protocol::addresses::L2_REQUEST_HUB.into_array();
-        let kind = record.header.kind;
+        let normal = record.header.kind == NORMAL;
         let reveal_witnesses = signed.map(|record| &record.key_reveal_witnesses[..]);
         let witness_count_matches = match reveal_witnesses {
             Some(witnesses) => record
@@ -161,7 +161,7 @@ impl<'a> ReplayWitness<'a> {
                 .map(|count| count == witnesses.len()),
             None => Ok(true),
         };
-        if kind != 1 {
+        if !normal {
             ensure!(
                 native
                     .apply(&record, reveal_witnesses, &[], hub, None, None)?
@@ -187,14 +187,14 @@ impl<'a> ReplayWitness<'a> {
                 sections,
             )?;
             // Execute the attributed proposal as NORMAL; only discipline was committed on chain.
-            record.header.kind = 1;
+            record.header.kind = NORMAL;
         }
         let input = Input::from_ssz_bytes(&record.original_input)
             .map_err(|e| anyhow::anyhow!("input SSZ: {e:?}"))?;
         let h: Header = decode_exact(raw_header)?;
         ensure!(
             h.timestamp == record.body.context.execution_time
-                && (kind != 1 || record.header.time >= h.timestamp)
+                && (!normal || record.header.time >= h.timestamp)
                 && Some(h.number) == parent.e.checked_add(1)
                 && h.slot_number == Some(record.header.height)
                 && h.beneficiary.0.0 == native.producer(&record)?
@@ -260,7 +260,7 @@ impl<'a> ReplayWitness<'a> {
             checkpoint,
         )?;
         ensure!(
-            kind != 1 || effects.root.0 == record.header.consensus_root,
+            !normal || effects.root.0 == record.header.consensus_root,
             "native post root mismatch"
         );
         ensure!(witness_count_matches?, "incorrect key reveal witness count");
@@ -294,7 +294,7 @@ impl<'a> ReplayWitness<'a> {
                             .body
                             .auction()
                             .map_or(record.header.execution_hash, |a| a.bid.execution_hash))
-                        == (kind == 1)),
+                        == normal),
             "candidate contradicts signed execution judgment"
         );
         let number = h.number;
@@ -322,11 +322,11 @@ impl<'a> ReplayWitness<'a> {
             &txs,
             el,
         )?;
-        if kind == 1 {
+        if normal {
             head.e = number;
             head.execution_root = result.public.post_root.0;
         }
-        Ok((head, (kind == 1).then_some(result), auth))
+        Ok((head, normal.then_some(result), auth))
     }
 }
 
@@ -862,7 +862,7 @@ impl<'a> StateReplay<'a> {
             inputs.as_ssz_bytes() == row.replay,
             "noncanonical replay inputs"
         );
-        if inputs.header.kind == 1 {
+        if inputs.header.kind == NORMAL {
             let header: Header = decode_exact(&row.header)?;
             let bal = row.bal.context("missing NORMAL access list")?;
             ensure!(

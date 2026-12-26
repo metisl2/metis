@@ -182,16 +182,29 @@ fn compact_projection_and_limits() -> anyhow::Result<()> {
             assert_eq!(err.to_string(), "invalid key reveal fault locator");
             locator_visits.push(calls);
         }
-        assert!(
-            visit_proven_stream(
-                &uncompressed_stream(&[row]),
-                synthetic,
-                usize::MAX,
-                |_, _| panic!("{case}")
-            )
-            .is_err(),
-            "{case}"
-        );
+        let expected = match case["reason"].as_str().unwrap() {
+            "tag" => "unknown compact tag",
+            "height" => "zero compact height",
+            "open" | "execution" => "invalid execution time or protocol version",
+            "attempt" => "invalid frozen Open context",
+            "early-selection" | "late-selection" => "invalid selection window",
+            "early-result" | "no-reveal" => "premature auction result",
+            "candidate-limit" => "invalid compact context",
+            "recovery" => "invalid recovery window",
+            "overflow" => "decision deadline overflow",
+            "length" => "invalid candidate descriptor",
+            "predicate" => "invalid predicate",
+            "index" | "stage" => "invalid key reveal fault locator",
+            _ => panic!("unknown negative vector: {case}"),
+        };
+        let err = visit_proven_stream(
+            &uncompressed_stream(&[row]),
+            synthetic,
+            usize::MAX,
+            |_, _| panic!("{case}"),
+        )
+        .unwrap_err();
+        assert_eq!(err.to_string(), expected, "{case}");
     }
     assert_eq!(locator_visits, [0; 3]);
     for case in v["failures"].as_array().unwrap() {

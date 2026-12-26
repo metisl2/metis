@@ -118,6 +118,17 @@ func TestCompactRecords(t *testing.T) {
 			}
 		}
 	}
+	failures := map[string]string{
+		"tag": errCompact.Error(), "predicate": errCompact.Error(),
+		"index": errCompact.Error(), "stage": errCompact.Error(),
+		"height": protocol.ErrHeightOverflow.Error(), "attempt": protocol.ErrOpenTime.Error(),
+		"open":            "record execution time differs from Open or parent",
+		"execution":       "record execution time differs from Open or parent",
+		"early-selection": "selection outside deadline", "late-selection": "selection outside deadline",
+		"early-result": "premature auction result", "no-reveal": "premature auction result",
+		"candidate-limit": errCompact.Error(), "length": "inconsistent production branch",
+		"recovery": "invalid recovery window", "overflow": "decision deadline overflow",
+	}
 	for _, tc := range v.Invalid {
 		row := v.Matrix[tc.Index]
 		raw := append(bytes.Clone(row.First), row.SSZ[binary.LittleEndian.Uint32(row.SSZ[189:]):]...)
@@ -126,8 +137,8 @@ func TestCompactRecords(t *testing.T) {
 		if err == nil {
 			_, err = restoreCompact(raw, f, replayLink{}, v1Schedule)
 		}
-		if err == nil {
-			t.Error("accepted", tc.Reason)
+		if want := failures[tc.Reason]; err == nil || err.Error() != want {
+			t.Errorf("%s: got %v, want %q", tc.Reason, err, want)
 		}
 	}
 }

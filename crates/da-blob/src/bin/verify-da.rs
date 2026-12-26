@@ -7,7 +7,10 @@ use metis_da_blob::{
     manifest::{BatchManifest, MAX_BATCH_BYTES, PublishedOpening},
     settlement::RangeCommitments,
 };
-use metis_protocol::{ReplaySchedule, normal::Head};
+use metis_protocol::{
+    ReplaySchedule,
+    normal::{Head, NORMAL},
+};
 use serde::Deserialize;
 use std::{
     env,
@@ -115,7 +118,7 @@ fn main() -> Result<()> {
                     if row.header.height == p.manifest.end_height {
                         // NORMAL's execution root is a State output. CL-only
                         // records keep the execution anchor of their parent.
-                        let (e, root) = if row.header.kind == 1 {
+                        let (e, root) = if row.header.kind == NORMAL {
                             (
                                 parent
                                     .e

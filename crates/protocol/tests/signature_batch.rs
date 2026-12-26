@@ -31,10 +31,16 @@ fn signature_batch_and_aggregation() {
     let expected = SignaturePublicValues::decode(&raw).unwrap();
     assert_eq!(raw.len(), 152);
     for offset in [32, 36] {
-        for version in [0u32, 2, 1 << 24] {
-            let mut invalid = raw.clone();
-            invalid[offset..offset + 4].copy_from_slice(&version.to_be_bytes());
-            assert!(SignaturePublicValues::decode(&invalid).is_err());
+        for version in [0u32, 2, 3, 4, 1 << 24] {
+            let mut changed = raw.clone();
+            changed[offset..offset + 4].copy_from_slice(&version.to_be_bytes());
+            let decoded = SignaturePublicValues::decode(&changed);
+            // The isolated build supports V2/V3 with the V1 signature proof.
+            if offset == 32 && cfg!(metis_test_versions) && matches!(version, 2 | 3) {
+                assert_ne!(decoded.unwrap().context_id(), expected.context_id());
+            } else {
+                assert!(decoded.is_err());
+            }
         }
     }
     assert_eq!(expected.encode().as_slice(), raw);
@@ -446,7 +452,8 @@ fn shared_task_identity() {
         .unwrap();
     let both = inputs.task_id(7, &route).unwrap();
     inputs.dependencies.swap(0, 1);
-    assert_ne!(inputs.task_id(7, &route).unwrap(), both);
+    let reversed = inputs.task_id(7, &route).unwrap();
+    assert_ne!(reversed, both);
     for offset in [0, 32, 64, 84, 116, 148, 180, 212, 244, 280, 312, 344, 376] {
         let mut invalid = raw.clone();
         invalid[offset..offset + if offset == 64 { 4 } else { 32 }].fill(0);
@@ -456,8 +463,15 @@ fn shared_task_identity() {
             "missing field at {offset}"
         );
     }
-    inputs.protocol_version = metis_protocol::ProtocolVersion(2);
-    assert!(inputs.task_id(7, &route).is_err());
+    for version in [2, 3, 4] {
+        inputs.protocol_version = metis_protocol::ProtocolVersion(version);
+        let result = inputs.task_id(7, &route);
+        if cfg!(metis_test_versions) && matches!(version, 2 | 3) {
+            assert_ne!(result.unwrap(), reversed);
+        } else {
+            assert!(result.is_err());
+        }
+    }
     let mut leaf = decode();
     leaf.dependencies = Default::default();
     for kind in 1..=7 {

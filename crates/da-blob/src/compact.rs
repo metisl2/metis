@@ -6,18 +6,19 @@ use metis_protocol::{
     l1::AnchorValue,
     normal::{
         AuctionProduction, Bid, BuildContext, CandidateBytes, DecisionEvidence, Head, Header,
-        INVALID_CANDIDATE_SSZ, INVALID_EXECUTION_BLOCK_SIZE, INVALID_KEY_REVEAL, MAX_RECORD_BYTES,
-        Production, ReconstructedReplay, ReplayInputs, ResultBody, Selection, ValidatorProduction,
+        INVALID_CANDIDATE_SSZ, INVALID_EXECUTION_BLOCK_SIZE, INVALID_KEY_REVEAL, INVALID_PAYLOAD,
+        MAX_RECORD_BYTES, NO_REVEAL, NORMAL, Production, RESULT_PACING_SECONDS,
+        ReconstructedReplay, ReplayInputs, ResultBody, Selection, ValidatorProduction,
     },
-    payload::ObjectDescriptor,
+    payload::{CANDIDATE_OBJECT, NATIVE_SSZ, ObjectDescriptor},
 };
 use ssz::Decode;
 use tree_hash::TreeHash;
 
-const AUCTION: u8 = 1;
-const MISSING: u8 = 2;
-const INVALID: u8 = 3;
-const VALIDATOR: u8 = 5;
+// The low two bits retain ResultHeader.Kind. Only NORMAL can set the
+// Validator production bit.
+const KIND_MASK: u8 = 0b11;
+const VALIDATOR: u8 = (1 << 2) | NORMAL;
 // tag, ValidatorKeyID, OpenTime, ExecutionTime. Segment-specific
 // parent fields are inserted immediately after the tag.
 const BEFORE_PLAN: usize = 1 + 32 + 2 * 8;
@@ -48,7 +49,7 @@ impl Entry<'_> {
                 "anchor root differs from plan"
             );
         }
-        if row.header.kind == 1 {
+        if row.header.kind == NORMAL {
             *published = plan;
         }
         Ok(())
@@ -88,7 +89,7 @@ pub(super) fn preflight(
         rest = tail;
         let context = match previous {
             None => FIRST + 32,
-            Some(1) => 32,
+            Some(NORMAL) => 32,
             _ => 0,
         };
         let mut prefix = COMMON + context;
@@ -106,9 +107,9 @@ pub(super) fn preflight(
                 prefix += HASH_AND_LENGTH;
                 offset = ReplayInputs::minimum_ssz_bytes();
             }
-            AUCTION => prefix += BID,
-            MISSING => prefix += BID + HASH_AND_LENGTH,
-            INVALID => {
+            NORMAL => prefix += BID,
+            NO_REVEAL => prefix += BID + HASH_AND_LENGTH,
+            INVALID_PAYLOAD => {
                 prefix += BID;
                 let predicate = *bytes.get(prefix).context("missing predicate")?;
                 ensure!(
@@ -136,7 +137,7 @@ pub(super) fn preflight(
         let n = len
             .checked_sub(prefix)
             .context("truncated compact prefix")?;
-        ensure!((bytes[0] == MISSING) == (n == 0), "invalid compact tail");
+        ensure!((bytes[0] == NO_REVEAL) == (n == 0), "invalid compact tail");
         ensure!(n <= MAX_RECORD_BYTES - offset, "oversized replay record");
         let plan: [u8; 32] = bytes[context + BEFORE_PLAN..][..32].try_into()?;
         let anchor = if plan == published {
@@ -148,14 +149,14 @@ pub(super) fn preflight(
             rest = after;
             Some(input)
         };
-        if matches!(bytes[0], VALIDATOR | AUCTION) {
+        if matches!(bytes[0], VALIDATOR | NORMAL) {
             published = plan;
         }
         total = total
             .checked_add(4 + offset + n + anchor.map_or(0, <[u8]>::len))
             .context("expanded size overflow")?;
         ensure!(total <= limit, "segment expanded byte budget exceeded");
-        previous = Some(bytes[0] & 3);
+        previous = Some(bytes[0] & KIND_MASK);
         records.push(Entry {
             compact: bytes,
             prefix,
@@ -198,7 +199,7 @@ impl Link {
         let r = row.inputs();
         let h = &r.header;
         let p = &r.body.context.parent;
-        let normal = h.kind == 1;
+        let normal = h.kind == NORMAL;
         Ok(Self {
             network: h.network_instance_id,
             normal,
@@ -280,7 +281,7 @@ pub(super) fn restore(
         height,
         open_time,
         execution_time,
-        pacing: 1,
+        pacing: RESULT_PACING_SECONDS,
         publication_plan: f.take()?,
         max_candidate_bytes: f.u()?,
     };
@@ -290,7 +291,7 @@ pub(super) fn restore(
     );
     let mut header = Header {
         network_instance_id: network,
-        kind: tag & 3,
+        kind: tag & KIND_MASK,
         height,
         time: 0,
         execution_time,
@@ -313,14 +314,14 @@ pub(super) fn restore(
             auction_id: [0; 32],
             payload: [0; 32],
         };
-        let (original_length, original_hash) = if tag == MISSING {
+        let (original_length, original_hash) = if tag == NO_REVEAL {
             (f.u()?, f.take()?)
         } else {
             (0, [0; 32])
         };
         let descriptor = ObjectDescriptor {
-            object_type: 1,
-            codec_version: 1,
+            object_type: CANDIDATE_OBJECT,
+            codec_version: NATIVE_SSZ,
             original_length,
             original_hash,
         };
@@ -332,7 +333,7 @@ pub(super) fn restore(
         };
         let decision_window_start = f.u()?;
         header.time = f.u()?;
-        let predicate = if tag == INVALID { f.byte()? } else { 0 };
+        let predicate = if tag == INVALID_PAYLOAD { f.byte()? } else { 0 };
         let evidence = if predicate == INVALID_KEY_REVEAL {
             DecisionEvidence::Fault(KeyRevealFaultLocator {
                 index: f.byte()?,

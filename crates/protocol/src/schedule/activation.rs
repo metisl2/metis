@@ -19,6 +19,20 @@ thread_local! {
     pub(super) static ACTIVE: Cell<Option<&'static fixture::Release>> = const { Cell::new(None) };
 }
 
+fn check_release_removed(release: &fixture::Release) {
+    // Synthetic rules can remain available without a network activation.
+    assert_eq!(
+        Schedule::for_instance(release.instance).version_at(u64::MAX),
+        ProtocolVersion::V1
+    );
+    for rule in &release.rules {
+        assert_eq!(
+            rule.protocol_version.rules().is_ok(),
+            cfg!(metis_test_versions)
+        );
+    }
+}
+
 #[test]
 fn installed_schedule_history() -> Result<()> {
     static RELEASE: LazyLock<fixture::Release> = LazyLock::new(|| fixture::load().unwrap());
@@ -55,9 +69,13 @@ fn installed_schedule_history() -> Result<()> {
             })
         };
         if parent.h == 1 {
-            // The release without V2 must stop on the new signed record.
+            // Without the network activation, even a client that implements
+            // V2 must reject the new signed record.
             assert!(verify(&record, &parent).is_err());
-            assert!(release.schedule.rules_at(header.timestamp).is_err());
+            assert_eq!(
+                release.schedule.rules_at(header.timestamp).is_ok(),
+                cfg!(metis_test_versions)
+            );
             ACTIVE.set(Some(release));
         }
         assert_eq!(record.body.context.protocol_version, version);
@@ -155,7 +173,7 @@ fn installed_schedule_history() -> Result<()> {
         parent_time = header.timestamp;
     }
     ACTIVE.set(None);
-    assert!(release.rules[0].protocol_version.rules().is_err());
+    check_release_removed(release);
     Ok(())
 }
 
@@ -270,6 +288,6 @@ fn predeploy_fork_history() -> Result<()> {
         el_time = header.timestamp;
     }
     ACTIVE.set(None);
-    assert!(ProtocolVersion(2).rules().is_err() && ProtocolVersion(3).rules().is_err());
+    check_release_removed(release);
     Ok(())
 }

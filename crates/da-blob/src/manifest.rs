@@ -5,7 +5,7 @@ use alloy_sol_types::SolValue;
 use anyhow::{Result, anyhow, ensure};
 use metis_protocol::{
     DACodecVersion, Hash, HeaderRoot, ProtocolVersion, ReplaySchedule, derive_block_id,
-    normal::{ReconstructedReplay, ReplayInputs, ReplayRecord},
+    normal::{NORMAL, ReconstructedReplay, ReplayInputs, ReplayRecord},
     proof_artifact::{append_replay_height, initial_replay_commitment},
     signature_batch::{append_auth_height, initial_auth_list_commitment},
 };
@@ -445,7 +445,7 @@ fn visit_stream<'s>(
             "mixed dictionary source network or version"
         );
         verify_record(&row)?;
-        if inputs.header.kind == 1 {
+        if inputs.header.kind == NORMAL {
             let policy =
                 metis_protocol::SignaturePolicy::enrollment(inputs.body.context.protocol_version)?;
             for (expected_algorithm, id) in row.reveal_keys() {
