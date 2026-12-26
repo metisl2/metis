@@ -21,12 +21,12 @@ import (
 	"github.com/ethereum/go-ethereum/rlp"
 	"github.com/ethereum/go-ethereum/rpc"
 
-	"github.com/metisl2/metis/chainview"
 	"github.com/metisl2/metis/da"
 	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/jsonfile"
 	preparedapi "github.com/metisl2/metis/internal/prepared"
 	"github.com/metisl2/metis/internal/testarchive"
+	"github.com/metisl2/metis/internal/testda"
 	"github.com/metisl2/metis/node"
 	"github.com/metisl2/metis/protocol"
 )
@@ -72,6 +72,17 @@ func TestFollowTemporaryOutage(t *testing.T) {
 	head := protocol.Head{H: 1, E: el.Number.Uint64(), Time: h.Time, BlockID: common.Hash(protocol.DeriveBlockID(protocol.HeaderRoot(root))), ConsensusRoot: h.ConsensusRoot, ExecutionHash: h.ExecutionHash, ExecutionRoot: el.Root}
 	var contradiction atomic.Int32
 	source := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/committed/0" && r.URL.Query().Get("form") == "opening" {
+			o, e := testda.PublishedOpening(r.Context(), rec.Open.Parent)
+			if e != nil {
+				t.Error(e)
+			}
+			_ = json.NewEncoder(w).Encode(struct {
+				Head    protocol.Head
+				Opening genesis.PublishedOpening
+			}{rec.Open.Parent, o})
+			return
+		}
 		if r.URL.Path != "/committed/1" {
 			w.WriteHeader(503)
 			return
@@ -106,7 +117,7 @@ func TestFollowTemporaryOutage(t *testing.T) {
 	defer cancel()
 	// With no accepted record the collection must not impose a sealing deadline.
 	emptyCtx, stopEmpty := context.WithCancel(t.Context())
-	_, err = a.Collect(emptyCtx, rec.Open.Parent, da.SettlementTarget{Instance: common.Hash{4}}, schedule, da.CollectionPolicy{Through: 2, MaxWait: time.Millisecond}, func(request context.Context, _ uint64) ([]byte, error) {
+	_, err = a.Collect(emptyCtx, rec.Open.Parent, da.SettlementTarget{Instance: common.Hash{4}}, schedule, da.CollectionPolicy{Opening: testda.PublishedOpening, Through: 2, MaxWait: time.Millisecond}, func(request context.Context, _ uint64) ([]byte, error) {
 		if _, exists := request.Deadline(); exists {
 			t.Fatal("empty batch started its timer")
 		}
@@ -121,7 +132,7 @@ func TestFollowTemporaryOutage(t *testing.T) {
 	if err != nil || len(page.IDs) != 0 {
 		t.Fatal("empty batch published", page, err)
 	}
-	p, err := a.Collect(ctx, rec.Open.Parent, da.SettlementTarget{Instance: common.Hash{4}}, schedule, da.CollectionPolicy{Through: 2, MaxWait: 50 * time.Millisecond}, src.next)
+	p, err := a.Collect(ctx, rec.Open.Parent, da.SettlementTarget{Instance: common.Hash{4}}, schedule, da.CollectionPolicy{Opening: src.opening, Anchor: src.anchor, Through: 2, MaxWait: 50 * time.Millisecond}, src.next)
 	if err != nil || p.Manifest.EndHeight != 1 || p.FinalizationStartedAt.Before(p.CollectionStartedAt.Add(50*time.Millisecond)) {
 		t.Fatal("missed independent deadline", p.Manifest.EndHeight, err)
 	}
@@ -161,12 +172,12 @@ func checkInstalledCollection(t *testing.T, raw []byte, parent protocol.Head, sc
 		t.Fatal(err)
 	}
 	defer func() { _ = offline.Close() }()
-	if err := node.WithOfflineRecords(destination, img, func(records chainview.Records) error {
+	if err := node.WithOfflineRecords(destination, img, func(records node.OfflineRecords) error {
 		fromDisk := func(_ context.Context, h uint64) ([]byte, error) {
 			return records.InstalledRecord(h)
 		}
 		local, err := offline.Collect(t.Context(), parent, da.SettlementTarget{Instance: common.Hash{4}},
-			schedule, da.CollectionPolicy{Through: p.Manifest.EndHeight, MaxWait: 50 * time.Millisecond}, fromDisk)
+			schedule, da.CollectionPolicy{Opening: records.PublishedOpening, Anchor: records.PublicationAnchor, Through: p.Manifest.EndHeight, MaxWait: 50 * time.Millisecond}, fromDisk)
 		if err != nil {
 			return err
 		}
@@ -249,13 +260,13 @@ func TestFollowServesPreparedDuringStartupOutage(t *testing.T) {
 	if err = store.Bind(network.Instance); err != nil {
 		t.Fatal(err)
 	}
-	prepared, err := store.Collect(t.Context(), rec.Open.Parent, da.SettlementTarget{Instance: instance}, v1Schedule, da.CollectionPolicy{Through: 1, MaxWait: time.Minute}, func(context.Context, uint64) ([]byte, error) { return raw, nil })
+	prepared, err := store.Collect(t.Context(), rec.Open.Parent, da.SettlementTarget{Instance: instance}, v1Schedule, da.CollectionPolicy{Opening: testda.PublishedOpening, Through: 1, MaxWait: time.Minute}, func(context.Context, uint64) ([]byte, error) { return raw, nil })
 	if err != nil {
 		t.Fatal(err)
 	}
 	other := da.SettlementTarget{Instance: common.Hash{5}}
 	probe := func(context.Context, uint64) ([]byte, error) { return raw, nil }
-	policy := da.CollectionPolicy{Through: 1, MaxWait: time.Second, ReadInstalled: probe}
+	policy := da.CollectionPolicy{Opening: testda.PublishedOpening, Through: 1, MaxWait: time.Second, ReadInstalled: probe}
 	reused, err := store.Collect(t.Context(), rec.Open.Parent, other, v1Schedule, policy, func(context.Context, uint64) ([]byte, error) {
 		t.Fatal("should not collect input again when the frozen carrier can be reused")
 		return nil, nil
@@ -263,11 +274,11 @@ func TestFollowServesPreparedDuringStartupOutage(t *testing.T) {
 	if err != nil || reused.ID != prepared.ID {
 		t.Fatal("new target could not reuse the frozen batch", err)
 	}
-	_, oldRecords, err := recoverPrepared(store, prepared, v1Schedule)
+	_, oldRecords, _, err := recoverPrepared(store, prepared, v1Schedule)
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, otherRecords, err := recoverPrepared(store, reused, v1Schedule)
+	_, otherRecords, _, err := recoverPrepared(store, reused, v1Schedule)
 	if err != nil || !oldRecords[0].EqualInputs(&otherRecords[0]) {
 		t.Fatal("settlement target affected full Blob recovery", err)
 	}
@@ -278,7 +289,7 @@ func TestFollowServesPreparedDuringStartupOutage(t *testing.T) {
 		t.Fatal(err)
 	}
 	interrupted := errors.New("collection interrupted")
-	_, err = store.Collect(t.Context(), second.Open.Parent, other, v1Schedule, da.CollectionPolicy{Through: 3, MaxWait: time.Second}, func(_ context.Context, h uint64) ([]byte, error) {
+	_, err = store.Collect(t.Context(), second.Open.Parent, other, v1Schedule, da.CollectionPolicy{Opening: testda.PublishedOpening, Through: 3, MaxWait: time.Second}, func(_ context.Context, h uint64) ([]byte, error) {
 		if h == 2 {
 			return records[1], nil
 		}
@@ -461,7 +472,7 @@ func TestBacklogAdmissionAfterIdleWait(t *testing.T) {
 	target := da.SettlementTarget{Instance: common.Hash{4}}
 	start := preparedapi.Start(r1.Open.NetworkInstanceID, target, preparedapi.Project(common.Hash{}, heads[0]))
 	b := buildCursor{archive: a, live: live, installed: func(ctx context.Context, h uint64) (protocol.Head, error) { return heads[h], nil }, schedule: v1Schedule, route: func(context.Context) (preparedapi.Cursor, protocol.Head, error) { return start, heads[0], nil }}
-	_, e = a.Collect(ctx, heads[0], target, v1Schedule, da.CollectionPolicy{Through: 1, MaxWait: time.Minute}, func(context.Context, uint64) ([]byte, error) { return raw1, nil })
+	_, e = a.Collect(ctx, heads[0], target, v1Schedule, da.CollectionPolicy{Opening: testda.PublishedOpening, Through: 1, MaxWait: time.Minute}, func(context.Context, uint64) ([]byte, error) { return raw1, nil })
 	check(t, e)
 	check(t, b.refresh(ctx))
 	page, e := live.Selected(ctx, start)

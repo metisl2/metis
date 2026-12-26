@@ -13,7 +13,7 @@ import (
 	"github.com/ethereum/go-ethereum/crypto/kzg4844"
 
 	"github.com/metisl2/metis/da"
-	"github.com/metisl2/metis/internal/l1sync"
+	"github.com/metisl2/metis/internal/publication"
 	"github.com/metisl2/metis/l1source"
 )
 
@@ -43,8 +43,8 @@ func TestReplayBlobBeaconCopies(t *testing.T) {
 	var authority l1source.Authority
 	authority.BeaconGenesis.Time = 100
 	authority.SlotSeconds = 2
-	positions := []l1sync.BeaconBlobLocation{{Timestamp: 102}, {Timestamp: 104}, {Timestamp: 106, Index: 1}}
-	batch := l1sync.BatchPublication{BlobVersionedHashes: []common.Hash{hashes[0]}, BeaconBlobs: [][]l1sync.BeaconBlobLocation{positions}}
+	positions := []publication.BeaconBlobLocation{{Timestamp: 102}, {Timestamp: 104}, {Timestamp: 106, Index: 1}}
+	batch := publication.Batch{BlobVersionedHashes: []common.Hash{hashes[0]}, BeaconBlobs: [][]publication.BeaconBlobLocation{positions}}
 	sources := BlobSources{Beacon: []l1source.Reference{{BeaconURL: beacon.URL}}}
 	got, err := sources.read(t.Context(), authority, batch, 0)
 	matched, matchErr := da.MatchBlob(wanted[:], hashes[0])

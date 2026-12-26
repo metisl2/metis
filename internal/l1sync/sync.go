@@ -10,12 +10,12 @@ import (
 	"path/filepath"
 	"sync"
 
-	"github.com/metisl2/metis/internal/settlementview"
-
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/ethdb/pebble"
 
 	"github.com/metisl2/metis/genesis"
+	"github.com/metisl2/metis/internal/publication"
+	"github.com/metisl2/metis/internal/settlementview"
 	"github.com/metisl2/metis/l1source"
 	"github.com/metisl2/metis/node"
 	"github.com/metisl2/metis/protocol"
@@ -28,7 +28,7 @@ type settlementNode interface {
 }
 
 type Sync struct {
-	route                route
+	route                publication.Route
 	evidence             string
 	authority            l1source.Authority
 	primary, independent l1source.Reference
@@ -44,14 +44,14 @@ type Sync struct {
 	finalized map[uint64]finalizedRecord
 	ordered   []protocol.FinalizedRange
 
-	safe      l1Point
+	safe      publication.Point
 	safeLocal protocol.Head
-	canonical l1Point   // owned by PollSettlement
-	da        daTracker // owned by PollDA after startup
+	canonical publication.Point // owned by PollSettlement
+	da        daTracker         // owned by PollDA after startup
 }
 
 func Open(dir, routeFile, evidence string, image *genesis.Image, n *node.Node, source *l1source.Archive, openHistory func() (*node.History, func()), primary, independent l1source.Reference) (*Sync, error) {
-	r, err := readRoute(routeFile, image)
+	r, err := publication.ReadRoute(routeFile, image)
 	if err != nil {
 		return nil, err
 	}
@@ -140,7 +140,7 @@ func (s *Sync) restore() error {
 		if err := json.Unmarshal(iter.Value(), &record); err != nil {
 			return err
 		}
-		if _, ok := s.route.rules.Versions[record.Range.HistoryVersion]; !ok {
+		if _, ok := s.route.Rules.Versions[record.Range.HistoryVersion]; !ok {
 			return errors.New("unsupported history version in settlement index")
 		}
 		// A singleton also stores a list commitment. No individual BatchID

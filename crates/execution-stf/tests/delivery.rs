@@ -148,6 +148,10 @@ fn archived_proof_inputs() -> Result<()> {
         let mut batches = vec![];
         let mut start = 0;
         assert_eq!(index["Batches"].as_array().unwrap().len(), counts.len());
+        assert_eq!(
+            data["PublishedOpenings"].as_array().unwrap().len(),
+            counts.len()
+        );
         assert_eq!(children.len(), 3 * counts.len() + 1);
         for (i, &count) in counts.iter().enumerate() {
             let batch = &index["Batches"][i];
@@ -187,6 +191,7 @@ fn archived_proof_inputs() -> Result<()> {
                 schedule,
                 id,
                 (&hashes, &blobs[start..start + count]),
+                &serde_json::from_value(data["PublishedOpenings"][i].clone())?,
                 serde_json::from_value(batch["R"].clone())?,
                 |r| {
                     let step = steps.next().unwrap();

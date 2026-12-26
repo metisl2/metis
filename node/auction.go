@@ -298,7 +298,7 @@ func (n *workingState) transitionFrom(plan common.Hash, result consensus.Success
 	if err != nil {
 		return transition{}, err
 	}
-	return transition{anchor, plan, result.Head, result.Native, result.Execution}, nil
+	return transition{anchor: anchor, root: plan, head: result.Head, native: result.Native, effect: result.Execution}, nil
 }
 
 func (n *Node) auction() *consensus.Auction {

@@ -17,6 +17,7 @@ import (
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/klauspost/compress/zstd"
 
+	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/testarchive"
 	"github.com/metisl2/metis/internal/testda"
 	"github.com/metisl2/metis/protocol"
@@ -69,7 +70,7 @@ func TestProvenReplayExpandedBudget(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				value, err := batch.admit(record.Header.Height, raw, v1Schedule, false)
+				value, err := batch.admit(record.Header.Height, raw, v1Schedule, false, nil)
 				admitted := value != nil
 				if err != nil || admitted != (i < heights-1 || extra == 0) {
 					t.Fatalf("collector admission at height %d: %t, %v", i+1, admitted, err)
@@ -85,7 +86,7 @@ func TestProvenReplayExpandedBudget(t *testing.T) {
 							t.Fatal(err)
 						}
 					}
-					if err := batch.segment.append(appendCompact(nil, &inputs, 0), true); err != nil {
+					if err := batch.segment.append(appendCompact(nil, &inputs, 0), nil, true); err != nil {
 						t.Fatal(err)
 					}
 				} else if _, err := batch.commit(value, true); err != nil {
@@ -111,7 +112,7 @@ func TestProvenReplayExpandedBudget(t *testing.T) {
 				t.Fatal(err)
 			}
 			m.EncodedLength = uint64(len(frame))
-			matched, err := m.MatchPublication(t.Context(), v1Schedule, func(h uint64) (protocol.ReplayRecord, error) {
+			matched, err := m.MatchPublication(t.Context(), v1Schedule, common.Hash{}, func(h uint64) (protocol.ReplayRecord, error) {
 				record, err := protocol.DecodeRecord(wires[h-1])
 				if err != nil {
 					return protocol.ReplayRecord{}, err
@@ -121,7 +122,7 @@ func TestProvenReplayExpandedBudget(t *testing.T) {
 			if err != nil || matched != (extra == 0) {
 				t.Fatal("DA expanded budget", matched, err)
 			}
-			got, err := DecodeProvenReplay(frame, v1Schedule)
+			got, err := DecodeProvenReplay(frame, v1Schedule, common.Hash{})
 			if extra == 0 {
 				if err != nil || len(got) != heights || got[heights-1].Header.Height != uint64(heights) {
 					t.Fatalf("exact expanded budget: %v", err)
@@ -141,7 +142,7 @@ func TestProvenReplayExpandedBudget(t *testing.T) {
 				if _, err := (SettledManifests{m}).Claims(v1Schedule); err != nil {
 					t.Fatal("rejected long settlement", err)
 				}
-				if records, err := RecoverIndexedBatch(m, blobs, hashes, v1Schedule); err != nil || len(records) != heights {
+				if records, err := RecoverIndexedBatch(m, blobs, hashes, v1Schedule, common.Hash{}); err != nil || len(records) != heights {
 					t.Fatal("incomplete long Batch recovery", len(records), err)
 				}
 			}
@@ -158,14 +159,36 @@ func checkOverflowSplit(t *testing.T, records [][]byte) {
 	}
 	defer func() { _ = a.Close() }()
 	load := func(_ context.Context, h uint64) ([]byte, error) { return records[h-1], nil }
-	policy := CollectionPolicy{Through: 16, MaxWait: time.Minute, Compress: true}
-	var parent protocol.Head
+	// The codec-only zero-Plan vectors have no SMT commitment. Bind the
+	// same payload sizes to actual parent leaves for durable collection.
+	root, opening, err := testda.SyntheticOpening(common.Hash{}, genesisPublished)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parent := protocol.Head{ConsensusRoot: root}
+	next := parent
+	for i, raw := range records {
+		record, err := protocol.DecodeRecord(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		record.Open.Parent, record.Open.PublicationPlan = next, genesisPublished
+		record.Header.ParentID, record.Header.ConsensusRoot = next.BlockID, root
+		next.BlockID = testda.RecommitRecord(t, record)
+		next.Time, next.H = record.Header.Time, record.Header.Height
+		records[i], err = protocol.MarshalSSZ(record)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	policy := CollectionPolicy{Through: 16, MaxWait: time.Minute, Compress: true,
+		Opening: func(context.Context, protocol.Head) (genesis.PublishedOpening, error) { return opening, nil }}
 	for _, span := range [][2]uint64{{1, 15}, {16, 16}} {
 		p, err := a.Collect(t.Context(), parent, SettlementTarget{}, v1Schedule, policy, load)
 		if err != nil || p.Manifest.StartHeight != span[0] || p.Manifest.EndHeight != span[1] || p.Manifest.ParentBlockID != parent.BlockID {
 			t.Fatalf("expected H%d–H%d, got H%d–H%d: %v", span[0], span[1], p.Manifest.StartHeight, p.Manifest.EndHeight, err)
 		}
-		parent = protocol.Head{H: span[1], Time: span[1] * 3, BlockID: p.Manifest.LastBlockID}
+		parent = protocol.Head{H: span[1], Time: span[1] * 3, BlockID: p.Manifest.LastBlockID, ConsensusRoot: root}
 	}
 }
 
@@ -203,7 +226,7 @@ func TestSegmentBlob(t *testing.T) {
 	segment = binary.LittleEndian.AppendUint64(segment, uint64(len(body)))
 	segment = binary.LittleEndian.AppendUint64(segment, uint64(len(frame)))
 	segment = append(segment, frame...)
-	plain, _, err := BuildBatch([][]byte{record}, v1Schedule)
+	plain, _, err := BuildBatch([][]byte{record}, v1Schedule, genesisPublished, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -232,7 +255,7 @@ func TestSegmentBlob(t *testing.T) {
 		t.Fatal("codec must change carrier identity", err)
 	}
 	settlement := common.HexToHash("0x02")
-	if _, err := RecoverIndexedBatch(compressed, blobs, hashes, v1Schedule); err != nil {
+	if _, err := RecoverIndexedBatch(compressed, blobs, hashes, v1Schedule, genesisPublished); err != nil {
 		t.Fatal(err)
 	}
 	public := bytes.Join([][]byte{compressed.NetworkInstanceID[:], settlement[:], id[:],
@@ -318,7 +341,7 @@ func TestMaximumRecoveryCarriers(t *testing.T) {
 		}
 		encoded := appendCompact(nil, &replay, 0)
 		var encoder segmentEncoder
-		if err = encoder.append(encoded, c.compress); err != nil {
+		if err = encoder.append(encoded, nil, c.compress); err != nil {
 			t.Fatal(err)
 		}
 		sealed, err := encoder.seal(nil)
@@ -329,7 +352,7 @@ func TestMaximumRecoveryCarriers(t *testing.T) {
 		if err != nil || len(blobs) != c.blobs {
 			t.Fatal("blob count", len(blobs), err)
 		}
-		rows, err := RecoverIndexedBatch(m, blobs, hashes, v1Schedule)
+		rows, err := RecoverIndexedBatch(m, blobs, hashes, v1Schedule, genesisPublished)
 		if err != nil || len(rows) != 1 || !reflect.DeepEqual(rows[0], replay) {
 			t.Fatal("recovered maximum record", err)
 		}
@@ -340,7 +363,7 @@ func TestMaximumRecoveryCarriers(t *testing.T) {
 func TestUncompressedRecordBudget(t *testing.T) {
 	const dictionaryBytes = dictionaryCountBytes + protocol.MaxKeyRevealsPerCandidate*(dictionaryEntryHeaderBytes+protocol.MaxKeyPublicBytes)
 	var enc segmentEncoder
-	if err := enc.append(make([]byte, protocol.MaxRecordBytes), false); err != nil {
+	if err := enc.append(make([]byte, protocol.MaxRecordBytes), nil, false); err != nil {
 		t.Fatal(err)
 	}
 	stream, err := enc.seal(nil)
@@ -352,12 +375,11 @@ func TestUncompressedRecordBudget(t *testing.T) {
 		t.Fatal(total)
 	}
 	if err := visitSegments(stream, MaxBatchBytes-segmentStreamExtentBytes-dictionaryBytes, func(body []byte, count uint32) error {
-		return visitSegmentRecords(body, count, func(record []byte) error {
-			if len(record) != protocol.MaxRecordBytes {
-				t.Fatal(len(record))
-			}
-			return nil
-		})
+		record, rest, err := takeCompact(body)
+		if count != 1 || len(rest) != 0 || len(record) != protocol.MaxRecordBytes {
+			t.Fatal(count, len(rest), len(record))
+		}
+		return err
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -371,19 +393,19 @@ func TestDAPublicationRange(t *testing.T) {
 		t.Fatalf("unexpected history read at %d", h)
 		return protocol.ReplayRecord{}, nil
 	}
-	if ok, err := m.MatchPublication(t.Context(), schedule, load); ok || err != nil {
+	if ok, err := m.MatchPublication(t.Context(), schedule, genesisPublished, load); ok || err != nil {
 		t.Fatal(ok, err)
 	}
 	m.EndExecutionTime = 999
 	// The smallest V1 replay input is a 522-byte Validator record.
 	m.EndHeight = 63_294 // floor((33,292,288 - 8) / (522 + 4)) + 1
-	if ok, err := m.MatchPublication(t.Context(), schedule, load); ok || err != nil {
+	if ok, err := m.MatchPublication(t.Context(), schedule, genesisPublished, load); ok || err != nil {
 		t.Fatal(ok, err)
 	}
 	m.EndHeight--
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	if ok, err := m.MatchPublication(ctx, schedule, load); ok || !errors.Is(err, context.Canceled) {
+	if ok, err := m.MatchPublication(ctx, schedule, genesisPublished, load); ok || !errors.Is(err, context.Canceled) {
 		t.Fatal(ok, err)
 	}
 }

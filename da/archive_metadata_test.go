@@ -11,6 +11,8 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/ethdb"
+
+	"github.com/metisl2/metis/internal/testda"
 )
 
 type failPreparedRead struct {
@@ -43,7 +45,7 @@ func TestPreparedMetadataReplanning(t *testing.T) {
 					_ = a.Close()
 				}
 			}()
-			policy := CollectionPolicy{Through: 1, MaxWait: time.Minute, ReadInstalled: load}
+			policy := CollectionPolicy{Opening: testda.PublishedOpening, Through: 1, MaxWait: time.Minute, ReadInstalled: load}
 			collect := func(target SettlementTarget) (Prepared, error) {
 				return a.Collect(t.Context(), heads[0], target, v1Schedule, policy, load)
 			}

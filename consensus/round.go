@@ -166,7 +166,7 @@ func (n Round) validatePlan(o protocol.BuildContext, parent *types.Header) (*typ
 		return nil, err
 	}
 	if o.PublicationPlan != n.ParentPublication {
-		if child.Number <= n.Published.Number {
+		if child.Number <= n.Published.Number || child.BeaconSlot <= n.Published.BeaconSlot {
 			return nil, l1source.ErrNotSuccessor
 		}
 		root, err := n.Image.UpdateRoot(o, child)

@@ -47,6 +47,13 @@
       "productionRecheck": "a changed claim can be checked immediately without advancing the ordinary deadline"
     },
     "historyRetryWithoutRefresh": ["observed signed height ahead of honest source", "background admission pressure", "stream reset", "caller cancellation"],
+    "nativeHistoryAvailability": {
+      "update": "Advertise a replay package only with the actual native Source for the parent and plan, independently of the execution Witness.",
+      "inherit": "No source required.",
+      "gateway": "Keep the ordered finalized Manifest and retry a verified native Archive when a local UPDATE lacks Source. Select the next relay source by requester and height. Hidden signers retain their existing access rules.",
+      "independent": ["canonical replay record", "registered public key", "covered evidence"],
+      "missing": "Try another provider or an authorized archive relay. A finalized recovery preimage conveys no native proof."
+    },
     "auxiliaryProviders": {
       "records": ["history/availability", "history/replay-records", "history/chunk"],
       "witnesses": ["history/manifest", "history/chunk"],

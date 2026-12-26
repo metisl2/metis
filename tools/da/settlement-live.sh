@@ -61,7 +61,8 @@ if [[ ${1:-} == maximum-recovery ]]; then
   go run ./cmd/metis-node genesis generate --network "$work/source" > "$work/source/commitments.json"
 fi
 node tools/da/deploy-local.mjs "$work"
-mkdir "$work/history"
+export METIS_RECOVERY_APPROVAL="$PWD/$work/recovery-approval.json"
+if [[ ${1:-} != safe && ${1:-} != snapshot ]]; then mkdir "$work/history"; fi
 if [[ ${1:-} == maximum-recovery ]]; then
   bash tools/da/settlement-maximum-recovery.sh "$work"
   exit
@@ -103,17 +104,18 @@ if [[ ${1:-} == capacity || ${1:-} == capacity-range ]]; then
   node tools/da/pack-settlement-fixture.mjs "$work" "$1" "$capacity_blobs"
   if [[ $1 == capacity-range ]]; then
     METIS_CAPACITY_RUN="$PWD/$work" cargo test --locked -p metis-execution-stf --test normal "$capacity_test" -- --exact
-    METIS_SETTLEMENTS_FIXTURE="$PWD/$work" METIS_SETTLEMENTS_TARGET=capacity go test -v -count=1 -timeout=45m ./internal/noderun -run '^TestFinalizedArchiveMaintenanceOfSeveralBatches$'
+    METIS_SETTLEMENTS_FIXTURE="$PWD/$work" METIS_SETTLEMENTS_TARGET=capacity go test -tags metis_dev_recovery -v -count=1 -timeout=45m ./internal/noderun -run '^TestFinalizedArchiveMaintenanceOfSeveralBatches$'
     METIS_SETTLEMENTS_FIXTURE="$PWD/$work" go test -v -count=1 ./internal/proofverify -run '^TestFinalizedMultiBatchDelivery$'
   else
     METIS_CAPACITY_RUN="$PWD/$work" cargo test --locked -p metis-execution-stf --test normal capacity_single_batch -- --ignored --exact
   fi
   exit
 fi
-# The snapshot gate needs user fees on both sides of its authenticated anchor.
-fee_fixture=0
-if [[ ${1:-} == snapshot ]]; then fee_fixture=1; fi
-METIS_MIXED_FEE_FIXTURE="$fee_fixture" METIS_L1_SOURCES="$PWD/$work/sources.json" METIS_GENESIS_SOURCE_DIR="$PWD/$work/source" METIS_MIXED_HISTORY="$PWD/$work/history" go test -count=1 -run '^TestMixedHistory$' ./node
+if [[ ${1:-} == safe || ${1:-} == snapshot ]]; then
+  METIS_MIXED_SIGNER_DIR="$PWD/$work/mixed-signer" bash tools/l1/source-history.sh "$work" "$work/history"
+else
+  METIS_GENESIS_SOURCE_DIR="$PWD/$work/source" METIS_MIXED_HISTORY="$PWD/$work/history" go test -count=1 -run '^TestMixedHistory$' ./node
+fi
 go run ./cmd/metis-node replay signed --network "$work/source" --datadir "$work/producer" --records "$work/history" --through 5 > "$work/head.json"
 bash tools/da/settlement-ranges.sh "$work" "${1:-}"
 case ${1:-} in

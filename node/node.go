@@ -97,17 +97,21 @@ type nodeRuntime struct {
 // replayCursor advances with the parent. Source observations are local to a
 // branch, including during a trial that never reaches the installation log.
 type replayCursor struct {
-	source         sourceState
-	frozen         execution.NormalContext
-	replayEvidence retainedRange
-	replaySource   *replaySource
-	verified       map[common.Hash]l1source.Anchor
+	source          sourceState
+	frozen          execution.NormalContext
+	replayEvidence  retainedRange
+	historyEvidence recoveredRange
+	replaySource    *replaySource
+	verified        map[common.Hash]l1source.Anchor
 }
 
 // workingState can execute and read history, but cannot commit, retain keys,
 // compact history or prepare a state rotation. The archive check can still
 // retain evidence of an authenticated conflict.
 type workingState struct {
+	historyBase              *installedBase
+	installedOutbox          func(protocol.Head) (protocol.OutboxCheckpoint, error)
+	installedPublicationRoot func(protocol.Head) (common.Hash, error)
 	*installedState
 	*replayCursor
 	image      *genesis.Image
@@ -119,20 +123,22 @@ type workingState struct {
 	halted     bool
 	l1Archive  interface {
 		Witness(common.Hash, common.Hash) ([]byte, bool, error)
-		CheckReplayWitness(common.Hash, common.Hash, *l1source.History) error
+		CheckReplayWitness(l1source.Anchor, common.Hash, common.Hash, *l1source.History) error
 		Conflict() (*l1source.History, error)
 	}
 }
 
 func (n *History) working(state *installedState, cursor *replayCursor) *workingState {
 	return &workingState{
-		installedState: state, replayCursor: cursor, image: n.image, config: n.config,
+		installedState: state, replayCursor: cursor, image: n.image, config: n.config, historyBase: n.historyBase,
+		installedOutbox: n.InstalledOutbox, installedPublicationRoot: n.PublicationRoot,
 		cl: n.cl, el: n.el, candidates: execution.CollectFrom(n.db, n.code), publicKey: n.PublicKey, halted: n.halted,
 	}
 }
 
 // Only the installer pairs a mutable cursor with the writable databases.
 type installer struct {
+	pendingRecovery recoveredRange
 	installedView
 	replayCursor
 	l1Archive *l1source.Archive
@@ -397,7 +403,7 @@ func (n *Node) restore(ctx context.Context) error {
 	if parent := n.CurrentHeader(); parent == nil || parent.Root != n.head.ExecutionRoot {
 		return errors.New("missing approved execution genesis")
 	}
-	if err := n.restoreSnapshotBase(); err != nil {
+	if err := n.restoreSnapshotBase(ctx); err != nil {
 		return err
 	}
 	has, err := n.cl.Has([]byte(storage.CommonHeadKey))
@@ -510,11 +516,12 @@ func (n *installer) durablePathRoot() common.Hash {
 }
 
 type transition struct {
-	anchor l1source.Anchor
-	root   common.Hash
-	head   protocol.Head
-	native state.BidState
-	effect consensus.ExecutionEffect
+	anchor    l1source.Anchor
+	root      common.Hash
+	head      protocol.Head
+	native    state.BidState
+	effect    consensus.ExecutionEffect
+	recovered bool
 }
 
 func (n *Node) Import(ctx context.Context, data []byte) error {
@@ -596,7 +603,7 @@ func (n *Node) importRecord(ctx context.Context, data []byte, r *protocol.Record
 	if err != nil {
 		return err
 	}
-	if err = n.publish(next, plan, &replay, r); err != nil {
+	if err = n.publish(next, &replay, r); err != nil {
 		return err
 	}
 	if carryMatches {
@@ -760,7 +767,7 @@ func (n *installer) archiveVaultFlows(rows ethdb.KeyValueWriter, c *execution.Ca
 	return rows.Put(storage.VaultFlowKey(c.Block.Hash()), raw)
 }
 
-func (n *installer) archiveTransition(next transition, plan common.Hash, replay *protocol.ReplayRecord, signed *protocol.Record, intent *rangeInstallIntent) error {
+func (n *installer) archiveTransition(next transition, replay *protocol.ReplayRecord, signed *protocol.Record, intent *rangeInstallIntent) error {
 	var elWitness *stateless.Witness
 	if c := next.effect.Executed(); c != nil {
 		elWitness = c.Witness
@@ -774,9 +781,6 @@ func (n *installer) archiveTransition(next transition, plan common.Hash, replay 
 	rows := n.cl.NewBatch()
 	defer rows.Close()
 	if c := next.effect.Block(); c != nil {
-		if err := n.archiveKeyReveals(rows, c, next.head.H); err != nil {
-			return err
-		}
 		if err := n.archiveVaultFlows(rows, c); err != nil {
 			return err
 		}
@@ -810,7 +814,7 @@ func (n *installer) archiveTransition(next transition, plan common.Hash, replay 
 	if err != nil {
 		return err
 	}
-	if err = n.archiveRecordSource(rows, next, plan); err != nil {
+	if err = n.archiveRecordSource(rows, next, replay); err != nil {
 		return err
 	}
 	if err = storage.PutWitness(rows, next.head.H, witness); err != nil {
@@ -828,29 +832,25 @@ func (n *installer) archiveTransition(next transition, plan common.Hash, replay 
 	return n.cl.SyncKeyValue()
 }
 
-func (n *installer) archiveRecordSource(rows ethdb.Batch, next transition, plan common.Hash) error {
-	if plan != n.source.parentRoot {
-		if err := n.retainReplaySource(rows, plan); err != nil {
-			return err
-		}
-		if err := rows.Put(storage.ArchiveSourceKey(next.head.H), storage.ReplaySourceKey(n.source.parentRoot, plan)); err != nil {
+func (n *installer) archiveRecordSource(rows ethdb.Batch, next transition, replay *protocol.ReplayRecord) error {
+	update, _ := replay.Publication(n.source.parentRoot)
+	if !update {
+		return nil
+	}
+	if !next.recovered {
+		if err := n.retainReplaySource(rows, next.root); err != nil {
 			return err
 		}
 	}
-	if next.root != n.source.parentRoot {
-		input, err := n.image.AnchorBytes(next.anchor)
-		if err != nil {
-			return err
-		}
-		if err := rows.Put(storage.SourceInputKey(next.root), input); err != nil {
-			return err
-		}
+	input, err := n.image.AnchorBytes(next.anchor)
+	if err != nil {
+		return err
 	}
-	return nil
+	return storage.StoreReplaySource(rows, replay, n.source.parentRoot, input, !next.recovered)
 }
 
-func (n *Node) publish(next transition, plan common.Hash, replay *protocol.ReplayRecord, signed *protocol.Record) error {
-	if err := n.archiveTransition(next, plan, replay, signed, nil); err != nil {
+func (n *Node) publish(next transition, replay *protocol.ReplayRecord, signed *protocol.Record) error {
+	if err := n.archiveTransition(next, replay, signed, nil); err != nil {
 		return err
 	}
 	if n.afterSync != nil {
@@ -961,7 +961,22 @@ func (n *workingState) replayTo(ctx context.Context, height uint64, observe func
 		if observe != nil {
 			observe(r, next)
 		}
-		n.advance(next)
+		if err := n.advanceStored(next); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Read installed requests at the advanced execution height. Both restart and
+// a rotation suffix must reach the exact Accepted endpoint before publication.
+func (n *workingState) advanceStored(next transition) error {
+	n.advance(next)
+	if n.head.H == n.historyEvidence.end {
+		box, err := n.installedOutbox(n.head)
+		if err != nil || n.head.Anchor(box) != n.historyEvidence.anchor {
+			return errors.Join(err, errors.New("stored replay differs from recovered Accepted anchor"))
+		}
 	}
 	return nil
 }

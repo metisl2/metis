@@ -187,7 +187,7 @@ func TestMixedPublicHistory(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	m, _, err := da.BuildBatch([][]byte{raw}, schedule)
+	m, _, err := da.BuildBatch([][]byte{raw}, schedule, remote.image.GenesisAnchorRoot(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -302,7 +302,7 @@ func TestMixedPublicHistory(t *testing.T) {
 		}
 		prefix = append(prefix, raw)
 	}
-	first, _, err := da.BuildBatch(prefix, schedule)
+	first, _, err := da.BuildBatch(prefix, schedule, remote.image.GenesisAnchorRoot(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -425,7 +425,7 @@ func testSigningConflict(t *testing.T, client, remote *service, view protocol.Se
 				err = local.pullFinalized(ctx, remote.host.ID())
 			case "prune":
 				local.mu.Lock()
-				err = local.checkSignatureDuties(da.RecoveryCoverage{})
+				err = local.checkSignatureDuties(da.RecoveryCoverage{}, local.retention.SignatureHistory)
 				local.mu.Unlock()
 			}
 			if !errors.Is(err, consensus.ErrSafetyHalt) || !local.node.History().Halted() || local.commonHead() != before {
@@ -572,7 +572,7 @@ func TestFinalizedSettlementPeer(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		m, _, err := da.BuildBatch([][]byte{raw}, remote.image.Schedule)
+		m, _, err := da.BuildBatch([][]byte{raw}, remote.image.Schedule, remote.image.GenesisAnchorRoot(), nil)
 		if err != nil {
 			t.Fatal(err)
 		}

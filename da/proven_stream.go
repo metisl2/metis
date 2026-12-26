@@ -5,6 +5,8 @@ import (
 	"encoding/binary"
 	"errors"
 
+	"github.com/ethereum/go-ethereum/common"
+
 	"github.com/metisl2/metis/protocol"
 )
 
@@ -27,16 +29,16 @@ func frameProvenSegments(segments []byte, keys PublicKeyDictionary) ([]byte, err
 
 // DecodeProvenReplay checks framing, canonical SSZ and the key dictionary
 // under the approved schedule. State installation requires separate proof.
-func DecodeProvenReplay(stream []byte, schedule protocol.Schedule) ([]protocol.ReplayRecord, error) {
-	records, _, err := decodeProvenReplay(stream, schedule)
+func DecodeProvenReplay(stream []byte, schedule protocol.Schedule, published common.Hash) ([]ReplayEntry, error) {
+	records, _, err := decodeProvenReplay(stream, schedule, published)
 	return records, err
 }
 
-func decodeProvenReplay(stream []byte, schedule protocol.Schedule) ([]protocol.ReplayRecord, PublicKeyDictionary, error) {
-	return recoverStream(stream, schedule, nil)
+func decodeProvenReplay(stream []byte, schedule protocol.Schedule, published common.Hash) ([]ReplayEntry, PublicKeyDictionary, error) {
+	return recoverStream(stream, schedule, published, nil)
 }
 
-func recoverStream(stream []byte, schedule protocol.Schedule, expected *BatchManifest) ([]protocol.ReplayRecord, PublicKeyDictionary, error) {
+func recoverStream(stream []byte, schedule protocol.Schedule, published common.Hash, expected *BatchManifest) ([]ReplayEntry, PublicKeyDictionary, error) {
 	if len(stream) <= emptyCarrierOverhead || len(stream) > MaxBatchBytes {
 		return nil, nil, errors.New("invalid Proven Replay stream extent")
 	}
@@ -50,8 +52,8 @@ func recoverStream(stream []byte, schedule protocol.Schedule, expected *BatchMan
 	if err != nil {
 		return nil, nil, err
 	}
-	batch := replayDecoder{expected: expected, schedule: schedule, keys: keys, seen: make(map[protocol.Hash]bool)}
-	if err := visitCompactSegments(stream[segmentStreamExtentBytes:end], MaxBatchBytes-segmentStreamExtentBytes-len(dictionary), batch.push); err != nil {
+	batch := replayDecoder{published: published, expected: expected, schedule: schedule, keys: keys, seen: make(map[protocol.Hash]bool)}
+	if err := visitCompactSegments(stream[segmentStreamExtentBytes:end], MaxBatchBytes-segmentStreamExtentBytes-len(dictionary), published, batch.push); err != nil {
 		return nil, nil, err
 	}
 	if len(batch.seen) != len(keys) {
@@ -70,17 +72,18 @@ func recoverStream(stream []byte, schedule protocol.Schedule, expected *BatchMan
 
 // This state spans all Segments. Only the coding predecessor resets.
 type replayDecoder struct {
-	expected *BatchManifest
-	schedule protocol.Schedule
-	keys     PublicKeyDictionary
-	seen     map[protocol.Hash]bool
-	records  []protocol.ReplayRecord
-	previous replayLink
-	version  protocol.ProtocolVersion
-	derived  BatchManifest
+	published common.Hash
+	expected  *BatchManifest
+	schedule  protocol.Schedule
+	keys      PublicKeyDictionary
+	seen      map[protocol.Hash]bool
+	records   []ReplayEntry
+	previous  replayLink
+	version   protocol.ProtocolVersion
+	derived   BatchManifest
 }
 
-func (b *replayDecoder) push(raw []byte, prefix int, first bool) error {
+func (b *replayDecoder) push(raw, anchor []byte, prefix int, first bool) error {
 	link := b.previous
 	if first {
 		link = replayLink{}
@@ -91,6 +94,14 @@ func (b *replayDecoder) push(raw []byte, prefix int, first bool) error {
 	}
 	record, auth := row.ReplayRecord, row.auth
 	c := record.BuildContext()
+	update, published := record.Publication(b.published)
+	if update {
+		if err := checkAnchor(c.PublicationPlan, anchor); err != nil {
+			return err
+		}
+	} else if len(anchor) != 0 {
+		return errors.New("unexpected INHERIT anchor")
+	}
 	if first {
 		if err := b.previous.check(c); err != nil {
 			return err
@@ -122,7 +133,9 @@ func (b *replayDecoder) push(raw []byte, prefix int, first bool) error {
 		// Raw NONE frames can point into caller memory. Batch recovery owns
 		// its unpacked bytes and can keep the original slice.
 		record.OriginalInput = bytes.Clone(record.OriginalInput)
+		anchor = bytes.Clone(anchor)
 	}
-	b.records = append(b.records, record)
+	b.records = append(b.records, ReplayEntry{record, anchor})
+	b.published = published
 	return nil
 }

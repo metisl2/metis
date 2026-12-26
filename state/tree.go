@@ -127,7 +127,7 @@ func (t *Tree) PutTypedValue(namespace uint16, key []byte, valueRoot protocol.Ha
 	if namespace <= 2 {
 		return digest{}, errors.New("reserved namespace")
 	}
-	path := hash(keyDomain, t.network[:], le16(namespace), key)
+	path := TypedPath(t.network, namespace, key)
 	t.touch(path)
 	if t.fault != nil {
 		return digest{}, t.fault
@@ -148,7 +148,7 @@ func (t *Tree) PutLedgerValue(namespace uint16, key []byte, root protocol.Hash, 
 }
 
 func (t *Tree) removeTyped(namespace uint16, key []byte) {
-	path := hash(keyDomain, t.network[:], le16(namespace), key)
+	path := TypedPath(t.network, namespace, key)
 	t.touch(path)
 	t.root = t.write(t.root, []change{{path: path}}, 0)
 }
@@ -169,4 +169,36 @@ var (
 
 func hash(d digest, fields ...[]byte) digest {
 	return protocol.Keccak256(bytes.Join(append([][]byte{d[:]}, fields...), nil))
+}
+
+// TypedPath returns the native state path for a versioned network.
+func TypedPath(network protocol.NetworkInstanceID, namespace uint16, key []byte) protocol.Hash {
+	return hash(keyDomain, network[:], le16(namespace), key)
+}
+
+// VerifyTypedProof opens an existing typed leaf using the compact, bottom-up
+// bitmap returned by SiblingProof. Frontier proofs use a different traversal.
+func VerifyTypedProof(network protocol.NetworkInstanceID, root ConsensusStateRoot, namespace uint16, key []byte, value protocol.Hash, proof []byte) error {
+	if len(proof) < siblingBitmapBytes {
+		return errors.New("truncated state proof bitmap")
+	}
+	path := TypedPath(network, namespace, key)
+	current := hash(leafDomain, path[:], le16(namespace), le16(1), value[:])
+	reader := frontierReader{Tree: New(network), bitmap: proof[:siblingBitmapBytes], helpers: proof[siblingBitmapBytes:]}
+	for h := range depth {
+		sibling, err := reader.sibling(depth - h)
+		if err != nil {
+			return err
+		}
+		other := reader.digest(sibling, h)
+		if branch(path, depth-h-1) == 0 {
+			current = hash(nodeDomain, current[:], other[:])
+		} else {
+			current = hash(nodeDomain, other[:], current[:])
+		}
+	}
+	if len(reader.helpers) != 0 || ConsensusStateRoot(current) != root {
+		return errors.New("invalid typed state proof")
+	}
+	return nil
 }

@@ -19,6 +19,27 @@ type KeyRevealAuthStatement struct {
 	Outcome       KeyRevealOutcome
 }
 
+func (s KeyRevealAuthStatement) Commitment() KeyRevealCommitment {
+	return KeyRevealCommitment{Sequence: s.Context.Entity, Algorithm: s.Algorithm, KeyID: s.Context.KeyID, PoPCommitment: s.PoPCommitment}
+}
+
+// MatchPreimages checks the original bytes needed for this particular
+// outcome. The verifier must independently establish the outcome itself.
+func (s KeyRevealAuthStatement) MatchPreimages(sidecar *KeyRevealSidecar) bool {
+	if sidecar == nil || sidecar.Reveal != s.Commitment() {
+		return false
+	}
+	network := NetworkInstanceID(s.Context.Instance)
+	switch s.Outcome {
+	case KeyRevealInvalidPublicKey:
+		return sidecar.matchesKey(network)
+	case KeyRevealValid, KeyRevealInvalidPoP:
+		return sidecar.MatchPreimages(network)
+	default:
+		return false
+	}
+}
+
 // CheckKeyRevealWitnessCount returns the obligations for a complete Record.
 // The caller still authenticates each witness against its obligation.
 func (r *ReplayRecord) CheckKeyRevealWitnessCount(count int) ([]KeyRevealAuthStatement, error) {
@@ -40,8 +61,7 @@ func (r *ReplayRecord) VerifyKeyRevealWitnesses(policy SignaturePolicy, network 
 		return err
 	}
 	for i, pop := range pops {
-		ref := KeyRevealCommitment{Sequence: pop.Context.Entity, Algorithm: pop.Algorithm, KeyID: pop.Context.KeyID, PoPCommitment: pop.PoPCommitment}
-		outcome, err := policy.VerifyKeyRevealWitness(network, ref, pop.Context.Digest, &witnesses[i])
+		outcome, err := policy.VerifyKeyRevealWitness(network, pop.Commitment(), pop.Context.Digest, &witnesses[i])
 		if err != nil {
 			return err
 		}
@@ -96,14 +116,12 @@ func (r *ReplayRecord) revealStatements(payload Hash) ([]KeyRevealAuthStatement,
 		if int(fault.Index) >= count {
 			return nil, ErrKeyRevealFaultLocator
 		}
-		count = int(fault.Index)
+		count = fault.WitnessCount()
 		switch fault.Stage {
 		case KeyRevealFaultPublicKey:
 			faultOutcome = KeyRevealInvalidPublicKey
-			count++
 		case KeyRevealFaultPoP:
 			faultOutcome = KeyRevealInvalidPoP
-			count++
 		}
 	}
 	if count == 0 {

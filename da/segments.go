@@ -6,8 +6,10 @@ import (
 	"encoding/binary"
 	"errors"
 
+	"github.com/ethereum/go-ethereum/common"
 	"github.com/klauspost/compress/zstd"
 
+	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/protocol"
 )
 
@@ -28,7 +30,7 @@ type segmentEncoder struct {
 	count           uint32
 }
 
-func (s *segmentEncoder) append(raw []byte, compress bool) error {
+func (s *segmentEncoder) append(raw, anchor []byte, compress bool) error {
 	if compress && s.writer == nil {
 		w, err := zstd.NewWriter(&s.compressed, zstd.WithEncoderConcurrency(1), zstd.WithEncoderLevel(zstd.SpeedBestCompression), zstd.WithWindowSize(MaxSegmentBytes))
 		if err != nil {
@@ -39,6 +41,7 @@ func (s *segmentEncoder) append(raw []byte, compress bool) error {
 	start := s.raw.Len()
 	s.raw.Write(binary.LittleEndian.AppendUint32(nil, uint32(len(raw)))) // #nosec G115 -- canonical record bounded by MaxRecordBytes.
 	s.raw.Write(raw)
+	s.raw.Write(anchor)
 	if s.writer != nil {
 		if _, err := s.writer.Write(s.raw.Bytes()[start:]); err != nil {
 			return err
@@ -121,65 +124,94 @@ func visitSegments(stream []byte, remaining int, visit func([]byte, uint32) erro
 	return nil
 }
 
-func visitCompactSegments(stream []byte, budget int, visit func(raw []byte, prefix int, first bool) error) error {
+// takeCompact returns exactly the length-prefixed record. Only its fixed
+// fields and the entering Published root can delimit a following Anchor.
+func takeCompact(body []byte) (raw, rest []byte, err error) {
+	if len(body) < segmentRecordExtentBytes {
+		return nil, nil, errors.New("missing record length")
+	}
+	n := binary.LittleEndian.Uint32(body)
+	body = body[segmentRecordExtentBytes:]
+	if n == 0 || n > protocol.MaxRecordBytes || uint64(n) > uint64(len(body)) {
+		return nil, nil, errors.New("invalid record length")
+	}
+	return body[:n:n], body[n:], nil
+}
+
+type recordBounds struct {
+	compact int
+	prefix  int
+	anchor  int
+}
+
+// Use a provisional P to delimit the entire Segment. No allocation or
+// delivery of restored records occurs before budget validation.
+func preflightSegment(body []byte, count uint32, remaining int, published common.Hash) ([]recordBounds, int, common.Hash, error) {
+	var entries []recordBounds
+	var previous protocol.CommitResult
+	total := 0
+	next := published
+	rest := body
+	for range count {
+		raw, tail, err := takeCompact(rest)
+		if err != nil {
+			return nil, 0, published, err
+		}
+		prefix, n, err := compactExtent(raw, previous)
+		if err != nil {
+			return nil, 0, published, err
+		}
+		plan := common.Hash(raw[prefixBase(previous)-commonSuffix:])
+		anchor := 0
+		if plan != next {
+			anchor = genesis.AnchorSSZBytes
+			if len(tail) < anchor {
+				return nil, 0, published, errors.New("missing UPDATE anchor")
+			}
+		}
+		previous = protocol.CommitResult(raw[0] & 3)
+		if previous == protocol.Normal {
+			next = plan
+		}
+		rest = tail[anchor:]
+		total += segmentRecordExtentBytes + n + anchor
+		if total > MaxSegmentBytes {
+			return nil, 0, published, errors.New("segment expanded byte budget exceeded")
+		}
+		if total > remaining {
+			return nil, 0, published, errors.New("batch expanded byte budget exceeded")
+		}
+		entries = append(entries, recordBounds{len(raw), prefix, anchor})
+	}
+	if len(rest) != 0 {
+		return nil, 0, published, errors.New("trailing segment bytes")
+	}
+	return entries, total, next, nil
+}
+
+func visitCompactSegments(stream []byte, budget int, published common.Hash, visit func(raw, anchor []byte, prefix int, first bool) error) error {
 	remaining := budget
 	return visitSegments(stream, budget, func(body []byte, count uint32) error {
-		var previous protocol.CommitResult
-		total := 0
-		// Keep only the small per-record prefix offsets. Record bodies stay
-		// in the frame buffer until this entire Segment has passed preflight.
-		var prefixes []uint16
-		err := visitSegmentRecords(body, count, func(raw []byte) error {
-			prefix, n, err := compactExtent(raw, previous)
-			if err != nil {
-				return err
-			}
-			total += segmentRecordExtentBytes + n
-			if total > MaxSegmentBytes {
-				return errors.New("segment expanded byte budget exceeded")
-			}
-			if total > remaining {
-				return errors.New("batch expanded byte budget exceeded")
-			}
-			prefixes = append(prefixes, uint16(prefix)) // #nosec G115 -- fixed protocol prefix, at most 457 bytes.
-			previous = protocol.CommitResult(raw[0] & 3)
-			return nil
-		})
+		entries, total, next, err := preflightSegment(body, count, remaining, published)
 		if err != nil {
 			return err
 		}
 		remaining -= total
-		for i, prefix := range prefixes {
-			n := binary.LittleEndian.Uint32(body)
+		for i, e := range entries {
 			body = body[segmentRecordExtentBytes:]
-			if err := visit(body[:n:n], int(prefix), i == 0); err != nil {
+			end := e.compact + e.anchor
+			var anchor []byte
+			if e.anchor != 0 {
+				anchor = body[e.compact:end:end]
+			}
+			if err := visit(body[:e.compact:e.compact], anchor, e.prefix, i == 0); err != nil {
 				return err
 			}
-			body = body[n:]
+			body = body[end:]
 		}
+		published = next
 		return nil
 	})
-}
-
-func visitSegmentRecords(body []byte, count uint32, visit func([]byte) error) error {
-	for range count {
-		if len(body) < segmentRecordExtentBytes {
-			return errors.New("missing record length")
-		}
-		n := binary.LittleEndian.Uint32(body)
-		body = body[segmentRecordExtentBytes:]
-		if n == 0 || n > protocol.MaxRecordBytes || uint64(n) > uint64(len(body)) {
-			return errors.New("invalid record length")
-		}
-		if err := visit(body[:n:n]); err != nil {
-			return err
-		}
-		body = body[n:]
-	}
-	if len(body) > 0 {
-		return errors.New("trailing segment bytes")
-	}
-	return nil
 }
 
 func decodeBody(codec uint16, body []byte, rawLen uint64) ([]byte, error) {

@@ -8,7 +8,9 @@ accepted=$(jq -er .acceptedID "$work/$name.accepted.json")
 through=$(jq -er .height "$work/$name.accepted.json")
 proofs="$work/accepted-finality"
 checkpoint=$(node --input-type=module -e 'import {verifiedCheckpoint} from "./tools/da/native.mjs";console.log(verifiedCheckpoint(...process.argv.slice(1)))' "$work" "$accepted")
-go build -o "$work/" ./cmd/metis-node ./cmd/metis-da
+tags=()
+if [[ -n ${METIS_RECOVERY_APPROVAL:-} ]]; then tags=(-tags metis_dev_recovery); fi
+go build "${tags[@]}" -o "$work/" ./cmd/metis-node ./cmd/metis-da
 publications=("$work/metis-da" settlement publications)
 source_flags=(--network "$work/source" --route "$work/route.json" --accepted-id "$accepted")
 evidence="$work/publication-evidence-$name"
@@ -20,4 +22,4 @@ if [[ ! -d "$evidence" ]]; then
   done
 fi
 "${publications[@]}" verify "${source_flags[@]}" --l1-evidence "$evidence" --through "$through" > "$work/$name.verified-publication.json"
-"$work/metis-node" replay finalized "${source_flags[@]}" --l1-evidence "$evidence" --through "$through"   --history "$work/history" --datadir "$destination" --archive-config "$METIS_DA_ARCHIVE_CONFIG" "${@:4}"
+"$work/metis-node" replay finalized "${source_flags[@]}" --l1-evidence "$evidence" --through "$through" --datadir "$destination" --archive-config "$METIS_DA_ARCHIVE_CONFIG" "${@:4}"

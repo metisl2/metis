@@ -1,6 +1,9 @@
+#[path = "../../test-support/published.rs"]
+mod published;
 use alloy_primitives::{B256, Bytes};
 use anyhow::Result;
 use metis_da_blob::manifest::{BatchManifest, ReplayAccumulator};
+use published::opening;
 use serde::Deserialize;
 
 #[derive(Deserialize)]
@@ -60,9 +63,16 @@ fn packed_manifest_abi_and_batch_id() -> Result<()> {
         let changed = BatchManifest::decode(&case.abi)?;
         assert_ne!(changed.id(), pattern.batch_id, "{}", case.reason);
         let err = changed
-            .bind_replay(pattern.batch_id, (&[], &[]), 0, |_| {
-                panic!("visited a different batch")
-            })
+            .bind_replay(
+                pattern.batch_id,
+                (&[], &[]),
+                &metis_da_blob::manifest::PublishedOpening {
+                    parent_published_anchor_root: B256::ZERO,
+                    proof: Bytes::new(),
+                },
+                0,
+                |_| panic!("visited a different batch"),
+            )
             .unwrap_err();
         assert_eq!(err.to_string(), "unexpected batch", "{}", case.reason);
     }
@@ -91,12 +101,16 @@ fn validator_reentry_batch() -> Result<()> {
     let blob = load("../../spec/testvectors/da/reentry.blob.gz")?;
     let blob: &[u8; BLOB_BYTES] = blob.as_slice().try_into()?;
     let hash = blob_versioned_hash(blob)?;
+    let proof = opening(serde_json::from_value(
+        history["Genesis"]["ConsensusStateRoot"].clone(),
+    )?);
     let mut obligations = Vec::new();
     let mut activated = None;
     let mut count = 0;
     manifest.bind_replay(
         manifest.id(),
         (&[hash], std::slice::from_ref(blob)),
+        proof,
         MAX_BATCH_BYTES,
         |inputs| {
             let step = &history["Steps"][count];
@@ -173,6 +187,7 @@ fn validator_reentry_batch() -> Result<()> {
         .bind_replay(
             changed.id(),
             (&[hash], std::slice::from_ref(blob)),
+            proof,
             MAX_BATCH_BYTES,
             |_| Ok(()),
         )

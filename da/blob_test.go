@@ -12,6 +12,7 @@ import (
 	"github.com/ethereum/go-ethereum/params"
 
 	"github.com/metisl2/metis/internal/jsonfile"
+	"github.com/metisl2/metis/internal/testda"
 	"github.com/metisl2/metis/l1source/checkpoint"
 	"github.com/metisl2/metis/protocol"
 )
@@ -146,7 +147,15 @@ func TestPackedSettlementBlobs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	records, err := RecoverIndexedBatch(m, blobs, vector.BlobVersionedHashes, v1Schedule)
+	parent := protocol.Head{ConsensusRoot: common.Hash(vector.PublicValues[320:352])}
+	opening, err := testda.PublishedOpening(t.Context(), parent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := opening.Verify(m.NetworkInstanceID, parent.ConsensusRoot); err != nil {
+		t.Fatal("invalid parent Published opening", err)
+	}
+	records, err := RecoverIndexedBatch(m, blobs, vector.BlobVersionedHashes, v1Schedule, opening.ParentPublishedAnchorRoot)
 	if err != nil || len(records) != 2 || m.StartHeight != 1 || m.EndHeight != 2 {
 		t.Fatal("first range replay did not recover H1–H2", len(records), err)
 	}

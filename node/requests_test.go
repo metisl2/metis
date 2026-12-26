@@ -707,11 +707,11 @@ func TestScheduledHubBacklog(t *testing.T) {
 		}
 		vector.Prefixes = append(vector.Prefixes, prefix)
 		vector.Batches = append(vector.Batches, batch)
-		p, err := store.Collect(t.Context(), parent, da.SettlementTarget{}, img.Schedule, da.CollectionPolicy{Through: 5, MaxWait: time.Minute}, load)
+		p, err := store.Collect(t.Context(), parent, da.SettlementTarget{}, img.Schedule, da.CollectionPolicy{Opening: f.n.History().PublishedOpening, Anchor: f.n.History().PublicationAnchor, Through: 5, MaxWait: time.Minute}, load)
 		if err != nil || p.Manifest.EndHeight != end || p.Manifest.CheckReplayCommitments(batch) != nil || len(p.BlobVersionedHashes) != 1 {
 			t.Fatal("scheduled DA", end, err)
 		}
-		again, err := store.Collect(t.Context(), parent, da.SettlementTarget{}, img.Schedule, da.CollectionPolicy{Through: 5, MaxWait: time.Minute, Compress: true}, load)
+		again, err := store.Collect(t.Context(), parent, da.SettlementTarget{}, img.Schedule, da.CollectionPolicy{Opening: f.n.History().PublishedOpening, Anchor: f.n.History().PublicationAnchor, Through: 5, MaxWait: time.Minute, Compress: true}, load)
 		if err != nil || !reflect.DeepEqual(p, again) {
 			t.Fatal("scheduled reuse", err)
 		}
@@ -1172,11 +1172,11 @@ func TestOperatorRotation(t *testing.T) {
 	}
 
 	schedule := f.n.image.Schedule
-	manifest, blobs, err := da.BuildBatch([][]byte{block.Record}, schedule)
+	manifest, blobs, err := da.BuildBatch([][]byte{block.Record}, schedule, f.n.image.GenesisAnchorRoot(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	restored, err := da.RecoverBatch(manifest, blobs, schedule)
+	restored, err := da.RecoverBatch(manifest, blobs, schedule, f.n.image.GenesisAnchorRoot())
 	if err != nil || len(restored) != 1 || !sameReplayBytes(restored[0], block.Record) {
 		t.Fatal("DA failed to recover the block containing the exact reveal bytes", err)
 	}
@@ -2441,6 +2441,16 @@ func TestInvalidKeyReveal(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	archived, err := storage.ReadSignedRecord(f.replica.cl, r.Header.Height)
+	if err != nil || !bytes.Equal(archived, step.Record) {
+		t.Fatalf("penalty did not preserve the exact invalid opening: %v", err)
+	}
+	network := protocol.NetworkInstanceID(f.n.image.NetworkInstanceID())
+	for _, ref := range refs {
+		if _, err := storage.ReadArchivedKeyRevealPoP(f.replica.cl, network, ref, r.Header.Height); !errors.Is(err, protocol.ErrKeyRevealUnavailable) {
+			t.Fatalf("penalty witness entered the NORMAL PoP archive: %v", err)
+		}
+	}
 	f.steps[2].AuthStatementRoots, err = inputs.AuthRoots()
 	if err != nil || len(f.steps[2].AuthStatementRoots) != protocol.MaxReplaySignatures+16 {
 		t.Fatalf("incorrect authentication for predicate 3: %v", err)
@@ -2475,11 +2485,11 @@ func TestInvalidKeyReveal(t *testing.T) {
 		}
 	}
 
-	manifest, blobs, err := da.BuildBatch([][]byte{step.Record}, f.n.image.Schedule)
+	manifest, blobs, err := da.BuildBatch([][]byte{step.Record}, f.n.image.Schedule, f.n.image.GenesisAnchorRoot(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	restored, err := da.RecoverBatch(manifest, blobs, f.n.image.Schedule)
+	restored, err := da.RecoverBatch(manifest, blobs, f.n.image.Schedule, f.n.image.GenesisAnchorRoot())
 	if err != nil || len(restored) != 1 || !sameReplayBytes(restored[0], step.Record) {
 		t.Fatal("Proven Replay lost committed penalty evidence", err)
 	}
@@ -2569,34 +2579,34 @@ func checkCommitmentOnlyKeyReplay(t *testing.T, f *requestHistory, detached []re
 	destination := t.TempDir()
 	recovered := installed(t, destination, f.n.image)
 	schedule := f.n.image.Schedule
-	rows := recovered.cl.NewIterator([]byte("public-key/"), nil)
-	var keys [][]byte
-	for rows.Next() {
-		keys = append(keys, bytes.Clone(rows.Key()))
-	}
-	err := rows.Error()
-	rows.Release()
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, key := range keys {
-		if err := recovered.cl.Delete(key); err != nil {
-			t.Fatal(err)
+	clearKeys := func(n *Node) {
+		t.Helper()
+		rows := n.cl.NewIterator([]byte("public-key/"), nil)
+		var keys [][]byte
+		for rows.Next() {
+			keys = append(keys, bytes.Clone(rows.Key()))
 		}
-	}
-	signedRecovery := installed(t, t.TempDir(), f.n.image)
-	t.Cleanup(func() { _ = signedRecovery.Close() })
-	for _, key := range keys {
-		if err := signedRecovery.cl.Delete(key); err != nil {
-			t.Fatal(err)
-		}
-	}
-	for i, step := range f.steps {
-		manifest, blobs, err := da.BuildBatch([][]byte{step.Record}, schedule)
+		err := rows.Error()
+		rows.Release()
 		if err != nil {
 			t.Fatal(err)
 		}
-		inputs, err := da.RecoverBatch(manifest, blobs, schedule)
+		for _, key := range keys {
+			if err := n.cl.Delete(key); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	clearKeys(recovered)
+	signedRecovery := installed(t, t.TempDir(), f.n.image)
+	t.Cleanup(func() { _ = signedRecovery.Close() })
+	clearKeys(signedRecovery)
+	for i, step := range f.steps {
+		manifest, blobs, err := da.BuildBatch([][]byte{step.Record}, schedule, f.n.image.GenesisAnchorRoot(), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		inputs, err := da.RecoverBatch(manifest, blobs, schedule, f.n.image.GenesisAnchorRoot())
 		if err != nil || len(inputs) != 1 {
 			t.Fatalf("open commitment-only DA carrier: %v", err)
 		}
@@ -2665,7 +2675,43 @@ func checkCommitmentOnlyKeyReplay(t *testing.T, f *requestHistory, detached []re
 	if err := recovered.Close(); err != nil {
 		t.Fatal(err)
 	}
-	recovered, err = OpenNode(destination, f.n.image)
+	if reopened, err := OpenNode(destination, f.n.image); err == nil {
+		_ = reopened.Close()
+		t.Fatal("reopened a bare commitment without range authentication")
+	}
+	// The fixture has no Ethereum finality. Install the same unsigned inputs
+	// under the independently derived test signature journal, then withhold
+	// key preimages before restart. The proof must not replace live keys.
+	destination = t.TempDir()
+	proven := installed(t, destination, f.n.image)
+	verifier, artifact, load := installedTestRange(t, f.replica, 1, f.replica.Head().H)
+	if err := proven.InstallSignatureRange(t.Context(), verifier, &artifact, func(h uint64) (EvidenceHeight, error) {
+		input, err := load(h)
+		if err != nil || protocol.CommitResult(input.Record.Header.Kind) != protocol.Normal {
+			return input, err
+		}
+		claims, err := input.Record.KeyRevealAuthStatements()
+		if err != nil {
+			return input, err
+		}
+		input.Keys = make(map[protocol.Hash]protocol.SigningKey)
+		for _, claim := range claims {
+			ref := protocol.KeyRecord{Algorithm: claim.Algorithm, KeyID: claim.Context.KeyID}
+			raw, err := f.replica.PublicKey(ref)
+			if err != nil {
+				return input, err
+			}
+			input.Keys[ref.KeyID] = protocol.SigningKey{Algorithm: ref.Algorithm, PublicKey: raw}
+		}
+		return input, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	clearKeys(proven)
+	if err := proven.Close(); err != nil {
+		t.Fatal(err)
+	}
+	recovered, err := OpenNode(destination, f.n.image)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2728,6 +2774,28 @@ func TestRejectedKeyRevealReplay(t *testing.T) {
 	resolved, err := protocol.DecodeRecord(f.steps[1].Record)
 	if err != nil {
 		t.Fatal(err)
+	}
+	network := protocol.NetworkInstanceID(f.n.image.NetworkInstanceID())
+	if len(resolved.KeyRevealWitnesses) != 2 {
+		t.Fatal("missing accepted or rejected opening")
+	}
+	for _, sidecar := range resolved.KeyRevealWitnesses {
+		ref := sidecar.Reveal
+		key, err := storage.NewPublicKeyStore(f.replica.cl, network).Get(ref.Algorithm, ref.KeyID)
+		if err != nil || !bytes.Equal(key, sidecar.PublicKey) {
+			t.Fatalf("missing stored key for request %d: %v", ref.Sequence, err)
+		}
+		pop, err := storage.ReadArchivedKeyRevealPoP(f.replica.cl, network, ref, resolved.Header.Height)
+		if err != nil || !bytes.Equal(pop, sidecar.Proof) {
+			t.Fatalf("missing stored proof for request %d: %v", ref.Sequence, err)
+		}
+		if _, err := storage.ReadArchivedKeyRevealPoP(f.replica.cl, network, ref, resolved.Header.Height-1); !errors.Is(err, protocol.ErrKeyRevealUnavailable) {
+			t.Fatalf("PoP available before installation: %v", err)
+		}
+	}
+	archived, err := storage.ReadSignedRecord(f.replica.cl, resolved.Header.Height)
+	if err != nil || !bytes.Equal(archived, f.steps[1].Record) {
+		t.Fatalf("NORMAL reconstruction omitted the rejected request: %v", err)
 	}
 	rejected := requestAt(t, f.replica.native, sequence)
 	deposit := uint256.NewInt(depositGwei * params.GWei)
@@ -2982,18 +3050,18 @@ func TestBusinessRejectedKeyAvailability(t *testing.T) {
 		t.Fatal("native history lost a business-rejected key", err)
 	}
 	schedule := f.n.image.Schedule
-	m, blobs, err := da.BuildBatch([][]byte{f.steps[0].Record, f.steps[1].Record}, schedule)
+	m, blobs, err := da.BuildBatch([][]byte{f.steps[0].Record, f.steps[1].Record}, schedule, f.n.image.GenesisAnchorRoot(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	records, dict, err := da.RecoverBatchWithKeys(m, blobs, nil, schedule)
+	records, dict, err := da.RecoverBatchWithKeys(m, blobs, nil, schedule, f.n.image.GenesisAnchorRoot())
 	if err != nil || len(dict) != sequence || !bytes.Equal(dict[ref.KeyID].PublicKey, pub) {
 		t.Fatal("Genesis DA recovery lost the only opening", err)
 	}
 	dst := installed(t, t.TempDir(), f.n.image)
 	defer func() { _ = dst.Close() }()
 	for _, r := range records {
-		if err := dst.ApplyAcceptedReplay(t.Context(), &r); err != nil {
+		if err := dst.ApplyAcceptedReplay(t.Context(), &r.ReplayRecord); err != nil {
 			t.Fatal(err)
 		}
 	}

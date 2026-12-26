@@ -16,7 +16,8 @@ import (
 	"github.com/metisl2/metis/da"
 	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/jsonfile"
-	"github.com/metisl2/metis/internal/l1sync"
+	"github.com/metisl2/metis/internal/publication"
+	"github.com/metisl2/metis/internal/testda"
 	metisnode "github.com/metisl2/metis/node"
 	"github.com/metisl2/metis/protocol"
 	"github.com/metisl2/metis/snapshot"
@@ -48,21 +49,21 @@ func TestReadBatchIndexedBlobMismatch(t *testing.T) {
 	}
 	schedule := v1Schedule
 	path := filepath.Join(dir, "0.blob")
-	_, _, err = readBatch(dir, schedule)
+	_, err = readBatch(dir, v.Manifest, schedule, testda.GenesisPublished(t, "../../spec/genesis"))
 	if pos, ok := errors.AsType[*da.BlobError](err); !ok || pos.Index != 0 || !errors.Is(err, os.ErrNotExist) || errors.Is(err, da.ErrBlobMismatch) {
 		t.Fatalf("missing carrier reported as invalid: %v", err)
 	}
 	if err := os.WriteFile(path, make([]byte, len(data)), 0600); err != nil {
 		t.Fatal(err)
 	}
-	_, _, err = readBatch(dir, schedule)
+	_, err = readBatch(dir, v.Manifest, schedule, testda.GenesisPublished(t, "../../spec/genesis"))
 	if pos, ok := errors.AsType[*da.BlobError](err); !ok || pos.Index != 0 || !errors.Is(err, da.ErrBlobMismatch) {
 		t.Fatalf("wrong carrier did not identify the Blob to retry: %v", err)
 	}
 	if err := os.WriteFile(path, data, 0600); err != nil {
 		t.Fatal(err)
 	}
-	if _, records, err := readBatch(dir, schedule); err != nil || len(records) != 1 {
+	if records, err := readBatch(dir, v.Manifest, schedule, testda.GenesisPublished(t, "../../spec/genesis")); err != nil || len(records) != 1 {
 		t.Fatalf("recovery with the original Blob: %v", err)
 	}
 }
@@ -103,7 +104,7 @@ func TestSnapshotBatchReplayCursor(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	records, err := da.RecoverBatch(p.Manifest, blobs, img.Schedule)
+	records, err := da.RecoverBatch(p.Manifest, blobs, img.Schedule, img.GenesisAnchorRoot())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -138,8 +139,8 @@ func testSnapshotFinalizedIdentity(t *testing.T, img *genesis.Image, run string)
 		t.Fatal(err)
 	}
 	cursor := filepath.Join(stage.dir, "genesis", replayCheckpointFile)
-	pub := l1sync.SettlementPublication{Accepted: record, AcceptedID: trust.AcceptedID}
-	if _, through, err := resumeReplay(stage.node, cursor, []l1sync.SettlementPublication{pub}, true); err != nil || through != record.H {
+	pub := publication.Settlement{Accepted: record, AcceptedID: trust.AcceptedID}
+	if _, through, err := resumeReplay(stage.node, cursor, []publication.Settlement{pub}, true); err != nil || through != record.H {
 		t.Fatalf("matching checkpoint: H%d, %v", through, err)
 	}
 	stale := replayCheckpoint{AcceptedID: trust.AcceptedID, Head: stage.node.Head()}
@@ -147,10 +148,10 @@ func testSnapshotFinalizedIdentity(t *testing.T, img *genesis.Image, run string)
 	if err := saveReplayCheckpoint(filepath.Dir(cursor), cursor, stale); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := resumeReplay(stage.node, cursor, []l1sync.SettlementPublication{pub}, false); err == nil || stage.node.Halted() {
+	if _, _, err := resumeReplay(stage.node, cursor, []publication.Settlement{pub}, false); err == nil || stage.node.Halted() {
 		t.Fatalf("stale cursor must fail without a halt: %v", err)
 	}
-	if _, _, err := resumeReplay(stage.node, cursor, []l1sync.SettlementPublication{pub}, true); err != nil {
+	if _, _, err := resumeReplay(stage.node, cursor, []publication.Settlement{pub}, true); err != nil {
 		t.Fatal(err)
 	}
 	// Model the output of the finality verifier. A different Settlement
@@ -161,12 +162,12 @@ func testSnapshotFinalizedIdentity(t *testing.T, img *genesis.Image, run string)
 	other := trust.Route.Instance
 	other[0] ^= 1
 	pub.AcceptedID = id(other)
-	if _, _, err := resumeReplay(stage.node, cursor, []l1sync.SettlementPublication{pub}, false); err == nil || stage.node.Halted() {
+	if _, _, err := resumeReplay(stage.node, cursor, []publication.Settlement{pub}, false); err == nil || stage.node.Halted() {
 		t.Fatalf("different instance must fail without a halt: %v", err)
 	}
 	pub.Accepted.ProofConfigHash[0] ^= 1
 	pub.AcceptedID = id(trust.Route.Instance)
-	if _, _, err := resumeReplay(stage.node, cursor, []l1sync.SettlementPublication{pub}, false); !errors.Is(err, consensus.ErrSafetyHalt) {
+	if _, _, err := resumeReplay(stage.node, cursor, []publication.Settlement{pub}, false); !errors.Is(err, consensus.ErrSafetyHalt) {
 		t.Fatalf("same state, conflicting AcceptedID: %v", err)
 	}
 	if err := stage.close(); err != nil {

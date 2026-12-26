@@ -119,6 +119,8 @@ func TestMeasureCodec(t *testing.T) {
 			a, err := OpenArchive(t.TempDir(), false)
 			check(err)
 			for start := 0; start < len(wires); {
+				base := fmt.Sprintf("%s-%s-%d", sample.name, mode, start)
+				parent := measureParent(t, parents[start])
 				var p Prepared
 				var blobs []kzg4844.Blob
 				var wait, read time.Duration
@@ -132,7 +134,7 @@ func TestMeasureCodec(t *testing.T) {
 					if sample.name == "capacity" {
 						end = min(start+32, end)
 					}
-					m, plain, err := BuildBatch(wires[start:end], v1Schedule)
+					m, plain, err := parent.build(wires[start:end])
 					check(err)
 					wire, err := Unpack(plain, int(m.EncodedLength))
 					check(err)
@@ -143,18 +145,19 @@ func TestMeasureCodec(t *testing.T) {
 					for body := wire[4 : 4+n]; len(body) > 0; {
 						size := le.Uint64(body[14:])
 						var encoder segmentEncoder
-						check(encoder.append(body[26:22+size], true))
+						check(measureAppend(&encoder, body[26:22+size], true))
 						segments, err = encoder.seal(segments)
 						check(err)
 						body = body[22+size:]
 					}
+					p.Parent = parents[start]
 					p.Manifest, blobs, p.BlobVersionedHashes, err = packManifest(m, segments, keys)
 					check(err)
 					p.ID, err = p.Manifest.ID()
 					check(err)
 				} else {
 					p, err = a.Collect(t.Context(), parents[start], SettlementTarget{Instance: common.Hash{4}}, v1Schedule,
-						CollectionPolicy{Through: uint64(len(wires)), MaxWait: time.Minute, Compress: mode == "builder"},
+						measureCollection(CollectionPolicy{Through: uint64(len(wires)), MaxWait: time.Minute, Compress: mode == "builder"}),
 						func(_ context.Context, h uint64) ([]byte, error) { return wires[h-1], nil })
 					check(err)
 					wait = p.FinalizationStartedAt.Sub(p.CollectionStartedAt)
@@ -174,12 +177,12 @@ func TestMeasureCodec(t *testing.T) {
 				var b, d, e, k, f, keys runtime.MemStats
 				runtime.ReadMemStats(&b)
 				then = time.Now()
-				_, err = DecodeProvenReplay(stream, v1Schedule)
+				err = parent.decode(stream)
 				check(err)
 				decode := time.Since(then)
 				runtime.ReadMemStats(&d)
 				then = time.Now()
-				got, err := RecoverIndexedBatch(m, blobs, p.BlobVersionedHashes, v1Schedule)
+				got, err := parent.recover(m, blobs, p.BlobVersionedHashes)
 				check(err)
 				recoverTime := time.Since(then)
 				runtime.ReadMemStats(&e)
@@ -208,7 +211,6 @@ func TestMeasureCodec(t *testing.T) {
 						t.Fatal("expected two obligations for one key")
 					}
 				}
-				base := fmt.Sprintf("%s-%s-%d", sample.name, mode, start)
 				manifest, err := json.Marshal(p)
 				check(err)
 				write(base+".json", manifest)
@@ -256,7 +258,7 @@ func TestMeasureCodec(t *testing.T) {
 					runtime.ReadMemStats(&unsealed)
 					then = time.Now()
 					for _, row := range rows {
-						if err := enc.append(row, mode != "plain"); err != nil {
+						if err := measureAppend(&enc, row, mode != "plain"); err != nil {
 							t.Fatal(err)
 						}
 					}
@@ -341,7 +343,8 @@ func TestRecoveryWork(t *testing.T) {
 		if err := file.Close(); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := RecoverIndexedBatch(p.Manifest, blobs, p.BlobVersionedHashes, v1Schedule); err != nil {
+		parent := measureParent(t, p.Parent)
+		if _, err := parent.recover(p.Manifest, blobs, p.BlobVersionedHashes); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -359,7 +362,7 @@ func TestCollectionPolls(t *testing.T) {
 	defer a.Close()
 	var polls int
 	p, err := a.Collect(t.Context(), heads[0], SettlementTarget{}, v1Schedule,
-		CollectionPolicy{Through: 5, Compress: true, MaxWait: time.Minute},
+		measureCollection(CollectionPolicy{Through: 5, Compress: true, MaxWait: time.Minute}),
 		func(ctx context.Context, h uint64) ([]byte, error) {
 			if h == 5 {
 				for range 10 {
@@ -416,7 +419,7 @@ func TestRecompression(t *testing.T) {
 			}
 			var enc segmentEncoder
 			for _, r := range rows[:n] {
-				if err := enc.append(r, true); err != nil {
+				if err := measureAppend(&enc, r, true); err != nil {
 					t.Fatal(err)
 				}
 			}

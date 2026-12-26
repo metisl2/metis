@@ -16,17 +16,15 @@ import (
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/ethclient"
 
+	"github.com/metisl2/metis/internal/publication"
 	"github.com/metisl2/metis/l1source"
 	"github.com/metisl2/metis/l1source/checkpoint"
 	"github.com/metisl2/metis/protocol"
 )
 
-type l1Point struct {
-	Number uint64
-	Hash   common.Hash
+func point(h *types.Header) publication.Point {
+	return publication.Point{Number: h.Number.Uint64(), Hash: h.Hash()}
 }
-
-func point(h *types.Header) l1Point { return l1Point{h.Number.Uint64(), h.Hash()} }
 
 const (
 	finalizedKeyPrefix  = "final:"
@@ -36,7 +34,7 @@ const (
 
 type finalizedRecord struct {
 	Range        protocol.FinalizedRange
-	Registration l1Point
+	Registration publication.Point
 	BeaconSlot   uint64
 }
 
@@ -117,7 +115,7 @@ func (s *Sync) processEvidence(anchor l1source.Anchor, file string) error {
 	if err != nil {
 		return err
 	}
-	final, accepted, err := index.verify(s.authority, s.route)
+	final, accepted, err := index.VerifyTarget(s.authority, s.route)
 	if err != nil {
 		return fmt.Errorf("accepted record %s: %w", id, err)
 	}
@@ -127,7 +125,7 @@ func (s *Sync) processEvidence(anchor l1source.Anchor, file string) error {
 	}
 	record := finalizedRecord{
 		Range:        protocol.FinalizedRange{ID: id, BatchCommitment: accepted.BatchCommitment, RegisteredID: registered, HistoryVersion: index.Registration.HistoryVersion, Head: accepted.BlockAnchor, Outbox: &accepted.Outbox},
-		Registration: l1Point{final.Number, final.Execution}, BeaconSlot: index.Registration.Slot,
+		Registration: publication.Point{Number: final.Number, Hash: final.Execution}, BeaconSlot: index.Registration.Slot,
 	}
 	return s.retainFinalized(anchor, record, finalityProof{final, index.Registry, index.Registration, index.Target})
 }
@@ -239,7 +237,7 @@ func (s *Sync) pollAccepted(ctx context.Context, el *ethclient.Client, finalized
 			return err
 		}
 		if !reuse {
-			if err := s.setAccepted(l1Point{}, nil, common.Hash{}); err != nil {
+			if err := s.setAccepted(publication.Point{}, nil, common.Hash{}); err != nil {
 				return err
 			}
 		}
@@ -272,7 +270,7 @@ func (s *Sync) discardOrphanedAccepted(ctx context.Context, el *ethclient.Client
 	if zeroPoint(s.canonical) {
 		return nil
 	}
-	canonical, err := canonicalOn(ctx, s.canonical, el)
+	canonical, err := publication.CanonicalOn(ctx, s.canonical, el)
 	switch {
 	case errors.Is(err, ethereum.NotFound):
 		return nil // lag alone is not a conflicting canonical header
@@ -281,7 +279,7 @@ func (s *Sync) discardOrphanedAccepted(ctx context.Context, el *ethclient.Client
 	case canonical:
 		return nil
 	default:
-		return s.setAccepted(l1Point{}, nil, common.Hash{})
+		return s.setAccepted(publication.Point{}, nil, common.Hash{})
 	}
 }
 
@@ -303,7 +301,7 @@ func (s *Sync) canonicalHead(ctx context.Context, el *ethclient.Client, finalize
 	return h, nil
 }
 
-func (s *Sync) setAccepted(at l1Point, record *checkpoint.VerifiedAccepted, id common.Hash) error {
+func (s *Sync) setAccepted(at publication.Point, record *checkpoint.VerifiedAccepted, id common.Hash) error {
 	var h *protocol.BlockAnchor
 	var outbox *protocol.OutboxCheckpoint
 	if record != nil {

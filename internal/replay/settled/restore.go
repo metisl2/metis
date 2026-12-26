@@ -15,7 +15,7 @@ import (
 	"github.com/metisl2/metis/da"
 	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/jsonfile"
-	"github.com/metisl2/metis/internal/l1sync"
+	"github.com/metisl2/metis/internal/publication"
 	"github.com/metisl2/metis/l1source"
 	metisnode "github.com/metisl2/metis/node"
 	"github.com/metisl2/metis/protocol"
@@ -60,14 +60,14 @@ type Conflict struct {
 func (c *Conflict) Error() string { return c.Reason }
 
 // BlobReader fetches one position in a caller-authenticated publication.
-type BlobReader func(l1sync.BatchPublication, int) (da.MatchedBlob, error)
+type BlobReader func(publication.Batch, int) (da.MatchedBlob, error)
 
 // Restore replays the settlement's Batches in order and then compares
 // the installed head and Outbox with its Accepted endpoint. Only the end of
 // the last Batch has an Accepted record. The Batches before it are bound by
 // their own Manifests in replayBatch, and by the endpoint comparison through
 // the chain of parent BlockIDs that leads to it.
-func Restore(ctx context.Context, image *genesis.Image, n *metisnode.Node, history string, settlement l1sync.SettlementPublication, read BlobReader) (protocol.Head, *Gap) {
+func Restore(ctx context.Context, image *genesis.Image, n *metisnode.Node, history string, settlement publication.Settlement, recovery *publication.Evidence, read BlobReader) (protocol.Head, *Gap) {
 	if len(settlement.Batches) == 0 {
 		return protocol.Head{}, &Gap{settlement.Accepted.H, common.Hash{}, nil, errors.New("settlement names no Batch")}
 	}
@@ -96,12 +96,20 @@ func Restore(ctx context.Context, image *genesis.Image, n *metisnode.Node, histo
 	if err != nil || claims.BatchCommitment != settlement.Accepted.BatchCommitment {
 		return protocol.Head{}, &Gap{last.Manifest.EndHeight, last.BatchID, nil, errors.Join(err, errors.New("settlement Batch commitment or execution rules differ from Accepted"))}
 	}
+	// Even native UPDATEs leave offline signatures dependent on finality.
+	evidence, err := settlement.FinalizedEvidence()
+	if err != nil {
+		return protocol.Head{}, &Gap{last.Manifest.EndHeight, last.BatchID, nil, err}
+	}
 	for _, batch := range settlement.Batches {
-		if gap := replayBatch(ctx, image, n, history, batch, read); gap != nil {
+		if gap := replayBatch(ctx, image, n, history, batch, recovery, settlement.AcceptedID, read); gap != nil {
 			return protocol.Head{}, gap
 		}
 	}
 	head, err := Endpoint(n, settlement)
+	if err == nil && evidence != nil {
+		err = n.BindRecoveredRange(ctx, evidence, settlement.AcceptedID)
+	}
 	if err != nil {
 		return protocol.Head{}, &Gap{last.Manifest.EndHeight, last.BatchID, nil, err}
 	}
@@ -113,12 +121,20 @@ func Restore(ctx context.Context, image *genesis.Image, n *metisnode.Node, histo
 // commitment, and the installed head at its last height must be the block the
 // Manifest registered. This is everything a Batch inside a settlement can be
 // checked against; the caller compares the settlement's endpoint with Accepted.
-func replayBatch(ctx context.Context, image *genesis.Image, n *metisnode.Node, history string, batch l1sync.BatchPublication, read BlobReader) *Gap {
+func replayBatch(ctx context.Context, image *genesis.Image, n *metisnode.Node, history string, batch publication.Batch, recovery *publication.Evidence, acceptedID common.Hash, read BlobReader) *Gap {
 	m := batch.Manifest
 	bad := func(height uint64, blobIndex *int, cause error) *Gap {
 		return &Gap{height, batch.BatchID, blobIndex, cause}
 	}
-	records, keys, err := da.RecoverLocatedBatch(m, batch.BlobVersionedHashes, image.Schedule, func(i int) (da.MatchedBlob, error) {
+	source, err := n.History().InstalledPublication(m.StartHeight - 1)
+	if err != nil || source == nil {
+		return bad(m.StartHeight, nil, errors.Join(err, errors.New("unavailable Batch parent publication")))
+	}
+	if source.Head.BlockID != m.ParentBlockID {
+		return bad(m.StartHeight, nil, &Conflict{Height: m.StartHeight - 1, InstalledBlockID: source.Head.BlockID,
+			PublishedBlockID: m.ParentBlockID, Reason: "accepted publication differs from the installed parent"})
+	}
+	records, keys, err := da.RecoverLocatedBatch(m, batch.BlobVersionedHashes, image.Schedule, source.AnchorRoot, func(i int) (da.MatchedBlob, error) {
 		if err := ctx.Err(); err != nil {
 			return da.MatchedBlob{}, err
 		}
@@ -130,14 +146,6 @@ func replayBatch(ctx context.Context, image *genesis.Image, n *metisnode.Node, h
 		}
 		return bad(m.StartHeight, nil, err)
 	}
-	parent, err := n.Records().BlockIDAt(m.StartHeight - 1)
-	if err != nil {
-		return bad(m.StartHeight, nil, err)
-	}
-	if parent != m.ParentBlockID {
-		return bad(m.StartHeight, nil, &Conflict{Height: m.StartHeight - 1, InstalledBlockID: parent,
-			PublishedBlockID: m.ParentBlockID, Reason: "accepted publication differs from the installed parent"})
-	}
 	for id, key := range keys {
 		if err := n.History().RetainPublicKey(protocol.KeyRecord{Algorithm: key.Algorithm, KeyID: id}, key.PublicKey); err != nil {
 			return bad(m.StartHeight, nil, err)
@@ -145,7 +153,7 @@ func replayBatch(ctx context.Context, image *genesis.Image, n *metisnode.Node, h
 	}
 	for i := range records {
 		h := m.StartHeight + uint64(i)
-		if err := Apply(ctx, n, history, h, &records[i]); err != nil {
+		if err := Apply(ctx, n, history, &records[i], recovery, acceptedID); err != nil {
 			return bad(h, nil, err)
 		}
 	}
@@ -156,46 +164,81 @@ func replayBatch(ctx context.Context, image *genesis.Image, n *metisnode.Node, h
 	return nil
 }
 
-// Compare any installed signed or unsigned prefix before replaying new heights.
-func Apply(ctx context.Context, n *metisnode.Node, history string, height uint64, input *protocol.ReplayRecord) error {
-	if height <= n.Head().H {
-		installed, err := n.Records().InstalledReplay(height)
-		if err != nil {
+// Apply compares any installed signed or unsigned prefix before replaying new
+// heights. An explicit supplement is authoritative even on an overlap.
+func Apply(ctx context.Context, n *metisnode.Node, history string, entry *da.ReplayEntry, recovery *publication.Evidence, acceptedID common.Hash) error {
+	input := &entry.ReplayRecord
+	height := input.Header.Height
+	overlap := height <= n.Head().H
+	if overlap {
+		if err := matchInstalled(n, input); err != nil {
 			return err
 		}
-		if !installed.EqualInputs(input) {
-			// A damaged local opening or two encodings of the same block
-			// do not establish a pair of conflicting authenticated blocks.
-			id, err := n.Records().BlockIDAt(height)
+	}
+	src, err := ReadHistory(history, height)
+	if err != nil {
+		return err
+	}
+	if overlap {
+		// Preserve existing native material. Only fill a genuine gap in
+		// the finalized workspace, never in a transient Safe verification.
+		if src != nil && recovery != nil {
+			has, err := n.History().HasNativeSource(height)
 			if err != nil {
 				return err
 			}
-			local, err := protocol.HashTreeRoot(&installed.Header)
-			if err != nil || common.Hash(protocol.DeriveBlockID(protocol.HeaderRoot(local))) != id {
-				return errors.Join(err, errors.New("installed replay header differs from its commit"))
+			if !has {
+				return n.RestoreHistoryCoverage(height, src)
 			}
-			root, err := protocol.HashTreeRoot(&input.Header)
-			if err != nil {
-				return err
-			}
-			incoming := common.Hash(protocol.DeriveBlockID(protocol.HeaderRoot(root)))
-			const reason = "installed record differs from accepted replay inputs"
-			if incoming == id {
-				return errors.New(reason)
-			}
-			return &Conflict{Height: height, InstalledBlockID: id, PublishedBlockID: incoming, PublishedHeader: &input.Header, Reason: reason}
+		}
+		if src != nil || recovery == nil {
+			return n.ValidateReplayHistory(input, src)
 		}
 		return nil
 	}
-	if err := StageHistory(n, history, input); err != nil {
+	if src == nil && recovery != nil {
+		return n.ApplyRecoveredReplay(ctx, input, entry.Anchor, recovery, acceptedID)
+	}
+	if err := n.StageReplayHistory(src, input); err != nil {
 		return err
 	}
 	return n.ApplyAcceptedReplay(ctx, input)
 }
 
+func matchInstalled(n *metisnode.Node, input *protocol.ReplayRecord) error {
+	height := input.Header.Height
+	installed, err := n.Records().InstalledReplay(height)
+	if err != nil {
+		return err
+	}
+	if !installed.EqualInputs(input) {
+		// A damaged local opening or two encodings of the same block
+		// do not establish a pair of conflicting authenticated blocks.
+		id, err := n.Records().BlockIDAt(height)
+		if err != nil {
+			return err
+		}
+		local, err := protocol.HashTreeRoot(&installed.Header)
+		if err != nil || common.Hash(protocol.DeriveBlockID(protocol.HeaderRoot(local))) != id {
+			return errors.Join(err, errors.New("installed replay header differs from its commit"))
+		}
+		root, err := protocol.HashTreeRoot(&input.Header)
+		if err != nil {
+			return err
+		}
+		incoming := common.Hash(protocol.DeriveBlockID(protocol.HeaderRoot(root)))
+		const reason = "installed record differs from accepted replay inputs"
+		if incoming == id {
+			return errors.New(reason)
+		}
+		return &Conflict{Height: height, InstalledBlockID: id, PublishedBlockID: incoming, PublishedHeader: &input.Header, Reason: reason}
+	}
+	return nil
+}
+
 // Endpoint compares the installed head and Outbox at the
 // settlement's last height with its Accepted record.
-func Endpoint(n *metisnode.Node, settlement l1sync.SettlementPublication) (protocol.Head, error) {
+func Endpoint(n *metisnode.Node, settlement publication.Settlement) (protocol.Head, error) {
 	head, match, err := n.History().MatchAnchor(settlement.Accepted.StateAnchor)
 	const reason = "replayed endpoint differs from Accepted"
 	if err == nil && match == metisnode.AnchorMismatch {
@@ -220,16 +263,18 @@ func Endpoint(n *metisnode.Node, settlement l1sync.SettlementPublication) (proto
 	return head, nil
 }
 
-func StageHistory(n *metisnode.Node, dir string, r *protocol.ReplayRecord) error {
+// ReadHistory distinguishes an omitted supplement from a damaged one. Only
+// the former can leave authentication to another source.
+func ReadHistory(dir string, height uint64) (*l1source.History, error) {
 	if dir == "" {
-		return nil
+		return nil, nil
 	}
-	src, err := jsonfile.Read[l1source.History](filepath.Join(dir, fmt.Sprintf("%d.history.json", r.BuildContext().Height)))
+	src, err := jsonfile.Read[l1source.History](filepath.Join(dir, fmt.Sprintf("%d.history.json", height)))
 	if errors.Is(err, os.ErrNotExist) {
-		return nil
+		return nil, nil
 	}
 	if err != nil {
-		return err
+		return nil, err
 	}
-	return n.StageReplayHistory(&src, r)
+	return &src, nil
 }

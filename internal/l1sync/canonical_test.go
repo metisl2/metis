@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/metisl2/metis/internal/publication"
 	"github.com/metisl2/metis/internal/settlementview"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -54,7 +55,7 @@ func TestCanonicalSettlement(t *testing.T) {
 		}
 		return raw
 	}
-	r := route{}
+	r := publication.Route{}
 	r.Network, r.Instance = facts[0], facts[1]
 	r.Address = common.Address{1}
 	proxy := hexutil.Bytes{5}

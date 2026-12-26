@@ -101,7 +101,37 @@ func (c ProofConfig) Hash(version protocol.ProtocolVersion, codec protocol.DACod
 	if err != nil {
 		return common.Hash{}, err
 	}
+	return profileHash(version, codec, c.HistoryVersion, program), nil
+}
+
+func profileHash(version protocol.ProtocolVersion, codec protocol.DACodecVersion, history protocol.HistoryVersion, program common.Hash) common.Hash {
 	return hashWords("METIS_SETTLEMENT_PROFILE_CONFIG_V1", uintWord(uint64(version)), uintWord(uint64(codec)),
 		configDomain("METIS_DA_BLOB_KZG_V1"), configDomain("METIS_BLOB_ROOT_V1"),
-		uintWord(uint64(c.HistoryVersion)), program, configDomain("METIS_SETTLEMENT_PUBLIC_VALUES_V2")), nil
+		uintWord(uint64(history)), program, configDomain("METIS_SETTLEMENT_PUBLIC_VALUES_V2"))
+}
+
+// ApprovesHistoricalProgram checks a historical acceptance against independently
+// approved historical releases. Enabled controls admission of new work only.
+// Child and key commitments are backend-specific artifacts of that release.
+func (r SettlementRoute) ApprovesHistoricalProgram(settlement checkpoint.AcceptedRoute, registry checkpoint.RegistryRoute, rules checkpoint.Rules, config common.Hash, version protocol.ProtocolVersion, codec protocol.DACodecVersion) bool {
+	p, ok := r.Programs[config]
+	if !ok || missing(r.Network, r.Settlement, r.HistoryInstance, r.Rules.Genesis) || r.Registry == (common.Address{}) || r.Network != settlement.Network || r.Settlement != settlement.Instance || r.Registry != registry.Registry || r.HistoryInstance != registry.HistoryInstance || r.Rules.Genesis != rules.Genesis {
+		return false
+	}
+	preset, ok := rules.Versions[p.HistoryVersion]
+	approved, exists := r.Rules.Versions[p.HistoryVersion]
+	if !ok || !exists || !preset.Valid() || approved != preset {
+		return false
+	}
+	hash, err := p.Hash(version, codec)
+	if err != nil || hash != config || p.Aggregation.ProgramID != p.SettlementProgram.AggregationProgramID || missing(p.Aggregation.VerifyingKeyID, p.Aggregation.FormatID) {
+		return false
+	}
+	for _, kind := range []TaskKind{State, DataAvailability, PublicSignatureRange, History} {
+		child := p.Children[kind]
+		if missing(child.ProgramID, child.VerifyingKeyID, child.FormatID) {
+			return false
+		}
+	}
+	return true
 }

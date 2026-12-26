@@ -56,17 +56,28 @@ func (s *service) verifiedWitnessArchives(height uint64) []peer.ID {
 	if height == 0 || height < view.Records().FirstRecord() || height > view.Head().H {
 		return nil
 	}
-	if has, err := view.Records().HasWitness(height); err != nil || has {
+	if has, err := view.Records().HasWitness(height); err != nil {
 		return nil
+	} else if has {
+		if complete, err := view.HasNativeSource(height); err != nil || complete {
+			return nil
+		}
 	}
 	progress, err := view.WitnessPruneProgress()
 	if err != nil {
 		return nil
 	}
+	history, err := view.HistoryProgress()
+	if err != nil {
+		return nil
+	}
 	var sources []peer.ID
-	for _, archive := range progress.Archives {
-		if archive.Cursor.Head.H >= height && slices.Contains(s.archives, archive.Peer) {
-			sources = append(sources, archive.Peer)
+	for _, verified := range [][2]metisnode.VerifiedArchive{progress.Archives, history.Archives} {
+		for _, archive := range verified {
+			id := archive.Peer
+			if id != "" && archive.NativeDomain == "" && archive.Cursor.Head.H >= height && slices.Contains(s.archives, id) && !slices.Contains(sources, id) {
+				sources = append(sources, id)
+			}
 		}
 	}
 	return sources
@@ -100,27 +111,35 @@ func (s *service) replayArchive(ctx context.Context, id peer.ID, cur metisnode.A
 			}
 			continue
 		}
-		r, err := protocol.DecodeRecord(bundle.Record)
+		cur, err = s.replaySignedArchiveHeight(ctx, view, base, cur, bundle)
 		if err != nil {
 			return cur, err
-		}
-		if r.Header.Height != height {
-			return cur, fmt.Errorf("archive returned height %d for %d", r.Header.Height, height)
-		}
-		local, err := s.installedArchiveHead(view, base, r)
-		if err != nil {
-			return cur, err
-		}
-
-		cur, _, err = view.AdvanceArchiveCursor(ctx, cur, r, bundle)
-		if err != nil {
-			return cur, fmt.Errorf("archive replay at height %d: %w", height, err)
-		}
-		if local.H != 0 && cur.Head != local {
-			return cur, fmt.Errorf("archive differs at height %d", height)
 		}
 	}
 	return cur, nil
+}
+
+func (s *service) replaySignedArchiveHeight(ctx context.Context, view *metisnode.History, base protocol.Head, cur metisnode.ArchiveCursor, bundle storage.ReplayBundle) (metisnode.ArchiveCursor, error) {
+	height := cur.Head.H + 1
+	r, err := protocol.DecodeRecord(bundle.Record)
+	if err != nil {
+		return cur, err
+	}
+	if r.Header.Height != height {
+		return cur, fmt.Errorf("archive returned height %d for %d", r.Header.Height, height)
+	}
+	local, err := s.installedArchiveHead(view, base, r)
+	if err != nil {
+		return cur, err
+	}
+	next, _, err := view.AdvanceArchiveCursor(ctx, cur, r, bundle)
+	if err != nil {
+		return cur, fmt.Errorf("archive replay at height %d: %w", height, err)
+	}
+	if local.H != 0 && next.Head != local {
+		return cur, fmt.Errorf("archive differs at height %d", height)
+	}
+	return next, nil
 }
 
 func (s *service) installedArchiveHead(view *metisnode.History, base protocol.Head, r *protocol.Record) (protocol.Head, error) {
@@ -197,6 +216,16 @@ func (s *service) verifyArchives(ctx context.Context, progress metisnode.Witness
 	return progress, nil
 }
 
+// Retire the P2P cache entry, drain admin exports and RPC views, then
+// acquire the coordinator. Readers can need the coordinator to finish.
+func (s *service) pruneHistoryRange(ctx context.Context, operation string, from, to uint64, remove func(chainWriter) error) error {
+	commit := func() error { return s.replaceState(ctx, operation, remove) }
+	if s.history != nil {
+		return s.history.Prune(from, to, commit)
+	}
+	return commit()
+}
+
 func (s *service) pruneWitnesses(ctx context.Context, from, to uint64) (protocol.Head, error) {
 	if !s.pruning.CompareAndSwap(false, true) {
 		return protocol.Head{}, errPruneBusy
@@ -224,9 +253,7 @@ func (s *service) pruneWitnesses(ctx context.Context, from, to uint64) (protocol
 			return target, err
 		}
 	}
-	remove := func() error {
-		s.mu.Lock()
-		defer s.mu.Unlock()
+	err = s.pruneHistoryRange(ctx, "witness_prune", from, to, func(chainWriter) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -240,11 +267,8 @@ func (s *service) pruneWitnesses(ctx context.Context, from, to uint64) (protocol
 			s.refreshHistoryRanges()
 		}
 		return err
-	}
-	if s.history != nil {
-		return target, s.history.Prune(from, to, remove)
-	}
-	return target, remove()
+	})
+	return target, err
 }
 
 func (s *service) autoPruneWitnesses(ctx context.Context) {

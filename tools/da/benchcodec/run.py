@@ -11,26 +11,36 @@ import sys
 
 HERE = Path(__file__).resolve().parent
 old, new, output = (Path(arg).resolve() for arg in sys.argv[1:])
-vectors = old / "spec/testvectors"
+# Use one signed history in both checkouts. The current capacity fixture
+# also has independently replayed parent openings for the receiver.
+vectors = new / "spec/testvectors"
 
 
-def compile_tests(root, dest):
+def compile_tests(root, dest, adapter):
     dest.mkdir(parents=True, exist_ok=False)
     go = root / "da/measurement_test.go"
+    helpers = root / "da/measurement_adapter_test.go"
     rust = root / "crates/da-blob/tests/measurement.rs"
     created = []
     try:
-        for path in (go, rust):
+        for path, templates in [
+            (go, ["measurement_test.go.in"]),
+            (helpers, [adapter + ".go.in"]),
+            (rust, ["measurement.rs.in", adapter + ".rs.in"]),
+        ]:
             with path.open("xb") as f:
                 created.append(path)
-                f.write((HERE / (path.name + ".in")).read_bytes())
+                for template in templates:
+                    f.write((HERE / template).read_bytes())
         subprocess.run(["go", "test", "-c", "-o", dest / "go.test", "./da"],
                        cwd=root, check=True)
         subprocess.run(["go", "test", "-c", "-covermode=count", "-coverpkg=./protocol,./da",
                         "-o", dest / "counts.test", "./da"], cwd=root, check=True)
         messages = subprocess.check_output([
             "cargo", "test", "--release", "--locked", "-p", "metis-da-blob",
-            "--test", "measurement", "--no-run", "--message-format=json",
+            # Both trees use the same local crate versions. Keep their artifacts separate.
+            "--target-dir", root / "target", "--test", "measurement", "--no-run",
+            "--message-format=json-render-diagnostics",
         ], cwd=root)
         binary, = [m["executable"] for m in map(json.loads, messages.splitlines())
                    if m.get("executable") and m["target"]["name"] == "measurement"]
@@ -41,8 +51,8 @@ def compile_tests(root, dest):
             path.unlink()
 
 
-for label, root in [("old", old), ("new", new)]:
-    compile_tests(root, output / label)
+compile_tests(old, output / "old", "legacy")
+compile_tests(new, output / "new", "current")
 
 for language, binary, args in [
     ("go", "go", ["-test.run=^TestMeasureCodec$", "-test.count=6", "-test.v"]),

@@ -6,9 +6,7 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
-	"github.com/holiman/uint256"
 
-	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/protocol"
 )
 
@@ -44,7 +42,7 @@ func (n *View) InstalledPublication(height uint64) (*protocol.SourcePublication,
 }
 
 func (n *View) OpenExecutionPublication(block *types.Header) (*protocol.SourcePublication, []byte, error) {
-	root, err := n.publicationAt(block)
+	root, err := n.PublicationRoot(block)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -52,18 +50,16 @@ func (n *View) OpenExecutionPublication(block *types.Header) (*protocol.SourcePu
 	if err != nil {
 		return nil, nil, err
 	}
-	anchor, err := genesis.OpenPublishedAnchor(raw, root)
+	anchor, err := n.image.PublishedAnchor(raw, root)
 	if err != nil {
 		return nil, nil, err
 	}
-	var base, blob uint256.Int
-	if err := base.UnmarshalSSZ(anchor.BaseFee[:]); err != nil {
-		return nil, nil, err
-	}
-	if err := blob.UnmarshalSSZ(anchor.BlobFee[:]); err != nil {
-		return nil, nil, err
-	}
-	return &protocol.SourcePublication{AnchorRoot: root, BeaconRoot: anchor.BeaconRoot, BeaconSlot: anchor.BeaconSlot, ExecutionNumber: anchor.Origin.BlockNumber, ExecutionHash: anchor.Origin.BlockHash, StateRoot: anchor.Origin.StateRoot, L1ExecutionTime: anchor.Origin.Timestamp, AuthenticationVersion: anchor.Origin.AuthenticationVersion, ForkVersion: anchor.ForkVersion, BaseFee: base.ToBig(), BlobBaseFee: blob.ToBig()}, raw, nil
+	return &protocol.SourcePublication{
+		AnchorRoot: root, BeaconRoot: anchor.Finality, BeaconSlot: anchor.BeaconSlot,
+		ExecutionNumber: anchor.Number, ExecutionHash: anchor.Execution, StateRoot: anchor.State,
+		L1ExecutionTime: anchor.Time, AuthenticationVersion: anchor.AuthenticationVersion,
+		ForkVersion: anchor.ForkVersion, BaseFee: anchor.BaseFee, BlobBaseFee: anchor.BlobFee,
+	}, raw, nil
 }
 
 // NextDAQuote derives the next candidate's quote using only the installed parent.

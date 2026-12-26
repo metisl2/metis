@@ -1,0 +1,41 @@
+#[path = "../src/frame.rs"]
+mod frame;
+use frame::decompress_segment as decode_segment;
+use metis_da_blob::manifest::PublishedOpening;
+
+#[path = "../../test-support/published.rs"]
+mod published;
+fn load_opening(root: B256) -> PublishedOpening {
+    published::opening(root).clone()
+}
+
+fn visit(
+    stream: &[u8],
+    opening: &PublishedOpening,
+    mut push: impl FnMut(ReplayInputs) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    visit_proven_stream(
+        stream,
+        opening.parent_published_anchor_root,
+        MAX_BATCH_BYTES,
+        |row, _| push(row),
+    )?;
+    Ok(())
+}
+
+fn bind(
+    p: &Prepared,
+    schedule: ReplaySchedule<'_>,
+    blobs: &[[u8; BLOB_BYTES]],
+    opening: &PublishedOpening,
+) -> anyhow::Result<()> {
+    p.manifest.bind_replay_with(
+        schedule,
+        p.id,
+        (&p.blob_versioned_hashes, blobs),
+        opening,
+        MAX_BATCH_BYTES,
+        |_| Ok(()),
+    )?;
+    Ok(())
+}

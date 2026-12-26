@@ -83,7 +83,7 @@ func TestScheduledRevealRecovery(t *testing.T) {
 		t.Fatal("expected one accepted and one rejected creation")
 	}
 	raw := f.steps[1].Record
-	m, blobs, err := da.BuildBatch([][]byte{raw}, img.Schedule)
+	m, blobs, err := da.BuildBatch([][]byte{raw}, img.Schedule, img.GenesisAnchorRoot(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -93,27 +93,27 @@ func TestScheduledRevealRecovery(t *testing.T) {
 	}
 	defer func() { _ = a.Close() }()
 	prepared, err := a.Collect(t.Context(), parent, da.SettlementTarget{}, img.Schedule,
-		da.CollectionPolicy{Through: parent.H + 1, MaxWait: time.Minute},
+		da.CollectionPolicy{Opening: f.n.History().PublishedOpening, Anchor: f.n.History().PublicationAnchor, Through: parent.H + 1, MaxWait: time.Minute},
 		func(_ context.Context, h uint64) ([]byte, error) { return f.n.Records().InstalledRecord(h) })
 	if err != nil || prepared.Manifest != m {
 		t.Fatal("collector and batch builder disagree", err)
 	}
-	records, keys, err := da.RecoverBatchWithKeys(m, blobs, nil, img.Schedule)
+	records, keys, err := da.RecoverBatchWithKeys(m, blobs, nil, img.Schedule, img.GenesisAnchorRoot())
 	if err != nil || len(records) != 1 || records[0].BuildContext().ProtocolVersion != 2 || len(keys) != 1 {
 		t.Fatal("wrong V2 dictionary", err)
 	}
-	input := EvidenceHeight{Record: records[0], Keys: keys}
-	if err := f.replica.checkRangeKeys(&EvidenceHeight{Record: records[0]}, nil); err != nil {
+	input := EvidenceHeight{Record: records[0].ReplayRecord, Keys: keys}
+	if err := f.replica.checkRangeKeys(&EvidenceHeight{Record: records[0].ReplayRecord}, nil); err != nil {
 		t.Fatal(err)
 	}
 
 	// Keep the same signing rules, activation and version, but retire new bindings.
 	retired := *img
 	retired.Schedule = schedule(protocol.NoNewBindings())
-	if _, _, err := da.BuildBatch([][]byte{raw}, retired.Schedule); err == nil {
+	if _, _, err := da.BuildBatch([][]byte{raw}, retired.Schedule, img.GenesisAnchorRoot(), nil); err == nil {
 		t.Fatal("built a batch with a retired enrollment algorithm")
 	}
-	if _, _, err := da.RecoverBatchWithKeys(m, blobs, nil, retired.Schedule); err == nil {
+	if _, _, err := da.RecoverBatchWithKeys(m, blobs, nil, retired.Schedule, img.GenesisAnchorRoot()); err == nil {
 		t.Fatal("recovered a batch with a retired enrollment algorithm")
 	}
 	dst := installed(t, t.TempDir(), &retired)
@@ -161,6 +161,63 @@ func TestSignatureRangeAtomicRecovery(t *testing.T) {
 		b, err := native.ExportBundle(h)
 		return EvidenceHeight{Record: r, Witness: b.Witness, Source: b.Source}, err
 	}
+	t.Run("check every active binding", func(t *testing.T) {
+		t.Parallel()
+		n := installed(t, t.TempDir(), img)
+		defer func() { _ = n.Close() }()
+		if err := n.InstallSignatureRange(t.Context(), testRangeVerifier{j}, &a, load); err != nil {
+			t.Fatal(err)
+		}
+		r, digest, err := storage.LoadReplay(n.cl, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := n.cl.Put(storage.AuthenticatedReplayKey(1), digest[:]); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := n.authenticatedReplay(1, true); err != nil || !got.EqualInputs(r) {
+			t.Fatal("coexisting valid references", err)
+		}
+		if err := n.cl.Put(storage.FinalizedReplayKey(1), digest[:]); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := n.replayedNode(t.Context(), 1); err == nil || n.Halted() {
+			t.Fatal("offline reference concealed damaged finalized dependency", err)
+		}
+		if err := n.cl.Delete(storage.FinalizedReplayKey(1)); err != nil {
+			t.Fatal(err)
+		}
+		for _, field := range []string{"network", "parent", "obligations"} {
+			other := j
+			switch field {
+			case "network":
+				other.NetworkInstanceID[0] ^= 1
+			case "parent":
+				other.ParentBlockID[0] ^= 1
+			case "obligations":
+				other.AuthListCommitment[0] ^= 1
+			}
+			artifact := a
+			artifact.PublicValues = other.Bytes()
+			id, err := artifact.ID()
+			if err != nil {
+				t.Fatal(err)
+			}
+			encoded, err := protocol.MarshalSSZ(&artifact)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := n.cl.Put(signatureArtifactKey(id), encoded); err != nil {
+				t.Fatal(err)
+			}
+			if err := n.cl.Put(storage.SignatureReplayKey(1), append(id.Bytes(), digest[:]...)); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := n.signingReplay(1); err == nil || n.Halted() {
+				t.Fatalf("accepted wrong %s in retained proof: %v", field, err)
+			}
+		}
+	})
 	t.Run("checkpoint prefix", func(t *testing.T) {
 		t.Parallel()
 		n := installed(t, t.TempDir(), img)
@@ -261,7 +318,7 @@ func TestSignatureRangeAtomicRecovery(t *testing.T) {
 			}
 			signed = append(signed, raw)
 		}
-		m, _, err := da.BuildBatch(signed, img.Schedule)
+		m, _, err := da.BuildBatch(signed, img.Schedule, img.GenesisAnchorRoot(), native.SourceInput)
 		if err != nil {
 			t.Fatal(err)
 		}

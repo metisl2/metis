@@ -14,14 +14,19 @@ for (const name of [
   "merkle-group",
   "manifest-abi",
   "compact",
+  "anchor",
   "settlement-ranges",
   "state-shards",
   "statements",
 ]) {
   test(`generator reproduces ${name}.json byte for byte`, () => {
     const cwd = new URL("../../spec/testvectors/", import.meta.url);
-    const generated = execFileSync(process.execPath, [`scripts/${name}.mjs`], { cwd });
-    assert.deepEqual(generated, readFileSync(new URL(`da/${name}.json`, cwd)));
+    const expected = readFileSync(new URL(`da/${name}.json`, cwd));
+    const generated = execFileSync(process.execPath, [`scripts/${name}.mjs`], {
+      cwd,
+      maxBuffer: expected.length,
+    });
+    assert.deepEqual(generated, expected);
   });
 }
 

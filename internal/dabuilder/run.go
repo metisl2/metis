@@ -29,6 +29,44 @@ type commitSource struct {
 	schedule protocol.Schedule
 }
 
+func (s commitSource) material(ctx context.Context, height uint64, query string, limit int) ([]byte, error) {
+	u := fmt.Sprintf("%s/committed/%d?form=%s", strings.TrimRight(s.url, "/"), height, query)
+	for {
+		raw, err := prepared.ReadObject(ctx, u, limit)
+		if !prepared.TemporarilyUnavailable(err) {
+			return raw, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, context.Cause(ctx)
+		case <-time.After(time.Second):
+		}
+	}
+}
+
+func (s commitSource) opening(ctx context.Context, parent protocol.Head) (genesis.PublishedOpening, error) {
+	var entry struct {
+		Head    protocol.Head
+		Opening genesis.PublishedOpening
+	}
+	// 256 siblings plus a bitmap, hex encoded, and a complete Head.
+	raw, err := s.material(ctx, parent.H, "opening", 32<<10)
+	if err != nil {
+		return genesis.PublishedOpening{}, err
+	}
+	if err = json.Unmarshal(raw, &entry); err != nil {
+		return genesis.PublishedOpening{}, err
+	}
+	if entry.Head != parent {
+		return genesis.PublishedOpening{}, errors.New("opening parent differs from selected commit")
+	}
+	return entry.Opening, nil
+}
+
+func (s commitSource) anchor(ctx context.Context, h uint64, plan common.Hash) ([]byte, error) {
+	return s.material(ctx, h, "anchor&plan="+plan.Hex(), genesis.AnchorSSZBytes)
+}
+
 func (s commitSource) read(ctx context.Context, height uint64) (protocol.Head, []byte, error) {
 	return s.readCommit(ctx, height, false)
 }
@@ -421,7 +459,7 @@ func collectWhileCurrent(ctx context.Context, a *da.Archive, src commitSource, d
 		}
 		return raw, err
 	}
-	policy := da.CollectionPolicy{Through: math.MaxUint64, MaxWait: duration, Compress: true, ReadInstalled: probe}
+	policy := da.CollectionPolicy{Opening: src.opening, Anchor: src.anchor, Through: math.MaxUint64, MaxWait: duration, Compress: true, ReadInstalled: probe}
 	// An idle read reserves neither disk space nor backlog capacity. Durable records
 	// are read from the Archive, so only the first new input needs admission.
 	paused := errors.New("collection paused")

@@ -1,0 +1,32 @@
+package da
+
+import (
+	"testing"
+
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/crypto/kzg4844"
+
+	"github.com/metisl2/metis/protocol"
+)
+
+type measurementParent struct{}
+
+func measureParent(*testing.T, protocol.Head) measurementParent { return measurementParent{} }
+func measureCollection(p CollectionPolicy) CollectionPolicy     { return p }
+
+func (measurementParent) build(records [][]byte) (BatchManifest, []kzg4844.Blob, error) {
+	return BuildBatch(records, v1Schedule)
+}
+
+func measureAppend(s *segmentEncoder, record []byte, compress bool) error {
+	return s.append(record, compress)
+}
+
+func (measurementParent) decode(stream []byte) error {
+	_, err := DecodeProvenReplay(stream, v1Schedule)
+	return err
+}
+
+func (measurementParent) recover(m BatchManifest, blobs []kzg4844.Blob, hashes []common.Hash) ([]protocol.ReplayRecord, error) {
+	return RecoverIndexedBatch(m, blobs, hashes, v1Schedule)
+}

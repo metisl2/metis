@@ -6,6 +6,7 @@ use crate::{
 use alloy_primitives::U256;
 use alloy_rlp::{RlpDecodable, decode_exact};
 use anyhow::{Context as _, Result, ensure};
+pub use metis_native_state::frontier::verify_published;
 use metis_native_state::{MAX_BOND_BOOST_BPS, qualification::registered_root};
 use metis_native_state::{MAX_SEQUENCERS, frontier::Frontier, namespace, state_path as path};
 use ssz::Encode;

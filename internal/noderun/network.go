@@ -65,6 +65,8 @@ type service struct {
 	lastSignatureDiskDelta int64
 	lastSignerDiskDelta    int64
 	lastSignatureAudit     time.Time
+	lastHistoryDiskDelta   int64
+	lastHistoryAudit       time.Time
 	rangeDownload          sync.Mutex
 	proofVerifier          protocol.SignatureProofVerifier
 	proofConfig            proofverify.SignatureRoutes
@@ -363,6 +365,9 @@ func (s *service) historyPublication(ctx context.Context, height uint64) (p2p.Re
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	replay, err := s.node.ExportSignedReplay(height)
+	if errors.Is(err, storage.ErrPublishedSourceMissing) && s.role == ValidatorRole {
+		replay, err = s.recoveredPublication(ctx, height)
+	}
 	if err != nil {
 		return p2p.ReplayPublication{}, err
 	}

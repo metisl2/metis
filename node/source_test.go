@@ -22,6 +22,7 @@ import (
 	"github.com/ethereum/go-ethereum/core/vm"
 	"github.com/ethereum/go-ethereum/core/vm/runtime"
 	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/ethereum/go-ethereum/ethdb/pebble"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 
 	"github.com/metisl2/metis/consensus"
@@ -178,6 +179,36 @@ func TestAuthenticatedFinalityHalt(t *testing.T) {
 	if err = json.Unmarshal(e.ConflictingFinality, &e.Light); err != nil {
 		t.Fatal(err)
 	}
+	t.Run("rolling conflict before node halt", func(t *testing.T) {
+		database := t.TempDir()
+		n := installed(t, database, img)
+		history := &l1source.History{Evidence: e.Evidence}
+		data, err := json.Marshal(history)
+		if err != nil {
+			t.Fatal(err)
+		}
+		archive := n.OpenL1Archive(0)
+		if err := archive.OfferWitness(img.Anchor(), data, img.AnchorRoot, time.Now()); !errors.Is(err, l1source.ErrFinalityConflict) {
+			t.Fatal("independent rolling conflict was not durable", err)
+		}
+		if err := n.Close(); err != nil {
+			t.Fatal(err)
+		}
+		n, err = OpenNode(database, img)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = n.Close() }()
+		if n.Halted() || n.l1Archive != nil {
+			t.Fatal("expected a rolling-only halt before collector startup")
+		}
+		if err := n.checkHistoryDuties(1, 1); !errors.Is(err, l1source.ErrFinalityConflict) {
+			t.Fatal("GC ignored durable rolling halt", err)
+		}
+		if err := n.RestoreHistoryCoverage(1, history); !errors.Is(err, l1source.ErrFinalityConflict) {
+			t.Fatal("offline repair ignored durable rolling halt", err)
+		}
+	})
 	if err = n.StageHistory(&l1source.History{Evidence: e.Evidence}); !errors.Is(err, consensus.ErrSafetyHalt) {
 		t.Fatal(err)
 	}
@@ -247,12 +278,18 @@ func TestFinalizedReplayRetainsSource(t *testing.T) {
 	if err := n.Close(); err != nil {
 		t.Fatal(err)
 	}
-	n, err = OpenNode(destination, image)
+	// This isolated transition never received an authenticated settlement.
+	// Its durable History must survive, but cannot authorize unsigned replay.
+	if reopened, err := OpenNode(destination, image); err == nil {
+		_ = reopened.Close()
+		t.Fatal("reopened bare Accepted marker")
+	}
+	db, err := pebble.New(filepath.Join(destination, "genesis", "cl"), 16, 16, "", true)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = n.Close() }()
-	got, err := storage.ReadArchiveSource(n.cl, 1)
+	defer func() { _ = db.Close() }()
+	got, err := storage.ReadArchiveSource(db, 1)
 	want, marshalErr := json.Marshal(&src)
 	if err != nil || marshalErr != nil || !bytes.Equal(got, want) {
 		t.Fatalf("unsigned replay source unavailable after restart: %v", errors.Join(err, marshalErr))
@@ -916,5 +953,127 @@ func TestTraceProjectionAtSnapshotParent(t *testing.T) {
 	got, err := n.readView().TraceProjection(n.GetHeader(n.head.ExecutionHash, n.head.E))
 	if err != nil || !bytes.Equal(got, img.ParentProjection(n.source.parent)) {
 		t.Fatalf("incorrect pending projection at base: %v", err)
+	}
+}
+
+func TestReplayDirectoryRequiresRepeatedSource(t *testing.T) {
+	dir := archivedSourceDirectory(t)
+	n := installed(t, t.TempDir(), testgenesis.ApprovedFrom(t, dir))
+	defer func() { _ = n.Close() }()
+	if err := n.ReplayDirectory(t.Context(), dir, 2, nil); err != nil {
+		t.Fatal(err)
+	}
+	h2 := n.Head()
+	raw, err := os.ReadFile(filepath.Join(dir, "2.history.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h3 := filepath.Join(dir, "3.history.json")
+	if err := os.Remove(h3); err != nil {
+		t.Fatal(err)
+	}
+	disk, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = disk.Close() }()
+	b, err := storage.ReadReplayBundle(disk, 3)
+	if err != nil || len(b.Source) != 0 {
+		t.Fatal("expected only H3 record and execution Witness", err)
+	}
+	if _, err := n.ReplayBundle(t.Context(), b, nil, nil); !errors.Is(err, storage.ErrPublishedSourceMissing) || n.Head() != h2 || n.Halted() {
+		t.Fatal("missing bundle source reused the local H2 UPDATE", err)
+	}
+	if _, err := n.ReplaySigned(t.Context(), storage.SignedReplay{Record: b.Record}, nil, nil, nil, nil); !errors.Is(err, storage.ErrPublishedSourceMissing) || n.Head() != h2 || n.Halted() {
+		t.Fatal("missing signed source reused the local H2 UPDATE", err)
+	}
+	if err := n.ReplayDirectory(t.Context(), dir, 3, nil); !errors.Is(err, storage.ErrPublishedSourceMissing) || n.Head() != h2 || n.Halted() {
+		t.Fatal("missing H3 proof reused the local H2 UPDATE", err)
+	}
+	if err := os.WriteFile(h3, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := n.ReplayDirectory(t.Context(), dir, 3, nil); err != nil || n.Head().H != 3 {
+		t.Fatal("explicit proof of the same repeated UPDATE was rejected", err)
+	}
+}
+
+func TestSourceAvailabilityByRequest(t *testing.T) {
+	dir := archivedSourceDirectory(t)
+	n := installed(t, t.TempDir(), testgenesis.ApprovedFrom(t, dir))
+	defer func() { _ = n.Close() }()
+	if err := n.ReplayDirectory(t.Context(), dir, 2, nil); err != nil {
+		t.Fatal(err)
+	}
+	key, err := n.cl.Get(storage.ArchiveSourceKey(1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Install a segmented transport object with a known last part and
+	// point the base at a different (otherwise valid) source interval.
+	rows := n.cl.NewBatch()
+	defer rows.Close()
+	testData := make([]byte, storage.WitnessSegmentBytes+3)
+	copy(testData[storage.WitnessSegmentBytes:], "end")
+	if err := storage.PutWitness(rows, 2, testData); err != nil {
+		t.Fatal(err)
+	}
+	if err := rows.Put(storage.ArchiveSourceKey(2), key); err != nil {
+		t.Fatal(err)
+	}
+	if err := rows.Write(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := n.ExportSignedReplay(2); !errors.Is(err, storage.ErrPublishedSourceMissing) {
+		t.Fatal("signed response used the wrong UPDATE proof", err)
+	}
+	if _, err := n.ExportBundle(2); !errors.Is(err, storage.ErrPublishedSourceMissing) {
+		t.Fatal("full bundle used the wrong UPDATE proof", err)
+	}
+	if _, _, err := n.ExportReplayPart(2, 0); !errors.Is(err, storage.ErrPublishedSourceMissing) {
+		t.Fatal("base used the wrong UPDATE proof", err)
+	}
+	part, idx, err := n.ExportReplayPart(2, 2)
+	if err != nil || idx.Length != uint64(len(testData)) || string(part.Witness) != "end" || len(part.Source) != 0 || len(part.Record) != 0 {
+		t.Fatal("independent segment depended on signed or source material", err)
+	}
+	if _, err := n.Records().InstalledRecord(2); err != nil || n.Halted() {
+		t.Fatal("local association damage was treated as an authenticated conflict", err)
+	}
+	second, err := jsonfile.Read[l1source.History](filepath.Join(dir, "2.history.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := n.RestoreHistoryCoverage(2, &second); err == nil {
+		t.Fatal("repair replaced a mismatched installed link")
+	}
+	if got, err := n.cl.Get(storage.ArchiveSourceKey(2)); err != nil || !bytes.Equal(got, key) {
+		t.Fatal("inconsistent reference was silently rewritten", err)
+	}
+	alternate, err := jsonfile.Read[l1source.History](filepath.Join(dir, "1.alternate.history.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	original, err := n.cl.Get(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := n.RestoreHistoryCoverage(1, &alternate); err != nil {
+		t.Fatal("equivalent supplemental proof rejected", err)
+	}
+	if got, err := n.cl.Get(key); err != nil || !bytes.Equal(got, original) {
+		t.Fatal("alternate proof replaced existing native History", err)
+	}
+	if err := n.cl.Delete(key); err != nil {
+		t.Fatal(err)
+	}
+	if err := n.RestoreHistoryCoverage(1, &alternate); !errors.Is(err, storage.ErrPublishedSourceMissing) {
+		t.Fatal("dangling reference treated as an intentional release", err)
+	}
+	if has, err := n.cl.Has(key); err != nil || has {
+		t.Fatal("dangling reference partially repaired", err)
+	}
+	if got, err := n.cl.Get(storage.ArchiveSourceKey(1)); err != nil || !bytes.Equal(got, key) {
+		t.Fatal("dangling reference was overwritten", err)
 	}
 }

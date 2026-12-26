@@ -10,12 +10,11 @@ import (
 	"path/filepath"
 
 	"github.com/ethereum/go-ethereum/common"
-
 	"github.com/libp2p/go-libp2p/core/peer"
 
 	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/da"
-
+	"github.com/metisl2/metis/l1source"
 	metisnode "github.com/metisl2/metis/node"
 	"github.com/metisl2/metis/p2p"
 	"github.com/metisl2/metis/protocol"
@@ -163,19 +162,27 @@ func (s *service) stageEvidenceSuffix(ctx context.Context, from peer.ID, parent 
 	encoder := gob.NewEncoder(file)
 	var used, expanded int
 	var batch int
-	base := s.node.History().Records().HistoryBaseHeight()
+	view := s.node.History()
+	base := view.Records().HistoryBaseHeight()
+	installed, err := view.ReplaySourceAt(parent)
+	if err != nil {
+		return err
+	}
+	published := installed
 	first := parent.H + 1
 	if start <= base {
 		if start != 1 {
 			return errors.New("snapshot overlap needs a range with an authenticated parent")
 		}
 		first = start
+		published = view.GenesisReplaySource()
 	}
 	for h := first; ; h++ {
 		if h > base && h <= parent.H {
 			h = parent.H + 1
+			published = installed
 		}
-		input, err := s.fetchEvidenceHeight(ctx, peers, h)
+		input, err := s.fetchEvidenceHeight(ctx, peers, h, &published)
 		if err != nil {
 			return err
 		}
@@ -256,7 +263,7 @@ func (w chainWriter) installRange(ctx context.Context, end uint64, a *protocol.P
 
 // The record and auxiliary material may come from different peers. Header
 // identities select the record; the node verifies the witness against its parent.
-func (s *service) fetchEvidenceHeight(ctx context.Context, peers p2p.EvidenceSources, h uint64) (metisnode.EvidenceHeight, error) {
+func (s *service) fetchEvidenceHeight(ctx context.Context, peers p2p.EvidenceSources, h uint64, published *metisnode.ReplaySourceCursor) (metisnode.EvidenceHeight, error) {
 	var input metisnode.EvidenceHeight
 	for _, id := range peers.Records {
 		page, err := s.host.HistoryAvailability(ctx, id, p2p.AvailabilityRequest{Height: h})
@@ -272,26 +279,30 @@ func (s *service) fetchEvidenceHeight(ctx context.Context, peers p2p.EvidenceSou
 	if input.Record.Header.Height != h {
 		return input, p2p.ErrMissingHistory
 	}
+	var next metisnode.ReplaySourceCursor
+	// A Gateway rotates a repeated manifest request between its two
+	// verified Archives. Retry a decoded but incomplete base once. The
+	// Gateway already handles transport errors on both paths.
+search:
 	for _, source := range []struct {
-		ids   []peer.ID
-		fetch func(context.Context, peer.ID, uint64) (storage.ReplayBundle, error)
-	}{{peers.Witnesses, s.host.FetchBundle}, {peers.Relays, s.host.FetchRelayedBundle}} {
+		ids      []peer.ID
+		fetch    func(context.Context, peer.ID, uint64) (storage.ReplayBundle, error)
+		attempts int
+	}{{peers.Witnesses, s.host.FetchBundle, 1}, {peers.Relays, s.host.FetchRelayedBundle, 2}} {
 		for _, id := range source.ids {
-			b, err := source.fetch(ctx, id, h)
-			if err != nil || len(b.Witness) == 0 {
-				continue
-			}
-			if len(b.Record) > 0 {
-				r, err := protocol.DecodeRecord(b.Record)
-				if err != nil || r.Header != input.Record.Header {
+			for range source.attempts {
+				b, err := source.fetch(ctx, id, h)
+				if err != nil {
+					break
+				}
+				var ok bool
+				next, ok = matchEvidenceBundle(b, &input.Record, *published)
+				if !ok {
 					continue
 				}
+				input.Source, input.Witness = b.Source, b.Witness
+				break search
 			}
-			input.Source, input.Witness = b.Source, b.Witness
-			break
-		}
-		if len(input.Witness) > 0 {
-			break
 		}
 	}
 	if len(input.Witness) == 0 {
@@ -304,7 +315,25 @@ func (s *service) fetchEvidenceHeight(ctx context.Context, peers p2p.EvidenceSou
 			return input, err
 		}
 	}
+	*published = next
 	return input, nil
+}
+
+// A proven record may be available separately from the base bundle.
+func matchEvidenceBundle(b storage.ReplayBundle, record *protocol.ReplayRecord, parent metisnode.ReplaySourceCursor) (metisnode.ReplaySourceCursor, bool) {
+	if len(b.Witness) == 0 {
+		return parent, false
+	}
+	if len(b.Record) != 0 {
+		r, err := protocol.DecodeRecord(b.Record)
+		if err != nil || r.Header != record.Header {
+			return parent, false
+		}
+	}
+	// Leave authenticated contradictions for the installer. A missing or
+	// invalid proof should try the next Archive.
+	next, err := parent.Next(record, b.Source)
+	return next, err == nil || errors.Is(err, l1source.ErrFinalityConflict)
 }
 
 func (s *service) fetchRangeKeys(ctx context.Context, view *metisnode.History, peers []peer.ID, r *protocol.ReplayRecord) (map[protocol.Hash]protocol.SigningKey, error) {

@@ -26,11 +26,11 @@ func TestPublicKeyDictionary(t *testing.T) {
 			}
 		}
 	}
-	m, blobs, err := BuildBatch(records, v1Schedule)
+	m, blobs, err := BuildBatch(records, v1Schedule, genesisPublished, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, keys, err := RecoverBatchWithKeys(m, blobs, nil, v1Schedule)
+	_, keys, err := RecoverBatchWithKeys(m, blobs, nil, v1Schedule, genesisPublished)
 	if err != nil || len(expected) != 14 || len(keys) != len(expected) {
 		t.Fatal("NORMAL dictionary coverage", len(expected), len(keys), err)
 	}
@@ -103,7 +103,7 @@ func TestPublicKeyDictionary(t *testing.T) {
 		}
 		for _, encodedBudget := range []bool{true, false} {
 			for extra := range 2 {
-				b := batchStream{previous: replayLink{parent: signed.Open.Parent}}
+				b := batchStream{published: genesisPublished, previous: replayLink{parent: signed.Open.Parent}}
 				available := MaxBatchBytes - emptyCarrierOverhead - delta - segmentRecordExtentBytes - len(encoded)
 				if encodedBudget {
 					available += len(encoded) - len(appendCompact(nil, &input, 0))
@@ -111,7 +111,7 @@ func TestPublicKeyDictionary(t *testing.T) {
 				} else {
 					b.total = available + extra
 				}
-				admitted, err := b.admit(signed.Header.Height, wire, v1Schedule, false)
+				admitted, err := b.admit(signed.Header.Height, wire, v1Schedule, false, nil)
 				if (err != nil) != (encodedBudget && extra == 1) || (admitted != nil) != (extra == 0) {
 					t.Fatalf("encoded=%t extra=%d admission: %v", encodedBudget, extra, err)
 				}
@@ -139,7 +139,7 @@ func TestPublicKeyDictionary(t *testing.T) {
 		t.Fatal("fixture missing an unrelated signer opening")
 	}
 	extraStream := extraKeys.appendTo(bytes.Clone(stream[:end]))
-	if _, _, err := decodeProvenReplay(extraStream, v1Schedule); err == nil || err.Error() != "unreferenced dictionary entry" {
+	if _, _, err := decodeProvenReplay(extraStream, v1Schedule, genesisPublished); err == nil || err.Error() != "unreferenced dictionary entry" {
 		t.Fatal("unreferenced valid public key", err)
 	}
 	for name, mutate := range map[string]func([]byte) []byte{
@@ -159,7 +159,7 @@ func TestPublicKeyDictionary(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			bad := append(bytes.Clone(stream[:end]), mutate(bytes.Clone(dict))...)
-			if _, _, err := decodeProvenReplay(bad, v1Schedule); err == nil {
+			if _, _, err := decodeProvenReplay(bad, v1Schedule, genesisPublished); err == nil {
 				t.Fatal("invalid dictionary accepted")
 			}
 		})

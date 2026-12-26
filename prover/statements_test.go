@@ -14,6 +14,7 @@ import (
 
 	"github.com/metisl2/metis/da"
 	"github.com/metisl2/metis/internal/jsonfile"
+	"github.com/metisl2/metis/internal/testda"
 	"github.com/metisl2/metis/l1source"
 	"github.com/metisl2/metis/l1source/checkpoint"
 	"github.com/metisl2/metis/protocol"
@@ -55,7 +56,7 @@ func recoveryManifest(t *testing.T) da.BatchManifest {
 	for _, step := range history.Steps {
 		records = append(records, step.Record)
 	}
-	m, _, err := da.BuildBatch(records, v1Schedule)
+	m, _, err := da.BuildBatch(records, v1Schedule, testda.GenesisPublished(t, "../spec/genesis"), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -281,12 +282,12 @@ func TestSettlementScheduleHistory(t *testing.T) {
 	full := proofPlan(t, v2, v3)
 	// These are successive installed records. The second Open is signed
 	// under V2 exactly at activation. The combined range is inadmissible.
-	if _, _, err := da.BuildBatch([][]byte{h.Steps[0].Record, h.Steps[1].Record}, full); err == nil {
+	if _, _, err := da.BuildBatch([][]byte{h.Steps[0].Record, h.Steps[1].Record}, full, testda.GenesisPublished(t, "../spec/genesis"), nil); err == nil {
 		t.Fatal("built a cross-version batch")
 	}
 	for i, before := range []protocol.Schedule{v1Schedule, proofPlan(t, v2)} {
 		raw := [][]byte{h.Steps[i].Record}
-		m, _, err := da.BuildBatch(raw, before)
+		m, _, err := da.BuildBatch(raw, before, testda.GenesisPublished(t, "../spec/genesis"), nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -297,7 +298,7 @@ func TestSettlementScheduleHistory(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		again, _, err := da.BuildBatch(raw, full)
+		again, _, err := da.BuildBatch(raw, full, testda.GenesisPublished(t, "../spec/genesis"), nil)
 		if err != nil || again != m {
 			t.Fatalf("V3 changed H%d Manifest and BatchID inputs: %v", m.StartHeight, err)
 		}
@@ -702,11 +703,11 @@ func TestMultiBatchSettlement(t *testing.T) {
 	h := readProofHistory(t, "../spec/testvectors/requests/TestMaximumRecoveryRecords.json")
 	var manifests da.SettledManifests
 	for _, step := range h.Steps[:2] {
-		m, blobs, err := da.BuildBatch([][]byte{step.Record}, v1Schedule)
+		m, blobs, err := da.BuildBatch([][]byte{step.Record}, v1Schedule, testda.GenesisPublished(t, "../spec/genesis"), nil)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := da.RecoverBatch(m, blobs, v1Schedule); err != nil {
+		if _, err := da.RecoverBatch(m, blobs, v1Schedule, testda.GenesisPublished(t, "../spec/genesis")); err != nil {
 			t.Fatal(err)
 		}
 		manifests = append(manifests, m)

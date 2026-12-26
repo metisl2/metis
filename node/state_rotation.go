@@ -12,6 +12,7 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 	elstate "github.com/ethereum/go-ethereum/core/state"
+	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/ethdb"
 
 	"github.com/metisl2/metis/execution"
@@ -26,8 +27,15 @@ const stateGenerationKey = "metis/state-generation"
 const generationPrefix = "state-checkpoint-"
 
 type stateGeneration struct {
-	Directory string
-	Snapshot  *durableSnapshot `json:",omitempty"`
+	Directory  string
+	Checkpoint *stateCheckpoint
+}
+
+// A state generation references local Anchor inputs. It cannot be used as an
+// external snapshot or to satisfy an archive's native History requirement.
+type stateCheckpoint struct {
+	durableSnapshot
+	Published common.Hash
 }
 
 func readStateGeneration(db ethdb.KeyValueReader) (stateGeneration, error) {
@@ -44,7 +52,7 @@ func readStateGeneration(db ethdb.KeyValueReader) (stateGeneration, error) {
 	if err := json.Unmarshal(raw, &g); err != nil {
 		return g, err
 	}
-	if !strings.HasPrefix(g.Directory, generationPrefix) || filepath.Base(g.Directory) != g.Directory || g.Snapshot == nil {
+	if !strings.HasPrefix(g.Directory, generationPrefix) || filepath.Base(g.Directory) != g.Directory || g.Checkpoint == nil {
 		return g, errors.New("invalid installed state generation")
 	}
 	return g, nil
@@ -80,26 +88,29 @@ func (n *History) VerifyStateCheckpoint(trust chainsnapshot.Trust, reg checkpoin
 
 // StateRotation owns a private state pair until the coordinator publishes it.
 type StateRotation struct {
-	working  *installer
-	snapshot durableSnapshot
-	dir      string
-	parent   protocol.Head
+	working    *installer
+	checkpoint stateCheckpoint
+	dir        string
+	parent     protocol.Head
 }
 
 func (n *History) PrepareStateRotation(ctx context.Context, trust chainsnapshot.Trust, reg checkpoint.Registration, evidence checkpoint.AcceptedEvidence) (_ *StateRotation, err error) {
-	snapshot, err := n.ExportSnapshot(ctx, trust, reg, evidence)
+	state, err := n.captureState(ctx, trust, reg, evidence)
 	if err != nil {
 		return nil, err
 	}
 	parent := n.StateAnchor()
-	if snapshot.Header.Height <= parent.H {
+	if state.snapshot.Header.Height <= parent.H {
 		return nil, errors.New("state checkpoint must advance")
 	}
 	dir, err := os.MkdirTemp(filepath.Dir(n.stateDir), generationPrefix)
 	if err != nil {
 		return nil, err
 	}
-	job := &StateRotation{dir: dir, snapshot: durableSnapshot{snapshot.Base, trust}, parent: parent}
+	job := &StateRotation{dir: dir, parent: parent, checkpoint: stateCheckpoint{
+		durableSnapshot: durableSnapshot{Base: state.snapshot.Base, Trust: trust, Applied: state.source.applied, OriginStorageRoot: state.originStorageRoot},
+		Published:       state.source.parentRoot,
+	}}
 	defer func() {
 		if err != nil {
 			err = errors.Join(err, job.Close())
@@ -116,14 +127,10 @@ func (n *History) PrepareStateRotation(ctx context.Context, trust chainsnapshot.
 		installedBackend: &backend,
 		frozen:           n.image.FrozenExecution(), verified: make(map[common.Hash]l1source.Anchor),
 	}
-	h, err := job.snapshot.Base.Accepted(n.image, trust)
-	if err != nil {
+	if err := execution.InstallPathState(db, n.el, td, state.accepted.ExecutionRoot, state.snapshot.Accounts); err != nil {
 		return nil, err
 	}
-	if err := execution.InstallPathState(db, n.el, td, h.ExecutionRoot, snapshot.Accounts); err != nil {
-		return nil, err
-	}
-	base, err := job.working.authenticateSnapshot(&job.snapshot.Base, trust, h, false)
+	base, err := job.working.authenticateCheckpoint(&job.checkpoint, state.accepted)
 	if err != nil {
 		return nil, err
 	}
@@ -132,6 +139,124 @@ func (n *History) PrepareStateRotation(ctx context.Context, trust chainsnapshot.
 		return nil, err
 	}
 	return job, nil
+}
+
+func (n *installer) authenticateCheckpoint(s *stateCheckpoint, accepted checkpoint.VerifiedAccepted) (*installedBase, error) {
+	open := func(root common.Hash) (chainsnapshot.VerifiedSource, error) {
+		raw, err := n.image.ReadAnchorInput(n.cl, root)
+		if err != nil {
+			return chainsnapshot.VerifiedSource{}, err
+		}
+		anchor, err := n.image.PublishedAnchor(raw, root)
+		return chainsnapshot.VerifiedSource{Root: root, Anchor: anchor}, err
+	}
+	published, err := open(s.Published)
+	if err != nil {
+		return nil, err
+	}
+	applied, err := open(s.Applied)
+	if err != nil {
+		return nil, err
+	}
+	verified, err := s.Base.AuthenticateCheckpoint(n.image, accepted, n.ExecutionChain(), func(hash common.Hash, height uint64) *types.Header {
+		return storage.ReadExecutionHeader(n.el, hash, height)
+	}, published, applied)
+	if err != nil {
+		return nil, err
+	}
+	if verified.OriginStorageRoot != s.OriginStorageRoot {
+		return nil, errors.New("state checkpoint L1Origin storage root mismatch")
+	}
+	view := n.installedView
+	view.head = verified.Head
+	box, err := view.InstalledOutbox(verified.Head)
+	if err != nil || box != accepted.Outbox {
+		return nil, errors.Join(err, errors.New("state checkpoint Outbox mismatch"))
+	}
+	return &installedBase{Header: s.Base.Header, Head: verified.Head, Native: verified.Native, Trust: s.Trust,
+		Source: sourceState{verified.Anchor, verified.Published, verified.Applied}, OriginStorageRoot: verified.OriginStorageRoot}, nil
+}
+
+// State rotation retires the trie, not replay evidence. Reopen the retained
+// associations without executing blocks whose parent states have expired.
+func (n *Node) verifyCheckpointHistory(ctx context.Context, base *installedBase) error {
+	view := n.installedView
+	view.head = base.Head
+	records := view.Records()
+	parent := records.GenesisHead()
+	published := n.image.GenesisAnchorRoot()
+	applied := published
+	if n.historyBase != nil {
+		parent, published = n.historyBase.Head, n.historyBase.Source.parentRoot
+		applied = n.historyBase.Source.applied
+	}
+	if parent.H >= base.Head.H {
+		return errors.New("state checkpoint does not follow history base")
+	}
+	key, err := n.cl.Get(stateAcceptedIDKey(base.Head.H))
+	if err != nil || len(key) != common.HashLength || common.Hash(key) != base.Trust.AcceptedID {
+		return errors.Join(err, errors.New("state checkpoint Accepted identity mismatch"))
+	}
+	w := n.working()
+	for h := parent.H + 1; h <= base.Head.H; h++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		stored, err := w.loadReplay(ctx, h)
+		if err != nil {
+			return fmt.Errorf("state checkpoint replay H%d: %w", h, err)
+		}
+		record := stored.record
+		if record.BuildContext().Parent != parent {
+			return errors.New("state checkpoint replay parent mismatch")
+		}
+		if h == base.Head.H && record.Header != base.Header {
+			return errors.New("state checkpoint replay header mismatch")
+		}
+		if err := w.checkCheckpointInputs(stored, published); err != nil {
+			return err
+		}
+		head, err := records.HeadAt(record.Header)
+		if err != nil {
+			return err
+		}
+		if h == w.historyEvidence.end {
+			box, err := view.InstalledOutbox(head)
+			if err != nil || head.Anchor(box) != w.historyEvidence.anchor {
+				return errors.Join(err, errors.New("state checkpoint recovery range endpoint mismatch"))
+			}
+		}
+		if protocol.CommitResult(record.Header.Kind) == protocol.Normal {
+			applied, published = published, record.BuildContext().PublicationPlan
+		}
+		parent = head
+	}
+	if parent != base.Head || published != base.Source.parentRoot || applied != base.Source.applied {
+		return errors.New("state checkpoint differs from retained history")
+	}
+	return nil
+}
+
+// The local state checkpoint authenticates the last header. Independently
+// open each surviving replay payload and its exact source commitment.
+func (n *workingState) checkCheckpointInputs(stored installedReplay, published common.Hash) error {
+	if err := storage.CheckInstalledReplay(n.cl, stored.record); err != nil {
+		return err
+	}
+	if _, err := stored.record.CheckPayload(); err != nil {
+		return err
+	}
+	if err := stored.checkSourceInput(n.image, n.cl, published); err != nil {
+		return err
+	}
+	// Only an authenticated recovery interval can replace native History.
+	// The retained link alone proves neither ancestry nor the UPDATE target.
+	if update, _ := stored.record.Publication(published); update && !stored.recovered {
+		if err := n.validateUpdateHistory(stored.record.BuildContext(), published, nil); err != nil {
+			return fmt.Errorf("state checkpoint native UPDATE H%d: %w", stored.record.Header.Height, err)
+		}
+	}
+	return nil
 }
 
 func (r *StateRotation) Close() error {
@@ -173,10 +298,6 @@ func (n *installer) replayStateRotationRecord(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("state rotation at %d: %w", h, err)
 	}
-	id, err := n.cl.Get(storage.CommitKey(h))
-	if err != nil || common.BytesToHash(id) != next.head.BlockID {
-		return fmt.Errorf("state rotation differs at height %d", h)
-	}
 	if c := next.effect.Block(); c != nil {
 		if err := n.commitExecutionState(c); err != nil {
 			return err
@@ -186,8 +307,7 @@ func (n *installer) replayStateRotationRecord(ctx context.Context) error {
 		return err
 	}
 	next.native.Tree.EndTrace()
-	n.working().advance(next)
-	return nil
+	return n.working().advanceStored(next)
 }
 
 // PublishStateRotation commits the selected state pair in the same durable CL
@@ -212,7 +332,7 @@ func (n *Node) PublishStateRotation(ctx context.Context, r *StateRotation) (func
 	if err := n.verifyStateRotationCoverage(r); err != nil {
 		return nil, err
 	}
-	saved, err := json.Marshal(stateGeneration{Directory: filepath.Base(r.dir), Snapshot: &r.snapshot})
+	saved, err := json.Marshal(stateGeneration{Directory: filepath.Base(r.dir), Checkpoint: &r.checkpoint})
 	if err != nil {
 		return nil, err
 	}
@@ -222,7 +342,7 @@ func (n *Node) PublishStateRotation(ctx context.Context, r *StateRotation) (func
 		return nil, err
 	}
 	key := stateAcceptedIDKey(r.working.base.Head.H)
-	if err := batch.Put(key, r.snapshot.Trust.AcceptedID[:]); err != nil {
+	if err := batch.Put(key, r.checkpoint.Trust.AcceptedID[:]); err != nil {
 		return nil, err
 	}
 	if n.afterSync != nil {
@@ -276,7 +396,7 @@ func (n *Node) verifyStateRotationCoverage(r *StateRotation) error {
 		return err
 	}
 	anchor := r.working.base.Head
-	trust := r.snapshot.Trust
+	trust := r.checkpoint.Trust
 	if settlement.Instance != trust.Route.Instance {
 		return errors.New("waiting for settlement coverage on the checkpoint route")
 	}

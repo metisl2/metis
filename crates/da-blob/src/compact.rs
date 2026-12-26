@@ -3,6 +3,7 @@ use anyhow::{Context, Result, ensure};
 use metis_protocol::{
     ReplaySchedule,
     key_reveal::KeyRevealFaultLocator,
+    l1::AnchorValue,
     normal::{
         AuctionProduction, Bid, BuildContext, CandidateBytes, DecisionEvidence, Head, Header,
         INVALID_CANDIDATE_SSZ, INVALID_EXECUTION_BLOCK_SIZE, INVALID_KEY_REVEAL, MAX_RECORD_BYTES,
@@ -10,38 +11,87 @@ use metis_protocol::{
     },
     payload::ObjectDescriptor,
 };
-use ssz::Encode;
+use ssz::Decode;
+use tree_hash::TreeHash;
 
 const AUCTION: u8 = 1;
 const MISSING: u8 = 2;
 const INVALID: u8 = 3;
 const VALIDATOR: u8 = 5;
-const COMMON: usize = 1 + 3 * 32 + 3 * 8;
+// tag, ValidatorKeyID, OpenTime, ExecutionTime. Segment-specific
+// parent fields are inserted immediately after the tag.
+const BEFORE_PLAN: usize = 1 + 32 + 2 * 8;
+const COMMON: usize = BEFORE_PLAN + 32 + 8 + 32;
 const FIRST: usize = 4 * 32 + 3 * 8;
 const BID: usize = 6 * 8 + 2 * 32;
 const HASH_AND_LENGTH: usize = 32 + 8;
 
+pub(super) struct Entry<'a> {
+    pub compact: &'a [u8],
+    pub prefix: usize,
+    pub anchor: Option<&'a [u8]>,
+}
+
+impl Entry<'_> {
+    /// Check every preimage, including repeated CL-only UPDATEs.
+    pub fn check_publication(&self, row: &ReplayInputs, published: &mut [u8; 32]) -> Result<()> {
+        let plan = row.body.context.publication_plan;
+        ensure!(
+            self.anchor.is_some() == (*published != plan),
+            "unexpected anchor extent"
+        );
+        if let Some(bytes) = self.anchor {
+            let anchor = AnchorValue::from_ssz_bytes(bytes)
+                .map_err(|_| anyhow::anyhow!("invalid AnchorSSZ"))?;
+            ensure!(
+                anchor.tree_hash_root().0 == plan,
+                "anchor root differs from plan"
+            );
+        }
+        if row.header.kind == 1 {
+            *published = plan;
+        }
+        Ok(())
+    }
+}
+
 pub(super) struct Segment<'a> {
-    pub records: Vec<(&'a [u8], usize)>,
+    pub records: Vec<Entry<'a>>,
     pub expanded: usize,
 }
 
-/// The framing layer has checked count, exhaustion and all LE32 extents.
-pub(super) fn preflight(raw: &[u8], limit: usize) -> Result<Segment<'_>> {
+/// Check the entire decompressed segment before any candidate decoding.
+/// The speculative Published cursor is private to this pass.
+pub(super) fn preflight(
+    raw: &[u8],
+    count: u32,
+    mut published: [u8; 32],
+    limit: usize,
+) -> Result<Segment<'_>> {
+    ensure!(count != 0, "empty segment");
     let mut records = Vec::new();
     let mut previous = None;
     let mut rest = raw;
     let mut total = 0usize;
-    while !rest.is_empty() {
-        let len = u32::from_le_bytes(rest[..4].try_into()?) as usize;
-        let (bytes, tail) = rest[4..].split_at(len);
+    for _ in 0..count {
+        let (length, after) = rest
+            .split_at_checked(4)
+            .context("truncated record length")?;
+        let len = u32::from_le_bytes(length.try_into()?) as usize;
+        ensure!(
+            (1..=MAX_RECORD_BYTES).contains(&len),
+            "invalid record extent"
+        );
+        let (bytes, tail) = after
+            .split_at_checked(len)
+            .context("invalid record extent")?;
         rest = tail;
-        let mut prefix = COMMON
-            + match previous {
-                None => FIRST + 32,
-                Some(1) => 32,
-                _ => 0,
-            };
+        let context = match previous {
+            None => FIRST + 32,
+            Some(1) => 32,
+            _ => 0,
+        };
+        let mut prefix = COMMON + context;
         let mut offset = ReplayInputs::minimum_ssz_bytes() - ValidatorProduction::ssz_fixed_len()
             + 8 * 4
             + Bid::ssz_fixed_len()
@@ -67,8 +117,18 @@ pub(super) fn preflight(raw: &[u8], limit: usize) -> Result<Segment<'_>> {
                 );
                 prefix += 1;
                 if predicate == INVALID_KEY_REVEAL {
-                    prefix += KeyRevealFaultLocator::ssz_fixed_len();
-                    offset += KeyRevealFaultLocator::ssz_fixed_len();
+                    // Index and stage bounds are known before opening the
+                    // candidate. Its actual reveal count is checked on restore.
+                    let size = KeyRevealFaultLocator::ssz_fixed_len();
+                    let locator = bytes
+                        .get(prefix..prefix + size)
+                        .context("truncated compact prefix")?;
+                    ensure!(
+                        KeyRevealFaultLocator::from_ssz_bytes(locator).is_ok_and(|f| f.valid()),
+                        "invalid key reveal fault locator"
+                    );
+                    prefix += size;
+                    offset += size;
                 }
             }
             _ => anyhow::bail!("unknown compact tag"),
@@ -78,13 +138,31 @@ pub(super) fn preflight(raw: &[u8], limit: usize) -> Result<Segment<'_>> {
             .context("truncated compact prefix")?;
         ensure!((bytes[0] == MISSING) == (n == 0), "invalid compact tail");
         ensure!(n <= MAX_RECORD_BYTES - offset, "oversized replay record");
+        let plan: [u8; 32] = bytes[context + BEFORE_PLAN..][..32].try_into()?;
+        let anchor = if plan == published {
+            None
+        } else {
+            let (input, after) = rest
+                .split_at_checked(AnchorValue::ssz_fixed_len())
+                .context("truncated UPDATE anchor")?;
+            rest = after;
+            Some(input)
+        };
+        if matches!(bytes[0], VALIDATOR | AUCTION) {
+            published = plan;
+        }
         total = total
-            .checked_add(4 + offset + n)
+            .checked_add(4 + offset + n + anchor.map_or(0, <[u8]>::len))
             .context("expanded size overflow")?;
         ensure!(total <= limit, "segment expanded byte budget exceeded");
         previous = Some(bytes[0] & 3);
-        records.push((bytes, prefix));
+        records.push(Entry {
+            compact: bytes,
+            prefix,
+            anchor,
+        });
     }
+    ensure!(rest.is_empty(), "trailing record bytes");
     Ok(Segment {
         records,
         expanded: total,
@@ -288,4 +366,125 @@ pub(super) fn restore(
         original_input,
     }
     .reconstruct(schedule)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::manifest::{MAX_BATCH_BYTES, visit_proven_stream};
+    use alloy_primitives::{B256, Bytes};
+    use metis_protocol::normal::ReplayRecord;
+    use serde::Deserialize;
+    use ssz::Encode;
+
+    #[derive(Deserialize)]
+    struct Anchor {
+        root: B256,
+        ssz: Bytes,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Retry {
+        height: u64,
+        kind: u8,
+        parent: usize,
+        plan: usize,
+        published: usize,
+        anchor_bytes: usize,
+        ssz: Bytes,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Vectors {
+        anchors: Vec<Anchor>,
+        retries: Vec<Retry>,
+        retry_streams: [Bytes; 3],
+    }
+
+    // H102 ends the first Batch. H103 must carry the same UPDATE a third time.
+    #[test]
+    fn cross_batch_publication_retries() -> Result<()> {
+        let Vectors {
+            anchors,
+            retries,
+            retry_streams,
+        } = serde_json::from_str(include_str!("../../../spec/testvectors/da/anchor.json"))?;
+        assert_eq!(retries.len(), 6);
+        let batches = [&retries[..2], &retries[2..5], &retries[5..]];
+        let mut published = anchors[0].root.0;
+        let mut charged = 0;
+        for (stream, batch) in retry_streams.iter().zip(batches) {
+            let mut count = 0;
+            visit_proven_stream(stream, published.into(), MAX_BATCH_BYTES, |row, anchor| {
+                let step = &batch[count];
+                count += 1;
+                assert_eq!(row.header.height, step.height);
+                assert_eq!(row.header.kind, step.kind);
+                assert_eq!(row.body.context.parent.h, step.height - 1);
+                assert_eq!(published, anchors[step.parent].root.0);
+                let plan = row.body.context.publication_plan;
+                assert_eq!(plan, anchors[step.plan].root.0);
+                assert_eq!(row.as_ssz_bytes().as_slice(), &step.ssz[..]);
+                let expected = (plan != published).then_some(&anchors[step.plan].ssz[..]);
+                assert_eq!(anchor, expected);
+                let size = anchor.map_or(0, <[u8]>::len);
+                assert_eq!(size, step.anchor_bytes);
+                charged += size;
+                if row.header.kind == 1 {
+                    published = plan;
+                }
+                assert_eq!(published, anchors[step.published].root.0);
+                Ok(())
+            })?;
+            assert_eq!(count, batch.len());
+        }
+        assert_eq!(charged, 1008);
+
+        // Isolate preflight framing and cursor rules using minimal record bodies.
+        let mut row =
+            ReplayRecord::decode_canonical(include_bytes!("../../../spec/testvectors/normal.ssz"))?
+                .replay_inputs();
+        let mut published = anchors[0].root.0;
+        let mut charged = 0;
+        for batch in batches {
+            let mut body = vec![];
+            let mut prev = None;
+            for step in batch {
+                let context = match prev {
+                    None => 184,
+                    Some(1) => 32,
+                    _ => 0,
+                };
+                let mut record = vec![0u8; context + 121 + 112];
+                record[0] = step.kind;
+                record[context + 49..context + 81].copy_from_slice(&anchors[step.plan].root.0);
+                match step.kind {
+                    1 => record.push(0),
+                    2 => record.extend_from_slice(&[0; 40]),
+                    3 => record.extend_from_slice(&[INVALID_CANDIDATE_SSZ, 0]),
+                    _ => unreachable!(),
+                }
+                body.extend_from_slice(&(record.len() as u32).to_le_bytes());
+                body.extend(record);
+                if step.anchor_bytes != 0 {
+                    body.extend_from_slice(&anchors[step.plan].ssz);
+                }
+                prev = Some(step.kind);
+            }
+            let segment = preflight(&body, batch.len() as u32, published, usize::MAX)?;
+            for (entry, step) in segment.records.iter().zip(batch) {
+                assert_eq!(published, anchors[step.parent].root.0);
+                row.header.height = step.height;
+                row.header.kind = step.kind;
+                row.body.context.publication_plan = anchors[step.plan].root.0;
+                entry.check_publication(&row, &mut published)?;
+                let size = entry.anchor.map_or(0, <[u8]>::len);
+                assert_eq!(size, step.anchor_bytes);
+                assert_eq!(published, anchors[step.published].root.0);
+                charged += size;
+            }
+        }
+        assert_eq!(charged, 1008);
+        Ok(())
+    }
 }

@@ -9,13 +9,12 @@ import (
 	"os"
 	"path/filepath"
 
-	"github.com/metisl2/metis/internal/replay/settled"
-
 	"github.com/ethereum/go-ethereum/common"
 
 	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/jsonfile"
-	"github.com/metisl2/metis/internal/l1sync"
+	"github.com/metisl2/metis/internal/publication"
+	"github.com/metisl2/metis/internal/replay/settled"
 	metisnode "github.com/metisl2/metis/node"
 	"github.com/metisl2/metis/protocol"
 )
@@ -38,7 +37,7 @@ type replayCheckpoint struct {
 	Head       protocol.Head
 }
 
-func Finalized(ctx context.Context, out io.Writer, image *genesis.Image, dir, history, snapshot string, resume bool, settlements []l1sync.SettlementPublication, sources BlobSources) (err error) {
+func Finalized(ctx context.Context, out io.Writer, image *genesis.Image, dir, history, snapshot string, resume bool, settlements []publication.Settlement, sources BlobSources) (err error) {
 	if len(settlements) == 0 {
 		return errors.New("finalized publication evidence required")
 	}
@@ -98,15 +97,15 @@ func Finalized(ctx context.Context, out io.Writer, image *genesis.Image, dir, hi
 
 // Only Finalized has authenticated the complete publication prefix. A Safe
 // view, unavailable opening or saved cursor alone cannot establish a halt.
-func finalizedFailure(n *metisnode.Node, publication l1sync.SettlementPublication, cause error) error {
+func finalizedFailure(n *metisnode.Node, settlement publication.Settlement, cause error) error {
 	conflict, ok := errors.AsType[*settled.Conflict](cause)
 	if !ok {
 		return cause
 	}
 	raw, err := json.Marshal(struct {
 		Conflict    *settled.Conflict
-		Publication l1sync.SettlementPublication
-	}{conflict, publication})
+		Publication publication.Settlement
+	}{conflict, settlement})
 	if err != nil {
 		return errors.Join(cause, err)
 	}
@@ -115,7 +114,7 @@ func finalizedFailure(n *metisnode.Node, publication l1sync.SettlementPublicatio
 
 // The verified prefix can overlap a snapshot or a state rotation before
 // the saved cursor. Compare those identities even if the state roots agree.
-func checkFinalizedCheckpoints(n *metisnode.Node, settlements []l1sync.SettlementPublication) error {
+func checkFinalizedCheckpoints(n *metisnode.Node, settlements []publication.Settlement) error {
 	history := n.History()
 	trust, ok := history.StateCheckpointTrust()
 	if !ok {
@@ -123,15 +122,15 @@ func checkFinalizedCheckpoints(n *metisnode.Node, settlements []l1sync.Settlemen
 	}
 	base, _ := history.SnapshotHead()
 	through := history.StateAnchor().H
-	for _, publication := range settlements {
-		h := publication.Accepted.H
+	for _, settlement := range settlements {
+		h := settlement.Accepted.H
 		if h < base.H {
 			continue
 		}
 		if h > through {
 			break
 		}
-		original, err := history.ConflictingCheckpointID(h, publication.AcceptedID)
+		original, err := history.ConflictingCheckpointID(h, settlement.AcceptedID)
 		if err != nil {
 			return err
 		}
@@ -140,15 +139,15 @@ func checkFinalizedCheckpoints(n *metisnode.Node, settlements []l1sync.Settlemen
 		}
 		// A record verified for a different instance cannot establish
 		// a conflict against this checkpoint.
-		if err := publication.Accepted.CheckID(trust.Route, publication.AcceptedID); err != nil {
+		if err := settlement.Accepted.CheckID(trust.Route, settlement.AcceptedID); err != nil {
 			return fmt.Errorf("finalized record at H%d differs from checkpoint route: %w", h, err)
 		}
 		// Keep block and Outbox evidence for a state mismatch. Even if
 		// those openings are unavailable, the two IDs already conflict.
-		local, err := settled.Endpoint(n, publication)
+		local, err := settled.Endpoint(n, settlement)
 		conflict, ok := errors.AsType[*settled.Conflict](err)
 		if !ok {
-			conflict = &settled.Conflict{Height: h, PublishedBlockID: publication.Accepted.BlockID,
+			conflict = &settled.Conflict{Height: h, PublishedBlockID: settlement.Accepted.BlockID,
 				Reason: fmt.Sprintf("conflicting finalized AcceptedID at H%d", h)}
 			if err == nil {
 				conflict.InstalledHead, conflict.InstalledBlockID = &local, local.BlockID
@@ -156,7 +155,7 @@ func checkFinalizedCheckpoints(n *metisnode.Node, settlements []l1sync.Settlemen
 			err = errors.Join(err, conflict)
 		}
 		conflict.InstalledAcceptedID = original
-		return finalizedFailure(n, publication, err)
+		return finalizedFailure(n, settlement, err)
 	}
 	return nil
 }
@@ -165,7 +164,7 @@ func checkFinalizedCheckpoints(n *metisnode.Node, settlements []l1sync.Settlemen
 // always an Accepted endpoint, so it matches the end of one settlement and
 // never a Batch inside one. Heights installed past it are compared with the
 // accepted replay inputs again when the following settlement is replayed.
-func resumeReplay(n *metisnode.Node, path string, settlements []l1sync.SettlementPublication, seedSnapshot bool) ([]l1sync.SettlementPublication, uint64, error) {
+func resumeReplay(n *metisnode.Node, path string, settlements []publication.Settlement, seedSnapshot bool) ([]publication.Settlement, uint64, error) {
 	if err := checkFinalizedCheckpoints(n, settlements); err != nil {
 		return nil, 0, err
 	}
@@ -216,8 +215,12 @@ func resumeReplay(n *metisnode.Node, path string, settlements []l1sync.Settlemen
 // Accepted endpoint. The cursor moves only once every Batch is replayed and
 // the endpoint matches Accepted, so a run that stops between two Batches of a
 // settlement resumes from the previous settlement.
-func replayToCheckpoint(ctx context.Context, image *genesis.Image, n *metisnode.Node, history, checkpointPath string, settlement l1sync.SettlementPublication, sources BlobSources) (protocol.Head, *settled.Gap) {
-	head, gap := settled.Restore(ctx, image, n, history, settlement, sources.reader(ctx, image.SourceAuthority()))
+func replayToCheckpoint(ctx context.Context, image *genesis.Image, n *metisnode.Node, history, checkpointPath string, settlement publication.Settlement, sources BlobSources) (protocol.Head, *settled.Gap) {
+	recovery, err := settlement.Recovery()
+	if err != nil {
+		return protocol.Head{}, &settled.Gap{Height: settlement.Accepted.H, Cause: err}
+	}
+	head, gap := settled.Restore(ctx, image, n, history, settlement, recovery, sources.reader(ctx, image.SourceAuthority()))
 	if gap != nil {
 		return head, gap
 	}

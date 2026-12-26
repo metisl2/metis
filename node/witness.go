@@ -13,6 +13,7 @@ import (
 
 	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/execution"
+	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/l1source"
 	"github.com/metisl2/metis/protocol"
 	rolesigner "github.com/metisl2/metis/signer"
@@ -209,7 +210,9 @@ func (n *installer) storeNative(s state.BidState) error {
 			return err
 		}
 	}
-	proof, err := s.SnapshotProof(&roles)
+	// A Batch can start at any installed Head. Even a CL-only transition
+	// that never accessed Published must leave this path available.
+	proof, err := s.SnapshotProof(&roles, genesis.PublishedPath(n.image.NetworkInstanceID()))
 	if err != nil {
 		return err
 	}

@@ -8,12 +8,10 @@ import (
 	"io"
 	"time"
 
-	"github.com/metisl2/metis/internal/settlementview"
-
-	"github.com/metisl2/metis/chainview"
 	"github.com/metisl2/metis/da"
 	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/prepared"
+	"github.com/metisl2/metis/internal/settlementview"
 	metisnode "github.com/metisl2/metis/node"
 	"github.com/metisl2/metis/protocol"
 )
@@ -26,7 +24,7 @@ func Build(ctx context.Context, out io.Writer, db, dir, source, settlement strin
 	if err != nil {
 		return err
 	}
-	return metisnode.WithOfflineRecords(dir, img, func(records chainview.Records) error {
+	return metisnode.WithOfflineRecords(dir, img, func(records metisnode.OfflineRecords) error {
 		a, err := da.OpenArchive(db, false)
 		if err != nil {
 			return err
@@ -49,7 +47,7 @@ func Build(ctx context.Context, out io.Writer, db, dir, source, settlement strin
 			return errors.New("requested range is not committed")
 		}
 		readInstalled := func(_ context.Context, h uint64) ([]byte, error) { return records.InstalledRecord(h) }
-		policy := da.CollectionPolicy{Through: through, MaxWait: duration, Compress: compress, ReadInstalled: readInstalled}
+		policy := da.CollectionPolicy{Opening: records.PublishedOpening, Anchor: records.PublicationAnchor, Through: through, MaxWait: duration, Compress: compress, ReadInstalled: readInstalled}
 		for parent.H < through {
 			p, err := a.Collect(ctx, parent, target, schedule, policy, readInstalled)
 			if err != nil {

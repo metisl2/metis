@@ -206,6 +206,27 @@ func AuthenticatedReplayKey(h uint64) []byte {
 	return binary.BigEndian.AppendUint64([]byte(authenticatedReplayPrefix), h)
 }
 
+// CheckAcceptedReplays visits the offline dependencies in a prefix. A signer
+// retirement can skip individual duties but cannot vouch for those rows.
+func CheckAcceptedReplays(db ethdb.Iteratee, from, through uint64, check func(uint64) error) error {
+	rows := db.NewIterator([]byte(authenticatedReplayPrefix), binary.BigEndian.AppendUint64(nil, from))
+	defer rows.Release()
+	for rows.Next() {
+		key := rows.Key()
+		if len(key) != len(authenticatedReplayPrefix)+8 {
+			return errors.New("invalid Accepted replay key")
+		}
+		h := binary.BigEndian.Uint64(key[len(authenticatedReplayPrefix):])
+		if h > through {
+			break
+		}
+		if err := check(h); err != nil {
+			return err
+		}
+	}
+	return rows.Error()
+}
+
 const signatureReplayPrefix = "signature-replay/"
 
 const finalizedReplayPrefix = "finalized-replay-ref/"
@@ -410,21 +431,38 @@ func PruneWitnesses(db ethdb.KeyValueStore, from, to uint64, progress []byte) er
 	return db.SyncKeyValue()
 }
 
+const recordSourcePrefix = "record-source/"
+
 func ArchiveSourceKey(h uint64) []byte {
-	return binary.BigEndian.AppendUint64([]byte("record-source/"), h)
+	return binary.BigEndian.AppendUint64([]byte(recordSourcePrefix), h)
 }
 
 func ReadArchiveSource(db ethdb.KeyValueReader, h uint64) ([]byte, error) {
-	key := ArchiveSourceKey(h)
-	has, err := db.Has(key)
-	if err != nil || !has {
-		return nil, err
+	_, raw, err := ReadReferencedSource(db, h)
+	return raw, err
+}
+
+// ReadReferencedSource returns the actual parent/plan key alongside the
+// native History. An absent height reference does not imply INHERIT.
+func ReadReferencedSource(db ethdb.KeyValueReader, h uint64) ([]byte, []byte, error) {
+	ref, err := readOptional(db, ArchiveSourceKey(h))
+	if err != nil || ref == nil {
+		return nil, nil, err
 	}
-	ref, err := db.Get(key)
+	if len(ref) != len(replaySourcePrefix)+2*common.HashLength || string(ref[:len(replaySourcePrefix)]) != replaySourcePrefix {
+		return nil, nil, errors.New("invalid replay source reference")
+	}
+	raw, err := readOptional(db, ref)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return db.Get(ref)
+	if raw == nil {
+		return nil, nil, ErrPublishedSourceMissing
+	}
+	if len(raw) == 0 {
+		return nil, nil, errors.New("invalid replay source length")
+	}
+	return ref, raw, nil
 }
 
 func NativeSnapshotKey(root common.Hash) []byte { return append([]byte("native/"), root[:]...) }

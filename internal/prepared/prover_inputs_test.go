@@ -3,6 +3,7 @@ package prepared
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -12,7 +13,8 @@ import (
 	"time"
 
 	"github.com/metisl2/metis/da"
-
+	"github.com/metisl2/metis/genesis"
+	"github.com/metisl2/metis/internal/testda"
 	"github.com/metisl2/metis/protocol"
 )
 
@@ -34,7 +36,7 @@ func TestPreparedProverInputs(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = a.Close() }()
-	p, err := a.Collect(t.Context(), record.Open.Parent, da.SettlementTarget{}, schedule, da.CollectionPolicy{Through: 1, MaxWait: time.Minute}, func(context.Context, uint64) ([]byte, error) { return raw, nil })
+	p, err := a.Collect(t.Context(), record.Open.Parent, da.SettlementTarget{}, schedule, da.CollectionPolicy{Opening: testda.PublishedOpening, Through: 1, MaxWait: time.Minute}, func(context.Context, uint64) ([]byte, error) { return raw, nil })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -48,7 +50,11 @@ func TestPreparedProverInputs(t *testing.T) {
 		t.Fatal(err)
 	}
 	get := func(part, auth, span string, want int) []byte {
-		req := httptest.NewRequestWithContext(t.Context(), "GET", "/prover/batches/"+p.ID.Hex()+"/heights/1/"+part, nil)
+		path := part
+		if part != "published-opening" {
+			path = "heights/1/" + part
+		}
+		req := httptest.NewRequestWithContext(t.Context(), "GET", "/prover/batches/"+p.ID.Hex()+"/"+path, nil)
 		req.Header.Set("Authorization", auth)
 		req.Header.Set("Range", span)
 		w := httptest.NewRecorder()
@@ -60,6 +66,19 @@ func TestPreparedProverInputs(t *testing.T) {
 	}
 	get("signature", "", "", 401)
 	auth := "Bearer " + token
+	get("published-opening", "", "", 401)
+	get("published-opening", "Bearer wrong", "", 401)
+	var opening genesis.PublishedOpening
+	if err := json.Unmarshal(get("published-opening", auth, "", 200), &opening); err != nil {
+		t.Fatal(err)
+	}
+	if err := opening.Verify(p.Manifest.NetworkInstanceID, p.Parent.ConsensusRoot); err != nil {
+		t.Fatal(err)
+	}
+	public, err := json.Marshal(p)
+	if err != nil || bytes.Contains(public, []byte(opening.Proof.String())) || bytes.Contains(public, []byte("ParentPublishedAnchorRoot")) {
+		t.Fatal("private input in public Prepared", err)
+	}
 	replayRaw := get("replay", auth, "", 200)
 	if !bytes.Equal(get("replay", auth, "bytes=8-15", 206), replayRaw[8:16]) {
 		t.Fatal("incorrect resumed bytes")

@@ -250,7 +250,7 @@ func (f *requestHistory) checkProduction(manifest *genesis.Manifest, name string
 		}
 		signed = append(signed, step.Record)
 	}
-	m, blobs, err := da.BuildBatch(signed, img.Schedule)
+	m, blobs, err := da.BuildBatch(signed, img.Schedule, img.GenesisAnchorRoot(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -260,7 +260,7 @@ func (f *requestHistory) checkProduction(manifest *genesis.Manifest, name string
 		}
 		checkVector(t, "METIS_REENTRY_EXPORT", "da", "reentry.blob.gz", blobs[0][:])
 	}
-	recovered, err := da.RecoverBatch(m, blobs, img.Schedule)
+	recovered, err := da.RecoverBatch(m, blobs, img.Schedule, img.GenesisAnchorRoot())
 	if err != nil || len(recovered) != len(counts) {
 		t.Fatal("mixed recovery", err)
 	}
@@ -835,7 +835,7 @@ func TestValidatorVersionRecovery(t *testing.T) {
 	if err != nil || r.BuildContext().ProtocolVersion != 3 || r.BuildContext().Parent != reopened.head {
 		t.Fatal("successor failed to activate", err)
 	}
-	if _, _, err := da.BuildBatch([][]byte{raw, next}, img.Schedule); err == nil {
+	if _, _, err := da.BuildBatch([][]byte{raw, next}, img.Schedule, img.GenesisAnchorRoot(), nil); err == nil {
 		t.Fatal("mixed protocol versions in one batch")
 	}
 }
@@ -1004,9 +1004,7 @@ func TestValidatorIndexExhaustion(t *testing.T) {
 			t.Fatal(err)
 		}
 		n.head.ConsensusRoot = common.Hash(n.native.Tree.Root())
-		if err := n.publishInstalledView(); err != nil {
-			t.Fatal(err)
-		}
+		publishSyntheticParent(t, n)
 	}
 	// Pin the synthetic boundary in an installed parent before querying its successor.
 	f.selfBuild()

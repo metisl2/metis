@@ -3,6 +3,7 @@ package node
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -18,17 +19,18 @@ import (
 	"github.com/ethereum/go-ethereum/core/rawdb"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/ethereum/go-ethereum/ethdb/pebble"
 	"github.com/ethereum/go-ethereum/rlp"
 	"github.com/ethereum/go-ethereum/trie"
 	"github.com/ethereum/go-ethereum/trie/trienode"
 
-	"github.com/metisl2/metis/chainview"
 	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/da"
 	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/jsonfile"
 	"github.com/metisl2/metis/internal/testarchive"
 	"github.com/metisl2/metis/internal/testgenesis"
+	"github.com/metisl2/metis/l1source"
 	"github.com/metisl2/metis/l1source/checkpoint"
 	"github.com/metisl2/metis/protocol"
 	chainsnapshot "github.com/metisl2/metis/snapshot"
@@ -270,6 +272,101 @@ func TestFinalizedStateRotation(t *testing.T) {
 			t.Fatalf("rotation did not reach %s: %s: %v", stage, out, err)
 		}
 	}
+	t.Run("Recovered", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := os.CopyFS(dir, os.DirFS(filepath.Join(work, "recovered"))); err != nil {
+			t.Fatal(err)
+		}
+		for _, step := range []struct {
+			stage  string
+			anchor uint64
+		}{{"state-prepared", 0}, {"state-published", 2}, {publishedTip, 5}} {
+			crash(t, dir, step.stage)
+			n, err := OpenNode(dir, img)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if n.StateAnchor().H != step.anchor || n.Head().H != 5 || n.Halted() {
+				t.Fatalf("failed to recover H%d after %s", step.anchor, step.stage)
+			}
+			a, err := n.Records().InstalledReplay(1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			b, err := n.Records().InstalledReplay(2)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rootA, rootB := a.BuildContext().PublicationPlan, b.BuildContext().PublicationPlan
+			if rootA == rootB || n.source.parentRoot != rootB || n.source.applied != rootA {
+				t.Fatal("lost H5 Published or Applied after", step.stage)
+			}
+			if step.anchor == 2 && (n.base.Source.parentRoot != rootA || n.base.Source.applied != img.GenesisAnchorRoot()) {
+				t.Fatal("CL-only candidate replaced the H2 publication")
+			}
+			if step.anchor == 5 && (n.base.Source.parentRoot != rootB || n.base.Source.applied != rootA) {
+				t.Fatal("H5 did not inherit H4's Published and Applied")
+			}
+			if err := n.Close(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for _, field := range []string{"Published", "Applied", "Origin", "Accepted", "Evidence", "Commit"} {
+			t.Run(field, func(t *testing.T) {
+				damaged := t.TempDir()
+				if err := os.CopyFS(damaged, os.DirFS(dir)); err != nil {
+					t.Fatal(err)
+				}
+				db, err := pebble.New(filepath.Join(damaged, "genesis", "cl"), 16, 16, "", false)
+				if err != nil {
+					t.Fatal(err)
+				}
+				g, err := readStateGeneration(db)
+				if err != nil || g.Checkpoint == nil {
+					t.Fatal("missing local generation", err)
+				}
+				c := g.Checkpoint
+				switch field {
+				case "Published":
+					c.Published = c.Applied
+				case "Applied":
+					c.Applied = c.Published
+				case "Origin":
+					c.OriginStorageRoot[0] ^= 1
+				case "Accepted":
+					c.Trust.AcceptedID[0] ^= 1
+				case "Commit":
+					// H2 is an Accepted endpoint below the current state
+					// generation. A damaged index must not establish a fork.
+					if err := db.Put(storage.CommitKey(2), common.Hash{123}.Bytes()); err != nil {
+						t.Fatal(err)
+					}
+				case "Evidence":
+					ref, err := db.Get(recoveredHeightKey(2))
+					if err != nil {
+						t.Fatal(err)
+					}
+					ref[len(ref)-1] ^= 1
+					if err := db.Put(recoveredHeightKey(2), ref); err != nil {
+						t.Fatal(err)
+					}
+				}
+				data, err := json.Marshal(g)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := errors.Join(db.Put([]byte(stateGenerationKey), data), db.Close()); err != nil {
+					t.Fatal(err)
+				}
+				if opened, err := OpenNode(damaged, img); err == nil {
+					_ = opened.Close()
+					t.Fatal("reopened with invalid checkpoint", field)
+				} else if field == "Commit" && !strings.Contains(err.Error(), "installed replay header differs from commit") {
+					t.Fatal("misclassified retained commit damage", err)
+				}
+			})
+		}
+	})
 	t.Run("imported history", func(t *testing.T) {
 		snap, err := jsonfile.Read[chainsnapshot.Snapshot](filepath.Join(run, "snapshot.json"))
 		if err != nil {
@@ -282,6 +379,28 @@ func TestFinalizedStateRotation(t *testing.T) {
 		n, err := OpenNode(dir, img)
 		if err != nil {
 			t.Fatal(err)
+		}
+		// H3 and H4 are distinct UPDATE obligations against the imported
+		// Published. The successful H3 delivery cannot supply a missing H4.
+		incomplete := t.TempDir()
+		if err := os.CopyFS(incomplete, os.DirFS(archive)); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(filepath.Join(incomplete, "4.history.json")); err != nil {
+			t.Fatal(err)
+		}
+		if err := n.ReplayDirectory(t.Context(), incomplete, tip.Height, nil); !errors.Is(err, storage.ErrPublishedSourceMissing) ||
+			n.Head().H != 3 || n.Halted() {
+			t.Fatalf("expected a retryable H4 source gap at H%d: %v", n.Head().H, err)
+		}
+		// A later History window can reach this CL-only endpoint after EL
+		// state has rotated past the imported snapshot. Its Applied root
+		// still comes from the snapshot, independently of the new checkpoint.
+		mid := n.CurrentArchiveCursor()
+		domains := [2]string{"a", "b"}
+		archives := [2]VerifiedArchive{{NativeDomain: "a", Cursor: mid}, {NativeDomain: "b", Cursor: mid}}
+		if err := n.checkHistoryArchives(mid.Head, domains, archives); err != nil {
+			t.Fatal("archive before state rotation", err)
 		}
 		if err := n.ReplayDirectory(t.Context(), archive, tip.Height, nil); err != nil {
 			t.Fatal(err)
@@ -298,6 +417,36 @@ func TestFinalizedStateRotation(t *testing.T) {
 			t.Fatal(err)
 		}
 		crash(t, dir, publishedTip)
+		unrelated, err := os.ReadFile(filepath.Join(archive, "1.history.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for name, proof := range map[string][]byte{"empty History": []byte("{}"), "wrong History": unrelated} {
+			t.Run(name, func(t *testing.T) {
+				damaged := t.TempDir()
+				if err := os.CopyFS(damaged, os.DirFS(dir)); err != nil {
+					t.Fatal(err)
+				}
+				db, err := pebble.New(filepath.Join(damaged, "genesis", "cl"), 16, 16, "", false)
+				if err != nil {
+					t.Fatal(err)
+				}
+				key, _, err := storage.ReadReferencedSource(db, first)
+				if err != nil || key == nil {
+					_ = db.Close()
+					t.Fatal("missing retained UPDATE", err)
+				}
+				if err := errors.Join(db.Put(key, proof), db.Close()); err != nil {
+					t.Fatal(err)
+				}
+				if opened, err := OpenNode(damaged, img); err == nil {
+					_ = opened.Close()
+					t.Fatal("reopened with a damaged native UPDATE proof")
+				} else if !strings.Contains(err.Error(), "state checkpoint native UPDATE H3") || errors.Is(err, l1source.ErrFinalityConflict) {
+					t.Fatal("misclassified local proof damage", err)
+				}
+			})
+		}
 		n, err = OpenNode(dir, img)
 		if err != nil {
 			t.Fatal(err)
@@ -305,6 +454,31 @@ func TestFinalizedStateRotation(t *testing.T) {
 		defer func() { _ = n.Close() }()
 		if n.Records().FirstRecord() != first || n.StateAnchor().H != tip.Height {
 			t.Fatal("lost imported boundary or rotated state")
+		}
+		if err := n.checkHistoryArchives(mid.Head, domains, archives); err != nil {
+			t.Fatal("lost Applied for a CL-only archive after state rotation", err)
+		}
+		for _, field := range []string{"Applied", "OriginStorageRoot"} {
+			bad := archives
+			for i := range bad {
+				if field == "Applied" {
+					bad[i].Cursor.Applied[0] ^= 1
+				} else {
+					bad[i].Cursor.OriginStorageRoot[0] ^= 1
+				}
+			}
+			if err := n.checkHistoryArchives(mid.Head, domains, bad); err == nil {
+				t.Fatal("accepted two matching archives with an incorrect", field)
+			}
+		}
+		later := trust
+		later.AcceptedID = tip.AcceptedID
+		external, err := n.ExportSnapshot(t.Context(), later, base.Registration, tipEvidence, nil)
+		if err != nil || len(external.Sources) != 2 {
+			t.Fatal("lost original source chain during state rotation", err)
+		}
+		if err := InstallSnapshot(t.TempDir(), img, external, later); err != nil {
+			t.Fatal("independent import of the re-exported snapshot", err)
 		}
 		for h := first; h <= tip.Height; h++ {
 			got, err := n.ExportArchive(t.Context(), h)
@@ -411,10 +585,11 @@ func TestFinalizedStateRotation(t *testing.T) {
 func checkRotatedBatch(t *testing.T, work, dir string, img *genesis.Image, parent protocol.Head) {
 	t.Helper()
 	inputs, err := jsonfile.Read[struct {
-		Target   da.SettlementTarget
-		Prepared []da.Prepared
+		Target            da.SettlementTarget
+		Prepared          []da.Prepared
+		PublishedOpenings []genesis.PublishedOpening
 	}](filepath.Join(work, "next.inputs.json"))
-	if err != nil || len(inputs.Prepared) != 1 || inputs.Prepared[0].Parent != parent {
+	if err != nil || len(inputs.Prepared) != 1 || len(inputs.PublishedOpenings) != 1 || inputs.Prepared[0].Parent != parent {
 		t.Fatal("expected the producer's batch at the historical checkpoint", err)
 	}
 	want := inputs.Prepared[0]
@@ -427,7 +602,7 @@ func checkRotatedBatch(t *testing.T, work, dir string, img *genesis.Image, paren
 		t.Fatal(err)
 	}
 	defer func() { _ = a.Close() }()
-	err = WithOfflineRecords(dir, img, func(records chainview.Records) error {
+	err = WithOfflineRecords(dir, img, func(records OfflineRecords) error {
 		base, err := records.InstalledHeadAt(parent.H)
 		if err != nil {
 			return err
@@ -436,13 +611,17 @@ func checkRotatedBatch(t *testing.T, work, dir string, img *genesis.Image, paren
 			return errors.New("offline checkpoint differs from the pre-rotation head")
 		}
 		load := func(_ context.Context, h uint64) ([]byte, error) { return records.InstalledRecord(h) }
-		policy := da.CollectionPolicy{Through: want.Manifest.EndHeight, MaxWait: time.Minute, Compress: true, ReadInstalled: load}
+		policy := da.CollectionPolicy{Opening: records.PublishedOpening, Anchor: records.PublicationAnchor, Through: want.Manifest.EndHeight, MaxWait: time.Minute, Compress: true, ReadInstalled: load}
 		got, err := a.Collect(t.Context(), base, inputs.Target, img.Schedule, policy, load)
 		if err != nil {
 			return err
 		}
 		if got.Parent != want.Parent || got.Manifest != want.Manifest || got.ID != want.ID || !slices.Equal(got.BlobVersionedHashes, want.BlobVersionedHashes) {
 			return fmt.Errorf("rotated batch %s differs from producer batch %s", got.ID, want.ID)
+		}
+		opening, err := a.PreparedOpening(got.ID)
+		if err != nil || !reflect.DeepEqual(opening, inputs.PublishedOpenings[0]) {
+			return errors.Join(err, errors.New("rotated Published opening differs from producer"))
 		}
 		for i := range got.BlobVersionedHashes {
 			blob, err := a.Blob(got.ID, uint32(i))

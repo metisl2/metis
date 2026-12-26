@@ -4,7 +4,7 @@ use alloy_primitives::B256;
 use anyhow::{Context, Result, ensure};
 use metis_da_blob::{
     BLOB_BYTES,
-    manifest::{BatchManifest, MAX_BATCH_BYTES},
+    manifest::{BatchManifest, MAX_BATCH_BYTES, PublishedOpening},
     settlement::RangeCommitments,
 };
 use metis_protocol::ReplaySchedule;
@@ -36,6 +36,7 @@ struct Head {
 #[serde(rename_all = "PascalCase")]
 struct Inputs {
     prepared: Vec<Prepared>,
+    published_openings: Vec<PublishedOpening>,
     parent: Head,
     post: Head,
     range: B256,
@@ -56,7 +57,8 @@ fn main() -> Result<()> {
     let last = &manifests[manifests.len() - 1];
     let schedule = ReplaySchedule::client(range.network);
     ensure!(
-        data.parent.height.checked_add(1) == Some(first.start_height)
+        data.published_openings.len() == manifests.len()
+            && data.parent.height.checked_add(1) == Some(first.start_height)
             && data.parent.block == first.parent_block_id
             && data.post.height == last.end_height
             && data.post.block == last.last_block_id
@@ -72,7 +74,7 @@ fn main() -> Result<()> {
     // height limit that could exclude a valid large single Batch.
     let mut file = File::open(blobs)?;
     let mut bytes = Vec::new();
-    for p in &data.prepared {
+    for (p, opening) in data.prepared.iter().zip(&data.published_openings) {
         bytes.resize(p.manifest.blob_count()? * BLOB_BYTES, 0);
         file.read_exact(&mut bytes)
             .context("incomplete Blob archive")?;
@@ -81,6 +83,7 @@ fn main() -> Result<()> {
                 schedule,
                 p.id,
                 (&p.blob_versioned_hashes, bytes.as_chunks::<BLOB_BYTES>().0),
+                opening,
                 MAX_BATCH_BYTES,
                 |_| Ok(()),
             )

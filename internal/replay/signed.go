@@ -56,29 +56,12 @@ func Signed(ctx context.Context, image *genesis.Image, dir, records, history str
 	if through < n.Head().H {
 		return protocol.Head{}, errors.New("selected height precedes installed head")
 	}
-	base := n.Records().GenesisHead().H
-	if head, ok := n.SnapshotHead(); ok {
-		base = head.H
+	supplement := history
+	if supplement == "" {
+		supplement = records
 	}
-	for h := base; h < n.Head().H; {
-		h++
-		if err := ctx.Err(); err != nil {
-			return protocol.Head{}, err
-		}
-		raw, err := disk.ReadFile(fmt.Sprintf("%d.ssz", h))
-		if err != nil {
-			return protocol.Head{}, err
-		}
-		record, err := protocol.DecodeRecord(raw)
-		if err != nil {
-			return protocol.Head{}, err
-		}
-		if record.Header.Height != h {
-			return protocol.Head{}, fmt.Errorf("archive returned height %d for %d", record.Header.Height, h)
-		}
-		if err := n.Import(ctx, raw); err != nil {
-			return protocol.Head{}, fmt.Errorf("installed prefix at height %d: %w", h, err)
-		}
+	if err := checkSignedPrefix(ctx, n, disk, supplement); err != nil {
+		return protocol.Head{}, err
 	}
 	if err := n.ReplayArchive(ctx, through, nil, func(h uint64) (storage.ReplayBundle, error) {
 		if err := ctx.Err(); err != nil {
@@ -93,4 +76,34 @@ func Signed(ctx context.Context, image *genesis.Image, dir, records, history str
 		return protocol.Head{}, errors.New("replay differs from selected final head")
 	}
 	return head, nil
+}
+
+// Reopen the original signed prefix, including all overlaps after the import
+// base. State rotation does not move this boundary.
+func checkSignedPrefix(ctx context.Context, n *node.Node, disk *os.Root, history string) error {
+	for h := n.Records().HistoryBaseHeight(); h < n.Head().H; {
+		h++
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		raw, err := disk.ReadFile(fmt.Sprintf("%d.ssz", h))
+		if err != nil {
+			return err
+		}
+		record, err := protocol.DecodeRecord(raw)
+		if err != nil {
+			return err
+		}
+		if record.Header.Height != h {
+			return fmt.Errorf("archive returned height %d for %d", record.Header.Height, h)
+		}
+		input, err := record.ReplayInputs()
+		if err != nil {
+			return err
+		}
+		if err := importSignedReplay(ctx, n, history, raw, &input); err != nil {
+			return fmt.Errorf("installed prefix at height %d: %w", h, err)
+		}
+	}
+	return nil
 }

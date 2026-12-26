@@ -10,8 +10,6 @@ import (
 	"os"
 	"path/filepath"
 
-	"github.com/metisl2/metis/internal/replay/settled"
-
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/crypto/kzg4844"
 
@@ -19,6 +17,7 @@ import (
 	"github.com/metisl2/metis/da"
 	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/jsonfile"
+	"github.com/metisl2/metis/internal/replay/settled"
 	metisnode "github.com/metisl2/metis/node"
 	"github.com/metisl2/metis/protocol"
 )
@@ -29,18 +28,31 @@ func SignedBatch(ctx context.Context, out io.Writer, img *genesis.Image, dir, hi
 	if dir == "" {
 		return errors.New("datadir required")
 	}
-	m, records, err := readBatch(path, img.Schedule)
+	m, err := jsonfile.Strict[da.BatchManifest](filepath.Join(path, "manifest.json"))
 	if err != nil {
 		return errors.Join(ErrCandidate, err)
-	}
-	if signed == "" {
-		return errors.Join(ErrCandidate, errors.New("SIGNATURE_AUTH_PENDING: independent signed records are required"))
 	}
 	stage, err := newReplayWorkspace(ctx, dir, img, resume, "")
 	if err != nil {
 		return err
 	}
 	defer func() { err = errors.Join(err, stage.close()) }()
+	if m.StartHeight == 0 {
+		return errors.Join(ErrCandidate, errors.New("invalid Batch start height"))
+	}
+	parent, err := stage.node.History().InstalledPublication(m.StartHeight - 1)
+	if err != nil || parent == nil || parent.Head.BlockID != m.ParentBlockID {
+		return errors.Join(ErrCandidate, err, errors.New("unavailable or mismatched signed Batch parent"))
+	}
+	records, err := readBatch(path, m, img.Schedule, parent.AnchorRoot)
+	if err != nil {
+		return errors.Join(ErrCandidate, err)
+	}
+	// Report a bad carrier and its retry index before requesting the
+	// independent signatures of a successfully decoded Batch.
+	if signed == "" {
+		return errors.Join(ErrCandidate, errors.New("SIGNATURE_AUTH_PENDING: independent signed records are required"))
+	}
 	var output bytes.Buffer
 	if err := installRecords(ctx, stage.node, history, signed, m, records, &output); err != nil {
 		return err
@@ -60,12 +72,8 @@ func installRecords(ctx context.Context, n *metisnode.Node, history, signed stri
 	for i := range records {
 		h := m.StartHeight + uint64(i)
 		raw, err := readSignedReplay(signed, h, records[i])
-
-		if err == nil && h > n.Head().H {
-			err = settled.StageHistory(n, history, &records[i])
-		}
 		if err == nil {
-			err = n.Import(ctx, raw)
+			err = importSignedReplay(ctx, n, history, raw, &records[i])
 		}
 		if err != nil {
 			var ioErr *os.PathError
@@ -87,6 +95,30 @@ func installRecords(ctx context.Context, n *metisnode.Node, history, signed stri
 		}
 	}
 	return nil
+}
+
+func importSignedReplay(ctx context.Context, n *metisnode.Node, history string, raw []byte, input *protocol.ReplayRecord) error {
+	h := input.Header.Height
+	if h <= n.Head().H {
+		// Preserve the native signed conflict check even when the accompanying
+		// source is missing. An overlap never stages a new active candidate.
+		if err := n.Import(ctx, raw); err != nil {
+			return err
+		}
+		src, err := settled.ReadHistory(history, h)
+		if err != nil {
+			return err
+		}
+		return n.ValidateReplayHistory(input, src)
+	}
+	src, err := settled.ReadHistory(history, h)
+	if err != nil {
+		return err
+	}
+	if err := n.StageReplayHistory(src, input); err != nil {
+		return err
+	}
+	return n.Import(ctx, raw)
 }
 
 func readSignedReplay(dir string, height uint64, expected protocol.ReplayRecord) ([]byte, error) {
@@ -115,49 +147,29 @@ func readSignedReplay(dir string, height uint64, expected protocol.ReplayRecord)
 	return raw, nil
 }
 
-func readBatch(path string, schedule protocol.Schedule) (da.BatchManifest, []protocol.ReplayRecord, error) {
-	var m da.BatchManifest
-	manifestFile, err := os.Open(filepath.Join(path, "manifest.json")) // #nosec G304 -- operator-selected retrieval directory.
-	if err != nil {
-		return da.BatchManifest{}, nil, err
-	}
-	defer func() { _ = manifestFile.Close() }()
-	decoder := json.NewDecoder(manifestFile)
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&m); err != nil {
-		return da.BatchManifest{}, nil, err
-	}
-	if err := decoder.Decode(new(json.RawMessage)); err != io.EOF {
-		return da.BatchManifest{}, nil, errors.New("trailing manifest data")
-	}
+func readBatch(path string, m da.BatchManifest, schedule protocol.Schedule, published common.Hash) ([]protocol.ReplayRecord, error) {
 	count := m.BlobCount()
 	if count == 0 {
-		return da.BatchManifest{}, nil, errors.New("invalid blob count")
+		return nil, errors.New("invalid blob count")
 	}
 	blobs := make([]kzg4844.Blob, count)
 	hashes, indexErr := jsonfile.Read[[]common.Hash](filepath.Join(path, "blob-hashes.json"))
 	if indexErr != nil && !errors.Is(indexErr, os.ErrNotExist) {
-		return da.BatchManifest{}, nil, indexErr
+		return nil, indexErr
 	}
 	for i := range blobs {
 		path := filepath.Join(path, fmt.Sprintf("%d.blob", i))
 		b, err := os.ReadFile(path) // #nosec G304 -- caller-selected retrieval directory.
 		if err != nil {
-			return da.BatchManifest{}, nil, &da.BlobError{Index: i, Err: err}
+			return nil, &da.BlobError{Index: i, Err: err}
 		}
 		if len(b) != len(blobs[i]) {
-			return da.BatchManifest{}, nil, &da.BlobError{Index: i, Err: da.ErrBlobMismatch}
+			return nil, &da.BlobError{Index: i, Err: da.ErrBlobMismatch}
 		}
 		copy(blobs[i][:], b)
 	}
-	var records []protocol.ReplayRecord
 	if indexErr == nil {
-		records, err = da.RecoverIndexedBatch(m, blobs, hashes, schedule)
-	} else {
-		records, err = da.RecoverBatch(m, blobs, schedule)
+		return da.RecoverIndexedBatch(m, blobs, hashes, schedule, published)
 	}
-	if err != nil {
-		return da.BatchManifest{}, nil, err
-	}
-	return m, records, nil
+	return da.RecoverBatch(m, blobs, schedule, published)
 }

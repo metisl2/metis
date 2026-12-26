@@ -1,7 +1,7 @@
 //! Two ordered blobs carrying a complete Proven Replay batch.
 use super::{
     BLOB_BYTES, CAPACITY,
-    manifest::{BatchManifest, MAX_BATCH_BYTES},
+    manifest::{BatchManifest, MAX_BATCH_BYTES, PublishedOpening},
 };
 use alloy_primitives::{B256, Keccak256};
 use anyhow::{Result, ensure};
@@ -14,6 +14,7 @@ pub fn public_values(
     schedule: metis_protocol::ReplaySchedule<'_>,
     context: &[u8],
     manifest: &BatchManifest,
+    opening: &PublishedOpening,
     blobs: &[[u8; BLOB_BYTES]; 2],
 ) -> Result<Vec<u8>> {
     ensure!(context.len() == CONTEXT_BYTES, "invalid pair context");
@@ -36,6 +37,7 @@ pub fn public_values(
         schedule,
         B256::from_slice(&context[64..96]),
         (&hashes, blobs),
+        opening,
         MAX_BATCH_BYTES,
         |record| {
             let bytes = record.as_ssz_bytes();

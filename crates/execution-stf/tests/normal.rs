@@ -102,10 +102,37 @@ fn exported_snapshot_batches() -> Result<()> {
         let h = state.head.h;
         let el = if h < 4 { 1 } else { 4 };
         let signed = ReplayRecord::decode_canonical(&std::fs::read(run.join(format!("{h}.ssz")))?)?;
+        // Recover the approved parent only from its signed NORMALs.
+        // A pending CL-only candidate is not yet the Published anchor.
+        let mut published = metis_protocol::l1::authenticate(&authority, &evidence)?;
+        let mut pending = None;
+        for n in 1..=h {
+            let path = run.join(format!("{n}.history.json"));
+            if path.try_exists()? {
+                let source = serde_json::from_slice(&std::fs::read(path)?)?;
+                pending = Some(metis_protocol::l1::successor(
+                    &authority, &published, &source,
+                )?);
+            }
+            let record =
+                ReplayRecord::decode_canonical(&std::fs::read(run.join(format!("{n}.ssz")))?)?;
+            if record.header.kind == 1
+                && record.body.context.publication_plan
+                    != published.value_root(&authority, state.published_auth_version)?
+            {
+                published = pending
+                    .take()
+                    .context("missing authenticated parent UPDATE")?;
+                assert_eq!(
+                    record.body.context.publication_plan,
+                    published.value_root(&authority, state.published_auth_version)?
+                );
+            }
+        }
         let opening = replay::ParentOpening {
             consensus: signed.header.clone(),
             execution: decode_exact(&std::fs::read(run.join(format!("{el}.header.rlp")))?)?,
-            published: metis_protocol::l1::authenticate(&authority, &evidence)?,
+            published,
         };
         replay::StateParent::from_approved(schedule, state, opening)
     };
@@ -127,6 +154,10 @@ fn exported_snapshot_batches() -> Result<()> {
     let mut lines = BufReader::new(std::fs::File::open(run.join("both.jsonl"))?).lines();
     let mut facts = HistoryFacts::default();
     let batches = inputs["Prepared"].as_array().unwrap();
+    assert_eq!(
+        inputs["PublishedOpenings"].as_array().unwrap().len(),
+        batches.len()
+    );
     assert_eq!(batches.len(), 2);
     for (i, p) in batches.iter().enumerate() {
         let m = &p["Manifest"];
@@ -141,6 +172,7 @@ fn exported_snapshot_batches() -> Result<()> {
             schedule,
             serde_json::from_value(p["ID"].clone())?,
             (&hashes, blobs),
+            &serde_json::from_value(inputs["PublishedOpenings"][i].clone())?,
             metis_da_blob::manifest::MAX_BATCH_BYTES,
             |record| {
                 recovered.push(record.as_ssz_bytes());
@@ -2899,6 +2931,10 @@ fn maximum_recovery_settlement() -> Result<()> {
             manifests,
             hashes,
         } = check_accepted_range(&fixture, &name, &data, &initial, &route, chain_id, &plan)?;
+        assert_eq!(
+            data["PublishedOpenings"].as_array().unwrap().len(),
+            manifests.len()
+        );
         let [batch] = manifests.as_slice() else {
             anyhow::bail!("expected single recovery batch")
         };
@@ -2930,6 +2966,7 @@ fn maximum_recovery_settlement() -> Result<()> {
             schedule,
             batch.id(),
             (&hashes[0], blobs),
+            &serde_json::from_value(data["PublishedOpenings"][0].clone())?,
             MAX_BATCH_BYTES,
             |inputs| {
                 use metis_protocol::normal::ReplayRecord;
@@ -3071,6 +3108,10 @@ fn check_capacity(history: Fixture, ranges: &[(&str, &[usize])]) -> Result<()> {
         ensure!(tail.is_empty(), "incomplete blob");
         let schedule = public.witness_schedule(identity.protocol_version, &plan)?;
         let mut union = HistoryFacts::default();
+        assert_eq!(
+            data["PublishedOpenings"].as_array().unwrap().len(),
+            manifests.len()
+        );
         for (i, (m, ordered)) in manifests.iter().zip(hashes).enumerate() {
             assert_eq!(m.start_height, range.head().h + 1);
             assert_eq!(range.head(), &common_head(&data["Prepared"][i]["Parent"])?);
@@ -3088,6 +3129,7 @@ fn check_capacity(history: Fixture, ranges: &[(&str, &[usize])]) -> Result<()> {
                 schedule,
                 m.id(),
                 (&ordered, current),
+                &serde_json::from_value(data["PublishedOpenings"][i].clone())?,
                 metis_da_blob::manifest::MAX_BATCH_BYTES,
                 |record| {
                     use metis_protocol::normal::ReplayRecord;
@@ -3283,7 +3325,7 @@ fn source_replay(sample: &str, fees: Option<&serde_json::Value>) -> Result<()> {
                 &witness,
                 &header,
                 &[],
-                Some(&json("2.history.json")?),
+                Some(&json(&format!("{h}.history.json"))?),
             )?;
             assert_eq!(next.block, public);
             let resumed = cold.seal_shard()?;

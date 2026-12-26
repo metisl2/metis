@@ -45,7 +45,10 @@ const follow = mode === "follow";
 const audit = mode === "audit";
 const consume = mode === "consume-accepted";
 const settlementRun =
-  audit || follow || consume || mode === "settlement-first" || mode === "settlement-next";
+  audit ||
+  follow ||
+  consume ||
+  ["settlement-first", "settlement-next", "settlement-rotation"].includes(mode);
 const resume = mode === "recover-window";
 if (mode !== undefined && !settlementRun && !resume && mode !== "capture-window") {
   throw new Error("unsupported checkpoint mode: " + mode);

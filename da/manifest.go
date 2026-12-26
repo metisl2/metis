@@ -15,6 +15,7 @@ import (
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/crypto/kzg4844"
 
+	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/protocol"
 )
 
@@ -128,7 +129,7 @@ func appendReplayHash(prior, record common.Hash) common.Hash {
 }
 
 // BuildBatch seals installed records in independent NONE segments.
-func BuildBatch(records [][]byte, schedule protocol.Schedule) (BatchManifest, []kzg4844.Blob, error) {
+func BuildBatch(records [][]byte, schedule protocol.Schedule, published common.Hash, anchor func(common.Hash) ([]byte, error)) (BatchManifest, []kzg4844.Blob, error) {
 	if len(records) == 0 || uint64(len(records)) > maxBatchHeights {
 		return BatchManifest{}, nil, errors.New("invalid batch height range")
 	}
@@ -143,14 +144,11 @@ func BuildBatch(records [][]byte, schedule protocol.Schedule) (BatchManifest, []
 		if err != nil {
 			return BatchManifest{}, nil, err
 		}
-		inputs, err := r.ReplayInputs()
+		inputs, err := checkedBatchInputs(r, schedule)
 		if err != nil {
 			return BatchManifest{}, nil, err
 		}
 		c := inputs.BuildContext()
-		if err := schedule.CheckProduction(c, inputs.Attempt()); err != nil {
-			return BatchManifest{}, nil, err
-		}
 		if i == 0 {
 			version = c.ProtocolVersion
 			span := uint64(len(records)) - 1
@@ -162,9 +160,6 @@ func BuildBatch(records [][]byte, schedule protocol.Schedule) (BatchManifest, []
 		if c.ProtocolVersion != version {
 			return BatchManifest{}, nil, errors.New("mixed batch versions")
 		}
-		if err := validateReplayContext(&inputs); err != nil {
-			return BatchManifest{}, nil, err
-		}
 		auth, err := compactObligations(&inputs, previous)
 		if err != nil {
 			return BatchManifest{}, nil, err
@@ -173,7 +168,8 @@ func BuildBatch(records [][]byte, schedule protocol.Schedule) (BatchManifest, []
 		if err != nil {
 			return BatchManifest{}, nil, err
 		}
-		expanded += size + segmentRecordExtentBytes + inputs.SizeSSZ()
+		entry, anchorBytes, next := replayEntrySize(&inputs, published)
+		expanded += size + entry
 		if expanded > MaxBatchBytes {
 			return BatchManifest{}, nil, errors.New("batch expanded byte budget exceeded")
 		}
@@ -184,11 +180,30 @@ func BuildBatch(records [][]byte, schedule protocol.Schedule) (BatchManifest, []
 		if err != nil {
 			return BatchManifest{}, nil, err
 		}
+		var rawAnchor []byte
+		if anchorBytes != 0 {
+			rawAnchor, err = readAnchor(c.PublicationPlan, anchor)
+			if err != nil {
+				return BatchManifest{}, nil, err
+			}
+		}
 		maps.Copy(keys, added)
-		stream = appendRecordSegment(stream, &inputs)
+		stream = appendRecordSegment(stream, &inputs, rawAnchor)
+		published = next
 	}
 	m, blobs, _, err := packManifest(m, stream, keys)
 	return m, blobs, err
+}
+
+func checkedBatchInputs(r *protocol.Record, schedule protocol.Schedule) (protocol.ReplayRecord, error) {
+	inputs, err := r.ReplayInputs()
+	if err != nil {
+		return protocol.ReplayRecord{}, err
+	}
+	if err := schedule.CheckProduction(inputs.BuildContext(), inputs.Attempt()); err != nil {
+		return protocol.ReplayRecord{}, err
+	}
+	return inputs, validateReplayContext(&inputs)
 }
 
 func beginReplay(network common.Hash, version protocol.ProtocolVersion, start, end uint64, parent common.Hash, execution uint64) BatchManifest {
@@ -419,8 +434,8 @@ func (e *BlobError) Unwrap() error { return e.Err }
 
 func validateReplayContext(r *protocol.ReplayRecord) error {
 	h := r.Header
-	if r.BuildContext().Height != h.Height || r.BuildContext().NetworkInstanceID != h.NetworkInstanceID || r.BuildContext().Parent.BlockID != h.ParentID {
-		return errors.New("record context differs from batch header")
+	if err := r.CheckIdentity(h.Height); err != nil {
+		return err
 	}
 	if err := checkReplayTime(r); err != nil {
 		return err
@@ -448,22 +463,22 @@ func checkReplayTime(r *protocol.ReplayRecord) error {
 
 // RecoverBatch validates all carrier positions and the complete replay history before
 // returning any records. The caller authenticates the expected Manifest and parent.
-func RecoverBatch(m BatchManifest, blobs []kzg4844.Blob, schedule protocol.Schedule) ([]protocol.ReplayRecord, error) {
-	records, _, err := RecoverBatchWithKeys(m, blobs, nil, schedule)
-	return records, err
+func RecoverBatch(m BatchManifest, blobs []kzg4844.Blob, schedule protocol.Schedule, published common.Hash) ([]protocol.ReplayRecord, error) {
+	records, _, err := RecoverBatchWithKeys(m, blobs, nil, schedule, published)
+	return canonicalRecords(records), err
 }
 
 // RecoverIndexedBatch verifies a detached Blob index and identifies which Blob
 // to replace when retrieved bytes disagree with the index.
-func RecoverIndexedBatch(m BatchManifest, blobs []kzg4844.Blob, expected []common.Hash, schedule protocol.Schedule) ([]protocol.ReplayRecord, error) {
+func RecoverIndexedBatch(m BatchManifest, blobs []kzg4844.Blob, expected []common.Hash, schedule protocol.Schedule, published common.Hash) ([]protocol.ReplayRecord, error) {
 	if expected == nil {
 		return nil, errors.New("missing detached blob index")
 	}
-	records, _, err := RecoverBatchWithKeys(m, blobs, expected, schedule)
-	return records, err
+	records, _, err := RecoverBatchWithKeys(m, blobs, expected, schedule, published)
+	return canonicalRecords(records), err
 }
 
-func RecoverBatchWithKeys(m BatchManifest, blobs []kzg4844.Blob, expected []common.Hash, schedule protocol.Schedule) ([]protocol.ReplayRecord, PublicKeyDictionary, error) {
+func RecoverBatchWithKeys(m BatchManifest, blobs []kzg4844.Blob, expected []common.Hash, schedule protocol.Schedule, published common.Hash) ([]ReplayEntry, PublicKeyDictionary, error) {
 	if (SettledManifests{m}).Check() != nil || len(blobs) == 0 || len(blobs) != m.BlobCount() {
 		return nil, nil, errors.New("invalid manifest extent or codec")
 	}
@@ -481,12 +496,12 @@ func RecoverBatchWithKeys(m BatchManifest, blobs []kzg4844.Blob, expected []comm
 			return nil, nil, err
 		}
 	}
-	return decodeBatch(m, blobs, schedule)
+	return decodeBatch(m, blobs, schedule, published)
 }
 
 // RecoverLocatedBatch verifies the ordered index first. The reader can
 // retry one position without rechecking the other Blob commitments.
-func RecoverLocatedBatch(m BatchManifest, expected []common.Hash, schedule protocol.Schedule, read func(int) (MatchedBlob, error)) ([]protocol.ReplayRecord, PublicKeyDictionary, error) {
+func RecoverLocatedBatch(m BatchManifest, expected []common.Hash, schedule protocol.Schedule, published common.Hash, read func(int) (MatchedBlob, error)) ([]ReplayEntry, PublicKeyDictionary, error) {
 	if err := (SettledManifests{m}).Check(); err != nil {
 		return nil, nil, err
 	}
@@ -504,15 +519,15 @@ func RecoverLocatedBatch(m BatchManifest, expected []common.Hash, schedule proto
 		}
 		blobs[i] = b.blob
 	}
-	return decodeBatch(m, blobs, schedule)
+	return decodeBatch(m, blobs, schedule, published)
 }
 
-func decodeBatch(m BatchManifest, blobs []kzg4844.Blob, schedule protocol.Schedule) ([]protocol.ReplayRecord, PublicKeyDictionary, error) {
+func decodeBatch(m BatchManifest, blobs []kzg4844.Blob, schedule protocol.Schedule, published common.Hash) ([]ReplayEntry, PublicKeyDictionary, error) {
 	stream, err := Unpack(blobs, int(m.EncodedLength)) // #nosec G115 -- BlobCount bounds the encoded length.
 	if err != nil {
 		return nil, nil, err
 	}
-	return recoverStream(stream, schedule, &m)
+	return recoverStream(stream, schedule, published, &m)
 }
 
 // ABIEncode is the canonical Manifest byte string in the first publication event.
@@ -589,7 +604,7 @@ func (m BatchManifest) ValidPublicationRange(schedule protocol.Schedule) bool {
 // MatchPublication checks only the installed history commitments. The caller
 // authenticates the bitmap separately. Missing input is retryable, a mismatch
 // or impossible expanded size excludes this candidate.
-func (m BatchManifest) MatchPublication(ctx context.Context, schedule protocol.Schedule, load func(uint64) (protocol.ReplayRecord, error)) (bool, error) {
+func (m BatchManifest) MatchPublication(ctx context.Context, schedule protocol.Schedule, published common.Hash, load func(uint64) (protocol.ReplayRecord, error)) (bool, error) {
 	if !m.ValidPublicationRange(schedule) {
 		return false, nil
 	}
@@ -608,6 +623,11 @@ func (m BatchManifest) MatchPublication(ctx context.Context, schedule protocol.S
 		if err != nil {
 			return r, err
 		}
+		update, next := r.Publication(published)
+		if update {
+			remaining -= genesis.AnchorSSZBytes
+		}
+		published = next
 		remaining -= segmentRecordExtentBytes + size
 		if remaining < 0 {
 			return r, errors.New("publication exceeds expanded Batch limit")

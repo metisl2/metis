@@ -120,6 +120,9 @@ func (c *Collector) resolvePending(state archiveCursor) error {
 	if err != nil || !exists {
 		return err
 	}
+	if err := a.verifyEndpoint(pending); err != nil {
+		return err
+	}
 	if err := c.checkDelayed(state, pending.Anchor); err != nil {
 		return a.recordFailure(pending, err)
 	}
@@ -141,12 +144,16 @@ func (c *Collector) compareObservation(state archiveCursor, parent Anchor, v arc
 			_, err = c.publishedCoverage(v.Anchor)
 		}
 	}
+	err = c.Archive.checkInterval(parent, v.Anchor, &v.History, err)
 	observed, retained, readErr := readArchiveValue[archivedAnchor](c.Archive.db, observedKey)
 	if readErr != nil {
 		return 0, readErr
 	}
 	order := 1
 	if retained && v.Anchor.BeaconSlot > parent.BeaconSlot {
+		if verifyErr := c.Archive.verifyObserved(parent, observed); verifyErr != nil {
+			return 0, verifyErr
+		}
 		if err != nil {
 			if _, compareErr := observed.History.CheckEndpoint(v.Anchor); compareErr != nil {
 				err = compareErr
@@ -224,23 +231,26 @@ func (c *Collector) checkDelayed(state archiveCursor, child Anchor) error {
 		return err
 	}
 	if child.BeaconSlot < state.Floor {
-		floor, err := a.entry(state.Floor)
-		repaired, ok, repairErr := readArchiveValue[Anchor](a.db, repairedKey)
+		floor, err := a.verifiedFloor(state.Floor)
+		repaired, ok, repairErr := readArchiveValue[archivedAnchor](a.db, repairedKey)
 		a.mu.Unlock()
 		if err != nil {
 			return err
 		}
-		if _, err = child.CompareFinalized(floor.Anchor); err != nil {
+		if _, err = child.CompareFinalized(floor); err != nil {
 			return err
 		}
-		if child.BeaconSlot < state.First || covered {
+		if covered || (child.BeaconSlot < state.First && c.Coverage == nil) {
 			return nil
 		}
 		if repairErr != nil {
 			return repairErr
 		}
-		if ok && child.BeaconSlot == repaired.BeaconSlot {
-			_, err := child.CompareFinalized(repaired)
+		if ok && child.BeaconSlot == repaired.Anchor.BeaconSlot {
+			if err := a.verifyEndpoint(repaired); err != nil {
+				return err
+			}
+			_, err := child.CompareFinalized(repaired.Anchor)
 			return err
 		}
 		return fmt.Errorf("%w: observed slot %d, retained floor %d", ErrCoverageMissing, child.BeaconSlot, state.Floor)
@@ -256,8 +266,21 @@ func (c *Collector) checkDelayed(state archiveCursor, child Anchor) error {
 		return err
 	}
 	if child.BeaconSlot == later.Anchor.BeaconSlot {
+		if err := a.verifyEndpoint(later); err != nil {
+			return err
+		}
 		_, err = child.CompareFinalized(later.Anchor)
 		return err
+	}
+	if later.Parent >= child.BeaconSlot || later.Anchor.BeaconSlot < child.BeaconSlot {
+		return ErrCoverageMissing
+	}
+	parent, err := a.verifiedFloor(later.Parent)
+	if err != nil {
+		return err
+	}
+	if _, err := a.verifiedRow(it.Key(), it.Value(), parent); err != nil {
+		return errors.New("invalid stored delayed interval: " + err.Error())
 	}
 	if !later.History.Contains(child) {
 		return ErrFinalityConflict
@@ -297,7 +320,7 @@ func (a *Archive) Import(h History, now time.Time) error {
 	child, err := h.Successor(a.authority, parent.Anchor)
 	v := archivedAnchor{Anchor: child, Seen: now, History: h}
 	if err != nil {
-		return a.recordFailure(v, err)
+		return a.recordFailure(v, a.checkInterval(parent.Anchor, child, &h, err))
 	}
 	c := Collector{Archive: a}
 	if _, err := c.compareObservation(state, parent.Anchor, v, nil); err != nil {
@@ -348,7 +371,7 @@ func (a *Archive) Visit(visit func(History) error) (Anchor, error) {
 	if parent.BeaconSlot != state.Tip {
 		return Anchor{}, errors.New("L1 archive cursor differs from verified tip")
 	}
-	if err := a.verifyObserved(parent); err != nil {
+	if err := a.verifyObservedTip(parent); err != nil {
 		return Anchor{}, err
 	}
 	return parent, nil
@@ -359,14 +382,18 @@ func (a *Archive) verifiedFloor(slot uint64) (Anchor, error) {
 	if err != nil {
 		return Anchor{}, err
 	}
-	parent, err := Authenticate(a.authority, floor.History.Evidence)
-	if err != nil {
-		return Anchor{}, err
+	if floor.Anchor.BeaconSlot != slot {
+		return Anchor{}, errors.New("L1 checkpoint slot mismatch")
 	}
-	if !sameAnchor(parent, floor.Anchor) {
-		return Anchor{}, errors.New("L1 checkpoint differs from authenticated evidence")
+	return floor.Anchor, a.verifyEndpoint(floor)
+}
+
+func (a *Archive) verifyEndpoint(v archivedAnchor) error {
+	tip, err := Authenticate(a.authority, v.History.Evidence)
+	if err != nil || !sameAnchor(tip, v.Anchor) {
+		return errors.Join(err, errors.New("L1 checkpoint differs from authenticated evidence"))
 	}
-	return parent, nil
+	return nil
 }
 
 func (a *Archive) verifiedRow(key, raw []byte, parent Anchor) (archivedAnchor, error) {
@@ -387,14 +414,19 @@ func (a *Archive) verifiedRow(key, raw []byte, parent Anchor) (archivedAnchor, e
 	return row, nil
 }
 
-func (a *Archive) verifyObserved(parent Anchor) error {
+func (a *Archive) verifyObservedTip(parent Anchor) error {
 	if observed, ok, err := readArchiveValue[archivedAnchor](a.db, observedKey); err != nil {
 		return err
 	} else if ok {
-		child, err := observed.History.Successor(a.authority, parent)
-		if !errors.Is(err, ErrNotSuccessor) || child.BeaconSlot <= parent.BeaconSlot || !sameAnchor(child, observed.Anchor) {
-			return errors.New("invalid retained L1 Beacon-only observation")
-		}
+		return a.verifyObserved(parent, observed)
+	}
+	return nil
+}
+
+func (a *Archive) verifyObserved(parent Anchor, observed archivedAnchor) error {
+	child, err := observed.History.Successor(a.authority, parent)
+	if !errors.Is(err, ErrNotSuccessor) || child.BeaconSlot <= parent.BeaconSlot || !sameAnchor(child, observed.Anchor) {
+		return errors.New("invalid retained L1 Beacon-only observation")
 	}
 	return nil
 }
@@ -429,6 +461,9 @@ func (c *Collector) Prepare(ctx context.Context, parent Anchor, parentRoot commo
 		}
 		if row.Anchor.BeaconSlot == parent.BeaconSlot {
 			if _, err := row.Anchor.CompareFinalized(parent); err != nil {
+				if check := a.verifyEndpoint(row); check != nil {
+					return check
+				}
 				return a.recordFailure(row, err)
 			}
 			previous = &row
@@ -459,10 +494,14 @@ func (c *Collector) prepareCandidate(ctx context.Context, parent Anchor, parentR
 		err := json.Unmarshal(raw, &h)
 		return &h, err
 	}
+	if err := a.verifyEndpoint(row); err != nil {
+		return nil, err
+	}
 	h, err := c.prepareInterval(ctx, parent, row, previous, prefix, maximum)
 	if err == nil {
 		err = h.checkSuccessor(parent, row.Anchor)
 	}
+	err = a.checkInterval(parent, row.Anchor, h, err)
 	if errors.Is(err, ErrNotSuccessor) && row.Anchor.Number == parent.Number && h != nil {
 		// A verified Beacon-only prefix can connect the next execution advance.
 		return h, nil
@@ -480,7 +519,7 @@ func (c *Collector) prepareCandidate(ctx context.Context, parent Anchor, parentR
 	if len(raw) > maximum {
 		return nil, ErrHistoryTooLarge
 	}
-	if err := a.storeWitness(parentRoot, root, h, candidate{candidateMeta{row.Anchor.BeaconSlot, row.Seen}, raw}); err != nil {
+	if err := a.storeWitness(parent, parentRoot, root, h, candidate{candidateMeta{row.Anchor.BeaconSlot, row.Seen}, raw}); err != nil {
 		return nil, err
 	}
 	if c.OnPrepared != nil {
@@ -518,6 +557,9 @@ func (c *Collector) prepareInterval(ctx context.Context, parent Anchor, row arch
 // links against that parent before using the witness.
 func (h History) TrimAncestry(parent Anchor) History {
 	for i, header := range h.Execution {
+		if header == nil || header.Number == nil {
+			return h
+		}
 		if header.Number.Uint64() <= parent.Number {
 			h.Execution = h.Execution[:i]
 			break
@@ -557,7 +599,7 @@ func (a *Archive) RepairCoverage(start Evidence, histories []History) error {
 	if err := a.checkAuthority(); err != nil {
 		return err
 	}
-	floor, err := a.entry(state.Floor)
+	floor, err := a.verifiedFloor(state.Floor)
 	if err != nil {
 		return err
 	}
@@ -565,7 +607,10 @@ func (a *Archive) RepairCoverage(start Evidence, histories []History) error {
 	if err != nil || !ok {
 		return errors.Join(err, errors.New("no delayed L1 observation awaiting coverage"))
 	}
-	contradiction, err := a.repairOverlap(start, histories, pending.Anchor, floor.Anchor)
+	if err := a.verifyEndpoint(pending); err != nil {
+		return err
+	}
+	contradiction, err := a.repairOverlap(start, histories, pending.Anchor, floor)
 	if err != nil {
 		return err
 	}
@@ -575,7 +620,7 @@ func (a *Archive) RepairCoverage(start Evidence, histories []History) error {
 		if err := a.putConflict(b, pending); err != nil {
 			return err
 		}
-	} else if err := putArchiveValue(b, repairedKey, pending.Anchor); err != nil {
+	} else if err := putArchiveValue(b, repairedKey, pending); err != nil {
 		return err
 	}
 	if err := b.Delete(pendingKey); err != nil {

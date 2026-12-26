@@ -185,7 +185,7 @@ func restoreForkBase(t *testing.T, n *Node) {
 	if err = snap.CaptureNative(*n.native); err != nil {
 		t.Fatal(err)
 	}
-	if err = collectSnapshotSources(&snap, n.History(), head.H); err != nil {
+	if err = collectSnapshotSources(&snap, n.History(), head.H, nil); err != nil {
 		t.Fatal(err)
 	}
 	base, err := n.authenticateSnapshot(&snap, chainsnapshot.Trust{}, checkpoint.VerifiedAccepted{StateAnchor: head.Anchor(protocol.OutboxCheckpoint{})}, false)
@@ -401,16 +401,16 @@ func (f *requestHistory) replayPredeployFork() {
 		raw = append(raw, step.Record)
 	}
 	for i := range 2 {
-		if _, _, err := da.BuildBatch(raw[i:i+2], img.Schedule); err == nil {
+		if _, _, err := da.BuildBatch(raw[i:i+2], img.Schedule, img.GenesisAnchorRoot(), nil); err == nil {
 			t.Fatal("mixed DA versions", i)
 		}
 	}
 	for _, records := range [][][]byte{raw[:1], raw[1:2], raw[2:]} {
-		manifest, blobs, err := da.BuildBatch(records, img.Schedule)
+		manifest, blobs, err := da.BuildBatch(records, img.Schedule, img.GenesisAnchorRoot(), nil)
 		if err != nil {
 			t.Fatal(err)
 		}
-		inputs, err := da.RecoverBatch(manifest, blobs, img.Schedule)
+		inputs, err := da.RecoverBatch(manifest, blobs, img.Schedule, img.GenesisAnchorRoot())
 		if err != nil {
 			t.Fatal(err)
 		}

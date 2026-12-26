@@ -13,6 +13,7 @@ import (
 
 	"github.com/metisl2/metis/chainview"
 	"github.com/metisl2/metis/da"
+	"github.com/metisl2/metis/internal/publication"
 	"github.com/metisl2/metis/internal/telemetry"
 	"github.com/metisl2/metis/protocol"
 )
@@ -87,13 +88,13 @@ func (d *daTracker) failure(ctx context.Context, reason DAErrorReason, err error
 type daPrefix struct {
 	Genesis, Network, Instance common.Hash
 	Head                       protocol.Head
-	Proof                      l1Point
+	Proof                      publication.Point
 	AcceptedID                 common.Hash
 }
 
 type daScan struct {
 	Through uint64
-	Target  l1Point
+	Target  publication.Point
 	Lookup  common.Hash
 }
 
@@ -109,7 +110,7 @@ type daCandidate struct {
 	HintBlock uint64 `json:",omitempty"` // Latest discovery that the proof must cover.
 	// A nonzero Proof means the complete bitmap was authenticated. Otherwise
 	// Check distinguishes queued work from a proved incomplete publication.
-	Proof          l1Point
+	Proof          publication.Point
 	Check, Matched bool
 	Solo           bool
 	Tail           protocol.Head

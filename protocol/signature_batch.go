@@ -103,6 +103,7 @@ func (r *ReplayRecord) Obligations() (ReplayObligations, error) {
 func (a ReplayObligations) BlockID() common.Hash {
 	return common.Hash(a.roles[len(a.roles)-1].ObjectID)
 }
+func (a ReplayObligations) Roles() []AuthStatement            { return a.roles }
 func (a ReplayObligations) Reveals() []KeyRevealAuthStatement { return a.reveals }
 
 func (a ReplayObligations) Append(prior common.Hash) (common.Hash, error) {

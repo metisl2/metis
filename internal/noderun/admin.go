@@ -19,8 +19,10 @@ import (
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 
+	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/jsonfile"
 	"github.com/metisl2/metis/internal/telemetry"
+	"github.com/metisl2/metis/node"
 	"github.com/metisl2/metis/protocol"
 	"github.com/metisl2/metis/storage"
 )
@@ -54,23 +56,8 @@ func (s *service) adminHandler() http.Handler {
 	pins := http.NewCrossOriginProtection().Handler(http.HandlerFunc(s.signaturePin))
 	mux.Handle("PUT /signature-pins/{owner}/{from}/{to}", pins)
 	mux.Handle("DELETE /signature-pins/{owner}", pins)
-	mux.HandleFunc("GET /signature-coverage/{commitment}", func(w http.ResponseWriter, r *http.Request) {
-		var id common.Hash
-		if err := id.UnmarshalText([]byte(r.PathValue("commitment"))); err != nil {
-			http.Error(w, "invalid BatchCommitment", http.StatusBadRequest)
-			return
-		}
-		receipt, err := s.node.History().SignatureArchiveReceipt(id)
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-			return
-		}
-		if receipt == nil {
-			http.NotFound(w, r)
-			return
-		}
-		_ = json.NewEncoder(w).Encode(receipt)
-	})
+	mux.HandleFunc("GET /signature-coverage/{commitment}", archiveCoverage(s, (*node.History).SignatureArchiveReceipt))
+	mux.HandleFunc("GET /history-coverage/{commitment}", archiveCoverage(s, (*node.History).HistoryArchiveReceipt))
 	mux.Handle("POST /prune-signatures", http.NewCrossOriginProtection().Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// A complete archive recovery can exceed the normal small-response deadline.
 		if err := http.NewResponseController(w).SetWriteDeadline(time.Time{}); err != nil {
@@ -173,7 +160,15 @@ func (s *service) exportArchive(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid height", 400)
 		return
 	}
+	// Hold the same read generation as historical RPC while copying the
+	// native evidence. A slow HTTP client never delays reclamation.
+	release, err := s.pin(r.Context())
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusServiceUnavailable)
+		return
+	}
 	archive, err := s.node.History().ExportArchive(r.Context(), height)
+	release()
 	if err != nil {
 		http.Error(w, err.Error(), 404)
 		return
@@ -199,11 +194,47 @@ func (s *service) committed(w http.ResponseWriter, r *http.Request) {
 	if height != 0 {
 		head, err = records.InstalledHeadAt(height)
 	}
+	form := r.URL.Query().Get("form")
+	if err == nil && form == "opening" {
+		opening, err := s.node.History().PublishedOpening(r.Context(), head)
+		s.mu.Unlock()
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusServiceUnavailable)
+			return
+		}
+		w.Header().Set("Cache-Control", "private")
+		_ = json.NewEncoder(w).Encode(struct {
+			Head    protocol.Head
+			Opening genesis.PublishedOpening
+		}{head, opening})
+		return
+	}
+	if err == nil && form == "anchor" {
+		var plan common.Hash
+		if height == 0 || plan.UnmarshalText([]byte(r.URL.Query().Get("plan"))) != nil {
+			s.mu.Unlock()
+			http.Error(w, "invalid publication request", http.StatusBadRequest)
+			return
+		}
+		raw, err := s.node.History().PublicationAnchor(r.Context(), height, plan)
+		s.mu.Unlock()
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		if raw == nil {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/octet-stream")
+		_, _ = w.Write(raw)
+		return
+	}
 	var el *types.Header
 	var record []byte
 	var resultHeader *protocol.ResultHeader
 	if err == nil && height != 0 {
-		if r.URL.Query().Get("form") == "header" {
+		if form == "header" {
 			var header protocol.ResultHeader
 			header, err = s.node.InstalledResultHeader(height)
 			resultHeader = &header
@@ -257,4 +288,25 @@ func (s *service) signaturePin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// Resolve both kinds of receipt from a current read view on each request.
+func archiveCoverage[T any](s *service, receiptFor func(*node.History, common.Hash) (*T, error)) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var id common.Hash
+		if err := id.UnmarshalText([]byte(r.PathValue("commitment"))); err != nil {
+			http.Error(w, "invalid BatchCommitment", http.StatusBadRequest)
+			return
+		}
+		receipt, err := receiptFor(s.node.History(), id)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		if receipt == nil {
+			http.NotFound(w, r)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(receipt)
+	}
 }

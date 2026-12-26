@@ -78,7 +78,14 @@ func (s *service) ensureRecoverySnapshot(ctx context.Context, view *metisnode.Hi
 		return evidenceReadError(err)
 	}
 	trust := chainsnapshot.Trust{Route: route, AcceptedID: finalized.ID, RegisteredID: finalized.RegisteredID, HistoryVersion: finalized.HistoryVersion}
-	snap, err := view.ExportSnapshot(ctx, trust, reg, proof)
+	// Replay must see the evidence and the signature sidecars from the
+	// same generation. The completed snapshot owns all inputs it needs.
+	release, err := s.pin(ctx)
+	if err != nil {
+		return err
+	}
+	snap, err := view.ExportSnapshot(ctx, trust, reg, proof, nil)
+	release()
 	if err != nil {
 		return err
 	}

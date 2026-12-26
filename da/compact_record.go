@@ -15,7 +15,8 @@ const (
 	tagMissing        = byte(protocol.NoReveal)
 	tagInvalid        = byte(protocol.InvalidPayload)
 	tagValidator      = protocol.ValidatorSelector<<2 | tagNormal
-	commonPrefix      = 1 + 3*common.HashLength + 3*8
+	commonSuffix      = 2*common.HashLength + 8 // PublicationPlan, MaxCandidateBytes, ConsensusRoot
+	commonPrefix      = 1 + common.HashLength + 2*8 + commonSuffix
 	firstParent       = 4*common.HashLength + 3*8
 	auctionFields     = 6*8 + 2*common.HashLength
 	validatorFields   = common.HashLength + 8
@@ -70,6 +71,9 @@ func compactExtent(raw []byte, previous protocol.CommitResult) (prefix, canonica
 		}
 		prefix++
 		if d.Predicate == protocol.InvalidKeyRevealPredicate {
+			if len(raw) < prefix+2 || !(protocol.KeyRevealFaultLocator{Index: raw[prefix], Stage: protocol.KeyRevealFaultStage(raw[prefix+1])}).Valid() {
+				return 0, 0, errCompact
+			}
 			prefix += 2
 			offset += 2
 		}

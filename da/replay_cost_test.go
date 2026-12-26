@@ -40,7 +40,7 @@ func BenchmarkReplayDictionary(b *testing.B) {
 				}
 				raw := appendCompact(nil, &replay, 0)
 				var seg segmentEncoder
-				if err := seg.append(raw, codec == "ZSTD"); err != nil {
+				if err := seg.append(raw, nil, codec == "ZSTD"); err != nil {
 					b.Fatal(err)
 				}
 				segments, err = seg.seal(segments)
@@ -54,7 +54,7 @@ func BenchmarkReplayDictionary(b *testing.B) {
 				b.Fatal(err)
 			}
 			for b.Loop() {
-				records, got, err := decodeProvenReplay(framed, v1Schedule)
+				records, got, err := decodeProvenReplay(framed, v1Schedule, genesisPublished)
 				if err != nil || len(got) != 14 || len(records) != len(history) {
 					b.Fatal("decoded wrong corpus", err)
 				}

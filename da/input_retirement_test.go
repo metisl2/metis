@@ -9,6 +9,7 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 
+	"github.com/metisl2/metis/internal/testda"
 	"github.com/metisl2/metis/protocol"
 )
 
@@ -40,7 +41,7 @@ func TestPreparedRetirementRequiresMatchingSidecar(t *testing.T) {
 			}
 			defer func() { _ = a.Close() }()
 			owner := SettlementTarget{Instance: common.Hash{1}}
-			policy := CollectionPolicy{Through: 2, MaxWait: time.Minute}
+			policy := CollectionPolicy{Opening: testda.PublishedOpening, Through: 2, MaxWait: time.Minute}
 			p, err := a.Collect(t.Context(), heads[0], owner, v1Schedule, policy, load)
 			if err != nil {
 				t.Fatal(err)

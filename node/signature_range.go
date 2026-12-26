@@ -380,8 +380,13 @@ func (n *Node) installEvidenceRange(ctx context.Context, j protocol.SignaturePub
 	if err != nil {
 		return err
 	}
-	if err := checkEvidenceSummaries(ctx, j, a, v, final, summaries); err != nil {
+	if err := checkEvidenceSummaries(j, final, summaries); err != nil {
 		return err
+	}
+	if final == nil {
+		if err := v.Verify(ctx, j, a); err != nil {
+			return err
+		}
 	}
 	if err := n.checkRangeFinality(intent, a); err != nil {
 		return err
@@ -409,7 +414,7 @@ func (n *Node) checkRangeAuthorization(intent rangeInstallIntent, proof *protoco
 	if observed == nil && latest == nil {
 		return nil
 	}
-	step, err := n.evidenceStep(n.head.H + 1)
+	step, err := readEvidenceStep(n.cl, n.head.H+1)
 	if err != nil {
 		return err
 	}
@@ -447,7 +452,7 @@ func evidenceSpans(j protocol.SignaturePublicValues, final *finalizedRangeEviden
 	return spans
 }
 
-func checkEvidenceSummaries(ctx context.Context, j protocol.SignaturePublicValues, a *protocol.ProofArtifact, v protocol.SignatureProofVerifier, final *finalizedRangeEvidence, summaries []da.BatchManifest) error {
+func checkEvidenceSummaries(j protocol.SignaturePublicValues, final *finalizedRangeEvidence, summaries []da.BatchManifest) error {
 	if final != nil {
 		// Each manifest commits to its own heights, endpoints and role list.
 		for i, m := range final.Manifests {
@@ -465,7 +470,7 @@ func checkEvidenceSummaries(ctx context.Context, j protocol.SignaturePublicValue
 		derived.AuthListCommitment != j.AuthListCommitment {
 		return errors.New("signature journal differs from complete history")
 	}
-	return v.Verify(ctx, j, a)
+	return nil
 }
 
 // summarizeSpans summarizes each of spans, which partition the heights of j in
@@ -566,9 +571,9 @@ func (n *Node) stageEvidenceStep(intent *rangeInstallIntent, step rangeStep) err
 	return nil
 }
 
-func (n *installer) evidenceStep(height uint64) (rangeStep, error) {
+func readEvidenceStep(db ethdb.KeyValueReader, height uint64) (rangeStep, error) {
 	var step rangeStep
-	raw, err := n.cl.Get(rangeStepKey(height))
+	raw, err := db.Get(rangeStepKey(height))
 	if err != nil {
 		return step, err
 	}
@@ -620,9 +625,6 @@ func (n *History) checkRangeKeys(input *EvidenceHeight, keys map[protocol.Hash]p
 func (work *workingState) preflightReplay(ctx context.Context, input *EvidenceHeight, outbox *protocol.OutboxCheckpoint, halt func(*l1source.History) error) (rangeStep, error) {
 	r := &input.Record
 	work.replaySource = nil
-	if len(input.Source) > 0 && r.BuildContext().PublicationPlan == work.source.parentRoot {
-		return rangeStep{}, errors.New("unexpected history witness for inherited plan")
-	}
 	if err := work.prepareReplaySource(input.Source, r.BuildContext().PublicationPlan, halt); err != nil {
 		return rangeStep{}, err
 	}
@@ -660,7 +662,7 @@ func (n *Node) checkRangeFinality(intent rangeInstallIntent, proof *protocol.Pro
 			if h.H <= intent.Parent.H || h.H > intent.StagedThrough {
 				return nil
 			}
-			end, err := n.evidenceStep(h.H)
+			end, err := readEvidenceStep(n.cl, h.H)
 			if err != nil {
 				return err
 			}
@@ -691,6 +693,16 @@ func (n *Node) checkRangeFinality(intent rangeInstallIntent, proof *protocol.Pro
 	return nil
 }
 
+// The ordered manifests are public transport material. Publishing them alone
+// neither authenticates a peer's range nor grants a local signing identity.
+func stageFinalizedManifests(rows ethdb.KeyValueWriter, commitment common.Hash, manifests da.SettledManifests) error {
+	raw, err := manifests.ABIEncode()
+	if err != nil {
+		return err
+	}
+	return rows.Put(finalizedManifestKey(commitment), raw)
+}
+
 func (n *Node) commitEvidenceRange(ctx context.Context, j protocol.SignaturePublicValues, a *protocol.ProofArtifact, intent rangeInstallIntent, keys map[protocol.Hash]protocol.SigningKey) error {
 	final, id := intent.Finalized, intent.Artifact
 	for ref, k := range keys {
@@ -701,14 +713,10 @@ func (n *Node) commitEvidenceRange(ctx context.Context, j protocol.SignaturePubl
 	rows := n.cl.NewBatch()
 	defer rows.Close()
 	if final != nil {
-		encoded, err := final.Manifests.ABIEncode()
-		if err != nil {
+		if err := stageFinalizedManifests(rows, final.Record.BatchCommitment, final.Manifests); err != nil {
 			return err
 		}
-		if err := rows.Put(finalizedManifestKey(final.Record.BatchCommitment), encoded); err != nil {
-			return err
-		}
-		encoded, err = json.Marshal(final)
+		encoded, err := json.Marshal(final)
 		if err != nil {
 			return err
 		}
@@ -725,7 +733,7 @@ func (n *Node) commitEvidenceRange(ctx context.Context, j protocol.SignaturePubl
 		}
 	}
 	if intent.StagedThrough == 0 {
-		if err := n.indexRangeCoverage(rows, j, &intent); err != nil {
+		if err := n.indexRangeCoverage(ctx, rows, j, &intent); err != nil {
 			return err
 		}
 	} else {
@@ -761,7 +769,7 @@ func finalizedCoverageKey(h uint64) []byte {
 	return binary.BigEndian.AppendUint64([]byte("finalized-coverage/"), h)
 }
 
-func (n *Node) indexRangeCoverage(batch ethdb.Batch, j protocol.SignaturePublicValues, intent *rangeInstallIntent) error {
+func (n *Node) indexRangeCoverage(ctx context.Context, batch ethdb.Batch, j protocol.SignaturePublicValues, intent *rangeInstallIntent) error {
 	key := signatureCoverageKey
 	id := intent.Artifact
 	if intent.Finalized != nil {
@@ -775,7 +783,7 @@ func (n *Node) indexRangeCoverage(batch ethdb.Batch, j protocol.SignaturePublicV
 	}
 	for h := j.StartHeight; ; h++ {
 		if h <= intent.Parent.H {
-			if err := n.replaceProofReference(batch, h, intent); err != nil {
+			if err := n.replaceProofReference(ctx, batch, h, intent); err != nil {
 				return err
 			}
 		}
@@ -790,7 +798,7 @@ func (n *Node) indexRangeCoverage(batch ethdb.Batch, j protocol.SignaturePublicV
 
 // Rebind only rows that depended on a prior standalone proof. Native
 // signatures and finalized authority keep their existing retention rules.
-func (n *Node) replaceProofReference(batch ethdb.Batch, h uint64, intent *rangeInstallIntent) error {
+func (n *Node) replaceProofReference(ctx context.Context, batch ethdb.Batch, h uint64, intent *rangeInstallIntent) error {
 	key := storage.SignatureReplayKey(h)
 	has, err := n.cl.Has(key)
 	if err != nil || !has {
@@ -800,8 +808,15 @@ func (n *Node) replaceProofReference(batch ethdb.Batch, h uint64, intent *rangeI
 	if err != nil {
 		return err
 	}
-	if len(ref) != 2*common.HashLength {
+	stored, err := n.working().loadReplay(ctx, h)
+	if err != nil {
+		return err
+	}
+	if !stored.online || len(ref) != 2*common.HashLength {
 		return errors.New("invalid installed proof reference")
+	}
+	if err := n.checkInstalledSource(stored); err != nil {
+		return err
 	}
 	if intent.Finalized != nil {
 		if err := batch.Delete(key); err != nil {
@@ -873,7 +888,7 @@ func (n *Node) finishEvidenceRange(ctx context.Context, intent rangeInstallInten
 		return err
 	}
 	for work.head.H < intent.StagedThrough {
-		step, err := work.evidenceStep(work.head.H + 1)
+		step, err := readEvidenceStep(work.cl, work.head.H+1)
 		if err != nil {
 			return err
 		}
@@ -892,7 +907,7 @@ func (n *Node) finishEvidenceRange(ctx context.Context, intent rangeInstallInten
 	}
 	batch := n.cl.NewBatch()
 	defer batch.Close()
-	if err := n.indexRangeCoverage(batch, j, &intent); err != nil {
+	if err := n.indexRangeCoverage(ctx, batch, j, &intent); err != nil {
 		return err
 	}
 	if err := clearRangeSteps(batch); err != nil {
@@ -968,7 +983,7 @@ func (work *installer) commitReplayStep(ctx context.Context, step rangeStep, int
 	if err := work.installExecution(next); err != nil {
 		return err
 	}
-	if err := work.archiveTransition(next, r.BuildContext().PublicationPlan, &r, nil, intent); err != nil {
+	if err := work.archiveTransition(next, &r, nil, intent); err != nil {
 		return err
 	}
 	rows := work.cl.NewBatch()
@@ -1030,6 +1045,9 @@ func (n *Node) restoreEvidenceRange(ctx context.Context) error {
 	if err := json.Unmarshal(raw, &intent); err != nil {
 		return err
 	}
+	if err := n.working().checkRetainedRange(intent.StagedThrough, intent.Artifact, intent.Finalized != nil); err != nil {
+		return err
+	}
 	if f := intent.Finalized; f != nil {
 		first, last, err := f.span()
 		if err != nil || intent.Artifact != f.Record.ID {
@@ -1086,7 +1104,7 @@ func (n *Node) CheckSignatureConflict(ctx context.Context, v protocol.SignatureP
 		if h < n.Records().FirstRecord() || h > n.head.H {
 			continue
 		}
-		prior, err := n.signingReplay(h)
+		prior, err := n.authenticatedReplay(h, true)
 		if err != nil {
 			return err
 		}

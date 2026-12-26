@@ -33,7 +33,6 @@ import (
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
 
-	"github.com/metisl2/metis/chainview"
 	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/internal/jsonfile"
 	"github.com/metisl2/metis/internal/telemetry"
@@ -407,6 +406,50 @@ func TestSigningNodeWitnessEviction(t *testing.T) {
 	if err != nil || len(expected.Source) == 0 {
 		t.Fatalf("fixture must carry a signed L1 publication: %v", err)
 	}
+
+	h1, err := s.node.Records().InstalledHeadAt(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	synctest.Test(t, func(t *testing.T) {
+		view, release, err := s.openRPCState(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer release()
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		done := make(chan error, 1)
+		go func() {
+			_, err := s.pruneWitnesses(ctx, 1, 1)
+			done <- err
+		}()
+		synctest.Wait()
+		if s.stateGeneration.TryAcquire(1) {
+			s.stateGeneration.Release(1)
+			t.Fatal("Witness eviction did not queue behind the RPC reader")
+		}
+		if !s.mu.TryLock() {
+			t.Fatal("Witness eviction held the coordinator while waiting for RPC")
+		}
+		s.mu.Unlock()
+		if got, _, err := view.LedgerStateAt(t.Context(), 1); err != nil || got != h1 {
+			t.Fatal("queued eviction interrupted historical RPC", got, err)
+		}
+		cancel()
+		synctest.Wait()
+		select {
+		case err := <-done:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatal("canceled Witness writer", err)
+			}
+		default:
+			t.Fatal("canceled Witness writer still waiting for RPC")
+		}
+		if has, err := s.node.Records().HasWitness(1); err != nil || !has {
+			t.Fatal("canceled eviction lost the Witness", err)
+		}
+	})
 
 	s.autoPruneWitnesses(t.Context())
 	if s.historyStatus.WitnessWaiting != "" {
@@ -879,7 +922,7 @@ func TestFinalizedAutomaticStateRotation(t *testing.T) {
 		if err := node.InstallSnapshot(dir, archive.image, &snap, trust); err != nil {
 			t.Fatal(err)
 		}
-		if err := node.WithOfflineRecords(dir, archive.image, func(r chainview.Records) error {
+		if err := node.WithOfflineRecords(dir, archive.image, func(r node.OfflineRecords) error {
 			got, err := r.InstalledHeadAt(selected.H)
 			if err != nil || got != selected {
 				t.Fatalf("offline snapshot parent %+v, want %+v: %v", got, selected, err)
@@ -957,6 +1000,21 @@ func TestFinalizedAutomaticStateRotation(t *testing.T) {
 		full.node.StateAnchor().H != 0 {
 		t.Fatalf("expected Witness decoding at the unchanged rotation boundary: %v", err)
 	}
+	// H3 and H4 carry the same A -> B obligation. A proof cached while
+	// replaying H3 cannot establish that this Archive still serves H4.
+	var withheld atomic.Bool
+	archives[1].host.ServeHistory(func(height uint64) (storage.ReplayBundle, error) {
+		bundle, err := archives[1].node.ExportBundle(height)
+		if height == 4 && len(bundle.Source) != 0 {
+			withheld.Store(true)
+			bundle.Source = nil
+		}
+		return bundle, err
+	})
+	if err := full.maintainState(t.Context()); err == nil || !withheld.Load() ||
+		full.node.StateAnchor().H != 0 || full.node.Head() != head {
+		t.Fatalf("expected a gap for the repeated H4 UPDATE: %v", err)
+	}
 	archives[1].host.Handle(p2p.History, archives[1].history.Manifest)
 	archives[1].host.Handle(p2p.WitnessPage, archives[1].history.WitnessPage)
 	archives[1].host.Handle(p2p.Chunk, archives[1].history.Chunk)
@@ -976,6 +1034,9 @@ func TestFinalizedAutomaticStateRotation(t *testing.T) {
 			t.Fatalf("single-Archive recovery after rotation failed: %v", err)
 		}
 	}
+	t.Run("Recovered", func(t *testing.T) {
+		checkRecoveredRotations(t, run, archives, trust, full.retention)
+	})
 }
 
 func checkRotationRPC(t *testing.T, full, archive *service, head protocol.Head, index protocol.SettlementFacts) {

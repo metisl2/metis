@@ -13,7 +13,7 @@ import (
 	"github.com/metisl2/metis/internal/cli"
 	"github.com/metisl2/metis/internal/dastore"
 	"github.com/metisl2/metis/internal/jsonfile"
-	"github.com/metisl2/metis/internal/l1sync"
+	"github.com/metisl2/metis/internal/publication"
 	"github.com/metisl2/metis/internal/replay"
 	"github.com/metisl2/metis/l1source"
 	"github.com/metisl2/metis/protocol"
@@ -26,7 +26,7 @@ func finalizedReplayCommand() *cobra.Command {
 	network := f.String("network", "", "approved Genesis network directory")
 	route := f.String("route", "", "approved L1Settlement route")
 	evidence := f.String("l1-evidence", "", "archived finalized L1 publication evidence")
-	history := f.String("history", "", "directory containing any required H.history.json witnesses")
+	history := f.String("history", "", "optional H.history.json directory, required for native UPDATE authentication without approved recovery evidence")
 	config := f.String("archive-config", "", "JSON object configuring the S3 DA archive")
 	references := f.String("l1-references", "", "optional L1 CL/EL references for Beacon Blob recovery")
 	dir := f.String("datadir", "", "independent offline destination directory")
@@ -35,14 +35,17 @@ func finalizedReplayCommand() *cobra.Command {
 	snapshot := f.String("snapshot-datadir", "", "closed node directory containing an authenticated snapshot anchor")
 	var id common.Hash
 	f.TextVar(&id, "accepted-id", common.Hash{}, "target AcceptedID")
-	for _, name := range []string{"network", "route", "l1-evidence", "history", "datadir", "through", "accepted-id"} {
+	for _, name := range []string{"network", "route", "l1-evidence", "datadir", "through", "accepted-id"} {
 		_ = cmd.MarkFlagRequired(name)
 	}
 	cmd.MarkFlagsOneRequired("archive-config", "l1-references")
 	cmd.MarkFlagsMutuallyExclusive("resume", "snapshot-datadir")
 	cmd.RunE = cli.WithSignals(func(cmd *cobra.Command, _ []string) error {
-		if *network == "" || *route == "" || *evidence == "" || *history == "" || *dir == "" {
-			return errors.New("nonempty --network, --route, --l1-evidence, --history and --datadir are required")
+		if *network == "" || *route == "" || *evidence == "" || *dir == "" {
+			return errors.New("nonempty --network, --route, --l1-evidence and --datadir are required")
+		}
+		if f.Changed("history") && *history == "" {
+			return errors.New("nonempty --history directory required when specified")
 		}
 		if *through == 0 {
 			return errors.New("--through must be a positive consensus height")
@@ -54,7 +57,7 @@ func finalizedReplayCommand() *cobra.Command {
 		if err != nil {
 			return err
 		}
-		batches, err := l1sync.VerifyPublications(cmd.Context(), image, *route, *evidence, *through, id)
+		batches, err := publication.VerifyFinalized(cmd.Context(), image, *route, *evidence, *through, id, publication.ExactEndpoint)
 		if err != nil {
 			return err
 		}

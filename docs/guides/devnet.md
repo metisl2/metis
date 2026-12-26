@@ -307,11 +307,15 @@ A Gateway defaults to `archive`. To start it in `full` mode, stop it, set `Histo
 
 Use `metis-node status --datadir DATA` to inspect retention coverage and waiting reasons. `metis-node history prune-witnesses --datadir DATA --from H1 --to H2` runs the verified Witness pruning procedure on a Full Gateway. Keep the pinned Archives reachable for core members that need old Witnesses to catch up through finalized or signature-proven ranges. The Gateway can relay these downloads for verified heights. [Full history and state retention](full-and-archive.md#history-retention)
 
+A Gateway can relay an UPDATE after releasing its native Source even while its local execution Witness is present. It keeps the ordered finalized Manifest and checks the Archive coverage for that height. Follow [native L1 History retention](full-and-archive.md#native-l1-history-retention) before setting a positive `History.HistoryWitness` window. Its default is zero.
+
 ### Signing Member Retention
 
 Validator and Sequencer members default to `archive`. To cap the number of stored state Witnesses, stop the member, merge `{"Mode":"full","Witness":1024}` into `History` in its `network.json`, and restart it. Omit `Witness` to use 1,024 heights. Set it to zero to disable automatic eviction. Keep `CLState` and `State` omitted or zero. Signing recovery uses complete CL/EL state and the signer journal, and the node rejects positive state windows for a signing member.
 
 Check `metis_witness_pruned_through_height` on the member's metrics endpoint. The local `/committed/<height>` endpoint still serves retained signed history after the corresponding state Witness has aged out of `/archive/<height>`. Use an Archive with coverage of the height for historical Witness queries. The separate finalized signature-retirement settings continue to govern original signatures and signer duties.
+
+The separate `History.HistoryWitness` setting also defaults to zero for signing members. A positive Full window requires the original signer journal, both DA mounts and a verified native copy under each mount's `native/` directory. Follow [native L1 History retention](full-and-archive.md#native-l1-history-retention). Do not open direct public Archive connections on a hidden member.
 
 ## Contract execution environment
 

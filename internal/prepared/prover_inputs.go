@@ -3,6 +3,7 @@ package prepared
 import (
 	"bytes"
 	"crypto/subtle"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"os"
@@ -13,6 +14,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 
 	"github.com/metisl2/metis/da"
+	"github.com/metisl2/metis/genesis"
 )
 
 // registerProverInputs enables private immutable reads from Prepared batches.
@@ -32,17 +34,20 @@ func registerProverInputs(mux *http.ServeMux, archive *da.Archive, tokenFile str
 	const maxConcurrentWitnessReads = 8
 	parts := map[string]da.ProverInputKind{"replay": da.ReplayInput, "signature": da.SignatureInput, "signer-keys": da.SignerKeysInput}
 	slots := make(chan struct{}, maxConcurrentWitnessReads)
-	mux.HandleFunc("GET /prover/batches/{id}/heights/{height}/{part}", func(w http.ResponseWriter, r *http.Request) {
+	serve := func(w http.ResponseWriter, r *http.Request) {
 		presented, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
 		if !ok || subtle.ConstantTimeCompare(token, []byte(presented)) != 1 {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
 		var id common.Hash
-		h, err := strconv.ParseUint(r.PathValue("height"), 10, 64)
 		part := r.PathValue("part")
-		kind := parts[part]
-		if err != nil || h == 0 || id.UnmarshalText([]byte(r.PathValue("id"))) != nil || kind == 0 {
+		var h uint64
+		var err error
+		if part != "" {
+			h, err = strconv.ParseUint(r.PathValue("height"), 10, 64)
+		}
+		if id.UnmarshalText([]byte(r.PathValue("id"))) != nil || err != nil || part != "" && (h == 0 || parts[part] == 0) {
 			http.Error(w, "invalid prover input reference", http.StatusBadRequest)
 			return
 		}
@@ -53,20 +58,36 @@ func registerProverInputs(mux *http.ServeMux, archive *da.Archive, tokenFile str
 			http.Error(w, "prover input reads busy", http.StatusServiceUnavailable)
 			return
 		}
-		data, err := archive.PreparedInput(id, h, kind)
-		if err != nil {
-			if errors.Is(err, da.ErrPreparedInputReleased) {
-				http.Error(w, err.Error(), http.StatusGone)
-			} else if errors.Is(err, da.ErrPreparedInputNotFound) {
-				http.NotFound(w, r)
-			} else {
-				http.Error(w, "frozen witness unavailable", http.StatusServiceUnavailable)
+		var data []byte
+		if part == "" {
+			var opening genesis.PublishedOpening
+			opening, err = archive.PreparedOpening(id)
+			if err == nil {
+				data, err = json.Marshal(opening)
 			}
+		} else {
+			data, err = archive.PreparedInput(id, h, parts[part])
+		}
+		switch {
+		case errors.Is(err, da.ErrPreparedInputReleased):
+			http.Error(w, err.Error(), http.StatusGone)
+			return
+		case errors.Is(err, da.ErrPreparedInputNotFound):
+			http.NotFound(w, r)
+			return
+		case err != nil:
+			http.Error(w, "frozen witness unavailable", http.StatusServiceUnavailable)
 			return
 		}
-		w.Header().Set("Content-Type", "application/octet-stream")
+		if part == "" {
+			w.Header().Set("Content-Type", "application/json")
+		} else {
+			w.Header().Set("Content-Type", "application/octet-stream")
+		}
 		w.Header().Set("Cache-Control", "private")
 		http.ServeContent(w, r, part, time.Time{}, bytes.NewReader(data))
-	})
+	}
+	mux.HandleFunc("GET /prover/batches/{id}/heights/{height}/{part}", serve)
+	mux.HandleFunc("GET /prover/batches/{id}/published-opening", serve)
 	return nil
 }

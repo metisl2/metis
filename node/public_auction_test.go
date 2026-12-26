@@ -33,6 +33,37 @@ func auctionTestSignature[T any](t *testing.T, signer *rolesigner.Signer, p prot
 	return protocol.NativeSignature(sig)
 }
 
+func auctionWithNotice(t *testing.T, v *rolesigner.Signer, a protocol.PublicAuction, round, at uint64) protocol.PublicAuction {
+	t.Helper()
+	n, err := protocol.NewRecoveryNotice(a.Open, a.Selection, round, at)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sig := auctionTestSignature(t, v, protocol.NoticeSigning, &n)
+	a.Recovery = protocol.DeliveryRecovery{RecoveryRound: round, Notice: &protocol.SignedRecoveryNotice{Notice: n, OriginalHeightValidatorSignature: sig[:]}}
+	return a
+}
+
+// The mixed settlement fixture uses the first test Validator at H1. Verify a
+// delayed Notice against that unsigned Result after recovery and restart.
+func checkRecoveredAuctionNotice(t *testing.T, n *Node, r *protocol.Record) {
+	t.Helper()
+	v := validatorSigner(t, t.TempDir(), 1)
+	defer func() { _ = v.Close() }()
+	a := protocol.PublicAuction{
+		Open: r.Open, OpenSignature: auctionTestSignature(t, v, protocol.OpenSigning, &r.Open),
+		Selection: r.Selection, SelectionSignature: auctionTestSignature(t, v, protocol.SelectionSigning, &r.Selection),
+		Winner: &r.Winner,
+	}
+	if err := n.ObserveInstalledAuction(&a); err != nil || n.Halted() {
+		t.Fatal("matching historical Selection rejected", err)
+	}
+	first := auctionWithNotice(t, v, a, 1, r.Selection.RevealDeadline+1)
+	if err := n.ObserveInstalledAuction(&first); !errors.Is(err, consensus.ErrSafetyHalt) || !n.Halted() {
+		t.Fatal("missed historical conflict", err)
+	}
+}
+
 func TestProductionHooksExpireAfterAttempt(t *testing.T) {
 	f := newRequestNodes(t, testgenesis.Approved(t))
 	parent := f.n.Head()
@@ -121,16 +152,9 @@ func TestPublicAuctionConflict(t *testing.T) {
 		t.Fatal(err)
 	}
 	newAttempt.SelectionSignature = auctionTestSignature(t, v, protocol.SelectionSigning, &newAttempt.Selection)
-	withNotice := func(a protocol.PublicAuction, round, at uint64) protocol.PublicAuction {
-		n, err := protocol.NewRecoveryNotice(a.Open, a.Selection, round, at)
-		if err != nil {
-			t.Fatal(err)
-		}
-		sig := auctionTestSignature(t, v, protocol.NoticeSigning, &n)
-		a.Recovery = protocol.DeliveryRecovery{RecoveryRound: round, Notice: &protocol.SignedRecoveryNotice{Notice: n, OriginalHeightValidatorSignature: sig[:]}}
-		return a
+	notice := func(round, at uint64) protocol.PublicAuction {
+		return auctionWithNotice(t, v, selected, round, at)
 	}
-	notice := func(round, at uint64) protocol.PublicAuction { return withNotice(selected, round, at) }
 	later := selected.Selection.RevealDeadline + 1
 	first := notice(1, later)
 	forged := newOpen(open.Open.Attempt)
@@ -402,7 +426,7 @@ func TestPublicAuctionConflict(t *testing.T) {
 			if err := snap.CaptureNative(*n.native); err != nil {
 				t.Fatal(err)
 			}
-			if err := collectSnapshotSources(&snap, n.History(), n.Head().H); err != nil {
+			if err := collectSnapshotSources(&snap, n.History(), n.Head().H, nil); err != nil {
 				t.Fatal(err)
 			}
 			base, err := n.authenticateSnapshot(&snap, chainsnapshot.Trust{}, checkpoint.VerifiedAccepted{StateAnchor: n.Head().Anchor(protocol.OutboxCheckpoint{})}, false)
@@ -469,8 +493,10 @@ func TestPublicAuctionConflict(t *testing.T) {
 			if _, err = n.signingReplay(r.Open.Height); err == nil {
 				t.Fatal("offline recovery authorized signing")
 			}
-			if err = n.ObserveInstalledAuction(&first); !errors.Is(err, consensus.ErrSafetyHalt) || !n.Halted() {
-				t.Fatal("missed historical conflict", err)
+			// ApplyAcceptedReplay alone has no authenticated endpoint. The
+			// bound case runs in TestBoundOfflineSignaturePrune.
+			if err = n.ObserveInstalledAuction(&first); err == nil || !strings.Contains(err.Error(), "unsigned replay missing finalized publication") || n.Halted() {
+				t.Fatal("unauthenticated history decided a late Notice", err)
 			}
 		})
 		t.Run("installed release conflict", func(t *testing.T) {
@@ -595,7 +621,7 @@ func TestPublicAuctionConflict(t *testing.T) {
 				if err := n.Import(t.Context(), raw); err != nil {
 					t.Fatal(err)
 				}
-				conflict := withNotice(tc.auction, 1, tc.auction.Selection.RevealDeadline+1)
+				conflict := auctionWithNotice(t, v, tc.auction, 1, tc.auction.Selection.RevealDeadline+1)
 				forged := conflict
 				forged.SelectionSignature = selected.SelectionSignature
 				if err := n.ObserveInstalledAuction(&forged); err == nil || n.Halted() {
@@ -737,7 +763,7 @@ func TestLosingBidDoesNotChangePublication(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		m, blobs, err := da.BuildBatch([][]byte{raw}, f.n.image.Schedule)
+		m, blobs, err := da.BuildBatch([][]byte{raw}, f.n.image.Schedule, f.n.image.GenesisAnchorRoot(), nil)
 		if err != nil {
 			t.Fatal(err)
 		}
