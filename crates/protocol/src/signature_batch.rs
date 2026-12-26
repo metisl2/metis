@@ -4,9 +4,11 @@ use crate::{
     derive_block_id,
     key_reveal::{KeyRevealSidecar, MAX_KEY_REVEALS_PER_CANDIDATE},
     normal::{MAX_REPLAY_SIGNATURE_COUNT, ReplayInputs},
+    signature::verify_ml_dsa_65,
 };
 use alloy_primitives::{B256, Keccak256, keccak256};
 use anyhow::{Context, Result, ensure};
+use ml_dsa::{MlDsa65, VerifyingKey};
 use tree_hash::TreeHash;
 
 pub const SIGNATURE_PUBLIC_VALUES_BYTES: usize = 152;
@@ -112,6 +114,13 @@ pub fn append_auth_height(prior: B256, height: u64, roots: &[[u8; 32]]) -> Resul
     Ok(hash.finalize())
 }
 
+/// A key of the Batch, with what verifying under it derives from its bytes.
+struct Signer {
+    key: SigningKey,
+    id: [u8; 32],
+    expanded: VerifyingKey<MlDsa65>,
+}
+
 /// Checks signatures and exact journal contents for one complete range. The
 /// caller supplies the signature proof version pinned by the
 /// approved program. State authentication must independently match the journal
@@ -121,6 +130,8 @@ pub struct SignatureBatchVerifier<'a> {
     expected: SignaturePublicValues,
     policy: SignaturePolicy,
     enrollment: SignaturePolicy,
+    /// The validator signs every height, and few sequencers win the Bids.
+    signers: Vec<Signer>,
     parent_time: Option<u64>,
     height: u64,
     parent: B256,
@@ -143,6 +154,7 @@ impl<'a> SignatureBatchVerifier<'a> {
             schedule,
             policy: SignaturePolicy::signing(expected.protocol_version)?,
             enrollment: SignaturePolicy::enrollment(expected.protocol_version)?,
+            signers: Vec::new(),
             parent_time: None,
             height: expected.start_height - 1,
             parent: expected.parent_block_id,
@@ -190,12 +202,25 @@ impl<'a> SignatureBatchVerifier<'a> {
             "incomplete signature witness"
         );
         for ((statement, key), signature) in statements.iter().zip(keys).zip(signatures) {
+            let known = self.signers.iter().position(|signer| signer.key == **key);
+            let index = match known {
+                Some(index) => index,
+                None => {
+                    self.signers.push(Signer {
+                        key: (*key).clone(),
+                        id: key.id(self.expected.network_instance_id.0),
+                        expanded: self.policy.parse(key).context("invalid native signature")?,
+                    });
+                    self.signers.len() - 1
+                }
+            };
+            let signer = &self.signers[index];
             ensure!(
-                key.id(inputs.body.context.network_instance_id) == statement.key_id,
+                signer.id == statement.key_id,
                 "signature witness KeyID mismatch"
             );
             ensure!(
-                self.policy.verify(key, &statement.digest, signature),
+                verify_ml_dsa_65(&signer.expanded, &statement.digest, signature),
                 "invalid native signature"
             );
         }

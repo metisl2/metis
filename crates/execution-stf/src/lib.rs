@@ -2,9 +2,10 @@
 pub mod normal;
 pub mod origin;
 pub mod replay;
+mod transactions;
 
-use alloy_consensus::{Receipt, Transaction, TxEnvelope, transaction::SignerRecoverable};
-use alloy_eips::eip2718::{Decodable2718, Typed2718};
+use alloy_consensus::{Receipt, Transaction};
+use alloy_eips::eip2718::Typed2718;
 use alloy_primitives::{Address, B256, Bytes, U256, keccak256};
 use alloy_rlp::{Encodable, decode_exact, encode};
 use alloy_trie::{EMPTY_ROOT_HASH, KECCAK_EMPTY, TrieAccount};
@@ -78,6 +79,7 @@ pub struct Public {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct TransactionResult {
+    pub tx_hash: B256,
     pub post_root: B256,
     #[serde(flatten)]
     pub receipt: TransactionReceipt,
@@ -86,7 +88,6 @@ pub struct TransactionResult {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct TransactionReceipt {
-    pub tx_hash: B256,
     pub receipt_hash: B256,
     pub success: bool,
     pub gas_used: u64,
@@ -485,7 +486,11 @@ fn execute_prefix(
             db,
         )?;
         post_root = db.materialize()?.root_hash()?;
-        results.push(TransactionResult { post_root, receipt });
+        results.push(TransactionResult {
+            tx_hash: keccak256(transaction),
+            post_root,
+            receipt,
+        });
     }
     Ok(Public {
         environment: p,
@@ -528,11 +533,9 @@ fn execute_transaction(
     transaction: &Bytes,
     db: &mut State,
 ) -> Result<(Bytes, alloy_primitives::Bloom, TransactionReceipt)> {
-    let envelope = TxEnvelope::decode_2718_exact(transaction)?;
-    let sender = SignerRecoverable::recover_signer(&envelope)?;
+    let (envelope, sender) = transactions::decode(transaction)?;
     let tx_type = envelope.ty();
     meter.check_reservation(p.gas_limit, envelope.gas_limit())?;
-    let tx_hash = keccak256(transaction);
     let da = U256::from(metis_da_fees::meter_envelope(&envelope, envelope_units)?)
         * U256::from(p.da_price);
     db.adjust_balance(sender, da, false)?;
@@ -585,7 +588,6 @@ fn execute_transaction(
     let result = TransactionReceipt {
         success,
         cumulative_gas_used,
-        tx_hash,
         receipt_hash,
         gas_used,
     };
@@ -595,7 +597,8 @@ fn execute_transaction(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloy_eips::eip2718::EIP1559_TX_TYPE_ID;
+    use alloy_consensus::{TxEnvelope, transaction::SignerRecoverable};
+    use alloy_eips::eip2718::{Decodable2718, EIP1559_TX_TYPE_ID};
     use alloy_primitives::{Log, address};
 
     const VECTOR: &str = include_str!("../../../spec/testvectors/wallet-interval/interval.json");

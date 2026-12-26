@@ -1,7 +1,7 @@
 //! Open the CL frontier carried in a Go Replay Witness and apply typed SSZ value roots.
 use crate::{
     Hash, NetworkInstanceID,
-    smt::{DEPTH, Helpers, Leaf, empty_nodes, hash, roots},
+    smt::{Empty, Helpers, Leaf, empty_nodes, hash, root},
 };
 use alloy_rlp::Header;
 type Root = [u8; 32];
@@ -14,8 +14,10 @@ pub struct Frontier<'a> {
     preimages: Vec<std::borrow::Cow<'a, [u8]>>,
     bits: &'a [u8],
     siblings: &'a [u8],
-    empty: [Root; DEPTH + 1],
+    empty: Empty,
+    parent: Hash,
 }
+
 impl<'a> Frontier<'a> {
     pub fn open(network: NetworkInstanceID, parent: Hash, encoded: &'a [u8]) -> Result<Self> {
         let malformed = "malformed native frontier";
@@ -31,6 +33,7 @@ impl<'a> Frontier<'a> {
             bits: bytes(&mut proof)?,
             siblings: bytes(&mut proof)?,
             empty: empty_nodes(network),
+            parent,
         };
         if !input.is_empty() || !proof.is_empty() {
             return Err(malformed);
@@ -63,10 +66,29 @@ impl<'a> Frontier<'a> {
             });
             out.preimages.push(data.into());
         }
-        if out.root()? != parent {
+        let (before, helpers) = out.root_of(|leaf| leaf.before)?;
+        let slots = helpers.index;
+        if !helpers.hashes.is_empty()
+            || out.bits.len() != slots.div_ceil(8)
+            || !slots.is_multiple_of(8) && out.bits[slots / 8] >> (slots % 8) != 0
+        {
+            return Err("noncanonical native frontier");
+        }
+        if before != parent {
             return Err("native frontier parent root mismatch");
         }
         Ok(out)
+    }
+
+    /// The root with every leaf holding `value`, and what the proof has left.
+    fn root_of(&self, value: fn(&Leaf) -> Root) -> Result<(Hash, Helpers<'a>)> {
+        let mut helpers = Helpers {
+            bits: self.bits,
+            hashes: self.siblings,
+            index: 0,
+        };
+        let root = root(&self.leaves, value, 0, &self.empty, &mut helpers)?;
+        Ok((Hash(root), helpers))
     }
     fn index(&self, path: Root) -> Result<usize> {
         self.leaves
@@ -117,21 +139,12 @@ impl<'a> Frontier<'a> {
         self.preimages[i] = ssz.into();
         Ok(())
     }
+    /// The root with the leaves as written.
     pub fn root(&self) -> Result<Hash> {
-        let mut helpers = Helpers {
-            bits: self.bits,
-            hashes: self.siblings,
-            index: 0,
-        };
-        let (_, after) = roots(&self.leaves, 0, &self.empty, &mut helpers)?;
-        let slots = helpers.index;
-        if !helpers.hashes.is_empty()
-            || self.bits.len() != slots.div_ceil(8)
-            || !slots.is_multiple_of(8) && self.bits[slots / 8] >> (slots % 8) != 0
-        {
-            return Err("noncanonical native frontier");
+        if self.leaves.iter().all(|leaf| leaf.after == leaf.before) {
+            return Ok(self.parent);
         }
-        Ok(Hash(after))
+        Ok(self.root_of(|leaf| leaf.after)?.0)
     }
 }
 fn leaf_hash(path: Root, ns: u16, value: Root) -> Root {
@@ -144,7 +157,7 @@ fn leaf_hash(path: Root, ns: u16, value: Root) -> Root {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{namespace::SEQUENCER_BY_KEY_ID, state_path};
+    use crate::{namespace::SEQUENCER_BY_KEY_ID, smt::DEPTH, state_path};
     use alloy_rlp::{Encodable, encode_list};
 
     fn opening(path: Root, before: Root, data: &[u8], bitmap: &[u8]) -> Vec<u8> {

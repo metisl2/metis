@@ -2,7 +2,7 @@
 mod archive;
 #[path = "../../test-support/history.rs"]
 mod history;
-use alloy_primitives::{B256, Bytes};
+use alloy_primitives::{B256, Bytes, keccak256};
 use alloy_rlp::{Header, PayloadView, decode_exact, encode};
 use anyhow::{Context, Result, ensure};
 use archive::Fixture;
@@ -894,6 +894,10 @@ fn check(sample: &str, height: u64, public: &str) -> Result<()> {
     let (_, result) = verify(&record)?;
     let result = result.expect("NORMAL result");
     let expected: Public = serde_json::from_slice(&std::fs::read(dir.join(public))?)?;
+    // Replay leaves the hashes out: they are those of the raw transactions.
+    let hashes: Vec<_> = txs.iter().map(keccak256).collect();
+    let expected_hashes: Vec<_> = expected.results.iter().map(|r| r.tx_hash).collect();
+    assert_eq!(hashes, expected_hashes);
     assert_eq!(
         result.results,
         expected

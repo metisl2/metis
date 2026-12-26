@@ -114,8 +114,7 @@ impl<'a> ReplayWitness<'a> {
         Option<ExecutedBlock>,
         Vec<[u8; 32]>,
     )> {
-        use metis_protocol::{Hash, native::NativeParent, normal::Input};
-        use ssz::Decode;
+        use metis_protocol::{Hash, native::NativeParent, normal::InputView};
         let Self {
             sections,
             mut native,
@@ -142,8 +141,7 @@ impl<'a> ReplayWitness<'a> {
             )?;
             Vec::new()
         } else {
-            record.authenticate_roles(parent, identity, native.validator(), bidder)?;
-            record.auth_roots()?
+            record.authenticate_obligations(parent, identity, native.validator(), bidder)?
         };
         ensure!(
             record.body.context.publication_plan == context.publication_plan.0,
@@ -189,8 +187,9 @@ impl<'a> ReplayWitness<'a> {
             // Execute the attributed proposal as NORMAL; only discipline was committed on chain.
             record.header.kind = 1;
         }
-        let input = Input::from_ssz_bytes(&record.original_input)
-            .map_err(|e| anyhow::anyhow!("input SSZ: {e:?}"))?;
+        let key_reveal_bytes = InputView::from_canonical_ssz(&record.original_input)
+            .context("input SSZ")?
+            .key_reveal_request_bytes();
         let h: Header = decode_exact(raw_header)?;
         ensure!(
             h.timestamp == record.body.context.execution_time
@@ -219,7 +218,6 @@ impl<'a> ReplayWitness<'a> {
         let mut items = vec![];
         let mut checkpoint = None;
         let mut prev = None;
-        let key_reveal_bytes = input.key_reveal_request_bytes();
         let mut reveal_family = false;
         for raw in requests {
             let (&ty, data) = raw.split_first().context("empty request family")?;
@@ -264,11 +262,16 @@ impl<'a> ReplayWitness<'a> {
             "native post root mismatch"
         );
         ensure!(witness_count_matches?, "incorrect key reveal witness count");
-        let txs = input
+
+        // Nothing below reads the candidate from the record: the transactions
+        // are slices of its bytes, not copies.
+        let original = Bytes::from(Vec::from(std::mem::take(&mut record.original_input)));
+        let txs = InputView::from_canonical_ssz(&original)
+            .context("input SSZ")?
             .transactions
-            .iter()
-            .map(|tx| Bytes::copy_from_slice(tx))
-            .collect::<Vec<_>>();
+            .into_iter()
+            .map(|tx| original.slice_ref(tx))
+            .collect::<Vec<Bytes>>();
         let candidate_hash = keccak256(raw_header);
         let tx_len: usize = txs
             .iter()

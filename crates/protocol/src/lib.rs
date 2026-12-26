@@ -27,7 +27,7 @@ pub use schedule::{
 };
 
 mod identity;
-pub use identity::{Hash, NetworkInstanceID, keccak256};
+pub use identity::{Hash, NetworkInstanceID, keccak256, keccak256_parts};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ConsensusHeight(pub u64);

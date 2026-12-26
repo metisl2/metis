@@ -9,7 +9,7 @@ use metis_protocol::{
     proof_artifact::{append_replay_height, initial_replay_commitment},
     signature_batch::{append_auth_height, initial_auth_list_commitment},
 };
-use ssz::{Decode, Encode};
+use ssz::Encode;
 use std::collections::{BTreeMap, BTreeSet};
 use tree_hash::TreeHash;
 
@@ -445,7 +445,7 @@ fn visit_replay_segments(
         ensure!(declared <= budget, "batch raw byte budget exceeded");
         let raw = decode_segment(segment, MAX_SEGMENT_BYTES)?;
         budget -= raw.len();
-        let mut records = raw.as_slice();
+        let mut records = &raw[..];
         // decode_segment has already checked every record extent and the segment count.
         while !records.is_empty() {
             let len = u32::from_le_bytes(records[..4].try_into()?);
@@ -454,9 +454,7 @@ fn visit_replay_segments(
                 "oversized replay record"
             );
             let (bytes, rest) = records[4..].split_at(len as usize);
-            let inputs = ReplayInputs::from_ssz_bytes(bytes)
-                .map_err(|e| anyhow!("invalid replay inputs: {e:?}"))?;
-            ensure!(inputs.as_ssz_bytes() == bytes, "noncanonical replay inputs");
+            let inputs = ReplayInputs::decode_canonical(bytes)?;
             visit(inputs)?;
             records = rest;
         }
