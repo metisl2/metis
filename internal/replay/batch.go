@@ -109,7 +109,7 @@ func importSignedReplay(ctx context.Context, n *metisnode.Node, history string, 
 		if err != nil {
 			return err
 		}
-		return n.ValidateReplayHistory(input, src)
+		return n.ObserveReplayHistory(input, src)
 	}
 	src, err := settled.ReadHistory(history, h)
 	if err != nil {

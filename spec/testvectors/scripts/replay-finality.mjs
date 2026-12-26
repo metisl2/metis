@@ -70,10 +70,10 @@ for (const name of ["publication-evidence-next/publications.json", ...registry])
   attest(input.Finality);
   result[name] = input;
 }
-for (let h = 1; h <= 4; h++) {
+for (let h = 0; h <= 4; h++) {
   const name = `history/${h}.history.json`;
-  const history = read(name);
-  attest(history.Evidence);
+  const history = h === 0 ? { Evidence: genesis } : read(name);
+  if (h !== 0) attest(history.Evidence);
   result[name] = history;
   if (h > 2) continue;
   // Independently attest a second Beacon block at the same slot. Its

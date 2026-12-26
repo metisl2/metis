@@ -54,10 +54,14 @@ func (n *workingState) verifySourceHistory(h *l1source.History, target common.Ha
 	if err != nil {
 		return verifiedSource{}, err
 	}
+	// Compare the authenticated observation even if its origin cannot open
+	// the requested Plan. A different Plan alone is not a conflict.
+	var originErr error
 	if target != (common.Hash{}) {
-		child, err = n.image.ResolveOrigin(child, target)
-		if err != nil {
-			return verifiedSource{}, err
+		var resolved l1source.Anchor
+		resolved, originErr = n.image.ResolveOrigin(child, target)
+		if originErr == nil {
+			child = resolved
 		}
 	}
 	root, err := n.image.AnchorRoot(child)
@@ -67,6 +71,9 @@ func (n *workingState) verifySourceHistory(h *l1source.History, target common.Ha
 	newest, err := n.preferredSource(root, child, h)
 	if errors.Is(err, l1source.ErrFinalityConflict) {
 		return verifiedSource{}, halt(h)
+	}
+	if originErr != nil {
+		return verifiedSource{}, errors.Join(originErr, err)
 	}
 	return verifiedSource{child, root, newest, sameExecution}, err
 }
@@ -113,7 +120,7 @@ func (n *Node) RestoreHistoryCoverage(height uint64, proof *l1source.History) er
 	if err = storage.CheckInstalledReplay(n.cl, &record); err != nil {
 		return err
 	}
-	if err = n.ValidateReplayHistory(&record, proof); err != nil {
+	if err = n.ObserveReplayHistory(&record, proof); err != nil {
 		return err
 	}
 	build := record.BuildContext()
@@ -390,11 +397,7 @@ func (n *workingState) intervalCoverage(child l1source.Anchor, stored storage.So
 	if _, err := n.image.ResolveOrigin(tip, stored.Plan); err != nil {
 		return false, err
 	}
-	if child.BeaconSlot == parent.BeaconSlot {
-		_, err := child.CompareFinalized(parent)
-		return true, err
-	}
-	return proof.CheckCoveredEndpoint(child)
+	return proof.CheckCoveredEndpoint(parent, child)
 }
 
 func (n *workingState) checkOlderSource(child l1source.Anchor) error {

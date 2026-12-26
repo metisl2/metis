@@ -10,6 +10,36 @@ import (
 	"github.com/ethereum/go-ethereum/ethdb/pebble"
 )
 
+func TestCoveredEndpointAfterSkippedSlot(t *testing.T) {
+	authority, evidence, proof, _ := sourceArchiveFixture(t)
+	parent, err := Authenticate(authority, evidence)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Exercise the interval check after endpoint authentication. The
+	// first child links directly to its parent across an empty slot.
+	proof.Beacon = nil
+	header := &proof.Evidence.Light.Data.Finalized.Beacon
+	header.ParentRoot = parent.Finality
+	header.Slot = parent.BeaconSlot + 2
+	if err := proof.verifyBeaconParent(parent); err != nil {
+		t.Fatal(err)
+	}
+	delayed := parent
+	delayed.BeaconSlot++
+	delayed.Finality[0] ^= 1
+	if ok, err := proof.CheckCoveredEndpoint(parent, delayed); !ok || !errors.Is(err, ErrFinalityConflict) {
+		t.Fatal("a complete path excludes blocks in skipped slots", ok, err)
+	}
+	if ok, err := proof.CheckCoveredEndpoint(parent, parent); !ok || err != nil {
+		t.Fatal("missing authenticated parent", err)
+	}
+	delayed.BeaconSlot = parent.BeaconSlot - 1
+	if ok, err := proof.CheckCoveredEndpoint(parent, delayed); ok || err != nil {
+		t.Fatal("an earlier slot is outside this interval", err)
+	}
+}
+
 func TestArchivedReplayIntervals(t *testing.T) {
 	authority, evidence, first, second := sourceArchiveFixture(t)
 	g, err := Authenticate(authority, evidence)

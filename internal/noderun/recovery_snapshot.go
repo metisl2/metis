@@ -155,8 +155,9 @@ func (s *service) recoverArchiveRange(ctx context.Context, archive peer.ID, trus
 		return empty, err
 	}
 	defer func() { _ = n.Close() }()
+	reader := archiveReader{peer: archive}
 	for n.Head().H < target.H {
-		if err := s.restoreArchiveHeight(ctx, archive, n); err != nil {
+		if err := s.restoreArchiveHeight(ctx, &reader, n); err != nil {
 			return empty, err
 		}
 	}
@@ -166,7 +167,8 @@ func (s *service) recoverArchiveRange(ctx context.Context, archive peer.ID, trus
 	return n.CurrentArchiveCursor(), nil
 }
 
-func (s *service) restoreArchiveHeight(ctx context.Context, archive peer.ID, n *metisnode.Node) error {
+func (s *service) restoreArchiveHeight(ctx context.Context, reader *archiveReader, n *metisnode.Node) error {
+	archive := reader.peer
 	h := n.Head().H + 1
 	bundle, err := s.host.FetchBundle(ctx, archive, h)
 	if err != nil {
@@ -182,7 +184,7 @@ func (s *service) restoreArchiveHeight(ctx context.Context, archive peer.ID, n *
 		}
 		return nil
 	}
-	next, r, err := s.replayProvenArchiveHeight(ctx, archive, n.CurrentArchiveCursor(), bundle)
+	next, r, err := s.replayProvenArchiveHeight(ctx, reader, n.CurrentArchiveCursor(), bundle)
 	if err != nil {
 		return err
 	}

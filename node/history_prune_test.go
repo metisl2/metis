@@ -382,7 +382,19 @@ func checkRetryInterval(t *testing.T, n *Node, child l1source.Anchor, proofs []*
 	if ok, err := n.PublishedL1Coverage(child); err != nil || !ok {
 		t.Fatal("missing original coverage", ok, err)
 	}
-	if ok, err := proofs[retain-1].CheckCoveredEndpoint(child); err != nil || !ok {
+	r, err := n.Records().InstalledReplay(retain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, err := n.PublicationRoot(r.BuildContext().Parent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parent, err := n.working().sourceAnchor(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := proofs[retain-1].CheckCoveredEndpoint(parent, child); err != nil || !ok {
 		t.Fatal("retained proof does not cover endpoint", err)
 	}
 	rows := n.cl.NewBatch()

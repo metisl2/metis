@@ -98,6 +98,15 @@ func TestIndexedHistoryMaintenance(t *testing.T) {
 	}
 	s.runHistoryMaintenance(ctx)
 	checkHistoryReport(t, s, pub, logicalBytes)
+	// Disabling new releases still requires the last receipt's DA
+	// domains. Healthy replacements cannot stand in for those domains.
+	domain, window := pair[0].FailureDomain, s.retention.HistoryWitness
+	s.retention.HistoryWitness = 0
+	pair[0].FailureDomain = "replacement"
+	if changed, err := s.maintainHistoryWitness(ctx, true); changed || !errors.Is(err, errMaintenanceWaiting) {
+		t.Fatal("audit with a different DA domain", changed, err)
+	}
+	pair[0].FailureDomain, s.retention.HistoryWitness = domain, window
 	if err := s.node.Close(); err != nil {
 		t.Fatal(err)
 	}

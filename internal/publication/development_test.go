@@ -11,6 +11,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 
 	"github.com/metisl2/metis/da"
+	"github.com/metisl2/metis/prover"
 )
 
 func TestDevelopmentRecoveryApproval(t *testing.T) {
@@ -57,6 +58,23 @@ func TestDevelopmentRecoveryApproval(t *testing.T) {
 	if err != nil || got == nil || got(profile.ProofConfigHash, 1, da.DevelopmentCodecVersion) != requireNative || got(word(99), 1, da.DevelopmentCodecVersion) != unknownProgram {
 		t.Fatal("historical native policy", err)
 	}
+	profile.RequireNative = false
+	native, err := prover.DevelopmentNativeProfile(1, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	profile.NativeProofConfigHash = &native
+	write()
+	got, err = recoveryApproval(r)
+	if err != nil || got == nil || got(native, 1, da.DevelopmentCodecVersion) != requireNative || got(profile.ProofConfigHash, 1, da.DevelopmentCodecVersion) != recoverFromDA || got(native, 2, da.DevelopmentCodecVersion) != unknownProgram || got(native, 1, 2) != unknownProgram {
+		t.Fatal("distinct development programs", err)
+	}
+	native[0]++
+	write()
+	if got, err := recoveryApproval(r); err == nil || got != nil {
+		t.Fatal("unrecognized historical development program", err)
+	}
+	profile.NativeProofConfigHash = nil
 	profile.ProofConfigHash[0]++
 	write()
 	if got, err := recoveryApproval(r); err == nil || got != nil {

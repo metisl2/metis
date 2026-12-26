@@ -163,17 +163,23 @@ func TestHistoryWitnessPolicy(t *testing.T) {
 func TestHistoryAuditIdentity(t *testing.T) {
 	t.Parallel()
 	s := &service{role: GatewayRole, archives: []peer.ID{"east", "west"}}
-	peers := [2]node.VerifiedArchive{{Peer: "west"}, {Peer: "east"}}
-	mounts := [2]node.VerifiedArchive{{NativeDomain: "west"}, {NativeDomain: "east"}}
+	s.retention.SignatureArchives = []da.RecoveryArchive{{FailureDomain: "east"}, {FailureDomain: "west"}}
+	domains := [2]string{"west", "east"}
+	peers := node.HistoryProgress{Domains: domains, Archives: [2]node.VerifiedArchive{{Peer: "west"}, {Peer: "east"}}}
+	mounts := node.HistoryProgress{Domains: domains, Archives: [2]node.VerifiedArchive{{NativeDomain: "west"}, {NativeDomain: "east"}}}
 	if !s.hasHistoryArchives(peers) || s.hasHistoryArchives(mounts) {
 		t.Fatal("reordered Gateway peers and mounted identities are distinct")
 	}
+	s.retention.SignatureArchives[0].FailureDomain = "new-east"
+	if s.hasHistoryArchives(peers) {
+		t.Fatal("unchanged Gateway peers masked a changed DA domain")
+	}
+	s.retention.SignatureArchives[0].FailureDomain = "east"
 	s.archives[1] = "new-west"
 	if s.hasHistoryArchives(peers) {
 		t.Fatal("Gateway advertised verified coverage for an unverified peer")
 	}
 	s.role = SequencerRole
-	s.retention.SignatureArchives = []da.RecoveryArchive{{FailureDomain: "east"}, {FailureDomain: "west"}}
 	if !s.hasHistoryArchives(mounts) || s.hasHistoryArchives(peers) {
 		t.Fatal("swapped native mounts must not authorize direct peers")
 	}
@@ -305,12 +311,12 @@ func TestNativeHistoryArchives(t *testing.T) {
 	}
 }
 
-func validatorWithHistory(t *testing.T, fixture string) *service {
+func validatorWithHistory(t *testing.T, fixture string) (*service, []publication.Settlement) {
 	t.Helper()
 	if fixture == "" {
 		t.Skip("requires archived two-range settlement fixture")
 	}
-	s, _ := historyWitnessService(t, fixture, 5)
+	s, ranges := historyWitnessService(t, fixture, 5)
 	openWitnessValidator(t, s)
 	for _, a := range s.retention.SignatureArchives {
 		if err := os.CopyFS(filepath.Join(a.Root, "native"), os.DirFS(filepath.Join(fixture, "history"))); err != nil {
@@ -318,13 +324,13 @@ func validatorWithHistory(t *testing.T, fixture string) *service {
 		}
 	}
 	s.retention.SignatureHistory, s.retention.Witness, s.retention.HistoryWitness = 1000, 2000, 3
-	return s
+	return s, ranges
 }
 
 func TestValidatorHistoryWitness(t *testing.T) {
 	ctx := t.Context()
 	fixture := os.Getenv("METIS_RETENTION_FIXTURE")
-	s := validatorWithHistory(t, fixture)
+	s, _ := validatorWithHistory(t, fixture)
 	pair := s.retention.SignatureArchives
 	missing := filepath.Join(pair[1].Root, "native", "2.history.json")
 	if err := os.Rename(missing, missing+".saved"); err != nil {
@@ -479,15 +485,54 @@ func nativeHistoryApproval(t *testing.T, original string) string {
 
 func TestNativeOnlyHistoryWitness(t *testing.T) {
 	fixture := os.Getenv("METIS_RETENTION_FIXTURE")
-	s := validatorWithHistory(t, fixture)
+	s, _ := validatorWithHistory(t, fixture)
+	// Both settlements use the same development program. Change its local
+	// approval for one pass to exercise the cursor with the snapshot fixture.
+	original := os.Getenv("METIS_RECOVERY_APPROVAL")
+	receipt := preserveFirstRange(t, s, fixture, nativeHistoryApproval(t, original))
+	t.Setenv("METIS_RECOVERY_APPROVAL", original)
+	for _, a := range s.retention.SignatureArchives {
+		if err := os.Rename(filepath.Join(a.Root, "history"), filepath.Join(a.Root, "withheld")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	checkRetainedHistory(t, s, fixture, receipt)
+}
+
+func TestHistoricalProgramRetention(t *testing.T) {
+	fixture := os.Getenv("METIS_HISTORY_PROGRAMS")
+	s, ranges := validatorWithHistory(t, fixture)
+	first, next := ranges[0], ranges[1]
+	if first.Accepted.ProofConfigHash == next.Accepted.ProofConfigHash || !first.NativeOnly() || next.NativeOnly() || !publication.KnownHistoryPrograms(ranges) {
+		t.Fatal("expected two finalized programs with different History obligations")
+	}
+	if evidence, err := first.Recovery(); err != nil || evidence != nil {
+		t.Fatal("retired program must retain native History", err)
+	}
+	if evidence, err := next.Recovery(); err != nil || evidence == nil {
+		t.Fatal("successor program did not authorize DA replay", err)
+	}
+	t.Logf("H2 native %s, H5 DA %s", first.Accepted.ProofConfigHash, next.Accepted.ProofConfigHash)
+	// Keep the deployment approval and the H1-H2 witnesses unchanged.
+	receipt := preserveFirstRange(t, s, fixture, os.Getenv("METIS_RECOVERY_APPROVAL"))
+	for _, a := range s.retention.SignatureArchives {
+		for _, file := range []string{"3.history.json", "4.history.json"} {
+			if err := os.Remove(filepath.Join(a.Root, "history", file)); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	checkRetainedHistory(t, s, fixture, receipt)
+}
+
+func preserveFirstRange(t *testing.T, s *service, fixture, path string) *node.HistoryArchiveReceipt {
+	t.Helper()
 	ctx := t.Context()
 	for _, a := range s.retention.SignatureArchives {
 		if err := os.CopyFS(filepath.Join(a.Root, "history"), os.DirFS(filepath.Join(fixture, "history"))); err != nil {
 			t.Fatal(err)
 		}
 	}
-	original := os.Getenv("METIS_RECOVERY_APPROVAL")
-	path := nativeHistoryApproval(t, original)
 	t.Setenv("METIS_RECOVERY_APPROVAL", "")
 	if changed, err := s.maintainHistoryWitness(ctx, true); changed || err == nil || !strings.Contains(err.Error(), "unrecognized History proof configuration") {
 		t.Fatal("unrecognized proof program advanced the cursor", err)
@@ -522,15 +567,12 @@ func TestNativeOnlyHistoryWitness(t *testing.T) {
 			t.Fatal("old program lost native proof at", h, err)
 		}
 	}
-	// Both development settlements use the same program. Change only
-	// the local test approval for the next pass to exercise the cursor
-	// and shared ownership across a preserved and a releasable range.
-	t.Setenv("METIS_RECOVERY_APPROVAL", original)
-	for _, a := range s.retention.SignatureArchives {
-		if err := os.Rename(filepath.Join(a.Root, "history"), filepath.Join(a.Root, "withheld")); err != nil {
-			t.Fatal(err)
-		}
-	}
+	return receipt
+}
+
+func checkRetainedHistory(t *testing.T, s *service, fixture string, receipt *node.HistoryArchiveReceipt) {
+	t.Helper()
+	ctx := t.Context()
 	produceRotationTail(t, s.node, func(uint64, []byte) {})
 	if changed, err := s.maintainHistoryWitness(ctx, true); !changed || err != nil {
 		t.Fatal("preserved history blocked a subsequent eligible settlement", err)
@@ -545,7 +587,7 @@ func TestNativeOnlyHistoryWitness(t *testing.T) {
 		next.Released != 0 || next.Bytes != 0 || next.Retained != 1 {
 		t.Fatal("H5 must unlink its retries but retain the physical proof still held by H2", next, err)
 	}
-	old, err := reopened.node.HistoryArchiveReceipt(p.BatchCommitment)
+	old, err := reopened.node.HistoryArchiveReceipt(receipt.BatchCommitment)
 	if err != nil || !reflect.DeepEqual(old, receipt) {
 		t.Fatal("later recovery changed the native-only receipt", old, err)
 	}

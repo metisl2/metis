@@ -85,11 +85,35 @@ func TestFinalizedHistoryLifecycle(t *testing.T) {
 		s, _ := historyWitnessService(t, fixture, 3)
 		s.role, s.retention.SignatureHistory = GatewayRole, 1
 		s.handlers(t.Context(), true)
+		archive, err := da.OpenArchive(t.TempDir(), false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = archive.Close() }()
+		view := s.node.History()
+		load := func(_ context.Context, h uint64) ([]byte, error) { return s.node.Records().InstalledRecord(h) }
+		policy := da.CollectionPolicy{
+			Opening: view.PublishedOpening, Anchor: view.PublicationAnchor,
+			Through: 2, MaxWait: time.Minute, InstalledHead: view.Records().InstalledHeadAt, ReadInstalled: load,
+		}
+		collect := func(id byte) (da.Prepared, error) {
+			return archive.Collect(t.Context(), view.Records().GenesisHead(), da.SettlementTarget{Instance: common.Hash{id}}, s.image.Schedule, policy, load)
+		}
+		old, err := collect(1)
+		if err != nil || old.Manifest.EndHeight != 2 {
+			t.Fatal("freeze before signature retirement", err)
+		}
 		reclaimDuringNativeExport(t, s, s.node.History(), func(ctx context.Context) (bool, error) {
 			return s.maintainSignatures(ctx, true)
 		})
 		if _, err := s.node.Records().InstalledRecord(2); !errors.Is(err, storage.ErrSignedRecordUnavailable) {
 			t.Fatal("signature remained after the export completed", err)
+		}
+		if raw, err := archive.PreparedInput(old.ID, 2, da.SignatureInput); err != nil || len(raw) == 0 {
+			t.Fatal("missing independent Prepared signature", err)
+		}
+		if got, err := collect(2); err != nil || !reflect.DeepEqual(got, old) {
+			t.Fatal("second target could not acquire the complete frozen batch", err)
 		}
 	})
 	t.Run("WitnessExport", func(t *testing.T) {
@@ -1097,5 +1121,123 @@ func checkSequencerHistoryLifecycle(t *testing.T, fixture string) {
 	}
 	if ok, err := s.l1SigningIntent(4, r.Open.Attempt); err != nil || !ok {
 		t.Fatal("History release erased the Bid journal", err)
+	}
+}
+
+func TestHistoryAuditPreservesEvidence(t *testing.T) {
+	ctx := t.Context()
+	dir := os.Getenv("METIS_RETENTION_FIXTURE")
+	if dir == "" {
+		t.Skip("requires the archived two-range UPDATE settlement fixture")
+	}
+	ref, ranges := historyWitnessService(t, dir, 3)
+	s := serviceAtGenesis(t, filepath.Join(dir, "source"), HistoryFull)
+	s.role = ObserverRole
+	s.retention = ref.retention
+	s.retention.HistoryWitness = 1
+	j, err := da.InstalledSignatureJournal(ctx, 1, 3, 1, s.image.Schedule, ref.node.Records())
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := common.Hash{1}
+	a := protocol.ProofArtifact{Kind: protocol.SignatureRangeProof, ProgramID: id, VerifyingKeyID: id, FormatID: id, PublicValues: j.Bytes(), Proof: []byte{9}}
+	s.proofVerifier = historyFixtureVerifier{j}
+	if err = s.node.InstallSignatureRange(ctx, s.proofVerifier, &a, func(h uint64) (node.EvidenceHeight, error) {
+		b, e := ref.node.ExportBundle(h)
+		if e != nil {
+			return node.EvidenceHeight{}, e
+		}
+		r, e := ref.node.Records().InstalledReplay(h)
+		return node.EvidenceHeight{Record: r, Source: b.Source, Witness: b.Witness}, e
+	}); err != nil {
+		t.Fatal("signature install", err)
+	}
+	facts := historyWitnessFacts(t, dir, ranges[:1])
+	if err = s.node.PublishSettlement(facts); err != nil {
+		t.Fatal(err)
+	}
+	m := da.SettledManifests{ranges[0].Batches[0].Manifest}
+	var manifests [2]atomic.Uint32
+	var withheld atomic.Bool
+	for i := range 2 {
+		ar := serviceAtGenesis(t, filepath.Join(dir, "source"), HistoryArchive)
+		if err := ar.bootstrap(ctx, filepath.Join(dir, "history"), 3); err != nil {
+			t.Fatal(err)
+		}
+		if err = ar.node.PublishSettlement(facts); err != nil {
+			t.Fatal(err)
+		}
+		if err = ar.node.InstallFinalizedRange(ctx, m, nil); err != nil {
+			t.Fatal("prepare native archive", err)
+		}
+		srv := ar.host.ServeHistoryParts(func(h, part uint64) (storage.ReplayBundle, storage.WitnessIndex, error) {
+			b, w, e := ar.node.ExportReplayPart(h, part)
+			b.Record = nil
+			if i == 1 && h == 2 {
+				withheld.Store(true)
+				b.Source = nil
+			}
+			return b, w, e
+		})
+		ar.host.ServeFinalizedManifests(func(id common.Hash) ([]byte, error) {
+			manifests[i].Add(1)
+			return ar.finalizedManifest(id)
+		})
+		srv.ServeSignatureEvidence(func(h uint64) (*protocol.ProofArtifact, error) { return ar.node.History().SignatureEvidence(h) }, func(h uint64) (protocol.HistoryEvidenceRange, protocol.HistoryEvidenceRange, error) {
+			return ar.node.History().EvidenceCoverage(h)
+		})
+		srv.ServeReplayRecords(func() p2p.CanonicalReplaySource { return ar.node.History().Records() })
+		if err = s.host.Connect(ctx, peer.AddrInfo{ID: ar.host.ID(), Addrs: ar.host.Addrs()}); err != nil {
+			t.Fatal(err)
+		}
+		s.archives = append(s.archives, ar.host.ID())
+	}
+	beforeSig, beforeFinal, err := s.node.History().EvidenceCoverage(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	changed, cause := s.maintainHistoryWitness(ctx, true)
+	if !withheld.Load() || manifests[0].Load() != 1 || manifests[1].Load() != 1 {
+		t.Fatalf("expected one certificate per Archive through the missing H2 witness, got %d and %d, err=%v", manifests[0].Load(), manifests[1].Load(), cause)
+	}
+	afterSig, afterFinal, err := s.node.History().EvidenceCoverage(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := s.node.HistoryProgress()
+	if err != nil {
+		t.Fatal(err)
+	}
+	native, err := s.node.HasNativeSource(2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if changed || cause == nil || p.Through != 0 || !native || beforeSig.End != 3 || beforeSig != afterSig || beforeFinal != afterFinal {
+		t.Fatalf("maintenance: changed=%v err=%v history-through=%d H2-native=%v, H1 signature coverage end %d->%d finalized coverage end %d->%d", changed, cause, p.Through, native, beforeSig.End, afterSig.End, beforeFinal.End, afterFinal.End)
+	}
+	if err = s.node.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err := pebble.New(filepath.Join(s.dataDir, "genesis", "cl"), 16, 16, "", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := db.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	for _, h := range []uint64{1, 2, 3} {
+		sig, err := db.Has(storage.SignatureReplayKey(h))
+		if err != nil {
+			t.Fatal(err)
+		}
+		final, err := db.Has(storage.FinalizedReplayKey(h))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !sig || final {
+			t.Errorf("after failed maintenance H%d signature-ref=%v finalized-ref=%v", h, sig, final)
+		}
 	}
 }

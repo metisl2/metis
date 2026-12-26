@@ -183,7 +183,8 @@ func (s *service) stageEvidenceSuffix(ctx context.Context, from peer.ID, parent 
 			published = installed
 		}
 		input, err := s.fetchEvidenceHeight(ctx, peers, h, &published)
-		if err != nil {
+		conflict := errors.Is(err, l1source.ErrFinalityConflict)
+		if err != nil && !conflict {
 			return err
 		}
 		raw, err := protocol.MarshalSSZ(&input.Record)
@@ -209,14 +210,15 @@ func (s *service) stageEvidenceSuffix(ctx context.Context, from peer.ID, parent 
 		if err := encoder.Encode(row); err != nil {
 			return err
 		}
-		if h == end {
+		// Recheck a contradiction under the installer, including all earlier
+		// tentative parents. There is no valid cursor for further downloads.
+		// The installer still requires the complete range before committing.
+		if h == end || conflict {
 			break
 		}
 	}
-	if _, err := file.Seek(0, io.SeekStart); err != nil {
-		return err
-	}
-	return nil
+	_, err = file.Seek(0, io.SeekStart)
+	return err
 }
 
 // Serialize final admission and publication after all network reads have completed.
@@ -295,9 +297,12 @@ search:
 				if err != nil {
 					break
 				}
-				var ok bool
-				next, ok = matchEvidenceBundle(b, &input.Record, *published)
-				if !ok {
+				next, err = matchEvidenceBundle(b, &input.Record, *published)
+				if errors.Is(err, l1source.ErrFinalityConflict) {
+					input.Source, input.Witness = b.Source, b.Witness
+					return input, err
+				}
+				if err != nil {
 					continue
 				}
 				input.Source, input.Witness = b.Source, b.Witness
@@ -320,20 +325,19 @@ search:
 }
 
 // A proven record may be available separately from the base bundle.
-func matchEvidenceBundle(b storage.ReplayBundle, record *protocol.ReplayRecord, parent metisnode.ReplaySourceCursor) (metisnode.ReplaySourceCursor, bool) {
+func matchEvidenceBundle(b storage.ReplayBundle, record *protocol.ReplayRecord, parent metisnode.ReplaySourceCursor) (metisnode.ReplaySourceCursor, error) {
 	if len(b.Witness) == 0 {
-		return parent, false
+		return parent, p2p.ErrMissingWitness
 	}
 	if len(b.Record) != 0 {
 		r, err := protocol.DecodeRecord(b.Record)
 		if err != nil || r.Header != record.Header {
-			return parent, false
+			return parent, p2p.ErrMissingWitness
 		}
 	}
 	// Leave authenticated contradictions for the installer. A missing or
 	// invalid proof should try the next Archive.
-	next, err := parent.Next(record, b.Source)
-	return next, err == nil || errors.Is(err, l1source.ErrFinalityConflict)
+	return parent.Next(record, b.Source)
 }
 
 func (s *service) fetchRangeKeys(ctx context.Context, view *metisnode.History, peers []peer.ID, r *protocol.ReplayRecord) (map[protocol.Hash]protocol.SigningKey, error) {

@@ -8,14 +8,18 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/ethdb/pebble"
+	"github.com/libp2p/go-libp2p/core/peer"
 
 	"github.com/metisl2/metis/consensus"
+	"github.com/metisl2/metis/da"
 	"github.com/metisl2/metis/internal/jsonfile"
 	"github.com/metisl2/metis/l1source"
 	"github.com/metisl2/metis/node"
+	"github.com/metisl2/metis/p2p"
 	"github.com/metisl2/metis/storage"
 )
 
@@ -71,8 +75,12 @@ func TestRecoveredFinalityHalt(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		height uint64
+		entry  string
 	}{
-		{"offline candidate", 2}, {"released publication", 1},
+		{"offline candidate", 2, "stage"}, {"released publication", 1, "stage"},
+		{"signed retry", 2, "replay"}, {"supplement", 2, "restore"},
+		{"supplement without ancestry", 2, "incomplete"},
+		{"older supplement", 2, "older"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
@@ -80,7 +88,7 @@ func TestRecoveredFinalityHalt(t *testing.T) {
 			if tc.height == 2 {
 				s, _, _ = recoveredSigningPrefix(t, fixture)
 			} else {
-				s = validatorWithHistory(t, fixture)
+				s, _ = validatorWithHistory(t, fixture)
 				if changed, err := s.maintainHistoryWitness(ctx, true); err != nil || !changed {
 					t.Fatal("release", err)
 				}
@@ -92,9 +100,13 @@ func TestRecoveredFinalityHalt(t *testing.T) {
 				t.Fatal("unexpected native coverage", err)
 			}
 			before := s.node.Head()
+			observed := tc.height
+			if tc.entry == "older" {
+				observed = 0 // Genesis predates the original H2 parent.
+			}
 			read := func(suffix string) l1source.History {
 				t.Helper()
-				src, err := jsonfile.Read[l1source.History](filepath.Join(fixture, "history", fmt.Sprintf("%d.%s.json", tc.height, suffix)))
+				src, err := jsonfile.Read[l1source.History](filepath.Join(fixture, "history", fmt.Sprintf("%d.%s.json", observed, suffix)))
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -132,7 +144,7 @@ func TestRecoveredFinalityHalt(t *testing.T) {
 			if _, err = cursor.Next(&record, raw); !errors.Is(err, l1source.ErrFinalityConflict) || s.node.Halted() {
 				t.Fatal("download misclassified a contradictory endpoint", err)
 			}
-			if _, ok := matchEvidenceBundle(storage.ReplayBundle{Witness: []byte{1}, Source: raw}, &record, cursor); !ok {
+			if _, err := matchEvidenceBundle(storage.ReplayBundle{Witness: []byte{1}, Source: raw}, &record, cursor); !errors.Is(err, l1source.ErrFinalityConflict) {
 				t.Fatal("download discarded authenticated conflict evidence")
 			}
 			bad := fork
@@ -140,7 +152,23 @@ func TestRecoveredFinalityHalt(t *testing.T) {
 			if err := s.node.StageHistory(&bad); err == nil || s.node.Halted() {
 				t.Fatal("unauthenticated observation", err)
 			}
-			if err := s.node.StageHistory(&fork); !errors.Is(err, consensus.ErrSafetyHalt) || !s.node.Halted() {
+			switch tc.entry {
+			case "stage":
+				err = s.node.StageHistory(&fork)
+			case "replay":
+				err = s.node.StageReplayHistory(&fork, &record)
+			case "restore", "incomplete", "older":
+				if tc.entry == "older" {
+					if err := s.node.RestoreHistoryCoverage(tc.height, &control); !errors.Is(err, l1source.ErrNotSuccessor) || s.node.Halted() {
+						t.Fatal("consistent older endpoint", err)
+					}
+				}
+				if tc.entry == "incomplete" {
+					fork = incomplete
+				}
+				err = s.node.RestoreHistoryCoverage(tc.height, &fork)
+			}
+			if !errors.Is(err, consensus.ErrSafetyHalt) || !s.node.Halted() {
 				t.Fatal("authenticated contradiction did not halt", err)
 			}
 			if err := s.node.Close(); err != nil {
@@ -165,6 +193,71 @@ func TestRecoveredFinalityHalt(t *testing.T) {
 			defer func() { _ = n.Close() }()
 			if !n.Halted() || n.Head() != before {
 				t.Fatal("halt or installed head changed on restart")
+			}
+		})
+	}
+}
+
+func TestRecoveredFinalitySuffix(t *testing.T) {
+	fixture := conflictingHistoryFixture(t)
+	ctx := t.Context()
+	other, err := jsonfile.Read[l1source.History](filepath.Join(fixture, "history", "2.conflict.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []string{"control", "complete", "incomplete"} {
+		t.Run(test, func(t *testing.T) {
+			s, ranges, _ := recoveredSigningPrefix(t, fixture)
+			if err := s.node.PublishSettlement(historyWitnessFacts(t, fixture, ranges)); err != nil {
+				t.Fatal(err)
+			}
+			native := serviceAtGenesis(t, filepath.Join(fixture, "source"), HistoryArchive)
+			if err := native.bootstrap(ctx, filepath.Join(fixture, "history"), 5); err != nil {
+				t.Fatal(err)
+			}
+			alt := other
+			if test == "incomplete" {
+				alt.Beacon = nil
+			}
+			src, err := json.Marshal(alt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			endpoint, err := l1source.Authenticate(s.image.SourceAuthority(), alt.Evidence)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.node.PublishedL1Coverage(endpoint); !errors.Is(err, l1source.ErrFinalityConflict) {
+				t.Fatal("not a contradictory endpoint", err)
+			}
+			var highest atomic.Uint64
+			srv := native.host.ServeHistoryParts(func(h, part uint64) (storage.ReplayBundle, storage.WitnessIndex, error) {
+				b, idx, e := native.node.ExportReplayPart(h, part)
+				highest.Store(h)
+				if h == 4 && len(b.Source) > 0 && test != "control" {
+					b.Source = src
+				}
+				return b, idx, e
+			})
+			srv.ServeReplayRecords(func() p2p.CanonicalReplaySource { return native.node.History().Records() })
+			if err := s.host.Connect(ctx, peer.AddrInfo{ID: native.host.ID(), Addrs: native.host.Addrs()}); err != nil {
+				t.Fatal(err)
+			}
+			step := &historyStep{from: native.host.ID(), parent: s.node.Head()}
+			s.syncer.active = step
+			defer func() { s.syncer.active = nil }()
+			m := da.SettledManifests{ranges[1].Batches[0].Manifest}
+			err = s.syncEvidenceSuffix(ctx, step, 3, 5, nil, m)
+			if test == "control" {
+				if err != nil || s.node.Head().H != 5 || s.node.Halted() {
+					t.Fatal("normal suffix", err)
+				}
+				return
+			}
+			// H5 inherits B. After a conflict at H4, the tentative cursor is
+			// still A and cannot be used to decide what H5 should carry.
+			if !errors.Is(err, consensus.ErrSafetyHalt) || !s.node.Halted() || s.node.Head().H != 2 || highest.Load() != 4 {
+				t.Fatalf("H4 conflict: fetched H%d, installed H%d, halted=%v, err=%v", highest.Load(), s.node.Head().H, s.node.Halted(), err)
 			}
 		})
 	}

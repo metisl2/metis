@@ -192,7 +192,7 @@ func Apply(ctx context.Context, n *metisnode.Node, history string, entry *da.Rep
 			}
 		}
 		if src != nil || recovery == nil {
-			return n.ValidateReplayHistory(input, src)
+			return n.ObserveReplayHistory(input, src)
 		}
 		return nil
 	}

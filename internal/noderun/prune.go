@@ -83,11 +83,37 @@ func (s *service) verifiedWitnessArchives(height uint64) []peer.ID {
 	return sources
 }
 
+// One reader per peer and audit. A finalized certificate covers the full
+// installed interval. Rechecking it for each row would rescan the whole
+// settlement for every witness when its certificate is absent locally.
+type archiveReader struct {
+	peer      peer.ID
+	finalized protocol.HistoryEvidenceRange
+}
+
+func (r *archiveReader) manifests(ctx context.Context, host *p2p.Host, h uint64, f protocol.HistoryEvidenceRange) (da.SettledManifests, error) {
+	if f.Start > h || f.End < h {
+		return nil, errors.New("archive manifest excludes replay height")
+	}
+	if r.finalized == f {
+		return nil, nil
+	}
+	m, err := host.FetchFinalizedManifest(ctx, r.peer, f.ID)
+	if err != nil {
+		return nil, archiveFetchError(ctx, r.peer, err)
+	}
+	if m.First().StartHeight != f.Start || m.Last().EndHeight != f.End {
+		return nil, errors.New("archive manifest differs from advertised range")
+	}
+	return m, nil
+}
+
 // replayArchive authenticates the range starting after the trusted cursor.
 // A freshly imported Full first checks that the peer arrives at its snapshot.
 func (s *service) replayArchive(ctx context.Context, id peer.ID, cur metisnode.ArchiveCursor, through uint64) (metisnode.ArchiveCursor, error) {
 	view := s.node.History()
 	base, _ := view.SnapshotHead()
+	reader := archiveReader{peer: id}
 	for cur.Head.H < through {
 		height := cur.Head.H + 1
 		bundle, err := s.host.FetchBundle(ctx, id, height)
@@ -105,7 +131,7 @@ func (s *service) replayArchive(ctx context.Context, id peer.ID, cur metisnode.A
 			return cur, archiveFetchError(ctx, id, err)
 		}
 		if len(bundle.Record) == 0 {
-			cur, _, err = s.replayProvenArchiveHeight(ctx, id, cur, bundle)
+			cur, _, err = s.replayProvenArchiveHeight(ctx, &reader, cur, bundle)
 			if err != nil {
 				return cur, err
 			}
@@ -333,7 +359,8 @@ func (s *service) prune(w http.ResponseWriter, r *http.Request) {
 	}{from, to, target, s.archives})
 }
 
-func (s *service) replayProvenArchiveHeight(ctx context.Context, id peer.ID, cur metisnode.ArchiveCursor, b storage.ReplayBundle) (metisnode.ArchiveCursor, *protocol.ReplayRecord, error) {
+func (s *service) replayProvenArchiveHeight(ctx context.Context, reader *archiveReader, cur metisnode.ArchiveCursor, b storage.ReplayBundle) (metisnode.ArchiveCursor, *protocol.ReplayRecord, error) {
+	id := reader.peer
 	h := cur.Head.H + 1
 	page, err := s.host.HistoryAvailability(ctx, id, p2p.AvailabilityRequest{Height: h})
 	if err != nil {
@@ -346,17 +373,12 @@ func (s *service) replayProvenArchiveHeight(ctx context.Context, id peer.ID, cur
 	if err != nil {
 		return cur, nil, archiveFetchError(ctx, id, err)
 	}
-	var end uint64
 	var proof *protocol.ProofArtifact
 	var m da.SettledManifests
-	if page.FinalizedRange.Start != 0 {
-		m, err = s.host.FetchFinalizedManifest(ctx, id, page.FinalizedRange.ID)
+	if f := page.FinalizedRange; f.Start != 0 {
+		m, err = reader.manifests(ctx, s.host, h, f)
 		if err != nil {
-			return cur, nil, archiveFetchError(ctx, id, err)
-		}
-		end = m.Last().EndHeight
-		if m.First().StartHeight > h || end < h {
-			return cur, nil, errors.New("archive manifest excludes replay height")
+			return cur, nil, err
 		}
 	} else {
 		if s.proofVerifier == nil || page.SignatureRange.Start == 0 {
@@ -370,22 +392,25 @@ func (s *service) replayProvenArchiveHeight(ctx context.Context, id peer.ID, cur
 		if err != nil || j.StartHeight > h || j.EndHeight < h {
 			return cur, nil, errors.New("archive proof excludes height")
 		}
-		end = j.EndHeight
 		if err := s.proofConfig.Approve(j, proof); err != nil {
 			return cur, nil, err
 		}
 	}
 	var next metisnode.ArchiveCursor
-	err = s.withWriter(func(w chainWriter) error {
-		_, err := w.installRange(ctx, end, proof, m, nil)
-		if err != nil {
-			return err
+	err = s.withWriter(func(chainWriter) error {
+		if m != nil || proof != nil {
+			if err := s.node.VerifyArchiveRange(ctx, s.proofVerifier, proof, m); err != nil {
+				return err
+			}
 		}
 		next, err = replayInstalledWitness(ctx, s.node.History(), cur, r, b)
 		return err
 	})
 	if err != nil {
 		return cur, nil, err
+	}
+	if m != nil {
+		reader.finalized = page.FinalizedRange
 	}
 	return next, r, nil
 }

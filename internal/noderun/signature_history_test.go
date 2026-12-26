@@ -539,7 +539,9 @@ func TestProofHistoryPublicKeys(t *testing.T) {
 		t.Fatal(err)
 	}
 	parent := recovery.node.Head()
-	restore := func() error { return client.restoreArchiveHeight(ctx, sourcePeer.ID, recovery.node) }
+	restore := func() error {
+		return client.restoreArchiveHeight(ctx, &archiveReader{peer: sourcePeer.ID}, recovery.node)
+	}
 	if err := restore(); !errors.Is(err, protocol.ErrPublicKeyUnavailable) || errors.Is(err, errArchiveUnavailable) || recovery.node.Head() != parent {
 		t.Fatalf("substituted archive key at H%d: %v", recovery.node.Head().H, err)
 	}

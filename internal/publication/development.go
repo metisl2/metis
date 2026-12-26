@@ -16,11 +16,12 @@ import (
 )
 
 type developmentProfile struct {
-	Route           settlementview.Identity
-	ProtocolVersion protocol.ProtocolVersion
-	HistoryVersion  protocol.HistoryVersion
-	ProofConfigHash common.Hash
-	RequireNative   bool `json:",omitempty"`
+	Route                 settlementview.Identity
+	ProtocolVersion       protocol.ProtocolVersion
+	HistoryVersion        protocol.HistoryVersion
+	ProofConfigHash       common.Hash
+	NativeProofConfigHash *common.Hash `json:",omitempty"`
+	RequireNative         bool         `json:",omitempty"`
 }
 
 // The local test harness pins this deployment before accepting any test
@@ -40,8 +41,20 @@ func developmentApproval(r Route) (approveProgram, error) {
 	if _, ok := r.Rules.Versions[p.HistoryVersion]; !ok || p.ProtocolVersion == 0 || p.ProofConfigHash != prover.DevelopmentProfile(p.ProtocolVersion, p.HistoryVersion) {
 		return nil, errors.New("invalid isolated settlement recovery approval")
 	}
+	if p.NativeProofConfigHash != nil {
+		expected, err := prover.DevelopmentNativeProfile(p.ProtocolVersion, p.HistoryVersion)
+		if err != nil || *p.NativeProofConfigHash != expected {
+			return nil, errors.New("invalid historical development approval")
+		}
+	}
 	return func(hash common.Hash, v protocol.ProtocolVersion, codec protocol.DACodecVersion) historyPolicy {
-		if hash != p.ProofConfigHash || v != p.ProtocolVersion || codec != da.DevelopmentCodecVersion {
+		if v != p.ProtocolVersion || codec != da.DevelopmentCodecVersion {
+			return unknownProgram
+		}
+		if p.NativeProofConfigHash != nil && hash == *p.NativeProofConfigHash {
+			return requireNative
+		}
+		if hash != p.ProofConfigHash {
 			return unknownProgram
 		}
 		if p.RequireNative {

@@ -81,8 +81,8 @@ func (s *service) maintainHistoryWitness(ctx context.Context, manual bool) (bool
 		return false, fmt.Errorf("%w: History needs a live node and verified registration", errMaintenanceWaiting)
 	}
 	audit := target.Head.H == p.Through
-	if audit && !s.hasHistoryArchives(p.Archives) {
-		return false, fmt.Errorf("%w: configured native Archives differ from the retained History receipt", errMaintenanceWaiting)
+	if audit && !s.hasHistoryArchives(p) {
+		return false, fmt.Errorf("%w: configured DA or native Archives differ from the retained History receipt", errMaintenanceWaiting)
 	}
 	recovered, err := recoveryarchive.VerifyPair(ctx, s.image, s.retention.SettlementRoute, s.retention.SignatureArchives, target, view)
 	if err != nil {
@@ -110,17 +110,20 @@ func (s *service) maintainHistoryWitness(ctx context.Context, manual bool) (bool
 
 // An audit cannot replace the receipt used for a relay or publication.
 // A new complete settlement rechecks the full prefix and binds its own pair.
-func (s *service) hasHistoryArchives(saved [2]node.VerifiedArchive) bool {
-	for _, a := range saved {
+func (s *service) hasHistoryArchives(p node.HistoryProgress) bool {
+	for i, a := range p.Archives {
+		if !slices.ContainsFunc(s.retention.SignatureArchives, func(m da.RecoveryArchive) bool {
+			return m.FailureDomain == p.Domains[i]
+		}) {
+			return false
+		}
 		switch s.role {
 		case ObserverRole, GatewayRole:
 			if a.NativeDomain != "" || a.Peer == "" || !slices.Contains(s.archives, a.Peer) {
 				return false
 			}
 		case SequencerRole, ValidatorRole:
-			if a.Peer != "" || a.NativeDomain == "" || !slices.ContainsFunc(s.retention.SignatureArchives, func(m da.RecoveryArchive) bool {
-				return m.FailureDomain == a.NativeDomain
-			}) {
+			if a.Peer != "" || a.NativeDomain == "" || a.NativeDomain != p.Domains[i] {
 				return false
 			}
 		default:

@@ -89,10 +89,30 @@ func (n *History) SignatureEvidence(h uint64) (*protocol.ProofArtifact, error) {
 	return &a, nil
 }
 
+// Only an installation may load a missing suffix or publish coverage. A nil
+// installation verifies the archive against the existing records in place.
+type rangeInstallation struct {
+	load    func(uint64) (EvidenceHeight, error)
+	matched *History
+}
+
+// VerifyArchiveRange checks one remote certificate under the coordinator.
+// A failed archive check must leave all installed replay references intact.
+func (n *Node) VerifyArchiveRange(ctx context.Context, v protocol.SignatureProofVerifier, a *protocol.ProofArtifact, s da.SettledManifests) error {
+	if s != nil {
+		return n.finalizedRange(ctx, s, nil)
+	}
+	return n.signatureRange(ctx, v, a, nil)
+}
+
 // InstallSignatureRange requires the coordinator and a caller that has checked
 // live signer obligations. load supplies missing suffixes and any snapshot prefix
 // that must be reconstructed from Genesis.
 func (n *Node) InstallSignatureRange(ctx context.Context, v protocol.SignatureProofVerifier, a *protocol.ProofArtifact, load func(uint64) (EvidenceHeight, error)) error {
+	return n.signatureRange(ctx, v, a, &rangeInstallation{load: load})
+}
+
+func (n *Node) signatureRange(ctx context.Context, v protocol.SignatureProofVerifier, a *protocol.ProofArtifact, install *rangeInstallation) error {
 	if n.halted {
 		return consensus.ErrSafetyHalt
 	}
@@ -107,7 +127,7 @@ func (n *Node) InstallSignatureRange(ctx context.Context, v protocol.SignaturePr
 	if err != nil {
 		return err
 	}
-	return n.installEvidenceRange(ctx, j, id, a, v, nil, load)
+	return n.processEvidenceRange(ctx, j, id, a, v, nil, install)
 }
 
 // finalizedRangeEvidence certifies the heights of one finalized settlement by
@@ -162,7 +182,7 @@ func (n *History) FinalizedManifest(id common.Hash) ([]byte, error) {
 // using the locally verified Accepted identity, which commits to all of them.
 // Its parent and successor include the Outbox.
 func (n *Node) InstallFinalizedRange(ctx context.Context, s da.SettledManifests, load func(uint64) (EvidenceHeight, error)) error {
-	return n.installFinalizedRange(ctx, s, load, nil)
+	return n.finalizedRange(ctx, s, &rangeInstallation{load: load})
 }
 
 // PrepareFinalizedHistory checks immutable installed inputs without holding the
@@ -206,9 +226,10 @@ func (n *Node) PrepareFinalizedHistory(ctx context.Context, s da.SettledManifest
 			return nil, err
 		}
 	}
-	return func() error { return n.installFinalizedRange(ctx, s, nil, view) }, nil
+	return func() error { return n.finalizedRange(ctx, s, &rangeInstallation{matched: view}) }, nil
 }
-func (n *Node) installFinalizedRange(ctx context.Context, s da.SettledManifests, load func(uint64) (EvidenceHeight, error), matched *History) error {
+
+func (n *Node) finalizedRange(ctx context.Context, s da.SettledManifests, install *rangeInstallation) error {
 	if n.halted {
 		return consensus.ErrSafetyHalt
 	}
@@ -251,8 +272,8 @@ func (n *Node) installFinalizedRange(ctx context.Context, s da.SettledManifests,
 	if len(s) == 1 {
 		j.AuthListCommitment = first.AuthListCommitment
 	}
-	if matched != nil {
-		if matched.cl != n.cl || last.EndHeight > n.head.H || first.NetworkInstanceID != n.image.NetworkInstanceID() || last.LastBlockID != end.Head.BlockID {
+	if install != nil && install.matched != nil {
+		if install.matched.cl != n.cl || last.EndHeight > n.head.H || first.NetworkInstanceID != n.image.NetworkInstanceID() || last.LastBlockID != end.Head.BlockID {
 			return errors.New("matched finalized history changed")
 		}
 		// The current endpoint and parent above authenticate the immutable prefix
@@ -266,7 +287,7 @@ func (n *Node) installFinalizedRange(ctx context.Context, s da.SettledManifests,
 		}
 		return n.commitEvidenceRange(ctx, j, nil, rangeInstallIntent{Parent: n.head, Artifact: end.ID, Finalized: &finalizedRangeEvidence{view.Instance, *end, s}}, nil)
 	}
-	return n.installEvidenceRange(ctx, j, end.ID, nil, nil, &finalizedRangeEvidence{view.Instance, *end, s}, load)
+	return n.processEvidenceRange(ctx, j, end.ID, nil, nil, &finalizedRangeEvidence{view.Instance, *end, s}, install)
 }
 
 // finalizedEndpoints finds the Accepted record that commits to the manifests
@@ -342,7 +363,11 @@ func (n *Node) hasFinalizedCertificate(s da.SettledManifests, id common.Hash, en
 	return false, nil
 }
 
-func (n *Node) installEvidenceRange(ctx context.Context, j protocol.SignaturePublicValues, id common.Hash, a *protocol.ProofArtifact, v protocol.SignatureProofVerifier, final *finalizedRangeEvidence, load func(uint64) (EvidenceHeight, error)) error {
+func (n *Node) processEvidenceRange(ctx context.Context, j protocol.SignaturePublicValues, id common.Hash, a *protocol.ProofArtifact, v protocol.SignatureProofVerifier, final *finalizedRangeEvidence, install *rangeInstallation) error {
+	var load func(uint64) (EvidenceHeight, error)
+	if install != nil {
+		load = install.load
+	}
 	if n.halted {
 		return consensus.ErrSafetyHalt
 	}
@@ -395,6 +420,9 @@ func (n *Node) installEvidenceRange(ctx context.Context, j protocol.SignaturePub
 		if err := n.checkRangeAuthorization(intent, a); err != nil {
 			return err
 		}
+	}
+	if install == nil {
+		return nil
 	}
 	committing = true
 	return n.commitEvidenceRange(ctx, j, a, intent, keys)
@@ -540,10 +568,10 @@ func (n *Node) prepareEvidenceRange(ctx context.Context, j protocol.SignaturePub
 		if err != nil {
 			return input.Record, err
 		}
-		if err := n.checkRangeKeys(&input, keys); err != nil {
-			return input.Record, err
-		}
 		if h <= base {
+			if err := n.checkRangeKeys(&input, keys); err != nil {
+				return input.Record, err
+			}
 			prefix, _, err = n.AdvanceProvenArchiveCursor(ctx, prefix, &input.Record, storage.ReplayBundle{Source: input.Source, Witness: input.Witness})
 			if err == nil && h == base && prefix.Head != n.historyBase.Head {
 				err = errors.New("reconstructed proof prefix differs from authenticated snapshot")
@@ -552,6 +580,11 @@ func (n *Node) prepareEvidenceRange(ctx context.Context, j protocol.SignaturePub
 		}
 		step, err := work.preflightReplay(ctx, &input, &outbox, n.haltSource)
 		if err != nil {
+			return input.Record, err
+		}
+		// A download can end at an independently contradictory source,
+		// before fetching keys. Only a verified step may contribute keys.
+		if err := n.checkRangeKeys(&input, keys); err != nil {
 			return input.Record, err
 		}
 		return input.Record, n.stageEvidenceStep(intent, step)

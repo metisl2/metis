@@ -18,6 +18,16 @@ import (
 	"github.com/metisl2/metis/storage"
 )
 
+// ObserveReplayHistory handles a supplied observation at an installed height
+// under the writer. It never stages a new publication candidate.
+func (n *Node) ObserveReplayHistory(r *protocol.ReplayRecord, src *l1source.History) error {
+	err := n.ValidateReplayHistory(r, src)
+	if src != nil && errors.Is(err, l1source.ErrFinalityConflict) {
+		return n.haltSource(src)
+	}
+	return err
+}
+
 // ValidateReplayHistory checks an overlapping height against its original
 // parent. A supplied proof is checked independently of any cached observation.
 func (n *Node) ValidateReplayHistory(r *protocol.ReplayRecord, src *l1source.History) error {
@@ -43,6 +53,7 @@ func (n *Node) ValidateReplayHistory(r *protocol.ReplayRecord, src *l1source.His
 }
 
 func (n *workingState) validateUpdateHistory(build protocol.BuildContext, root common.Hash, src *l1source.History) error {
+	supplied := src != nil
 	parent, err := n.sourceAnchor(root)
 	if err != nil {
 		return err
@@ -62,6 +73,22 @@ func (n *workingState) validateUpdateHistory(build protocol.BuildContext, root c
 		src = &h
 	}
 	child, err := src.Successor(n.image.SourceAuthority(), parent)
+	// Successor returns a nonzero endpoint only after authentication.
+	if supplied && errors.Is(err, l1source.ErrNotSuccessor) && child.BeaconSlot < parent.BeaconSlot {
+		return n.checkOlderSource(child)
+	}
+	// Only a complete path proves intermediate slots. With a partial
+	// path the endpoint can still contradict an installed fact.
+	if supplied && child.BeaconSlot > parent.BeaconSlot && !errors.Is(err, l1source.ErrFinalityConflict) {
+		path := src
+		// A Beacon-only advance verifies ancestry before ErrNotSuccessor.
+		if err != nil && !errors.Is(err, l1source.ErrNotSuccessor) {
+			path = nil
+		}
+		if _, check := n.replayCoverage(child, path, parent.BeaconSlot); check != nil {
+			return check
+		}
+	}
 	if err != nil {
 		return err
 	}
