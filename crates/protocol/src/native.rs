@@ -532,9 +532,8 @@ impl<'a> NativeParent<'a> {
         );
         let input =
             if r.header.kind != 2 && r.body.predicate() != crate::normal::INVALID_CANDIDATE_SSZ {
-                use ssz::Decode;
-                let input = crate::normal::Input::from_ssz_bytes(&r.original_input)
-                    .map_err(|_| anyhow::anyhow!("invalid candidate input"))?;
+                let input = crate::normal::InputView::from_canonical_ssz(&r.original_input)
+                    .context("invalid candidate input")?;
                 ensure!(
                     (input.transactions.len() as u64 > self.execution().max_transactions)
                         == (r.body.predicate() == crate::normal::INVALID_TRANSACTION_COUNT),

@@ -2,7 +2,7 @@
 use crate::{
     ConsensusStateRoot, Hash, MAX_BOND_BOOST_BPS, MAX_SEQUENCERS, NetworkInstanceID,
     namespace::{AUCTION, BOND, DISCIPLINE, IDENTITY, LAST_INDEX, REGISTERED},
-    smt::{Helpers, Leaf, empty_nodes, hash, roots},
+    smt::{Helpers, Leaf, empty_nodes, hash, path_root, root},
     state_path,
 };
 use serde::{Deserialize, Serialize};
@@ -198,7 +198,15 @@ pub fn execute(
         hashes: &witness.helpers,
         index: 0,
     };
-    let (before, after) = roots(&leaves, 0, &empty, &mut helpers)?;
+    // The statement changes no leaf: the state before is the state after.
+    let state = root(
+        &leaves,
+        0,
+        0,
+        &empty,
+        &mut helpers,
+        &mut |_, leaf, level, helpers| path_root(&leaf.path, leaf.before, level, &empty, helpers),
+    )?;
     let slots = helpers.index;
     if !helpers.hashes.is_empty()
         || helpers.bits.len() != slots.div_ceil(8)
@@ -206,13 +214,13 @@ pub fn execute(
     {
         return Err("noncanonical qualification frontier");
     }
-    if Hash(before) != parent.0 {
+    if Hash(state) != parent.0 {
         return Err("incorrect qualification parent root");
     }
     Ok(Statement {
         network,
         pre_root: parent,
-        post_root: ConsensusStateRoot(Hash(after)),
+        post_root: ConsensusStateRoot(Hash(state)),
         open_time,
         active,
     })

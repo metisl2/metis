@@ -5,6 +5,30 @@ pub fn keccak256(input: &[u8]) -> Hash {
     Hash(alloy_primitives::keccak256(input).0)
 }
 
+/// Keccak-256 of the concatenation of `parts`, without writing it out first. A
+/// Guest pays for every copy of a large input, and hashes it on a precompile
+/// that takes it whole: alloy's incremental hasher runs in software there.
+pub fn keccak256_parts(parts: &[&[u8]]) -> Hash {
+    #[cfg(feature = "native-keccak-parts")]
+    {
+        unsafe extern "C" {
+            fn native_keccak256_parts(parts: *const &[u8], count: usize, output: *mut u8);
+        }
+        let mut output = [0; 32];
+        // SAFETY: the hook reads `count` slices at `parts` and writes 32 bytes.
+        unsafe { native_keccak256_parts(parts.as_ptr(), parts.len(), output.as_mut_ptr()) };
+        Hash(output)
+    }
+    #[cfg(not(feature = "native-keccak-parts"))]
+    {
+        let mut hasher = alloy_primitives::Keccak256::new();
+        for part in parts {
+            hasher.update(part);
+        }
+        Hash(hasher.finalize().0)
+    }
+}
+
 /// A digest in its original byte order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct Hash(pub [u8; 32]);

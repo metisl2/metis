@@ -4,6 +4,7 @@ use crate::{
     derive_block_id,
     key_reveal::{KeyRevealSidecar, MAX_KEY_REVEALS_PER_CANDIDATE},
     normal::{MAX_REPLAY_SIGNATURE_COUNT, ReplayInputs},
+    signature::ParsedKey,
 };
 use alloy_primitives::{B256, Keccak256, keccak256};
 use anyhow::{Context, Result, ensure};
@@ -112,6 +113,15 @@ pub fn append_auth_height(prior: B256, height: u64, roots: &[[u8; 32]]) -> Resul
     Ok(hash.finalize())
 }
 
+/// A key that signed an earlier obligation of the Batch, with what verifying
+/// under it derives from its bytes alone.
+struct Signer {
+    algorithm: u16,
+    public_key: Vec<u8>,
+    id: [u8; 32],
+    key: ParsedKey,
+}
+
 /// Checks signatures and exact journal contents for one complete range. The
 /// caller supplies the signature proof version pinned by the
 /// approved program. State authentication must independently match the journal
@@ -121,6 +131,8 @@ pub struct SignatureBatchVerifier<'a> {
     expected: SignaturePublicValues,
     policy: SignaturePolicy,
     enrollment: SignaturePolicy,
+    /// The validator signs every height, and few sequencers win the Bids.
+    signers: Vec<Signer>,
     parent_time: Option<u64>,
     height: u64,
     parent: B256,
@@ -143,6 +155,7 @@ impl<'a> SignatureBatchVerifier<'a> {
             schedule,
             policy: SignaturePolicy::signing(expected.protocol_version)?,
             enrollment: SignaturePolicy::enrollment(expected.protocol_version)?,
+            signers: Vec::new(),
             parent_time: None,
             height: expected.start_height - 1,
             parent: expected.parent_block_id,
@@ -190,12 +203,28 @@ impl<'a> SignatureBatchVerifier<'a> {
             "incomplete signature witness"
         );
         for ((statement, key), signature) in statements.iter().zip(keys).zip(signatures) {
+            let known = self.signers.iter().position(|signer| {
+                signer.algorithm == key.algorithm && signer.public_key[..] == key.public_key[..]
+            });
+            let id = match known {
+                Some(i) => self.signers[i].id,
+                None => key.id(self.expected.network_instance_id.0),
+            };
+            ensure!(id == statement.key_id, "signature witness KeyID mismatch");
+            let signer = match known {
+                Some(i) => &self.signers[i],
+                None => {
+                    self.signers.push(Signer {
+                        algorithm: key.algorithm,
+                        public_key: key.public_key.to_vec(),
+                        id,
+                        key: self.policy.parse(key).context("invalid native signature")?,
+                    });
+                    &self.signers[self.signers.len() - 1]
+                }
+            };
             ensure!(
-                key.id(inputs.body.context.network_instance_id) == statement.key_id,
-                "signature witness KeyID mismatch"
-            );
-            ensure!(
-                self.policy.verify(key, &statement.digest, signature),
+                signer.key.verify(&statement.digest, signature),
                 "invalid native signature"
             );
         }

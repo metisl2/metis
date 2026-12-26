@@ -66,14 +66,29 @@ impl SignaturePolicy {
     }
 
     pub fn verify(&self, key: &SigningKey, digest: &[u8; 32], raw: &[u8]) -> bool {
+        self.parse(key).is_some_and(|key| key.verify(digest, raw))
+    }
+
+    /// The expanded key, if the policy allows its algorithm and it is valid.
+    /// Expanding costs more than a verification: a caller that sees a key
+    /// again keeps it.
+    pub(crate) fn parse(&self, key: &SigningKey) -> Option<ParsedKey> {
         if !self.allows(key.algorithm) {
-            return false;
+            return None;
         }
         match key.algorithm {
-            ML_DSA_65_ALGORITHM => parse_ml_dsa_65(&key.public_key)
-                .is_some_and(|key| verify_ml_dsa_65(&key, digest, raw)),
-            _ => false,
+            ML_DSA_65_ALGORITHM => parse_ml_dsa_65(&key.public_key).map(ParsedKey),
+            _ => None,
         }
+    }
+}
+
+/// A native public key ready to verify with.
+pub(crate) struct ParsedKey(VerifyingKey<MlDsa65>);
+
+impl ParsedKey {
+    pub(crate) fn verify(&self, digest: &[u8; 32], raw: &[u8]) -> bool {
+        verify_ml_dsa_65(&self.0, digest, raw)
     }
 }
 
