@@ -4,6 +4,9 @@ mod anchor;
 mod published;
 use published::opening;
 mod common;
+#[path = "common/compact.rs"]
+mod compact;
+use compact::{project, uncompressed_stream};
 
 use alloy_primitives::hex;
 use metis_da_blob::{BLOB_BYTES, SEGMENT_CONTEXT_BYTES, pair, segment_public_values};
@@ -26,45 +29,6 @@ fn genesis_published() -> alloy_primitives::B256 {
     genesis_opening().parent_published_anchor_root
 }
 
-// Independent byte projection for signed fixture comparisons. Offsets refer
-// to canonical replay SSZ, including the two union selectors.
-fn project(r: &[u8], prior: Option<u8>) -> Vec<u8> {
-    let tag = r[32] | (r[489] << 2);
-    let offset = u32::from_le_bytes(r[189..193].try_into().unwrap()) as usize;
-    let mut out = vec![tag];
-    if prior.is_none() {
-        for range in [0..32, 33..41, 57..89, 269..285, 317..381] {
-            out.extend(&r[range]);
-        }
-    }
-    if matches!(prior, None | Some(1)) {
-        out.extend(&r[381..413]);
-    }
-    for range in [193..225, 421..437, 445..485, 89..121] {
-        out.extend(&r[range]);
-    }
-    if tag == 5 {
-        out.extend(&r[121..153]);
-        out.extend(&r[41..49]);
-    } else {
-        for range in [490..498, 586..602, 522..554, 634..666] {
-            out.extend(&r[range]);
-        }
-        if tag == 2 {
-            out.extend(&r[670..710]);
-        }
-        for range in [774..782, 790..798, 41..49] {
-            out.extend(&r[range]);
-        }
-        if tag == 3 {
-            out.push(r[798]);
-            out.extend(&r[804..offset]);
-        }
-    }
-    out.extend(&r[offset..]);
-    out
-}
-
 #[test]
 fn compact_projection_and_limits() -> anyhow::Result<()> {
     use metis_da_blob::manifest::visit_proven_stream;
@@ -72,20 +36,6 @@ fn compact_projection_and_limits() -> anyhow::Result<()> {
     let v: serde_json::Value =
         serde_json::from_str(include_str!("../../../spec/testvectors/da/compact.json"))?;
     let bytes = |x: &serde_json::Value| hex::decode(x.as_str().unwrap()).unwrap();
-    let none = |rows: &[Vec<u8>]| {
-        let mut body = vec![];
-        for row in rows {
-            body.extend((row.len() as u32).to_le_bytes());
-            body.extend(row);
-        }
-        let mut stream = ((22 + body.len()) as u32).to_le_bytes().to_vec();
-        stream.extend(0u16.to_le_bytes());
-        stream.extend((rows.len() as u32).to_le_bytes());
-        stream.extend((body.len() as u64).to_le_bytes().repeat(2));
-        stream.extend(body);
-        stream.extend(0u32.to_le_bytes());
-        stream
-    };
     let synthetic = alloy_primitives::B256::repeat_byte(0x4d);
     let matrix = v["matrix"].as_array().unwrap();
     let mut rows = vec![];
@@ -107,15 +57,20 @@ fn compact_projection_and_limits() -> anyhow::Result<()> {
         prior = Some(s[32]);
     }
     let mut i = 0;
-    visit_proven_stream(&none(&rows), synthetic, usize::MAX, |r, _| {
-        assert_eq!(r.as_ssz_bytes(), bytes(&matrix[i]["ssz"]));
-        assert_eq!(
-            project(&r.as_ssz_bytes(), i.checked_sub(1).map(|j| rows[j][0] & 3)),
-            rows[i]
-        );
-        i += 1;
-        Ok(())
-    })?;
+    visit_proven_stream(
+        &uncompressed_stream(&rows),
+        synthetic,
+        usize::MAX,
+        |r, _| {
+            assert_eq!(r.as_ssz_bytes(), bytes(&matrix[i]["ssz"]));
+            assert_eq!(
+                project(&r.as_ssz_bytes(), i.checked_sub(1).map(|j| rows[j][0] & 3)),
+                rows[i]
+            );
+            i += 1;
+            Ok(())
+        },
+    )?;
     assert_eq!(i, 24);
     let repeated = &v["repeatedKey"];
     let mut roots = vec![];
@@ -146,11 +101,16 @@ fn compact_projection_and_limits() -> anyhow::Result<()> {
         long.push(next);
     }
     let mut through = 7;
-    visit_proven_stream(&none(&long), synthetic, usize::MAX, |r, _| {
-        through += 1;
-        assert_eq!(r.header.height, through);
-        Ok(())
-    })?;
+    visit_proven_stream(
+        &uncompressed_stream(&long),
+        synthetic,
+        usize::MAX,
+        |r, _| {
+            through += 1;
+            assert_eq!(r.header.height, through);
+            Ok(())
+        },
+    )?;
     assert_eq!(through, 1032);
     let mut count = 0;
     visit_proven_stream(
@@ -178,7 +138,7 @@ fn compact_projection_and_limits() -> anyhow::Result<()> {
     }
     for (j, row) in first.iter().enumerate() {
         visit_proven_stream(
-            &none(std::slice::from_ref(row)),
+            &uncompressed_stream(std::slice::from_ref(row)),
             synthetic,
             usize::MAX,
             |r, _| {
@@ -189,7 +149,7 @@ fn compact_projection_and_limits() -> anyhow::Result<()> {
         for cut in 0..bytes(&matrix[j]["first"]).len() {
             assert!(
                 visit_proven_stream(
-                    &none(&[row[..cut].to_vec()]),
+                    &uncompressed_stream(&[row[..cut].to_vec()]),
                     synthetic,
                     usize::MAX,
                     |_, _| panic!("truncated prefix")
@@ -212,7 +172,7 @@ fn compact_projection_and_limits() -> anyhow::Result<()> {
             let mut next = rows[j].clone();
             let pos = offset - (row.len() - next.len());
             next[pos..pos + change.len()].copy_from_slice(&change);
-            let stream = none(&[first[j - 1].clone(), next]);
+            let stream = uncompressed_stream(&[first[j - 1].clone(), next]);
             let mut calls = 0;
             let err = visit_proven_stream(&stream, synthetic, usize::MAX, |_, _| {
                 calls += 1;
@@ -223,9 +183,12 @@ fn compact_projection_and_limits() -> anyhow::Result<()> {
             locator_visits.push(calls);
         }
         assert!(
-            visit_proven_stream(&none(&[row]), synthetic, usize::MAX, |_, _| panic!(
-                "{case}"
-            ))
+            visit_proven_stream(
+                &uncompressed_stream(&[row]),
+                synthetic,
+                usize::MAX,
+                |_, _| panic!("{case}")
+            )
             .is_err(),
             "{case}"
         );
@@ -272,7 +235,7 @@ fn compact_projection_and_limits() -> anyhow::Result<()> {
         }
         b.resize(b.len() + n, 0);
         let mut calls = 0;
-        let stream = none(&[a, b]);
+        let stream = uncompressed_stream(&[a, b]);
         // The exact case passes preflight, then the first candidate exceeds
         // the declared 1 MiB. The other must fail in preflight itself.
         let err = visit_proven_stream(&stream, synthetic, usize::MAX, |_, _| {
@@ -298,16 +261,24 @@ fn compact_projection_and_limits() -> anyhow::Result<()> {
     a.resize(a.len() + (8 << 20), 0);
     b.resize(b.len() + (8 << 20) - 2 * 808, 0);
     let mut lengths = Vec::new();
-    visit_proven_stream(&none(&[a.clone(), b]), synthetic, usize::MAX, |r, _| {
-        lengths.push(r.ssz_bytes_len() + 4);
-        Ok(())
-    })?;
+    visit_proven_stream(
+        &uncompressed_stream(&[a.clone(), b]),
+        synthetic,
+        usize::MAX,
+        |r, _| {
+            lengths.push(r.ssz_bytes_len() + 4);
+            Ok(())
+        },
+    )?;
     assert_eq!(lengths, [(8 << 20) + 808, (8 << 20) - 808]);
     a.push(0);
     assert_eq!(
-        visit_proven_stream(&none(&[a]), synthetic, usize::MAX, |_, _| panic!(
-            "oversized candidate"
-        ))
+        visit_proven_stream(
+            &uncompressed_stream(&[a]),
+            synthetic,
+            usize::MAX,
+            |_, _| panic!("oversized candidate")
+        )
         .unwrap_err()
         .to_string(),
         "oversized compact tail"

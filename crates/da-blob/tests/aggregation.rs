@@ -1,6 +1,11 @@
 //! Wiring of independently verified child statements. The Manifests and
 //! anchors are from the signed backlog history. The proof routes and State
 //! outputs here model the boundary after proof verification.
+mod common;
+#[path = "common/compact.rs"]
+mod compact;
+#[path = "../../test-support/published.rs"]
+mod published;
 use alloy_primitives::{Address, B256, U256, hex, keccak256};
 use alloy_sol_types::SolValue;
 use anyhow::Result;
@@ -53,6 +58,73 @@ fn settlement_joins_distinct_children_and_one_history() -> Result<()> {
 #[cfg(metis_test_versions)]
 fn interchangeable_versions_do_not_authorize_a_different_prefix() -> Result<()> {
     check_children(2, ProtocolVersion(2))
+}
+
+// Use a genuine opening for another consensus state with the same Published
+// leaf. Rebuild the whole DA statement, keeping the installed State output.
+fn other_parent(
+    m: &BatchManifest,
+    root: B256,
+    schedule: metis_protocol::ReplaySchedule<'_>,
+) -> Result<BatchManifest> {
+    use metis_da_blob::{
+        blob_versioned_hash,
+        manifest::{MAX_BATCH_BYTES, blob_hash_root},
+    };
+    use metis_protocol::{
+        normal::ReplayRecord, proof_artifact::append_replay_height,
+        signature_batch::append_auth_height,
+    };
+    use ssz::Encode;
+    let history: Value = serde_json::from_str(include_str!(
+        "../../../spec/testvectors/requests/TestHubBacklogAcrossConsensusOnlyResults.json"
+    ))?;
+    let raw = hex::decode(history["Steps"][0]["Record"].as_str().unwrap())?;
+    let mut row = ReplayRecord::decode_canonical(&raw)?.replay_inputs();
+    let parent = &mut row.body.context.parent;
+    assert_ne!(parent.consensus_root, root.0);
+    let opening = published::opening(root);
+    assert_eq!(
+        opening.parent_published_anchor_root.0,
+        row.body.context.publication_plan
+    );
+    parent.consensus_root = root.0;
+    let record = row.reconstruct(schedule)?;
+    let bytes = record.inputs().as_ssz_bytes();
+    let stream = compact::uncompressed_stream(&[compact::project(&bytes, None)]);
+    let blobs = vec![common::pack_blob(&stream)];
+    let hashes = [blob_versioned_hash(&blobs[0])?];
+    let network = m.network_instance_id;
+    let mut alt = m.clone();
+    alt.last_block_id = record.block_id().into();
+    alt.auth_list_commitment = append_auth_height(
+        initial_auth_list_commitment(network, ProtocolVersion::V1, 1, 1, m.parent_block_id),
+        1,
+        &record.auth_roots(),
+    )?;
+    alt.replay_commitment = append_replay_height(
+        initial_replay_commitment(network, 1, 1, m.parent_block_id),
+        1,
+        &bytes,
+    )?;
+    alt.encoded_length = stream.len() as u64;
+    alt.blob_hashes_root = blob_hash_root(&hashes);
+    assert_ne!(alt.replay_commitment, m.replay_commitment);
+    assert_ne!(alt.last_block_id, m.last_block_id);
+    assert_ne!(alt.id(), m.id());
+    let statement = alt.bind_replay_with(
+        schedule,
+        alt.id(),
+        (&hashes, &blobs),
+        opening,
+        MAX_BATCH_BYTES,
+        |r| {
+            assert_eq!(r.as_ssz_bytes(), bytes);
+            Ok(())
+        },
+    )?;
+    assert_eq!(statement, alt.statement());
+    Ok(alt)
 }
 
 fn check_children(count: usize, version: ProtocolVersion) -> Result<()> {
@@ -363,6 +435,56 @@ fn check_children(count: usize, version: ProtocolVersion) -> Result<()> {
             "unexpected proof configuration, protocol boundary or schedule prefix"
         );
         return Ok(());
+    }
+    if count == 1 {
+        let root = serde_json::from_value(backlog["Ranges"][0]["Post"]["ConsensusRoot"].clone())?;
+        let m = other_parent(&manifests[0], root, prefix)?;
+        let mut group = batches.clone();
+        group[0].manifest = m.clone();
+        let changed = std::slice::from_ref(&m);
+        let commitments = RangeCommitments::from_manifests(changed)?;
+        let mut claim = public.clone();
+        claim.post.consensusBlockID = m.last_block_id;
+        claim.batchCommitment = commitments.batch_commitment;
+        claim.replayCommitment = commitments.replay_commitment;
+        claim.rangePublicationCommitment = commitments.range_publication_commitment;
+
+        // Rebind the outer journal and all task IDs, including the signature
+        // context, so only the original State statement disagrees.
+        let mut altered = children.clone();
+        let mut aggregate = task.clone();
+        for child in altered.iter_mut().chain([&mut aggregate]) {
+            child.inputs.last_block_id = m.last_block_id.0;
+            child.inputs.batch_ref = if matches!(child.kind, HISTORY | SETTLEMENT_AGGREGATION) {
+                claim.batchCommitment.0
+            } else {
+                m.id().0
+            };
+        }
+        altered[1].inputs.statement = m.statement().commitment()?.0;
+        altered[2].inputs.statement = SignaturePublicValues {
+            network_instance_id: m.network_instance_id,
+            protocol_version: version,
+            signature_proof_version: SignatureProofVersion::V1,
+            start_height: 1,
+            end_height: 1,
+            parent_block_id: m.parent_block_id,
+            last_block_id: m.last_block_id,
+            auth_list_commitment: m.auth_list_commitment,
+        }
+        .context_id()
+        .0;
+        aggregate.inputs.statement = claim
+            .statement(claim.proofConfigHash, &plan, changed)?
+            .commitment()?
+            .0;
+        bind_children(&mut aggregate, &altered)?;
+        assert_eq!(
+            check(&plan, &claim, &aggregate, &altered, &group, &history)
+                .unwrap_err()
+                .to_string(),
+            "State proof differs from Manifest, history facts or schedule"
+        );
     }
     if count != 2 {
         let mut extra = batches.clone();

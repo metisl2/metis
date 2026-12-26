@@ -93,6 +93,8 @@ build/metis-da builder run --node "$NODE_ADMIN" --route "$ROUTE" --network "$SOU
 
 Leave this process running. It prints its listener address. The default is `127.0.0.1:8080`. For offline builds, use `metis-da builder build --datadir ... --through ...`, then expose reads through a separate `metis-da archive serve --archive ...` process.
 
+A second target can reuse a complete frozen Batch after the node has released its signed records. Keep the Prepared archive and its private inputs. The Builder checks the full parent Head and the installed tail header. If the original task needs repair, restore the exact missing material before retrying that task.
+
 ### Select a frozen Batch
 
 In the second terminal, set `PREPARED` and the publisher's `Prepared` field to the Builder's listener URL.
@@ -157,9 +159,11 @@ metis-da inputs export "$FIRST_BATCH_ID" "$SECOND_BATCH_ID" \
 cargo run --locked --quiet -p metis-da-blob --bin verify-da -- range.inputs.json range.blobs
 ```
 
+The export normally checks the live settlement route. To export a previously finalized range without an L1 connection, add `--l1-evidence "$PUBLICATION_DIR" --accepted-id "$ACCEPTED_ID"` to `inputs export`. Use the publication evidence directory from finalized replay and independently select the AcceptedID at the last Batch height. Keep the same approved network and route. The exporter verifies the publication chain, the ordered Manifests and each included Accepted endpoint against the closed node, including its Outbox. A different partition of the same heights fails. Export still requires the original UPDATE histories.
+
 For State replay, keep the closed node’s Witnesses, UPDATE histories, execution openings and candidate openings through the requested range. Use distinct output paths. Consume the files only after a successful exit. `range.jsonl` contains one [unsigned transition](../design/da-settlement/proven-replay.md) per height. Pass its lines in order to `StateReplay::advance_export` under the approved parent, starting a Batch at each Manifest boundary. A missing Witness stops the export at that H. Omit `--transitions` for publication checks that need only the summary and Blobs. The stream cannot authorize signatures.
 
-Check the ordered list, packed range, Blob count, BatchCommitment, folded replay and RangePublicationCommitment. The second command checks complete KZG commitments natively. Obtain the approved proof for the same data, State and signatures and one registered checkpoint covering all required facts. The 896-byte public values bind P at [64,96), prefix at [96,128), list, replay and publication at [128,224), checkpoint at [224,256), then parent and post. Compare every `publishedBitmap(id)` to the full mask derived from that Batch’s Blob count. Wait on missing positions. Recheck the live parent, approval, authorization and coverage immediately before submitting `acceptRange(P, (ids, range, replay, checkpoint, post), proof)`.
+Check the ordered list, packed range, Blob count, BatchCommitment, folded replay and RangePublicationCommitment. The second command checks complete KZG commitments natively. Keep `Parent`, every `Prepared[i].Parent` and the ordered `PublishedOpenings` from the same export. The reader compares each full parent Head with the decoded first record and checks the preceding Batch endpoint. State replay supplies the execution state root after a NORMAL result. Obtain the approved proof for the same data, State and signatures and one registered checkpoint covering all required facts. The 896-byte public values bind P at [64,96), prefix at [96,128), list, replay and publication at [128,224), checkpoint at [224,256), then parent and post. Compare every `publishedBitmap(id)` to the full mask derived from that Batch’s Blob count. Wait on missing positions. Recheck the live parent, approval, authorization and coverage immediately before submitting `acceptRange(P, (ids, range, replay, checkpoint, post), proof)`.
 
 Expect one `RangeAccepted` with the exact ordered IDs, their commitment and P. Only the last height opens a record. Keep every individual BatchID for archive lookup. Store the consecutive 256-byte Manifests under `<BatchCommitment>.manifest.abi` for finalized synchronization. Missing data in either recovery domain blocks signature release for the range.
 
