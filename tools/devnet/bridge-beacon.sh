@@ -54,7 +54,7 @@ if [[ $action == recover ]]; then
 fi
 if [[ $action == capture ]]; then
   project=${COMPOSE_PROJECT_NAME:?}
-  validators=("$project-validator-1" "$project-validator-right-1")
+  validators=("$project-prysm-validator-1" "$project-lighthouse-validator-1")
   running=$(docker inspect "${validators[@]}" | jq -er '[.[] | select(.State.Running)] | length')
   if ((running == 0)) && [[ -s "$record" ]]; then exit 0; fi
   if ((running != 2)); then

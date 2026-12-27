@@ -163,7 +163,7 @@ test("bridge shutdown stops the project and reports a failed Beacon capture", as
     `#!/bin/sh
 case "$*" in
   "container inspect "*) exit 1 ;;
-  "inspect closed-validator-1 closed-validator-right-1") echo '[{"State":{"Running":true}},{"State":{"Running":true}}]' ;;
+  "inspect closed-prysm-validator-1 closed-lighthouse-validator-1") echo '[{"State":{"Running":true}},{"State":{"Running":true}}]' ;;
   "compose -p closed -f tools/l1/compose.yaml --profile da stop") touch "$METIS_BRIDGE_WORK/stopped" ;;
   *) exit 33 ;;
 esac
@@ -323,7 +323,10 @@ test("an interrupted restart rediscovers the common tip before restarting both v
     "docker",
     `
 case "$*" in
-  "inspect dual-"*|"volume inspect dual_validator-data") exit 1 ;;
+  "inspect dual-el0-1 dual-el1-1 dual-bn0-1 dual-bn1-1 dual-prysm-validator-1 dual-lighthouse-validator-1")
+    grep -qx running "$METIS_BRIDGE_WORK/validators" 2>/dev/null || exit 1
+    jq -n '[range(6) | {State:{Running:true}}]' ;;
+  "volume inspect dual_validator-data") exit 1 ;;
   "volume inspect dual_prysm-validator dual_lighthouse-validator") ;;
   *" config --format json") echo '{"name":"dual"}' ;;
   *" port "*) echo '127.0.0.1:1234' ;;
@@ -332,8 +335,8 @@ case "$*" in
   "inspect peer") echo '[{"NetworkSettings":{"Networks":{"test":{"IPAddress":"127.0.0.1"}}}}]' ;;
   *" exec -T el0 "*) echo '"enode://test@localhost"' ;;
   *" up -d el"*) ;;
-  *" up -d validator validator-right") echo running > "$METIS_BRIDGE_WORK/validators" ;;
-  *" stop validator validator-right") echo stopped > "$METIS_BRIDGE_WORK/validators" ;;
+  *" up -d prysm-validator lighthouse-validator") echo running > "$METIS_BRIDGE_WORK/validators" ;;
+  *" stop prysm-validator lighthouse-validator") echo stopped > "$METIS_BRIDGE_WORK/validators" ;;
   *) echo "Unexpected Docker command $*" >&2; exit 33 ;;
 esac`,
   );
@@ -390,6 +393,11 @@ chmod +x "$4"`,
   await assert.rejects(up(121, 102), { code: 42 });
   assert.equal(read("after"), "102");
   assert.equal(JSON.parse(read("beacon-restored.json")).root, "root121");
+  assert.equal(read("validators"), "running");
+
+  // An already running pair must not be stopped and revalidated on another up.
+  await assert.rejects(up(122, 103), { code: 42 });
+  assert.equal(read("after"), "102");
   assert.equal(read("validators"), "running");
 });
 

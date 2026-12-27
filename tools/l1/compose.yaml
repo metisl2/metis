@@ -1,7 +1,7 @@
 name: metisl2-l1
 
 x-lighthouse: &lighthouse
-  image: sigp/lighthouse:v8.4.0-rc.2
+  image: sigp/lighthouse:v9.0.0
   entrypoint: ["lighthouse", "--testnet-dir", "/work/network/consensus"]
 
 services:
@@ -74,7 +74,7 @@ services:
       - --disable-upnp
       - --subscribe-all-subnets
       - --supernode
-  validator:
+  prysm-validator:
     image: ethpandaops/prysm-validator:develop-minimal-7fc7f06
     volumes: ["${METIS_L1_DATA:-../../build/l1}:/work", "prysm-validator:/validator-data"]
     command:
@@ -88,7 +88,7 @@ services:
       - --wallet-password-file=/work/wallet-password.txt
       - --beacon-rpc-provider=bn0:4000
       - --suggested-fee-recipient=${L1_FEE_RECIPIENT:-}
-  validator-right:
+  lighthouse-validator:
     <<: *lighthouse
     volumes: ["${METIS_L1_DATA:-../../build/l1}:/work", "lighthouse-validator:/validator-data"]
     command:
