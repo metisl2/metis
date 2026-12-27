@@ -57,6 +57,9 @@ func (a *Archive) Collect(ctx context.Context, parent protocol.Head, target Sett
 	}
 	a.writer.Lock()
 	defer a.writer.Unlock()
+	if a.handoffErr != nil {
+		return Prepared{}, a.handoffErr
+	}
 	active, err := a.resumeCollection(ctx, parent, target, schedule, policy)
 	if err != nil {
 		return Prepared{}, err
@@ -193,6 +196,9 @@ func (a *Archive) pendingCollection() (collection, error) {
 func (a *Archive) SealExpiredCollection(ctx context.Context, schedule protocol.Schedule) (time.Time, protocol.Head, error) {
 	a.writer.Lock()
 	defer a.writer.Unlock()
+	if a.handoffErr != nil {
+		return time.Time{}, protocol.Head{}, a.handoffErr
+	}
 	pending, err := a.pendingCollection()
 	if err != nil || pending.First.IsZero() {
 		return time.Time{}, protocol.Head{}, err

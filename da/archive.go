@@ -91,13 +91,7 @@ func (a *Archive) resumeFreeze() error {
 	if err := json.Unmarshal(data, &p); err != nil {
 		return err
 	}
-	if err = p.checkCarrier(); err != nil {
-		return err
-	}
-	if _, err = a.checkedOpening(p.Prepared); err != nil {
-		return err
-	}
-	_, err = a.publishPrepared(p)
+	_, err = a.publishPrepared(p, nil)
 	return err
 }
 
@@ -508,6 +502,12 @@ func (a *Archive) Blob(id common.Hash, index uint32) (kzg4844.Blob, error) {
 	if !found {
 		return blob, errUnusableArtifact
 	}
+	return a.readBlob(id, index)
+}
+
+// readBlob also serves the pre-publication check under the handoff lock.
+func (a *Archive) readBlob(id common.Hash, index uint32) (kzg4844.Blob, error) {
+	var blob kzg4844.Blob
 	key := binary.BigEndian.AppendUint32(objectKey('b', id), index)
 	b, err := a.db.Get(key)
 	if err != nil {
@@ -572,7 +572,7 @@ func (a *Archive) freeze(ctx context.Context, active collection, finalizing time
 	if parent.H == math.MaxUint64 || m.StartHeight != parent.H+1 || m.ParentBlockID != parent.BlockID {
 		return Prepared{}, errors.New("batch does not extend selected parent")
 	}
-	if _, err = RecoverBatch(m, blobs, schedule, active.Opening.ParentPublishedAnchorRoot); err != nil {
+	if _, err = RecoverIndexedBatch(m, blobs, hashes, schedule, active.Opening.ParentPublishedAnchorRoot); err != nil {
 		return Prepared{}, err
 	}
 	previouslyFrozen, err := a.checkFreeze(id, parent)
@@ -631,13 +631,41 @@ func (a *Archive) freeze(ctx context.Context, active collection, finalizing time
 	if a.handoffErr = a.db.SyncKeyValue(); a.handoffErr != nil {
 		return Prepared{}, a.handoffErr
 	}
-	return a.publishPrepared(intent)
+	return a.publishPrepared(intent, blobs)
+}
+
+// Verify what actually survived the sync. The live writer already authenticated
+// the packed bytes. After restart only the Manifest's ordered KZG hashes remain.
+func (a *Archive) checkStoredFreeze(p Prepared, original []kzg4844.Blob) error {
+	if err := p.checkCarrier(); err != nil {
+		return err
+	}
+	if _, err := a.readOpening(p); err != nil {
+		return err
+	}
+	for i, expected := range p.BlobVersionedHashes {
+		blob, err := a.readBlob(p.ID, uint32(i))
+		if err != nil {
+			return fmt.Errorf("prepared Blob %d: %w", i, err)
+		}
+		if original != nil {
+			if blob != original[i] {
+				return fmt.Errorf("%w: stored Blob %d differs from frozen bytes", errUnusableArtifact, i)
+			}
+		} else if hash, err := versionedHash(&blob); err != nil || hash != expected {
+			return fmt.Errorf("%w: stored Blob %d differs from Manifest", errUnusableArtifact, i)
+		}
+	}
+	return a.checkPinnedInputs(p, nil)
 }
 
 // publishPrepared completes a durable freeze, including one interrupted by restart.
 // The caller owns the handoff lock or has exclusive access during OpenArchive.
-func (a *Archive) publishPrepared(intent pendingFreeze) (Prepared, error) {
+func (a *Archive) publishPrepared(intent pendingFreeze, original []kzg4844.Blob) (Prepared, error) {
 	p := intent.Prepared
+	if a.handoffErr = a.checkStoredFreeze(p, original); a.handoffErr != nil {
+		return Prepared{}, a.handoffErr
+	}
 	key := objectKey('m', p.ID)
 	found, err := a.db.Has(key)
 	if err != nil {
@@ -778,12 +806,25 @@ func (a *Archive) verifyFrozen(p Prepared, schedule protocol.Schedule) error {
 	if a.handoffErr != nil {
 		return a.handoffErr
 	}
-	for i := range records {
-		r, err := a.pinnedReplay(p.ID, records[i].Header.Height)
+	return a.checkPinnedInputs(p, records)
+}
+
+// The caller holds the handoff lock or is completing restart. Without decoded
+// carrier records, bind every persisted replay directly to the Manifest fold.
+func (a *Archive) checkPinnedInputs(p Prepared, records []protocol.ReplayRecord) error {
+	m := p.Manifest
+	sum := m.InitialReplayCommitment()
+	for h := m.StartHeight; ; h++ {
+		r, err := a.pinnedReplay(p.ID, h)
 		if err != nil {
-			return err
+			return fmt.Errorf("prepared replay H%d: %w", h, err)
 		}
-		if i == 0 && records[i].BuildContext().Parent != p.Parent || !records[i].EqualInputs(&r.ReplayRecord) {
+		if h == m.StartHeight && (r.BuildContext().Parent != p.Parent || r.Header.NetworkInstanceID != m.NetworkInstanceID) {
+			return errUnusableArtifact
+		}
+		if records == nil {
+			sum = appendReplayHash(sum, r.hash)
+		} else if !records[h-m.StartHeight].EqualInputs(&r.ReplayRecord) {
 			return errUnusableArtifact
 		}
 		for _, kind := range [...]ProverInputKind{SignatureInput, SignerKeysInput} {
@@ -792,9 +833,15 @@ func (a *Archive) verifyFrozen(p Prepared, schedule protocol.Schedule) error {
 				return errUnusableArtifact
 			}
 			if err != nil {
-				return err
+				return fmt.Errorf("prepared witness H%d kind %d: %w", h, kind, err)
 			}
 		}
+		if h == m.EndHeight {
+			break
+		}
+	}
+	if records == nil && sum != m.ReplayCommitment {
+		return errUnusableArtifact
 	}
 	return nil
 }

@@ -76,6 +76,7 @@
     "fields": ["ChainID", "GenesisHash", "Address", "Instance"],
     "key": "Ethereum decimal chain ID / genesis hash / Settlement proxy address / SettlementInstanceID joined by slash without spaces, hashes and address as 0x-prefixed Go String() values",
     "preparedTask": "0x74 || BE64(startHeight) || UTF8(key) in the Metis network archive",
+    "preparedHandoff": "After sync and on restart verify the persisted opening, ordered Blobs, replay inputs, signature sidecars and signer keys against the frozen task before publishing metadata. Retain the intent and durable prefix on failure.",
     "intent": "keccak256(RLP([METIS_DA_TX_INTENT_V1, genesisHash, chainID, sender, nonce, publishDA, 0, authorization, proxy, 0, [network, key, batchID, offset, [blobVersionedHash_0, ..., blobVersionedHash_(count-1)]]]))",
     "compactEligibility": "For new signatures require canonical nonzero plus either finalized nonzero or successful canonical lower-nonce full publication by this sender for this network, target and BatchID. Missing optional evidence or a lookup timeout selects full publication when required checks pass.",
     "replacement": "Freeze the selector, calldata, gas limit, sidecar and ordered hashes. On zero canonical coverage resolve the lowest pending nonce first. If compact, wait for canonical registration without changing the frozen request.",

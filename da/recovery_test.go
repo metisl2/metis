@@ -26,6 +26,7 @@ import (
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/crypto/kzg4844"
 	"github.com/ethereum/go-ethereum/ethdb"
+	"github.com/ethereum/go-ethereum/ethdb/pebble"
 	"github.com/klauspost/compress/zstd"
 
 	"github.com/metisl2/metis/internal/jsonfile"
@@ -930,8 +931,174 @@ func (db failPreparedSync) SyncKeyValue() error {
 	return db.KeyValueStore.SyncKeyValue()
 }
 
+type unreadableFrozenBlob struct {
+	ethdb.KeyValueStore
+	failure error
+	synced  bool
+}
+
+func (db *unreadableFrozenBlob) SyncKeyValue() error {
+	if err := db.KeyValueStore.SyncKeyValue(); err != nil {
+		return err
+	}
+	found, err := db.Has([]byte(sealingKey))
+	db.synced = found
+	return err
+}
+
+func (db *unreadableFrozenBlob) Get(key []byte) ([]byte, error) {
+	if db.synced && len(key) == 1+common.HashLength+4 && key[0] == 'b' {
+		return nil, db.failure
+	}
+	return db.KeyValueStore.Get(key)
+}
+
 func TestPreparedHandoffAfterInterruptedSync(t *testing.T) {
 	raw, heads := mixedRecords(t)
+	t.Run("live readback", func(t *testing.T) {
+		dir := t.TempDir()
+		a, err := OpenArchive(dir, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		failure := errors.New("Blob read failed after sync")
+		a.db = &unreadableFrozenBlob{KeyValueStore: a.db, failure: failure}
+		policy := CollectionPolicy{Opening: testda.PublishedOpening, Through: 2, MaxWait: time.Minute}
+		_, err = a.Collect(t.Context(), heads[0], SettlementTarget{}, v1Schedule, policy, func(_ context.Context, h uint64) ([]byte, error) { return raw[h], nil })
+		if !errors.Is(err, failure) {
+			t.Fatal("published without reading the synced Blob", err)
+		}
+		if err := a.Close(); err != nil {
+			t.Fatal(err)
+		}
+		reader, err := OpenArchive(dir, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if page, err := reader.List(0); err != nil || len(page.IDs) != 0 {
+			t.Fatal("unreadable task indexed", page, err)
+		}
+		if active, err := reader.pendingCollection(); err != nil || active.End != 2 {
+			t.Fatal("lost the active prefix", err)
+		}
+		if err := reader.Close(); err != nil {
+			t.Fatal(err)
+		}
+		recovered, err := OpenArchive(dir, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = recovered.Close() }()
+		if page, err := recovered.List(0); err != nil || len(page.IDs) != 1 {
+			t.Fatal("failed to resume after transient read error", page, err)
+		}
+	})
+	for _, tc := range []struct {
+		name   string
+		prefix byte
+		kind   ProverInputKind
+	}{
+		{"Blob", 'b', 0},
+		{"opening", 'P', 0},
+		{"replay", 'o', ReplayInput},
+		{"Sidecar", 'o', SignatureInput},
+		{"Signer Keys", 'o', SignerKeysInput},
+	} {
+		for _, damage := range []string{"missing", "corrupt"} {
+			t.Run(damage+" "+tc.name, func(t *testing.T) {
+				dir := t.TempDir()
+				a, err := OpenArchive(dir, false)
+				if err != nil {
+					t.Fatal(err)
+				}
+				failure := errors.New("freeze sync interrupted")
+				a.db = failPreparedSync{a.db, []byte(sealingKey), failure}
+				policy := CollectionPolicy{Opening: testda.PublishedOpening, Through: 2, MaxWait: time.Minute}
+				_, err = a.Collect(t.Context(), heads[0], SettlementTarget{}, v1Schedule, policy, func(_ context.Context, h uint64) ([]byte, error) { return raw[h], nil })
+				if !errors.Is(err, failure) {
+					t.Fatal("missing freeze interruption", err)
+				}
+				data, err := a.db.Get([]byte(sealingKey))
+				var intent pendingFreeze
+				if err != nil || json.Unmarshal(data, &intent) != nil {
+					t.Fatal("missing sealing intent", err)
+				}
+				id := intent.ID
+				if tc.kind != 0 {
+					ref, err := a.db.Get(proverInputRef(id, 2, tc.kind))
+					if err != nil {
+						t.Fatal(err)
+					}
+					id = common.Hash(ref)
+				}
+				key := objectKey(tc.prefix, id)
+				if tc.prefix == 'b' {
+					key = binary.BigEndian.AppendUint32(key, 0)
+				}
+				original, err := a.db.Get(key)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if damage == "corrupt" {
+					bad := bytes.Clone(original)
+					bad[len(bad)-1] ^= 1
+					err = a.db.Put(key, bad)
+				} else {
+					err = a.db.Delete(key)
+				}
+				if err := errors.Join(err, a.Close()); err != nil {
+					t.Fatal(err)
+				}
+				if reopened, err := OpenArchive(dir, false); err == nil {
+					_ = reopened.Close()
+					t.Error("resumed a handoff with unreadable objects")
+				} else if !errors.Is(err, errUnusableArtifact) {
+					t.Fatal(err)
+				}
+				read, err := OpenArchive(dir, true)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if page, err := read.List(0); err != nil || len(page.IDs) != 0 {
+					t.Error("incomplete task indexed", page, err)
+				}
+				if _, err := read.Get(intent.ID); !errors.Is(err, ErrPreparedInputNotFound) {
+					t.Error("published incomplete metadata", err)
+				}
+				if active, err := read.pendingCollection(); err != nil || active.End != 2 || active.Parent != heads[0] {
+					t.Error("lost active prefix", err)
+				}
+				for h := uint64(1); h <= 2; h++ {
+					if got, err := read.db.Get(recordKey(h)); err != nil || !bytes.Equal(got, raw[h]) {
+						t.Error("lost recovery input", h, err)
+					}
+				}
+				if err := read.Close(); err != nil {
+					t.Fatal(err)
+				}
+				// Restore only the exact missing object. The intent must still suffice.
+				db, err := pebble.New(dir, 16, 16, "", false)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := errors.Join(db.Put(key, original), db.Close()); err != nil {
+					t.Fatal(err)
+				}
+				repaired, err := OpenArchive(dir, false)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer func() { _ = repaired.Close() }()
+				page, err := repaired.List(0)
+				if err != nil || len(page.IDs) != 1 || page.IDs[0] != intent.ID {
+					t.Fatal("did not resume the original handoff", page, err)
+				}
+				if err := repaired.verifyFrozen(intent.Prepared, v1Schedule); err != nil {
+					t.Fatal(err)
+				}
+			})
+		}
+	}
 	dir := t.TempDir()
 	a, err := OpenArchive(dir, false)
 	if err != nil {
@@ -1841,6 +2008,14 @@ func TestPreparedInputBatchBinding(t *testing.T) {
 				t.Error("served another H1 after a successful read", err)
 			}
 		}
+	}
+	// All three pins now agree with each other. The restart check must
+	// still bind their canonical replay to the intended Manifest.
+	a.handoff.Lock()
+	err = a.checkStoredFreeze(p, nil)
+	a.handoff.Unlock()
+	if !errors.Is(err, errUnusableArtifact) {
+		t.Fatal("freeze readback accepted another Batch's complete H1 inputs", err)
 	}
 	if err := a.Close(); err != nil {
 		t.Fatal(err)

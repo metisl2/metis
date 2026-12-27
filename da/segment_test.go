@@ -159,8 +159,16 @@ func checkOverflowSplit(t *testing.T, records [][]byte) {
 	}
 	defer func() { _ = a.Close() }()
 	load := func(_ context.Context, h uint64) ([]byte, error) { return records[h-1], nil }
-	// The codec-only zero-Plan vectors have no SMT commitment. Bind the
-	// same payload sizes to actual parent leaves for durable collection.
+	// Bind the codec-only payloads to a real opening and signer key
+	// preimages before exercising the durable Prepared handoff.
+	signed, err := os.ReadFile("../spec/testvectors/normal.ssz")
+	if err != nil {
+		t.Fatal(err)
+	}
+	normal, err := protocol.DecodeRecord(signed)
+	if err != nil || len(normal.SignerKeys) != 2 {
+		t.Fatal("expected Auction signer keys", err)
+	}
 	root, opening, err := testda.SyntheticOpening(common.Hash{}, genesisPublished)
 	if err != nil {
 		t.Fatal(err)
@@ -172,6 +180,10 @@ func checkOverflowSplit(t *testing.T, records [][]byte) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		network := protocol.NetworkInstanceID(record.Open.NetworkInstanceID)
+		record.SignerKeys = normal.SignerKeys
+		record.Winner.Bid.SequencerKeyID = record.SignerKeys[0].ID(network)
+		record.Open.ValidatorKeyID = record.SignerKeys[1].ID(network)
 		record.Open.Parent, record.Open.PublicationPlan = next, genesisPublished
 		record.Header.ParentID, record.Header.ConsensusRoot = next.BlockID, root
 		next.BlockID = testda.RecommitRecord(t, record)
