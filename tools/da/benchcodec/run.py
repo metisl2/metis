@@ -1,5 +1,6 @@
 """Measure the two checked-out implementations with identical test drivers."""
 
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -10,28 +11,35 @@ import sys
 
 
 HERE = Path(__file__).resolve().parent
-old, new, output = (Path(arg).resolve() for arg in sys.argv[1:])
-# Use one signed history in both checkouts. The current capacity fixture
-# also has independently replayed parent openings for the receiver.
-vectors = new / "spec/testvectors"
 
 
-def compile_tests(root, dest, adapter):
-    dest.mkdir(parents=True, exist_ok=False)
+@contextmanager
+def measurement_sources(root, adapter, language=None):
     go = root / "da/measurement_test.go"
     helpers = root / "da/measurement_adapter_test.go"
     rust = root / "crates/da-blob/tests/measurement.rs"
     created = []
     try:
-        for path, templates in [
-            (go, ["measurement_test.go.in"]),
-            (helpers, [adapter + ".go.in"]),
-            (rust, ["measurement.rs.in", adapter + ".rs.in"]),
+        for lang, path, templates in [
+            ("go", go, ["measurement_test.go.in"]),
+            ("go", helpers, [adapter + ".go.in"]),
+            ("rust", rust, ["measurement.rs.in", adapter + ".rs.in"]),
         ]:
+            if language and language != lang:
+                continue
             with path.open("xb") as f:
                 created.append(path)
                 for template in templates:
                     f.write((HERE / template).read_bytes())
+        yield
+    finally:
+        for path in created:
+            path.unlink()
+
+
+def compile_tests(root, dest, adapter):
+    dest.mkdir(parents=True, exist_ok=False)
+    with measurement_sources(root, adapter):
         subprocess.run(["go", "test", "-c", "-o", dest / "go.test", "./da"],
                        cwd=root, check=True)
         subprocess.run(["go", "test", "-c", "-covermode=count", "-coverpkg=./protocol,./da",
@@ -46,11 +54,26 @@ def compile_tests(root, dest, adapter):
                    if m.get("executable") and m["target"]["name"] == "measurement"]
         shutil.copy(binary, dest / "rust.test")
         shutil.copy(vectors / "da/settlement-config.json", dest)
-    finally:
-        for path in created:
-            path.unlink()
 
 
+if sys.argv[1:2] == ["--check"]:
+    commands = {
+        "go": ["go", "test", "-c", "-o", os.devnull, "./da"],
+        "rust": ["cargo", "test", "--locked", "-p", "metis-da-blob",
+                 "--test", "measurement", "--no-run"],
+    }
+    if len(sys.argv) != 3 or sys.argv[2] not in commands:
+        raise SystemExit("usage: run.py --check {go,rust}")
+    root = HERE.parents[2]
+    with measurement_sources(root, "current", sys.argv[2]):
+        subprocess.run(commands[sys.argv[2]], cwd=root, check=True)
+    sys.exit(0)
+
+
+old, new, output = (Path(arg).resolve() for arg in sys.argv[1:])
+# Use one signed history in both checkouts. The current capacity fixture
+# also has independently replayed parent openings for the receiver.
+vectors = new / "spec/testvectors"
 compile_tests(old, output / "old", "legacy")
 compile_tests(new, output / "new", "current")
 

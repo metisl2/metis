@@ -68,6 +68,7 @@ jobs:
           sudo sysctl -w net.core.wmem_max=7340032
       - run: make bootstrap-go
       - run: make --assume-old=contracts-build build-go lint-go test-go
+      - run: python3 tools/da/benchcodec/run.py --check go
 
   rust:
     name: Rust
@@ -89,6 +90,7 @@ jobs:
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - run: cargo fetch --locked
       - run: make build-rust lint-rust test-rust
+      - run: python3 tools/da/benchcodec/run.py --check rust
 
   javascript:
     name: JavaScript

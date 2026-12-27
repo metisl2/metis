@@ -1,6 +1,6 @@
 # Build and Development Checks
 
-Run the commands on this page from the repository root. Install Git, Make, Go, rustup, Foundry, Node.js, and pnpm. See the [Makefile](../Makefile) and [CI workflow](../.github/workflows/check.yml) for toolchain selection and CI steps.
+Run the commands on this page from the repository root. Install Git, Make, Go, rustup, Foundry, Node.js, pnpm, and Python 3.10 or later. See the [Makefile](../Makefile) and [CI workflow](../.github/workflows/check.yml) for toolchain selection and CI steps.
 
 Run `go run ./cmd/metis-node --help` to list the standalone node, Genesis, replay, and maintenance commands. Run `go run ./cmd/metis-node run --help` for the standalone node startup options. The development member commands live under `go run ./tools/devnet/command --help`.
 
@@ -98,13 +98,24 @@ git cat-file -e HEAD:contracts/soldeer.lock &&
   git diff --exit-code HEAD -- contracts/soldeer.lock
 ```
 
-Then run `make bootstrap-go bootstrap-rust bootstrap-js && go mod tidy -diff && make check && make check-docker` to reproduce the workflow checks locally. After the dependency checks above, use the commands below to reproduce an individual job. The local commands build the contracts where required.
+Then run the following commands to reproduce the workflow checks locally, including compilation of both Codec 1 measurement adapters.
+
+```sh
+make bootstrap-go bootstrap-rust bootstrap-js &&
+  go mod tidy -diff &&
+  make check &&
+  python3 tools/da/benchcodec/run.py --check go &&
+  python3 tools/da/benchcodec/run.py --check rust &&
+  make check-docker
+```
+
+After the dependency checks above, use the commands below to reproduce an individual job. The local commands build the contracts where required.
 
 | Job | Local command |
 | --- | --- |
 | Solidity | `make contracts-build lint-contracts test-contracts check-blob-solidity` |
-| Go | `go mod tidy -diff && make build-go lint-go test-go` |
-| Rust | `make build-rust lint-rust test-rust` |
+| Go | `go mod tidy -diff && make build-go lint-go test-go && python3 tools/da/benchcodec/run.py --check go` |
+| Rust | `make build-rust lint-rust test-rust && python3 tools/da/benchcodec/run.py --check rust` |
 | JavaScript | `make lint-js test-js test-bridge-browser` (on Linux, install browser system dependencies with `pnpm --dir bridge-spa exec playwright install-deps chromium`) |
 | Replay | `make check-replay` |
 | Devnet | `make check-cli integration-check` |
@@ -464,6 +475,8 @@ cargo test --locked -p metis-protocol --test signature_batch --test state_shards
 To refresh after a reviewed archive change, set `METIS_REPLAY_PROOF_INPUTS` to a new empty directory for `go test -count=1 ./prover -run '^TestReplayProofInputs$'`. Inspect both `proof-inputs-*.json` against the corresponding archive. Check each ordered member, the H39 intermediate state, facts, journals, dependencies and the distinction between accepted and synthetic public values. Copy only reviewed indices into `spec/testvectors/da/`, clear the variable and repeat the checks above. A production run additionally requires the [complete delivery and external checks](guides/da-settlement.md#checking-a-proof-delivery).
 
 #### Measure Codec 1
+
+The Go and Rust CI jobs each compile the current measurement driver and adapter in the checkout. To check these interfaces locally, run `python3 tools/da/benchcodec/run.py --check go` and `python3 tools/da/benchcodec/run.py --check rust`. Each command removes its temporary test sources on exit. The paired performance comparison runs separately.
 
 Use separate checkouts, a fresh output path, Python 3.10 or later with assertions enabled, `/usr/bin/time` and the locked dependencies for each checkout. Build the old contract dependencies in its own checkout if necessary. The [driver](../tools/da/benchcodec/run.py) installs temporary Go and Rust test sources in both trees and removes them after compilation. Keep the original fixtures read-only and both trees idle during the run.
 
