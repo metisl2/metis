@@ -93,6 +93,8 @@ build/metis-da builder run --node "$NODE_ADMIN" --route "$ROUTE" --network "$SOU
 
 Leave this process running. It prints its listener address. The default is `127.0.0.1:8080`. For offline builds, use `metis-da builder build --datadir ... --through ...`, then expose reads through a separate `metis-da archive serve --archive ...` process.
 
+The Builder waits for future heights and retries transient source errors. HTTP 410 on `GET /committed/{H}` means the source has retired the signed Record. The Builder can reuse a matching frozen Batch after verifying its header. A new collection needs a source that retains the signature. After it reads a committed Record at H, a missing parent opening or UPDATE preimage stops collection at that Record. The error identifies H, the Plan and the missing input. Check the node's private admin endpoint. HTTP 410 on `GET /committed/{H-1}?form=opening` means the node has rotated past the parent. HTTP 404 on `GET /committed/{H}?form=anchor&plan={Plan}` means that source lacks the preimage. Restore the missing input or restart the same command with `--node` pointed at an Archive with the original state and signed history. Keep the same network, route and Prepared directory.
+
 A second target can reuse a complete frozen Batch after the node has released its signed records. Keep the Prepared archive and its private inputs. The Builder checks the full parent Head and the installed tail header. If the original task needs repair, restore the exact missing material before retrying that task.
 
 ### Select a frozen Batch

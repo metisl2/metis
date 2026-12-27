@@ -31,6 +31,87 @@ import (
 	"github.com/metisl2/metis/protocol"
 )
 
+func TestCommittedMaterialGap(t *testing.T) {
+	t.Run("retired signature without a frozen batch", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusGone)
+		}))
+		defer server.Close()
+		_, err := (commitSource{url: server.URL}).next(t.Context(), 2)
+		if !errors.Is(err, preparedapi.ErrHistoryGone) || !strings.Contains(err.Error(), "H2") || !strings.Contains(err.Error(), "Archive") {
+			t.Fatal("missing signed source diagnosis", err)
+		}
+	})
+	dir := t.TempDir()
+	testarchive.Extract(t, "../../spec/testvectors/source-history.tar.gz", dir, "2.ssz")
+	raw, err := os.ReadFile(filepath.Join(dir, "2.ssz"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := protocol.DecodeRecord(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parent, plan := r.BuildContext().Parent, r.BuildContext().PublicationPlan
+	opening, err := testda.PublishedOpening(t.Context(), parent)
+	if err != nil || plan == opening.ParentPublishedAnchorRoot {
+		t.Fatal("expected an UPDATE at H2", err)
+	}
+	for _, tc := range []struct {
+		name, path, reason string
+		status             int
+	}{
+		{"rotated", "/committed/1?form=opening", "history", 410},
+		{"missing opening", "/committed/1?form=opening", "opening", 404},
+		{"missing UPDATE", "/committed/2?form=anchor&plan=" + plan.Hex(), "preimage", 404},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var requests atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				if req.URL.RequestURI() == tc.path {
+					switch requests.Add(1) {
+					case 1:
+						w.WriteHeader(http.StatusServiceUnavailable)
+					case 2:
+						w.WriteHeader(tc.status)
+					default:
+						w.WriteHeader(http.StatusInternalServerError)
+					}
+					return
+				}
+				if req.URL.RequestURI() != "/committed/1?form=opening" {
+					t.Error("unexpected material request", req.URL)
+				}
+				_ = json.NewEncoder(w).Encode(struct {
+					Head    protocol.Head
+					Opening genesis.PublishedOpening
+				}{parent, opening})
+			}))
+			defer server.Close()
+			a, err := da.OpenArchive(t.TempDir(), false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = a.Close() }()
+			src := commitSource{url: server.URL}
+			policy := da.CollectionPolicy{Through: 2, MaxWait: time.Minute, Opening: src.opening, Anchor: src.anchor}
+			_, err = a.Collect(t.Context(), parent, da.SettlementTarget{Instance: common.Hash{1}}, v1Schedule, policy,
+				func(context.Context, uint64) ([]byte, error) { return raw, nil })
+			if err == nil || preparedapi.TemporarilyUnavailable(err) || requests.Load() != 2 {
+				t.Fatalf("expected one retry then a permanent gap, got %d requests: %v", requests.Load(), err)
+			}
+			for _, text := range []string{"H2", plan.Hex(), "Archive", tc.reason} {
+				if !strings.Contains(err.Error(), text) {
+					t.Errorf("missing %q in %v", text, err)
+				}
+			}
+			if deadline, _, err := a.SealExpiredCollection(t.Context(), v1Schedule); err != nil || !deadline.IsZero() {
+				t.Fatal("admitted an incomplete first record", deadline, err)
+			}
+		})
+	}
+}
+
 func TestFollowTemporaryOutage(t *testing.T) {
 	t.Chdir("../..")
 	var calls atomic.Int64
@@ -195,49 +276,51 @@ func TestFollowTemporaryOutage(t *testing.T) {
 		t.Fatal("missed independent deadline", p.Manifest.EndHeight, err)
 	}
 
-	t.Run("source catches up without signatures", func(t *testing.T) {
-		var caughtUp atomic.Bool
-		headers := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.URL.Path == "/committed/0" {
-				_ = json.NewEncoder(w).Encode(struct{ Head protocol.Head }{parent})
-				return
+	for _, status := range []int{http.StatusServiceUnavailable, http.StatusGone} {
+		t.Run("source catches up without signatures/"+http.StatusText(status), func(t *testing.T) {
+			var caughtUp atomic.Bool
+			headers := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/committed/0" {
+					_ = json.NewEncoder(w).Encode(struct{ Head protocol.Head }{parent})
+					return
+				}
+				if r.URL.Query().Get("form") != "header" {
+					caughtUp.Store(true)
+					w.WriteHeader(status)
+					return
+				}
+				if !caughtUp.Load() {
+					http.NotFound(w, r)
+					return
+				}
+				_ = json.NewEncoder(w).Encode(struct {
+					Head            protocol.Head
+					ResultHeader    *protocol.ResultHeader
+					ExecutionHeader *types.Header
+				}{head, &rec.Header, &el})
+			}))
+			defer headers.Close()
+			src := commitSource{url: headers.URL, schedule: schedule}
+			start := preparedapi.Start(rec.Open.NetworkInstanceID, target, preparedapi.Project(common.Hash{}, parent))
+			b := buildCursor{archive: a, live: preparedapi.NewLive(a), installed: src.installedHead, schedule: schedule,
+				route: func(context.Context) (preparedapi.Cursor, protocol.Head, error) { return start, parent, nil }}
+			if err := b.refresh(ctx); err != nil || b.head != parent {
+				t.Fatal("source did not start at Genesis", err)
 			}
-			if r.URL.Query().Get("form") != "header" {
-				caughtUp.Store(true)
-				w.WriteHeader(http.StatusServiceUnavailable)
-				return
+			check, cancel := context.WithTimeout(ctx, 2*pollInterval)
+			defer cancel()
+			if err := collectWhileCurrent(check, a, src, time.Minute, parent, target, parent, b.probe); err != nil {
+				t.Fatal("waited for a retired signature after the tail returned", err)
 			}
-			if !caughtUp.Load() {
-				http.NotFound(w, r)
-				return
+			if err := b.refresh(ctx); err != nil || b.head != head {
+				t.Fatal("frozen batch not restored after catch-up", err)
 			}
-			_ = json.NewEncoder(w).Encode(struct {
-				Head            protocol.Head
-				ResultHeader    *protocol.ResultHeader
-				ExecutionHeader *types.Header
-			}{head, &rec.Header, &el})
-		}))
-		defer headers.Close()
-		src := commitSource{url: headers.URL, schedule: schedule}
-		start := preparedapi.Start(rec.Open.NetworkInstanceID, target, preparedapi.Project(common.Hash{}, parent))
-		b := buildCursor{archive: a, live: preparedapi.NewLive(a), installed: src.installedHead, schedule: schedule,
-			route: func(context.Context) (preparedapi.Cursor, protocol.Head, error) { return start, parent, nil }}
-		if err := b.refresh(ctx); err != nil || b.head != parent {
-			t.Fatal("source did not start at Genesis", err)
-		}
-		check, cancel := context.WithTimeout(ctx, 2*pollInterval)
-		defer cancel()
-		if err := collectWhileCurrent(check, a, src, time.Minute, parent, target, parent, b.probe); err != nil {
-			t.Fatal("waited for a retired signature after the tail returned", err)
-		}
-		if err := b.refresh(ctx); err != nil || b.head != head {
-			t.Fatal("frozen batch not restored after catch-up", err)
-		}
-		page, err := b.live.Selected(ctx, start)
-		if err != nil || len(page.Batches) != 1 || page.Batches[0] != preparedapi.Reference(p) {
-			t.Fatal("changed frozen selection after catch-up", err)
-		}
-	})
+			page, err := b.live.Selected(ctx, start)
+			if err != nil || len(page.Batches) != 1 || page.Batches[0] != preparedapi.Reference(p) {
+				t.Fatal("changed frozen selection after catch-up", err)
+			}
+		})
+	}
 
 	t.Run("new target after source signature retirement", func(t *testing.T) {
 		var probes atomic.Int32

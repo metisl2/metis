@@ -109,6 +109,15 @@ func TestFinalizedHistoryLifecycle(t *testing.T) {
 		if _, err := s.node.Records().InstalledRecord(2); !errors.Is(err, storage.ErrSignedRecordUnavailable) {
 			t.Fatal("signature remained after the export completed", err)
 		}
+		for query, status := range map[string]int{"": http.StatusGone, "?form=header": http.StatusOK} {
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/committed/2"+query, nil)
+			req.SetPathValue("height", "2")
+			out := httptest.NewRecorder()
+			s.committed(out, req)
+			if out.Code != status {
+				t.Errorf("retired H2%s: got HTTP %d, want %d", query, out.Code, status)
+			}
+		}
 		if raw, err := archive.PreparedInput(old.ID, 2, da.SignatureInput); err != nil || len(raw) == 0 {
 			t.Fatal("missing independent Prepared signature", err)
 		}
@@ -321,6 +330,15 @@ func checkGatewayHistoryLifecycle(t *testing.T, fixture string) {
 		restart(h, h, h)
 	}
 	rotate(2)
+	for height, status := range map[string]int{"1": http.StatusGone, "2": http.StatusOK} {
+		req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/committed/"+height+"?form=opening", nil)
+		req.SetPathValue("height", height)
+		out := httptest.NewRecorder()
+		s.committed(out, req)
+		if out.Code != status {
+			t.Errorf("Published opening H%s after rotation: got HTTP %d, want %d", height, out.Code, status)
+		}
+	}
 	// Only the independent native archives supply new records. Keep the
 	// H5 read view pinned as the comparison point for historical queries.
 	produceRotationTail(t, archives[0].node, func(_ uint64, raw []byte) {

@@ -34,6 +34,14 @@ func (s commitSource) material(ctx context.Context, height uint64, query string,
 	u := fmt.Sprintf("%s/committed/%d?form=%s", strings.TrimRight(s.url, "/"), height, query)
 	for {
 		raw, err := prepared.ReadObject(ctx, u, limit)
+		// The record is already installed. Unlike a future height, a missing
+		// input needs a different source or operator repair.
+		if errors.Is(err, prepared.ErrObjectNotFound) {
+			return nil, fmt.Errorf("missing committed input at H%d (HTTP 404), restore it or use an Archive", height)
+		}
+		if errors.Is(err, prepared.ErrHistoryGone) {
+			return nil, fmt.Errorf("material at H%d: %w, use an Archive", height, err)
+		}
 		if !prepared.TemporarilyUnavailable(err) {
 			return raw, err
 		}
@@ -146,6 +154,9 @@ func (s commitSource) verifyGenesis(ctx context.Context, img *genesis.Image) err
 
 func (s commitSource) next(ctx context.Context, height uint64) ([]byte, error) {
 	_, raw, err := s.wait(ctx, height, false)
+	if errors.Is(err, prepared.ErrHistoryGone) {
+		return nil, fmt.Errorf("signed record at H%d: %w, use an Archive", height, err)
+	}
 	return raw, err
 }
 
@@ -498,7 +509,17 @@ func collectWhileCurrent(ctx context.Context, a *da.Archive, src commitSource, d
 		}
 		return context.Cause(collecting)
 	}
-	_, err := a.Collect(collecting, head, target, src.schedule, policy, src.next)
+	read := func(ctx context.Context, height uint64) ([]byte, error) {
+		raw, err := src.next(ctx, height)
+		if errors.Is(err, prepared.ErrHistoryGone) && missing.Load() != 0 {
+			// A frozen candidate needs only its header. Let the watcher
+			// retry that boundary without polling for retired signatures.
+			<-ctx.Done()
+			return nil, context.Cause(ctx)
+		}
+		return raw, err
+	}
+	_, err := a.Collect(collecting, head, target, src.schedule, policy, read)
 	stop(nil)
 	<-watched
 	cause := context.Cause(collecting)

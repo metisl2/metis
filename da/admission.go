@@ -2,6 +2,7 @@ package da
 
 import (
 	"errors"
+	"fmt"
 	"maps"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -103,7 +104,7 @@ func (b *batchStream) admit(h uint64, raw []byte, schedule protocol.Schedule, re
 	if first && opening != nil {
 		b.published, err = opening()
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("admitting H%d plan %s parent Published opening: %w", h, c.PublicationPlan, err)
 		}
 	}
 	size, anchorBytes, published := replayEntrySize(&inputs, b.published)
@@ -147,7 +148,7 @@ func (b *batchStream) admit(h uint64, raw []byte, schedule protocol.Schedule, re
 	if anchorBytes != 0 {
 		in.anchor, err = readAnchor(c.PublicationPlan, anchor)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("admitting H%d plan %s UPDATE preimage: %w", h, c.PublicationPlan, err)
 		}
 	}
 	return in, nil

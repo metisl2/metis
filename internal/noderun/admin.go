@@ -188,18 +188,23 @@ func (s *service) committed(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+	form := r.URL.Query().Get("form")
+	if form == "opening" && height < s.node.History().StateAnchor().H {
+		s.mu.Unlock()
+		http.Error(w, "Published opening predates retained state", http.StatusGone)
+		return
+	}
 	records := s.node.Records()
 	// The builder checks network identity even when retained history starts at a snapshot.
 	head := records.GenesisHead()
 	if height != 0 {
 		head, err = records.InstalledHeadAt(height)
 	}
-	form := r.URL.Query().Get("form")
 	if err == nil && form == "opening" {
 		opening, err := s.node.History().PublishedOpening(r.Context(), head)
 		s.mu.Unlock()
 		if err != nil {
-			http.Error(w, err.Error(), http.StatusServiceUnavailable)
+			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
 		w.Header().Set("Cache-Control", "private")
@@ -239,7 +244,19 @@ func (s *service) committed(w http.ResponseWriter, r *http.Request) {
 			header, err = s.node.InstalledResultHeader(height)
 			resultHeader = &header
 		} else {
-			record, err = s.node.Records().InstalledRecord(height)
+			record, err = records.InstalledRecord(height)
+			if errors.Is(err, storage.ErrSignedRecordUnavailable) {
+				// Proof-based catch-up can populate signatures later. Only a
+				// durable retirement cursor establishes a permanent gap.
+				progress, readErr := s.node.History().SignatureProgress()
+				if readErr != nil {
+					err = readErr
+				} else if height <= progress.Through {
+					s.mu.Unlock()
+					http.Error(w, "signed record retired", http.StatusGone)
+					return
+				}
+			}
 		}
 		el = s.node.GetHeaderByHash(head.ExecutionHash)
 		if el == nil {
