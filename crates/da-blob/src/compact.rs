@@ -7,8 +7,9 @@ use metis_protocol::{
     normal::{
         AuctionProduction, Bid, BuildContext, CandidateBytes, DecisionEvidence, Head, Header,
         INVALID_CANDIDATE_SSZ, INVALID_EXECUTION_BLOCK_SIZE, INVALID_KEY_REVEAL, INVALID_PAYLOAD,
-        MAX_RECORD_BYTES, NO_REVEAL, NORMAL, Production, RESULT_PACING_SECONDS,
-        ReconstructedReplay, ReplayInputs, ResultBody, Selection, ValidatorProduction,
+        MAX_CANDIDATE_BYTES, MAX_RECORD_BYTES, MIN_CANDIDATE_BYTES, NO_REVEAL, NORMAL, Production,
+        RESULT_PACING_SECONDS, ReconstructedReplay, ReplayInputs, ResultBody, Selection,
+        ValidatorProduction,
     },
     payload::{CANDIDATE_OBJECT, NATIVE_SSZ, ObjectDescriptor},
 };
@@ -93,15 +94,7 @@ pub(super) fn preflight(
             _ => 0,
         };
         let mut prefix = COMMON + context;
-        let mut offset = ReplayInputs::minimum_ssz_bytes() - ValidatorProduction::ssz_fixed_len()
-            + 8 * 4
-            + Bid::ssz_fixed_len()
-            + ObjectDescriptor::ssz_fixed_len()
-            + Selection::ssz_fixed_len()
-            + 8
-            + 1
-            + 4
-            + 1;
+        let mut offset = ReplayInputs::auction_ssz_bytes();
         match bytes[0] {
             VALIDATOR => {
                 prefix += HASH_AND_LENGTH;
@@ -139,7 +132,14 @@ pub(super) fn preflight(
             .context("truncated compact prefix")?;
         ensure!((bytes[0] == NO_REVEAL) == (n == 0), "invalid compact tail");
         ensure!(n <= MAX_RECORD_BYTES - offset, "oversized replay record");
-        let plan: [u8; 32] = bytes[context + BEFORE_PLAN..][..32].try_into()?;
+        let mut fields = Fields(&bytes[context + BEFORE_PLAN..]);
+        let plan: [u8; 32] = fields.take()?;
+        let max_candidate_bytes = fields.u()?;
+        ensure!(
+            (MIN_CANDIDATE_BYTES..=MAX_CANDIDATE_BYTES).contains(&max_candidate_bytes),
+            "invalid compact context"
+        );
+        ensure!(n as u64 <= max_candidate_bytes, "oversized compact tail");
         let anchor = if plan == published {
             None
         } else {
@@ -285,10 +285,6 @@ pub(super) fn restore(
         publication_plan: f.take()?,
         max_candidate_bytes: f.u()?,
     };
-    ensure!(
-        tail.len() as u64 <= context.max_candidate_bytes,
-        "oversized compact tail"
-    );
     let mut header = Header {
         network_instance_id: network,
         kind: tag & KIND_MASK,
@@ -459,6 +455,7 @@ mod tests {
                 let mut record = vec![0u8; context + 121 + 112];
                 record[0] = step.kind;
                 record[context + 49..context + 81].copy_from_slice(&anchors[step.plan].root.0);
+                record[context + 81..context + 89].copy_from_slice(&(1u64 << 20).to_le_bytes());
                 match step.kind {
                     1 => record.push(0),
                     2 => record.extend_from_slice(&[0; 40]),

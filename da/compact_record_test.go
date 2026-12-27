@@ -19,8 +19,16 @@ import (
 )
 
 type compactCases struct {
-	Same, Split hexutil.Bytes
-	SSZ         []hexutil.Bytes
+	Same, Split    hexutil.Bytes
+	SSZ            []hexutil.Bytes
+	CandidateTails struct {
+		First, Second int
+		Fill          byte
+		Cases         []struct {
+			Limit             uint64
+			Length, Callbacks int
+		}
+	}
 	RepeatedKey struct {
 		ID     common.Hash
 		Stream hexutil.Bytes
@@ -531,6 +539,43 @@ func FuzzCompactReplay(f *testing.F) {
 	})
 }
 
+func TestCompactCandidatePreflight(t *testing.T) {
+	v := compactVectors(t)
+	tails := v.CandidateTails
+	first, second := v.Matrix[tails.First], v.Matrix[tails.Second]
+	a := append(bytes.Clone(first.First), first.SSZ[binary.LittleEndian.Uint32(first.SSZ[189:]):]...)
+	if len(tails.Cases) != 4 || binary.LittleEndian.Uint64(second.Next[81:]) != 1<<20 {
+		t.Fatal("expected a 1 MiB continuation and all four boundary cases")
+	}
+	for _, tc := range tails.Cases {
+		b := append(bytes.Clone(second.Next), bytes.Repeat([]byte{tails.Fill}, tc.Length)...)
+		binary.LittleEndian.PutUint64(b[81:], tc.Limit)
+		var enc segmentEncoder
+		for _, raw := range [][]byte{a, b} {
+			if err := enc.append(raw, nil, false); err != nil {
+				t.Fatal(err)
+			}
+		}
+		frame, err := enc.seal(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		batch := replayDecoder{published: matrixPublished, schedule: v1Schedule}
+		calls := 0
+		err = visitCompactSegments(frame, MaxBatchBytes, matrixPublished, func(raw, anchor []byte, prefix int, first bool) error {
+			calls++
+			return batch.push(raw, anchor, prefix, first)
+		})
+		var wantErr error
+		if tc.Callbacks == 0 {
+			wantErr = errCompact
+		}
+		if calls != tc.Callbacks || len(batch.records) != tc.Callbacks || !errors.Is(err, wantErr) {
+			t.Fatalf("limit %d, tail %d: callbacks %d, restored %d: %v", tc.Limit, tc.Length, calls, len(batch.records), err)
+		}
+	}
+}
+
 func TestCompactSegmentLimits(t *testing.T) {
 	source := loadSourceRecords(t)
 	for _, extra := range []int{0, 1} {
@@ -558,12 +603,15 @@ func TestCompactSegmentLimits(t *testing.T) {
 	// Two predicate-1 records with a shared 804-byte canonical prefix.
 	for _, extra := range []int{0, 1} {
 		var enc segmentEncoder
-		for _, prefix := range [][]byte{v.Matrix[4].First, v.Matrix[9].Next} {
+		first, next := bytes.Clone(v.Matrix[8].First), bytes.Clone(v.Matrix[9].Next)
+		binary.LittleEndian.PutUint64(first[265:], 8<<20)
+		binary.LittleEndian.PutUint64(next[81:], 8<<20)
+		for _, prefix := range [][]byte{first, next} {
 			n := MaxSegmentBytes/2 - 4 - 804
 			if enc.count > 0 {
 				n += extra
 			}
-			if err := enc.append(append(bytes.Clone(prefix), make([]byte, n)...), nil, false); err != nil {
+			if err := enc.append(append(prefix, make([]byte, n)...), nil, false); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -581,10 +629,12 @@ func TestCompactSegmentLimits(t *testing.T) {
 		raw := append(bytes.Clone(v.Matrix[4].First), make([]byte, protocol.MaxCandidateBytes+extra)...)
 		binary.LittleEndian.PutUint64(raw[265:], protocol.MaxCandidateBytes)
 		f, _, err := compactExtent(raw, 0)
-		if err != nil {
-			t.Fatal(err)
+		if (err == nil) != (extra == 0) {
+			t.Fatal("candidate extent", extra, err)
 		}
-		_, err = restoreCompact(raw, f, replayLink{}, v1Schedule)
+		if err == nil {
+			_, err = restoreCompact(raw, f, replayLink{}, v1Schedule)
+		}
 		if (err == nil) != (extra == 0) {
 			t.Fatal(extra, err)
 		}

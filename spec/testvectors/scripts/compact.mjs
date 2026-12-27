@@ -321,6 +321,19 @@ if (import.meta.main) {
     split: hex(split),
     ssz: records.map(hex),
     matrix: rows,
+    // Consecutive predicate-1 deliveries. Reconstruct the second tail by
+    // repetition so the boundary vectors do not store megabytes of padding.
+    candidateTails: {
+      first: 8,
+      second: 9,
+      fill: 255,
+      cases: [
+        { limit: 1048576, length: 1048576, callbacks: 2 },
+        { limit: 1048576, length: 1048577, callbacks: 0 },
+        { limit: 1048575, length: 1, callbacks: 0 },
+        { limit: 8388609, length: 1, callbacks: 0 },
+      ],
+    },
     repeatedKey: repeatedKey(),
     large: matrix(true),
     scheduled,

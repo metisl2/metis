@@ -155,6 +155,36 @@ fn compact_projection_and_limits() -> anyhow::Result<()> {
             );
         }
     }
+    let tails = &v["candidateTails"];
+    let a = &first[tails["first"].as_u64().unwrap() as usize];
+    let b = bytes(&matrix[tails["second"].as_u64().unwrap() as usize]["next"]);
+    assert_eq!(u64::from_le_bytes(b[81..89].try_into()?), 1 << 20);
+    let cases = tails["cases"].as_array().unwrap();
+    assert_eq!(cases.len(), 4);
+    for case in cases {
+        let mut row = b.clone();
+        let limit = case["limit"].as_u64().unwrap();
+        row[81..89].copy_from_slice(&limit.to_le_bytes());
+        let len = case["length"].as_u64().unwrap() as usize;
+        row.resize(row.len() + len, tails["fill"].as_u64().unwrap() as u8);
+        let stream = uncompressed_stream(&[a.clone(), row]);
+        let mut calls = 0;
+        let result = visit_proven_stream(&stream, synthetic, usize::MAX, |_, _| {
+            calls += 1;
+            Ok(())
+        });
+        assert_eq!(case["callbacks"], calls, "limit {limit}, tail {len}");
+        if calls == 2 {
+            result?;
+        } else {
+            let expected = if len as u64 > limit {
+                "oversized compact tail"
+            } else {
+                "invalid compact context"
+            };
+            assert_eq!(result.unwrap_err().to_string(), expected);
+        }
+    }
     let mut locator_visits = vec![];
     for case in v["invalid"].as_array().unwrap() {
         let j = case["index"].as_u64().unwrap() as usize;
@@ -237,30 +267,32 @@ fn compact_projection_and_limits() -> anyhow::Result<()> {
             visit_proven_stream(&probe, genesis_published(), limit, |_, _| Ok(())).unwrap_err();
         assert_eq!(err.to_string(), expected, "{case}");
     }
+    // Isolate the expanded Segment budget with individually admissible tails.
     for n in [0, 1] {
-        let mut a = bytes(&matrix[4]["first"]);
+        let mut a = bytes(&matrix[8]["first"]);
         let mut b = bytes(&matrix[9]["next"]);
+        a[265..273].copy_from_slice(&(8u64 << 20).to_le_bytes());
+        b[81..89].copy_from_slice(&(8u64 << 20).to_le_bytes());
         for row in [&mut a, &mut b] {
             row.resize(row.len() + (8 << 20) - 808, 0);
         }
         b.resize(b.len() + n, 0);
         let mut calls = 0;
         let stream = uncompressed_stream(&[a, b]);
-        // The exact case passes preflight, then the first candidate exceeds
-        // the declared 1 MiB. The other must fail in preflight itself.
-        let err = visit_proven_stream(&stream, synthetic, usize::MAX, |_, _| {
+        let result = visit_proven_stream(&stream, synthetic, usize::MAX, |_, _| {
             calls += 1;
             Ok(())
-        })
-        .unwrap_err();
-        assert_eq!(
-            err.to_string(),
-            [
-                "oversized compact tail",
+        });
+        if n == 0 {
+            result?;
+            assert_eq!(calls, 2);
+        } else {
+            assert_eq!(
+                result.unwrap_err().to_string(),
                 "segment expanded byte budget exceeded"
-            ][n]
-        );
-        assert_eq!(calls, 0);
+            );
+            assert_eq!(calls, 0);
+        }
     }
     // Two consecutive malformed deliveries. The declarations allow the
     // full 8 MiB candidate limit; both records must leave preflight together.

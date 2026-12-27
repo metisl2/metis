@@ -11,10 +11,12 @@ import (
 )
 
 const (
+	tagKindBits       = 2
+	tagKindMask       = (1 << tagKindBits) - 1
 	tagNormal         = byte(protocol.Normal)
 	tagMissing        = byte(protocol.NoReveal)
 	tagInvalid        = byte(protocol.InvalidPayload)
-	tagValidator      = protocol.ValidatorSelector<<2 | tagNormal
+	tagValidator      = protocol.ValidatorSelector<<tagKindBits | tagNormal
 	commonSuffix      = 2*common.HashLength + 8 // PublicationPlan, MaxCandidateBytes, ConsensusRoot
 	commonPrefix      = 1 + common.HashLength + 2*8 + commonSuffix
 	firstParent       = 4*common.HashLength + 3*8
@@ -53,7 +55,8 @@ func compactExtent(raw []byte, previous protocol.CommitResult) (prefix, canonica
 	if len(raw) == 0 {
 		return 0, 0, errCompact
 	}
-	prefix = prefixBase(previous)
+	base := prefixBase(previous)
+	prefix = base
 	offset := auctionOffset
 	switch raw[0] {
 	case tagNormal:
@@ -85,6 +88,11 @@ func compactExtent(raw []byte, previous protocol.CommitResult) (prefix, canonica
 	}
 	tail := len(raw) - prefix
 	if tail < 0 || (raw[0] == tagMissing) != (tail == 0) || tail > protocol.MaxRecordBytes-offset {
+		return 0, 0, errCompact
+	}
+	// The common suffix is Plan, MaxCandidateBytes, ConsensusRoot.
+	maxCandidate := binary.LittleEndian.Uint64(raw[base-commonSuffix+common.HashLength:])
+	if maxCandidate < protocol.MinCandidateBytes || maxCandidate > protocol.MaxCandidateBytes || uint64(tail) > maxCandidate {
 		return 0, 0, errCompact
 	}
 	return prefix, offset + tail, nil
@@ -278,15 +286,12 @@ func restoreCompact(raw []byte, prefix int, previous replayLink, schedule protoc
 	c.PublicationPlan = b()
 	c.MaxCandidateBytes = u()
 	tail := raw[prefix:]
-	if c.MaxCandidateBytes < protocol.MinCandidateBytes || c.MaxCandidateBytes > protocol.MaxCandidateBytes || uint64(len(tail)) > c.MaxCandidateBytes {
-		return r, errCompact
-	}
 	var err error
 	c.ProtocolVersion, err = schedule.RequireVersion(c.ExecutionTime)
 	if err != nil {
 		return r, err
 	}
-	h := protocol.ResultHeader{Kind: tag & 3, NetworkInstanceID: c.NetworkInstanceID, Height: c.Height, ParentID: p.BlockID,
+	h := protocol.ResultHeader{Kind: tag & tagKindMask, NetworkInstanceID: c.NetworkInstanceID, Height: c.Height, ParentID: p.BlockID,
 		ExecutionTime: c.ExecutionTime, ConsensusRoot: b(), ExecutionHash: p.ExecutionHash}
 	if tag == tagValidator {
 		h.ExecutionHash = b()

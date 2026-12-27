@@ -169,7 +169,7 @@ func preflightSegment(body []byte, count uint32, remaining int, published common
 				return nil, 0, published, errors.New("missing UPDATE anchor")
 			}
 		}
-		previous = protocol.CommitResult(raw[0] & 3)
+		previous = protocol.CommitResult(raw[0] & tagKindMask)
 		if previous == protocol.Normal {
 			next = plan
 		}

@@ -548,16 +548,37 @@ impl ReplayInputs {
         })
     }
 
+    // ReplayInputs has offsets for the body and original input. ResultBody
+    // has an offset and a union selector for Production.
+    fn framing_bytes() -> usize {
+        use ssz::Encode;
+        Header::ssz_fixed_len()
+            + 2 * ssz::BYTES_PER_LENGTH_OFFSET
+            + BuildContext::ssz_fixed_len()
+            + ssz::BYTES_PER_LENGTH_OFFSET
+            + ssz::BYTES_PER_UNION_SELECTOR
+    }
+
     /// Minimum framing for a Validator record, excluding candidate bytes.
     pub fn minimum_ssz_bytes() -> usize {
         use ssz::Encode;
-        Header::ssz_fixed_len()
-            + 8
-            + BuildContext::ssz_fixed_len()
-            + 4
-            + 1
-            + ValidatorProduction::ssz_fixed_len()
+        Self::framing_bytes() + ValidatorProduction::ssz_fixed_len()
     }
+
+    /// Auction framing with an empty evidence union, excluding candidate bytes.
+    pub fn auction_ssz_bytes() -> usize {
+        use ssz::Encode;
+        Self::framing_bytes()
+            + 4 * u64::ssz_fixed_len()
+            + Bid::ssz_fixed_len()
+            + ObjectDescriptor::ssz_fixed_len()
+            + Selection::ssz_fixed_len()
+            + u64::ssz_fixed_len()
+            + u8::ssz_fixed_len()
+            + ssz::BYTES_PER_LENGTH_OFFSET
+            + DecisionEvidence::None([]).ssz_bytes_len()
+    }
+
     pub fn signature_count(&self) -> usize {
         1 + usize::from(self.body.auction().is_some())
     }
