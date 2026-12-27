@@ -28,7 +28,7 @@ type CollectionPolicy struct {
 	CheckStart func() error
 	// InstalledHead checks a frozen tail independently of signature retention.
 	// A zero Head means the source has not reached the height yet.
-	InstalledHead func(uint64) (protocol.Head, error)
+	InstalledHead func(context.Context, uint64) (protocol.Head, error)
 	// ReadInstalled allows a nonblocking signed probe and repair of another
 	// target's selection. Omit it when material reads may wait for the source.
 	ReadInstalled func(context.Context, uint64) ([]byte, error)
@@ -64,30 +64,90 @@ func (a *Archive) Collect(ctx context.Context, parent protocol.Head, target Sett
 	if err != nil {
 		return Prepared{}, err
 	}
-	if !active.First.IsZero() {
-		return a.collectActive(ctx, active, schedule, policy, load)
+	if active.First.IsZero() {
+		p, ok, err := a.reusable(ctx, parent, taskSlot(parent.H+1, target), math.MaxUint64, schedule, policy, load)
+		if err != nil {
+			return Prepared{}, err
+		}
+		if ok {
+			if p.Manifest.EndHeight > policy.Through {
+				return Prepared{}, fmt.Errorf("frozen batch ends at %d, exceeds requested end height %d", p.Manifest.EndHeight, policy.Through)
+			}
+			return p, a.selectPreparedTask(p, active, true)
+		}
 	}
-	if p, ok, err := a.reusable(ctx, parent, taskSlot(parent.H+1, target), math.MaxUint64, schedule, policy, load); err != nil || ok {
-		if err == nil && p.Manifest.EndHeight > policy.Through {
-			return Prepared{}, fmt.Errorf("frozen batch ends at %d, exceeds requested end height %d", p.Manifest.EndHeight, policy.Through)
-		}
-		if err == nil {
-			err = a.selectPreparedTask(p, target, true)
-		}
+	if p, ok, err := a.reuseAcrossTargets(ctx, active, schedule, policy); err != nil || ok {
 		return p, err
 	}
-	if policy.InstalledHead != nil || policy.ReadInstalled != nil {
-		p, ok, err := a.reusable(ctx, parent, slotKey(parent.H+1), policy.Through, schedule, policy, policy.ReadInstalled)
-		switch {
-		case errors.Is(err, errUnusableArtifact), errors.Is(err, ErrPreparedInputReleased):
-			// Another target's unusable batch cannot block a new collection.
-		case err != nil:
-			return Prepared{}, err
-		case ok:
-			return p, a.selectPreparedTask(p, target, false)
+	return a.collectActive(ctx, active, schedule, policy, load)
+}
+
+// A previously missing tail can become available by proof while a replacement
+// is waiting for signatures. Its original deadline still bounds the header read.
+func (a *Archive) reuseAcrossTargets(ctx context.Context, active collection, schedule protocol.Schedule, policy CollectionPolicy) (Prepared, bool, error) {
+	if active.expired() || (policy.InstalledHead == nil && policy.ReadInstalled == nil) {
+		return Prepared{}, false, nil
+	}
+	probe := ctx
+	if !active.First.IsZero() {
+		var cancel context.CancelFunc
+		probe, cancel = context.WithDeadline(ctx, active.Deadline)
+		defer cancel()
+	}
+	p, ok, err := a.reusable(probe, active.Parent, slotKey(active.Parent.H+1), policy.Through, schedule, policy, policy.ReadInstalled)
+	switch {
+	case errors.Is(err, errUnusableArtifact), errors.Is(err, ErrPreparedInputReleased):
+		// An unusable optional selection cannot block a new collection.
+		return Prepared{}, false, nil
+	case errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil && active.expired():
+		return Prepared{}, false, nil
+	case err != nil || !ok:
+		return Prepared{}, false, err
+	}
+	if !active.First.IsZero() {
+		matches, err := a.matchesCollection(active, p)
+		if err != nil || !matches || active.expired() {
+			return Prepared{}, false, err
 		}
 	}
-	return a.collectActive(ctx, active, schedule, policy, load)
+	if err := ctx.Err(); err != nil {
+		return Prepared{}, false, err
+	}
+	return p, true, a.selectPreparedTask(p, active, false)
+}
+
+// Compare canonical inputs, preserving the original frozen signatures even
+// when a source has signed the same record again.
+func (a *Archive) matchesCollection(active collection, p Prepared) (bool, error) {
+	if active.End > p.Manifest.EndHeight {
+		return false, nil
+	}
+	if err := active.Opening.Verify(p.Manifest.NetworkInstanceID, active.Parent.ConsensusRoot); err != nil {
+		return false, err
+	}
+	a.handoff.RLock()
+	defer a.handoff.RUnlock()
+	for h := p.Manifest.StartHeight; ; h++ {
+		raw, err := a.db.Get(recordKey(h))
+		if err != nil {
+			return false, err
+		}
+		r, err := protocol.DecodeRecord(raw)
+		if err != nil {
+			return false, err
+		}
+		replay, err := r.ReplayInputs()
+		if err != nil {
+			return false, err
+		}
+		frozen, err := a.pinnedReplay(p.ID, h)
+		if err != nil || !replay.EqualInputs(&frozen.ReplayRecord) {
+			return false, err
+		}
+		if h == active.End {
+			return true, nil
+		}
+	}
 }
 
 func (a *Archive) resumeCollection(ctx context.Context, parent protocol.Head, target SettlementTarget, schedule protocol.Schedule, policy CollectionPolicy) (collection, error) {
@@ -150,7 +210,7 @@ func (a *Archive) reusable(ctx context.Context, parent protocol.Head, slot []byt
 		return p, false, err
 	}
 	if policy.InstalledHead != nil {
-		tail, err := policy.InstalledHead(p.Manifest.EndHeight)
+		tail, err := policy.InstalledHead(ctx, p.Manifest.EndHeight)
 		if err != nil || tail.H != p.Manifest.EndHeight || tail.BlockID != p.Manifest.LastBlockID {
 			return p, false, err
 		}

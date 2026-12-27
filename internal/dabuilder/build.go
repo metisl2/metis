@@ -39,7 +39,7 @@ func Build(ctx context.Context, out io.Writer, db, dir, source, settlement strin
 		policy := offlinePolicy(records, through, duration, compress)
 		parent := anchor
 		if !next {
-			parent, err = a.CoveredHead(anchor, target, schedule, policy.InstalledHead)
+			parent, err = a.CoveredHead(anchor, target, schedule, func(h uint64) (protocol.Head, error) { return policy.InstalledHead(ctx, h) })
 			if err != nil {
 				return err
 			}
@@ -71,7 +71,7 @@ func offlinePolicy(records metisnode.OfflineRecords, through uint64, duration ti
 	return da.CollectionPolicy{
 		Opening: records.PublishedOpening, Anchor: records.PublicationAnchor,
 		Through: through, MaxWait: duration, Compress: compress,
-		InstalledHead: func(h uint64) (protocol.Head, error) {
+		InstalledHead: func(_ context.Context, h uint64) (protocol.Head, error) {
 			// An archive can be ahead of this offline source. Only heights
 			// beyond its tip are absent; errors within its history must surface.
 			if h > records.Head().H {

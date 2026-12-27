@@ -490,8 +490,8 @@ func collectWhileCurrent(ctx context.Context, a *da.Archive, src commitSource, d
 	go watchParent(collecting, stop, watched, changed, target, accepted, current, poll.C)
 	// Never wait for another target's missing repair material. Only the
 	// selected target or the new collection can wait for signed inputs.
-	probe := func(height uint64) (protocol.Head, error) {
-		tail, _, err := src.wait(collecting, height, true)
+	probe := func(ctx context.Context, height uint64) (protocol.Head, error) {
+		tail, _, err := src.wait(ctx, height, true)
 		if err == nil && tail.H == 0 {
 			if h := missing.Load(); h == 0 || height < h {
 				missing.Store(height)

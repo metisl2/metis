@@ -94,7 +94,7 @@ func TestFinalizedHistoryLifecycle(t *testing.T) {
 		load := func(_ context.Context, h uint64) ([]byte, error) { return s.node.Records().InstalledRecord(h) }
 		policy := da.CollectionPolicy{
 			Opening: view.PublishedOpening, Anchor: view.PublicationAnchor,
-			Through: 2, MaxWait: time.Minute, InstalledHead: view.Records().InstalledHeadAt, ReadInstalled: load,
+			Through: 2, MaxWait: time.Minute, InstalledHead: func(_ context.Context, h uint64) (protocol.Head, error) { return view.Records().InstalledHeadAt(h) }, ReadInstalled: load,
 		}
 		collect := func(id byte) (da.Prepared, error) {
 			return archive.Collect(t.Context(), view.Records().GenesisHead(), da.SettlementTarget{Instance: common.Hash{id}}, s.image.Schedule, policy, load)

@@ -21,6 +21,7 @@ import (
 	"github.com/ethereum/go-ethereum/rlp"
 	"github.com/ethereum/go-ethereum/rpc"
 
+	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/da"
 	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/jsonfile"
@@ -140,7 +141,7 @@ func TestFollowTemporaryOutage(t *testing.T) {
 		t.Fatal(err)
 	}
 	dir := t.TempDir()
-	testarchive.Extract(t, "spec/testvectors/normal-history.tar.gz", dir, "1.header.rlp", "2.ssz")
+	testarchive.Extract(t, "spec/testvectors/normal-history.tar.gz", dir, "1.header.rlp", "2.ssz", "3.witness.rlp")
 	headerBytes, err := os.ReadFile(filepath.Join(dir, "1.header.rlp"))
 	if err != nil {
 		t.Fatal(err)
@@ -206,13 +207,12 @@ func TestFollowTemporaryOutage(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	defer cancel()
 	parent, target := rec.Open.Parent, da.SettlementTarget{Instance: common.Hash{4}}
-	frozenPair := func(t *testing.T) (*da.Archive, da.Prepared) {
+	frozenPair := func(t *testing.T, path string) (*da.Archive, da.Prepared) {
 		t.Helper()
-		store, err := da.OpenArchive(t.TempDir(), false)
+		store, err := da.OpenArchive(path, false)
 		if err != nil {
 			t.Fatal(err)
 		}
-		t.Cleanup(func() { _ = store.Close() })
 		policy := da.CollectionPolicy{Opening: testda.PublishedOpening, Through: 2, MaxWait: time.Minute}
 		original, err := store.Collect(ctx, parent, target, schedule, policy, func(_ context.Context, h uint64) ([]byte, error) {
 			if h == 1 {
@@ -231,7 +231,8 @@ func TestFollowTemporaryOutage(t *testing.T) {
 		if tail, _, err := src.wait(check, 2, true); err != nil || tail != (protocol.Head{}) {
 			t.Fatal("waited for an uncommitted tail", tail, err)
 		}
-		store, original := frozenPair(t)
+		store, original := frozenPair(t, t.TempDir())
+		defer func() { _ = store.Close() }()
 		start := preparedapi.Start(rec.Open.NetworkInstanceID, target, preparedapi.Project(common.Hash{}, parent))
 		b := buildCursor{archive: store, live: preparedapi.NewLive(store), installed: src.installedHead, schedule: schedule,
 			route: func(context.Context) (preparedapi.Cursor, protocol.Head, error) { return start, parent, nil }}
@@ -322,6 +323,105 @@ func TestFollowTemporaryOutage(t *testing.T) {
 		})
 	}
 
+	for _, restart := range []bool{false, true} {
+		name := "cross-target prefix"
+		if restart {
+			name += " after restart"
+		}
+		t.Run(name, func(t *testing.T) {
+			path := t.TempDir()
+			store, original := frozenPair(t, path)
+			defer func() { _ = store.Close() }()
+			signatures, err := store.PreparedInput(original.ID, 2, da.SignatureInput)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// The H3 Witness supplies the independently recorded H2 Head and EL header.
+			raw, err := os.ReadFile(filepath.Join(dir, "3.witness.rlp"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var w3 consensus.Witness
+			if err := rlp.DecodeBytes(raw, &w3); err != nil {
+				t.Fatal(err)
+			}
+			raw, err = os.ReadFile(filepath.Join(dir, "2.ssz"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			second, err := protocol.DecodeRecord(raw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var signedReads, missing atomic.Int32
+			headers := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/committed/2" {
+					source.Config.Handler.ServeHTTP(w, r)
+					return
+				}
+				if r.URL.Query().Get("form") != "header" {
+					// H1 is durable before the first signed read of H2.
+					signedReads.Add(1)
+					w.WriteHeader(http.StatusServiceUnavailable)
+					return
+				}
+				if signedReads.Load() == 0 {
+					missing.Add(1)
+					http.NotFound(w, r)
+					return
+				}
+				_ = json.NewEncoder(w).Encode(struct {
+					Head            protocol.Head
+					ResultHeader    *protocol.ResultHeader
+					ExecutionHeader *types.Header
+				}{w3.Parent, &second.Header, w3.EL.Headers[0]})
+			}))
+			defer headers.Close()
+			src := commitSource{url: headers.URL, schedule: schedule}
+			other := da.SettlementTarget{Instance: common.Hash{5}}
+			route := func(context.Context) (da.SettlementTarget, protocol.Head, error) { return other, parent, nil }
+			check, cancel := context.WithTimeout(ctx, 2*pollInterval)
+			defer cancel()
+			if err := collectWhileCurrent(check, store, src, time.Minute, parent, other, parent, route); err != nil {
+				t.Fatal(err)
+			}
+			deadline, base, err := store.SealExpiredCollection(ctx, schedule)
+			if err != nil || deadline.IsZero() || base != parent || missing.Load() == 0 || signedReads.Load() == 0 {
+				t.Fatal("did not persist the H1 prefix before proof catch-up", deadline, err)
+			}
+			if restart {
+				if err := store.Close(); err != nil {
+					t.Fatal(err)
+				}
+				reopened, err := da.OpenArchive(path, false)
+				if err != nil {
+					t.Fatal(err)
+				}
+				store = reopened
+			}
+			before := signedReads.Load()
+			resume, stop := context.WithTimeout(ctx, probeTimeout)
+			defer stop()
+			err = collectWhileCurrent(resume, store, src, time.Hour, parent, other, parent, route)
+			if err != nil || signedReads.Load() != before {
+				t.Fatalf("retried unavailable H2 signatures %d times: %v", signedReads.Load()-before, err)
+			}
+			if deadline, _, err := store.SealExpiredCollection(ctx, schedule); err != nil || !deadline.IsZero() {
+				t.Fatal("prefix remained active after selection", err)
+			}
+			for _, owner := range []da.SettlementTarget{target, other} {
+				var reused da.Prepared
+				end, err := store.WalkCovered(parent, owner, schedule, src.installed(ctx), func(p da.Prepared, _ protocol.Head) { reused = p })
+				if err != nil || end != w3.Parent || reused.ID != original.ID || !reused.PreparedAt.Equal(original.PreparedAt) {
+					t.Fatal("lost frozen H1-H2 selection", owner, end, err)
+				}
+			}
+			if got, err := store.PreparedInput(original.ID, 2, da.SignatureInput); err != nil || !bytes.Equal(got, signatures) {
+				t.Fatal("lost frozen H2 signatures", err)
+			}
+		})
+	}
+
 	t.Run("new target after source signature retirement", func(t *testing.T) {
 		var probes atomic.Int32
 		headers := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -363,7 +463,8 @@ func TestFollowTemporaryOutage(t *testing.T) {
 		})
 	}
 	t.Run("installed source matches admin source", func(t *testing.T) {
-		offline, _ := frozenPair(t)
+		offline, _ := frozenPair(t, t.TempDir())
+		defer func() { _ = offline.Close() }()
 		checkInstalledCollection(t, raw, target, a, offline, p)
 	})
 }
@@ -389,7 +490,7 @@ func checkInstalledCollection(t *testing.T, raw []byte, target da.SettlementTarg
 		// Only H1 is installed. The selected H1-H2 must stop coverage at
 		// Genesis and leave H1 available for a shorter offline build.
 		policy := offlinePolicy(records, p.Manifest.EndHeight, 50*time.Millisecond, false)
-		parent, err := offline.CoveredHead(p.Parent, target, img.Schedule, policy.InstalledHead)
+		parent, err := offline.CoveredHead(p.Parent, target, img.Schedule, func(h uint64) (protocol.Head, error) { return policy.InstalledHead(t.Context(), h) })
 		if err != nil || parent != p.Parent {
 			t.Fatal("uncommitted tail blocked offline replanning", err)
 		}

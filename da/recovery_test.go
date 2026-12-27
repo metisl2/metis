@@ -861,7 +861,7 @@ func TestFrozenRetryAfterMissingTail(t *testing.T) {
 				t.Fatal(err)
 			}
 			// The source is behind. Start a replacement and interrupt it after H1.
-			policy.InstalledHead = func(uint64) (protocol.Head, error) { return protocol.Head{}, nil }
+			policy.InstalledHead = func(context.Context, uint64) (protocol.Head, error) { return protocol.Head{}, nil }
 			interrupted := errors.New("interrupted after H1")
 			_, err = a.Collect(t.Context(), heads[0], target, v1Schedule, policy, func(ctx context.Context, h uint64) ([]byte, error) {
 				if h == 2 {
@@ -874,7 +874,7 @@ func TestFrozenRetryAfterMissingTail(t *testing.T) {
 			}
 			// The source has caught up. The interrupted prefix must not replace
 			// the matching frozen selection, even on recovery of the seal intent.
-			policy.InstalledHead = func(h uint64) (protocol.Head, error) { return heads[h], nil }
+			policy.InstalledHead = func(_ context.Context, h uint64) (protocol.Head, error) { return heads[h], nil }
 			if mode == "interrupted deadline freeze" {
 				expirePending(t, a)
 				failure := errors.New("freeze sync interrupted")
@@ -900,7 +900,7 @@ func TestFrozenRetryAfterMissingTail(t *testing.T) {
 				t.Fatal("lost custody of sealed replacement", err)
 			}
 			// When H2 is missing again, the local H1 can now be selected.
-			policy.InstalledHead = func(h uint64) (protocol.Head, error) {
+			policy.InstalledHead = func(_ context.Context, h uint64) (protocol.Head, error) {
 				if h == 2 {
 					return protocol.Head{}, nil
 				}
@@ -1502,6 +1502,87 @@ func TestOptionalBatchReuseRespectsInstalledPrefix(t *testing.T) {
 			})
 			if err != nil || probed != tc.shouldProbe || p.Manifest.EndHeight != 1 {
 				t.Fatalf("collect available prefix: H%d, probe=%t, err=%v", p.Manifest.EndHeight, probed, err)
+			}
+		})
+	}
+}
+
+func TestOptionalBatchResumedPrefix(t *testing.T) {
+	raw, heads := mixedRecords(t)
+	first, second := SettlementTarget{Instance: common.Hash{1}}, SettlementTarget{Instance: common.Hash{2}}
+	for _, mode := range []string{"matching", "different H1", "expired"} {
+		t.Run(mode, func(t *testing.T) {
+			a, err := OpenArchive(t.TempDir(), false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = a.Close() }()
+			policy := CollectionPolicy{Opening: testda.PublishedOpening, Through: 2, MaxWait: time.Minute}
+			frozen, err := a.Collect(t.Context(), heads[0], first, v1Schedule, policy, func(_ context.Context, h uint64) ([]byte, error) {
+				return raw[h], nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			prefix := raw[1]
+			if mode == "different H1" {
+				r, err := protocol.DecodeRecord(prefix)
+				if err != nil {
+					t.Fatal(err)
+				}
+				r.Header.Time++
+				prefix, err = protocol.MarshalSSZ(r)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			unavailable := errors.New("H2 unavailable")
+			load := func(_ context.Context, h uint64) ([]byte, error) {
+				if h == 1 {
+					return prefix, nil
+				}
+				return nil, unavailable
+			}
+			policy.InstalledHead = func(context.Context, uint64) (protocol.Head, error) { return protocol.Head{}, nil }
+			if _, err := a.Collect(t.Context(), heads[0], second, v1Schedule, policy, load); !errors.Is(err, unavailable) {
+				t.Fatal("expected interrupted collection", err)
+			}
+			before, err := a.pendingCollection()
+			if err != nil || before.End != 1 || before.Target != second {
+				t.Fatal("missing accepted prefix", err)
+			}
+			if mode == "expired" {
+				expirePending(t, a)
+			}
+			policy.MaxWait = time.Hour
+			policy.InstalledHead = func(ctx context.Context, h uint64) (protocol.Head, error) {
+				if deadline, ok := ctx.Deadline(); !ok || !deadline.Equal(before.Deadline) || h != 2 || mode == "expired" {
+					t.Fatalf("unexpected probe H%d at %s, original deadline %s", h, deadline, before.Deadline)
+				}
+				return heads[h], nil
+			}
+			got, err := a.Collect(t.Context(), heads[0], second, v1Schedule, policy, load)
+			switch mode {
+			case "matching":
+				if err != nil || !reflect.DeepEqual(got, frozen) {
+					t.Fatal("lost frozen task", err)
+				}
+			case "different H1":
+				if !errors.Is(err, unavailable) {
+					t.Fatal("adopted an inconsistent tail", err)
+				}
+			case "expired":
+				if err != nil || got.Manifest.EndHeight != 1 || !got.CollectionStartedAt.Equal(before.First) {
+					t.Fatal("did not seal the original prefix", err)
+				}
+			}
+			after, err := a.pendingCollection()
+			if err != nil || mode == "different H1" && !reflect.DeepEqual(after, before) || mode != "different H1" && !after.First.IsZero() {
+				t.Fatal("incorrect prefix transition", err)
+			}
+			owners, err := a.inputOwners(frozen.ID)
+			if err != nil || !owners[first.Key()] || owners[second.Key()] != (mode == "matching") {
+				t.Fatal("incorrect shared custody", owners, err)
 			}
 		})
 	}

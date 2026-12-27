@@ -43,7 +43,8 @@ func (a *Archive) inputOwners(id common.Hash) (map[string]bool, error) {
 	return owners, it.Error()
 }
 
-func (a *Archive) selectPreparedTask(p Prepared, target SettlementTarget, selected bool) error {
+func (a *Archive) selectPreparedTask(p Prepared, active collection, selected bool) error {
+	target := active.Target
 	a.handoff.Lock()
 	defer a.handoff.Unlock()
 	if a.handoffErr != nil {
@@ -63,6 +64,12 @@ func (a *Archive) selectPreparedTask(p Prepared, target SettlementTarget, select
 	defer tx.Close()
 	if err := retainTask(tx, p, target, false); err != nil {
 		return err
+	}
+	if !active.First.IsZero() {
+		// The adopted task and its custody must replace the matching prefix atomically.
+		if err := clearCollection(tx); err != nil {
+			return err
+		}
 	}
 	if a.handoffErr = tx.Write(); a.handoffErr != nil {
 		return a.handoffErr
