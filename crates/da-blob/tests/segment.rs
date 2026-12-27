@@ -267,18 +267,20 @@ fn compact_projection_and_limits() -> anyhow::Result<()> {
             visit_proven_stream(&probe, genesis_published(), limit, |_, _| Ok(())).unwrap_err();
         assert_eq!(err.to_string(), expected, "{case}");
     }
-    // Isolate the expanded Segment budget with individually admissible tails.
-    for n in [0, 1] {
+    let candidate_pair = |first_len: usize, second_len: usize| {
         let mut a = bytes(&matrix[8]["first"]);
         let mut b = bytes(&matrix[9]["next"]);
         a[265..273].copy_from_slice(&(8u64 << 20).to_le_bytes());
         b[81..89].copy_from_slice(&(8u64 << 20).to_le_bytes());
-        for row in [&mut a, &mut b] {
-            row.resize(row.len() + (8 << 20) - 808, 0);
-        }
-        b.resize(b.len() + n, 0);
+        a.resize(a.len() + first_len, 0);
+        b.resize(b.len() + second_len, 0);
+        [a, b]
+    };
+    // Isolate the expanded Segment budget with individually admissible tails.
+    for n in [0, 1] {
+        let tail = (8 << 20) - 808;
         let mut calls = 0;
-        let stream = uncompressed_stream(&[a, b]);
+        let stream = uncompressed_stream(&candidate_pair(tail, tail + n));
         let result = visit_proven_stream(&stream, synthetic, usize::MAX, |_, _| {
             calls += 1;
             Ok(())
@@ -296,12 +298,7 @@ fn compact_projection_and_limits() -> anyhow::Result<()> {
     }
     // Two consecutive malformed deliveries. The declarations allow the
     // full 8 MiB candidate limit; both records must leave preflight together.
-    let mut a = bytes(&matrix[8]["first"]);
-    let mut b = bytes(&matrix[9]["next"]);
-    a[265..273].copy_from_slice(&(8u64 << 20).to_le_bytes());
-    b[81..89].copy_from_slice(&(8u64 << 20).to_le_bytes());
-    a.resize(a.len() + (8 << 20), 0);
-    b.resize(b.len() + (8 << 20) - 2 * 808, 0);
+    let [mut a, b] = candidate_pair(8 << 20, (8 << 20) - 2 * 808);
     let mut lengths = Vec::new();
     visit_proven_stream(
         &uncompressed_stream(&[a.clone(), b]),

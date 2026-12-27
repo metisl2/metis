@@ -151,6 +151,21 @@ func TestCompactRecords(t *testing.T) {
 	}
 }
 
+func uncompressedSegment(t testing.TB, records ...[]byte) []byte {
+	t.Helper()
+	var enc segmentEncoder
+	for _, raw := range records {
+		if err := enc.append(raw, nil, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	frame, err := enc.seal(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return frame
+}
+
 func TestCompactFaultLocatorPreflight(t *testing.T) {
 	v := compactVectors(t)
 	// Keep the first record valid. Each shared locator mutation in the
@@ -160,18 +175,9 @@ func TestCompactFaultLocatorPreflight(t *testing.T) {
 	b := append(bytes.Clone(retry.Next), retry.SSZ[binary.LittleEndian.Uint32(retry.SSZ[189:]):]...)
 	check := func(second []byte, want int) {
 		t.Helper()
-		var enc segmentEncoder
-		for _, entry := range [][]byte{a, second} {
-			if err := enc.append(entry, nil, false); err != nil {
-				t.Fatal(err)
-			}
-		}
-		frame, err := enc.seal(nil)
-		if err != nil {
-			t.Fatal(err)
-		}
+		frame := uncompressedSegment(t, a, second)
 		calls := 0
-		err = visitCompactSegments(frame, MaxBatchBytes, matrixPublished, func([]byte, []byte, int, bool) error { calls++; return nil })
+		err := visitCompactSegments(frame, MaxBatchBytes, matrixPublished, func([]byte, []byte, int, bool) error { calls++; return nil })
 		if calls != want || (err == nil) != (want == 2) {
 			t.Fatalf("received %d callbacks, want %d, error %v", calls, want, err)
 		}
@@ -550,19 +556,10 @@ func TestCompactCandidatePreflight(t *testing.T) {
 	for _, tc := range tails.Cases {
 		b := append(bytes.Clone(second.Next), bytes.Repeat([]byte{tails.Fill}, tc.Length)...)
 		binary.LittleEndian.PutUint64(b[81:], tc.Limit)
-		var enc segmentEncoder
-		for _, raw := range [][]byte{a, b} {
-			if err := enc.append(raw, nil, false); err != nil {
-				t.Fatal(err)
-			}
-		}
-		frame, err := enc.seal(nil)
-		if err != nil {
-			t.Fatal(err)
-		}
+		frame := uncompressedSegment(t, a, b)
 		batch := replayDecoder{published: matrixPublished, schedule: v1Schedule}
 		calls := 0
-		err = visitCompactSegments(frame, MaxBatchBytes, matrixPublished, func(raw, anchor []byte, prefix int, first bool) error {
+		err := visitCompactSegments(frame, MaxBatchBytes, matrixPublished, func(raw, anchor []byte, prefix int, first bool) error {
 			calls++
 			return batch.push(raw, anchor, prefix, first)
 		})
@@ -602,25 +599,13 @@ func TestCompactSegmentLimits(t *testing.T) {
 	v := compactVectors(t)
 	// Two predicate-1 records with a shared 804-byte canonical prefix.
 	for _, extra := range []int{0, 1} {
-		var enc segmentEncoder
 		first, next := bytes.Clone(v.Matrix[8].First), bytes.Clone(v.Matrix[9].Next)
 		binary.LittleEndian.PutUint64(first[265:], 8<<20)
 		binary.LittleEndian.PutUint64(next[81:], 8<<20)
-		for _, prefix := range [][]byte{first, next} {
-			n := MaxSegmentBytes/2 - 4 - 804
-			if enc.count > 0 {
-				n += extra
-			}
-			if err := enc.append(append(prefix, make([]byte, n)...), nil, false); err != nil {
-				t.Fatal(err)
-			}
-		}
-		s, err := enc.seal(nil)
-		if err != nil {
-			t.Fatal(err)
-		}
+		n := MaxSegmentBytes/2 - 4 - 804
+		s := uncompressedSegment(t, append(first, make([]byte, n)...), append(next, make([]byte, n+extra)...))
 		calls := 0
-		err = visitCompactSegments(s, MaxBatchBytes, matrixPublished, func([]byte, []byte, int, bool) error { calls++; return nil })
+		err := visitCompactSegments(s, MaxBatchBytes, matrixPublished, func([]byte, []byte, int, bool) error { calls++; return nil })
 		if extra == 0 && (err != nil || calls != 2) || extra == 1 && (err == nil || err.Error() != "segment expanded byte budget exceeded" || calls != 0) {
 			t.Fatal(extra, calls, err)
 		}
@@ -644,18 +629,9 @@ func TestCompactSegmentLimits(t *testing.T) {
 func TestFrameCapacityAndTie(t *testing.T) {
 	// Isolate q: these two length-prefixed frames have no replay semantics.
 	for _, extra := range []int{0, 1} {
-		var enc segmentEncoder
-		for _, n := range []int{8 << 20, 8<<20 + extra} {
-			if err := enc.append(make([]byte, n-4), nil, false); err != nil {
-				t.Fatal(err)
-			}
-		}
-		frame, err := enc.seal(nil)
-		if err != nil {
-			t.Fatal(err)
-		}
+		frame := uncompressedSegment(t, make([]byte, 8<<20-4), make([]byte, 8<<20+extra-4))
 		calls := 0
-		err = visitSegments(frame, MaxBatchBytes, func(body []byte, count uint32) error {
+		err := visitSegments(frame, MaxBatchBytes, func(body []byte, count uint32) error {
 			for range count {
 				_, rest, err := takeCompact(body)
 				if err != nil {

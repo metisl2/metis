@@ -1510,8 +1510,16 @@ func TestOptionalBatchReuseRespectsInstalledPrefix(t *testing.T) {
 func TestOptionalBatchResumedPrefix(t *testing.T) {
 	raw, heads := mixedRecords(t)
 	first, second := SettlementTarget{Instance: common.Hash{1}}, SettlementTarget{Instance: common.Hash{2}}
-	for _, mode := range []string{"matching", "different H1", "expired"} {
-		t.Run(mode, func(t *testing.T) {
+	for _, tc := range []struct {
+		name                     string
+		differentPrefix, expired bool
+		wantReuse, wantPending   bool
+	}{
+		{name: "matching", wantReuse: true},
+		{name: "different H1", differentPrefix: true, wantPending: true},
+		{name: "expired", expired: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			a, err := OpenArchive(t.TempDir(), false)
 			if err != nil {
 				t.Fatal(err)
@@ -1525,7 +1533,7 @@ func TestOptionalBatchResumedPrefix(t *testing.T) {
 				t.Fatal(err)
 			}
 			prefix := raw[1]
-			if mode == "different H1" {
+			if tc.differentPrefix {
 				r, err := protocol.DecodeRecord(prefix)
 				if err != nil {
 					t.Fatal(err)
@@ -1551,37 +1559,44 @@ func TestOptionalBatchResumedPrefix(t *testing.T) {
 			if err != nil || before.End != 1 || before.Target != second {
 				t.Fatal("missing accepted prefix", err)
 			}
-			if mode == "expired" {
+			if tc.expired {
 				expirePending(t, a)
 			}
 			policy.MaxWait = time.Hour
 			policy.InstalledHead = func(ctx context.Context, h uint64) (protocol.Head, error) {
-				if deadline, ok := ctx.Deadline(); !ok || !deadline.Equal(before.Deadline) || h != 2 || mode == "expired" {
+				if deadline, ok := ctx.Deadline(); !ok || !deadline.Equal(before.Deadline) || h != 2 || tc.expired {
 					t.Fatalf("unexpected probe H%d at %s, original deadline %s", h, deadline, before.Deadline)
 				}
 				return heads[h], nil
 			}
 			got, err := a.Collect(t.Context(), heads[0], second, v1Schedule, policy, load)
-			switch mode {
-			case "matching":
+			switch {
+			case tc.wantReuse:
 				if err != nil || !reflect.DeepEqual(got, frozen) {
 					t.Fatal("lost frozen task", err)
 				}
-			case "different H1":
+			case tc.wantPending:
 				if !errors.Is(err, unavailable) {
 					t.Fatal("adopted an inconsistent tail", err)
 				}
-			case "expired":
+			default:
 				if err != nil || got.Manifest.EndHeight != 1 || !got.CollectionStartedAt.Equal(before.First) {
 					t.Fatal("did not seal the original prefix", err)
 				}
 			}
 			after, err := a.pendingCollection()
-			if err != nil || mode == "different H1" && !reflect.DeepEqual(after, before) || mode != "different H1" && !after.First.IsZero() {
-				t.Fatal("incorrect prefix transition", err)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.wantPending {
+				if !reflect.DeepEqual(after, before) {
+					t.Fatal("changed the pending prefix")
+				}
+			} else if !after.First.IsZero() {
+				t.Fatal("left the prefix active after selection")
 			}
 			owners, err := a.inputOwners(frozen.ID)
-			if err != nil || !owners[first.Key()] || owners[second.Key()] != (mode == "matching") {
+			if err != nil || !owners[first.Key()] || owners[second.Key()] != tc.wantReuse {
 				t.Fatal("incorrect shared custody", owners, err)
 			}
 		})
