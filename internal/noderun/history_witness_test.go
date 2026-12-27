@@ -259,13 +259,20 @@ func TestNativeHistoryArchives(t *testing.T) {
 		t.Fatal("missing alternate witness")
 	}
 	write(dirs[1], "1.history.json", alternate)
+	want := s.node.CurrentArchiveCursor()
 	archives, err := s.verifyHistoryArchives(ctx, view, 5, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	for i, archive := range archives {
-		if archive.NativeDomain != pair[i].FailureDomain || archive.Peer != "" || !reflect.DeepEqual(archive.Cursor, s.node.CurrentArchiveCursor()) {
-			t.Fatal("different native coverage", archive)
+		if archive.NativeDomain != pair[i].FailureDomain || archive.Peer != "" {
+			t.Fatalf("archive %d has domain %q and peer %q, want native mount %q", i, archive.NativeDomain, archive.Peer, pair[i].FailureDomain)
+		}
+		// Only the replay cursor carries tentative finality evidence.
+		got := archive.Cursor
+		if got.Head != want.Head || !reflect.DeepEqual(got.Published, want.Published) ||
+			got.Applied != want.Applied || got.OriginStorageRoot != want.OriginStorageRoot {
+			t.Fatalf("native archive %s reached %+v, want %+v", archive.NativeDomain, got, want)
 		}
 	}
 	info, err := os.Stat(dirs[0])
