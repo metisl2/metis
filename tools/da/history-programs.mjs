@@ -1,16 +1,10 @@
 // Two development verifiers for the same protocol, History and DA versions.
 // Freeze the local recovery policy before either proof is pinned.
+import { developmentL1 } from "../l1/development.mjs";
 import assert from "node:assert/strict";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import {
-  createPublicClient,
-  createWalletClient,
-  defineChain,
-  http,
-  keccak256,
-  stringToHex,
-} from "viem";
+import { createPublicClient, createWalletClient, http, keccak256, stringToHex } from "viem";
 import { deployer, upgradeOwner } from "../bridge/accounts.mjs";
 import { settlementConfig } from "../deployment/l1.mjs";
 import { parseProtocolJSON, stringifyProtocolJSON } from "./protocol-json.mjs";
@@ -21,12 +15,7 @@ const { config } = load("settlement-deployment/plan");
 const { el0 } = load("sources");
 assert.equal(config.development, true);
 assert.equal(config.upgradeOwner, upgradeOwner.address);
-const chain = defineChain({
-  id: 754157,
-  name: "Settlement development",
-  nativeCurrency: { name: "ETH", symbol: "ETH", decimals: 18 },
-  rpcUrls: { default: { http: [el0] } },
-});
+const chain = developmentL1(el0);
 const reader = createPublicClient({ chain, transport: http(el0) });
 assert.equal(await reader.getChainId(), chain.id);
 const wallet = createWalletClient({ chain, transport: http(el0) });

@@ -1,3 +1,4 @@
+import { developmentL1 } from "../l1/development.mjs";
 import { saveTask, waitForRegistration } from "../genesis/registration-task.mjs";
 import { checkHistoryCheckpoint, checkpointRuleFlags } from "../genesis/checkpoint.mjs";
 import { checkpointRecoveryCommand } from "../go-command.mjs";
@@ -9,7 +10,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync, renameSync, rmSync, writeFileSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
-import { createPublicClient, defineChain, http } from "viem";
+import { createPublicClient, http } from "viem";
 import { nativeAccepted } from "./native.mjs";
 const [work, mode = "ranges", selected] = process.argv.slice(2);
 const path = (n) => join(work, n);
@@ -35,12 +36,7 @@ const rules = checkHistoryCheckpoint({ id, registration }, route, auth);
 const dir = "accepted-finality";
 mkdirSync(path(dir), { recursive: true });
 save(dir + "/" + id + ".registration.json", registration);
-const chain = defineChain({
-  id: 754157,
-  name: "Development",
-  nativeCurrency: { name: "ETH", symbol: "ETH", decimals: 18 },
-  rpcUrls: { default: { http: [el0] } },
-});
+const chain = developmentL1(el0);
 const client = createPublicClient({ chain, transport: http(el1) });
 const abi = (name) =>
   JSON.parse(readFileSync("contracts/out/" + name + ".sol/" + name + ".json")).abi;

@@ -345,7 +345,8 @@ async function main() {
     req.end();
     const [response] = await reply;
     const body = await text(response);
-    if (response.statusCode !== 200) throw Error(body);
+    if (response.statusCode !== 200)
+      throw Error("prune returned HTTP " + response.statusCode + ": " + body);
     process.stdout.write(body);
     return;
   }

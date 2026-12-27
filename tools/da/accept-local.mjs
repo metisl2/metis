@@ -1,3 +1,4 @@
+import { developmentL1 } from "../l1/development.mjs";
 import {
   batchCommitment,
   replayCommitment,
@@ -16,7 +17,6 @@ import { join } from "node:path";
 import {
   createPublicClient,
   createWalletClient,
-  defineChain,
   encodeFunctionData,
   encodeAbiParameters,
   http,
@@ -39,12 +39,7 @@ const json = (p) => parseProtocolJSON(readFileSync(p));
 const load = (p) => json(join(work, p));
 const { el0 } = json(process.env.METIS_L1_SOURCES ?? join(work, "sources.json"));
 const route = load("route.json");
-const chain = defineChain({
-  id: 754157,
-  name: "Settlement development",
-  nativeCurrency: { name: "ETH", symbol: "ETH", decimals: 18 },
-  rpcUrls: { default: { http: [el0] } },
-});
+const chain = developmentL1(el0);
 const reader = createPublicClient({ chain, transport: http(el0) });
 const wallet = createWalletClient({ chain, transport: http(el0) });
 const abi = (n) => json("contracts/out/" + n + ".sol/" + n + ".json").abi;

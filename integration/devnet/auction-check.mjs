@@ -184,24 +184,30 @@ try {
     [2, 4],
     [5, 5],
   ]) {
-    const checked = JSON.parse(
-      execFileSync(
-        process.execPath,
-        [
-          "tools/devnet/network.mjs",
-          "prune",
-          "--public",
-          "full",
-          "--dir",
-          root,
-          "--from",
-          String(from),
-          "--to",
-          String(to),
-        ],
-        { encoding: "utf8" },
-      ),
-    );
+    const args = [
+      "tools/devnet/network.mjs",
+      "prune",
+      "--public",
+      "full",
+      "--dir",
+      root,
+      "--from",
+      String(from),
+      "--to",
+      String(to),
+    ];
+    // A restarted peer can interrupt a transfer. Only a reported 503
+    // permits retrying the identical range. Conflicts fail immediately.
+    const checked = await waitFor(() => {
+      try {
+        return JSON.parse(
+          execFileSync(process.execPath, args, { encoding: "utf8", stdio: "pipe" }),
+        );
+      } catch (error) {
+        if (!error.stderr?.includes("prune returned HTTP 503:")) throw error;
+        return false;
+      }
+    }, `Full can replay H${from} through H${to} from both Archives`);
     assert.equal(checked.From, from);
     assert.equal(checked.To, to);
     assert.deepEqual(checked.Head, (await read("archive", "/archive/" + to)).Head);

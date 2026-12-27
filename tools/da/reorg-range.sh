@@ -124,9 +124,10 @@ curl -fsS "$bn0/eth/v1/beacon/headers/head" > "$work/orphan-beacon.json"
 # Consume the submitter's nonce on the majority branch to make automatic
 # mempool reinclusion observably distinct from an independent retry.
 (cd tools && node --input-type=module - "$el1") <<'JS'
-import {createWalletClient,createPublicClient,http,defineChain} from "viem";
+import {createWalletClient,createPublicClient,http} from "viem";
+import {developmentL1} from "./l1/development.mjs";
 import {deployer, prover} from "./bridge/accounts.mjs";
-const url=process.argv[2],chain=defineChain({id:754157,name:"Gloas",nativeCurrency:{name:"ETH",symbol:"ETH",decimals:18},rpcUrls:{default:{http:[url]}}});
+const url=process.argv[2],chain=developmentL1(url);
 for (const account of [deployer, prover]) {
   const wallet=createWalletClient({account,chain,transport:http(url)});
   const hash=await wallet.sendTransaction({to:account.address,value:1n});

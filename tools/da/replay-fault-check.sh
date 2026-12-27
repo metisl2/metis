@@ -133,35 +133,41 @@ test ! -e "$run/unapproved/genesis"
 for result in native native-resume; do
   jq -e --slurpfile original "$run/resumed.json" '.==$original[0]' "$run/$result.json" >/dev/null
 done
-# Export needs the original UPDATE proofs. Repair a closed copy and
-# compare every transition, Prepared summary and Blob to the signed producer.
+# Summaries and Blobs need replay inputs. Transition export additionally
+# requires the original native UPDATE proofs. Repair only the closed copy.
 for dir in archive producer recovered; do cp -R "$work/$dir" "$run/$dir"; done
 export_inputs() {
   local node=$1 output=$2
   shift 2
   "$run/metis-da" inputs export "$(jq -er .ID "$work/first.batch.json")" "$(jq -er .ID "$work/next.batch.json")" "$@" \
     --route "$work/route.json" --archive "$run/archive" --network "$work/source" \
-    --datadir "$run/$node" --transitions "$run/$output.jsonl" --blobs "$run/$output.blobs" > "$run/$output.json"
+    --datadir "$run/$node" --blobs "$run/$output.blobs" > "$run/$output.json"
+}
+export_transitions() {
+  export_inputs "$@" --transitions "$run/$2.jsonl"
 }
 archived=(--l1-evidence "$evidence" --accepted-id "$accepted")
-if export_inputs producer wrong-id --l1-evidence "$evidence" --accepted-id "$(jq -er .acceptedID "$work/first.accepted.json")" 2>"$run/wrong-id.log"; then
+if export_transitions producer wrong-id --l1-evidence "$evidence" --accepted-id "$(jq -er .acceptedID "$work/first.accepted.json")" 2>"$run/wrong-id.log"; then
   echo "Exported H5 with an H2 AcceptedID" >&2
   exit 1
 fi
 grep -Fq 'publication evidence authenticates a different target' "$run/wrong-id.log"
 test ! -e "$run/wrong-id.blobs"
 test ! -e "$run/wrong-id.jsonl"
-export_inputs producer producer "${archived[@]}"
+export_transitions producer producer "${archived[@]}"
 "$run/metis-da" inputs export "$(jq -er .ID "$work/next.batch.json")" "${archived[@]}" \
   --route "$work/route.json" --archive "$run/archive" --network "$work/source" \
   --datadir "$run/producer" --blobs "$run/suffix.blobs" > "$run/suffix.json"
 cmp "$work/next.inputs.json" "$run/suffix.json"
 cmp "$work/next.blobs" "$run/suffix.blobs"
 if "$live"; then
-  export_inputs producer live
+  export_transitions producer live
   for ext in json jsonl blobs; do cmp "$run/producer.$ext" "$run/live.$ext"; done
 fi
-if export_inputs recovered recovered "${archived[@]}" 2>"$run/missing.log"; then
+export_inputs recovered summary "${archived[@]}"
+for ext in json blobs; do cmp "$run/producer.$ext" "$run/summary.$ext"; done
+test ! -e "$run/summary.jsonl"
+if export_transitions recovered recovered "${archived[@]}" 2>"$run/missing.log"; then
   echo "Exported a DA-only UPDATE without native History" >&2
   exit 1
 fi
@@ -170,6 +176,6 @@ for h in 1 2 3 4; do
   "$run/metis-node" history restore-source --network "$work/source" --datadir "$run/recovered" \
     --height "$h" --history "$work/history"
 done
-export_inputs recovered recovered "${archived[@]}"
+export_transitions recovered recovered "${archived[@]}"
 for ext in json jsonl blobs; do cmp "$run/producer.$ext" "$run/recovered.$ext"; done
 printf '%s\n' "$run"
