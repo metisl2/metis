@@ -125,16 +125,13 @@ fn compact_projection_and_limits() -> anyhow::Result<()> {
     )?;
     assert_eq!(count, 2);
     for (name, stream) in v["frames"]["invalid"].as_object().unwrap() {
-        assert!(
-            visit_proven_stream(
-                &bytes(stream),
-                genesis_published(),
-                usize::MAX,
-                |_, _| panic!("early visit {name}")
-            )
-            .is_err(),
-            "{name}"
-        );
+        let err = visit_proven_stream(&bytes(stream), genesis_published(), usize::MAX, |_, _| {
+            panic!("early visit {name}")
+        })
+        .expect_err(name);
+        if name == "concatenated" {
+            assert_eq!(err.to_string(), "trailing or incomplete Zstd frame");
+        }
     }
     for (j, row) in first.iter().enumerate() {
         visit_proven_stream(

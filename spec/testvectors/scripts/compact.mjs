@@ -263,11 +263,14 @@ function frames(plain) {
       plain,
     ]);
   const frame = rawFrame();
+  // A second valid frame producing no bytes isolates the one-frame rule from Q.
+  const empty = Buffer.from("28b52ffd2000010000", "hex");
   return {
     valid: wrap(frame),
     invalid: {
       truncated: wrap(frame.subarray(0, -1)),
-      concatenated: wrap(Buffer.concat([frame, frame])),
+      concatenated: wrap(Buffer.concat([frame, empty])),
+      doubled: wrap(Buffer.concat([frame, frame])),
       trailing: wrap(Buffer.concat([frame, Buffer.of(0)])),
       count: wrap(frame, n, 1),
       zeroID: wrap(rawFrame(1, 0, [0])),

@@ -117,7 +117,6 @@ pub fn segment_public_values(
 }
 
 mod frame;
-use frame::decompress_segment;
 
 #[cfg(test)]
 #[path = "../tests/common/mod.rs"]
@@ -264,6 +263,12 @@ mod tests {
         Ok(())
     }
 
+    fn decompress_segment(input: &[u8], limit: usize) -> Result<Vec<u8>> {
+        let (_, records, tail) = frame::take_segment(input, usize::MAX, limit)?;
+        ensure!(tail.is_empty(), "unexpected extra segment");
+        Ok(records)
+    }
+
     #[test]
     fn zstd_enforces_frame_constraints() {
         // zstd --stdout --check --stream-size=5, with input [1, 0, 0, 0, 42].
@@ -319,8 +324,8 @@ mod tests {
         let stream = hex::decode(vector["same"].as_str().unwrap()).unwrap();
         let segment = &stream[4..stream.len() - 4];
         let check = |input: &[u8]| -> Result<()> {
-            let raw = decompress_segment(input, CAPACITY)?;
-            let count = u32::from_le_bytes(input[2..6].try_into()?);
+            let (count, raw, tail) = frame::take_segment(input, usize::MAX, CAPACITY)?;
+            ensure!(tail.is_empty(), "unexpected extra segment");
             let published =
                 hex::decode(vector["ssz"][0].as_str().unwrap())?[445..477].try_into()?;
             compact::preflight(&raw, count, published, CAPACITY)?;

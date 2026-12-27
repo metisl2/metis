@@ -236,6 +236,8 @@ func TestCompactBudgets(t *testing.T) {
 			return nil
 		}); err == nil {
 			t.Fatal("accepted", name)
+		} else if name == "concatenated" && err.Error() != "expected exactly one Zstd frame without dictionary" {
+			t.Fatal("second empty frame must fail the single-frame check", err)
 		}
 	}
 	for _, tc := range []struct {

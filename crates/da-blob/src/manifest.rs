@@ -1,5 +1,5 @@
 //! Manifest identity, ordered Blob KZG commitments and batch-local canonical replay.
-use super::{BLOB_BYTES, CAPACITY, decompress_segment, unpack_blob};
+use super::{BLOB_BYTES, CAPACITY, frame::take_segment, unpack_blob};
 use alloy_primitives::{B256, Bytes, aliases::U96, keccak256};
 use alloy_sol_types::SolValue;
 use anyhow::{Result, anyhow, ensure};
@@ -490,20 +490,7 @@ fn visit_replay_segments(
     let mut remaining = budget;
     let mut link = None;
     while !segments.is_empty() {
-        let header = segments
-            .get(..22)
-            .ok_or_else(|| anyhow!("short segment header"))?;
-        let encoded = usize::try_from(u64::from_le_bytes(header[14..22].try_into()?))?;
-        let size = encoded
-            .checked_add(header.len())
-            .ok_or_else(|| anyhow!("segment size overflow"))?;
-        let (segment, tail) = segments
-            .split_at_checked(size)
-            .ok_or_else(|| anyhow!("short segment"))?;
-        let declared = usize::try_from(u64::from_le_bytes(header[6..14].try_into()?))?;
-        ensure!(declared <= budget, "batch raw byte budget exceeded");
-        let count = u32::from_le_bytes(header[2..6].try_into()?);
-        let raw = decompress_segment(segment, MAX_SEGMENT_BYTES)?;
+        let (count, raw, tail) = take_segment(segments, budget, MAX_SEGMENT_BYTES)?;
         budget -= raw.len();
         let checked = super::compact::preflight(&raw, count, published, MAX_SEGMENT_BYTES)?;
         remaining = remaining

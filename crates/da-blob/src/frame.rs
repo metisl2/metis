@@ -1,21 +1,28 @@
 use anyhow::{Result, ensure};
 
-/// Decompress exactly one segment. Only compact::preflight can validate
+/// Read one complete segment and return the remaining stream. Only compact::preflight can validate
 /// record extents, since those depend on the entering Published root.
-pub(crate) fn decompress_segment(input: &[u8], limit: usize) -> Result<Vec<u8>> {
+pub(crate) fn take_segment(
+    input: &[u8],
+    budget: usize,
+    limit: usize,
+) -> Result<(u32, Vec<u8>, &[u8])> {
     use ruzstd::decoding::StreamingDecoder;
     use std::io::Read;
-    ensure!(input.len() >= 22, "truncated segment");
-    let codec = u16::from_le_bytes(input[..2].try_into()?);
-    let count = u32::from_le_bytes(input[2..6].try_into()?);
-    let raw_len = u64::from_le_bytes(input[6..14].try_into()?);
-    let encoded_len = u64::from_le_bytes(input[14..22].try_into()?);
-    let frame = &input[22..];
+    const HEADER_BYTES: usize = 22;
+    let (header, body) = input
+        .split_at_checked(HEADER_BYTES)
+        .ok_or_else(|| anyhow::anyhow!("short segment header"))?;
+    let codec = u16::from_le_bytes(header[..2].try_into()?);
+    let count = u32::from_le_bytes(header[2..6].try_into()?);
+    let raw_len = u64::from_le_bytes(header[6..14].try_into()?);
+    let encoded_len = u64::from_le_bytes(header[14..].try_into()?);
+    let (frame, rest) = body
+        .split_at_checked(usize::try_from(encoded_len)?)
+        .ok_or_else(|| anyhow::anyhow!("short segment"))?;
+    ensure!(raw_len <= budget as u64, "batch raw byte budget exceeded");
     ensure!(
-        count > 0
-            && u64::from(count) <= raw_len / 5
-            && raw_len <= limit as u64
-            && encoded_len == frame.len() as u64,
+        count > 0 && u64::from(count) <= raw_len / 5 && raw_len <= limit as u64,
         "invalid segment extent"
     );
     let records = match codec {
@@ -66,5 +73,5 @@ pub(crate) fn decompress_segment(input: &[u8], limit: usize) -> Result<Vec<u8>> 
         records.len() as u64 == raw_len,
         "decompressed length mismatch"
     );
-    Ok(records)
+    Ok((count, records, rest))
 }
