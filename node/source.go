@@ -32,11 +32,20 @@ type verifiedSource struct {
 	beaconOnly   bool
 }
 
-func (n *workingState) verifySourceHistory(h *l1source.History, target common.Hash, halt func(*l1source.History) error) (verifiedSource, error) {
+// A new UPDATE can change the authentication version. ResolveOrigin cannot
+// distinguish an unknown rule from an incorrect Plan by its root alone.
+func (n *workingState) resolveReplayOrigin(child l1source.Anchor, build replayPlan) (l1source.Anchor, error) {
+	if err := n.image.Schedule.CheckProduction(build.BuildContext, build.attempt); err != nil {
+		return l1source.Anchor{}, err
+	}
+	return n.image.ResolveOrigin(child, build.PublicationPlan)
+}
+
+func (n *workingState) verifySourceHistory(h *l1source.History, build *replayPlan, halt sourceHalt) (verifiedSource, error) {
 	if n.halted {
 		return verifiedSource{}, consensus.ErrSafetyHalt
 	}
-	child, err := h.Successor(n.image.SourceAuthority(), n.source.parent)
+	child, prior, err := n.tentative.successor(n.image.SourceAuthority(), n.source.parent, h)
 	sameExecution := errors.Is(err, l1source.ErrNotSuccessor) && child.BeaconSlot > n.source.parent.BeaconSlot
 	if sameExecution {
 		// This observation can contradict a staged successor even though it cannot be published.
@@ -49,7 +58,7 @@ func (n *workingState) verifySourceHistory(h *l1source.History, target common.Ha
 		}
 	}
 	if errors.Is(err, l1source.ErrFinalityConflict) {
-		return verifiedSource{}, halt(h)
+		return verifiedSource{}, halt(prior, h)
 	}
 	if err != nil {
 		return verifiedSource{}, err
@@ -57,9 +66,9 @@ func (n *workingState) verifySourceHistory(h *l1source.History, target common.Ha
 	// Compare the authenticated observation even if its origin cannot open
 	// the requested Plan. A different Plan alone is not a conflict.
 	var originErr error
-	if target != (common.Hash{}) {
+	if build != nil {
 		var resolved l1source.Anchor
-		resolved, originErr = n.image.ResolveOrigin(child, target)
+		resolved, originErr = n.resolveReplayOrigin(child, *build)
 		if originErr == nil {
 			child = resolved
 		}
@@ -70,7 +79,7 @@ func (n *workingState) verifySourceHistory(h *l1source.History, target common.Ha
 	}
 	newest, err := n.preferredSource(root, child, h)
 	if errors.Is(err, l1source.ErrFinalityConflict) {
-		return verifiedSource{}, halt(h)
+		return verifiedSource{}, halt(nil, h)
 	}
 	if originErr != nil {
 		return verifiedSource{}, errors.Join(originErr, err)
@@ -80,7 +89,7 @@ func (n *workingState) verifySourceHistory(h *l1source.History, target common.Ha
 
 // StageHistory independently verifies a pre-installation source observation.
 func (n *Node) StageHistory(h *l1source.History) error {
-	return n.stageHistory(h, common.Hash{})
+	return n.stageHistory(h, nil)
 }
 
 // StageReplayHistory opens the exact source commitment of a recorded block.
@@ -95,10 +104,8 @@ func (n *Node) StageReplayHistory(h *l1source.History, r *protocol.ReplayRecord)
 	if h == nil {
 		return storage.ErrPublishedSourceMissing
 	}
-	if err := n.image.Schedule.CheckProduction(r.BuildContext(), r.Attempt()); err != nil {
-		return err
-	}
-	return n.stageHistory(h, r.BuildContext().PublicationPlan)
+	build := provenPlan(r)
+	return n.stageHistory(h, &build)
 }
 
 // RestoreHistoryCoverage installs only a verified historical source. It grants
@@ -177,8 +184,8 @@ func (n *Node) RestoreHistoryCoverage(height uint64, proof *l1source.History) er
 	return n.cl.SyncKeyValue()
 }
 
-func (n *Node) stageHistory(h *l1source.History, target common.Hash) error {
-	source, err := n.working().verifySourceHistory(h, target, n.haltSource)
+func (n *Node) stageHistory(h *l1source.History, build *replayPlan) error {
+	source, err := n.working().verifySourceHistory(h, build, n.HaltL1Source)
 	if err != nil {
 		return err
 	}
@@ -673,7 +680,7 @@ func (n *Node) prepareBuild(ctx context.Context, clock consensus.Clock, s *roles
 		}
 		if _, err := work.replayCoverage(observed, &h, n.source.parent.BeaconSlot); err != nil {
 			if errors.Is(err, l1source.ErrFinalityConflict) {
-				err = n.haltSource(&h)
+				err = n.HaltL1Source(nil, &h)
 			}
 			return protocol.BuildContext{}, err
 		}
@@ -726,8 +733,20 @@ func (n *Node) prepareBuild(ctx context.Context, clock consensus.Clock, s *roles
 	return o, storage.StoreSource(n.cl, n.source.parentRoot, o.PublicationPlan, o.PublicationPlan, input, raw)
 }
 
-func (n *Node) haltSource(h *l1source.History) error {
-	raw, err := json.Marshal(h)
+type sourceConflict struct {
+	Prior, Incoming *l1source.History
+}
+
+// HaltL1Source retains the incoming proof and, when its counterpart has
+// no installed source row, both proofs in the same synced conflict record.
+func (n *Node) HaltL1Source(prior, incoming *l1source.History) error {
+	var raw []byte
+	var err error
+	if prior == nil {
+		raw, err = json.Marshal(incoming)
+	} else {
+		raw, err = json.Marshal(sourceConflict{prior, incoming})
+	}
 	if err != nil {
 		n.markHalted()
 		return errors.Join(consensus.ErrSafetyHalt, err)
@@ -779,10 +798,6 @@ func (n *Node) checkSourceArchiveActive() error {
 
 func (n *Node) PublishedL1Anchor() (l1source.Anchor, common.Hash) {
 	return n.source.parent, n.source.parentRoot
-}
-
-func (n *Node) HaltL1Source(h *l1source.History) error {
-	return n.haltSource(h)
 }
 
 // PublishedL1Coverage compares a delayed observation with an installed replay

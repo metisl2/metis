@@ -410,10 +410,10 @@ func TestInterruptedPrincipalPayments(t *testing.T) {
 		broken := input
 		broken.Witness = nil
 		var box protocol.OutboxCheckpoint
-		if _, err := bad.preflightReplay(t.Context(), &broken, &box, n.haltSource); err == nil {
+		if _, err := bad.preflightReplay(t.Context(), &broken, &box, n.HaltL1Source); err == nil {
 			t.Fatal("accepted missing witness")
 		}
-		step, err := good.preflightReplay(t.Context(), &input, &box, n.haltSource)
+		step, err := good.preflightReplay(t.Context(), &input, &box, n.HaltL1Source)
 		if err != nil || step.Head != first || good.Head() != first {
 			t.Fatal("sibling preview did not recover the exact successor", err)
 		}

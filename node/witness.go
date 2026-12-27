@@ -103,10 +103,11 @@ type ArchiveCursor struct {
 	Published         l1source.Anchor
 	Applied           common.Hash
 	OriginStorageRoot common.Hash
+	sources           tentativeSources
 }
 
 func (n *History) GenesisArchiveCursor() ArchiveCursor {
-	return ArchiveCursor{n.Records().GenesisHead(), n.image.Anchor(), n.image.GenesisAnchorRoot(), n.image.FrozenExecution().OriginStorageRoot}
+	return ArchiveCursor{Head: n.Records().GenesisHead(), Published: n.image.Anchor(), Applied: n.image.GenesisAnchorRoot(), OriginStorageRoot: n.image.FrozenExecution().OriginStorageRoot}
 }
 
 // CurrentArchiveCursor returns the verified inputs at the current recovery head.
@@ -115,7 +116,25 @@ func (n *Node) CurrentArchiveCursor() ArchiveCursor {
 }
 
 func (n *workingState) archiveCursor() ArchiveCursor {
-	return ArchiveCursor{n.head, n.source.parent, n.source.applied, n.frozen.OriginStorageRoot}
+	return ArchiveCursor{Head: n.head, Published: n.source.parent, Applied: n.source.applied, OriginStorageRoot: n.frozen.OriginStorageRoot}
+}
+
+// IndexPublishedSource binds a completed UPDATE to the download's private
+// staging file. Its source can be read again until installation starts.
+func (cur *ArchiveCursor) IndexPublishedSource(parent l1source.Anchor, read func() ([]byte, error)) {
+	cur.sources.index(parent, read)
+}
+
+// ResumeAfterSnapshot uses installed state for execution. Native snapshot
+// coverage includes Published but can omit a CL-only candidate above it.
+func (n *History) ResumeAfterSnapshot(prefix, installed ArchiveCursor) (ArchiveCursor, error) {
+	if n.historyBase == nil || prefix.Head != n.historyBase.Head {
+		return ArchiveCursor{}, errors.New("reconstructed proof prefix differs from authenticated snapshot")
+	}
+	if candidate := prefix.sources.candidate; candidate != nil && candidate.FinalizedSlot() > installed.Published.BeaconSlot {
+		installed.sources.candidate = candidate
+	}
+	return installed, nil
 }
 
 // ArchiveCursorAt reopens a trusted installed parent for checking a bundle
@@ -134,10 +153,10 @@ func (n *History) ArchiveCursorAt(ctx context.Context, height uint64) (ArchiveCu
 // AdvanceArchiveCursor checks the signed bundle against the authenticated parent.
 // Only execution penalties return an isolated candidate opening. The caller
 // serializes any authenticated finality conflict with installation and signing.
-func (n *History) AdvanceArchiveCursor(ctx context.Context, cur ArchiveCursor, r *protocol.Record, b storage.ReplayBundle, anchors RecoveredAnchors, halt func(*l1source.History) error) (ArchiveCursor, *consensus.CandidateOpening, error) {
+func (n *History) AdvanceArchiveCursor(ctx context.Context, cur ArchiveCursor, r *protocol.Record, b storage.ReplayBundle, anchors RecoveredAnchors, halt sourceHalt) (ArchiveCursor, *consensus.CandidateOpening, error) {
 	work := n.working(&n.installedState, &replayCursor{source: n.publishedSource})
 	work.recoveredAnchors = anchors
-	return work.advanceArchiveCursor(cur, r.BuildContext().PublicationPlan, b, halt, func(round consensus.Round, headers func(ethdb.Database) core.ChainContext) (consensus.WitnessResult, error) {
+	return work.advanceArchiveCursor(cur, signedPlan(r), b, halt, func(round consensus.Round, headers func(ethdb.Database) core.ChainContext) (consensus.WitnessResult, error) {
 		return round.VerifyWitness(ctx, r, b.Witness, headers)
 	})
 }
@@ -147,30 +166,30 @@ func (n *History) AdvanceArchiveCursor(ctx context.Context, cur ArchiveCursor, r
 func (n *Node) AdvanceProvenArchiveCursor(ctx context.Context, cur ArchiveCursor, r *protocol.ReplayRecord, b storage.ReplayBundle, anchors RecoveredAnchors) (ArchiveCursor, *consensus.CandidateOpening, error) {
 	work := n.working()
 	work.recoveredAnchors = anchors
-	return work.advanceProvenCursor(ctx, cur, r, b, n.haltSource)
+	return work.advanceProvenCursor(ctx, cur, r, b, n.HaltL1Source)
 }
 
 // CheckReplayBundle tries one untrusted download against a tentative parent.
-// Only installation can authenticate the complete range or persist a halt.
+// The coordinator confirms a reported conflict separately from installing the range.
 func (n *History) CheckReplayBundle(ctx context.Context, cur ArchiveCursor, r *protocol.ReplayRecord, b storage.ReplayBundle) (ArchiveCursor, error) {
 	work := n.working(&n.installedState, &replayCursor{source: n.publishedSource})
-	conflict := func(*l1source.History) error { return l1source.ErrFinalityConflict }
+	conflict := func(*l1source.History, *l1source.History) error { return l1source.ErrFinalityConflict }
 	next, _, err := work.advanceProvenCursor(ctx, cur, r, b, conflict)
 	return next, err
 }
 
-func (work *workingState) advanceProvenCursor(ctx context.Context, cur ArchiveCursor, r *protocol.ReplayRecord, b storage.ReplayBundle, halt func(*l1source.History) error) (ArchiveCursor, *consensus.CandidateOpening, error) {
-	return work.advanceArchiveCursor(cur, r.BuildContext().PublicationPlan, b, halt, func(round consensus.Round, headers func(ethdb.Database) core.ChainContext) (consensus.WitnessResult, error) {
+func (work *workingState) advanceProvenCursor(ctx context.Context, cur ArchiveCursor, r *protocol.ReplayRecord, b storage.ReplayBundle, halt sourceHalt) (ArchiveCursor, *consensus.CandidateOpening, error) {
+	return work.advanceArchiveCursor(cur, provenPlan(r), b, halt, func(round consensus.Round, headers func(ethdb.Database) core.ChainContext) (consensus.WitnessResult, error) {
 		return round.ReplayProofWitness(ctx, r, b.Witness, headers)
 	})
 }
 
-func (n *workingState) advanceArchiveCursor(cur ArchiveCursor, plan common.Hash, b storage.ReplayBundle, halt func(*l1source.History) error, replay func(consensus.Round, func(ethdb.Database) core.ChainContext) (consensus.WitnessResult, error)) (ArchiveCursor, *consensus.CandidateOpening, error) {
+func (n *workingState) advanceArchiveCursor(cur ArchiveCursor, build replayPlan, b storage.ReplayBundle, halt sourceHalt, replay func(consensus.Round, func(ethdb.Database) core.ChainContext) (consensus.WitnessResult, error)) (ArchiveCursor, *consensus.CandidateOpening, error) {
 	parentRoot, err := n.image.AnchorRoot(cur.Published)
 	if err != nil {
 		return cur, nil, err
 	}
-	anchor, err := n.verifyArchiveSource(sourceState{parent: cur.Published, parentRoot: parentRoot}, plan, b.Source, halt)
+	anchor, proof, err := n.verifyArchiveSource(cur, parentRoot, build, b.Source, halt)
 	if err != nil {
 		return cur, nil, err
 	}
@@ -183,6 +202,7 @@ func (n *workingState) advanceArchiveCursor(cur ArchiveCursor, plan common.Hash,
 	if err != nil {
 		return cur, nil, err
 	}
+	cur.sources.advance(proof, next.Head.E != cur.Head.E)
 	if next.Head.E != cur.Head.E {
 		cur.Published, cur.Applied, cur.OriginStorageRoot = anchor, parentRoot, next.OriginStorageRoot
 	}

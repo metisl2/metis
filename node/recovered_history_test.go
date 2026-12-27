@@ -55,7 +55,7 @@ func TestRecoveredHistoryComparison(t *testing.T) {
 	}
 	view := local.History()
 	cur := view.GenesisArchiveCursor()
-	conflict := func(*l1source.History) error { return l1source.ErrFinalityConflict }
+	conflict := func(*l1source.History, *l1source.History) error { return l1source.ErrFinalityConflict }
 	for h := uint64(1); h <= 3; h++ {
 		bundle, err := restored.History().ExportBundle(h)
 		if err != nil {

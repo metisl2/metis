@@ -179,6 +179,27 @@ func TestAuthenticatedFinalityHalt(t *testing.T) {
 	if err = json.Unmarshal(e.ConflictingFinality, &e.Light); err != nil {
 		t.Fatal(err)
 	}
+	t.Run("download requires independent confirmation", func(t *testing.T) {
+		local := installed(t, t.TempDir(), img)
+		defer func() { _ = local.Close() }()
+		proof := l1source.History{Evidence: e.Evidence}
+		check := func() error {
+			t.Helper()
+			data, err := json.Marshal(proof)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return local.ConfirmArchiveConflict(local.CurrentArchiveCursor(), data)
+		}
+		proof.Evidence.Light.Data.Finalized.Beacon.ProposerIndex++
+		if err := check(); err == nil || local.Halted() {
+			t.Fatal("unverified contradiction", err)
+		}
+		proof.Evidence.Light.Data.Finalized.Beacon.ProposerIndex--
+		if err := check(); !errors.Is(err, consensus.ErrSafetyHalt) || !local.Halted() || local.Head().H != 0 {
+			t.Fatal("verified contradiction", err)
+		}
+	})
 	t.Run("rolling conflict before node halt", func(t *testing.T) {
 		database := t.TempDir()
 		n := installed(t, database, img)

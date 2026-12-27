@@ -2,16 +2,20 @@ package noderun
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/ethdb/pebble"
 	"github.com/libp2p/go-libp2p/core/peer"
 
@@ -129,15 +133,8 @@ func TestRecoveredFinalityHalt(t *testing.T) {
 			if tc.entry == "older" {
 				observed = 0 // Genesis predates the original H2 parent.
 			}
-			read := func(suffix string) l1source.History {
-				t.Helper()
-				src, err := jsonfile.Read[l1source.History](filepath.Join(fixture, "history", fmt.Sprintf("%d.%s.json", observed, suffix)))
-				if err != nil {
-					t.Fatal(err)
-				}
-				return src
-			}
-			control, fork := read("history"), read("conflict")
+			control := fixtureHistory(t, fixture, fmt.Sprintf("%d.history.json", observed))
+			fork := fixtureHistory(t, fixture, fmt.Sprintf("%d.conflict.json", observed))
 			authority := s.image.SourceAuthority()
 			known, err := l1source.Authenticate(authority, control.Evidence)
 			if err != nil {
@@ -151,7 +148,7 @@ func TestRecoveredFinalityHalt(t *testing.T) {
 				t.Fatal("lost endpoint", err)
 			}
 			// Incomplete ancestry cannot hide an independently authenticated
-			// contradiction. Download preflight must leave the halt to installation.
+			// contradiction. The read-only view reports it to the coordinator.
 			record, err := s.node.Records().InstalledReplay(tc.height)
 			if err != nil {
 				t.Fatal(err)
@@ -266,6 +263,13 @@ func checkSourceHalt(t *testing.T, s *service, before protocol.Head, registered 
 
 func checkArchiveHalt(t *testing.T, s *service, before protocol.Head, registered peer.ID, want []byte, cause error) {
 	t.Helper()
+	if saved := restartAfterHalt(t, s, before, registered, cause); !bytes.Equal(saved, want) {
+		t.Fatal("wrong durable conflict evidence")
+	}
+}
+
+func restartAfterHalt(t *testing.T, s *service, before protocol.Head, registered peer.ID, cause error) []byte {
+	t.Helper()
 	if !errors.Is(cause, consensus.ErrSafetyHalt) || !s.node.Halted() {
 		t.Fatalf("authenticated contradiction: halted=%t, err=%v", s.node.Halted(), cause)
 	}
@@ -273,6 +277,17 @@ func checkArchiveHalt(t *testing.T, s *service, before protocol.Head, registered
 		t.Fatal("host kept the validator route after a conflict")
 	}
 	if err := s.node.Close(); err != nil {
+		t.Fatal(err)
+	}
+	n, err := node.OpenNodeContext(t.Context(), s.dataDir, s.image)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !n.Halted() || n.Head() != before {
+		_ = n.Close()
+		t.Fatal("halt or installed head changed on restart")
+	}
+	if err := n.Close(); err != nil {
 		t.Fatal(err)
 	}
 	db, err := pebble.New(filepath.Join(s.dataDir, "genesis", "cl"), 16, 16, "", true)
@@ -283,17 +298,7 @@ func checkArchiveHalt(t *testing.T, s *service, before protocol.Head, registered
 	if err = errors.Join(err, db.Close()); err != nil {
 		t.Fatal(err)
 	}
-	if !bytes.Equal(saved, want) {
-		t.Fatal("wrong durable conflict evidence")
-	}
-	n, err := node.OpenNodeContext(t.Context(), s.dataDir, s.image)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = n.Close() }()
-	if !n.Halted() || n.Head() != before {
-		t.Fatal("halt or installed head changed on restart")
-	}
+	return saved
 }
 
 func TestValidatorArchiveSignedConflict(t *testing.T) {
@@ -366,6 +371,22 @@ func TestValidatorArchiveSignedConflict(t *testing.T) {
 	}
 }
 
+func recordHighest(highest *atomic.Uint64, h uint64) {
+	for seen := highest.Load(); h > seen; seen = highest.Load() {
+		if highest.CompareAndSwap(seen, h) {
+			return
+		}
+	}
+}
+
+var rangePaths = [...]struct {
+	name     string
+	download bool
+}{
+	{"download", true},
+	{"installer", false},
+}
+
 func TestArchiveFinalityHalt(t *testing.T) {
 	ctx := t.Context()
 	fixture := conflictingHistoryFixture(t)
@@ -384,14 +405,6 @@ func TestArchiveFinalityHalt(t *testing.T) {
 		r := facts.FinalizedRecords[i]
 		return snapshot.Trust{Route: route, RegisteredID: r.RegisteredID, AcceptedID: r.ID, HistoryVersion: r.HistoryVersion}
 	}
-	read := func(name string) l1source.History {
-		t.Helper()
-		h, err := jsonfile.Read[l1source.History](filepath.Join(fixture, "history", name+".json"))
-		if err != nil {
-			t.Fatal(err)
-		}
-		return h
-	}
 	t.Run("state rotation", func(t *testing.T) {
 		full := serviceAtGenesis(t, source, "")
 		full.role, full.retention.Mode = GatewayRole, HistoryFull
@@ -400,7 +413,7 @@ func TestArchiveFinalityHalt(t *testing.T) {
 		}
 		before := full.node.Head()
 		registered := reserveValidatorRoute(t, full, fixture)
-		fork := read("2.conflict")
+		fork := fixtureHistory(t, fixture, "2.conflict.json")
 		raw, err := json.Marshal(fork)
 		if err != nil {
 			t.Fatal(err)
@@ -421,8 +434,8 @@ func TestArchiveFinalityHalt(t *testing.T) {
 		_, err = full.recoverArchiveRange(ctx, archive.host.ID(), trust(0), true, before)
 		checkSourceHalt(t, full, before, registered, fork, err)
 	})
-	t.Run("before imported snapshot", func(t *testing.T) {
-		target := trust(1)
+	importSnapshot := func(t *testing.T, target snapshot.Trust) *service {
+		t.Helper()
 		snap, err := jsonfile.Read[snapshot.Snapshot](archive.recoverySnapshotPath(target.AcceptedID, target.RegisteredID))
 		if err != nil {
 			t.Fatal(err)
@@ -431,7 +444,106 @@ func TestArchiveFinalityHalt(t *testing.T) {
 		if err := node.InstallSnapshot(dir, archive.image, &snap, target); err != nil {
 			t.Fatal(err)
 		}
-		s := serviceAtDataDir(t, dir, source, HistoryFull)
+		return serviceAtDataDir(t, dir, source, HistoryFull)
+	}
+	t.Run("download across snapshot", func(t *testing.T) {
+		s := importSnapshot(t, trust(0))
+		parent := s.node.Head()
+		if parent.H != 2 {
+			t.Fatal("expected H2 snapshot")
+		}
+		// The alternate history is valid from Genesis, but reaches a
+		// different H2. Its H3 must never be requested or executed.
+		other := serviceAtGenesis(t, source, HistoryArchive)
+		produceRangeHistory(t, other, 3, other.node.Head().Time+1)
+		var highest atomic.Uint64
+		srv := other.host.ServeHistoryParts(func(h, part uint64) (storage.ReplayBundle, storage.WitnessIndex, error) {
+			recordHighest(&highest, h)
+			return other.node.ExportReplayPart(h, part)
+		})
+		srv.ServeReplayRecords(func() p2p.CanonicalReplaySource { return other.node.History().Records() })
+		stage := func(from *service, parent protocol.Head) error {
+			t.Helper()
+			if err := s.host.Connect(ctx, peer.AddrInfo{ID: from.host.ID(), Addrs: from.host.Addrs()}); err != nil {
+				t.Fatal(err)
+			}
+			f, err := os.CreateTemp(t.TempDir(), "prefix")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = f.Close() }()
+			return s.stageEvidenceSuffix(ctx, from.host.ID(), parent, 1, parent.H+1, nil, f)
+		}
+		if err := stage(other, parent); err == nil || !strings.Contains(err.Error(), "snapshot") || highest.Load() != 2 || s.node.Halted() || s.node.Head() != parent {
+			t.Fatalf("inconsistent prefix fetched through H%d: %v", highest.Load(), err)
+		}
+		// With H3 already installed, resume at H4 after matching H2. The
+		// archive deliberately withholds the intervening witness.
+		if err := s.bootstrap(ctx, filepath.Join(fixture, "history"), 3); err != nil {
+			t.Fatal(err)
+		}
+		installed := s.node.Head()
+		srv = archive.host.ServeHistoryParts(func(h, part uint64) (storage.ReplayBundle, storage.WitnessIndex, error) {
+			recordHighest(&highest, h)
+			if h == 3 {
+				return storage.ReplayBundle{}, storage.WitnessIndex{}, p2p.ErrMissingWitness
+			}
+			return archive.node.ExportReplayPart(h, part)
+		})
+		srv.ServeReplayRecords(func() p2p.CanonicalReplaySource { return archive.node.History().Records() })
+		if err := stage(archive, installed); err != nil || highest.Load() != 4 || s.node.Head() != installed {
+			t.Fatal("matching snapshot prefix", err)
+		}
+	})
+	t.Run("candidate across snapshot", func(t *testing.T) {
+		h2 := fixtureHistory(t, fixture, "2.history.json")
+		fork := fixtureHistory(t, fixture, "2.conflict.json")
+		raw, err := json.Marshal(fork)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, path := range rangePaths {
+			t.Run(path.name, func(t *testing.T) {
+				s := importSnapshot(t, trust(0))
+				before := s.node.Head()
+				published, _ := s.node.PublishedL1Anchor()
+				candidate, err := h2.Successor(s.image.SourceAuthority(), published)
+				if err != nil || before.H != 2 {
+					t.Fatal("missing candidate above the snapshot Published anchor", err)
+				}
+				other, err := fork.Successor(s.image.SourceAuthority(), published)
+				if err != nil || other.BeaconSlot != candidate.BeaconSlot || other.Finality == candidate.Finality {
+					t.Fatal("expected a contradictory H3 retry", err)
+				}
+				serveCostProof(t, archive, s, 5)
+				proof, err := archive.node.History().SignatureEvidence(3)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var highest atomic.Uint64
+				inputs := rangeTestInputs{archive, archive.node.History().Records(), func(h uint64, b *storage.ReplayBundle) {
+					recordHighest(&highest, h)
+					if h == 3 && len(b.Source) != 0 {
+						b.Source = raw
+					}
+				}}
+				if path.download {
+					inputs.serve(t, s)
+					err = s.pullStep(ctx, archive.host.ID(), before, false, func(ctx context.Context, step *historyStep) error {
+						return s.syncEvidenceSuffix(ctx, step, 1, 5, proof, nil)
+					})
+				} else {
+					err = s.node.InstallSignatureRange(ctx, s.proofVerifier, proof, inputs.load)
+				}
+				if highest.Load() != 3 {
+					t.Fatalf("stopped at H%d instead of H3: %v", highest.Load(), err)
+				}
+				checkTentativeHalt(t, s, before, err, published, candidate, other)
+			})
+		}
+	})
+	t.Run("before imported snapshot", func(t *testing.T) {
+		s := importSnapshot(t, trust(1))
 		view := s.node.History()
 		base, ok := view.SnapshotHead()
 		if !ok || base.H != 5 {
@@ -448,7 +560,7 @@ func TestArchiveFinalityHalt(t *testing.T) {
 		if err := check(); err != nil {
 			t.Fatal("valid pre-snapshot history", err)
 		}
-		fork := read("1.conflict")
+		fork := fixtureHistory(t, fixture, "1.conflict.json")
 		b.Source, err = json.Marshal(fork)
 		if err != nil {
 			t.Fatal(err)
@@ -474,7 +586,7 @@ func TestArchiveFinalityHalt(t *testing.T) {
 				t.Fatal(err)
 			}
 			// B is known above the current Published A, but absent from Replay.
-			next := read("2.history")
+			next := fixtureHistory(t, fixture, "2.history.json")
 			if kind == "rolling" {
 				raw, err := json.Marshal(next)
 				if err != nil {
@@ -490,7 +602,7 @@ func TestArchiveFinalityHalt(t *testing.T) {
 			if err := s.node.ObserveReplayHistory(&record, &next); err == nil || s.node.Halted() {
 				t.Fatal("wrong Plan alone is not a conflict", err)
 			}
-			fork := read("2.conflict")
+			fork := fixtureHistory(t, fixture, "2.conflict.json")
 			fork.Beacon = nil
 			raw, err := json.Marshal(fork)
 			if err != nil {
@@ -505,15 +617,360 @@ func TestArchiveFinalityHalt(t *testing.T) {
 	}
 }
 
-func TestRecoveredFinalitySuffix(t *testing.T) {
-	fixture := conflictingHistoryFixture(t)
-	ctx := t.Context()
-	other, err := jsonfile.Read[l1source.History](filepath.Join(fixture, "history", "2.conflict.json"))
+func fixtureHistory(t *testing.T, fixture, name string) l1source.History {
+	t.Helper()
+	h, err := jsonfile.Read[l1source.History](filepath.Join(fixture, "history", name))
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, test := range []string{"control", "complete", "incomplete"} {
-		t.Run(test, func(t *testing.T) {
+	return h
+}
+
+func TestTentativeFinalityConflict(t *testing.T) {
+	ctx := t.Context()
+	fixture := conflictingHistoryFixture(t)
+	native, ranges := historyWitnessService(t, fixture, 2)
+	s := serviceAtGenesis(t, filepath.Join(fixture, "source"), "")
+	if err := s.node.PublishSettlement(historyWitnessFacts(t, fixture, ranges[:1])); err != nil {
+		t.Fatal(err)
+	}
+	before := s.node.Head()
+	registered := reserveValidatorRoute(t, s, fixture)
+	// The first UPDATE has only been downloaded when H2 supplies the
+	// contradictory proof. Neither finalized endpoint is installed.
+	first := fixtureHistory(t, fixture, "1.history.json")
+	fork := fixtureHistory(t, fixture, "1.conflict.json")
+	a, err := first.Successor(s.image.SourceAuthority(), s.image.Anchor())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if present, err := s.node.PublishedL1Coverage(a); present || err != nil || before.H != 0 {
+		t.Fatal("unexpected local coverage", err)
+	}
+	raw, err := json.Marshal(fork)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := native.host.ServeHistoryParts(func(h, part uint64) (storage.ReplayBundle, storage.WitnessIndex, error) {
+		b, idx, err := native.node.ExportReplayPart(h, part)
+		if h == 2 && len(b.Source) != 0 {
+			b.Source = raw
+		}
+		return b, idx, err
+	})
+	srv.ServeReplayRecords(func() p2p.CanonicalReplaySource { return native.node.History().Records() })
+	if err := s.host.Connect(ctx, peer.AddrInfo{ID: native.host.ID(), Addrs: native.host.Addrs()}); err != nil {
+		t.Fatal(err)
+	}
+	m := da.SettledManifests{ranges[0].Batches[0].Manifest}
+	err = s.pullStep(ctx, native.host.ID(), before, false, func(ctx context.Context, step *historyStep) error {
+		return s.syncEvidenceSuffix(ctx, step, 1, 2, nil, m)
+	})
+	prior, incoming := restartWithSourcePair(t, s, before, registered, err)
+	parent, err := prior.Successor(s.image.SourceAuthority(), s.image.Anchor())
+	if err != nil || parent.Finality != a.Finality {
+		t.Fatal("missing tentative H1 proof after restart", err)
+	}
+	child, err := incoming.Successor(s.image.SourceAuthority(), s.image.Anchor())
+	if err != nil || child.BeaconSlot != a.BeaconSlot || child.Execution != a.Execution || child.Finality == a.Finality {
+		t.Fatal("missing contradictory H2 proof after restart", err)
+	}
+}
+
+// Supply identical records and source substitutions over the wire and to
+// the direct range installer.
+type rangeTestInputs struct {
+	remote  *service
+	records p2p.CanonicalReplaySource
+	replace func(uint64, *storage.ReplayBundle)
+}
+
+func (in rangeTestInputs) load(h uint64) (node.EvidenceHeight, error) {
+	r, err := in.records.InstalledReplay(h)
+	if err != nil {
+		return node.EvidenceHeight{}, err
+	}
+	b, err := in.remote.node.History().ExportBundle(h)
+	in.replace(h, &b)
+	return node.EvidenceHeight{Record: r, Source: b.Source, Witness: b.Witness}, err
+}
+
+func (in rangeTestInputs) serve(t *testing.T, local *service) *p2p.HistoryServer {
+	t.Helper()
+	host := in.remote.host
+	srv := host.ServeHistoryParts(func(h, part uint64) (storage.ReplayBundle, storage.WitnessIndex, error) {
+		b, idx, err := in.remote.node.ExportReplayPart(h, part)
+		if part == 0 {
+			in.replace(h, &b)
+		}
+		return b, idx, err
+	})
+	srv.ServeReplayRecords(func() p2p.CanonicalReplaySource { return in.records })
+	if err := local.host.Connect(t.Context(), peer.AddrInfo{ID: host.ID(), Addrs: host.Addrs()}); err != nil {
+		t.Fatal(err)
+	}
+	return srv
+}
+
+func restartWithSourcePair(t *testing.T, s *service, before protocol.Head, registered peer.ID, cause error) (l1source.History, l1source.History) {
+	t.Helper()
+	saved := restartAfterHalt(t, s, before, registered, cause)
+	var pair struct{ Prior, Incoming l1source.History }
+	if err := json.Unmarshal(saved, &pair); err != nil {
+		t.Fatal(err)
+	}
+	return pair.Prior, pair.Incoming
+}
+
+func checkTentativeHalt(t *testing.T, s *service, before protocol.Head, cause error, parent, want, other l1source.Anchor) {
+	t.Helper()
+	first, incoming := restartWithSourcePair(t, s, before, "", cause)
+	prior, err := first.Successor(s.image.SourceAuthority(), parent)
+	if err != nil || prior.Finality != want.Finality {
+		t.Fatal("missing prior observation after restart", err)
+	}
+	child, err := l1source.Authenticate(s.image.SourceAuthority(), incoming.Evidence)
+	if err != nil || child.Finality != other.Finality {
+		t.Fatal("missing contradictory retry after restart", err)
+	}
+}
+
+// The alternate tip has its own coherent transport identity. Its UPDATE
+// must still be compared with the earlier native proofs before installation.
+type alternateReplayTip struct {
+	p2p.CanonicalReplaySource
+	tip protocol.ReplayRecord
+	id  common.Hash
+}
+
+func (v alternateReplayTip) Head() protocol.Head {
+	head := v.CanonicalReplaySource.Head()
+	head.BlockID = v.id
+	return head
+}
+
+func (v alternateReplayTip) BlockIDAt(h uint64) (common.Hash, error) {
+	if h == v.tip.Header.Height {
+		return v.id, nil
+	}
+	return v.CanonicalReplaySource.BlockIDAt(h)
+}
+
+func (v alternateReplayTip) InstalledReplay(h uint64) (protocol.ReplayRecord, error) {
+	if h == v.tip.Header.Height {
+		return v.tip, nil
+	}
+	return v.CanonicalReplaySource.InstalledReplay(h)
+}
+
+func TestTentativeCandidateConflict(t *testing.T) {
+	ctx := t.Context()
+	fixture := conflictingHistoryFixture(t)
+	dir := filepath.Join(fixture, "source")
+	remote := serviceAtGenesis(t, dir, HistoryArchive)
+	if err := remote.bootstrap(ctx, filepath.Join(fixture, "history"), 5); err != nil {
+		t.Fatal(err)
+	}
+	remote.handlers(ctx, true)
+	remote.host.Handle(p2p.HeadersByRange, remote.headerExchange().ServeRange)
+	// One range keeps H2 and both retries speculative until H5.
+	manifests, facts := finalizedBatches(t, remote, 1)
+	if err := remote.node.PublishSettlement(facts); err != nil {
+		t.Fatal(err)
+	}
+	if err := remote.node.InstallFinalizedRange(ctx, manifests, nil); err != nil {
+		t.Fatal(err)
+	}
+	first := fixtureHistory(t, fixture, "1.history.json")
+	auth := remote.image.SourceAuthority()
+	parent, err := first.Successor(auth, remote.image.Anchor())
+	if err != nil {
+		t.Fatal(err)
+	}
+	h1, err := remote.node.Records().InstalledHeadAt(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h2, err := remote.node.Records().InstalledHeadAt(2)
+	if err != nil || h2.E != h1.E {
+		t.Fatal("expected CL-only H2", err)
+	}
+	b, err := remote.node.History().ExportBundle(2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var candidate l1source.History
+	if err := json.Unmarshal(b.Source, &candidate); err != nil {
+		t.Fatal(err)
+	}
+	want, err := candidate.Successor(auth, parent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fork := fixtureHistory(t, fixture, "2.conflict.json")
+	other, err := fork.Successor(auth, parent)
+	if err != nil || other.BeaconSlot != want.BeaconSlot || other.Execution != want.Execution || other.Finality == want.Finality {
+		t.Fatal("expected conflicting attestations above H1", err)
+	}
+	t.Run("earlier published endpoint", func(t *testing.T) {
+		// H4 publishes B. The next untrusted UPDATE carries a conflicting
+		// observation of A, the earlier endpoint first published at H1.
+		fork := fixtureHistory(t, fixture, "1.conflict.json")
+		genesis := remote.image.Anchor()
+		other, err := fork.Successor(auth, genesis)
+		if err != nil || other.BeaconSlot != parent.BeaconSlot || other.Finality == parent.Finality {
+			t.Fatal("expected a contradiction at A", err)
+		}
+		raw, err := json.Marshal(fork)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tip, err := remote.node.Records().InstalledReplay(5)
+		if err != nil {
+			t.Fatal(err)
+		}
+		build := tip.BuildContext()
+		build.PublicationPlan, err = remote.image.UpdateRoot(build, other)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tip.ResultBody = protocol.ValidatorBuild{Context: build}.Body()
+		tip.Header.BodyRoot, err = tip.BodyRoot()
+		if err != nil {
+			t.Fatal(err)
+		}
+		root, err := protocol.HashTreeRoot(&tip.Header)
+		if err != nil {
+			t.Fatal(err)
+		}
+		view := alternateReplayTip{remote.node.History().Records(), tip, common.Hash(protocol.DeriveBlockID(protocol.HeaderRoot(root)))}
+		inputs := rangeTestInputs{remote, view, func(h uint64, b *storage.ReplayBundle) {
+			if h == 5 {
+				b.Record, b.Source = nil, raw
+			}
+		}}
+		for _, path := range rangePaths {
+			t.Run(path.name, func(t *testing.T) {
+				local := serviceAtGenesis(t, dir, HistoryArchive)
+				before := local.node.Head()
+				if err := local.node.PublishSettlement(facts); err != nil {
+					t.Fatal(err)
+				}
+				var err error
+				if path.download {
+					inputs.serve(t, local)
+					err = local.pullFinalized(ctx, remote.host.ID())
+				} else {
+					err = local.node.InstallFinalizedRange(ctx, manifests, inputs.load)
+				}
+				checkTentativeHalt(t, local, before, err, genesis, parent, other)
+			})
+		}
+	})
+	for _, tc := range []struct {
+		name    string
+		swap    uint64
+		advance bool
+		partial bool
+		public  bool
+		install bool
+		invalid bool
+	}{
+		{name: "control"},
+		{name: "CL-only retry", swap: 3},
+		{name: "installed during retry", swap: 3, advance: true},
+		{name: "NORMAL retry", swap: 4},
+		{name: "partial ancestry", swap: 4, partial: true},
+		{name: "public fallback", swap: 4, public: true},
+		{name: "installer", swap: 4, install: true},
+		{name: "unauthenticated", swap: 4, invalid: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			local := serviceAtGenesis(t, dir, HistoryArchive)
+			before := local.node.Head()
+			if err := local.node.PublishSettlement(facts); err != nil {
+				t.Fatal(err)
+			}
+			incoming := fork
+			if tc.invalid {
+				incoming.Evidence.Light.Data.Finalized.Beacon.ProposerIndex++
+			}
+			if tc.partial {
+				incoming.Beacon = nil
+			}
+			raw, err := json.Marshal(incoming)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var highest, signed atomic.Uint64
+			advance := sync.OnceValue(func() error {
+				return local.bootstrap(ctx, filepath.Join(fixture, "history"), 2)
+			})
+			inputs := rangeTestInputs{remote, remote.node.History().Records(), func(h uint64, b *storage.ReplayBundle) {
+				recordHighest(&highest, h)
+				if h == tc.swap && len(b.Source) != 0 {
+					if tc.advance {
+						// The same H2 candidate is now known to the live node.
+						// The saved pair must still identify H2 and its retry.
+						if err := advance(); err != nil {
+							t.Error(err)
+						}
+					}
+					b.Source = raw
+				}
+			}}
+			if tc.install {
+				err = local.node.InstallFinalizedRange(ctx, manifests, inputs.load)
+			} else {
+				srv := inputs.serve(t, local)
+				srv.ServeSignedReplay(func(h uint64) (storage.SignedReplay, error) {
+					signed.Add(1)
+					return remote.node.ExportSignedReplay(h)
+				})
+				if tc.public {
+					_, err = pullPublicPage(local, ctx, remote.host.ID())
+				} else {
+					err = local.pullFinalized(ctx, remote.host.ID())
+				}
+			}
+			if tc.swap == 0 {
+				if err != nil || local.node.Head() != remote.node.Head() || local.node.Halted() {
+					t.Fatal("consistent retries", err)
+				}
+				return
+			}
+			if tc.advance {
+				before = h2
+			}
+			if highest.Load() != tc.swap || signed.Load() != 0 || local.node.Head() != before {
+				t.Fatalf("continued after H%d: highest=%d signed=%d installed=%d err=%v", tc.swap, highest.Load(), signed.Load(), local.node.Head().H, err)
+			}
+			if tc.invalid {
+				if !errors.Is(err, p2p.ErrMissingWitness) || local.node.Halted() {
+					t.Fatal("unauthenticated candidate", err)
+				}
+				return
+			}
+			checkTentativeHalt(t, local, before, err, parent, want, other)
+		})
+	}
+}
+
+func TestRecoveredFinalitySuffix(t *testing.T) {
+	fixture := conflictingHistoryFixture(t)
+	ctx := t.Context()
+	other := fixtureHistory(t, fixture, "2.conflict.json")
+	for _, test := range []struct {
+		name                          string
+		advance, conflict, omitBeacon bool
+	}{
+		{name: "control"},
+		{name: "complete", conflict: true},
+		{name: "incomplete", conflict: true, omitBeacon: true},
+		{name: "advanced conflict", advance: true, conflict: true},
+		{name: "advanced control", advance: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
 			s, ranges, _ := recoveredSigningPrefix(t, fixture)
 			if err := s.node.PublishSettlement(historyWitnessFacts(t, fixture, ranges)); err != nil {
 				t.Fatal(err)
@@ -523,7 +980,7 @@ func TestRecoveredFinalitySuffix(t *testing.T) {
 				t.Fatal(err)
 			}
 			alt := other
-			if test == "incomplete" {
+			if test.omitBeacon {
 				alt.Beacon = nil
 			}
 			src, err := json.Marshal(alt)
@@ -537,11 +994,21 @@ func TestRecoveredFinalitySuffix(t *testing.T) {
 			if _, err := s.node.PublishedL1Coverage(endpoint); !errors.Is(err, l1source.ErrFinalityConflict) {
 				t.Fatal("not a contradictory endpoint", err)
 			}
+			// Hold the first H4 response until an independent signed import
+			// has moved the installer past the download's H2 parent.
+			advance := sync.OnceValue(func() error {
+				return s.bootstrap(ctx, filepath.Join(fixture, "history"), 3)
+			})
 			var highest atomic.Uint64
 			srv := native.host.ServeHistoryParts(func(h, part uint64) (storage.ReplayBundle, storage.WitnessIndex, error) {
 				b, idx, e := native.node.ExportReplayPart(h, part)
-				highest.Store(h)
-				if h == 4 && len(b.Source) > 0 && test != "control" {
+				recordHighest(&highest, h)
+				if h == 4 && test.advance {
+					if err := advance(); err != nil {
+						return b, idx, err
+					}
+				}
+				if h == 4 && len(b.Source) > 0 && test.conflict {
 					b.Source = src
 				}
 				return b, idx, e
@@ -555,10 +1022,37 @@ func TestRecoveredFinalitySuffix(t *testing.T) {
 			defer func() { s.syncer.active = nil }()
 			m := da.SettledManifests{ranges[1].Batches[0].Manifest}
 			err = s.syncEvidenceSuffix(ctx, step, 3, 5, nil, m)
-			if test == "control" {
+			if !test.advance && !test.conflict {
 				if err != nil || s.node.Head().H != 5 || s.node.Halted() {
 					t.Fatal("normal suffix", err)
 				}
+				return
+			}
+			if test.advance {
+				want, readErr := native.node.Records().InstalledHeadAt(3)
+				if readErr != nil || s.node.Head() != want || step.parent.H != 2 {
+					t.Fatal("stale range changed the signed H3", s.node.Head().H, readErr, err)
+				}
+				if !test.conflict {
+					if err == nil || s.node.Halted() || highest.Load() != 5 {
+						t.Fatal("stale valid range", highest.Load(), err)
+					}
+					return
+				}
+				if highest.Load() != 4 {
+					t.Fatal("download continued past the contradiction", highest.Load())
+				}
+				// The download already authenticated the H3 retry before the
+				// live import. Require both original proofs byte for byte.
+				h3, readErr := native.node.History().ExportBundle(3)
+				if readErr != nil || len(h3.Source) == 0 {
+					t.Fatal("missing H3 source", readErr)
+				}
+				pair, encodeErr := json.Marshal(struct{ Prior, Incoming json.RawMessage }{h3.Source, src})
+				if encodeErr != nil {
+					t.Fatal(encodeErr)
+				}
+				checkArchiveHalt(t, s, want, "", pair, err)
 				return
 			}
 			// H5 inherits B. After a conflict at H4, the tentative cursor is

@@ -4,9 +4,12 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -18,6 +21,7 @@ import (
 
 	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/da"
+	"github.com/metisl2/metis/internal/jsonfile"
 	"github.com/metisl2/metis/internal/proofverify"
 	"github.com/metisl2/metis/internal/testarchive"
 	"github.com/metisl2/metis/internal/testkeys"
@@ -25,6 +29,7 @@ import (
 	metisnode "github.com/metisl2/metis/node"
 	"github.com/metisl2/metis/p2p"
 	"github.com/metisl2/metis/protocol"
+	"github.com/metisl2/metis/signer"
 	"github.com/metisl2/metis/snapshot"
 	"github.com/metisl2/metis/storage"
 )
@@ -558,6 +563,302 @@ func TestProofHistoryPublicKeys(t *testing.T) {
 	}
 }
 
+// Produce native history under the serving node's own schedule.
+func produceRangeHistory(t *testing.T, s *service, through, start uint64, updates ...l1source.Anchor) {
+	t.Helper()
+	anchor, _ := s.node.PublishedL1Anchor()
+	facts := l1source.ArchivedFacts{anchor.Finality: anchor}
+	for _, update := range updates {
+		facts[update.Finality] = update
+	}
+	open := func(seed byte) *signer.Signer {
+		t.Helper()
+		key := auctionFixtureKey(t, seed)
+		role, err := signer.Open(t.TempDir(), key.Backend(), key.PublicKey(), facts, s.image.Schedule)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = role.Close() })
+		return role
+	}
+	validator, sequencer := open(1), open(2)
+	clock := nativeSigningClock(start)
+	for s.node.Head().H < through {
+		raw, err := s.node.Produce(t.Context(), &clock, validator, sequencer, protocol.Quote{BidGwei: 30})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.node.Import(t.Context(), raw); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s.host.Update(s.node.RouteAuthority())
+}
+
+func scheduleEvidenceUpgrade(t *testing.T, local, remote *service, at uint64, rules protocol.VersionRules) {
+	t.Helper()
+	upgrades := []protocol.ProtocolUpgrade{{Timestamp: at, Version: 2}}
+	var err error
+	remote.image.Schedule, err = protocol.NewSchedule(1, remote.image.Execution.Timestamp, upgrades, protocol.RuleTransition{From: 1, To: 2, Rules: rules})
+	if err != nil {
+		t.Fatal(err)
+	}
+	local.image.Schedule, err = protocol.NewSchedule(1, local.image.Execution.Timestamp, upgrades)
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Keep the installed prefix and its successor in separate Accepted intervals.
+func finalizeSuccessor(t *testing.T, local, remote *service) da.SettledManifests {
+	t.Helper()
+	first := local.node.Head().H + 1
+	manifests, facts := finalizedBatches(t, remote, first)
+	if first > 1 {
+		_, prior := finalizedBatches(t, local, 1)
+		prior.FinalizedRecords[0].ID = common.Hash{4}
+		facts.FinalizedRecords = append(prior.FinalizedRecords, facts.FinalizedRecords...)
+	}
+	for _, s := range []*service{local, remote} {
+		if err := s.node.PublishSettlement(facts); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := remote.node.InstallFinalizedRange(t.Context(), manifests, nil); err != nil {
+		t.Fatal(err)
+	}
+	return manifests
+}
+
+func TestUnsupportedEvidenceVersion(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		prepare func(*testing.T) (*service, *service, uint64)
+	}{
+		{"INHERIT", func(t *testing.T) (*service, *service, uint64) {
+			nodes := archivedServices(t, "normal", "normal")
+			local, remote := nodes[0], nodes[1]
+			at := local.node.Head().Time + 1
+			scheduleEvidenceUpgrade(t, local, remote, at, protocol.V1Rules())
+			produceRangeHistory(t, remote, 2, at)
+			return local, remote, at
+		}},
+		{"UPDATE", func(t *testing.T) (*service, *service, uint64) {
+			dir := unpackHistory(t, "source")
+			local, remote := serviceAtGenesis(t, dir, ""), serviceAtGenesis(t, dir, "")
+			at := local.node.Head().Time + 1
+			rules := protocol.V1Rules()
+			rules.AuthenticationVersion[0] ^= 1
+			scheduleEvidenceUpgrade(t, local, remote, at, rules)
+			history, err := jsonfile.Read[l1source.History](filepath.Join(dir, "1.history.json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			child, err := history.Successor(remote.image.SourceAuthority(), remote.image.Anchor())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := remote.node.StageHistory(&history); err != nil {
+				t.Fatal(err)
+			}
+			// Keep the execution time distinct from the activation we expect
+			// in the diagnostic.
+			produceRangeHistory(t, remote, 1, at+9, child)
+			published, root := remote.node.PublishedL1Anchor()
+			if root == remote.image.GenesisAnchorRoot() || published.AuthenticationVersion != common.Hash(rules.AuthenticationVersion) {
+				t.Fatal("missing V2 UPDATE")
+			}
+			remote.handlers(t.Context(), true)
+			return local, remote, at
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			local, remote, at := tc.prepare(t)
+			checkUnsupportedSuccessor(t, local, remote, at)
+		})
+	}
+}
+
+func checkUnsupportedSuccessor(t *testing.T, local, remote *service, at uint64) {
+	t.Helper()
+	ctx := t.Context()
+	parent := local.node.Head()
+	finalizeSuccessor(t, local, remote)
+	var signedReads atomic.Int32
+	remote.host.Handle(p2p.HeadersByRange, func(id peer.ID, raw []byte) ([]byte, error) {
+		signedReads.Add(1)
+		return remote.headerExchange().ServeRange(id, raw)
+	})
+	if err := local.host.Connect(ctx, peer.AddrInfo{ID: remote.host.ID(), Addrs: remote.host.Addrs()}); err != nil {
+		t.Fatal(err)
+	}
+	check := func(path string, err error) {
+		t.Helper()
+		if !errors.Is(err, protocol.ErrUnsupportedVersion) || !strings.Contains(err.Error(), fmt.Sprintf("version 2 active at %d", at)) || local.node.Head() != parent || local.node.Halted() {
+			t.Errorf("%s at H%d: %v", path, parent.H+1, err)
+		}
+	}
+	b, err := remote.node.History().ExportBundle(parent.H + 1)
+	if err != nil || len(b.Witness) == 0 {
+		t.Fatal("missing Witness", err)
+	}
+	r, err := remote.node.Records().InstalledReplay(parent.H + 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = local.node.History().CheckReplayBundle(ctx, local.node.CurrentArchiveCursor(), &r, b)
+	check("preflight", err)
+	_, err = local.node.ReplaySigned(ctx, storage.SignedReplay{Record: b.Record, Source: b.Source}, nil, nil, nil, nil)
+	check("signed", err)
+	check("finalized", local.pullFinalized(ctx, remote.host.ID()))
+	_, err = pullPublicPage(local, ctx, remote.host.ID())
+	check("public", err)
+	if signedReads.Load() != 0 {
+		t.Error("retried a certified unsupported interval as a signed page")
+	}
+	local.image.Schedule = remote.image.Schedule
+	if err := local.pullFinalized(ctx, remote.host.ID()); err != nil || local.node.Head() != remote.node.Head() {
+		t.Fatal("same successor with V2 rules", err)
+	}
+}
+
+func TestReplayScheduleMismatch(t *testing.T) {
+	for _, tc := range []struct {
+		history string
+		attempt uint64
+		update  bool
+	}{
+		{"source", 2, true},
+		{"normal", 1, false},
+	} {
+		t.Run(tc.history, func(t *testing.T) {
+			ctx := t.Context()
+			dir := unpackHistory(t, tc.history)
+			local, remote := serviceAtGenesis(t, dir, ""), serviceAtGenesis(t, dir, "")
+			if err := remote.bootstrap(ctx, dir, 1); err != nil {
+				t.Fatal(err)
+			}
+			b, err := remote.node.History().ExportBundle(1)
+			if err != nil || len(b.Witness) == 0 || (len(b.Source) != 0) != tc.update {
+				t.Fatal("wrong H1 bundle", err)
+			}
+			r, err := remote.node.Records().InstalledReplay(1)
+			if err != nil || r.BuildContext().ProtocolVersion != 1 || r.Attempt() != tc.attempt {
+				t.Fatal("wrong signed V1 production", err)
+			}
+			parent := local.node.Head()
+			checkBundle := func() error {
+				_, err := local.node.History().CheckReplayBundle(ctx, local.node.CurrentArchiveCursor(), &r, b)
+				return err
+			}
+			if err := checkBundle(); err != nil {
+				t.Fatal("V1 control", err)
+			}
+			// The declared V1 already disagrees with the schedule. No V2
+			// implementation is needed to diagnose the mismatch.
+			at := parent.Time + 1
+			local.image.Schedule, err = protocol.NewSchedule(1, local.image.Execution.Timestamp, []protocol.ProtocolUpgrade{{Timestamp: at, Version: 2}})
+			if err != nil || r.Header.ExecutionTime < at {
+				t.Fatal("missing V2 activation", err)
+			}
+			want := fmt.Sprintf("network %x H=1 Attempt=%d T_exec=%d signed V1 scheduled V2", local.image.NetworkInstanceID(), tc.attempt, r.Header.ExecutionTime)
+			check := func(path string, err error) {
+				t.Helper()
+				if !errors.Is(err, protocol.ErrScheduleConflict) || errors.Is(err, protocol.ErrUnsupportedVersion) || !strings.Contains(err.Error(), want) || local.node.Head() != parent || local.node.Halted() {
+					t.Errorf("%s did not reject the schedule mismatch at H1: %v", path, err)
+				}
+			}
+			check("preflight", checkBundle())
+			_, err = local.node.ReplaySigned(ctx, storage.SignedReplay{Record: b.Record, Source: b.Source}, nil, nil, nil, nil)
+			check("signed", err)
+			remote.handlers(ctx, true)
+			finalizeSuccessor(t, local, remote)
+			if err := local.host.Connect(ctx, peer.AddrInfo{ID: remote.host.ID(), Addrs: remote.host.Addrs()}); err != nil {
+				t.Fatal(err)
+			}
+			err = local.pullFinalized(ctx, remote.host.ID())
+			check("finalized", err)
+			if !errors.Is(err, p2p.ErrInvalidBundle) || errors.Is(err, p2p.ErrMissingWitness) {
+				t.Errorf("wrong finalized classification: %v", err)
+			}
+		})
+	}
+}
+
+func TestFinalizedVersionFallback(t *testing.T) {
+	ctx := t.Context()
+	nodes := archivedServices(t, "normal", "normal", "normal")
+	local, remote, alternate := nodes[0], nodes[1], nodes[2]
+	produceRangeHistory(t, remote, 2, remote.node.Head().Time+1)
+	h2, err := remote.node.Records().InstalledReplay(2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := h2.BuildContext().ExecutionTime + 1
+	scheduleEvidenceUpgrade(t, local, alternate, at, protocol.V1Rules())
+	produceRangeHistory(t, alternate, 2, at+1)
+	other, err := alternate.node.Records().InstalledReplay(2)
+	if err != nil || other.BuildContext().ProtocolVersion != 2 || other.Header.ExecutionTime <= at {
+		t.Fatal("expected post-activation V2 input", err)
+	}
+	m := finalizeSuccessor(t, local, remote)
+	signedH2, err := remote.node.ExportSignedReplay(2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	record, err := protocol.DecodeRecord(signedH2.Record)
+	if err != nil || record.BuildContext().ProtocolVersion != 1 || record.Header.ExecutionTime+1 != at || m.Last().EndExecutionTime+1 != at {
+		t.Fatal("Manifest and signed V1 H2 must precede activation by one second", err)
+	}
+	serveCostProof(t, remote, local, 2)
+	// Both ranges and the signed page cover V1 H2. The auxiliary record
+	// and Witness used to download either range describe a later V2 H2.
+	var mu sync.Mutex
+	var requests []string
+	note := func(request string) {
+		mu.Lock()
+		defer mu.Unlock()
+		requests = append(requests, request)
+	}
+	remote.host.ServeFinalizedManifests(func(id common.Hash) ([]byte, error) {
+		note("manifest")
+		return remote.finalizedManifest(id)
+	})
+	srv := remote.host.ServeHistoryParts(func(h, part uint64) (storage.ReplayBundle, storage.WitnessIndex, error) {
+		note("witness")
+		return alternate.node.ExportReplayPart(h, part)
+	})
+	srv.ServeReplayRecords(func() p2p.CanonicalReplaySource { return alternate.node.History().Records() })
+	srv.ServeSignatureEvidence(func(h uint64) (*protocol.ProofArtifact, error) {
+		note("proof")
+		return remote.node.History().SignatureEvidence(h)
+	}, remote.node.History().EvidenceCoverage)
+	srv.ServeSignedReplay(func(h uint64) (storage.SignedReplay, error) {
+		note("signed")
+		return remote.node.ExportSignedReplay(h)
+	})
+	remote.host.Handle(p2p.HeadersByRange, remote.headerExchange().ServeRange)
+	if err := local.host.Connect(ctx, peer.AddrInfo{ID: remote.host.ID(), Addrs: remote.host.Addrs()}); err != nil {
+		t.Fatal(err)
+	}
+	parent := local.node.Head()
+	if err := local.pullFinalized(ctx, remote.host.ID()); !errors.Is(err, p2p.ErrInvalidBundle) || errors.Is(err, protocol.ErrUnsupportedVersion) || local.node.Head() != parent || local.node.Halted() {
+		t.Error("alternative H2 did not fail as an invalid finalized input", err)
+	}
+	mu.Lock()
+	requests = nil
+	mu.Unlock()
+	ok, err := pullPublicPage(local, ctx, remote.host.ID())
+	mu.Lock()
+	public := slices.Compact(slices.Clone(requests))
+	mu.Unlock()
+	// Ignore extra chunks and retries within each stage.
+	want := []string{"manifest", "witness", "proof", "witness", "signed"}
+	if err != nil || !ok || !slices.Equal(public, want) || local.node.Halted() || local.node.Head() != remote.node.Head() {
+		t.Fatalf("V1 fallback at H%d: public requests=%v err=%v", local.node.Head().H, public, err)
+	}
+}
+
 func TestFinalizedSettlementPeer(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
@@ -569,7 +870,7 @@ func TestFinalizedSettlementPeer(t *testing.T) {
 	if err := local.host.Connect(ctx, peer.AddrInfo{ID: remote.host.ID(), Addrs: remote.host.Addrs()}); err != nil {
 		t.Fatal(err)
 	}
-	manifests, view := finalizedBatches(t, remote)
+	manifests, view := finalizedBatches(t, remote, 1)
 	commitment, head := view.FinalizedRecords[0].BatchCommitment, remote.node.Head()
 	if err := local.node.PublishSettlement(view); err != nil {
 		t.Fatal(err)
@@ -609,15 +910,19 @@ func TestFinalizedSettlementPeer(t *testing.T) {
 	}
 }
 
-func finalizedBatches(t *testing.T, remote *service) (da.SettledManifests, protocol.SettlementFacts) {
+func finalizedBatches(t *testing.T, remote *service, first uint64) (da.SettledManifests, protocol.SettlementFacts) {
 	t.Helper()
 	var manifests da.SettledManifests
-	for h := uint64(1); h <= remote.node.Head().H; h++ {
+	for h := first; h <= remote.node.Head().H; h++ {
 		raw, err := remote.node.Records().InstalledRecord(h)
 		if err != nil {
 			t.Fatal(err)
 		}
-		m, _, err := da.BuildBatch([][]byte{raw}, remote.image.Schedule, remote.image.GenesisAnchorRoot(), nil)
+		parent, err := remote.node.History().InstalledPublication(h - 1)
+		if err != nil || parent == nil {
+			t.Fatal("missing installed publication", h-1, err)
+		}
+		m, _, err := da.BuildBatch([][]byte{raw}, remote.image.Schedule, parent.AnchorRoot, remote.node.SourceInput)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -659,7 +964,7 @@ func TestFinalizedGatewayWitnessFailover(t *testing.T) {
 	}
 	gateway.retention.Mode = HistoryFull
 	gateway.handlers(ctx, true)
-	manifests, view := finalizedBatches(t, gateway)
+	manifests, view := finalizedBatches(t, gateway, 1)
 	if err := gateway.node.PublishSettlement(view); err != nil {
 		t.Fatal(err)
 	}

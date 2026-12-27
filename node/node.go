@@ -110,6 +110,8 @@ type replayCursor struct {
 // compact history or prepare a state rotation. The archive check can still
 // retain evidence of an authenticated conflict.
 type workingState struct {
+	// Only a range preflight carries tentative UPDATEs between heights.
+	tentative tentativeSources
 	// Only a private archive audit or retention batch may fill missing inputs.
 	recoveredAnchors RecoveredAnchors
 	// Set only for the commit phase of History retention.

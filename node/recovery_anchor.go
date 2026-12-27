@@ -22,7 +22,7 @@ import (
 func (n *Node) ObserveReplayHistory(r *protocol.ReplayRecord, src *l1source.History) error {
 	err := n.ValidateReplayHistory(r, src)
 	if src != nil && errors.Is(err, l1source.ErrFinalityConflict) {
-		return n.haltSource(src)
+		return n.HaltL1Source(nil, src)
 	}
 	return err
 }
@@ -71,7 +71,7 @@ func (n *workingState) validateUpdateHistory(build protocol.BuildContext, root c
 		}
 		child, err = h.Successor(n.image.SourceAuthority(), parent)
 	} else {
-		child, err = n.replaySuccessor(parent, src)
+		child, _, err = n.replaySuccessor(parent, src, tentativeSources{})
 	}
 	if err != nil {
 		return err
@@ -85,11 +85,11 @@ func (n *workingState) validateUpdateHistory(build protocol.BuildContext, root c
 
 // Compare a supplied proof with retained finality before matching the Plan.
 // Local replay of a stored proof does not provide an independent observation.
-func (n *workingState) replaySuccessor(parent l1source.Anchor, src *l1source.History) (l1source.Anchor, error) {
-	child, err := src.Successor(n.image.SourceAuthority(), parent)
+func (n *workingState) replaySuccessor(parent l1source.Anchor, src *l1source.History, sources tentativeSources) (l1source.Anchor, *l1source.History, error) {
+	child, prior, err := sources.successor(n.image.SourceAuthority(), parent, src)
 	// Successor returns a nonzero endpoint only after authentication.
 	if errors.Is(err, l1source.ErrNotSuccessor) && child.BeaconSlot < parent.BeaconSlot {
-		return child, n.checkOlderSource(child)
+		return child, nil, n.checkOlderSource(child)
 	}
 	// Only a complete path proves intermediate slots. With a partial
 	// path the endpoint can still contradict an installed fact.
@@ -100,10 +100,10 @@ func (n *workingState) replaySuccessor(parent l1source.Anchor, src *l1source.His
 			path = nil
 		}
 		if check := n.checkSourceObservation(child, path, parent.BeaconSlot); check != nil {
-			return child, check
+			return child, nil, check
 		}
 	}
-	return child, err
+	return child, prior, err
 }
 
 // A settlement can substitute for native UPDATE evidence only on a cursor

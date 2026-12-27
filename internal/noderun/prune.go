@@ -173,10 +173,10 @@ func (s *service) replaySignedArchiveHeight(ctx context.Context, view *metisnode
 	return next, nil
 }
 
-func (s *service) haltArchiveSource(proof *l1source.History) error {
+func (s *service) haltArchiveSource(prior, proof *l1source.History) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.revokeOnHalt(s.node.HaltL1Source(proof))
+	return s.revokeOnHalt(s.node.HaltL1Source(prior, proof))
 }
 
 func (s *service) installedArchiveHead(view *metisnode.History, base protocol.Head, r *protocol.Record) (protocol.Head, error) {

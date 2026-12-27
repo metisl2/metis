@@ -305,6 +305,11 @@ func (r Reference) collectBeaconParents(ctx context.Context, h *History, parent 
 	return nil
 }
 
+// FinalizedSlot identifies the tip of an authenticated History interval.
+func (h *History) FinalizedSlot() uint64 {
+	return h.Evidence.Light.Data.Finalized.Beacon.Slot
+}
+
 func (h *History) endpoint() Anchor {
 	tip, el := h.Evidence.Light.Data.Finalized.Beacon, h.Evidence.Header
 	return Anchor{BeaconSlot: tip.Slot, Finality: tip.Hash(), Number: el.Number.Uint64(), Execution: el.Hash()}

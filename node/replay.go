@@ -29,41 +29,177 @@ type replaySource struct {
 	history l1source.History
 }
 
+// A Validator build has attempt zero. An auction retry keeps its own
+// attempt even when an earlier Open at the same height used different rules.
+type replayPlan struct {
+	protocol.BuildContext
+	attempt uint64
+}
+
+func signedPlan(r *protocol.Record) replayPlan {
+	return replayPlan{r.BuildContext(), r.Open.Attempt}
+}
+
+func provenPlan(r *protocol.ReplayRecord) replayPlan {
+	return replayPlan{r.BuildContext(), r.Attempt()}
+}
+
+// Keep the published proof and the furthest verified candidate above it.
+// A CL-only UPDATE authenticates an interval without changing Published.
+// These belong to one replay branch and never enter a pruning checkpoint.
+type tentativeSources struct {
+	published, candidate *l1source.History
+	intervals            *stagedInterval
+}
+
+// Range proofs can span many published UPDATEs. Keep only a locator per
+// interval and reopen the staged proof if a delayed observation needs it.
+type stagedInterval struct {
+	parent l1source.Anchor
+	read   func() ([]byte, error)
+	prev   *stagedInterval
+}
+
+func (s *tentativeSources) index(parent l1source.Anchor, read func() ([]byte, error)) {
+	s.intervals = &stagedInterval{parent, read, s.intervals}
+}
+
+// Only an authenticated endpoint older than the tentative Published anchor
+// needs this lookup. Intervals are contiguous and newest first. At a shared
+// boundary use the interval that authenticated the endpoint as its child.
+func (s tentativeSources) olderConflict(auth l1source.Authority, child l1source.Anchor) (*l1source.History, error) {
+	for interval := s.intervals; interval != nil; interval = interval.prev {
+		if child.BeaconSlot <= interval.parent.BeaconSlot {
+			continue
+		}
+		raw, err := interval.read()
+		if err != nil {
+			return nil, err
+		}
+		var prior l1source.History
+		if err := json.Unmarshal(raw, &prior); err != nil {
+			return nil, err
+		}
+		if _, err := prior.Successor(auth, interval.parent); err != nil {
+			// Damage to a local staging row cannot establish a contradiction.
+			return nil, errors.New("invalid staged finality interval: " + err.Error())
+		}
+		if _, err := prior.CheckEndpoint(child); errors.Is(err, l1source.ErrFinalityConflict) {
+			return &prior, nil
+		}
+		break
+	}
+	return nil, nil
+}
+
+func (s *tentativeSources) advance(proof *l1source.History, published bool) {
+	if proof == nil {
+		return // INHERIT
+	}
+	slot := proof.FinalizedSlot()
+	if published {
+		s.published = proof
+		if s.candidate != nil && s.candidate.FinalizedSlot() <= slot {
+			s.candidate = nil
+		}
+	} else if s.candidate == nil || s.candidate.FinalizedSlot() < slot {
+		s.candidate = proof
+	}
+}
+
+// Match the exact tentative proof before comparing with the live view. The
+// latter can acquire the same observation while the next reply is in flight.
+func (s tentativeSources) successor(auth l1source.Authority, parent l1source.Anchor, incoming *l1source.History) (l1source.Anchor, *l1source.History, error) {
+	child, err := incoming.Successor(auth, parent)
+	if errors.Is(err, l1source.ErrFinalityConflict) {
+		return child, s.published, err
+	}
+	prior, checkErr := s.conflict(auth, parent, child, incoming, err)
+	if checkErr != nil {
+		return child, nil, checkErr
+	}
+	if prior != nil {
+		return child, prior, l1source.ErrFinalityConflict
+	}
+	return child, nil, err
+}
+
+// Successor returns a nonzero endpoint only after authentication. A partial
+// path can contradict a covered endpoint but cannot prove intermediate slots.
+func (s tentativeSources) conflict(auth l1source.Authority, parent, child l1source.Anchor, incoming *l1source.History, successorErr error) (*l1source.History, error) {
+	if s.intervals != nil && child.BeaconSlot < parent.BeaconSlot && child.BeaconSlot != 0 {
+		return s.olderConflict(auth, child)
+	}
+	if s.candidate == nil || child.BeaconSlot <= parent.BeaconSlot {
+		return nil, nil
+	}
+	var err error
+	if successorErr == nil || errors.Is(successorErr, l1source.ErrNotSuccessor) {
+		_, err = incoming.CompareInterval(s.candidate)
+	} else {
+		_, err = s.candidate.CheckEndpoint(child)
+	}
+	if errors.Is(err, l1source.ErrFinalityConflict) {
+		return s.candidate, nil
+	}
+	return nil, nil
+}
+
+type sourceHalt func(prior, incoming *l1source.History) error
+
 // Verify the proof at the archive cursor's parent while retaining the live
 // view's Published and candidates for independent finality comparisons.
-func (n *workingState) verifyArchiveSource(cursor sourceState, plan common.Hash, raw []byte, halt func(*l1source.History) error) (l1source.Anchor, error) {
-	if plan == cursor.parentRoot {
+func (n *workingState) verifyArchiveSource(cursor ArchiveCursor, parentRoot common.Hash, build replayPlan, raw []byte, halt sourceHalt) (l1source.Anchor, *l1source.History, error) {
+	if build.PublicationPlan == parentRoot {
 		if len(raw) != 0 {
-			return l1source.Anchor{}, errors.New("unexpected archive source for inherited publication plan")
+			return l1source.Anchor{}, nil, errors.New("unexpected archive source for inherited publication plan")
 		}
-		return cursor.parent, nil
+		return cursor.Published, nil, nil
 	}
+	anchor, proof, err := n.archiveSuccessor(cursor, raw, halt)
+	if err != nil {
+		return l1source.Anchor{}, nil, err
+	}
+	anchor, err = n.resolveReplayOrigin(anchor, build)
+	return anchor, proof, err
+}
+
+// ConfirmArchiveConflict rechecks the observation under the coordinator. The
+// caller supplies the authenticated L1 parent from the download cursor. No L2
+// transition or publication is authorized, even if the observation now agrees.
+func (n *Node) ConfirmArchiveConflict(parent ArchiveCursor, raw []byte) error {
+	_, _, err := n.working().archiveSuccessor(parent, raw, n.HaltL1Source)
+	if err == nil {
+		return errors.New("archive finality conflict not confirmed")
+	}
+	return err
+}
+
+func (n *workingState) archiveSuccessor(cursor ArchiveCursor, raw []byte, halt sourceHalt) (l1source.Anchor, *l1source.History, error) {
 	if n.halted {
-		return l1source.Anchor{}, consensus.ErrSafetyHalt
+		return l1source.Anchor{}, nil, consensus.ErrSafetyHalt
 	}
 	if len(raw) == 0 {
-		return l1source.Anchor{}, storage.ErrPublishedSourceMissing
+		return l1source.Anchor{}, nil, storage.ErrPublishedSourceMissing
 	}
 	var history l1source.History
 	if err := json.Unmarshal(raw, &history); err != nil {
-		return l1source.Anchor{}, err
+		return l1source.Anchor{}, nil, err
 	}
-	anchor, err := n.replaySuccessor(cursor.parent, &history)
+	anchor, prior, err := n.replaySuccessor(cursor.Published, &history, cursor.sources)
 	if errors.Is(err, l1source.ErrFinalityConflict) {
-		return l1source.Anchor{}, halt(&history)
+		return l1source.Anchor{}, nil, halt(prior, &history)
 	}
-	if err != nil {
-		return l1source.Anchor{}, err
-	}
-	return n.image.ResolveOrigin(anchor, plan)
+	return anchor, &history, err
 }
 
-func (n *workingState) prepareReplaySource(raw []byte, target common.Hash, halt func(*l1source.History) error) error {
+func (n *workingState) prepareReplaySource(raw []byte, build replayPlan, halt sourceHalt) error {
+	target := build.PublicationPlan
 	if target == n.source.parentRoot {
 		if len(raw) != 0 {
 			return errors.New("unexpected history witness for inherited plan")
 		}
-		return nil
+		return n.image.Schedule.CheckProduction(build.BuildContext, build.attempt)
 	}
 	if len(raw) == 0 {
 		return fmt.Errorf("native UPDATE history not found: %w", storage.ErrPublishedSourceMissing)
@@ -72,7 +208,7 @@ func (n *workingState) prepareReplaySource(raw []byte, target common.Hash, halt 
 	if err := json.Unmarshal(raw, &h); err != nil {
 		return err
 	}
-	source, err := n.verifySourceHistory(&h, target, halt)
+	source, err := n.verifySourceHistory(&h, &build, halt)
 	if err != nil {
 		return err
 	}
@@ -84,7 +220,7 @@ func (n *workingState) prepareReplaySource(raw []byte, target common.Hash, halt 
 			if errors.Is(err, l1source.ErrFinalityConflict) {
 				proof, readErr := n.l1Archive.Conflict()
 				if proof != nil {
-					return errors.Join(err, halt(proof))
+					return errors.Join(err, halt(nil, proof))
 				}
 				return errors.Join(err, readErr)
 			}
@@ -122,7 +258,7 @@ func (n *Node) ReplaySigned(ctx context.Context, b storage.SignedReplay, matches
 	if r.Header.Height != n.head.H+1 {
 		return signed, errors.New("nonconsecutive history")
 	}
-	if err := n.working().prepareReplaySource(b.Source, r.BuildContext().PublicationPlan, n.haltSource); err != nil {
+	if err := n.working().prepareReplaySource(b.Source, signedPlan(r), n.HaltL1Source); err != nil {
 		return signed, err
 	}
 	defer func() { n.replaySource = nil }()
@@ -158,7 +294,7 @@ func (n *Node) ReplayBundle(ctx context.Context, b storage.ReplayBundle, signer 
 }
 
 func (n *Node) replayNext(ctx context.Context, b storage.ReplayBundle, r *protocol.Record, signer *rolesigner.Signer, observed *protocol.PublicAuction) error {
-	if err := n.working().prepareReplaySource(b.Source, r.BuildContext().PublicationPlan, n.haltSource); err != nil {
+	if err := n.working().prepareReplaySource(b.Source, signedPlan(r), n.HaltL1Source); err != nil {
 		return err
 	}
 	defer func() { n.replaySource = nil }()

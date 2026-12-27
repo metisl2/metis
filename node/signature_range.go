@@ -574,31 +574,33 @@ func (n *Node) prepareEvidenceRange(ctx context.Context, j protocol.SignaturePub
 		if err != nil {
 			return input.Record, err
 		}
-		// A download can stop at an independently contradictory source
-		// before fetching keys. Verify the step first, even in the prefix.
+		// Check source finality before key availability, even in the prefix.
 		if h <= base {
 			prefix, _, err = n.AdvanceProvenArchiveCursor(ctx, prefix, &input.Record, storage.ReplayBundle{Source: input.Source, Witness: input.Witness}, nil)
+			if err == nil && h == base {
+				var resumed ArchiveCursor
+				resumed, err = n.ResumeAfterSnapshot(prefix, work.archiveCursor())
+				work.tentative = resumed.sources
+			}
 			if err != nil {
 				return input.Record, err
 			}
-			if h == base && prefix.Head != n.historyBase.Head {
-				return input.Record, errors.New("reconstructed proof prefix differs from authenticated snapshot")
-			}
 			return input.Record, n.checkRangeKeys(&input, keys)
 		}
-		step, err := work.preflightReplay(ctx, &input, &outbox, n.haltSource)
+		parent := work.source.parent
+		step, err := work.preflightReplay(ctx, &input, &outbox, n.HaltL1Source)
 		if err != nil {
 			return input.Record, err
 		}
 		if err := n.checkRangeKeys(&input, keys); err != nil {
 			return input.Record, err
 		}
-		return input.Record, n.stageEvidenceStep(intent, step)
+		return input.Record, n.stageEvidenceStep(intent, step, work, parent)
 	}
 	return summarizeSpans(j, spans, replay, n.image.Schedule)
 }
 
-func (n *Node) stageEvidenceStep(intent *rangeInstallIntent, step rangeStep) error {
+func (n *Node) stageEvidenceStep(intent *rangeInstallIntent, step rangeStep, work *workingState, parent l1source.Anchor) error {
 	encoded, err := json.Marshal(step)
 	if err != nil {
 		return err
@@ -606,7 +608,14 @@ func (n *Node) stageEvidenceStep(intent *rangeInstallIntent, step rangeStep) err
 	if err := n.cl.Put(rangeStepKey(step.Head.H), encoded); err != nil {
 		return err
 	}
-	intent.StagedThrough = step.Head.H
+	height := step.Head.H
+	intent.StagedThrough = height
+	if work.source.parent.BeaconSlot > parent.BeaconSlot {
+		work.tentative.index(parent, func() ([]byte, error) {
+			row, err := readEvidenceStep(n.cl, height)
+			return row.Source, err
+		})
+	}
 	return nil
 }
 
@@ -661,10 +670,10 @@ func (n *History) checkRangeKeys(input *EvidenceHeight, keys map[protocol.Hash]p
 	return nil
 }
 
-func (work *workingState) preflightReplay(ctx context.Context, input *EvidenceHeight, outbox *protocol.OutboxCheckpoint, halt func(*l1source.History) error) (rangeStep, error) {
+func (work *workingState) preflightReplay(ctx context.Context, input *EvidenceHeight, outbox *protocol.OutboxCheckpoint, halt sourceHalt) (rangeStep, error) {
 	r := &input.Record
 	work.replaySource = nil
-	if err := work.prepareReplaySource(input.Source, r.BuildContext().PublicationPlan, halt); err != nil {
+	if err := work.prepareReplaySource(input.Source, provenPlan(r), halt); err != nil {
 		return rangeStep{}, err
 	}
 	anchor, err := work.planned(r.BuildContext().PublicationPlan)
@@ -682,6 +691,9 @@ func (work *workingState) preflightReplay(ctx context.Context, input *EvidenceHe
 		return rangeStep{}, err
 	}
 
+	if work.replaySource != nil {
+		work.tentative.advance(&work.replaySource.history, next.Head.E != work.head.E)
+	}
 	if next.Head.E != work.head.E {
 		*outbox = next.Outbox
 		work.source.applied = work.source.parentRoot
@@ -931,7 +943,7 @@ func (n *Node) finishEvidenceRange(ctx context.Context, intent rangeInstallInten
 		if err != nil {
 			return err
 		}
-		if err := work.commitReplayStep(ctx, step, &intent, collect, n.haltSource); err != nil {
+		if err := work.commitReplayStep(ctx, step, &intent, collect, n.HaltL1Source); err != nil {
 			return err
 		}
 		if n.afterSync != nil {
@@ -994,7 +1006,7 @@ func (work *installer) restoreRangeProgress(ctx context.Context, end uint64, col
 	return nil
 }
 
-func (work *installer) commitReplayStep(ctx context.Context, step rangeStep, intent *rangeInstallIntent, collect func(*protocol.ReplayRecord, transition), halt func(*l1source.History) error) error {
+func (work *installer) commitReplayStep(ctx context.Context, step rangeStep, intent *rangeInstallIntent, collect func(*protocol.ReplayRecord, transition), halt sourceHalt) error {
 	if root := work.durablePathRoot(); root != work.head.ExecutionRoot {
 		if root != step.Head.ExecutionRoot {
 			return errors.New("unexpected pending signature path root")
@@ -1009,7 +1021,7 @@ func (work *installer) commitReplayStep(ctx context.Context, step rangeStep, int
 	}
 	view := work.working()
 	view.replaySource = nil
-	if err := view.prepareReplaySource(step.Source, r.BuildContext().PublicationPlan, halt); err != nil {
+	if err := view.prepareReplaySource(step.Source, provenPlan(&r), halt); err != nil {
 		return err
 	}
 	next, err := view.verifyAcceptedReplay(ctx, &r)

@@ -1336,7 +1336,7 @@ func exportExecutionPenalty(t *testing.T, f *requestHistory, cursor ArchiveCurso
 	verifier := installed(t, t.TempDir(), f.n.image)
 	defer func() { _ = verifier.Close() }()
 	history := verifier.History()
-	next, opening, err := history.AdvanceArchiveCursor(t.Context(), cursor, signed, bundle, nil, verifier.haltSource)
+	next, opening, err := history.AdvanceArchiveCursor(t.Context(), cursor, signed, bundle, nil, verifier.HaltL1Source)
 	if err != nil || next.Head != head || opening == nil || len(opening.Requests) != 1 || opening.Requests[0][0] != protocol.OutboxRequestType {
 		t.Fatalf("signed archive did not reconstruct Outbox: %v", err)
 	}
@@ -1370,7 +1370,7 @@ func exportExecutionPenalty(t *testing.T, f *requestHistory, cursor ArchiveCurso
 			t.Fatal(err)
 		}
 		badInput := checkPenaltyCarrier(t, f, requestStep{Record: misclassified, Witness: bundle.Witness})
-		_, _, signedErr := history.AdvanceArchiveCursor(t.Context(), cursor, &wrong, bundle, nil, verifier.haltSource)
+		_, _, signedErr := history.AdvanceArchiveCursor(t.Context(), cursor, &wrong, bundle, nil, verifier.HaltL1Source)
 		_, _, unsignedErr := verifier.AdvanceProvenArchiveCursor(t.Context(), cursor, &badInput, bundle, nil)
 		for i, err := range []error{signedErr, unsignedErr} {
 			if err == nil || err.Error() != []string{"result body differs from replay", "result predicate differs from replay"}[i] {
