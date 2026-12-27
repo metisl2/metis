@@ -38,7 +38,7 @@ func TestCommittedMaterialGap(t *testing.T) {
 			w.WriteHeader(http.StatusGone)
 		}))
 		defer server.Close()
-		_, err := (commitSource{url: server.URL}).next(t.Context(), 2)
+		_, err := (commitSource{url: server.URL}).collection().next(t.Context(), 2)
 		if !errors.Is(err, preparedapi.ErrHistoryGone) || !strings.Contains(err.Error(), "H2") || !strings.Contains(err.Error(), "Archive") {
 			t.Fatal("missing signed source diagnosis", err)
 		}
@@ -124,7 +124,7 @@ func TestFollowTemporaryOutage(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(struct{ Head protocol.Head }{})
 	}))
 	defer server.Close()
-	if _, err := (commitSource{url: server.URL}).next(t.Context(), 0); err != nil || calls.Load() != 2 {
+	if _, err := (commitSource{url: server.URL}).collection().next(t.Context(), 0); err != nil || calls.Load() != 2 {
 		t.Fatal("temporary source lost", err, calls.Load())
 	}
 	raw, err := os.ReadFile("spec/testvectors/normal.ssz")
@@ -204,7 +204,7 @@ func TestFollowTemporaryOutage(t *testing.T) {
 	}
 	defer func() { _ = a.Close() }()
 	src := commitSource{url: source.URL, schedule: schedule}
-	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
 	defer cancel()
 	parent, target := rec.Open.Parent, da.SettlementTarget{Instance: common.Hash{4}}
 	frozenPair := func(t *testing.T, path string) (*da.Archive, da.Prepared) {
@@ -228,7 +228,7 @@ func TestFollowTemporaryOutage(t *testing.T) {
 	t.Run("uncommitted tail allows a shorter batch", func(t *testing.T) {
 		check, stop := context.WithTimeout(ctx, 2*time.Second)
 		defer stop()
-		if tail, _, err := src.wait(check, 2, true); err != nil || tail != (protocol.Head{}) {
+		if tail, err := src.collection().probe(check, 2); err != nil || tail != (protocol.Head{}) {
 			t.Fatal("waited for an uncommitted tail", tail, err)
 		}
 		store, original := frozenPair(t, t.TempDir())
@@ -272,26 +272,30 @@ func TestFollowTemporaryOutage(t *testing.T) {
 	if err != nil || len(page.IDs) != 0 {
 		t.Fatal("empty batch published", page, err)
 	}
-	p, err := a.Collect(ctx, parent, target, schedule, da.CollectionPolicy{Opening: src.opening, Anchor: src.anchor, Through: 2, MaxWait: 50 * time.Millisecond}, src.next)
+	p, err := a.Collect(ctx, parent, target, schedule, da.CollectionPolicy{Opening: src.opening, Anchor: src.anchor, Through: 2, MaxWait: 50 * time.Millisecond}, src.collection().next)
 	if err != nil || p.Manifest.EndHeight != 1 || p.FinalizationStartedAt.Before(p.CollectionStartedAt.Add(50*time.Millisecond)) {
 		t.Fatal("missed independent deadline", p.Manifest.EndHeight, err)
 	}
 
 	for _, status := range []int{http.StatusServiceUnavailable, http.StatusGone} {
 		t.Run("source catches up without signatures/"+http.StatusText(status), func(t *testing.T) {
-			var caughtUp atomic.Bool
+			var signed, headersAfterGap atomic.Int32
 			headers := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.URL.Path == "/committed/0" {
 					_ = json.NewEncoder(w).Encode(struct{ Head protocol.Head }{parent})
 					return
 				}
 				if r.URL.Query().Get("form") != "header" {
-					caughtUp.Store(true)
+					signed.Add(1)
 					w.WriteHeader(status)
 					return
 				}
-				if !caughtUp.Load() {
+				if signed.Load() == 0 {
 					http.NotFound(w, r)
+					return
+				}
+				if headersAfterGap.Add(1) == 1 {
+					w.WriteHeader(http.StatusServiceUnavailable)
 					return
 				}
 				_ = json.NewEncoder(w).Encode(struct {
@@ -313,6 +317,9 @@ func TestFollowTemporaryOutage(t *testing.T) {
 			if err := collectWhileCurrent(check, a, src, time.Minute, parent, target, parent, b.probe); err != nil {
 				t.Fatal("waited for a retired signature after the tail returned", err)
 			}
+			if headersAfterGap.Load() < 2 || status == http.StatusGone && signed.Load() != 1 {
+				t.Fatal("failed to retry just the header after retirement", headersAfterGap.Load(), signed.Load())
+			}
 			if err := b.refresh(ctx); err != nil || b.head != head {
 				t.Fatal("frozen batch not restored after catch-up", err)
 			}
@@ -323,12 +330,62 @@ func TestFollowTemporaryOutage(t *testing.T) {
 		})
 	}
 
-	for _, restart := range []bool{false, true} {
-		name := "cross-target prefix"
-		if restart {
-			name += " after restart"
+	t.Run("blocked header recheck honors deadline", func(t *testing.T) {
+		store, original := frozenPair(t, t.TempDir())
+		defer func() { _ = store.Close() }()
+		var unavailable, blocked atomic.Bool
+		headers := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/committed/2" {
+				source.Config.Handler.ServeHTTP(w, r)
+				return
+			}
+			if r.URL.Query().Get("form") != "header" {
+				unavailable.Store(true)
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			if !unavailable.Load() {
+				http.NotFound(w, r)
+				return
+			}
+			blocked.Store(true)
+			<-r.Context().Done()
+		}))
+		defer headers.Close()
+		other := da.SettlementTarget{Instance: common.Hash{5}}
+		route := func(context.Context) (da.SettlementTarget, protocol.Head, error) { return other, parent, nil }
+		check, cancel := context.WithTimeout(ctx, probeTimeout)
+		defer cancel()
+		const duration = time.Second
+		waiting := commitSource{url: headers.URL, schedule: schedule}
+		if err := collectWhileCurrent(check, store, waiting, duration, parent, other, parent, route); err != nil {
+			t.Fatal(err)
 		}
-		t.Run(name, func(t *testing.T) {
+		var sealed da.Prepared
+		end, err := store.WalkCovered(parent, other, schedule, src.installed(ctx), func(p da.Prepared, _ protocol.Head) { sealed = p })
+		if err != nil || !blocked.Load() || end != head || sealed.FinalizationStartedAt.Before(sealed.CollectionStartedAt.Add(duration)) {
+			t.Fatal("blocked recheck did not seal H1 at its original deadline", end.H, blocked.Load(), err)
+		}
+		if old, err := store.Get(original.ID); err != nil || !old.PreparedAt.Equal(original.PreparedAt) {
+			t.Fatal("lost original H1-H2", err)
+		}
+	})
+
+	for _, tc := range []struct {
+		name              string
+		duration, catchUp time.Duration
+		status            int
+		restart           bool
+	}{
+		{"cross-target prefix", time.Minute, 0, http.StatusServiceUnavailable, false},
+		{"cross-target prefix after restart", time.Minute, 0, http.StatusServiceUnavailable, true},
+		{"short window", 2 * time.Second, 0, http.StatusServiceUnavailable, false},
+		{"short window retired", 2 * time.Second, 0, http.StatusGone, true},
+		{"early catch-up", 8 * time.Second, 0, http.StatusServiceUnavailable, false},
+		{"late catch-up", 8 * time.Second, 6 * time.Second, http.StatusServiceUnavailable, false},
+		{"late catch-up after restart", time.Minute, 56 * time.Second, http.StatusServiceUnavailable, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			path := t.TempDir()
 			store, original := frozenPair(t, path)
 			defer func() { _ = store.Close() }()
@@ -354,15 +411,21 @@ func TestFollowTemporaryOutage(t *testing.T) {
 				t.Fatal(err)
 			}
 			var signedReads, missing atomic.Int32
+			started := time.Now()
 			headers := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.URL.Path != "/committed/2" {
 					source.Config.Handler.ServeHTTP(w, r)
 					return
 				}
 				if r.URL.Query().Get("form") != "header" {
-					// H1 is durable before the first signed read of H2.
+					// H1 is durable before the first signed read of H2. Make
+					// the new header visible with the first 503 or 410.
+					if time.Since(started) < tc.catchUp {
+						http.NotFound(w, r)
+						return
+					}
 					signedReads.Add(1)
-					w.WriteHeader(http.StatusServiceUnavailable)
+					w.WriteHeader(tc.status)
 					return
 				}
 				if signedReads.Load() == 0 {
@@ -380,16 +443,16 @@ func TestFollowTemporaryOutage(t *testing.T) {
 			src := commitSource{url: headers.URL, schedule: schedule}
 			other := da.SettlementTarget{Instance: common.Hash{5}}
 			route := func(context.Context) (da.SettlementTarget, protocol.Head, error) { return other, parent, nil }
-			check, cancel := context.WithTimeout(ctx, 2*pollInterval)
+			check, cancel := context.WithTimeout(ctx, tc.duration+probeTimeout)
 			defer cancel()
-			if err := collectWhileCurrent(check, store, src, time.Minute, parent, other, parent, route); err != nil {
+			if err := collectWhileCurrent(check, store, src, tc.duration, parent, other, parent, route); err != nil {
 				t.Fatal(err)
 			}
 			deadline, base, err := store.SealExpiredCollection(ctx, schedule)
-			if err != nil || deadline.IsZero() || base != parent || missing.Load() == 0 || signedReads.Load() == 0 {
-				t.Fatal("did not persist the H1 prefix before proof catch-up", deadline, err)
+			if err != nil || deadline.IsZero() || base != parent || missing.Load() == 0 || signedReads.Load() != 1 {
+				t.Fatalf("missed H2 before H1 sealed: deadline=%v missing headers=%d unavailable signatures=%d err=%v", deadline, missing.Load(), signedReads.Load(), err)
 			}
-			if restart {
+			if tc.restart {
 				if err := store.Close(); err != nil {
 					t.Fatal(err)
 				}

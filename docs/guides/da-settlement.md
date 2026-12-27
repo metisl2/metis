@@ -97,6 +97,8 @@ The Builder waits for future heights and retries transient source errors. HTTP 4
 
 A second target can reuse a complete frozen Batch after the node has released its signed records. Keep the Prepared archive and its private inputs. The Builder checks the full parent Head and the installed tail header. If the original task needs repair, restore the exact missing material before retrying that task.
 
+If the node catches up by proof while the Builder waits for signatures, a 503 or 410 triggers a check of the pending frozen tail. Successful reuse preserves the original BatchID and `PreparedAt`. Restarting keeps the original collection deadline. If the Builder seals a shorter Batch first, check the next uncovered height. A longer Batch overlapping that boundary cannot supply just its suffix. Use an Archive with signed history if the node cannot provide the next Record.
+
 ### Select a frozen Batch
 
 In the second terminal, set `PREPARED` and the publisher's `Prepared` field to the Builder's listener URL.

@@ -152,36 +152,89 @@ func (s commitSource) verifyGenesis(ctx context.Context, img *genesis.Image) err
 	return nil
 }
 
-func (s commitSource) next(ctx context.Context, height uint64) ([]byte, error) {
-	_, raw, err := s.wait(ctx, height, false)
-	if errors.Is(err, prepared.ErrHistoryGone) {
-		return nil, fmt.Errorf("signed record at H%d: %w, use an Archive", height, err)
-	}
-	return raw, err
+// The collector records the first missing frozen boundary. The parent
+// watcher can also check it while a signed read is blocked.
+type collectionSource struct {
+	commitSource
+	missing atomic.Uint64
 }
 
-func (s commitSource) wait(ctx context.Context, height uint64, headerOnly bool) (protocol.Head, []byte, error) {
+var errTailInstalled = errors.New("frozen tail installed")
+
+func (s commitSource) collection() *collectionSource {
+	return &collectionSource{commitSource: s}
+}
+
+func (s *collectionSource) probe(ctx context.Context, height uint64) (protocol.Head, error) {
 	for {
-		if !headerOnly && s.capacity != nil && !s.capacity.space() {
-			select {
-			case <-ctx.Done():
-				return protocol.Head{}, nil, context.Cause(ctx)
-			case <-time.After(time.Second):
-				continue
+		head, err := s.installedHead(ctx, height)
+		// Only a future height allows a shorter collection. An outage
+		// says nothing about whether the original Batch can be reused.
+		if errors.Is(err, prepared.ErrObjectNotFound) {
+			if h := s.missing.Load(); h == 0 || height < h {
+				s.missing.Store(height)
 			}
-		}
-		head, raw, err := s.readCommit(ctx, height, headerOnly)
-		// A missing tail allows a shorter collection. An outage says
-		// nothing about the tail, and the signatures may be retired.
-		if headerOnly && errors.Is(err, prepared.ErrObjectNotFound) {
-			return protocol.Head{}, nil, nil
+			return protocol.Head{}, nil
 		}
 		if !prepared.TemporarilyUnavailable(err) {
-			return head, raw, err
+			return head, err
 		}
 		select {
 		case <-ctx.Done():
-			return protocol.Head{}, nil, context.Cause(ctx)
+			return protocol.Head{}, context.Cause(ctx)
+		case <-time.After(time.Second):
+		}
+	}
+}
+
+// A readable header only wakes the collector. The next iteration checks
+// the settlement parent and verifies the complete task and durable prefix.
+func (s *collectionSource) checkTail(ctx context.Context) error {
+	h := s.missing.Load()
+	if h == 0 {
+		return nil
+	}
+	check, cancel := context.WithTimeout(ctx, probeTimeout)
+	defer cancel()
+	_, err := s.installedHead(check, h)
+	if err == nil {
+		return errTailInstalled
+	}
+	if prepared.TemporarilyUnavailable(err) {
+		return nil
+	}
+	return err
+}
+
+func (s *collectionSource) next(ctx context.Context, height uint64) ([]byte, error) {
+	// Once retired, only retry the pending header. Without a frozen
+	// candidate this height needs a signed source from an Archive.
+	retired := false
+	for {
+		probeTail := retired
+		if !retired && (s.capacity == nil || s.capacity.space()) {
+			_, raw, err := s.read(ctx, height)
+			switch {
+			case errors.Is(err, prepared.ErrHistoryGone):
+				if s.missing.Load() == 0 {
+					return nil, fmt.Errorf("signed record at H%d: %w, use an Archive", height, err)
+				}
+				retired = true
+			case !prepared.TemporarilyUnavailable(err):
+				return raw, err
+			}
+			// Proof catch-up can turn a 404 into a 503 or 410 between
+			// parent polls. Check now, within the record's deadline.
+			probeTail = !errors.Is(err, prepared.ErrObjectNotFound)
+		}
+		if probeTail {
+			if err := s.checkTail(ctx); err != nil {
+				return nil, err
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return nil, context.Cause(ctx)
 		case <-time.After(time.Second):
 		}
 	}
@@ -473,33 +526,16 @@ func collectWhileCurrent(ctx context.Context, a *da.Archive, src commitSource, d
 	watched := make(chan struct{})
 	poll := time.NewTicker(pollInterval)
 	defer poll.Stop()
-	// A lagging source can catch up by proof alone. While a replacement
-	// waits for signatures, recheck the first missing frozen boundary.
-	var missing atomic.Uint64
+	source := src.collection()
 	current := func(ctx context.Context) (da.SettlementTarget, protocol.Head, error) {
 		next, parent, err := routeHead(ctx)
-		if h := missing.Load(); h != 0 && err == nil && next == target && parent == accepted {
-			check, cancel := context.WithTimeout(ctx, probeTimeout)
-			defer cancel()
-			if _, err = src.installedHead(check, h); err == nil {
-				err = changed
-			}
+		if err == nil && next == target && parent == accepted {
+			err = source.checkTail(ctx)
 		}
 		return next, parent, err
 	}
 	go watchParent(collecting, stop, watched, changed, target, accepted, current, poll.C)
-	// Never wait for another target's missing repair material. Only the
-	// selected target or the new collection can wait for signed inputs.
-	probe := func(ctx context.Context, height uint64) (protocol.Head, error) {
-		tail, _, err := src.wait(ctx, height, true)
-		if err == nil && tail.H == 0 {
-			if h := missing.Load(); h == 0 || height < h {
-				missing.Store(height)
-			}
-		}
-		return tail, err
-	}
-	policy := da.CollectionPolicy{Opening: src.opening, Anchor: src.anchor, Through: math.MaxUint64, MaxWait: duration, Compress: true, InstalledHead: probe}
+	policy := da.CollectionPolicy{Opening: src.opening, Anchor: src.anchor, Through: math.MaxUint64, MaxWait: duration, Compress: true, InstalledHead: source.probe}
 	// Waiting for a record, opening or UPDATE reserves no capacity. Avoid
 	// requesting more material when already paused, then recheck at admission.
 	paused := errors.New("collection paused")
@@ -509,25 +545,14 @@ func collectWhileCurrent(ctx context.Context, a *da.Archive, src commitSource, d
 		}
 		return context.Cause(collecting)
 	}
-	read := func(ctx context.Context, height uint64) ([]byte, error) {
-		raw, err := src.next(ctx, height)
-		if errors.Is(err, prepared.ErrHistoryGone) && missing.Load() != 0 {
-			// A frozen candidate needs only its header. Let the watcher
-			// retry that boundary without polling for retired signatures.
-			<-ctx.Done()
-			return nil, context.Cause(ctx)
-		}
-		return raw, err
-	}
-	_, err := a.Collect(collecting, head, target, src.schedule, policy, read)
+	_, err := a.Collect(collecting, head, target, src.schedule, policy, source.next)
 	stop(nil)
 	<-watched
-	cause := context.Cause(collecting)
-	if errors.Is(cause, changed) || errors.Is(err, paused) {
-		return nil
+	if cause := context.Cause(collecting); !errors.Is(cause, context.Canceled) {
+		err = cause
 	}
-	if cause != nil && !errors.Is(cause, context.Canceled) {
-		return cause
+	if errors.Is(err, changed) || errors.Is(err, errTailInstalled) || errors.Is(err, paused) {
+		return nil
 	}
 	return err
 }
