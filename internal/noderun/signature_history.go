@@ -300,33 +300,31 @@ func (s *service) fetchEvidenceHeight(ctx context.Context, peers p2p.EvidenceSou
 // an entirely different Manifest, even for the same authenticated record.
 func (s *service) fetchEvidenceWitness(ctx context.Context, peers p2p.EvidenceSources, view *metisnode.History, parent metisnode.ArchiveCursor, input *metisnode.EvidenceHeight) (metisnode.ArchiveCursor, error) {
 	h := input.Record.Header.Height
-	try := func(b storage.ReplayBundle, err error) (metisnode.ArchiveCursor, error) {
-		if err != nil {
-			return parent, err
+	try := func(b storage.ReplayBundle, fetchErr error) (metisnode.ArchiveCursor, bool, error) {
+		next, err := parent, fetchErr
+		if err == nil {
+			next, err = matchEvidenceBundle(ctx, view, b, &input.Record, parent)
 		}
-		next, err := matchEvidenceBundle(ctx, view, b, &input.Record, parent)
+		// Preserve a verified contradiction for the installer. Retrying
+		// another representation could otherwise hide the conflict.
 		if err == nil || errors.Is(err, l1source.ErrFinalityConflict) {
-			input.Source, input.Witness = b.Source, b.Witness
+			if fetchErr == nil {
+				input.Source, input.Witness = b.Source, b.Witness
+			}
+			return next, true, err
 		}
-		return next, err
+		canceled := ctx.Err()
+		return parent, canceled != nil, canceled
 	}
 	for _, id := range peers.Witnesses {
-		next, err := try(s.host.FetchBundle(ctx, id, h))
-		if err == nil || errors.Is(err, l1source.ErrFinalityConflict) {
+		if next, done, err := try(s.host.FetchBundle(ctx, id, h)); done {
 			return next, err
-		}
-		if ctx.Err() != nil {
-			return parent, ctx.Err()
 		}
 	}
 	for _, id := range peers.Relays {
 		for _, alternate := range []bool{false, true} {
-			next, err := try(s.host.FetchRelayedBundle(ctx, id, h, alternate))
-			if err == nil || errors.Is(err, l1source.ErrFinalityConflict) {
+			if next, done, err := try(s.host.FetchRelayedBundle(ctx, id, h, alternate)); done {
 				return next, err
-			}
-			if ctx.Err() != nil {
-				return parent, ctx.Err()
 			}
 		}
 	}
