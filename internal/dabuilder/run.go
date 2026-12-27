@@ -161,6 +161,8 @@ type collectionSource struct {
 
 var errTailInstalled = errors.New("frozen tail installed")
 
+const readRetryInterval = time.Second
+
 func (s commitSource) collection() *collectionSource {
 	return &collectionSource{commitSource: s}
 }
@@ -182,7 +184,7 @@ func (s *collectionSource) probe(ctx context.Context, height uint64) (protocol.H
 		select {
 		case <-ctx.Done():
 			return protocol.Head{}, context.Cause(ctx)
-		case <-time.After(time.Second):
+		case <-time.After(readRetryInterval):
 		}
 	}
 }
@@ -235,7 +237,7 @@ func (s *collectionSource) next(ctx context.Context, height uint64) ([]byte, err
 		select {
 		case <-ctx.Done():
 			return nil, context.Cause(ctx)
-		case <-time.After(time.Second):
+		case <-time.After(readRetryInterval):
 		}
 	}
 }
@@ -524,8 +526,6 @@ func collectWhileCurrent(ctx context.Context, a *da.Archive, src commitSource, d
 	collecting, stop := context.WithCancelCause(ctx)
 	changed := errors.New("settlement parent changed")
 	watched := make(chan struct{})
-	poll := time.NewTicker(pollInterval)
-	defer poll.Stop()
 	source := src.collection()
 	current := func(ctx context.Context) (da.SettlementTarget, protocol.Head, error) {
 		next, parent, err := routeHead(ctx)
@@ -534,7 +534,22 @@ func collectWhileCurrent(ctx context.Context, a *da.Archive, src commitSource, d
 		}
 		return next, parent, err
 	}
-	go watchParent(collecting, stop, watched, changed, target, accepted, current, poll.C)
+	deadlines := make(chan time.Time, 1)
+	go watchParent(collecting, stop, watched, changed, target, accepted, current, deadlines)
+	// Only the archive knows when the first record became durable. Its read
+	// context carries that same deadline on restart, regardless of duration.
+	var notified time.Time
+	load := func(request context.Context, h uint64) ([]byte, error) {
+		if end, ok := request.Deadline(); ok && source.missing.Load() != 0 && !end.Equal(notified) {
+			select {
+			case deadlines <- end:
+				notified = end
+			case <-request.Done():
+				return nil, context.Cause(request)
+			}
+		}
+		return source.next(request, h)
+	}
 	policy := da.CollectionPolicy{Opening: src.opening, Anchor: src.anchor, Through: math.MaxUint64, MaxWait: duration, Compress: true, InstalledHead: source.probe}
 	// Waiting for a record, opening or UPDATE reserves no capacity. Avoid
 	// requesting more material when already paused, then recheck at admission.
@@ -545,7 +560,7 @@ func collectWhileCurrent(ctx context.Context, a *da.Archive, src commitSource, d
 		}
 		return context.Cause(collecting)
 	}
-	_, err := a.Collect(collecting, head, target, src.schedule, policy, source.next)
+	_, err := a.Collect(collecting, head, target, src.schedule, policy, load)
 	stop(nil)
 	<-watched
 	if cause := context.Cause(collecting); !errors.Is(cause, context.Canceled) {
@@ -557,25 +572,53 @@ func collectWhileCurrent(ctx context.Context, a *da.Archive, src commitSource, d
 	return err
 }
 
-func watchParent(collecting context.Context, stop context.CancelCauseFunc, watched chan struct{}, changed error, target da.SettlementTarget, accepted protocol.Head, routeHead func(context.Context) (da.SettlementTarget, protocol.Head, error), ticks <-chan time.Time) {
+func watchParent(collecting context.Context, stop context.CancelCauseFunc, watched chan struct{}, changed error, target da.SettlementTarget, accepted protocol.Head, routeHead func(context.Context) (da.SettlementTarget, protocol.Head, error), deadlines <-chan time.Time) {
 	defer close(watched)
+	nextPoll := time.Now().Add(pollInterval)
+	var deadline time.Time
 	for {
 		select {
 		case <-collecting.Done():
 			return
-		case <-ticks:
-			newTarget, next, e := routeHead(collecting)
-			if prepared.TemporarilyUnavailable(e) {
-				continue
+		case deadline = <-deadlines:
+			// Leave time for reuse without postponing a parent check that
+			// is already due sooner.
+			now := time.Now()
+			if midway := now.Add(deadline.Sub(now) / 2); midway.Before(nextPoll) {
+				nextPoll = midway
 			}
-			if e != nil {
-				stop(e)
+			continue
+		case <-time.After(time.Until(nextPoll)):
+		}
+		// Keep the normal cadence on long collections. Bound retries in the
+		// last window to the same one-second cadence as signed reads.
+		check, cancel := collecting, func() {}
+		delay := pollInterval
+		if !deadline.IsZero() {
+			left := time.Until(deadline)
+			if left <= 0 {
 				return
 			}
-			if newTarget != target || next != accepted {
-				stop(changed)
-				return
-			}
+			check, cancel = context.WithDeadline(collecting, deadline)
+			delay = min(delay, max(readRetryInterval, left/2))
+		}
+		nextPoll = time.Now().Add(delay)
+		newTarget, next, err := routeHead(check)
+		expired := check.Err() != nil
+		cancel()
+		if expired {
+			return
+		}
+		if prepared.TemporarilyUnavailable(err) {
+			continue
+		}
+		if err != nil {
+			stop(err)
+			return
+		}
+		if newTarget != target || next != accepted {
+			stop(changed)
+			return
 		}
 	}
 }

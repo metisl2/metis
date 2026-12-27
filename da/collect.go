@@ -209,6 +209,11 @@ func (a *Archive) reusable(ctx context.Context, parent protocol.Head, slot []byt
 	if err != nil || !ok || p.Manifest.EndHeight > through {
 		return p, false, err
 	}
+	// A final release permanently closes this ID. A missing tail must
+	// not make the collector wait for an unusable signing witness.
+	if err := a.checkWitnessOpen(p.ID); err != nil {
+		return p, false, err
+	}
 	if policy.InstalledHead != nil {
 		tail, err := policy.InstalledHead(ctx, p.Manifest.EndHeight)
 		if err != nil || tail.H != p.Manifest.EndHeight || tail.BlockID != p.Manifest.LastBlockID {

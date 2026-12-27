@@ -955,6 +955,12 @@ func (db *unreadableFrozenBlob) Get(key []byte) ([]byte, error) {
 
 func TestPreparedHandoffAfterInterruptedSync(t *testing.T) {
 	raw, heads := mixedRecords(t)
+	collectPair := func(t *testing.T, a *Archive) error {
+		t.Helper()
+		policy := CollectionPolicy{Opening: testda.PublishedOpening, Through: 2, MaxWait: time.Minute}
+		_, err := a.Collect(t.Context(), heads[0], SettlementTarget{}, v1Schedule, policy, func(_ context.Context, h uint64) ([]byte, error) { return raw[h], nil })
+		return err
+	}
 	t.Run("live readback", func(t *testing.T) {
 		dir := t.TempDir()
 		a, err := OpenArchive(dir, false)
@@ -963,9 +969,7 @@ func TestPreparedHandoffAfterInterruptedSync(t *testing.T) {
 		}
 		failure := errors.New("Blob read failed after sync")
 		a.db = &unreadableFrozenBlob{KeyValueStore: a.db, failure: failure}
-		policy := CollectionPolicy{Opening: testda.PublishedOpening, Through: 2, MaxWait: time.Minute}
-		_, err = a.Collect(t.Context(), heads[0], SettlementTarget{}, v1Schedule, policy, func(_ context.Context, h uint64) ([]byte, error) { return raw[h], nil })
-		if !errors.Is(err, failure) {
+		if err := collectPair(t, a); !errors.Is(err, failure) {
 			t.Fatal("published without reading the synced Blob", err)
 		}
 		if err := a.Close(); err != nil {
@@ -1013,9 +1017,7 @@ func TestPreparedHandoffAfterInterruptedSync(t *testing.T) {
 				}
 				failure := errors.New("freeze sync interrupted")
 				a.db = failPreparedSync{a.db, []byte(sealingKey), failure}
-				policy := CollectionPolicy{Opening: testda.PublishedOpening, Through: 2, MaxWait: time.Minute}
-				_, err = a.Collect(t.Context(), heads[0], SettlementTarget{}, v1Schedule, policy, func(_ context.Context, h uint64) ([]byte, error) { return raw[h], nil })
-				if !errors.Is(err, failure) {
+				if err := collectPair(t, a); !errors.Is(err, failure) {
 					t.Fatal("missing freeze interruption", err)
 				}
 				data, err := a.db.Get([]byte(sealingKey))

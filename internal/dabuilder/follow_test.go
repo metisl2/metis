@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -113,6 +114,15 @@ func TestCommittedMaterialGap(t *testing.T) {
 	}
 }
 
+// Keep HTTP request handling on the same virtual clock as the collector.
+type committedTransport struct{ http.Handler }
+
+func (h committedTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	return w.Result(), nil
+}
+
 func TestFollowTemporaryOutage(t *testing.T) {
 	t.Chdir("../..")
 	var calls atomic.Int64
@@ -207,6 +217,12 @@ func TestFollowTemporaryOutage(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
 	defer cancel()
 	parent, target := rec.Open.Parent, da.SettlementTarget{Instance: common.Hash{4}}
+	pairRecord := func(_ context.Context, h uint64) ([]byte, error) {
+		if h == 1 {
+			return raw, nil
+		}
+		return os.ReadFile(filepath.Join(dir, "2.ssz"))
+	}
 	frozenPair := func(t *testing.T, path string) (*da.Archive, da.Prepared) {
 		t.Helper()
 		store, err := da.OpenArchive(path, false)
@@ -214,17 +230,60 @@ func TestFollowTemporaryOutage(t *testing.T) {
 			t.Fatal(err)
 		}
 		policy := da.CollectionPolicy{Opening: testda.PublishedOpening, Through: 2, MaxWait: time.Minute}
-		original, err := store.Collect(ctx, parent, target, schedule, policy, func(_ context.Context, h uint64) ([]byte, error) {
-			if h == 1 {
-				return raw, nil
-			}
-			return os.ReadFile(filepath.Join(dir, "2.ssz"))
-		})
+		original, err := store.Collect(ctx, parent, target, schedule, policy, pairRecord)
 		if err != nil || original.Manifest.EndHeight != 2 {
 			t.Fatal("missing original H1-H2", err)
 		}
 		return store, original
 	}
+	t.Run("released tail cannot satisfy retired H1", func(t *testing.T) {
+		store, p := frozenPair(t, t.TempDir())
+		defer func() { _ = store.Close() }()
+		// Model finalized coverage of the original task on both mounts.
+		manifests := da.SettledManifests{p.Manifest}
+		id, err := manifests.ID()
+		if err != nil {
+			t.Fatal(err)
+		}
+		finalized := protocol.FinalizedRange{ID: common.Hash{1}, BatchCommitment: id, Outbox: &protocol.OutboxCheckpoint{},
+			Head: protocol.BlockAnchor{H: 2, BlockID: p.Manifest.LastBlockID}}
+		mounts := []da.RecoveryArchive{{FailureDomain: "a", Root: t.TempDir()}, {FailureDomain: "b", Root: t.TempDir()}}
+		coverage, err := da.VerifyRecoveryPair(mounts, finalized, func(da.RecoveryArchive) (da.SettledManifests, error) { return manifests, nil })
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store.ReleasePreparedSignatures(ctx, p.ID, target, coverage, func(h uint64) (protocol.ReplayRecord, error) {
+			raw, err := pairRecord(ctx, h)
+			if err != nil {
+				return protocol.ReplayRecord{}, err
+			}
+			r, err := protocol.DecodeRecord(raw)
+			if err != nil {
+				return protocol.ReplayRecord{}, err
+			}
+			return r.ReplayInputs()
+		}); err != nil {
+			t.Fatal(err)
+		}
+		var probes atomic.Int32
+		retired := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/committed/1" && r.URL.Query().Get("form") == "" {
+				w.WriteHeader(http.StatusGone)
+				return
+			}
+			probes.Add(1)
+			http.NotFound(w, r)
+		}))
+		defer retired.Close()
+		other := da.SettlementTarget{Instance: common.Hash{5}}
+		route := func(context.Context) (da.SettlementTarget, protocol.Head, error) { return other, parent, nil }
+		check, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		err = collectWhileCurrent(check, store, commitSource{url: retired.URL, schedule: schedule}, time.Minute, parent, other, parent, route)
+		if !errors.Is(err, preparedapi.ErrHistoryGone) || !strings.Contains(err.Error(), "H1") || !strings.Contains(err.Error(), "Archive") || probes.Load() != 0 {
+			t.Fatalf("released tail caused %d probes, signed H1 returned %v", probes.Load(), err)
+		}
+	})
 	t.Run("uncommitted tail allows a shorter batch", func(t *testing.T) {
 		check, stop := context.WithTimeout(ctx, 2*time.Second)
 		defer stop()
@@ -371,24 +430,40 @@ func TestFollowTemporaryOutage(t *testing.T) {
 		}
 	})
 
+	const blocked = 0 // No response until the Builder cancels the read.
 	for _, tc := range []struct {
-		name              string
-		duration, catchUp time.Duration
-		status            int
-		restart           bool
+		name       string
+		duration   time.Duration
+		lastWindow time.Duration
+		status     int
+		restart    bool
 	}{
 		{"cross-target prefix", time.Minute, 0, http.StatusServiceUnavailable, false},
 		{"cross-target prefix after restart", time.Minute, 0, http.StatusServiceUnavailable, true},
 		{"short window", 2 * time.Second, 0, http.StatusServiceUnavailable, false},
 		{"short window retired", 2 * time.Second, 0, http.StatusGone, true},
+		{"short window blocked", 2 * time.Second, 0, blocked, false},
+		{"short window blocked after restart", 2 * time.Second, 0, blocked, true},
 		{"early catch-up", 8 * time.Second, 0, http.StatusServiceUnavailable, false},
-		{"late catch-up", 8 * time.Second, 6 * time.Second, http.StatusServiceUnavailable, false},
-		{"late catch-up after restart", time.Minute, 56 * time.Second, http.StatusServiceUnavailable, true},
+		{"late catch-up", 8 * time.Second, 2 * time.Second, http.StatusServiceUnavailable, false},
+		{"late catch-up after restart", time.Minute, 4 * time.Second, http.StatusServiceUnavailable, true},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
+		run := func(t *testing.T) {
+			ctx := t.Context()
 			path := t.TempDir()
 			store, original := frozenPair(t, path)
 			defer func() { _ = store.Close() }()
+			reopen := func() {
+				t.Helper()
+				if err := store.Close(); err != nil {
+					t.Fatal(err)
+				}
+				reopened, err := da.OpenArchive(path, false)
+				if err != nil {
+					t.Fatal(err)
+				}
+				store = reopened
+			}
 			signatures, err := store.PreparedInput(original.ID, 2, da.SignatureInput)
 			if err != nil {
 				t.Fatal(err)
@@ -411,20 +486,26 @@ func TestFollowTemporaryOutage(t *testing.T) {
 				t.Fatal(err)
 			}
 			var signedReads, missing atomic.Int32
-			started := time.Now()
-			headers := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.URL.Path != "/committed/2" {
 					source.Config.Handler.ServeHTTP(w, r)
 					return
 				}
 				if r.URL.Query().Get("form") != "header" {
-					// H1 is durable before the first signed read of H2. Make
-					// the new header visible with the first 503 or 410.
-					if time.Since(started) < tc.catchUp {
-						http.NotFound(w, r)
-						return
+					// Wait for a background 404 and a signed poll inside
+					// the last window of the persisted H1 deadline.
+					if tc.lastWindow > 0 {
+						end, ok := r.Context().Deadline()
+						if !ok || missing.Load() < 2 || time.Until(end) > tc.lastWindow {
+							http.NotFound(w, r)
+							return
+						}
 					}
 					signedReads.Add(1)
+					if tc.status == blocked {
+						<-r.Context().Done()
+						return
+					}
 					w.WriteHeader(tc.status)
 					return
 				}
@@ -438,29 +519,59 @@ func TestFollowTemporaryOutage(t *testing.T) {
 					ResultHeader    *protocol.ResultHeader
 					ExecutionHeader *types.Header
 				}{w3.Parent, &second.Header, w3.EL.Headers[0]})
-			}))
-			defer headers.Close()
-			src := commitSource{url: headers.URL, schedule: schedule}
+			})
+			src := commitSource{schedule: schedule}
+			if tc.lastWindow > 0 {
+				prior := http.DefaultClient
+				http.DefaultClient = &http.Client{Transport: committedTransport{handler}}
+				defer func() { http.DefaultClient = prior }()
+				src.url = "http://committed.test"
+			} else {
+				headers := httptest.NewServer(handler)
+				defer headers.Close()
+				src.url = headers.URL
+			}
 			other := da.SettlementTarget{Instance: common.Hash{5}}
-			route := func(context.Context) (da.SettlementTarget, protocol.Head, error) { return other, parent, nil }
+			duration := tc.duration
+			var saved, checked time.Time
+			if tc.status == blocked && tc.restart {
+				// Interrupt immediately after H1 is durable. The next process
+				// requests an hour, but must still probe inside the original 2s.
+				policy := da.CollectionPolicy{Opening: src.opening, Through: 2, MaxWait: duration}
+				_, err := store.Collect(ctx, parent, other, schedule, policy, func(ctx context.Context, h uint64) ([]byte, error) {
+					if h == 2 {
+						return nil, context.Canceled
+					}
+					return pairRecord(ctx, h)
+				})
+				if !errors.Is(err, context.Canceled) {
+					t.Fatal("interrupt H1 prefix", err)
+				}
+				saved, _, err = store.SealExpiredCollection(ctx, schedule)
+				if err != nil || saved.IsZero() {
+					t.Fatal("missing durable deadline", err)
+				}
+				reopen()
+				duration = time.Hour
+			}
+			route := func(ctx context.Context) (da.SettlementTarget, protocol.Head, error) {
+				checked, _ = ctx.Deadline()
+				return other, parent, nil
+			}
 			check, cancel := context.WithTimeout(ctx, tc.duration+probeTimeout)
 			defer cancel()
-			if err := collectWhileCurrent(check, store, src, tc.duration, parent, other, parent, route); err != nil {
+			if err := collectWhileCurrent(check, store, src, duration, parent, other, parent, route); err != nil {
 				t.Fatal(err)
 			}
 			deadline, base, err := store.SealExpiredCollection(ctx, schedule)
 			if err != nil || deadline.IsZero() || base != parent || missing.Load() == 0 || signedReads.Load() != 1 {
 				t.Fatalf("missed H2 before H1 sealed: deadline=%v missing headers=%d unavailable signatures=%d err=%v", deadline, missing.Load(), signedReads.Load(), err)
 			}
+			if tc.status == blocked && (!checked.Equal(deadline) || !saved.IsZero() && !saved.Equal(deadline)) {
+				t.Fatal("parent probe did not use the durable deadline", saved, checked, deadline)
+			}
 			if tc.restart {
-				if err := store.Close(); err != nil {
-					t.Fatal(err)
-				}
-				reopened, err := da.OpenArchive(path, false)
-				if err != nil {
-					t.Fatal(err)
-				}
-				store = reopened
+				reopen()
 			}
 			before := signedReads.Load()
 			resume, stop := context.WithTimeout(ctx, probeTimeout)
@@ -482,6 +593,13 @@ func TestFollowTemporaryOutage(t *testing.T) {
 			if got, err := store.PreparedInput(original.ID, 2, da.SignatureInput); err != nil || !bytes.Equal(got, signatures) {
 				t.Fatal("lost frozen H2 signatures", err)
 			}
+		}
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.lastWindow > 0 {
+				synctest.Test(t, run)
+				return
+			}
+			run(t)
 		})
 	}
 
@@ -584,36 +702,75 @@ func TestRoutePollingRecoversAtOriginalParent(t *testing.T) {
 	target, accepted := da.SettlementTarget{Instance: common.Hash{1}}, protocol.Head{H: 3}
 	changed := errors.New("changed")
 	for _, fatal := range []bool{false, true} {
-		ctx, stop := context.WithCancelCause(t.Context())
-		watched, ticks := make(chan struct{}), make(chan time.Time, 3)
-		for range 3 {
-			ticks <- time.Time{}
-		}
-		attempt := 0
-		bad := errors.New("invalid route identity")
-		go watchParent(ctx, stop, watched, changed, target, accepted, func(context.Context) (da.SettlementTarget, protocol.Head, error) {
-			attempt++
-			switch attempt {
-			case 1:
-				return da.SettlementTarget{}, protocol.Head{}, rpc.HTTPError{StatusCode: http.StatusServiceUnavailable}
-			case 2:
-				return target, accepted, nil
-			default:
-				if fatal {
-					return da.SettlementTarget{}, protocol.Head{}, bad
+		synctest.Test(t, func(t *testing.T) {
+			ctx, stop := context.WithCancelCause(t.Context())
+			watched := make(chan struct{})
+			attempt := 0
+			bad := errors.New("invalid route identity")
+			go watchParent(ctx, stop, watched, changed, target, accepted, func(context.Context) (da.SettlementTarget, protocol.Head, error) {
+				attempt++
+				switch attempt {
+				case 1:
+					return da.SettlementTarget{}, protocol.Head{}, rpc.HTTPError{StatusCode: http.StatusServiceUnavailable}
+				case 2:
+					return target, accepted, nil
+				default:
+					if fatal {
+						return da.SettlementTarget{}, protocol.Head{}, bad
+					}
+					return target, protocol.Head{H: 4}, nil
 				}
-				return target, protocol.Head{H: 4}, nil
+			}, nil)
+			<-watched
+			expected := changed
+			if fatal {
+				expected = bad
 			}
-		}, ticks)
-		<-watched
-		expected := changed
-		if fatal {
-			expected = bad
-		}
-		if !errors.Is(context.Cause(ctx), expected) || attempt != 3 {
-			t.Fatal(context.Cause(ctx), attempt)
-		}
-		stop(nil)
+			if !errors.Is(context.Cause(ctx), expected) || attempt != 3 {
+				t.Fatal(context.Cause(ctx), attempt)
+			}
+			stop(nil)
+		})
+	}
+}
+
+func TestParentChangeBeforeSeal(t *testing.T) {
+	for _, duration := range []time.Duration{8 * time.Second, time.Minute} {
+		t.Run(duration.String(), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, stop := context.WithCancelCause(t.Context())
+				defer stop(nil)
+				start := time.Now()
+				// Admit the first record just before a regular parent check.
+				// The deadline must never postpone an already scheduled check.
+				admission := pollInterval - time.Second
+				end := start.Add(admission + duration)
+				deadlines := make(chan time.Time, 1)
+				watched := make(chan struct{})
+				changed := errors.New("changed")
+				target, parent := da.SettlementTarget{Instance: common.Hash{1}}, protocol.Head{H: 3}
+				var polls int
+				go watchParent(ctx, stop, watched, changed, target, parent, func(check context.Context) (da.SettlementTarget, protocol.Head, error) {
+					polls++
+					if polls == 1 && time.Since(start) > pollInterval {
+						t.Error("first admission delayed the parent check", time.Since(start))
+					}
+					if deadline, ok := check.Deadline(); !ok || !deadline.Equal(end) {
+						t.Error("probe outside the collection deadline")
+					}
+					if time.Until(end) <= 2*time.Second {
+						return target, protocol.Head{H: 4}, nil
+					}
+					return target, parent, nil
+				}, deadlines)
+				<-time.After(admission)
+				deadlines <- end
+				<-watched
+				if !errors.Is(context.Cause(ctx), changed) || polls < 2 || time.Until(end) <= 0 {
+					t.Fatalf("missed late parent change after %d probes: %v", polls, context.Cause(ctx))
+				}
+			})
+		})
 	}
 }
 
