@@ -144,7 +144,7 @@ func (opts ExportOptions) target(ctx context.Context, img *genesis.Image, histor
 		return target, err
 	}
 	authority := img.SourceAuthority()
-	return da.SettlementTarget{ChainID: authority.Chain.ChainID.String(), GenesisHash: authority.Genesis, Address: evidence.Route.Address, Instance: evidence.Route.Instance}, nil
+	return da.SettlementTarget{ChainID: authority.Chain.ChainID.String(), GenesisHash: authority.Genesis, Address: evidence.Route().Address, Instance: evidence.Route().Instance}, nil
 }
 
 func matchFinalizedExport(history *metisnode.History, prefix []publication.Settlement, manifests da.SettledManifests) error {

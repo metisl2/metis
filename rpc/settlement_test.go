@@ -99,6 +99,18 @@ func TestRecoveredSettlementRPC(t *testing.T) {
 		if err := client.CallContext(t.Context(), &got, "metis_getSignedRecord", hexutil.Uint64(h)); err == nil {
 			t.Fatalf("signed record RPC fabricated a result at H%d", h)
 		}
+		control, err := producer.InstalledView().SystemCalls(t.Context(), h)
+		if err != nil || control == nil || (len(control.Calls) > 0) != (protocol.CommitResult(want.Header.Kind) == protocol.Normal) {
+			t.Fatalf("invalid signed system call control at H%d: %v", h, err)
+		}
+		wantCalls, err := json.Marshal(control)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var calls json.RawMessage
+		if err := client.CallContext(t.Context(), &calls, "metis_getSystemCalls", hexutil.Uint64(h)); err != nil || !bytes.Equal(calls, wantCalls) {
+			t.Errorf("recovered system calls differ at H%d: %v", h, err)
+		}
 	}
 
 	var view metisrpc.SettlementHeads

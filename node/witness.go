@@ -134,8 +134,9 @@ func (n *History) ArchiveCursorAt(ctx context.Context, height uint64) (ArchiveCu
 // AdvanceArchiveCursor checks the signed bundle against the authenticated parent.
 // Only execution penalties return an isolated candidate opening. The caller
 // serializes any authenticated finality conflict with installation and signing.
-func (n *History) AdvanceArchiveCursor(ctx context.Context, cur ArchiveCursor, r *protocol.Record, b storage.ReplayBundle, halt func(*l1source.History) error) (ArchiveCursor, *consensus.CandidateOpening, error) {
+func (n *History) AdvanceArchiveCursor(ctx context.Context, cur ArchiveCursor, r *protocol.Record, b storage.ReplayBundle, anchors RecoveredAnchors, halt func(*l1source.History) error) (ArchiveCursor, *consensus.CandidateOpening, error) {
 	work := n.working(&n.installedState, &replayCursor{source: n.publishedSource})
+	work.recoveredAnchors = anchors
 	return work.advanceArchiveCursor(cur, r.BuildContext().PublicationPlan, b, halt, func(round consensus.Round, headers func(ethdb.Database) core.ChainContext) (consensus.WitnessResult, error) {
 		return round.VerifyWitness(ctx, r, b.Witness, headers)
 	})
@@ -143,8 +144,10 @@ func (n *History) AdvanceArchiveCursor(ctx context.Context, cur ArchiveCursor, r
 
 // AdvanceProvenArchiveCursor consumes a canonical record under the writer
 // after authenticating the archive's proof or finalized manifest.
-func (n *Node) AdvanceProvenArchiveCursor(ctx context.Context, cur ArchiveCursor, r *protocol.ReplayRecord, b storage.ReplayBundle) (ArchiveCursor, *consensus.CandidateOpening, error) {
-	return n.working().advanceArchiveCursor(cur, r.BuildContext().PublicationPlan, b, n.haltSource, func(round consensus.Round, headers func(ethdb.Database) core.ChainContext) (consensus.WitnessResult, error) {
+func (n *Node) AdvanceProvenArchiveCursor(ctx context.Context, cur ArchiveCursor, r *protocol.ReplayRecord, b storage.ReplayBundle, anchors RecoveredAnchors) (ArchiveCursor, *consensus.CandidateOpening, error) {
+	work := n.working()
+	work.recoveredAnchors = anchors
+	return work.advanceArchiveCursor(cur, r.BuildContext().PublicationPlan, b, n.haltSource, func(round consensus.Round, headers func(ethdb.Database) core.ChainContext) (consensus.WitnessResult, error) {
 		return round.ReplayProofWitness(ctx, r, b.Witness, headers)
 	})
 }

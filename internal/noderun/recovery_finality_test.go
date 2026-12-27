@@ -236,7 +236,7 @@ func TestRecoveredFinalityHalt(t *testing.T) {
 				registered = reserveValidatorRoute(t, s, fixture)
 				fork = incomplete
 				err = s.withWriter(func(chainWriter) error {
-					_, err := s.replayInstalledWitness(ctx, s.node.GenesisArchiveCursor(), &record, storage.ReplayBundle{Source: raw})
+					_, err := s.replayInstalledWitness(ctx, s.node.GenesisArchiveCursor(), &record, storage.ReplayBundle{Source: raw}, nil)
 					return err
 				})
 			case "restore", "incomplete", "older":
@@ -442,7 +442,7 @@ func TestArchiveFinalityHalt(t *testing.T) {
 			t.Fatal(err)
 		}
 		check := func() error {
-			_, err := s.replaySignedArchiveHeight(ctx, view, base, view.GenesisArchiveCursor(), b)
+			_, err := s.replaySignedArchiveHeight(ctx, view, base, view.GenesisArchiveCursor(), b, nil)
 			return err
 		}
 		if err := check(); err != nil {

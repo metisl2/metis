@@ -208,6 +208,6 @@ func (n *View) SystemCalls(ctx context.Context, height uint64) (*execution.Syste
 	if protocol.CommitResult(r.Header.Kind) != protocol.Normal {
 		return result, nil
 	}
-	result.Calls, err = n.backend.ReplaySystemCalls(ctx, &r)
+	result.Calls, err = n.backend.ReplaySystemCalls(ctx, height)
 	return result, err
 }

@@ -15,7 +15,7 @@ func CompactSourceHistory(db ethdb.Compacter, start, end uint64) error {
 	if err := db.Compact(ArchiveSourceKey(start), append(ArchiveSourceKey(end), 0)); err != nil {
 		return err
 	}
-	for _, prefix := range []string{replaySourcePrefix, sourceWitnessPrefix, sourceRefPrefix, proposalSourcePrefix, publishedSourcePrefix} {
+	for _, prefix := range []string{replaySourcePrefix, sourceWitnessPrefix, sourceRefPrefix, sourceOwnerPrefix, proposalSourcePrefix, publishedSourcePrefix} {
 		limit := []byte(prefix)
 		limit[len(limit)-1]++ // All prefixes end with '/'.
 		if err := db.Compact([]byte(prefix), limit); err != nil {
@@ -53,7 +53,7 @@ func ReleaseSourceHistory(ctx context.Context, db ethdb.KeyValueStore, rows ethd
 		return out, nil
 	}
 	objects := make(map[string]*sourceObject)
-	unlink := make(map[uint64]bool)
+	unlink := make(map[uint64][]byte)
 	for _, use := range uses {
 		if err := ctx.Err(); err != nil {
 			return out, err
@@ -65,7 +65,10 @@ func ReleaseSourceHistory(ctx context.Context, db ethdb.KeyValueStore, rows ethd
 	if err := checkSourceOwners(ctx, db, objects, unlink, live); err != nil {
 		return out, err
 	}
-	for h := range unlink {
+	for h, owner := range unlink {
+		if err := rows.Delete(owner); err != nil {
+			return out, err
+		}
 		if err := rows.Delete(ArchiveSourceKey(h)); err != nil {
 			return out, err
 		}
@@ -82,19 +85,23 @@ func ReleaseSourceHistory(ctx context.Context, db ethdb.KeyValueStore, rows ethd
 	return out, nil
 }
 
-func collectSourceUse(db ethdb.KeyValueReader, objects map[string]*sourceObject, unlink map[uint64]bool, use SourceUse, preserve bool) error {
+func collectSourceUse(db ethdb.KeyValueReader, objects map[string]*sourceObject, unlink map[uint64][]byte, use SourceUse, preserve bool) error {
 	if !use.Deferred {
 		key := ReplaySourceKey(use.Parent, use.Plan)
 		ref, err := db.Get(ArchiveSourceKey(use.Height))
 		if err != nil || !bytes.Equal(ref, key) {
 			return errors.Join(err, errors.New("installed history reference changed"))
 		}
+		owner := sourceOwnerKey(use.Height, use.Parent, use.Plan)
+		if ok, err := db.Has(owner); err != nil || !ok {
+			return errors.Join(err, errors.New("missing installed history owner"))
+		}
 		if !preserve {
-			unlink[use.Height] = true
+			unlink[use.Height] = owner
 		}
 		objects[string(key)] = &sourceObject{use: use, held: preserve}
 	}
-	ref, err := readOptional(db, sourceKey(sourceRefPrefix, use.Parent, use.Plan))
+	ref, err := readOptional(db, sourceRefKey(use.Parent, use.Plan))
 	if err != nil {
 		return err
 	}
@@ -123,12 +130,26 @@ func collectSourceUse(db ethdb.KeyValueReader, objects map[string]*sourceObject,
 	return nil
 }
 
-// Discover all owners in two scans, independent of the number of retries.
-// The proposal locator matters only for the currently published parent.
-// A later height will naturally revisit a proof held by another record.
-func checkSourceOwners(ctx context.Context, db ethdb.KeyValueStore, objects map[string]*sourceObject, unlink map[uint64]bool, live common.Hash) error {
-	staged := make(map[string]*sourceObject)
-	refs := db.NewIterator([]byte(sourceRefPrefix), nil)
+// A proof can be carried across parents and reused by several heights.
+// Inspect every link of the affected Plans, including links outside this batch.
+func checkSourceOwners(ctx context.Context, db ethdb.KeyValueStore, objects map[string]*sourceObject, unlink map[uint64][]byte, live common.Hash) error {
+	seen := make(map[common.Hash]bool)
+	for _, obj := range objects {
+		plan := obj.use.Plan
+		if !seen[plan] {
+			if err := checkPlanOwners(ctx, db, objects, unlink, live, plan); err != nil {
+				return err
+			}
+			seen[plan] = true
+		}
+	}
+	return nil
+}
+
+func checkPlanOwners(ctx context.Context, db ethdb.KeyValueStore, objects map[string]*sourceObject, unlink map[uint64][]byte, live, plan common.Hash) error {
+	staged := make(map[common.Hash]*sourceObject)
+	prefix := append([]byte(sourceRefPrefix), plan[:]...)
+	refs := db.NewIterator(prefix, nil)
 	defer refs.Release()
 	for refs.Next() {
 		if err := ctx.Err(); err != nil {
@@ -139,17 +160,17 @@ func checkSourceOwners(ctx context.Context, db ethdb.KeyValueStore, objects map[
 			continue
 		}
 		k := refs.Key()
-		if len(k) != len(sourceRefPrefix)+2*common.HashLength || !bytes.HasSuffix(k, o.use.Plan[:]) || !bytes.HasPrefix(refs.Value(), []byte(sourceWitnessPrefix)) {
+		if len(k) != len(prefix)+common.HashLength || !bytes.HasPrefix(refs.Value(), []byte(sourceWitnessPrefix)) {
 			return errors.New("invalid shared source reference")
 		}
-		parent := common.Hash(k[len(sourceRefPrefix):])
-		staged[string(ReplaySourceKey(parent, o.use.Plan))] = o
+		parent := common.Hash(k[len(prefix):])
+		staged[parent] = o
 		o.links = append(o.links, bytes.Clone(k))
 		proposal, ok, err := LatestObservedSource(db, parent)
 		if err != nil {
 			return err
 		}
-		if ok && proposal == o.use.Plan {
+		if ok && proposal == plan {
 			o.links = append(o.links, observedSourceKey(parent))
 			o.active = o.active || parent == live
 		}
@@ -157,22 +178,30 @@ func checkSourceOwners(ctx context.Context, db ethdb.KeyValueStore, objects map[
 	if err := refs.Error(); err != nil {
 		return err
 	}
-	owners := db.NewIterator([]byte(recordSourcePrefix), nil)
+	prefix = append([]byte(sourceOwnerPrefix), plan[:]...)
+	owners := db.NewIterator(prefix, nil)
 	defer owners.Release()
 	for owners.Next() {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if len(owners.Key()) != len(recordSourcePrefix)+8 {
-			return errors.New("invalid installed source height")
+		k := owners.Key()
+		if len(k) != len(prefix)+common.HashLength+8 {
+			return errors.New("invalid installed source owner")
 		}
-		if unlink[binary.BigEndian.Uint64(owners.Key()[len(recordSourcePrefix):])] {
+		h := binary.BigEndian.Uint64(k[len(k)-8:])
+		if bytes.Equal(unlink[h], k) {
 			continue
 		}
-		if o := objects[string(owners.Value())]; o != nil {
+		parent := common.Hash(k[len(prefix) : len(k)-8])
+		key := ReplaySourceKey(parent, plan)
+		if ref, err := db.Get(ArchiveSourceKey(h)); err != nil || !bytes.Equal(ref, key) {
+			return errors.Join(err, errors.New("inconsistent installed source owner"))
+		}
+		if o := objects[string(key)]; o != nil {
 			o.held = true
 		}
-		if o := staged[string(owners.Value())]; o != nil {
+		if o := staged[parent]; o != nil {
 			o.held = true
 		}
 	}

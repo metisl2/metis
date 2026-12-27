@@ -28,7 +28,7 @@ import (
 
 // Restore the H2 CL-only boundary using only a verified publication prefix
 // and one mount's own carrier. The H5 finality proof also covers H1-H2.
-func recoveredSigningPrefix(t *testing.T, fixture string) (*service, []publication.Settlement, []da.RecoveryArchive) {
+func restoreFirstSettlement(t *testing.T, fixture string) (*service, []publication.Settlement, []da.RecoveryArchive) {
 	t.Helper()
 	ctx := t.Context()
 	source := filepath.Join(fixture, "source")
@@ -43,9 +43,39 @@ func recoveredSigningPrefix(t *testing.T, fixture string) (*service, []publicati
 	}
 	pair := testsettlement.ArchivePair(t, fixture, batches)
 	evidence, err := recoveryarchive.RestoreSettlement(ctx, s.image, pair[0].Root, s.node, batches[0])
-	if err != nil || evidence == nil || evidence.Index.AcceptedID != tail.AcceptedID {
+	if err != nil || evidence == nil || evidence.Target() != tail.AcceptedID {
 		t.Fatal("missing independently verified H2 prefix", err)
 	}
+	return s, batches, pair
+}
+
+// Replay both intervals on one uninterrupted mount. A restart in between
+// would legitimately require a second authentication of the installed proof.
+func TestRecoveredPublicationPrefix(t *testing.T) {
+	fixture := os.Getenv("METIS_RETENTION_FIXTURE")
+	if fixture == "" {
+		t.Skip("requires the archived two-range settlement fixture")
+	}
+	s, ranges, pair := restoreFirstSettlement(t, fixture)
+	first, err := ranges[0].Recovery()
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := recoveryarchive.RestoreSettlement(t.Context(), s.image, pair[0].Root, s.node, ranges[1])
+	if err != nil || !first.SameProof(second) || second.Target() != ranges[1].AcceptedID {
+		t.Fatal("lost the common authenticated prefix", err)
+	}
+	head := s.node.Head()
+	box, err := s.node.InstalledOutbox(head)
+	if err != nil || head.Anchor(box) != ranges[1].Accepted.StateAnchor {
+		t.Fatal("wrong terminal state or Outbox", err)
+	}
+}
+
+func recoveredSigningPrefix(t *testing.T, fixture string) (*service, []publication.Settlement, []da.RecoveryArchive) {
+	t.Helper()
+	s, batches, pair := restoreFirstSettlement(t, fixture)
+	source := filepath.Join(fixture, "source")
 	before, sourceStatus := s.node.Head(), s.node.SourceStatus()
 	if err := s.node.Close(); err != nil {
 		t.Fatal(err)
@@ -274,6 +304,12 @@ func checkRecoveredSigningRows(t *testing.T, s *service, facts []protocol.Finali
 		}
 	}
 	proof := append([]byte("history-evidence/"), facts[1].ID[:]...)
+	pages := db.NewIterator([]byte("history-evidence-part/"), nil)
+	if !pages.Next() {
+		t.Fatal("missing publication pages", pages.Error())
+	}
+	page := bytes.Clone(pages.Key())
+	pages.Release()
 	var firstLink, firstInput, secondInputKey, locator []byte
 	for h := uint64(1); h <= 2; h++ {
 		ref, err := db.Get(binary.BigEndian.AppendUint64([]byte("history-replay/"), h))
@@ -315,6 +351,8 @@ func checkRecoveredSigningRows(t *testing.T, s *service, facts []protocol.Finali
 	}{
 		{"missing proof", "restore height 1", proof, nil},
 		{"corrupt proof", "restore height 1", proof, []byte("{")},
+		{"missing shared page", "restore height 1", page, nil},
+		{"substituted shared page", "publication evidence page checksum mismatch", page, []byte("{}")},
 		{"missing H2 link", "restore height 2", link, nil},
 		{"H1 link at H2", "restore height 2", link, firstLink},
 		{"wrong CL-only preimage", "restore height 2", secondInputKey, firstInput},

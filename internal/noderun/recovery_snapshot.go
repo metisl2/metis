@@ -180,7 +180,7 @@ func (s *service) restoreArchiveHeight(ctx context.Context, reader *archiveReade
 		// conflicts on the live node before advancing the disposable store.
 		view := s.node.History()
 		base, _ := view.SnapshotHead()
-		next, err := s.replaySignedArchiveHeight(ctx, view, base, n.CurrentArchiveCursor(), bundle)
+		next, err := s.replaySignedArchiveHeight(ctx, view, base, n.CurrentArchiveCursor(), bundle, nil)
 		if err != nil {
 			return err
 		}

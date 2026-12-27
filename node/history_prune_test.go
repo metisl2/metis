@@ -182,7 +182,7 @@ func TestReplayEndpointBinding(t *testing.T) {
 		t.Fatal(err)
 	}
 	rows := n.cl.NewBatch()
-	_, err := n.historyUses(t.Context(), rows, nil, HistoryProgress{}, HistoryArchiveReceipt{StartHeight: 1, EndHeight: 5})
+	_, err := n.historyUses(t.Context(), n.fork(), rows, nil, HistoryProgress{}, HistoryArchiveReceipt{StartHeight: 1, EndHeight: 5})
 	rows.Close()
 	if err == nil || errors.Is(err, l1source.ErrFinalityConflict) || n.Halted() {
 		t.Fatal("misdirected locator did not block local reclamation", err)
@@ -399,7 +399,7 @@ func checkRetryInterval(t *testing.T, n *Node, child l1source.Anchor, proofs []*
 	}
 	rows := n.cl.NewBatch()
 	defer rows.Close()
-	uses, err := n.historyUses(t.Context(), rows, nil, HistoryProgress{}, HistoryArchiveReceipt{StartHeight: 1, EndHeight: n.Head().H, Preserved: true})
+	uses, err := n.historyUses(t.Context(), n.fork(), rows, nil, HistoryProgress{}, HistoryArchiveReceipt{StartHeight: 1, EndHeight: n.Head().H, Preserved: true})
 	if err != nil || len(uses) != len(proofs) || uses[0].Plan == uses[1].Plan {
 		t.Fatal("missing distinct installed UPDATEs", uses, err)
 	}
@@ -453,7 +453,7 @@ func TestReleasedReplayCoverage(t *testing.T) {
 	conflict.Execution[0] ^= 1
 	rows := n.cl.NewBatch()
 	defer rows.Close()
-	uses, err := n.historyUses(t.Context(), rows, nil, HistoryProgress{}, HistoryArchiveReceipt{StartHeight: 1, EndHeight: 5, Preserved: true})
+	uses, err := n.historyUses(t.Context(), n.fork(), rows, nil, HistoryProgress{}, HistoryArchiveReceipt{StartHeight: 1, EndHeight: 5, Preserved: true})
 	if err != nil || len(uses) != 4 {
 		t.Fatal("original UPDATE facts", uses, err)
 	}
@@ -598,9 +598,11 @@ func TestHistoryReleaseRepairAndAudit(t *testing.T) {
 	}
 	rows := n.cl.NewBatch()
 	defer rows.Close()
-	open := func(raw []byte) error {
+	open := func(raw []byte, preserve bool) error {
 		rows.Reset()
-		_, err := n.historyUse(t.Context(), n.fork(), rows, 2, map[common.Hash][]byte{plan: raw}, false, false)
+		work := n.fork()
+		work.recoveredAnchors = RecoveredAnchors{plan: raw}
+		_, err := n.historyUse(t.Context(), work, rows, 2, preserve, false)
 		return err
 	}
 	bad := bytes.Clone(input)
@@ -608,16 +610,19 @@ func TestHistoryReleaseRepairAndAudit(t *testing.T) {
 	if err := n.cl.Put(key, bad); err != nil {
 		t.Fatal(err)
 	}
-	if err := open(input); err == nil {
+	if err := open(input, false); err == nil {
 		t.Fatal("local mismatch was silently replaced")
 	}
 	if err := n.cl.Delete(key); err != nil {
 		t.Fatal(err)
 	}
-	if err := open(bad); err == nil {
+	if err := open(bad, false); err == nil {
 		t.Fatal("unauthenticated candidate staged")
 	}
-	if err := open(input); err != nil {
+	if err := open(input, true); err != nil {
+		t.Fatal("native History check did not use staged preimage", err)
+	}
+	if err := open(input, false); err != nil {
 		t.Fatal(err)
 	}
 	if found, err := n.cl.Has(key); err != nil || found {
@@ -695,7 +700,7 @@ func TestNativeHistoryDefersEarlierCandidate(t *testing.T) {
 	// retries and must all survive, even if the previous proposal expires.
 	prior := HistoryProgress{Genesis: n.image.Commitments.GenesisBlockID, Through: 1, Deferred: []uint64{1}, Released: 1, Bytes: 80}
 	r := HistoryArchiveReceipt{StartHeight: 2, EndHeight: 4, Window: 1, AcceptedID: common.Hash{1}, BatchCommitment: common.Hash{2}, Preserved: true}
-	uses, err := n.historyUses(t.Context(), rows, nil, prior, r)
+	uses, err := n.historyUses(t.Context(), n.fork(), rows, nil, prior, r)
 	if err != nil || len(uses) != 3 || uses[0].Height != 2 {
 		t.Fatal("native-only interval revisited an earlier proposal", uses, err)
 	}

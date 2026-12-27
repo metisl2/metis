@@ -273,11 +273,11 @@ func TestMixedPublicHistory(t *testing.T) {
 	mirror.history.ServeSignatureEvidence(func(uint64) (*protocol.ProofArtifact, error) {
 		return nil, errors.New("interrupt archive proof")
 	}, history.EvidenceCoverage)
-	if _, err := local.replayArchive(ctx, mirror.host.ID(), local.node.History().GenesisArchiveCursor(), 2); !errors.Is(err, errArchiveUnavailable) || !p2p.HistoryInterrupted(err) {
+	if _, err := local.replayArchive(ctx, mirror.host.ID(), local.node.History().GenesisArchiveCursor(), 2, nil); !errors.Is(err, errArchiveUnavailable) || !p2p.HistoryInterrupted(err) {
 		t.Fatalf("interrupted archive proof: %v", err)
 	}
 	mirror.history.ServeSignatureEvidence(history.SignatureEvidence, history.EvidenceCoverage)
-	cursor, err := local.replayArchive(ctx, mirror.host.ID(), local.node.History().GenesisArchiveCursor(), 2)
+	cursor, err := local.replayArchive(ctx, mirror.host.ID(), local.node.History().GenesisArchiveCursor(), 2, nil)
 	if err != nil || cursor.Head != mirror.node.Head() {
 		t.Fatal("proof-only witness archive", err)
 	}

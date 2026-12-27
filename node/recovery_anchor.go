@@ -11,7 +11,6 @@ import (
 	"github.com/ethereum/go-ethereum/ethdb"
 
 	"github.com/metisl2/metis/consensus"
-	"github.com/metisl2/metis/da"
 	"github.com/metisl2/metis/internal/publication"
 	"github.com/metisl2/metis/l1source"
 	"github.com/metisl2/metis/protocol"
@@ -114,7 +113,7 @@ type recoveredRange struct {
 	start, end uint64
 	anchor     protocol.StateAnchor
 	daHistory  bool
-	verified   map[common.Hash]publication.Settlement
+	verified   *publication.Evidence
 }
 
 func recoveredRangeKey(id common.Hash) []byte { return append([]byte("history-evidence/"), id[:]...) }
@@ -122,39 +121,44 @@ func recoveredHeightKey(h uint64) []byte {
 	return binary.BigEndian.AppendUint64([]byte("history-replay/"), h)
 }
 
-func (n *workingState) recoveryScope(ctx context.Context, evidence *publication.Evidence, id common.Hash, installed bool) (recoveredRange, error) {
-	if evidence == nil || id == (common.Hash{}) {
-		return recoveredRange{}, errors.New("missing finalized recovery evidence")
-	}
-	verified, err := evidence.Verify(ctx, n.image)
-	if err != nil {
-		return recoveredRange{}, err
-	}
-	return n.scopeForRange(verified, evidence.Index.AcceptedID, id, installed)
+// A proof target can cover multiple Accepted intervals. Bind each replay
+// to both its own interval and the publication that authenticated it.
+type recoveredLink struct {
+	id, digest, target common.Hash
 }
 
-func (n *workingState) scopeForRange(verified map[common.Hash]publication.Settlement, target, id common.Hash, installed bool) (recoveredRange, error) {
-	s, ok := verified[id]
-	if !ok || s.AcceptedID != id || len(s.Batches) == 0 {
-		return recoveredRange{}, errors.New("unverified history evidence")
+func (l recoveredLink) encode() []byte {
+	return bytes.Join([][]byte{l.id[:], l.digest[:], l.target[:]}, nil)
+}
+
+func readRecoveredLink(db ethdb.KeyValueReader, h uint64) (recoveredLink, error) {
+	raw, err := db.Get(recoveredHeightKey(h))
+	if err != nil || len(raw) != 3*common.HashLength {
+		return recoveredLink{}, errors.Join(err, errors.New("invalid recovered height reference"))
 	}
-	recovery, err := s.Recovery()
+	return recoveredLink{
+		id:     common.Hash(raw[:common.HashLength]),
+		digest: common.Hash(raw[common.HashLength : 2*common.HashLength]),
+		target: common.Hash(raw[2*common.HashLength:]),
+	}, nil
+}
+
+func (n *workingState) recoveryScope(evidence *publication.Evidence, id common.Hash, installed bool) (recoveredRange, error) {
+	interval, err := evidence.Interval(n.image, id)
 	if err != nil {
 		return recoveredRange{}, err
 	}
-	first := s.Batches[0].Manifest
-	last := s.Batches[len(s.Batches)-1].Manifest
+	m := interval.Manifests
 	if installed {
-		cert := &finalizedRangeEvidence{Manifests: make(da.SettledManifests, len(s.Batches))}
-		for i, b := range s.Batches {
-			cert.Manifests[i] = b.Manifest
-		}
-		j := finalizedJournal(cert.Manifests, n.image.Schedule)
-		if err := n.checkReplayBindings(j, cert); err != nil {
+		j := finalizedJournal(m, n.image.Schedule)
+		if err := n.checkReplayBindings(j, &finalizedRangeEvidence{Manifests: m}); err != nil {
 			return recoveredRange{}, err
 		}
 	}
-	return recoveredRange{id: id, target: target, start: first.StartHeight, end: last.EndHeight, anchor: s.Accepted.StateAnchor, daHistory: recovery != nil}, nil
+	return recoveredRange{
+		id: id, target: evidence.Target(), start: m.First().StartHeight, end: m.Last().EndHeight,
+		anchor: interval.Accepted.StateAnchor, daHistory: interval.DAHistory, verified: evidence,
+	}, nil
 }
 
 type recoveryAction uint8
@@ -166,8 +170,8 @@ const (
 
 // Store one replayable finality proof and height-to-record associations in
 // the same commit. Native signature and source references remain independent.
-func (n *Node) stageRecoveredRange(ctx context.Context, rows ethdb.KeyValueWriter, evidence *publication.Evidence, id common.Hash, action recoveryAction) error {
-	scope, err := n.working().recoveryScope(ctx, evidence, id, true)
+func (n *Node) stageRecoveredRange(ctx context.Context, rows ethdb.KeyValueWriter, evidence *publication.Evidence, id common.Hash, descriptor []byte, action recoveryAction) error {
+	scope, err := n.working().recoveryScope(evidence, id, true)
 	if err != nil {
 		return err
 	}
@@ -177,15 +181,16 @@ func (n *Node) stageRecoveredRange(ctx context.Context, rows ethdb.KeyValueWrite
 	if _, match, err := n.History().MatchAnchor(scope.anchor); err != nil || match != AnchorMatched {
 		return errors.Join(err, errors.New("recovery evidence differs from installed Accepted anchor"))
 	}
-	raw, err := json.Marshal(evidence)
-	if err != nil {
+	if err := evidence.CheckPolicy(id); err != nil {
 		return err
 	}
 	// A later checkpoint may replace a prior proof for the same range.
 	// Discard only this writer's cache. An aborted batch can reopen the old one.
 	n.historyEvidence = recoveredRange{}
-	if err = rows.Put(recoveredRangeKey(scope.target), raw); err != nil {
-		return err
+	if descriptor != nil {
+		if err = rows.Put(recoveredRangeKey(scope.target), descriptor); err != nil {
+			return err
+		}
 	}
 	for h := scope.start; ; h++ {
 		if err = ctx.Err(); err != nil {
@@ -195,7 +200,8 @@ func (n *Node) stageRecoveredRange(ctx context.Context, rows ethdb.KeyValueWrite
 		if err != nil {
 			return err
 		}
-		if err = rows.Put(recoveredHeightKey(h), append(append(id[:], digest[:]...), scope.target[:]...)); err != nil {
+		link := recoveredLink{id, digest, scope.target}
+		if err = rows.Put(recoveredHeightKey(h), link.encode()); err != nil {
 			return err
 		}
 		if h == scope.end {
@@ -211,39 +217,50 @@ func (n *Node) BindRecoveredRange(ctx context.Context, evidence *publication.Evi
 	if n.halted {
 		return consensus.ErrSafetyHalt
 	}
+	var descriptor []byte
+	if !evidence.SameProof(n.boundEvidence) {
+		var err error
+		descriptor, err = evidence.Stage(ctx, n.cl)
+		if err != nil {
+			return err
+		}
+	}
 	rows := n.cl.NewBatch()
 	defer rows.Close()
-	if err := n.stageRecoveredRange(ctx, rows, evidence, id, bindOfflineReplay); err != nil {
+	if err := n.stageRecoveredRange(ctx, rows, evidence, id, descriptor, bindOfflineReplay); err != nil {
 		return err
 	}
 	if err := rows.Write(); err != nil {
 		return err
 	}
+	if err := n.cl.SyncKeyValue(); err != nil {
+		return err
+	}
 	n.pendingRecovery = recoveredRange{}
-	return n.cl.SyncKeyValue()
+	n.boundEvidence = nil
+	if id != evidence.Target() {
+		bound := *evidence
+		n.boundEvidence = &bound
+	}
+	return nil
 }
 
-func (n *workingState) reopenPublication(ctx context.Context, target common.Hash) (map[common.Hash]publication.Settlement, error) {
-	verified := n.historyEvidence.verified
-	if verified == nil || n.historyEvidence.target != target {
-		raw, err := n.cl.Get(recoveredRangeKey(target))
-		if err != nil {
-			return nil, err
-		}
-		var evidence publication.Evidence
-		if err = json.Unmarshal(raw, &evidence); err != nil {
-			return nil, err
-		}
-		if evidence.Index.AcceptedID != target {
-			return nil, errors.New("wrong recovery finality reference")
-		}
-		verified, err = evidence.Verify(ctx, n.image)
-		if err != nil {
-			return nil, err
-		}
+func (n *workingState) reopenPublication(ctx context.Context, target common.Hash) (*publication.Evidence, error) {
+	if n.historyEvidence.verified != nil && n.historyEvidence.target == target {
+		return n.historyEvidence.verified, nil
 	}
-
-	return verified, nil
+	raw, err := n.cl.Get(recoveredRangeKey(target))
+	if err != nil {
+		return nil, err
+	}
+	if n.priorPublications != nil {
+		prior, ok := n.priorPublications[target]
+		if !ok || !bytes.Equal(raw, prior.descriptor) {
+			return nil, errors.New("installed publication changed during history maintenance")
+		}
+		return prior.proof, nil
+	}
+	return publication.Reopen(ctx, n.image, n.cl, raw, target)
 }
 
 func (n *workingState) recoveredHeight(ctx context.Context, h uint64, digest common.Hash) (*recoveredRange, error) {
@@ -258,12 +275,11 @@ func (n *workingState) recoveredHeight(ctx context.Context, h uint64, digest com
 		}
 		return nil, err
 	}
-	ref, err := n.cl.Get(key)
-	if err != nil || len(ref) != 3*common.HashLength || !bytes.Equal(ref[common.HashLength:2*common.HashLength], digest[:]) {
+	ref, err := readRecoveredLink(n.cl, h)
+	if err != nil || ref.digest != digest {
 		return nil, errors.Join(err, errors.New("history evidence differs from installed record"))
 	}
-	id := common.Hash(ref[:common.HashLength])
-	target := common.Hash(ref[2*common.HashLength:])
+	id, target := ref.id, ref.target
 	if active && (id != n.historyEvidence.id || target != n.historyEvidence.target) {
 		return nil, errors.New("inconsistent History recovery interval")
 	}
@@ -272,7 +288,12 @@ func (n *workingState) recoveredHeight(ctx context.Context, h uint64, digest com
 		if err != nil {
 			return nil, err
 		}
-		scope, err := n.scopeForRange(verified, target, id, true)
+		if n.priorPublications != nil {
+			if err := verified.CheckPolicy(id); err != nil {
+				return nil, err
+			}
+		}
+		scope, err := n.recoveryScope(verified, id, true)
 		if err != nil {
 			return nil, err
 		}
@@ -280,15 +301,15 @@ func (n *workingState) recoveredHeight(ctx context.Context, h uint64, digest com
 		// must still exist, even if a supplemental native proof allowed the
 		// preceding transition to replay without opening this range.
 		if h > scope.start {
-			first, err := n.cl.Get(recoveredHeightKey(scope.start))
-			if err != nil || len(first) != 3*common.HashLength || common.Hash(first[:common.HashLength]) != id || common.Hash(first[2*common.HashLength:]) != target {
+			first, err := readRecoveredLink(n.cl, scope.start)
+			if err != nil || first.id != id || first.target != target {
 				return nil, errors.Join(err, errors.New("incomplete History recovery interval"))
 			}
 		}
 		// A target can cover preceding ranges. Drop the prefix as soon
 		// as this cursor reaches the target's own settlement.
-		if id != target {
-			scope.verified = verified
+		if id == target {
+			scope.verified = nil
 		}
 		n.historyEvidence = scope
 	}
@@ -305,8 +326,8 @@ func (n *Node) ApplyRecoveredReplay(ctx context.Context, r *protocol.ReplayRecor
 	if err := n.checkReplayWorkspace(r); err != nil {
 		return err
 	}
-	if n.pendingRecovery.id != id || n.pendingRecovery.start == 0 {
-		scope, err := n.working().recoveryScope(ctx, evidence, id, false)
+	if n.pendingRecovery.id != id || !evidence.SameProof(n.pendingRecovery.verified) {
+		scope, err := n.working().recoveryScope(evidence, id, false)
 		if err != nil {
 			return err
 		}
@@ -315,7 +336,7 @@ func (n *Node) ApplyRecoveredReplay(ctx context.Context, r *protocol.ReplayRecor
 		}
 		n.pendingRecovery = scope
 	}
-	if evidence == nil || r.Header.Height < n.pendingRecovery.start || r.Header.Height > n.pendingRecovery.end {
+	if r.Header.Height < n.pendingRecovery.start || r.Header.Height > n.pendingRecovery.end {
 		return errors.New("UPDATE outside authenticated recovery interval")
 	}
 	next, err := n.working().verifyRecovered(ctx, r, nil, raw)

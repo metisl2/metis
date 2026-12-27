@@ -32,6 +32,7 @@ import (
 	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/execution"
 	"github.com/metisl2/metis/genesis"
+	"github.com/metisl2/metis/internal/publication"
 	"github.com/metisl2/metis/internal/telemetry"
 	"github.com/metisl2/metis/l1source"
 	"github.com/metisl2/metis/protocol"
@@ -109,6 +110,10 @@ type replayCursor struct {
 // compact history or prepare a state rotation. The archive check can still
 // retain evidence of an authenticated conflict.
 type workingState struct {
+	// Only a private archive audit or retention batch may fill missing inputs.
+	recoveredAnchors RecoveredAnchors
+	// Set only for the commit phase of History retention.
+	priorPublications        map[common.Hash]priorPublication
 	historyBase              *installedBase
 	installedOutbox          func(protocol.Head) (protocol.OutboxCheckpoint, error)
 	installedPublicationRoot func(protocol.Head) (common.Hash, error)
@@ -139,6 +144,7 @@ func (n *History) working(state *installedState, cursor *replayCursor) *workingS
 // Only the installer pairs a mutable cursor with the writable databases.
 type installer struct {
 	pendingRecovery recoveredRange
+	boundEvidence   *publication.Evidence
 	installedView
 	replayCursor
 	l1Archive *l1source.Archive

@@ -175,7 +175,7 @@ func TestReplayNormalInheritFromArchiveParent(t *testing.T) {
 	history := n.History()
 	cursor := history.GenesisArchiveCursor()
 	for _, input := range inputs {
-		next, _, err := history.AdvanceArchiveCursor(ctx, cursor, input.record, input.bundle, n.haltSource)
+		next, _, err := history.AdvanceArchiveCursor(ctx, cursor, input.record, input.bundle, nil, n.haltSource)
 		if err != nil {
 			t.Fatalf("Genesis replay at H%d: %v", input.parent.Head.H, err)
 		}
@@ -191,14 +191,14 @@ func TestReplayNormalInheritFromArchiveParent(t *testing.T) {
 		if cut == 4 {
 			retry := inputs[cut]
 			retry.bundle.Source = nil
-			after, _, err := history.AdvanceArchiveCursor(ctx, cursor, retry.record, retry.bundle, n.haltSource)
+			after, _, err := history.AdvanceArchiveCursor(ctx, cursor, retry.record, retry.bundle, nil, n.haltSource)
 			if err == nil {
 				t.Fatal("H4→H5 UPDATE accepted without successor History")
 			}
 			checkCursor(after, cursor)
 		}
 		for _, input := range inputs[cut:] {
-			next, _, err := history.AdvanceArchiveCursor(ctx, cursor, input.record, input.bundle, n.haltSource)
+			next, _, err := history.AdvanceArchiveCursor(ctx, cursor, input.record, input.bundle, nil, n.haltSource)
 			if err != nil {
 				t.Fatalf("replay from H%d at H%d: %v", cut, input.parent.Head.H, err)
 			}

@@ -2,10 +2,13 @@ package node
 
 import (
 	"bytes"
+	"errors"
 	"testing"
 
 	"github.com/metisl2/metis/da"
 	"github.com/metisl2/metis/internal/testgenesis"
+	"github.com/metisl2/metis/l1source"
+	"github.com/metisl2/metis/protocol"
 	"github.com/metisl2/metis/storage"
 )
 
@@ -49,6 +52,33 @@ func TestRecoveredHistoryComparison(t *testing.T) {
 	missing, err := local.History().CompareRecovered(t.Context(), restored.History(), rangeSet)
 	if err != nil || len(missing) != 1 || !bytes.Equal(missing[plan], raw) {
 		t.Fatal("lost shared preimage", err)
+	}
+	view := local.History()
+	cur := view.GenesisArchiveCursor()
+	conflict := func(*l1source.History) error { return l1source.ErrFinalityConflict }
+	for h := uint64(1); h <= 3; h++ {
+		bundle, err := restored.History().ExportBundle(h)
+		if err != nil {
+			t.Fatal(err)
+		}
+		record, err := protocol.DecodeRecord(bundle.Record)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if h == 2 {
+			withoutProof := bundle
+			withoutProof.Source = nil
+			if _, _, err := view.AdvanceArchiveCursor(t.Context(), cur, record, withoutProof, missing, conflict); !errors.Is(err, storage.ErrPublishedSourceMissing) {
+				t.Fatal("staged preimage substituted for native UPDATE proof", err)
+			}
+			if _, _, err := view.AdvanceArchiveCursor(t.Context(), cur, record, bundle, nil, conflict); err == nil {
+				t.Fatal("another audit saw staged preimage")
+			}
+		}
+		cur, _, err = view.AdvanceArchiveCursor(t.Context(), cur, record, bundle, missing, conflict)
+		if err != nil {
+			t.Fatalf("archive audit H%d with recovered input: %v", h, err)
+		}
 	}
 	if has, err := local.cl.Has(key); err != nil || has {
 		t.Fatal("comparison wrote staged input", err)

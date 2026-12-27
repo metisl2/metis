@@ -13,6 +13,7 @@ import (
 	"github.com/ethereum/go-ethereum/ethdb"
 
 	"github.com/metisl2/metis/da"
+	"github.com/metisl2/metis/internal/publication"
 	"github.com/metisl2/metis/l1source"
 	"github.com/metisl2/metis/l1source/checkpoint"
 	"github.com/metisl2/metis/protocol"
@@ -99,10 +100,91 @@ func (n *History) CompactHistoryWitness(start, end uint64) (int64, error) {
 	})
 }
 
-// PruneHistoryBatch runs under the production coordinator with exports drained.
-// The caller has restored both independent DA archives and replayed each native
-// source. A previously released signature or execution Witness is immaterial.
-func (n *Node) PruneHistoryBatch(ctx context.Context, recovered RecoveredHistory, archives [2]VerifiedArchive, window uint64) error {
+// A restored interval or a deferred candidate can already have a durable
+// proof. Open each such target before taking the writer. At commit, compare
+// the descriptor again and recheck historical policies through the selected ID.
+type priorPublication struct {
+	descriptor []byte
+	proof      *publication.Evidence
+}
+
+type preparedHistory struct {
+	descriptor []byte
+	prior      map[common.Hash]priorPublication
+}
+
+func (p *preparedHistory) preparePrior(ctx context.Context, view *History, h uint64, replacement *publication.Evidence) error {
+	key := recoveredHeightKey(h)
+	if has, err := view.cl.Has(key); err != nil || !has {
+		return err
+	}
+	ref, err := readRecoveredLink(view.cl, h)
+	if err != nil {
+		return err
+	}
+	target := ref.target
+	if _, ok := p.prior[target]; ok {
+		return nil
+	}
+	raw, err := view.cl.Get(recoveredRangeKey(target))
+	if err != nil {
+		return err
+	}
+	// Stage checked the bytes of every page of the replacement.
+	proof := replacement
+	if proof == nil || proof.Target() != target || !bytes.Equal(p.descriptor, raw) {
+		proof, err = publication.Reopen(ctx, view.image, view.cl, raw, target)
+		if err != nil {
+			return err
+		}
+	}
+	p.prior[target] = priorPublication{raw, proof}
+	return nil
+}
+
+// PrepareHistoryPrune persists only immutable proof pages outside the writer.
+// The returned commit runs with exports drained under the coordinator. It
+// checks current duties, policy, endpoint and all local record bindings again.
+func (n *Node) PrepareHistoryPrune(ctx context.Context, recovered RecoveredHistory, archives [2]VerifiedArchive, window uint64) (func() error, error) {
+	view := n.History()
+	progress, err := view.HistoryProgress()
+	if err != nil {
+		return nil, err
+	}
+	manifests, _, _ := recovered.Coverage.Settlement()
+	if err := manifests.Check(); err != nil {
+		return nil, err
+	}
+	prepared := preparedHistory{prior: make(map[common.Hash]priorPublication)}
+	if recovered.Evidence != nil {
+		proof, err := recovered.Evidence.ForImage(ctx, view.image)
+		if err != nil {
+			return nil, err
+		}
+		frozen := *proof
+		recovered.Evidence = &frozen
+		prepared.descriptor, err = frozen.Stage(ctx, view.cl)
+		if err != nil {
+			return nil, err
+		}
+		for _, h := range progress.Deferred {
+			if err := prepared.preparePrior(ctx, view, h, &frozen); err != nil {
+				return nil, err
+			}
+		}
+	}
+	// Every height of a recovered settlement must name the same target.
+	if progress.Through != manifests.Last().EndHeight {
+		if err := prepared.preparePrior(ctx, view, manifests.First().StartHeight, recovered.Evidence); err != nil {
+			return nil, err
+		}
+	}
+	return func() error {
+		return n.pruneHistoryBatch(ctx, recovered, archives, window, prepared)
+	}, nil
+}
+
+func (n *Node) pruneHistoryBatch(ctx context.Context, recovered RecoveredHistory, archives [2]VerifiedArchive, window uint64, prepared preparedHistory) error {
 	p, err := n.HistoryProgress()
 	if err != nil {
 		return err
@@ -115,11 +197,18 @@ func (n *Node) PruneHistoryBatch(ctx context.Context, recovered RecoveredHistory
 	facts := n.settlement.facts()
 	receipt.Preserved = recovered.NativeOnly()
 	if receipt.Preserved {
+		proof, err := recovered.Native.FinalizedEvidence()
+		if err != nil {
+			return err
+		}
+		if err := proof.CheckPolicy(id); err != nil {
+			return err
+		}
 		route := checkpoint.AcceptedRoute{Network: facts.Network, Instance: facts.Instance, OutboxDomain: n.image.FrozenExecution().OutboxDomain}
 		if err := recovered.Native.Accepted.CheckID(route, id); err != nil {
 			return err
 		}
-	} else if recovered.Evidence == nil || recovered.Native != nil || recovered.Evidence.Route.Instance != facts.Instance || recovered.Evidence.Route.Network != facts.Network {
+	} else if recovered.Evidence == nil || recovered.Native != nil || recovered.Evidence.Route().Instance != facts.Instance || recovered.Evidence.Route().Network != facts.Network {
 		return errors.New("unapproved history recovery program or settlement instance")
 	}
 	start := receipt.StartHeight
@@ -136,13 +225,16 @@ func (n *Node) PruneHistoryBatch(ctx context.Context, recovered RecoveredHistory
 		if err := n.fork().checkReplayBindings(j, &finalizedRangeEvidence{Manifests: s}); err != nil {
 			return err
 		}
-	} else if err = n.stageRecoveredRange(ctx, rows, recovered.Evidence, id, releaseNativeHistory); err != nil {
+	} else if err = n.stageRecoveredRange(ctx, rows, recovered.Evidence, id, prepared.descriptor, releaseNativeHistory); err != nil {
 		return err
 	}
 	if err := stageFinalizedManifests(rows, receipt.BatchCommitment, s); err != nil {
 		return err
 	}
-	uses, err := n.historyUses(ctx, rows, recovered.Anchors, p, receipt)
+	work := n.fork()
+	work.historyEvidence = recoveredRange{}
+	work.priorPublications = prepared.prior
+	uses, err := n.historyUses(ctx, work, rows, recovered.Anchors, p, receipt)
 	if err != nil {
 		return err
 	}
@@ -337,12 +429,11 @@ func (n *History) recordHistoryRelease(rows ethdb.Batch, p HistoryProgress, r Hi
 
 // A repeated audit only revisits candidate copies. A manually restored
 // historical proof has its own fresh direct reference and remains available.
-func (n *Node) historyUses(ctx context.Context, rows ethdb.Batch, supplied map[common.Hash][]byte, p HistoryProgress, r HistoryArchiveReceipt) ([]storage.SourceUse, error) {
-	work := n.fork()
+func (n *Node) historyUses(ctx context.Context, work *workingState, rows ethdb.Batch, supplied RecoveredAnchors, p HistoryProgress, r HistoryArchiveReceipt) ([]storage.SourceUse, error) {
 	var uses []storage.SourceUse
 	if !r.Preserved {
 		for _, h := range p.Deferred {
-			use, err := n.historyUse(ctx, work, rows, h, nil, false, true)
+			use, err := n.historyUse(ctx, work, rows, h, false, true)
 			if err != nil {
 				return nil, err
 			}
@@ -352,11 +443,12 @@ func (n *Node) historyUses(ctx context.Context, rows ethdb.Batch, supplied map[c
 	if p.Through == r.EndHeight {
 		return uses, nil
 	}
+	work.recoveredAnchors = supplied
 	for h := r.StartHeight; ; h++ {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		use, err := n.historyUse(ctx, work, rows, h, supplied, r.Preserved, false)
+		use, err := n.historyUse(ctx, work, rows, h, r.Preserved, false)
 		if err != nil {
 			return nil, fmt.Errorf("checking installed history H%d: %w", h, err)
 		}
@@ -370,7 +462,7 @@ func (n *Node) historyUses(ctx context.Context, rows ethdb.Batch, supplied map[c
 	return uses, nil
 }
 
-func (n *Node) historyUse(ctx context.Context, w *workingState, rows ethdb.Batch, h uint64, supplied map[common.Hash][]byte, preserve, deferred bool) (storage.SourceUse, error) {
+func (n *Node) historyUse(ctx context.Context, w *workingState, rows ethdb.Batch, h uint64, preserve, deferred bool) (storage.SourceUse, error) {
 	var zero storage.SourceUse
 	stored, err := w.loadReplay(ctx, h)
 	if err != nil {
@@ -395,7 +487,7 @@ func (n *Node) historyUse(ctx context.Context, w *workingState, rows ethdb.Batch
 	if err != nil {
 		return zero, err
 	}
-	base, err := w.historyAnchor(rows, parent, supplied)
+	base, err := w.historyAnchor(rows, parent)
 	if err != nil {
 		return zero, err
 	}
@@ -413,7 +505,7 @@ func (n *Node) historyUse(ctx context.Context, w *workingState, rows ethdb.Batch
 		return zero, nil
 	}
 	plan := build.PublicationPlan
-	anchor, err := w.historyAnchor(rows, plan, supplied)
+	anchor, err := w.historyAnchor(rows, plan)
 	if err != nil {
 		return zero, err
 	}
@@ -433,7 +525,7 @@ func (n *Node) historyUse(ctx context.Context, w *workingState, rows ethdb.Batch
 		if err := json.Unmarshal(raw, &proof); err != nil {
 			return zero, err
 		}
-		if err := n.ValidateReplayHistory(r, &proof); err != nil {
+		if err := w.validateUpdateHistory(build, parent, &proof); err != nil {
 			return zero, err
 		}
 	}
@@ -441,23 +533,4 @@ func (n *Node) historyUse(ctx context.Context, w *workingState, rows ethdb.Batch
 		return zero, nil
 	}
 	return storage.SourceUse{Height: h, Slot: anchor.BeaconSlot, Parent: parent, Plan: plan, Deferred: deferred}, nil
-}
-
-func (w *workingState) historyAnchor(rows ethdb.Batch, root common.Hash, supplied map[common.Hash][]byte) (l1source.Anchor, error) {
-	raw, err := w.image.ReadAnchorInput(w.cl, root)
-	if err == nil {
-		if candidate, ok := supplied[root]; ok && !bytes.Equal(candidate, raw) {
-			return l1source.Anchor{}, errors.New("installed anchor differs from recovered input")
-		}
-		return w.image.PublishedAnchor(raw, root)
-	}
-	if has, readErr := w.cl.Has(storage.SourceInputKey(root)); readErr != nil || has || len(supplied[root]) == 0 {
-		return l1source.Anchor{}, errors.Join(err, readErr)
-	}
-	candidate := supplied[root]
-	anchor, err := w.image.PublishedAnchor(candidate, root)
-	if err != nil {
-		return l1source.Anchor{}, err
-	}
-	return anchor, rows.Put(storage.SourceInputKey(root), candidate)
 }

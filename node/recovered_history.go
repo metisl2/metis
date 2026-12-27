@@ -16,6 +16,11 @@ import (
 	"github.com/metisl2/metis/storage"
 )
 
+// RecoveredAnchors supplies missing inputs for one archive audit. Each
+// preimage must still open its installed root, and cannot replace an UPDATE
+// proof or override existing data.
+type RecoveredAnchors map[common.Hash][]byte
+
 // RecoveredHistory is a single maintenance attempt. Coverage alone can
 // support signature retirement. History retirement also requires the evidence
 // and a new local check of all bindings at commit time.
@@ -23,7 +28,7 @@ type RecoveredHistory struct {
 	Coverage da.RecoveryCoverage
 	Evidence *publication.Evidence
 	Native   *publication.Settlement
-	Anchors  map[common.Hash][]byte
+	Anchors  RecoveredAnchors
 }
 
 // NativeOnly matches authenticated historical policy to the exact restored
@@ -48,7 +53,7 @@ func (r RecoveredHistory) NativeOnly() bool {
 // CompareRecovered checks one isolated restore before its database is closed.
 // Only genuinely missing preimages can be staged. A conflicting local copy is
 // never overwritten, even when a second archive agrees with the first.
-func (v *History) CompareRecovered(ctx context.Context, restored *History, manifests da.SettledManifests) (map[common.Hash][]byte, error) {
+func (v *History) CompareRecovered(ctx context.Context, restored *History, manifests da.SettledManifests) (RecoveredAnchors, error) {
 	if err := manifests.Check(); err != nil {
 		return nil, err
 	}

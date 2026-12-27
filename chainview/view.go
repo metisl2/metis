@@ -23,7 +23,7 @@ type Backend interface {
 	SnapshotHead() (protocol.Head, bool)
 	NativeAtHead(protocol.Head) (state.BidState, error)
 	ReplayLedger(context.Context, protocol.Head) (protocol.Head, state.BidState, error)
-	ReplaySystemCalls(context.Context, *protocol.ReplayRecord) ([]execution.SystemCall, error)
+	ReplaySystemCalls(context.Context, uint64) ([]execution.SystemCall, error)
 	WitnessPrunedThrough() (uint64, error)
 	PublicKey(protocol.KeyRecord) ([]byte, error)
 }

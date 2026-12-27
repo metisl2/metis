@@ -246,6 +246,8 @@ A null value means tracking is disabled or there is no confirmed positive prefix
 
 ## Replay from the S3 archive
 
+For a development database created before the [publication pages and replay owner index](../../storage/README.md), keep the original data and replay into a fresh `DESTINATION` from the retained archives. The old layout has no in-place upgrade. Preserve the signer journal separately. Verify the recovered head and Outbox against the finalized Accepted record before using the new database.
+
 Point the Publisher’s `ArchiveConfig` and Replay’s `--archive-config` at a JSON object for one S3 bucket. Set `Bucket` and `Region`. Supply `Endpoint` for a custom service and `Prefix` for a namespace within the bucket.
 
 ```json

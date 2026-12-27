@@ -20,6 +20,7 @@ import (
 	"github.com/metisl2/metis/da"
 	"github.com/metisl2/metis/internal/jsonfile"
 	"github.com/metisl2/metis/internal/publication"
+	"github.com/metisl2/metis/internal/recoveryarchive"
 	"github.com/metisl2/metis/internal/testarchive"
 	"github.com/metisl2/metis/internal/testkeys"
 	"github.com/metisl2/metis/internal/testsettlement"
@@ -258,7 +259,7 @@ func TestNativeHistoryArchives(t *testing.T) {
 		t.Fatal("missing alternate witness")
 	}
 	write(dirs[1], "1.history.json", alternate)
-	archives, err := s.verifyHistoryArchives(ctx, view, 5)
+	archives, err := s.verifyHistoryArchives(ctx, view, 5, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -271,7 +272,7 @@ func TestNativeHistoryArchives(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := s.replayNativeMount(ctx, view, pair[0].Root, info, 1); err == nil {
+	if _, _, err := s.replayNativeMount(ctx, view, pair[0].Root, info, 1, nil); err == nil {
 		t.Fatal("counted one native directory twice")
 	}
 	for _, tc := range []struct {
@@ -294,7 +295,7 @@ func TestNativeHistoryArchives(t *testing.T) {
 			} else {
 				write(dirs[0], tc.file, tc.bad)
 			}
-			if _, err := s.verifyHistoryArchives(ctx, view, 5); err == nil {
+			if _, err := s.verifyHistoryArchives(ctx, view, 5, nil); err == nil {
 				t.Fatal("incomplete native Archive passed")
 			}
 			if tc.file == "5.history.json" {
@@ -306,7 +307,7 @@ func TestNativeHistoryArchives(t *testing.T) {
 			}
 		})
 	}
-	if _, err := s.verifyHistoryArchives(ctx, view, 5); err != nil {
+	if _, err := s.verifyHistoryArchives(ctx, view, 5, nil); err != nil {
 		t.Fatal("restored archive failed", err)
 	}
 }
@@ -496,6 +497,7 @@ func TestNativeOnlyHistoryWitness(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	produceRotationTail(t, s.node, func(uint64, []byte) {})
 	checkRetainedHistory(t, s, fixture, receipt)
 }
 
@@ -522,6 +524,40 @@ func TestHistoricalProgramRetention(t *testing.T) {
 			}
 		}
 	}
+	produceRotationTail(t, s.node, func(uint64, []byte) {})
+	t.Run("earlier approval withdrawn", func(t *testing.T) {
+		ctx := t.Context()
+		view := s.node.History()
+		targets := view.FinalizedCandidates(first.Accepted.H)
+		if len(targets) != 1 || targets[0].ID != next.AcceptedID {
+			t.Fatal("expected H5 after H2")
+		}
+		recovered, err := recoveryarchive.VerifyPair(ctx, s.image, s.retention.SettlementRoute, s.retention.SignatureArchives, targets[0], view)
+		if err != nil {
+			t.Fatal(err)
+		}
+		archives, err := s.verifyHistoryArchives(ctx, view, next.Accepted.H, recovered.Anchors)
+		if err != nil {
+			t.Fatal(err)
+		}
+		commit, err := s.node.PrepareHistoryPrune(ctx, recovered, archives, s.retention.HistoryWitness)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Keep H5 approved, but withdraw H2 after staging the proof pages.
+		t.Setenv("METIS_RECOVERY_APPROVAL", filepath.Join(fixture, "recovery-approval.json"))
+		if err := commit(); err == nil || !strings.Contains(err.Error(), "approval changed at H2") {
+			t.Fatal("expected withdrawal of the H2 native program to block H5", err)
+		}
+		if p, err := view.HistoryProgress(); err != nil || p.Through != 2 || !p.Preserved {
+			t.Fatal("withdrawn approval changed History progress", p, err)
+		}
+		for _, h := range []uint64{3, 4} {
+			if ok, err := s.node.HasNativeSource(h); err != nil || !ok {
+				t.Fatal("withdrawn approval lost native History at", h, err)
+			}
+		}
+	})
 	checkRetainedHistory(t, s, fixture, receipt)
 }
 
@@ -573,7 +609,6 @@ func preserveFirstRange(t *testing.T, s *service, fixture, path string) *node.Hi
 func checkRetainedHistory(t *testing.T, s *service, fixture string, receipt *node.HistoryArchiveReceipt) {
 	t.Helper()
 	ctx := t.Context()
-	produceRotationTail(t, s.node, func(uint64, []byte) {})
 	if changed, err := s.maintainHistoryWitness(ctx, true); !changed || err != nil {
 		t.Fatal("preserved history blocked a subsequent eligible settlement", err)
 	}

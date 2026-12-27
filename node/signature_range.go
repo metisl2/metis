@@ -577,7 +577,7 @@ func (n *Node) prepareEvidenceRange(ctx context.Context, j protocol.SignaturePub
 		// A download can stop at an independently contradictory source
 		// before fetching keys. Verify the step first, even in the prefix.
 		if h <= base {
-			prefix, _, err = n.AdvanceProvenArchiveCursor(ctx, prefix, &input.Record, storage.ReplayBundle{Source: input.Source, Witness: input.Witness})
+			prefix, _, err = n.AdvanceProvenArchiveCursor(ctx, prefix, &input.Record, storage.ReplayBundle{Source: input.Source, Witness: input.Witness}, nil)
 			if err != nil {
 				return input.Record, err
 			}

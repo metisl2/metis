@@ -30,7 +30,8 @@ func observedSourceKey(parent common.Hash) []byte {
 
 const (
 	sourceWitnessPrefix = "l1-history/"
-	sourceRefPrefix     = "l1-history-ref/"
+	sourceRefPrefix     = "l1-history-by-plan/"
+	sourceOwnerPrefix   = "replay-source-owner/"
 )
 
 func sourceKey(prefix string, parent, child common.Hash) []byte {
@@ -44,6 +45,24 @@ func SourceWitnessKey(parent, child common.Hash) []byte {
 
 func ReplaySourceKey(parent, child common.Hash) []byte {
 	return sourceKey(replaySourcePrefix, parent, child)
+}
+
+// Group carried proposals and installed owners by Plan. Retirement only
+// visits the Plans whose references are changing in the current batch.
+func sourceRefKey(parent, plan common.Hash) []byte {
+	return sourceKey(sourceRefPrefix, plan, parent)
+}
+
+func sourceOwnerKey(height uint64, parent, plan common.Hash) []byte {
+	return binary.BigEndian.AppendUint64(sourceKey(sourceOwnerPrefix, plan, parent), height)
+}
+
+// LinkReplaySource stages both directions of a native UPDATE association.
+func LinkReplaySource(rows ethdb.KeyValueWriter, height uint64, parent, plan common.Hash) error {
+	if err := rows.Put(ArchiveSourceKey(height), ReplaySourceKey(parent, plan)); err != nil {
+		return err
+	}
+	return rows.Put(sourceOwnerKey(height, parent, plan), nil)
 }
 
 // StoreReplaySource stages the already verified candidate preimage, including
@@ -64,7 +83,7 @@ func StoreReplaySource(rows ethdb.KeyValueWriter, replay *protocol.ReplayRecord,
 		return err
 	}
 	if native {
-		return rows.Put(ArchiveSourceKey(replay.Header.Height), ReplaySourceKey(parent, plan))
+		return LinkReplaySource(rows, replay.Header.Height, parent, plan)
 	}
 	return nil
 }
@@ -92,7 +111,7 @@ func StoreSource(db ethdb.KeyValueStore, parent, root, newest common.Hash, input
 	if err := b.Put(witnessKey, history); err != nil {
 		return err
 	}
-	if err := b.Put(sourceKey(sourceRefPrefix, parent, root), witnessKey); err != nil {
+	if err := b.Put(sourceRefKey(parent, root), witnessKey); err != nil {
 		return err
 	}
 	if err := b.Put(observedSourceKey(parent), newest[:]); err != nil {
@@ -313,7 +332,7 @@ func HasArchivedSourceHistory(db ethdb.KeyValueReader, parent, child common.Hash
 	if err != nil || has {
 		return has, err
 	}
-	ref, err := readOptional(db, sourceKey(sourceRefPrefix, parent, child))
+	ref, err := readOptional(db, sourceRefKey(parent, child))
 	if err != nil || ref == nil {
 		return false, err
 	}
@@ -333,7 +352,7 @@ func ReadSourceHistory(db ethdb.KeyValueReader, parent, child common.Hash) (hist
 		history, err := db.Get(replay)
 		return history, false, err
 	}
-	ref, err := db.Get(sourceKey(sourceRefPrefix, parent, child))
+	ref, err := db.Get(sourceRefKey(parent, child))
 	if err != nil {
 		return nil, false, err
 	}
@@ -350,7 +369,7 @@ func IndexPublishedReplaySource(batch ethdb.Batch, parent, child common.Hash, sl
 
 func IndexPublishedSource(db ethdb.KeyValueReader, batch ethdb.Batch, parent, child common.Hash, slot uint64) error {
 	slotKey := binary.BigEndian.AppendUint64([]byte(publishedSourcePrefix), slot)
-	refKey := sourceKey(sourceRefPrefix, parent, child)
+	refKey := sourceRefKey(parent, child)
 	has, err := db.Has(refKey)
 	if err != nil {
 		return err
@@ -368,11 +387,11 @@ func IndexPublishedSource(db ethdb.KeyValueReader, batch ethdb.Batch, parent, ch
 // CarryObservedSource retains an existing verified suffix when the published
 // parent moves forward. The new parent itself may have no native proof.
 func CarryObservedSource(db ethdb.KeyValueReader, batch ethdb.Batch, parent, child, tip common.Hash) error {
-	ref, err := db.Get(sourceKey(sourceRefPrefix, parent, tip))
+	ref, err := db.Get(sourceRefKey(parent, tip))
 	if err != nil {
 		return err
 	}
-	if err = batch.Put(sourceKey(sourceRefPrefix, child, tip), ref); err != nil {
+	if err = batch.Put(sourceRefKey(child, tip), ref); err != nil {
 		return err
 	}
 	return batch.Put(observedSourceKey(child), tip[:])

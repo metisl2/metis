@@ -163,7 +163,7 @@ func (n *Node) RestoreHistoryCoverage(height uint64, proof *l1source.History) er
 			return err
 		}
 	}
-	if err = rows.Put(ref, key); err != nil {
+	if err = storage.LinkReplaySource(rows, height, parent, plan); err != nil {
 		return err
 	}
 	if protocol.CommitResult(record.Header.Kind) == protocol.Normal {
@@ -268,11 +268,31 @@ func checkReplayEndpoint(image *genesis.Image, db storage.SourceReader, anchor l
 }
 
 func (n *workingState) sourceAnchor(root common.Hash) (l1source.Anchor, error) {
-	raw, err := n.image.ReadAnchorInput(n.cl, root)
+	return n.historyAnchor(nil, root)
+}
+
+// Always prefer the installed preimage. Read-only audits use the same
+// checks as retention but cannot write any inputs before commit.
+func (w *workingState) historyAnchor(rows ethdb.Batch, root common.Hash) (l1source.Anchor, error) {
+	raw, err := w.image.ReadAnchorInput(w.cl, root)
+	if err == nil {
+		if candidate, ok := w.recoveredAnchors[root]; ok && !bytes.Equal(candidate, raw) {
+			return l1source.Anchor{}, errors.New("installed anchor differs from recovered input")
+		}
+		return w.image.PublishedAnchor(raw, root)
+	}
+	if has, readErr := w.cl.Has(storage.SourceInputKey(root)); readErr != nil || has || len(w.recoveredAnchors[root]) == 0 {
+		return l1source.Anchor{}, errors.Join(err, readErr)
+	}
+	candidate := w.recoveredAnchors[root]
+	anchor, err := w.image.PublishedAnchor(candidate, root)
 	if err != nil {
 		return l1source.Anchor{}, err
 	}
-	return n.image.PublishedAnchor(raw, root)
+	if rows != nil {
+		err = rows.Put(storage.SourceInputKey(root), candidate)
+	}
+	return anchor, err
 }
 
 // Locate retained endpoint facts by slot, then authenticate the Plan against

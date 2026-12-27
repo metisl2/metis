@@ -35,7 +35,7 @@ func TestReleaseSourceHistory(t *testing.T) {
 	}
 	var uses []SourceUse
 	for _, h := range []uint64{101, 102, 103} {
-		if err := rows.Put(ArchiveSourceKey(h), proof); err != nil {
+		if err := LinkReplaySource(rows, h, a, b); err != nil {
 			t.Fatal(err)
 		}
 		uses = append(uses, SourceUse{Height: h, Parent: a, Plan: b, Slot: 48})
@@ -67,6 +67,18 @@ func TestReleaseSourceHistory(t *testing.T) {
 		}
 		return got
 	}
+	// A damaged reverse association cannot authorize retiring a height.
+	if err := db.Delete(sourceOwnerKey(101, a, b)); err != nil {
+		t.Fatal(err)
+	}
+	rows.Reset()
+	if _, err := ReleaseSourceHistory(t.Context(), db, rows, uses[:1], a, false); err == nil {
+		t.Fatal("missing source owner accepted")
+	}
+	check(ArchiveSourceKey(101), proof)
+	if err := LinkReplaySource(db, 101, a, b); err != nil {
+		t.Fatal(err)
+	}
 	// An old program cannot release a single link, even when it is the
 	// only outstanding owner. An abandoned batch leaves the old state.
 	for _, preserve := range []bool{true, false} {
@@ -83,6 +95,9 @@ func TestReleaseSourceHistory(t *testing.T) {
 	out := stage(uses[:2], a, false, true)
 	if out.Released != 0 || out.Bytes != 0 || out.Retained != 2 || len(out.Deferred) != 0 {
 		t.Fatal("unaccepted H103 lost shared proof", out)
+	}
+	if ok, err := db.Has(sourceOwnerKey(103, a, b)); err != nil || !ok {
+		t.Fatal("lost sibling owner", err)
 	}
 	check(ArchiveSourceKey(101), nil)
 	check(ArchiveSourceKey(102), nil)
@@ -101,6 +116,11 @@ func TestReleaseSourceHistory(t *testing.T) {
 	}
 	check(proof, nil)
 	check(ArchiveSourceKey(103), nil)
+	for _, use := range uses {
+		if ok, err := db.Has(sourceOwnerKey(use.Height, a, b)); err != nil || ok {
+			t.Fatal("retired height still owns a proof", use.Height, err)
+		}
+	}
 	check(SourceWitnessKey(g, b), staged)
 	if _, err := PublishedSource(db, 40); !errors.Is(err, ErrPublishedSourceMissing) {
 		t.Fatal("published locator outlived direct proof", err)
@@ -111,7 +131,7 @@ func TestReleaseSourceHistory(t *testing.T) {
 	}
 	retry := uses[2]
 	retry.Deferred = true
-	ref := sourceKey(sourceRefPrefix, a, b)
+	ref := sourceRefKey(a, b)
 	if err := db.Delete(ref); err != nil {
 		t.Fatal(err)
 	}
@@ -133,7 +153,7 @@ func TestReleaseSourceHistory(t *testing.T) {
 	if out.Released != 1 || out.Bytes != uint64(len(staged)) || out.Retained != 0 || len(out.Deferred) != 0 {
 		t.Fatal("orphaned active interval", out)
 	}
-	for _, key := range [][]byte{SourceWitnessKey(g, b), sourceKey(sourceRefPrefix, a, b), sourceKey(sourceRefPrefix, g, b), observedSourceKey(g)} {
+	for _, key := range [][]byte{SourceWitnessKey(g, b), sourceRefKey(a, b), sourceRefKey(g, b), observedSourceKey(g)} {
 		check(key, nil)
 	}
 	check(observedSourceKey(a), later[:])

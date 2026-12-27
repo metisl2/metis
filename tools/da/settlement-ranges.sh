@@ -106,7 +106,7 @@ checks=TestFinalizedArchiveMaintenance
 if [[ ${2:-} == safe || ${2:-} == snapshot ]]; then
   METIS_SETTLED_ANCHORS="$PWD/$work" METIS_RETENTION_FIXTURE="$PWD/$work" \
     go test -v -count=1 ./node -run '^Test(SettledAnchorCarriers|BoundOfflineSignaturePrune)$'
-  checks+='|TestRecoveredSigningHistory|TestOfflineReplayNeedsFinality|TestRecoveredInheritEndpoint|TestRecoveredHistoryBoundary|TestRecoveredFinalityHalt|TestRecoveredFinalitySuffix'
+  checks+='|TestRecoveredPublicationPrefix|TestRecoveredSigningHistory|TestOfflineReplayNeedsFinality|TestRecoveredInheritEndpoint|TestRecoveredHistoryBoundary|TestRecoveredFinalityHalt|TestRecoveredFinalitySuffix'
   checks+='|TestArchiveFinalityHalt|TestValidatorArchiveSignedConflict'
 fi
 if [[ ${2:-} == snapshot ]]; then

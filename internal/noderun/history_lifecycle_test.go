@@ -312,6 +312,20 @@ func checkGatewayHistoryLifecycle(t *testing.T, fixture string) {
 	checkPrunedGateway(t, s, archives, source, historyWitnessFacts(t, fixture, batches[:1]))
 	s.retention.FinalityEvidence = filepath.Join(fixture, "accepted-finality")
 	restart(2, 0, 0)
+	checkCalls := func(h uint64) {
+		t.Helper()
+		if ok, err := s.node.HasNativeSource(h); err != nil || ok {
+			t.Fatalf("expected released UPDATE at H%d: %v", h, err)
+		}
+		want, err := archives[0].node.InstalledView().SystemCalls(ctx, h)
+		if err != nil || want == nil || len(want.Calls) == 0 {
+			t.Fatalf("missing signed system calls at H%d: %v", h, err)
+		}
+		if got, err := s.node.InstalledView().SystemCalls(ctx, h); err != nil || !reflect.DeepEqual(got, want) {
+			t.Errorf("system calls after History retirement differ at H%d: %v", h, err)
+		}
+	}
+	checkCalls(1)
 	if _, err := s.pruneWitnesses(ctx, 1, 2); err != nil {
 		t.Fatal(err)
 	}
@@ -352,6 +366,7 @@ func checkGatewayHistoryLifecycle(t *testing.T, fixture string) {
 	fetchNativeSuccessor(t, s, archives[0])
 	s.retention.HistoryWitness, s.retention.Witness, s.retention.SignatureHistory = 1, 1, 1
 	simultaneousHistoryWake(t, s, 5)
+	checkCalls(4)
 	rotate(5)
 	checkPrunedCoverage(t, s, archives[0])
 	for s.node.Head().H < 8 {

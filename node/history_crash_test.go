@@ -95,6 +95,13 @@ func TestHistoryPruneCrash(t *testing.T) {
 		}
 		return recovered, archives
 	}
+	prune := func(n *node.Node, r node.RecoveredHistory, a [2]node.VerifiedArchive) error {
+		commit, err := n.PrepareHistoryPrune(ctx, r, a, 1)
+		if err != nil {
+			return err
+		}
+		return commit()
+	}
 	if path := os.Getenv(childDir); path != "" {
 		n, err := node.OpenNodeContext(ctx, path, image)
 		if err != nil {
@@ -102,7 +109,7 @@ func TestHistoryPruneCrash(t *testing.T) {
 		}
 		recovered, archives := setup(t, n)
 		n.StopHistoryPruneAt(os.Getenv(stageEnv), exitCode)
-		t.Fatal("missed durable boundary", n.PruneHistoryBatch(ctx, recovered, archives, 1))
+		t.Fatal("missed durable boundary", prune(n, recovered, archives))
 	}
 	template := t.TempDir()
 	if err := image.Install(template); err != nil {
@@ -170,19 +177,34 @@ func TestHistoryPruneCrash(t *testing.T) {
 			recovered, archives := setup(t, reopened)
 			if p.Through == 0 {
 				// Recheck every input under the coordinator before the retry.
-				bad := *recovered.Evidence
-				bad.Route.Instance[0] ^= 1
-				foreign := recovered
-				foreign.Evidence = &bad
-				if err := reopened.PruneHistoryBatch(t.Context(), foreign, archives, 1); err == nil {
+				commit, err := reopened.PrepareHistoryPrune(t.Context(), recovered, archives, 1)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Run("approval withdrawn", func(t *testing.T) {
+					t.Setenv("METIS_RECOVERY_APPROVAL", "")
+					if err := commit(); err == nil {
+						t.Fatal("withdrawn approval accepted")
+					}
+				})
+				view := protocol.SettlementFacts{Network: image.NetworkInstanceID(), Genesis: image.Commitments.GenesisBlockID, Instance: instance, Finalized: &target.Head, FinalizedID: target.ID, FinalizedRecords: facts[:1]}
+				view.Instance[0] ^= 1
+				if err := reopened.PublishSettlement(view); err != nil {
+					t.Fatal(err)
+				}
+				if err := commit(); err == nil {
 					t.Fatal("foreign settlement instance accepted")
+				}
+				view.Instance = instance
+				if err := reopened.PublishSettlement(view); err != nil {
+					t.Fatal(err)
 				}
 				wrong := archives
 				wrong[0].Cursor.Applied[0] ^= 1
-				if err := reopened.PruneHistoryBatch(t.Context(), recovered, wrong, 1); err == nil {
+				if err := prune(reopened, recovered, wrong); err == nil {
 					t.Fatal("wrong native Applied accepted")
 				}
-				if err := reopened.PruneHistoryBatch(t.Context(), recovered, archives, 1); err != nil {
+				if err := prune(reopened, recovered, archives); err != nil {
 					t.Fatal("retry after crash", err)
 				}
 			}
@@ -194,7 +216,7 @@ func TestHistoryPruneCrash(t *testing.T) {
 			if err != nil || sig != (protocol.HistoryEvidenceRange{}) || final != (protocol.HistoryEvidenceRange{}) {
 				t.Fatal("History retirement granted online authentication", err)
 			}
-			if err := reopened.PruneHistoryBatch(t.Context(), recovered, archives, 1); err == nil {
+			if err := prune(reopened, recovered, archives); err == nil {
 				t.Fatal("repeated committed batch accepted")
 			}
 			got, err := reopened.HistoryProgress()

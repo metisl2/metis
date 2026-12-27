@@ -2,6 +2,7 @@ package publication
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -10,21 +11,44 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
 
+	"github.com/metisl2/metis/da"
 	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/jsonfile"
 	"github.com/metisl2/metis/internal/settlementview"
 	"github.com/metisl2/metis/l1source/checkpoint"
+	"github.com/metisl2/metis/protocol"
 )
 
-// Evidence is the complete, untrusted input for re-opening a finalized
-// publication prefix. A later endpoint can authenticate earlier settlements.
-// Neither an approval nor a previously computed validation result is durable.
+// Evidence is a verified prefix for one restore. Only the publication verifier
+// owns the input maps and the checked ranges. Callers receive independent copies
+// of all mutable Batch fields. Nothing serialized carries verification authority.
 type Evidence struct {
+	proof  publicationProof
+	image  *genesis.Image
+	ranges map[common.Hash]*verifiedRange
+	// The first use of each program bounds the approval check to the
+	// requested prefix without walking every settlement at each commit.
+	programs map[historyProgram]*verifiedRange
+}
+
+type publicationProof struct {
 	Route   settlementview.Identity
 	Index   Index
 	Headers map[uint64]*types.Header
 	Blocks  map[uint64]publicationBlock
 }
+
+func (e *Evidence) Route() settlementview.Identity { return e.proof.Route }
+func (e *Evidence) Target() common.Hash            { return e.proof.Index.AcceptedID }
+
+// SameProof is scoped to a single verification, even for identical targets
+// restored from independent mounts.
+func (e *Evidence) SameProof(other *Evidence) bool {
+	return e != nil && other != nil && e.ranges[e.Target()] != nil && e.ranges[e.Target()] == other.ranges[e.Target()]
+}
+
+// MarshalJSON preserves the complete original proof for a conflict report.
+func (e *Evidence) MarshalJSON() ([]byte, error) { return json.Marshal(e.proof) }
 
 // Keep the checked fields separate from all caller-owned slices. In particular
 // editing a Manifest after checking its Blob roots cannot preserve finality.
@@ -96,23 +120,84 @@ func (s Settlement) Recovery() (*Evidence, error) {
 	return e, nil
 }
 
-// Verify reopens the finalized prefix and selects each historical program
-// by its own RangeAccepted event. Check Recovery separately for History use.
-func (e *Evidence) Verify(ctx context.Context, image *genesis.Image) (map[common.Hash]Settlement, error) {
-	if e == nil {
-		return nil, errors.New("missing finalized recovery evidence")
+// Interval returns only the facts needed to verify the installed replay.
+// A later target never lends its own program to an earlier AcceptedID.
+type Interval struct {
+	Accepted  checkpoint.VerifiedAccepted
+	Manifests da.SettledManifests
+	DAHistory bool
+}
+
+func (e *Evidence) Interval(image *genesis.Image, id common.Hash) (Interval, error) {
+	if e == nil || e.image != image || id == (common.Hash{}) {
+		return Interval{}, errors.New("missing finalized recovery evidence for this image")
 	}
-	r, err := approveRoute(e.Route, image)
+	v := e.ranges[id]
+	if v == nil || len(v.batches) == 0 {
+		return Interval{}, errors.New("unverified history evidence")
+	}
+	m := make(da.SettledManifests, len(v.batches))
+	for i, b := range v.batches {
+		m[i] = b.Manifest
+	}
+	return Interval{v.accepted, m, v.policy == recoverFromDA}, nil
+}
+
+// ForImage reauthenticates a prefix handed to another independently opened
+// image. Normal replay and each Archive restore share one image throughout.
+func (e *Evidence) ForImage(ctx context.Context, image *genesis.Image) (*Evidence, error) {
+	if e == nil || e.image == nil {
+		return nil, errors.New("missing verified publication")
+	}
+	if e.image == image {
+		return e, nil
+	}
+	return e.proof.reopen(ctx, image)
+}
+
+// CheckPolicy rechecks local approval through id at commit without replaying L1.
+func (e *Evidence) CheckPolicy(id common.Hash) error {
+	v := e.ranges[id]
+	if v == nil || len(v.batches) == 0 {
+		return errors.New("unverified history evidence")
+	}
+	route, err := approveRoute(e.Route(), e.image)
+	if err != nil {
+		return err
+	}
+	approve, err := recoveryApproval(route)
+	if err != nil {
+		return err
+	}
+	for program, first := range e.programs {
+		if first.accepted.H <= v.accepted.H && program.policy(approve) != first.policy {
+			return fmt.Errorf("historical recovery approval changed at H%d", first.accepted.H)
+		}
+	}
+	return nil
+}
+
+type historyProgram struct {
+	config  common.Hash
+	version protocol.ProtocolVersion
+	codec   protocol.DACodecVersion
+}
+
+func (p historyProgram) policy(approve approveProgram) historyPolicy {
+	if approve == nil {
+		return unknownProgram
+	}
+	return approve(p.config, p.version, p.codec)
+}
+
+func (proof publicationProof) reopen(ctx context.Context, image *genesis.Image) (*Evidence, error) {
+	r, err := approveRoute(proof.Route, image)
 	if err != nil {
 		return nil, err
 	}
-	settlements, err := e.verify(ctx, image, r, "")
-	if err != nil {
+	verified := &Evidence{proof: proof}
+	if _, err := verified.verify(ctx, image, r, ""); err != nil {
 		return nil, err
-	}
-	verified := make(map[common.Hash]Settlement, len(settlements))
-	for _, s := range settlements {
-		verified[s.AcceptedID] = s
 	}
 	return verified, nil
 }
@@ -140,7 +225,7 @@ func VerifyFinalized(ctx context.Context, image *genesis.Image, routeFile, dir s
 	if through == 0 || dir == "" || scope != FinalizedPrefix && id != index.AcceptedID {
 		return nil, errors.New("publication evidence authenticates a different target")
 	}
-	e := &Evidence{Route: r.Identity, Index: index}
+	e := &Evidence{proof: publicationProof{Route: r.Identity, Index: index}}
 	settlements, err := e.verify(ctx, image, r, dir)
 	if err != nil {
 		return nil, err
@@ -156,7 +241,7 @@ func VerifyFinalized(ctx context.Context, image *genesis.Image, routeFile, dir s
 // Read the archival body only at heights referenced by authenticated logs.
 // Retain one shared prefix for all ranges regardless of History policy.
 func (e *Evidence) verify(ctx context.Context, image *genesis.Image, r Route, dir string) ([]Settlement, error) {
-	final, target, err := e.Index.VerifyTarget(image.SourceAuthority(), r)
+	final, target, err := e.proof.Index.VerifyTarget(image.SourceAuthority(), r)
 	if err != nil {
 		return nil, err
 	}
@@ -165,28 +250,28 @@ func (e *Evidence) verify(ctx context.Context, image *genesis.Image, r Route, di
 		return nil, err
 	}
 	if dir != "" {
-		e.Headers = make(map[uint64]*types.Header)
-		e.Blocks = make(map[uint64]publicationBlock)
+		e.proof.Headers = make(map[uint64]*types.Header)
+		e.proof.Blocks = make(map[uint64]publicationBlock)
 	}
-	carriers, err := verifyPublicationChain(ctx, r, Point{final.Number, final.Execution}, e.Index.Ranges,
+	carriers, err := verifyPublicationChain(ctx, r, Point{final.Number, final.Execution}, e.proof.Index.Ranges,
 		func(_ context.Context, number uint64) (*types.Header, error) {
 			if dir == "" {
-				return e.Headers[number], nil
+				return e.proof.Headers[number], nil
 			}
 			h, err := jsonfile.Read[*types.Header](filepath.Join(dir, fmt.Sprintf("%d.header.json", number)))
-			e.Headers[number] = h
+			e.proof.Headers[number] = h
 			return h, err
 		},
 		func(_ context.Context, h *types.Header, logs []types.Log, carriers map[Event]Carrier) error {
 			n := h.Number.Uint64()
-			data, ok := e.Blocks[n]
+			data, ok := e.proof.Blocks[n]
 			if dir != "" {
 				body, err := jsonfile.Read[publicationBlock](filepath.Join(dir, fmt.Sprintf("%d.block.json", n)))
 				if err != nil {
 					return err
 				}
 				data = body
-				e.Blocks[n] = data
+				e.proof.Blocks[n] = data
 			} else if !ok {
 				return fmt.Errorf("missing publication block %d", n)
 			}
@@ -200,17 +285,21 @@ func (e *Evidence) verify(ctx context.Context, image *genesis.Image, r Route, di
 	if err != nil {
 		return nil, err
 	}
-	settlements, err := verifyPublicationRanges(image, rangeAcceptedEvent, r, e.Index.Ranges, carriers, target, e.Index.AcceptedID)
+	settlements, err := verifyPublicationRanges(image, rangeAcceptedEvent, r, e.proof.Index.Ranges, carriers, target, e.proof.Index.AcceptedID)
 	if err != nil {
 		return nil, err
 	}
+	e.image = image
+	e.ranges = make(map[common.Hash]*verifiedRange, len(settlements))
+	e.programs = make(map[historyProgram]*verifiedRange)
 	for i, s := range settlements {
-		var policy historyPolicy
 		first := s.Batches[0].Manifest
-		if approve != nil {
-			policy = approve(s.Accepted.ProofConfigHash, image.Schedule.VersionAt(first.StartExecutionTime), first.DACodecVersion)
+		program := historyProgram{s.Accepted.ProofConfigHash, image.Schedule.VersionAt(first.StartExecutionTime), first.DACodecVersion}
+		settlements[i].retain(e, program.policy(approve))
+		e.ranges[s.AcceptedID] = settlements[i].finalized
+		if e.programs[program] == nil {
+			e.programs[program] = settlements[i].finalized
 		}
-		settlements[i].retain(e, policy)
 	}
 	return settlements, nil
 }

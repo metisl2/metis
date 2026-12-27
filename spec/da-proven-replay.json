@@ -205,7 +205,8 @@
     },
     "witness": "PublishedOpenings in Prepared order. Each object has ParentPublishedAnchorRoot and Proof. Persist the first opening with first admission, then each exact UPDATE preimage with the record and collection progress.",
     "authority": "Only locally approved historical ProofConfigHash, approved deployment, verified finalized Accepted and verified publication evidence permit offline recovery without native History for the exact range. Safe, signed, online and external Snapshot require native evidence.",
-    "offlineRestart": "Retain finalized publication evidence and per-height AcceptedID, RecordHash and proof target even with native History. Verify the interval bindings and terminal StateAnchor including Outbox. A digest or cursor alone never authenticates unsigned records or authorizes signing.",
+    "verificationScope": "Authenticate the complete prefix independently per restore and approved image. Bind each AcceptedID to its own historical policy and ordered Manifests. At commit recheck local bindings and approval for every distinct historical program through the selected AcceptedID. The native audit may use authenticated preimages for missing Anchors but must still verify each original UPDATE proof.",
+    "offlineRestart": "Reconstruct and reauthenticate the L1 publication from its durable pages before replay. Retain finalized publication evidence and per-height AcceptedID, RecordHash and proof target even with native History. Verify the interval bindings and terminal StateAnchor including Outbox. A digest or cursor alone never authenticates unsigned records or authorizes signing.",
     "vectors": ["testvectors/da/anchor.json", "testvectors/da/published-openings.json"]
   },
   "compactRecord": {
@@ -371,7 +372,8 @@
     "recovery": "Replay the entire prefix independently in each of two DA failure domains. Reopen historical authorization for every AcceptedID. For approved ranges omit native History, bind each local record and stage verified finality evidence and missing Anchor preimages.",
     "nativeCoverage": "Two distinct Archive peers for observers and Gateways or two controlled native mounts for hidden signers. Authenticate every UPDATE including unpublished candidates. Reconcile signing duties separately.",
     "nativeOnly": "Advance after full verification, preserve all native references, report Preserved and zero releases. Carry earlier deferred candidates to the next eligible release. Unknown programs block progress.",
-    "atomicCommit": ["replay evidence", "missing Anchor preimages", "source references and final-use deletions", "archive receipt", "HistoryPrunedThrough"],
+    "proofStaging": "Sync unreferenced immutable publication pages before acquiring the installation coordinator. Only the committed descriptor and interval bindings select a proof.",
+    "atomicCommit": ["replay evidence descriptor and height bindings", "missing Anchor preimages", "source references, ownership index and final-use deletions", "archive receipt", "HistoryPrunedThrough"],
     "cursor": "Ranges.HistoryPrunedThrough",
     "independentCursors": ["Ranges.SignaturePrunedThrough", "Ranges.WitnessPrunedThrough"],
     "archiveReceiptPath": "GET /history-coverage/<0x-prefixed BatchCommitment>",

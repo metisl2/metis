@@ -96,7 +96,7 @@ func (s *service) maintainHistoryWitness(ctx context.Context, manual bool) (bool
 	if !audit && manifests.First().StartHeight-1 != max(first-1, p.Through) {
 		return false, errors.New("gap in finalized History settlements")
 	}
-	archives, err := s.verifyHistoryArchives(ctx, view, target.Head.H)
+	archives, err := s.verifyHistoryArchives(ctx, view, target.Head.H, recovered.Anchors)
 	if err != nil {
 		return false, err
 	}
@@ -175,8 +175,12 @@ func (s *service) reclaimHistoryWitness(ctx context.Context, view *node.History,
 			return false, err
 		}
 	}
+	prune, err := s.node.PrepareHistoryPrune(ctx, recovered, archives, window)
+	if err != nil {
+		return false, err
+	}
 	role := s.role
-	err := s.pruneHistoryRange(ctx, "history_witness", from, to, func(w chainWriter) error {
+	err = s.pruneHistoryRange(ctx, "history_witness", from, to, func(w chainWriter) error {
 		h := s.node.Head().H
 		if err := ctx.Err(); err != nil {
 			return err
@@ -192,7 +196,7 @@ func (s *service) reclaimHistoryWitness(ctx context.Context, view *node.History,
 		if err := s.checkSignatureDuties(recovered.Coverage, window); err != nil {
 			return err
 		}
-		return s.node.PruneHistoryBatch(ctx, recovered, archives, window)
+		return prune()
 	})
 	if err != nil {
 		return false, err
@@ -212,15 +216,15 @@ func (s *service) reclaimHistoryWitness(ctx context.Context, view *node.History,
 
 // Reopen both native sources from Genesis, independently of the DA restore
 // and of the execution Witness cursor. Hidden signers never dial Archives.
-func (s *service) verifyHistoryArchives(ctx context.Context, view *node.History, through uint64) ([2]node.VerifiedArchive, error) {
+func (s *service) verifyHistoryArchives(ctx context.Context, view *node.History, through uint64, anchors node.RecoveredAnchors) ([2]node.VerifiedArchive, error) {
 	var archives [2]node.VerifiedArchive
 	if s.role == ObserverRole || s.role == GatewayRole {
-		replayed, err := s.verifyArchives(ctx, node.WitnessPruneProgress{}, through, 1)
+		replayed, err := s.verifyArchives(ctx, node.WitnessPruneProgress{}, through, 1, anchors)
 		return replayed.Archives, err
 	}
 	var previous os.FileInfo
 	for i, mounted := range s.retention.SignatureArchives {
-		cursor, info, err := s.replayNativeMount(ctx, view, mounted.Root, previous, through)
+		cursor, info, err := s.replayNativeMount(ctx, view, mounted.Root, previous, through, anchors)
 		if err != nil {
 			return archives, fmt.Errorf("native Archive %s: %w", mounted.FailureDomain, err)
 		}
@@ -230,7 +234,7 @@ func (s *service) verifyHistoryArchives(ctx context.Context, view *node.History,
 	return archives, nil
 }
 
-func (s *service) replayNativeMount(ctx context.Context, view *node.History, dir string, previous os.FileInfo, through uint64) (node.ArchiveCursor, os.FileInfo, error) {
+func (s *service) replayNativeMount(ctx context.Context, view *node.History, dir string, previous os.FileInfo, through uint64, anchors node.RecoveredAnchors) (node.ArchiveCursor, os.FileInfo, error) {
 	cur := view.GenesisArchiveCursor()
 	if through > view.Head().H {
 		return cur, nil, errPruneInterval
@@ -254,7 +258,7 @@ func (s *service) replayNativeMount(ctx context.Context, view *node.History, dir
 		if err != nil || len(b.Source) > storage.ReplaySourceLimit {
 			return cur, nil, errors.Join(err, fmt.Errorf("unavailable native bundle at height %d", h))
 		}
-		next, err := s.replaySignedArchiveHeight(ctx, view, base, cur, b)
+		next, err := s.replaySignedArchiveHeight(ctx, view, base, cur, b, anchors)
 		if err != nil {
 			return cur, nil, err
 		}

@@ -48,7 +48,7 @@ func VerifyPair(ctx context.Context, image *genesis.Image, route string, pair []
 		if first.manifests == nil {
 			first = result
 		} else if (first.evidence == nil) != (result.evidence == nil) ||
-			(first.native == nil) != (result.native == nil) || first.proofConfig != result.proofConfig || first.evidence != nil && first.evidence.Route != result.evidence.Route ||
+			(first.native == nil) != (result.native == nil) || first.proofConfig != result.proofConfig || first.evidence != nil && first.evidence.Route() != result.evidence.Route() ||
 			!maps.EqualFunc(first.anchors, result.anchors, bytes.Equal) {
 			return nil, errors.New("independent archives disagree on recovery authorization or Anchor inputs")
 		}

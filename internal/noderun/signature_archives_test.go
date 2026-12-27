@@ -268,6 +268,21 @@ func TestFinalizedArchiveMaintenance(t *testing.T) {
 		if err != nil || len(prefix) != 1 || !prefix[0].Finalized() || prefix[0].AcceptedID != id || prefix[0].Accepted != batches[0].Accepted {
 			t.Fatal("archive failed to authenticate the original H2 endpoint under H5", err)
 		}
+		fullProof, err := batches[0].FinalizedEvidence()
+		if err != nil {
+			t.Fatal(err)
+		}
+		prefixProof, err := prefix[0].FinalizedEvidence()
+		if err != nil || fullProof.Target() != prefixProof.Target() || fullProof.SameProof(prefixProof) {
+			t.Fatal("independent verifications of the same target must stay isolated", err)
+		}
+		noBlob := func(publication.Batch, int) (da.MatchedBlob, error) {
+			t.Fatal("read a Blob before checking the recovery proof")
+			return da.MatchedBlob{}, nil
+		}
+		if _, gap := settled.Restore(ctx, s.image, s.node, "", prefix[0], fullProof, noBlob); gap == nil || gap.Height != 2 || !strings.Contains(gap.Error(), "history recovery differs") {
+			t.Fatal("mixed independent verification results", gap)
+		}
 		if _, err := publication.VerifyFinalized(ctx, s.image, route, evidence, 2, tail.AcceptedID, publication.FinalizedPrefix); err == nil {
 			t.Fatal("archive matched the wrong AcceptedID at H2")
 		}
@@ -321,17 +336,18 @@ func TestFinalizedArchiveMaintenance(t *testing.T) {
 	if err != nil || recovered.Evidence == nil || len(recovered.Anchors) != 0 {
 		t.Fatal("independent archives failed to transfer verified evidence", err)
 	}
-	verified, err := recovered.Evidence.Verify(ctx, s.image)
-	if err != nil {
-		t.Fatal(err)
-	}
 	for i, fact := range facts {
-		original, ok := verified[fact.ID]
-		if !ok || original.Accepted != batches[i].Accepted {
+		original, err := recovered.Evidence.Interval(s.image, fact.ID)
+		if err != nil || original.Accepted != batches[i].Accepted {
 			t.Fatal("mismatched authenticated archive target", fact.ID)
 		}
+		original.Manifests[0].StartHeight++
+		again, err := recovered.Evidence.Interval(s.image, fact.ID)
+		if err != nil || again.Manifests[0] != batches[i].Batches[0].Manifest {
+			t.Fatal("verified interval aliases caller-owned manifests", err)
+		}
 	}
-	if _, ok := verified[common.Hash{99}]; ok {
+	if _, err := recovered.Evidence.Interval(s.image, common.Hash{99}); err == nil {
 		t.Fatal("reused evidence for wrong Accepted ID")
 	}
 	if changed, err := s.maintainSignatures(ctx, true); err != nil || !changed {

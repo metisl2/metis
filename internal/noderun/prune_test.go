@@ -291,7 +291,7 @@ func TestArchivePruneSignedConflict(t *testing.T) {
 			if name == "state rotation" {
 				_, err = full.recoverArchiveRange(t.Context(), fork.host.ID(), chainsnapshot.Trust{}, false, before)
 			} else {
-				_, err = full.replayArchive(t.Context(), fork.host.ID(), full.node.GenesisArchiveCursor(), before.H)
+				_, err = full.replayArchive(t.Context(), fork.host.ID(), full.node.GenesisArchiveCursor(), before.H, nil)
 			}
 			if !errors.Is(err, consensus.ErrSafetyHalt) || !full.node.Halted() || full.node.Head() != before {
 				t.Fatal("signed conflict failed to halt Full at its installed head", err)
@@ -970,7 +970,7 @@ func TestFinalizedAutomaticStateRotation(t *testing.T) {
 			return bundle, err
 		})
 		t.Cleanup(func() { archive.serveArchiveHistory() })
-		cur, err := recovery.replayArchive(t.Context(), archive.host.ID(), recovery.node.GenesisArchiveCursor(), 3)
+		cur, err := recovery.replayArchive(t.Context(), archive.host.ID(), recovery.node.GenesisArchiveCursor(), 3, nil)
 		if err != nil || cur.Head != recovery.node.Head() {
 			t.Fatal("peer snapshot and suffix failed to recover installed history", cur.Head, err)
 		}

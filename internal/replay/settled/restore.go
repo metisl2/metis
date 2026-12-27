@@ -98,6 +98,15 @@ func Restore(ctx context.Context, image *genesis.Image, n *metisnode.Node, histo
 	}
 	// Even native UPDATEs leave offline signatures dependent on finality.
 	evidence, err := settlement.FinalizedEvidence()
+	if err == nil && recovery != nil && !recovery.SameProof(evidence) {
+		err = errors.New("history recovery differs from finalized publication")
+	}
+	if err == nil && evidence != nil {
+		evidence, err = evidence.ForImage(ctx, image)
+		if recovery != nil {
+			recovery = evidence
+		}
+	}
 	if err != nil {
 		return protocol.Head{}, &Gap{last.Manifest.EndHeight, last.BatchID, nil, err}
 	}
