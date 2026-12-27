@@ -29,6 +29,8 @@ Use the frozen wire method versions and approved deployment topology. Configure 
 2. Stop the Full node and restart it with its original directory. Interrupt the second Archive and verify that installation continues from public history sources. Isolate all available history sources and confirm the Common Head stays at the last installed height.
 3. Interrupt one Relay under real auction and historical traffic. Verify delivery and recovery through the remaining Relay. Restore connections one at a time, then check the subsequent Common Head, original signing obligations, and archived objects at heights before the interruption. Record actual recovery time and whether it met the target.
 
+Before enabling History reclamation, repeat the M8.1 and M8.3 checks at increasing retained heights with a fixed settlement interval. Measure wall time, CPU time, disk reads and writes per maintenance pass, peak temporary workspace size, and heights reclaimed per second against incoming history growth. Record the backlog and the effects on block production, signing and RPC latency during an Archive outage and subsequent catch-up. Check independent authentication in both failure domains and verify that a failed audit leaves the retirement cursor and required inputs intact. Target measurements remain pending.
+
 ## Hoodi On-Site Acceptance
 
 **Status `todo`.** Run only for a separately authorized Ethereum field exercise. Development, CI and PR verification use local `minimal` networks. The public exercise requires its own evidence and cannot approve an M8 deployment.
