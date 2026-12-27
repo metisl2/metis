@@ -29,50 +29,6 @@ type replaySource struct {
 	history l1source.History
 }
 
-// ReplaySourceCursor checks native bundle availability ahead of installation.
-// Its tentative Published changes never enter the node's observation cache.
-type ReplaySourceCursor struct {
-	view   *History
-	source sourceState
-}
-
-// GenesisReplaySource starts a range that overlaps an imported snapshot.
-func (n *History) GenesisReplaySource() ReplaySourceCursor {
-	return ReplaySourceCursor{n, sourceState{parent: n.image.Anchor(), parentRoot: n.image.GenesisAnchorRoot()}}
-}
-
-// ReplaySourceAt opens the Published value of the installed range parent.
-func (n *History) ReplaySourceAt(head protocol.Head) (ReplaySourceCursor, error) {
-	if head == n.Records().GenesisHead() {
-		return n.GenesisReplaySource(), nil
-	}
-	installed, err := n.Records().InstalledHeadAt(head.H)
-	if err != nil || installed != head {
-		return ReplaySourceCursor{}, errors.Join(err, errors.New("history download parent unavailable"))
-	}
-	root, err := n.PublicationRoot(head)
-	if err != nil {
-		return ReplaySourceCursor{}, err
-	}
-	parent, err := n.working(&n.installedState, nil).sourceAnchor(root)
-	return ReplaySourceCursor{n, sourceState{parent: parent, parentRoot: root}}, err
-}
-
-// Next checks the archive proof without committing a record or deciding a
-// safety halt. CL-only retries must open the same parent again.
-func (c ReplaySourceCursor) Next(record *protocol.ReplayRecord, raw []byte) (ReplaySourceCursor, error) {
-	work := c.view.working(&c.view.installedState, &replayCursor{source: c.view.publishedSource})
-	conflict := func(*l1source.History) error { return l1source.ErrFinalityConflict }
-	anchor, err := work.verifyArchiveSource(c.source, record.BuildContext().PublicationPlan, raw, conflict)
-	if err != nil {
-		return c, err
-	}
-	if _, next := record.Publication(c.source.parentRoot); next != c.source.parentRoot {
-		c.source.parentRoot, c.source.parent = next, anchor
-	}
-	return c, nil
-}
-
 // Verify the proof at the archive cursor's parent while retaining the live
 // view's Published and candidates for independent finality comparisons.
 func (n *workingState) verifyArchiveSource(cursor sourceState, plan common.Hash, raw []byte, halt func(*l1source.History) error) (l1source.Anchor, error) {

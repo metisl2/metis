@@ -33,13 +33,18 @@ func TestInterleavedArchiveWitnessRelay(t *testing.T) {
 		return []peer.ID{first.ID(), second.ID()}
 	}, func(context.Context, peer.ID) error { return nil })
 	// A busy Gateway serves unrelated heights and other requesters between
-	// two attempts. Only the matching manifest should rotate its source.
+	// two attempts. The requester controls the choice for each transfer.
 	for _, item := range []struct {
-		client *Host
-		height uint64
-		source string
-	}{{client, 3, ""}, {other, 3, ""}, {client, 4, ""}, {client, 3, "UPDATE"}, {other, 3, "UPDATE"}, {client, 4, "UPDATE"}} {
-		data, err := item.client.FetchRelayedBundle(ctx, gateway.ID(), item.height)
+		client    *Host
+		height    uint64
+		alternate bool
+		source    string
+	}{
+		{client, 3, false, ""}, {other, 3, false, ""}, {client, 4, false, ""},
+		{other, 5, false, ""}, {client, 6, false, ""}, {client, 7, false, ""},
+		{client, 3, true, "UPDATE"}, {other, 3, true, "UPDATE"}, {client, 4, true, "UPDATE"},
+	} {
+		data, err := item.client.FetchRelayedBundle(ctx, gateway.ID(), item.height, item.alternate)
 		if err != nil || len(data.Witness) != 1 || uint64(data.Witness[0]) != item.height || string(data.Source) != item.source {
 			t.Fatalf("relayed H%d from %s: source=%q want=%q err=%v", item.height, item.client.ID(), data.Source, item.source, err)
 		}

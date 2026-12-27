@@ -50,7 +50,7 @@
     "nativeHistoryAvailability": {
       "update": "Advertise a replay package only with the actual native Source for the parent and plan, independently of the execution Witness.",
       "inherit": "No source required.",
-      "gateway": "Keep the ordered finalized Manifest and retry a verified native Archive when a local UPDATE lacks Source. Select the next relay source by requester and height. Hidden signers retain their existing access rules.",
+      "gateway": "Keep the ordered finalized Manifest and retry a verified native Archive when a local UPDATE lacks Source. The requester retries a failed transfer or invalid Witness once per Gateway and height with a fresh Manifest. In the SSZ uint8 selector, bits 0..6 select bundle Manifest (1), Witness page (2) or chunk (3). Bit 7 prefers the second eligible Archive throughout that attempt. Scope staged Witness prefixes to the Witness index, peer and route (direct, primary relay or alternate relay). Hidden signers retain their existing access rules.",
       "independent": ["canonical replay record", "registered public key", "covered evidence"],
       "missing": "Try another provider or an authorized archive relay. A finalized recovery preimage conveys no native proof."
     },

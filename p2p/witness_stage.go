@@ -23,6 +23,16 @@ import (
 const DefaultReplayWitnessBytes = 128 << 20
 const ArchiveReplayWitnessBytes = 256 << 20
 
+// A page prefix has passed its chunk checks, but the complete Witness
+// has not yet been authenticated. Keep retries on different routes separate.
+type witnessRoute uint8
+
+const (
+	directWitness witnessRoute = iota
+	primaryRelay
+	alternateRelay
+)
+
 type witnessStage struct {
 	mu          sync.Mutex
 	dir         string
@@ -43,7 +53,7 @@ type witnessFile struct {
 	offset uint64
 }
 
-func (s *witnessStage) open(index storage.WitnessIndex, source peer.ID, relayed bool) (*witnessFile, error) {
+func (s *witnessStage) open(index storage.WitnessIndex, source peer.ID, route witnessRoute) (*witnessFile, error) {
 	limit := s.replayBytes
 	if limit == 0 {
 		limit = DefaultReplayWitnessBytes
@@ -61,8 +71,7 @@ func (s *witnessStage) open(index storage.WitnessIndex, source peer.ID, relayed 
 	if err := os.MkdirAll(s.dir, 0700); err != nil {
 		return nil, err
 	}
-	// Resuming against a different peer must still prove that peer serves every chunk.
-	name := fmt.Sprintf("%x-%d-%s-%t.part", index.Hash[:], index.Length, source, relayed)
+	name := fmt.Sprintf("%x-%d-%s-%d.part", index.Hash[:], index.Length, source, route)
 	if err := s.retain(name); err != nil {
 		return nil, err
 	}

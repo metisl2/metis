@@ -118,8 +118,39 @@ func TestSegmentedReplayTransport(t *testing.T) {
 	if err := restarted.Connect(t.Context(), peer.AddrInfo{ID: gateway.ID(), Addrs: gateway.Addrs()}); err != nil {
 		t.Fatal(err)
 	}
-	got, err = restarted.FetchRelayedBundle(t.Context(), gateway.ID(), 1)
+	got, err = restarted.FetchRelayedBundle(t.Context(), gateway.ID(), 1, false)
 	if err != nil || !bytes.Equal(got.Witness, b.Witness) || !bytes.Equal(got.Record, b.Record) || !bytes.Equal(got.Source, b.Source) {
 		t.Fatalf("relayed segmented archive with one incomplete source: %v", err)
+	}
+
+	// The primary still advertises the original whole Witness index, but
+	// its first page is damaged and the transfer stops after one chunk.
+	broken := second.ServeHistoryParts(func(_, part uint64) (storage.ReplayBundle, storage.WitnessIndex, error) {
+		out, index, err := b.TransportPart(part)
+		if part == 1 {
+			out.Witness = bytes.Clone(out.Witness)
+			out.Witness[0] ^= 1
+		}
+		return out, index, err
+	})
+	var interrupted atomic.Bool
+	second.Handle(Chunk, func(p peer.ID, raw []byte) ([]byte, error) {
+		var q ChunkRequest
+		if err := Decode(raw, &q); err != nil {
+			return nil, err
+		}
+		if q.Part == 1 && q.Position == 1 {
+			interrupted.Store(true)
+			return nil, ErrMissingWitness
+		}
+		return broken.Chunk(p, raw)
+	})
+	if _, err := restarted.FetchRelayedBundle(t.Context(), gateway.ID(), 1, false); err == nil || !interrupted.Load() {
+		t.Fatal("expected a transfer failure after the first primary chunk", err)
+	}
+	before := first.Load()
+	got, err = restarted.FetchRelayedBundle(t.Context(), gateway.ID(), 1, true)
+	if err != nil || !bytes.Equal(got.Witness, b.Witness) || first.Load() != before+1 {
+		t.Fatalf("alternate reused the damaged prefix: first chunk requests %d, %v", first.Load()-before, err)
 	}
 }

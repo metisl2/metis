@@ -156,7 +156,7 @@ func TestRecoveredFinalityHalt(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			cursor, err := s.node.History().ReplaySourceAt(record.BuildContext().Parent)
+			cursor, err := s.node.History().ArchiveCursorAt(ctx, record.BuildContext().Parent.H)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -166,10 +166,10 @@ func TestRecoveredFinalityHalt(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, err = cursor.Next(&record, raw); !errors.Is(err, l1source.ErrFinalityConflict) || s.node.Halted() {
+			if _, err = s.node.History().CheckReplayBundle(ctx, cursor, &record, storage.ReplayBundle{Source: raw}); !errors.Is(err, l1source.ErrFinalityConflict) || s.node.Halted() {
 				t.Fatal("download misclassified a contradictory endpoint", err)
 			}
-			if _, err := matchEvidenceBundle(storage.ReplayBundle{Witness: []byte{1}, Source: raw}, &record, cursor); !errors.Is(err, l1source.ErrFinalityConflict) {
+			if _, err := matchEvidenceBundle(ctx, s.node.History(), storage.ReplayBundle{Witness: []byte{1}, Source: raw}, &record, cursor); !errors.Is(err, l1source.ErrFinalityConflict) {
 				t.Fatal("download discarded authenticated conflict evidence")
 			}
 			bad := fork
@@ -457,7 +457,7 @@ func TestArchiveFinalityHalt(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := view.GenesisReplaySource().Next(&r, b.Source); !errors.Is(err, l1source.ErrFinalityConflict) || s.node.Halted() {
+		if _, err := view.CheckReplayBundle(ctx, view.GenesisArchiveCursor(), &r, b); !errors.Is(err, l1source.ErrFinalityConflict) || s.node.Halted() {
 			t.Fatal("download missed a pre-snapshot endpoint", err)
 		}
 		checkSourceHalt(t, s, base, "", fork, check())
@@ -496,8 +496,8 @@ func TestArchiveFinalityHalt(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			cursor := s.node.History().GenesisReplaySource()
-			if _, err := cursor.Next(&record, raw); !errors.Is(err, l1source.ErrFinalityConflict) || s.node.Halted() {
+			cursor := s.node.History().GenesisArchiveCursor()
+			if _, err := s.node.History().CheckReplayBundle(ctx, cursor, &record, storage.ReplayBundle{Source: raw}); !errors.Is(err, l1source.ErrFinalityConflict) || s.node.Halted() {
 				t.Fatal("download skipped a conflict with a current candidate", err)
 			}
 			checkSourceHalt(t, s, before, "", fork, s.node.ObserveReplayHistory(&record, &fork))

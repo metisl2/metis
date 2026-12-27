@@ -162,27 +162,28 @@ func (s *service) stageEvidenceSuffix(ctx context.Context, from peer.ID, parent 
 	encoder := gob.NewEncoder(file)
 	var used, expanded int
 	var batch int
-	view := s.node.History()
-	base := view.Records().HistoryBaseHeight()
-	installed, err := view.ReplaySourceAt(parent)
-	if err != nil {
-		return err
+	s.mu.Lock()
+	view, installed := s.node.History(), s.node.CurrentArchiveCursor()
+	s.mu.Unlock()
+	if installed.Head != parent {
+		return errSyncing
 	}
-	published := installed
+	base := view.Records().HistoryBaseHeight()
+	cursor := installed
 	first := parent.H + 1
 	if start <= base {
 		if start != 1 {
 			return errors.New("snapshot overlap needs a range with an authenticated parent")
 		}
 		first = start
-		published = view.GenesisReplaySource()
+		cursor = view.GenesisArchiveCursor()
 	}
 	for h := first; ; h++ {
 		if h > base && h <= parent.H {
 			h = parent.H + 1
-			published = installed
+			cursor = installed
 		}
-		input, err := s.fetchEvidenceHeight(ctx, peers, h, &published)
+		input, err := s.fetchEvidenceHeight(ctx, peers, h, view, &cursor)
 		conflict := errors.Is(err, l1source.ErrFinalityConflict)
 		if err != nil && !conflict {
 			return err
@@ -217,7 +218,7 @@ func (s *service) stageEvidenceSuffix(ctx context.Context, from peer.ID, parent 
 			break
 		}
 	}
-	_, err = file.Seek(0, io.SeekStart)
+	_, err := file.Seek(0, io.SeekStart)
 	return err
 }
 
@@ -265,7 +266,7 @@ func (w chainWriter) installRange(ctx context.Context, end uint64, a *protocol.P
 
 // The record and auxiliary material may come from different peers. Header
 // identities select the record; the node verifies the witness against its parent.
-func (s *service) fetchEvidenceHeight(ctx context.Context, peers p2p.EvidenceSources, h uint64, published *metisnode.ReplaySourceCursor) (metisnode.EvidenceHeight, error) {
+func (s *service) fetchEvidenceHeight(ctx context.Context, peers p2p.EvidenceSources, h uint64, view *metisnode.History, cursor *metisnode.ArchiveCursor) (metisnode.EvidenceHeight, error) {
 	var input metisnode.EvidenceHeight
 	for _, id := range peers.Records {
 		page, err := s.host.HistoryAvailability(ctx, id, p2p.AvailabilityRequest{Height: h})
@@ -281,51 +282,59 @@ func (s *service) fetchEvidenceHeight(ctx context.Context, peers p2p.EvidenceSou
 	if input.Record.Header.Height != h {
 		return input, p2p.ErrMissingHistory
 	}
-	var next metisnode.ReplaySourceCursor
-	// A Gateway rotates a repeated manifest request between its two
-	// verified Archives. Retry a decoded but incomplete base once. The
-	// Gateway already handles transport errors on both paths.
-search:
-	for _, source := range []struct {
-		ids      []peer.ID
-		fetch    func(context.Context, peer.ID, uint64) (storage.ReplayBundle, error)
-		attempts int
-	}{{peers.Witnesses, s.host.FetchBundle, 1}, {peers.Relays, s.host.FetchRelayedBundle, 2}} {
-		for _, id := range source.ids {
-			for range source.attempts {
-				b, err := source.fetch(ctx, id, h)
-				if err != nil {
-					break
-				}
-				next, err = matchEvidenceBundle(b, &input.Record, *published)
-				if errors.Is(err, l1source.ErrFinalityConflict) {
-					input.Source, input.Witness = b.Source, b.Witness
-					return input, err
-				}
-				if err != nil {
-					continue
-				}
-				input.Source, input.Witness = b.Source, b.Witness
-				break search
-			}
-		}
-	}
-	if len(input.Witness) == 0 {
-		return input, p2p.ErrMissingWitness
+	next, err := s.fetchEvidenceWitness(ctx, peers, view, *cursor, &input)
+	if err != nil {
+		return input, err
 	}
 	if protocol.CommitResult(input.Record.Header.Kind) == protocol.Normal {
-		var err error
-		input.Keys, err = s.fetchRangeKeys(ctx, s.node.History(), peers.Keys, &input.Record)
+		input.Keys, err = s.fetchRangeKeys(ctx, view, peers.Keys, &input.Record)
 		if err != nil {
 			return input, err
 		}
 	}
-	*published = next
+	*cursor = next
 	return input, nil
 }
 
+// Keep each attempt scoped to this height. A different Archive may require
+// an entirely different Manifest, even for the same authenticated record.
+func (s *service) fetchEvidenceWitness(ctx context.Context, peers p2p.EvidenceSources, view *metisnode.History, parent metisnode.ArchiveCursor, input *metisnode.EvidenceHeight) (metisnode.ArchiveCursor, error) {
+	h := input.Record.Header.Height
+	try := func(b storage.ReplayBundle, err error) (metisnode.ArchiveCursor, error) {
+		if err != nil {
+			return parent, err
+		}
+		next, err := matchEvidenceBundle(ctx, view, b, &input.Record, parent)
+		if err == nil || errors.Is(err, l1source.ErrFinalityConflict) {
+			input.Source, input.Witness = b.Source, b.Witness
+		}
+		return next, err
+	}
+	for _, id := range peers.Witnesses {
+		next, err := try(s.host.FetchBundle(ctx, id, h))
+		if err == nil || errors.Is(err, l1source.ErrFinalityConflict) {
+			return next, err
+		}
+		if ctx.Err() != nil {
+			return parent, ctx.Err()
+		}
+	}
+	for _, id := range peers.Relays {
+		for _, alternate := range []bool{false, true} {
+			next, err := try(s.host.FetchRelayedBundle(ctx, id, h, alternate))
+			if err == nil || errors.Is(err, l1source.ErrFinalityConflict) {
+				return next, err
+			}
+			if ctx.Err() != nil {
+				return parent, ctx.Err()
+			}
+		}
+	}
+	return parent, p2p.ErrMissingWitness
+}
+
 // A proven record may be available separately from the base bundle.
-func matchEvidenceBundle(b storage.ReplayBundle, record *protocol.ReplayRecord, parent metisnode.ReplaySourceCursor) (metisnode.ReplaySourceCursor, error) {
+func matchEvidenceBundle(ctx context.Context, view *metisnode.History, b storage.ReplayBundle, record *protocol.ReplayRecord, parent metisnode.ArchiveCursor) (metisnode.ArchiveCursor, error) {
 	if len(b.Witness) == 0 {
 		return parent, p2p.ErrMissingWitness
 	}
@@ -335,9 +344,7 @@ func matchEvidenceBundle(b storage.ReplayBundle, record *protocol.ReplayRecord, 
 			return parent, p2p.ErrMissingWitness
 		}
 	}
-	// Leave authenticated contradictions for the installer. A missing or
-	// invalid proof should try the next Archive.
-	return parent.Next(record, b.Source)
+	return view.CheckReplayBundle(ctx, parent, record, b)
 }
 
 func (s *service) fetchRangeKeys(ctx context.Context, view *metisnode.History, peers []peer.ID, r *protocol.ReplayRecord) (map[protocol.Hash]protocol.SigningKey, error) {

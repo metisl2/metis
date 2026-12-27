@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -568,29 +569,8 @@ func TestFinalizedSettlementPeer(t *testing.T) {
 	if err := local.host.Connect(ctx, peer.AddrInfo{ID: remote.host.ID(), Addrs: remote.host.Addrs()}); err != nil {
 		t.Fatal(err)
 	}
-	var manifests da.SettledManifests
-	for h := uint64(1); h <= 2; h++ {
-		raw, err := remote.node.Records().InstalledRecord(h)
-		if err != nil {
-			t.Fatal(err)
-		}
-		m, _, err := da.BuildBatch([][]byte{raw}, remote.image.Schedule, remote.image.GenesisAnchorRoot(), nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		manifests = append(manifests, m)
-	}
-	commitment, err := manifests.ID()
-	if err != nil {
-		t.Fatal(err)
-	}
-	head := remote.node.Head()
-	box, err := remote.node.InstalledOutbox(head)
-	if err != nil {
-		t.Fatal(err)
-	}
-	f := protocol.FinalizedRange{ID: common.Hash{1}, BatchCommitment: commitment, RegisteredID: common.Hash{2}, HistoryVersion: 1, Head: head.BlockAnchor(), Outbox: &box}
-	view := protocol.SettlementFacts{Network: local.image.NetworkInstanceID(), Genesis: local.image.Commitments.GenesisBlockID, Instance: common.Hash{3}, Finalized: new(head.BlockAnchor()), FinalizedID: f.ID, FinalizedRecords: []protocol.FinalizedRange{f}}
+	manifests, view := finalizedBatches(t, remote)
+	commitment, head := view.FinalizedRecords[0].BatchCommitment, remote.node.Head()
 	if err := local.node.PublishSettlement(view); err != nil {
 		t.Fatal(err)
 	}
@@ -626,5 +606,144 @@ func TestFinalizedSettlementPeer(t *testing.T) {
 	got, err := remote.host.FetchFinalizedManifest(ctx, local.host.ID(), commitment)
 	if err != nil || !got.Equal(manifests) {
 		t.Fatal("peer did not retain complete Manifest list", err)
+	}
+}
+
+func finalizedBatches(t *testing.T, remote *service) (da.SettledManifests, protocol.SettlementFacts) {
+	t.Helper()
+	var manifests da.SettledManifests
+	for h := uint64(1); h <= remote.node.Head().H; h++ {
+		raw, err := remote.node.Records().InstalledRecord(h)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m, _, err := da.BuildBatch([][]byte{raw}, remote.image.Schedule, remote.image.GenesisAnchorRoot(), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		manifests = append(manifests, m)
+	}
+	commitment, err := manifests.ID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	head := remote.node.Head()
+	box, err := remote.node.InstalledOutbox(head)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := protocol.FinalizedRange{ID: common.Hash{1}, BatchCommitment: commitment, RegisteredID: common.Hash{2}, HistoryVersion: 1, Head: head.BlockAnchor(), Outbox: &box}
+	view := protocol.SettlementFacts{Network: remote.image.NetworkInstanceID(), Genesis: remote.image.Commitments.GenesisBlockID, Instance: common.Hash{3}, Finalized: new(head.BlockAnchor()), FinalizedID: f.ID, FinalizedRecords: []protocol.FinalizedRange{f}}
+	return manifests, view
+}
+
+func TestFinalizedGatewayWitnessFailover(t *testing.T) {
+	ctx := t.Context()
+	nodes := archivedServices(t, "consensus", "consensus", "consensus")
+	gateway, archives := nodes[0], nodes[1:]
+	history := unpackHistory(t, "consensus")
+	for _, s := range nodes {
+		if err := s.bootstrap(ctx, history, 5); err != nil {
+			t.Fatal(err)
+		}
+	}
+	connect := func(t *testing.T, from, to *service) {
+		t.Helper()
+		if err := from.host.Connect(t.Context(), peer.AddrInfo{ID: to.host.ID(), Addrs: to.host.Addrs()}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, archive := range archives {
+		connect(t, gateway, archive)
+		gateway.archives = append(gateway.archives, archive.host.ID())
+	}
+	gateway.retention.Mode = HistoryFull
+	gateway.handlers(ctx, true)
+	manifests, view := finalizedBatches(t, gateway)
+	if err := gateway.node.PublishSettlement(view); err != nil {
+		t.Fatal(err)
+	}
+	if err := gateway.node.InstallFinalizedRange(ctx, manifests, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := gateway.pruneWitnesses(ctx, 1, 5); err != nil {
+		t.Fatal(err)
+	}
+	// Five Batches in one settlement exceed the old four-entry relay cache.
+	// Only one Archive serves a proof-only base. A chunk of the signed
+	// representation cannot satisfy the other Manifest, or vice versa.
+	for _, tc := range []struct {
+		name      string
+		proofOnly int
+		faults    [2]string
+		want      [2]int32
+	}{
+		{"healthy", 0, [2]string{}, [2]int32{1, 0}},
+		{"missing manifest", 0, [2]string{"manifest"}, [2]int32{1, 1}},
+		{"missing chunk", 0, [2]string{"chunk"}, [2]int32{1, 1}},
+		{"missing signed chunk", 1, [2]string{"chunk"}, [2]int32{1, 1}},
+		{"truncated witness", 0, [2]string{"truncated"}, [2]int32{1, 1}},
+		{"truncated signed witness", 1, [2]string{"truncated"}, [2]int32{1, 1}},
+		{"unavailable standby", 0, [2]string{"", "manifest"}, [2]int32{1, 0}},
+		{"both invalid", 0, [2]string{"truncated", "truncated"}, [2]int32{1, 1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var requests [2]atomic.Int32
+			for i, archive := range archives {
+				server := archive.host.ServeHistory(func(h uint64) (storage.ReplayBundle, error) {
+					b, err := archive.node.ExportBundle(h)
+					if h == 5 && err == nil {
+						if i == tc.proofOnly {
+							b.Record = nil
+						}
+						if tc.faults[i] == "truncated" {
+							b.Witness = b.Witness[:len(b.Witness)-1]
+						}
+					}
+					return b, err
+				})
+				archive.host.Handle(p2p.History, func(id peer.ID, raw []byte) ([]byte, error) {
+					var h uint64
+					if err := p2p.Decode(raw, &h); err != nil {
+						return nil, err
+					}
+					if h == 5 {
+						requests[i].Add(1)
+						if tc.faults[i] == "manifest" {
+							return nil, p2p.ErrMissingWitness
+						}
+					}
+					return server.Manifest(id, raw)
+				})
+				if tc.faults[i] == "chunk" {
+					archive.host.Handle(p2p.Chunk, func(id peer.ID, raw []byte) ([]byte, error) {
+						var q p2p.ChunkRequest
+						if err := p2p.Decode(raw, &q); err != nil || q.Height == 5 {
+							return nil, p2p.ErrMissingWitness
+						}
+						return server.Chunk(id, raw)
+					})
+				}
+			}
+			client := serviceAtGenesis(t, testGenesis, "")
+			if err := client.node.PublishSettlement(view); err != nil {
+				t.Fatal(err)
+			}
+			connect(t, client, gateway)
+			parent := client.commonHead()
+			err := client.pullFinalized(t.Context(), gateway.host.ID())
+			got := [2]int32{requests[0].Load(), requests[1].Load()}
+			bothFailed := tc.faults[0] != "" && tc.faults[1] != ""
+			if got != tc.want || client.node.Halted() || (err != nil) != bothFailed {
+				t.Fatalf("H%d, manifests %v, halted %t: %v", client.commonHead().H, got, client.node.Halted(), err)
+			}
+			if bothFailed {
+				if client.commonHead() != parent {
+					t.Fatal("failed preflight published a partial range")
+				}
+			} else if client.commonHead() != gateway.commonHead() {
+				t.Fatal("recovered head differs from signed history")
+			}
+		})
 	}
 }

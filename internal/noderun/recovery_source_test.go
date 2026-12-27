@@ -174,10 +174,7 @@ func TestRecoveredHistoryBoundary(t *testing.T) {
 		{"missing finality branch", encode(noFinality)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			published, err := s.node.History().ReplaySourceAt(before)
-			if err != nil {
-				t.Fatal(err)
-			}
+			cursor := s.node.CurrentArchiveCursor()
 			bad := serviceAtGenesis(t, source, "")
 			bad.host.ServeHistoryParts(func(h, part uint64) (storage.ReplayBundle, storage.WitnessIndex, error) {
 				out, idx, err := native.node.ExportReplayPart(h, part)
@@ -213,16 +210,17 @@ func TestRecoveredHistoryBoundary(t *testing.T) {
 				t.Fatal(err)
 			}
 			peers := p2p.EvidenceSources{Records: []peer.ID{native.host.ID()}, Witnesses: []peer.ID{bad.host.ID()}}
-			if _, err := s.fetchEvidenceHeight(ctx, peers, 3, &published); !errors.Is(err, p2p.ErrMissingWitness) {
+			if _, err := s.fetchEvidenceHeight(ctx, peers, 3, s.node.History(), &cursor); !errors.Is(err, p2p.ErrMissingWitness) {
 				t.Error("incomplete first source selected", err)
 			}
 			peers.Witnesses = append(peers.Witnesses, native.host.ID())
-			input, err := s.fetchEvidenceHeight(ctx, peers, 3, &published)
+			input, err := s.fetchEvidenceHeight(ctx, peers, 3, s.node.History(), &cursor)
 			if err != nil || !bytes.Equal(input.Source, next.Source) || !bytes.Equal(input.Witness, next.Witness) {
 				t.Error("did not retry with complete source", err)
 			}
 			peers.Witnesses, peers.Relays = nil, []peer.ID{gateway.host.ID()}
-			input, err = s.fetchEvidenceHeight(ctx, peers, 3, &published)
+			cursor = s.node.CurrentArchiveCursor()
+			input, err = s.fetchEvidenceHeight(ctx, peers, 3, s.node.History(), &cursor)
 			if err != nil || !bytes.Equal(input.Source, next.Source) || !bytes.Equal(input.Witness, next.Witness) || !firstTried.Load() || !secondTried.Load() {
 				t.Fatal("single Gateway did not switch after the incomplete Archive", err)
 			}

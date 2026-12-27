@@ -678,18 +678,15 @@ func checkPrunedGateway(t *testing.T, s *service, archives [2]*service, source s
 		var err error
 		switch h {
 		case 1:
-			bundle, err = client.host.FetchRelayedBundle(ctx, relay, h)
+			bundle, err = client.host.FetchRelayedBundle(ctx, relay, h, false)
 		case 2:
 			peers := p2p.EvidenceSources{Records: []peer.ID{relay}, Relays: []peer.ID{relay}}
-			published, e := client.node.History().ReplaySourceAt(client.node.Head())
-			if e != nil {
-				t.Fatal(e)
-			}
-			input, e := client.fetchEvidenceHeight(ctx, peers, h, &published)
+			cursor := client.node.CurrentArchiveCursor()
+			input, e := client.fetchEvidenceHeight(ctx, peers, h, client.node.History(), &cursor)
 			if e != nil || !tried.Load() || len(input.Source) == 0 {
 				t.Fatal("incomplete first Archive blocked second", e)
 			}
-			bundle, err = client.host.FetchRelayedBundle(ctx, relay, h)
+			bundle, err = client.host.FetchRelayedBundle(ctx, relay, h, false)
 			if err != nil || len(bundle.Record) == 0 || !bytes.Equal(bundle.Witness, input.Witness) {
 				t.Fatal("missing relayed signature or Witness", err)
 			}

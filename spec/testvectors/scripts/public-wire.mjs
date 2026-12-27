@@ -116,6 +116,8 @@ emit({
   },
   archiveWitnessRelay: {
     height: 7,
+    alternateSSZ:
+      "0x" + Buffer.concat([uintLE(129, 1), uintLE(5, 4), uintLE(7, 8)]).toString("hex"),
     ssz: "0x" + Buffer.concat([uintLE(1, 1), uintLE(5, 4), uintLE(7, 8)]).toString("hex"),
   },
   instance,

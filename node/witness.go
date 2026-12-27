@@ -96,8 +96,8 @@ func (n *History) replayWitness(ctx context.Context, r *protocol.Record, encoded
 	})
 }
 
-// ArchiveCursor retains the authenticated inputs needed by the next stateless
-// replay. It is advanced only after validating the original signed record.
+// ArchiveCursor retains the inputs needed by the next stateless replay.
+// A speculative download cursor has no authority to publish history.
 type ArchiveCursor struct {
 	Head              protocol.Head
 	Published         l1source.Anchor
@@ -147,7 +147,20 @@ func (n *History) AdvanceArchiveCursor(ctx context.Context, cur ArchiveCursor, r
 func (n *Node) AdvanceProvenArchiveCursor(ctx context.Context, cur ArchiveCursor, r *protocol.ReplayRecord, b storage.ReplayBundle, anchors RecoveredAnchors) (ArchiveCursor, *consensus.CandidateOpening, error) {
 	work := n.working()
 	work.recoveredAnchors = anchors
-	return work.advanceArchiveCursor(cur, r.BuildContext().PublicationPlan, b, n.haltSource, func(round consensus.Round, headers func(ethdb.Database) core.ChainContext) (consensus.WitnessResult, error) {
+	return work.advanceProvenCursor(ctx, cur, r, b, n.haltSource)
+}
+
+// CheckReplayBundle tries one untrusted download against a tentative parent.
+// Only installation can authenticate the complete range or persist a halt.
+func (n *History) CheckReplayBundle(ctx context.Context, cur ArchiveCursor, r *protocol.ReplayRecord, b storage.ReplayBundle) (ArchiveCursor, error) {
+	work := n.working(&n.installedState, &replayCursor{source: n.publishedSource})
+	conflict := func(*l1source.History) error { return l1source.ErrFinalityConflict }
+	next, _, err := work.advanceProvenCursor(ctx, cur, r, b, conflict)
+	return next, err
+}
+
+func (work *workingState) advanceProvenCursor(ctx context.Context, cur ArchiveCursor, r *protocol.ReplayRecord, b storage.ReplayBundle, halt func(*l1source.History) error) (ArchiveCursor, *consensus.CandidateOpening, error) {
+	return work.advanceArchiveCursor(cur, r.BuildContext().PublicationPlan, b, halt, func(round consensus.Round, headers func(ethdb.Database) core.ChainContext) (consensus.WitnessResult, error) {
 		return round.ReplayProofWitness(ctx, r, b.Witness, headers)
 	})
 }
