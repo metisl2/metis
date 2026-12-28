@@ -131,6 +131,21 @@ func (n Records) InstalledNativeReplay(height uint64) (protocol.NativeReplay, er
 	return row.RequireNative()
 }
 
+// ReplayAvailability is a discovery hint for a pinned history view. A
+// mandatory native input error fails the request. Missing or damaged
+// optional witnesses only make the signed representation unavailable.
+func (n Records) ReplayAvailability(height uint64) (protocol.NativeReplay, bool, error) {
+	row, err := n.InstalledReplay(height)
+	if err != nil {
+		return protocol.NativeReplay{}, false, err
+	}
+	f, err := row.RequireNative()
+	if err != nil {
+		return protocol.NativeReplay{}, false, err
+	}
+	return f, storage.CheckSignedRecord(n.cl, row) == nil, nil
+}
+
 func (n Records) SignedHeaderAt(height uint64) (protocol.SignedHeader, error) {
 	if height == 0 || height > n.head.H || (n.historyBase != nil && height <= n.historyBase.H) {
 		return protocol.SignedHeader{}, errors.New("height outside installed history")

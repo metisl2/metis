@@ -211,15 +211,16 @@ func exportBatches(ctx context.Context, n *metisnode.Node, a *da.Archive, prepar
 		}
 		openings[i] = opening
 		current, err := rangeFacts(ctx, n, records, transitions, func(r protocol.PublicReplay) (protocol.NativeReplay, error) {
-			// Private State exports use only originals frozen under this BatchID.
+			// Only an invalid decision needs a private supplement. The
+			// recovered Batch already authenticated all other public records.
 			if r.Kind() != protocol.InvalidPayload {
 				return r.OpenNative(nil)
 			}
-			original, err := a.PreparedInput(p.ID, r.Header().Height, da.InvalidCandidateInput)
+			full, err := a.PreparedNativeReplay(p.ID, r)
 			if err != nil {
 				return protocol.NativeReplay{}, fmt.Errorf("batch %s invalid candidate H%d: %w", p.ID, r.Header().Height, err)
 			}
-			return r.OpenNative(original)
+			return full, nil
 		})
 		if err != nil {
 			return nil, nil, err

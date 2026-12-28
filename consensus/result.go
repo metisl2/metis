@@ -136,7 +136,7 @@ func (round Round) replayAuction(ctx context.Context, r protocol.PublicReplay, f
 	} else {
 		var predicate uint8
 		var computedFault *protocol.KeyRevealFaultLocator
-		native, candidate, predicate, computedFault, err = round.evaluateAuction(ctx, production, r.Header(), full.AppendOriginal(nil), (*state.RequestContext).ReplayKeyReveals, start, end)
+		native, candidate, predicate, computedFault, err = round.evaluateAuction(ctx, production, r.Header(), round.replayCandidate(full), (*state.RequestContext).ReplayKeyReveals, start, end)
 		if err != nil {
 			return Successor{}, err
 		}
@@ -159,7 +159,7 @@ func (round Round) replayAuction(ctx context.Context, r protocol.PublicReplay, f
 }
 
 func (round Round) replayValidator(ctx context.Context, r *protocol.NativeReplay) (Successor, error) {
-	native, c, err := round.evaluateValidator(ctx, r.Public().Body().BuildContext(), r.AppendOriginal(nil), (*state.RequestContext).ReplayKeyReveals)
+	native, c, err := round.evaluateValidator(ctx, r.Public().Body().BuildContext(), round.replayCandidate(r), (*state.RequestContext).ReplayKeyReveals)
 	if err != nil {
 		return Successor{}, err
 	}

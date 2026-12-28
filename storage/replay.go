@@ -293,7 +293,31 @@ func ReadSignedRecord(db ethdb.KeyValueReader, height uint64) ([]byte, error) {
 
 // LoadSignedRecord resolves native material for a row from
 // LoadReplay. The caller independently verifies signatures and role authority.
-func LoadSignedRecord(db ethdb.KeyValueReader, row ReplayRow) (_ *protocol.Record, err error) {
+func LoadSignedRecord(db ethdb.KeyValueReader, row ReplayRow) (*protocol.Record, error) {
+	m, err := loadSignedMaterials(db, row)
+	if err != nil {
+		return nil, err
+	}
+	return m.native.WithWitnesses(m.sidecar.Signatures, m.keys, m.sidecar.KeyRevealWitnesses)
+}
+
+// CheckSignedRecord checks reconstructibility in one read view. It does not
+// verify signatures or grant permission to sign or install this height.
+func CheckSignedRecord(db ethdb.KeyValueReader, row ReplayRow) error {
+	m, err := loadSignedMaterials(db, row)
+	if err != nil {
+		return err
+	}
+	return m.native.CheckWitnesses(m.sidecar.Signatures, m.keys, m.sidecar.KeyRevealWitnesses)
+}
+
+type signedMaterials struct {
+	native  protocol.NativeReplay
+	sidecar protocol.SignatureSidecar
+	keys    []protocol.SigningKey
+}
+
+func loadSignedMaterials(db ethdb.KeyValueReader, row ReplayRow) (_ *signedMaterials, err error) {
 	replay := row.Public()
 	if replay.Kind() == 0 {
 		return nil, errors.New("uninitialized replay row")
@@ -349,5 +373,5 @@ func LoadSignedRecord(db ethdb.KeyValueReader, row ReplayRow) (_ *protocol.Recor
 	} else if err := checkRevealOpenings(auth.Reveals(), witness.Sidecar.KeyRevealWitnesses); err != nil {
 		return nil, err
 	}
-	return native.WithWitnesses(witness.Sidecar.Signatures, keys, witness.Sidecar.KeyRevealWitnesses)
+	return &signedMaterials{native, witness.Sidecar, keys}, nil
 }

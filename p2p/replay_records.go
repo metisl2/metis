@@ -74,7 +74,7 @@ type AvailabilityPage struct {
 type CanonicalReplaySource interface {
 	Head() protocol.Head
 	FirstReplay(uint64) (uint64, error)
-	InstalledRecord(uint64) ([]byte, error)
+	ReplayAvailability(uint64) (protocol.NativeReplay, bool, error)
 	BlockIDAt(uint64) (common.Hash, error)
 	InstalledNativeReplay(uint64) (protocol.NativeReplay, error)
 }
@@ -170,7 +170,7 @@ func (q AvailabilityRequest) page(v CanonicalReplaySource) (AvailabilityPage, er
 	if page.FirstReplay == 0 || q.Height < page.FirstReplay || q.Height > page.ViewHeight {
 		return page, nil
 	}
-	r, err := v.InstalledNativeReplay(q.Height)
+	r, signed, err := v.ReplayAvailability(q.Height)
 	if err != nil {
 		return AvailabilityPage{}, err
 	}
@@ -187,8 +187,7 @@ func (q AvailabilityRequest) page(v CanonicalReplaySource) (AvailabilityPage, er
 		return AvailabilityPage{}, err
 	}
 	page.Record = ReplayRecordRequest{Height: q.Height, Parent: r.Public().Header().ParentID, BlockID: last, RecordHash: hash}
-	_, err = v.InstalledRecord(q.Height)
-	page.HasRawSignatures = err == nil
+	page.HasRawSignatures = signed
 	return page, nil
 }
 

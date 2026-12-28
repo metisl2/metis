@@ -563,7 +563,8 @@ func (n *Node) Import(ctx context.Context, data []byte) error {
 
 func (n *Node) importRecord(ctx context.Context, data []byte, r *protocol.Record, check func(*protocol.Record, protocol.Head) error) (retErr error) {
 	if r.Header.Height <= n.head.H {
-		return n.checkInstalledRecord(data, r)
+		_, err := n.checkInstalledRecord(data, r)
+		return err
 	}
 	if n.observed != nil && r.Header != n.observed.Header {
 		return n.ObserveNextHeader(protocol.SignedHeader{Header: r.Header, Signature: r.Signature}, nil)

@@ -3,12 +3,14 @@ package da
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"io/fs"
 	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/ethereum/go-ethereum/crypto/kzg4844"
+	"github.com/ethereum/go-ethereum/ethdb"
 
 	"github.com/metisl2/metis/internal/testarchive"
 	"github.com/metisl2/metis/internal/testda"
@@ -111,31 +113,94 @@ func TestPreparedCandidateResources(t *testing.T) {
 	}
 }
 
-// Measure a two-penalty export with the Manifest cache empty or already warm.
-func BenchmarkReplaySeparationPrepared(b *testing.B) {
-	raw, heads := mixedRecords(b)
-	a, err := OpenArchive(b.TempDir(), false)
+type preparedReads struct {
+	ethdb.KeyValueStore
+	reads map[string]int
+}
+
+func (d preparedReads) Get(key []byte) ([]byte, error) {
+	d.reads[string(key)]++
+	return d.KeyValueStore.Get(key)
+}
+
+func frozenPenalties(t testing.TB) (*Archive, Prepared, [2]protocol.PublicReplay, [2][]byte) {
+	t.Helper()
+	raw, heads := mixedRecords(t)
+	a, err := OpenArchive(t.TempDir(), false)
 	if err != nil {
-		b.Fatal(err)
+		t.Fatal(err)
 	}
-	defer func() { _ = a.Close() }()
-	p, err := a.Collect(b.Context(), heads[0], SettlementTarget{}, v1Schedule, CollectionPolicy{Opening: testda.PublishedOpening, Through: 5, MaxWait: time.Minute}, func(_ context.Context, h uint64) ([]byte, error) { return raw[h], nil })
+	t.Cleanup(func() { _ = a.Close() })
+	p, err := a.Collect(t.Context(), heads[0], SettlementTarget{}, v1Schedule, CollectionPolicy{Opening: testda.PublishedOpening, Through: 5, MaxWait: time.Minute}, func(_ context.Context, h uint64) ([]byte, error) { return raw[h], nil })
 	if err != nil || p.Manifest.EndHeight != 5 {
-		b.Fatal(err)
+		t.Fatal(err)
 	}
 	var public [2]protocol.PublicReplay
 	var expected [2][]byte
 	for i, h := range []uint64{3, 5} {
 		r, e := protocol.DecodeRecord(raw[h])
 		if e != nil {
-			b.Fatal(e)
+			t.Fatal(e)
 		}
 		expected[i] = r.OriginalInput
 		public[i], e = r.PublicReplay()
 		if e != nil {
-			b.Fatal(e)
+			t.Fatal(e)
 		}
 	}
+
+	return a, p, public, expected
+}
+
+func TestPreparedNativeReplayReads(t *testing.T) {
+	a, p, public, expected := frozenPenalties(t)
+	d := preparedReads{a.db, make(map[string]int)}
+	a.db = d
+	a.replayHashes.Remove(p.ID)
+	for _, cold := range []bool{true, false} {
+		clear(d.reads)
+		for i, r := range public {
+			f, err := a.PreparedNativeReplay(p.ID, r)
+			if err != nil || !f.EqualOriginal(expected[i]) || !f.Public().Equal(r) {
+				t.Fatal("wrong frozen input", err)
+			}
+		}
+		for h := uint64(1); h <= 5; h++ {
+			pub, private := 0, 0
+			if cold {
+				pub = 1
+			}
+			if h == 3 || h == 5 {
+				pub++
+				private++
+			}
+			if cold && h == 3 {
+				pub--
+			} // The first requested record also authenticates its Manifest slot.
+			got := d.reads[string(proverInputRef(p.ID, h, ReplayInput))]
+			orig := d.reads[string(proverInputRef(p.ID, h, InvalidCandidateInput))]
+			if got != pub || orig != private {
+				t.Fatalf("cold=%v H%d replay=%d want %d original=%d want %d", cold, h, got, pub, orig, private)
+			}
+		}
+	}
+	// A valid but unrelated decision for H3 must not select the private object.
+	other := public[0].Header()
+	other.Time++
+	changed, _, err := protocol.ReconstructPublicReplay(other, public[0].Body(), public[0].AppendTail(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	clear(d.reads)
+	if _, err := a.PreparedNativeReplay(p.ID, changed); !errors.Is(err, errUnusableArtifact) || d.reads[string(proverInputRef(p.ID, 3, InvalidCandidateInput))] != 0 {
+		t.Fatal("unbound private read", err)
+	}
+}
+
+// Measure a two-penalty export with the Manifest cache empty or already warm.
+func BenchmarkReplaySeparationPrepared(b *testing.B) {
+	a, p, public, expected := frozenPenalties(b)
+	var err error
 	for _, mode := range []string{"cold", "warm"} {
 		b.Run(mode, func(b *testing.B) {
 			var got [2]protocol.NativeReplay
@@ -144,11 +209,7 @@ func BenchmarkReplaySeparationPrepared(b *testing.B) {
 					a.replayHashes.Remove(p.ID)
 				}
 				for i, r := range public {
-					input, e := a.PreparedInput(p.ID, r.Header().Height, InvalidCandidateInput)
-					if e != nil {
-						b.Fatal(e)
-					}
-					got[i], err = r.OpenNative(input)
+					got[i], err = a.PreparedNativeReplay(p.ID, r)
 					if err != nil {
 						b.Fatal(err)
 					}

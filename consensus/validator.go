@@ -56,9 +56,9 @@ func (n Round) ProductionHeaders(c protocol.BuildContext, bid *BidTerms) (*types
 	return parent, h, err
 }
 
-func (n Round) evaluateValidator(ctx context.Context, c protocol.BuildContext, original []byte, check revealCheck) (state.BidState, *execution.Candidate, error) {
+func (n Round) evaluateValidator(ctx context.Context, c protocol.BuildContext, decode candidateDecoder, check revealCheck) (state.BidState, *execution.Candidate, error) {
 	var zero state.BidState
-	input, predicate, err := n.decodeCandidate(original)
+	input, predicate, err := decode()
 	if err != nil || predicate != 0 {
 		return zero, nil, invalidDecision{errors.Join(err, errors.New("invalid validator candidate"))}
 	}

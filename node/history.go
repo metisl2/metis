@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -16,22 +17,54 @@ import (
 	"github.com/metisl2/metis/storage"
 )
 
-// Repeated delivery can authenticate an equivalent representation after an
-// unsigned restore. Only original retained bytes take the fast path.
-func (n *Node) checkInstalledRecord(raw []byte, r *protocol.Record) error {
-	records := n.Records()
-	saved, err := records.InstalledRecord(r.Header.Height)
-	if errors.Is(err, chainview.ErrSignedRecordUnavailable) {
-		prior, err := records.InstalledPublicReplay(r.Header.Height)
-		if err != nil {
-			return err
+// CheckSignedOverlap authenticates a repeated delivery against the same
+// row that determines whether a separate penalty rejudgment is required.
+// Bind the requested height before treating the header as conflict evidence.
+func (n *Node) CheckSignedOverlap(height uint64, raw []byte) (storage.ReplayRow, error) {
+	if n.halted {
+		return storage.ReplayRow{}, consensus.ErrSafetyHalt
+	}
+	r, err := protocol.DecodeRecord(raw)
+	if err != nil {
+		return storage.ReplayRow{}, err
+	}
+	if r.Header.Height != height {
+		return storage.ReplayRow{}, fmt.Errorf("signed record differs from published replay inputs: archive returned height %d for %d", r.Header.Height, height)
+	}
+	return n.checkInstalledRecord(raw, r)
+}
+
+// Only original retained bytes take the fast path.
+func (n *Node) checkInstalledRecord(raw []byte, r *protocol.Record) (storage.ReplayRow, error) {
+	row, saved, err := n.installedRepresentation(r.Header.Height)
+	if err != nil {
+		return storage.ReplayRow{}, err
+	}
+	if !bytes.Equal(raw, saved) {
+		prior := row.Public()
+		if err := n.checkReplayConflict(&prior, raw, r); err != nil {
+			return storage.ReplayRow{}, err
 		}
-		return n.checkReplayConflict(&prior, raw, r)
 	}
-	if err != nil || bytes.Equal(raw, saved) {
-		return err
+	return row, nil
+}
+
+// A signed representation is optional for restored history. Resolve it
+// against the same row used for conflict detection and comparison.
+func (n *History) installedRepresentation(height uint64) (storage.ReplayRow, []byte, error) {
+	row, err := n.Records().InstalledReplay(height)
+	if err != nil {
+		return storage.ReplayRow{}, nil, err
 	}
-	return n.checkConflict(saved, raw, r)
+	record, err := storage.LoadSignedRecord(n.cl, row)
+	if errors.Is(err, chainview.ErrSignedRecordUnavailable) {
+		return row, nil, nil
+	}
+	if err != nil {
+		return storage.ReplayRow{}, nil, err
+	}
+	raw, err := protocol.MarshalSSZ(record)
+	return row, raw, err
 }
 
 // A node may have imported history while its signer was offline. Before opening
@@ -192,18 +225,15 @@ func validatorOpening(r *protocol.Record) *protocol.SigningKey {
 // original role keys at height. This read-only check also accepts an equivalent
 // signature representation from an independent archive.
 func (v *History) VerifyInstalledRecord(height uint64, raw []byte) (*protocol.Record, error) {
-	known, err := v.Records().InstalledRecord(height)
-	if err != nil && !errors.Is(err, chainview.ErrSignedRecordUnavailable) {
+	row, known, err := v.installedRepresentation(height)
+	if err != nil {
 		return nil, err
 	}
 	r, err := protocol.DecodeRecord(raw)
 	if err != nil || bytes.Equal(raw, known) {
 		return r, err
 	}
-	prior, err := v.Records().InstalledPublicReplay(height)
-	if err != nil {
-		return nil, err
-	}
+	prior := row.Public()
 	if err := v.verifyRecordRepresentation(&prior, r); err != nil {
 		return nil, err
 	}

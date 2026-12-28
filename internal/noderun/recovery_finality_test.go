@@ -798,6 +798,13 @@ func (v alternateReplayTip) BlockIDAt(h uint64) (common.Hash, error) {
 	return v.CanonicalReplaySource.BlockIDAt(h)
 }
 
+func (v alternateReplayTip) ReplayAvailability(h uint64) (protocol.NativeReplay, bool, error) {
+	if h == v.tip.Public().Header().Height {
+		return v.tip, false, nil
+	}
+	return v.CanonicalReplaySource.ReplayAvailability(h)
+}
+
 func (v alternateReplayTip) InstalledNativeReplay(h uint64) (protocol.NativeReplay, error) {
 	if h == v.tip.Public().Header().Height {
 		return v.tip, nil

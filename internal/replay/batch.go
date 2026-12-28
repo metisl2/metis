@@ -107,6 +107,16 @@ func installRecords(ctx context.Context, n *metisnode.Node, history, signed stri
 }
 
 func importSignedReplay(ctx context.Context, n *metisnode.Node, history string, disk *os.Root, h uint64, raw []byte, expected *protocol.PublicReplay) error {
+	if h <= n.Head().H {
+		row, err := n.CheckSignedOverlap(h, raw)
+		if err != nil {
+			return err
+		}
+		if expected != nil && !row.Public().Equal(*expected) {
+			return errors.New("signed record differs from published replay inputs")
+		}
+		return checkSignedOverlap(ctx, n, history, disk, raw, row)
+	}
 	record, err := protocol.DecodeRecord(raw)
 	if err != nil {
 		return err
@@ -117,23 +127,12 @@ func importSignedReplay(ctx context.Context, n *metisnode.Node, history string, 
 		}
 		return fmt.Errorf("archive returned height %d for %d", record.Header.Height, h)
 	}
-	overlap := h <= n.Head().H
-	if overlap {
-		// Authenticate a competing header before checking its body or asking
-		// for History. Never stage a new candidate for an installed height.
-		if err := n.Import(ctx, raw); err != nil {
-			return err
-		}
-	}
 	input, err := record.PublicReplay()
 	if err != nil {
 		return err
 	}
 	if expected != nil && !input.Equal(*expected) {
 		return errors.New("signed record differs from published replay inputs")
-	}
-	if overlap {
-		return checkSignedOverlap(ctx, n, history, disk, raw, input)
 	}
 	src, err := settled.ReadHistory(history, h)
 	if err != nil {
@@ -145,17 +144,14 @@ func importSignedReplay(ctx context.Context, n *metisnode.Node, history string, 
 	return n.Import(ctx, raw)
 }
 
-func checkSignedOverlap(ctx context.Context, n *metisnode.Node, history string, disk *os.Root, raw []byte, input protocol.PublicReplay) error {
+func checkSignedOverlap(ctx context.Context, n *metisnode.Node, history string, disk *os.Root, raw []byte, installed storage.ReplayRow) error {
+	input := installed.Public()
 	h := input.Header().Height
 	src, err := settled.ReadHistory(history, h)
 	if err != nil {
 		return err
 	}
 	if input.Kind() == protocol.InvalidPayload {
-		installed, err := n.Records().InstalledReplay(h)
-		if err != nil {
-			return err
-		}
 		if _, ok := installed.Native(); !ok {
 			witness, err := disk.ReadFile(fmt.Sprintf("%d.witness.rlp", h))
 			if err != nil && !errors.Is(err, os.ErrNotExist) {

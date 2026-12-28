@@ -249,7 +249,7 @@ func (n *Node) ReplaySigned(ctx context.Context, b storage.SignedReplay, matches
 	}
 	signed := protocol.SignedHeader{Header: r.Header, Signature: r.Signature}
 	if r.Header.Height <= n.head.H {
-		err := n.checkInstalledRecord(b.Record, r)
+		_, err := n.checkInstalledRecord(b.Record, r)
 		if err == nil && retainReceipt != nil && r.Header.Height == n.head.H {
 			err = retainReceipt(signed)
 		}
@@ -676,18 +676,19 @@ func (n *History) ExportArchive(ctx context.Context, h uint64) (Archive, error) 
 	if err := ctx.Err(); err != nil {
 		return Archive{}, err
 	}
-	raw, err := n.Records().InstalledRecord(h)
+	row, err := n.Records().InstalledReplay(h)
 	if err != nil {
 		return Archive{}, err
 	}
-	r, err := protocol.DecodeRecord(raw)
+	r, err := storage.LoadSignedRecord(n.cl, row)
 	if err != nil {
 		return Archive{}, err
 	}
-	replay, err := r.PublicReplay()
+	raw, err := protocol.MarshalSSZ(r)
 	if err != nil {
 		return Archive{}, err
 	}
+	replay := row.Public()
 	m, err := n.openTransition(ctx, &replay)
 	if err != nil {
 		return Archive{}, err

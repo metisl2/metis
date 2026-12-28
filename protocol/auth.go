@@ -137,8 +137,15 @@ func (r ResultBody) signed(header ResultHeader, original []byte, sigs []NativeSi
 	return out
 }
 
-// WithWitnesses reconstructs a signed archive carrier for native verification.
-func (f NativeReplay) WithWitnesses(sigs []NativeSignature, keys []SigningKey, reveals []KeyRevealSidecar) (*Record, error) {
+// CheckWitnesses applies the same structural and size checks as signed
+// reconstruction without copying a candidate or serializing the record.
+func (f NativeReplay) CheckWitnesses(sigs []NativeSignature, keys []SigningKey, reveals []KeyRevealSidecar) error {
+	_, err := f.witnessRecord(sigs, keys, reveals)
+	return err
+}
+
+// The returned carrier borrows its inputs and stays inside this package.
+func (f NativeReplay) witnessRecord(sigs []NativeSignature, keys []SigningKey, reveals []KeyRevealSidecar) (*Record, error) {
 	b := f.public.body
 	if b.producer == nil {
 		return nil, errProduction
@@ -154,6 +161,15 @@ func (f NativeReplay) WithWitnesses(sigs []NativeSignature, keys []SigningKey, r
 	if size > MaxRecordBytes {
 		return nil, errors.New("oversized reconstructed record")
 	}
+	return &out, nil
+}
+
+// WithWitnesses reconstructs a signed archive carrier for native verification.
+func (f NativeReplay) WithWitnesses(sigs []NativeSignature, keys []SigningKey, reveals []KeyRevealSidecar) (*Record, error) {
+	out, err := f.witnessRecord(sigs, keys, reveals)
+	if err != nil {
+		return nil, err
+	}
 	out.OriginalInput = bytes.Clone(out.OriginalInput)
 	out.Signature = bytes.Clone(out.Signature)
 	out.Winner.Signature = bytes.Clone(out.Winner.Signature)
@@ -166,5 +182,5 @@ func (f NativeReplay) WithWitnesses(sigs []NativeSignature, keys []SigningKey, r
 		out.KeyRevealWitnesses[i].Proof = bytes.Clone(v.Proof)
 		out.KeyRevealWitnesses[i].PublicKey = bytes.Clone(v.PublicKey)
 	}
-	return &out, nil
+	return out, nil
 }

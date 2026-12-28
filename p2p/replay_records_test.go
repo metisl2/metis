@@ -29,8 +29,9 @@ func (f replayFixture) Head() protocol.Head {
 func (f replayFixture) FirstReplay(uint64) (uint64, error) {
 	return f.input.Public().Header().Height, nil
 }
-func (f replayFixture) InstalledRecord(uint64) ([]byte, error) {
-	return nil, storage.ErrSignedRecordUnavailable
+func (f replayFixture) ReplayAvailability(h uint64) (protocol.NativeReplay, bool, error) {
+	r, err := f.InstalledNativeReplay(h)
+	return r, false, err
 }
 func (f replayFixture) BlockIDAt(h uint64) (common.Hash, error) {
 	switch h {

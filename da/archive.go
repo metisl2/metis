@@ -177,6 +177,39 @@ func (a *Archive) readOpening(p Prepared) (genesis.PublishedOpening, error) {
 func (a *Archive) PreparedInput(batch common.Hash, height uint64, kind ProverInputKind) ([]byte, error) {
 	a.handoff.RLock()
 	defer a.handoff.RUnlock()
+	if kind < ReplayInput || kind > InvalidCandidateInput {
+		return nil, ErrPreparedInputNotFound
+	}
+	r, err := a.checkedReplay(batch, height)
+	if err != nil {
+		return nil, err
+	}
+	if kind == ReplayInput {
+		return r.raw, nil
+	}
+	return a.pinnedWitness(batch, kind, r)
+}
+
+// PreparedNativeReplay compares the complete DA projection to the
+// authenticated frozen record before opening any private object.
+func (a *Archive) PreparedNativeReplay(batch common.Hash, expected protocol.PublicReplay) (protocol.NativeReplay, error) {
+	a.handoff.RLock()
+	defer a.handoff.RUnlock()
+	r, err := a.checkedReplay(batch, expected.Header().Height)
+	if err != nil {
+		return protocol.NativeReplay{}, err
+	}
+	if !expected.Equal(r.PublicReplay) {
+		return protocol.NativeReplay{}, errUnusableArtifact
+	}
+	if expected.Kind() != protocol.InvalidPayload {
+		return expected.OpenNative(nil)
+	}
+	return a.pinnedCandidate(batch, expected)
+}
+
+// The caller holds the handoff lock through any dependent private reads.
+func (a *Archive) checkedReplay(batch common.Hash, height uint64) (*preparedReplay, error) {
 	if a.handoffErr != nil {
 		return nil, a.handoffErr
 	}
@@ -184,7 +217,7 @@ func (a *Archive) PreparedInput(batch common.Hash, height uint64, kind ProverInp
 	if err != nil {
 		return nil, err
 	}
-	if height < p.Manifest.StartHeight || height > p.Manifest.EndHeight || kind < ReplayInput || kind > InvalidCandidateInput {
+	if height < p.Manifest.StartHeight || height > p.Manifest.EndHeight {
 		return nil, ErrPreparedInputNotFound
 	}
 	r, err := a.pinnedReplay(batch, height)
@@ -194,10 +227,8 @@ func (a *Archive) PreparedInput(batch common.Hash, height uint64, kind ProverInp
 	if err := a.checkReplayHash(p, r); err != nil {
 		return nil, err
 	}
-	if kind == ReplayInput {
-		return r.raw, nil
-	}
-	return a.pinnedWitness(batch, kind, r)
+
+	return r, nil
 }
 
 // Authenticate the ordered pins against the Manifest once per cached Batch.
@@ -256,9 +287,33 @@ func (a *Archive) pinnedReplay(batch common.Hash, height uint64) (*preparedRepla
 	return r, nil
 }
 
+// openArchive uses geth Pebble. Get returns a fresh copy, independent of
+// the closer. Transfer that buffer only to the immutable native replay.
+func (a *Archive) pinnedCandidate(batch common.Hash, r protocol.PublicReplay) (protocol.NativeReplay, error) {
+	if r.Kind() != protocol.InvalidPayload {
+		return protocol.NativeReplay{}, ErrPreparedInputNotFound
+	}
+	data, err := a.pinnedInput(batch, r.Header().Height, InvalidCandidateInput)
+	if errors.Is(err, ErrPreparedInputNotFound) {
+		return protocol.NativeReplay{}, errUnusableArtifact
+	}
+	if err != nil {
+		return protocol.NativeReplay{}, err
+	}
+	f, err := r.OpenNativeOwned(data)
+	if err != nil {
+		return protocol.NativeReplay{}, errors.Join(errUnusableArtifact, err)
+	}
+	return f, nil
+}
+
 func (a *Archive) pinnedWitness(batch common.Hash, kind ProverInputKind, r *preparedReplay) ([]byte, error) {
-	if kind == InvalidCandidateInput && r.Kind() != protocol.InvalidPayload {
-		return nil, ErrPreparedInputNotFound
+	if kind == InvalidCandidateInput {
+		f, err := a.pinnedCandidate(batch, r.PublicReplay)
+		if err != nil {
+			return nil, err
+		}
+		return f.AppendOriginal(nil), nil
 	}
 	data, err := a.pinnedInput(batch, r.Header().Height, kind)
 	if errors.Is(err, ErrPreparedInputNotFound) {
@@ -268,10 +323,6 @@ func (a *Archive) pinnedWitness(batch common.Hash, kind ProverInputKind, r *prep
 		return nil, err
 	}
 	switch kind {
-	case InvalidCandidateInput:
-		if _, err := r.OpenNative(data); err != nil {
-			return nil, errors.Join(errUnusableArtifact, err)
-		}
 	case SignatureInput:
 		if !matchesSidecar(data, r.RecordHash(), r.Body().SignatureCount()) {
 			return nil, errUnusableArtifact
