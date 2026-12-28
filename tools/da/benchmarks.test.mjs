@@ -214,6 +214,22 @@ test("codec totals pair five rounds, retain peak heap and check native and proje
     assert.throws(report, /b-fixed-/);
   }
   writeFileSync(file, original);
+  // Keep all modes identical and the terminal Manifest intact. Only the
+  // cross-version comparison can reject these changes at the first height.
+  for (const [sample, offset] of [
+    ["a", 4], // Replay must agree before projection.
+    ["b", 4], // Replay must differ from the first projection.
+    ["b", 36], // Auth and BlockID must always agree.
+    ["b", 68],
+  ]) {
+    const paths = modes.map((mode) => join(root, `new/${sample}-${mode}-0.fold`));
+    const saved = readFileSync(paths[0]);
+    const changed = Buffer.from(saved);
+    changed[offset] ^= 1;
+    for (const path of paths) writeFileSync(path, changed);
+    assert.throws(report, new RegExp(`${sample}-fixed-1\\b`));
+    for (const path of paths) writeFileSync(path, saved);
+  }
   writeFileSync(join(root, "new/b.semantic"), "changed");
   assert.throws(report, /b\.semantic/);
   for (const variant of ["old", "new"]) rmSync(join(root, variant, "b.semantic"));
