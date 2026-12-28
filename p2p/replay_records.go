@@ -288,15 +288,12 @@ func (h *Host) FetchReplayRecord(ctx context.Context, from peer.ID, q ReplayReco
 	if err != nil {
 		return nil, err
 	}
-	root, err := protocol.HashTreeRoot(new(r.Public().Header()))
+	header := r.Public().Header()
+	root, err := protocol.HashTreeRoot(&header)
 	if err != nil {
 		return nil, err
 	}
-	body, err := r.Public().Body().BodyRoot()
-	if err != nil {
-		return nil, err
-	}
-	if r.Public().Header().Height != q.Height || r.Public().Header().NetworkInstanceID != h.instance || r.Public().Header().ParentID != q.Parent || r.Public().Header().BodyRoot != body || common.Hash(protocol.DeriveBlockID(protocol.HeaderRoot(root))) != q.BlockID {
+	if header.Height != q.Height || header.NetworkInstanceID != h.instance || header.ParentID != q.Parent || common.Hash(protocol.DeriveBlockID(protocol.HeaderRoot(root))) != q.BlockID {
 		return nil, ErrInvalidBundle
 	}
 

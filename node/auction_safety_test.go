@@ -1265,8 +1265,18 @@ func TestResultWitnessRecovery(t *testing.T) {
 			if err := v.Close(); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := f.n.round().Verify(t.Context(), r); err != nil {
+			verified, err := f.n.round().Verify(t.Context(), r)
+			if err != nil || !verified.Replay.Matches(r) {
 				t.Fatal("valid Result failed verification", err)
+			}
+			stored, err := f.n.round().VerifyStored(t.Context(), r, verified.Replay)
+			if err != nil || stored.Head != verified.Head {
+				t.Fatal("stored replay changed successor", err)
+			}
+			other := *r
+			other.OriginalInput = append(bytes.Clone(r.OriginalInput), 0)
+			if _, err := f.n.round().VerifyStored(t.Context(), &other, verified.Replay); err == nil || !strings.Contains(err.Error(), "differs from stored replay") {
+				t.Fatal("stored replay must match the exact delivery", err)
 			}
 			if invalidProof && r.Decision.Predicate != consensus.InvalidKeyReveal {
 				t.Fatal("expected KeyReveal penalty")
@@ -1288,6 +1298,9 @@ func TestResultWitnessRecovery(t *testing.T) {
 			}
 			if _, err := f.n.round().Verify(t.Context(), r); err == nil {
 				t.Fatal("verified inconsistent witnesses")
+			}
+			if _, err := f.n.round().VerifyStored(t.Context(), r, verified.Replay); err == nil {
+				t.Fatal("stored replay bypassed witness verification")
 			}
 			db, err := storage.OpenSignerJournal(dir)
 			if err != nil {

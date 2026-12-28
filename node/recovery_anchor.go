@@ -420,7 +420,10 @@ func (n *workingState) verifyRecovered(ctx context.Context, r *protocol.PublicRe
 	}
 	var result consensus.Successor
 	if signed != nil {
-		verified, err := round.Verify(ctx, signed)
+		if full == nil {
+			return transition{}, protocol.ErrMissingCandidate
+		}
+		verified, err := round.VerifyStored(ctx, signed, *full)
 		if err != nil {
 			return transition{}, err
 		}

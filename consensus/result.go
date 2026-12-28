@@ -14,6 +14,19 @@ import (
 )
 
 func (round Round) Verify(ctx context.Context, r *protocol.Record) (SignedResult, error) {
+	return round.verifySigned(ctx, r, nil)
+}
+
+// VerifyStored checks a signed historical representation against the native
+// replay already opened from the same row. State and roles are reverified.
+func (round Round) VerifyStored(ctx context.Context, r *protocol.Record, f protocol.NativeReplay) (SignedResult, error) {
+	if !f.Matches(r) {
+		return SignedResult{}, errors.New("signed record differs from stored replay")
+	}
+	return round.verifySigned(ctx, r, &f)
+}
+
+func (round Round) verifySigned(ctx context.Context, r *protocol.Record, stored *protocol.NativeReplay) (SignedResult, error) {
 	if r.Header.Kind == 0 {
 		return SignedResult{}, errors.New("unsigned draft result kind")
 	}
@@ -55,16 +68,19 @@ func (round Round) Verify(ctx context.Context, r *protocol.Record) (SignedResult
 		return SignedResult{}, errors.New("result header differs from replay")
 	}
 
-	inputs, err := r.PublicReplay()
-	if err != nil {
-		return SignedResult{}, err
+	if stored == nil {
+		replay, err := r.NativeReplay()
+		if err != nil {
+			return SignedResult{}, err
+		}
+		stored = &replay
 	}
-	if _, err := inputs.CheckKeyRevealWitnessCount(len(r.KeyRevealWitnesses)); err != nil {
+	if _, err := stored.Public().CheckKeyRevealWitnessCount(len(r.KeyRevealWitnesses)); err != nil {
 		return SignedResult{}, err
 	}
 
 	successor, err := round.replayResult(h, native, c)
-	return SignedResult{successor}, err
+	return SignedResult{successor, *stored}, err
 }
 
 // ReplayConditional applies the deterministic relation. A successor by itself
@@ -199,7 +215,10 @@ func (round Round) replayResult(h protocol.ResultHeader, native state.BidState, 
 }
 
 // SignedResult is produced only after checking the historical role signatures.
-type SignedResult struct{ Successor }
+type SignedResult struct {
+	Successor
+	Replay protocol.NativeReplay
+}
 
 type Successor struct {
 	Head      protocol.Head

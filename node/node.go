@@ -607,7 +607,7 @@ func (n *Node) importRecord(ctx context.Context, data []byte, r *protocol.Record
 	// prefix across this commit only if neither store changed beforehand.
 	carryMatches := n.settlement.current.Load() != nil && n.runtime.matchedAt == n.runtime.historyWrites()
 	replayCtx, endReplay := telemetry.Start(ctx, "sync", "replay_local")
-	next, err := n.verify(replayCtx, r)
+	next, replay, err := n.verify(replayCtx, r)
 	endReplay(telemetry.Result(err))
 	if err != nil {
 		return err
@@ -643,10 +643,6 @@ func (n *Node) importRecord(ctx context.Context, data []byte, r *protocol.Record
 	telemetry.Height(ctx, next.head.H)
 	previousPublication := n.source.parentRoot
 	parentRoles := n.native
-	replay, err := r.NativeReplay()
-	if err != nil {
-		return err
-	}
 	if err = n.publishNative(next, replay, r); err != nil {
 		return err
 	}

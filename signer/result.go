@@ -19,26 +19,31 @@ func (s *Signer) HasSignedResult(height uint64) (bool, error) {
 // DecodeResultMaterials binds the frozen Result to its signing preimage
 // before any replay that may depend on external state.
 func DecodeResultMaterials(header, raw []byte) (*ResultMaterials, error) {
+	saved, _, err := decodeResultMaterials(header, raw)
+	return saved, err
+}
+
+func decodeResultMaterials(header, raw []byte) (*ResultMaterials, protocol.NativeReplay, error) {
 	var saved ResultMaterials
 	if err := protocol.UnmarshalSSZ(&saved, raw); err != nil {
-		return nil, errors.Join(storage.ErrConflictingSigningIntent, err)
+		return nil, protocol.NativeReplay{}, errors.Join(storage.ErrConflictingSigningIntent, err)
 	}
 	preimage, err := protocol.MarshalSSZ(&saved.Record.Header)
 	if err != nil || !bytes.Equal(preimage, header) {
-		return nil, errors.Join(storage.ErrConflictingSigningIntent, errors.New("signing intent differs from materials"), err)
+		return nil, protocol.NativeReplay{}, errors.Join(storage.ErrConflictingSigningIntent, errors.New("signing intent differs from materials"), err)
 	}
 	if err := validateResultBody(&saved.Record); err != nil {
-		return nil, errors.Join(storage.ErrConflictingSigningIntent, err)
+		return nil, protocol.NativeReplay{}, errors.Join(storage.ErrConflictingSigningIntent, err)
 	}
 	replay, err := saved.Record.NativeReplay()
 	if err != nil {
-		return nil, errors.Join(storage.ErrConflictingSigningIntent, err)
+		return nil, protocol.NativeReplay{}, errors.Join(storage.ErrConflictingSigningIntent, err)
 	}
 	policy := protocol.ImplementedAlgorithms()
 	if err := replay.Public().VerifyKeyRevealWitnesses(policy, protocol.NetworkInstanceID(replay.Public().Body().BuildContext().NetworkInstanceID), saved.Record.KeyRevealWitnesses); err != nil {
-		return nil, errors.Join(storage.ErrConflictingSigningIntent, err)
+		return nil, protocol.NativeReplay{}, errors.Join(storage.ErrConflictingSigningIntent, err)
 	}
-	return &saved, nil
+	return &saved, replay, nil
 }
 
 // These checks run under the same journal lock as the signing-slot reservation.
@@ -48,7 +53,7 @@ func (s *Signer) prepareResult(slot storage.SigningSlot, header []byte, r *proto
 		return nil, err
 	}
 	if savedHeader != nil {
-		sealed, err := DecodeResultMaterials(savedHeader, saved)
+		sealed, replay, err := decodeResultMaterials(savedHeader, saved)
 		if err != nil {
 			return nil, err
 		}
@@ -60,8 +65,7 @@ func (s *Signer) prepareResult(slot storage.SigningSlot, header []byte, r *proto
 			!slices.EqualFunc(r.KeyRevealWitnesses, frozen.KeyRevealWitnesses, protocol.KeyRevealSidecar.Equal) {
 			return nil, storage.ErrConflictingSigningIntent
 		}
-		replay, err := frozen.NativeReplay()
-		if err != nil || !replay.Matches(r) {
+		if !replay.Matches(r) {
 			return nil, storage.ErrConflictingSigningIntent
 		}
 		if err := s.checkReplayAuthorization(&replay, sealed); err != nil {

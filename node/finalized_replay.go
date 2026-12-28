@@ -282,7 +282,7 @@ func (n *workingState) verifyStoredTransition(ctx context.Context, height uint64
 		if err := n.image.Schedule.CheckProduction(r.Body().BuildContext(), r.Body().Attempt()); err != nil {
 			return transition{}, nil, err
 		}
-		result, verifyErr := n.verificationRound().Verify(ctx, stored.signed)
+		result, verifyErr := n.verificationRound().VerifyStored(ctx, stored.signed, full)
 		if verifyErr != nil {
 			return transition{}, nil, verifyErr
 		}

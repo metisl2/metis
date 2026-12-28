@@ -922,11 +922,7 @@ func (s *Signer) checkReplayDecision(r *protocol.NativeReplay, rows ethdb.Batch)
 		if err != nil {
 			return err
 		}
-		frozen, err := sealed.Record.NativeReplay()
-		if err != nil {
-			return errors.Join(storage.ErrConflictingSigningIntent, err)
-		}
-		if !frozen.Equal(*r) {
+		if !r.Matches(&sealed.Record) {
 			return errors.Join(storage.ErrConflictingSigningIntent, errors.New("frozen Result differs from installed replay inputs"))
 		}
 	}

@@ -276,13 +276,14 @@ func (n *workingState) round() consensus.Round {
 	}
 }
 
-func (n *Node) verify(ctx context.Context, r *protocol.Record) (transition, error) {
+func (n *Node) verify(ctx context.Context, r *protocol.Record) (transition, protocol.NativeReplay, error) {
 	w := n.working()
 	result, err := w.verificationRound().Verify(ctx, r)
 	if err != nil {
-		return transition{}, err
+		return transition{}, protocol.NativeReplay{}, err
 	}
-	return w.transitionFrom(r.BuildContext().PublicationPlan, result.Successor)
+	next, err := w.transitionFrom(r.BuildContext().PublicationPlan, result.Successor)
+	return next, result.Replay, err
 }
 
 func (n *workingState) verificationRound() consensus.Round {

@@ -215,7 +215,7 @@ func TestConcurrentCommonHeadRPC(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		next, err := n.verify(ctx, r)
+		next, _, err := n.verify(ctx, r)
 		if err != nil {
 			t.Fatal(err)
 		}
