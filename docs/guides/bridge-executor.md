@@ -24,7 +24,7 @@ bash tools/devnet/bridge.sh up
 
 Inspect `shutdown.committee.log` and `restored.committee.log` in the work directory for each period’s participation and finalized root. A committee check can take up to two 64-slot periods with three-second slots. A brief pause may cross a boundary. The signed header, its finalized checkpoint and the strictly later signature must all belong to the same period. If only the last slot of the next period remains or the whole period has passed, startup identifies the missing period and leaves both validators stopped. An earlier restart can still fail if the committee never finalized a checkpoint from that period. Preserve the data and the original checkpoint. Restart cannot replace the missing proof. If authenticated recovery is unavailable, use a fresh directory and project for a new development chain.
 
-Keep ports 25110 and 25111 available for the site and proof store. Member ports start at 25200 by default. Allow the setup to finish before connecting a wallet. The signing nodes collect L1 finality in process. Route activation waits for both Sequencers to report the required applied L1 origin. For a fresh acceptance deployment alongside existing data, set `METIS_BRIDGE_WORK` to a new repository-relative directory and `COMPOSE_PROJECT_NAME` to a fresh lowercase Docker Compose project name. Keep using that directory. The first start saves the Docker project in `compose-project` so later starts reconnect to the same L1 volumes. A conflicting explicit project stops the command before it touches the services.
+Install the [local L1 dependencies](genesis-and-l1.md) and the AWS CLI (`aws`) for the local proof store. Keep ports 25110 and 25111 available for the site and proof store. Member ports start at 25200 by default. Allow the setup to finish before connecting a wallet. The signing nodes collect L1 finality in process. Route activation waits for both Sequencers to report the required applied L1 origin. For a fresh acceptance deployment alongside existing data, set `METIS_BRIDGE_WORK` to a new repository-relative directory and `COMPOSE_PROJECT_NAME` to a fresh lowercase Docker Compose project name. Keep using that directory. The first start saves the Docker project in `compose-project` so later starts reconnect to the same L1 volumes. A conflicting explicit project stops the command before it touches the services.
 
 ```sh
 make bootstrap-js bootstrap-contracts
@@ -44,6 +44,7 @@ The Ethereum Hub and Dispatcher start with local account 3 as Owner and no pendi
 The browser test funds a temporary wallet, operates both Owners' pause controls and restarts the local network with four pending withdrawals. Keep the same directory and Compose project for the whole run. Run these commands after the routes are ready and before stopping the services.
 
 ```sh
+pnpm --dir bridge-spa exec playwright install chromium
 pnpm --dir bridge-spa browser-live
 node tools/devnet/bridge-observations.mjs
 METIS_BROWSER_RUN="$PWD/${METIS_BRIDGE_WORK:-build/bridge-devnet}" go test -count=1 -v ./bridgeview -run '^TestBrowserMessageStatus$'
@@ -104,7 +105,7 @@ In Activity, use **Gas floor for this attempt** to increase a self-funded retry.
 
 ### Track a submitted message
 
-Run `make bridge-devnet-status MESSAGE_ID=0x…` using the full ID from Activity. The output includes the source receipt, nonce, target block, status and next stage. The deposit summary counts `succeeded` and `cancelled` separately. Its `lastMessage`, `lastStatus` and `transaction` describe the last effect. For deposits check the installed L1 origin. For withdrawals check Accepted coverage and published proof availability.
+Run `make bridge-devnet-status MESSAGE_ID=0x…` using the full ID from Activity. The output includes the source transaction hash (`sourceTransaction`), source block number, nonce, target block hash, status and stage. Use `eth_getTransactionReceipt` on the source chain with that hash for the full receipt. The deposit summary counts `succeeded` and `cancelled` separately. Its `lastMessage`, `lastStatus` and `transaction` describe the last effect. For deposits check the installed L1 origin. For withdrawals check Accepted coverage and published proof availability.
 
 `result(messageID)` on the destination Dispatcher returns the code and retirement cutoff. Code 0 leaves the message pending, 1 confirms success, 2 confirms recipient cancellation, 3 confirms retirement cancellation and 4 indicates an individual restriction. Codes 1–3 are terminal. Check the source Outbox's `debit(messageID)` for asset principal. A recorded debit (1) plus proven cancellation permits a refund. Code 2 confirms that the refund was paid.
 
@@ -196,7 +197,21 @@ The configuration and the configured chain read endpoints are supplied by the si
 
 ## Execute M→E Messages from a Static Mirror
 
-Use approved deployment inputs for the Ethereum RPC endpoint, chain ID, Genesis execution hash, Dispatcher and Settlement proxy addresses and runtime code hashes, HistoryRegistry address, `network` and `instance`. The devnet saves this route as `static-wallet.json`. Each chain entry in the site configuration carries `instance.id`, `instance.domain`, `instance.bridgeVersion` and `instance.capacity`. Generate these fields from the same approved deployment. Version 1 is supported independently for each direction.
+Use approved deployment inputs for the Ethereum RPC endpoint, chain ID, Genesis execution hash, Dispatcher and Settlement proxy addresses and runtime code hashes, HistoryRegistry address, `network` and `instance`. Each chain entry in the site configuration carries `instance.id`, `instance.domain`, `instance.bridgeVersion` and `instance.capacity`. Generate these fields from the same approved deployment. Version 1 is supported independently for each direction.
+
+The [one-shot delivery test](../../tools/bridge/static-delivery.mjs) writes `static-wallet.json` with the Ethereum endpoint in `rpc`. The persistent browser devnet refreshes `l1RPC` and `l2RPC` in `wallet-route.json` at startup. For that devnet, build a separate static wallet route from the current files after each restart:
+
+```sh
+work=${METIS_BRIDGE_WORK:-build/bridge-devnet}
+WALLET_ROUTE="$work/static-wallet.json"
+jq -n --slurpfile route "$work/route.json" --slurpfile wallet "$work/wallet-route.json" \
+  --slurpfile manifest "$work/source/manifest.json" '
+  $route[0] as $r | $wallet[0] as $w | $manifest[0].GenericBridge as $g |
+  {rpc:$w.l1RPC, chainId:$g.L1ChainID, genesisHash:$r.genesisHash,
+   dispatcher:$w.l1Dispatcher, receiver:$g.Receiver, settlementDeployment:$g.Settlement,
+   registry:$r.registry, settlement:$r.address, network:$r.network, instance:$r.instance}
+' > "$WALLET_ROUTE"
+```
 
 Pass the Metis source domain, bridge version and Epoch capacity to `bridgeTreeID`. The domain already commits to the Outbox instance and version. Use the same TreeID across Epochs. For source nonce `n`, select Epoch `floor(n / capacity)` and pass the original global nonce. The wallet checks the Accepted domain for both current and sealed roots.
 
@@ -282,7 +297,8 @@ Run `make contracts-build` and `bash tools/da/settlement-live.sh bridge` with th
 1. Compare `settlement-deployment/addresses.json` and `bridge-deployment/addresses.json` with `source/manifest.json`. The deployment records include implementation and ProxyAdmin details. Genesis binds the proxy addresses and runtime hashes.
 2. Review `upgrade-HistoryRegistry.json`, `upgrade-Settlement.json`, `upgrade-Dispatcher.json` and `upgrade-Hub.json`. Each upgrade replays the approved initialization code at a fresh implementation address. The business owner’s simulation must fail. The governance transaction must preserve the proxy code hash and the recorded business state.
 3. Check `proxy-upgrade-history.log` and `static-wallet-result.json`. The earlier record must authenticate after the upgrade, the uncached root must open on the first delivery, and a replay must leave the outcome and payout unchanged. Compare the Hub’s earlier root with `cache-vector.json` and the later applied origin.
-4. Inspect `alternate-branches.json` under `schedule`. This separate Anvil fork appends two future versions on the same Settlement proxy and exercises first use of the V1 root after the V3 boundary. Run `bash tools/da/settlement-live.sh asset` for the corresponding principal check in `asset-return-branches.json`. Run `forge test --offline --root contracts --match-test testFirstP1ConsumptionAfterP2Acceptance` to rehearse V2 acceptance followed by the first use of a V1 root and a second, previously cached root. Verify both transfers occur exactly once in [the recorded results](../plans/m6.md#controlled-two-way-generic). Production upgrades require their own implementation and proof approvals.
+4. Inspect `alternate-branches.json` under `schedule`. This separate Anvil fork appends two future versions on the same Settlement proxy and exercises first use of the V1 root after the V3 boundary. Run `bash tools/da/settlement-live.sh asset` for the corresponding principal check in `asset-return-branches.json`.
+5. Run `forge test --offline --root contracts --match-test testFirstP1ConsumptionAfterP2Acceptance`. Require a passing test in `BridgeUpgradeProofTest`. After P2 acceptance and both proxy upgrades, the first use of the uncached P1 root pays 17 units and the cached P1 root pays 13. Replaying both leaves the total at 30. See [the recorded results](../plans/m6.md#controlled-two-way-generic). Production upgrades require their own implementation and proof approvals.
 
 <a id="verify-metis-backing-at-a-historical-checkpoint"></a>
 

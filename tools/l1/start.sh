@@ -18,6 +18,20 @@ wait_beacon() {
   echo "Beacon genesis unavailable at $1" >&2
   return 1
 }
+wait_geth_enode() {
+  # Beacon genesis can be ready while Geth is still initializing its datadir.
+  local enode deadline=$((SECONDS + 120))
+  while (( SECONDS < deadline )); do
+    if enode=$("${compose[@]}" exec -T el0 timeout 5 geth attach --exec admin.nodeInfo.enode /geth/geth.ipc 2>/dev/null |
+        jq -er 'select(startswith("enode://") and contains("@"))' 2>/dev/null); then
+      echo "$enode"
+      return
+    fi
+    sleep 1
+  done
+  echo "Geth enode unavailable on el0 at /geth/geth.ipc after 120s" >&2
+  return 1
+}
 config="$work/network/consensus/config.yaml"
 grep -q '^PRESET_BASE: "minimal"$' "$config" && grep -q '^GLOAS_FORK_EPOCH: 0$' "$config" &&
   jq -e '.config.osakaTime == 0 and .config.amsterdamTime == 0' "$work/network/execution/genesis.json" >/dev/null ||
@@ -86,7 +100,7 @@ export PRYSM_PEER BOOTNODE EL_PEER L1_FEE_RECIPIENT
 PRYSM_PEER=$(docker logs "$("${compose[@]}" ps -q bn0)" 2>&1 | sed -nE 's/.*Running node with peer id of ([[:alnum:]]+).*/\1/p' | tail -1)
 [[ -n $PRYSM_PEER ]]
 BOOTNODE="/ip4/$(peer_ip bn0)/tcp/13000/p2p/$PRYSM_PEER"
-enode=$("${compose[@]}" exec -T el0 geth attach --exec admin.nodeInfo.enode /geth/geth.ipc | jq -er .)
+enode=$(wait_geth_enode)
 EL_PEER="${enode%@*}@$(peer_ip el0):30303"
 "${compose[@]}" up -d el1 bn1
 bn1=$(endpoint bn1 5052)

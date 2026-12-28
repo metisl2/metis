@@ -136,6 +136,8 @@ node tools/l1/check-duties.mjs "$METIS_L1_DATA"
 docker compose -f tools/l1/compose.yaml down
 ```
 
+After `bn0` serves Beacon genesis, startup waits for `el0` to return its enode through `/geth/geth.ipc` before starting `el1` and `bn1`. It retries for up to 120 seconds with a five-second limit on each `geth attach`. If startup reports `Geth enode unavailable`, inspect `docker compose -f tools/l1/compose.yaml logs el0` for initialization or storage errors. Keep the original project and data when retrying.
+
 Startup compares the disjoint public keys in `validator-keys.json` with the genesis registry before enabling the validators. The wallets and their signing histories belong to separate clients. Preserve the data directory and the project volumes together. `capture.sh` waits for finality and verifies the same finalized Beacon root and executed parent on both pairs. It writes the authority, evidence and Metis commitments under `$METIS_L1_DATA/source`. `normal-live.sh` signs, exports and independently replays 100 NORMAL blocks. The duty check reports a common finalized root and positive proposal and rewarded vote counts for each group. The check excludes genesis and waits up to four epochs for both groups to have a finalized proposal and positive source and target rewards. The earliest sample ends at finalized slot 24.
 
 To upgrade an existing dual-client network, pull `sigp/lighthouse:v9.0.0` before shutdown. Both validator services have new names. Stop the old containers using the previous checkout so they cannot keep signing. Keep the original Compose project, data directory and volumes.

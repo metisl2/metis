@@ -22,6 +22,7 @@ import {
   toHex,
 } from "viem";
 import { deployer } from "./accounts.mjs";
+import { confirmL1 } from "./confirm-l1.mjs";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 import {
   bridgeTreeID,
@@ -213,9 +214,7 @@ async function checkPublicPlan(base, tx, refs, ids, protectedData) {
 const send = async (tx) => {
   assert.equal(tx.value, "0x0");
   const hash = await wallet.sendTransaction({ ...tx, value: BigInt(tx.value) });
-  const r = await l1.waitForTransactionReceipt({ hash, pollingInterval: 500 });
-  assert.equal(r.status, "success");
-  return r;
+  return confirmL1(wallet, l1, hash);
 };
 async function fundWallet() {
   const funder = createWalletClient({ chain, account: deployer, transport: http(sources.el0) });
@@ -223,10 +222,7 @@ async function fundWallet() {
     to: wallet.account.address,
     value: parseEther("0.1"),
   });
-  assert.equal(
-    (await l1.waitForTransactionReceipt({ hash: funding, pollingInterval: 500 })).status,
-    "success",
-  );
+  await confirmL1(funder, l1, funding);
   return funding;
 }
 if (range === "asset-return") {

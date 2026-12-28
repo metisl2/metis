@@ -75,6 +75,63 @@ esac
   assert(!existsSync(join(work, "started")));
 });
 
+test("Beacon readiness does not let the second EL start before Geth IPC", async (t) => {
+  const work = fixture(t);
+  for (const dir of ["consensus", "execution"])
+    mkdirSync(join(work, "network", dir), { recursive: true });
+  writeFileSync(
+    join(work, "network/consensus/config.yaml"),
+    'PRESET_BASE: "minimal"\nGLOAS_FORK_EPOCH: 0\n',
+  );
+  writeFileSync(
+    join(work, "network/execution/genesis.json"),
+    '{"config":{"osakaTime":0,"amsterdamTime":0}}',
+  );
+  writeFileSync(join(work, "validator-keys.json"), "{}");
+  const start = (mode) =>
+    invoke(
+      "bash",
+      [
+        "-c",
+        `set -euo pipefail
+work=$1
+mode=$2
+compose=(mock_compose)
+docker() {
+  case "$*" in
+    "volume inspect dual_validator-data") return 1 ;;
+    "volume inspect dual_prysm-validator dual_lighthouse-validator") return 0 ;;
+    "logs bn0") echo 'Running node with peer id of beacon' ;;
+    "inspect "*) echo '[{"NetworkSettings":{"Networks":{"test":{"IPAddress":"10.0.0.1"}}}}]' ;;
+    *) return 33 ;;
+  esac
+}
+curl() { return 0; }
+sleep() { SECONDS=$((SECONDS+60)); }
+mock_compose() {
+  case "$*" in
+    "config --format json") echo '{"name":"dual"}' ;;
+    "up -d el0 bn0") return 0 ;;
+    "port bn0 3500") echo '127.0.0.1:3500' ;;
+    "ps -q "*) echo "$3" ;;
+    "exec -T el0 "*geth*geth.ipc)
+      if [[ $mode == timeout || ! -e $work/tried ]]; then touch "$work/tried"; return 1; fi
+      echo '"enode://ready@127.0.0.1:30303"' ;;
+    "up -d el1 bn1") echo "$EL_PEER"; exit 0 ;;
+    *) return 33 ;;
+  esac
+}
+source tools/l1/start.sh`,
+        "start",
+        work,
+        mode,
+      ],
+      { cwd, timeout: 10_000 },
+    );
+  assert.equal((await start("delayed")).stdout.trim(), "enode://ready@10.0.0.1:30303");
+  await assert.rejects(start("timeout"), /Geth enode unavailable/);
+});
+
 test("bind both reference roots and heights to the authenticated anchor", () => {
   const anchor = {
     Finality: toHex(1, { size: 32 }),
