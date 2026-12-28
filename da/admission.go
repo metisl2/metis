@@ -97,14 +97,7 @@ func (b *batchStream) admit(h uint64, raw []byte, schedule protocol.Schedule, re
 	} else if r.Header.NetworkInstanceID != b.previous.network {
 		return nil, errors.New("source network changed during collection")
 	} else if c.ProtocolVersion != b.version {
-		if err := b.previous.check(c); err != nil {
-			return nil, err
-		}
-		root, err := r.BodyRoot()
-		if err != nil || c.Height != h || root != r.Header.BodyRoot {
-			return nil, errors.Join(err, errors.New("inconsistent source version boundary"))
-		}
-		return nil, nil
+		return nil, b.checkVersionBoundary(r, c)
 	}
 	inputs, err := compactSource(r, b.previous)
 	if err != nil {
@@ -153,6 +146,19 @@ func (b *batchStream) admit(h uint64, raw []byte, schedule protocol.Schedule, re
 		}
 	}
 	return in, nil
+}
+
+// A boundary can close a valid prefix only when the new declaration is
+// committed by a record that extends that prefix.
+func (b *batchStream) checkVersionBoundary(r *protocol.Record, c protocol.BuildContext) error {
+	if err := b.previous.check(c); err != nil {
+		return err
+	}
+	root, err := r.BodyRoot()
+	if err != nil || c.Height != r.Header.Height || root != r.Header.BodyRoot {
+		return errors.Join(err, errors.New("inconsistent source version boundary"))
+	}
+	return nil
 }
 
 // Closing a Segment can reveal that the previous record met the soft
