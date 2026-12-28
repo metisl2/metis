@@ -71,7 +71,7 @@ func Finalized(ctx context.Context, out io.Writer, image *genesis.Image, dir, hi
 	for _, settlement := range settlements {
 		head, gap := replayToCheckpoint(ctx, image, n, history, checkpointPath, settlement, sources)
 		if gap != nil {
-			gap.Cause = finalizedFailure(n, settlement, gap.Cause)
+			gap.Cause = settled.HaltOnFinalizedConflict(n, settlement, gap.Cause)
 			result.Gap = gap
 			return gap
 		}
@@ -93,23 +93,6 @@ func Finalized(ctx context.Context, out io.Writer, image *genesis.Image, dir, hi
 	}
 	result.CommonHead, result.VerifiedThrough = head, through
 	return err
-}
-
-// Only Finalized has authenticated the complete publication prefix. A Safe
-// view, unavailable opening or saved cursor alone cannot establish a halt.
-func finalizedFailure(n *metisnode.Node, settlement publication.Settlement, cause error) error {
-	conflict, ok := errors.AsType[*settled.Conflict](cause)
-	if !ok {
-		return cause
-	}
-	raw, err := json.Marshal(struct {
-		Conflict    *settled.Conflict
-		Publication publication.Settlement
-	}{conflict, settlement})
-	if err != nil {
-		return errors.Join(cause, err)
-	}
-	return errors.Join(cause, n.HaltSettlement(raw))
 }
 
 // The verified prefix can overlap a snapshot or a state rotation before
@@ -155,7 +138,7 @@ func checkFinalizedCheckpoints(n *metisnode.Node, settlements []publication.Sett
 			err = errors.Join(err, conflict)
 		}
 		conflict.InstalledAcceptedID = original
-		return finalizedFailure(n, settlement, err)
+		return settled.HaltOnFinalizedConflict(n, settlement, err)
 	}
 	return nil
 }
@@ -201,7 +184,7 @@ func resumeReplay(n *metisnode.Node, path string, settlements []publication.Sett
 		// the installed anchor even when the cursor names another ID.
 		actual, err := settled.Endpoint(n, settlement)
 		if err != nil || actual != saved.Head {
-			return nil, 0, errors.Join(finalizedFailure(n, settlement, err), errors.New("replay checkpoint differs from installed history"))
+			return nil, 0, errors.Join(settled.HaltOnFinalizedConflict(n, settlement, err), errors.New("replay checkpoint differs from installed history"))
 		}
 		if settlement.AcceptedID != saved.AcceptedID {
 			break

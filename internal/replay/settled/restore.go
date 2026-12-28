@@ -60,6 +60,24 @@ type Conflict struct {
 
 func (c *Conflict) Error() string { return c.Reason }
 
+// HaltOnFinalizedConflict retains both sides of a replay conflict through
+// the workspace's owner. Call only after authenticating the full finalized
+// prefix, with the settlement that failed, which may precede the target.
+func HaltOnFinalizedConflict(n *metisnode.Node, settlement publication.Settlement, cause error) error {
+	conflict, ok := errors.AsType[*Conflict](cause)
+	if !ok {
+		return cause
+	}
+	raw, err := json.Marshal(struct {
+		Conflict    *Conflict
+		Publication publication.Settlement
+	}{conflict, settlement})
+	if err != nil {
+		return errors.Join(cause, err)
+	}
+	return errors.Join(cause, n.HaltSettlement(raw))
+}
+
 // BlobReader fetches one position in a caller-authenticated publication.
 type BlobReader func(publication.Batch, int) (da.MatchedBlob, error)
 

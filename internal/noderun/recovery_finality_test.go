@@ -21,8 +21,13 @@ import (
 
 	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/da"
+	"github.com/metisl2/metis/internal/dastore"
 	"github.com/metisl2/metis/internal/jsonfile"
+	"github.com/metisl2/metis/internal/publication"
+	"github.com/metisl2/metis/internal/replay/settled"
+	"github.com/metisl2/metis/internal/testarchive"
 	"github.com/metisl2/metis/internal/testda"
+	"github.com/metisl2/metis/internal/testsettlement"
 	"github.com/metisl2/metis/l1source"
 	"github.com/metisl2/metis/l1source/checkpoint"
 	"github.com/metisl2/metis/node"
@@ -97,17 +102,96 @@ func reserveValidatorRoute(t *testing.T, s *service, fixture string) peer.ID {
 	return remote.ID()
 }
 
+var archiveMaintenancePasses = []struct {
+	name string
+	run  func(*service, context.Context, bool) (bool, error)
+}{
+	{"History", (*service).maintainHistoryWitness},
+	{"signatures", (*service).maintainSignatures},
+}
+
+// The development verifier accepted a different consensus root at H3 with
+// the original BlockID. H5 matches the signed chain. A node that has learned
+// only H5 first encounters the H3 contradiction in the archive prefix.
+func TestArchiveSettlementConflict(t *testing.T) {
+	fixture := t.TempDir()
+	testarchive.Extract(t, "testdata/settlement-conflict.tar.gz", fixture)
+	t.Setenv("METIS_RECOVERY_APPROVAL", filepath.Join(fixture, "history-approval.json"))
+	evidence := filepath.Join(fixture, "publication-evidence-next")
+	index, err := jsonfile.Read[publication.Index](filepath.Join(evidence, "publications.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range archiveMaintenancePasses {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			s := serviceAtGenesis(t, filepath.Join(fixture, "source"), "")
+			s.retention.Mode = HistoryFull
+			s.retention.SettlementRoute = filepath.Join(fixture, "route.json")
+			s.retention.SignatureHistory, s.retention.HistoryWitness = 2, 2
+			sets, err := publication.VerifyFinalized(ctx, s.image, s.retention.SettlementRoute, evidence, 5, index.AcceptedID, publication.ExactEndpoint)
+			if err != nil || len(sets) != 2 || sets[0].Accepted.H != 3 {
+				t.Fatal("expected finalized H3 and H5", err)
+			}
+			history := filepath.Join(fixture, "history")
+			if err := s.bootstrap(ctx, history, 5); err != nil {
+				t.Fatal(err)
+			}
+			h3, err := s.node.Records().InstalledHeadAt(3)
+			if err != nil || h3.BlockID != sets[0].Accepted.BlockID || h3.ConsensusRoot == sets[0].Accepted.ConsensusRoot || s.node.Head().BlockAnchor() != sets[1].Accepted.BlockAnchor {
+				t.Fatal("expected a conflicting intermediate root only", err)
+			}
+			produceRotationTail(t, s.node, func(uint64, []byte) {})
+			facts := historyWitnessFacts(t, fixture, sets)
+			facts.FinalizedRecords = facts.FinalizedRecords[1:]
+			if err := s.node.PublishSettlement(facts); err != nil {
+				t.Fatal(err)
+			}
+			openWitnessValidator(t, s)
+			s.retention.SignatureArchives = testsettlement.ArchivePair(t, fixture, sets)
+			for _, mount := range s.retention.SignatureArchives {
+				for _, sub := range []string{"history", "native"} {
+					if err := os.CopyFS(filepath.Join(mount.Root, sub), os.DirFS(history)); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			before := s.node.Head()
+			route := reserveValidatorRoute(t, s, fixture)
+			batch := sets[0].Batches[0]
+			blob := filepath.Join(s.retention.SignatureArchives[0].Root, dastore.BlobKey(batch.Manifest.NetworkInstanceID, batch.BatchID, 0))
+			if err := os.Rename(blob, blob+".offline"); err != nil {
+				t.Fatal(err)
+			}
+			if changed, err := tc.run(s, ctx, true); changed || !errors.Is(err, os.ErrNotExist) || errors.Is(err, consensus.ErrSafetyHalt) || s.node.Halted() || !s.host.AllowReserve(route, nil) {
+				t.Fatal("missing Blob affected live duties", err)
+			}
+			if err := os.Rename(blob+".offline", blob); err != nil {
+				t.Fatal(err)
+			}
+			changed, err := tc.run(s, ctx, true)
+			conflict, ok := errors.AsType[*settled.Conflict](err)
+			if changed || s.node.Head() != before || !ok || conflict.Height != 3 {
+				t.Fatal("expected H3 conflict without advancing maintenance", err)
+			}
+			raw := restartAfterHalt(t, s, before, route, err)
+			var saved struct {
+				Conflict    settled.Conflict
+				Publication publication.Settlement
+			}
+			if err := json.Unmarshal(raw, &saved); err != nil || saved.Conflict.Height != 3 || saved.Conflict.InstalledHead == nil || *saved.Conflict.InstalledHead != h3 ||
+				saved.Publication.AcceptedID != sets[0].AcceptedID || saved.Publication.Accepted != sets[0].Accepted {
+				t.Fatal("lost H3 replay or conflicting settlement on restart", err)
+			}
+		})
+	}
+}
+
 func TestRecoveredFinalityHalt(t *testing.T) {
 	fixture := conflictingHistoryFixture(t)
 	t.Run("DA mounts", func(t *testing.T) {
 		t.Setenv("METIS_RECOVERY_APPROVAL", nativeHistoryApproval(t, os.Getenv("METIS_RECOVERY_APPROVAL")))
-		for _, tc := range []struct {
-			name string
-			run  func(*service, context.Context, bool) (bool, error)
-		}{
-			{"History", (*service).maintainHistoryWitness},
-			{"signatures", (*service).maintainSignatures},
-		} {
+		for _, tc := range archiveMaintenancePasses {
 			for mount := range 2 {
 				t.Run(fmt.Sprintf("%s/%d", tc.name, mount), func(t *testing.T) {
 					s, _ := validatorWithHistory(t, fixture)

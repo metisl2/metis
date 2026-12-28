@@ -101,7 +101,7 @@ func restore(ctx context.Context, image *genesis.Image, route string, archive da
 	for _, s := range settlements {
 		result.evidence, err = RestoreSettlement(ctx, image, root, workspace, s)
 		if err != nil {
-			return empty, err
+			return empty, settled.HaltOnFinalizedConflict(workspace, s, err)
 		}
 	}
 	last := settlements[len(settlements)-1]
