@@ -56,15 +56,14 @@ func (n *History) installedRepresentation(height uint64) (storage.ReplayRow, []b
 	if err != nil {
 		return storage.ReplayRow{}, nil, err
 	}
-	record, err := storage.LoadSignedRecord(n.cl, row)
+	raw, _, err := storage.EncodeSignedRecord(n.cl, row)
 	if errors.Is(err, chainview.ErrSignedRecordUnavailable) {
 		return row, nil, nil
 	}
 	if err != nil {
 		return storage.ReplayRow{}, nil, err
 	}
-	raw, err := protocol.MarshalSSZ(record)
-	return row, raw, err
+	return row, raw, nil
 }
 
 // A node may have imported history while its signer was offline. Before opening

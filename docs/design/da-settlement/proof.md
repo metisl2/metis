@@ -12,13 +12,7 @@ The [native DA relation](../../../crates/da-blob/src/manifest.rs), [execution ST
 
 The Go node exports versioned Witnesses. The Host acquires data and schedules tasks. The Guest independently authenticates each read and executes each transition. Neither the transport nor a host database, trace or claimed root authenticates a value. Stream large inputs or transfer content-addressed files. Do not share mutable databases across the FFI boundary.
 
-```go
-type ProofDataSource interface {
-    GetReplayRecord(ctx context.Context, height uint64) (*ReplayRecord, error)
-    GetStateAnchor(ctx context.Context, height uint64) (*StateAnchor, error)
-    BuildTransitionWitness(ctx context.Context, request WitnessRequest) (*WitnessPackage, error)
-}
-```
+The [public replay P and native replay F](proven-replay.md) belong to the same height and StateAnchor. DA and Signature use P. Signature also opens the required signing material. State uses F and the transition Witness. For INVALID_PAYLOAD the [exporter](../../../internal/dabuilder/inputs.go) opens the original frozen for this Batch and checks its binding to P. The Guest independently verifies that binding and rejudges the first failure from the authenticated parent.
 
 A `WitnessRequest` binds the network, `ProtocolVersion`, authenticated parent `StateAnchor`, height range and Record commitment. The package supplies CL SMT leaves, inclusion and absence proofs, auxiliary nodes, EL account and storage MPT paths, code, historical `BLOCKHASH` headers and any external historical evidence. The Guest may share authenticated nodes between transitions while carrying forward the actual updated state. Missing data cannot justify an empty leaf, account or slot. Unused nodes remain subject to resource limits. Verify every code preimage against its account’s `codeHash`. Reads, insertions, deletions and updates must derive the new root from the authenticated old root using canonical trie and header encodings.
 

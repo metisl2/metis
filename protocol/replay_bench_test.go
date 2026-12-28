@@ -159,11 +159,7 @@ func BenchmarkReplaySeparation(b *testing.B) {
 						}
 						var raw []byte
 						for b.Loop() {
-							s, e := f.WithWitnesses(sigs, r.SignerKeys, r.KeyRevealWitnesses)
-							if e != nil {
-								b.Fatal(e)
-							}
-							raw, err = s.MarshalSSZ()
+							raw, err = f.MarshalSignedSSZ(sigs, r.SignerKeys, r.KeyRevealWitnesses)
 						}
 						if err != nil || !bytes.Equal(raw, want) {
 							b.Fatal(err)

@@ -284,11 +284,22 @@ func ReadSignedRecord(db ethdb.KeyValueReader, height uint64) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	record, err := LoadSignedRecord(db, row)
+	raw, _, err := EncodeSignedRecord(db, row)
+	return raw, err
+}
+
+// EncodeSignedRecord shares the historical material checks with native
+// verification. Archive export needs the same reveal openings separately.
+func EncodeSignedRecord(db ethdb.KeyValueReader, row ReplayRow) ([]byte, []protocol.KeyRevealSidecar, error) {
+	m, err := loadSignedMaterials(db, row)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return protocol.MarshalSSZ(record)
+	raw, err := m.native.MarshalSignedSSZ(m.sidecar.Signatures, m.keys, m.sidecar.KeyRevealWitnesses)
+	if err != nil {
+		return nil, nil, err
+	}
+	return raw, m.sidecar.KeyRevealWitnesses, nil
 }
 
 // LoadSignedRecord resolves native material for a row from

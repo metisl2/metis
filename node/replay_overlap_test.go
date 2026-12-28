@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/ethdb/pebble"
@@ -47,6 +48,64 @@ func TestPublicPenaltyRangeRestart(t *testing.T) {
 	native := installed(t, t.TempDir(), img)
 	defer func() { check(native.Close()) }()
 	check(native.ReplayDirectory(ctx, filepath.Join(root, "history"), 5, nil))
+	t.Run("native penalty takes precedence", func(t *testing.T) {
+		check := func(err error) {
+			t.Helper()
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		// Isolate dispatch from Manifest authentication. The H5 candidate
+		// violates the execution hash predicate. Recommit its decision as a
+		// size fault so that only re-executing F can disprove that claim.
+		dst := installed(t, t.TempDir(), img)
+		defer func() { check(dst.Close()) }()
+		check(dst.ReplayDirectory(ctx, filepath.Join(root, "history"), 4, nil))
+		before := dst.Head()
+		r := reopenRecord(t, root, 5)
+		if r.Decision.Predicate != protocol.InvalidExecutionHashPredicate {
+			t.Fatal("unexpected native fault")
+		}
+		r.Decision.Predicate = protocol.InvalidExecutionBlockSizePredicate
+		rootHash, err := r.BodyRoot()
+		check(err)
+		r.Header.BodyRoot = rootHash
+		full, err := r.NativeReplay()
+		check(err)
+		p := full.Public()
+		scope := ranges[1].Penalties(img)
+		if !scope.Covers(img, &p) || ranges[0].Penalties(img).Covers(img, &p) {
+			t.Fatal("wrong applicable penalty range")
+		}
+		if _, err = dst.fork().verifyRecovered(ctx, &p, nil, nil, nil, scope); err != nil {
+			t.Fatal("public constraints rejected control", err)
+		}
+		if _, err = dst.fork().verifyRecovered(ctx, &p, &full, nil, nil, scope); err == nil || !strings.Contains(err.Error(), "result predicate differs from replay") {
+			t.Fatal("did not rejudge the supplied original", err)
+		}
+		if err = dst.ApplyAcceptedReplay(ctx, &full); err == nil || dst.Head() != before {
+			t.Fatal("installed false penalty", err)
+		}
+		for _, key := range [][]byte{storage.ReplayKey(5), storage.AuthenticatedReplayKey(5), storage.InvalidCandidateKey(5), storage.MissingCandidateKey(5)} {
+			if ok, err := dst.cl.Has(key); err != nil || ok {
+				t.Fatal("failed rejudgment left installed material", err)
+			}
+		}
+		// Exercise the real Accepted H5 with its original public record. It
+		// inherits the published anchor and needs no native supplement.
+		accepted, err := native.Records().InstalledPublicReplay(5)
+		check(err)
+		evidence, err := ranges[1].FinalizedEvidence()
+		check(err)
+		check(dst.ApplyRecoveredReplay(ctx, &accepted, nil, evidence, ranges[1].AcceptedID, func(uint64) (storage.ReplayBundle, error) {
+			t.Fatal("opened a supplement despite approval")
+			return storage.ReplayBundle{}, protocol.ErrMissingCandidate
+		}))
+		if dst.Head() != native.Head() {
+			t.Fatal("wrong accepted H5")
+		}
+		checkReopenedHeight(t, dst, root, "both", 5)
+	})
 	verifier, proof, load := installedTestRange(t, native, 3, 5)
 	path := t.TempDir()
 	n := installed(t, path, img)

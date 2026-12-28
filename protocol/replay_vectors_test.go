@@ -156,6 +156,11 @@ func TestReplayCarriers(t *testing.T) {
 				}
 				t.Logf("H%d %d bytes %x", r.Header.Height, len(raw), want)
 			}
+			direct, err := f.MarshalSignedSSZ(r.RawSignatures(), r.SignerKeys, r.KeyRevealWitnesses)
+			if err != nil || !bytes.Equal(direct, tc.raw) {
+				t.Fatal("direct signed SSZ", err)
+			}
+			clear(direct)
 			s, err := f.WithWitnesses(r.RawSignatures(), r.SignerKeys, r.KeyRevealWitnesses)
 			if err != nil {
 				t.Fatal(err)
@@ -343,5 +348,37 @@ func TestStreamedPublicRecordHash(t *testing.T) {
 		if err != nil || p.RecordHash() != want || decoded.RecordHash() != want || p.SizeSSZ() != len(raw) {
 			t.Fatalf("predicate %d, size %d: %v", predicate, len(raw), err)
 		}
+	}
+}
+
+func TestSignedReplayWitnessLimits(t *testing.T) {
+	r := benchmarkDelivery(t, 256, 0)
+	f, err := r.NativeReplay()
+	if err != nil {
+		t.Fatal(err)
+	}
+	oversized := r.RawSignatures()
+	oversized[0] = make([]byte, MaxRecordBytes)
+	for _, tc := range []struct {
+		name string
+		sigs []NativeSignature
+		keys []SigningKey
+	}{
+		{"missing signature", r.RawSignatures()[1:], r.SignerKeys},
+		{"missing role", r.RawSignatures(), r.SignerKeys[1:]},
+		{"excess signature", append(r.RawSignatures(), nil), r.SignerKeys},
+		{"oversized", oversized, r.SignerKeys},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if f.CheckWitnesses(tc.sigs, tc.keys, nil) == nil {
+				t.Fatal("advertised invalid witnesses")
+			}
+			if _, err := f.WithWitnesses(tc.sigs, tc.keys, nil); err == nil {
+				t.Fatal("reconstructed invalid witnesses")
+			}
+			if _, err := f.MarshalSignedSSZ(tc.sigs, tc.keys, nil); err == nil {
+				t.Fatal("encoded invalid witnesses")
+			}
+		})
 	}
 }

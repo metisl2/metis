@@ -198,36 +198,52 @@ func (r ResultBody) signed(header ResultHeader, original []byte, sigs []NativeSi
 // CheckWitnesses applies the same structural and size checks as signed
 // reconstruction without copying a candidate or serializing the record.
 func (f NativeReplay) CheckWitnesses(sigs []NativeSignature, keys []SigningKey, reveals []KeyRevealSidecar) error {
-	_, err := f.witnessRecord(sigs, keys, reveals)
+	_, err := f.signedWire(sigs, keys, reveals)
 	return err
 }
 
-// The returned carrier borrows its inputs and stays inside this package.
-func (f NativeReplay) witnessRecord(sigs []NativeSignature, keys []SigningKey, reveals []KeyRevealSidecar) (*Record, error) {
+// signedWire borrows the immutable candidate and the caller's witnesses.
+// Signature and opening authentication belong to the source of the materials.
+func (f NativeReplay) signedWire(sigs []NativeSignature, keys []SigningKey, reveals []KeyRevealSidecar) (recordSSZ, error) {
 	b := f.public.body
 	if b.producer == nil {
-		return nil, errProduction
+		return recordSSZ{}, errProduction
 	}
 	if len(sigs) != b.SignatureCount() || len(keys) != b.SignatureCount() {
-		return nil, errors.New("incomplete native signature witness")
+		return recordSSZ{}, errors.New("incomplete native signature witness")
 	}
-	out := b.signed(f.public.header, f.original(), sigs, keys, reveals)
-	size, err := SizeSSZ(&out)
+	replay, err := f.public.wire(f.original())
 	if err != nil {
-		return nil, err
+		return recordSSZ{}, err
+	}
+	wire := recordSSZ{Replay: replay, Signatures: sigs, SignerKeys: keys, KeyRevealWitnesses: reveals}
+	size, err := sszCodec.SizeSSZ(&wire)
+	if err != nil {
+		return recordSSZ{}, err
 	}
 	if size > MaxRecordBytes {
-		return nil, errors.New("oversized reconstructed record")
+		return recordSSZ{}, errors.New("oversized reconstructed record")
 	}
-	return &out, nil
+	return wire, nil
 }
 
-// WithWitnesses reconstructs a signed archive carrier for native verification.
-func (f NativeReplay) WithWitnesses(sigs []NativeSignature, keys []SigningKey, reveals []KeyRevealSidecar) (*Record, error) {
-	out, err := f.witnessRecord(sigs, keys, reveals)
+// MarshalSignedSSZ emits an owned signed carrier from checked openings.
+// It uses the same role order and size checks as WithWitnesses.
+func (f NativeReplay) MarshalSignedSSZ(sigs []NativeSignature, keys []SigningKey, reveals []KeyRevealSidecar) ([]byte, error) {
+	wire, err := f.signedWire(sigs, keys, reveals)
 	if err != nil {
 		return nil, err
 	}
+	return sszCodec.MarshalSSZ(&wire)
+}
+
+// WithWitnesses reconstructs a mutable, independent signed record.
+func (f NativeReplay) WithWitnesses(sigs []NativeSignature, keys []SigningKey, reveals []KeyRevealSidecar) (*Record, error) {
+	wire, err := f.signedWire(sigs, keys, reveals)
+	if err != nil {
+		return nil, err
+	}
+	out := f.public.body.signed(f.public.header, wire.Replay.OriginalInput, sigs, keys, reveals)
 	out.OriginalInput = bytes.Clone(out.OriginalInput)
 	out.Signature = bytes.Clone(out.Signature)
 	out.Winner.Signature = bytes.Clone(out.Winner.Signature)
@@ -240,5 +256,5 @@ func (f NativeReplay) WithWitnesses(sigs []NativeSignature, keys []SigningKey, r
 		out.KeyRevealWitnesses[i].Proof = bytes.Clone(v.Proof)
 		out.KeyRevealWitnesses[i].PublicKey = bytes.Clone(v.PublicKey)
 	}
-	return out, nil
+	return &out, nil
 }

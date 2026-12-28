@@ -350,13 +350,7 @@ The list limit bounds the on-chain loop and event. A Batch keeps its own resourc
 
 `metis-da builder run` owns the Prepared Archive write lock and serves Prepared reads in the same process. `metis-da archive serve` opens a closed archive read-only. `metis-da publisher publish` reads Prepared data over HTTP and uses its own transaction journal, S3 credentials and signing key. The node binary owns database recovery and exposes separate signed, finalized and temporary safe replay operations.
 
-```go
-type ReplaySource interface {
-    GetReplayRecord(ctx context.Context, height uint64) (*ReplayRecord, error)
-    GetStateAnchor(ctx context.Context, height uint64) (*StateAnchor, error)
-}
-// Logical interface; the result must be bound to the same submitted BlockID/CommitID, and the pending status is not read
-```
+The [builder](../../../internal/dabuilder/build.go) reads the signed record and StateAnchor for the same jointly installed BlockID. Pending results cannot enter a Batch. The signed record supplies the native replay F and detached witnesses. The builder projects F to [the public replay P](proven-replay.md), commits to P and freezes any invalid original separately. The native RPC `metis_getReplayRecord` returns F. It does not supply the signatures required for admission.
 
 Starting with the locally reconstructable `BuildCursor`, the Batch is divided according to the protocol version, resource limit and the local target size/cycle (§7.1.1, §7.1.2); the range covered by the effectively frozen tasks is not rebuilt directly from `latestAcceptedHeight + 1` during each scheduling. The true common Commit is verified to obtain a complete Record; encoding/compression is performed using the Incremental Batch Builder (§7.1.1), and after sealing, it is packaged according to §4 packing. A locking Ethereum KZG library is used to generate Commitment, Versioned Hash, and the Sidecar required for release. The Manifest/BatchID is generated and independently verified. Publish one fixed group per call. Wait if the current Ethereum transaction or block cannot carry it. Before release, all original Blob/Manifest and replay data are archived for durability. The BatchID, bytes, and shard positions are frozen, and then a L1 transaction is signed. Different authorized Publisher entities are allowed to resubmit, repeat, and compete in publishing; incorrect candidates cannot occupy the Accepted height.
 

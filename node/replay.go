@@ -411,14 +411,9 @@ func (n *History) replayMaterial(h uint64, requireSigned bool) (storage.SignedRe
 	if err != nil {
 		return b, err
 	}
-	signed, err := storage.LoadSignedRecord(n.cl, row)
-	if err == nil {
-		b.Record, err = protocol.MarshalSSZ(signed)
-		if err != nil {
-			return storage.SignedReplay{}, err
-		}
-	} else if requireSigned || !errors.Is(err, storage.ErrSignedRecordUnavailable) {
-		return b, err
+	b.Record, _, err = storage.EncodeSignedRecord(n.cl, row)
+	if err != nil && (requireSigned || !errors.Is(err, storage.ErrSignedRecordUnavailable)) {
+		return storage.SignedReplay{}, err
 	}
 	b.Source, err = n.nativeSource(new(row.Public()))
 	if err != nil {
@@ -680,11 +675,7 @@ func (n *History) ExportArchive(ctx context.Context, h uint64) (Archive, error) 
 	if err != nil {
 		return Archive{}, err
 	}
-	r, err := storage.LoadSignedRecord(n.cl, row)
-	if err != nil {
-		return Archive{}, err
-	}
-	raw, err := protocol.MarshalSSZ(r)
+	raw, reveals, err := storage.EncodeSignedRecord(n.cl, row)
 	if err != nil {
 		return Archive{}, err
 	}
@@ -694,8 +685,8 @@ func (n *History) ExportArchive(ctx context.Context, h uint64) (Archive, error) 
 		return Archive{}, err
 	}
 	a := Archive{Record: raw, Witness: m.Witness, Source: m.Source, Head: m.Head, GenesisBlockID: n.image.Commitments.GenesisBlockID}
-	if len(r.KeyRevealWitnesses) != 0 {
-		a.KeyRevealWitnesses, err = protocol.MarshalSSZ(&r.KeyRevealWitnesses)
+	if len(reveals) != 0 {
+		a.KeyRevealWitnesses, err = protocol.MarshalSSZ(&reveals)
 		if err != nil {
 			return Archive{}, err
 		}
