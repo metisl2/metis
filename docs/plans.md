@@ -36,6 +36,16 @@ The [CLI responsibilities work package](plans/cli.md) tracks the four production
 
 ### Cross-Stage Evidence
 
+#### INVALID_PAYLOAD
+
+Follow the decision from [transaction admission and witness collection](plans/m2.md#invalid-transaction-admission) through [attribution and settlement](plans/m3.md#invalid-payload-attribution-and-accounting), [maximum evidence](plans/m0.md#none-encoding-for-the-most-extreme-original-illegality-evidence) and [public replay](plans/m5.md#public-projection-of-invalid-payloads). Recovery depends on [historical approvals](plans/m5.md#historical-penalty-approval), [native witness availability](plans/m4.md#native-replay-after-a-penalty) and [candidate custody](plans/m5.md#candidate-custody-and-release). See the [replay](plans/cli.md#cli-a04-finalized-replay) and [repair](plans/cli.md#cli-a08-da-builder-and-http) commands and the [first outbound message after recovery](plans/m6.md#bridge-continuation-after-a-penalty).
+
+These development checks used V1, DA codec 1, Amsterdam, Go 1.27.5, Rust 1.101, Node.js 26, Foundry 1.11 and local minimal Gloas chain 754157. The first run used the tree based on `819bafe0e8e9b03d2a01a6bf572bae3bc9898726`. The 2026-12-28 regressions used `21715181a722b16fb5707f7032f996c476c73c8b` with the implementation, locked dependencies and isolated development approvals.
+
+Use the [development prerequisites](development.md) and fresh directories. Keep Genesis, carriers, proofs and settlement evidence from each deployment together. The linked measurements supersede earlier development carrier sizes and identities. Historical signed and Accepted bytes retain their original rules. Production activation requires coordinated code, schedule and verifier approvals; [A21 remains blocked](plans/m5.md#invalid-payload-regression-checks).
+
+#### Execution resources and fees
+
 Execution resource governance spans [Execution parameters at Genesis](plans/m1.md#execution-parameters-at-genesis), [Gas growth and candidate reconstruction](plans/m2.md#gas-growth-and-candidate-reconstruction), [Execution governance and bid accounting](plans/m3.md#execution-governance-and-bid-accounting), [Execution queries and bid delivery](plans/m4.md#execution-queries-and-bid-delivery), [Execution policy replay](plans/m5.md#execution-policy-replay).
 
 Historical DA fee evidence follows [joint publication and WAL recovery](plans/m2.md#consensus-conversion-and-node-installation), [receipt errors](plans/m4.md#historical-fees-for-wallets), [lookup and Witness retention](plans/m4.md#automatic-historical-maintenance-and-path-mpt), [snapshot replay](plans/m5.md#dual-root-snapshot-and-post-anchor-replay), [state rotation](plans/m5.md#live-dual-root-state-reclamation), and [signature retention](plans/m5.md#signature-retention-and-signer-retirement).

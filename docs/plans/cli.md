@@ -1,7 +1,5 @@
 # CLI Responsibilities
 
-See [INVALID_PAYLOAD acceptance](invalid-payload.md) for CLI-02, CLI-04 and CLI-06 recovery and repair. Its measurements supersede earlier development carrier sizes and identities.
-
 The production commands are `metis-node`, `metis-da`, `metis-executor`, and `metis-key`. Development orchestration and L1 fixture collection run from `tools/devnet`. The protocol and persistent formats use the specifications referenced by the owning milestones.
 
 | Task | Status | Deliverable and owning work packages |
@@ -40,6 +38,8 @@ The [local role status checks](m4.md#local-role-status) run `metis-node status -
 
 The two-range development fixture from `bash tools/da/settlement-live.sh safe` recovered H5/E2 independently from S3 and the Beacon API. Both results matched the signed CommonHead and selected AcceptedID in `recovered.json` and `recovered-from-beacon.json` in the run directory. The fault check run against the same live fixture rejected corrupted receipt evidence, reported the failing height for a damaged History Witness, left the target unpublished and recovered the same head on retry. The `safe` scenario includes this fault check before fixture cleanup. `go test -race -count=1 ./internal/replay -run '^TestReplayWorkspaceRetainsHalt$'` retained the authenticated Safety Halt across rejection of a workspace. See [M5.3.12c / T12, T14, T17F, DZ05, DZ08–DZ11](m5.md#offline-finalized-unsigned-recovery) for the publication, parent, recovery checkpoint, and Snapshot Seed properties.
 
+**CLI-02, CLI-06 / INVALID_PAYLOAD.** The [fault checks](../../tools/da/replay-fault-check.sh) run from Genesis in `bash tools/da/settlement-live.sh safe` and from an untouched H2 seed in `bash tools/da/settlement-live.sh snapshot`. The ordinary build ignored development approval. Missing History stopped recovery from Genesis at H1. With native UPDATEs and no penalty authority, the first gap was H3, then H5 after supplying H3 alone. Neither failure published a partial directory. Supplying both native records and witnesses allowed installation and resume. Compare `native.json` and `native-resume.json` with `resumed.json` in the fault check directory. Recovered signing history rejected missing proof, incorrect CL-only inputs, substituted evidence and missing links. See [historical approval and signed overlap](m5.md#historical-penalty-approval).
+
 ### CLI-A05 Safe replay
 
 `bash tools/da/settlement-live.sh safe` passed `TestSafeDAReplayOnEthereum` with two L1 Reference pairs. The test checked the selected AcceptedID and provisional CL/EL head, rejected the same target after the simulated reorganization, and checked temporary-state cleanup. [M5 Safe replay evidence](m5.md#nonfinal-accepted-unsigned-recovery).
@@ -57,6 +57,14 @@ The two-range development fixture from `bash tools/da/settlement-live.sh safe` r
 ### CLI-A08 DA Builder and HTTP
 
 `go test -race -count=1 ./internal/dabuilder -run 'Test(FollowTemporaryOutage|FollowServesPreparedDuringStartupOutage|RoutePollingRecoversAtOriginalParent)$'` verified durable batches during upstream outages, deadline sealing, route conflicts and recovery from the original parent. The same H1 input through Admin and the closed installed store yielded the same Manifest, BatchID and Blob bytes. [M5.1.6 / T14, DZ11](m5.md#scheduled-protocol-upgrades-and-da-recovery).
+
+**CLI-04, CLI-06 / INVALID_PAYLOAD A10, A16.** Run `bash tools/da/settlement-live.sh safe` for the [retention checks](../../tools/da/settlement-ranges.sh). To repeat on that fixture, set `METIS_RETENTION_FIXTURE` to the absolute run directory and `METIS_RECOVERY_APPROVAL` to its `recovery-approval.json`. Run `go test -tags metis_dev_recovery -count=1 -v ./internal/noderun -run '^TestInvalidCandidateRelease$'`.
+
+The Prepared H2–4 task crossed Accepted H2 and H5. The repair command with a managed Gateway configuration rejected a short Archive and an unauthorized peer. A permitted Archive with signatures pruned repaired H3 under the same reference. Release with a managed Observer configuration rejected an insufficient window, a missing earlier Blob, duplicate peer identity and a peer ending before H3. With two complete sources, repeated release left Prepared private reads retired and public data recoverable. Each native peer still served the original 1,048,576 bytes.
+
+Run `bash tools/da/settlement-live.sh custody` for `TestInvalidCandidateExport`. Removing H99 from an archive copy with intact producer history stopped private export at that Batch and height without publishing files or a summary. Public export reproduced both Blobs and the summary byte for byte. See [M5 custody and release](m5.md#candidate-custody-and-release) for the default window and peer checks.
+
+Run `go test -count=1 ./internal/prepared -run '^TestPreparedInvalidCandidateEndpoint$'`. The private HTTP reader returned 401 for missing authorization, 404 for scope mismatch, 410 for retirement and 503 for unavailable data. Valid reads returned the original bytes.
 
 ### CLI-A09 Publisher
 
