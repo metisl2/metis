@@ -198,6 +198,18 @@ fn compact_projection_and_limits() -> anyhow::Result<()> {
             assert_eq!(first[j - 1][0], 5);
             let mut next = rows[j].clone();
             let pos = offset - (row.len() - next.len());
+            if case["reason"] == "index" {
+                // A valid locator can still disagree with the commitment count.
+                // Reject the whole segment before delivering the first record.
+                let mut mismatch = next.clone();
+                mismatch[pos] = 0;
+                let stream = uncompressed_stream(&[first[j - 1].clone(), mismatch]);
+                let err = visit_proven_stream(&stream, synthetic, usize::MAX, |_, _| {
+                    panic!("delivered a row before checking the locator against the tail")
+                })
+                .unwrap_err();
+                assert_eq!(err.to_string(), "invalid commitment list");
+            }
             next[pos..pos + change.len()].copy_from_slice(&change);
             let stream = uncompressed_stream(&[first[j - 1].clone(), next]);
             let mut calls = 0;

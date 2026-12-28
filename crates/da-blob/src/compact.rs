@@ -112,17 +112,16 @@ pub(super) fn preflight(
                 );
                 prefix += 1;
                 if predicate == INVALID_KEY_REVEAL {
-                    // Index and stage bounds are known before opening the
-                    // candidate. Its actual reveal count is checked on restore.
+                    // invalid_extent checks the index, stage and commitment
+                    // count together before delivering any row in the segment.
                     let size = KeyRevealFaultLocator::ssz_fixed_len();
                     let encoded = bytes
                         .get(prefix..prefix + size)
                         .context("truncated compact prefix")?;
-                    ensure!(
-                        KeyRevealFaultLocator::from_ssz_bytes(encoded).is_ok_and(|f| f.valid()),
-                        "invalid key reveal fault locator"
+                    locator = Some(
+                        KeyRevealFaultLocator::from_ssz_bytes(encoded)
+                            .map_err(|_| anyhow::anyhow!("invalid key reveal fault locator"))?,
                     );
-                    locator = KeyRevealFaultLocator::from_ssz_bytes(encoded).ok();
                     prefix += size;
                     offset += size;
                 }
