@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -66,11 +65,21 @@ func (a *Archive) Collect(ctx context.Context, parent protocol.Head, target Sett
 		return Prepared{}, err
 	}
 	if active.First.IsZero() {
-		p, ok, err := a.reusable(ctx, parent, taskSlot(parent.H+1, target), math.MaxUint64, schedule, policy, load)
+		p, ok, err := a.selected(parent, taskSlot(parent.H+1, target))
+		if err == nil && ok {
+			ok, err = a.installedTail(ctx, p, policy, load)
+		}
 		if err != nil {
 			return Prepared{}, err
 		}
 		if ok {
+			err := a.verifyFrozen(p, schedule)
+			if errors.Is(err, errUnusableArtifact) && load != nil {
+				err = a.repair(ctx, p, schedule, policy, load)
+			}
+			if err != nil {
+				return Prepared{}, err
+			}
 			if p.Manifest.EndHeight > policy.Through {
 				return Prepared{}, fmt.Errorf("frozen batch ends at %d, exceeds requested end height %d", p.Manifest.EndHeight, policy.Through)
 			}
@@ -95,21 +104,12 @@ func (a *Archive) reuseAcrossTargets(ctx context.Context, active collection, sch
 		probe, cancel = context.WithDeadline(ctx, active.Deadline)
 		defer cancel()
 	}
-	p, ok, err := a.reusable(probe, active.Parent, slotKey(active.Parent.H+1), policy.Through, schedule, policy, policy.ReadInstalled)
-	switch {
-	case errors.Is(err, errUnusableArtifact), errors.Is(err, ErrPreparedInputReleased):
-		// An unusable optional selection cannot block a new collection.
+	p, ok, err := a.findCandidate(probe, active, schedule, policy)
+	if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil && active.expired() {
 		return Prepared{}, false, nil
-	case errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil && active.expired():
-		return Prepared{}, false, nil
-	case err != nil || !ok:
-		return Prepared{}, false, err
 	}
-	if !active.First.IsZero() {
-		matches, err := a.matchesCollection(active, p)
-		if err != nil || !matches || active.expired() {
-			return Prepared{}, false, err
-		}
+	if err != nil || !ok || active.expired() {
+		return Prepared{}, false, err
 	}
 	if err := ctx.Err(); err != nil {
 		return Prepared{}, false, err
@@ -117,9 +117,79 @@ func (a *Archive) reuseAcrossTargets(ctx context.Context, active collection, sch
 	return p, true, a.selectPreparedTask(p, active, false)
 }
 
+// Prefer complete local inputs to any repair that needs the source's
+// signatures. A damaged optional artifact must not hide a usable alternative.
+func (a *Archive) findCandidate(ctx context.Context, active collection, schedule protocol.Schedule, policy CollectionPolicy) (Prepared, bool, error) {
+	prefix := candidatePrefix(active.Parent.H + 1)
+	it := a.db.NewIterator(prefix, binary.BigEndian.AppendUint64(nil, ^policy.Through))
+	defer it.Release()
+	var repairs []Prepared
+	for it.Next() {
+		if err := ctx.Err(); err != nil {
+			return Prepared{}, false, err
+		}
+		key := it.Key()[len(prefix):]
+		if len(key) != 8+common.HashLength {
+			return Prepared{}, false, errors.New("invalid prepared candidate key")
+		}
+		end := ^binary.BigEndian.Uint64(key)
+		if end < active.End {
+			break
+		}
+		p, ok, err := a.installedCandidate(ctx, active.Parent, common.Hash(key[8:]), end, policy)
+		if err == nil && ok {
+			err = a.verifyFrozen(p, schedule)
+			if errors.Is(err, errUnusableArtifact) && policy.ReadInstalled != nil {
+				repairs = append(repairs, p)
+			}
+		}
+		if err == nil && ok {
+			ok, err = a.matchesCollection(active, p)
+		}
+		if errors.Is(err, errUnusableArtifact) || errors.Is(err, ErrPreparedInputReleased) {
+			continue
+		}
+		if err != nil || ok {
+			return p, ok, err
+		}
+	}
+	if err := it.Error(); err != nil {
+		return Prepared{}, false, err
+	}
+	return a.repairCandidates(ctx, active, schedule, policy, repairs)
+}
+
+func (a *Archive) repairCandidates(ctx context.Context, active collection, schedule protocol.Schedule, policy CollectionPolicy, repairs []Prepared) (Prepared, bool, error) {
+	for _, p := range repairs {
+		err := a.repair(ctx, p, schedule, policy, policy.ReadInstalled)
+		if errors.Is(err, errUnusableArtifact) || errors.Is(err, ErrPreparedInputReleased) {
+			continue
+		}
+		if err != nil {
+			return Prepared{}, false, err
+		}
+		if ok, err := a.matchesCollection(active, p); err != nil || ok {
+			return p, ok, err
+		}
+	}
+	return Prepared{}, false, nil
+}
+
+func (a *Archive) installedCandidate(ctx context.Context, parent protocol.Head, id common.Hash, end uint64, policy CollectionPolicy) (Prepared, bool, error) {
+	p, ok, err := a.matchParent(parent, id)
+	if err != nil || !ok || p.Manifest.EndHeight != end {
+		return Prepared{}, false, err
+	}
+	ok, err = a.installedTail(ctx, p, policy, policy.ReadInstalled)
+	return p, ok, err
+}
+
 // Compare canonical inputs, preserving the original frozen signatures even
 // when a source has signed the same record again.
 func (a *Archive) matchesCollection(active collection, p Prepared) (bool, error) {
+	if active.First.IsZero() {
+		return true, nil
+	}
 	if active.End > p.Manifest.EndHeight {
 		return false, nil
 	}
@@ -205,43 +275,35 @@ func (a *Archive) collectActive(ctx context.Context, active collection, schedule
 }
 
 // Check even a selection reached after a gap against the source's current tail.
-func (a *Archive) reusable(ctx context.Context, parent protocol.Head, slot []byte, through uint64, schedule protocol.Schedule, policy CollectionPolicy, load func(context.Context, uint64) ([]byte, error)) (Prepared, bool, error) {
-	p, ok, err := a.selected(parent, slot)
-	if err != nil || !ok || p.Manifest.EndHeight > through {
-		return p, false, err
-	}
+func (a *Archive) installedTail(ctx context.Context, p Prepared, policy CollectionPolicy, load func(context.Context, uint64) ([]byte, error)) (bool, error) {
 	// A final release permanently closes this ID. A missing tail must
 	// not make the collector wait for an unusable signing witness.
 	if err := a.checkWitnessOpen(p.ID); err != nil {
-		return p, false, err
+		return false, err
 	}
 	if policy.InstalledHead != nil {
 		tail, err := policy.InstalledHead(ctx, p.Manifest.EndHeight)
 		if err != nil || tail.H != p.Manifest.EndHeight || tail.BlockID != p.Manifest.LastBlockID {
-			return p, false, err
+			return false, err
 		}
 	} else {
 		raw, err := load(ctx, p.Manifest.EndHeight)
 		if err != nil || raw == nil {
-			return p, false, err
+			return false, err
 		}
 		r, err := protocol.DecodeRecord(raw)
 		if err != nil {
-			return p, false, err
+			return false, err
 		}
 		root, err := protocol.HashTreeRoot(&r.Header)
 		if err != nil {
-			return p, false, err
+			return false, err
 		}
 		if common.Hash(protocol.DeriveBlockID(protocol.HeaderRoot(root))) != p.Manifest.LastBlockID {
-			return p, false, nil
+			return false, nil
 		}
 	}
-	err = a.verifyFrozen(p, schedule)
-	if errors.Is(err, errUnusableArtifact) && load != nil {
-		err = a.repair(ctx, p, schedule, policy, load)
-	}
-	return p, true, err
+	return true, nil
 }
 
 func (a *Archive) pendingCollection() (collection, error) {

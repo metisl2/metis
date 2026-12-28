@@ -896,8 +896,12 @@ func TestFrozenRetryAfterMissingTail(t *testing.T) {
 			if err != nil || !reflect.DeepEqual(got, first) {
 				t.Fatal("lost original selection", got.Manifest.EndHeight, err)
 			}
-			short, ok, err := a.selected(heads[0], slotKey(1))
-			if err != nil || !ok || short.Manifest.EndHeight != 1 {
+			page, err := a.List(0)
+			if err != nil || len(page.IDs) != 2 || page.IDs[0] != first.ID {
+				t.Fatal("lost frozen tasks", page, err)
+			}
+			short, err := a.Get(page.IDs[1])
+			if err != nil || short.Parent != heads[0] || short.Manifest.EndHeight != 1 {
 				t.Fatal("lost sealed replacement", err)
 			}
 			owners, err := a.inputOwners(short.ID)
@@ -1629,6 +1633,42 @@ func TestOptionalBatchReplanning(t *testing.T) {
 	load := func(_ context.Context, h uint64) ([]byte, error) { return raw[h], nil }
 	first := SettlementTarget{Instance: common.Hash{1}}
 	second := SettlementTarget{Instance: common.Hash{2}}
+	t.Run("prefer intact inputs before repair", func(t *testing.T) {
+		a, err := OpenArchive(t.TempDir(), false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = a.Close() }()
+		policy := CollectionPolicy{Opening: testda.PublishedOpening, Through: 2, MaxWait: time.Minute,
+			InstalledHead: func(_ context.Context, h uint64) (protocol.Head, error) { return heads[h], nil },
+		}
+		long, err := a.Collect(t.Context(), heads[0], first, v1Schedule, policy, load)
+		if err != nil || long.Manifest.EndHeight != 2 {
+			t.Fatal("prepare H1-H2", err)
+		}
+		policy.Through = 1
+		short, err := a.Collect(t.Context(), heads[0], second, v1Schedule, policy, load)
+		if err != nil || short.Manifest.EndHeight != 1 {
+			t.Fatal("prepare H1", err)
+		}
+		policy.Through = 2
+		policy.ReadInstalled = func(_ context.Context, h uint64) ([]byte, error) {
+			t.Fatalf("requested H%d signatures despite an intact candidate", h)
+			return nil, nil
+		}
+		reuse := func(target byte, want Prepared) {
+			t.Helper()
+			got, err := a.Collect(t.Context(), heads[0], SettlementTarget{Instance: common.Hash{target}}, v1Schedule, policy, policy.ReadInstalled)
+			if err != nil || !reflect.DeepEqual(got, want) {
+				t.Fatalf("reused H%d, want H%d: %v", got.Manifest.EndHeight, want.Manifest.EndHeight, err)
+			}
+		}
+		reuse(3, long)
+		if err := a.db.Delete(binary.BigEndian.AppendUint32(objectKey('b', long.ID), 0)); err != nil {
+			t.Fatal(err)
+		}
+		reuse(4, short)
+	})
 	for _, damage := range []string{"missing signature pin", "unavailable repair source", "source error"} {
 		t.Run(damage, func(t *testing.T) {
 			a, err := OpenArchive(t.TempDir(), false)
@@ -2390,6 +2430,57 @@ func TestRetiredBatchReplanning(t *testing.T) {
 		}
 		return r.ReplayInputs()
 	}
+	t.Run("earlier candidate after restart", func(t *testing.T) {
+		dir := t.TempDir()
+		a, err := OpenArchive(dir, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		first := SettlementTarget{Instance: common.Hash{1}}
+		second := SettlementTarget{Instance: common.Hash{2}}
+		third := SettlementTarget{Instance: common.Hash{3}}
+		policy := CollectionPolicy{Opening: testda.PublishedOpening, Through: 2, MaxWait: time.Minute,
+			InstalledHead: func(_ context.Context, h uint64) (protocol.Head, error) { return heads[h], nil },
+		}
+		long, err := a.Collect(t.Context(), heads[0], first, v1Schedule, policy, load)
+		if err != nil || long.Manifest.EndHeight != 2 {
+			t.Fatal("prepare H1-H2", err)
+		}
+		policy.Through = 1
+		short, err := a.Collect(t.Context(), heads[0], second, v1Schedule, policy, load)
+		if err != nil || short.Manifest.EndHeight != 1 {
+			t.Fatal("prepare H1", err)
+		}
+		coverage := RecoveryCoverage{manifests: SettledManifests{short.Manifest}, accepted: common.Hash{7}, domains: [2]string{"a", "b"}}
+		if err := releaseFixture(a, t.Context(), short.ID, second, coverage, installed); err != nil {
+			t.Fatal(err)
+		}
+		if err := a.Close(); err != nil {
+			t.Fatal(err)
+		}
+		a, err = OpenArchive(dir, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = a.Close() }()
+		policy.Through = 2
+		retired := func(_ context.Context, h uint64) ([]byte, error) {
+			t.Fatalf("requested retired source signature at H%d", h)
+			return nil, nil
+		}
+		for _, target := range []SettlementTarget{first, third} {
+			got, err := a.Collect(t.Context(), heads[0], target, v1Schedule, policy, retired)
+			if err != nil || !reflect.DeepEqual(got, long) {
+				t.Fatal("lost intact earlier candidate", err)
+			}
+		}
+		if owners, err := a.inputOwners(long.ID); err != nil || !owners[first.Key()] || !owners[third.Key()] || owners[second.Key()] {
+			t.Fatal("wrong owners after reuse", owners, err)
+		}
+		if _, err := a.Collect(t.Context(), heads[0], second, v1Schedule, policy, retired); !errors.Is(err, ErrPreparedInputReleased) {
+			t.Fatal("replaced a retired target-specific selection", err)
+		}
+	})
 	for _, probe := range []string{"hit", "miss"} {
 		t.Run(probe, func(t *testing.T) {
 			dir := t.TempDir()

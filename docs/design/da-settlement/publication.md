@@ -395,6 +395,8 @@ The above build, caching, soft targets, and waiting strategies are local enginee
 
 A frozen task binds the full installed parent Head. A matching BlockID with different parent fields is inconsistent metadata. Check the installed tail by its header and verify the frozen carrier, opening and pinned inputs locally. Reuse across targets does not require the source to retain the original signatures. Check the first record's scheduled version before requesting the private opening.
 
+Keep each target's frozen selection separate. For cross-target reuse, consider every retained candidate at the requested start that fits the requested end. Try the longest eligible range first, breaking ties by ascending BatchID. Prefer intact candidates to repairs that need signed input. A missing, damaged or retired candidate cannot displace another valid one. Propagate source read failures. Final release of the last owner's private inputs removes only that BatchID from the candidates.
+
 When resuming an unexpired collection, recheck the frozen tail within the original deadline. A task for another target may replace the prefix only if it covers every accepted height and the canonical replay inputs agree at each height. Select the original BatchID, preparation time and signing inputs. Record the new custody obligation and clear the matching prefix atomically, preserving prior obligations. Seal an expired prefix locally.
 
 For `GET /committed/{H}`, return HTTP 404 for a future height and 503 when signatures are temporarily unavailable. Return 410 when the signed Record is absent and the durable signature retirement cursor covers H. When a new collection needs a retired signature and has no pending frozen candidate, stop and identify H and the need for an Archive.

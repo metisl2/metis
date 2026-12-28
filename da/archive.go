@@ -431,7 +431,14 @@ func (a *Archive) pinInput(tx ethdb.Batch, pin []byte, kind ProverInputKind, dat
 	return tx.Put(objectKey('o', id), data)
 }
 
-func slotKey(height uint64) []byte { return binary.BigEndian.AppendUint64([]byte{'s'}, height) }
+func candidatePrefix(start uint64) []byte { return binary.BigEndian.AppendUint64([]byte{'s'}, start) }
+
+// Seek directly to the longest allowed range. Different encodings of the
+// same range have distinct IDs and independent custody.
+func (p Prepared) candidateKey() []byte {
+	key := binary.BigEndian.AppendUint64(candidatePrefix(p.Manifest.StartHeight), ^p.Manifest.EndHeight)
+	return append(key, p.ID[:]...)
+}
 
 // PreparedPage is ordered by durable publication to the local read API. A
 // consumer can resume at Next even if lower-valued BatchIDs appear later.
@@ -741,7 +748,7 @@ func (a *Archive) publishPrepared(intent pendingFreeze, original []kzg4844.Blob)
 	if err = tx.Delete([]byte(sealingKey)); err != nil {
 		return Prepared{}, err
 	}
-	if err = tx.Put(slotKey(p.Manifest.StartHeight), p.ID[:]); err != nil {
+	if err = tx.Put(p.candidateKey(), nil); err != nil {
 		return Prepared{}, err
 	}
 	if err = retainTask(tx, p, intent.Target, intent.KeepSelection); err != nil {
@@ -1045,7 +1052,11 @@ func (a *Archive) selected(parent protocol.Head, key []byte) (Prepared, bool, er
 	if err != nil {
 		return Prepared{}, false, err
 	}
-	p, err := a.Get(common.BytesToHash(id))
+	return a.matchParent(parent, common.BytesToHash(id))
+}
+
+func (a *Archive) matchParent(parent protocol.Head, id common.Hash) (Prepared, bool, error) {
+	p, err := a.Get(id)
 	if errors.Is(err, ErrPreparedInputNotFound) {
 		return Prepared{}, false, errUnusableArtifact
 	}

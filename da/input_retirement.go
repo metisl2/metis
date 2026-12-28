@@ -228,6 +228,9 @@ func (a *Archive) retireOwner(ctx context.Context, p Prepared, target Settlement
 		if err := tx.Put(objectKey(releasedInputPrefix, id), accepted[:]); err != nil {
 			return err
 		}
+		if err := tx.Delete(p.candidateKey()); err != nil {
+			return err
+		}
 	}
 	// The last history read or shared-object scan can outlast the audit.
 	// Once Write starts, always finish the durability step.
