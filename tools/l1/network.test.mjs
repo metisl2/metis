@@ -19,6 +19,37 @@ function fixture(t) {
   return work;
 }
 
+test("source capture runs publication_history with the repository's cargo-nextest", async (t) => {
+  const root = fixture(t);
+  const script = join(root, "tools/l1/source-history.sh");
+  mkdirSync(join(root, "tools/l1"), { recursive: true });
+  writeFileSync(script, readFileSync(join(cwd, "tools/l1/source-history.sh")));
+  mkdirSync(join(root, ".local/bin"), { recursive: true });
+  writeFileSync(
+    join(root, ".local/bin/cargo-nextest"),
+    '#!/bin/sh\ntest -d "$METIS_REPLAY_HISTORY_DIR" && echo "$*"\n',
+    { mode: 0o700 },
+  );
+  // Stub the live capture and dispatch Cargo subcommands through PATH.
+  const { stdout } = await invoke(
+    "bash",
+    [
+      "-c",
+      `go() { if [[ $1 == build ]]; then ln -s "$(type -P true)" "$3"; fi; }
+cp() { :; }
+jq() { :; }
+sleep() { :; }
+curl() { :; }
+node() { :; }
+cargo() { "cargo-$1" "$@"; }
+source "$0" .`,
+      script,
+    ],
+    { cwd, env: { PATH: "/usr/bin:/bin" }, timeout: 10_000 },
+  );
+  assert.match(stdout, /^nextest run .*--no-tests=fail -- --exact publication_history$/m);
+});
+
 test("reject delayed forks, single wallets and missing signing histories before starting a validator", async (t) => {
   const work = fixture(t);
   const write = (name, data) => writeFileSync(join(work, name), data);

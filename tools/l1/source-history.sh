@@ -58,7 +58,8 @@ METIS_SOURCE_HISTORY="$out/1.history.json" METIS_ALTERNATE_HISTORY="$out/1.alter
 cp "$out/2.history.json" "$out/3.history.json"
 cp "$out/2.history.json" "$out/4.history.json"
 go run ./cmd/metis-node replay signed --network "$out" --records "$out" --datadir "$work/replay" --through 5 --expected-head "$out/head.json"
-METIS_REPLAY_HISTORY_DIR="$out" cargo nextest run --locked -p metis-protocol --test consensus --no-tests=fail -- --exact publication_history
+PATH="$PWD/.local/bin:$PATH" METIS_REPLAY_HISTORY_DIR="$out" \
+  cargo nextest run --locked -p metis-protocol --test consensus --no-tests=fail -- --exact publication_history
 # Publish only after both replays pass. rename fails if a populated directory
 # appeared at the requested name while the capture was running.
 node -e 'require("node:fs").renameSync(process.argv[1], process.argv[2])' "$out" "$destination"
