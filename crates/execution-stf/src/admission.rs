@@ -2,7 +2,9 @@
 //! justify INVALID_TRANSACTION. Witness and execution errors propagate.
 use super::{BlockEnvironment, State, TransactionMeter};
 use alloy_consensus::{Transaction, TxEnvelope, transaction::SignerRecoverable};
-use alloy_eips::eip2718::Decodable2718;
+use alloy_eips::eip2718::{
+    Decodable2718, EIP1559_TX_TYPE_ID, EIP2930_TX_TYPE_ID, EIP7702_TX_TYPE_ID, LEGACY_TX_TYPE_ID,
+};
 use alloy_primitives::{Address, U256, keccak256};
 use alloy_rlp::{Header, PayloadView, decode_exact, encode};
 use alloy_trie::KECCAK_EMPTY;
@@ -39,7 +41,7 @@ struct Decoded {
 }
 fn list(tag: u8, fields: &[&[u8]]) -> Vec<u8> {
     let mut raw = Vec::new();
-    if tag != 0 {
+    if tag != LEGACY_TX_TYPE_ID {
         raw.push(tag)
     }
     Header {
@@ -66,7 +68,9 @@ fn check_chain(envelope: &TxEnvelope, expected: u64) -> Result<()> {
 fn check_fee_encoding(mut encoded: &[u8], tag: u8) -> Result<()> {
     let data = Header::decode_bytes(&mut encoded, false).map_err(|_| ENCODING)?;
     ensure!(
-        encoded.is_empty() && data.first() != Some(&0) && (tag != 4 || data.len() <= 32),
+        encoded.is_empty()
+            && data.first() != Some(&0)
+            && (tag != EIP7702_TX_TYPE_ID || data.len() <= U256::BYTES),
         ENCODING
     );
     Ok(())
@@ -76,12 +80,13 @@ fn check_fee_encoding(mut encoded: &[u8], tag: u8) -> Result<()> {
 // preimage and check the cap in U256. The EVM sees only the effective
 // price, after a full-width up-front balance check.
 fn decode(raw: &[u8], base: u64, chain_id: u64) -> Result<Decoded> {
-    let (tag, mut body, fee, count) = match raw.first() {
-        Some(0xc0..=0xff) => (0, raw, 1, 9),
-        Some(1) => (1, &raw[1..], 2, 11),
-        Some(2) => (2, &raw[1..], 3, 12),
-        Some(4) => (4, &raw[1..], 3, 13),
-        Some(0..=0x7f) => return Err(Fault("unsupported type").into()),
+    // RLP positions of the gas price or fee cap and optional priority fee.
+    let (tag, mut body, fee, tip_index, count) = match raw.split_first() {
+        Some((0xc0..=0xff, _)) => (LEGACY_TX_TYPE_ID, raw, 1, None, 9),
+        Some((&EIP2930_TX_TYPE_ID, body)) => (EIP2930_TX_TYPE_ID, body, 2, None, 11),
+        Some((&EIP1559_TX_TYPE_ID, body)) => (EIP1559_TX_TYPE_ID, body, 3, Some(2), 12),
+        Some((&EIP7702_TX_TYPE_ID, body)) => (EIP7702_TX_TYPE_ID, body, 3, Some(2), 13),
+        Some((0..=0x7f, _)) => return Err(Fault("unsupported type").into()),
         _ => return Err(ENCODING.into()),
     };
     if let Ok(envelope) = TxEnvelope::decode_2718_exact(raw) {
@@ -105,9 +110,13 @@ fn decode(raw: &[u8], base: u64, chain_id: u64) -> Result<Decoded> {
     };
     ensure!(body.is_empty() && fields.len() == count, ENCODING);
     let cap = fields[fee];
-    let tip = if tag >= 2 { fields[fee - 1] } else { cap };
     check_fee_encoding(cap, tag)?;
-    check_fee_encoding(tip, tag)?;
+    let tip = if let Some(index) = tip_index {
+        check_fee_encoding(fields[index], tag)?;
+        fields[index]
+    } else {
+        cap
+    };
     // Geth rejects a chain or signature scalar wider than 256 bits at
     // decode. For a decodable envelope, chain selection precedes recovery.
     let parity = count - 3;
@@ -119,7 +128,7 @@ fn decode(raw: &[u8], base: u64, chain_id: u64) -> Result<Decoded> {
     let chain_bytes;
     let wrong_chain;
     let invalid_parity;
-    if tag == 0 {
+    if tag == LEGACY_TX_TYPE_ID {
         let unprotected = matches!(u8::try_from(v), Ok(0 | 1 | 27 | 28));
         invalid_parity = unprotected && v < U256::from(27);
         wrong_chain = if unprotected {
@@ -144,11 +153,15 @@ fn decode(raw: &[u8], base: u64, chain_id: u64) -> Result<Decoded> {
     }
     let digest = keccak256(list(tag, &unsigned));
     if wrong_chain || invalid_parity {
-        fields[parity] = if tag == 0 { &[27] } else { &[0x80] };
+        fields[parity] = if tag == LEGACY_TX_TYPE_ID {
+            &[27]
+        } else {
+            &[0x80]
+        };
     }
     fields[fee] = &[0x80];
-    if tag >= 2 {
-        fields[fee - 1] = &[0x80]
+    if let Some(index) = tip_index {
+        fields[index] = &[0x80];
     }
     // Validate the remaining fields, including the signature, before the
     // protocol fee width check. The temporary envelope never enters the EVM.
@@ -163,7 +176,7 @@ fn decode(raw: &[u8], base: u64, chain_id: u64) -> Result<Decoded> {
     let cap: U256 = decode_exact(cap).map_err(|_| Fault("fee width"))?;
     let tip: U256 = decode_exact(tip).map_err(|_| Fault("tip width"))?;
     let base = U256::from(base);
-    let price = if tag >= 2 && cap >= base {
+    let price = if tip_index.is_some() && cap >= base {
         base + tip.min(cap - base)
     } else {
         cap
@@ -174,8 +187,8 @@ fn decode(raw: &[u8], base: u64, chain_id: u64) -> Result<Decoded> {
     let tip_bytes = encode(price.checked_sub(base).unwrap_or_default());
     let envelope = if u128::try_from(price).is_ok() {
         fields[fee] = &price_bytes;
-        if tag >= 2 {
-            fields[fee - 1] = &tip_bytes
+        if let Some(index) = tip_index {
+            fields[index] = &tip_bytes;
         }
         TxEnvelope::decode_2718_exact(&list(tag, &fields)).context("effective price encoding")?
     } else {
@@ -261,6 +274,26 @@ pub(super) fn admit(
 }
 
 #[test]
+fn envelope_error_precedence() -> Result<()> {
+    // An unsupported tag takes precedence over a malformed body. A
+    // legacy envelope starts with a list, never a literal type zero.
+    for (raw, expected) in [
+        (&[0x00][..], Fault("unsupported type")),
+        (&[0x03, 0xc0], Fault("unsupported type")),
+        (&[0x7f], Fault("unsupported type")),
+        (&[0x80], ENCODING),
+        (&[0xc0], ENCODING),
+        (&[0x01, 0xc0], ENCODING),
+        (&[0x02, 0xc0], ENCODING),
+        (&[0x04, 0xc0], ENCODING),
+    ] {
+        let error = decode(raw, 1, 761001).err().unwrap().downcast::<Fault>()?;
+        assert_eq!(error, expected, "{raw:?}");
+    }
+    Ok(())
+}
+
+#[test]
 fn fee_width_and_signature() -> Result<()> {
     let rows: serde_json::Value = serde_json::from_str(include_str!(
         "../../../spec/testvectors/invalid-transaction.json"
@@ -273,7 +306,7 @@ fn fee_width_and_signature() -> Result<()> {
             unreachable!()
         };
         let digest: alloy_primitives::B256 = serde_json::from_value(row["hash"].clone())?;
-        assert_eq!(keccak256(list(2, &fields[..9])), digest);
+        assert_eq!(keccak256(list(EIP1559_TX_TYPE_ID, &fields[..9])), digest);
         if i == 3 {
             assert_eq!(
                 decode(&raw, 1, 761001).err().unwrap().downcast::<Fault>()?,

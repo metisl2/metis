@@ -1,6 +1,8 @@
 //! DA meter for transactions authenticated by an execution header.
 use alloy_consensus::{Transaction, TxEnvelope};
-use alloy_eips::eip2718::Decodable2718;
+use alloy_eips::eip2718::{
+    Decodable2718, EIP1559_TX_TYPE_ID, EIP2930_TX_TYPE_ID, EIP7702_TX_TYPE_ID,
+};
 use alloy_primitives::{Address, B256, U256, U512};
 use alloy_rlp::{Decodable, Header};
 use anyhow::{Result, ensure};
@@ -17,10 +19,10 @@ pub fn meter(raw: &[u8], envelope_units: u32) -> Result<u64> {
 // protocol width and use zeros only for the unmetered prices. Keep this
 // shape private: it must never be used for signing, recovery or execution.
 fn wide_fee_shape(raw: &[u8]) -> Result<TxEnvelope> {
-    let (tag_len, prices) = match raw.first() {
+    let (tag_len, prices) = match raw.first().copied() {
         Some(0xc0..=0xff) => (0, 1),
-        Some(1) => (1, 1),
-        Some(2 | 4) => (1, 2),
+        Some(EIP2930_TX_TYPE_ID) => (1, 1),
+        Some(EIP1559_TX_TYPE_ID | EIP7702_TX_TYPE_ID) => (1, 2),
         _ => anyhow::bail!("unsupported transaction type"),
     };
     let mut body = &raw[tag_len..];
