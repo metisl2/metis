@@ -49,8 +49,8 @@ def load(path):
 
 
 compare("*.semantic")
-compare("*-fixed-*.fold")
-compare("*-builder-*.fold")
+# Native records and signatures remain identical. Invalid projections change
+# the rolling replay commitment from the first such height onward.
 heights = {}
 for path in (old, new):
     projection = {}
@@ -61,21 +61,32 @@ for path in (old, new):
         assert h not in projection
         projection[h] = (row["delivered"], row["canonical"], row["recordPermutations"])
     heights[path] = projection
-assert heights[old] == heights[new]
+assert heights[old].keys() == heights[new].keys()
+for h, (delivered, size, _) in heights[old].items():
+    other, public, _ = heights[new][h]
+    assert other == delivered and public <= size
+    if public != size:
+        assert size - public <= delivered and (public + delivered - size) % 74 == 0
 fixed = "sample mode start end L Q R ssz blobs tx tail groups nonzero segments permutations".split()
 data = {p.name: load(p) for p in [old, new]}
 for name, trial in data["old"].items():
     a = trial[0]
-    if a["mode"] == "plain":
-        # A different endpoint changes both initial accumulators.
-        other = data["new"].get(name)
-        if other and other[0]["end"] == a["end"]:
-            assert (old / f"{name}.fold").read_bytes() == (new / f"{name}.fold").read_bytes(), name
-    elif a["mode"] == "fixed":
+    other = data["new"].get(name)
+    if other and other[0]["end"] == a["end"]:
+        x, y = [(p / f"{name}.fold").read_bytes() for p in (old, new)]
+        assert len(x) == len(y) and x[:-96*a["heights"]] == y[:-96*a["heights"]]
+        changed = False
+        for index in range(a["heights"]):
+            h = (a["sample"], a["mode"], a["start"] + index)
+            changed |= heights[old][h][1] != heights[new][h][1]
+            at = len(x) - 96 * (a["heights"] - index)
+            assert x[at+32:at+96] == y[at+32:at+96], h
+            assert (x[at:at+32] != y[at:at+32]) == changed, h
+    if a["mode"] == "fixed":
         b = data["new"][name][0]
         assert a["end"] == b["end"] and a["R"] == b["R"]
         assert len(a["segments"].split(";")) == len(b["segments"].split(";")) == a["heights"]
-        assert a["permutations"] == b["permutations"]
+        assert a["permutations"] >= b["permutations"]
 
 writer = csv.writer(sys.stdout, lineterminator="\n")
 metrics = [k for k in next(iter(data["old"].values()))[0] if k not in fixed]

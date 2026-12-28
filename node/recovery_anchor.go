@@ -113,6 +113,7 @@ type recoveredRange struct {
 	start, end uint64
 	anchor     protocol.StateAnchor
 	daHistory  bool
+	penalties  publication.PenaltyRange
 	verified   *publication.Evidence
 }
 
@@ -157,7 +158,7 @@ func (n *workingState) recoveryScope(evidence *publication.Evidence, id common.H
 	}
 	return recoveredRange{
 		id: id, target: evidence.Target(), start: m.First().StartHeight, end: m.Last().EndHeight,
-		anchor: interval.Accepted.StateAnchor, daHistory: interval.DAHistory, verified: evidence,
+		anchor: interval.Accepted.StateAnchor, daHistory: interval.DAHistory, penalties: interval.Penalty, verified: evidence,
 	}, nil
 }
 
@@ -196,9 +197,12 @@ func (n *Node) stageRecoveredRange(ctx context.Context, rows ethdb.KeyValueWrite
 		if err = ctx.Err(); err != nil {
 			return err
 		}
-		_, digest, err := storage.LoadReplay(n.cl, h)
+		installed, digest, err := storage.LoadReplay(n.cl, h)
 		if err != nil {
 			return err
+		}
+		if installed.PublicOnly() && !scope.penalties.Covers(n.image, installed) {
+			return protocol.ErrMissingCandidate
 		}
 		link := recoveredLink{id, digest, scope.target}
 		if err = rows.Put(recoveredHeightKey(h), link.encode()); err != nil {
@@ -339,7 +343,7 @@ func (n *Node) ApplyRecoveredReplay(ctx context.Context, r *protocol.ReplayRecor
 	if r.Header.Height < n.pendingRecovery.start || r.Header.Height > n.pendingRecovery.end {
 		return errors.New("UPDATE outside authenticated recovery interval")
 	}
-	next, err := n.working().verifyRecovered(ctx, r, nil, raw)
+	next, err := n.working().verifyRecovered(ctx, r, nil, raw, n.pendingRecovery.penalties)
 	if err != nil {
 		return err
 	}
@@ -369,7 +373,7 @@ func (n *Node) ApplyRecoveredReplay(ctx context.Context, r *protocol.ReplayRecor
 	return n.publish(next, r, nil)
 }
 
-func (n *workingState) verifyRecovered(ctx context.Context, r *protocol.ReplayRecord, signed *protocol.Record, raw []byte) (transition, error) {
+func (n *workingState) verifyRecovered(ctx context.Context, r *protocol.ReplayRecord, signed *protocol.Record, raw []byte, scope publication.PenaltyRange) (transition, error) {
 	build := r.BuildContext()
 	if err := n.image.Schedule.CheckProduction(build, r.Attempt()); err != nil {
 		return transition{}, err
@@ -401,7 +405,11 @@ func (n *workingState) verifyRecovered(ctx context.Context, r *protocol.ReplayRe
 		result = verified.Successor
 	} else {
 		var err error
-		result, err = round.ReplayConditional(ctx, r)
+		replay := round.ReplayConditional
+		if scope.Covers(n.image, r) {
+			replay = round.ReplayProvenPenalty
+		}
+		result, err = replay(ctx, r)
 		if err != nil {
 			return transition{}, err
 		}

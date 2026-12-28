@@ -39,7 +39,7 @@ func replayEntrySize(r *protocol.ReplayRecord, published common.Hash) (expanded,
 	if update {
 		anchorBytes = genesis.AnchorSSZBytes
 	}
-	return segmentRecordExtentBytes + r.SizeSSZ() + anchorBytes, anchorBytes, next
+	return segmentRecordExtentBytes + r.ExpandedSize() + anchorBytes, anchorBytes, next
 }
 
 func checkAnchor(plan common.Hash, raw []byte) error {

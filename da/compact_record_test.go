@@ -21,6 +21,11 @@ import (
 type compactCases struct {
 	Same, Split    hexutil.Bytes
 	SSZ            []hexutil.Bytes
+	InvalidExtents []struct {
+		Predicate, Index, Stage uint8
+		Tail                    int
+		Minimum, Limit          uint64
+	}
 	CandidateTails struct {
 		First, Second int
 		Fill          byte
@@ -65,7 +70,7 @@ func TestCompactRecords(t *testing.T) {
 	var same segmentEncoder
 	for i, row := range v.Matrix {
 		var r protocol.ReplayRecord
-		if err := protocol.UnmarshalSSZ(&r, row.SSZ); err != nil {
+		if err := r.UnmarshalPublicSSZ(row.SSZ); err != nil {
 			t.Fatal(i, err)
 		}
 		if err := checkCompactSource(&r, previous); err != nil {
@@ -78,7 +83,7 @@ func TestCompactRecords(t *testing.T) {
 		}{{replayLink{}, row.First}, {previous, row.Next}} {
 			raw := appendCompact(nil, &r, pos.link.kind)
 			f, n, err := compactExtent(raw, pos.link.kind)
-			if err != nil || f != len(pos.prefix) || n != len(row.SSZ) || !bytes.Equal(raw[:f], pos.prefix) || !bytes.Equal(raw[f:], r.OriginalInput) {
+			if err != nil || f != len(pos.prefix) || n != r.ExpandedSize() || !bytes.Equal(raw[:f], pos.prefix) || !bytes.Equal(raw[f:], r.ReplayTail()) {
 				t.Fatalf("H%d after %d: prefix %d want %d SSZ %d: %v", i+1, pos.link.kind, f, len(pos.prefix), n, err)
 			}
 			for j := range f {
@@ -134,7 +139,7 @@ func TestCompactRecords(t *testing.T) {
 		"execution":       "record execution time differs from Open or parent",
 		"early-selection": "selection outside deadline", "late-selection": "selection outside deadline",
 		"early-result": "premature auction result", "no-reveal": "premature auction result",
-		"candidate-limit": errCompact.Error(), "length": "inconsistent production branch",
+		"candidate-limit": errCompact.Error(), "length": errCompact.Error(),
 		"recovery": "invalid recovery window", "overflow": "decision deadline overflow",
 	}
 	for _, tc := range v.Invalid {
@@ -205,8 +210,8 @@ func TestCompactBudgets(t *testing.T) {
 		limit, calls int
 		want         string
 	}{
-		{1988400, 0, "batch compact byte budget exceeded"},
-		{1988401, 0, "batch expanded byte budget exceeded"},
+		{2864, 0, "batch compact byte budget exceeded"},
+		{2865, 0, "batch expanded byte budget exceeded"},
 		{1990965, 0, "batch expanded byte budget exceeded"},
 		{1990966, 5, ""},
 	} {
@@ -474,14 +479,24 @@ func checkEvidenceBinding(t *testing.T, history [][]byte, expected *Prepared, pu
 	}
 	last := &rows[len(rows)-1]
 	end := 4 + int(binary.LittleEndian.Uint32(s))
-	if last.Decision().Predicate != protocol.InvalidCandidateSSZPredicate || !bytes.HasSuffix(s[:end], last.OriginalInput) {
-		t.Fatal("expected a final, uncompressed penalty payload")
+	if last.Decision().Predicate != protocol.InvalidCandidateSSZPredicate || !last.PublicOnly() || len(last.ReplayTail()) != 0 {
+		t.Fatal("expected empty penalty projection")
 	}
+	signed, err := protocol.DecodeRecord(history[len(history)-1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	original := bytes.Clone(signed.OriginalInput)
+	if _, err := last.WithCandidate(original); err != nil {
+		t.Fatal(err)
+	}
+	original[len(original)-1] ^= 1
+	if _, err := last.WithCandidate(original); err == nil {
+		t.Fatal("expected original descriptor mismatch")
+	}
+	// Change the descriptor hash while leaving the extent and predicate legal.
+	end -= 25
 	s[end-1] ^= 1
-	last.OriginalInput[len(last.OriginalInput)-1] ^= 1
-	if err := m.VerifyReplayCommitments(canonicalRecords(rows), v1Schedule); err == nil || err.Error() != "unattributable candidate" {
-		t.Fatal("expected original descriptor mismatch", err)
-	}
 	tampered, err := Pack(s)
 	if err != nil {
 		t.Fatal(err)
@@ -554,7 +569,8 @@ func TestCompactCandidatePreflight(t *testing.T) {
 		t.Fatal("expected a 1 MiB continuation and all four boundary cases")
 	}
 	for _, tc := range tails.Cases {
-		b := append(bytes.Clone(second.Next), bytes.Repeat([]byte{tails.Fill}, tc.Length)...)
+		b := bytes.Clone(second.Next)
+		binary.LittleEndian.PutUint64(b[209:], uint64(tc.Length))
 		binary.LittleEndian.PutUint64(b[81:], tc.Limit)
 		frame := uncompressedSegment(t, a, b)
 		batch := replayDecoder{published: matrixPublished, schedule: v1Schedule}
@@ -569,6 +585,31 @@ func TestCompactCandidatePreflight(t *testing.T) {
 		}
 		if calls != tc.Callbacks || len(batch.records) != tc.Callbacks || !errors.Is(err, wantErr) {
 			t.Fatalf("limit %d, tail %d: callbacks %d, restored %d: %v", tc.Limit, tc.Length, calls, len(batch.records), err)
+		}
+	}
+}
+
+func TestNoRevealDescriptorPreflight(t *testing.T) {
+	v := compactVectors(t)
+	// H6 and H7 are consecutive NO_REVEALs. Neither has a delivered
+	// candidate, so even the largest valid declaration fits this exact R.
+	first, second := v.Matrix[5].First, v.Matrix[6].Next
+	const budget = 2 * (4 + 804)
+	for _, length := range []uint64{0, 1, 8 << 20, 8<<20 + 1, ^uint64(0)} {
+		b := bytes.Clone(second)
+		binary.LittleEndian.PutUint64(b[81:], 8<<20)
+		binary.LittleEndian.PutUint64(b[209:], length)
+		calls := 0
+		err := visitCompactSegments(uncompressedSegment(t, first, b), budget, matrixPublished, func([]byte, []byte, int, bool) error {
+			calls++
+			return nil
+		})
+		if length == 1 || length == 8<<20 {
+			if err != nil || calls != 2 {
+				t.Errorf("length %d charged undelivered bytes: callbacks %d, error %v", length, calls, err)
+			}
+		} else if !errors.Is(err, errCompact) || calls != 0 {
+			t.Errorf("length %d escaped preflight: callbacks %d, error %v", length, calls, err)
 		}
 	}
 }
@@ -603,7 +644,9 @@ func TestCompactSegmentLimits(t *testing.T) {
 		binary.LittleEndian.PutUint64(first[265:], 8<<20)
 		binary.LittleEndian.PutUint64(next[81:], 8<<20)
 		n := MaxSegmentBytes/2 - 4 - 804
-		s := uncompressedSegment(t, append(first, make([]byte, n)...), append(next, make([]byte, n+extra)...))
+		binary.LittleEndian.PutUint64(first[393:], uint64(n))
+		binary.LittleEndian.PutUint64(next[209:], uint64(n+extra))
+		s := uncompressedSegment(t, first, next)
 		calls := 0
 		err := visitCompactSegments(s, MaxBatchBytes, matrixPublished, func([]byte, []byte, int, bool) error { calls++; return nil })
 		if extra == 0 && (err != nil || calls != 2) || extra == 1 && (err == nil || err.Error() != "segment expanded byte budget exceeded" || calls != 0) {
@@ -611,7 +654,11 @@ func TestCompactSegmentLimits(t *testing.T) {
 		}
 	}
 	for _, extra := range []int{0, 1} {
-		raw := append(bytes.Clone(v.Matrix[4].First), make([]byte, protocol.MaxCandidateBytes+extra)...)
+		raw := bytes.Clone(v.Matrix[4].First)
+		binary.LittleEndian.PutUint64(raw[393:], uint64(protocol.MaxCandidateBytes+extra))
+		if _, _, err := compactExtent(append(bytes.Clone(raw), 1), 0); err == nil {
+			t.Fatal("accepted candidate byte in public record")
+		}
 		binary.LittleEndian.PutUint64(raw[265:], protocol.MaxCandidateBytes)
 		f, _, err := compactExtent(raw, 0)
 		if (err == nil) != (extra == 0) {
@@ -669,4 +716,29 @@ func TestFrameCapacityAndTie(t *testing.T) {
 		}
 	}
 	t.Fatal("no compression tie")
+}
+
+func TestCompactMinimumOriginal(t *testing.T) {
+	cases := compactVectors(t).InvalidExtents
+	if len(cases) != 27 {
+		t.Fatal("missing candidate boundary cases")
+	}
+	for _, c := range cases {
+		d := protocol.AuctionDecision{Predicate: c.Predicate}
+		if c.Stage != 0 {
+			d.Evidence = protocol.DecisionEvidence{Variant: 1, Data: protocol.KeyRevealFaultLocator{Index: c.Index, Stage: protocol.KeyRevealFaultStage(c.Stage)}}
+		}
+		ok := func(n uint64, tail int) bool {
+			return d.CheckInvalidExtent(n, protocol.MaxCandidateBytes, c.Limit, tail) == nil
+		}
+		if !ok(c.Minimum, c.Tail) || ok(c.Minimum-1, c.Tail) || ok(c.Minimum, c.Tail+1) || ok(c.Minimum, c.Tail+74) {
+			t.Fatal(c)
+		}
+		if c.Predicate == 3 && c.Tail != 0 && ok(c.Minimum, c.Tail-74) {
+			t.Fatal("missing obligation", c)
+		}
+		if c.Predicate == 4 && d.CheckInvalidExtent(protocol.MaxCandidateBytes, protocol.MaxCandidateBytes, 65536, 0) == nil {
+			t.Fatal("impossible count")
+		}
+	}
 }

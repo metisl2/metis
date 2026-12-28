@@ -26,6 +26,7 @@ func finalizedReplayCommand() *cobra.Command {
 	network := f.String("network", "", "approved Genesis network directory")
 	route := f.String("route", "", "approved L1Settlement route")
 	evidence := f.String("l1-evidence", "", "archived finalized L1 publication evidence")
+	native := f.String("native-records", "", "directory of H.ssz and H.witness.rlp for penalties without approved State proof")
 	history := f.String("history", "", "optional H.history.json directory, required for native UPDATE authentication without approved recovery evidence")
 	config := f.String("archive-config", "", "JSON object configuring the S3 DA archive")
 	references := f.String("l1-references", "", "optional L1 CL/EL references for Beacon Blob recovery")
@@ -61,7 +62,11 @@ func finalizedReplayCommand() *cobra.Command {
 		if err != nil {
 			return err
 		}
+		if f.Changed("native-records") && *native == "" {
+			return errors.New("empty --native-records directory")
+		}
 		var sources replay.BlobSources
+		sources.NativeRecords = *native
 		if *references != "" {
 			primary, independent, err := l1source.ReadReferences(*references)
 			if err != nil {

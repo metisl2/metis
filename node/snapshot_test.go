@@ -416,6 +416,18 @@ func TestFinalizedSnapshot(t *testing.T) {
 			t.Fatal(err)
 		}
 		priorE := n.head.E
+		if h == 5 {
+			// The recovered public penalty has no private execution read set.
+			// Signed replay must fail before installing the native opening.
+			prior := n.Head()
+			if _, err := n.ReplayBundle(ctx, storage.ReplayBundle{Record: b, Witness: w, Source: source}, nil, nil); err == nil || !strings.Contains(err.Error(), "missing trie node") || n.Head() != prior {
+				t.Fatalf("signed penalty without execution witness: %v", err)
+			}
+			w, err = os.ReadFile(filepath.Join(work, "history", "5.witness.rlp"))
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
 		if _, err = n.ReplayBundle(ctx, storage.ReplayBundle{Record: b, Witness: w, Source: source}, nil, nil); err != nil {
 			t.Fatal(h, err)
 		}

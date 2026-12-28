@@ -26,7 +26,7 @@ type replayFixture struct {
 func (f replayFixture) Head() protocol.Head {
 	return protocol.Head{H: f.input.Header.Height, BlockID: f.last}
 }
-func (f replayFixture) FirstRecord() uint64 { return f.input.Header.Height }
+func (f replayFixture) FirstReplay(uint64) (uint64, error) { return f.input.Header.Height, nil }
 func (f replayFixture) InstalledRecord(uint64) ([]byte, error) {
 	return nil, storage.ErrSignedRecordUnavailable
 }
@@ -45,6 +45,30 @@ func (f replayFixture) InstalledReplay(h uint64) (protocol.ReplayRecord, error) 
 		return protocol.ReplayRecord{}, errors.New("missing height")
 	}
 	return f.input, nil
+}
+
+func TestReplayCoverageAfterCandidateGap(t *testing.T) {
+	// H3 lacks the native candidate. H4 and H5 are available in the H5 view.
+	full := protocol.HistoryEvidenceRange{Start: 4, End: 5, ID: common.Hash{1}}
+	crossing := protocol.HistoryEvidenceRange{Start: 3, End: 5, ID: common.Hash{2}}
+	for _, refs := range [][2]protocol.HistoryEvidenceRange{{crossing, full}, {full, crossing}} {
+		s := HistoryServer{coverage: func(uint64) (protocol.HistoryEvidenceRange, protocol.HistoryEvidenceRange, error) {
+			return refs[0], refs[1], nil
+		}}
+		p := AvailabilityPage{FirstReplay: 4, ViewHeight: 5, Record: ReplayRecordRequest{Height: 5}}
+		if err := s.addCoverage(&p); err != nil {
+			t.Fatal(err)
+		}
+		for i, got := range []protocol.HistoryEvidenceRange{p.SignatureRange, p.FinalizedRange} {
+			want := refs[i]
+			if want == crossing {
+				want = protocol.HistoryEvidenceRange{}
+			}
+			if got != want {
+				t.Errorf("coverage[%d] = %+v, want %+v", i, got, want)
+			}
+		}
+	}
 }
 
 func TestCanonicalReplayTransport(t *testing.T) {
@@ -124,6 +148,16 @@ func TestCanonicalReplayTransport(t *testing.T) {
 	pinned := AvailabilityRequest{Height: hint.ViewHeight, ViewHeight: hint.ViewHeight, ViewBlockID: hint.ViewBlockID}
 	if _, err := client.HistoryAvailability(t.Context(), server.ID(), pinned); !errors.Is(err, ErrInvalidBundle) {
 		t.Fatal("record at the selected head must match its BlockID", err)
+	}
+
+	gapped := hint
+	gapped.Record.BlockID = gapped.ViewBlockID
+	gapped.FirstReplay, gapped.ViewHeight, gapped.Record.Height = 4, 5, 5
+	gapped.FinalizedRange = protocol.HistoryEvidenceRange{Start: 3, End: 5, ID: common.Hash{2}}
+	server.Handle(historyAvailability, func(peer.ID, []byte) ([]byte, error) { return protocol.MarshalSSZ(&gapped) })
+	pinned.Height, pinned.ViewHeight = 5, 5
+	if _, err := client.HistoryAvailability(t.Context(), server.ID(), pinned); !errors.Is(err, ErrInvalidBundle) {
+		t.Fatal("accepted coverage starting before the native suffix", err)
 	}
 }
 

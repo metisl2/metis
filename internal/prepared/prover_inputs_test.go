@@ -12,8 +12,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ethereum/go-ethereum/common"
+
 	"github.com/metisl2/metis/da"
 	"github.com/metisl2/metis/genesis"
+	"github.com/metisl2/metis/internal/testarchive"
 	"github.com/metisl2/metis/internal/testda"
 	"github.com/metisl2/metis/protocol"
 )
@@ -65,6 +68,7 @@ func TestPreparedProverInputs(t *testing.T) {
 		return w.Body.Bytes()
 	}
 	get("signature", "", "", 401)
+	get("invalid-candidate", "Bearer "+token, "", 404)
 	auth := "Bearer " + token
 	get("published-opening", "", "", 401)
 	get("published-opening", "Bearer wrong", "", 401)
@@ -107,4 +111,59 @@ func TestPreparedProverInputs(t *testing.T) {
 	if err != nil || !bytes.Equal(got, raw) {
 		t.Fatal("frozen witness round trip", err)
 	}
+}
+
+type unavailableInput struct {
+	*da.Archive
+	err error
+}
+
+func (a unavailableInput) PreparedInput(common.Hash, uint64, da.ProverInputKind) ([]byte, error) {
+	return nil, a.err
+}
+
+func TestPreparedInvalidCandidateEndpoint(t *testing.T) {
+	raw := testarchive.Records(t, "../../spec/testvectors/requests/TestInvalidTransactionA.json")[0]
+	r, err := protocol.DecodeRecord(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	schedule, err := protocol.NewSchedule(protocol.ProtocolV1, 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, err := da.OpenArchive(t.TempDir(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = a.Close() }()
+	p, err := a.Collect(t.Context(), r.Open.Parent, da.SettlementTarget{}, schedule, da.CollectionPolicy{Opening: testda.PublishedOpening, Through: 1, MaxWait: time.Minute}, func(context.Context, uint64) ([]byte, error) { return raw, nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	token := strings.Repeat("a", 32)
+	file := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(file, []byte(token), 0600); err != nil {
+		t.Fatal(err)
+	}
+	check := func(reader proverInputs, h, auth string, status int) {
+		t.Helper()
+		mux := http.NewServeMux()
+		if err := registerProverInputs(mux, reader, file); err != nil {
+			t.Fatal(err)
+		}
+		req := httptest.NewRequestWithContext(t.Context(), "GET", "/prover/batches/"+p.ID.Hex()+"/heights/"+h+"/invalid-candidate", nil)
+		req.Header.Set("Authorization", auth)
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, req)
+		if w.Code != status || status == 200 && (!bytes.Equal(w.Body.Bytes(), r.OriginalInput) || w.Header().Get("Cache-Control") != "private") || status != 200 && bytes.Contains(w.Body.Bytes(), r.OriginalInput) {
+			t.Fatalf("expected status %d and exact private response, got %d size %d", status, w.Code, w.Body.Len())
+		}
+	}
+	auth := "Bearer " + token
+	check(a, "1", "", 401)
+	check(a, "1", auth, 200)
+	check(a, "2", auth, 404)
+	check(unavailableInput{a, da.ErrPreparedInputReleased}, "1", auth, 410)
+	check(unavailableInput{a, os.ErrNotExist}, "1", auth, 503)
 }

@@ -71,6 +71,27 @@ if (( $# < 4 )); then retry+=(--resume); fi
 jq -e --arg id "$accepted" --slurpfile expected "$work/head.json" --argjson h "$through" '
   .TargetAcceptedID==$id and .CommonHead==$expected[0] and .VerifiedThrough==$h and .Gap==null
 ' "$run/resumed.json" >/dev/null
+go build -o "$run/production" ./cmd/metis-node
+mkdir "$run/material"
+for h in 3 5; do
+  dest="$run/gap-$h"
+  if "$run/production" "${replay[@]:1}" --datadir "$dest" --history "$run/facts" --native-records "$run/material" > "$dest.json" 2> "$dest.log"; then
+    echo "Unapproved replay passed without H$h candidate" >&2
+    exit 1
+  fi
+  jq -e --argjson h "$h" --slurpfile batch "$work/next.batch.json" '
+    .CommonHead.H==0 and .VerifiedThrough==0 and .Gap.Height==$h and
+    .Gap.BatchID==$batch[0].ID and (.Gap.Reason|startswith("native invalid candidate required"))
+  ' "$dest.json" >/dev/null
+  test ! -e "$dest/genesis"
+  cp "$work/history/$h.ssz" "$work/history/$h.witness.rlp" "$run/material/"
+done
+# A native-only recovery still has to reopen its finalized publication.
+"$run/production" "${replay[@]:1}" --datadir "$run/native" --history "$run/facts" --native-records "$run/material" > "$run/native.json"
+"$run/production" replay finalized "${common[@]}" --l1-evidence "$evidence" --archive-config "$METIS_DA_ARCHIVE_CONFIG" --datadir "$run/native" --resume > "$run/native-resume.json"
+for result in native native-resume; do
+  jq -e --slurpfile original "$run/resumed.json" '.==$original[0]' "$run/$result.json" >/dev/null
+done
 if (( $# == 4 )); then
   printf '%s\n' "$run"
   exit
@@ -117,7 +138,6 @@ for result in resumed-prefix reopened; do
   ' "$run/$result.json" >/dev/null
 done
 # An ordinary build must not honor a local development approval.
-go build -o "$run/production" ./cmd/metis-node
 if "$run/production" "${replay[@]:1}" --datadir "$run/unapproved" > "$run/unapproved.json" 2> "$run/unapproved.log"; then
   echo "Production replay used the development approval" >&2
   exit 1
@@ -127,12 +147,6 @@ jq -e --slurpfile batch "$work/first.batch.json" '
   .Gap.BatchID==$batch[0].ID and .Gap.Reason=="missing published source interval"
 ' "$run/unapproved.json" >/dev/null
 test ! -e "$run/unapproved/genesis"
-# A native-only recovery still has to reopen its finalized publication.
-"$run/production" "${replay[@]:1}" --datadir "$run/unapproved" --history "$run/facts" > "$run/native.json"
-"$run/production" "${replay[@]:1}" --datadir "$run/unapproved" --resume > "$run/native-resume.json"
-for result in native native-resume; do
-  jq -e --slurpfile original "$run/resumed.json" '.==$original[0]' "$run/$result.json" >/dev/null
-done
 # Summaries and Blobs need replay inputs. Transition export additionally
 # requires the original native UPDATE proofs. Repair only the closed copy.
 for dir in archive producer recovered; do cp -R "$work/$dir" "$run/$dir"; done
@@ -175,6 +189,17 @@ grep -Fq 'missing UPDATE history at H1' "$run/missing.log"
 for h in 1 2 3 4; do
   "$run/metis-node" history restore-source --network "$work/source" --datadir "$run/recovered" \
     --height "$h" --history "$work/history"
+done
+if export_transitions recovered missing-penalty "${archived[@]}" 2>"$run/missing-penalty.log"; then
+  echo "Exported missing H5 candidate opening" >&2
+  exit 1
+fi
+grep -Fq 'transition at H5: penalty candidate' "$run/missing-penalty.log"
+test ! -e "$run/missing-penalty.jsonl"
+test ! -e "$run/missing-penalty.blobs"
+for h in 5 3; do
+  "$run/metis-node" history restore-candidate --network "$work/source" --datadir "$run/recovered" \
+    --height "$h" --records "$run/material"
 done
 export_transitions recovered recovered "${archived[@]}"
 for ext in json jsonl blobs; do cmp "$run/producer.$ext" "$run/recovered.$ext"; done

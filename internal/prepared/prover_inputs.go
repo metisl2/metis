@@ -17,9 +17,14 @@ import (
 	"github.com/metisl2/metis/genesis"
 )
 
+type proverInputs interface {
+	PreparedOpening(common.Hash) (genesis.PublishedOpening, error)
+	PreparedInput(common.Hash, uint64, da.ProverInputKind) ([]byte, error)
+}
+
 // registerProverInputs enables private immutable reads from Prepared batches.
 // A worker needs the operator credential in addition to a BatchID.
-func registerProverInputs(mux *http.ServeMux, archive *da.Archive, tokenFile string) error {
+func registerProverInputs(mux *http.ServeMux, archive proverInputs, tokenFile string) error {
 	if tokenFile == "" {
 		return nil
 	}
@@ -32,7 +37,10 @@ func registerProverInputs(mux *http.ServeMux, archive *da.Archive, tokenFile str
 		return errors.New("prover bearer token must contain at least 32 non-whitespace bytes")
 	}
 	const maxConcurrentWitnessReads = 8
-	parts := map[string]da.ProverInputKind{"replay": da.ReplayInput, "signature": da.SignatureInput, "signer-keys": da.SignerKeysInput}
+	parts := make(map[string]da.ProverInputKind)
+	for _, kind := range []da.ProverInputKind{da.ReplayInput, da.SignatureInput, da.SignerKeysInput, da.InvalidCandidateInput} {
+		parts[kind.Part()] = kind
+	}
 	slots := make(chan struct{}, maxConcurrentWitnessReads)
 	serve := func(w http.ResponseWriter, r *http.Request) {
 		presented, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")

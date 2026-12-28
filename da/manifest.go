@@ -196,7 +196,7 @@ func BuildBatch(records [][]byte, schedule protocol.Schedule, published common.H
 }
 
 func checkedBatchInputs(r *protocol.Record, schedule protocol.Schedule) (protocol.ReplayRecord, error) {
-	inputs, err := r.ReplayInputs()
+	inputs, err := r.PublicReplay()
 	if err != nil {
 		return protocol.ReplayRecord{}, err
 	}
@@ -220,7 +220,7 @@ func replayManifest(records [][]byte, schedule protocol.Schedule) (BatchManifest
 		if err != nil {
 			return protocol.ReplayRecord{}, err
 		}
-		return r.ReplayInputs()
+		return r.PublicReplay()
 	}, schedule)
 }
 
@@ -407,7 +407,7 @@ func (m *BatchManifest) fold(r *protocol.ReplayRecord, height uint64, auth proto
 	if err != nil {
 		return err
 	}
-	raw, err := protocol.MarshalSSZ(r)
+	raw, err := r.PublicSSZ()
 	if err != nil {
 		return err
 	}
@@ -619,10 +619,7 @@ func (m BatchManifest) MatchPublication(ctx context.Context, schedule protocol.S
 		if readErr != nil {
 			return r, readErr
 		}
-		size, err := protocol.SizeSSZ(&r)
-		if err != nil {
-			return r, err
-		}
+		size := r.ExpandedSize()
 		update, next := r.Publication(published)
 		if update {
 			remaining -= genesis.AnchorSSZBytes

@@ -22,7 +22,7 @@ pub fn project(r: &[u8], prior: Option<u8>) -> Vec<u8> {
         for range in [490..498, 586..602, 522..554, 634..666] {
             out.extend(&r[range]);
         }
-        if tag == 2 {
+        if matches!(tag, 2 | 3) {
             out.extend(&r[670..710]);
         }
         for range in [774..782, 790..798, 41..49] {

@@ -93,7 +93,16 @@ func TestRecoveredSettlementRPC(t *testing.T) {
 			t.Fatal(err)
 		}
 		var got hexutil.Bytes
-		if err := client.CallContext(t.Context(), &got, "metis_getReplayRecord", hexutil.Uint64(h)); err != nil || !bytes.Equal(got, expected) {
+		local, err := n.Records().InstalledReplay(h)
+		if err != nil || !local.EqualPublic(&want) {
+			t.Fatal("public projection", h, err)
+		}
+		err = client.CallContext(t.Context(), &got, "metis_getReplayRecord", hexutil.Uint64(h))
+		if protocol.CommitResult(want.Header.Kind) == protocol.InvalidPayload {
+			if !local.PublicOnly() || err == nil || err.Error() != protocol.ErrMissingCandidate.Error() || len(got) > 0 {
+				t.Fatal("advertised unavailable native replay", h, err)
+			}
+		} else if err != nil || !bytes.Equal(got, expected) {
 			t.Fatalf("unsigned replay RPC differs at H%d: %v", h, err)
 		}
 		if err := client.CallContext(t.Context(), &got, "metis_getSignedRecord", hexutil.Uint64(h)); err == nil {

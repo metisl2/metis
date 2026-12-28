@@ -76,6 +76,13 @@ func (r *ReplayRecord) VerifyKeyRevealWitnesses(policy SignaturePolicy, network 
 // relation must independently authenticate the request, candidate and first
 // fault against the parent. Only matching preimages can prove these outcomes.
 func (r *ReplayRecord) KeyRevealAuthStatements() ([]KeyRevealAuthStatement, error) {
+	if r.PublicOnly() {
+		if err := r.CheckInvalidProjection(MinTransactions); err != nil {
+			return nil, err
+		}
+		a, _ := r.Auction()
+		return r.revealStatements(a.Winner.Bid.Payload)
+	}
 	payload, err := r.CheckPayload()
 	if err != nil {
 		return nil, err
@@ -90,18 +97,25 @@ func (r *ReplayRecord) revealStatements(payload Hash) ([]KeyRevealAuthStatement,
 		CommitResult(r.Header.Kind) == InvalidPayload && decision.Predicate == InvalidCandidateSSZPredicate:
 		return nil, nil
 	case CommitResult(r.Header.Kind) == Normal && decision.Predicate == 0,
-		CommitResult(r.Header.Kind) == InvalidPayload && decision.Predicate == InvalidTransactionCountPredicate,
-		CommitResult(r.Header.Kind) == InvalidPayload && (decision.Predicate == InvalidExecutionHashPredicate || decision.Predicate == InvalidExecutionBlockSizePredicate || decision.Predicate == InvalidKeyRevealPredicate):
+		CommitResult(r.Header.Kind) == InvalidPayload && decision.InvalidPayloadPredicate():
 	default:
 		return nil, errors.New("result differs from key reveal authentication schema")
 	}
 	var input CandidateInput
-	if err := UnmarshalSSZ(&input, r.OriginalInput); err != nil {
-		return nil, fmt.Errorf("key reveal authentication candidate: %w", err)
-	}
-	canonical, err := MarshalSSZ(&input)
-	if err != nil || !bytes.Equal(canonical, r.OriginalInput) {
-		return nil, errors.New("noncanonical key reveal authentication candidate")
+	if r.PublicOnly() {
+		if len(r.invalidTail) > 0 {
+			if err := UnmarshalSSZ(&input.KeyReveals, r.invalidTail); err != nil {
+				return nil, err
+			}
+		}
+	} else {
+		if err := UnmarshalSSZ(&input, r.OriginalInput); err != nil {
+			return nil, fmt.Errorf("key reveal authentication candidate: %w", err)
+		}
+		canonical, err := MarshalSSZ(&input)
+		if err != nil || !bytes.Equal(canonical, r.OriginalInput) {
+			return nil, errors.New("noncanonical key reveal authentication candidate")
+		}
 	}
 	fault, err := decision.KeyRevealFault()
 	if err != nil {
@@ -113,7 +127,7 @@ func (r *ReplayRecord) revealStatements(payload Hash) ([]KeyRevealAuthStatement,
 	count := len(input.KeyReveals)
 	faultOutcome := KeyRevealValid
 	if fault != nil {
-		if int(fault.Index) >= count {
+		if !r.PublicOnly() && int(fault.Index) >= count {
 			return nil, ErrKeyRevealFaultLocator
 		}
 		count = fault.WitnessCount()

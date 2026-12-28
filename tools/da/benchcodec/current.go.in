@@ -44,3 +44,11 @@ func (p measurementParent) decode(stream []byte) error {
 func (p measurementParent) recover(m BatchManifest, blobs []kzg4844.Blob, hashes []common.Hash) ([]protocol.ReplayRecord, error) {
 	return RecoverIndexedBatch(m, blobs, hashes, v1Schedule, common.Hash(p))
 }
+
+func measureProjection(r *protocol.Record) ([]byte, error) {
+	projection, err := r.PublicReplay()
+	if err != nil {
+		return nil, err
+	}
+	return protocol.MarshalSSZ(&projection)
+}

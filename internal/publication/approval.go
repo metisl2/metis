@@ -8,15 +8,20 @@ import (
 	"github.com/metisl2/metis/prover"
 )
 
-type historyPolicy uint8
+// programPolicy grants two independent substitutions. Neither signature
+// authentication nor the presence of a History opening grants the other.
+type programPolicy uint8
 
 const (
-	unknownProgram historyPolicy = iota
+	unknownProgram programPolicy = iota
 	requireNative
 	recoverFromDA
+	proveInvalidPayload programPolicy = 1 << 2
 )
 
-type approveProgram func(common.Hash, protocol.ProtocolVersion, protocol.DACodecVersion) historyPolicy
+func (p programPolicy) history() programPolicy { return p &^ proveInvalidPayload }
+
+type approveProgram func(common.Hash, protocol.ProtocolVersion, protocol.DACodecVersion) programPolicy
 
 // Policies are pinned independently of both the operator route file and
 // stored evidence. Only releases verifying every parent Published opening,
@@ -25,12 +30,12 @@ type approveProgram func(common.Hash, protocol.ProtocolVersion, protocol.DACodec
 // No production release is installed yet.
 var recoveryReleases = map[settlementview.Identity]struct {
 	Route    prover.SettlementRoute
-	Policies map[common.Hash]historyPolicy
+	Policies map[common.Hash]programPolicy
 }{}
 
 func recoveryApproval(r Route) (approveProgram, error) {
 	if release, ok := recoveryReleases[r.Identity]; ok {
-		return func(hash common.Hash, v protocol.ProtocolVersion, codec protocol.DACodecVersion) historyPolicy {
+		return func(hash common.Hash, v protocol.ProtocolVersion, codec protocol.DACodecVersion) programPolicy {
 			if !release.Route.ApprovesHistoricalProgram(r.AcceptedRoute, r.RegistryRoute, r.Rules, hash, v, codec) {
 				return unknownProgram
 			}

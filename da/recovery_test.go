@@ -1220,7 +1220,7 @@ func TestReusedPreparedCustodyRequiresSync(t *testing.T) {
 
 // Size each replay input with its own NONE framing. An optional random suffix
 // on H2 changes how much of the final Zstd block can be compressed.
-func sizedInvalidRecords(t *testing.T, sizes [3]int, randomTail int) (map[uint64][]byte, map[uint64]protocol.Head, common.Hash) {
+func sizedNormalRecords(t *testing.T, sizes [3]int, randomTail int) (map[uint64][]byte, map[uint64]protocol.Head, common.Hash) {
 	t.Helper()
 	raw, heads := mixedRecords(t)
 	parent := heads[0]
@@ -1231,11 +1231,12 @@ func sizedInvalidRecords(t *testing.T, sizes [3]int, randomTail int) (map[uint64
 			t.Fatal(err)
 		}
 		r.Open.Parent, r.Header.ParentID = parent, parent.BlockID
-		r.Header.ExecutionHash = parent.ExecutionHash
+		r.Header.ExecutionHash = common.Hash{byte(h)}
+		r.Winner.Bid.ExecutionHash = r.Header.ExecutionHash
 		heads[h-1] = r.Open.Parent
 		r.Open.MaxCandidateBytes = protocol.MaxCandidateBytes
-		r.Header.Kind = uint8(protocol.InvalidPayload)
-		r.Decision.Predicate = protocol.InvalidCandidateSSZPredicate
+		r.Header.Kind = uint8(protocol.Normal)
+		r.Decision.Predicate = 0
 		r.OriginalInput = nil
 		inputs, err := r.ReplayInputs()
 		if err != nil {
@@ -1247,13 +1248,26 @@ func sizedInvalidRecords(t *testing.T, sizes [3]int, randomTail int) (map[uint64
 		}
 		if randomTail == 0 {
 			// Sizes in the NONE restart case describe independent first records.
-			base = 418
+			base = 417
 		}
-		r.OriginalInput = make([]byte, size-singleRecordPrefix-base)
-		if h == 2 && randomTail > 0 {
-			rng := rand.NewChaCha8([32]byte{42})
-			_, _ = rng.Read(r.OriginalInput[len(r.OriginalInput)-randomTail:])
+		n := size - singleRecordPrefix - base - 8
+		var txs [][]byte
+		rng := rand.NewChaCha8([32]byte{42})
+		for n > 0 {
+			count := min(n-4, 1<<20)
+			tx := make([]byte, count)
+			n -= count + 4
+			if h == 2 && n == 0 && randomTail > 0 {
+				_, _ = rng.Read(tx[len(tx)-randomTail:])
+			}
+			txs = append(txs, tx)
 		}
+		r.OriginalInput, err = protocol.MarshalSSZ(&protocol.CandidateInput{Transactions: txs})
+		if err != nil {
+			t.Fatal(err)
+		}
+		parent.E++
+		parent.ExecutionHash = r.Header.ExecutionHash
 		r.Winner.Descriptor = protocol.DescribeObject(protocol.CandidateObject, protocol.NativeSSZ, r.OriginalInput)
 		parent.BlockID = testda.RecommitRecord(t, r)
 		parent.H, parent.Time, parent.ConsensusRoot = h, r.Header.Time, r.Header.ConsensusRoot
@@ -1269,7 +1283,7 @@ func sizedInvalidRecords(t *testing.T, sizes [3]int, randomTail int) (map[uint64
 // Leave less than 16 KiB free in a 16 MiB Segment after H2.
 func segmentLimitRecords(t *testing.T) (map[uint64][]byte, map[uint64]protocol.Head, common.Hash) {
 	t.Helper()
-	return sizedInvalidRecords(t, [3]int{(8 << 20) - 4096, (8 << 20) - 4096, 16384}, 766_000)
+	return sizedNormalRecords(t, [3]int{(8 << 20) - 4096, (8 << 20) - 4096, 16384}, 766_000)
 }
 
 // The last buffered Zstd block is less compressible than the earlier blocks.
@@ -1297,7 +1311,7 @@ func TestResumeAcrossChangedSegmentBoundaries(t *testing.T) {
 	t.Run("merged NONE segments", func(t *testing.T) {
 		// Previously H1 and H2 overshot Blobs one and six by one byte.
 		// Merging saves a 22-byte header and 184 bytes of parent fields.
-		raw, heads, last := sizedInvalidRecords(t, [3]int{BlobCapacity + 1 - emptyCarrierOverhead, 5 * BlobCapacity, 4096}, 0)
+		raw, heads, last := sizedNormalRecords(t, [3]int{BlobCapacity + 1 - emptyCarrierOverhead, 5 * BlobCapacity, 4096}, 0)
 		checkDurablePrefix(t, raw, heads[0], last, false)
 	})
 	t.Run("forced Zstd seal", func(t *testing.T) {
@@ -2151,7 +2165,7 @@ func TestPreparedInputBatchBinding(t *testing.T) {
 	// A finalized fork can match all three misplaced pins and still have a
 	// different ReplayCommitment from the task being retired.
 	coverage := RecoveryCoverage{manifests: SettledManifests{other.Manifest}, accepted: common.Hash{7}, domains: [2]string{"a", "b"}}
-	if err := a.ReleasePreparedSignatures(t.Context(), p.ID, SettlementTarget{}, coverage, func(uint64) (protocol.ReplayRecord, error) {
+	if err := releaseFixture(a, t.Context(), p.ID, SettlementTarget{}, coverage, func(uint64) (protocol.ReplayRecord, error) {
 		return r.ReplayInputs()
 	}); !errors.Is(err, errUnusableArtifact) {
 		t.Error("retired original Batch against another H1", err)
@@ -2290,13 +2304,13 @@ func TestPreparedSignatureRetirement(t *testing.T) {
 	}
 	coverage := RecoveryCoverage{manifests: SettledManifests{longer.Manifest}, accepted: common.Hash{7}, domains: [2]string{"a", "b"}}
 	release := func(p Prepared, target SettlementTarget) error {
-		return a.ReleasePreparedSignatures(t.Context(), p.ID, target, coverage, installed)
+		return releaseFixture(a, t.Context(), p.ID, target, coverage, installed)
 	}
 	wrong := func(h uint64) (protocol.ReplayRecord, error) { r, e := installed(h); r.Header.Time++; return r, e }
-	if err := a.ReleasePreparedSignatures(t.Context(), first.ID, target, coverage, wrong); err == nil {
+	if err := releaseFixture(a, t.Context(), first.ID, target, coverage, wrong); err == nil {
 		t.Fatal("released unrelated history")
 	}
-	if err := a.ReleasePreparedSignatures(t.Context(), first.ID, target, RecoveryCoverage{}, installed); err == nil {
+	if err := releaseFixture(a, t.Context(), first.ID, target, RecoveryCoverage{}, installed); err == nil {
 		t.Fatal("released without finalized coverage")
 	}
 	owner := common.Hash{9}
@@ -2386,7 +2400,7 @@ func TestRetiredBatchReplanning(t *testing.T) {
 				t.Fatal(err)
 			}
 			coverage := RecoveryCoverage{manifests: SettledManifests{old.Manifest}, accepted: common.Hash{7}, domains: [2]string{"a", "b"}}
-			if err := a.ReleasePreparedSignatures(t.Context(), old.ID, owner, coverage, installed); err != nil {
+			if err := releaseFixture(a, t.Context(), old.ID, owner, coverage, installed); err != nil {
 				t.Fatal(err)
 			}
 			if err := a.Close(); err != nil {

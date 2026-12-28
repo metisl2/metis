@@ -73,6 +73,37 @@ jq -e --slurpfile next "$work/next.accepted.json" --slurpfile expected "$work/he
 prepare_standalone_node "$node" "$run/da-recovered" "$work/source" archive > "$run/da-status.json"
 jq -e --slurpfile expected "$work/head.json" '.Head==$expected[0] and .Ranges.FirstRecord==3' "$run/da-status.json" >/dev/null
 
+METIS_SNAPSHOT_RUN="$run" go test -count=1 -tags metis_dev_recovery -v ./internal/noderun -run '^TestSnapshotNativeSuffix$'
+# Use only the suffix Batch and its authenticated H2 opening for both exports.
+go build -tags metis_dev_recovery -o "$run/metis-da" ./cmd/metis-da
+cp -R "$run/da-recovered" "$run/suffix"
+suffix_inputs() {
+  local datadir=$1 output=$2
+  shift 2
+  "$run/metis-da" inputs export "$(jq -er .ID "$work/next.batch.json")" \
+    --network "$work/source" --datadir "$datadir" --archive "$work/archive" --route "$work/route.json" \
+    --l1-evidence "$work/publication-evidence-next" --accepted-id "$(jq -er .acceptedID "$work/next.accepted.json")" \
+    --blobs "$run/$output.blobs" "$@" > "$run/$output.json"
+}
+suffix_inputs "$work/producer" control --transitions "$run/control.jsonl"
+suffix_inputs "$run/suffix" summary
+for ext in json blobs; do cmp "$run/control.$ext" "$run/summary.$ext"; done
+for h in 3 5; do
+  if suffix_inputs "$run/suffix" fail --transitions "$run/fail.jsonl" 2>"$run/gap-$h.log"; then exit 1; fi
+  test ! -e "$run/fail.jsonl"
+  test ! -e "$run/fail.blobs"
+  if (( h == 3 )); then
+    grep -Fq 'missing UPDATE history at H3' "$run/gap-$h.log"
+    for link in 3 4; do
+      "$node" history restore-source --network "$work/source" --datadir "$run/suffix" --height "$link" --history "$work/history"
+    done
+  else
+    grep -Fq 'transition at H5: penalty candidate' "$run/gap-$h.log"
+  fi
+done
+"$node" history restore-candidate --network "$work/source" --datadir "$run/suffix" --height 5 --records "$work/history"
+suffix_inputs "$run/suffix" restored --transitions "$run/restored.jsonl"
+for ext in json blobs jsonl; do cmp "$run/control.$ext" "$run/restored.$ext"; done
 # Re-export the authenticated snapshot using DA and historical source evidence alone.
 bash tools/da/replay-finalized.sh "$work" next "$run/unsigned" --history "$work/history" > "$run/unsigned-archive.json"
 prepare_standalone_node "$node" "$run/unsigned" "$work/source" full >/dev/null

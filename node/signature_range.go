@@ -14,6 +14,7 @@ import (
 
 	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/da"
+	"github.com/metisl2/metis/internal/publication"
 	"github.com/metisl2/metis/internal/telemetry"
 	"github.com/metisl2/metis/l1source"
 	"github.com/metisl2/metis/protocol"
@@ -270,7 +271,7 @@ func (n *Node) finalizedRange(ctx context.Context, s da.SettledManifests, instal
 	if err != nil {
 		return err
 	}
-	if retained, err := n.hasFinalizedCertificate(s, id, end, view.Instance); err != nil || retained {
+	if retained, err := n.hasFinalizedCertificate(ctx, s, id, end, view.Instance); err != nil || retained {
 		return err
 	}
 	first, last := s.First(), s.Last()
@@ -289,6 +290,9 @@ func (n *Node) finalizedRange(ctx context.Context, s da.SettledManifests, instal
 			return errors.Join(err, errors.New("finalized parent changed"))
 		}
 		if err := n.checkPendingRange(); err != nil {
+			return err
+		}
+		if err := n.checkOverlapPenalties(ctx, j.StartHeight, j.EndHeight); err != nil {
 			return err
 		}
 		return n.commitEvidenceRange(ctx, j, nil, rangeInstallIntent{Parent: n.head, Artifact: end.ID, Finalized: &finalizedRangeEvidence{view.Instance, *end, s}}, nil)
@@ -326,7 +330,7 @@ func (n *Node) finalizedEndpoints(view *protocol.SettlementFacts, s da.SettledMa
 	return end, nil
 }
 
-func (n *Node) hasFinalizedCertificate(s da.SettledManifests, id common.Hash, end *protocol.FinalizedRange, route common.Hash) (bool, error) {
+func (n *Node) hasFinalizedCertificate(ctx context.Context, s da.SettledManifests, id common.Hash, end *protocol.FinalizedRange, route common.Hash) (bool, error) {
 	m := s.Span()
 	if m.EndHeight > n.head.H {
 		return false, nil
@@ -364,7 +368,7 @@ func (n *Node) hasFinalizedCertificate(s da.SettledManifests, id common.Hash, en
 			installed.BlockAnchor() != prior.Record.Head {
 			return false, errors.New("retained certificate differs from finalized view")
 		}
-		return true, nil
+		return true, n.checkOverlapPenalties(ctx, m.StartHeight, m.EndHeight)
 	}
 	return false, nil
 }
@@ -418,6 +422,9 @@ func (n *Node) processEvidenceRange(ctx context.Context, j protocol.SignaturePub
 		if err := v.Verify(ctx, j, a); err != nil {
 			return err
 		}
+	}
+	if err := n.checkOverlapPenalties(ctx, j.StartHeight, min(j.EndHeight, n.head.H)); err != nil {
+		return err
 	}
 	if err := n.checkRangeFinality(intent, a); err != nil {
 		return err
@@ -754,6 +761,32 @@ func stageFinalizedManifests(rows ethdb.KeyValueWriter, commitment common.Hash, 
 	return rows.Put(finalizedManifestKey(commitment), raw)
 }
 
+// A signature authenticates the signed decision. Reusing a public-only penalty
+// also depends on the original Accepted interval and its currently approved
+// State relation. Reopen those dependencies on a fresh cursor for this check.
+func (n *Node) checkOverlapPenalties(ctx context.Context, from, through uint64) error {
+	if from > through {
+		return nil
+	}
+	var work *workingState
+	return storage.CheckPublicPenalties(n.cl, from, through, func(h uint64) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if work == nil {
+			work = n.fork()
+		}
+		stored, err := work.loadReplay(ctx, h)
+		if err != nil {
+			return fmt.Errorf("installed penalty H%d: %w", h, err)
+		}
+		if !stored.record.PublicOnly() {
+			return errors.New("candidate gap differs from installed penalty")
+		}
+		return nil
+	})
+}
+
 func (n *Node) commitEvidenceRange(ctx context.Context, j protocol.SignaturePublicValues, a *protocol.ProofArtifact, intent rangeInstallIntent, keys map[protocol.Hash]protocol.SigningKey) error {
 	final, id := intent.Finalized, intent.Artifact
 	for ref, k := range keys {
@@ -956,6 +989,10 @@ func (n *Node) finishEvidenceRange(ctx context.Context, intent rangeInstallInten
 	if err := work.checkInstalled(work.head); err != nil {
 		return err
 	}
+	// Publication may resume a durable intent in a different process.
+	if err := n.checkOverlapPenalties(ctx, j.StartHeight, intent.Parent.H); err != nil {
+		return err
+	}
 	batch := n.cl.NewBatch()
 	defer batch.Close()
 	if err := n.indexRangeCoverage(ctx, batch, j, &intent); err != nil {
@@ -1024,7 +1061,7 @@ func (work *installer) commitReplayStep(ctx context.Context, step rangeStep, int
 	if err := view.prepareReplaySource(step.Source, provenPlan(&r), halt); err != nil {
 		return err
 	}
-	next, err := view.verifyAcceptedReplay(ctx, &r)
+	next, err := view.verifyAcceptedReplay(ctx, &r, publication.PenaltyRange{})
 	if err != nil {
 		return err
 	}

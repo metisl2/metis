@@ -108,7 +108,21 @@ func TestMaximumEvidenceRecord(t *testing.T) {
 	if err != nil || len(singleRecords) != 1 || !sameReplayBytes(singleRecords[0], raw) {
 		t.Fatal("raw record recovery", err)
 	}
-	recovered := raw
+	if single.EncodedLength != 492 || len(blobs) != 1 || singleRecords[0].SizeSSZ() != 804 || singleRecords[0].ExpandedSize() != 1049380 {
+		t.Fatal("incorrect public or native size", single)
+	}
+	full, err := singleRecords[0].WithCandidate(evidence)
+	if err != nil {
+		t.Fatal(err)
+	}
+	restored, err := full.WithWitnesses(r.RawSignatures(), r.SignerKeys, r.KeyRevealWitnesses)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recovered, err := protocol.MarshalSSZ(restored)
+	if err != nil || !bytes.Equal(recovered, raw) {
+		t.Fatal("native reassembly", err)
+	}
 	altered := *r
 	altered.OriginalInput = bytes.Clone(evidence)
 	altered.OriginalInput[len(evidence)/2] ^= 1
@@ -131,7 +145,7 @@ func TestMaximumEvidenceRecord(t *testing.T) {
 		}
 	}
 	manifest, carriers, err := da.BuildBatch(records, schedule, f.n.image.GenesisAnchorRoot(), nil)
-	if err != nil || manifest.LastBlockID != f.replica.head.BlockID || len(carriers) != 9 {
+	if err != nil || manifest.LastBlockID != f.replica.head.BlockID || len(carriers) != 1 || manifest.EncodedLength != 40746 {
 		t.Fatal("batch does not bind installed history", err)
 	}
 	if _, _, err := da.BuildBatch([][]byte{records[0], records[2]}, schedule, f.n.image.GenesisAnchorRoot(), nil); err == nil {
@@ -179,6 +193,9 @@ func TestMaximumEvidenceRecord(t *testing.T) {
 	stream = append(stream, joined...)
 	stream = append(stream, body...)
 	stream = append(stream, original[4+binary.LittleEndian.Uint32(original):]...)
+	if len(stream) != 40224 {
+		t.Fatal("single segment size", len(stream))
+	}
 	repacked, err := da.Pack(stream)
 	if err != nil {
 		t.Fatal(err)
@@ -1013,7 +1030,15 @@ func checkPenaltyCarrier(t *testing.T, f *requestHistory, step requestStep) prot
 		t.Fatal(err)
 	}
 	t.Logf("signed %d replay %d witness %d blobs %d", len(step.Record), size, len(step.Witness), len(blobs))
-	return records[0].ReplayRecord
+	signed, err := protocol.DecodeRecord(step.Record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	full, err := records[0].WithCandidate(signed.OriginalInput)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return full
 }
 
 // Keep the synthetic H0 visible after the first commit. Reopening the first
@@ -1505,4 +1530,133 @@ func TestSignedOpenParentBudget(t *testing.T) {
 		t.Fatal(err)
 	}
 	checkVector(t, "METIS_EXECUTION_VECTOR_EXPORT", "execution-parameters", "stale-open.json.gz", data)
+}
+
+// TestGroupedHistory exercises a signed admission failure and the subsequent
+// NORMALs. H3 and H4 are both needed for the nine-Blob NONE publication.
+func TestGroupedHistory(t *testing.T) {
+	f := newRequestNodes(t, testgenesis.Approved(t))
+	f.normal()
+	f.nonce[3]++
+	invalidTransactions(f, f.signedTx(3, common.Address{1}, 0, nil))
+	for i := range uint64(2) {
+		txs := groupedTransactions(t, f.n, f.other, i*4, 550000)
+		f.block(consensus.Offer{Index: 1, Signer: f.other, Input: protocol.Quote{BidGwei: 1, Transactions: txs}})
+	}
+	f.block(consensus.Offer{Index: 1, Signer: f.other, Input: protocol.Quote{BidGwei: 1}})
+	records := [][]byte{f.steps[2].Record, f.steps[3].Record}
+	m, blobs, err := da.BuildBatch(records, f.n.image.Schedule, f.n.image.GenesisAnchorRoot(), nil)
+	if err != nil || len(blobs) != 9 || m.EncodedLength <= 8*da.BlobCapacity || m.EncodedLength > 9*da.BlobCapacity {
+		t.Fatal(m.EncodedLength, len(blobs), err)
+	}
+	hashes, err := da.BlobHashes(blobs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := m.ID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows, err := da.RecoverIndexedBatch(m, blobs, hashes, f.n.image.Schedule, f.n.image.GenesisAnchorRoot())
+	if err != nil || len(rows) != 2 {
+		t.Fatal(err)
+	}
+	for i, r := range rows {
+		if r.Header.Kind != byte(protocol.Normal) || !sameReplayBytes(r, records[i]) {
+			t.Fatal("NORMAL projection", i)
+		}
+	}
+	t.Logf("H3–H4 L=%d N=%d id=%s", m.EncodedLength, len(blobs), id)
+	if dir := os.Getenv("METIS_GROUPED_HISTORY"); dir != "" {
+		exportResourceHistory(t, f, dir)
+		return
+	}
+	data, err := json.MarshalIndent(struct {
+		Batch               common.Hash
+		Manifest            da.BatchManifest
+		BlobVersionedHashes []common.Hash
+	}{id, m, hashes}, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	data = append(data, '\n')
+	if path := os.Getenv("METIS_NORMAL_RECORD_BLOBS"); path != "" {
+		if err = os.WriteFile(path, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+	} else if expected, err := os.ReadFile("../spec/testvectors/da/normal-record-blobs.json"); err != nil || !bytes.Equal(expected, data) {
+		t.Fatal("NORMAL publication fixture", err)
+	}
+}
+
+// A funded 600M-gas parent permits 64 successful transactions before the
+// final nonce violation. Both variants have exactly the maximum SSZ extent.
+func TestAdmissionAtCandidateLimit(t *testing.T) {
+	for _, bad := range []int{0, 64} {
+		t.Run(strconv.Itoa(bad), func(t *testing.T) {
+			f := newOutboxHistory(t, false)
+			parent := f.n.Head()
+			to := common.HexToAddress("0xb001")
+			q := protocol.Quote{BidGwei: 2}
+			for i := range 65 {
+				nonce := uint64(i)
+				if i == bad {
+					nonce++
+				}
+				q.Transactions = append(q.Transactions, f.resourceTx(nonce, 9_000_000, &to, make([]byte, 128900)))
+			}
+			size, err := protocol.SizeSSZ(&q.CandidateInput)
+			if err != nil {
+				t.Fatal(err)
+			}
+			last := uint64(64)
+			if bad == 64 {
+				last++
+			}
+			q.Transactions[64] = f.resourceTx(last, 9_000_000, &to, make([]byte, 128900+protocol.MaxCandidateBytes-size))
+			raw, err := protocol.MarshalSSZ(&q.CandidateInput)
+			if err != nil || len(raw) != protocol.MaxCandidateBytes {
+				t.Fatal("size", len(raw), err)
+			}
+			o, err := f.n.open(f.clock.Now(), protocol.FirstAttempt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			start := time.Now()
+			_, err = f.n.PreExecuteNormal(t.Context(), &o, 0, &q)
+			elapsed := time.Since(start)
+			var admission *execution.TransactionError
+			if !errors.As(err, &admission) || admission.Index != bad || !errors.Is(err, core.ErrNonceTooHigh) {
+				t.Fatal("wrong admission", err)
+			}
+			start = time.Now()
+			f.block(attributedOffer(f, raw, common.Hash{1}))
+			imported := time.Since(start)
+			step := f.steps[len(f.steps)-1]
+			r, err := protocol.DecodeRecord(step.Record)
+			if err != nil || r.Decision.Predicate != 6 || parent.ExecutionRoot != f.n.head.ExecutionRoot || parent.E != f.n.head.E {
+				t.Fatal("failed prefix changed EL", err)
+			}
+			full := checkPenaltyCarrier(t, f, step)
+			projected, err := full.PublicReplay()
+			if err != nil {
+				t.Fatal(err)
+			}
+			start = time.Now()
+			if _, err = projected.WithCandidate(raw); err != nil {
+				t.Fatal(err)
+			}
+			data, err := json.Marshal(struct {
+				Parent, Head    protocol.Head
+				Domain          common.Hash
+				Price           uint64
+				Record, Witness hexutil.Bytes
+			}{parent, f.n.Head(), f.n.frozen.OutboxDomain, f.n.daPrice(), step.Record, step.Witness})
+			if err != nil {
+				t.Fatal(err)
+			}
+			checkVector(t, "METIS_EXECUTION_VECTOR_EXPORT", "execution-parameters", "admission-"+strconv.Itoa(bad)+".json.gz", data)
+			t.Logf("failure=%d bytes=%d p=%d n=%d witness=%d admission=%s produceVerifyImport=%s reopen=%s", bad, len(raw), projected.SizeSSZ(), full.SizeSSZ(), len(step.Witness), elapsed, imported, time.Since(start))
+		})
+	}
 }

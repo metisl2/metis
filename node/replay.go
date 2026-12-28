@@ -443,6 +443,26 @@ func (n *History) ExportBundle(h uint64) (storage.ReplayBundle, error) {
 	return storage.ReplayBundle{Record: signed.Record, Witness: witness, Source: signed.Source}, nil
 }
 
+// MissingCandidateWitness distinguishes a local proof of the public transition
+// from the witness needed to check a separately obtained native record.
+// SSZ and transaction-count faults require no private execution or reveal reads.
+func (n *History) MissingCandidateWitness(h uint64) (bool, error) {
+	missing, err := n.cl.Has(storage.MissingCandidateKey(h))
+	if err != nil || !missing {
+		return false, err
+	}
+	record, err := n.Records().InstalledReplay(h)
+	if err != nil {
+		return false, err
+	}
+	return needsCandidateWitness(&record), nil
+}
+
+func needsCandidateWitness(r *protocol.ReplayRecord) bool {
+	p := r.Decision().Predicate
+	return r.PublicOnly() && p != protocol.InvalidCandidateSSZPredicate && p != protocol.InvalidTransactionCountPredicate
+}
+
 // ExportReplayPart reads only the base record/source or one bounded Witness segment.
 // part zero selects the base; segments are numbered from one on the wire.
 func (n *Node) ExportReplayPart(h, part uint64) (storage.ReplayBundle, storage.WitnessIndex, error) {
@@ -450,6 +470,11 @@ func (n *Node) ExportReplayPart(h, part uint64) (storage.ReplayBundle, storage.W
 	var index storage.WitnessIndex
 	if h == 0 || h > n.head.H {
 		return b, index, errors.New("height outside installed history")
+	}
+	if missing, err := n.MissingCandidateWitness(h); err != nil {
+		return b, index, err
+	} else if missing {
+		return b, index, protocol.ErrMissingCandidate
 	}
 	index, err := storage.ReadWitnessIndex(n.cl, h)
 	if err != nil {
@@ -522,7 +547,7 @@ func (n *History) TransitionWitness(ctx context.Context, record *protocol.Replay
 	if err != nil {
 		return TransitionWitness{}, fmt.Errorf("replay at H%d: %w", h, err)
 	}
-	if !local.EqualInputs(record) {
+	if !local.EqualPublic(record) {
 		return TransitionWitness{}, fmt.Errorf("replay at H%d differs from installed history", h)
 	}
 	return n.openTransition(ctx, &local)
@@ -536,9 +561,16 @@ func (n *History) WriteTransition(ctx context.Context, out io.Writer, record *pr
 	if err != nil {
 		return err
 	}
-	raw, err := protocol.MarshalSSZ(record)
+	if record.PublicOnly() {
+		return protocol.ErrMissingCandidate
+	}
+	raw, err := record.PublicSSZ()
 	if err != nil {
 		return err
+	}
+	var original []byte
+	if protocol.CommitResult(record.Header.Kind) == protocol.InvalidPayload {
+		original = record.OriginalInput
 	}
 	var opening consensus.CandidateOpening
 	var bal hexutil.Bytes
@@ -553,11 +585,12 @@ func (n *History) WriteTransition(ctx context.Context, out io.Writer, record *pr
 		requests[i] = b
 	}
 	return json.NewEncoder(out).Encode(struct {
+		InvalidCandidate        hexutil.Bytes `json:",omitempty"`
 		Replay, Witness, Header hexutil.Bytes
 		Requests                []hexutil.Bytes
 		BAL                     hexutil.Bytes   `json:",omitempty"`
 		Source                  json.RawMessage `json:",omitempty"`
-	}{raw, material.Witness, opening.Header, requests, bal, material.Source})
+	}{original, raw, material.Witness, opening.Header, requests, bal, material.Source})
 }
 
 func (n *History) openTransition(ctx context.Context, record *protocol.ReplayRecord) (out TransitionWitness, err error) {
@@ -581,6 +614,9 @@ func (n *History) openTransition(ctx context.Context, record *protocol.ReplayRec
 		return out, fmt.Errorf("source: %w", err)
 	}
 	decision := record.Decision()
+	if needsCandidateWitness(record) {
+		return out, fmt.Errorf("penalty candidate: %w", protocol.ErrMissingCandidate)
+	}
 	switch {
 	case protocol.CommitResult(record.Header.Kind) == protocol.Normal:
 		db := storage.NewExecution(n.el, n.cl)
@@ -671,4 +707,108 @@ func (n *History) ExportArchive(ctx context.Context, h uint64) (Archive, error) 
 		a.Candidate = new(consensus.CandidateOpening(opening))
 	}
 	return a, nil
+}
+
+// VerifyInstalledPenalty rejudges the signed decision on its historical parent
+// using the supplied native witness or the historical execution state. An
+// omitted Source uses this height's retained native History. No evidence or
+// coverage is written.
+func (n *Node) VerifyInstalledPenalty(ctx context.Context, h uint64, b storage.ReplayBundle) (*protocol.Record, *consensus.CandidateOpening, error) {
+	if n.halted {
+		return nil, nil, consensus.ErrSafetyHalt
+	}
+	view := n.History()
+	installed, err := view.Records().InstalledReplay(h)
+	if err != nil {
+		return nil, nil, err
+	}
+	r, err := protocol.DecodeRecord(b.Record)
+	if err != nil {
+		return nil, nil, err
+	}
+	full, err := r.ReplayInputs()
+	if err != nil || protocol.CommitResult(full.Header.Kind) != protocol.InvalidPayload || !installed.EqualPublic(&full) {
+		return nil, nil, errors.Join(err, errors.New("signed penalty differs from installed replay"))
+	}
+	if b.Source == nil {
+		b.Source, err = view.nativeSource(&installed)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+	work, err := view.replayedNode(ctx, h-1)
+	if err != nil {
+		return nil, nil, err
+	}
+	var next protocol.Head
+	var opening *consensus.CandidateOpening
+	if b.Witness == nil {
+		// Signed Batch archives can contain just H.ssz. Use the same native
+		// verification as forward import when the parent ledger is available.
+		if err := work.prepareReplaySource(b.Source, signedPlan(r), n.HaltL1Source); err != nil {
+			return nil, nil, err
+		}
+		result, err := work.verificationRound().Verify(ctx, r)
+		if err != nil {
+			return nil, nil, err
+		}
+		next = result.Head
+		if candidate := result.Execution.Opening(); candidate != nil {
+			opening, err = consensus.NewCandidateOpening(candidate)
+			if err != nil {
+				return nil, nil, err
+			}
+		}
+	} else {
+		cursor, candidate, err := view.AdvanceArchiveCursor(ctx, work.archiveCursor(), r, b, nil, n.HaltL1Source)
+		if err != nil {
+			return nil, nil, err
+		}
+		next, opening = cursor.Head, candidate
+	}
+	head, err := view.Records().InstalledHeadAt(h)
+	if err != nil || next != head {
+		return nil, nil, errors.Join(err, errors.New("penalty differs from installed head"))
+	}
+	return r, opening, nil
+}
+
+// RestoreCandidate verifies a signed invalid decision and its isolated witness
+// against the installed parent. It restores no signing or finality authority.
+func (n *Node) RestoreCandidate(ctx context.Context, h uint64, b storage.ReplayBundle) error {
+	if len(b.Witness) == 0 {
+		return errors.New("missing native penalty witness")
+	}
+	b.Source = nil // Candidate repair requires the installed native History.
+	r, opening, err := n.VerifyInstalledPenalty(ctx, h, b)
+	if err != nil {
+		return err
+	}
+	rows := n.cl.NewBatch()
+	defer rows.Close()
+	if err = storage.ReplaceWitness(rows, h, b.Witness); err != nil {
+		return err
+	}
+	if opening != nil {
+		raw, err := rlp.EncodeToBytes(opening)
+		if err != nil {
+			return err
+		}
+		if err = rows.Put(storage.CandidateKey(h), raw); err != nil {
+			return err
+		}
+	}
+	if err = rows.Put(storage.InvalidCandidateKey(h), r.OriginalInput); err != nil {
+		return err
+	}
+	if err = rows.Delete(storage.MissingCandidateKey(h)); err != nil {
+		return err
+	}
+	if err = ctx.Err(); err != nil {
+		return err
+	}
+	if err = rows.Write(); err != nil {
+		return err
+	}
+	return n.cl.SyncKeyValue()
 }

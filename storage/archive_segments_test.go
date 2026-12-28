@@ -51,4 +51,18 @@ func TestWitnessArchiveSegments(t *testing.T) {
 	if w, err := ReadWitness(context.Background(), db, 2); err != nil || !bytes.Equal(w, raw) {
 		t.Fatal("neighbor", err)
 	}
+	replacement := db.NewBatch()
+	defer replacement.Close()
+	if err := ReplaceWitness(replacement, 2, raw[:23]); err != nil {
+		t.Fatal(err)
+	}
+	if err := replacement.Write(); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := ReadWitness(t.Context(), db, 2); err != nil || !bytes.Equal(got, raw[:23]) {
+		t.Fatal("short replacement", err)
+	}
+	if ok, err := db.Has(witnessPartKey(2, 1)); ok || err != nil {
+		t.Fatal("obsolete segment after replacement", err)
+	}
 }

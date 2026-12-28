@@ -583,7 +583,7 @@ impl<'a> ReplayAccumulator<'a> {
     /// Advance only after encoding, height, version and parent checks have succeeded.
     pub fn push(&mut self, bytes: &[u8]) -> Result<B256> {
         let r = ReplayRecord::decode_canonical(bytes)?;
-        self.push_replay(&r.replay_inputs())
+        self.push_replay(&r.replay_inputs().public_projection()?)
     }
 
     /// Advance the structural commitments over an unsigned input. Historical
@@ -594,7 +594,7 @@ impl<'a> ReplayAccumulator<'a> {
         let block = derive_block_id(HeaderRoot(Hash(inputs.header.tree_hash_root().0)))
             .0
             .0;
-        self.push_inputs(inputs, &raw, || inputs.auth_roots(), block.into())?;
+        self.push_inputs(inputs, &raw, || inputs.public_auth_roots(), block.into())?;
         Ok(self.digest)
     }
 

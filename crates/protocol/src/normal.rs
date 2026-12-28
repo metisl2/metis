@@ -25,6 +25,59 @@ pub const INVALID_EXECUTION_HASH: u8 = 2;
 pub const INVALID_KEY_REVEAL: u8 = 3;
 pub const INVALID_TRANSACTION_COUNT: u8 = 4;
 pub const INVALID_EXECUTION_BLOCK_SIZE: u8 = 5;
+pub const INVALID_TRANSACTION: u8 = 6;
+pub const MIN_TRANSACTIONS: u64 = 1024;
+pub const MAX_TRANSACTIONS: u64 = 65536;
+
+/// Check the descriptor before expanding a segment. The State relation also
+/// checks the real transaction limit and the full private list.
+pub fn invalid_extent(
+    predicate: u8,
+    fault: Option<&KeyRevealFaultLocator>,
+    length: u64,
+    tail: usize,
+    transaction_limit: u64,
+) -> anyhow::Result<()> {
+    use crate::key_reveal::{
+        KeyRevealCommitment, KeyRevealFaultStage, MAX_KEY_REVEALS_PER_CANDIDATE,
+    };
+    use anyhow::ensure;
+    let size = <KeyRevealCommitment as ssz::Decode>::ssz_fixed_len();
+    ensure!(
+        tail.is_multiple_of(size) && tail / size <= usize::from(MAX_KEY_REVEALS_PER_CANDIDATE),
+        "invalid commitment list"
+    );
+    ensure!(
+        fault.is_some() == (predicate == INVALID_KEY_REVEAL),
+        "unexpected fault evidence"
+    );
+    let minimum = match predicate {
+        INVALID_CANDIDATE_SSZ if tail == 0 => 1,
+        INVALID_TRANSACTION_COUNT if tail == 0 && transaction_limit < MAX_TRANSACTIONS => {
+            8 + 4 * (transaction_limit as usize + 1)
+        }
+        INVALID_KEY_REVEAL => {
+            let f = fault
+                .filter(|f| f.valid())
+                .ok_or_else(|| anyhow::anyhow!("invalid key reveal fault locator"))?;
+            ensure!(
+                tail / size
+                    == usize::from(f.index)
+                        + usize::from(f.stage >= KeyRevealFaultStage::PublicKey as u8),
+                "invalid commitment list"
+            );
+            8 + size * (usize::from(f.index) + 1)
+        }
+        INVALID_TRANSACTION => 12 + tail,
+        INVALID_EXECUTION_HASH | INVALID_EXECUTION_BLOCK_SIZE => 8 + tail,
+        _ => anyhow::bail!("invalid predicate or tail"),
+    };
+    ensure!(
+        length >= minimum as u64 && length <= MAX_CANDIDATE_BYTES,
+        "impossible candidate length"
+    );
+    Ok(())
+}
 pub const MIN_CANDIDATE_BYTES: u64 = 1 << 20;
 pub const MAX_CANDIDATE_BYTES: u64 = 8 << 20;
 
@@ -478,7 +531,7 @@ impl ReplayInputs {
             "invalid compact context"
         );
         ensure!(
-            (h.kind == NO_REVEAL) == self.original_input.is_empty()
+            (h.kind == INVALID_PAYLOAD || (h.kind == NO_REVEAL) == self.original_input.is_empty())
                 && self.original_input.len() as u64 <= c.max_candidate_bytes,
             "invalid delivery length"
         );
@@ -515,7 +568,7 @@ impl ReplayInputs {
                     h.time >= a.decision_window_start && (h.kind != NO_REVEAL || h.time >= end),
                     "premature auction result"
                 );
-                if h.kind != NO_REVEAL {
+                if h.kind == NORMAL {
                     a.descriptor = ObjectDescriptor::candidate(&self.original_input);
                 }
                 ensure!(
@@ -539,7 +592,7 @@ impl ReplayInputs {
             }
         };
         h.body_root = self.body.root();
-        let reveals = self.reveal_inputs(payload)?;
+        let reveals = self.reveal_inputs(payload, true)?;
         let roles = self.role_inputs(bid_identity);
         Ok(ReconstructedReplay {
             inputs: self,
@@ -623,6 +676,9 @@ impl ReplayInputs {
     }
 
     fn check_payload(&self) -> anyhow::Result<Root> {
+        self.payload(false)
+    }
+    fn payload(&self, public: bool) -> anyhow::Result<Root> {
         use anyhow::ensure;
         use tree_hash::TreeHash;
         let c = &self.body.context;
@@ -642,7 +698,7 @@ impl ReplayInputs {
                     if self.header.kind == NO_REVEAL {
                         self.original_input.is_empty()
                     } else {
-                        a.descriptor == actual
+                        (public && self.header.kind == INVALID_PAYLOAD) || a.descriptor == actual
                     },
                     "unattributable reveal bytes"
                 );
@@ -721,14 +777,101 @@ impl ReplayInputs {
     }
 
     pub(crate) fn key_reveal_auth_inputs(&self) -> anyhow::Result<Vec<KeyRevealAuthStatement>> {
-        self.reveal_inputs(self.check_payload()?)
+        self.reveal_inputs(self.check_payload()?, false)
     }
 
-    fn reveal_inputs(&self, payload: Root) -> anyhow::Result<Vec<KeyRevealAuthStatement>> {
+    pub(crate) fn public_reveals(&self) -> anyhow::Result<Vec<KeyRevealAuthStatement>> {
+        self.reveal_inputs(self.payload(true)?, true)
+    }
+    pub fn public_auth_roots(&self) -> anyhow::Result<Vec<Root>> {
+        use tree_hash::TreeHash;
+        let mut roots: Vec<_> = self
+            .auth_statements()?
+            .iter()
+            .map(|s| s.tree_hash_root().0)
+            .collect();
+        roots.extend(self.public_reveals()?.iter().map(|s| s.tree_hash_root().0));
+        Ok(roots)
+    }
+    /// Derive P from the exact complete native unsigned record.
+    pub fn public_projection(&self) -> anyhow::Result<Self> {
+        use ssz::{Decode, Encode};
+        let mut p = self.clone();
+        if self.header.kind == INVALID_PAYLOAD {
+            let count = self.key_reveal_auth_inputs()?.len();
+            let mut tail = Vec::new();
+            if count > 0 {
+                let input = Input::from_ssz_bytes(&self.original_input)
+                    .map_err(|_| anyhow::anyhow!("invalid candidate"))?;
+                for c in &input.key_reveals[..count] {
+                    c.ssz_append(&mut tail)
+                }
+            }
+            p.original_input =
+                CandidateBytes::new(tail).map_err(|_| anyhow::anyhow!("oversized projection"))?;
+            p.public_reveals()?;
+        }
+        Ok(p)
+    }
+    pub fn with_candidate(&self, original: Vec<u8>) -> anyhow::Result<Self> {
+        use ssz::Encode;
+        anyhow::ensure!(
+            self.header.kind == INVALID_PAYLOAD && !original.is_empty(),
+            "unexpected or empty invalid candidate"
+        );
+        let mut f = self.clone();
+        f.original_input =
+            CandidateBytes::new(original).map_err(|_| anyhow::anyhow!("oversized candidate"))?;
+        anyhow::ensure!(
+            f.public_projection()?.as_ssz_bytes() == self.as_ssz_bytes(),
+            "private candidate differs from public record"
+        );
+        Ok(f)
+    }
+    pub fn expanded_size(&self) -> anyhow::Result<usize> {
+        use ssz::Encode;
+        let n = self.ssz_bytes_len();
+        if self.header.kind != INVALID_PAYLOAD {
+            return Ok(n);
+        }
+        let d = self
+            .body
+            .auction()
+            .ok_or_else(|| anyhow::anyhow!("missing auction"))?
+            .descriptor;
+        anyhow::ensure!(
+            d.is_candidate(self.body.context.max_candidate_bytes),
+            "invalid candidate descriptor"
+        );
+        Ok(n - self.original_input.len()
+            + self
+                .original_input
+                .len()
+                .max(usize::try_from(d.original_length)?))
+    }
+    fn reveal_inputs(
+        &self,
+        payload: Root,
+        public: bool,
+    ) -> anyhow::Result<Vec<KeyRevealAuthStatement>> {
         use crate::key_reveal::{KeyRevealFaultStage, KeyRevealOutcome};
         use anyhow::{anyhow, ensure};
         use ssz::{Decode, Encode};
 
+        let projected = public && self.header.kind == INVALID_PAYLOAD;
+        if projected {
+            let a = self
+                .body
+                .auction()
+                .ok_or_else(|| anyhow!("missing auction"))?;
+            invalid_extent(
+                a.predicate,
+                self.body.key_reveal_fault()?,
+                a.descriptor.original_length,
+                self.original_input.len(),
+                MIN_TRANSACTIONS,
+            )?;
+        }
         match (self.header.kind, self.body.predicate()) {
             (NO_REVEAL, 0) if self.original_input.is_empty() => return Ok(Vec::new()),
             (INVALID_PAYLOAD, INVALID_CANDIDATE_SSZ) => return Ok(Vec::new()),
@@ -736,7 +879,10 @@ impl ReplayInputs {
             | (INVALID_PAYLOAD, INVALID_TRANSACTION_COUNT)
             | (
                 INVALID_PAYLOAD,
-                INVALID_EXECUTION_HASH | INVALID_EXECUTION_BLOCK_SIZE | INVALID_KEY_REVEAL,
+                INVALID_EXECUTION_HASH
+                | INVALID_EXECUTION_BLOCK_SIZE
+                | INVALID_KEY_REVEAL
+                | INVALID_TRANSACTION,
             ) => {}
             _ => {
                 return Err(anyhow!(
@@ -744,10 +890,18 @@ impl ReplayInputs {
                 ));
             }
         }
-        let input = Input::from_ssz_bytes(&self.original_input)
-            .map_err(|_| anyhow!("invalid key reveal authentication candidate"))?;
+        let input = if projected {
+            Input {
+                transactions: VariableList::default(),
+                key_reveals: VariableList::from_ssz_bytes(&self.original_input)
+                    .map_err(|_| anyhow!("invalid public reveals"))?,
+            }
+        } else {
+            Input::from_ssz_bytes(&self.original_input)
+                .map_err(|_| anyhow!("invalid key reveal authentication candidate"))?
+        };
         ensure!(
-            input.as_ssz_bytes().as_slice() == &self.original_input[..],
+            projected || input.as_ssz_bytes().as_slice() == &self.original_input[..],
             "noncanonical key reveal authentication candidate"
         );
         if self.body.predicate() == INVALID_TRANSACTION_COUNT {
@@ -758,7 +912,10 @@ impl ReplayInputs {
         let mut fault_outcome = KeyRevealOutcome::Valid;
         if let Some(fault) = self.body.key_reveal_fault()? {
             let index = usize::from(fault.index);
-            ensure!(index < count, "invalid key reveal fault locator");
+            ensure!(
+                projected || index < count,
+                "invalid key reveal fault locator"
+            );
             count = index;
             if fault.stage == KeyRevealFaultStage::PublicKey as u8 {
                 fault_outcome = KeyRevealOutcome::InvalidPublicKey;
@@ -1144,6 +1301,7 @@ impl ReplayInputs {
                             INVALID_PAYLOAD,
                             INVALID_EXECUTION_HASH
                                 | INVALID_EXECUTION_BLOCK_SIZE
+                                | INVALID_TRANSACTION
                                 | INVALID_TRANSACTION_COUNT
                                 | INVALID_KEY_REVEAL,
                             true

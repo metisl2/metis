@@ -28,6 +28,22 @@ function tree(fields) {
   }
   return row[0];
 }
+// Project a native unsigned record without using either client codec.
+export function publicRecord(f) {
+  if (f[32] !== 3) return f;
+  const offset = f.readUInt32LE(189);
+  const candidate = f.subarray(offset);
+  assert.equal(f.readBigUInt64LE(670), BigInt(candidate.length));
+  assert.deepEqual(f.subarray(678, 710), hash(domain("METIS_OBJECT"), candidate));
+  const p = f[798];
+  let tail = Buffer.alloc(0);
+  if (p !== 1 && p !== 4) {
+    tail = candidate.subarray(candidate.readUInt32LE(4));
+    assert.equal(tail.length % 74, 0);
+    if (p === 3) tail = tail.subarray(0, 74 * (f[804] + Number(f[805] >= 6)));
+  }
+  return Buffer.concat([f.subarray(0, offset), tail]);
+}
 export function compact(record, previous) {
   const part = (a, b) => record.subarray(a, b);
   const tag = record[32] | (record[489] << 2);
@@ -43,7 +59,7 @@ export function compact(record, previous) {
   if (tag === 5) fields.push(part(121, 153), part(41, 49));
   else {
     fields.push(part(490, 498), part(586, 602), part(522, 554), part(634, 666));
-    if (tag === 2) fields.push(part(670, 710));
+    if (tag === 2 || tag === 3) fields.push(part(670, 710));
     fields.push(part(774, 782), part(790, 798), part(41, 49));
     if (tag === 3) fields.push(part(798, 799), part(804, offset));
   }
@@ -73,17 +89,19 @@ export function unsignedRows(branches, { firstHeight = 1, plans, large, opening 
     const h = chain.length + firstHeight;
     const kind = branch === 5 ? 1 : Math.min(branch, 3);
     const pred =
-      kind !== 3
-        ? 0
-        : branch === 3
-          ? 1
-          : branch === 4
-            ? 4
-            : branch === 7
-              ? 2
-              : branch === 8
-                ? 5
-                : 3;
+      branch === 15
+        ? 6
+        : kind !== 3
+          ? 0
+          : branch === 3
+            ? 1
+            : branch === 4
+              ? 4
+              : branch === 7
+                ? 2
+                : branch === 8
+                  ? 5
+                  : 3;
     const stage = branch === 6 ? 7 : branch - 8;
     const t = parent[2].readBigUInt64LE();
     const open = u(t);
@@ -104,20 +122,22 @@ export function unsignedRows(branches, { firstHeight = 1, plans, large, opening 
       u(1 << 20),
     ];
     const ctxRoot = tree(ctx.map((x, i) => (i === 3 ? tree(parent) : x)));
+    const count = pred === 4 ? 1025 : pred === 6 ? 1 : 0;
     const candidate = Buffer.concat([
       le(8),
-      le(8),
+      le(8 + 4 * count),
+      ...Array.from({ length: count }, () => le(4 * count)),
       ...(opening ? [u(h), ...opening, field(h)] : []),
       ...(pred === 3 ? [Buffer.alloc(74 * 16, 1)] : []),
     ]);
     const input =
       kind === 2
         ? Buffer.alloc(0)
-        : pred === 1
-          ? large && h === 5
-            ? Buffer.alloc(135000, 0xff)
-            : Buffer.of(0xff, 1, 0x80)
-          : candidate;
+        : large && h === 5
+          ? Buffer.concat([le(8), le(135012), le(4), Buffer.alloc(135000, 0xff)])
+          : pred === 1
+            ? Buffer.of(0xff, 1, 0x80)
+            : candidate;
     const descriptor = [
       uintLE(1, 2),
       uintLE(1, 2),
@@ -187,10 +207,12 @@ export function unsignedRows(branches, { firstHeight = 1, plans, large, opening 
       pair(ctxRoot, root),
     ];
     const block = hash(tree(header), domain("METIS_BLOCK_ID"));
-    const record = Buffer.concat([...header, le(193), le(193 + body.length), body, input]);
+    const record = publicRecord(
+      Buffer.concat([...header, le(193), le(193 + body.length), body, input]),
+    );
     const first = compact(record);
     const next = compact(record, chain.at(-1)?.record);
-    chain.push({ record, first, next, block, tail: input.length });
+    chain.push({ record, first, next, block, tail: record.length - record.readUInt32LE(189) });
     parent = [
       u(h),
       u(parent[1].readBigUInt64LE() + BigInt(kind === 1)),
@@ -205,18 +227,26 @@ export function unsignedRows(branches, { firstHeight = 1, plans, large, opening 
 }
 
 function matrix(large = false) {
-  const branches = [1, 1, 2, 1, 3, 2, 2, 5, 3, 3, 5, 5, 6, 6, 1, 4, 7, 8, 9, 10, 11, 12, 13, 14];
+  const branches = [
+    1, 1, 2, 1, 3, 2, 2, 5, 3, 3, 5, 5, 6, 6, 1, 4, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+  ];
+  if (large) branches[4] = 1;
   const chain = unsignedRows(branches, { large });
   if (large) {
     const digest = hash(...chain.slice(0, 5).flatMap(({ record }) => [le(record.length), record]));
-    return { tailLength: 135000, fill: 255, digest: hex(digest) };
+    return {
+      prefix: hex(chain[4].next.subarray(0, -135000)),
+      tailLength: 135000,
+      fill: 255,
+      digest: hex(digest),
+    };
   }
   const lengths = new Set(
     chain.flatMap(({ first, next, tail }) => [first.length - tail, next.length - tail]),
   );
   assert.deepEqual(
     lengths,
-    new Set([417, 265, 233, 457, 305, 273, 418, 266, 234, 420, 268, 236, 345, 193, 161]),
+    new Set([417, 265, 233, 457, 305, 273, 458, 306, 274, 460, 308, 276, 345, 193, 161]),
   );
   return chain.map(({ record, first, next, block, tail }) => ({
     ssz: hex(record),
@@ -313,6 +343,20 @@ if (import.meta.main) {
     scheduled.flatMap((x) => x.lengths),
     [3197, 457, 457, 628, 273],
   );
+  // Minimum sizes cover only the enclosing offsets and mandatory slots.
+  // Authentication of the original bytes is tested by the State histories.
+  const invalidExtents = [];
+  const extent = (predicate, tail, minimum, index = 0, stage = 0, limit = 1024) =>
+    invalidExtents.push({ predicate, tail, minimum, index, stage, limit });
+  extent(1, 0, 1);
+  for (const limit of [1024, 2048, 65535]) extent(4, 0, 8 + 4 * (limit + 1), 0, 0, limit);
+  for (const stage of [1, 2, 3, 4, 5, 6, 7]) {
+    for (const index of [0, 15])
+      extent(3, 74 * (index + Number(stage >= 6)), 8 + 74 * (index + 1), index, stage);
+  }
+  for (const count of [0, 1, 16]) {
+    for (const id of [2, 5, 6]) extent(id, count * 74, (id === 6 ? 12 : 8) + count * 74);
+  }
   const rows = matrix();
   const noRevealStart = raw(rows[2].first).readBigUInt64LE(441);
   const maxTime = (1n << 64n) - 1n;
@@ -321,8 +365,8 @@ if (import.meta.main) {
     split: hex(split),
     ssz: records.map(hex),
     matrix: rows,
-    // Consecutive predicate-1 deliveries. Reconstruct the second tail by
-    // repetition so the boundary vectors do not store megabytes of padding.
+    invalidExtents,
+    // Consecutive predicate-1 deliveries. Test the declared original extent without appending private bytes.
     candidateTails: {
       first: 8,
       second: 9,
@@ -357,11 +401,11 @@ if (import.meta.main) {
       [2, 393, hex(u(0)), "length"],
       [2, 393, hex(u(1048577)), "length"],
       [2, 449, hex(u(noRevealStart + 1n)), "no-reveal"],
-      [4, 417, "00", "predicate"],
-      [4, 417, "06", "predicate"],
-      [12, 418, "10", "index"],
-      [12, 419, "00", "stage"],
-      [12, 419, "08", "stage"],
+      [4, 457, "00", "predicate"],
+      [4, 457, "07", "predicate"],
+      [12, 458, "10", "index"],
+      [12, 459, "00", "stage"],
+      [12, 459, "08", "stage"],
     ].map(([index, offset, bytes, reason]) => ({
       index,
       offset,

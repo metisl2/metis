@@ -149,6 +149,12 @@ func (b BuildContext) ValidatorPayload(raw []byte) (Hash, error) {
 // CheckPayload authenticates the exact delivered bytes before any decoding,
 // including malformed deliveries and candidates with no key reveals.
 func (r *ReplayRecord) CheckPayload() (Hash, error) {
+	if r.PublicOnly() {
+		return Hash{}, ErrMissingCandidate
+	}
+	return r.checkPayload(false)
+}
+func (r *ReplayRecord) checkPayload(public bool) (Hash, error) {
 	if v, ok := r.ValidatorBuild(); ok {
 		if CommitResult(r.Header.Kind) != Normal || len(r.OriginalInput) == 0 || uint64(len(r.OriginalInput)) > v.Context.MaxCandidateBytes {
 			return Hash{}, errProduction
@@ -171,7 +177,7 @@ func (r *ReplayRecord) CheckPayload() (Hash, error) {
 		if len(r.OriginalInput) != 0 {
 			return Hash{}, errors.New("unexpected delivery for NO_REVEAL")
 		}
-	} else if d != DescribeObject(CandidateObject, NativeSSZ, r.OriginalInput) {
+	} else if !public && d != DescribeObject(CandidateObject, NativeSSZ, r.OriginalInput) {
 		return Hash{}, errors.New("unattributable candidate")
 	}
 	id, err := a.Open.AuctionID()
@@ -190,12 +196,12 @@ func ReconstructReplay(header ResultHeader, body ResultBody, input []byte) (Repl
 	var payload Hash
 	var err error
 	c := body.BuildContext()
-	if (CommitResult(header.Kind) == NoReveal) != (len(input) == 0) || uint64(len(input)) > c.MaxCandidateBytes {
+	if CommitResult(header.Kind) != InvalidPayload && (CommitResult(header.Kind) == NoReveal) != (len(input) == 0) || uint64(len(input)) > c.MaxCandidateBytes {
 		return r, auth, errProduction
 	}
 	if a, ok := body.Auction(); ok {
 		d := a.Winner.Descriptor
-		if CommitResult(header.Kind) != NoReveal {
+		if CommitResult(header.Kind) == Normal {
 			d = DescribeObject(CandidateObject, NativeSSZ, input)
 		} else if d.ObjectType != CandidateObject || d.CodecVersion != NativeSSZ || d.OriginalByteLength == 0 || d.OriginalByteLength > c.MaxCandidateBytes {
 			return r, auth, errProduction
@@ -228,6 +234,11 @@ func ReconstructReplay(header ResultHeader, body ResultBody, input []byte) (Repl
 		return r, auth, err
 	}
 	r = ReplayRecord{ResultBody: body, Header: header, OriginalInput: input}
+	if CommitResult(header.Kind) == InvalidPayload {
+		if err := r.setPublicTail(input); err != nil {
+			return r, auth, err
+		}
+	}
 	auth.roles, err = r.roleStatements(bidRoot, winner)
 	if err != nil {
 		return r, auth, err
@@ -252,7 +263,7 @@ type recordSSZ struct {
 
 func (r *ReplayRecord) wire() (replaySSZ, error) {
 	b, err := r.ResultBody.wire()
-	return replaySSZ{r.Header, b, r.OriginalInput}, err
+	return replaySSZ{r.Header, b, r.ReplayTail()}, err
 }
 func (w *replaySSZ) inputs() (ReplayRecord, error) {
 	body, err := w.Body.decode()

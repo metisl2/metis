@@ -77,7 +77,7 @@ func TestProvenReplayExpandedBudget(t *testing.T) {
 				}
 				// Encode the rejected record independently to exercise the receiver.
 				if !admitted {
-					inputs, err := record.ReplayInputs()
+					inputs, err := record.PublicReplay()
 					if err != nil {
 						t.Fatal(err)
 					}
@@ -214,7 +214,7 @@ func TestSegmentBlob(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	replay, err := signed.ReplayInputs()
+	replay, err := signed.PublicReplay()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -342,12 +342,12 @@ func TestMaximumRecoveryCarriers(t *testing.T) {
 		compress bool
 		codec    uint16
 		blobs    int
-	}{{false, codecNone, 9}, {true, codecZstd, 1}} {
+	}{{false, codecNone, 1}, {true, codecZstd, 1}} {
 		signed, err := protocol.DecodeRecord(raw)
 		if err != nil {
 			t.Fatal(err)
 		}
-		replay, err := signed.ReplayInputs()
+		replay, err := signed.PublicReplay()
 		if err != nil {
 			t.Fatal(err)
 		}

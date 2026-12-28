@@ -20,6 +20,7 @@
         {
           "Height": 1,
           "SSZBytes": 812,
+          "NativeBytes": 812,
           "BlockID": "0xa46067290da4eb3914c64617ad6d1d570d5b15b9be5cfb106ce26a128904f539",
           "RecordHash": "0x9d7e8687d417ba109c57f18714270636b7c23806e2de5661b4a3f3f7fbec6b09",
           "AuthRoots": [
@@ -32,6 +33,7 @@
         {
           "Height": 2,
           "SSZBytes": 812,
+          "NativeBytes": 812,
           "BlockID": "0xb15bd6c62391f7ee575ebe2a23374622585ad06ebc7ae8fd2000b33041fbab95",
           "RecordHash": "0xe58251918dda1f1c818a46f0f1e6d95316d1a055acc42d88f804faa125405dec",
           "AuthRoots": [
@@ -44,6 +46,7 @@
         {
           "Height": 3,
           "SSZBytes": 812,
+          "NativeBytes": 812,
           "BlockID": "0x55b40f9e4fc8937bd346d8a74f5a5e636f26ff149b3c26092def3e050417d47b",
           "RecordHash": "0xedd22f345a72e32ccf4669e4f2a032f40f109e3e504fa79d80dc0f2b09a2c1eb",
           "AuthRoots": [
@@ -56,6 +59,7 @@
         {
           "Height": 4,
           "SSZBytes": 812,
+          "NativeBytes": 812,
           "BlockID": "0x53d8a5955bda26a2bf2209b9d7ba3e07526e6d92b1834646cd983739bbbdb3f5",
           "RecordHash": "0x69e292be663d96dbcb0188d5ca37d63ee4b5d1446f8dbf7e3f6f9d47039dcfb0",
           "AuthRoots": [
@@ -68,6 +72,7 @@
         {
           "Height": 5,
           "SSZBytes": 812,
+          "NativeBytes": 812,
           "BlockID": "0xff2da75705b68d425c112594439168cbb87eb982b61c43c624761f4adfd64e09",
           "RecordHash": "0x847d1215c8457f485e6bd90d08afa29af8af100d0501d324311b015aa719da95",
           "AuthRoots": [
@@ -80,6 +85,7 @@
         {
           "Height": 6,
           "SSZBytes": 812,
+          "NativeBytes": 812,
           "BlockID": "0x0c2625b90a89e41e7cb12962d06ebdb00bf12207faea2af937f8e333c48011a6",
           "RecordHash": "0x09eb52766f0b0a2b65c7a9ca0d44b86b68250029a8b229ce85adb7f268855504",
           "AuthRoots": [
@@ -92,6 +98,7 @@
         {
           "Height": 7,
           "SSZBytes": 812,
+          "NativeBytes": 812,
           "BlockID": "0x3cdc471c53e31e591d13a936c57b3a2e4dd8519df4cd69eb23ba0f4589e753da",
           "RecordHash": "0xcee52098c7fc0d597af3a0f5b59a99e2edbf2f0f29ed7adaaf4212b392ce2f7c",
           "AuthRoots": [
@@ -104,6 +111,7 @@
         {
           "Height": 8,
           "SSZBytes": 812,
+          "NativeBytes": 812,
           "BlockID": "0x28f83611b7e03ac11533cd18df641cde207ec3f310394a429c78831c6b435ff2",
           "RecordHash": "0x26b1051c12302f004585abb02209040895d59f29270be64fbd17d8ba68eab9cb",
           "AuthRoots": [
@@ -116,6 +124,7 @@
         {
           "Height": 9,
           "SSZBytes": 812,
+          "NativeBytes": 812,
           "BlockID": "0x8e3f3764dd14c1dc2df81511b37880bf15ab0c6be80c95fcbf49773ab591741a",
           "RecordHash": "0x9858eb14ddd662697b0b8cfd781c4aaaa401d57aceea74cd156924135e37fb18",
           "AuthRoots": [
@@ -128,6 +137,7 @@
         {
           "Height": 10,
           "SSZBytes": 812,
+          "NativeBytes": 812,
           "BlockID": "0x4930225074a7a47ed8c10429f8b9f6c03515c7c3aa9e1c70adcdeb5cac5997a4",
           "RecordHash": "0xb09fea9e0ff55c71e32ae6cb80b8840e727a68b52c7928c53601780393c4c34f",
           "AuthRoots": [
@@ -140,6 +150,7 @@
         {
           "Height": 11,
           "SSZBytes": 812,
+          "NativeBytes": 812,
           "BlockID": "0x5a05f8f8ef1cc1c2b0b0a6330a801bf9946067de94c14b60f403b1c013e63127",
           "RecordHash": "0xb0fb96a23ee22a57eabe8b096264aa2d87b3701535634468322bc484ce0f6616",
           "AuthRoots": [
@@ -152,6 +163,7 @@
         {
           "Height": 12,
           "SSZBytes": 812,
+          "NativeBytes": 812,
           "BlockID": "0x4c793737418a704fe4cabbda75f3b91e17f7053a543e8dc68ddf3cf1295ba6bf",
           "RecordHash": "0x3786e05c34eb83c5ad1a87a31730ab47ebbadc1843c1856f712a690fc8ba00cb",
           "AuthRoots": [
@@ -164,6 +176,7 @@
         {
           "Height": 13,
           "SSZBytes": 812,
+          "NativeBytes": 812,
           "BlockID": "0xcb064759d15f629d4524853e4875deec7a0da9a4c3805c15768f640fe2b71a1b",
           "RecordHash": "0xea1de601790209c57dc52954f43db68f27c580aeef41191c49c12702f6eb2f0a",
           "AuthRoots": [
@@ -176,6 +189,7 @@
         {
           "Height": 14,
           "SSZBytes": 812,
+          "NativeBytes": 812,
           "BlockID": "0x97a1add77adff129e09b692e28d77d498f496030143b7475a9dd50326f20f01f",
           "RecordHash": "0x0d529ac9fddc79411d6e965346c29478a9c0ff880dc150d907222eaf8ca3c8a6",
           "AuthRoots": [
@@ -188,6 +202,7 @@
         {
           "Height": 15,
           "SSZBytes": 812,
+          "NativeBytes": 812,
           "BlockID": "0x5fd41ad8a101f1a9021afba3c8a5ccb6b715d95f3ce70477d0594e1ce5aca52c",
           "RecordHash": "0x9063cb0c55fdc6787db1796553f0f59dfdd38cce60d1f05cff5803a41161024d",
           "AuthRoots": [
@@ -200,6 +215,7 @@
         {
           "Height": 16,
           "SSZBytes": 812,
+          "NativeBytes": 812,
           "BlockID": "0x80cc55fafab70c2c94de3c93235a933749cb2bb40bf99736bb290ff3a7e96925",
           "RecordHash": "0x6be8fdb9cec6804fef590fd475cb57f355f109eccd91a0c433c2a5a3bc6e6755",
           "AuthRoots": [
@@ -212,6 +228,7 @@
         {
           "Height": 17,
           "SSZBytes": 812,
+          "NativeBytes": 812,
           "BlockID": "0x275b6f414bbb2637295a5b7f15a55368fdd634996ff83fbb3f1078ca645c23ff",
           "RecordHash": "0x5071a7aa83eabc8b1a058d4999cc063f3ccb9b60ae3275115e1e15a45a983c2b",
           "AuthRoots": [
@@ -224,6 +241,7 @@
         {
           "Height": 18,
           "SSZBytes": 812,
+          "NativeBytes": 812,
           "BlockID": "0xee5ac6933c56f977515858bf3b731972f720071fc1aa5f099039caa448010c87",
           "RecordHash": "0x1bcc1ae5fb1789c7f2c2df46ea8a648d1f0225d38141a7d07cc79586a019a31e",
           "AuthRoots": [
@@ -236,6 +254,7 @@
         {
           "Height": 19,
           "SSZBytes": 812,
+          "NativeBytes": 812,
           "BlockID": "0xc3bcd33260596f03226c78c6be7accd9aedf5b3e6ce69f2bb5c1bc7b0ee8f969",
           "RecordHash": "0x471557e1a6e358e4d45b1eab144ffaa2122848eebbf3bcd6e552f41f5ea21ee2",
           "AuthRoots": [
@@ -248,6 +267,7 @@
         {
           "Height": 20,
           "SSZBytes": 812,
+          "NativeBytes": 812,
           "BlockID": "0xe2e412b6749bc316e6ff720f31f9de51cbe14b23adbdc95259af5ede33035840",
           "RecordHash": "0x20e93161702c6dee05d420830ac9f3bd72108fef36d0ababd02f3e0c99059567",
           "AuthRoots": [
@@ -260,6 +280,7 @@
         {
           "Height": 21,
           "SSZBytes": 911343,
+          "NativeBytes": 911343,
           "BlockID": "0x7695ff60317d0775a17f9700029fc910f6cbc2b5feeaa6a851037454090b79fe",
           "RecordHash": "0x917e798db3f770e0b37ee416260a4e612605754de31605d04d82fc34427b0654",
           "AuthRoots": [
@@ -272,6 +293,7 @@
         {
           "Height": 22,
           "SSZBytes": 910871,
+          "NativeBytes": 910871,
           "BlockID": "0x0ae629a5aaa8381ceb2fd1b8e29e0d9fb06307029d0ab7ee42c757755fbe92ce",
           "RecordHash": "0xb4d4e22fbddd87f204564774fc2e88b0f857b29caa9a344f3feaf07b71769892",
           "AuthRoots": [
@@ -284,6 +306,7 @@
         {
           "Height": 23,
           "SSZBytes": 910697,
+          "NativeBytes": 910697,
           "BlockID": "0x9c26399091fd7f703e775d522e909e4c745c1869aeb93783b5887ffa038d83cc",
           "RecordHash": "0xe7775fbf4a69d1cdca6c891a0d9be6a7e596805f4a662a150a2efcfeb2066c5e",
           "AuthRoots": [
@@ -296,6 +319,7 @@
         {
           "Height": 24,
           "SSZBytes": 910697,
+          "NativeBytes": 910697,
           "BlockID": "0xbec5b7b730fa6b8ba8b44c4188d2fb00d77251392a98ec5ceba24599373abd31",
           "RecordHash": "0x4e3173663569c3023dbb34a5212f820716c311a7728d3a35210afea9f534564c",
           "AuthRoots": [
@@ -308,6 +332,7 @@
         {
           "Height": 25,
           "SSZBytes": 910697,
+          "NativeBytes": 910697,
           "BlockID": "0x112c013f1b51fb803b1a2089a3c7e12208218e1af00df0546579796bf6259b0e",
           "RecordHash": "0x9854c27f6a5aa3221273920bf1de9e2ea2bb307a615dff766d8e92116ced95fe",
           "AuthRoots": [
@@ -320,6 +345,7 @@
         {
           "Height": 26,
           "SSZBytes": 910697,
+          "NativeBytes": 910697,
           "BlockID": "0xfa80426216869cbaaa413377dfe031476a1db63bb7e210f0ad84b0331d4a58c4",
           "RecordHash": "0xf82c0db53bd4d1aed58e518ab7f7ee59ea11eed40c55906d87808640a2d6e1ed",
           "AuthRoots": [
@@ -332,6 +358,7 @@
         {
           "Height": 27,
           "SSZBytes": 910697,
+          "NativeBytes": 910697,
           "BlockID": "0x0c8d33df47bddcae2cbcd23e48de6d0c4384ed2a5a467e45474561a37f718df6",
           "RecordHash": "0x82a5411b9b6b6d4141230030bf37a959241e8c34777e8fe1b811a2cb748a2e86",
           "AuthRoots": [
@@ -344,6 +371,7 @@
         {
           "Height": 28,
           "SSZBytes": 910697,
+          "NativeBytes": 910697,
           "BlockID": "0x5b3bde1fe1683ec80a218be5b1e2f29a991994418e30f4dff1aa5a3758c21a96",
           "RecordHash": "0x6d0f51009b648892b200ce38c08d70106f27dd524ed1b35d8b4d78c9bc7b32c5",
           "AuthRoots": [
@@ -356,6 +384,7 @@
         {
           "Height": 29,
           "SSZBytes": 910697,
+          "NativeBytes": 910697,
           "BlockID": "0x4ea02fc1a6d4ebc433c22aec960104625e142095348a7738c2be8e7d1f5a7854",
           "RecordHash": "0xd34437f7f4945a72007b161ae4ceb10d6f5ddbb1ac8c7b91745568a1c6bf754a",
           "AuthRoots": [
@@ -368,6 +397,7 @@
         {
           "Height": 30,
           "SSZBytes": 910697,
+          "NativeBytes": 910697,
           "BlockID": "0x51c25904b511960cae46294a41cdc09c2f1ea971b9bcb0e4a3d25cd9fa6f2a21",
           "RecordHash": "0x0fc23afc8681aa44675961b72d64cedbe354470c675c5a6d1cfd1cd85c262fe5",
           "AuthRoots": [
@@ -380,6 +410,7 @@
         {
           "Height": 31,
           "SSZBytes": 910697,
+          "NativeBytes": 910697,
           "BlockID": "0x4de4aa44280750c1a49538ef0555c67dbadcd003f19beb84f8cf67d6b2ff4ef0",
           "RecordHash": "0xb6aa2fd760289fe71c6542168d9919ea40bd1c42075a794f6b8ebabe8d7c9568",
           "AuthRoots": [
@@ -392,6 +423,7 @@
         {
           "Height": 32,
           "SSZBytes": 910697,
+          "NativeBytes": 910697,
           "BlockID": "0x910e87f130d32d7bc3519c792ed148644b97d0fc1d40d370e73cd24d7de6ebbc",
           "RecordHash": "0x181ad59e7c62ae3af769408348a1dc2ec4ca8d26fdc98f8f0e303b958deb8be9",
           "AuthRoots": [
@@ -404,6 +436,7 @@
         {
           "Height": 33,
           "SSZBytes": 910697,
+          "NativeBytes": 910697,
           "BlockID": "0x0f38662554b91f2de398a840d9523415ee5ff74480071d8ffee84511d1329cab",
           "RecordHash": "0x0326af667075e9a68a62bcc926dacb5b335f04aa90330c29fa7fad31a6e8e12b",
           "AuthRoots": [
@@ -416,6 +449,7 @@
         {
           "Height": 34,
           "SSZBytes": 910697,
+          "NativeBytes": 910697,
           "BlockID": "0xb9643b23f6015d07867362e634c5d7d06ae9c0196e68059af03733c80c093d5e",
           "RecordHash": "0x4dbcfac38f2edab0ac2557dc6decf55c883ee11be608a7b53c847847e373df55",
           "AuthRoots": [
@@ -428,6 +462,7 @@
         {
           "Height": 35,
           "SSZBytes": 910697,
+          "NativeBytes": 910697,
           "BlockID": "0x77eba393114868f8b9852b2dd86b8833975f7976d3d050dab208d6f6c5d85498",
           "RecordHash": "0x8470c21651c6e6a03e920d511c0777c56ace5a785d5a88c3e74ea94bd6a7aaef",
           "AuthRoots": [
@@ -440,6 +475,7 @@
         {
           "Height": 36,
           "SSZBytes": 910697,
+          "NativeBytes": 910697,
           "BlockID": "0xdb4e5ebe116ebba7531d7325354aa4407fd4c9ab68327cd64b981ba283351179",
           "RecordHash": "0xa08b535a3134a49bfc43346194414be22d2c1f62d86d5a4bd0448e842ff4f085",
           "AuthRoots": [
@@ -452,6 +488,7 @@
         {
           "Height": 37,
           "SSZBytes": 910697,
+          "NativeBytes": 910697,
           "BlockID": "0x48a9d008c3ba86a575d0bb6e6ae8bed68a99bdd185c89bc42cbea5c065b10a55",
           "RecordHash": "0x39d25b07bbb4f8b9f5543e291ffd3f329665fa4486f498e50f2d17977ea8c035",
           "AuthRoots": [
@@ -464,6 +501,7 @@
         {
           "Height": 38,
           "SSZBytes": 910697,
+          "NativeBytes": 910697,
           "BlockID": "0xdcd05a8b164c4d4a1473a4d364ccd191007344c78e02056c0a98093dca4fa038",
           "RecordHash": "0x6eb4ccbf669618303c42d4f96bf5f84411c91bcca8655092f3a7c40effcd5c44",
           "AuthRoots": [
@@ -476,6 +514,7 @@
         {
           "Height": 39,
           "SSZBytes": 839305,
+          "NativeBytes": 839305,
           "BlockID": "0xa4c4628d97de694c0e23860749c31383cc40db9168976acdf91d263d59358cf1",
           "RecordHash": "0x682b884f8bbb6727d67f366c98f13b287ff580fe2fa9750d8af93328d0b5a7c4",
           "AuthRoots": [
@@ -502,6 +541,7 @@
         {
           "Height": 40,
           "SSZBytes": 812,
+          "NativeBytes": 812,
           "BlockID": "0x4b49bfaa3fc5daa672a148ae03032e45fce1aa2801c80cc0bf40e8b4d94bec26",
           "RecordHash": "0xf19ea290e05f17566a11523c0af23e632e1c6ad576d90216d29f0d989cf0a148",
           "AuthRoots": [

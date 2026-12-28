@@ -252,7 +252,7 @@ func TestFollowTemporaryOutage(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := store.ReleasePreparedSignatures(ctx, p.ID, target, coverage, func(h uint64) (protocol.ReplayRecord, error) {
+		installed := func(h uint64) (protocol.ReplayRecord, error) {
 			raw, err := pairRecord(ctx, h)
 			if err != nil {
 				return protocol.ReplayRecord{}, err
@@ -262,7 +262,16 @@ func TestFollowTemporaryOutage(t *testing.T) {
 				return protocol.ReplayRecord{}, err
 			}
 			return r.ReplayInputs()
-		}); err != nil {
+		}
+		audit := func(p da.Prepared, compare da.ComparePrepared) (da.RecoveryCoverage, error) {
+			for _, mount := range mounts {
+				if err := compare(mount.FailureDomain, p.Parent, installed); err != nil {
+					return da.RecoveryCoverage{}, err
+				}
+			}
+			return coverage, nil
+		}
+		if err := store.ReleasePreparedInputs(ctx, p.ID, target, installed, audit, nil); err != nil {
 			t.Fatal(err)
 		}
 		var probes atomic.Int32
@@ -448,7 +457,10 @@ func TestFollowTemporaryOutage(t *testing.T) {
 		{"late catch-up", 8 * time.Second, 2 * time.Second, http.StatusServiceUnavailable, false},
 		{"late catch-up after restart", time.Minute, 4 * time.Second, http.StatusServiceUnavailable, true},
 	} {
-		run := func(t *testing.T) {
+		// Pebble pools flush tasks with channels across databases. A task
+		// created on a synctest clock can be reused by a real-time writer
+		// after restart. Keep the disk-backed deadline checks on one clock.
+		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
 			path := t.TempDir()
 			store, original := frozenPair(t, path)
@@ -593,13 +605,6 @@ func TestFollowTemporaryOutage(t *testing.T) {
 			if got, err := store.PreparedInput(original.ID, 2, da.SignatureInput); err != nil || !bytes.Equal(got, signatures) {
 				t.Fatal("lost frozen H2 signatures", err)
 			}
-		}
-		t.Run(tc.name, func(t *testing.T) {
-			if tc.lastWindow > 0 {
-				synctest.Test(t, run)
-				return
-			}
-			run(t)
 		})
 	}
 

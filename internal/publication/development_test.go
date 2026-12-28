@@ -52,6 +52,20 @@ func TestDevelopmentRecoveryApproval(t *testing.T) {
 			t.Fatal("approval crossed deployment boundary", err)
 		}
 	}
+	for _, require := range []bool{true, false} {
+		for _, penalty := range []bool{true, false} {
+			profile.RequireNative, profile.ProveInvalidPayload = require, penalty
+			write()
+			approve, err := recoveryApproval(r)
+			if err != nil || approve == nil {
+				t.Fatal(err)
+			}
+			current := approve(profile.ProofConfigHash, 1, da.DevelopmentCodecVersion)
+			if (current.history() == requireNative) != require || (current&proveInvalidPayload != 0) != penalty {
+				t.Fatal("independent program capabilities", current)
+			}
+		}
+	}
 	profile.RequireNative = true
 	write()
 	got, err = recoveryApproval(r)

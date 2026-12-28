@@ -6,10 +6,10 @@ use metis_protocol::{
     l1::AnchorValue,
     normal::{
         AuctionProduction, Bid, BuildContext, CandidateBytes, DecisionEvidence, Head, Header,
-        INVALID_CANDIDATE_SSZ, INVALID_EXECUTION_BLOCK_SIZE, INVALID_KEY_REVEAL, INVALID_PAYLOAD,
+        INVALID_CANDIDATE_SSZ, INVALID_KEY_REVEAL, INVALID_PAYLOAD, INVALID_TRANSACTION,
         MAX_CANDIDATE_BYTES, MAX_RECORD_BYTES, MIN_CANDIDATE_BYTES, NO_REVEAL, NORMAL, Production,
         RESULT_PACING_SECONDS, ReconstructedReplay, ReplayInputs, ResultBody, Selection,
-        ValidatorProduction,
+        ValidatorProduction, invalid_extent,
     },
     payload::{CANDIDATE_OBJECT, NATIVE_SSZ, ObjectDescriptor},
 };
@@ -95,6 +95,7 @@ pub(super) fn preflight(
         };
         let mut prefix = COMMON + context;
         let mut offset = ReplayInputs::auction_ssz_bytes();
+        let mut locator = None;
         match bytes[0] {
             VALIDATOR => {
                 prefix += HASH_AND_LENGTH;
@@ -103,10 +104,10 @@ pub(super) fn preflight(
             NORMAL => prefix += BID,
             NO_REVEAL => prefix += BID + HASH_AND_LENGTH,
             INVALID_PAYLOAD => {
-                prefix += BID;
+                prefix += BID + HASH_AND_LENGTH;
                 let predicate = *bytes.get(prefix).context("missing predicate")?;
                 ensure!(
-                    (INVALID_CANDIDATE_SSZ..=INVALID_EXECUTION_BLOCK_SIZE).contains(&predicate),
+                    (INVALID_CANDIDATE_SSZ..=INVALID_TRANSACTION).contains(&predicate),
                     "invalid predicate"
                 );
                 prefix += 1;
@@ -114,13 +115,14 @@ pub(super) fn preflight(
                     // Index and stage bounds are known before opening the
                     // candidate. Its actual reveal count is checked on restore.
                     let size = KeyRevealFaultLocator::ssz_fixed_len();
-                    let locator = bytes
+                    let encoded = bytes
                         .get(prefix..prefix + size)
                         .context("truncated compact prefix")?;
                     ensure!(
-                        KeyRevealFaultLocator::from_ssz_bytes(locator).is_ok_and(|f| f.valid()),
+                        KeyRevealFaultLocator::from_ssz_bytes(encoded).is_ok_and(|f| f.valid()),
                         "invalid key reveal fault locator"
                     );
+                    locator = KeyRevealFaultLocator::from_ssz_bytes(encoded).ok();
                     prefix += size;
                     offset += size;
                 }
@@ -130,7 +132,10 @@ pub(super) fn preflight(
         let n = len
             .checked_sub(prefix)
             .context("truncated compact prefix")?;
-        ensure!((bytes[0] == NO_REVEAL) == (n == 0), "invalid compact tail");
+        ensure!(
+            bytes[0] == INVALID_PAYLOAD || (bytes[0] == NO_REVEAL) == (n == 0),
+            "invalid compact tail"
+        );
         ensure!(n <= MAX_RECORD_BYTES - offset, "oversized replay record");
         let mut fields = Fields(&bytes[context + BEFORE_PLAN..]);
         let plan: [u8; 32] = fields.take()?;
@@ -140,6 +145,28 @@ pub(super) fn preflight(
             "invalid compact context"
         );
         ensure!(n as u64 <= max_candidate_bytes, "oversized compact tail");
+        let reserved = if matches!(bytes[0], INVALID_PAYLOAD | NO_REVEAL) {
+            let start = COMMON + context + BID - 3 * 8;
+            let length = u64::from_le_bytes(bytes[start..start + 8].try_into()?);
+            ensure!(
+                (1..=max_candidate_bytes).contains(&length),
+                "invalid candidate descriptor"
+            );
+            if bytes[0] == INVALID_PAYLOAD {
+                invalid_extent(
+                    bytes[COMMON + context + BID + HASH_AND_LENGTH],
+                    locator.as_ref(),
+                    length,
+                    n,
+                    metis_protocol::normal::MIN_TRANSACTIONS,
+                )?;
+                n.max(usize::try_from(length)?)
+            } else {
+                n
+            }
+        } else {
+            n
+        };
         let anchor = if plan == published {
             None
         } else {
@@ -153,7 +180,7 @@ pub(super) fn preflight(
             published = plan;
         }
         total = total
-            .checked_add(4 + offset + n + anchor.map_or(0, <[u8]>::len))
+            .checked_add(4 + offset + reserved + anchor.map_or(0, <[u8]>::len))
             .context("expanded size overflow")?;
         ensure!(total <= limit, "segment expanded byte budget exceeded");
         previous = Some(bytes[0] & KIND_MASK);
@@ -310,7 +337,7 @@ pub(super) fn restore(
             auction_id: [0; 32],
             payload: [0; 32],
         };
-        let (original_length, original_hash) = if tag == NO_REVEAL {
+        let (original_length, original_hash) = if matches!(tag, NO_REVEAL | INVALID_PAYLOAD) {
             (f.u()?, f.take()?)
         } else {
             (0, [0; 32])
@@ -458,8 +485,15 @@ mod tests {
                 record[context + 81..context + 89].copy_from_slice(&(1u64 << 20).to_le_bytes());
                 match step.kind {
                     1 => record.push(0),
-                    2 => record.extend_from_slice(&[0; 40]),
-                    3 => record.extend_from_slice(&[INVALID_CANDIDATE_SSZ, 0]),
+                    2 => {
+                        record[context + 209..context + 217].copy_from_slice(&1u64.to_le_bytes());
+                        record.extend_from_slice(&[0; 40]);
+                    }
+                    3 => {
+                        record[context + 209..context + 217].copy_from_slice(&1u64.to_le_bytes());
+                        record.extend_from_slice(&[1; 40]);
+                        record.push(INVALID_CANDIDATE_SSZ);
+                    }
                     _ => unreachable!(),
                 }
                 body.extend_from_slice(&(record.len() as u32).to_le_bytes());

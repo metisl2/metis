@@ -15,8 +15,9 @@ import (
 )
 
 type BlobSources struct {
-	Archive *dastore.Store
-	Beacon  []l1source.Reference
+	NativeRecords string
+	Archive       *dastore.Store
+	Beacon        []l1source.Reference
 }
 
 func (sources BlobSources) reader(ctx context.Context, authority l1source.Authority) settled.BlobReader {

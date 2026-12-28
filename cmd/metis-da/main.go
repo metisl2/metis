@@ -23,7 +23,7 @@ func daCommand() *cobra.Command {
 		runCommand(), cli.Group("builder", "Build Prepared Batches", builderRunCommand(), builderBuildCommand()),
 		publisherCommand(), cli.Transactions(false, dapublisher.Transaction),
 		cli.Group("archive", "Serve or fetch verified data", serveCommand(), fetchBlobCommand()),
-		cli.Group("inputs", "Manage Range Proof inputs and retention duties", rangeCommand(), inputPinCommand("pin", true), inputPinCommand("unpin", false), releaseInputsCommand()),
+		cli.Group("inputs", "Manage Range Proof inputs and retention duties", rangeCommand(), inputPinCommand("pin", true), inputPinCommand("unpin", false), releaseInputsCommand(), repairInputCommand()),
 		cli.Group("settlement", "Collect and verify settlement evidence",
 			cli.Group("publications", "Manage authenticated publication evidence", publicationsCommand(true), publicationsCommand(false)),
 			checkpointCommand(), registrationCommand()))

@@ -220,7 +220,7 @@ func replayToCheckpoint(ctx context.Context, image *genesis.Image, n *metisnode.
 	if err != nil {
 		return protocol.Head{}, &settled.Gap{Height: settlement.Accepted.H, Cause: err}
 	}
-	head, gap := settled.Restore(ctx, image, n, history, settlement, recovery, sources.reader(ctx, image.SourceAuthority()))
+	head, gap := settled.Restore(ctx, image, n, history, sources.NativeRecords, settlement, recovery, sources.reader(ctx, image.SourceAuthority()))
 	if gap != nil {
 		return head, gap
 	}

@@ -101,7 +101,7 @@ func checkSignedPrefix(ctx context.Context, n *node.Node, disk *os.Root, history
 		if err != nil {
 			return err
 		}
-		if err := importSignedReplay(ctx, n, history, raw, &input); err != nil {
+		if err := importSignedReplay(ctx, n, history, disk, raw, &input); err != nil {
 			return fmt.Errorf("installed prefix at height %d: %w", h, err)
 		}
 	}

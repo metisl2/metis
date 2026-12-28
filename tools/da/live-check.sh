@@ -30,7 +30,7 @@ bash tools/l1/capture.sh "$work"
 node tools/da/deploy-local.mjs "$work"
 mkdir "$work/history"
 METIS_L1_SOURCES="$PWD/$work/sources.json" METIS_GENESIS_SOURCE_DIR="$PWD/$work/source" \
-  METIS_MIXED_HISTORY="$PWD/$work/history" go test -count=1 -run '^TestMixedHistory$' ./node
+  METIS_GROUPED_HISTORY="$PWD/$work/history" go test -count=1 -run '^TestGroupedHistory$' ./node
 go run ./cmd/metis-node replay signed --network "$work/source" --datadir "$work/producer" --records "$work/history" --through 5 > "$work/head.json"
 source tools/da/archive-fixture.sh "$work"
 export METIS_DA_BIN="$PWD/$work/metis-da"
@@ -43,8 +43,8 @@ until node tools/da/derive.mjs "$work/route.json" "$work/source" --anchor >/dev/
   sleep 2
 done
 "${prepare[@]}" --through 2 > "$work/first.json"
-# Freeze H3 on its own so this gate exercises a partially published nine-Blob Batch.
-"${prepare[@]}" --through 3 --none > "$work/tail.jsonl"
+# Freeze the H3–H4 NORMAL range so this gate exercises a partially published nine-Blob Batch.
+"${prepare[@]}" --through 4 --none > "$work/tail.jsonl"
 "${prepare[@]}" --through 5 --none >> "$work/tail.jsonl"
 "$METIS_DA_BIN" archive serve --archive "$work/archive" --listen 127.0.0.1:0 > "$work/listen" &
 server=$!

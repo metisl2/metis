@@ -95,7 +95,7 @@ func TestReplayHistoryOverlap(t *testing.T) {
 	// A valid UPDATE preimage alone cannot replace the native proof in a
 	// Safe workspace or a signed Batch, even after KZG validation.
 	empty := open().node
-	if _, gap := settled.Restore(t.Context(), image, empty, "", pub, nil, reader); gap == nil || gap.Height != 1 || gap.BatchID != id || empty.Head().H != 0 || empty.Halted() {
+	if _, gap := settled.Restore(t.Context(), image, empty, "", "", pub, nil, reader); gap == nil || gap.Height != 1 || gap.BatchID != id || empty.Head().H != 0 || empty.Halted() {
 		t.Fatalf("accepted an UPDATE without a native proof: %v", gap)
 	}
 	inputs, err := da.RecoverBatch(manifest, blobs, image.Schedule, image.GenesisAnchorRoot())
@@ -120,7 +120,7 @@ func TestReplayHistoryOverlap(t *testing.T) {
 		t.Fatal(err)
 	}
 	retry := open().node
-	if _, gap := settled.Restore(t.Context(), image, retry, partial, pub, nil, reader); gap == nil || gap.Height != 3 || gap.BatchID != id || retry.Head().H != 2 || retry.Halted() {
+	if _, gap := settled.Restore(t.Context(), image, retry, partial, "", pub, nil, reader); gap == nil || gap.Height != 3 || gap.BatchID != id || retry.Head().H != 2 || retry.Halted() {
 		t.Errorf("missing H3 History with matching H2 cached, head H%d, gap %v", retry.Head().H, gap)
 	}
 	signedRetry := open().node
@@ -139,7 +139,7 @@ func TestReplayHistoryOverlap(t *testing.T) {
 		{"inherit", supplement(5, read("2.history.json")), 5},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			head, gap := settled.Restore(t.Context(), image, n, tc.dir, pub, nil, reader)
+			head, gap := settled.Restore(t.Context(), image, n, tc.dir, "", pub, nil, reader)
 			if tc.bad == 0 {
 				if gap != nil || head != before {
 					t.Fatalf("native overlap: %v, %v", head, gap)

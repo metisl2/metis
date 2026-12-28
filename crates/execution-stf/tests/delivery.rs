@@ -56,7 +56,7 @@ fn task(v: &Value) -> Result<SettlementTask> {
 #[test]
 fn archived_proof_inputs() -> Result<()> {
     for (name, archive, counts) in [
-        ("maximum", "maximum-recovery-history.tar.gz", &[9usize][..]),
+        ("maximum", "maximum-recovery-history.tar.gz", &[1usize][..]),
         ("capacity", "history.tar.gz", &[133, 1][..]),
     ] {
         let dir = Path::new("../../spec/testvectors");
@@ -202,16 +202,24 @@ fn archived_proof_inputs() -> Result<()> {
                         fixture.read(&format!("history/{h}.ssz"))?
                     };
                     let source = ReplayRecord::decode_canonical(&signed)?;
-                    let bytes = source.replay_inputs().as_ssz_bytes();
+                    let native = source.replay_inputs().as_ssz_bytes();
+                    let bytes = source.replay_inputs().public_projection()?.as_ssz_bytes();
+                    assert_eq!(step["NativeBytes"], native.len());
+                    if name == "maximum" {
+                        assert_eq!(
+                            (signed.len(), native.len(), bytes.len()),
+                            (1059946, 1049380, 804)
+                        );
+                    }
                     assert_eq!(bytes, r.as_ssz_bytes());
-                    expanded += 4 + bytes.len();
+                    expanded += 4 + bytes.len().max(native.len());
                     signatures.push(
                         &r,
                         &source.signer_keys.iter().collect::<Vec<_>>(),
                         &source.signatures(),
                         &source.key_reveal_witnesses,
                     )?;
-                    let roots = r.auth_roots()?;
+                    let roots = r.public_auth_roots()?;
                     auth = append_auth_height(auth, h, &roots)?;
                     replay = append_replay_height(replay, h, &bytes)?;
                     let mut hash = Keccak256::new();

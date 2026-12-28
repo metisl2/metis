@@ -74,8 +74,8 @@ assert.deepEqual(
   batches.map((b) => [b.Manifest.startHeight, b.Manifest.endHeight]),
   [
     [1, 2],
-    [3, 3],
-    [4, 5],
+    [3, 4],
+    [5, 5],
   ],
 );
 for (const { ID, Manifest } of batches) assert.equal(ID, batchID(encodeManifest(Manifest)));
@@ -113,7 +113,7 @@ const expected = [
   stage >= 4 ? full[2] : 0n,
 ];
 const local = read("head.json");
-assert.deepEqual([local.H, local.E], [5, 2]);
+assert.deepEqual([local.H, local.E], [5, 4]);
 assert.deepEqual([h2.H, h2.E], [2, 1]);
 const want = stage === 1 ? null : stage >= 5 ? local : h2;
 const deadline = Date.now() + 420000;

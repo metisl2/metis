@@ -2,11 +2,16 @@ package execution_test
 
 import (
 	"bytes"
+	"context"
+	"encoding/json"
 	"errors"
 	"math/big"
+	"os"
+	"strings"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/consensus/beacon"
 	"github.com/ethereum/go-ethereum/consensus/ethash"
 	"github.com/ethereum/go-ethereum/core"
@@ -19,6 +24,7 @@ import (
 	"github.com/ethereum/go-ethereum/params"
 	"github.com/ethereum/go-ethereum/params/forks"
 	"github.com/ethereum/go-ethereum/triedb"
+	"github.com/holiman/uint256"
 
 	"github.com/metisl2/metis/execution"
 	"github.com/metisl2/metis/genesis"
@@ -53,6 +59,26 @@ func TestExecutionForkAcrossConsensusOnlyResults(t *testing.T) {
 	if config.LatestFork(parent.Time) != forks.Amsterdam || config.LatestFork(1105) != forks.Bogota || err == nil {
 		t.Fatal("failed to distinguish a skipped intermediate fork")
 	}
+}
+
+type senderReader struct {
+	state.Reader
+	address  common.Address
+	cause    error
+	codeHash common.Hash
+}
+
+func (r senderReader) Account(address common.Address) (*types.StateAccount, error) {
+	if address != r.address {
+		return r.Reader.Account(address)
+	}
+	if r.cause != nil {
+		return nil, r.cause
+	}
+	account := types.NewEmptyStateAccount()
+	account.Balance.SetUint64(200000)
+	account.CodeHash = r.codeHash[:]
+	return account, nil
 }
 
 func TestCandidateTransactions(t *testing.T) {
@@ -129,6 +155,154 @@ func TestCandidateTransactions(t *testing.T) {
 		}
 		return result
 	}
+	t.Run("state and finalization errors cannot authorize a penalty", func(t *testing.T) {
+		cause := errors.New("sender state unavailable")
+		src := execution.ReplayFrom(func(root common.Hash) (*state.StateDB, error) {
+			return state.NewWithReader(root, db.Database(), senderReader{Reader: db.Reader(), address: sender, cause: cause})
+		})
+		var fault *execution.AdmissionFailure
+		// The zero value on a failed read would otherwise produce a DA balance error.
+		_, err := execution.ExecuteNormal(t.Context(), bc, parent, src, h, txs[:1], frozen)
+		if !errors.Is(err, cause) || errors.As(err, &fault) {
+			t.Fatal("read error was attributed", err)
+		}
+		failed := frozen
+		failed.Consume = func(cl.BidPayment, []protocol.HubRequest) (cl.EndBlockResolution, error) {
+			return cl.EndBlockResolution{}, core.ErrNonceTooHigh
+		}
+		// Even the same sentinel is not an admission error after all transactions.
+		_, err = execution.ExecuteNormal(t.Context(), bc, parent, execution.CollectFrom(db.Database(), nil), h, txs[:1], failed)
+		if !errors.Is(err, core.ErrNonceTooHigh) || errors.As(err, &fault) {
+			t.Fatal("end-block error was attributed", err)
+		}
+	})
+	t.Run("admission order", func(t *testing.T) {
+		var vectors struct {
+			Ordering []struct {
+				Raw      hexutil.Bytes
+				First    string
+				Balance  uint64
+				Debit    uint64
+				GasDebit uint64
+			}
+			FloorCap []struct {
+				ZeroBytes  int
+				Gas, Floor uint64
+				First      string
+			}
+		}
+		data, err := os.ReadFile("../spec/testvectors/invalid-transaction.json")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = json.Unmarshal(data, &vectors); err != nil || len(vectors.Ordering) != 32 || len(vectors.FloorCap) != 2 {
+			t.Fatal(err)
+		}
+		fees := frozen
+		fees.Price = uint256.NewInt(1)
+		header := types.CopyHeader(h)
+		header.BaseFee = big.NewInt(1)
+		verdict := map[string]error{
+			"valid":                                nil,
+			"nonce":                                core.ErrNonceTooHigh,
+			"transaction total gas limit exceeded": core.ErrGasLimitTooHigh,
+			"tip above cap":                        core.ErrTipAboveFeeCap,
+			"fee below base":                       core.ErrFeeCapTooLow,
+			"gas purchase":                         core.ErrInsufficientFunds,
+			"intrinsic gas":                        core.ErrIntrinsicGas,
+			"empty authorization list":             core.ErrEmptyAuthList,
+			"chain ID":                             types.ErrInvalidChainId,
+			"transaction signature":                types.ErrInvalidSig,
+			"unsupported type":                     types.ErrTxTypeNotSupported,
+			"floor gas":                            core.ErrFloorDataGas,
+		}
+		rules := bc.Config().Rules(h.Number, true, h.Time)
+		for _, row := range vectors.FloorCap {
+			data := make([]byte, row.ZeroBytes)
+			floor, err := core.FloorDataGas(rules, sender, &receiver, common.U2560, data, nil)
+			if err != nil || floor != row.Floor {
+				t.Fatalf("floor for %d zero bytes: got %d, want %d: %v", len(data), floor, row.Floor, err)
+			}
+			_, _, err = core.CheckIntrinsicGas(data, nil, nil, sender, &receiver, common.U2560, row.Gas, rules, false)
+			if expected, ok := verdict[row.First]; !ok || !errors.Is(err, expected) {
+				t.Fatalf("floor cap for %d zero bytes: want %s, got %v", len(data), row.First, err)
+			}
+		}
+		for i, row := range vectors.Ordering {
+			expected := verdict[row.First]
+			if row.First == "transaction encoding" {
+				var tx types.Transaction
+				expected = tx.UnmarshalBinary(row.Raw)
+				if expected == nil {
+					t.Fatalf("case %d: geth decoded malformed transaction", i)
+				}
+			}
+			stateCopy := db.Copy()
+			stateCopy.SetBalance(sender, uint256.NewInt(row.Balance), tracing.BalanceChangeUnspecified)
+			src := execution.ReplayFrom(func(common.Hash) (*state.StateDB, error) { return stateCopy, nil })
+			// The second item must be ignored unless the first transaction is valid.
+			input := [][]byte{row.Raw, {0xff}}
+			_, err := execution.ExecuteInput(t.Context(), bc, parent, src, header, input, fees)
+			fault, ok := errors.AsType[*execution.AdmissionFailure](err)
+			if !ok {
+				t.Fatalf("case %d: %v", i, err)
+			}
+			if row.First == "valid" {
+				if fault.Index != 1 {
+					t.Fatal("valid transaction rejected", err)
+				}
+			} else if fault.Index != 0 || (row.First == "DA balance" && fault.Err.Error() != "insufficient DA balance") || (row.First != "DA balance" && !errors.Is(err, expected)) {
+				t.Fatalf("case %d: want %s, got %v", i, row.First, err)
+			}
+			if row.GasDebit != 0 {
+				// Inspect the pinned geth trial at the intrinsic/floor error.
+				// ExecuteInput discards this state when returning AdmissionFailure.
+				var tx types.Transaction
+				if err := tx.UnmarshalBinary(row.Raw); err != nil {
+					t.Fatal(err)
+				}
+				msg, err := core.TransactionToMessage(&tx, types.LatestSigner(bc.Config()), header.BaseFee)
+				if err != nil {
+					t.Fatal(err)
+				}
+				trial := db.Copy()
+				trial.SetBalance(sender, uint256.NewInt(row.Balance-row.Debit), tracing.BalanceChangeUnspecified)
+				evm := vm.NewEVM(core.NewEVMBlockContext(header, bc, &header.Coinbase), trial, bc.Config(), vm.Config{})
+				_, err = core.ApplyMessage(evm, msg, core.NewGasPool(header.GasLimit))
+				evm.Release()
+				if !errors.Is(err, expected) || !trial.GetBalance(sender).Eq(uint256.NewInt(row.Balance-row.Debit-row.GasDebit)) {
+					t.Fatalf("case %d: balance after %s = %v, error %v", i, row.First, trial.GetBalance(sender), err)
+				}
+			}
+			// Missing state takes priority over every later error, even with
+			// the gas limit or fee cap visible in the signed envelope.
+			reader := senderReader{Reader: db.Reader(), address: sender, cause: errors.New("missing sender proof")}
+			incomplete := execution.ReplayFrom(func(root common.Hash) (*state.StateDB, error) {
+				return state.NewWithReader(root, db.Database(), reader)
+			})
+			_, err = execution.ExecuteInput(t.Context(), bc, parent, incomplete, header, input, fees)
+			if row.Debit > 0 || row.First == "DA balance" {
+				if !errors.Is(err, reader.cause) || errors.As(err, &fault) {
+					t.Fatalf("case %d: missing sender proof: %v", i, err)
+				}
+			} else if !errors.As(err, &fault) || !errors.Is(err, expected) {
+				t.Fatalf("case %d: earlier envelope failure lost: %v", i, err)
+			}
+			if row.First == "fee below base" {
+				reader.cause = nil
+				reader.codeHash = crypto.Keccak256Hash(types.AddressToEIP7702Delegation(receiver))
+				_, err = execution.ExecuteInput(t.Context(), bc, parent, incomplete, header, input, fees)
+				if err == nil || !strings.Contains(err.Error(), "code is not found") || errors.As(err, &fault) {
+					t.Fatalf("missing delegation code: %v", err)
+				}
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			cancel()
+			if _, err = execution.ExecuteInput(ctx, bc, parent, src, header, input, fees); !errors.Is(err, context.Canceled) || errors.As(err, &fault) {
+				t.Fatal("canceled execution authorized a fault", err)
+			}
+		}
+	})
 	t.Run("creation receipts and block-wide log positions", func(t *testing.T) {
 		emit := []byte{byte(vm.PUSH0), byte(vm.PUSH0), byte(vm.LOG0)}
 		creates := types.Transactions{sign(0, nil, bytes.Repeat(emit, 2), 0), sign(1, nil, emit, 0)}

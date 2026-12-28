@@ -1,5 +1,7 @@
 # CLI Responsibilities
 
+See [INVALID_PAYLOAD acceptance](invalid-payload.md) for CLI-02, CLI-04 and CLI-06 recovery and repair. Its measurements supersede earlier development carrier sizes and identities.
+
 The production commands are `metis-node`, `metis-da`, `metis-executor`, and `metis-key`. Development orchestration and L1 fixture collection run from `tools/devnet`. The protocol and persistent formats use the specifications referenced by the owning milestones.
 
 | Task | Status | Deliverable and owning work packages |

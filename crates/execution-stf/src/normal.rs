@@ -147,57 +147,23 @@ trait PredeployUpgrades {
     fn apply(&self, version: ProtocolVersion, state: &mut PredeployState<'_>) -> Result<()>;
 }
 
-fn execute_scheduled<'a>(
-    context: Context<'_>,
-    h: Header,
-    transactions: &[Bytes],
+fn begin_transactions<'a>(
+    context: &Context<'_>,
+    h: &Header,
     el: ParentExecution,
     mut resolve: impl FnMut(u64) -> Result<&'a ProtocolRules>,
     predeploys: Option<&dyn PredeployUpgrades>,
-) -> Result<ExecutedBlock> {
+) -> Result<(State, BlockEnvironment, super::SpecId, u32)> {
     let Context {
         schedule,
-        outbox_domain,
-        parent_hash,
-        execution_hash,
         chain_id,
         execution_genesis,
         da_price,
         penalty_gwei,
         projection,
         origin_storage_root,
-        consumed,
-        rewards,
-        identities,
-        withdrawals,
-        deposit_outcomes,
-        key_reveal_fees,
-        key_reveal_bytes,
-    } = context;
-    ensure!(
-        h.hash_slow() == execution_hash,
-        "execution header hash mismatch"
-    );
-    ensure!(
-        h.mix_hash == B256::ZERO && h.difficulty.is_zero(),
-        "invalid Metis execution randomness or difficulty"
-    );
-    ensure!(h.parent_hash == parent_hash, "execution parent mismatch");
-    ensure!(
-        ordered_trie_root_encoded(transactions) == h.transactions_root,
-        "transaction root mismatch"
-    );
-    ensure!(
-        h.withdrawals_root
-            == Some(alloy_consensus::proofs::calculate_withdrawals_root(
-                withdrawals
-            )),
-        "withdrawal root mismatch"
-    );
-    ensure!(
-        el.header.number.checked_add(1) == Some(h.number),
-        "execution height mismatch"
-    );
+        ..
+    } = *context;
     let root = el.header.state_root;
     ensure!(
         el.ancestors
@@ -287,7 +253,7 @@ fn execute_scheduled<'a>(
             "invalid predeploy transition"
         );
     }
-    before_origin(&mut db, &h, &environment, spec_id, penalty_gwei)?;
+    before_origin(&mut db, h, &environment, spec_id, penalty_gwei)?;
     if let Some(projection) = projection {
         let mut data =
             keccak256(b"setOrigin((uint64,uint64,bytes32,bytes32,bytes32,bytes32))")[..4].to_vec();
@@ -295,20 +261,109 @@ fn execute_scheduled<'a>(
         system_call(spec_id, &mut db, block, chain_id, origin, data.into())?;
     }
     ensure!(h.excess_blob_gas == Some(0), "unsupported blob environment");
+
+    Ok((db, environment, spec_id, rules.da_envelope_units))
+}
+
+/// Replay only through a proven admission failure. The environment is derived
+/// from the authenticated parent, without an asserted candidate block.
+pub(super) fn failed_transaction(
+    context: Context<'_>,
+    h: Header,
+    transactions: &[Bytes],
+    el: ParentExecution,
+) -> Result<super::replay::TransactionFailure> {
+    let schedule = context.schedule;
+    schedule.open_rules(h.timestamp)?;
+    let (mut db, environment, spec_id, units) = begin_transactions(
+        &context,
+        &h,
+        el,
+        |time| schedule.plan().rules_at(time),
+        None,
+    )?;
+    let mut meter = TransactionMeter::default();
+    for (index, tx) in transactions.iter().enumerate() {
+        db.next_access_index();
+        if let Err(error) =
+            execute_transaction(&environment, spec_id, units, &mut meter, tx, &mut db)
+        {
+            return match error.downcast::<super::admission::Fault>() {
+                Ok(fault) => Ok(super::replay::TransactionFailure {
+                    index,
+                    reason: fault.0,
+                }),
+                Err(error) => Err(error),
+            };
+        }
+    }
+    anyhow::bail!("no invalid transaction")
+}
+
+fn execute_scheduled<'a>(
+    context: Context<'_>,
+    h: Header,
+    transactions: &[Bytes],
+    el: ParentExecution,
+    resolve: impl FnMut(u64) -> Result<&'a ProtocolRules>,
+    predeploys: Option<&dyn PredeployUpgrades>,
+) -> Result<ExecutedBlock> {
+    let Context {
+        schedule,
+        outbox_domain,
+        parent_hash,
+        execution_hash,
+        chain_id,
+        penalty_gwei,
+        consumed,
+        rewards,
+        identities,
+        withdrawals,
+        deposit_outcomes,
+        key_reveal_fees,
+        key_reveal_bytes,
+        ..
+    } = context;
+    ensure!(
+        h.hash_slow() == execution_hash,
+        "execution header hash mismatch"
+    );
+    ensure!(
+        h.mix_hash == B256::ZERO && h.difficulty.is_zero(),
+        "invalid Metis execution randomness or difficulty"
+    );
+    ensure!(h.parent_hash == parent_hash, "execution parent mismatch");
+    ensure!(
+        ordered_trie_root_encoded(transactions) == h.transactions_root,
+        "transaction root mismatch"
+    );
+    ensure!(
+        h.withdrawals_root
+            == Some(alloy_consensus::proofs::calculate_withdrawals_root(
+                withdrawals
+            )),
+        "withdrawal root mismatch"
+    );
+    ensure!(
+        el.header.number.checked_add(1) == Some(h.number),
+        "execution height mismatch"
+    );
+    let (mut db, environment, spec_id, units) =
+        begin_transactions(&context, &h, el, resolve, predeploys)?;
+    let block = environment.evm_block();
+    let slot = environment.slot;
+    let treasury = environment.treasury;
+    let origin = metis_protocol::addresses::L1_ORIGIN;
+    let hub = metis_protocol::addresses::L2_REQUEST_HUB;
+    let escrow = metis_protocol::addresses::L2_DEPOSIT_ESCROW;
     let mut meter = TransactionMeter::default();
     let mut results = Vec::with_capacity(transactions.len());
     let mut receipts = Vec::with_capacity(transactions.len());
     let mut bloom = alloy_primitives::Bloom::default();
     for tx in transactions {
         db.next_access_index();
-        let (receipt, logs, result) = execute_transaction(
-            &environment,
-            spec_id,
-            rules.da_envelope_units,
-            &mut meter,
-            tx,
-            &mut db,
-        )?;
+        let (receipt, logs, result) =
+            execute_transaction(&environment, spec_id, units, &mut meter, tx, &mut db)?;
         results.push(result);
         receipts.push(receipt);
         bloom.accrue_bloom(&logs);

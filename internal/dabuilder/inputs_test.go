@@ -1,15 +1,24 @@
 package dabuilder
 
 import (
+	"bytes"
 	"crypto/mldsa"
 	"crypto/rand"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
+
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/common/hexutil"
+	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/ethereum/go-ethereum/ethdb/pebble"
 
 	"github.com/metisl2/metis/da"
 	"github.com/metisl2/metis/genesis"
+	"github.com/metisl2/metis/internal/jsonfile"
 	"github.com/metisl2/metis/internal/publication"
 	"github.com/metisl2/metis/internal/testarchive"
 	"github.com/metisl2/metis/internal/testda"
@@ -146,5 +155,88 @@ func TestRangeFactsUnsignedInputs(t *testing.T) {
 	}
 	if n.Halted() || n.Head().H != r.Header.Height {
 		t.Fatal("range verification changed the node")
+	}
+}
+
+// The producer still has the genuine signed original and failure witness.
+// Neither may hide an incomplete Prepared task from the State worker.
+func TestInvalidCandidateExport(t *testing.T) {
+	fixture := os.Getenv("METIS_CUSTODY_WINDOW")
+	if fixture == "" {
+		t.Skip("requires the custody settlement gate")
+	}
+	t.Chdir("../..")
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	path := func(name string) string { return filepath.Join(fixture, name) }
+	archive, producer := t.TempDir(), t.TempDir()
+	check(os.CopyFS(archive, os.DirFS(path("archive"))))
+	check(os.CopyFS(producer, os.DirFS(path("producer"))))
+	var ids []common.Hash
+	for _, name := range []string{"first", "next"} {
+		p, err := jsonfile.Read[da.Prepared](path(name + ".batch.json"))
+		check(err)
+		ids = append(ids, p.ID)
+	}
+	tail, err := jsonfile.Read[publication.Settlement](path("next.verified-publication.json"))
+	check(err)
+	raw, err := os.ReadFile(path("history/99.ssz"))
+	check(err)
+	record, err := protocol.DecodeRecord(raw)
+	check(err)
+	control := t.TempDir()
+	var output bytes.Buffer
+	export := func(dir string, private bool) error {
+		output.Reset()
+		opts := ExportOptions{L1Evidence: path("publication-evidence-next"), AcceptedID: tail.AcceptedID, Blobs: filepath.Join(dir, "public.blobs")}
+		if private {
+			opts.Transitions = filepath.Join(dir, "private.jsonl")
+		}
+		return ExportInputs(t.Context(), &output, archive, producer, path("source"), path("route.json"), opts, ids)
+	}
+	check(export(control, true))
+	summary := bytes.Clone(output.Bytes())
+	rows, err := os.ReadFile(filepath.Join(control, "private.jsonl"))
+	check(err)
+	lines := bytes.Split(bytes.TrimSpace(rows), []byte{'\n'})
+	if len(lines) != 200 || bytes.Count(rows, []byte(`"InvalidCandidate"`)) != 1 {
+		t.Fatal("wrong candidate coverage")
+	}
+	var at struct{ InvalidCandidate, Replay hexutil.Bytes }
+	check(json.Unmarshal(lines[98], &at))
+	public, err := record.PublicReplay()
+	check(err)
+	expected, err := public.PublicSSZ()
+	check(err)
+	if !public.PublicOnly() || !bytes.Equal(expected, at.Replay) || !bytes.Equal(at.InvalidCandidate, record.OriginalInput) {
+		t.Fatal("export did not separate H99 public and private inputs")
+	}
+	db, err := pebble.New(archive, 16, 16, "", false)
+	check(err)
+	key := append([]byte{'o'}, crypto.Keccak256([]byte{byte(da.InvalidCandidateInput)}, record.OriginalInput)...)
+	check(db.Delete(key))
+	check(db.Close())
+	blocked := t.TempDir()
+	if err := export(blocked, true); err == nil || !strings.Contains(err.Error(), ids[0].Hex()+" invalid candidate H99") {
+		t.Fatal("missing frozen H99 did not stop export", err)
+	}
+	entries, err := os.ReadDir(blocked)
+	check(err)
+	if output.Len() != 0 || len(entries) != 0 {
+		t.Fatal("partial export exposed", entries)
+	}
+	// Public export still verifies both original carriers without the object.
+	check(export(blocked, false))
+	read := func(dir string) []byte {
+		raw, err := os.ReadFile(filepath.Join(dir, "public.blobs"))
+		check(err)
+		return raw
+	}
+	if !bytes.Equal(summary, output.Bytes()) || !bytes.Equal(read(control), read(blocked)) {
+		t.Fatal("private storage changed public export")
 	}
 }

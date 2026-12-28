@@ -54,6 +54,7 @@ import (
 )
 
 type requestStep struct {
+	UnusedMemberWitness    hexutil.Bytes                  `json:",omitempty"`
 	KeyRevealObservation   *keyRevealObservation          `json:",omitempty"`
 	AuthStatementRoots     []common.Hash                  `json:",omitempty"`
 	Interval               *execution.TransactionInterval `json:",omitempty"`
@@ -132,6 +133,12 @@ func (f *requestHistory) vector() {
 	name := f.t.Name() + ".json"
 	if f.t.Name() == "TestMaximumCountPenalty" {
 		name += ".gz"
+	}
+	f.writeVector(name)
+}
+func (f *requestHistory) writeVector(name string) {
+	if f.t.Failed() {
+		return
 	}
 	data, err := json.Marshal(struct {
 		Manifest         *genesis.Manifest `json:",omitempty"`
@@ -2611,7 +2618,7 @@ func checkCommitmentOnlyKeyReplay(t *testing.T, f *requestHistory, detached []re
 			t.Fatalf("open commitment-only DA carrier: %v", err)
 		}
 		input := &inputs[0]
-		raw, err := protocol.MarshalSSZ(input)
+		raw, err := input.PublicSSZ()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -2619,6 +2626,23 @@ func checkCommitmentOnlyKeyReplay(t *testing.T, f *requestHistory, detached []re
 			if bytes.Contains(raw, reveal.PublicKey) || bytes.Contains(raw, reveal.Proof) {
 				t.Fatalf("raw key or proof published at H%d", input.Header.Height)
 			}
+		}
+		record, err := protocol.DecodeRecord(step.Record)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if input.PublicOnly() {
+			before := recovered.Head()
+			if err := recovered.ApplyAcceptedReplay(t.Context(), input); !errors.Is(err, protocol.ErrMissingCandidate) || recovered.Head() != before {
+				t.Fatalf("public penalty without approval at H%d: %v", input.Header.Height, err)
+			}
+			// Restore only the unsigned candidate. Public keys and PoP sidecars
+			// stay detached throughout conditional replay.
+			full, err := input.WithCandidate(record.OriginalInput)
+			if err != nil {
+				t.Fatal(err)
+			}
+			input = &full
 		}
 		if err := recovered.ApplyAcceptedReplay(t.Context(), input); err != nil {
 			t.Fatalf("replay H%d without key preimages: %v", input.Header.Height, err)
@@ -2632,10 +2656,6 @@ func checkCommitmentOnlyKeyReplay(t *testing.T, f *requestHistory, detached []re
 		}
 		if _, err := recovered.History().VerifyInstalledRecord(input.Header.Height, step.Record); err != nil {
 			t.Fatalf("verify signed carrier over recovered H%d: %v", input.Header.Height, err)
-		}
-		record, err := protocol.DecodeRecord(step.Record)
-		if err != nil {
-			t.Fatal(err)
 		}
 		if len(record.KeyRevealWitnesses) != 0 {
 			for _, tc := range []struct {
@@ -3027,8 +3047,8 @@ func sameReplayBytes(input protocol.ReplayRecord, signed []byte) bool {
 	if err != nil {
 		return false
 	}
-	expected, err := r.ReplayInputs()
-	return err == nil && reflect.DeepEqual(input, expected)
+	expected, err := r.PublicReplay()
+	return err == nil && input.EqualInputs(&expected)
 }
 
 func TestBusinessRejectedKeyAvailability(t *testing.T) {

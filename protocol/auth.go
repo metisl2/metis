@@ -122,6 +122,9 @@ func (r *ReplayRecord) signed(sigs []NativeSignature, keys []SigningKey, reveals
 
 // WithWitnesses reconstructs a signed archive carrier for native verification.
 func (r *ReplayRecord) WithWitnesses(sigs []NativeSignature, keys []SigningKey, reveals []KeyRevealSidecar) (*Record, error) {
+	if r.PublicOnly() {
+		return nil, ErrMissingCandidate
+	}
 	if r.producer == nil {
 		return nil, errProduction
 	}

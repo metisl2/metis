@@ -11,6 +11,7 @@ import (
 
 	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/da"
+	"github.com/metisl2/metis/internal/publication"
 	"github.com/metisl2/metis/protocol"
 	"github.com/metisl2/metis/storage"
 )
@@ -20,10 +21,14 @@ import (
 // complete carrier, then compare the full replayed range to the Accepted
 // post-anchor. Only finalized recovery can install the workspace durably.
 func (n *Node) ApplyAcceptedReplay(ctx context.Context, replay *protocol.ReplayRecord) error {
+	return n.ApplyPublishedReplay(ctx, replay, publication.PenaltyRange{})
+}
+
+func (n *Node) ApplyPublishedReplay(ctx context.Context, replay *protocol.ReplayRecord, scope publication.PenaltyRange) error {
 	if err := n.checkReplayWorkspace(replay); err != nil {
 		return err
 	}
-	next, err := n.working().verifyAcceptedReplay(ctx, replay)
+	next, err := n.working().verifyAcceptedReplay(ctx, replay, scope)
 	if err != nil {
 		return err
 	}
@@ -54,8 +59,13 @@ func (n *Node) checkReplayWorkspace(replay *protocol.ReplayRecord) error {
 	return nil
 }
 
-func (n *workingState) verifyAcceptedReplay(ctx context.Context, r *protocol.ReplayRecord) (transition, error) {
-	result, err := n.verificationRound().ReplayConditional(ctx, r)
+func (n *workingState) verifyAcceptedReplay(ctx context.Context, r *protocol.ReplayRecord, scope publication.PenaltyRange) (transition, error) {
+	round := n.verificationRound()
+	replay := round.ReplayConditional
+	if scope.Covers(n.image, r) {
+		replay = round.ReplayProvenPenalty
+	}
+	result, err := replay(ctx, r)
 	if err != nil {
 		return transition{}, err
 	}
@@ -72,6 +82,7 @@ type installedReplay struct {
 	offline   bool
 	online    bool
 	recovered bool
+	penalties publication.PenaltyRange
 }
 
 func (n *workingState) loadReplay(ctx context.Context, height uint64) (installedReplay, error) {
@@ -93,29 +104,9 @@ func (n *workingState) loadReplay(ctx context.Context, height uint64) (installed
 			return installedReplay{}, errors.Join(err, errors.New("invalid Accepted replay identity"))
 		}
 	}
-	for _, final := range []bool{false, true} {
-		key := storage.SignatureReplayKey(height)
-		if final {
-			key = storage.FinalizedReplayKey(height)
-		}
-		has, err := n.cl.Has(key)
-		if err != nil {
-			return installedReplay{}, err
-		}
-		if !has {
-			continue
-		}
-		ref, err := n.cl.Get(key)
-		if err != nil {
-			return installedReplay{}, err
-		}
-		if len(ref) != 2*common.HashLength || !bytes.Equal(ref[common.HashLength:], digest[:]) {
-			return installedReplay{}, errors.New("range reference differs from installed replay identity")
-		}
-		if err := n.checkRetainedRange(height, common.Hash(ref[:common.HashLength]), final); err != nil {
-			return installedReplay{}, err
-		}
-		out.online = true
+	out.online, err = n.checkReplayReferences(height, digest)
+	if err != nil {
+		return installedReplay{}, err
 	}
 	// A digest identifies the replay record. Only a verified interval can
 	// discharge an offline signature obligation. Its History policy may
@@ -126,8 +117,12 @@ func (n *workingState) loadReplay(ctx context.Context, height uint64) (installed
 	}
 	if scope != nil {
 		out.recovered = scope.daHistory
+		out.penalties = scope.penalties
 	} else if out.offline && !out.online {
 		return installedReplay{}, errors.New("unsigned replay missing finalized publication")
+	}
+	if r.PublicOnly() && !out.penalties.Covers(n.image, r) {
+		return installedReplay{}, protocol.ErrMissingCandidate
 	}
 	if !out.offline && !out.online {
 		out.signed, err = storage.LoadSignedRecord(n.cl, r, digest)
@@ -137,6 +132,37 @@ func (n *workingState) loadReplay(ctx context.Context, height uint64) (installed
 		out.online = true
 	}
 	return out, nil
+}
+
+// Every attached range must open the same record, even if another range
+// would already suffice for signature verification.
+func (n *workingState) checkReplayReferences(height uint64, digest common.Hash) (bool, error) {
+	covered := false
+	for _, final := range []bool{false, true} {
+		key := storage.SignatureReplayKey(height)
+		if final {
+			key = storage.FinalizedReplayKey(height)
+		}
+		has, err := n.cl.Has(key)
+		if err != nil {
+			return false, err
+		}
+		if !has {
+			continue
+		}
+		ref, err := n.cl.Get(key)
+		if err != nil {
+			return false, err
+		}
+		if len(ref) != 2*common.HashLength || !bytes.Equal(ref[common.HashLength:], digest[:]) {
+			return false, errors.New("range reference differs from installed replay identity")
+		}
+		if err := n.checkRetainedRange(height, common.Hash(ref[:common.HashLength]), final); err != nil {
+			return false, err
+		}
+		covered = true
+	}
+	return covered, nil
 }
 
 // A shared native proof or cached observation cannot stand in for a missing
@@ -183,9 +209,9 @@ func (n *workingState) verifyStoredTransition(ctx context.Context, height uint64
 				return transition{}, nil, err
 			}
 		}
-		next, err = n.verifyRecovered(ctx, r, stored.signed, raw)
+		next, err = n.verifyRecovered(ctx, r, stored.signed, raw, stored.penalties)
 	case stored.signed == nil:
-		next, err = n.verifyAcceptedReplay(ctx, r)
+		next, err = n.verifyAcceptedReplay(ctx, r, stored.penalties)
 	default:
 		if err := n.image.Schedule.CheckProduction(r.BuildContext(), r.Attempt()); err != nil {
 			return transition{}, nil, err
@@ -340,4 +366,38 @@ func (n *workingState) checkReplayBindings(j protocol.SignaturePublicValues, cer
 		return err
 	}
 	return checkEvidenceSummaries(j, cert, summaries)
+}
+
+func (n *Node) ProvenPenalty(r *protocol.ReplayRecord, scope publication.PenaltyRange) bool {
+	return scope.Covers(n.image, r)
+}
+
+// CheckNativePenalty authenticates the supplement in an isolated witness.
+// The caller still re-executes the full input on the installation state.
+func (n *Node) CheckNativePenalty(ctx context.Context, public *protocol.ReplayRecord, record, witness, opening []byte, viaDA bool) (protocol.ReplayRecord, error) {
+	var empty protocol.ReplayRecord
+	r, err := protocol.DecodeRecord(record)
+	if err != nil {
+		return empty, err
+	}
+	full, err := r.ReplayInputs()
+	if err != nil || !public.PublicOnly() || !public.EqualPublic(&full) {
+		return empty, errors.Join(err, errors.New("native penalty does not match carrier"))
+	}
+	plan := full.BuildContext().PublicationPlan
+	anchor := n.source.parent
+	if viaDA {
+		if plan != n.source.parentRoot {
+			anchor, err = n.image.PublishedAnchor(opening, plan)
+		}
+	} else {
+		anchor, err = n.working().planned(plan)
+	}
+	if err != nil {
+		return empty, err
+	}
+	if _, err := n.replayWitness(ctx, r, witness, n.head, n.source, n.frozen, anchor); err != nil {
+		return empty, err
+	}
+	return full, nil
 }

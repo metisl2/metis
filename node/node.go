@@ -776,10 +776,8 @@ func (n *installer) archiveVaultFlows(rows ethdb.KeyValueWriter, c *execution.Ca
 }
 
 func (n *installer) archiveTransition(next transition, replay *protocol.ReplayRecord, signed *protocol.Record, intent *rangeInstallIntent) error {
-	var elWitness *stateless.Witness
-	if c := next.effect.Executed(); c != nil {
-		elWitness = c.Witness
-	} else {
+	elWitness := next.effect.Witness()
+	if elWitness == nil {
 		elWitness = &stateless.Witness{Headers: []*types.Header{n.CurrentHeader()}}
 	}
 	witness, err := n.encodeWitness(elWitness, &next.native)

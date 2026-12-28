@@ -16,7 +16,7 @@ import (
 
 // ReleasePrepared checks an exclusive node and Prepared archive before ending
 // this target's custody of a completed Batch, including a competing partition.
-func ReleasePrepared(ctx context.Context, img *genesis.Image, n *node.Node, a *da.Archive, route, archives string, id common.Hash, window uint64) error {
+func ReleasePrepared(ctx context.Context, img *genesis.Image, n *node.Node, a *da.Archive, route, archives string, id common.Hash, window uint64, open da.OpenNativeArchives) error {
 	f, instance, err := n.SignatureReleaseCheckpoint()
 	if err != nil {
 		return err
@@ -44,11 +44,23 @@ func ReleasePrepared(ctx context.Context, img *genesis.Image, n *node.Node, a *d
 			pair[i].Root = filepath.Join(filepath.Dir(archives), pair[i].Root)
 		}
 	}
-	recovered, err := VerifyPair(ctx, img, route, pair, f, n.History())
-	if err != nil {
-		return err
+	audit := func(p da.Prepared, compare da.ComparePrepared) (da.RecoveryCoverage, error) {
+		recovered, err := verifyPair(ctx, img, route, pair, f, n.History(), func(domain string, restored *node.History) error {
+			if err := n.History().ComparePrepared(ctx, restored, p); err != nil {
+				return err
+			}
+			parent, err := restored.Records().InstalledHeadAt(p.Manifest.StartHeight - 1)
+			if err != nil {
+				return err
+			}
+			return compare(domain, parent, restored.Records().InstalledReplay)
+		})
+		if err != nil {
+			return da.RecoveryCoverage{}, err
+		}
+		return recovered.Coverage, nil
 	}
 	authority := img.SourceAuthority()
 	target := da.SettlementTarget{ChainID: authority.Chain.ChainID.String(), GenesisHash: authority.Genesis, Address: dest.Address, Instance: dest.Instance}
-	return a.ReleasePreparedSignatures(ctx, id, target, recovered.Coverage, n.Records().InstalledReplay)
+	return a.ReleasePreparedInputs(ctx, id, target, n.Records().InstalledReplay, audit, open)
 }

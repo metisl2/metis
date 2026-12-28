@@ -19,6 +19,7 @@ import (
 	"github.com/metisl2/metis/l1source"
 	metisnode "github.com/metisl2/metis/node"
 	"github.com/metisl2/metis/protocol"
+	"github.com/metisl2/metis/storage"
 )
 
 // Gap preserves the original cause and the exact position for recovery.
@@ -67,7 +68,7 @@ type BlobReader func(publication.Batch, int) (da.MatchedBlob, error)
 // the last Batch has an Accepted record. The Batches before it are bound by
 // their own Manifests in replayBatch, and by the endpoint comparison through
 // the chain of parent BlockIDs that leads to it.
-func Restore(ctx context.Context, image *genesis.Image, n *metisnode.Node, history string, settlement publication.Settlement, recovery *publication.Evidence, read BlobReader) (protocol.Head, *Gap) {
+func Restore(ctx context.Context, image *genesis.Image, n *metisnode.Node, history, native string, settlement publication.Settlement, recovery *publication.Evidence, read BlobReader) (protocol.Head, *Gap) {
 	if len(settlement.Batches) == 0 {
 		return protocol.Head{}, &Gap{settlement.Accepted.H, common.Hash{}, nil, errors.New("settlement names no Batch")}
 	}
@@ -110,8 +111,18 @@ func Restore(ctx context.Context, image *genesis.Image, n *metisnode.Node, histo
 	if err != nil {
 		return protocol.Head{}, &Gap{last.Manifest.EndHeight, last.BatchID, nil, err}
 	}
+	penalties := settlement.Penalties(image)
+	if evidence != nil {
+		interval, err := evidence.Interval(image, settlement.AcceptedID)
+		if err != nil {
+			return protocol.Head{}, &Gap{last.Manifest.EndHeight, last.BatchID, nil, err}
+		}
+		penalties = interval.Penalty
+	} else if native != "" {
+		return protocol.Head{}, &Gap{last.Manifest.EndHeight, last.BatchID, nil, errors.New("native supplement requires finalized publication")}
+	}
 	for _, batch := range settlement.Batches {
-		if gap := replayBatch(ctx, image, n, history, batch, recovery, settlement.AcceptedID, read); gap != nil {
+		if gap := replayBatch(ctx, image, n, history, batch, recovery, settlement.AcceptedID, read, penalties, native); gap != nil {
 			return protocol.Head{}, gap
 		}
 	}
@@ -130,7 +141,7 @@ func Restore(ctx context.Context, image *genesis.Image, n *metisnode.Node, histo
 // commitment, and the installed head at its last height must be the block the
 // Manifest registered. This is everything a Batch inside a settlement can be
 // checked against; the caller compares the settlement's endpoint with Accepted.
-func replayBatch(ctx context.Context, image *genesis.Image, n *metisnode.Node, history string, batch publication.Batch, recovery *publication.Evidence, acceptedID common.Hash, read BlobReader) *Gap {
+func replayBatch(ctx context.Context, image *genesis.Image, n *metisnode.Node, history string, batch publication.Batch, recovery *publication.Evidence, acceptedID common.Hash, read BlobReader, penalties publication.PenaltyRange, native string) *Gap {
 	m := batch.Manifest
 	bad := func(height uint64, blobIndex *int, cause error) *Gap {
 		return &Gap{height, batch.BatchID, blobIndex, cause}
@@ -162,7 +173,7 @@ func replayBatch(ctx context.Context, image *genesis.Image, n *metisnode.Node, h
 	}
 	for i := range records {
 		h := m.StartHeight + uint64(i)
-		if err := Apply(ctx, n, history, &records[i], recovery, acceptedID); err != nil {
+		if err := apply(ctx, n, history, &records[i], recovery, acceptedID, penalties, native); err != nil {
 			return bad(h, nil, err)
 		}
 	}
@@ -176,6 +187,10 @@ func replayBatch(ctx context.Context, image *genesis.Image, n *metisnode.Node, h
 // Apply compares any installed signed or unsigned prefix before replaying new
 // heights. An explicit supplement is authoritative even on an overlap.
 func Apply(ctx context.Context, n *metisnode.Node, history string, entry *da.ReplayEntry, recovery *publication.Evidence, acceptedID common.Hash) error {
+	return apply(ctx, n, history, entry, recovery, acceptedID, publication.PenaltyRange{}, "")
+}
+
+func apply(ctx context.Context, n *metisnode.Node, history string, entry *da.ReplayEntry, recovery *publication.Evidence, acceptedID common.Hash, penalties publication.PenaltyRange, native string) error {
 	input := &entry.ReplayRecord
 	height := input.Header.Height
 	overlap := height <= n.Head().H
@@ -205,13 +220,52 @@ func Apply(ctx context.Context, n *metisnode.Node, history string, entry *da.Rep
 		}
 		return nil
 	}
-	if src == nil && recovery != nil {
+	viaDA := src == nil && recovery != nil
+	if !viaDA {
+		if err := n.StageReplayHistory(src, input); err != nil {
+			return err
+		}
+	}
+	if input.PublicOnly() && !n.ProvenPenalty(input, penalties) {
+		b, err := ReadNativePenalty(native, height)
+		if err != nil {
+			return err
+		}
+		full, err := n.CheckNativePenalty(ctx, input, b.Record, b.Witness, entry.Anchor, viaDA)
+		if err != nil {
+			return err
+		}
+		input = &full
+	}
+	if viaDA {
 		return n.ApplyRecoveredReplay(ctx, input, entry.Anchor, recovery, acceptedID)
 	}
-	if err := n.StageReplayHistory(src, input); err != nil {
-		return err
+	return n.ApplyPublishedReplay(ctx, input, penalties)
+}
+
+// ReadNativePenalty deliberately reads only the signed record and native
+// witness. An adjacent history file cannot substitute for the selected Source.
+func ReadNativePenalty(dir string, height uint64) (b storage.ReplayBundle, err error) {
+	if dir == "" {
+		return b, protocol.ErrMissingCandidate
 	}
-	return n.ApplyAcceptedReplay(ctx, input)
+	disk, err := os.OpenRoot(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return b, errors.Join(protocol.ErrMissingCandidate, err)
+	}
+	if err != nil {
+		return b, err
+	}
+	defer func() { err = errors.Join(err, disk.Close()) }()
+	b.Record, err = disk.ReadFile(fmt.Sprintf("%d.ssz", height))
+	if err != nil {
+		return b, errors.Join(protocol.ErrMissingCandidate, err)
+	}
+	b.Witness, err = disk.ReadFile(fmt.Sprintf("%d.witness.rlp", height))
+	if err != nil {
+		return b, fmt.Errorf("native penalty witness: %w", err)
+	}
+	return b, nil
 }
 
 func matchInstalled(n *metisnode.Node, input *protocol.ReplayRecord) error {
@@ -220,7 +274,7 @@ func matchInstalled(n *metisnode.Node, input *protocol.ReplayRecord) error {
 	if err != nil {
 		return err
 	}
-	if !installed.EqualInputs(input) {
+	if !installed.EqualPublic(input) {
 		// A damaged local opening or two encodings of the same block
 		// do not establish a pair of conflicting authenticated blocks.
 		id, err := n.Records().BlockIDAt(height)

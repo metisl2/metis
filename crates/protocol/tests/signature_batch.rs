@@ -150,7 +150,7 @@ fn signature_batch_and_aggregation() {
         range.auth_list_commitment = auth;
         let mut verifier = SignatureBatchVerifier::new(range, proof_version, schedule).unwrap();
         for record in &records[start..end] {
-            let inputs = record.replay_inputs();
+            let inputs = record.replay_inputs().public_projection().unwrap();
             let reveals = record.key_reveal_witnesses.to_vec();
             let bidder = &bidders
                 [usize::try_from(record.body.auction().unwrap().bid.sequencer_index).unwrap()];
@@ -245,10 +245,10 @@ fn check_reveal_witness(name: &str, height: usize, count: usize, negative: bool)
     let index = usize::try_from(record.body.auction().unwrap().bid.sequencer_index).unwrap();
     let winner = key(&genesis["Sequencers"][index]);
     let keys = [&winner, &validator];
-    let inputs = record.replay_inputs();
+    let inputs = record.replay_inputs().public_projection().unwrap();
     let reveals = record.key_reveal_witnesses.to_vec();
     assert_eq!(reveals.len(), count);
-    let roots = inputs.auth_roots().unwrap();
+    let roots = inputs.public_auth_roots().unwrap();
     if negative {
         let expected: Vec<[u8; 32]> = step["AuthStatementRoots"]
             .as_array()
@@ -293,7 +293,7 @@ fn check_reveal_witness(name: &str, height: usize, count: usize, negative: bool)
     if negative {
         let wrong_fault =
             ReplayRecord::decode_canonical(&bytes(&step["WrongKeyRevealFault"])).unwrap();
-        let wrong_inputs = wrong_fault.replay_inputs();
+        let wrong_inputs = wrong_fault.replay_inputs().public_projection().unwrap();
         let wrong_reveals = &wrong_fault.key_reveal_witnesses[..15];
         assert_eq!(wrong_reveals.len(), 15);
         let error = verifier

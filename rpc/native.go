@@ -119,6 +119,9 @@ func (a *nativeAPI) GetReplayRecord(height hexutil.Uint64) (hexutil.Bytes, error
 	if err != nil {
 		return nil, err
 	}
+	if record.PublicOnly() {
+		return nil, protocol.ErrMissingCandidate
+	}
 	return protocol.MarshalSSZ(&record)
 }
 

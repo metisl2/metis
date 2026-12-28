@@ -488,12 +488,19 @@ func checkRetainedHistoryRows(t *testing.T, dir string, control *node.History, p
 		if err != nil {
 			t.Fatal(err)
 		}
-		raw, err := protocol.MarshalSSZ(&r)
+		raw, err := r.PublicSSZ()
 		if err != nil {
 			t.Fatal(err)
 		}
 		if got, err := db.Get(storage.ReplayKey(h)); err != nil || !bytes.Equal(got, raw) {
 			t.Fatalf("changed Replay H%d: %v", h, err)
+		}
+		if h == 3 || h == 5 {
+			original, err := db.Get(storage.InvalidCandidateKey(h))
+			if err != nil || !bytes.Equal(original, r.OriginalInput) {
+				t.Fatalf("changed native candidate H%d: %v", h, err)
+			}
+			has(storage.MissingCandidateKey(h), false)
 		}
 		has(storage.SignatureSidecarKey(h), h > signatures)
 		has(storage.WitnessKey(h), h > witness)

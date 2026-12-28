@@ -12,7 +12,7 @@ if [[ ${1:-} == capacity-range ]]; then
   esac
 fi
 bridge=false
-if [[ ${1:-} =~ ^(bridge|bridge-empty|asset|eth|metis|browser-refunds)$ ]]; then
+if [[ ${1:-} =~ ^(bridge|bridge-empty|bridge-penalty|asset|eth|metis|browser-refunds)$ ]]; then
   bridge=true
   if ! command -v aws >/dev/null; then
     echo "Install the AWS CLI (aws) for local bridge delivery before running $1." >&2
@@ -38,7 +38,8 @@ fi
 cargo build --locked -p metis-da-blob --bin verify-da
 if [[ ${1:-} == safe ]]; then
   # Compiling after acceptance can consume the entire nonfinal Safe window.
-  go test -c -o "$work/safe.test" ./cmd/metis-node
+  go test -tags metis_dev_recovery -c -o "$work/safe.test" ./cmd/metis-node
+  go test -c -o "$work/unapproved.test" ./cmd/metis-node
 fi
 deployer_prefund=$(node tools/bridge/accounts.mjs deployer-prefund)
 "$generator" init --preset-base minimal --out "$work" --chain-id 754157 --validator-count 64 --fork gloas \
@@ -49,7 +50,8 @@ deployer_prefund=$(node tools/bridge/accounts.mjs deployer-prefund)
 METIS_L1_DATA="$work" bash tools/l1/up.sh
 bash tools/l1/capture.sh "$work"
 if [[ $bridge == true ]]; then
-  bash tools/bridge/deploy.sh "$work" "${1%-empty}"
+  kind=${1%-empty}
+  bash tools/bridge/deploy.sh "$work" "${kind%-penalty}"
   bash tools/bridge/lifecycle.sh "$work" "$1"
   exit
 fi
@@ -62,9 +64,14 @@ if [[ ${1:-} == maximum-recovery ]]; then
 fi
 node tools/da/deploy-local.mjs "$work"
 export METIS_RECOVERY_APPROVAL="$PWD/$work/recovery-approval.json"
-if [[ ${1:-} != safe && ${1:-} != snapshot && ${1:-} != history-programs ]]; then mkdir "$work/history"; fi
+if [[ ${1:-} != safe && ${1:-} != snapshot && ${1:-} != history-programs && ${1:-} != penalty-programs ]]; then mkdir "$work/history"; fi
 if [[ ${1:-} == maximum-recovery ]]; then
   bash tools/da/settlement-maximum-recovery.sh "$work"
+  exit
+fi
+if [[ ${1:-} == custody ]]; then
+  METIS_GENESIS_SOURCE_DIR="$PWD/$work/source" METIS_INVALID_WINDOW="$PWD/$work/history" go test -timeout 45m -count=1 -v ./node -run '^TestInvalidCandidateWindow$'
+  bash tools/da/custody.sh "$work"
   exit
 fi
 if [[ ${1:-} == capacity || ${1:-} == capacity-range ]]; then
@@ -111,7 +118,7 @@ if [[ ${1:-} == capacity || ${1:-} == capacity-range ]]; then
   fi
   exit
 fi
-if [[ ${1:-} == safe || ${1:-} == snapshot || ${1:-} == history-programs ]]; then
+if [[ ${1:-} == safe || ${1:-} == snapshot || ${1:-} == history-programs || ${1:-} == penalty-programs ]]; then
   METIS_MIXED_SIGNER_DIR="$PWD/$work/mixed-signer" bash tools/l1/source-history.sh "$work" "$work/history"
 else
   METIS_GENESIS_SOURCE_DIR="$PWD/$work/source" METIS_MIXED_HISTORY="$PWD/$work/history" go test -count=1 -run '^TestMixedHistory$' ./node

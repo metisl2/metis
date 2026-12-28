@@ -50,6 +50,25 @@ func (n Records) FirstRecord() uint64 {
 	return 1
 }
 
+// FirstReplay returns the complete native suffix for a pinned historical view.
+func (n Records) FirstReplay(end uint64) (uint64, error) {
+	first := n.FirstRecord()
+	if first == 0 || first > end {
+		return 0, nil
+	}
+	err := storage.CheckPublicPenalties(n.cl, first, end, func(h uint64) error {
+		first = h + 1
+		if h == end {
+			first = 0
+		}
+		return nil
+	})
+	if err != nil {
+		return 0, err
+	}
+	return first, nil
+}
+
 func (n Records) FirstSignedRecord() (uint64, error) {
 	first := n.FirstRecord()
 	if first == 0 {

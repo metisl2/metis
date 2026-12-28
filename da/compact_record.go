@@ -11,18 +11,19 @@ import (
 )
 
 const (
-	tagKindBits       = 2
-	tagKindMask       = (1 << tagKindBits) - 1
-	tagNormal         = byte(protocol.Normal)
-	tagMissing        = byte(protocol.NoReveal)
-	tagInvalid        = byte(protocol.InvalidPayload)
-	tagValidator      = protocol.ValidatorSelector<<tagKindBits | tagNormal
-	commonSuffix      = 2*common.HashLength + 8 // PublicationPlan, MaxCandidateBytes, ConsensusRoot
-	commonPrefix      = 1 + common.HashLength + 2*8 + commonSuffix
-	firstParent       = 4*common.HashLength + 3*8
-	auctionFields     = 6*8 + 2*common.HashLength
-	validatorFields   = common.HashLength + 8
-	undeliveredFields = 8 + common.HashLength
+	tagKindBits      = 2
+	tagKindMask      = (1 << tagKindBits) - 1
+	tagNormal        = byte(protocol.Normal)
+	tagMissing       = byte(protocol.NoReveal)
+	tagInvalid       = byte(protocol.InvalidPayload)
+	tagValidator     = protocol.ValidatorSelector<<tagKindBits | tagNormal
+	commonSuffix     = 2*common.HashLength + 8 // PublicationPlan, MaxCandidateBytes, ConsensusRoot
+	commonPrefix     = 1 + common.HashLength + 2*8 + commonSuffix
+	firstParent      = 4*common.HashLength + 3*8
+	bidFields        = 3*8 + 2*common.HashLength // Attempt, SequencerIndex, Amount and the two Bid hashes
+	auctionFields    = bidFields + 3*8
+	validatorFields  = common.HashLength + 8
+	descriptorFields = 8 + common.HashLength
 )
 
 // A zero predecessor denotes a Segment start. A Blob boundary has no effect.
@@ -49,50 +50,61 @@ var (
 	errCompact      = errors.New("invalid compact record")
 )
 
-// Inspect only the discriminants and lengths. The tail can contain arbitrary
-// delivered bytes, including malformed SSZ for predicate 1.
+// Inspect bounded fields before hashing or allocating. The returned size
+// reserves the complete native record, including an omitted candidate.
 func compactExtent(raw []byte, previous protocol.CommitResult) (prefix, canonical int, err error) {
-	if len(raw) == 0 {
+	base := prefixBase(previous)
+	if len(raw) < base {
 		return 0, 0, errCompact
 	}
-	base := prefixBase(previous)
-	prefix = base
+	limit := binary.LittleEndian.Uint64(raw[base-commonSuffix+common.HashLength:])
+	if limit < protocol.MinCandidateBytes || limit > protocol.MaxCandidateBytes {
+		return 0, 0, errCompact
+	}
+
 	offset := auctionOffset
 	switch raw[0] {
 	case tagNormal:
-		prefix += auctionFields
-	case tagMissing:
-		prefix += auctionFields + undeliveredFields
-	case tagInvalid:
-		prefix += auctionFields
-		if len(raw) <= prefix {
+		prefix = base + auctionFields
+	case tagValidator:
+		prefix = base + validatorFields
+		offset = validatorOffset
+	case tagMissing, tagInvalid:
+		prefix = base + auctionFields + descriptorFields
+		if len(raw) < prefix {
+			return 0, 0, errCompact
+		}
+		original := binary.LittleEndian.Uint64(raw[base+bidFields:])
+		if raw[0] == tagMissing {
+			if len(raw) != prefix || original == 0 || original > limit {
+				return 0, 0, errCompact
+			}
+			return prefix, offset, nil
+		}
+		if len(raw) == prefix {
 			return 0, 0, errCompact
 		}
 		d := protocol.AuctionDecision{Predicate: raw[prefix]}
-		if !d.InvalidPayloadPredicate() {
-			return 0, 0, errCompact
-		}
 		prefix++
 		if d.Predicate == protocol.InvalidKeyRevealPredicate {
-			if len(raw) < prefix+2 || !(protocol.KeyRevealFaultLocator{Index: raw[prefix], Stage: protocol.KeyRevealFaultStage(raw[prefix+1])}).Valid() {
+			if len(raw) < prefix+2 {
 				return 0, 0, errCompact
 			}
+			locator := protocol.KeyRevealFaultLocator{Index: raw[prefix], Stage: protocol.KeyRevealFaultStage(raw[prefix+1])}
+			d.Evidence = protocol.DecisionEvidence{Variant: protocol.KeyRevealFaultEvidenceSelector, Data: locator}
 			prefix += 2
 			offset += 2
 		}
-	case tagValidator:
-		prefix += validatorFields
-		offset = validatorOffset
+		tail := len(raw) - prefix
+		if d.CheckInvalidExtent(original, limit, protocol.MinTransactions, tail) != nil {
+			return 0, 0, errCompact
+		}
+		return prefix, offset + max(int(original), tail), nil // #nosec G115 -- CheckInvalidExtent bounds original by MaxCandidateBytes.
 	default:
 		return 0, 0, errCompact
 	}
 	tail := len(raw) - prefix
-	if tail < 0 || (raw[0] == tagMissing) != (tail == 0) || tail > protocol.MaxRecordBytes-offset {
-		return 0, 0, errCompact
-	}
-	// The common suffix is Plan, MaxCandidateBytes, ConsensusRoot.
-	maxCandidate := binary.LittleEndian.Uint64(raw[base-commonSuffix+common.HashLength:])
-	if maxCandidate < protocol.MinCandidateBytes || maxCandidate > protocol.MaxCandidateBytes || uint64(tail) > maxCandidate {
+	if tail <= 0 || tail > protocol.MaxRecordBytes-offset || uint64(tail) > limit {
 		return 0, 0, errCompact
 	}
 	return prefix, offset + tail, nil
@@ -224,7 +236,7 @@ func appendCompact(dst []byte, r *protocol.ReplayRecord, previous protocol.Commi
 		u(w.Bid.Amount)
 		b(w.Bid.SequencerKeyID)
 		b(w.Bid.ExecutionHash)
-		if tag == tagMissing {
+		if tag == tagMissing || tag == tagInvalid {
 			u(w.Descriptor.OriginalByteLength)
 			b(w.Descriptor.OriginalBytesHash)
 		}
@@ -241,7 +253,7 @@ func appendCompact(dst []byte, r *protocol.ReplayRecord, previous protocol.Commi
 		b(h.ExecutionHash)
 		u(h.Time)
 	}
-	return append(dst, r.OriginalInput...)
+	return append(dst, r.ReplayTail()...)
 }
 
 type restoredRecord struct {
@@ -307,7 +319,7 @@ func restoreCompact(raw []byte, prefix int, previous replayLink, schedule protoc
 			h.ExecutionHash = bid.ExecutionHash
 		}
 		var desc protocol.ObjectDescriptor
-		if tag == tagMissing {
+		if tag == tagMissing || tag == tagInvalid {
 			desc = protocol.ObjectDescriptor{ObjectType: protocol.CandidateObject, CodecVersion: protocol.NativeSSZ, OriginalByteLength: u(), OriginalBytesHash: b()}
 		}
 		a := protocol.AuctionBuild{Open: o, Winner: protocol.ReplayBid{Bid: bid, Descriptor: desc}, Selection: protocol.Selection{SignedTime: u()}}

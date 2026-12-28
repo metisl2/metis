@@ -57,13 +57,26 @@ func (v *History) CompareRecovered(ctx context.Context, restored *History, manif
 	if err := manifests.Check(); err != nil {
 		return nil, err
 	}
+	if manifests.Last().EndHeight != restored.Head().H {
+		return nil, errors.New("different recovery endpoint")
+	}
+	return v.compareRecovered(ctx, restored, manifests)
+}
+
+// ComparePrepared checks a competing partition across Accepted boundaries.
+// The recovery verifier has already authenticated every original settlement.
+func (v *History) ComparePrepared(ctx context.Context, restored *History, p da.Prepared) error {
+	_, err := v.compareRecovered(ctx, restored, da.SettledManifests{p.Manifest})
+	return err
+}
+func (v *History) compareRecovered(ctx context.Context, restored *History, manifests da.SettledManifests) (RecoveredAnchors, error) {
 	network := v.image.NetworkInstanceID()
 	if manifests.First().NetworkInstanceID != network || restored.image.NetworkInstanceID() != network {
 		return nil, errors.New("different recovery network")
 	}
 	local, remote := v.readView(), restored.readView()
 	start, end := manifests.First().StartHeight, manifests.Last().EndHeight
-	if start <= local.HistoryBaseHeight() || end > local.Head().H || end != remote.Head().H {
+	if start <= local.HistoryBaseHeight() || end > local.Head().H || end > remote.Head().H {
 		return nil, errors.New("recovery range outside installed history")
 	}
 	c := historyComparison{
@@ -185,7 +198,7 @@ func (c *historyComparison) checkReplay(parent, head protocol.Head, published co
 		return common.Hash{}, err
 	}
 	b, err := c.recovered.Records().InstalledReplay(h)
-	if err != nil || !a.EqualInputs(&b) || a.BuildContext().Parent != parent {
+	if err != nil || !a.EqualPublic(&b) || a.BuildContext().Parent != parent {
 		return common.Hash{}, errors.Join(err, errors.New("recovered replay mismatch"))
 	}
 	obligations, err := a.Obligations()

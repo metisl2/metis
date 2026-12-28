@@ -63,6 +63,9 @@ type Prepared struct {
 }
 
 func OpenArchive(dir string, readonly bool) (*Archive, error) {
+	return openArchive(dir, readonly, !readonly)
+}
+func openArchive(dir string, readonly, resume bool) (*Archive, error) {
 	db, err := pebble.New(dir, 16, 16, "", readonly)
 	if err != nil {
 		return nil, err
@@ -70,7 +73,7 @@ func OpenArchive(dir string, readonly bool) (*Archive, error) {
 	// Each entry holds at most maxBatchHeights RecordHashes, never witnesses.
 	const cachedBatches = 8
 	a := &Archive{db: db, replayHashes: lru.NewBasicLRU[common.Hash, []common.Hash](cachedBatches)}
-	if !readonly {
+	if resume {
 		found, err := db.Has([]byte(sealingKey))
 		if err == nil && found {
 			err = a.resumeFreeze()
@@ -105,7 +108,24 @@ const (
 	ReplayInput ProverInputKind = iota + 1
 	SignatureInput
 	SignerKeysInput
+	InvalidCandidateInput
 )
+
+// Part names the frozen input in private HTTP paths and repair diagnostics.
+func (kind ProverInputKind) Part() string {
+	switch kind {
+	case ReplayInput:
+		return "replay"
+	case SignatureInput:
+		return "signature"
+	case SignerKeysInput:
+		return "signer-keys"
+	case InvalidCandidateInput:
+		return "invalid-candidate"
+	default:
+		return ""
+	}
+}
 
 func proverInputRef(batch common.Hash, height uint64, kind ProverInputKind) []byte {
 	return append(binary.BigEndian.AppendUint64(objectKey('w', batch), height), byte(kind))
@@ -164,7 +184,7 @@ func (a *Archive) PreparedInput(batch common.Hash, height uint64, kind ProverInp
 	if err != nil {
 		return nil, err
 	}
-	if height < p.Manifest.StartHeight || height > p.Manifest.EndHeight || kind < ReplayInput || kind > SignerKeysInput {
+	if height < p.Manifest.StartHeight || height > p.Manifest.EndHeight || kind < ReplayInput || kind > InvalidCandidateInput {
 		return nil, ErrPreparedInputNotFound
 	}
 	r, err := a.pinnedReplay(batch, height)
@@ -231,18 +251,28 @@ func (a *Archive) pinnedReplay(batch common.Hash, height uint64) (*preparedRepla
 	}
 	hash, err := protocol.ReplayRecordHash(height, raw)
 	r := &preparedReplay{raw: raw, hash: hash}
-	if err != nil || r.UnmarshalSSZ(raw) != nil || r.Header.Height != height {
+	if err != nil || r.UnmarshalPublicSSZ(raw) != nil || r.Header.Height != height {
 		return nil, errUnusableArtifact
 	}
 	return r, nil
 }
 
 func (a *Archive) pinnedWitness(batch common.Hash, kind ProverInputKind, r *preparedReplay) ([]byte, error) {
+	if kind == InvalidCandidateInput && !r.PublicOnly() {
+		return nil, ErrPreparedInputNotFound
+	}
 	data, err := a.pinnedInput(batch, r.Header.Height, kind)
+	if errors.Is(err, ErrPreparedInputNotFound) {
+		return nil, errUnusableArtifact
+	}
 	if err != nil {
 		return nil, err
 	}
 	switch kind {
+	case InvalidCandidateInput:
+		if _, err := r.WithCandidate(data); err != nil {
+			return nil, errors.Join(errUnusableArtifact, err)
+		}
 	case SignatureInput:
 		if !matchesSidecar(data, r.hash, r.SignatureCount()) {
 			return nil, errUnusableArtifact
@@ -282,7 +312,7 @@ func (a *Archive) pinnedInput(batch common.Hash, height uint64, kind ProverInput
 	if len(ref) != common.HashLength {
 		return nil, errUnusableArtifact
 	}
-	if kind == SignatureInput {
+	if kind == SignatureInput || kind == InvalidCandidateInput {
 		if err := a.checkWitnessOpen(batch); err != nil {
 			return nil, err
 		}
@@ -318,7 +348,7 @@ func (a *Archive) stageProverInputs(tx ethdb.Batch, batch common.Hash, height ui
 	if err != nil {
 		return err
 	}
-	replay, err := record.ReplayInputs()
+	replay, err := record.PublicReplay()
 	if err != nil {
 		return err
 	}
@@ -337,6 +367,11 @@ func (a *Archive) stageProverInputs(tx ethdb.Batch, batch common.Hash, height ui
 	keys, err := protocol.MarshalSSZ(&record.SignerKeys)
 	if err != nil {
 		return err
+	}
+	if replay.PublicOnly() {
+		if err := a.pinInput(tx, proverInputRef(batch, height, InvalidCandidateInput), InvalidCandidateInput, record.OriginalInput, previouslyFrozen); err != nil {
+			return err
+		}
 	}
 	for _, input := range []struct {
 		kind ProverInputKind
@@ -637,6 +672,13 @@ func (a *Archive) freeze(ctx context.Context, active collection, finalizing time
 // Verify what actually survived the sync. The live writer already authenticated
 // the packed bytes. After restart only the Manifest's ordered KZG hashes remain.
 func (a *Archive) checkStoredFreeze(p Prepared, original []kzg4844.Blob) error {
+	if err := a.checkStoredCarrier(p, original); err != nil {
+		return err
+	}
+	return a.checkPinnedInputs(p, nil)
+}
+
+func (a *Archive) checkStoredCarrier(p Prepared, original []kzg4844.Blob) error {
 	if err := p.checkCarrier(); err != nil {
 		return err
 	}
@@ -656,7 +698,7 @@ func (a *Archive) checkStoredFreeze(p Prepared, original []kzg4844.Blob) error {
 			return fmt.Errorf("%w: stored Blob %d differs from Manifest", errUnusableArtifact, i)
 		}
 	}
-	return a.checkPinnedInputs(p, nil)
+	return nil
 }
 
 // publishPrepared completes a durable freeze, including one interrupted by restart.
@@ -827,13 +869,17 @@ func (a *Archive) checkPinnedInputs(p Prepared, records []protocol.ReplayRecord)
 		} else if !records[h-m.StartHeight].EqualInputs(&r.ReplayRecord) {
 			return errUnusableArtifact
 		}
-		for _, kind := range [...]ProverInputKind{SignatureInput, SignerKeysInput} {
+		kinds := []ProverInputKind{SignatureInput, SignerKeysInput}
+		if r.PublicOnly() {
+			kinds = append(kinds, InvalidCandidateInput)
+		}
+		for _, kind := range kinds {
 			_, err := a.pinnedWitness(p.ID, kind, r)
 			if errors.Is(err, ErrPreparedInputNotFound) || errors.Is(err, ErrPreparedInputReleased) {
-				return errUnusableArtifact
+				err = errUnusableArtifact
 			}
 			if err != nil {
-				return fmt.Errorf("prepared witness H%d kind %d: %w", h, kind, err)
+				return fmt.Errorf("prepared batch %s H%d %s: %w", p.ID, h, kind.Part(), err)
 			}
 		}
 		if h == m.EndHeight {

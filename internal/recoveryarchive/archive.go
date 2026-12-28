@@ -39,9 +39,15 @@ func readArchiveObject(path string, size int) ([]byte, error) {
 // Blobs and any native material needed by older ranges. Nothing from either
 // directory is installed locally during verification.
 func VerifyPair(ctx context.Context, image *genesis.Image, route string, pair []da.RecoveryArchive, target protocol.FinalizedRange, local *node.History) (node.RecoveredHistory, error) {
+	return verifyPair(ctx, image, route, pair, target, local, nil)
+}
+
+type inspectArchive func(string, *node.History) error
+
+func verifyPair(ctx context.Context, image *genesis.Image, route string, pair []da.RecoveryArchive, target protocol.FinalizedRange, local *node.History, inspect inspectArchive) (node.RecoveredHistory, error) {
 	var first recovered
 	coverage, err := da.VerifyRecoveryPair(pair, target, func(archive da.RecoveryArchive) (da.SettledManifests, error) {
-		result, err := restore(ctx, image, route, archive.Root, target, local)
+		result, err := restore(ctx, image, route, archive, target, local, inspect)
 		if err != nil {
 			return nil, err
 		}
@@ -70,7 +76,8 @@ type recovered struct {
 
 // restore authenticates the publication history and restores its full prefix
 // from one archive. Compare the target before discarding the workspace.
-func restore(ctx context.Context, image *genesis.Image, route, root string, target protocol.FinalizedRange, local *node.History) (_ recovered, err error) {
+func restore(ctx context.Context, image *genesis.Image, route string, archive da.RecoveryArchive, target protocol.FinalizedRange, local *node.History, inspect inspectArchive) (_ recovered, err error) {
+	root := archive.Root
 	var empty recovered
 	dirName := filepath.Join(root, "finality", target.ID.Hex())
 	if _, err := os.Stat(dirName); errors.Is(err, os.ErrNotExist) {
@@ -124,6 +131,11 @@ func restore(ctx context.Context, image *genesis.Image, route, root string, targ
 	if err != nil {
 		return empty, err
 	}
+	if inspect != nil {
+		if err := inspect(archive.FailureDomain, workspace.History()); err != nil {
+			return empty, err
+		}
+	}
 	return result, nil
 }
 
@@ -164,7 +176,11 @@ func RestoreSettlement(ctx context.Context, image *genesis.Image, root string, w
 	if evidence == nil {
 		history = filepath.Join(root, "history")
 	}
-	_, gap := settled.Restore(ctx, image, workspace, history, s, evidence, read)
+	var native string
+	if s.Finalized() {
+		native = filepath.Join(root, "native")
+	}
+	_, gap := settled.Restore(ctx, image, workspace, history, native, s, evidence, read)
 	if gap != nil {
 		return nil, gap
 	}

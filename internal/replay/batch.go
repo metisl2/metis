@@ -20,6 +20,7 @@ import (
 	"github.com/metisl2/metis/internal/replay/settled"
 	metisnode "github.com/metisl2/metis/node"
 	"github.com/metisl2/metis/protocol"
+	"github.com/metisl2/metis/storage"
 )
 
 var ErrCandidate = errors.New("batch rejected or missing replay input")
@@ -68,12 +69,20 @@ func installRecords(ctx context.Context, n *metisnode.Node, history, signed stri
 	if base, ok := n.SnapshotHead(); ok && m.StartHeight <= base.H {
 		return fmt.Errorf("%w: batch requires replay at or before snapshot base H%d", ErrCandidate, base.H)
 	}
+	disk, err := os.OpenRoot(signed)
+	if errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("%w: SIGNATURE_AUTH_PENDING: missing signed height %d", ErrCandidate, m.StartHeight)
+	}
+	if err != nil {
+		return err
+	}
+	defer func() { _ = disk.Close() }()
 	output := json.NewEncoder(verified)
 	for i := range records {
 		h := m.StartHeight + uint64(i)
-		raw, err := readSignedReplay(signed, h, records[i])
+		raw, err := readSignedReplay(disk, h, records[i])
 		if err == nil {
-			err = importSignedReplay(ctx, n, history, raw, &records[i])
+			err = importSignedReplay(ctx, n, history, disk, raw, &records[i])
 		}
 		if err != nil {
 			var ioErr *os.PathError
@@ -97,7 +106,7 @@ func installRecords(ctx context.Context, n *metisnode.Node, history, signed stri
 	return nil
 }
 
-func importSignedReplay(ctx context.Context, n *metisnode.Node, history string, raw []byte, input *protocol.ReplayRecord) error {
+func importSignedReplay(ctx context.Context, n *metisnode.Node, history string, disk *os.Root, raw []byte, input *protocol.ReplayRecord) error {
 	h := input.Header.Height
 	if h <= n.Head().H {
 		// Preserve the native signed conflict check even when the accompanying
@@ -108,6 +117,27 @@ func importSignedReplay(ctx context.Context, n *metisnode.Node, history string, 
 		src, err := settled.ReadHistory(history, h)
 		if err != nil {
 			return err
+		}
+		if protocol.CommitResult(input.Header.Kind) == protocol.InvalidPayload {
+			installed, err := n.Records().InstalledReplay(h)
+			if err != nil {
+				return err
+			}
+			if installed.PublicOnly() {
+				witness, err := disk.ReadFile(fmt.Sprintf("%d.witness.rlp", h))
+				if err != nil && !errors.Is(err, os.ErrNotExist) {
+					return fmt.Errorf("native penalty witness H%d: %w", h, err)
+				}
+				b := storage.ReplayBundle{Record: raw, Witness: witness}
+				if src != nil {
+					b.Source, err = json.Marshal(src)
+					if err != nil {
+						return err
+					}
+				}
+				_, _, err = n.VerifyInstalledPenalty(ctx, h, b)
+				return err
+			}
 		}
 		return n.ObserveReplayHistory(input, src)
 	}
@@ -121,8 +151,8 @@ func importSignedReplay(ctx context.Context, n *metisnode.Node, history string, 
 	return n.Import(ctx, raw)
 }
 
-func readSignedReplay(dir string, height uint64, expected protocol.ReplayRecord) ([]byte, error) {
-	file, err := os.Open(filepath.Join(dir, fmt.Sprintf("%d.ssz", height))) // #nosec G304 -- independent archive selected by operator.
+func readSignedReplay(disk *os.Root, height uint64, expected protocol.ReplayRecord) ([]byte, error) {
+	file, err := disk.Open(fmt.Sprintf("%d.ssz", height))
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, fmt.Errorf("SIGNATURE_AUTH_PENDING: missing signed height %d", height)
 	}
@@ -141,7 +171,7 @@ func readSignedReplay(dir string, height uint64, expected protocol.ReplayRecord)
 	if err != nil {
 		return nil, err
 	}
-	if !inputs.EqualInputs(&expected) {
+	if !inputs.EqualPublic(&expected) {
 		return nil, errors.New("signed record differs from published replay inputs")
 	}
 	return raw, nil

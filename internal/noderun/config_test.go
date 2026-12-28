@@ -1,6 +1,9 @@
 package noderun
 
 import (
+	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -195,5 +198,39 @@ func TestRuntimeCapabilities(t *testing.T) {
 				t.Fatal("private Gateway exposed public HTTP")
 			}
 		}
+	}
+}
+
+func TestOpenArchivePeersConfig(t *testing.T) {
+	dir := t.TempDir()
+	if _, err := EnsurePeerIdentity(dir); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ name, config, cause string }{
+		{"hidden validator", `{"Role":"validator","Public":true,"Gateways":["relay"]}`, "hidden signing nodes"},
+		{"hidden sequencer", `{"Role":"sequencer","Public":true,"Index":1,"Gateways":["relay"]}`, "hidden signing nodes"},
+		{"misspelled field", `{"Role":"gateway","Publci":true}`, `unknown field "Publci"`},
+		{"unknown role", `{"Role":"custom"}`, `unknown node role "custom"`},
+		{"standalone", `{"Dir":"observer","Archives":[],"Seeds":[]}`, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			config := filepath.Join(t.TempDir(), "network.json")
+			if err := os.WriteFile(config, []byte(tc.config), 0600); err != nil {
+				t.Fatal(err)
+			}
+			readers, closePeers, err := OpenArchivePeers(t.Context(), nil, dir, config, "")
+			if err == nil || readers != nil || closePeers != nil {
+				t.Fatalf("unexpected Archive connections, error %v", err)
+			}
+			if tc.cause == "" {
+				// A standalone file passes configuration and role validation;
+				// this fixture deliberately has no Archive pair to connect to.
+				if !errors.Is(err, errPruneArchives) {
+					t.Fatal(err)
+				}
+			} else if !strings.Contains(err.Error(), tc.cause) {
+				t.Fatal(err)
+			}
+		})
 	}
 }

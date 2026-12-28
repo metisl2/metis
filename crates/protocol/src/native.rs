@@ -150,7 +150,8 @@ impl ExecutionParameters {
         ensure!(
             (30_000_000..=self.target_gas_limit).contains(&parent)
                 && self.target_gas_limit <= i64::MAX as u64
-                && (1024..=65536).contains(&self.max_transactions)
+                && (crate::normal::MIN_TRANSACTIONS..=crate::normal::MAX_TRANSACTIONS)
+                    .contains(&self.max_transactions)
                 && (crate::normal::MIN_CANDIDATE_BYTES..=crate::normal::MAX_CANDIDATE_BYTES)
                     .contains(&self.max_candidate_bytes),
             "invalid execution parameters"
@@ -516,6 +517,41 @@ impl<'a> NativeParent<'a> {
         )?;
         Ok(&m.identity)
     }
+    /// Check exactly the isolated E+1 FIFO reads. No payment or reveal
+    /// mutation from this parent is carried into discipline.
+    pub fn failed_prefix(
+        mut self,
+        r: &ReplayInputs,
+        input: &crate::normal::Input,
+        witnesses: Option<&[crate::key_reveal::KeyRevealSidecar]>,
+        hub: [u8; 20],
+    ) -> Result<()> {
+        ensure!(
+            r.body.predicate() == crate::normal::INVALID_TRANSACTION,
+            "unexpected prefix"
+        );
+        let policy = crate::SignaturePolicy::enrollment(r.body.context.protocol_version)?;
+        self.resolve_key_reveals(
+            &input.key_reveals,
+            witnesses,
+            None,
+            hub,
+            &policy,
+            r.header.height,
+        )?
+        .map_err(|_| anyhow::anyhow!("earlier invalid key reveal"))?;
+        self.payments(
+            r.body
+                .context
+                .parent
+                .e
+                .checked_add(1)
+                .context("execution height overflow")?,
+        )?;
+        ensure!(self.historical.is_empty(), "unused historical member rows");
+        Ok(())
+    }
+
     /// Apply the authenticated outcome using the prefix reproduced by the EVM and the authenticated source plan.
     pub fn apply(
         mut self,
@@ -531,6 +567,15 @@ impl<'a> NativeParent<'a> {
             r.body.context.max_candidate_bytes == self.execution().max_candidate_bytes,
             "Open differs from parent byte limit"
         );
+        if r.body.predicate() == crate::normal::INVALID_TRANSACTION_COUNT {
+            crate::normal::invalid_extent(
+                r.body.predicate(),
+                r.body.key_reveal_fault()?,
+                r.original_input.len() as u64,
+                0,
+                self.execution().max_transactions,
+            )?;
+        }
         let input = if r.header.kind != NO_REVEAL
             && r.body.predicate() != crate::normal::INVALID_CANDIDATE_SSZ
         {
@@ -720,7 +765,9 @@ impl<'a> NativeParent<'a> {
             // rows during the isolated NORMAL pass in the execution verifier.
             if !matches!(
                 r.body.predicate(),
-                crate::normal::INVALID_EXECUTION_HASH | crate::normal::INVALID_EXECUTION_BLOCK_SIZE
+                crate::normal::INVALID_EXECUTION_HASH
+                    | crate::normal::INVALID_EXECUTION_BLOCK_SIZE
+                    | crate::normal::INVALID_TRANSACTION
             ) {
                 ensure!(self.historical.is_empty(), "unused historical member rows");
             }

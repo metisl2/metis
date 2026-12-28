@@ -82,7 +82,7 @@ func (b *batchStream) admit(h uint64, raw []byte, schedule protocol.Schedule, re
 	if r.Header.ParentID != b.previous.parent.BlockID || r.Header.Height != h || c.Parent.Time != b.previous.parent.Time || first && c.Parent != b.previous.parent {
 		return nil, errors.New("source record does not extend installed history")
 	}
-	inputs, err := r.ReplayInputs()
+	inputs, err := r.PublicReplay()
 	if err != nil {
 		return nil, err
 	}
@@ -127,7 +127,7 @@ func (b *batchStream) admit(h uint64, raw []byte, schedule protocol.Schedule, re
 	if b.segment.count == 0 {
 		previous = 0
 	}
-	compact := appendCompact(make([]byte, 0, size), &inputs, previous)
+	compact := appendCompact(make([]byte, 0, inputs.SizeSSZ()), &inputs, previous)
 	q := b.segment.raw.Len() + segmentRecordExtentBytes + len(compact) + anchorBytes
 	if q > MaxSegmentBytes || reserved+len(b.stream)+segmentHeaderSize+q > MaxBatchBytes {
 		return nil, errors.New("compact NONE reservation exceeds capacity")

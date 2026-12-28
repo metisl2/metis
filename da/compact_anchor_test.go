@@ -82,7 +82,7 @@ func loadSourceRecords(t testing.TB) sourceRecords {
 		if err != nil {
 			t.Fatal(err)
 		}
-		replay, err := r.ReplayInputs()
+		replay, err := r.PublicReplay()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -115,6 +115,12 @@ func TestCompactAnchorLayouts(t *testing.T) {
 		}
 		wire := v.wire[i]
 		unsigned := wire[binary.LittleEndian.Uint32(wire):binary.LittleEndian.Uint32(wire[4:])]
+		if unsigned[32] == 3 {
+			if unsigned[798] != 1 && unsigned[798] != 2 {
+				t.Fatal("unexpected source predicate")
+			}
+			unsigned = unsigned[:804]
+		}
 		identity, err := protocol.ReplayRecordHash(row.Height, unsigned)
 		if err != nil || identity != row.RecordHash {
 			t.Fatal(row.Height, "record hash", err)
@@ -135,7 +141,7 @@ func TestCompactAnchorLayouts(t *testing.T) {
 			prefix []byte
 		}{{0, row.First}, {previous, row.Next}} {
 			raw := appendCompact(nil, record, layout.kind)
-			if !bytes.HasPrefix(raw, layout.prefix) || !bytes.Equal(raw[len(layout.prefix):], record.OriginalInput) {
+			if !bytes.HasPrefix(raw, layout.prefix) || !bytes.Equal(raw[len(layout.prefix):], record.ReplayTail()) {
 				t.Fatalf("wrong H%d prefix or tail after %d", row.Height, layout.kind)
 			}
 		}
@@ -171,7 +177,7 @@ func TestCompactAnchorLayouts(t *testing.T) {
 					if err := encoder.append(raw, anchor, false); err != nil {
 						t.Fatal(err)
 					}
-					expanded += 4 + record.SizeSSZ() + len(anchor)
+					expanded += 4 + record.ExpandedSize() + len(anchor)
 					charged += len(anchor)
 					prev = protocol.CommitResult(record.Header.Kind)
 					height++
@@ -293,7 +299,7 @@ func TestCompactAnchorCarriers(t *testing.T) {
 	read := func(root common.Hash) ([]byte, error) { requested = append(requested, root); return v.anchor(root) }
 	direct, blobs, err := BuildBatch(v.wire, v1Schedule, genesisPublished, read)
 	a, b := v.Anchors[1].Root, v.Anchors[2].Root
-	if err != nil || !slices.Equal(requested, []common.Hash{a, b, b, b}) || direct.EncodedLength != 1989183 || len(blobs) != 16 {
+	if err != nil || !slices.Equal(requested, []common.Hash{a, b, b, b}) || direct.EncodedLength != 3647 || len(blobs) != 1 {
 		t.Fatal(direct, len(blobs), requested, err)
 	}
 	rows, keys, err := RecoverBatchWithKeys(direct, blobs, nil, v1Schedule, genesisPublished)

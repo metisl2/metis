@@ -171,7 +171,21 @@ func TestUnsignedReplayWorkspace(t *testing.T) {
 		}
 		for i := range inputs {
 			height := inputs[i].Header.Height
-			if err := settled.Apply(t.Context(), stage.node, "", &da.ReplayEntry{ReplayRecord: inputs[i]}, nil, batch.AcceptedID); err != nil {
+			input := inputs[i]
+			if input.PublicOnly() {
+				if err := settled.Apply(t.Context(), stage.node, "", &da.ReplayEntry{ReplayRecord: input}, nil, batch.AcceptedID); !errors.Is(err, protocol.ErrMissingCandidate) || stage.node.Head().H != height-1 {
+					t.Fatal("unauthenticated carrier advanced a penalty", height, err)
+				}
+				native, err := protocol.DecodeRecord(records[i])
+				if err != nil {
+					t.Fatal(err)
+				}
+				input, err = input.WithCandidate(native.OriginalInput)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := settled.Apply(t.Context(), stage.node, "", &da.ReplayEntry{ReplayRecord: input}, nil, batch.AcceptedID); err != nil {
 				t.Fatal(err)
 			}
 			want, err := signed.Records().InstalledHeadAt(height)
@@ -392,6 +406,16 @@ func TestReplaySettlementOfSeveralBatches(t *testing.T) {
 		t.Fatal("a wrong cursor ID alone must fail without a halt")
 	}
 
+	// The synthetic Accepted above has no approved program. Even after the
+	// last Blob arrives, the private H6 decision requires native execution.
+	_, gap = replayToCheckpoint(t.Context(), image, n, "", cursor, second, sources)
+	if gap == nil || gap.Height != 6 || !errors.Is(gap.Cause, protocol.ErrMissingCandidate) || n.Head() != installed(5) {
+		t.Fatal("missing H6 native decision", gap)
+	}
+	wantCursorAtFirst()
+	if err := n.Import(t.Context(), records[5]); err != nil {
+		t.Fatal(err)
+	}
 	with := func(change func(*publication.Settlement)) publication.Settlement {
 		changed := second
 		changed.Batches = append([]publication.Batch(nil), second.Batches...)

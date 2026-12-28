@@ -141,7 +141,7 @@ func checkCapacityHistory(t *testing.T, dir string, prepared []da.Prepared, ids 
 				t.Fatal("signed history", h, err)
 			}
 			inputs, err := signed.ReplayInputs()
-			if err != nil || !inputs.EqualInputs(&replayed[j]) {
+			if err != nil || !inputs.EqualPublic(&replayed[j]) {
 				t.Fatal("recovered inputs differ from signed history", h, err)
 			}
 		}

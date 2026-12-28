@@ -54,11 +54,11 @@ type deliveryBatch struct {
 }
 
 type deliveryStep struct {
-	Height              uint64
-	SSZBytes            int
-	BlockID, RecordHash common.Hash
-	AuthRoots           []common.Hash
-	Replay, Auth        common.Hash
+	Height                uint64
+	SSZBytes, NativeBytes int
+	BlockID, RecordHash   common.Hash
+	AuthRoots             []common.Hash
+	Replay, Auth          common.Hash
 }
 
 func TestReplayProofInputs(t *testing.T) {
@@ -66,7 +66,7 @@ func TestReplayProofInputs(t *testing.T) {
 		archive, name string
 		counts        []int
 	}{
-		{"maximum-recovery-history.tar.gz", "maximum", []int{9}},
+		{"maximum-recovery-history.tar.gz", "maximum", []int{1}},
 		{"history.tar.gz", "capacity", []int{133, 1}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -233,10 +233,15 @@ func (idx *deliveryIndex) rebuild(t *testing.T, dir string, counts []int) {
 				check(err)
 			}
 			raw := deliverySSZ(t, r)
-			if !bytes.Equal(raw, signed[16:le.Uint32(signed[4:])]) {
+			record, err := protocol.DecodeRecord(signed)
+			check(err)
+			public, err := record.PublicReplay()
+			check(err)
+			native := signed[16:le.Uint32(signed[4:])]
+			if !bytes.Equal(raw, deliverySSZ(t, &public)) || idx.Range == "maximum" && (len(signed) != 1059946 || len(native) != 1049380 || len(raw) != 804) {
 				t.Fatal("signed projection", h)
 			}
-			entry.R += 4 + len(raw)
+			entry.R += 4 + max(len(raw), len(native))
 			hash, err := protocol.ReplayRecordHash(h, raw)
 			check(err)
 			roots, err := r.AuthRoots()
@@ -247,7 +252,7 @@ func (idx *deliveryIndex) rebuild(t *testing.T, dir string, counts []int) {
 			root, err := protocol.HashTreeRoot(&r.Header)
 			check(err)
 			block := common.Hash(protocol.DeriveBlockID(protocol.HeaderRoot(root)))
-			entry.Steps = append(entry.Steps, deliveryStep{h, len(raw), block, hash, roots, state.ReplayOut, state.AccumulatorOut})
+			entry.Steps = append(entry.Steps, deliveryStep{h, len(raw), len(native), block, hash, roots, state.ReplayOut, state.AccumulatorOut})
 		}
 		post := in.Post
 		if i+1 < len(in.Prepared) {

@@ -60,8 +60,14 @@ func (s *service) verifiedWitnessArchives(height uint64) []peer.ID {
 	if has, err := view.Records().HasWitness(height); err != nil {
 		return nil
 	} else if has {
-		if complete, err := view.HasNativeSource(height); err != nil || complete {
+		missing, err := view.MissingCandidateWitness(height)
+		if err != nil {
 			return nil
+		}
+		if !missing {
+			if complete, err := view.HasNativeSource(height); err != nil || complete {
+				return nil
+			}
 		}
 	}
 	progress, err := view.WitnessPruneProgress()
@@ -437,6 +443,14 @@ func (s *service) replayInstalledWitness(ctx context.Context, cur metisnode.Arch
 	local, err := view.Records().InstalledReplay(h)
 	if err != nil {
 		return cur, err
+	}
+	// Open a DA-restored penalty with the Archive's candidate before
+	// comparing full records and independently replaying its witness.
+	if local.PublicOnly() {
+		local, err = local.WithCandidate(r.OriginalInput)
+		if err != nil {
+			return cur, err
+		}
 	}
 	if !local.EqualInputs(r) {
 		return cur, errors.New("archive canonical replay differs from installed evidence")

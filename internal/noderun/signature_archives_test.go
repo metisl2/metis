@@ -280,7 +280,7 @@ func TestFinalizedArchiveMaintenance(t *testing.T) {
 			t.Fatal("read a Blob before checking the recovery proof")
 			return da.MatchedBlob{}, nil
 		}
-		if _, gap := settled.Restore(ctx, s.image, s.node, "", prefix[0], fullProof, noBlob); gap == nil || gap.Height != 2 || !strings.Contains(gap.Error(), "history recovery differs") {
+		if _, gap := settled.Restore(ctx, s.image, s.node, "", "", prefix[0], fullProof, noBlob); gap == nil || gap.Height != 2 || !strings.Contains(gap.Error(), "history recovery differs") {
 			t.Fatal("mixed independent verification results", gap)
 		}
 		if _, err := publication.VerifyFinalized(ctx, s.image, route, evidence, 2, tail.AcceptedID, publication.FinalizedPrefix); err == nil {
@@ -399,7 +399,7 @@ func TestFinalizedArchiveMaintenance(t *testing.T) {
 		t.Fatal(err)
 	}
 	first := batches[0].Batches[0].BatchID
-	if err := recoveryarchive.ReleasePrepared(ctx, s.image, s.node, prepared, route, mounts, first, 1); err == nil {
+	if err := recoveryarchive.ReleasePrepared(ctx, s.image, s.node, prepared, route, mounts, first, 1, nil); err == nil {
 		t.Fatal("missing replica released Submitter witness")
 	}
 	if _, err := prepared.PreparedInput(first, 1, da.SignatureInput); err != nil {
@@ -422,7 +422,7 @@ func TestFinalizedArchiveMaintenance(t *testing.T) {
 	if _, err := s.node.Records().InstalledRecord(p.Through); !errors.Is(err, storage.ErrSignedRecordUnavailable) {
 		t.Fatal("last sidecar still available", err)
 	}
-	if err := recoveryarchive.ReleasePrepared(ctx, s.image, s.node, prepared, route, mounts, first, 1); err != nil {
+	if err := recoveryarchive.ReleasePrepared(ctx, s.image, s.node, prepared, route, mounts, first, 1, nil); err != nil {
 		t.Fatal("release completed Submitter duty", err)
 	}
 	if _, err := prepared.PreparedInput(first, 1, da.SignatureInput); !errors.Is(err, da.ErrPreparedInputReleased) {

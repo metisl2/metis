@@ -89,7 +89,24 @@ else
   node tools/bridge/enable-l1-receive.mjs "$work"
   project "$(jq -er .block "$work/l1-receive.json")"
 
-  if [[ $mode == bridge-empty ]]; then
+  if [[ $mode == bridge-penalty ]]; then
+    step activate-routes
+    step invalid-candidate
+    settle penalty next
+    jq -e '.PostOutbox.present and .PostOutbox.count == 0' "$work/penalty.inputs.json" >/dev/null
+    export METIS_RECOVERY_APPROVAL="$PWD/$work/recovery-approval.json"
+    (
+      mv "$work/history" "$work/native-control"
+      trap 'mv "$work/native-control" "$work/history"' EXIT
+      bash tools/da/replay-finalized.sh "$work" penalty "$work/da-recovered" > "$work/da-recovered.json"
+    )
+    jq -e --slurpfile head "$work/head.json" --slurpfile accepted "$work/penalty.accepted.json" \
+      '.Gap==null and .CommonHead==$head[0] and .TargetAcceptedID==$accepted[0].acceptedID' "$work/da-recovered.json" >/dev/null
+    step extend-outbox
+    METIS_BRIDGE_PENALTY="$PWD/$work" go test -tags metis_dev_recovery -count=1 -v ./rpc -run '^TestBridgePenaltyContinuation$' | tee "$work/bridge-penalty-continuation.log"
+    grep -q '^--- PASS: TestBridgePenaltyContinuation (' "$work/bridge-penalty-continuation.log"
+    exit
+  elif [[ $mode == bridge-empty ]]; then
     # Accept the empty checkpoint, retain it for another NORMAL, then append nonce zero.
     step activate-routes
     settle empty next

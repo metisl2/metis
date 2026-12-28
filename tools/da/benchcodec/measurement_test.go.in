@@ -92,11 +92,16 @@ func TestMeasureCodec(t *testing.T) {
 	for _, sample := range samples {
 		wires := sample.records
 		parents := make([]protocol.Head, len(wires))
+		projections := make([][]byte, len(wires))
+		delivered := make([]int, len(wires))
 		var semantic bytes.Buffer
 		for i, wire := range wires {
 			r, err := protocol.DecodeRecord(wire)
 			check(err)
 			parents[i] = r.BuildContext().Parent
+			projections[i], err = measureProjection(r)
+			check(err)
+			delivered[i] = len(r.OriginalInput)
 			input, err := r.ReplayInputs()
 			check(err)
 			roots, err := input.AuthRoots()
@@ -244,7 +249,7 @@ func TestMeasureCodec(t *testing.T) {
 						rows = append(rows, plain[4:4+length])
 						record := &got[next]
 						canonical := record.SizeSSZ()
-						fmt.Fprintf(heights, "%s,%s,%d,%d,%d,%d,%d,%d,%d\n", sample.name, mode, m.StartHeight, len(segments), record.Header.Height, len(record.OriginalInput), length, canonical, (44+canonical)/136+1)
+						fmt.Fprintf(heights, "%s,%s,%d,%d,%d,%d,%d,%d,%d\n", sample.name, mode, m.StartHeight, len(segments), record.Header.Height, delivered[start+next], length, canonical, (44+canonical)/136+1)
 						next++
 						plain = plain[4+length:]
 					}
@@ -287,12 +292,12 @@ func TestMeasureCodec(t *testing.T) {
 					data, err := protocol.MarshalSSZ(&got[i])
 					check(err)
 					wire := wires[start+i]
-					if !bytes.Equal(data, wire[16:le.Uint32(wire[4:])]) {
+					if !bytes.Equal(data, projections[start+i]) {
 						t.Fatal("recovery")
 					}
 					ssz += len(data)
 					permutations += (44+len(data))/136 + 1
-					r += 4 + len(data)
+					r += 4 + max(len(data), int(le.Uint32(wire[4:]))-16)
 				}
 				if int(m.EndHeight) != start+len(got) {
 					t.Fatal("range")

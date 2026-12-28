@@ -115,7 +115,7 @@ stop_builder
 combined
 advance 3
 included 3
-jq -e '(.BlobVersionedHashes|length)>6' "$work/3.batch.json"
+jq -e '(.BlobVersionedHashes|length)==1' "$work/3.batch.json"
 stop_builder
 : > "$work/listen"
 "$bin" builder run --node "$node" --network "$work/source" --route "$work/route.json" --archive "$work/archive" --listen 127.0.0.1:0 --duration 2s > "$work/listen" &
@@ -126,6 +126,7 @@ jq --arg api "$api" '.Prepared=$api' "$cfg" > "$cfg.tmp"
 mv "$cfg.tmp" "$cfg"
 publisher
 included 4
+jq -e '(.BlobVersionedHashes|length)>6 and .Manifest.startHeight==4 and .Manifest.endHeight==4' "$work/4.batch.json"
 stop_publisher
 publisher
 advance 5

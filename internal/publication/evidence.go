@@ -42,6 +42,7 @@ type Settlement struct {
 	// the previous Accepted endpoint to Accepted.H and never empty.
 	Batches   []Batch
 	finalized *verifiedRange
+	safe      PenaltyRange
 }
 
 // Batch is one registered and completely published Batch of a
@@ -719,7 +720,22 @@ func VerifySafe(ctx context.Context, image *genesis.Image, r Route, right *ethcl
 	if err != nil {
 		return nil, err
 	}
-	return verifyPublicationRanges(image, event, r, ranges, carriers, target, id)
+	settlements, err := verifyPublicationRanges(image, event, r, ranges, carriers, target, id)
+	if err != nil {
+		return nil, err
+	}
+	approve, err := recoveryApproval(r)
+	if err != nil {
+		return nil, err
+	}
+	for i, s := range settlements {
+		first := s.Batches[0].Manifest
+		program := historyProgram{s.Accepted.ProofConfigHash, image.Schedule.VersionAt(first.StartExecutionTime), first.DACodecVersion}
+		// Copy the authenticated scope without retaining a finalized reference.
+		s.retain(nil, program.policy(approve))
+		settlements[i].safe = PenaltyRange{image, s.finalized}
+	}
+	return settlements, nil
 }
 
 // Collect publishes a complete evidence directory only after authenticating

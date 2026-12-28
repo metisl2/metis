@@ -199,7 +199,7 @@ impl<'a> SignatureBatchVerifier<'a> {
                 "invalid native signature"
             );
         }
-        let pops = inputs.key_reveal_auth_inputs()?;
+        let pops = inputs.public_reveals()?;
         ensure!(pops.len() == reveals.len(), "incomplete key reveal witness");
         let mut roots: Vec<_> = statements.iter().map(|s| s.tree_hash_root().0).collect();
         for (statement, witness) in pops.iter().zip(reveals) {

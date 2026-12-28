@@ -648,7 +648,7 @@ func TestConcentratedKeyExpiry(t *testing.T) {
 
 func TestPenaltyAccounting(t *testing.T) {
 	for _, tc := range []struct{ bond, rate, want uint64 }{
-		{1001, 0, 0}, {1001, 1, 1}, {1001, 50, 6}, {1001, 10000, 1001},
+		{1001, 0, 0}, {1001, 1, 1}, {1001, 50, 6}, {1001, 10000, 1001}, {10_001, 100, 101},
 		{^uint64(0), 50, 92233720368547759},
 	} {
 		s := newKeyRequestState(t)

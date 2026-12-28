@@ -154,6 +154,7 @@ writeFileSync(
 // Pin the development verifier independently of all subsequent publications.
 // Only explicitly tagged test binaries can read this deployment approval.
 const approval = stringifyProtocolJSON({
+  ProveInvalidPayload: true,
   Route: identity,
   ProtocolVersion: config.initialProtocolVersion,
   HistoryVersion: config.historyVersion,

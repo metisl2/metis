@@ -342,3 +342,7 @@ The Archive recovery snapshot stream uses the request sequence `AcceptedID[32] |
 ### Native Source after offline recovery
 
 At the next online UPDATE require native History against the actual parent Published, including a retry of the last CL-only candidate. A recovered preimage or proof of a previous height cannot satisfy this request. Preserve record, public-key and fragment service independently. No wire format changes are required.
+
+### Availability of complete replay
+
+Serve complete unsigned F on history/replay-records and check the transmitted hash over F. Report FirstReplay as the longest contiguous suffix ending at the requested view, or zero when the endpoint lacks F. Omit references outside the available suffix. Check raw signature availability independently. Keep native candidate preimages after retiring signatures or execution Witnesses.

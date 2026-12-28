@@ -102,7 +102,7 @@ func TestSettledAnchorCarriers(t *testing.T) {
 			for _, entry := range rows {
 				height++
 				control, err := n.Records().InstalledReplay(height)
-				if err != nil || !entry.EqualInputs(&control) || height > 5 || control.Header.Kind != []uint8{1, 2, 3, 1, 3}[height-1] {
+				if err != nil || !entry.EqualPublic(&control) || height > 5 || control.Header.Kind != []uint8{1, 2, 3, 1, 3}[height-1] {
 					t.Fatal("wrong height or result", height, err)
 				}
 				plan := control.BuildContext().PublicationPlan

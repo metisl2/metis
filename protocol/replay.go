@@ -11,6 +11,7 @@ var ErrKeyRevealFaultLocator = errors.New("predicate 3 requires exactly one vali
 
 // ReplayRecord contains the source inputs shared by Raw and Proven Replay.
 type ReplayRecord struct {
+	invalidTail   []byte
 	ResultBody    `ssz-type:"custom"`
 	OriginalInput []byte `ssz-max:"8388608"`
 	Header        ResultHeader
@@ -69,7 +70,7 @@ func (r *ReplayRecord) EqualInputs(other *ReplayRecord) bool {
 	default:
 		return false
 	}
-	return bytes.Equal(r.OriginalInput, other.OriginalInput)
+	return r.PublicOnly() == other.PublicOnly() && bytes.Equal(r.invalidTail, other.invalidTail) && bytes.Equal(r.OriginalInput, other.OriginalInput)
 }
 
 type ReplayBid struct {

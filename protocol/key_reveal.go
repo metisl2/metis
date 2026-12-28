@@ -109,6 +109,7 @@ const (
 	InvalidKeyRevealPredicate          uint8 = 3
 	InvalidTransactionCountPredicate   uint8 = 4
 	InvalidExecutionBlockSizePredicate uint8 = 5
+	InvalidTransactionPredicate        uint8 = 6
 )
 
 func (l KeyRevealFaultLocator) Valid() bool {

@@ -152,6 +152,19 @@ For [bridge reconciliation](bridge-executor.md#verify-bridge-solvency-at-a-histo
 
 The node accepts records starting at the height after the anchor. If installation is interrupted, restart with the same directory. You can import with either history mode. In archive mode the node retains history from the imported checkpoint onward. Query an Archive with the required coverage for earlier history. [M5.3.10 Acceptance Evidence](../plans/m5.md#archive-replay-and-settlement-tags)
 
+## Restore a native candidate
+
+Finalized recovery with approved proof coverage can install public INVALID_PAYLOAD records without the original candidate. To restore native service, stop the node, fetch the signed `H.ssz` and execution `H.witness.rlp` from a retained native history, and use the same approved network. For an UPDATE whose native Source has been pruned, first run [history restore-source](#native-l1-history-retention) for H. Candidate repair needs a recoverable parent at H−1. If state rotation has already removed that parent ledger, restore an independent node from Genesis or a snapshot at or before H−1 and replay through H before repairing its native record.
+
+```sh
+metis-node history restore-candidate --network "$SOURCE" --datadir "$DATADIR" \
+  --height "$H" --records "$RECORDS"
+```
+
+The command checks the installed record and replays the penalty against the authenticated parent before storing the original and witness. It preserves the installed Head and signature retention progress. After restart check `metis_getReplayRecord` at H. The peer range `FirstRecord` describes installed records. `FirstReplay` is the start of the continuous full unsigned suffix ending at the requested Head, or zero if that Head lacks its original. For example, after importing H3–H5 with only H4 complete, the H5 suffix starts at zero. Restoring H5 extends coverage to H4 and restoring H3 extends it to H3. A view ending at H4 can already serve H4. A peer with complete records at H4–H5 can advertise evidence covering H4–H5. Evidence covering H3–H5 becomes visible when H3 is restored. Check raw signature availability separately.
+
+Check execution witness availability separately. For predicates 2, 3, 5 and 6 the public transition alone cannot serve a native witness. Use an Archive with the complete witness or restore the candidate and retry. Predicates 1 and 4 need no private execution or reveal reads. Repeating a verified restore replaces the entire witness, including the segment index and the candidate opening where applicable.
+
 ## History Retention
 
 Nodes store execution state in a Path MPT. Rebuild old-format data directories from authenticated history. A Full node can also import an authenticated dual-root snapshot into a new directory.
@@ -208,7 +221,7 @@ A custodian that needs this node's signed records reserves the range through the
 
 Keep the default `History.HistoryWitness = 0` until the [production release gates](../release.md#release-gates) pass for your deployment. Zero disables automatic removal, including on existing nodes with the field omitted. Archive mode requires zero and preserves installed native proofs. A Full node can reclaim those proofs while retaining the corresponding Anchor bytes, public keys and replay records.
 
-1. Configure Settlement observation and both [independent DA mounts](#finalized-signature-retention). Each mount must independently restore the full prefix. Include native proofs under `history/` for every legacy range that requires them. A recognized native-only range retains its local proofs. Missing or unapproved evidence blocks maintenance.
+1. Configure Settlement observation and both [independent DA mounts](#finalized-signature-retention). Each mount must independently restore the full prefix. Include native UPDATE proofs under `history/` for every range that requires them. When a historical State program lacks penalty approval, supply its signed `H.ssz` and execution `H.witness.rlp` under each mount’s `native/` for every affected INVALID_PAYLOAD. A recognized native-only range retains its local proofs. Missing or unapproved evidence blocks maintenance.
 2. For an Observer or Gateway, configure two distinct authorized Archive peers. Verify that they can serve every native UPDATE including unpublished CL-only candidates. Maintain this service after reclamation. Hidden Validator and Sequencer nodes use controlled copies at `native/` under **each** mount. Supply `H.ssz`, `H.witness.rlp` and, on every UPDATE, `H.history.json`. Match the Validator's original retained signed bytes. Keep the exclusive signer journal and all pending duties intact. Hidden nodes continue using their authorized Gateway paths.
 3. Set `History.Mode` to `full`. For initial standalone startup add `--history.l1-witness W`. For an existing stopped Observer edit `History.HistoryWitness` in `network.json`, check the effective settings with `metis-node config check --datadir "$NODE_DIR"`, then restart. For members edit the same field in the member launch configuration. Signing members keep complete CL and EL state. The signature and execution Witness settings remain independent.
 4. Choose W in consensus heights, counting CL-only results. At H105, W=3 allows a whole Accepted-finalized range ending at H102 and defers one ending at H103. Decreasing W requires all checks again. Raising W or setting zero only changes future removal. It leaves earlier progress and released data unchanged.

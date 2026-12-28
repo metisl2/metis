@@ -4,12 +4,14 @@ work=$1
 export METIS_DA_BIN="$PWD/$work/metis-da"
 export METIS_CHECK_ARCHIVE_GATE=1
 route="$work/route.json"
-if [[ ${2:-} == history-programs ]]; then
+if [[ ${2:-} == history-programs || ${2:-} == penalty-programs ]]; then
   node tools/da/history-programs.mjs "$work" install
   export METIS_RECOVERY_APPROVAL="$PWD/$work/history-approval.json"
 fi
 for name in first next; do
-  through=2; if [[ "$name" == next ]]; then through=5; fi
+  through=2
+  if [[ ${2:-} == penalty-programs ]]; then through=3; fi
+  if [[ "$name" == next ]]; then through=5; fi
   if [[ ${2:-} != snapshot || $name == first ]]; then
     bash tools/da/prepare-range.sh "$work" "$name" "$through"
   fi
@@ -31,7 +33,7 @@ for name in first next; do
   if [[ ${2:-} == safe && $name == next ]]; then
     source tools/da/archive-fixture.sh "$work"
   fi
-  if [[ ${2:-} == history-programs && $name == first ]]; then
+  if [[ ( ${2:-} == history-programs || ${2:-} == penalty-programs ) && $name == first ]]; then
     node tools/da/accept-local.mjs "$work" first --proof-config-hash "$(jq -er .NativeProofConfigHash "$METIS_RECOVERY_APPROVAL")"
     node tools/da/history-programs.mjs "$work" retire
   else
@@ -54,7 +56,8 @@ done
 if [[ ${2:-} == safe ]]; then
   (export METIS_SAFE_REPLAY_RUN="$PWD/$work"
    cd cmd/metis-node
-   "$METIS_SAFE_REPLAY_RUN/safe.test" -test.v -test.run '^TestSafeDAReplayOnEthereum$')
+   "$METIS_SAFE_REPLAY_RUN/safe.test" -test.v -test.run '^TestSafeDAReplayOnEthereum$'
+   METIS_UNAPPROVED_SAFE=1 "$METIS_SAFE_REPLAY_RUN/unapproved.test" -test.v -test.run '^TestSafeDAReplayOnEthereum$')
 fi
 accepted=$(jq -er .acceptedID "$work/next.accepted.json")
 node tools/genesis/register-checkpoint.mjs "$work" consume-accepted "$accepted"
@@ -70,6 +73,10 @@ nonce=$(cast nonce "$registrar" --rpc-url "$el")
 node tools/genesis/register-checkpoint.mjs "$work" consume-accepted "$accepted"
 test "$(cast nonce "$registrar" --rpc-url "$el")" = "$nonce"
 node tools/da/accepted-evidence.mjs "$work"
+if [[ ${2:-} == penalty-programs ]]; then
+  bash tools/da/penalty-programs.sh "$work"
+  exit
+fi
 if [[ ${2:-} == history-programs ]]; then
   bash tools/da/replay-finalized.sh "$work" next "$work/recovered" --history "$work/history" > "$work/recovered.json"
   jq -e --arg id "$accepted" --slurpfile expected "$work/head.json" '.TargetAcceptedID==$id and .CommonHead==$expected[0] and .VerifiedThrough==5 and .Gap==null' "$work/recovered.json" >/dev/null
@@ -103,9 +110,10 @@ test "$(cast to-check-sum-address "$sender")" = "$payer"
 jq -e '.pending==[] and .alerts==[] and .nonce>=2' "$work/window/registration-status.json" >/dev/null
 
 checks=TestFinalizedArchiveMaintenance
+if [[ ${2:-} == safe ]]; then checks+='|TestInvalidCandidateRelease'; fi
 if [[ ${2:-} == safe || ${2:-} == snapshot ]]; then
   METIS_SETTLED_ANCHORS="$PWD/$work" METIS_RETENTION_FIXTURE="$PWD/$work" \
-    go test -v -count=1 ./node -run '^Test(SettledAnchorCarriers|BoundOfflineSignaturePrune)$'
+    go test -tags metis_dev_recovery -v -count=1 ./node -run '^Test(SettledAnchorCarriers|BoundOfflineSignaturePrune)$'
   checks+='|TestRecoveredPublicationPrefix|TestRecoveredSigningHistory|TestOfflineReplayNeedsFinality|TestRecoveredInheritEndpoint|TestRecoveredHistoryBoundary|TestRecoveredFinalityHalt|TestRecoveredFinalitySuffix'
   checks+='|TestArchiveFinalityHalt|TestValidatorArchiveSignedConflict'
 fi

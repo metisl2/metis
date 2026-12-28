@@ -100,14 +100,25 @@ contract BatchManifestTest is GroupVectors {
         assertEq(batchId(m), expected);
         bytes32[] memory hashes = vm.parseJsonBytes32Array(json, ".BlobVersionedHashes");
         assertEq(blobRoot(hashes), m.blobHashesRoot);
-        (hashes[0], hashes[1]) = (hashes[1], hashes[0]);
-        m.blobHashesRoot = blobRoot(hashes);
-        assertNotEq(batchId(m), expected);
+        assertEq(hashes.length, 1);
         BatchManifest memory reframed = readManifest(json, ".ReframedManifest");
         assertEq(blobRoot(vm.parseJsonBytes32Array(json, ".ReframedBlobVersionedHashes")), reframed.blobHashesRoot);
         assertEq(reframed.replayCommitment, m.replayCommitment);
         assertEq(batchId(reframed), vm.parseJsonBytes32(json, ".ReframedBatch"));
         assertNotEq(batchId(reframed), expected);
+    }
+
+    function testNormalGroupOrder() public view {
+        string memory json = vm.readFile("../spec/testvectors/da/normal-record-blobs.json");
+        BatchManifest memory m = readManifest(json, ".Manifest");
+        bytes32 expected = vm.parseJsonBytes32(json, ".Batch");
+        assertEq(batchId(m), expected);
+        bytes32[] memory hashes = vm.parseJsonBytes32Array(json, ".BlobVersionedHashes");
+        assertEq(hashes.length, 9);
+        assertEq(blobRoot(hashes), m.blobHashesRoot);
+        (hashes[0], hashes[6]) = (hashes[6], hashes[0]);
+        m.blobHashesRoot = blobRoot(hashes);
+        assertNotEq(batchId(m), expected);
     }
 
     function checkProof(bytes32 root, uint256 total, uint256 g, bytes32 leaf, bytes32[] calldata proof) external pure {

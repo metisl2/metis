@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sync/atomic"
@@ -273,5 +274,102 @@ func TestRecoveredHistoryBoundary(t *testing.T) {
 	}
 	if has, err := s.node.History().HasNativeSource(2); err != nil || has {
 		t.Fatal("a shared proof silently authorized a different height", err)
+	}
+}
+
+// TestSnapshotNativeSuffix uses an H2 snapshot with a public-only suffix.
+// Consume announcements and transport chunks from a second libp2p host.
+func TestSnapshotNativeSuffix(t *testing.T) {
+	run := os.Getenv("METIS_SNAPSHOT_RUN")
+	if run == "" {
+		t.Skip("requires snapshot-check.sh")
+	}
+	work := filepath.Dir(run)
+	network := filepath.Join(work, "source")
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctx := t.Context()
+	dir := t.TempDir()
+	check(os.CopyFS(dir, os.DirFS(filepath.Join(run, "da-recovered"))))
+	server := serviceAtDataDir(t, dir, network, HistoryArchive)
+	client := serviceAtGenesis(t, network, "")
+	server.handlers(ctx, true)
+	check(client.host.Connect(ctx, peer.AddrInfo{ID: server.host.ID(), Addrs: server.host.Addrs()}))
+	records := server.node.Records()
+	if records.FirstRecord() != 3 {
+		t.Fatal("snapshot record boundary")
+	}
+	for _, h := range []uint64{1, 2} {
+		if _, err := records.InstalledReplay(h); err == nil {
+			t.Fatal("historical replay before snapshot", h)
+		}
+	}
+	root, err := os.OpenRoot(filepath.Join(work, "history"))
+	check(err)
+	defer func() { check(root.Close()) }()
+	verify := func(end, first uint64) {
+		t.Helper()
+		id, err := records.BlockIDAt(end)
+		check(err)
+		for h := uint64(3); h <= end; h++ {
+			q := p2p.AvailabilityRequest{Height: h, ViewHeight: end, ViewBlockID: id}
+			page, err := client.host.HistoryAvailability(ctx, server.host.ID(), q)
+			check(err)
+			if page.FirstReplay != first || page.HasRawSignatures {
+				t.Fatalf("H%d view H%d start %d want %d", h, end, page.FirstReplay, first)
+			}
+			if first == 0 || h < first {
+				if page.Record != (p2p.ReplayRecordRequest{}) || page.SignatureRange != (protocol.HistoryEvidenceRange{}) || page.FinalizedRange != (protocol.HistoryEvidenceRange{}) {
+					t.Fatal("announced missing material", h)
+				}
+				continue
+			}
+			got, err := client.host.FetchReplayRecord(ctx, server.host.ID(), page.Record)
+			check(err)
+			bundle, err := storage.ReadReplayBundle(root, h)
+			check(err)
+			signed, err := protocol.DecodeRecord(bundle.Record)
+			check(err)
+			expected, err := signed.ReplayInputs()
+			check(err)
+			if !got.EqualInputs(&expected) || got.PublicOnly() {
+				t.Fatal("native bytes", h)
+			}
+		}
+		t.Logf("view H%d FirstReplay=%d", end, first)
+	}
+	verify(5, 0)
+	verify(4, 4)
+	for _, h := range []uint64{3, 4} {
+		proof, err := jsonfile.Read[l1source.History](filepath.Join(work, "history", fmt.Sprintf("%d.history.json", h)))
+		check(err)
+		check(server.node.RestoreHistoryCoverage(h, &proof))
+	}
+	if _, _, err := server.node.ExportReplayPart(5, 0); !errors.Is(err, protocol.ErrMissingCandidate) {
+		t.Fatal("served H5 without its private execution witness", err)
+	}
+	// H3 has a bad SSZ envelope. Its native verification reads no private
+	// execution state and the independent UPDATE proof was restored above.
+	if _, _, err := server.node.ExportReplayPart(3, 0); err != nil {
+		t.Fatal("lost H3 witness", err)
+	}
+	for _, h := range []uint64{5, 3} {
+		bundle, err := storage.ReadReplayBundle(root, h)
+		check(err)
+		damaged := bundle
+		damaged.Witness = bundle.Witness[:len(bundle.Witness)-1]
+		if err := server.node.RestoreCandidate(ctx, h, damaged); err == nil {
+			t.Fatal("truncated witness", h)
+		}
+		check(server.node.RestoreCandidate(ctx, h, bundle))
+		if h == 5 {
+			verify(5, 4)
+		} else {
+			verify(5, 3)
+		}
 	}
 }

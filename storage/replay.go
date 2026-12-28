@@ -31,15 +31,27 @@ func LoadReplay(db ethdb.KeyValueReader, height uint64) (*protocol.ReplayRecord,
 		return nil, common.Hash{}, err
 	}
 	var replay protocol.ReplayRecord
-	if err := protocol.UnmarshalSSZ(&replay, raw); err != nil {
+	if err := replay.UnmarshalPublicSSZ(raw); err != nil {
 		return nil, common.Hash{}, err
 	}
 	if err := replay.CheckIdentity(height); err != nil {
 		return nil, common.Hash{}, err
 	}
-	canonical, err := protocol.MarshalSSZ(&replay)
-	if err != nil || !bytes.Equal(canonical, raw) {
-		return nil, common.Hash{}, errors.New("noncanonical stored replay")
+	if replay.PublicOnly() {
+		missing, err := db.Has(MissingCandidateKey(height))
+		if err != nil {
+			return nil, common.Hash{}, err
+		}
+		if !missing {
+			original, err := db.Get(InvalidCandidateKey(height))
+			if err != nil {
+				return nil, common.Hash{}, err
+			}
+			replay, err = replay.WithCandidate(original)
+			if err != nil {
+				return nil, common.Hash{}, err
+			}
+		}
 	}
 	return &replay, hash, nil
 }
@@ -68,13 +80,25 @@ func storeCanonicalReplay(rows ethdb.KeyValueWriter, replay *protocol.ReplayReco
 	if err := replay.CheckIdentity(height); err != nil {
 		return common.Hash{}, err
 	}
-	raw, err := protocol.MarshalSSZ(replay)
+	raw, err := replay.PublicSSZ()
 	if err != nil {
 		return common.Hash{}, err
 	}
 	hash, err := protocol.ReplayRecordHash(height, raw)
 	if err != nil {
 		return common.Hash{}, err
+	}
+	if replay.PublicOnly() {
+		if err := rows.Put(MissingCandidateKey(height), []byte{1}); err != nil {
+			return common.Hash{}, err
+		}
+	} else if protocol.CommitResult(replay.Header.Kind) == protocol.InvalidPayload {
+		if err := rows.Put(InvalidCandidateKey(height), replay.OriginalInput); err != nil {
+			return common.Hash{}, err
+		}
+		if err := rows.Delete(MissingCandidateKey(height)); err != nil {
+			return common.Hash{}, err
+		}
 	}
 	if err = rows.Put(ReplayKey(height), raw); err != nil {
 		return common.Hash{}, err

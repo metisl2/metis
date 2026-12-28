@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -209,6 +210,11 @@ func exportBatches(ctx context.Context, n *metisnode.Node, a *da.Archive, prepar
 			return nil, nil, err
 		}
 		openings[i] = opening
+		if transitions != nil {
+			if err := attachPreparedCandidates(a, p.ID, records); err != nil {
+				return nil, nil, err
+			}
+		}
 		current, err := rangeFacts(ctx, n, records, transitions)
 		if err != nil {
 			return nil, nil, err
@@ -224,6 +230,24 @@ func exportBatches(ctx context.Context, n *metisnode.Node, a *da.Archive, prepar
 	}
 	facts, err := prover.CanonicalFacts(facts)
 	return facts, openings, err
+}
+
+// Private State exports use only the originals frozen under this BatchID.
+func attachPreparedCandidates(a *da.Archive, id common.Hash, records []protocol.ReplayRecord) error {
+	for j, r := range records {
+		if !r.PublicOnly() {
+			continue
+		}
+		original, err := a.PreparedInput(id, r.Header.Height, da.InvalidCandidateInput)
+		if err != nil {
+			return fmt.Errorf("batch %s invalid candidate H%d: %w", id, r.Header.Height, err)
+		}
+		records[j], err = r.WithCandidate(original)
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // Process a single Batch at a time. Recovery recomputes each full Blob's KZG
@@ -262,7 +286,7 @@ func rangeFacts(ctx context.Context, n *metisnode.Node, records []protocol.Repla
 			if err != nil {
 				return nil, err
 			}
-			if !inputs.EqualInputs(decoded) {
+			if !inputs.EqualPublic(decoded) {
 				return nil, errors.New("replay inputs differ from installed history")
 			}
 		}

@@ -24,7 +24,7 @@ func Safe(ctx context.Context, image *genesis.Image, history string, settlements
 	}
 	defer func() { err = errors.Join(err, stage.close()) }()
 	for _, settlement := range settlements {
-		if _, gap := settled.Restore(ctx, image, stage.node, history, settlement, nil, sources.reader(ctx, image.SourceAuthority())); gap != nil {
+		if _, gap := settled.Restore(ctx, image, stage.node, history, "", settlement, nil, sources.reader(ctx, image.SourceAuthority())); gap != nil {
 			return protocol.Head{}, gap
 		}
 	}

@@ -243,7 +243,14 @@ func (n *workingState) checkCheckpointInputs(stored installedReplay, published c
 	if err := storage.CheckInstalledReplay(n.cl, stored.record); err != nil {
 		return err
 	}
-	if _, err := stored.record.CheckPayload(); err != nil {
+	if stored.record.PublicOnly() {
+		if !stored.penalties.Covers(n.image, stored.record) {
+			return protocol.ErrMissingCandidate
+		}
+		if err := stored.record.CheckInvalidProjection(protocol.MinTransactions); err != nil {
+			return err
+		}
+	} else if _, err := stored.record.CheckPayload(); err != nil {
 		return err
 	}
 	if err := stored.checkSourceInput(n.image, n.cl, published); err != nil {

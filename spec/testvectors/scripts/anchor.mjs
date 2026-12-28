@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { fileURLToPath } from "node:url";
-import { compact, none, stream, unsignedRows } from "./compact.mjs";
+import { publicRecord, compact, none, stream, unsignedRows } from "./compact.mjs";
 import { emit, keccak, pair, uintLE } from "./reference.mjs";
 
 const archive = fileURLToPath(new URL("../source-history.tar.gz", import.meta.url));
@@ -68,10 +68,11 @@ const anchors = [
 assert.equal(anchors[0].ssz, leaf.Value);
 assert.equal(anchors[0].root, leaf.ValueRoot);
 assert.deepEqual(anchors[1], anchor(json("1.alternate.history").Evidence));
-const rows = [1, 2, 3, 4, 5].map((height) => {
+const full = [1, 2, 3, 4, 5].map((height) => {
   const signed = read(height + ".ssz");
   return signed.subarray(signed.readUInt32LE(), signed.readUInt32LE(4));
 });
+const rows = full.map(publicRecord);
 const records = rows.map((r, i) => {
   const part = (a, b) => r.subarray(a, b);
   const fields = (...offsets) => offsets.slice(1).map((end, j) => part(offsets[j], end));
@@ -145,7 +146,7 @@ function batch(start, end, cuts) {
     const input = row.anchorBytes ? bytes(anchors[i ? 2 : 1].ssz) : Buffer.alloc(0);
     parts.push(Buffer.concat([uintLE(c.length, 4), c, input]));
     q += 4 + c.length + input.length;
-    expanded += 4 + rows[i].length + input.length;
+    expanded += 4 + full[i].length + input.length;
     replay = hash(domain("METIS_REPLAY_STEP_V1"), replay, bytes(row.recordHash));
     auth = hash(auth, be(h, 8), Buffer.of(row.auth.length), ...row.auth.map(bytes));
     if (h === end || cuts[i] !== "0") {
@@ -183,9 +184,9 @@ const layouts = Array.from({ length: 81 }, (_, k) => {
   return { cuts, batches };
 });
 for (const [cuts, q, length] of [
-  ["0000", 1988401, 1988423],
-  ["0010", 1988585, 1988629],
-  ["1111", 1989073, 1989183],
+  ["0000", 2865, 2887],
+  ["0010", 3049, 3093],
+  ["1111", 3537, 3647],
 ]) {
   const [{ L, Q, R }] = layouts[parseInt(cuts, 3)].batches;
   assert.deepEqual([Q, R, L], [q, 1990966, length]);

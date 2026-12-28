@@ -71,7 +71,7 @@ fn compact_projection_and_limits() -> anyhow::Result<()> {
             Ok(())
         },
     )?;
-    assert_eq!(i, 24);
+    assert_eq!(i, 25);
     let repeated = &v["repeatedKey"];
     let mut roots = vec![];
     let stream = bytes(&repeated["stream"]);
@@ -166,7 +166,7 @@ fn compact_projection_and_limits() -> anyhow::Result<()> {
         let limit = case["limit"].as_u64().unwrap();
         row[81..89].copy_from_slice(&limit.to_le_bytes());
         let len = case["length"].as_u64().unwrap() as usize;
-        row.resize(row.len() + len, tails["fill"].as_u64().unwrap() as u8);
+        row[209..217].copy_from_slice(&(len as u64).to_le_bytes());
         let stream = uncompressed_stream(&[a.clone(), row]);
         let mut calls = 0;
         let result = visit_proven_stream(&stream, synthetic, usize::MAX, |_, _| {
@@ -178,7 +178,7 @@ fn compact_projection_and_limits() -> anyhow::Result<()> {
             result?;
         } else {
             let expected = if len as u64 > limit {
-                "oversized compact tail"
+                "invalid candidate descriptor"
             } else {
                 "invalid compact context"
             };
@@ -234,6 +234,29 @@ fn compact_projection_and_limits() -> anyhow::Result<()> {
         assert_eq!(err.to_string(), expected, "{case}");
     }
     assert_eq!(locator_visits, [0; 3]);
+    // Consecutive NO_REVEALs at H6 and H7: validate both descriptors
+    // before delivery, but charge only two 804-byte records and framing.
+    for length in [0u64, 1, 8 << 20, (8 << 20) + 1, u64::MAX] {
+        let mut second = rows[6].clone();
+        second[81..89].copy_from_slice(&(8u64 << 20).to_le_bytes());
+        second[209..217].copy_from_slice(&length.to_le_bytes());
+        let stream = uncompressed_stream(&[first[5].clone(), second]);
+        let mut calls = 0;
+        let result = visit_proven_stream(&stream, synthetic, 8 + 2 * (4 + 804), |_, _| {
+            calls += 1;
+            Ok(())
+        });
+        if length == 1 || length == 8 << 20 {
+            result?;
+            assert_eq!(calls, 2);
+        } else {
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                "invalid candidate descriptor"
+            );
+            assert_eq!(calls, 0);
+        }
+    }
     for case in v["failures"].as_array().unwrap() {
         let name = case[0].as_str().unwrap();
         let mut stream = bytes(&v[name]);
@@ -272,8 +295,8 @@ fn compact_projection_and_limits() -> anyhow::Result<()> {
         let mut b = bytes(&matrix[9]["next"]);
         a[265..273].copy_from_slice(&(8u64 << 20).to_le_bytes());
         b[81..89].copy_from_slice(&(8u64 << 20).to_le_bytes());
-        a.resize(a.len() + first_len, 0);
-        b.resize(b.len() + second_len, 0);
+        a[393..401].copy_from_slice(&(first_len as u64).to_le_bytes());
+        b[209..217].copy_from_slice(&(second_len as u64).to_le_bytes());
         [a, b]
     };
     // Isolate the expanded Segment budget with individually admissible tails.
@@ -305,7 +328,7 @@ fn compact_projection_and_limits() -> anyhow::Result<()> {
         synthetic,
         usize::MAX,
         |r, _| {
-            lengths.push(r.ssz_bytes_len() + 4);
+            lengths.push(r.expanded_size()? + 4);
             Ok(())
         },
     )?;
@@ -320,7 +343,7 @@ fn compact_projection_and_limits() -> anyhow::Result<()> {
         )
         .unwrap_err()
         .to_string(),
-        "oversized compact tail"
+        "invalid commitment list"
     );
     Ok(())
 }
@@ -422,7 +445,11 @@ fn state_shard_carrier() -> anyhow::Result<()> {
         starts.push(stream.len());
         let wire = hex::decode(step["Record"].as_str().unwrap())?;
         let row = project(
-            &wire[16..u32::from_le_bytes(wire[4..8].try_into()?) as usize],
+            &wire[16..if wire[48] == 3 {
+                16 + 804
+            } else {
+                u32::from_le_bytes(wire[4..8].try_into()?) as usize
+            }],
             None,
         );
         stream.extend(0u16.to_le_bytes());
@@ -438,7 +465,9 @@ fn state_shard_carrier() -> anyhow::Result<()> {
         .chunks(CAPACITY)
         .map(common::pack_blob)
         .collect::<Vec<_>>();
-    assert_eq!(blobs.len(), 16);
+    assert_eq!((blobs.len(), stream.len()), (8, 939347));
+    let mut swapped = blobs.clone();
+    swapped.swap(0, 1);
     let hashes = blobs
         .iter()
         .map(metis_da_blob::blob_versioned_hash)
@@ -450,6 +479,17 @@ fn state_shard_carrier() -> anyhow::Result<()> {
     manifest.bind_replay(manifest.id(), (&hashes, &blobs), proof, usize::MAX, |_| {
         Ok(())
     })?;
+    assert!(
+        manifest
+            .bind_replay(
+                manifest.id(),
+                (&hashes, &swapped),
+                proof,
+                usize::MAX,
+                |_| Ok(())
+            )
+            .is_err()
+    );
     // Drop H2 or swap H2/H3. All openings are legal Segment starts.
     for omit in [true, false] {
         let mut edited = stream[..starts[1]].to_vec();
@@ -668,8 +708,8 @@ fn maximum_signed_record_matches_geth_blobs() -> anyhow::Result<()> {
             }
         }
         let mut inputs = signed.replay;
-        let ssz = inputs.as_ssz_bytes();
-        raw_bytes += 4 + ssz.len();
+        let ssz = inputs.public_projection()?.as_ssz_bytes();
+        raw_bytes += 4 + inputs.ssz_bytes_len();
         let record = project(&ssz, None);
         let next = project(&ssz, prior);
         prior = Some(inputs.header.kind);
@@ -685,7 +725,7 @@ fn maximum_signed_record_matches_geth_blobs() -> anyhow::Result<()> {
             // Keep the payload and parent chain valid through the final record.
             inputs.header.consensus_root[0] ^= 1;
             changed_terminal.clone_from(&stream);
-            changed_terminal.extend(project(&inputs.as_ssz_bytes(), None));
+            changed_terminal.extend(project(&inputs.public_projection()?.as_ssz_bytes(), None));
             inputs.header.consensus_root[0] ^= 1;
             let at = inputs.original_input.len() / 2;
             inputs.original_input[at] ^= 1;
@@ -874,7 +914,7 @@ fn maximum_signed_record_matches_geth_blobs() -> anyhow::Result<()> {
         |_| Ok(()),
     )?;
     let mut changed_bytes = stream.clone();
-    changed_bytes[stream.len() / 2] ^= 1;
+    changed_bytes[dictionary_start - 26] ^= 1;
     let tampered = pack(&changed_bytes);
     let err = manifest
         .bind_replay(id, (&hashes, &tampered), proof, expanded_bytes, |_| {
@@ -914,13 +954,7 @@ fn maximum_signed_record_matches_geth_blobs() -> anyhow::Result<()> {
             .unwrap_err();
         assert_eq!(err.to_string(), reason);
     }
-    let mut swapped = blobs.clone();
-    swapped.swap(0, 1);
-    assert!(
-        manifest
-            .bind_replay(id, (&hashes, &swapped), proof, expanded_bytes, |_| Ok(()))
-            .is_err()
-    );
+    assert_eq!((blobs.len(), stream.len()), (1, 40746));
     assert!(
         manifest
             .bind_replay(
@@ -955,7 +989,7 @@ fn maximum_signed_record_matches_geth_blobs() -> anyhow::Result<()> {
             "parent" => changed.parent_block_id = B256::ZERO,
             _ => {
                 let mut reordered = hashes.clone();
-                reordered.swap(0, 1);
+                reordered[0] = B256::ZERO;
                 changed.blob_hashes_root = metis_da_blob::manifest::blob_hash_root(&reordered);
             }
         }
@@ -980,8 +1014,6 @@ fn maximum_signed_record_matches_geth_blobs() -> anyhow::Result<()> {
 #[test]
 fn expanded_batch_limit_across_segments() -> anyhow::Result<()> {
     use metis_da_blob::manifest::visit_proven_stream;
-    use ssz::Encode;
-
     let exact = include_bytes!("../../../spec/testvectors/da/segment/expanded-limit.bin");
     let overflow = include_bytes!("../../../spec/testvectors/da/segment/expanded-overflow.bin");
     // Account independently for both outer words and each record's length.
@@ -992,7 +1024,7 @@ fn expanded_batch_limit_across_segments() -> anyhow::Result<()> {
         alloy_primitives::B256::ZERO,
         usize::MAX,
         |record, _| {
-            expanded += 4 + record.ssz_bytes_len();
+            expanded += 4 + record.expanded_size()?;
             heights += 1;
             Ok(())
         },
@@ -1326,5 +1358,34 @@ fn proven_replay_stream_rejects_authentication_suffix_and_over_budget() -> anyho
     })
     .unwrap_err();
     assert_eq!(err.to_string(), "batch raw byte budget exceeded");
+    Ok(())
+}
+
+#[test]
+fn minimum_invalid_original() -> anyhow::Result<()> {
+    use metis_protocol::{key_reveal::KeyRevealFaultLocator, normal::invalid_extent};
+    let v: serde_json::Value =
+        serde_json::from_str(include_str!("../../../spec/testvectors/da/compact.json"))?;
+    let cases = v["invalidExtents"].as_array().unwrap();
+    assert_eq!(cases.len(), 27);
+    for c in cases {
+        let id = serde_json::from_value(c["predicate"].clone())?;
+        let minimum = c["minimum"].as_u64().unwrap();
+        let tail: usize = serde_json::from_value(c["tail"].clone())?;
+        let limit = c["limit"].as_u64().unwrap();
+        let fault = (id == 3).then_some(KeyRevealFaultLocator {
+            index: serde_json::from_value(c["index"].clone())?,
+            stage: serde_json::from_value(c["stage"].clone())?,
+        });
+        let check = |n, t| invalid_extent(id, fault.as_ref(), n, t, limit);
+        check(minimum, tail)?;
+        assert!(check(minimum - 1, tail).is_err());
+        assert!(check(minimum, tail + 1).is_err());
+        assert!(check(minimum, tail + 74).is_err());
+        if id == 3 && tail != 0 {
+            assert!(check(minimum, tail - 74).is_err());
+        }
+    }
+    assert!(invalid_extent(4, None, 8388608, 0, 65536).is_err());
     Ok(())
 }

@@ -5,6 +5,7 @@ import (
 	"errors"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core/stateless"
 	"github.com/ethereum/go-ethereum/core/types"
 
 	"github.com/metisl2/metis/execution"
@@ -68,23 +69,30 @@ func (round Round) Verify(ctx context.Context, r *protocol.Record) (SignedResult
 // ReplayConditional applies the deterministic relation. A successor by itself
 // supplies no authorization. Publication needs independent range evidence.
 func (round Round) ReplayConditional(ctx context.Context, r *protocol.ReplayRecord) (Successor, error) {
+	if r.PublicOnly() {
+		return Successor{}, protocol.ErrMissingCandidate
+	}
+	return round.replay(ctx, r, false)
+}
+
+// ReplayProvenPenalty checks all public constraints on an already authenticated
+// penalty. Its caller must separately establish the Accepted State relation.
+func (round Round) ReplayProvenPenalty(ctx context.Context, r *protocol.ReplayRecord) (Successor, error) {
+	if err := r.CheckInvalidProjection(round.Native.Execution.MaxTransactions); err != nil {
+		return Successor{}, err
+	}
+	return round.replay(ctx, r, true)
+}
+
+func (round Round) replay(ctx context.Context, r *protocol.ReplayRecord, proven bool) (Successor, error) {
+	if err := ctx.Err(); err != nil {
+		return Successor{}, err
+	}
 	if r.Header.Kind == 0 {
 		return Successor{}, errors.New("unsigned draft result kind")
 	}
 	if r.IsValidator() {
-		native, c, err := round.evaluateValidator(ctx, r, (*state.RequestContext).ReplayKeyReveals)
-		if err != nil {
-			return Successor{}, err
-		}
-		root, err := r.BodyRoot()
-		if err != nil {
-			return Successor{}, err
-		}
-		header, err := round.finalizeReplay(r.BuildContext(), 0, r.Header.Kind, native, c, root, r.Header.Time)
-		if err != nil || header != r.Header {
-			return Successor{}, errors.Join(err, errors.New("validator result header differs from replay"))
-		}
-		return round.replayResult(header, native, c)
+		return round.replayValidator(ctx, r)
 	}
 	production, ok := r.Auction()
 	if !ok {
@@ -114,15 +122,29 @@ func (round Round) ReplayConditional(ctx context.Context, r *protocol.ReplayReco
 		return Successor{}, err
 	}
 
-	native, candidate, predicate, computedFault, err := round.evaluateReplay(ctx, r, (*state.RequestContext).ReplayKeyReveals, start, end)
-	if err != nil {
-		return Successor{}, err
-	}
-	if (fault == nil) != (computedFault == nil) || fault != nil && *fault != *computedFault {
-		return Successor{}, protocol.ErrKeyRevealFaultLocator
-	}
-	if predicate != production.Decision.Predicate {
-		return Successor{}, errors.New("result predicate differs from replay")
+	var native state.BidState
+	var candidate *execution.Candidate
+	if proven {
+		if r.Header.Time < start {
+			return Successor{}, errors.New("result before authorized window")
+		}
+		native, err = round.Native.ApplyDiscipline(production.Winner.Bid.SequencerIndex, production.Winner.Bid.Amount, r.Header.Time, protocol.InvalidPayload)
+		if err != nil {
+			return Successor{}, err
+		}
+	} else {
+		var predicate uint8
+		var computedFault *protocol.KeyRevealFaultLocator
+		native, candidate, predicate, computedFault, err = round.evaluateReplay(ctx, r, (*state.RequestContext).ReplayKeyReveals, start, end)
+		if err != nil {
+			return Successor{}, err
+		}
+		if (fault == nil) != (computedFault == nil) || fault != nil && *fault != *computedFault {
+			return Successor{}, protocol.ErrKeyRevealFaultLocator
+		}
+		if predicate != production.Decision.Predicate {
+			return Successor{}, errors.New("result predicate differs from replay")
+		}
 	}
 	root, err := r.BodyRoot()
 	if err != nil {
@@ -133,6 +155,22 @@ func (round Round) ReplayConditional(ctx context.Context, r *protocol.ReplayReco
 		return Successor{}, errors.Join(err, errors.New("result header differs from replay"))
 	}
 	return round.replayResult(header, native, candidate)
+}
+
+func (round Round) replayValidator(ctx context.Context, r *protocol.ReplayRecord) (Successor, error) {
+	native, c, err := round.evaluateValidator(ctx, r, (*state.RequestContext).ReplayKeyReveals)
+	if err != nil {
+		return Successor{}, err
+	}
+	root, err := r.BodyRoot()
+	if err != nil {
+		return Successor{}, err
+	}
+	header, err := round.finalizeReplay(r.BuildContext(), 0, r.Header.Kind, native, c, root, r.Header.Time)
+	if err != nil || header != r.Header {
+		return Successor{}, errors.Join(err, errors.New("validator result header differs from replay"))
+	}
+	return round.replayResult(header, native, c)
 }
 
 func (round Round) replayResult(h protocol.ResultHeader, native state.BidState, c *execution.Candidate) (Successor, error) {
@@ -149,7 +187,11 @@ func (round Round) replayResult(h protocol.ResultHeader, native state.BidState, 
 		effect.block = c
 	case protocol.InvalidPayload:
 		// Only predicates that ran the complete candidate have an opening.
-		effect.opening = c
+		if c != nil && c.Block == nil {
+			effect.prefix = c.Witness
+		} else {
+			effect.opening = c
+		}
 	}
 	head := protocol.Head{H: h.Height, E: e, Time: h.Time, BlockID: common.Hash(id), ConsensusRoot: h.ConsensusRoot, ExecutionHash: h.ExecutionHash, ExecutionRoot: root}
 	return Successor{head, native, effect}, nil
@@ -168,6 +210,14 @@ type Successor struct {
 // opening, and a result that needed no EL execution.
 type ExecutionEffect struct {
 	block, opening *execution.Candidate
+	prefix         *stateless.Witness
+}
+
+func (e ExecutionEffect) Witness() *stateless.Witness {
+	if c := e.Executed(); c != nil {
+		return c.Witness
+	}
+	return e.prefix
 }
 
 func (e ExecutionEffect) Block() *execution.Candidate   { return e.block }
@@ -282,15 +332,7 @@ func (n Round) preExecuteNormal(ctx context.Context, o protocol.BuildContext, bi
 	if err != nil {
 		return nil, err
 	}
-	txs := make(types.Transactions, len(input.Transactions))
-	for i, raw := range input.Transactions {
-		tx := new(types.Transaction)
-		if err := tx.UnmarshalBinary(raw); err != nil {
-			return nil, err
-		}
-		txs[i] = tx
-	}
-	c, executionErr := execution.ExecuteNormal(ctx, n.Chain, parent, n.Candidates, h, txs, frozen)
+	c, executionErr := execution.ExecuteInput(ctx, n.Chain, parent, n.Candidates, h, input.Transactions, frozen)
 	if executionErr != nil {
 		if _, oversized := errors.AsType[*execution.BlockSizeError](executionErr); !oversized || c == nil {
 			return nil, executionErr

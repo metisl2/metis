@@ -57,10 +57,10 @@ type verifiedRange struct {
 	accepted checkpoint.VerifiedAccepted
 	batches  []Batch
 	evidence *Evidence
-	policy   historyPolicy
+	policy   programPolicy
 }
 
-func (s *Settlement) retain(evidence *Evidence, policy historyPolicy) {
+func (s *Settlement) retain(evidence *Evidence, policy programPolicy) {
 	batches := slices.Clone(s.Batches)
 	for i, b := range batches {
 		batches[i].BlobVersionedHashes = slices.Clone(b.BlobVersionedHashes)
@@ -74,8 +74,8 @@ func (s *Settlement) retain(evidence *Evidence, policy historyPolicy) {
 
 // Finalized reports whether the complete finalized publication check succeeded
 // for these exact endpoints and ordered Batch inputs.
-func (s Settlement) Finalized() bool {
-	v := s.finalized
+func (s Settlement) Finalized() bool { return s.matches(s.finalized) }
+func (s Settlement) matches(v *verifiedRange) bool {
 	return v != nil && s.AcceptedID == v.id && s.Accepted == v.accepted && slices.EqualFunc(s.Batches, v.batches, func(a, b Batch) bool {
 		return a.BatchID == b.BatchID && a.Manifest == b.Manifest && slices.Equal(a.BlobVersionedHashes, b.BlobVersionedHashes) && slices.EqualFunc(a.BeaconBlobs, b.BeaconBlobs, slices.Equal[[]BeaconBlobLocation])
 	})
@@ -84,14 +84,14 @@ func (s Settlement) Finalized() bool {
 // NativeOnly distinguishes explicitly approved older programs from unknown
 // ones. Neither authorizes replay without a complete native witness.
 func (s Settlement) NativeOnly() bool {
-	return s.finalized != nil && s.finalized.policy == requireNative && s.Finalized()
+	return s.finalized != nil && s.finalized.policy.history() == requireNative && s.Finalized()
 }
 
 // KnownHistoryPrograms checks the policies of the entire verified prefix
 // used by an archive audit. Only Recovery can authorize omitting a witness.
 func KnownHistoryPrograms(prefix []Settlement) bool {
 	for _, s := range prefix {
-		if !s.Finalized() || s.finalized.policy != requireNative && s.finalized.policy != recoverFromDA {
+		if !s.Finalized() || s.finalized.policy.history() != requireNative && s.finalized.policy.history() != recoverFromDA {
 			return false
 		}
 	}
@@ -114,7 +114,7 @@ func (s Settlement) FinalizedEvidence() (*Evidence, error) {
 // native History. Safe publications and unapproved programs always require it.
 func (s Settlement) Recovery() (*Evidence, error) {
 	e, err := s.FinalizedEvidence()
-	if err != nil || e == nil || s.finalized.policy != recoverFromDA {
+	if err != nil || e == nil || s.finalized.policy.history() != recoverFromDA {
 		return nil, err
 	}
 	return e, nil
@@ -126,6 +126,7 @@ type Interval struct {
 	Accepted  checkpoint.VerifiedAccepted
 	Manifests da.SettledManifests
 	DAHistory bool
+	Penalty   PenaltyRange
 }
 
 func (e *Evidence) Interval(image *genesis.Image, id common.Hash) (Interval, error) {
@@ -140,7 +141,7 @@ func (e *Evidence) Interval(image *genesis.Image, id common.Hash) (Interval, err
 	for i, b := range v.batches {
 		m[i] = b.Manifest
 	}
-	return Interval{v.accepted, m, v.policy == recoverFromDA}, nil
+	return Interval{v.accepted, m, v.policy.history() == recoverFromDA, PenaltyRange{image, v}}, nil
 }
 
 // ForImage reauthenticates a prefix handed to another independently opened
@@ -183,7 +184,7 @@ type historyProgram struct {
 	codec   protocol.DACodecVersion
 }
 
-func (p historyProgram) policy(approve approveProgram) historyPolicy {
+func (p historyProgram) policy(approve approveProgram) programPolicy {
 	if approve == nil {
 		return unknownProgram
 	}
@@ -302,4 +303,38 @@ func (e *Evidence) verify(ctx context.Context, image *genesis.Image, r Route, di
 		}
 	}
 	return settlements, nil
+}
+
+// PenaltyRange is issued only by the publication verifier. A Safe view
+// carries no persistent Evidence and can never replace an UPDATE witness.
+type PenaltyRange struct {
+	image    *genesis.Image
+	verified *verifiedRange
+}
+
+func (s Settlement) Penalties(image *genesis.Image) PenaltyRange {
+	if s.Finalized() && s.finalized.evidence != nil && s.finalized.evidence.image == image {
+		return PenaltyRange{image, s.finalized}
+	}
+	if s.safe.image == image && s.matches(s.safe.verified) {
+		return s.safe
+	}
+	return PenaltyRange{}
+}
+
+// Covers authorizes only the private predicate. The caller authenticates
+// the complete carrier against this exact Manifest before replay, and checks
+// the public transition and Accepted endpoint before publishing the result.
+func (p PenaltyRange) Covers(image *genesis.Image, r *protocol.ReplayRecord) bool {
+	v := p.verified
+	if v == nil || p.image != image || v.policy&proveInvalidPayload == 0 || !r.PublicOnly() || r.Header.NetworkInstanceID != image.NetworkInstanceID() {
+		return false
+	}
+	for _, b := range v.batches {
+		m := b.Manifest
+		if r.Header.Height >= m.StartHeight && r.Header.Height <= m.EndHeight {
+			return r.BuildContext().ProtocolVersion == image.Schedule.VersionAt(m.StartExecutionTime)
+		}
+	}
+	return false
 }

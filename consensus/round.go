@@ -30,6 +30,7 @@ const (
 	InvalidKeyReveal          = protocol.InvalidKeyRevealPredicate
 	InvalidTransactionCount   = protocol.InvalidTransactionCountPredicate
 	InvalidExecutionBlockSize = protocol.InvalidExecutionBlockSizePredicate
+	InvalidTransaction        = protocol.InvalidTransactionPredicate
 )
 
 // Round evaluates one auction against its authenticated parent.
@@ -391,6 +392,9 @@ func (n Round) checkReplayCandidate(ctx context.Context, r *protocol.ReplayRecor
 		return nil, 0, nil, errors.New("key reveal penalty lacks an invalid reveal")
 	}
 	t, err := n.preExecuteNormal(ctx, production.Open.Context(), FixedBid(production.Winner.Bid.SequencerIndex, production.Winner.Bid.Amount), &input, request)
+	if failure, ok := errors.AsType[*execution.AdmissionFailure](err); ok {
+		return &CandidateTransition{Execution: &execution.Candidate{Witness: failure.Witness}}, InvalidTransaction, nil, nil
+	}
 	if _, oversized := errors.AsType[*execution.BlockSizeError](err); oversized && t != nil {
 		return t, InvalidExecutionBlockSize, nil, nil
 	}

@@ -121,7 +121,7 @@ For a refund on Ethereum open the Metis Dispatcher result under the selected Acc
 
 ### 7.5 External acceptance conditions for proof of native illegality
 
-Each penaltyable error must be defined by a clearly registered InvalidityPredicate from the source version, with bounded resources, an authentication signature, and necessary original illegal bytes; when the signature descriptor proves the hard limit, the bounded descriptor evidence is retained; the execution hash must be fully correct. Public Plan errors, without a Witness/IO/panic/local timeout, or where it is proven that the completion is not objectively illegal, are not considered illegal. The maximum legal penalty block must be able to be published, fully proven, and settled.
+Require a bounded predicate registered under the source version, authenticated signatures and the original candidate in the private State input. Verify the [first applicable predicate](consensus.md#invalid-keyreveal) before applying the penalty. Only predicates 5 and 2 open a complete candidate execution. Reject missing witnesses, I/O failures, unsupported rules, public plan errors, panics and local timeouts as grounds for punishment. The largest legal penalty must support public DA publication, complete private proof and settlement.
 
 ### 7.6 Upgrade, Historical Verifier, and Security Failures
 
@@ -154,3 +154,7 @@ All precise ABI, encoding, versions, resources, and costs are based on empirical
 ### Carrier and program selection
 
 Select the [conditional carrier](../da-settlement/publication.md#35-conditional-l1anchor) by the approved DACodecVersion at publication. The historical ProofConfigHash separately selects the verified Settlement relation. Only full [Accepted-finalized evidence](../da-settlement/finality.md#accepted-finalized-recovery-of-l1anchor) and local approval for the exact deployment and program permit offline substitution for native UPDATE history.
+
+### Private invalid candidates
+
+Only Settlement covering the exact public projection under an approved [State relation](../da-settlement/proof.md#invalid-candidate-relation) can establish a private candidate fault for recovery. DA publication and isolated signature approval never do. Use coordinated historical protocol, codec, signature and proof routes at a formal change. Close old batches before activation and retain old verification and replay rules. Rebuild development V1 in a fresh directory.

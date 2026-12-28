@@ -18,6 +18,10 @@ Use `rpc_modules` on the connection you intend to use. It lists namespaces. Chec
 - HTTP and WS start disabled. Each defaults to `eth,net,web3` when enabled. Configure them independently with [the endpoint flags](full-and-archive.md#json-rpc-endpoints). The server provides `rpc_modules` on each enabled endpoint.
 - Only WS and IPC carry subscriptions. The ordinary methods below work on any enabled transport with the required namespace and role.
 
+## Native replay availability
+
+`metis_getReplayRecord` returns full unsigned native bytes. A finalized height recovered from public DA may lack the original invalid candidate. In that case the call reports missing candidate data. [Restore the native candidate](full-and-archive.md#restore-a-native-candidate) before requesting the full record. `metis_getSignedRecord` also requires retained signatures. For INVALID_PAYLOAD, derive the [public projection](../design/da-settlement/proven-replay.md) before computing the DA RecordHash.
+
 ## Method coverage
 
 | Namespace | Methods, without the namespace prefix | Read or operation |

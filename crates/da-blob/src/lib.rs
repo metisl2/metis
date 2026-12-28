@@ -217,6 +217,7 @@ mod tests {
             let row = &v["matrix"][i];
             let mut record = alloy_primitives::hex::decode(row["next"].as_str().unwrap())?;
             if i == count - 1 {
+                record = alloy_primitives::hex::decode(v["large"]["prefix"].as_str().unwrap())?;
                 record.resize(
                     record.len() + v["large"]["tailLength"].as_u64().unwrap() as usize,
                     v["large"]["fill"].as_u64().unwrap() as u8,

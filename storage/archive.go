@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"math"
 	"os"
 	"path/filepath"
@@ -198,6 +199,22 @@ func FirstSignedRecord(db ethdb.Iteratee, from, through uint64) (uint64, error) 
 	return 0, rows.Error()
 }
 
+// InvalidCandidateKey outlives both execution witnesses and signature retention.
+func InvalidCandidateKey(h uint64) []byte {
+	return binary.BigEndian.AppendUint64([]byte("invalid-candidate/"), h)
+}
+
+const MissingCandidatePrefix = "missing-candidate/"
+
+func MissingCandidateKey(h uint64) []byte {
+	return binary.BigEndian.AppendUint64([]byte(MissingCandidatePrefix), h)
+}
+
+// CheckPublicPenalties visits installed heights whose private candidate is absent.
+func CheckPublicPenalties(db ethdb.Iteratee, from, through uint64, check func(uint64) error) error {
+	return checkHeightKeys(db, MissingCandidatePrefix, from, through, check)
+}
+
 func ReplayKey(h uint64) []byte { return binary.BigEndian.AppendUint64([]byte("replay/"), h) }
 
 const authenticatedReplayPrefix = "accepted-replay/"
@@ -209,14 +226,18 @@ func AuthenticatedReplayKey(h uint64) []byte {
 // CheckAcceptedReplays visits the offline dependencies in a prefix. A signer
 // retirement can skip individual duties but cannot vouch for those rows.
 func CheckAcceptedReplays(db ethdb.Iteratee, from, through uint64, check func(uint64) error) error {
-	rows := db.NewIterator([]byte(authenticatedReplayPrefix), binary.BigEndian.AppendUint64(nil, from))
+	return checkHeightKeys(db, authenticatedReplayPrefix, from, through, check)
+}
+
+func checkHeightKeys(db ethdb.Iteratee, prefix string, from, through uint64, check func(uint64) error) error {
+	rows := db.NewIterator([]byte(prefix), binary.BigEndian.AppendUint64(nil, from))
 	defer rows.Release()
 	for rows.Next() {
 		key := rows.Key()
-		if len(key) != len(authenticatedReplayPrefix)+8 {
-			return errors.New("invalid Accepted replay key")
+		if len(key) != len(prefix)+8 {
+			return fmt.Errorf("invalid height key for %s", prefix)
 		}
-		h := binary.BigEndian.Uint64(key[len(authenticatedReplayPrefix):])
+		h := binary.BigEndian.Uint64(key[len(prefix):])
 		if h > through {
 			break
 		}
@@ -413,11 +434,24 @@ func ReadWitnessPruneProgress(db ethdb.KeyValueReader) ([]byte, error) {
 	return readOptional(db, []byte(witnessPruneProgressKey))
 }
 
+func deleteWitnessRange(rows ethdb.Batch, from, to uint64) error {
+	end := append(WitnessKey(to), 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff)
+	return rows.DeleteRange(WitnessKey(from), end)
+}
+
+// ReplaceWitness removes obsolete segments and the old candidate opening.
+// The caller stages any newly verified opening in the same batch.
+func ReplaceWitness(rows ethdb.Batch, h uint64, raw []byte) error {
+	if err := deleteWitnessRange(rows, h, h); err != nil {
+		return err
+	}
+	return PutWitness(rows, h, raw)
+}
+
 func PruneWitnesses(db ethdb.KeyValueStore, from, to uint64, progress []byte) error {
 	rows := db.NewBatch()
 	defer rows.Close()
-	end := append(WitnessKey(to), 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff)
-	if err := rows.DeleteRange(WitnessKey(from), end); err != nil {
+	if err := deleteWitnessRange(rows, from, to); err != nil {
 		return err
 	}
 	if progress != nil {

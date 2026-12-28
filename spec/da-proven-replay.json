@@ -76,7 +76,7 @@
     "fields": ["ChainID", "GenesisHash", "Address", "Instance"],
     "key": "Ethereum decimal chain ID / genesis hash / Settlement proxy address / SettlementInstanceID joined by slash without spaces, hashes and address as 0x-prefixed Go String() values",
     "preparedTask": "0x74 || BE64(startHeight) || UTF8(key) in the Metis network archive",
-    "preparedHandoff": "After sync and on restart verify the persisted opening, ordered Blobs, replay inputs, signature sidecars and signer keys against the frozen task before publishing metadata. Retain the intent and durable prefix on failure.",
+    "preparedHandoff": "After sync and on restart verify the persisted opening, ordered Blobs, public replay inputs, signature sidecars, signer keys and exact original invalid candidates against the frozen task before publishing metadata. No remote acknowledgment is required. Retain the intent and durable prefix on failure.",
     "reuse": "Match the full parent and installed tail header. Verify the frozen task locally. On resume require a matching canonical prefix within the original deadline. Keep the BatchID, PreparedAt and signing inputs. Atomically select the task for the new target, retain custody and clear the matching prefix.",
     "pendingTail": "Keep polling the settlement parent and missing frozen tail during signed reads. On HTTP 503 or 410 recheck the header before waiting again. After 410 retry only the header. Revalidate the parent and task on catch-up. At the original deadline seal the accepted prefix without taking a suffix of an overlapping Batch.",
     "intent": "keccak256(RLP([METIS_DA_TX_INTENT_V1, genesisHash, chainID, sender, nonce, publishDA, 0, authorization, proxy, 0, [network, key, batchID, offset, [blobVersionedHash_0, ..., blobVersionedHash_(count-1)]]]))",
@@ -175,9 +175,9 @@
       "Q": "4 + sum(q) + d <= min(maxExpandedBytes, callerLimit)",
       "R": "4 + sum(r) + d <= min(maxExpandedBytes, callerLimit)",
       "q": "sum(4 + compactBytes + anchorBytes) per segment, 1..maxExpandedSegmentBytes",
-      "r": "sum(4 + replayBytes + anchorBytes) per segment, 1..maxExpandedSegmentBytes",
+      "r": "sum(4 + max(replayBytes,nativeBytes) + anchorBytes) per segment, 1..maxExpandedSegmentBytes",
       "admission": "Derive anchorBytes from entering Published. Reserve R and r including each new dictionary entry once per Batch in R. Close a full segment before selecting the next prefix. Reserve NONE for the active segment. Use actual lengths of sealed segments.",
-      "preflight": "Check L, extent, dictionary and remaining Q before decoding a segment. Walk exactly count bounded records with tag, preceding Kind, predicate and Published. For predicate 3 validate the two fault locator bytes, index range and stage before any callback. Validate the actual reveal count on restoration. Skip exactly anchorBytes after compactBytes. Advance Published on NORMAL only. Require 1048576 <= MaxCandidateBytes <= 8388608, zero tail for NO_REVEAL and 1..MaxCandidateBytes delivered bytes otherwise, including predicate 1. Check prefix, tail extent, replayBytes, segment r, exact exhaustion and remaining R before any reconstruction or callback from that segment. Checked arithmetic throughout. Only install after final verification."
+      "preflight": "Check L, extent, dictionary and remaining Q before decoding a segment. Walk exactly count bounded records with tag, preceding Kind, predicate and Published. For predicate 3 validate the two fault locator bytes, index range and stage before any callback. Check the public count against the locator and stage. Verify the actual count against the original in State. Skip exactly anchorBytes after compactBytes. Advance Published on NORMAL only. Require 1048576 <= MaxCandidateBytes <= 8388608, zero tail for NO_REVEAL and 1..MaxCandidateBytes for all descriptors. Check the minimum original length independently of public tail bytes. Check prefix, tail extent, replayBytes, segment r, exact exhaustion and remaining R before any reconstruction or callback from that segment. Checked arithmetic throughout. Only install after final verification."
     },
     "segment": {
       "header": ["codecID:LE16","count:LE32","q:LE64","encodedLength:LE64"],
@@ -208,6 +208,7 @@
     },
     "witness": "PublishedOpenings in Prepared order. Each object has ParentPublishedAnchorRoot and Proof. Persist the first opening with first admission, then each exact UPDATE preimage with the record and collection progress.",
     "authority": "Only locally approved historical ProofConfigHash, approved deployment, verified finalized Accepted and verified publication evidence permit offline recovery without native History for the exact range. Safe, signed, online and external Snapshot require native evidence.",
+    "penaltyAuthority": "Require the exact historical State program approval for public INVALID_PAYLOAD replay separately from History substitution and signature coverage. Safe requires the common temporary view and native Source. Finalized replay without that approval must open and rejudge the original.",
     "verificationScope": "Authenticate the complete prefix independently per restore and approved image. Bind each AcceptedID to its own historical policy and ordered Manifests. At commit recheck local bindings and approval for every distinct historical program through the selected AcceptedID. The native audit may use authenticated preimages for missing Anchors but must still verify each original UPDATE proof.",
     "offlineRestart": "Reconstruct and reauthenticate the L1 publication from its durable pages before replay. Retain finalized publication evidence and per-height AcceptedID, RecordHash and proof target even with native History. Verify the interval bindings and terminal StateAnchor including Outbox. A digest or cursor alone never authenticates unsigned records or authorizes signing.",
     "vectors": ["testvectors/da/anchor.json", "testvectors/da/published-openings.json"]
@@ -220,19 +221,21 @@
     "first": {"if":"record index within this segment == 0","order":["network:B","height:u","parentID:B","parentE:u","parentTime:u","parentConsensusRoot:B","parentExecutionHash:B"]},
     "executionRoot": {"if":"first or previous NORMAL","order":["parentExecutionRoot:B"]},
     "production": {
-      "auction": ["attempt:u","sequencerIndex:u","amountGwei:u","sequencerKeyID:B","bidExecutionHash:B","noReveal","signedTime:u","decisionWindowStart:u","resultTime:u","invalid","tail"],
-      "noReveal": {"if":"tag == 2","order":["committedLength:u","committedHash:B"]},
-      "invalid": {"if":"tag == 3","order":["predicate:b","fault"],"predicates":[1,2,3,4,5]},
-      "fault": {"if":"predicate == 3","order":["index:b","stage:b"],"index":"< min(16,reveals.length)","stage":[1,2,3,4,5,6,7]},
+      "auction": ["attempt:u","sequencerIndex:u","amountGwei:u","sequencerKeyID:B","bidExecutionHash:B","descriptor","signedTime:u","decisionWindowStart:u","resultTime:u","invalid","tail"],
+      "descriptor": {"if":"tag == 2 or tag == 3","order":["committedLength:u","committedHash:B"]},
+      "invalid": {"if":"tag == 3","order":["predicate:b","fault"],"predicates":[1,2,3,4,5,6]},
+      "fault": {"if":"predicate == 3","order":["index:b","stage:b"],"index":"< 16 and below private candidate reveal count","stage":[1,2,3,4,5,6,7]},
       "validator": ["executionHash:B","resultTime:u","tail"]
     },
     "columns": ["first","afterNormal","afterConsensusOnly","sszInputOffset"],
-    "prefixBytes": {"1":[417,265,233,804],"2":[457,305,273,804],"3":[418,266,234,804],"3:3":[420,268,236,806],"5":[345,193,161,522]},
+    "prefixBytes": {"1":[417,265,233,804],"2":[457,305,273,804],"3":[458,306,274,804],"3:3":[460,308,276,806],"5":[345,193,161,522]},
+    "minimumOriginalBytes": {"1": 1, "4": "8+4*(m+1), m=1024 before parent authentication, reject m>=65536", "3": "8+74*(index+1)", "6": "12+74*k", "2": "8+74*k", "5": "8+74*k", "k": "public tail length / 74, integral 0..16"},
+    "nativeBytes": "tag 3 uses sszInputOffset + committedLength. Other tags use replayBytes",
     "replayBytes": "sszInputOffset + compactBytes - selectedPrefixBytes <= maxRecordBytes",
     "parent": "Reset only on a Segment boundary. H >= 1. Copy H-1 and ParentID. After the first, inherit network, H=prior.H+1, ParentID=prior.BlockID, E=prior.parent.E+prior.NORMAL, Time/ConsensusRoot/ExecutionHash from prior header. Inherit prior.parent.ExecutionRoot only after CL-only. Verify these links across segments too.",
     "context": "Copy network, H and executionTime. Select supported ProtocolVersion by approved schedule at executionTime. One network and version per Batch. V1 pacing=1; parentTime<=openTime<=executionTime<=openTime+1; executionTime>0; resultTime>parentTime and >=executionTime. MaxCandidateBytes in [1048576,8388608]. State checks real EL time, roots, roles and configuration.",
     "auction": "Attempt >= 1, check openTime+8. BidDeadline=openTime+2, SelectionDeadline=openTime+3, SignedTime in closed interval. RevealWindow=2, RevealDeadline=SignedTime+2. Apply replayRecord.decisionWindow; resultTime >= start and for tag 2 >= deadline. Header execution hash is bidExecutionHash on NORMAL, otherwise parentExecutionHash. Retain original bid.",
-    "reconstruct": "Use original tail (canonical candidate except predicate 1), empty only for tag 2. Descriptor=(1,1,length,objectHash), length 1..MaxCandidateBytes, committed pair for tag 2. Derive Open/AuctionID or Validator context root, Payload, BidID, Selection, Evidence, BodyRoot, Header and BlockID by native rules. Derive replay.recordHash from canonical replayRecord SSZ and BE32(replayBytes), then both ordered folds. No reset at Blob, Segment or proof shard boundaries."
+    "reconstruct": "NORMAL carries original, tag 2 empty, tag 3 carries only ordered 74-byte commitments. NativeBytes for tag 3 includes committed length instead of the public list. Descriptor=(1,1,length,objectHash), length 1..MaxCandidateBytes, committed pair for tags 2 and 3. Derive Open/AuctionID or Validator context root, Payload, BidID, Selection, Evidence, BodyRoot, Header and BlockID by native rules. Derive replay.recordHash from canonical replayRecord SSZ and BE32(replayBytes), then both ordered folds. No reset at Blob, Segment or proof shard boundaries."
   },
   "proverTask": {
     "nativeFixtures": {
@@ -247,7 +250,8 @@
     "settlementStatus": {"method":"GetSettlementStatus","inputs":["SettlementTarget","BatchCommitment"],"observed":["Network","BatchCommitment","ProofConfigHash","AcceptedID","StartHeight","EndHeight","L1BlockHash","Finalized","Evidence"],"authority":"Independently authenticate the record and L1 view."},
     "dependencySSZFields": ["taskID:Bytes32", "programID:Bytes32", "verifyingKeyID:Bytes32", "formatID:Bytes32"],
     "publishedOpening": {"method": "GET /prover/batches/{id}/published-opening", "mediaType": "application/json", "fields": ["ParentPublishedAnchorRoot", "Proof"], "scope": "private authenticated Prepared read, once per Batch, retained independently of per-height signatures", "inputOrder": "PublishedOpenings[i] corresponds to Prepared[i]"},
-    "preparedInput": {"kinds": {"replay": 1, "signature": 2, "signerKeys": 3}, "id": "keccak256(uint8(kind) || SSZ(object))", "pin": ["batchID", "height", "kind"], "binding": "Replay height and canonical inputs from recovered Batch, sidecar RecordHash and signature count, signer KeyIDs in role order"},
+    "preparedRetirement": {"coverage":"Finalized pruning checkpoint, local retention window and cleared duties. Compare each P including earlier Accepted intervals independently in two DA recovery domains.","originals":"For every invalid height verify complete native F from each of two authorized distinct Archive peers. No peer required for an empty list.","commit":"Recheck frozen references. Close only this owner, then remove unshared private signature and candidate objects after the final release."},
+    "preparedInput": {"kinds": {"replay": 1, "signature": 2, "signerKeys": 3, "invalidCandidate": 4}, "id": "keccak256(uint8(kind) || bytes), exact raw input for kind 4 and SSZ otherwise", "pin": ["batchID", "height", "kind"], "binding": "Replay height and canonical inputs from recovered Batch, sidecar RecordHash and signature count, signer KeyIDs in role order, invalid bytes reproduce the signed descriptor and P"},
     "taskStates": ["reserved", "waitingForInputs", "prepared", "running", "verified", "failed", "cancelled"],
     "statementEncoding": "K(K(UTF8(domain)) || SSZ(fields)). All fields are required and nonzero. Bare hash fields are Bytes32. K is Keccak256. Bind to the complete Inputs and approved ordered dependencies.",
     "historicalContext": "Authenticated parent CL consensus root of the entire signature range, supplied independently. Every SignatureLeaf and SignatureRecursive in the same tree binds this root. Verify the historical roles at each individual height.",
@@ -277,7 +281,11 @@
   "canonicalRecordTransport": {
     "discoveryMethod": "/metis/history/availability/1.0.0",
     "discoveryRequestSSZ": ["height:uint64", "viewHeight:uint64", "viewBlockID:Bytes32"],
-    "discoveryPageSSZ": ["viewHeight:uint64", "viewBlockID:Bytes32", "firstReplay:uint64", "record:ReplayRecordRequest", "hasRawSignatures:bool"],
+    "discoveryPageSSZ": ["viewHeight:uint64", "viewBlockID:Bytes32", "firstReplay:uint64", "record:ReplayRecordRequest", "hasRawSignatures:bool", "signatureRange:HistoryEvidenceRange", "finalizedRange:HistoryEvidenceRange"],
+    "historyEvidenceRangeSSZ": ["start:uint64", "end:uint64", "id:Bytes32"],
+    "coverage": "Each nonempty range contains the requested height and lies entirely within [firstReplay, viewHeight]. Omit a crossing range by encoding the zero range.",
+    "record": "F, native unsigned SSZ with exact invalid original. Request RecordHash hashes F",
+    "firstReplay": "start of the complete native suffix ending at viewHeight, zero when unavailable",
     "method": "/metis/history/replay-records/1.0.0",
     "requestSSZ": ["height:uint64", "parentBlockID:Bytes32", "blockID:Bytes32", "recordHash:Bytes32"],
     "response": "HistoryManifest, kind 3, part 0; retrieve by /metis/history/chunk/1.0.0",
@@ -287,17 +295,19 @@
   "localTransitionExport": {
     "format": "JSON Lines, one unsigned transition per height in Manifest order",
     "required": ["Replay", "Witness", "Header", "Requests"],
-    "bytes": "0x-prefixed hex",
-    "Replay": "canonical ReplayRecord SSZ",
+    "bytes": "A JSON string with a lowercase 0x prefix and two hex digits per byte, including each element of Requests. The empty byte string is 0x.",
+    "Replay": "canonical public SSZ P",
+    "InvalidCandidate": "exact raw bytes, mandatory only for INVALID_PAYLOAD and forbidden otherwise",
     "Witness": "joint witness RLP",
     "Header": "execution header RLP or 0x",
     "Requests": "ordered array of execution request bytes, including each type byte",
     "BAL": "block access list RLP, required for NORMAL and omitted otherwise",
-    "Source": "History Witness JSON object for UPDATE",
+    "Source": "Mandatory History Witness JSON object on each UPDATE row, including a repeated plan after a CL-only outcome. Omit the field on INHERIT.",
     "opening": {
       "NORMAL": "installed Header, Requests and BAL",
       "INVALID_EXECUTION_HASH": "candidate Header and Requests",
       "INVALID_EXECUTION_BLOCK_SIZE": "candidate Header and Requests",
+      "INVALID_TRANSACTION": {"Header":"0x", "Requests":[], "Witness":"failed prefix read set, no BAL"},
       "other": {"Header": "0x", "Requests": []}
     },
     "scope": "Conditional State replay under a separately approved parent and Batch. No signature sidecars or authority.",
@@ -310,8 +320,11 @@
     "keyRevealOrder": "candidate order through the last required obligation"
   },
   "replayRecord": {
-    "sszFields": ["ResultHeader", "ResultBody", "OriginalInput"],
-    "signedSSZFields": ["ReplayRecord", "List[ByteList[65536],2]", "List[SigningKey,2]", "List[KeyRevealSidecar,16]"],
+    "sszFields": ["ResultHeader", "ResultBody", "PublicTail"],
+    "invalidTail": {"1":0,"4":0,"3":"locator.WitnessCount","6":"all","5":"all","2":"all"},
+    "privateInput": {"kind":4,"scope":"BatchID and H","required":"INVALID_PAYLOAD","value":"exact original bytes"},
+    "nativeSSZFields": ["ResultHeader", "ResultBody", "OriginalInput"],
+    "signedSSZFields": ["NativeReplayRecord", "List[ByteList[65536],2]", "List[SigningKey,2]", "List[KeyRevealSidecar,16]"],
     "resultHeaderBytes": 185,
     "resultBodySSZFields": [["Context", "BuildContext"], ["Production", "Union[AuctionProduction,ValidatorProduction]"]],
     "buildContextBytes": 292,
@@ -321,7 +334,7 @@
     "validatorProductionSSZFields": ["Payload:Bytes32"],
     "candidateInputSSZFields": ["Transactions:List[ByteList[1048576],65536]", "KeyReveals:List[KeyRevealCommitment,16]"],
     "emptyCandidate": "0x0800000008000000",
-    "auction": "Reconstruct the 324-byte Open. Bind Payload to AuctionID and the signed descriptor. Only NO_REVEAL omits OriginalInput.",
+    "auction": "Reconstruct the 324-byte Open. Bind Payload to AuctionID and the signed descriptor. Native F omits only NO_REVEAL input. Public P replaces invalid originals with invalidTail.",
     "validator": "NORMAL only. Authenticate the empty eligible set at OpenTime. Bind Payload to hash_tree_root(BuildContext) and the descriptor of OriginalInput, including when no PoP is required.",
     "decisionWindow": {"unit": "consensus seconds", "noticeLead": 1, "recoveryStart": "strictly after original Selection.RevealDeadline + noticeLead", "deadline": "DecisionWindowStart + Open.RevealWindow", "arithmetic": "checked uint64"},
     "daPriceSource": "authenticated parent L1Anchor and parent native DA parameters",
@@ -363,7 +376,7 @@
     "snapshotOverlap": "reconstruct a Genesis-starting prefix to the exact authenticated snapshot head before suffix publication; require alternate evidence if the range parent is unavailable",
     "evidenceReplacement": "atomically rebind installed proof-dependent heights covered by the verified replacement; preserve uncovered dependencies and independent signature custody",
     "historyAuthority": "Offline recovery and automatic Finalized attachment never authorize signing. Reconcile every offline dependency covered by the journal, including retired intervals, against the original online verification.",
-    "nativeSource": "Every UPDATE in a new native suffix needs its own proof against its original parent, including a retry after a CL-only boundary. An authenticated CL-only endpoint is available for conflict comparison only.",
+    "nativeSource": "Every UPDATE in a new native suffix needs its own proof against its original parent, including a retry after a CL-only boundary. An authenticated CL-only endpoint is available for conflict comparison only. Signed Batch replay rejudges an overlapping public-only penalty against its historical parent. Online evidence installation that reuses a public-only penalty revalidates its original Accepted scope and current State program approval at publication.",
     "standaloneFinality": false
   },
   "historyWitnessRetention": {
@@ -394,13 +407,13 @@
     "cursor": ["Through", "AcceptedID", "Archives", "RemovedSidecars", "ReleasedBytes"],
     "archiveReceiptPath": "GET /signature-coverage/<0x-prefixed BatchCommitment>",
     "archiveReceipt": ["BatchCommitment", "AcceptedID", "StartHeight", "EndHeight", "FailureDomains[2]"],
-    "preparedWitnessRelease": "Target-scoped explicit closure requires exact locally reclaimed finalized replay, fresh dual archive recovery and no durable custodian pins. The last target permanently closes this BatchID in the archive. Other BatchIDs may independently pin identical bytes. Delete shared signing objects only after the final live reference closes.",
+    "preparedWitnessRelease": "Target-scoped closure requires a durable finalized signature checkpoint, elapsed local window, cleared duties and no custodian pins. Two DA domains each compare the entire Prepared range against installed P even across different Accepted partitions. Two independent native Archive peers each return matching F at every invalid height when present. The last target permanently closes this BatchID in the archive. Other BatchIDs may independently pin identical bytes. Delete shared signing and invalid candidate objects only after the final live reference closes.",
     "signingRetirementSSZ": ["NetworkInstanceID:Bytes32", "KeyID:Bytes32", "Through:uint64", "LastBlockID:Bytes32", "AcceptedID:Bytes32"],
     "retiredHeightRule": "reject consensus signing H <= Through before reservation and dispatch"
   },
   "replay": {
     "initial": "K(K(UTF8(METIS_REPLAY_INIT_V1)) || network || BE64(startHeight) || BE64(endHeight) || parentBlockID)",
-    "recordHash": "K(K(UTF8(METIS_REPLAY_RECORD_V1)) || BE64(height) || BE32(byteLength) || SSZ(ReplayRecord))",
+    "recordHash": "K(K(UTF8(METIS_REPLAY_RECORD_V1)) || BE64(height) || BE32(byteLength(P)) || P)",
     "step": "K(K(UTF8(METIS_REPLAY_STEP_V1)) || previous || recordHash)"
   },
   "authList": {

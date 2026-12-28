@@ -101,7 +101,10 @@ fn maximum_funded_prefix() -> Result<()> {
         )
         .expect_err("dequeue opened an absent Hub storage root");
         assert!(
-            format!("{err:#}").contains("invalid state root"),
+            err.chain().any(|cause| matches!(
+                cause.downcast_ref::<eth_trie::TrieError>(),
+                Some(eth_trie::TrieError::MissingTrieNode { node_hash, .. }) if *node_hash == hub_storage
+            )),
             "unexpected dequeue failure: {err:#}"
         );
         assert_eq!(q.calls.len(), 17);

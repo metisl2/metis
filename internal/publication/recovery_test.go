@@ -127,10 +127,10 @@ func TestHistoricalRecoveryPolicies(t *testing.T) {
 		}
 	}
 	old, current := vector.Prefixes[0].ProofConfigHash, vector.HistoryUpgrade.Prefixes[0].ProofConfigHash
-	release.Policies = map[common.Hash]historyPolicy{old: requireNative, current: recoverFromDA}
+	release.Policies = map[common.Hash]programPolicy{old: requireNative, current: recoverFromDA}
 	recoveryReleases[route.Identity] = release
 	t.Cleanup(func() { delete(recoveryReleases, route.Identity) })
-	check := func(wantOld, wantCurrent historyPolicy, knownPrefix bool) {
+	check := func(wantOld, wantCurrent programPolicy, knownPrefix bool) {
 		t.Helper()
 		approve, err := recoveryApproval(route)
 		if err != nil || approve == nil {

@@ -11,6 +11,7 @@ import { batchID, metadataCommitment, decodeManifest, encodeManifest } from "./m
 import { parseProtocolJSON } from "./protocol-json.mjs";
 
 for (const name of [
+  "invalid-transaction",
   "merkle-group",
   "manifest-abi",
   "compact",
@@ -21,7 +22,8 @@ for (const name of [
 ]) {
   test(`generator reproduces ${name}.json byte for byte`, () => {
     const cwd = new URL("../../spec/testvectors/", import.meta.url);
-    const expected = readFileSync(new URL(`da/${name}.json`, cwd));
+    const file = name === "invalid-transaction" ? `${name}.json` : `da/${name}.json`;
+    const expected = readFileSync(new URL(file, cwd));
     const generated = execFileSync(process.execPath, [`scripts/${name}.mjs`], {
       cwd,
       maxBuffer: expected.length,
@@ -94,7 +96,17 @@ for (const [name, archive] of [
         let cursor = 0;
         for (let i = 0; i < n; i++) {
           cursor += 4 + body.readUInt32LE(cursor);
-          r += 4 + batch.Steps[step++].SSZBytes;
+          const { SSZBytes, NativeBytes } = batch.Steps[step++];
+          if (name === "maximum") {
+            const wire = Buffer.from(JSON.parse(file("json")).Steps[5].Record.slice(2), "hex");
+            assert.equal(wire.length, 1059946);
+            assert.equal(NativeBytes, wire.readUInt32LE(4) - 16);
+            assert.equal(SSZBytes, NativeBytes - 1048576);
+            assert.deepEqual([count, batch.L, batch.Q, batch.R], [1, 492, 470, 1049392]);
+          } else {
+            assert.equal(NativeBytes, SSZBytes);
+          }
+          r += 4 + Math.max(SSZBytes, NativeBytes);
         }
         assert.equal(cursor, body.length);
       }

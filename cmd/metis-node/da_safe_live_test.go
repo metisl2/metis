@@ -144,6 +144,29 @@ func TestSafeDAReplayOnEthereum(t *testing.T) {
 		return out.String(), nil
 	}
 
+	if os.Getenv("METIS_UNAPPROVED_SAFE") != "" {
+		for _, tc := range []struct {
+			dir string
+			h   uint64
+		}{{history, 3}, {t.TempDir(), 1}} {
+			for {
+				out, err := run(accepted.AcceptedID, archiveFile, tc.dir)
+				if errors.Is(err, l1source.ErrReferencePending) && ctx.Err() == nil {
+					time.Sleep(time.Second)
+					continue
+				}
+				gap, ok := errors.AsType[*settled.Gap](err)
+				if !ok || gap.Height != tc.h || out != "" || tc.h == 3 && !errors.Is(err, protocol.ErrMissingCandidate) {
+					t.Fatalf("unapproved Safe H%d: %s %v", tc.h, out, err)
+				}
+				break
+			}
+		}
+		if entries, err := os.ReadDir(scratch); err != nil || len(entries) != 0 {
+			t.Fatal("surviving Safe workspace", err)
+		}
+		return
+	}
 	// Wait for the real CL/EL Safe view to include the range and withdraw it
 	// during the first archive read. At this point the acceptance is nonfinal.
 	inject.Store(true)

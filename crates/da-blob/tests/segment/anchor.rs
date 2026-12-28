@@ -118,10 +118,13 @@ impl Source {
         for rec in &vectors.records {
             let signed = fixture.read(&format!("{}.ssz", rec.height))?;
             let row = ReplayRecord::decode_canonical(&signed)?.replay_inputs();
+            let full = row.as_ssz_bytes();
+            let row = row.public_projection()?;
             let raw = row.as_ssz_bytes();
             let first = u32::from_le_bytes(signed[..4].try_into()?) as usize;
             let end = u32::from_le_bytes(signed[4..8].try_into()?) as usize;
-            assert_eq!(raw, &signed[first..end]);
+            assert_eq!(full, &signed[first..end]);
+            assert_eq!(raw, if full[32] == 3 { &full[..804] } else { &full });
             assert_eq!((row.header.height, rec.parent), (rec.height, published));
             assert_eq!(rec.plan.0, row.body.context.publication_plan);
             let mut digest = Keccak256::new();
@@ -131,7 +134,7 @@ impl Source {
             digest.update(&raw);
             assert_eq!(digest.finalize(), rec.record_hash);
             assert_eq!(
-                row.auth_roots()?,
+                row.public_auth_roots()?,
                 rec.auth.iter().map(|r| r.0).collect::<Vec<_>>()
             );
             assert_eq!(
@@ -203,7 +206,7 @@ impl Source {
             raw.extend((length as u32).to_le_bytes());
             raw.extend_from_slice(prefix);
             raw.extend_from_slice(&row.original_input);
-            expanded += 4 + row.ssz_bytes_len();
+            expanded += 4 + row.expanded_size().unwrap();
             if !omit && let Some(a) = self.anchor(i) {
                 raw.extend(a);
                 expanded += a.len();

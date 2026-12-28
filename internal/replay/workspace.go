@@ -98,6 +98,20 @@ func RestoreSource(ctx context.Context, image *genesis.Image, dir, history strin
 	if proof == nil {
 		return fmt.Errorf("restore source at H%d: %w", height, storage.ErrPublishedSourceMissing)
 	}
+	return withInstalledNode(ctx, image, dir, func(n *metisnode.Node) error { return n.RestoreHistoryCoverage(height, proof) })
+}
+
+// RestoreCandidate supplies only the signed record and execution witness.
+// The native UPDATE, when required, must already be authenticated locally.
+func RestoreCandidate(ctx context.Context, image *genesis.Image, dir, records string, height uint64) error {
+	b, err := settled.ReadNativePenalty(records, height)
+	if err != nil {
+		return err
+	}
+	return withInstalledNode(ctx, image, dir, func(n *metisnode.Node) error { return n.RestoreCandidate(ctx, height, b) })
+}
+
+func withInstalledNode(ctx context.Context, image *genesis.Image, dir string, apply func(*metisnode.Node) error) (err error) {
 	lock, err := lockDestination(dir)
 	if err != nil {
 		return err
@@ -111,7 +125,7 @@ func RestoreSource(ctx context.Context, image *genesis.Image, dir, history strin
 		return err
 	}
 	defer func() { err = errors.Join(err, n.Close()) }()
-	return n.RestoreHistoryCoverage(height, proof)
+	return apply(n)
 }
 
 func lockDestination(dir string) (*flock.Flock, error) {
