@@ -118,3 +118,44 @@ func TestReplayCarriers(t *testing.T) {
 		})
 	}
 }
+
+// A live auction has a frozen build and delivery before judgment. A signed
+// carrier also needs to be decodable before checking that delivery.
+func TestUndecidedRecord(t *testing.T) {
+	raw, err := os.ReadFile("../spec/testvectors/normal.ssz")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := DecodeRecord(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := r.Header
+	r.Header.Kind = 0
+	body, err := r.Body()
+	if err != nil || body.BuildContext() != r.Open.Context() {
+		t.Fatal("draft production", err)
+	}
+	if root, err := r.BodyRoot(); err != nil || root != want.BodyRoot {
+		t.Fatal("draft commitment", err)
+	}
+	if payload, err := r.CheckPayload(); err != nil || payload != r.Winner.Bid.Payload {
+		t.Fatal("draft delivery", err)
+	}
+	if r.Header.Kind != 0 {
+		t.Fatal("draft was decided")
+	}
+	r.Header = want
+	r.OriginalInput[0] ^= 1
+	broken, err := r.MarshalSSZ()
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoded, err := DecodeRecord(broken)
+	if err != nil || decoded.Header != want || !bytes.Equal(decoded.Signature, r.Signature) {
+		t.Fatal("lost conflict evidence", err)
+	}
+	if _, err := decoded.CheckPayload(); err == nil {
+		t.Fatal("unbound delivery")
+	}
+}

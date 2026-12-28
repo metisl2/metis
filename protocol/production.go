@@ -131,11 +131,11 @@ func (b ResultBody) wire() (resultBodySSZ, error) {
 func (b ResultBody) BodyRoot() (common.Hash, error) { return b.HashTreeRoot() }
 
 func (r *Record) BodyRoot() (common.Hash, error) {
-	replay, err := r.ReplayInputs()
+	body, err := r.Body()
 	if err != nil {
 		return common.Hash{}, err
 	}
-	return replay.BodyRoot()
+	return body.BodyRoot()
 }
 
 func (b BuildContext) ValidatorPayload(raw []byte) (Hash, error) {
@@ -155,17 +155,30 @@ func (r *ReplayRecord) CheckPayload() (Hash, error) {
 	return r.checkPayload(false)
 }
 func (r *ReplayRecord) checkPayload(public bool) (Hash, error) {
-	if v, ok := r.ValidatorBuild(); ok {
-		if CommitResult(r.Header.Kind) != Normal || len(r.OriginalInput) == 0 || uint64(len(r.OriginalInput)) > v.Context.MaxCandidateBytes {
+	return r.ResultBody.checkPayload(CommitResult(r.Header.Kind), r.OriginalInput, public)
+}
+
+// CheckPayload checks a live delivery without constructing retained history.
+func (r *Record) CheckPayload() (Hash, error) {
+	body, err := r.Body()
+	if err != nil {
+		return Hash{}, err
+	}
+	return body.checkPayload(CommitResult(r.Header.Kind), r.OriginalInput, false)
+}
+
+func (body ResultBody) checkPayload(kind CommitResult, original []byte, public bool) (Hash, error) {
+	if v, ok := body.ValidatorBuild(); ok {
+		if kind != Normal || len(original) == 0 || uint64(len(original)) > v.Context.MaxCandidateBytes {
 			return Hash{}, errProduction
 		}
-		p, err := v.Context.ValidatorPayload(r.OriginalInput)
+		p, err := v.Context.ValidatorPayload(original)
 		if err != nil || p != v.Payload {
 			return Hash{}, errors.New("validator payload differs from build context")
 		}
 		return p, nil
 	}
-	a, ok := r.Auction()
+	a, ok := body.Auction()
 	if !ok {
 		return Hash{}, errProduction
 	}
@@ -173,11 +186,11 @@ func (r *ReplayRecord) checkPayload(public bool) (Hash, error) {
 	if d.ObjectType != CandidateObject || d.CodecVersion != NativeSSZ || d.OriginalByteLength == 0 || d.OriginalByteLength > a.Open.MaxCandidateBytes {
 		return Hash{}, errors.New("invalid candidate descriptor")
 	}
-	if CommitResult(r.Header.Kind) == NoReveal {
-		if len(r.OriginalInput) != 0 {
+	if kind == NoReveal {
+		if len(original) != 0 {
 			return Hash{}, errors.New("unexpected delivery for NO_REVEAL")
 		}
-	} else if !public && d != DescribeObject(CandidateObject, NativeSSZ, r.OriginalInput) {
+	} else if !public && d != DescribeObject(CandidateObject, NativeSSZ, original) {
 		return Hash{}, errors.New("unattributable candidate")
 	}
 	id, err := a.Open.AuctionID()
@@ -289,12 +302,12 @@ func (w *resultBodySSZ) decode() (ResultBody, error) {
 }
 
 func (r *Record) wire() (recordSSZ, error) {
-	replay, err := r.ReplayInputs()
+	body, err := r.Body()
 	if err != nil {
 		return recordSSZ{}, err
 	}
-	w, err := replay.wire()
-	return recordSSZ{w, r.RawSignatures(), r.SignerKeys, r.KeyRevealWitnesses}, err
+	b, err := body.wire()
+	return recordSSZ{replaySSZ{r.Header, b, r.OriginalInput}, r.RawSignatures(), r.SignerKeys, r.KeyRevealWitnesses}, err
 }
 func (r *ReplayRecord) UnmarshalSSZ(raw []byte) error {
 	var wire replaySSZ
@@ -313,14 +326,14 @@ func (r *Record) UnmarshalSSZ(raw []byte) error {
 	if err := sszCodec.UnmarshalSSZ(&wire, raw); err != nil {
 		return err
 	}
-	replay, err := wire.Replay.inputs()
+	body, err := wire.Replay.Body.decode()
 	if err != nil {
 		return err
 	}
-	if len(wire.Signatures) != replay.SignatureCount() {
+	if len(wire.Signatures) != body.SignatureCount() {
 		return errors.New("incorrect role signature count")
 	}
-	*r = replay.signed(wire.Signatures, wire.SignerKeys, wire.KeyRevealWitnesses)
+	*r = body.signed(wire.Replay.Header, wire.Replay.OriginalInput, wire.Signatures, wire.SignerKeys, wire.KeyRevealWitnesses)
 	return nil
 }
 func (r ReplayRecord) MarshalSSZ() ([]byte, error) {

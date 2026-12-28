@@ -78,22 +78,25 @@ type ReplayBid struct {
 	Descriptor ObjectDescriptor
 }
 
-func (r *Record) ReplayInputs() (ReplayRecord, error) {
-	replay := ReplayRecord{OriginalInput: r.OriginalInput, Header: r.Header}
+// Body checks the production branch without requiring a decided result.
+// Live rounds and signed evidence must remain usable before replay validation.
+func (r *Record) Body() (ResultBody, error) {
 	winner := ReplayBid{r.Winner.Bid, r.Winner.Descriptor}
 	if r.Validator != nil {
 		if len(r.Winner.Signature) != 0 || r.Open != (Open{}) || winner != (ReplayBid{}) || r.Selection != (Selection{}) || !r.Decision.Equal(AuctionDecision{}) {
-			return ReplayRecord{}, errProduction
+			return ResultBody{}, errProduction
 		}
-		replay.ResultBody = r.Validator.Body()
-		return replay, nil
+		return r.Validator.Body(), nil
 	}
-	body, err := (AuctionBuild{r.Open, winner, r.Selection, r.Decision}).Body()
+	return (AuctionBuild{r.Open, winner, r.Selection, r.Decision}).Body()
+}
+
+func (r *Record) ReplayInputs() (ReplayRecord, error) {
+	body, err := r.Body()
 	if err != nil {
 		return ReplayRecord{}, err
 	}
-	replay.ResultBody = body
-	return replay, nil
+	return ReplayRecord{ResultBody: body, OriginalInput: r.OriginalInput, Header: r.Header}, nil
 }
 
 // HistoryEvidenceRange covers one signature proof or a whole finalized settlement.

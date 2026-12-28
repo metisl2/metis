@@ -123,11 +123,7 @@ func validateResultBody(r *protocol.Record) error {
 	if h.ExecutionTime != o.ExecutionTime || h.Time < h.ExecutionTime || h.NetworkInstanceID != o.NetworkInstanceID || h.Height != o.Height || h.ParentID != o.Parent.BlockID || root != h.BodyRoot || len(r.Signature) != 0 {
 		return errors.New("result differs from signing context or BodyRoot")
 	}
-	replay, err := r.ReplayInputs()
-	if err != nil {
-		return err
-	}
-	if _, err = replay.CheckPayload(); err != nil {
+	if _, err = r.CheckPayload(); err != nil {
 		return err
 	}
 	if r.Validator == nil {

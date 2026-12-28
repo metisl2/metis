@@ -18,7 +18,7 @@ func productionSignatureCount(v *ValidatorBuild) int {
 	return MaxReplaySignatures
 }
 
-func (r *ReplayRecord) SignatureCount() int {
+func (r ResultBody) SignatureCount() int {
 	if _, ok := r.ValidatorBuild(); ok {
 		return 1
 	}
@@ -108,8 +108,8 @@ func (r *Record) RawSignatures() []NativeSignature {
 	return []NativeSignature{r.Winner.Signature, r.Signature}
 }
 
-func (r *ReplayRecord) signed(sigs []NativeSignature, keys []SigningKey, reveals []KeyRevealSidecar) Record {
-	out := Record{Header: r.Header, OriginalInput: r.OriginalInput, Signature: sigs[len(sigs)-1], SignerKeys: keys, KeyRevealWitnesses: reveals}
+func (r ResultBody) signed(header ResultHeader, original []byte, sigs []NativeSignature, keys []SigningKey, reveals []KeyRevealSidecar) Record {
+	out := Record{Header: header, OriginalInput: original, Signature: sigs[len(sigs)-1], SignerKeys: keys, KeyRevealWitnesses: reveals}
 	if a, ok := r.Auction(); ok {
 		out.Open, out.Selection, out.Decision = a.Open, a.Selection, a.Decision
 		out.Winner = SignedBid{a.Winner.Bid, sigs[0], a.Winner.Descriptor}
@@ -131,7 +131,7 @@ func (r *ReplayRecord) WithWitnesses(sigs []NativeSignature, keys []SigningKey, 
 	if len(sigs) != r.SignatureCount() || len(keys) != r.SignatureCount() {
 		return nil, errors.New("incomplete native signature witness")
 	}
-	out := r.signed(sigs, keys, reveals)
+	out := r.signed(r.Header, r.OriginalInput, sigs, keys, reveals)
 	size, err := SizeSSZ(&out)
 	if err != nil {
 		return nil, err
