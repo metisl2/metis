@@ -29,6 +29,12 @@ for (const name of [
       maxBuffer: expected.length,
     });
     assert.deepEqual(generated, expected);
+    if (name === "invalid-transaction") {
+      const { rows, ordering } = JSON.parse(generated);
+      assert.deepEqual(rows.map((row) => row.name).sort(), ["A", "B", "C", "D"]);
+      assert.ok(ordering.every((row) => row.name));
+      assert.equal(new Set(ordering.map((row) => row.name)).size, ordering.length);
+    }
   });
 }
 

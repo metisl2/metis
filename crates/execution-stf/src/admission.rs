@@ -298,7 +298,9 @@ fn fee_width_and_signature() -> Result<()> {
     let rows: serde_json::Value = serde_json::from_str(include_str!(
         "../../../spec/testvectors/invalid-transaction.json"
     ))?;
-    for (i, row) in rows["rows"].as_array().unwrap().iter().enumerate() {
+    let cases = rows["rows"].as_array().unwrap();
+    assert_eq!(cases.len(), 4);
+    for row in cases {
         let raw: alloy_primitives::Bytes = serde_json::from_value(row["raw"].clone())?;
         let expected: Address = serde_json::from_value(rows["sender"].clone())?;
         let mut body = &raw[1..];
@@ -307,12 +309,13 @@ fn fee_width_and_signature() -> Result<()> {
         };
         let digest: alloy_primitives::B256 = serde_json::from_value(row["hash"].clone())?;
         assert_eq!(keccak256(list(EIP1559_TX_TYPE_ID, &fields[..9])), digest);
-        if i == 3 {
+        if row["first"] == "fee-width" {
             assert_eq!(
                 decode(&raw, 1, 761001).err().unwrap().downcast::<Fault>()?,
                 Fault("fee width")
             );
         } else {
+            assert_eq!(row["first"], "nonce", "{}", row["name"]);
             let tx = decode(&raw, 1, 761001)?;
             assert_eq!(tx.sender, expected);
             assert_eq!(tx.cap.to_string(), row["cap"]);

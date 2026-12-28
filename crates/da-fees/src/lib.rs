@@ -155,16 +155,31 @@ mod tests {
         ))
         .unwrap();
         let raw = |row: &Value| hex::decode(row["raw"].as_str().unwrap()).unwrap();
-        for row in &vectors["rows"].as_array().unwrap()[..3] {
-            assert_eq!(meter(&raw(row), V1_ENVELOPE_UNITS).unwrap(), 128);
+        let cases = vectors["rows"].as_array().unwrap();
+        assert_eq!(cases.len(), 4);
+        for row in cases {
+            let units = meter(&raw(row), V1_ENVELOPE_UNITS);
+            match row["first"].as_str().unwrap() {
+                "fee-width" => assert!(units.is_err(), "{}", row["name"]),
+                "nonce" => assert_eq!(units.unwrap(), 128, "{}", row["name"]),
+                other => panic!("unexpected fee case: {other}"),
+            }
         }
-        assert!(meter(&raw(&vectors["rows"][3]), V1_ENVELOPE_UNITS).is_err());
-        // Unprotected and protected Legacy, 2930, 1559 and 7702, at unit price 1.
-        for row in &vectors["ordering"].as_array().unwrap()[13..=17] {
+        // At unit price 1 the DA debit is the number of metered units.
+        let ordering = vectors["ordering"].as_array().unwrap();
+        for name in [
+            "wide unprotected legacy",
+            "wide protected legacy",
+            "wide EIP-2930",
+            "wide EIP-1559",
+            "wide EIP-7702",
+        ] {
+            let row = ordering.iter().find(|row| row["name"] == name).expect(name);
             let bytes = raw(row);
             assert_eq!(
                 meter(&bytes, V1_ENVELOPE_UNITS).unwrap(),
-                row["debit"].as_u64().unwrap()
+                row["debit"].as_u64().unwrap(),
+                "{name}"
             );
             assert!(meter(&bytes[..bytes.len() - 1], V1_ENVELOPE_UNITS).is_err());
             assert!(meter(&[bytes.as_slice(), &[0x80]].concat(), V1_ENVELOPE_UNITS).is_err());

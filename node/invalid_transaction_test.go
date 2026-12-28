@@ -35,6 +35,7 @@ func TestInvalidTransaction(t *testing.T) {
 	var sample struct {
 		Sender common.Address
 		Rows   []struct {
+			Name          string
 			Raw           hexutil.Bytes
 			MissingSender string
 		}
@@ -46,11 +47,10 @@ func TestInvalidTransaction(t *testing.T) {
 	if err = json.Unmarshal(data, &sample); err != nil || len(sample.Rows) != 4 {
 		t.Fatal(err)
 	}
-	for i, row := range sample.Rows {
-		name := string(rune('A' + i))
-		t.Run(name, func(t *testing.T) {
+	for _, row := range sample.Rows {
+		t.Run(row.Name, func(t *testing.T) {
 			f := newRequestNodes(t, testgenesis.Approved(t))
-			t.Cleanup(func() { f.writeVector("TestInvalidTransaction" + name + ".json") })
+			t.Cleanup(func() { f.writeVector("TestInvalidTransaction" + row.Name + ".json") })
 			parent := f.n.Head()
 			evidence, err := protocol.MarshalSSZ(&protocol.CandidateInput{Transactions: [][]byte{row.Raw}})
 			if err != nil {

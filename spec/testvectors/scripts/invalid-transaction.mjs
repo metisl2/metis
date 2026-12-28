@@ -38,10 +38,17 @@ async function signFields(type, fields, protect = true) {
 }
 
 const rows = [];
-for (const cap of [2n ** 128n - 1n, 2n ** 128n, 2n ** 256n - 1n, 2n ** 256n]) {
+// These names also identify the TestInvalidTransactionA-D request histories.
+for (const [name, cap] of [
+  ["A", 2n ** 128n - 1n],
+  ["B", 2n ** 128n],
+  ["C", 2n ** 256n - 1n],
+  ["D", 2n ** 256n],
+]) {
   const { hash, raw } = await sign(cap);
   const wide = cap >> 256n !== 0n;
   rows.push({
+    name,
     cap: cap.toString(),
     hash,
     raw,
@@ -51,21 +58,22 @@ for (const cap of [2n ** 128n - 1n, 2n ** 128n, 2n ** 256n - 1n, 2n ** 256n]) {
 }
 // With DA price 1 and an empty call, the transfer to OperationsVault is 128.
 const ordering = [];
-for (const [balance, nonce, gas, tip, cap, first] of [
-  [127, 1, 2 ** 32, 1, 2, "DA balance"],
-  [200000, 1, 2 ** 32, 1, 2, "nonce"],
-  [200000, 1, 65000, 3, 2, "nonce"],
-  [200000, 0, 2 ** 32, 1, 2, "transaction total gas limit exceeded"],
-  [200000, 0, 65000, 3, 2, "tip above cap"],
-  [200000, 0, 65000, 0, 0, "fee below base"],
-  [130127, 0, 65000, 1, 2, "gas purchase"],
-  [130128, 0, 65000, 1, 2, "valid"],
+for (const [name, balance, nonce, gas, tip, cap, first] of [
+  ["balance before nonce", 127, 1, 2 ** 32, 1, 2, "DA balance"],
+  ["nonce before gas limit", 200000, 1, 2 ** 32, 1, 2, "nonce"],
+  ["nonce before tip", 200000, 1, 65000, 3, 2, "nonce"],
+  ["gas limit overflow", 200000, 0, 2 ** 32, 1, 2, "transaction total gas limit exceeded"],
+  ["tip above cap", 200000, 0, 65000, 3, 2, "tip above cap"],
+  ["fee below base", 200000, 0, 65000, 0, 0, "fee below base"],
+  ["purchase short by one", 130127, 0, 65000, 1, 2, "gas purchase"],
+  ["exact purchase", 130128, 0, 65000, 1, 2, "valid"],
   // Amsterdam charges 12000 for the sender and 3000 for this recipient.
-  [200000, 0, 14999, 1, 2, "intrinsic gas"],
-  [200000, 0, 15000, 1, 2, "valid"],
-  [200000, 0, 20999, 1, 2, "valid"],
+  ["below intrinsic", 200000, 0, 14999, 1, 2, "intrinsic gas"],
+  ["exact intrinsic", 200000, 0, 15000, 1, 2, "valid"],
+  ["below legacy intrinsic", 200000, 0, 20999, 1, 2, "valid"],
 ]) {
   ordering.push({
+    name,
     ...(await sign(cap, nonce, gas, tip)),
     balance,
     first,
@@ -84,22 +92,35 @@ const two = uint(2);
 const empty = "0x";
 const call = [uint(65000), destination, empty, empty];
 const dynamic = [chain, empty, one, two, ...call, []];
-for (const [type, fields, first, debit, protect] of [
-  [0, [empty, two, ...call], "valid", 128, false],
-  [0, [empty, two, ...call], "valid", 128],
-  [0, [one, wide, ...call], "nonce", 128, false],
-  [0, [one, wide, ...call], "nonce", 128],
-  [1, [chain, one, maximum, ...call, []], "nonce", 128],
-  [2, [chain, empty, one, maximum, ...call, []], "gas purchase", 128],
-  [4, [chain, one, one, wide, ...call, [], []], "nonce", 128],
-  [4, [...dynamic, []], "empty authorization list", 128],
-  [2, [uint(761002), ...dynamic.slice(1)], "chain ID", 0],
-  [3, [...dynamic, one, ["0x01" + "00".repeat(31)]], "unsupported type", 0],
+for (const [name, type, fields, first, debit, protect] of [
+  ["unprotected legacy", 0, [empty, two, ...call], "valid", 128, false],
+  ["protected legacy", 0, [empty, two, ...call], "valid", 128],
+  ["wide unprotected legacy", 0, [one, wide, ...call], "nonce", 128, false],
+  ["wide protected legacy", 0, [one, wide, ...call], "nonce", 128],
+  ["wide EIP-2930", 1, [chain, one, maximum, ...call, []], "nonce", 128],
+  ["wide EIP-1559", 2, [chain, empty, one, maximum, ...call, []], "gas purchase", 128],
+  ["wide EIP-7702", 4, [chain, one, one, wide, ...call, [], []], "nonce", 128],
+  ["empty authorizations", 4, [...dynamic, []], "empty authorization list", 128],
+  ["wrong chain", 2, [uint(761002), ...dynamic.slice(1)], "chain ID", 0],
+  ["disabled blob", 3, [...dynamic, one, ["0x01" + "00".repeat(31)]], "unsupported type", 0],
   // One zero byte costs four gas intrinsically but 64 at the Amsterdam floor.
-  [2, [chain, empty, one, two, uint(15063), destination, empty, "0x00", []], "floor gas", 129],
-  [2, [chain, empty, one, two, uint(15064), destination, empty, "0x00", []], "valid", 129],
+  [
+    "below calldata floor",
+    2,
+    [chain, empty, one, two, uint(15063), destination, empty, "0x00", []],
+    "floor gas",
+    129,
+  ],
+  [
+    "exact calldata floor",
+    2,
+    [chain, empty, one, two, uint(15064), destination, empty, "0x00", []],
+    "valid",
+    129,
+  ],
 ]) {
   ordering.push({
+    name,
     ...(await signFields(type, fields, protect)),
     balance: 200000,
     first,
@@ -109,18 +130,19 @@ for (const [type, fields, first, debit, protect] of [
 }
 // A canonical typed envelope can fail both chain selection and signature
 // recovery. The same chain check precedes full-width fee conversion.
-for (const [network, cap, v, r, first] of [
-  [uint(761002), two, empty, empty, "chain ID"],
-  [uint(761002), uint(2n ** 256n), empty, empty, "chain ID"],
-  [uint(761002), two, two, one, "chain ID"],
-  [uint(2n ** 64n), two, empty, one, "chain ID"],
-  [chain, two, two, one, "transaction signature"],
-  [chain, two, one, uint(2n ** 256n), "transaction encoding"],
-  [uint(761002), two, empty, uint(2n ** 256n), "transaction encoding"],
+for (const [name, network, cap, v, r, first] of [
+  ["chain before signature", uint(761002), two, empty, empty, "chain ID"],
+  ["chain before fee width", uint(761002), uint(2n ** 256n), empty, empty, "chain ID"],
+  ["chain before parity", uint(761002), two, two, one, "chain ID"],
+  ["oversized chain ID", uint(2n ** 64n), two, empty, one, "chain ID"],
+  ["invalid parity", chain, two, two, one, "transaction signature"],
+  ["oversized signature", chain, two, one, uint(2n ** 256n), "transaction encoding"],
+  ["encoding before chain", uint(761002), two, empty, uint(2n ** 256n), "transaction encoding"],
 ]) {
   const fields = [network, empty, one, cap, ...call, []];
   const raw = concatHex(["0x02", toRlp([...fields, v, r, empty])]);
   ordering.push({
+    name,
     hash: keccak256(concatHex(["0x02", toRlp(fields)])),
     raw,
     balance: 200000,
@@ -130,13 +152,13 @@ for (const [network, cap, v, r, first] of [
 }
 // Geth derives a protected legacy network from the full V scalar.
 const legacy = [empty, two, ...call];
-for (const [v, first] of [
-  [2n ** 192n + 35n, "chain ID"],
-  [0, "transaction signature"],
+for (const [name, v, first] of [
+  ["wide legacy chain ID", 2n ** 192n + 35n, "chain ID"],
+  ["invalid legacy parity", 0, "transaction signature"],
 ]) {
   const raw = toRlp([...legacy, uint(v), one, empty]);
   const hash = keccak256(toRlp(v ? [...legacy, uint(2n ** 191n), empty, empty] : legacy));
-  ordering.push({ hash, raw, balance: 200000, first, debit: 0 });
+  ordering.push({ name, hash, raw, balance: 200000, first, debit: 0 });
 }
 // A zero-value call to another address costs 15,000 base gas. Amsterdam
 // charges 64 floor gas per calldata byte even when every byte is zero.

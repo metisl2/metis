@@ -179,6 +179,7 @@ func TestCandidateTransactions(t *testing.T) {
 	t.Run("admission order", func(t *testing.T) {
 		var vectors struct {
 			Ordering []struct {
+				Name     string
 				Raw      hexutil.Bytes
 				First    string
 				Balance  uint64
@@ -228,13 +229,13 @@ func TestCandidateTransactions(t *testing.T) {
 				t.Fatalf("floor cap for %d zero bytes: want %s, got %v", len(data), row.First, err)
 			}
 		}
-		for i, row := range vectors.Ordering {
+		for _, row := range vectors.Ordering {
 			expected := verdict[row.First]
 			if row.First == "transaction encoding" {
 				var tx types.Transaction
 				expected = tx.UnmarshalBinary(row.Raw)
 				if expected == nil {
-					t.Fatalf("case %d: geth decoded malformed transaction", i)
+					t.Fatalf("case %s: geth decoded malformed transaction", row.Name)
 				}
 			}
 			stateCopy := db.Copy()
@@ -245,14 +246,14 @@ func TestCandidateTransactions(t *testing.T) {
 			_, err := execution.ExecuteInput(t.Context(), bc, parent, src, header, input, fees)
 			fault, ok := errors.AsType[*execution.AdmissionFailure](err)
 			if !ok {
-				t.Fatalf("case %d: %v", i, err)
+				t.Fatalf("case %s: %v", row.Name, err)
 			}
 			if row.First == "valid" {
 				if fault.Index != 1 {
 					t.Fatal("valid transaction rejected", err)
 				}
 			} else if fault.Index != 0 || (row.First == "DA balance" && fault.Err.Error() != "insufficient DA balance") || (row.First != "DA balance" && !errors.Is(err, expected)) {
-				t.Fatalf("case %d: want %s, got %v", i, row.First, err)
+				t.Fatalf("case %s: want %s, got %v", row.Name, row.First, err)
 			}
 			if row.GasDebit != 0 {
 				// Inspect the pinned geth trial at the intrinsic/floor error.
@@ -271,7 +272,7 @@ func TestCandidateTransactions(t *testing.T) {
 				_, err = core.ApplyMessage(evm, msg, core.NewGasPool(header.GasLimit))
 				evm.Release()
 				if !errors.Is(err, expected) || !trial.GetBalance(sender).Eq(uint256.NewInt(row.Balance-row.Debit-row.GasDebit)) {
-					t.Fatalf("case %d: balance after %s = %v, error %v", i, row.First, trial.GetBalance(sender), err)
+					t.Fatalf("case %s: balance after %s = %v, error %v", row.Name, row.First, trial.GetBalance(sender), err)
 				}
 			}
 			// Missing state takes priority over every later error, even with
@@ -283,10 +284,10 @@ func TestCandidateTransactions(t *testing.T) {
 			_, err = execution.ExecuteInput(t.Context(), bc, parent, incomplete, header, input, fees)
 			if row.Debit > 0 || row.First == "DA balance" {
 				if !errors.Is(err, reader.cause) || errors.As(err, &fault) {
-					t.Fatalf("case %d: missing sender proof: %v", i, err)
+					t.Fatalf("case %s: missing sender proof: %v", row.Name, err)
 				}
 			} else if !errors.As(err, &fault) || !errors.Is(err, expected) {
-				t.Fatalf("case %d: earlier envelope failure lost: %v", i, err)
+				t.Fatalf("case %s: earlier envelope failure lost: %v", row.Name, err)
 			}
 			if row.First == "fee below base" {
 				reader.cause = nil
