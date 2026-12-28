@@ -224,7 +224,7 @@ func (idx *deliveryIndex) rebuild(t *testing.T, dir string, counts []int) {
 		state.AccumulatorOut, state.ReplayOut = state.AccumulatorIn, state.ReplayIn
 		for j := range rows {
 			r := &rows[j]
-			h := r.Header.Height
+			h := r.Header().Height
 			var signed []byte
 			if idx.Range == "maximum" {
 				signed = maximum.Steps[h-1].Record
@@ -232,27 +232,30 @@ func (idx *deliveryIndex) rebuild(t *testing.T, dir string, counts []int) {
 				signed, err = os.ReadFile(filepath.Join(dir, "history", fmt.Sprintf("%d.ssz", h)))
 				check(err)
 			}
-			raw := deliverySSZ(t, r)
+			raw, err := r.MarshalSSZ()
+			check(err)
 			record, err := protocol.DecodeRecord(signed)
 			check(err)
 			public, err := record.PublicReplay()
 			check(err)
+			projection, err := public.MarshalSSZ()
+			check(err)
 			native := signed[16:le.Uint32(signed[4:])]
-			if !bytes.Equal(raw, deliverySSZ(t, &public)) || idx.Range == "maximum" && (len(signed) != 1059946 || len(native) != 1049380 || len(raw) != 804) {
+			if !bytes.Equal(raw, projection) || idx.Range == "maximum" && (len(signed) != 1059946 || len(native) != 1049380 || len(raw) != 804) {
 				t.Fatal("signed projection", h)
 			}
 			entry.R += 4 + max(len(raw), len(native))
-			hash, err := protocol.ReplayRecordHash(h, raw)
+			hash, err := protocol.HashPublicRecord(h, raw)
 			check(err)
 			roots, err := r.AuthRoots()
 			check(err)
 			state.AccumulatorOut, err = r.AppendAuthHeight(state.AccumulatorOut)
 			check(err)
-			state.ReplayOut = hashWords("METIS_REPLAY_STEP_V1", state.ReplayOut, hash)
-			root, err := protocol.HashTreeRoot(&r.Header)
+			state.ReplayOut = hashWords("METIS_REPLAY_STEP_V1", state.ReplayOut, common.Hash(hash))
+			root, err := protocol.HashTreeRoot(new(r.Header()))
 			check(err)
 			block := common.Hash(protocol.DeriveBlockID(protocol.HeaderRoot(root)))
-			entry.Steps = append(entry.Steps, deliveryStep{h, len(raw), len(native), block, hash, roots, state.ReplayOut, state.AccumulatorOut})
+			entry.Steps = append(entry.Steps, deliveryStep{h, len(raw), len(native), block, common.Hash(hash), roots, state.ReplayOut, state.AccumulatorOut})
 		}
 		post := in.Post
 		if i+1 < len(in.Prepared) {

@@ -346,16 +346,16 @@ func TestFinalizedSnapshot(t *testing.T) {
 	defer func() { _ = ref.Close() }()
 	// The H2 candidate is not yet published. The H1 update is visible in
 	// CL, while L1Origin still reflects Genesis until the NORMAL at H4.
-	h1, err := ref.Records().InstalledReplay(1)
+	h1, err := ref.Records().InstalledPublicReplay(1)
 	if err != nil {
 		t.Fatal(err)
 	}
-	h2, err := ref.Records().InstalledReplay(2)
+	h2, err := ref.Records().InstalledPublicReplay(2)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(base.Sources) != 1 || base.Sources[0].Root != h1.BuildContext().PublicationPlan ||
-		base.Source.parentRoot != base.Sources[0].Root || base.Source.parentRoot == h2.BuildContext().PublicationPlan ||
+	if len(base.Sources) != 1 || base.Sources[0].Root != h1.Body().BuildContext().PublicationPlan ||
+		base.Source.parentRoot != base.Sources[0].Root || base.Source.parentRoot == h2.Body().BuildContext().PublicationPlan ||
 		base.Source.applied != img.GenesisAnchorRoot() || n.frozen.Outbox != (common.Address{}) {
 		t.Fatal("expected H1 Published, Genesis Applied, pending H2 UPDATE and no bridge")
 	}
@@ -877,11 +877,11 @@ func TestFinalizedSnapshotSignatureRange(t *testing.T) {
 		t.Fatal("expected H2 checkpoint with no installed records")
 	}
 	// Build a delayed, signed Open against the actual checkpoint parent.
-	next, err := native.Records().InstalledReplay(dst.Head().H + 1)
+	next, err := native.Records().InstalledPublicReplay(dst.Head().H + 1)
 	if err != nil {
 		t.Fatal(err)
 	}
-	o, err := dst.open(next.BuildContext().OpenTime+1, next.Attempt())
+	o, err := dst.open(next.Body().BuildContext().OpenTime+1, next.Body().Attempt())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -893,7 +893,7 @@ func TestFinalizedSnapshotSignatureRange(t *testing.T) {
 		if err != nil {
 			return EvidenceHeight{}, err
 		}
-		r, err := native.Records().InstalledReplay(h)
+		r, err := native.Records().InstalledNativeReplay(h)
 		return EvidenceHeight{Record: r, Source: b.Source, Witness: b.Witness}, err
 	}
 	t.Run("preserve observed Open on reinstall", func(t *testing.T) {

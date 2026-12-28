@@ -22,11 +22,11 @@ func TestPreparedInvalidCandidateRepair(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	full, err := signed.ReplayInputs()
+	full, err := signed.NativeReplay()
 	if err != nil {
 		t.Fatal(err)
 	}
-	public, err := full.PublicSSZ()
+	public, err := full.Public().MarshalSSZ()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -96,16 +96,20 @@ func TestPreparedInvalidCandidateRepair(t *testing.T) {
 				}
 				check(reader.Close())
 				for _, bad := range []string{"public", "wrong bytes", "wrong header"} {
-					err = RepairInvalidCandidate(t.Context(), dir, p.ID, 3, func(_ context.Context, r protocol.ReplayRecord) (*protocol.ReplayRecord, error) {
+					err = RepairInvalidCandidate(t.Context(), dir, p.ID, 3, func(_ context.Context, r protocol.PublicReplay) (*protocol.NativeReplay, error) {
 						if bad == "public" {
-							return &r, nil
+							return nil, protocol.ErrMissingCandidate
 						}
-						altered := full
+						wrong := *signed
 						if bad == "wrong bytes" {
-							altered.OriginalInput = bytes.Clone(full.OriginalInput)
-							altered.OriginalInput[0] ^= 1
+							wrong.OriginalInput = bytes.Clone(signed.OriginalInput)
+							wrong.OriginalInput[0] ^= 1
 						} else {
-							altered.Header.Height++
+							wrong.Header.Height++
+						}
+						altered, err := wrong.NativeReplay()
+						if err != nil {
+							return nil, err
 						}
 						return &altered, nil
 					})
@@ -123,9 +127,9 @@ func TestPreparedInvalidCandidateRepair(t *testing.T) {
 				t.Fatal("wrong batch")
 			}
 			called := false
-			err = RepairInvalidCandidate(t.Context(), dir, p.ID, 3, func(_ context.Context, r protocol.ReplayRecord) (*protocol.ReplayRecord, error) {
+			err = RepairInvalidCandidate(t.Context(), dir, p.ID, 3, func(_ context.Context, r protocol.PublicReplay) (*protocol.NativeReplay, error) {
 				called = true
-				if !r.PublicOnly() || !r.EqualPublic(&full) {
+				if r.Kind() != protocol.InvalidPayload || !r.Equal(full.Public()) {
 					t.Fatal("not frozen public identity")
 				}
 				return &full, nil
@@ -156,7 +160,7 @@ func TestPreparedInvalidCandidateRepair(t *testing.T) {
 				if !reflect.DeepEqual(got, p) || len(page.IDs) != 1 || page.IDs[0] != p.ID {
 					t.Fatal("changed task or duplicate publication")
 				}
-				for kind, want := range map[ProverInputKind][]byte{ReplayInput: public, InvalidCandidateInput: full.OriginalInput} {
+				for kind, want := range map[ProverInputKind][]byte{ReplayInput: public, InvalidCandidateInput: signed.OriginalInput} {
 					data, err := reopened.PreparedInput(p.ID, 3, kind)
 					check(err)
 					if !bytes.Equal(data, want) {

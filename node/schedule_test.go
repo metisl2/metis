@@ -159,15 +159,15 @@ func TestValidatorUpdateReplay(t *testing.T) {
 	if err = n.Import(t.Context(), raw); err != nil {
 		t.Fatal(err)
 	}
-	r, err := n.Records().InstalledReplay(1)
+	r, err := n.Records().InstalledNativeReplay(1)
 	root, rootErr := img.AnchorRoot(child)
-	if err != nil || rootErr != nil || !r.IsValidator() || n.source.parentRoot != root || root == img.GenesisAnchorRoot() {
+	if err != nil || rootErr != nil || !r.Public().Body().IsValidator() || n.source.parentRoot != root || root == img.GenesisAnchorRoot() {
 		t.Fatal("missing Validator UPDATE", err)
 	}
 	for _, signed := range []bool{true, false} {
 		replica := installed(t, t.TempDir(), img)
 		defer func() { _ = replica.Close() }()
-		if err := replica.StageReplayHistory(&h, &r); err != nil {
+		if err := replica.StageReplayHistory(&h, new(r.Public())); err != nil {
 			t.Fatal(err)
 		}
 		if signed {
@@ -264,14 +264,14 @@ func TestUpdateOnRetriedOpen(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			input, err := record.ReplayInputs()
+			input, err := record.NativeReplay()
 			if err != nil {
 				t.Fatal(err)
 			}
 			for _, signed := range []bool{true, false} {
 				offline := installed(t, t.TempDir(), img)
 				defer func() { _ = offline.Close() }()
-				if err := offline.StageReplayHistory(&h, &input); err != nil {
+				if err := offline.StageReplayHistory(&h, new(input.Public())); err != nil {
 					t.Fatal(err)
 				}
 				if signed {
@@ -456,7 +456,7 @@ func TestClosedOpenScheduleRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 	r, err := n.signingReplay(1)
-	production, _ := r.Auction()
+	production, _ := r.Public().Body().Auction()
 	if err != nil || production.Open.Attempt != 3 || production.Open.ProtocolVersion != 2 {
 		t.Fatal("compatible V2 retry", err)
 	}

@@ -41,7 +41,7 @@ func installedTestRange(t *testing.T, n *Node, start, end uint64) (testRangeVeri
 	route := common.Hash{1}
 	proof := protocol.ProofArtifact{Kind: protocol.SignatureRangeProof, ProgramID: route, VerifyingKeyID: route, FormatID: route, PublicValues: j.Bytes(), Proof: []byte{1}}
 	load := func(h uint64) (EvidenceHeight, error) {
-		r, err := n.Records().InstalledReplay(h)
+		r, err := n.Records().InstalledNativeReplay(h)
 		if err != nil {
 			return EvidenceHeight{}, err
 		}
@@ -99,11 +99,11 @@ func TestScheduledRevealRecovery(t *testing.T) {
 		t.Fatal("collector and batch builder disagree", err)
 	}
 	records, keys, err := da.RecoverBatchWithKeys(m, blobs, nil, img.Schedule, img.GenesisAnchorRoot())
-	if err != nil || len(records) != 1 || records[0].BuildContext().ProtocolVersion != 2 || len(keys) != 1 {
+	if err != nil || len(records) != 1 || records[0].Body().BuildContext().ProtocolVersion != 2 || len(keys) != 1 {
 		t.Fatal("wrong V2 dictionary", err)
 	}
-	input := EvidenceHeight{Record: records[0].ReplayRecord, Keys: keys}
-	if err := f.replica.checkRangeKeys(&EvidenceHeight{Record: records[0].ReplayRecord}, nil); err != nil {
+	input := records[0].PublicReplay
+	if err := f.replica.checkRangeKeys(input, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 
@@ -131,7 +131,7 @@ func TestScheduledRevealRecovery(t *testing.T) {
 					}
 				}
 			}
-			if err := dst.checkRangeKeys(&input, staged); !errors.Is(err, protocol.ErrUnsupportedSignatureAlgorithm) {
+			if err := dst.checkRangeKeys(input, keys, staged); !errors.Is(err, protocol.ErrUnsupportedSignatureAlgorithm) {
 				t.Fatal("accepted retired reveal or misclassified it as missing", err)
 			}
 		})
@@ -154,7 +154,7 @@ func TestSignatureRangeAtomicRecovery(t *testing.T) {
 	}
 	a := protocol.ProofArtifact{Kind: protocol.SignatureRangeProof, ProgramID: routeID, VerifyingKeyID: routeID, FormatID: routeID, PublicValues: j.Bytes(), Proof: []byte{1}}
 	load := func(h uint64) (EvidenceHeight, error) {
-		r, err := native.Records().InstalledReplay(h)
+		r, err := native.Records().InstalledNativeReplay(h)
 		if err != nil {
 			return EvidenceHeight{}, err
 		}
@@ -168,14 +168,15 @@ func TestSignatureRangeAtomicRecovery(t *testing.T) {
 		if err := n.InstallSignatureRange(t.Context(), testRangeVerifier{j}, &a, load); err != nil {
 			t.Fatal(err)
 		}
-		r, digest, err := storage.LoadReplay(n.cl, 1)
+		r, err := storage.LoadPublicReplay(n.cl, 1)
+		digest := r.RecordHash()
 		if err != nil {
 			t.Fatal(err)
 		}
 		if err := n.cl.Put(storage.AuthenticatedReplayKey(1), digest[:]); err != nil {
 			t.Fatal(err)
 		}
-		if got, err := n.authenticatedReplay(1, true); err != nil || !got.EqualInputs(r) {
+		if got, err := n.authenticatedReplay(1); err != nil || !got.Equal(r) {
 			t.Fatal("coexisting valid references", err)
 		}
 		if err := n.cl.Put(storage.FinalizedReplayKey(1), digest[:]); err != nil {

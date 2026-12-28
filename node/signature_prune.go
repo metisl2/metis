@@ -215,8 +215,10 @@ func (n *Node) releaseHeight(rows ethdb.Batch, stored installedReplay, id common
 	if !stored.online {
 		return nil
 	}
-	h := stored.record.Header.Height
-	if err := rows.Put(storage.FinalizedReplayKey(h), append(id.Bytes(), stored.hash[:]...)); err != nil {
+	pRecord := stored.row.Public()
+	hash := pRecord.RecordHash()
+	h := pRecord.Header().Height
+	if err := rows.Put(storage.FinalizedReplayKey(h), append(id.Bytes(), hash[:]...)); err != nil {
 		return err
 	}
 	if err := rows.Delete(storage.SignatureReplayKey(h)); err != nil {
@@ -231,7 +233,7 @@ func (n *Node) releaseHeight(rows ethdb.Batch, stored installedReplay, id common
 	if err != nil {
 		return err
 	}
-	refs, err := n.releasablePoPs(stored.record)
+	refs, err := n.releasablePoPs(&pRecord)
 	if err != nil {
 		return err
 	}
@@ -247,8 +249,8 @@ func (n *Node) releaseHeight(rows ethdb.Batch, stored installedReplay, id common
 	return rows.Delete(key)
 }
 
-func (n *Node) releasablePoPs(replay *protocol.ReplayRecord) ([]protocol.KeyRevealCommitment, error) {
-	if protocol.CommitResult(replay.Header.Kind) != protocol.Normal {
+func (n *Node) releasablePoPs(replay *protocol.PublicReplay) ([]protocol.KeyRevealCommitment, error) {
+	if protocol.CommitResult(replay.Header().Kind) != protocol.Normal {
 		return nil, nil
 	}
 	obligations, err := replay.KeyRevealAuthStatements()
@@ -334,10 +336,10 @@ func (n *Node) ReconcileSigningBatch(s *rolesigner.Signer, coverage da.RecoveryC
 	if err := n.CheckSignaturePins(m.StartHeight, m.EndHeight); err != nil {
 		return err
 	}
-	return s.ReconcileBatch(m.StartHeight, a, func(h uint64) (protocol.ReplayRecord, error) {
+	return s.ReconcileBatch(m.StartHeight, a, func(h uint64) (protocol.NativeReplay, error) {
 		r, err := n.signingReplay(h)
 		if err == nil && retire {
-			_, err = n.releasablePoPs(&r)
+			_, err = n.releasablePoPs(new(r.Public()))
 		}
 		return r, err
 	}, n.verifySigningRetirement, retire)

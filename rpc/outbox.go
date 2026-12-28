@@ -69,9 +69,9 @@ func (a *nativeAPI) GetOutboxBlock(height hexutil.Uint64) (*OutboxBlock, error) 
 // walking back from a finalized Accepted when the primary node is still behind.
 func (a *nativeAPI) GetOutboxHistoryHeader(height hexutil.Uint64) (*protocol.ResultHeader, error) {
 	node := a.read()
-	record, err := node.InstalledReplay(uint64(height))
+	record, err := node.InstalledPublicReplay(uint64(height))
 	if err != nil {
 		return nil, err
 	}
-	return &record.Header, nil
+	return new(record.Header()), nil
 }

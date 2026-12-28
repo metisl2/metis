@@ -112,23 +112,24 @@ func (n *Node) observeInstalledAuction(a *protocol.PublicAuction, verifyRoute fu
 	if n.halted {
 		return consensus.ErrSafetyHalt
 	}
-	r, err := n.authenticatedReplay(a.Open.Height, true)
+	stored, err := n.authenticatedRow(a.Open.Height)
 	if err != nil {
 		return err
 	}
-	if a.Open.Parent != r.BuildContext().Parent {
+	r := stored.row.Public()
+	if a.Open.Parent != r.Body().BuildContext().Parent {
 		return errors.New("delayed Open differs from installed parent")
 	}
-	network := protocol.NetworkInstanceID(r.BuildContext().NetworkInstanceID)
-	key, err := protocol.ResolveHistoricalKey(network, r.BuildContext().ValidatorKeyID, n.PublicKey)
+	network := protocol.NetworkInstanceID(r.Body().BuildContext().NetworkInstanceID)
+	key, err := protocol.ResolveHistoricalKey(network, r.Body().BuildContext().ValidatorKeyID, n.PublicKey)
 	if err != nil {
 		return err
 	}
 	ref := key.Record(network)
-	installed, auction := r.Auction()
+	installed, auction := r.Body().Auction()
 	if !auction || a.Open != installed.Open {
-		parent := n.GetHeader(r.BuildContext().Parent.ExecutionHash, r.BuildContext().Parent.E)
-		open, err := consensus.Open(r.BuildContext().Parent, ref, n.image, parent, a.Open.PublicationPlan, a.Open.OpenTime, a.Open.Attempt, r.BuildContext().MaxCandidateBytes)
+		parent := n.GetHeader(r.Body().BuildContext().Parent.ExecutionHash, r.Body().BuildContext().Parent.E)
+		open, err := consensus.Open(r.Body().BuildContext().Parent, ref, n.image, parent, a.Open.PublicationPlan, a.Open.OpenTime, a.Open.Attempt, r.Body().BuildContext().MaxCandidateBytes)
 		if err != nil {
 			return err
 		}
@@ -139,7 +140,7 @@ func (n *Node) observeInstalledAuction(a *protocol.PublicAuction, verifyRoute fu
 	policy := n.image.Schedule.RulesAt(a.Open.ExecutionTime).Signing
 	if verifyRoute != nil {
 		if err := verifyRoute(consensus.RouteAuthority{
-			Instance: r.BuildContext().NetworkInstanceID, SignaturePolicy: policy, PublicKey: n.PublicKey,
+			Instance: r.Body().BuildContext().NetworkInstanceID, SignaturePolicy: policy, PublicKey: n.PublicKey,
 			Validator: ref,
 		}); err != nil {
 			return err
@@ -155,9 +156,13 @@ func (n *Node) observeInstalledAuction(a *protocol.PublicAuction, verifyRoute fu
 		_, err := n.rememberPublicNotice(a)
 		return err
 	}
-	result, err := n.Records().InstalledRecord(r.BuildContext().Height)
+	result, err := n.Records().InstalledRecord(r.Body().BuildContext().Height)
 	if errors.Is(err, storage.ErrSignedRecordUnavailable) {
-		result, err = protocol.MarshalSSZ(&r)
+		if f, ok := stored.row.Native(); ok {
+			result, err = f.MarshalSSZ()
+		} else {
+			result, err = r.MarshalSSZ()
+		}
 	}
 	if err != nil {
 		return err

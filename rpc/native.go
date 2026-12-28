@@ -115,14 +115,12 @@ func (a *nativeAPI) GetSignedRecord(height hexutil.Uint64) (hexutil.Bytes, error
 
 // GetReplayRecord returns the canonical unsigned inputs of an installed height.
 func (a *nativeAPI) GetReplayRecord(height hexutil.Uint64) (hexutil.Bytes, error) {
-	record, err := a.read().InstalledReplay(uint64(height))
+	record, err := a.read().InstalledNativeReplay(uint64(height))
 	if err != nil {
 		return nil, err
 	}
-	if record.PublicOnly() {
-		return nil, protocol.ErrMissingCandidate
-	}
-	return protocol.MarshalSSZ(&record)
+
+	return record.MarshalSSZ()
 }
 
 type Sequencer struct {
@@ -543,7 +541,7 @@ func (a *nativeAPI) GetNativeConfig(ctx context.Context, height *hexutil.Uint64)
 // Registry fields in the same reply describe the installed post-state.
 func (result *NativeConfig) withProduction(node InstalledView) (*NativeConfig, error) {
 	head := result.Head
-	replay, err := node.InstalledReplay(head.H)
+	replay, err := node.InstalledPublicReplay(head.H)
 	if err != nil {
 		return nil, err
 	}
@@ -551,20 +549,20 @@ func (result *NativeConfig) withProduction(node InstalledView) (*NativeConfig, e
 	if err != nil {
 		return nil, err
 	}
-	if replay.BuildContext().Height != head.H || replay.BuildContext().Parent != parent || replay.Header.ConsensusRoot != head.ConsensusRoot || replay.Header.ExecutionHash != head.ExecutionHash {
+	if replay.Body().BuildContext().Height != head.H || replay.Body().BuildContext().Parent != parent || replay.Header().ConsensusRoot != head.ConsensusRoot || replay.Header().ExecutionHash != head.ExecutionHash {
 		return nil, errors.New("installed build context differs from queried history")
 	}
-	c := replay.BuildContext()
+	c := replay.Body().BuildContext()
 	result.ExecutionTime = hexutil.Uint64(c.ExecutionTime)
 	result.ProtocolVersion = hexutil.Uint64(c.ProtocolVersion)
 	active, err := prior.Eligible(c.OpenTime)
 	if err != nil {
 		return nil, err
 	}
-	if (len(active) == 0) != replay.IsValidator() {
+	if (len(active) == 0) != replay.Body().IsValidator() {
 		return nil, errors.New("installed producer differs from parent eligibility")
 	}
-	if a, ok := replay.Auction(); !ok {
+	if a, ok := replay.Body().Auction(); !ok {
 		result.ProductionSource = new("validator")
 	} else {
 		result.ProductionSource = new("auction")
@@ -579,7 +577,7 @@ func (result *NativeConfig) withProduction(node InstalledView) (*NativeConfig, e
 		result.AuctionID = &id
 		result.AuctionHeight = new(hexutil.Uint64(head.H))
 	}
-	result.OpenTime = new(hexutil.Uint64(replay.BuildContext().OpenTime))
+	result.OpenTime = new(hexutil.Uint64(replay.Body().BuildContext().OpenTime))
 
 	result.ActiveSequencerIndices = make([]hexutil.Uint64, len(active))
 	for i, index := range active {

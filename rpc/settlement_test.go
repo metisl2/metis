@@ -84,22 +84,22 @@ func TestRecoveredSettlementRPC(t *testing.T) {
 	client := rpc.DialInProc(s)
 	defer client.Close()
 	for h := uint64(1); h <= replayed.H; h++ {
-		want, err := producer.Records().InstalledReplay(h)
+		want, err := producer.Records().InstalledNativeReplay(h)
 		if err != nil {
 			t.Fatal(err)
 		}
-		expected, err := protocol.MarshalSSZ(&want)
+		expected, err := want.MarshalSSZ()
 		if err != nil {
 			t.Fatal(err)
 		}
 		var got hexutil.Bytes
 		local, err := n.Records().InstalledReplay(h)
-		if err != nil || !local.EqualPublic(&want) {
+		if err != nil || !local.Public().Equal(want.Public()) {
 			t.Fatal("public projection", h, err)
 		}
 		err = client.CallContext(t.Context(), &got, "metis_getReplayRecord", hexutil.Uint64(h))
-		if protocol.CommitResult(want.Header.Kind) == protocol.InvalidPayload {
-			if !local.PublicOnly() || err == nil || err.Error() != protocol.ErrMissingCandidate.Error() || len(got) > 0 {
+		if want.Public().Kind() == protocol.InvalidPayload {
+			if _, ok := local.Native(); ok || err == nil || err.Error() != protocol.ErrMissingCandidate.Error() || len(got) > 0 {
 				t.Fatal("advertised unavailable native replay", h, err)
 			}
 		} else if err != nil || !bytes.Equal(got, expected) {
@@ -109,7 +109,7 @@ func TestRecoveredSettlementRPC(t *testing.T) {
 			t.Fatalf("signed record RPC fabricated a result at H%d", h)
 		}
 		control, err := producer.InstalledView().SystemCalls(t.Context(), h)
-		if err != nil || control == nil || (len(control.Calls) > 0) != (protocol.CommitResult(want.Header.Kind) == protocol.Normal) {
+		if err != nil || control == nil || (len(control.Calls) > 0) != (want.Public().Kind() == protocol.Normal) {
 			t.Fatalf("invalid signed system call control at H%d: %v", h, err)
 		}
 		wantCalls, err := json.Marshal(control)

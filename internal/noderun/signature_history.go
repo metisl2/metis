@@ -144,10 +144,12 @@ func (s *service) syncEvidenceSuffix(ctx context.Context, step *historyStep, sta
 		if err := gob.NewDecoder(reader).Decode(&row); err != nil { // #nosec G709 -- private, locally encoded staging rows.
 			return input, err
 		}
-		if err := protocol.UnmarshalSSZ(&input.Record, row.Record); err != nil {
+		var err error
+		input.Record, err = protocol.DecodeNativeReplay(row.Record)
+		if err != nil {
 			return input, err
 		}
-		if input.Record.Header.Height != h {
+		if input.Record.Public().Header().Height != h {
 			return input, errors.New("staged replay height mismatch")
 		}
 		input.Source, input.Witness, input.Keys = row.Source, row.Witness, row.Keys
@@ -226,7 +228,7 @@ func (s *service) stageEvidenceSuffix(ctx context.Context, from peer.ID, parent 
 				return err
 			}
 		}
-		raw, err := protocol.MarshalSSZ(&input.Record)
+		raw, err := input.Record.MarshalSSZ()
 		if err != nil {
 			return err
 		}
@@ -319,14 +321,14 @@ func (s *service) fetchEvidenceHeight(ctx context.Context, peers p2p.EvidenceSou
 			break
 		}
 	}
-	if input.Record.Header.Height != h {
+	if input.Record.Public().Header().Height != h {
 		return input, p2p.ErrMissingHistory
 	}
 	next, err := s.fetchEvidenceWitness(ctx, peers, view, *cursor, &input)
 	if err != nil {
 		return input, err
 	}
-	if protocol.CommitResult(input.Record.Header.Kind) == protocol.Normal {
+	if protocol.CommitResult(input.Record.Public().Header().Kind) == protocol.Normal {
 		input.Keys, err = s.fetchRangeKeys(ctx, view, peers.Keys, &input.Record)
 		if err != nil {
 			return input, err
@@ -339,7 +341,7 @@ func (s *service) fetchEvidenceHeight(ctx context.Context, peers p2p.EvidenceSou
 // Keep each attempt scoped to this height. A different Archive may require
 // an entirely different Manifest, even for the same authenticated record.
 func (s *service) fetchEvidenceWitness(ctx context.Context, peers p2p.EvidenceSources, view *metisnode.History, parent metisnode.ArchiveCursor, input *metisnode.EvidenceHeight) (metisnode.ArchiveCursor, error) {
-	h := input.Record.Header.Height
+	h := input.Record.Public().Header().Height
 	try := func(b storage.ReplayBundle, fetchErr error) (metisnode.ArchiveCursor, bool, error) {
 		if fetchErr == nil {
 			next, err := matchEvidenceBundle(ctx, view, b, &input.Record, parent)
@@ -382,21 +384,21 @@ func (s *service) fetchEvidenceWitness(ctx context.Context, peers p2p.EvidenceSo
 }
 
 // A proven record may be available separately from the base bundle.
-func matchEvidenceBundle(ctx context.Context, view *metisnode.History, b storage.ReplayBundle, record *protocol.ReplayRecord, parent metisnode.ArchiveCursor) (metisnode.ArchiveCursor, error) {
+func matchEvidenceBundle(ctx context.Context, view *metisnode.History, b storage.ReplayBundle, record *protocol.NativeReplay, parent metisnode.ArchiveCursor) (metisnode.ArchiveCursor, error) {
 	if len(b.Witness) == 0 {
 		return parent, p2p.ErrMissingWitness
 	}
 	if len(b.Record) != 0 {
 		r, err := protocol.DecodeRecord(b.Record)
-		if err != nil || r.Header != record.Header {
+		if err != nil || r.Header != record.Public().Header() {
 			return parent, p2p.ErrMissingWitness
 		}
 	}
 	return view.CheckReplayBundle(ctx, parent, record, b)
 }
 
-func (s *service) fetchRangeKeys(ctx context.Context, view *metisnode.History, peers []peer.ID, r *protocol.ReplayRecord) (map[protocol.Hash]protocol.SigningKey, error) {
-	obs, err := r.KeyRevealAuthStatements()
+func (s *service) fetchRangeKeys(ctx context.Context, view *metisnode.History, peers []peer.ID, r *protocol.NativeReplay) (map[protocol.Hash]protocol.SigningKey, error) {
+	obs, err := r.Public().KeyRevealAuthStatements()
 	if err != nil {
 		return nil, err
 	}
@@ -435,7 +437,7 @@ func (s *service) checkPeerSignatureConflict(ctx context.Context, from peer.ID, 
 	if j.StartHeight == 0 || j.EndHeight < j.StartHeight || j.EndHeight-j.StartHeight >= maxSignatureSyncHeights {
 		return errors.New("invalid offered interval")
 	}
-	records := make([]protocol.ReplayRecord, 0, j.EndHeight-j.StartHeight+1)
+	records := make([]protocol.NativeReplay, 0, j.EndHeight-j.StartHeight+1)
 	var used int
 	for h := j.StartHeight; ; h++ {
 		page, err := s.host.HistoryAvailability(ctx, from, p2p.AvailabilityRequest{Height: h})
@@ -449,7 +451,7 @@ func (s *service) checkPeerSignatureConflict(ctx context.Context, from peer.ID, 
 		if err != nil {
 			return err
 		}
-		raw, err := protocol.MarshalSSZ(r)
+		raw, err := r.MarshalSSZ()
 		if err != nil {
 			return err
 		}

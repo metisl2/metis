@@ -84,15 +84,15 @@ func recoveredSigningPrefix(t *testing.T, fixture string) (*service, []publicati
 	if s.node.Head() != before || s.node.SourceStatus() != sourceStatus || before.BlockAnchor() != batches[0].Accepted.BlockAnchor {
 		t.Fatal("H2 restart changed the recovered prefix")
 	}
-	r, err := s.node.Records().InstalledReplay(2)
-	if err != nil || r.BuildContext().PublicationPlan == sourceStatus.Published || protocol.CommitResult(r.Header.Kind) == protocol.Normal {
+	r, err := s.node.Records().InstalledPublicReplay(2)
+	if err != nil || r.Body().BuildContext().PublicationPlan == sourceStatus.Published || protocol.CommitResult(r.Header().Kind) == protocol.Normal {
 		t.Fatal("missing CL-only UPDATE", err)
 	}
-	raw, err := s.node.SourceInput(r.BuildContext().PublicationPlan)
+	raw, err := s.node.SourceInput(r.Body().BuildContext().PublicationPlan)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.image.PublishedAnchor(raw, r.BuildContext().PublicationPlan); err != nil {
+	if _, err := s.image.PublishedAnchor(raw, r.Body().BuildContext().PublicationPlan); err != nil {
 		t.Fatal("lost the unpublished candidate", err)
 	}
 	return s, batches, pair
@@ -131,11 +131,11 @@ func TestRecoveredSigningHistory(t *testing.T) {
 			t.Fatalf("matching peer record rejected at H%d: %v", h, err)
 		}
 	}
-	r, err := native.node.Records().InstalledReplay(2)
+	r, err := native.node.Records().InstalledPublicReplay(2)
 	if err != nil {
 		t.Fatal(err)
 	}
-	build, ok := r.Auction()
+	build, ok := r.Body().Auction()
 	if !ok {
 		t.Fatal("expected an auction")
 	}
@@ -265,12 +265,12 @@ func TestRecoveredSigningHistory(t *testing.T) {
 		t.Fatal("pruning changed H5 on restart")
 	}
 	for h := uint64(1); h <= 5; h++ {
-		want, err := native.node.Records().InstalledReplay(h)
+		want, err := native.node.Records().InstalledNativeReplay(h)
 		if err != nil {
 			t.Fatal(err)
 		}
-		got, err := reopened.Records().InstalledReplay(h)
-		if err != nil || !got.EqualInputs(&want) {
+		got, err := reopened.Records().InstalledNativeReplay(h)
+		if err != nil || !got.Equal(want) {
 			t.Fatalf("changed input H%d: %v", h, err)
 		}
 	}
@@ -313,11 +313,12 @@ func checkRecoveredSigningRows(t *testing.T, s *service, facts []protocol.Finali
 	var firstLink, firstInput, secondInputKey, locator []byte
 	for h := uint64(1); h <= 2; h++ {
 		ref, err := db.Get(binary.BigEndian.AppendUint64([]byte("history-replay/"), h))
-		row, hash, readErr := storage.LoadReplay(db, h)
+		row, readErr := storage.LoadPublicReplay(db, h)
+		hash := common.Hash(row.RecordHash())
 		if err != nil || readErr != nil || len(ref) != 3*common.HashLength || common.Hash(ref[:32]) != facts[0].ID || common.Hash(ref[32:64]) != hash || common.Hash(ref[64:]) != facts[1].ID {
 			t.Fatal("wrong recovery interval or proof target", h, err)
 		}
-		inputKey := storage.SourceInputKey(row.BuildContext().PublicationPlan)
+		inputKey := storage.SourceInputKey(row.Body().BuildContext().PublicationPlan)
 		if h == 1 {
 			firstLink = ref
 			firstInput, err = db.Get(inputKey)
@@ -330,7 +331,7 @@ func checkRecoveredSigningRows(t *testing.T, s *service, facts []protocol.Finali
 			if err != nil {
 				t.Fatal(err)
 			}
-			b, err := s.image.PublishedAnchor(raw, row.BuildContext().PublicationPlan)
+			b, err := s.image.PublishedAnchor(raw, row.Body().BuildContext().PublicationPlan)
 			if err != nil {
 				t.Fatal(err)
 			}

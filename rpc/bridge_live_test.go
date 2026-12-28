@@ -346,7 +346,7 @@ func TestBridgePenaltyContinuation(t *testing.T) {
 	recovered, control := open(copyDir), open(filepath.Join(work, "producer"))
 	parent, tip := recovered.Head(), control.Head()
 	r, err := recovered.Records().InstalledReplay(parent.H)
-	if err != nil || !r.PublicOnly() || r.Decision().Predicate != protocol.InvalidTransactionPredicate || tip.H != parent.H+1 {
+	if _, ok := r.Native(); err != nil || ok || r.Public().Body().Decision().Predicate != protocol.InvalidTransactionPredicate || tip.H != parent.H+1 {
 		t.Fatal("expected a public-only penalty and one native successor", err)
 	}
 	box, err := recovered.InstalledOutbox(parent)

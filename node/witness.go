@@ -163,7 +163,7 @@ func (n *History) AdvanceArchiveCursor(ctx context.Context, cur ArchiveCursor, r
 
 // AdvanceProvenArchiveCursor consumes a canonical record under the writer
 // after authenticating the archive's proof or finalized manifest.
-func (n *Node) AdvanceProvenArchiveCursor(ctx context.Context, cur ArchiveCursor, r *protocol.ReplayRecord, b storage.ReplayBundle, anchors RecoveredAnchors) (ArchiveCursor, *consensus.CandidateOpening, error) {
+func (n *Node) AdvanceProvenArchiveCursor(ctx context.Context, cur ArchiveCursor, r *protocol.NativeReplay, b storage.ReplayBundle, anchors RecoveredAnchors) (ArchiveCursor, *consensus.CandidateOpening, error) {
 	work := n.working()
 	work.recoveredAnchors = anchors
 	return work.advanceProvenCursor(ctx, cur, r, b, n.HaltL1Source)
@@ -171,15 +171,15 @@ func (n *Node) AdvanceProvenArchiveCursor(ctx context.Context, cur ArchiveCursor
 
 // CheckReplayBundle tries one untrusted download against a tentative parent.
 // The coordinator confirms a reported conflict separately from installing the range.
-func (n *History) CheckReplayBundle(ctx context.Context, cur ArchiveCursor, r *protocol.ReplayRecord, b storage.ReplayBundle) (ArchiveCursor, error) {
+func (n *History) CheckReplayBundle(ctx context.Context, cur ArchiveCursor, r *protocol.NativeReplay, b storage.ReplayBundle) (ArchiveCursor, error) {
 	work := n.working(&n.installedState, &replayCursor{source: n.publishedSource})
 	conflict := func(*l1source.History, *l1source.History) error { return l1source.ErrFinalityConflict }
 	next, _, err := work.advanceProvenCursor(ctx, cur, r, b, conflict)
 	return next, err
 }
 
-func (work *workingState) advanceProvenCursor(ctx context.Context, cur ArchiveCursor, r *protocol.ReplayRecord, b storage.ReplayBundle, halt sourceHalt) (ArchiveCursor, *consensus.CandidateOpening, error) {
-	return work.advanceArchiveCursor(cur, provenPlan(r), b, halt, func(round consensus.Round, headers func(ethdb.Database) core.ChainContext) (consensus.WitnessResult, error) {
+func (work *workingState) advanceProvenCursor(ctx context.Context, cur ArchiveCursor, r *protocol.NativeReplay, b storage.ReplayBundle, halt sourceHalt) (ArchiveCursor, *consensus.CandidateOpening, error) {
+	return work.advanceArchiveCursor(cur, provenPlan(new(r.Public())), b, halt, func(round consensus.Round, headers func(ethdb.Database) core.ChainContext) (consensus.WitnessResult, error) {
 		return round.ReplayProofWitness(ctx, r, b.Witness, headers)
 	})
 }

@@ -39,14 +39,14 @@ func prefixBase(previous protocol.CommitResult) int {
 }
 
 var (
-	auctionOffset = (protocol.ReplayRecord{ResultBody: func() protocol.ResultBody {
+	auctionOffset = func() protocol.ResultBody {
 		b, err := (protocol.AuctionBuild{}).Body()
 		if err != nil {
 			panic(err)
 		}
 		return b
-	}()}).SizeSSZ()
-	validatorOffset = (protocol.ReplayRecord{ResultBody: protocol.ValidatorBuild{}.Body()}).SizeSSZ()
+	}().ReplayPrefixSize()
+	validatorOffset = protocol.ValidatorBuild{}.Body().ReplayPrefixSize()
 	errCompact      = errors.New("invalid compact record")
 )
 
@@ -118,9 +118,9 @@ type replayLink struct {
 	network common.Hash
 }
 
-func nextLink(r *protocol.ReplayRecord, block common.Hash) (replayLink, error) {
-	h := r.Header
-	c := r.BuildContext()
+func nextLink(r *protocol.PublicReplay, block common.Hash) (replayLink, error) {
+	h := r.Header()
+	c := r.Body().BuildContext()
 	kind := protocol.CommitResult(h.Kind)
 	e := c.Parent.E
 	if kind == protocol.Normal {
@@ -159,24 +159,27 @@ func checkDecision(a *protocol.AuctionBuild, h protocol.ResultHeader) error {
 	return nil
 }
 
-// Both writers validate the scheduled context and body root before projecting
-// the installed record. Also verify the omitted fields and candidate opening.
-func compactObligations(r *protocol.ReplayRecord, previous replayLink) (protocol.ReplayObligations, error) {
-	if err := checkCompactSource(r, previous); err != nil {
-		return protocol.ReplayObligations{}, err
+// Both compact writers check omitted fields before projecting the signed
+// record. An inconsistent Open must be rejected before deriving its payload.
+func compactSource(r *protocol.Record, previous replayLink) (protocol.PublicReplay, error) {
+	body, err := r.Body()
+	if err != nil {
+		return protocol.PublicReplay{}, err
 	}
-	return r.Obligations()
+	if err := checkCompactSource(r.Header, body, previous); err != nil {
+		return protocol.PublicReplay{}, err
+	}
+	return r.PublicReplay()
 }
-
-func checkCompactSource(r *protocol.ReplayRecord, previous replayLink) error {
-	c, h := r.BuildContext(), r.Header
+func checkCompactSource(h protocol.ResultHeader, body protocol.ResultBody, previous replayLink) error {
+	c := body.BuildContext()
 	if err := previous.check(c); err != nil {
 		return err
 	}
 	if c.Pacing != protocol.ResultPacingSeconds || c.MaxCandidateBytes < protocol.MinCandidateBytes || c.MaxCandidateBytes > protocol.MaxCandidateBytes {
 		return errCompact
 	}
-	if a, ok := r.Auction(); ok {
+	if a, ok := body.Auction(); ok {
 		o, err := c.AuctionOpen(a.Open.Attempt)
 		if err != nil || o != a.Open {
 			return errors.New("inconsistent auction Open")
@@ -194,18 +197,18 @@ func checkCompactSource(r *protocol.ReplayRecord, previous replayLink) error {
 		}
 		return checkDecision(&a, h)
 	}
-	if h.Kind != tagNormal || !r.IsValidator() {
+	if h.Kind != tagNormal || !body.IsValidator() {
 		return errCompact
 	}
 	return nil
 }
 
 // appendCompact writes a checked source in its final Segment position.
-func appendCompact(dst []byte, r *protocol.ReplayRecord, previous protocol.CommitResult) []byte {
-	c, h := r.BuildContext(), r.Header
+func appendCompact(dst []byte, r *protocol.PublicReplay, previous protocol.CommitResult) []byte {
+	c, h := r.Body().BuildContext(), r.Header()
 	p := c.Parent
 	tag := h.Kind
-	if r.IsValidator() {
+	if r.Body().IsValidator() {
 		tag = tagValidator
 	}
 	dst = append(dst, tag)
@@ -229,7 +232,7 @@ func appendCompact(dst []byte, r *protocol.ReplayRecord, previous protocol.Commi
 	b(c.PublicationPlan)
 	u(c.MaxCandidateBytes)
 	b(h.ConsensusRoot)
-	if a, ok := r.Auction(); ok {
+	if a, ok := r.Body().Auction(); ok {
 		w := a.Winner
 		u(a.Open.Attempt)
 		u(w.Bid.SequencerIndex)
@@ -253,11 +256,11 @@ func appendCompact(dst []byte, r *protocol.ReplayRecord, previous protocol.Commi
 		b(h.ExecutionHash)
 		u(h.Time)
 	}
-	return append(dst, r.ReplayTail()...)
+	return r.AppendTail(dst)
 }
 
 type restoredRecord struct {
-	protocol.ReplayRecord
+	protocol.PublicReplay
 	auth protocol.ReplayObligations
 }
 
@@ -265,6 +268,7 @@ type restoredRecord struct {
 // record. Fixed-width reads below never consume any part of the next record.
 func restoreCompact(raw []byte, prefix int, previous replayLink, schedule protocol.Schedule) (restoredRecord, error) {
 	var r restoredRecord
+	var body protocol.ResultBody
 	tag := raw[0]
 	data := raw[1:prefix]
 	b := func() [32]byte { x := [32]byte(data); data = data[32:]; return x }
@@ -308,7 +312,7 @@ func restoreCompact(raw []byte, prefix int, previous replayLink, schedule protoc
 	if tag == tagValidator {
 		h.ExecutionHash = b()
 		h.Time = u()
-		r.ResultBody = protocol.ValidatorBuild{Context: c}.Body()
+		body = protocol.ValidatorBuild{Context: c}.Body()
 	} else {
 		o, err := c.AuctionOpen(u())
 		if err != nil {
@@ -332,18 +336,17 @@ func restoreCompact(raw []byte, prefix int, previous replayLink, schedule protoc
 					Data: protocol.KeyRevealFaultLocator{Index: data[1], Stage: protocol.KeyRevealFaultStage(data[2])}}
 			}
 		}
-		r.ResultBody, err = a.Body()
+		body, err = a.Body()
 		if err != nil {
 			return r, err
 		}
 	}
-	r.Header = h
-	if err := checkReplayTime(&r.ReplayRecord); err != nil {
+	if err := checkReplayTime(c, h); err != nil {
 		return r, err
 	}
-	r.ReplayRecord, r.auth, err = protocol.ReconstructReplay(h, r.ResultBody, tail)
+	r.PublicReplay, r.auth, err = protocol.ReconstructPublicReplay(h, body, tail)
 	if err == nil {
-		if a, ok := r.Auction(); ok {
+		if a, ok := r.Body().Auction(); ok {
 			err = checkDecision(&a, h)
 		}
 	}

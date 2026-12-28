@@ -108,11 +108,11 @@ func TestRangeFactsUnsignedInputs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	inputs, err := r.ReplayInputs()
+	inputs, err := r.PublicReplay()
 	if err != nil {
 		t.Fatal(err)
 	}
-	want, err := rangeFacts(t.Context(), n, []protocol.ReplayRecord{inputs}, nil)
+	want, err := rangeFacts(t.Context(), n, []protocol.PublicReplay{inputs}, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -131,26 +131,36 @@ func TestRangeFactsUnsignedInputs(t *testing.T) {
 		t.Fatal(err)
 	}
 	r.Signature = protocol.NativeSignature(signature)
-	candidate, err := r.ReplayInputs()
+	candidate, err := r.PublicReplay()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got, err := rangeFacts(t.Context(), n, []protocol.ReplayRecord{candidate}, nil); err != nil || !slices.Equal(got, want) {
+	if got, err := rangeFacts(t.Context(), n, []protocol.PublicReplay{candidate}, nil, nil); err != nil || !slices.Equal(got, want) {
 		t.Fatalf("equivalent replay inputs gave %v, %v", got, err)
 	}
+	open := func(p protocol.PublicReplay) (protocol.NativeReplay, error) { return p.OpenNative(nil) }
 	file, err := os.CreateTemp(t.TempDir(), "transitions")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = file.Close() }()
-	if got, err := rangeFacts(t.Context(), n, []protocol.ReplayRecord{candidate}, file); err != nil || !slices.Equal(got, want) {
+	if got, err := rangeFacts(t.Context(), n, []protocol.PublicReplay{candidate}, file, open); err != nil || !slices.Equal(got, want) {
 		t.Fatal("transition export changed historical facts", err)
 	}
-	candidate.OriginalInput[0] ^= 1
-	if _, err := rangeFacts(t.Context(), n, []protocol.ReplayRecord{candidate}, file); err == nil {
+	r.OriginalInput[0] ^= 1
+	if _, err := r.PublicReplay(); err == nil {
+		t.Fatal("accepted altered candidate")
+	}
+	r.OriginalInput[0] ^= 1
+	r.Header.Time++
+	candidate, err = r.PublicReplay()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rangeFacts(t.Context(), n, []protocol.PublicReplay{candidate}, file, open); err == nil {
 		t.Fatal("exported different replay inputs")
 	}
-	if _, err := rangeFacts(t.Context(), n, []protocol.ReplayRecord{candidate}, nil); err == nil {
+	if _, err := rangeFacts(t.Context(), n, []protocol.PublicReplay{candidate}, nil, nil); err == nil {
 		t.Fatal("accepted different replay inputs")
 	}
 	if n.Halted() || n.Head().H != r.Header.Height {
@@ -210,9 +220,9 @@ func TestInvalidCandidateExport(t *testing.T) {
 	check(json.Unmarshal(lines[98], &at))
 	public, err := record.PublicReplay()
 	check(err)
-	expected, err := public.PublicSSZ()
+	expected, err := public.MarshalSSZ()
 	check(err)
-	if !public.PublicOnly() || !bytes.Equal(expected, at.Replay) || !bytes.Equal(at.InvalidCandidate, record.OriginalInput) {
+	if public.Kind() != protocol.InvalidPayload || !bytes.Equal(expected, at.Replay) || !bytes.Equal(at.InvalidCandidate, record.OriginalInput) {
 		t.Fatal("export did not separate H99 public and private inputs")
 	}
 	db, err := pebble.New(archive, 16, 16, "", false)

@@ -45,8 +45,8 @@ func TestReplaySourceReferences(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		replay, err := signed.ReplayInputs()
-		if err != nil || replay.BuildContext().PublicationPlan != candidate.Root {
+		replay, err := signed.PublicReplay()
+		if err != nil || replay.Body().BuildContext().PublicationPlan != candidate.Root {
 			t.Fatal(h, err)
 		}
 		input := candidate.SSZ

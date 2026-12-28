@@ -9,68 +9,195 @@ import (
 
 var ErrKeyRevealFaultLocator = errors.New("predicate 3 requires exactly one valid key reveal fault locator")
 
-// ReplayRecord contains the source inputs shared by Raw and Proven Replay.
-type ReplayRecord struct {
-	invalidTail   []byte
-	ResultBody    `ssz-type:"custom"`
-	OriginalInput []byte `ssz-max:"8388608"`
-	Header        ResultHeader
+// NativeReplay owns the delivered bytes. Only a penalty needs separate storage.
+type NativeReplay struct {
+	public          PublicReplay
+	invalidOriginal []byte
 }
 
-// CheckIdentity binds the duplicated fields of an unsigned record to its
-// archive height. The caller authenticates the network and full parent Head.
-func (r *ReplayRecord) CheckIdentity(height uint64) error {
-	c, h := r.BuildContext(), r.Header
-	if height == 0 || h.Height != height || c.Height != height || c.Parent.H != height-1 ||
-		h.NetworkInstanceID != c.NetworkInstanceID || h.ParentID != c.Parent.BlockID || h.ExecutionTime != c.ExecutionTime {
-		return errors.New("replay identity differs from height or build context")
+func (f NativeReplay) Public() PublicReplay { return f.public }
+
+func (f NativeReplay) original() []byte {
+	if f.public.Kind() == InvalidPayload {
+		return f.invalidOriginal
 	}
-	return nil
+	return f.public.tail
 }
 
-// Publication derives the History obligation separately from AuthList.
-// CL-only results authenticate the candidate but leave Published unchanged.
-func (r *ReplayRecord) Publication(parent common.Hash) (update bool, published common.Hash) {
-	plan := r.BuildContext().PublicationPlan
-	published = parent
-	if CommitResult(r.Header.Kind) == Normal {
-		published = plan
-	}
-	return plan != parent, published
+func (f NativeReplay) AppendOriginal(dst []byte) []byte { return append(dst, f.original()...) }
+
+func (f NativeReplay) EqualOriginal(raw []byte) bool {
+	return f.public.Kind() != 0 && bytes.Equal(f.original(), raw)
 }
 
-// EqualInputs compares canonical history bytes across storage and wire representations.
-// A nil record equals only another nil record. Oversized inputs and
-// noncanonical decision evidence never compare equal.
-func (r *ReplayRecord) EqualInputs(other *ReplayRecord) bool {
-	if r == nil || other == nil {
-		return r == other
-	}
+func (f NativeReplay) Equal(other NativeReplay) bool {
+	return f.public.Equal(other.public) && bytes.Equal(f.invalidOriginal, other.invalidOriginal)
+}
 
-	if len(r.OriginalInput) > MaxCandidateBytes || len(other.OriginalInput) > MaxCandidateBytes {
+func (f NativeReplay) DecodeCandidate() (CandidateInput, error) {
+	if f.public.Kind() == 0 || f.public.Kind() == NoReveal {
+		return CandidateInput{}, ErrMissingCandidate
+	}
+	var input CandidateInput
+	err := UnmarshalSSZ(&input, f.original())
+	return input, err
+}
+
+// Matches compares the signed carrier's complete inputs without retaining
+// its mutable buffers. Signature authorization is a separate check.
+func (f NativeReplay) Matches(record *Record) bool {
+	if record == nil || record.Header != f.public.header || !f.EqualOriginal(record.OriginalInput) {
 		return false
 	}
-	if r.Header != other.Header {
-		return false
+	body, err := record.Body()
+	return err == nil && f.public.body.equal(body)
+}
+
+func (r *Record) NativeReplay() (NativeReplay, error) {
+	p, err := r.PublicReplay()
+	if err != nil {
+		return NativeReplay{}, err
 	}
-	switch p := r.producer.(type) {
-	case ValidatorBuild:
-		if v, ok := other.ValidatorBuild(); !ok || p != v {
-			return false
+	f := NativeReplay{public: p}
+	if p.Kind() == InvalidPayload {
+		f.invalidOriginal = bytes.Clone(r.OriginalInput)
+	}
+	return f, nil
+}
+
+func DecodeNativeReplay(raw []byte) (NativeReplay, error) {
+	h, b, original, err := decodeReplayWire(raw)
+	if err != nil {
+		return NativeReplay{}, err
+	}
+	canonical := raw
+	if CommitResult(h.Kind) == InvalidPayload {
+		canonical = nil
+	}
+	p, err := projectNative(h, b, original, canonical)
+	if err != nil {
+		return NativeReplay{}, err
+	}
+	f := NativeReplay{public: p}
+	if p.Kind() == InvalidPayload {
+		f.invalidOriginal = original
+	}
+	return f, nil
+}
+
+// OpenNative keeps an isolated copy of any retained external bytes.
+func (p PublicReplay) OpenNative(original []byte) (NativeReplay, error) {
+	if p.Kind() != InvalidPayload {
+		return p.OpenNativeOwned(original)
+	}
+	if len(original) > MaxCandidateBytes {
+		return NativeReplay{}, errProduction
+	}
+	return p.OpenNativeOwned(bytes.Clone(original))
+}
+
+// OpenNativeOwned takes exclusive ownership on success. The caller must
+// never reuse or return the buffer to a pool.
+func (p PublicReplay) OpenNativeOwned(original []byte) (NativeReplay, error) {
+	switch p.Kind() {
+	case Normal, NoReveal:
+		if len(original) != 0 {
+			return NativeReplay{}, errors.New("unexpected extra candidate")
 		}
-	case AuctionBuild:
-		a, ok := other.Auction()
-		if !ok || a.Open != p.Open || a.Winner != p.Winner || a.Selection != p.Selection || !a.Decision.Equal(p.Decision) {
-			return false
+		return NativeReplay{public: p}, nil
+	case InvalidPayload:
+		if len(original) == 0 {
+			return NativeReplay{}, ErrMissingCandidate
 		}
-		fault, err := p.Decision.KeyRevealFault()
-		if err != nil || (fault == nil && p.Decision.Evidence.Data != nil) {
-			return false
+		a, _ := p.body.Auction()
+		if uint64(len(original)) != a.Winner.Descriptor.OriginalByteLength || DescribeObject(CandidateObject, NativeSSZ, original) != a.Winner.Descriptor {
+			return NativeReplay{}, errors.New("unattributable candidate")
 		}
+		tail, err := penaltyTail(a.Decision, original)
+		if err != nil {
+			return NativeReplay{}, err
+		}
+		if !bytes.Equal(tail, p.tail) {
+			return NativeReplay{}, errors.New("invalid candidate differs from public replay")
+		}
+		return NativeReplay{public: p, invalidOriginal: original}, nil
 	default:
-		return false
+		return NativeReplay{}, errProduction
 	}
-	return r.PublicOnly() == other.PublicOnly() && bytes.Equal(r.invalidTail, other.invalidTail) && bytes.Equal(r.OriginalInput, other.OriginalInput)
+}
+
+func projectNative(h ResultHeader, b ResultBody, original, canonical []byte) (PublicReplay, error) {
+	if _, err := b.checkPayload(CommitResult(h.Kind), original, false); err != nil {
+		return PublicReplay{}, err
+	}
+	tail := original
+	if CommitResult(h.Kind) == NoReveal {
+		tail = nil
+	}
+	if CommitResult(h.Kind) == InvalidPayload {
+		var err error
+		tail, err = penaltyTail(b.Decision(), original)
+		if err != nil {
+			return PublicReplay{}, err
+		}
+	}
+	p := PublicReplay{header: h, body: b, tail: tail}
+	if err := p.complete(canonical); err != nil {
+		return PublicReplay{}, err
+	}
+	return p, nil
+}
+
+// Derive the inspected prefix independently of a supplied public record.
+func penaltyTail(decision AuctionDecision, original []byte) ([]byte, error) {
+	input, err := canonicalCandidate(original)
+	if decision.Predicate == InvalidCandidateSSZPredicate {
+		if errors.Is(err, errCandidateEncoding) {
+			return nil, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		return nil, errors.New("canonical candidate contradicts malformed decision")
+	}
+	if err != nil {
+		return nil, err
+	}
+	if decision.Predicate == InvalidTransactionCountPredicate {
+		return nil, nil
+	}
+	fault, err := decision.KeyRevealFault()
+	if err != nil {
+		return nil, err
+	}
+	reveals := input.KeyReveals
+	if fault != nil {
+		if int(fault.Index) >= len(reveals) {
+			return nil, ErrKeyRevealFaultLocator
+		}
+		reveals = reveals[:fault.WitnessCount()]
+	}
+	if len(reveals) == 0 {
+		return nil, nil
+	}
+	return MarshalSSZ(&reveals)
+}
+
+var errCandidateEncoding = errors.New("noncanonical candidate encoding")
+
+func canonicalCandidate(raw []byte) (CandidateInput, error) {
+	var input CandidateInput
+	if err := UnmarshalSSZ(&input, raw); err != nil {
+		return input, errors.Join(errCandidateEncoding, err)
+	}
+	encoded, err := MarshalSSZ(&input)
+	if err != nil {
+		return input, err
+	}
+	if !bytes.Equal(encoded, raw) {
+		return input, errCandidateEncoding
+	}
+	return input, nil
 }
 
 type ReplayBid struct {
@@ -89,14 +216,6 @@ func (r *Record) Body() (ResultBody, error) {
 		return r.Validator.Body(), nil
 	}
 	return (AuctionBuild{r.Open, winner, r.Selection, r.Decision}).Body()
-}
-
-func (r *Record) ReplayInputs() (ReplayRecord, error) {
-	body, err := r.Body()
-	if err != nil {
-		return ReplayRecord{}, err
-	}
-	return ReplayRecord{ResultBody: body, OriginalInput: r.OriginalInput, Header: r.Header}, nil
 }
 
 // HistoryEvidenceRange covers one signature proof or a whole finalized settlement.

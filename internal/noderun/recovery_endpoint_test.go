@@ -32,8 +32,8 @@ func TestRecoveredInheritEndpoint(t *testing.T) {
 	if err != nil || parent == nil {
 		t.Fatal("missing H4 Published parent", err)
 	}
-	r, err := s.node.Records().InstalledReplay(5)
-	if err != nil || s.node.Head().H != 5 || r.BuildContext().PublicationPlan != parent.AnchorRoot {
+	r, err := s.node.Records().InstalledPublicReplay(5)
+	if err != nil || s.node.Head().H != 5 || r.Body().BuildContext().PublicationPlan != parent.AnchorRoot {
 		t.Fatal("missing H5 INHERIT", err)
 	}
 	// The first row of this interval may also be verified natively. A

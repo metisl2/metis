@@ -14,15 +14,23 @@ import (
 func TestBidJournalLifecycle(t *testing.T) {
 	db := rawdb.NewMemoryDatabase()
 	defer func() { _ = db.Close() }()
-	var r protocol.ReplayRecord
-	var auction protocol.AuctionBuild
-	r.Header.Height = 2
-	auction.Open = protocol.Open{Height: 2, Attempt: 2}
-	body, bodyErr := auction.Body()
-	if bodyErr != nil {
-		t.Fatal(bodyErr)
+	auction := protocol.AuctionBuild{Open: protocol.Open{Height: 2, Attempt: 2, Parent: protocol.Head{H: 1}, MaxCandidateBytes: protocol.MaxCandidateBytes}}
+	record := protocol.Record{Open: auction.Open, Header: protocol.ResultHeader{Height: 2, Kind: uint8(protocol.NoReveal)}}
+	record.Winner.Descriptor = protocol.DescribeObject(protocol.CandidateObject, protocol.NativeSSZ, []byte{1})
+	id, err := record.Open.AuctionID()
+	if err != nil {
+		t.Fatal(err)
 	}
-	r.ResultBody = body
+	record.Winner.Bid.AuctionID = id
+	record.Winner.Bid.Payload = protocol.PayloadCommitment(protocol.Hash(id), record.Winner.Descriptor, nil)
+	record.Header.BodyRoot, err = record.BodyRoot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := record.NativeReplay()
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, attempt := range []uint64{1, 2} {
 		o := auction.Open
 		o.Attempt = attempt

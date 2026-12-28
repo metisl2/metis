@@ -24,11 +24,11 @@ func TestCanonicalHistoryStorage(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	replay, err := record.ReplayInputs()
+	replay, err := record.NativeReplay()
 	if err != nil {
 		t.Fatal(err)
 	}
-	canonical, err := protocol.MarshalSSZ(&replay)
+	canonical, err := replay.MarshalSSZ()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -46,7 +46,7 @@ func TestCanonicalHistoryStorage(t *testing.T) {
 			batch := db.NewBatch()
 			defer batch.Close()
 			var signed *protocol.Record
-			network := protocol.NetworkInstanceID(replay.BuildContext().NetworkInstanceID)
+			network := protocol.NetworkInstanceID(replay.Public().Body().BuildContext().NetworkInstanceID)
 			if native {
 				signed = record
 				store := NewPublicKeyStore(db, network)
@@ -56,7 +56,7 @@ func TestCanonicalHistoryStorage(t *testing.T) {
 					}
 				}
 			}
-			if err := StoreReplay(batch, &replay, signed); err != nil {
+			if err := StoreNativeReplay(batch, replay, signed); err != nil {
 				t.Fatal(err)
 			}
 			if err := batch.Write(); err != nil {
@@ -66,14 +66,16 @@ func TestCanonicalHistoryStorage(t *testing.T) {
 			if err != nil || !bytes.Equal(saved, canonical) {
 				t.Fatal("canonical replay mismatch", err)
 			}
-			loaded, digest, err := LoadReplay(db, height)
-			if err != nil || digest != expected || !replay.EqualInputs(loaded) {
+			loaded, err := LoadReplay(db, height)
+			f, ok := loaded.Native()
+			digest := loaded.Public().RecordHash()
+			if err != nil || !ok || common.Hash(digest) != expected || !replay.Equal(f) {
 				t.Fatalf("replay identity %x: %v", digest, err)
 			}
-			if err := CheckInstalledReplay(db, loaded); err == nil {
+			if err := CheckInstalledReplay(db, loaded.Public()); err == nil {
 				t.Fatal("unpublished replay treated as committed")
 			}
-			obligations, err := replay.Obligations()
+			obligations, err := replay.Public().Obligations()
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -81,31 +83,24 @@ func TestCanonicalHistoryStorage(t *testing.T) {
 			if err := db.Put(CommitKey(height), id[:]); err != nil {
 				t.Fatal(err)
 			}
-			if err := CheckInstalledReplay(db, loaded); err != nil {
+			if err := CheckInstalledReplay(db, loaded.Public()); err != nil {
 				t.Fatal(err)
 			}
-			changed := *loaded
+			changed := *record
 			changed.Header.Time++
-			if err := CheckInstalledReplay(db, &changed); err == nil {
-				t.Fatal("changed header opened an installed BlockID")
+			other, err := changed.PublicReplay()
+			if err != nil || CheckInstalledReplay(db, other) == nil {
+				t.Fatal("changed header opened an installed BlockID", err)
 			}
-			changed = *loaded
-			a, ok := changed.Auction()
-			if !ok {
-				t.Fatal("expected an auction-backed normal")
-			}
-			a.Selection.AuctionID[0] ^= 1
-			changed.ResultBody, err = a.Body()
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := CheckInstalledReplay(db, &changed); err == nil {
+			changed = *record
+			changed.Selection.AuctionID[0] ^= 1
+			if _, err := changed.PublicReplay(); err == nil {
 				t.Fatal("changed body opened an installed header")
 			}
 			if err := db.Put(ReplayKey(height+1), canonical); err != nil {
 				t.Fatal(err)
 			}
-			if _, _, err := LoadReplay(db, height+1); err == nil {
+			if _, err := LoadReplay(db, height+1); err == nil {
 				t.Fatal("accepted replay under wrong height")
 			}
 			raw, err := ReadSignedRecord(db, height)
@@ -122,8 +117,25 @@ func TestCanonicalHistoryStorage(t *testing.T) {
 			if err != nil || !bytes.Equal(raw, original) {
 				t.Fatal("signed wire reconstruction mismatch", err)
 			}
-			if _, err := LoadSignedRecord(db, loaded, common.Hash{1}); err == nil {
+			sideKey := SignatureSidecarKey(height)
+			originalSide, err := db.Get(sideKey)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var side storedSignatures
+			if err := protocol.UnmarshalSSZ(&side, originalSide); err != nil {
+				t.Fatal(err)
+			}
+			side.Sidecar.RecordHash[0] ^= 1
+			damaged, err := protocol.MarshalSSZ(&side)
+			if err != nil || db.Put(sideKey, damaged) != nil {
+				t.Fatal(err)
+			}
+			if _, err := LoadSignedRecord(db, loaded); err == nil || errors.Is(err, ErrSignedRecordUnavailable) {
 				t.Fatal("accepted a substituted record hash")
+			}
+			if err := db.Put(sideKey, originalSide); err != nil {
+				t.Fatal(err)
 			}
 			key := record.SignerKeys[0]
 			if err := db.Delete(publicKeyKey(network, key.ID(network))); err != nil {
@@ -160,13 +172,13 @@ func TestCanonicalHistoryStorage(t *testing.T) {
 			if err != nil || len(record.KeyRevealWitnesses) < 2 {
 				t.Fatal("expected multiple openings", err)
 			}
-			replay, err := record.ReplayInputs()
+			replay, err := record.NativeReplay()
 			if err != nil {
 				t.Fatal(err)
 			}
 			db := rawdb.NewMemoryDatabase()
 			defer func() { _ = db.Close() }()
-			network := protocol.NetworkInstanceID(replay.BuildContext().NetworkInstanceID)
+			network := protocol.NetworkInstanceID(replay.Public().Body().BuildContext().NetworkInstanceID)
 			keys := NewPublicKeyStore(db, network)
 			for _, key := range record.SignerKeys {
 				if err := keys.Put(key.Algorithm, key.ID(network), key.PublicKey); err != nil {
@@ -176,7 +188,7 @@ func TestCanonicalHistoryStorage(t *testing.T) {
 			h := record.Header.Height
 			batch := db.NewBatch()
 			defer batch.Close()
-			if err := StoreReplay(batch, &replay, record); err != nil {
+			if err := StoreNativeReplay(batch, replay, record); err != nil {
 				t.Fatal(err)
 			}
 			for _, s := range record.KeyRevealWitnesses {
@@ -254,21 +266,21 @@ func BenchmarkReplaySeparationStorage(b *testing.B) {
 			if err != nil {
 				b.Fatal(err)
 			}
-			f, err := r.ReplayInputs()
+			f, err := r.NativeReplay()
 			if err != nil {
 				b.Fatal(err)
 			}
 			db := rawdb.NewMemoryDatabase()
 			defer func() { _ = db.Close() }()
-			if err := StoreReplay(db, &f, nil); err != nil {
+			if err := StoreNativeReplay(db, f, nil); err != nil {
 				b.Fatal(err)
 			}
 			b.SetBytes(int64(len(r.OriginalInput)))
-			var got *protocol.ReplayRecord
+			var got protocol.NativeReplay
 			for b.Loop() {
-				got, _, err = LoadReplay(db, r.Header.Height)
+				got, err = LoadNativeReplay(db, r.Header.Height)
 			}
-			if err != nil || !f.EqualInputs(got) {
+			if err != nil || !f.Equal(got) {
 				b.Fatal(err)
 			}
 		})

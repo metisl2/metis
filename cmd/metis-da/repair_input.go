@@ -34,7 +34,7 @@ func repairInputCommand() *cobra.Command {
 		if *archive == "" || *height == 0 {
 			return errors.New("archive and positive height required")
 		}
-		fetch := func(ctx context.Context, public protocol.ReplayRecord) (_ *protocol.ReplayRecord, err error) {
+		fetch := func(ctx context.Context, public protocol.PublicReplay) (_ *protocol.NativeReplay, err error) {
 			if *config == "" || *dir == "" || *network == "" || *source == "" {
 				return nil, errors.New("published repair requires --network, --datadir, --node-config and --archive-peer")
 			}
@@ -42,7 +42,7 @@ func repairInputCommand() *cobra.Command {
 			if err != nil {
 				return nil, err
 			}
-			if public.Header.NetworkInstanceID != image.NetworkInstanceID() {
+			if public.Header().NetworkInstanceID != image.NetworkInstanceID() {
 				return nil, errors.New("different frozen network")
 			}
 			n, err := node.OpenNodeContext(ctx, *dir, image)

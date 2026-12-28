@@ -27,6 +27,14 @@ CL height H counts native results. EL height E is the actual execution block hei
 
 [Installation and Restart](../node/node.go) / [CL Batches and Synchronization](archive.go) / [Pinned RPC View](../docs/design/protocol/node.md#822-report-local-state-and-external-settlement-progress-separately) / [M2 / T12 Interruption Recovery and Common Visibility Evidence](../docs/plans/m2.md#acceptance-evidence)
 
+### Replay material and authentication
+
+[LoadPublicReplay](replay.go) reads the canonical public SSZ and binds its height and public record hash. Public commitments and signed headers can be read independently of private custody. For native execution, [LoadReplay](replay.go) checks the explicit missing marker only for INVALID_PAYLOAD and otherwise opens the original against the descriptor and public commitments. A missing or damaged unmarked original fails the read. NORMAL shares the public candidate and NO_REVEAL carries no candidate.
+
+A [ReplayRow](replay.go) belongs to one read view. Use its public value for the installed identity and require its native value for execution, transport or signed reconstruction. A native transport hash covers the actual transmitted bytes. The sidecar and all installed references remain bound to the public encoding. [Startup replay](../node/finalized_replay.go) checks each active authorization before using the row. Only an approved Accepted penalty with an explicit gap can use the public transition. An available native record always receives native verification.
+
+[Range publication](../node/signature_range.go) indexes the entire verified interval for discovery. A new suffix stores its actual proof dependency. Overlap preserves native and offline authentication, and may replace an existing standalone signature proof after checking its binding and History. Repairing custody restores the candidate and witness atomically and leaves the signing authority unchanged.
+
 ## Key Encoding
 
 In the tables, `+` denotes byte concatenation, double quotes enclose literal ASCII bytes, and slashes take a byte only inside literals. `BE64`, `BE32`, `LE64`, and `LE16` denote fixed-width unsigned integers in the indicated byte order. `u8` takes one byte. Hashes, roots, IDs, source domains, and other fixed-length fields are stored directly as 32 bytes, and addresses as 20 bytes. `hex(x)` denotes lowercase hexadecimal text with a `0x` prefix, `dec(x)` denotes decimal text, and `dec20(x)` pads decimal text with leading zeros to 20 digits. `SSZ(T)`, `RLP(T)`, and `JSON(T)` denote the serialized bytes of the corresponding type.

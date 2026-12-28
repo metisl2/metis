@@ -102,19 +102,14 @@ func TestMeasureCodec(t *testing.T) {
 			projections[i], err = measureProjection(r)
 			check(err)
 			delivered[i] = len(r.OriginalInput)
-			input, err := r.ReplayInputs()
-			check(err)
+			input, data, rh := measureSource(t, r)
 			roots, err := input.AuthRoots()
 			check(err)
 			claims, err := input.AuthStatements()
 			check(err)
-			data, err := protocol.MarshalSSZ(&input)
-			check(err)
 			if !bytes.Equal(data, wire[16:le.Uint32(wire[4:])]) {
 				t.Fatal("projection")
 			}
-			rh, err := protocol.ReplayRecordHash(r.Header.Height, data)
-			check(err)
 			semantic.Write(wire)
 			semantic.Write(data)
 			check(json.NewEncoder(&semantic).Encode([]any{rh, claims, roots}))
@@ -249,7 +244,7 @@ func TestMeasureCodec(t *testing.T) {
 						rows = append(rows, plain[4:4+length])
 						record := &got[next]
 						canonical := record.SizeSSZ()
-						fmt.Fprintf(heights, "%s,%s,%d,%d,%d,%d,%d,%d,%d\n", sample.name, mode, m.StartHeight, len(segments), record.Header.Height, delivered[start+next], length, canonical, (44+canonical)/136+1)
+						fmt.Fprintf(heights, "%s,%s,%d,%d,%d,%d,%d,%d,%d\n", sample.name, mode, m.StartHeight, len(segments), measureHeight(record), delivered[start+next], length, canonical, (44+canonical)/136+1)
 						next++
 						plain = plain[4+length:]
 					}
@@ -289,7 +284,7 @@ func TestMeasureCodec(t *testing.T) {
 					steps.Write(state.ReplayCommitment[:])
 					steps.Write(state.AuthListCommitment[:])
 					steps.Write(state.LastBlockID[:])
-					data, err := protocol.MarshalSSZ(&got[i])
+					data, err := measureRecovered(&got[i])
 					check(err)
 					wire := wires[start+i]
 					if !bytes.Equal(data, projections[start+i]) {

@@ -67,7 +67,7 @@ func LinkReplaySource(rows ethdb.KeyValueWriter, height uint64, parent, plan com
 
 // StoreReplaySource stages the already verified candidate preimage, including
 // a CL-only retry. Only a separately retained native history earns a reference.
-func StoreReplaySource(rows ethdb.KeyValueWriter, replay *protocol.ReplayRecord, parent common.Hash, input []byte, native bool) error {
+func StoreReplaySource(rows ethdb.KeyValueWriter, replay *protocol.PublicReplay, parent common.Hash, input []byte, native bool) error {
 	update, _ := replay.Publication(parent)
 	if !update {
 		if len(input) != 0 {
@@ -78,12 +78,12 @@ func StoreReplaySource(rows ethdb.KeyValueWriter, replay *protocol.ReplayRecord,
 	if len(input) == 0 {
 		return errors.New("missing update anchor preimage")
 	}
-	plan := replay.BuildContext().PublicationPlan
+	plan := replay.Body().BuildContext().PublicationPlan
 	if err := rows.Put(SourceInputKey(plan), input); err != nil {
 		return err
 	}
 	if native {
-		return LinkReplaySource(rows, replay.Header.Height, parent, plan)
+		return LinkReplaySource(rows, replay.Header().Height, parent, plan)
 	}
 	return nil
 }

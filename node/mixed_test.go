@@ -484,7 +484,7 @@ func checkRecoveredAbsence(t *testing.T, replica *Node, r *protocol.Record) {
 			t.Fatalf("absence at %d: got %v, want %s", tc.at, err, tc.want)
 		}
 	}
-	inputs, err := r.ReplayInputs()
+	inputs, err := r.NativeReplay()
 	if err != nil {
 		t.Fatal(err)
 	}

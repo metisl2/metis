@@ -210,12 +210,17 @@ func exportBatches(ctx context.Context, n *metisnode.Node, a *da.Archive, prepar
 			return nil, nil, err
 		}
 		openings[i] = opening
-		if transitions != nil {
-			if err := attachPreparedCandidates(a, p.ID, records); err != nil {
-				return nil, nil, err
+		current, err := rangeFacts(ctx, n, records, transitions, func(r protocol.PublicReplay) (protocol.NativeReplay, error) {
+			// Private State exports use only originals frozen under this BatchID.
+			if r.Kind() != protocol.InvalidPayload {
+				return r.OpenNative(nil)
 			}
-		}
-		current, err := rangeFacts(ctx, n, records, transitions)
+			original, err := a.PreparedInput(p.ID, r.Header().Height, da.InvalidCandidateInput)
+			if err != nil {
+				return protocol.NativeReplay{}, fmt.Errorf("batch %s invalid candidate H%d: %w", p.ID, r.Header().Height, err)
+			}
+			return r.OpenNative(original)
+		})
 		if err != nil {
 			return nil, nil, err
 		}
@@ -232,27 +237,9 @@ func exportBatches(ctx context.Context, n *metisnode.Node, a *da.Archive, prepar
 	return facts, openings, err
 }
 
-// Private State exports use only the originals frozen under this BatchID.
-func attachPreparedCandidates(a *da.Archive, id common.Hash, records []protocol.ReplayRecord) error {
-	for j, r := range records {
-		if !r.PublicOnly() {
-			continue
-		}
-		original, err := a.PreparedInput(id, r.Header.Height, da.InvalidCandidateInput)
-		if err != nil {
-			return fmt.Errorf("batch %s invalid candidate H%d: %w", id, r.Header.Height, err)
-		}
-		records[j], err = r.WithCandidate(original)
-		if err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
 // Process a single Batch at a time. Recovery recomputes each full Blob's KZG
 // commitment, verifies the ordered index and both canonical replay folds.
-func recoverPrepared(a *da.Archive, p da.Prepared, schedule protocol.Schedule) ([]kzg4844.Blob, []protocol.ReplayRecord, genesis.PublishedOpening, error) {
+func recoverPrepared(a *da.Archive, p da.Prepared, schedule protocol.Schedule) ([]kzg4844.Blob, []protocol.PublicReplay, genesis.PublishedOpening, error) {
 	opening, err := a.PreparedOpening(p.ID)
 	if err != nil {
 		return nil, nil, genesis.PublishedOpening{}, err
@@ -272,37 +259,41 @@ func recoverPrepared(a *da.Archive, p da.Prepared, schedule protocol.Schedule) (
 	return blobs, records, opening, nil
 }
 
-func rangeFacts(ctx context.Context, n *metisnode.Node, records []protocol.ReplayRecord, transitions *os.File) ([]prover.HistoryFact, error) {
+func rangeFacts(ctx context.Context, n *metisnode.Node, records []protocol.PublicReplay, transitions *os.File, open func(protocol.PublicReplay) (protocol.NativeReplay, error)) ([]prover.HistoryFact, error) {
 	view := n.History()
 	var facts []prover.HistoryFact
 	for i := range records {
 		decoded := &records[i]
 		if transitions != nil {
-			if err := view.WriteTransition(ctx, transitions, decoded); err != nil {
-				return nil, err
-			}
-		} else {
-			inputs, err := view.Records().InstalledReplay(decoded.Header.Height)
+			f, err := open(*decoded)
 			if err != nil {
 				return nil, err
 			}
-			if !inputs.EqualPublic(decoded) {
+			if err := view.WriteTransition(ctx, transitions, &f); err != nil {
+				return nil, err
+			}
+		} else {
+			inputs, err := view.Records().InstalledPublicReplay(decoded.Header().Height)
+			if err != nil {
+				return nil, err
+			}
+			if !inputs.Equal(*decoded) {
 				return nil, errors.New("replay inputs differ from installed history")
 			}
 		}
-		input, err := n.SourceInput(decoded.BuildContext().PublicationPlan)
+		input, err := n.SourceInput(decoded.Body().BuildContext().PublicationPlan)
 		if err != nil {
 			return nil, err
 		}
-		candidate, err := genesis.OpenPublishedAnchor(input, decoded.BuildContext().PublicationPlan)
+		candidate, err := genesis.OpenPublishedAnchor(input, decoded.Body().BuildContext().PublicationPlan)
 		if err != nil {
 			return nil, err
 		}
-		parent, err := view.InstalledPublication(decoded.BuildContext().Parent.H)
+		parent, err := view.InstalledPublication(decoded.Body().BuildContext().Parent.H)
 		if err != nil {
 			return nil, err
 		}
-		if parent == nil || parent.Head != decoded.BuildContext().Parent {
+		if parent == nil || parent.Head != decoded.Body().BuildContext().Parent {
 			return nil, errors.New("unmatched parent publication")
 		}
 		facts = append(facts, prover.HistoryFact{Slot: candidate.BeaconSlot, BeaconRoot: candidate.BeaconRoot, ExecutionHash: candidate.Origin.BlockHash},

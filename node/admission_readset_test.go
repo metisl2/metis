@@ -145,7 +145,7 @@ func TestAdmissionStateShardResources(t *testing.T) {
 	var rows []json.RawMessage
 	var heads []protocol.Head
 	for h := start.Head.H; h <= f.n.Head().H; h++ {
-		r, err := f.n.Records().InstalledReplay(h)
+		r, err := f.n.Records().InstalledNativeReplay(h)
 		if err != nil {
 			t.Fatal(err)
 		}

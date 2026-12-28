@@ -24,11 +24,11 @@ func TestRecoveredHistoryComparison(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	a, err := da.SummarizeReplayRange(1, 1, restored.Records().InstalledReplay, img.Schedule)
+	a, err := da.SummarizeReplayRange(1, 1, restored.Records().InstalledPublicReplay, img.Schedule)
 	if err != nil {
 		t.Fatal(err)
 	}
-	b, err := da.SummarizeReplayRange(2, 3, restored.Records().InstalledReplay, img.Schedule)
+	b, err := da.SummarizeReplayRange(2, 3, restored.Records().InstalledPublicReplay, img.Schedule)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -36,11 +36,11 @@ func TestRecoveredHistoryComparison(t *testing.T) {
 	if missing, err := local.History().CompareRecovered(t.Context(), restored.History(), rangeSet); err != nil || len(missing) != 0 {
 		t.Fatal("identical histories", err)
 	}
-	r, err := local.Records().InstalledReplay(3)
+	r, err := local.Records().InstalledPublicReplay(3)
 	if err != nil {
 		t.Fatal(err)
 	}
-	plan := r.BuildContext().PublicationPlan
+	plan := r.Body().BuildContext().PublicationPlan
 	key := storage.SourceInputKey(plan)
 	raw, err := local.cl.Get(key)
 	if err != nil {

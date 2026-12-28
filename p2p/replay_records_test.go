@@ -19,30 +19,32 @@ import (
 )
 
 type replayFixture struct {
-	input protocol.ReplayRecord
+	input protocol.NativeReplay
 	last  common.Hash
 }
 
 func (f replayFixture) Head() protocol.Head {
-	return protocol.Head{H: f.input.Header.Height, BlockID: f.last}
+	return protocol.Head{H: f.input.Public().Header().Height, BlockID: f.last}
 }
-func (f replayFixture) FirstReplay(uint64) (uint64, error) { return f.input.Header.Height, nil }
+func (f replayFixture) FirstReplay(uint64) (uint64, error) {
+	return f.input.Public().Header().Height, nil
+}
 func (f replayFixture) InstalledRecord(uint64) ([]byte, error) {
 	return nil, storage.ErrSignedRecordUnavailable
 }
 func (f replayFixture) BlockIDAt(h uint64) (common.Hash, error) {
 	switch h {
-	case f.input.Header.Height:
+	case f.input.Public().Header().Height:
 		return f.last, nil
-	case f.input.Header.Height - 1:
-		return f.input.Header.ParentID, nil
+	case f.input.Public().Header().Height - 1:
+		return f.input.Public().Header().ParentID, nil
 	default:
 		return common.Hash{}, errors.New("missing height")
 	}
 }
-func (f replayFixture) InstalledReplay(h uint64) (protocol.ReplayRecord, error) {
-	if h != f.input.Header.Height {
-		return protocol.ReplayRecord{}, errors.New("missing height")
+func (f replayFixture) InstalledNativeReplay(h uint64) (protocol.NativeReplay, error) {
+	if h != f.input.Public().Header().Height {
+		return protocol.NativeReplay{}, errors.New("missing height")
 	}
 	return f.input, nil
 }
@@ -80,7 +82,7 @@ func TestCanonicalReplayTransport(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	input, err := record.ReplayInputs()
+	input, err := record.NativeReplay()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -97,7 +99,7 @@ func TestCanonicalReplayTransport(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		h, err := NewPublic(key, consensus.RouteAuthority{Instance: input.Header.NetworkInstanceID}, ma.StringCast("/ip4/127.0.0.1/udp/0/quic-v1"))
+		h, err := NewPublic(key, consensus.RouteAuthority{Instance: input.Public().Header().NetworkInstanceID}, ma.StringCast("/ip4/127.0.0.1/udp/0/quic-v1"))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -112,15 +114,15 @@ func TestCanonicalReplayTransport(t *testing.T) {
 	if err := client.Connect(t.Context(), peer.AddrInfo{ID: server.ID(), Addrs: server.Addrs()}); err != nil {
 		t.Fatal(err)
 	}
-	encoded, err := protocol.MarshalSSZ(&input)
+	encoded, err := input.MarshalSSZ()
 	if err != nil {
 		t.Fatal(err)
 	}
-	hash, err := protocol.ReplayRecordHash(input.Header.Height, encoded)
+	hash, err := protocol.HashNativeRecord(input.Public().Header().Height, encoded)
 	if err != nil {
 		t.Fatal(err)
 	}
-	q := ReplayRecordRequest{RecordHash: hash, Height: input.Header.Height, Parent: input.Header.ParentID, BlockID: source.last}
+	q := ReplayRecordRequest{RecordHash: hash, Height: input.Public().Header().Height, Parent: input.Public().Header().ParentID, BlockID: source.last}
 	hint, err := client.HistoryAvailability(t.Context(), server.ID(), AvailabilityRequest{Height: q.Height})
 	if err != nil || hint.Record != q || hint.HasRawSignatures {
 		t.Fatal("wrong unsigned availability", hint, err)
@@ -132,7 +134,7 @@ func TestCanonicalReplayTransport(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !input.EqualInputs(got) {
+	if !input.Equal(*got) {
 		t.Fatal("record changed")
 	}
 	if _, err := client.FetchBundle(t.Context(), server.ID(), q.Height); err == nil {
@@ -217,7 +219,7 @@ func BenchmarkReplaySeparationPage(b *testing.B) {
 	if err != nil {
 		b.Fatal(err)
 	}
-	f, err := r.ReplayInputs()
+	f, err := r.NativeReplay()
 	if err != nil {
 		b.Fatal(err)
 	}

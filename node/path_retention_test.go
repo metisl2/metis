@@ -289,15 +289,15 @@ func TestFinalizedStateRotation(t *testing.T) {
 			if n.StateAnchor().H != step.anchor || n.Head().H != 5 || n.Halted() {
 				t.Fatalf("failed to recover H%d after %s", step.anchor, step.stage)
 			}
-			a, err := n.Records().InstalledReplay(1)
+			a, err := n.Records().InstalledPublicReplay(1)
 			if err != nil {
 				t.Fatal(err)
 			}
-			b, err := n.Records().InstalledReplay(2)
+			b, err := n.Records().InstalledPublicReplay(2)
 			if err != nil {
 				t.Fatal(err)
 			}
-			rootA, rootB := a.BuildContext().PublicationPlan, b.BuildContext().PublicationPlan
+			rootA, rootB := a.Body().BuildContext().PublicationPlan, b.Body().BuildContext().PublicationPlan
 			if rootA == rootB || n.source.parentRoot != rootB || n.source.applied != rootA {
 				t.Fatal("lost H5 Published or Applied after", step.stage)
 			}

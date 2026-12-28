@@ -108,11 +108,11 @@ func (n *View) quoteAfter(source *protocol.SourcePublication) (protocol.DAQuote,
 	}
 	q := protocol.DAQuote{Source: *source, Parameters: native.DA, PriceWei: new(native.DA.Price(source.BaseFee, source.BlobBaseFee))}
 	if source.Head.H < n.Head().H {
-		record, err := n.InstalledReplay(source.Head.H + 1)
+		record, err := n.InstalledPublicReplay(source.Head.H + 1)
 		if err != nil {
 			return protocol.DAQuote{}, err
 		}
-		q.ExecutionTime = record.Header.ExecutionTime
+		q.ExecutionTime = record.Header().ExecutionTime
 		q.ProtocolVersion, err = n.image.Schedule.RequireVersion(q.ExecutionTime)
 		return q, err
 	}

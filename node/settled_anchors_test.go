@@ -101,11 +101,11 @@ func TestSettledAnchorCarriers(t *testing.T) {
 			t.Logf("%s batch %d: L=%d, blobs=%d, private root+proof=%d", name, i, batch.Manifest.EncodedLength, len(batch.BlobVersionedHashes), 32+len(opening.Proof))
 			for _, entry := range rows {
 				height++
-				control, err := n.Records().InstalledReplay(height)
-				if err != nil || !entry.EqualPublic(&control) || height > 5 || control.Header.Kind != []uint8{1, 2, 3, 1, 3}[height-1] {
+				control, err := n.Records().InstalledPublicReplay(height)
+				if err != nil || !entry.Equal(control) || height > 5 || control.Header().Kind != []uint8{1, 2, 3, 1, 3}[height-1] {
 					t.Fatal("wrong height or result", height, err)
 				}
-				plan := control.BuildContext().PublicationPlan
+				plan := control.Body().BuildContext().PublicationPlan
 				if height == 1 {
 					a = plan
 				}

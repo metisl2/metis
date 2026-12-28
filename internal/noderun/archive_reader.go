@@ -91,11 +91,11 @@ func OpenArchivePeers(ctx context.Context, n *node.Node, dir, config, selected s
 }
 
 func nativeReader(host *p2p.Host, id peer.ID) da.NativeReader {
-	return func(ctx context.Context, expected protocol.ReplayRecord) (*protocol.ReplayRecord, error) {
+	return func(ctx context.Context, expected protocol.PublicReplay) (*protocol.NativeReplay, error) {
 		read, cancel := context.WithTimeout(ctx, time.Minute)
 		defer cancel()
-		h := expected.Header.Height
-		root, err := protocol.HashTreeRoot(&expected.Header)
+		h := expected.Header().Height
+		root, err := protocol.HashTreeRoot(new(expected.Header()))
 		if err != nil {
 			return nil, err
 		}
@@ -104,14 +104,14 @@ func nativeReader(host *p2p.Host, id peer.ID) da.NativeReader {
 		if err != nil {
 			return nil, err
 		}
-		if page.Record.Height != h || page.Record.Parent != expected.Header.ParentID || page.Record.BlockID != blockID {
+		if page.Record.Height != h || page.Record.Parent != expected.Header().ParentID || page.Record.BlockID != blockID {
 			return nil, protocol.ErrMissingCandidate
 		}
 		full, err := host.FetchReplayRecord(read, id, page.Record)
 		if err != nil {
 			return nil, err
 		}
-		if !full.EqualPublic(&expected) {
+		if !full.Public().Equal(expected) {
 			return nil, errors.New("native Archive differs from frozen public record")
 		}
 		return full, nil

@@ -3,6 +3,7 @@ package protocol
 import (
 	"encoding/binary"
 	"errors"
+	"slices"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/crypto"
@@ -76,7 +77,7 @@ func InitialAuthListCommitment(network common.Hash, version ProtocolVersion, sta
 }
 
 // AppendAuthHeight commits the original obligation order at one height.
-func (r *ReplayRecord) AppendAuthHeight(prior common.Hash) (common.Hash, error) {
+func (r PublicReplay) AppendAuthHeight(prior common.Hash) (common.Hash, error) {
 	auth, err := r.Obligations()
 	if err != nil {
 		return common.Hash{}, err
@@ -91,7 +92,7 @@ type ReplayObligations struct {
 	reveals []KeyRevealAuthStatement
 }
 
-func (r *ReplayRecord) Obligations() (ReplayObligations, error) {
+func (r PublicReplay) Obligations() (ReplayObligations, error) {
 	list, err := r.AuthStatements()
 	if err != nil {
 		return ReplayObligations{}, err
@@ -103,8 +104,8 @@ func (r *ReplayRecord) Obligations() (ReplayObligations, error) {
 func (a ReplayObligations) BlockID() common.Hash {
 	return common.Hash(a.roles[len(a.roles)-1].ObjectID)
 }
-func (a ReplayObligations) Roles() []AuthStatement            { return a.roles }
-func (a ReplayObligations) Reveals() []KeyRevealAuthStatement { return a.reveals }
+func (a ReplayObligations) Roles() []AuthStatement            { return slices.Clone(a.roles) }
+func (a ReplayObligations) Reveals() []KeyRevealAuthStatement { return slices.Clone(a.reveals) }
 
 func (a ReplayObligations) Append(prior common.Hash) (common.Hash, error) {
 	roots, err := a.roots()
@@ -121,7 +122,7 @@ func (a ReplayObligations) Append(prior common.Hash) (common.Hash, error) {
 
 // AuthRoots keeps the winning Bid and Result first,
 // then appends the request-bound proof obligations in candidate order.
-func (r *ReplayRecord) AuthRoots() ([]common.Hash, error) {
+func (r PublicReplay) AuthRoots() ([]common.Hash, error) {
 	auth, err := r.Obligations()
 	if err != nil {
 		return nil, err

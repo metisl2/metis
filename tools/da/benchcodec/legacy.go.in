@@ -38,3 +38,22 @@ func measureProjection(r *protocol.Record) ([]byte, error) {
 	}
 	return protocol.MarshalSSZ(&projection)
 }
+
+func measureSource(t *testing.T, r *protocol.Record) (protocol.ReplayRecord, []byte, common.Hash) {
+	t.Helper()
+	input, err := r.ReplayInputs()
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := protocol.MarshalSSZ(&input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hash, err := protocol.ReplayRecordHash(r.Header.Height, data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return input, data, hash
+}
+func measureHeight(r *protocol.ReplayRecord) uint64             { return r.Header.Height }
+func measureRecovered(r *protocol.ReplayRecord) ([]byte, error) { return protocol.MarshalSSZ(r) }

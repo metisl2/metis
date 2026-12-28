@@ -86,14 +86,14 @@ func (n *View) normalReplayState(ctx context.Context, chain execution.Chain, h *
 	if h.SlotNumber == nil {
 		return nil, nil, frozen, errors.New("trace installed slot unavailable")
 	}
-	record, err := n.InstalledReplay(*h.SlotNumber)
+	record, err := n.InstalledPublicReplay(*h.SlotNumber)
 	if err != nil {
 		return nil, nil, frozen, fmt.Errorf("trace installed record unavailable: %w", err)
 	}
-	if record.Header.ExecutionHash != h.Hash() || record.BuildContext().Parent.ExecutionHash != h.ParentHash {
+	if record.Header().ExecutionHash != h.Hash() || record.Body().BuildContext().Parent.ExecutionHash != h.ParentHash {
 		return nil, nil, frozen, errors.New("trace history differs from installed block")
 	}
-	native, err := n.backend.NativeAtHead(record.BuildContext().Parent)
+	native, err := n.backend.NativeAtHead(record.Body().BuildContext().Parent)
 	if err != nil {
 		return nil, nil, frozen, err
 	}
@@ -173,14 +173,14 @@ func (n *View) PublicationRoot(h *types.Header) (common.Hash, error) {
 	if h.SlotNumber == nil {
 		return common.Hash{}, errors.New("missing publication height")
 	}
-	r, err := n.InstalledReplay(*h.SlotNumber)
+	r, err := n.InstalledPublicReplay(*h.SlotNumber)
 	if err != nil {
 		return common.Hash{}, err
 	}
-	if r.Header.ExecutionHash != h.Hash() {
+	if r.Header().ExecutionHash != h.Hash() {
 		return common.Hash{}, errors.New("source execution block mismatch")
 	}
-	return r.BuildContext().PublicationPlan, nil
+	return r.Body().BuildContext().PublicationPlan, nil
 }
 
 // SystemCalls traces the installed Metis system calls for one consensus height.
@@ -197,15 +197,15 @@ func (n *View) SystemCalls(ctx context.Context, height uint64) (*execution.Syste
 		result.Head = head
 		return result, nil
 	}
-	r, err := n.InstalledReplay(height)
+	r, err := n.InstalledPublicReplay(height)
 	if err != nil {
 		return nil, err
 	}
-	result.Head, err = n.HeadAt(r.Header)
+	result.Head, err = n.HeadAt(r.Header())
 	if err != nil {
 		return nil, err
 	}
-	if protocol.CommitResult(r.Header.Kind) != protocol.Normal {
+	if protocol.CommitResult(r.Header().Kind) != protocol.Normal {
 		return result, nil
 	}
 	result.Calls, err = n.backend.ReplaySystemCalls(ctx, height)

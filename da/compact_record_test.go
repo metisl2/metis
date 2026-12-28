@@ -69,11 +69,11 @@ func TestCompactRecords(t *testing.T) {
 	var segments []byte
 	var same segmentEncoder
 	for i, row := range v.Matrix {
-		var r protocol.ReplayRecord
-		if err := r.UnmarshalPublicSSZ(row.SSZ); err != nil {
+		r, err := protocol.DecodePublicReplay(row.SSZ)
+		if err != nil {
 			t.Fatal(i, err)
 		}
-		if err := checkCompactSource(&r, previous); err != nil {
+		if err := checkCompactSource(r.Header(), r.Body(), previous); err != nil {
 			t.Fatal(i, err)
 		}
 		segments = appendRecordSegment(segments, &r, nil)
@@ -83,7 +83,7 @@ func TestCompactRecords(t *testing.T) {
 		}{{replayLink{}, row.First}, {previous, row.Next}} {
 			raw := appendCompact(nil, &r, pos.link.kind)
 			f, n, err := compactExtent(raw, pos.link.kind)
-			if err != nil || f != len(pos.prefix) || n != r.ExpandedSize() || !bytes.Equal(raw[:f], pos.prefix) || !bytes.Equal(raw[f:], r.ReplayTail()) {
+			if err != nil || f != len(pos.prefix) || n != r.ExpandedSize() || !bytes.Equal(raw[:f], pos.prefix) || !bytes.Equal(raw[f:], r.AppendTail(nil)) {
 				t.Fatalf("H%d after %d: prefix %d want %d SSZ %d: %v", i+1, pos.link.kind, f, len(pos.prefix), n, err)
 			}
 			for j := range f {
@@ -95,8 +95,8 @@ func TestCompactRecords(t *testing.T) {
 			if err != nil {
 				t.Fatal(i, err)
 			}
-			data, err := protocol.MarshalSSZ(&got.ReplayRecord)
-			if err != nil || !bytes.Equal(data, row.SSZ) || !bytes.Equal(raw, appendCompact(nil, &got.ReplayRecord, pos.link.kind)) {
+			data, err := got.MarshalSSZ()
+			if err != nil || !bytes.Equal(data, row.SSZ) || !bytes.Equal(raw, appendCompact(nil, &got.PublicReplay, pos.link.kind)) {
 				for j := range data {
 					if j >= len(row.SSZ) || data[j] != row.SSZ[j] {
 						t.Fatalf("H%d first difference at %d: %x", i+1, j, data[j])
@@ -124,7 +124,7 @@ func TestCompactRecords(t *testing.T) {
 			t.Fatal("chain", err)
 		}
 		for i := range rows {
-			b, err := protocol.MarshalSSZ(&rows[i].ReplayRecord)
+			b, err := rows[i].MarshalSSZ()
 			a, e := rows[i].Obligations()
 			if err != nil || e != nil || !bytes.Equal(b, v.Matrix[i].SSZ) || a.BlockID() != v.Matrix[i].Block {
 				t.Fatal(i, err, e)
@@ -243,7 +243,7 @@ func TestCompactBudgets(t *testing.T) {
 			t.Fatal(err)
 		}
 		for i := range got {
-			b, err := protocol.MarshalSSZ(&got[i].ReplayRecord)
+			b, err := got[i].MarshalSSZ()
 			if err != nil || !bytes.Equal(b, v.SSZ[i]) {
 				t.Fatal(i, err)
 			}
@@ -295,7 +295,7 @@ func TestCompactDeliveryOwnership(t *testing.T) {
 	clear(stream)
 	for i, entry := range rows {
 		row := source.Records[i]
-		if len(entry.Anchor) != row.AnchorBytes || !entry.EqualInputs(&source.records[i]) {
+		if len(entry.Anchor) != row.AnchorBytes || !entry.Equal(source.records[i]) {
 			t.Fatal("lost UPDATE carrier", i)
 		}
 		if row.AnchorBytes != 0 {
@@ -312,7 +312,7 @@ func TestCompactDeliveryOwnership(t *testing.T) {
 	}
 	clear(v.Same)
 	for i := range records {
-		ssz, err := protocol.MarshalSSZ(&records[i].ReplayRecord)
+		ssz, err := records[i].MarshalSSZ()
 		if err != nil || !bytes.Equal(ssz, v.SSZ[i]) {
 			t.Fatal(i, err)
 		}
@@ -327,8 +327,8 @@ func TestCompactRepeatedOpening(t *testing.T) {
 	}
 	var prior common.Hash
 	for i := range rows {
-		r := &rows[i].ReplayRecord
-		ssz, err := protocol.MarshalSSZ(r)
+		r := &rows[i].PublicReplay
+		ssz, err := r.MarshalSSZ()
 		if err != nil || !bytes.Equal(ssz, v.SSZ[i]) {
 			t.Fatal(i, err)
 		}
@@ -345,7 +345,7 @@ func TestCompactRepeatedOpening(t *testing.T) {
 		if err := keys.checkRecord(r, refs, seen, protocol.NoNewBindings()); err == nil {
 			t.Fatal("cached opening bypassed enrollment")
 		}
-		signed := protocol.Record{Header: r.Header, KeyRevealWitnesses: []protocol.KeyRevealSidecar{{PublicKey: []byte{0}}}}
+		signed := protocol.Record{Header: r.Header(), KeyRevealWitnesses: []protocol.KeyRevealSidecar{{PublicKey: []byte{0}}}}
 		if _, _, err := keys.additions(&signed, refs, protocol.ImplementedAlgorithms()); err == nil || err.Error() != "conflicting public key openings" {
 			t.Fatal("accepted conflicting opening", err)
 		}
@@ -479,7 +479,7 @@ func checkEvidenceBinding(t *testing.T, history [][]byte, expected *Prepared, pu
 	}
 	last := &rows[len(rows)-1]
 	end := 4 + int(binary.LittleEndian.Uint32(s))
-	if last.Decision().Predicate != protocol.InvalidCandidateSSZPredicate || !last.PublicOnly() || len(last.ReplayTail()) != 0 {
+	if last.Body().Decision().Predicate != protocol.InvalidCandidateSSZPredicate || last.Kind() != protocol.InvalidPayload || last.TailLen() != 0 {
 		t.Fatal("expected empty penalty projection")
 	}
 	signed, err := protocol.DecodeRecord(history[len(history)-1])
@@ -487,11 +487,11 @@ func checkEvidenceBinding(t *testing.T, history [][]byte, expected *Prepared, pu
 		t.Fatal(err)
 	}
 	original := bytes.Clone(signed.OriginalInput)
-	if _, err := last.WithCandidate(original); err != nil {
+	if _, err := last.OpenNative(original); err != nil {
 		t.Fatal(err)
 	}
 	original[len(original)-1] ^= 1
-	if _, err := last.WithCandidate(original); err == nil {
+	if _, err := last.OpenNative(original); err == nil {
 		t.Fatal("expected original descriptor mismatch")
 	}
 	// Change the descriptor hash while leaving the extent and predicate legal.
@@ -546,14 +546,14 @@ func FuzzCompactReplay(f *testing.F) {
 			return
 		}
 		for i := range records {
-			r := &records[i].ReplayRecord
+			r := &records[i].PublicReplay
 			raw := appendCompact(nil, r, 0)
 			p, _, err := compactExtent(raw, 0)
 			if err != nil {
 				t.Fatal(err)
 			}
 			got, err := restoreCompact(raw, p, replayLink{}, v1Schedule)
-			if err != nil || !got.EqualInputs(r) {
+			if err != nil || !got.Equal(*r) {
 				t.Fatal(i, err)
 			}
 		}
@@ -617,7 +617,7 @@ func TestNoRevealDescriptorPreflight(t *testing.T) {
 func TestCompactSegmentLimits(t *testing.T) {
 	source := loadSourceRecords(t)
 	for _, extra := range []int{0, 1} {
-		b := batchStream{published: genesisPublished, previous: replayLink{parent: source.records[0].BuildContext().Parent}}
+		b := batchStream{published: genesisPublished, previous: replayLink{parent: source.records[0].Body().BuildContext().Parent}}
 		first, err := b.admit(1, source.wire[0], v1Schedule, false, nil, source.anchor)
 		if err != nil || first == nil {
 			t.Fatal(err)

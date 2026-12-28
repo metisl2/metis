@@ -3,20 +3,11 @@ package protocol
 import (
 	"bytes"
 	"errors"
+
+	"github.com/ethereum/go-ethereum/common"
 )
 
 var ErrMissingCandidate = errors.New("native invalid candidate required")
-
-// PublicOnly distinguishes the public projection of an invalid result, even
-// when no reveal was inspected. An empty list is a real, present SSZ field.
-func (r ReplayRecord) PublicOnly() bool { return r.invalidTail != nil }
-
-func (r ReplayRecord) ReplayTail() []byte {
-	if r.PublicOnly() {
-		return r.invalidTail
-	}
-	return r.OriginalInput
-}
 
 // CheckInvalidExtent checks necessary length conditions only. State opens the
 // entire candidate and checks the historical transaction limit and first fault.
@@ -57,118 +48,169 @@ func (d AuctionDecision) CheckInvalidExtent(length, limit, maxTransactions uint6
 	return nil
 }
 
-// PublicReplay projects a native record after verifying the exact opening.
-func (r ReplayRecord) PublicReplay() (ReplayRecord, error) {
-	if CommitResult(r.Header.Kind) != InvalidPayload || r.PublicOnly() {
-		return r, nil
-	}
-	entries, err := r.KeyRevealAuthStatements()
-	if err != nil {
-		return ReplayRecord{}, err
-	}
-	tail := make([]byte, 0, len(entries)*KeyRevealCommitmentBytes)
-	for _, entry := range entries {
-		c := entry.Commitment()
-		raw, err := MarshalSSZ(&c)
-		if err != nil {
-			return ReplayRecord{}, err
-		}
-		tail = append(tail, raw...)
-	}
-	r.OriginalInput = nil
-	r.invalidTail = tail
-	return r, r.CheckInvalidProjection(MinTransactions)
+// PublicReplay owns the V1 public tail selected by the committed result kind.
+// Its zero value cannot be encoded or installed.
+type PublicReplay struct {
+	header ResultHeader
+	body   ResultBody
+	tail   []byte
+	hash   PublicRecordHash
 }
 
-func (r *Record) PublicReplay() (ReplayRecord, error) {
-	f, err := r.ReplayInputs()
-	if err != nil {
-		return ReplayRecord{}, err
-	}
-	return f.PublicReplay()
-}
+func (p PublicReplay) Header() ResultHeader { return p.header }
 
-func (r ReplayRecord) PublicSSZ() ([]byte, error) {
-	p, err := r.PublicReplay()
-	if err != nil {
-		return nil, err
-	}
-	return p.MarshalSSZ()
-}
+func (p PublicReplay) Body() ResultBody { return p.body }
 
-func (r ReplayRecord) EqualPublic(other *ReplayRecord) bool {
-	if other == nil {
+func (p PublicReplay) Kind() CommitResult { return CommitResult(p.header.Kind) }
+
+func (p PublicReplay) RecordHash() PublicRecordHash { return p.hash }
+
+func (p PublicReplay) AppendTail(dst []byte) []byte { return append(dst, p.tail...) }
+
+func (p PublicReplay) TailLen() int { return len(p.tail) }
+
+func (b ResultBody) equal(other ResultBody) bool {
+	switch a := b.producer.(type) {
+	case ValidatorBuild:
+		v, ok := other.ValidatorBuild()
+		return ok && a == v
+	case AuctionBuild:
+		v, ok := other.Auction()
+		return ok && (a.Decision.Evidence.Variant != 0 || a.Decision.Evidence.Data == nil) && a.Open == v.Open && a.Winner == v.Winner && a.Selection == v.Selection && a.Decision.Equal(v.Decision)
+	default:
 		return false
 	}
-	p, err := r.PublicReplay()
-	if err != nil {
-		return false
-	}
-	q, err := other.PublicReplay()
-	return err == nil && p.EqualInputs(&q)
 }
 
-func (r ReplayRecord) CheckInvalidProjection(maxTransactions uint64) error {
-	a, ok := r.Auction()
-	if !ok || !r.PublicOnly() || len(r.OriginalInput) != 0 || CommitResult(r.Header.Kind) != InvalidPayload {
-		return errProduction
-	}
-	if _, err := r.checkPayload(true); err != nil {
-		return err
-	}
-	return a.Decision.CheckInvalidExtent(a.Winner.Descriptor.OriginalByteLength, a.Open.MaxCandidateBytes, maxTransactions, len(r.invalidTail))
+func (p PublicReplay) Equal(other PublicReplay) bool {
+	return len(p.tail) <= MaxCandidateBytes && p.header == other.header && p.body.equal(other.body) && bytes.Equal(p.tail, other.tail)
 }
 
-// WithCandidate only accepts a preimage that reproduces this exact public list.
-func (r ReplayRecord) WithCandidate(original []byte) (ReplayRecord, error) {
-	if !r.PublicOnly() || len(original) == 0 {
-		return ReplayRecord{}, ErrMissingCandidate
+func (p PublicReplay) CheckIdentity(height uint64) error {
+	c, h := p.body.BuildContext(), p.header
+	if height == 0 || h.Height != height || c.Height != height || c.Parent.H != height-1 ||
+		h.NetworkInstanceID != c.NetworkInstanceID || h.ParentID != c.Parent.BlockID || h.ExecutionTime != c.ExecutionTime {
+		return errors.New("replay identity differs from height or build context")
 	}
-	full := r
-	full.invalidTail = nil
-	full.OriginalInput = original
-	p, err := full.PublicReplay()
-	if err != nil {
-		return ReplayRecord{}, err
-	}
-	if !p.EqualInputs(&r) {
-		return ReplayRecord{}, errors.New("invalid candidate differs from public replay")
-	}
-	return full, nil
-}
-
-func (r *ReplayRecord) setPublicTail(tail []byte) error {
-	r.OriginalInput = nil
-	r.invalidTail = append([]byte{}, tail...)
-	return r.CheckInvalidProjection(MinTransactions)
-}
-
-// UnmarshalPublicSSZ selects the public schema before interpreting the tail.
-// UnmarshalSSZ, signed records and native replay transport always select F.
-func (r *ReplayRecord) UnmarshalPublicSSZ(raw []byte) error {
-	var p ReplayRecord
-	if err := p.UnmarshalSSZ(raw); err != nil {
-		return err
-	}
-	if CommitResult(p.Header.Kind) == InvalidPayload {
-		if err := p.setPublicTail(p.OriginalInput); err != nil {
-			return err
-		}
-	}
-	canonical, err := p.MarshalSSZ()
-	if err != nil || !bytes.Equal(canonical, raw) {
-		return errors.New("noncanonical public replay")
-	}
-	*r = p
 	return nil
 }
 
-// ExpandedSize is a resource reservation. Hashes use the actual public size.
-func (r ReplayRecord) ExpandedSize() int {
-	n := r.SizeSSZ()
-	if r.PublicOnly() {
-		a, _ := r.Auction()
-		n += max(0, int(a.Winner.Descriptor.OriginalByteLength)-len(r.invalidTail)) // #nosec G115 -- public tails require CheckInvalidExtent.
+// Publication derives History separately from AuthList. CL-only results
+// authenticate the plan but leave Published unchanged.
+func (p PublicReplay) Publication(parent common.Hash) (bool, common.Hash) {
+	plan := p.body.BuildContext().PublicationPlan
+	if p.Kind() == Normal {
+		return plan != parent, plan
+	}
+	return plan != parent, parent
+}
+
+func (r *Record) PublicReplay() (PublicReplay, error) {
+	body, err := r.Body()
+	if err != nil {
+		return PublicReplay{}, err
+	}
+	p, err := projectNative(r.Header, body, r.OriginalInput, nil)
+	if err != nil {
+		return PublicReplay{}, err
+	}
+	if p.Kind() == Normal {
+		p.tail = bytes.Clone(p.tail)
+	}
+	return p, nil
+}
+
+func DecodePublicReplay(raw []byte) (PublicReplay, error) {
+	h, b, tail, err := decodeReplayWire(raw)
+	if err != nil {
+		return PublicReplay{}, err
+	}
+	p := PublicReplay{header: h, body: b, tail: tail}
+	if _, err = b.checkPayload(p.Kind(), tail, p.Kind() == InvalidPayload); err != nil {
+		return PublicReplay{}, err
+	}
+	if err = p.complete(raw); err != nil {
+		return PublicReplay{}, err
+	}
+	return p, nil
+}
+
+func (p *PublicReplay) complete(canonical []byte) error {
+	root, err := p.body.BodyRoot()
+	if err != nil {
+		return err
+	}
+	if root != p.header.BodyRoot {
+		return errors.New("record differs from committed body")
+	}
+	if _, err = p.checkedTail(); err != nil {
+		return err
+	}
+	return p.bind(canonical)
+}
+
+func (p PublicReplay) checkedTail() ([]KeyRevealCommitment, error) {
+	if err := p.CheckIdentity(p.header.Height); err != nil {
+		return nil, err
+	}
+	c := p.body.BuildContext()
+	if c.MaxCandidateBytes > MaxCandidateBytes {
+		return nil, errProduction
+	}
+	d := p.body.Decision()
+	switch p.Kind() {
+	case InvalidPayload:
+		if err := p.CheckInvalidProjection(MinTransactions); err != nil {
+			return nil, err
+		}
+		var list []KeyRevealCommitment
+		if len(p.tail) != 0 {
+			if err := UnmarshalSSZ(&list, p.tail); err != nil {
+				return nil, err
+			}
+		}
+		return list, nil
+	case Normal:
+		if d.Predicate != 0 || len(p.tail) == 0 || uint64(len(p.tail)) > c.MaxCandidateBytes {
+			return nil, errProduction
+		}
+		input, err := canonicalCandidate(p.tail)
+		return input.KeyReveals, err
+	case NoReveal:
+		if d.Predicate == 0 && len(p.tail) == 0 && !p.body.IsValidator() {
+			return nil, nil
+		}
+	}
+	return nil, errProduction
+}
+
+func (p *PublicReplay) bind(canonical []byte) error {
+	if canonical == nil {
+		raw, err := p.MarshalSSZ()
+		if err != nil {
+			return err
+		}
+		canonical = raw
+	}
+	hash, err := recordHash(p.header.Height, canonical)
+	p.hash = PublicRecordHash(hash)
+	return err
+}
+
+func (p PublicReplay) CheckInvalidProjection(maxTransactions uint64) error {
+	a, ok := p.body.Auction()
+	if !ok || p.Kind() != InvalidPayload {
+		return errProduction
+	}
+	return a.Decision.CheckInvalidExtent(a.Winner.Descriptor.OriginalByteLength, a.Open.MaxCandidateBytes, maxTransactions, len(p.tail))
+}
+
+// ExpandedSize reserves the larger representation even without its opening.
+func (p PublicReplay) ExpandedSize() int {
+	n := p.SizeSSZ()
+	if p.Kind() == InvalidPayload {
+		a, _ := p.body.Auction()
+		n += max(0, int(a.Winner.Descriptor.OriginalByteLength)-len(p.tail)) // #nosec G115 -- bounded by CheckInvalidExtent.
 	}
 	return n
 }

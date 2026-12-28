@@ -90,14 +90,15 @@ func retainTask(tx ethdb.Batch, p Prepared, target SettlementTarget, keepSelecti
 
 // ComparePrepared runs inside each independent recovery workspace. A caller
 // cannot close a task with a watermark or the last settlement's manifests alone.
-type ReplayReader func(uint64) (protocol.ReplayRecord, error)
+type ReplayReader func(uint64) (protocol.PublicReplay, error)
+type InstalledNativeReader func(uint64) (protocol.NativeReplay, error)
 type ComparePrepared func(domain string, parent protocol.Head, read ReplayReader) error
 type PreparedAudit func(Prepared, ComparePrepared) (RecoveryCoverage, error)
 type OpenNativeArchives func(context.Context) (map[string]NativeReader, func() error, error)
 
 // ReleasePreparedInputs serializes ownership changes across the checks.
 // Readers remain available until the atomic retirement commit.
-func (a *Archive) ReleasePreparedInputs(ctx context.Context, id common.Hash, target SettlementTarget, installed ReplayReader, audit PreparedAudit, open OpenNativeArchives) error {
+func (a *Archive) ReleasePreparedInputs(ctx context.Context, id common.Hash, target SettlementTarget, installed InstalledNativeReader, audit PreparedAudit, open OpenNativeArchives) error {
 	a.writer.Lock()
 	defer a.writer.Unlock()
 	p, err := a.Get(id)
@@ -142,7 +143,7 @@ func (a *Archive) ReleasePreparedInputs(ctx context.Context, id common.Hash, tar
 
 // Each domain must independently enumerate the same invalid heights from P.
 // Compare every height even when the Prepared and Accepted boundaries differ.
-func (a *Archive) compareRecoveryDomains(ctx context.Context, p Prepared, installed ReplayReader, audit PreparedAudit) ([]uint64, common.Hash, error) {
+func (a *Archive) compareRecoveryDomains(ctx context.Context, p Prepared, installed InstalledNativeReader, audit PreparedAudit) ([]uint64, common.Hash, error) {
 	id := p.ID
 	compared := make(map[string][]uint64)
 	coverage, err := audit(p, func(domain string, parent protocol.Head, read ReplayReader) error {
@@ -163,10 +164,10 @@ func (a *Archive) compareRecoveryDomains(ctx context.Context, p Prepared, instal
 				return err
 			}
 			frozen, err := a.pinnedReplay(id, h)
-			if err != nil || !local.EqualPublic(&remote) || !remote.EqualPublic(&frozen.ReplayRecord) {
+			if err != nil || !local.Public().Equal(remote) || !remote.Equal(frozen.PublicReplay) {
 				return errors.Join(err, fmt.Errorf("%w: %s differs from Prepared at H%d", errUnusableArtifact, domain, h))
 			}
-			if frozen.PublicOnly() {
+			if frozen.Kind() == protocol.InvalidPayload {
 				invalid = append(invalid, h)
 			}
 			if h == p.Manifest.EndHeight {
@@ -191,7 +192,7 @@ func (a *Archive) compareRecoveryDomains(ctx context.Context, p Prepared, instal
 
 // The caller still owns writer. Drain private readers before rechecking the
 // exact objects which will lose an owner in this batch.
-func (a *Archive) retireOwner(ctx context.Context, p Prepared, target SettlementTarget, owners map[string]bool, installed ReplayReader, accepted common.Hash, originals map[uint64]common.Hash) error {
+func (a *Archive) retireOwner(ctx context.Context, p Prepared, target SettlementTarget, owners map[string]bool, installed InstalledNativeReader, accepted common.Hash, originals map[uint64]common.Hash) error {
 	id := p.ID
 	a.handoff.Lock()
 	defer a.handoff.Unlock()
@@ -252,7 +253,7 @@ func (a *Archive) retireOwner(ctx context.Context, p Prepared, target Settlement
 
 func (a *Archive) compactInputObjects() error { return a.db.Compact([]byte{'o'}, []byte{'o' + 1}) }
 
-func (a *Archive) matchedWitnessObjects(ctx context.Context, p Prepared, installed ReplayReader, originals map[uint64]common.Hash) (map[common.Hash]bool, error) {
+func (a *Archive) matchedWitnessObjects(ctx context.Context, p Prepared, installed InstalledNativeReader, originals map[uint64]common.Hash) (map[common.Hash]bool, error) {
 	candidates := make(map[common.Hash]bool)
 	sum := p.Manifest.InitialReplayCommitment()
 	for h := p.Manifest.StartHeight; ; h++ {
@@ -263,7 +264,7 @@ func (a *Archive) matchedWitnessObjects(ctx context.Context, p Prepared, install
 		if err != nil {
 			return nil, err
 		}
-		raw, err := r.PublicSSZ()
+		raw, err := r.Public().MarshalSSZ()
 		if err != nil {
 			return nil, err
 		}
@@ -271,7 +272,7 @@ func (a *Archive) matchedWitnessObjects(ctx context.Context, p Prepared, install
 		if err != nil || !bytes.Equal(frozen, raw) {
 			return nil, errors.Join(err, errors.New("prepared input differs from recovered finalized history"))
 		}
-		if protocol.CommitResult(r.Header.Kind) == protocol.InvalidPayload {
+		if r.Public().Kind() == protocol.InvalidPayload {
 			ref, err := a.readInputKey(proverInputRef(p.ID, h, InvalidCandidateInput))
 			if err != nil || len(ref) != common.HashLength || common.Hash(ref) != originals[h] {
 				return nil, errors.Join(err, errors.New("unverified invalid candidate reference"))
@@ -291,8 +292,8 @@ func (a *Archive) matchedWitnessObjects(ctx context.Context, p Prepared, install
 		if err != nil {
 			return nil, err
 		}
-		hash, err := protocol.ReplayRecordHash(h, raw)
-		if err != nil || !matchesSidecar(sidecar, hash, r.SignatureCount()) {
+		hash := r.Public().RecordHash()
+		if !matchesSidecar(sidecar, hash, r.Public().Body().SignatureCount()) {
 			return nil, errUnusableArtifact
 		}
 		sum = appendReplayHash(sum, hash)
@@ -328,8 +329,8 @@ func (a *Archive) PendingCandidates(ctx context.Context) (first, size uint64, er
 		if err != nil {
 			return err
 		}
-		auction, ok := r.Auction()
-		if !ok || !r.PublicOnly() {
+		auction, ok := r.Body().Auction()
+		if !ok || r.Kind() != protocol.InvalidPayload {
 			return errUnusableArtifact
 		}
 		size += auction.Winner.Descriptor.OriginalByteLength
@@ -418,7 +419,7 @@ func (a *Archive) SetPreparedWitnessPin(id, owner common.Hash, hold bool) error 
 			if err != nil {
 				return err
 			}
-			if r.PublicOnly() {
+			if r.Kind() == protocol.InvalidPayload {
 				if _, err := a.pinnedWitness(id, InvalidCandidateInput, r); err != nil {
 					return err
 				}
@@ -426,7 +427,7 @@ func (a *Archive) SetPreparedWitnessPin(id, owner common.Hash, hold bool) error 
 			if _, err := a.pinnedWitness(id, SignatureInput, r); err != nil {
 				return err
 			}
-			sum = appendReplayHash(sum, r.hash)
+			sum = appendReplayHash(sum, r.RecordHash())
 			if h == p.Manifest.EndHeight {
 				break
 			}
@@ -496,8 +497,8 @@ func (a *Archive) verifyNativeCopy(ctx context.Context, id common.Hash, h uint64
 	if err != nil {
 		return common.Hash{}, err
 	}
-	full, err := fetch(ctx, r.ReplayRecord)
-	if err != nil || full == nil || full.PublicOnly() || !full.EqualPublic(&r.ReplayRecord) || !bytes.Equal(full.OriginalInput, original) {
+	full, err := fetch(ctx, r.PublicReplay)
+	if err != nil || full == nil || !full.Public().Equal(r.PublicReplay) || !full.EqualOriginal(original) {
 		return common.Hash{}, errors.Join(err, fmt.Errorf("Archive %s missing or mismatched invalid candidate at H%d", peer, h))
 	}
 	return common.Hash(pin), nil

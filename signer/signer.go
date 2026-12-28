@@ -83,6 +83,7 @@ func Open(dir string, backend signing.Key, key protocol.SigningKey, source Final
 	}
 	return s, nil
 }
+
 func (s *Signer) Close() error { return s.db.Close() }
 
 type Clock interface{ Now() uint64 }
@@ -667,13 +668,17 @@ func (s *Signer) Intent(h uint64, p protocol.SigningPurpose, scope ...uint64) ([
 }
 
 func (s *Signer) PublicKey() []byte { return bytes.Clone(s.publicKey.PublicKey) }
+
 func (s *Signer) Key() protocol.SigningKey {
 	return protocol.SigningKey{Algorithm: s.publicKey.Algorithm, PublicKey: s.PublicKey()}
 }
+
 func (s *Signer) Confirm(ctx context.Context, a l1source.Anchor) error {
 	return s.source.Confirm(ctx, a)
 }
+
 func (s *Signer) Coordinator() *sync.Mutex { return &s.coordinator }
+
 func (s *Signer) CloseAttempt(height, attempt uint64) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -859,15 +864,16 @@ func (s *Signer) CheckInstalledDecision(r *protocol.Record) error {
 	if s.pendingRemote {
 		return ErrSigningResponseUnknown
 	}
-	replay, err := r.ReplayInputs()
+	replay, err := r.NativeReplay()
 	if err != nil {
 		return err
 	}
 	return s.checkReplayDecision(&replay, nil)
 }
-func (s *Signer) checkReplayDecision(r *protocol.ReplayRecord, rows ethdb.Batch) error {
-	production, _ := r.Auction()
-	h := r.BuildContext().Height
+
+func (s *Signer) checkReplayDecision(r *protocol.NativeReplay, rows ethdb.Batch) error {
+	production, _ := r.Public().Body().Auction()
+	h := r.Public().Body().BuildContext().Height
 	// The signer may have been offline while this height was installed.
 	// A release mismatch must pause reconciliation before any comparison
 	// can turn an old duty into evidence of conflicting signatures.
@@ -878,7 +884,7 @@ func (s *Signer) checkReplayDecision(r *protocol.ReplayRecord, rows ethdb.Batch)
 	if err != nil {
 		return err
 	}
-	if !r.IsValidator() {
+	if !r.Public().Body().IsValidator() {
 		if active > production.Open.Attempt {
 			return decisionConflict{errors.New("installed result belongs to a locally closed attempt")}
 		}
@@ -902,10 +908,10 @@ func (s *Signer) checkReplayDecision(r *protocol.ReplayRecord, rows ethdb.Batch)
 			return err
 		}
 	}
-	header, materials, intentErr := matchIntent(s, h, protocol.ResultSigning, &r.Header)
+	header, materials, intentErr := matchIntent(s, h, protocol.ResultSigning, new(r.Public().Header()))
 	// An unfinished auction Result can coexist with a signed Open. Check
 	// that authorization before classifying a self build as merely pending.
-	if intentErr != nil && (!r.IsValidator() || !errors.Is(intentErr, ErrUnsignedConflict)) {
+	if intentErr != nil && (!r.Public().Body().IsValidator() || !errors.Is(intentErr, ErrUnsignedConflict)) {
 		return intentErr
 	}
 	// Replay records omit KeyReveal witnesses. A local Result binds both
@@ -916,11 +922,11 @@ func (s *Signer) checkReplayDecision(r *protocol.ReplayRecord, rows ethdb.Batch)
 		if err != nil {
 			return err
 		}
-		frozen, err := sealed.Record.ReplayInputs()
+		frozen, err := sealed.Record.NativeReplay()
 		if err != nil {
 			return errors.Join(storage.ErrConflictingSigningIntent, err)
 		}
-		if !frozen.EqualInputs(r) {
+		if !frozen.Equal(*r) {
 			return errors.Join(storage.ErrConflictingSigningIntent, errors.New("frozen Result differs from installed replay inputs"))
 		}
 	}
@@ -955,7 +961,7 @@ func matchIntent[T any](s *Signer, h uint64, p protocol.SigningPurpose, object *
 	return saved, materials, nil
 }
 
-func (s *Signer) CheckHistory(head protocol.Head, blockID func(uint64) (common.Hash, error), record func(uint64) (protocol.ReplayRecord, error), verify func(SigningRetirement) error) (result error) {
+func (s *Signer) CheckHistory(head protocol.Head, blockID func(uint64) (common.Hash, error), record func(uint64) (protocol.NativeReplay, error), verify func(SigningRetirement) error) (result error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	defer func() { s.historyError = result }()
@@ -1000,11 +1006,11 @@ func (s *Signer) CheckHistory(head protocol.Head, blockID func(uint64) (common.H
 			if !confirmed {
 				return err
 			}
-			raw, encodeErr := protocol.MarshalSSZ(&replay)
+			raw, encodeErr := replay.MarshalSSZ()
 			if encodeErr != nil {
 				return errors.Join(err, encodeErr)
 			}
-			evidence, evidenceErr := s.decisionConflictEvidence(h, replay.Attempt(), raw)
+			evidence, evidenceErr := s.decisionConflictEvidence(h, replay.Public().Body().Attempt(), raw)
 			if evidenceErr != nil {
 				return errors.Join(err, evidenceErr)
 			}
@@ -1046,7 +1052,7 @@ func (s *Signer) CheckResultAuthorization(r *protocol.Record, isValidator bool, 
 			return err
 		}
 	}
-	replay, err := r.ReplayInputs()
+	replay, err := r.NativeReplay()
 	if err != nil {
 		return err
 	}
@@ -1108,6 +1114,7 @@ func (s *Signer) InstallIdleRange(start, end uint64, install func() error) error
 	}
 	return install()
 }
+
 func (s *Signer) requireIdleHeight(h uint64) error {
 	busy, err := storage.HasSigningResponsibility(s.db, h)
 	if err != nil {

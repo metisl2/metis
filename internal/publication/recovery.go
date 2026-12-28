@@ -325,15 +325,15 @@ func (s Settlement) Penalties(image *genesis.Image) PenaltyRange {
 // Covers authorizes only the private predicate. The caller authenticates
 // the complete carrier against this exact Manifest before replay, and checks
 // the public transition and Accepted endpoint before publishing the result.
-func (p PenaltyRange) Covers(image *genesis.Image, r *protocol.ReplayRecord) bool {
+func (p PenaltyRange) Covers(image *genesis.Image, r *protocol.PublicReplay) bool {
 	v := p.verified
-	if v == nil || p.image != image || v.policy&proveInvalidPayload == 0 || !r.PublicOnly() || r.Header.NetworkInstanceID != image.NetworkInstanceID() {
+	if v == nil || p.image != image || v.policy&proveInvalidPayload == 0 || r.Kind() != protocol.InvalidPayload || r.Header().NetworkInstanceID != image.NetworkInstanceID() {
 		return false
 	}
 	for _, b := range v.batches {
 		m := b.Manifest
-		if r.Header.Height >= m.StartHeight && r.Header.Height <= m.EndHeight {
-			return r.BuildContext().ProtocolVersion == image.Schedule.VersionAt(m.StartExecutionTime)
+		if r.Header().Height >= m.StartHeight && r.Header().Height <= m.EndHeight {
+			return r.Body().BuildContext().ProtocolVersion == image.Schedule.VersionAt(m.StartExecutionTime)
 		}
 	}
 	return false

@@ -87,15 +87,19 @@ func TestPreparedProverInputs(t *testing.T) {
 	if !bytes.Equal(get("replay", auth, "bytes=8-15", 206), replayRaw[8:16]) {
 		t.Fatal("incorrect resumed bytes")
 	}
-	var replay protocol.ReplayRecord
-	if err := protocol.UnmarshalSSZ(&replay, replayRaw); err != nil {
+	projection, err := protocol.DecodePublicReplay(replayRaw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	replay, err := projection.OpenNative(nil)
+	if err != nil {
 		t.Fatal(err)
 	}
 	var sidecar protocol.SignatureSidecar
 	if err := protocol.UnmarshalSSZ(&sidecar, get("signature", auth, "", 200)); err != nil {
 		t.Fatal(err)
 	}
-	hash, err := protocol.ReplayRecordHash(1, replayRaw)
+	hash, err := protocol.HashPublicRecord(1, replayRaw)
 	if err != nil || sidecar.RecordHash != hash {
 		t.Fatal("signature witness identity", err)
 	}

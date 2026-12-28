@@ -198,10 +198,10 @@ func (c *historyComparison) checkReplay(parent, head protocol.Head, published co
 		return common.Hash{}, err
 	}
 	b, err := c.recovered.Records().InstalledReplay(h)
-	if err != nil || !a.EqualPublic(&b) || a.BuildContext().Parent != parent {
+	if err != nil || !a.Public().Equal(b.Public()) || a.Public().Body().BuildContext().Parent != parent {
 		return common.Hash{}, errors.Join(err, errors.New("recovered replay mismatch"))
 	}
-	obligations, err := a.Obligations()
+	obligations, err := a.Public().Obligations()
 	if err != nil {
 		return common.Hash{}, err
 	}
@@ -210,15 +210,15 @@ func (c *historyComparison) checkReplay(parent, head protocol.Head, published co
 			return common.Hash{}, err
 		}
 	}
-	update, next := a.Publication(published)
+	update, next := a.Public().Publication(published)
 	if update {
-		if err := c.checkAnchor(a.BuildContext().PublicationPlan); err != nil {
+		if err := c.checkAnchor(a.Public().Body().BuildContext().PublicationPlan); err != nil {
 			return common.Hash{}, fmt.Errorf("invalid UPDATE: %w", err)
 		}
 	}
 	// Every NORMAL applies the entering Published root to EL. CL-only
 	// heights keep both the execution state and the previous publication.
-	if protocol.CommitResult(a.Header.Kind) == protocol.Normal {
+	if protocol.CommitResult(a.Public().Header().Kind) == protocol.Normal {
 		for _, reveal := range obligations.Reveals() {
 			if err := c.checkKey(reveal.Context.KeyID); err != nil {
 				return common.Hash{}, err

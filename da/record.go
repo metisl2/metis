@@ -17,24 +17,24 @@ const singleRecordPrefix = segmentHeaderSize + segmentRecordExtentBytes
 // ReplayEntry keeps the UPDATE preimage outside the canonical SSZ record.
 // INHERIT entries have no Anchor bytes.
 type ReplayEntry struct {
-	protocol.ReplayRecord
+	protocol.PublicReplay
 	Anchor []byte
 }
 
-func canonicalRecords(entries []ReplayEntry) []protocol.ReplayRecord {
+func canonicalRecords(entries []ReplayEntry) []protocol.PublicReplay {
 	if entries == nil {
 		return nil
 	}
-	out := make([]protocol.ReplayRecord, len(entries))
+	out := make([]protocol.PublicReplay, len(entries))
 	for i := range entries {
-		out[i] = entries[i].ReplayRecord
+		out[i] = entries[i].PublicReplay
 	}
 	return out
 }
 
 // The entry length prefix excludes the conditional suffix. The expanded
 // budget reserves both before an UPDATE preimage is requested.
-func replayEntrySize(r *protocol.ReplayRecord, published common.Hash) (expanded, anchorBytes int, next common.Hash) {
+func replayEntrySize(r *protocol.PublicReplay, published common.Hash) (expanded, anchorBytes int, next common.Hash) {
 	update, next := r.Publication(published)
 	if update {
 		anchorBytes = genesis.AnchorSSZBytes
@@ -67,7 +67,7 @@ func readAnchor(plan common.Hash, read func(common.Hash) ([]byte, error)) ([]byt
 	return raw, nil
 }
 
-func appendRecordSegment(stream []byte, r *protocol.ReplayRecord, anchor []byte) []byte {
+func appendRecordSegment(stream []byte, r *protocol.PublicReplay, anchor []byte) []byte {
 	start := len(stream)
 	stream = append(stream, make([]byte, singleRecordPrefix)...)
 	stream = appendCompact(stream, r, 0)

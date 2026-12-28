@@ -167,7 +167,7 @@ func TestFinalizedSettlementOfSeveralBatches(t *testing.T) {
 	dst := installed(t, t.TempDir(), img)
 	defer func() { _ = dst.Close() }()
 	load := func(h uint64) (EvidenceHeight, error) {
-		r, err := records.InstalledReplay(h)
+		r, err := records.InstalledNativeReplay(h)
 		if err != nil {
 			return EvidenceHeight{}, err
 		}
@@ -180,8 +180,8 @@ func TestFinalizedSettlementOfSeveralBatches(t *testing.T) {
 			return EvidenceHeight{}, err
 		}
 		input := EvidenceHeight{Record: r, Witness: w, Source: source, Keys: map[protocol.Hash]protocol.SigningKey{}}
-		if protocol.CommitResult(r.Header.Kind) == protocol.Normal {
-			reveals, err := r.KeyRevealAuthStatements()
+		if r.Public().Kind() == protocol.Normal {
+			reveals, err := r.Public().KeyRevealAuthStatements()
 			if err != nil {
 				return EvidenceHeight{}, err
 			}

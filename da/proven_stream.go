@@ -94,8 +94,8 @@ func (b *replayDecoder) push(raw, anchor []byte, prefix int, first bool) error {
 	if err != nil {
 		return err
 	}
-	record, auth := row.ReplayRecord, row.auth
-	c := record.BuildContext()
+	record, auth := row.PublicReplay, row.auth
+	c := record.Body().BuildContext()
 	update, published := record.Publication(b.published)
 	if update {
 		if err := checkAnchor(c.PublicationPlan, anchor); err != nil {
@@ -132,9 +132,8 @@ func (b *replayDecoder) push(raw, anchor []byte, prefix int, first bool) error {
 			return err
 		}
 	} else {
-		// Raw NONE frames can point into caller memory. Batch recovery owns
-		// its unpacked bytes and can keep the original slice.
-		record.OriginalInput = bytes.Clone(record.OriginalInput)
+		// PublicReplay already owns its tail. Raw NONE frames still borrow the anchor.
+
 		anchor = bytes.Clone(anchor)
 	}
 	b.records = append(b.records, ReplayEntry{record, anchor})

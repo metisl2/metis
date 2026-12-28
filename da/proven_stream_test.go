@@ -115,12 +115,12 @@ func TestCurrentReplayRange(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		replay, err := record.ReplayInputs()
+		replay, err := record.PublicReplay()
 		if err != nil {
 			t.Fatal(err)
 		}
 		raw := appendCompact(nil, &replay, previous)
-		previous = protocol.CommitResult(replay.Header.Kind)
+		previous = protocol.CommitResult(replay.Header().Kind)
 		expanded += segmentRecordExtentBytes + replay.SizeSSZ()
 		if err = encoder.append(raw, nil, true); err != nil {
 			t.Fatal(err)

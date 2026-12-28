@@ -108,7 +108,7 @@ func daTestDB(t *testing.T) *pebble.Database {
 
 func daManifest(t *testing.T, s *Sync, start, end uint64) da.BatchManifest {
 	t.Helper()
-	m, err := da.SummarizeReplayRange(start, end, s.node.History().Records().InstalledReplay, s.da.schedule)
+	m, err := da.SummarizeReplayRange(start, end, s.node.History().Records().InstalledPublicReplay, s.da.schedule)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -781,7 +781,7 @@ func checkSnapshotGap(t *testing.T, run string, image *genesis.Image, mode strin
 	}
 	m := daManifest(t, s, 3, 3)
 	if err := node.WithOfflineRecords(filepath.Join(run, "archive"), image, func(r node.OfflineRecords) error {
-		overlap, err := da.SummarizeReplayRange(1, 3, r.InstalledReplay, image.Schedule)
+		overlap, err := da.SummarizeReplayRange(1, 3, r.InstalledPublicReplay, image.Schedule)
 		if err != nil {
 			return err
 		}

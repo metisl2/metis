@@ -252,20 +252,20 @@ func TestFollowTemporaryOutage(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		installed := func(h uint64) (protocol.ReplayRecord, error) {
+		installed := func(h uint64) (protocol.NativeReplay, error) {
 			raw, err := pairRecord(ctx, h)
 			if err != nil {
-				return protocol.ReplayRecord{}, err
+				return protocol.NativeReplay{}, err
 			}
 			r, err := protocol.DecodeRecord(raw)
 			if err != nil {
-				return protocol.ReplayRecord{}, err
+				return protocol.NativeReplay{}, err
 			}
-			return r.ReplayInputs()
+			return r.NativeReplay()
 		}
 		audit := func(p da.Prepared, compare da.ComparePrepared) (da.RecoveryCoverage, error) {
 			for _, mount := range mounts {
-				if err := compare(mount.FailureDomain, p.Parent, installed); err != nil {
+				if err := compare(mount.FailureDomain, p.Parent, func(h uint64) (protocol.PublicReplay, error) { f, e := installed(h); return f.Public(), e }); err != nil {
 					return da.RecoveryCoverage{}, err
 				}
 			}
@@ -821,7 +821,7 @@ func TestFollowServesPreparedDuringStartupOutage(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, otherRecords, _, err := recoverPrepared(store, reused, v1Schedule)
-	if err != nil || !oldRecords[0].EqualInputs(&otherRecords[0]) {
+	if err != nil || !oldRecords[0].Equal(otherRecords[0]) {
 		t.Fatal("settlement target affected full Blob recovery", err)
 	}
 	// A different parent has one durable, unsealed record when the source goes away.

@@ -484,11 +484,11 @@ func checkRetainedHistoryRows(t *testing.T, dir string, control *node.History, p
 	}
 	var released, retained, logical uint64
 	for h := uint64(1); h <= 5; h++ {
-		r, err := control.Records().InstalledReplay(h)
+		r, err := control.Records().InstalledNativeReplay(h)
 		if err != nil {
 			t.Fatal(err)
 		}
-		raw, err := r.PublicSSZ()
+		raw, err := r.Public().MarshalSSZ()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -497,7 +497,7 @@ func checkRetainedHistoryRows(t *testing.T, dir string, control *node.History, p
 		}
 		if h == 3 || h == 5 {
 			original, err := db.Get(storage.InvalidCandidateKey(h))
-			if err != nil || !bytes.Equal(original, r.OriginalInput) {
+			if err != nil || !r.EqualOriginal(original) {
 				t.Fatalf("changed native candidate H%d: %v", h, err)
 			}
 			has(storage.MissingCandidateKey(h), false)
@@ -508,11 +508,11 @@ func checkRetainedHistoryRows(t *testing.T, dir string, control *node.History, p
 		if h > 4 {
 			continue
 		}
-		parent, err := control.PublicationRoot(r.BuildContext().Parent)
+		parent, err := control.PublicationRoot(r.Public().Body().BuildContext().Parent)
 		if err != nil {
 			t.Fatal(err)
 		}
-		plan := r.BuildContext().PublicationPlan
+		plan := r.Public().Body().BuildContext().PublicationPlan
 		if plan == parent {
 			t.Fatal("expected UPDATE", h)
 		}
@@ -631,7 +631,7 @@ func checkPrunedGateway(t *testing.T, s *service, archives [2]*service, source s
 		if _, err := s.node.ExportArchive(ctx, h); !errors.Is(err, storage.ErrPublishedSourceMissing) {
 			t.Fatal("missing History succeeded as native archive", err)
 		}
-		if _, err := s.node.TransitionWitness(ctx, record); !errors.Is(err, storage.ErrPublishedSourceMissing) {
+		if _, err := s.node.TransitionWitness(ctx, new(record.Public())); !errors.Is(err, storage.ErrPublishedSourceMissing) {
 			t.Fatal("missing History succeeded as prover input", err)
 		}
 		raw, err := s.node.Records().InstalledRecord(h)
@@ -643,7 +643,7 @@ func checkPrunedGateway(t *testing.T, s *service, archives [2]*service, source s
 			t.Fatal("lost independent signer identities", err)
 		}
 		key := signed.SignerKeys[0]
-		ref := key.Record(protocol.NetworkInstanceID(record.Header.NetworkInstanceID))
+		ref := key.Record(protocol.NetworkInstanceID(record.Public().Header().NetworkInstanceID))
 		keys, err := client.host.FetchPublicKeys(ctx, relay, []protocol.KeyRecord{ref})
 		if err != nil || len(keys) != 1 || !bytes.Equal(keys[0].PublicKey, key.PublicKey) {
 			t.Fatal("public key unavailable", h, err)
@@ -857,11 +857,11 @@ func checkValidatorHistoryLifecycle(t *testing.T, fixture string) {
 	// The original Validator authorized the H2 UPDATE, despite its CL-only
 	// result. Bind its durable journal to the actual H1 parent and Plan.
 	s.role = ValidatorRole
-	r, err := s.node.Records().InstalledReplay(2)
+	r, err := s.node.Records().InstalledPublicReplay(2)
 	if err != nil {
 		t.Fatal(err)
 	}
-	auction, ok := r.Auction()
+	auction, ok := r.Body().Auction()
 	if !ok {
 		t.Fatal("missing H2 auction")
 	}
@@ -873,7 +873,7 @@ func checkValidatorHistoryLifecycle(t *testing.T, fixture string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	q, err := s.node.SourceInput(r.BuildContext().PublicationPlan)
+	q, err := s.node.SourceInput(r.Body().BuildContext().PublicationPlan)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1184,7 +1184,7 @@ func TestHistoryAuditPreservesEvidence(t *testing.T) {
 		if e != nil {
 			return node.EvidenceHeight{}, e
 		}
-		r, e := ref.node.Records().InstalledReplay(h)
+		r, e := ref.node.Records().InstalledNativeReplay(h)
 		return node.EvidenceHeight{Record: r, Source: b.Source, Witness: b.Witness}, e
 	}); err != nil {
 		t.Fatal("signature install", err)

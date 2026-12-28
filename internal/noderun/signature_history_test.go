@@ -480,7 +480,7 @@ func TestProofHistoryPublicKeys(t *testing.T) {
 		if err != nil {
 			return metisnode.EvidenceHeight{}, err
 		}
-		r, err := native.node.Records().InstalledReplay(h)
+		r, err := native.node.Records().InstalledNativeReplay(h)
 		return metisnode.EvidenceHeight{Record: r, Source: b.Source, Witness: b.Witness, Keys: keys}, err
 	}); err != nil {
 		t.Fatal(err)
@@ -503,7 +503,7 @@ func TestProofHistoryPublicKeys(t *testing.T) {
 	if err := client.host.Connect(ctx, sourcePeer); err != nil {
 		t.Fatal(err)
 	}
-	replay, err := rotated.ReplayInputs()
+	replay, err := rotated.NativeReplay()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -702,7 +702,7 @@ func checkUnsupportedSuccessor(t *testing.T, local, remote *service, at uint64) 
 	if err != nil || len(b.Witness) == 0 {
 		t.Fatal("missing Witness", err)
 	}
-	r, err := remote.node.Records().InstalledReplay(parent.H + 1)
+	r, err := remote.node.Records().InstalledNativeReplay(parent.H + 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -742,8 +742,8 @@ func TestReplayScheduleMismatch(t *testing.T) {
 			if err != nil || len(b.Witness) == 0 || (len(b.Source) != 0) != tc.update {
 				t.Fatal("wrong H1 bundle", err)
 			}
-			r, err := remote.node.Records().InstalledReplay(1)
-			if err != nil || r.BuildContext().ProtocolVersion != 1 || r.Attempt() != tc.attempt {
+			r, err := remote.node.Records().InstalledNativeReplay(1)
+			if err != nil || r.Public().Body().BuildContext().ProtocolVersion != 1 || r.Public().Body().Attempt() != tc.attempt {
 				t.Fatal("wrong signed V1 production", err)
 			}
 			parent := local.node.Head()
@@ -758,10 +758,10 @@ func TestReplayScheduleMismatch(t *testing.T) {
 			// implementation is needed to diagnose the mismatch.
 			at := parent.Time + 1
 			local.image.Schedule, err = protocol.NewSchedule(1, local.image.Execution.Timestamp, []protocol.ProtocolUpgrade{{Timestamp: at, Version: 2}})
-			if err != nil || r.Header.ExecutionTime < at {
+			if err != nil || r.Public().Header().ExecutionTime < at {
 				t.Fatal("missing V2 activation", err)
 			}
-			want := fmt.Sprintf("network %x H=1 Attempt=%d T_exec=%d signed V1 scheduled V2", local.image.NetworkInstanceID(), tc.attempt, r.Header.ExecutionTime)
+			want := fmt.Sprintf("network %x H=1 Attempt=%d T_exec=%d signed V1 scheduled V2", local.image.NetworkInstanceID(), tc.attempt, r.Public().Header().ExecutionTime)
 			check := func(path string, err error) {
 				t.Helper()
 				if !errors.Is(err, protocol.ErrScheduleConflict) || errors.Is(err, protocol.ErrUnsupportedVersion) || !strings.Contains(err.Error(), want) || local.node.Head() != parent || local.node.Halted() {
@@ -790,15 +790,15 @@ func TestFinalizedVersionFallback(t *testing.T) {
 	nodes := archivedServices(t, "normal", "normal", "normal")
 	local, remote, alternate := nodes[0], nodes[1], nodes[2]
 	produceRangeHistory(t, remote, 2, remote.node.Head().Time+1)
-	h2, err := remote.node.Records().InstalledReplay(2)
+	h2, err := remote.node.Records().InstalledNativeReplay(2)
 	if err != nil {
 		t.Fatal(err)
 	}
-	at := h2.BuildContext().ExecutionTime + 1
+	at := h2.Public().Body().BuildContext().ExecutionTime + 1
 	scheduleEvidenceUpgrade(t, local, alternate, at, protocol.V1Rules())
 	produceRangeHistory(t, alternate, 2, at+1)
-	other, err := alternate.node.Records().InstalledReplay(2)
-	if err != nil || other.BuildContext().ProtocolVersion != 2 || other.Header.ExecutionTime <= at {
+	other, err := alternate.node.Records().InstalledNativeReplay(2)
+	if err != nil || other.Public().Body().BuildContext().ProtocolVersion != 2 || other.Public().Header().ExecutionTime <= at {
 		t.Fatal("expected post-activation V2 input", err)
 	}
 	m := finalizeSuccessor(t, local, remote)

@@ -471,12 +471,12 @@ func (n *Node) historyUse(ctx context.Context, w *workingState, rows ethdb.Batch
 	if deferred && !stored.recovered {
 		return zero, errors.New("unapproved deferred history")
 	}
-	r := stored.record
+	r := stored.row.Public()
 	if err := storage.CheckInstalledReplay(w.cl, r); err != nil {
 		return zero, err
 	}
-	build := r.BuildContext()
-	if err := w.image.Schedule.CheckProduction(build, r.Attempt()); err != nil {
+	build := r.Body().BuildContext()
+	if err := w.image.Schedule.CheckProduction(build, r.Body().Attempt()); err != nil {
 		return zero, err
 	}
 	installed, err := n.Records().InstalledHeadAt(h - 1)

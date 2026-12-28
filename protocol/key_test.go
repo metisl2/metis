@@ -131,7 +131,10 @@ func TestNativeSignaturePolicyVector(t *testing.T) {
 }
 
 func TestReconstructedRecordLimit(t *testing.T) {
-	record := ReplayRecord{ResultBody: ResultBody{AuctionBuild{}}, OriginalInput: make([]byte, MaxCandidateBytes)}
+	record, err := benchmarkDelivery(t, MaxCandidateBytes, 0).NativeReplay()
+	if err != nil {
+		t.Fatal(err)
+	}
 	signature := make(NativeSignature, MaxNativeSignatureBytes)
 	sigs := []NativeSignature{signature, signature}
 	keys := make([]SigningKey, MaxReplaySignatures)
@@ -176,11 +179,11 @@ func TestCandidateDeliveryEnvelope(t *testing.T) {
 	if _, err := DecodeRecord(signed); err != nil {
 		t.Fatal(err)
 	}
-	replay, err := r.ReplayInputs()
+	wire, err := r.wire()
 	if err != nil {
 		t.Fatal(err)
 	}
-	unsigned, err := MarshalSSZ(&replay)
+	unsigned, err := MarshalSSZ(&wire.Replay)
 	if err != nil || len(unsigned) > MaxRecordBytes {
 		t.Fatal(len(unsigned), err)
 	}

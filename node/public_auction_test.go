@@ -483,7 +483,7 @@ func TestPublicAuctionConflict(t *testing.T) {
 		t.Run("late notice after Accepted recovery", func(t *testing.T) {
 			n := installed(t, t.TempDir(), img)
 			defer func() { _ = n.Close() }()
-			input, err := r.ReplayInputs()
+			input, err := r.NativeReplay()
 			if err != nil {
 				t.Fatal(err)
 			}

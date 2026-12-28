@@ -1,8 +1,10 @@
 package protocol
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
+	"slices"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/crypto"
@@ -39,8 +41,23 @@ func (r *Record) ValidateSignerKeys(network NetworkInstanceID, bidder, validator
 
 var replayRecordDomain = crypto.Keccak256Hash([]byte("METIS_REPLAY_RECORD_V1"))
 
-// ReplayRecordHash identifies the bounded canonical SSZ bytes at a height.
-func ReplayRecordHash(height uint64, raw []byte) (common.Hash, error) {
+type PublicRecordHash common.Hash
+type NativeRecordHash common.Hash
+
+// HashPublicRecord hashes a bounded public SSZ carrier for a frozen reference.
+// It does not authenticate or decode the carrier.
+func HashPublicRecord(height uint64, raw []byte) (PublicRecordHash, error) {
+	hash, err := recordHash(height, raw)
+	return PublicRecordHash(hash), err
+}
+
+// HashNativeRecord binds the actual unsigned transport bytes.
+func HashNativeRecord(height uint64, raw []byte) (NativeRecordHash, error) {
+	hash, err := recordHash(height, raw)
+	return NativeRecordHash(hash), err
+}
+
+func recordHash(height uint64, raw []byte) (common.Hash, error) {
 	if len(raw) == 0 || len(raw) > MaxRecordBytes {
 		return common.Hash{}, errors.New("invalid replay record length")
 	}
@@ -48,7 +65,7 @@ func ReplayRecordHash(height uint64, raw []byte) (common.Hash, error) {
 }
 
 type SignatureSidecar struct {
-	RecordHash         common.Hash
+	RecordHash         PublicRecordHash
 	Signatures         []NativeSignature  `ssz-max:"2,65536"`
 	KeyRevealWitnesses []KeyRevealSidecar `ssz-max:"16"`
 }
@@ -65,9 +82,9 @@ type AuthStatement struct {
 	Digest               SignDigest
 }
 
-func (r *ReplayRecord) AuthStatements() ([]AuthStatement, error) {
+func (r PublicReplay) AuthStatements() ([]AuthStatement, error) {
 	var root, winner common.Hash
-	if a, ok := r.Auction(); ok {
+	if a, ok := r.body.Auction(); ok {
 		var err error
 		root, err = HashTreeRoot(&a.Winner.Bid)
 		if err != nil {
@@ -78,21 +95,21 @@ func (r *ReplayRecord) AuthStatements() ([]AuthStatement, error) {
 	return r.roleStatements(root, winner)
 }
 
-func (r *ReplayRecord) roleStatements(bidRoot, winner common.Hash) ([]AuthStatement, error) {
-	o := r.BuildContext()
-	base := AuthStatement{Instance: o.NetworkInstanceID, Height: o.Height, ParentID: o.Parent.BlockID, ParentRoot: o.Parent.ConsensusRoot, Attempt: r.Attempt(), KeyID: o.ValidatorKeyID}
-	list := make([]AuthStatement, 0, r.SignatureCount())
+func (r PublicReplay) roleStatements(bidRoot, winner common.Hash) ([]AuthStatement, error) {
+	o := r.body.BuildContext()
+	base := AuthStatement{Instance: o.NetworkInstanceID, Height: o.Height, ParentID: o.Parent.BlockID, ParentRoot: o.Parent.ConsensusRoot, Attempt: r.body.Attempt(), KeyID: o.ValidatorKeyID}
+	list := make([]AuthStatement, 0, r.body.SignatureCount())
 	add := func(p SigningPurpose, entity uint64, key, id Hash, root common.Hash) {
 		statement := base
 		statement.Purpose, statement.Entity, statement.KeyID, statement.ObjectID = p, entity, key, id
 		statement.Digest = signingDigest(HeaderRoot(root), p)
 		list = append(list, statement)
 	}
-	if a, ok := r.Auction(); ok {
+	if a, ok := r.body.Auction(); ok {
 		b := &a.Winner.Bid
 		add(BidSigning, b.SequencerIndex, b.SequencerKeyID, Hash(winner), bidRoot)
 	}
-	root, err := HashTreeRoot(&r.Header)
+	root, err := HashTreeRoot(&r.header)
 	if err != nil {
 		return nil, err
 	}
@@ -121,17 +138,15 @@ func (r ResultBody) signed(header ResultHeader, original []byte, sigs []NativeSi
 }
 
 // WithWitnesses reconstructs a signed archive carrier for native verification.
-func (r *ReplayRecord) WithWitnesses(sigs []NativeSignature, keys []SigningKey, reveals []KeyRevealSidecar) (*Record, error) {
-	if r.PublicOnly() {
-		return nil, ErrMissingCandidate
-	}
-	if r.producer == nil {
+func (f NativeReplay) WithWitnesses(sigs []NativeSignature, keys []SigningKey, reveals []KeyRevealSidecar) (*Record, error) {
+	b := f.public.body
+	if b.producer == nil {
 		return nil, errProduction
 	}
-	if len(sigs) != r.SignatureCount() || len(keys) != r.SignatureCount() {
+	if len(sigs) != b.SignatureCount() || len(keys) != b.SignatureCount() {
 		return nil, errors.New("incomplete native signature witness")
 	}
-	out := r.signed(r.Header, r.OriginalInput, sigs, keys, reveals)
+	out := b.signed(f.public.header, f.original(), sigs, keys, reveals)
 	size, err := SizeSSZ(&out)
 	if err != nil {
 		return nil, err
@@ -139,6 +154,17 @@ func (r *ReplayRecord) WithWitnesses(sigs []NativeSignature, keys []SigningKey, 
 	if size > MaxRecordBytes {
 		return nil, errors.New("oversized reconstructed record")
 	}
-
+	out.OriginalInput = bytes.Clone(out.OriginalInput)
+	out.Signature = bytes.Clone(out.Signature)
+	out.Winner.Signature = bytes.Clone(out.Winner.Signature)
+	out.SignerKeys = slices.Clone(keys)
+	for i, k := range keys {
+		out.SignerKeys[i] = k.Clone()
+	}
+	out.KeyRevealWitnesses = slices.Clone(reveals)
+	for i, v := range reveals {
+		out.KeyRevealWitnesses[i].Proof = bytes.Clone(v.Proof)
+		out.KeyRevealWitnesses[i].PublicKey = bytes.Clone(v.PublicKey)
+	}
 	return &out, nil
 }

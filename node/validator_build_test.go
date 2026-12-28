@@ -238,11 +238,11 @@ func (f *requestHistory) checkProduction(manifest *genesis.Manifest, name string
 		if err != nil {
 			t.Fatal(err)
 		}
-		u, err := r.ReplayInputs()
+		u, err := r.NativeReplay()
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(step.AuthStatementRoots) != counts[i] || u.SignatureCount() != len(r.SignerKeys) {
+		if len(step.AuthStatementRoots) != counts[i] || u.Public().Body().SignatureCount() != len(r.SignerKeys) {
 			t.Fatalf("H%d: %d auth roots, %d signers", i+1, len(step.AuthStatementRoots), len(r.SignerKeys))
 		}
 		if name == "cold" && i == 4 && (r.Validator != nil || r.Open.Attempt != 2 || r.Winner.Bid.Amount != 0) {
@@ -307,14 +307,14 @@ func TestValidatorDraft(t *testing.T) {
 	if err := protocol.UnmarshalSSZ(&included, r.OriginalInput); err != nil || len(included.Transactions) != 1 || !bytes.Equal(included.Transactions[0], valid) {
 		t.Fatal("invalid sender removal", err)
 	}
-	replay, err := r.ReplayInputs()
+	changed := *r
+	changed.Validator = new(*r.Validator)
+	changed.Validator.Context.OpenTime++
+	changed.Header.BodyRoot, err = changed.BodyRoot()
 	if err != nil {
 		t.Fatal(err)
 	}
-	vbuild, _ := replay.ValidatorBuild()
-	vbuild.Context.OpenTime++
-	replay.ResultBody = vbuild.Body()
-	if _, err = replay.CheckPayload(); err == nil {
+	if _, err = changed.NativeReplay(); err == nil {
 		t.Fatal("accepted a payload from another build context without PoP")
 	}
 	// With no pending reveal an entirely invalid pool gives an empty input.
@@ -720,7 +720,7 @@ func TestCrossSourceConflict(t *testing.T) {
 			route := common.Hash{1}
 			a := protocol.ProofArtifact{Kind: protocol.SignatureRangeProof, ProgramID: route, VerifyingKeyID: route, FormatID: route, PublicValues: j.Bytes(), Proof: []byte{2}}
 			load := func(h uint64) (EvidenceHeight, error) {
-				r, err := f.n.Records().InstalledReplay(h)
+				r, err := f.n.Records().InstalledNativeReplay(h)
 				if err != nil {
 					return EvidenceHeight{}, err
 				}
@@ -949,11 +949,11 @@ func TestCrossSourceJournalRecovery(t *testing.T) {
 	if err := f.n.Import(t.Context(), raw); err != nil {
 		t.Fatal(err)
 	}
-	replay, err := f.n.Records().InstalledReplay(parent.H + 1)
+	replay, err := f.n.Records().InstalledNativeReplay(parent.H + 1)
 	if err != nil {
 		t.Fatal(err)
 	}
-	canonical, err := protocol.MarshalSSZ(&replay)
+	canonical, err := replay.MarshalSSZ()
 	if err != nil {
 		t.Fatal(err)
 	}

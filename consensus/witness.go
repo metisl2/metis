@@ -124,7 +124,7 @@ func (round Round) VerifyWitness(ctx context.Context, r *protocol.Record, encode
 
 // ReplayProofWitness derives the conditional successor in an isolated state.
 // Publication requires independently closing the entire signature journal.
-func (round Round) ReplayProofWitness(ctx context.Context, r *protocol.ReplayRecord, encoded []byte, headers func(ethdb.Database) core.ChainContext) (WitnessResult, error) {
+func (round Round) ReplayProofWitness(ctx context.Context, r *protocol.NativeReplay, encoded []byte, headers func(ethdb.Database) core.ChainContext) (WitnessResult, error) {
 	return round.withWitness(encoded, headers, func(isolated Round) (Successor, error) {
 		return isolated.ReplayConditional(ctx, r)
 	})

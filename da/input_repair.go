@@ -13,7 +13,7 @@ import (
 )
 
 // NativeReader fetches the full, unsigned historical record from one fixed peer.
-type NativeReader func(context.Context, protocol.ReplayRecord) (*protocol.ReplayRecord, error)
+type NativeReader func(context.Context, protocol.PublicReplay) (*protocol.NativeReplay, error)
 
 // RepairInvalidCandidate opens the exclusive archive before freeze recovery.
 // Only an existing pin can be repaired. The ordinary writable open performs
@@ -68,7 +68,7 @@ func (a *Archive) repairInvalid(ctx context.Context, id common.Hash, h uint64, f
 	if err != nil {
 		return err
 	}
-	if !r.PublicOnly() {
+	if r.Kind() != protocol.InvalidPayload {
 		return ErrPreparedInputNotFound
 	}
 	if err := a.checkReplayHash(p, r); err != nil {
@@ -88,7 +88,7 @@ func (a *Archive) repairInvalid(ctx context.Context, id common.Hash, h uint64, f
 	if err != nil {
 		return err
 	}
-	if _, err := r.WithCandidate(original); err != nil {
+	if _, err := r.OpenNative(original); err != nil {
 		return err
 	}
 	tx := a.db.NewBatch()
@@ -116,7 +116,7 @@ func (a *Archive) repairInvalid(ctx context.Context, id common.Hash, h uint64, f
 // only an authorized Archive can supply a replacement.
 func (a *Archive) repairOriginal(ctx context.Context, r *preparedReplay, pending bool, fetch NativeReader) ([]byte, error) {
 	if pending {
-		raw, err := a.db.Get(recordKey(r.Header.Height))
+		raw, err := a.db.Get(recordKey(r.Header().Height))
 		if err != nil {
 			return nil, err
 		}
@@ -124,8 +124,8 @@ func (a *Archive) repairOriginal(ctx context.Context, r *preparedReplay, pending
 		if err != nil {
 			return nil, err
 		}
-		full, err := record.ReplayInputs()
-		if err != nil || !full.EqualPublic(&r.ReplayRecord) {
+		full, err := record.PublicReplay()
+		if err != nil || !full.Equal(r.PublicReplay) {
 			return nil, errors.Join(err, errUnusableArtifact)
 		}
 		return record.OriginalInput, nil
@@ -133,12 +133,12 @@ func (a *Archive) repairOriginal(ctx context.Context, r *preparedReplay, pending
 	if fetch == nil {
 		return nil, errors.New("authorized native archive required")
 	}
-	full, err := fetch(ctx, r.ReplayRecord)
+	full, err := fetch(ctx, r.PublicReplay)
 	if err != nil {
 		return nil, err
 	}
-	if full == nil || full.PublicOnly() || !full.EqualPublic(&r.ReplayRecord) {
+	if full == nil || !full.Public().Equal(r.PublicReplay) {
 		return nil, errUnusableArtifact
 	}
-	return full.OriginalInput, nil
+	return full.AppendOriginal(nil), nil
 }

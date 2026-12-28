@@ -30,11 +30,11 @@ func TestOfflineMissingUpdate(t *testing.T) {
 	if err := n.ReplayDirectory(ctx, source, 5, nil); err != nil {
 		t.Fatal(err)
 	}
-	second, err := n.Records().InstalledReplay(2)
+	second, err := n.Records().InstalledPublicReplay(2)
 	if err != nil {
 		t.Fatal(err)
 	}
-	plan := second.BuildContext().PublicationPlan
+	plan := second.Body().BuildContext().PublicationPlan
 	if _, err := img.ReadAnchorInput(n.cl, plan); err != nil {
 		t.Fatal(err)
 	}

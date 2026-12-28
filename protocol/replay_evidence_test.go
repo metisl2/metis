@@ -23,7 +23,7 @@ func TestReplayIdentityAndPublication(t *testing.T) {
 	} {
 		h := uint64(101 + i)
 		build := AuctionBuild{Open: Open{Height: h, Parent: Head{H: h - 1}, PublicationPlan: row.plan}}
-		r := ReplayRecord{ResultBody: ResultBody{build}, Header: ResultHeader{Height: h, Kind: uint8(row.kind)}}
+		r := PublicReplay{body: ResultBody{build}, header: ResultHeader{Height: h, Kind: uint8(row.kind)}}
 		if err := r.CheckIdentity(h); err != nil {
 			t.Fatal(err)
 		}
@@ -43,7 +43,7 @@ func TestReplayIdentityAndPublication(t *testing.T) {
 		} {
 			wrong := build
 			change(&wrong)
-			r.ResultBody = ResultBody{wrong}
+			r.body = ResultBody{wrong}
 			if r.CheckIdentity(h) == nil {
 				t.Fatal("header accepted with inconsistent context")
 			}
@@ -57,13 +57,19 @@ func TestReplayHistoricalRoles(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r, err := record.ReplayInputs()
+	r, err := record.PublicReplay()
 	if err != nil {
 		t.Fatal(err)
 	}
 	a, err := r.Obligations()
 	if err != nil || len(a.Roles()) != 2 || len(a.Reveals()) != 2 {
 		t.Fatal(err)
+	}
+	roles, pops := a.Roles(), a.Reveals()
+	clear(roles)
+	clear(pops)
+	if a.Roles()[0].KeyID == (Hash{}) || a.Reveals()[0].Commitment() != record.KeyRevealWitnesses[0].Reveal {
+		t.Fatal("mutable obligations")
 	}
 	network := NetworkInstanceID(record.Header.NetworkInstanceID)
 	signatures := record.RawSignatures()
@@ -103,7 +109,7 @@ func TestReplayFirstFault(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r, err := record.ReplayInputs()
+	r, err := record.PublicReplay()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -121,7 +127,7 @@ func TestReplayFirstFault(t *testing.T) {
 		!errors.Is(r.VerifyKeyRevealWitnesses(policy, network, append(witnesses[:15:15], substitute)), ErrKeyRevealUnavailable) {
 		t.Fatal("missing or substituted proof establishes a penalty")
 	}
-	build, _ := r.Auction()
+	build, _ := r.body.Auction()
 	for _, tc := range []struct {
 		stage KeyRevealFaultStage
 		count int
@@ -133,7 +139,15 @@ func TestReplayFirstFault(t *testing.T) {
 		{KeyRevealFaultPoP, 2, KeyRevealInvalidPoP},
 	} {
 		build.Decision.Evidence.Data = KeyRevealFaultLocator{Index: 1, Stage: tc.stage}
-		r.ResultBody = ResultBody{build}
+		record.Decision = build.Decision
+		record.Header.BodyRoot, err = record.BodyRoot()
+		if err != nil {
+			t.Fatal(err)
+		}
+		r, err = record.PublicReplay()
+		if err != nil {
+			t.Fatal(err)
+		}
 		list, err := r.KeyRevealAuthStatements()
 		if err != nil || len(list) != tc.count || list[0].Outcome != KeyRevealValid || list[tc.count-1].Outcome != tc.last {
 			t.Fatalf("stage %d: %v count=%d", tc.stage, err, len(list))

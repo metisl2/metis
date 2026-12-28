@@ -32,14 +32,11 @@ func TestProvenReplayExpandedBudget(t *testing.T) {
 	template.Header.Kind = uint8(protocol.InvalidPayload)
 	template.Decision.Predicate = protocol.InvalidCandidateSSZPredicate
 	template.Open.MaxCandidateBytes = protocol.MaxCandidateBytes
-	inputs, err := template.ReplayInputs()
+	body, err := template.Body()
 	if err != nil {
 		t.Fatal(err)
 	}
-	base, err := protocol.SizeSSZ(&inputs)
-	if err != nil {
-		t.Fatal(err)
-	}
+	base := body.ReplayPrefixSize()
 	for _, tc := range []struct{ heights, extra int }{{16, 0}, {16, 1}, {1025, 0}} {
 		heights, extra := tc.heights, tc.extra
 		padding := MaxBatchBytes - emptyCarrierOverhead - heights*(segmentRecordExtentBytes+base)
@@ -112,19 +109,19 @@ func TestProvenReplayExpandedBudget(t *testing.T) {
 				t.Fatal(err)
 			}
 			m.EncodedLength = uint64(len(frame))
-			matched, err := m.MatchPublication(t.Context(), v1Schedule, common.Hash{}, func(h uint64) (protocol.ReplayRecord, error) {
+			matched, err := m.MatchPublication(t.Context(), v1Schedule, common.Hash{}, func(h uint64) (protocol.PublicReplay, error) {
 				record, err := protocol.DecodeRecord(wires[h-1])
 				if err != nil {
-					return protocol.ReplayRecord{}, err
+					return protocol.PublicReplay{}, err
 				}
-				return record.ReplayInputs()
+				return record.PublicReplay()
 			})
 			if err != nil || matched != (extra == 0) {
 				t.Fatal("DA expanded budget", matched, err)
 			}
 			got, err := DecodeProvenReplay(frame, v1Schedule, common.Hash{})
 			if extra == 0 {
-				if err != nil || len(got) != heights || got[heights-1].Header.Height != uint64(heights) {
+				if err != nil || len(got) != heights || got[heights-1].Header().Height != uint64(heights) {
 					t.Fatalf("exact expanded budget: %v", err)
 				}
 			} else if err == nil || err.Error() != "batch expanded byte budget exceeded" {
@@ -218,7 +215,7 @@ func TestSegmentBlob(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	canonical, err := protocol.MarshalSSZ(&replay)
+	canonical, err := replay.MarshalSSZ()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -314,7 +311,7 @@ func TestMaximumRecoveryCarriers(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		replay, err := record.ReplayInputs()
+		replay, err := record.PublicReplay()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -401,9 +398,9 @@ func TestUncompressedRecordBudget(t *testing.T) {
 func TestDAPublicationRange(t *testing.T) {
 	_, schedule := upgradeFixture(t)
 	m := BatchManifest{StartHeight: 1, EndHeight: 2, StartExecutionTime: 999, EndExecutionTime: 1000, DACodecVersion: 1}
-	load := func(h uint64) (protocol.ReplayRecord, error) {
+	load := func(h uint64) (protocol.PublicReplay, error) {
 		t.Fatalf("unexpected history read at %d", h)
-		return protocol.ReplayRecord{}, nil
+		return protocol.PublicReplay{}, nil
 	}
 	if ok, err := m.MatchPublication(t.Context(), schedule, genesisPublished, load); ok || err != nil {
 		t.Fatal(ok, err)

@@ -40,8 +40,8 @@ func signedPlan(r *protocol.Record) replayPlan {
 	return replayPlan{r.BuildContext(), r.Open.Attempt}
 }
 
-func provenPlan(r *protocol.ReplayRecord) replayPlan {
-	return replayPlan{r.BuildContext(), r.Attempt()}
+func provenPlan(r *protocol.PublicReplay) replayPlan {
+	return replayPlan{r.Body().BuildContext(), r.Body().Attempt()}
 }
 
 // Keep the published proof and the furthest verified candidate above it.
@@ -367,13 +367,13 @@ func (n *Node) ReplayArchive(ctx context.Context, through uint64, signer *rolesi
 
 // nativeSource resolves exactly this installed record's UPDATE. A proof of
 // finality or a cached preimage cannot replace the native transport object.
-func (n *History) nativeSource(r *protocol.ReplayRecord) ([]byte, error) {
-	build := r.BuildContext()
+func (n *History) nativeSource(r *protocol.PublicReplay) ([]byte, error) {
+	build := r.Body().BuildContext()
 	parent, err := n.PublicationRoot(build.Parent)
 	if err != nil {
 		return nil, err
 	}
-	ref, raw, err := storage.ReadReferencedSource(n.cl, r.Header.Height)
+	ref, raw, err := storage.ReadReferencedSource(n.cl, r.Header().Height)
 	if err != nil {
 		return nil, err
 	}
@@ -384,14 +384,14 @@ func (n *History) nativeSource(r *protocol.ReplayRecord) ([]byte, error) {
 		return nil, nil
 	}
 	if !bytes.Equal(ref, storage.ReplaySourceKey(parent, build.PublicationPlan)) {
-		return nil, fmt.Errorf("missing UPDATE history at H%d: %w", r.Header.Height, storage.ErrPublishedSourceMissing)
+		return nil, fmt.Errorf("missing UPDATE history at H%d: %w", r.Header().Height, storage.ErrPublishedSourceMissing)
 	}
 	return raw, nil
 }
 
 // HasNativeSource includes INHERIT, whose transport needs no History.
 func (n *History) HasNativeSource(h uint64) (bool, error) {
-	r, err := n.Records().InstalledReplay(h)
+	r, err := n.Records().InstalledPublicReplay(h)
 	if err != nil {
 		return false, err
 	}
@@ -407,11 +407,11 @@ func (n *History) replayMaterial(h uint64, requireSigned bool) (storage.SignedRe
 	if h == 0 || h > n.head.H || h <= n.Records().HistoryBaseHeight() {
 		return b, errors.New("height outside installed history")
 	}
-	r, digest, err := storage.LoadReplay(n.cl, h)
+	row, err := n.Records().InstalledReplay(h)
 	if err != nil {
 		return b, err
 	}
-	signed, err := storage.LoadSignedRecord(n.cl, r, digest)
+	signed, err := storage.LoadSignedRecord(n.cl, row)
 	if err == nil {
 		b.Record, err = protocol.MarshalSSZ(signed)
 		if err != nil {
@@ -420,7 +420,7 @@ func (n *History) replayMaterial(h uint64, requireSigned bool) (storage.SignedRe
 	} else if requireSigned || !errors.Is(err, storage.ErrSignedRecordUnavailable) {
 		return b, err
 	}
-	b.Source, err = n.nativeSource(r)
+	b.Source, err = n.nativeSource(new(row.Public()))
 	if err != nil {
 		return storage.SignedReplay{}, err
 	}
@@ -451,16 +451,16 @@ func (n *History) MissingCandidateWitness(h uint64) (bool, error) {
 	if err != nil || !missing {
 		return false, err
 	}
-	record, err := n.Records().InstalledReplay(h)
+	record, err := n.Records().InstalledPublicReplay(h)
 	if err != nil {
 		return false, err
 	}
 	return needsCandidateWitness(&record), nil
 }
 
-func needsCandidateWitness(r *protocol.ReplayRecord) bool {
-	p := r.Decision().Predicate
-	return r.PublicOnly() && p != protocol.InvalidCandidateSSZPredicate && p != protocol.InvalidTransactionCountPredicate
+func needsCandidateWitness(r *protocol.PublicReplay) bool {
+	p := r.Body().Decision().Predicate
+	return r.Kind() == protocol.InvalidPayload && p != protocol.InvalidCandidateSSZPredicate && p != protocol.InvalidTransactionCountPredicate
 }
 
 // ExportReplayPart reads only the base record/source or one bounded Witness segment.
@@ -538,17 +538,21 @@ func (PenaltyOpening) executionOpening() {}
 
 // TransitionWitness opens a single installed record, including the source
 // actually considered by the attempt, even for a rejected UPDATE.
-func (n *History) TransitionWitness(ctx context.Context, record *protocol.ReplayRecord) (TransitionWitness, error) {
+func (n *History) TransitionWitness(ctx context.Context, record *protocol.PublicReplay) (TransitionWitness, error) {
 	if err := ctx.Err(); err != nil {
 		return TransitionWitness{}, err
 	}
-	h := record.Header.Height
-	local, err := n.Records().InstalledReplay(h)
+	h := record.Header().Height
+	row, err := n.Records().InstalledReplay(h)
 	if err != nil {
 		return TransitionWitness{}, fmt.Errorf("replay at H%d: %w", h, err)
 	}
-	if !local.EqualPublic(record) {
+	local := row.Public()
+	if !local.Equal(*record) {
 		return TransitionWitness{}, fmt.Errorf("replay at H%d differs from installed history", h)
+	}
+	if _, ok := row.Native(); !ok && needsCandidateWitness(&local) {
+		return TransitionWitness{}, fmt.Errorf("transition at H%d: penalty candidate: %w", h, protocol.ErrMissingCandidate)
 	}
 	return n.openTransition(ctx, &local)
 }
@@ -556,21 +560,19 @@ func (n *History) TransitionWitness(ctx context.Context, record *protocol.Replay
 // WriteTransition streams one conditional STF input. The decision in
 // Replay selects the execution opening. An inherited EL head never supplies
 // requests for a CL-only decision. Signing material is intentionally absent.
-func (n *History) WriteTransition(ctx context.Context, out io.Writer, record *protocol.ReplayRecord) error {
-	material, err := n.TransitionWitness(ctx, record)
+func (n *History) WriteTransition(ctx context.Context, out io.Writer, record *protocol.NativeReplay) error {
+	material, err := n.TransitionWitness(ctx, new(record.Public()))
 	if err != nil {
 		return err
 	}
-	if record.PublicOnly() {
-		return protocol.ErrMissingCandidate
-	}
-	raw, err := record.PublicSSZ()
+
+	raw, err := record.Public().MarshalSSZ()
 	if err != nil {
 		return err
 	}
 	var original []byte
-	if protocol.CommitResult(record.Header.Kind) == protocol.InvalidPayload {
-		original = record.OriginalInput
+	if protocol.CommitResult(record.Public().Header().Kind) == protocol.InvalidPayload {
+		original = record.AppendOriginal(nil)
 	}
 	var opening consensus.CandidateOpening
 	var bal hexutil.Bytes
@@ -593,15 +595,15 @@ func (n *History) WriteTransition(ctx context.Context, out io.Writer, record *pr
 	}{original, raw, material.Witness, opening.Header, requests, bal, material.Source})
 }
 
-func (n *History) openTransition(ctx context.Context, record *protocol.ReplayRecord) (out TransitionWitness, err error) {
-	h := record.Header.Height
+func (n *History) openTransition(ctx context.Context, record *protocol.PublicReplay) (out TransitionWitness, err error) {
+	h := record.Header().Height
 	defer func() {
 		if err != nil {
 			out = TransitionWitness{}
 			err = fmt.Errorf("transition at H%d: %w", h, err)
 		}
 	}()
-	out.Head, err = n.Records().HeadAt(record.Header)
+	out.Head, err = n.Records().HeadAt(record.Header())
 	if err != nil {
 		return out, err
 	}
@@ -613,12 +615,9 @@ func (n *History) openTransition(ctx context.Context, record *protocol.ReplayRec
 	if err != nil {
 		return out, fmt.Errorf("source: %w", err)
 	}
-	decision := record.Decision()
-	if needsCandidateWitness(record) {
-		return out, fmt.Errorf("penalty candidate: %w", protocol.ErrMissingCandidate)
-	}
+	decision := record.Body().Decision()
 	switch {
-	case protocol.CommitResult(record.Header.Kind) == protocol.Normal:
+	case protocol.CommitResult(record.Header().Kind) == protocol.Normal:
 		db := storage.NewExecution(n.el, n.cl)
 		var opening NormalOpening
 		opening.Header, opening.BAL, err = db.ReplayMaterial(out.Head.ExecutionHash, out.Head.E, n.head.E)
@@ -685,7 +684,7 @@ func (n *History) ExportArchive(ctx context.Context, h uint64) (Archive, error) 
 	if err != nil {
 		return Archive{}, err
 	}
-	replay, err := r.ReplayInputs()
+	replay, err := r.PublicReplay()
 	if err != nil {
 		return Archive{}, err
 	}
@@ -726,12 +725,12 @@ func (n *Node) VerifyInstalledPenalty(ctx context.Context, h uint64, b storage.R
 	if err != nil {
 		return nil, nil, err
 	}
-	full, err := r.ReplayInputs()
-	if err != nil || protocol.CommitResult(full.Header.Kind) != protocol.InvalidPayload || !installed.EqualPublic(&full) {
+	full, err := r.NativeReplay()
+	if err != nil || full.Public().Kind() != protocol.InvalidPayload || !installed.Public().Equal(full.Public()) {
 		return nil, nil, errors.Join(err, errors.New("signed penalty differs from installed replay"))
 	}
 	if b.Source == nil {
-		b.Source, err = view.nativeSource(&installed)
+		b.Source, err = view.nativeSource(new(installed.Public()))
 		if err != nil {
 			return nil, nil, err
 		}

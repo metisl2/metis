@@ -90,18 +90,7 @@ func checkSignedPrefix(ctx context.Context, n *node.Node, disk *os.Root, history
 		if err != nil {
 			return err
 		}
-		record, err := protocol.DecodeRecord(raw)
-		if err != nil {
-			return err
-		}
-		if record.Header.Height != h {
-			return fmt.Errorf("archive returned height %d for %d", record.Header.Height, h)
-		}
-		input, err := record.ReplayInputs()
-		if err != nil {
-			return err
-		}
-		if err := importSignedReplay(ctx, n, history, disk, raw, &input); err != nil {
+		if err := importSignedReplay(ctx, n, history, disk, h, raw, nil); err != nil {
 			return fmt.Errorf("installed prefix at height %d: %w", h, err)
 		}
 	}

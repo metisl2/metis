@@ -113,10 +113,10 @@ func TestUnsignedReplayWorkspace(t *testing.T) {
 		}
 		for i := range inputs {
 			got, err := stage.node.Records().InstalledReplay(uint64(i + 1))
-			if err != nil || got.Header != inputs[i].Header {
+			if err != nil || got.Public().Header() != inputs[i].Header() {
 				t.Fatalf("replay record unavailable at H%d: %v", i+1, err)
 			}
-			hdr, err := signed.Records().SignedHeaderAt(inputs[i].Header.Height)
+			hdr, err := signed.Records().SignedHeaderAt(inputs[i].Header().Height)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -135,15 +135,24 @@ func TestUnsignedReplayWorkspace(t *testing.T) {
 		}
 		if wrongPost {
 			before := stage.node.Head()
-			substituted := inputs[0]
-			edited, _ := substituted.Auction()
-			edited.Winner.Bid.SequencerKeyID[0] ^= 1
-			body, editErr := edited.Body()
-			if editErr != nil {
-				t.Fatal(editErr)
+			changed, err := protocol.DecodeRecord(records[0])
+			if err != nil {
+				t.Fatal(err)
 			}
-			substituted.ResultBody = body
-			err := stage.node.ApplyAcceptedReplay(t.Context(), &substituted)
+			changed.Winner.Bid.SequencerKeyID[0] ^= 1
+			changed.Selection, err = changed.Open.SelectBid(&changed.Winner.Bid, changed.Selection.SignedTime)
+			if err != nil {
+				t.Fatal(err)
+			}
+			changed.Header.BodyRoot, err = changed.BodyRoot()
+			if err != nil {
+				t.Fatal(err)
+			}
+			substituted, err := changed.NativeReplay()
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = stage.node.ApplyAcceptedReplay(t.Context(), &substituted)
 			if err == nil || !strings.Contains(err.Error(), "bid KeyID differs from parent binding") || stage.node.Head() != before {
 				t.Fatalf("unsigned replay accepted a substituted historical key: %v", err)
 			}
@@ -155,37 +164,46 @@ func TestUnsignedReplayWorkspace(t *testing.T) {
 			if left, through, err := resumeReplay(stage.node, path, []publication.Settlement{batch}, false); err != nil || len(left) != 1 || through != 0 {
 				t.Fatalf("signed prefix could not resume from Genesis: %d, %v", through, err)
 			}
-			other := inputs[0]
-			other.Header.Time++
-			err := settled.Apply(t.Context(), stage.node, "", &da.ReplayEntry{ReplayRecord: other}, nil, batch.AcceptedID)
+			changed, err := protocol.DecodeRecord(records[0])
+			if err != nil {
+				t.Fatal(err)
+			}
+			changed.Header.Time++
+			other, err := changed.PublicReplay()
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = settled.Apply(t.Context(), stage.node, "", &da.ReplayEntry{PublicReplay: other}, nil, batch.AcceptedID)
 			conflict, ok := errors.AsType[*settled.Conflict](err)
-			if !ok || conflict.PublishedHeader == nil || *conflict.PublishedHeader != other.Header || stage.node.Halted() {
+			if !ok || conflict.PublishedHeader == nil || *conflict.PublishedHeader != other.Header() || stage.node.Halted() {
 				t.Fatal("unverified overlap must be rejected without halting")
 			}
-			other = inputs[0]
-			other.OriginalInput = append([]byte{1}, other.OriginalInput...)
-			err = settled.Apply(t.Context(), stage.node, "", &da.ReplayEntry{ReplayRecord: other}, nil, batch.AcceptedID)
+			changed.Header.Time--
+			changed.OriginalInput = append([]byte{1}, changed.OriginalInput...)
+			_, err = changed.PublicReplay()
 			if _, ok := errors.AsType[*settled.Conflict](err); ok || err == nil || stage.node.Halted() {
 				t.Fatal("damaged input with an unchanged header is not a conflicting block")
 			}
 		}
 		for i := range inputs {
-			height := inputs[i].Header.Height
+			height := inputs[i].Header().Height
 			input := inputs[i]
-			if input.PublicOnly() {
-				if err := settled.Apply(t.Context(), stage.node, "", &da.ReplayEntry{ReplayRecord: input}, nil, batch.AcceptedID); !errors.Is(err, protocol.ErrMissingCandidate) || stage.node.Head().H != height-1 {
+			if input.Kind() == protocol.InvalidPayload {
+				if err := settled.Apply(t.Context(), stage.node, "", &da.ReplayEntry{PublicReplay: input}, nil, batch.AcceptedID); !errors.Is(err, protocol.ErrMissingCandidate) || stage.node.Head().H != height-1 {
 					t.Fatal("unauthenticated carrier advanced a penalty", height, err)
 				}
 				native, err := protocol.DecodeRecord(records[i])
 				if err != nil {
 					t.Fatal(err)
 				}
-				input, err = input.WithCandidate(native.OriginalInput)
+				full, err := input.OpenNative(native.OriginalInput)
+				if err == nil {
+					err = stage.node.ApplyAcceptedReplay(t.Context(), &full)
+				}
 				if err != nil {
 					t.Fatal(err)
 				}
-			}
-			if err := settled.Apply(t.Context(), stage.node, "", &da.ReplayEntry{ReplayRecord: input}, nil, batch.AcceptedID); err != nil {
+			} else if err := settled.Apply(t.Context(), stage.node, "", &da.ReplayEntry{PublicReplay: input}, nil, batch.AcceptedID); err != nil {
 				t.Fatal(err)
 			}
 			want, err := signed.Records().InstalledHeadAt(height)
@@ -194,7 +212,7 @@ func TestUnsignedReplayWorkspace(t *testing.T) {
 			}
 			header, err := stage.node.Records().SignedHeaderAt(height)
 			if i == 0 && !wrongPost {
-				if err != nil || header.Header != inputs[i].Header {
+				if err != nil || header.Header != inputs[i].Header() {
 					t.Fatalf("original signed header unavailable: %v", err)
 				}
 			} else if !errors.Is(err, chainview.ErrSignedRecordUnavailable) {

@@ -146,7 +146,7 @@ func TestRecoverSharedSegment(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	inputs, err := record.ReplayInputs()
+	inputs, err := record.PublicReplay()
 	if err != nil || !reflect.DeepEqual(records[0], inputs) {
 		t.Fatal("recovered unsigned replay differs from signed source", err)
 	}
@@ -331,11 +331,8 @@ func TestDeadlineAndPreparedRestart(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			changed := *r
 			tc.change(&changed)
-			inputs, err := changed.ReplayInputs()
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := validateReplayContext(&inputs); err == nil {
+			inputs, err := changed.PublicReplay()
+			if err == nil && validateReplayContext(&inputs) == nil {
 				t.Fatal("accepted uncommitted record")
 			}
 		})
@@ -510,7 +507,7 @@ func TestExecutionTimeBatchBoundary(t *testing.T) {
 		history.last = testda.RecommitRecord(t, &r)
 		parents = append(parents, protocol.Head{H: r.Header.Height, E: r.Header.Height, Time: r.Header.Time, BlockID: history.last,
 			ConsensusRoot: r.Header.ConsensusRoot, ExecutionHash: r.Header.ExecutionHash})
-		inputs, err := r.ReplayInputs()
+		inputs, err := r.PublicReplay()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1247,14 +1244,11 @@ func sizedNormalRecords(t *testing.T, sizes [3]int, randomTail int) (map[uint64]
 		r.Header.Kind = uint8(protocol.Normal)
 		r.Decision.Predicate = 0
 		r.OriginalInput = nil
-		inputs, err := r.ReplayInputs()
+		body, err := r.Body()
 		if err != nil {
 			t.Fatal(err)
 		}
-		base, err := protocol.SizeSSZ(&inputs)
-		if err != nil {
-			t.Fatal(err)
-		}
+		base := body.ReplayPrefixSize()
 		if randomTail == 0 {
 			// Sizes in the NONE restart case describe independent first records.
 			base = 417
@@ -1846,12 +1840,12 @@ func TestCompressedHistorySoftEstimate(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		inputs, err := r.ReplayInputs()
+		inputs, err := r.PublicReplay()
 		if err != nil {
 			t.Fatal(err)
 		}
 		compact := appendCompact(nil, &inputs, previous)
-		previous = protocol.CommitResult(inputs.Header.Kind)
+		previous = protocol.CommitResult(inputs.Header().Kind)
 		if i < 74 {
 			if err := sample.append(compact, nil, true); err != nil {
 				t.Fatal(err)
@@ -2210,8 +2204,8 @@ func TestPreparedInputBatchBinding(t *testing.T) {
 	// A finalized fork can match all three misplaced pins and still have a
 	// different ReplayCommitment from the task being retired.
 	coverage := RecoveryCoverage{manifests: SettledManifests{other.Manifest}, accepted: common.Hash{7}, domains: [2]string{"a", "b"}}
-	if err := releaseFixture(a, t.Context(), p.ID, SettlementTarget{}, coverage, func(uint64) (protocol.ReplayRecord, error) {
-		return r.ReplayInputs()
+	if err := releaseFixture(a, t.Context(), p.ID, SettlementTarget{}, coverage, func(uint64) (protocol.NativeReplay, error) {
+		return r.NativeReplay()
 	}); !errors.Is(err, errUnusableArtifact) {
 		t.Error("retired original Batch against another H1", err)
 	}
@@ -2317,12 +2311,12 @@ func TestRepairRequiresOriginalSignature(t *testing.T) {
 func TestPreparedSignatureRetirement(t *testing.T) {
 	raw, heads := mixedRecords(t)
 	load := func(_ context.Context, h uint64) ([]byte, error) { return raw[h], nil }
-	installed := func(h uint64) (protocol.ReplayRecord, error) {
+	installed := func(h uint64) (protocol.NativeReplay, error) {
 		r, e := protocol.DecodeRecord(raw[h])
 		if e != nil {
-			return protocol.ReplayRecord{}, e
+			return protocol.NativeReplay{}, e
 		}
-		return r.ReplayInputs()
+		return r.NativeReplay()
 	}
 	dir := t.TempDir()
 	a, err := OpenArchive(dir, false)
@@ -2351,7 +2345,14 @@ func TestPreparedSignatureRetirement(t *testing.T) {
 	release := func(p Prepared, target SettlementTarget) error {
 		return releaseFixture(a, t.Context(), p.ID, target, coverage, installed)
 	}
-	wrong := func(h uint64) (protocol.ReplayRecord, error) { r, e := installed(h); r.Header.Time++; return r, e }
+	wrong := func(h uint64) (protocol.NativeReplay, error) {
+		r, e := protocol.DecodeRecord(raw[h])
+		if e != nil {
+			return protocol.NativeReplay{}, e
+		}
+		r.Header.Time++
+		return r.NativeReplay()
+	}
 	if err := releaseFixture(a, t.Context(), first.ID, target, coverage, wrong); err == nil {
 		t.Fatal("released unrelated history")
 	}
@@ -2423,12 +2424,12 @@ func TestPreparedSignatureRetirement(t *testing.T) {
 func TestRetiredBatchReplanning(t *testing.T) {
 	raw, heads := mixedRecords(t)
 	load := func(_ context.Context, h uint64) ([]byte, error) { return raw[h], nil }
-	installed := func(h uint64) (protocol.ReplayRecord, error) {
+	installed := func(h uint64) (protocol.NativeReplay, error) {
 		r, err := protocol.DecodeRecord(raw[h])
 		if err != nil {
-			return protocol.ReplayRecord{}, err
+			return protocol.NativeReplay{}, err
 		}
-		return r.ReplayInputs()
+		return r.NativeReplay()
 	}
 	t.Run("earlier candidate after restart", func(t *testing.T) {
 		dir := t.TempDir()

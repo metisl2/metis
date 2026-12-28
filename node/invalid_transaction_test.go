@@ -477,10 +477,10 @@ func TestInvalidTransactionReveal(t *testing.T) {
 				t.Fatal("PoP order", err)
 			}
 		}
-		if _, err := rows[0].CheckPayload(); !rows[0].PublicOnly() || len(rows[0].ReplayTail()) != 74 || err == nil {
+		if _, err := rows[0].OpenNative(nil); rows[0].Kind() != protocol.InvalidPayload || rows[0].TailLen() != 74 || err == nil {
 			t.Fatal("incomplete projection")
 		}
-		if _, err := rows[0].WithCandidate(input[:len(input)-1]); err == nil {
+		if _, err := rows[0].OpenNative(input[:len(input)-1]); err == nil {
 			t.Fatal("truncated private input")
 		}
 		t.Logf("H2-H%d L=%d dict=%d ID6 original=%d public=%d", i+1, m.EncodedLength, len(dict), len(input), rows[0].SizeSSZ())

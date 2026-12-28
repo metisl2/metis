@@ -3,7 +3,7 @@ use metis_da_blob::{
     BLOB_BYTES,
     manifest::{BatchManifest, MAX_BATCH_BYTES, ReplayAccumulator, visit_proven_stream},
 };
-use metis_protocol::{ProtocolVersion, ReplaySchedule, Schedule, normal::ReplayInputs};
+use metis_protocol::{ProtocolVersion, ReplaySchedule, Schedule};
 use std::{fs, hint::black_box, path::PathBuf, time::Instant};
 
 #[derive(serde::Deserialize)]

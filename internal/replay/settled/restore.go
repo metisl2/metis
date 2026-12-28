@@ -191,8 +191,8 @@ func Apply(ctx context.Context, n *metisnode.Node, history string, entry *da.Rep
 }
 
 func apply(ctx context.Context, n *metisnode.Node, history string, entry *da.ReplayEntry, recovery *publication.Evidence, acceptedID common.Hash, penalties publication.PenaltyRange, native string) error {
-	input := &entry.ReplayRecord
-	height := input.Header.Height
+	input := &entry.PublicReplay
+	height := input.Header().Height
 	overlap := height <= n.Head().H
 	if overlap {
 		if err := matchInstalled(n, input); err != nil {
@@ -226,21 +226,11 @@ func apply(ctx context.Context, n *metisnode.Node, history string, entry *da.Rep
 			return err
 		}
 	}
-	if input.PublicOnly() && !n.ProvenPenalty(input, penalties) {
-		b, err := ReadNativePenalty(native, height)
-		if err != nil {
-			return err
-		}
-		full, err := n.CheckNativePenalty(ctx, input, b.Record, b.Witness, entry.Anchor, viaDA)
-		if err != nil {
-			return err
-		}
-		input = &full
-	}
+	read := func(h uint64) (storage.ReplayBundle, error) { return ReadNativePenalty(native, h) }
 	if viaDA {
-		return n.ApplyRecoveredReplay(ctx, input, entry.Anchor, recovery, acceptedID)
+		return n.ApplyRecoveredReplay(ctx, input, entry.Anchor, recovery, acceptedID, read)
 	}
-	return n.ApplyPublishedReplay(ctx, input, penalties)
+	return n.ApplyPublishedReplay(ctx, input, penalties, read)
 }
 
 // ReadNativePenalty deliberately reads only the signed record and native
@@ -268,24 +258,24 @@ func ReadNativePenalty(dir string, height uint64) (b storage.ReplayBundle, err e
 	return b, nil
 }
 
-func matchInstalled(n *metisnode.Node, input *protocol.ReplayRecord) error {
-	height := input.Header.Height
+func matchInstalled(n *metisnode.Node, input *protocol.PublicReplay) error {
+	height := input.Header().Height
 	installed, err := n.Records().InstalledReplay(height)
 	if err != nil {
 		return err
 	}
-	if !installed.EqualPublic(input) {
+	if !installed.Public().Equal(*input) {
 		// A damaged local opening or two encodings of the same block
 		// do not establish a pair of conflicting authenticated blocks.
 		id, err := n.Records().BlockIDAt(height)
 		if err != nil {
 			return err
 		}
-		local, err := protocol.HashTreeRoot(&installed.Header)
+		local, err := protocol.HashTreeRoot(new(installed.Public().Header()))
 		if err != nil || common.Hash(protocol.DeriveBlockID(protocol.HeaderRoot(local))) != id {
 			return errors.Join(err, errors.New("installed replay header differs from its commit"))
 		}
-		root, err := protocol.HashTreeRoot(&input.Header)
+		root, err := protocol.HashTreeRoot(new(input.Header()))
 		if err != nil {
 			return err
 		}
@@ -294,7 +284,7 @@ func matchInstalled(n *metisnode.Node, input *protocol.ReplayRecord) error {
 		if incoming == id {
 			return errors.New(reason)
 		}
-		return &Conflict{Height: height, InstalledBlockID: id, PublishedBlockID: incoming, PublishedHeader: &input.Header, Reason: reason}
+		return &Conflict{Height: height, InstalledBlockID: id, PublishedBlockID: incoming, PublishedHeader: new(input.Header()), Reason: reason}
 	}
 	return nil
 }

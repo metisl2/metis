@@ -625,18 +625,18 @@ func (n *Node) importRecord(ctx context.Context, data []byte, r *protocol.Record
 	telemetry.Height(ctx, next.head.H)
 	previousPublication := n.source.parentRoot
 	parentRoles := n.native
-	replay, err := r.ReplayInputs()
+	replay, err := r.NativeReplay()
 	if err != nil {
 		return err
 	}
-	if err = n.publish(next, &replay, r); err != nil {
+	if err = n.publishNative(next, replay, r); err != nil {
 		return err
 	}
 	if carryMatches {
 		n.runtime.matchedAt = n.runtime.historyWrites()
 	}
 	if metrics := telemetry.From(ctx); metrics != nil {
-		sampleProduction(&replay, parentRoles, next, n.frozen.Escrow, previousPublication).publish(ctx, metrics)
+		sampleProduction(new(replay.Public()), parentRoles, next, n.frozen.Escrow, previousPublication).publish(ctx, metrics)
 	}
 	return nil
 }
@@ -793,7 +793,7 @@ func (n *installer) archiveVaultFlows(rows ethdb.KeyValueWriter, c *execution.Ca
 	return rows.Put(storage.VaultFlowKey(c.Block.Hash()), raw)
 }
 
-func (n *installer) archiveTransition(next transition, replay *protocol.ReplayRecord, signed *protocol.Record, intent *rangeInstallIntent) error {
+func (n *installer) archiveTransition(next transition, replay protocol.PublicReplay, store func(ethdb.Batch) error) error {
 	elWitness := next.effect.Witness()
 	if elWitness == nil {
 		elWitness = &stateless.Witness{Headers: []*types.Header{n.CurrentHeader()}}
@@ -826,19 +826,10 @@ func (n *installer) archiveTransition(next transition, replay *protocol.ReplayRe
 			return err
 		}
 	}
-	if intent == nil {
-		err = storage.StoreReplay(rows, replay, signed)
-	} else {
-		key := storage.SignatureReplayKey(next.head.H)
-		if intent.Finalized != nil {
-			key = storage.FinalizedReplayKey(next.head.H)
-		}
-		err = storage.StoreRangeReplay(rows, replay, key, intent.Artifact)
-	}
-	if err != nil {
+	if err = store(rows); err != nil {
 		return err
 	}
-	if err = n.archiveRecordSource(rows, next, replay); err != nil {
+	if err = n.archiveRecordSource(rows, next, &replay); err != nil {
 		return err
 	}
 	if err = storage.PutWitness(rows, next.head.H, witness); err != nil {
@@ -856,7 +847,7 @@ func (n *installer) archiveTransition(next transition, replay *protocol.ReplayRe
 	return n.cl.SyncKeyValue()
 }
 
-func (n *installer) archiveRecordSource(rows ethdb.Batch, next transition, replay *protocol.ReplayRecord) error {
+func (n *installer) archiveRecordSource(rows ethdb.Batch, next transition, replay *protocol.PublicReplay) error {
 	update, _ := replay.Publication(n.source.parentRoot)
 	if !update {
 		return nil
@@ -873,8 +864,17 @@ func (n *installer) archiveRecordSource(rows ethdb.Batch, next transition, repla
 	return storage.StoreReplaySource(rows, replay, n.source.parentRoot, input, !next.recovered)
 }
 
-func (n *Node) publish(next transition, replay *protocol.ReplayRecord, signed *protocol.Record) error {
-	if err := n.archiveTransition(next, replay, signed, nil); err != nil {
+func (n *Node) publishNative(next transition, f protocol.NativeReplay, signed *protocol.Record) error {
+	return n.publish(next, f.Public(), func(rows ethdb.Batch) error { return storage.StoreNativeReplay(rows, f, signed) })
+}
+func (n *Node) installPublicPenalty(next transition, p protocol.PublicReplay) error {
+	if err := n.installExecution(next); err != nil {
+		return err
+	}
+	return n.publish(next, p, func(rows ethdb.Batch) error { return storage.StorePublicPenalty(rows, p) })
+}
+func (n *Node) publish(next transition, p protocol.PublicReplay, store func(ethdb.Batch) error) error {
+	if err := n.archiveTransition(next, p, store); err != nil {
 		return err
 	}
 	if n.afterSync != nil {
@@ -945,9 +945,9 @@ func (n *Node) restoreHead() error {
 	// Eligibility belongs to the parent at OpenTime. The installed state
 	// may already have changed the roster or jailed the last member.
 	eligible := -1
-	if err = n.working().replayTo(context.Background(), published.H, func(r *protocol.ReplayRecord, next transition) {
+	if err = n.working().replayTo(context.Background(), published.H, func(r *protocol.PublicReplay, next transition) {
 		if n.runtime.metrics != nil && next.head.H == published.H {
-			eligible = len(n.native.ActiveSequencerIndices(r.BuildContext().OpenTime))
+			eligible = len(n.native.ActiveSequencerIndices(r.Body().BuildContext().OpenTime))
 		}
 	}); err != nil {
 		return err
@@ -972,7 +972,7 @@ func (n *Node) frozenExecution() execution.NormalContext {
 	return n.round().FrozenExecution()
 }
 
-func (n *workingState) replayTo(ctx context.Context, height uint64, observe func(*protocol.ReplayRecord, transition)) error {
+func (n *workingState) replayTo(ctx context.Context, height uint64, observe func(*protocol.PublicReplay, transition)) error {
 	for n.head.H < height {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -1029,11 +1029,11 @@ func (n *History) replayedNode(ctx context.Context, height uint64) (_ *workingSt
 	if n.base != nil && height < n.base.Head.H {
 		return nil, execution.HistoryUnavailable("CL ledger", "H", n.base.Head.H)
 	}
-	var observe func(*protocol.ReplayRecord, transition)
+	var observe func(*protocol.PublicReplay, transition)
 	if m := telemetry.From(ctx); m != nil {
 		start := time.Now()
 		var verified uint64
-		observe = func(*protocol.ReplayRecord, transition) { verified++ }
+		observe = func(*protocol.PublicReplay, transition) { verified++ }
 		defer func() {
 			m.LedgerHeights.WithLabelValues().Add(float64(verified))
 			m.LedgerReplay.WithLabelValues(telemetry.Result(retErr)).Observe(time.Since(start).Seconds())
@@ -1100,10 +1100,10 @@ type productionSample struct {
 
 var keyRefundClaimed = crypto.Keccak256Hash([]byte("KeyRevealFeeRefundClaimed(uint64,address,uint256)"))
 
-func sampleProduction(r *protocol.ReplayRecord, parentRoles *state.BidState, next transition, escrow common.Address, previousPublication common.Hash) productionSample {
-	production, _ := r.Auction()
+func sampleProduction(r *protocol.PublicReplay, parentRoles *state.BidState, next transition, escrow common.Address, previousPublication common.Hash) productionSample {
+	production, _ := r.Body().Auction()
 	var priority, reveal float64
-	if r.IsValidator() {
+	if r.Body().IsValidator() {
 		c := next.effect.Block()
 		var total, gas big.Int
 		for i, tx := range c.Block.Transactions() {
@@ -1114,11 +1114,11 @@ func sampleProduction(r *protocol.ReplayRecord, parentRoles *state.BidState, nex
 		priority, _ = total.Float64()
 		reveal, _ = c.KeyRevealTipsWei.Float64()
 	}
-	openTime := r.BuildContext().OpenTime
+	openTime := r.Body().BuildContext().OpenTime
 	p := productionSample{
-		Height: r.Header.Height, Time: r.Header.Time, OpenTime: openTime, Kind: r.Header.Kind,
+		Height: r.Header().Height, Time: r.Header().Time, OpenTime: openTime, Kind: r.Header().Kind,
 		ExecutionHeight: next.head.E, Updated: next.root != previousPublication,
-		Validator: r.IsValidator(), BidIndex: production.Winner.Bid.SequencerIndex, BidAmount: production.Winner.Bid.Amount,
+		Validator: r.Body().IsValidator(), BidIndex: production.Winner.Bid.SequencerIndex, BidAmount: production.Winner.Bid.Amount,
 		Previous: parentRoles.Custody.PendingPenaltyGwei, Pending: next.native.Custody.PendingPenaltyGwei,
 		Priority: priority, Reveal: reveal, Eligible: len(parentRoles.ActiveSequencerIndices(openTime)),
 	}

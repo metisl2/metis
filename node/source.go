@@ -94,7 +94,7 @@ func (n *Node) StageHistory(h *l1source.History) error {
 
 // StageReplayHistory opens the exact source commitment of a recorded block.
 // A precollected candidate may have used a different authentication version.
-func (n *Node) StageReplayHistory(h *l1source.History, r *protocol.ReplayRecord) error {
+func (n *Node) StageReplayHistory(h *l1source.History, r *protocol.PublicReplay) error {
 	if update, _ := r.Publication(n.source.parentRoot); !update {
 		if h != nil {
 			return errors.New("unexpected History for INHERIT")
@@ -120,17 +120,17 @@ func (n *Node) RestoreHistoryCoverage(height uint64, proof *l1source.History) er
 	if proof == nil {
 		return storage.ErrPublishedSourceMissing
 	}
-	record, err := n.Records().InstalledReplay(height)
+	record, err := n.Records().InstalledPublicReplay(height)
 	if err != nil {
 		return err
 	}
-	if err = storage.CheckInstalledReplay(n.cl, &record); err != nil {
+	if err = storage.CheckInstalledReplay(n.cl, record); err != nil {
 		return err
 	}
 	if err = n.ObserveReplayHistory(&record, proof); err != nil {
 		return err
 	}
-	build := record.BuildContext()
+	build := record.Body().BuildContext()
 	parent, err := n.PublicationRoot(build.Parent)
 	if err != nil {
 		return err
@@ -173,7 +173,7 @@ func (n *Node) RestoreHistoryCoverage(height uint64, proof *l1source.History) er
 	if err = storage.LinkReplaySource(rows, height, parent, plan); err != nil {
 		return err
 	}
-	if protocol.CommitResult(record.Header.Kind) == protocol.Normal {
+	if protocol.CommitResult(record.Header().Kind) == protocol.Normal {
 		if err = storage.IndexPublishedReplaySource(rows, parent, plan, slot); err != nil {
 			return err
 		}
@@ -243,18 +243,18 @@ func (n *workingState) checkSourceObservation(child l1source.Anchor, path *l1sou
 	return compare(&known)
 }
 
-func loadEndpointRecord(image *genesis.Image, db ethdb.KeyValueReader, height uint64) (*protocol.ReplayRecord, error) {
-	r, _, err := storage.LoadReplay(db, height)
+func loadEndpointRecord(image *genesis.Image, db ethdb.KeyValueReader, height uint64) (*protocol.PublicReplay, error) {
+	r, err := storage.LoadPublicReplay(db, height)
 	if err != nil {
 		return nil, err
 	}
-	if r.Header.NetworkInstanceID != image.NetworkInstanceID() {
+	if r.Header().NetworkInstanceID != image.NetworkInstanceID() {
 		return nil, errors.New("invalid replay endpoint network")
 	}
 	if err := storage.CheckInstalledReplay(db, r); err != nil {
 		return nil, err
 	}
-	return r, nil
+	return &r, nil
 }
 
 // Retries share the first locator. Authenticate an earlier record against
@@ -268,7 +268,7 @@ func checkReplayEndpoint(image *genesis.Image, db storage.SourceReader, anchor l
 	if err != nil {
 		return err
 	}
-	if _, err := image.ResolveOrigin(anchor, r.BuildContext().PublicationPlan); err != nil {
+	if _, err := image.ResolveOrigin(anchor, r.Body().BuildContext().PublicationPlan); err != nil {
 		return fmt.Errorf("replay endpoint locator at H%d points to a different fact: %w", first, err)
 	}
 	return nil
@@ -330,7 +330,7 @@ func (n *workingState) replayCoverage(child l1source.Anchor, proof *l1source.His
 		if err != nil {
 			return err
 		}
-		plan := r.BuildContext().PublicationPlan
+		plan := r.Body().BuildContext().PublicationPlan
 		endpoint, err := n.sourceAnchor(plan)
 		if err != nil || endpoint.BeaconSlot != slot {
 			return errors.Join(err, errors.New("invalid replay endpoint preimage"))
@@ -356,13 +356,13 @@ func (n *workingState) replayCoverage(child l1source.Anchor, proof *l1source.His
 // A retry can span the same observation under a different Plan or after
 // Published advances. Only committed height references count: a replay-source
 // object alone may belong to a pending installation or a later view.
-func (n *workingState) retryCoverage(child l1source.Anchor, r *protocol.ReplayRecord, slot, earliest uint64) (bool, error) {
-	build := r.BuildContext()
+func (n *workingState) retryCoverage(child l1source.Anchor, r *protocol.PublicReplay, slot, earliest uint64) (bool, error) {
+	build := r.Body().BuildContext()
 	parent, err := n.installedPublicationRoot(build.Parent)
 	if err != nil {
 		return false, err
 	}
-	ref, raw, err := storage.ReadReferencedSource(n.cl, r.Header.Height)
+	ref, raw, err := storage.ReadReferencedSource(n.cl, r.Header().Height)
 	if err != nil {
 		return false, err
 	}
@@ -394,7 +394,7 @@ func (n *workingState) retryCoverage(child l1source.Anchor, r *protocol.ReplayRe
 		if err != nil {
 			return false, err
 		}
-		build := other.BuildContext()
+		build := other.Body().BuildContext()
 		root, err := n.installedPublicationRoot(build.Parent)
 		if err != nil || from != root || plan != build.PublicationPlan || plan == from {
 			return false, errors.Join(err, errors.New("inconsistent installed source association"))

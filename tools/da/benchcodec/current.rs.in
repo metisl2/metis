@@ -1,6 +1,7 @@
 #[path = "../src/frame.rs"]
 mod frame;
 use metis_da_blob::manifest::PublishedOpening;
+use metis_protocol::normal::PublicReplay;
 
 // The timer supplies exactly one frame. Record preflight belongs to visit().
 fn decode_segment(input: &[u8], limit: usize) -> anyhow::Result<Vec<u8>> {
@@ -18,7 +19,7 @@ fn load_opening(root: B256) -> PublishedOpening {
 fn visit(
     stream: &[u8],
     opening: &PublishedOpening,
-    mut push: impl FnMut(ReplayInputs) -> anyhow::Result<()>,
+    mut push: impl FnMut(PublicReplay) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
     visit_proven_stream(
         stream,

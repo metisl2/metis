@@ -33,7 +33,7 @@ func TestReplayAvailabilityMaterials(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f, err := r.ReplayInputs()
+	f, err := r.NativeReplay()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -46,7 +46,7 @@ func TestReplayAvailabilityMaterials(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := storage.StoreReplay(db, &f, r); err != nil {
+	if err := storage.StoreNativeReplay(db, f, r); err != nil {
 		t.Fatal(err)
 	}
 	h := r.Header.Height

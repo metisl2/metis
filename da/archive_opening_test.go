@@ -20,7 +20,7 @@ import (
 
 func TestCollectionPublishedInputs(t *testing.T) {
 	source := loadSourceRecords(t)
-	parent := source.records[1].BuildContext().Parent
+	parent := source.records[1].Body().BuildContext().Parent
 	load := func(_ context.Context, h uint64) ([]byte, error) { return source.wire[h-1], nil }
 	material := func(_ context.Context, _ uint64, plan common.Hash) ([]byte, error) { return source.anchor(plan) }
 	opening, err := testda.PublishedOpening(t.Context(), parent)
@@ -46,7 +46,7 @@ func TestCollectionPublishedInputs(t *testing.T) {
 				p.Opening = nil
 			case "other parent":
 				p.Opening = func(ctx context.Context, _ protocol.Head) (genesis.PublishedOpening, error) {
-					return testda.PublishedOpening(ctx, source.records[0].BuildContext().Parent)
+					return testda.PublishedOpening(ctx, source.records[0].Body().BuildContext().Parent)
 				}
 			case "candidate as published":
 				p.Opening = func(context.Context, protocol.Head) (genesis.PublishedOpening, error) {
@@ -158,7 +158,7 @@ func TestCollectionPublishedInputs(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer func() { _ = a.Close() }()
-		start := source.records[0].BuildContext().Parent
+		start := source.records[0].Body().BuildContext().Parent
 		p := policy
 		p.ReadInstalled = load
 		old, err := a.Collect(t.Context(), start, target, v1Schedule, p, load)
@@ -266,7 +266,7 @@ func TestCollectionPublishedInputs(t *testing.T) {
 	}
 	for i, r := range entries {
 		want, e := source.anchor(source.Records[i+1].Plan)
-		if e != nil || !r.EqualInputs(&source.records[i+1]) || !bytes.Equal(r.Anchor, want) {
+		if e != nil || !r.Equal(source.records[i+1]) || !bytes.Equal(r.Anchor, want) {
 			t.Fatalf("H%d lost repeated UPDATE: %v", i+2, e)
 		}
 	}

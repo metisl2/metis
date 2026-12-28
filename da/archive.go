@@ -29,7 +29,7 @@ type Archive struct {
 	handoff      sync.RWMutex
 	handoffErr   error
 	replayMu     sync.Mutex
-	replayHashes lru.BasicLRU[common.Hash, []common.Hash]
+	replayHashes lru.BasicLRU[common.Hash, []protocol.PublicRecordHash]
 }
 
 // SettlementTarget identifies a publication destination. Approved changes to
@@ -72,7 +72,7 @@ func openArchive(dir string, readonly, resume bool) (*Archive, error) {
 	}
 	// Each entry holds at most maxBatchHeights RecordHashes, never witnesses.
 	const cachedBatches = 8
-	a := &Archive{db: db, replayHashes: lru.NewBasicLRU[common.Hash, []common.Hash](cachedBatches)}
+	a := &Archive{db: db, replayHashes: lru.NewBasicLRU[common.Hash, []protocol.PublicRecordHash](cachedBatches)}
 	if resume {
 		found, err := db.Has([]byte(sealingKey))
 		if err == nil && found {
@@ -152,7 +152,7 @@ func (a *Archive) checkedOpening(p Prepared) (genesis.PublishedOpening, error) {
 	if err != nil {
 		return zero, err
 	}
-	if r.BuildContext().Parent != p.Parent || r.Header.NetworkInstanceID != p.Manifest.NetworkInstanceID {
+	if r.Body().BuildContext().Parent != p.Parent || r.Header().NetworkInstanceID != p.Manifest.NetworkInstanceID {
 		return zero, errUnusableArtifact
 	}
 	if err = a.checkReplayHash(p, r); err != nil {
@@ -207,22 +207,22 @@ func (a *Archive) checkReplayHash(p Prepared, r *preparedReplay) error {
 	defer a.replayMu.Unlock()
 	m := p.Manifest
 	if hashes, ok := a.replayHashes.Get(p.ID); ok {
-		if hashes[r.Header.Height-m.StartHeight] != r.hash {
+		if hashes[r.Header().Height-m.StartHeight] != r.RecordHash() {
 			return errUnusableArtifact
 		}
 		return nil
 	}
-	hashes := make([]common.Hash, m.EndHeight-m.StartHeight+1)
+	hashes := make([]protocol.PublicRecordHash, m.EndHeight-m.StartHeight+1)
 	sum := m.InitialReplayCommitment()
 	for i := range hashes {
 		h := m.StartHeight + uint64(i)
-		hash := r.hash
-		if h != r.Header.Height {
+		hash := r.RecordHash()
+		if h != r.Header().Height {
 			raw, err := a.pinnedInput(p.ID, h, ReplayInput)
 			if err != nil {
 				return err
 			}
-			hash, err = protocol.ReplayRecordHash(h, raw)
+			hash, err = protocol.HashPublicRecord(h, raw)
 			if err != nil {
 				return errUnusableArtifact
 			}
@@ -238,9 +238,8 @@ func (a *Archive) checkReplayHash(p Prepared, r *preparedReplay) error {
 }
 
 type preparedReplay struct {
-	protocol.ReplayRecord
-	raw  []byte
-	hash common.Hash
+	protocol.PublicReplay
+	raw []byte
 }
 
 // The caller holds the handoff lock across the replay and its detached inputs.
@@ -249,19 +248,19 @@ func (a *Archive) pinnedReplay(batch common.Hash, height uint64) (*preparedRepla
 	if err != nil {
 		return nil, err
 	}
-	hash, err := protocol.ReplayRecordHash(height, raw)
-	r := &preparedReplay{raw: raw, hash: hash}
-	if err != nil || r.UnmarshalPublicSSZ(raw) != nil || r.Header.Height != height {
+	p, err := protocol.DecodePublicReplay(raw)
+	if err != nil || p.Header().Height != height {
 		return nil, errUnusableArtifact
 	}
+	r := &preparedReplay{PublicReplay: p, raw: raw}
 	return r, nil
 }
 
 func (a *Archive) pinnedWitness(batch common.Hash, kind ProverInputKind, r *preparedReplay) ([]byte, error) {
-	if kind == InvalidCandidateInput && !r.PublicOnly() {
+	if kind == InvalidCandidateInput && r.Kind() != protocol.InvalidPayload {
 		return nil, ErrPreparedInputNotFound
 	}
-	data, err := a.pinnedInput(batch, r.Header.Height, kind)
+	data, err := a.pinnedInput(batch, r.Header().Height, kind)
 	if errors.Is(err, ErrPreparedInputNotFound) {
 		return nil, errUnusableArtifact
 	}
@@ -270,24 +269,24 @@ func (a *Archive) pinnedWitness(batch common.Hash, kind ProverInputKind, r *prep
 	}
 	switch kind {
 	case InvalidCandidateInput:
-		if _, err := r.WithCandidate(data); err != nil {
+		if _, err := r.OpenNative(data); err != nil {
 			return nil, errors.Join(errUnusableArtifact, err)
 		}
 	case SignatureInput:
-		if !matchesSidecar(data, r.hash, r.SignatureCount()) {
+		if !matchesSidecar(data, r.RecordHash(), r.Body().SignatureCount()) {
 			return nil, errUnusableArtifact
 		}
 	case SignerKeysInput:
 		var keys []protocol.SigningKey
-		if protocol.UnmarshalSSZ(&keys, data) != nil || len(keys) != r.SignatureCount() {
+		if protocol.UnmarshalSSZ(&keys, data) != nil || len(keys) != r.Body().SignatureCount() {
 			return nil, errUnusableArtifact
 		}
-		c := r.BuildContext()
+		c := r.Body().BuildContext()
 		network := protocol.NetworkInstanceID(c.NetworkInstanceID)
 		if keys[len(keys)-1].ID(network) != c.ValidatorKeyID {
 			return nil, errUnusableArtifact
 		}
-		if a, ok := r.Auction(); ok && keys[0].ID(network) != a.Winner.Bid.SequencerKeyID {
+		if a, ok := r.Body().Auction(); ok && keys[0].ID(network) != a.Winner.Bid.SequencerKeyID {
 			return nil, errUnusableArtifact
 		}
 	default:
@@ -296,7 +295,7 @@ func (a *Archive) pinnedWitness(batch common.Hash, kind ProverInputKind, r *prep
 	return data, nil
 }
 
-func matchesSidecar(data []byte, hash common.Hash, count int) bool {
+func matchesSidecar(data []byte, hash protocol.PublicRecordHash, count int) bool {
 	var s protocol.SignatureSidecar
 	return protocol.UnmarshalSSZ(&s, data) == nil && s.RecordHash == hash && len(s.Signatures) == count
 }
@@ -352,14 +351,11 @@ func (a *Archive) stageProverInputs(tx ethdb.Batch, batch common.Hash, height ui
 	if err != nil {
 		return err
 	}
-	raw, err := protocol.MarshalSSZ(&replay)
+	raw, err := replay.MarshalSSZ()
 	if err != nil {
 		return err
 	}
-	hash, err := protocol.ReplayRecordHash(height, raw)
-	if err != nil {
-		return err
-	}
+	hash := replay.RecordHash()
 	sidecar, err := protocol.MarshalSSZ(&protocol.SignatureSidecar{RecordHash: hash, Signatures: record.RawSignatures(), KeyRevealWitnesses: record.KeyRevealWitnesses})
 	if err != nil {
 		return err
@@ -368,7 +364,7 @@ func (a *Archive) stageProverInputs(tx ethdb.Batch, batch common.Hash, height ui
 	if err != nil {
 		return err
 	}
-	if replay.PublicOnly() {
+	if replay.Kind() == protocol.InvalidPayload {
 		if err := a.pinInput(tx, proverInputRef(batch, height, InvalidCandidateInput), InvalidCandidateInput, record.OriginalInput, previouslyFrozen); err != nil {
 			return err
 		}
@@ -860,7 +856,7 @@ func (a *Archive) verifyFrozen(p Prepared, schedule protocol.Schedule) error {
 
 // The caller holds the handoff lock or is completing restart. Without decoded
 // carrier records, bind every persisted replay directly to the Manifest fold.
-func (a *Archive) checkPinnedInputs(p Prepared, records []protocol.ReplayRecord) error {
+func (a *Archive) checkPinnedInputs(p Prepared, records []protocol.PublicReplay) error {
 	m := p.Manifest
 	sum := m.InitialReplayCommitment()
 	for h := m.StartHeight; ; h++ {
@@ -868,16 +864,16 @@ func (a *Archive) checkPinnedInputs(p Prepared, records []protocol.ReplayRecord)
 		if err != nil {
 			return fmt.Errorf("prepared replay H%d: %w", h, err)
 		}
-		if h == m.StartHeight && (r.BuildContext().Parent != p.Parent || r.Header.NetworkInstanceID != m.NetworkInstanceID) {
+		if h == m.StartHeight && (r.Body().BuildContext().Parent != p.Parent || r.Header().NetworkInstanceID != m.NetworkInstanceID) {
 			return errUnusableArtifact
 		}
 		if records == nil {
-			sum = appendReplayHash(sum, r.hash)
-		} else if !records[h-m.StartHeight].EqualInputs(&r.ReplayRecord) {
+			sum = appendReplayHash(sum, r.RecordHash())
+		} else if !records[h-m.StartHeight].Equal(r.PublicReplay) {
 			return errUnusableArtifact
 		}
 		kinds := []ProverInputKind{SignatureInput, SignerKeysInput}
-		if r.PublicOnly() {
+		if r.Kind() == protocol.InvalidPayload {
 			kinds = append(kinds, InvalidCandidateInput)
 		}
 		for _, kind := range kinds {

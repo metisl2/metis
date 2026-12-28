@@ -41,7 +41,7 @@ func (p measurementParent) decode(stream []byte) error {
 	return err
 }
 
-func (p measurementParent) recover(m BatchManifest, blobs []kzg4844.Blob, hashes []common.Hash) ([]protocol.ReplayRecord, error) {
+func (p measurementParent) recover(m BatchManifest, blobs []kzg4844.Blob, hashes []common.Hash) ([]protocol.PublicReplay, error) {
 	return RecoverIndexedBatch(m, blobs, hashes, v1Schedule, common.Hash(p))
 }
 
@@ -50,5 +50,24 @@ func measureProjection(r *protocol.Record) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	return protocol.MarshalSSZ(&projection)
+	return projection.MarshalSSZ()
 }
+
+func measureSource(t *testing.T, r *protocol.Record) (protocol.PublicReplay, []byte, common.Hash) {
+	t.Helper()
+	input, err := r.NativeReplay()
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := input.MarshalSSZ()
+	if err != nil {
+		t.Fatal(err)
+	}
+	hash, err := protocol.HashNativeRecord(r.Header.Height, data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return input.Public(), data, common.Hash(hash)
+}
+func measureHeight(r *protocol.PublicReplay) uint64             { return r.Header().Height }
+func measureRecovered(r *protocol.PublicReplay) ([]byte, error) { return r.MarshalSSZ() }

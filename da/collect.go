@@ -207,12 +207,12 @@ func (a *Archive) matchesCollection(active collection, p Prepared) (bool, error)
 		if err != nil {
 			return false, err
 		}
-		replay, err := r.ReplayInputs()
+		replay, err := r.PublicReplay()
 		if err != nil {
 			return false, err
 		}
 		frozen, err := a.pinnedReplay(p.ID, h)
-		if err != nil || !replay.EqualPublic(&frozen.ReplayRecord) {
+		if err != nil || !replay.Equal(frozen.PublicReplay) {
 			return false, err
 		}
 		if h == active.End {

@@ -290,7 +290,7 @@ func (s *service) recoveredPublication(ctx context.Context, height uint64) (stor
 	if err != nil {
 		return b, err
 	}
-	r, err := s.node.Records().InstalledReplay(height)
+	r, err := s.node.Records().InstalledPublicReplay(height)
 	if err != nil {
 		return b, err
 	}
@@ -319,19 +319,19 @@ func (s *service) recoveredPublication(ctx context.Context, height uint64) (stor
 
 // The coordinator is held. Authenticate a different signed header before
 // allowing a fallback to another mount, even when the proof is missing.
-func (s *service) publicationSource(dir string, r *protocol.ReplayRecord, signed []byte) ([]byte, error) {
+func (s *service) publicationSource(dir string, r *protocol.PublicReplay, signed []byte) ([]byte, error) {
 	root, err := os.OpenRoot(filepath.Join(dir, "native"))
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = root.Close() }()
-	name := strconv.FormatUint(r.Header.Height, 10)
+	name := strconv.FormatUint(r.Header().Height, 10)
 	record, err := root.ReadFile(name + ".ssz")
 	if err != nil {
 		return nil, err
 	}
 	if !bytes.Equal(record, signed) {
-		if other, err := protocol.DecodeRecord(record); err == nil && other.Header.Height == r.Header.Height {
+		if other, err := protocol.DecodeRecord(record); err == nil && other.Header.Height == r.Header().Height {
 			if err := s.node.CheckInstalledRecordHeader(other); err != nil {
 				return nil, err
 			}

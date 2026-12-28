@@ -382,11 +382,11 @@ func checkRetryInterval(t *testing.T, n *Node, child l1source.Anchor, proofs []*
 	if ok, err := n.PublishedL1Coverage(child); err != nil || !ok {
 		t.Fatal("missing original coverage", ok, err)
 	}
-	r, err := n.Records().InstalledReplay(retain)
+	r, err := n.Records().InstalledPublicReplay(retain)
 	if err != nil {
 		t.Fatal(err)
 	}
-	root, err := n.PublicationRoot(r.BuildContext().Parent)
+	root, err := n.PublicationRoot(r.Body().BuildContext().Parent)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -586,11 +586,11 @@ func TestHistoryReleaseRepairAndAudit(t *testing.T) {
 	if err := n.ReplayDirectory(t.Context(), dir, 3, nil); err != nil {
 		t.Fatal(err)
 	}
-	r, err := n.Records().InstalledReplay(2)
+	r, err := n.Records().InstalledPublicReplay(2)
 	if err != nil {
 		t.Fatal(err)
 	}
-	plan := r.BuildContext().PublicationPlan
+	plan := r.Body().BuildContext().PublicationPlan
 	key := storage.SourceInputKey(plan)
 	input, err := n.cl.Get(key)
 	if err != nil || len(input) != 252 || plan == n.source.parentRoot {

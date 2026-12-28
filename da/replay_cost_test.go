@@ -22,7 +22,7 @@ func BenchmarkReplayDictionary(b *testing.B) {
 				if err != nil {
 					b.Fatal(err)
 				}
-				replay, err := r.ReplayInputs()
+				replay, err := r.PublicReplay()
 				if err != nil {
 					b.Fatal(err)
 				}

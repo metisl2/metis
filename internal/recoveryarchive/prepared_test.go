@@ -65,20 +65,20 @@ func TestCrossAcceptedComparison(t *testing.T) {
 	}
 	original, err := a.PreparedInput(p.ID, 99, da.InvalidCandidateInput)
 	check(err)
-	rows := make(map[string]map[uint64]protocol.ReplayRecord)
+	rows := make(map[string]map[uint64]protocol.PublicReplay)
 	recovered, err := verifyPair(ctx, image, route, pair, facts[1], local, n.HaltFromRecovery, func(domain string, restored *node.History) error {
 		if err := local.ComparePrepared(ctx, restored, p); err != nil {
 			return err
 		}
-		rows[domain] = make(map[uint64]protocol.ReplayRecord)
+		rows[domain] = make(map[uint64]protocol.PublicReplay)
 		var invalid []uint64
 		for h := uint64(98); h <= 102; h++ {
 			r, err := restored.Records().InstalledReplay(h)
 			if err != nil {
 				return err
 			}
-			rows[domain][h] = r
-			if r.PublicOnly() {
+			rows[domain][h] = r.Public()
+			if _, ok := r.Native(); !ok {
 				invalid = append(invalid, h)
 			}
 		}
@@ -92,7 +92,7 @@ func TestCrossAcceptedComparison(t *testing.T) {
 	for _, domain := range []string{"a", "b"} {
 		for _, mode := range []string{"omit", "change"} {
 			t.Run(domain+"-"+mode, func(t *testing.T) {
-				probeComparison(t, a, owner, p, rows, recovered.Coverage, local.Records().InstalledReplay, domain, mode)
+				probeComparison(t, a, owner, p, rows, recovered.Coverage, local.Records().InstalledNativeReplay, domain, mode)
 				got, err := a.PreparedInput(p.ID, 99, da.InvalidCandidateInput)
 				if err != nil || !bytes.Equal(got, original) {
 					t.Fatal("lost H99 custody", err)
@@ -102,21 +102,21 @@ func TestCrossAcceptedComparison(t *testing.T) {
 	}
 }
 
-func probeComparison(t *testing.T, a *da.Archive, owner da.SettlementTarget, p da.Prepared, rows map[string]map[uint64]protocol.ReplayRecord, coverage da.RecoveryCoverage, installed da.ReplayReader, domain, mode string) {
+func probeComparison(t *testing.T, a *da.Archive, owner da.SettlementTarget, p da.Prepared, rows map[string]map[uint64]protocol.PublicReplay, coverage da.RecoveryCoverage, installed da.InstalledNativeReader, domain, mode string) {
 	t.Helper()
 	omitted := errors.New("omitted H99")
 	audit := func(p da.Prepared, compare da.ComparePrepared) (da.RecoveryCoverage, error) {
 		for _, d := range []string{"a", "b"} {
-			err := compare(d, p.Parent, func(h uint64) (protocol.ReplayRecord, error) {
+			err := compare(d, p.Parent, func(h uint64) (protocol.PublicReplay, error) {
 				r, ok := rows[d][h]
 				if !ok {
 					t.Fatalf("uncovered H%d", h)
 				}
 				if d == domain && h == 99 {
 					if mode == "omit" {
-						return protocol.ReplayRecord{}, omitted
+						return protocol.PublicReplay{}, omitted
 					}
-					r.Header.BodyRoot[0] ^= 1
+					r = rows[d][98]
 				}
 				return r, nil
 			})

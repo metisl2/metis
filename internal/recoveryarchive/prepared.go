@@ -53,7 +53,7 @@ func ReleasePrepared(ctx context.Context, img *genesis.Image, n *node.Node, a *d
 			if err != nil {
 				return err
 			}
-			return compare(domain, parent, restored.Records().InstalledReplay)
+			return compare(domain, parent, restored.Records().InstalledPublicReplay)
 		})
 		if err != nil {
 			return da.RecoveryCoverage{}, err
@@ -62,5 +62,5 @@ func ReleasePrepared(ctx context.Context, img *genesis.Image, n *node.Node, a *d
 	}
 	authority := img.SourceAuthority()
 	target := da.SettlementTarget{ChainID: authority.Chain.ChainID.String(), GenesisHash: authority.Genesis, Address: dest.Address, Instance: dest.Instance}
-	return a.ReleasePreparedInputs(ctx, id, target, n.Records().InstalledReplay, audit, open)
+	return a.ReleasePreparedInputs(ctx, id, target, n.Records().InstalledNativeReplay, audit, open)
 }

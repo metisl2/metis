@@ -19,7 +19,7 @@ import (
 
 // ObserveReplayHistory handles a supplied observation at an installed height
 // under the writer. It never stages a new publication candidate.
-func (n *Node) ObserveReplayHistory(r *protocol.ReplayRecord, src *l1source.History) error {
+func (n *Node) ObserveReplayHistory(r *protocol.PublicReplay, src *l1source.History) error {
 	err := n.ValidateReplayHistory(r, src)
 	if src != nil && errors.Is(err, l1source.ErrFinalityConflict) {
 		return n.HaltL1Source(nil, src)
@@ -29,9 +29,9 @@ func (n *Node) ObserveReplayHistory(r *protocol.ReplayRecord, src *l1source.Hist
 
 // ValidateReplayHistory checks an overlapping height against its original
 // parent. A supplied proof is checked independently of any cached observation.
-func (n *Node) ValidateReplayHistory(r *protocol.ReplayRecord, src *l1source.History) error {
-	build := r.BuildContext()
-	if err := n.image.Schedule.CheckProduction(build, r.Attempt()); err != nil {
+func (n *Node) ValidateReplayHistory(r *protocol.PublicReplay, src *l1source.History) error {
+	build := r.Body().BuildContext()
+	if err := n.image.Schedule.CheckProduction(build, r.Body().Attempt()); err != nil {
 		return err
 	}
 	head, err := n.Records().InstalledHeadAt(build.Parent.H)
@@ -125,7 +125,9 @@ func recoveredHeightKey(h uint64) []byte {
 // A proof target can cover multiple Accepted intervals. Bind each replay
 // to both its own interval and the publication that authenticated it.
 type recoveredLink struct {
-	id, digest, target common.Hash
+	id     common.Hash
+	digest protocol.PublicRecordHash
+	target common.Hash
 }
 
 func (l recoveredLink) encode() []byte {
@@ -139,7 +141,7 @@ func readRecoveredLink(db ethdb.KeyValueReader, h uint64) (recoveredLink, error)
 	}
 	return recoveredLink{
 		id:     common.Hash(raw[:common.HashLength]),
-		digest: common.Hash(raw[common.HashLength : 2*common.HashLength]),
+		digest: protocol.PublicRecordHash(raw[common.HashLength : 2*common.HashLength]),
 		target: common.Hash(raw[2*common.HashLength:]),
 	}, nil
 }
@@ -197,14 +199,15 @@ func (n *Node) stageRecoveredRange(ctx context.Context, rows ethdb.KeyValueWrite
 		if err = ctx.Err(); err != nil {
 			return err
 		}
-		installed, digest, err := storage.LoadReplay(n.cl, h)
+		installed, err := storage.LoadReplay(n.cl, h)
 		if err != nil {
 			return err
 		}
-		if installed.PublicOnly() && !scope.penalties.Covers(n.image, installed) {
+		p := installed.Public()
+		if _, ok := installed.Native(); !ok && !scope.penalties.Covers(n.image, &p) {
 			return protocol.ErrMissingCandidate
 		}
-		link := recoveredLink{id, digest, scope.target}
+		link := recoveredLink{id, p.RecordHash(), scope.target}
 		if err = rows.Put(recoveredHeightKey(h), link.encode()); err != nil {
 			return err
 		}
@@ -267,7 +270,7 @@ func (n *workingState) reopenPublication(ctx context.Context, target common.Hash
 	return publication.Reopen(ctx, n.image, n.cl, raw, target)
 }
 
-func (n *workingState) recoveredHeight(ctx context.Context, h uint64, digest common.Hash) (*recoveredRange, error) {
+func (n *workingState) recoveredHeight(ctx context.Context, h uint64, digest protocol.PublicRecordHash) (*recoveredRange, error) {
 	key := recoveredHeightKey(h)
 	has, err := n.cl.Has(key)
 	// Every height of an opened interval participates, even an INHERIT
@@ -326,7 +329,7 @@ func (n *workingState) recoveredHeight(ctx context.Context, h uint64, digest com
 // ApplyRecoveredReplay consumes one authenticated DA entry inside a disposable
 // finalized workspace. The installed records must still match the complete
 // Manifest list before this workspace can be made durable.
-func (n *Node) ApplyRecoveredReplay(ctx context.Context, r *protocol.ReplayRecord, raw []byte, evidence *publication.Evidence, id common.Hash) error {
+func (n *Node) ApplyRecoveredReplay(ctx context.Context, r *protocol.PublicReplay, raw []byte, evidence *publication.Evidence, id common.Hash, read func(uint64) (storage.ReplayBundle, error)) error {
 	if err := n.checkReplayWorkspace(r); err != nil {
 		return err
 	}
@@ -340,10 +343,14 @@ func (n *Node) ApplyRecoveredReplay(ctx context.Context, r *protocol.ReplayRecor
 		}
 		n.pendingRecovery = scope
 	}
-	if r.Header.Height < n.pendingRecovery.start || r.Header.Height > n.pendingRecovery.end {
+	if r.Header().Height < n.pendingRecovery.start || r.Header().Height > n.pendingRecovery.end {
 		return errors.New("UPDATE outside authenticated recovery interval")
 	}
-	next, err := n.working().verifyRecovered(ctx, r, nil, raw, n.pendingRecovery.penalties)
+	full, err := n.openPublished(ctx, r, n.pendingRecovery.penalties, read, raw, true)
+	if err != nil {
+		return err
+	}
+	next, err := n.working().verifyRecovered(ctx, r, full, nil, raw, n.pendingRecovery.penalties)
 	if err != nil {
 		return err
 	}
@@ -355,27 +362,42 @@ func (n *Node) ApplyRecoveredReplay(ctx context.Context, r *protocol.ReplayRecor
 			if !errors.Is(err, l1source.ErrFinalityConflict) {
 				return err
 			}
-			proof, encodeErr := json.Marshal(struct {
-				AcceptedID common.Hash
-				Record     *protocol.ReplayRecord
-				Anchor     l1source.Anchor
-				Evidence   *publication.Evidence
-			}{id, r, next.anchor, evidence})
+			proof, encodeErr := settlementConflict(id, *r, full, next.anchor, evidence)
 			if encodeErr != nil {
 				return errors.Join(err, encodeErr)
 			}
 			return errors.Join(err, n.HaltSettlement(proof))
 		}
 	}
+	if full == nil {
+		return n.installPublicPenalty(next, *r)
+	}
 	if err = n.installExecution(next); err != nil {
 		return err
 	}
-	return n.publish(next, r, nil)
+	return n.publishNative(next, *full, nil)
 }
 
-func (n *workingState) verifyRecovered(ctx context.Context, r *protocol.ReplayRecord, signed *protocol.Record, raw []byte, scope publication.PenaltyRange) (transition, error) {
-	build := r.BuildContext()
-	if err := n.image.Schedule.CheckProduction(build, r.Attempt()); err != nil {
+func settlementConflict(id common.Hash, p protocol.PublicReplay, f *protocol.NativeReplay, anchor l1source.Anchor, evidence *publication.Evidence) ([]byte, error) {
+	type carrier struct {
+		OriginalInput []byte
+		Header        protocol.ResultHeader
+	}
+	record := carrier{Header: p.Header()}
+	if f != nil {
+		record.OriginalInput = f.AppendOriginal([]byte{})
+	}
+	return json.Marshal(struct {
+		AcceptedID common.Hash
+		Record     carrier
+		Anchor     l1source.Anchor
+		Evidence   *publication.Evidence
+	}{id, record, anchor, evidence})
+}
+
+func (n *workingState) verifyRecovered(ctx context.Context, r *protocol.PublicReplay, full *protocol.NativeReplay, signed *protocol.Record, raw []byte, scope publication.PenaltyRange) (transition, error) {
+	build := r.Body().BuildContext()
+	if err := n.image.Schedule.CheckProduction(build, r.Body().Attempt()); err != nil {
 		return transition{}, err
 	}
 	update, _ := r.Publication(n.source.parentRoot)
@@ -405,11 +427,13 @@ func (n *workingState) verifyRecovered(ctx context.Context, r *protocol.ReplayRe
 		result = verified.Successor
 	} else {
 		var err error
-		replay := round.ReplayConditional
-		if scope.Covers(n.image, r) {
-			replay = round.ReplayProvenPenalty
+		if full != nil {
+			result, err = round.ReplayConditional(ctx, full)
+		} else if scope.Covers(n.image, r) {
+			result, err = round.ReplayProvenPenalty(ctx, r)
+		} else {
+			return transition{}, protocol.ErrMissingCandidate
 		}
-		result, err = replay(ctx, r)
 		if err != nil {
 			return transition{}, err
 		}

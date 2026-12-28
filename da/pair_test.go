@@ -35,11 +35,11 @@ func TestTwoBlobRecovery(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		inputs, err := r.ReplayInputs()
+		inputs, err := r.PublicReplay()
 		if err != nil {
 			t.Fatal(err)
 		}
-		unsigned, err := protocol.MarshalSSZ(&inputs)
+		unsigned, err := inputs.MarshalSSZ()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -80,7 +80,7 @@ func TestTwoBlobRecovery(t *testing.T) {
 			positions[i] = matched
 		}
 		got, _, err := RecoverLocatedBatch(manifest, hashes, v1Schedule, genesisPublished, func(i int) (MatchedBlob, error) { return positions[i], nil })
-		if err != nil || len(got) != 2 || !got[1].EqualInputs(&history.records[1]) {
+		if err != nil || len(got) != 2 || !got[1].Equal(history.records[1]) {
 			t.Fatal("lost ordered record", err)
 		}
 		_, _, err = RecoverLocatedBatch(manifest, hashes, v1Schedule, genesisPublished, func(i int) (MatchedBlob, error) { return positions[0], nil })
@@ -99,7 +99,7 @@ func TestTwoBlobRecovery(t *testing.T) {
 	if err != nil || short.VerifyBlobHashes(index) != nil {
 		t.Fatal("invalid shortened carrier", err)
 	}
-	if match, err := short.MatchPublication(t.Context(), v1Schedule, genesisPublished, history.InstalledReplay); err != nil || !match {
+	if match, err := short.MatchPublication(t.Context(), v1Schedule, genesisPublished, history.InstalledPublicReplay); err != nil || !match {
 		t.Fatal("expected a local history match", err)
 	}
 	if _, err := RecoverIndexedBatch(short, content, index, v1Schedule, genesisPublished); err == nil {
@@ -163,7 +163,7 @@ func pairFixtureRecords(t *testing.T) [][]byte {
 }
 
 type journalHistory struct {
-	records      []protocol.ReplayRecord
+	records      []protocol.PublicReplay
 	parent, last common.Hash
 }
 
@@ -173,11 +173,11 @@ func (h journalHistory) BlockIDAt(height uint64) (common.Hash, error) {
 		return h.parent, nil
 	}
 	if height < uint64(len(h.records)) {
-		return h.records[height].BuildContext().Parent.BlockID, nil
+		return h.records[height].Body().BuildContext().Parent.BlockID, nil
 	}
 	return h.last, nil
 }
-func (h journalHistory) InstalledReplay(height uint64) (protocol.ReplayRecord, error) {
+func (h journalHistory) InstalledPublicReplay(height uint64) (protocol.PublicReplay, error) {
 	return h.records[height-1], nil
 }
 
@@ -192,7 +192,7 @@ func TestInstalledSignatureJournal(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		input, err := r.ReplayInputs()
+		input, err := r.PublicReplay()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -211,15 +211,15 @@ func TestInstalledSignatureJournal(t *testing.T) {
 		t.Fatal("accepted a different installed endpoint")
 	}
 	history.last = manifest.LastBlockID
-	a, ok := history.records[1].Auction()
-	if !ok {
-		t.Fatal("expected auction record")
-	}
-	a.Open.PublicationPlan[0] ^= 1
-	history.records[1].ResultBody, err = a.Body()
+	changed, err := protocol.DecodeRecord(pairFixtureRecords(t)[1])
 	if err != nil {
 		t.Fatal(err)
 	}
+	changed.Open.PublicationPlan[0] ^= 1
+	if _, err := changed.PublicReplay(); err == nil {
+		t.Fatal("accepted uncommitted publication plan")
+	}
+	history.records[1] = history.records[0]
 	if _, err := derive(); err == nil {
 		t.Fatal("accepted a substituted record body")
 	}

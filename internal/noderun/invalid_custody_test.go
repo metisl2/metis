@@ -99,7 +99,7 @@ func checkCandidateRelease(t *testing.T, fixture string, start, invalid, end, sp
 		t.Fatal("alternate partition", p.Manifest)
 	}
 	check(a.Close())
-	original, err := view.Records().InstalledReplay(invalid)
+	original, err := view.Records().InstalledNativeReplay(invalid)
 	check(err)
 	local.retention.SignatureArchives, local.retention.SettlementRoute = pair, route
 	local.retention.SignatureHistory = window
@@ -168,7 +168,7 @@ func checkCandidateRelease(t *testing.T, fixture string, start, invalid, end, sp
 		}
 		if err != nil {
 			t.Logf("blocked %s", out)
-			if !strings.Contains(string(out), "from H"+strconv.FormatUint(invalid, 10)+", "+strconv.Itoa(len(original.OriginalInput))+" logical bytes") {
+			if !strings.Contains(string(out), "from H"+strconv.FormatUint(invalid, 10)+", "+strconv.Itoa(len(original.AppendOriginal(nil)))+" logical bytes") {
 				t.Fatal("missing custody status")
 			}
 		}
@@ -181,7 +181,7 @@ func checkCandidateRelease(t *testing.T, fixture string, start, invalid, end, sp
 				if !errors.Is(err, da.ErrPreparedInputReleased) {
 					t.Fatal("resurrected", kind, err)
 				}
-			} else if err != nil || len(data) == 0 || kind == da.InvalidCandidateInput && !bytes.Equal(data, original.OriginalInput) {
+			} else if err != nil || len(data) == 0 || kind == da.InvalidCandidateInput && !bytes.Equal(data, original.AppendOriginal(nil)) {
 				t.Fatal("lost custody", kind, err)
 			}
 		}
@@ -193,10 +193,10 @@ func checkCandidateRelease(t *testing.T, fixture string, start, invalid, end, sp
 		// signature are still pinned. Only the CLI may repair the object.
 		db, err := pebble.New(archive, 16, 16, "", false)
 		check(err)
-		key := append([]byte{'o'}, crypto.Keccak256([]byte{byte(da.InvalidCandidateInput)}, original.OriginalInput)...)
+		key := append([]byte{'o'}, crypto.Keccak256([]byte{byte(da.InvalidCandidateInput)}, original.AppendOriginal(nil))...)
 		before, err := db.Get(key)
 		check(err)
-		if !bytes.Equal(before, original.OriginalInput) {
+		if !bytes.Equal(before, original.AppendOriginal(nil)) {
 			t.Fatal("wrong frozen object")
 		}
 		check(db.Put(key, []byte("torn")))
@@ -252,12 +252,12 @@ func checkCandidateRelease(t *testing.T, fixture string, start, invalid, end, sp
 		t.Fatal("archive count")
 	}
 	for id, read := range readers {
-		got, err := read(ctx, original)
+		got, err := read(ctx, original.Public())
 		check(err)
-		if !got.EqualInputs(&original) {
+		if !got.Equal(original) {
 			t.Fatal("missing original", id)
 		}
-		t.Logf("DA a,b H%d-H%d across H%d/H%d Accepted, H%d after release from %s: %d original bytes", start, end, facts[0].Head.H, final, invalid, id, len(got.OriginalInput))
+		t.Logf("DA a,b H%d-H%d across H%d/H%d Accepted, H%d after release from %s: %d original bytes", start, end, facts[0].Head.H, final, invalid, id, len(got.AppendOriginal(nil)))
 	}
 }
 
@@ -291,7 +291,7 @@ func TestHistoricalPenaltyApproval(t *testing.T) {
 		t.Helper()
 		for _, h := range []uint64{3, 5} {
 			r, err := n.Records().InstalledReplay(h)
-			if err != nil || r.PublicOnly() != (firstPublic || h == 5) {
+			if _, ok := r.Native(); err != nil || ok == (firstPublic || h == 5) {
 				t.Fatal("native coverage", h, err)
 			}
 		}
@@ -353,7 +353,7 @@ func checkPenaltyOverlap(t *testing.T, fixture string, control *service, ranges 
 	parent := n.Head()
 	installed, err := n.Records().InstalledReplay(3)
 	check(err)
-	if parent.H != 3 || !installed.PublicOnly() {
+	if _, ok := installed.Native(); parent.H != 3 || ok {
 		t.Fatal("missing installed public H3 penalty")
 	}
 	check(n.Close())
@@ -414,7 +414,7 @@ func checkPenaltyOverlap(t *testing.T, fixture string, control *service, ranges 
 	defer func() { check(n.Close()) }()
 	installed, err = n.Records().InstalledReplay(3)
 	check(err)
-	if !installed.PublicOnly() || n.Head() != parent {
+	if _, ok := installed.Native(); ok || n.Head() != parent {
 		t.Fatal("signed overlap changed the installed penalty")
 	}
 
@@ -423,7 +423,7 @@ func checkPenaltyOverlap(t *testing.T, fixture string, control *service, ranges 
 	id := common.Hash{1}
 	proof := protocol.ProofArtifact{Kind: protocol.SignatureRangeProof, ProgramID: id, VerifyingKeyID: id, FormatID: id, PublicValues: j.Bytes(), Proof: []byte{9}}
 	load := func(h uint64) (node.EvidenceHeight, error) {
-		r, err := control.node.Records().InstalledReplay(h)
+		r, err := control.node.Records().InstalledNativeReplay(h)
 		if err != nil {
 			return node.EvidenceHeight{}, err
 		}
@@ -475,14 +475,14 @@ func TestInvalidCandidateNativeWitness(t *testing.T) {
 	check(err)
 	r, err := protocol.DecodeRecord(b.Record)
 	check(err)
-	f, err := r.ReplayInputs()
+	f, err := r.NativeReplay()
 	check(err)
 	view := s.node.History()
 	cursor, err := view.ArchiveCursorAt(ctx, 98)
 	check(err)
 	installed, err := s.node.Records().InstalledReplay(99)
 	check(err)
-	if !installed.PublicOnly() || f.PublicOnly() {
+	if _, ok := installed.Native(); ok || !installed.Public().Equal(f.Public()) {
 		t.Fatal("expected a public local replay and a full native archive record")
 	}
 	want, err := s.node.Records().InstalledHeadAt(99)
@@ -494,13 +494,12 @@ func TestInvalidCandidateNativeWitness(t *testing.T) {
 	if checked.Head != want {
 		t.Fatal("native archive verification differs from the installed public H99")
 	}
-	if _, err := s.replayInstalledWitness(ctx, cursor, &installed, remote, nil); err == nil {
+	if _, err := installed.RequireNative(); !errors.Is(err, protocol.ErrMissingCandidate) {
 		t.Fatal("used the public penalty as a native archive record")
 	}
-	damaged := f
-	damaged.OriginalInput = bytes.Clone(f.OriginalInput)
-	damaged.OriginalInput[0] ^= 1
-	if _, err := s.replayInstalledWitness(ctx, cursor, &damaged, remote, nil); err == nil {
+	damaged := f.AppendOriginal(nil)
+	damaged[0] ^= 1
+	if _, err := installed.Public().OpenNative(damaged); err == nil {
 		t.Fatal("accepted a different native candidate for H99")
 	}
 	if got, _, err := s.node.ExportReplayPart(99, 0); !errors.Is(err, protocol.ErrMissingCandidate) {

@@ -91,7 +91,7 @@ func TestCommittedWaitsForUnsignedHistory(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	replay, err := r.ReplayInputs()
+	replay, err := r.NativeReplay()
 	if err != nil {
 		t.Fatal(err)
 	}

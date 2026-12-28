@@ -11,7 +11,7 @@ import (
 
 // These records exercise serialization, not signature authentication. Preserve
 // the role witness sizes while varying the candidate independently of execution.
-func benchmarkDelivery(b *testing.B, size int, predicate uint8) *Record {
+func benchmarkDelivery(b testing.TB, size int, predicate uint8) *Record {
 	b.Helper()
 	raw, err := os.ReadFile("../spec/testvectors/normal.ssz")
 	if err != nil {
@@ -83,50 +83,49 @@ func BenchmarkReplaySeparation(b *testing.B) {
 			}{{"normal", 0}, {"empty", 1}, {"reveal", 6}} {
 				b.Run(tc.name, func(b *testing.B) {
 					r := benchmarkDelivery(b, size, tc.predicate)
-					f, err := r.ReplayInputs()
+					f, err := r.NativeReplay()
 					if err != nil {
 						b.Fatal(err)
 					}
-					p, err := f.PublicReplay()
+					p := f.Public()
+					other, err := r.NativeReplay()
 					if err != nil {
 						b.Fatal(err)
 					}
-					other := f
-					other.OriginalInput = bytes.Clone(r.OriginalInput)
 					b.Run("native", func(b *testing.B) {
-						var v ReplayRecord
+						var v NativeReplay
 						for b.Loop() {
-							v, err = r.ReplayInputs()
+							v, err = r.NativeReplay()
 						}
-						if err != nil || !v.EqualInputs(&f) {
+						if err != nil || !v.Equal(f) {
 							b.Fatal(err)
 						}
 					})
 					b.Run("public", func(b *testing.B) {
-						var v ReplayRecord
+						var v PublicReplay
 						for b.Loop() {
 							v, err = r.PublicReplay()
 						}
-						if err != nil || !v.EqualInputs(&p) {
+						if err != nil || !v.Equal(p) {
 							b.Fatal(err)
 						}
 					})
 					b.Run("extract", func(b *testing.B) {
-						var v ReplayRecord
+						var v PublicReplay
 						for b.Loop() {
-							v, err = f.PublicReplay()
+							v = f.Public()
 						}
-						if err != nil || !v.EqualInputs(&p) {
+						if err != nil || !v.Equal(p) {
 							b.Fatal(err)
 						}
 					})
 					if tc.predicate != 0 {
 						b.Run("open", func(b *testing.B) {
-							var v ReplayRecord
+							var v NativeReplay
 							for b.Loop() {
-								v, err = p.WithCandidate(r.OriginalInput)
+								v, err = p.OpenNative(r.OriginalInput)
 							}
-							if err != nil || !v.EqualInputs(&f) {
+							if err != nil || !v.Equal(f) {
 								b.Fatal(err)
 							}
 						})
@@ -134,7 +133,7 @@ func BenchmarkReplaySeparation(b *testing.B) {
 					b.Run("equal", func(b *testing.B) {
 						var same bool
 						for b.Loop() {
-							same = f.EqualInputs(&other)
+							same = f.Equal(other)
 						}
 						if !same {
 							b.Fatal("different values")
@@ -147,7 +146,7 @@ func BenchmarkReplaySeparation(b *testing.B) {
 							if e != nil {
 								b.Fatal(e)
 							}
-							hash, err = ReplayRecordHash(r.Header.Height, raw)
+							hash, err = recordHash(r.Header.Height, raw)
 						}
 						if err != nil || hash == [32]byte{} {
 							b.Fatal(err)

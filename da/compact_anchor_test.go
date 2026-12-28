@@ -61,7 +61,7 @@ type anchorVectors struct {
 type sourceRecords struct {
 	anchorVectors
 	wire    [][]byte
-	records []protocol.ReplayRecord
+	records []protocol.PublicReplay
 }
 
 func loadSourceRecords(t testing.TB) sourceRecords {
@@ -110,7 +110,7 @@ func TestCompactAnchorLayouts(t *testing.T) {
 	published, applied := genesisPublished, genesisPublished
 	for i, row := range v.Records {
 		record := &v.records[i]
-		if row.Height != uint64(i+1) || row.Parent != published || row.Plan != record.BuildContext().PublicationPlan {
+		if row.Height != uint64(i+1) || row.Parent != published || row.Plan != record.Body().BuildContext().PublicationPlan {
 			t.Fatalf("H%d input differs", i+1)
 		}
 		wire := v.wire[i]
@@ -121,8 +121,8 @@ func TestCompactAnchorLayouts(t *testing.T) {
 			}
 			unsigned = unsigned[:804]
 		}
-		identity, err := protocol.ReplayRecordHash(row.Height, unsigned)
-		if err != nil || identity != row.RecordHash {
+		identity, err := protocol.HashPublicRecord(row.Height, unsigned)
+		if err != nil || common.Hash(identity) != row.RecordHash {
 			t.Fatal(row.Height, "record hash", err)
 		}
 		roots, err := record.AuthRoots()
@@ -130,7 +130,7 @@ func TestCompactAnchorLayouts(t *testing.T) {
 			t.Fatal(row.Height, "auth roots", err)
 		}
 		update, next := record.Publication(published)
-		if protocol.CommitResult(record.Header.Kind) == protocol.Normal {
+		if protocol.CommitResult(record.Header().Kind) == protocol.Normal {
 			applied = published
 		}
 		if next != row.Published || applied != row.Applied || update != (row.AnchorBytes == 252) {
@@ -141,11 +141,11 @@ func TestCompactAnchorLayouts(t *testing.T) {
 			prefix []byte
 		}{{0, row.First}, {previous, row.Next}} {
 			raw := appendCompact(nil, record, layout.kind)
-			if !bytes.HasPrefix(raw, layout.prefix) || !bytes.Equal(raw[len(layout.prefix):], record.ReplayTail()) {
+			if !bytes.HasPrefix(raw, layout.prefix) || !bytes.Equal(raw[len(layout.prefix):], record.AppendTail(nil)) {
 				t.Fatalf("wrong H%d prefix or tail after %d", row.Height, layout.kind)
 			}
 		}
-		published, previous = next, protocol.CommitResult(record.Header.Kind)
+		published, previous = next, protocol.CommitResult(record.Header().Kind)
 	}
 	seen := make(map[string]bool)
 	for _, layout := range v.Layouts {
@@ -179,7 +179,7 @@ func TestCompactAnchorLayouts(t *testing.T) {
 					}
 					expanded += 4 + record.ExpandedSize() + len(anchor)
 					charged += len(anchor)
-					prev = protocol.CommitResult(record.Header.Kind)
+					prev = protocol.CommitResult(record.Header().Kind)
 					height++
 				}
 				if encoder.raw.Len() != seg.Q || expanded != seg.R {
@@ -197,7 +197,7 @@ func TestCompactAnchorLayouts(t *testing.T) {
 			if err != nil || len(stream) != batch.L || q != batch.Q || r != batch.R || sha256.Sum256(stream) != batch.Hash || height-1 != batch.End {
 				t.Fatal("BatchStream", layout.Cuts, batch.Start, err)
 			}
-			first, last := v.records[batch.Start-1].Header, v.records[batch.End-1].Header
+			first, last := v.records[batch.Start-1].Header(), v.records[batch.End-1].Header()
 			m := BatchManifest{NetworkInstanceID: first.NetworkInstanceID, StartHeight: first.Height, EndHeight: last.Height, StartExecutionTime: first.ExecutionTime, EndExecutionTime: last.ExecutionTime,
 				ParentBlockID: first.ParentID, LastBlockID: v.Records[batch.End-1].Block, ReplayCommitment: batch.ReplayCommitment, AuthListCommitment: batch.AuthListCommitment}
 			got, keys, err := recoverStream(stream, v1Schedule, parent, &m)
@@ -207,7 +207,7 @@ func TestCompactAnchorLayouts(t *testing.T) {
 			for i, entry := range got {
 				index := batch.Start + i - 1
 				row := v.Records[index]
-				if !entry.EqualInputs(&v.records[index]) || len(entry.Anchor) != row.AnchorBytes {
+				if !entry.Equal(v.records[index]) || len(entry.Anchor) != row.AnchorBytes {
 					t.Fatal(layout.Cuts, row.Height, "restoration")
 				}
 				_, published = entry.Publication(published)
@@ -239,9 +239,9 @@ func TestCompactAnchorRetryBatches(t *testing.T) {
 		var previous protocol.CommitResult
 		for _, r := range rows {
 			step := v.Retries[index]
-			raw, err := protocol.MarshalSSZ(&r.ReplayRecord)
-			if err != nil || !bytes.Equal(raw, step.SSZ) || r.Header.Height != step.Height || r.Header.Kind != step.Kind ||
-				published != v.Anchors[step.Parent].Root || r.BuildContext().PublicationPlan != v.Anchors[step.Plan].Root {
+			raw, err := r.MarshalSSZ()
+			if err != nil || !bytes.Equal(raw, step.SSZ) || r.Header().Height != step.Height || r.Header().Kind != step.Kind ||
+				published != v.Anchors[step.Parent].Root || r.Body().BuildContext().PublicationPlan != v.Anchors[step.Plan].Root {
 				t.Fatal("retry inputs", step.Height, err)
 			}
 			update, next := r.Publication(published)
@@ -249,10 +249,10 @@ func TestCompactAnchorRetryBatches(t *testing.T) {
 				len(r.Anchor) != step.AnchorBytes || update && !bytes.Equal(r.Anchor, v.Anchors[step.Plan].SSZ) {
 				t.Fatal("retry publication", step.Height)
 			}
-			if err := enc.append(appendCompact(nil, &r.ReplayRecord, previous), r.Anchor, false); err != nil {
+			if err := enc.append(appendCompact(nil, &r.PublicReplay, previous), r.Anchor, false); err != nil {
 				t.Fatal(err)
 			}
-			published, previous = next, protocol.CommitResult(r.Header.Kind)
+			published, previous = next, protocol.CommitResult(r.Header().Kind)
 			charged += len(r.Anchor)
 			index++
 		}
@@ -278,12 +278,12 @@ func (v sourceRecords) segment(t testing.TB, n int, compress bool) []byte {
 	for i, r := range v.records[:n] {
 		var anchor []byte
 		if v.Records[i].AnchorBytes != 0 {
-			anchor, _ = v.anchor(r.BuildContext().PublicationPlan)
+			anchor, _ = v.anchor(r.Body().BuildContext().PublicationPlan)
 		}
 		if err := enc.append(appendCompact(nil, &r, prior), anchor, compress); err != nil {
 			t.Fatal(err)
 		}
-		prior = protocol.CommitResult(r.Header.Kind)
+		prior = protocol.CommitResult(r.Header().Kind)
 	}
 	seg, err := enc.seal(nil)
 	if err != nil {
@@ -307,17 +307,17 @@ func TestCompactAnchorCarriers(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i, row := range rows {
-		if !row.EqualInputs(&v.records[i]) || len(row.Anchor) != v.Records[i].AnchorBytes {
+		if !row.Equal(v.records[i]) || len(row.Anchor) != v.Records[i].AnchorBytes {
 			t.Fatal("wrong carrier", i)
 		}
 	}
-	matched, err := direct.MatchPublication(t.Context(), v1Schedule, genesisPublished, func(h uint64) (protocol.ReplayRecord, error) { return v.records[h-1], nil })
+	matched, err := direct.MatchPublication(t.Context(), v1Schedule, genesisPublished, func(h uint64) (protocol.PublicReplay, error) { return v.records[h-1], nil })
 	if err != nil || !matched {
 		t.Fatal("publication mismatch", err)
 	}
 	for _, compress := range []bool{false, true} {
 		requested = nil
-		parent := v.records[0].BuildContext().Parent
+		parent := v.records[0].Body().BuildContext().Parent
 		batch := batchStream{published: genesisPublished, previous: replayLink{parent: parent}}
 		for i, r := range v.Records {
 			in, err := batch.admit(r.Height, v.wire[i], v1Schedule, true, nil, read)
@@ -341,7 +341,7 @@ func TestCompactAnchorCarriers(t *testing.T) {
 			t.Fatal("incremental recovery", err)
 		}
 		for i := range got {
-			if !got[i].EqualInputs(&v.records[i]) {
+			if !got[i].Equal(v.records[i]) {
 				t.Fatal("record changed", i)
 			}
 		}

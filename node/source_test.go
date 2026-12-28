@@ -288,22 +288,16 @@ func TestFinalizedReplayRetainsSource(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	input, err := record.ReplayInputs()
+	input, err := record.NativeReplay()
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := n.StageHistory(&src); err != nil {
 		t.Fatal(err)
 	}
-	changed := input
-	edited, _ := changed.Auction()
-	edited.Selection.AuctionID[0] ^= 1
-	body, editErr := edited.Body()
-	if editErr != nil {
-		t.Fatal(editErr)
-	}
-	changed.ResultBody = body
-	if err := n.ApplyAcceptedReplay(t.Context(), &changed); err == nil || n.Head().H != 0 {
+	changed := *record
+	changed.Selection.AuctionID[0] ^= 1
+	if _, err := changed.NativeReplay(); err == nil || n.Head().H != 0 {
 		t.Fatalf("installed replay with mismatched Selection commitment: %v", err)
 	}
 	if err := n.ApplyAcceptedReplay(t.Context(), &input); err != nil {

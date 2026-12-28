@@ -47,13 +47,6 @@ func (round Round) Verify(ctx context.Context, r *protocol.Record) (SignedResult
 	if !body.Equal(r.Decision) {
 		return SignedResult{}, errors.New("result body differs from replay")
 	}
-	inputs, err := r.ReplayInputs()
-	if err != nil {
-		return SignedResult{}, err
-	}
-	if _, err := inputs.CheckKeyRevealWitnessCount(len(r.KeyRevealWitnesses)); err != nil {
-		return SignedResult{}, err
-	}
 	h, err := round.Finalize(r, native, c, body, r.Header.Time)
 	if err != nil {
 		return SignedResult{}, err
@@ -62,39 +55,47 @@ func (round Round) Verify(ctx context.Context, r *protocol.Record) (SignedResult
 		return SignedResult{}, errors.New("result header differs from replay")
 	}
 
+	inputs, err := r.PublicReplay()
+	if err != nil {
+		return SignedResult{}, err
+	}
+	if _, err := inputs.CheckKeyRevealWitnessCount(len(r.KeyRevealWitnesses)); err != nil {
+		return SignedResult{}, err
+	}
+
 	successor, err := round.replayResult(h, native, c)
 	return SignedResult{successor}, err
 }
 
 // ReplayConditional applies the deterministic relation. A successor by itself
 // supplies no authorization. Publication needs independent range evidence.
-func (round Round) ReplayConditional(ctx context.Context, r *protocol.ReplayRecord) (Successor, error) {
-	if r.PublicOnly() {
-		return Successor{}, protocol.ErrMissingCandidate
+func (round Round) ReplayConditional(ctx context.Context, f *protocol.NativeReplay) (Successor, error) {
+	if f == nil || f.Public().Kind() == 0 {
+		return Successor{}, errors.New("unsigned draft result kind")
 	}
-	return round.replay(ctx, r, false)
+	if err := ctx.Err(); err != nil {
+		return Successor{}, err
+	}
+	if f.Public().Body().IsValidator() {
+		return round.replayValidator(ctx, f)
+	}
+	return round.replayAuction(ctx, f.Public(), f)
 }
 
 // ReplayProvenPenalty checks all public constraints on an already authenticated
 // penalty. Its caller must separately establish the Accepted State relation.
-func (round Round) ReplayProvenPenalty(ctx context.Context, r *protocol.ReplayRecord) (Successor, error) {
+func (round Round) ReplayProvenPenalty(ctx context.Context, r *protocol.PublicReplay) (Successor, error) {
 	if err := r.CheckInvalidProjection(round.Native.Execution.MaxTransactions); err != nil {
 		return Successor{}, err
 	}
-	return round.replay(ctx, r, true)
+	return round.replayAuction(ctx, *r, nil)
 }
 
-func (round Round) replay(ctx context.Context, r *protocol.ReplayRecord, proven bool) (Successor, error) {
+func (round Round) replayAuction(ctx context.Context, r protocol.PublicReplay, full *protocol.NativeReplay) (Successor, error) {
 	if err := ctx.Err(); err != nil {
 		return Successor{}, err
 	}
-	if r.Header.Kind == 0 {
-		return Successor{}, errors.New("unsigned draft result kind")
-	}
-	if r.IsValidator() {
-		return round.replayValidator(ctx, r)
-	}
-	production, ok := r.Auction()
+	production, ok := r.Body().Auction()
 	if !ok {
 		return Successor{}, errors.New("missing production")
 	}
@@ -124,18 +125,18 @@ func (round Round) replay(ctx context.Context, r *protocol.ReplayRecord, proven 
 
 	var native state.BidState
 	var candidate *execution.Candidate
-	if proven {
-		if r.Header.Time < start {
+	if full == nil {
+		if r.Header().Time < start {
 			return Successor{}, errors.New("result before authorized window")
 		}
-		native, err = round.Native.ApplyDiscipline(production.Winner.Bid.SequencerIndex, production.Winner.Bid.Amount, r.Header.Time, protocol.InvalidPayload)
+		native, err = round.Native.ApplyDiscipline(production.Winner.Bid.SequencerIndex, production.Winner.Bid.Amount, r.Header().Time, protocol.InvalidPayload)
 		if err != nil {
 			return Successor{}, err
 		}
 	} else {
 		var predicate uint8
 		var computedFault *protocol.KeyRevealFaultLocator
-		native, candidate, predicate, computedFault, err = round.evaluateAuction(ctx, production, r.Header, r.OriginalInput, (*state.RequestContext).ReplayKeyReveals, start, end)
+		native, candidate, predicate, computedFault, err = round.evaluateAuction(ctx, production, r.Header(), full.AppendOriginal(nil), (*state.RequestContext).ReplayKeyReveals, start, end)
 		if err != nil {
 			return Successor{}, err
 		}
@@ -146,31 +147,28 @@ func (round Round) replay(ctx context.Context, r *protocol.ReplayRecord, proven 
 			return Successor{}, errors.New("result predicate differs from replay")
 		}
 	}
-	root, err := r.BodyRoot()
+	root, err := r.Body().BodyRoot()
 	if err != nil {
 		return Successor{}, err
 	}
-	header, err := round.finalizeReplay(production.Open.Context(), selected.SignedTime, r.Header.Kind, native, candidate, root, r.Header.Time)
-	if err != nil || header != r.Header {
+	header, err := round.finalizeReplay(production.Open.Context(), selected.SignedTime, r.Header().Kind, native, candidate, root, r.Header().Time)
+	if err != nil || header != r.Header() {
 		return Successor{}, errors.Join(err, errors.New("result header differs from replay"))
 	}
 	return round.replayResult(header, native, candidate)
 }
 
-func (round Round) replayValidator(ctx context.Context, r *protocol.ReplayRecord) (Successor, error) {
-	if _, err := r.CheckPayload(); err != nil {
-		return Successor{}, invalidDecision{err}
-	}
-	native, c, err := round.evaluateValidator(ctx, r.BuildContext(), r.OriginalInput, (*state.RequestContext).ReplayKeyReveals)
+func (round Round) replayValidator(ctx context.Context, r *protocol.NativeReplay) (Successor, error) {
+	native, c, err := round.evaluateValidator(ctx, r.Public().Body().BuildContext(), r.AppendOriginal(nil), (*state.RequestContext).ReplayKeyReveals)
 	if err != nil {
 		return Successor{}, err
 	}
-	root, err := r.BodyRoot()
+	root, err := r.Public().Body().BodyRoot()
 	if err != nil {
 		return Successor{}, err
 	}
-	header, err := round.finalizeReplay(r.BuildContext(), 0, r.Header.Kind, native, c, root, r.Header.Time)
-	if err != nil || header != r.Header {
+	header, err := round.finalizeReplay(r.Public().Body().BuildContext(), 0, r.Public().Header().Kind, native, c, root, r.Public().Header().Time)
+	if err != nil || header != r.Public().Header() {
 		return Successor{}, errors.Join(err, errors.New("validator result header differs from replay"))
 	}
 	return round.replayResult(header, native, c)

@@ -81,11 +81,11 @@ func TestPublicKeyDictionary(t *testing.T) {
 		if protocol.CommitResult(signed.Header.Kind) != protocol.Normal || len(signed.KeyRevealWitnesses) == 0 {
 			continue
 		}
-		input, err := signed.ReplayInputs()
+		input, err := signed.PublicReplay()
 		if err != nil {
 			t.Fatal(err)
 		}
-		encoded, err := protocol.MarshalSSZ(&input)
+		encoded, err := input.MarshalSSZ()
 		if err != nil {
 			t.Fatal(err)
 		}

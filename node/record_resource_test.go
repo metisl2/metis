@@ -111,7 +111,7 @@ func TestMaximumEvidenceRecord(t *testing.T) {
 	if single.EncodedLength != 492 || len(blobs) != 1 || singleRecords[0].SizeSSZ() != 804 || singleRecords[0].ExpandedSize() != 1049380 {
 		t.Fatal("incorrect public or native size", single)
 	}
-	full, err := singleRecords[0].WithCandidate(evidence)
+	full, err := singleRecords[0].OpenNative(evidence)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -610,11 +610,11 @@ func maximumRecovery(t *testing.T, outcomes ...protocol.CommitResult) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		inputs, err := record.ReplayInputs()
+		inputs, err := record.NativeReplay()
 		if err != nil {
 			t.Fatal(err)
 		}
-		step.AuthStatementRoots, err = inputs.AuthRoots()
+		step.AuthStatementRoots, err = inputs.Public().AuthRoots()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -729,7 +729,7 @@ func buildCapacityHistory(t *testing.T, dir string, goal int) {
 		if err != nil || r.Header.Kind != byte(protocol.Normal) || r.Validator != nil || len(r.KeyRevealWitnesses) != 0 {
 			t.Fatal("unexpected capacity source", err)
 		}
-		inputs, err := r.ReplayInputs()
+		inputs, err := r.NativeReplay()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -738,7 +738,7 @@ func buildCapacityHistory(t *testing.T, dir string, goal int) {
 		if segment+n > da.MaxSegmentBytes {
 			segment = 0
 		}
-		added := lengthPrefixBytes + 265 + len(inputs.OriginalInput)
+		added := lengthPrefixBytes + 265 + len(r.OriginalInput)
 		if segment == 0 {
 			added += 152 + 22
 		}
@@ -1003,7 +1003,7 @@ func TestMaximumCountPenalty(t *testing.T) {
 	checkPenaltyCarrier(t, f, step)
 }
 
-func checkPenaltyCarrier(t *testing.T, f *requestHistory, step requestStep) protocol.ReplayRecord {
+func checkPenaltyCarrier(t *testing.T, f *requestHistory, step requestStep) protocol.NativeReplay {
 	t.Helper()
 	schedule := f.n.image.Schedule
 	// A penalty leaves the entering Published unchanged, even when it
@@ -1014,10 +1014,10 @@ func checkPenaltyCarrier(t *testing.T, f *requestHistory, step requestStep) prot
 		t.Fatal(err)
 	}
 	records, _, err := da.RecoverBatchWithKeys(manifest, blobs, nil, schedule, published)
-	if err != nil || len(records) != 1 || !sameReplayBytes(records[0].ReplayRecord, step.Record) {
+	if err != nil || len(records) != 1 || !sameReplayBytes(records[0].PublicReplay, step.Record) {
 		t.Fatal("lost penalty evidence in DA", err)
 	}
-	if plan := records[0].BuildContext().PublicationPlan; plan != published {
+	if plan := records[0].Body().BuildContext().PublicationPlan; plan != published {
 		anchor, err := f.n.SourceInput(plan)
 		if err != nil || !bytes.Equal(records[0].Anchor, anchor) {
 			t.Fatal("lost uncommitted UPDATE in penalty carrier", err)
@@ -1025,16 +1025,13 @@ func checkPenaltyCarrier(t *testing.T, f *requestHistory, step requestStep) prot
 	} else if len(records[0].Anchor) != 0 {
 		t.Fatal("unexpected Anchor for inherited penalty")
 	}
-	size, err := protocol.SizeSSZ(&records[0].ReplayRecord)
-	if err != nil {
-		t.Fatal(err)
-	}
+	size := records[0].SizeSSZ()
 	t.Logf("signed %d replay %d witness %d blobs %d", len(step.Record), size, len(step.Witness), len(blobs))
 	signed, err := protocol.DecodeRecord(step.Record)
 	if err != nil {
 		t.Fatal(err)
 	}
-	full, err := records[0].WithCandidate(signed.OriginalInput)
+	full, err := records[0].OpenNative(signed.OriginalInput)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1297,7 +1294,7 @@ func TestPenaltyTransitionExport(t *testing.T) {
 	view := f.n.History()
 	var rows []json.RawMessage
 	for h := uint64(1); h <= 3; h++ {
-		r, err := view.Records().InstalledReplay(h)
+		r, err := view.Records().InstalledNativeReplay(h)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1406,7 +1403,7 @@ func exportExecutionPenalty(t *testing.T, f *requestHistory, cursor ArchiveCurso
 	if rawdb.ReadCanonicalHash(f.n.el, head.E+1) != (common.Hash{}) || rawdb.HasHeader(f.n.el, crypto.Keccak256Hash(opening.Header), head.E+1) {
 		t.Fatal("penalized block installed")
 	}
-	replay, err := protocol.MarshalSSZ(&input)
+	replay, err := input.MarshalSSZ()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1509,7 +1506,7 @@ func TestSignedOpenParentBudget(t *testing.T) {
 		headers := func(disk ethdb.Database) core.ChainContext {
 			return &History{head: round.Head, installedBackend: &installedBackend{image: f.n.image, config: f.n.config, el: disk}}
 		}
-		inputs, err := r.ReplayInputs()
+		inputs, err := r.NativeReplay()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1562,7 +1559,7 @@ func TestGroupedHistory(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i, r := range rows {
-		if r.Header.Kind != byte(protocol.Normal) || !sameReplayBytes(r, records[i]) {
+		if r.Kind() != protocol.Normal || !sameReplayBytes(r, records[i]) {
 			t.Fatal("NORMAL projection", i)
 		}
 	}
@@ -1638,12 +1635,9 @@ func TestAdmissionAtCandidateLimit(t *testing.T) {
 				t.Fatal("failed prefix changed EL", err)
 			}
 			full := checkPenaltyCarrier(t, f, step)
-			projected, err := full.PublicReplay()
-			if err != nil {
-				t.Fatal(err)
-			}
+			projected := full.Public()
 			start = time.Now()
-			if _, err = projected.WithCandidate(raw); err != nil {
+			if _, err = projected.OpenNative(raw); err != nil {
 				t.Fatal(err)
 			}
 			data, err := json.Marshal(struct {

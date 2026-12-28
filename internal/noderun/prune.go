@@ -378,7 +378,7 @@ func (s *service) prune(w http.ResponseWriter, r *http.Request) {
 	}{from, to, target, s.archives})
 }
 
-func (s *service) replayProvenArchiveHeight(ctx context.Context, reader *archiveReader, cur metisnode.ArchiveCursor, b storage.ReplayBundle) (metisnode.ArchiveCursor, *protocol.ReplayRecord, error) {
+func (s *service) replayProvenArchiveHeight(ctx context.Context, reader *archiveReader, cur metisnode.ArchiveCursor, b storage.ReplayBundle) (metisnode.ArchiveCursor, *protocol.NativeReplay, error) {
 	id := reader.peer
 	h := cur.Head.H + 1
 	page, err := s.host.HistoryAvailability(ctx, id, p2p.AvailabilityRequest{Height: h})
@@ -437,22 +437,17 @@ func (s *service) replayProvenArchiveHeight(ctx context.Context, reader *archive
 // A range proof authorizes installation. The archive must also serve the
 // exact installed inputs and a witness that reproduces the same head. Called
 // under the writer so an authenticated source conflict can halt immediately.
-func (s *service) replayInstalledWitness(ctx context.Context, cur metisnode.ArchiveCursor, r *protocol.ReplayRecord, b storage.ReplayBundle, anchors metisnode.RecoveredAnchors) (metisnode.ArchiveCursor, error) {
+func (s *service) replayInstalledWitness(ctx context.Context, cur metisnode.ArchiveCursor, r *protocol.NativeReplay, b storage.ReplayBundle, anchors metisnode.RecoveredAnchors) (metisnode.ArchiveCursor, error) {
 	view := s.node.History()
 	h := cur.Head.H + 1
 	local, err := view.Records().InstalledReplay(h)
 	if err != nil {
 		return cur, err
 	}
-	// Open a DA-restored penalty with the Archive's candidate before
-	// comparing full records and independently replaying its witness.
-	if local.PublicOnly() {
-		local, err = local.WithCandidate(r.OriginalInput)
-		if err != nil {
-			return cur, err
-		}
-	}
-	if !local.EqualInputs(r) {
+	// The peer's native record already binds the original. Require the full
+	// installed input when present, or its exact public projection otherwise.
+	f, ok := local.Native()
+	if ok && !f.Equal(*r) || !ok && !local.Public().Equal(r.Public()) {
 		return cur, errors.New("archive canonical replay differs from installed evidence")
 	}
 	next, _, err := s.node.AdvanceProvenArchiveCursor(ctx, cur, r, b, anchors)

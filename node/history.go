@@ -22,7 +22,7 @@ func (n *Node) checkInstalledRecord(raw []byte, r *protocol.Record) error {
 	records := n.Records()
 	saved, err := records.InstalledRecord(r.Header.Height)
 	if errors.Is(err, chainview.ErrSignedRecordUnavailable) {
-		prior, err := records.InstalledReplay(r.Header.Height)
+		prior, err := records.InstalledPublicReplay(r.Header.Height)
 		if err != nil {
 			return err
 		}
@@ -57,8 +57,15 @@ func (n *Node) CheckSigningHistory(s *rolesigner.Signer) error {
 	return err
 }
 
-func (n *Node) signingReplay(h uint64) (protocol.ReplayRecord, error) {
-	return n.authenticatedReplay(h, false)
+func (n *Node) signingReplay(h uint64) (protocol.NativeReplay, error) {
+	row, err := n.authenticatedRow(h)
+	if err != nil {
+		return protocol.NativeReplay{}, err
+	}
+	if !row.online {
+		return protocol.NativeReplay{}, errors.New("missing authenticated online history for signer")
+	}
+	return row.row.RequireNative()
 }
 
 func (n *Node) checkSigningPrefix(from, through uint64) error {
@@ -70,28 +77,30 @@ func (n *Node) checkSigningPrefix(from, through uint64) error {
 
 // Offline Accepted recovery can establish historical identity for conflict
 // detection. It does not authorize resumption of a local signing journal.
-func (n *Node) authenticatedReplay(h uint64, allowOffline bool) (protocol.ReplayRecord, error) {
+func (n *Node) authenticatedReplay(h uint64) (protocol.PublicReplay, error) {
+	stored, err := n.authenticatedRow(h)
+	return stored.row.Public(), err
+}
+
+func (n *Node) authenticatedRow(h uint64) (installedReplay, error) {
 	if h == 0 || h > n.head.H || h <= n.Records().HistoryBaseHeight() {
-		return protocol.ReplayRecord{}, errors.New("height outside installed history")
+		return installedReplay{}, errors.New("height outside installed history")
 	}
 	stored, err := n.working().loadReplay(context.Background(), h)
 	if err != nil {
-		return protocol.ReplayRecord{}, err
+		return installedReplay{}, err
 	}
-	if !allowOffline && !stored.online {
-		return protocol.ReplayRecord{}, errors.New("missing authenticated online history for signer")
+	if err = n.checkInstalledSource(stored); err != nil {
+		return installedReplay{}, err
 	}
-	if err := n.checkInstalledSource(stored); err != nil {
-		return protocol.ReplayRecord{}, err
-	}
-	return *stored.record, nil
+	return stored, nil
 }
 
 // Outside forward execution the current head need not be the record's
 // parent. Reopen the original Published and the exact candidate preimage
 // before relying on this record for a journal check or evidence replacement.
 func (n *Node) checkInstalledSource(stored installedReplay) error {
-	build := stored.record.BuildContext()
+	build := stored.row.Public().Body().BuildContext()
 	parent, err := n.InstalledPublication(build.Parent.H)
 	if err != nil || parent == nil || parent.Head != build.Parent {
 		return errors.Join(err, errors.New("installed replay parent unavailable"))
@@ -103,8 +112,8 @@ func (s installedReplay) checkSourceInput(image *genesis.Image, db storage.Sourc
 	if err := s.checkHistoryLink(db, published); err != nil {
 		return err
 	}
-	if update, _ := s.record.Publication(published); update {
-		plan := s.record.BuildContext().PublicationPlan
+	if update, _ := s.row.Public().Publication(published); update {
+		plan := s.row.Public().Body().BuildContext().PublicationPlan
 		raw, err := image.ReadAnchorInput(db, plan)
 		if err != nil {
 			return err
@@ -113,7 +122,7 @@ func (s installedReplay) checkSourceInput(image *genesis.Image, db storage.Sourc
 		if err != nil {
 			return err
 		}
-		return checkReplayEndpoint(image, db, anchor, s.record.Header.Height)
+		return checkReplayEndpoint(image, db, anchor, s.row.Public().Header().Height)
 	}
 	return nil
 }
@@ -149,7 +158,7 @@ func (n *Node) checkConflict(known, incoming []byte, r *protocol.Record) error {
 	if err != nil {
 		return err
 	}
-	prior, err := record.ReplayInputs()
+	prior, err := record.PublicReplay()
 	if err != nil {
 		return err
 	}
@@ -158,10 +167,10 @@ func (n *Node) checkConflict(known, incoming []byte, r *protocol.Record) error {
 
 // The installed or pending result has already been verified. An authenticated
 // conflicting header establishes equivocation independently of its body.
-func (n *Node) checkReplayConflict(prior *protocol.ReplayRecord, incoming []byte, r *protocol.Record) error {
-	if prior.Header != r.Header {
+func (n *Node) checkReplayConflict(prior *protocol.PublicReplay, incoming []byte, r *protocol.Record) error {
+	if prior.Header() != r.Header {
 		candidate := protocol.SignedHeader{Header: r.Header, Signature: r.Signature}
-		conflict, err := n.headerConflict(prior.Header, candidate, validatorOpening(r))
+		conflict, err := n.headerConflict(prior.Header(), candidate, validatorOpening(r))
 		if err != nil {
 			return err
 		}
@@ -191,7 +200,7 @@ func (v *History) VerifyInstalledRecord(height uint64, raw []byte) (*protocol.Re
 	if err != nil || bytes.Equal(raw, known) {
 		return r, err
 	}
-	prior, err := v.Records().InstalledReplay(height)
+	prior, err := v.Records().InstalledPublicReplay(height)
 	if err != nil {
 		return nil, err
 	}
@@ -201,12 +210,12 @@ func (v *History) VerifyInstalledRecord(height uint64, raw []byte) (*protocol.Re
 	return r, nil
 }
 
-func (n *History) verifyRecordRepresentation(prior *protocol.ReplayRecord, r *protocol.Record) error {
-	b, err := r.ReplayInputs()
+func (n *History) verifyRecordRepresentation(prior *protocol.PublicReplay, r *protocol.Record) error {
+	b, err := r.PublicReplay()
 	if err != nil {
 		return err
 	}
-	if !prior.EqualPublic(&b) {
+	if !prior.Equal(b) {
 		return errors.New("record differs from installed or pending history")
 	}
 	// The canonical objects and responsibilities are identical. Independently
@@ -223,11 +232,11 @@ func (n *History) verifyRecordRepresentation(prior *protocol.ReplayRecord, r *pr
 	if len(sigs) != len(statements) {
 		return errors.New("incomplete raw signatures")
 	}
-	version, err := n.image.Schedule.RequireVersion(prior.Header.ExecutionTime)
+	version, err := n.image.Schedule.RequireVersion(prior.Header().ExecutionTime)
 	if err != nil {
 		return err
 	}
-	if version != r.BuildContext().ProtocolVersion || prior.Header.ExecutionTime != r.BuildContext().ExecutionTime {
+	if version != r.BuildContext().ProtocolVersion || prior.Header().ExecutionTime != r.BuildContext().ExecutionTime {
 		return errors.New("historical protocol version or execution time differs")
 	}
 	policy := n.image.Schedule.Rules(version).Signing
@@ -298,17 +307,17 @@ func (n *Node) headerConflict(prior protocol.ResultHeader, incoming protocol.Sig
 
 	var validator protocol.KeyRecord
 	if n.base != nil && parent.H < n.base.Head.H {
-		installed, err := n.authenticatedReplay(prior.Height, true)
+		installed, err := n.authenticatedReplay(prior.Height)
 		if err != nil {
 			return false, err
 		}
-		if installed.Header != prior {
+		if installed.Header() != prior {
 			return false, errors.New("historical header differs from authenticated replay")
 		}
-		if opening != nil && opening.ID(network) == installed.BuildContext().ValidatorKeyID {
+		if opening != nil && opening.ID(network) == installed.Body().BuildContext().ValidatorKeyID {
 			return consensus.HeaderConflict(prior, incoming, *opening, n.image.Schedule)
 		}
-		key, err := protocol.ResolveHistoricalKey(network, installed.BuildContext().ValidatorKeyID, n.PublicKey)
+		key, err := protocol.ResolveHistoricalKey(network, installed.Body().BuildContext().ValidatorKeyID, n.PublicKey)
 		if err != nil {
 			return false, err
 		}
@@ -348,11 +357,11 @@ func (n *Node) checkInstalledHeader(h protocol.SignedHeader, opening *protocol.S
 	prior, err := n.Records().SignedHeaderAt(h.Header.Height)
 	reference := prior.Header
 	if errors.Is(err, chainview.ErrSignedRecordUnavailable) {
-		input, readErr := n.Records().InstalledReplay(h.Header.Height)
+		input, readErr := n.Records().InstalledPublicReplay(h.Header.Height)
 		if readErr != nil {
 			return readErr
 		}
-		reference, err = input.Header, nil
+		reference, err = input.Header(), nil
 	}
 	if err != nil {
 		return err

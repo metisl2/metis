@@ -104,8 +104,8 @@ func decodeDictionary(raw []byte) (PublicKeyDictionary, error) {
 	return keys, nil
 }
 
-func (keys PublicKeyDictionary) checkRecord(record *protocol.ReplayRecord, obligations []protocol.KeyRevealAuthStatement, seen map[protocol.Hash]bool, enrollment protocol.SignaturePolicy) error {
-	if protocol.CommitResult(record.Header.Kind) != protocol.Normal {
+func (keys PublicKeyDictionary) checkRecord(record *protocol.PublicReplay, obligations []protocol.KeyRevealAuthStatement, seen map[protocol.Hash]bool, enrollment protocol.SignaturePolicy) error {
+	if protocol.CommitResult(record.Header().Kind) != protocol.Normal {
 		return nil
 	}
 
@@ -116,7 +116,7 @@ func (keys PublicKeyDictionary) checkRecord(record *protocol.ReplayRecord, oblig
 			return errors.New("missing or ineligible dictionary key")
 		}
 		if !seen[id] {
-			if err := protocol.ValidatePublicKeyPreimage(protocol.NetworkInstanceID(record.BuildContext().NetworkInstanceID), key.Algorithm, id, key.PublicKey); err != nil {
+			if err := protocol.ValidatePublicKeyPreimage(protocol.NetworkInstanceID(record.Body().BuildContext().NetworkInstanceID), key.Algorithm, id, key.PublicKey); err != nil {
 				return err
 			}
 			seen[id] = true

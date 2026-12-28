@@ -52,7 +52,7 @@ func (v *History) PublicationAnchor(ctx context.Context, h uint64, plan common.H
 	if err != nil {
 		return nil, err
 	}
-	if r.BuildContext().PublicationPlan != plan {
+	if r.Public().Body().BuildContext().PublicationPlan != plan {
 		return nil, errors.New("mismatched UPDATE plan")
 	}
 	raw, err := v.image.ReadAnchorInput(v.cl, plan)

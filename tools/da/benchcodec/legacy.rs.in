@@ -1,3 +1,4 @@
+use metis_protocol::normal::ReplayInputs;
 use metis_da_blob::decode_segment;
 
 fn load_opening(_: B256) {}

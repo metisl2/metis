@@ -86,11 +86,11 @@ func TestRecoveredHistoryBoundary(t *testing.T) {
 	if _, _, err := s.node.ExportReplayPart(2, 0); !errors.Is(err, storage.ErrPublishedSourceMissing) {
 		t.Fatal("served incomplete UPDATE base", err)
 	}
-	record, err := s.node.Records().InstalledReplay(2)
+	record, err := s.node.Records().InstalledNativeReplay(2)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.node.TransitionWitness(ctx, &record); err == nil {
+	if _, err := s.node.TransitionWitness(ctx, new(record.Public())); err == nil {
 		t.Fatal("proof input accepted a missing native source")
 	}
 	next, err := native.node.ExportBundle(3)
@@ -129,7 +129,7 @@ func TestRecoveredHistoryBoundary(t *testing.T) {
 		t.Fatal("missing UPDATE hid the canonical replay record", err)
 	}
 	fetched, err := native.host.FetchReplayRecord(ctx, s.host.ID(), page.Record)
-	if err != nil || !record.EqualInputs(fetched) {
+	if err != nil || !record.Equal(*fetched) {
 		t.Fatal("independent replay record unavailable", err)
 	}
 	original, err := native.node.Records().InstalledRecord(2)
@@ -141,7 +141,7 @@ func TestRecoveredHistoryBoundary(t *testing.T) {
 		t.Fatal("native signer preimage unavailable", err)
 	}
 	signer := signed.SignerKeys[0]
-	ref := protocol.KeyRecord{Algorithm: signer.Algorithm, KeyID: signer.ID(protocol.NetworkInstanceID(record.Header.NetworkInstanceID))}
+	ref := protocol.KeyRecord{Algorithm: signer.Algorithm, KeyID: signer.ID(protocol.NetworkInstanceID(record.Public().Header().NetworkInstanceID))}
 	if _, err := incomplete.host.FetchPublicKeys(ctx, s.host.ID(), []protocol.KeyRecord{ref}); err == nil {
 		t.Fatal("unauthorized peer received a public key")
 	}
@@ -334,9 +334,9 @@ func TestSnapshotNativeSuffix(t *testing.T) {
 			check(err)
 			signed, err := protocol.DecodeRecord(bundle.Record)
 			check(err)
-			expected, err := signed.ReplayInputs()
+			expected, err := signed.NativeReplay()
 			check(err)
-			if !got.EqualInputs(&expected) || got.PublicOnly() {
+			if !got.Equal(expected) {
 				t.Fatal("native bytes", h)
 			}
 		}

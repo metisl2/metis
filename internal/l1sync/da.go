@@ -207,7 +207,7 @@ func (s *Sync) matchCandidate(ctx context.Context, c *daCandidate) (match, wait 
 	if err != nil {
 		return false, false, errors.Join(err, errors.New("missing installed Batch parent publication"))
 	}
-	match, err = m.MatchPublication(ctx, s.da.schedule, published, r.InstalledReplay)
+	match, err = m.MatchPublication(ctx, s.da.schedule, published, r.InstalledPublicReplay)
 	if match {
 		c.Tail = tail
 	}

@@ -29,6 +29,7 @@ type recordStore interface {
 func NewRecords(head protocol.Head, image *genesis.Image, base *protocol.Head, cl recordStore, anchorRoot common.Hash, headerByHash func(common.Hash) *types.Header) Records {
 	return Records{headerByHash, head, image, base, cl, anchorRoot}
 }
+
 func (r Records) Head() protocol.Head { return r.head }
 
 // HistoryBaseHeight is the snapshot height preceding local replay history.
@@ -87,19 +88,47 @@ func (n Records) InstalledRecord(height uint64) ([]byte, error) {
 	return storage.ReadSignedRecord(n.cl, height)
 }
 
-// InstalledReplay returns the canonical source inputs at a jointly installed height.
-func (n Records) InstalledReplay(height uint64) (protocol.ReplayRecord, error) {
-	if height == 0 || height > n.head.H || (n.historyBase != nil && height <= n.historyBase.H) {
-		return protocol.ReplayRecord{}, errors.New("height outside installed history")
+func (n Records) checkReplayHeight(height uint64) error {
+	if height == 0 || height > n.head.H || n.historyBase != nil && height <= n.historyBase.H {
+		return errors.New("height outside installed history")
 	}
-	replay, _, err := storage.LoadReplay(n.cl, height)
+	return nil
+}
+
+func (n Records) InstalledPublicReplay(height uint64) (protocol.PublicReplay, error) {
+	if err := n.checkReplayHeight(height); err != nil {
+		return protocol.PublicReplay{}, err
+	}
+	p, err := storage.LoadPublicReplay(n.cl, height)
 	if err != nil {
-		return protocol.ReplayRecord{}, err
+		return protocol.PublicReplay{}, err
 	}
-	if replay.Header.NetworkInstanceID != n.image.NetworkInstanceID() {
-		return protocol.ReplayRecord{}, errors.New("installed replay belongs to another network")
+	if p.Header().NetworkInstanceID != n.image.NetworkInstanceID() {
+		return protocol.PublicReplay{}, errors.New("installed replay belongs to another network")
 	}
-	return *replay, nil
+	return p, nil
+}
+
+func (n Records) InstalledReplay(height uint64) (storage.ReplayRow, error) {
+	if err := n.checkReplayHeight(height); err != nil {
+		return storage.ReplayRow{}, err
+	}
+	row, err := storage.LoadReplay(n.cl, height)
+	if err != nil {
+		return storage.ReplayRow{}, err
+	}
+	if row.Public().Header().NetworkInstanceID != n.image.NetworkInstanceID() {
+		return storage.ReplayRow{}, errors.New("installed replay belongs to another network")
+	}
+	return row, nil
+}
+
+func (n Records) InstalledNativeReplay(height uint64) (protocol.NativeReplay, error) {
+	row, err := n.InstalledReplay(height)
+	if err != nil {
+		return protocol.NativeReplay{}, err
+	}
+	return row.RequireNative()
 }
 
 func (n Records) SignedHeaderAt(height uint64) (protocol.SignedHeader, error) {
@@ -125,11 +154,11 @@ func (n Records) InstalledHeadAt(height uint64) (protocol.Head, error) {
 	if height == 0 {
 		return n.GenesisHead(), nil
 	}
-	replay, err := n.InstalledReplay(height)
+	replay, err := n.InstalledPublicReplay(height)
 	if err != nil {
 		return protocol.Head{}, err
 	}
-	return n.HeadAt(replay.Header)
+	return n.HeadAt(replay.Header())
 }
 
 // BlockIDAt returns the committed identity used to reconcile overlapping histories.

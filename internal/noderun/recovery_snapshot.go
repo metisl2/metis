@@ -201,11 +201,11 @@ func (s *service) restoreArchiveHeight(ctx context.Context, reader *archiveReade
 		if err := json.Unmarshal(bundle.Source, &source); err != nil {
 			return err
 		}
-		if err := n.StageReplayHistory(&source, r); err != nil {
+		if err := n.StageReplayHistory(&source, new(r.Public())); err != nil {
 			return err
 		}
 	}
-	if protocol.CommitResult(r.Header.Kind) == protocol.Normal {
+	if r.Public().Kind() == protocol.Normal {
 		keys, err := s.fetchRangeKeys(ctx, n.History(), []peer.ID{archive}, r)
 		if err != nil {
 			return archiveFetchError(ctx, archive, err)

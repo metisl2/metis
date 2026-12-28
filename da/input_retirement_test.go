@@ -18,12 +18,12 @@ import (
 func TestPreparedRetirementRequiresMatchingSidecar(t *testing.T) {
 	raw, heads := mixedRecords(t)
 	load := func(_ context.Context, h uint64) ([]byte, error) { return raw[h], nil }
-	installed := func(h uint64) (protocol.ReplayRecord, error) {
+	installed := func(h uint64) (protocol.NativeReplay, error) {
 		r, err := protocol.DecodeRecord(raw[h])
 		if err != nil {
-			return protocol.ReplayRecord{}, err
+			return protocol.NativeReplay{}, err
 		}
-		return r.ReplayInputs()
+		return r.NativeReplay()
 	}
 	for _, tc := range []struct {
 		name  string
@@ -110,10 +110,10 @@ func TestPreparedRetirementRequiresMatchingSidecar(t *testing.T) {
 	}
 }
 
-func releaseFixture(a *Archive, ctx context.Context, id common.Hash, target SettlementTarget, coverage RecoveryCoverage, installed ReplayReader) error {
+func releaseFixture(a *Archive, ctx context.Context, id common.Hash, target SettlementTarget, coverage RecoveryCoverage, installed InstalledNativeReader) error {
 	return a.ReleasePreparedInputs(ctx, id, target, installed, func(p Prepared, compare ComparePrepared) (RecoveryCoverage, error) {
 		for _, domain := range coverage.domains {
-			if err := compare(domain, p.Parent, installed); err != nil {
+			if err := compare(domain, p.Parent, func(h uint64) (protocol.PublicReplay, error) { f, err := installed(h); return f.Public(), err }); err != nil {
 				return RecoveryCoverage{}, err
 			}
 		}
@@ -149,14 +149,14 @@ func TestPreparedInvalidCustody(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	full := make(map[uint64]protocol.ReplayRecord)
+	full := make(map[uint64]protocol.NativeReplay)
 	for h := uint64(1); h <= 5; h++ {
 		r, err := protocol.DecodeRecord(raw[h])
 		check(err)
-		full[h], err = r.ReplayInputs()
+		full[h], err = r.NativeReplay()
 		check(err)
 	}
-	installed := func(h uint64) (protocol.ReplayRecord, error) { return full[h].PublicReplay() }
+	installed := func(h uint64) (protocol.NativeReplay, error) { return full[h], nil }
 	collect := func(owner SettlementTarget, end uint64) Prepared {
 		p, err := a.Collect(ctx, heads[0], owner, v1Schedule, CollectionPolicy{Opening: testda.PublishedOpening, Through: end, MaxWait: time.Minute}, func(_ context.Context, h uint64) ([]byte, error) { return raw[h], nil })
 		check(err)
@@ -175,7 +175,7 @@ func TestPreparedInvalidCustody(t *testing.T) {
 			t.Fatalf("pending originals from H%d, %d bytes: %v", from, n, err)
 		}
 	}
-	pending(3, len(full[3].OriginalInput)+len(full[5].OriginalInput))
+	pending(3, len(full[3].AppendOriginal(nil))+len(full[5].AppendOriginal(nil)))
 	coverage := RecoveryCoverage{manifests: SettledManifests{p.Manifest}, accepted: common.Hash{1}, domains: [2]string{"east", "west"}}
 	var served []byte
 	release := func(batch Prepared, owner SettlementTarget, mode string) error {
@@ -185,15 +185,16 @@ func TestPreparedInvalidCustody(t *testing.T) {
 		compared, read := map[string][]uint64{}, map[string][]uint64{}
 		audit := func(p Prepared, compare ComparePrepared) (RecoveryCoverage, error) {
 			for _, domain := range coverage.domains {
-				if err := compare(domain, p.Parent, func(h uint64) (protocol.ReplayRecord, error) {
+				if err := compare(domain, p.Parent, func(h uint64) (protocol.PublicReplay, error) {
 					compared[domain] = append(compared[domain], h)
-					r, err := installed(h)
+					f, err := installed(h)
+					r := f.Public()
 					if h == 3 && domain == "east" {
 						switch mode {
 						case "omit":
 							return r, errors.New("missing height")
 						case "alter":
-							r.Header.BodyRoot[0] ^= 1
+							r = full[5].Public()
 						}
 					}
 					return r, err
@@ -206,8 +207,8 @@ func TestPreparedInvalidCustody(t *testing.T) {
 		open := func(context.Context) (map[string]NativeReader, func() error, error) {
 			peers := map[string]NativeReader{}
 			for _, id := range []string{"left", "right"} {
-				peers[id] = func(_ context.Context, r protocol.ReplayRecord) (*protocol.ReplayRecord, error) {
-					h := r.Header.Height
+				peers[id] = func(_ context.Context, r protocol.PublicReplay) (*protocol.NativeReplay, error) {
+					h := r.Header().Height
 					read[id] = append(read[id], h)
 					f := full[h]
 					if id == "left" {
@@ -215,10 +216,12 @@ func TestPreparedInvalidCustody(t *testing.T) {
 						case "offline":
 							return nil, context.DeadlineExceeded
 						case "bit":
-							f.OriginalInput = bytes.Clone(f.OriginalInput)
-							f.OriginalInput[0] ^= 1
+							bad := f.AppendOriginal(nil)
+							bad[0] ^= 1
+							wrong, e := r.OpenNative(bad)
+							return &wrong, e
 						case "public":
-							return &r, nil
+							return nil, protocol.ErrMissingCandidate
 						case "split":
 							if h == 5 {
 								return nil, protocol.ErrMissingCandidate
@@ -253,7 +256,7 @@ func TestPreparedInvalidCustody(t *testing.T) {
 			}, nil
 		}
 		lastReads := 0
-		local := func(h uint64) (protocol.ReplayRecord, error) {
+		local := func(h uint64) (protocol.NativeReplay, error) {
 			if h == batch.Manifest.EndHeight {
 				lastReads++
 				// Two DA comparisons, then the last read under the write lock.
@@ -306,21 +309,21 @@ func TestPreparedInvalidCustody(t *testing.T) {
 		}
 		for _, h := range []uint64{3, 5} {
 			got, err := a.PreparedInput(p.ID, h, InvalidCandidateInput)
-			if err != nil || !bytes.Equal(got, full[h].OriginalInput) {
+			if err != nil || !bytes.Equal(got, full[h].AppendOriginal(nil)) {
 				t.Fatal(mode, h, err)
 			}
 		}
 	}
 	check(release(p, second, "read"))
-	if !bytes.Equal(served, full[3].OriginalInput) {
+	if !bytes.Equal(served, full[3].AppendOriginal(nil)) {
 		t.Fatal("concurrent private read lost the original")
 	}
-	pending(3, len(full[3].OriginalInput))
+	pending(3, len(full[3].AppendOriginal(nil)))
 	if _, err := a.PreparedInput(p.ID, 3, InvalidCandidateInput); !errors.Is(err, ErrPreparedInputReleased) {
 		t.Fatal(err)
 	}
 	got, err := a.PreparedInput(shorter.ID, 3, InvalidCandidateInput)
-	if err != nil || !bytes.Equal(got, full[3].OriginalInput) {
+	if err != nil || !bytes.Equal(got, full[3].AppendOriginal(nil)) {
 		t.Fatal("lost shared original", err)
 	}
 	stop := errors.New("compaction interrupted")

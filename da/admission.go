@@ -33,7 +33,7 @@ type batchStream struct {
 // Batch endpoints are unknown at admission. Retain the inputs to the two
 // folds without retaining the candidate or reparsing the signed history.
 type replayStep struct {
-	hash common.Hash
+	hash protocol.PublicRecordHash
 	auth protocol.ReplayObligations
 }
 
@@ -82,7 +82,7 @@ func (b *batchStream) admit(h uint64, raw []byte, schedule protocol.Schedule, re
 	if r.Header.ParentID != b.previous.parent.BlockID || r.Header.Height != h || c.Parent.Time != b.previous.parent.Time || first && c.Parent != b.previous.parent {
 		return nil, errors.New("source record does not extend installed history")
 	}
-	inputs, err := r.PublicReplay()
+	inputs, err := compactSource(r, b.previous)
 	if err != nil {
 		return nil, err
 	}
@@ -108,7 +108,7 @@ func (b *batchStream) admit(h uint64, raw []byte, schedule protocol.Schedule, re
 		}
 	}
 	size, anchorBytes, published := replayEntrySize(&inputs, b.published)
-	auth, err := compactObligations(&inputs, b.previous)
+	auth, err := inputs.Obligations()
 	if err != nil {
 		return nil, err
 	}
@@ -136,15 +136,7 @@ func (b *batchStream) admit(h uint64, raw []byte, schedule protocol.Schedule, re
 	if err != nil {
 		return nil, err
 	}
-	canonical, err := protocol.MarshalSSZ(&inputs)
-	if err != nil {
-		return nil, err
-	}
-	hash, err := protocol.ReplayRecordHash(h, canonical)
-	if err != nil {
-		return nil, err
-	}
-	in := &admission{published: published, compact: compact, expanded: size, added: added, keyBytes: sizeDelta, next: link, step: replayStep{hash, auth}, version: c.ProtocolVersion, time: c.ExecutionTime}
+	in := &admission{published: published, compact: compact, expanded: size, added: added, keyBytes: sizeDelta, next: link, step: replayStep{inputs.RecordHash(), auth}, version: c.ProtocolVersion, time: c.ExecutionTime}
 	if anchorBytes != 0 {
 		in.anchor, err = readAnchor(c.PublicationPlan, anchor)
 		if err != nil {

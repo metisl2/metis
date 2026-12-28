@@ -1,7 +1,6 @@
 package da
 
 import (
-	"bytes"
 	"context"
 	"encoding/binary"
 	"io/fs"
@@ -87,10 +86,10 @@ func TestPreparedCandidateResources(t *testing.T) {
 				check(err)
 				read := time.Since(start)
 				start = time.Now()
-				full, err := last.WithCandidate(original)
+				full, err := last.OpenNative(original)
 				check(err)
 				verify := time.Since(start)
-				if !last.PublicOnly() || len(last.OriginalInput) != 0 || !bytes.Equal(full.OriginalInput, r.OriginalInput) {
+				if last.Kind() != protocol.InvalidPayload || (last.TailLen() == 0) != (tc.predicate == 1) || !full.EqualOriginal(r.OriginalInput) {
 					t.Fatal("wrong projection or private object")
 				}
 				stream, err := Unpack(blobs, int(p.Manifest.EncodedLength))
@@ -124,7 +123,7 @@ func BenchmarkReplaySeparationPrepared(b *testing.B) {
 	if err != nil || p.Manifest.EndHeight != 5 {
 		b.Fatal(err)
 	}
-	var public [2]protocol.ReplayRecord
+	var public [2]protocol.PublicReplay
 	var expected [2][]byte
 	for i, h := range []uint64{3, 5} {
 		r, e := protocol.DecodeRecord(raw[h])
@@ -139,24 +138,24 @@ func BenchmarkReplaySeparationPrepared(b *testing.B) {
 	}
 	for _, mode := range []string{"cold", "warm"} {
 		b.Run(mode, func(b *testing.B) {
-			var got [2]protocol.ReplayRecord
+			var got [2]protocol.NativeReplay
 			for b.Loop() {
 				if mode == "cold" {
 					a.replayHashes.Remove(p.ID)
 				}
 				for i, r := range public {
-					input, e := a.PreparedInput(p.ID, r.Header.Height, InvalidCandidateInput)
+					input, e := a.PreparedInput(p.ID, r.Header().Height, InvalidCandidateInput)
 					if e != nil {
 						b.Fatal(e)
 					}
-					got[i], err = r.WithCandidate(input)
+					got[i], err = r.OpenNative(input)
 					if err != nil {
 						b.Fatal(err)
 					}
 				}
 			}
 			for i, f := range got {
-				if !bytes.Equal(f.OriginalInput, expected[i]) {
+				if !f.EqualOriginal(expected[i]) {
 					b.Fatal("wrong frozen original")
 				}
 			}

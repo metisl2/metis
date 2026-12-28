@@ -190,11 +190,11 @@ func TestRecoveredFinalityHalt(t *testing.T) {
 			}
 			// Incomplete ancestry cannot hide an independently authenticated
 			// contradiction. The read-only view reports it to the coordinator.
-			record, err := s.node.Records().InstalledReplay(tc.height)
+			record, err := s.node.Records().InstalledNativeReplay(tc.height)
 			if err != nil {
 				t.Fatal(err)
 			}
-			cursor, err := s.node.History().ArchiveCursorAt(ctx, record.BuildContext().Parent.H)
+			cursor, err := s.node.History().ArchiveCursorAt(ctx, record.Public().Body().BuildContext().Parent.H)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -220,7 +220,7 @@ func TestRecoveredFinalityHalt(t *testing.T) {
 			case "stage":
 				err = s.node.StageHistory(&fork)
 			case "replay":
-				err = s.node.StageReplayHistory(&fork, &record)
+				err = s.node.StageReplayHistory(&fork, new(record.Public()))
 			case "publish", "audit":
 				registered = reserveValidatorRoute(t, s, fixture)
 				path := filepath.Join(s.retention.SignatureArchives[0].Root, "native", "1.history.json")
@@ -607,7 +607,7 @@ func TestArchiveFinalityHalt(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		r, err := archive.node.Records().InstalledReplay(1)
+		r, err := archive.node.Records().InstalledNativeReplay(1)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -623,7 +623,7 @@ func TestArchiveFinalityHalt(t *testing.T) {
 				t.Fatal(err)
 			}
 			before := s.node.Head()
-			record, err := s.node.Records().InstalledReplay(1)
+			record, err := s.node.Records().InstalledNativeReplay(1)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -641,7 +641,7 @@ func TestArchiveFinalityHalt(t *testing.T) {
 			} else if err := s.node.StageHistory(&next); err != nil {
 				t.Fatal(err)
 			}
-			if err := s.node.ObserveReplayHistory(&record, &next); err == nil || s.node.Halted() {
+			if err := s.node.ObserveReplayHistory(new(record.Public()), &next); err == nil || s.node.Halted() {
 				t.Fatal("wrong Plan alone is not a conflict", err)
 			}
 			fork := fixtureHistory(t, fixture, "2.conflict.json")
@@ -654,7 +654,7 @@ func TestArchiveFinalityHalt(t *testing.T) {
 			if _, err := s.node.History().CheckReplayBundle(ctx, cursor, &record, storage.ReplayBundle{Source: raw}); !errors.Is(err, l1source.ErrFinalityConflict) || s.node.Halted() {
 				t.Fatal("download skipped a conflict with a current candidate", err)
 			}
-			checkSourceHalt(t, s, before, "", fork, s.node.ObserveReplayHistory(&record, &fork))
+			checkSourceHalt(t, s, before, "", fork, s.node.ObserveReplayHistory(new(record.Public()), &fork))
 		})
 	}
 }
@@ -728,7 +728,7 @@ type rangeTestInputs struct {
 }
 
 func (in rangeTestInputs) load(h uint64) (node.EvidenceHeight, error) {
-	r, err := in.records.InstalledReplay(h)
+	r, err := in.records.InstalledNativeReplay(h)
 	if err != nil {
 		return node.EvidenceHeight{}, err
 	}
@@ -781,7 +781,7 @@ func checkTentativeHalt(t *testing.T, s *service, before protocol.Head, cause er
 // must still be compared with the earlier native proofs before installation.
 type alternateReplayTip struct {
 	p2p.CanonicalReplaySource
-	tip protocol.ReplayRecord
+	tip protocol.NativeReplay
 	id  common.Hash
 }
 
@@ -792,17 +792,17 @@ func (v alternateReplayTip) Head() protocol.Head {
 }
 
 func (v alternateReplayTip) BlockIDAt(h uint64) (common.Hash, error) {
-	if h == v.tip.Header.Height {
+	if h == v.tip.Public().Header().Height {
 		return v.id, nil
 	}
 	return v.CanonicalReplaySource.BlockIDAt(h)
 }
 
-func (v alternateReplayTip) InstalledReplay(h uint64) (protocol.ReplayRecord, error) {
-	if h == v.tip.Header.Height {
+func (v alternateReplayTip) InstalledNativeReplay(h uint64) (protocol.NativeReplay, error) {
+	if h == v.tip.Public().Header().Height {
 		return v.tip, nil
 	}
-	return v.CanonicalReplaySource.InstalledReplay(h)
+	return v.CanonicalReplaySource.InstalledNativeReplay(h)
 }
 
 func TestTentativeCandidateConflict(t *testing.T) {
@@ -882,7 +882,7 @@ func TestTentativeCandidateConflict(t *testing.T) {
 			t.Fatal(err)
 		}
 		id := testda.RecommitRecord(t, record)
-		tip, err := record.ReplayInputs()
+		tip, err := record.NativeReplay()
 		if err != nil {
 			t.Fatal(err)
 		}

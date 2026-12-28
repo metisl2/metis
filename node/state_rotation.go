@@ -206,17 +206,17 @@ func (n *Node) verifyCheckpointHistory(ctx context.Context, base *installedBase)
 		if err != nil {
 			return fmt.Errorf("state checkpoint replay H%d: %w", h, err)
 		}
-		record := stored.record
-		if record.BuildContext().Parent != parent {
+		record := stored.row.Public()
+		if record.Body().BuildContext().Parent != parent {
 			return errors.New("state checkpoint replay parent mismatch")
 		}
-		if h == base.Head.H && record.Header != base.Header {
+		if h == base.Head.H && record.Header() != base.Header {
 			return errors.New("state checkpoint replay header mismatch")
 		}
 		if err := w.checkCheckpointInputs(stored, published); err != nil {
 			return err
 		}
-		head, err := records.HeadAt(record.Header)
+		head, err := records.HeadAt(record.Header())
 		if err != nil {
 			return err
 		}
@@ -226,8 +226,8 @@ func (n *Node) verifyCheckpointHistory(ctx context.Context, base *installedBase)
 				return errors.Join(err, errors.New("state checkpoint recovery range endpoint mismatch"))
 			}
 		}
-		if protocol.CommitResult(record.Header.Kind) == protocol.Normal {
-			applied, published = published, record.BuildContext().PublicationPlan
+		if protocol.CommitResult(record.Header().Kind) == protocol.Normal {
+			applied, published = published, record.Body().BuildContext().PublicationPlan
 		}
 		parent = head
 	}
@@ -240,27 +240,21 @@ func (n *Node) verifyCheckpointHistory(ctx context.Context, base *installedBase)
 // The local state checkpoint authenticates the last header. Independently
 // open each surviving replay payload and its exact source commitment.
 func (n *workingState) checkCheckpointInputs(stored installedReplay, published common.Hash) error {
-	if err := storage.CheckInstalledReplay(n.cl, stored.record); err != nil {
+	if err := storage.CheckInstalledReplay(n.cl, stored.row.Public()); err != nil {
 		return err
 	}
-	if stored.record.PublicOnly() {
-		if !stored.penalties.Covers(n.image, stored.record) {
-			return protocol.ErrMissingCandidate
-		}
-		if err := stored.record.CheckInvalidProjection(protocol.MinTransactions); err != nil {
-			return err
-		}
-	} else if _, err := stored.record.CheckPayload(); err != nil {
-		return err
+	p := stored.row.Public()
+	if _, ok := stored.row.Native(); !ok && !stored.penalties.Covers(n.image, &p) {
+		return protocol.ErrMissingCandidate
 	}
 	if err := stored.checkSourceInput(n.image, n.cl, published); err != nil {
 		return err
 	}
 	// Only an authenticated recovery interval can replace native History.
 	// The retained link alone proves neither ancestry nor the UPDATE target.
-	if update, _ := stored.record.Publication(published); update && !stored.recovered {
-		if err := n.validateUpdateHistory(stored.record.BuildContext(), published, nil); err != nil {
-			return fmt.Errorf("state checkpoint native UPDATE H%d: %w", stored.record.Header.Height, err)
+	if update, _ := stored.row.Public().Publication(published); update && !stored.recovered {
+		if err := n.validateUpdateHistory(stored.row.Public().Body().BuildContext(), published, nil); err != nil {
+			return fmt.Errorf("state checkpoint native UPDATE H%d: %w", stored.row.Public().Header().Height, err)
 		}
 	}
 	return nil

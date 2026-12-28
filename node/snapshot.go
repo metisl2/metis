@@ -44,7 +44,7 @@ func collectSnapshotSources(s *chainsnapshot.Base, n *History, through uint64, s
 		s.Sources = append(s.Sources, n.historyBase.Sources...)
 	}
 	for h := first; h <= through; h++ {
-		record, err := n.Records().InstalledReplay(h)
+		record, err := n.Records().InstalledPublicReplay(h)
 		if err != nil {
 			return err
 		}
@@ -241,8 +241,8 @@ func (n *History) InstalledResultHeader(height uint64) (protocol.ResultHeader, e
 	if n.historyBase != nil && n.historyBase.Head.H == height {
 		return n.historyBase.Header, nil
 	}
-	replay, err := n.Records().InstalledReplay(height)
-	return replay.Header, err
+	replay, err := n.Records().InstalledPublicReplay(height)
+	return replay.Header(), err
 }
 
 // SnapshotHead is the originally imported anchor, which bounds raw history.

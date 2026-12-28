@@ -140,20 +140,20 @@ func reopenRecord(t *testing.T, root string, h uint64) *protocol.Record {
 func checkReopenedHeight(t *testing.T, n *Node, root, name string, h uint64) {
 	t.Helper()
 	r := reopenRecord(t, root, h)
-	want, err := r.ReplayInputs()
+	want, err := r.NativeReplay()
 	if err != nil {
 		t.Fatal(err)
 	}
-	p, err := want.PublicSSZ()
+	p, err := want.Public().MarshalSSZ()
 	if err != nil {
 		t.Fatal(err)
 	}
 	got, err := n.Records().InstalledReplay(h)
 	missing := h == 5 && name != "producer" || h == 3 && name == "both"
-	if err != nil || got.PublicOnly() != missing || !got.EqualPublic(&want) || !missing && !want.EqualInputs(&got) {
+	if f, ok := got.Native(); err != nil || ok == missing || !got.Public().Equal(want.Public()) || ok && !want.Equal(f) {
 		t.Fatal(name, h, "opened materials", err)
 	}
-	digest, err := protocol.ReplayRecordHash(h, p)
+	digest, err := protocol.HashPublicRecord(h, p)
 	if err != nil {
 		t.Fatal(err)
 	}

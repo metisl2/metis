@@ -163,7 +163,7 @@ func TestReplayHistoryOverlap(t *testing.T) {
 		if err := input.CheckIdentity(uint64(i + 1)); err != nil {
 			t.Fatal(err)
 		}
-		if (i == 1 || i == 2) && protocol.CommitResult(input.Header.Kind) == protocol.Normal {
+		if (i == 1 || i == 2) && protocol.CommitResult(input.Header().Kind) == protocol.Normal {
 			t.Fatal("missing CL-only UPDATE")
 		}
 	}

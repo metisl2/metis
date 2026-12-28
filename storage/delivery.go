@@ -256,9 +256,8 @@ func ReadCircuitJudgment(db ethdb.KeyValueReader, height, round uint64) (protoco
 
 // CheckAbsence binds Direct evidence to the exact signed responsibility.
 // A local empty receipt cannot bypass a retained Direct service start.
-func (obs DeliveryObservation) CheckAbsence(db ethdb.KeyValueReader, r *protocol.ReplayRecord, recovery protocol.DeliveryRecovery, end uint64) error {
-	auction, _ := r.Auction()
-	key := deliveryKey(r.BuildContext().Height, obs.Round)
+func (obs DeliveryObservation) CheckAbsence(db ethdb.KeyValueReader, auction protocol.AuctionBuild, recovery protocol.DeliveryRecovery, end uint64) error {
+	key := deliveryKey(auction.Open.Height, obs.Round)
 	raw, err := readOptional(db, append([]byte(circuitStartPrefix), key...))
 	if err != nil {
 		return err
@@ -269,7 +268,7 @@ func (obs DeliveryObservation) CheckAbsence(db ethdb.KeyValueReader, r *protocol
 		}
 		return nil
 	}
-	facts, err := ReadCircuitJudgment(db, r.BuildContext().Height, obs.Round)
+	facts, err := ReadCircuitJudgment(db, auction.Open.Height, obs.Round)
 	if err != nil {
 		return err
 	}
@@ -330,9 +329,9 @@ func RecordCircuitExchange(db ethdb.KeyValueStore, height, round uint64, window 
 
 // A closed recovery round supersedes its interrupted exchanges. For the final
 // round a durable receipt (or reused prepared delivery) must close the circuit.
-func stageCircuitDuties(db ethdb.KeyValueStore, batch ethdb.Batch, r *protocol.ReplayRecord) error {
-	auction, _ := r.Auction()
-	h := r.BuildContext().Height
+func stageCircuitDuties(db ethdb.KeyValueStore, batch ethdb.Batch, body protocol.ResultBody, kind protocol.CommitResult) error {
+	auction, _ := body.Auction()
+	h := body.BuildContext().Height
 	selection, err := auction.Selection.SelectionID()
 	if err != nil {
 		return err
@@ -340,7 +339,7 @@ func stageCircuitDuties(db ethdb.KeyValueStore, batch ethdb.Batch, r *protocol.R
 	for _, namespace := range []string{circuitStartPrefix, circuitJudgmentPrefix, circuitTransmissionPrefix} {
 		prefix := append([]byte(namespace), deliveryPrefix(h)...)
 		if err := visitRetiredRows(db, batch, prefix, func(k, v []byte) error {
-			return checkRetiredCircuit(db, r, selection, namespace, k[len(prefix):], v, batch != nil)
+			return checkRetiredCircuit(db, body, kind, selection, namespace, k[len(prefix):], v, batch != nil)
 		}); err != nil {
 			return err
 		}
@@ -348,9 +347,9 @@ func stageCircuitDuties(db ethdb.KeyValueStore, batch ethdb.Batch, r *protocol.R
 	return nil
 }
 
-func checkRetiredCircuit(db ethdb.KeyValueStore, r *protocol.ReplayRecord, selection common.Hash, namespace string, suffix, v []byte, retiring bool) error {
-	auction, _ := r.Auction()
-	h := r.BuildContext().Height
+func checkRetiredCircuit(db ethdb.KeyValueStore, body protocol.ResultBody, kind protocol.CommitResult, selection common.Hash, namespace string, suffix, v []byte, retiring bool) error {
+	auction, _ := body.Auction()
+	h := body.BuildContext().Height
 	if len(suffix) < 8 {
 		return errors.New("invalid circuit journal")
 	}
@@ -375,7 +374,7 @@ func checkRetiredCircuit(db ethdb.KeyValueStore, r *protocol.ReplayRecord, selec
 			return err
 		}
 		prepared, err := HasPreparedDelivery(db, h)
-		if err != nil || !prepared || protocol.CommitResult(r.Header.Kind) == protocol.NoReveal {
+		if err != nil || !prepared || kind == protocol.NoReveal {
 			return errors.Join(err, errors.New("unclosed final delivery circuit"))
 		}
 		return nil

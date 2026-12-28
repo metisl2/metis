@@ -19,128 +19,191 @@ type storedSignatures struct {
 	Sidecar    protocol.SignatureSidecar
 }
 
-// LoadReplay reads one canonical height independently of its available evidence.
-// The caller compares the context to the authenticated parent and network.
-func LoadReplay(db ethdb.KeyValueReader, height uint64) (*protocol.ReplayRecord, common.Hash, error) {
+// ReplayRow describes availability in one read view. Only an explicit
+// missing marker can produce a row without a native record.
+type ReplayRow struct {
+	native     *protocol.NativeReplay
+	publicOnly *protocol.PublicReplay
+}
+
+func (r ReplayRow) Public() protocol.PublicReplay {
+	if r.native != nil {
+		return r.native.Public()
+	}
+	if r.publicOnly != nil {
+		return *r.publicOnly
+	}
+	return protocol.PublicReplay{}
+}
+
+func (r ReplayRow) Native() (protocol.NativeReplay, bool) {
+	if r.native == nil {
+		return protocol.NativeReplay{}, false
+	}
+	return *r.native, true
+}
+
+func (r ReplayRow) RequireNative() (protocol.NativeReplay, error) {
+	if r.native != nil {
+		return *r.native, nil
+	}
+	if r.publicOnly != nil {
+		return protocol.NativeReplay{}, protocol.ErrMissingCandidate
+	}
+	return protocol.NativeReplay{}, errors.New("uninitialized replay row")
+}
+
+func LoadPublicReplay(db ethdb.KeyValueReader, height uint64) (protocol.PublicReplay, error) {
 	raw, err := db.Get(ReplayKey(height))
 	if err != nil {
-		return nil, common.Hash{}, err
+		return protocol.PublicReplay{}, err
 	}
-	hash, err := protocol.ReplayRecordHash(height, raw)
+	p, err := protocol.DecodePublicReplay(raw)
 	if err != nil {
-		return nil, common.Hash{}, err
+		return protocol.PublicReplay{}, err
 	}
-	var replay protocol.ReplayRecord
-	if err := replay.UnmarshalPublicSSZ(raw); err != nil {
-		return nil, common.Hash{}, err
+	if err = p.CheckIdentity(height); err != nil {
+		return protocol.PublicReplay{}, err
 	}
-	if err := replay.CheckIdentity(height); err != nil {
-		return nil, common.Hash{}, err
+	return p, nil
+}
+
+func LoadReplay(db ethdb.KeyValueReader, height uint64) (ReplayRow, error) {
+	p, err := LoadPublicReplay(db, height)
+	if err != nil {
+		return ReplayRow{}, err
 	}
-	if replay.PublicOnly() {
+	var original []byte
+	if p.Kind() == protocol.InvalidPayload {
 		missing, err := db.Has(MissingCandidateKey(height))
 		if err != nil {
-			return nil, common.Hash{}, err
+			return ReplayRow{}, err
 		}
-		if !missing {
-			original, err := db.Get(InvalidCandidateKey(height))
-			if err != nil {
-				return nil, common.Hash{}, err
-			}
-			replay, err = replay.WithCandidate(original)
-			if err != nil {
-				return nil, common.Hash{}, err
-			}
+		if missing {
+			return ReplayRow{publicOnly: &p}, nil
+		}
+		original, err = db.Get(InvalidCandidateKey(height))
+		if err != nil {
+			return ReplayRow{}, err
+		}
+		if len(original) == 0 {
+			return ReplayRow{}, errors.New("empty installed invalid candidate")
 		}
 	}
-	return &replay, hash, nil
+	// KeyValueReader does not grant exclusive ownership of Get results.
+	f, err := p.OpenNative(original)
+	if err != nil {
+		return ReplayRow{}, err
+	}
+	return ReplayRow{native: &f}, nil
+}
+
+func LoadNativeReplay(db ethdb.KeyValueReader, height uint64) (protocol.NativeReplay, error) {
+	row, err := LoadReplay(db, height)
+	if err != nil {
+		return protocol.NativeReplay{}, err
+	}
+	return row.RequireNative()
 }
 
 // CheckInstalledReplay authenticates a loaded body and header against the
 // committed BlockID. The caller supplies its trusted network and parent.
-func CheckInstalledReplay(db ethdb.KeyValueReader, r *protocol.ReplayRecord) error {
-	body, err := r.BodyRoot()
-	if err != nil || body != r.Header.BodyRoot {
+func CheckInstalledReplay(db ethdb.KeyValueReader, r protocol.PublicReplay) error {
+	h := r.Header()
+	body, err := r.Body().BodyRoot()
+	if err != nil || body != h.BodyRoot {
 		return errors.Join(err, errors.New("installed replay body root mismatch"))
 	}
-	header, err := protocol.HashTreeRoot(&r.Header)
+	header, err := protocol.HashTreeRoot(&h)
 	if err != nil {
 		return err
 	}
 	id := protocol.DeriveBlockID(protocol.HeaderRoot(header))
-	commit, err := db.Get(CommitKey(r.Header.Height))
+	commit, err := db.Get(CommitKey(h.Height))
 	if err != nil || !bytes.Equal(commit, id[:]) {
 		return errors.Join(err, errors.New("installed replay header differs from commit"))
 	}
 	return nil
 }
 
-func storeCanonicalReplay(rows ethdb.KeyValueWriter, replay *protocol.ReplayRecord) (common.Hash, error) {
-	height := replay.Header.Height
-	if err := replay.CheckIdentity(height); err != nil {
-		return common.Hash{}, err
+func storePublic(rows ethdb.KeyValueWriter, p protocol.PublicReplay) error {
+	if p.Kind() == 0 {
+		return errors.New("empty replay")
 	}
-	raw, err := replay.PublicSSZ()
-	if err != nil {
-		return common.Hash{}, err
-	}
-	hash, err := protocol.ReplayRecordHash(height, raw)
-	if err != nil {
-		return common.Hash{}, err
-	}
-	if replay.PublicOnly() {
-		if err := rows.Put(MissingCandidateKey(height), []byte{1}); err != nil {
-			return common.Hash{}, err
-		}
-	} else if protocol.CommitResult(replay.Header.Kind) == protocol.InvalidPayload {
-		if err := rows.Put(InvalidCandidateKey(height), replay.OriginalInput); err != nil {
-			return common.Hash{}, err
-		}
-		if err := rows.Delete(MissingCandidateKey(height)); err != nil {
-			return common.Hash{}, err
-		}
-	}
-	if err = rows.Put(ReplayKey(height), raw); err != nil {
-		return common.Hash{}, err
-	}
-	return hash, nil
-}
-
-// StoreRangeReplay binds a canonical record to its verified range certificate or proof.
-func StoreRangeReplay(rows ethdb.KeyValueWriter, replay *protocol.ReplayRecord, key []byte, id common.Hash) error {
-	hash, err := storeCanonicalReplay(rows, replay)
+	raw, err := p.MarshalSSZ()
 	if err != nil {
 		return err
 	}
+	return rows.Put(ReplayKey(p.Header().Height), raw)
+}
+
+// StorePublicPenalty stages a new, independently authorized Accepted
+// penalty. It must never be used to replace an installed native record.
+func StorePublicPenalty(rows ethdb.KeyValueWriter, p protocol.PublicReplay) error {
+	if p.Kind() != protocol.InvalidPayload {
+		return errors.New("expected public penalty")
+	}
+	if err := storePublic(rows, p); err != nil {
+		return err
+	}
+	h := p.Header().Height
+	if err := rows.Put(MissingCandidateKey(h), []byte{1}); err != nil {
+		return err
+	}
+	hash := p.RecordHash()
+	return rows.Put(AuthenticatedReplayKey(h), hash[:])
+}
+
+func storeNative(rows ethdb.KeyValueWriter, f protocol.NativeReplay) error {
+	p := f.Public()
+	if err := storePublic(rows, p); err != nil {
+		return err
+	}
+	if p.Kind() != protocol.InvalidPayload {
+		return nil
+	}
+	h := p.Header().Height
+	if err := rows.Put(InvalidCandidateKey(h), f.AppendOriginal(nil)); err != nil {
+		return err
+	}
+	return rows.Delete(MissingCandidateKey(h))
+}
+
+// StoreRangeReplay binds the new suffix to its verified range proof.
+func StoreRangeReplay(rows ethdb.KeyValueWriter, f protocol.NativeReplay, key []byte, id common.Hash) error {
+	if err := storeNative(rows, f); err != nil {
+		return err
+	}
+	hash := f.Public().RecordHash()
 	return rows.Put(key, append(id.Bytes(), hash[:]...))
 }
 
-// StoreReplay stages a verified native record and its openings, or the identity
-// of an unsigned Accepted record. The caller commits the entire archive batch.
-func StoreReplay(rows ethdb.KeyValueWriter, replay *protocol.ReplayRecord, signed *protocol.Record) error {
-	height := replay.Header.Height
-	hash, err := storeCanonicalReplay(rows, replay)
-	if err != nil {
+// StoreNativeReplay stages signed history or the public identity of a
+// complete unsigned Accepted record in the caller's archive batch.
+func StoreNativeReplay(rows ethdb.KeyValueWriter, f protocol.NativeReplay, signed *protocol.Record) error {
+	if signed != nil && !f.Matches(signed) {
+		return errors.New("signed history differs from replay record")
+	}
+	if err := storeNative(rows, f); err != nil {
 		return err
 	}
+	replay := f.Public()
+	height, hash := replay.Header().Height, replay.RecordHash()
 	if signed == nil {
 		return rows.Put(AuthenticatedReplayKey(height), hash[:])
-	}
-	inputs, err := signed.ReplayInputs()
-	if err != nil || !inputs.EqualInputs(replay) {
-		return errors.New("signed history differs from replay record")
 	}
 	auth, err := replay.Obligations()
 	if err != nil {
 		return err
 	}
-	if len(signed.SignerKeys) != len(auth.Roles()) {
+	roles := auth.Roles()
+	if len(signed.SignerKeys) != len(roles) {
 		return errors.New("missing historical signer keys")
 	}
-	network := protocol.NetworkInstanceID(replay.BuildContext().NetworkInstanceID)
+	network := protocol.NetworkInstanceID(replay.Body().BuildContext().NetworkInstanceID)
 	witness := storedSignatures{Algorithms: make([]uint16, len(signed.SignerKeys)), Sidecar: protocol.SignatureSidecar{RecordHash: hash, Signatures: signed.RawSignatures()}}
 	for i, key := range signed.SignerKeys {
-		if key.ID(network) != auth.Roles()[i].KeyID {
+		if key.ID(network) != roles[i].KeyID {
 			return errors.New("historical signer key differs from replay obligation")
 		}
 		witness.Algorithms[i] = key.Algorithm
@@ -148,7 +211,7 @@ func StoreReplay(rows ethdb.KeyValueWriter, replay *protocol.ReplayRecord, signe
 	if err := checkRevealOpenings(auth.Reveals(), signed.KeyRevealWitnesses); err != nil {
 		return err
 	}
-	if protocol.CommitResult(replay.Header.Kind) == protocol.Normal {
+	if replay.Kind() == protocol.Normal {
 		// Every NORMAL reveal, even a business rejection, has a valid opening.
 		for _, sidecar := range signed.KeyRevealWitnesses {
 			if err := rows.Put(publicKeyKey(network, sidecar.Reveal.KeyID), sidecar.PublicKey); err != nil {
@@ -181,8 +244,8 @@ func checkRevealOpenings(auth []protocol.KeyRevealAuthStatement, openings []prot
 	return nil
 }
 
-func loadSignatures(db ethdb.KeyValueReader, replay *protocol.ReplayRecord, hash common.Hash) (*storedSignatures, error) {
-	height := replay.Header.Height
+func loadSignatures(db ethdb.KeyValueReader, replay protocol.PublicReplay) (*storedSignatures, error) {
+	height := replay.Header().Height
 	sidecar, err := readOptional(db, SignatureSidecarKey(height))
 	if err != nil {
 		return nil, err
@@ -194,43 +257,47 @@ func loadSignatures(db ethdb.KeyValueReader, replay *protocol.ReplayRecord, hash
 	if err := protocol.UnmarshalSSZ(&witness, sidecar); err != nil {
 		return nil, err
 	}
-	if hash != witness.Sidecar.RecordHash {
+	if replay.RecordHash() != witness.Sidecar.RecordHash {
 		return nil, errors.New("signature sidecar differs from replay record")
 	}
-	if len(witness.Sidecar.Signatures) != replay.SignatureCount() || len(witness.Algorithms) != replay.SignatureCount() {
+	if len(witness.Sidecar.Signatures) != replay.Body().SignatureCount() || len(witness.Algorithms) != replay.Body().SignatureCount() {
 		return nil, errors.New("incomplete stored native signatures")
 	}
 	return &witness, nil
 }
 
 func ReadSignedHeader(db ethdb.KeyValueReader, height uint64) (protocol.SignedHeader, error) {
-	replay, hash, err := LoadReplay(db, height)
+	replay, err := LoadPublicReplay(db, height)
 	if err != nil {
 		return protocol.SignedHeader{}, err
 	}
-	witness, err := loadSignatures(db, replay, hash)
+	witness, err := loadSignatures(db, replay)
 	if err != nil {
 		return protocol.SignedHeader{}, err
 	}
 	signatures := witness.Sidecar.Signatures
-	return protocol.SignedHeader{Header: replay.Header, Signature: signatures[len(signatures)-1]}, nil
+	return protocol.SignedHeader{Header: replay.Header(), Signature: signatures[len(signatures)-1]}, nil
 }
 
 func ReadSignedRecord(db ethdb.KeyValueReader, height uint64) ([]byte, error) {
-	replay, hash, err := LoadReplay(db, height)
+	row, err := LoadReplay(db, height)
 	if err != nil {
 		return nil, err
 	}
-	record, err := LoadSignedRecord(db, replay, hash)
+	record, err := LoadSignedRecord(db, row)
 	if err != nil {
 		return nil, err
 	}
 	return protocol.MarshalSSZ(record)
 }
 
-// LoadSignedRecord resolves native material for the unmodified pair from
+// LoadSignedRecord resolves native material for a row from
 // LoadReplay. The caller independently verifies signatures and role authority.
-func LoadSignedRecord(db ethdb.KeyValueReader, replay *protocol.ReplayRecord, hash common.Hash) (_ *protocol.Record, err error) {
+func LoadSignedRecord(db ethdb.KeyValueReader, row ReplayRow) (_ *protocol.Record, err error) {
+	replay := row.Public()
+	if replay.Kind() == 0 {
+		return nil, errors.New("uninitialized replay row")
+	}
 	// Independent archives can supply a complete signed representation when
 	// any retained opening is unavailable. Database failures must propagate.
 	defer func() {
@@ -238,7 +305,11 @@ func LoadSignedRecord(db ethdb.KeyValueReader, replay *protocol.ReplayRecord, ha
 			err = errors.Join(ErrSignedRecordUnavailable, err)
 		}
 	}()
-	witness, err := loadSignatures(db, replay, hash)
+	witness, err := loadSignatures(db, replay)
+	if err != nil {
+		return nil, err
+	}
+	native, err := row.RequireNative()
 	if err != nil {
 		return nil, err
 	}
@@ -246,9 +317,10 @@ func LoadSignedRecord(db ethdb.KeyValueReader, replay *protocol.ReplayRecord, ha
 	if err != nil {
 		return nil, err
 	}
-	network := protocol.NetworkInstanceID(replay.BuildContext().NetworkInstanceID)
-	keys := make([]protocol.SigningKey, len(auth.Roles()))
-	for i, role := range auth.Roles() {
+	network := protocol.NetworkInstanceID(replay.Body().BuildContext().NetworkInstanceID)
+	roles := auth.Roles()
+	keys := make([]protocol.SigningKey, len(roles))
+	for i, role := range roles {
 		algorithm := witness.Algorithms[i]
 		key, err := readPublicKey(db, network, algorithm, role.KeyID)
 		if err != nil {
@@ -256,7 +328,7 @@ func LoadSignedRecord(db ethdb.KeyValueReader, replay *protocol.ReplayRecord, ha
 		}
 		keys[i] = protocol.SigningKey{Algorithm: algorithm, PublicKey: key}
 	}
-	if protocol.CommitResult(replay.Header.Kind) == protocol.Normal {
+	if replay.Kind() == protocol.Normal {
 		if len(witness.Sidecar.KeyRevealWitnesses) != 0 {
 			return nil, errors.New("unexpected inline NORMAL reveal witnesses")
 		}
@@ -277,5 +349,5 @@ func LoadSignedRecord(db ethdb.KeyValueReader, replay *protocol.ReplayRecord, ha
 	} else if err := checkRevealOpenings(auth.Reveals(), witness.Sidecar.KeyRevealWitnesses); err != nil {
 		return nil, err
 	}
-	return replay.WithWitnesses(witness.Sidecar.Signatures, keys, witness.Sidecar.KeyRevealWitnesses)
+	return native.WithWitnesses(witness.Sidecar.Signatures, keys, witness.Sidecar.KeyRevealWitnesses)
 }

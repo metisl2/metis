@@ -65,7 +65,7 @@ func SignedBatch(ctx context.Context, out io.Writer, img *genesis.Image, dir, hi
 	return err
 }
 
-func installRecords(ctx context.Context, n *metisnode.Node, history, signed string, m da.BatchManifest, records []protocol.ReplayRecord, verified io.Writer) error {
+func installRecords(ctx context.Context, n *metisnode.Node, history, signed string, m da.BatchManifest, records []protocol.PublicReplay, verified io.Writer) error {
 	if base, ok := n.SnapshotHead(); ok && m.StartHeight <= base.H {
 		return fmt.Errorf("%w: batch requires replay at or before snapshot base H%d", ErrCandidate, base.H)
 	}
@@ -80,9 +80,9 @@ func installRecords(ctx context.Context, n *metisnode.Node, history, signed stri
 	output := json.NewEncoder(verified)
 	for i := range records {
 		h := m.StartHeight + uint64(i)
-		raw, err := readSignedReplay(disk, h, records[i])
+		raw, err := readSignedReplay(disk, h)
 		if err == nil {
-			err = importSignedReplay(ctx, n, history, disk, raw, &records[i])
+			err = importSignedReplay(ctx, n, history, disk, h, raw, &records[i])
 		}
 		if err != nil {
 			var ioErr *os.PathError
@@ -106,52 +106,76 @@ func installRecords(ctx context.Context, n *metisnode.Node, history, signed stri
 	return nil
 }
 
-func importSignedReplay(ctx context.Context, n *metisnode.Node, history string, disk *os.Root, raw []byte, input *protocol.ReplayRecord) error {
-	h := input.Header.Height
-	if h <= n.Head().H {
-		// Preserve the native signed conflict check even when the accompanying
-		// source is missing. An overlap never stages a new active candidate.
+func importSignedReplay(ctx context.Context, n *metisnode.Node, history string, disk *os.Root, h uint64, raw []byte, expected *protocol.PublicReplay) error {
+	record, err := protocol.DecodeRecord(raw)
+	if err != nil {
+		return err
+	}
+	if record.Header.Height != h {
+		if expected != nil {
+			return errors.New("signed record differs from published replay inputs")
+		}
+		return fmt.Errorf("archive returned height %d for %d", record.Header.Height, h)
+	}
+	overlap := h <= n.Head().H
+	if overlap {
+		// Authenticate a competing header before checking its body or asking
+		// for History. Never stage a new candidate for an installed height.
 		if err := n.Import(ctx, raw); err != nil {
 			return err
 		}
-		src, err := settled.ReadHistory(history, h)
-		if err != nil {
-			return err
-		}
-		if protocol.CommitResult(input.Header.Kind) == protocol.InvalidPayload {
-			installed, err := n.Records().InstalledReplay(h)
-			if err != nil {
-				return err
-			}
-			if installed.PublicOnly() {
-				witness, err := disk.ReadFile(fmt.Sprintf("%d.witness.rlp", h))
-				if err != nil && !errors.Is(err, os.ErrNotExist) {
-					return fmt.Errorf("native penalty witness H%d: %w", h, err)
-				}
-				b := storage.ReplayBundle{Record: raw, Witness: witness}
-				if src != nil {
-					b.Source, err = json.Marshal(src)
-					if err != nil {
-						return err
-					}
-				}
-				_, _, err = n.VerifyInstalledPenalty(ctx, h, b)
-				return err
-			}
-		}
-		return n.ObserveReplayHistory(input, src)
+	}
+	input, err := record.PublicReplay()
+	if err != nil {
+		return err
+	}
+	if expected != nil && !input.Equal(*expected) {
+		return errors.New("signed record differs from published replay inputs")
+	}
+	if overlap {
+		return checkSignedOverlap(ctx, n, history, disk, raw, input)
 	}
 	src, err := settled.ReadHistory(history, h)
 	if err != nil {
 		return err
 	}
-	if err := n.StageReplayHistory(src, input); err != nil {
+	if err := n.StageReplayHistory(src, &input); err != nil {
 		return err
 	}
 	return n.Import(ctx, raw)
 }
 
-func readSignedReplay(disk *os.Root, height uint64, expected protocol.ReplayRecord) ([]byte, error) {
+func checkSignedOverlap(ctx context.Context, n *metisnode.Node, history string, disk *os.Root, raw []byte, input protocol.PublicReplay) error {
+	h := input.Header().Height
+	src, err := settled.ReadHistory(history, h)
+	if err != nil {
+		return err
+	}
+	if input.Kind() == protocol.InvalidPayload {
+		installed, err := n.Records().InstalledReplay(h)
+		if err != nil {
+			return err
+		}
+		if _, ok := installed.Native(); !ok {
+			witness, err := disk.ReadFile(fmt.Sprintf("%d.witness.rlp", h))
+			if err != nil && !errors.Is(err, os.ErrNotExist) {
+				return fmt.Errorf("native penalty witness H%d: %w", h, err)
+			}
+			b := storage.ReplayBundle{Record: raw, Witness: witness}
+			if src != nil {
+				b.Source, err = json.Marshal(src)
+				if err != nil {
+					return err
+				}
+			}
+			_, _, err = n.VerifyInstalledPenalty(ctx, h, b)
+			return err
+		}
+	}
+	return n.ObserveReplayHistory(&input, src)
+}
+
+func readSignedReplay(disk *os.Root, height uint64) ([]byte, error) {
 	file, err := disk.Open(fmt.Sprintf("%d.ssz", height))
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, fmt.Errorf("SIGNATURE_AUTH_PENDING: missing signed height %d", height)
@@ -163,21 +187,10 @@ func readSignedReplay(disk *os.Root, height uint64, expected protocol.ReplayReco
 	if err := errors.Join(err, file.Close()); err != nil {
 		return nil, err
 	}
-	record, err := protocol.DecodeRecord(raw)
-	if err != nil {
-		return nil, err
-	}
-	inputs, err := record.ReplayInputs()
-	if err != nil {
-		return nil, err
-	}
-	if !inputs.EqualPublic(&expected) {
-		return nil, errors.New("signed record differs from published replay inputs")
-	}
 	return raw, nil
 }
 
-func readBatch(path string, m da.BatchManifest, schedule protocol.Schedule, published common.Hash) ([]protocol.ReplayRecord, error) {
+func readBatch(path string, m da.BatchManifest, schedule protocol.Schedule, published common.Hash) ([]protocol.PublicReplay, error) {
 	count := m.BlobCount()
 	if count == 0 {
 		return nil, errors.New("invalid blob count")

@@ -83,7 +83,7 @@ func TestFinalizedSignaturePrune(t *testing.T) {
 	export := func() []byte {
 		t.Helper()
 		view := n.History()
-		input, err := view.Records().InstalledReplay(head.H)
+		input, err := view.Records().InstalledNativeReplay(head.H)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -165,7 +165,7 @@ func TestFinalizedSignaturePrune(t *testing.T) {
 		if err != nil {
 			t.Fatal("signer lost authenticated inputs", err)
 		}
-		if got, err := protocol.MarshalSSZ(&replay); err != nil || !bytes.Equal(got, wantReplay) {
+		if got, err := replay.MarshalSSZ(); err != nil || !bytes.Equal(got, wantReplay) {
 			t.Fatal("changed authenticated replay at pruned height", err)
 		}
 		if !bytes.Equal(export(), wantRow) {
@@ -387,7 +387,7 @@ func checkPrunedKeyRevealPenalty(t *testing.T, n *Node, steps []requestStep, ref
 			}
 			var opening []byte
 			load := func(h uint64) (EvidenceHeight, error) {
-				r, err := n.Records().InstalledReplay(h)
+				r, err := n.Records().InstalledNativeReplay(h)
 				if err != nil {
 					return EvidenceHeight{}, err
 				}
@@ -496,7 +496,7 @@ func checkOfflineSignaturePrune(t *testing.T, network, src, fixture string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	replay, err := signed.ReplayInputs()
+	replay, err := signed.NativeReplay()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -504,7 +504,7 @@ func checkOfflineSignaturePrune(t *testing.T, network, src, fixture string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := n.StageReplayHistory(&history, &replay); err != nil {
+	if err := n.StageReplayHistory(&history, new(replay.Public())); err != nil {
 		t.Fatal(err)
 	}
 	if err := n.ApplyAcceptedReplay(t.Context(), &replay); err != nil {
@@ -596,7 +596,7 @@ func checkOfflineSignaturePrune(t *testing.T, network, src, fixture string) {
 		}
 	}
 	if fixture == "" {
-		if _, err := n.authenticatedReplay(1, true); err == nil || !strings.Contains(err.Error(), "unsigned replay missing finalized publication") {
+		if _, err := n.authenticatedReplay(1); err == nil || !strings.Contains(err.Error(), "unsigned replay missing finalized publication") {
 			t.Fatal("bare replay marker passed offline authentication", err)
 		}
 		rejectPrune()
@@ -604,7 +604,7 @@ func checkOfflineSignaturePrune(t *testing.T, network, src, fixture string) {
 	}
 	check := func() {
 		t.Helper()
-		if got, err := n.authenticatedReplay(1, true); err != nil || !got.EqualInputs(&replay) {
+		if got, err := n.authenticatedReplay(1); err != nil || !got.Equal(replay.Public()) {
 			t.Fatal("lost offline replay", err)
 		}
 		if _, err := n.signingReplay(2); err != nil {

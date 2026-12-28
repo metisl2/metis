@@ -415,7 +415,11 @@ func (f *requestHistory) replayPredeployFork() {
 			t.Fatal(err)
 		}
 		for i := range inputs {
-			if err = n.ApplyAcceptedReplay(t.Context(), &inputs[i]); err != nil {
+			full, e := inputs[i].OpenNative(nil)
+			if e != nil {
+				t.Fatal(e)
+			}
+			if err = n.ApplyAcceptedReplay(t.Context(), &full); err != nil {
 				t.Fatal(err)
 			}
 			want, err := f.n.Records().InstalledHeadAt(n.Head().H)
