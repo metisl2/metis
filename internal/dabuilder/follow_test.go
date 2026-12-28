@@ -1016,6 +1016,72 @@ func TestBacklogAdmissionAfterIdleWait(t *testing.T) {
 	check(t, b.refresh(ctx))
 	page, e := live.Selected(ctx, start)
 	check(t, e)
+	// H1 is already durable in this collection when the H2 read changes
+	// capacity. Backlog blocks only a new Batch, disk pressure blocks H2.
+	firstOpening, e := testda.PublishedOpening(ctx, heads[0])
+	check(t, e)
+	for _, reason := range []string{"backlog", "disk", "unavailable"} {
+		t.Run("second record/"+reason, func(t *testing.T) {
+			archive, err := da.OpenArchive(t.TempDir(), false)
+			check(t, err)
+			defer func() { _ = archive.Close() }()
+			live.Progress(page.Cursor)
+			limits := &Capacity{MinFreeBytes: 1, MaxPendingBatches: 1, live: live, dir: t.TempDir()}
+			readSecond := false
+			handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var h int
+				switch r.URL.Path {
+				case "/committed/0":
+					_ = json.NewEncoder(w).Encode(struct {
+						Head    protocol.Head
+						Opening genesis.PublishedOpening
+					}{heads[0], firstOpening})
+					return
+				case "/committed/1":
+					h = 1
+				case "/committed/2":
+					h = 2
+					readSecond = true
+					switch reason {
+					case "backlog":
+						live.Progress(preparedapi.Cursor{})
+					case "disk":
+						limits.MinFreeBytes = ^uint64(0)
+					case "unavailable":
+						check(t, os.Remove(limits.dir))
+					}
+				default:
+					w.WriteHeader(http.StatusNotFound)
+					return
+				}
+				_ = json.NewEncoder(w).Encode(struct {
+					Head            protocol.Head
+					Record          []byte
+					ExecutionHeader *types.Header
+				}{heads[h], [][]byte{nil, raw1, raw2}[h], &el})
+			})
+			prior := http.DefaultClient
+			http.DefaultClient = &http.Client{Transport: committedTransport{handler}}
+			defer func() { http.DefaultClient = prior }()
+			src := commitSource{capacity: limits, url: "http://committed.test", schedule: v1Schedule}
+			const duration = time.Second
+			check(t, collectWhileCurrent(ctx, archive, src, duration, heads[0], target, heads[0], b.probe))
+			list, err := archive.List(0)
+			check(t, err)
+			if !readSecond || len(list.IDs) != 1 {
+				t.Fatal("did not read H2 and seal exactly one batch", readSecond, list)
+			}
+			p, err := archive.Get(list.IDs[0])
+			check(t, err)
+			want := uint64(1)
+			if reason == "backlog" {
+				want = 2
+			}
+			if p.Manifest.EndHeight != want || limits.paused != (reason != "backlog") || p.FinalizationStartedAt.Before(p.CollectionStartedAt.Add(duration)) {
+				t.Fatalf("sealed H%d, want H%d at the original deadline, disk paused=%t", p.Manifest.EndHeight, want, limits.paused)
+			}
+		})
+	}
 	opening, e := testda.PublishedOpening(ctx, heads[1])
 	check(t, e)
 	for _, tc := range []struct{ reason, during string }{

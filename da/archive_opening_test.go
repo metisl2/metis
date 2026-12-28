@@ -68,7 +68,7 @@ func TestCollectionPublishedInputs(t *testing.T) {
 					capacityErr = paused
 					return material(ctx, h, plan)
 				}
-				p.CheckStart = func() error { return capacityErr }
+				p.CheckCapacity = func(context.Context, bool) error { return capacityErr }
 			}
 			if _, err := a.Collect(t.Context(), head, target, v1Schedule, p, load); err == nil {
 				t.Fatal("accepted invalid first input")

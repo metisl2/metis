@@ -23,9 +23,10 @@ type CollectionPolicy struct {
 	Through  uint64
 	MaxWait  time.Duration
 	Compress bool
-	// CheckStart checks capacity before requesting the opening and again
-	// before persisting the first record. Resumes and repairs skip it.
-	CheckStart func() error
+	// CheckCapacity runs before fetching the opening and at admission of
+	// every new record. Only the first record needs backlog capacity.
+	// Later calls may wait for disk space until the original deadline.
+	CheckCapacity func(ctx context.Context, first bool) error
 	// InstalledHead checks a frozen tail independently of signature retention.
 	// A zero Head means the source has not reached the height yet.
 	InstalledHead func(context.Context, uint64) (protocol.Head, error)
@@ -281,11 +282,6 @@ func (active collection) expired() bool {
 
 func (active *collection) accept(a *Archive, h uint64, raw, anchor []byte, policy CollectionPolicy) error {
 	if active.First.IsZero() {
-		if policy.CheckStart != nil {
-			if err := policy.CheckStart(); err != nil {
-				return err
-			}
-		}
 		active.First = time.Now()
 		active.Deadline = active.First.Add(policy.MaxWait)
 	}
@@ -321,8 +317,8 @@ func (active *collection) accept(a *Archive, h uint64, raw, anchor []byte, polic
 func (active *collection) prepare(ctx context.Context, a *Archive, batch *batchStream, h uint64, raw []byte, schedule protocol.Schedule, policy CollectionPolicy) (*admission, error) {
 	recorded := h <= active.End
 	first := len(batch.steps) == 0
-	if first && !recorded && policy.CheckStart != nil {
-		if err := policy.CheckStart(); err != nil {
+	if first && !recorded && policy.CheckCapacity != nil {
+		if err := policy.CheckCapacity(ctx, true); err != nil {
 			return nil, err
 		}
 	}
@@ -365,11 +361,16 @@ func (active *collection) prepare(ctx context.Context, a *Archive, batch *batchS
 			return nil, fmt.Errorf("invalid Published opening: %w", err)
 		}
 	}
+	if !recorded && policy.CheckCapacity != nil {
+		if err := policy.CheckCapacity(ctx, first); err != nil {
+			return nil, err
+		}
+	}
 	return encoded, nil
 }
 
-// A single deadline bounds the signed read and required UPDATE.
-// Only the collection timer can turn a timeout into a local seal.
+// A single deadline bounds the signed read, required UPDATE and capacity
+// wait. Only the collection timer can turn a timeout into a local seal.
 func (active *collection) next(ctx context.Context, a *Archive, batch *batchStream, h uint64, schedule protocol.Schedule, policy CollectionPolicy, load func(context.Context, uint64) ([]byte, error)) ([]byte, *admission, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err

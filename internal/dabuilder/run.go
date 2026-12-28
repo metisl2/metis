@@ -554,11 +554,26 @@ func collectWhileCurrent(ctx context.Context, a *da.Archive, src commitSource, d
 	// Waiting for a record, opening or UPDATE reserves no capacity. Avoid
 	// requesting more material when already paused, then recheck at admission.
 	paused := errors.New("collection paused")
-	policy.CheckStart = func() error {
-		if src.capacity != nil && !src.capacity.canStart() {
-			return paused
+	policy.CheckCapacity = func(request context.Context, first bool) error {
+		if src.capacity == nil {
+			return context.Cause(request)
 		}
-		return context.Cause(collecting)
+		if first {
+			if !src.capacity.canStart() {
+				return paused
+			}
+		} else {
+			// Backlog cannot displace an existing collection. Keep the
+			// fetched record out of the encoder until space is available.
+			for !src.capacity.space() {
+				select {
+				case <-request.Done():
+					return context.Cause(request)
+				case <-time.After(readRetryInterval):
+				}
+			}
+		}
+		return context.Cause(request)
 	}
 	_, err := a.Collect(collecting, head, target, src.schedule, policy, load)
 	stop(nil)

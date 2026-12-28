@@ -682,7 +682,12 @@ func TestPreparedCoverageAndBlockedSource(t *testing.T) {
 	}
 	// A full backlog prevents a new Batch, but this one can still add H2.
 	policy.MaxWait = time.Hour
-	policy.CheckStart = func() error { return errors.New("no capacity for new work") }
+	policy.CheckCapacity = func(_ context.Context, first bool) error {
+		if first {
+			return errors.New("no capacity for new work")
+		}
+		return nil
+	}
 	_, err = a.Collect(t.Context(), heads[0], target, v1Schedule, policy, func(ctx context.Context, h uint64) ([]byte, error) {
 		if deadline, ok := ctx.Deadline(); !ok || !deadline.Equal(firstRecord.Deadline) {
 			t.Fatal("lost the original collection deadline")
@@ -784,7 +789,7 @@ func TestFrozenRepairWhileCollecting(t *testing.T) {
 	if err = a.db.Delete(binary.BigEndian.AppendUint32(objectKey('b', first.ID), 0)); err != nil {
 		t.Fatal(err)
 	}
-	policy.CheckStart = func() error { return errors.New("no capacity for new work") }
+	policy.CheckCapacity = func(context.Context, bool) error { return errors.New("no capacity for new work") }
 	// A frozen retry can wait indefinitely for the source, including its
 	// first tail probe. H3 must already be safe before that wait begins.
 	blocked := errors.New("source unavailable")
