@@ -102,6 +102,23 @@ func TestReplayHistoryOverlap(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Run("different public tail at the same block", func(t *testing.T) {
+		penalty := inputs[4]
+		wire, err := penalty.MarshalSSZ()
+		if err != nil || penalty.Kind() != protocol.InvalidPayload {
+			t.Fatal("missing H5 penalty", err)
+		}
+		// The public carrier cannot establish which reveals the absent
+		// original actually contained. Only the installed row can match it.
+		other, err := protocol.DecodePublicReplay(append(wire, make([]byte, protocol.KeyRevealCommitmentBytes)...))
+		if err != nil || other.Header() != penalty.Header() || other.Equal(penalty) {
+			t.Fatal("expected two public projections of the same header", err)
+		}
+		err = settled.Apply(t.Context(), n, "", &da.ReplayEntry{PublicReplay: other}, nil, pub.AcceptedID)
+		if _, conflict := errors.AsType[*settled.Conflict](err); conflict || err == nil || err.Error() != "installed record differs from accepted replay inputs" || n.Halted() || n.Head() != before {
+			t.Fatal("different tail is not a conflicting block", err)
+		}
+	})
 	if err := installRecords(t.Context(), empty, "", archive, manifest, inputs, io.Discard); !errors.Is(err, ErrCandidate) || empty.Head().H != 0 {
 		t.Fatalf("signed Batch accepted update preimages alone: %v", err)
 	}

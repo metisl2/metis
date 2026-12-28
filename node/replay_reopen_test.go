@@ -36,6 +36,7 @@ func TestReplayReopen(t *testing.T) {
 		}
 	}
 	t.Log("network", img.NetworkInstanceID(), "head", head)
+	outboxes := make(map[uint64]protocol.OutboxCheckpoint)
 	for pass := range 2 {
 		checkResultJournal(t, root, journal)
 		v := validatorSigner(t, journal, 1)
@@ -60,7 +61,12 @@ func TestReplayReopen(t *testing.T) {
 				t.Fatal(name, "offline signer eligibility", err)
 			}
 			for h := uint64(1); h <= head.H; h++ {
-				checkReopenedHeight(t, n, root, name, h)
+				box := checkReopenedHeight(t, n, root, name, h)
+				if pass == 0 && name == "producer" {
+					outboxes[h] = box
+				} else if box != outboxes[h] {
+					t.Fatalf("pass %d %s H%d Outbox %v differs from producer %v", pass, name, h, box, outboxes[h])
+				}
 			}
 			check(n.Close())
 			t.Logf("pass %d %s H1-H5 verified", pass, name)
@@ -137,7 +143,7 @@ func reopenRecord(t *testing.T, root string, h uint64) *protocol.Record {
 	return r
 }
 
-func checkReopenedHeight(t *testing.T, n *Node, root, name string, h uint64) {
+func checkReopenedHeight(t *testing.T, n *Node, root, name string, h uint64) protocol.OutboxCheckpoint {
 	t.Helper()
 	r := reopenRecord(t, root, h)
 	want, err := r.NativeReplay()
@@ -213,4 +219,5 @@ func checkReopenedHeight(t *testing.T, n *Node, root, name string, h uint64) {
 		t.Fatal(err)
 	}
 	t.Logf("%s H%d first=%d P=%x head=%v outbox=%v", name, h, first, digest, height, box)
+	return box
 }

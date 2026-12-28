@@ -15,6 +15,7 @@ import (
 	"github.com/ethereum/go-ethereum/crypto"
 
 	"github.com/metisl2/metis/internal/jsonfile"
+	"github.com/metisl2/metis/internal/testda"
 	"github.com/metisl2/metis/protocol"
 )
 
@@ -218,6 +219,14 @@ func TestInstalledSignatureJournal(t *testing.T) {
 	changed.Open.PublicationPlan[0] ^= 1
 	if _, err := changed.PublicReplay(); err == nil {
 		t.Fatal("accepted uncommitted publication plan")
+	}
+	testda.RecommitRecord(t, changed)
+	history.records[1], err = changed.PublicReplay()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := derive(); err == nil || err.Error() != "journal differs from installed history" {
+		t.Fatal("recommitted H2 must disagree with the installed endpoint", err)
 	}
 	history.records[1] = history.records[0]
 	if _, err := derive(); err == nil {

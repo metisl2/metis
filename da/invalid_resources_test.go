@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/crypto/kzg4844"
 	"github.com/ethereum/go-ethereum/ethdb"
 
@@ -154,6 +155,15 @@ func frozenPenalties(t testing.TB) (*Archive, Prepared, [2]protocol.PublicReplay
 
 func TestPreparedNativeReplayReads(t *testing.T) {
 	a, p, public, expected := frozenPenalties(t)
+	objects := make(map[uint64]string)
+	for _, input := range public {
+		h := input.Header().Height
+		ref, err := a.db.Get(proverInputRef(p.ID, h, InvalidCandidateInput))
+		if err != nil || len(ref) != common.HashLength {
+			t.Fatal("missing candidate reference", h, err)
+		}
+		objects[h] = string(objectKey('o', common.Hash(ref)))
+	}
 	d := preparedReads{a.db, make(map[string]int)}
 	a.db = d
 	a.replayHashes.Remove(p.ID)
@@ -179,6 +189,9 @@ func TestPreparedNativeReplayReads(t *testing.T) {
 			} // The first requested record also authenticates its Manifest slot.
 			got := d.reads[string(proverInputRef(p.ID, h, ReplayInput))]
 			orig := d.reads[string(proverInputRef(p.ID, h, InvalidCandidateInput))]
+			if key, ok := objects[h]; ok && d.reads[key] != private {
+				t.Fatalf("cold=%v H%d original object reads=%d want %d", cold, h, d.reads[key], private)
+			}
 			if got != pub || orig != private {
 				t.Fatalf("cold=%v H%d replay=%d want %d original=%d want %d", cold, h, got, pub, orig, private)
 			}
@@ -192,7 +205,7 @@ func TestPreparedNativeReplayReads(t *testing.T) {
 		t.Fatal(err)
 	}
 	clear(d.reads)
-	if _, err := a.PreparedNativeReplay(p.ID, changed); !errors.Is(err, errUnusableArtifact) || d.reads[string(proverInputRef(p.ID, 3, InvalidCandidateInput))] != 0 {
+	if _, err := a.PreparedNativeReplay(p.ID, changed); !errors.Is(err, errUnusableArtifact) || d.reads[string(proverInputRef(p.ID, 3, InvalidCandidateInput))] != 0 || d.reads[objects[3]] != 0 {
 		t.Fatal("unbound private read", err)
 	}
 }

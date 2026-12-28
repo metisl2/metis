@@ -2,6 +2,7 @@ package p2p
 
 import (
 	"bytes"
+	"strings"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -107,6 +108,20 @@ func TestReplayAvailabilityMaterials(t *testing.T) {
 		t.Fatal(err)
 	}
 	check(false)
+	publicHash := f.Public().RecordHash()
+	i := bytes.Index(sidecar, publicHash[:])
+	if i < 0 || bytes.Count(sidecar, publicHash[:]) != 1 {
+		t.Fatal("missing or ambiguous public binding")
+	}
+	sidecar[i] ^= 1
+	if err = db.Put(key, sidecar); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := view.InstalledRecord(h); err == nil || !strings.Contains(err.Error(), "signature sidecar differs from replay record") {
+		t.Fatal("incorrect public binding", err)
+	}
+	check(false)
+	sidecar[i] ^= 1
 	sidecar[0] ^= 1
 	if err = db.Put(key, sidecar); err != nil {
 		t.Fatal(err)
@@ -137,6 +152,14 @@ func TestReplayAvailabilityPenaltyGap(t *testing.T) {
 	page, err := q.page(view)
 	if err != nil || page.HasRawSignatures || page.Record.Height != h || db.gets[string(storage.ReplayKey(h))] != 1 || db.gets[string(key)] != 1 {
 		t.Fatal("unsigned native discovery", page, err, db.gets)
+	}
+	encoded, err := f.MarshalSSZ()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := protocol.HashNativeRecord(h, encoded)
+	if err != nil || want == protocol.NativeRecordHash(f.Public().RecordHash()) || page.Record.RecordHash != want {
+		t.Fatal("discovery must identify the complete penalty", err)
 	}
 	if err := db.Put(key, []byte{1}); err != nil {
 		t.Fatal(err)
