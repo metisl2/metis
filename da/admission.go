@@ -82,11 +82,9 @@ func (b *batchStream) admit(h uint64, raw []byte, schedule protocol.Schedule, re
 	if r.Header.ParentID != b.previous.parent.BlockID || r.Header.Height != h || c.Parent.Time != b.previous.parent.Time || first && c.Parent != b.previous.parent {
 		return nil, errors.New("source record does not extend installed history")
 	}
-	inputs, err := compactSource(r, b.previous)
-	if err != nil {
-		return nil, err
-	}
-	if err := validateReplayContext(&inputs); err != nil {
+	// A scheduled successor can have different compact encoding rules.
+	// Check its declaration before applying the current batch's rules.
+	if err := checkReplayTime(c, r.Header); err != nil {
 		return nil, err
 	}
 	if schedule.VersionAt(c.ExecutionTime) != c.ProtocolVersion {
@@ -99,7 +97,18 @@ func (b *batchStream) admit(h uint64, raw []byte, schedule protocol.Schedule, re
 	} else if r.Header.NetworkInstanceID != b.previous.network {
 		return nil, errors.New("source network changed during collection")
 	} else if c.ProtocolVersion != b.version {
+		if err := b.previous.check(c); err != nil {
+			return nil, err
+		}
+		root, err := r.BodyRoot()
+		if err != nil || c.Height != h || root != r.Header.BodyRoot {
+			return nil, errors.Join(err, errors.New("inconsistent source version boundary"))
+		}
 		return nil, nil
+	}
+	inputs, err := compactSource(r, b.previous)
+	if err != nil {
+		return nil, err
 	}
 	if first && opening != nil {
 		b.published, err = opening()

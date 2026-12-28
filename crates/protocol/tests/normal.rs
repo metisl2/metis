@@ -22,12 +22,7 @@ fn replay_candidate_limits() {
     let outcomes = [1_048_575, 1_048_576, 8_388_608, 8_388_609].map(|limit| {
         let mut body = record.body.clone();
         body.context.max_candidate_bytes = limit;
-        let id = body.auction().unwrap().open(&body.context).auction_id();
-        let auction = body.auction_mut().unwrap();
-        auction.bid.auction_id = id.0;
-        auction.bid.payload = payload_commitment(id, auction.descriptor, &[]).0;
-        auction.selection.auction_id = id.0;
-        auction.selection.winning_bid = auction.bid.id();
+        replay::rebind_auction(&mut body);
         let mut header = record.header.clone();
         header.body_root = body.root();
         let raw = replay::wire(&header, &body, record.original());

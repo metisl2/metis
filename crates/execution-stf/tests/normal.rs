@@ -12,19 +12,9 @@ fn open_edited(f: &ReplayFields, tail: &[u8]) -> Result<NativeReplay> {
         .map_err(|e| anyhow::anyhow!("{e:?}"))
 }
 fn rebind(mut fields: ReplayFields, original: &[u8]) -> Result<NativeReplay> {
-    use metis_protocol::payload::{ObjectDescriptor, payload_commitment};
-    let id = fields
-        .body
-        .auction()
-        .unwrap()
-        .open(&fields.body.context)
-        .auction_id();
-    let a = fields.body.auction_mut().unwrap();
-    a.descriptor = ObjectDescriptor::new(1, 1, original);
-    a.bid.auction_id = id.0;
-    a.bid.payload = payload_commitment(id, a.descriptor, &[]).0;
-    a.selection.auction_id = id.0;
-    a.selection.winning_bid = a.bid.id();
+    fields.body.auction_mut().unwrap().descriptor =
+        metis_protocol::payload::ObjectDescriptor::new(1, 1, original);
+    fixture_replay::rebind_auction(&mut fields.body);
     fields.header.body_root = fields.body.root();
     open_edited(&fields, original)
 }

@@ -1313,26 +1313,15 @@ fn backlog_ranges_bind_five_signed_records() -> anyhow::Result<()> {
                 };
                 changed.body.context.protocol_version.0 = 2;
                 assert_ne!(changed.body.root(), changed.header.body_root);
+                fixture_replay::rebind_auction(&mut changed.body);
                 changed.header.body_root = changed.body.root();
                 let mut tail = vec![];
                 signed.public().append_tail(&mut tail);
-                let schedule = metis_protocol::ReplaySchedule::client(
-                    signed.header.network_instance_id.into(),
-                );
-                assert_eq!(
-                    changed
-                        .verify_scheduled_time(schedule)
-                        .unwrap_err()
-                        .to_string(),
-                    "invalid execution time or protocol version"
-                );
                 let raw = fixture_replay::wire(&changed.header, &changed.body, &tail);
-                assert!(
-                    <PublicReplay as ssz::Decode>::from_ssz_bytes(&raw)
-                        .and_then(|p| replay
-                            .push_replay(&p)
-                            .map_err(|e| ssz::DecodeError::BytesInvalid(e.to_string())))
-                        .is_err()
+                let wrong_version = <PublicReplay as ssz::Decode>::from_ssz_bytes(&raw).unwrap();
+                assert_eq!(
+                    replay.push_replay(&wrong_version).unwrap_err().to_string(),
+                    "invalid execution time or protocol version"
                 );
                 let mut forged = signed.header.clone();
                 forged.execution_time += 1;

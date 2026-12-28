@@ -14,3 +14,14 @@ pub fn wire(header: &Header, body: &ResultBody, tail: &[u8]) -> Vec<u8> {
     enc.finalize();
     bytes
 }
+
+/// Rebuild the commitments of a fixture after changing its auction context.
+pub fn rebind_auction(body: &mut ResultBody) {
+    let id = body.auction().unwrap().open(&body.context).auction_id();
+    let auction = body.auction_mut().unwrap();
+    auction.bid.auction_id = id.0;
+    auction.bid.payload =
+        metis_protocol::payload::payload_commitment(id, auction.descriptor, &[]).0;
+    auction.selection.auction_id = id.0;
+    auction.selection.winning_bid = auction.bid.id();
+}

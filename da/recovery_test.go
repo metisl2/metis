@@ -435,6 +435,7 @@ func TestCollectionSourceBoundary(t *testing.T) {
 	}
 
 	r.Open.ProtocolVersion++
+	r.Open.Pacing++ // The next version need not use the V1 compact encoding.
 	testda.RecommitRecord(t, r)
 	raw[2], err = protocol.MarshalSSZ(r)
 	if err != nil {
