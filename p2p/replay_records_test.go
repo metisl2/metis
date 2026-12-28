@@ -207,3 +207,27 @@ func TestSignatureProofChunkFailover(t *testing.T) {
 		t.Fatal("did not resume the same proof at the missing chunk", err)
 	}
 }
+
+func BenchmarkReplaySeparationPage(b *testing.B) {
+	raw, err := os.ReadFile("../spec/testvectors/normal.ssz")
+	if err != nil {
+		b.Fatal(err)
+	}
+	r, err := protocol.DecodeRecord(raw)
+	if err != nil {
+		b.Fatal(err)
+	}
+	f, err := r.ReplayInputs()
+	if err != nil {
+		b.Fatal(err)
+	}
+	view := replayFixture{input: f, last: common.Hash{1}}
+	req := AvailabilityRequest{Height: r.Header.Height}
+	var page AvailabilityPage
+	for b.Loop() {
+		page, err = req.page(view)
+	}
+	if err != nil || page.HasRawSignatures || page.Record.Height != req.Height {
+		b.Fatal(err)
+	}
+}

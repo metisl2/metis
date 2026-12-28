@@ -111,3 +111,55 @@ func TestPreparedCandidateResources(t *testing.T) {
 		}
 	}
 }
+
+// Measure a two-penalty export with the Manifest cache empty or already warm.
+func BenchmarkReplaySeparationPrepared(b *testing.B) {
+	raw, heads := mixedRecords(b)
+	a, err := OpenArchive(b.TempDir(), false)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer func() { _ = a.Close() }()
+	p, err := a.Collect(b.Context(), heads[0], SettlementTarget{}, v1Schedule, CollectionPolicy{Opening: testda.PublishedOpening, Through: 5, MaxWait: time.Minute}, func(_ context.Context, h uint64) ([]byte, error) { return raw[h], nil })
+	if err != nil || p.Manifest.EndHeight != 5 {
+		b.Fatal(err)
+	}
+	var public [2]protocol.ReplayRecord
+	var expected [2][]byte
+	for i, h := range []uint64{3, 5} {
+		r, e := protocol.DecodeRecord(raw[h])
+		if e != nil {
+			b.Fatal(e)
+		}
+		expected[i] = r.OriginalInput
+		public[i], e = r.PublicReplay()
+		if e != nil {
+			b.Fatal(e)
+		}
+	}
+	for _, mode := range []string{"cold", "warm"} {
+		b.Run(mode, func(b *testing.B) {
+			var got [2]protocol.ReplayRecord
+			for b.Loop() {
+				if mode == "cold" {
+					a.replayHashes.Remove(p.ID)
+				}
+				for i, r := range public {
+					input, e := a.PreparedInput(p.ID, r.Header.Height, InvalidCandidateInput)
+					if e != nil {
+						b.Fatal(e)
+					}
+					got[i], err = r.WithCandidate(input)
+					if err != nil {
+						b.Fatal(err)
+					}
+				}
+			}
+			for i, f := range got {
+				if !bytes.Equal(f.OriginalInput, expected[i]) {
+					b.Fatal("wrong frozen original")
+				}
+			}
+		})
+	}
+}

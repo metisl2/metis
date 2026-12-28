@@ -242,3 +242,35 @@ func TestCanonicalHistoryStorage(t *testing.T) {
 		})
 	}
 }
+
+func BenchmarkReplaySeparationStorage(b *testing.B) {
+	for _, tc := range []struct {
+		name  string
+		index int
+	}{{"TestMaximumEvidenceRecord", 3}, {"TestInvalidTransactionReveal", 1}, {"TestConsecutiveKeyRotations", 1}} {
+		b.Run(tc.name, func(b *testing.B) {
+			raw := testarchive.Records(b, "../spec/testvectors/requests/"+tc.name+".json")[tc.index]
+			r, err := protocol.DecodeRecord(raw)
+			if err != nil {
+				b.Fatal(err)
+			}
+			f, err := r.ReplayInputs()
+			if err != nil {
+				b.Fatal(err)
+			}
+			db := rawdb.NewMemoryDatabase()
+			defer func() { _ = db.Close() }()
+			if err := StoreReplay(db, &f, nil); err != nil {
+				b.Fatal(err)
+			}
+			b.SetBytes(int64(len(r.OriginalInput)))
+			var got *protocol.ReplayRecord
+			for b.Loop() {
+				got, _, err = LoadReplay(db, r.Header.Height)
+			}
+			if err != nil || !f.EqualInputs(got) {
+				b.Fatal(err)
+			}
+		})
+	}
+}

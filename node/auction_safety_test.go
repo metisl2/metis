@@ -464,6 +464,49 @@ func TestSignedHistoryHalt(t *testing.T) {
 	if err = n.Import(t.Context(), a); err != nil {
 		t.Fatal("unauthenticated conflict blocked history", err)
 	}
+	t.Run("conflict before delivery validation", func(t *testing.T) {
+		dir := t.TempDir()
+		observer := installed(t, dir, img)
+		defer func() { _ = observer.Close() }()
+		if err := observer.Import(t.Context(), a); err != nil {
+			t.Fatal(err)
+		}
+		mismatch, err := protocol.DecodeRecord(b)
+		if err != nil || len(mismatch.OriginalInput) == 0 {
+			t.Fatal("missing delivery", err)
+		}
+		mismatch.OriginalInput[0] ^= 1
+		raw, err := mismatch.MarshalSSZ()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = protocol.DecodeRecord(raw); err != nil {
+			t.Fatal("structural decode", err)
+		}
+		mismatch.Signature[0] ^= 1
+		bad, err := mismatch.MarshalSSZ()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = observer.Import(t.Context(), bad); !errors.Is(err, consensus.ErrInvalidSignedHeader) || observer.Halted() {
+			t.Fatal("unauthenticated conflict", err)
+		}
+		if err = observer.Import(t.Context(), raw); !errors.Is(err, consensus.ErrSafetyHalt) {
+			t.Fatal("lost authenticated header", err)
+		}
+		if err = observer.Close(); err != nil {
+			t.Fatal(err)
+		}
+		reopened, err := OpenNode(dir, img)
+		if err != nil {
+			t.Fatal(err)
+		}
+		observer = reopened
+		saved, err := storage.ReadConflictEvidence(observer.cl)
+		if err != nil || !observer.Halted() || observer.Head() != n.Head() || !bytes.Equal(saved, raw) {
+			t.Fatal("lost evidence on restart", err)
+		}
+	})
 	// A distinct parent still shares the same network and height responsibility.
 	r.Header.ParentID[0] ^= 1
 	d, err := protocol.SigningDigest(protocol.ResultSigning, &r.Header)
@@ -479,9 +522,20 @@ func TestSignedHistoryHalt(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if _, err := protocol.DecodeRecord(b); err != nil {
+		t.Fatal("conflict must remain structurally decodable", err)
+	}
+	checkEvidence := func() {
+		t.Helper()
+		data, err := storage.ReadConflictEvidence(n.cl)
+		if err != nil || !bytes.Equal(data, b) || !n.Halted() {
+			t.Fatal("lost conflicting delivery", err)
+		}
+	}
 	if err = n.Import(t.Context(), b); !errors.Is(err, consensus.ErrSafetyHalt) {
 		t.Fatal("missing authenticated conflict", err)
 	}
+	checkEvidence()
 	parent := n.Head()
 	if err = n.Close(); err != nil {
 		t.Fatal(err)
@@ -490,6 +544,7 @@ func TestSignedHistoryHalt(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	checkEvidence()
 	if n.Head() != parent {
 		t.Fatal("halt replaced published head")
 	}
