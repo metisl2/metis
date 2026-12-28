@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -18,7 +19,59 @@ import (
 	"github.com/metisl2/metis/internal/testda"
 	"github.com/metisl2/metis/internal/testgenesis"
 	"github.com/metisl2/metis/protocol"
+	"github.com/metisl2/metis/storage"
 )
+
+func TestOfflineMissingUpdate(t *testing.T) {
+	ctx := t.Context()
+	source, dir := archivedSourceDirectory(t), t.TempDir()
+	img := testgenesis.ApprovedFrom(t, source)
+	n := installed(t, dir, img)
+	if err := n.ReplayDirectory(ctx, source, 5, nil); err != nil {
+		t.Fatal(err)
+	}
+	second, err := n.Records().InstalledReplay(2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan := second.BuildContext().PublicationPlan
+	if _, err := img.ReadAnchorInput(n.cl, plan); err != nil {
+		t.Fatal(err)
+	}
+	if err := n.cl.Delete(storage.SourceInputKey(plan)); err != nil {
+		t.Fatal(err)
+	}
+	if err := n.Close(); err != nil {
+		t.Fatal(err)
+	}
+	a, err := da.OpenArchive(t.TempDir(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = a.Close() }()
+	if err := WithOfflineRecords(dir, img, func(v OfflineRecords) error {
+		parent, err := v.InstalledHeadAt(0)
+		if err != nil {
+			return err
+		}
+		load := func(_ context.Context, h uint64) ([]byte, error) { return v.InstalledRecord(h) }
+		policy := da.CollectionPolicy{Opening: v.PublishedOpening, Anchor: v.PublicationAnchor, Through: 5, MaxWait: time.Minute}
+		_, err = a.Collect(ctx, parent, da.SettlementTarget{}, img.Schedule, policy, load)
+		if err == nil || !strings.Contains(err.Error(), "H2") || !strings.Contains(err.Error(), plan.Hex()) {
+			t.Fatal("missing offline UPDATE did not identify H2 and its plan", err)
+		}
+		deadline, got, err := a.SealExpiredCollection(ctx, img.Schedule)
+		if err != nil || deadline.IsZero() || got != parent {
+			t.Fatal("lost active collection", err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if page, err := a.List(0); err != nil || len(page.IDs) != 0 {
+		t.Fatal("prematurely froze a batch", err)
+	}
+}
 
 // H2, H3 and H5 do not read the Published leaf in their transition witness.
 // The retained native snapshot must open these legitimate Batch boundaries too.

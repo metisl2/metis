@@ -58,6 +58,9 @@ func readAnchor(plan common.Hash, read func(common.Hash) ([]byte, error)) ([]byt
 	if err != nil {
 		return nil, err
 	}
+	if raw == nil {
+		return nil, errors.New("missing committed input, restore it or use an Archive")
+	}
 	if err := checkAnchor(plan, raw); err != nil {
 		return nil, err
 	}

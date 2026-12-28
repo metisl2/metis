@@ -279,33 +279,6 @@ func (active collection) expired() bool {
 	return !active.First.IsZero() && (now.Before(active.First) || !now.Before(active.Deadline))
 }
 
-func (active collection) read(ctx context.Context, a *Archive, h uint64, key []byte, load func(context.Context, uint64) ([]byte, error)) ([]byte, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	var raw []byte
-	var err error
-	if h <= active.End {
-		raw, err = a.db.Get(key)
-	} else {
-		request := ctx
-		cancel := func() {}
-		if !active.First.IsZero() {
-			if active.expired() {
-				return nil, nil
-			}
-			request, cancel = context.WithDeadline(ctx, active.Deadline)
-		}
-		raw, err = load(request, h)
-		expired := errors.Is(request.Err(), context.DeadlineExceeded)
-		cancel()
-		if expired && ctx.Err() == nil && (err == nil || errors.Is(err, context.DeadlineExceeded)) {
-			return nil, nil
-		}
-	}
-	return raw, err
-}
-
 func (active *collection) accept(a *Archive, h uint64, raw, anchor []byte, policy CollectionPolicy) error {
 	if active.First.IsZero() {
 		if policy.CheckStart != nil {
@@ -366,20 +339,15 @@ func (active *collection) prepare(ctx context.Context, a *Archive, batch *batchS
 		}
 		return active.Opening.ParentPublishedAnchorRoot, nil
 	}
-	unavailable := false
 	encoded, err := batch.admit(h, raw, schedule, recorded, open, func(plan common.Hash) ([]byte, error) {
-		anchor, err := active.read(ctx, a, h, append(recordKey(h), 'a'), func(ctx context.Context, h uint64) ([]byte, error) {
-			if policy.Anchor == nil {
-				return nil, errors.New("missing UPDATE anchor source")
-			}
-			return policy.Anchor(ctx, h, plan)
-		})
-		unavailable = anchor == nil && err == nil && !recorded
-		return anchor, err
+		if recorded {
+			return a.db.Get(append(recordKey(h), 'a'))
+		}
+		if policy.Anchor == nil {
+			return nil, errors.New("missing UPDATE anchor source")
+		}
+		return policy.Anchor(ctx, h, plan)
 	})
-	if unavailable && !first {
-		return nil, nil
-	}
 	if err != nil {
 		return nil, err
 	}
@@ -400,17 +368,45 @@ func (active *collection) prepare(ctx context.Context, a *Archive, batch *batchS
 	return encoded, nil
 }
 
+// A single deadline bounds the signed read and required UPDATE.
+// Only the collection timer can turn a timeout into a local seal.
+func (active *collection) next(ctx context.Context, a *Archive, batch *batchStream, h uint64, schedule protocol.Schedule, policy CollectionPolicy, load func(context.Context, uint64) ([]byte, error)) ([]byte, *admission, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+	request := ctx
+	var raw []byte
+	var err error
+	if h <= active.End {
+		raw, err = a.db.Get(recordKey(h))
+	} else {
+		if !active.First.IsZero() {
+			if active.expired() {
+				return nil, nil, nil
+			}
+			var cancel context.CancelFunc
+			request, cancel = context.WithDeadline(ctx, active.Deadline)
+			defer cancel()
+		}
+		raw, err = load(request, h)
+		if err == nil && active.expired() {
+			return nil, nil, nil
+		}
+	}
+	var encoded *admission
+	if raw != nil && err == nil {
+		encoded, err = active.prepare(request, a, batch, h, raw, schedule, policy)
+	}
+	if errors.Is(request.Err(), context.DeadlineExceeded) && ctx.Err() == nil && (err == nil || errors.Is(err, context.DeadlineExceeded)) {
+		return nil, nil, nil
+	}
+	return raw, encoded, err
+}
+
 func (batch *batchStream) collect(ctx context.Context, a *Archive, active *collection, schedule protocol.Schedule, policy CollectionPolicy, load func(context.Context, uint64) ([]byte, error)) error {
 	for h := active.Parent.H + 1; ; h++ {
 		recorded := h <= active.End
-		raw, err := active.read(ctx, a, h, recordKey(h), load)
-		if raw == nil && err == nil {
-			break
-		}
-		if err != nil {
-			return err
-		}
-		encoded, err := active.prepare(ctx, a, batch, h, raw, schedule, policy)
+		raw, encoded, err := active.next(ctx, a, batch, h, schedule, policy, load)
 		if err != nil {
 			return err
 		}

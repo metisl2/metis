@@ -87,21 +87,69 @@ func TestCollectionPublishedInputs(t *testing.T) {
 		})
 	}
 	t.Run("incomplete next height", func(t *testing.T) {
-		a, err := OpenArchive(t.TempDir(), false)
+		dir := t.TempDir()
+		a, err := OpenArchive(dir, false)
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer func() { _ = a.Close() }()
 		p := policy
+		var prefix collection
 		p.Anchor = func(ctx context.Context, h uint64, plan common.Hash) ([]byte, error) {
 			if h == 3 {
+				prefix, err = a.pendingCollection()
+				if err != nil || prefix.End != 2 || prefix.expired() {
+					t.Fatal("missing complete H2 prefix", err)
+				}
+				if end, ok := ctx.Deadline(); !ok || !end.Equal(prefix.Deadline) {
+					t.Fatal("UPDATE read lost the original deadline", end)
+				}
 				return nil, nil
 			}
 			return material(ctx, h, plan)
 		}
-		frozen, err := a.Collect(t.Context(), parent, target, v1Schedule, p, load)
-		if err != nil || frozen.Manifest.EndHeight != 2 {
-			t.Fatal("failed to seal the complete prefix", frozen.Manifest.EndHeight, err)
+		_, err = a.Collect(t.Context(), parent, target, v1Schedule, p, load)
+		if err == nil || !strings.Contains(err.Error(), "H3") || !strings.Contains(err.Error(), source.Records[2].Plan.Hex()) || !strings.Contains(err.Error(), "UPDATE") {
+			t.Fatal("missing UPDATE did not identify the blocked height and plan", err)
+		}
+		if err := a.Close(); err != nil {
+			t.Fatal(err)
+		}
+		a, err = OpenArchive(dir, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if active, err := a.pendingCollection(); err != nil || !reflect.DeepEqual(active, prefix) {
+			t.Fatal("lost prefix or original deadline after restart", err)
+		}
+		for _, key := range [][]byte{recordKey(3), append(recordKey(3), 'a')} {
+			if ok, err := a.db.Has(key); ok || err != nil {
+				t.Fatal("stored an incomplete UPDATE", err)
+			}
+		}
+		// Canceling a retry while reading the UPDATE must not seal H2.
+		retry, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		p.Anchor = func(ctx context.Context, h uint64, _ common.Hash) ([]byte, error) {
+			if h != 3 {
+				t.Fatal("retried a durable UPDATE", h)
+			}
+			cancel()
+			return nil, ctx.Err()
+		}
+		if _, err := a.Collect(retry, parent, target, v1Schedule, p, load); !errors.Is(err, context.Canceled) {
+			t.Fatal("lost caller cancellation", err)
+		}
+		p.Anchor = material
+		p.MaxWait = time.Hour
+		frozen, err := a.Collect(t.Context(), parent, target, v1Schedule, p, func(ctx context.Context, h uint64) ([]byte, error) {
+			if end, ok := ctx.Deadline(); h < 3 || !ok || !end.Equal(prefix.Deadline) {
+				t.Fatal("unexpected source read or deadline", h, end)
+			}
+			return load(ctx, h)
+		})
+		if err != nil || frozen.Manifest.EndHeight != 5 || !frozen.CollectionStartedAt.Equal(prefix.First) {
+			t.Fatal("restored UPDATE did not extend the original prefix", err)
 		}
 	})
 	t.Run("independent prefix after missing repair anchor", func(t *testing.T) {
@@ -130,6 +178,11 @@ func TestCollectionPublishedInputs(t *testing.T) {
 			t.Fatal("incomplete repair changed the original selection")
 		}
 		other := SettlementTarget{Instance: common.Hash{5}}
+		if _, err := a.Collect(t.Context(), start, other, v1Schedule, p, load); err == nil || !strings.Contains(err.Error(), "H2") {
+			t.Fatal("independent collection silently skipped missing UPDATE", err)
+		}
+		// The operator can still explicitly seal the complete prefix.
+		p.Through = 1
 		next, err := a.Collect(t.Context(), start, other, v1Schedule, p, load)
 		if err != nil || next.ID == old.ID || next.Manifest.EndHeight != 1 {
 			t.Fatal("failed to seal H1 independently", err)
