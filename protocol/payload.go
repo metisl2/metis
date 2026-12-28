@@ -3,6 +3,8 @@ package protocol
 import (
 	"encoding/binary"
 	"slices"
+
+	"github.com/ethereum/go-ethereum/crypto"
 )
 
 // ObjectDescriptor binds original bytes before transport or DA encoding.
@@ -19,7 +21,7 @@ func objectDomain(label string) (d Hash) { copy(d[:], label); return }
 
 func DescribeObject(kind, version uint16, original []byte) ObjectDescriptor {
 	d := objectDomain("METIS_OBJECT")
-	return ObjectDescriptor{kind, version, uint64(len(original)), Keccak256(append(d[:], original...))}
+	return ObjectDescriptor{kind, version, uint64(len(original)), Hash(crypto.Keccak256Hash(d[:], original))}
 }
 
 func PayloadCommitment(auction Hash, candidate ObjectDescriptor, sidecars []ObjectDescriptor) Hash {
