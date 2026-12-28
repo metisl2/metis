@@ -127,7 +127,7 @@ fn verify_open_context(r: &ReplayRecord, plan_root: Root, parent_time: u64, exec
     assert_eq!(o.max_candidate_bytes, 1 << 20);
     assert_eq!(r.header.network_instance_id, o.network_instance_id);
 }
-fn verify_decision_window(r: &ReplayRecord) -> Result<u64, &'static str> {
+fn verify_decision_window(r: &metis_protocol::normal::ReplayFields) -> Result<u64, &'static str> {
     let start = r.body.auction().unwrap().decision_window_start;
     let original = r.body.auction().unwrap().selection.signed_time;
     let original_deadline = original
@@ -179,6 +179,13 @@ fn verify_winner<'a>(
     r: &ReplayRecord,
     eligible_key: impl Fn(&Bid) -> Result<&'a [u8], &'static str>,
 ) -> Result<Root, &'static str> {
+    verify_winner_fields(r, &r.signatures[0], eligible_key)
+}
+fn verify_winner_fields<'a>(
+    r: &metis_protocol::normal::ReplayFields,
+    signature: &[u8],
+    eligible_key: impl Fn(&Bid) -> Result<&'a [u8], &'static str>,
+) -> Result<Root, &'static str> {
     let o = &r.body.auction().unwrap().open(&r.body.context);
     let b = &r.body.auction().unwrap().bid;
 
@@ -206,7 +213,7 @@ fn verify_winner<'a>(
     if !signing::verifies(
         b"METIS_BID_SIGN",
         b.tree_hash_root().0,
-        &r.signatures[0],
+        signature,
         eligible_key(b)?,
     ) {
         return Err("wrong Bid signer");
@@ -490,7 +497,7 @@ fn replay_history(steps: &[(&str, u8, u8, u64, u64)], source: bool, case: Networ
         assert_eq!(
             native
                 .apply(
-                    &r.replay_inputs(),
+                    r.native(),
                     Some(&r.key_reveal_witnesses),
                     &[],
                     [0; 20],
@@ -515,7 +522,7 @@ fn replay_history(steps: &[(&str, u8, u8, u64, u64)], source: bool, case: Networ
         if hdr.kind != 2 {
             assert_eq!(
                 r.body.auction().unwrap().descriptor,
-                ObjectDescriptor::new(1, 1, &r.original_input)
+                ObjectDescriptor::new(1, 1, r.original())
             )
         }
         member.bid_balance -= b.amount;
@@ -528,7 +535,7 @@ fn replay_history(steps: &[(&str, u8, u8, u64, u64)], source: bool, case: Networ
                     assert_eq!(o.open_time, member.jailed_until, "first bid at jail expiry");
                 }
                 assert_eq!(body.predicate(), 0);
-                let input = Input::from_ssz_bytes(&r.original_input).unwrap();
+                let input = Input::from_ssz_bytes(r.original()).unwrap();
 
                 if reward > 0 && pool >= reward {
                     pool -= reward;
@@ -639,7 +646,7 @@ fn replay_history(steps: &[(&str, u8, u8, u64, u64)], source: bool, case: Networ
             }
             2 => {
                 assert_eq!(body.predicate(), 0);
-                assert!(r.original_input.is_empty());
+                assert!(r.original().is_empty());
                 assert!(r.body.auction().unwrap().selection.reveal_deadline < deadline);
                 if case == NetworkCase::Auction && h > 2 {
                     assert!(hdr.time > deadline);
@@ -657,15 +664,15 @@ fn replay_history(steps: &[(&str, u8, u8, u64, u64)], source: bool, case: Networ
             3 => {
                 match body.predicate() {
                     1 => {
-                        assert_eq!(r.original_input.len() as u64, o.max_candidate_bytes);
+                        assert_eq!(r.original().len() as u64, o.max_candidate_bytes);
                         assert_eq!(
-                            Input::from_ssz_bytes(&r.original_input).unwrap_err(),
+                            Input::from_ssz_bytes(r.original()).unwrap_err(),
                             ssz::DecodeError::OffsetOutOfBounds(u32::MAX as usize)
                         );
                     }
                     2 => {
-                        let input = Input::from_ssz_bytes(&r.original_input).unwrap();
-                        assert_eq!(input.as_ssz_bytes().as_slice(), &r.original_input[..]);
+                        let input = Input::from_ssz_bytes(r.original()).unwrap();
+                        assert_eq!(input.as_ssz_bytes().as_slice(), r.original());
                         assert_eq!(input.transactions.len(), 4);
                         let raw_header = read(&format!("{h}.candidate-header.rlp"));
                         let candidate = rlp_list(&raw_header);
@@ -829,7 +836,11 @@ fn finalized_snapshot_interval() {
 
 #[test]
 fn recovery_absence_boundaries() {
-    let mut record = ReplayRecord::from_ssz_bytes(&vector("2.ssz")).unwrap();
+    let signed = ReplayRecord::from_ssz_bytes(&vector("2.ssz")).unwrap();
+    let mut record = metis_protocol::normal::ReplayFields {
+        header: signed.header.clone(),
+        body: signed.body.clone(),
+    };
     let start = record.body.auction().unwrap().decision_window_start;
     let end = start + record.body.auction().unwrap().reveal_window;
     assert_eq!(verify_decision_window(&record), Ok(end));

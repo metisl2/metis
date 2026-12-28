@@ -39,10 +39,11 @@ fn installed_schedule_history() -> Result<()> {
     let release = &*RELEASE;
     let instance = release.instance.0;
     let mut parent = ReplayRecord::decode_canonical(&bytes(&release.steps[0]["Record"])?)?
-        .replay
+        .native()
         .body
         .context
-        .parent;
+        .parent
+        .clone();
     let genesis_time = parent.time;
     let mut parent_time = genesis_time;
 
@@ -83,7 +84,7 @@ fn installed_schedule_history() -> Result<()> {
         verify(&record, &parent)?;
         // Verify the guest role relation under the frozen prefix, while
         // the signed client above uses the registered release.
-        record.replay_inputs().authenticate_roles(
+        record.native().authenticate_roles(
             &parent,
             ReplayIdentity {
                 schedule,
@@ -152,7 +153,7 @@ fn installed_schedule_history() -> Result<()> {
         record.signatures[1][0] ^= 1;
         version.rules()?;
         let effects = native.apply(
-            &record.replay_inputs(),
+            record.native(),
             Some(&record.key_reveal_witnesses),
             &[],
             crate::addresses::L2_REQUEST_HUB.into_array(),
@@ -183,10 +184,11 @@ fn predeploy_fork_history() -> Result<()> {
         LazyLock::new(|| fixture::predeploy_fork().unwrap().0);
     let release = &*RELEASE;
     let mut parent = ReplayRecord::decode_canonical(&bytes(&release.steps[0]["Record"])?)?
-        .replay
+        .native()
         .body
         .context
-        .parent;
+        .parent
+        .clone();
     let genesis_time = parent.time;
     let mut el_time = genesis_time;
     ACTIVE.set(Some(release));
@@ -226,7 +228,7 @@ fn predeploy_fork_history() -> Result<()> {
                 NativeParent::open_sections(schedule, Hash(parent.consensus_root), sections)?;
             let bidder =
                 |bid: &crate::normal::Bid| native.bidder(bid, record.body.context.open_time);
-            let input = record.replay_inputs();
+            let input = record.native();
             if signed {
                 record.authenticate_result(
                     &parent,
@@ -254,7 +256,7 @@ fn predeploy_fork_history() -> Result<()> {
                 vec![]
             };
             let effects = native.apply(
-                &input,
+                input,
                 signed.then_some(&record.key_reveal_witnesses[..]),
                 &requests,
                 crate::addresses::L2_REQUEST_HUB.into_array(),

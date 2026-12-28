@@ -32,7 +32,12 @@ impl ObjectDescriptor {
             object_type,
             codec_version,
             original_length: original.len() as u64,
-            original_hash: keccak256(&[&domain(b"METIS_OBJECT")[..], original].concat()).0,
+            original_hash: {
+                let mut hash = alloy_primitives::Keccak256::new();
+                hash.update(domain(b"METIS_OBJECT"));
+                hash.update(original);
+                hash.finalize().0
+            },
         }
     }
 

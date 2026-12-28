@@ -175,7 +175,7 @@ fn archived_proof_inputs() -> Result<()> {
             } else {
                 let next = fixture.read(&format!("history/{}.ssz", m.end_height + 1))?;
                 let signed = ReplayRecord::decode_canonical(&next)?;
-                StateAnchor::from_head(&signed.replay_inputs().body.context.parent, None)
+                StateAnchor::from_head(&signed.native().body.context.parent, None)
             };
             assert_eq!(state.post_anchor, keccak256(post.abi_encode()).0);
             let mut auth = state.accumulator_in.into();
@@ -202,8 +202,8 @@ fn archived_proof_inputs() -> Result<()> {
                         fixture.read(&format!("history/{h}.ssz"))?
                     };
                     let source = ReplayRecord::decode_canonical(&signed)?;
-                    let native = source.replay_inputs().as_ssz_bytes();
-                    let bytes = source.replay_inputs().public_projection()?.as_ssz_bytes();
+                    let native = source.native().as_ssz_bytes();
+                    let bytes = source.public().as_ssz_bytes();
                     assert_eq!(step["NativeBytes"], native.len());
                     if name == "maximum" {
                         assert_eq!(
@@ -219,9 +219,9 @@ fn archived_proof_inputs() -> Result<()> {
                         &source.signatures(),
                         &source.key_reveal_witnesses,
                     )?;
-                    let roots = r.public_auth_roots()?;
+                    let roots = r.auth_roots()?;
                     auth = append_auth_height(auth, h, &roots)?;
-                    replay = append_replay_height(replay, h, &bytes)?;
+                    replay = append_replay_height(replay, &r)?;
                     let mut hash = Keccak256::new();
                     hash.update(keccak256(b"METIS_REPLAY_RECORD_V1"));
                     hash.update(h.to_be_bytes());

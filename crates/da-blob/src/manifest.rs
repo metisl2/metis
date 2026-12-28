@@ -5,11 +5,10 @@ use alloy_sol_types::SolValue;
 use anyhow::{Result, anyhow, ensure};
 use metis_protocol::{
     DACodecVersion, Hash, HeaderRoot, ProtocolVersion, ReplaySchedule, derive_block_id,
-    normal::{NORMAL, ReconstructedReplay, ReplayInputs, ReplayRecord},
+    normal::{NORMAL, PublicReplay, ReconstructedReplay, ReplayRecord},
     proof_artifact::{append_replay_height, initial_replay_commitment},
     signature_batch::{append_auth_height, initial_auth_list_commitment},
 };
-use ssz::Encode;
 use std::collections::{BTreeMap, BTreeSet};
 use tree_hash::TreeHash;
 
@@ -187,7 +186,7 @@ impl BatchManifest {
         // Bound the declared span by the expanded stream, independently
         // of local signature download limits. Every record has a LE32 extent.
         let budget = MAX_BATCH_BYTES - STREAM_EXTENT_BYTES - DICTIONARY_COUNT_BYTES;
-        let max_heights = budget / (size_of::<u32>() + ReplayInputs::minimum_ssz_bytes());
+        let max_heights = budget / (size_of::<u32>() + PublicReplay::minimum_ssz_bytes());
         ensure!(
             self.da_codec_version == DACodecVersion::V1
                 && self.start_height > 0
@@ -263,7 +262,7 @@ impl BatchManifest {
         carriers: (&[B256], &[[u8; BLOB_BYTES]]),
         opening: &PublishedOpening,
         max_raw_bytes: usize,
-        visit: impl FnMut(ReplayInputs) -> Result<()>,
+        visit: impl FnMut(PublicReplay) -> Result<()>,
     ) -> Result<metis_protocol::proof_artifact::AvailabilityStatement> {
         self.bind_replay_with(
             ReplaySchedule::client(self.network_instance_id),
@@ -284,7 +283,7 @@ impl BatchManifest {
         carriers: (&[B256], &[[u8; BLOB_BYTES]]),
         opening: &PublishedOpening,
         max_raw_bytes: usize,
-        mut visit: impl FnMut(ReplayInputs) -> Result<()>,
+        mut visit: impl FnMut(PublicReplay) -> Result<()>,
     ) -> Result<metis_protocol::proof_artifact::AvailabilityStatement> {
         ensure!(self.id() == expected_id, "unexpected batch");
         let (hashes, blobs) = carriers;
@@ -302,14 +301,7 @@ impl BatchManifest {
             BatchParent::Opening(opening),
             max_raw_bytes,
             Some(schedule),
-            |row| {
-                replay.push_inputs(
-                    row.inputs(),
-                    &row.inputs().as_ssz_bytes(),
-                    || Ok(row.auth_roots()),
-                    row.block_id().into(),
-                )
-            },
+            |row| replay.push_inputs(row.inputs(), || Ok(row.auth_roots()), row.block_id().into()),
             |record, _| visit(record),
         )?;
         replay.finish()?;
@@ -361,7 +353,7 @@ pub fn visit_proven_stream(
     stream: &[u8],
     published: B256,
     max_expanded_bytes: usize,
-    visit: impl FnMut(ReplayInputs, Option<&[u8]>) -> Result<()>,
+    visit: impl FnMut(PublicReplay, Option<&[u8]>) -> Result<()>,
 ) -> Result<PublicKeyDictionary<'_>> {
     visit_stream(
         stream,
@@ -386,7 +378,7 @@ fn visit_stream<'s>(
     max_expanded_bytes: usize,
     schedule: Option<ReplaySchedule<'_>>,
     mut verify_record: impl FnMut(&ReconstructedReplay) -> Result<()>,
-    mut visit: impl FnMut(ReplayInputs, Option<&[u8]>) -> Result<()>,
+    mut visit: impl FnMut(PublicReplay, Option<&[u8]>) -> Result<()>,
 ) -> Result<PublicKeyDictionary<'s>> {
     ensure!(
         (STREAM_EXTENT_BYTES + 1..=MAX_BATCH_BYTES).contains(&stream.len()),
@@ -583,25 +575,23 @@ impl<'a> ReplayAccumulator<'a> {
     /// Advance only after encoding, height, version and parent checks have succeeded.
     pub fn push(&mut self, bytes: &[u8]) -> Result<B256> {
         let r = ReplayRecord::decode_canonical(bytes)?;
-        self.push_replay(&r.replay_inputs().public_projection()?)
+        self.push_replay(r.public())
     }
 
     /// Advance the structural commitments over an unsigned input. Historical
     /// role authorization and the STF are separate relations.
-    pub fn push_replay(&mut self, inputs: &ReplayInputs) -> Result<B256> {
-        let raw = inputs.as_ssz_bytes();
+    pub fn push_replay(&mut self, inputs: &PublicReplay) -> Result<B256> {
         inputs.verify_body_commitments()?;
         let block = derive_block_id(HeaderRoot(Hash(inputs.header.tree_hash_root().0)))
             .0
             .0;
-        self.push_inputs(inputs, &raw, || inputs.public_auth_roots(), block.into())?;
+        self.push_inputs(inputs, || inputs.auth_roots(), block.into())?;
         Ok(self.digest)
     }
 
     fn push_inputs(
         &mut self,
-        r: &ReplayInputs,
-        inputs: &[u8],
+        r: &PublicReplay,
         roots: impl FnOnce() -> Result<Vec<[u8; 32]>>,
         block: B256,
     ) -> Result<()> {
@@ -633,7 +623,7 @@ impl<'a> ReplayAccumulator<'a> {
                 && r.body.context.parent.block_id == h.parent_id,
             "record context differs from batch time, version or header"
         );
-        let digest = append_replay_height(self.digest, height, inputs)?;
+        let digest = append_replay_height(self.digest, r)?;
         self.auth = append_auth_height(self.auth, height, &roots()?)?;
         self.digest = digest;
         self.parent_time = Some(h.time);

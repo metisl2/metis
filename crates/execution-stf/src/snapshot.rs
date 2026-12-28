@@ -15,7 +15,7 @@ fn finalized_snapshot_normal() -> anyhow::Result<()> {
     let manifest = json("manifest.json")?;
     let anchor: serde_json::Value = serde_json::from_slice(&fs::read(dir.join("accepted.json"))?)?;
     let record = ReplayRecord::from_ssz_bytes(&fs::read(dir.join("4.ssz"))?).unwrap();
-    let input = Input::from_ssz_bytes(&record.original_input).unwrap();
+    let input = Input::from_ssz_bytes(record.original()).unwrap();
     let transactions: Vec<_> = input
         .transactions
         .iter()
@@ -42,7 +42,7 @@ fn finalized_snapshot_normal() -> anyhow::Result<()> {
     let hash = |key: &str| serde_json::from_value::<B256>(approved[key].clone());
     let identity: crate::replay::GenesisIdentity = serde_json::from_value(manifest.clone())?;
     let rules = identity.protocol_version.rules()?;
-    record.replay_inputs().verify_execution_time()?;
+    record.native().verify_execution_time()?;
     let version = rules.auth_version.0;
     assert_eq!(
         hash("Published")?.0,
@@ -72,7 +72,7 @@ fn finalized_snapshot_normal() -> anyhow::Result<()> {
     let da_price = native.price(&published);
     let penalty_gwei = native.penalty_gwei();
     let effects = native.apply(
-        &record.replay_inputs(),
+        record.native(),
         Some(&record.key_reveal_witnesses),
         &[],
         metis_protocol::addresses::L2_REQUEST_HUB.into_array(),

@@ -124,7 +124,7 @@ mod tests {
         // An upgrade stops new bindings while incumbent keys keep signing.
         let signing = SignaturePolicy(&[ML_DSA_65_ALGORITHM]);
         let enrollment = SignaturePolicy(&[]);
-        let statements = record.replay_inputs().auth_statements()?;
+        let statements = record.public().auth_statements()?;
         assert_eq!(statements.len(), 2);
         for ((statement, key), signature) in statements
             .iter()

@@ -13,7 +13,7 @@ use metis_da_blob::{
 use metis_protocol::{
     DACodecVersion,
     l1::AnchorValue,
-    normal::{ReplayInputs, ReplayRecord},
+    normal::{PublicReplay, ReplayRecord},
 };
 use ruzstd::encoding::{CompressionLevel, compress_to_vec};
 use serde::Deserialize;
@@ -85,7 +85,7 @@ struct Vectors {
 
 struct Source {
     vectors: Vectors,
-    rows: Vec<ReplayInputs>,
+    rows: Vec<PublicReplay>,
 }
 
 impl Source {
@@ -117,9 +117,9 @@ impl Source {
         }
         for rec in &vectors.records {
             let signed = fixture.read(&format!("{}.ssz", rec.height))?;
-            let row = ReplayRecord::decode_canonical(&signed)?.replay_inputs();
+            let row = ReplayRecord::decode_canonical(&signed)?.into_native();
             let full = row.as_ssz_bytes();
-            let row = row.public_projection()?;
+            let row = row.into_public();
             let raw = row.as_ssz_bytes();
             let first = u32::from_le_bytes(signed[..4].try_into()?) as usize;
             let end = u32::from_le_bytes(signed[4..8].try_into()?) as usize;
@@ -134,7 +134,7 @@ impl Source {
             digest.update(&raw);
             assert_eq!(digest.finalize(), rec.record_hash);
             assert_eq!(
-                row.public_auth_roots()?,
+                row.auth_roots()?,
                 rec.auth.iter().map(|r| r.0).collect::<Vec<_>>()
             );
             assert_eq!(
@@ -143,7 +143,7 @@ impl Source {
             );
             for (p, code) in [(None, &rec.first), (prior, &rec.next)] {
                 let mut expected = code.to_vec();
-                expected.extend_from_slice(&row.original_input);
+                row.append_tail(&mut expected);
                 assert!(project(&raw, p) == expected);
             }
             prior = Some(row.header.kind);
@@ -202,10 +202,10 @@ impl Source {
             let rec = &self.vectors.records[i];
             let prefix = if i == start { &rec.first } else { &rec.next };
             let row = &self.rows[i];
-            let length = prefix.len() + row.original_input.len();
+            let length = prefix.len() + row.tail_len();
             raw.extend((length as u32).to_le_bytes());
             raw.extend_from_slice(prefix);
-            raw.extend_from_slice(&row.original_input);
+            row.append_tail(&mut raw);
             expanded += 4 + row.expanded_size().unwrap();
             if !omit && let Some(a) = self.anchor(i) {
                 raw.extend(a);

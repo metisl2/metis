@@ -10,10 +10,9 @@ use alloy_rlp::{Encodable, decode_exact, encode};
 use anyhow::{Context as _, Result, ensure};
 use metis_protocol::ReplaySchedule;
 use metis_protocol::l1::history::{HistoryFact, HistoryFacts};
-use metis_protocol::normal::{Bid, ReplayIdentity, ReplayInputs, ReplayRecord, WitnessSections};
+use metis_protocol::normal::{Bid, NativeReplay, ReplayIdentity, ReplayRecord, WitnessSections};
 use metis_protocol::normal::{
-    INVALID_EXECUTION_BLOCK_SIZE, INVALID_EXECUTION_HASH, INVALID_PAYLOAD, INVALID_TRANSACTION,
-    NORMAL,
+    INVALID_EXECUTION_BLOCK_SIZE, INVALID_EXECUTION_HASH, INVALID_TRANSACTION, NORMAL,
 };
 
 /// Network inputs come from the authenticated genesis. Source inputs must come
@@ -65,8 +64,7 @@ pub fn verify_signed(
     let verified = replay.verify(
         parent,
         context,
-        signed.replay_inputs(),
-        Some(&signed),
+        Verification::Signed(&signed),
         raw_header,
         requests,
     )?;
@@ -117,15 +115,35 @@ pub struct UnsignedResult {
 pub fn verify_unsigned(
     parent: &metis_protocol::normal::Head,
     context: ReplayContext<'_>,
-    input: ReplayInputs,
+    input: &NativeReplay,
     witness: &[u8],
     raw_header: &[u8],
     requests: &[Bytes],
 ) -> Result<UnsignedResult> {
     let replay = ReplayWitness::open(parent, context.schedule, witness)?;
     Ok(replay
-        .verify(parent, context, input, None, raw_header, requests)?
+        .verify(
+            parent,
+            context,
+            Verification::Conditional(input),
+            raw_header,
+            requests,
+        )?
         .into_result())
+}
+
+enum Verification<'a> {
+    Signed(&'a ReplayRecord),
+    Conditional(&'a NativeReplay),
+}
+
+impl<'a> Verification<'a> {
+    fn native(&self) -> &'a NativeReplay {
+        match self {
+            Self::Signed(record) => record.native(),
+            Self::Conditional(input) => input,
+        }
+    }
 }
 
 struct ReplayWitness<'a> {
@@ -155,13 +173,16 @@ impl<'a> ReplayWitness<'a> {
         self,
         parent: &metis_protocol::normal::Head,
         context: ReplayContext<'a>,
-        mut record: ReplayInputs,
-        signed: Option<&ReplayRecord>,
+        evidence: Verification<'_>,
         raw_header: &[u8],
         requests: &[Bytes],
     ) -> Result<VerifiedHeight> {
-        use metis_protocol::{Hash, native::NativeParent, normal::Input};
-        use ssz::Decode;
+        use metis_protocol::{Hash, native::NativeParent};
+        let record = evidence.native();
+        let signed = match evidence {
+            Verification::Signed(r) => Some(r),
+            Verification::Conditional(_) => None,
+        };
         let Self {
             sections,
             mut native,
@@ -189,7 +210,7 @@ impl<'a> ReplayWitness<'a> {
             Vec::new()
         } else {
             record.authenticate_roles(parent, identity, native.validator(), bidder)?;
-            record.auth_roots()?
+            record.public().auth_roots()?
         };
         ensure!(
             record.body.context.publication_plan == context.publication_plan.0,
@@ -201,16 +222,12 @@ impl<'a> ReplayWitness<'a> {
         let hub = metis_protocol::addresses::L2_REQUEST_HUB.into_array();
         let normal = record.header.kind == NORMAL;
         let reveal_witnesses = signed.map(|record| &record.key_reveal_witnesses[..]);
-        let witness_count_matches = match reveal_witnesses {
-            Some(witnesses) => record
-                .key_reveal_witness_count()
-                .map(|count| count == witnesses.len()),
-            None => Ok(true),
-        };
+        let witness_count_matches =
+            reveal_witnesses.is_none_or(|w| w.len() == record.public().key_reveal_witness_count());
         if !normal {
             ensure!(
                 native
-                    .apply(&record, reveal_witnesses, &[], hub, None, None)?
+                    .apply(record, reveal_witnesses, &[], hub, None, None)?
                     .root
                     .0
                     == head.consensus_root,
@@ -221,17 +238,16 @@ impl<'a> ReplayWitness<'a> {
                     raw_header.is_empty() && requests.is_empty(),
                     "unexpected transaction penalty opening"
                 );
-                ensure!(witness_count_matches?, "incorrect key reveal witness count");
+                ensure!(witness_count_matches, "incorrect key reveal witness count");
                 let native = NativeParent::open_sections(
                     context.schedule,
                     Hash(parent.consensus_root),
                     sections,
                 )?;
-                let input = Input::from_ssz_bytes(&record.original_input)
-                    .map_err(|_| anyhow::anyhow!("invalid candidate"))?;
+                let input = record.candidate().context("missing failed candidate")?;
                 let penalty_gwei = native.penalty_gwei();
                 let h = Header {
-                    beneficiary: native.producer(&record)?.into(),
+                    beneficiary: native.producer(record)?.into(),
                     parent_hash: parent.execution_hash.into(),
                     parent_beacon_block_root: Some(parent.block_id.into()),
                     number: parent
@@ -247,7 +263,7 @@ impl<'a> ReplayWitness<'a> {
                     blob_gas_used: Some(0),
                     ..Default::default()
                 };
-                native.failed_prefix(&record, &input, reveal_witnesses, hub)?;
+                native.failed_prefix(record, reveal_witnesses, hub)?;
                 let txs = input
                     .transactions
                     .iter()
@@ -292,7 +308,7 @@ impl<'a> ReplayWitness<'a> {
                     raw_header.is_empty() && requests.is_empty(),
                     "unexpected candidate opening"
                 );
-                ensure!(witness_count_matches?, "incorrect key reveal witness count");
+                ensure!(witness_count_matches, "incorrect key reveal witness count");
                 return Ok(VerifiedHeight {
                     head,
                     block: None,
@@ -305,18 +321,15 @@ impl<'a> ReplayWitness<'a> {
                 Hash(parent.consensus_root),
                 sections,
             )?;
-            // Execute the attributed proposal as NORMAL; only discipline was committed on chain.
-            record.header.kind = NORMAL;
         }
-        let input = Input::from_ssz_bytes(&record.original_input)
-            .map_err(|e| anyhow::anyhow!("input SSZ: {e:?}"))?;
+        let input = record.candidate().context("missing execution candidate")?;
         let h: Header = decode_exact(raw_header)?;
         ensure!(
             h.timestamp == record.body.context.execution_time
                 && (!normal || record.header.time >= h.timestamp)
                 && Some(h.number) == parent.e.checked_add(1)
                 && h.slot_number == Some(record.header.height)
-                && h.beneficiary.0.0 == native.producer(&record)?
+                && h.beneficiary.0.0 == native.producer(record)?
                 && h.mix_hash == B256::ZERO
                 && h.parent_beacon_block_root == Some(parent.block_id.into())
                 && h.gas_limit == expected_gas
@@ -370,8 +383,14 @@ impl<'a> ReplayWitness<'a> {
             "missing key reveal request"
         );
         let penalty_gwei = native.penalty_gwei();
-        let effects = native.apply(
-            &record,
+        let transition = if normal {
+            NativeParent::apply
+        } else {
+            NativeParent::trial
+        };
+        let effects = transition(
+            native,
+            record,
             reveal_witnesses,
             &items,
             hub,
@@ -382,7 +401,7 @@ impl<'a> ReplayWitness<'a> {
             !normal || effects.root.0 == record.header.consensus_root,
             "native post root mismatch"
         );
-        ensure!(witness_count_matches?, "incorrect key reveal witness count");
+        ensure!(witness_count_matches, "incorrect key reveal witness count");
         let txs = input
             .transactions
             .iter()
@@ -480,11 +499,6 @@ pub struct RangeReplay {
     origin_storage_root: Option<B256>,
     published_auth_version: [u8; 32],
     ethereum_genesis: B256,
-}
-
-enum Evidence<'a> {
-    Signed(&'a ReplayRecord),
-    Conditional(&'a mut Fold),
 }
 
 impl RangeReplay {
@@ -599,8 +613,8 @@ impl RangeReplay {
         let signed = ReplayRecord::decode_canonical(raw)?;
         let result = self.advance_inputs(
             schedule,
-            signed.replay_inputs(),
-            Evidence::Signed(&signed),
+            Verification::Signed(&signed),
+            None,
             witness,
             header,
             requests,
@@ -687,8 +701,8 @@ impl RangeReplay {
     fn advance_inputs(
         &mut self,
         schedule: ReplaySchedule<'_>,
-        input: ReplayInputs,
-        evidence: Evidence<'_>,
+        evidence: Verification<'_>,
+        fold: Option<&mut Fold>,
         witness: &[u8],
         header: &[u8],
         requests: &[Bytes],
@@ -706,6 +720,7 @@ impl RangeReplay {
         let new = history
             .map(|h| metis_protocol::l1::successor(&self.authority, &self.published, h))
             .transpose()?;
+        let input = evidence.native();
         let plan = input.body.context.publication_plan;
         // A cached successor authenticates Ethereum facts. Its L2 identity
         // belongs to the actual attempt that publishes those facts.
@@ -737,10 +752,6 @@ impl RangeReplay {
         ]) {
             word.copy_from_slice(&value);
         }
-        let signed = match &evidence {
-            Evidence::Signed(record) => Some(*record),
-            Evidence::Conditional(_) => None,
-        };
         let verified = replay.verify(
             &self.head,
             ReplayContext {
@@ -754,12 +765,11 @@ impl RangeReplay {
                 origin_storage_root: self.origin_storage_root,
                 da_price,
             },
-            input,
-            signed,
+            evidence,
             header,
             requests,
         )?;
-        if let Evidence::Conditional(fold) = evidence {
+        if let Some(fold) = fold {
             fold.auth = metis_protocol::signature_batch::append_auth_height(
                 fold.auth,
                 verified.head.h,
@@ -1006,7 +1016,7 @@ impl<'a> StateReplay<'a> {
 
         let row: Row = serde_json::from_slice(line)?;
         let replay = bounded_opening(row.replay, MAX_RECORD_BYTES)?;
-        let inputs = ReplayInputs::from_ssz_bytes(&replay)
+        let inputs = metis_protocol::normal::PublicReplay::from_ssz_bytes(&replay)
             .map_err(|e| anyhow::anyhow!("replay SSZ: {e:?}"))?;
         ensure!(
             inputs.as_ssz_bytes() == replay,
@@ -1020,14 +1030,17 @@ impl<'a> StateReplay<'a> {
             row.source.is_some() == (inputs.body.context.publication_plan != parent),
             "transition must contain Source exactly on UPDATE"
         );
-        let inputs = match (inputs.header.kind, row.invalid_candidate) {
-            (INVALID_PAYLOAD, Some(raw)) => {
-                inputs.with_candidate(bounded_opening(raw, MAX_CANDIDATE_BYTES as usize)?)?
-            }
-            (INVALID_PAYLOAD, None) => anyhow::bail!("missing invalid candidate"),
-            (_, Some(_)) => anyhow::bail!("unexpected invalid candidate"),
-            (_, None) => inputs,
-        };
+        let original = row
+            .invalid_candidate
+            .map(|raw| -> Result<_> {
+                metis_protocol::normal::CandidateBytes::new(bounded_opening(
+                    raw,
+                    MAX_CANDIDATE_BYTES as usize,
+                )?)
+                .map_err(|_| anyhow::anyhow!("oversized candidate"))
+            })
+            .transpose()?;
+        let inputs = inputs.into_native(original)?;
         let header = opening(row.header)?;
         if inputs.header.kind == NORMAL {
             let header: Header = decode_exact(&header)?;
@@ -1048,19 +1061,18 @@ impl<'a> StateReplay<'a> {
             .into_iter()
             .map(|raw| opening(raw).map(Bytes::from))
             .collect::<Result<Vec<_>>>()?;
-        self.advance(inputs, &witness, &header, &requests, row.source.as_ref())
+        self.advance(&inputs, &witness, &header, &requests, row.source.as_ref())
     }
 
     pub fn advance(
         &mut self,
-        input: ReplayInputs,
+        input: &NativeReplay,
         witness: &[u8],
         header: &[u8],
         requests: &[Bytes],
         history: Option<&serde_json::Value>,
     ) -> Result<UnsignedResult> {
         use metis_protocol::proof_artifact::append_replay_height;
-        use ssz::Encode;
         let height = input.header.height;
         ensure!(
             self.head().h < self.batch.end
@@ -1069,17 +1081,13 @@ impl<'a> StateReplay<'a> {
             "outside State Batch"
         );
         let mut fold = Fold {
-            replay: append_replay_height(
-                self.cumulative.replay,
-                height,
-                &input.public_projection()?.as_ssz_bytes(),
-            )?,
+            replay: append_replay_height(self.cumulative.replay, input.public())?,
             ..self.cumulative
         };
         let result = self.parent.cursor.advance_inputs(
             self.parent.schedule,
-            input,
-            Evidence::Conditional(&mut fold),
+            Verification::Conditional(input),
+            Some(&mut fold),
             witness,
             header,
             requests,

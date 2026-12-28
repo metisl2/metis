@@ -361,7 +361,9 @@ impl<'a> ReplaySchedule<'a> {
 }
 
 /// Append one canonical unsigned SSZ record to the Batch fold.
-pub fn append_replay_height(prior: B256, height: u64, inputs: &[u8]) -> Result<B256> {
+pub fn append_replay_height(prior: B256, replay: &crate::normal::PublicReplay) -> Result<B256> {
+    let height = replay.header.height;
+    let inputs = replay.as_ssz_bytes();
     ensure!(
         inputs.len() <= crate::normal::MAX_RECORD_BYTES,
         "replay inputs exceed record size limit"

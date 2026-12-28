@@ -1,3 +1,6 @@
+#[path = "../../test-support/replay.rs"]
+mod fixture_replay;
+use metis_protocol::normal::{NativeReplay, PublicReplay};
 #[path = "segment/anchor.rs"]
 mod anchor;
 #[path = "../../test-support/published.rs"]
@@ -645,7 +648,7 @@ fn zstd_and_plain_record_share_replay_commitment() -> anyhow::Result<()> {
     use metis_protocol::normal::ReplayRecord;
     use ssz::{Decode, Encode};
     let signed = ReplayRecord::from_ssz_bytes(raw).unwrap();
-    let unsigned = signed.replay_inputs().as_ssz_bytes();
+    let unsigned = signed.native().as_ssz_bytes();
     let expanded_bytes = 4 + 4 + 4 + unsigned.len();
     let actual = m.bind_replay(
         hash("Batch"),
@@ -668,9 +671,12 @@ fn zstd_and_plain_record_share_replay_commitment() -> anyhow::Result<()> {
         )
         .unwrap_err();
     assert_eq!(error.to_string(), "batch raw byte budget exceeded");
-    let mut tampered = signed;
+    let mut tampered = metis_protocol::normal::ReplayFields {
+        header: signed.header.clone(),
+        body: signed.body.clone(),
+    };
     tampered.body.auction_mut().unwrap().selection.signed_time += 1;
-    assert!(tampered.replay_inputs().verify_body_commitments().is_err());
+    assert!(tampered.verify_body_commitments().is_err());
     Ok(())
 }
 
@@ -719,8 +725,8 @@ fn maximum_signed_record_matches_geth_blobs() -> anyhow::Result<()> {
                 );
             }
         }
-        let mut inputs = signed.replay;
-        let ssz = inputs.public_projection()?.as_ssz_bytes();
+        let inputs = signed.native();
+        let ssz = inputs.public().as_ssz_bytes();
         raw_bytes += 4 + inputs.ssz_bytes_len();
         let record = project(&ssz, None);
         let next = project(&ssz, prior);
@@ -735,16 +741,20 @@ fn maximum_signed_record_matches_geth_blobs() -> anyhow::Result<()> {
         stream.extend_from_slice(&(record.len() as u32).to_le_bytes());
         if inputs.header.height == manifest.end_height {
             // Keep the payload and parent chain valid through the final record.
-            inputs.header.consensus_root[0] ^= 1;
+            let mut altered = inputs.header.clone();
+            altered.consensus_root[0] ^= 1;
+            let mut tail = Vec::new();
+            inputs.public().append_tail(&mut tail);
             changed_terminal.clone_from(&stream);
-            changed_terminal.extend(project(&inputs.public_projection()?.as_ssz_bytes(), None));
-            inputs.header.consensus_root[0] ^= 1;
-            let at = inputs.original_input.len() / 2;
-            inputs.original_input[at] ^= 1;
-            assert_eq!(
-                inputs.auth_roots().unwrap_err().to_string(),
-                "unattributable reveal bytes"
-            );
+            changed_terminal.extend(project(
+                &fixture_replay::wire(&altered, &inputs.body, &tail),
+                None,
+            ));
+            let mut candidate = inputs.original().to_vec();
+            candidate[inputs.original().len() / 2] ^= 1;
+            let raw = fixture_replay::wire(&inputs.header, &inputs.body, &candidate);
+            let err = <NativeReplay as ssz::Decode>::from_ssz_bytes(&raw).unwrap_err();
+            assert!(format!("{err:?}").contains("unattributable reveal bytes"));
         }
         stream.extend_from_slice(&record);
     }
@@ -1297,17 +1307,43 @@ fn backlog_ranges_bind_five_signed_records() -> anyhow::Result<()> {
                 );
             }
             if h == 4 {
-                let mut changed = signed.replay_inputs();
+                let mut changed = metis_protocol::normal::ReplayFields {
+                    header: signed.header.clone(),
+                    body: signed.body.clone(),
+                };
                 changed.body.context.protocol_version.0 = 2;
                 assert_ne!(changed.body.root(), changed.header.body_root);
                 changed.header.body_root = changed.body.root();
+                let mut tail = vec![];
+                signed.public().append_tail(&mut tail);
+                let schedule = metis_protocol::ReplaySchedule::client(
+                    signed.header.network_instance_id.into(),
+                );
                 assert_eq!(
-                    replay.push_replay(&changed).unwrap_err().to_string(),
+                    changed
+                        .verify_scheduled_time(schedule)
+                        .unwrap_err()
+                        .to_string(),
                     "invalid execution time or protocol version"
                 );
-                let mut forged = signed.replay_inputs();
-                forged.header.execution_time += 1;
-                assert!(replay.push_replay(&forged).is_err());
+                let raw = fixture_replay::wire(&changed.header, &changed.body, &tail);
+                assert!(
+                    <PublicReplay as ssz::Decode>::from_ssz_bytes(&raw)
+                        .and_then(|p| replay
+                            .push_replay(&p)
+                            .map_err(|e| ssz::DecodeError::BytesInvalid(e.to_string())))
+                        .is_err()
+                );
+                let mut forged = signed.header.clone();
+                forged.execution_time += 1;
+                assert!(
+                    <PublicReplay as ssz::Decode>::from_ssz_bytes(&fixture_replay::wire(
+                        &forged,
+                        &signed.body,
+                        &tail
+                    ))
+                    .is_err()
+                );
             }
             replay.push(&record)?;
         }

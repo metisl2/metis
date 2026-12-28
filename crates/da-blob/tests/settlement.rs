@@ -427,7 +427,7 @@ fn ordered_range_commitments() -> Result<()> {
 #[test]
 fn expanded_batch_span_is_independent_of_download_limits() -> Result<()> {
     use metis_da_blob::manifest::{MAX_BATCH_BYTES, visit_proven_stream};
-    use metis_protocol::normal::ReplayInputs;
+    use metis_protocol::normal::PublicReplay;
     use ssz::Encode;
     let range: Value = serde_json::from_str(include_str!(
         "../../../spec/testvectors/da/current-range.json"
@@ -450,7 +450,7 @@ fn expanded_batch_span_is_independent_of_download_limits() -> Result<()> {
     })?;
     assert_eq!(shortest.expect("missing NO_REVEAL sample"), 804);
     let minimum = 185 + 8 + 292 + 4 + 1 + 32;
-    assert_eq!(minimum, ReplayInputs::minimum_ssz_bytes());
+    assert_eq!(minimum, PublicReplay::minimum_ssz_bytes());
     let limit = (MAX_BATCH_BYTES - 8) / (4 + minimum);
     assert!(limit > 1024);
     // Exercise metadata admission only. The record and Blob checks still

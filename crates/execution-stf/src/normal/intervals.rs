@@ -39,7 +39,7 @@ fn first_normal_after_activation() -> Result<()> {
         &witness,
     )?;
     let authenticate = |validator, keys: &[metis_protocol::SigningKey]| {
-        record.replay_inputs().authenticate_signed(
+        record.native().authenticate_signed(
             parent,
             ReplayIdentity {
                 schedule: metis_protocol::ReplaySchedule::client(instance.into()),
@@ -86,7 +86,7 @@ fn first_normal_after_activation() -> Result<()> {
     assert_eq!(fork, evm2::SpecId::AMSTERDAM);
     let penalty = native.penalty_gwei();
     let effects = native.apply(
-        &record.replay_inputs(),
+        record.native(),
         Some(&record.key_reveal_witnesses),
         &[],
         metis_protocol::addresses::L2_REQUEST_HUB.into_array(),
@@ -131,7 +131,7 @@ fn first_normal_after_activation() -> Result<()> {
     let tx = replay(anchor())?;
     // The RPC prefix stops after the first approval. The queue follows the
     // second, so replay both signed transactions from the same initial root.
-    let input = metis_protocol::normal::Input::from_ssz_bytes(&record.original_input).unwrap();
+    let input = metis_protocol::normal::Input::from_ssz_bytes(record.original()).unwrap();
     let transactions: Vec<_> = input
         .transactions
         .iter()
@@ -180,10 +180,11 @@ fn installed_schedule_history() -> Result<()> {
     let before = &release.steps[0];
     let raw = bytes(&before["Record"])?;
     let genesis = ReplayRecord::decode_canonical(&raw)?
-        .replay
+        .native()
         .body
         .context
-        .parent;
+        .parent
+        .clone();
     let mut replay = RangeReplay::from_genesis(genesis, identity, None, authority, &evidence)?;
     assert_eq!(identity.instance, release.instance);
     let first = replay
@@ -238,7 +239,7 @@ fn installed_schedule_history() -> Result<()> {
         release.schedule.rules_at(h.timestamp).is_ok(),
         cfg!(metis_test_versions)
     );
-    let input = metis_protocol::normal::Input::from_ssz_bytes(&record.original_input).unwrap();
+    let input = metis_protocol::normal::Input::from_ssz_bytes(record.original()).unwrap();
     assert!(input.key_reveals.is_empty());
     let transactions: Vec<_> = input
         .transactions
@@ -374,10 +375,11 @@ fn predeploy_fork_history() -> Result<()> {
     let first = &release.steps[0];
     let raw = bytes(&first["Record"])?;
     let genesis = ReplayRecord::decode_canonical(&raw)?
-        .replay
+        .native()
         .body
         .context
-        .parent;
+        .parent
+        .clone();
     let mut replay = RangeReplay::from_genesis(genesis, identity, None, authority, &evidence)?;
     replay
         .advance(

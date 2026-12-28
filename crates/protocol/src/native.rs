@@ -1,7 +1,7 @@
 //! Decode bounded parent state from Go's RLP Witness and authenticate its SSZ commitments.
 use crate::{
     Hash, NetworkInstanceID,
-    normal::{Bid, INVALID_PAYLOAD, NO_REVEAL, NORMAL, ReplayInputs, WitnessSections},
+    normal::{Bid, INVALID_PAYLOAD, NO_REVEAL, NORMAL, NativeReplay, WitnessSections},
 };
 use alloy_primitives::U256;
 use alloy_rlp::{RlpDecodable, decode_exact};
@@ -475,7 +475,7 @@ impl<'a> NativeParent<'a> {
     pub fn beneficiary(&self, b: &Bid, open: u64) -> Result<[u8; 20]> {
         Ok(self.bidder_identity(b, open)?.beneficiary)
     }
-    pub fn producer(&self, r: &ReplayInputs) -> Result<[u8; 20]> {
+    pub fn producer(&self, r: &crate::normal::ReplayFields) -> Result<[u8; 20]> {
         let time = r.body.context.open_time;
         if let Some(a) = r.body.auction() {
             return self.beneficiary(&a.bid, time);
@@ -521,8 +521,7 @@ impl<'a> NativeParent<'a> {
     /// mutation from this parent is carried into discipline.
     pub fn failed_prefix(
         mut self,
-        r: &ReplayInputs,
-        input: &crate::normal::Input,
+        r: &NativeReplay,
         witnesses: Option<&[crate::key_reveal::KeyRevealSidecar]>,
         hub: [u8; 20],
     ) -> Result<()> {
@@ -530,6 +529,7 @@ impl<'a> NativeParent<'a> {
             r.body.predicate() == crate::normal::INVALID_TRANSACTION,
             "unexpected prefix"
         );
+        let input = r.candidate().context("missing failed candidate")?;
         let policy = crate::SignaturePolicy::enrollment(r.body.context.protocol_version)?;
         self.resolve_key_reveals(
             &input.key_reveals,
@@ -554,13 +554,57 @@ impl<'a> NativeParent<'a> {
 
     /// Apply the authenticated outcome using the prefix reproduced by the EVM and the authenticated source plan.
     pub fn apply(
-        mut self,
-        r: &ReplayInputs,
+        self,
+        r: &NativeReplay,
         witnesses: Option<&[crate::key_reveal::KeyRevealSidecar]>,
         requests: &[crate::hub::HubRequest],
         hub: [u8; 20],
         updated_source: Option<Root>,
         outbox: Option<crate::bridge::Checkpoint>,
+    ) -> Result<Effects> {
+        self.transition(
+            r,
+            witnesses,
+            requests,
+            hub,
+            updated_source,
+            outbox,
+            r.header.kind == NORMAL,
+        )
+    }
+
+    /// Called on a fresh parent after checking the actual disciplinary root.
+    pub fn trial(
+        self,
+        r: &NativeReplay,
+        witnesses: Option<&[crate::key_reveal::KeyRevealSidecar]>,
+        requests: &[crate::hub::HubRequest],
+        hub: [u8; 20],
+        updated_source: Option<Root>,
+        outbox: Option<crate::bridge::Checkpoint>,
+    ) -> Result<Effects> {
+        ensure!(
+            r.header.kind == INVALID_PAYLOAD
+                && matches!(
+                    r.body.predicate(),
+                    crate::normal::INVALID_EXECUTION_HASH
+                        | crate::normal::INVALID_EXECUTION_BLOCK_SIZE
+                ),
+            "unexpected trial"
+        );
+        self.transition(r, witnesses, requests, hub, updated_source, outbox, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn transition(
+        mut self,
+        r: &NativeReplay,
+        witnesses: Option<&[crate::key_reveal::KeyRevealSidecar]>,
+        requests: &[crate::hub::HubRequest],
+        hub: [u8; 20],
+        updated_source: Option<Root>,
+        outbox: Option<crate::bridge::Checkpoint>,
+        execute: bool,
     ) -> Result<Effects> {
         let coinbase = self.producer(r)?;
         ensure!(
@@ -571,29 +615,22 @@ impl<'a> NativeParent<'a> {
             crate::normal::invalid_extent(
                 r.body.predicate(),
                 r.body.key_reveal_fault()?,
-                r.original_input.len() as u64,
+                r.original().len() as u64,
                 0,
                 self.execution().max_transactions,
             )?;
         }
-        let input = if r.header.kind != NO_REVEAL
-            && r.body.predicate() != crate::normal::INVALID_CANDIDATE_SSZ
-        {
-            use ssz::Decode;
-            let input = crate::normal::Input::from_ssz_bytes(&r.original_input)
-                .map_err(|_| anyhow::anyhow!("invalid candidate input"))?;
+        let input = r.candidate();
+        if let Some(input) = input {
             ensure!(
                 (input.transactions.len() as u64 > self.execution().max_transactions)
                     == (r.body.predicate() == crate::normal::INVALID_TRANSACTION_COUNT),
                 "candidate transaction count contradicts result"
             );
-            Some(input)
-        } else {
-            None
-        };
+        }
         let fault = r.body.key_reveal_fault()?;
         let key_penalty = r.header.kind == INVALID_PAYLOAD && fault.is_some();
-        let resolved = if r.header.kind == NORMAL || key_penalty {
+        let resolved = if execute || key_penalty {
             let input = input.context("missing canonical candidate")?;
             let policy = crate::SignaturePolicy::enrollment(r.body.context.protocol_version)?;
             let keys = self.resolve_key_reveals(
@@ -632,7 +669,7 @@ impl<'a> NativeParent<'a> {
         let mut identities = Vec::new();
         let mut withdrawals = vec![];
         let mut resolutions = EndBlockResolution::default();
-        if r.header.kind == NORMAL {
+        if execute {
             let e = r
                 .body
                 .context
@@ -940,7 +977,10 @@ mod tests {
         let network = NetworkInstanceID(Hash(record.body.context.network_instance_id));
         let parent = Hash(record.body.context.parent.consensus_root);
         let state = NativeParent::open(network, parent, &witness)?;
-        let mut input = record.replay_inputs();
+        let mut input = crate::normal::ReplayFields {
+            header: record.header.clone(),
+            body: record.body.clone(),
+        };
         assert_eq!(input.header.kind, 1);
         state.producer(&input)?;
         input.body.production =
@@ -1053,7 +1093,7 @@ mod tests {
             // Synthetic arithmetic boundary. R is removed before any deposits.
             state.config.custody.pool = u64::MAX - 9;
             state.apply(
-                &record.replay_inputs(),
+                record.native(),
                 Some(&record.key_reveal_witnesses),
                 items,
                 hub,

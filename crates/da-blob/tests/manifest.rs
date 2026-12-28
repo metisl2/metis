@@ -116,7 +116,7 @@ fn validator_reentry_batch() -> Result<()> {
             let step = &history["Steps"][count];
             let raw: Bytes = serde_json::from_value(step["Record"].clone())?;
             let signed = ReplayRecord::decode_canonical(&raw)?;
-            assert_eq!(inputs.as_ssz_bytes(), signed.replay.as_ssz_bytes());
+            assert_eq!(inputs.as_ssz_bytes(), signed.native().as_ssz_bytes());
             let h = inputs.header.height;
             let expected: Vec<B256> = serde_json::from_value(step["AuthStatementRoots"].clone())?;
             let actual = inputs.auth_roots()?;

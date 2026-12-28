@@ -63,8 +63,8 @@ fn signed_normal_vector() {
     ] {
         signing::signature(tag, root.0, sig, signer);
     }
-    let input = Input::from_ssz_bytes(&record.original_input).unwrap();
-    assert_eq!(input.as_ssz_bytes().as_slice(), &record.original_input[..]);
+    let input = Input::from_ssz_bytes(record.original()).unwrap();
+    assert_eq!(input.as_ssz_bytes().as_slice(), record.original());
     assert_eq!(input.transactions.len(), 4);
     assert_eq!(
         record.body.auction().unwrap().decision_window_start,
@@ -72,7 +72,7 @@ fn signed_normal_vector() {
     );
     assert_eq!(
         record.body.auction().unwrap().descriptor,
-        ObjectDescriptor::new(1, 1, &record.original_input)
+        ObjectDescriptor::new(1, 1, record.original())
     );
     assert_eq!(
         payload_commitment(

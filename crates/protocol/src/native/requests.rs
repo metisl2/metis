@@ -334,7 +334,7 @@ impl NativeParent<'_> {
     pub(super) fn consume(
         &mut self,
         parents: &BTreeMap<u64, Member>,
-        record: &ReplayInputs,
+        record: &NativeReplay,
         e: u64,
         hub: [u8; 20],
         requests: &[HubRequest],

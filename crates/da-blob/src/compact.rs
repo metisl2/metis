@@ -8,7 +8,7 @@ use metis_protocol::{
         AuctionProduction, Bid, BuildContext, CandidateBytes, DecisionEvidence, Head, Header,
         INVALID_CANDIDATE_SSZ, INVALID_KEY_REVEAL, INVALID_PAYLOAD, INVALID_TRANSACTION,
         MAX_CANDIDATE_BYTES, MAX_RECORD_BYTES, MIN_CANDIDATE_BYTES, NO_REVEAL, NORMAL, Production,
-        RESULT_PACING_SECONDS, ReconstructedReplay, ReplayInputs, ResultBody, Selection,
+        PublicReplay, RESULT_PACING_SECONDS, ReconstructedReplay, ResultBody, Selection,
         ValidatorProduction, invalid_extent,
     },
     payload::{CANDIDATE_OBJECT, NATIVE_SSZ, ObjectDescriptor},
@@ -36,8 +36,15 @@ pub(super) struct Entry<'a> {
 
 impl Entry<'_> {
     /// Check every preimage, including repeated CL-only UPDATEs.
-    pub fn check_publication(&self, row: &ReplayInputs, published: &mut [u8; 32]) -> Result<()> {
-        let plan = row.body.context.publication_plan;
+    pub fn check_publication(&self, row: &PublicReplay, published: &mut [u8; 32]) -> Result<()> {
+        self.check_anchor(
+            row.header.kind,
+            row.body.context.publication_plan,
+            published,
+        )
+    }
+
+    fn check_anchor(&self, kind: u8, plan: [u8; 32], published: &mut [u8; 32]) -> Result<()> {
         ensure!(
             self.anchor.is_some() == (*published != plan),
             "unexpected anchor extent"
@@ -50,7 +57,7 @@ impl Entry<'_> {
                 "anchor root differs from plan"
             );
         }
-        if row.header.kind == NORMAL {
+        if kind == NORMAL {
             *published = plan;
         }
         Ok(())
@@ -94,12 +101,12 @@ pub(super) fn preflight(
             _ => 0,
         };
         let mut prefix = COMMON + context;
-        let mut offset = ReplayInputs::auction_ssz_bytes();
+        let mut offset = PublicReplay::auction_ssz_bytes();
         let mut locator = None;
         match bytes[0] {
             VALIDATOR => {
                 prefix += HASH_AND_LENGTH;
-                offset = ReplayInputs::minimum_ssz_bytes();
+                offset = PublicReplay::minimum_ssz_bytes();
             }
             NORMAL => prefix += BID,
             NO_REVEAL => prefix += BID + HASH_AND_LENGTH,
@@ -380,15 +387,15 @@ pub(super) fn restore(
     ensure!(f.0.is_empty(), "unconsumed compact prefix");
     let original_input = CandidateBytes::new(tail.to_vec())
         .map_err(|_| anyhow::anyhow!("candidate exceeds native limit"))?;
-    ReplayInputs {
+    PublicReplay::reconstruct(
         header,
-        body: ResultBody {
+        ResultBody {
             context,
             production,
         },
         original_input,
-    }
-    .reconstruct(schedule)
+        schedule,
+    )
 }
 
 #[cfg(test)]
@@ -396,7 +403,6 @@ mod tests {
     use super::*;
     use crate::manifest::{MAX_BATCH_BYTES, visit_proven_stream};
     use alloy_primitives::{B256, Bytes};
-    use metis_protocol::normal::ReplayRecord;
     use serde::Deserialize;
     use ssz::Encode;
 
@@ -464,9 +470,6 @@ mod tests {
         assert_eq!(charged, 1008);
 
         // Isolate preflight framing and cursor rules using minimal record bodies.
-        let mut row =
-            ReplayRecord::decode_canonical(include_bytes!("../../../spec/testvectors/normal.ssz"))?
-                .replay_inputs();
         let mut published = anchors[0].root.0;
         let mut charged = 0;
         for batch in batches {
@@ -505,10 +508,7 @@ mod tests {
             let segment = preflight(&body, batch.len() as u32, published, usize::MAX)?;
             for (entry, step) in segment.records.iter().zip(batch) {
                 assert_eq!(published, anchors[step.parent].root.0);
-                row.header.height = step.height;
-                row.header.kind = step.kind;
-                row.body.context.publication_plan = anchors[step.plan].root.0;
-                entry.check_publication(&row, &mut published)?;
+                entry.check_anchor(step.kind, anchors[step.plan].root.0, &mut published)?;
                 let size = entry.anchor.map_or(0, <[u8]>::len);
                 assert_eq!(size, step.anchor_bytes);
                 assert_eq!(published, anchors[step.published].root.0);

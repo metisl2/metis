@@ -80,7 +80,11 @@ fn other_parent(
         "../../../spec/testvectors/requests/TestHubBacklogAcrossConsensusOnlyResults.json"
     ))?;
     let raw = hex::decode(history["Steps"][0]["Record"].as_str().unwrap())?;
-    let mut row = ReplayRecord::decode_canonical(&raw)?.replay_inputs();
+    let source = ReplayRecord::decode_canonical(&raw)?;
+    let mut row = metis_protocol::normal::ReplayFields {
+        header: source.header.clone(),
+        body: source.body.clone(),
+    };
     let parent = &mut row.body.context.parent;
     assert_ne!(parent.consensus_root, root.0);
     let opening = published::opening(root);
@@ -89,7 +93,12 @@ fn other_parent(
         row.body.context.publication_plan
     );
     parent.consensus_root = root.0;
-    let record = row.reconstruct(schedule)?;
+    let record = metis_protocol::normal::PublicReplay::reconstruct(
+        row.header,
+        row.body,
+        source.original().to_vec().try_into()?,
+        schedule,
+    )?;
     let bytes = record.inputs().as_ssz_bytes();
     let stream = compact::uncompressed_stream(&[compact::project(&bytes, None)]);
     let blobs = vec![common::pack_blob(&stream)];
@@ -104,8 +113,7 @@ fn other_parent(
     )?;
     alt.replay_commitment = append_replay_height(
         initial_replay_commitment(network, 1, 1, m.parent_block_id),
-        1,
-        &bytes,
+        record.inputs(),
     )?;
     alt.encoded_length = stream.len() as u64;
     alt.blob_hashes_root = blob_hash_root(&hashes);
