@@ -995,7 +995,8 @@ impl PublicReplay {
         use tree_hash::TreeHash;
         let c = &self.body.context;
         ensure!(
-            c.height.checked_sub(1) == Some(c.parent.h)
+            (MIN_CANDIDATE_BYTES..=MAX_CANDIDATE_BYTES).contains(&c.max_candidate_bytes)
+                && c.height.checked_sub(1) == Some(c.parent.h)
                 && self.header.height == c.height
                 && self.header.parent_id == c.parent.block_id
                 && self.header.network_instance_id == c.network_instance_id

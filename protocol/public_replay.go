@@ -154,7 +154,7 @@ func (p PublicReplay) checkedTail() ([]KeyRevealCommitment, error) {
 		return nil, err
 	}
 	c := p.body.BuildContext()
-	if c.MaxCandidateBytes > MaxCandidateBytes {
+	if c.MaxCandidateBytes < MinCandidateBytes || c.MaxCandidateBytes > MaxCandidateBytes {
 		return nil, errProduction
 	}
 	d := p.body.Decision()

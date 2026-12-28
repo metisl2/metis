@@ -1,5 +1,7 @@
 #[path = "../../test-support/archive.rs"]
 mod archive;
+#[path = "../../test-support/replay.rs"]
+mod replay;
 use archive::Fixture;
 #[path = "support/signature.rs"]
 mod signing;
@@ -7,11 +9,34 @@ mod signing;
 use alloy_primitives::hex;
 use metis_protocol::{
     Hash,
-    normal::{Input, ReplayRecord, ResultBody},
+    normal::{Input, NativeReplay, PublicReplay, ReplayRecord, ResultBody},
     payload::{ObjectDescriptor, payload_commitment},
 };
 use ssz::{Decode, Encode};
 use tree_hash::TreeHash;
+
+#[test]
+fn replay_candidate_limits() {
+    let bytes = include_bytes!("../../../spec/testvectors/normal.ssz");
+    let record = ReplayRecord::from_ssz_bytes(bytes).unwrap();
+    let outcomes = [1_048_575, 1_048_576, 8_388_608, 8_388_609].map(|limit| {
+        let mut body = record.body.clone();
+        body.context.max_candidate_bytes = limit;
+        let id = body.auction().unwrap().open(&body.context).auction_id();
+        let auction = body.auction_mut().unwrap();
+        auction.bid.auction_id = id.0;
+        auction.bid.payload = payload_commitment(id, auction.descriptor, &[]).0;
+        auction.selection.auction_id = id.0;
+        auction.selection.winning_bid = auction.bid.id();
+        let mut header = record.header.clone();
+        header.body_root = body.root();
+        let raw = replay::wire(&header, &body, record.original());
+        let public = PublicReplay::from_ssz_bytes(&raw);
+        let native = NativeReplay::from_ssz_bytes(&raw);
+        (public.is_ok(), native.is_ok())
+    });
+    assert_eq!(outcomes, [false, true, true, false].map(|ok| (ok, ok)));
+}
 
 #[test]
 fn signed_normal_vector() {
