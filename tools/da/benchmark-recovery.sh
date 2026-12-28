@@ -20,17 +20,7 @@ tar -xzf "$work/current/$fixture" -C "$work/fixture" gloas.blobs gloas.inputs.js
 
 for variant in old current; do
   tree="$work/$variant"
-  python3 - "$tree" "$root/tools/da/benchrecovery" "$work/$variant-overlay.json" "$variant" <<'PY'
-import json
-import sys
-from pathlib import Path
-
-tree, source, overlay = map(Path, sys.argv[1:4])
-overlay.write_text(json.dumps({"Replace": {
-    str(tree / "internal/l1sync/benchmark_recovery_test.go"): str(source / "recovery_test.go.in"),
-    str(tree / "internal/l1sync/benchmark_recovery_variant_test.go"): str(source / f"{sys.argv[4]}_test.go.in"),
-}}))
-PY
+  node tools/da/benchrecovery/overlay.mjs "$work" "$variant"
   (cd "$tree"; go test -overlay "$work/$variant-overlay.json" -c -o "$work/$variant.test" ./internal/l1sync)
 done
 
@@ -53,5 +43,5 @@ for ((sample=0; sample<samples; sample++)); do
     run_sample old
   fi
 done
-python3 "$root/tools/da/benchrecovery/summarize.py" "$work" "$samples" \
+node "$root/tools/da/benchrecovery/summarize.mjs" "$work" "$samples" \
     "$coverage_iterations" "$archive_iterations" | tee "$work/summary.tsv"

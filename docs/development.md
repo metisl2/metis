@@ -1,6 +1,6 @@
 # Build and Development Checks
 
-Run the commands on this page from the repository root. Install Git, Make, Go, rustup, Foundry, Node.js, pnpm, and Python 3.10 or later. See the [Makefile](../Makefile) and [CI workflow](../.github/workflows/check.yml) for toolchain selection and CI steps.
+Run the commands on this page from the repository root. Install Git, Make, Go, rustup, Foundry, Node.js and pnpm. See the [Makefile](../Makefile) and [CI workflow](../.github/workflows/check.yml) for toolchain selection and CI steps.
 
 Run `go run ./cmd/metis-node --help` to list the standalone node, Genesis, replay, and maintenance commands. Run `go run ./cmd/metis-node run --help` for the standalone node startup options. The development member commands live under `go run ./tools/devnet/command --help`.
 
@@ -104,8 +104,8 @@ Then run the following commands to reproduce the workflow checks locally, includ
 make bootstrap-go bootstrap-rust bootstrap-js &&
   go mod tidy -diff &&
   make check &&
-  python3 tools/da/benchcodec/run.py --check go &&
-  python3 tools/da/benchcodec/run.py --check rust &&
+  node tools/da/benchcodec/run.mjs --check go &&
+  node tools/da/benchcodec/run.mjs --check rust &&
   make check-docker
 ```
 
@@ -114,8 +114,8 @@ After the dependency checks above, use the commands below to reproduce an indivi
 | Job | Local command |
 | --- | --- |
 | Solidity | `make contracts-build lint-contracts test-contracts check-blob-solidity` |
-| Go | `go mod tidy -diff && make build-go lint-go test-go && python3 tools/da/benchcodec/run.py --check go` |
-| Rust | `make build-rust lint-rust test-rust && python3 tools/da/benchcodec/run.py --check rust` |
+| Go | `go mod tidy -diff && make build-go lint-go test-go && node tools/da/benchcodec/run.mjs --check go` |
+| Rust | `make build-rust lint-rust test-rust && node tools/da/benchcodec/run.mjs --check rust` |
 | JavaScript | `make lint-js test-js test-bridge-browser` (on Linux, install browser system dependencies with `pnpm --dir bridge-spa exec playwright install-deps chromium`) |
 | Replay | `make check-replay` |
 | Devnet | `make check-cli integration-check` |
@@ -482,15 +482,18 @@ To refresh after a reviewed archive change, set `METIS_REPLAY_PROOF_INPUTS` to a
 
 #### Measure Codec 1
 
-The Go and Rust CI jobs each compile the current measurement driver and adapter in the checkout. To check these interfaces locally, run `python3 tools/da/benchcodec/run.py --check go` and `python3 tools/da/benchcodec/run.py --check rust`. Each command removes its temporary test sources on exit. The paired performance comparison runs separately.
+The Go and Rust CI jobs each install Node.js and compile the current measurement driver and adapter in the checkout. To check these interfaces locally, run `node tools/da/benchcodec/run.mjs --check go` and `node tools/da/benchcodec/run.mjs --check rust`. The DA benchmark scripts use only Node.js built-ins. The paired performance comparison runs separately.
 
-Use separate checkouts, a fresh output path, Python 3.10 or later with assertions enabled, `/usr/bin/time` and the locked dependencies for each checkout. Build the old contract dependencies in its own checkout if necessary. The [driver](../tools/da/benchcodec/run.py) installs temporary Go and Rust test sources in both trees and removes them after compilation. Keep the original fixtures read-only and both trees idle during the run.
-
-To repeat the measurements in the [historical CSV](plans/m5-codec.csv), pin the driver, both implementations and the original capacity fixture. The driver at `5a8a1d87` reads the baseline's signed inputs. Compare layout and commitment fields separately from machine-dependent timings.
+Use separate checkouts, a fresh output path, `/usr/bin/time` and the locked dependencies for each checkout. Build the old contract dependencies in its own checkout if necessary. The [driver](../tools/da/benchcodec/run.mjs) creates temporary Go and Rust test sources exclusively and removes its own files even on compilation failure. Keep the original fixtures read-only and both trees idle during the run. Prepare the baseline once:
 
 ```sh
 mkdir -p build
 git worktree add --detach build/codec-old c8f28ee00e5f6c263c142951562b46632bee1b74
+```
+
+To repeat the [historical CSV](plans/m5-codec.csv) only, use Python 3.10 or later with assertions enabled and the driver pinned at `5a8a1d87`. That driver reads the baseline's signed inputs. Compare layout and commitment fields separately from machine-dependent timings.
+
+```sh
 git worktree add --detach build/codec-compact 5a8a1d87bc53cb3742bf8d81686fdae703d0aae3
 python3 build/codec-compact/tools/da/benchcodec/run.py build/codec-old build/codec-compact build/codec-historical
 python3 build/codec-compact/tools/da/benchcodec/report.py build/codec-historical > build/codec-historical.csv
@@ -499,17 +502,21 @@ python3 build/codec-compact/tools/da/benchcodec/report.py build/codec-historical
 For a current comparison, keep the same `build/codec-old` checkout and run the commands below. Both versions use the current signed capacity fixture. Run `go test -count=1 ./node -run '^TestPublishedOpenings$'` to check the parent openings at all possible split heights. The historical Rust frame timer includes the legacy record boundary check. The current frame timer covers bounded decompression, with conditional record preflight included in the visit and full timers.
 
 ```sh
-python3 tools/da/benchcodec/run.py build/codec-old . build/codec-run
-python3 tools/da/benchcodec/report.py build/codec-run > build/codec.csv
+node tools/da/benchcodec/run.mjs build/codec-old . build/codec-run
+node tools/da/benchcodec/report.mjs build/codec-run > build/codec.csv
 go test -run '^$' -bench '^(BenchmarkReplayDictionary|BenchmarkPreparedHistory)$' -benchmem -count=5 ./da
 bash tools/da/indexed-backlog.sh
 ```
 
-Repeat the last two commands in the baseline checkout. The driver runs each implementation separately in old/new order, first Go, then Rust release. Compare `*.semantic` (signed and canonical bytes, RecordHash, signing statements and roots) and `*.fold` (dictionary and each Replay, Auth and BlockID step) at common endpoints. Use `heights.csv` to compare delivered, wire and SSZ lengths by height after a split. `segments` in [the measured CSV](plans/m5-codec.csv) lists `count:codec:q:e` in order. `tx` counts groups of up to six positions per Batch. `groups` counts occupied 127-byte payload groups. `tail` sums unused payload bytes. All time columns are nanoseconds. `bytes` and `allocs` measure Go allocation deltas including archive reads for the Builder; `heapInUse` samples the heap after construction and reads. Check `go.log` and `rust.log` for whole-process peak resident memory. Use `go tool cover -html=build/codec-run/new/calls.out -o build/calls.html` in the matching tree to inspect the separate one-pass counts. The idle profile checks five appends and one seal across ten probes. See [measurement boundaries and results](plans/m5.md#compact-record-measurements).
+Repeat the last two commands in the baseline checkout. The driver runs each implementation separately in old/new order, first Go, then Rust release. Keep the complete output directories, including each Batch's JSON Manifest. The [report](../tools/da/benchcodec/report.mjs) checks coverage of every height in all three modes, pairs five rounds after warmup and takes the median of per-round totals, using the peak `heapInUse` within each round.
+
+Compare `*.semantic` for signed and canonical native bytes, RecordHash, signing statements and roots. The report checks the last step of every `*.fold` against its Manifest and compares all steps for matching Batch intervals across modes. Across implementations, dictionaries, Auth and BlockID steps must match at common endpoints. The Replay commitment diverges from the first height whose public projection drops original bytes. Use `heights.csv` to compare delivered, wire and SSZ lengths by height after a split.
+
+`segments` in [the measured CSV](plans/m5-codec.csv) lists `count:codec:q:e` in order. `tx` counts groups of up to six positions per Batch. `groups` counts occupied 127-byte payload groups. `tail` sums unused payload bytes. All time columns are nanoseconds. `bytes` and `allocs` measure Go allocation deltas including archive reads for the Builder; `heapInUse` samples the heap after construction and reads. Check `go.log` and `rust.log` for whole-process peak resident memory. Use `go tool cover -html=build/codec-run/new/calls.out -o build/calls.html` in the matching tree to inspect the separate one-pass counts. The idle profile checks five appends and one seal across ten probes. See [measurement boundaries and results](plans/m5.md#compact-record-measurements).
 
 ### Publication gas comparison
 
-Use a checkout that includes the individual-leaf baseline A at `85ea9050772c55380c3045caeab86d2e68bde9d1`, the current contracts and their installed dependencies. Use Foundry 1.10.1 with solc 0.8.39, Go and Python 3. From the repository root run the following commands.
+Use a checkout that includes the individual-leaf baseline A at `85ea9050772c55380c3045caeab86d2e68bde9d1`, the current contracts and their installed dependencies. Use Foundry with Amsterdam support, solc 0.8.39, Go and Node.js. The current comparison used Foundry 1.11.0. The archived comparisons used 1.10.1. From the repository root run the following commands.
 
 ```sh
 make contracts-build
@@ -518,4 +525,12 @@ bash tools/da/benchcoverage/publication/run.sh
 
 The script prints the evidence directory. It builds the same driver against each snapshot’s Go and Solidity sources. Use each snapshot’s encoder and proof implementation through the two benchmark adapters. Both sides use Full registration and Compact continuation. Inspect `build.txt` for source identities and tool versions. It creates signed histories with `TestPublicationGasInputs`, collects one real Batch per size and checks recovery before exporting the Prepared JSON and raw Blobs in `batches/`. To replay those exact inputs, copy that directory into a fresh work directory and pass the work directory as the script's first argument. Keep prior evidence separate. Source and compiler artifacts are under `A/` and `C/`. Before writing any files, the generator checks that its schedule contains 24 distinct sizes. The input check requires the exact set of 24 JSON and Blob pairs, including when reusing a directory. The harness regenerates KZG sidecars and uses disposable accounts on an isolated Amsterdam Anvil instance with independent snapshots. Each pair uses the same proxy, authorized senders, nonce sequence and ranges. Deployment, permissions, schedule setup and settlement are excluded.
 
-Check `receipts/` for calldata, position hashes, logs, post-call bitmaps and type-3 receipts. Run `python3 /path/to/tools/da/benchcoverage/publication/summarize.py` from the evidence directory to recheck compiler settings, storage, selectors and pairwise equality of the shared inputs. `transactions.csv` retains failures and orphaned calls. In `reorg` only the last registration remains canonical. With 16 activations at N=133, 193 and 255, compare the second and third `reorg` receipts. The same signed transaction must change from continuation to registration plus publication after the rewind and stay within its 400,000 gas limit. `missing` measures a failed compact transaction separately. `summary.csv` reports successful canonical execution and Blob Gas separately, counting calldata zero bytes and grouping execution by method. For each matched transaction the calldata difference must equal 32 times the proof node difference. Check 60 paired successes and both event formats independently. Compare normalized extents, ordered hashes and the shared 224 Manifest bytes. Each side must use its own root and ID. Run `bash tools/da/benchmark-coverage.sh` for reverse-order publication, repeats and 64-Batch settlement. Reproduce the older old/flat source substitution experiment using that entire checkout at `85ea9050`. The recovery benchmark uses its own historical snapshots. Compare with [M5 measurements and limitations](plans/m5.md#fixed-six-blob-publication).
+Check `receipts/` for calldata, position hashes, logs, post-call bitmaps and type-3 receipts. To recheck the results, set `WORK` to a copy of the evidence directory. The first command below checks the inputs only. The second checks compiler settings, storage, selectors and paired receipts before rewriting both CSVs. It checks each event's transaction and block hashes against its receipt and the current publisher's BatchID and root against the exported Batch.
+
+```sh
+script="$PWD/tools/da/benchcoverage/publication/summarize.mjs"
+(cd "$WORK" && node "$script" --inputs)
+(cd "$WORK" && node "$script")
+```
+
+`transactions.csv` retains failures and orphaned calls. In `reorg` only the last registration remains canonical. With 16 activations at N=133, 193 and 255, compare the second and third `reorg` receipts. The same signed transaction must change from continuation to registration plus publication after the rewind and stay within its 400,000 gas limit. `missing` measures a failed compact transaction separately. `summary.csv` reports successful canonical execution and Blob Gas separately, counting calldata zero bytes and grouping execution by method. For each matched transaction the calldata difference must equal 32 times the proof node difference. Check 60 paired successes and both event formats independently. Compare normalized extents, ordered hashes and the shared 224 Manifest bytes. Each side must use its own root and ID. Run `bash tools/da/benchmark-coverage.sh` for reverse-order publication, repeats and 64-Batch settlement. Reproduce the older old/flat source substitution experiment using that entire checkout at `85ea9050`. The recovery benchmark uses its own historical snapshots. Compare with [M5 measurements and limitations](plans/m5.md#fixed-six-blob-publication).
