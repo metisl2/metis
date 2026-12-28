@@ -48,7 +48,7 @@ for name in first next; do
     block=$(cast receipt "$(jq -er .transactionHash "$work/first.accepted.json")" blockNumber --rpc-url "$el")
     jq -e --argjson block "$block" '(.carriers|length)>0 and all(.carriers[]; .blockNumber < $block)' "$work/next.publication.json" >/dev/null
     node tools/genesis/register-checkpoint.mjs "$work" consume-accepted "$(jq -er .acceptedID "$work/first.accepted.json")"
-    METIS_DA_PREFIX="$PWD/$work" go test -v -count=1 ./internal/noderun -run '^TestDAFinalizedColdPrefix$'
+    METIS_DA_PREFIX="$PWD/$work" node tools/run-go-tests.mjs ./internal/noderun TestDAFinalizedColdPrefix
     node tools/da/check-finalized.mjs "$work" prefix
     jq -e '.restart.Result.Finalized.H==2 and .restart.Result.daFinalized.H==5' "$work/da-prefix.json" >/dev/null
   fi
@@ -56,8 +56,9 @@ done
 if [[ ${2:-} == safe ]]; then
   (export METIS_SAFE_REPLAY_RUN="$PWD/$work"
    cd cmd/metis-node
-   "$METIS_SAFE_REPLAY_RUN/safe.test" -test.v -test.run '^TestSafeDAReplayOnEthereum$'
-   METIS_UNAPPROVED_SAFE=1 "$METIS_SAFE_REPLAY_RUN/unapproved.test" -test.v -test.run '^TestSafeDAReplayOnEthereum$')
+   safe_check=(node ../../tools/run-go-tests.mjs TestSafeDAReplayOnEthereum --)
+   "${safe_check[@]}" "$METIS_SAFE_REPLAY_RUN/safe.test"
+   METIS_UNAPPROVED_SAFE=1 "${safe_check[@]}" "$METIS_SAFE_REPLAY_RUN/unapproved.test")
 fi
 accepted=$(jq -er .acceptedID "$work/next.accepted.json")
 node tools/genesis/register-checkpoint.mjs "$work" consume-accepted "$accepted"
@@ -97,8 +98,9 @@ if [[ ${2:-} == safe ]]; then
 fi
 mv "$work/native-control" "$work/history"
 trap - EXIT
-METIS_GENESIS_SOURCE_DIR="$PWD/$work/source" METIS_RECOVERED_SETTLEMENT="$PWD/$work" go test -tags metis_dev_recovery -count=1 ./rpc -run '^TestRecoveredSettlementRPC$'
-METIS_ACCEPTED_ARCHIVE="$PWD/$work" go test -count=1 ./l1source/checkpoint -run '^TestAcceptedEvidenceIdentity$'
+METIS_GENESIS_SOURCE_DIR="$PWD/$work/source" METIS_RECOVERED_SETTLEMENT="$PWD/$work" \
+  node tools/run-go-tests.mjs ./rpc -tags=metis_dev_recovery TestRecoveredSettlementRPC
+METIS_ACCEPTED_ARCHIVE="$PWD/$work" node tools/run-go-tests.mjs ./l1source/checkpoint TestAcceptedEvidenceIdentity
 
 node tools/genesis/register-checkpoint.mjs "$work" audit
 checkpoint=$(jq -er .checkpoint "$work/first.accepted.json")
@@ -109,20 +111,27 @@ sender=$(cast rpc eth_getTransactionByHash "$inclusion" --rpc-url "$el" | jq -er
 test "$(cast to-check-sum-address "$sender")" = "$payer"
 jq -e '.pending==[] and .alerts==[] and .nonce>=2' "$work/window/registration-status.json" >/dev/null
 
-checks=TestFinalizedArchiveMaintenance
-if [[ ${2:-} == safe ]]; then checks+='|TestInvalidCandidateRelease'; fi
+checks=(TestFinalizedArchiveMaintenance)
+if [[ ${2:-} == safe ]]; then checks+=(TestInvalidCandidateRelease); fi
 if [[ ${2:-} == safe || ${2:-} == snapshot ]]; then
   METIS_SETTLED_ANCHORS="$PWD/$work" METIS_RETENTION_FIXTURE="$PWD/$work" \
-    go test -tags metis_dev_recovery -v -count=1 ./node -run '^Test(SettledAnchorCarriers|BoundOfflineSignaturePrune)$'
-  checks+='|TestRecoveredPublicationPrefix|TestRecoveredSigningHistory|TestOfflineReplayNeedsFinality|TestRecoveredInheritEndpoint|TestRecoveredHistoryBoundary|TestRecoveredFinalityHalt|TestRecoveredFinalitySuffix'
-  checks+='|TestArchiveFinalityHalt|TestValidatorArchiveSignedConflict'
+    node tools/run-go-tests.mjs ./node -tags=metis_dev_recovery TestSettledAnchorCarriers TestBoundOfflineSignaturePrune
+  checks+=(
+    TestRecoveredPublicationPrefix TestRecoveredSigningHistory TestOfflineReplayNeedsFinality
+    TestRecoveredInheritEndpoint TestRecoveredHistoryBoundary TestRecoveredFinalityHalt
+    TestRecoveredFinalitySuffix TestArchiveFinalityHalt TestValidatorArchiveSignedConflict
+  )
 fi
 if [[ ${2:-} == snapshot ]]; then
-  checks+='|TestFinalizedHistoryLifecycle|TestValidatorHistoryWitness|TestNativeOnlyHistoryWitness|TestHistoryAuditPreservesEvidence'
-  METIS_RETENTION_FIXTURE="$PWD/$work" go test -tags metis_dev_recovery -v -count=1 -timeout 20m ./node -run '^TestHistoryPruneCrash$'
+  checks+=(
+    TestFinalizedHistoryLifecycle TestValidatorHistoryWitness TestNativeOnlyHistoryWitness
+    TestHistoryAuditPreservesEvidence TestTentativeFinalityConflict TestTentativeCandidateConflict
+  )
+  METIS_ACCEPTED_ARCHIVE="$PWD/$work" node tools/run-go-tests.mjs ./cmd/metis-da TestReplayCheckpointAcceptedOutput
+  METIS_RETENTION_FIXTURE="$PWD/$work" node tools/run-go-tests.mjs ./node -tags=metis_dev_recovery -timeout=20m TestHistoryPruneCrash
 fi
-METIS_RETENTION_FIXTURE="$PWD/$work" go test -tags metis_dev_recovery -v -count=1 -timeout 30m ./internal/noderun -run "^($checks)$"
-METIS_SETTLEMENT_GAP="$PWD/$work" go test -count=1 ./internal/noderun -run '^TestSettlementWithoutBlobAccess$'
+METIS_RETENTION_FIXTURE="$PWD/$work" node tools/run-go-tests.mjs ./internal/noderun -tags=metis_dev_recovery -timeout=30m "${checks[@]}"
+METIS_SETTLEMENT_GAP="$PWD/$work" node tools/run-go-tests.mjs ./internal/noderun TestSettlementWithoutBlobAccess
 if [[ -z ${2:-} || ${2:-} == safe ]]; then
   node tools/da/export-accepted-range.mjs "$work"
   # A valid prefix can change the stream while preserving the receipt and all padding.
@@ -142,7 +151,7 @@ fi
 if [[ ${2:-} == snapshot ]]; then
   # A snapshot starting at H2 needs two later Accepted endpoints and live
   # successors outside both retention windows.
-  METIS_ROTATION_SOURCE="$PWD/$work" go test -count=1 -v ./internal/noderun -run '^TestProduceRotationTail$'
+  METIS_ROTATION_SOURCE="$PWD/$work" node tools/run-go-tests.mjs ./internal/noderun TestProduceRotationTail
   bash tools/da/prepare-range.sh "$work" rotation 6
   node tools/genesis/register-checkpoint.mjs "$work" settlement-rotation --range rotation
   node tools/da/accept-local.mjs "$work" rotation

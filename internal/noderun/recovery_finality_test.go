@@ -22,6 +22,7 @@ import (
 	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/da"
 	"github.com/metisl2/metis/internal/jsonfile"
+	"github.com/metisl2/metis/internal/testda"
 	"github.com/metisl2/metis/l1source"
 	"github.com/metisl2/metis/l1source/checkpoint"
 	"github.com/metisl2/metis/node"
@@ -825,25 +826,26 @@ func TestTentativeCandidateConflict(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		tip, err := remote.node.Records().InstalledReplay(5)
+		// H5 is an INVALID_PAYLOAD auction. Rebind its bid and selection to
+		// the new publication plan so the peer can fetch the original candidate.
+		encoded, err := remote.node.Records().InstalledRecord(5)
 		if err != nil {
 			t.Fatal(err)
 		}
-		build := tip.BuildContext()
-		build.PublicationPlan, err = remote.image.UpdateRoot(build, other)
+		record, err := protocol.DecodeRecord(encoded)
 		if err != nil {
 			t.Fatal(err)
 		}
-		tip.ResultBody = protocol.ValidatorBuild{Context: build}.Body()
-		tip.Header.BodyRoot, err = tip.BodyRoot()
+		record.Open.PublicationPlan, err = remote.image.UpdateRoot(record.BuildContext(), other)
 		if err != nil {
 			t.Fatal(err)
 		}
-		root, err := protocol.HashTreeRoot(&tip.Header)
+		id := testda.RecommitRecord(t, record)
+		tip, err := record.ReplayInputs()
 		if err != nil {
 			t.Fatal(err)
 		}
-		view := alternateReplayTip{remote.node.History().Records(), tip, common.Hash(protocol.DeriveBlockID(protocol.HeaderRoot(root)))}
+		view := alternateReplayTip{remote.node.History().Records(), tip, id}
 		inputs := rangeTestInputs{remote, view, func(h uint64, b *storage.ReplayBundle) {
 			if h == 5 {
 				b.Record, b.Source = nil, raw

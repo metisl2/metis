@@ -5,7 +5,7 @@ work=$1
 rpc=$2
 source tools/executor/static-store.sh
 trap m7_stop_store EXIT
-METIS_EXECUTOR_ARCHIVE="$(cd "$work" && pwd)" go test -count=1 ./executor/publication -run '^TestS3RejectedStageLeavesAcceptedKeyAvailable$'
+METIS_EXECUTOR_ARCHIVE="$(cd "$work" && pwd)" node tools/run-go-tests.mjs ./executor/publication TestS3RejectedStageLeavesAcceptedKeyAvailable
 dir=$(mktemp -d "$work/budget-pause.XXXXXX")
 mkdir "$dir/inbox"
 ref=$(jq -er .rootRef "$work/static-history-manifest.json")

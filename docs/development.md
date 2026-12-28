@@ -1,6 +1,6 @@
 # Build and Development Checks
 
-Run the commands on this page from the repository root. Install Git, Make, Go, rustup, Foundry, Node.js and pnpm. See the [Makefile](../Makefile) and [CI workflow](../.github/workflows/check.yml) for toolchain selection and CI steps.
+Run the commands on this page from the repository root. Install Git, Make, Go, rustup, Foundry, Node.js and pnpm. For `make check`, also start Docker and install the AWS CLI (`aws`) for the local S3 fixtures. See the [Makefile](../Makefile) and [CI workflow](../.github/workflows/check.yml) for toolchain selection and CI steps.
 
 Run `go run ./cmd/metis-node --help` to list the standalone node, Genesis, replay, and maintenance commands. Run `go run ./cmd/metis-node run --help` for the standalone node startup options. The development member commands live under `go run ./tools/devnet/command --help`.
 
@@ -11,6 +11,8 @@ make bootstrap && make check
 ```
 
 Bootstrap needs network access to update Rust stable, including rustfmt and Clippy, install the latest golangci-lint with the current Go toolchain, and restore project dependencies from the lockfiles. The JavaScript and Devnet jobs select pnpm and Node.js from the root `package.json`. CI resolves the latest stable Go, Rust, and Foundry releases. The development DA audit tools use the latest stable Node.js. System contracts use Solidity 0.8.39, the Amsterdam EVM and the via-IR compiler pipeline. The default optimizer uses 200 runs. Both bridge dispatchers and the `DeployL1.s.sol` deployment script use one run.
+
+`make bootstrap` includes `make bootstrap-nextest`, which installs cargo-nextest 0.9.154 in `.local/bin`. Replay and the Bridge, Snapshot and Safe scenarios use the same version in CI. Both `make check-replay` and `tools/da/settlement-live.sh` find the local installation automatically. Before running individual replay scripts or other callers of `tools/l1/source-history.sh` such as `tools/da/indexed-live.sh`, run `export PATH="$PWD/.local/bin:$PATH"` in the repository root.
 
 Run `pnpm install --frozen-lockfile` from the repository root to restore dependencies. The TypeScript SDK, browser bridge, devnet integration tests, repository tools, and test vector scripts each declare their own dependencies and share the root lockfile.
 
@@ -26,11 +28,12 @@ Run `pnpm install --frozen-lockfile` from the repository root to restore depende
 | `make contracts-build && pnpm --filter @metisl2/tools test` | Build the contracts and run the tools' Outbox proof and checkpoint registration tests |
 | `pnpm --filter @metisl2/integration test` | Run the devnet integration tests used by `make integration-check` |
 | `make test` | Build the contracts and run pnpm workspace tests, the Chromium bridge tests, seven devnet scenarios, and Go, Rust, and Solidity tests |
-| `make check` | Run the local build, lint, workspace, devnet, Blob, replay and CLI checks |
+| `make check` | Run the local build, lint, workspace, devnet, Go fixture, Blob, replay and CLI checks |
 | `make check-cli` | Build the four production commands and verify their command trees, help and argument validation |
 | `make check-docker` | Check release tag naming and build and test the Node, DA, and Executor container images locally with Docker and jq |
+| `make check-go-fixtures` | Check bid journal capacity, disk-full recovery and S3 publication with Docker and the AWS CLI |
 | `make check-blob` | Build contracts and run the Go, Rust, and Solidity Blob checks |
-| `make check-replay` | Build contracts and run the Go and Rust Blob checks, cross-language claim proofs, six archive replays, interval Witness checks, and queue checks |
+| `make check-replay` | Build contracts and run the Go and Rust Blob checks, cross-language claim proofs, large admission replay, six archive replays, interval Witness checks, and queue checks |
 | `make -k recovery-check` | Run the operator rotation, network isolation, and targeted Go race checks |
 
 ## Verification Strategy
@@ -90,7 +93,15 @@ Solidity compiles and tests the contracts and uploads `contracts/out` as `contra
 
 Go checks `go.mod` and `go.sum` with `go mod tidy -diff` before building. The `make test-go` target requires Docker and starts Rustack for the KMS, STS, and S3 tests. Each Go test package has a 45-minute timeout. The recovery tests reopen PathDB using the [pinned Metis fork of geth](../go.mod) and wait for both [history readers](../storage/README.md#node-databases-and-geth-reuse) on startup. The Genesis tests check the fixed system addresses across Go, Solidity, and the published V1 rules. Rust and JavaScript use Cargo `--locked` and pnpm `--frozen-lockfile` in their Make targets. Solidity, Recovery and Settlement require a committed `contracts/soldeer.lock` and check that Soldeer leaves it unchanged during installation.
 
-Reproduce the Solidity dependency installation from the checkout with:
+The Go job also runs `make check-go-fixtures`. The [fixture script](../tools/go-fixtures.sh) runs `TestBidUpdateCapacity` with an injected clock, `TestPressureRecovery` on a dedicated 32 MiB tmpfs, and four discovery and rewind tests in a fresh local Rustack bucket. It supplies test credentials. The live relay pressure and incremental publication load tests remain on demand.
+
+Replay runs [the admission check](../tools/replay/admission.sh) as part of `make check-replay`. Go exports a fresh 8 MiB candidate with `TestAdmissionStateShardResources`. Rust consumes that export in `admission_state_shard_resources`.
+
+The Go fixture, Replay and Settlement scripts enforce the same checks locally and in CI. The [Go test runner](../tools/run-go-tests.mjs) selects exact names with `go test -json -count=1` or converts a precompiled binary's events with `go tool test2json`. Each invocation requires a run and pass event for every selected test, a complete package result and a successful exit. Skips, missing results and incomplete streams fail the command. Run `node --test tools/run-go-tests.test.mjs` to check this behavior.
+
+Each required Rust replay runs separately with `cargo nextest run --locked`, `--no-tests=fail` and `-- --exact NAME`. Replays marked `#[ignore]` also use `--run-ignored=only`. The ordinary Rust workspace suite still runs with `cargo test --workspace --locked`.
+
+Reproduce the Solidity dependency installation from the checkout using these commands.
 
 ```sh
 git cat-file -e HEAD:contracts/soldeer.lock &&
@@ -101,7 +112,7 @@ git cat-file -e HEAD:contracts/soldeer.lock &&
 Then run the following commands to reproduce the workflow checks locally, including compilation of both Codec 1 measurement adapters.
 
 ```sh
-make bootstrap-go bootstrap-rust bootstrap-js &&
+make bootstrap-go bootstrap-rust bootstrap-nextest bootstrap-js &&
   go mod tidy -diff &&
   make check &&
   node tools/da/benchcodec/run.mjs --check go &&
@@ -114,7 +125,7 @@ After the dependency checks above, use the commands below to reproduce an indivi
 | Job | Local command |
 | --- | --- |
 | Solidity | `make contracts-build lint-contracts test-contracts check-blob-solidity` |
-| Go | `go mod tidy -diff && make build-go lint-go test-go && node tools/da/benchcodec/run.mjs --check go` |
+| Go | `go mod tidy -diff && make build-go lint-go test-go check-go-fixtures && node tools/da/benchcodec/run.mjs --check go` |
 | Rust | `make build-rust lint-rust test-rust && node tools/da/benchcodec/run.mjs --check rust` |
 | JavaScript | `make lint-js test-js test-bridge-browser` (on Linux, install browser system dependencies with `pnpm --dir bridge-spa exec playwright install-deps chromium`) |
 | Replay | `make check-replay` |
@@ -129,14 +140,14 @@ The [Recovery Regression workflow](../.github/workflows/recovery.yml) runs on pu
 
 The [Settlement Regression workflow](../.github/workflows/settlement.yml) runs on pull requests and daily at 21:43 UTC on the default branch. To run all four scenarios manually, select **Actions → Settlement Regression → Run workflow**. Each scenario starts a separate minimal-preset Ethereum network. The jobs run independently, even if one fails.
 
-After installing the locked dependencies above, start Docker with Compose v2 or later and install jq and ripgrep. For Bridge and the [offline Indexed check](plans/m5.md#archive-replay-and-settlement-tags), also install the AWS CLI (`aws`). Each test configures one local S3 bucket with test credentials. No AWS account is required. Run these commands from the repository root. Each scenario must finish successfully and report the checks in the table.
+After installing the locked dependencies above, start Docker with Compose v2 or later and install jq and ripgrep. Bridge and the [offline Indexed check](plans/m5.md#archive-replay-and-settlement-tags) also require the AWS CLI (`aws`). They use local S3 buckets with test credentials. No AWS account is required. The workflow uses the exit status of the same scenario commands shown below. Each script checks its results before exiting.
 
 | Scenario | Local command | Required checks |
 | --- | --- | --- |
-| Bridge | `make contracts-build && bash tools/da/settlement-live.sh bridge` | `bridge_ranges` |
-| Snapshot | `make contracts-build && bash tools/da/settlement-live.sh snapshot` | `TestDAFinalizedColdPrefix`, `TestDAFinalizedSnapshot`, `finalized_snapshot_interval`, `snapshot::finalized_snapshot_normal` |
-| Safe replay | `make contracts-build && bash tools/da/settlement-live.sh safe` | `TestSafeDAReplayOnEthereum` must pass before the finalized recovery and fault checks finish |
-| DA finalized | `make contracts-build && bash tools/da/live-check.sh` | `DA finalized stages 1-6 passed` and independent Safe replay |
+| Bridge | `make contracts-build && bash tools/da/settlement-live.sh bridge` | `bridge_ranges`, `TestS3LiveRewindRestore` |
+| Snapshot | `make contracts-build && bash tools/da/settlement-live.sh snapshot` | `TestTentativeFinalityConflict`, `TestTentativeCandidateConflict`, `TestReplayCheckpointAcceptedOutput`, `TestDAFinalizedColdPrefix`, `TestDAFinalizedSnapshot`, `exported_snapshot_batches`, `finalized_snapshot_interval`, `snapshot::finalized_snapshot_normal` |
+| Safe replay | `make contracts-build && bash tools/da/settlement-live.sh safe` | `safe.test` and `unapproved.test` must each pass `TestSafeDAReplayOnEthereum` before the finalized recovery and fault checks |
+| DA finalized | `make contracts-build && bash tools/da/settlement-live.sh da-finalized` | Verify stages 1–6 in the [publication check](../tools/da/live-check.sh), then complete the independent Safe replay |
 
 Run `bash tools/da/settlement-live.sh custody` on a fresh network for the H98–102 cross-range release and default 1,024-height window. It creates two Accepted endpoints and drives the local head through H1224. The DA job uses no Prover or acceptance. Check `build/replay-da.*/da-stage-{1..6}.json` for the raw settlement results, authenticated scans and masks. Expect null, H2, H2, H2, H5 and H5 including the first offline read. The Snapshot job publishes H3–5 before accepting H2. Compare `authenticate` and `restart` in `da-prefix.json`. Both must show Finalized H2, DA H5 and complete bitmaps at their respective authenticated execution hashes. The restart retains authenticated H2 and clears only the DA index. The imported Snapshot test checks two distinct ways to close the H3 gap, a separate publication and a higher locally matched Finalized endpoint. See [M5](plans/m5.md#finalized-publication-progress).
 
@@ -419,7 +430,7 @@ Run `make contracts-build` and start each live gate with a fresh local deploymen
 | `bash tools/da/settlement-live.sh bridge` | 18 | Enabled Outbox, two messages, H18/E17 recovery and Rust `bridge_ranges` | Local only |
 | `bash tools/da/settlement-live.sh bridge-penalty` | Accepted penalty, then its first NORMAL successor | `da-recovered.json` matches the penalty Head and AcceptedID with an empty Gap. `bridge-penalty-continuation.log` checks the first outbound message, receipt and Outbox root against the native chain. | Local only |
 
-For each exported pair run `cargo run --locked --quiet -p metis-da-blob --bin verify-da -- "$RUN/$NAME.inputs.json" "$RUN/$NAME.blobs"` with the matching prefix, for example `first`, `next`, `maximum` or `capacity`. Compare the output network, ordered IDs, height and execution-time interval, three commitments and total Blob count to that run's Prepared list and acceptance. Exercise publication and branch replacement separately with `bash tools/da/live-check.sh`, `bash tools/da/indexed-live.sh` and `bash tools/da/settlement-reorg.sh`.
+For each exported pair run `cargo run --locked --quiet -p metis-da-blob --bin verify-da -- "$RUN/$NAME.inputs.json" "$RUN/$NAME.blobs"` with the matching prefix, for example `first`, `next`, `maximum` or `capacity`. Compare the output network, ordered IDs, height and execution-time interval, three commitments and total Blob count to that run's Prepared list and acceptance. Exercise publication and branch replacement separately with `bash tools/da/settlement-live.sh da-finalized`, `bash tools/da/indexed-live.sh` and `bash tools/da/settlement-reorg.sh`.
 
 The Safe gate runs `bash tools/da/replay-fault-check.sh "$RUN" next`. To repeat it after shutdown, keep both one-Blob exports, the closed producer, recovered node, Prepared archive, publication evidence and captured History including `2.alternate.history.json`. Run outside the original Compose environment with Docker and the AWS CLI available. Without a Compose project or archive config the script populates a disposable local bucket from the saved Blobs. It uses `inputs export --l1-evidence` with the H5 AcceptedID for both closed nodes. The live gate also compares that output with a direct L1 export.
 

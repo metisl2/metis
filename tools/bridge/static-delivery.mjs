@@ -5,7 +5,7 @@ import { promisify } from "node:util";
 import { withObjectFault } from "./static-outage.mjs";
 import { bridgeMessageID, envelopeType, bridgeRootIdentityID } from "@metisl2/sdk/bridge";
 const exec = promisify(execFile);
-import { readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import {
   createPublicClient,
@@ -33,6 +33,7 @@ import {
   staticExecution,
 } from "@metisl2/sdk/static-execution";
 import { parseProtocolJSON, stringifyProtocolJSON } from "../da/protocol-json.mjs";
+import { runGoTests } from "../run-go-tests.mjs";
 const [work, origin, range] = process.argv.slice(2);
 const file = (p) => join(work, p),
   load = (p) => parseProtocolJSON(readFileSync(file(p))),
@@ -200,16 +201,18 @@ async function checkPublicPlan(base, tx, refs, ids, protectedData) {
     refs,
     ids,
   });
-  const { stdout } = await exec(
-    "go",
-    ["test", "-count=1", "-v", "./sdk/bridgeclient", "-run", "^TestPublicDeliveryPlan$"],
-    { env: { ...process.env, METIS_PLAN_INPUT: resolve(file(input)) } },
-  );
-  writeFileSync(file("delivery-plan-" + range + ".log"), stdout);
-  for (const suffix of ["", "/replaced", "/reorg"]) {
-    assert(stdout.includes("--- PASS: TestPublicDeliveryPlan" + suffix + " ("), stdout);
-  }
-  if (range === "enabled") assert.match(stdout, /protected=true static requests=/);
+  const log = file("delivery-plan-" + range + ".log");
+  writeFileSync(log, "");
+  const subtests = ["replaced", "reorg"];
+  if (range === "enabled") subtests.push("protected");
+  await runGoTests(["./sdk/bridgeclient", "TestPublicDeliveryPlan"], {
+    env: { ...process.env, METIS_PLAN_INPUT: resolve(file(input)) },
+    subtests,
+    write(output) {
+      process.stdout.write(output);
+      appendFileSync(log, output);
+    },
+  });
 }
 const send = async (tx) => {
   assert.equal(tx.value, "0x0");

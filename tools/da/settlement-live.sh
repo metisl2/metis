@@ -2,6 +2,10 @@
 # Exercise consecutive settlement ranges on a fresh Gloas network.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
+if [[ ${1:-} == da-finalized ]]; then
+  exec bash tools/da/live-check.sh
+fi
+export PATH="$PWD/.local/bin:$PATH"
 capacity_blobs=256
 capacity_test=capacity_batch
 if [[ ${1:-} == capacity-range ]]; then

@@ -73,7 +73,7 @@ jq -e --slurpfile next "$work/next.accepted.json" --slurpfile expected "$work/he
 prepare_standalone_node "$node" "$run/da-recovered" "$work/source" archive > "$run/da-status.json"
 jq -e --slurpfile expected "$work/head.json" '.Head==$expected[0] and .Ranges.FirstRecord==3' "$run/da-status.json" >/dev/null
 
-METIS_SNAPSHOT_RUN="$run" go test -count=1 -tags metis_dev_recovery -v ./internal/noderun -run '^TestSnapshotNativeSuffix$'
+METIS_SNAPSHOT_RUN="$run" node tools/run-go-tests.mjs ./internal/noderun -tags=metis_dev_recovery TestSnapshotNativeSuffix
 # Use only the suffix Batch and its authenticated H2 opening for both exports.
 go build -tags metis_dev_recovery -o "$run/metis-da" ./cmd/metis-da
 cp -R "$run/da-recovered" "$run/suffix"
@@ -127,11 +127,12 @@ wait "$pid"
 trap - EXIT
 jq -n --slurpfile route "$work/route.json" --arg registered "$checkpoint" --arg accepted "$accepted" --argjson version "$version" '{Route:$route[0],RegisteredID:$registered,HistoryVersion:$version,AcceptedID:$accepted}' > "$run/trust.json"
 export METIS_SNAPSHOT_RUN="$run" METIS_GENESIS_SOURCE_DIR="$work/source"
-go test -tags metis_dev_recovery -count=1 -v ./internal/l1sync -run '^TestDAFinalizedSnapshot$'
-go test -count=1 ./internal/replay -run '^TestSnapshotBatchReplayCursor$'
-go test -race -tags metis_dev_recovery -count=1 -v ./node -run '^Test(FinalizedSnapshot|FinalizedSnapshotSignatureRange|FinalizedStateRotation)$'
-go test -race -tags metis_dev_recovery -count=1 -timeout 20m -v ./internal/noderun -run '^TestFinalizedAutomaticStateRotation$'
-go test -count=1 ./p2p -run '^TestSnapshotHeaderRange$'
+node tools/run-go-tests.mjs ./internal/l1sync -tags=metis_dev_recovery TestDAFinalizedSnapshot
+node tools/run-go-tests.mjs ./internal/replay TestSnapshotBatchReplayCursor
+node tools/run-go-tests.mjs ./node -race -tags=metis_dev_recovery \
+  TestFinalizedSnapshot TestFinalizedSnapshotSignatureRange TestFinalizedStateRotation
+node tools/run-go-tests.mjs ./internal/noderun -race -tags=metis_dev_recovery -timeout=20m TestFinalizedAutomaticStateRotation
+node tools/run-go-tests.mjs ./p2p TestSnapshotHeaderRange
 cp "$work/history/"*.history.json "$work/history/"*.ssz "$work/history/"*.rlp "$work/history/head.json" "$work/source/"*.json "$work/source/execution.l2state" "$run/"
 cp "$result" "$run/accepted.json"
 go run ./cmd/metis-node genesis inspect records --network "$work/source" > "$run/genesis_state.json"
@@ -139,6 +140,7 @@ go run ./cmd/metis-node genesis inspect records --network "$work/source" > "$run
 go run ./cmd/metis-da inputs export "$(jq -er .ID "$work/first.batch.json")" "$(jq -er .ID "$work/next.batch.json")" \
   --route "$work/route.json" --archive "$work/archive" --network "$work/source" --datadir "$run/archive" \
   --transitions "$run/both.jsonl" > "$run/both.json"
-cargo test --locked -p metis-execution-stf --test normal -- --ignored --exact exported_snapshot_batches
-METIS_MIXED_HISTORY="$run" cargo test --locked -p metis-protocol --test consensus finalized_snapshot_interval -- --ignored
-METIS_MIXED_HISTORY="$run" cargo test --locked -p metis-execution-stf --lib snapshot::finalized_snapshot_normal -- --ignored --exact
+cargo nextest run --locked -p metis-execution-stf --test normal --run-ignored=only --no-tests=fail -- --exact exported_snapshot_batches
+export METIS_MIXED_HISTORY="$run"
+cargo nextest run --locked -p metis-protocol --test consensus --run-ignored=only --no-tests=fail -- --exact finalized_snapshot_interval
+cargo nextest run --locked -p metis-execution-stf --lib --run-ignored=only --no-tests=fail -- --exact snapshot::finalized_snapshot_normal
