@@ -190,11 +190,11 @@ func canonicalCandidate(raw []byte) (CandidateInput, error) {
 	if err := UnmarshalSSZ(&input, raw); err != nil {
 		return input, errors.Join(errCandidateEncoding, err)
 	}
-	encoded, err := MarshalSSZ(&input)
+	match, err := matchesSSZ(&input, raw)
 	if err != nil {
 		return input, err
 	}
-	if !bytes.Equal(encoded, raw) {
+	if !match {
 		return input, errCandidateEncoding
 	}
 	return input, nil

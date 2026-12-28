@@ -74,38 +74,27 @@ func (r PublicReplay) VerifyKeyRevealWitnesses(policy SignaturePolicy, network N
 // relation must independently authenticate the request, candidate and first
 // fault against the parent. Only matching preimages can prove these outcomes.
 func (r PublicReplay) KeyRevealAuthStatements() ([]KeyRevealAuthStatement, error) {
-	var entries []KeyRevealCommitment
 	switch r.Kind() {
-	case Normal:
-		var input CandidateInput
-		if err := UnmarshalSSZ(&input, r.tail); err != nil {
-			return nil, err
-		}
-		entries = input.KeyReveals
-	case InvalidPayload:
-		if len(r.tail) != 0 {
-			if err := UnmarshalSSZ(&entries, r.tail); err != nil {
-				return nil, err
-			}
-		}
+	case Normal, InvalidPayload:
 	case NoReveal:
 		return nil, nil
 	default:
 		return nil, errProduction
 	}
 	if v, ok := r.body.ValidatorBuild(); ok {
-		return r.revealStatements(v.Payload, entries)
+		return r.revealStatements(v.Payload)
 	}
 	a, _ := r.body.Auction()
-	return r.revealStatements(a.Winner.Bid.Payload, entries)
+	return r.revealStatements(a.Winner.Bid.Payload)
 }
-func (r PublicReplay) revealStatements(payload Hash, entries []KeyRevealCommitment) ([]KeyRevealAuthStatement, error) {
+
+func (r PublicReplay) revealStatements(payload Hash) ([]KeyRevealAuthStatement, error) {
 	decision := r.body.Decision()
 	fault, err := decision.KeyRevealFault()
 	if err != nil {
 		return nil, err
 	}
-	count := len(entries)
+	count := len(r.reveals)
 	faultOutcome := KeyRevealValid
 	if fault != nil {
 		switch fault.Stage {
@@ -125,7 +114,7 @@ func (r PublicReplay) revealStatements(payload Hash, entries []KeyRevealCommitme
 		Purpose: KeyRevealPoPSigning, ObjectID: payload,
 	}
 	list := make([]KeyRevealAuthStatement, 0, count)
-	for i, entry := range entries {
+	for i, entry := range r.reveals {
 		outcome := KeyRevealValid
 		if i == count-1 {
 			outcome = faultOutcome

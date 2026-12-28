@@ -1,7 +1,6 @@
 package protocol
 
 import (
-	"bytes"
 	"encoding/binary"
 	"errors"
 	"math"
@@ -246,8 +245,11 @@ func DecodeRecord(data []byte) (*Record, error) {
 	if len(r.SignerKeys) != r.SignatureCount() {
 		return nil, errors.New("incorrect role key count")
 	}
-	canonical, err := MarshalSSZ(&r)
-	if err != nil || !bytes.Equal(canonical, data) {
+	wire, err := r.wire()
+	if err != nil {
+		return nil, err
+	}
+	if match, err := matchesSSZ(&wire, data); err != nil || !match {
 		return nil, errors.New("noncanonical replay record")
 	}
 	return &r, nil

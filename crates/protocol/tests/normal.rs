@@ -38,6 +38,11 @@ fn signed_normal_vector() {
     let bytes = include_bytes!("../../../spec/testvectors/normal.ssz");
     let record = ReplayRecord::from_ssz_bytes(bytes).unwrap();
     assert_eq!(record.as_ssz_bytes(), bytes);
+    let mut raw = record.public().as_ssz_bytes();
+    assert!(record.public().matches_ssz(&raw));
+    assert!(!record.public().matches_ssz(&raw[..raw.len() - 1]));
+    *raw.last_mut().unwrap() ^= 1;
+    assert!(!record.public().matches_ssz(&raw));
     let commitments: serde_json::Value =
         serde_json::from_str(include_str!("../../../spec/genesis/commitments.json")).unwrap();
     let parent = &record.body.context.parent;

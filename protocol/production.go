@@ -1,7 +1,6 @@
 package protocol
 
 import (
-	"bytes"
 	"errors"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -245,7 +244,7 @@ func ReconstructPublicReplay(header ResultHeader, body ResultBody, input []byte)
 		return r, auth, err
 	}
 	r = PublicReplay{header: header, body: body, tail: append([]byte(nil), input...)}
-	reveals, err := r.checkedTail()
+	r.reveals, err = r.checkedTail()
 	if err != nil {
 		return PublicReplay{}, auth, err
 	}
@@ -256,7 +255,7 @@ func ReconstructPublicReplay(header ResultHeader, body ResultBody, input []byte)
 	if err != nil {
 		return PublicReplay{}, auth, err
 	}
-	auth.reveals, err = r.revealStatements(payload, reveals)
+	auth.reveals, err = r.revealStatements(payload)
 	return r, auth, err
 }
 
@@ -289,11 +288,11 @@ func decodeReplayWire(raw []byte) (ResultHeader, ResultBody, []byte, error) {
 	if err := sszCodec.UnmarshalSSZ(&wire, raw); err != nil {
 		return ResultHeader{}, ResultBody{}, nil, err
 	}
-	canonical, err := sszCodec.MarshalSSZ(&wire)
+	match, err := matchesSSZ(&wire, raw)
 	if err != nil {
 		return ResultHeader{}, ResultBody{}, nil, err
 	}
-	if !bytes.Equal(canonical, raw) {
+	if !match {
 		return ResultHeader{}, ResultBody{}, nil, errors.New("noncanonical replay")
 	}
 	body, err := wire.Body.decode()

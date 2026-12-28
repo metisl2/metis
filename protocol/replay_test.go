@@ -20,6 +20,22 @@ func equalInputsSSZ(a, b *PublicReplay) bool {
 	return bytes.Equal(left, right)
 }
 
+func TestCanonicalCandidateComparison(t *testing.T) {
+	input := CandidateInput{Transactions: [][]byte{{1, 2}, {3}}}
+	raw, err := MarshalSSZ(&input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	changed := bytes.Clone(raw)
+	changed[len(changed)-1] ^= 1
+	for _, candidate := range [][]byte{raw, raw[:len(raw)-1], append(bytes.Clone(raw), 0), changed} {
+		match, err := matchesSSZ(&input, candidate)
+		if err != nil || match != bytes.Equal(raw, candidate) {
+			t.Fatal("streaming comparison differs from canonical SSZ", match, err)
+		}
+	}
+}
+
 func TestReplayDecisionErrors(t *testing.T) {
 	locator := func(index uint8) DecisionEvidence {
 		return DecisionEvidence{Variant: KeyRevealFaultEvidenceSelector,

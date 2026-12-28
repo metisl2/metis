@@ -979,7 +979,7 @@ impl<'a> StateReplay<'a> {
     /// transport contains no authority to authenticate a signature.
     pub fn advance_export(&mut self, line: &[u8]) -> Result<UnsignedResult> {
         use metis_protocol::normal::{MAX_CANDIDATE_BYTES, MAX_RECORD_BYTES};
-        use ssz::{Decode, Encode};
+        use ssz::Decode;
 
         // Only omission means absent. A JSON null must not turn a forbidden
         // field into a valid NORMAL or CL-only row.
@@ -1018,10 +1018,7 @@ impl<'a> StateReplay<'a> {
         let replay = bounded_opening(row.replay, MAX_RECORD_BYTES)?;
         let inputs = metis_protocol::normal::PublicReplay::from_ssz_bytes(&replay)
             .map_err(|e| anyhow::anyhow!("replay SSZ: {e:?}"))?;
-        ensure!(
-            inputs.as_ssz_bytes() == replay,
-            "noncanonical replay inputs"
-        );
+        ensure!(inputs.matches_ssz(&replay), "noncanonical replay inputs");
         let cursor = &self.parent.cursor;
         let parent = cursor
             .published

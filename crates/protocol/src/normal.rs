@@ -532,6 +532,27 @@ impl PublicReplay {
         Ok(())
     }
 
+    // The last SSZ offset depends only on the header and body. Encode the
+    // bounded prefix with an empty dynamic tail and borrow the NORMAL bytes.
+    pub(crate) fn encoded_parts(&self) -> (Vec<u8>, &[u8]) {
+        use ssz::Encode;
+        match &self.input {
+            PublicInput::Normal { raw, .. } => {
+                let prefix = ReplayView {
+                    tail: &PublicInput::NoReveal,
+                    ..self.view()
+                };
+                (prefix.as_ssz_bytes(), raw)
+            }
+            _ => (self.as_ssz_bytes(), &[]),
+        }
+    }
+
+    pub fn matches_ssz(&self, raw: &[u8]) -> bool {
+        let (prefix, tail) = self.encoded_parts();
+        raw.strip_prefix(prefix.as_slice()) == Some(tail)
+    }
+
     pub fn append_tail(&self, buf: &mut Vec<u8>) {
         ssz::Encode::ssz_append(&self.input, buf)
     }

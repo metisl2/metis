@@ -51,10 +51,11 @@ func (d AuctionDecision) CheckInvalidExtent(length, limit, maxTransactions uint6
 // PublicReplay owns the V1 public tail selected by the committed result kind.
 // Its zero value cannot be encoded or installed.
 type PublicReplay struct {
-	header ResultHeader
-	body   ResultBody
-	tail   []byte
-	hash   PublicRecordHash
+	header  ResultHeader
+	body    ResultBody
+	tail    []byte
+	hash    PublicRecordHash
+	reveals []KeyRevealCommitment // Bounded, decoded with the canonical tail.
 }
 
 func (p PublicReplay) Header() ResultHeader { return p.header }
@@ -143,7 +144,7 @@ func (p *PublicReplay) complete(canonical []byte) error {
 	if root != p.header.BodyRoot {
 		return errors.New("record differs from committed body")
 	}
-	if _, err = p.checkedTail(); err != nil {
+	if p.reveals, err = p.checkedTail(); err != nil {
 		return err
 	}
 	return p.bind(canonical)
