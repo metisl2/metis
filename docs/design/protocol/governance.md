@@ -23,7 +23,7 @@ Formal Management Contracts (including Hub, OperationsVault, Treasury, and bridg
 | L2RequestHub | Owner grants or revokes unused creation authorizations and submits native management requests for review | Modify queues, forge authorizations/system identities, or write any CL entries |
 | L1OperationsVault and L2OperationsVault | Current owner withdraws local ETH or METIS and nominates a successor (§4.9) | No minting, bridge principal, upgrade or other administrative authority |
 | L1OperationsVault | Its current owner withdraws native ETH from the vault and nominates a successor. | Changing source fees or moving Escrow principal |
-| L2Treasury | Owner can use the actual balance of this pool and inject funds into the restricted public RewardPool (§3.5) | Any external calls, cross-domain funds, or fabricated CL credit |
+| L2Treasury | Owner directs withdrawals and RewardPool contributions from available Treasury funds (§3.5). Only Treasury can call Hub `fundRewards()`. | Arbitrary external calls, cross-domain funds, or fabricated CL credit |
 | L1BridgeEscrow / L2NativeReserve / L2ETH / L2DepositEscrow | Only the actually defined protected business entry points | Free Mint, flexible payment bridges/deposit amounts, repaid other debts |
 | L1Origin / HistoryRegistry proxy / Historical Verifier / Factory / NativeTransfer | Keep protected or immutable interface | Any modification to the source, code, root, or historical identity |
 

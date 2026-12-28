@@ -18,10 +18,19 @@
     },
     "Endpoint": {
       "type": "string",
-      "pattern": "^$|^https?://"
+      "description": "Leave empty for the AWS default. A custom HTTP(S) endpoint requires a host and excludes user info, query parameters and fragments.",
+      "anyOf": [
+        { "const": "" },
+        {
+          "format": "uri",
+          "pattern": "^[Hh][Tt][Tt][Pp][Ss]?://(\\[[^\\s/?#@\\]]+\\]|[^\\s:/?#@\\[\\]]+)(:[0-9]+)?(/[^?#]*)?$"
+        }
+      ]
     },
     "Prefix": {
-      "type": "string"
+      "type": "string",
+      "description": "The archive trims leading and trailing slashes. Parent directory components are invalid.",
+      "not": { "pattern": "(^|/)\\.\\.(/|$)" }
     }
   },
   "additionalProperties": false

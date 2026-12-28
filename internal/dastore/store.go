@@ -58,7 +58,7 @@ func (target Target) normalize() (Target, error) {
 	}
 	if target.Endpoint != "" {
 		u, err := url.Parse(target.Endpoint)
-		if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		if err != nil || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
 			return target, errors.New("invalid S3 DA archive endpoint")
 		}
 	}

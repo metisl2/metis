@@ -202,12 +202,15 @@ The runtime check compares compiled Hub, DepositEscrow and OperationsVault bytec
 
 ### Signature and history fixtures
 
-Use two-space indentation for plain JSON in [spec/testvectors](../spec/testvectors). End new files with a newline. Preserve the exact bytes of existing migration inputs such as `state-delta.json`, whose digest is recorded in the manifest. Four large boundary cases use compact JSON compressed with gzip.
+Use two-space indentation for plain JSON in [spec/testvectors](../spec/testvectors). End new files with a newline. Preserve the exact bytes of existing migration inputs such as `state-delta.json`, whose digest is recorded in the manifest. Eight JSON fixtures use gzip:
 
 - [Maximum transaction count penalty](../spec/testvectors/requests/TestMaximumCountPenalty.json.gz)
 - [Oversized block](../spec/testvectors/execution-parameters/oversized.json.gz)
 - [Oversized block with an incorrect hash](../spec/testvectors/execution-parameters/oversized-wrong-hash.json.gz)
 - [Stale Open budgets](../spec/testvectors/execution-parameters/stale-open.json.gz)
+- [Admission at transaction 0](../spec/testvectors/execution-parameters/admission-0.json.gz) and [transaction 64](../spec/testvectors/execution-parameters/admission-64.json.gz)
+- [Penalty transitions](../spec/testvectors/execution-parameters/penalty-transitions.json.gz)
+- [Scheduled backlog](../spec/testvectors/execution-parameters/scheduled-backlog.json.gz)
 
 The refresh script selects signed request histories by Go test name (`requests/Test*.json` and `requests/Test*.json.gz`). The [KeyReveal commitment](../spec/testvectors/requests/key-reveal-commitment.json) has its own generator. Go compares formatted JSON bytes for plain histories and decompressed bytes for gzip histories. To check both formats against the development Genesis after building the contracts, run the following with the export variables unset.
 
@@ -294,7 +297,7 @@ go run ./cmd/metis-node genesis generate --network spec/genesis > spec/genesis/c
 go run ./cmd/metis-node genesis build --network spec/genesis
 ```
 
-Set `KIND=source` for the development Genesis and `KIND=gloas` for the independent Gloas fixture. Run once for each corresponding live `$L1` with an unused output directory. The two archives must each include two successive execution observations, an alternate witness for the first update and the authenticated bid. Regenerate the committee and inheritance samples with `node spec/testvectors/scripts/committee-transition.mjs` when replacing the development source. The script writes both JSON files under `spec/testvectors`. After updating the signed DA and state shard inputs regenerate `spec/testvectors/da/statements.json` with `node spec/testvectors/scripts/statements.mjs` and compare the statement digests in Go and Rust.
+Set `KIND=source` for the development Genesis and `KIND=gloas` for the independent Gloas fixture. Run once for each corresponding live `$L1` with an unused output directory. The two archives must each include two successive execution observations, an alternate witness for the first update and the authenticated bid. When replacing the development source run `node spec/testvectors/scripts/committee-transition.mjs`. It writes `committee-transition.json`, `gloas-inherit.json` and `hoodi-boundary.json` under `spec/testvectors`. After updating the signed DA and state shard inputs regenerate `spec/testvectors/da/statements.json` with `node spec/testvectors/scripts/statements.mjs` and compare the statement digests in Go and Rust.
 
 ```sh
 bash tools/l1/source-history.sh "$L1" "build/$KIND-history"

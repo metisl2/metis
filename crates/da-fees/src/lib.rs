@@ -2,10 +2,52 @@
 use alloy_consensus::{Transaction, TxEnvelope};
 use alloy_eips::eip2718::Decodable2718;
 use alloy_primitives::{Address, B256, U256, U512};
-use anyhow::Result;
+use alloy_rlp::{Decodable, Header};
+use anyhow::{Result, ensure};
 
 pub fn meter(raw: &[u8], envelope_units: u32) -> Result<u64> {
-    meter_envelope(&TxEnvelope::decode_2718_exact(raw)?, envelope_units)
+    let tx = match TxEnvelope::decode_2718_exact(raw) {
+        Ok(tx) => tx,
+        Err(_) => wide_fee_shape(raw)?,
+    };
+    meter_envelope(&tx, envelope_units)
+}
+
+// Alloy's gas price fields are u128. Validate the original fee scalars at
+// protocol width and use zeros only for the unmetered prices. Keep this
+// shape private: it must never be used for signing, recovery or execution.
+fn wide_fee_shape(raw: &[u8]) -> Result<TxEnvelope> {
+    let (tag_len, prices) = match raw.first() {
+        Some(0xc0..=0xff) => (0, 1),
+        Some(1) => (1, 1),
+        Some(2 | 4) => (1, 2),
+        _ => anyhow::bail!("unsupported transaction type"),
+    };
+    let mut body = &raw[tag_len..];
+    let fields = Header::decode_bytes(&mut body, true)?;
+    ensure!(body.is_empty(), "trailing transaction bytes");
+    let mut rest = fields;
+    if tag_len != 0 {
+        u64::decode(&mut rest)?; // chain ID
+    }
+    u64::decode(&mut rest)?; // nonce
+    let prefix = &fields[..fields.len() - rest.len()];
+    let mut wide = false;
+    for _ in 0..prices {
+        wide |= U256::decode(&mut rest)? > U256::from(u128::MAX);
+    }
+    ensure!(wide, "invalid transaction encoding");
+    let mut shape = Vec::with_capacity(raw.len());
+    shape.extend_from_slice(&raw[..tag_len]);
+    Header {
+        list: true,
+        payload_length: prefix.len() + prices + rest.len(),
+    }
+    .encode(&mut shape);
+    shape.extend_from_slice(prefix);
+    shape.resize(shape.len() + prices, 0x80);
+    shape.extend_from_slice(rest);
+    Ok(TxEnvelope::decode_2718_exact(&shape)?)
 }
 
 pub fn meter_envelope(tx: &TxEnvelope, envelope_units: u32) -> Result<u64> {
@@ -102,6 +144,56 @@ mod tests {
                 number("price")
             );
         }
+    }
+
+    #[test]
+    fn full_width_fees_do_not_change_units() {
+        let vectors: Value = serde_json::from_str(include_str!(
+            "../../../spec/testvectors/invalid-transaction.json"
+        ))
+        .unwrap();
+        let raw = |row: &Value| hex::decode(row["raw"].as_str().unwrap()).unwrap();
+        for row in &vectors["rows"].as_array().unwrap()[..3] {
+            assert_eq!(meter(&raw(row), V1_ENVELOPE_UNITS).unwrap(), 128);
+        }
+        assert!(meter(&raw(&vectors["rows"][3]), V1_ENVELOPE_UNITS).is_err());
+        // Unprotected and protected Legacy, 2930, 1559 and 7702, at unit price 1.
+        for row in &vectors["ordering"].as_array().unwrap()[13..=17] {
+            let bytes = raw(row);
+            assert_eq!(
+                meter(&bytes, V1_ENVELOPE_UNITS).unwrap(),
+                row["debit"].as_u64().unwrap()
+            );
+            assert!(meter(&bytes[..bytes.len() - 1], V1_ENVELOPE_UNITS).is_err());
+            assert!(meter(&[bytes.as_slice(), &[0x80]].concat(), V1_ENVELOPE_UNITS).is_err());
+        }
+
+        // Widen only the gas price in the shared EIP-2930 example. Preserve
+        // three calldata bytes, one address and two storage keys.
+        let fees: Value =
+            serde_json::from_str(include_str!("../../../spec/testvectors/da-fees.json")).unwrap();
+        let access = fees["meter"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["name"] == "access list")
+            .unwrap();
+        let original = hex::decode(access["envelope"].as_str().unwrap()).unwrap();
+        assert_eq!(&original[..6], &[1, 0xf8, 0x81, 1, 0x80, 1]);
+        let mut wide = vec![1, 0xf8, 0xa1, 1, 0x80, 0xa0];
+        wide.extend([0xff; 32]);
+        wide.extend_from_slice(&original[6..]);
+        assert_eq!(meter(&wide, V1_ENVELOPE_UNITS).unwrap(), 215);
+
+        // Two full-width prices, two bytes of calldata and one authorization.
+        let mut bytes = hex::decode("04f8810102a0").unwrap();
+        bytes.extend([0xff; 32]);
+        bytes.push(0xa0);
+        bytes.extend([0xff; 32]);
+        bytes.extend(hex::decode("83035b60940000000000000000000000000000000000000000808200ffc0dbda0194000000000000000000000000000000000000000001800101808080").unwrap());
+        assert_eq!(meter(&bytes, V1_ENVELOPE_UNITS).unwrap(), 255);
+        bytes[6] = 0; // noncanonical leading zero in the tip
+        assert!(meter(&bytes, V1_ENVELOPE_UNITS).is_err());
     }
 
     #[test]

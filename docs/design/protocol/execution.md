@@ -232,12 +232,13 @@ DA pricing only consumes the historical cost field of verified parent L1Anchor; 
 
 #### 3.12.1 Channels, Sources, and Request Families
 
-Only formal path: Real source EVM business → NORMAL EndBlock system call → specification request_data → EIP-7685 executionRequests/requests_hash → CL sequential consumption → Real data migration/result synchronization → Joint root sealing. Non-NORMAL paths are not executed. Two types of Metis requests:
+NORMAL produces three Metis request families. EndBlock consumes the Hub prefix and candidate reveals, synchronizes the resulting state, then exports the enabled Outbox checkpoint. Commit the resulting EIP-7685 requests in ascending type order. CL-only results produce no execution requests.
 
 | Type | Actual output |
 | --- | --- |
-| Hub Order Set | Validator appointment, membership and ownership, two principal types, Treasury funding and governance | Ordered prefix of at most 16 |
-| Outbox checkpoint | Fix the pair of `currentEpochRoot/globalCount`, independent request family, does not occupy Hub sequence number. |
+| `0x70` Hub | Ordered prefix of at most 16 requests for Validator appointment, membership and ownership, principal, Treasury funding and governance. |
+| `0x71` Outbox checkpoint | The enabled checkpoint binds `currentEpochRoot/globalCount` independently of Hub sequencing. |
+| `0x72` KeyReveal | Ordered list of 74-byte commitments from the candidate, independent of the Hub prefix budget. |
 
 The Hub assigns `globalRequestSequence` and exports a bounded FIFO prefix. Each [typed submission](../contracts/system.md#411-typed-request-entry) emits `RequestQueued` with the sequence, caller and kind. Members pay for their own top-ups. Only the Treasury contributes to the reward pool. Creation locks Bond and Tip separately under one sequence and refund address. Each payable key submission locks its Tip in Escrow and pays the fixed DA fee to the OperationsVault. A failed lock or payment rolls back the sequence, member slot, payments, logs and any creation authorization consumed by the call. The `requestId` is derived from the chain domain/Hub’s historical identity/global sequence number, excluding the current unknown BlockHash or signature. Each authentication entry includes necessary fields such as the original enqueue timestamp, stable Hub instance identity, original specification bytes, `opKind`, genuine caller, applicable entity/beneficiary identity/recipient/amount, complete configuration set, or nomination request sequence number. Management requests are directly authenticated by the actual Hub entry point for the Owner; topup requests are simultaneously authenticated by the actual source enqueueing H (using the SLOTNUM of the genuine execution environment, without accepting self-reported values from callers); CL verifies the genuine inspected output and historical entry semantics as well as sequential business constraints, without re-authenticating by the Hub Owner at the time of consumption. Entity self-management and principal requests are authenticated based on §5.2’s identity freezing and temporary status checks. Parameters must not fabricate payment fields; Events must not replace actual call outputs. Top-level type sorting does not alter the business order within the Hub.
 
@@ -268,10 +269,10 @@ This is the unique business timing shared by Sequencer pre-execution, Validator/
 | 1. Freeze | Deriving from the parent state: native parameters, native identity and beneficiary addresses, parent L1Anchor, DAGasPrice, parent RewardPool, Bid, parent FIFO maximum payment prefix; frozen T_exec, candidate transactions, parent member Coinbase, zero mixHash, public L1PublicationPlan | The execution environment follows §1.2; the new Anchor of the current L1PublicationPlan only follows CL; it is derived and applies a common height transformation in an isolated CL, with the parent state remaining unchanged |
 | 2. BeginBlock + Tx | Apply due EL hard-fork transitions (§5.6.2) and standard pre-block processing. Settle parent penalties into Treasury, apply the parent L1Origin when it changes and authenticate the fixed Escrow runtime before user transactions. Execute transactions and deduct their DA fees, with each BaseFeePart credited to Treasury (§3.3). | Transactions see the parent source projection and the frozen ordinary transaction DA price. Subsequent transactions can see previous BaseFee credits. E→M MPT/IMT applies only to ordinary transactions. System resources are accounted for independently. |
 | 3. Withdrawals | In the standard payment phase, Phase 1 parent FIFO prefix, actual EIP-4895, with corresponding CL unpaid principal and custody | New reservations cannot pay in the same block. |
-| 4. EndBlock export | Export the Hub prefix, applicable Outbox checkpoint and the candidate’s ordered KeyReveal list | Get real EIP-7685 data/commitment; does not consume transaction gas |
+| 4. EndBlock dequeue | Export the Hub prefix. | The system call uses its own budget. The ordered KeyReveal list is already frozen in the candidate. |
 | 5. Economics + maturity | Debit B from bidding principal and R from the parent pool. Mature up to 16 parent heap entries. | Withdrawals reserved later in this block see the reduced principal. |
-| 6. Consume | Expire due parent pending requests by sequence, activate authenticated reveals, then consume the new Hub prefix in sequence and authenticate the Outbox checkpoint | Apply group 2 after the final membership is known. New zero-delay reservations enter the next payment prefix in request order. |
-| 7. SyncFunds | Credit both frozen beneficiaries, resolve deposits and key fees, synchronize the final identity changes. | All writes enter the post-transaction BAL at N+1. An error discards the candidate. |
+| 6. Consume | Expire due parent pending requests by sequence, activate authenticated reveals, then consume the new Hub prefix in sequence. | Apply group 2 after the final membership is known. New zero-delay reservations enter FIFO in request order. |
+| 7. SyncFunds and complete requests | Credit both frozen beneficiaries, resolve deposits and key fees, then synchronize the final identity changes. Export and authenticate the enabled Outbox checkpoint, then append the candidate’s KeyReveal commitments. | All writes enter the post-transaction BAL at N+1. An error discards the candidate. |
 | 8. Publish + FinalizeCandidate | Release verified L1Anchor UPDATE/INHERIT; verify the registered list and next parameters, sequential subsequent native configuration, and actual funds; verify that EL L1Origin equals the parent Anchor projection; lock down CL/EL, Withdrawal/requests_hash/execution hash | L1Origin is only written under the BeginBlock condition; the new Anchor uses the earliest NORMAL application; all rollbacks are applied for candidates that have not been submitted. |
 
 ```text
@@ -287,15 +288,17 @@ ApplyParentL1OriginIfChanged(workEL, ProjectL1Origin(ctx.parentL1Anchor))
 AuthenticateEscrowRuntime(workEL, rules)
 ExecuteStandardTransactionsWithDA(workEL, ctx.txs, ctx.daFeeContext) // per-tx BaseFee settlement: §3.3
 PayParentFIFOUsingEIP4895(workCL, workEL, ctx.frozenPayments)
-requests = EncodeExecutionRequests(ExportHubAndOutbox(workEL, ctx.systemBudgets), candidateInput.keyReveals)
+hub = ExportHubPrefix(workEL, ctx.systemBudgets)
 SimulateCandidateBidAndFixedReward(workCL, ctx.candidateEconomics) // §3.1
 EnqueueMatureParentPrincipal(workCL, ctx.parentHeap, ctx.T_exec, ctx.maturityBudget)
 expired = ExpireDueParentKeyRequests(workCL, ctx.derivedHeight)
-results = ResolveParentKeyRevealsThenConsumeHubPrefix(workCL, requests, ctx, expired)
+results = ResolveParentKeyRevealsThenConsumeHubPrefix(workCL, candidateInput.keyReveals, hub, ctx, expired)
 CreditFrozenBeneficiaries(workEL, ctx.candidateEconomics)
 ResolveDepositsAndDebitAcceptedPrincipal(workEL, results.deposits, ctx)
 ApplyOrderedKeyRevealFeeResolutions(workEL, results.keyRevealFees, ctx)
 SyncChangedSequencerIdentities(workEL, results.identities, ctx)
+outbox = ExportAndAuthenticateEnabledOutbox(workEL, ctx.systemBudgets)
+requests = EncodeExecutionRequests(hub, outbox, candidateInput.keyReveals)
 PublishOrInheritL1Anchor(workCL, ctx.verifiedPublicationPlan)
 VerifySuccessorNativeConfigAndFunds(workCL, ctx, results)
 VerifyAppliedOriginEqualsParentProjection(workEL, ctx.parentL1Anchor)

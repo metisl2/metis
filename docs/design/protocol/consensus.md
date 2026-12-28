@@ -227,12 +227,13 @@ After reaching the assignment threshold in §2.7, NO_REVEAL with positive JailSe
 
 ### 2.7 Target Cycle, PBTS and Production Result Timing Thresholds
 
-P is the local positive duration, which is configurable (including sub-second intervals as defined by the running schema). Each login triggers the P/policy version; if security is not selected for reopening, a new P can be applied, and the established responsibilities remain unchanged. Historical validity does not rely on a fixed P cycle.
+V1 fixes `Pacing` (P) at one second in the signed BuildContext, including the auction Open. Validate this field against the [versioned rules](../../../spec/da-proven-replay.json) on construction and replay. Recovery preserves the original context. The local scheduler uses P to gate a new decision. Historical verification checks the signed times and applicable windows independently of the receiver’s clock and scheduling delays.
 
 Use the actual signed window start for each Result kind. The original window starts at `Selection.SignedTime`. A recovered decision starts at the active Notice’s `WindowStart`.
 
 ```text
-PacingGate = parent.T_cons + frozenP
+require BuildContext.Pacing == 1  // V1, seconds
+PacingGate = checked_add(parent.T_cons, BuildContext.Pacing)
 ExecutionGate = exact_time(T_exec)
 DecisionWindowGate = ResultBody.DecisionWindowStart
 DecisionRevealDeadline = checked_add(DecisionWindowGate, Open.RevealWindow)
@@ -256,7 +257,7 @@ Do not write future times first and then wait. After time assignment, there is n
 T_cons - PRECISION <= R <= T_cons + MSGDELAY + PRECISION
 ```
 
-The exact time and network budget are fixed by the approved network rules; historical synchronization and the verified signed results preserve the original relationship without negating the current R. The seal intent, whether in progress or already signed, can only be recovered using the same T_cons/BlockID. For old results with delays such as Commit, events like local `RecoveryFence = durableCommitObservationTime + frozenP` can be configured, and the persistent original event/time/P/policy remains unchanged even after restart; there is no Bid. After shutdown, the threshold is exceeded, and the current H is prepared directly without resuming the cycle. Fence does not prove the external UTC.
+Apply the approved time and network budgets to the original observation R. Historical synchronization preserves the signed times. Recover a durable seal intent only with the same T_cons and BlockID, even if signing completion is uncertain. A local recovery fence may delay a new signing decision. Preserve any applicable fence across restart. Once the gates have passed, proceed without an extra pacing interval. A local fence provides no evidence of external UTC.
 
 ### 2.8 Attempt Lifecycle and Recovery Entry
 

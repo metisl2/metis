@@ -4,13 +4,15 @@
 
 ### Prepare the publication inputs
 
-Run from the repository root with `curl` and `jq`. The Builder follows a running node. Run both workers together by default or isolate the Publisher on a separate host.
+Run from the repository root with `curl` and `jq`. For commands using bare `metis-da` and `metis-node`, use the approved binaries on `PATH`. For a local build, run `make contracts-build`, `go build -o build/ ./cmd/metis-da ./cmd/metis-node` and `export PATH="$PWD/build:$PATH"` in each terminal. The Builder follows a running node. Run both workers together by default or isolate the Publisher on a separate host.
 
 | Input | Source |
 | --- | --- |
 | `SOURCE` | The [approved Genesis directory](genesis-and-l1.md#build-fresh-genesis-offline) used by the source node. |
 | `NODE_ADMIN` | The [node's loopback URL](full-and-archive.md#check-the-running-node), including `/node/<PeerID>`. |
 | `ROUTE` | The approved settlement route JSON file. Check all bindings against the [settlement export](l1-deployment.md#check-the-settlement-export). Use the corresponding `execution` and `beacon` endpoints. Local scenarios produce `route.json`. |
+| `ARCHIVE` | Local Prepared database directory on the Builder host, for example `build/prepared`. Use this path for `--archive`. |
+| `PREPARED` | Builder or archive server HTTP URL for online reads, for example `http://127.0.0.1:8080`. |
 | `ARCHIVE_CONFIG` | Path to the [S3 configuration](#replay-from-the-s3-archive). Keep the S3 target configuration separate from the deployment route. The Publisher needs read and conditional write access to the bucket. |
 | `publisher.json` | [Working account configuration](working-accounts.md#provisioning) for a dedicated, funded sender. Set `Network`, `Route` and `ArchiveConfig` to the paths in `SOURCE`, `ROUTE` and `ARCHIVE_CONFIG`. |
 | `publication-permit.json` | Separate spending permission for the approved settlement target, inclusive group range and fee limits. |
@@ -88,10 +90,19 @@ Use `--duration` to bound collection from the first accepted Record (default `1m
 ```sh
 make contracts-build
 go build -o build/metis-da ./cmd/metis-da
-build/metis-da builder run --node "$NODE_ADMIN" --route "$ROUTE" --network "$SOURCE" --archive build/prepared
+ARCHIVE=build/prepared
+build/metis-da builder run --node "$NODE_ADMIN" --route "$ROUTE" --network "$SOURCE" --archive "$ARCHIVE"
 ```
 
-Leave this process running. It prints its listener address. The default is `127.0.0.1:8080`. For offline builds, use `metis-da builder build --datadir ... --through ...`, then expose reads through a separate `metis-da archive serve --archive ...` process.
+Leave this process running for online collection. It prints its listener address. The default is `127.0.0.1:8080`.
+
+For an offline build, stop the source node and all processes holding the Prepared directory. Set `CLOSED_NODE` to the source data directory and `H` to the absolute last installed consensus height to include. Use the approved Genesis directory, settlement route and the same local `ARCHIVE`. After a successful build, serve the frozen Batches read-only:
+
+```sh
+build/metis-da builder build --datadir "$CLOSED_NODE" --through "$H" \
+  --archive "$ARCHIVE" --network "$SOURCE" --route "$ROUTE" > prepared.jsonl
+build/metis-da archive serve --archive "$ARCHIVE"
+```
 
 The Builder waits for future heights and retries transient source errors. HTTP 410 on `GET /committed/{H}` means the source has retired the signed Record. The Builder can reuse a matching frozen Batch after verifying its header. A new collection needs a source that retains the signature. After it reads a committed Record at H, a missing parent opening or UPDATE preimage stops collection at that Record. The error identifies H, the Plan and the missing input. Check the node's private admin endpoint. HTTP 410 on `GET /committed/{H-1}?form=opening` means the node has rotated past the parent. HTTP 404 on `GET /committed/{H}?form=anchor&plan={Plan}` means that source lacks the preimage. Restore the missing input or restart the same command with `--node` pointed at an Archive with the original state and signed history. Keep the same network, route and Prepared directory.
 
@@ -122,7 +133,9 @@ For a new account, verify exclusive control and the absence of untracked pending
 build/metis-da tx init --config publisher.json
 ```
 
-Stop the resident Publisher before a one-shot run. Select exactly one explicit group or the complete Batch. The second example assumes at least seven Blobs. A single-group request must be authorized. For `--all`, authorize every missing group before adding watches. Previously covered groups still require verification.
+For a one-shot run, stop the resident Publisher and keep the Prepared HTTP service available. Set `Prepared` to its URL. Use an account configuration and a matching, independently issued permission with `Indexed` omitted or `false` in **both** files. An Indexed permission requires a resident worker. Keep the original journal and resolve outstanding transactions under their original authorization. Restore both Indexed settings before resuming automatic publication. See [working account modes](working-accounts.md#provisioning).
+
+Select exactly one explicit group or the complete Batch. The second example assumes at least seven Blobs. A single-group request must be authorized. For `--all`, authorize every missing group before adding watches. Previously covered groups still require verification.
 
 ```sh
 build/metis-da publisher publish "$BATCH_ID" --group 0 --config publisher.json --permission publication-permit.json
@@ -154,11 +167,11 @@ Keep the approved Ethereum genesis, fork and preset rules with each Guest releas
 
 ### Prepare one settlement range
 
-Supply 1–64 complete Prepared BatchIDs in execution order from a closed node and its Prepared archive. The following example joins two contiguous Batches. Use a single ID for a singleton. The command emits the verified inputs on stdout and writes the full Blobs in Manifest order separately.
+Supply 1–64 complete Prepared BatchIDs in execution order. Stop the node, Builder and archive server. Set `CLOSED_NODE` to the node data directory and `ARCHIVE` to the local Prepared directory. An HTTP URL cannot open this database. The following example joins two contiguous Batches. Use a single ID for a singleton. The command emits the verified inputs on stdout and writes the full Blobs in Manifest order separately.
 
 ```sh
-metis-da inputs export "$FIRST_BATCH_ID" "$SECOND_BATCH_ID" \
-  --archive "$PREPARED" --datadir "$CLOSED_NODE" --network "$SOURCE" --route "$ROUTE" \
+build/metis-da inputs export "$FIRST_BATCH_ID" "$SECOND_BATCH_ID" \
+  --archive "$ARCHIVE" --datadir "$CLOSED_NODE" --network "$SOURCE" --route "$ROUTE" \
   --blobs range.blobs --transitions range.jsonl > range.inputs.json
 cargo run --locked --quiet -p metis-da-blob --bin verify-da -- range.inputs.json range.blobs
 ```
@@ -173,7 +186,9 @@ Check the ordered list, packed range, Blob count, BatchCommitment, folded replay
 
 Expect one `RangeAccepted` with the exact ordered IDs, their commitment and P. Only the last height opens a record. Keep every individual BatchID for archive lookup. Store the consecutive 256-byte Manifests under `<BatchCommitment>.manifest.abi` for finalized synchronization. Missing data in either recovery domain blocks signature release for the range.
 
-For external signature workers, pass `--prover-token-file FILE` to `builder run` or `archive serve`. Configure a private bearer token containing at least 32 non-whitespace bytes. Bind the listener to loopback and use authenticated TLS termination or a protected tunnel for remote access. The worker discovers durable batches from `GET /batches`. With the bearer credential it reads `GET /prover/batches/{BatchID}/heights/{H}/{part}`. Read `replay` for the public SSZ projection P, `signature` for the signature sidecar and `signer-keys` for the role keys. For INVALID_PAYLOAD only, read `invalid-candidate` for the exact original bytes. A malformed candidate can be arbitrary bytes. Check its length and digest against P before reconstructing the full native unsigned record F. The Builder freezes these inputs locally without waiting for Archive peers. Keep private inputs and exported transitions off the public Blob store. Unauthenticated reads return 401, absent inputs return 404, retired inputs return 410 and unavailable frozen data returns 503. HTTP byte ranges support resumption. Verify the signature sidecar's RecordHash against P, and authenticate the two role openings against the historical parent state. The [external prover interface](../../prover/tasks.go) defines the logical task and artifact operations; the Prepared HTTP service currently exposes frozen input reads.
+For external signature workers, pass `--prover-token-file FILE` to `builder run` or `archive serve`. Configure a private bearer token containing at least 32 non-whitespace bytes. Bind the listener to loopback and use authenticated TLS termination or a protected tunnel for remote access. The worker discovers durable batches from `GET /batches`. With the bearer credential it reads `GET /prover/batches/{BatchID}/heights/{H}/{part}`. Read `replay` for the public SSZ projection P, `signature` for the signature sidecar and `signer-keys` for the role keys. For INVALID_PAYLOAD only, read `invalid-candidate` for the exact original bytes. A malformed candidate can be arbitrary bytes. Check its length and digest against P before reconstructing the full native unsigned record F. The Builder freezes these inputs locally without waiting for Archive peers. Keep private inputs and exported transitions off the public Blob store. Unauthenticated reads return 401, absent inputs return 404, retired inputs return 410 and unavailable frozen data returns 503. HTTP byte ranges support resumption.
+
+Verify the signature sidecar's RecordHash against P. Authenticate the Validator opening against the historical parent state for every result. Auction production also requires the winning Sequencer opening. Verify any required KeyReveal witnesses separately. The [external prover interface](../../prover/tasks.go) defines the logical task and artifact operations; the Prepared HTTP service currently exposes frozen input reads.
 
 ### Repair a frozen candidate
 
@@ -183,14 +198,14 @@ Stop the Builder and any process holding the Prepared archive. Look for `prepare
 metis-da inputs repair "$BATCH_ID" --height "$H" --archive "$ARCHIVE"
 ```
 
-For a published Batch, supply a closed observer or Gateway with its existing peer identity, the approved network and an authorized Archive. Pass its standalone or launcher-generated node configuration to `--node-config`. Include the Archive PeerID in `Archives` and its fixed address in `Seeds`. Hidden signing nodes use their configured Gateway paths.
+For a published Batch, supply a closed observer or Gateway with its existing peer identity, the approved network and an authorized Archive. Pass its standalone or launcher-generated node configuration to `--node-config`. Include the Archive PeerID in `Archives` and its fixed address in `Seeds`. Offline repair and release require direct Archive connections. They reject Validator and Sequencer configurations.
 
 ```sh
 metis-da inputs repair "$BATCH_ID" --height "$H" --archive "$ARCHIVE" \
   --network "$SOURCE" --datadir "$DATADIR" --node-config "$NODE_CONFIG" --archive-peer "$PEER_ID"
 ```
 
-Expect `verified` with the same BatchID and height. Restart the Builder to finish an interrupted freeze. Repair checks the original pin and reads back the stored bytes. If the pin is lost, recover the original archive from backup. A retired object cannot be revived. A copy on a node cannot substitute for a missing Prepared input during export.
+Expect `verified` with the same BatchID and height. Repair checks the original pin, reads back the stored bytes and reopens the archive to complete an interrupted freeze before returning success. Restart the Builder to resume collection. If the pin is lost, recover the original archive from backup. A retired object cannot be revived. A copy on a node cannot substitute for a missing Prepared input during export.
 
 ### Releasing completed Prepared witnesses
 
@@ -210,9 +225,9 @@ metis-da inputs release "$BATCH_ID" --network "$SOURCE" --archive "$ARCHIVE" --d
   --route "$ROUTE" --recovery-archives "$MOUNTS" --history.signatures 1024 --node-config "$NODE_CONFIG"
 ```
 
-The command revalidates both archives through the node's durable finalized pruning checkpoint and compares each Prepared replay with installed history. A different finalized Batch partition may cover the same records. For a Batch with INVALID_PAYLOAD, supply two distinct Archive PeerIDs in `Archives` and their reachable addresses in `Seeds` in the node configuration. Use separate native Archive nodes. Each must serve the entire set of full native records for the affected heights, even after signature pruning. The two DA mounts independently cover the whole Batch, including any earlier Accepted intervals. For a historical program without penalty approval, place `native/H.ssz` and `native/H.witness.rlp` on each mount for every affected penalty. Supply each required native UPDATE under that mount’s `history/H.history.json`. A complete mount can then rejudge the penalty during its own restore. A missing Blob, unavailable peer, incomplete response or mismatch blocks release. A Batch without penalties requiring originals can omit `--node-config`. Outstanding pins block release. Other settlement targets retain the Batch, and overlapping Batches retain shared signatures and candidate objects until their last reference closes.
+For an open target the command revalidates both archives through the node's durable finalized pruning checkpoint and compares each Prepared replay with installed history. A different finalized Batch partition may cover the same records. For a Batch with INVALID_PAYLOAD, use a closed observer or Gateway and supply two distinct Archive PeerIDs in `Archives` and their reachable addresses in `Seeds` in the node configuration. Use separate native Archive nodes. Each must serve the entire set of full native records for the affected heights, even after signature pruning. The two DA mounts independently cover the whole Batch, including any earlier Accepted intervals. For a historical program without penalty approval, place `native/H.ssz` and `native/H.witness.rlp` on each mount for every affected penalty. Supply each required native UPDATE under that mount’s `history/H.history.json`. A complete mount can then rejudge the penalty during its own restore. A missing Blob, unavailable peer, incomplete response or mismatch blocks release. A Batch without penalties requiring originals can omit `--node-config`. Outstanding pins block release. Other settlement targets retain the Batch, and overlapping Batches retain shared signatures and candidate objects until their last reference closes.
 
-When release is blocked, check the cause, the earliest retained candidate height and the logical bytes across open Batches. The command counts a shared original once using its descriptor. Disk usage also includes other inputs and storage awaiting compaction. Restore the missing source or finish the outstanding duty and retry the same BatchID and route. If compaction fails after durable retirement, the task remains closed. Retry release to complete compaction.
+When release is blocked, check the cause, the earliest retained candidate height and the logical bytes across open Batches. The command counts a shared original once using its descriptor. Disk usage also includes other inputs and storage awaiting compaction. Restore the missing source or finish the outstanding duty and retry the same BatchID and route. If compaction fails after durable retirement, the task remains closed. Retry release to complete compaction. A retry for a closed target can return immediately or compact released objects. Verify current archive health through [fresh recovery in both domains](full-and-archive.md#finalized-signature-retention).
 
 If another target needs the exact BatchID, let it acquire custody before releasing the last target. That final release permanently closes signature and invalid candidate access for the ID in this archive. Reads of those private inputs then return HTTP 410. A new target can still prepare a different BatchID from an available signed source. Replay inputs, signer public keys, manifests and Blobs remain available.
 
@@ -271,7 +286,7 @@ A null value means tracking is disabled or there is no confirmed positive prefix
 
 For a development database created before the [publication pages and replay owner index](../../storage/README.md), keep the original data and replay into a fresh `DESTINATION` from the retained archives. The old layout has no in-place upgrade. Preserve the signer journal separately. Verify the recovered head and Outbox against the finalized Accepted record before using the new database.
 
-Point the Publisher’s `ArchiveConfig` and Replay’s `--archive-config` at a JSON object for one S3 bucket. Set `Bucket` and `Region`. Supply `Endpoint` for a custom service and `Prefix` for a namespace within the bucket.
+Point the Publisher’s `ArchiveConfig` and Replay’s `--archive-config` at a JSON object for one S3 bucket. Set `Bucket` and `Region`. For a custom service, use an HTTP or HTTPS `Endpoint` with a host and no embedded credentials, query or fragment. The optional `Prefix` names a path within the bucket. Leading and trailing slashes are trimmed. A `..` path component is invalid.
 
 ```json
 {"Bucket":"metis-da","Region":"us-east-1","Prefix":"production"}
@@ -287,17 +302,35 @@ metis-node replay finalized --network "$SOURCE" --route "$ROUTE" --accepted-id "
   --l1-evidence "$PUBLICATIONS" --history "$HISTORY" --datadir "$DESTINATION" --archive-config "$ARCHIVE_CONFIG"
 ```
 
-Keep the finalized publication evidence and native History Witnesses with the published data. The default production build currently has no approved History substitution program. Keep `--history "$HISTORY"` for every UPDATE under those rules. For a deployment with an independently approved historical program, omit this option for standalone finalized recovery. Leave `--l1-evidence` in place. Each supplied `H.history.json` must authenticate its original UPDATE even on an overlapping prefix. Remove extra files at INHERIT heights. Use a fresh directory or retry a failed request with `--resume`. Only complete Accepted checkpoints may be skipped.
+Keep the finalized publication evidence and native History Witnesses with the published data. Leave `--l1-evidence` in place. Check the historical program of **each Accepted interval** through the target. The default production build currently has no approved History substitution program. Supply `--history "$HISTORY"` with `H.history.json` for every UPDATE lacking substitution approval. Each supplied file must authenticate its original UPDATE even on an overlapping prefix. Leave INHERIT heights empty. Approval in a later interval leaves earlier requirements in effect. Omit `--history` only when every required UPDATE has approved coverage.
 
 Check `TargetAcceptedID`, `VerifiedThrough`, `CommonHead` and the absence of a Gap. Retain the installed generation and its re-verifiable evidence. Start it as an observer. Restoring a signing service requires its original journal, active keys and independent online evidence. A recovered Anchor cannot satisfy a new native UPDATE. An external snapshot still needs the authenticated native source chain.
 
-Penalty approval is independent of History substitution and signature coverage. The production build has no approved penalty program. Add `--native-records "$RECORDS"` to finalized replay for ranges with INVALID_PAYLOAD. Supply the matching signed `H.ssz` and `H.witness.rlp` for each such height and keep the required UPDATE proofs in the History directory. On a gap check the reported BatchID and height, restore the evidence and retry with `--resume`. An authorized proof must cover that height under its own historical program. Safe replay requires applicable proof coverage and never installs a durable result.
+Penalty approval is independent of History substitution and signature coverage. The production build has no approved penalty program. Add `--native-records "$RECORDS"` to the example above for ranges with INVALID_PAYLOAD. Supply the matching signed `H.ssz` and `H.witness.rlp` for every penalty without approval under its own historical program. Keep the required UPDATE proofs in the History directory. Safe replay requires applicable proof coverage and never installs a durable result.
 
 To fill a missing native proof at a height already behind the verified resume cursor, follow [native L1 History retention and repair](full-and-archive.md#native-l1-history-retention). For a single external snapshot, `snapshot export --history DIRECTORY` authenticates missing Published proofs without installing them. Keep separate copies for signed recovery and proof retries.
 
 The Builder reads the original Published leaf and a private proof from the parent CL state at each Batch start. Preserve these inputs in the Prepared store until the corresponding proof tasks and custody obligations finish. A fresh upstream must supply every required UPDATE preimage, including failed retries. The proof export includes `PublishedOpenings` in Prepared order. Keep this file with the remaining private proof inputs. On a Prepared server configured with a prover token, retrieve the JSON for one Batch at `GET /prover/batches/{id}/published-opening` using the same Bearer authorization as for signature inputs. Verify `ParentPublishedAnchorRoot` and `Proof` against the original parent ConsensusRoot. A public archive read cannot provide that input.
 
-The finalized command reads the evidence from disk and fetches unsigned Blobs from the configured S3 archive. It restores the finalized commitment state and EL history using the exact Accepted evidence and DA. Replay obtains Genesis keys from the approved Genesis and recovers every NORMAL reveal opening from its Batch dictionary, including business rejections. It verifies each opening against the network, the rules at the original execution time and the registered KeyID before installing the recovered workspace. Original PoP witnesses are unnecessary for this path. Export a snapshot from an Archive with the complete authenticated public-key set. Supply `--snapshot-datadir` to start from a closed snapshot node directory whose specific AcceptedID belongs to the same verified prefix. Use `--resume` to extend an existing offline replay workspace, including one with a signed prefix from `metis-node replay signed --batch`. Finalized replay verifies the overlapping inputs before advancing the DA cursor. A failed invocation leaves the prior complete checkpoint available. Replay persists a safety halt on authenticated conflicts. This includes a different finalized AcceptedID for the same Settlement instance and local checkpoint height, even when the state roots match. A mismatch confined to the saved replay cursor stops the command without halting the node. A recovery gap identifies the height and BatchID. A failed Manifest check on a mounted archive has no Blob index. A failed Blob read includes its zero-based position and source error. A mismatch means the retrieved content failed verification. Start the recovered node with `metis-node run --datadir "$DESTINATION" --network "$SOURCE"`. Query installed unsigned inputs with `metis_getReplayRecord`. `metis_getSignedRecord` requires an original signed record.
+The finalized command reads the evidence from disk and fetches unsigned Blobs from the configured S3 archive. It restores the finalized commitment state and EL history using the exact Accepted evidence and DA. Replay obtains Genesis keys from the approved Genesis and recovers every NORMAL reveal opening from its Batch dictionary, including business rejections. It verifies each opening against the network, the rules at the original execution time and the registered KeyID before installing the recovered workspace. Original PoP witnesses are unnecessary for this path.
+
+Choose the starting point before running replay:
+
+- For Genesis, use a fresh destination.
+- For a snapshot, export from an Archive with the complete authenticated public-key set. Supply `--snapshot-datadir "$SNAPSHOT"` with a closed snapshot node directory whose AcceptedID belongs to the same verified prefix. If the first installation fails, restore missing inputs and repeat with the same snapshot option and a fresh destination.
+- To extend an installed offline workspace, including a signed prefix from `metis-node replay signed --batch`, use `--resume`. It is mutually exclusive with `--snapshot-datadir`. Replay verifies overlapping inputs before advancing the DA cursor. Only complete Accepted checkpoints may be skipped.
+
+On a gap, check the height and BatchID, restore the evidence and retry from the appropriate starting point. A failed Manifest check on a mounted archive has no Blob index. A failed Blob read includes its zero-based position and source error. A mismatch means the retrieved content failed verification. A failed invocation leaves the prior complete checkpoint available. Replay persists a safety halt on authenticated conflicts, including a different finalized AcceptedID for the same Settlement instance and local checkpoint height even when the state roots match. A mismatch confined to the saved replay cursor stops the command without halting the node.
+
+Preserve the installed `genesis` symlink and its target when copying the workspace. Start with a build that recognizes the same historical approvals used during recovery. Startup rechecks coverage. If a build requires native evidence for a public-only penalty, expect `native invalid candidate required` at the affected height. Preserve the existing directory and repeat finalized recovery into a fresh destination with the required native records and UPDATE proofs. Development approvals apply only to their isolated test deployments.
+
+For a local observer, start with an explicit QUIC listener:
+
+```sh
+metis-node run --datadir "$DESTINATION" --network "$SOURCE" --listen /ip4/127.0.0.1/udp/0/quic-v1
+```
+
+Expect `node ready`. A local observer without peers can report `waiting_source`. Use a short data path for the IPC socket or add `--ipcdisable` if IPC is unnecessary. Follow the [node guide](full-and-archive.md) for reachable addresses and seeds. `metis_getReplayRecord` needs full native inputs, including the original invalid candidate. `metis_getSignedRecord` also requires the original signatures.
 
 For Safe replay and both forms of signed replay, provide a verified `H.history.json` at each new UPDATE height, including CL-only retries. A proof for the same parent and candidate may be reused by placing it at each required height. Leave INHERIT heights empty. If replay reports a gap, check the requested height and the parent Published root before retrying. A prior CL-only candidate leaves this parent unchanged.
 
@@ -359,7 +392,7 @@ Restart the archive node. Peers can now retrieve its proof, canonical records, p
 
 ## Development replay before acceptance
 
-Run `node tools/da/derive.mjs ROUTE SOURCE DATADIR`. The tool reconstructs the ordered hashes from published transactions and checks the registered Manifest. To cross-check a Prepared index, pass the JSON lines from `metis-da builder build` with optional `--prepared-index FILE` flags. Pass `--records SIGNED_ARCHIVE` when deriving from the current Safe view. For DA-only recovery, use the finalized replay command and the specific Accepted proof. To export proof inputs for a deployed target, run `metis-da inputs export BATCH_ID --route ROUTE --network SOURCE --archive ARCHIVE --datadir DATADIR`.
+Run `node tools/da/derive.mjs "$ROUTE" "$SOURCE" "$DATADIR" "$HISTORY" --records "$SIGNED_ARCHIVE"`. Supply the signed `H.ssz` files and verifiable `H.history.json` for every new UPDATE. Missing signatures leave authentication pending; missing UPDATE evidence stops import at that height. The tool reconstructs the ordered hashes from published transactions and checks the registered Manifest. To cross-check a Prepared index, pass the JSON lines from `metis-da builder build` with optional `--prepared-index FILE` flags. For finalized recovery, use the finalized replay command and the specific Accepted proof. To export proof inputs for a deployed target, follow [Prepare one settlement range](#prepare-one-settlement-range).
 
 ### Checking a proof delivery
 

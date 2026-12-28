@@ -89,7 +89,7 @@ In this document, "must" refers to mandatory behavioral constraints. Interface n
 | Object | Agreement Behavior and Implementation Baseline |
 | --- | --- |
 | Consensus | One active Validator. S=H and only NORMAL advances E. A nonempty eligible set requires an auction and a valid Bid to install a result. An empty eligible set requires Validator production. |
-| Time | Configurable local positive Duration P; PBTS; T_open, T_exec, T_cons separation |
+| Time | Signed V1 Pacing of one second; PBTS; T_open, T_exec, T_cons separation |
 | Default General Hash | Ethereum Keccak-256 (32 bytes); standard SSZ SHA-256 Merkleization, algorithms specified by external protocols, and internal algorithms for special proof systems are independently retained per §9.3.1 |
 | Native Commitment | Standard SSZ `serialize/hash_tree_root` (SHA-256 Merkleization);Metis custom commitment uses default Keccak-256;Unique 256-layer Keccak-256 Binary SMT;Versioned Hash Key and Typed Value |
 | Business Index | Authentication: Binary Min-Heap, Head/Tail FIFO, current native configuration, permanent member records and custody totals |
@@ -384,7 +384,7 @@ T_open <= T_cons
 Open.ExecutionTime = ResultHeader.ExecutionTime = T_exec <= T_cons
 ```
 
-The integer conversion, Duration units, and ranges are constrained by the historical rules, with no implicit truncation or overflow. If there is no valid T_exec, waiting is required before signing a new Open. Legacy recovery allows freezing of T_exec based on the actual time elapsed, without altering the original input. `TargetBlockInterval=P` refers to the development interval of 1 second, while `PreferredCheckpointIntervalSlots=N` refers to the local publishing preference and is not an effective interval for historical blocks; see §2.7 for details. Non-zero G values and old historical breakpoints are covered in §11.
+Historical rules constrain integer conversion, time units and ranges. Reject truncation and overflow. Wait for a valid T_exec before signing a new Open. Recovery preserves the original T_exec regardless of downtime. V1 fixes the signed `Pacing` field (P) at one second. `PreferredCheckpointIntervalSlots` (N) is a local publishing preference. See [§2.7](consensus.md#27-target-cycle-pbts-and-production-result-timing-thresholds) for scheduling and §11 for non-zero G and historical breakpoints.
 
 ### 1.3 Authoritative State Domain
 
@@ -501,7 +501,7 @@ Open, Bid, Selection, and result commitment precise L1Anchor identity/field, UPD
 
 #### 1.6.6 Public Release Plan and Independent Operation Strategy
 
-Each Open has a unique `L1PublicationPlan`: parent L1Anchor, INHERIT or UPDATE, candidate Anchor, and actual specification input. All Bids use the same Plan; the alternative auxiliary History Witness can be transmitted/verified independently, without being included in the Plan commitments. Protocol source authentication and EVM pre-execution can proceed simultaneously, and all steps must succeed before the Bid is signed. P/N, pre-fetching, latency tolerance, and monitoring are configured for local operations, without forming historical validity or mandatory message deadlines.
+Each Open has a unique `L1PublicationPlan`: parent L1Anchor, INHERIT or UPDATE, candidate Anchor, and actual specification input. All Bids use the same Plan; the alternative auxiliary History Witness can be transmitted/verified independently, without being included in the Plan commitments. Protocol source authentication and EVM pre-execution can proceed simultaneously, and all steps must succeed before the Bid is signed. N, prefetching, latency tolerance and monitoring are local settings. They cannot change historical validity or mandatory message deadlines.
 
 In the Gloas/Amsterdam development profile, the parent BlockID of Open and the parent Anchor for the root authentication of the root, `PublicationPlan`, are fixed candidate Anchors with the SSZ root (native Namespace 9). Both indicate INHERIT, and UPDATE only accepts authenticated forward steps. The signing intention stores the parent and candidate preimages, and the replacement proof can be saved according to the two anchors. The release of UPDATE and the submission of CommonHead are processed in the same batch; later authenticated candidates are still retained, and delayed observation is verified according to the relevant interval, with persistent downtime in case of authentication conflicts. The penalty block inherits from Anchor. EL only consumes the already released parent state, with a single SYSTEM projection during changes and zero calls during inheritance. [Development Repeat Run](../../plans/m4.md#gloas-source-publication-and-parent-projection)
 
@@ -573,7 +573,7 @@ Each L1 business contract with a management entry possesses its own Owner. Owner
 | `L1Origin` | P0 Source | `0x1000` | **Independent**: General projection and single copy latest/historical records initialized by the Anchor of Genesis authentication; the setter is called once per NORMAL BeginBlock before user transaction, zero calls/zero writes if a match exists; the current new L1Anchor only writes CL |
 | `L2RequestHub` | **P0 admission and FIFO export** | `0x1100` | One predeploy authenticates typed member, funding and governance calls. It assigns a global sequence, emits `RequestQueued` and exports a bounded consecutive prefix at NORMAL EndBlock. Upgrade the Hub as one unit. V1 leaves `0x1104` unallocated. |
 | `L2DepositEscrow` | **P1 Deposit Amount** | `0x1101` | **Independent**: Holds pending and refundable principal and KeyReveal Tips; does not assign sequence numbers/queues autonomously, uses the unique RequestHub for atomic registration in source transactions; the real asset disposition code only allows protocol-level activation |
-| `L2Treasury` | **P1 Fiscal Funds** | `0x1102` | **Independently**, it receives the actual EVM funds from BaseFee/confirmed Slash; protected transactions/upgrades comply with P1, and the Owner can only use §3.5 to use its actual balance and inject funds into the public RewardPool |
+| `L2Treasury` | **P1 Fiscal Funds** | `0x1102` | Receives BaseFee and settled penalties. Protected transactions and upgrades comply with P1. Its Owner directs withdrawals and RewardPool funding from available Treasury funds under §3.5. |
 | `L2OperationsVault` | **P1 Core Operations** | `0x1103` | Direct two-step ownership and a single native balance. Fresh Genesis installs code, a nonzero owner, zero pendingOwner and zero balance. |
 | `L2BridgeDispatcher` | P1 Bridge Execution | `0x2000` | **Independence**, E→M Verified Solidity Proof, Final State/Unique Consumption, Refund Entry Shared Core |
 | `L2Outbox` (including L2BridgeGateway) | P1 M→E Source | `0x2001` | **Co-located**, the sole L2 outbound IMT/SourceNonce authority, where the Owner manages local fixed bridge fees and the inspected lifecycle; EndBlock is a read-only checkpoint |

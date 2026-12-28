@@ -30,7 +30,15 @@ func TestArchiveConfiguration(t *testing.T) {
 		t.Fatalf("expected the invalid archive prefix field to be rejected: %v", err)
 	}
 	t.Setenv("AWS_EC2_METADATA_DISABLED", "true")
-	for _, raw := range []string{"null", "[]", "{}", `[{"Bucket":"archive","Region":"us-east-1"}]`} {
+	for _, raw := range []string{
+		"null", "[]", "{}", `[{"Bucket":"archive","Region":"us-east-1"}]`,
+		`{"Bucket":"archive","Region":"us-east-1","Endpoint":"https://"}`,
+		`{"Bucket":"archive","Region":"us-east-1","Endpoint":"http://:9000"}`,
+		`{"Bucket":"archive","Region":"us-east-1","Endpoint":"https://s3.example?x=1"}`,
+		`{"Bucket":"archive","Region":"us-east-1","Endpoint":"https://user@s3.example"}`,
+		`{"Bucket":"archive","Region":"us-east-1","Endpoint":"https://s3.example/#fragment"}`,
+		`{"Bucket":"archive","Region":"us-east-1","Prefix":"a/../b"}`,
+	} {
 		if err := os.WriteFile(path, []byte(raw), 0600); err != nil {
 			t.Fatal(err)
 		}
@@ -38,13 +46,17 @@ func TestArchiveConfiguration(t *testing.T) {
 			t.Fatal("accepted invalid config", raw)
 		}
 	}
-	if err := os.WriteFile(path, []byte(`{"Bucket":"archive","Region":"us-east-1","Prefix":"official"}`), 0600); err != nil {
-		t.Fatal(err)
+	for _, raw := range []string{
+		`{"Bucket":"archive","Region":"us-east-1","Prefix":"official"}`,
+		`{"Bucket":"archive","Region":"us-east-1","Endpoint":"http://[::1]:9000/s3","Prefix":"/v1..2/"}`,
+	} {
+		if err := os.WriteFile(path, []byte(raw), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Open(t.Context(), path); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if _, err := Open(t.Context(), path); err != nil {
-		t.Fatal(err)
-	}
-
 }
 
 func TestArchiveRequiresCompleteBatch(t *testing.T) {
