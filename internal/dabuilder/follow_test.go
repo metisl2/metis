@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"io"
@@ -19,6 +20,7 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/ethdb/pebble"
 	"github.com/ethereum/go-ethereum/rlp"
 	"github.com/ethereum/go-ethereum/rpc"
 
@@ -291,6 +293,55 @@ func TestFollowTemporaryOutage(t *testing.T) {
 		err = collectWhileCurrent(check, store, commitSource{url: retired.URL, schedule: schedule}, time.Minute, parent, other, parent, route)
 		if !errors.Is(err, preparedapi.ErrHistoryGone) || !strings.Contains(err.Error(), "H1") || !strings.Contains(err.Error(), "Archive") || probes.Load() != 0 {
 			t.Fatalf("released tail caused %d probes, signed H1 returned %v", probes.Load(), err)
+		}
+	})
+	t.Run("damaged pending tail cannot satisfy retired H1", func(t *testing.T) {
+		path := t.TempDir()
+		store, p := frozenPair(t, path)
+		if err := store.Close(); err != nil {
+			t.Fatal(err)
+		}
+		db, err := pebble.New(path, 16, 16, "", false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pin := append(binary.BigEndian.AppendUint64(append([]byte{'w'}, p.ID[:]...), 1), byte(da.SignatureInput))
+		if ok, err := db.Has(pin); err != nil || !ok {
+			_ = db.Close()
+			t.Fatal("expected pinned H1 signatures", err)
+		}
+		if err := errors.Join(db.Delete(pin), db.Close()); err != nil {
+			t.Fatal(err)
+		}
+		store, err = da.OpenArchive(path, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = store.Close() }()
+		check, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		var signed atomic.Int32
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/committed/2":
+				if signed.Load() > 0 {
+					cancel() // A lost pin cannot be recovered by waiting for the header.
+				}
+				http.NotFound(w, r)
+			case "/committed/1":
+				signed.Add(1)
+				w.WriteHeader(http.StatusGone)
+			default:
+				t.Errorf("unexpected request %s", r.URL)
+				w.WriteHeader(http.StatusBadRequest)
+			}
+		}))
+		defer server.Close()
+		other := da.SettlementTarget{Instance: common.Hash{5}}
+		route := func(context.Context) (da.SettlementTarget, protocol.Head, error) { return other, parent, nil }
+		err = collectWhileCurrent(check, store, commitSource{url: server.URL, schedule: schedule}, time.Minute, parent, other, parent, route)
+		if !errors.Is(err, preparedapi.ErrHistoryGone) || !strings.Contains(err.Error(), "H1") || !strings.Contains(err.Error(), "Archive") || signed.Load() != 1 {
+			t.Fatal("damaged candidate masked retired H1", err)
 		}
 	})
 	t.Run("uncommitted tail allows a shorter batch", func(t *testing.T) {

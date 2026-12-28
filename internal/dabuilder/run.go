@@ -152,7 +152,7 @@ func (s commitSource) verifyGenesis(ctx context.Context, img *genesis.Image) err
 	return nil
 }
 
-// The collector records the first missing frozen boundary. The parent
+// The archive identifies the earliest usable pending tail. The parent
 // watcher can also check it while a signed read is blocked.
 type collectionSource struct {
 	commitSource
@@ -173,9 +173,6 @@ func (s *collectionSource) probe(ctx context.Context, height uint64) (protocol.H
 		// Only a future height allows a shorter collection. An outage
 		// says nothing about whether the original Batch can be reused.
 		if errors.Is(err, prepared.ErrObjectNotFound) {
-			if h := s.missing.Load(); h == 0 || height < h {
-				s.missing.Store(height)
-			}
 			return protocol.Head{}, nil
 		}
 		if !prepared.TemporarilyUnavailable(err) {
@@ -550,7 +547,10 @@ func collectWhileCurrent(ctx context.Context, a *da.Archive, src commitSource, d
 		}
 		return source.next(request, h)
 	}
-	policy := da.CollectionPolicy{Opening: src.opening, Anchor: src.anchor, Through: math.MaxUint64, MaxWait: duration, Compress: true, InstalledHead: source.probe}
+	policy := da.CollectionPolicy{
+		Opening: src.opening, Anchor: src.anchor, Through: math.MaxUint64, MaxWait: duration, Compress: true,
+		InstalledHead: source.probe, WatchTail: source.missing.Store,
+	}
 	// Waiting for a record, opening or UPDATE reserves no capacity. Avoid
 	// requesting more material when already paused, then recheck at admission.
 	paused := errors.New("collection paused")

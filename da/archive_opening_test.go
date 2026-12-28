@@ -152,6 +152,74 @@ func TestCollectionPublishedInputs(t *testing.T) {
 			t.Fatal("restored UPDATE did not extend the original prefix", err)
 		}
 	})
+	t.Run("retry below selected tail", func(t *testing.T) {
+		dir := t.TempDir()
+		a, err := OpenArchive(dir, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = a.Close() }()
+		start := source.records[0].Body().BuildContext().Parent
+		p := policy
+		old, err := a.Collect(t.Context(), start, target, v1Schedule, p, load)
+		if err != nil || old.Manifest.EndHeight != 5 {
+			t.Fatal("expected frozen H1-H5", err)
+		}
+		// The replacement source is at H3 and initially lacks H2's UPDATE.
+		p.Through, p.ReadInstalled = 3, load
+		p.InstalledHead = func(_ context.Context, h uint64) (protocol.Head, error) {
+			if h > p.Through {
+				return protocol.Head{}, nil
+			}
+			return source.records[h].Body().BuildContext().Parent, nil
+		}
+		p.Anchor = func(ctx context.Context, h uint64, plan common.Hash) ([]byte, error) {
+			if h == 2 {
+				return nil, nil
+			}
+			return material(ctx, h, plan)
+		}
+		var original collection
+		for attempt := range 2 {
+			_, err := a.Collect(t.Context(), start, target, v1Schedule, p, load)
+			if err == nil || !strings.Contains(err.Error(), "H2") || !strings.Contains(err.Error(), source.Records[1].Plan.Hex()) {
+				t.Fatal("missing UPDATE must keep the replacement open", err)
+			}
+			active, err := a.pendingCollection()
+			if err != nil || active.End != 1 || active.expired() {
+				t.Fatal("lost H1", err)
+			}
+			if attempt == 0 {
+				original = active
+				if err := a.Close(); err != nil {
+					t.Fatal(err)
+				}
+				a, err = OpenArchive(dir, false)
+				if err != nil {
+					t.Fatal(err)
+				}
+				p.MaxWait = time.Hour
+			} else if !reflect.DeepEqual(active, original) {
+				t.Fatal("retry changed the durable prefix")
+			}
+		}
+		p.Anchor = material
+		checks := 0
+		p.CheckCapacity = func(ctx context.Context, first bool) error {
+			if d, ok := ctx.Deadline(); first || !ok || !d.Equal(original.Deadline) {
+				t.Fatalf("capacity check lost the original deadline: first=%t deadline=%v", first, d)
+			}
+			checks++
+			return nil
+		}
+		got, err := a.Collect(t.Context(), start, target, v1Schedule, p, load)
+		if err != nil || checks != 2 || got.Manifest.StartHeight != 1 || got.Manifest.EndHeight != 3 || !got.CollectionStartedAt.Equal(original.First) {
+			t.Fatalf("expected H1-H3 on the original timer, got H%d with %d checks: %v", got.Manifest.EndHeight, checks, err)
+		}
+		if saved, err := a.Get(old.ID); err != nil || !reflect.DeepEqual(saved, old) {
+			t.Fatal("replacement changed H1-H5", err)
+		}
+	})
 	t.Run("independent prefix after missing repair anchor", func(t *testing.T) {
 		a, err := OpenArchive(t.TempDir(), false)
 		if err != nil {

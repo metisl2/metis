@@ -680,9 +680,12 @@ func TestPreparedCoverageAndBlockedSource(t *testing.T) {
 	}
 	// A full backlog prevents a new Batch, but this one can still add H2.
 	policy.MaxWait = time.Hour
-	policy.CheckCapacity = func(_ context.Context, first bool) error {
+	policy.CheckCapacity = func(ctx context.Context, first bool) error {
 		if first {
 			return errors.New("no capacity for new work")
+		}
+		if deadline, ok := ctx.Deadline(); !ok || !deadline.Equal(firstRecord.Deadline) {
+			t.Fatal("capacity check lost the original collection deadline")
 		}
 		return nil
 	}
@@ -1623,47 +1626,153 @@ func TestOptionalBatchResumedPrefix(t *testing.T) {
 	}
 }
 
+func TestSelectedBatchCatchup(t *testing.T) {
+	raw, heads := mixedRecords(t)
+	load := func(_ context.Context, h uint64) ([]byte, error) { return raw[h], nil }
+	target := SettlementTarget{Instance: common.Hash{1}}
+	retired := errors.New("source retired H1")
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"repair", nil},
+		{"retired", retired},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			a, err := OpenArchive(dir, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = a.Close() }()
+			policy := CollectionPolicy{Opening: testda.PublishedOpening, MaxWait: time.Minute}
+			freeze := func(owner SettlementTarget, end uint64) Prepared {
+				t.Helper()
+				policy.Through = end
+				p, err := a.Collect(t.Context(), heads[0], owner, v1Schedule, policy, load)
+				if err != nil || p.Manifest.EndHeight != end {
+					t.Fatal("freeze through", end, err)
+				}
+				return p
+			}
+			original := freeze(target, 2)
+			freeze(SettlementTarget{Instance: common.Hash{2}}, 1)
+			freeze(SettlementTarget{Instance: common.Hash{3}}, 3)
+			if err := a.db.Delete(binary.BigEndian.AppendUint32(objectKey('b', original.ID), 0)); err != nil {
+				t.Fatal(err)
+			}
+			// H2 installs while the Builder probes the longer optional task.
+			// At that point H1 is intact but H1-H2 must take precedence.
+			caughtUp := false
+			policy.InstalledHead = func(_ context.Context, h uint64) (protocol.Head, error) {
+				if h == 3 {
+					caughtUp = true
+					return protocol.Head{}, nil
+				}
+				if h == 2 && !caughtUp {
+					return protocol.Head{}, nil
+				}
+				return heads[h], nil
+			}
+			got, err := a.Collect(t.Context(), heads[0], target, v1Schedule, policy, func(ctx context.Context, h uint64) ([]byte, error) {
+				if tc.err != nil {
+					return nil, tc.err
+				}
+				return load(ctx, h)
+			})
+			if !errors.Is(err, tc.err) || err == nil && !reflect.DeepEqual(got, original) {
+				t.Fatalf("expected the selected task or its repair error, got H%d: %v", got.Manifest.EndHeight, err)
+			}
+			if err := a.Close(); err != nil {
+				t.Fatal(err)
+			}
+			a, err = OpenArchive(dir, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			after, ok, err := a.selected(heads[0], taskSlot(1, target))
+			if err != nil || !ok || !reflect.DeepEqual(after, original) {
+				t.Fatal("lost original selection on restart", err)
+			}
+			end, err := a.CoveredHead(heads[0], target, v1Schedule, func(h uint64) (protocol.Head, error) { return heads[h], nil })
+			if err != nil || tc.err == nil && end != heads[2] || tc.err != nil && end != heads[0] {
+				t.Fatal("incorrect coverage after repair", end.H, err)
+			}
+		})
+	}
+}
+
 func TestOptionalBatchReplanning(t *testing.T) {
 	raw, heads := mixedRecords(t)
 	load := func(_ context.Context, h uint64) ([]byte, error) { return raw[h], nil }
 	first := SettlementTarget{Instance: common.Hash{1}}
 	second := SettlementTarget{Instance: common.Hash{2}}
-	t.Run("prefer intact inputs before repair", func(t *testing.T) {
-		a, err := OpenArchive(t.TempDir(), false)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer func() { _ = a.Close() }()
-		policy := CollectionPolicy{Opening: testda.PublishedOpening, Through: 2, MaxWait: time.Minute,
-			InstalledHead: func(_ context.Context, h uint64) (protocol.Head, error) { return heads[h], nil },
-		}
-		long, err := a.Collect(t.Context(), heads[0], first, v1Schedule, policy, load)
-		if err != nil || long.Manifest.EndHeight != 2 {
-			t.Fatal("prepare H1-H2", err)
-		}
-		policy.Through = 1
-		short, err := a.Collect(t.Context(), heads[0], second, v1Schedule, policy, load)
-		if err != nil || short.Manifest.EndHeight != 1 {
-			t.Fatal("prepare H1", err)
-		}
-		policy.Through = 2
-		policy.ReadInstalled = func(_ context.Context, h uint64) ([]byte, error) {
-			t.Fatalf("requested H%d signatures despite an intact candidate", h)
-			return nil, nil
-		}
-		reuse := func(target byte, want Prepared) {
-			t.Helper()
-			got, err := a.Collect(t.Context(), heads[0], SettlementTarget{Instance: common.Hash{target}}, v1Schedule, policy, policy.ReadInstalled)
-			if err != nil || !reflect.DeepEqual(got, want) {
-				t.Fatalf("reused H%d, want H%d: %v", got.Manifest.EndHeight, want.Manifest.EndHeight, err)
+	for _, tc := range []struct {
+		name          string
+		secondEnd     uint64
+		compressFirst bool
+	}{
+		{"prefer intact inputs before repair", 1, false},
+		{"equal ends NONE first", 2, false},
+		{"equal ends Zstd first", 2, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			a, err := OpenArchive(dir, false)
+			if err != nil {
+				t.Fatal(err)
 			}
-		}
-		reuse(3, long)
-		if err := a.db.Delete(binary.BigEndian.AppendUint32(objectKey('b', long.ID), 0)); err != nil {
-			t.Fatal(err)
-		}
-		reuse(4, short)
-	})
+			defer func() { _ = a.Close() }()
+			installed := func(_ context.Context, h uint64) (protocol.Head, error) { return heads[h], nil }
+			policy := CollectionPolicy{Opening: testda.PublishedOpening, Through: 2, MaxWait: time.Minute, Compress: tc.compressFirst}
+			if tc.secondEnd == 1 {
+				policy.InstalledHead = installed
+			}
+			one, err := a.Collect(t.Context(), heads[0], first, v1Schedule, policy, load)
+			if err != nil || one.Manifest.EndHeight != 2 {
+				t.Fatal("prepare H1-H2", err)
+			}
+			policy.Through = tc.secondEnd
+			if tc.secondEnd == 2 {
+				// Freeze both encodings independently before enabling reuse.
+				policy.Compress = !tc.compressFirst
+			}
+			two, err := a.Collect(t.Context(), heads[0], second, v1Schedule, policy, load)
+			if err != nil || two.Manifest.EndHeight != tc.secondEnd || one.ID == two.ID {
+				t.Fatal("expected distinct candidates", err)
+			}
+			if err := a.Close(); err != nil {
+				t.Fatal(err)
+			}
+			a, err = OpenArchive(dir, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			policy.Through, policy.InstalledHead = 2, installed
+			policy.ReadInstalled = func(_ context.Context, h uint64) ([]byte, error) {
+				t.Fatalf("requested H%d signatures despite an intact candidate", h)
+				return nil, nil
+			}
+			reuse := func(target SettlementTarget, want Prepared) {
+				t.Helper()
+				got, err := a.Collect(t.Context(), heads[0], target, v1Schedule, policy, policy.ReadInstalled)
+				if err != nil || !reflect.DeepEqual(got, want) {
+					t.Fatalf("reused %s, want %s: %v", got.ID, want.ID, err)
+				}
+			}
+			preferred, fallback := one, two
+			if tc.secondEnd == 2 && bytes.Compare(two.ID[:], one.ID[:]) < 0 {
+				preferred, fallback = two, one
+			}
+			reuse(SettlementTarget{Instance: common.Hash{3}}, preferred)
+			reuse(first, one)
+			reuse(second, two)
+			if err := a.db.Delete(binary.BigEndian.AppendUint32(objectKey('b', preferred.ID), 0)); err != nil {
+				t.Fatal(err)
+			}
+			reuse(SettlementTarget{Instance: common.Hash{4}}, fallback)
+		})
+	}
 	for _, damage := range []string{"missing signature pin", "unavailable repair source", "source error"} {
 		t.Run(damage, func(t *testing.T) {
 			a, err := OpenArchive(t.TempDir(), false)

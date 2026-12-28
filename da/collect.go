@@ -1,11 +1,13 @@
 package da
 
 import (
+	"cmp"
 	"context"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -29,6 +31,9 @@ type CollectionPolicy struct {
 	// InstalledHead checks a frozen tail independently of signature retention.
 	// A zero Head means the source has not reached the height yet.
 	InstalledHead func(context.Context, uint64) (protocol.Head, error)
+	// WatchTail asks a blocking source to wake collection when a locally
+	// complete candidate's missing header becomes available.
+	WatchTail func(uint64)
 	// ReadInstalled allows a nonblocking signed probe and repair of another
 	// target's selection. Omit it when material reads may wait for the source.
 	ReadInstalled func(context.Context, uint64) ([]byte, error)
@@ -60,66 +65,156 @@ func (a *Archive) Collect(ctx context.Context, parent protocol.Head, target Sett
 	if a.handoffErr != nil {
 		return Prepared{}, a.handoffErr
 	}
-	active, err := a.resumeCollection(ctx, parent, target, schedule, policy)
+	current, hasSelection, err := a.selected(parent, taskSlot(parent.H+1, target))
 	if err != nil {
 		return Prepared{}, err
 	}
-	if active.First.IsZero() {
-		p, ok, err := a.selected(parent, taskSlot(parent.H+1, target))
-		if err == nil && ok {
-			ok, err = a.installedTail(ctx, p, policy, load)
+	fresh := collection{Parent: parent, Target: target, End: parent.H, Compress: policy.Compress}
+	active, err := a.resumeCollection(ctx, fresh, schedule, policy.Through, hasSelection)
+	if err != nil {
+		return Prepared{}, err
+	}
+	for {
+		search := frozenSearch{active: active, policy: policy}
+		if hasSelection {
+			search.selected = &current
 		}
+		choice, err := a.chooseFrozen(ctx, &search, schedule, load)
 		if err != nil {
 			return Prepared{}, err
 		}
-		if ok {
-			err := a.verifyFrozen(p, schedule)
-			if errors.Is(err, errUnusableArtifact) && load != nil {
-				err = a.repair(ctx, p, schedule, policy, load)
-			}
-			if err != nil {
+		useSelected := hasSelection && choice != nil && choice.ID == current.ID
+		// Preserve the replacement as a separate task before a potentially
+		// blocking repair. If the timer ran out first, seal locally and
+		// repeat the selection without the expired prefix.
+		if hasSelection && !active.First.IsZero() && (useSelected || active.expired()) {
+			if err := a.sealPending(ctx, active, schedule); err != nil {
 				return Prepared{}, err
 			}
-			if p.Manifest.EndHeight > policy.Through {
-				return Prepared{}, fmt.Errorf("frozen batch ends at %d, exceeds requested end height %d", p.Manifest.EndHeight, policy.Through)
+			active = fresh
+			if !useSelected {
+				continue
 			}
-			return p, a.selectPreparedTask(p, active, true)
 		}
+		if choice == nil || active.expired() {
+			return a.collectActive(ctx, active, schedule, policy, load)
+		}
+		if useSelected {
+			if err := a.ensureSelected(ctx, current, schedule, policy, load); err != nil {
+				return Prepared{}, err
+			}
+		}
+		return *choice, a.selectPreparedTask(*choice, active, useSelected)
 	}
-	if p, ok, err := a.reuseAcrossTargets(ctx, active, schedule, policy); err != nil || ok {
-		return p, err
-	}
-	return a.collectActive(ctx, active, schedule, policy, load)
 }
 
-// A previously missing tail can become available by proof while a replacement
-// is waiting for signatures. Its original deadline still bounds the header read.
-func (a *Archive) reuseAcrossTargets(ctx context.Context, active collection, schedule protocol.Schedule, policy CollectionPolicy) (Prepared, bool, error) {
-	if active.expired() || (policy.InstalledHead == nil && policy.ReadInstalled == nil) {
-		return Prepared{}, false, nil
+func (a *Archive) ensureSelected(ctx context.Context, p Prepared, schedule protocol.Schedule, policy CollectionPolicy, load func(context.Context, uint64) ([]byte, error)) error {
+	err := a.verifyFrozen(p, schedule)
+	if errors.Is(err, errUnusableArtifact) && load != nil {
+		err = a.repair(ctx, p, schedule, policy, load)
+	}
+	if err != nil {
+		return err
+	}
+	if p.Manifest.EndHeight > policy.Through {
+		return fmt.Errorf("frozen batch ends at %d, exceeds requested end height %d", p.Manifest.EndHeight, policy.Through)
+	}
+	return nil
+}
+
+// The current target owns its selection even when it also appears in the
+// shared candidate index. Only other tasks may be skipped on failed repair.
+type frozenSearch struct {
+	active   collection
+	policy   CollectionPolicy
+	selected *Prepared
+	pending  []Prepared
+}
+
+func (a *Archive) chooseFrozen(ctx context.Context, search *frozenSearch, schedule protocol.Schedule, load func(context.Context, uint64) ([]byte, error)) (*Prepared, error) {
+	if search.active.expired() {
+		return nil, nil
 	}
 	probe := ctx
-	if !active.First.IsZero() {
+	if !search.active.First.IsZero() {
 		var cancel context.CancelFunc
-		probe, cancel = context.WithDeadline(ctx, active.Deadline)
+		probe, cancel = context.WithDeadline(ctx, search.active.Deadline)
 		defer cancel()
 	}
-	p, ok, err := a.findCandidate(probe, active, schedule, policy)
-	if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil && active.expired() {
-		return Prepared{}, false, nil
+	p, err := a.probeFrozen(probe, search, schedule, load)
+	if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil && search.active.expired() {
+		return nil, nil
 	}
-	if err != nil || !ok || active.expired() {
-		return Prepared{}, false, err
+	if err != nil || search.active.expired() {
+		return nil, err
 	}
-	if err := ctx.Err(); err != nil {
-		return Prepared{}, false, err
+	return p, ctx.Err()
+}
+
+func (a *Archive) probeFrozen(ctx context.Context, search *frozenSearch, schedule protocol.Schedule, load func(context.Context, uint64) ([]byte, error)) (*Prepared, error) {
+	if p := search.selected; p != nil {
+		if ok, err := a.installedTail(ctx, *p, search, load); err != nil || ok {
+			return p, err
+		}
 	}
-	return p, true, a.selectPreparedTask(p, active, false)
+	if search.policy.InstalledHead == nil && search.policy.ReadInstalled == nil {
+		return nil, nil
+	}
+	previous := len(search.pending)
+	alternative, found, err := a.findCandidate(ctx, search, schedule)
+	if err != nil {
+		return nil, err
+	}
+	// A slow probe of another target may span source catch-up. Refresh
+	// the selected tail before adopting or waiting for another task.
+	if p := search.selected; p != nil && (found || len(search.pending) > previous) {
+		search.pending = search.pending[previous:]
+		if ok, err := a.installedTail(ctx, *p, search, load); err != nil || ok {
+			return p, err
+		}
+	}
+	if found {
+		return &alternative, nil
+	}
+	return nil, a.watchPending(ctx, search, schedule)
+}
+
+// A future header alone cannot replace a retired signature. Check the
+// nearest tails first and stop at the first locally complete candidate.
+func (a *Archive) watchPending(ctx context.Context, search *frozenSearch, schedule protocol.Schedule) error {
+	slices.SortFunc(search.pending, func(a, b Prepared) int {
+		return cmp.Compare(a.Manifest.EndHeight, b.Manifest.EndHeight)
+	})
+	for _, p := range search.pending {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		ok, err := a.usableCandidate(search.active, p, schedule)
+		if errors.Is(err, errUnusableArtifact) || errors.Is(err, ErrPreparedInputReleased) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if ok {
+			search.policy.WatchTail(p.Manifest.EndHeight)
+			break
+		}
+	}
+	return nil
+}
+
+func (a *Archive) usableCandidate(active collection, p Prepared, schedule protocol.Schedule) (bool, error) {
+	if err := a.verifyFrozen(p, schedule); err != nil {
+		return false, err
+	}
+	return a.matchesCollection(active, p)
 }
 
 // Prefer complete local inputs to any repair that needs the source's
 // signatures. A damaged optional artifact must not hide a usable alternative.
-func (a *Archive) findCandidate(ctx context.Context, active collection, schedule protocol.Schedule, policy CollectionPolicy) (Prepared, bool, error) {
+func (a *Archive) findCandidate(ctx context.Context, search *frozenSearch, schedule protocol.Schedule) (Prepared, bool, error) {
+	active, policy := search.active, search.policy
 	prefix := candidatePrefix(active.Parent.H + 1)
 	it := a.db.NewIterator(prefix, binary.BigEndian.AppendUint64(nil, ^policy.Through))
 	defer it.Release()
@@ -136,15 +231,22 @@ func (a *Archive) findCandidate(ctx context.Context, active collection, schedule
 		if end < active.End {
 			break
 		}
-		p, ok, err := a.installedCandidate(ctx, active.Parent, common.Hash(key[8:]), end, policy)
+		id := common.Hash(key[8:])
+		if search.selected != nil && id == search.selected.ID {
+			continue
+		}
+		p, ok, err := a.matchParent(active.Parent, id)
 		if err == nil && ok {
-			err = a.verifyFrozen(p, schedule)
+			if p.Manifest.EndHeight != end {
+				continue
+			}
+			ok, err = a.installedTail(ctx, p, search, policy.ReadInstalled)
+		}
+		if err == nil && ok {
+			ok, err = a.usableCandidate(active, p, schedule)
 			if errors.Is(err, errUnusableArtifact) && policy.ReadInstalled != nil {
 				repairs = append(repairs, p)
 			}
-		}
-		if err == nil && ok {
-			ok, err = a.matchesCollection(active, p)
 		}
 		if errors.Is(err, errUnusableArtifact) || errors.Is(err, ErrPreparedInputReleased) {
 			continue
@@ -173,15 +275,6 @@ func (a *Archive) repairCandidates(ctx context.Context, active collection, sched
 		}
 	}
 	return Prepared{}, false, nil
-}
-
-func (a *Archive) installedCandidate(ctx context.Context, parent protocol.Head, id common.Hash, end uint64, policy CollectionPolicy) (Prepared, bool, error) {
-	p, ok, err := a.matchParent(parent, id)
-	if err != nil || !ok || p.Manifest.EndHeight != end {
-		return Prepared{}, false, err
-	}
-	ok, err = a.installedTail(ctx, p, policy, policy.ReadInstalled)
-	return p, ok, err
 }
 
 // Compare canonical inputs, preserving the original frozen signatures even
@@ -221,27 +314,26 @@ func (a *Archive) matchesCollection(active collection, p Prepared) (bool, error)
 	}
 }
 
-func (a *Archive) resumeCollection(ctx context.Context, parent protocol.Head, target SettlementTarget, schedule protocol.Schedule, policy CollectionPolicy) (collection, error) {
-	active := collection{Parent: parent, Target: target, End: parent.H, Compress: policy.Compress}
+func (a *Archive) resumeCollection(ctx context.Context, fresh collection, schedule protocol.Schedule, through uint64, selected bool) (collection, error) {
 	previous, err := a.pendingCollection()
 	if err != nil || previous.First.IsZero() {
-		return active, err
+		return fresh, err
 	}
-	if previous.Parent == parent && previous.End <= policy.Through {
-		// A new target can adopt the prefix and its original timer only if
-		// it has no frozen selection of its own at this boundary.
-		if _, frozen, err := a.selected(parent, taskSlot(parent.H+1, target)); err != nil {
-			return collection{}, err
-		} else if !frozen {
-			previous.Target = target
+	if previous.Parent == fresh.Parent {
+		sameTarget := previous.Target == fresh.Target
+		if sameTarget && previous.End > through {
+			return collection{}, fmt.Errorf("durable collection ends at %d, exceeds requested end height %d", previous.End, through)
+		}
+		// A replacement keeps its own deadline while the selected tail is
+		// absent. Only a target without a selection can adopt another prefix.
+		if previous.End <= through && (sameTarget || !selected) {
+			previous.Target = fresh.Target
 			return previous, nil
 		}
-	} else if previous.Parent == parent && previous.Target == target {
-		return collection{}, fmt.Errorf("durable collection ends at %d, exceeds requested end height %d", previous.End, policy.Through)
 	}
 	// Even the tail probe for a frozen retry can block. Seal the displaced
 	// prefix under its original target before any upstream reads.
-	return active, a.sealPending(ctx, previous, schedule)
+	return fresh, a.sealPending(ctx, previous, schedule)
 }
 
 // A replacement can be interrupted while its frozen predecessor's tail is
@@ -275,17 +367,19 @@ func (a *Archive) collectActive(ctx context.Context, active collection, schedule
 }
 
 // Check even a selection reached after a gap against the source's current tail.
-func (a *Archive) installedTail(ctx context.Context, p Prepared, policy CollectionPolicy, load func(context.Context, uint64) ([]byte, error)) (bool, error) {
+func (a *Archive) installedTail(ctx context.Context, p Prepared, search *frozenSearch, load func(context.Context, uint64) ([]byte, error)) (bool, error) {
 	// A final release permanently closes this ID. A missing tail must
 	// not make the collector wait for an unusable signing witness.
 	if err := a.checkWitnessOpen(p.ID); err != nil {
 		return false, err
 	}
-	if policy.InstalledHead != nil {
-		tail, err := policy.InstalledHead(ctx, p.Manifest.EndHeight)
-		if err != nil || tail.H != p.Manifest.EndHeight || tail.BlockID != p.Manifest.LastBlockID {
-			return false, err
+	if policy := search.policy; policy.InstalledHead != nil {
+		end := p.Manifest.EndHeight
+		tail, err := policy.InstalledHead(ctx, end)
+		if err == nil && tail.H == 0 && policy.WatchTail != nil && end >= search.active.End && end <= policy.Through {
+			search.pending = append(search.pending, p)
 		}
+		return tail.H == end && tail.BlockID == p.Manifest.LastBlockID, err
 	} else {
 		raw, err := load(ctx, p.Manifest.EndHeight)
 		if err != nil || raw == nil {
