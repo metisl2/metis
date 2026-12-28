@@ -36,13 +36,22 @@ func (n *Node) CheckSignedOverlap(height uint64, raw []byte) (storage.ReplayRow,
 
 // Only original retained bytes take the fast path.
 func (n *Node) checkInstalledRecord(raw []byte, r *protocol.Record) (storage.ReplayRow, error) {
-	row, saved, err := n.installedRepresentation(r.Header.Height)
+	prior, err := n.Records().InstalledPublicReplay(r.Header.Height)
+	if err != nil {
+		return storage.ReplayRow{}, err
+	}
+	if prior.Header() != r.Header {
+		if err := storage.CheckInstalledReplay(n.cl, prior); err != nil {
+			return storage.ReplayRow{}, err
+		}
+		return storage.ReplayRow{}, n.checkDifferentHeader(prior.Header(), raw, r)
+	}
+	row, saved, err := n.installedRepresentation(prior)
 	if err != nil {
 		return storage.ReplayRow{}, err
 	}
 	if !bytes.Equal(raw, saved) {
-		prior := row.Public()
-		if err := n.checkReplayConflict(&prior, raw, r); err != nil {
+		if err := n.verifyRecordRepresentation(&prior, r); err != nil {
 			return storage.ReplayRow{}, err
 		}
 	}
@@ -51,8 +60,8 @@ func (n *Node) checkInstalledRecord(raw []byte, r *protocol.Record) (storage.Rep
 
 // A signed representation is optional for restored history. Resolve it
 // against the same row used for conflict detection and comparison.
-func (n *History) installedRepresentation(height uint64) (storage.ReplayRow, []byte, error) {
-	row, err := n.Records().InstalledReplay(height)
+func (n *History) installedRepresentation(prior protocol.PublicReplay) (storage.ReplayRow, []byte, error) {
+	row, err := storage.OpenReplay(n.cl, prior)
 	if err != nil {
 		return storage.ReplayRow{}, nil, err
 	}
@@ -185,32 +194,29 @@ func (n *Node) verifySigningRetirement(a rolesigner.SigningRetirement) error {
 	return errors.New("signer retirement awaits matching authenticated finalized history")
 }
 
-func (n *Node) checkConflict(known, incoming []byte, r *protocol.Record) error {
-	record, err := protocol.DecodeRecord(known)
-	if err != nil {
-		return err
+func (n *Node) checkConflict(record *protocol.Record, incoming []byte, r *protocol.Record) error {
+	if record.Header != r.Header {
+		return n.checkDifferentHeader(record.Header, incoming, r)
 	}
 	prior, err := record.PublicReplay()
 	if err != nil {
 		return err
 	}
-	return n.checkReplayConflict(&prior, incoming, r)
+	return n.verifyRecordRepresentation(&prior, r)
 }
 
-// The installed or pending result has already been verified. An authenticated
-// conflicting header establishes equivocation independently of its body.
-func (n *Node) checkReplayConflict(prior *protocol.PublicReplay, incoming []byte, r *protocol.Record) error {
-	if prior.Header() != r.Header {
-		candidate := protocol.SignedHeader{Header: r.Header, Signature: r.Signature}
-		conflict, err := n.headerConflict(prior.Header(), candidate, validatorOpening(r))
-		if err != nil {
-			return err
-		}
-		if conflict {
-			return n.haltOnConflict(incoming)
-		}
+// An authenticated conflicting header establishes equivocation independently
+// of the availability of either delivery or its detached witnesses.
+func (n *Node) checkDifferentHeader(prior protocol.ResultHeader, incoming []byte, r *protocol.Record) error {
+	candidate := protocol.SignedHeader{Header: r.Header, Signature: r.Signature}
+	conflict, err := n.headerConflict(prior, candidate, validatorOpening(r))
+	if err != nil {
+		return err
 	}
-	return n.verifyRecordRepresentation(prior, r)
+	if !conflict {
+		return consensus.ErrInvalidSignedHeader
+	}
+	return n.haltOnConflict(incoming)
 }
 
 func validatorOpening(r *protocol.Record) *protocol.SigningKey {
@@ -224,7 +230,11 @@ func validatorOpening(r *protocol.Record) *protocol.SigningKey {
 // original role keys at height. This read-only check also accepts an equivalent
 // signature representation from an independent archive.
 func (v *History) VerifyInstalledRecord(height uint64, raw []byte) (*protocol.Record, error) {
-	row, known, err := v.installedRepresentation(height)
+	prior, err := v.Records().InstalledPublicReplay(height)
+	if err != nil {
+		return nil, err
+	}
+	_, known, err := v.installedRepresentation(prior)
 	if err != nil {
 		return nil, err
 	}
@@ -232,7 +242,6 @@ func (v *History) VerifyInstalledRecord(height uint64, raw []byte) (*protocol.Re
 	if err != nil || bytes.Equal(raw, known) {
 		return r, err
 	}
-	prior := row.Public()
 	if err := v.verifyRecordRepresentation(&prior, r); err != nil {
 		return nil, err
 	}
@@ -383,22 +392,22 @@ func (n *Node) checkInstalledHeader(h protocol.SignedHeader, opening *protocol.S
 	if n.halted {
 		return consensus.ErrSafetyHalt
 	}
-	prior, err := n.Records().SignedHeaderAt(h.Header.Height)
-	reference := prior.Header
-	if errors.Is(err, chainview.ErrSignedRecordUnavailable) {
-		input, readErr := n.Records().InstalledPublicReplay(h.Header.Height)
-		if readErr != nil {
-			return readErr
-		}
-		reference, err = input.Header(), nil
-	}
+	replay, err := n.Records().InstalledPublicReplay(h.Header.Height)
 	if err != nil {
 		return err
 	}
-	if h.Header == prior.Header && len(prior.Signature) != 0 && bytes.Equal(h.Signature, prior.Signature) {
-		return nil
+	if h.Header == replay.Header() {
+		prior, err := storage.LoadSignedHeader(n.cl, replay)
+		if err != nil && !errors.Is(err, chainview.ErrSignedRecordUnavailable) {
+			return err
+		}
+		if len(prior.Signature) != 0 && bytes.Equal(h.Signature, prior.Signature) {
+			return nil
+		}
+	} else if err := storage.CheckInstalledReplay(n.cl, replay); err != nil {
+		return err
 	}
-	conflict, err := n.headerConflict(reference, h, opening)
+	conflict, err := n.headerConflict(replay.Header(), h, opening)
 	if err != nil {
 		return err
 	}

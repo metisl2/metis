@@ -233,6 +233,40 @@ func (n *workingState) prepareReplaySource(raw []byte, build replayPlan, halt so
 
 var ErrInvalidSignedReplay = errors.New("invalid signed replay record")
 
+// ImportPublishedRecord binds a new signed archive row to its published
+// height. Check for equivocation even when delivery or History is missing.
+func (n *Node) ImportPublishedRecord(ctx context.Context, raw []byte, expected protocol.PublicReplay, readHistory func() (*l1source.History, error)) error {
+	if n.halted {
+		return consensus.ErrSafetyHalt
+	}
+	r, err := protocol.DecodeRecord(raw)
+	if err != nil {
+		return err
+	}
+	if r.Header.Height != n.head.H+1 || r.Header.Height != expected.Header().Height {
+		return errors.New("signed record differs from published replay inputs")
+	}
+	raw, r, err = n.selectNextRecord(raw, r)
+	if err != nil {
+		return err
+	}
+	input, err := r.PublicReplay()
+	if err != nil {
+		return err
+	}
+	if !input.Equal(expected) {
+		return errors.New("signed record differs from published replay inputs")
+	}
+	src, err := readHistory()
+	if err != nil {
+		return err
+	}
+	if err := n.StageReplayHistory(src, &input); err != nil {
+		return err
+	}
+	return n.importRecord(ctx, raw, r, nil)
+}
+
 // ReplaySigned installs a record by executing it once against the local parent.
 // A non-nil matches function binds the decoded header to the network request
 // before the record can advance the head or serve as conflict evidence.
@@ -257,6 +291,10 @@ func (n *Node) ReplaySigned(ctx context.Context, b storage.SignedReplay, matches
 	}
 	if r.Header.Height != n.head.H+1 {
 		return signed, errors.New("nonconsecutive history")
+	}
+	b.Record, r, err = n.selectNextRecord(b.Record, r)
+	if err != nil {
+		return signed, err
 	}
 	if err := n.working().prepareReplaySource(b.Source, signedPlan(r), n.HaltL1Source); err != nil {
 		return signed, err
@@ -285,7 +323,8 @@ func (n *Node) ReplayBundle(ctx context.Context, b storage.ReplayBundle, signer 
 	}
 	signed := protocol.SignedHeader{Header: r.Header, Signature: r.Signature}
 	if r.Header.Height <= n.head.H {
-		return signed, n.importRecord(ctx, b.Record, r, nil)
+		_, err = n.checkInstalledRecord(b.Record, r)
+		return signed, err
 	}
 	if r.Header.Height != n.head.H+1 {
 		return signed, errors.New("nonconsecutive history")
@@ -294,6 +333,11 @@ func (n *Node) ReplayBundle(ctx context.Context, b storage.ReplayBundle, signer 
 }
 
 func (n *Node) replayNext(ctx context.Context, b storage.ReplayBundle, r *protocol.Record, signer *rolesigner.Signer, observed *protocol.PublicAuction) error {
+	var err error
+	b.Record, r, err = n.selectNextRecord(b.Record, r)
+	if err != nil {
+		return err
+	}
 	if err := n.working().prepareReplaySource(b.Source, signedPlan(r), n.HaltL1Source); err != nil {
 		return err
 	}

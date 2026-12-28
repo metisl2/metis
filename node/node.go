@@ -558,37 +558,54 @@ func (n *Node) Import(ctx context.Context, data []byte) error {
 	if err != nil {
 		return err
 	}
+	if r.Header.Height <= n.head.H {
+		_, err = n.checkInstalledRecord(data, r)
+		return err
+	}
+	data, r, err = n.selectNextRecord(data, r)
+	if err != nil {
+		return err
+	}
 	return n.importRecord(ctx, data, r, nil)
 }
 
-func (n *Node) importRecord(ctx context.Context, data []byte, r *protocol.Record, check func(*protocol.Record, protocol.Head) error) (retErr error) {
-	if r.Header.Height <= n.head.H {
-		_, err := n.checkInstalledRecord(data, r)
-		return err
-	}
+// Resolve signed conflicts after binding the request but before checking
+// the Source, delivery or witness. A retry can only install the WAL entry.
+func (n *Node) selectNextRecord(data []byte, r *protocol.Record) ([]byte, *protocol.Record, error) {
 	if n.observed != nil && r.Header != n.observed.Header {
-		return n.ObserveNextHeader(protocol.SignedHeader{Header: r.Header, Signature: r.Signature}, nil)
+		round := n.round()
+		incoming := protocol.SignedHeader{Header: r.Header, Signature: r.Signature}
+		if err := round.AuthenticateNextHeader(incoming); err != nil {
+			return nil, nil, err
+		}
+		if err := round.AuthenticateNextHeader(*n.observed); err != nil {
+			return nil, nil, err
+		}
+		return nil, nil, n.haltOnConflict(data)
 	}
+	saved, err := storage.PendingRecord(n.cl)
+	if err != nil {
+		return nil, nil, err
+	}
+	if saved == nil || bytes.Equal(saved, data) {
+		return data, r, nil
+	}
+	prior, err := protocol.DecodeRecord(saved)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := n.checkConflict(prior, data, r); err != nil {
+		return nil, nil, err
+	}
+	return saved, prior, nil
+}
+
+func (n *Node) importRecord(ctx context.Context, data []byte, r *protocol.Record, check func(*protocol.Record, protocol.Head) error) (retErr error) {
 	ctx, end := telemetry.Start(ctx, "sync", "install")
 	defer func() { end(telemetry.Result(retErr)) }()
 	// A verified successor appends to permanent history. Carry the matched
 	// prefix across this commit only if neither store changed beforehand.
 	carryMatches := n.settlement.current.Load() != nil && n.runtime.matchedAt == n.runtime.historyWrites()
-	// A retry may only install the record which owns the outstanding commit.
-	saved, err := storage.PendingRecord(n.cl)
-	if err != nil {
-		return err
-	}
-	if saved != nil && !bytes.Equal(saved, data) {
-		if err := n.checkConflict(saved, data, r); err != nil {
-			return err
-		}
-		data = saved
-		r, err = protocol.DecodeRecord(saved)
-		if err != nil {
-			return err
-		}
-	}
 	replayCtx, endReplay := telemetry.Start(ctx, "sync", "replay_local")
 	next, err := n.verify(replayCtx, r)
 	endReplay(telemetry.Result(err))

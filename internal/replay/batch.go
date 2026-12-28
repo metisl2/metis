@@ -18,6 +18,7 @@ import (
 	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/jsonfile"
 	"github.com/metisl2/metis/internal/replay/settled"
+	"github.com/metisl2/metis/l1source"
 	metisnode "github.com/metisl2/metis/node"
 	"github.com/metisl2/metis/protocol"
 	"github.com/metisl2/metis/storage"
@@ -117,31 +118,12 @@ func importSignedReplay(ctx context.Context, n *metisnode.Node, history string, 
 		}
 		return checkSignedOverlap(ctx, n, history, disk, raw, row)
 	}
-	record, err := protocol.DecodeRecord(raw)
-	if err != nil {
-		return err
+	if expected == nil || expected.Header().Height != h {
+		return errors.New("missing published replay inputs for signed successor")
 	}
-	if record.Header.Height != h {
-		if expected != nil {
-			return errors.New("signed record differs from published replay inputs")
-		}
-		return fmt.Errorf("archive returned height %d for %d", record.Header.Height, h)
-	}
-	input, err := record.PublicReplay()
-	if err != nil {
-		return err
-	}
-	if expected != nil && !input.Equal(*expected) {
-		return errors.New("signed record differs from published replay inputs")
-	}
-	src, err := settled.ReadHistory(history, h)
-	if err != nil {
-		return err
-	}
-	if err := n.StageReplayHistory(src, &input); err != nil {
-		return err
-	}
-	return n.Import(ctx, raw)
+	return n.ImportPublishedRecord(ctx, raw, *expected, func() (*l1source.History, error) {
+		return settled.ReadHistory(history, h)
+	})
 }
 
 func checkSignedOverlap(ctx context.Context, n *metisnode.Node, history string, disk *os.Root, raw []byte, installed storage.ReplayRow) error {

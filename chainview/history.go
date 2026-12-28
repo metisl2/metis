@@ -82,10 +82,12 @@ var ErrSignedRecordUnavailable = storage.ErrSignedRecordUnavailable
 
 // InstalledRecord reads the original signed bytes for a published height.
 func (n Records) InstalledRecord(height uint64) ([]byte, error) {
-	if height == 0 || height > n.head.H || (n.historyBase != nil && height <= n.historyBase.H) {
-		return nil, errors.New("height outside installed history")
+	row, err := n.InstalledReplay(height)
+	if err != nil {
+		return nil, err
 	}
-	return storage.ReadSignedRecord(n.cl, height)
+	raw, _, err := storage.EncodeSignedRecord(n.cl, row)
+	return raw, err
 }
 
 func (n Records) checkReplayHeight(height uint64) error {
@@ -110,17 +112,11 @@ func (n Records) InstalledPublicReplay(height uint64) (protocol.PublicReplay, er
 }
 
 func (n Records) InstalledReplay(height uint64) (storage.ReplayRow, error) {
-	if err := n.checkReplayHeight(height); err != nil {
-		return storage.ReplayRow{}, err
-	}
-	row, err := storage.LoadReplay(n.cl, height)
+	p, err := n.InstalledPublicReplay(height)
 	if err != nil {
 		return storage.ReplayRow{}, err
 	}
-	if row.Public().Header().NetworkInstanceID != n.image.NetworkInstanceID() {
-		return storage.ReplayRow{}, errors.New("installed replay belongs to another network")
-	}
-	return row, nil
+	return storage.OpenReplay(n.cl, p)
 }
 
 func (n Records) InstalledNativeReplay(height uint64) (protocol.NativeReplay, error) {
@@ -147,10 +143,11 @@ func (n Records) ReplayAvailability(height uint64) (protocol.NativeReplay, bool,
 }
 
 func (n Records) SignedHeaderAt(height uint64) (protocol.SignedHeader, error) {
-	if height == 0 || height > n.head.H || (n.historyBase != nil && height <= n.historyBase.H) {
-		return protocol.SignedHeader{}, errors.New("height outside installed history")
+	p, err := n.InstalledPublicReplay(height)
+	if err != nil {
+		return protocol.SignedHeader{}, err
 	}
-	return storage.ReadSignedHeader(n.cl, height)
+	return storage.LoadSignedHeader(n.cl, p)
 }
 
 // InstalledHeadAt returns the common commit identity at a published consensus height.

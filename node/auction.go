@@ -130,7 +130,7 @@ func (n *Node) resumeProduction(ctx context.Context, validator *rolesigner.Signe
 			if err != nil {
 				return nil, err
 			}
-			if err = n.checkConflict(raw, sealed, signed); err != nil {
+			if err = n.checkConflict(r, sealed, signed); err != nil {
 				return nil, err
 			}
 		}

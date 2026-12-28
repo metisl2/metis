@@ -464,49 +464,115 @@ func TestSignedHistoryHalt(t *testing.T) {
 	if err = n.Import(t.Context(), a); err != nil {
 		t.Fatal("unauthenticated conflict blocked history", err)
 	}
-	t.Run("conflict before delivery validation", func(t *testing.T) {
-		dir := t.TempDir()
-		observer := installed(t, dir, img)
-		defer func() { _ = observer.Close() }()
-		if err := observer.Import(t.Context(), a); err != nil {
-			t.Fatal(err)
-		}
-		mismatch, err := protocol.DecodeRecord(b)
-		if err != nil || len(mismatch.OriginalInput) == 0 {
-			t.Fatal("missing delivery", err)
-		}
-		mismatch.OriginalInput[0] ^= 1
-		raw, err := mismatch.MarshalSSZ()
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err = protocol.DecodeRecord(raw); err != nil {
-			t.Fatal("structural decode", err)
-		}
-		mismatch.Signature[0] ^= 1
-		bad, err := mismatch.MarshalSSZ()
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err = observer.Import(t.Context(), bad); !errors.Is(err, consensus.ErrInvalidSignedHeader) || observer.Halted() {
-			t.Fatal("unauthenticated conflict", err)
-		}
-		if err = observer.Import(t.Context(), raw); !errors.Is(err, consensus.ErrSafetyHalt) {
-			t.Fatal("lost authenticated header", err)
-		}
-		if err = observer.Close(); err != nil {
-			t.Fatal(err)
-		}
-		reopened, err := OpenNode(dir, img)
-		if err != nil {
-			t.Fatal(err)
-		}
-		observer = reopened
-		saved, err := storage.ReadConflictEvidence(observer.cl)
-		if err != nil || !observer.Halted() || observer.Head() != n.Head() || !bytes.Equal(saved, raw) {
-			t.Fatal("lost evidence on restart", err)
-		}
-	})
+	first, err := protocol.DecodeRecord(a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	published, err := first.PublicReplay()
+	if err != nil {
+		t.Fatal(err)
+	}
+	mismatch, err := protocol.DecodeRecord(b)
+	if err != nil || len(mismatch.OriginalInput) == 0 {
+		t.Fatal("missing delivery", err)
+	}
+	mismatch.OriginalInput[0] ^= 1
+	raw, err := mismatch.MarshalSSZ()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = protocol.DecodeRecord(raw); err != nil {
+		t.Fatal("structural decode", err)
+	}
+	mismatch.Signature[0] ^= 1
+	bad, err := mismatch.MarshalSSZ()
+	if err != nil {
+		t.Fatal(err)
+	}
+	bundle := func(dst *Node, raw []byte) error {
+		_, err := dst.ReplayBundle(t.Context(), storage.ReplayBundle{Record: raw}, nil, nil)
+		return err
+	}
+	for _, tc := range []struct {
+		name   string
+		replay func(*Node, []byte) error
+	}{
+		{"installed", func(dst *Node, raw []byte) error { return dst.Import(t.Context(), raw) }},
+		{"damaged sidecar", bundle},
+		{"pending", bundle},
+		{"observed bundle", bundle},
+		{"observed signed", func(dst *Node, raw []byte) error {
+			_, err := dst.ReplaySigned(t.Context(), storage.SignedReplay{Record: raw, Source: []byte{1}}, nil, nil, nil, nil)
+			return err
+		}},
+		{"observed published", func(dst *Node, raw []byte) error {
+			return dst.ImportPublishedRecord(t.Context(), raw, published, func() (*l1source.History, error) {
+				return nil, errors.New("unexpected History read")
+			})
+		}},
+	} {
+		t.Run("conflict before delivery validation/"+tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			dst := installed(t, dir, img)
+			defer func() { _ = dst.Close() }()
+			want := first.Open.Parent
+			var sidecar []byte
+			switch tc.name {
+			case "installed", "damaged sidecar":
+				if err := dst.Import(t.Context(), a); err != nil {
+					t.Fatal(err)
+				}
+				want = n.Head()
+				if tc.name == "damaged sidecar" {
+					key := storage.SignatureSidecarKey(want.H)
+					saved, err := dst.cl.Get(key)
+					if err != nil {
+						t.Fatal(err)
+					}
+					sidecar = saved
+					if err := dst.cl.Put(key, []byte{1}); err != nil {
+						t.Fatal(err)
+					}
+				}
+			case "pending":
+				if err := dst.prepareRecord(a, first.Open.PublicationPlan, n.Head().ExecutionRoot); err != nil {
+					t.Fatal(err)
+				}
+			default:
+				if err := dst.ObserveNextHeader(protocol.SignedHeader{Header: first.Header, Signature: first.Signature}, nil); err != nil {
+					t.Fatal(err)
+				}
+				_, err := dst.ReplaySigned(t.Context(), storage.SignedReplay{Record: raw}, func(protocol.ResultHeader) bool { return false }, nil, nil, nil)
+				if !errors.Is(err, ErrInvalidSignedReplay) || dst.Halted() {
+					t.Fatal("unrequested conflict", err)
+				}
+			}
+			if err := tc.replay(dst, bad); !errors.Is(err, consensus.ErrInvalidSignedHeader) || dst.Halted() {
+				t.Fatal("unauthenticated conflict", err)
+			}
+			if err := tc.replay(dst, raw); !errors.Is(err, consensus.ErrSafetyHalt) {
+				t.Fatal("lost authenticated header", err)
+			}
+			if sidecar != nil {
+				// Restore the local witness required by the independent restart check.
+				if err := dst.cl.Put(storage.SignatureSidecarKey(want.H), sidecar); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := dst.Close(); err != nil {
+				t.Fatal(err)
+			}
+			reopened, err := OpenNode(dir, img)
+			if err != nil {
+				t.Fatal(err)
+			}
+			dst = reopened
+			saved, err := storage.ReadConflictEvidence(dst.cl)
+			if err != nil || !dst.Halted() || dst.Head() != want || !bytes.Equal(saved, raw) {
+				t.Fatal("lost evidence or changed installed head on restart", err)
+			}
+		})
+	}
 	// A distinct parent still shares the same network and height responsibility.
 	r.Header.ParentID[0] ^= 1
 	d, err := protocol.SigningDigest(protocol.ResultSigning, &r.Header)

@@ -73,6 +73,13 @@ func LoadReplay(db ethdb.KeyValueReader, height uint64) (ReplayRow, error) {
 	if err != nil {
 		return ReplayRow{}, err
 	}
+	return OpenReplay(db, p)
+}
+
+// OpenReplay resolves private material for an installed public record
+// already loaded from the same read view.
+func OpenReplay(db ethdb.KeyValueReader, p protocol.PublicReplay) (ReplayRow, error) {
+	height := p.Header().Height
 	var original []byte
 	if p.Kind() == protocol.InvalidPayload {
 		missing, err := db.Has(MissingCandidateKey(height))
@@ -271,6 +278,11 @@ func ReadSignedHeader(db ethdb.KeyValueReader, height uint64) (protocol.SignedHe
 	if err != nil {
 		return protocol.SignedHeader{}, err
 	}
+	return LoadSignedHeader(db, replay)
+}
+
+// LoadSignedHeader reads the signature bound to a previously loaded row.
+func LoadSignedHeader(db ethdb.KeyValueReader, replay protocol.PublicReplay) (protocol.SignedHeader, error) {
 	witness, err := loadSignatures(db, replay)
 	if err != nil {
 		return protocol.SignedHeader{}, err
