@@ -54,12 +54,19 @@ func (s *service) lockArchiveMaintenance(ctx context.Context, manual bool) error
 	return nil
 }
 
+func (s *service) verifyRecoveryArchives(ctx context.Context, view *node.History, target protocol.FinalizedRange) (node.RecoveredHistory, error) {
+	return recoveryarchive.VerifyPair(ctx, s.image, s.retention.SettlementRoute, s.retention.SignatureArchives, target, view, func(conflict node.RecoveryConflict) error {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return s.revokeOnHalt(s.node.HaltFromRecovery(conflict))
+	})
+}
+
 func (s *service) maintainSignatures(ctx context.Context, manual bool) (bool, error) {
 	if err := s.lockArchiveMaintenance(ctx, manual); err != nil {
 		return false, err
 	}
 	defer s.signatureMaintenance.Unlock()
-	pair := s.retention.SignatureArchives
 	view := s.node.History()
 	p, err := view.SignatureProgress()
 	if err != nil {
@@ -77,11 +84,11 @@ func (s *service) maintainSignatures(ctx context.Context, manual bool) (bool, er
 	if err != nil || target.Head.H == 0 {
 		return false, err
 	}
-	recovered, err := recoveryarchive.VerifyPair(ctx, s.image, s.retention.SettlementRoute, pair, target, view)
-	coverage := recovered.Coverage
+	recovered, err := s.verifyRecoveryArchives(ctx, view, target)
 	if err != nil {
 		return false, err
 	}
+	coverage := recovered.Coverage
 	settled, _, _ := coverage.Settlement()
 	s.lastSignatureAudit = time.Now()
 	if audit {

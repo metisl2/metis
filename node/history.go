@@ -248,7 +248,33 @@ func (n *History) verifyRecordRepresentation(prior *protocol.ReplayRecord, r *pr
 
 func (n *Node) haltOnConflict(incoming []byte) error {
 	n.markHalted()
+	if n.forwardConflict != nil {
+		// Let the owner persist the evidence before the replay unwinds.
+		err := n.forwardConflict(RecoveryConflict{image: n.image, evidence: incoming})
+		if errors.Is(err, consensus.ErrSafetyHalt) {
+			return err
+		}
+		return errors.Join(consensus.ErrSafetyHalt, err)
+	}
 	return errors.Join(consensus.ErrSafetyHalt, storage.StoreConflictEvidence(n.cl, incoming))
+}
+
+// RecoveryConflict carries authenticated evidence from an isolated replay.
+// Only the node that verified the conflict can construct a valid value.
+type RecoveryConflict struct {
+	image    *genesis.Image
+	evidence []byte
+}
+
+// HaltFromRecovery runs under the owner's installation coordinator.
+func (n *Node) HaltFromRecovery(conflict RecoveryConflict) error {
+	if conflict.image != n.image || len(conflict.evidence) == 0 {
+		return errors.New("missing authenticated recovery conflict")
+	}
+	if n.Halted() {
+		return consensus.ErrSafetyHalt
+	}
+	return n.haltOnConflict(conflict.evidence)
 }
 
 // Mark the published snapshot without exposing any in-progress working state.

@@ -179,6 +179,19 @@ func TestAuthenticatedFinalityHalt(t *testing.T) {
 	if err = json.Unmarshal(e.ConflictingFinality, &e.Light); err != nil {
 		t.Fatal(err)
 	}
+	t.Run("archive conflict authority", func(t *testing.T) {
+		if _, err := OpenArchiveRecovery(t.Context(), t.TempDir(), img, nil); err == nil {
+			t.Fatal("archive recovery without an evidence destination")
+		}
+		for _, conflict := range []RecoveryConflict{
+			{image: img},
+			{image: new(genesis.Image), evidence: e.ConflictingFinality},
+		} {
+			if err := n.HaltFromRecovery(conflict); err == nil || errors.Is(err, consensus.ErrSafetyHalt) || n.Halted() {
+				t.Fatal("accepted missing or unrelated recovery evidence", err)
+			}
+		}
+	})
 	t.Run("download requires independent confirmation", func(t *testing.T) {
 		local := installed(t, t.TempDir(), img)
 		defer func() { _ = local.Close() }()

@@ -243,7 +243,7 @@ func checkCandidateRelease(t *testing.T, fixture string, start, invalid, end, sp
 	n, err := node.OpenNodeContext(ctx, local.dataDir, local.image)
 	check(err)
 	defer func() { check(n.Close()) }()
-	_, err = recoveryarchive.VerifyPair(ctx, local.image, route, pair, facts[len(facts)-1], n.History())
+	_, err = recoveryarchive.VerifyPair(ctx, local.image, route, pair, facts[len(facts)-1], n.History(), n.HaltFromRecovery)
 	check(err)
 	readers, closePeers, err := OpenArchivePeers(ctx, n, local.dataDir, config, "")
 	check(err)

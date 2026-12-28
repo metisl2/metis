@@ -45,7 +45,7 @@ func ReleasePrepared(ctx context.Context, img *genesis.Image, n *node.Node, a *d
 		}
 	}
 	audit := func(p da.Prepared, compare da.ComparePrepared) (da.RecoveryCoverage, error) {
-		recovered, err := verifyPair(ctx, img, route, pair, f, n.History(), func(domain string, restored *node.History) error {
+		recovered, err := verifyPair(ctx, img, route, pair, f, n.History(), n.HaltFromRecovery, func(domain string, restored *node.History) error {
 			if err := n.History().ComparePrepared(ctx, restored, p); err != nil {
 				return err
 			}

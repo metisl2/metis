@@ -99,6 +99,46 @@ func reserveValidatorRoute(t *testing.T, s *service, fixture string) peer.ID {
 
 func TestRecoveredFinalityHalt(t *testing.T) {
 	fixture := conflictingHistoryFixture(t)
+	t.Run("DA mounts", func(t *testing.T) {
+		t.Setenv("METIS_RECOVERY_APPROVAL", nativeHistoryApproval(t, os.Getenv("METIS_RECOVERY_APPROVAL")))
+		for _, tc := range []struct {
+			name string
+			run  func(*service, context.Context, bool) (bool, error)
+		}{
+			{"History", (*service).maintainHistoryWitness},
+			{"signatures", (*service).maintainSignatures},
+		} {
+			for mount := range 2 {
+				t.Run(fmt.Sprintf("%s/%d", tc.name, mount), func(t *testing.T) {
+					s, _ := validatorWithHistory(t, fixture)
+					s.retention.SignatureHistory = 3
+					before := s.node.Head()
+					registered := reserveValidatorRoute(t, s, fixture)
+					for _, a := range s.retention.SignatureArchives {
+						if err := os.CopyFS(filepath.Join(a.Root, "history"), os.DirFS(filepath.Join(fixture, "history"))); err != nil {
+							t.Fatal(err)
+						}
+					}
+					// The isolated restore installs H1 before seeing a second
+					// Beacon root for H1's finalized slot in the H2 proof.
+					path := filepath.Join(s.retention.SignatureArchives[mount].Root, "history", "2.history.json")
+					fork := fixtureHistory(t, fixture, "1.conflict.json")
+					bad := fork
+					bad.Evidence.Light.Data.Finalized.Beacon.ProposerIndex++
+					writeHistoryProof(t, path, bad)
+					if changed, err := tc.run(s, t.Context(), true); changed || err == nil || errors.Is(err, consensus.ErrSafetyHalt) || s.node.Halted() || !s.host.AllowReserve(registered, nil) {
+						t.Fatal("unauthenticated proof affected live duties", err)
+					}
+					writeHistoryProof(t, path, fork)
+					changed, err := tc.run(s, t.Context(), true)
+					if changed || s.node.Head() != before {
+						t.Fatal("conflict advanced maintenance or changed the installed head", err)
+					}
+					checkSourceHalt(t, s, before, registered, fork, err)
+				})
+			}
+		}
+	})
 	for _, tc := range []struct {
 		name   string
 		height uint64
@@ -184,19 +224,9 @@ func TestRecoveredFinalityHalt(t *testing.T) {
 			case "publish", "audit":
 				registered = reserveValidatorRoute(t, s, fixture)
 				path := filepath.Join(s.retention.SignatureArchives[0].Root, "native", "1.history.json")
-				write := func(proof l1source.History) {
-					t.Helper()
-					data, err := json.Marshal(proof)
-					if err != nil {
-						t.Fatal(err)
-					}
-					if err := os.WriteFile(path, data, 0600); err != nil {
-						t.Fatal(err)
-					}
-				}
 				// The second mount remains valid. Failover is only safe when
 				// the first proof has not established a contradiction.
-				write(bad)
+				writeHistoryProof(t, path, bad)
 				alternate, readErr := os.ReadFile(filepath.Join(s.retention.SignatureArchives[1].Root, "native", "1.history.json"))
 				if readErr != nil {
 					t.Fatal(readErr)
@@ -212,7 +242,7 @@ func TestRecoveredFinalityHalt(t *testing.T) {
 				if msg, err := s.historyPublication(ctx, before.H); err != nil || len(msg.Replay.Record) == 0 || len(msg.Route.Signature) == 0 {
 					t.Fatal("missing local publication before halt", err)
 				}
-				write(fork)
+				writeHistoryProof(t, path, fork)
 				if tc.entry == "publish" {
 					var msg p2p.ReplayPublication
 					msg, err = s.historyPublication(ctx, 1)
@@ -250,6 +280,17 @@ func TestRecoveredFinalityHalt(t *testing.T) {
 			}
 			checkSourceHalt(t, s, before, registered, fork, err)
 		})
+	}
+}
+
+func writeHistoryProof(t *testing.T, path string, proof l1source.History) {
+	t.Helper()
+	data, err := json.Marshal(proof)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		t.Fatal(err)
 	}
 }
 

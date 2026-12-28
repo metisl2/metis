@@ -225,7 +225,7 @@ func TestIndependentSignatureArchiveRecovery(t *testing.T) {
 		t.Fatal("corrupt blob position or cause lost", err)
 	}
 	f := protocol.FinalizedRange{BatchCommitment: commitment, Head: head.BlockAnchor(), Outbox: &box}
-	if _, err := recoveryarchive.VerifyPair(t.Context(), img, "missing-route", pair, f, src.node.History()); err == nil {
+	if _, err := recoveryarchive.VerifyPair(t.Context(), img, "missing-route", pair, f, src.node.History(), src.node.HaltFromRecovery); err == nil {
 		t.Fatal("unauthenticated publication accepted")
 	}
 }
@@ -329,10 +329,10 @@ func TestFinalizedArchiveMaintenance(t *testing.T) {
 	}
 	wrong := facts[0]
 	wrong.Head.ExecutionRoot[0] ^= 1
-	if _, err := recoveryarchive.VerifyPair(ctx, s.image, route, pair, wrong, s.node.History()); err == nil || !strings.Contains(err.Error(), "different Accepted endpoint") {
+	if _, err := recoveryarchive.VerifyPair(ctx, s.image, route, pair, wrong, s.node.History(), s.node.HaltFromRecovery); err == nil || !strings.Contains(err.Error(), "different Accepted endpoint") {
 		t.Fatal("substituted finalized state root", err)
 	}
-	recovered, err := recoveryarchive.VerifyPair(ctx, s.image, route, pair, facts[0], s.node.History())
+	recovered, err := recoveryarchive.VerifyPair(ctx, s.image, route, pair, facts[0], s.node.History(), s.node.HaltFromRecovery)
 	if err != nil || recovered.Evidence == nil || len(recovered.Anchors) != 0 {
 		t.Fatal("independent archives failed to transfer verified evidence", err)
 	}

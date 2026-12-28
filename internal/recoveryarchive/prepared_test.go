@@ -66,7 +66,7 @@ func TestCrossAcceptedComparison(t *testing.T) {
 	original, err := a.PreparedInput(p.ID, 99, da.InvalidCandidateInput)
 	check(err)
 	rows := make(map[string]map[uint64]protocol.ReplayRecord)
-	recovered, err := verifyPair(ctx, image, route, pair, facts[1], local, func(domain string, restored *node.History) error {
+	recovered, err := verifyPair(ctx, image, route, pair, facts[1], local, n.HaltFromRecovery, func(domain string, restored *node.History) error {
 		if err := local.ComparePrepared(ctx, restored, p); err != nil {
 			return err
 		}
@@ -186,13 +186,13 @@ func TestDomainLocalPenalty(t *testing.T) {
 					t.Error(err)
 				}
 			})
-			_, err := VerifyPair(t.Context(), image, route, pair, facts[1], local.History())
+			_, err := VerifyPair(t.Context(), image, route, pair, facts[1], local.History(), local.HaltFromRecovery)
 			if !errors.Is(err, protocol.ErrMissingCandidate) || !strings.HasPrefix(err.Error(), "archive "+a.FailureDomain+": ") {
 				t.Fatalf("wrong failure for incomplete archive %s: %v", a.FailureDomain, err)
 			}
 		})
 	}
-	recovered, err := VerifyPair(t.Context(), image, route, pair, facts[1], local.History())
+	recovered, err := VerifyPair(t.Context(), image, route, pair, facts[1], local.History(), local.HaltFromRecovery)
 	if err != nil {
 		t.Fatal("each domain has its own H3 material", err)
 	}

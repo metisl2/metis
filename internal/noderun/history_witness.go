@@ -16,7 +16,6 @@ import (
 
 	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/da"
-	"github.com/metisl2/metis/internal/recoveryarchive"
 	"github.com/metisl2/metis/l1source"
 	"github.com/metisl2/metis/node"
 	"github.com/metisl2/metis/protocol"
@@ -85,7 +84,7 @@ func (s *service) maintainHistoryWitness(ctx context.Context, manual bool) (bool
 	if audit && !s.hasHistoryArchives(p) {
 		return false, fmt.Errorf("%w: configured DA or native Archives differ from the retained History receipt", errMaintenanceWaiting)
 	}
-	recovered, err := recoveryarchive.VerifyPair(ctx, s.image, s.retention.SettlementRoute, s.retention.SignatureArchives, target, view)
+	recovered, err := s.verifyRecoveryArchives(ctx, view, target)
 	if err != nil {
 		return false, err
 	}

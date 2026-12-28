@@ -180,6 +180,7 @@ type Node struct {
 	runtime          *nodeRuntime
 	l1AnchorMaturity time.Duration
 	observed         *protocol.SignedHeader
+	forwardConflict  func(RecoveryConflict) error // isolated DA archive replay only
 	// OnExecutionHead receives the newly visible interval (previous, current]
 	// under the coordinator, once per atomic execution advance.
 	OnExecutionHead func(previous, current uint64)
@@ -330,6 +331,23 @@ func OpenNode(dir string, image *genesis.Image) (*Node, error) {
 // OpenNodeContext includes startup WAL replay in the caller's cancellation and telemetry scope.
 func OpenNodeContext(ctx context.Context, dir string, image *genesis.Image) (*Node, error) {
 	return new(Coordinator).Open(ctx, dir, image)
+}
+
+// OpenArchiveRecovery installs a fresh disposable node. Its owner must retain
+// authenticated conflicts even if the temporary store cannot write them.
+func OpenArchiveRecovery(ctx context.Context, dir string, image *genesis.Image, halt func(RecoveryConflict) error) (*Node, error) {
+	if halt == nil {
+		return nil, errors.New("missing archive recovery conflict handler")
+	}
+	if err := image.Install(dir); err != nil {
+		return nil, err
+	}
+	n, err := OpenNodeContext(ctx, dir, image)
+	if err != nil {
+		return nil, err
+	}
+	n.forwardConflict = halt
+	return n, nil
 }
 
 // Open binds this node to the runtime coordinator before WAL recovery.

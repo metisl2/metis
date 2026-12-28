@@ -379,6 +379,7 @@
     "nativeSource": "Every UPDATE in a new native suffix needs its own proof against its original parent, including a retry after a CL-only boundary. An authenticated CL-only endpoint is available for conflict comparison only. Signed Batch replay rejudges an overlapping public-only penalty against its historical parent. Online evidence installation that reuses a public-only penalty revalidates its original Accepted scope and current State program approval at publication.",
     "standaloneFinality": false
   },
+  "archiveRecoveryConflict": "During History or signature maintenance either isolated replay can establish a conflict. Forward authenticated evidence to the installation coordinator before discarding the workspace. Persist the halt and evidence at the installed Head and revoke live routes. Unauthenticated failures block release without halting.",
   "historyWitnessRetention": {
     "configuration": "History.HistoryWitness",
     "cli": "--history.l1-witness",

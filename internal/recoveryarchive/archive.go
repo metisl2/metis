@@ -36,18 +36,18 @@ func readArchiveObject(path string, size int) ([]byte, error) {
 }
 
 // VerifyPair isolates the two restores, including their finality evidence,
-// Blobs and any native material needed by older ranges. Nothing from either
-// directory is installed locally during verification.
-func VerifyPair(ctx context.Context, image *genesis.Image, route string, pair []da.RecoveryArchive, target protocol.FinalizedRange, local *node.History) (node.RecoveredHistory, error) {
-	return verifyPair(ctx, image, route, pair, target, local, nil)
+// Blobs and any native material needed by older ranges. Only an authenticated
+// conflict is handed to the owner of the installed node during verification.
+func VerifyPair(ctx context.Context, image *genesis.Image, route string, pair []da.RecoveryArchive, target protocol.FinalizedRange, local *node.History, halt func(node.RecoveryConflict) error) (node.RecoveredHistory, error) {
+	return verifyPair(ctx, image, route, pair, target, local, halt, nil)
 }
 
 type inspectArchive func(string, *node.History) error
 
-func verifyPair(ctx context.Context, image *genesis.Image, route string, pair []da.RecoveryArchive, target protocol.FinalizedRange, local *node.History, inspect inspectArchive) (node.RecoveredHistory, error) {
+func verifyPair(ctx context.Context, image *genesis.Image, route string, pair []da.RecoveryArchive, target protocol.FinalizedRange, local *node.History, halt func(node.RecoveryConflict) error, inspect inspectArchive) (node.RecoveredHistory, error) {
 	var first recovered
 	coverage, err := da.VerifyRecoveryPair(pair, target, func(archive da.RecoveryArchive) (da.SettledManifests, error) {
-		result, err := restore(ctx, image, route, archive, target, local, inspect)
+		result, err := restore(ctx, image, route, archive, target, local, halt, inspect)
 		if err != nil {
 			return nil, err
 		}
@@ -76,7 +76,7 @@ type recovered struct {
 
 // restore authenticates the publication history and restores its full prefix
 // from one archive. Compare the target before discarding the workspace.
-func restore(ctx context.Context, image *genesis.Image, route string, archive da.RecoveryArchive, target protocol.FinalizedRange, local *node.History, inspect inspectArchive) (_ recovered, err error) {
+func restore(ctx context.Context, image *genesis.Image, route string, archive da.RecoveryArchive, target protocol.FinalizedRange, local *node.History, halt func(node.RecoveryConflict) error, inspect inspectArchive) (_ recovered, err error) {
 	root := archive.Root
 	var empty recovered
 	dirName := filepath.Join(root, "finality", target.ID.Hex())
@@ -92,10 +92,7 @@ func restore(ctx context.Context, image *genesis.Image, route string, archive da
 		return empty, err
 	}
 	defer func() { err = errors.Join(err, os.RemoveAll(dir)) }()
-	if err = image.Install(dir); err != nil {
-		return empty, err
-	}
-	workspace, err := node.OpenNodeContext(ctx, dir, image)
+	workspace, err := node.OpenArchiveRecovery(ctx, dir, image, halt)
 	if err != nil {
 		return empty, err
 	}

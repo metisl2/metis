@@ -20,7 +20,6 @@ import (
 	"github.com/metisl2/metis/da"
 	"github.com/metisl2/metis/internal/jsonfile"
 	"github.com/metisl2/metis/internal/publication"
-	"github.com/metisl2/metis/internal/recoveryarchive"
 	"github.com/metisl2/metis/internal/testarchive"
 	"github.com/metisl2/metis/internal/testkeys"
 	"github.com/metisl2/metis/internal/testsettlement"
@@ -539,7 +538,7 @@ func TestHistoricalProgramRetention(t *testing.T) {
 		if len(targets) != 1 || targets[0].ID != next.AcceptedID {
 			t.Fatal("expected H5 after H2")
 		}
-		recovered, err := recoveryarchive.VerifyPair(ctx, s.image, s.retention.SettlementRoute, s.retention.SignatureArchives, targets[0], view)
+		recovered, err := s.verifyRecoveryArchives(ctx, view, targets[0])
 		if err != nil {
 			t.Fatal(err)
 		}

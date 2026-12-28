@@ -66,7 +66,7 @@ func TestHistoryPruneCrash(t *testing.T) {
 			t.Fatal(err)
 		}
 		pair := testsettlement.ArchivePair(t, fixture, publications)
-		recovered, err := recoveryarchive.VerifyPair(ctx, image, route, pair, target, n.History())
+		recovered, err := recoveryarchive.VerifyPair(ctx, image, route, pair, target, n.History(), n.HaltFromRecovery)
 		if err != nil || recovered.Evidence == nil {
 			t.Fatal("missing authenticated recovery evidence", err)
 		}
