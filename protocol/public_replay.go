@@ -184,19 +184,6 @@ func (p PublicReplay) checkedTail() ([]KeyRevealCommitment, error) {
 	return nil, errProduction
 }
 
-func (p *PublicReplay) bind(canonical []byte) error {
-	if canonical == nil {
-		raw, err := p.MarshalSSZ()
-		if err != nil {
-			return err
-		}
-		canonical = raw
-	}
-	hash, err := recordHash(p.header.Height, canonical)
-	p.hash = PublicRecordHash(hash)
-	return err
-}
-
 func (p PublicReplay) CheckInvalidProjection(maxTransactions uint64) error {
 	a, ok := p.body.Auction()
 	if !ok || p.Kind() != InvalidPayload {

@@ -57,11 +57,69 @@ func HashNativeRecord(height uint64, raw []byte) (NativeRecordHash, error) {
 	return NativeRecordHash(hash), err
 }
 
-func recordHash(height uint64, raw []byte) (common.Hash, error) {
-	if len(raw) == 0 || len(raw) > MaxRecordBytes {
-		return common.Hash{}, errors.New("invalid replay record length")
+// Both carriers commit to the encoded length, with fixed-width big-endian
+// fields. Only an already validated carrier may reuse its original bytes.
+func replayHashFields(height uint64, size int) ([12]byte, error) {
+	var fields [12]byte
+	if size <= 0 || size > MaxRecordBytes {
+		return fields, errors.New("invalid replay record length")
 	}
-	return crypto.Keccak256Hash(replayRecordDomain[:], binary.BigEndian.AppendUint64(nil, height), binary.BigEndian.AppendUint32(nil, uint32(len(raw))), raw), nil // #nosec G115 -- bounded above.
+	binary.BigEndian.PutUint64(fields[:8], height)
+	binary.BigEndian.PutUint32(fields[8:], uint32(size)) // #nosec G115 -- bounded above.
+	return fields, nil
+}
+
+func recordHash(height uint64, raw []byte) (common.Hash, error) {
+	fields, err := replayHashFields(height, len(raw))
+	if err != nil {
+		return common.Hash{}, err
+	}
+	return crypto.Keccak256Hash(replayRecordDomain[:], fields[:], raw), nil
+}
+
+type replayHashWriter struct {
+	state   crypto.KeccakState
+	written int
+}
+
+func (w *replayHashWriter) Write(data []byte) (int, error) {
+	n, err := w.state.Write(data)
+	w.written += n
+	return n, err
+}
+
+func (p *PublicReplay) bind(canonical []byte) error {
+	if canonical != nil {
+		hash, err := HashPublicRecord(p.header.Height, canonical)
+		if err != nil {
+			return err
+		}
+		p.hash = hash
+		return nil
+	}
+	wire, err := p.wire(p.tail)
+	if err != nil {
+		return err
+	}
+	size, err := sszCodec.SizeSSZ(&wire)
+	if err != nil {
+		return err
+	}
+	fields, err := replayHashFields(p.header.Height, size)
+	if err != nil {
+		return err
+	}
+	w := replayHashWriter{state: crypto.NewKeccakState()}
+	_, _ = w.state.Write(replayRecordDomain[:])
+	_, _ = w.state.Write(fields[:])
+	if err = sszCodec.MarshalSSZWriter(&wire, &w); err != nil {
+		return err
+	}
+	if w.written != size {
+		return errors.New("encoded replay differs from declared length")
+	}
+	p.hash = PublicRecordHash(w.state.Sum(nil))
+	return nil
 }
 
 type SignatureSidecar struct {

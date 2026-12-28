@@ -317,3 +317,31 @@ func TestPenaltyOpeningBinding(t *testing.T) {
 		t.Fatal("mutable decode aliased the original")
 	}
 }
+
+func TestStreamedPublicRecordHash(t *testing.T) {
+	for _, size := range []int{0, -1, MaxRecordBytes + 1} {
+		if _, err := replayHashFields(1, size); err == nil {
+			t.Fatalf("accepted length %d", size)
+		}
+	}
+	for _, predicate := range []uint8{0, InvalidCandidateSSZPredicate, InvalidTransactionPredicate} {
+		r := benchmarkDelivery(t, MaxCandidateBytes, predicate)
+		f, err := r.NativeReplay()
+		if err != nil {
+			t.Fatal(err)
+		}
+		p := f.Public()
+		raw, err := p.MarshalSSZ()
+		if err != nil {
+			t.Fatal(err)
+		}
+		prefix := crypto.Keccak256([]byte("METIS_REPLAY_RECORD_V1"))
+		prefix = binary.BigEndian.AppendUint64(prefix, r.Header.Height)
+		prefix = binary.BigEndian.AppendUint32(prefix, uint32(len(raw)))
+		want := PublicRecordHash(crypto.Keccak256Hash(prefix, raw))
+		decoded, err := DecodePublicReplay(raw)
+		if err != nil || p.RecordHash() != want || decoded.RecordHash() != want || p.SizeSSZ() != len(raw) {
+			t.Fatalf("predicate %d, size %d: %v", predicate, len(raw), err)
+		}
+	}
+}

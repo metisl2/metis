@@ -140,16 +140,15 @@ func BenchmarkReplaySeparation(b *testing.B) {
 						}
 					})
 					b.Run("hash", func(b *testing.B) {
-						var hash [32]byte
+						var v PublicReplay
 						for b.Loop() {
-							raw, e := p.MarshalSSZ()
-							if e != nil {
-								b.Fatal(e)
+							v = p
+							if err = v.bind(nil); err != nil {
+								b.Fatal(err)
 							}
-							hash, err = recordHash(r.Header.Height, raw)
 						}
-						if err != nil || hash == [32]byte{} {
-							b.Fatal(err)
+						if v.RecordHash() != p.RecordHash() {
+							b.Fatal("different public record hash")
 						}
 					})
 					b.Run("signed", func(b *testing.B) {
