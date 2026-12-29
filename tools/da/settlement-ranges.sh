@@ -81,7 +81,7 @@ fi
 if [[ ${2:-} == history-programs ]]; then
   bash tools/da/replay-finalized.sh "$work" next "$work/recovered" --history "$work/history" > "$work/recovered.json"
   jq -e --arg id "$accepted" --slurpfile expected "$work/head.json" '.TargetAcceptedID==$id and .CommonHead==$expected[0] and .VerifiedThrough==5 and .Gap==null' "$work/recovered.json" >/dev/null
-  METIS_HISTORY_PROGRAMS="$PWD/$work" go test -tags metis_dev_recovery -v -count=1 ./internal/noderun -run '^TestHistoricalProgramRetention$'
+  METIS_HISTORY_PROGRAMS="$PWD/$work" node tools/run-go-tests.mjs ./internal/noderun -tags=metis_dev_recovery TestHistoricalProgramRetention
   exit
 fi
 # No native replay files exist at the recovery input path during these runs.

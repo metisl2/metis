@@ -22,7 +22,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        scenario: [bridge, snapshot, da-finalized, safe]
+        scenario: [bridge, snapshot, da-finalized, safe, penalty-programs]
+        include: ${{ fromJSON((github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && '[{"scenario":"history-programs"},{"scenario":"custody"}]' || '[]') }}
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:

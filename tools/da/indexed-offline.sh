@@ -91,5 +91,5 @@ jq -e --arg id "$accepted" --slurpfile original "$work/da-recovered.json" --slur
 # The five Batches share one Accepted. Start with all native proofs present
 # on disposable nodes and verify independent recovery before removing any.
 mv "$run/native-control" "$work/history"
-METIS_INDEXED_RETENTION="$(cd "$work" && pwd)" go test -tags metis_dev_recovery -v -count=1 -timeout 20m \
-  ./internal/noderun -run '^TestIndexedHistoryMaintenance$'
+METIS_INDEXED_RETENTION="$(cd "$work" && pwd)" \
+  node tools/run-go-tests.mjs ./internal/noderun -tags=metis_dev_recovery -timeout=20m TestIndexedHistoryMaintenance

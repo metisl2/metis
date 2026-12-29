@@ -74,18 +74,18 @@ if [[ ${1:-} == maximum-recovery ]]; then
   exit
 fi
 if [[ ${1:-} == custody ]]; then
-  METIS_GENESIS_SOURCE_DIR="$PWD/$work/source" METIS_INVALID_WINDOW="$PWD/$work/history" go test -timeout 45m -count=1 -v ./node -run '^TestInvalidCandidateWindow$'
+  METIS_GENESIS_SOURCE_DIR="$PWD/$work/source" METIS_INVALID_WINDOW="$PWD/$work/history" node tools/run-go-tests.mjs ./node -timeout=45m TestInvalidCandidateWindow
   bash tools/da/custody.sh "$work"
   exit
 fi
 if [[ ${1:-} == capacity || ${1:-} == capacity-range ]]; then
-  METIS_GENESIS_SOURCE_DIR="$PWD/$work/source" METIS_CAPACITY_HISTORY="$PWD/$work/history" METIS_CAPACITY_BLOBS="$capacity_blobs" go test -count=1 -v ./node -run '^TestSettlementBlobCapacity$'
+  METIS_GENESIS_SOURCE_DIR="$PWD/$work/source" METIS_CAPACITY_HISTORY="$PWD/$work/history" METIS_CAPACITY_BLOBS="$capacity_blobs" node tools/run-go-tests.mjs ./node TestSettlementBlobCapacity
   height=$(find "$work/history" -name '*.ssz' | wc -l | tr -d ' ')
   go run ./cmd/metis-node replay signed --network "$work/source" --datadir "$work/producer" --records "$work/history" --through "$height" > "$work/head.json"
   node tools/genesis/register-checkpoint.mjs "$work" settlement-next
   bash tools/da/prepare-range.sh "$work" next "$height" --none
   jq -se --argjson count "$capacity_blobs" 'length==1 and (.[0].BlobVersionedHashes|length)==$count' "$work/next.batch.json" >/dev/null
-  METIS_GENESIS_SOURCE_DIR="$PWD/$work/source" METIS_CAPACITY_RUN="$PWD/$work" go test -count=1 ./node -run '^TestNormalDuringSettlementBacklog$'
+  METIS_GENESIS_SOURCE_DIR="$PWD/$work/source" METIS_CAPACITY_RUN="$PWD/$work" node tools/run-go-tests.mjs ./node TestNormalDuringSettlementBacklog
   bash tools/da/prepare-range.sh "$work" tail "$(jq -er .H "$work/backlog-head.json")"
   if [[ $1 == capacity-range ]]; then
     last=capacity
@@ -114,18 +114,18 @@ if [[ ${1:-} == capacity || ${1:-} == capacity-range ]]; then
   ' "$work/da-recovered.json" >/dev/null
   node tools/da/pack-settlement-fixture.mjs "$work" "$1" "$capacity_blobs"
   if [[ $1 == capacity-range ]]; then
-    METIS_CAPACITY_RUN="$PWD/$work" cargo test --locked -p metis-execution-stf --test normal "$capacity_test" -- --exact
-    METIS_SETTLEMENTS_FIXTURE="$PWD/$work" METIS_SETTLEMENTS_TARGET=capacity go test -tags metis_dev_recovery -v -count=1 -timeout=45m ./internal/noderun -run '^TestFinalizedArchiveMaintenanceOfSeveralBatches$'
-    METIS_SETTLEMENTS_FIXTURE="$PWD/$work" go test -v -count=1 ./internal/proofverify -run '^TestFinalizedMultiBatchDelivery$'
+    METIS_CAPACITY_RUN="$PWD/$work" cargo nextest run --locked -p metis-execution-stf --test normal --no-tests=fail -- --exact "$capacity_test"
+    METIS_SETTLEMENTS_FIXTURE="$PWD/$work" METIS_SETTLEMENTS_TARGET=capacity node tools/run-go-tests.mjs ./internal/noderun -tags=metis_dev_recovery -timeout=45m TestFinalizedArchiveMaintenanceOfSeveralBatches
+    METIS_SETTLEMENTS_FIXTURE="$PWD/$work" node tools/run-go-tests.mjs ./internal/proofverify TestFinalizedMultiBatchDelivery
   else
-    METIS_CAPACITY_RUN="$PWD/$work" cargo test --locked -p metis-execution-stf --test normal capacity_single_batch -- --ignored --exact
+    METIS_CAPACITY_RUN="$PWD/$work" cargo nextest run --locked -p metis-execution-stf --test normal --run-ignored=only --no-tests=fail -- --exact capacity_single_batch
   fi
   exit
 fi
 if [[ ${1:-} == safe || ${1:-} == snapshot || ${1:-} == history-programs || ${1:-} == penalty-programs ]]; then
   METIS_MIXED_SIGNER_DIR="$PWD/$work/mixed-signer" bash tools/l1/source-history.sh "$work" "$work/history"
 else
-  METIS_GENESIS_SOURCE_DIR="$PWD/$work/source" METIS_MIXED_HISTORY="$PWD/$work/history" go test -count=1 -run '^TestMixedHistory$' ./node
+  METIS_GENESIS_SOURCE_DIR="$PWD/$work/source" METIS_MIXED_HISTORY="$PWD/$work/history" node tools/run-go-tests.mjs ./node TestMixedHistory
 fi
 go run ./cmd/metis-node replay signed --network "$work/source" --datadir "$work/producer" --records "$work/history" --through 5 > "$work/head.json"
 bash tools/da/settlement-ranges.sh "$work" "${1:-}"

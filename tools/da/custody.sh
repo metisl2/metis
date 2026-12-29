@@ -31,8 +31,8 @@ export METIS_CUSTODY_INPUTS="$PWD/$out"
 go run ./cmd/metis-da inputs export "$(jq -er .ID "$work/first.batch.json")" "$(jq -er .ID "$work/next.batch.json")" \
   --route "$work/route.json" --archive "$work/archive" --network "$work/source" --datadir "$work/producer" \
   --transitions "$out/both.jsonl" > "$out/both.json"
-cargo test --locked -p metis-execution-stf --test normal -- --ignored --exact custody_batches
+cargo nextest run --locked -p metis-execution-stf --test normal --run-ignored=only --no-tests=fail -- --exact custody_batches
 
-go test -tags metis_dev_recovery -v -count=1 -timeout 20m ./internal/recoveryarchive -run '^TestCrossAcceptedComparison$'
-go test -tags metis_dev_recovery -v -count=1 ./internal/dabuilder -run '^TestInvalidCandidateExport$'
-go test -tags metis_dev_recovery -v -count=1 -timeout 45m ./internal/noderun -run '^TestInvalidCandidate(ReleaseWindow|NativeWitness)$'
+node tools/run-go-tests.mjs ./internal/recoveryarchive -tags=metis_dev_recovery -timeout=20m TestCrossAcceptedComparison
+node tools/run-go-tests.mjs ./internal/dabuilder -tags=metis_dev_recovery TestInvalidCandidateExport
+node tools/run-go-tests.mjs ./internal/noderun -tags=metis_dev_recovery -timeout=45m TestInvalidCandidateReleaseWindow TestInvalidCandidateNativeWitness

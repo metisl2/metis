@@ -34,5 +34,5 @@ bash tools/da/replay-finalized.sh "$work" indexed "$work/da-recovered" > "$work/
 jq -e --slurpfile head "$work/head.json" --arg id "$accepted" '.CommonHead==$head[0] and .TargetAcceptedID==$id and .Gap==null' "$work/da-recovered.json"
 mv "$work/native-control" "$work/history"
 trap - EXIT
-METIS_SETTLED_ANCHORS="$PWD/$work" go test -v -count=1 ./node -run '^TestSettledAnchorCarriers$'
+METIS_SETTLED_ANCHORS="$PWD/$work" node tools/run-go-tests.mjs ./node TestSettledAnchorCarriers
 echo 'V8-B passed'
