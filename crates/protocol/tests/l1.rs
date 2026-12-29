@@ -1,5 +1,7 @@
 use alloy_primitives::hex;
-use metis_protocol::l1::{FinalityConflict, advancing_anchor, authenticate, decode_authority};
+use metis_protocol::l1::{
+    Authority, FinalityConflict, advancing_anchor, authenticate, decode_authority,
+};
 use serde_json::Value;
 #[test]
 fn gloas_genesis() {
@@ -304,9 +306,11 @@ fn authority_files() -> anyhow::Result<()> {
                 }
             }
             let mut raw = serde_json::to_string(&auth)?;
-            if let Some(key) = row["duplicate"].as_str() {
-                let field = format!("\"{key}\":");
-                raw = raw.replacen(&field, &format!("{field}null,{field}"), 1);
+            // Preserve the exact number token or duplicate member on the wire.
+            if let Some(edit) = row["replace"].as_array() {
+                let before = edit[0].as_str().unwrap();
+                assert!(raw.contains(before), "{name}: missing {before}");
+                raw = raw.replacen(before, edit[1].as_str().unwrap(), 1);
             }
             let result = decode_authority(raw.as_bytes())
                 .map_err(anyhow::Error::from)
@@ -353,7 +357,9 @@ fn authority_files() -> anyhow::Result<()> {
     ] {
         let export = decode_authority(file)?;
         let original = authenticate(source, proof)?;
-        let anchor = authenticate(&export, proof)?;
+        let trusted = Authority::parse(&export)?;
+        assert_eq!(trusted.as_json(), source, "{name}");
+        let anchor = trusted.authenticate(proof)?;
         assert_eq!(anchor, original);
         let expected: B256 = serde_json::from_value(roots[name].clone())?;
         assert_eq!(anchor.value_root(&export, version)?, expected.0);

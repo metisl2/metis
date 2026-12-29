@@ -15,7 +15,7 @@ import (
 
 type authorityCase struct {
 	Name, Reject string
-	Duplicate    string
+	Replace      [2]string
 	Omit         []jsontext.Pointer
 	Set          map[jsontext.Pointer]json.RawMessage
 	Fee          int64
@@ -124,10 +124,12 @@ func (tc authorityCase) input(t *testing.T, original json.RawMessage) []byte {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if tc.Duplicate != "" {
-		// Insert a conflicting first member before the original value.
-		key := `"` + tc.Duplicate + `":`
-		raw = bytes.Replace(raw, []byte(key), []byte(key+"null,"+key), 1)
+	// Preserve the exact number token or duplicate member on the wire.
+	if before := []byte(tc.Replace[0]); len(before) != 0 {
+		if !bytes.Contains(raw, before) {
+			t.Fatalf("missing %s", before)
+		}
+		raw = bytes.Replace(raw, before, []byte(tc.Replace[1]), 1)
 	}
 	return raw
 }

@@ -2106,6 +2106,56 @@ fn check_pending_index_and_count_openings(
     Ok(())
 }
 
+// The published root commits the Genesis hash, not the full fork config.
+// Reopening must check the active parameters even for an INHERIT-only Batch.
+fn check_cold_authority(
+    schedule: metis_protocol::ReplaySchedule<'_>,
+    shard: &replay::StateShard,
+    opening: impl Fn() -> Result<replay::ParentOpening>,
+) -> Result<()> {
+    let load = |post| replay::StateParent::from_approved(schedule, post, opening()?);
+    let reject = |post, reason: &str| -> Result<()> {
+        let err = load(post)
+            .err()
+            .context("accepted unusable Ethereum schedule")?;
+        assert!(err.to_string().contains(reason), "{err}");
+        Ok(())
+    };
+    let mut missing = shard.post.clone();
+    missing.authority["chain"]["blobSchedule"]["cancun"] = serde_json::Value::Null;
+    reject(missing, r#"missing entry for fork "cancun""#)?;
+
+    let mut inactive = shard.post.clone();
+    let chain = inactive.authority["chain"].as_object_mut().unwrap();
+    chain.remove("cancunTime").unwrap();
+    chain.remove("pragueTime").unwrap();
+    reject(inactive, "missing historical blob schedule")?;
+
+    let mut disabled = shard.post.clone();
+    disabled.authority["chain"]["blobSchedule"]["prague"]["max"] = 0.into();
+    reject(disabled.clone(), "missing historical blob schedule")?;
+
+    // A later fork can restore Blob support only at the published L1 time.
+    let published = opening()?.published.time;
+    assert!(published < shard.post.head.time);
+    let chain = &mut disabled.authority["chain"];
+    chain["blobSchedule"]["bpo3"] = chain["blobSchedule"]["cancun"].clone();
+    chain["bpo3Time"] = (published + 1).into();
+    reject(disabled.clone(), "missing historical blob schedule")?;
+    disabled.authority["chain"]["bpo3Time"] = published.into();
+    load(disabled)?;
+
+    // Even a valid change to an unused parameter must disconnect the shard.
+    let mut different = shard.post.clone();
+    different.authority["chain"]["blobSchedule"]["cancun"]["target"] = 4.into();
+    let err = load(different)?
+        .resume(shard)
+        .err()
+        .context("changed network accepted")?;
+    assert_eq!(err.to_string(), "disconnected State shard");
+    Ok(())
+}
+
 #[test]
 fn unsigned_state_replays_and_binds_historical_roles() -> Result<()> {
     use metis_protocol::{
@@ -2142,17 +2192,18 @@ fn unsigned_state_replays_and_binds_historical_roles() -> Result<()> {
         serde_json::from_value(state["schedule"].clone())?,
         &plan,
     )?;
-    let start = |expected| {
+    let start_with = |expected, source| {
         replay::StateParent::from_witness_genesis(
             schedule,
             expected,
             genesis_head(&history["Genesis"], initial.time)?,
             identity,
             None,
-            authority.clone(),
+            source,
             &evidence,
         )
     };
+    let start = |expected| start_with(expected, authority.clone());
     let mut wrong_parent = journal.parent_block_id;
     wrong_parent[0] ^= 1;
     assert!(start(wrong_parent).is_err());
@@ -2271,17 +2322,26 @@ fn unsigned_state_replays_and_binds_historical_roles() -> Result<()> {
             let mut bad = shard.post.clone();
             bad.published[0] ^= 1;
             assert!(replay::StateParent::from_approved(schedule, bad, opening()?).is_err());
-            // The Anchor root only commits the Ethereum genesis hash. A cold
-            // start still has to validate the schedule before the next UPDATE.
-            let mut bad = shard.post.clone();
-            bad.authority["Chain"]["blobSchedule"]["cancun"] = serde_json::Value::Null;
-            let err = replay::StateParent::from_approved(schedule, bad, opening()?)
-                .err()
-                .context("accepted incomplete Ethereum schedule")?;
-            assert!(
-                err.to_string()
-                    .contains("missing entry for fork \"cancun\"")
-            );
+            check_cold_authority(schedule, &shard, opening)?;
+
+            // Seal H1 independently from both file formats. Reopen each
+            // output with the other file, then carry the export through H6.
+            let network = decode_authority(include_bytes!("../../../spec/genesis/authority.json"))?;
+            let mut file = start_with(journal.parent_block_id, network.clone())?
+                .batch(journal.protocol_version, journal.end_height)?;
+            file.advance(r.replay_inputs(), &witness, &header, &requests, None)?;
+            let file = file.seal_shard()?;
+            assert_eq!(shard.cumulative, file.cumulative);
+            assert_eq!(shard.facts, file.facts);
+            assert_eq!(shard.post, file.post);
+            let mut from_file = file.post.clone();
+            from_file.authority = network;
+            replay::StateParent::from_approved(schedule, from_file, opening()?)?.resume(&shard)?;
+            let mut from_export = shard.post.clone();
+            from_export.authority = authority.clone();
+            range = replay::StateParent::from_approved(schedule, from_export, opening()?)?
+                .resume(&file)?;
+
             let mut bad = shard.post.clone();
             bad.applied[0] ^= 1;
             assert!(
@@ -2292,7 +2352,7 @@ fn unsigned_state_replays_and_binds_historical_roles() -> Result<()> {
             shard.batch.schedule_commitment[0] ^= 1;
             assert!(reopen()?.resume(&shard).is_err());
             shard.batch.schedule_commitment[0] ^= 1;
-            range = reopen()?.resume(&shard)?;
+            reopen()?.resume(&shard)?;
             from_middle = Some(reopen()?.batch(journal.protocol_version, journal.end_height)?);
             assert!(
                 range
@@ -2604,15 +2664,26 @@ fn check_replayed_facts(range: &mut replay::RangeReplay, data: &serde_json::Valu
     Ok(())
 }
 
-fn archived_route(
-    packed: serde_json::Value,
-    authority: &Authority,
-    network: B256,
-) -> Result<(SettlementRoute, u64)> {
-    let route: SettlementRoute = serde_json::from_value(packed)?;
+struct ArchivedSource {
+    authority: Authority,
+    evidence: serde_json::Value,
+    initial: metis_protocol::l1::Anchor,
+    route: SettlementRoute,
+}
+
+fn archived_source(fixture: &Fixture, route_path: &str, network: B256) -> Result<ArchivedSource> {
+    let authority = Authority::parse(&decode_authority(&fixture.read("source/authority.json")?)?)?;
+    let evidence = serde_json::from_slice(&fixture.read("source/evidence.json")?)?;
+    let initial = authority.authenticate(&evidence)?;
+    let route: SettlementRoute = serde_json::from_slice(&fixture.read(route_path)?)?;
     assert_eq!(route.network, network);
     assert_eq!(route.history.genesis_hash, authority.genesis_hash());
-    Ok((route, authority.chain_id()))
+    Ok(ArchivedSource {
+        authority,
+        evidence,
+        initial,
+        route,
+    })
 }
 
 /// Check the archived preimage against both the deployment and the exact ID
@@ -2650,9 +2721,7 @@ fn check_accepted_range(
     fixture: &Fixture,
     name: &str,
     data: &serde_json::Value,
-    initial: &metis_protocol::l1::Anchor,
-    route: &SettlementRoute,
-    chain_id: u64,
+    source: &ArchivedSource,
     plan: &metis_protocol::Schedule,
 ) -> Result<PublishedRange> {
     use alloy_sol_types::{SolEvent, SolValue};
@@ -2676,9 +2745,10 @@ fn check_accepted_range(
     // Both capacity fixtures exclusively inherit the independently
     // authenticated Ethereum Genesis anchor. No UPDATE contributes a fact.
     let facts: Vec<HistoryFact> = serde_json::from_value(data["Facts"].clone())?;
-    assert_eq!(facts, [HistoryFact::from(initial)]);
+    assert_eq!(facts, [HistoryFact::from(&source.initial)]);
     assert_eq!(public.accepted_id(), hash(&accepted["acceptedID"])?);
-    check_registered_checkpoint(route, chain_id, &public, &accepted, data)?;
+    let route = &source.route;
+    check_registered_checkpoint(route, source.authority.chain_id(), &public, &accepted, data)?;
     let receipt: serde_json::Value =
         serde_json::from_slice(&fixture.read(&format!("{name}.receipt.json"))?)?;
     assert_eq!(receipt["status"], "0x1");
@@ -2752,20 +2822,16 @@ fn maximum_recovery_settlement() -> Result<()> {
         Ok(serde_json::from_slice(&fixture.read(path)?)?)
     };
     let history = json("maximum.json")?;
-    let authority = decode_authority(&fixture.read("source/authority.json")?)?;
-    let evidence = json("source/evidence.json")?;
-    let trusted = Authority::parse(&authority)?;
-    let initial = trusted.authenticate(&evidence)?;
     let identity: replay::GenesisIdentity = serde_json::from_value(json("source/manifest.json")?)?;
-    let (route, chain_id) =
-        archived_route(json("history-route.json")?, &trusted, identity.instance)?;
-    let plan = metis_protocol::Schedule::new(identity.protocol_version, initial.time, vec![])?;
+    let source = archived_source(&fixture, "history-route.json", identity.instance)?;
+    let plan =
+        metis_protocol::Schedule::new(identity.protocol_version, source.initial.time, vec![])?;
     let mut range = replay::RangeReplay::from_genesis(
-        genesis_head(&history["Genesis"], initial.time)?,
+        genesis_head(&history["Genesis"], source.initial.time)?,
         identity,
         None,
-        authority,
-        &evidence,
+        source.authority.as_json().clone(),
+        &source.evidence,
     )?;
     while range.head().h < 6 {
         let final_batch = range.head().h == 5;
@@ -2779,7 +2845,7 @@ fn maximum_recovery_settlement() -> Result<()> {
             public,
             manifests,
             hashes,
-        } = check_accepted_range(&fixture, &name, &data, &initial, &route, chain_id, &plan)?;
+        } = check_accepted_range(&fixture, &name, &data, &source, &plan)?;
         let [batch] = manifests.as_slice() else {
             anyhow::bail!("expected single recovery batch")
         };
@@ -2884,19 +2950,15 @@ fn check_capacity(history: Fixture, ranges: &[(&str, &[usize])]) -> Result<()> {
     let json =
         |path: &str| -> Result<serde_json::Value> { Ok(serde_json::from_slice(&read(path)?)?) };
     let identity: replay::GenesisIdentity = serde_json::from_value(json("source/manifest.json")?)?;
-    let authority = decode_authority(&read("source/authority.json")?)?;
-    let evidence = json("source/evidence.json")?;
-    let trusted = Authority::parse(&authority)?;
-    let initial = trusted.authenticate(&evidence)?;
-    let (route, chain_id) =
-        archived_route(json("history-route.json")?, &trusted, identity.instance)?;
-    let plan = metis_protocol::Schedule::new(identity.protocol_version, initial.time, vec![])?;
+    let source = archived_source(&history, "history-route.json", identity.instance)?;
+    let plan =
+        metis_protocol::Schedule::new(identity.protocol_version, source.initial.time, vec![])?;
     let mut range = replay::RangeReplay::from_genesis(
         common_head(&json(&format!("{}.inputs.json", ranges[0].0))?["Parent"])?,
         identity,
         None,
-        authority,
-        &evidence,
+        source.authority.as_json().clone(),
+        &source.evidence,
     )?;
     for &(name, expected_counts) in ranges {
         let data = json(&format!("{name}.inputs.json"))?;
@@ -2904,7 +2966,7 @@ fn check_capacity(history: Fixture, ranges: &[(&str, &[usize])]) -> Result<()> {
             public,
             manifests,
             hashes,
-        } = check_accepted_range(&history, name, &data, &initial, &route, chain_id, &plan)?;
+        } = check_accepted_range(&history, name, &data, &source, &plan)?;
         assert_eq!(range.head(), &common_head(&data["Parent"])?);
         assert_eq!(
             metis_da_blob::settlement::StateAnchor::from_head(range.head(), range.outbox())
@@ -3294,20 +3356,22 @@ fn bridge_ranges() -> Result<()> {
     use metis_da_blob::settlement::SettlementPublicValues;
     use metis_protocol::bridge::SourceDomain;
     let dir = std::path::PathBuf::from(std::env::var("METIS_BRIDGE_RUN")?);
-    let json = |p: &str| -> Result<serde_json::Value> {
-        Ok(serde_json::from_slice(&std::fs::read(dir.join(p))?)?)
-    };
-    let auth = decode_authority(&std::fs::read(dir.join("source/authority.json"))?)?;
-    let proof = json("source/evidence.json")?;
-    let trusted = Authority::parse(&auth)?;
-    let initial = trusted.authenticate(&proof)?;
+    let fixture = Fixture::Directory(dir.clone());
+    let json =
+        |p: &str| -> Result<serde_json::Value> { Ok(serde_json::from_slice(&fixture.read(p)?)?) };
     let m = json("source/manifest.json")?;
     let instance = serde_json::from_value(m["Instance"].clone())?;
     let chain = m["ChainID"].as_u64().unwrap();
     let b = &m["GenericBridge"];
     // Genesis binds proxy and Registry identity. A checkpoint's version
     // comes from checkpointVersions[id] at registration, independently.
-    let (route, chain_id) = archived_route(json("route.json")?, &trusted, instance)?;
+    let ArchivedSource {
+        authority,
+        evidence,
+        initial,
+        route,
+    } = archived_source(&fixture, "route.json", instance)?;
+    let chain_id = authority.chain_id();
     let address =
         |v: &serde_json::Value| serde_json::from_value::<alloy_primitives::Address>(v.clone());
     let hash = |v: &serde_json::Value| serde_json::from_value::<B256>(v.clone());
@@ -3324,7 +3388,7 @@ fn bridge_ranges() -> Result<()> {
         sourceChainId: U256::from(chain),
         sourceNetworkInstanceId: instance,
         targetChainId: U256::from(b["L1ChainID"].as_u64().unwrap()),
-        targetNetworkInstanceId: trusted.genesis_hash(),
+        targetNetworkInstanceId: authority.genesis_hash(),
         outboxInstanceId: serde_json::from_value(b["L2OutboxInstanceID"].clone())?,
         bridgeVersion: serde_json::from_value(b["L2BridgeVersion"].clone())?,
         direction: 1,
@@ -3336,8 +3400,8 @@ fn bridge_ranges() -> Result<()> {
             genesis_head(&json("source/commitments.json")?, initial.time)?,
             identity,
             Some(domain),
-            auth.clone(),
-            &proof,
+            authority.as_json().clone(),
+            &evidence,
         )
     };
     let mut range = start()?;
@@ -3443,8 +3507,8 @@ fn bridge_ranges() -> Result<()> {
                 {
                     let published = updates
                         .iter()
-                        .try_fold(metis_protocol::l1::authenticate(&auth, &proof)?, |p, u| {
-                            metis_protocol::l1::successor(&auth, &p, u)
+                        .try_fold(authority.authenticate(&evidence)?, |p, u| {
+                            authority.successor(&p, u)
                         })?;
                     let opening = replay::ParentOpening {
                         consensus: signed.header.clone(),

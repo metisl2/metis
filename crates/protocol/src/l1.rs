@@ -2,7 +2,7 @@
 //! Beacon API light-client objects and execution RPC header fields.
 use crate::keccak256;
 use alloy_consensus::Header;
-use alloy_primitives::{Bytes, U256, U512, hex};
+use alloy_primitives::{B256, Bytes, U256, U512, hex};
 use anyhow::{Context, Result, ensure};
 use blst::{
     BLST_ERROR,
@@ -488,14 +488,22 @@ impl std::error::Error for FinalityConflict {}
 
 /// Verify the descending hash paths from a newly authenticated endpoint.
 pub fn successor(auth: &Value, parent: &Anchor, history: &Value) -> Result<Anchor> {
-    advancing_anchor(auth, parent, history)?.context("non-advancing anchor")
+    Authority::parse(auth)?.successor(parent, history)
 }
 
 /// Authenticate a later Beacon observation. A repeated EL block leaves the
 /// published Anchor intact after the Beacon ancestry has been checked.
 pub fn advancing_anchor(auth: &Value, parent: &Anchor, history: &Value) -> Result<Option<Anchor>> {
+    verify_observation(&Authority::parse(auth)?, parent, history)
+}
+
+fn verify_observation(
+    auth: &Authority,
+    parent: &Anchor,
+    history: &Value,
+) -> Result<Option<Anchor>> {
     let evidence = &history["Evidence"];
-    let child = authenticate(auth, evidence)?;
+    let child = auth.authenticate(evidence)?;
     let beacon_order = child.slot.cmp(&parent.slot);
     let exec_order = child.number.cmp(&parent.number);
     if (exec_order != Ordering::Equal && exec_order != beacon_order)
@@ -554,22 +562,27 @@ pub fn advancing_anchor(auth: &Value, parent: &Anchor, history: &Value) -> Resul
 impl Anchor {
     /// SSZ root of the native source record (namespace 9).
     pub fn value_root(&self, authority: &Value, authentication_version: Root) -> Result<Root> {
+        Ok(self.root_for_genesis(authority::genesis(authority)?, authentication_version))
+    }
+
+    /// Compute the same SSZ root using the already validated Ethereum Genesis hash.
+    pub fn root_for_genesis(&self, genesis: B256, authentication_version: Root) -> Root {
         let projection = container(&[
             word(self.number),
             word(self.time),
             self.execution,
             self.state,
-            authority::genesis(authority)?.0,
+            genesis.0,
             authentication_version,
         ]);
-        Ok(container(&[
+        container(&[
             projection,
             self.finalized,
             word(self.slot),
             self.base_fee.to_le_bytes(),
             self.blob_fee.to_le_bytes(),
             chunks(&self.fork_version),
-        ]))
+        ])
     }
 }
 

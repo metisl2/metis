@@ -9,6 +9,7 @@ use alloy_primitives::{B256, Bytes, keccak256};
 use alloy_rlp::{Encodable, decode_exact, encode};
 use anyhow::{Context as _, Result, ensure};
 use metis_protocol::ReplaySchedule;
+use metis_protocol::l1::Authority;
 use metis_protocol::l1::history::{HistoryFact, HistoryFacts};
 use metis_protocol::normal::{Bid, ReplayIdentity, ReplayInputs, ReplayRecord, WitnessSections};
 use metis_protocol::normal::{INVALID_EXECUTION_BLOCK_SIZE, INVALID_EXECUTION_HASH};
@@ -348,14 +349,13 @@ pub struct RangeReplay {
     instance: B256,
     chain_id: u64,
     execution_genesis: u64,
-    authority: serde_json::Value,
+    authority: Authority,
     published: metis_protocol::l1::Anchor,
     history_facts: HistoryFacts,
     pending: Option<metis_protocol::l1::Anchor>,
     applied: [u8; 32],
     origin_storage_root: Option<B256>,
     published_auth_version: [u8; 32],
-    ethereum_genesis: B256,
 }
 
 enum Evidence<'a> {
@@ -387,8 +387,8 @@ impl RangeReplay {
         authority: serde_json::Value,
         evidence: &serde_json::Value,
     ) -> Result<Self> {
-        let trusted = metis_protocol::l1::Authority::parse(&authority)?;
-        let published = trusted.authenticate(evidence)?;
+        let authority = Authority::parse(&authority)?;
+        let published = authority.authenticate(evidence)?;
         ensure!(
             head.h == 0
                 && head.time == published.time
@@ -411,7 +411,7 @@ impl RangeReplay {
         let block = header.block_id();
         ensure!(block.0.0 == head.block_id, "invalid Genesis BlockID");
         let version = rules.auth_version.0;
-        let applied = published.value_root(&authority, version)?;
+        let applied = published.root_for_genesis(authority.genesis_hash(), version);
         Ok(Self {
             execution_genesis: head.e,
             outbox_domain,
@@ -426,7 +426,6 @@ impl RangeReplay {
             applied,
             origin_storage_root: None,
             published_auth_version: version,
-            ethereum_genesis: trusted.genesis_hash(),
         })
     }
     /// Drain at each State proof boundary. The next replayed record
@@ -480,11 +479,11 @@ impl RangeReplay {
             chain_id: self.chain_id,
             execution_genesis: self.execution_genesis,
             outbox_domain: self.outbox_domain,
-            authority: self.authority.clone(),
+            authority: self.authority.as_json().clone(),
             head: self.head.clone(),
             published: self
                 .published
-                .value_root(&self.authority, self.published_auth_version)?,
+                .root_for_genesis(self.authority.genesis_hash(), self.published_auth_version),
             applied: self.applied,
             published_auth_version: self.published_auth_version,
             origin_storage_root: self.origin_storage_root,
@@ -511,23 +510,24 @@ impl RangeReplay {
                 && execution.hash_slow().0 == parent.head.execution_hash,
             "joint parent opening mismatch"
         );
+        let authority = Authority::parse(&parent.authority)?;
+        authority.check_published_schedule(&published)?;
         ensure!(
             parent.applied != [0; 32]
-                && published.value_root(&parent.authority, parent.published_auth_version)?
+                && published
+                    .root_for_genesis(authority.genesis_hash(), parent.published_auth_version)
                     == parent.published
                 && (execution.number == parent.execution_genesis
                     || parent.origin_storage_root.is_some())
                 && (parent.outbox.is_none() || parent.outbox_domain.is_some()),
             "parent source or outbox mismatch"
         );
-        let trusted = metis_protocol::l1::Authority::parse(&parent.authority)?;
         Ok(Self {
             head: parent.head,
             instance: parent.instance,
             chain_id: parent.chain_id,
             execution_genesis: parent.execution_genesis,
-            authority: parent.authority,
-            ethereum_genesis: trusted.genesis_hash(),
+            authority,
             published,
             applied: parent.applied,
             published_auth_version: parent.published_auth_version,
@@ -556,11 +556,12 @@ impl RangeReplay {
         );
         let replay = ReplayWitness::open(&self.head, schedule, witness)?;
         let da_price = replay.native.price(&self.published);
+        let genesis = self.authority.genesis_hash();
         let parent = self
             .published
-            .value_root(&self.authority, self.published_auth_version)?;
+            .root_for_genesis(genesis, self.published_auth_version);
         let new = history
-            .map(|h| metis_protocol::l1::successor(&self.authority, &self.published, h))
+            .map(|h| self.authority.successor(&self.published, h))
             .transpose()?;
         let plan = input.body.context.publication_plan;
         // A cached successor authenticates Ethereum facts. Its L2 identity
@@ -575,7 +576,7 @@ impl RangeReplay {
                 .or(self.pending.as_ref())
                 .context("missing authenticated publication")?;
             ensure!(
-                successor.value_root(&self.authority, update_auth_version)? == plan,
+                successor.root_for_genesis(genesis, update_auth_version) == plan,
                 "publication root mismatch"
             );
             Some(HistoryFact::from(successor))
@@ -588,7 +589,7 @@ impl RangeReplay {
         for (word, value) in projection[64..].as_chunks_mut::<32>().0.iter_mut().zip([
             self.published.execution,
             self.published.state,
-            self.ethereum_genesis.0,
+            genesis.0,
             self.published_auth_version,
         ]) {
             word.copy_from_slice(&value);

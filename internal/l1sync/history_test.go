@@ -76,17 +76,23 @@ func TestAuthorityExport(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := ImportHistory(t.Context(), l1source.NewArchive(memorydb.New(), reloaded), dir, true, nil); err != nil {
+			imported := memorydb.New()
+			if err := ImportHistory(t.Context(), l1source.NewArchive(imported, reloaded), dir, true, nil); err != nil {
 				t.Fatalf("reimport exported evidence: %v", err)
 			}
-			tip, ok, err := l1source.NewArchive(db, reloaded).Tip()
-			if err != nil || !ok || tip.Execution != tc.base.Header.Hash() {
-				t.Fatalf("reopen exported Authority: %+v %v", tip, err)
+			checkTip := func(name string, store *memorydb.Database) {
+				t.Helper()
+				tip, ok, err := l1source.NewArchive(store, reloaded).Tip()
+				if err != nil || !ok || tip.Execution != tc.base.Header.Hash() {
+					t.Fatalf("reopen %s archive: found=%t tip=%+v err=%v", name, ok, tip, err)
+				}
+				root, err := genesis.AnchorRoot(tip, reloaded)
+				if err != nil || root != roots[tc.name] {
+					t.Fatalf("%s Anchor root %s, want %s: %v", name, root, roots[tc.name], err)
+				}
 			}
-			root, err := genesis.AnchorRoot(tip, reloaded)
-			if err != nil || root != roots[tc.name] {
-				t.Fatalf("exported Anchor root %s, want %s: %v", root, roots[tc.name], err)
-			}
+			checkTip("source", db)
+			checkTip("imported", imported)
 			if tc.name == "development" {
 				for _, name := range []string{"manifest.json", "execution.l2state", "commitments.json"} {
 					data, err := os.ReadFile(filepath.Join(source, name))

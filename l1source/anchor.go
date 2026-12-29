@@ -93,15 +93,32 @@ func matchesReencodedJSON[T any](wire jsontext.Value, decoded T) bool {
 	return err == nil && wire.Canonicalize() == nil && canonical.Canonicalize() == nil && bytes.Equal(wire, canonical)
 }
 
-// geth uses big.Int for execution fork heights and accepts a capital X in
-// hex prefixes. The V1 Authority file uses unsigned integers and a single 0x.
-var authorityValues = jsonv2.UnmarshalFunc(func(raw []byte, dst json.Unmarshaler) error {
+// geth stores heights and total difficulty in big.Int and Blob counts in
+// int. Both types lose the sign of -0, which is not an unsigned JSON integer.
+var authorityValues = jsonv2.JoinUnmarshalers(
+	jsonv2.UnmarshalFunc(decodeAuthorityValue),
+	jsonv2.UnmarshalFromFunc(func(d *jsontext.Decoder, count *int) error {
+		raw, err := d.ReadValue()
+		if err != nil {
+			return err
+		}
+		if bytes.Equal(raw, []byte("-0")) {
+			return fmt.Errorf("invalid %s: negative zero", d.StackPointer())
+		}
+		if err := json.Unmarshal(raw, count); err != nil {
+			return fmt.Errorf("%s: %w", d.StackPointer(), err)
+		}
+		return nil
+	}),
+)
+
+func decodeAuthorityValue(raw []byte, dst json.Unmarshaler) error {
 	if err := dst.UnmarshalJSON(raw); err != nil {
 		return err
 	}
 	switch v := dst.(type) {
 	case *big.Int:
-		if !v.IsUint64() {
+		if raw[0] == '-' || !v.IsUint64() {
 			return errors.New("invalid unsigned execution parameter")
 		}
 	case *common.Hash, *common.Address, *hexutil.Bytes:
@@ -110,7 +127,7 @@ var authorityValues = jsonv2.UnmarshalFunc(func(raw []byte, dst json.Unmarshaler
 		}
 	}
 	return nil
-})
+}
 
 // The Beacon API encodes integers as decimal strings. geth accepts that form
 // but marshals its header integers as JSON numbers.

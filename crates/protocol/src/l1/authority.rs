@@ -67,6 +67,7 @@ impl<'de> Visitor<'de> for FieldVisitor {
 
 /// An Ethereum network validated against the supported V1 profiles.
 pub struct Authority {
+    network: Value,
     pub(super) genesis: B256,
     chain_id: u64,
     pub(super) genesis_time: u64,
@@ -91,7 +92,35 @@ pub(super) fn genesis(auth: &Value) -> Result<B256> {
     Ok(fixed::<32>(field(auth, "genesis", "Genesis")?)?.into())
 }
 
+// A shard must bind every configured value, including fields that are not
+// needed to price the current Anchor. Only the five wire aliases are equivalent.
+fn normalize_fields(auth: &Value) -> Result<Value> {
+    let mut network = Map::new();
+    for (name, exported) in [
+        ("chain", "Chain"),
+        ("genesis", "Genesis"),
+        ("beaconGenesis", "BeaconGenesis"),
+        ("slotSeconds", "SlotSeconds"),
+        ("lightClient", "LightClient"),
+    ] {
+        network.insert(name.into(), field(auth, name, exported)?.clone());
+    }
+    if let Some(preset) = auth.get("preset") {
+        network.insert("preset".into(), preset.clone());
+    }
+    ensure!(
+        auth.as_object().context("authority")?.len() == network.len(),
+        "unknown field in authority"
+    );
+    Ok(Value::Object(network))
+}
+
 impl Authority {
+    /// Complete configuration with the network file spelling for shard continuity.
+    pub fn as_json(&self) -> &Value {
+        &self.network
+    }
+
     pub fn genesis_hash(&self) -> B256 {
         self.genesis
     }
@@ -104,24 +133,35 @@ impl Authority {
         super::verify_anchor(self, evidence)
     }
 
+    /// Authenticate an UPDATE and require a strictly newer execution block.
+    pub fn successor(&self, parent: &super::Anchor, history: &Value) -> Result<super::Anchor> {
+        super::verify_observation(self, parent, history)?.context("non-advancing anchor")
+    }
+
+    /// Check the active fork when reopening an independently approved Anchor.
+    /// Its full evidence and fee remain the responsibility of the approver.
+    pub fn check_published_schedule(&self, published: &super::Anchor) -> Result<()> {
+        self.schedule.fraction_at(published.time)?;
+        Ok(())
+    }
+
     /// Validate a network file or an approved parent, including all configured forks.
     pub fn parse(auth: &Value) -> Result<Self> {
+        let auth = normalize_fields(auth)?;
         let preset = match auth.get("preset") {
             None => &MAINNET,
             Some(v) if v == "mainnet" => &MAINNET,
             Some(v) if v == "minimal" => &MINIMAL,
             _ => anyhow::bail!("unsupported Beacon preset"),
         };
-        let genesis = genesis(auth)?;
-        let config = field(auth, "chain", "Chain")?;
+        let genesis = B256::from(fixed::<32>(&auth["genesis"])?);
+        let config = &auth["chain"];
         let chain_id = config["chainId"]
             .as_u64()
             .context("missing Ethereum chain ID")?;
-        let beacon = field(auth, "beaconGenesis", "BeaconGenesis")?;
-        let duration = field(auth, "slotSeconds", "SlotSeconds")?
-            .as_u64()
-            .context("slot duration")?;
-        let client = field(auth, "lightClient", "LightClient")?;
+        let beacon = &auth["beaconGenesis"];
+        let duration = auth["slotSeconds"].as_u64().context("slot duration")?;
+        let client = &auth["lightClient"];
         let fork =
             fixed::<4>(&client["ForkVersion"]).context("invalid hexadecimal fork version")?;
         let checkpoint = fixed(&client["Checkpoint"])?;
@@ -135,9 +175,7 @@ impl Authority {
         // Every required field was read exactly once above. No other keys
         // (in particular, no caller-selected Beacon schedule) are supported.
         ensure!(
-            auth.as_object().context("authority")?.len()
-                == 5 + usize::from(auth.get("preset").is_some())
-                && client.as_object().context("light client")?.len() == 2
+            client.as_object().context("light client")?.len() == 2
                 && beacon.as_object().context("Beacon genesis")?.len() == 2,
             "unknown field in authority"
         );
@@ -171,6 +209,7 @@ impl Authority {
         };
         let schedule = BlobSchedule::parse(config)?;
         Ok(Self {
+            network: auth,
             genesis,
             chain_id,
             genesis_time,
