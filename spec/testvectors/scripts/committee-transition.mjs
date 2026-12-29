@@ -225,7 +225,8 @@ sibling.data.attested_header.beacon.state_root = siblingState.root;
 sibling.data.finality_branch = siblingState.branch(finalizedIndex);
 sibling.data.sync_aggregate = aggregate(sibling.data.attested_header.beacon, 1n);
 // A later signed Beacon block selects a different Amsterdam header at the same EL height.
-const conflictingHeader = { ...evidence.header, stateRoot: hex(zero) };
+// Nonzero excess also distinguishes the historical Blob fee schedules at this timestamp.
+const conflictingHeader = { ...evidence.header, stateRoot: hex(zero), excessBlobGas: "0xa00000" };
 const quantity = (q) => (q === "0x0" ? "0x" : q.length % 2 ? "0x0" + q.slice(2) : q);
 function executionRLP(el) {
   return toRlp([

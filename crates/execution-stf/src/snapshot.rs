@@ -35,7 +35,7 @@ fn finalized_snapshot_normal() -> anyhow::Result<()> {
     let parent: Head = alloy_rlp::decode_exact(WitnessSections::decode(&witness)?.head)?;
     assert_eq!(parent.h, 3);
     assert_eq!(parent.execution_root, parent_root.0);
-    let authority = json("authority.json")?;
+    let authority = metis_protocol::l1::decode_authority(&fs::read(dir.join("authority.json"))?)?;
     let source = metis_protocol::l1::authenticate(&authority, &json("evidence.json")?)?;
     let identity: crate::replay::GenesisIdentity = serde_json::from_value(manifest.clone())?;
     let rules = identity.protocol_version.rules()?;

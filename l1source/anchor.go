@@ -3,7 +3,10 @@ package l1source
 import (
 	"bytes"
 	"encoding/json"
+	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
 	"errors"
+	"fmt"
 	"math/big"
 	"math/bits"
 	"reflect"
@@ -12,6 +15,7 @@ import (
 	beaconparams "github.com/ethereum/go-ethereum/beacon/params"
 	beacon "github.com/ethereum/go-ethereum/beacon/types"
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/consensus/misc/eip4844"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/params"
@@ -42,13 +46,71 @@ type Authority struct {
 	LightClient *LightClientAuthority `json:",omitempty"`
 }
 
-// The trusted network description must not silently discard an activation schedule.
+// Normalize only the five network-file names that differ from the archive.
+// Keep the original nested JSON for the pinned Hoodi profile check.
 func (a *Authority) UnmarshalJSON(raw []byte) error {
+	var wire map[string]jsontext.Value
+	if err := jsonv2.Unmarshal(raw, &wire); err != nil {
+		return err
+	}
+	for name, exported := range map[string]string{
+		"chain": "Chain", "genesis": "Genesis", "beaconGenesis": "BeaconGenesis",
+		"slotSeconds": "SlotSeconds", "lightClient": "LightClient",
+	} {
+		if value, ok := wire[name]; ok {
+			if _, duplicate := wire[exported]; duplicate {
+				return fmt.Errorf("duplicate authority field %q", name)
+			}
+			wire[exported] = value
+			delete(wire, name)
+		}
+	}
+	normalized, err := json.Marshal(wire)
+	if err != nil {
+		return err
+	}
 	type authority Authority
-	d := json.NewDecoder(bytes.NewReader(raw))
-	d.DisallowUnknownFields()
-	return d.Decode((*authority)(a))
+	var decoded authority
+	if err := jsonv2.Unmarshal(normalized, &decoded, json.DefaultOptionsV1(),
+		jsonv2.MatchCaseInsensitiveNames(false), jsontext.AllowDuplicateNames(false),
+		jsonv2.RejectUnknownMembers(true), jsonv2.WithUnmarshalers(authorityValues)); err != nil {
+		return err
+	}
+	if decoded.Genesis == params.HoodiGenesisHash {
+		// The pinned Hoodi objects must also match on the wire. Typed
+		// decoding alone drops extra nulls and normalizes address and time strings.
+		if !matchesReencodedJSON(wire["Chain"], decoded.Chain) || !matchesReencodedJSON(wire["BeaconGenesis"], decoded.BeaconGenesis) {
+			return errors.New("wrong Hoodi network profile")
+		}
+	}
+	*a = Authority(decoded)
+	return nil
 }
+
+func matchesReencodedJSON[T any](wire jsontext.Value, decoded T) bool {
+	raw, err := json.Marshal(decoded)
+	canonical := jsontext.Value(raw)
+	return err == nil && wire.Canonicalize() == nil && canonical.Canonicalize() == nil && bytes.Equal(wire, canonical)
+}
+
+// geth uses big.Int for execution fork heights and accepts a capital X in
+// hex prefixes. The V1 Authority file uses unsigned integers and a single 0x.
+var authorityValues = jsonv2.UnmarshalFunc(func(raw []byte, dst json.Unmarshaler) error {
+	if err := dst.UnmarshalJSON(raw); err != nil {
+		return err
+	}
+	switch v := dst.(type) {
+	case *big.Int:
+		if !v.IsUint64() {
+			return errors.New("invalid unsigned execution parameter")
+		}
+	case *common.Hash, *common.Address, *hexutil.Bytes:
+		if !bytes.HasPrefix(raw, []byte(`"0x`)) {
+			return errors.New("invalid hex prefix")
+		}
+	}
+	return nil
+})
 
 // The Beacon API encodes integers as decimal strings. geth accepts that form
 // but marshals its header integers as JSON numbers.
@@ -137,6 +199,17 @@ func (a Authority) validate() error {
 	if !a.Preset.Valid() || a.Chain == nil || a.Chain.ChainID == nil || a.Chain.ChainID.Cmp(big.NewInt(L1ChainID)) != 0 || a.Genesis == (common.Hash{}) || a.BeaconGenesis.Validators == (common.Hash{}) ||
 		(a.SlotSeconds != developmentSlotSeconds && a.SlotSeconds != fastDevelopmentSlotSeconds) {
 		return errors.New("unsupported authority profile")
+	}
+	// geth compares adjacent forks before checking mutual exclusion. A
+	// timestamp here can hide an inversion between the surrounding blocks,
+	// and configuring both fields can dereference a nil timestamp.
+	if a.Chain.EIP170Time != nil {
+		if a.Chain.EIP170Block != nil {
+			return errors.New("eip170Block and eip170Time are mutually exclusive")
+		}
+		if prev, next := a.Chain.EIP158Block, a.Chain.ByzantiumBlock; prev != nil && next != nil && prev.Cmp(next) > 0 {
+			return errors.New("unsupported fork ordering: eip158Block after byzantiumBlock")
+		}
 	}
 	if err := a.Chain.CheckConfigForkOrder(); err != nil {
 		return err

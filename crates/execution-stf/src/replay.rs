@@ -387,7 +387,8 @@ impl RangeReplay {
         authority: serde_json::Value,
         evidence: &serde_json::Value,
     ) -> Result<Self> {
-        let published = metis_protocol::l1::authenticate(&authority, evidence)?;
+        let trusted = metis_protocol::l1::Authority::parse(&authority)?;
+        let published = trusted.authenticate(evidence)?;
         ensure!(
             head.h == 0
                 && head.time == published.time
@@ -411,7 +412,6 @@ impl RangeReplay {
         ensure!(block.0.0 == head.block_id, "invalid Genesis BlockID");
         let version = rules.auth_version.0;
         let applied = published.value_root(&authority, version)?;
-        let ethereum_genesis = serde_json::from_value(authority["genesis"].clone())?;
         Ok(Self {
             execution_genesis: head.e,
             outbox_domain,
@@ -426,7 +426,7 @@ impl RangeReplay {
             applied,
             origin_storage_root: None,
             published_auth_version: version,
-            ethereum_genesis,
+            ethereum_genesis: trusted.genesis_hash(),
         })
     }
     /// Drain at each State proof boundary. The next replayed record
@@ -520,14 +520,14 @@ impl RangeReplay {
                 && (parent.outbox.is_none() || parent.outbox_domain.is_some()),
             "parent source or outbox mismatch"
         );
-        let ethereum_genesis = serde_json::from_value(parent.authority["genesis"].clone())?;
+        let trusted = metis_protocol::l1::Authority::parse(&parent.authority)?;
         Ok(Self {
             head: parent.head,
             instance: parent.instance,
             chain_id: parent.chain_id,
             execution_genesis: parent.execution_genesis,
             authority: parent.authority,
-            ethereum_genesis,
+            ethereum_genesis: trusted.genesis_hash(),
             published,
             applied: parent.applied,
             published_auth_version: parent.published_auth_version,

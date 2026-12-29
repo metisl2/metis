@@ -10,9 +10,12 @@ use blst::{
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::{cmp::Ordering, fmt};
+use std::{cmp::Ordering, fmt, num::NonZeroU64};
 
+mod authority;
 pub mod history;
+
+pub use authority::{Authority, decode_authority};
 
 const HOODI_GENESIS: alloy_primitives::B256 =
     alloy_primitives::b256!("bbe312868b376a3001692a646dd2d7d1e4406380dfd86b98aa8a34d1557c971b");
@@ -331,68 +334,22 @@ fn verify_committee_slots(
 }
 /// Verify the complete finalized Gloas association at the selected trusted checkpoint.
 pub fn authenticate(auth: &Value, e: &Value) -> Result<Anchor> {
-    let preset = match auth.get("preset") {
-        None => &MAINNET,
-        Some(v) if v == "mainnet" => &MAINNET,
-        Some(v) if v == "minimal" => &MINIMAL,
-        _ => anyhow::bail!("unsupported Beacon preset"),
-    };
+    Authority::parse(auth)?.authenticate(e)
+}
+
+fn verify_anchor(auth: &Authority, e: &Value) -> Result<Anchor> {
+    let hoodi = auth.genesis == HOODI_GENESIS;
+    let preset = auth.preset;
     let period_slots = preset.slots_per_epoch * preset.epochs_per_period;
-    let config = &auth["chain"];
-    let genesis = &auth["beaconGenesis"];
-    // The trusted authority has no activation schedule. Reject unknown fields
-    // just as the node does, including schedules emitted by older exporters.
-    ensure!(
-        auth.as_object()
-            .context("authority")?
-            .keys()
-            .all(|key| matches!(
-                key.as_str(),
-                "preset" | "chain" | "genesis" | "beaconGenesis" | "slotSeconds" | "lightClient"
-            ))
-            && auth["lightClient"]
-                .as_object()
-                .context("light client")?
-                .keys()
-                .all(|key| matches!(key.as_str(), "Checkpoint" | "ForkVersion")),
-        "unsupported authority"
-    );
-    let genesis_time = num(&genesis["genesis_time"])?;
-    let duration = auth["slotSeconds"].as_u64().context("slot duration")?;
-    let fork = fixed::<4>(&auth["lightClient"]["ForkVersion"])?;
-    let hoodi = fixed::<32>(&auth["genesis"])? == HOODI_GENESIS.0;
-    let first_slot = if hoodi {
-        let network: Value =
-            serde_json::from_str(include_str!("../../../spec/protocol/hoodi.json"))?;
-        ensure!(
-            config == &network["chain"]
-                && genesis == &network["beaconGenesis"]
-                && auth["preset"] == network["preset"]
-                && auth["slotSeconds"] == network["slotSeconds"]
-                && fork == fixed::<4>(&network["forkVersion"])?,
-            "wrong Hoodi network profile"
-        );
-        HOODI_GLOAS_SLOT
-    } else {
-        ensure!(config["chainId"] == 754157, "unsupported chain");
-        ensure!(
-            config["osakaTime"] == 0 && config["amsterdamTime"] == 0,
-            "Amsterdam genesis required"
-        );
-        ensure!(matches!(duration, 2 | 3), "slot duration");
-        ensure!(fork == [7, 11, 129, 237], "unsupported fork");
-        0
-    };
     let mut domain = [0; 32];
     domain[0] = 7;
-    domain[4..]
-        .copy_from_slice(&pair(chunks(&fork), fixed(&genesis["genesis_validators_root"])?)[..28]);
+    domain[4..].copy_from_slice(&pair(chunks(&auth.fork), auth.validators)[..28]);
     let genesis_header = decode_execution(&e["executionGenesis"], hoodi)?;
     ensure!(
-        genesis_header.hash == fixed::<32>(&auth["genesis"])?
+        genesis_header.hash == auth.genesis.0
             && genesis_header.number == 0
             && genesis_header.slot == 0
-            && (hoodi || genesis_header.time == genesis_time),
+            && (hoodi || genesis_header.time == auth.genesis_time),
         "execution genesis"
     );
     let boot = &e["bootstrap"]["data"];
@@ -400,8 +357,8 @@ pub fn authenticate(auth: &Value, e: &Value) -> Result<Anchor> {
     let checkpoint = beacon(start)?;
     ensure!(
         e["bootstrap"]["version"] == GLOAS
-            && num(&start["slot"])? >= first_slot
-            && checkpoint == fixed::<32>(&auth["lightClient"]["Checkpoint"])?,
+            && num(&start["slot"])? >= auth.first_slot
+            && checkpoint == auth.checkpoint,
         "checkpoint"
     );
     let mut keys = &boot["current_sync_committee"];
@@ -474,20 +431,20 @@ pub fn authenticate(auth: &Value, e: &Value) -> Result<Anchor> {
     ensure!(el.hash == executed, "execution block hash");
     let time = el.time;
     let elapsed = time
-        .checked_sub(genesis_time)
+        .checked_sub(auth.genesis_time)
         .context("execution timestamp")?;
-    let el_slot = elapsed / duration;
+    let el_slot = elapsed / auth.duration;
     ensure!(
-        elapsed.is_multiple_of(duration)
-            && el_slot >= first_slot
+        elapsed.is_multiple_of(auth.duration)
+            && el_slot >= auth.first_slot
             && el_slot < slot
             && el.slot == el_slot,
         "execution timestamp"
     );
-    let blob_fee = blob_base_fee(config, time, el.excess_blob_gas)?;
+    let blob_fee = blob_base_fee(auth.schedule.fraction_at(time)?, el.excess_blob_gas)?;
     Ok(Anchor {
         finalized,
-        fork_version: fork,
+        fork_version: auth.fork,
         slot,
         execution: el.hash,
         number: el.number,
@@ -497,26 +454,10 @@ pub fn authenticate(auth: &Value, e: &Value) -> Result<Anchor> {
         blob_fee,
     })
 }
-fn blob_base_fee(config: &Value, time: u64, excess: u64) -> Result<U256> {
-    let mut schedule = None;
-    for name in ["cancun", "prague", "bpo1", "bpo2", "bpo3", "bpo4", "bpo5"] {
-        if config[format!("{name}Time")]
-            .as_u64()
-            .is_some_and(|t| t <= time)
-            && !config["blobSchedule"][name].is_null()
-        {
-            schedule = Some(&config["blobSchedule"][name]);
-        }
-    }
-    let s = schedule.context("blob schedule")?;
-    ensure!(s["max"].as_u64().unwrap_or(0) > 0, "no blobs");
-    let den = s["baseFeeUpdateFraction"]
-        .as_u64()
-        .context("blob fee fraction")?;
-    ensure!(den != 0, "zero fraction");
+fn blob_base_fee(den: NonZeroU64, excess: u64) -> Result<U256> {
     // The running sum is bounded by a uint256 fee times a uint64
     // denominator. Multiplying a term by excess needs up to 384 bits.
-    let den = U512::from(den);
+    let den = U512::from(den.get());
     let mut term = den;
     let mut sum = U512::ZERO;
     let mut i = U512::ONE;
@@ -618,7 +559,7 @@ impl Anchor {
             word(self.time),
             self.execution,
             self.state,
-            fixed(&authority["genesis"])?,
+            authority::genesis(authority)?.0,
             authentication_version,
         ]);
         Ok(container(&[
@@ -715,7 +656,6 @@ mod tests {
 
     #[test]
     fn blob_fee_keeps_wide_intermediates() {
-        let config = serde_json::json!({"cancunTime":0,"blobSchedule":{"cancun":{"max":6,"baseFeeUpdateFraction":1}}});
         // Arbitrary precision integer series, crossing 128 and 256 bits.
         for (excess, expected) in [
             (100, "26881063886385033622813949849277693891518911"),
@@ -725,13 +665,15 @@ mod tests {
             ),
         ] {
             assert_eq!(
-                blob_base_fee(&config, 0, excess).unwrap().to_string(),
+                blob_base_fee(NonZeroU64::MIN, excess).unwrap().to_string(),
                 expected
             );
         }
         for (excess, reason) in [(178, "uint256 overflow"), (223, "blob fee overflow")] {
             assert_eq!(
-                blob_base_fee(&config, 0, excess).unwrap_err().to_string(),
+                blob_base_fee(NonZeroU64::MIN, excess)
+                    .unwrap_err()
+                    .to_string(),
                 reason
             );
         }
@@ -740,8 +682,11 @@ mod tests {
     #[test]
     fn historical_blob_fee() {
         // Cancun expected values are from geth eip4844.TestCalcBlobFee.
-        let mut config = serde_json::json!({"cancunTime":0,"pragueTime":0,"blobSchedule":{"cancun":{"max":6,"baseFeeUpdateFraction":3338477},"prague":{"max":9,"baseFeeUpdateFraction":5007716}},"bpo1Time":10});
-        config["blobSchedule"]["bpo1"] = config["blobSchedule"]["cancun"].clone();
+        let mut auth: Value =
+            serde_json::from_str(include_str!("../../../spec/genesis/authority.json")).unwrap();
+        auth["chain"]["bpo3Time"] = 10.into();
+        auth["chain"]["blobSchedule"]["bpo3"] = auth["chain"]["blobSchedule"]["cancun"].clone();
+        let schedule = Authority::parse(&auth).unwrap().schedule;
         for (time, excess, expected) in [
             (9, 10 * 1024 * 1024, 8u64),
             (10, 10 * 1024 * 1024, 23),
@@ -749,7 +694,7 @@ mod tests {
             (10, 2314058, 2),
         ] {
             assert_eq!(
-                blob_base_fee(&config, time, excess).unwrap(),
+                blob_base_fee(schedule.fraction_at(time).unwrap(), excess).unwrap(),
                 U256::from(expected)
             );
         }

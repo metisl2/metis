@@ -1,5 +1,5 @@
 use alloy_primitives::hex;
-use metis_protocol::l1::{FinalityConflict, advancing_anchor, authenticate};
+use metis_protocol::l1::{FinalityConflict, advancing_anchor, authenticate, decode_authority};
 use serde_json::Value;
 #[test]
 fn gloas_genesis() {
@@ -249,4 +249,115 @@ fn hoodi_checkpoint_boundary() {
         authenticate(auth, &early).unwrap_err().to_string(),
         "execution timestamp"
     );
+}
+
+#[test]
+fn authority_files() -> anyhow::Result<()> {
+    use alloy_primitives::{B256, U256};
+    use metis_protocol::ProtocolVersion;
+
+    let cases: Value = serde_json::from_str(include_str!(
+        "../../../spec/testvectors/l1-authority/cases.json"
+    ))?;
+    let dev: Value = serde_json::from_str(include_str!("../../../spec/genesis/authority.json"))?;
+    let evidence: Value =
+        serde_json::from_str(include_str!("../../../spec/genesis/evidence.json"))?;
+    let mut hoodi: Value = serde_json::from_str(include_str!(
+        "../../../spec/testvectors/hoodi-boundary.json"
+    ))?;
+    hoodi["executionGenesis"] =
+        serde_json::from_str(include_str!("../../../spec/testvectors/hoodi-genesis.json"))?;
+    let legacy: Value = serde_json::from_str(include_str!(
+        "../../../spec/testvectors/checkpoint-history/prysm-committee.json"
+    ))?;
+    let mut priced: Value =
+        serde_json::from_str(include_str!("../../../spec/testvectors/gloas-inherit.json"))?;
+    priced["light"] = priced["executionConflict"].take();
+    priced["header"] = priced["conflictingHeader"].take();
+
+    for (group, source, proof) in [
+        ("development", &dev, &evidence),
+        ("hoodi", &hoodi["authority"], &hoodi),
+        ("mainnetPreset", &legacy["authority"], &legacy["evidence"]),
+        ("nonzero", &priced["authority"], &priced),
+    ] {
+        let rows = cases[group].as_array().unwrap();
+        assert!(!rows.is_empty());
+        for row in rows {
+            let name = &row["name"];
+            let mut auth = source.clone();
+            if let Some(paths) = row["omit"].as_array() {
+                for path in paths {
+                    let (parent, key) = path.as_str().unwrap().rsplit_once('/').unwrap();
+                    auth.pointer_mut(parent)
+                        .unwrap()
+                        .as_object_mut()
+                        .unwrap()
+                        .remove(key)
+                        .unwrap();
+                }
+            }
+            if let Some(set) = row["set"].as_object() {
+                for (path, value) in set {
+                    let (parent, key) = path.rsplit_once('/').unwrap();
+                    auth.pointer_mut(parent).unwrap()[key] = value.clone();
+                }
+            }
+            let mut raw = serde_json::to_string(&auth)?;
+            if let Some(key) = row["duplicate"].as_str() {
+                let field = format!("\"{key}\":");
+                raw = raw.replacen(&field, &format!("{field}null,{field}"), 1);
+            }
+            let result = decode_authority(raw.as_bytes())
+                .map_err(anyhow::Error::from)
+                .and_then(|auth| authenticate(&auth, proof));
+            if let Some(reason) = row["reject"].as_str() {
+                let err = result
+                    .err()
+                    .unwrap_or_else(|| panic!("{name} accepted"))
+                    .to_string();
+                assert!(err.contains(reason), "{name}: expected {reason}, got {err}");
+            } else {
+                let anchor = result?;
+                assert_eq!(
+                    B256::from(anchor.execution),
+                    serde_json::from_value::<B256>(proof["header"]["hash"].clone())?,
+                    "{name}"
+                );
+                assert_eq!(
+                    anchor.blob_fee,
+                    U256::from(row["fee"].as_u64().unwrap()),
+                    "{name}"
+                );
+            }
+        }
+    }
+
+    let version = ProtocolVersion::V1.rules()?.auth_version.0;
+    let roots: Value = serde_json::from_str(include_str!(
+        "../../../spec/testvectors/l1-authority/roots.json"
+    ))?;
+    for (name, file, source, proof) in [
+        (
+            "development",
+            include_bytes!("../../../spec/testvectors/l1-authority/development.json").as_slice(),
+            &dev,
+            &evidence,
+        ),
+        (
+            "hoodi",
+            include_bytes!("../../../spec/testvectors/l1-authority/hoodi.json").as_slice(),
+            &hoodi["authority"],
+            &hoodi,
+        ),
+    ] {
+        let export = decode_authority(file)?;
+        let original = authenticate(source, proof)?;
+        let anchor = authenticate(&export, proof)?;
+        assert_eq!(anchor, original);
+        let expected: B256 = serde_json::from_value(roots[name].clone())?;
+        assert_eq!(anchor.value_root(&export, version)?, expected.0);
+        assert_eq!(original.value_root(source, version)?, expected.0);
+    }
+    Ok(())
 }
