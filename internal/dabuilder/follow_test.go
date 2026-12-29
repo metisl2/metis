@@ -31,6 +31,7 @@ import (
 	preparedapi "github.com/metisl2/metis/internal/prepared"
 	"github.com/metisl2/metis/internal/testarchive"
 	"github.com/metisl2/metis/internal/testda"
+	"github.com/metisl2/metis/internal/testsettlement"
 	"github.com/metisl2/metis/node"
 	"github.com/metisl2/metis/protocol"
 )
@@ -250,7 +251,7 @@ func TestFollowTemporaryOutage(t *testing.T) {
 		finalized := protocol.FinalizedRange{ID: common.Hash{1}, BatchCommitment: id, Outbox: &protocol.OutboxCheckpoint{},
 			Head: protocol.BlockAnchor{H: 2, BlockID: p.Manifest.LastBlockID}}
 		mounts := []da.RecoveryArchive{{FailureDomain: "a", Root: t.TempDir()}, {FailureDomain: "b", Root: t.TempDir()}}
-		coverage, err := da.VerifyRecoveryPair(mounts, finalized, func(da.RecoveryArchive) (da.SettledManifests, error) { return manifests, nil })
+		coverage, err := da.VerifyRecoveryPair(mounts, finalized, testsettlement.FixedRecovery(manifests...))
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -87,11 +87,18 @@ func TestSigningRetirementRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s.ReconcileBatch(1, a, func(uint64) (protocol.NativeReplay, error) { return conflict, nil }, verify, true); err == nil {
+	if err := s.ReconcileBatch(1, a, func(uint64) (protocol.NativeReplay, error) { return conflict, nil }, verify, func() error { return nil }); err == nil {
 		t.Fatal("conflict retired")
 	}
 	if body, _, err := s.Intent(h, protocol.OpenSigning, signed.Open.Attempt); err != nil || body == nil {
 		t.Fatal("failed retirement erased intent", err)
+	}
+	withdrawn := errors.New("historical approval changed")
+	if err := s.ReconcileBatch(1, a, load, verify, func() error { return withdrawn }); !errors.Is(err, withdrawn) || s.RetiredThrough() != 0 {
+		t.Fatal("unauthorized journal commit", err)
+	}
+	if body, _, err := s.Intent(h, protocol.OpenSigning, signed.Open.Attempt); err != nil || body == nil {
+		t.Fatal("rejected commit erased intent", err)
 	}
 	// Race a new bid revision against finality reconciliation while the
 	// retirement transaction owns the journal. It must never reach dispatch.
@@ -114,7 +121,7 @@ func TestSigningRetirementRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s.ReconcileBatch(1, a, load, dispatchDuringRetirement, true); err != nil {
+	if err := s.ReconcileBatch(1, a, load, dispatchDuringRetirement, func() error { return nil }); err != nil {
 		t.Fatal(err)
 	}
 	if err := <-finished; err == nil || err.Error() != "height fenced by signer retirement" {

@@ -200,4 +200,9 @@ func TestDomainLocalPenalty(t *testing.T) {
 	if accepted != facts[1].ID || manifests.Last().EndHeight != 5 || domains != [2]string{pair[0].FailureDomain, pair[1].FailureDomain} {
 		t.Fatal("wrong restored endpoint or domains", accepted, domains)
 	}
+	// A later DA-authorized program cannot replace the earlier H3 policy.
+	t.Setenv("METIS_RECOVERY_APPROVAL", filepath.Join(dir, "both.json"))
+	if err := recovered.Coverage.CheckPolicy(); err == nil || !strings.Contains(err.Error(), "historical recovery approval changed at H3") {
+		t.Fatal("H5 coverage ignored the changed H3 program", err)
+	}
 }

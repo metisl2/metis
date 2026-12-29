@@ -130,7 +130,7 @@ func (a *Archive) ReleasePreparedInputs(ctx context.Context, id common.Hash, tar
 	if audit == nil || installed == nil {
 		return errors.New("missing archive comparison")
 	}
-	heights, accepted, err := a.compareRecoveryDomains(ctx, p, installed, audit)
+	heights, coverage, err := a.compareRecoveryDomains(ctx, p, installed, audit)
 	if err != nil {
 		return err
 	}
@@ -138,12 +138,12 @@ func (a *Archive) ReleasePreparedInputs(ctx context.Context, id common.Hash, tar
 	if err != nil {
 		return err
 	}
-	return a.retireOwner(ctx, p, target, owners, installed, accepted, originals)
+	return a.retireOwner(ctx, p, target, owners, installed, coverage, originals)
 }
 
 // Each domain must independently enumerate the same invalid heights from P.
 // Compare every height even when the Prepared and Accepted boundaries differ.
-func (a *Archive) compareRecoveryDomains(ctx context.Context, p Prepared, installed InstalledNativeReader, audit PreparedAudit) ([]uint64, common.Hash, error) {
+func (a *Archive) compareRecoveryDomains(ctx context.Context, p Prepared, installed InstalledNativeReader, audit PreparedAudit) ([]uint64, RecoveryCoverage, error) {
 	id := p.ID
 	compared := make(map[string][]uint64)
 	coverage, err := audit(p, func(domain string, parent protocol.Head, read ReplayReader) error {
@@ -178,21 +178,21 @@ func (a *Archive) compareRecoveryDomains(ctx context.Context, p Prepared, instal
 		return nil
 	})
 	if err != nil {
-		return nil, common.Hash{}, err
+		return nil, RecoveryCoverage{}, err
 	}
 	manifests, accepted, domains := coverage.Settlement()
 	first, one := compared[domains[0]]
 	second, two := compared[domains[1]]
 	if accepted == (common.Hash{}) || len(manifests) == 0 || manifests.Last().NetworkInstanceID != p.Manifest.NetworkInstanceID || p.Manifest.EndHeight > manifests.Last().EndHeight ||
 		!one || !two || domains[0] == domains[1] || len(compared) != 2 || !slices.Equal(first, second) {
-		return nil, common.Hash{}, errors.New("incomplete independent coverage of Prepared range")
+		return nil, RecoveryCoverage{}, errors.New("incomplete independent coverage of Prepared range")
 	}
-	return first, accepted, nil
+	return first, coverage, nil
 }
 
 // The caller still owns writer. Drain private readers before rechecking the
 // exact objects which will lose an owner in this batch.
-func (a *Archive) retireOwner(ctx context.Context, p Prepared, target SettlementTarget, owners map[string]bool, installed InstalledNativeReader, accepted common.Hash, originals map[uint64]common.Hash) error {
+func (a *Archive) retireOwner(ctx context.Context, p Prepared, target SettlementTarget, owners map[string]bool, installed InstalledNativeReader, coverage RecoveryCoverage, originals map[uint64]common.Hash) error {
 	id := p.ID
 	a.handoff.Lock()
 	defer a.handoff.Unlock()
@@ -212,7 +212,7 @@ func (a *Archive) retireOwner(ctx context.Context, p Prepared, target Settlement
 	}
 	tx := a.db.NewBatch()
 	defer tx.Close()
-	if err := tx.Put(append(objectKey(inputOwnerPrefix, id), target.Key()...), accepted[:]); err != nil {
+	if err := tx.Put(append(objectKey(inputOwnerPrefix, id), target.Key()...), coverage.accepted[:]); err != nil {
 		return err
 	}
 	other := false
@@ -226,7 +226,7 @@ func (a *Archive) retireOwner(ctx context.Context, p Prepared, target Settlement
 		if err := a.releaseUnsharedInputs(ctx, tx, id, candidates); err != nil {
 			return err
 		}
-		if err := tx.Put(objectKey(releasedInputPrefix, id), accepted[:]); err != nil {
+		if err := tx.Put(objectKey(releasedInputPrefix, id), coverage.accepted[:]); err != nil {
 			return err
 		}
 		if err := tx.Delete(p.candidateKey()); err != nil {
@@ -234,6 +234,9 @@ func (a *Archive) retireOwner(ctx context.Context, p Prepared, target Settlement
 		}
 	}
 	// The last history read or shared-object scan can outlast the audit.
+	if err := coverage.CheckPolicy(); err != nil {
+		return err
+	}
 	// Once Write starts, always finish the durability step.
 	if err := ctx.Err(); err != nil {
 		return err

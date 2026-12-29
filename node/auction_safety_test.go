@@ -1935,7 +1935,7 @@ func TestSealedDeliveryCorruption(t *testing.T) {
 				}
 				// Isolate journal retirement from settlement verification.
 				a := rolesigner.SigningRetirement{NetworkInstanceID: sealed.Record.Open.NetworkInstanceID, KeyID: common.Hash(sealed.Record.Open.ValidatorKeyID), Through: h, LastBlockID: f.replica.Head().BlockID, AcceptedID: common.Hash{1}}
-				err := v.ReconcileBatch(1, a, f.replica.signingReplay, func(rolesigner.SigningRetirement) error { return nil }, true)
+				err := v.ReconcileBatch(1, a, f.replica.signingReplay, func(rolesigner.SigningRetirement) error { return nil }, func() error { return nil })
 				if !errors.Is(err, storage.ErrConflictingSigningIntent) || v.RetiredThrough() != 0 {
 					t.Error("retired inconsistent journal", err)
 				}

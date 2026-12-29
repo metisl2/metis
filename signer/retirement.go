@@ -57,8 +57,9 @@ func (s *Signer) guardHeight(h uint64) error {
 }
 
 // ReconcileBatch checks all local material even when CL pruning commits first.
-// Only the retiring call stages deletion, in the batch that seals the new fence.
-func (s *Signer) ReconcileBatch(start uint64, a SigningRetirement, load func(uint64) (protocol.NativeReplay, error), verify func(SigningRetirement) error, retire bool) error {
+// A nil authorize callback requests a dry run. Retirement rechecks approval
+// after staging all duties and immediately before writing the journal fence.
+func (s *Signer) ReconcileBatch(start uint64, a SigningRetirement, load func(uint64) (protocol.NativeReplay, error), verify func(SigningRetirement) error, authorize func() error) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.retirementCommitError != nil {
@@ -88,18 +89,18 @@ func (s *Signer) ReconcileBatch(start uint64, a SigningRetirement, load func(uin
 			return nil
 		}
 	}
-	if start != old.Through+1 && retire {
+	if start != old.Through+1 && authorize != nil {
 		return errors.New("gap in signer retirement")
 	}
 	var rows ethdb.Batch
-	if retire {
+	if authorize != nil {
 		rows = s.db.NewBatch()
 		defer rows.Close()
 	}
 	if err := s.reconcileDuties(start, a, load, rows); err != nil {
 		return err
 	}
-	if !retire {
+	if authorize == nil {
 		return nil
 	}
 	raw, err := protocol.MarshalSSZ(&a)
@@ -107,6 +108,9 @@ func (s *Signer) ReconcileBatch(start uint64, a SigningRetirement, load func(uin
 		return err
 	}
 	if err := rows.Put([]byte(retirementKey), raw); err != nil {
+		return err
+	}
+	if err := authorize(); err != nil {
 		return err
 	}
 	if err := rows.Write(); err != nil {

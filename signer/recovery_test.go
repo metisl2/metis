@@ -425,7 +425,7 @@ func TestRemoteSigningRecovery(t *testing.T) {
 				if sig, err := s.SignResult(t.Context(), protocol.SnapshotSignedRecord(r), 0); !errors.Is(err, signer.ErrSigningResponseUnknown) || !errors.Is(err, errLost) || len(sig) != 0 {
 					t.Fatal("ambiguous signature was not fenced", err)
 				}
-				if err := s.ReconcileBatch(1, signer.SigningRetirement{}, nil, nil, true); !errors.Is(err, signer.ErrSigningResponseUnknown) || s.RetiredThrough() != 0 {
+				if err := s.ReconcileBatch(1, signer.SigningRetirement{}, nil, nil, func() error { return nil }); !errors.Is(err, signer.ErrSigningResponseUnknown) || s.RetiredThrough() != 0 {
 					t.Fatal("retired with unresolved KMS response", err)
 				}
 				wantUnresolved = true

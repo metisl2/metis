@@ -53,7 +53,7 @@ func TestPreparedRetirementRequiresMatchingSidecar(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			coverage := RecoveryCoverage{manifests: SettledManifests{p.Manifest}, accepted: common.Hash{7}, domains: [2]string{"a", "b"}}
+			coverage := fixtureCoverage(p.Manifest)
 			key := proverInputRef(p.ID, 1, SignatureInput)
 			original, err := a.db.Get(key)
 			if err != nil {
@@ -108,6 +108,11 @@ func TestPreparedRetirementRequiresMatchingSidecar(t *testing.T) {
 			}
 		})
 	}
+}
+
+func fixtureCoverage(m BatchManifest) RecoveryCoverage {
+	stable := func(common.Hash) error { return nil }
+	return RecoveryCoverage{manifests: SettledManifests{m}, accepted: common.Hash{7}, domains: [2]string{"a", "b"}, checks: [2]func(common.Hash) error{stable, stable}}
 }
 
 func releaseFixture(a *Archive, ctx context.Context, id common.Hash, target SettlementTarget, coverage RecoveryCoverage, installed InstalledNativeReader) error {
@@ -176,7 +181,8 @@ func TestPreparedInvalidCustody(t *testing.T) {
 		}
 	}
 	pending(3, len(full[3].AppendOriginal(nil))+len(full[5].AppendOriginal(nil)))
-	coverage := RecoveryCoverage{manifests: SettledManifests{p.Manifest}, accepted: common.Hash{1}, domains: [2]string{"east", "west"}}
+	coverage := fixtureCoverage(p.Manifest)
+	coverage.domains = [2]string{"east", "west"}
 	var served []byte
 	release := func(batch Prepared, owner SettlementTarget, mode string) error {
 		t.Helper()

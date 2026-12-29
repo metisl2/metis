@@ -153,7 +153,7 @@ func TestRetirementCommitBoundaries(t *testing.T) {
 					t.Fatal(err)
 				}
 				s.db = &retirementFaultDB{s.db, phase}
-				if err := s.ReconcileBatch(1, a, load, verify, true); !errors.Is(err, errRetirementFault) {
+				if err := s.ReconcileBatch(1, a, load, verify, func() error { return nil }); !errors.Is(err, errRetirementFault) {
 					t.Fatalf("retirement did not reach injected %s failure: %v", phase, err)
 				}
 				if _, err := s.SignOpen(t.Context(), &next, nil); !errors.Is(err, errRetirementFault) {
@@ -185,7 +185,7 @@ func TestRetirementCommitBoundaries(t *testing.T) {
 				if intent == nil || len(rows) != 1 || rows[0].Bid.Bid != stale.Bid {
 					t.Fatal("failed batch lost active duties")
 				}
-				if err := s.ReconcileBatch(1, a, load, verify, true); err != nil {
+				if err := s.ReconcileBatch(1, a, load, verify, func() error { return nil }); err != nil {
 					t.Fatal("retirement retry", err)
 				}
 			} else if s.RetiredThrough() != a.Through || intent != nil || len(rows) != 0 {

@@ -2313,7 +2313,7 @@ func TestPreparedInputBatchBinding(t *testing.T) {
 	}
 	// A finalized fork can match all three misplaced pins and still have a
 	// different ReplayCommitment from the task being retired.
-	coverage := RecoveryCoverage{manifests: SettledManifests{other.Manifest}, accepted: common.Hash{7}, domains: [2]string{"a", "b"}}
+	coverage := fixtureCoverage(other.Manifest)
 	if err := releaseFixture(a, t.Context(), p.ID, SettlementTarget{}, coverage, func(uint64) (protocol.NativeReplay, error) {
 		return r.NativeReplay()
 	}); !errors.Is(err, errUnusableArtifact) {
@@ -2451,7 +2451,7 @@ func TestPreparedSignatureRetirement(t *testing.T) {
 	if duplicate.ID != first.ID || longer.ID == first.ID {
 		t.Fatal("fixture task identities")
 	}
-	coverage := RecoveryCoverage{manifests: SettledManifests{longer.Manifest}, accepted: common.Hash{7}, domains: [2]string{"a", "b"}}
+	coverage := fixtureCoverage(longer.Manifest)
 	release := func(p Prepared, target SettlementTarget) error {
 		return releaseFixture(a, t.Context(), p.ID, target, coverage, installed)
 	}
@@ -2562,7 +2562,7 @@ func TestRetiredBatchReplanning(t *testing.T) {
 		if err != nil || short.Manifest.EndHeight != 1 {
 			t.Fatal("prepare H1", err)
 		}
-		coverage := RecoveryCoverage{manifests: SettledManifests{short.Manifest}, accepted: common.Hash{7}, domains: [2]string{"a", "b"}}
+		coverage := fixtureCoverage(short.Manifest)
 		if err := releaseFixture(a, t.Context(), short.ID, second, coverage, installed); err != nil {
 			t.Fatal(err)
 		}
@@ -2606,7 +2606,7 @@ func TestRetiredBatchReplanning(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			coverage := RecoveryCoverage{manifests: SettledManifests{old.Manifest}, accepted: common.Hash{7}, domains: [2]string{"a", "b"}}
+			coverage := fixtureCoverage(old.Manifest)
 			if err := releaseFixture(a, t.Context(), old.ID, owner, coverage, installed); err != nil {
 				t.Fatal(err)
 			}

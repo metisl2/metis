@@ -177,6 +177,9 @@ func (n *Node) PruneSignatureBatch(ctx context.Context, coverage da.RecoveryCove
 	if n.afterSync != nil {
 		n.afterSync("signature-prune-staged")
 	}
+	if err := coverage.CheckPolicy(); err != nil {
+		return err
+	}
 	if err := rows.Write(); err != nil {
 		n.markHalted()
 		return err
@@ -336,13 +339,17 @@ func (n *Node) ReconcileSigningBatch(s *rolesigner.Signer, coverage da.RecoveryC
 	if err := n.CheckSignaturePins(m.StartHeight, m.EndHeight); err != nil {
 		return err
 	}
+	var authorize func() error
+	if retire {
+		authorize = coverage.CheckPolicy
+	}
 	return s.ReconcileBatch(m.StartHeight, a, func(h uint64) (protocol.NativeReplay, error) {
 		r, err := n.signingReplay(h)
 		if err == nil && retire {
 			_, err = n.releasablePoPs(new(r.Public()))
 		}
 		return r, err
-	}, n.verifySigningRetirement, retire)
+	}, n.verifySigningRetirement, authorize)
 }
 
 // CompactSignatureHistory reports the net change of the CL database files,

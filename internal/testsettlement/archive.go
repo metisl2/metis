@@ -106,3 +106,11 @@ func ArchiveFacts(t *testing.T, fixture string, batches []publication.Settlement
 	}
 	return deployment.Instance, facts
 }
+
+// FixedRecovery models two successful restores under an unchanging policy
+// for tests of local installation, ownership and journal persistence.
+func FixedRecovery(manifests ...da.BatchManifest) func(da.RecoveryArchive) (da.ArchiveRecovery, error) {
+	return func(da.RecoveryArchive) (da.ArchiveRecovery, error) {
+		return da.ArchiveRecovery{Manifests: manifests, CheckPolicy: func(common.Hash) error { return nil }}, nil
+	}
+}

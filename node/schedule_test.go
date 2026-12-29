@@ -462,7 +462,7 @@ func TestClosedOpenScheduleRecovery(t *testing.T) {
 	}
 	a := rolesigner.SigningRetirement{NetworkInstanceID: production.Open.NetworkInstanceID, KeyID: common.Hash(production.Open.ValidatorKeyID), Through: 1, LastBlockID: n.Head().BlockID, AcceptedID: common.Hash{1}}
 	retire := func(operator *rolesigner.Signer) error {
-		return operator.ReconcileBatch(1, a, n.signingReplay, func(rolesigner.SigningRetirement) error { return nil }, true)
+		return operator.ReconcileBatch(1, a, n.signingReplay, func(rolesigner.SigningRetirement) error { return nil }, func() error { return nil })
 	}
 	if err := retire(v); err != nil || v.RetiredThrough() != 1 {
 		t.Fatal("compatible retirement", err)

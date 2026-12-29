@@ -46,19 +46,19 @@ type inspectArchive func(string, *node.History) error
 
 func verifyPair(ctx context.Context, image *genesis.Image, route string, pair []da.RecoveryArchive, target protocol.FinalizedRange, local *node.History, halt func(node.RecoveryConflict) error, inspect inspectArchive) (node.RecoveredHistory, error) {
 	var first recovered
-	coverage, err := da.VerifyRecoveryPair(pair, target, func(archive da.RecoveryArchive) (da.SettledManifests, error) {
+	coverage, err := da.VerifyRecoveryPair(pair, target, func(archive da.RecoveryArchive) (da.ArchiveRecovery, error) {
 		result, err := restore(ctx, image, route, archive, target, local, halt, inspect)
 		if err != nil {
-			return nil, err
+			return da.ArchiveRecovery{}, err
 		}
-		if first.manifests == nil {
+		if first.Manifests == nil {
 			first = result
 		} else if (first.evidence == nil) != (result.evidence == nil) ||
 			(first.native == nil) != (result.native == nil) || first.proofConfig != result.proofConfig || first.evidence != nil && first.evidence.Route() != result.evidence.Route() ||
 			!maps.EqualFunc(first.anchors, result.anchors, bytes.Equal) {
-			return nil, errors.New("independent archives disagree on recovery authorization or Anchor inputs")
+			return da.ArchiveRecovery{}, errors.New("independent archives disagree on recovery authorization or Anchor inputs")
 		}
-		return result.manifests, nil
+		return result.ArchiveRecovery, nil
 	})
 	if err != nil {
 		return node.RecoveredHistory{}, err
@@ -67,7 +67,7 @@ func verifyPair(ctx context.Context, image *genesis.Image, route string, pair []
 }
 
 type recovered struct {
-	manifests   da.SettledManifests
+	da.ArchiveRecovery
 	proofConfig common.Hash
 	evidence    *publication.Evidence
 	native      *publication.Settlement
@@ -114,6 +114,13 @@ func restore(ctx context.Context, image *genesis.Image, route string, archive da
 		return empty, errors.Join(err, errors.New("incomplete recovered public keys"))
 	}
 	result.proofConfig = last.Accepted.ProofConfigHash
+	// Native History and the penalty approval are independent. Even when
+	// History cannot be substituted, a proven penalty can depend on policy.
+	proof, err := last.FinalizedEvidence()
+	if err != nil || proof == nil {
+		return empty, errors.Join(err, errors.New("missing finalized recovery evidence"))
+	}
+	result.CheckPolicy = proof.CheckPolicy
 	// Complete native proofs can restore signatures under an unknown
 	// historical program. A later approval cannot advance History past it.
 	if !publication.KnownHistoryPrograms(settlements) {
@@ -122,9 +129,9 @@ func restore(ctx context.Context, image *genesis.Image, route string, archive da
 		result.native = &last
 	}
 	for _, b := range last.Batches {
-		result.manifests = append(result.manifests, b.Manifest)
+		result.Manifests = append(result.Manifests, b.Manifest)
 	}
-	result.anchors, err = local.CompareRecovered(ctx, workspace.History(), result.manifests)
+	result.anchors, err = local.CompareRecovered(ctx, workspace.History(), result.Manifests)
 	if err != nil {
 		return empty, err
 	}

@@ -23,5 +23,5 @@ export METIS_RECOVERY_APPROVAL="$PWD/$work/both.json"
 "${replay[@]}" "$work/both" --history "$work/updates" > "$work/both-head.json"
 cmp "$work/rejudged.json" "$work/both-head.json"
 METIS_PENALTY_PROGRAMS="$PWD/$work" go test -tags metis_dev_recovery -v -count=1 ./internal/noderun -run '^TestHistoricalPenaltyApproval$'
-METIS_PENALTY_PROGRAMS="$PWD/$work" go test -tags metis_dev_recovery -v -count=1 ./internal/recoveryarchive -run '^TestDomainLocalPenalty$'
+METIS_PENALTY_PROGRAMS="$PWD/$work" node tools/run-go-tests.mjs ./internal/recoveryarchive -tags=metis_dev_recovery TestDomainLocalPenalty TestPenaltyRetirement
 METIS_PENALTY_PROGRAMS="$PWD/$work" go test -tags metis_dev_recovery -v -count=1 ./node -run '^TestPublicPenaltyRangeRestart$'

@@ -60,7 +60,20 @@ func TestFinalizedSignaturePrune(t *testing.T) {
 		t.Fatal(err)
 	}
 	f := protocol.FinalizedRange{Head: head.BlockAnchor(), ID: common.Hash{1}, BatchCommitment: id, RegisteredID: common.Hash{2}, Outbox: &box}
-	coverage, err := da.VerifyRecoveryPair([]da.RecoveryArchive{{FailureDomain: "east", Root: t.TempDir()}, {FailureDomain: "west", Root: t.TempDir()}}, f, func(da.RecoveryArchive) (da.SettledManifests, error) { return da.SettledManifests{m}, nil })
+	withdrawn := errors.New("west withdrew historical approval")
+	var revoke bool
+	restore := func(archive da.RecoveryArchive) (da.ArchiveRecovery, error) {
+		return da.ArchiveRecovery{Manifests: da.SettledManifests{m}, CheckPolicy: func(accepted common.Hash) error {
+			if accepted != f.ID {
+				t.Fatal("wrong approval endpoint", accepted)
+			}
+			if revoke && archive.FailureDomain == "west" {
+				return withdrawn
+			}
+			return nil
+		}}, nil
+	}
+	coverage, err := da.VerifyRecoveryPair([]da.RecoveryArchive{{FailureDomain: "east", Root: t.TempDir()}, {FailureDomain: "west", Root: t.TempDir()}}, f, restore)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -120,6 +133,11 @@ func TestFinalizedSignaturePrune(t *testing.T) {
 	if err := n.ReconcileSigningBatch(signer, coverage, 3, true); err == nil {
 		t.Fatal("retired within local window")
 	}
+	revoke = true
+	if err := n.ReconcileSigningBatch(signer, coverage, 2, true); !errors.Is(err, withdrawn) || signer.RetiredThrough() != 0 {
+		t.Fatal("withdrawn approval allowed signer retirement", err)
+	}
+	revoke = false
 	if err := n.ReconcileSigningBatch(signer, coverage, 2, true); err != nil {
 		t.Fatal(err)
 	}
@@ -136,6 +154,22 @@ func TestFinalizedSignaturePrune(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	n.afterSync = func(stage string) {
+		if stage == "signature-prune-staged" {
+			revoke = true
+		}
+	}
+	if err := n.PruneSignatureBatch(t.Context(), coverage, 2); !errors.Is(err, withdrawn) {
+		t.Fatal("approval changed after staging", err)
+	}
+	if p, err := n.SignatureProgress(); err != nil || p != (SignatureProgress{}) {
+		t.Fatal("rejected prune advanced", p, err)
+	}
+	if signed, err := records.InstalledRecord(1); err != nil || !bytes.Equal(raw, signed) {
+		t.Fatal("rejected prune lost signature", err)
+	}
+	n.afterSync = nil
+	revoke = false
 	if err := n.PruneSignatureBatch(t.Context(), coverage, 2); err != nil {
 		t.Fatal(err)
 	}
@@ -239,7 +273,7 @@ func TestSignaturePruneCrash(t *testing.T) {
 		if err := n.InstallFinalizedRange(t.Context(), da.SettledManifests{m}, nil); err != nil {
 			return da.RecoveryCoverage{}, err
 		}
-		return da.VerifyRecoveryPair([]da.RecoveryArchive{{FailureDomain: "a", Root: src}, {FailureDomain: "b", Root: n.cl.Path()}}, f, func(da.RecoveryArchive) (da.SettledManifests, error) { return da.SettledManifests{m}, nil })
+		return da.VerifyRecoveryPair([]da.RecoveryArchive{{FailureDomain: "a", Root: src}, {FailureDomain: "b", Root: n.cl.Path()}}, f, testsettlement.FixedRecovery(m))
 	}
 	if dir != "" {
 		n, err := OpenNode(dir, img)
@@ -350,7 +384,7 @@ func checkPrunedKeyRevealPenalty(t *testing.T, n *Node, steps []requestStep, ref
 	if err := n.InstallFinalizedRange(t.Context(), da.SettledManifests{m}, nil); err != nil {
 		t.Fatal(err)
 	}
-	c, err := da.VerifyRecoveryPair([]da.RecoveryArchive{{FailureDomain: "a", Root: t.TempDir()}, {FailureDomain: "b", Root: t.TempDir()}}, f, func(da.RecoveryArchive) (da.SettledManifests, error) { return da.SettledManifests{m}, nil })
+	c, err := da.VerifyRecoveryPair([]da.RecoveryArchive{{FailureDomain: "a", Root: t.TempDir()}, {FailureDomain: "b", Root: t.TempDir()}}, f, testsettlement.FixedRecovery(m))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -570,7 +604,7 @@ func checkOfflineSignaturePrune(t *testing.T, network, src, fixture string) {
 	if err := attach(); err != nil {
 		t.Fatal(err)
 	}
-	coverage, err := da.VerifyRecoveryPair([]da.RecoveryArchive{{FailureDomain: "east", Root: t.TempDir()}, {FailureDomain: "west", Root: t.TempDir()}}, final, func(da.RecoveryArchive) (da.SettledManifests, error) { return settled, nil })
+	coverage, err := da.VerifyRecoveryPair([]da.RecoveryArchive{{FailureDomain: "east", Root: t.TempDir()}, {FailureDomain: "west", Root: t.TempDir()}}, final, testsettlement.FixedRecovery(settled...))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -25,6 +25,7 @@ import (
 	"github.com/metisl2/metis/internal/proofverify"
 	"github.com/metisl2/metis/internal/testarchive"
 	"github.com/metisl2/metis/internal/testkeys"
+	"github.com/metisl2/metis/internal/testsettlement"
 	"github.com/metisl2/metis/l1source"
 	metisnode "github.com/metisl2/metis/node"
 	"github.com/metisl2/metis/p2p"
@@ -327,7 +328,7 @@ func TestMixedPublicHistory(t *testing.T) {
 		if err := local.node.InstallFinalizedRange(ctx, da.SettledManifests{batch.m}, nil); err != nil {
 			t.Fatal(err)
 		}
-		coverage, err := da.VerifyRecoveryPair([]da.RecoveryArchive{{FailureDomain: "east", Root: t.TempDir()}, {FailureDomain: "west", Root: t.TempDir()}}, batch.f, func(da.RecoveryArchive) (da.SettledManifests, error) { return da.SettledManifests{batch.m}, nil })
+		coverage, err := da.VerifyRecoveryPair([]da.RecoveryArchive{{FailureDomain: "east", Root: t.TempDir()}, {FailureDomain: "west", Root: t.TempDir()}}, batch.f, testsettlement.FixedRecovery(batch.m))
 		if err != nil {
 			t.Fatal(err)
 		}

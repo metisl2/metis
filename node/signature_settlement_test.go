@@ -12,6 +12,7 @@ import (
 	"github.com/metisl2/metis/da"
 	"github.com/metisl2/metis/internal/testgenesis"
 	"github.com/metisl2/metis/internal/testkeys"
+	"github.com/metisl2/metis/internal/testsettlement"
 	"github.com/metisl2/metis/l1source"
 	"github.com/metisl2/metis/protocol"
 	"github.com/metisl2/metis/storage"
@@ -77,11 +78,8 @@ func TestFinalizedSettlementOfSeveralBatches(t *testing.T) {
 	}
 
 	pair := []da.RecoveryArchive{{FailureDomain: "east", Root: t.TempDir()}, {FailureDomain: "west", Root: t.TempDir()}}
-	recovered := func(s ...da.BatchManifest) func(da.RecoveryArchive) (da.SettledManifests, error) {
-		return func(da.RecoveryArchive) (da.SettledManifests, error) { return s, nil }
-	}
 	for name, s := range map[string]da.SettledManifests{"none": nil, "first only": {first}, "second only": {second}, "reversed": {second, first}} {
-		if _, err := da.VerifyRecoveryPair(pair, f, recovered(s...)); err == nil {
+		if _, err := da.VerifyRecoveryPair(pair, f, testsettlement.FixedRecovery(s...)); err == nil {
 			t.Fatal("archive coverage issued for", name)
 		}
 		if err := n.InstallFinalizedRange(ctx, s, nil); err == nil {
@@ -93,12 +91,12 @@ func TestFinalizedSettlementOfSeveralBatches(t *testing.T) {
 		}
 	}
 	calls := 0
-	if _, err := da.VerifyRecoveryPair(pair, f, func(da.RecoveryArchive) (da.SettledManifests, error) {
+	if _, err := da.VerifyRecoveryPair(pair, f, func(a da.RecoveryArchive) (da.ArchiveRecovery, error) {
 		calls++
 		if calls == 2 {
-			return da.SettledManifests{first, second, manifest(3)}, nil
+			return testsettlement.FixedRecovery(first, second, manifest(3))(a)
 		}
-		return settled, nil
+		return testsettlement.FixedRecovery(settled...)(a)
 	}); err == nil {
 		t.Fatal("archives that recovered different Batches were accepted")
 	}
@@ -127,7 +125,7 @@ func TestFinalizedSettlementOfSeveralBatches(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	coverage, err := da.VerifyRecoveryPair(pair, f, recovered(settled...))
+	coverage, err := da.VerifyRecoveryPair(pair, f, testsettlement.FixedRecovery(settled...))
 	if err != nil {
 		t.Fatal(err)
 	}
