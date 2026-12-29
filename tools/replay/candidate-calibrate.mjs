@@ -2,20 +2,28 @@
 // events are changed. Never change a fixture, output or the reference run.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
 const [root, base] = process.argv.slice(2).map((p) => resolve(p));
 const report = [];
 const checker = join(import.meta.dirname, "candidate-check.mjs");
-function reject(group, id, reason, change) {
+function reject(group, id, reason, change, { reference = false } = {}) {
   const source = join(root, group);
   const dir = mkdtempSync(join(tmpdir(), "candidate-check-"));
   try {
     for (const path of ["plain", "observed", "plain-rejections", "observed-rejections"])
       symlinkSync(join(source, path), join(dir, path));
-    const rows = readFileSync(join(source, "events"), "utf8")
+    const input = reference ? join(base, "trace", group) : source;
+    const output = reference ? join(dir, "trace", group) : dir;
+    if (reference) {
+      // Keep both sets of output bytes and the current trace intact.
+      mkdirSync(output, { recursive: true });
+      symlinkSync(join(input, "plain"), join(output, "plain"));
+      symlinkSync(join(source, "events"), join(dir, "events"));
+    }
+    const rows = readFileSync(join(input, "events"), "utf8")
       .trimEnd()
       .split("\n")
       .map((s) => JSON.parse(s));
@@ -30,10 +38,10 @@ function reject(group, id, reason, change) {
       size,
       ...sample,
     );
-    writeFileSync(join(dir, "events"), rows.map((e) => JSON.stringify(e) + "\n").join(""));
+    writeFileSync(join(output, "events"), rows.map((e) => JSON.stringify(e) + "\n").join(""));
     const test = spawnSync(
       process.execPath,
-      [checker, "final", group, dir, join(root, "control.jsonl"), base],
+      [checker, "final", group, dir, join(root, "control.jsonl"), reference ? dir : base],
       { encoding: "utf8" },
     );
     assert(
@@ -45,6 +53,9 @@ function reject(group, id, reason, change) {
     rmSync(dir, { recursive: true, force: true });
   }
 }
+reject("wp3-recovery", "reserved", "wp3-recovery reference cases", (sample) => sample.splice(0), {
+  reference: true,
+});
 const retarget = (name, find) => (sample, matching) => {
   const target = matching(name).find(find);
   for (const e of sample.filter(

@@ -149,6 +149,8 @@ function checkDecodes(id, events, expected, errors = []) {
 const trace = load(join(dir, "events"));
 const observed = split(trace);
 const previous = paired ? split(load(join(base, "trace", group, "events"))) : null;
+assert.deepEqual([...observed.keys()].sort(), names, group + " observed cases");
+if (paired) assert.deepEqual([...previous.keys()].sort(), names, group + " reference cases");
 const reads = [
   "read-wal",
   "write-wal",
@@ -183,7 +185,6 @@ for (const [kind, lengths] of Object.entries(copyControls)) {
   budget(controls.get("control-none"), event, 0);
 }
 const guards = [];
-assert.deepEqual([...observed.keys()].sort(), names);
 for (const pass of ["plain", "observed"])
   assert.deepEqual(readdirSync(join(dir, pass)).sort(), names.map((id) => id + ".json").sort());
 const semantics = [],
@@ -581,6 +582,7 @@ for (const id of names) {
   // independent duties. A historical price raise had one extra target probe.
   const selection =
     group === "wp3-recovery" ? (notice ? 8 : fresh || installed ? 2 : Number(replayedResult)) : 0;
+  const prior = previous?.get(id);
   for (const name of reads) {
     const expected =
       slots[name] ??
@@ -594,9 +596,8 @@ for (const id of names) {
             : 0);
     budget(events, name, expected);
     journal[name] = expected;
-    const prior = previous?.get(id);
-    const before = prior && count(prior, name);
-    if (prior) {
+    const before = paired ? count(prior, name) : undefined;
+    if (paired) {
       const legacy =
         ["raise", "expired"].includes(id) &&
         ["intent", "has-signature"].includes(name) &&
