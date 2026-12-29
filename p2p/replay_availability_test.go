@@ -19,7 +19,8 @@ import (
 
 type availabilityReads struct {
 	*pebble.Database
-	gets           map[string]int
+	gets, has      map[string]int
+	hasErr         error
 	scans, visited int
 }
 
@@ -30,12 +31,20 @@ func newAvailabilityReads(t testing.TB) *availabilityReads {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = db.Close() })
-	return &availabilityReads{Database: db, gets: make(map[string]int)}
+	return &availabilityReads{Database: db, gets: make(map[string]int), has: make(map[string]int)}
 }
 
 func (d *availabilityReads) Get(key []byte) ([]byte, error) {
 	d.gets[string(key)]++
 	return d.Database.Get(key)
+}
+
+func (d *availabilityReads) Has(key []byte) (bool, error) {
+	d.has[string(key)]++
+	if d.hasErr != nil {
+		return false, d.hasErr
+	}
+	return d.Database.Has(key)
 }
 
 type availabilityIterator struct {

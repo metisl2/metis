@@ -52,12 +52,16 @@ func (n Records) FirstRecord() uint64 {
 	return 1
 }
 
+func (n Records) inReplayRange(h uint64) bool {
+	return h > n.HistoryBaseHeight() && h <= n.head.H
+}
+
 // FirstReplay returns the complete native suffix for a pinned historical view.
 func (n Records) FirstReplay(end uint64) (uint64, error) {
-	first := n.FirstRecord()
-	if first == 0 || first > end || end > n.head.H {
+	if !n.inReplayRange(end) {
 		return 0, nil
 	}
+	first := n.FirstRecord()
 	gap, found, err := storage.LastMissingCandidate(n.cl, first, end)
 	if err != nil {
 		return 0, err
@@ -91,16 +95,19 @@ func (n Records) InstalledRecord(height uint64) ([]byte, error) {
 	return raw, err
 }
 
-func (n Records) checkReplayHeight(height uint64) error {
-	if height == 0 || height > n.head.H || n.historyBase != nil && height <= n.historyBase.H {
-		return errors.New("height outside installed history")
+// CanServeCachedReplay checks whether a previously loaded native record is
+// still available in this view. A cache miss must open the full record.
+func (n Records) CanServeCachedReplay(height uint64) (bool, error) {
+	if !n.inReplayRange(height) {
+		return false, nil
 	}
-	return nil
+	missing, err := n.cl.Has(storage.MissingCandidateKey(height))
+	return !missing && err == nil, err
 }
 
 func (n Records) InstalledPublicReplay(height uint64) (protocol.PublicReplay, error) {
-	if err := n.checkReplayHeight(height); err != nil {
-		return protocol.PublicReplay{}, err
+	if !n.inReplayRange(height) {
+		return protocol.PublicReplay{}, errors.New("height outside installed history")
 	}
 	p, err := storage.LoadPublicReplay(n.cl, height)
 	if err != nil {

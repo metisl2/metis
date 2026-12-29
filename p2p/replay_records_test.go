@@ -29,6 +29,9 @@ func (f replayFixture) Head() protocol.Head {
 func (f replayFixture) FirstReplay(uint64) (uint64, error) {
 	return f.input.Public().Header().Height, nil
 }
+func (f replayFixture) CanServeCachedReplay(h uint64) (bool, error) {
+	return h == f.input.Public().Header().Height, nil
+}
 func (f replayFixture) ReplayAvailability(h uint64) (protocol.NativeReplay, bool, error) {
 	r, err := f.InstalledNativeReplay(h)
 	return r, false, err

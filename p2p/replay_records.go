@@ -74,6 +74,7 @@ type AvailabilityPage struct {
 type CanonicalReplaySource interface {
 	Head() protocol.Head
 	FirstReplay(uint64) (uint64, error)
+	CanServeCachedReplay(uint64) (bool, error)
 	ReplayAvailability(uint64) (protocol.NativeReplay, bool, error)
 	BlockIDAt(uint64) (common.Hash, error)
 	InstalledNativeReplay(uint64) (protocol.NativeReplay, error)
@@ -236,8 +237,8 @@ func (s *HistoryServer) replayObject(height uint64) (*HistoryObject, error) {
 	}
 	if s.cachedHistory != nil && s.cachedHistory.Manifest.Content.Kind == canonicalReplayType && s.cachedHeight == height {
 		// A view rotation can drop the cached height between Manifest and Chunk.
-		first, err := s.replayView().FirstReplay(height)
-		if err != nil || first == 0 {
+		ok, err := s.replayView().CanServeCachedReplay(height)
+		if err != nil || !ok {
 			s.cachedHistory = nil
 			return nil, errors.Join(err, ErrMissingHistory)
 		}
