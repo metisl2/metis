@@ -106,7 +106,7 @@ func (s *service) startL1Collection(ctx context.Context) error {
 	if proof, err := s.l1Archive.Conflict(); err != nil {
 		return err
 	} else if proof != nil {
-		_ = s.node.HaltL1Source(proof)
+		_ = s.node.HaltL1Source(nil, proof)
 		s.host.Update(s.node.RouteAuthority())
 		return nil
 	}
@@ -221,7 +221,7 @@ func (s *service) handleL1WorkerError(ctx context.Context, operation string, err
 	if errors.Is(err, l1source.ErrFinalityConflict) {
 		if proof, readErr := s.l1Archive.Conflict(); readErr == nil && proof != nil {
 			s.mu.Lock()
-			err = errors.Join(err, s.node.HaltL1Source(proof))
+			err = errors.Join(err, s.node.HaltL1Source(nil, proof))
 			s.host.Update(s.node.RouteAuthority())
 			s.mu.Unlock()
 			halted = true

@@ -22,7 +22,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        scenario: [bridge, snapshot, da-finalized, safe]
+        scenario: [bridge, snapshot, da-finalized, safe, penalty-programs]
+        include: ${{ fromJSON((github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && '[{"scenario":"history-programs"},{"scenario":"custody"}]' || '[]') }}
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
@@ -64,6 +65,11 @@ jobs:
           cache-on-failure: "false"
           save-if: "false"
       - run: cargo fetch --locked
+      - name: Install cargo-nextest
+        if: matrix.scenario != 'da-finalized'
+        uses: taiki-e/install-action@b36b4e6350e00acc48a8ae693c5e5a637a0b4786 # v2.91.11
+        with:
+          tool: nextest@0.9.154
       - run: make contracts-build
       # Genesis starts the fork clock. Keep cold downloads and compilation outside it.
       - name: Prepare settlement binaries and L1 images
@@ -71,30 +77,7 @@ jobs:
           go build ./cmd/metis-node ./cmd/metis-da ./cmd/metis-executor ./tools/devnet/command ./tools/devnet/l1-history
           go test -c -o "$RUNNER_TEMP/" ./node ./rpc
           docker compose -f tools/l1/compose.yaml --profile da pull
-      - name: Run live settlement and verify Rust replay
-        shell: bash
+      - name: Run settlement regression
         env:
           SCENARIO: ${{ matrix.scenario }}
-        run: |
-          log="$RUNNER_TEMP/settlement.log"
-          if [[ "$SCENARIO" == da-finalized ]]; then
-            bash tools/da/live-check.sh | tee "$log"
-            rg -Fxq 'DA finalized stages 1-6 passed' "$log"
-            exit
-          fi
-          bash tools/da/settlement-live.sh "$SCENARIO" | tee "$log"
-          # Cargo succeeds even when a test filter matches nothing.
-          case "$SCENARIO" in
-            bridge)
-              rg -Fxq 'test bridge_ranges ... ok' "$log"
-              ;;
-            safe)
-              rg -q '^--- PASS: TestSafeDAReplayOnEthereum ' "$log"
-              ;;
-            snapshot)
-              rg -q '^--- PASS: TestDAFinalizedColdPrefix ' "$log"
-              rg -q '^--- PASS: TestDAFinalizedSnapshot ' "$log"
-              rg -Fxq 'test finalized_snapshot_interval ... ok' "$log"
-              rg -Fxq 'test snapshot::finalized_snapshot_normal ... ok' "$log"
-              ;;
-          esac
+        run: bash tools/da/settlement-live.sh "$SCENARIO"

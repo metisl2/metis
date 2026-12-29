@@ -70,7 +70,7 @@ func (n *Auction) collectDirect(ctx context.Context, clock Clock, s *rolesigner.
 		}
 		workers.Go(func() {
 			// A lost connection is a missing response; a journal failure invalidates the intake.
-			err := offer.Direct.Bid(ctx, o, r.OpenSignature, func(provider string, read BidRead) error {
+			err := offer.Direct.Bid(ctx, o, bytes.Clone(r.OpenSignature), func(provider string, read BidRead) error {
 				return intake.receive(provider, func(complete func() uint64) (protocol.SignedBid, error) {
 					b, err := read(complete)
 					if err == nil && b.Bid.SequencerIndex != offer.Index {
@@ -146,7 +146,10 @@ func (n *Auction) buildFreshPoolBid(ctx context.Context, clock Clock, s *rolesig
 	if err != nil {
 		return zero, err
 	}
-	txs, err := p.Select(o.Parent, h, o.MaxCandidateBytes-revealBytes)
+	if p == nil {
+		return zero, errors.New("missing bid transaction source")
+	}
+	draft, err := selectDraft(p, o.Parent, h, o.MaxCandidateBytes-revealBytes, reveals, types.LatestSigner(n.Chain.Config()))
 	if err != nil {
 		return zero, err
 	}
@@ -154,13 +157,12 @@ func (n *Auction) buildFreshPoolBid(ctx context.Context, clock Clock, s *rolesig
 	if err != nil {
 		return zero, err
 	}
-	lenSelected := len(txs)
+	lenSelected := len(draft.entries)
 	for retries := 0; clock.Now() <= o.BidDeadline; retries++ {
-		input := protocol.Quote{Transactions: txs, KeyReveals: reveals}
 		bid := BidTerms{index: index, prices: &prices}
-		transition, err := n.preExecuteNormal(ctx, o.Context(), &bid, &input.CandidateInput, request)
+		transition, err := n.preExecuteDraft(ctx, o.Context(), &bid, draft, request)
 		if err == nil {
-			input.BidGwei = transition.Execution.Rewards.BidGwei
+			input := protocol.Quote{BidGwei: transition.Execution.Rewards.BidGwei, CandidateInput: draft.input()}
 			if clock.Now() > o.BidDeadline {
 				return zero, errors.New("bid build deadline passed")
 			}
@@ -170,8 +172,7 @@ func (n *Auction) buildFreshPoolBid(ctx context.Context, clock Clock, s *rolesig
 			logCandidate(ctx, o.Height, transition.Execution, lenSelected, retries)
 			return r.Winner, nil
 		}
-		txs, err = n.trimDraft(txs, err)
-		if err != nil {
+		if err = draft.trim(err); err != nil {
 			return zero, err
 		}
 	}
@@ -218,14 +219,6 @@ func fitKeyReveals(witnesses []protocol.KeyRevealSidecar, maxBytes uint64) ([]pr
 	}
 	return reveals, selected, revealBytes, nil
 }
-func envelopeSender(signer types.Signer, raw []byte) (common.Address, error) {
-	var tx types.Transaction
-	if err := tx.UnmarshalBinary(raw); err != nil {
-		return common.Address{}, err
-	}
-	return types.Sender(signer, &tx)
-}
-
 func (n *Auction) SelectedInput(s *rolesigner.Signer, r *protocol.AuctionRecord, plan []byte, index uint64) ([]byte, error) {
 	if n.Halted {
 		return nil, ErrSafetyHalt
@@ -257,7 +250,7 @@ func (n *Auction) SelectedInput(s *rolesigner.Signer, r *protocol.AuctionRecord,
 	if err = n.AcceptWindow(s, r); err != nil {
 		return nil, err
 	}
-	delivery, err := protocol.DecodeCandidateDelivery(raw, r.Winner.Descriptor)
+	delivery, err := openDelivery(raw, r.Winner.Descriptor)
 	if err != nil {
 		return nil, err
 	}
@@ -329,7 +322,7 @@ func (in *bidIntake) receive(provider string, read BidRead) error {
 		}
 		return err
 	}
-	event := &pendingBid{receipt: storage.BidReceipt{At: at, Peer: []byte(provider), Bid: bid}, done: make(chan struct{}), err: err}
+	event := &pendingBid{receipt: storage.BidReceipt{At: at, Peer: []byte(provider), Bid: bid.Clone()}, done: make(chan struct{}), err: err}
 	in.mu.Lock()
 	if in.ready == nil {
 		in.ready = make(map[uint64]*pendingBid)
@@ -430,26 +423,6 @@ func (in *bidIntake) commit(group []*pendingBid) {
 	}
 }
 
-func skipAccountSuffix(signer types.Signer, txs [][]byte, index int) ([][]byte, error) {
-	kept := txs[:index]
-
-	account, err := envelopeSender(signer, txs[index])
-	if err != nil {
-		return nil, err
-	}
-	for _, raw := range txs[index+1:] {
-		next, err := envelopeSender(signer, raw)
-		if err != nil {
-			return nil, err
-		}
-		if next != account {
-			kept = append(kept, raw)
-		}
-	}
-	clear(txs[len(kept):])
-	return kept, nil
-}
-
 type TransactionSource interface {
 	Select(protocol.Head, *types.Header, uint64) ([][]byte, error)
 }
@@ -460,33 +433,4 @@ func (n *Auction) Transactions(pool TransactionSource, o protocol.Open, index ui
 		return nil, err
 	}
 	return pool.Select(o.Parent, h, o.MaxCandidateBytes)
-}
-
-func (n Round) trimDraft(txs [][]byte, err error) ([][]byte, error) {
-	if size, ok := errors.AsType[*execution.BlockSizeError](err); ok && len(txs) > 0 {
-		remaining := size.Excess
-		for len(txs) > 0 {
-			last := len(txs) - 1
-			removed := uint64(len(txs[last]))
-			txs = txs[:last]
-			if removed >= remaining {
-				break
-			}
-			remaining -= removed
-		}
-		return txs, nil
-	}
-	var invalid *execution.TransactionError
-	if !errors.As(err, &invalid) {
-		return nil, err
-	}
-	// Skip this invalid nonce and its successors while preserving other senders.
-	if invalid.Index < 0 || invalid.Index >= len(txs) {
-		return nil, err
-	}
-	txs, err = skipAccountSuffix(types.LatestSigner(n.Chain.Config()), txs, invalid.Index)
-	if err != nil {
-		return nil, err
-	}
-	return txs, nil
 }

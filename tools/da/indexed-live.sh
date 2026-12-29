@@ -32,14 +32,15 @@ deployer_prefund=$(node tools/bridge/accounts.mjs deployer-prefund)
 METIS_L1_DATA="$work" bash tools/l1/up.sh
 bash tools/l1/capture.sh "$work"
 node tools/da/deploy-local.mjs "$work"
-mkdir "$work/history"
-METIS_INDEXED_HISTORY=1 METIS_GENESIS_SOURCE_DIR="$PWD/$work/source" METIS_MIXED_HISTORY="$PWD/$work/history" go test -count=1 -run '^TestMixedHistory$' ./node
+export METIS_RECOVERY_APPROVAL="$PWD/$work/recovery-approval.json"
+METIS_INDEXED_HISTORY=1 bash tools/l1/source-history.sh "$work" "$work/history"
 unset METIS_DA_ARCHIVE_CONFIG
 source tools/da/archive-fixture.sh "$work"
 cfg="$work/indexed.json"
 permit="$work/indexed-permit.json"
 jq --arg store "$METIS_DA_ARCHIVE_CONFIG" '.Indexed=true | .ArchiveConfig=$store | del(.TaskDirectory)' "$work/publisher.account.json" > "$cfg"
-(cd internal/noderun && exec env METIS_INDEXED_PRODUCER="$OLDPWD/$work" "$OLDPWD/$work/producer.test" -test.timeout=30m -test.run '^TestIndexedProducer$' -test.v) &
+(cd internal/noderun && exec env METIS_INDEXED_PRODUCER="$OLDPWD/$work" \
+  node ../../tools/run-go-tests.mjs TestIndexedProducer -- "$OLDPWD/$work/producer.test" -test.timeout=30m) &
 producer=$!
 deadline=$((SECONDS+360))
 until [[ -s "$work/admin" ]] && node tools/da/derive.mjs "$work/route.json" "$work/source" --anchor >/dev/null 2>&1; do
@@ -115,7 +116,7 @@ stop_builder
 combined
 advance 3
 included 3
-jq -e '(.BlobVersionedHashes|length)>6' "$work/3.batch.json"
+jq -e '(.BlobVersionedHashes|length)==1' "$work/3.batch.json"
 stop_builder
 : > "$work/listen"
 "$bin" builder run --node "$node" --network "$work/source" --route "$work/route.json" --archive "$work/archive" --listen 127.0.0.1:0 --duration 2s > "$work/listen" &
@@ -126,6 +127,7 @@ jq --arg api "$api" '.Prepared=$api' "$cfg" > "$cfg.tmp"
 mv "$cfg.tmp" "$cfg"
 publisher
 included 4
+jq -e '(.BlobVersionedHashes|length)>6 and .Manifest.startHeight==4 and .Manifest.endHeight==4' "$work/4.batch.json"
 stop_publisher
 publisher
 advance 5

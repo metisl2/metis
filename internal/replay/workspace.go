@@ -16,6 +16,7 @@ import (
 
 	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/genesis"
+	"github.com/metisl2/metis/internal/replay/settled"
 	metisnode "github.com/metisl2/metis/node"
 	"github.com/metisl2/metis/storage"
 )
@@ -85,6 +86,46 @@ func (w *replayWorkspace) open(ctx context.Context, dir string, image *genesis.I
 		return errors.Join(consensus.ErrSafetyHalt, err)
 	}
 	return nil
+}
+
+// RestoreSource fills one native proof gap without replaying a suffix or
+// moving a finalized cursor. The original replay identity must be installed.
+func RestoreSource(ctx context.Context, image *genesis.Image, dir, history string, height uint64) (err error) {
+	proof, err := settled.ReadHistory(history, height)
+	if err != nil {
+		return err
+	}
+	if proof == nil {
+		return fmt.Errorf("restore source at H%d: %w", height, storage.ErrPublishedSourceMissing)
+	}
+	return withInstalledNode(ctx, image, dir, func(n *metisnode.Node) error { return n.RestoreHistoryCoverage(height, proof) })
+}
+
+// RestoreCandidate supplies only the signed record and execution witness.
+// The native UPDATE, when required, must already be authenticated locally.
+func RestoreCandidate(ctx context.Context, image *genesis.Image, dir, records string, height uint64) error {
+	b, err := settled.ReadNativePenalty(records, height)
+	if err != nil {
+		return err
+	}
+	return withInstalledNode(ctx, image, dir, func(n *metisnode.Node) error { return n.RestoreCandidate(ctx, height, b) })
+}
+
+func withInstalledNode(ctx context.Context, image *genesis.Image, dir string, apply func(*metisnode.Node) error) (err error) {
+	lock, err := lockDestination(dir)
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, lock.Close()) }()
+	if err := checkConflict(dir); err != nil {
+		return err
+	}
+	n, err := metisnode.OpenNodeContext(ctx, dir, image)
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, n.Close()) }()
+	return apply(n)
 }
 
 func lockDestination(dir string) (*flock.Flock, error) {

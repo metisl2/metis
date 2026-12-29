@@ -634,7 +634,7 @@ func TestSuccessiveCLOnlyRecoveryRounds(t *testing.T) {
 			if latest != 2 || r.Decision.DecisionWindowStart != expectedStart || r.Header.Kind != uint8(tc.kind) {
 				t.Fatalf("incorrect decision at round %d, window %d, kind %d", latest, r.Decision.DecisionWindowStart, r.Header.Kind)
 			}
-			unsigned, err := r.ReplayInputs()
+			unsigned, err := r.NativeReplay()
 			if err != nil {
 				t.Fatal(err)
 			}

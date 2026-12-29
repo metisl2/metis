@@ -109,12 +109,14 @@ Install Docker Compose, Go, Bash, curl, jq, OpenSSL, Node.js and pnpm. Run `make
 
 All local networks use `minimal` with Amsterdam and Gloas active at genesis. The [Compose configuration](../../tools/l1/compose.yaml) connects two execution peers and two Beacon peers. Each Beacon node uses its own execution engine. Both pairs sign and propose on one chain.
 
-| Loopback endpoints in `sources.json` | Execution | Beacon and validator | Regular keys |
-| --- | --- | --- | ---: |
-| `el0` and `bn0` | Geth v1.17.12 | Prysm v7.4.1-rc.0 | 64 |
-| `el1` and `bn1` | Reth v2.12.1 | Lighthouse v8.4.0-rc.2 | 64 |
+| Loopback endpoints in `sources.json` | Execution | Beacon and validator | Validator service | Regular keys |
+| --- | --- | --- | --- | ---: |
+| `el0` and `bn0` | Geth v1.17.12 | Prysm v7.4.1-rc.0 | `prysm-validator` | 64 |
+| `el1` and `bn1` | [Reth v2.12.1](https://blog.ethereum.org/2026/12/01/glamsterdam-hoodi-reschedule#client-releases) | [Lighthouse v9.0.0](https://github.com/sigp/lighthouse/releases/tag/v9.0.0) | `lighthouse-validator` | 64 |
 
-Use the ethPandaOps `prysm-beacon-chain` and `prysm-validator` images tagged `develop-minimal-7fc7f06`. Both embed the [Prysm release commit](https://github.com/OffchainLabs/prysm/releases/tag/v7.4.1-rc.0). The other client pins follow the [Hoodi client list](https://blog.ethereum.org/2026/12/01/glamsterdam-hoodi-reschedule#client-releases) with Geth fixed at v1.17.12. The script caches ethgen v0.0.3 in `.local/bin/ethgen`. It creates a 128-validator chain with three-second slots. The checkpoint, DA, settlement and bridge fixtures supply their own 64-validator genesis, normally split 32/32. The partition test gives 16 keys to Prysm and 48 to Lighthouse.
+Use the ethPandaOps `prysm-beacon-chain` and `prysm-validator` images tagged `develop-minimal-7fc7f06`. Both embed the [Prysm release commit](https://github.com/OffchainLabs/prysm/releases/tag/v7.4.1-rc.0). Compose uses the same Lighthouse image for `bn1`, `lighthouse-validator` and the initial Lighthouse key import.
+
+`tools/l1/up.sh` caches ethgen v0.0.3 in `.local/bin/ethgen`. It creates a 128-validator chain with three-second slots. The checkpoint, DA, settlement and bridge fixtures supply their own 64-validator genesis, normally split 32/32. The partition test gives 16 keys to Prysm and 48 to Lighthouse.
 
 The standalone `bash tools/l1/checkpoint-live.sh` and `bash tools/l1/window/run.sh` fixtures preallocate 1 test ETH to the [registrar](l1-deployment.md#local-ethereum-roles) at Genesis. Account 0 deploys the HistoryRegistry implementation and proxy. Account 2 pays for registration from its opening balance. The standalone check verifies the balance at block zero and exactly two deployer transactions.
 
@@ -134,9 +136,16 @@ node tools/l1/check-duties.mjs "$METIS_L1_DATA"
 docker compose -f tools/l1/compose.yaml down
 ```
 
+After `bn0` serves Beacon genesis, startup waits for `el0` to return its enode through `/geth/geth.ipc` before starting `el1` and `bn1`. It retries for up to 120 seconds with a five-second limit on each `geth attach`. If startup reports `Geth enode unavailable`, inspect `docker compose -f tools/l1/compose.yaml logs el0` for initialization or storage errors. Keep the original project and data when retrying.
+
 Startup compares the disjoint public keys in `validator-keys.json` with the genesis registry before enabling the validators. The wallets and their signing histories belong to separate clients. Preserve the data directory and the project volumes together. `capture.sh` waits for finality and verifies the same finalized Beacon root and executed parent on both pairs. It writes the authority, evidence and Metis commitments under `$METIS_L1_DATA/source`. `normal-live.sh` signs, exports and independently replays 100 NORMAL blocks. The duty check reports a common finalized root and positive proposal and rewarded vote counts for each group. The check excludes genesis and waits up to four epochs for both groups to have a finalized proposal and positive source and target rewards. The earliest sample ends at finalized slot 24.
 
-`docker compose -f tools/l1/compose.yaml down` stops this project's containers and preserves chain data. Run `bash tools/l1/up.sh` later to resume the same chain. On restart Prysm waits for Lighthouse to replay any blocks above its finalized state. Wait for both `/eth/v1/node/syncing` endpoints to report `is_syncing=false` and `is_optimistic=false`. A pause spanning a whole unsigned committee period can leave the original checkpoint without a valid path to new finality. To reverify exported records after stopping L1, use the history directory printed by the live test and a new database directory.
+To upgrade an existing dual-client network, pull `sigp/lighthouse:v9.0.0` before shutdown. Both validator services have new names. Stop the old containers using the previous checkout so they cannot keep signing. Keep the original Compose project, data directory and volumes.
+
+- For a standalone L1, run `docker compose -f tools/l1/compose.yaml down` before switching checkouts. Run `bash tools/l1/up.sh` with the same `COMPOSE_PROJECT_NAME` and `METIS_L1_DATA` after the switch.
+- For the bridge devnet, run `make bridge-devnet-down` before switching checkouts. Follow the [bridge restart procedure](bridge-executor.md#use-the-bridge-in-a-browser) to resume with `make bridge-devnet-up`.
+
+On restart Prysm waits for Lighthouse to replay any blocks above its finalized state. Wait for both `/eth/v1/node/syncing` endpoints to report `is_syncing=false` and `is_optimistic=false`. A pause spanning a whole unsigned committee period can leave the original checkpoint without a valid path to new finality. To reverify exported records after stopping L1, use the history directory printed by the live test and a new database directory.
 
 ```sh
 go run ./cmd/metis-node replay signed --network "$METIS_L1_DATA/source" --records "$HISTORY_DIR" --datadir build/live-replay --through "$(jq -er .H "$HISTORY_DIR/head.json")" --expected-head "$HISTORY_DIR/head.json"
@@ -161,7 +170,7 @@ An export contains its Authority, starting evidence and numbered intervals. If c
 
 Use `metis-node history l1 import FILE...` to append History JSON files in the supplied order. Set `--seed-source-anchor` when initializing an empty archive from the approved network. Both import and `verify` print the authenticated Tip. Every operation takes `--network` and `--l1-history-dir`.
 
-Test capture with `go run ./tools/devnet/l1-history` requires a positive `--count` and stops when the archive reaches that many intervals. `bash tools/l1/source-history.sh` seeds the capture tool with the supplied Genesis Anchor to produce two reproducible proof intervals. It publishes the capture directory once Go and Rust replay pass. Pass a nonexistent output path as the second argument to specify the destination. Run `make contracts-build && bash tools/replay/source.sh` offline to reverify the bundled signed history, source replacement and installation recovery. [M4 acceptance evidence](../plans/m4.md#embedded-l1-synchronization)
+Test capture with `go run ./tools/devnet/l1-history` requires a positive `--count` and stops when the archive reaches that many intervals. Install the pinned Rust test runner with `make bootstrap-nextest` if you skipped `make bootstrap`. Run `bash tools/l1/source-history.sh` to seed the capture tool with the supplied Genesis Anchor and produce two reproducible proof intervals. The script finds nextest in the repository’s `.local/bin` automatically. It publishes the capture directory and prints `Verified source history in …` once Go and Rust replay pass. Pass a nonexistent output path as the second argument to specify the destination. Run `make contracts-build && bash tools/replay/source.sh` offline to reverify the bundled signed history, source replacement and installation recovery. [M4 acceptance evidence](../plans/m4.md#embedded-l1-synchronization)
 
 ### Recover history from a registered checkpoint
 

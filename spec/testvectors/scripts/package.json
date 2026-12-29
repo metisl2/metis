@@ -1,6 +1,9 @@
 {
   "name": "@metisl2/testvectors",
   "private": true,
+  "scripts": {
+    "test": "node payload.mjs | cmp - ../payload.json"
+  },
   "devDependencies": {
     "@noble/ciphers": "2.4.0",
     "viem": "^2.58.8"

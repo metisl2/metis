@@ -10,8 +10,7 @@ final=$(jq -er .H "$work/head.json")
 "${replay[@]}" --datadir "$run/archive" --resume --through "$final" --expected-head "$work/head.json" >/dev/null
 anchor=${2:-enabled}
 if [[ $anchor == asset-minted ]]; then
-  METIS_SOLVENCY_ARCHIVE="$PWD/$run/archive" go test -count=1 -v ./rpc -run '^TestArchivedBridgeSolvency$' | tee "$run/solvency.log"
-  grep -q '^--- PASS: TestArchivedBridgeSolvency (' "$run/solvency.log"
+  METIS_SOLVENCY_ARCHIVE="$PWD/$run/archive" node tools/run-go-tests.mjs ./rpc TestArchivedBridgeSolvency | tee "$run/solvency.log"
 fi
 accepted=$(jq -er .acceptedID "$work/$anchor.accepted.json")
 cpid=$(jq -er .id "$work/window/settlement-next.json")
@@ -31,7 +30,7 @@ rg -q 'snapshot execution requests mismatch' "$run/rejection.txt"
 "$run/metis-node" snapshot --datadir "$run/full" import "${trust[@]}" "${full[@]}" "$run/bridge.json"
 if [[ $anchor == enabled ]]; then
   METIS_BRIDGE_RUN="$PWD/$work" METIS_INDEX_ARCHIVE="$PWD/$run/archive" METIS_INDEX_SNAPSHOT="$PWD/$run/full" \
-    go test -count=1 -v ./executor/indexer -run '^TestInstalledBridgeArchive$'
+    node tools/run-go-tests.mjs ./executor/indexer TestInstalledBridgeArchive
 fi
-METIS_BRIDGE_ANCHOR="$anchor" METIS_BRIDGE_RUN="$PWD/$work" METIS_BRIDGE_SNAPSHOT="$PWD/$run/full" go test -count=1 -v ./rpc -run '^TestBridgeSnapshotContinuation$' | tee "$run/continuation.log"
-grep -q '^--- PASS: TestBridgeSnapshotContinuation (' "$run/continuation.log"
+METIS_BRIDGE_ANCHOR="$anchor" METIS_BRIDGE_RUN="$PWD/$work" METIS_BRIDGE_SNAPSHOT="$PWD/$run/full" \
+  node tools/run-go-tests.mjs ./rpc TestBridgeSnapshotContinuation | tee "$run/continuation.log"

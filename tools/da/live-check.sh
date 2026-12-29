@@ -9,7 +9,7 @@ export COMPOSE_PROJECT_NAME="metis-da-$(basename "$work" | tr '[:upper:].' '[:lo
 server=
 observer=
 cleanup(){
-  if [[ -n "$observer" ]]; then kill "$observer" 2>/dev/null || true; wait "$observer" || true; fi
+  if [[ -n "$observer" ]]; then stop_reader || true; fi
   if [[ -n "$server" ]]; then kill "$server" 2>/dev/null || true; wait "$server" 2>/dev/null || true; fi
   docker compose -p "$COMPOSE_PROJECT_NAME" -f tools/l1/compose.yaml --profile da down --volumes
 }
@@ -30,7 +30,7 @@ bash tools/l1/capture.sh "$work"
 node tools/da/deploy-local.mjs "$work"
 mkdir "$work/history"
 METIS_L1_SOURCES="$PWD/$work/sources.json" METIS_GENESIS_SOURCE_DIR="$PWD/$work/source" \
-  METIS_MIXED_HISTORY="$PWD/$work/history" go test -count=1 -run '^TestMixedHistory$' ./node
+  METIS_GROUPED_HISTORY="$PWD/$work/history" node tools/run-go-tests.mjs ./node TestGroupedHistory
 go run ./cmd/metis-node replay signed --network "$work/source" --datadir "$work/producer" --records "$work/history" --through 5 > "$work/head.json"
 source tools/da/archive-fixture.sh "$work"
 export METIS_DA_BIN="$PWD/$work/metis-da"
@@ -43,8 +43,8 @@ until node tools/da/derive.mjs "$work/route.json" "$work/source" --anchor >/dev/
   sleep 2
 done
 "${prepare[@]}" --through 2 > "$work/first.json"
-# Freeze H3 on its own so this gate exercises a partially published nine-Blob Batch.
-"${prepare[@]}" --through 3 --none > "$work/tail.jsonl"
+# Freeze the H3–H4 NORMAL range so this gate exercises a partially published nine-Blob Batch.
+"${prepare[@]}" --through 4 --none > "$work/tail.jsonl"
 "${prepare[@]}" --through 5 --none >> "$work/tail.jsonl"
 "$METIS_DA_BIN" archive serve --archive "$work/archive" --listen 127.0.0.1:0 > "$work/listen" &
 server=$!
@@ -59,14 +59,16 @@ go test -c -o "$reader/observer.test" ./internal/noderun
 start_reader(){
   rm -f "$reader/stop" "$reader/ready.json"
   (cd internal/noderun && exec env -u AWS_ACCESS_KEY_ID -u AWS_SECRET_ACCESS_KEY -u METIS_DA_ARCHIVE_CONFIG \
-    METIS_DA_OBSERVER="$reader" METIS_DA_RESTART="${1:-}" "$reader/observer.test" -test.timeout=45m -test.run '^TestDAFinalizedObserver$' -test.v) &
+    METIS_DA_OBSERVER="$reader" METIS_DA_RESTART="${1:-}" \
+    node ../../tools/run-go-tests.mjs TestDAFinalizedObserver -- "$reader/observer.test" -test.timeout=45m) &
   observer=$!
   until [[ -s "$reader/ready.json" ]]; do kill -0 "$observer"; sleep 0.2; done
 }
 stop_reader(){
+  local pid=$observer
   touch "$reader/stop"
-  wait "$observer"
   observer=
+  wait "$pid"
 }
 start_reader
 node tools/da/check-finalized.mjs "$work" 1
@@ -108,7 +110,6 @@ start_reader offline
 node tools/da/check-finalized.mjs "$work" 6
 stop_reader
 jq -se 'map(.stage)==[1,2,3,4,5,6]' "$work"/da-stage-{1..6}.json >/dev/null
-echo 'DA finalized stages 1-6 passed'
 "${archive_compose[@]}" start da-archive
 # Docker may assign a different host port when the archive restarts.
 unset METIS_DA_ARCHIVE_CONFIG

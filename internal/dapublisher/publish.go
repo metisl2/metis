@@ -22,8 +22,8 @@ import (
 	"github.com/metisl2/metis/da"
 	"github.com/metisl2/metis/internal/dastore"
 	"github.com/metisl2/metis/internal/jsonfile"
-	"github.com/metisl2/metis/internal/l1sync"
 	preparedapi "github.com/metisl2/metis/internal/prepared"
+	"github.com/metisl2/metis/internal/publication"
 )
 
 func readPreparedManifest(ctx context.Context, base preparedapi.Source, id common.Hash, index uint32, network common.Hash) (da.Prepared, error) {
@@ -308,7 +308,7 @@ func (a publicationReader) resumeSearch(ctx context.Context, o *publicationObser
 			return nil, err
 		}
 	}
-	o.Search = &carrierSearch{AnchorHeight: height, AnchorHash: head.Hash(), Next: height, Window: l1sync.LogWindow}
+	o.Search = &carrierSearch{AnchorHeight: height, AnchorHash: head.Hash(), Next: height, Window: publication.LogWindow}
 	return o.Search, nil
 }
 
@@ -326,7 +326,7 @@ func (a publicationReader) searchRegistration(ctx context.Context, o *publicatio
 		query.FromBlock, query.ToBlock = new(big.Int).SetUint64(first), new(big.Int).SetUint64(last)
 		logs, err := a.client.FilterLogs(ctx, query)
 		if err != nil {
-			if first < last && l1sync.LogQueryTooLarge(err) {
+			if first < last && publication.LogQueryTooLarge(err) {
 				s.Window = (last - first + 1) / 2
 				s.NextLog = 0
 				continue

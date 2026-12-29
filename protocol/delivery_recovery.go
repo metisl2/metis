@@ -1,6 +1,7 @@
 package protocol
 
 import (
+	"bytes"
 	"errors"
 
 	dynssz "github.com/pk910/dynamic-ssz"
@@ -10,6 +11,15 @@ import (
 type DeliveryRecovery struct {
 	RecoveryRound uint64
 	Notice        *SignedRecoveryNotice
+}
+
+func (d DeliveryRecovery) Clone() DeliveryRecovery {
+	if d.Notice != nil {
+		notice := *d.Notice
+		notice.OriginalHeightValidatorSignature = bytes.Clone(notice.OriginalHeightValidatorSignature)
+		d.Notice = &notice
+	}
+	return d
 }
 
 type deliveryEvidence = dynssz.Union[struct {

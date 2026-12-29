@@ -942,7 +942,7 @@ fn verify_receipts(data: &Value, header: &[&[u8]], record: &ReplayRecord, status
             decode_exact(rlp_list(&raw[1..])[0]).unwrap()
         })
         .collect();
-    let input = Input::from_ssz_bytes(&record.original_input).unwrap();
+    let input = Input::from_ssz_bytes(record.original()).unwrap();
     assert_eq!(input.transactions.len(), receipts.len());
     assert_eq!(actual, statuses);
 }
@@ -1150,7 +1150,7 @@ fn exhausted_sequencer_index() {
     let items = metis_protocol::hub::decode_prefix(&prefix[1..]).unwrap();
     let effects = state
         .apply(
-            &record.replay_inputs(),
+            record.native(),
             Some(&record.key_reveal_witnesses),
             &items,
             hub,
@@ -1256,6 +1256,16 @@ fn request_histories() {
         ("TestBatchedSequencerGrowth", 13),
         ("TestWeightedWinnerGovernance", 9),
         ("TestIdentityUpdateLimit", 5),
+        ("TestInvalidTransactionA", 1),
+        ("TestInvalidTransactionB", 1),
+        ("TestInvalidTransactionC", 1),
+        ("TestInvalidTransactionD", 1),
+        ("TestInvalidTransactionPrefix", 2),
+        ("TestInvalidTransactionFunding", 2),
+        ("TestInvalidTransactionSettlement", 4),
+        ("TestInvalidTransactionAncestor", 4),
+        ("TestInvalidTransactionReveal", 3),
+        ("TestInvalidTransactionFIFO", 7),
         ("TestEmptyRegistration", 3),
         ("TestJailExpiryOpen", 5),
         ("TestCreationMinBond", 3),
@@ -1427,7 +1437,7 @@ fn request_histories() {
                         .all(|m| !m.recoverable(model.min) || m.jail > open_time)
                 );
                 assert_eq!(r.header.kind, 1);
-                let input = Input::from_ssz_bytes(&r.original_input).unwrap();
+                let input = Input::from_ssz_bytes(r.original()).unwrap();
                 match (name, h) {
                     ("cold" | "reentry", 2) => {
                         assert_eq!(input.transactions.len(), 3)
@@ -1441,13 +1451,13 @@ fn request_histories() {
                     ("expiry-self", 8) | ("withdrawals-expiry-self", 10) => {
                         assert_eq!(input.transactions.len(), 48)
                     }
-                    _ => assert_eq!(&r.original_input[..], &[8, 0, 0, 0, 8, 0, 0, 0]),
+                    _ => assert_eq!(r.original(), &[8, 0, 0, 0, 8, 0, 0, 0]),
                 }
                 assert_eq!(
                     v.payload,
                     payload_commitment(
                         Hash(r.body.context.tree_hash_root().0),
-                        ObjectDescriptor::new(1, 1, &r.original_input),
+                        ObjectDescriptor::new(1, 1, r.original()),
                         &[]
                     )
                     .0
@@ -1488,7 +1498,7 @@ fn request_histories() {
                     let retired =
                         metis_protocol::normal::Signature::new(bytes(&data["RetiredBidSignature"]))
                             .unwrap();
-                    let (bid, sig) = (&r.replay.body.auction().unwrap().bid, &mut r.signatures[0]);
+                    let bid = &r.body.auction().unwrap().bid;
                     assert_eq!(bid.sequencer_index, 0);
                     signature(
                         b"METIS_BID_SIGN",
@@ -1496,7 +1506,7 @@ fn request_histories() {
                         &retired,
                         &bytes(&manifest["Sequencers"][0]["Key"]),
                     );
-                    let original = std::mem::replace(sig, retired);
+                    let original = std::mem::replace(&mut r.signatures[0], retired);
                     assert_eq!(verify_winner(&r, bidder_key), Err("wrong Bid signer"));
                     r.signatures[0] = original;
                     let retired = bytes(&data["RetiredResultSignature"]);
@@ -1514,12 +1524,20 @@ fn request_histories() {
                     ));
                 }
                 if name == "TestMaximumRecoveryRecords" && h == 6 {
-                    r.body.auction_mut().unwrap().descriptor.original_length += 1;
+                    let mut edited = metis_protocol::normal::ReplayFields {
+                        header: r.header.clone(),
+                        body: r.body.clone(),
+                    };
+                    edited
+                        .body
+                        .auction_mut()
+                        .unwrap()
+                        .descriptor
+                        .original_length += 1;
                     assert_eq!(
-                        verify_winner(&r, bidder_key),
+                        super::verify_winner_fields(&edited, &r.signatures[0], bidder_key),
                         Err("invalid candidate descriptor length")
                     );
-                    r.body.auction_mut().unwrap().descriptor.original_length -= 1;
                 }
                 verify_winner(&r, bidder_key).unwrap();
                 signature(
@@ -1549,14 +1567,14 @@ fn request_histories() {
             match r.header.kind {
                 1 => {
                     assert_eq!(
-                        Input::from_ssz_bytes(&r.original_input)
+                        Input::from_ssz_bytes(r.original())
                             .unwrap()
                             .as_ssz_bytes()
                             .as_slice(),
-                        &r.original_input[..]
+                        r.original()
                     );
                     if let Some(a) = r.body.auction() {
-                        assert_eq!(a.descriptor, ObjectDescriptor::new(1, 1, &r.original_input));
+                        assert_eq!(a.descriptor, ObjectDescriptor::new(1, 1, r.original()));
                         let m = &mut model.entities[a.bid.sequencer_index as usize];
                         m.bid_balance -= a.bid.amount;
                         assert_eq!(rlp_bytes(header[2]), m.beneficiary);
@@ -1585,7 +1603,7 @@ fn request_histories() {
                             true
                         }
                     });
-                    let key_input = Input::from_ssz_bytes(&r.original_input).unwrap();
+                    let key_input = Input::from_ssz_bytes(r.original()).unwrap();
                     let reveals = &r.key_reveal_witnesses;
                     assert!(
                         key_input
@@ -1699,7 +1717,7 @@ fn request_histories() {
             if name == "TestInvalidKeyReveal" && h == 2 {
                 assert_eq!((r.header.kind, r.body.predicate()), (1, 0));
                 assert!(
-                    Input::from_ssz_bytes(&r.original_input)
+                    Input::from_ssz_bytes(r.original())
                         .unwrap()
                         .key_reveals
                         .is_empty()
@@ -1717,12 +1735,12 @@ fn request_histories() {
                     ),
                     (3, 3, 1)
                 );
-                assert_eq!(r.original_input.len(), 1 << 20);
+                assert_eq!(r.original().len(), 1 << 20);
                 assert_eq!(
                     r.body.auction().unwrap().descriptor,
-                    ObjectDescriptor::new(1, 1, &r.original_input)
+                    ObjectDescriptor::new(1, 1, r.original())
                 );
-                let input = Input::from_ssz_bytes(&r.original_input).unwrap();
+                let input = Input::from_ssz_bytes(r.original()).unwrap();
                 assert_eq!(input.key_reveals.len(), 16);
                 assert_eq!(model.pending.len(), 16);
                 for (i, (reference, reveal)) in input
@@ -1779,10 +1797,10 @@ fn request_histories() {
                     ),
                     (3, 3, 0)
                 );
-                let input = Input::from_ssz_bytes(&r.original_input).unwrap();
+                let input = Input::from_ssz_bytes(r.original()).unwrap();
                 let original =
                     ReplayRecord::from_ssz_bytes(&bytes(&steps[i - 1]["Record"])).unwrap();
-                let installed = Input::from_ssz_bytes(&original.original_input).unwrap();
+                let installed = Input::from_ssz_bytes(original.original()).unwrap();
                 assert_eq!(
                     input.key_reveals.as_ssz_bytes(),
                     installed.key_reveals.as_ssz_bytes()
@@ -1801,7 +1819,7 @@ fn request_histories() {
                         assert_eq!(model.pending.len(), 2);
                     }
                     2 => {
-                        let input = Input::from_ssz_bytes(&r.original_input).unwrap();
+                        let input = Input::from_ssz_bytes(r.original()).unwrap();
                         assert_eq!(
                             input
                                 .key_reveals
@@ -1830,8 +1848,8 @@ fn request_histories() {
                     3 => {
                         let original =
                             ReplayRecord::from_ssz_bytes(&bytes(&steps[i - 1]["Record"])).unwrap();
-                        let rejected = Input::from_ssz_bytes(&r.original_input).unwrap();
-                        let previous = Input::from_ssz_bytes(&original.original_input).unwrap();
+                        let rejected = Input::from_ssz_bytes(r.original()).unwrap();
+                        let previous = Input::from_ssz_bytes(original.original()).unwrap();
                         assert_eq!(&rejected.key_reveals[..], &previous.key_reveals[1..]);
                         assert_eq!(
                             (
@@ -1852,13 +1870,13 @@ fn request_histories() {
                 && (qualification_kind == Some(3) || name == "TestSlashAndRestore")
             {
                 assert_eq!(r.body.predicate(), 1);
-                assert_eq!(&r.original_input[..], &[0xff]);
+                assert_eq!(r.original(), &[0xff]);
                 assert_eq!(
                     r.body.auction().unwrap().descriptor,
-                    ObjectDescriptor::new(1, 1, &r.original_input)
+                    ObjectDescriptor::new(1, 1, r.original())
                 );
                 assert_eq!(
-                    Input::from_ssz_bytes(&r.original_input).unwrap_err(),
+                    Input::from_ssz_bytes(r.original()).unwrap_err(),
                     ssz::DecodeError::InvalidLengthPrefix {
                         len: 1,
                         expected: 4
@@ -1872,7 +1890,7 @@ fn request_histories() {
                     .iter()
                     .map(|root| bytes(root).try_into().unwrap())
                     .collect();
-                assert_eq!(r.replay_inputs().auth_roots().unwrap(), expected);
+                assert_eq!(r.public().auth_roots().unwrap(), expected);
             }
             let recovery_case = match name {
                 "TestMaximumRecoveryNormal" => 3,
@@ -1896,11 +1914,7 @@ fn request_histories() {
                     _ => (3, 1059946, 1048576),
                 };
                 assert_eq!(
-                    (
-                        r.header.kind,
-                        r.as_ssz_bytes().len(),
-                        r.original_input.len()
-                    ),
+                    (r.header.kind, r.as_ssz_bytes().len(), r.original().len()),
                     (kind, size, payload)
                 );
                 assert!(
@@ -1915,13 +1929,13 @@ fn request_histories() {
             if (name == "TestMaximumEvidenceRecord" && h == 4) || recovery_case == 6 {
                 assert_eq!(r.header.kind, 3);
                 assert_eq!(r.body.predicate(), 1);
-                assert_eq!(r.original_input.len(), 1 << 20);
+                assert_eq!(r.original().len(), 1 << 20);
                 assert_eq!(
                     r.body.auction().unwrap().descriptor,
-                    ObjectDescriptor::new(1, 1, &r.original_input)
+                    ObjectDescriptor::new(1, 1, r.original())
                 );
                 assert_eq!(
-                    Input::from_ssz_bytes(&r.original_input).unwrap_err(),
+                    Input::from_ssz_bytes(r.original()).unwrap_err(),
                     ssz::DecodeError::OffsetOutOfBounds(u32::MAX as usize)
                 );
             }
@@ -2045,7 +2059,7 @@ fn request_histories() {
                 assert_eq!(r.header.kind, expected_kind);
                 match expected_kind {
                     2 => {
-                        assert!(r.original_input.is_empty());
+                        assert!(r.original().is_empty());
                         assert!(
                             r.header.time >= r.body.auction().unwrap().selection.reveal_deadline
                         );
@@ -2183,7 +2197,7 @@ fn request_histories() {
                             [2, 1, 2, 1, 5, 5]
                         );
                         let bal = verified_access_list(data, &header);
-                        let tx_count = Input::from_ssz_bytes(&r.original_input)
+                        let tx_count = Input::from_ssz_bytes(r.original())
                             .unwrap()
                             .transactions
                             .len() as u64;

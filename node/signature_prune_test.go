@@ -7,14 +7,18 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/crypto"
 
 	"github.com/metisl2/metis/da"
+	"github.com/metisl2/metis/internal/jsonfile"
+	"github.com/metisl2/metis/internal/publication"
 	"github.com/metisl2/metis/internal/testgenesis"
 	"github.com/metisl2/metis/internal/testkeys"
+	"github.com/metisl2/metis/internal/testsettlement"
 	"github.com/metisl2/metis/l1source"
 	"github.com/metisl2/metis/protocol"
 	"github.com/metisl2/metis/state"
@@ -36,7 +40,7 @@ func TestFinalizedSignaturePrune(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	m, _, err := da.BuildBatch([][]byte{raw}, n.image.Schedule)
+	m, _, err := da.BuildBatch([][]byte{raw}, n.image.Schedule, n.image.GenesisAnchorRoot(), n.SourceInput)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -56,7 +60,20 @@ func TestFinalizedSignaturePrune(t *testing.T) {
 		t.Fatal(err)
 	}
 	f := protocol.FinalizedRange{Head: head.BlockAnchor(), ID: common.Hash{1}, BatchCommitment: id, RegisteredID: common.Hash{2}, Outbox: &box}
-	coverage, err := da.VerifyRecoveryPair([]da.RecoveryArchive{{FailureDomain: "east", Root: t.TempDir()}, {FailureDomain: "west", Root: t.TempDir()}}, f, func(da.RecoveryArchive) (da.SettledManifests, error) { return da.SettledManifests{m}, nil })
+	withdrawn := errors.New("west withdrew historical approval")
+	var revoke bool
+	restore := func(archive da.RecoveryArchive) (da.ArchiveRecovery, error) {
+		return da.ArchiveRecovery{Manifests: da.SettledManifests{m}, CheckPolicy: func(accepted common.Hash) error {
+			if accepted != f.ID {
+				t.Fatal("wrong approval endpoint", accepted)
+			}
+			if revoke && archive.FailureDomain == "west" {
+				return withdrawn
+			}
+			return nil
+		}}, nil
+	}
+	coverage, err := da.VerifyRecoveryPair([]da.RecoveryArchive{{FailureDomain: "east", Root: t.TempDir()}, {FailureDomain: "west", Root: t.TempDir()}}, f, restore)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -79,7 +96,7 @@ func TestFinalizedSignaturePrune(t *testing.T) {
 	export := func() []byte {
 		t.Helper()
 		view := n.History()
-		input, err := view.Records().InstalledReplay(head.H)
+		input, err := view.Records().InstalledNativeReplay(head.H)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -116,6 +133,11 @@ func TestFinalizedSignaturePrune(t *testing.T) {
 	if err := n.ReconcileSigningBatch(signer, coverage, 3, true); err == nil {
 		t.Fatal("retired within local window")
 	}
+	revoke = true
+	if err := n.ReconcileSigningBatch(signer, coverage, 2, true); !errors.Is(err, withdrawn) || signer.RetiredThrough() != 0 {
+		t.Fatal("withdrawn approval allowed signer retirement", err)
+	}
+	revoke = false
 	if err := n.ReconcileSigningBatch(signer, coverage, 2, true); err != nil {
 		t.Fatal(err)
 	}
@@ -132,6 +154,22 @@ func TestFinalizedSignaturePrune(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	n.afterSync = func(stage string) {
+		if stage == "signature-prune-staged" {
+			revoke = true
+		}
+	}
+	if err := n.PruneSignatureBatch(t.Context(), coverage, 2); !errors.Is(err, withdrawn) {
+		t.Fatal("approval changed after staging", err)
+	}
+	if p, err := n.SignatureProgress(); err != nil || p != (SignatureProgress{}) {
+		t.Fatal("rejected prune advanced", p, err)
+	}
+	if signed, err := records.InstalledRecord(1); err != nil || !bytes.Equal(raw, signed) {
+		t.Fatal("rejected prune lost signature", err)
+	}
+	n.afterSync = nil
+	revoke = false
 	if err := n.PruneSignatureBatch(t.Context(), coverage, 2); err != nil {
 		t.Fatal(err)
 	}
@@ -161,7 +199,7 @@ func TestFinalizedSignaturePrune(t *testing.T) {
 		if err != nil {
 			t.Fatal("signer lost authenticated inputs", err)
 		}
-		if got, err := protocol.MarshalSSZ(&replay); err != nil || !bytes.Equal(got, wantReplay) {
+		if got, err := replay.MarshalSSZ(); err != nil || !bytes.Equal(got, wantReplay) {
 			t.Fatal("changed authenticated replay at pruned height", err)
 		}
 		if !bytes.Equal(export(), wantRow) {
@@ -211,7 +249,7 @@ func TestSignaturePruneCrash(t *testing.T) {
 			}
 			raws = append(raws, raw)
 		}
-		m, _, err := da.BuildBatch(raws, n.image.Schedule)
+		m, _, err := da.BuildBatch(raws, n.image.Schedule, n.image.GenesisAnchorRoot(), n.SourceInput)
 		if err != nil {
 			return da.RecoveryCoverage{}, err
 		}
@@ -235,7 +273,7 @@ func TestSignaturePruneCrash(t *testing.T) {
 		if err := n.InstallFinalizedRange(t.Context(), da.SettledManifests{m}, nil); err != nil {
 			return da.RecoveryCoverage{}, err
 		}
-		return da.VerifyRecoveryPair([]da.RecoveryArchive{{FailureDomain: "a", Root: src}, {FailureDomain: "b", Root: n.cl.Path()}}, f, func(da.RecoveryArchive) (da.SettledManifests, error) { return da.SettledManifests{m}, nil })
+		return da.VerifyRecoveryPair([]da.RecoveryArchive{{FailureDomain: "a", Root: src}, {FailureDomain: "b", Root: n.cl.Path()}}, f, testsettlement.FixedRecovery(m))
 	}
 	if dir != "" {
 		n, err := OpenNode(dir, img)
@@ -300,6 +338,9 @@ func TestSignaturePruneCrash(t *testing.T) {
 				if _, err := n.signingReplay(h); err != nil {
 					t.Fatal("lost installed authentication", err)
 				}
+				if history, err := storage.ReadArchiveSource(n.cl, h); err != nil || len(history) == 0 {
+					t.Fatalf("lost native UPDATE proof at H%d: %v", h, err)
+				}
 			}
 			if p.Through == 0 {
 				coverage, err := setup(n)
@@ -322,7 +363,7 @@ func checkPrunedKeyRevealPenalty(t *testing.T, n *Node, steps []requestStep, ref
 	for i := range steps {
 		records[i] = steps[i].Record
 	}
-	m, _, err := da.BuildBatch(records, n.image.Schedule)
+	m, _, err := da.BuildBatch(records, n.image.Schedule, n.image.GenesisAnchorRoot(), n.SourceInput)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -343,7 +384,7 @@ func checkPrunedKeyRevealPenalty(t *testing.T, n *Node, steps []requestStep, ref
 	if err := n.InstallFinalizedRange(t.Context(), da.SettledManifests{m}, nil); err != nil {
 		t.Fatal(err)
 	}
-	c, err := da.VerifyRecoveryPair([]da.RecoveryArchive{{FailureDomain: "a", Root: t.TempDir()}, {FailureDomain: "b", Root: t.TempDir()}}, f, func(da.RecoveryArchive) (da.SettledManifests, error) { return da.SettledManifests{m}, nil })
+	c, err := da.VerifyRecoveryPair([]da.RecoveryArchive{{FailureDomain: "a", Root: t.TempDir()}, {FailureDomain: "b", Root: t.TempDir()}}, f, testsettlement.FixedRecovery(m))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -380,7 +421,7 @@ func checkPrunedKeyRevealPenalty(t *testing.T, n *Node, steps []requestStep, ref
 			}
 			var opening []byte
 			load := func(h uint64) (EvidenceHeight, error) {
-				r, err := n.Records().InstalledReplay(h)
+				r, err := n.Records().InstalledNativeReplay(h)
 				if err != nil {
 					return EvidenceHeight{}, err
 				}
@@ -449,4 +490,203 @@ func checkPrunedKeyRevealPenalty(t *testing.T, n *Node, steps []requestStep, ref
 	if err != nil || replay.Head() != head || replay.native.Custody != wantCustody {
 		t.Fatal("pruned penalty replay differs", err)
 	}
+}
+
+// Covering already installed records does not authenticate the earlier
+// offline installation for a signer's independent journal.
+func TestOfflineSignaturePrune(t *testing.T) {
+	t.Parallel()
+	src := archivedSourceDirectory(t)
+	checkOfflineSignaturePrune(t, src, src, "")
+}
+
+func TestBoundOfflineSignaturePrune(t *testing.T) {
+	fixture := os.Getenv("METIS_RETENTION_FIXTURE")
+	if fixture == "" {
+		t.Skip("requires the archived two-range settlement fixture")
+	}
+	checkOfflineSignaturePrune(t, filepath.Join(fixture, "source"), filepath.Join(fixture, "history"), fixture)
+}
+
+func checkOfflineSignaturePrune(t *testing.T, network, src, fixture string) {
+	t.Helper()
+	img := testgenesis.ApprovedFrom(t, network)
+	path := t.TempDir()
+	n := installed(t, path, img)
+	defer func() {
+		if n != nil {
+			_ = n.Close()
+		}
+	}()
+	var records [][]byte
+	for h := 1; h <= 2; h++ {
+		raw, err := os.ReadFile(filepath.Join(src, fmt.Sprintf("%d.ssz", h)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		records = append(records, raw)
+	}
+	signed, err := protocol.DecodeRecord(records[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	replay, err := signed.NativeReplay()
+	if err != nil {
+		t.Fatal(err)
+	}
+	history, err := jsonfile.Read[l1source.History](filepath.Join(src, "1.history.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := n.StageReplayHistory(&history, new(replay.Public())); err != nil {
+		t.Fatal(err)
+	}
+	if err := n.ApplyAcceptedReplay(t.Context(), &replay); err != nil {
+		t.Fatal(err)
+	}
+	if err := n.ReplayDirectory(t.Context(), src, 3, nil); err != nil {
+		t.Fatal(err)
+	}
+	var settled da.SettledManifests
+	var first publication.Settlement
+	if fixture == "" {
+		m, _, err := da.BuildBatch(records, img.Schedule, n.image.GenesisAnchorRoot(), n.SourceInput)
+		if err != nil {
+			t.Fatal(err)
+		}
+		settled = da.SettledManifests{m}
+	} else {
+		tail, err := jsonfile.Read[publication.Settlement](filepath.Join(fixture, "next.verified-publication.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		pubs, err := publication.VerifyFinalized(t.Context(), img, filepath.Join(fixture, "route.json"), filepath.Join(fixture, "publication-evidence-next"), 5, tail.AcceptedID, publication.ExactEndpoint)
+		if err != nil || len(pubs) != 2 || pubs[0].Accepted.H != 2 {
+			t.Fatal("expected a finalized H2 prefix", err)
+		}
+		first = pubs[0]
+		for _, batch := range first.Batches {
+			settled = append(settled, batch.Manifest)
+		}
+	}
+	id, err := settled.ID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	head, err := n.Records().InstalledHeadAt(2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	box, err := n.InstalledOutbox(head)
+	if err != nil {
+		t.Fatal(err)
+	}
+	final := protocol.FinalizedRange{Head: head.BlockAnchor(), ID: common.Hash{1}, BatchCommitment: id, RegisteredID: common.Hash{2}, Outbox: &box}
+	instance := common.Hash{3}
+	if fixture != "" {
+		deployment, facts := testsettlement.ArchiveFacts(t, fixture, []publication.Settlement{first})
+		instance, final = deployment, facts[0]
+		evidence, err := first.FinalizedEvidence()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := n.BindRecoveredRange(t.Context(), evidence, final.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := n.PublishSettlement(protocol.SettlementFacts{Network: img.NetworkInstanceID(), Genesis: img.Commitments.GenesisBlockID, Instance: instance, Finalized: new(head.BlockAnchor()), FinalizedID: final.ID, FinalizedRecords: []protocol.FinalizedRange{final}}); err != nil {
+		t.Fatal(err)
+	}
+	attach, err := n.PrepareFinalizedHistory(t.Context(), settled)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := attach(); err != nil {
+		t.Fatal(err)
+	}
+	coverage, err := da.VerifyRecoveryPair([]da.RecoveryArchive{{FailureDomain: "east", Root: t.TempDir()}, {FailureDomain: "west", Root: t.TempDir()}}, final, testsettlement.FixedRecovery(settled...))
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, err := crypto.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer, err := testkeys.Open(t.TempDir(), key, l1source.ArchivedFacts{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = signer.Close() }()
+	rejectPrune := func() {
+		t.Helper()
+		if err := n.PruneSignatureBatch(t.Context(), coverage, 1); err == nil || n.Halted() {
+			t.Fatal("missing or damaged recovery reference allowed pruning or caused a halt", err)
+		}
+		if p, err := n.SignatureProgress(); err != nil || p.Through != 0 {
+			t.Fatal("rejected replacement advanced signature progress", p, err)
+		}
+		if _, err := n.Records().InstalledRecord(2); err != nil {
+			t.Fatal("rejected replacement released the online suffix", err)
+		}
+	}
+	if fixture == "" {
+		if _, err := n.authenticatedReplay(1); err == nil || !strings.Contains(err.Error(), "unsigned replay missing finalized publication") {
+			t.Fatal("bare replay marker passed offline authentication", err)
+		}
+		rejectPrune()
+		return
+	}
+	check := func() {
+		t.Helper()
+		if got, err := n.authenticatedReplay(1); err != nil || !got.Equal(replay.Public()) {
+			t.Fatal("lost offline replay", err)
+		}
+		if _, err := n.signingReplay(2); err != nil {
+			t.Fatal("lost online authentication of native suffix", err)
+		}
+		if err := n.CheckSigningHistory(signer); err == nil || n.Halted() {
+			t.Fatal("offline prefix authorized signing or caused a conflict", err)
+		}
+		if has, err := n.cl.Has(storage.FinalizedReplayKey(1)); err != nil || has {
+			t.Fatal("wrote online authority for offline prefix", err)
+		}
+		for h := uint64(1); h <= 2; h++ {
+			if raw, err := storage.ReadArchiveSource(n.cl, h); err != nil || len(raw) == 0 {
+				t.Fatalf("lost History at H%d: %v", h, err)
+			}
+		}
+	}
+	check()
+	// An offline height without a signature Sidecar is still part of the
+	// atomic replacement. The native History cannot mask a damaged active
+	// recovery reference, even when the installed record itself is intact.
+	link, err := n.cl.Get(recoveredHeightKey(1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := n.cl.Put(recoveredHeightKey(1), id[:]); err != nil {
+		t.Fatal(err)
+	}
+	rejectPrune()
+	if err := n.cl.Put(recoveredHeightKey(1), link); err != nil {
+		t.Fatal(err)
+	}
+	if err := n.PruneSignatureBatch(t.Context(), coverage, 1); err != nil {
+		t.Fatal(err)
+	}
+	if p, err := n.SignatureProgress(); err != nil || p.Through != 2 || p.RemovedSidecars != 1 {
+		t.Fatal("incorrect mixed pruning", p, err)
+	}
+	check()
+	if err := n.Close(); err != nil {
+		t.Fatal(err)
+	}
+	n, err = OpenNode(path, img)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check()
+	t.Run("late notice after Accepted recovery", func(t *testing.T) {
+		checkRecoveredAuctionNotice(t, n, signed)
+	})
 }

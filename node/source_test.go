@@ -22,6 +22,7 @@ import (
 	"github.com/ethereum/go-ethereum/core/vm"
 	"github.com/ethereum/go-ethereum/core/vm/runtime"
 	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/ethereum/go-ethereum/ethdb/pebble"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 
 	"github.com/metisl2/metis/consensus"
@@ -128,18 +129,8 @@ func stageSourceFixture(t *testing.T, n, replica *Node, h *l1source.History) {
 	}
 }
 
-func TestAuthenticatedFinalityHalt(t *testing.T) {
-	raw, err := os.ReadFile("../spec/testvectors/committee-transition.json")
-	if err != nil {
-		t.Fatal(err)
-	}
-	var e struct {
-		l1source.Evidence
-		ConflictingFinality json.RawMessage
-	}
-	if err = json.Unmarshal(raw, &e); err != nil {
-		t.Fatal(err)
-	}
+func committeeImage(t *testing.T, raw []byte) *genesis.Image {
+	t.Helper()
 	var a map[string]json.RawMessage
 	data, err := os.ReadFile("../spec/genesis/authority.json")
 	if err != nil {
@@ -174,10 +165,91 @@ func TestAuthenticatedFinalityHalt(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	return img
+}
+
+func TestAuthenticatedFinalityHalt(t *testing.T) {
+	raw, err := os.ReadFile("../spec/testvectors/committee-transition.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var e struct {
+		l1source.Evidence
+		ConflictingFinality json.RawMessage
+	}
+	if err = json.Unmarshal(raw, &e); err != nil {
+		t.Fatal(err)
+	}
+	img := committeeImage(t, raw)
+	dir := t.TempDir()
 	n := installed(t, dir, img)
 	if err = json.Unmarshal(e.ConflictingFinality, &e.Light); err != nil {
 		t.Fatal(err)
 	}
+	t.Run("archive conflict authority", func(t *testing.T) {
+		if _, err := OpenArchiveRecovery(t.Context(), t.TempDir(), img, nil); err == nil {
+			t.Fatal("archive recovery without an evidence destination")
+		}
+		for _, conflict := range []RecoveryConflict{
+			{image: img},
+			{image: new(genesis.Image), evidence: e.ConflictingFinality},
+		} {
+			if err := n.HaltFromRecovery(conflict); err == nil || errors.Is(err, consensus.ErrSafetyHalt) || n.Halted() {
+				t.Fatal("accepted missing or unrelated recovery evidence", err)
+			}
+		}
+	})
+	t.Run("download requires independent confirmation", func(t *testing.T) {
+		local := installed(t, t.TempDir(), img)
+		defer func() { _ = local.Close() }()
+		proof := l1source.History{Evidence: e.Evidence}
+		check := func() error {
+			t.Helper()
+			data, err := json.Marshal(proof)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return local.ConfirmArchiveConflict(local.CurrentArchiveCursor(), data)
+		}
+		proof.Evidence.Light.Data.Finalized.Beacon.ProposerIndex++
+		if err := check(); err == nil || local.Halted() {
+			t.Fatal("unverified contradiction", err)
+		}
+		proof.Evidence.Light.Data.Finalized.Beacon.ProposerIndex--
+		if err := check(); !errors.Is(err, consensus.ErrSafetyHalt) || !local.Halted() || local.Head().H != 0 {
+			t.Fatal("verified contradiction", err)
+		}
+	})
+	t.Run("rolling conflict before node halt", func(t *testing.T) {
+		database := t.TempDir()
+		n := installed(t, database, img)
+		history := &l1source.History{Evidence: e.Evidence}
+		data, err := json.Marshal(history)
+		if err != nil {
+			t.Fatal(err)
+		}
+		archive := n.OpenL1Archive(0)
+		if err := archive.OfferWitness(img.Anchor(), data, img.AnchorRoot, time.Now()); !errors.Is(err, l1source.ErrFinalityConflict) {
+			t.Fatal("independent rolling conflict was not durable", err)
+		}
+		if err := n.Close(); err != nil {
+			t.Fatal(err)
+		}
+		n, err = OpenNode(database, img)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = n.Close() }()
+		if n.Halted() || n.l1Archive != nil {
+			t.Fatal("expected a rolling-only halt before collector startup")
+		}
+		if err := n.checkHistoryDuties(1, 1); !errors.Is(err, l1source.ErrFinalityConflict) {
+			t.Fatal("GC ignored durable rolling halt", err)
+		}
+		if err := n.RestoreHistoryCoverage(1, history); !errors.Is(err, l1source.ErrFinalityConflict) {
+			t.Fatal("offline repair ignored durable rolling halt", err)
+		}
+	})
 	if err = n.StageHistory(&l1source.History{Evidence: e.Evidence}); !errors.Is(err, consensus.ErrSafetyHalt) {
 		t.Fatal(err)
 	}
@@ -223,22 +295,16 @@ func TestFinalizedReplayRetainsSource(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	input, err := record.ReplayInputs()
+	input, err := record.NativeReplay()
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := n.StageHistory(&src); err != nil {
 		t.Fatal(err)
 	}
-	changed := input
-	edited, _ := changed.Auction()
-	edited.Selection.AuctionID[0] ^= 1
-	body, editErr := edited.Body()
-	if editErr != nil {
-		t.Fatal(editErr)
-	}
-	changed.ResultBody = body
-	if err := n.ApplyAcceptedReplay(t.Context(), &changed); err == nil || n.Head().H != 0 {
+	changed := *record
+	changed.Selection.AuctionID[0] ^= 1
+	if _, err := changed.NativeReplay(); err == nil || n.Head().H != 0 {
 		t.Fatalf("installed replay with mismatched Selection commitment: %v", err)
 	}
 	if err := n.ApplyAcceptedReplay(t.Context(), &input); err != nil {
@@ -247,12 +313,18 @@ func TestFinalizedReplayRetainsSource(t *testing.T) {
 	if err := n.Close(); err != nil {
 		t.Fatal(err)
 	}
-	n, err = OpenNode(destination, image)
+	// This isolated transition never received an authenticated settlement.
+	// Its durable History must survive, but cannot authorize unsigned replay.
+	if reopened, err := OpenNode(destination, image); err == nil {
+		_ = reopened.Close()
+		t.Fatal("reopened bare Accepted marker")
+	}
+	db, err := pebble.New(filepath.Join(destination, "genesis", "cl"), 16, 16, "", true)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = n.Close() }()
-	got, err := storage.ReadArchiveSource(n.cl, 1)
+	defer func() { _ = db.Close() }()
+	got, err := storage.ReadArchiveSource(db, 1)
 	want, marshalErr := json.Marshal(&src)
 	if err != nil || marshalErr != nil || !bytes.Equal(got, want) {
 		t.Fatalf("unsigned replay source unavailable after restart: %v", errors.Join(err, marshalErr))
@@ -916,5 +988,269 @@ func TestTraceProjectionAtSnapshotParent(t *testing.T) {
 	got, err := n.readView().TraceProjection(n.GetHeader(n.head.ExecutionHash, n.head.E))
 	if err != nil || !bytes.Equal(got, img.ParentProjection(n.source.parent)) {
 		t.Fatalf("incorrect pending projection at base: %v", err)
+	}
+}
+
+func TestReplayDirectoryRequiresRepeatedSource(t *testing.T) {
+	dir := archivedSourceDirectory(t)
+	n := installed(t, t.TempDir(), testgenesis.ApprovedFrom(t, dir))
+	defer func() { _ = n.Close() }()
+	if err := n.ReplayDirectory(t.Context(), dir, 2, nil); err != nil {
+		t.Fatal(err)
+	}
+	h2 := n.Head()
+	raw, err := os.ReadFile(filepath.Join(dir, "2.history.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h3 := filepath.Join(dir, "3.history.json")
+	if err := os.Remove(h3); err != nil {
+		t.Fatal(err)
+	}
+	disk, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = disk.Close() }()
+	b, err := storage.ReadReplayBundle(disk, 3)
+	if err != nil || len(b.Source) != 0 {
+		t.Fatal("expected only H3 record and execution Witness", err)
+	}
+	if _, err := n.ReplayBundle(t.Context(), b, nil, nil); !errors.Is(err, storage.ErrPublishedSourceMissing) || n.Head() != h2 || n.Halted() {
+		t.Fatal("missing bundle source reused the local H2 UPDATE", err)
+	}
+	if _, err := n.ReplaySigned(t.Context(), storage.SignedReplay{Record: b.Record}, nil, nil, nil, nil); !errors.Is(err, storage.ErrPublishedSourceMissing) || n.Head() != h2 || n.Halted() {
+		t.Fatal("missing signed source reused the local H2 UPDATE", err)
+	}
+	if err := n.ReplayDirectory(t.Context(), dir, 3, nil); !errors.Is(err, storage.ErrPublishedSourceMissing) || n.Head() != h2 || n.Halted() {
+		t.Fatal("missing H3 proof reused the local H2 UPDATE", err)
+	}
+	if err := os.WriteFile(h3, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := n.ReplayDirectory(t.Context(), dir, 3, nil); err != nil || n.Head().H != 3 {
+		t.Fatal("explicit proof of the same repeated UPDATE was rejected", err)
+	}
+}
+
+func TestSourceAvailabilityByRequest(t *testing.T) {
+	dir := archivedSourceDirectory(t)
+	n := installed(t, t.TempDir(), testgenesis.ApprovedFrom(t, dir))
+	defer func() { _ = n.Close() }()
+	if err := n.ReplayDirectory(t.Context(), dir, 2, nil); err != nil {
+		t.Fatal(err)
+	}
+	key, err := n.cl.Get(storage.ArchiveSourceKey(1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Install a segmented transport object with a known last part and
+	// point the base at a different (otherwise valid) source interval.
+	rows := n.cl.NewBatch()
+	defer rows.Close()
+	testData := make([]byte, storage.WitnessSegmentBytes+3)
+	copy(testData[storage.WitnessSegmentBytes:], "end")
+	if err := storage.PutWitness(rows, 2, testData); err != nil {
+		t.Fatal(err)
+	}
+	if err := rows.Put(storage.ArchiveSourceKey(2), key); err != nil {
+		t.Fatal(err)
+	}
+	if err := rows.Write(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := n.ExportSignedReplay(2); !errors.Is(err, storage.ErrPublishedSourceMissing) {
+		t.Fatal("signed response used the wrong UPDATE proof", err)
+	}
+	if _, err := n.ExportBundle(2); !errors.Is(err, storage.ErrPublishedSourceMissing) {
+		t.Fatal("full bundle used the wrong UPDATE proof", err)
+	}
+	if _, _, err := n.ExportReplayPart(2, 0); !errors.Is(err, storage.ErrPublishedSourceMissing) {
+		t.Fatal("base used the wrong UPDATE proof", err)
+	}
+	part, idx, err := n.ExportReplayPart(2, 2)
+	if err != nil || idx.Length != uint64(len(testData)) || string(part.Witness) != "end" || len(part.Source) != 0 || len(part.Record) != 0 {
+		t.Fatal("independent segment depended on signed or source material", err)
+	}
+	if _, err := n.Records().InstalledRecord(2); err != nil || n.Halted() {
+		t.Fatal("local association damage was treated as an authenticated conflict", err)
+	}
+	second, err := jsonfile.Read[l1source.History](filepath.Join(dir, "2.history.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := n.RestoreHistoryCoverage(2, &second); err == nil {
+		t.Fatal("repair replaced a mismatched installed link")
+	}
+	if got, err := n.cl.Get(storage.ArchiveSourceKey(2)); err != nil || !bytes.Equal(got, key) {
+		t.Fatal("inconsistent reference was silently rewritten", err)
+	}
+	alternate, err := jsonfile.Read[l1source.History](filepath.Join(dir, "1.alternate.history.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	original, err := n.cl.Get(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := n.RestoreHistoryCoverage(1, &alternate); err != nil {
+		t.Fatal("equivalent supplemental proof rejected", err)
+	}
+	if got, err := n.cl.Get(key); err != nil || !bytes.Equal(got, original) {
+		t.Fatal("alternate proof replaced existing native History", err)
+	}
+	if err := n.cl.Delete(key); err != nil {
+		t.Fatal(err)
+	}
+	if err := n.RestoreHistoryCoverage(1, &alternate); !errors.Is(err, storage.ErrPublishedSourceMissing) {
+		t.Fatal("dangling reference treated as an intentional release", err)
+	}
+	if has, err := n.cl.Has(key); err != nil || has {
+		t.Fatal("dangling reference partially repaired", err)
+	}
+	if got, err := n.cl.Get(storage.ArchiveSourceKey(1)); err != nil || !bytes.Equal(got, key) {
+		t.Fatal("dangling reference was overwritten", err)
+	}
+}
+
+// The archived UPDATE is attested twice by the offline period-zero committee
+// from committee-transition.json. Its two finalized headers differ only in
+// proposer index. Both descend from Genesis, so the first installed UPDATE
+// is the only fact that can establish a conflict.
+func TestPenaltyOverlapFinality(t *testing.T) {
+	raw, err := os.ReadFile("../spec/testvectors/committee-transition.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	img := committeeImage(t, raw)
+	var parent l1source.Evidence
+	if err := json.Unmarshal(raw, &parent); err != nil {
+		t.Fatal(err)
+	}
+	dir := archivedSourceDirectory(t)
+	proof := func(sibling bool) l1source.History {
+		t.Helper()
+		h, err := jsonfile.Read[l1source.History](filepath.Join(dir, "1.history.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		h.Evidence.Bootstrap, h.Evidence.Updates = parent.Bootstrap, nil
+		d := &h.Evidence.Light.Data
+		// committee-fixture.mjs: stateProof([[finalizedIndex, headerRoot(finalized)]])
+		// and testSigner(authority).aggregate(attested, 1n).
+		clear(d.Branch)
+		d.Aggregate.Signers = []byte{255, 255, 255, 255}
+		root := "0x947264ac69342f226f1738508fc22b09f97243a1bf2b3d1750f0497ae1edb7fb"
+		sig := "88f4225edab7fd3e04a13d0052670585afc024a3dd35f5741c608a301f3f22ff8de38b996b70307a7f3749845f91503801828c753eb0e39cc21cf84e8363f88c2ca03b75add97a3eb7e45ae9a68ec96d93fd2b596d851f64325762d2cd70dce4"
+		if sibling {
+			d.Finalized.Beacon.ProposerIndex++
+			root = "0x75e770ac6d55bb532271704689375f28b6ba8cbf16d3c453b8b17494c478c870"
+			sig = "835fc1101949dfcf6b2fdd44e68983cd1039668e1cd393ebca58b3c4f7665a9bb6628acb5eadd4745a4db24036fd48740907a93efe49606c916d33a107f0503565cd190e68e004b7169b79e5406223f993d85c7d539d92254106480766600d5a"
+		}
+		d.Attested.Beacon.StateRoot = common.HexToHash(root)
+		copy(d.Aggregate.Signature[:], common.FromHex(sig))
+		return h
+	}
+	first, sibling := proof(false), proof(true)
+	a, err := first.Successor(img.SourceAuthority(), img.Anchor())
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := sibling.Successor(img.SourceAuthority(), img.Anchor())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = a.CompareFinalized(b); !errors.Is(err, l1source.ErrFinalityConflict) {
+		t.Fatal("expected conflicting endpoints", err)
+	}
+	f := newRequestNodes(t, img)
+	setResourceSource(f, a)
+	if err := f.n.StageHistory(&first); err != nil {
+		t.Fatal(err)
+	}
+	wire, err := f.n.ProduceBlock(t.Context(), &f.clock, f.val, Production{Offers: []consensus.Offer{malformedResourceOffer(f, []byte{255})}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = f.n.Import(t.Context(), wire); err != nil {
+		t.Fatal(err)
+	}
+	bundle, err := f.n.History().ExportBundle(1)
+	if err != nil || len(bundle.Source) == 0 {
+		t.Fatal("missing UPDATE", err)
+	}
+	// Import on an independent peer. There must be no live collector or
+	// locally staged candidate that could independently expose the conflict.
+	for _, mode := range []string{"witness", "local"} {
+		t.Run(mode, func(t *testing.T) {
+			path := t.TempDir()
+			n := installed(t, path, img)
+			defer func() {
+				if n != nil {
+					_ = n.Close()
+				}
+			}()
+			if _, err := n.ReplayBundle(t.Context(), bundle, nil, nil); err != nil {
+				t.Fatal(err)
+			}
+			head := n.Head()
+			row, err := n.Records().InstalledReplay(1)
+			if err != nil || row.Public().Kind() != protocol.InvalidPayload {
+				t.Fatal("missing penalty", err)
+			}
+			m, err := storage.LoadSignedMaterials(n.cl, row)
+			if err != nil {
+				t.Fatal(err)
+			}
+			check := func(record protocol.SignedRecord, src l1source.History) error {
+				data, err := json.Marshal(src)
+				if err != nil {
+					t.Fatal(err)
+				}
+				in := storage.ReplayBundle{Source: data}
+				if mode == "witness" {
+					in.Witness = bundle.Witness
+				}
+				_, err = n.verifyInstalledPenalty(t.Context(), row, record, in)
+				return err
+			}
+			if err := check(m, first); err != nil {
+				t.Fatal(err)
+			}
+			// A valid observation which does not open the claimed plan is
+			// insufficient for replay, but presents no finality conflict.
+			wrong := m.Record()
+			wrong.Open.PublicationPlan[0] ^= 1
+			if err := check(protocol.SnapshotSignedRecord(wrong), first); err == nil || err.Error() != "signed source differs from authenticated history" || n.Halted() {
+				t.Fatal("ordinary plan mismatch", err)
+			}
+			bad := sibling
+			bad.Evidence.Light.Data.Finalized.Beacon.ProposerIndex++
+			if err := check(m, bad); err == nil || n.Halted() {
+				t.Fatal("unverified proof", err)
+			}
+			want, err := json.Marshal(sibling)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := check(m, sibling); !errors.Is(err, consensus.ErrSafetyHalt) || !n.Halted() {
+				t.Fatal("missed installed UPDATE conflict", err)
+			}
+			for pass := range 2 {
+				if pass > 0 {
+					if err := n.Close(); err != nil {
+						t.Fatal(err)
+					}
+					n, err = OpenNode(path, img)
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
+				got, err := storage.ReadConflictEvidence(n.cl)
+				if err != nil || !bytes.Equal(got, want) || n.Head() != head || !n.Halted() || !errors.Is(n.Import(t.Context(), wire), consensus.ErrSafetyHalt) {
+					t.Fatal("lost finality evidence or halt", pass, err)
+				}
+			}
+		})
 	}
 }

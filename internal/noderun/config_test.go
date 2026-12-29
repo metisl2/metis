@@ -1,6 +1,9 @@
 package noderun
 
 import (
+	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -17,16 +20,38 @@ func TestHistoryRetentionMode(t *testing.T) {
 		{"member default", HistoryConfig{}, "archive", 0, 0},
 		{"explicit archive", HistoryConfig{Mode: "archive"}, "archive", 0, 0},
 		{"full defaults", HistoryConfig{Mode: "full"}, "full", 1024, 65536},
-		{"full with explicit zero", HistoryConfig{Mode: "full", Witness: &zero, Logs: &zero}, "full", 0, 0},
+		{"full with explicit zero", HistoryConfig{Mode: "full", Witness: &zero, HistoryWitness: &zero, Logs: &zero}, "full", 0, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := Config{History: tc.history}
 			got, err := cfg.retention()
-			if err != nil || got.Mode != tc.mode || got.SignatureHistory != 1024 || got.Witness != tc.witness || got.Logs != tc.logs {
+			if err != nil || got.Mode != tc.mode || got.SignatureHistory != 1024 || got.HistoryWitness != 0 || got.Witness != tc.witness || got.Logs != tc.logs {
 				t.Fatalf("retention=%+v, want %s with %d Witness heights and %d log heights: %v",
 					got, tc.mode, tc.witness, tc.logs, err)
 			}
 		})
+	}
+}
+
+func TestMemberHistoryWitness(t *testing.T) {
+	for _, role := range []Role{ValidatorRole, SequencerRole, GatewayRole} {
+		w, sig, witness := uint64(3), uint64(2), uint64(4)
+		cfg := MemberConfig{Role: role, History: HistoryConfig{Mode: HistoryFull, HistoryWitness: &w, SignatureHistory: &sig, Witness: &witness}}
+		for _, window := range []uint64{3, 10, 1, 0} {
+			w = window
+			got, err := cfg.retention()
+			if err != nil || got.HistoryWitness != window || got.SignatureHistory != 2 || got.Witness != 4 {
+				t.Fatalf("%s independent retention %+v: %v", role, got, err)
+			}
+		}
+		cfg.History = HistoryConfig{HistoryWitness: &w}
+		if got, err := cfg.retention(); err != nil || got.Mode != HistoryArchive || got.HistoryWitness != 0 {
+			t.Fatalf("Archive %s: %+v, %v", role, got, err)
+		}
+		w = 1
+		if _, err := cfg.retention(); err == nil {
+			t.Fatalf("Archive %s accepted History reclamation", role)
+		}
 	}
 }
 
@@ -173,5 +198,39 @@ func TestRuntimeCapabilities(t *testing.T) {
 				t.Fatal("private Gateway exposed public HTTP")
 			}
 		}
+	}
+}
+
+func TestOpenArchivePeersConfig(t *testing.T) {
+	dir := t.TempDir()
+	if _, err := EnsurePeerIdentity(dir); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ name, config, cause string }{
+		{"hidden validator", `{"Role":"validator","Public":true,"Gateways":["relay"]}`, "hidden signing nodes"},
+		{"hidden sequencer", `{"Role":"sequencer","Public":true,"Index":1,"Gateways":["relay"]}`, "hidden signing nodes"},
+		{"misspelled field", `{"Role":"gateway","Publci":true}`, `unknown field "Publci"`},
+		{"unknown role", `{"Role":"custom"}`, `unknown node role "custom"`},
+		{"standalone", `{"Dir":"observer","Archives":[],"Seeds":[]}`, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			config := filepath.Join(t.TempDir(), "network.json")
+			if err := os.WriteFile(config, []byte(tc.config), 0600); err != nil {
+				t.Fatal(err)
+			}
+			readers, closePeers, err := OpenArchivePeers(t.Context(), nil, dir, config, "")
+			if err == nil || readers != nil || closePeers != nil {
+				t.Fatalf("unexpected Archive connections, error %v", err)
+			}
+			if tc.cause == "" {
+				// A standalone file passes configuration and role validation;
+				// this fixture deliberately has no Archive pair to connect to.
+				if !errors.Is(err, errPruneArchives) {
+					t.Fatal(err)
+				}
+			} else if !strings.Contains(err.Error(), tc.cause) {
+				t.Fatal(err)
+			}
+		})
 	}
 }

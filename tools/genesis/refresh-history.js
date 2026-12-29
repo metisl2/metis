@@ -124,7 +124,9 @@ try {
   }
   const requests = readdirSync(join(vectors, "requests"))
     .filter((name) => /^Test.*\.json(?:\.gz)?$/.test(name))
-    .map((name) => name.split(".")[0]);
+    .map((name) =>
+      name.split(".")[0].replace(/^TestInvalidTransaction[A-D]$/, "TestInvalidTransaction"),
+    );
   const maximumBlobs = join(work, "maximum-record-blobs.json");
   const blocks = ["full-block-interval", "state-block-interval"];
   const combined = join(work, "origin-queue-minbond");
@@ -142,7 +144,8 @@ try {
       "-run",
       "^(" +
         [
-          ...requests,
+          ...new Set(requests),
+          "TestGroupedHistory",
           "TestValidatorColdStart",
           "TestValidatorIndexExhaustion",
           "TestMixedProduction",
@@ -150,6 +153,7 @@ try {
           "TestConcentratedKeySettlement",
           "TestKeyExpiryWithWithdrawals",
           "TestFullBlockStateInterval",
+          "TestAdmissionAtCandidateLimit",
           "TestExecutionBlockSize",
           "TestExecutionHashArchive",
           "TestPenaltyTransitionExport",
@@ -164,6 +168,7 @@ try {
         METIS_PRODUCTION_EXPORT: join(work, "production"),
         METIS_REENTRY_EXPORT: work,
         METIS_MAX_RECORD_BLOBS: maximumBlobs,
+        METIS_NORMAL_RECORD_BLOBS: join(work, "normal-record-blobs.json"),
         METIS_EXECUTION_VECTOR_EXPORT: work,
         METIS_FULL_BLOCK_EXPORT: join(work, blocks[0]),
         METIS_STATE_BLOCK_EXPORT: join(work, blocks[1]),
@@ -253,6 +258,8 @@ try {
     join(vectors, "bridge", "outbox-execution.json"),
   );
   for (const file of [
+    "admission-0.json.gz",
+    "admission-64.json.gz",
     "oversized.json.gz",
     "oversized-wrong-hash.json.gz",
     "wrong-hash.json",
@@ -263,6 +270,10 @@ try {
     copyFileSync(join(work, file), join(vectors, "execution-parameters", file));
   }
   copyFileSync(join(work, "reentry.blob.gz"), join(vectors, "da/reentry.blob.gz"));
+  copyFileSync(
+    join(work, "normal-record-blobs.json"),
+    join(vectors, "da/normal-record-blobs.json"),
+  );
   copyFileSync(maximumBlobs, join(vectors, "da/maximum-record-blobs.json"));
   for (const name of blocks) {
     const destination = join(vectors, name);

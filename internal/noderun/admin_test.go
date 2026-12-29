@@ -15,6 +15,9 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/ethereum/go-ethereum/common"
+
+	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/telemetry"
 	metisnode "github.com/metisl2/metis/node"
 	"github.com/metisl2/metis/protocol"
@@ -88,7 +91,7 @@ func TestCommittedWaitsForUnsignedHistory(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	replay, err := r.ReplayInputs()
+	replay, err := r.NativeReplay()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -97,12 +100,47 @@ func TestCommittedWaitsForUnsignedHistory(t *testing.T) {
 	}
 
 	s := service{liveChain: nChain}
-	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/committed/1", nil)
-	req.SetPathValue("height", "1")
-	w := httptest.NewRecorder()
-	s.committed(w, req)
-	if w.Code != http.StatusServiceUnavailable {
-		t.Fatalf("missing native witness returned %d: %s", w.Code, w.Body)
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /committed/{height}", s.committed)
+	for _, tc := range []struct {
+		path   string
+		status int
+	}{
+		{"1", http.StatusServiceUnavailable},
+		{"2", http.StatusNotFound},
+		{"2?form=anchor", http.StatusNotFound},
+		{"0?form=anchor&plan=" + r.Open.PublicationPlan.Hex(), http.StatusBadRequest},
+		{"1?form=anchor&plan=bad", http.StatusBadRequest},
+		{"1?form=anchor&plan=" + (common.Hash{}).Hex(), http.StatusInternalServerError},
+		{"1?form=header", http.StatusOK},
+		{"0?form=opening", http.StatusOK},
+	} {
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/committed/"+tc.path, nil)
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, req)
+		if w.Code != tc.status {
+			t.Errorf("%s returned %d, want %d: %s", tc.path, w.Code, tc.status, w.Body)
+			continue
+		}
+		switch tc.path {
+		case "1?form=header":
+			var got struct {
+				Head         protocol.Head
+				Record       []byte
+				ResultHeader protocol.ResultHeader
+			}
+			if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil || got.Head != n.Head() || got.ResultHeader != r.Header || len(got.Record) != 0 {
+				t.Error("missing independent committed header", err)
+			}
+		case "0?form=opening":
+			var got struct {
+				Head    protocol.Head
+				Opening genesis.PublishedOpening
+			}
+			if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil || got.Head != r.Open.Parent || w.Header().Get("Cache-Control") != "private" || got.Opening.Verify(r.Header.NetworkInstanceID, got.Head.ConsensusRoot) != nil {
+				t.Error("invalid private opening", err)
+			}
+		}
 	}
 	if _, err := n.History().VerifyInstalledRecord(1, raw); err != nil {
 		t.Fatal("cannot authenticate an independent complete archive record", err)

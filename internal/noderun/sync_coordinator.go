@@ -102,7 +102,9 @@ func (s *service) download(ctx context.Context, step *historyStep, signed func()
 	}
 	if candidates := s.node.History().FinalizedCandidates(before.H); len(candidates) > 0 {
 		earlier = s.syncFinalizedRange(ctx, step, candidates)
-		if stop(earlier) {
+		// A finalized Manifest commits to the required version. Approving
+		// a signature proof route alone does not authenticate its inputs.
+		if stop(earlier) || errors.Is(earlier, protocol.ErrUnsupportedVersion) {
 			return afterFallback(ctx, earlier, nil)
 		}
 	}

@@ -49,7 +49,7 @@ func TestSignedModesPersistence(t *testing.T) {
 		}
 	}
 	raw := [][]byte{read(first), read(second), read(filepath.Join(input, "3.ssz")), read(filepath.Join(input, "4.ssz")), read(filepath.Join(input, "5.ssz"))}
-	m, blobs, err := da.BuildBatch(raw, img.Schedule)
+	m, blobs, err := da.BuildBatch(raw, img.Schedule, img.GenesisAnchorRoot(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}

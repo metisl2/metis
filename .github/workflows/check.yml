@@ -55,6 +55,10 @@ jobs:
           go-version: stable
           check-latest: true
           cache-dependency-path: go.sum
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: latest
+          check-latest: true
       - name: Check Go module files
         run: go mod tidy -diff
       - name: Download contract artifacts
@@ -68,6 +72,8 @@ jobs:
           sudo sysctl -w net.core.wmem_max=7340032
       - run: make bootstrap-go
       - run: make --assume-old=contracts-build build-go lint-go test-go
+      - run: make check-go-fixtures
+      - run: node tools/da/benchcodec/run.mjs --check go
 
   rust:
     name: Rust
@@ -77,6 +83,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: latest
+          check-latest: true
       - run: rustup update stable --no-self-update
       - name: Restore Rust dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -89,6 +99,7 @@ jobs:
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - run: cargo fetch --locked
       - run: make build-rust lint-rust test-rust
+      - run: node tools/da/benchcodec/run.mjs --check rust
 
   javascript:
     name: JavaScript
@@ -149,6 +160,10 @@ jobs:
           cache-on-failure: "false"
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - run: cargo fetch --locked
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@b36b4e6350e00acc48a8ae693c5e5a637a0b4786 # v2.91.11
+        with:
+          tool: nextest@0.9.154
       - run: make --assume-old=contracts-build check-replay
 
   devnet:

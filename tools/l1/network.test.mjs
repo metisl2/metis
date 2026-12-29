@@ -19,6 +19,37 @@ function fixture(t) {
   return work;
 }
 
+test("source capture runs publication_history with the repository's cargo-nextest", async (t) => {
+  const root = fixture(t);
+  const script = join(root, "tools/l1/source-history.sh");
+  mkdirSync(join(root, "tools/l1"), { recursive: true });
+  writeFileSync(script, readFileSync(join(cwd, "tools/l1/source-history.sh")));
+  mkdirSync(join(root, ".local/bin"), { recursive: true });
+  writeFileSync(
+    join(root, ".local/bin/cargo-nextest"),
+    '#!/bin/sh\ntest -d "$METIS_REPLAY_HISTORY_DIR" && echo "$*"\n',
+    { mode: 0o700 },
+  );
+  // Stub the live capture and dispatch Cargo subcommands through PATH.
+  const { stdout } = await invoke(
+    "bash",
+    [
+      "-c",
+      `go() { if [[ $1 == build ]]; then ln -s "$(type -P true)" "$3"; fi; }
+cp() { :; }
+jq() { :; }
+sleep() { :; }
+curl() { :; }
+node() { :; }
+cargo() { "cargo-$1" "$@"; }
+source "$0" .`,
+      script,
+    ],
+    { cwd, env: { PATH: "/usr/bin:/bin" }, timeout: 10_000 },
+  );
+  assert.match(stdout, /^nextest run .*--no-tests=fail -- --exact publication_history$/m);
+});
+
 test("reject delayed forks, single wallets and missing signing histories before starting a validator", async (t) => {
   const work = fixture(t);
   const write = (name, data) => writeFileSync(join(work, name), data);
@@ -73,6 +104,63 @@ esac
   write("compose-project", "dual");
   await assert.rejects(up(), /Missing validator signing history/);
   assert(!existsSync(join(work, "started")));
+});
+
+test("Beacon readiness does not let the second EL start before Geth IPC", async (t) => {
+  const work = fixture(t);
+  for (const dir of ["consensus", "execution"])
+    mkdirSync(join(work, "network", dir), { recursive: true });
+  writeFileSync(
+    join(work, "network/consensus/config.yaml"),
+    'PRESET_BASE: "minimal"\nGLOAS_FORK_EPOCH: 0\n',
+  );
+  writeFileSync(
+    join(work, "network/execution/genesis.json"),
+    '{"config":{"osakaTime":0,"amsterdamTime":0}}',
+  );
+  writeFileSync(join(work, "validator-keys.json"), "{}");
+  const start = (mode) =>
+    invoke(
+      "bash",
+      [
+        "-c",
+        `set -euo pipefail
+work=$1
+mode=$2
+compose=(mock_compose)
+docker() {
+  case "$*" in
+    "volume inspect dual_validator-data") return 1 ;;
+    "volume inspect dual_prysm-validator dual_lighthouse-validator") return 0 ;;
+    "logs bn0") echo 'Running node with peer id of beacon' ;;
+    "inspect "*) echo '[{"NetworkSettings":{"Networks":{"test":{"IPAddress":"10.0.0.1"}}}}]' ;;
+    *) return 33 ;;
+  esac
+}
+curl() { return 0; }
+sleep() { SECONDS=$((SECONDS+60)); }
+mock_compose() {
+  case "$*" in
+    "config --format json") echo '{"name":"dual"}' ;;
+    "up -d el0 bn0") return 0 ;;
+    "port bn0 3500") echo '127.0.0.1:3500' ;;
+    "ps -q "*) echo "$3" ;;
+    "exec -T el0 "*geth*geth.ipc)
+      if [[ $mode == timeout || ! -e $work/tried ]]; then touch "$work/tried"; return 1; fi
+      echo '"enode://ready@127.0.0.1:30303"' ;;
+    "up -d el1 bn1") echo "$EL_PEER"; exit 0 ;;
+    *) return 33 ;;
+  esac
+}
+source tools/l1/start.sh`,
+        "start",
+        work,
+        mode,
+      ],
+      { cwd, timeout: 10_000 },
+    );
+  assert.equal((await start("delayed")).stdout.trim(), "enode://ready@10.0.0.1:30303");
+  await assert.rejects(start("timeout"), /Geth enode unavailable/);
 });
 
 test("bind both reference roots and heights to the authenticated anchor", () => {
@@ -163,7 +251,7 @@ test("bridge shutdown stops the project and reports a failed Beacon capture", as
     `#!/bin/sh
 case "$*" in
   "container inspect "*) exit 1 ;;
-  "inspect closed-validator-1 closed-validator-right-1") echo '[{"State":{"Running":true}},{"State":{"Running":true}}]' ;;
+  "inspect closed-prysm-validator-1 closed-lighthouse-validator-1") echo '[{"State":{"Running":true}},{"State":{"Running":true}}]' ;;
   "compose -p closed -f tools/l1/compose.yaml --profile da stop") touch "$METIS_BRIDGE_WORK/stopped" ;;
   *) exit 33 ;;
 esac
@@ -323,7 +411,10 @@ test("an interrupted restart rediscovers the common tip before restarting both v
     "docker",
     `
 case "$*" in
-  "inspect dual-"*|"volume inspect dual_validator-data") exit 1 ;;
+  "inspect dual-el0-1 dual-el1-1 dual-bn0-1 dual-bn1-1 dual-prysm-validator-1 dual-lighthouse-validator-1")
+    grep -qx running "$METIS_BRIDGE_WORK/validators" 2>/dev/null || exit 1
+    jq -n '[range(6) | {State:{Running:true}}]' ;;
+  "volume inspect dual_validator-data") exit 1 ;;
   "volume inspect dual_prysm-validator dual_lighthouse-validator") ;;
   *" config --format json") echo '{"name":"dual"}' ;;
   *" port "*) echo '127.0.0.1:1234' ;;
@@ -332,8 +423,8 @@ case "$*" in
   "inspect peer") echo '[{"NetworkSettings":{"Networks":{"test":{"IPAddress":"127.0.0.1"}}}}]' ;;
   *" exec -T el0 "*) echo '"enode://test@localhost"' ;;
   *" up -d el"*) ;;
-  *" up -d validator validator-right") echo running > "$METIS_BRIDGE_WORK/validators" ;;
-  *" stop validator validator-right") echo stopped > "$METIS_BRIDGE_WORK/validators" ;;
+  *" up -d prysm-validator lighthouse-validator") echo running > "$METIS_BRIDGE_WORK/validators" ;;
+  *" stop prysm-validator lighthouse-validator") echo stopped > "$METIS_BRIDGE_WORK/validators" ;;
   *) echo "Unexpected Docker command $*" >&2; exit 33 ;;
 esac`,
   );
@@ -390,6 +481,11 @@ chmod +x "$4"`,
   await assert.rejects(up(121, 102), { code: 42 });
   assert.equal(read("after"), "102");
   assert.equal(JSON.parse(read("beacon-restored.json")).root, "root121");
+  assert.equal(read("validators"), "running");
+
+  // An already running pair must not be stopped and revalidated on another up.
+  await assert.rejects(up(122, 103), { code: 42 });
+  assert.equal(read("after"), "102");
   assert.equal(read("validators"), "running");
 });
 

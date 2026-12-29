@@ -1,6 +1,7 @@
 package consensus
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -94,13 +95,14 @@ func (n *Auction) collectBids(ctx context.Context, clock Clock, s *rolesigner.Si
 		if !ok || entry.Bid.AuctionID != id || at < o.OpenTime || at > o.BidDeadline {
 			continue
 		}
-		if _, known := services[rolesigner.ReceiptKey(entry)]; !known {
-			services[rolesigner.ReceiptKey(entry)] = &offer
+		key := rolesigner.ReceiptKey(entry)
+		if _, known := services[key]; !known {
+			services[key] = &offer
 		}
-		if _, duplicate := seen[rolesigner.ReceiptKey(entry)]; duplicate {
+		if _, duplicate := seen[key]; duplicate {
 			continue
 		}
-		seen[rolesigner.ReceiptKey(entry)] = struct{}{}
+		seen[key] = struct{}{}
 		if err := s.RecordBid(o, uint64(len(entries)), at, entry, ""); err != nil {
 			if errors.Is(err, rolesigner.ErrProposalLimit) {
 				exhausted[offer.Index] = true
@@ -128,8 +130,8 @@ func (n *Auction) collectProposal(ctx context.Context, clock Clock, offer Offer,
 
 func (n *Auction) proposal(ctx context.Context, clock Clock, offer Offer, r *protocol.AuctionRecord) (protocol.SignedBid, bool, error) {
 	if offer.Submit != nil {
-		entry, err := offer.Submit(ctx, r.Open, r.OpenSignature)
-		return entry, entry.Bid.SequencerIndex == offer.Index, err
+		entry, err := offer.Submit(ctx, r.Open, bytes.Clone(r.OpenSignature))
+		return entry.Clone(), entry.Bid.SequencerIndex == offer.Index, err
 	}
 	eligible := n.Native.Members[offer.Index].JailUntil <= r.Open.OpenTime && n.Native.ValidateBid(offer.Index, offer.Input.BidGwei) == nil
 	if !eligible {

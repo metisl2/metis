@@ -276,7 +276,7 @@ func TestKeyRevealPropagation(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		input, err := record.ReplayInputs()
+		input, err := record.NativeReplay()
 		if err != nil {
 			t.Fatal(err)
 		}

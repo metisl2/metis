@@ -1,0 +1,172 @@
+package protocol
+
+import (
+	"bytes"
+	"fmt"
+	"os"
+	"testing"
+
+	"github.com/ethereum/go-ethereum/crypto"
+)
+
+// These records exercise serialization, not signature authentication. Preserve
+// the role witness sizes while varying the candidate independently of execution.
+func benchmarkDelivery(b testing.TB, size int, predicate uint8) *Record {
+	b.Helper()
+	raw, err := os.ReadFile("../spec/testvectors/normal.ssz")
+	if err != nil {
+		b.Fatal(err)
+	}
+	r, err := DecodeRecord(raw)
+	if err != nil {
+		b.Fatal(err)
+	}
+	var candidate CandidateInput
+	if predicate == InvalidTransactionPredicate {
+		candidate.KeyReveals = []KeyRevealCommitment{{Sequence: 1, Algorithm: 1, KeyID: Hash{1}, PoPCommitment: Hash{2}}}
+	}
+	remaining := size - 8 - len(candidate.KeyReveals)*KeyRevealCommitmentBytes
+	for remaining > 0 {
+		n := min(remaining, 1<<20)
+		candidate.Transactions = append(candidate.Transactions, make([]byte, n-4))
+		remaining -= n
+	}
+	r.OriginalInput, err = MarshalSSZ(&candidate)
+	if err != nil || len(r.OriginalInput) != size {
+		b.Fatal(size, err)
+	}
+	if predicate == InvalidCandidateSSZPredicate {
+		r.OriginalInput[0] = 255
+	}
+	if predicate != 0 {
+		r.Header.Kind = uint8(InvalidPayload)
+		r.Decision.Predicate = predicate
+	}
+	r.Open.MaxCandidateBytes = MaxCandidateBytes
+	r.Winner.Descriptor = DescribeObject(CandidateObject, NativeSSZ, r.OriginalInput)
+	id, err := r.Open.AuctionID()
+	if err != nil {
+		b.Fatal(err)
+	}
+	r.Winner.Bid.AuctionID = id
+	r.Winner.Bid.Payload = PayloadCommitment(Hash(id), r.Winner.Descriptor, nil)
+	r.Selection, err = r.Open.SelectBid(&r.Winner.Bid, r.Selection.SignedTime)
+	if err != nil {
+		b.Fatal(err)
+	}
+	r.Header.BodyRoot, err = r.BodyRoot()
+	if err != nil {
+		b.Fatal(err)
+	}
+	return r
+}
+
+func BenchmarkReplaySeparation(b *testing.B) {
+	for _, size := range []int{256, 1 << 20, MaxCandidateBytes} {
+		b.Run(fmt.Sprint(size), func(b *testing.B) {
+			input := make([]byte, size)
+			var domain [32]byte
+			copy(domain[:], "METIS_OBJECT")
+			want := crypto.Keccak256Hash(append(domain[:], input...))
+			b.Run("descriptor", func(b *testing.B) {
+				var got ObjectDescriptor
+				for b.Loop() {
+					got = DescribeObject(CandidateObject, NativeSSZ, input)
+				}
+				if got.OriginalBytesHash != Hash(want) || got.OriginalByteLength != uint64(size) {
+					b.Fatal("descriptor mismatch")
+				}
+			})
+			for _, tc := range []struct {
+				name      string
+				predicate uint8
+			}{{"normal", 0}, {"empty", 1}, {"reveal", 6}} {
+				b.Run(tc.name, func(b *testing.B) {
+					r := benchmarkDelivery(b, size, tc.predicate)
+					f, err := r.NativeReplay()
+					if err != nil {
+						b.Fatal(err)
+					}
+					p := f.Public()
+					other, err := r.NativeReplay()
+					if err != nil {
+						b.Fatal(err)
+					}
+					b.Run("native", func(b *testing.B) {
+						var v NativeReplay
+						for b.Loop() {
+							v, err = r.NativeReplay()
+						}
+						if err != nil || !v.Equal(f) {
+							b.Fatal(err)
+						}
+					})
+					b.Run("public", func(b *testing.B) {
+						var v PublicReplay
+						for b.Loop() {
+							v, err = r.PublicReplay()
+						}
+						if err != nil || !v.Equal(p) {
+							b.Fatal(err)
+						}
+					})
+					b.Run("extract", func(b *testing.B) {
+						var v PublicReplay
+						for b.Loop() {
+							v = f.Public()
+						}
+						if err != nil || !v.Equal(p) {
+							b.Fatal(err)
+						}
+					})
+					if tc.predicate != 0 {
+						b.Run("open", func(b *testing.B) {
+							var v NativeReplay
+							for b.Loop() {
+								v, err = p.OpenNative(r.OriginalInput)
+							}
+							if err != nil || !v.Equal(f) {
+								b.Fatal(err)
+							}
+						})
+					}
+					b.Run("equal", func(b *testing.B) {
+						var same bool
+						for b.Loop() {
+							same = f.Equal(other)
+						}
+						if !same {
+							b.Fatal("different values")
+						}
+					})
+					b.Run("hash", func(b *testing.B) {
+						var v PublicReplay
+						for b.Loop() {
+							v = p
+							if err = v.bind(nil); err != nil {
+								b.Fatal(err)
+							}
+						}
+						if v.RecordHash() != p.RecordHash() {
+							b.Fatal("different public record hash")
+						}
+					})
+					b.Run("signed", func(b *testing.B) {
+						sigs := r.RawSignatures()
+						want, e := r.MarshalSSZ()
+						if e != nil {
+							b.Fatal(e)
+						}
+						var raw []byte
+						for b.Loop() {
+							raw, err = f.MarshalSignedSSZ(sigs, r.SignerKeys, r.KeyRevealWitnesses)
+						}
+						if err != nil || !bytes.Equal(raw, want) {
+							b.Fatal(err)
+						}
+					})
+				})
+			}
+		})
+	}
+}

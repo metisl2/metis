@@ -36,34 +36,49 @@ func matchedHistory(t *testing.T, n *Node, count int) []protocol.Head {
 			t.Fatal(err)
 		}
 	}
-	r, err := n.Records().InstalledReplay(3)
+	// H2 is NO_REVEAL: it inherits E1 without a separate candidate row.
+	r, err := n.Records().InstalledPublicReplay(2)
 	if err != nil {
 		t.Fatal(err)
 	}
-	r.OriginalInput = nil
+	auction, ok := r.Body().Auction()
+	header := r.Header()
+	if !ok || r.Kind() != protocol.NoReveal {
+		t.Fatal("expected a NO_REVEAL template at H2")
+	}
 	rows := n.cl.NewBatch()
 	defer rows.Close()
 	heads := make([]protocol.Head, count)
 	for i := range heads {
 		heads[i] = n.head
-		r.Header.Height++
-		r.Header.Time++
-		root, err := protocol.HashTreeRoot(&r.Header)
+		auction.Open.Parent, auction.Open.Height = n.head, n.head.H+1
+		body, err := auction.Body()
+		if err != nil {
+			t.Fatal(err)
+		}
+		header.Height, header.Time = auction.Open.Height, n.head.Time+1
+		header.ParentID, header.ConsensusRoot = n.head.BlockID, n.head.ConsensusRoot
+		projection, _, err := protocol.ReconstructPublicReplay(header, body, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		header = projection.Header()
+		root, err := protocol.HashTreeRoot(&header)
 		if err != nil {
 			t.Fatal(err)
 		}
 		id := common.Hash(protocol.DeriveBlockID(protocol.HeaderRoot(root)))
-		raw, err := protocol.MarshalSSZ(&r)
+		raw, err := projection.MarshalSSZ()
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := rows.Put(storage.ReplayKey(r.Header.Height), raw); err != nil {
+		if err := rows.Put(storage.ReplayKey(header.Height), raw); err != nil {
 			t.Fatal(err)
 		}
-		if err := rows.Put(storage.CommitKey(r.Header.Height), id[:]); err != nil {
+		if err := rows.Put(storage.CommitKey(header.Height), id[:]); err != nil {
 			t.Fatal(err)
 		}
-		n.head.H, n.head.Time, n.head.BlockID = r.Header.Height, r.Header.Time, id
+		n.head.H, n.head.Time, n.head.BlockID = header.Height, header.Time, id
 	}
 	if err := rows.Write(); err != nil {
 		t.Fatal(err)

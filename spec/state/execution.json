@@ -57,6 +57,17 @@
       "opening": "first fault"
     },
     {
+      "id": 6,
+      "name": "InvalidTransaction",
+      "opening": "isolated parent FIFO and prefix through first proven admission failure",
+      "evidence": "None",
+      "order": ["envelope","historical chain ID","sender","uint256 amounts","DA transfer","nonce","gas cap","sender code","fees","authorization","initcode","execution and state gas","check purchase and debit gas","intrinsic","floor","transfer"],
+      "signingWitness": "Reproduce the deterministic failure at the same transaction index against the authenticated parent using only the collected EL nodes, code and ancestor headers. Incomplete reads or an unreproduced failure prevent Result signing.",
+      "maxTotalGas": 4294967295,
+      "maxExecutionReservation": 16777216,
+      "intrinsicAndFloor": "Check intrinsic gas against declared gas, then the calldata floor against declared gas. Their maximum must also fit maxTransactionExecutionGas."
+    },
+    {
       "id": 5,
       "name": "InvalidExecutionBlockSize",
       "opening": "full execution, any signed hash"

@@ -7,7 +7,6 @@ import (
 	"io"
 	"os"
 
-	"github.com/metisl2/metis/chainview"
 	"github.com/metisl2/metis/da"
 	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/jsonfile"
@@ -75,7 +74,7 @@ func checkInstalledJournal(ctx context.Context, dir, network string, journal pro
 		defer func() { _ = n.Close() }()
 		return n.InstallSignatureRange(ctx, verifier, artifact, nil)
 	}
-	return node.WithOfflineRecords(dir, img, func(records chainview.Records) error {
+	return node.WithOfflineRecords(dir, img, func(records node.OfflineRecords) error {
 		installed, err := da.InstalledSignatureJournal(ctx, journal.StartHeight, journal.EndHeight, journal.SignatureProofVersion, img.Schedule, records)
 		if err != nil {
 			return err

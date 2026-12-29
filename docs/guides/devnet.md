@@ -44,7 +44,7 @@ of `sequencer-b`. Use `node tools/devnet/network.mjs stop --dir "$run"` to stop 
 
 ## Five-Process Core Devnet
 
-`make core-devnet-up` starts the Validator, two Sequencers, and two dedicated Relays. Each process keeps its own identity and database under `build/core-devnet`. First startup reuses authenticated Gloas evidence, generates a local network instance ID, and starts live auctions from that instance's Genesis. Restarts reuse the same network directory. Once the Validator's H reaches 4, export as shown below, using a path that does not already exist. A normal empty candidate bids 1 Gwei, and a candidate with pending transactions bids 2 Gwei. Signing and charging are subject to economic eligibility in the parent state.
+`make core-devnet-up` starts the Validator, two Sequencers, and two dedicated Relays. Each process keeps its own identity and database under `build/core-devnet`. First startup reuses authenticated Gloas evidence, generates a local network instance ID, and starts live auctions from that instance's Genesis. Restarts reuse the same network directory. Once the Validator's H reaches 4, export as shown below, using a path that does not already exist. Both Sequencers use [adaptive pricing](#execution-limits-and-sequencer-pricing) by default. Even a candidate with transactions can bid zero Gwei. Check `tips_wei` and `zero_reason` in the quote log for profit and rounding effects. Signing and charging are subject to economic eligibility in the parent state.
 
 ```sh
 make core-devnet-up
@@ -129,7 +129,7 @@ The following fragment shows the local defaults for a Sequencer's `network.json`
 
 The `Role` field identifies the Validator or Sequencer. Omit the index for the Validator. Sequencer indices start at zero. A registered Sequencer can bid zero at MinBond if otherwise eligible. Fixed and adaptive pricing both subtract the optional `bid_reserve_gwei` from the parent BidBalance, flooring at zero, then apply MaxBid and the local maximum. Omitting the reserve is equivalent to setting it to zero. The reserve only limits new local bids. It leaves Owner withdrawals and historical validation unchanged. Bond affects eligibility and score only. The adaptive mode shares realized priority fees and counts a fully payable fixed reward only toward the profit floor. Check [local diagnostics](node-observability.md#execution-and-bid-diagnostics) before increasing traffic. Pool sizes are local settings. Governance never resizes them or tops up BidBalance.
 
-For an explicit fixed-price raise, set `sequencer.bid.fixed.empty_gwei` and `funded_gwei` to 10 and add `"bid_updates_gwei": [12]` alongside `bid` in `sequencer`. The first response carries 10 Gwei. The Sequencer rebuilds the same transaction set for 12 Gwei and sends the complete signed candidate commitment over `auction/bid-update`. Use up to 3 strictly increasing positive amounts within the local cap. An acknowledgment confirms durable receipt. On restart the signer resumes the highest saved intent for that Open, even if the reserve increased.
+For an explicit fixed-price raise, set `sequencer.bid.mode` to `fixed`, set `sequencer.bid.fixed.empty_gwei` and `funded_gwei` to 10 and add `"bid_updates_gwei": [12]` alongside `bid` in `sequencer`. The first response carries 10 Gwei. The Sequencer rebuilds the same transaction set for 12 Gwei and sends the complete signed candidate commitment over `auction/bid-update`. Use up to 3 strictly increasing positive amounts within the local cap. An acknowledgment confirms durable receipt. On restart the signer resumes the highest saved intent for that Open, even if the reserve increased.
 
 For example, with 100 Gwei in BidBalance, a 30 Gwei reserve and a 200 Gwei maximum, set the initial fixed price to 10 and `bid_updates_gwei` to `[50, 70, 90]`. The Sequencer can sign 50 and 70. It stops before signing 90 and keeps the 70 Gwei candidate available for delivery.
 
@@ -307,11 +307,15 @@ A Gateway defaults to `archive`. To start it in `full` mode, stop it, set `Histo
 
 Use `metis-node status --datadir DATA` to inspect retention coverage and waiting reasons. `metis-node history prune-witnesses --datadir DATA --from H1 --to H2` runs the verified Witness pruning procedure on a Full Gateway. Keep the pinned Archives reachable for core members that need old Witnesses to catch up through finalized or signature-proven ranges. The Gateway can relay these downloads for verified heights. [Full history and state retention](full-and-archive.md#history-retention)
 
+A Gateway can relay an UPDATE after releasing its native Source even while its local execution Witness is present. It keeps the ordered finalized Manifest and checks the Archive coverage for that height. Follow [native L1 History retention](full-and-archive.md#native-l1-history-retention) before setting a positive `History.HistoryWitness` window. Its default is zero.
+
 ### Signing Member Retention
 
 Validator and Sequencer members default to `archive`. To cap the number of stored state Witnesses, stop the member, merge `{"Mode":"full","Witness":1024}` into `History` in its `network.json`, and restart it. Omit `Witness` to use 1,024 heights. Set it to zero to disable automatic eviction. Keep `CLState` and `State` omitted or zero. Signing recovery uses complete CL/EL state and the signer journal, and the node rejects positive state windows for a signing member.
 
 Check `metis_witness_pruned_through_height` on the member's metrics endpoint. The local `/committed/<height>` endpoint still serves retained signed history after the corresponding state Witness has aged out of `/archive/<height>`. Use an Archive with coverage of the height for historical Witness queries. The separate finalized signature-retirement settings continue to govern original signatures and signer duties.
+
+The separate `History.HistoryWitness` setting also defaults to zero for signing members. A positive Full window requires the original signer journal, both DA mounts and a verified native copy under each mount's `native/` directory. Follow [native L1 History retention](full-and-archive.md#native-l1-history-retention). Do not open direct public Archive connections on a hidden member.
 
 ## Contract execution environment
 

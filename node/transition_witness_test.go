@@ -8,6 +8,7 @@ import (
 
 	"github.com/metisl2/metis/internal/testarchive"
 	"github.com/metisl2/metis/internal/testgenesis"
+	"github.com/metisl2/metis/protocol"
 	"github.com/metisl2/metis/storage"
 )
 
@@ -21,7 +22,7 @@ func TestTransitionWitnessWithoutSignatures(t *testing.T) {
 	}
 	view := n.History()
 	for h := uint64(1); h <= 3; h++ {
-		r, err := view.Records().InstalledReplay(h)
+		r, err := view.Records().InstalledPublicReplay(h)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -47,12 +48,20 @@ func TestTransitionWitnessWithoutSignatures(t *testing.T) {
 		} else if m.Opening != nil || m.Head.E != 1 {
 			t.Fatal("inherited E1 was executed again", h)
 		}
-		r.Header.Time++
+		changed, err := protocol.DecodeRecord(signed.Record)
+		if err != nil {
+			t.Fatal(err)
+		}
+		changed.Header.Time++
+		r, err = changed.PublicReplay()
+		if err != nil {
+			t.Fatal(err)
+		}
 		if _, err := view.TransitionWitness(t.Context(), &r); err == nil {
 			t.Fatal("accepted substituted input")
 		}
 	}
-	r, err := view.Records().InstalledReplay(3)
+	r, err := view.Records().InstalledPublicReplay(3)
 	if err != nil {
 		t.Fatal(err)
 	}

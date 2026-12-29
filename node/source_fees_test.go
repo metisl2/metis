@@ -139,11 +139,11 @@ func TestSourceUpdateFees(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		inputs, err := record.ReplayInputs()
+		inputs, err := record.NativeReplay()
 		if err != nil {
 			t.Fatal(err)
 		}
-		wire, err := protocol.MarshalSSZ(&inputs)
+		wire, err := inputs.MarshalSSZ()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -163,20 +163,26 @@ func TestSourceUpdateFees(t *testing.T) {
 		if err := signed.Import(t.Context(), raw); err != nil {
 			t.Fatalf("signed H%d: %v", height, err)
 		}
-		var decoded protocol.ReplayRecord
+		var decoded protocol.NativeReplay
 		if height >= firstFeeHeight {
 			schedule := image.Schedule
-			manifest, blobs, err := da.BuildBatch([][]byte{raw}, schedule)
+			manifest, blobs, err := da.BuildBatch([][]byte{raw}, schedule, unsigned.source.parentRoot, signed.SourceInput)
 			if err != nil {
 				t.Fatal(err)
 			}
-			recovered, err := da.RecoverBatch(manifest, blobs, schedule)
+			recovered, err := da.RecoverBatch(manifest, blobs, schedule, unsigned.source.parentRoot)
 			if err != nil || len(recovered) != 1 {
 				t.Fatalf("H%d DA recovery: %d records, %v", height, len(recovered), err)
 			}
-			decoded = recovered[0]
-		} else if err := protocol.UnmarshalSSZ(&decoded, wire); err != nil {
-			t.Fatal(err)
+			decoded, err = recovered[0].OpenNative(nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+		} else {
+			decoded, err = protocol.DecodeNativeReplay(wire)
+			if err != nil {
+				t.Fatal(err)
+			}
 		}
 		if err := unsigned.ApplyAcceptedReplay(t.Context(), &decoded); err != nil {
 			t.Fatalf("unsigned H%d: %v", height, err)

@@ -5,6 +5,7 @@ import (
 	"errors"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core/stateless"
 	"github.com/ethereum/go-ethereum/core/types"
 
 	"github.com/metisl2/metis/execution"
@@ -13,8 +14,50 @@ import (
 )
 
 func (round Round) Verify(ctx context.Context, r *protocol.Record) (SignedResult, error) {
+	return round.verifySigned(ctx, r, nil)
+}
+
+// VerifyStored checks a signed historical representation against the native
+// replay already opened from the same row. State and roles are reverified.
+func (round Round) VerifyStored(ctx context.Context, r *protocol.Record, f protocol.NativeReplay) (SignedResult, error) {
+	if !f.Matches(r) {
+		return SignedResult{}, errors.New("signed record differs from stored replay")
+	}
+	return round.verifySigned(ctx, r, &f)
+}
+
+func (round Round) verifySigned(ctx context.Context, r *protocol.Record, stored *protocol.NativeReplay) (SignedResult, error) {
+	if err := round.authenticateRecord(r); err != nil {
+		return SignedResult{}, err
+	}
+	return round.applySigned(ctx, r, protocol.CandidateBytes{}, stored)
+}
+
+// VerifyMaterial authenticates one representation against this parent. The
+// returned material can be used by another independent verification without
+// reopening the delivery. Authorization does not travel with it.
+func (round Round) VerifyMaterial(ctx context.Context, m protocol.SignedRecord) (Successor, protocol.SignedRecord, error) {
+	r := m.Fields()
+	if err := round.authenticateRecord(&r); err != nil {
+		return Successor{}, protocol.SignedRecord{}, err
+	}
+	var stored *protocol.NativeReplay
+	if f := m.Native(); f.Public().Kind() != 0 {
+		stored = &f
+	}
+	result, err := round.applySigned(ctx, &r, m.CandidateBytes(), stored)
+	if err != nil {
+		return Successor{}, protocol.SignedRecord{}, err
+	}
+	if stored == nil {
+		m, err = m.WithReplay(result.Replay)
+	}
+	return result.Successor, m, err
+}
+
+func (round *Round) authenticateRecord(r *protocol.Record) error {
 	if r.Header.Kind == 0 {
-		return SignedResult{}, errors.New("unsigned draft result kind")
+		return errors.New("unsigned draft result kind")
 	}
 	parentKey := round.Native.ValidatorKey
 	var bidderKey protocol.KeyRecord
@@ -22,7 +65,7 @@ func (round Round) Verify(ctx context.Context, r *protocol.Record) (SignedResult
 		bidderKey = round.Native.Members[r.Winner.Bid.SequencerIndex].Key
 	}
 	if err := r.ValidateSignerKeys(protocol.NetworkInstanceID(round.Image.NetworkInstanceID()), bidderKey, parentKey); err != nil {
-		return SignedResult{}, err
+		return err
 	}
 	// A complete signed carrier supplies its own role openings. Live auction
 	// and header verification still use the local store.
@@ -36,22 +79,25 @@ func (round Round) Verify(ctx context.Context, r *protocol.Record) (SignedResult
 			return nil, protocol.ErrPublicKeyUnavailable
 		}
 	}
-	if err := verifyRoundSignature(round, r.BuildContext().ExecutionTime, protocol.ResultSigning, &r.Header, r.Signature, round.Native.ValidatorKey); err != nil {
-		return SignedResult{}, err
+	if err := verifyRoundSignature(*round, r.BuildContext().ExecutionTime, protocol.ResultSigning, &r.Header, r.Signature, round.Native.ValidatorKey); err != nil {
+		return err
 	}
-	native, c, body, err := round.Evaluate(ctx, r)
+	return nil
+}
+
+func (round Round) applySigned(ctx context.Context, r *protocol.Record, pending protocol.CandidateBytes, stored *protocol.NativeReplay) (SignedResult, error) {
+	var input liveInput
+	if stored != nil {
+		input.candidate = stored.Candidate()
+	} else {
+		input.pending = pending
+	}
+	native, c, body, err := round.evaluate(ctx, r, &input)
 	if err != nil {
 		return SignedResult{}, err
 	}
 	if !body.Equal(r.Decision) {
 		return SignedResult{}, errors.New("result body differs from replay")
-	}
-	inputs, err := r.ReplayInputs()
-	if err != nil {
-		return SignedResult{}, err
-	}
-	if _, err := inputs.CheckKeyRevealWitnessCount(len(r.KeyRevealWitnesses)); err != nil {
-		return SignedResult{}, err
 	}
 	h, err := round.Finalize(r, native, c, body, r.Header.Time)
 	if err != nil {
@@ -61,32 +107,50 @@ func (round Round) Verify(ctx context.Context, r *protocol.Record) (SignedResult
 		return SignedResult{}, errors.New("result header differs from replay")
 	}
 
+	if stored == nil {
+		replay, err := input.candidate.Replay(r)
+		if err != nil {
+			return SignedResult{}, err
+		}
+		stored = &replay
+	}
+	if _, err := stored.Public().CheckKeyRevealWitnessCount(len(r.KeyRevealWitnesses)); err != nil {
+		return SignedResult{}, err
+	}
+
 	successor, err := round.replayResult(h, native, c)
-	return SignedResult{successor}, err
+	return SignedResult{successor, *stored}, err
 }
 
 // ReplayConditional applies the deterministic relation. A successor by itself
 // supplies no authorization. Publication needs independent range evidence.
-func (round Round) ReplayConditional(ctx context.Context, r *protocol.ReplayRecord) (Successor, error) {
-	if r.Header.Kind == 0 {
+func (round Round) ReplayConditional(ctx context.Context, f *protocol.NativeReplay) (Successor, error) {
+	if f == nil || f.Public().Kind() == 0 {
 		return Successor{}, errors.New("unsigned draft result kind")
 	}
-	if r.IsValidator() {
-		native, c, err := round.evaluateValidator(ctx, r, (*state.RequestContext).ReplayKeyReveals)
-		if err != nil {
-			return Successor{}, err
-		}
-		root, err := r.BodyRoot()
-		if err != nil {
-			return Successor{}, err
-		}
-		header, err := round.finalizeReplay(r.BuildContext(), 0, r.Header.Kind, native, c, root, r.Header.Time)
-		if err != nil || header != r.Header {
-			return Successor{}, errors.Join(err, errors.New("validator result header differs from replay"))
-		}
-		return round.replayResult(header, native, c)
+	if err := ctx.Err(); err != nil {
+		return Successor{}, err
 	}
-	production, ok := r.Auction()
+	if f.Public().Body().IsValidator() {
+		return round.replayValidator(ctx, f)
+	}
+	return round.replayAuction(ctx, f.Public(), f)
+}
+
+// ReplayProvenPenalty checks all public constraints on an already authenticated
+// penalty. Its caller must separately establish the Accepted State relation.
+func (round Round) ReplayProvenPenalty(ctx context.Context, r *protocol.PublicReplay) (Successor, error) {
+	if err := r.CheckInvalidProjection(round.Native.Execution.MaxTransactions); err != nil {
+		return Successor{}, err
+	}
+	return round.replayAuction(ctx, *r, nil)
+}
+
+func (round Round) replayAuction(ctx context.Context, r protocol.PublicReplay, full *protocol.NativeReplay) (Successor, error) {
+	if err := ctx.Err(); err != nil {
+		return Successor{}, err
+	}
+	production, ok := r.Body().Auction()
 	if !ok {
 		return Successor{}, errors.New("missing production")
 	}
@@ -100,7 +164,7 @@ func (round Round) ReplayConditional(ctx context.Context, r *protocol.ReplayReco
 	if err := round.validateBid(&production.Open, auction, production.Winner.Bid, production.Winner.Descriptor); err != nil {
 		return Successor{}, err
 	}
-	selected, err := selection(&production.Open, &production.Winner.Bid, production.Selection.SignedTime)
+	selected, err := production.Open.SelectBid(&production.Winner.Bid, production.Selection.SignedTime)
 	if err != nil || selected != production.Selection {
 		return Successor{}, errors.Join(err, errors.New("selection differs from winner or deadline"))
 	}
@@ -114,25 +178,59 @@ func (round Round) ReplayConditional(ctx context.Context, r *protocol.ReplayReco
 		return Successor{}, err
 	}
 
-	native, candidate, predicate, computedFault, err := round.evaluateReplay(ctx, r, (*state.RequestContext).ReplayKeyReveals, start, end)
+	var native state.BidState
+	var candidate *execution.Candidate
+	if r.Header().Time < start {
+		err := errors.New("result before authorized window")
+		if full != nil {
+			return Successor{}, invalidDecision{err}
+		}
+		return Successor{}, err
+	}
+	if full == nil {
+		native, err = round.Native.ApplyDiscipline(production.Winner.Bid.SequencerIndex, production.Winner.Bid.Amount, r.Header().Time, protocol.InvalidPayload)
+		if err != nil {
+			return Successor{}, err
+		}
+	} else {
+		var predicate uint8
+		var computedFault *protocol.KeyRevealFaultLocator
+		native, candidate, predicate, computedFault, err = round.evaluateAuction(ctx, production, r.Header(), full.Candidate(), (*state.RequestContext).ReplayKeyReveals, end)
+		if err != nil {
+			return Successor{}, err
+		}
+		if (fault == nil) != (computedFault == nil) || fault != nil && *fault != *computedFault {
+			return Successor{}, protocol.ErrKeyRevealFaultLocator
+		}
+		if predicate != production.Decision.Predicate {
+			return Successor{}, errors.New("result predicate differs from replay")
+		}
+	}
+	root, err := r.Body().BodyRoot()
 	if err != nil {
 		return Successor{}, err
 	}
-	if (fault == nil) != (computedFault == nil) || fault != nil && *fault != *computedFault {
-		return Successor{}, protocol.ErrKeyRevealFaultLocator
-	}
-	if predicate != production.Decision.Predicate {
-		return Successor{}, errors.New("result predicate differs from replay")
-	}
-	root, err := r.BodyRoot()
-	if err != nil {
-		return Successor{}, err
-	}
-	header, err := round.finalizeReplay(production.Open.Context(), selected.SignedTime, r.Header.Kind, native, candidate, root, r.Header.Time)
-	if err != nil || header != r.Header {
+	header, err := round.finalizeReplay(production.Open.Context(), selected.SignedTime, r.Header().Kind, native, candidate, root, r.Header().Time)
+	if err != nil || header != r.Header() {
 		return Successor{}, errors.Join(err, errors.New("result header differs from replay"))
 	}
 	return round.replayResult(header, native, candidate)
+}
+
+func (round Round) replayValidator(ctx context.Context, r *protocol.NativeReplay) (Successor, error) {
+	native, c, err := round.evaluateValidator(ctx, r.Public().Body().BuildContext(), r.Candidate(), (*state.RequestContext).ReplayKeyReveals)
+	if err != nil {
+		return Successor{}, err
+	}
+	root, err := r.Public().Body().BodyRoot()
+	if err != nil {
+		return Successor{}, err
+	}
+	header, err := round.finalizeReplay(r.Public().Body().BuildContext(), 0, r.Public().Header().Kind, native, c, root, r.Public().Header().Time)
+	if err != nil || header != r.Public().Header() {
+		return Successor{}, errors.Join(err, errors.New("validator result header differs from replay"))
+	}
+	return round.replayResult(header, native, c)
 }
 
 func (round Round) replayResult(h protocol.ResultHeader, native state.BidState, c *execution.Candidate) (Successor, error) {
@@ -149,14 +247,21 @@ func (round Round) replayResult(h protocol.ResultHeader, native state.BidState, 
 		effect.block = c
 	case protocol.InvalidPayload:
 		// Only predicates that ran the complete candidate have an opening.
-		effect.opening = c
+		if c != nil && c.Block == nil {
+			effect.prefix = c.Witness
+		} else {
+			effect.opening = c
+		}
 	}
 	head := protocol.Head{H: h.Height, E: e, Time: h.Time, BlockID: common.Hash(id), ConsensusRoot: h.ConsensusRoot, ExecutionHash: h.ExecutionHash, ExecutionRoot: root}
 	return Successor{head, native, effect}, nil
 }
 
 // SignedResult is produced only after checking the historical role signatures.
-type SignedResult struct{ Successor }
+type SignedResult struct {
+	Successor
+	Replay protocol.NativeReplay
+}
 
 type Successor struct {
 	Head      protocol.Head
@@ -168,6 +273,14 @@ type Successor struct {
 // opening, and a result that needed no EL execution.
 type ExecutionEffect struct {
 	block, opening *execution.Candidate
+	prefix         *stateless.Witness
+}
+
+func (e ExecutionEffect) Witness() *stateless.Witness {
+	if c := e.Executed(); c != nil {
+		return c.Witness
+	}
+	return e.prefix
 }
 
 func (e ExecutionEffect) Block() *execution.Candidate   { return e.block }
@@ -253,23 +366,40 @@ func (n Round) PreExecuteNormal(ctx context.Context, o *protocol.Open, index uin
 	if err != nil {
 		return nil, err
 	}
-	// Check the auction-only fields here. The common path below loads
-	// and authenticates the execution parent once for both producers.
-	if err := n.Image.Schedule.CheckOpen(o); err != nil {
+	if err := n.checkBidContext(o); err != nil {
 		return nil, err
 	}
-	if expected, err := AuctionOpen(o.Context(), o.Attempt); err != nil || expected != *o {
-		return nil, errors.Join(errOpenMismatch, err)
-	}
-	return n.preExecuteNormal(ctx, o.Context(), FixedBid(index, input.BidGwei), &input.CandidateInput, request)
+	draft := newDraft(input.Transactions, input.KeyReveals, types.LatestSigner(n.Chain.Config()))
+	return n.preExecuteDraft(ctx, o.Context(), FixedBid(index, input.BidGwei), draft, request)
 }
 
-func (n Round) preExecuteNormal(ctx context.Context, o protocol.BuildContext, bid *BidTerms, input *protocol.CandidateInput, request state.RequestContext) (*CandidateTransition, error) {
-	size, err := protocol.SizeSSZ(input)
+// Check the auction-only fields before the common path authenticates the
+// execution parent for either producer.
+func (n Round) checkBidContext(o *protocol.Open) error {
+	if err := n.Image.Schedule.CheckOpen(o); err != nil {
+		return err
+	}
+	if expected, err := o.Context().AuctionOpen(o.Attempt); err != nil || expected != *o {
+		return errors.Join(errOpenMismatch, err)
+	}
+	return nil
+}
+
+func (n Round) preExecuteDraft(ctx context.Context, o protocol.BuildContext, bid *BidTerms, draft *candidateDraft, request state.RequestContext) (*CandidateTransition, error) {
+	input := draft.input()
+	size, err := protocol.SizeSSZ(&input)
 	if err != nil {
 		return nil, err
 	}
-	if uint64(size) > n.Native.Execution.MaxCandidateBytes || uint64(len(input.Transactions)) > n.Native.Execution.MaxTransactions { // #nosec G115 -- SizeSSZ returned a nonnegative byte count.
+	return n.preExecuteNormal(ctx, o, bid, normalInput{draft, size, draft.reveals}, request)
+}
+
+func (n Round) preExecuteNormal(ctx context.Context, o protocol.BuildContext, bid *BidTerms, input normalInput, request state.RequestContext) (*CandidateTransition, error) {
+	count, err := input.transactions.TransactionCount()
+	if err != nil {
+		return nil, err
+	}
+	if uint64(input.size) > n.Native.Execution.MaxCandidateBytes || uint64(count) > n.Native.Execution.MaxTransactions { // #nosec G115 -- nonnegative size and count from the candidate or draft.
 		return nil, errors.New("candidate exceeds parent execution limits")
 	}
 	parent, h, err := n.ProductionHeaders(o, bid)
@@ -277,20 +407,12 @@ func (n Round) preExecuteNormal(ctx context.Context, o protocol.BuildContext, bi
 		return nil, err
 	}
 	frozen := n.FrozenExecution()
-	frozen.KeyReveals, frozen.KeyRevealWitnesses = input.KeyReveals, request.KeyRevealWitnesses()
+	frozen.KeyReveals, frozen.KeyRevealWitnesses = input.reveals, request.KeyRevealWitnesses()
 	native, err := n.beginNormal(ctx, &frozen, h, o.Height, bid, request)
 	if err != nil {
 		return nil, err
 	}
-	txs := make(types.Transactions, len(input.Transactions))
-	for i, raw := range input.Transactions {
-		tx := new(types.Transaction)
-		if err := tx.UnmarshalBinary(raw); err != nil {
-			return nil, err
-		}
-		txs[i] = tx
-	}
-	c, executionErr := execution.ExecuteNormal(ctx, n.Chain, parent, n.Candidates, h, txs, frozen)
+	c, executionErr := execution.ExecuteInput(ctx, n.Chain, parent, n.Candidates, h, input.transactions, frozen)
 	if executionErr != nil {
 		if _, oversized := errors.AsType[*execution.BlockSizeError](executionErr); !oversized || c == nil {
 			return nil, executionErr

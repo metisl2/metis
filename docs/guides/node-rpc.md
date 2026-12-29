@@ -18,6 +18,10 @@ Use `rpc_modules` on the connection you intend to use. It lists namespaces. Chec
 - HTTP and WS start disabled. Each defaults to `eth,net,web3` when enabled. Configure them independently with [the endpoint flags](full-and-archive.md#json-rpc-endpoints). The server provides `rpc_modules` on each enabled endpoint.
 - Only WS and IPC carry subscriptions. The ordinary methods below work on any enabled transport with the required namespace and role.
 
+## Native replay availability
+
+`metis_getReplayRecord` returns full unsigned native bytes. A finalized height recovered from public DA may lack the original invalid candidate. In that case the call reports missing candidate data. [Restore the native candidate](full-and-archive.md#restore-a-native-candidate) before requesting the full record. `metis_getSignedRecord` also requires retained signatures. For INVALID_PAYLOAD, derive the [public projection](../design/da-settlement/proven-replay.md) before computing the DA RecordHash.
+
 ## Method coverage
 
 | Namespace | Methods, without the namespace prefix | Read or operation |
@@ -49,6 +53,7 @@ Use `rpc_modules` on the connection you intend to use. It lists namespaces. Chec
 | --- | --- |
 | `null` | A future H for `getCommonHead`, `getOutboxBlock`, `getAppliedOrigin` or `getSystemCalls`, an unassigned Sequencer, or an unallocated request can return `null`. A queued request has `Status: null`. Check `phase` before treating it as consumed. State methods can instead return an error for a future H. |
 | `executionTags.safe` or `executionTags.finalized` is `null` | No applicable authenticated anchor. A block query using the missing tag fails. Poll `metis_getSettlementHeads` before relying on that tag. |
+| `-32000` on a record read | For `native invalid candidate required`, [restore the candidate](full-and-archive.md#restore-a-native-candidate) at the requested H. For `original signed record unavailable`, request the original from a peer or archive that retains signatures. Public DA alone cannot reconstruct either missing input. |
 | `-32001` | Required local history is unavailable. Inspect `Ranges` in `metis-node status` for CL state (H), EL state, proofs, traces and indexes (E), first record and Witness pruning. Check signature retention separately. Retry the same target on a node with [the required history](full-and-archive.md#history-retention). |
 | `-32601` / `-32602` | Check the role, method and transport namespace for a missing method. Check argument encoding and limits for invalid parameters. |
 

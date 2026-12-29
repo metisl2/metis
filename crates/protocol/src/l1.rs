@@ -610,25 +610,48 @@ pub fn advancing_anchor(auth: &Value, parent: &Anchor, history: &Value) -> Resul
     Ok((child.number > parent.number).then_some(child))
 }
 
+#[derive(ssz_derive::Decode, tree_hash_derive::TreeHash)]
+struct Origin {
+    number: u64,
+    time: u64,
+    execution: Root,
+    state: Root,
+    genesis: Root,
+    authentication_version: Root,
+}
+
+/// The nested SSZ value committed by PublicationPlan. Decoding a preimage
+/// establishes its content, while History authenticates the underlying facts.
+#[derive(ssz_derive::Decode, tree_hash_derive::TreeHash)]
+pub struct AnchorValue {
+    origin: Origin,
+    finalized: Root,
+    slot: u64,
+    base_fee: Root,
+    blob_fee: Root,
+    fork_version: [u8; 4],
+}
+
 impl Anchor {
     /// SSZ root of the native source record (namespace 9).
     pub fn value_root(&self, authority: &Value, authentication_version: Root) -> Result<Root> {
-        let projection = container(&[
-            word(self.number),
-            word(self.time),
-            self.execution,
-            self.state,
-            fixed(&authority["genesis"])?,
-            authentication_version,
-        ]);
-        Ok(container(&[
-            projection,
-            self.finalized,
-            word(self.slot),
-            self.base_fee.to_le_bytes(),
-            self.blob_fee.to_le_bytes(),
-            chunks(&self.fork_version),
-        ]))
+        use tree_hash::TreeHash;
+        let value = AnchorValue {
+            origin: Origin {
+                number: self.number,
+                time: self.time,
+                execution: self.execution,
+                state: self.state,
+                genesis: fixed(&authority["genesis"])?,
+                authentication_version,
+            },
+            finalized: self.finalized,
+            slot: self.slot,
+            base_fee: self.base_fee.to_le_bytes(),
+            blob_fee: self.blob_fee.to_le_bytes(),
+            fork_version: self.fork_version,
+        };
+        Ok(value.tree_hash_root().0)
     }
 }
 

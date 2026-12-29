@@ -106,9 +106,12 @@ func TestPublicationVector(t *testing.T) {
 	source, err := jsonfile.Read[struct {
 		Manifest            da.BatchManifest
 		BlobVersionedHashes []common.Hash
-	}]("spec/testvectors/da/maximum-record-blobs.json")
+	}]("spec/testvectors/da/normal-record-blobs.json")
 	if err != nil {
 		t.Fatal(err)
+	}
+	if len(source.BlobVersionedHashes) != 9 || source.Manifest.EncodedLength <= 8*da.BlobCapacity || source.Manifest.EncodedLength > 9*da.BlobCapacity {
+		t.Fatal("expected nine NORMAL carriers")
 	}
 	batch, err := source.Manifest.ID()
 	if err != nil {

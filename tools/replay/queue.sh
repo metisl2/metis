@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-go test -count=1 ./rpc -run '^TestArchivedSystemIntervals$/^queue$'
-go test -count=1 ./node -run '^TestFullOriginQueueAndMinBond$'
-cargo test --locked -p metis-execution-stf maximum_funded_prefix
+node tools/run-go-tests.mjs ./rpc TestArchivedSystemIntervals/queue
+node tools/run-go-tests.mjs ./node TestFullOriginQueueAndMinBond
+cargo nextest run --locked -p metis-execution-stf --lib --no-tests=fail -- --exact queue::maximum_funded_prefix

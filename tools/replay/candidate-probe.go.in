@@ -1,0 +1,267 @@
+// This package is built only inside a temporary copy of the locked geth.
+package candidateprobe
+
+import (
+	"encoding/binary"
+	"encoding/json"
+	"os"
+	"runtime"
+	"strconv"
+	"strings"
+	"sync"
+)
+
+type event struct {
+	ID        string `json:"id"`
+	Event     string `json:"event"`
+	Source    string `json:"source"`
+	Index     int    `json:"index"`
+	Size      int    `json:"bytes"`
+	Execution int    `json:"execution"`
+	Buffer    int    `json:"buffer"`
+	Site      string `json:"site"`
+	Owner     int    `json:"owner,omitempty"`
+	Height    int    `json:"height,omitempty"`
+	Child     int    `json:"child,omitempty"`
+	Offset    int    `json:"offset,omitempty"`
+	Length    int    `json:"length,omitempty"`
+	Slot      string `json:"slot,omitempty"`
+	Read      int    `json:"read,omitempty"`
+	Phase     string `json:"phase,omitempty"`
+}
+
+var mu sync.Mutex
+var id string
+var events []event
+var index, execution int
+var reads map[string]int
+
+type owner struct {
+	name   string
+	number int
+	height int
+}
+
+var sources map[*byte]owner
+
+// Pin actual buffers until End. Independently derive the expected transaction
+// interval from the V1 offsets, without calling the production layout reader.
+func identify(b []byte, origin owner) owner {
+	if len(b) == 0 {
+		return origin
+	}
+	p := &b[0]
+	if prior, ok := sources[p]; ok {
+		return prior
+	}
+	origin.number = len(sources) + 1
+	sources[p] = origin
+	return origin
+}
+
+func transaction(raw []byte, i int) (int, []byte) {
+	offset := func(at int) int { return int(binary.LittleEndian.Uint32(raw[at:])) }
+	start, end := offset(0), offset(4)
+	first := offset(start)
+	pos := 4 * i
+	if start != 8 || pos < 0 || pos >= first {
+		panic("invalid reader position")
+	}
+	if pos+4 < first {
+		end = start + offset(start+pos+4)
+	}
+	at := start + offset(start+pos)
+	return at, raw[at:end:end]
+}
+
+// Cases serialize transaction execution. Empty byte lists have no physical
+// buffer identity. Require zero length and capacity for those requests.
+var reader *event
+
+func Observe[T ~[]byte](kind string, b T) T {
+	Hit(kind, -1, b)
+	return b
+}
+
+func Slot(kind string, key, raw []byte) {
+	parts := []string{strconv.Itoa(int(key[0]))}
+	for rest := key[1:]; len(rest) > 0; rest = rest[8:] {
+		parts = append(parts, strconv.FormatUint(binary.BigEndian.Uint64(rest), 10))
+	}
+	hit(kind, int(key[0]), raw, strings.Join(parts, "/"))
+}
+
+// A physical row ends in the intent, signature or unsigned marker. Iterator
+// prefixes omit that byte. Other journal namespaces begin with ASCII.
+func Row(op string, key, raw []byte) {
+	if len(key) == 0 || key[0] < 1 || key[0] > 5 {
+		return
+	}
+	marker := key[len(key)-1]
+	if len(key)%8 != 2 || marker > 2 {
+		panic("invalid signing row")
+	}
+	Slot("db-"+op+"-"+[]string{"intent", "signature", "unsigned"}[marker], key[:len(key)-1], raw)
+}
+
+func Next(it interface {
+	Next() bool
+	Key() []byte
+}, prefix []byte) bool {
+	ok := it.Next()
+	if len(prefix) > 0 && prefix[0] >= 1 && prefix[0] <= 5 {
+		if ok {
+			Row("iter", it.Key(), nil)
+		} else {
+			Slot("db-end", prefix, nil)
+		}
+	}
+	return ok
+}
+
+func Begin(name string) {
+	if os.Getenv("METIS_CANDIDATE_EVENTS") == "" {
+		return
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if id != "" {
+		panic("overlapping operation")
+	}
+	id = name
+	sources = make(map[*byte]owner)
+	reads = make(map[string]int)
+	reader = nil
+	index, execution = -1, 0
+	events = []event{{ID: id, Event: "begin", Index: -1}}
+}
+
+func End() {
+	mu.Lock()
+	defer mu.Unlock()
+	if id == "" {
+		return
+	}
+	if reader != nil {
+		panic("reader did not reach geth")
+	}
+	file, err := os.OpenFile(os.Getenv("METIS_CANDIDATE_EVENTS"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0600)
+	if err != nil {
+		panic(err)
+	}
+	enc := json.NewEncoder(file)
+	for _, e := range append(events, event{ID: id, Event: "end", Index: -1}) {
+		if err = enc.Encode(e); err != nil {
+			panic(err)
+		}
+	}
+	if err = file.Close(); err != nil {
+		panic(err)
+	}
+	sources, events, reader, id = nil, nil, nil, ""
+}
+
+func Hit(kind string, i int, raw []byte) { hit(kind, i, raw, "") }
+
+func hit(kind string, i int, raw []byte, slot string) {
+	mu.Lock()
+	defer mu.Unlock()
+	if id == "" {
+		return
+	}
+	var pcs [28]uintptr
+	frames := runtime.CallersFrames(pcs[:runtime.Callers(2, pcs[:])])
+	var sites []string
+	for {
+		frame, more := frames.Next()
+		if strings.Contains(frame.Function, "metisl2/metis/") || strings.Contains(frame.Function, "types.(*Transaction).UnmarshalBinary") {
+			sites = append(sites, frame.Function[strings.LastIndex(frame.Function, "/")+1:])
+		}
+		if !more || len(sites) == 20 {
+			break
+		}
+	}
+	site := strings.Join(sites, " ")
+	// A read-only map lookup can borrow the bytes. Only map insertions
+	// retain a string independently of the mutable signed bid.
+	if kind == "copy-map" && strings.HasPrefix(site, "signer.ReceiptKey consensus.(*Auction).freezeAttempt ") {
+		return
+	}
+	src := "input"
+	switch {
+	case strings.Contains(site, "checkDutySchedule"):
+		src = "schedule"
+	case strings.Contains(site, "checkDeliveredCandidate"):
+		src = "receipt"
+	case strings.Contains(site, "prepareResult"):
+		src = "lock"
+	case strings.Contains(site, "CheckInstalledDecision"):
+		src = "installed"
+	case strings.Contains(site, "RecoverResult"):
+		src = "sealed"
+	case strings.Contains(site, "loadReplay") || strings.Contains(site, "LoadReplay") || strings.Contains(site, "LoadPublicReplay"):
+		src = "history"
+	case strings.Contains(site, "restorePending") || strings.Contains(site, "selectNextRecord") || strings.Contains(site, "resumeProduction"):
+		src = "wal"
+	case strings.Contains(site, "SignBid") || strings.Contains(site, "buildFreshPoolBid"):
+		src = "bid"
+	}
+	if kind == "record" && i == 0 && strings.Contains(site, "DecodeSelectionMaterials") {
+		kind = "selection"
+	}
+	o := owner{name: src}
+	if kind == "record" || kind == "replay" {
+		o.height = i
+	}
+	o = identify(raw, o)
+	e := event{ID: id, Event: kind, Source: o.name, Index: i, Size: len(raw), Buffer: o.number, Site: site, Height: o.height, Slot: slot}
+	// A borrowed iterator may return the same address more than once.
+	// Buffer describes storage, while Read and Source describe this access.
+	if kind == "history-entry" || kind == "sealed" || kind == "wal-get" || strings.HasPrefix(kind, "db-") {
+		reads[kind]++
+		e.Read, e.Source = reads[kind], src
+	}
+	switch {
+	case strings.Contains(site, "skipAccountSuffix"):
+		e.Phase = "trim"
+	case strings.Contains(site, "verifyAdmissionWitness"):
+		e.Phase = "witness"
+	case strings.Contains(site, "QueueTransition") && !strings.Contains(site, "ExecuteNormal"):
+		e.Phase = "queue"
+	case strings.Contains(site, "OriginTransition") && !strings.Contains(site, "ExecuteNormal"):
+		e.Phase = "origin"
+	case strings.Contains(site, "ExecuteNormal"):
+		e.Phase = "main"
+	}
+	switch kind {
+	case "state", "witness-state", "queue-state", "origin-state":
+		execution++
+		index = -1
+	case "reader":
+		if reader != nil {
+			panic("unfinished reader")
+		}
+		at, b := transaction(raw, i)
+		e.Offset, e.Length, e.Child = at, len(b), identify(b, owner{}).number
+		reader = &e
+	case "position", "draft-sender", "draft-request":
+		index = i
+	case "geth", "geth-ok", "geth-error":
+		e.Index = index
+		if reader != nil {
+			if e.Buffer != reader.Child || len(raw) != reader.Length || cap(raw) != len(raw) {
+				reader = nil
+				panic("geth input differs from candidate interval")
+			}
+			e.Index, e.Source, e.Height, e.Owner = reader.Index, reader.Source, reader.Height, reader.Buffer
+			if kind != "geth" {
+				reader = nil
+			}
+		}
+	}
+	e.Execution = execution
+	if e.Phase == "trim" {
+		e.Execution = 0
+	}
+	events = append(events, e)
+}

@@ -18,7 +18,8 @@ Set `NODE_DIR` to the running member's data directory. The CLI reads its saved l
 ```sh
 build/metis-node status --datadir "$NODE_DIR" |
   jq '{Role, Head, LastAdvance, SyncMode, State, Reason, Source, ProgressObserved,
-       Remote, RangesAtH, Ranges, History, Settlement, SettlementCheck, Production}'
+       Remote, RangesAtH, Ranges, History, HistoryWitness, HistoryDiskDelta,
+       Settlement, SettlementCheck, Production}'
 ```
 
 `/ready` returns the process ID. Use `Head.H`, `Head.E` and `Head.BlockID` to identify the last installed state. During production both `/head` and `/status` continue to serve the last complete Head. `LastAdvance` first appears when H increases in this process, including completion of a pending write during startup. Restarting at an already published Head leaves it absent until the next advance. A `safety_halt` overrides normal progress.
@@ -54,7 +55,7 @@ Check the role and compare the two heights with the node's status. A safety halt
 
 ## Reading the metrics
 
-Counters accumulate within one process lifetime. Histograms record one completed operation per observation and expose `_count`, `_sum` and cumulative `_bucket` series. Time measurements use seconds. A failed attempt and its successful retry each contribute an observation. Scraping snapshots node state and in-memory telemetry. The history maintenance worker refreshes index coverage after installation and on periodic maintenance. A scrape reads the published CommonHead and L1 origin together and can complete while the validator holds the coordinator through a recovery round.
+Process counters restart with the node. History release counters come from the durable maintenance cursor. Histograms record one completed operation per observation and expose `_count`, `_sum` and cumulative `_bucket` series. Time measurements use seconds. A failed attempt and its successful retry each contribute an observation. Scraping snapshots node state and in-memory telemetry. The history maintenance worker refreshes index coverage after installation and on periodic maintenance. A scrape reads the published CommonHead and L1 origin together and can complete while the validator holds the coordinator through a recovery round.
 
 ### Common head and L1
 
@@ -79,7 +80,11 @@ Counters accumulate within one process lifetime. Histograms record one completed
 | `metis_sync_remote_consensus_height`, `metis_sync_remote_execution_height`, `metis_sync_remote_observed_timestamp_seconds` | Gauges | H, E and receipt time of the last observed Status, progress update or history page. Reading cached progress does not refresh the timestamp. Values can decrease when the source changes. |
 | `metis_sync_stage_duration_seconds{stage,result}` | Histogram | `header_fetch` fetches a header page, `bundle_fetch` fetches the signed replay inputs or an explicit archive bundle. `replay_local` executes a signed record against the local parent state. `witness_fetch` fetches segmented archive Witnesses, and `replay_verify` runs the archive Witness check. `install` covers local verification through commit. Nested durations overlap. |
 | `metis_sync_failures_total{reason}` | Counter | The last failed attempt determines the reason. If fallback fails, diagnostics include the earlier range attempts. Exhausted Finalized candidates report the last candidate’s height, BatchCommitment and cause. Interrupted public steps report `history interrupted`. Reasons include `source_unavailable`, `missing_history`, `missing_witness`, `invalid_header`, `invalid_bundle`, `unsupported_version`, `no_header_service`, `conflict`, `timeout`, `canceled`, `superseded` and `other`. Gateway reconciliation excludes cancellations and superseded steps. Public page processing returns before counting a stopped context or superseded step. Discovery or admission failures before a counted attempt can leave this counter unchanged. |
-| `metis_history_maintenance_duration_seconds{task,result}` | Histogram | One pass of `tx_index`, `witness_prune` or `state_prune`. Results distinguish `advanced`, `no_work`, `waiting` for a prerequisite, and `error`. |
+| `metis_history_maintenance_duration_seconds{task,result}` | Histogram | One pass of index, archive, signature, `history_witness`, execution Witness or state maintenance. Results distinguish `advanced`, `no_work`, `waiting` for a prerequisite, and `error`. |
+| `metis_history_pruned_through_height` | Gauge | Highest consecutive processed Accepted endpoint, including native ranges verified and preserved. See [History retention](full-and-archive.md#native-l1-history-retention) for blockers. |
+| `metis_history_released_objects_total` | Counter | Distinct native L1 proof objects actually released. Shared references do not add to this counter. |
+| `metis_history_released_bytes_total` | Counter | Cumulative logical proof bytes removed. |
+| `metis_history_compaction_disk_delta_bytes` | Gauge | Last CL file size after compaction minus size before it, including concurrent writes. Negative means smaller. Resets to zero on restart. |
 | `metis_history_available_from_height{dataset}` | Gauge | Query floors from local history coverage. `cl_state` uses H. `el_state`, `proof`, `evm_trace`, `tx_index`, `log_index` use E. |
 | `metis_log_index_available_to_height` | Gauge | Highest indexed E. Both log index bounds are absent when coverage is unavailable. |
 | `metis_witness_pruned_through_height` | Gauge | Highest consecutively pruned witness H. Individual holes above the contiguous prefix do not advance it. |
@@ -153,7 +158,7 @@ Compare `bid_gwei` with the parent `bid_balance_gwei`, local `bid_reserve_gwei` 
 | `metis_rpc_http_requests_in_flight` | Gauge | HTTP requests inside the JSON-RPC handler, including time a state query spends waiting for state rotation. |
 | `metis_ledger_replay_heights_total` | Counter | Heights verified while rebuilding historical native ledgers. Includes internal replay work with node telemetry. Current and verified predecessor ledger reads add zero. |
 | `metis_ledger_replay_duration_seconds{result}` | Histogram | Time reconstructing a ledger after admission. Compare with request duration to distinguish replay work from queueing. |
-| `metis_state_writer_wait_duration_seconds{operation}` | Histogram | Time waiting for exclusive access to the state generation for `range` installation or `rotation`. Excludes work after lock acquisition. |
+| `metis_state_writer_wait_duration_seconds{operation}` | Histogram | Time waiting for readers to release the current state generation before `range` installation, `rotation` or a retention commit (`history_witness`, `signature_prune`, `witness_prune`). Excludes archive checks before queuing, the commit and subsequent compaction. |
 | `metis_rpc_http_request_duration_seconds{status_class}` | Histogram | One observation per HTTP request, including a whole batch. Classes are `2xx`, `4xx`, `5xx`, `other`. |
 | `metis_rpc_calls_total{method_group,result}` | Counter | One per inbound Geth method dispatch on HTTP, WS and IPC, including subscription requests, client notifications and individual batch items. Outbound subscription events do not enter the call counter. HTTP duration and in-flight series cover ordinary HTTP RPC only. Groups are `chain`, `state`, `logs`, `proof`, `trace`, `tx_submit`, `metis`, `other`. Results are `ok`, `invalid_request`, `method_not_found`, `invalid_params`, `unavailable` for a typed history error (-32001), `timeout` for a dispatch timeout (-32002), and `error` for other server failures. Invalid HTTP or whole-batch rejection can precede dispatch. |
 | `metis_txpool_transactions{state}` | Gauge | Local pool sizes for `pending` and `queued`. |

@@ -274,13 +274,13 @@ func ProposalCount(db ethdb.KeyValueReader, height, attempt, index uint64) (uint
 
 // Receipts in a closed earlier attempt and losing revisions of a current bid
 // create no obligation to deliver the winning candidate.
-func stageAuctionReceipts(db ethdb.KeyValueStore, batch ethdb.Batch, r *protocol.ReplayRecord) error {
-	auction, _ := r.Auction()
-	active, err := ActiveAttempt(db, r.Header.Height, protocol.FirstAttempt)
+func stageAuctionReceipts(db ethdb.KeyValueStore, batch ethdb.Batch, r *protocol.NativeReplay) error {
+	auction, _ := r.Public().Body().Auction()
+	active, err := ActiveAttempt(db, r.Public().Header().Height, protocol.FirstAttempt)
 	if err != nil {
 		return err
 	}
-	prefix := binary.BigEndian.AppendUint64([]byte(bidReceiptPrefix), r.Header.Height)
+	prefix := binary.BigEndian.AppendUint64([]byte(bidReceiptPrefix), r.Public().Header().Height)
 	return visitRetiredRows(db, batch, prefix, func(k, v []byte) error {
 		suffix := k[len(prefix):]
 		if len(suffix) != 16 {

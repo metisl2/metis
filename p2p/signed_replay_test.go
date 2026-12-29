@@ -22,8 +22,8 @@ func TestSignedReplayWireVector(t *testing.T) {
 			ContentHash                         common.Hash
 		}
 		ArchiveWitnessRelay struct {
-			Height uint64
-			SSZ    hexutil.Bytes
+			Height            uint64
+			SSZ, AlternateSSZ hexutil.Bytes
 		}
 	}]("../spec/testvectors/public-wire.json")
 	if err != nil {
@@ -75,5 +75,9 @@ func TestSignedReplayWireVector(t *testing.T) {
 	raw, err = protocol.MarshalSSZ(&archiveWitnessRequest{Kind: relayBundleManifest, Request: request})
 	if err != nil || !bytes.Equal(raw, v.ArchiveWitnessRelay.SSZ) {
 		t.Fatal("archive Witness relay request differs from the independent SSZ vector", err)
+	}
+	raw, err = protocol.MarshalSSZ(&archiveWitnessRequest{Kind: relayBundleManifest | relayAlternate, Request: request})
+	if err != nil || !bytes.Equal(raw, v.ArchiveWitnessRelay.AlternateSSZ) {
+		t.Fatal("alternate Archive relay request differs from the independent SSZ vector", err)
 	}
 }

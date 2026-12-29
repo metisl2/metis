@@ -88,13 +88,13 @@ func (n *View) VaultFlows(h *types.Header) (*execution.VaultFlows, error) {
 	if h.RequestsHash == nil || types.CalcRequestsHash(requests) != *h.RequestsHash {
 		return nil, errors.New("vault index execution requests differ from the authenticated header")
 	}
-	record, err := n.InstalledReplay(*h.SlotNumber)
+	record, err := n.InstalledPublicReplay(*h.SlotNumber)
 	if err != nil {
 		return nil, err
 	}
-	auction, won := record.Auction()
+	auction, won := record.Body().Auction()
 	bid := auction.Winner.Bid
-	if record.Header.Kind != uint8(protocol.Normal) || record.Header.ExecutionHash != h.Hash() || !won && h.Coinbase != common.Address(native.Validator) || won && (bid.ExecutionHash != h.Hash() || common.Address(native.Members[bid.SequencerIndex].Beneficiary) != h.Coinbase) {
+	if record.Header().Kind != uint8(protocol.Normal) || record.Header().ExecutionHash != h.Hash() || !won && h.Coinbase != common.Address(native.Validator) || won && (bid.ExecutionHash != h.Hash() || common.Address(native.Members[bid.SequencerIndex].Beneficiary) != h.Coinbase) {
 		return nil, errors.New("vault history differs from installed NORMAL")
 	}
 	rewards := nativeState.Rewards{Coinbase: h.Coinbase, ValidatorBeneficiary: common.Address(native.Validator), BidGwei: bid.Amount}

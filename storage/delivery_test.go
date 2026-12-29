@@ -107,9 +107,9 @@ func TestDeliveryReadRetry(t *testing.T) {
 }
 
 func TestRetireCircuitActualNotice(t *testing.T) {
-	var r protocol.ReplayRecord
+
 	var auction protocol.AuctionBuild
-	r.Header.Height, auction.Open.Height = 1, 1
+	auction.Open.Height = 1
 	auction.Selection.AuctionID = common.Hash{7}
 	selection, err := auction.Selection.SelectionID()
 	if err != nil {
@@ -121,7 +121,7 @@ func TestRetireCircuitActualNotice(t *testing.T) {
 	if bodyErr != nil {
 		t.Fatal(bodyErr)
 	}
-	r.ResultBody = body
+
 	t.Run("late preparation cannot close absence judgment", func(t *testing.T) {
 		db := memorydb.New()
 		defer func() { _ = db.Close() }()
@@ -132,14 +132,13 @@ func TestRetireCircuitActualNotice(t *testing.T) {
 		if err := StorePreparedDelivery(db, auction.Open.Height, notice.RevealDeadline+1, []byte{1}); err != nil {
 			t.Fatal(err)
 		}
-		absent := r
-		absent.Header.Kind = uint8(protocol.NoReveal)
-		if err := stageCircuitDuties(db, nil, &absent); err != nil {
+
+		if err := stageCircuitDuties(db, nil, body, protocol.NoReveal); err != nil {
 			t.Fatal("incomplete service conflicted with authenticated final absence", err)
 		}
 		rows := db.NewBatch()
 		defer rows.Close()
-		if err := stageCircuitDuties(db, rows, &absent); err == nil {
+		if err := stageCircuitDuties(db, rows, body, protocol.NoReveal); err == nil {
 			t.Fatal("retired unsigned absence judgment")
 		}
 	})
@@ -171,7 +170,7 @@ func TestRetireCircuitActualNotice(t *testing.T) {
 			}
 			b := db.NewBatch()
 			defer b.Close()
-			if err := stageCircuitDuties(db, b, &r); err != nil {
+			if err := stageCircuitDuties(db, b, body, protocol.Normal); err != nil {
 				if !tc.wrongStart && !tc.wrongJudgment {
 					t.Fatal(err)
 				}
@@ -185,7 +184,7 @@ func TestRetireCircuitActualNotice(t *testing.T) {
 func TestCircuitAbsenceEvidence(t *testing.T) {
 	db := memorydb.New()
 	defer func() { _ = db.Close() }()
-	var r protocol.ReplayRecord
+
 	var auction protocol.AuctionBuild
 	auction.Open.Height = 1
 	auction.Selection.SignedTime = 10
@@ -197,13 +196,8 @@ func TestCircuitAbsenceEvidence(t *testing.T) {
 	if _, err := BeginCircuit(db, 1, auction.Selection.AuctionID, selection, recovery, 10); err != nil {
 		t.Fatal(err)
 	}
-	body, bodyErr := auction.Body()
-	if bodyErr != nil {
-		t.Fatal(bodyErr)
-	}
-	r.ResultBody = body
 	obs := DeliveryObservation{At: 13}
-	if err := obs.CheckAbsence(db, &r, recovery, 12); !errors.Is(err, ErrConflictingSigningIntent) {
+	if err := obs.CheckAbsence(db, auction, recovery, 12); !errors.Is(err, ErrConflictingSigningIntent) {
 		t.Fatal("retagged Direct receipt accepted as local absence", err)
 	}
 	facts := protocol.CircuitJudgment{Auction: auction.Selection.AuctionID, Selection: selection}

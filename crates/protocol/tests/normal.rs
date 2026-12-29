@@ -1,5 +1,7 @@
 #[path = "../../test-support/archive.rs"]
 mod archive;
+#[path = "../../test-support/replay.rs"]
+mod replay;
 use archive::Fixture;
 #[path = "support/signature.rs"]
 mod signing;
@@ -7,17 +9,40 @@ mod signing;
 use alloy_primitives::hex;
 use metis_protocol::{
     Hash,
-    normal::{Input, ReplayRecord, ResultBody},
+    normal::{Input, NativeReplay, PublicReplay, ReplayRecord, ResultBody},
     payload::{ObjectDescriptor, payload_commitment},
 };
 use ssz::{Decode, Encode};
 use tree_hash::TreeHash;
 
 #[test]
+fn replay_candidate_limits() {
+    let bytes = include_bytes!("../../../spec/testvectors/normal.ssz");
+    let record = ReplayRecord::from_ssz_bytes(bytes).unwrap();
+    let outcomes = [1_048_575, 1_048_576, 8_388_608, 8_388_609].map(|limit| {
+        let mut body = record.body.clone();
+        body.context.max_candidate_bytes = limit;
+        replay::rebind_auction(&mut body);
+        let mut header = record.header.clone();
+        header.body_root = body.root();
+        let raw = replay::wire(&header, &body, record.original());
+        let public = PublicReplay::from_ssz_bytes(&raw);
+        let native = NativeReplay::from_ssz_bytes(&raw);
+        (public.is_ok(), native.is_ok())
+    });
+    assert_eq!(outcomes, [false, true, true, false].map(|ok| (ok, ok)));
+}
+
+#[test]
 fn signed_normal_vector() {
     let bytes = include_bytes!("../../../spec/testvectors/normal.ssz");
     let record = ReplayRecord::from_ssz_bytes(bytes).unwrap();
     assert_eq!(record.as_ssz_bytes(), bytes);
+    let mut raw = record.public().as_ssz_bytes();
+    assert!(record.public().matches_ssz(&raw));
+    assert!(!record.public().matches_ssz(&raw[..raw.len() - 1]));
+    *raw.last_mut().unwrap() ^= 1;
+    assert!(!record.public().matches_ssz(&raw));
     let commitments: serde_json::Value =
         serde_json::from_str(include_str!("../../../spec/genesis/commitments.json")).unwrap();
     let parent = &record.body.context.parent;
@@ -63,8 +88,8 @@ fn signed_normal_vector() {
     ] {
         signing::signature(tag, root.0, sig, signer);
     }
-    let input = Input::from_ssz_bytes(&record.original_input).unwrap();
-    assert_eq!(input.as_ssz_bytes().as_slice(), &record.original_input[..]);
+    let input = Input::from_ssz_bytes(record.original()).unwrap();
+    assert_eq!(input.as_ssz_bytes().as_slice(), record.original());
     assert_eq!(input.transactions.len(), 4);
     assert_eq!(
         record.body.auction().unwrap().decision_window_start,
@@ -72,7 +97,7 @@ fn signed_normal_vector() {
     );
     assert_eq!(
         record.body.auction().unwrap().descriptor,
-        ObjectDescriptor::new(1, 1, &record.original_input)
+        ObjectDescriptor::new(1, 1, record.original())
     );
     assert_eq!(
         payload_commitment(

@@ -24,11 +24,13 @@ type Records struct {
 type recordStore interface {
 	ethdb.KeyValueReader
 	ethdb.Iteratee
+	ethdb.ReverseIteratee
 }
 
 func NewRecords(head protocol.Head, image *genesis.Image, base *protocol.Head, cl recordStore, anchorRoot common.Hash, headerByHash func(common.Hash) *types.Header) Records {
 	return Records{headerByHash, head, image, base, cl, anchorRoot}
 }
+
 func (r Records) Head() protocol.Head { return r.head }
 
 // HistoryBaseHeight is the snapshot height preceding local replay history.
@@ -50,6 +52,29 @@ func (n Records) FirstRecord() uint64 {
 	return 1
 }
 
+func (n Records) inReplayRange(h uint64) bool {
+	return h > n.HistoryBaseHeight() && h <= n.head.H
+}
+
+// FirstReplay returns the complete native suffix for a pinned historical view.
+func (n Records) FirstReplay(end uint64) (uint64, error) {
+	if !n.inReplayRange(end) {
+		return 0, nil
+	}
+	first := n.FirstRecord()
+	gap, found, err := storage.LastMissingCandidate(n.cl, first, end)
+	if err != nil {
+		return 0, err
+	}
+	if !found {
+		return first, nil
+	}
+	if gap == end {
+		return 0, nil
+	}
+	return gap + 1, nil
+}
+
 func (n Records) FirstSignedRecord() (uint64, error) {
 	first := n.FirstRecord()
 	if first == 0 {
@@ -62,31 +87,75 @@ var ErrSignedRecordUnavailable = storage.ErrSignedRecordUnavailable
 
 // InstalledRecord reads the original signed bytes for a published height.
 func (n Records) InstalledRecord(height uint64) ([]byte, error) {
-	if height == 0 || height > n.head.H || (n.historyBase != nil && height <= n.historyBase.H) {
-		return nil, errors.New("height outside installed history")
+	row, err := n.InstalledReplay(height)
+	if err != nil {
+		return nil, err
 	}
-	return storage.ReadSignedRecord(n.cl, height)
+	raw, _, err := storage.EncodeSignedRecord(n.cl, row)
+	return raw, err
 }
 
-// InstalledReplay returns the canonical source inputs at a jointly installed height.
-func (n Records) InstalledReplay(height uint64) (protocol.ReplayRecord, error) {
-	if height == 0 || height > n.head.H || (n.historyBase != nil && height <= n.historyBase.H) {
-		return protocol.ReplayRecord{}, errors.New("height outside installed history")
+// CanServeCachedReplay checks whether a previously loaded native record is
+// still available in this view. A cache miss must open the full record.
+func (n Records) CanServeCachedReplay(height uint64) (bool, error) {
+	if !n.inReplayRange(height) {
+		return false, nil
 	}
-	raw, err := n.cl.Get(storage.ReplayKey(height))
+	missing, err := n.cl.Has(storage.MissingCandidateKey(height))
+	return !missing && err == nil, err
+}
+
+func (n Records) InstalledPublicReplay(height uint64) (protocol.PublicReplay, error) {
+	if !n.inReplayRange(height) {
+		return protocol.PublicReplay{}, errors.New("height outside installed history")
+	}
+	p, err := storage.LoadPublicReplay(n.cl, height)
 	if err != nil {
-		return protocol.ReplayRecord{}, err
+		return protocol.PublicReplay{}, err
 	}
-	var replay protocol.ReplayRecord
-	err = protocol.UnmarshalSSZ(&replay, raw)
-	return replay, err
+	if p.Header().NetworkInstanceID != n.image.NetworkInstanceID() {
+		return protocol.PublicReplay{}, errors.New("installed replay belongs to another network")
+	}
+	return p, nil
+}
+
+func (n Records) InstalledReplay(height uint64) (storage.ReplayRow, error) {
+	p, err := n.InstalledPublicReplay(height)
+	if err != nil {
+		return storage.ReplayRow{}, err
+	}
+	return storage.OpenReplay(n.cl, p)
+}
+
+func (n Records) InstalledNativeReplay(height uint64) (protocol.NativeReplay, error) {
+	row, err := n.InstalledReplay(height)
+	if err != nil {
+		return protocol.NativeReplay{}, err
+	}
+	return row.RequireNative()
+}
+
+// ReplayAvailability is a discovery hint for a pinned history view. A
+// mandatory native input error fails the request. Missing or damaged
+// optional witnesses only make the signed representation unavailable.
+func (n Records) ReplayAvailability(height uint64) (protocol.NativeReplay, bool, error) {
+	row, err := n.InstalledReplay(height)
+	if err != nil {
+		return protocol.NativeReplay{}, false, err
+	}
+	f, err := row.RequireNative()
+	if err != nil {
+		return protocol.NativeReplay{}, false, err
+	}
+	return f, storage.CheckSignedRecord(n.cl, row) == nil, nil
 }
 
 func (n Records) SignedHeaderAt(height uint64) (protocol.SignedHeader, error) {
-	if height == 0 || height > n.head.H || (n.historyBase != nil && height <= n.historyBase.H) {
-		return protocol.SignedHeader{}, errors.New("height outside installed history")
+	p, err := n.InstalledPublicReplay(height)
+	if err != nil {
+		return protocol.SignedHeader{}, err
 	}
-	return storage.ReadSignedHeader(n.cl, height)
+	return storage.LoadSignedHeader(n.cl, p)
 }
 
 // InstalledHeadAt returns the common commit identity at a published consensus height.
@@ -105,11 +174,11 @@ func (n Records) InstalledHeadAt(height uint64) (protocol.Head, error) {
 	if height == 0 {
 		return n.GenesisHead(), nil
 	}
-	replay, err := n.InstalledReplay(height)
+	replay, err := n.InstalledPublicReplay(height)
 	if err != nil {
 		return protocol.Head{}, err
 	}
-	return n.HeadAt(replay.Header)
+	return n.HeadAt(replay.Header())
 }
 
 // BlockIDAt returns the committed identity used to reconcile overlapping histories.

@@ -1,16 +1,17 @@
 package main
 
 import (
-	"github.com/metisl2/metis/internal/cli"
-
 	"context"
 	"errors"
+	"fmt"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/spf13/cobra"
 
 	"github.com/metisl2/metis/da"
 	"github.com/metisl2/metis/genesis"
+	"github.com/metisl2/metis/internal/cli"
+	"github.com/metisl2/metis/internal/noderun"
 	"github.com/metisl2/metis/internal/recoveryarchive"
 	"github.com/metisl2/metis/node"
 )
@@ -20,6 +21,7 @@ func releaseInputsCommand() *cobra.Command {
 	db := cmd.Flags().String("archive", "", "exclusive Prepared Archive directory")
 	dir := cmd.Flags().String("datadir", "", "closed node data directory")
 	source := cmd.Flags().String("network", "", "approved Genesis network directory")
+	config := cmd.Flags().String("node-config", "", "node configuration with two authorized Archive peers and their fixed seeds")
 	archives := cmd.Flags().String("recovery-archives", "", "JSON array of two independent signature recovery mounts")
 	route := cmd.Flags().String("route", "", "approved settlement route for the completed task")
 	window := cmd.Flags().Uint64("history.signatures", da.DefaultSignatureHistory, "minimum local signature retention in consensus heights")
@@ -36,12 +38,12 @@ func releaseInputsCommand() *cobra.Command {
 		if err != nil {
 			return err
 		}
-		return releaseInputs(cmd.Context(), img, *dir, *db, *route, *archives, id, *window)
+		return releaseInputs(cmd.Context(), img, *dir, *db, *route, *archives, id, *window, *config)
 	})
 	return cmd
 }
 
-func releaseInputs(ctx context.Context, img *genesis.Image, dir, db, route, archives string, id common.Hash, window uint64) (err error) {
+func releaseInputs(ctx context.Context, img *genesis.Image, dir, db, route, archives string, id common.Hash, window uint64, config string) (err error) {
 	n, err := node.OpenNodeContext(ctx, dir, img)
 	if err != nil {
 		return err
@@ -52,7 +54,25 @@ func releaseInputs(ctx context.Context, img *genesis.Image, dir, db, route, arch
 		return err
 	}
 	defer func() { err = errors.Join(err, a.Close()) }()
-	return recoveryarchive.ReleasePrepared(ctx, img, n, a, route, archives, id, window)
+	open := func(ctx context.Context) (map[string]da.NativeReader, func() error, error) {
+		if config == "" {
+			return nil, nil, errors.New("--node-config required for invalid candidates")
+		}
+		return noderun.OpenArchivePeers(ctx, n, dir, config, "")
+	}
+	if err := recoveryarchive.ReleasePrepared(ctx, img, n, a, route, archives, id, window, open); err != nil {
+		if ctx.Err() == nil {
+			first, size, readErr := a.PendingCandidates(ctx)
+			if readErr != nil {
+				return errors.Join(err, fmt.Errorf("pending invalid candidates: %w", readErr))
+			}
+			if first != 0 {
+				return fmt.Errorf("%w (archive retains invalid candidates from H%d, %d logical bytes)", err, first, size)
+			}
+		}
+		return err
+	}
+	return nil
 }
 
 func inputPinCommand(name string, pin bool) *cobra.Command {

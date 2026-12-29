@@ -1,0 +1,46 @@
+// Only the temporary geth copy imports the probe. Use two equal encodings at
+// distinct offsets to calibrate the actual UnmarshalBinary argument check.
+package candidateprobe_test
+
+import (
+	"bytes"
+	"encoding/binary"
+	"testing"
+
+	probe "github.com/ethereum/go-ethereum/candidateprobe"
+	"github.com/ethereum/go-ethereum/core/types"
+)
+
+func TestReaderInterval(t *testing.T) {
+	tx, err := types.NewTx(&types.LegacyTx{Nonce: 17}).MarshalBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw := make([]byte, 16+2*len(tx), 17+2*len(tx))
+	for i, v := range []int{8, len(raw), 8, 8 + len(tx)} {
+		binary.LittleEndian.PutUint32(raw[i*4:], uint32(v))
+	}
+	mid := 16 + copy(raw[16:], tx)
+	copy(raw[mid:], tx)
+	second := raw[mid:len(raw):len(raw)]
+	for name, b := range map[string][]byte{
+		"match": second, "previous": raw[16:mid:mid], "other": bytes.Clone(raw)[mid:],
+		"copy": bytes.Clone(second), "short": second[: len(second)-1 : len(second)-1], "capacity": raw[mid:],
+	} {
+		t.Run(name, func(t *testing.T) {
+			probe.Begin(name)
+			defer probe.End()
+			probe.Hit("reader", 1, raw)
+			if name != "match" {
+				defer func() {
+					if got := recover(); got != "geth input differs from candidate interval" {
+						t.Fatalf("expected physical interval rejection, got %v", got)
+					}
+				}()
+			}
+			if err := new(types.Transaction).UnmarshalBinary(b); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}

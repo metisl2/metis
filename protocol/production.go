@@ -57,35 +57,44 @@ type AuctionBuild struct {
 	Decision  AuctionDecision
 }
 
-func (a AuctionBuild) buildContext() BuildContext   { return a.Open.Context() }
+func (a AuctionBuild) buildContext() BuildContext { return a.Open.Context() }
+
 func (v ValidatorBuild) buildContext() BuildContext { return v.Context }
+
 func (b ResultBody) BuildContext() BuildContext {
 	if b.producer == nil {
 		return BuildContext{}
 	}
 	return b.producer.buildContext()
 }
+
 func (b ResultBody) Auction() (AuctionBuild, bool) {
 	a, ok := b.producer.(AuctionBuild)
 	return a, ok
 }
+
 func (b ResultBody) ValidatorBuild() (ValidatorBuild, bool) {
 	v, ok := b.producer.(ValidatorBuild)
 	return v, ok
 }
+
 func (b ResultBody) IsValidator() bool {
 	_, ok := b.producer.(ValidatorBuild)
 	return ok
 }
+
 func (b ResultBody) Attempt() uint64 {
 	a, _ := b.Auction()
 	return a.Open.Attempt
 }
+
 func (b ResultBody) Decision() AuctionDecision {
 	a, _ := b.Auction()
 	return a.Decision
 }
+
 func (v ValidatorBuild) Body() ResultBody { return ResultBody{v} }
+
 func (a AuctionBuild) Body() (ResultBody, error) {
 	if _, err := a.Decision.KeyRevealFault(); err != nil {
 		return ResultBody{}, err
@@ -131,35 +140,61 @@ func (b ResultBody) wire() (resultBodySSZ, error) {
 func (b ResultBody) BodyRoot() (common.Hash, error) { return b.HashTreeRoot() }
 
 func (r *Record) BodyRoot() (common.Hash, error) {
-	replay, err := r.ReplayInputs()
+	body, err := r.Body()
 	if err != nil {
 		return common.Hash{}, err
 	}
-	return replay.BodyRoot()
+	return body.BodyRoot()
 }
 
 func (b BuildContext) ValidatorPayload(raw []byte) (Hash, error) {
+	return b.validatorPayload(DescribeObject(CandidateObject, NativeSSZ, raw))
+}
+
+// TakeValidatorPayload binds the newly encoded local draft to the same
+// bytes that will be sealed. The caller transfers ownership on success.
+func (b BuildContext) TakeValidatorPayload(raw []byte) (CandidateBytes, Hash, error) {
+	if len(raw) == 0 || len(raw) > MaxCandidateBytes || uint64(len(raw)) > b.MaxCandidateBytes {
+		return CandidateBytes{}, Hash{}, errProduction
+	}
+	data := CandidateBytes{raw: raw, descriptor: DescribeObject(CandidateObject, NativeSSZ, raw)}
+	payload, err := b.validatorPayload(data.descriptor)
+	if err != nil {
+		return CandidateBytes{}, Hash{}, err
+	}
+	return data, payload, nil
+}
+
+func (b BuildContext) validatorPayload(d ObjectDescriptor) (Hash, error) {
 	root, err := HashTreeRoot(&b)
 	if err != nil {
 		return Hash{}, err
 	}
-	return PayloadCommitment(Hash(root), DescribeObject(CandidateObject, NativeSSZ, raw), nil), nil
+	return PayloadCommitment(Hash(root), d, nil), nil
 }
 
-// CheckPayload authenticates the exact delivered bytes before any decoding,
-// including malformed deliveries and candidates with no key reveals.
-func (r *ReplayRecord) CheckPayload() (Hash, error) {
-	if v, ok := r.ValidatorBuild(); ok {
-		if CommitResult(r.Header.Kind) != Normal || len(r.OriginalInput) == 0 || uint64(len(r.OriginalInput)) > v.Context.MaxCandidateBytes {
+// CheckPayload checks a live delivery without constructing retained history.
+func (r *Record) CheckPayload() (Hash, error) {
+	body, err := r.Body()
+	if err != nil {
+		return Hash{}, err
+	}
+	return body.checkPayload(CommitResult(r.Header.Kind), CandidateBytes{raw: r.OriginalInput}, false)
+}
+
+func (body ResultBody) checkPayload(kind CommitResult, input CandidateBytes, public bool) (Hash, error) {
+	original := input.raw
+	if v, ok := body.ValidatorBuild(); ok {
+		if kind != Normal || len(original) == 0 || uint64(len(original)) > v.Context.MaxCandidateBytes {
 			return Hash{}, errProduction
 		}
-		p, err := v.Context.ValidatorPayload(r.OriginalInput)
+		p, err := v.Context.validatorPayload(input.describe())
 		if err != nil || p != v.Payload {
 			return Hash{}, errors.New("validator payload differs from build context")
 		}
 		return p, nil
 	}
-	a, ok := r.Auction()
+	a, ok := body.Auction()
 	if !ok {
 		return Hash{}, errProduction
 	}
@@ -167,11 +202,11 @@ func (r *ReplayRecord) CheckPayload() (Hash, error) {
 	if d.ObjectType != CandidateObject || d.CodecVersion != NativeSSZ || d.OriginalByteLength == 0 || d.OriginalByteLength > a.Open.MaxCandidateBytes {
 		return Hash{}, errors.New("invalid candidate descriptor")
 	}
-	if CommitResult(r.Header.Kind) == NoReveal {
-		if len(r.OriginalInput) != 0 {
+	if kind == NoReveal {
+		if len(original) != 0 {
 			return Hash{}, errors.New("unexpected delivery for NO_REVEAL")
 		}
-	} else if d != DescribeObject(CandidateObject, NativeSSZ, r.OriginalInput) {
+	} else if !public && d != input.describe() {
 		return Hash{}, errors.New("unattributable candidate")
 	}
 	id, err := a.Open.AuctionID()
@@ -179,6 +214,68 @@ func (r *ReplayRecord) CheckPayload() (Hash, error) {
 		return Hash{}, errors.New("invalid auction payload")
 	}
 	return b.Payload, nil
+}
+
+// ReconstructPublicReplay derives the omitted commitments from retained fields.
+// Signed and complete unsigned sources instead check their existing commitments.
+func ReconstructPublicReplay(header ResultHeader, body ResultBody, input []byte) (PublicReplay, ReplayObligations, error) {
+	var r PublicReplay
+	var auth ReplayObligations
+	var bidRoot, winner common.Hash
+	var payload Hash
+	var err error
+	c := body.BuildContext()
+	if CommitResult(header.Kind) != InvalidPayload && (CommitResult(header.Kind) == NoReveal) != (len(input) == 0) || uint64(len(input)) > c.MaxCandidateBytes {
+		return r, auth, errProduction
+	}
+	if a, ok := body.Auction(); ok {
+		d := a.Winner.Descriptor
+		if CommitResult(header.Kind) == Normal {
+			d = DescribeObject(CandidateObject, NativeSSZ, input)
+		} else if d.ObjectType != CandidateObject || d.CodecVersion != NativeSSZ || d.OriginalByteLength == 0 || d.OriginalByteLength > c.MaxCandidateBytes {
+			return r, auth, errProduction
+		}
+		a.Winner.Descriptor = d
+		b := &a.Winner.Bid
+		b.AuctionID, err = a.Open.AuctionID()
+		if err != nil {
+			return r, auth, err
+		}
+		payload = PayloadCommitment(Hash(b.AuctionID), d, nil)
+		b.Payload = payload
+		a.Selection, bidRoot, err = a.Open.selectBid(b, a.Selection.SignedTime)
+		if err != nil {
+			return r, auth, err
+		}
+		winner = a.Selection.WinningBid
+		body = ResultBody{a}
+	} else if body.IsValidator() && CommitResult(header.Kind) == Normal {
+		payload, err = c.ValidatorPayload(input)
+		if err != nil {
+			return r, auth, err
+		}
+		body = ValidatorBuild{Context: c, Payload: payload}.Body()
+	} else {
+		return r, auth, errProduction
+	}
+	header.BodyRoot, err = body.BodyRoot()
+	if err != nil {
+		return r, auth, err
+	}
+	r = PublicReplay{header: header, body: body, tail: append([]byte(nil), input...)}
+	r.reveals, err = r.checkedTail()
+	if err != nil {
+		return PublicReplay{}, auth, err
+	}
+	if err = r.bind(nil); err != nil {
+		return PublicReplay{}, auth, err
+	}
+	auth.roles, err = r.roleStatements(bidRoot, winner)
+	if err != nil {
+		return PublicReplay{}, auth, err
+	}
+	auth.reveals, err = r.revealStatements(payload)
+	return r, auth, err
 }
 
 // The historical schema stores only the unsigned decision and detached
@@ -195,13 +292,30 @@ type recordSSZ struct {
 	KeyRevealWitnesses []KeyRevealSidecar `ssz-max:"16"`
 }
 
-func (r *ReplayRecord) wire() (replaySSZ, error) {
-	b, err := r.ResultBody.wire()
-	return replaySSZ{r.Header, b, r.OriginalInput}, err
+func (p PublicReplay) wire(tail []byte) (replaySSZ, error) {
+	body, err := p.body.wire()
+	return replaySSZ{p.header, body, tail}, err
 }
-func (w *replaySSZ) inputs() (ReplayRecord, error) {
-	body, err := w.Body.decode()
-	return ReplayRecord{ResultBody: body, Header: w.Header, OriginalInput: w.OriginalInput}, err
+
+// The locked SSZ decoder allocates its byte lists. No part of the decoded
+// record borrows the caller's input buffer.
+func decodeReplayWire(raw []byte) (ResultHeader, ResultBody, []byte, error) {
+	var wire replaySSZ
+	if len(raw) == 0 || len(raw) > MaxRecordBytes {
+		return ResultHeader{}, ResultBody{}, nil, errors.New("invalid replay record length")
+	}
+	if err := sszCodec.UnmarshalSSZ(&wire, raw); err != nil {
+		return ResultHeader{}, ResultBody{}, nil, err
+	}
+	match, err := matchesSSZ(&wire, raw)
+	if err != nil {
+		return ResultHeader{}, ResultBody{}, nil, err
+	}
+	if !match {
+		return ResultHeader{}, ResultBody{}, nil, errors.New("noncanonical replay")
+	}
+	body, err := wire.Body.decode()
+	return wire.Header, body, wire.OriginalInput, err
 }
 
 func (w *resultBodySSZ) decode() (ResultBody, error) {
@@ -223,62 +337,55 @@ func (w *resultBodySSZ) decode() (ResultBody, error) {
 }
 
 func (r *Record) wire() (recordSSZ, error) {
-	replay, err := r.ReplayInputs()
+	body, err := r.Body()
 	if err != nil {
 		return recordSSZ{}, err
 	}
-	w, err := replay.wire()
-	return recordSSZ{w, r.RawSignatures(), r.SignerKeys, r.KeyRevealWitnesses}, err
+	b, err := body.wire()
+	return recordSSZ{replaySSZ{r.Header, b, r.OriginalInput}, r.RawSignatures(), r.SignerKeys, r.KeyRevealWitnesses}, err
 }
-func (r *ReplayRecord) UnmarshalSSZ(raw []byte) error {
-	var wire replaySSZ
-	if err := sszCodec.UnmarshalSSZ(&wire, raw); err != nil {
-		return err
-	}
-	next, err := wire.inputs()
-	if err != nil {
-		return err
-	}
-	*r = next
-	return nil
-}
+
 func (r *Record) UnmarshalSSZ(raw []byte) error {
 	var wire recordSSZ
 	if err := sszCodec.UnmarshalSSZ(&wire, raw); err != nil {
 		return err
 	}
-	replay, err := wire.Replay.inputs()
+	body, err := wire.Replay.Body.decode()
 	if err != nil {
 		return err
 	}
-	if len(wire.Signatures) != replay.SignatureCount() {
+	if len(wire.Signatures) != body.SignatureCount() {
 		return errors.New("incorrect role signature count")
 	}
-	*r = replay.signed(wire.Signatures, wire.SignerKeys, wire.KeyRevealWitnesses)
+	*r = body.signed(wire.Replay.Header, wire.Replay.OriginalInput, wire.Signatures, wire.SignerKeys, wire.KeyRevealWitnesses)
 	return nil
 }
-func (r ReplayRecord) MarshalSSZ() ([]byte, error) {
-	wire, err := r.wire()
+
+func (p PublicReplay) marshal(tail []byte) ([]byte, error) {
+	wire, err := p.wire(tail)
 	if err != nil {
 		return nil, err
 	}
 	return sszCodec.MarshalSSZ(&wire)
 }
-func (r ReplayRecord) SizeSSZ() int {
-	wire, err := r.wire()
+
+func (p PublicReplay) MarshalSSZ() ([]byte, error) { return p.marshal(p.tail) }
+
+func (f NativeReplay) MarshalSSZ() ([]byte, error) { return f.public.marshal(f.original()) }
+
+func (p PublicReplay) SizeSSZ() int {
+	wire, err := p.wire(p.tail)
 	if err != nil {
 		return 0
 	}
-	size, _ := sszCodec.SizeSSZ(&wire)
-	return size
+	n, _ := sszCodec.SizeSSZ(&wire)
+	return n
 }
-func (r ReplayRecord) HashTreeRoot() ([32]byte, error) {
-	wire, err := r.wire()
-	if err != nil {
-		return [32]byte{}, err
-	}
-	return sszCodec.HashTreeRoot(&wire)
+
+func (f NativeReplay) SizeSSZ() int {
+	return f.public.SizeSSZ() - len(f.public.tail) + len(f.original())
 }
+
 func (r Record) MarshalSSZ() ([]byte, error) {
 	wire, err := r.wire()
 	if err != nil {
@@ -286,6 +393,7 @@ func (r Record) MarshalSSZ() ([]byte, error) {
 	}
 	return sszCodec.MarshalSSZ(&wire)
 }
+
 func (r Record) SizeSSZ() int {
 	wire, err := r.wire()
 	if err != nil {
@@ -294,6 +402,7 @@ func (r Record) SizeSSZ() int {
 	size, _ := sszCodec.SizeSSZ(&wire)
 	return size
 }
+
 func (r Record) HashTreeRoot() ([32]byte, error) {
 	wire, err := r.wire()
 	if err != nil {
@@ -309,6 +418,7 @@ func (r ResultBody) MarshalSSZ() ([]byte, error) {
 	}
 	return sszCodec.MarshalSSZ(&wire)
 }
+
 func (r ResultBody) SizeSSZ() int {
 	wire, err := r.wire()
 	if err != nil {
@@ -317,6 +427,7 @@ func (r ResultBody) SizeSSZ() int {
 	size, _ := sszCodec.SizeSSZ(&wire)
 	return size
 }
+
 func (r ResultBody) HashTreeRoot() ([32]byte, error) {
 	wire, err := r.wire()
 	if err != nil {
@@ -324,6 +435,7 @@ func (r ResultBody) HashTreeRoot() ([32]byte, error) {
 	}
 	return sszCodec.HashTreeRoot(&wire)
 }
+
 func (b *ResultBody) UnmarshalSSZ(raw []byte) error {
 	var wire resultBodySSZ
 	if err := sszCodec.UnmarshalSSZ(&wire, raw); err != nil {
@@ -334,4 +446,9 @@ func (b *ResultBody) UnmarshalSSZ(raw []byte) error {
 		*b = body
 	}
 	return err
+}
+
+// ReplayPrefixSize returns the unsigned container size before its variable tail.
+func (b ResultBody) ReplayPrefixSize() int {
+	return PublicReplay{body: b}.SizeSSZ()
 }

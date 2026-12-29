@@ -28,7 +28,7 @@ For consecutive signed history, `HeadersByRange` returns the signed headers and 
 
 The receiver authenticates the announced header where applicable, matches the signed Record to it, and authenticates the L1 source against the installed parent. It re-executes the Record once against its installed CL and EL state, verifies the signatures and result commitments, and checks local auction observations, signer authorizations and pending commit ownership before advancing the Common Head. Installation stores the state Witness collected during local execution. Retained signed records remain available for synchronization after their state Witnesses are pruned. Callers requiring an archived state Witness request it through the explicit history and Witness page services.
 
-Proof-backed and Accepted-finalized range installation can require archived state Witnesses after the original signatures have been retired. A Full Gateway can relay a missing Witness for an installed height from its pinned Archives whose persisted verification covers that height. The bounded `history/archive-witness-relay` request contains an SSZ `uint8` selector and up to 256 request bytes. Selectors 1, 2, and 3 carry the ordinary replay-bundle manifest, Witness-page manifest, and replay-bundle or Witness-page chunk requests respectively. The response carries the matching service response, bounded at 64 KiB. The Gateway makes an ordinary history request to the Archive, and the caller verifies the objects and range evidence before installation. Independent Archive audits use the ordinary history requests and scope partial Witness transfers to the Archive PeerID.
+Proof-backed and Accepted-finalized range installation can require archived state Witnesses after the original signatures have been retired. A Full Gateway can relay a missing Witness for an installed height from its pinned Archives whose persisted verification covers that height. The bounded `history/archive-witness-relay` request contains an SSZ `uint8` selector and up to 256 request bytes. The low seven bits select the method. Values 1, 2, and 3 carry the ordinary replay-bundle manifest, Witness-page manifest, and replay-bundle or Witness-page chunk requests respectively. Bit 7 requests the second verified Archive first when both are eligible. The client sets the same preference on the Manifest, pages and chunks of one attempt. The response carries the matching service response, bounded at 64 KiB. The Gateway makes an ordinary history request to the Archive, and the caller verifies the objects and range evidence before installation. Independent Archive audits use the ordinary history requests and scope partial Witness transfers to the Archive PeerID.
 
 Use the header's signed `ExecutionTime` to select the result-signing rules for both the next height and a potential conflict with installed history. When the activation is known but the local build lacks its rules, ignore the announcement without scoring it as an invalid signature. Do not store it as authenticated evidence, halt for a conflict or advance the head. A synchronization attempt reports the missing version and activation time. A bad signature under supported rules still fails authentication and peer validation.
 
@@ -95,21 +95,27 @@ H100 NORMAL -> H101 NO_REVEAL -> H102 INVALID_PAYLOAD -> H103 NORMAL
 E90            E90               E90                   E91
 ```
 
-Starting from the authentication Genesis (H=0, E=G) or the jointly installed parent anchor, all real H values are continuously obtained, including three types of results. No Bid/Attempt/SAFETY_HALT results produce virtual height. Each H authentication provides real parent BlockID, historical permissions, applicable native SSZ/signature/time, and complete preimage. CL/EL can be replayed independently. NORMAL: Joint installation and advancement of E; CL-only results only install CL and inherit the execution anchor. The independent geth Downloader/EVM Head cannot be used to skip consensus-specific blocks or replace H with the E axis. Bounded parallel Header/Body/preimage prefetching and parsing are allowed; the authoritative historical role authentication is based on the real parent CL, and state transitions and Commit are completed in order of H. A separate Header Chain does not establish subsequent roles, states, or ultimate authority.
+Starting at authenticated Genesis (H=0, E=G) or an installed joint anchor, process every H in sequence. A closed Attempt without a Bid and a SAFETY_HALT create no height. Authenticate each result against the real parent BlockID, historical roles, version, times and applicable evidence. NORMAL advances E and installs CL and EL together. CL-only results advance H and inherit the execution anchor. An independent geth Downloader or header chain cannot establish the intervening state and roles. Bounded prefetch and decoding may run in parallel. Authenticate successors and commit in H order.
 
 #### 8.4.1 P2P / Ethereum DA Shared Replay Import Pipeline
 
-P2P retrieves the jointly installed SignedBlock, Body/Candidate, and necessary specification preimage; DA Derivation authenticates the ordered BatchIDs of each accepted range. For every Batch it recovers the Manifest, publications and original Blobs from authenticated Ethereum history and the DA Archive, then verifies KZG commitments, versioned hashes, 254-bit packing, Segments and the replay commitment. Both sources are converted into the same source history specification input, without using an independent DA StateDB, and do not install unknown CL/EL states directly from L1 declarations or ZK public outputs.
+P2P supplies signed records or canonical replay inputs with the required openings and range evidence. DA derivation authenticates the ordered BatchIDs of each Accepted range. Recover the Manifest, publications and original Blobs for each Batch from authenticated Ethereum history and the DA Archive. Verify KZG commitments, versioned hashes, 254-bit packing, Segments, ReplayCommitment and AuthListCommitment. Both paths derive the same public records and execute against an authenticated parent. A public output alone cannot install a CL/EL state.
+
+Apply the [online installation](../da-settlement/proven-replay.md#online-range-installation) and [recovery](../da-settlement/proven-replay.md#recovery) rules for the selected evidence:
+
+- Signed import checks the original signatures and historical signer openings. An approved independent Signature Proof can authenticate the exact derived obligations for a range. Without either form of authentication or applicable Accepted-finalized coverage, installation remains pending.
+- For Accepted-finalized replay verify the specific AcceptedID, Ethereum finality, registered checkpoint, ordered Manifests and endpoints. Check the historical program for each interval. An independent Signature Proof alone establishes neither finality nor the validity of a penalty.
+- Signed, Safe and online UPDATEs require the native Source for the exact parent. Offline finalized recovery may substitute approved History evidence for covered UPDATEs. Check penalty approval independently. An uncovered INVALID_PAYLOAD requires the original candidate and native rejudgment against its parent and witness. Safe replay produces a provisional view only.
 
 ```mermaid
 flowchart TD
-    P["P2P: SignedBlock / Preimage restoration"] --> I["Common Replay Import"]
+    P["P2P: signed or proof-backed records"] --> I["Common Replay Import"]
     D["Ethereum DA: Recover and authenticate every Batch in the range"] --> I
     A["DA Archive / Archive Node: Preimage and Historical Data"] --> P
     A --> D
     L["Independent Ethereum CL/EL / History Witness"] --> I
-    I --> V["Execution time and version / Parent Anchor / Signature / Complete CL/EL STF"]
-    V --> C["CommitSignedResult: Co-durable installation"]
+    I --> V["Parent, time, version, authentication evidence and CL/EL replay"]
+    V --> C["Publish verified history and Common Head atomically"]
     C --> H["CommonHeadUpdated"]
     S["L1Settlement: Authenticated Accepted Evidence"] --> F["FinalityTracker"]
     C --> F
@@ -118,17 +124,21 @@ flowchart TD
 Logical Import API (working name, not frozen Wire Schema):
 
 ```text
-ImportReplay(source, authenticatedParent, record, historyEvidence):
-    authenticate the parent, Open time and version and require canonical signed inputs
-    verify original consensus signatures, historical roles and required L1 facts
-    authenticate body/descriptor/raw transaction commitments
-    if identical history is already installed and verified:
-        require exact BlockID, CL/EL roots, execution anchor and applicable original inputs
-        reuse previously verified full STF result; never apply economic effects twice
-    else:
-        require contiguous current parent and resolve any local signer responsibility
-        verifiedTransition = replay complete deterministic transition (CL + applicable EL)
-        CommitSignedResult(exactSignedResult, verifiedTransition)
+ImportReplay(source, authenticatedParent, interval, evidence):
+    bind evidence to the exact interval, parent and historical rules
+    resolve local signing and delivery responsibilities before installation
+    for each H in order:
+        authenticate parent, Open time, version, historical roles and required L1 facts
+        derive canonical public inputs and ordered authentication obligations
+        verify signatures or bind obligations to the applicable range evidence
+        verify descriptors, required native inputs and applicable penalty evidence
+        if overlapping installed history:
+            compare inputs, BlockID, roots and execution anchor; check original obligations
+            reuse the verified transition only for matching history
+        else:
+            stage deterministic transition (CL + applicable EL) from the current parent
+    verify all commitments, range evidence and required endpoints
+    publish the verified installation and coverage atomically
     return authenticated common anchor or classified failure
 ```
 
@@ -229,7 +239,7 @@ The number of Peers, DHT routing results, maximum H/E, cumulative workload, and 
 | Data Category | Source available / Retention constraints applied |
 | --- | --- |
 | Current Open / Plan / winning Bid / Selection / RecoveryNotice / Selected Reveal | Core Circuit and necessary recovery services, durable preimages, and historically certified closures; the old recovery cycles are archived by responsibility/audit, and there is no requirement for entering the Replay input for the final result |
-| SignedBlock, historical snapshots, and attribution evidence have been installed together. | Full Node actual retention scope, Archive Node, local archive or authentication Replay DA recovery; maintain all three types of real data |
+| Signed records, historical snapshots and attribution evidence | Retain original inputs on native Archives under the applicable custody policy. Public DA can recover the public projection. |
 | Signed L1PublicationPlan / L1Anchor UPDATE vs. actual specification input | Precise preimage; recovered from P2P or Replay DA, non-replaceable |
 | Ethereum History: Finality/Header/Fork/Successive History: Witness | Independent sources/historical object services and verifiable archives; can reconstruct the same facts, according to DA/ZK §10 authentication; not a substitute for signed preimages |
 | It has been actually incorporated into regular transactions, MPT/IMT call data, RootIdentity, Outbox history, and system results | Complete original bytes or a deterministic recovery authentication relationship; no additional network service authority is added |
@@ -239,9 +249,15 @@ The number of Peers, DHT routing results, maximum H/E, cumulative workload, and 
 | No selected candidate | No public archiving required; retain locally and securely purge in accordance with §7.7 of this document |
 | Node Key, OperatorKey, Internal WAL, Private SafeSigner Records, Management Interface | Prohibited from being publicly accessed via standard networks; protected instance failover follows original responsibility rules |
 
-ContentHash, PeerID, Status, cache, and ordinary Receipts do not replace the original protocol signature, state, or finality proof. The same authentication preimage obtained from different data sources can be reused; the "NOT_FOUND" status does not prove that the entire network does not exist. Original invalid bytes cannot be reencoded; for objectively exceeding limits, only bounded authentication evidence required by the registered invalidity predicate is allowed; Replay DA preserves the canonical unsigned inputs for each installed height, including BuildContext, the Result signing preimage, candidate bytes, transactions and frozen plans. Only auction inputs carry a winning Bid preimage, a Selection, a signed `DecisionWindowStart` and applicable fault evidence. Live Notices stay in the delivery and local authorization paths. Derivable State Witness and execution results can be reconstructed according to the main specification §7.2 and DA/ZK §3, §8; the auxiliary History Witness is reconstructed based on the same facts as in §5.5, without being forced to publish repeatedly or fix as signature bytes. P2P services are not formal Ethereum DA, full proof, or long-term recovery guarantee themselves; the system-level archive obligation adheres to the main specification §7.2 and §8.3, and does not disappear due to Full Node pruning or cache eviction.
+ContentHash, PeerID, Status, caches and ordinary receipts confer no authentication authority. `NOT_FOUND` describes one source. The same authenticated preimage can be reused across sources.
+
+Replay DA carries the [public projection P](../da-settlement/proven-replay.md#public-and-native-replay-records). NORMAL retains the original candidate. NO_REVEAL has no delivered input. For INVALID_PAYLOAD, P carries the ordered reveal commitments in place of the original candidate. Preserve the exact delivered bytes separately, including malformed bytes. To restore the unsigned native record F, verify the descriptor and require its full projection to match P. Keep original signatures, role openings and required reveal witnesses under their own retention rules. Only auction inputs carry a winning Bid, Selection, signed `DecisionWindowStart` and applicable fault evidence. Live Notices remain in the delivery and local authorization paths.
+
+Reconstruct derivable State Witnesses and execution results under the main specification §7.2 and DA/ZK §3, §8. Reconstructed History Witnesses must authenticate the same facts under §5.5. Full Node pruning and cache eviction leave system archive obligations under §7.2 and §8.3 in force.
 
 Prune Full Nodes only after verifying access to the necessary history. Archive Nodes store data to reconstruct historical states and Witnesses. The DA Publisher archives the original Blobs and Manifest in one S3 bucket before broadcast under DA/ZK §14.1. Retain the L1 identities and authentication evidence after release together with the historical version rules, signer keys and evidence. Merely storing decompressed Records or network ContentHashes cannot replace the recoverability of original Blobs. Independent redundant archiving and actual recovery verification precede the pruning of unique copies. HTTP/CDN/object storage/mirrors are only used for content addressing; authentication remains performed using original bytes, KZG, Ethereum authorities and the original codec and protocol versions as specified, without granting roles or payment rights. P2P data retrieval for Hidden Core remains Relay-only, with public network Peer connections not enabled for downloading DA/historical materials; access is obtained through approved Gateways or independently controlled L1/DA/archive adaptation boundaries on the same host, and external client permissions are not automatically extended to core P2P ACLs. Unverified external suggestions do not enter CommonHead.
+
+For an UPDATE with a missing local Source, treat the native bundle as unavailable even if the execution Witness is retained. A Gateway that releases native material must retain the authenticated ordered Manifest and support the authorized archive relay for the affected heights. Use verified coverage of the requested height. The client tracks up to two attempts per Gateway and height within the range download. On a failed transfer, missing source or invalid state Witness, fetch a fresh Manifest with the alternate preference. A valid representation can have different content hashes. Check each chunk against its own Manifest. Resume a partial Witness only for the same Witness index, peer and route (direct, primary relay or alternate relay). A different relay preference starts from byte zero even if the Gateway and advertised Witness index are unchanged. Verify the source and replay the Witness against the tentative parent before advancing the download cursor. An authenticated finality contradiction goes to the installer for confirmation and a safety halt. Keep the range unpublished until full installation checks pass. Invalidate cached native bundles when their underlying proofs retire. Keep independently available ReplayRecords, public keys and INHERIT services accessible.
 
 ### 9.2 Snapshot and Fast Synchronization Boundaries
 
@@ -336,3 +352,11 @@ Local status/price/TxPool policy differences do not prove the maliciousness of o
 
 
 The Archive recovery snapshot stream uses the request sequence `AcceptedID[32] || RegisteredID[32] || byteOffset:uint64-le`. An offset is aligned to the existing 64 KiB history chunk size. The response contains one chunk and a shorter successful response terminates the file. The request uses the background stream budget. The receiver uses the local approved checkpoint identity and validates the final snapshot and both state roots before installation.
+
+### Native Source after offline recovery
+
+At the next online UPDATE require native History against the actual parent Published, including a retry of the last CL-only candidate. A recovered preimage or proof of a previous height cannot satisfy this request. Preserve record, public-key and fragment service independently. No wire format changes are required.
+
+### Availability of complete replay
+
+Serve complete unsigned F on history/replay-records and check the transmitted hash over F. Report FirstReplay as the longest contiguous suffix ending at the requested view, or zero when the endpoint lacks F. Omit references outside the available suffix. Check raw signature availability independently. Keep native candidate preimages after retiring signatures or execution Witnesses.

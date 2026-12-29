@@ -115,6 +115,33 @@ mod tests {
     use ssz_types::typenum::U16;
 
     #[test]
+    fn key_reveal_sidecar_wire_limits() {
+        // Construct the offsets independently of the SSZ encoder.
+        let wire = |key: u32, proof: u32, payload: usize| {
+            let mut bytes = vec![0; 74];
+            bytes.extend(key.to_le_bytes());
+            bytes.extend(proof.to_le_bytes());
+            bytes.resize(82 + payload, 0);
+            bytes
+        };
+        let max = wire(82, 82 + 8192, 8192 + 65536);
+        let decoded = KeyRevealSidecar::from_ssz_bytes(&max).unwrap();
+        assert_eq!(decoded.public_key.len(), 8192);
+        assert_eq!(decoded.proof.len(), 65536);
+        assert_eq!(decoded.as_ssz_bytes(), max);
+        for (key, proof, payload) in [
+            (82, 82 + 8193, 8193 + 1),
+            (82, 83, 1 + 65537),
+            (81, 83, 3),
+            (83, 83, 3),
+            (82, 81, 3),
+            (82, 86, 3),
+        ] {
+            assert!(KeyRevealSidecar::from_ssz_bytes(&wire(key, proof, payload)).is_err());
+        }
+    }
+
+    #[test]
     fn shared_key_reveal_commitment() {
         let vector: serde_json::Value = serde_json::from_str(include_str!(
             "../../../spec/testvectors/requests/key-reveal-commitment.json"

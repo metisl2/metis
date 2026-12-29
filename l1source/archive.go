@@ -36,6 +36,10 @@ type Archive struct {
 	authority Authority
 	mu        sync.Mutex
 	haltProof atomic.Pointer[History]
+
+	// CheckInterval compares an authenticated endpoint with installed replay
+	// facts. An incomplete ancestry proof is never supplied as coverage.
+	CheckInterval func(parent, child Anchor, verified *History) error
 }
 
 type archivedAnchor struct {
@@ -228,7 +232,7 @@ func (a *Archive) Witness(parent, child common.Hash) ([]byte, bool, error) {
 	return v.Raw, ok, err
 }
 
-func (a *Archive) storeWitness(parent, child common.Hash, h *History, v candidate) error {
+func (a *Archive) storeWitness(base Anchor, parent, child common.Hash, h *History, v candidate) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if err := a.CheckActive(); err != nil {
@@ -245,7 +249,7 @@ func (a *Archive) storeWitness(parent, child common.Hash, h *History, v candidat
 		}
 		v.Seen = old.Seen
 	}
-	if err := a.checkSibling(parent, child, h); err != nil {
+	if err := a.checkSibling(base, parent, child, h); err != nil {
 		return err
 	}
 	b := a.db.NewBatch()
@@ -261,31 +265,21 @@ func (a *Archive) storeWitness(parent, child common.Hash, h *History, v candidat
 
 // CheckReplayWitness compares an independently verified replay witness with
 // the rolling evidence for the same parent before the record is installed.
-func (a *Archive) CheckReplayWitness(parent, child common.Hash, h *History) error {
+func (a *Archive) CheckReplayWitness(base Anchor, parent, child common.Hash, h *History) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return a.checkSibling(parent, child, h)
+	return a.checkSibling(base, parent, child, h)
 }
 
-func (a *Archive) checkSibling(parent, child common.Hash, h *History) error {
+func (a *Archive) checkSibling(base Anchor, parent, child common.Hash, h *History) error {
 	if err := a.CheckActive(); err != nil {
 		return err
 	}
-	// A verified newest sibling covers the older finalized endpoints.
-	prefix := append([]byte(candidateMetaPrefix), parent[:]...)
-	latest, ok, err := a.candidateBefore(prefix, child, time.Time{})
-	if err != nil || !ok {
+	previous, err := LatestWitness(a.db, a.authority, base, parent, child)
+	if err != nil || previous == nil {
 		return err
 	}
-	old, found, err := a.witness(parent, latest.root)
-	if err != nil || !found {
-		return errors.Join(err, errors.New("missing indexed L1 candidate"))
-	}
-	var previous History
-	if err = json.Unmarshal(old.Raw, &previous); err != nil {
-		return err
-	}
-	_, err = h.CompareInterval(&previous)
+	_, err = h.CompareInterval(previous)
 	if !errors.Is(err, ErrFinalityConflict) {
 		return err
 	}
@@ -295,6 +289,36 @@ func (a *Archive) checkSibling(parent, child common.Hash, h *History) error {
 		return errors.Join(err, saveErr)
 	}
 	return errors.Join(err, a.commit(b))
+}
+
+// LatestWitness reopens the newest native candidate for a published parent.
+// A verified newest sibling covers all earlier finalized endpoints. An absent
+// path or a damaged local locator is never an authenticated contradiction.
+func LatestWitness(db interface {
+	ethdb.KeyValueReader
+	ethdb.Iteratee
+}, authority Authority, base Anchor, parent, exclude common.Hash) (*History, error) {
+	prefix := append([]byte(candidateMetaPrefix), parent[:]...)
+	latest, ok, err := candidateBefore(db, prefix, exclude, time.Time{})
+	if err != nil || !ok {
+		return nil, err
+	}
+	old, found, err := readArchiveValue[candidate](db, intervalKey(parent, latest.root))
+	if err != nil || !found {
+		return nil, errors.Join(err, errors.New("missing indexed L1 candidate"))
+	}
+	var previous History
+	if err = json.Unmarshal(old.Raw, &previous); err != nil {
+		return nil, err
+	}
+	tip, err := previous.Successor(authority, base)
+	if err != nil {
+		return nil, errors.New("invalid stored sibling proof: " + err.Error())
+	}
+	if tip.BeaconSlot != latest.Slot {
+		return nil, errors.New("stored sibling slot differs from candidate index")
+	}
+	return &previous, nil
 }
 
 // AcceptWitness verifies a remotely obtained witness before making it available
@@ -327,11 +351,24 @@ func (a *Archive) acceptWitness(parent Anchor, parentRoot common.Hash, target *c
 	if err != nil || (target != nil && actual != *target) {
 		return errors.Join(errors.New("L1 witness endpoint differs from signed plan"), err)
 	}
-	if err := h.checkSuccessor(parent, child); err != nil {
+	if err := a.checkInterval(parent, child, &h, h.checkSuccessor(parent, child)); err != nil {
 		observation := archivedAnchor{Anchor: child, Seen: now, History: h}
 		return a.recordFailure(observation, err)
 	}
-	return a.storeWitness(parentRoot, actual, &h, candidate{candidateMeta{child.BeaconSlot, now}, raw})
+	return a.storeWitness(parent, parentRoot, actual, &h, candidate{candidateMeta{child.BeaconSlot, now}, raw})
+}
+
+func (a *Archive) checkInterval(parent, child Anchor, proof *History, err error) error {
+	if a.CheckInterval == nil || child.BeaconSlot <= parent.BeaconSlot || errors.Is(err, ErrFinalityConflict) {
+		return err
+	}
+	if err != nil && !errors.Is(err, ErrNotSuccessor) {
+		proof = nil
+	}
+	if check := a.CheckInterval(parent, child, proof); check != nil {
+		return check
+	}
+	return err
 }
 
 type indexedCandidate struct {
@@ -341,10 +378,10 @@ type indexedCandidate struct {
 
 // candidateBefore selects the newest available candidate subject to an age
 // cutoff and an optional excluded identity. A zero time omits the cutoff.
-func (a *Archive) candidateBefore(prefix []byte, exclude common.Hash, cutoff time.Time) (indexedCandidate, bool, error) {
+func candidateBefore(db ethdb.Iteratee, prefix []byte, exclude common.Hash, cutoff time.Time) (indexedCandidate, bool, error) {
 	var newest indexedCandidate
 	found := false
-	it := a.db.NewIterator(prefix, nil)
+	it := db.NewIterator(prefix, nil)
 	defer it.Release()
 	for it.Next() {
 		root := common.BytesToHash(it.Key()[len(prefix):])
@@ -370,18 +407,18 @@ func (a *Archive) Select(parent common.Hash, now time.Time, maturity time.Durati
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	prefix := append([]byte(candidateMetaPrefix), parent[:]...)
-	newest, ok, err := a.candidateBefore(prefix, common.Hash{}, time.Time{})
+	newest, ok, err := candidateBefore(a.db, prefix, common.Hash{}, time.Time{})
 	if err != nil || !ok {
 		return common.Hash{}, false, err
 	}
 	cutoff := now.Add(-maturity)
-	other, found, err := a.candidateBefore(prefix, newest.root, cutoff)
+	other, found, err := candidateBefore(a.db, prefix, newest.root, cutoff)
 	if err != nil || found {
 		return other.root, found, err
 	}
 	// Count identities independently of their age, because an immature
 	// runner-up still prevents the latest candidate from being selected.
-	_, multiple, err := a.candidateBefore(prefix, newest.root, time.Time{})
+	_, multiple, err := candidateBefore(a.db, prefix, newest.root, time.Time{})
 	return newest.root, !multiple && !newest.Seen.After(cutoff), err
 }
 

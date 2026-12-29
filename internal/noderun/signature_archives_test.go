@@ -19,19 +19,19 @@ import (
 	"github.com/ethereum/go-ethereum/crypto/kzg4844"
 	"github.com/ethereum/go-ethereum/ethdb/pebble"
 
-	"github.com/metisl2/metis/internal/testarchive"
-	"github.com/metisl2/metis/internal/testkeys"
-	"github.com/metisl2/metis/l1source"
-
 	"github.com/metisl2/metis/chainview"
 	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/da"
 	"github.com/metisl2/metis/internal/dastore"
 	"github.com/metisl2/metis/internal/jsonfile"
-	"github.com/metisl2/metis/internal/l1sync"
+	"github.com/metisl2/metis/internal/publication"
 	"github.com/metisl2/metis/internal/recoveryarchive"
 	"github.com/metisl2/metis/internal/replay"
 	"github.com/metisl2/metis/internal/replay/settled"
+	"github.com/metisl2/metis/internal/testarchive"
+	"github.com/metisl2/metis/internal/testkeys"
+	"github.com/metisl2/metis/internal/testsettlement"
+	"github.com/metisl2/metis/l1source"
 	"github.com/metisl2/metis/l1source/checkpoint"
 	"github.com/metisl2/metis/node"
 	"github.com/metisl2/metis/protocol"
@@ -69,7 +69,7 @@ func TestIndependentSignatureArchiveRecovery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	m, blobs, err := da.BuildBatch(prefix, img.Schedule)
+	m, blobs, err := da.BuildBatch(prefix, img.Schedule, img.GenesisAnchorRoot(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -90,7 +90,7 @@ func TestIndependentSignatureArchiveRecovery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	b := l1sync.SettlementPublication{Accepted: checkpoint.VerifiedAccepted{StateAnchor: head.Anchor(box), BatchCommitment: commitment}, Batches: []l1sync.BatchPublication{{BatchID: id, Manifest: m, BlobVersionedHashes: hashes}}}
+	b := publication.Settlement{Accepted: checkpoint.VerifiedAccepted{StateAnchor: head.Anchor(box), BatchCommitment: commitment}, Batches: []publication.Batch{{BatchID: id, Manifest: m, BlobVersionedHashes: hashes}}}
 	encoded, err := m.ABIEncode()
 	if err != nil {
 		t.Fatal(err)
@@ -131,8 +131,13 @@ func TestIndependentSignatureArchiveRecovery(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer func() { _ = n.Close() }()
-		if err := recoveryarchive.RestoreSettlement(t.Context(), img, root, n, b); err != nil {
+		if evidence, err := recoveryarchive.RestoreSettlement(t.Context(), img, root, n, b); err != nil {
 			return err
+		} else if evidence != nil {
+			t.Fatal("unverified publication received History recovery authority")
+		}
+		if missing, err := src.node.History().CompareRecovered(t.Context(), n.History(), da.SettledManifests{m}); err != nil || len(missing) != 0 {
+			t.Fatal("independent comparison", err)
 		}
 		logCount := 0
 		for h := uint64(1); h <= head.H; h++ {
@@ -220,7 +225,7 @@ func TestIndependentSignatureArchiveRecovery(t *testing.T) {
 		t.Fatal("corrupt blob position or cause lost", err)
 	}
 	f := protocol.FinalizedRange{BatchCommitment: commitment, Head: head.BlockAnchor(), Outbox: &box}
-	if _, err := recoveryarchive.Verify(t.Context(), img, "missing-route", pair[0].Root, f); err == nil {
+	if _, err := recoveryarchive.VerifyPair(t.Context(), img, "missing-route", pair, f, src.node.History(), src.node.HaltFromRecovery); err == nil {
 		t.Fatal("unauthenticated publication accepted")
 	}
 }
@@ -242,81 +247,62 @@ func TestFinalizedArchiveMaintenance(t *testing.T) {
 	if err := s.bootstrap(ctx, history, 5); err != nil {
 		t.Fatal(err)
 	}
-	tail, err := jsonfile.Read[l1sync.SettlementPublication](filepath.Join(fixture, "next.verified-publication.json"))
+	tail, err := jsonfile.Read[publication.Settlement](filepath.Join(fixture, "next.verified-publication.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	evidence := filepath.Join(fixture, "publication-evidence-next")
-	batches, err := l1sync.VerifyPublications(ctx, s.image, route, evidence, tail.Accepted.H, tail.AcceptedID)
+	batches, err := publication.VerifyFinalized(ctx, s.image, route, evidence, tail.Accepted.H, tail.AcceptedID, publication.ExactEndpoint)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Run("finalized replay overlap", func(t *testing.T) {
-		checkFinalizedOverlap(t, s, fixture, batches)
-	})
-	deployment, err := jsonfile.Read[struct{ Instance common.Hash }](route)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var facts []protocol.FinalizedRange
-	for _, b := range batches {
-		checkpoint, err := jsonfile.Read[struct {
-			Checkpoint struct {
-				ID           common.Hash
-				Registration struct{ HistoryVersion protocol.HistoryVersion }
-			}
-		}](filepath.Join(fixture, "window", "accepted-"+b.AcceptedID.Hex()+".json"))
+	t.Run("archive prefix and exact replay target", func(t *testing.T) {
+		if len(batches) != 2 || batches[0].Accepted.H != 2 || batches[1].Accepted.H != 5 {
+			t.Fatal("expected two finalized ranges ending at H2 and H5")
+		}
+		id := batches[0].AcceptedID
+		if _, err := publication.VerifyFinalized(ctx, s.image, route, evidence, 2, id, publication.ExactEndpoint); err == nil {
+			t.Fatal("exact replay accepted a different terminal AcceptedID")
+		}
+		prefix, err := publication.VerifyFinalized(ctx, s.image, route, evidence, 2, id, publication.FinalizedPrefix)
+		if err != nil || len(prefix) != 1 || !prefix[0].Finalized() || prefix[0].AcceptedID != id || prefix[0].Accepted != batches[0].Accepted {
+			t.Fatal("archive failed to authenticate the original H2 endpoint under H5", err)
+		}
+		fullProof, err := batches[0].FinalizedEvidence()
 		if err != nil {
 			t.Fatal(err)
 		}
-		facts = append(facts, protocol.FinalizedRange{Head: b.Accepted.BlockAnchor, BatchCommitment: b.Accepted.BatchCommitment, ID: b.AcceptedID, RegisteredID: checkpoint.Checkpoint.ID, HistoryVersion: checkpoint.Checkpoint.Registration.HistoryVersion, Outbox: &b.Accepted.Outbox})
-	}
-	if err := s.node.PublishSettlement(protocol.SettlementFacts{Network: s.image.NetworkInstanceID(), Genesis: s.image.Commitments.GenesisBlockID, Instance: deployment.Instance, Finalized: &tail.Accepted.BlockAnchor, FinalizedID: tail.AcceptedID, FinalizedRecords: facts}); err != nil {
+		prefixProof, err := prefix[0].FinalizedEvidence()
+		if err != nil || fullProof.Target() != prefixProof.Target() || fullProof.SameProof(prefixProof) {
+			t.Fatal("independent verifications of the same target must stay isolated", err)
+		}
+		noBlob := func(publication.Batch, int) (da.MatchedBlob, error) {
+			t.Fatal("read a Blob before checking the recovery proof")
+			return da.MatchedBlob{}, nil
+		}
+		if _, gap := settled.Restore(ctx, s.image, s.node, "", "", prefix[0], fullProof, noBlob); gap == nil || gap.Height != 2 || !strings.Contains(gap.Error(), "history recovery differs") {
+			t.Fatal("mixed independent verification results", gap)
+		}
+		if _, err := publication.VerifyFinalized(ctx, s.image, route, evidence, 2, tail.AcceptedID, publication.FinalizedPrefix); err == nil {
+			t.Fatal("archive matched the wrong AcceptedID at H2")
+		}
+	})
+	t.Run("finalized replay overlap", func(t *testing.T) {
+		checkFinalizedOverlap(t, s, fixture, batches)
+	})
+	instance, facts := testsettlement.ArchiveFacts(t, fixture, batches)
+	if err := s.node.PublishSettlement(protocol.SettlementFacts{Network: s.image.NetworkInstanceID(), Genesis: s.image.Commitments.GenesisBlockID, Instance: instance, Finalized: &tail.Accepted.BlockAnchor, FinalizedID: tail.AcceptedID, FinalizedRecords: facts}); err != nil {
 		t.Fatal(err)
 	}
-	pair := []da.RecoveryArchive{{FailureDomain: "a", Root: t.TempDir()}, {FailureDomain: "b", Root: t.TempDir()}}
-	var withheld string
-	var complete []byte
-	for i, a := range pair {
-		if err := os.CopyFS(filepath.Join(a.Root, "finality"), os.DirFS(evidence)); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.CopyFS(filepath.Join(a.Root, "history"), os.DirFS(history)); err != nil {
-			t.Fatal(err)
-		}
-		for j, name := range []string{"first", "next"} {
-			b := batches[j].Batches[0]
-			data, err := os.ReadFile(filepath.Join(fixture, name+".blobs"))
-			if err != nil {
-				t.Fatal(err)
-			}
-			raw, err := b.Manifest.ABIEncode()
-			if err != nil {
-				t.Fatal(err)
-			}
-			manifest := filepath.Join(a.Root, dastore.ManifestKey(b.Manifest.NetworkInstanceID, b.BatchID))
-			if err := os.MkdirAll(filepath.Join(filepath.Dir(manifest), "blobs"), 0700); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.WriteFile(manifest, raw, 0600); err != nil {
-				t.Fatal(err)
-			}
-			const size = len(kzg4844.Blob{})
-			if len(data) != size*len(b.BlobVersionedHashes) {
-				t.Fatal("wrong fixture blob count")
-			}
-			for n := range b.BlobVersionedHashes {
-				path := filepath.Join(a.Root, dastore.BlobKey(b.Manifest.NetworkInstanceID, b.BatchID, n))
-				value := data[n*size : (n+1)*size]
-				if i == 1 && j == 0 && n == 0 {
-					withheld, complete = path, value
-					continue
-				}
-				if err := os.WriteFile(path, value, 0600); err != nil {
-					t.Fatal(err)
-				}
-			}
-		}
+	pair := testsettlement.ArchivePair(t, fixture, batches)
+	initial := batches[0].Batches[0]
+	withheld := filepath.Join(pair[1].Root, dastore.BlobKey(initial.Manifest.NetworkInstanceID, initial.BatchID, 0))
+	complete, err := os.ReadFile(withheld)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(withheld); err != nil {
+		t.Fatal(err)
 	}
 	// Exercise the standalone role path and its independently durable signer DB.
 	key, err := crypto.GenerateKey()
@@ -343,8 +329,26 @@ func TestFinalizedArchiveMaintenance(t *testing.T) {
 	}
 	wrong := facts[0]
 	wrong.Head.ExecutionRoot[0] ^= 1
-	if _, err := recoveryarchive.Verify(ctx, s.image, route, pair[0].Root, wrong); err == nil || !strings.Contains(err.Error(), "different Accepted endpoint") {
+	if _, err := recoveryarchive.VerifyPair(ctx, s.image, route, pair, wrong, s.node.History(), s.node.HaltFromRecovery); err == nil || !strings.Contains(err.Error(), "different Accepted endpoint") {
 		t.Fatal("substituted finalized state root", err)
+	}
+	recovered, err := recoveryarchive.VerifyPair(ctx, s.image, route, pair, facts[0], s.node.History(), s.node.HaltFromRecovery)
+	if err != nil || recovered.Evidence == nil || len(recovered.Anchors) != 0 {
+		t.Fatal("independent archives failed to transfer verified evidence", err)
+	}
+	for i, fact := range facts {
+		original, err := recovered.Evidence.Interval(s.image, fact.ID)
+		if err != nil || original.Accepted != batches[i].Accepted {
+			t.Fatal("mismatched authenticated archive target", fact.ID)
+		}
+		original.Manifests[0].StartHeight++
+		again, err := recovered.Evidence.Interval(s.image, fact.ID)
+		if err != nil || again.Manifests[0] != batches[i].Batches[0].Manifest {
+			t.Fatal("verified interval aliases caller-owned manifests", err)
+		}
+	}
+	if _, err := recovered.Evidence.Interval(s.image, common.Hash{99}); err == nil {
+		t.Fatal("reused evidence for wrong Accepted ID")
 	}
 	if changed, err := s.maintainSignatures(ctx, true); err != nil || !changed {
 		t.Fatal("complete archives", changed, err)
@@ -395,7 +399,7 @@ func TestFinalizedArchiveMaintenance(t *testing.T) {
 		t.Fatal(err)
 	}
 	first := batches[0].Batches[0].BatchID
-	if err := recoveryarchive.ReleasePrepared(ctx, s.image, s.node, prepared, route, mounts, first, 1); err == nil {
+	if err := recoveryarchive.ReleasePrepared(ctx, s.image, s.node, prepared, route, mounts, first, 1, nil); err == nil {
 		t.Fatal("missing replica released Submitter witness")
 	}
 	if _, err := prepared.PreparedInput(first, 1, da.SignatureInput); err != nil {
@@ -418,7 +422,7 @@ func TestFinalizedArchiveMaintenance(t *testing.T) {
 	if _, err := s.node.Records().InstalledRecord(p.Through); !errors.Is(err, storage.ErrSignedRecordUnavailable) {
 		t.Fatal("last sidecar still available", err)
 	}
-	if err := recoveryarchive.ReleasePrepared(ctx, s.image, s.node, prepared, route, mounts, first, 1); err != nil {
+	if err := recoveryarchive.ReleasePrepared(ctx, s.image, s.node, prepared, route, mounts, first, 1, nil); err != nil {
 		t.Fatal("release completed Submitter duty", err)
 	}
 	if _, err := prepared.PreparedInput(first, 1, da.SignatureInput); !errors.Is(err, da.ErrPreparedInputReleased) {
@@ -438,7 +442,7 @@ func TestFinalizedArchiveMaintenance(t *testing.T) {
 
 }
 
-func checkFinalizedOverlap(t *testing.T, s *service, fixture string, publications []l1sync.SettlementPublication) {
+func checkFinalizedOverlap(t *testing.T, s *service, fixture string, publications []publication.Settlement) {
 	ctx := t.Context()
 	dst, history := t.TempDir(), filepath.Join(fixture, "history")
 	// Match signed H1-H2 to the first finalized settlement. A missing Blob
@@ -446,13 +450,13 @@ func checkFinalizedOverlap(t *testing.T, s *service, fixture string, publication
 	if _, err := replay.Signed(ctx, s.image, dst, history, history, 2, false, nil); err != nil {
 		t.Fatal(err)
 	}
-	resume := func(p []l1sync.SettlementPublication, sources replay.BlobSources) error {
+	resume := func(p []publication.Settlement, sources replay.BlobSources) error {
 		return replay.Finalized(ctx, io.Discard, s.image, dst, history, "", true, p, sources)
 	}
 	if err := resume(publications, replay.BlobSources{}); err == nil || errors.Is(err, consensus.ErrSafetyHalt) {
 		t.Fatalf("missing evidence: %v", err)
 	}
-	source := func(name string, p l1sync.SettlementPublication) replay.BlobSources {
+	source := func(name string, p publication.Settlement) replay.BlobSources {
 		t.Helper()
 		blob, err := os.ReadFile(filepath.Join(fixture, name+".blobs"))
 		if err != nil || len(blob) != len(kzg4844.Blob{}) {
@@ -476,8 +480,12 @@ func checkFinalizedOverlap(t *testing.T, s *service, fixture string, publication
 		t.Fatal(err)
 	}
 
-	// Extend that same parent with an independently signed local H3.
-	n, err := node.OpenNode(dst, s.image)
+	// The fork's signer only sees the independently verified native prefix.
+	fork := t.TempDir()
+	if _, err := replay.Signed(ctx, s.image, fork, history, history, 2, false, nil); err != nil {
+		t.Fatal(err)
+	}
+	n, err := node.OpenNode(fork, s.image)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -493,7 +501,11 @@ func checkFinalizedOverlap(t *testing.T, s *service, fixture string, publication
 	}
 	clock := nativeSigningClock(n.Head().Time + 1)
 	raw, err := n.Produce(ctx, &clock, v, seq, protocol.Quote{BidGwei: 30})
-	if err = errors.Join(err, v.Close(), seq.Close()); err != nil {
+	if err = errors.Join(err, v.Close(), seq.Close(), n.Close()); err != nil {
+		t.Fatal(err)
+	}
+	n, err = node.OpenNode(dst, s.image)
+	if err != nil {
 		t.Fatal(err)
 	}
 	if err := n.Import(ctx, raw); err != nil {
@@ -546,13 +558,13 @@ func TestArchiveRecoveryOfSeveralBatches(t *testing.T) {
 	img := src.image
 	records := testarchive.Records(t, validatorRotationHistory)
 	root := t.TempDir()
-	var batches []l1sync.BatchPublication
+	var batches []publication.Batch
 	var settled da.SettledManifests
 	for _, raw := range records[:2] {
 		if err := src.node.Import(t.Context(), raw); err != nil {
 			t.Fatal(err)
 		}
-		m, blobs, err := da.BuildBatch([][]byte{raw}, img.Schedule)
+		m, blobs, err := da.BuildBatch([][]byte{raw}, img.Schedule, img.GenesisAnchorRoot(), nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -581,7 +593,7 @@ func TestArchiveRecoveryOfSeveralBatches(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		batches = append(batches, l1sync.BatchPublication{BatchID: id, Manifest: m, BlobVersionedHashes: hashes})
+		batches = append(batches, publication.Batch{BatchID: id, Manifest: m, BlobVersionedHashes: hashes})
 		settled = append(settled, m)
 	}
 	head := src.node.Head()
@@ -593,7 +605,7 @@ func TestArchiveRecoveryOfSeveralBatches(t *testing.T) {
 	if err != nil || settled.Check() != nil || commitment == batches[0].BatchID || commitment == batches[1].BatchID {
 		t.Fatal("settlement commitment", err)
 	}
-	restore := func(s l1sync.SettlementPublication) (protocol.Head, error) {
+	restore := func(s publication.Settlement) (protocol.Head, error) {
 		t.Helper()
 		dir := t.TempDir()
 		if err := img.Install(dir); err != nil {
@@ -604,17 +616,17 @@ func TestArchiveRecoveryOfSeveralBatches(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer func() { _ = n.Close() }()
-		err = recoveryarchive.RestoreSettlement(t.Context(), img, root, n, s)
+		_, err = recoveryarchive.RestoreSettlement(t.Context(), img, root, n, s)
 		return n.Head(), err
 	}
 	accepted := checkpoint.VerifiedAccepted{StateAnchor: head.Anchor(box), BatchCommitment: commitment}
-	if got, err := restore(l1sync.SettlementPublication{Accepted: accepted, Batches: batches}); err != nil || got != head {
+	if got, err := restore(publication.Settlement{Accepted: accepted, Batches: batches}); err != nil || got != head {
 		t.Fatal("two Batches of one settlement", got, err)
 	}
-	if _, err := restore(l1sync.SettlementPublication{Accepted: accepted, Batches: batches[:1]}); err == nil {
+	if _, err := restore(publication.Settlement{Accepted: accepted, Batches: batches[:1]}); err == nil {
 		t.Fatal("a settlement restored without its second Batch")
 	}
-	if _, err := restore(l1sync.SettlementPublication{Accepted: accepted, Batches: []l1sync.BatchPublication{batches[1], batches[0]}}); err == nil {
+	if _, err := restore(publication.Settlement{Accepted: accepted, Batches: []publication.Batch{batches[1], batches[0]}}); err == nil {
 		t.Fatal("a settlement restored with its Batches out of order")
 	}
 	// The same history reaches the same head from either grouping; only the
@@ -628,7 +640,7 @@ func TestArchiveRecoveryOfSeveralBatches(t *testing.T) {
 		t.Fatal(err)
 	}
 	alone, _ := da.BatchCommitment([]common.Hash{batches[0].BatchID})
-	if got, err := restore(l1sync.SettlementPublication{Accepted: checkpoint.VerifiedAccepted{StateAnchor: first.Anchor(firstBox), BatchCommitment: alone}, Batches: batches[:1]}); err != nil || got != first {
+	if got, err := restore(publication.Settlement{Accepted: checkpoint.VerifiedAccepted{StateAnchor: first.Anchor(firstBox), BatchCommitment: alone}, Batches: batches[:1]}); err != nil || got != first {
 		t.Fatal("first Batch settled alone", got, err)
 	}
 }
@@ -648,7 +660,7 @@ func TestFinalizedArchiveMaintenanceOfSeveralBatches(t *testing.T) {
 	history := filepath.Join(fixture, "history")
 	s := serviceAtGenesis(t, filepath.Join(fixture, "source"), "")
 	s.handlers(ctx, true)
-	tail, err := jsonfile.Read[l1sync.SettlementPublication](filepath.Join(fixture, target+".verified-publication.json"))
+	tail, err := jsonfile.Read[publication.Settlement](filepath.Join(fixture, target+".verified-publication.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -656,7 +668,7 @@ func TestFinalizedArchiveMaintenanceOfSeveralBatches(t *testing.T) {
 		t.Fatal(err)
 	}
 	evidence := filepath.Join(fixture, "publication-evidence-"+target)
-	settlements, err := l1sync.VerifyPublications(ctx, s.image, route, evidence, tail.Accepted.H, tail.AcceptedID)
+	settlements, err := publication.VerifyFinalized(ctx, s.image, route, evidence, tail.Accepted.H, tail.AcceptedID, publication.ExactEndpoint)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -683,7 +695,7 @@ func TestFinalizedArchiveMaintenanceOfSeveralBatches(t *testing.T) {
 	}
 	pair := []da.RecoveryArchive{{FailureDomain: "a", Root: t.TempDir()}, {FailureDomain: "b", Root: t.TempDir()}}
 	var facts []protocol.FinalizedRange
-	var several *l1sync.SettlementPublication
+	var several *publication.Settlement
 	var withheld string
 	var complete []byte
 	for i := range settlements {
@@ -744,8 +756,8 @@ func TestFinalizedArchiveMaintenanceOfSeveralBatches(t *testing.T) {
 		if err := os.CopyFS(filepath.Join(a.Root, "finality"), os.DirFS(evidence)); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.CopyFS(filepath.Join(a.Root, "history"), os.DirFS(history)); err != nil {
-			t.Fatal(err)
+		if _, err := os.Stat(filepath.Join(a.Root, "history")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatal("DA recovery must have no native History", err)
 		}
 	}
 	if err := s.node.PublishSettlement(protocol.SettlementFacts{Network: s.image.NetworkInstanceID(), Genesis: s.image.Commitments.GenesisBlockID, Instance: deployment.Instance, Finalized: &tail.Accepted.BlockAnchor, FinalizedID: tail.AcceptedID, FinalizedRecords: facts}); err != nil {

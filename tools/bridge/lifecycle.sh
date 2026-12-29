@@ -3,7 +3,7 @@ set -euo pipefail
 work=$1
 export METIS_BRIDGE_RUN="$PWD/$work"
 mkdir -p "$work/history"
-step(){ METIS_BRIDGE_STEP="${1:-}" METIS_BRIDGE_SOURCE="${2:-}" go test -count=1 ./rpc -run '^TestBridgeLiveStep$'; }
+step(){ METIS_BRIDGE_STEP="${1:-}" METIS_BRIDGE_SOURCE="${2:-}" node tools/run-go-tests.mjs ./rpc TestBridgeLiveStep; }
 settle(){
   local name=$1 checkpointName=$2 slot min=1
   if [[ -f "$work/current-origin.json" ]]; then min=$(jq -er .BeaconSlot "$work/current-origin.json"); fi
@@ -89,7 +89,23 @@ else
   node tools/bridge/enable-l1-receive.mjs "$work"
   project "$(jq -er .block "$work/l1-receive.json")"
 
-  if [[ $mode == bridge-empty ]]; then
+  if [[ $mode == bridge-penalty ]]; then
+    step activate-routes
+    step invalid-candidate
+    settle penalty next
+    jq -e '.PostOutbox.present and .PostOutbox.count == 0' "$work/penalty.inputs.json" >/dev/null
+    export METIS_RECOVERY_APPROVAL="$PWD/$work/recovery-approval.json"
+    (
+      mv "$work/history" "$work/native-control"
+      trap 'mv "$work/native-control" "$work/history"' EXIT
+      bash tools/da/replay-finalized.sh "$work" penalty "$work/da-recovered" > "$work/da-recovered.json"
+    )
+    jq -e --slurpfile head "$work/head.json" --slurpfile accepted "$work/penalty.accepted.json" \
+      '.Gap==null and .CommonHead==$head[0] and .TargetAcceptedID==$accepted[0].acceptedID' "$work/da-recovered.json" >/dev/null
+    step extend-outbox
+    METIS_BRIDGE_PENALTY="$PWD/$work" node tools/run-go-tests.mjs ./rpc -tags=metis_dev_recovery TestBridgePenaltyContinuation | tee "$work/bridge-penalty-continuation.log"
+    exit
+  elif [[ $mode == bridge-empty ]]; then
     # Accept the empty checkpoint, retain it for another NORMAL, then append nonce zero.
     step activate-routes
     settle empty next
@@ -130,22 +146,19 @@ else
 fi
 
 go run ./cmd/metis-node replay signed --network "$work/source" --datadir "$work/independent" --records "$work/history" --through "$(jq -er .H "$work/head.json")" --expected-head "$work/head.json"
-go test -count=1 -v ./rpc -run '^TestBridgeResourceArchive$' | tee "$work/bridge-resources.log"
-grep -q '^--- PASS: TestBridgeResourceArchive (' "$work/bridge-resources.log"
+node tools/run-go-tests.mjs ./rpc TestBridgeResourceArchive | tee "$work/bridge-resources.log"
 if [[ $mode != bridge-empty ]]; then
   node tools/bridge/ethereum-resources.mjs "$work" > "$work/ethereum-resources.json"
   if [[ $mode == bridge ]]; then
-    go test -count=1 ./rpc -run '^TestArchived(BatchGasRollback|ProofDuringBudgetPause)$'
+    node tools/run-go-tests.mjs ./rpc TestArchivedBatchGasRollback TestArchivedProofDuringBudgetPause
   else
-    go test -count=1 -v ./rpc -run '^TestArchivedRefundWallet$' | tee "$work/refund-wallet.log"
-    grep -q '^--- PASS: TestArchivedRefundWallet (' "$work/refund-wallet.log"
-    go test -count=1 -v ./sdk/bridgeclient -run '^Test(ArchivedEthereumRefund|UnindexedWalletRefund)$' | tee "$work/refund-state.log"
-    grep -q '^--- PASS: TestArchivedEthereumRefund (' "$work/refund-state.log"
-    grep -q '^--- PASS: TestUnindexedWalletRefund (' "$work/refund-state.log"
+    node tools/run-go-tests.mjs ./rpc TestArchivedRefundWallet | tee "$work/refund-wallet.log"
+    node tools/run-go-tests.mjs ./sdk/bridgeclient TestArchivedEthereumRefund TestUnindexedWalletRefund | tee "$work/refund-state.log"
   fi
 fi
-cargo test --locked -p metis-execution-stf --test normal bridge_ranges -- --ignored
-bash tools/da/replay-finalized.sh "$work" "$last" "$work/da-recovered" > "$work/da-recovered.json"
+cargo nextest run --locked -p metis-execution-stf --test normal --run-ignored=only --no-tests=fail -- --exact bridge_ranges
+bash tools/da/replay-finalized.sh "$work" "$last" "$work/da-recovered" \
+  --history "$work/history" > "$work/da-recovered.json"
 cp "$work/$last.verified-publication.json" "$work/bridge-replay-publication.json"
 jq -e --slurpfile head "$work/head.json" --slurpfile accepted "$work/$last.accepted.json" '
   .CommonHead==$head[0] and .TargetAcceptedID==$accepted[0].acceptedID and .Gap==null
@@ -160,7 +173,13 @@ fi
 if [[ $mode == bridge ]]; then
   bash tools/bridge/worker-recovery.sh "$work"
   bash tools/bridge/origin-eviction.sh "$work"
-  METIS_FROZEN_WORK="$PWD/$work" go test -count=1 ./executor/publication -run '^TestFrozenRouteAtFinalizedDeployment$'
+  METIS_FROZEN_WORK="$PWD/$work" node tools/run-go-tests.mjs ./executor/publication TestFrozenRouteAtFinalizedDeployment
+  # Restore the archived predecessor into a fresh bucket, isolated from delivery.
+  (
+    source tools/executor/static-store.sh
+    trap m7_stop_store EXIT
+    METIS_EXECUTOR_ARCHIVE="$PWD/$work" node tools/run-go-tests.mjs ./executor/publication TestS3LiveRewindRestore
+  )
 fi
 if [[ ${METIS_BRIDGE_MIXED:-} == 1 || $mode == metis ]]; then
   METIS_EXECUTOR_INDEX="$work/executor-ethereum" METIS_EXECUTOR_ARCHIVE="$work" go test -count=1 ./internal/executorrun -run '^TestSignedBridgeArchive$'
@@ -170,5 +189,5 @@ if [[ $mode == bridge || $mode == metis || $mode == asset ]]; then
     source tools/executor/static-store.sh
     trap m7_stop_store EXIT
   fi
-  METIS_INDEX_ACCEPTED="$PWD/$work" METIS_INDEX_LIVE_DEMAND=1 go test -count=1 ./internal/executorrun -run '^TestAcceptedAbovePrimary$'
+  METIS_INDEX_ACCEPTED="$PWD/$work" METIS_INDEX_LIVE_DEMAND=1 node tools/run-go-tests.mjs ./internal/executorrun TestAcceptedAbovePrimary
 fi

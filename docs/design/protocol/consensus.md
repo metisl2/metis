@@ -97,9 +97,9 @@ Both branches authenticate the common build inputs before executing. For auction
 | INVALID_PAYLOAD | The objective and bounded illegal predicate of valid signature attribution and registration holds true | Preserve the predicate's required signatures and original invalid bytes or sufficient bounded authentication evidence; independent replayability proof; the ExecutionBlockHash error must prove the correct execution result |
 | Unverifiable / Local failure | Missing necessary status/data/permissions, IO/Verification Budget timeout, or Validator downtime or unclear responsibility | First, restore the original responsibility; only when the conditions of §2.9 are met shall a new delivery window be explicitly opened; otherwise, proceed with SAFETY_HALT or wait, and no arbitrary confiscation is allowed. |
 
-If a fragment is missing and the delivery is incomplete, NO_REVEAL is formed only in the case of a certified Selection, delivery ruling, historical authorization, or before Jail. Additionally, if there are independent objective excess/illegal proofs, INVALID_PAYLOAD may occur. It is not possible to re-encode the intentionally undecodable original text and then assign liability. The illegality that can be penalized must be a bounded InvalidityPredicate registered in the source version. If the signing descriptor itself is sufficient to certify a hard excess, only the evidence that can prove this predicate is retained; otherwise, the necessary original illegal bytes are retained. For each enabled predicate, there must be a maximum evidence path that can be published and fully proven. Local resource failures do not constitute a basis for punishment. Unbroadcasted signatures by the Validator, long pauses, and lost receipt records do not automatically impose punishment on the Sequencer. The original deadline remains unchanged; if the current delivery ruling cannot be reliably recovered and there is no result for signing, a new Selection window is explicitly authorized according to §2.9, without overwriting the old time. If the current authorization round has a reliable legal delivery, objective illegality, or NO_REVEAL is assignable, the ruling and actual Notice of the round continue. It is not possible to forgive due to restart or roll back to round=0; the materials from the previous round are reused only under the rules of the current round according to §2.9. A mere local L1 view disagreement or the Sequencer’s own restart does not revoke the signed valid Bid, nor does it automatically postpone or exempt the Reveal responsibility.
+An incomplete delivery can establish NO_REVEAL only with the certified Selection, applicable delivery window and signed decision. For INVALID_PAYLOAD, native verification and State proving require the exact bytes committed by the winning Bid, including deliveries that fail SSZ decoding. A missing fragment, a descriptor mismatch, a lost receipt or a local resource failure leaves the claimed candidate fault unproven. The original deadline remains unchanged; if the current delivery ruling cannot be reliably recovered and there is no result for signing, a new Selection window is explicitly authorized according to §2.9, without overwriting the old time. If the current authorization round has a reliable legal delivery, objective illegality, or NO_REVEAL is assignable, the ruling and actual Notice of the round continue. It is not possible to forgive due to restart or roll back to round=0; the materials from the previous round are reused only under the rules of the current round according to §2.9. A mere local L1 view disagreement or the Sequencer’s own restart does not revoke the signed valid Bid, nor does it automatically postpone or exempt the Reveal responsibility.
 
-#### Invalid KeyReveal
+#### V1 invalid payload predicates
 
 All results authenticate the execution parent and the [execution policy](execution.md#31-two-synchronization-state-transitions-in-normal) before judgment. The BuildContext byte budget must equal the parent value. A descriptor exceeding it is ineligible. Missing evidence, an invalid Open or a local resource failure cannot prove a candidate fault.
 
@@ -108,10 +108,13 @@ All results authenticate the execution parent and the [execution policy](executi
 | 1 | 1 InvalidCandidateSSZ | Exact noncanonical bytes, no reveal or execution opening |
 | 2 | 4 InvalidTransactionCount | Canonical list longer than the authenticated parent limit, no reveal or execution opening |
 | 3 | 3 InvalidKeyReveal | First objective fault and the required prefix of openings |
-| 4 | 5 InvalidExecutionBlockSize | Valid reveals, reconstructed Header, requests and execution Witness, RLP strictly over 8 MiB regardless of signed hash |
-| 5 | 2 InvalidExecutionHash | Same reconstruction with legal size and a different execution hash |
+| 4 | 6 InvalidTransaction | All reveals valid, isolated parent FIFO, ordered legal prefix and proven first admission failure under the [execution rules](execution.md#invalid-transaction-admission) |
+| 5 | 5 InvalidExecutionBlockSize | Valid reveals, reconstructed Header, requests and execution Witness, RLP strictly over 8 MiB regardless of signed hash |
+| 6 | 2 InvalidExecutionHash | Same reconstruction with legal size and a different execution hash |
 
-Reject unproven execution errors. The price is authenticated in the winning Bid. Predicates 2 and 5 open the parent again to reconstruct the NORMAL proposal. Commit only the disciplinary transition, preserving E, the execution hash and state, the gas limit and the prior policy. No candidate request or NORMAL payment takes effect.
+Only predicate 3 has a locator. Predicate 6 uses None and commits neither an index nor an error code. Reject unproven execution errors. The price is authenticated in the winning Bid. Predicates 2 and 5 open the parent again to reconstruct the NORMAL proposal. Commit only the disciplinary transition, preserving E, the execution hash and state, the gas limit and the prior policy. No candidate request or NORMAL payment takes effect.
+
+#### Invalid KeyReveal
 
 To establish predicate 3, authenticate the public Open, winning Sequencer signature, Selection and applicable delivery window from the historical parent. Match the complete candidate bytes to the descriptor committed by the winning Bid. A candidate that fails canonical SSZ decoding takes predicate 1. For a canonical candidate within the parent count limit, check its KeyReveal list against the parent before executing the candidate to verify its proposed execution hash.
 
@@ -224,12 +227,13 @@ After reaching the assignment threshold in §2.7, NO_REVEAL with positive JailSe
 
 ### 2.7 Target Cycle, PBTS and Production Result Timing Thresholds
 
-P is the local positive duration, which is configurable (including sub-second intervals as defined by the running schema). Each login triggers the P/policy version; if security is not selected for reopening, a new P can be applied, and the established responsibilities remain unchanged. Historical validity does not rely on a fixed P cycle.
+V1 fixes `Pacing` (P) at one second in the signed BuildContext, including the auction Open. Validate this field against the [versioned rules](../../../spec/da-proven-replay.json) on construction and replay. Recovery preserves the original context. The local scheduler uses P to gate a new decision. Historical verification checks the signed times and applicable windows independently of the receiver’s clock and scheduling delays.
 
 Use the actual signed window start for each Result kind. The original window starts at `Selection.SignedTime`. A recovered decision starts at the active Notice’s `WindowStart`.
 
 ```text
-PacingGate = parent.T_cons + frozenP
+require BuildContext.Pacing == 1  // V1, seconds
+PacingGate = checked_add(parent.T_cons, BuildContext.Pacing)
 ExecutionGate = exact_time(T_exec)
 DecisionWindowGate = ResultBody.DecisionWindowStart
 DecisionRevealDeadline = checked_add(DecisionWindowGate, Open.RevealWindow)
@@ -253,7 +257,7 @@ Do not write future times first and then wait. After time assignment, there is n
 T_cons - PRECISION <= R <= T_cons + MSGDELAY + PRECISION
 ```
 
-The exact time and network budget are fixed by the approved network rules; historical synchronization and the verified signed results preserve the original relationship without negating the current R. The seal intent, whether in progress or already signed, can only be recovered using the same T_cons/BlockID. For old results with delays such as Commit, events like local `RecoveryFence = durableCommitObservationTime + frozenP` can be configured, and the persistent original event/time/P/policy remains unchanged even after restart; there is no Bid. After shutdown, the threshold is exceeded, and the current H is prepared directly without resuming the cycle. Fence does not prove the external UTC.
+Apply the approved time and network budgets to the original observation R. Historical synchronization preserves the signed times. Recover a durable seal intent only with the same T_cons and BlockID, even if signing completion is uncertain. A local recovery fence may delay a new signing decision. Preserve any applicable fence across restart. Once the gates have passed, proceed without an extra pacing interval. A local fence provides no evidence of external UTC.
 
 ### 2.8 Attempt Lifecycle and Recovery Entry
 

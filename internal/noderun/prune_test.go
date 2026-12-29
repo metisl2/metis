@@ -33,10 +33,10 @@ import (
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
 
-	"github.com/metisl2/metis/chainview"
 	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/internal/jsonfile"
 	"github.com/metisl2/metis/internal/telemetry"
+	sample "github.com/metisl2/metis/internal/testcandidate"
 	"github.com/metisl2/metis/internal/testkeys"
 	"github.com/metisl2/metis/l1source"
 	"github.com/metisl2/metis/node"
@@ -61,6 +61,23 @@ func TestArchiveFetchInterruption(t *testing.T) {
 			t.Errorf("caller deadline during %v reported as %v", cause, got)
 		}
 	}
+}
+
+func TestSignedArchiveMaterial(t *testing.T) {
+	s := archivedServices(t, "normal")[0]
+	bundle, err := s.node.ExportBundle(1)
+	sample.Check(t, err)
+	view := s.node.History()
+	cur := view.GenesisArchiveCursor()
+	sample.Begin("signed-archive")
+	next, err := s.replaySignedArchiveHeight(t.Context(), view, cur.Head, cur, bundle, nil)
+	sample.End()
+	sample.Check(t, err)
+	if next.Head != view.Head() || s.node.Halted() {
+		t.Fatal("archive did not reproduce installed head")
+	}
+	clear(bundle.Record)
+	sample.Save(t, "signed-archive", next.Head)
 }
 
 func TestCheckedArchivePrune(t *testing.T) {
@@ -270,11 +287,8 @@ func TestCheckedArchivePrune(t *testing.T) {
 }
 
 func TestArchivePruneSignedConflict(t *testing.T) {
-	peersAtHeightOne := archivedServices(t, "normal", "consensus")
-	full := peersAtHeightOne[0]
-	full.observer = true
-	full.retention.Mode = HistoryFull
-	fork := peersAtHeightOne[1]
+	peersAtHeightOne := archivedServices(t, "normal", "normal", "consensus")
+	fork := peersAtHeightOne[2]
 	// The signature must reach the live Full even if the archive withholds its witness.
 	b, err := fork.node.ExportBundle(1)
 	if err != nil {
@@ -282,14 +296,28 @@ func TestArchivePruneSignedConflict(t *testing.T) {
 	}
 	b.Witness = nil
 	fork.host.ServeHistory(func(uint64) (storage.ReplayBundle, error) { return b, nil })
-	if err := full.host.Connect(t.Context(), peer.AddrInfo{ID: fork.host.ID(), Addrs: fork.host.Addrs()}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := full.replayArchive(t.Context(), fork.host.ID(), full.node.GenesisArchiveCursor(), full.node.Head().H); !errors.Is(err, consensus.ErrSafetyHalt) {
-		t.Fatal("signed conflict failed to halt Full", err)
-	}
-	if _, err := full.node.ExportBundle(1); err != nil || len(full.node.RouteAuthority().Sequencers) != 0 {
-		t.Fatal("lost witness or retained signing authority", err)
+	for i, name := range []string{"witness pruning", "state rotation"} {
+		t.Run(name, func(t *testing.T) {
+			full := peersAtHeightOne[i]
+			full.observer = true
+			full.retention.Mode = HistoryFull
+			if err := full.host.Connect(t.Context(), peer.AddrInfo{ID: fork.host.ID(), Addrs: fork.host.Addrs()}); err != nil {
+				t.Fatal(err)
+			}
+			before := full.node.Head()
+			var err error
+			if name == "state rotation" {
+				_, err = full.recoverArchiveRange(t.Context(), fork.host.ID(), chainsnapshot.Trust{}, false, before)
+			} else {
+				_, err = full.replayArchive(t.Context(), fork.host.ID(), full.node.GenesisArchiveCursor(), before.H, nil)
+			}
+			if !errors.Is(err, consensus.ErrSafetyHalt) || !full.node.Halted() || full.node.Head() != before {
+				t.Fatal("signed conflict failed to halt Full at its installed head", err)
+			}
+			if _, err := full.node.ExportBundle(1); err != nil || len(full.node.RouteAuthority().Sequencers) != 0 {
+				t.Fatal("lost witness or retained signing authority", err)
+			}
+		})
 	}
 }
 
@@ -407,6 +435,50 @@ func TestSigningNodeWitnessEviction(t *testing.T) {
 	if err != nil || len(expected.Source) == 0 {
 		t.Fatalf("fixture must carry a signed L1 publication: %v", err)
 	}
+
+	h1, err := s.node.Records().InstalledHeadAt(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	synctest.Test(t, func(t *testing.T) {
+		view, release, err := s.openRPCState(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer release()
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		done := make(chan error, 1)
+		go func() {
+			_, err := s.pruneWitnesses(ctx, 1, 1)
+			done <- err
+		}()
+		synctest.Wait()
+		if s.stateGeneration.TryAcquire(1) {
+			s.stateGeneration.Release(1)
+			t.Fatal("Witness eviction did not queue behind the RPC reader")
+		}
+		if !s.mu.TryLock() {
+			t.Fatal("Witness eviction held the coordinator while waiting for RPC")
+		}
+		s.mu.Unlock()
+		if got, _, err := view.LedgerStateAt(t.Context(), 1); err != nil || got != h1 {
+			t.Fatal("queued eviction interrupted historical RPC", got, err)
+		}
+		cancel()
+		synctest.Wait()
+		select {
+		case err := <-done:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatal("canceled Witness writer", err)
+			}
+		default:
+			t.Fatal("canceled Witness writer still waiting for RPC")
+		}
+		if has, err := s.node.Records().HasWitness(1); err != nil || !has {
+			t.Fatal("canceled eviction lost the Witness", err)
+		}
+	})
 
 	s.autoPruneWitnesses(t.Context())
 	if s.historyStatus.WitnessWaiting != "" {
@@ -879,7 +951,7 @@ func TestFinalizedAutomaticStateRotation(t *testing.T) {
 		if err := node.InstallSnapshot(dir, archive.image, &snap, trust); err != nil {
 			t.Fatal(err)
 		}
-		if err := node.WithOfflineRecords(dir, archive.image, func(r chainview.Records) error {
+		if err := node.WithOfflineRecords(dir, archive.image, func(r node.OfflineRecords) error {
 			got, err := r.InstalledHeadAt(selected.H)
 			if err != nil || got != selected {
 				t.Fatalf("offline snapshot parent %+v, want %+v: %v", got, selected, err)
@@ -916,7 +988,7 @@ func TestFinalizedAutomaticStateRotation(t *testing.T) {
 			return bundle, err
 		})
 		t.Cleanup(func() { archive.serveArchiveHistory() })
-		cur, err := recovery.replayArchive(t.Context(), archive.host.ID(), recovery.node.GenesisArchiveCursor(), 3)
+		cur, err := recovery.replayArchive(t.Context(), archive.host.ID(), recovery.node.GenesisArchiveCursor(), 3, nil)
 		if err != nil || cur.Head != recovery.node.Head() {
 			t.Fatal("peer snapshot and suffix failed to recover installed history", cur.Head, err)
 		}
@@ -957,6 +1029,21 @@ func TestFinalizedAutomaticStateRotation(t *testing.T) {
 		full.node.StateAnchor().H != 0 {
 		t.Fatalf("expected Witness decoding at the unchanged rotation boundary: %v", err)
 	}
+	// H3 and H4 carry the same A -> B obligation. A proof cached while
+	// replaying H3 cannot establish that this Archive still serves H4.
+	var withheld atomic.Bool
+	archives[1].host.ServeHistory(func(height uint64) (storage.ReplayBundle, error) {
+		bundle, err := archives[1].node.ExportBundle(height)
+		if height == 4 && len(bundle.Source) != 0 {
+			withheld.Store(true)
+			bundle.Source = nil
+		}
+		return bundle, err
+	})
+	if err := full.maintainState(t.Context()); err == nil || !withheld.Load() ||
+		full.node.StateAnchor().H != 0 || full.node.Head() != head {
+		t.Fatalf("expected a gap for the repeated H4 UPDATE: %v", err)
+	}
 	archives[1].host.Handle(p2p.History, archives[1].history.Manifest)
 	archives[1].host.Handle(p2p.WitnessPage, archives[1].history.WitnessPage)
 	archives[1].host.Handle(p2p.Chunk, archives[1].history.Chunk)
@@ -976,6 +1063,9 @@ func TestFinalizedAutomaticStateRotation(t *testing.T) {
 			t.Fatalf("single-Archive recovery after rotation failed: %v", err)
 		}
 	}
+	t.Run("Recovered", func(t *testing.T) {
+		checkRecoveredRotations(t, run, archives, trust, full.retention)
+	})
 }
 
 func checkRotationRPC(t *testing.T, full, archive *service, head protocol.Head, index protocol.SettlementFacts) {

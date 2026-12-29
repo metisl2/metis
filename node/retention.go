@@ -69,6 +69,7 @@ type HistoryRanges struct {
 	TransactionIndexFrom                           uint64
 	LogIndexFrom, LogIndexTo                       *uint64
 	FirstRecord, WitnessPrunedThrough              uint64
+	SignaturePrunedThrough, HistoryPrunedThrough   uint64
 }
 
 func (n *History) StateScheme() string { return n.trie.Scheme() }
@@ -99,6 +100,12 @@ func (n *History) Ranges() HistoryRanges {
 				r.LogIndexFrom, r.LogIndexTo = &first, &last
 			}
 		}
+	}
+	if progress, err := n.HistoryProgress(); err == nil {
+		r.HistoryPrunedThrough = progress.Through
+	}
+	if progress, err := n.SignatureProgress(); err == nil {
+		r.SignaturePrunedThrough = progress.Through
 	}
 	if progress, err := n.WitnessPruneProgress(); err == nil {
 		r.WitnessPrunedThrough = progress.Through

@@ -3,7 +3,7 @@ use crate::{
     Hash, HeaderRoot, ProtocolVersion, SignaturePolicy, SignatureProofVersion, SigningKey,
     derive_block_id,
     key_reveal::{KeyRevealSidecar, MAX_KEY_REVEALS_PER_CANDIDATE},
-    normal::{MAX_REPLAY_SIGNATURE_COUNT, ReplayInputs},
+    normal::{MAX_REPLAY_SIGNATURE_COUNT, PublicReplay},
 };
 use alloy_primitives::{B256, Keccak256, keccak256};
 use anyhow::{Context, Result, ensure};
@@ -162,7 +162,7 @@ impl<'a> SignatureBatchVerifier<'a> {
     /// follow the candidate order up to the outcome committed by the record.
     pub fn push(
         &mut self,
-        inputs: &ReplayInputs,
+        inputs: &PublicReplay,
         keys: &[&SigningKey],
         signatures: &[&[u8]],
         reveals: &[KeyRevealSidecar],
@@ -199,7 +199,7 @@ impl<'a> SignatureBatchVerifier<'a> {
                 "invalid native signature"
             );
         }
-        let pops = inputs.key_reveal_auth_inputs()?;
+        let pops = inputs.public_reveals()?;
         ensure!(pops.len() == reveals.len(), "incomplete key reveal witness");
         let mut roots: Vec<_> = statements.iter().map(|s| s.tree_hash_root().0).collect();
         for (statement, witness) in pops.iter().zip(reveals) {

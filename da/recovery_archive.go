@@ -25,6 +25,13 @@ func CheckRecoveryDomains(pair []RecoveryArchive) error {
 	return nil
 }
 
+// ArchiveRecovery binds one independently restored range to the local
+// approval policy that allowed that archive to omit native material.
+type ArchiveRecovery struct {
+	Manifests   SettledManifests
+	CheckPolicy func(common.Hash) error
+}
+
 // RecoveryCoverage is issued only after the recovery verifier has independently
 // restored the Batches of the specific finalized settlement from each configured
 // failure domain.
@@ -32,6 +39,7 @@ type RecoveryCoverage struct {
 	manifests SettledManifests
 	accepted  common.Hash
 	domains   [2]string
+	checks    [2]func(common.Hash) error
 }
 
 // Settlement returns the manifests of the recovered settlement, its Accepted ID
@@ -40,7 +48,21 @@ func (c RecoveryCoverage) Settlement() (SettledManifests, common.Hash, [2]string
 	return c.manifests, c.accepted, c.domains
 }
 
-func VerifyRecoveryPair(pair []RecoveryArchive, target protocol.FinalizedRange, recover func(RecoveryArchive) (SettledManifests, error)) (RecoveryCoverage, error) {
+// CheckPolicy rechecks both restores through the exact Accepted endpoint
+// immediately before a consumer commits an irreversible retirement.
+func (c RecoveryCoverage) CheckPolicy() error {
+	for i, check := range c.checks {
+		if check == nil {
+			return errors.New("missing recovery approval check")
+		}
+		if err := check(c.accepted); err != nil {
+			return fmt.Errorf("archive %s: %w", c.domains[i], err)
+		}
+	}
+	return nil
+}
+
+func VerifyRecoveryPair(pair []RecoveryArchive, target protocol.FinalizedRange, recover func(RecoveryArchive) (ArchiveRecovery, error)) (RecoveryCoverage, error) {
 	var c RecoveryCoverage
 	if err := CheckRecoveryDomains(pair); err != nil {
 		return c, err
@@ -58,10 +80,15 @@ func VerifyRecoveryPair(pair []RecoveryArchive, target protocol.FinalizedRange, 
 			return RecoveryCoverage{}, errors.New("duplicate or invalid recovery mount")
 		}
 		first = info
-		s, err := recover(a)
+		result, err := recover(a)
 		if err != nil {
 			return RecoveryCoverage{}, fmt.Errorf("archive %s: %w", a.FailureDomain, err)
 		}
+		if result.CheckPolicy == nil {
+			return RecoveryCoverage{}, errors.New("missing recovery approval check")
+		}
+		c.checks[i] = result.CheckPolicy
+		s := result.Manifests
 		if err := s.Check(); err != nil {
 			return RecoveryCoverage{}, fmt.Errorf("archive %s: %w", a.FailureDomain, err)
 		}

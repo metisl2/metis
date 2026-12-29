@@ -22,28 +22,68 @@ import (
 var latestOriginSelector = abimethod.Selector("latest()")
 
 func (s *Base) Authenticate(image *genesis.Image, accepted checkpoint.VerifiedAccepted, chain execution.Chain, header func(common.Hash, uint64) *types.Header) (*VerifiedState, error) {
+	sources, err := s.OpenSources(image)
+	if err != nil {
+		return nil, err
+	}
+	published, previous := sources.Tip(image)
+	state, err := s.authenticate(image, accepted, chain, header, published, published, previous)
+	if err != nil {
+		return nil, err
+	}
+	state.Sources = sources
+	return state, nil
+}
+
+// OpenSources authenticates the entire published chain independently of
+// execution state, including an imported base whose old trie was reclaimed.
+func (s *Base) OpenSources(image *genesis.Image) (VerifiedSources, error) {
+	parent := image.Anchor()
+	var sources VerifiedSources
+	for i := range s.Sources {
+		child, err := s.Sources[i].History.Successor(image.SourceAuthority(), parent)
+		if err != nil {
+			return nil, err
+		}
+		root := s.Sources[i].Root
+		parent, err = image.ResolveOrigin(child, root)
+		if err != nil {
+			return nil, err
+		}
+		sources = append(sources, VerifiedSource{root, parent})
+	}
+	return sources, nil
+}
+
+// VerifiedSources contains the changes to Published in an external snapshot.
+type VerifiedSources []VerifiedSource
+
+// Tip returns the only two possible Applied values. A later NORMAL may have
+// inherited the last publication without adding a new source transition.
+func (sources VerifiedSources) Tip(image *genesis.Image) (published, previous VerifiedSource) {
+	published = VerifiedSource{image.GenesisAnchorRoot(), image.Anchor()}
+	previous = published
+	for _, next := range sources {
+		previous, published = published, next
+	}
+	return published, previous
+}
+
+// AuthenticateCheckpoint requires the exact Applied value from the last
+// authenticated NORMAL. A local state generation is never a source archive.
+func (s *Base) AuthenticateCheckpoint(image *genesis.Image, accepted checkpoint.VerifiedAccepted, chain execution.Chain, header func(common.Hash, uint64) *types.Header, published, applied VerifiedSource) (*VerifiedState, error) {
+	if len(s.Sources) != 0 {
+		return nil, errors.New("unexpected source archive in a state checkpoint")
+	}
+	return s.authenticate(image, accepted, chain, header, published, applied)
+}
+
+func (s *Base) authenticate(image *genesis.Image, accepted checkpoint.VerifiedAccepted, chain execution.Chain, header func(common.Hash, uint64) *types.Header, published VerifiedSource, allowed ...VerifiedSource) (*VerifiedState, error) {
 	h, err := s.OpenHead(image, accepted.StateAnchor)
 	if err != nil {
 		return nil, err
 	}
-	source := sourceCursor{image.Anchor(), image.GenesisAnchorRoot(), image.GenesisAnchorRoot()}
-	var sources []VerifiedSource
-	prev := source.parent
-	for i := range s.Sources {
-		child, err := s.Sources[i].History.Successor(image.SourceAuthority(), source.parent)
-		if err != nil {
-			return nil, err
-		}
-		childRoot := s.Sources[i].Root
-		child, err = image.ResolveOrigin(child, childRoot)
-		if err != nil {
-			return nil, err
-		}
-		sources = append(sources, VerifiedSource{childRoot, child})
-		prev, source.parent = source.parent, child
-		source.parentRoot = childRoot
-	}
-	native, err := s.NativeState(image, source.parentRoot, h.ConsensusRoot, accepted.Outbox)
+	native, err := s.NativeState(image, published.Root, h.ConsensusRoot, accepted.Outbox)
 	if err != nil {
 		return nil, err
 	}
@@ -52,7 +92,7 @@ func (s *Base) Authenticate(image *genesis.Image, accepted checkpoint.VerifiedAc
 		return nil, err
 	}
 	block := header(h.ExecutionHash, h.E)
-	if block == nil || block.Hash() != h.ExecutionHash || block.Root != h.ExecutionRoot || block.Time > s.Header.ExecutionTime || protocol.CommitResult(s.Header.Kind) == protocol.Normal && block.Time != s.Header.ExecutionTime {
+	if block == nil || block.Number == nil || !block.Number.IsUint64() || block.Number.Uint64() != h.E || block.Hash() != h.ExecutionHash || block.Root != h.ExecutionRoot || block.Time > s.Header.ExecutionTime || protocol.CommitResult(s.Header.Kind) == protocol.Normal && block.Time != s.Header.ExecutionTime {
 		return nil, errors.New("snapshot execution header unavailable")
 	}
 	if err = execution.AuditHub(db, image.FrozenExecution(), &native, h.H, block.Time); err != nil {
@@ -66,28 +106,18 @@ func (s *Base) Authenticate(image *genesis.Image, accepted checkpoint.VerifiedAc
 	if err != nil {
 		return nil, err
 	}
-	switch {
-	case bytes.Equal(projection, image.ParentProjection(source.parent)):
-		source.applied = source.parentRoot
-	case bytes.Equal(projection, image.ParentProjection(prev)):
-		source.applied, err = image.AnchorRoot(prev)
-	default:
-		return nil, errors.New("snapshot L1Origin projection mismatch")
-	}
-	if err != nil {
-		return nil, err
-	}
 	storageRoot := db.GetStorageRoot(origin)
 	if err = db.Error(); err != nil {
 		return nil, err
 	}
-	return &VerifiedState{h, native, source.parent, source.parentRoot, source.applied, storageRoot, sources}, nil
+	for _, applied := range allowed {
+		if bytes.Equal(projection, image.ParentProjection(applied.Anchor)) {
+			return &VerifiedState{h, native, published.Anchor, published.Root, applied.Root, storageRoot, nil}, nil
+		}
+	}
+	return nil, errors.New("snapshot L1Origin projection mismatch")
 }
 
-type sourceCursor struct {
-	parent              l1source.Anchor
-	parentRoot, applied common.Hash
-}
 type VerifiedSource struct {
 	Root   common.Hash
 	Anchor l1source.Anchor

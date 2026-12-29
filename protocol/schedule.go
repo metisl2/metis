@@ -10,7 +10,10 @@ import (
 	"github.com/ethereum/go-ethereum/params/forks"
 )
 
-var ErrUnsupportedVersion = errors.New("unsupported protocol version")
+var (
+	ErrUnsupportedVersion = errors.New("unsupported protocol version")
+	ErrScheduleConflict   = errors.New("protocol schedule conflict")
+)
 
 // ProtocolUpgrade takes effect at Timestamp, including prebuilt Opens.
 type ProtocolUpgrade struct {
@@ -145,7 +148,7 @@ func (s Schedule) RulesAt(t uint64) VersionRules { return s.Rules(s.VersionAt(t)
 func (s Schedule) CheckProduction(c BuildContext, attempt uint64) error {
 	v := s.VersionAt(c.ExecutionTime)
 	if v != c.ProtocolVersion {
-		return fmt.Errorf("protocol schedule conflict network %x H=%d Attempt=%d T_exec=%d signed V%d scheduled V%d", c.NetworkInstanceID, c.Height, attempt, c.ExecutionTime, c.ProtocolVersion, v)
+		return fmt.Errorf("%w network %x H=%d Attempt=%d T_exec=%d signed V%d scheduled V%d", ErrScheduleConflict, c.NetworkInstanceID, c.Height, attempt, c.ExecutionTime, c.ProtocolVersion, v)
 	}
 	_, err := s.RequireVersion(c.ExecutionTime)
 	return err

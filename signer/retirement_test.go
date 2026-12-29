@@ -39,17 +39,17 @@ func TestSigningRetirementRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r, err := signed.ReplayInputs()
+	r, err := signed.NativeReplay()
 	if err != nil {
 		t.Fatal(err)
 	}
-	h := r.Header.Height
+	h := r.Public().Header().Height
 	if h != 1 {
 		t.Fatal("fixture must start at genesis")
 	}
 	network := protocol.NetworkInstanceID(signed.Open.NetworkInstanceID)
 	a := signer.SigningRetirement{NetworkInstanceID: signed.Open.NetworkInstanceID, KeyID: common.Hash(operator.PublicKey().ID(network)), Through: h, LastBlockID: common.Hash{3}, AcceptedID: common.Hash{4}}
-	load := func(uint64) (protocol.ReplayRecord, error) { return r, nil }
+	load := func(uint64) (protocol.NativeReplay, error) { return r, nil }
 	verify := func(v signer.SigningRetirement) error {
 		if v != a {
 			return errors.New("wrong accepted history")
@@ -71,18 +71,34 @@ func TestSigningRetirementRestart(t *testing.T) {
 	if _, err = s.SignBid(t.Context(), &signed.Open, nil, &losing, nil, clock(signed.Open.BidDeadline)); err != nil {
 		t.Fatal(err)
 	}
-	conflict := r
-	edited, _ := r.Auction()
+	edited := *signed
 	edited.Open.OpenTime++
-	conflict.ResultBody, err = edited.Body()
+	id, err := edited.Open.AuctionID()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s.ReconcileBatch(1, a, func(uint64) (protocol.ReplayRecord, error) { return conflict, nil }, verify, true); err == nil {
+	edited.Winner.Bid.AuctionID = id
+	edited.Winner.Bid.Payload = protocol.PayloadCommitment(protocol.Hash(id), edited.Winner.Descriptor, nil)
+	edited.Header.BodyRoot, err = edited.BodyRoot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	conflict, err := edited.NativeReplay()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ReconcileBatch(1, a, func(uint64) (protocol.NativeReplay, error) { return conflict, nil }, verify, func() error { return nil }); err == nil {
 		t.Fatal("conflict retired")
 	}
 	if body, _, err := s.Intent(h, protocol.OpenSigning, signed.Open.Attempt); err != nil || body == nil {
 		t.Fatal("failed retirement erased intent", err)
+	}
+	withdrawn := errors.New("historical approval changed")
+	if err := s.ReconcileBatch(1, a, load, verify, func() error { return withdrawn }); !errors.Is(err, withdrawn) || s.RetiredThrough() != 0 {
+		t.Fatal("unauthorized journal commit", err)
+	}
+	if body, _, err := s.Intent(h, protocol.OpenSigning, signed.Open.Attempt); err != nil || body == nil {
+		t.Fatal("rejected commit erased intent", err)
 	}
 	// Race a new bid revision against finality reconciliation while the
 	// retirement transaction owns the journal. It must never reach dispatch.
@@ -105,7 +121,7 @@ func TestSigningRetirementRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s.ReconcileBatch(1, a, load, dispatchDuringRetirement, true); err != nil {
+	if err := s.ReconcileBatch(1, a, load, dispatchDuringRetirement, func() error { return nil }); err != nil {
 		t.Fatal(err)
 	}
 	if err := <-finished; err == nil || err.Error() != "height fenced by signer retirement" {
@@ -168,7 +184,7 @@ func TestSigningRetirementRestart(t *testing.T) {
 			return sig, err
 		}},
 		{"Result", func() (protocol.NativeSignature, error) {
-			return s.SignResult(t.Context(), &protocol.Record{Open: signed.Open, Header: r.Header}, 0)
+			return s.SignResult(t.Context(), protocol.SnapshotSignedRecord(&protocol.Record{Open: signed.Open, Header: r.Public().Header()}), 0)
 		}},
 		{"Notice", func() (protocol.NativeSignature, error) {
 			return s.SignNotice(t.Context(), &protocol.RecoveryNotice{H: protocol.ConsensusHeight(h)})

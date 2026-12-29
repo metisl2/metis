@@ -196,11 +196,14 @@ mod tests {
             &schedule,
         )?;
         let item = HubRequest::decode_item(&raw, |_| source)?;
-        // Only V1 rules are installed. At the activation, a lookup in the
-        // client default schedule would incorrectly decode the bytes as V1.
+        // The witness activates V2 at 1000. The client's own schedule stays
+        // at V1 even when the isolated build has both decoders.
         let mut after = raw;
         after[24..32].copy_from_slice(&1000u64.to_be_bytes());
-        assert!(HubRequest::decode_item(&after, |_| source).is_err());
+        assert_eq!(
+            HubRequest::decode_item(&after, |_| source).is_ok(),
+            cfg!(metis_test_versions)
+        );
         assert!(HubRequest::decode_item(&after, crate::ReplaySchedule::client).is_ok());
         item.verify_enqueue(1, 999)?;
         assert_eq!(

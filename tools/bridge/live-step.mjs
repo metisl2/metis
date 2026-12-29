@@ -6,6 +6,7 @@ import { deployer, bridgeOwner } from "./accounts.mjs";
 import { assetStep } from "./asset-step.mjs";
 import { cacheVector } from "./cache-vector.mjs";
 import { compatibleUpgrade } from "./compatible-upgrade.mjs";
+import { confirmL1 } from "./confirm-l1.mjs";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
@@ -105,10 +106,7 @@ const txL1 = async ({ to, data, value }, account = deployer) => {
       await wallet.sendRawTransaction({ serializedTransaction });
     }
   } else hash = await wallet.sendTransaction(request);
-  const r = await l1.waitForTransactionReceipt({ hash, pollingInterval: 500 });
-  assert.equal(r.transactionHash, hash);
-  assert.equal(r.status, "success");
-  return r;
+  return confirmL1(wallet, l1, hash);
 };
 const opening = (client, address, slots, blockHash) =>
   client.request({

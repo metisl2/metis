@@ -25,6 +25,41 @@ type Open struct {
 	MaxCandidateBytes                                                                              uint64
 }
 
+const (
+	BidWindowSeconds       = 2
+	SelectionWindowSeconds = 1
+	revealWindowSeconds    = 2
+	ResultPacingSeconds    = 1
+)
+
+var ErrOpenTime = errors.New("invalid Open height or time")
+
+func (c BuildContext) AuctionOpen(attempt uint64) (Open, error) {
+	if attempt == 0 || c.OpenTime > math.MaxUint64-8 {
+		return Open{}, ErrOpenTime
+	}
+	return Open{ValidatorKeyID: c.ValidatorKeyID, NetworkInstanceID: c.NetworkInstanceID, ProtocolVersion: c.ProtocolVersion,
+		Parent: c.Parent, Height: c.Height, Attempt: attempt, OpenTime: c.OpenTime, ExecutionTime: c.ExecutionTime,
+		BidDeadline: c.OpenTime + BidWindowSeconds, SelectionDeadline: c.OpenTime + BidWindowSeconds + SelectionWindowSeconds,
+		RevealWindow: revealWindowSeconds, Pacing: c.Pacing, PublicationPlan: c.PublicationPlan, MaxCandidateBytes: c.MaxCandidateBytes}, nil
+}
+
+func (o *Open) SelectBid(bid *Bid, now uint64) (Selection, error) {
+	selection, _, err := o.selectBid(bid, now)
+	return selection, err
+}
+
+func (o *Open) selectBid(bid *Bid, now uint64) (Selection, common.Hash, error) {
+	if now < o.BidDeadline || now > o.SelectionDeadline || now > math.MaxUint64-o.RevealWindow {
+		return Selection{}, common.Hash{}, errors.New("selection outside deadline")
+	}
+	root, err := HashTreeRoot(bid)
+	if err != nil {
+		return Selection{}, common.Hash{}, err
+	}
+	return Selection{AuctionID: bid.AuctionID, WinningBid: bidID(root), SignedTime: now, RevealDeadline: now + o.RevealWindow}, root, nil
+}
+
 // Quote is local to a bidding attempt. Only CandidateInput is delivered.
 type Quote struct {
 	BidGwei uint64
@@ -46,6 +81,29 @@ type CandidateDelivery struct {
 const MaxCandidateBytes = 8 << 20
 const MaxCandidateTransactions = 65536
 const MaxCandidateDeliveryBytes = MaxCandidateBytes + 2*4 + MaxKeyRevealsPerCandidate*(4+MaxKeyRevealSidecarBytes)
+
+// DecodeDeliveryInput freezes the independently decoded field and its
+// authenticated descriptor. The receiver timestamps it before Open.
+func DecodeDeliveryInput(raw []byte, descriptor ObjectDescriptor) (CandidateBytes, []KeyRevealSidecar, error) {
+	d, err := DecodeCandidateDelivery(raw, descriptor)
+	if err != nil {
+		return CandidateBytes{}, nil, err
+	}
+	return CandidateBytes{raw: d.OriginalInput, descriptor: descriptor}, d.KeyRevealWitnesses, nil
+}
+
+// SnapshotDelivery detaches a caller's input only after attribution.
+func (d CandidateDelivery) SnapshotDelivery(descriptor ObjectDescriptor) (Candidate, error) {
+	if !descriptor.MatchesCandidate(d.OriginalInput) {
+		return Candidate{}, errors.New("unattributable delivery")
+	}
+	c, err := NewCandidate(d.OriginalInput)
+	if err != nil {
+		return Candidate{}, err
+	}
+	c.data.descriptor = descriptor
+	return c, nil
+}
 
 // DecodeCandidateDelivery authenticates the original bytes before opening the
 // independently framed witnesses. Malformed candidate bytes remain attributable.
@@ -104,6 +162,12 @@ type SignedBid struct {
 	Signature  NativeSignature `ssz-max:"65536"`
 	Descriptor ObjectDescriptor
 }
+
+func (b SignedBid) Clone() SignedBid {
+	b.Signature = bytes.Clone(b.Signature)
+	return b
+}
+
 type SignedOpen struct {
 	Open      Open
 	Signature NativeSignature `ssz-max:"65536"`
@@ -121,21 +185,22 @@ type DeliveryAuthorization struct {
 }
 
 func (s *Selection) SelectionID() (common.Hash, error) {
-	return auctionObjectID("METIS_SELECTION_ID", s)
-}
-
-func (b *Bid) BidID() (common.Hash, error) {
-	return auctionObjectID("METIS_BID_ID", b)
-}
-
-// Both objects include AuctionID, which binds the network, protocol version, parent and attempt.
-func auctionObjectID[T Bid | Selection](domain string, object *T) (common.Hash, error) {
-	root, err := HashTreeRoot(object)
+	root, err := HashTreeRoot(s)
 	if err != nil {
 		return common.Hash{}, err
 	}
-	return domainID(domain, root[:]), nil
+	return domainID("METIS_SELECTION_ID", root[:]), nil
 }
+
+func (b *Bid) BidID() (common.Hash, error) {
+	root, err := HashTreeRoot(b)
+	if err != nil {
+		return common.Hash{}, err
+	}
+	return bidID(root), nil
+}
+
+func bidID(root common.Hash) common.Hash { return domainID("METIS_BID_ID", root[:]) }
 
 // AuctionRecord carries the original validator signatures during an active auction.
 type AuctionRecord struct {
@@ -146,7 +211,18 @@ type AuctionRecord struct {
 }
 
 func (r *AuctionRecord) SignedSelection() SignedSelection {
-	return SignedSelection{Selection: r.Selection, Signature: r.SelectionSignature}
+	return SignedSelection{Selection: r.Selection, Signature: bytes.Clone(r.SelectionSignature)}
+}
+
+// DeliverySnapshot exposes only the signed selection and its authorization.
+// Transport callbacks may retain or modify their arguments.
+func (r *AuctionRecord) DeliverySnapshot() *AuctionRecord {
+	return &AuctionRecord{
+		Open: r.Open, Winner: r.Winner.Clone(), Selection: r.Selection,
+		OpenSignature:      bytes.Clone(r.OpenSignature),
+		SelectionSignature: bytes.Clone(r.SelectionSignature),
+		Recovery:           r.Recovery.Clone(),
+	}
 }
 
 // PublicAuction contains only objects authorized for publication at this stage.
@@ -163,11 +239,11 @@ type PublicAuction struct {
 
 // PublicAuction projects the signed record to its public snapshot.
 func (r *AuctionRecord) PublicAuction(plan []byte) PublicAuction {
-	a := PublicAuction{Open: r.Open, OpenSignature: r.OpenSignature, Plan: plan}
+	a := PublicAuction{Open: r.Open, OpenSignature: bytes.Clone(r.OpenSignature), Plan: bytes.Clone(plan)}
 	if r.Selection != (Selection{}) {
-		a.Selection, a.SelectionSignature, a.Recovery = r.Selection, r.SelectionSignature, r.Recovery
-		winner := r.Winner
-		a.Winner = &winner
+		a.Winner = new(r.Winner.Clone())
+		a.Selection, a.SelectionSignature = r.Selection, bytes.Clone(r.SelectionSignature)
+		a.Recovery = r.Recovery.Clone()
 	}
 	return a
 }
@@ -210,8 +286,11 @@ func DecodeRecord(data []byte) (*Record, error) {
 	if len(r.SignerKeys) != r.SignatureCount() {
 		return nil, errors.New("incorrect role key count")
 	}
-	canonical, err := MarshalSSZ(&r)
-	if err != nil || !bytes.Equal(canonical, data) {
+	wire, err := r.wire()
+	if err != nil {
+		return nil, err
+	}
+	if match, err := matchesSSZ(&wire, data); err != nil || !match {
 		return nil, errors.New("noncanonical replay record")
 	}
 	return &r, nil

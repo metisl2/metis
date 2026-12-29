@@ -15,7 +15,7 @@ observe() {
 }
 start_online() {
   rm -f "$work/online.stop" "$work/online.rpc"
-  METIS_ONLINE_REORG="$PWD/$work" go test -timeout=20m -count=1 -v ./internal/noderun -run '^TestLiveSettlementReorg$' >>"$work/online.log" 2>&1 &
+  METIS_ONLINE_REORG="$PWD/$work" node tools/run-go-tests.mjs ./internal/noderun -timeout=20m TestLiveSettlementReorg >>"$work/online.log" 2>&1 &
   online_pid=$!
 }
 stop_online() {
@@ -124,9 +124,10 @@ curl -fsS "$bn0/eth/v1/beacon/headers/head" > "$work/orphan-beacon.json"
 # Consume the submitter's nonce on the majority branch to make automatic
 # mempool reinclusion observably distinct from an independent retry.
 (cd tools && node --input-type=module - "$el1") <<'JS'
-import {createWalletClient,createPublicClient,http,defineChain} from "viem";
+import {createWalletClient,createPublicClient,http} from "viem";
+import {developmentL1} from "./l1/development.mjs";
 import {deployer, prover} from "./bridge/accounts.mjs";
-const url=process.argv[2],chain=defineChain({id:754157,name:"Gloas",nativeCurrency:{name:"ETH",symbol:"ETH",decimals:18},rpcUrls:{default:{http:[url]}}});
+const url=process.argv[2],chain=developmentL1(url);
 for (const account of [deployer, prover]) {
   const wallet=createWalletClient({account,chain,transport:http(url)});
   const hash=await wallet.sendTransaction({to:account.address,value:1n});
@@ -149,7 +150,7 @@ peer_route del bn1
 # Lighthouse must dial Prysm again after the partition. Restart both
 # transports with the same identities and databases. Preserve RPC ports
 # for the running observer and keep the ELs isolated.
-"${compose[@]}" stop validator
+"${compose[@]}" stop prysm-validator
 "${compose[@]}" -f - up -d --force-recreate --no-deps bn0 <<YAML
 services:
   bn0:
@@ -168,7 +169,7 @@ until curl -fs --max-time 5 "$bn0/eth/v1/node/syncing" | jq -e '.data | .is_sync
   leftanchor > "$work/reorg-head.json" && jq -e '.accepted.H=="0"' "$work/reorg-head.json" >/dev/null; do
   ((SECONDS < deadline)); sleep 2
 done
-"${compose[@]}" start validator
+"${compose[@]}" start prysm-validator
 observe winning
 wait_online winning '.Accepted==null and .Safe==null and .Finalized==null'
 jq -e '.Accepted==null and .VerifiedReplay==null and .Finalized==null' "$work/winning.labels.json" >/dev/null
@@ -177,7 +178,7 @@ test "$winner" != "$orphan"
 # EL0 authenticates the replacement hash. Its local state can be pruned
 # by the catch-up, so open that exact canonical block on the archive EL.
 save_branch winning "$winner" "$el1"
-METIS_SETTLEMENT_REORG="$PWD/$work" go test -count=1 ./l1source/checkpoint -run "^TestReorgSettlementCursor$"
+METIS_SETTLEMENT_REORG="$PWD/$work" node tools/run-go-tests.mjs ./l1source/checkpoint TestReorgSettlementCursor
 jq -n --arg before "$orphan" --arg after "$winner" --arg height "$height" '{height:$height,before:$before,after:$after}' > "$work/reorg.json"
 curl -fsS "$bn0/eth/v1/beacon/headers/head" > "$work/winning-beacon.json"
 # Reopen the builder on the winning chain and reuse the intact frozen task.
@@ -213,8 +214,8 @@ mv "$work/accepted-finality.offline" "$work/accepted-finality"
 trap - EXIT
 node tools/da/derive.mjs "$route" "$work/source" "$work/observer" "$work/history" --records "$work/history" --evidence "$work/accepted-finality" > "$work/final.da.json"
 jq -e '.Accepted.H==2 and .Finalized.H==2 and .AcceptedID==.FinalizedID and .VerifiedReplay.H==2' "$work/observer/settlement-heads.json" >/dev/null
-METIS_GENESIS_SOURCE_DIR="$PWD/$work/source" METIS_SETTLEMENT_REORG="$PWD/$work" go test -count=1 ./node -run '^TestSettlementReorgSigner$'
-METIS_ACCEPTED_ARCHIVE="$PWD/$work" go test -count=1 ./l1source/checkpoint -run '^TestAcceptedEvidenceIdentity$'
+METIS_GENESIS_SOURCE_DIR="$PWD/$work/source" METIS_SETTLEMENT_REORG="$PWD/$work" node tools/run-go-tests.mjs ./node TestSettlementReorgSigner
+METIS_ACCEPTED_ARCHIVE="$PWD/$work" node tools/run-go-tests.mjs ./l1source/checkpoint TestAcceptedEvidenceIdentity
 
 # A missing witness only withholds that candidate. Previously authenticated
 # finality survives even when the evidence service is unavailable.

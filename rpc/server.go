@@ -37,7 +37,8 @@ type historyView interface {
 	SettlementView() (protocol.SettlementView, error)
 	NewLogMatcher() filtermaps.MatcherBackend
 	InstalledHeadAt(uint64) (protocol.Head, error)
-	InstalledReplay(uint64) (protocol.ReplayRecord, error)
+	InstalledPublicReplay(uint64) (protocol.PublicReplay, error)
+	InstalledNativeReplay(uint64) (protocol.NativeReplay, error)
 	ExecutionRequests(common.Hash) ([][]byte, error)
 	InstalledRecord(uint64) ([]byte, error)
 	PublishedAnchorAt(uint64, common.Hash) (*protocol.SourcePublication, error)

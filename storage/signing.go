@@ -354,9 +354,9 @@ func HasSigningResponsibility(db ethdb.KeyValueStore, height uint64) (bool, erro
 
 // StageRetiredDuties enumerates every height-scoped namespace in this journal.
 // The caller reconciles intent scopes and delivery authorizations before committing.
-func StageRetiredDuties(db ethdb.KeyValueStore, batch ethdb.Batch, r *protocol.ReplayRecord, check func(protocol.SigningPurpose, []uint64, []byte, common.Hash) error, authorization func(*protocol.DeliveryAuthorization) error) error {
-	h := r.Header.Height
-	if err := CheckSigningParent(db, h, r.Header.ParentID); err != nil {
+func StageRetiredDuties(db ethdb.KeyValueStore, batch ethdb.Batch, r *protocol.NativeReplay, check func(protocol.SigningPurpose, []uint64, []byte, common.Hash) error, authorization func(*protocol.DeliveryAuthorization) error) error {
+	h := r.Public().Header().Height
+	if err := CheckSigningParent(db, h, r.Public().Header().ParentID); err != nil {
 		return err
 	}
 	for purpose := protocol.OpenSigning; purpose <= protocol.NoticeSigning; purpose++ {
@@ -380,7 +380,7 @@ func StageRetiredDuties(db ethdb.KeyValueStore, batch ethdb.Batch, r *protocol.R
 	if err := stageAuctionReceipts(db, batch, r); err != nil {
 		return err
 	}
-	if err := stageCircuitDuties(db, batch, r); err != nil {
+	if err := stageCircuitDuties(db, batch, r.Public().Body(), r.Public().Kind()); err != nil {
 		return err
 	}
 	for _, prefix := range [][]byte{signingParentKey(h), attemptKey(h), preparedKey(h), deliveryPrefix(h), binary.BigEndian.AppendUint64([]byte(bidOpenPrefix), h), binary.BigEndian.AppendUint64([]byte(proposalWorkPrefix), h), binary.BigEndian.AppendUint64([]byte(bidJournalPrefix), h)} {

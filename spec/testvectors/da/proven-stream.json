@@ -1,7 +1,8 @@
 {
   "source": "current-range.json",
-  "encodedBytes": 971,
+  "encodedBytes": 606,
   "expandedBytes": 1632,
+  "compactExpandedBytes": 746,
   "recordCount": 2,
-  "streamKeccak256": "0xedb8787b197d8be7ffe99c74d0d88e027906dc8b4e3b7d8a81733a3236b844e2"
+  "streamKeccak256": "0x835c5bbf62cf069ecc15df9a3b518beee23c8583221be83ddfd6808ef0ae8af7"
 }

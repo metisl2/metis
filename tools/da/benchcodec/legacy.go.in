@@ -1,0 +1,59 @@
+package da
+
+import (
+	"testing"
+
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/crypto/kzg4844"
+
+	"github.com/metisl2/metis/protocol"
+)
+
+type measurementParent struct{}
+
+func measureParent(*testing.T, protocol.Head) measurementParent { return measurementParent{} }
+func measureCollection(p CollectionPolicy) CollectionPolicy     { return p }
+
+func (measurementParent) build(records [][]byte) (BatchManifest, []kzg4844.Blob, error) {
+	return BuildBatch(records, v1Schedule)
+}
+
+func measureAppend(s *segmentEncoder, record []byte, compress bool) error {
+	return s.append(record, compress)
+}
+
+func (measurementParent) decode(stream []byte) error {
+	_, err := DecodeProvenReplay(stream, v1Schedule)
+	return err
+}
+
+func (measurementParent) recover(m BatchManifest, blobs []kzg4844.Blob, hashes []common.Hash) ([]protocol.ReplayRecord, error) {
+	return RecoverIndexedBatch(m, blobs, hashes, v1Schedule)
+}
+
+func measureProjection(r *protocol.Record) ([]byte, error) {
+	projection, err := r.ReplayInputs()
+	if err != nil {
+		return nil, err
+	}
+	return protocol.MarshalSSZ(&projection)
+}
+
+func measureSource(t *testing.T, r *protocol.Record) (protocol.ReplayRecord, []byte, common.Hash) {
+	t.Helper()
+	input, err := r.ReplayInputs()
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := protocol.MarshalSSZ(&input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hash, err := protocol.ReplayRecordHash(r.Header.Height, data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return input, data, hash
+}
+func measureHeight(r *protocol.ReplayRecord) uint64             { return r.Header.Height }
+func measureRecovered(r *protocol.ReplayRecord) ([]byte, error) { return protocol.MarshalSSZ(r) }

@@ -38,13 +38,22 @@ func TestMetricsDuringProduction(t *testing.T) {
 	done := make(chan error, 1)
 	go func() {
 		done <- testutil.GatherAndCompare(n.Registry, bytes.NewBufferString(`
+# HELP metis_history_pruned_through_height End height of the last processed Accepted range, including retained native history.
+# TYPE metis_history_pruned_through_height gauge
+metis_history_pruned_through_height 0
+# HELP metis_history_released_bytes_total Logical native L1 History witness bytes removed.
+# TYPE metis_history_released_bytes_total counter
+metis_history_released_bytes_total 0
+# HELP metis_history_released_objects_total Distinct native L1 History witnesses removed.
+# TYPE metis_history_released_objects_total counter
+metis_history_released_objects_total 0
 # HELP metis_recovery_round Current active recovery round.
 # TYPE metis_recovery_round gauge
 metis_recovery_round 3
 # HELP metis_signature_pruned_through_height End height of the last finalized settlement range whose signatures were fully pruned.
 # TYPE metis_signature_pruned_through_height gauge
 metis_signature_pruned_through_height 0
-`), "metis_recovery_round", "metis_signature_pruned_through_height",
+`), "metis_recovery_round", "metis_signature_pruned_through_height", "metis_history_pruned_through_height", "metis_history_released_bytes_total", "metis_history_released_objects_total",
 			// No settlement route is configured. Even zero-valued DA
 			// counters and pending counts must be absent.
 			"metis_da_finalized_height", "metis_da_finalized_execution_height",

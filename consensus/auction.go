@@ -80,63 +80,26 @@ type Auction struct {
 	Halted              bool
 }
 
-func (n *Auction) SignBid(ctx context.Context, clock Clock, sequencer *rolesigner.Signer, r *protocol.AuctionRecord, index uint64, input protocol.Quote, witnesses ...protocol.KeyRevealSidecar) error {
+func (n *Auction) checkBidSigner(sequencer *rolesigner.Signer, r *protocol.AuctionRecord, index uint64) error {
 	o := r.Open
 	member, ok := n.Native.Members[index]
 	if !ok || sequencer == nil || sequencer.Key().Record(protocol.NetworkInstanceID(o.NetworkInstanceID)) != member.Key {
 		return errors.New("wrong sequencer signer")
 	}
-	if err := verifyRoundSignature(n.Round, o.ExecutionTime, protocol.OpenSigning, &o, r.OpenSignature, n.Native.ValidatorKey); err != nil {
+	return verifyRoundSignature(n.Round, o.ExecutionTime, protocol.OpenSigning, &o, r.OpenSignature, n.Native.ValidatorKey)
+}
+
+func (n *Auction) SignBid(ctx context.Context, clock Clock, sequencer *rolesigner.Signer, r *protocol.AuctionRecord, index uint64, input protocol.Quote, witnesses ...protocol.KeyRevealSidecar) error {
+	if err := n.checkBidSigner(sequencer, r, index); err != nil {
 		return err
 	}
+	o := r.Open
 	stored, original, err := sequencer.Intent(o.Height, protocol.BidSigning, o.Attempt, input.BidGwei)
 	if err != nil {
 		return err
 	}
 	if stored != nil {
-		// Recover the exact preimage and sealed response. A retry does not
-		// depend on the transaction pool or another execution of the block.
-		if _, err := n.ValidateOpen(o); err != nil {
-			return err
-		}
-		var delivery protocol.CandidateDelivery
-		if err = protocol.UnmarshalSSZ(&delivery, original); err != nil {
-			return err
-		}
-		b := &r.Winner.Bid
-		if err = protocol.UnmarshalSSZ(b, stored); err != nil {
-			return err
-		}
-		if b.Amount != input.BidGwei || b.SequencerIndex != index {
-			return errors.New("reserved bid differs from amount or bidder")
-		}
-		r.OriginalInput = delivery.OriginalInput
-		r.Winner.Descriptor = protocol.DescribeObject(protocol.CandidateObject, protocol.NativeSSZ, r.OriginalInput)
-		id, err := o.AuctionID()
-		if err != nil {
-			return err
-		}
-		if err = n.validateBid(&o, id, *b, r.Winner.Descriptor); err != nil {
-			return err
-		}
-		var candidate protocol.CandidateInput
-		if err = protocol.UnmarshalSSZ(&candidate, delivery.OriginalInput); err != nil {
-			return err
-		}
-		if _, err = n.keyRequestContext(o.ExecutionTime, candidate.KeyReveals, delivery.KeyRevealWitnesses); err != nil {
-			return err
-		}
-		if n.PinSource != nil {
-			if err = n.PinSource(o); err != nil {
-				return err
-			}
-		}
-		plan, err := n.PublicPlan(o.PublicationPlan)
-		if err != nil {
-			return err
-		}
-		r.Winner.Signature, err = sequencer.SignBid(ctx, &o, plan, b, original, clock)
-		return err
+		return n.resumeBid(ctx, clock, sequencer, r, index, input.BidGwei, stored, original)
 	}
 	transition, err := n.PreExecuteNormal(ctx, &o, index, &input, witnesses...)
 	if err != nil {
@@ -145,20 +108,130 @@ func (n *Auction) SignBid(ctx context.Context, clock Clock, sequencer *rolesigne
 	return n.signCandidate(ctx, clock, sequencer, r, index, input, witnesses, transition)
 }
 
-func (n *Auction) signCandidate(ctx context.Context, clock Clock, sequencer *rolesigner.Signer, r *protocol.AuctionRecord, index uint64, input protocol.Quote, witnesses []protocol.KeyRevealSidecar, transition *CandidateTransition) error {
+func (n *Auction) resumeBid(ctx context.Context, clock Clock, sequencer *rolesigner.Signer, r *protocol.AuctionRecord, index, amount uint64, stored, original []byte) error {
 	o := r.Open
-	member := n.Native.Members[index]
+	// Recover the exact preimage and sealed response. A retry does not
+	// depend on the transaction pool or another execution of the block.
+	if _, err := n.ValidateOpen(o); err != nil {
+		return err
+	}
+	var delivery protocol.CandidateDelivery
+	if err := protocol.UnmarshalSSZ(&delivery, original); err != nil {
+		return err
+	}
+	b := &r.Winner.Bid
+	if err := protocol.UnmarshalSSZ(b, stored); err != nil {
+		return err
+	}
+	if b.Amount != amount || b.SequencerIndex != index {
+		return errors.New("reserved bid differs from amount or bidder")
+	}
+	r.Winner.Descriptor = protocol.DescribeObject(protocol.CandidateObject, protocol.NativeSSZ, delivery.OriginalInput)
+	id, err := o.AuctionID()
+	if err != nil {
+		return err
+	}
+	if err = n.validateBid(&o, id, *b, r.Winner.Descriptor); err != nil {
+		return err
+	}
+	candidate, err := protocol.TakeCandidate(delivery.OriginalInput)
+	if err != nil {
+		return err
+	}
+	view, err := candidate.View()
+	if err != nil {
+		return err
+	}
+	reveals, err := view.KeyReveals()
+	if err != nil {
+		return err
+	}
+	if _, err = n.keyRequestContext(o.ExecutionTime, reveals, delivery.KeyRevealWitnesses); err != nil {
+		return err
+	}
+	if n.PinSource != nil {
+		if err = n.PinSource(o); err != nil {
+			return err
+		}
+	}
+	plan, err := n.PublicPlan(o.PublicationPlan)
+	if err != nil {
+		return err
+	}
+	r.Winner.Signature, err = sequencer.SignBid(ctx, &o, plan, b, original, clock)
+	return err
+}
+
+func (n *Auction) signCandidate(ctx context.Context, clock Clock, sequencer *rolesigner.Signer, r *protocol.AuctionRecord, index uint64, input protocol.Quote, witnesses []protocol.KeyRevealSidecar, transition *CandidateTransition) error {
 	raw, err := protocol.MarshalSSZ(&input.CandidateInput)
 	if err != nil {
 		return err
 	}
-	r.OriginalInput = raw
+	r.Winner.Descriptor = protocol.DescribeObject(protocol.CandidateObject, protocol.NativeSSZ, raw)
+	original, err := protocol.MarshalSSZ(&protocol.CandidateDelivery{OriginalInput: raw, KeyRevealWitnesses: witnesses})
+	if err != nil {
+		return err
+	}
+	return n.signDelivery(ctx, clock, sequencer, r, index, input.BidGwei, original, transition)
+}
+
+// RepriceBid re-executes the original journal delivery with the new fixed
+// price after the node has checked the signed prior Bid and its price limit.
+func (n *Auction) RepriceBid(ctx context.Context, clock Clock, s *rolesigner.Signer, o protocol.SignedOpen, prior protocol.SignedBid, amount uint64) (protocol.SignedBid, error) {
+	var zero protocol.SignedBid
+	index := prior.Bid.SequencerIndex
+	r := protocol.AuctionRecord{Open: o.Open, OpenSignature: o.Signature}
+	if err := n.checkBidSigner(s, &r, index); err != nil {
+		return zero, err
+	}
+	if clock.Now() > o.Open.BidDeadline {
+		return zero, errors.New("bid build deadline passed")
+	}
+	body, raw, err := s.Intent(o.Open.Height, protocol.BidSigning, o.Open.Attempt, prior.Bid.Amount)
+	if err != nil {
+		return zero, err
+	}
+	var saved protocol.Bid
+	if protocol.UnmarshalSSZ(&saved, body) != nil || saved != prior.Bid {
+		return zero, errors.New("missing prior bid intent")
+	}
+	delivery, err := openDelivery(raw, prior.Descriptor)
+	if err != nil {
+		return zero, err
+	}
+	input, predicate, err := n.inspectCandidate(delivery.candidate)
+	if err != nil {
+		return zero, err
+	}
+	if predicate != 0 {
+		return zero, errors.New("invalid reserved candidate")
+	}
+	request, err := n.keyRequestContext(o.Open.ExecutionTime, input.reveals, delivery.witnesses)
+	if err != nil {
+		return zero, err
+	}
+	if err := n.checkBidContext(&o.Open); err != nil {
+		return zero, err
+	}
+	transition, err := n.preExecuteNormal(ctx, o.Open.Context(), FixedBid(index, amount), input, request)
+	if err != nil {
+		return zero, err
+	}
+	r.Winner.Descriptor = prior.Descriptor
+	if err := n.signDelivery(ctx, clock, s, &r, index, amount, raw, transition); err != nil {
+		return zero, err
+	}
+	return r.Winner, nil
+}
+
+func (n *Auction) signDelivery(ctx context.Context, clock Clock, sequencer *rolesigner.Signer, r *protocol.AuctionRecord, index, amount uint64, original []byte, transition *CandidateTransition) error {
+	o := r.Open
+	member := n.Native.Members[index]
 	auctionID, err := o.AuctionID()
 	if err != nil {
 		return err
 	}
-	r.Winner.Descriptor = protocol.DescribeObject(protocol.CandidateObject, protocol.NativeSSZ, r.OriginalInput)
-	r.Winner.Bid = protocol.Bid{SequencerKeyID: member.Key.KeyID, AuctionID: auctionID, SequencerIndex: index, Amount: input.BidGwei, Payload: protocol.PayloadCommitment(protocol.Hash(auctionID), r.Winner.Descriptor, nil), ExecutionHash: transition.Execution.Block.Hash()}
+	r.Winner.Bid = protocol.Bid{SequencerKeyID: member.Key.KeyID, AuctionID: auctionID, SequencerIndex: index, Amount: amount, Payload: protocol.PayloadCommitment(protocol.Hash(auctionID), r.Winner.Descriptor, nil), ExecutionHash: transition.Execution.Block.Hash()}
 	a, err := n.Planned(o.PublicationPlan)
 	if err != nil {
 		return err
@@ -171,10 +244,6 @@ func (n *Auction) signCandidate(ctx context.Context, clock Clock, sequencer *rol
 			return err
 		}
 	}
-	original, err := protocol.MarshalSSZ(&protocol.CandidateDelivery{OriginalInput: r.OriginalInput, KeyRevealWitnesses: witnesses})
-	if err != nil {
-		return err
-	}
 	plan, err := n.PublicPlan(o.PublicationPlan)
 	if err != nil {
 		return err
@@ -186,7 +255,7 @@ func (n *Auction) signCandidate(ctx context.Context, clock Clock, sequencer *rol
 	return nil
 }
 
-func (n *Auction) run(ctx context.Context, clock Clock, validator *rolesigner.Signer, offers []Offer, r *protocol.AuctionRecord, attempt uint64, duty rolesigner.AuctionDuty) (uint64, error) {
+func (n *Auction) run(ctx context.Context, clock Clock, validator *rolesigner.Signer, offers []Offer, r *protocol.AuctionRecord, attempt uint64, duty rolesigner.AuctionDuty, input *protocol.Candidate) (uint64, error) {
 	openCtx, end := telemetry.Start(ctx, "auction", "open")
 	var err error
 	r.Open, r.OpenSignature, err = n.signOpen(openCtx, clock, validator, attempt, duty.Open)
@@ -250,7 +319,7 @@ func (n *Auction) run(ctx context.Context, clock Clock, validator *rolesigner.Si
 	}
 	r.SelectionSignature = sig
 	n.Publish(r)
-	return n.deliver(ctx, clock, validator, offers, r)
+	return n.deliver(ctx, clock, validator, offers, r, input)
 }
 
 func auctionSigningError(err error) error {
@@ -344,7 +413,7 @@ func (n *Auction) signOpen(ctx context.Context, clock Clock, s *rolesigner.Signe
 		if buildErr != nil {
 			return o, nil, buildErr
 		}
-		o, err = AuctionOpen(c, attempt)
+		o, err = c.AuctionOpen(attempt)
 		if err != nil {
 			return
 		}
@@ -416,7 +485,7 @@ func (n *Auction) Produce(ctx context.Context, clock Clock, validator *rolesigne
 			}
 			return raw, err
 		}
-		o, err := AuctionOpen(c, attempt)
+		o, err := c.AuctionOpen(attempt)
 		if err != nil {
 			return nil, err
 		}
@@ -433,7 +502,8 @@ func (n *Auction) Produce(ctx context.Context, clock Clock, validator *rolesigne
 
 func (n *Auction) produceAuction(ctx context.Context, clock Clock, validator *rolesigner.Signer, offers []Offer, attempt uint64, duty rolesigner.AuctionDuty) ([]byte, error) {
 	var r protocol.AuctionRecord
-	observedAt, err := n.run(ctx, clock, validator, offers, &r, attempt, duty)
+	var input protocol.Candidate
+	observedAt, err := n.run(ctx, clock, validator, offers, &r, attempt, duty, &input)
 	if err != nil {
 		return nil, err
 	}
@@ -447,7 +517,7 @@ func (n *Auction) produceAuction(ctx context.Context, clock Clock, validator *ro
 		return nil, errors.New("result clock precedes delivery judgment")
 	}
 	verifyCtx, end := telemetry.Start(ctx, "auction", "verify")
-	native, c, body, err := n.Evaluate(verifyCtx, &r.Record)
+	native, c, body, err := n.evaluate(verifyCtx, &r.Record, &liveInput{candidate: input})
 	end(telemetry.Result(err))
 	// Live deliveries must pass the availability check before the receipt
 	// is committed. At evaluation the judgment can no longer be replaced.
@@ -462,7 +532,7 @@ func (n *Auction) produceAuction(ctx context.Context, clock Clock, validator *ro
 		return nil, errors.New("clock moved backwards during decision verification")
 	}
 	switch {
-	case len(r.OriginalInput) == 0:
+	case !input.Present():
 		r.Header.Kind = uint8(protocol.NoReveal)
 		if stamped != r.Header.Time {
 			native, err = n.Native.ApplyDiscipline(r.Winner.Bid.SequencerIndex, r.Winner.Bid.Amount, stamped, protocol.NoReveal)
@@ -480,11 +550,7 @@ func (n *Auction) produceAuction(ctx context.Context, clock Clock, validator *ro
 		r.KeyRevealWitnesses = nil
 	}
 	if fault, _ := body.KeyRevealFault(); fault != nil {
-		count := int(fault.Index)
-		if fault.Stage >= protocol.KeyRevealFaultPublicKey {
-			count++
-		}
-		r.KeyRevealWitnesses = r.KeyRevealWitnesses[:count]
+		r.KeyRevealWitnesses = r.KeyRevealWitnesses[:fault.WitnessCount()]
 	}
 	r.Header, err = n.Finalize(&r.Record, native, c, body, stamped)
 	if err != nil {
@@ -495,15 +561,23 @@ func (n *Auction) produceAuction(ctx context.Context, clock Clock, validator *ro
 		return nil, err
 	}
 	r.SignerKeys = []protocol.SigningKey{winningKey, validator.Key()}
-	r.Signature, err = validator.SignResult(ctx, &r.Record, r.Recovery.RecoveryRound)
+	return signProduction(ctx, validator, input, &r.Record, r.Recovery.RecoveryRound)
+}
+
+func signProduction(ctx context.Context, s *rolesigner.Signer, input protocol.Candidate, r *protocol.Record, round uint64) ([]byte, error) {
+	m, err := input.BindResult(r)
 	if err != nil {
 		return nil, err
 	}
-	return protocol.MarshalSSZ(&r.Record)
+	sig, err := s.SignResult(ctx, m, round)
+	if err != nil {
+		return nil, err
+	}
+	return m.WithSignature(sig).MarshalSSZ()
 }
 
 // RecoverResult revalidates and completes the exact result reserved in the signer's journal.
-func (n *Auction) RecoverResult(ctx context.Context, s *rolesigner.Signer) ([]byte, error) {
+func (n *Auction) RecoverResult(ctx context.Context, s *rolesigner.Signer) (*protocol.SignedRecord, error) {
 	if s.Key().Record(protocol.NetworkInstanceID(n.Image.NetworkInstanceID())) != n.Native.ValidatorKey {
 		return nil, errors.New("incorrect result signer")
 	}
@@ -511,11 +585,11 @@ func (n *Auction) RecoverResult(ctx context.Context, s *rolesigner.Signer) ([]by
 	if err != nil || sealed == nil {
 		return nil, err
 	}
-	intent, err := rolesigner.DecodeResultMaterials(sealed, materials)
+	intent, round, err := rolesigner.OpenResultMaterials(sealed, materials)
 	if err != nil {
 		return nil, err
 	}
-	r := &intent.Record
+	r := new(intent.Fields())
 	// Replay uses local keys. Check the openings carried in the recovered
 	// record too, before returning bytes to peers or installation.
 	network := protocol.NetworkInstanceID(n.Image.NetworkInstanceID())
@@ -531,7 +605,7 @@ func (n *Auction) RecoverResult(ctx context.Context, s *rolesigner.Signer) ([]by
 	if err := r.ValidateSignerKeys(network, bidder, n.Native.ValidatorKey); err != nil {
 		return nil, errors.Join(storage.ErrConflictingSigningIntent, err)
 	}
-	native, c, body, err := n.Evaluate(ctx, r)
+	native, c, body, err := n.evaluate(ctx, r, &liveInput{candidate: intent.Native().Candidate()})
 	if err != nil {
 		if _, invalid := errors.AsType[invalidDecision](err); invalid {
 			return nil, errors.Join(storage.ErrConflictingSigningIntent, err)
@@ -545,9 +619,9 @@ func (n *Auction) RecoverResult(ctx context.Context, s *rolesigner.Signer) ([]by
 	if h != r.Header || !body.Equal(r.Decision) {
 		return nil, errors.Join(storage.ErrConflictingSigningIntent, errors.New("sealed result differs from replay"))
 	}
-	r.Signature, err = s.SignResult(ctx, r, intent.Recovery.RecoveryRound)
+	sig, err := s.SignResult(ctx, intent, round)
 	if err != nil {
 		return nil, err
 	}
-	return protocol.MarshalSSZ(r)
+	return new(intent.WithSignature(sig)), nil
 }

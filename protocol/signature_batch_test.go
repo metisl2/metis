@@ -30,26 +30,26 @@ func TestSignaturePublicValues(t *testing.T) {
 	if len(records) == 0 {
 		t.Fatal("signature vector lacks signed history")
 	}
-	replays := make([]ReplayRecord, len(records))
+	replays := make([]PublicReplay, len(records))
 	for i, wire := range records {
 		record, err := DecodeRecord(wire)
 		if err != nil {
 			t.Fatal(err)
 		}
-		replays[i], err = record.ReplayInputs()
+		replays[i], err = record.PublicReplay()
 		if err != nil {
 			t.Fatal(err)
 		}
 	}
 	first, last := replays[0], replays[len(replays)-1]
-	lastRoot, err := HashTreeRoot(&last.Header)
+	lastRoot, err := HashTreeRoot(&last.header)
 	if err != nil {
 		t.Fatal(err)
 	}
 	derived := SignaturePublicValues{
-		NetworkInstanceID: first.BuildContext().NetworkInstanceID, ProtocolVersion: first.BuildContext().ProtocolVersion,
-		SignatureProofVersion: 1, StartHeight: first.Header.Height, EndHeight: last.Header.Height,
-		ParentBlockID: first.Header.ParentID, LastBlockID: common.Hash(DeriveBlockID(HeaderRoot(lastRoot))),
+		NetworkInstanceID: first.body.BuildContext().NetworkInstanceID, ProtocolVersion: first.body.BuildContext().ProtocolVersion,
+		SignatureProofVersion: 1, StartHeight: first.header.Height, EndHeight: last.header.Height,
+		ParentBlockID: first.header.ParentID, LastBlockID: common.Hash(DeriveBlockID(HeaderRoot(lastRoot))),
 	}
 	auth := InitialAuthListCommitment(derived.NetworkInstanceID, derived.ProtocolVersion, derived.StartHeight, derived.EndHeight, derived.ParentBlockID)
 	for i := range replays {

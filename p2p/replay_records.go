@@ -51,8 +51,9 @@ func (h *Host) EvidenceSources(primary peer.ID) EvidenceSources {
 
 // ReplayRecordRequest selects a one-height page by its exact endpoints.
 type ReplayRecordRequest struct {
-	Height                      uint64
-	Parent, BlockID, RecordHash common.Hash
+	Height          uint64
+	Parent, BlockID common.Hash
+	RecordHash      protocol.NativeRecordHash
 }
 
 // A zero view selects the current head. Next pages name that immutable endpoint.
@@ -72,10 +73,11 @@ type AvailabilityPage struct {
 
 type CanonicalReplaySource interface {
 	Head() protocol.Head
-	FirstRecord() uint64
-	InstalledRecord(uint64) ([]byte, error)
+	FirstReplay(uint64) (uint64, error)
+	CanServeCachedReplay(uint64) (bool, error)
+	ReplayAvailability(uint64) (protocol.NativeReplay, bool, error)
 	BlockIDAt(uint64) (common.Hash, error)
-	InstalledReplay(uint64) (protocol.ReplayRecord, error)
+	InstalledNativeReplay(uint64) (protocol.NativeReplay, error)
 }
 
 // ServeReplayRecords uses the published history view and the existing bounded
@@ -103,7 +105,7 @@ func (s *HistoryServer) ServeReplayRecords(view func() CanonicalReplaySource) {
 		if err := Decode(raw, &q); err != nil {
 			return nil, err
 		}
-		if q.Height == 0 || q.RecordHash == (common.Hash{}) {
+		if q.Height == 0 || q.RecordHash == (protocol.NativeRecordHash{}) {
 			return nil, errors.New("invalid replay height")
 		}
 		v := view()
@@ -122,7 +124,7 @@ func (s *HistoryServer) ServeReplayRecords(view func() CanonicalReplaySource) {
 		if err != nil {
 			return nil, err
 		}
-		hash, err := protocol.ReplayRecordHash(q.Height, o.raw)
+		hash, err := protocol.HashNativeRecord(q.Height, o.raw)
 		if err != nil || hash != q.RecordHash {
 			return nil, errors.New("replay identity unavailable")
 		}
@@ -141,7 +143,7 @@ func (s *HistoryServer) addCoverage(page *AvailabilityPage) error {
 			return err
 		}
 		for _, ref := range []*protocol.HistoryEvidenceRange{&page.SignatureRange, &page.FinalizedRange} {
-			if ref.End > page.ViewHeight {
+			if ref.Start < page.FirstReplay || ref.End > page.ViewHeight {
 				*ref = protocol.HistoryEvidenceRange{}
 			}
 		}
@@ -151,7 +153,7 @@ func (s *HistoryServer) addCoverage(page *AvailabilityPage) error {
 
 func (q AvailabilityRequest) page(v CanonicalReplaySource) (AvailabilityPage, error) {
 	head := v.Head()
-	page := AvailabilityPage{ViewHeight: head.H, ViewBlockID: head.BlockID, FirstReplay: v.FirstRecord()}
+	page := AvailabilityPage{ViewHeight: head.H, ViewBlockID: head.BlockID}
 	if q.ViewBlockID != (common.Hash{}) {
 		id, err := v.BlockIDAt(q.ViewHeight)
 		if err != nil || id != q.ViewBlockID {
@@ -161,21 +163,23 @@ func (q AvailabilityRequest) page(v CanonicalReplaySource) (AvailabilityPage, er
 	} else if q.ViewHeight != 0 {
 		return AvailabilityPage{}, errors.New("missing view identity")
 	}
-	if page.FirstReplay > page.ViewHeight {
-		page.FirstReplay = 0
+	first, err := v.FirstReplay(page.ViewHeight)
+	if err != nil {
+		return AvailabilityPage{}, err
 	}
+	page.FirstReplay = first
 	if page.FirstReplay == 0 || q.Height < page.FirstReplay || q.Height > page.ViewHeight {
 		return page, nil
 	}
-	r, err := v.InstalledReplay(q.Height)
+	r, signed, err := v.ReplayAvailability(q.Height)
 	if err != nil {
 		return AvailabilityPage{}, err
 	}
-	raw, err := protocol.MarshalSSZ(&r)
+	raw, err := r.MarshalSSZ()
 	if err != nil {
 		return AvailabilityPage{}, err
 	}
-	hash, err := protocol.ReplayRecordHash(q.Height, raw)
+	hash, err := protocol.HashNativeRecord(q.Height, raw)
 	if err != nil {
 		return AvailabilityPage{}, err
 	}
@@ -183,9 +187,8 @@ func (q AvailabilityRequest) page(v CanonicalReplaySource) (AvailabilityPage, er
 	if err != nil {
 		return AvailabilityPage{}, err
 	}
-	page.Record = ReplayRecordRequest{Height: q.Height, Parent: r.Header.ParentID, BlockID: last, RecordHash: hash}
-	_, err = v.InstalledRecord(q.Height)
-	page.HasRawSignatures = err == nil
+	page.Record = ReplayRecordRequest{Height: q.Height, Parent: r.Public().Header().ParentID, BlockID: last, RecordHash: hash}
+	page.HasRawSignatures = signed
 	return page, nil
 }
 
@@ -209,12 +212,12 @@ func (h *Host) HistoryAvailability(ctx context.Context, from peer.ID, q Availabi
 	}
 	hasRecord := q.Height > 0 && page.FirstReplay > 0 && q.Height >= page.FirstReplay && q.Height <= page.ViewHeight
 	for _, ref := range []protocol.HistoryEvidenceRange{page.SignatureRange, page.FinalizedRange} {
-		if ref != (protocol.HistoryEvidenceRange{}) && (!hasRecord || ref.Start == 0 || ref.Start > q.Height || ref.End < q.Height || ref.End > page.ViewHeight || ref.ID == (common.Hash{})) {
+		if ref != (protocol.HistoryEvidenceRange{}) && (!hasRecord || ref.Start < page.FirstReplay || ref.Start > q.Height || ref.End < q.Height || ref.End > page.ViewHeight || ref.ID == (common.Hash{})) {
 			return AvailabilityPage{}, ErrInvalidBundle
 		}
 	}
 	if hasRecord {
-		if page.Record.Height != q.Height || page.Record.RecordHash == (common.Hash{}) || page.Record.BlockID == (common.Hash{}) {
+		if page.Record.Height != q.Height || page.Record.RecordHash == (protocol.NativeRecordHash{}) || page.Record.BlockID == (common.Hash{}) {
 			return AvailabilityPage{}, ErrInvalidBundle
 		}
 		if q.Height == page.ViewHeight && page.Record.BlockID != page.ViewBlockID {
@@ -233,13 +236,19 @@ func (s *HistoryServer) replayObject(height uint64) (*HistoryObject, error) {
 		return nil, errors.New("canonical replay unavailable")
 	}
 	if s.cachedHistory != nil && s.cachedHistory.Manifest.Content.Kind == canonicalReplayType && s.cachedHeight == height {
+		// A view rotation can drop the cached height between Manifest and Chunk.
+		ok, err := s.replayView().CanServeCachedReplay(height)
+		if err != nil || !ok {
+			s.cachedHistory = nil
+			return nil, errors.Join(err, ErrMissingHistory)
+		}
 		return s.cachedHistory, nil
 	}
-	r, err := s.replayView().InstalledReplay(height)
+	r, err := s.replayView().InstalledNativeReplay(height)
 	if err != nil {
 		return nil, err
 	}
-	raw, err := protocol.MarshalSSZ(&r)
+	raw, err := r.MarshalSSZ()
 	if err != nil {
 		return nil, err
 	}
@@ -252,7 +261,7 @@ func (s *HistoryServer) replayObject(height uint64) (*HistoryObject, error) {
 
 // FetchReplayRecord checks the transport identity and requested header endpoints.
 // Installation still requires historical authentication and execution.
-func (h *Host) FetchReplayRecord(ctx context.Context, from peer.ID, q ReplayRecordRequest) (*protocol.ReplayRecord, error) {
+func (h *Host) FetchReplayRecord(ctx context.Context, from peer.ID, q ReplayRecordRequest) (*protocol.NativeReplay, error) {
 	raw, err := protocol.MarshalSSZ(&q)
 	if err != nil {
 		return nil, err
@@ -272,24 +281,22 @@ func (h *Host) FetchReplayRecord(ctx context.Context, from peer.ID, q ReplayReco
 	if err != nil {
 		return nil, err
 	}
-	hash, err := protocol.ReplayRecordHash(q.Height, raw)
+	hash, err := protocol.HashNativeRecord(q.Height, raw)
 	if err != nil || hash != q.RecordHash {
 		return nil, ErrInvalidBundle
 	}
-	var r protocol.ReplayRecord
-	if err := Decode(raw, &r); err != nil {
-		return nil, err
-	}
-	root, err := protocol.HashTreeRoot(&r.Header)
+	r, err := protocol.DecodeNativeReplay(raw)
 	if err != nil {
 		return nil, err
 	}
-	body, err := r.BodyRoot()
+	header := r.Public().Header()
+	root, err := protocol.HashTreeRoot(&header)
 	if err != nil {
 		return nil, err
 	}
-	if r.Header.Height != q.Height || r.Header.NetworkInstanceID != h.instance || r.Header.ParentID != q.Parent || r.Header.BodyRoot != body || common.Hash(protocol.DeriveBlockID(protocol.HeaderRoot(root))) != q.BlockID {
+	if header.Height != q.Height || header.NetworkInstanceID != h.instance || header.ParentID != q.Parent || common.Hash(protocol.DeriveBlockID(protocol.HeaderRoot(root))) != q.BlockID {
 		return nil, ErrInvalidBundle
 	}
+
 	return &r, nil
 }

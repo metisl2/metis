@@ -130,13 +130,11 @@ func ConflictsWithResult(observed *protocol.PublicAuction, open protocol.Open, s
 // CheckAuctionResult is called after replay authenticated
 // the final record and the caller authenticated any public observation. A result
 // in an older round conflicts with a later signed notice for the same Selection.
-func (n *Auction) CheckAuctionResult(r *protocol.Record, signer *rolesigner.Signer, observed *protocol.PublicAuction) error {
+func (n *Auction) CheckAuctionResult(m protocol.SignedRecord, signer *rolesigner.Signer, observed *protocol.PublicAuction) error {
 	if observed != nil {
-		if r.Validator != nil || ConflictsWithResult(observed, r.Open, r.Selection, r.Decision.DecisionWindowStart) {
-			raw, err := protocol.MarshalSSZ(&struct {
-				Observed protocol.PublicAuction
-				Result   protocol.Record
-			}{*observed, *r})
+		r, auction := m.Native().Public().Body().Auction()
+		if !auction || ConflictsWithResult(observed, r.Open, r.Selection, r.Decision.DecisionWindowStart) {
+			raw, err := protocol.MarshalResultConflict(observed, m)
 			if err != nil {
 				return err
 			}
@@ -149,20 +147,18 @@ func (n *Auction) CheckAuctionResult(r *protocol.Record, signer *rolesigner.Sign
 	if n.Halted {
 		return ErrSafetyHalt
 	}
-	return signer.CheckResultAuthorization(r, signer.Key().Record(protocol.NetworkInstanceID(n.Image.NetworkInstanceID())) == n.Native.ValidatorKey, func(latest *protocol.DeliveryAuthorization) error {
-		return n.CheckAuthorizedResult(latest, r)
+	return signer.CheckResultAuthorization(m, signer.Key().Record(protocol.NetworkInstanceID(n.Image.NetworkInstanceID())) == n.Native.ValidatorKey, func(latest *protocol.DeliveryAuthorization) error {
+		return n.CheckAuthorizedResult(latest, m)
 	}, n.HaltOnConflict)
 }
 
-func (n *Auction) CheckAuthorizedResult(a *protocol.DeliveryAuthorization, r *protocol.Record) error {
-	if r.Validator == nil && a.Open.Open == r.Open && a.Selected.Selection == r.Selection &&
+func (n *Auction) CheckAuthorizedResult(a *protocol.DeliveryAuthorization, m protocol.SignedRecord) error {
+	r, auction := m.Native().Public().Body().Auction()
+	if auction && a.Open.Open == r.Open && a.Selected.Selection == r.Selection &&
 		protocol.CompatibleDecisionWindow(r.Open, a.Recovery.WindowStart(r.Selection), r.Decision.DecisionWindowStart) {
 		return nil
 	}
-	raw, err := protocol.MarshalSSZ(&struct {
-		Observed protocol.DeliveryAuthorization
-		Result   protocol.Record
-	}{*a, *r})
+	raw, err := protocol.MarshalResultConflict(a, m)
 	if err != nil {
 		return err
 	}

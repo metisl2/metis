@@ -74,17 +74,17 @@ func (s archivedSource) Confirm(_ context.Context, a l1source.Anchor) error {
 	}
 	return nil
 }
-func validatorSigner(t *testing.T, path string, b byte) *rolesigner.Signer {
+func validatorSigner(t testing.TB, path string, b byte) *rolesigner.Signer {
 	t.Helper()
 	return signerWithSource(t, path, b, true, testkeys.Schedule)
 }
 
-func sequencerSigner(t *testing.T, path string, b byte) *rolesigner.Signer {
+func sequencerSigner(t testing.TB, path string, b byte) *rolesigner.Signer {
 	t.Helper()
 	return signerWithSource(t, path, b, false, testkeys.Schedule)
 }
 
-func signerWithSource(t *testing.T, path string, b byte, validator bool, schedule protocol.Schedule) *rolesigner.Signer {
+func signerWithSource(t testing.TB, path string, b byte, validator bool, schedule protocol.Schedule) *rolesigner.Signer {
 	t.Helper()
 	key, err := crypto.ToECDSA(common.LeftPadBytes([]byte{b}, 32))
 	if err != nil {
@@ -144,7 +144,7 @@ func TestRotatedValidatorReference(t *testing.T) {
 	}
 }
 
-func workload(t *testing.T, n *Node) protocol.Quote {
+func workload(t testing.TB, n *Node) protocol.Quote {
 	t.Helper()
 	recipient := common.HexToAddress("0x10001")
 	input := protocol.Quote{BidGwei: n.native.MaxBid}
@@ -323,7 +323,7 @@ func TestIndependentHistory(t *testing.T) {
 			t.Fatalf("witness height %d: %v", h, err)
 		}
 		if h == 1 {
-			record, err := protocol.DecodeRecord(raw)
+			record, err := protocol.DecodeSignedRecord(raw)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -847,16 +847,16 @@ func TestInterruptedCommit(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				var intent rolesigner.ResultMaterials
+				var intent protocol.ResultMaterials
 				if err := protocol.UnmarshalSSZ(&intent, materials); err != nil {
 					t.Fatal(err)
 				}
-				if sig, err := s.SignResult(t.Context(), &intent.Record, intent.Recovery.RecoveryRound); err != nil || !bytes.Equal(sig, r.Signature) {
+				if sig, err := s.SignResult(t.Context(), protocol.SnapshotSignedRecord(&intent.Record), intent.Recovery.RecoveryRound); err != nil || !bytes.Equal(sig, r.Signature) {
 					t.Fatalf("retransmit original signature: %v", err)
 				}
 				conflict := intent.Record
 				conflict.Header.Time++
-				if _, err = s.SignResult(t.Context(), &conflict, intent.Recovery.RecoveryRound); err == nil || err.Error() != "conflicting durable signing intent" {
+				if _, err = s.SignResult(t.Context(), protocol.SnapshotSignedRecord(&conflict), intent.Recovery.RecoveryRound); err == nil || err.Error() != "conflicting durable signing intent" {
 					t.Fatalf("second result for same height: %v", err)
 				}
 				if err = n.Import(t.Context(), sealed); err != nil {
@@ -1055,11 +1055,11 @@ func TestBlockHashWitness(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			r, err := protocol.DecodeRecord(record)
+			r, err := protocol.DecodeSignedRecord(record)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, err := replica.replayWitness(t.Context(), r, raw, bad.Parent, replica.source, replica.frozen, replica.source.parent); err == nil || err.Error() != "witness header chain mismatch" {
+			if _, err := replica.replayWitness(t.Context(), &r, raw, bad.Parent, replica.source, replica.frozen, replica.source.parent); err == nil || err.Error() != "witness header chain mismatch" {
 				t.Fatalf("nonzero mix on unused ancestor: %v", err)
 			}
 		}

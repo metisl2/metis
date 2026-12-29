@@ -1,15 +1,20 @@
 //! Authenticated EL transaction interval for Amsterdam wallet and resource proofs.
+mod admission;
 pub mod normal;
 pub mod origin;
 pub mod replay;
 
-use alloy_consensus::{Receipt, Transaction, TxEnvelope, transaction::SignerRecoverable};
-use alloy_eips::eip2718::{Decodable2718, Typed2718};
+use alloy_consensus::Receipt;
+#[cfg(test)]
+use alloy_consensus::{TxEnvelope, transaction::SignerRecoverable};
+#[cfg(test)]
+use alloy_eips::eip2718::Decodable2718;
+use alloy_eips::eip2718::Typed2718;
 use alloy_primitives::{Address, B256, Bytes, U256, keccak256};
 use alloy_rlp::{Encodable, decode_exact, encode};
 use alloy_trie::{EMPTY_ROOT_HASH, KECCAK_EMPTY, TrieAccount};
 use anyhow::{Context as _, Result, ensure};
-use eth_trie::{DB, EthTrie, MemoryDB, Trie};
+use eth_trie::{DB, EthTrie, MemoryDB, Trie, TrieError};
 use evm2::{
     AccountInfo, BaseEvmTypes, Evm, ExecutionConfig, PendingState, Precompiles, SpecId, Version,
     bytecode::Bytecode,
@@ -147,6 +152,22 @@ struct State {
     access_index: BlockAccessIndex,
 }
 impl State {
+    fn open_trie(nodes: Arc<MemoryDB>, root: B256) -> Result<EthTrie<MemoryDB>> {
+        // eth_trie calls an absent root InvalidStateRoot. Here the root is
+        // authenticated and the database contains only the supplied witness.
+        EthTrie::from(nodes, root)
+            .map_err(|err| match err {
+                TrieError::InvalidStateRoot => TrieError::MissingTrieNode {
+                    node_hash: root,
+                    traversed: None,
+                    root_hash: Some(root),
+                    err_key: None,
+                },
+                other => other,
+            })
+            .with_context(|| format!("opening witnessed trie {root}"))
+    }
+
     fn open(root: B256, witness: Vec<Bytes>, codes: Vec<Bytes>) -> Result<Self> {
         let nodes = Arc::new(MemoryDB::new(false));
         for node in witness {
@@ -159,7 +180,7 @@ impl State {
             genesis_number: 0,
             access: Default::default(),
             access_index: Default::default(),
-            accounts: EthTrie::from(nodes.clone(), root)?,
+            accounts: Self::open_trie(nodes.clone(), root)?,
             nodes,
             codes: codes
                 .into_iter()
@@ -176,7 +197,7 @@ impl State {
         if root == EMPTY_ROOT_HASH {
             return Ok(EthTrie::new(self.nodes.clone()));
         }
-        Ok(EthTrie::from(self.nodes.clone(), root)?)
+        Self::open_trie(self.nodes.clone(), root)
     }
     fn account(&self, addr: Address) -> Result<Option<TrieAccount>> {
         if let Some(update) = self.updates.get(&addr) {
@@ -212,7 +233,7 @@ impl State {
     // Materialize cumulative updates against the authenticated start trie.
     // Long-lived reads continue to use the overlay and the same base root.
     fn materialize(&self) -> Result<EthTrie<MemoryDB>> {
-        let mut accounts = EthTrie::from(self.nodes.clone(), self.root)?;
+        let mut accounts = Self::open_trie(self.nodes.clone(), self.root)?;
         for (&addr, update) in &self.updates {
             let Some(update) = update else { continue };
             let mut account = update.account;
@@ -514,7 +535,7 @@ impl TransactionMeter {
         ensure!(
             execution <= block_limit - self.execution_gas
                 && gas_limit <= block_limit - self.state_gas,
-            "block gas limit reached"
+            admission::Fault("block gas limit reached")
         );
         Ok(())
     }
@@ -528,23 +549,30 @@ fn execute_transaction(
     transaction: &Bytes,
     db: &mut State,
 ) -> Result<(Bytes, alloy_primitives::Bloom, TransactionReceipt)> {
-    let envelope = TxEnvelope::decode_2718_exact(transaction)?;
-    let sender = SignerRecoverable::recover_signer(&envelope)?;
+    let (envelope, sender, balance_before_gas) =
+        admission::admit(p, envelope_units, meter, transaction, db)?;
     let tx_type = envelope.ty();
-    meter.check_reservation(p.gas_limit, envelope.gas_limit())?;
     let tx_hash = keccak256(transaction);
-    let da = U256::from(metis_da_fees::meter_envelope(&envelope, envelope_units)?)
-        * U256::from(p.da_price);
-    db.adjust_balance(sender, da, false)?;
-    db.adjust_balance(p.operations_vault, da, true)?;
     let signed: alloy_consensus::EthereumTxEnvelope<alloy_consensus::TxEip4844> = envelope.into();
     let user = alloy_consensus::transaction::Recovered::new_unchecked(
         evm2::ethereum::TxEnvelope::from(signed),
         sender,
     );
-    let result = evm(db, spec_id, p.chain_id, p.evm_block())
-        .transact(&user)?
-        .detach();
+    // Admission has already charged gas in the isolated ledger. The standard
+    // handler buys gas in its own journal, so give it the authenticated
+    // balance before that charge. Only a completed transaction commits the
+    // journal; an intrinsic/floor failure retains the prepaid trial balance.
+    let result = {
+        let mut machine = evm(db, spec_id, p.chain_id, p.evm_block());
+        machine
+            .state_mut()
+            .account(&sender)?
+            .override_balance(balance_before_gas);
+        machine
+            .transact(&user)
+            .map_err(admission::classify)?
+            .detach()
+    };
     let success = result.result.is_success();
     let gas_used = result.result.tx_gas_used();
     meter.execution_gas = meter
@@ -601,6 +629,134 @@ mod tests {
     const VECTOR: &str = include_str!("../../../spec/testvectors/wallet-interval/interval.json");
     fn wallet() -> Interval {
         serde_json::from_str(VECTOR).unwrap()
+    }
+
+    #[test]
+    fn transaction_ordering() -> Result<()> {
+        let rows: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../spec/testvectors/invalid-transaction.json"
+        ))?;
+        let sender: Address = serde_json::from_value(rows["sender"].clone())?;
+        let fixture = wallet();
+        let mut block = fixture.public.environment.block;
+        block.base_fee = 1;
+        block.chain_id = 761001;
+        block.da_price = 1;
+        let caps = rows["floorCap"].as_array().unwrap();
+        assert_eq!(caps.len(), 2);
+        let version = Version::base(SpecId::AMSTERDAM);
+        for row in caps {
+            let data = vec![0; usize::try_from(row["zeroBytes"].as_u64().unwrap())?].into();
+            let (intrinsic, floor) = evm2::ethereum::intrinsic_and_floor_gas(
+                version,
+                sender,
+                Address::with_last_byte(1).into(),
+                &data,
+                0,
+                0,
+                U256::ZERO,
+            );
+            let gas = row["gas"].as_u64().unwrap();
+            assert_eq!(floor, row["floor"].as_u64().unwrap());
+            assert!(floor <= gas && intrinsic <= gas);
+            let result =
+                evm2::ethereum::validate_execution_gas_limit_cap(version, gas, intrinsic, floor)
+                    .map_err(admission::classify);
+            if row["first"] == "valid" {
+                result?;
+            } else {
+                assert_eq!(
+                    result.unwrap_err().downcast::<admission::Fault>()?.0,
+                    row["first"]
+                );
+            }
+        }
+        let rows = rows["ordering"].as_array().unwrap();
+        assert_eq!(rows.len(), 32);
+        // Authenticate the parent root but withhold just the sender leaf.
+        let mut accounts = EthTrie::new(Arc::new(MemoryDB::new(false)));
+        let path = keccak256(sender);
+        for addr in [sender, block.operations_vault] {
+            accounts.insert(keccak256(addr).as_slice(), &encode(TrieAccount::default()))?;
+        }
+        let root = accounts.root_hash()?;
+        let mut proof = accounts.get_proof(path.as_slice())?;
+        assert!(proof.len() >= 2);
+        proof.pop();
+        let mut missing = State::open(root, proof.into_iter().map(Bytes::from).collect(), vec![])?;
+        assert!(missing.account(sender).is_err());
+        for row in rows {
+            let raw: Bytes = serde_json::from_value(row["raw"].clone())?;
+            let balance = U256::from(row["balance"].as_u64().unwrap());
+            let debit = U256::from(row["debit"].as_u64().unwrap());
+            let meter = TransactionMeter::default();
+            let absent = admission::admit(&block, 128, &meter, &raw, &mut missing).unwrap_err();
+            if debit != U256::ZERO || row["first"] == "DA balance" {
+                assert!(
+                    !absent.is::<admission::Fault>(),
+                    "missing account: {absent:#}"
+                );
+            } else {
+                assert_eq!(absent.downcast::<admission::Fault>()?.0, row["first"]);
+            }
+            let mut db = State::open(
+                fixture.public.environment.pre_root,
+                fixture.witness.nodes.clone(),
+                vec![],
+            )?;
+            db.put(
+                sender,
+                TrieAccount {
+                    balance,
+                    ..Default::default()
+                },
+            );
+            db.put(block.operations_vault, TrieAccount::default());
+            db.put(block.coinbase, TrieAccount::default());
+            db.put(block.treasury, TrieAccount::default());
+            db.put(Address::with_last_byte(1), TrieAccount::default());
+            let result = execute_transaction(
+                &block,
+                SpecId::AMSTERDAM,
+                128,
+                &mut TransactionMeter::default(),
+                &raw,
+                &mut db,
+            );
+            if row["first"] == "valid" {
+                result?;
+            } else {
+                assert_eq!(
+                    result.unwrap_err().downcast::<admission::Fault>()?.0,
+                    row["first"]
+                );
+            }
+            if row["first"] != "valid" {
+                let gas_debit = U256::from(row["gasDebit"].as_u64().unwrap_or_default());
+                assert_eq!(
+                    db.account(sender)?.unwrap().balance,
+                    balance - debit - gas_debit
+                );
+            }
+            assert_eq!(db.account(block.operations_vault)?.unwrap().balance, debit);
+            if row["first"] == "fee below base" {
+                // A delegated sender requires proof of its code before fee checks.
+                db.put(
+                    sender,
+                    TrieAccount {
+                        balance,
+                        code_hash: keccak256([&[0xef, 1, 0][..], &[1; 20]].concat()),
+                        ..Default::default()
+                    },
+                );
+                let err = admission::admit(&block, 128, &meter, &raw, &mut db).unwrap_err();
+                assert!(
+                    !err.is::<admission::Fault>(),
+                    "missing sender code: {err:#}"
+                );
+            }
+        }
+        Ok(())
     }
 
     fn execute_vector(environment: Environment, witness: Witness) -> Result<Public> {
@@ -983,8 +1139,8 @@ mod tests {
         assert!(input.public.state_gas > input.public.execution_gas);
         let mut db = State::open(
             environment.pre_root,
-            input.witness.nodes,
-            input.witness.codes,
+            input.witness.nodes.clone(),
+            input.witness.codes.clone(),
         )?;
         let rules = environment.block.protocol_version.rules()?;
         let prefix = execute_prefix(environment, &input.witness.transactions, &mut db, rules)?;
@@ -1000,6 +1156,23 @@ mod tests {
             &mut meter,
             &input.witness.transactions[0],
             &mut db,
+        )
+        .unwrap_err();
+        assert_eq!(err.to_string(), "nonce");
+        // Keep both cumulative dimensions but restore the sender to its
+        // first nonce. Now the state reservation is the first failure.
+        let mut fresh = State::open(
+            prefix.environment.pre_root,
+            input.witness.nodes,
+            input.witness.codes,
+        )?;
+        let err = execute_transaction(
+            &prefix.environment.block,
+            SpecId::AMSTERDAM,
+            rules.da_envelope_units,
+            &mut meter,
+            &input.witness.transactions[0],
+            &mut fresh,
         )
         .unwrap_err();
         assert_eq!(err.to_string(), "block gas limit reached");

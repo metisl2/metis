@@ -5,28 +5,28 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/metisl2/metis/internal/replay/settled"
-
 	"github.com/ethereum/go-ethereum/common"
 
 	"github.com/metisl2/metis/da"
 	"github.com/metisl2/metis/internal/dastore"
-	"github.com/metisl2/metis/internal/l1sync"
+	"github.com/metisl2/metis/internal/publication"
+	"github.com/metisl2/metis/internal/replay/settled"
 	"github.com/metisl2/metis/l1source"
 )
 
 type BlobSources struct {
-	Archive *dastore.Store
-	Beacon  []l1source.Reference
+	NativeRecords string
+	Archive       *dastore.Store
+	Beacon        []l1source.Reference
 }
 
 func (sources BlobSources) reader(ctx context.Context, authority l1source.Authority) settled.BlobReader {
-	return func(batch l1sync.BatchPublication, i int) (da.MatchedBlob, error) {
+	return func(batch publication.Batch, i int) (da.MatchedBlob, error) {
 		return sources.read(ctx, authority, batch, i)
 	}
 }
 
-func (sources BlobSources) read(ctx context.Context, authority l1source.Authority, batch l1sync.BatchPublication, i int) (da.MatchedBlob, error) {
+func (sources BlobSources) read(ctx context.Context, authority l1source.Authority, batch publication.Batch, i int) (da.MatchedBlob, error) {
 	expected := batch.BlobVersionedHashes[i]
 	var failures error
 	if sources.Archive != nil {

@@ -31,10 +31,16 @@ fn signature_batch_and_aggregation() {
     let expected = SignaturePublicValues::decode(&raw).unwrap();
     assert_eq!(raw.len(), 152);
     for offset in [32, 36] {
-        for version in [0u32, 2, 1 << 24] {
-            let mut invalid = raw.clone();
-            invalid[offset..offset + 4].copy_from_slice(&version.to_be_bytes());
-            assert!(SignaturePublicValues::decode(&invalid).is_err());
+        for version in [0u32, 2, 3, 4, 1 << 24] {
+            let mut changed = raw.clone();
+            changed[offset..offset + 4].copy_from_slice(&version.to_be_bytes());
+            let decoded = SignaturePublicValues::decode(&changed);
+            // The isolated build supports V2/V3 with the V1 signature proof.
+            if offset == 32 && cfg!(metis_test_versions) && matches!(version, 2 | 3) {
+                assert_ne!(decoded.unwrap().context_id(), expected.context_id());
+            } else {
+                assert!(decoded.is_err());
+            }
         }
     }
     assert_eq!(expected.encode().as_slice(), raw);
@@ -144,7 +150,7 @@ fn signature_batch_and_aggregation() {
         range.auth_list_commitment = auth;
         let mut verifier = SignatureBatchVerifier::new(range, proof_version, schedule).unwrap();
         for record in &records[start..end] {
-            let inputs = record.replay_inputs();
+            let inputs = record.public();
             let reveals = record.key_reveal_witnesses.to_vec();
             let bidder = &bidders
                 [usize::try_from(record.body.auction().unwrap().bid.sequencer_index).unwrap()];
@@ -152,20 +158,20 @@ fn signature_batch_and_aggregation() {
             let signatures: Vec<&[u8]> = vec![&record.signatures[0], &record.signatures[1]];
 
             let err = verifier
-                .push(&inputs, &keys[..keys.len() - 1], &signatures, &reveals)
+                .push(inputs, &keys[..keys.len() - 1], &signatures, &reveals)
                 .unwrap_err();
             assert_eq!(err.to_string(), "incomplete signature witness");
             let err = verifier
-                .push(&inputs, &keys, &signatures[..1], &reveals)
+                .push(inputs, &keys, &signatures[..1], &reveals)
                 .unwrap_err();
             assert_eq!(err.to_string(), "incomplete signature witness");
             let extra = [signatures[0], signatures[1], signatures[1]];
-            let err = verifier.push(&inputs, &keys, &extra, &reveals).unwrap_err();
+            let err = verifier.push(inputs, &keys, &extra, &reveals).unwrap_err();
             assert_eq!(err.to_string(), "incomplete signature witness");
             let mut wrong_keys = keys.clone();
             wrong_keys.swap(0, keys.len() - 1);
             let err = verifier
-                .push(&inputs, &wrong_keys, &signatures, &reveals)
+                .push(inputs, &wrong_keys, &signatures, &reveals)
                 .unwrap_err();
             assert_eq!(err.to_string(), "signature witness KeyID mismatch");
             let mut corrupt = signatures[0].to_vec();
@@ -173,18 +179,16 @@ fn signature_batch_and_aggregation() {
             let mut wrong_signatures = signatures.clone();
             wrong_signatures[0] = &corrupt;
             let err = verifier
-                .push(&inputs, &keys, &wrong_signatures, &reveals)
+                .push(inputs, &keys, &wrong_signatures, &reveals)
                 .unwrap_err();
             assert_eq!(err.to_string(), "invalid native signature");
             wrong_signatures = signatures.clone();
             wrong_signatures.swap(0, signatures.len() - 1);
             let err = verifier
-                .push(&inputs, &keys, &wrong_signatures, &reveals)
+                .push(inputs, &keys, &wrong_signatures, &reveals)
                 .unwrap_err();
             assert_eq!(err.to_string(), "invalid native signature");
-            verifier
-                .push(&inputs, &keys, &signatures, &reveals)
-                .unwrap();
+            verifier.push(inputs, &keys, &signatures, &reveals).unwrap();
         }
         verifier.finish().unwrap()
     };
@@ -239,7 +243,7 @@ fn check_reveal_witness(name: &str, height: usize, count: usize, negative: bool)
     let index = usize::try_from(record.body.auction().unwrap().bid.sequencer_index).unwrap();
     let winner = key(&genesis["Sequencers"][index]);
     let keys = [&winner, &validator];
-    let inputs = record.replay_inputs();
+    let inputs = record.public();
     let reveals = record.key_reveal_witnesses.to_vec();
     assert_eq!(reveals.len(), count);
     let roots = inputs.auth_roots().unwrap();
@@ -287,12 +291,12 @@ fn check_reveal_witness(name: &str, height: usize, count: usize, negative: bool)
     if negative {
         let wrong_fault =
             ReplayRecord::decode_canonical(&bytes(&step["WrongKeyRevealFault"])).unwrap();
-        let wrong_inputs = wrong_fault.replay_inputs();
+        let wrong_inputs = wrong_fault.public();
         let wrong_reveals = &wrong_fault.key_reveal_witnesses[..15];
         assert_eq!(wrong_reveals.len(), 15);
         let error = verifier
             .push(
-                &wrong_inputs,
+                wrong_inputs,
                 &keys,
                 &[&wrong_fault.signatures[0], &wrong_fault.signatures[1]],
                 wrong_reveals,
@@ -305,30 +309,24 @@ fn check_reveal_witness(name: &str, height: usize, count: usize, negative: bool)
     }
     let sigs: [&[u8]; 2] = [&record.signatures[0], &record.signatures[1]];
     for incomplete in [&[][..], &reveals[..count - 1]] {
-        let err = verifier
-            .push(&inputs, &keys, &sigs, incomplete)
-            .unwrap_err();
+        let err = verifier.push(inputs, &keys, &sigs, incomplete).unwrap_err();
         assert_eq!(err.to_string(), "incomplete key reveal witness");
     }
     let mut reordered = reveals.clone();
     reordered.swap(0, 1);
-    let err = verifier
-        .push(&inputs, &keys, &sigs, &reordered)
-        .unwrap_err();
+    let err = verifier.push(inputs, &keys, &sigs, &reordered).unwrap_err();
     assert_eq!(err.to_string(), "key reveal preimage unavailable");
     let mut duplicate = reveals.clone();
     duplicate[1] = duplicate[0].clone();
-    let err = verifier
-        .push(&inputs, &keys, &sigs, &duplicate)
-        .unwrap_err();
+    let err = verifier.push(inputs, &keys, &sigs, &duplicate).unwrap_err();
     assert_eq!(err.to_string(), "key reveal preimage unavailable");
     let mut unbound_proof = reveals.clone();
     unbound_proof[count - 1].proof[0] ^= 1;
     let error = verifier
-        .push(&inputs, &keys, &sigs, &unbound_proof)
+        .push(inputs, &keys, &sigs, &unbound_proof)
         .unwrap_err();
     assert_eq!(error.to_string(), "key reveal preimage unavailable");
-    verifier.push(&inputs, &keys, &sigs, &reveals).unwrap();
+    verifier.push(inputs, &keys, &sigs, &reveals).unwrap();
     assert_eq!(verifier.finish().unwrap(), expected);
 }
 
@@ -446,7 +444,8 @@ fn shared_task_identity() {
         .unwrap();
     let both = inputs.task_id(7, &route).unwrap();
     inputs.dependencies.swap(0, 1);
-    assert_ne!(inputs.task_id(7, &route).unwrap(), both);
+    let reversed = inputs.task_id(7, &route).unwrap();
+    assert_ne!(reversed, both);
     for offset in [0, 32, 64, 84, 116, 148, 180, 212, 244, 280, 312, 344, 376] {
         let mut invalid = raw.clone();
         invalid[offset..offset + if offset == 64 { 4 } else { 32 }].fill(0);
@@ -456,8 +455,15 @@ fn shared_task_identity() {
             "missing field at {offset}"
         );
     }
-    inputs.protocol_version = metis_protocol::ProtocolVersion(2);
-    assert!(inputs.task_id(7, &route).is_err());
+    for version in [2, 3, 4] {
+        inputs.protocol_version = metis_protocol::ProtocolVersion(version);
+        let result = inputs.task_id(7, &route);
+        if cfg!(metis_test_versions) && matches!(version, 2 | 3) {
+            assert_ne!(result.unwrap(), reversed);
+        } else {
+            assert!(result.is_err());
+        }
+    }
     let mut leaf = decode();
     leaf.dependencies = Default::default();
     for kind in 1..=7 {

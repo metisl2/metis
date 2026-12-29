@@ -18,6 +18,7 @@ import (
 	metisnode "github.com/metisl2/metis/node"
 	"github.com/metisl2/metis/protocol"
 	chainsnapshot "github.com/metisl2/metis/snapshot"
+	"github.com/metisl2/metis/storage"
 )
 
 func (s *service) recoverySnapshotPath(accepted, registered common.Hash) string {
@@ -78,7 +79,14 @@ func (s *service) ensureRecoverySnapshot(ctx context.Context, view *metisnode.Hi
 		return evidenceReadError(err)
 	}
 	trust := chainsnapshot.Trust{Route: route, AcceptedID: finalized.ID, RegisteredID: finalized.RegisteredID, HistoryVersion: finalized.HistoryVersion}
-	snap, err := view.ExportSnapshot(ctx, trust, reg, proof)
+	// Replay must see the evidence and the signature sidecars from the
+	// same generation. The completed snapshot owns all inputs it needs.
+	release, err := s.pin(ctx)
+	if err != nil {
+		return err
+	}
+	snap, err := view.ExportSnapshot(ctx, trust, reg, proof, nil)
+	release()
 	if err != nil {
 		return err
 	}
@@ -148,8 +156,9 @@ func (s *service) recoverArchiveRange(ctx context.Context, archive peer.ID, trus
 		return empty, err
 	}
 	defer func() { _ = n.Close() }()
+	reader := archiveReader{peer: archive}
 	for n.Head().H < target.H {
-		if err := s.restoreArchiveHeight(ctx, archive, n); err != nil {
+		if err := s.restoreArchiveHeight(ctx, &reader, n); err != nil {
 			return empty, err
 		}
 	}
@@ -159,23 +168,31 @@ func (s *service) recoverArchiveRange(ctx context.Context, archive peer.ID, trus
 	return n.CurrentArchiveCursor(), nil
 }
 
-func (s *service) restoreArchiveHeight(ctx context.Context, archive peer.ID, n *metisnode.Node) error {
+func (s *service) restoreArchiveHeight(ctx context.Context, reader *archiveReader, n *metisnode.Node) error {
+	archive := reader.peer
 	h := n.Head().H + 1
 	bundle, err := s.host.FetchBundle(ctx, archive, h)
 	if err != nil {
 		return archiveFetchError(ctx, archive, err)
 	}
 	if len(bundle.Record) > 0 {
-		signed, err := n.ReplayBundle(ctx, bundle, nil, nil)
+		// Replay from the isolated parent, but retain signed and L1
+		// conflicts on the live node before advancing the disposable store.
+		view := s.node.History()
+		base, _ := view.SnapshotHead()
+		next, err := s.replaySignedArchiveHeight(ctx, view, base, n.CurrentArchiveCursor(), bundle, nil)
 		if err != nil {
+			return err
+		}
+		if _, err := n.ReplaySigned(ctx, storage.SignedReplay{Record: bundle.Record, Source: bundle.Source}, nil, nil, nil, nil); err != nil {
 			return fmt.Errorf("replay height %d: %w", h, err)
 		}
-		if signed.Header.Height != h {
-			return fmt.Errorf("archive returned height %d for %d", signed.Header.Height, h)
+		if n.Head() != next.Head {
+			return errors.New("restored archive state differs from authenticated witness")
 		}
 		return nil
 	}
-	next, r, err := s.replayProvenArchiveHeight(ctx, archive, n.CurrentArchiveCursor(), bundle)
+	next, r, err := s.replayProvenArchiveHeight(ctx, reader, n.CurrentArchiveCursor(), bundle)
 	if err != nil {
 		return err
 	}
@@ -184,11 +201,11 @@ func (s *service) restoreArchiveHeight(ctx context.Context, archive peer.ID, n *
 		if err := json.Unmarshal(bundle.Source, &source); err != nil {
 			return err
 		}
-		if err := n.StageReplayHistory(&source, r); err != nil {
+		if err := n.StageReplayHistory(&source, new(r.Public())); err != nil {
 			return err
 		}
 	}
-	if protocol.CommitResult(r.Header.Kind) == protocol.Normal {
+	if r.Public().Kind() == protocol.Normal {
 		keys, err := s.fetchRangeKeys(ctx, n.History(), []peer.ID{archive}, r)
 		if err != nil {
 			return archiveFetchError(ctx, archive, err)

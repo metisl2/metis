@@ -93,7 +93,7 @@ func TestRetirementCommitBoundaries(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r, err := signed.ReplayInputs()
+	r, err := signed.NativeReplay()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -110,8 +110,8 @@ func TestRetirementCommitBoundaries(t *testing.T) {
 		t.Fatal(err)
 	}
 	network := protocol.NetworkInstanceID(signed.Open.NetworkInstanceID)
-	a := SigningRetirement{NetworkInstanceID: signed.Open.NetworkInstanceID, KeyID: common.Hash(public.ID(network)), Through: r.Header.Height, LastBlockID: common.Hash{1}, AcceptedID: common.Hash{2}}
-	load := func(uint64) (protocol.ReplayRecord, error) { return r, nil }
+	a := SigningRetirement{NetworkInstanceID: signed.Open.NetworkInstanceID, KeyID: common.Hash(public.ID(network)), Through: r.Public().Header().Height, LastBlockID: common.Hash{1}, AcceptedID: common.Hash{2}}
+	load := func(uint64) (protocol.NativeReplay, error) { return r, nil }
 	verify := func(anchor SigningRetirement) error {
 		if anchor != a {
 			return errors.New("wrong retirement anchor")
@@ -153,7 +153,7 @@ func TestRetirementCommitBoundaries(t *testing.T) {
 					t.Fatal(err)
 				}
 				s.db = &retirementFaultDB{s.db, phase}
-				if err := s.ReconcileBatch(1, a, load, verify, true); !errors.Is(err, errRetirementFault) {
+				if err := s.ReconcileBatch(1, a, load, verify, func() error { return nil }); !errors.Is(err, errRetirementFault) {
 					t.Fatalf("retirement did not reach injected %s failure: %v", phase, err)
 				}
 				if _, err := s.SignOpen(t.Context(), &next, nil); !errors.Is(err, errRetirementFault) {
@@ -185,7 +185,7 @@ func TestRetirementCommitBoundaries(t *testing.T) {
 				if intent == nil || len(rows) != 1 || rows[0].Bid.Bid != stale.Bid {
 					t.Fatal("failed batch lost active duties")
 				}
-				if err := s.ReconcileBatch(1, a, load, verify, true); err != nil {
+				if err := s.ReconcileBatch(1, a, load, verify, func() error { return nil }); err != nil {
 					t.Fatal("retirement retry", err)
 				}
 			} else if s.RetiredThrough() != a.Through || intent != nil || len(rows) != 0 {
@@ -207,12 +207,40 @@ func TestRetirementCommitBoundaries(t *testing.T) {
 	}
 }
 
+func deliveryReplay(t *testing.T, auction protocol.AuctionBuild, header protocol.ResultHeader, original []byte) protocol.NativeReplay {
+	t.Helper()
+	auction.Open.Height = 1
+	auction.Open.MaxCandidateBytes = protocol.MaxCandidateBytes
+	header.Height = 1
+	r := protocol.Record{Open: auction.Open, Header: header, OriginalInput: original, Selection: auction.Selection, Decision: auction.Decision}
+	desc := auction.Winner.Descriptor
+	if desc.OriginalByteLength == 0 {
+		desc = protocol.DescribeObject(protocol.CandidateObject, protocol.NativeSSZ, []byte{1})
+	}
+	id, err := r.Open.AuctionID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Winner.Descriptor = desc
+	r.Winner.Bid.AuctionID = id
+	r.Winner.Bid.Payload = protocol.PayloadCommitment(protocol.Hash(id), desc, nil)
+	r.Header.BodyRoot, err = r.BodyRoot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err := r.NativeReplay()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return f
+}
+
 func TestReplayDeliveryJudgmentWindow(t *testing.T) {
 	schedule, err := protocol.NewSchedule(protocol.ProtocolV1, 0, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	candidate := protocol.CandidateDelivery{OriginalInput: []byte{1}}
+	candidate := protocol.CandidateDelivery{OriginalInput: []byte{8, 0, 0, 0, 8, 0, 0, 0}}
 	raw, err := protocol.MarshalSSZ(&candidate)
 	if err != nil {
 		t.Fatal(err)
@@ -233,15 +261,17 @@ func TestReplayDeliveryJudgmentWindow(t *testing.T) {
 			db := rawdb.NewMemoryDatabase()
 			defer func() { _ = db.Close() }()
 			s := &Signer{db: db, schedule: schedule}
-			var r protocol.ReplayRecord
+			var header protocol.ResultHeader
+			var original []byte
 			var auction protocol.AuctionBuild
+			auction.Open.MaxCandidateBytes = protocol.MaxCandidateBytes
 			auction.Open.ProtocolVersion = protocol.ProtocolV1
 			auction.Open.Height = 1
-			r.Header.Time = 40
+			header.Time = 40
 			auction.Open.RevealWindow = 10
 			auction.Selection.RevealDeadline = 10
 			auction.Decision.DecisionWindowStart = notice.WindowStart
-			r.Header.Kind = uint8(protocol.NoReveal)
+			header.Kind = uint8(protocol.NoReveal)
 			auth := protocol.DeliveryAuthorization{Open: protocol.SignedOpen{Open: auction.Open}, Selected: protocol.SignedSelection{Selection: auction.Selection},
 				Recovery: protocol.DeliveryRecovery{RecoveryRound: 1, Notice: &protocol.SignedRecoveryNotice{Notice: notice}}}
 			if err := storage.StoreAuthorization(db, 1, &auth); err != nil {
@@ -249,19 +279,15 @@ func TestReplayDeliveryJudgmentWindow(t *testing.T) {
 			}
 			var receipt []byte
 			if tc.delivered {
-				r.Header.Kind = uint8(protocol.Normal)
-				r.OriginalInput = candidate.OriginalInput
-				auction.Winner.Descriptor = protocol.DescribeObject(protocol.CandidateObject, protocol.NativeSSZ, r.OriginalInput)
+				header.Kind = uint8(protocol.Normal)
+				original = candidate.OriginalInput
+				auction.Winner.Descriptor = protocol.DescribeObject(protocol.CandidateObject, protocol.NativeSSZ, original)
 				receipt = raw
 			}
 			if err := storage.StoreReceivedDelivery(db, 1, 1, tc.at, receipt); err != nil {
 				t.Fatal(err)
 			}
-			body, bodyErr := auction.Body()
-			if bodyErr != nil {
-				t.Fatal(bodyErr)
-			}
-			r.ResultBody = body
+			r := deliveryReplay(t, auction, header, original)
 			if err := s.checkDelivery(&r, nil); (err == nil) != tc.valid {
 				t.Fatalf("delivery at %d: %v", tc.at, err)
 			}
@@ -620,25 +646,22 @@ func TestDeliveredWitnessBounds(t *testing.T) {
 		{"block size fault cannot truncate", protocol.InvalidExecutionBlockSizePredicate, 3, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			var r protocol.ReplayRecord
+			var header protocol.ResultHeader
+			var original []byte
 			var auction protocol.AuctionBuild
-			r.Header.Kind = uint8(protocol.InvalidPayload)
+			header.Kind = uint8(protocol.InvalidPayload)
 			auction.Decision.Predicate = tc.predicate
-			r.OriginalInput = input
+			original = input
 			auction.Winner.Descriptor = protocol.DescribeObject(protocol.CandidateObject, protocol.NativeSSZ, input)
 			if tc.predicate == protocol.InvalidKeyRevealPredicate {
 				auction.Decision.Evidence = protocol.DecisionEvidence{Variant: protocol.KeyRevealFaultEvidenceSelector, Data: protocol.KeyRevealFaultLocator{Stage: protocol.KeyRevealFaultSequence}}
 			}
-			body, bodyErr := auction.Body()
-			if bodyErr != nil {
-				t.Fatal(bodyErr)
-			}
-			r.ResultBody = body
+			r := deliveryReplay(t, auction, header, original)
 			retained := witnesses[:2]
 			if tc.predicate == protocol.InvalidKeyRevealPredicate {
 				retained = witnesses[:1]
 			}
-			local := &ResultMaterials{Record: protocol.Record{KeyRevealWitnesses: retained}}
+			local := &sealedResult{Record: protocol.SnapshotSignedRecord(&protocol.Record{KeyRevealWitnesses: retained})}
 			raw, err := protocol.MarshalSSZ(&protocol.CandidateDelivery{OriginalInput: input, KeyRevealWitnesses: witnesses[:tc.count]})
 			if err != nil {
 				t.Fatal(err)

@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/metisl2/metis/internal/publication"
+
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/core/rawdb"
@@ -167,7 +169,7 @@ func TestSettlementFinalizedRegistration(t *testing.T) {
 	slot := checkpoint.RegistrationSlot(id)
 	code := crypto.Keccak256Hash([]byte("approved registry"))
 	address := common.Address{2}
-	var layout route
+	var layout publication.Route
 	layout.Registry, layout.RegistryCodeHash = address, code
 	for _, tc := range []struct {
 		name                 string
@@ -214,7 +216,7 @@ func TestSettlementFinalizedRegistration(t *testing.T) {
 
 func TestRegistryRetainsCheckpointVersions(t *testing.T) {
 	auth := l1source.Authority{Genesis: word(1), Preset: l1source.Mainnet}
-	r := route{rules: checkpoint.ApprovedRules(auth)}
+	r := publication.Route{Rules: checkpoint.ApprovedRules(auth)}
 	r.Registry, r.RegistryCodeHash, r.HistoryInstance = common.Address{2}, word(3), word(4)
 	first := checkpoint.Registration{Network: auth.Genesis, Instance: r.HistoryInstance, HistoryVersion: 1,
 		Epoch: 2, Slot: 64, BlockRoot: word(5), StateRoot: word(6)}
@@ -235,17 +237,17 @@ func TestRegistryRetainsCheckpointVersions(t *testing.T) {
 	s2 := crypto.Keccak256Hash(two[:], mapping[:])
 	root, p := proxyOpening(t, r.Registry, r.RegistryCodeHash, map[common.Hash]common.Hash{s1: word(1), s2: word(2)}, []common.Hash{s1, s2})
 	proof := checkpoint.RegistryOpening{Proxy: p}
-	if _, err := r.verifyRegistration(root, two, proof, next); err == nil {
+	if _, err := r.VerifyRegistration(root, two, proof, next); err == nil {
 		t.Fatal("mapping value installed unapproved local rules")
 	}
-	r.rules.Versions[2] = l1source.Minimal
-	if a, err := r.verifyRegistration(root, two, proof, next); err != nil || a.Preset != l1source.Minimal {
+	r.Rules.Versions[2] = l1source.Minimal
+	if a, err := r.VerifyRegistration(root, two, proof, next); err != nil || a.Preset != l1source.Minimal {
 		t.Fatal("independent H2 registration", err)
 	}
-	if a, err := r.verifyRegistration(root, one, proof, first); err != nil || a.Preset != l1source.Mainnet {
+	if a, err := r.VerifyRegistration(root, one, proof, first); err != nil || a.Preset != l1source.Mainnet {
 		t.Fatal("uncached H1 registration after H2", err)
 	}
-	if _, err := r.verifyRegistration(root, one, proof, next); err == nil {
+	if _, err := r.VerifyRegistration(root, one, proof, next); err == nil {
 		t.Fatal("accepted a witness-selected version")
 	}
 }
@@ -258,7 +260,7 @@ func TestRestoreFinalizedSettlementVersions(t *testing.T) {
 	defer func() { _ = db.Close() }()
 	n := openTestSettlementNode(t)
 	authority := l1source.Authority{Genesis: word(1), Preset: l1source.Mainnet}
-	s := &Sync{db: db, authority: authority, route: route{rules: checkpoint.ApprovedRules(authority)}, node: n,
+	s := &Sync{db: db, authority: authority, route: publication.Route{Rules: checkpoint.ApprovedRules(authority)}, node: n,
 		view:      protocol.SettlementFacts{Network: n.RouteAuthority().Instance, Genesis: n.Head().BlockID, Instance: word(2)},
 		finalized: make(map[uint64]finalizedRecord)}
 	if err := s.restore(); err != nil {
@@ -268,7 +270,7 @@ func TestRestoreFinalizedSettlementVersions(t *testing.T) {
 	// under an independently approved H2 while retaining the first one.
 	for _, h := range []uint64{1, 2} {
 		if h == 2 {
-			s.route.rules.Versions[2] = l1source.Mainnet
+			s.route.Rules.Versions[2] = l1source.Mainnet
 		}
 		fact := protocol.FinalizedRange{ID: word(h + 2), RegisteredID: word(h + 4), BatchCommitment: word(h + 6),
 			HistoryVersion: protocol.HistoryVersion(h), Head: protocol.BlockAnchor{H: h, BlockID: word(h + 8)}, Outbox: new(protocol.OutboxCheckpoint)}
@@ -308,7 +310,7 @@ func TestRestoreFinalizedSettlementVersions(t *testing.T) {
 	if next := n.History().FinalizedCandidates(0); len(next) != 2 || next[0] != promoted.Range || next[1] != got[1] {
 		t.Fatal("checkpoint promotion was lost or displaced the tip", next)
 	}
-	delete(s.route.rules.Versions, 2)
+	delete(s.route.Rules.Versions, 2)
 	if err := s.restore(); err == nil || !strings.Contains(err.Error(), "unsupported history version") {
 		t.Fatal("reopened H2 under H1-only rules", err)
 	}

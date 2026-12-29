@@ -12,20 +12,24 @@ import (
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/common/lru"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/crypto/kzg4844"
 	"github.com/ethereum/go-ethereum/ethdb"
 	"github.com/ethereum/go-ethereum/ethdb/pebble"
 
+	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/protocol"
 )
 
 // Archive owns a single Metis network. Pebble locks out concurrent writers.
 type Archive struct {
-	db         ethdb.KeyValueStore
-	writer     sync.Mutex
-	handoff    sync.RWMutex
-	handoffErr error
+	db           ethdb.KeyValueStore
+	writer       sync.Mutex
+	handoff      sync.RWMutex
+	handoffErr   error
+	replayMu     sync.Mutex
+	replayHashes lru.BasicLRU[common.Hash, []protocol.PublicRecordHash]
 }
 
 // SettlementTarget identifies a publication destination. Approved changes to
@@ -43,7 +47,8 @@ func (t SettlementTarget) Key() string {
 
 type pendingFreeze struct {
 	Prepared
-	Target SettlementTarget
+	Target        SettlementTarget
+	KeepSelection bool
 }
 
 type Prepared struct {
@@ -58,12 +63,17 @@ type Prepared struct {
 }
 
 func OpenArchive(dir string, readonly bool) (*Archive, error) {
+	return openArchive(dir, readonly, !readonly)
+}
+func openArchive(dir string, readonly, resume bool) (*Archive, error) {
 	db, err := pebble.New(dir, 16, 16, "", readonly)
 	if err != nil {
 		return nil, err
 	}
-	a := &Archive{db: db}
-	if !readonly {
+	// Each entry holds at most maxBatchHeights RecordHashes, never witnesses.
+	const cachedBatches = 8
+	a := &Archive{db: db, replayHashes: lru.NewBasicLRU[common.Hash, []protocol.PublicRecordHash](cachedBatches)}
+	if resume {
 		found, err := db.Has([]byte(sealingKey))
 		if err == nil && found {
 			err = a.resumeFreeze()
@@ -84,7 +94,7 @@ func (a *Archive) resumeFreeze() error {
 	if err := json.Unmarshal(data, &p); err != nil {
 		return err
 	}
-	_, err = a.publishPrepared(p.Prepared, p.Target)
+	_, err = a.publishPrepared(p, nil)
 	return err
 }
 
@@ -98,33 +108,253 @@ const (
 	ReplayInput ProverInputKind = iota + 1
 	SignatureInput
 	SignerKeysInput
+	InvalidCandidateInput
 )
+
+// Part names the frozen input in private HTTP paths and repair diagnostics.
+func (kind ProverInputKind) Part() string {
+	switch kind {
+	case ReplayInput:
+		return "replay"
+	case SignatureInput:
+		return "signature"
+	case SignerKeysInput:
+		return "signer-keys"
+	case InvalidCandidateInput:
+		return "invalid-candidate"
+	default:
+		return ""
+	}
+}
 
 func proverInputRef(batch common.Hash, height uint64, kind ProverInputKind) []byte {
 	return append(binary.BigEndian.AppendUint64(objectKey('w', batch), height), byte(kind))
+}
+
+// PreparedOpening returns the private Batch witness bound to the first
+// canonical replay. Public Prepared metadata carries neither the proof nor P.
+func (a *Archive) PreparedOpening(id common.Hash) (genesis.PublishedOpening, error) {
+	a.handoff.RLock()
+	defer a.handoff.RUnlock()
+	if a.handoffErr != nil {
+		return genesis.PublishedOpening{}, a.handoffErr
+	}
+	p, err := a.prepared(id)
+	if err != nil {
+		return genesis.PublishedOpening{}, err
+	}
+	return a.checkedOpening(p)
+}
+
+func (a *Archive) checkedOpening(p Prepared) (genesis.PublishedOpening, error) {
+	var zero genesis.PublishedOpening
+	r, err := a.pinnedReplay(p.ID, p.Manifest.StartHeight)
+	if err != nil {
+		return zero, err
+	}
+	if r.Body().BuildContext().Parent != p.Parent || r.Header().NetworkInstanceID != p.Manifest.NetworkInstanceID {
+		return zero, errUnusableArtifact
+	}
+	if err = a.checkReplayHash(p, r); err != nil {
+		return zero, err
+	}
+	return a.readOpening(p)
+}
+
+func (a *Archive) readOpening(p Prepared) (genesis.PublishedOpening, error) {
+	var o genesis.PublishedOpening
+	raw, err := a.readInputKey(objectKey('P', p.ID))
+	if err != nil && !errors.Is(err, ErrPreparedInputNotFound) {
+		return o, err
+	}
+	if json.Unmarshal(raw, &o) != nil || o.Verify(p.Manifest.NetworkInstanceID, p.Parent.ConsensusRoot) != nil {
+		return genesis.PublishedOpening{}, errUnusableArtifact
+	}
+	return o, nil
 }
 
 // PreparedInput returns an immutable canonical object pinned by the frozen Batch.
 func (a *Archive) PreparedInput(batch common.Hash, height uint64, kind ProverInputKind) ([]byte, error) {
 	a.handoff.RLock()
 	defer a.handoff.RUnlock()
+	if kind < ReplayInput || kind > InvalidCandidateInput {
+		return nil, ErrPreparedInputNotFound
+	}
+	r, err := a.checkedReplay(batch, height)
+	if err != nil {
+		return nil, err
+	}
+	if kind == ReplayInput {
+		return r.raw, nil
+	}
+	return a.pinnedWitness(batch, kind, r)
+}
+
+// PreparedNativeReplay compares the complete DA projection to the
+// authenticated frozen record before opening any private object.
+func (a *Archive) PreparedNativeReplay(batch common.Hash, expected protocol.PublicReplay) (protocol.NativeReplay, error) {
+	a.handoff.RLock()
+	defer a.handoff.RUnlock()
+	r, err := a.checkedReplay(batch, expected.Header().Height)
+	if err != nil {
+		return protocol.NativeReplay{}, err
+	}
+	if !expected.Equal(r.PublicReplay) {
+		return protocol.NativeReplay{}, errUnusableArtifact
+	}
+	if expected.Kind() != protocol.InvalidPayload {
+		return expected.OpenNative(nil)
+	}
+	return a.pinnedCandidate(batch, expected)
+}
+
+// The caller holds the handoff lock through any dependent private reads.
+func (a *Archive) checkedReplay(batch common.Hash, height uint64) (*preparedReplay, error) {
 	if a.handoffErr != nil {
 		return nil, a.handoffErr
 	}
-	if exists, err := a.db.Has(objectKey('m', batch)); err != nil {
+	p, err := a.prepared(batch)
+	if err != nil {
 		return nil, err
-	} else if !exists {
+	}
+	if height < p.Manifest.StartHeight || height > p.Manifest.EndHeight {
 		return nil, ErrPreparedInputNotFound
 	}
-	ref, err := a.readInputKey(proverInputRef(batch, height, kind))
-	if errors.Is(err, ErrPreparedInputNotFound) && kind >= ReplayInput && kind <= SignerKeysInput {
-		p, manifestErr := a.prepared(batch)
-		if manifestErr != nil {
-			return nil, manifestErr
+	r, err := a.pinnedReplay(batch, height)
+	if err != nil {
+		return nil, err
+	}
+	if err := a.checkReplayHash(p, r); err != nil {
+		return nil, err
+	}
+
+	return r, nil
+}
+
+// Authenticate the ordered pins against the Manifest once per cached Batch.
+// A read always checks the current object's hash, including after a repair.
+func (a *Archive) checkReplayHash(p Prepared, r *preparedReplay) error {
+	a.replayMu.Lock()
+	defer a.replayMu.Unlock()
+	m := p.Manifest
+	if hashes, ok := a.replayHashes.Get(p.ID); ok {
+		if hashes[r.Header().Height-m.StartHeight] != r.RecordHash() {
+			return errUnusableArtifact
 		}
-		if height >= p.Manifest.StartHeight && height <= p.Manifest.EndHeight {
+		return nil
+	}
+	hashes := make([]protocol.PublicRecordHash, m.EndHeight-m.StartHeight+1)
+	sum := m.InitialReplayCommitment()
+	for i := range hashes {
+		h := m.StartHeight + uint64(i)
+		hash := r.RecordHash()
+		if h != r.Header().Height {
+			raw, err := a.pinnedInput(p.ID, h, ReplayInput)
+			if err != nil {
+				return err
+			}
+			hash, err = protocol.HashPublicRecord(h, raw)
+			if err != nil {
+				return errUnusableArtifact
+			}
+		}
+		hashes[i] = hash
+		sum = appendReplayHash(sum, hash)
+	}
+	if sum != m.ReplayCommitment {
+		return errUnusableArtifact
+	}
+	a.replayHashes.Add(p.ID, hashes)
+	return nil
+}
+
+type preparedReplay struct {
+	protocol.PublicReplay
+	raw []byte
+}
+
+// The caller holds the handoff lock across the replay and its detached inputs.
+func (a *Archive) pinnedReplay(batch common.Hash, height uint64) (*preparedReplay, error) {
+	raw, err := a.pinnedInput(batch, height, ReplayInput)
+	if err != nil {
+		return nil, err
+	}
+	p, err := protocol.DecodePublicReplay(raw)
+	if err != nil || p.Header().Height != height {
+		return nil, errUnusableArtifact
+	}
+	r := &preparedReplay{PublicReplay: p, raw: raw}
+	return r, nil
+}
+
+// openArchive uses geth Pebble. Get returns a fresh copy, independent of
+// the closer. Transfer that buffer only to the immutable native replay.
+func (a *Archive) pinnedCandidate(batch common.Hash, r protocol.PublicReplay) (protocol.NativeReplay, error) {
+	if r.Kind() != protocol.InvalidPayload {
+		return protocol.NativeReplay{}, ErrPreparedInputNotFound
+	}
+	data, err := a.pinnedInput(batch, r.Header().Height, InvalidCandidateInput)
+	if errors.Is(err, ErrPreparedInputNotFound) {
+		return protocol.NativeReplay{}, errUnusableArtifact
+	}
+	if err != nil {
+		return protocol.NativeReplay{}, err
+	}
+	f, err := r.OpenNativeOwned(data)
+	if err != nil {
+		return protocol.NativeReplay{}, errors.Join(errUnusableArtifact, err)
+	}
+	return f, nil
+}
+
+func (a *Archive) pinnedWitness(batch common.Hash, kind ProverInputKind, r *preparedReplay) ([]byte, error) {
+	if kind == InvalidCandidateInput {
+		f, err := a.pinnedCandidate(batch, r.PublicReplay)
+		if err != nil {
+			return nil, err
+		}
+		return f.AppendOriginal(nil), nil
+	}
+	data, err := a.pinnedInput(batch, r.Header().Height, kind)
+	if errors.Is(err, ErrPreparedInputNotFound) {
+		return nil, errUnusableArtifact
+	}
+	if err != nil {
+		return nil, err
+	}
+	switch kind {
+	case SignatureInput:
+		if !matchesSidecar(data, r.RecordHash(), r.Body().SignatureCount()) {
 			return nil, errUnusableArtifact
 		}
+	case SignerKeysInput:
+		var keys []protocol.SigningKey
+		if protocol.UnmarshalSSZ(&keys, data) != nil || len(keys) != r.Body().SignatureCount() {
+			return nil, errUnusableArtifact
+		}
+		c := r.Body().BuildContext()
+		network := protocol.NetworkInstanceID(c.NetworkInstanceID)
+		if keys[len(keys)-1].ID(network) != c.ValidatorKeyID {
+			return nil, errUnusableArtifact
+		}
+		if a, ok := r.Body().Auction(); ok && keys[0].ID(network) != a.Winner.Bid.SequencerKeyID {
+			return nil, errUnusableArtifact
+		}
+	default:
+		return nil, ErrPreparedInputNotFound
+	}
+	return data, nil
+}
+
+func matchesSidecar(data []byte, hash protocol.PublicRecordHash, count int) bool {
+	var s protocol.SignatureSidecar
+	return protocol.UnmarshalSSZ(&s, data) == nil && s.RecordHash == hash && len(s.Signatures) == count
+}
+
+func (a *Archive) pinnedInput(batch common.Hash, height uint64, kind ProverInputKind) ([]byte, error) {
+	ref, err := a.readInputKey(proverInputRef(batch, height, kind))
+	if errors.Is(err, ErrPreparedInputNotFound) {
+		return nil, errUnusableArtifact
 	}
 	if err != nil {
 		return nil, err
@@ -132,13 +362,9 @@ func (a *Archive) PreparedInput(batch common.Hash, height uint64, kind ProverInp
 	if len(ref) != common.HashLength {
 		return nil, errUnusableArtifact
 	}
-	if kind == SignatureInput {
-		closed, err := a.db.Has(objectKey(releasedInputPrefix, batch))
-		if err != nil {
+	if kind == SignatureInput || kind == InvalidCandidateInput {
+		if err := a.checkWitnessOpen(batch); err != nil {
 			return nil, err
-		}
-		if closed {
-			return nil, ErrPreparedInputReleased
 		}
 	}
 	return a.readInputObject(kind, common.Hash(ref))
@@ -172,18 +398,15 @@ func (a *Archive) stageProverInputs(tx ethdb.Batch, batch common.Hash, height ui
 	if err != nil {
 		return err
 	}
-	replay, err := record.ReplayInputs()
+	replay, err := record.PublicReplay()
 	if err != nil {
 		return err
 	}
-	raw, err := protocol.MarshalSSZ(&replay)
+	raw, err := replay.MarshalSSZ()
 	if err != nil {
 		return err
 	}
-	hash, err := protocol.ReplayRecordHash(height, raw)
-	if err != nil {
-		return err
-	}
+	hash := replay.RecordHash()
 	sidecar, err := protocol.MarshalSSZ(&protocol.SignatureSidecar{RecordHash: hash, Signatures: record.RawSignatures(), KeyRevealWitnesses: record.KeyRevealWitnesses})
 	if err != nil {
 		return err
@@ -191,6 +414,11 @@ func (a *Archive) stageProverInputs(tx ethdb.Batch, batch common.Hash, height ui
 	keys, err := protocol.MarshalSSZ(&record.SignerKeys)
 	if err != nil {
 		return err
+	}
+	if replay.Kind() == protocol.InvalidPayload {
+		if err := a.pinInput(tx, proverInputRef(batch, height, InvalidCandidateInput), InvalidCandidateInput, record.OriginalInput, previouslyFrozen); err != nil {
+			return err
+		}
 	}
 	for _, input := range []struct {
 		kind ProverInputKind
@@ -203,8 +431,8 @@ func (a *Archive) stageProverInputs(tx ethdb.Batch, batch common.Hash, height ui
 	return nil
 }
 
-// A complete existing pin always wins, including an equivalent native signature
-// from an earlier freeze. A missing object can only be restored at its pinned ID.
+// Preserve a prior signature for the same record even if the source signed
+// it again. Missing objects still require the exact original preimage.
 func (a *Archive) pinInput(tx ethdb.Batch, pin []byte, kind ProverInputKind, data []byte, previouslyFrozen bool) error {
 	id := crypto.Keccak256Hash([]byte{byte(kind)}, data)
 	ref, err := a.readInputKey(pin)
@@ -214,8 +442,16 @@ func (a *Archive) pinInput(tx ethdb.Batch, pin []byte, kind ProverInputKind, dat
 			return errUnusableArtifact
 		}
 		pinned := common.Hash(ref)
-		if _, err = a.readInputObject(kind, pinned); err == nil {
-			return nil
+		original, err := a.readInputObject(kind, pinned)
+		if err == nil {
+			if pinned == id {
+				return nil
+			}
+			var sidecar protocol.SignatureSidecar
+			if kind == SignatureInput && protocol.UnmarshalSSZ(&sidecar, data) == nil && matchesSidecar(original, sidecar.RecordHash, len(sidecar.Signatures)) {
+				return nil
+			}
+			return errUnusableArtifact
 		}
 		if !errors.Is(err, errUnusableArtifact) {
 			return err
@@ -242,7 +478,14 @@ func (a *Archive) pinInput(tx ethdb.Batch, pin []byte, kind ProverInputKind, dat
 	return tx.Put(objectKey('o', id), data)
 }
 
-func slotKey(height uint64) []byte { return binary.BigEndian.AppendUint64([]byte{'s'}, height) }
+func candidatePrefix(start uint64) []byte { return binary.BigEndian.AppendUint64([]byte{'s'}, start) }
+
+// Seek directly to the longest allowed range. Different encodings of the
+// same range have distinct IDs and independent custody.
+func (p Prepared) candidateKey() []byte {
+	key := binary.BigEndian.AppendUint64(candidatePrefix(p.Manifest.StartHeight), ^p.Manifest.EndHeight)
+	return append(key, p.ID[:]...)
+}
 
 // PreparedPage is ordered by durable publication to the local read API. A
 // consumer can resume at Next even if lower-valued BatchIDs appear later.
@@ -310,18 +553,26 @@ func (a *Archive) Get(id common.Hash) (Prepared, error) {
 
 func (a *Archive) prepared(id common.Hash) (Prepared, error) {
 	var p Prepared
-	b, err := a.db.Get(objectKey('m', id))
+	b, err := a.readInputKey(objectKey('m', id))
 	if err != nil {
 		return p, err
 	}
 	if err = json.Unmarshal(b, &p); err != nil {
-		return p, err
+		return p, errors.Join(errUnusableArtifact, err)
 	}
+	if p.ID != id || p.PreparedAt.IsZero() {
+		return p, fmt.Errorf("%w: invalid prepared metadata", errUnusableArtifact)
+	}
+	return p, p.checkCarrier()
+}
+
+func (p Prepared) checkCarrier() error {
 	got, err := p.Manifest.ID()
-	if err != nil || got != id || p.ID != id || p.Manifest.VerifyBlobHashes(p.BlobVersionedHashes) != nil || p.Parent.H == math.MaxUint64 || p.Parent.H+1 != p.Manifest.StartHeight || p.Parent.BlockID != p.Manifest.ParentBlockID {
-		return p, errors.New("invalid archived manifest or parent")
+	if err != nil || got != p.ID || (SettledManifests{p.Manifest}).Check() != nil ||
+		p.Manifest.VerifyBlobHashes(p.BlobVersionedHashes) != nil || p.Parent.H == math.MaxUint64 || p.Parent.H+1 != p.Manifest.StartHeight || p.Parent.BlockID != p.Manifest.ParentBlockID {
+		return fmt.Errorf("%w: invalid prepared metadata", errUnusableArtifact)
 	}
-	return p, nil
+	return nil
 }
 
 var errUnusableArtifact = errors.New("prepared artifact unavailable or invalid")
@@ -340,6 +591,12 @@ func (a *Archive) Blob(id common.Hash, index uint32) (kzg4844.Blob, error) {
 	if !found {
 		return blob, errUnusableArtifact
 	}
+	return a.readBlob(id, index)
+}
+
+// readBlob also serves the pre-publication check under the handoff lock.
+func (a *Archive) readBlob(id common.Hash, index uint32) (kzg4844.Blob, error) {
+	var blob kzg4844.Blob
 	key := binary.BigEndian.AppendUint32(objectKey('b', id), index)
 	b, err := a.db.Get(key)
 	if err != nil {
@@ -355,6 +612,45 @@ func (a *Archive) Blob(id common.Hash, index uint32) (kzg4844.Blob, error) {
 	return blob, nil
 }
 
+func stageCarrier(tx ethdb.Batch, id common.Hash, blobs []kzg4844.Blob, o genesis.PublishedOpening) error {
+	raw, err := json.Marshal(o)
+	if err != nil {
+		return err
+	}
+	if err = tx.Put(objectKey('P', id), raw); err != nil {
+		return err
+	}
+	for i := range blobs {
+		key := binary.BigEndian.AppendUint32(objectKey('b', id), uint32(i))
+		if err := tx.Put(key, blobs[i][:]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Validate an existing freeze before persisting a new sealing intent. The
+// compression setting survives loss of the metadata and its original PreparedAt.
+func (a *Archive) checkFreeze(id common.Hash, parent protocol.Head) (previouslyFrozen bool, err error) {
+	if err := a.checkWitnessOpen(id); err != nil {
+		return false, err
+	}
+	if prior, err := a.Get(id); !errors.Is(err, ErrPreparedInputNotFound) {
+		if err == nil && prior.Parent != parent {
+			return false, errUnusableArtifact
+		}
+		return err == nil, err
+	}
+	found, err := a.db.Has(objectKey('c', id))
+	if err != nil {
+		return false, err
+	}
+	if found {
+		return false, fmt.Errorf("%w: missing prepared metadata", errUnusableArtifact)
+	}
+	return false, nil
+}
+
 func (a *Archive) freeze(ctx context.Context, active collection, finalizing time.Time, m BatchManifest, blobs []kzg4844.Blob, hashes []common.Hash, schedule protocol.Schedule) (Prepared, error) {
 	id, err := m.ID()
 	if err != nil {
@@ -365,24 +661,31 @@ func (a *Archive) freeze(ctx context.Context, active collection, finalizing time
 	if parent.H == math.MaxUint64 || m.StartHeight != parent.H+1 || m.ParentBlockID != parent.BlockID {
 		return Prepared{}, errors.New("batch does not extend selected parent")
 	}
-	if _, err = RecoverBatch(m, blobs, schedule); err != nil {
+	if _, err = RecoverIndexedBatch(m, blobs, hashes, schedule, active.Opening.ParentPublishedAnchorRoot); err != nil {
 		return Prepared{}, err
 	}
-	b, err := json.Marshal(pendingFreeze{p, active.Target})
+	previouslyFrozen, err := a.checkFreeze(id, parent)
+	if err != nil {
+		if errors.Is(err, ErrPreparedInputReleased) || errors.Is(err, errUnusableArtifact) {
+			return Prepared{}, a.rejectDuplicate(err)
+		}
+		return Prepared{}, err
+	}
+	intent := pendingFreeze{Prepared: p, Target: active.Target, KeepSelection: active.keepSelection}
+	b, err := json.Marshal(intent)
 	if err != nil {
 		return Prepared{}, err
 	}
 	tx := a.db.NewBatch()
 	defer tx.Close()
-	for i := range blobs {
-		key := binary.BigEndian.AppendUint32(objectKey('b', id), uint32(i))
-		if err = tx.Put(key, blobs[i][:]); err != nil {
+	if !previouslyFrozen {
+		mode := byte(codecNone)
+		if active.Compress {
+			mode = byte(codecZstd)
+		}
+		if err := tx.Put(objectKey('c', id), []byte{mode}); err != nil {
 			return Prepared{}, err
 		}
-	}
-	previouslyFrozen, err := a.db.Has(objectKey('m', id))
-	if err != nil {
-		return Prepared{}, err
 	}
 	for h := m.StartHeight; ; h++ {
 		witness, err := a.db.Get(recordKey(h))
@@ -390,6 +693,9 @@ func (a *Archive) freeze(ctx context.Context, active collection, finalizing time
 			return Prepared{}, fmt.Errorf("signature witness H%d: %w", h, err)
 		}
 		if err := a.stageProverInputs(tx, id, h, witness, previouslyFrozen); err != nil {
+			if previouslyFrozen && errors.Is(err, errUnusableArtifact) {
+				return Prepared{}, a.rejectDuplicate(err)
+			}
 			return Prepared{}, err
 		}
 		if h == m.EndHeight {
@@ -397,6 +703,9 @@ func (a *Archive) freeze(ctx context.Context, active collection, finalizing time
 		}
 	}
 	// Freeze bytes and the recovery intent before making the task discoverable.
+	if err = stageCarrier(tx, id, blobs, active.Opening); err != nil {
+		return Prepared{}, err
+	}
 	if err = tx.Put([]byte(sealingKey), b); err != nil {
 		return Prepared{}, err
 	}
@@ -411,12 +720,48 @@ func (a *Archive) freeze(ctx context.Context, active collection, finalizing time
 	if a.handoffErr = a.db.SyncKeyValue(); a.handoffErr != nil {
 		return Prepared{}, a.handoffErr
 	}
-	return a.publishPrepared(p, active.Target)
+	return a.publishPrepared(intent, blobs)
+}
+
+// Verify what actually survived the sync. The live writer already authenticated
+// the packed bytes. After restart only the Manifest's ordered KZG hashes remain.
+func (a *Archive) checkStoredFreeze(p Prepared, original []kzg4844.Blob) error {
+	if err := a.checkStoredCarrier(p, original); err != nil {
+		return err
+	}
+	return a.checkPinnedInputs(p, nil)
+}
+
+func (a *Archive) checkStoredCarrier(p Prepared, original []kzg4844.Blob) error {
+	if err := p.checkCarrier(); err != nil {
+		return err
+	}
+	if _, err := a.readOpening(p); err != nil {
+		return err
+	}
+	for i, expected := range p.BlobVersionedHashes {
+		blob, err := a.readBlob(p.ID, uint32(i))
+		if err != nil {
+			return fmt.Errorf("prepared Blob %d: %w", i, err)
+		}
+		if original != nil {
+			if blob != original[i] {
+				return fmt.Errorf("%w: stored Blob %d differs from frozen bytes", errUnusableArtifact, i)
+			}
+		} else if hash, err := versionedHash(&blob); err != nil || hash != expected {
+			return fmt.Errorf("%w: stored Blob %d differs from Manifest", errUnusableArtifact, i)
+		}
+	}
+	return nil
 }
 
 // publishPrepared completes a durable freeze, including one interrupted by restart.
 // The caller owns the handoff lock or has exclusive access during OpenArchive.
-func (a *Archive) publishPrepared(p Prepared, target SettlementTarget) (Prepared, error) {
+func (a *Archive) publishPrepared(intent pendingFreeze, original []kzg4844.Blob) (Prepared, error) {
+	p := intent.Prepared
+	if a.handoffErr = a.checkStoredFreeze(p, original); a.handoffErr != nil {
+		return Prepared{}, a.handoffErr
+	}
 	key := objectKey('m', p.ID)
 	found, err := a.db.Has(key)
 	if err != nil {
@@ -425,10 +770,14 @@ func (a *Archive) publishPrepared(p Prepared, target SettlementTarget) (Prepared
 	tx := a.db.NewBatch()
 	defer tx.Close()
 	if found {
-		p, err = a.prepared(p.ID)
+		prior, err := a.prepared(p.ID)
 		if err != nil {
 			return Prepared{}, err
 		}
+		if prior.Parent != p.Parent {
+			return Prepared{}, errUnusableArtifact
+		}
+		p = prior
 	} else {
 		p.PreparedAt = time.Now().UTC()
 		p.FinalizationDuration = p.PreparedAt.Sub(p.FinalizationStartedAt)
@@ -446,16 +795,13 @@ func (a *Archive) publishPrepared(p Prepared, target SettlementTarget) (Prepared
 	if err = tx.Delete([]byte(sealingKey)); err != nil {
 		return Prepared{}, err
 	}
-	if err = tx.Put(slotKey(p.Manifest.StartHeight), p.ID[:]); err != nil {
+	if err = tx.Put(p.candidateKey(), nil); err != nil {
 		return Prepared{}, err
 	}
-	if err = a.retainTask(tx, p, target, found); err != nil {
+	if err = retainTask(tx, p, intent.Target, intent.KeepSelection); err != nil {
 		return Prepared{}, err
 	}
-	if err = tx.DeleteRange([]byte{'r'}, []byte{'s'}); err != nil {
-		return Prepared{}, err
-	}
-	if err = tx.Delete([]byte(activeKey)); err != nil {
+	if err = clearCollection(tx); err != nil {
 		return Prepared{}, err
 	}
 	if err = tx.Write(); err != nil {
@@ -463,6 +809,31 @@ func (a *Archive) publishPrepared(p Prepared, target SettlementTarget) (Prepared
 	}
 	a.handoffErr = a.db.SyncKeyValue()
 	return p, a.handoffErr
+}
+
+func clearCollection(tx ethdb.Batch) error {
+	if err := tx.DeleteRange([]byte{'r'}, []byte{'s'}); err != nil {
+		return err
+	}
+	return tx.Delete([]byte(activeKey))
+}
+
+// This collection reproduced a frozen ID whose originals cannot be reused.
+// Drop just the duplicate so its deadline cannot force the same failed freeze
+// on every restart. Never commit any staged changes to the frozen batch.
+func (a *Archive) rejectDuplicate(reason error) error {
+	tx := a.db.NewBatch()
+	defer tx.Close()
+	if err := clearCollection(tx); err != nil {
+		return err
+	}
+	if err := tx.Write(); err != nil {
+		return err
+	}
+	if err := a.db.SyncKeyValue(); err != nil {
+		return err
+	}
+	return reason
 }
 
 // CoveredHead walks only the selected contiguous frozen tasks. The caller supplies
@@ -489,7 +860,7 @@ func (a *Archive) WalkCovered(anchor protocol.Head, target SettlementTarget, sch
 		if err != nil {
 			return anchor, err
 		}
-		if next.BlockID != p.Manifest.LastBlockID {
+		if next.H != p.Manifest.EndHeight || next.BlockID != p.Manifest.LastBlockID {
 			return anchor, nil
 		}
 		if err = a.verifyFrozen(p, schedule); err != nil {
@@ -518,24 +889,172 @@ func (a *Archive) verifyFrozen(p Prepared, schedule protocol.Schedule) error {
 			return err
 		}
 	}
-	if _, err = RecoverBatch(p.Manifest, blobs, schedule); err != nil {
+	o, err := a.readOpening(p)
+	if err != nil {
+		return err
+	}
+	records, err := RecoverBatch(p.Manifest, blobs, schedule, o.ParentPublishedAnchorRoot)
+	if err != nil {
 		return errors.Join(errUnusableArtifact, err)
 	}
-	for h := p.Manifest.StartHeight; ; h++ {
-		for _, kind := range [...]ProverInputKind{ReplayInput, SignatureInput, SignerKeysInput} {
-			_, err := a.PreparedInput(p.ID, h, kind)
+	a.handoff.RLock()
+	defer a.handoff.RUnlock()
+	if a.handoffErr != nil {
+		return a.handoffErr
+	}
+	return a.checkPinnedInputs(p, records)
+}
+
+// The caller holds the handoff lock or is completing restart. Without decoded
+// carrier records, bind every persisted replay directly to the Manifest fold.
+func (a *Archive) checkPinnedInputs(p Prepared, records []protocol.PublicReplay) error {
+	m := p.Manifest
+	sum := m.InitialReplayCommitment()
+	for h := m.StartHeight; ; h++ {
+		r, err := a.pinnedReplay(p.ID, h)
+		if err != nil {
+			return fmt.Errorf("prepared replay H%d: %w", h, err)
+		}
+		if h == m.StartHeight && (r.Body().BuildContext().Parent != p.Parent || r.Header().NetworkInstanceID != m.NetworkInstanceID) {
+			return errUnusableArtifact
+		}
+		if records == nil {
+			sum = appendReplayHash(sum, r.RecordHash())
+		} else if !records[h-m.StartHeight].Equal(r.PublicReplay) {
+			return errUnusableArtifact
+		}
+		kinds := []ProverInputKind{SignatureInput, SignerKeysInput}
+		if r.Kind() == protocol.InvalidPayload {
+			kinds = append(kinds, InvalidCandidateInput)
+		}
+		for _, kind := range kinds {
+			_, err := a.pinnedWitness(p.ID, kind, r)
 			if errors.Is(err, ErrPreparedInputNotFound) || errors.Is(err, ErrPreparedInputReleased) {
-				return errUnusableArtifact
+				err = errUnusableArtifact
 			}
 			if err != nil {
-				return err
+				return fmt.Errorf("prepared batch %s H%d %s: %w", p.ID, h, kind.Part(), err)
 			}
+		}
+		if h == m.EndHeight {
+			break
+		}
+	}
+	if records == nil && sum != m.ReplayCommitment {
+		return errUnusableArtifact
+	}
+	return nil
+}
+
+func (a *Archive) repairCompression(id common.Hash) (bool, error) {
+	if err := a.checkWitnessOpen(id); err != nil {
+		return false, err
+	}
+	mode, err := a.readInputKey(objectKey('c', id))
+	if err != nil && !errors.Is(err, ErrPreparedInputNotFound) {
+		return false, err
+	}
+	if len(mode) != 1 || mode[0] > byte(codecZstd) {
+		return false, errUnusableArtifact
+	}
+	return mode[0] == byte(codecZstd), nil
+}
+
+func (a *Archive) repairOpening(ctx context.Context, p Prepared, policy CollectionPolicy) (genesis.PublishedOpening, error) {
+	o, err := a.readOpening(p)
+	if errors.Is(err, errUnusableArtifact) && policy.Opening != nil {
+		o, err = policy.Opening(ctx, p.Parent)
+		if err == nil {
+			err = o.Verify(p.Manifest.NetworkInstanceID, p.Parent.ConsensusRoot)
+		}
+	}
+	return o, err
+}
+
+// A missing UPDATE prevents this repair. A source failure must propagate
+// even when probing a Batch selected by a different target.
+func (p CollectionPolicy) repairAnchor(ctx context.Context, h uint64, plan common.Hash) ([]byte, error) {
+	if p.Anchor == nil {
+		return nil, errUnusableArtifact
+	}
+	raw, err := p.Anchor(ctx, h, plan)
+	if err == nil && raw == nil {
+		return nil, errUnusableArtifact
+	}
+	return raw, err
+}
+
+// Repair in isolation: a different collection deadline, compression preference
+// or target must never change a frozen task or displace a durable collection.
+func (a *Archive) repair(ctx context.Context, p Prepared, schedule protocol.Schedule, policy CollectionPolicy, load func(context.Context, uint64) ([]byte, error)) error {
+	compress, err := a.repairCompression(p.ID)
+	if err != nil {
+		return err
+	}
+	tx := a.db.NewBatch()
+	defer tx.Close()
+	var o genesis.PublishedOpening
+	opening := func() (common.Hash, error) {
+		o, err = a.repairOpening(ctx, p, policy)
+		return o.ParentPublishedAnchorRoot, err
+	}
+	batch := batchStream{previous: replayLink{parent: p.Parent}}
+	for h := p.Manifest.StartHeight; ; h++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		wire, err := load(ctx, h)
+		if err != nil {
+			return err
+		}
+		if wire == nil {
+			return errUnusableArtifact
+		}
+		in, err := batch.admit(h, wire, schedule, true, opening, func(plan common.Hash) ([]byte, error) {
+			return policy.repairAnchor(ctx, h, plan)
+		})
+		if err != nil {
+			return err
+		}
+		if in == nil {
+			return errUnusableArtifact
+		}
+		if _, err = batch.commit(in, compress); err != nil {
+			return err
+		}
+		if err = a.stageProverInputs(tx, p.ID, h, wire, true); err != nil {
+			return err
 		}
 		if h == p.Manifest.EndHeight {
 			break
 		}
 	}
-	return nil
+	m, err := batch.finish(p.Parent, p.Manifest.EndHeight)
+	if err != nil {
+		return err
+	}
+	m, blobs, hashes, err := packManifest(m, batch.stream, batch.keys)
+	if err != nil {
+		return err
+	}
+	if m != p.Manifest || m.VerifyBlobHashes(hashes) != nil {
+		return errUnusableArtifact
+	}
+	if _, err = RecoverIndexedBatch(m, blobs, p.BlobVersionedHashes, schedule, o.ParentPublishedAnchorRoot); err != nil {
+		return err
+	}
+	if err := stageCarrier(tx, p.ID, blobs, o); err != nil {
+		return err
+	}
+	a.handoff.Lock()
+	defer a.handoff.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if a.handoffErr = tx.Write(); a.handoffErr == nil {
+		a.handoffErr = a.db.SyncKeyValue()
+	}
+	return a.handoffErr
 }
 
 const deploymentKey = "deployment"
@@ -580,6 +1099,18 @@ func (a *Archive) selected(parent protocol.Head, key []byte) (Prepared, bool, er
 	if err != nil {
 		return Prepared{}, false, err
 	}
-	p, err := a.Get(common.BytesToHash(id))
+	return a.matchParent(parent, common.BytesToHash(id))
+}
+
+func (a *Archive) matchParent(parent protocol.Head, id common.Hash) (Prepared, bool, error) {
+	p, err := a.Get(id)
+	if errors.Is(err, ErrPreparedInputNotFound) {
+		return Prepared{}, false, errUnusableArtifact
+	}
+	// A genuinely different chain may replace the selection. The same
+	// parent BlockID must still describe the entire installed Head.
+	if err == nil && p.Parent.BlockID == parent.BlockID && p.Parent != parent {
+		return Prepared{}, false, errUnusableArtifact
+	}
 	return p, err == nil && p.Parent == parent, err
 }

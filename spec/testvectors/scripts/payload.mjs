@@ -16,9 +16,21 @@ function descriptor(kind, original) {
   ]);
 }
 const auction = Buffer.from(Array.from({ length: 32 }, (_, i) => i));
-const candidate = "000102ff00";
+// Payload commitments cover the exact object bytes, including historical
+// encodings that are no longer valid CandidateInput values.
+const empty = "01000000000000001000000010000000";
+const reveal = Buffer.concat([uintLE(7, 8), uintLE(1, 2), Buffer.alloc(64)]);
+const inputs = [
+  ["000102ff00", []],
+  ["000102ff00", ["ff", "0011"]],
+  ["000102ff00", ["0011", "ff"]],
+  [empty, []],
+  ["010000000000000010000000150000000400000001", []],
+  ["0100000000000000100000001b0000000800000009000000010203", []],
+  [empty + reveal.toString("hex"), []],
+];
 emit(
-  [[], ["ff", "0011"], ["0011", "ff"]].map((sidecars) => {
+  inputs.map(([candidate, sidecars]) => {
     const payload = Buffer.concat([
       domain("METIS_PAYLOAD_INPUT"),
       auction,

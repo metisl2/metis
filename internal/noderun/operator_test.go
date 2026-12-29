@@ -83,7 +83,7 @@ func TestOperatorRotationJournal(t *testing.T) {
 
 func TestSignatureMaintenanceRequiresConfiguredJournal(t *testing.T) {
 	s := &service{dataDir: t.TempDir()}
-	if err := s.checkSignatureDuties(da.RecoveryCoverage{}); err != nil {
+	if err := s.checkSignatureDuties(da.RecoveryCoverage{}, s.retention.SignatureHistory); err != nil {
 		t.Fatal(err)
 	}
 	const journal = "signer-successor"
@@ -94,13 +94,13 @@ func TestSignatureMaintenanceRequiresConfiguredJournal(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(s.dataDir, OperatorConfigFile), config, 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.checkSignatureDuties(da.RecoveryCoverage{}); err == nil || !strings.Contains(err.Error(), "offline signer journal requires duty reconciliation") {
+	if err := s.checkSignatureDuties(da.RecoveryCoverage{}, s.retention.SignatureHistory); err == nil || !strings.Contains(err.Error(), "offline signer journal requires duty reconciliation") {
 		t.Fatalf("signature maintenance must stop when the configured journal is unavailable: %v", err)
 	}
 	if err := os.Mkdir(filepath.Join(s.dataDir, journal), 0700); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.checkSignatureDuties(da.RecoveryCoverage{}); err == nil || !strings.Contains(err.Error(), "offline signer journal requires duty reconciliation") {
+	if err := s.checkSignatureDuties(da.RecoveryCoverage{}, s.retention.SignatureHistory); err == nil || !strings.Contains(err.Error(), "offline signer journal requires duty reconciliation") {
 		t.Fatalf("signature maintenance must stop for an offline operator: %v", err)
 	}
 }

@@ -42,6 +42,8 @@ const tree = {
     history: {
       "prune-witnesses": null,
       "prune-signatures": null,
+      "restore-source": null,
+      "restore-candidate": null,
       l1: { import: null, export: null, verify: null, repair: null, offer: null },
     },
     proof: { verify: null, import: null },
@@ -53,7 +55,7 @@ const tree = {
     publisher: { publish: null, enqueue: null, run: null },
     tx,
     archive: { serve: null, "fetch-blob": null },
-    inputs: { export: null, pin: null, unpin: null, release: null },
+    inputs: { export: null, repair: null, pin: null, unpin: null, release: null },
     settlement: {
       "verify-registration": null,
       publications: { collect: null, verify: null },
@@ -191,6 +193,14 @@ for (const mode of ["safe", "finalized"]) {
 }
 execute("metis-node", ["history", "prune-signatures", "--from", "1"], /unknown flag/);
 execute("metis-node", ["history", "prune-signatures", "--datadir="], /--datadir is required/);
+execute("metis-node", ["history", "restore-candidate", "--datadir", "d"], /required.*height/);
+execute("metis-da", ["inputs", "repair", "bad", "--archive", "d"], /required.*height/);
+execute("metis-node", ["history", "restore-source", "--datadir", "d"], /required.*height/);
+execute(
+  "metis-node",
+  ["history", "restore-source", "--datadir=d", "--network=n", "--history=h", "--height=0"],
+  /positive height/,
+);
 const publish = [
   "publication",
   "publish",
@@ -305,6 +315,7 @@ execute(
 );
 execute("metis-executor", ["proof", "applied"], /required.*db/);
 const finalizedHelp = execute("metis-node", ["replay", "finalized", "--help"]);
+assert.match(finalizedHelp, /--native-records/);
 assert.match(finalizedHelp, /at least one of --archive-config and --l1-references/);
 assert.match(finalizedHelp, /Required flags\n.*--datadir/);
 const checkpointHelp = execute("metis-da", ["settlement", "checkpoint", "verify", "--help"]);
@@ -340,8 +351,15 @@ try {
   assert.equal(report.Role, "observer");
   assert.equal(report.History.Mode, "archive");
   assert.equal(report.History.Witness, 0);
+  assert.equal(report.History.HistoryWitness, 0);
   assert.equal(report.RPC.IPC, true);
   execute("metis-node", [...checkConfig, "--history.state=1"], /archive history mode/);
+  execute("metis-node", [...checkConfig, "--history.l1-witness=1"], /archive history mode/);
+  const full = JSON.parse(
+    execute("metis-node", [...checkConfig.slice(0, -1), "full", "--history.l1-witness=3"]),
+  );
+  assert.equal(full.History.HistoryWitness, 3);
+  assert.equal(full.History.Witness, 1024);
   assert.equal(existsSync(dir), false);
 
   const fixture = "spec/testvectors/da/segment";

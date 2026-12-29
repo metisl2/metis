@@ -185,7 +185,7 @@ func restoreForkBase(t *testing.T, n *Node) {
 	if err = snap.CaptureNative(*n.native); err != nil {
 		t.Fatal(err)
 	}
-	if err = collectSnapshotSources(&snap, n.History(), head.H); err != nil {
+	if err = collectSnapshotSources(&snap, n.History(), head.H, nil); err != nil {
 		t.Fatal(err)
 	}
 	base, err := n.authenticateSnapshot(&snap, chainsnapshot.Trust{}, checkpoint.VerifiedAccepted{StateAnchor: head.Anchor(protocol.OutboxCheckpoint{})}, false)
@@ -279,12 +279,12 @@ func TestPredeployForkHistory(t *testing.T) {
 	f.captureAccessList()
 	// Both CodeHashes are correct even if the V3 migration is omitted.
 	// Replaying the same signed H4 Witness must still reject that execution.
-	record, err := protocol.DecodeRecord(f.steps[3].Record)
+	record, err := protocol.DecodeSignedRecord(f.steps[3].Record)
 	if err != nil {
 		t.Fatal(err)
 	}
 	frozen.Predeploys = skipV3Migration{release}
-	if _, err := f.n.replayWitness(t.Context(), record, f.steps[3].Witness, before, source, frozen, source.parent); err == nil || err.Error() != "signed candidate violates registered predicate" {
+	if _, err := f.n.replayWitness(t.Context(), &record, f.steps[3].Witness, before, source, frozen, source.parent); err == nil || err.Error() != "signed candidate violates registered predicate" {
 		t.Fatal("expected signed execution mismatch without V3 migration", err)
 	}
 	checkPredeployCodeChanges(t, f.steps[3].AccessList, map[common.Address]common.Hash{hub: schedule.Rules(3).HubCodeHash, escrow: schedule.Rules(3).DepositEscrowCodeHash})
@@ -401,21 +401,25 @@ func (f *requestHistory) replayPredeployFork() {
 		raw = append(raw, step.Record)
 	}
 	for i := range 2 {
-		if _, _, err := da.BuildBatch(raw[i:i+2], img.Schedule); err == nil {
+		if _, _, err := da.BuildBatch(raw[i:i+2], img.Schedule, img.GenesisAnchorRoot(), nil); err == nil {
 			t.Fatal("mixed DA versions", i)
 		}
 	}
 	for _, records := range [][][]byte{raw[:1], raw[1:2], raw[2:]} {
-		manifest, blobs, err := da.BuildBatch(records, img.Schedule)
+		manifest, blobs, err := da.BuildBatch(records, img.Schedule, img.GenesisAnchorRoot(), nil)
 		if err != nil {
 			t.Fatal(err)
 		}
-		inputs, err := da.RecoverBatch(manifest, blobs, img.Schedule)
+		inputs, err := da.RecoverBatch(manifest, blobs, img.Schedule, img.GenesisAnchorRoot())
 		if err != nil {
 			t.Fatal(err)
 		}
 		for i := range inputs {
-			if err = n.ApplyAcceptedReplay(t.Context(), &inputs[i]); err != nil {
+			full, e := inputs[i].OpenNative(nil)
+			if e != nil {
+				t.Fatal(e)
+			}
+			if err = n.ApplyAcceptedReplay(t.Context(), &full); err != nil {
 				t.Fatal(err)
 			}
 			want, err := f.n.Records().InstalledHeadAt(n.Head().H)

@@ -6,8 +6,6 @@ import (
 	"maps"
 	"slices"
 
-	"github.com/ethereum/go-ethereum/ethdb"
-
 	"github.com/metisl2/metis/execution"
 	"github.com/metisl2/metis/protocol"
 	"github.com/metisl2/metis/state"
@@ -162,23 +160,6 @@ func (n *Node) KeyRevealSidecar(ref protocol.KeyRevealCommitment) (QueuedKeyReve
 	size := protocol.KeyRevealSidecarHeaderBytes + len(key) + len(proof)
 	sidecar := protocol.KeyRevealSidecar{Reveal: ref, PublicKey: key, Proof: proof}
 	return QueuedKeyReveal{Sidecar: sidecar, Size: uint32(size)}, true // #nosec G115 -- verified, bounded envelope.
-}
-
-// archiveKeyReveals records only the verified inputs of a NORMAL transition.
-// The CL archive sync makes the PoP durable before CommonHead advances.
-func (n *installer) archiveKeyReveals(rows ethdb.KeyValueWriter, c *execution.Candidate, height uint64) error {
-	network := protocol.NetworkInstanceID(n.image.NetworkInstanceID())
-	keys := storage.NewPublicKeyStore(n.cl, network)
-	for _, sidecar := range c.KeyRevealWitnesses {
-		ref := sidecar.Reveal
-		if err := keys.Put(ref.Algorithm, ref.KeyID, sidecar.PublicKey); err != nil {
-			return err
-		}
-		if err := storage.ArchiveKeyRevealPoP(rows, network, ref, height, sidecar.Proof); err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
 func (n *Node) KeyRevealInventory(after protocol.KeyRevealCommitment, limit int) []QueuedKeyReveal {

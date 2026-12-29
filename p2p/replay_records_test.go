@@ -19,32 +19,62 @@ import (
 )
 
 type replayFixture struct {
-	input protocol.ReplayRecord
+	input protocol.NativeReplay
 	last  common.Hash
 }
 
 func (f replayFixture) Head() protocol.Head {
-	return protocol.Head{H: f.input.Header.Height, BlockID: f.last}
+	return protocol.Head{H: f.input.Public().Header().Height, BlockID: f.last}
 }
-func (f replayFixture) FirstRecord() uint64 { return f.input.Header.Height }
-func (f replayFixture) InstalledRecord(uint64) ([]byte, error) {
-	return nil, storage.ErrSignedRecordUnavailable
+func (f replayFixture) FirstReplay(uint64) (uint64, error) {
+	return f.input.Public().Header().Height, nil
+}
+func (f replayFixture) CanServeCachedReplay(h uint64) (bool, error) {
+	return h == f.input.Public().Header().Height, nil
+}
+func (f replayFixture) ReplayAvailability(h uint64) (protocol.NativeReplay, bool, error) {
+	r, err := f.InstalledNativeReplay(h)
+	return r, false, err
 }
 func (f replayFixture) BlockIDAt(h uint64) (common.Hash, error) {
 	switch h {
-	case f.input.Header.Height:
+	case f.input.Public().Header().Height:
 		return f.last, nil
-	case f.input.Header.Height - 1:
-		return f.input.Header.ParentID, nil
+	case f.input.Public().Header().Height - 1:
+		return f.input.Public().Header().ParentID, nil
 	default:
 		return common.Hash{}, errors.New("missing height")
 	}
 }
-func (f replayFixture) InstalledReplay(h uint64) (protocol.ReplayRecord, error) {
-	if h != f.input.Header.Height {
-		return protocol.ReplayRecord{}, errors.New("missing height")
+func (f replayFixture) InstalledNativeReplay(h uint64) (protocol.NativeReplay, error) {
+	if h != f.input.Public().Header().Height {
+		return protocol.NativeReplay{}, errors.New("missing height")
 	}
 	return f.input, nil
+}
+
+func TestReplayCoverageAfterCandidateGap(t *testing.T) {
+	// H3 lacks the native candidate. H4 and H5 are available in the H5 view.
+	full := protocol.HistoryEvidenceRange{Start: 4, End: 5, ID: common.Hash{1}}
+	crossing := protocol.HistoryEvidenceRange{Start: 3, End: 5, ID: common.Hash{2}}
+	for _, refs := range [][2]protocol.HistoryEvidenceRange{{crossing, full}, {full, crossing}} {
+		s := HistoryServer{coverage: func(uint64) (protocol.HistoryEvidenceRange, protocol.HistoryEvidenceRange, error) {
+			return refs[0], refs[1], nil
+		}}
+		p := AvailabilityPage{FirstReplay: 4, ViewHeight: 5, Record: ReplayRecordRequest{Height: 5}}
+		if err := s.addCoverage(&p); err != nil {
+			t.Fatal(err)
+		}
+		for i, got := range []protocol.HistoryEvidenceRange{p.SignatureRange, p.FinalizedRange} {
+			want := refs[i]
+			if want == crossing {
+				want = protocol.HistoryEvidenceRange{}
+			}
+			if got != want {
+				t.Errorf("coverage[%d] = %+v, want %+v", i, got, want)
+			}
+		}
+	}
 }
 
 func TestCanonicalReplayTransport(t *testing.T) {
@@ -56,7 +86,7 @@ func TestCanonicalReplayTransport(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	input, err := record.ReplayInputs()
+	input, err := record.NativeReplay()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -73,7 +103,7 @@ func TestCanonicalReplayTransport(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		h, err := NewPublic(key, consensus.RouteAuthority{Instance: input.Header.NetworkInstanceID}, ma.StringCast("/ip4/127.0.0.1/udp/0/quic-v1"))
+		h, err := NewPublic(key, consensus.RouteAuthority{Instance: input.Public().Header().NetworkInstanceID}, ma.StringCast("/ip4/127.0.0.1/udp/0/quic-v1"))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -88,15 +118,15 @@ func TestCanonicalReplayTransport(t *testing.T) {
 	if err := client.Connect(t.Context(), peer.AddrInfo{ID: server.ID(), Addrs: server.Addrs()}); err != nil {
 		t.Fatal(err)
 	}
-	encoded, err := protocol.MarshalSSZ(&input)
+	encoded, err := input.MarshalSSZ()
 	if err != nil {
 		t.Fatal(err)
 	}
-	hash, err := protocol.ReplayRecordHash(input.Header.Height, encoded)
+	hash, err := protocol.HashNativeRecord(input.Public().Header().Height, encoded)
 	if err != nil {
 		t.Fatal(err)
 	}
-	q := ReplayRecordRequest{RecordHash: hash, Height: input.Header.Height, Parent: input.Header.ParentID, BlockID: source.last}
+	q := ReplayRecordRequest{RecordHash: hash, Height: input.Public().Header().Height, Parent: input.Public().Header().ParentID, BlockID: source.last}
 	hint, err := client.HistoryAvailability(t.Context(), server.ID(), AvailabilityRequest{Height: q.Height})
 	if err != nil || hint.Record != q || hint.HasRawSignatures {
 		t.Fatal("wrong unsigned availability", hint, err)
@@ -108,7 +138,7 @@ func TestCanonicalReplayTransport(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !input.EqualInputs(got) {
+	if !input.Equal(*got) {
 		t.Fatal("record changed")
 	}
 	if _, err := client.FetchBundle(t.Context(), server.ID(), q.Height); err == nil {
@@ -124,6 +154,16 @@ func TestCanonicalReplayTransport(t *testing.T) {
 	pinned := AvailabilityRequest{Height: hint.ViewHeight, ViewHeight: hint.ViewHeight, ViewBlockID: hint.ViewBlockID}
 	if _, err := client.HistoryAvailability(t.Context(), server.ID(), pinned); !errors.Is(err, ErrInvalidBundle) {
 		t.Fatal("record at the selected head must match its BlockID", err)
+	}
+
+	gapped := hint
+	gapped.Record.BlockID = gapped.ViewBlockID
+	gapped.FirstReplay, gapped.ViewHeight, gapped.Record.Height = 4, 5, 5
+	gapped.FinalizedRange = protocol.HistoryEvidenceRange{Start: 3, End: 5, ID: common.Hash{2}}
+	server.Handle(historyAvailability, func(peer.ID, []byte) ([]byte, error) { return protocol.MarshalSSZ(&gapped) })
+	pinned.Height, pinned.ViewHeight = 5, 5
+	if _, err := client.HistoryAvailability(t.Context(), server.ID(), pinned); !errors.Is(err, ErrInvalidBundle) {
+		t.Fatal("accepted coverage starting before the native suffix", err)
 	}
 }
 
@@ -171,5 +211,29 @@ func TestSignatureProofChunkFailover(t *testing.T) {
 	got, err := hosts[0].FetchSignatureEvidence(t.Context(), hosts[1].ID(), 1, chunkBytes+1, 1, true)
 	if err != nil || !bytes.Equal(got.Proof, a.Proof) {
 		t.Fatal("did not resume the same proof at the missing chunk", err)
+	}
+}
+
+func BenchmarkReplaySeparationPage(b *testing.B) {
+	raw, err := os.ReadFile("../spec/testvectors/normal.ssz")
+	if err != nil {
+		b.Fatal(err)
+	}
+	r, err := protocol.DecodeRecord(raw)
+	if err != nil {
+		b.Fatal(err)
+	}
+	f, err := r.NativeReplay()
+	if err != nil {
+		b.Fatal(err)
+	}
+	view := replayFixture{input: f, last: common.Hash{1}}
+	req := AvailabilityRequest{Height: r.Header.Height}
+	var page AvailabilityPage
+	for b.Loop() {
+		page, err = req.page(view)
+	}
+	if err != nil || page.HasRawSignatures || page.Record.Height != req.Height {
+		b.Fatal(err)
 	}
 }

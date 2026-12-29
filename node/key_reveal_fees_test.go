@@ -215,11 +215,11 @@ func (f *requestHistory) recordKeyRevealAuthRoots() {
 		if err != nil {
 			f.t.Fatal(err)
 		}
-		inputs, err := record.ReplayInputs()
+		inputs, err := record.NativeReplay()
 		if err != nil {
 			f.t.Fatal(err)
 		}
-		step.AuthStatementRoots, err = inputs.AuthRoots()
+		step.AuthStatementRoots, err = inputs.Public().AuthRoots()
 		if err != nil {
 			f.t.Fatal(err)
 		}
@@ -889,7 +889,7 @@ func TestKeyRevealExpiry(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		inputs, err := signed.ReplayInputs()
+		inputs, err := signed.NativeReplay()
 		if err != nil {
 			t.Fatal(err)
 		}

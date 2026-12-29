@@ -13,6 +13,7 @@ import (
 	"github.com/ethereum/go-ethereum/ethclient"
 
 	"github.com/metisl2/metis/da"
+	"github.com/metisl2/metis/internal/publication"
 	"github.com/metisl2/metis/internal/telemetry"
 	"github.com/metisl2/metis/l1source"
 	"github.com/metisl2/metis/l1source/checkpoint"
@@ -65,7 +66,7 @@ func (d *daTracker) stalled(now time.Time) bool {
 
 // A gap or a stalled local head needs a full sweep. Otherwise only
 // look up the registration of a single outstanding BatchID.
-func (d *daTracker) startRepair(target l1Point, now time.Time) daScan {
+func (d *daTracker) startRepair(target publication.Point, now time.Time) daScan {
 	cursor := daScan{Target: target}
 	x := d.index
 	if x.missing == 0 || x.matched > 0 || d.stalled(now) {
@@ -80,7 +81,7 @@ func (d *daTracker) startRepair(target l1Point, now time.Time) daScan {
 	return cursor
 }
 
-func (s *Sync) scanDA(ctx context.Context, start uint64, target l1Point, repair bool, clock func() time.Time) bool {
+func (s *Sync) scanDA(ctx context.Context, start uint64, target publication.Point, repair bool, clock func() time.Time) bool {
 	d := &s.da
 	x := d.index
 	cursor, retry := &x.work.Scan, &d.scanRetry
@@ -107,23 +108,23 @@ func (s *Sync) scanDA(ctx context.Context, start uint64, target l1Point, repair 
 	if from > target.Number {
 		return false
 	}
-	to := from + min(target.Number-from, LogWindow-1)
+	to := from + min(target.Number-from, publication.LogWindow-1)
 	filter := ethereum.FilterQuery{
 		FromBlock: new(big.Int).SetUint64(from), ToBlock: new(big.Int).SetUint64(to),
-		Addresses: []common.Address{s.route.Address}, Topics: [][]common.Hash{{batchRegistered, daPublished}},
+		Addresses: []common.Address{s.route.Address}, Topics: [][]common.Hash{{publication.BatchRegistered, publication.DAPublished}},
 	}
 	if repair && cursor.Target.Number == 0 {
 		*cursor = d.startRepair(target, now)
 	}
 	if cursor.Lookup != (common.Hash{}) {
-		filter.Topics = [][]common.Hash{{batchRegistered}, {cursor.Lookup}}
+		filter.Topics = [][]common.Hash{{publication.BatchRegistered}, {cursor.Lookup}}
 	}
 	var logs []types.Log
 	err := s.queryDA(ctx, repair && !d.repairPrimary, func(el *ethclient.Client) error {
 		return l1source.Request(ctx, func(ctx context.Context) (err error) {
 			for {
 				logs, err = el.FilterLogs(ctx, filter)
-				if err == nil || from == to || !LogQueryTooLarge(err) {
+				if err == nil || from == to || !publication.LogQueryTooLarge(err) {
 					return err
 				}
 				// Keep the lower bound and the original repair target fixed.
@@ -176,12 +177,12 @@ func (s *Sync) discoverDA(ctx context.Context, event types.Log) {
 	id := event.Topics[1]
 	c := x.pending[id]
 	var m da.BatchManifest
-	if event.Topics[0] == batchRegistered {
-		b, err := parseRegistered(event, s.route)
+	if event.Topics[0] == publication.BatchRegistered {
+		b, err := publication.ParseRegistered(event, s.route)
 		if err != nil {
 			return
 		}
-		m = b.manifest
+		m = b.Manifest
 		if m.EndHeight <= x.prefix.Head.H || !m.ValidPublicationRange(s.da.schedule) {
 			x.remove(id)
 			return
@@ -191,7 +192,7 @@ func (s *Sync) discoverDA(ctx context.Context, event types.Log) {
 		if c != nil && c.Manifest.StartHeight != 0 {
 			limit = c.Manifest.BlobCount()
 		}
-		if _, _, err := publicationExtent(event, id, limit); err != nil {
+		if _, _, err := publication.Extent(event, id, limit); err != nil {
 			return
 		}
 	}
@@ -237,7 +238,7 @@ func (s *Sync) proveDA(ctx context.Context, anchor l1source.Anchor, clock func()
 		}
 		var masks map[common.Hash]common.Hash
 		err := s.queryDA(ctx, false, func(el *ethclient.Client) error {
-			p, err := s.route.proof(ctx, el, anchor.Execution, checkpoint.PublicationProofSlots(ids))
+			p, err := s.route.Proof(ctx, el, anchor.Execution, checkpoint.PublicationProofSlots(ids))
 			if err != nil {
 				return err
 			}
@@ -273,7 +274,7 @@ func (s *Sync) proveDA(ctx context.Context, anchor l1source.Anchor, clock func()
 			if err := da.ValidateBitmap(c.Manifest.BlobCount(), masks[id].Big()); err != nil {
 				telemetry.Log(ctx, slog.LevelWarn, "Inconsistent DA publication bitmap", "batch", id, "bitmap", masks[id], "error", err)
 			} else if ok && full == masks[id] {
-				c.Proof = l1Point{anchor.Number, anchor.Execution}
+				c.Proof = publication.Point{Number: anchor.Number, Hash: anchor.Execution}
 				x.history = append(x.history, id)
 			}
 			telemetry.Log(ctx, slog.LevelDebug, "Verified DA publication bitmap", "batch", id, "bitmap", masks[id], "l1", anchor.Number, "hash", anchor.Execution)
@@ -311,18 +312,18 @@ func (x *daIndex) proofGroup(left int, now time.Time, through uint64) ([]common.
 func (s *Sync) discoverWindow(ctx context.Context, logs []types.Log, from, to uint64, lookup common.Hash, repair bool) {
 	// Process registrations last so even reversed responses and already
 	// covered IDs do not leave spurious missing preimages in this window.
-	for _, topic := range []common.Hash{daPublished, batchRegistered} {
+	for _, topic := range []common.Hash{publication.DAPublished, publication.BatchRegistered} {
 		for _, event := range logs {
 			if event.Removed || event.Address != s.route.Address || event.BlockNumber < from || event.BlockNumber > to ||
 				len(event.Topics) != 2 || event.Topics[0] != topic {
 				continue
 			}
-			if lookup != (common.Hash{}) && (topic != batchRegistered || event.Topics[1] != lookup) {
+			if lookup != (common.Hash{}) && (topic != publication.BatchRegistered || event.Topics[1] != lookup) {
 				continue
 			}
 			// During a full rescan registrations themselves queue proofs.
 			// Replaying a repeat alone must not recreate a retired lookup.
-			if repair && topic == daPublished && s.da.index.pending[event.Topics[1]] == nil {
+			if repair && topic == publication.DAPublished && s.da.index.pending[event.Topics[1]] == nil {
 				continue
 			}
 			s.discoverDA(ctx, event)

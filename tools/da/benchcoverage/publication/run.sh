@@ -11,14 +11,21 @@ work=$(cd "$work" && pwd)
 if [[ -z $(ls -A "$work/batches") ]]; then
   METIS_PUBLICATION_INPUTS="$work/batches" go test -count=1 -timeout 45m -run '^TestPublicationGasInputs$' ./node
 fi
-(cd "$work" && python3 "$script/summarize.py" --inputs)
+(cd "$work" && node "$script/summarize.mjs" --inputs)
 mkdir "$work"/{A,C,receipts}
 base=85ea9050772c55380c3045caeab86d2e68bde9d1
-sources=(go.mod go.sum da protocol contracts/contracts contracts/foundry.toml)
-git archive "$base" "${sources[@]}" | tar xf - -C "$work/A"
+sources=(go.mod go.sum contracts/contracts contracts/foundry.toml)
+git archive "$base" "${sources[@]}" da protocol | tar xf - -C "$work/A"
+# Follow the current carrier's local dependencies, including embedded specs.
+# Record the same sources in the input tree that we copy into the build.
+go list -deps -f '{{if and .Module .Module.Main}}{{.Dir}}{{end}}' ./da > "$work/packages"
+while IFS= read -r dir; do
+  sources+=("${dir#"$PWD"/}")
+done < "$work/packages"
 tar cf - "${sources[@]}" | tar xf - -C "$work/C"
 cp "$script/adapter_legacy.go.in" "$work/A/adapter.go"
 cp "$script/adapter.go" "$work/C/adapter.go"
+inputs=("${sources[@]}" tools/da/benchcoverage/publication tools/da/{benchmark-stats,blob-packing}.mjs)
 {
   echo "A $base"
   echo "C checkout $(git rev-parse HEAD)"
@@ -26,10 +33,10 @@ cp "$script/adapter.go" "$work/C/adapter.go"
   (
     export GIT_INDEX_FILE="$work/source-index"
     git read-tree --empty
-    git add -- "${sources[@]}" tools/da/benchcoverage/publication
+    git add -- "${inputs[@]}"
     echo "C input tree $(git write-tree)"
   )
-  git status --short -- "${sources[@]}" tools/da/benchcoverage/publication
+  git status --short -- "${inputs[@]}"
   shasum -a 256 da/compact.go da/blob_tree.go contracts/contracts/l1/{BlobCoverage,L1Settlement}.sol "$script/main.go" "$script/adapter.go" "$script/adapter_legacy.go.in"
   forge --version
   go version
@@ -61,4 +68,4 @@ export BENCH_PUBLISHER BENCH_OTHER
 for scheme in C A; do
   "$scheme/compare" "$scheme" "http://$listen" | tee "$scheme/publication.txt"
 done
-python3 "$script/summarize.py"
+node "$script/summarize.mjs"

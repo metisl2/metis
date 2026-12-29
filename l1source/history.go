@@ -305,6 +305,11 @@ func (r Reference) collectBeaconParents(ctx context.Context, h *History, parent 
 	return nil
 }
 
+// FinalizedSlot identifies the tip of an authenticated History interval.
+func (h *History) FinalizedSlot() uint64 {
+	return h.Evidence.Light.Data.Finalized.Beacon.Slot
+}
+
 func (h *History) endpoint() Anchor {
 	tip, el := h.Evidence.Light.Data.Finalized.Beacon, h.Evidence.Header
 	return Anchor{BeaconSlot: tip.Slot, Finality: tip.Hash(), Number: el.Number.Uint64(), Execution: el.Hash()}
@@ -333,13 +338,15 @@ func (h *History) CompareInterval(other *History) (int, error) {
 	return order, nil
 }
 
-// CheckCoveredEndpoint checks a delayed authenticated endpoint only when this
-// already verified interval demonstrably spans its Beacon slot.
-func (h *History) CheckCoveredEndpoint(child Anchor) (bool, error) {
-	end := h.endpoint()
-	if child.BeaconSlot > end.BeaconSlot || (child.BeaconSlot < end.BeaconSlot &&
-		(len(h.Beacon) == 0 || child.BeaconSlot < h.Beacon[len(h.Beacon)-1].Slot)) {
+// CheckCoveredEndpoint requires the parent used to verify this interval.
+// The oldest child links directly to it, even across skipped slots.
+func (h *History) CheckCoveredEndpoint(parent, child Anchor) (bool, error) {
+	if child.BeaconSlot < parent.BeaconSlot || child.BeaconSlot > h.endpoint().BeaconSlot {
 		return false, nil
+	}
+	if child.BeaconSlot == parent.BeaconSlot {
+		_, err := child.CompareFinalized(parent)
+		return true, err
 	}
 	if !h.Contains(child) {
 		return true, ErrFinalityConflict

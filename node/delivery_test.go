@@ -10,7 +10,10 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/pk910/dynamic-ssz/sszutils"
+
 	"github.com/metisl2/metis/consensus"
+	sample "github.com/metisl2/metis/internal/testcandidate"
 	"github.com/metisl2/metis/internal/testgenesis"
 	"github.com/metisl2/metis/protocol"
 	"github.com/metisl2/metis/storage"
@@ -29,7 +32,9 @@ func TestDeliveryCutoff(t *testing.T) {
 		{"inclusive", false, true, false, protocol.Normal, 0},
 		{"retry-revised-winner", false, true, true, protocol.Normal, 0},
 		{"closed-late", true, true, false, protocol.NoReveal, 0},
+		{"closed-oversized", true, true, false, 0, 0},
 		{"unreliable-late", true, false, false, protocol.Normal, 1},
+		{"wrong-descriptor", false, true, false, 0, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			n := installed(t, t.TempDir(), img)
@@ -61,9 +66,42 @@ func TestDeliveryCutoff(t *testing.T) {
 				}
 				var delivery protocol.CandidateDelivery
 				err = protocol.UnmarshalSSZ(&delivery, raw)
+				if tc.name == "wrong-descriptor" {
+					delivery.OriginalInput[0] ^= 1
+				}
+				if tc.name == "closed-oversized" {
+					delivery.OriginalInput = make([]byte, protocol.MaxCandidateBytes+1)
+				}
 				return consensus.Delivery{OriginalInput: delivery.OriginalInput, WindowClosed: tc.closed}, err
 			}}
-			data, err := n.ProduceBlock(t.Context(), &clock, v, Production{Offers: []consensus.Offer{first, winner}})
+			id := "cutoff-" + tc.name
+			var data []byte
+			produce := func() error {
+				var e error
+				data, e = n.ProduceBlock(t.Context(), &clock, v, Production{Offers: []consensus.Offer{first, winner}})
+				return e
+			}
+			var err error
+			if tc.retry || tc.name == "closed-oversized" {
+				err = produce()
+			} else {
+				err = measureCandidate(t, id, produce)
+				sample.Save(t, id, []any{data, n.Head(), n.Halted()})
+			}
+			if tc.kind == 0 {
+				if tc.name == "closed-oversized" {
+					if !errors.Is(err, sszutils.ErrListTooBig) {
+						t.Fatalf("lost framing error on late delivery: %v", err)
+					}
+				} else {
+					sample.RejectionText(t, id, err, "unattributable delivery")
+				}
+				at, raw, e := v.ReceivedDelivery(1, 0)
+				if data != nil || e != nil || at != 0 || raw != nil || n.Halted() {
+					t.Fatal("rejected delivery affected judgment", e)
+				}
+				return
+			}
 			if tc.retry {
 				if !errors.Is(err, interrupted) {
 					t.Fatal(err)
@@ -74,6 +112,7 @@ func TestDeliveryCutoff(t *testing.T) {
 				data, err = n.ProduceBlock(t.Context(), &clock, v, Production{Offers: []consensus.Offer{first, winner}})
 			}
 			if tc.round != 0 {
+				sample.RejectionText(t, id, err, "delivery outside frozen window")
 				if err == nil || err.Error() != "delivery outside frozen window" {
 					t.Fatalf("late delivery without reliable closure: %v", err)
 				}

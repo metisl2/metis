@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/metisl2/metis/internal/publication"
+
 	"github.com/metisl2/metis/internal/settlementview"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -32,7 +34,7 @@ func TestProxyUpgradeHistory(t *testing.T) {
 		t.Fatal(err)
 	}
 	path := filepath.Join(work, "route.json")
-	r, err := readRoute(path, image)
+	r, err := publication.ReadRoute(path, image)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -63,7 +65,7 @@ func TestProxyUpgradeHistory(t *testing.T) {
 		t.Fatal(err)
 	}
 	auth := image.SourceAuthority()
-	before, record, err := index.verify(auth, r)
+	before, record, err := index.VerifyTarget(auth, r)
 	if err != nil || record.H != first.Height || record.ProofConfigHash != first.ProofConfigHash {
 		t.Fatal("original Accepted evidence", record, err)
 	}
@@ -127,7 +129,7 @@ func TestProxyUpgradeHistory(t *testing.T) {
 		}
 	}
 	for _, a := range []l1source.Anchor{before, after} {
-		proxy, err := r.proof(ctx, el, a.Execution, checkpoint.AcceptedProofSlots(record.H))
+		proxy, err := r.Proof(ctx, el, a.Execution, checkpoint.AcceptedProofSlots(record.H))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -135,7 +137,7 @@ func TestProxyUpgradeHistory(t *testing.T) {
 		if err != nil || got != record || id != first.AcceptedID {
 			t.Fatal("changed historical Accepted", got, id, err)
 		}
-		reg, err := registryProof(ctx, el.Client(), a.Execution, r.RegistryRoute, key)
+		reg, err := publication.RegistryProof(ctx, el.Client(), a.Execution, r.RegistryRoute, key)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -164,7 +166,7 @@ func TestProxyUpgradeHistory(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	index.Target.Proxy, err = r.proof(ctx, el, old.Hash(), checkpoint.AcceptedProofSlots(record.H))
+	index.Target.Proxy, err = r.Proof(ctx, el, old.Hash(), checkpoint.AcceptedProofSlots(record.H))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -173,18 +175,18 @@ func TestProxyUpgradeHistory(t *testing.T) {
 	if err := changed.CheckID(r.AcceptedRoute, first.AcceptedID); err == nil {
 		t.Fatal("accepted substituted proof configuration")
 	}
-	for name, change := range map[string]func(*route){
-		"settlement address": func(v *route) { v.Address = r.Registry },
-		"settlement code":    func(v *route) { v.ProxyCodeHash[0] ^= 1 },
-		"network":            func(v *route) { v.Network[0] ^= 1 },
-		"instance":           func(v *route) { v.Instance[0] ^= 1 },
-		"registry address":   func(v *route) { v.Registry = r.Address },
-		"registry code":      func(v *route) { v.RegistryCodeHash[0] ^= 1 },
-		"history instance":   func(v *route) { v.HistoryInstance[0] ^= 1 },
+	for name, change := range map[string]func(*publication.Route){
+		"settlement address": func(v *publication.Route) { v.Address = r.Registry },
+		"settlement code":    func(v *publication.Route) { v.ProxyCodeHash[0] ^= 1 },
+		"network":            func(v *publication.Route) { v.Network[0] ^= 1 },
+		"instance":           func(v *publication.Route) { v.Instance[0] ^= 1 },
+		"registry address":   func(v *publication.Route) { v.Registry = r.Address },
+		"registry code":      func(v *publication.Route) { v.RegistryCodeHash[0] ^= 1 },
+		"history instance":   func(v *publication.Route) { v.HistoryInstance[0] ^= 1 },
 	} {
 		bad := r
 		change(&bad)
-		if _, _, err := index.verify(auth, bad); err == nil {
+		if _, _, err := index.VerifyTarget(auth, bad); err == nil {
 			t.Fatal("accepted wrong", name)
 		}
 	}

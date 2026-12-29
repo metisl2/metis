@@ -19,16 +19,31 @@ thread_local! {
     pub(super) static ACTIVE: Cell<Option<&'static fixture::Release>> = const { Cell::new(None) };
 }
 
+fn check_release_removed(release: &fixture::Release) {
+    // Synthetic rules can remain available without a network activation.
+    assert_eq!(
+        Schedule::for_instance(release.instance).version_at(u64::MAX),
+        ProtocolVersion::V1
+    );
+    for rule in &release.rules {
+        assert_eq!(
+            rule.protocol_version.rules().is_ok(),
+            cfg!(metis_test_versions)
+        );
+    }
+}
+
 #[test]
 fn installed_schedule_history() -> Result<()> {
     static RELEASE: LazyLock<fixture::Release> = LazyLock::new(|| fixture::load().unwrap());
     let release = &*RELEASE;
     let instance = release.instance.0;
     let mut parent = ReplayRecord::decode_canonical(&bytes(&release.steps[0]["Record"])?)?
-        .replay
+        .native()
         .body
         .context
-        .parent;
+        .parent
+        .clone();
     let genesis_time = parent.time;
     let mut parent_time = genesis_time;
 
@@ -55,9 +70,13 @@ fn installed_schedule_history() -> Result<()> {
             })
         };
         if parent.h == 1 {
-            // The release without V2 must stop on the new signed record.
+            // Without the network activation, even a client that implements
+            // V2 must reject the new signed record.
             assert!(verify(&record, &parent).is_err());
-            assert!(release.schedule.rules_at(header.timestamp).is_err());
+            assert_eq!(
+                release.schedule.rules_at(header.timestamp).is_ok(),
+                cfg!(metis_test_versions)
+            );
             ACTIVE.set(Some(release));
         }
         assert_eq!(record.body.context.protocol_version, version);
@@ -65,7 +84,7 @@ fn installed_schedule_history() -> Result<()> {
         verify(&record, &parent)?;
         // Verify the guest role relation under the frozen prefix, while
         // the signed client above uses the registered release.
-        record.replay_inputs().authenticate_roles(
+        record.native().authenticate_roles(
             &parent,
             ReplayIdentity {
                 schedule,
@@ -134,7 +153,7 @@ fn installed_schedule_history() -> Result<()> {
         record.signatures[1][0] ^= 1;
         version.rules()?;
         let effects = native.apply(
-            &record.replay_inputs(),
+            record.native(),
             Some(&record.key_reveal_witnesses),
             &[],
             crate::addresses::L2_REQUEST_HUB.into_array(),
@@ -155,7 +174,7 @@ fn installed_schedule_history() -> Result<()> {
         parent_time = header.timestamp;
     }
     ACTIVE.set(None);
-    assert!(release.rules[0].protocol_version.rules().is_err());
+    check_release_removed(release);
     Ok(())
 }
 
@@ -165,10 +184,11 @@ fn predeploy_fork_history() -> Result<()> {
         LazyLock::new(|| fixture::predeploy_fork().unwrap().0);
     let release = &*RELEASE;
     let mut parent = ReplayRecord::decode_canonical(&bytes(&release.steps[0]["Record"])?)?
-        .replay
+        .native()
         .body
         .context
-        .parent;
+        .parent
+        .clone();
     let genesis_time = parent.time;
     let mut el_time = genesis_time;
     ACTIVE.set(Some(release));
@@ -208,7 +228,7 @@ fn predeploy_fork_history() -> Result<()> {
                 NativeParent::open_sections(schedule, Hash(parent.consensus_root), sections)?;
             let bidder =
                 |bid: &crate::normal::Bid| native.bidder(bid, record.body.context.open_time);
-            let input = record.replay_inputs();
+            let input = record.native();
             if signed {
                 record.authenticate_result(
                     &parent,
@@ -236,7 +256,7 @@ fn predeploy_fork_history() -> Result<()> {
                 vec![]
             };
             let effects = native.apply(
-                &input,
+                input,
                 signed.then_some(&record.key_reveal_witnesses[..]),
                 &requests,
                 crate::addresses::L2_REQUEST_HUB.into_array(),
@@ -270,6 +290,6 @@ fn predeploy_fork_history() -> Result<()> {
         el_time = header.timestamp;
     }
     ACTIVE.set(None);
-    assert!(ProtocolVersion(2).rules().is_err() && ProtocolVersion(3).rules().is_err());
+    check_release_removed(release);
     Ok(())
 }

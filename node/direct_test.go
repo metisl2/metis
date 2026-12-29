@@ -785,7 +785,7 @@ func TestSealedNoRevealMissingNoticeSignature(t *testing.T) {
 			}
 			v = validatorSigner(t, dir, 1)
 			v.OnSigningStage = func(p protocol.SigningPurpose, stage string) { t.Errorf("unexpected %s %s", p, stage) }
-			if sig, err := v.SignResult(t.Context(), &sealed.Record, 1); !errors.Is(err, storage.ErrConflictingSigningIntent) || len(sig) != 0 {
+			if sig, err := v.SignResult(t.Context(), protocol.SnapshotSignedRecord(&sealed.Record), 1); !errors.Is(err, storage.ErrConflictingSigningIntent) || len(sig) != 0 {
 				t.Fatal("signer reused a Result with missing or corrupt Notice", err)
 			}
 			result, err := n.ProduceBlock(t.Context(), &clock, v, Production{})
@@ -851,7 +851,7 @@ func TestInstalledNoRevealMissingNoticeSignature(t *testing.T) {
 				if err != nil || r.Header.Kind != uint8(protocol.NoReveal) || r.Decision.DecisionWindowStart <= r.Selection.RevealDeadline {
 					t.Fatal("wrong recovery Result", err)
 				}
-				if err := v.CheckInstalledDecision(r); err != nil {
+				if err := checkInstalledDecision(v, r); err != nil {
 					t.Fatal("intact decision", err)
 				}
 				if phase == "pending" {
@@ -891,7 +891,7 @@ func TestInstalledNoRevealMissingNoticeSignature(t *testing.T) {
 				}
 				v = validatorSigner(t, dir, 1)
 				if phase == "pending" {
-					err = v.CheckInstalledDecision(r)
+					err = checkInstalledDecision(v, r)
 				} else {
 					err = n.CheckSigningHistory(v)
 				}

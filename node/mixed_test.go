@@ -40,6 +40,34 @@ func openReadOnlyExecution(t *testing.T, dir string, img *genesis.Image) *Node {
 	return n
 }
 
+// groupedTransactions uses the same four independently priced transactions as
+// the capacity workload, with deterministic incompressible calldata for Zstd.
+func groupedTransactions(t *testing.T, n *Node, s *rolesigner.Signer, nonce uint64, size int) [][]byte {
+	t.Helper()
+	rng := rand.NewChaCha8([32]byte{42, byte(n.head.H)})
+	to := common.Address{0x42}
+	rules := n.config.Rules(new(big.Int).SetUint64(n.head.E+1), true, n.head.Time+1)
+	var txs [][]byte
+	for j := range uint64(4) {
+		data := make([]byte, size/4)
+		_, _ = rng.Read(data)
+		gas, err := core.FloorDataGas(rules, fixtureAddress(s), &to, common.U2560, data, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tx, err := types.SignNewTx(fixtureFor(s).key, types.LatestSigner(n.config), &types.DynamicFeeTx{ChainID: n.config.ChainID, Nonce: nonce + j, Gas: gas, GasFeeCap: big.NewInt(2000000000), GasTipCap: big.NewInt(1), To: &to, Data: data})
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, err := tx.MarshalBinary()
+		if err != nil {
+			t.Fatal(err)
+		}
+		txs = append(txs, raw)
+	}
+	return txs
+}
+
 func TestMixedHistory(t *testing.T) {
 	t.Parallel()
 
@@ -111,6 +139,9 @@ func TestMixedHistory(t *testing.T) {
 		input := protocol.Quote{BidGwei: amount}
 		if feeHistory && (n.head.H == 0 || n.head.H == 3) {
 			input.Transactions = [][]byte{originReader(t, n, s2, n.head.E)}
+			if n.head.H == 3 && os.Getenv("METIS_INDEXED_HISTORY") != "" {
+				input.Transactions = append(input.Transactions, groupedTransactions(t, n, s2, n.head.E+1, 840000)...)
+			}
 		}
 		return consensus.Offer{Index: i, Signer: s, Input: input}
 	}
@@ -182,7 +213,15 @@ func TestMixedHistory(t *testing.T) {
 			advanced := *r
 			advanced.Header.ExecutionHash[0] ^= 1
 			advanced.Signature = auctionTestSignature(t, val, protocol.ResultSigning, &advanced.Header)
-			if _, err := replica.verifyAuctionWitness(t.Context(), &advanced, w, nil, nil); err == nil || err.Error() != "result header differs from replay" {
+			wire, err := advanced.MarshalSSZ()
+			if err != nil {
+				t.Fatal(err)
+			}
+			material, err := protocol.DecodeSignedRecord(wire)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := replica.verifyAuctionWitness(t.Context(), &material, w, nil, nil); err == nil || err.Error() != "result header differs from replay" {
 				t.Fatalf("signed NO_REVEAL with changed execution anchor: %v", err)
 			}
 		case protocol.InvalidPayload:
@@ -318,10 +357,6 @@ func TestMixedHistory(t *testing.T) {
 			const quote = 15
 			if malformed {
 				raw = bytes.Repeat([]byte{0xff}, protocol.MinCandidateBytes)
-				if os.Getenv("METIS_INDEXED_HISTORY") != "" {
-					// Preserve the malformed offset but force multiple groups after compression.
-					_, _ = rand.NewChaCha8([32]byte{42}).Read(raw[32:])
-				}
 			} else {
 				// At 64 gas per calldata byte the block gas ceiling binds before
 				// the SSZ ceiling. Fill four ordinary transactions up to that floor.
@@ -339,6 +374,9 @@ func TestMixedHistory(t *testing.T) {
 				var readerNonces uint64
 				if feeHistory {
 					readerNonces = n.head.E
+					if os.Getenv("METIS_INDEXED_HISTORY") != "" {
+						readerNonces += 4
+					}
 				}
 				for nonce := range uint64(txCount) {
 					tx, err := types.SignNewTx(fixtureFor(s2).key, types.LatestSigner(n.config), &types.DynamicFeeTx{ChainID: n.config.ChainID, Nonce: nonce + readerNonces, GasTipCap: big.NewInt(1), GasFeeCap: big.NewInt(2000000000), Gas: budget, To: &recipient, Data: data})
@@ -454,7 +492,7 @@ func checkRecoveredAbsence(t *testing.T, replica *Node, r *protocol.Record) {
 			t.Fatalf("absence at %d: got %v, want %s", tc.at, err, tc.want)
 		}
 	}
-	inputs, err := r.ReplayInputs()
+	inputs, err := r.NativeReplay()
 	if err != nil {
 		t.Fatal(err)
 	}

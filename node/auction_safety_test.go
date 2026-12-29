@@ -464,6 +464,115 @@ func TestSignedHistoryHalt(t *testing.T) {
 	if err = n.Import(t.Context(), a); err != nil {
 		t.Fatal("unauthenticated conflict blocked history", err)
 	}
+	first, err := protocol.DecodeRecord(a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	published, err := first.PublicReplay()
+	if err != nil {
+		t.Fatal(err)
+	}
+	mismatch, err := protocol.DecodeRecord(b)
+	if err != nil || len(mismatch.OriginalInput) == 0 {
+		t.Fatal("missing delivery", err)
+	}
+	mismatch.OriginalInput[0] ^= 1
+	raw, err := mismatch.MarshalSSZ()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = protocol.DecodeRecord(raw); err != nil {
+		t.Fatal("structural decode", err)
+	}
+	mismatch.Signature[0] ^= 1
+	bad, err := mismatch.MarshalSSZ()
+	if err != nil {
+		t.Fatal(err)
+	}
+	bundle := func(dst *Node, raw []byte) error {
+		_, err := dst.ReplayBundle(t.Context(), storage.ReplayBundle{Record: raw}, nil, nil)
+		return err
+	}
+	for _, tc := range []struct {
+		name   string
+		replay func(*Node, []byte) error
+	}{
+		{"installed", func(dst *Node, raw []byte) error { return dst.Import(t.Context(), raw) }},
+		{"damaged sidecar", bundle},
+		{"pending", bundle},
+		{"observed bundle", bundle},
+		{"observed signed", func(dst *Node, raw []byte) error {
+			_, err := dst.ReplaySigned(t.Context(), storage.SignedReplay{Record: raw, Source: []byte{1}}, nil, nil, nil, nil)
+			return err
+		}},
+		{"observed published", func(dst *Node, raw []byte) error {
+			return dst.ImportPublishedRecord(t.Context(), raw, published, func() (*l1source.History, error) {
+				return nil, errors.New("unexpected History read")
+			})
+		}},
+	} {
+		t.Run("conflict before delivery validation/"+tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			dst := installed(t, dir, img)
+			defer func() { _ = dst.Close() }()
+			want := first.Open.Parent
+			var sidecar []byte
+			switch tc.name {
+			case "installed", "damaged sidecar":
+				if err := dst.Import(t.Context(), a); err != nil {
+					t.Fatal(err)
+				}
+				want = n.Head()
+				if tc.name == "damaged sidecar" {
+					key := storage.SignatureSidecarKey(want.H)
+					saved, err := dst.cl.Get(key)
+					if err != nil {
+						t.Fatal(err)
+					}
+					sidecar = saved
+					if err := dst.cl.Put(key, []byte{1}); err != nil {
+						t.Fatal(err)
+					}
+				}
+			case "pending":
+				if err := dst.prepareRecord(a, first.Open.PublicationPlan, n.Head().ExecutionRoot); err != nil {
+					t.Fatal(err)
+				}
+			default:
+				if err := dst.ObserveNextHeader(protocol.SignedHeader{Header: first.Header, Signature: first.Signature}, nil); err != nil {
+					t.Fatal(err)
+				}
+				_, err := dst.ReplaySigned(t.Context(), storage.SignedReplay{Record: raw}, func(protocol.ResultHeader) bool { return false }, nil, nil, nil)
+				if !errors.Is(err, ErrInvalidSignedReplay) || dst.Halted() {
+					t.Fatal("unrequested conflict", err)
+				}
+			}
+			if err := tc.replay(dst, bad); !errors.Is(err, consensus.ErrInvalidSignedHeader) || dst.Halted() {
+				t.Fatal("unauthenticated conflict", err)
+			}
+			if err := tc.replay(dst, raw); !errors.Is(err, consensus.ErrSafetyHalt) {
+				t.Fatal("lost authenticated header", err)
+			}
+			if sidecar != nil {
+				// Restore the local witness required by the independent restart check.
+				if err := dst.cl.Put(storage.SignatureSidecarKey(want.H), sidecar); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := dst.Close(); err != nil {
+				t.Fatal(err)
+			}
+			reopened, err := OpenNode(dir, img)
+			if err != nil {
+				t.Fatal(err)
+			}
+			dst = reopened
+			saved, err := storage.ReadConflictEvidence(dst.cl)
+			if err != nil || !dst.Halted() || dst.Head() != want || !bytes.Equal(saved, raw) {
+				t.Fatal("lost evidence or changed installed head on restart", err)
+			}
+		})
+	}
 	// A distinct parent still shares the same network and height responsibility.
 	r.Header.ParentID[0] ^= 1
 	d, err := protocol.SigningDigest(protocol.ResultSigning, &r.Header)
@@ -479,9 +588,20 @@ func TestSignedHistoryHalt(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if _, err := protocol.DecodeRecord(b); err != nil {
+		t.Fatal("conflict must remain structurally decodable", err)
+	}
+	checkEvidence := func() {
+		t.Helper()
+		data, err := storage.ReadConflictEvidence(n.cl)
+		if err != nil || !bytes.Equal(data, b) || !n.Halted() {
+			t.Fatal("lost conflicting delivery", err)
+		}
+	}
 	if err = n.Import(t.Context(), b); !errors.Is(err, consensus.ErrSafetyHalt) {
 		t.Fatal("missing authenticated conflict", err)
 	}
+	checkEvidence()
 	parent := n.Head()
 	if err = n.Close(); err != nil {
 		t.Fatal(err)
@@ -490,6 +610,7 @@ func TestSignedHistoryHalt(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	checkEvidence()
 	if n.Head() != parent {
 		t.Fatal("halt replaced published head")
 	}
@@ -946,7 +1067,7 @@ func TestProductionSigningRecovery(t *testing.T) {
 			if tc.cause == nil {
 				round := n.auction()
 				round.PublicKey = func(protocol.KeyRecord) ([]byte, error) { return nil, protocol.ErrPublicKeyUnavailable }
-				if raw, err := round.RecoverResult(t.Context(), v); !errors.Is(err, protocol.ErrPublicKeyUnavailable) || errors.Is(err, storage.ErrConflictingSigningIntent) || len(raw) != 0 {
+				if raw, err := round.RecoverResult(t.Context(), v); !errors.Is(err, protocol.ErrPublicKeyUnavailable) || errors.Is(err, storage.ErrConflictingSigningIntent) || raw != nil {
 					t.Fatal("temporary key lookup failure classified as a conflict", err)
 				}
 				unavailable := errors.New("signing guard read unavailable")
@@ -998,7 +1119,7 @@ func TestProductionSigningRecovery(t *testing.T) {
 				if tc.name == "malformed materials" {
 					materials = []byte{1}
 				} else {
-					var saved rolesigner.ResultMaterials
+					var saved protocol.ResultMaterials
 					if err := protocol.UnmarshalSSZ(&saved, materials); err != nil {
 						t.Fatal(err)
 					}
@@ -1138,14 +1259,24 @@ func TestResultWitnessRecovery(t *testing.T) {
 			if restored, err := f.n.ProduceBlock(t.Context(), &f.clock, v, Production{}); err != nil || !bytes.Equal(restored, raw) {
 				t.Fatal("valid recovery failed", err)
 			}
-			if err := v.CheckInstalledDecision(r); err != nil {
+			if err := checkInstalledDecision(v, r); err != nil {
 				t.Fatal("valid Result history rejected", err)
 			}
 			if err := v.Close(); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := f.n.round().Verify(t.Context(), r); err != nil {
+			verified, err := f.n.round().Verify(t.Context(), r)
+			if err != nil || !verified.Replay.Matches(r) {
 				t.Fatal("valid Result failed verification", err)
+			}
+			stored, err := f.n.round().VerifyStored(t.Context(), r, verified.Replay)
+			if err != nil || stored.Head != verified.Head {
+				t.Fatal("stored replay changed successor", err)
+			}
+			other := *r
+			other.OriginalInput = append(bytes.Clone(r.OriginalInput), 0)
+			if _, err := f.n.round().VerifyStored(t.Context(), &other, verified.Replay); err == nil || !strings.Contains(err.Error(), "differs from stored replay") {
+				t.Fatal("stored replay must match the exact delivery", err)
 			}
 			if invalidProof && r.Decision.Predicate != consensus.InvalidKeyReveal {
 				t.Fatal("expected KeyReveal penalty")
@@ -1168,6 +1299,9 @@ func TestResultWitnessRecovery(t *testing.T) {
 			if _, err := f.n.round().Verify(t.Context(), r); err == nil {
 				t.Fatal("verified inconsistent witnesses")
 			}
+			if _, err := f.n.round().VerifyStored(t.Context(), r, verified.Replay); err == nil {
+				t.Fatal("stored replay bypassed witness verification")
+			}
 			db, err := storage.OpenSignerJournal(dir)
 			if err != nil {
 				t.Fatal(err)
@@ -1182,7 +1316,7 @@ func TestResultWitnessRecovery(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			var saved rolesigner.ResultMaterials
+			var saved protocol.ResultMaterials
 			if err := protocol.UnmarshalSSZ(&saved, materials); err != nil {
 				t.Fatal(err)
 			}
@@ -1198,7 +1332,7 @@ func TestResultWitnessRecovery(t *testing.T) {
 			defer func() { _ = v.Close() }()
 			v.OnSigningStage = func(p protocol.SigningPurpose, stage string) { t.Errorf("unexpected %s %s", p, stage) }
 			r.Signature = nil
-			if sig, err := v.SignResult(t.Context(), r, saved.Recovery.RecoveryRound); !errors.Is(err, storage.ErrConflictingSigningIntent) || len(sig) != 0 {
+			if sig, err := v.SignResult(t.Context(), protocol.SnapshotSignedRecord(r), saved.Recovery.RecoveryRound); !errors.Is(err, storage.ErrConflictingSigningIntent) || len(sig) != 0 {
 				t.Fatal("signer returned a signature for inconsistent witnesses", err)
 			}
 			recovered, err := f.n.ProduceBlock(t.Context(), &f.clock, v, Production{})
@@ -1606,7 +1740,7 @@ func TestSealedResultRecoveryJournal(t *testing.T) {
 				if err != nil || r.Header != sealed.Record.Header {
 					t.Fatal("wrong recovered Result", err)
 				}
-				if err := v.CheckInstalledDecision(r); err != nil {
+				if err := checkInstalledDecision(v, r); err != nil {
 					t.Fatal(err)
 				}
 				return
@@ -1656,10 +1790,10 @@ func TestSealedResultRecoveryJournal(t *testing.T) {
 				t.Fatal(err)
 			}
 			v = validatorSigner(t, dir, 1)
-			if err := f.val.CheckInstalledDecision(&sealed.Record); err != nil {
+			if err := checkInstalledDecision(f.val, &sealed.Record); err != nil {
 				t.Fatal("unrelated journal rejected import", err)
 			}
-			if err := v.CheckInstalledDecision(&sealed.Record); !errors.Is(err, wantErr) {
+			if err := checkInstalledDecision(v, &sealed.Record); !errors.Is(err, wantErr) {
 				t.Error("accepted inconsistent local Result history", err)
 			}
 			v.OnSigningStage = func(p protocol.SigningPurpose, stage string) { t.Errorf("unexpected %s %s", p, stage) }
@@ -1708,7 +1842,7 @@ func TestSealedDeliveryCorruption(t *testing.T) {
 			if err != nil || sealed.Record.Header.Kind != uint8(protocol.Normal) {
 				t.Fatal("wrong Result", err)
 			}
-			if err := v.CheckInstalledDecision(&sealed.Record); err != nil {
+			if err := checkInstalledDecision(v, &sealed.Record); err != nil {
 				t.Fatal("intact receipt rejected", err)
 			}
 			if installed {
@@ -1784,7 +1918,7 @@ func TestSealedDeliveryCorruption(t *testing.T) {
 				t.Fatal(err)
 			}
 			v = validatorSigner(t, dir, 1)
-			if err := v.CheckInstalledDecision(&sealed.Record); !errors.Is(err, storage.ErrConflictingSigningIntent) {
+			if err := checkInstalledDecision(v, &sealed.Record); !errors.Is(err, storage.ErrConflictingSigningIntent) {
 				t.Error("incorrect receipt conflict classification", err)
 			}
 			v.OnSigningStage = func(p protocol.SigningPurpose, stage string) { t.Errorf("unexpected %s %s", p, stage) }
@@ -1801,11 +1935,16 @@ func TestSealedDeliveryCorruption(t *testing.T) {
 				}
 				// Isolate journal retirement from settlement verification.
 				a := rolesigner.SigningRetirement{NetworkInstanceID: sealed.Record.Open.NetworkInstanceID, KeyID: common.Hash(sealed.Record.Open.ValidatorKeyID), Through: h, LastBlockID: f.replica.Head().BlockID, AcceptedID: common.Hash{1}}
-				err := v.ReconcileBatch(1, a, f.replica.signingReplay, func(rolesigner.SigningRetirement) error { return nil }, true)
+				err := v.ReconcileBatch(1, a, f.replica.signingReplay, func(rolesigner.SigningRetirement) error { return nil }, func() error { return nil })
 				if !errors.Is(err, storage.ErrConflictingSigningIntent) || v.RetiredThrough() != 0 {
 					t.Error("retired inconsistent journal", err)
 				}
 			}
 		})
 	}
+}
+
+func checkInstalledDecision(s *rolesigner.Signer, r *protocol.Record) error {
+	_, err := s.CheckInstalledDecision(protocol.SnapshotSignedRecord(r))
+	return err
 }

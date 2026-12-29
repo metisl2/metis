@@ -112,26 +112,35 @@ func (n *Node) resumeProduction(ctx context.Context, validator *rolesigner.Signe
 		return nil, err
 	}
 	if raw != nil {
-		r, err := protocol.DecodeRecord(raw)
+		r, err := protocol.DecodeSignedRecord(raw)
 		if err != nil {
 			return nil, err
 		}
-		if err = validator.CheckInstalledDecision(r); err != nil {
+		if r, err = validator.CheckInstalledDecision(r); err != nil {
 			return nil, err
 		}
-		sealed, err := n.RecoverResult(ctx, validator)
+		sealed, err := n.recoverResult(ctx, validator)
 		if err != nil {
 			return nil, err
 		}
 		// The caller installs once. Preserve the exact bytes owned by the
 		// outstanding commit even for an equivalent signature representation.
-		if sealed != nil && !bytes.Equal(sealed, raw) {
-			signed, err := protocol.DecodeRecord(sealed)
+		if sealed != nil {
+			same, err := sealed.MatchesWire(raw)
 			if err != nil {
 				return nil, err
 			}
-			if err = n.checkConflict(raw, sealed, signed); err != nil {
-				return nil, err
+			if !same {
+				var conflict []byte
+				if r.Header() != sealed.Header() {
+					conflict, err = sealed.MarshalSSZ()
+					if err != nil {
+						return nil, err
+					}
+				}
+				if _, err = n.checkConflict(r, conflict, *sealed); err != nil {
+					return nil, err
+				}
 			}
 		}
 		return raw, nil
@@ -142,6 +151,14 @@ func (n *Node) resumeProduction(ctx context.Context, validator *rolesigner.Signe
 // RecoverResult resumes the frozen production intent for the next height, including its
 // original T_cons. It never consults a clock or substitutes fresh transaction bytes.
 func (n *Node) RecoverResult(ctx context.Context, s *rolesigner.Signer) ([]byte, error) {
+	m, err := n.recoverResult(ctx, s)
+	if err != nil || m == nil {
+		return nil, err
+	}
+	return m.MarshalSSZ()
+}
+
+func (n *Node) recoverResult(ctx context.Context, s *rolesigner.Signer) (*protocol.SignedRecord, error) {
 	if n.halted {
 		return nil, consensus.ErrSafetyHalt
 	}
@@ -159,18 +176,14 @@ func (n *Node) RecoverResult(ctx context.Context, s *rolesigner.Signer) ([]byte,
 			return nil, err
 		}
 	}
-	raw, err := n.auction().RecoverResult(ctx, s)
-	if err != nil || raw == nil {
-		return raw, err
-	}
-	result, err := protocol.DecodeRecord(raw)
-	if err != nil {
+	result, err := n.auction().RecoverResult(ctx, s)
+	if err != nil || result == nil {
 		return nil, err
 	}
-	if err = n.checkRetainedResult(result); err != nil {
+	if err = n.checkRetainedResult(*result); err != nil {
 		return nil, err
 	}
-	return raw, nil
+	return result, nil
 }
 
 func (n *Node) checkRecoveryDuties(s *rolesigner.Signer) error {
@@ -216,13 +229,13 @@ func (n *Node) checkRecoveryNotice(s *rolesigner.Signer, h uint64) error {
 		if header == nil {
 			return errors.New("signer has not reconciled the verified recovery Notice")
 		}
-		sealed, err := rolesigner.DecodeResultMaterials(header, materials)
+		sealed, _, err := rolesigner.OpenResultMaterials(header, materials)
 		if err != nil {
 			return err
 		}
 		// A Validator build never reserves a Notice. Its unsigned Result
 		// must wait for reconciliation with the observed auction.
-		if sealed.Record.Validator != nil {
+		if sealed.Native().Public().Body().IsValidator() {
 			return rolesigner.ErrUnsignedConflict
 		}
 	}
@@ -254,14 +267,14 @@ func checkObservedIntent[T any](s *rolesigner.Signer, height uint64, purpose pro
 // ImportLive additionally applies the receiver's PBTS window before first propagation.
 // Historical replay imports keep their original time and have no wall-clock dependency.
 func (n *Node) ImportLive(ctx context.Context, data []byte, received uint64) error {
-	r, err := protocol.DecodeRecord(data)
+	r, err := protocol.DecodeSignedRecord(data)
 	if err != nil {
 		return err
 	}
-	if err := consensus.CheckReceiptTime(r.Header.Time, received); err != nil {
+	if err := consensus.CheckReceiptTime(r.Header().Time, received); err != nil {
 		return err
 	}
-	return n.Import(ctx, data)
+	return n.importDecoded(ctx, data, r)
 }
 
 func (n *installer) round() consensus.Round {
@@ -276,13 +289,14 @@ func (n *workingState) round() consensus.Round {
 	}
 }
 
-func (n *Node) verify(ctx context.Context, r *protocol.Record) (transition, error) {
+func (n *Node) verify(ctx context.Context, m protocol.SignedRecord) (transition, protocol.SignedRecord, error) {
 	w := n.working()
-	result, err := w.verificationRound().Verify(ctx, r)
+	result, opened, err := w.verificationRound().VerifyMaterial(ctx, m)
 	if err != nil {
-		return transition{}, err
+		return transition{}, protocol.SignedRecord{}, err
 	}
-	return w.transitionFrom(r.BuildContext().PublicationPlan, result.Successor)
+	next, err := w.transitionFrom(m.BuildContext().PublicationPlan, result)
+	return next, opened, err
 }
 
 func (n *workingState) verificationRound() consensus.Round {
@@ -298,7 +312,7 @@ func (n *workingState) transitionFrom(plan common.Hash, result consensus.Success
 	if err != nil {
 		return transition{}, err
 	}
-	return transition{anchor, plan, result.Head, result.Native, result.Execution}, nil
+	return transition{anchor: anchor, root: plan, head: result.Head, native: result.Native, effect: result.Execution}, nil
 }
 
 func (n *Node) auction() *consensus.Auction {
@@ -369,29 +383,12 @@ func (n *Node) RaisePoolBid(ctx context.Context, clock consensus.Clock, s *roles
 			return zero, errors.New("superseded bid")
 		}
 	}
-	body, raw, err := s.Intent(o.Open.Height, protocol.BidSigning, o.Open.Attempt, prior.Bid.Amount)
+	winner, err := a.RepriceBid(ctx, clock, s, o, prior, amount)
 	if err != nil {
 		return zero, err
 	}
-	var saved protocol.Bid
-	if protocol.UnmarshalSSZ(&saved, body) != nil || saved != prior.Bid {
-		return zero, errors.New("missing prior bid intent")
-	}
-	delivery, err := protocol.DecodeCandidateDelivery(raw, prior.Descriptor)
-	if err != nil {
-		return zero, err
-	}
-	var input protocol.CandidateInput
-	if err = protocol.UnmarshalSSZ(&input, delivery.OriginalInput); err != nil {
-		return zero, err
-	}
-	quote := protocol.Quote{BidGwei: amount, CandidateInput: input}
-	r := protocol.AuctionRecord{Open: o.Open, OpenSignature: o.Signature}
-	if err = a.SignBid(ctx, clock, s, &r, index, quote, delivery.KeyRevealWitnesses...); err != nil {
-		return zero, err
-	}
-	telemetry.Log(ctx, slog.LevelInfo, "signed bid update", "height", o.Open.Height, "attempt", o.Open.Attempt, "bid_balance_gwei", n.native.Members[index].BidBalanceGwei, "bid_reserve_gwei", prices.BidReserveGwei, "bid_limit_gwei", limit, "bid_gwei", r.Winner.Bid.Amount)
-	return r.Winner, nil
+	telemetry.Log(ctx, slog.LevelInfo, "signed bid update", "height", o.Open.Height, "attempt", o.Open.Attempt, "bid_balance_gwei", n.native.Members[index].BidBalanceGwei, "bid_reserve_gwei", prices.BidReserveGwei, "bid_limit_gwei", limit, "bid_gwei", winner.Bid.Amount)
+	return winner, nil
 }
 
 func (n *Node) SelectedInput(s *rolesigner.Signer, r *protocol.AuctionRecord, plan []byte, index uint64) ([]byte, error) {

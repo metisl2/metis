@@ -122,9 +122,21 @@ func (round Round) VerifyWitness(ctx context.Context, r *protocol.Record, encode
 	})
 }
 
+// VerifyMaterialWitness keeps the candidate separate from the witness
+// result. Only the layout is shared with a later local verification.
+func (round Round) VerifyMaterialWitness(ctx context.Context, m protocol.SignedRecord, encoded []byte, headers func(ethdb.Database) core.ChainContext) (WitnessResult, protocol.SignedRecord, error) {
+	var opened protocol.SignedRecord
+	result, err := round.withWitness(encoded, headers, func(isolated Round) (Successor, error) {
+		next, verified, err := isolated.VerifyMaterial(ctx, m)
+		opened = verified
+		return next, err
+	})
+	return result, opened, err
+}
+
 // ReplayProofWitness derives the conditional successor in an isolated state.
 // Publication requires independently closing the entire signature journal.
-func (round Round) ReplayProofWitness(ctx context.Context, r *protocol.ReplayRecord, encoded []byte, headers func(ethdb.Database) core.ChainContext) (WitnessResult, error) {
+func (round Round) ReplayProofWitness(ctx context.Context, r *protocol.NativeReplay, encoded []byte, headers func(ethdb.Database) core.ChainContext) (WitnessResult, error) {
 	return round.withWitness(encoded, headers, func(isolated Round) (Successor, error) {
 		return isolated.ReplayConditional(ctx, r)
 	})

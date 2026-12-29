@@ -104,10 +104,11 @@ fn history(data: Value, rules: Vec<ProtocolRules>) -> Result<Release> {
     let genesis: Value = serde_json::from_str(include_str!("../../spec/genesis/manifest.json"))?;
     let steps = data["Steps"].as_array().unwrap().clone();
     let parent = ReplayRecord::decode_canonical(&bytes(&steps[0]["Record"])?)?
-        .replay
+        .native()
         .body
         .context
-        .parent;
+        .parent
+        .clone();
     let approved: Value =
         serde_json::from_str(include_str!("../../spec/genesis/commitments.json"))?;
     for (name, root) in [

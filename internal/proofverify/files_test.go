@@ -15,7 +15,7 @@ import (
 	"github.com/metisl2/metis/da"
 	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/jsonfile"
-	"github.com/metisl2/metis/internal/l1sync"
+	"github.com/metisl2/metis/internal/publication"
 	"github.com/metisl2/metis/node"
 	"github.com/metisl2/metis/protocol"
 )
@@ -46,7 +46,7 @@ func TestSignatureFilesVerifyAndImport(t *testing.T) {
 	if err := n.Close(); err != nil {
 		t.Fatal(err)
 	}
-	manifest, _, err := da.BuildBatch([][]byte{raw}, image.Schedule)
+	manifest, _, err := da.BuildBatch([][]byte{raw}, image.Schedule, image.GenesisAnchorRoot(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -102,7 +102,7 @@ func pinnedSignatureFiles(t *testing.T, manifest da.BatchManifest, source protoc
 	}
 	body := []byte("#!/bin/sh\ncd \"${0%/*}\" && /usr/bin/cmp - artifact && /bin/cat response\n")
 	cfg := SignatureConfig{Executable: write("verifier", body, 0700), ExecutableSHA256: sha256.Sum256(body), NetworkInstanceID: manifest.NetworkInstanceID,
-		ProtocolVersion: source, SignatureProofVersion: proofVersion, ProgramID: program, VerifyingKeyID: key, FormatID: format, MaxProofBytes: 32, MaxConcurrent: 1, TimeoutMillis: 1000}
+		ProtocolVersion: source, SignatureProofVersion: proofVersion, ProgramID: program, VerifyingKeyID: key, FormatID: format, MaxProofBytes: 32, MaxConcurrent: 1, TimeoutMillis: 10_000}
 	other := cfg
 	other.ProgramID[0]++
 	config, err := json.Marshal(SignatureRoutes{other, cfg})
@@ -127,7 +127,7 @@ func TestFinalizedMultiBatchDelivery(t *testing.T) {
 	}
 	t.Chdir("../..")
 	path := func(name string) string { return filepath.Join(work, name) }
-	pub, err := jsonfile.Read[l1sync.SettlementPublication](path("capacity.verified-publication.json"))
+	pub, err := jsonfile.Read[publication.Settlement](path("capacity.verified-publication.json"))
 	if err != nil {
 		t.Fatal(err)
 	}

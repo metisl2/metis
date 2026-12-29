@@ -1,4 +1,5 @@
 // Deploy the publication route on the isolated, funded Gloas development chain.
+import { developmentL1 } from "../l1/development.mjs";
 import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { deployLocal } from "../deployment/l1.mjs";
@@ -7,27 +8,14 @@ import { genesisConfig } from "../deployment/genesis.mjs";
 import { parseProtocolJSON, stringifyProtocolJSON } from "./protocol-json.mjs";
 import { existsSync, mkdtempSync, renameSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import {
-  bytesToHex,
-  createPublicClient,
-  defineChain,
-  parseEther,
-  http,
-  keccak256,
-  stringToHex,
-} from "viem";
+import { bytesToHex, createPublicClient, parseEther, http, keccak256, stringToHex } from "viem";
 const [work, manifestPath = join(work, "source/manifest.json")] = process.argv.slice(2);
 const json = (p) => JSON.parse(readFileSync(p));
 const sources = json(join(work, "sources.json"));
 const { bn1, el0, el1 } = sources;
 const manifest = parseProtocolJSON(readFileSync(manifestPath));
 const network = manifest.Instance;
-const chain = defineChain({
-  id: 754157,
-  name: "Replay DA local Gloas",
-  nativeCurrency: { name: "ETH", symbol: "ETH", decimals: 18 },
-  rpcUrls: { default: { http: [el0] } },
-});
+const chain = developmentL1(el0);
 const reader = createPublicClient({ chain, transport: http(el0) });
 const genesisHash = (await reader.getBlock({ blockNumber: 0n })).hash;
 const dir = join(work, "settlement-deployment");
@@ -139,23 +127,40 @@ writeFileSync(
     CumulativeBudgetWei: parseEther("1"),
   }),
 );
+const identity = {
+  address,
+  genesisHash,
+  outboxDomain,
+  registry,
+  registryCodeHash: c.HistoryRegistry.codeHash,
+  historyInstance: config.historyInstance,
+  instance,
+  network,
+  proxyCodeHash,
+  fromBlock: blockNumber.toString(),
+};
 writeFileSync(
   join(work, "route.json"),
   stringifyProtocolJSON({
     execution: el1,
     beacon: bn1,
-    address,
-    genesisHash,
-    outboxDomain,
-    registry,
-    registryCodeHash: c.HistoryRegistry.codeHash,
+    ...identity,
     registrar: registrar.address,
     registrationBudgetWei: String(parseEther("1")),
     historyVersion: config.historyVersion,
-    historyInstance: config.historyInstance,
-    instance,
-    network,
-    proxyCodeHash,
-    fromBlock: blockNumber.toString(),
   }),
 );
+
+// Pin the development verifier independently of all subsequent publications.
+// Only explicitly tagged test binaries can read this deployment approval.
+const approval = stringifyProtocolJSON({
+  ProveInvalidPayload: true,
+  Route: identity,
+  ProtocolVersion: config.initialProtocolVersion,
+  HistoryVersion: config.historyVersion,
+  ProofConfigHash: plan.config.proofConfigHash,
+});
+const pin = join(work, "recovery-approval.json");
+if (existsSync(pin)) {
+  if (readFileSync(pin, "utf8") !== approval) throw Error("changed recovery approval");
+} else writeFileSync(pin, approval, { flag: "wx" });

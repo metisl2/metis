@@ -25,6 +25,7 @@ import (
 
 	"github.com/metisl2/metis/internal/dastore"
 	"github.com/metisl2/metis/internal/jsonfile"
+	"github.com/metisl2/metis/internal/replay/settled"
 	"github.com/metisl2/metis/l1source"
 	"github.com/metisl2/metis/protocol"
 )
@@ -128,14 +129,14 @@ func TestSafeDAReplayOnEthereum(t *testing.T) {
 		}
 	}
 
-	run := func(id common.Hash, config string) (string, error) {
+	run := func(id common.Hash, config, witnesses string) (string, error) {
 		var out bytes.Buffer
 		cmd := nodeCommand()
 		cmd.SilenceUsage = true
 		cmd.SetOut(&out)
 		cmd.SetErr(io.Discard)
 		cmd.SetArgs([]string{"replay", "safe", "--network", filepath.Join(work, "source"), "--route", filepath.Join(work, "route.json"),
-			"--l1-references", referenceFile, "--history", history, "--archive-config", config,
+			"--l1-references", referenceFile, "--history", witnesses, "--archive-config", config,
 			"--through", new(big.Int).SetUint64(want.H).String(), "--accepted-id", id.Hex()})
 		if err := cmd.ExecuteContext(ctx); err != nil {
 			return out.String(), err
@@ -143,6 +144,29 @@ func TestSafeDAReplayOnEthereum(t *testing.T) {
 		return out.String(), nil
 	}
 
+	if os.Getenv("METIS_UNAPPROVED_SAFE") != "" {
+		for _, tc := range []struct {
+			dir string
+			h   uint64
+		}{{history, 3}, {t.TempDir(), 1}} {
+			for {
+				out, err := run(accepted.AcceptedID, archiveFile, tc.dir)
+				if errors.Is(err, l1source.ErrReferencePending) && ctx.Err() == nil {
+					time.Sleep(time.Second)
+					continue
+				}
+				gap, ok := errors.AsType[*settled.Gap](err)
+				if !ok || gap.Height != tc.h || out != "" || tc.h == 3 && !errors.Is(err, protocol.ErrMissingCandidate) {
+					t.Fatalf("unapproved Safe H%d: %s %v", tc.h, out, err)
+				}
+				break
+			}
+		}
+		if entries, err := os.ReadDir(scratch); err != nil || len(entries) != 0 {
+			t.Fatal("surviving Safe workspace", err)
+		}
+		return
+	}
 	// Wait for the real CL/EL Safe view to include the range and withdraw it
 	// during the first archive read. At this point the acceptance is nonfinal.
 	inject.Store(true)
@@ -155,7 +179,7 @@ func TestSafeDAReplayOnEthereum(t *testing.T) {
 		if finalized.Number.Cmp(inclusion.Number) >= 0 {
 			t.Fatalf("Accepted transaction finalized before the Safe-only replay check: %v", lastErr)
 		}
-		out, err := run(accepted.AcceptedID, archiveFile)
+		out, err := run(accepted.AcceptedID, archiveFile, history)
 		if reorg.Load() {
 			if !errors.Is(err, l1source.ErrReferencePending) || !strings.Contains(err.Error(), "common Ethereum Safe view changed") || out != "" {
 				t.Fatalf("withdrawn Safe view produced a result %q: %v", out, err)
@@ -178,9 +202,9 @@ func TestSafeDAReplayOnEthereum(t *testing.T) {
 	// finality update before the command can compare IDs. A pending reference
 	// proves neither the positive nor the negative case. Only retry an empty
 	// response under the same deadline, and never retry the injected reorg.
-	confirmed := func(id common.Hash, config string) (string, error) {
+	confirmed := func(id common.Hash, config, witnesses string) (string, error) {
 		for {
-			out, err := run(id, config)
+			out, err := run(id, config, witnesses)
 			if out != "" || !errors.Is(err, l1source.ErrReferencePending) {
 				return out, err
 			}
@@ -191,18 +215,20 @@ func TestSafeDAReplayOnEthereum(t *testing.T) {
 			}
 		}
 	}
-	// The three checks have independent commands and scratch directories.
+	// The checks have independent commands and scratch directories.
 	// Start all of them after the injected withdrawal is cleared so neither
 	// full replay consumes the other checks' window for a usable reference.
 	type response struct {
 		out string
 		err error
 	}
-	var archived, beacon, wrong response
+	var archived, beacon, wrong, missing response
+	empty := t.TempDir()
 	var checks sync.WaitGroup
-	checks.Go(func() { archived.out, archived.err = confirmed(accepted.AcceptedID, archiveFile) })
-	checks.Go(func() { beacon.out, beacon.err = confirmed(accepted.AcceptedID, "") })
-	checks.Go(func() { wrong.out, wrong.err = confirmed(common.Hash{42}, archiveFile) })
+	checks.Go(func() { archived.out, archived.err = confirmed(accepted.AcceptedID, archiveFile, history) })
+	checks.Go(func() { beacon.out, beacon.err = confirmed(accepted.AcceptedID, "", history) })
+	checks.Go(func() { wrong.out, wrong.err = confirmed(common.Hash{42}, archiveFile, history) })
+	checks.Go(func() { missing.out, missing.err = confirmed(accepted.AcceptedID, archiveFile, empty) })
 	checks.Wait()
 	out, err := archived.out, archived.err
 	type safeReplayResult struct {
@@ -224,6 +250,9 @@ func TestSafeDAReplayOnEthereum(t *testing.T) {
 	}
 	if out, err := wrong.out, wrong.err; err == nil || !strings.Contains(err.Error(), "different AcceptedID") || out != "" {
 		t.Fatalf("wrong AcceptedID produced a result %q: %v", out, err)
+	}
+	if gap, ok := errors.AsType[*settled.Gap](missing.err); !ok || gap.Height != 1 || gap.BlobIndex != nil || missing.out != "" {
+		t.Fatalf("expected missing native UPDATE at H1, got %q: %v", missing.out, missing.err)
 	}
 	if entries, err := os.ReadDir(scratch); err != nil || len(entries) != 0 {
 		t.Fatalf("temporary Safe replay state survived: %v, %v", entries, err)

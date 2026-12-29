@@ -1,14 +1,14 @@
 LINT := .local/bin/golangci-lint
 
-.PHONY: bootstrap bootstrap-go bootstrap-rust bootstrap-js bootstrap-contracts
+.PHONY: bootstrap bootstrap-go bootstrap-rust bootstrap-nextest bootstrap-js bootstrap-contracts
 .PHONY: build build-go build-rust contracts-build
 .PHONY: lint lint-go lint-rust lint-js lint-contracts
 .PHONY: test test-go test-rust test-js test-contracts test-bridge-browser
-.PHONY: check check-cli check-docker check-blob check-blob-go check-blob-rust check-blob-solidity check-replay
+.PHONY: check check-cli check-docker check-go-fixtures check-blob check-blob-go check-blob-rust check-blob-solidity check-replay
 .PHONY: metis-key-build metis-node-build devnet-fixture-build core-devnet-up core-devnet-down integration-check
 .PHONY: recovery-check check-operator-rotation check-network-isolation test-go-recovery-race
 
-bootstrap: bootstrap-rust bootstrap-js bootstrap-go bootstrap-contracts
+bootstrap: bootstrap-rust bootstrap-nextest bootstrap-js bootstrap-go bootstrap-contracts
 
 bootstrap-go:
 	GOBIN="$(CURDIR)/.local/bin" go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@latest
@@ -16,6 +16,9 @@ bootstrap-go:
 bootstrap-rust:
 	rustup update stable --no-self-update
 	cargo fetch --locked
+
+bootstrap-nextest:
+	cargo install --root "$(CURDIR)/.local" --locked --version '=0.9.154' cargo-nextest
 
 bootstrap-js:
 	pnpm install --frozen-lockfile
@@ -74,7 +77,10 @@ test-bridge-browser:
 test-contracts: contracts-build
 	forge test --root contracts
 
-check: build lint test check-blob check-replay check-cli
+check: build lint test check-go-fixtures check-blob check-replay check-cli
+
+check-go-fixtures:
+	bash tools/go-fixtures.sh
 
 check-cli: contracts-build build-go
 	node tools/cli/check.mjs
@@ -90,7 +96,7 @@ check-blob: check-blob-go check-blob-solidity check-blob-rust
 
 check-blob-go: contracts-build
 	go test -count=1 ./da
-	go test -count=1 ./node -run '^TestMaximumEvidenceRecord$$'
+	node tools/run-go-tests.mjs ./node TestMaximumEvidenceRecord
 
 check-blob-rust:
 	cargo test --locked -p metis-da-blob
@@ -98,15 +104,17 @@ check-blob-rust:
 check-blob-solidity: contracts-build
 	forge test --match-contract BatchManifestTest --root contracts
 
+check-replay: export PATH := $(CURDIR)/.local/bin:$(PATH)
 check-replay: contracts-build check-blob-go check-blob-rust
 	go test -count=1 ./tools/replay
+	bash tools/replay/admission.sh
 	bash tools/replay/archive.sh normal
 	bash tools/replay/archive.sh consensus
 	bash tools/replay/archive.sh source
 	bash tools/replay/archive.sh gloas
 	bash tools/replay/archive.sh distributed
 	bash tools/replay/archive.sh funds
-	go test -count=1 ./rpc -run '^TestArchivedWitnessRPC$$'
+	node tools/run-go-tests.mjs ./rpc TestArchivedWitnessRPC
 	bash tools/replay/queue.sh
 	bash tools/replay/minbond.sh
 

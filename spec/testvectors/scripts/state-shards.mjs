@@ -2,8 +2,10 @@
 // Their block IDs, replay and authentication folds come from the signed
 // recovery history. The anchors and backend-specific digests are test inputs.
 import assert from "node:assert/strict";
+import { writeFileSync } from "node:fs";
 import { encodeAbiParameters } from "viem";
 import { emit, keccak, readVector, uintLE } from "./reference.mjs";
+import { publicRecord, none, stream } from "./compact.mjs";
 
 const { values } = readVector("da/signature-public-values.json");
 const { Steps } = readVector("requests/TestMaximumRecoveryRecords.json");
@@ -38,7 +40,7 @@ function unsignedRecord(record) {
   const signatures = record.readUInt32LE(4);
   assert.equal(replay, 16);
   assert.equal(record.readUInt32LE(replay + 185), 193);
-  return record.subarray(replay, signatures);
+  return publicRecord(record.subarray(replay, signatures));
 }
 
 const parent = (step) => unsignedRecord(raw(step.Record)).subarray(57, 89);
@@ -50,7 +52,12 @@ const folds = [
 ];
 const replay = [hash(domain("METIS_REPLAY_INIT_V1"), network, be(1, 8), be(6, 8), blocks[0])];
 
-let encodedLength = 8; // Segment stream extent and empty public-key dictionary.
+const carrier = stream(Steps.map(({ Record }) => none([unsignedRecord(raw(Record))])));
+if (process.argv[2] === "--stream") {
+  writeFileSync(1, carrier);
+  process.exit(0);
+}
+const encodedLength = carrier.length;
 for (const [i, { Record, AuthStatementRoots: roots }] of Steps.entries()) {
   folds.push(hash(folds[i], be(i + 1, 8), Buffer.of(roots.length), ...roots.map(raw)));
   const record = unsignedRecord(raw(Record));
@@ -61,12 +68,11 @@ for (const [i, { Record, AuthStatementRoots: roots }] of Steps.entries()) {
     record,
   );
   replay.push(hash(domain("METIS_REPLAY_STEP_V1"), replay[i], recordHash));
-  encodedLength += 22 + 4 + record.length; // One NONE segment per record.
 }
 assert.equal(hex(folds[6]), values.AuthListCommitment);
 
 // OP v1.13.2 group encoding without headers and full KZG commitments give
-// this root for the 16 Blobs. TestStateShardConnection rebuilds it in Go.
+// this root for the 8 Blobs. TestStateShardConnection rebuilds it in Go.
 // The first and last execution times are LE64 in ResultHeader at [49,57).
 const time = (step) => be(unsignedRecord(raw(step.Record)).readBigUInt64LE(49), 8);
 const manifest = Buffer.concat([
@@ -82,7 +88,7 @@ const manifest = Buffer.concat([
   blocks[0],
   blocks[2],
   replay[6],
-  raw("0xf7d9364b6564ad1f050660505f2ef658a31228b4a67ec408c5336b9c070374c6"),
+  raw("0x1b6c85e4e23ca6c6f122178f93d5e221efdcc985eebb5130319af94554bc549f"),
 ]);
 assert.equal(manifest.length, 256);
 const batch = hash(

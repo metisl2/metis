@@ -49,6 +49,10 @@ var (
 	descBackgroundObjectBytes              = prometheus.NewDesc("metis_background_object_bytes", "Reserved background object bytes.", nil, nil)
 	descBackgroundObjectByteLimit          = prometheus.NewDesc("metis_background_object_byte_limit", "Maximum reserved background object bytes.", nil, nil)
 	descBackgroundRejectionsTotal          = prometheus.NewDesc("metis_background_rejections_total", "Background budget admission rejections.", nil, nil)
+	descHistoryPruned                      = prometheus.NewDesc("metis_history_pruned_through_height", "End height of the last processed Accepted range, including retained native history.", nil, nil)
+	descHistoryReleased                    = prometheus.NewDesc("metis_history_released_bytes_total", "Logical native L1 History witness bytes removed.", nil, nil)
+	descHistoryObjects                     = prometheus.NewDesc("metis_history_released_objects_total", "Distinct native L1 History witnesses removed.", nil, nil)
+	descHistoryDiskDelta                   = prometheus.NewDesc("metis_history_compaction_disk_delta_bytes", "Net change in CL database file bytes over the last L1 History compaction.", nil, nil)
 	descHistoryAvailableFromHeight         = prometheus.NewDesc("metis_history_available_from_height", "Available history lower bound in H for CL state and E otherwise.", []string{"dataset"}, nil)
 	descLogIndexAvailableToHeight          = prometheus.NewDesc("metis_log_index_available_to_height", "Highest indexed execution block.", nil, nil)
 	descSignaturePruned                    = prometheus.NewDesc("metis_signature_pruned_through_height", "End height of the last finalized settlement range whose signatures were fully pruned.", nil, nil)
@@ -136,6 +140,10 @@ func (c nodeCollector) Describe(ch chan<- *prometheus.Desc) {
 	ch <- descBackgroundRejectionsTotal
 	ch <- descHistoryAvailableFromHeight
 	ch <- descLogIndexAvailableToHeight
+	ch <- descHistoryPruned
+	ch <- descHistoryReleased
+	ch <- descHistoryObjects
+	ch <- descHistoryDiskDelta
 	ch <- descSignaturePruned
 	ch <- descSignatureReleased
 	ch <- descSignerRetired
@@ -157,6 +165,7 @@ func (c nodeCollector) Collect(ch chan<- prometheus.Metric) {
 	}
 	head, source, halted := view.Head(), view.SourceStatus(), view.Halted()
 	s.statusMu.RLock()
+	historyDelta := s.lastHistoryDiskDelta
 	delta, signerDelta := s.lastSignatureDiskDelta, s.lastSignerDiskDelta
 	state, ranges := s.progress.State, s.ranges
 	s.statusMu.RUnlock()
@@ -213,6 +222,12 @@ func (c nodeCollector) Collect(ch chan<- prometheus.Metric) {
 	if s.signer != nil {
 		ch <- prometheus.MustNewConstMetric(descSignerRetired, prometheus.GaugeValue, float64(s.signer.RetiredThrough()))
 		ch <- prometheus.MustNewConstMetric(descSignerDiskDelta, prometheus.GaugeValue, float64(signerDelta))
+	}
+	if p, err := view.HistoryProgress(); err == nil {
+		ch <- prometheus.MustNewConstMetric(descHistoryPruned, prometheus.GaugeValue, float64(p.Through))
+		ch <- prometheus.MustNewConstMetric(descHistoryReleased, prometheus.CounterValue, float64(p.Bytes))
+		ch <- prometheus.MustNewConstMetric(descHistoryObjects, prometheus.CounterValue, float64(p.Released))
+		ch <- prometheus.MustNewConstMetric(descHistoryDiskDelta, prometheus.GaugeValue, float64(historyDelta))
 	}
 	if progress, err := view.SignatureProgress(); err == nil {
 		ch <- prometheus.MustNewConstMetric(descSignaturePruned, prometheus.GaugeValue, float64(progress.Through))

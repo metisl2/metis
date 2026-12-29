@@ -2,6 +2,7 @@ package protocol_test
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -12,8 +13,42 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 
+	"github.com/metisl2/metis/internal/testda"
 	"github.com/metisl2/metis/protocol"
 )
+
+func TestReplayCandidateLimits(t *testing.T) {
+	raw, err := os.ReadFile("../spec/testvectors/normal.ssz")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := protocol.DecodeRecord(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		limit uint64
+		valid bool
+	}{{1048575, false}, {1048576, true}, {8388608, true}, {8388609, false}} {
+		t.Run(strconv.FormatUint(tc.limit, 10), func(t *testing.T) {
+			changed := *r
+			changed.Open.MaxCandidateBytes = tc.limit
+			testda.RecommitRecord(t, &changed)
+			// Extract the unsigned NORMAL container without invoking either constructor.
+			signed, err := changed.MarshalSSZ()
+			if err != nil {
+				t.Fatal(err)
+			}
+			offset := binary.LittleEndian.Uint32
+			wire := signed[offset(signed):offset(signed[4:])]
+			_, publicErr := protocol.DecodePublicReplay(wire)
+			_, nativeErr := protocol.DecodeNativeReplay(wire)
+			if (publicErr == nil) != tc.valid || (nativeErr == nil) != tc.valid {
+				t.Fatalf("public %v, native %v, want valid %t", publicErr, nativeErr, tc.valid)
+			}
+		})
+	}
+}
 
 func TestKeyRevealFaultEvidenceSchema(t *testing.T) {
 	raw, err := os.ReadFile("../spec/state/key-reveal.json")

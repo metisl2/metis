@@ -71,7 +71,7 @@ func TestPreparedBacklog(t *testing.T) {
 		if e != nil {
 			t.Fatal(e)
 		}
-		p, e := a.Collect(t.Context(), heads[i], da.SettlementTarget{}, v1Schedule, da.CollectionPolicy{Through: h, MaxWait: time.Minute, Compress: true}, func(context.Context, uint64) ([]byte, error) { return raw, nil })
+		p, e := a.Collect(t.Context(), heads[i], da.SettlementTarget{}, v1Schedule, da.CollectionPolicy{Opening: testda.PublishedOpening, Through: h, MaxWait: time.Minute, Compress: true}, func(context.Context, uint64) ([]byte, error) { return raw, nil })
 		if e != nil {
 			t.Fatal(i, e)
 		}

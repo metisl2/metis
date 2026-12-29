@@ -27,3 +27,5 @@ ethereum_ssz.workspace = true
 flate2.workspace = true
 tar.workspace = true
 metis-da-blob.workspace = true
+ml-dsa.workspace = true
+tree_hash.workspace = true

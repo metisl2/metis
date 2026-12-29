@@ -1,5 +1,9 @@
 # Project Collaboration Rules
 
+Metis is an Ethereum Layer 2 with native consensus, geth execution, blob data availability, L1 settlement, and a bidirectional bridge.
+
+Use local fixtures or isolated devnets with test accounts, keys, and assets for routine protocol tests. Limit live network checks to the targets and actions specified by the task.
+
 ## Documentation and Work Packages
 
 - Start work packages from the [development plan](docs/plans.md). Open the milestone task and confirm the work package and acceptance IDs. Follow the [status and evidence rules](docs/plans.md#task-status-and-acceptance-evidence) when recording results.

@@ -94,7 +94,7 @@ func validateConfigNulls(data []byte, prefix string, nullable []string) error {
 				return fmt.Errorf("%s%s cannot be null", prefix, name)
 			}
 		case '{':
-			if err := validateConfigNulls(raw, name+".", []string{"Witness", "CLState", "State", "Logs", "SignatureHistory", "SignatureArchives"}); err != nil {
+			if err := validateConfigNulls(raw, name+".", []string{"HistoryWitness", "Witness", "CLState", "State", "Logs", "SignatureHistory", "SignatureArchives"}); err != nil {
 				return err
 			}
 		case '[':

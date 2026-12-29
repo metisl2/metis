@@ -1,9 +1,7 @@
 package protocol
 
 import (
-	"bytes"
 	"errors"
-	"fmt"
 
 	"github.com/ethereum/go-ethereum/common"
 )
@@ -19,9 +17,30 @@ type KeyRevealAuthStatement struct {
 	Outcome       KeyRevealOutcome
 }
 
+func (s KeyRevealAuthStatement) Commitment() KeyRevealCommitment {
+	return KeyRevealCommitment{Sequence: s.Context.Entity, Algorithm: s.Algorithm, KeyID: s.Context.KeyID, PoPCommitment: s.PoPCommitment}
+}
+
+// MatchPreimages checks the original bytes needed for this particular
+// outcome. The verifier must independently establish the outcome itself.
+func (s KeyRevealAuthStatement) MatchPreimages(sidecar *KeyRevealSidecar) bool {
+	if sidecar == nil || sidecar.Reveal != s.Commitment() {
+		return false
+	}
+	network := NetworkInstanceID(s.Context.Instance)
+	switch s.Outcome {
+	case KeyRevealInvalidPublicKey:
+		return sidecar.matchesKey(network)
+	case KeyRevealValid, KeyRevealInvalidPoP:
+		return sidecar.MatchPreimages(network)
+	default:
+		return false
+	}
+}
+
 // CheckKeyRevealWitnessCount returns the obligations for a complete Record.
 // The caller still authenticates each witness against its obligation.
-func (r *ReplayRecord) CheckKeyRevealWitnessCount(count int) ([]KeyRevealAuthStatement, error) {
+func (r PublicReplay) CheckKeyRevealWitnessCount(count int) ([]KeyRevealAuthStatement, error) {
 	statements, err := r.KeyRevealAuthStatements()
 	if err != nil {
 		return nil, err
@@ -34,14 +53,13 @@ func (r *ReplayRecord) CheckKeyRevealWitnessCount(count int) ([]KeyRevealAuthSta
 
 // VerifyKeyRevealWitnesses authenticates a complete set of stored witnesses,
 // including the declared failure outcome for a penalized reveal.
-func (r *ReplayRecord) VerifyKeyRevealWitnesses(policy SignaturePolicy, network NetworkInstanceID, witnesses []KeyRevealSidecar) error {
+func (r PublicReplay) VerifyKeyRevealWitnesses(policy SignaturePolicy, network NetworkInstanceID, witnesses []KeyRevealSidecar) error {
 	pops, err := r.CheckKeyRevealWitnessCount(len(witnesses))
 	if err != nil {
 		return err
 	}
 	for i, pop := range pops {
-		ref := KeyRevealCommitment{Sequence: pop.Context.Entity, Algorithm: pop.Algorithm, KeyID: pop.Context.KeyID, PoPCommitment: pop.PoPCommitment}
-		outcome, err := policy.VerifyKeyRevealWitness(network, ref, pop.Context.Digest, &witnesses[i])
+		outcome, err := policy.VerifyKeyRevealWitness(network, pop.Commitment(), pop.Context.Digest, &witnesses[i])
 		if err != nil {
 			return err
 		}
@@ -55,64 +73,48 @@ func (r *ReplayRecord) VerifyKeyRevealWitnesses(policy SignaturePolicy, network 
 // KeyRevealAuthStatements derives the declared signature obligations. The State
 // relation must independently authenticate the request, candidate and first
 // fault against the parent. Only matching preimages can prove these outcomes.
-func (r *ReplayRecord) KeyRevealAuthStatements() ([]KeyRevealAuthStatement, error) {
-	decision := r.Decision()
-	payload, err := r.CheckPayload()
-	if err != nil {
-		return nil, err
-	}
-	switch {
-	case CommitResult(r.Header.Kind) == NoReveal && decision.Predicate == 0 && len(r.OriginalInput) == 0,
-		CommitResult(r.Header.Kind) == InvalidPayload && decision.Predicate == InvalidCandidateSSZPredicate:
+func (r PublicReplay) KeyRevealAuthStatements() ([]KeyRevealAuthStatement, error) {
+	switch r.Kind() {
+	case Normal, InvalidPayload:
+	case NoReveal:
 		return nil, nil
-	case CommitResult(r.Header.Kind) == Normal && decision.Predicate == 0,
-		CommitResult(r.Header.Kind) == InvalidPayload && decision.Predicate == InvalidTransactionCountPredicate,
-		CommitResult(r.Header.Kind) == InvalidPayload && (decision.Predicate == InvalidExecutionHashPredicate || decision.Predicate == InvalidExecutionBlockSizePredicate || decision.Predicate == InvalidKeyRevealPredicate):
 	default:
-		return nil, errors.New("result differs from key reveal authentication schema")
+		return nil, errProduction
 	}
-	var input CandidateInput
-	if err := UnmarshalSSZ(&input, r.OriginalInput); err != nil {
-		return nil, fmt.Errorf("key reveal authentication candidate: %w", err)
+	if v, ok := r.body.ValidatorBuild(); ok {
+		return r.revealStatements(v.Payload)
 	}
-	canonical, err := MarshalSSZ(&input)
-	if err != nil || !bytes.Equal(canonical, r.OriginalInput) {
-		return nil, errors.New("noncanonical key reveal authentication candidate")
-	}
+	a, _ := r.body.Auction()
+	return r.revealStatements(a.Winner.Bid.Payload)
+}
+
+func (r PublicReplay) revealStatements(payload Hash) ([]KeyRevealAuthStatement, error) {
+	decision := r.body.Decision()
 	fault, err := decision.KeyRevealFault()
 	if err != nil {
 		return nil, err
 	}
-	if decision.Predicate == InvalidTransactionCountPredicate {
-		return nil, nil
-	}
-	count := len(input.KeyReveals)
+	count := len(r.reveals)
 	faultOutcome := KeyRevealValid
 	if fault != nil {
-		if int(fault.Index) >= count {
-			return nil, ErrKeyRevealFaultLocator
-		}
-		count = int(fault.Index)
 		switch fault.Stage {
 		case KeyRevealFaultPublicKey:
 			faultOutcome = KeyRevealInvalidPublicKey
-			count++
 		case KeyRevealFaultPoP:
 			faultOutcome = KeyRevealInvalidPoP
-			count++
 		}
 	}
 	if count == 0 {
 		return nil, nil
 	}
-	o := r.BuildContext()
+	o := r.body.BuildContext()
 	context := AuthStatement{
 		Instance: o.NetworkInstanceID, Height: o.Height,
-		ParentID: o.Parent.BlockID, ParentRoot: o.Parent.ConsensusRoot, Attempt: r.Attempt(),
+		ParentID: o.Parent.BlockID, ParentRoot: o.Parent.ConsensusRoot, Attempt: r.body.Attempt(),
 		Purpose: KeyRevealPoPSigning, ObjectID: payload,
 	}
 	list := make([]KeyRevealAuthStatement, 0, count)
-	for i, entry := range input.KeyReveals[:count] {
+	for i, entry := range r.reveals {
 		outcome := KeyRevealValid
 		if i == count-1 {
 			outcome = faultOutcome

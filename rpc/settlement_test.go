@@ -17,7 +17,7 @@ import (
 	"github.com/ethereum/go-ethereum/rpc"
 
 	"github.com/metisl2/metis/internal/jsonfile"
-	"github.com/metisl2/metis/internal/l1sync"
+	"github.com/metisl2/metis/internal/publication"
 	"github.com/metisl2/metis/internal/testarchive"
 	"github.com/metisl2/metis/internal/testgenesis"
 	metisnode "github.com/metisl2/metis/node"
@@ -51,7 +51,7 @@ func TestRecoveredSettlementRPC(t *testing.T) {
 			t.Fatalf("recovered joint commit at %d differs: %+v, %v", h, got, err)
 		}
 	}
-	opened, err := jsonfile.Read[l1sync.SettlementPublication](filepath.Join(dir, "next.verified-publication.json"))
+	opened, err := jsonfile.Read[publication.Settlement](filepath.Join(dir, "next.verified-publication.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -84,20 +84,41 @@ func TestRecoveredSettlementRPC(t *testing.T) {
 	client := rpc.DialInProc(s)
 	defer client.Close()
 	for h := uint64(1); h <= replayed.H; h++ {
-		want, err := producer.Records().InstalledReplay(h)
+		want, err := producer.Records().InstalledNativeReplay(h)
 		if err != nil {
 			t.Fatal(err)
 		}
-		expected, err := protocol.MarshalSSZ(&want)
+		expected, err := want.MarshalSSZ()
 		if err != nil {
 			t.Fatal(err)
 		}
 		var got hexutil.Bytes
-		if err := client.CallContext(t.Context(), &got, "metis_getReplayRecord", hexutil.Uint64(h)); err != nil || !bytes.Equal(got, expected) {
+		local, err := n.Records().InstalledReplay(h)
+		if err != nil || !local.Public().Equal(want.Public()) {
+			t.Fatal("public projection", h, err)
+		}
+		err = client.CallContext(t.Context(), &got, "metis_getReplayRecord", hexutil.Uint64(h))
+		if want.Public().Kind() == protocol.InvalidPayload {
+			if _, ok := local.Native(); ok || err == nil || err.Error() != protocol.ErrMissingCandidate.Error() || len(got) > 0 {
+				t.Fatal("advertised unavailable native replay", h, err)
+			}
+		} else if err != nil || !bytes.Equal(got, expected) {
 			t.Fatalf("unsigned replay RPC differs at H%d: %v", h, err)
 		}
 		if err := client.CallContext(t.Context(), &got, "metis_getSignedRecord", hexutil.Uint64(h)); err == nil {
 			t.Fatalf("signed record RPC fabricated a result at H%d", h)
+		}
+		control, err := producer.InstalledView().SystemCalls(t.Context(), h)
+		if err != nil || control == nil || (len(control.Calls) > 0) != (want.Public().Kind() == protocol.Normal) {
+			t.Fatalf("invalid signed system call control at H%d: %v", h, err)
+		}
+		wantCalls, err := json.Marshal(control)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var calls json.RawMessage
+		if err := client.CallContext(t.Context(), &calls, "metis_getSystemCalls", hexutil.Uint64(h)); err != nil || !bytes.Equal(calls, wantCalls) {
+			t.Errorf("recovered system calls differ at H%d: %v", h, err)
 		}
 	}
 
