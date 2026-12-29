@@ -2314,8 +2314,8 @@ func TestPreparedInputBatchBinding(t *testing.T) {
 	// A finalized fork can match all three misplaced pins and still have a
 	// different ReplayCommitment from the task being retired.
 	coverage := fixtureCoverage(other.Manifest)
-	if err := releaseFixture(a, t.Context(), p.ID, SettlementTarget{}, coverage, func(uint64) (protocol.NativeReplay, error) {
-		return r.NativeReplay()
+	if err := releaseFixture(a, t.Context(), p.ID, SettlementTarget{}, coverage, func(uint64) (protocol.PublicReplay, error) {
+		return r.PublicReplay()
 	}); !errors.Is(err, errUnusableArtifact) {
 		t.Error("retired original Batch against another H1", err)
 	}
@@ -2421,12 +2421,12 @@ func TestRepairRequiresOriginalSignature(t *testing.T) {
 func TestPreparedSignatureRetirement(t *testing.T) {
 	raw, heads := mixedRecords(t)
 	load := func(_ context.Context, h uint64) ([]byte, error) { return raw[h], nil }
-	installed := func(h uint64) (protocol.NativeReplay, error) {
+	installed := func(h uint64) (protocol.PublicReplay, error) {
 		r, e := protocol.DecodeRecord(raw[h])
 		if e != nil {
-			return protocol.NativeReplay{}, e
+			return protocol.PublicReplay{}, e
 		}
-		return r.NativeReplay()
+		return r.PublicReplay()
 	}
 	dir := t.TempDir()
 	a, err := OpenArchive(dir, false)
@@ -2455,13 +2455,13 @@ func TestPreparedSignatureRetirement(t *testing.T) {
 	release := func(p Prepared, target SettlementTarget) error {
 		return releaseFixture(a, t.Context(), p.ID, target, coverage, installed)
 	}
-	wrong := func(h uint64) (protocol.NativeReplay, error) {
+	wrong := func(h uint64) (protocol.PublicReplay, error) {
 		r, e := protocol.DecodeRecord(raw[h])
 		if e != nil {
-			return protocol.NativeReplay{}, e
+			return protocol.PublicReplay{}, e
 		}
 		r.Header.Time++
-		return r.NativeReplay()
+		return r.PublicReplay()
 	}
 	if err := releaseFixture(a, t.Context(), first.ID, target, coverage, wrong); err == nil {
 		t.Fatal("released unrelated history")
@@ -2534,12 +2534,12 @@ func TestPreparedSignatureRetirement(t *testing.T) {
 func TestRetiredBatchReplanning(t *testing.T) {
 	raw, heads := mixedRecords(t)
 	load := func(_ context.Context, h uint64) ([]byte, error) { return raw[h], nil }
-	installed := func(h uint64) (protocol.NativeReplay, error) {
+	installed := func(h uint64) (protocol.PublicReplay, error) {
 		r, err := protocol.DecodeRecord(raw[h])
 		if err != nil {
-			return protocol.NativeReplay{}, err
+			return protocol.PublicReplay{}, err
 		}
-		return r.NativeReplay()
+		return r.PublicReplay()
 	}
 	t.Run("earlier candidate after restart", func(t *testing.T) {
 		dir := t.TempDir()

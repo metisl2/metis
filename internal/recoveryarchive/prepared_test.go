@@ -92,7 +92,7 @@ func TestCrossAcceptedComparison(t *testing.T) {
 	for _, domain := range []string{"a", "b"} {
 		for _, mode := range []string{"omit", "change"} {
 			t.Run(domain+"-"+mode, func(t *testing.T) {
-				probeComparison(t, a, owner, p, rows, recovered.Coverage, local.Records().InstalledNativeReplay, domain, mode)
+				probeComparison(t, a, owner, p, rows, recovered.Coverage, installedProjection(n), domain, mode)
 				got, err := a.PreparedInput(p.ID, 99, da.InvalidCandidateInput)
 				if err != nil || !bytes.Equal(got, original) {
 					t.Fatal("lost H99 custody", err)
@@ -102,7 +102,7 @@ func TestCrossAcceptedComparison(t *testing.T) {
 	}
 }
 
-func probeComparison(t *testing.T, a *da.Archive, owner da.SettlementTarget, p da.Prepared, rows map[string]map[uint64]protocol.PublicReplay, coverage da.RecoveryCoverage, installed da.InstalledNativeReader, domain, mode string) {
+func probeComparison(t *testing.T, a *da.Archive, owner da.SettlementTarget, p da.Prepared, rows map[string]map[uint64]protocol.PublicReplay, coverage da.RecoveryCoverage, installed da.ReplayReader, domain, mode string) {
 	t.Helper()
 	omitted := errors.New("omitted H99")
 	audit := func(p da.Prepared, compare da.ComparePrepared) (da.RecoveryCoverage, error) {

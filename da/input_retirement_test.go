@@ -18,12 +18,12 @@ import (
 func TestPreparedRetirementRequiresMatchingSidecar(t *testing.T) {
 	raw, heads := mixedRecords(t)
 	load := func(_ context.Context, h uint64) ([]byte, error) { return raw[h], nil }
-	installed := func(h uint64) (protocol.NativeReplay, error) {
+	installed := func(h uint64) (protocol.PublicReplay, error) {
 		r, err := protocol.DecodeRecord(raw[h])
 		if err != nil {
-			return protocol.NativeReplay{}, err
+			return protocol.PublicReplay{}, err
 		}
-		return r.NativeReplay()
+		return r.PublicReplay()
 	}
 	for _, tc := range []struct {
 		name  string
@@ -115,10 +115,10 @@ func fixtureCoverage(m BatchManifest) RecoveryCoverage {
 	return RecoveryCoverage{manifests: SettledManifests{m}, accepted: common.Hash{7}, domains: [2]string{"a", "b"}, checks: [2]func(common.Hash) error{stable, stable}}
 }
 
-func releaseFixture(a *Archive, ctx context.Context, id common.Hash, target SettlementTarget, coverage RecoveryCoverage, installed InstalledNativeReader) error {
+func releaseFixture(a *Archive, ctx context.Context, id common.Hash, target SettlementTarget, coverage RecoveryCoverage, installed ReplayReader) error {
 	return a.ReleasePreparedInputs(ctx, id, target, installed, func(p Prepared, compare ComparePrepared) (RecoveryCoverage, error) {
 		for _, domain := range coverage.domains {
-			if err := compare(domain, p.Parent, func(h uint64) (protocol.PublicReplay, error) { f, err := installed(h); return f.Public(), err }); err != nil {
+			if err := compare(domain, p.Parent, installed); err != nil {
 				return RecoveryCoverage{}, err
 			}
 		}
@@ -161,7 +161,7 @@ func TestPreparedInvalidCustody(t *testing.T) {
 		full[h], err = r.NativeReplay()
 		check(err)
 	}
-	installed := func(h uint64) (protocol.NativeReplay, error) { return full[h], nil }
+	installed := func(h uint64) (protocol.PublicReplay, error) { return full[h].Public(), nil }
 	collect := func(owner SettlementTarget, end uint64) Prepared {
 		p, err := a.Collect(ctx, heads[0], owner, v1Schedule, CollectionPolicy{Opening: testda.PublishedOpening, Through: end, MaxWait: time.Minute}, func(_ context.Context, h uint64) ([]byte, error) { return raw[h], nil })
 		check(err)
@@ -193,8 +193,7 @@ func TestPreparedInvalidCustody(t *testing.T) {
 			for _, domain := range coverage.domains {
 				if err := compare(domain, p.Parent, func(h uint64) (protocol.PublicReplay, error) {
 					compared[domain] = append(compared[domain], h)
-					f, err := installed(h)
-					r := f.Public()
+					r, err := installed(h)
 					if h == 3 && domain == "east" {
 						switch mode {
 						case "omit":
@@ -262,7 +261,7 @@ func TestPreparedInvalidCustody(t *testing.T) {
 			}, nil
 		}
 		lastReads := 0
-		local := func(h uint64) (protocol.NativeReplay, error) {
+		local := func(h uint64) (protocol.PublicReplay, error) {
 			if h == batch.Manifest.EndHeight {
 				lastReads++
 				// Two DA comparisons, then the last read under the write lock.

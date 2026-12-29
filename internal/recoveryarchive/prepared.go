@@ -12,6 +12,7 @@ import (
 	"github.com/metisl2/metis/internal/jsonfile"
 	"github.com/metisl2/metis/l1source/checkpoint"
 	"github.com/metisl2/metis/node"
+	"github.com/metisl2/metis/protocol"
 )
 
 // ReleasePrepared checks an exclusive node and Prepared archive before ending
@@ -62,5 +63,15 @@ func ReleasePrepared(ctx context.Context, img *genesis.Image, n *node.Node, a *d
 	}
 	authority := img.SourceAuthority()
 	target := da.SettlementTarget{ChainID: authority.Chain.ChainID.String(), GenesisHash: authority.Genesis, Address: dest.Address, Instance: dest.Instance}
-	return a.ReleasePreparedInputs(ctx, id, target, n.Records().InstalledNativeReplay, audit, open)
+	return a.ReleasePreparedInputs(ctx, id, target, installedProjection(n), audit, open)
+}
+
+// An explicit gap is valid for a finalized observer. Opening the stored
+// row still rejects an absent or corrupt original without that marker.
+func installedProjection(n *node.Node) da.ReplayReader {
+	records := n.Records()
+	return func(h uint64) (protocol.PublicReplay, error) {
+		row, err := records.InstalledReplay(h)
+		return row.Public(), err
+	}
 }

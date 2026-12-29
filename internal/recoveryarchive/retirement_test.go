@@ -119,7 +119,7 @@ func TestPenaltyRetirement(t *testing.T) {
 
 	sig, err := a.PreparedInput(p.ID, 3, da.SignatureInput)
 	check(err)
-	release := func(afterReads func()) error {
+	release := func(n *node.Node, a *da.Archive, afterReads func()) error {
 		t.Helper()
 		var reads int
 		open := func(context.Context) (map[string]da.NativeReader, func() error, error) {
@@ -138,10 +138,16 @@ func TestPenaltyRetirement(t *testing.T) {
 				return nil
 			}, nil
 		}
-		return ReleasePrepared(ctx, image, n, a, route, mounts, p.ID, 0, open)
+		err := ReleasePrepared(ctx, image, n, a, route, mounts, p.ID, 0, open)
+		if err == nil && reads != 2 {
+			t.Fatal("released without both native copies", reads)
+		}
+		return err
 	}
-	changed(release(revoke))
+	changed(release(n, a, revoke))
 	check(a.Close())
+	copyDir := t.TempDir()
+	check(os.CopyFS(copyDir, os.DirFS(archive)))
 	a, err = da.OpenArchive(archive, false)
 	check(err)
 	got, err = a.PreparedInput(p.ID, 3, da.SignatureInput)
@@ -153,10 +159,38 @@ func TestPenaltyRetirement(t *testing.T) {
 		t.Fatal("lost frozen original", err)
 	}
 	approve()
-	check(release(func() {}))
+	check(release(n, a, func() {}))
 	for _, kind := range []da.ProverInputKind{da.SignatureInput, da.InvalidCandidateInput} {
 		if _, err := a.PreparedInput(p.ID, 3, kind); !errors.Is(err, da.ErrPreparedInputReleased) {
 			t.Fatal("approved retry did not retire input", kind, err)
 		}
+	}
+
+	// A finalized observer with explicit gaps can close its own copy of
+	// the same task. The two native peers still have to serve H3.
+	dataDir := t.TempDir()
+	check(os.CopyFS(dataDir, os.DirFS(path("both"))))
+	observer, err := node.OpenNodeContext(ctx, dataDir, image)
+	check(err)
+	defer func() { check(observer.Close()) }()
+	check(observer.PublishSettlement(settlement))
+	if _, err := observer.Records().InstalledNativeReplay(3); !errors.Is(err, protocol.ErrMissingCandidate) {
+		t.Fatal("expected a public-only penalty", err)
+	}
+	restored, err := VerifyPair(ctx, image, route, pair, facts[0], observer.History(), observer.HaltFromRecovery)
+	check(err)
+	attach, err = observer.PrepareFinalizedHistory(ctx, manifests)
+	check(err)
+	check(attach())
+	check(observer.PruneSignatureBatch(ctx, restored.Coverage, 0))
+	task, err := da.OpenArchive(copyDir, false)
+	check(err)
+	defer func() { check(task.Close()) }()
+	check(release(observer, task, func() {}))
+	if _, err := task.PreparedInput(p.ID, 3, da.InvalidCandidateInput); !errors.Is(err, da.ErrPreparedInputReleased) {
+		t.Fatal("public-only observer retained the private input", err)
+	}
+	if _, err := observer.Records().InstalledNativeReplay(3); !errors.Is(err, protocol.ErrMissingCandidate) {
+		t.Fatal("retirement changed native coverage", err)
 	}
 }

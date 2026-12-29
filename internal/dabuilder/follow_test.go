@@ -255,20 +255,20 @@ func TestFollowTemporaryOutage(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		installed := func(h uint64) (protocol.NativeReplay, error) {
+		installed := func(h uint64) (protocol.PublicReplay, error) {
 			raw, err := pairRecord(ctx, h)
 			if err != nil {
-				return protocol.NativeReplay{}, err
+				return protocol.PublicReplay{}, err
 			}
 			r, err := protocol.DecodeRecord(raw)
 			if err != nil {
-				return protocol.NativeReplay{}, err
+				return protocol.PublicReplay{}, err
 			}
-			return r.NativeReplay()
+			return r.PublicReplay()
 		}
 		audit := func(p da.Prepared, compare da.ComparePrepared) (da.RecoveryCoverage, error) {
 			for _, mount := range mounts {
-				if err := compare(mount.FailureDomain, p.Parent, func(h uint64) (protocol.PublicReplay, error) { f, e := installed(h); return f.Public(), e }); err != nil {
+				if err := compare(mount.FailureDomain, p.Parent, installed); err != nil {
 					return da.RecoveryCoverage{}, err
 				}
 			}
