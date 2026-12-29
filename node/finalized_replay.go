@@ -134,7 +134,7 @@ func (n *workingState) verifyPublicPenalty(ctx context.Context, p *protocol.Publ
 // grant signing authority or make a native installation proof-dependent.
 type installedReplay struct {
 	row       storage.ReplayRow
-	signed    *protocol.Record
+	signed    *protocol.SignedRecord
 	offline   bool
 	online    bool
 	recovered bool
@@ -183,7 +183,8 @@ func (n *workingState) loadReplay(ctx context.Context, height uint64) (installed
 		return installedReplay{}, protocol.ErrMissingCandidate
 	}
 	if !out.offline && !out.online {
-		out.signed, err = storage.LoadSignedRecord(n.cl, row)
+		m, err := storage.LoadSignedMaterials(n.cl, row)
+		out.signed = &m
 		if err != nil {
 			return installedReplay{}, err
 		}
@@ -282,11 +283,11 @@ func (n *workingState) verifyStoredTransition(ctx context.Context, height uint64
 		if err := n.image.Schedule.CheckProduction(r.Body().BuildContext(), r.Body().Attempt()); err != nil {
 			return transition{}, nil, err
 		}
-		result, verifyErr := n.verificationRound().VerifyStored(ctx, stored.signed, full)
+		result, _, verifyErr := n.verificationRound().VerifyMaterial(ctx, *stored.signed)
 		if verifyErr != nil {
 			return transition{}, nil, verifyErr
 		}
-		next, err = n.transitionFrom(r.Body().BuildContext().PublicationPlan, result.Successor)
+		next, err = n.transitionFrom(r.Body().BuildContext().PublicationPlan, result)
 	}
 	if err != nil {
 		return transition{}, nil, err
@@ -434,11 +435,12 @@ func (n *workingState) checkReplayBindings(j protocol.SignaturePublicValues, cer
 // The caller still re-executes the full input on the installation state.
 func (n *Node) CheckNativePenalty(ctx context.Context, public *protocol.PublicReplay, record, witness, opening []byte, viaDA bool) (protocol.NativeReplay, error) {
 	var empty protocol.NativeReplay
-	r, err := protocol.DecodeRecord(record)
+	r, err := protocol.DecodeSignedRecord(record)
 	if err != nil {
 		return empty, err
 	}
-	full, err := r.NativeReplay()
+	r, err = r.Open()
+	full := r.Native()
 	if err != nil || public.Kind() != protocol.InvalidPayload || !public.Equal(full.Public()) {
 		return empty, errors.Join(err, errors.New("native penalty does not match carrier"))
 	}
@@ -454,7 +456,7 @@ func (n *Node) CheckNativePenalty(ctx context.Context, public *protocol.PublicRe
 	if err != nil {
 		return empty, err
 	}
-	if _, err := n.replayWitness(ctx, r, witness, n.head, n.source, n.frozen, anchor); err != nil {
+	if _, err := n.replayWitness(ctx, &r, witness, n.head, n.source, n.frozen, anchor); err != nil {
 		return empty, err
 	}
 	return full, nil

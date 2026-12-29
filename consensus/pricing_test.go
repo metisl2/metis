@@ -110,7 +110,9 @@ func TestInterleavedAccountSuffix(t *testing.T) {
 		list = append(list, raw)
 	}
 	want := [][]byte{list[0], list[1], list[3]}
-	got, err := skipAccountSuffix(signer, list, 2)
+	draft := newDraft(list, nil, signer)
+	err := draft.skipAccountSuffix(2)
+	got := draft.input().Transactions
 	if err != nil || !reflect.DeepEqual(got, want) {
 		t.Fatal("interleaved sender suffix", err)
 	}

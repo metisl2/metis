@@ -27,8 +27,37 @@ func (round Round) VerifyStored(ctx context.Context, r *protocol.Record, f proto
 }
 
 func (round Round) verifySigned(ctx context.Context, r *protocol.Record, stored *protocol.NativeReplay) (SignedResult, error) {
+	if err := round.authenticateRecord(r); err != nil {
+		return SignedResult{}, err
+	}
+	return round.applySigned(ctx, r, protocol.CandidateBytes{}, stored)
+}
+
+// VerifyMaterial authenticates one representation against this parent. The
+// returned material can be used by another independent verification without
+// reopening the delivery. Authorization does not travel with it.
+func (round Round) VerifyMaterial(ctx context.Context, m protocol.SignedRecord) (Successor, protocol.SignedRecord, error) {
+	r := m.Fields()
+	if err := round.authenticateRecord(&r); err != nil {
+		return Successor{}, protocol.SignedRecord{}, err
+	}
+	var stored *protocol.NativeReplay
+	if f := m.Native(); f.Public().Kind() != 0 {
+		stored = &f
+	}
+	result, err := round.applySigned(ctx, &r, m.CandidateBytes(), stored)
+	if err != nil {
+		return Successor{}, protocol.SignedRecord{}, err
+	}
+	if stored == nil {
+		m, err = m.WithReplay(result.Replay)
+	}
+	return result.Successor, m, err
+}
+
+func (round *Round) authenticateRecord(r *protocol.Record) error {
 	if r.Header.Kind == 0 {
-		return SignedResult{}, errors.New("unsigned draft result kind")
+		return errors.New("unsigned draft result kind")
 	}
 	parentKey := round.Native.ValidatorKey
 	var bidderKey protocol.KeyRecord
@@ -36,7 +65,7 @@ func (round Round) verifySigned(ctx context.Context, r *protocol.Record, stored 
 		bidderKey = round.Native.Members[r.Winner.Bid.SequencerIndex].Key
 	}
 	if err := r.ValidateSignerKeys(protocol.NetworkInstanceID(round.Image.NetworkInstanceID()), bidderKey, parentKey); err != nil {
-		return SignedResult{}, err
+		return err
 	}
 	// A complete signed carrier supplies its own role openings. Live auction
 	// and header verification still use the local store.
@@ -50,10 +79,20 @@ func (round Round) verifySigned(ctx context.Context, r *protocol.Record, stored 
 			return nil, protocol.ErrPublicKeyUnavailable
 		}
 	}
-	if err := verifyRoundSignature(round, r.BuildContext().ExecutionTime, protocol.ResultSigning, &r.Header, r.Signature, round.Native.ValidatorKey); err != nil {
-		return SignedResult{}, err
+	if err := verifyRoundSignature(*round, r.BuildContext().ExecutionTime, protocol.ResultSigning, &r.Header, r.Signature, round.Native.ValidatorKey); err != nil {
+		return err
 	}
-	native, c, body, err := round.Evaluate(ctx, r)
+	return nil
+}
+
+func (round Round) applySigned(ctx context.Context, r *protocol.Record, pending protocol.CandidateBytes, stored *protocol.NativeReplay) (SignedResult, error) {
+	var input liveInput
+	if stored != nil {
+		input.candidate = stored.Candidate()
+	} else {
+		input.pending = pending
+	}
+	native, c, body, err := round.evaluate(ctx, r, &input)
 	if err != nil {
 		return SignedResult{}, err
 	}
@@ -69,7 +108,7 @@ func (round Round) verifySigned(ctx context.Context, r *protocol.Record, stored 
 	}
 
 	if stored == nil {
-		replay, err := r.NativeReplay()
+		replay, err := input.candidate.Replay(r)
 		if err != nil {
 			return SignedResult{}, err
 		}
@@ -141,10 +180,14 @@ func (round Round) replayAuction(ctx context.Context, r protocol.PublicReplay, f
 
 	var native state.BidState
 	var candidate *execution.Candidate
-	if full == nil {
-		if r.Header().Time < start {
-			return Successor{}, errors.New("result before authorized window")
+	if r.Header().Time < start {
+		err := errors.New("result before authorized window")
+		if full != nil {
+			return Successor{}, invalidDecision{err}
 		}
+		return Successor{}, err
+	}
+	if full == nil {
 		native, err = round.Native.ApplyDiscipline(production.Winner.Bid.SequencerIndex, production.Winner.Bid.Amount, r.Header().Time, protocol.InvalidPayload)
 		if err != nil {
 			return Successor{}, err
@@ -152,7 +195,7 @@ func (round Round) replayAuction(ctx context.Context, r protocol.PublicReplay, f
 	} else {
 		var predicate uint8
 		var computedFault *protocol.KeyRevealFaultLocator
-		native, candidate, predicate, computedFault, err = round.evaluateAuction(ctx, production, r.Header(), round.replayCandidate(full), (*state.RequestContext).ReplayKeyReveals, start, end)
+		native, candidate, predicate, computedFault, err = round.evaluateAuction(ctx, production, r.Header(), full.Candidate(), (*state.RequestContext).ReplayKeyReveals, end)
 		if err != nil {
 			return Successor{}, err
 		}
@@ -175,7 +218,7 @@ func (round Round) replayAuction(ctx context.Context, r protocol.PublicReplay, f
 }
 
 func (round Round) replayValidator(ctx context.Context, r *protocol.NativeReplay) (Successor, error) {
-	native, c, err := round.evaluateValidator(ctx, r.Public().Body().BuildContext(), round.replayCandidate(r), (*state.RequestContext).ReplayKeyReveals)
+	native, c, err := round.evaluateValidator(ctx, r.Public().Body().BuildContext(), r.Candidate(), (*state.RequestContext).ReplayKeyReveals)
 	if err != nil {
 		return Successor{}, err
 	}
@@ -323,23 +366,40 @@ func (n Round) PreExecuteNormal(ctx context.Context, o *protocol.Open, index uin
 	if err != nil {
 		return nil, err
 	}
-	// Check the auction-only fields here. The common path below loads
-	// and authenticates the execution parent once for both producers.
-	if err := n.Image.Schedule.CheckOpen(o); err != nil {
+	if err := n.checkBidContext(o); err != nil {
 		return nil, err
 	}
-	if expected, err := o.Context().AuctionOpen(o.Attempt); err != nil || expected != *o {
-		return nil, errors.Join(errOpenMismatch, err)
-	}
-	return n.preExecuteNormal(ctx, o.Context(), FixedBid(index, input.BidGwei), &input.CandidateInput, request)
+	draft := newDraft(input.Transactions, input.KeyReveals, types.LatestSigner(n.Chain.Config()))
+	return n.preExecuteDraft(ctx, o.Context(), FixedBid(index, input.BidGwei), draft, request)
 }
 
-func (n Round) preExecuteNormal(ctx context.Context, o protocol.BuildContext, bid *BidTerms, input *protocol.CandidateInput, request state.RequestContext) (*CandidateTransition, error) {
-	size, err := protocol.SizeSSZ(input)
+// Check the auction-only fields before the common path authenticates the
+// execution parent for either producer.
+func (n Round) checkBidContext(o *protocol.Open) error {
+	if err := n.Image.Schedule.CheckOpen(o); err != nil {
+		return err
+	}
+	if expected, err := o.Context().AuctionOpen(o.Attempt); err != nil || expected != *o {
+		return errors.Join(errOpenMismatch, err)
+	}
+	return nil
+}
+
+func (n Round) preExecuteDraft(ctx context.Context, o protocol.BuildContext, bid *BidTerms, draft *candidateDraft, request state.RequestContext) (*CandidateTransition, error) {
+	input := draft.input()
+	size, err := protocol.SizeSSZ(&input)
 	if err != nil {
 		return nil, err
 	}
-	if uint64(size) > n.Native.Execution.MaxCandidateBytes || uint64(len(input.Transactions)) > n.Native.Execution.MaxTransactions { // #nosec G115 -- SizeSSZ returned a nonnegative byte count.
+	return n.preExecuteNormal(ctx, o, bid, normalInput{draft, size, draft.reveals}, request)
+}
+
+func (n Round) preExecuteNormal(ctx context.Context, o protocol.BuildContext, bid *BidTerms, input normalInput, request state.RequestContext) (*CandidateTransition, error) {
+	count, err := input.transactions.TransactionCount()
+	if err != nil {
+		return nil, err
+	}
+	if uint64(input.size) > n.Native.Execution.MaxCandidateBytes || uint64(count) > n.Native.Execution.MaxTransactions { // #nosec G115 -- nonnegative size and count from the candidate or draft.
 		return nil, errors.New("candidate exceeds parent execution limits")
 	}
 	parent, h, err := n.ProductionHeaders(o, bid)
@@ -347,12 +407,12 @@ func (n Round) preExecuteNormal(ctx context.Context, o protocol.BuildContext, bi
 		return nil, err
 	}
 	frozen := n.FrozenExecution()
-	frozen.KeyReveals, frozen.KeyRevealWitnesses = input.KeyReveals, request.KeyRevealWitnesses()
+	frozen.KeyReveals, frozen.KeyRevealWitnesses = input.reveals, request.KeyRevealWitnesses()
 	native, err := n.beginNormal(ctx, &frozen, h, o.Height, bid, request)
 	if err != nil {
 		return nil, err
 	}
-	c, executionErr := execution.ExecuteInput(ctx, n.Chain, parent, n.Candidates, h, input.Transactions, frozen)
+	c, executionErr := execution.ExecuteInput(ctx, n.Chain, parent, n.Candidates, h, input.transactions, frozen)
 	if executionErr != nil {
 		if _, oversized := errors.AsType[*execution.BlockSizeError](executionErr); !oversized || c == nil {
 			return nil, executionErr

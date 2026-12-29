@@ -51,11 +51,11 @@ func (d AuctionDecision) CheckInvalidExtent(length, limit, maxTransactions uint6
 // PublicReplay owns the V1 public tail selected by the committed result kind.
 // Its zero value cannot be encoded or installed.
 type PublicReplay struct {
-	header  ResultHeader
-	body    ResultBody
-	tail    []byte
-	hash    PublicRecordHash
-	reveals []KeyRevealCommitment // Bounded, decoded with the canonical tail.
+	header          ResultHeader
+	body            ResultBody
+	tail            []byte
+	hash            PublicRecordHash
+	candidateLayout // For a penalty only the public commitments are retained.
 }
 
 func (p PublicReplay) Header() ResultHeader { return p.header }
@@ -111,10 +111,11 @@ func (r *Record) PublicReplay() (PublicReplay, error) {
 	if err != nil {
 		return PublicReplay{}, err
 	}
-	p, err := projectNative(r.Header, body, r.OriginalInput, nil)
+	f, err := projectNative(r.Header, body, r.OriginalInput, nil)
 	if err != nil {
 		return PublicReplay{}, err
 	}
+	p := f.Public()
 	if p.Kind() == Normal {
 		p.tail = bytes.Clone(p.tail)
 	}
@@ -127,7 +128,7 @@ func DecodePublicReplay(raw []byte) (PublicReplay, error) {
 		return PublicReplay{}, err
 	}
 	p := PublicReplay{header: h, body: b, tail: tail}
-	if _, err = b.checkPayload(p.Kind(), tail, p.Kind() == InvalidPayload); err != nil {
+	if _, err = b.checkPayload(p.Kind(), CandidateBytes{raw: tail}, p.Kind() == InvalidPayload); err != nil {
 		return PublicReplay{}, err
 	}
 	if err = p.complete(raw); err != nil {
@@ -150,7 +151,7 @@ func (p *PublicReplay) complete(canonical []byte) error {
 	return p.bind(canonical)
 }
 
-func (p PublicReplay) checkedTail() ([]KeyRevealCommitment, error) {
+func (p *PublicReplay) checkedTail() ([]KeyRevealCommitment, error) {
 	if err := p.CheckIdentity(p.header.Height); err != nil {
 		return nil, err
 	}
@@ -164,6 +165,9 @@ func (p PublicReplay) checkedTail() ([]KeyRevealCommitment, error) {
 		if err := p.CheckInvalidProjection(MinTransactions); err != nil {
 			return nil, err
 		}
+		if len(p.reveals) != 0 {
+			return p.reveals, nil
+		}
 		var list []KeyRevealCommitment
 		if len(p.tail) != 0 {
 			if err := UnmarshalSSZ(&list, p.tail); err != nil {
@@ -175,8 +179,12 @@ func (p PublicReplay) checkedTail() ([]KeyRevealCommitment, error) {
 		if d.Predicate != 0 || len(p.tail) == 0 || uint64(len(p.tail)) > c.MaxCandidateBytes {
 			return nil, errProduction
 		}
-		input, err := canonicalCandidate(p.tail)
-		return input.KeyReveals, err
+		if p.end != 0 {
+			return p.reveals, nil
+		}
+		layout, err := scanCandidate(p.tail)
+		p.count, p.end = layout.count, layout.end
+		return layout.reveals, err
 	case NoReveal:
 		if d.Predicate == 0 && len(p.tail) == 0 && !p.body.IsValidator() {
 			return nil, nil

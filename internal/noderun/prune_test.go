@@ -36,6 +36,7 @@ import (
 	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/internal/jsonfile"
 	"github.com/metisl2/metis/internal/telemetry"
+	sample "github.com/metisl2/metis/internal/testcandidate"
 	"github.com/metisl2/metis/internal/testkeys"
 	"github.com/metisl2/metis/l1source"
 	"github.com/metisl2/metis/node"
@@ -60,6 +61,23 @@ func TestArchiveFetchInterruption(t *testing.T) {
 			t.Errorf("caller deadline during %v reported as %v", cause, got)
 		}
 	}
+}
+
+func TestSignedArchiveMaterial(t *testing.T) {
+	s := archivedServices(t, "normal")[0]
+	bundle, err := s.node.ExportBundle(1)
+	sample.Check(t, err)
+	view := s.node.History()
+	cur := view.GenesisArchiveCursor()
+	sample.Begin("signed-archive")
+	next, err := s.replaySignedArchiveHeight(t.Context(), view, cur.Head, cur, bundle, nil)
+	sample.End()
+	sample.Check(t, err)
+	if next.Head != view.Head() || s.node.Halted() {
+		t.Fatal("archive did not reproduce installed head")
+	}
+	clear(bundle.Record)
+	sample.Save(t, "signed-archive", next.Head)
 }
 
 func TestCheckedArchivePrune(t *testing.T) {

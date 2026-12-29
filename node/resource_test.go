@@ -302,7 +302,27 @@ func testOriginRingCandidate(t *testing.T, f *requestHistory, combined bool) {
 		if _, err := n.round().BeginNormal(t.Context(), &queueContext, h, n.head.H+1, consensus.FixedBid(0, 1)); err != nil {
 			t.Fatal(err)
 		}
-		queue, err := execution.QueueTransition(t.Context(), n, db.Copy(), parent, h, queueContext, txs)
+		var input protocol.CandidateInput
+		for _, tx := range txs {
+			raw, e := tx.MarshalBinary()
+			if e != nil {
+				t.Fatal(e)
+			}
+			input.Transactions = append(input.Transactions, raw)
+		}
+		raw, e := protocol.MarshalSSZ(&input)
+		if e != nil {
+			t.Fatal(e)
+		}
+		delivery, e := protocol.TakeCandidate(raw)
+		if e != nil {
+			t.Fatal(e)
+		}
+		view, e := delivery.View()
+		if e != nil {
+			t.Fatal(e)
+		}
+		queue, err := execution.QueueTransition(t.Context(), n, db.Copy(), parent, h, queueContext, view)
 		if err != nil {
 			t.Fatal(err)
 		}

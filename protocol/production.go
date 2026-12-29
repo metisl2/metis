@@ -148,11 +148,29 @@ func (r *Record) BodyRoot() (common.Hash, error) {
 }
 
 func (b BuildContext) ValidatorPayload(raw []byte) (Hash, error) {
+	return b.validatorPayload(DescribeObject(CandidateObject, NativeSSZ, raw))
+}
+
+// TakeValidatorPayload binds the newly encoded local draft to the same
+// bytes that will be sealed. The caller transfers ownership on success.
+func (b BuildContext) TakeValidatorPayload(raw []byte) (CandidateBytes, Hash, error) {
+	if len(raw) == 0 || len(raw) > MaxCandidateBytes || uint64(len(raw)) > b.MaxCandidateBytes {
+		return CandidateBytes{}, Hash{}, errProduction
+	}
+	data := CandidateBytes{raw: raw, descriptor: DescribeObject(CandidateObject, NativeSSZ, raw)}
+	payload, err := b.validatorPayload(data.descriptor)
+	if err != nil {
+		return CandidateBytes{}, Hash{}, err
+	}
+	return data, payload, nil
+}
+
+func (b BuildContext) validatorPayload(d ObjectDescriptor) (Hash, error) {
 	root, err := HashTreeRoot(&b)
 	if err != nil {
 		return Hash{}, err
 	}
-	return PayloadCommitment(Hash(root), DescribeObject(CandidateObject, NativeSSZ, raw), nil), nil
+	return PayloadCommitment(Hash(root), d, nil), nil
 }
 
 // CheckPayload checks a live delivery without constructing retained history.
@@ -161,15 +179,16 @@ func (r *Record) CheckPayload() (Hash, error) {
 	if err != nil {
 		return Hash{}, err
 	}
-	return body.checkPayload(CommitResult(r.Header.Kind), r.OriginalInput, false)
+	return body.checkPayload(CommitResult(r.Header.Kind), CandidateBytes{raw: r.OriginalInput}, false)
 }
 
-func (body ResultBody) checkPayload(kind CommitResult, original []byte, public bool) (Hash, error) {
+func (body ResultBody) checkPayload(kind CommitResult, input CandidateBytes, public bool) (Hash, error) {
+	original := input.raw
 	if v, ok := body.ValidatorBuild(); ok {
 		if kind != Normal || len(original) == 0 || uint64(len(original)) > v.Context.MaxCandidateBytes {
 			return Hash{}, errProduction
 		}
-		p, err := v.Context.ValidatorPayload(original)
+		p, err := v.Context.validatorPayload(input.describe())
 		if err != nil || p != v.Payload {
 			return Hash{}, errors.New("validator payload differs from build context")
 		}
@@ -187,7 +206,7 @@ func (body ResultBody) checkPayload(kind CommitResult, original []byte, public b
 		if len(original) != 0 {
 			return Hash{}, errors.New("unexpected delivery for NO_REVEAL")
 		}
-	} else if !public && d != DescribeObject(CandidateObject, NativeSSZ, original) {
+	} else if !public && d != input.describe() {
 		return Hash{}, errors.New("unattributable candidate")
 	}
 	id, err := a.Open.AuctionID()

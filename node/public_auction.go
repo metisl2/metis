@@ -254,7 +254,7 @@ func (n *Node) admitDeliveryWindow(r *protocol.AuctionRecord) error {
 }
 
 // Called after authenticating a signed record, including local recovery.
-func (n *Node) checkRetainedResult(r *protocol.Record) error {
+func (n *Node) checkRetainedResult(r protocol.SignedRecord) error {
 	observed, err := storage.ReadObservedAuction(n.cl, n.image.Schedule)
 	if err != nil {
 		return err

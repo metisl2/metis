@@ -45,14 +45,14 @@ func (n *Node) VerifyWitness(ctx context.Context, record, encoded []byte) (proto
 // VerifyAuctionWitness authenticates the final record before comparing it to
 // active validator signatures collected by this node and its winner signer.
 func (n *Node) VerifyAuctionWitness(ctx context.Context, record, encoded []byte, signer *rolesigner.Signer, observed *protocol.PublicAuction) (protocol.Head, error) {
-	r, err := protocol.DecodeRecord(record)
+	r, err := protocol.DecodeSignedRecord(record)
 	if err != nil {
 		return protocol.Head{}, err
 	}
-	return n.verifyAuctionWitness(ctx, r, encoded, signer, observed)
+	return n.verifyAuctionWitness(ctx, &r, encoded, signer, observed)
 }
 
-func (n *Node) verifyAuctionWitness(ctx context.Context, r *protocol.Record, encoded []byte, signer *rolesigner.Signer, observed *protocol.PublicAuction) (protocol.Head, error) {
+func (n *Node) verifyAuctionWitness(ctx context.Context, r *protocol.SignedRecord, encoded []byte, signer *rolesigner.Signer, observed *protocol.PublicAuction) (protocol.Head, error) {
 	// Resolve independently authenticated source material outside the isolated
 	// witness database, then verify signing obligations in the live node.
 	anchor, err := n.working().planned(r.BuildContext().PublicationPlan)
@@ -63,13 +63,13 @@ func (n *Node) verifyAuctionWitness(ctx context.Context, r *protocol.Record, enc
 	if err != nil {
 		return protocol.Head{}, err
 	}
-	if err := n.checkReplayAuction(r, signer, observed); err != nil {
+	if err := n.checkReplayAuction(*r, signer, observed); err != nil {
 		return protocol.Head{}, err
 	}
 	return next.Head, nil
 }
 
-func (n *Node) checkReplayAuction(r *protocol.Record, signer *rolesigner.Signer, observed *protocol.PublicAuction) error {
+func (n *Node) checkReplayAuction(r protocol.SignedRecord, signer *rolesigner.Signer, observed *protocol.PublicAuction) error {
 	if observed != nil {
 		if err := n.VerifyPublicAuction(observed); err != nil {
 			return err
@@ -79,21 +79,25 @@ func (n *Node) checkReplayAuction(r *protocol.Record, signer *rolesigner.Signer,
 	if errors.Is(err, storage.ErrConflictingSigningIntent) && !errors.Is(err, consensus.ErrSafetyHalt) {
 		// The Result is authenticated even when an unsigned local intent
 		// prevents installation. Keep its signing preimage across restart.
-		header := protocol.SignedHeader{Header: r.Header, Signature: r.Signature}
+		header := r.SignedHeader()
 		return errors.Join(err, n.retainAuthenticatedHeader(header, nil))
 	}
 	return err
 }
 
-func (n *History) replayWitness(ctx context.Context, r *protocol.Record, encoded []byte, parent protocol.Head, source sourceState, frozen execution.NormalContext, anchor l1source.Anchor) (consensus.WitnessResult, error) {
+func (n *History) replayWitness(ctx context.Context, r *protocol.SignedRecord, encoded []byte, parent protocol.Head, source sourceState, frozen execution.NormalContext, anchor l1source.Anchor) (consensus.WitnessResult, error) {
 	// Both callers have authenticated the publication plan of this exact record.
 	round := consensus.Round{Head: parent, Image: n.image, Frozen: frozen,
 		Published: source.parent, ParentPublication: source.parentRoot, AppliedPublication: source.applied,
 		Planned: func(common.Hash) (l1source.Anchor, error) { return anchor, nil },
 	}
-	return round.VerifyWitness(ctx, r, encoded, func(disk ethdb.Database) core.ChainContext {
+	next, opened, err := round.VerifyMaterialWitness(ctx, *r, encoded, func(disk ethdb.Database) core.ChainContext {
 		return executionHeaders{parent, n.config, disk, n.image.Execution.Number}
 	})
+	if err == nil {
+		*r = opened
+	}
+	return next, err
 }
 
 // ArchiveCursor retains the inputs needed by the next stateless replay.
@@ -150,14 +154,20 @@ func (n *History) ArchiveCursorAt(ctx context.Context, height uint64) (ArchiveCu
 	return replay.archiveCursor(), nil
 }
 
+// Check a historical cursor against all retained observations in this view.
+func (n *History) archiveVerifier() *workingState {
+	return n.working(&n.installedState, &replayCursor{source: n.publishedSource})
+}
+
 // AdvanceArchiveCursor checks the signed bundle against the authenticated parent.
 // Only execution penalties return an isolated candidate opening. The caller
 // serializes any authenticated finality conflict with installation and signing.
-func (n *History) AdvanceArchiveCursor(ctx context.Context, cur ArchiveCursor, r *protocol.Record, b storage.ReplayBundle, anchors RecoveredAnchors, halt sourceHalt) (ArchiveCursor, *consensus.CandidateOpening, error) {
-	work := n.working(&n.installedState, &replayCursor{source: n.publishedSource})
+func (n *History) AdvanceArchiveCursor(ctx context.Context, cur ArchiveCursor, r protocol.SignedRecord, b storage.ReplayBundle, anchors RecoveredAnchors, halt sourceHalt) (ArchiveCursor, *consensus.CandidateOpening, error) {
+	work := n.archiveVerifier()
 	work.recoveredAnchors = anchors
 	return work.advanceArchiveCursor(cur, signedPlan(r), b, halt, func(round consensus.Round, headers func(ethdb.Database) core.ChainContext) (consensus.WitnessResult, error) {
-		return round.VerifyWitness(ctx, r, b.Witness, headers)
+		result, _, err := round.VerifyMaterialWitness(ctx, r, b.Witness, headers)
+		return result, err
 	})
 }
 
@@ -172,7 +182,7 @@ func (n *Node) AdvanceProvenArchiveCursor(ctx context.Context, cur ArchiveCursor
 // CheckReplayBundle tries one untrusted download against a tentative parent.
 // The coordinator confirms a reported conflict separately from installing the range.
 func (n *History) CheckReplayBundle(ctx context.Context, cur ArchiveCursor, r *protocol.NativeReplay, b storage.ReplayBundle) (ArchiveCursor, error) {
-	work := n.working(&n.installedState, &replayCursor{source: n.publishedSource})
+	work := n.archiveVerifier()
 	conflict := func(*l1source.History, *l1source.History) error { return l1source.ErrFinalityConflict }
 	next, _, err := work.advanceProvenCursor(ctx, cur, r, b, conflict)
 	return next, err

@@ -129,18 +129,8 @@ func stageSourceFixture(t *testing.T, n, replica *Node, h *l1source.History) {
 	}
 }
 
-func TestAuthenticatedFinalityHalt(t *testing.T) {
-	raw, err := os.ReadFile("../spec/testvectors/committee-transition.json")
-	if err != nil {
-		t.Fatal(err)
-	}
-	var e struct {
-		l1source.Evidence
-		ConflictingFinality json.RawMessage
-	}
-	if err = json.Unmarshal(raw, &e); err != nil {
-		t.Fatal(err)
-	}
+func committeeImage(t *testing.T, raw []byte) *genesis.Image {
+	t.Helper()
 	var a map[string]json.RawMessage
 	data, err := os.ReadFile("../spec/genesis/authority.json")
 	if err != nil {
@@ -175,6 +165,23 @@ func TestAuthenticatedFinalityHalt(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	return img
+}
+
+func TestAuthenticatedFinalityHalt(t *testing.T) {
+	raw, err := os.ReadFile("../spec/testvectors/committee-transition.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var e struct {
+		l1source.Evidence
+		ConflictingFinality json.RawMessage
+	}
+	if err = json.Unmarshal(raw, &e); err != nil {
+		t.Fatal(err)
+	}
+	img := committeeImage(t, raw)
+	dir := t.TempDir()
 	n := installed(t, dir, img)
 	if err = json.Unmarshal(e.ConflictingFinality, &e.Light); err != nil {
 		t.Fatal(err)
@@ -1103,5 +1110,147 @@ func TestSourceAvailabilityByRequest(t *testing.T) {
 	}
 	if got, err := n.cl.Get(storage.ArchiveSourceKey(1)); err != nil || !bytes.Equal(got, key) {
 		t.Fatal("dangling reference was overwritten", err)
+	}
+}
+
+// The archived UPDATE is attested twice by the offline period-zero committee
+// from committee-transition.json. Its two finalized headers differ only in
+// proposer index. Both descend from Genesis, so the first installed UPDATE
+// is the only fact that can establish a conflict.
+func TestPenaltyOverlapFinality(t *testing.T) {
+	raw, err := os.ReadFile("../spec/testvectors/committee-transition.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	img := committeeImage(t, raw)
+	var parent l1source.Evidence
+	if err := json.Unmarshal(raw, &parent); err != nil {
+		t.Fatal(err)
+	}
+	dir := archivedSourceDirectory(t)
+	proof := func(sibling bool) l1source.History {
+		t.Helper()
+		h, err := jsonfile.Read[l1source.History](filepath.Join(dir, "1.history.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		h.Evidence.Bootstrap, h.Evidence.Updates = parent.Bootstrap, nil
+		d := &h.Evidence.Light.Data
+		// committee-fixture.mjs: stateProof([[finalizedIndex, headerRoot(finalized)]])
+		// and testSigner(authority).aggregate(attested, 1n).
+		clear(d.Branch)
+		d.Aggregate.Signers = []byte{255, 255, 255, 255}
+		root := "0x947264ac69342f226f1738508fc22b09f97243a1bf2b3d1750f0497ae1edb7fb"
+		sig := "88f4225edab7fd3e04a13d0052670585afc024a3dd35f5741c608a301f3f22ff8de38b996b70307a7f3749845f91503801828c753eb0e39cc21cf84e8363f88c2ca03b75add97a3eb7e45ae9a68ec96d93fd2b596d851f64325762d2cd70dce4"
+		if sibling {
+			d.Finalized.Beacon.ProposerIndex++
+			root = "0x75e770ac6d55bb532271704689375f28b6ba8cbf16d3c453b8b17494c478c870"
+			sig = "835fc1101949dfcf6b2fdd44e68983cd1039668e1cd393ebca58b3c4f7665a9bb6628acb5eadd4745a4db24036fd48740907a93efe49606c916d33a107f0503565cd190e68e004b7169b79e5406223f993d85c7d539d92254106480766600d5a"
+		}
+		d.Attested.Beacon.StateRoot = common.HexToHash(root)
+		copy(d.Aggregate.Signature[:], common.FromHex(sig))
+		return h
+	}
+	first, sibling := proof(false), proof(true)
+	a, err := first.Successor(img.SourceAuthority(), img.Anchor())
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := sibling.Successor(img.SourceAuthority(), img.Anchor())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = a.CompareFinalized(b); !errors.Is(err, l1source.ErrFinalityConflict) {
+		t.Fatal("expected conflicting endpoints", err)
+	}
+	f := newRequestNodes(t, img)
+	setResourceSource(f, a)
+	if err := f.n.StageHistory(&first); err != nil {
+		t.Fatal(err)
+	}
+	wire, err := f.n.ProduceBlock(t.Context(), &f.clock, f.val, Production{Offers: []consensus.Offer{malformedResourceOffer(f, []byte{255})}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = f.n.Import(t.Context(), wire); err != nil {
+		t.Fatal(err)
+	}
+	bundle, err := f.n.History().ExportBundle(1)
+	if err != nil || len(bundle.Source) == 0 {
+		t.Fatal("missing UPDATE", err)
+	}
+	// Import on an independent peer. There must be no live collector or
+	// locally staged candidate that could independently expose the conflict.
+	for _, mode := range []string{"witness", "local"} {
+		t.Run(mode, func(t *testing.T) {
+			path := t.TempDir()
+			n := installed(t, path, img)
+			defer func() {
+				if n != nil {
+					_ = n.Close()
+				}
+			}()
+			if _, err := n.ReplayBundle(t.Context(), bundle, nil, nil); err != nil {
+				t.Fatal(err)
+			}
+			head := n.Head()
+			row, err := n.Records().InstalledReplay(1)
+			if err != nil || row.Public().Kind() != protocol.InvalidPayload {
+				t.Fatal("missing penalty", err)
+			}
+			m, err := storage.LoadSignedMaterials(n.cl, row)
+			if err != nil {
+				t.Fatal(err)
+			}
+			check := func(record protocol.SignedRecord, src l1source.History) error {
+				data, err := json.Marshal(src)
+				if err != nil {
+					t.Fatal(err)
+				}
+				in := storage.ReplayBundle{Source: data}
+				if mode == "witness" {
+					in.Witness = bundle.Witness
+				}
+				_, err = n.verifyInstalledPenalty(t.Context(), row, record, in)
+				return err
+			}
+			if err := check(m, first); err != nil {
+				t.Fatal(err)
+			}
+			// A valid observation which does not open the claimed plan is
+			// insufficient for replay, but presents no finality conflict.
+			wrong := m.Record()
+			wrong.Open.PublicationPlan[0] ^= 1
+			if err := check(protocol.SnapshotSignedRecord(wrong), first); err == nil || err.Error() != "signed source differs from authenticated history" || n.Halted() {
+				t.Fatal("ordinary plan mismatch", err)
+			}
+			bad := sibling
+			bad.Evidence.Light.Data.Finalized.Beacon.ProposerIndex++
+			if err := check(m, bad); err == nil || n.Halted() {
+				t.Fatal("unverified proof", err)
+			}
+			want, err := json.Marshal(sibling)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := check(m, sibling); !errors.Is(err, consensus.ErrSafetyHalt) || !n.Halted() {
+				t.Fatal("missed installed UPDATE conflict", err)
+			}
+			for pass := range 2 {
+				if pass > 0 {
+					if err := n.Close(); err != nil {
+						t.Fatal(err)
+					}
+					n, err = OpenNode(path, img)
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
+				got, err := storage.ReadConflictEvidence(n.cl)
+				if err != nil || !bytes.Equal(got, want) || n.Head() != head || !n.Halted() || !errors.Is(n.Import(t.Context(), wire), consensus.ErrSafetyHalt) {
+					t.Fatal("lost finality evidence or halt", pass, err)
+				}
+			}
+		})
 	}
 }

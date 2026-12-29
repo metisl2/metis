@@ -4,7 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"fmt"
+
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -17,62 +17,41 @@ import (
 	"github.com/metisl2/metis/storage"
 )
 
-// CheckSignedOverlap authenticates a repeated delivery against the same
-// row that determines whether a separate penalty rejudgment is required.
-// Bind the requested height before treating the header as conflict evidence.
-func (n *Node) CheckSignedOverlap(height uint64, raw []byte) (storage.ReplayRow, error) {
-	if n.halted {
-		return storage.ReplayRow{}, consensus.ErrSafetyHalt
-	}
-	r, err := protocol.DecodeRecord(raw)
+// Only the exact retained representation can skip independent opening and
+// historical authorization. Different headers are handled before either.
+func (n *Node) checkInstalledRecord(raw []byte, m protocol.SignedRecord) (storage.ReplayRow, protocol.SignedRecord, error) {
+	prior, err := n.Records().InstalledPublicReplay(m.Header().Height)
 	if err != nil {
-		return storage.ReplayRow{}, err
+		return storage.ReplayRow{}, protocol.SignedRecord{}, err
 	}
-	if r.Header.Height != height {
-		return storage.ReplayRow{}, fmt.Errorf("signed record differs from published replay inputs: archive returned height %d for %d", r.Header.Height, height)
-	}
-	return n.checkInstalledRecord(raw, r)
-}
-
-// Only original retained bytes take the fast path.
-func (n *Node) checkInstalledRecord(raw []byte, r *protocol.Record) (storage.ReplayRow, error) {
-	prior, err := n.Records().InstalledPublicReplay(r.Header.Height)
-	if err != nil {
-		return storage.ReplayRow{}, err
-	}
-	if prior.Header() != r.Header {
+	if prior.Header() != m.Header() {
 		if err := storage.CheckInstalledReplay(n.cl, prior); err != nil {
-			return storage.ReplayRow{}, err
+			return storage.ReplayRow{}, protocol.SignedRecord{}, err
 		}
-		return storage.ReplayRow{}, n.checkDifferentHeader(prior.Header(), raw, r)
+		return storage.ReplayRow{}, protocol.SignedRecord{}, n.checkDifferentHeader(prior.Header(), raw, new(m.Fields()))
 	}
-	row, saved, err := n.installedRepresentation(prior)
-	if err != nil {
-		return storage.ReplayRow{}, err
-	}
-	if !bytes.Equal(raw, saved) {
-		if err := n.verifyRecordRepresentation(&prior, r); err != nil {
-			return storage.ReplayRow{}, err
-		}
-	}
-	return row, nil
+	return n.installedRepresentation(prior, raw, m)
 }
 
-// A signed representation is optional for restored history. Resolve it
-// against the same row used for conflict detection and comparison.
-func (n *History) installedRepresentation(prior protocol.PublicReplay) (storage.ReplayRow, []byte, error) {
+func (n *History) installedRepresentation(prior protocol.PublicReplay, raw []byte, m protocol.SignedRecord) (storage.ReplayRow, protocol.SignedRecord, error) {
 	row, err := storage.OpenReplay(n.cl, prior)
 	if err != nil {
-		return storage.ReplayRow{}, nil, err
+		return storage.ReplayRow{}, protocol.SignedRecord{}, err
 	}
-	raw, _, err := storage.EncodeSignedRecord(n.cl, row)
-	if errors.Is(err, chainview.ErrSignedRecordUnavailable) {
-		return row, nil, nil
+	saved, err := storage.LoadSignedMaterials(n.cl, row)
+	if err == nil {
+		same, e := saved.MatchesWire(raw)
+		if e != nil || same {
+			return row, saved, e
+		}
+	} else if !errors.Is(err, chainview.ErrSignedRecordUnavailable) {
+		return storage.ReplayRow{}, protocol.SignedRecord{}, err
 	}
-	if err != nil {
-		return storage.ReplayRow{}, nil, err
+	opened, err := m.Open()
+	if err == nil {
+		err = n.verifyRecordRepresentation(&prior, opened)
 	}
-	return row, raw, nil
+	return row, opened, err
 }
 
 // A node may have imported history while its signer was offline. Before opening
@@ -194,15 +173,19 @@ func (n *Node) verifySigningRetirement(a rolesigner.SigningRetirement) error {
 	return errors.New("signer retirement awaits matching authenticated finalized history")
 }
 
-func (n *Node) checkConflict(record *protocol.Record, incoming []byte, r *protocol.Record) error {
-	if record.Header != r.Header {
-		return n.checkDifferentHeader(record.Header, incoming, r)
+func (n *Node) checkConflict(saved protocol.SignedRecord, incoming []byte, other protocol.SignedRecord) (protocol.SignedRecord, error) {
+	if saved.Header() != other.Header() {
+		return protocol.SignedRecord{}, n.checkDifferentHeader(saved.Header(), incoming, new(other.Fields()))
 	}
-	prior, err := record.PublicReplay()
+	saved, err := saved.Open()
 	if err != nil {
-		return err
+		return protocol.SignedRecord{}, err
 	}
-	return n.verifyRecordRepresentation(&prior, r)
+	opened, err := other.Open()
+	if err != nil {
+		return protocol.SignedRecord{}, err
+	}
+	return saved, n.verifyRecordRepresentation(new(saved.Native().Public()), opened)
 }
 
 // An authenticated conflicting header establishes equivocation independently
@@ -234,25 +217,20 @@ func (v *History) VerifyInstalledRecord(height uint64, raw []byte) (*protocol.Re
 	if err != nil {
 		return nil, err
 	}
-	_, known, err := v.installedRepresentation(prior)
+	input, err := protocol.DecodeSignedRecord(raw)
 	if err != nil {
 		return nil, err
 	}
-	r, err := protocol.DecodeRecord(raw)
-	if err != nil || bytes.Equal(raw, known) {
-		return r, err
-	}
-	if err := v.verifyRecordRepresentation(&prior, r); err != nil {
+	_, opened, err := v.installedRepresentation(prior, raw, input)
+	if err != nil {
 		return nil, err
 	}
-	return r, nil
+	return opened.Record(), nil
 }
 
-func (n *History) verifyRecordRepresentation(prior *protocol.PublicReplay, r *protocol.Record) error {
-	b, err := r.PublicReplay()
-	if err != nil {
-		return err
-	}
+func (n *History) verifyRecordRepresentation(prior *protocol.PublicReplay, m protocol.SignedRecord) error {
+	b := m.Native().Public()
+	r := m.Fields()
 	if !prior.Equal(b) {
 		return errors.New("record differs from installed or pending history")
 	}
@@ -480,7 +458,7 @@ func (n *Node) retainAuthenticatedHeader(h protocol.SignedHeader, retainReceipt 
 		if err := storage.StoreObservedHeader(n.cl, raw); err != nil {
 			return err
 		}
-		n.observed = &h
+		n.observed = new(h.Clone())
 	}
 	// A signed result on a different parent is evidence even though it cannot be installed.
 	if h.Header.ParentID != n.head.BlockID {

@@ -188,17 +188,32 @@ func StoreRangeReplay(rows ethdb.KeyValueWriter, f protocol.NativeReplay, key []
 // StoreNativeReplay stages signed history or the public identity of a
 // complete unsigned Accepted record in the caller's archive batch.
 func StoreNativeReplay(rows ethdb.KeyValueWriter, f protocol.NativeReplay, signed *protocol.Record) error {
-	if signed != nil && !f.Matches(signed) {
-		return errors.New("signed history differs from replay record")
+	if signed != nil {
+		if !f.Matches(signed) {
+			return errors.New("signed history differs from replay record")
+		}
+		return storeSigned(rows, f, signed)
 	}
+	if err := storeNative(rows, f); err != nil {
+		return err
+	}
+	hash := f.Public().RecordHash()
+	return rows.Put(AuthenticatedReplayKey(f.Public().Header().Height), hash[:])
+}
+
+// StoreSignedReplay preserves only the signatures and openings bound to this
+// exact replay. As with StoreNativeReplay the caller supplies authorization.
+func StoreSignedReplay(rows ethdb.KeyValueWriter, m protocol.SignedRecord) error {
+	fields := m.Fields()
+	return storeSigned(rows, m.Native(), &fields)
+}
+
+func storeSigned(rows ethdb.KeyValueWriter, f protocol.NativeReplay, signed *protocol.Record) error {
 	if err := storeNative(rows, f); err != nil {
 		return err
 	}
 	replay := f.Public()
 	height, hash := replay.Header().Height, replay.RecordHash()
-	if signed == nil {
-		return rows.Put(AuthenticatedReplayKey(height), hash[:])
-	}
 	auth, err := replay.Obligations()
 	if err != nil {
 		return err
@@ -324,6 +339,16 @@ func LoadSignedRecord(db ethdb.KeyValueReader, row ReplayRow) (*protocol.Record,
 	return m.native.WithWitnesses(m.sidecar.Signatures, m.keys, m.sidecar.KeyRevealWitnesses)
 }
 
+// LoadSignedMaterials retains the already opened replay from this row.
+// No second candidate is materialized to verify or compare a signed record.
+func LoadSignedMaterials(db ethdb.KeyValueReader, row ReplayRow) (protocol.SignedRecord, error) {
+	m, err := loadSignedMaterials(db, row)
+	if err != nil {
+		return protocol.SignedRecord{}, err
+	}
+	return m.native.TakeWitnesses(m.sidecar.Signatures, m.keys, m.sidecar.KeyRevealWitnesses)
+}
+
 // CheckSignedRecord checks reconstructibility in one read view. It does not
 // verify signatures or grant permission to sign or install this height.
 func CheckSignedRecord(db ethdb.KeyValueReader, row ReplayRow) error {
@@ -373,7 +398,8 @@ func loadSignedMaterials(db ethdb.KeyValueReader, row ReplayRow) (_ *signedMater
 		if err != nil {
 			return nil, err
 		}
-		keys[i] = protocol.SigningKey{Algorithm: algorithm, PublicKey: key}
+		// Get may reuse the same backing buffer on the next lookup.
+		keys[i] = protocol.SigningKey{Algorithm: algorithm, PublicKey: bytes.Clone(key)}
 	}
 	if replay.Kind() == protocol.Normal {
 		if len(witness.Sidecar.KeyRevealWitnesses) != 0 {
@@ -387,11 +413,12 @@ func loadSignedMaterials(db ethdb.KeyValueReader, row ReplayRow) (_ *signedMater
 			}
 			// The committed record authenticates this exact opening even if
 			// a later native record updated its last-use height.
+			key = bytes.Clone(key)
 			proof, err := ReadArchivedKeyRevealPoP(db, network, ref, math.MaxUint64)
 			if err != nil {
 				return nil, err
 			}
-			witness.Sidecar.KeyRevealWitnesses = append(witness.Sidecar.KeyRevealWitnesses, protocol.KeyRevealSidecar{Reveal: ref, PublicKey: key, Proof: proof})
+			witness.Sidecar.KeyRevealWitnesses = append(witness.Sidecar.KeyRevealWitnesses, protocol.KeyRevealSidecar{Reveal: ref, PublicKey: key, Proof: bytes.Clone(proof)})
 		}
 	} else if err := checkRevealOpenings(auth.Reveals(), witness.Sidecar.KeyRevealWitnesses); err != nil {
 		return nil, err

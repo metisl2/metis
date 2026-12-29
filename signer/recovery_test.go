@@ -316,7 +316,7 @@ func TestL1ConflictGuardStopsInFlightAuction(t *testing.T) {
 	if _, _, err := s.SignSelection(t.Context(), &open, &r.Selection, selectionBytes(t, r), clock(9)); !errors.Is(err, l1source.ErrFinalityConflict) {
 		t.Fatalf("selection after conflict: %v", err)
 	}
-	if _, err := s.SignResult(t.Context(), &protocol.Record{Header: protocol.ResultHeader{Height: open.Height}}, 0); !errors.Is(err, l1source.ErrFinalityConflict) {
+	if _, err := s.SignResult(t.Context(), protocol.SnapshotSignedRecord(&protocol.Record{Header: protocol.ResultHeader{Height: open.Height}}), 0); !errors.Is(err, l1source.ErrFinalityConflict) {
 		t.Fatalf("result after conflict: %v", err)
 	}
 	if backend.calls != 2 {
@@ -356,7 +356,7 @@ func TestL1ConflictSuppressesSignatureReturnedByBackend(t *testing.T) {
 		}
 		return nil
 	}
-	if sig, err := s.SignResult(t.Context(), r, 0); len(sig) != 0 || !errors.Is(err, l1source.ErrFinalityConflict) {
+	if sig, err := s.SignResult(t.Context(), protocol.SnapshotSignedRecord(r), 0); len(sig) != 0 || !errors.Is(err, l1source.ErrFinalityConflict) {
 		t.Fatalf("backend result escaped the safety halt: sig=%x err=%v", sig, err)
 	}
 	if body, _, err := s.Intent(r.Header.Height, protocol.ResultSigning); body == nil || err != nil {
@@ -417,12 +417,12 @@ func TestRemoteSigningRecovery(t *testing.T) {
 					}
 					return nil
 				}
-				if _, err := s.SignResult(t.Context(), r, 0); !errors.Is(err, context.Canceled) || backend.calls != 0 {
+				if _, err := s.SignResult(t.Context(), protocol.SnapshotSignedRecord(r), 0); !errors.Is(err, context.Canceled) || backend.calls != 0 {
 					t.Fatal("dispatched after the guard stopped a marked request", err)
 				}
 			case "response lost":
 				backend.reply = func([]byte) ([]byte, error) { return nil, errLost }
-				if sig, err := s.SignResult(t.Context(), r, 0); !errors.Is(err, signer.ErrSigningResponseUnknown) || !errors.Is(err, errLost) || len(sig) != 0 {
+				if sig, err := s.SignResult(t.Context(), protocol.SnapshotSignedRecord(r), 0); !errors.Is(err, signer.ErrSigningResponseUnknown) || !errors.Is(err, errLost) || len(sig) != 0 {
 					t.Fatal("ambiguous signature was not fenced", err)
 				}
 				if err := s.ReconcileBatch(1, signer.SigningRetirement{}, nil, nil, true); !errors.Is(err, signer.ErrSigningResponseUnknown) || s.RetiredThrough() != 0 {
@@ -441,7 +441,7 @@ func TestRemoteSigningRecovery(t *testing.T) {
 							t.Fatal("did not stop before persisting the response")
 						}
 					}()
-					_, _ = s.SignResult(t.Context(), r, 0)
+					_, _ = s.SignResult(t.Context(), protocol.SnapshotSignedRecord(r), 0)
 				}()
 				wantUnresolved = true
 			case "persisted":
@@ -460,11 +460,11 @@ func TestRemoteSigningRecovery(t *testing.T) {
 							t.Fatal("did not stop after persisting the response")
 						}
 					}()
-					_, _ = s.SignResult(t.Context(), r, 0)
+					_, _ = s.SignResult(t.Context(), protocol.SnapshotSignedRecord(r), 0)
 				}()
 			case "explicit refusal":
 				backend.reply = func([]byte) ([]byte, error) { return nil, signing.ErrSigningRefused }
-				if _, err := s.SignResult(t.Context(), r, 0); !errors.Is(err, signing.ErrSigningRefused) || errors.Is(err, signer.ErrSigningResponseUnknown) {
+				if _, err := s.SignResult(t.Context(), protocol.SnapshotSignedRecord(r), 0); !errors.Is(err, signing.ErrSigningRefused) || errors.Is(err, signer.ErrSigningResponseUnknown) {
 					t.Fatal("definite refusal was treated as ambiguous", err)
 				}
 			case "late":
@@ -492,7 +492,7 @@ func TestRemoteSigningRecovery(t *testing.T) {
 					first = bytes.Clone(sig)
 					return sig, nil
 				}
-				if sig, err := s.SignResult(t.Context(), r, 0); !errors.Is(err, signer.ErrSigningResponseUnknown) || !errors.Is(err, l1source.ErrFinalityConflict) || len(sig) != 0 {
+				if sig, err := s.SignResult(t.Context(), protocol.SnapshotSignedRecord(r), 0); !errors.Is(err, signer.ErrSigningResponseUnknown) || !errors.Is(err, l1source.ErrFinalityConflict) || len(sig) != 0 {
 					t.Fatal("response was not withheld on finality conflict", err)
 				}
 				wantUnresolved = true
@@ -501,7 +501,7 @@ func TestRemoteSigningRecovery(t *testing.T) {
 			if wantUnresolved {
 				conflict := *r
 				conflict.Header.Time++
-				if _, err := s.SignResult(t.Context(), &conflict, 0); !errors.Is(err, signer.ErrSigningResponseUnknown) {
+				if _, err := s.SignResult(t.Context(), protocol.SnapshotSignedRecord(&conflict), 0); !errors.Is(err, signer.ErrSigningResponseUnknown) {
 					t.Fatal("unresolved response allowed a new signing obligation", err)
 				}
 				if err := s.CloseAttempt(1, 1); !errors.Is(err, signer.ErrSigningResponseUnknown) {
@@ -537,7 +537,7 @@ func TestRemoteSigningRecovery(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer func() { _ = s.Close() }()
-			got, err := s.SignResult(t.Context(), r, 0)
+			got, err := s.SignResult(t.Context(), protocol.SnapshotSignedRecord(r), 0)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -694,7 +694,7 @@ func TestCanceledResponsePersistsRemoteSignature(t *testing.T) {
 	}
 	r := sealSelectionForResult(t, dir, key, true, nil)
 	s := open()
-	if sig, err := s.SignResult(ctx, r, 0); !errors.Is(err, context.Canceled) || errors.Is(err, signer.ErrSigningResponseUnknown) || len(sig) != 0 {
+	if sig, err := s.SignResult(ctx, protocol.SnapshotSignedRecord(r), 0); !errors.Is(err, context.Canceled) || errors.Is(err, signer.ErrSigningResponseUnknown) || len(sig) != 0 {
 		t.Fatalf("cancellation published or stranded the response: %v", err)
 	}
 	if err := s.Close(); err != nil {
@@ -702,7 +702,7 @@ func TestCanceledResponsePersistsRemoteSignature(t *testing.T) {
 	}
 	s = open()
 	defer func() { _ = s.Close() }()
-	if sig, err := s.SignResult(t.Context(), r, 0); err != nil || !bytes.Equal(sig, signed) || backend.calls != 1 {
+	if sig, err := s.SignResult(t.Context(), protocol.SnapshotSignedRecord(r), 0); err != nil || !bytes.Equal(sig, signed) || backend.calls != 1 {
 		t.Fatalf("reopening did not return the original response: %v", err)
 	}
 }
@@ -720,7 +720,7 @@ func TestResultRetryRequiresFrozenRecord(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = s.Close() }()
-	signed, err := s.SignResult(t.Context(), r, 0)
+	signed, err := s.SignResult(t.Context(), protocol.SnapshotSignedRecord(r), 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -737,12 +737,12 @@ func TestResultRetryRequiresFrozenRecord(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			retry := *r
 			tc.change(&retry)
-			if sig, err := s.SignResult(t.Context(), &retry, 0); !errors.Is(err, storage.ErrConflictingSigningIntent) || len(sig) != 0 {
+			if sig, err := s.SignResult(t.Context(), protocol.SnapshotSignedRecord(&retry), 0); !errors.Is(err, storage.ErrConflictingSigningIntent) || len(sig) != 0 {
 				t.Fatalf("changed record returned %d signature bytes, err = %v", len(sig), err)
 			}
 		})
 	}
-	if sig, err := s.SignResult(t.Context(), r, 0); err != nil || !bytes.Equal(sig, signed) {
+	if sig, err := s.SignResult(t.Context(), protocol.SnapshotSignedRecord(r), 0); err != nil || !bytes.Equal(sig, signed) {
 		t.Fatalf("exact retry failed to recover the frozen signature: %v", err)
 	}
 }
@@ -820,7 +820,7 @@ func TestSafeSignerRejectsUnregisteredPredicate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if sig, err := s.SignResult(t.Context(), r, 0); err == nil || sig != nil {
+	if sig, err := s.SignResult(t.Context(), protocol.SnapshotSignedRecord(r), 0); err == nil || sig != nil {
 		t.Fatal("signed a result with an unregistered predicate", err)
 	}
 	if body, _, err := s.Intent(r.Open.Height, protocol.ResultSigning); err != nil || body != nil {
@@ -831,7 +831,7 @@ func TestSafeSignerRejectsUnregisteredPredicate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if sig, err := s.SignResult(t.Context(), r, 0); err == nil || sig != nil {
+	if sig, err := s.SignResult(t.Context(), protocol.SnapshotSignedRecord(r), 0); err == nil || sig != nil {
 		t.Fatal("signed a count fault over malformed SSZ", err)
 	}
 	r.Decision.Predicate = protocol.InvalidCandidateSSZPredicate
@@ -839,7 +839,7 @@ func TestSafeSignerRejectsUnregisteredPredicate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.SignResult(t.Context(), r, 0); err != nil {
+	if _, err := s.SignResult(t.Context(), protocol.SnapshotSignedRecord(r), 0); err != nil {
 		t.Fatal("registered invalidity predicate failed to seal", err)
 	}
 }
@@ -871,7 +871,7 @@ func TestInvalidSelectionBeforeReservation(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = s.Close() }()
-	if signed, err := s.SignResult(t.Context(), r, 0); !errors.Is(err, storage.ErrInvalidStoredSignature) || signed != nil {
+	if signed, err := s.SignResult(t.Context(), protocol.SnapshotSignedRecord(r), 0); !errors.Is(err, storage.ErrInvalidStoredSignature) || signed != nil {
 		t.Fatal("expected rejection of corrupted Selection before Result reservation", err)
 	}
 	if body, _, err := s.Intent(r.Open.Height, protocol.ResultSigning); err != nil || body != nil {
@@ -909,14 +909,14 @@ func TestSafeSignerDecisionWindow(t *testing.T) {
 	}
 	s = open()
 	defer func() { _ = s.Close() }()
-	if _, err := s.SignResult(t.Context(), r, 0); err == nil || err.Error() != "result uses superseded delivery round" {
+	if _, err := s.SignResult(t.Context(), protocol.SnapshotSignedRecord(r), 0); err == nil || err.Error() != "result uses superseded delivery round" {
 		t.Fatalf("obsolete worker reserved Result: %v", err)
 	}
-	if _, err := s.SignResult(t.Context(), r, 1); err == nil || err.Error() != "result window differs from durable delivery authorization" {
+	if _, err := s.SignResult(t.Context(), protocol.SnapshotSignedRecord(r), 1); err == nil || err.Error() != "result window differs from durable delivery authorization" {
 		t.Fatalf("caller-supplied round bypassed window binding: %v", err)
 	}
 	r.Decision.DecisionWindowStart, r.Header.Time = notice.WindowStart, notice.RevealDeadline
-	if _, err := s.SignResult(t.Context(), r, 1); err == nil || err.Error() != "result differs from signing context or BodyRoot" {
+	if _, err := s.SignResult(t.Context(), protocol.SnapshotSignedRecord(r), 1); err == nil || err.Error() != "result differs from signing context or BodyRoot" {
 		t.Fatalf("accepted an unrelated BodyRoot: %v", err)
 	}
 	r.Header.BodyRoot, err = r.BodyRoot()
@@ -945,7 +945,7 @@ func TestSafeSignerDecisionWindow(t *testing.T) {
 	}
 	result, recovery := make(chan error, 1), make(chan error, 1)
 	go func() {
-		_, err := s.SignResult(t.Context(), r, 1)
+		_, err := s.SignResult(t.Context(), protocol.SnapshotSignedRecord(r), 1)
 		result <- err
 	}()
 	select {

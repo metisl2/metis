@@ -36,8 +36,8 @@ type replayPlan struct {
 	attempt uint64
 }
 
-func signedPlan(r *protocol.Record) replayPlan {
-	return replayPlan{r.BuildContext(), r.Open.Attempt}
+func signedPlan(r protocol.SignedRecord) replayPlan {
+	return replayPlan{r.BuildContext(), r.Attempt()}
 }
 
 func provenPlan(r *protocol.PublicReplay) replayPlan {
@@ -239,18 +239,19 @@ func (n *Node) ImportPublishedRecord(ctx context.Context, raw []byte, expected p
 	if n.halted {
 		return consensus.ErrSafetyHalt
 	}
-	r, err := protocol.DecodeRecord(raw)
+	r, err := protocol.DecodeSignedRecord(raw)
 	if err != nil {
 		return err
 	}
-	if r.Header.Height != n.head.H+1 || r.Header.Height != expected.Header().Height {
+	if r.Header().Height != n.head.H+1 || r.Header().Height != expected.Header().Height {
 		return errors.New("signed record differs from published replay inputs")
 	}
 	raw, r, err = n.selectNextRecord(raw, r)
 	if err != nil {
 		return err
 	}
-	input, err := r.PublicReplay()
+	r, err = r.Open()
+	input := r.Native().Public()
 	if err != nil {
 		return err
 	}
@@ -274,22 +275,22 @@ func (n *Node) ReplaySigned(ctx context.Context, b storage.SignedReplay, matches
 	if n.halted {
 		return protocol.SignedHeader{}, consensus.ErrSafetyHalt
 	}
-	r, err := protocol.DecodeRecord(b.Record)
+	r, err := protocol.DecodeSignedRecord(b.Record)
 	if err != nil {
 		return protocol.SignedHeader{}, errors.Join(ErrInvalidSignedReplay, err)
 	}
-	if matches != nil && !matches(r.Header) {
+	if matches != nil && !matches(r.Header()) {
 		return protocol.SignedHeader{}, ErrInvalidSignedReplay
 	}
-	signed := protocol.SignedHeader{Header: r.Header, Signature: r.Signature}
-	if r.Header.Height <= n.head.H {
-		_, err := n.checkInstalledRecord(b.Record, r)
-		if err == nil && retainReceipt != nil && r.Header.Height == n.head.H {
-			err = retainReceipt(signed)
+	signed := r.SignedHeader()
+	if r.Header().Height <= n.head.H {
+		_, _, err := n.checkInstalledRecord(b.Record, r)
+		if err == nil && retainReceipt != nil && r.Header().Height == n.head.H {
+			err = retainReceipt(signed.Clone())
 		}
 		return signed, err
 	}
-	if r.Header.Height != n.head.H+1 {
+	if r.Header().Height != n.head.H+1 {
 		return signed, errors.New("nonconsecutive history")
 	}
 	b.Record, r, err = n.selectNextRecord(b.Record, r)
@@ -300,12 +301,12 @@ func (n *Node) ReplaySigned(ctx context.Context, b storage.SignedReplay, matches
 		return signed, err
 	}
 	defer func() { n.replaySource = nil }()
-	return signed, n.importRecord(ctx, b.Record, r, func(verified *protocol.Record, _ protocol.Head) error {
+	return signed, n.importRecord(ctx, b.Record, r, func(verified protocol.SignedRecord, _ protocol.Head) error {
 		if err := n.checkReplayAuction(verified, signer, observed); err != nil {
 			return err
 		}
 		if retainReceipt != nil {
-			return retainReceipt(signed)
+			return retainReceipt(signed.Clone())
 		}
 		return nil
 	})
@@ -317,22 +318,22 @@ func (n *Node) ReplayBundle(ctx context.Context, b storage.ReplayBundle, signer 
 	if n.halted {
 		return protocol.SignedHeader{}, consensus.ErrSafetyHalt
 	}
-	r, err := protocol.DecodeRecord(b.Record)
+	r, err := protocol.DecodeSignedRecord(b.Record)
 	if err != nil {
 		return protocol.SignedHeader{}, err
 	}
-	signed := protocol.SignedHeader{Header: r.Header, Signature: r.Signature}
-	if r.Header.Height <= n.head.H {
-		_, err = n.checkInstalledRecord(b.Record, r)
+	signed := r.SignedHeader()
+	if r.Header().Height <= n.head.H {
+		_, _, err = n.checkInstalledRecord(b.Record, r)
 		return signed, err
 	}
-	if r.Header.Height != n.head.H+1 {
+	if r.Header().Height != n.head.H+1 {
 		return signed, errors.New("nonconsecutive history")
 	}
 	return signed, n.replayNext(ctx, b, r, signer, observed)
 }
 
-func (n *Node) replayNext(ctx context.Context, b storage.ReplayBundle, r *protocol.Record, signer *rolesigner.Signer, observed *protocol.PublicAuction) error {
+func (n *Node) replayNext(ctx context.Context, b storage.ReplayBundle, r protocol.SignedRecord, signer *rolesigner.Signer, observed *protocol.PublicAuction) error {
 	var err error
 	b.Record, r, err = n.selectNextRecord(b.Record, r)
 	if err != nil {
@@ -343,7 +344,7 @@ func (n *Node) replayNext(ctx context.Context, b storage.ReplayBundle, r *protoc
 	}
 	defer func() { n.replaySource = nil }()
 	verifyCtx, end := telemetry.Start(ctx, "sync", "replay_verify")
-	expected, err := n.verifyAuctionWitness(verifyCtx, r, b.Witness, signer, observed)
+	expected, err := n.verifyAuctionWitness(verifyCtx, &r, b.Witness, signer, observed)
 	end(telemetry.Result(err))
 	if err != nil {
 		return err
@@ -351,8 +352,8 @@ func (n *Node) replayNext(ctx context.Context, b storage.ReplayBundle, r *protoc
 	return n.importRecord(ctx, b.Record, r, matchReplayHead(expected))
 }
 
-func matchReplayHead(expected protocol.Head) func(*protocol.Record, protocol.Head) error {
-	return func(_ *protocol.Record, actual protocol.Head) error {
+func matchReplayHead(expected protocol.Head) func(protocol.SignedRecord, protocol.Head) error {
+	return func(_ protocol.SignedRecord, actual protocol.Head) error {
 		if actual != expected {
 			return errors.New("independent replay differs")
 		}
@@ -385,16 +386,16 @@ func (n *Node) ReplayArchive(ctx context.Context, through uint64, signer *rolesi
 		if err != nil {
 			return err
 		}
-		r, err := protocol.DecodeRecord(b.Record)
+		r, err := protocol.DecodeSignedRecord(b.Record)
 		if err != nil {
 			return fmt.Errorf("record at %d: %w", h, err)
 		}
-		if r.Header.Height != h {
-			return fmt.Errorf("archive returned height %d for %d", r.Header.Height, h)
+		if r.Header().Height != h {
+			return fmt.Errorf("archive returned height %d for %d", r.Header().Height, h)
 		}
 		var want common.Hash
 		if installedID != nil {
-			want, err = installedID(protocol.SignedHeader{Header: r.Header, Signature: r.Signature})
+			want, err = installedID(r.SignedHeader())
 			if err != nil {
 				return err
 			}
@@ -417,6 +418,11 @@ func (n *History) nativeSource(r *protocol.PublicReplay) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	return n.nativeSourceAt(r, parent)
+}
+
+func (n *History) nativeSourceAt(r *protocol.PublicReplay, parent common.Hash) ([]byte, error) {
+	build := r.Body().BuildContext()
 	ref, raw, err := storage.ReadReferencedSource(n.cl, r.Header().Height)
 	if err != nil {
 		return nil, err
@@ -744,68 +750,104 @@ func (n *History) ExportArchive(ctx context.Context, h uint64) (Archive, error) 
 	return a, nil
 }
 
-// VerifyInstalledPenalty rejudges the signed decision on its historical parent
-// using the supplied native witness or the historical execution state. An
-// omitted Source uses this height's retained native History. No evidence or
-// coverage is written.
-func (n *Node) VerifyInstalledPenalty(ctx context.Context, h uint64, b storage.ReplayBundle) (*protocol.Record, *consensus.CandidateOpening, error) {
+// CheckSignedOverlap binds the archive request before accepting conflict
+// evidence. Read the optional witness only for an installed public-only
+// penalty and reuse the delivery already checked against its projection.
+func (n *Node) CheckSignedOverlap(ctx context.Context, h uint64, raw []byte, expected *protocol.PublicReplay, readHistory func() (*l1source.History, error), readWitness func() ([]byte, error)) error {
 	if n.halted {
-		return nil, nil, consensus.ErrSafetyHalt
+		return consensus.ErrSafetyHalt
 	}
-	view := n.History()
-	installed, err := view.Records().InstalledReplay(h)
+	input, err := protocol.DecodeSignedRecord(raw)
 	if err != nil {
-		return nil, nil, err
+		return err
 	}
-	r, err := protocol.DecodeRecord(b.Record)
+	if input.Header().Height != h {
+		return fmt.Errorf("signed record differs from published replay inputs: archive returned height %d for %d", input.Header().Height, h)
+	}
+	row, opened, err := n.checkInstalledRecord(raw, input)
 	if err != nil {
-		return nil, nil, err
+		return err
 	}
-	full, err := r.NativeReplay()
-	if err != nil || full.Public().Kind() != protocol.InvalidPayload || !installed.Public().Equal(full.Public()) {
-		return nil, nil, errors.Join(err, errors.New("signed penalty differs from installed replay"))
+	p := row.Public()
+	if expected != nil && !p.Equal(*expected) {
+		return errors.New("signed record differs from published replay inputs")
 	}
-	if b.Source == nil {
-		b.Source, err = view.nativeSource(new(installed.Public()))
+	src, err := readHistory()
+	if err != nil {
+		return err
+	}
+	if _, ok := row.Native(); ok || p.Kind() != protocol.InvalidPayload {
+		return n.ObserveReplayHistory(&p, src)
+	}
+	witness, err := readWitness()
+	if err != nil {
+		return err
+	}
+	bundle := storage.ReplayBundle{Witness: witness}
+	if src != nil {
+		bundle.Source, err = json.Marshal(src)
 		if err != nil {
-			return nil, nil, err
+			return err
 		}
 	}
+	_, err = n.verifyInstalledPenalty(ctx, row, opened, bundle)
+	return err
+}
+
+// Rejudge an opened penalty against its historical parent. This does not
+// install a replacement, alter coverage or restore signing privileges.
+func (n *Node) verifyInstalledPenalty(ctx context.Context, installed storage.ReplayRow, r protocol.SignedRecord, b storage.ReplayBundle) (*consensus.CandidateOpening, error) {
+	h := installed.Public().Header().Height
+	view := n.History()
 	work, err := view.replayedNode(ctx, h-1)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
+	}
+	if b.Source == nil {
+		// The verified parent already includes its Published root, even across
+		// consensus-only heights. Still require the installed native History.
+		if work.head != r.BuildContext().Parent {
+			return nil, errors.New("penalty differs from replayed parent")
+		}
+		b.Source, err = view.nativeSourceAt(new(installed.Public()), work.source.parentRoot)
+		if err != nil {
+			return nil, err
+		}
 	}
 	var next protocol.Head
 	var opening *consensus.CandidateOpening
 	if b.Witness == nil {
-		// Signed Batch archives can contain just H.ssz. Use the same native
-		// verification as forward import when the parent ledger is available.
-		if err := work.prepareReplaySource(b.Source, signedPlan(r), n.HaltL1Source); err != nil {
-			return nil, nil, err
-		}
-		result, err := work.verificationRound().Verify(ctx, r)
+		// A signed Batch can omit the execution witness. Execute on the
+		// historical ledger, but compare finality against the full live view.
+		anchor, _, err := view.archiveVerifier().verifyArchiveSource(work.archiveCursor(), work.source.parentRoot, signedPlan(r), b.Source, n.HaltL1Source)
 		if err != nil {
-			return nil, nil, err
+			return nil, err
+		}
+		round := work.verificationRound()
+		round.Planned = func(common.Hash) (l1source.Anchor, error) { return anchor, nil }
+		result, _, err := round.VerifyMaterial(ctx, r)
+		if err != nil {
+			return nil, err
 		}
 		next = result.Head
 		if candidate := result.Execution.Opening(); candidate != nil {
 			opening, err = consensus.NewCandidateOpening(candidate)
 			if err != nil {
-				return nil, nil, err
+				return nil, err
 			}
 		}
 	} else {
 		cursor, candidate, err := view.AdvanceArchiveCursor(ctx, work.archiveCursor(), r, b, nil, n.HaltL1Source)
 		if err != nil {
-			return nil, nil, err
+			return nil, err
 		}
 		next, opening = cursor.Head, candidate
 	}
 	head, err := view.Records().InstalledHeadAt(h)
 	if err != nil || next != head {
-		return nil, nil, errors.Join(err, errors.New("penalty differs from installed head"))
+		return nil, errors.Join(err, errors.New("penalty differs from installed head"))
 	}
-	return r, opening, nil
+	return opening, nil
 }
 
 // RestoreCandidate verifies a signed invalid decision and its isolated witness
@@ -815,7 +857,23 @@ func (n *Node) RestoreCandidate(ctx context.Context, h uint64, b storage.ReplayB
 		return errors.New("missing native penalty witness")
 	}
 	b.Source = nil // Candidate repair requires the installed native History.
-	r, opening, err := n.VerifyInstalledPenalty(ctx, h, b)
+	if n.halted {
+		return consensus.ErrSafetyHalt
+	}
+	installed, err := n.Records().InstalledReplay(h)
+	if err != nil {
+		return err
+	}
+	r, err := protocol.DecodeSignedRecord(b.Record)
+	if err != nil {
+		return err
+	}
+	r, err = r.Open()
+	full := r.Native()
+	if err != nil || full.Public().Kind() != protocol.InvalidPayload || !installed.Public().Equal(full.Public()) {
+		return errors.Join(err, errors.New("signed penalty differs from installed replay"))
+	}
+	opening, err := n.verifyInstalledPenalty(ctx, installed, r, b)
 	if err != nil {
 		return err
 	}
@@ -833,7 +891,7 @@ func (n *Node) RestoreCandidate(ctx context.Context, h uint64, b storage.ReplayB
 			return err
 		}
 	}
-	if err = rows.Put(storage.InvalidCandidateKey(h), r.OriginalInput); err != nil {
+	if err = rows.Put(storage.InvalidCandidateKey(h), full.AppendOriginal(nil)); err != nil {
 		return err
 	}
 	if err = rows.Delete(storage.MissingCandidateKey(h)); err != nil {

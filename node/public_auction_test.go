@@ -204,7 +204,15 @@ func TestPublicAuctionConflict(t *testing.T) {
 	}
 	s = sequencerSigner(t, sequencerDir, 2)
 	var restored bool
-	if err := s.CheckResultAuthorization(r, false, func(saved *protocol.DeliveryAuthorization) error {
+	nativeResult, err := r.NativeReplay()
+	if err != nil {
+		t.Fatal(err)
+	}
+	material, err := nativeResult.BindRecord(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.CheckResultAuthorization(material, false, func(saved *protocol.DeliveryAuthorization) error {
 		restored = saved.Open.Open == selected.Open && bytes.Equal(saved.Open.Signature, selected.OpenSignature) &&
 			saved.Selected.Selection == selected.Selection && bytes.Equal(saved.Selected.Signature, selected.SelectionSignature)
 		return nil

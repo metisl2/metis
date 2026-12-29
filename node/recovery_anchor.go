@@ -395,7 +395,7 @@ func settlementConflict(id common.Hash, p protocol.PublicReplay, f *protocol.Nat
 	}{id, record, anchor, evidence})
 }
 
-func (n *workingState) verifyRecovered(ctx context.Context, r *protocol.PublicReplay, full *protocol.NativeReplay, signed *protocol.Record, raw []byte, scope publication.PenaltyRange) (transition, error) {
+func (n *workingState) verifyRecovered(ctx context.Context, r *protocol.PublicReplay, full *protocol.NativeReplay, signed *protocol.SignedRecord, raw []byte, scope publication.PenaltyRange) (transition, error) {
 	build := r.Body().BuildContext()
 	if err := n.image.Schedule.CheckProduction(build, r.Body().Attempt()); err != nil {
 		return transition{}, err
@@ -423,11 +423,11 @@ func (n *workingState) verifyRecovered(ctx context.Context, r *protocol.PublicRe
 		if full == nil {
 			return transition{}, protocol.ErrMissingCandidate
 		}
-		verified, err := round.VerifyStored(ctx, signed, *full)
+		verified, _, err := round.VerifyMaterial(ctx, *signed)
 		if err != nil {
 			return transition{}, err
 		}
-		result = verified.Successor
+		result = verified
 	} else {
 		var err error
 		if full != nil {

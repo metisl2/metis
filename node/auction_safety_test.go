@@ -1067,7 +1067,7 @@ func TestProductionSigningRecovery(t *testing.T) {
 			if tc.cause == nil {
 				round := n.auction()
 				round.PublicKey = func(protocol.KeyRecord) ([]byte, error) { return nil, protocol.ErrPublicKeyUnavailable }
-				if raw, err := round.RecoverResult(t.Context(), v); !errors.Is(err, protocol.ErrPublicKeyUnavailable) || errors.Is(err, storage.ErrConflictingSigningIntent) || len(raw) != 0 {
+				if raw, err := round.RecoverResult(t.Context(), v); !errors.Is(err, protocol.ErrPublicKeyUnavailable) || errors.Is(err, storage.ErrConflictingSigningIntent) || raw != nil {
 					t.Fatal("temporary key lookup failure classified as a conflict", err)
 				}
 				unavailable := errors.New("signing guard read unavailable")
@@ -1119,7 +1119,7 @@ func TestProductionSigningRecovery(t *testing.T) {
 				if tc.name == "malformed materials" {
 					materials = []byte{1}
 				} else {
-					var saved rolesigner.ResultMaterials
+					var saved protocol.ResultMaterials
 					if err := protocol.UnmarshalSSZ(&saved, materials); err != nil {
 						t.Fatal(err)
 					}
@@ -1259,7 +1259,7 @@ func TestResultWitnessRecovery(t *testing.T) {
 			if restored, err := f.n.ProduceBlock(t.Context(), &f.clock, v, Production{}); err != nil || !bytes.Equal(restored, raw) {
 				t.Fatal("valid recovery failed", err)
 			}
-			if err := v.CheckInstalledDecision(r); err != nil {
+			if err := checkInstalledDecision(v, r); err != nil {
 				t.Fatal("valid Result history rejected", err)
 			}
 			if err := v.Close(); err != nil {
@@ -1316,7 +1316,7 @@ func TestResultWitnessRecovery(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			var saved rolesigner.ResultMaterials
+			var saved protocol.ResultMaterials
 			if err := protocol.UnmarshalSSZ(&saved, materials); err != nil {
 				t.Fatal(err)
 			}
@@ -1332,7 +1332,7 @@ func TestResultWitnessRecovery(t *testing.T) {
 			defer func() { _ = v.Close() }()
 			v.OnSigningStage = func(p protocol.SigningPurpose, stage string) { t.Errorf("unexpected %s %s", p, stage) }
 			r.Signature = nil
-			if sig, err := v.SignResult(t.Context(), r, saved.Recovery.RecoveryRound); !errors.Is(err, storage.ErrConflictingSigningIntent) || len(sig) != 0 {
+			if sig, err := v.SignResult(t.Context(), protocol.SnapshotSignedRecord(r), saved.Recovery.RecoveryRound); !errors.Is(err, storage.ErrConflictingSigningIntent) || len(sig) != 0 {
 				t.Fatal("signer returned a signature for inconsistent witnesses", err)
 			}
 			recovered, err := f.n.ProduceBlock(t.Context(), &f.clock, v, Production{})
@@ -1740,7 +1740,7 @@ func TestSealedResultRecoveryJournal(t *testing.T) {
 				if err != nil || r.Header != sealed.Record.Header {
 					t.Fatal("wrong recovered Result", err)
 				}
-				if err := v.CheckInstalledDecision(r); err != nil {
+				if err := checkInstalledDecision(v, r); err != nil {
 					t.Fatal(err)
 				}
 				return
@@ -1790,10 +1790,10 @@ func TestSealedResultRecoveryJournal(t *testing.T) {
 				t.Fatal(err)
 			}
 			v = validatorSigner(t, dir, 1)
-			if err := f.val.CheckInstalledDecision(&sealed.Record); err != nil {
+			if err := checkInstalledDecision(f.val, &sealed.Record); err != nil {
 				t.Fatal("unrelated journal rejected import", err)
 			}
-			if err := v.CheckInstalledDecision(&sealed.Record); !errors.Is(err, wantErr) {
+			if err := checkInstalledDecision(v, &sealed.Record); !errors.Is(err, wantErr) {
 				t.Error("accepted inconsistent local Result history", err)
 			}
 			v.OnSigningStage = func(p protocol.SigningPurpose, stage string) { t.Errorf("unexpected %s %s", p, stage) }
@@ -1842,7 +1842,7 @@ func TestSealedDeliveryCorruption(t *testing.T) {
 			if err != nil || sealed.Record.Header.Kind != uint8(protocol.Normal) {
 				t.Fatal("wrong Result", err)
 			}
-			if err := v.CheckInstalledDecision(&sealed.Record); err != nil {
+			if err := checkInstalledDecision(v, &sealed.Record); err != nil {
 				t.Fatal("intact receipt rejected", err)
 			}
 			if installed {
@@ -1918,7 +1918,7 @@ func TestSealedDeliveryCorruption(t *testing.T) {
 				t.Fatal(err)
 			}
 			v = validatorSigner(t, dir, 1)
-			if err := v.CheckInstalledDecision(&sealed.Record); !errors.Is(err, storage.ErrConflictingSigningIntent) {
+			if err := checkInstalledDecision(v, &sealed.Record); !errors.Is(err, storage.ErrConflictingSigningIntent) {
 				t.Error("incorrect receipt conflict classification", err)
 			}
 			v.OnSigningStage = func(p protocol.SigningPurpose, stage string) { t.Errorf("unexpected %s %s", p, stage) }
@@ -1942,4 +1942,9 @@ func TestSealedDeliveryCorruption(t *testing.T) {
 			}
 		})
 	}
+}
+
+func checkInstalledDecision(s *rolesigner.Signer, r *protocol.Record) error {
+	_, err := s.CheckInstalledDecision(protocol.SnapshotSignedRecord(r))
+	return err
 }

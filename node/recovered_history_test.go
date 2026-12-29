@@ -61,7 +61,7 @@ func TestRecoveredHistoryComparison(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		record, err := protocol.DecodeRecord(bundle.Record)
+		record, err := protocol.DecodeSignedRecord(bundle.Record)
 		if err != nil {
 			t.Fatal(err)
 		}

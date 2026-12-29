@@ -503,18 +503,18 @@ func (n *Node) restorePending(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if err := n.checkPendingPathState(ctx, data); err != nil || n.halted {
-		return err
-	}
-	return n.Import(ctx, data)
-}
-
-func (n *Node) checkPendingPathState(ctx context.Context, data []byte) error {
-	record, err := protocol.DecodeRecord(data)
+	record, err := protocol.DecodeSignedRecord(data)
 	if err != nil {
 		return err
 	}
-	if err := n.image.Schedule.CheckProduction(record.BuildContext(), record.Open.Attempt); err != nil {
+	if err := n.checkPendingPathState(ctx, record); err != nil || n.halted {
+		return err
+	}
+	return n.importDecoded(ctx, data, record)
+}
+
+func (n *Node) checkPendingPathState(ctx context.Context, record protocol.SignedRecord) error {
+	if err := n.image.Schedule.CheckProduction(record.BuildContext(), record.Attempt()); err != nil {
 		return err
 	}
 	durableRoot := n.durablePathRoot()
@@ -554,15 +554,22 @@ func (n *Node) Import(ctx context.Context, data []byte) error {
 	if n.halted {
 		return consensus.ErrSafetyHalt
 	}
-	r, err := protocol.DecodeRecord(data)
+	r, err := protocol.DecodeSignedRecord(data)
 	if err != nil {
 		return err
 	}
-	if r.Header.Height <= n.head.H {
-		_, err = n.checkInstalledRecord(data, r)
+	return n.importDecoded(ctx, data, r)
+}
+
+func (n *Node) importDecoded(ctx context.Context, data []byte, r protocol.SignedRecord) error {
+	if n.halted {
+		return consensus.ErrSafetyHalt
+	}
+	if r.Header().Height <= n.head.H {
+		_, _, err := n.checkInstalledRecord(data, r)
 		return err
 	}
-	data, r, err = n.selectNextRecord(data, r)
+	data, r, err := n.selectNextRecord(data, r)
 	if err != nil {
 		return err
 	}
@@ -571,57 +578,57 @@ func (n *Node) Import(ctx context.Context, data []byte) error {
 
 // Resolve signed conflicts after binding the request but before checking
 // the Source, delivery or witness. A retry can only install the WAL entry.
-func (n *Node) selectNextRecord(data []byte, r *protocol.Record) ([]byte, *protocol.Record, error) {
-	if n.observed != nil && r.Header != n.observed.Header {
+func (n *Node) selectNextRecord(data []byte, r protocol.SignedRecord) ([]byte, protocol.SignedRecord, error) {
+	if n.observed != nil && r.Header() != n.observed.Header {
 		round := n.round()
-		incoming := protocol.SignedHeader{Header: r.Header, Signature: r.Signature}
+		incoming := r.SignedHeader()
 		if err := round.AuthenticateNextHeader(incoming); err != nil {
-			return nil, nil, err
+			return nil, protocol.SignedRecord{}, err
 		}
 		if err := round.AuthenticateNextHeader(*n.observed); err != nil {
-			return nil, nil, err
+			return nil, protocol.SignedRecord{}, err
 		}
-		return nil, nil, n.haltOnConflict(data)
+		return nil, protocol.SignedRecord{}, n.haltOnConflict(data)
 	}
 	saved, err := storage.PendingRecord(n.cl)
 	if err != nil {
-		return nil, nil, err
+		return nil, protocol.SignedRecord{}, err
 	}
 	if saved == nil || bytes.Equal(saved, data) {
 		return data, r, nil
 	}
-	prior, err := protocol.DecodeRecord(saved)
+	prior, err := protocol.DecodeSignedRecord(saved)
 	if err != nil {
-		return nil, nil, err
+		return nil, protocol.SignedRecord{}, err
 	}
-	if err := n.checkConflict(prior, data, r); err != nil {
-		return nil, nil, err
+	if prior, err = n.checkConflict(prior, data, r); err != nil {
+		return nil, protocol.SignedRecord{}, err
 	}
 	return saved, prior, nil
 }
 
-func (n *Node) importRecord(ctx context.Context, data []byte, r *protocol.Record, check func(*protocol.Record, protocol.Head) error) (retErr error) {
+func (n *Node) importRecord(ctx context.Context, data []byte, m protocol.SignedRecord, check func(protocol.SignedRecord, protocol.Head) error) (retErr error) {
 	ctx, end := telemetry.Start(ctx, "sync", "install")
 	defer func() { end(telemetry.Result(retErr)) }()
 	// A verified successor appends to permanent history. Carry the matched
 	// prefix across this commit only if neither store changed beforehand.
 	carryMatches := n.settlement.current.Load() != nil && n.runtime.matchedAt == n.runtime.historyWrites()
 	replayCtx, endReplay := telemetry.Start(ctx, "sync", "replay_local")
-	next, replay, err := n.verify(replayCtx, r)
+	next, m, err := n.verify(replayCtx, m)
 	endReplay(telemetry.Result(err))
 	if err != nil {
 		return err
 	}
-	if err := n.checkRetainedResult(r); err != nil {
+	if err := n.checkRetainedResult(m); err != nil {
 		return err
 	}
 	if check != nil {
-		if err := check(r, next.head); err != nil {
+		if err := check(m, next.head); err != nil {
 			return err
 		}
 	}
 	network := protocol.NetworkInstanceID(n.image.NetworkInstanceID())
-	for _, signer := range r.SignerKeys {
+	for _, signer := range m.SignerKeys() {
 		ref := signer.Record(network)
 		if _, err := n.PublicKey(ref); err == nil {
 			continue
@@ -630,7 +637,7 @@ func (n *Node) importRecord(ctx context.Context, data []byte, r *protocol.Record
 			return err
 		}
 	}
-	plan := r.BuildContext().PublicationPlan
+	plan := m.BuildContext().PublicationPlan
 	if err := n.prepareRecord(data, plan, next.head.ExecutionRoot); err != nil {
 		return err
 	}
@@ -643,7 +650,8 @@ func (n *Node) importRecord(ctx context.Context, data []byte, r *protocol.Record
 	telemetry.Height(ctx, next.head.H)
 	previousPublication := n.source.parentRoot
 	parentRoles := n.native
-	if err = n.publishNative(next, replay, r); err != nil {
+	replay := m.Native()
+	if err = n.publish(next, replay.Public(), func(rows ethdb.Batch) error { return storage.StoreSignedReplay(rows, m) }); err != nil {
 		return err
 	}
 	if carryMatches {

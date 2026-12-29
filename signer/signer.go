@@ -138,10 +138,21 @@ func (s *Signer) SignOpen(ctx context.Context, o *protocol.Open, plan []byte) (p
 
 func (s *Signer) SignBid(ctx context.Context, o *protocol.Open, plan []byte, b *protocol.Bid, original []byte, clock Clock) (protocol.NativeSignature, error) {
 	saved := &storage.BidOpen{Open: *o, Plan: plan}
-	sig, _, err := seal(ctx, s, o.NetworkInstanceID, o.Context(), o.Attempt, o.Parent.BlockID, o.Height, protocol.BidSigning, b, saved, &deadline{clock, o.BidDeadline}, func(_ storage.SigningSlot, _ []byte) ([]byte, error) {
+	sig, _, err := seal(ctx, s, o.NetworkInstanceID, o.Context(), o.Attempt, o.Parent.BlockID, o.Height, protocol.BidSigning, b, saved, &deadline{clock, o.BidDeadline}, func(slot storage.SigningSlot, _ []byte) ([]byte, error) {
 		id, err := o.AuctionID()
 		if err != nil || id != b.AuctionID {
 			return nil, errors.Join(storage.ErrConflictingSigningIntent, err)
+		}
+		// Recheck under the journal lock after evaluation. An expired
+		// request may still recover a sealed response, never reserve a bid.
+		if clock.Now() > o.BidDeadline {
+			exists, err := slot.HasIntent(s.db)
+			if err != nil {
+				return nil, err
+			}
+			if !exists {
+				return nil, s.expireIntent(ctx, o.Height, protocol.BidSigning, false)
+			}
 		}
 		return original, nil
 	}, o.Attempt, b.Amount)
@@ -188,12 +199,11 @@ func (s *Signer) checkDutySchedule(height uint64) error {
 	if err != nil || header == nil {
 		return err
 	}
-	decision, err := DecodeResultMaterials(header, materials)
+	_, decision, err := decodeResultMaterials(header, materials)
 	if err != nil {
 		return err
 	}
-	r := &decision.Record
-	if err := s.schedule.CheckProduction(r.BuildContext(), r.Open.Attempt); err != nil {
+	if err := s.schedule.CheckProduction(decision.BuildContext(), decision.Attempt()); err != nil {
 		return errors.Join(storage.ErrConflictingSigningIntent, err)
 	}
 	return nil
@@ -393,17 +403,13 @@ func (s *Signer) SignSelection(ctx context.Context, o *protocol.Open, selected *
 	})
 }
 
-// ResultMaterials are private journal data used to resume the exact Result request.
-type ResultMaterials struct {
-	Recovery protocol.DeliveryRecovery
-	Record   protocol.Record
-}
-
-func (s *Signer) SignResult(ctx context.Context, r *protocol.Record, expectedRound uint64) (protocol.NativeSignature, error) {
+// SignResult reads the journal and current delivery authorization under
+// the signing lock, even when the evaluated opening is already available.
+func (s *Signer) SignResult(ctx context.Context, m protocol.SignedRecord, expectedRound uint64) (protocol.NativeSignature, error) {
 	ctx, end := telemetry.Start(ctx, "auction", "result_sign")
-	h := &r.Header
-	sig, fresh, err := seal(ctx, s, h.NetworkInstanceID, r.BuildContext(), r.Open.Attempt, h.ParentID, h.Height, protocol.ResultSigning, h, nil, nil, func(slot storage.SigningSlot, body []byte) ([]byte, error) {
-		return s.prepareResult(slot, body, r, expectedRound)
+	h := m.Header()
+	sig, fresh, err := seal(ctx, s, h.NetworkInstanceID, m.BuildContext(), m.Attempt(), h.ParentID, h.Height, protocol.ResultSigning, &h, nil, nil, func(slot storage.SigningSlot, body []byte) ([]byte, error) {
+		return s.prepareResult(slot, body, m, expectedRound)
 	})
 	if t := telemetry.From(ctx); fresh && t != nil {
 		t.Signed.WithLabelValues(telemetry.Kind(h.Kind)).Inc()
@@ -858,17 +864,23 @@ func (s *Signer) BidReceipts(o protocol.Open) ([]protocol.SignedBid, error) {
 	return entries, nil
 }
 
-func (s *Signer) CheckInstalledDecision(r *protocol.Record) error {
+// CheckInstalledDecision keeps the checked WAL opening available for
+// comparison with a separately recovered result.
+func (s *Signer) CheckInstalledDecision(r protocol.SignedRecord) (protocol.SignedRecord, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.pendingRemote {
-		return ErrSigningResponseUnknown
+		return protocol.SignedRecord{}, ErrSigningResponseUnknown
 	}
-	replay, err := r.NativeReplay()
+	opened, err := r.Open()
 	if err != nil {
-		return err
+		return protocol.SignedRecord{}, err
 	}
-	return s.checkReplayDecision(&replay, nil)
+	replay := opened.Native()
+	if err := s.checkReplayDecision(&replay, nil); err != nil {
+		return protocol.SignedRecord{}, err
+	}
+	return opened, nil
 }
 
 func (s *Signer) checkReplayDecision(r *protocol.NativeReplay, rows ethdb.Batch) error {
@@ -916,15 +928,16 @@ func (s *Signer) checkReplayDecision(r *protocol.NativeReplay, rows ethdb.Batch)
 	}
 	// Replay records omit KeyReveal witnesses. A local Result binds both
 	// the authorized window and the required witness prefix in every round.
-	var sealed *ResultMaterials
+	var sealed *sealedResult
 	if header != nil {
-		sealed, err = DecodeResultMaterials(header, materials)
+		recovery, opened, err := decodeResultMaterials(header, materials)
 		if err != nil {
 			return err
 		}
-		if !r.Matches(&sealed.Record) {
+		if !r.Equal(opened.Native()) {
 			return errors.Join(storage.ErrConflictingSigningIntent, errors.New("frozen Result differs from installed replay inputs"))
 		}
+		sealed = &sealedResult{Recovery: recovery, Record: opened}
 	}
 	if err := s.checkReplayAuthorization(r, sealed); err != nil {
 		return err
@@ -1029,7 +1042,7 @@ func (s *Signer) RememberAuthorization(height uint64, current *protocol.Delivery
 	return storage.RememberAuthorization(s.db, height, current, compare)
 }
 
-func (s *Signer) CheckResultAuthorization(r *protocol.Record, isValidator bool, check func(*protocol.DeliveryAuthorization) error, halt func([]byte) error) error {
+func (s *Signer) CheckResultAuthorization(r protocol.SignedRecord, isValidator bool, check func(*protocol.DeliveryAuthorization) error, halt func([]byte) error) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.pendingRemote {
@@ -1048,9 +1061,9 @@ func (s *Signer) CheckResultAuthorization(r *protocol.Record, isValidator bool, 
 			return err
 		}
 	}
-	replay, err := r.NativeReplay()
-	if err != nil {
-		return err
+	replay := r.Native()
+	if replay.Public().Kind() == 0 {
+		return errors.New("unopened signed result")
 	}
 	if isValidator {
 		err = s.checkReplayDecision(&replay, nil)
@@ -1060,11 +1073,11 @@ func (s *Signer) CheckResultAuthorization(r *protocol.Record, isValidator bool, 
 	if _, conflict := errors.AsType[decisionConflict](err); !conflict {
 		return err
 	}
-	raw, encodeErr := protocol.MarshalSSZ(r)
+	raw, encodeErr := r.MarshalSSZ()
 	if encodeErr != nil {
 		return errors.Join(err, encodeErr)
 	}
-	evidence, evidenceErr := s.decisionConflictEvidence(h, r.Open.Attempt, raw)
+	evidence, evidenceErr := s.decisionConflictEvidence(h, r.Attempt(), raw)
 	if evidenceErr != nil {
 		return errors.Join(err, evidenceErr)
 	}

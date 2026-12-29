@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
-	"slices"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/crypto"
@@ -245,16 +244,6 @@ func (f NativeReplay) WithWitnesses(sigs []NativeSignature, keys []SigningKey, r
 	}
 	out := f.public.body.signed(f.public.header, wire.Replay.OriginalInput, sigs, keys, reveals)
 	out.OriginalInput = bytes.Clone(out.OriginalInput)
-	out.Signature = bytes.Clone(out.Signature)
-	out.Winner.Signature = bytes.Clone(out.Winner.Signature)
-	out.SignerKeys = slices.Clone(keys)
-	for i, k := range keys {
-		out.SignerKeys[i] = k.Clone()
-	}
-	out.KeyRevealWitnesses = slices.Clone(reveals)
-	for i, v := range reveals {
-		out.KeyRevealWitnesses[i].Proof = bytes.Clone(v.Proof)
-		out.KeyRevealWitnesses[i].PublicKey = bytes.Clone(v.PublicKey)
-	}
+	out.detachWitnesses()
 	return &out, nil
 }

@@ -26,6 +26,20 @@ func (c admissionWitnessChain) GetHeader(hash common.Hash, number uint64) *types
 	return rawdb.ReadHeader(c.disk, hash, number)
 }
 
+type admissionPrefix struct {
+	source TransactionReader
+	end    int
+}
+
+func (p admissionPrefix) TransactionCount() (int, error) { return p.end, nil }
+
+func (p admissionPrefix) DecodeTransaction(i int) (*types.Transaction, error) {
+	if i < 0 || i >= p.end {
+		return nil, errors.New("transaction outside admission witness prefix")
+	}
+	return p.source.DecodeTransaction(i)
+}
+
 // A flat-state read can succeed even when geth's independent MPT prefetcher
 // failed to collect its proof. Re-execute through the first failing transaction
 // from the collected bytes before an AdmissionFailure can authorize a Result.
@@ -46,6 +60,9 @@ func verifyAdmissionWitness(ctx context.Context, chain core.ChainContext, parent
 	evm, checkAncestors := candidateEVM(sparse, h, db, frozen.ExecutionGenesis, true)
 	defer evm.Release()
 	frozen.TraceSystemCall = nil
+	if frozen.transactions != nil {
+		frozen.transactions = admissionPrefix{frozen.transactions, len(prefix)}
+	}
 	candidate, err := BeginNormal(ctx, sparse, parent, h, db, evm, frozen)
 	if err == nil {
 		err = candidate.applyTransactions(evm, prefix, frozen)

@@ -211,7 +211,7 @@ func TestConcurrentCommonHeadRPC(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		r, err := protocol.DecodeRecord(raw)
+		r, err := protocol.DecodeSignedRecord(raw)
 		if err != nil {
 			t.Fatal(err)
 		}

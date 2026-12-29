@@ -213,7 +213,15 @@ func TestMixedHistory(t *testing.T) {
 			advanced := *r
 			advanced.Header.ExecutionHash[0] ^= 1
 			advanced.Signature = auctionTestSignature(t, val, protocol.ResultSigning, &advanced.Header)
-			if _, err := replica.verifyAuctionWitness(t.Context(), &advanced, w, nil, nil); err == nil || err.Error() != "result header differs from replay" {
+			wire, err := advanced.MarshalSSZ()
+			if err != nil {
+				t.Fatal(err)
+			}
+			material, err := protocol.DecodeSignedRecord(wire)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := replica.verifyAuctionWitness(t.Context(), &material, w, nil, nil); err == nil || err.Error() != "result header differs from replay" {
 				t.Fatalf("signed NO_REVEAL with changed execution anchor: %v", err)
 			}
 		case protocol.InvalidPayload:

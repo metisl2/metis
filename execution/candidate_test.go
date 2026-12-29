@@ -242,7 +242,7 @@ func TestCandidateTransactions(t *testing.T) {
 			stateCopy.SetBalance(sender, uint256.NewInt(row.Balance), tracing.BalanceChangeUnspecified)
 			src := execution.ReplayFrom(func(common.Hash) (*state.StateDB, error) { return stateCopy, nil })
 			// The second item must be ignored unless the first transaction is valid.
-			input := [][]byte{row.Raw, {0xff}}
+			input := transactionView(t, [][]byte{row.Raw, {0xff}})
 			_, err := execution.ExecuteInput(t.Context(), bc, parent, src, header, input, fees)
 			fault, ok := errors.AsType[*execution.AdmissionFailure](err)
 			if !ok {

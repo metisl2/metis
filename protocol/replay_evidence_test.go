@@ -3,6 +3,7 @@ package protocol
 import (
 	"bytes"
 	"errors"
+	"slices"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -144,9 +145,14 @@ func TestReplayFirstFault(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		r, err = record.PublicReplay()
+		f, err := record.NativeReplay()
 		if err != nil {
 			t.Fatal(err)
+		}
+		r = f.Public()
+		if len(r.reveals) != tc.count || !slices.Equal(r.reveals, f.invalidLayout.reveals[:tc.count]) ||
+			&r.reveals[0] == &f.invalidLayout.reveals[0] {
+			t.Fatal("public projection retained a private commitment list")
 		}
 		list, err := r.KeyRevealAuthStatements()
 		if err != nil || len(list) != tc.count || list[0].Outcome != KeyRevealValid || list[tc.count-1].Outcome != tc.last {

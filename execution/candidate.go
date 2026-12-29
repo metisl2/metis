@@ -103,7 +103,7 @@ func MeterDA(tx *types.Transaction, envelopeUnits uint32) (uint64, error) {
 
 // NormalContext carries the parent-derived inputs for one NORMAL candidate.
 type NormalContext struct {
-	encodedTransactions [][]byte
+	transactions TransactionReader
 	Release
 	// A nil price denotes validator production. Auction prices are
 	// either committed or computed once from this candidate's receipts.
@@ -181,11 +181,36 @@ func (s CandidateSource) open(ctx context.Context, root common.Hash) (*state.Sta
 	return db, err
 }
 
+// TransactionReader provides stable envelopes from one candidate. An
+// encoding error is distinct from an unavailable or inconsistent source.
+type TransactionReader interface {
+	TransactionCount() (int, error)
+	DecodeTransaction(int) (*types.Transaction, error)
+}
+
+func transactionSlots(input TransactionReader) (types.Transactions, error) {
+	if input == nil {
+		return nil, errors.New("missing transaction reader")
+	}
+	n, err := input.TransactionCount()
+	if err != nil {
+		return nil, err
+	}
+	if n < 0 || n > protocol.MaxCandidateTransactions {
+		return nil, errors.New("invalid candidate transaction count")
+	}
+	return make(types.Transactions, n), nil
+}
+
 // ExecuteInput decodes each transaction only after its entire prefix has run.
 // Only failures accompanied by a completed read set can establish a fault.
-func ExecuteInput(ctx context.Context, chain core.ChainContext, parent *types.Header, source CandidateSource, header *types.Header, raw [][]byte, frozen NormalContext) (*Candidate, error) {
-	frozen.encodedTransactions = raw
-	return ExecuteNormal(ctx, chain, parent, source, header, make(types.Transactions, len(raw)), frozen)
+func ExecuteInput(ctx context.Context, chain core.ChainContext, parent *types.Header, source CandidateSource, header *types.Header, input TransactionReader, frozen NormalContext) (*Candidate, error) {
+	txs, err := transactionSlots(input)
+	if err != nil {
+		return nil, err
+	}
+	frozen.transactions = input
+	return ExecuteNormal(ctx, chain, parent, source, header, txs, frozen)
 }
 
 // ExecuteNormal executes the EL side of a NORMAL candidate and its ordered system operations.
@@ -251,7 +276,8 @@ func ExecuteNormal(ctx context.Context, chain core.ChainContext, parent *types.H
 		if err := db.Error(); err != nil {
 			return nil, err
 		}
-		failure, err = verifyAdmissionWitness(ctx, chain, parent, header, txs[:failure.Index+1], frozen, witness)
+		end := failure.Index + 1
+		failure, err = verifyAdmissionWitness(ctx, chain, parent, header, txs[:end:end], frozen, witness)
 		if err != nil {
 			return nil, err
 		}
@@ -480,11 +506,20 @@ func (candidate *Candidate) applyTransactions(evm *vm.EVM, txs types.Transaction
 		// ExecuteInput owns these slots. The witness trial can reuse an
 		// immutable envelope decoded from the same original on the first pass.
 		// A decoding failure leaves its slot empty and is checked again.
-		if tx == nil && frozen.encodedTransactions != nil {
-			raw := frozen.encodedTransactions[index]
-			tx = new(types.Transaction)
-			if err := tx.UnmarshalBinary(raw); err != nil {
-				return &TransactionError{index, err, true}
+		if tx == nil {
+			if frozen.transactions == nil {
+				return errors.New("missing transaction without a reader")
+			}
+			var err error
+			tx, err = frozen.transactions.DecodeTransaction(index)
+			if err != nil {
+				if failure, ok := errors.AsType[*protocol.TransactionEncodingError](err); ok {
+					return &TransactionError{index, failure.Err, true}
+				}
+				return err
+			}
+			if tx == nil {
+				return errors.New("transaction reader returned an empty slot")
 			}
 			txs[index] = tx
 		}

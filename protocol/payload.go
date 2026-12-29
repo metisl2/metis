@@ -40,3 +40,8 @@ func PayloadCommitment(auction Hash, candidate ObjectDescriptor, sidecars []Obje
 	}
 	return Keccak256(b)
 }
+
+// MatchesCandidate authenticates the exact delivery before any layout scan.
+func (d ObjectDescriptor) MatchesCandidate(raw []byte) bool {
+	return uint64(len(raw)) == d.OriginalByteLength && DescribeObject(CandidateObject, NativeSSZ, raw) == d
+}

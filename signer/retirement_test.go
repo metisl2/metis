@@ -177,7 +177,7 @@ func TestSigningRetirementRestart(t *testing.T) {
 			return sig, err
 		}},
 		{"Result", func() (protocol.NativeSignature, error) {
-			return s.SignResult(t.Context(), &protocol.Record{Open: signed.Open, Header: r.Public().Header()}, 0)
+			return s.SignResult(t.Context(), protocol.SnapshotSignedRecord(&protocol.Record{Open: signed.Open, Header: r.Public().Header()}), 0)
 		}},
 		{"Notice", func() (protocol.NativeSignature, error) {
 			return s.SignNotice(t.Context(), &protocol.RecoveryNotice{H: protocol.ConsensusHeight(h)})

@@ -158,12 +158,12 @@ func (s *service) replayArchive(ctx context.Context, id peer.ID, cur metisnode.A
 
 func (s *service) replaySignedArchiveHeight(ctx context.Context, view *metisnode.History, base protocol.Head, cur metisnode.ArchiveCursor, bundle storage.ReplayBundle, anchors metisnode.RecoveredAnchors) (metisnode.ArchiveCursor, error) {
 	height := cur.Head.H + 1
-	r, err := protocol.DecodeRecord(bundle.Record)
+	r, err := protocol.DecodeSignedRecord(bundle.Record)
 	if err != nil {
 		return cur, err
 	}
-	if r.Header.Height != height {
-		return cur, fmt.Errorf("archive returned height %d for %d", r.Header.Height, height)
+	if r.Header().Height != height {
+		return cur, fmt.Errorf("archive returned height %d for %d", r.Header().Height, height)
 	}
 	local, err := s.installedArchiveHead(view, base, r)
 	if err != nil {
@@ -185,8 +185,8 @@ func (s *service) haltArchiveSource(prior, proof *l1source.History) error {
 	return s.revokeOnHalt(s.node.HaltL1Source(prior, proof))
 }
 
-func (s *service) installedArchiveHead(view *metisnode.History, base protocol.Head, r *protocol.Record) (protocol.Head, error) {
-	height := r.Header.Height
+func (s *service) installedArchiveHead(view *metisnode.History, base protocol.Head, r protocol.SignedRecord) (protocol.Head, error) {
+	height := r.Header().Height
 	switch {
 	case height < base.H || height > view.Head().H:
 		// Independent recovery can start with no local history. The
@@ -197,7 +197,7 @@ func (s *service) installedArchiveHead(view *metisnode.History, base protocol.He
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if err := s.revokeOnHalt(s.node.CheckInstalledRecordHeader(r)); err != nil {
+	if err := s.revokeOnHalt(s.node.CheckInstalledRecordHeader(new(r.Fields()))); err != nil {
 		return protocol.Head{}, err
 	}
 	return view.Records().InstalledHeadAt(height)

@@ -1,6 +1,7 @@
 package protocol
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"math"
@@ -81,6 +82,29 @@ const MaxCandidateBytes = 8 << 20
 const MaxCandidateTransactions = 65536
 const MaxCandidateDeliveryBytes = MaxCandidateBytes + 2*4 + MaxKeyRevealsPerCandidate*(4+MaxKeyRevealSidecarBytes)
 
+// DecodeDeliveryInput freezes the independently decoded field and its
+// authenticated descriptor. The receiver timestamps it before Open.
+func DecodeDeliveryInput(raw []byte, descriptor ObjectDescriptor) (CandidateBytes, []KeyRevealSidecar, error) {
+	d, err := DecodeCandidateDelivery(raw, descriptor)
+	if err != nil {
+		return CandidateBytes{}, nil, err
+	}
+	return CandidateBytes{raw: d.OriginalInput, descriptor: descriptor}, d.KeyRevealWitnesses, nil
+}
+
+// SnapshotDelivery detaches a caller's input only after attribution.
+func (d CandidateDelivery) SnapshotDelivery(descriptor ObjectDescriptor) (Candidate, error) {
+	if !descriptor.MatchesCandidate(d.OriginalInput) {
+		return Candidate{}, errors.New("unattributable delivery")
+	}
+	c, err := NewCandidate(d.OriginalInput)
+	if err != nil {
+		return Candidate{}, err
+	}
+	c.data.descriptor = descriptor
+	return c, nil
+}
+
 // DecodeCandidateDelivery authenticates the original bytes before opening the
 // independently framed witnesses. Malformed candidate bytes remain attributable.
 func DecodeCandidateDelivery(raw []byte, descriptor ObjectDescriptor) (CandidateDelivery, error) {
@@ -138,6 +162,12 @@ type SignedBid struct {
 	Signature  NativeSignature `ssz-max:"65536"`
 	Descriptor ObjectDescriptor
 }
+
+func (b SignedBid) Clone() SignedBid {
+	b.Signature = bytes.Clone(b.Signature)
+	return b
+}
+
 type SignedOpen struct {
 	Open      Open
 	Signature NativeSignature `ssz-max:"65536"`
@@ -181,7 +211,18 @@ type AuctionRecord struct {
 }
 
 func (r *AuctionRecord) SignedSelection() SignedSelection {
-	return SignedSelection{Selection: r.Selection, Signature: r.SelectionSignature}
+	return SignedSelection{Selection: r.Selection, Signature: bytes.Clone(r.SelectionSignature)}
+}
+
+// DeliverySnapshot exposes only the signed selection and its authorization.
+// Transport callbacks may retain or modify their arguments.
+func (r *AuctionRecord) DeliverySnapshot() *AuctionRecord {
+	return &AuctionRecord{
+		Open: r.Open, Winner: r.Winner.Clone(), Selection: r.Selection,
+		OpenSignature:      bytes.Clone(r.OpenSignature),
+		SelectionSignature: bytes.Clone(r.SelectionSignature),
+		Recovery:           r.Recovery.Clone(),
+	}
 }
 
 // PublicAuction contains only objects authorized for publication at this stage.
@@ -198,11 +239,11 @@ type PublicAuction struct {
 
 // PublicAuction projects the signed record to its public snapshot.
 func (r *AuctionRecord) PublicAuction(plan []byte) PublicAuction {
-	a := PublicAuction{Open: r.Open, OpenSignature: r.OpenSignature, Plan: plan}
+	a := PublicAuction{Open: r.Open, OpenSignature: bytes.Clone(r.OpenSignature), Plan: bytes.Clone(plan)}
 	if r.Selection != (Selection{}) {
-		a.Selection, a.SelectionSignature, a.Recovery = r.Selection, r.SelectionSignature, r.Recovery
-		winner := r.Winner
-		a.Winner = &winner
+		a.Winner = new(r.Winner.Clone())
+		a.Selection, a.SelectionSignature = r.Selection, bytes.Clone(r.SelectionSignature)
+		a.Recovery = r.Recovery.Clone()
 	}
 	return a
 }

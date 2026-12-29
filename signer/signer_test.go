@@ -661,7 +661,7 @@ func TestDeliveredWitnessBounds(t *testing.T) {
 			if tc.predicate == protocol.InvalidKeyRevealPredicate {
 				retained = witnesses[:1]
 			}
-			local := &ResultMaterials{Record: protocol.Record{KeyRevealWitnesses: retained}}
+			local := &sealedResult{Record: protocol.SnapshotSignedRecord(&protocol.Record{KeyRevealWitnesses: retained})}
 			raw, err := protocol.MarshalSSZ(&protocol.CandidateDelivery{OriginalInput: input, KeyRevealWitnesses: witnesses[:tc.count]})
 			if err != nil {
 				t.Fatal(err)

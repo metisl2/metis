@@ -56,18 +56,18 @@ func (n Round) ProductionHeaders(c protocol.BuildContext, bid *BidTerms) (*types
 	return parent, h, err
 }
 
-func (n Round) evaluateValidator(ctx context.Context, c protocol.BuildContext, decode candidateDecoder, check revealCheck) (state.BidState, *execution.Candidate, error) {
+func (n Round) evaluateValidator(ctx context.Context, c protocol.BuildContext, delivery protocol.Candidate, check revealCheck) (state.BidState, *execution.Candidate, error) {
 	var zero state.BidState
-	input, predicate, err := decode()
+	input, predicate, err := n.inspectCandidate(delivery)
 	if err != nil || predicate != 0 {
 		return zero, nil, invalidDecision{errors.Join(err, errors.New("invalid validator candidate"))}
 	}
 	request := n.newRequestContext(c.ExecutionTime)
-	err = check(&request, input.KeyReveals, nil)
+	err = check(&request, input.reveals, nil)
 	if err != nil {
 		return zero, nil, err
 	}
-	transition, err := n.preExecuteNormal(ctx, c, nil, &input, request)
+	transition, err := n.preExecuteNormal(ctx, c, nil, input, request)
 	if err != nil {
 		return zero, nil, err
 	}
@@ -91,42 +91,39 @@ func (n *Auction) produceValidator(ctx context.Context, clock Clock, s *rolesign
 	if err != nil {
 		return nil, err
 	}
-	input := protocol.CandidateInput{KeyReveals: reveals}
-	if n.Pool != nil {
-		input.Transactions, err = n.Pool.Select(c.Parent, header, c.MaxCandidateBytes-reserved)
-		if err != nil {
-			return nil, err
-		}
+	draft, err := selectDraft(n.Pool, c.Parent, header, c.MaxCandidateBytes-reserved, reveals, types.LatestSigner(n.Chain.Config()))
+	if err != nil {
+		return nil, err
 	}
 	var transition *CandidateTransition
 	for retry := 0; ; retry++ {
-		transition, err = n.preExecuteNormal(ctx, c, nil, &input, request)
+		transition, err = n.preExecuteDraft(ctx, c, nil, draft, request)
 		if err == nil {
 			break
 		}
-		if len(input.Transactions) == 0 {
+		if len(draft.entries) == 0 {
 			return nil, err
 		}
-		input.Transactions, err = n.trimDraft(input.Transactions, err)
-		if err != nil {
+		if err = draft.trim(err); err != nil {
 			return nil, err
 		}
 		if retry >= maxDraftRetries {
-			input.Transactions = nil
+			draft.truncate(0)
 		}
 	}
+	input := draft.input()
 	raw, err := protocol.MarshalSSZ(&input)
 	if err != nil {
 		return nil, err
 	}
-	payload, err := c.ValidatorPayload(raw)
+	encoded, payload, err := c.TakeValidatorPayload(raw)
 	if err != nil {
 		return nil, err
 	}
 	if err = clock.WaitUntil(ctx, max(c.ExecutionTime, c.Parent.Time+c.Pacing)); err != nil {
 		return nil, err
 	}
-	r := protocol.Record{Validator: &protocol.ValidatorBuild{Context: c, Payload: payload}, OriginalInput: raw, SignerKeys: []protocol.SigningKey{s.Key()}, KeyRevealWitnesses: witnesses}
+	r := protocol.Record{Validator: &protocol.ValidatorBuild{Context: c, Payload: payload}, SignerKeys: []protocol.SigningKey{s.Key()}, KeyRevealWitnesses: witnesses}
 	r.Header.Kind = uint8(protocol.Normal)
 	r.Header, err = n.Finalize(&r, transition.Native, transition.Execution, r.Decision, clock.Now())
 	if err != nil {
@@ -137,10 +134,14 @@ func (n *Auction) produceValidator(ctx context.Context, clock Clock, s *rolesign
 			return nil, err
 		}
 	}
-	r.Signature, err = s.SignResult(ctx, &r, 0)
+	candidate, err := encoded.Open()
+	if err != nil {
+		return nil, err
+	}
+	wire, err := signProduction(ctx, s, candidate, &r, 0)
 	if err != nil {
 		return nil, err
 	}
 	telemetry.Log(ctx, slog.LevelInfo, "validator signed NORMAL", "height", c.Height, "open_time", c.OpenTime, "transactions", len(input.Transactions), "reveals", len(reveals))
-	return protocol.MarshalSSZ(&r)
+	return wire, nil
 }

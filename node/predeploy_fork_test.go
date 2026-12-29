@@ -279,12 +279,12 @@ func TestPredeployForkHistory(t *testing.T) {
 	f.captureAccessList()
 	// Both CodeHashes are correct even if the V3 migration is omitted.
 	// Replaying the same signed H4 Witness must still reject that execution.
-	record, err := protocol.DecodeRecord(f.steps[3].Record)
+	record, err := protocol.DecodeSignedRecord(f.steps[3].Record)
 	if err != nil {
 		t.Fatal(err)
 	}
 	frozen.Predeploys = skipV3Migration{release}
-	if _, err := f.n.replayWitness(t.Context(), record, f.steps[3].Witness, before, source, frozen, source.parent); err == nil || err.Error() != "signed candidate violates registered predicate" {
+	if _, err := f.n.replayWitness(t.Context(), &record, f.steps[3].Witness, before, source, frozen, source.parent); err == nil || err.Error() != "signed candidate violates registered predicate" {
 		t.Fatal("expected signed execution mismatch without V3 migration", err)
 	}
 	checkPredeployCodeChanges(t, f.steps[3].AccessList, map[common.Address]common.Hash{hub: schedule.Rules(3).HubCodeHash, escrow: schedule.Rules(3).DepositEscrowCodeHash})

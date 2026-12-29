@@ -313,11 +313,15 @@ func TestPenaltyOpeningBinding(t *testing.T) {
 	if err != nil || !owned.EqualOriginal(r.OriginalInput) {
 		t.Fatal("owned delivery", err)
 	}
-	input, err := owned.DecodeCandidate()
+	view, err := owned.Candidate().View()
 	if err != nil {
 		t.Fatal(err)
 	}
-	clear(input.KeyReveals)
+	commitments, err := view.KeyReveals()
+	if err != nil {
+		t.Fatal(err)
+	}
+	clear(commitments)
 	if !owned.EqualOriginal(r.OriginalInput) {
 		t.Fatal("mutable decode aliased the original")
 	}

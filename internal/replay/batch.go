@@ -21,7 +21,6 @@ import (
 	"github.com/metisl2/metis/l1source"
 	metisnode "github.com/metisl2/metis/node"
 	"github.com/metisl2/metis/protocol"
-	"github.com/metisl2/metis/storage"
 )
 
 var ErrCandidate = errors.New("batch rejected or missing replay input")
@@ -109,14 +108,15 @@ func installRecords(ctx context.Context, n *metisnode.Node, history, signed stri
 
 func importSignedReplay(ctx context.Context, n *metisnode.Node, history string, disk *os.Root, h uint64, raw []byte, expected *protocol.PublicReplay) error {
 	if h <= n.Head().H {
-		row, err := n.CheckSignedOverlap(h, raw)
-		if err != nil {
-			return err
-		}
-		if expected != nil && !row.Public().Equal(*expected) {
-			return errors.New("signed record differs from published replay inputs")
-		}
-		return checkSignedOverlap(ctx, n, history, disk, raw, row)
+		return n.CheckSignedOverlap(ctx, h, raw, expected, func() (*l1source.History, error) {
+			return settled.ReadHistory(history, h)
+		}, func() ([]byte, error) {
+			witness, err := disk.ReadFile(fmt.Sprintf("%d.witness.rlp", h))
+			if err != nil && !errors.Is(err, os.ErrNotExist) {
+				return nil, fmt.Errorf("native penalty witness H%d: %w", h, err)
+			}
+			return witness, nil
+		})
 	}
 	if expected == nil || expected.Header().Height != h {
 		return errors.New("missing published replay inputs for signed successor")
@@ -124,33 +124,6 @@ func importSignedReplay(ctx context.Context, n *metisnode.Node, history string, 
 	return n.ImportPublishedRecord(ctx, raw, *expected, func() (*l1source.History, error) {
 		return settled.ReadHistory(history, h)
 	})
-}
-
-func checkSignedOverlap(ctx context.Context, n *metisnode.Node, history string, disk *os.Root, raw []byte, installed storage.ReplayRow) error {
-	input := installed.Public()
-	h := input.Header().Height
-	src, err := settled.ReadHistory(history, h)
-	if err != nil {
-		return err
-	}
-	if input.Kind() == protocol.InvalidPayload {
-		if _, ok := installed.Native(); !ok {
-			witness, err := disk.ReadFile(fmt.Sprintf("%d.witness.rlp", h))
-			if err != nil && !errors.Is(err, os.ErrNotExist) {
-				return fmt.Errorf("native penalty witness H%d: %w", h, err)
-			}
-			b := storage.ReplayBundle{Record: raw, Witness: witness}
-			if src != nil {
-				b.Source, err = json.Marshal(src)
-				if err != nil {
-					return err
-				}
-			}
-			_, _, err = n.VerifyInstalledPenalty(ctx, h, b)
-			return err
-		}
-	}
-	return n.ObserveReplayHistory(&input, src)
 }
 
 func readSignedReplay(disk *os.Root, height uint64) ([]byte, error) {

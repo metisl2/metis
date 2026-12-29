@@ -298,6 +298,8 @@ func (p *Pool) admit(tx *types.Transaction) (common.Hash, error) {
 }
 
 // Select returns nonce-contiguous prefixes affordable under the candidate limits.
+// The caller owns the returned slice and each freshly encoded envelope.
+// The pool retains neither and will not reuse them in a later selection.
 func (p *Pool) Select(parent protocol.Head, header *types.Header, maxBytes uint64) ([][]byte, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()

@@ -39,7 +39,12 @@ type QueueInterval struct {
 // QueueTransition starts the witness after user transactions and withdrawals.
 // The dequeue post-root precedes rewards. Each resolve post-root precedes
 // the corresponding native debit and any direct refund.
-func QueueTransition(ctx context.Context, chain core.ChainContext, db *state.StateDB, parent, header *types.Header, frozen NormalContext, txs types.Transactions) (*QueueInterval, error) {
+func QueueTransition(ctx context.Context, chain core.ChainContext, db *state.StateDB, parent, header *types.Header, frozen NormalContext, input TransactionReader) (*QueueInterval, error) {
+	txs, err := transactionSlots(input)
+	if err != nil {
+		return nil, err
+	}
+	frozen.transactions = input
 	block := core.NewEVMBlockContext(header, chain, &header.Coinbase)
 	evm := vm.NewEVM(block, db, chain.Config(), vm.Config{})
 	defer evm.Release()

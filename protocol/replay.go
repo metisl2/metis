@@ -3,6 +3,7 @@ package protocol
 import (
 	"bytes"
 	"errors"
+	"slices"
 
 	"github.com/ethereum/go-ethereum/common"
 )
@@ -13,6 +14,7 @@ var ErrKeyRevealFaultLocator = errors.New("predicate 3 requires exactly one vali
 type NativeReplay struct {
 	public          PublicReplay
 	invalidOriginal []byte
+	invalidLayout   candidateLayout
 }
 
 func (f NativeReplay) Public() PublicReplay { return f.public }
@@ -34,15 +36,6 @@ func (f NativeReplay) Equal(other NativeReplay) bool {
 	return f.public.Equal(other.public) && bytes.Equal(f.invalidOriginal, other.invalidOriginal)
 }
 
-func (f NativeReplay) DecodeCandidate() (CandidateInput, error) {
-	if f.public.Kind() == 0 || f.public.Kind() == NoReveal {
-		return CandidateInput{}, ErrMissingCandidate
-	}
-	var input CandidateInput
-	err := UnmarshalSSZ(&input, f.original())
-	return input, err
-}
-
 // Matches compares the signed carrier's complete inputs without retaining
 // its mutable buffers. Signature authorization is a separate check.
 func (f NativeReplay) Matches(record *Record) bool {
@@ -54,13 +47,18 @@ func (f NativeReplay) Matches(record *Record) bool {
 }
 
 func (r *Record) NativeReplay() (NativeReplay, error) {
-	p, err := r.PublicReplay()
+	b, err := r.Body()
 	if err != nil {
 		return NativeReplay{}, err
 	}
-	f := NativeReplay{public: p}
-	if p.Kind() == InvalidPayload {
+	f, err := projectNative(r.Header, b, r.OriginalInput, nil)
+	if err != nil {
+		return NativeReplay{}, err
+	}
+	if f.public.Kind() == InvalidPayload {
 		f.invalidOriginal = bytes.Clone(r.OriginalInput)
+	} else if f.public.Kind() == Normal {
+		f.public.tail = bytes.Clone(r.OriginalInput)
 	}
 	return f, nil
 }
@@ -74,15 +72,7 @@ func DecodeNativeReplay(raw []byte) (NativeReplay, error) {
 	if CommitResult(h.Kind) == InvalidPayload {
 		canonical = nil
 	}
-	p, err := projectNative(h, b, original, canonical)
-	if err != nil {
-		return NativeReplay{}, err
-	}
-	f := NativeReplay{public: p}
-	if p.Kind() == InvalidPayload {
-		f.invalidOriginal = original
-	}
-	return f, nil
+	return projectNative(h, b, original, canonical)
 }
 
 // OpenNative keeps an isolated copy of any retained external bytes.
@@ -110,57 +100,98 @@ func (p PublicReplay) OpenNativeOwned(original []byte) (NativeReplay, error) {
 			return NativeReplay{}, ErrMissingCandidate
 		}
 		a, _ := p.body.Auction()
-		if uint64(len(original)) != a.Winner.Descriptor.OriginalByteLength || DescribeObject(CandidateObject, NativeSSZ, original) != a.Winner.Descriptor {
+		if !a.Winner.Descriptor.MatchesCandidate(original) {
 			return NativeReplay{}, errors.New("unattributable candidate")
 		}
-		tail, err := penaltyTail(a.Decision, original)
+		c, err := TakeCandidate(original)
+		if err != nil {
+			return NativeReplay{}, err
+		}
+		tail, err := c.penaltyTail(a.Decision)
 		if err != nil {
 			return NativeReplay{}, err
 		}
 		if !bytes.Equal(tail, p.tail) {
 			return NativeReplay{}, errors.New("invalid candidate differs from public replay")
 		}
-		return NativeReplay{public: p, invalidOriginal: original}, nil
+		return NativeReplay{public: p, invalidOriginal: original, invalidLayout: c.layout}, nil
 	default:
 		return NativeReplay{}, errProduction
 	}
 }
 
-func projectNative(h ResultHeader, b ResultBody, original, canonical []byte) (PublicReplay, error) {
-	if _, err := b.checkPayload(CommitResult(h.Kind), original, false); err != nil {
-		return PublicReplay{}, err
+// projectNative borrows original. Callers either transfer the decoded field
+// or detach any retained bytes before returning to an external caller.
+func projectNative(h ResultHeader, b ResultBody, original, canonical []byte) (NativeReplay, error) {
+	if len(original) > MaxCandidateBytes {
+		return NativeReplay{}, errProduction
 	}
-	tail := original
-	if CommitResult(h.Kind) == NoReveal {
-		tail = nil
+	if _, err := b.checkPayload(CommitResult(h.Kind), CandidateBytes{raw: original}, false); err != nil {
+		return NativeReplay{}, err
 	}
-	if CommitResult(h.Kind) == InvalidPayload {
+	var c Candidate
+	if len(original) > 0 {
 		var err error
-		tail, err = penaltyTail(b.Decision(), original)
+		c, err = TakeCandidate(original)
 		if err != nil {
-			return PublicReplay{}, err
+			return NativeReplay{}, err
 		}
 	}
-	p := PublicReplay{header: h, body: b, tail: tail}
-	if err := p.complete(canonical); err != nil {
-		return PublicReplay{}, err
+	return c.project(h, b, canonical)
+}
+
+// Replay binds a previously inspected delivery to a completed decision.
+// A supplied external original is independently compared before projection.
+func (c Candidate) Replay(r *Record) (NativeReplay, error) {
+	if len(r.OriginalInput) != 0 && !c.EqualOriginal(r.OriginalInput) {
+		return NativeReplay{}, errProduction
 	}
-	return p, nil
+	b, err := r.Body()
+	if err != nil {
+		return NativeReplay{}, err
+	}
+	if _, err = b.checkPayload(CommitResult(r.Header.Kind), c.data, false); err != nil {
+		return NativeReplay{}, err
+	}
+	return c.project(r.Header, b, nil)
+}
+
+func (c Candidate) project(h ResultHeader, b ResultBody, canonical []byte) (NativeReplay, error) {
+	f := NativeReplay{public: PublicReplay{header: h, body: b}}
+	switch f.public.Kind() {
+	case Normal:
+		if _, err := c.View(); err != nil {
+			return NativeReplay{}, err
+		}
+		f.public.tail, f.public.candidateLayout = c.data.raw, c.layout
+	case InvalidPayload:
+		tail, err := c.penaltyTail(b.Decision())
+		if err != nil {
+			return NativeReplay{}, err
+		}
+		f.invalidOriginal, f.invalidLayout = c.data.raw, c.layout
+		f.public.tail = bytes.Clone(tail)
+		if len(tail) != 0 {
+			// Keep only the inspected prefix, independent of the private suffix.
+			f.public.reveals = slices.Clone(c.layout.reveals[:len(tail)/KeyRevealCommitmentBytes])
+		}
+	}
+	if err := f.public.complete(canonical); err != nil {
+		return NativeReplay{}, err
+	}
+	return f, nil
 }
 
 // Derive the inspected prefix independently of a supplied public record.
-func penaltyTail(decision AuctionDecision, original []byte) ([]byte, error) {
-	input, err := canonicalCandidate(original)
+// The returned tail aliases original only during comparison or projection.
+func (c Candidate) penaltyTail(decision AuctionDecision) ([]byte, error) {
 	if decision.Predicate == InvalidCandidateSSZPredicate {
-		if errors.Is(err, errCandidateEncoding) {
+		if c.Malformed() {
 			return nil, nil
-		}
-		if err != nil {
-			return nil, err
 		}
 		return nil, errors.New("canonical candidate contradicts malformed decision")
 	}
-	if err != nil {
+	if _, err := c.View(); err != nil {
 		return nil, err
 	}
 	if decision.Predicate == InvalidTransactionCountPredicate {
@@ -170,34 +201,14 @@ func penaltyTail(decision AuctionDecision, original []byte) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	reveals := input.KeyReveals
+	n := len(c.layout.reveals)
 	if fault != nil {
-		if int(fault.Index) >= len(reveals) {
+		if int(fault.Index) >= n {
 			return nil, ErrKeyRevealFaultLocator
 		}
-		reveals = reveals[:fault.WitnessCount()]
+		n = fault.WitnessCount()
 	}
-	if len(reveals) == 0 {
-		return nil, nil
-	}
-	return MarshalSSZ(&reveals)
-}
-
-var errCandidateEncoding = errors.New("noncanonical candidate encoding")
-
-func canonicalCandidate(raw []byte) (CandidateInput, error) {
-	var input CandidateInput
-	if err := UnmarshalSSZ(&input, raw); err != nil {
-		return input, errors.Join(errCandidateEncoding, err)
-	}
-	match, err := matchesSSZ(&input, raw)
-	if err != nil {
-		return input, err
-	}
-	if !match {
-		return input, errCandidateEncoding
-	}
-	return input, nil
+	return c.data.raw[c.layout.end : c.layout.end+n*KeyRevealCommitmentBytes], nil
 }
 
 type ReplayBid struct {
