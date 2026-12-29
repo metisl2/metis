@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
-	"github.com/ethereum/go-ethereum/crypto"
 
 	"github.com/metisl2/metis/protocol"
 )
@@ -81,6 +80,9 @@ func (a *Archive) Collect(ctx context.Context, parent protocol.Head, target Sett
 	}
 	a.writer.Lock()
 	defer a.writer.Unlock()
+	if a.handoffErr != nil {
+		return Prepared{}, a.handoffErr
+	}
 	if p, ok, err := a.reusable(ctx, parent, taskSlot(parent.H+1, target), math.MaxUint64, schedule, load); err != nil || ok {
 		if err == nil && p.Manifest.EndHeight > policy.Through {
 			return Prepared{}, fmt.Errorf("frozen batch ends at %d, exceeds requested end height %d", p.Manifest.EndHeight, policy.Through)
@@ -96,10 +98,12 @@ func (a *Archive) Collect(ctx context.Context, parent protocol.Head, target Sett
 	}
 	if active.First.IsZero() && policy.ReadInstalled != nil {
 		p, ok, err := a.reusable(ctx, parent, slotKey(parent.H+1), policy.Through, schedule, policy.ReadInstalled)
-		if err != nil {
+		switch {
+		case errors.Is(err, errUnusableArtifact), errors.Is(err, ErrPreparedInputReleased):
+			// Another target's unusable batch cannot block a new collection.
+		case err != nil:
 			return Prepared{}, err
-		}
-		if ok {
+		case ok:
 			return p, a.selectPreparedTask(p, target, false)
 		}
 	}
@@ -161,7 +165,7 @@ func (batch *batchStream) finish(parent protocol.Head, end uint64) (BatchManifes
 			return BatchManifest{}, err
 		}
 		m.AuthListCommitment = auth
-		m.ReplayCommitment = crypto.Keccak256Hash(stepDomain[:], m.ReplayCommitment[:], step.hash[:])
+		m.ReplayCommitment = appendReplayHash(m.ReplayCommitment, step.hash)
 	}
 	return m, nil
 }
@@ -212,6 +216,9 @@ func (a *Archive) pendingCollection() (collection, error) {
 func (a *Archive) SealExpiredCollection(ctx context.Context, schedule protocol.Schedule) (time.Time, protocol.Head, error) {
 	a.writer.Lock()
 	defer a.writer.Unlock()
+	if a.handoffErr != nil {
+		return time.Time{}, protocol.Head{}, a.handoffErr
+	}
 	pending, err := a.pendingCollection()
 	if err != nil || pending.First.IsZero() {
 		return time.Time{}, protocol.Head{}, err
