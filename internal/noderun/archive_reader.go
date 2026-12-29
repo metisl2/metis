@@ -102,6 +102,11 @@ func nativeReader(host *p2p.Host, id peer.ID) da.NativeReader {
 		blockID := common.Hash(protocol.DeriveBlockID(protocol.HeaderRoot(root)))
 		page, err := host.HistoryAvailability(read, id, p2p.AvailabilityRequest{Height: h, ViewHeight: h, ViewBlockID: blockID})
 		if err != nil {
+			// Progress is a diagnostic hint only. Always try the pinned view,
+			// since a peer may have advanced since its last announcement.
+			if head, path := host.CachedProgress(id); path != "" && head.H < h {
+				return nil, fmt.Errorf("native Archive %s advertised H%d below requested H%d: %w", id, head.H, h, err)
+			}
 			return nil, err
 		}
 		if page.Record.Height != h || page.Record.Parent != expected.Header().ParentID || page.Record.BlockID != blockID {

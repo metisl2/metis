@@ -98,6 +98,8 @@ func checkCandidateRelease(t *testing.T, fixture string, start, invalid, end, sp
 	if p.Manifest.StartHeight != start || p.Manifest.EndHeight != end {
 		t.Fatal("alternate partition", p.Manifest)
 	}
+	signature, err := a.PreparedInput(p.ID, invalid, da.SignatureInput)
+	check(err)
 	check(a.Close())
 	original, err := view.Records().InstalledNativeReplay(invalid)
 	check(err)
@@ -146,11 +148,14 @@ func checkCandidateRelease(t *testing.T, fixture string, start, invalid, end, sp
 	left, right, short := peerNode(true), peerNode(true), peerNode(false)
 	_, err = EnsurePeerIdentity(local.dataDir)
 	check(err)
-	role := GatewayRole
+	addr := func(s *service) string { return s.host.Addrs()[0].String() + "/p2p/" + s.host.ID().String() }
+	seeds := []string{addr(left), addr(short), addr(right)}
+	cfg := MemberFile{Role: GatewayRole, Public: true, Seeds: seeds}
 	configure := func(x, y *service) {
-		addr := func(s *service) string { return s.host.Addrs()[0].String() + "/p2p/" + s.host.ID().String() }
-		write(config, MemberFile{Role: role, Public: true, Seeds: []string{addr(x), addr(y)}, Archives: []string{x.host.ID().String(), y.host.ID().String()}})
+		cfg.Archives = []string{x.host.ID().String(), y.host.ID().String()}
+		write(config, cfg)
 	}
+	shortfall := fmt.Sprintf("native Archive %s advertised H%d below requested H%d", short.host.ID(), invalid-1, invalid)
 	bin := filepath.Join(root, "metis-da")
 	run := func(program string, args ...string) ([]byte, error) {
 		cmd := exec.CommandContext(ctx, program, args...)
@@ -160,28 +165,32 @@ func checkCandidateRelease(t *testing.T, fixture string, start, invalid, end, sp
 	if out, err := run("go", "build", "-tags", "metis_dev_recovery", "-o", bin, "./cmd/metis-da"); err != nil {
 		t.Fatalf("build %v %s", err, out)
 	}
-	release := func(window string, want bool) {
+	release := func(window string, reasons ...string) {
 		t.Helper()
 		out, err := run(bin, "inputs", "release", p.ID.Hex(), "--network", network, "--datadir", local.dataDir, "--archive", archive, "--node-config", config, "--route", route, "--recovery-archives", mounts, "--history.signatures", window)
-		if (err == nil) != want {
-			t.Fatalf("release %v %s", err, out)
+		released := len(reasons) == 0
+		if (err == nil) != released {
+			t.Fatalf("release expected errors %q, got %v %s", reasons, err, out)
 		}
 		if err != nil {
 			t.Logf("blocked %s", out)
-			if !strings.Contains(string(out), "from H"+strconv.FormatUint(invalid, 10)+", "+strconv.Itoa(len(original.AppendOriginal(nil)))+" logical bytes") {
-				t.Fatal("missing custody status")
+			status := fmt.Sprintf("archive retains invalid candidates from H%d, %d logical bytes", invalid, len(original.AppendOriginal(nil)))
+			for _, reason := range append(reasons, status) {
+				if !strings.Contains(string(out), reason) {
+					t.Fatalf("release missing %q in %s", reason, out)
+				}
 			}
 		}
 		inspect, err := da.OpenArchive(archive, false)
 		check(err)
 		defer func() { check(inspect.Close()) }()
-		for _, kind := range []da.ProverInputKind{da.SignatureInput, da.InvalidCandidateInput} {
+		for kind, want := range map[da.ProverInputKind][]byte{da.SignatureInput: signature, da.InvalidCandidateInput: original.AppendOriginal(nil)} {
 			data, err := inspect.PreparedInput(p.ID, invalid, kind)
-			if want {
+			if released {
 				if !errors.Is(err, da.ErrPreparedInputReleased) {
 					t.Fatal("resurrected", kind, err)
 				}
-			} else if err != nil || len(data) == 0 || kind == da.InvalidCandidateInput && !bytes.Equal(data, original.AppendOriginal(nil)) {
+			} else if err != nil || len(data) == 0 || !bytes.Equal(data, want) {
 				t.Fatal("lost custody", kind, err)
 			}
 		}
@@ -201,16 +210,16 @@ func checkCandidateRelease(t *testing.T, fixture string, start, invalid, end, sp
 		}
 		check(db.Put(key, []byte("torn")))
 		check(db.Close())
-		configure(left, short)
-		for _, peer := range []*service{short, right, left} {
+		repair := func(peer *service, reason string) {
+			t.Helper()
 			output, err := run(bin, "inputs", "repair", p.ID.Hex(), "--height", strconv.FormatUint(invalid, 10), "--archive", archive, "--network", network, "--datadir", local.dataDir, "--node-config", config, "--archive-peer", peer.host.ID().String())
-			if (err == nil) != (peer == left) {
-				t.Fatalf("repair %s: %v %s", peer.host.ID(), err, output)
+			if (err == nil) != (reason == "") || !strings.Contains(string(output), reason) {
+				t.Fatalf("repair %s expected %q, got %v %s", peer.host.ID(), reason, err, output)
 			}
 			reopened, err := da.OpenArchive(archive, true)
 			check(err)
 			data, readErr := reopened.PreparedInput(p.ID, invalid, da.InvalidCandidateInput)
-			if peer == left {
+			if reason == "" {
 				check(readErr)
 				if !bytes.Equal(data, before) {
 					t.Fatal("wrong repaired object")
@@ -218,28 +227,43 @@ func checkCandidateRelease(t *testing.T, fixture string, start, invalid, end, sp
 			} else if readErr == nil {
 				t.Fatal("exposed broken input")
 			}
+			got, err := reopened.PreparedInput(p.ID, invalid, da.SignatureInput)
+			check(err)
+			if !bytes.Equal(got, signature) {
+				t.Fatal("repair changed the frozen signature")
+			}
 			check(reopened.Close())
 			t.Logf("repair %s: %s", peer.host.ID(), output)
 		}
+		configure(left, short)
+		repair(short, shortfall)
+		repair(right, "unauthorized Archive PeerID")
+		// The same complete peer now has authorization but no fixed seed.
+		cfg.Seeds = seeds[:2]
+		configure(left, right)
+		repair(right, "missing fixed Archive seed for "+right.host.ID().String())
+		cfg.Seeds = seeds
+		configure(left, right)
+		repair(right, "")
 	}
-	role = ObserverRole
+	cfg.Role = ObserverRole
 	configure(left, right)
-	release(strconv.FormatUint(head-end+1, 10), false)
+	release(strconv.FormatUint(head-end+1, 10), "prepared batch outside local signature release window")
 	retention := strconv.FormatUint(max(window, 1), 10)
 	prev := sets[0].Batches[0]
 	file := filepath.Join(pair[1].Root, dastore.BlobKey(prev.Manifest.NetworkInstanceID, prev.BatchID, 0))
 	missing, err := os.ReadFile(file)
 	check(err)
 	check(os.Remove(file))
-	release(retention, false)
+	release(retention, "archive b: replay stopped at H1", prev.BatchID.Hex(), "blob 0", file, "no such file or directory")
 	check(os.WriteFile(file, missing, 0600))
 	configure(left, left)
-	release(retention, false)
+	release(retention, fmt.Sprintf("invalid or duplicate archive identity %q", left.host.ID().String()))
 	configure(left, short)
-	release(retention, false)
+	release(retention, shortfall, fmt.Sprintf("Archive %s missing or mismatched invalid candidate at H%d", short.host.ID(), invalid))
 	configure(left, right)
-	release(retention, true)
-	release(retention, true)
+	release(retention)
+	release(retention)
 	n, err := node.OpenNodeContext(ctx, local.dataDir, local.image)
 	check(err)
 	defer func() { check(n.Close()) }()
