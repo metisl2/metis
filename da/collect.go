@@ -125,10 +125,11 @@ func (a *Archive) ensureSelected(ctx context.Context, p Prepared, schedule proto
 // The current target owns its selection even when it also appears in the
 // shared candidate index. Only other tasks may be skipped on failed repair.
 type frozenSearch struct {
-	active   collection
-	policy   CollectionPolicy
-	selected *Prepared
-	pending  []Prepared
+	active            collection
+	policy            CollectionPolicy
+	selected          *Prepared
+	pending           []Prepared
+	probedAlternative bool
 }
 
 func (a *Archive) chooseFrozen(ctx context.Context, search *frozenSearch, schedule protocol.Schedule, load func(context.Context, uint64) ([]byte, error)) (*Prepared, error) {
@@ -165,9 +166,9 @@ func (a *Archive) probeFrozen(ctx context.Context, search *frozenSearch, schedul
 	if err != nil {
 		return nil, err
 	}
-	// A slow probe of another target may span source catch-up. Refresh
-	// the selected tail before adopting or waiting for another task.
-	if p := search.selected; p != nil && (found || len(search.pending) > previous) {
+	// The source can catch up even if every alternative proved unusable.
+	// Discard the selected tail's stale watch before checking it again.
+	if p := search.selected; p != nil && search.probedAlternative {
 		search.pending = search.pending[previous:]
 		if ok, err := a.installedTail(ctx, *p, search, load); err != nil || ok {
 			return p, err
@@ -235,6 +236,7 @@ func (a *Archive) findCandidate(ctx context.Context, search *frozenSearch, sched
 		if search.selected != nil && id == search.selected.ID {
 			continue
 		}
+		search.probedAlternative = true
 		p, ok, err := a.matchParent(active.Parent, id)
 		if err == nil && ok {
 			if p.Manifest.EndHeight != end {

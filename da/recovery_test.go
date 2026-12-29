@@ -1702,6 +1702,112 @@ func TestSelectedBatchCatchup(t *testing.T) {
 	}
 }
 
+func TestSelectedBatchCatchupAfterDamagedAlternative(t *testing.T) {
+	raw, heads := mixedRecords(t)
+	load := func(_ context.Context, h uint64) ([]byte, error) { return raw[h], nil }
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	dir := t.TempDir()
+	a, err := OpenArchive(dir, false)
+	check(err)
+	defer func() { _ = a.Close() }()
+	owner := SettlementTarget{Instance: common.Hash{1}}
+	other := SettlementTarget{Instance: common.Hash{2}}
+	policy := CollectionPolicy{Opening: testda.PublishedOpening, MaxWait: time.Minute, Through: 2, Compress: true}
+	original, err := a.Collect(t.Context(), heads[0], owner, v1Schedule, policy, load)
+	check(err)
+	policy.Through = 3
+	backup, err := a.Collect(t.Context(), heads[0], other, v1Schedule, policy, load)
+	check(err)
+	signature, err := a.PreparedInput(original.ID, 1, SignatureInput)
+	check(err)
+
+	// The online source stalls with a durable H1 replacement prefix.
+	policy.Through = 4
+	policy.InstalledHead = func(context.Context, uint64) (protocol.Head, error) { return protocol.Head{}, nil }
+	policy.WatchTail = func(uint64) {}
+	paused := errors.New("source paused")
+	_, err = a.Collect(t.Context(), heads[0], owner, v1Schedule, policy, func(ctx context.Context, h uint64) ([]byte, error) {
+		if h > 1 {
+			return nil, paused
+		}
+		return load(ctx, h)
+	})
+	if !errors.Is(err, paused) {
+		t.Fatal("expected interrupted collection", err)
+	}
+	pending, err := a.pendingCollection()
+	check(err)
+	if pending.End != 1 || pending.expired() {
+		t.Fatal("missing durable H1 prefix")
+	}
+	// Both tasks lose the shared H1 object but retain its reference.
+	key, err := a.db.Get(proverInputRef(original.ID, 1, SignatureInput))
+	check(err)
+	shared, err := a.db.Get(proverInputRef(backup.ID, 1, SignatureInput))
+	check(err)
+	if !bytes.Equal(key, shared) {
+		t.Fatal("expected shared H1 signature")
+	}
+	check(a.db.Delete(objectKey('o', common.Hash(key))))
+	check(a.Close())
+	a, err = OpenArchive(dir, false)
+	check(err)
+
+	caughtUp := false
+	policy.InstalledHead = func(ctx context.Context, h uint64) (protocol.Head, error) {
+		if deadline, ok := ctx.Deadline(); !ok || !deadline.Equal(pending.Deadline) {
+			t.Fatal("lost the original deadline", deadline)
+		}
+		if h == 3 {
+			caughtUp = true
+		}
+		if h == 2 && !caughtUp {
+			return protocol.Head{}, nil
+		}
+		return heads[h], nil
+	}
+	got, err := a.Collect(t.Context(), heads[0], owner, v1Schedule, policy, load)
+	check(err)
+	if !caughtUp || !reflect.DeepEqual(got, original) {
+		t.Fatalf("expected the original H2 task after catch-up, got H%d", got.Manifest.EndHeight)
+	}
+	check(a.Close())
+	a, err = OpenArchive(dir, false)
+	check(err)
+	selected, ok, err := a.selected(heads[0], taskSlot(1, owner))
+	check(err)
+	if !ok || !reflect.DeepEqual(selected, original) {
+		t.Fatal("lost the original selection on restart")
+	}
+	page, err := a.List(0)
+	check(err)
+	if len(page.IDs) != 3 {
+		t.Fatal("missing separately sealed H1 prefix", page.IDs)
+	}
+	prefix, err := a.Get(page.IDs[2])
+	check(err)
+	if prefix.Manifest.EndHeight != 1 || !prefix.CollectionStartedAt.Equal(pending.First) {
+		t.Fatal("incorrect replacement prefix", prefix.Manifest.EndHeight)
+	}
+	for _, task := range []struct {
+		id     common.Hash
+		target SettlementTarget
+	}{{original.ID, owner}, {backup.ID, other}, {prefix.ID, owner}} {
+		owners, err := a.inputOwners(task.id)
+		check(err)
+		data, err := a.PreparedInput(task.id, 1, SignatureInput)
+		check(err)
+		if len(owners) != 1 || !owners[task.target.Key()] || !bytes.Equal(data, signature) {
+			t.Fatal("incorrect custody or signature", task.id, owners)
+		}
+	}
+}
+
 func TestOptionalBatchReplanning(t *testing.T) {
 	raw, heads := mixedRecords(t)
 	load := func(_ context.Context, h uint64) ([]byte, error) { return raw[h], nil }
