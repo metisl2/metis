@@ -2,12 +2,13 @@ package p2p
 
 import (
 	"bytes"
+	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
-	"github.com/ethereum/go-ethereum/core/rawdb"
 	"github.com/ethereum/go-ethereum/ethdb"
+	"github.com/ethereum/go-ethereum/ethdb/pebble"
 
 	"github.com/metisl2/metis/chainview"
 	"github.com/metisl2/metis/internal/testarchive"
@@ -17,13 +18,132 @@ import (
 )
 
 type availabilityReads struct {
-	ethdb.Database
-	gets map[string]int
+	*pebble.Database
+	gets           map[string]int
+	scans, visited int
+}
+
+func newAvailabilityReads(t testing.TB) *availabilityReads {
+	t.Helper()
+	db, err := pebble.New(t.TempDir(), 16, 16, "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	return &availabilityReads{Database: db, gets: make(map[string]int)}
 }
 
 func (d *availabilityReads) Get(key []byte) ([]byte, error) {
 	d.gets[string(key)]++
 	return d.Database.Get(key)
+}
+
+type availabilityIterator struct {
+	ethdb.Iterator
+	db *availabilityReads
+}
+
+func (it *availabilityIterator) Next() bool {
+	if !it.Iterator.Next() {
+		return false
+	}
+	it.db.visited++
+	return true
+}
+
+func (d *availabilityReads) NewIterator(prefix, start []byte) ethdb.Iterator {
+	d.scans++
+	return &availabilityIterator{d.Database.NewIterator(prefix, start), d}
+}
+
+func (d *availabilityReads) NewReverseIterator(prefix, start []byte) ethdb.Iterator {
+	d.scans++
+	return &availabilityIterator{d.Database.NewReverseIterator(prefix, start), d}
+}
+
+func TestFirstReplayBounds(t *testing.T) {
+	db := newAvailabilityReads(t)
+	const head = 260
+	for _, h := range []uint64{1, 3, 4, 12, 255, 256, 259, head + 1} {
+		if err := db.Put(storage.MissingCandidateKey(h), []byte{1}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Compare each pinned view with a full forward walk, including after
+	// out-of-order repairs. Markers before the snapshot and above end do not count.
+	check := func() {
+		t.Helper()
+		for _, base := range []uint64{0, 2, 4, 256, head} {
+			var snapshot *protocol.Head
+			if base != 0 {
+				snapshot = &protocol.Head{H: base}
+			}
+			view := chainview.NewRecords(protocol.Head{H: head}, nil, snapshot, db, common.Hash{}, nil)
+			for _, end := range []uint64{0, 1, 2, 3, 4, 5, 11, 12, 13, 254, 255, 256, 257, 259, head, head + 2} {
+				want := base + 1
+				err := storage.CheckPublicPenalties(db.Database, want, end, func(h uint64) error {
+					want = h + 1
+					return nil
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if want > end || end > head {
+					want = 0
+				}
+				db.scans, db.visited = 0, 0
+				got, err := view.FirstReplay(end)
+				if err != nil || got != want || db.scans > 1 || db.visited > 1 {
+					t.Fatalf("base H%d end H%d: got %d want %d, %d iterators, %d keys: %v", base, end, got, want, db.scans, db.visited, err)
+				}
+			}
+		}
+	}
+	check()
+	for _, h := range []uint64{259, 3, 256, 255, 12, 4, 1} {
+		if err := db.Delete(storage.MissingCandidateKey(h)); err != nil {
+			t.Fatal(err)
+		}
+		check()
+	}
+	if err := db.Put(append(storage.MissingCandidateKey(258), 0), []byte{1}); err != nil {
+		t.Fatal(err)
+	}
+	view := chainview.NewRecords(protocol.Head{H: head}, nil, nil, db, common.Hash{}, nil)
+	if first, err := view.FirstReplay(head); err == nil || first != 0 {
+		t.Fatal("malformed marker produced a native suffix", first, err)
+	}
+}
+
+func replayGapHistory(t testing.TB, gaps int) (*availabilityReads, uint64) {
+	t.Helper()
+	db := newAvailabilityReads(t)
+	batch := db.NewBatch()
+	defer batch.Close()
+	for i := 1; i <= gaps; i++ {
+		if err := batch.Put(storage.MissingCandidateKey(uint64(2*i)), []byte{1}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := batch.Write(); err != nil {
+		t.Fatal(err)
+	}
+	return db, uint64(2*gaps + 1)
+}
+
+func BenchmarkFirstReplay(b *testing.B) {
+	for _, gaps := range []int{1000, 10000, 100000} {
+		b.Run(strconv.Itoa(gaps), func(b *testing.B) {
+			db, end := replayGapHistory(b, gaps)
+			view := chainview.NewRecords(protocol.Head{H: end}, nil, nil, db, common.Hash{}, nil)
+			for b.Loop() {
+				if first, err := view.FirstReplay(end); err != nil || first != end {
+					b.Fatal(first, err)
+				}
+			}
+			b.ReportMetric(float64(db.visited)/float64(b.N), "keys/op")
+		})
+	}
 }
 
 func TestReplayAvailabilityMaterials(t *testing.T) {
@@ -38,8 +158,7 @@ func TestReplayAvailabilityMaterials(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	db := &availabilityReads{rawdb.NewMemoryDatabase(), make(map[string]int)}
-	defer func() { _ = db.Close() }()
+	db := newAvailabilityReads(t)
 	network := protocol.NetworkInstanceID(img.NetworkInstanceID())
 	keys := storage.NewPublicKeyStore(db, network)
 	for _, key := range r.SignerKeys {
@@ -140,8 +259,7 @@ func TestReplayAvailabilityPenaltyGap(t *testing.T) {
 		t.Fatal(err)
 	}
 	h := r.Header.Height
-	db := &availabilityReads{rawdb.NewMemoryDatabase(), make(map[string]int)}
-	defer func() { _ = db.Close() }()
+	db := newAvailabilityReads(t)
 	if err := storage.StoreNativeReplay(db, f, nil); err != nil {
 		t.Fatal(err)
 	}

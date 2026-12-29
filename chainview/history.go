@@ -24,6 +24,7 @@ type Records struct {
 type recordStore interface {
 	ethdb.KeyValueReader
 	ethdb.Iteratee
+	ethdb.ReverseIteratee
 }
 
 func NewRecords(head protocol.Head, image *genesis.Image, base *protocol.Head, cl recordStore, anchorRoot common.Hash, headerByHash func(common.Hash) *types.Header) Records {
@@ -54,20 +55,20 @@ func (n Records) FirstRecord() uint64 {
 // FirstReplay returns the complete native suffix for a pinned historical view.
 func (n Records) FirstReplay(end uint64) (uint64, error) {
 	first := n.FirstRecord()
-	if first == 0 || first > end {
+	if first == 0 || first > end || end > n.head.H {
 		return 0, nil
 	}
-	err := storage.CheckPublicPenalties(n.cl, first, end, func(h uint64) error {
-		first = h + 1
-		if h == end {
-			first = 0
-		}
-		return nil
-	})
+	gap, found, err := storage.LastMissingCandidate(n.cl, first, end)
 	if err != nil {
 		return 0, err
 	}
-	return first, nil
+	if !found {
+		return first, nil
+	}
+	if gap == end {
+		return 0, nil
+	}
+	return gap + 1, nil
 }
 
 func (n Records) FirstSignedRecord() (uint64, error) {

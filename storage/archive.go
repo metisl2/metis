@@ -210,6 +210,25 @@ func MissingCandidateKey(h uint64) []byte {
 	return binary.BigEndian.AppendUint64([]byte(MissingCandidatePrefix), h)
 }
 
+// LastMissingCandidate finds the last public-only penalty in [from, through].
+// The reverse seek includes through, even if later heights are already staged.
+func LastMissingCandidate(db ethdb.ReverseIteratee, from, through uint64) (uint64, bool, error) {
+	rows := db.NewReverseIterator([]byte(MissingCandidatePrefix), binary.BigEndian.AppendUint64(nil, through))
+	defer rows.Release()
+	if !rows.Next() {
+		return 0, false, rows.Error()
+	}
+	key := rows.Key()
+	if len(key) != len(MissingCandidatePrefix)+8 {
+		return 0, false, fmt.Errorf("invalid height key for %s", MissingCandidatePrefix)
+	}
+	h := binary.BigEndian.Uint64(key[len(MissingCandidatePrefix):])
+	if h < from {
+		return 0, false, nil
+	}
+	return h, true, nil
+}
+
 // CheckPublicPenalties visits installed heights whose private candidate is absent.
 func CheckPublicPenalties(db ethdb.Iteratee, from, through uint64, check func(uint64) error) error {
 	return checkHeightKeys(db, MissingCandidatePrefix, from, through, check)
