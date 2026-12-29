@@ -142,7 +142,7 @@ func visitCompactSegments(stream []byte, budget int, visit func(raw []byte, pref
 				return errors.New("batch expanded byte budget exceeded")
 			}
 			prefixes = append(prefixes, uint16(prefix)) // #nosec G115 -- fixed protocol prefix, at most 457 bytes.
-			previous = protocol.CommitResult(raw[0] & 3)
+			previous = protocol.CommitResult(raw[0] & tagKindMask)
 			return nil
 		})
 		if err != nil {

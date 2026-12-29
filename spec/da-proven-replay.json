@@ -174,7 +174,7 @@
       "q": "sum(4 + compactBytes) per segment, 1..maxExpandedSegmentBytes",
       "r": "sum(4 + replayBytes) per segment, 1..maxExpandedSegmentBytes",
       "admission": "Reserve R and r including each new dictionary entry once per Batch in R. Close a full segment before selecting the next prefix. Reserve NONE for the active segment. Use actual lengths of sealed segments.",
-      "preflight": "Check L, extent, dictionary and remaining Q before decoding a segment. Walk exactly count bounded records with tag, preceding Kind and predicate. Check prefix, tail extent, replayBytes, segment r, exact exhaustion and remaining R before any callback from that segment. Checked arithmetic throughout. Only install after final verification."
+      "preflight": "Check L, extent, dictionary and remaining Q before decoding a segment. Walk exactly count bounded records with tag, preceding Kind and predicate. For predicate 3 require both locator bytes, index below 16 and stage 1–7. Check the actual reveal count during restoration. Require MaxCandidateBytes in 1–8 MiB and the delivered tail at most that declaration. Check prefix, tail extent, replayBytes, segment r, exact exhaustion and remaining R before any callback from that segment. Checked arithmetic throughout. Only install after final verification."
     },
     "segment": {
       "header": ["codecID:LE16","count:LE32","q:LE64","encodedLength:LE64"],

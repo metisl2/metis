@@ -6,17 +6,20 @@ use metis_protocol::{
     normal::{
         AuctionProduction, Bid, BuildContext, CandidateBytes, DecisionEvidence, Head, Header,
         INVALID_CANDIDATE_SSZ, INVALID_EXECUTION_BLOCK_SIZE, INVALID_KEY_REVEAL, INVALID_PAYLOAD,
-        MAX_RECORD_BYTES, NO_REVEAL, NORMAL, Production, RESULT_PACING_SECONDS,
-        ReconstructedReplay, ReplayInputs, ResultBody, Selection, ValidatorProduction,
+        MAX_CANDIDATE_BYTES, MAX_RECORD_BYTES, MIN_CANDIDATE_BYTES, NO_REVEAL, NORMAL, Production,
+        RESULT_PACING_SECONDS, ReconstructedReplay, ReplayInputs, ResultBody, Selection,
+        ValidatorProduction,
     },
     payload::{CANDIDATE_OBJECT, NATIVE_SSZ, ObjectDescriptor},
 };
-use ssz::Encode;
+use ssz::Decode;
 
 // The low bits retain ResultHeader.Kind. Only NORMAL permits the Validator bit.
 const KIND_MASK: u8 = 0b11;
 const VALIDATOR: u8 = (1 << 2) | NORMAL;
-const COMMON: usize = 1 + 3 * 32 + 3 * 8;
+// MaxCandidateBytes and ConsensusRoot close the common prefix.
+const COMMON_SUFFIX: usize = 8 + 32;
+const COMMON: usize = 1 + 2 * 32 + 2 * 8 + COMMON_SUFFIX;
 const FIRST: usize = 4 * 32 + 3 * 8;
 const BID: usize = 6 * 8 + 2 * 32;
 const HASH_AND_LENGTH: usize = 32 + 8;
@@ -36,21 +39,14 @@ pub(super) fn preflight(raw: &[u8], limit: usize) -> Result<Segment<'_>> {
         let len = u32::from_le_bytes(rest[..4].try_into()?) as usize;
         let (bytes, tail) = rest[4..].split_at(len);
         rest = tail;
-        let mut prefix = COMMON
+        let base = COMMON
             + match previous {
                 None => FIRST + 32,
                 Some(NORMAL) => 32,
                 _ => 0,
             };
-        let mut offset = ReplayInputs::minimum_ssz_bytes() - ValidatorProduction::ssz_fixed_len()
-            + 8 * 4
-            + Bid::ssz_fixed_len()
-            + ObjectDescriptor::ssz_fixed_len()
-            + Selection::ssz_fixed_len()
-            + 8
-            + 1
-            + 4
-            + 1;
+        let mut prefix = base;
+        let mut offset = ReplayInputs::auction_ssz_bytes();
         match bytes[0] {
             VALIDATOR => {
                 prefix += HASH_AND_LENGTH;
@@ -67,8 +63,18 @@ pub(super) fn preflight(raw: &[u8], limit: usize) -> Result<Segment<'_>> {
                 );
                 prefix += 1;
                 if predicate == INVALID_KEY_REVEAL {
-                    prefix += KeyRevealFaultLocator::ssz_fixed_len();
-                    offset += KeyRevealFaultLocator::ssz_fixed_len();
+                    // Index and stage bounds are known before opening the
+                    // candidate. Its actual reveal count is checked on restore.
+                    let size = KeyRevealFaultLocator::ssz_fixed_len();
+                    let locator = bytes
+                        .get(prefix..prefix + size)
+                        .context("truncated compact prefix")?;
+                    ensure!(
+                        KeyRevealFaultLocator::from_ssz_bytes(locator).is_ok_and(|f| f.valid()),
+                        "invalid key reveal fault locator"
+                    );
+                    prefix += size;
+                    offset += size;
                 }
             }
             _ => anyhow::bail!("unknown compact tag"),
@@ -78,6 +84,12 @@ pub(super) fn preflight(raw: &[u8], limit: usize) -> Result<Segment<'_>> {
             .context("truncated compact prefix")?;
         ensure!((bytes[0] == NO_REVEAL) == (n == 0), "invalid compact tail");
         ensure!(n <= MAX_RECORD_BYTES - offset, "oversized replay record");
+        let max_candidate_bytes = Fields(&bytes[base - COMMON_SUFFIX..]).u()?;
+        ensure!(
+            (MIN_CANDIDATE_BYTES..=MAX_CANDIDATE_BYTES).contains(&max_candidate_bytes),
+            "invalid compact context"
+        );
+        ensure!(n as u64 <= max_candidate_bytes, "oversized compact tail");
         total = total
             .checked_add(4 + offset + n)
             .context("expanded size overflow")?;
@@ -206,10 +218,6 @@ pub(super) fn restore(
         publication_plan: f.take()?,
         max_candidate_bytes: f.u()?,
     };
-    ensure!(
-        tail.len() as u64 <= context.max_candidate_bytes,
-        "oversized compact tail"
-    );
     let mut header = Header {
         network_instance_id: network,
         kind: tag & KIND_MASK,

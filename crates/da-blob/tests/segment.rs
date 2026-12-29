@@ -135,12 +135,14 @@ fn compact_projection_and_limits() -> anyhow::Result<()> {
         Ok(())
     })?;
     assert_eq!(count, 2);
-    for (name, stream) in v["frames"]["invalid"].as_object().unwrap() {
-        assert!(
-            visit_proven_stream(&bytes(stream), usize::MAX, |_| panic!("early visit {name}"))
-                .is_err(),
-            "{name}"
-        );
+    let invalid = v["frames"]["invalid"].as_object().unwrap();
+    assert_eq!(invalid.len(), 13);
+    for (name, stream) in invalid {
+        let err = visit_proven_stream(&bytes(stream), usize::MAX, |_| panic!("early visit {name}"))
+            .expect_err(name);
+        if name == "concatenated" {
+            assert_eq!(err.to_string(), "trailing or incomplete Zstd frame");
+        }
     }
     for (j, row) in first.iter().enumerate() {
         visit_proven_stream(&none(std::slice::from_ref(row)), usize::MAX, |r| {
@@ -156,11 +158,60 @@ fn compact_projection_and_limits() -> anyhow::Result<()> {
             );
         }
     }
+    let tails = &v["candidateTails"];
+    let a = &first[tails["first"].as_u64().unwrap() as usize];
+    let b = bytes(&matrix[tails["second"].as_u64().unwrap() as usize]["next"]);
+    assert_eq!(u64::from_le_bytes(b[81..89].try_into()?), 1 << 20);
+    let cases = tails["cases"].as_array().unwrap();
+    assert_eq!(cases.len(), 4);
+    for case in cases {
+        let mut row = b.clone();
+        let limit = case["limit"].as_u64().unwrap();
+        row[81..89].copy_from_slice(&limit.to_le_bytes());
+        let len = case["length"].as_u64().unwrap() as usize;
+        row.resize(row.len() + len, tails["fill"].as_u64().unwrap() as u8);
+        let stream = none(&[a.clone(), row]);
+        let mut calls = 0;
+        let result = visit_proven_stream(&stream, usize::MAX, |_| {
+            calls += 1;
+            Ok(())
+        });
+        assert_eq!(case["callbacks"], calls, "limit {limit}, tail {len}");
+        if calls == 2 {
+            result?;
+        } else {
+            let expected = if len as u64 > limit {
+                "oversized compact tail"
+            } else {
+                "invalid compact context"
+            };
+            assert_eq!(result.unwrap_err().to_string(), expected);
+        }
+    }
+    let mut locator_visits = vec![];
     for case in v["invalid"].as_array().unwrap() {
-        let mut row = first[case["index"].as_u64().unwrap() as usize].clone();
+        let j = case["index"].as_u64().unwrap() as usize;
+        let mut row = first[j].clone();
         let offset = case["offset"].as_u64().unwrap() as usize;
         let change = bytes(&case["bytes"]);
         row[offset..offset + change.len()].copy_from_slice(&change);
+        if matches!(case["reason"].as_str(), Some("index" | "stage")) {
+            // A bad fixed-width locator in the second record must prevent
+            // delivery of the preceding valid Validator NORMAL as well.
+            assert_eq!(first[j - 1][0], 5);
+            let mut next = rows[j].clone();
+            let pos = offset - (row.len() - next.len());
+            next[pos..pos + change.len()].copy_from_slice(&change);
+            let stream = none(&[first[j - 1].clone(), next]);
+            let mut calls = 0;
+            let err = visit_proven_stream(&stream, usize::MAX, |_| {
+                calls += 1;
+                Ok(())
+            })
+            .unwrap_err();
+            assert_eq!(err.to_string(), "invalid key reveal fault locator");
+            locator_visits.push(calls);
+        }
         let expected = match case["reason"].as_str().unwrap() {
             "tag" => "unknown compact tag",
             "height" => "zero compact height",
@@ -179,6 +230,7 @@ fn compact_projection_and_limits() -> anyhow::Result<()> {
         let err = visit_proven_stream(&none(&[row]), usize::MAX, |_| panic!("{case}")).unwrap_err();
         assert_eq!(err.to_string(), expected, "{case}");
     }
+    assert_eq!(locator_visits, [0; 3]);
     for case in v["failures"].as_array().unwrap() {
         let name = case[0].as_str().unwrap();
         let mut stream = bytes(&v[name]);
@@ -211,30 +263,32 @@ fn compact_projection_and_limits() -> anyhow::Result<()> {
         let err = visit_proven_stream(&probe, limit, |_| Ok(())).unwrap_err();
         assert_eq!(err.to_string(), expected, "{case}");
     }
+    // Isolate the expanded Segment budget with individually admissible tails.
     for n in [0, 1] {
-        let mut a = bytes(&matrix[4]["first"]);
+        let mut a = bytes(&matrix[8]["first"]);
         let mut b = bytes(&matrix[9]["next"]);
+        a[265..273].copy_from_slice(&(8u64 << 20).to_le_bytes());
+        b[81..89].copy_from_slice(&(8u64 << 20).to_le_bytes());
         for row in [&mut a, &mut b] {
             row.resize(row.len() + (8 << 20) - 808, 0);
         }
         b.resize(b.len() + n, 0);
         let mut calls = 0;
         let stream = none(&[a, b]);
-        // The exact case passes preflight, then the first candidate exceeds
-        // the declared 1 MiB. The other must fail in preflight itself.
-        let err = visit_proven_stream(&stream, usize::MAX, |_| {
+        let result = visit_proven_stream(&stream, usize::MAX, |_| {
             calls += 1;
             Ok(())
-        })
-        .unwrap_err();
-        assert_eq!(
-            err.to_string(),
-            [
-                "oversized compact tail",
+        });
+        if n == 0 {
+            result?;
+            assert_eq!(calls, 2);
+        } else {
+            assert_eq!(
+                result.unwrap_err().to_string(),
                 "segment expanded byte budget exceeded"
-            ][n]
-        );
-        assert_eq!(calls, 0);
+            );
+            assert_eq!(calls, 0);
+        }
     }
     // Two consecutive malformed deliveries. The declarations allow the
     // full 8 MiB candidate limit; both records must leave preflight together.
