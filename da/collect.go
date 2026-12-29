@@ -216,13 +216,17 @@ func (a *Archive) SealExpiredCollection(ctx context.Context, schedule protocol.S
 	if err != nil || pending.First.IsZero() {
 		return time.Time{}, protocol.Head{}, err
 	}
-	now := time.Now()
-	if !now.Before(pending.First) && now.Before(pending.Deadline) {
+	if !pending.expired() {
 		return pending.Deadline, pending.Parent, nil
 	}
 	// Through is the last durably accepted record; collection never calls a loader.
 	_, err = a.collectActive(ctx, pending, schedule, CollectionPolicy{Through: pending.End}, nil)
 	return time.Time{}, protocol.Head{}, err
+}
+
+func (active collection) expired() bool {
+	now := time.Now()
+	return !active.First.IsZero() && (now.Before(active.First) || !now.Before(active.Deadline))
 }
 
 func (active collection) read(ctx context.Context, a *Archive, h uint64, load func(context.Context, uint64) ([]byte, error)) ([]byte, error) {
@@ -237,8 +241,7 @@ func (active collection) read(ctx context.Context, a *Archive, h uint64, load fu
 		request := ctx
 		cancel := func() {}
 		if !active.First.IsZero() {
-			now := time.Now()
-			if !now.Before(active.Deadline) || now.Before(active.First) {
+			if active.expired() {
 				return nil, nil
 			}
 			request, cancel = context.WithDeadline(ctx, active.Deadline)
@@ -305,7 +308,9 @@ func (b *batchStream) admit(h uint64, raw []byte, schedule protocol.Schedule, re
 	} else if r.Header.NetworkInstanceID != b.previous.network {
 		return nil, errors.New("source network changed during collection")
 	} else if c.ProtocolVersion != b.version {
-		return nil, nil
+		// The new record must extend the installed prefix. Its compact
+		// encoding rules need only be supported when starting the next batch.
+		return nil, b.previous.check(c)
 	}
 	size := inputs.SizeSSZ() + segmentRecordExtentBytes
 	auth, err := compactObligations(&inputs, b.previous)
@@ -454,6 +459,11 @@ func (batch *batchStream) collect(ctx context.Context, a *Archive, active *colle
 			if len(batch.steps) == 0 {
 				return errors.New("first replay record exceeds batch capacity")
 			}
+			break
+		}
+		// Preflight may outlast the read deadline. Check before appending
+		// to the encoder, but always replay the entire durable prefix.
+		if !recorded && active.expired() {
 			break
 		}
 		full, err := batch.commit(encoded, active.Compress)

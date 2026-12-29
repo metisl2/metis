@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"math/big"
 	"os"
 	"path/filepath"
@@ -59,15 +60,15 @@ func TestProvenReplayStream(t *testing.T) {
 	if vector.ExpandedBytes != expanded || vector.CompactExpandedBytes != 8+int(binary.LittleEndian.Uint64(stream[10:])) {
 		t.Fatal("expanded budgets")
 	}
-	// The two V1 Opens agree with each other. Only the second conflicts
-	// with this schedule, even when V2 permits exactly the same algorithms.
+	// Compact inputs derive their versions from the schedule. Identical
+	// algorithms do not allow a Batch to span the activation.
 	changed, err := protocol.NewSchedule(1, 0, []protocol.ProtocolUpgrade{{Timestamp: m.EndExecutionTime, Version: 2}},
 		protocol.RuleTransition{From: 1, To: 2, Rules: protocol.V1Rules()})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := DecodeProvenReplay(stream, changed); err == nil {
-		t.Fatal("decoded a V1 Open at the V2 boundary")
+	if _, err := DecodeProvenReplay(stream, changed); !errors.Is(err, errMixedReplayVersions) {
+		t.Fatalf("expected a mixed-version Batch at the V2 boundary, got %v", err)
 	}
 	wrong := m
 	wrong.AuthListCommitment[0] ^= 1

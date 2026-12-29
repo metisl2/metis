@@ -10,6 +10,8 @@ import (
 
 const segmentStreamExtentBytes = 4
 
+var errMixedReplayVersions = errors.New("mixed dictionary source protocol version")
+
 func frameProvenSegments(segments []byte, keys PublicKeyDictionary) ([]byte, error) {
 	if len(segments) == 0 || len(segments) > MaxBatchBytes-emptyCarrierOverhead {
 		return nil, errors.New("invalid Proven Replay segment stream extent")
@@ -99,7 +101,7 @@ func (b *replayDecoder) push(raw []byte, prefix int, first bool) error {
 	if len(b.records) == 0 {
 		b.version = c.ProtocolVersion
 	} else if c.ProtocolVersion != b.version {
-		return errors.New("mixed dictionary source protocol version")
+		return errMixedReplayVersions
 	}
 	if err := b.keys.checkRecord(&record, auth.Reveals(), b.seen, b.schedule.Rules(b.version).Enrollment); err != nil {
 		return err

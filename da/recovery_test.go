@@ -25,6 +25,7 @@ import (
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/crypto/kzg4844"
 	"github.com/ethereum/go-ethereum/ethdb"
+	"github.com/klauspost/compress/zstd"
 
 	"github.com/metisl2/metis/internal/jsonfile"
 	"github.com/metisl2/metis/internal/testda"
@@ -206,6 +207,79 @@ func TestRecoverSharedSegment(t *testing.T) {
 	}
 }
 
+type expireOnSeal struct {
+	io.Writer
+	active *collection
+}
+
+func (w expireOnSeal) Write(p []byte) (int, error) {
+	if w.active.End == 1 {
+		w.active.Deadline = w.active.First
+	}
+	return w.Writer.Write(p)
+}
+
+func TestDeadlineAtAdmission(t *testing.T) {
+	t.Run("read", func(t *testing.T) { checkAdmissionDeadline(t, false) })
+	t.Run("preflight", func(t *testing.T) { checkAdmissionDeadline(t, true) })
+}
+
+func checkAdmissionDeadline(t *testing.T, expireDuringPreflight bool) {
+	raw, heads := mixedRecords(t)
+	a, err := OpenArchive(t.TempDir(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = a.Close() }()
+	active := collection{Parent: heads[0], Compress: true}
+	batch := batchStream{previous: replayLink{parent: active.Parent}}
+	if expireDuringPreflight {
+		// Synchronous output lets the deadline pass while H2 admission seals H1.
+		out := expireOnSeal{&batch.segment.compressed, &active}
+		batch.segment.writer, err = zstd.NewWriter(out, zstd.WithEncoderConcurrency(1))
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	policy := CollectionPolicy{Through: 2, MaxWait: time.Minute}
+	err = batch.collect(t.Context(), a, &active, v1Schedule, policy, func(ctx context.Context, h uint64) ([]byte, error) {
+		if h == 2 {
+			if d, ok := ctx.Deadline(); !ok || !d.Equal(active.Deadline) || ctx.Err() != nil || active.expired() {
+				t.Fatal("expected a live read at the original deadline")
+			}
+			if expireDuringPreflight {
+				batch.segmentExpanded = MaxSegmentBytes
+			} else {
+				active.Deadline = active.First
+			}
+		}
+		return raw[h], nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !active.Deadline.Equal(active.First) {
+		t.Fatal("did not reach the cutoff")
+	}
+	m, err := batch.finish(heads[0], 1)
+	if err != nil || m.LastBlockID != heads[1].BlockID || active.End != 1 {
+		t.Errorf("admitted H%d after cutoff: %v", active.End, err)
+	}
+	policy.Through = 1
+	p, err := a.Collect(t.Context(), heads[0], SettlementTarget{}, v1Schedule, policy, func(context.Context, uint64) ([]byte, error) {
+		t.Fatal("reloaded the durable prefix")
+		return nil, nil
+	})
+	if err != nil || p.Manifest.EndHeight != 1 {
+		t.Fatal("durable prefix crossed the cutoff", err)
+	}
+	policy.Through = 2
+	next, err := a.Collect(t.Context(), heads[1], SettlementTarget{}, v1Schedule, policy, func(_ context.Context, h uint64) ([]byte, error) { return raw[h], nil })
+	if err != nil || next.Manifest.StartHeight != 2 || next.Manifest.LastBlockID != heads[2].BlockID {
+		t.Fatal("next collection lost H2", err)
+	}
+}
+
 func TestDeadlineAndPreparedRestart(t *testing.T) {
 	input, err := os.ReadFile("../spec/testvectors/normal.ssz")
 	if err != nil {
@@ -360,6 +434,7 @@ func TestCollectionSourceBoundary(t *testing.T) {
 	}
 
 	r.Open.ProtocolVersion++
+	r.Open.Pacing++ // Successor encoding rules may differ from V1.
 	testda.RecommitRecord(t, r)
 	raw[2], err = protocol.MarshalSSZ(r)
 	if err != nil {
@@ -373,6 +448,22 @@ func TestCollectionSourceBoundary(t *testing.T) {
 	schedule, err := protocol.NewSchedule(1, 0, []protocol.ProtocolUpgrade{{Timestamp: r.Open.ExecutionTime, Version: 2}})
 	if err != nil {
 		t.Fatal(err)
+	}
+	// Even a committed successor declaration must extend the derived parent.
+	bad := *r
+	bad.Open.Parent.ConsensusRoot[0] ^= 1
+	testda.RecommitRecord(t, &bad)
+	broken, err := protocol.MarshalSSZ(&bad)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.Collect(t.Context(), heads[0], SettlementTarget{}, schedule, CollectionPolicy{Through: 2, MaxWait: time.Minute}, func(_ context.Context, h uint64) ([]byte, error) {
+		if h == 2 {
+			return broken, nil
+		}
+		return raw[h], nil
+	}); err == nil || err.Error() != "discontinuous compact parent" {
+		t.Fatalf("accepted an unrelated parent at activation: %v", err)
 	}
 	p, err := a.Collect(t.Context(), heads[0], SettlementTarget{}, schedule, CollectionPolicy{Through: 2, MaxWait: time.Minute}, func(_ context.Context, h uint64) ([]byte, error) { return raw[h], nil })
 	if err != nil || p.Manifest.EndHeight != 1 || p.Manifest.StartExecutionTime != p.Manifest.EndExecutionTime || p.Manifest.EndExecutionTime >= r.Open.ExecutionTime {
