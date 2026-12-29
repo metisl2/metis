@@ -19,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ethereum/go-ethereum/accounts/abi"
 	"github.com/ethereum/go-ethereum/common"
@@ -27,6 +28,7 @@ import (
 	elstate "github.com/ethereum/go-ethereum/core/state"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/ethereum/go-ethereum/crypto/kzg4844"
 	"github.com/ethereum/go-ethereum/params"
 	"github.com/ethereum/go-ethereum/rlp"
 	"github.com/ethereum/go-ethereum/rpc"
@@ -657,6 +659,23 @@ func TestScheduledHubBacklog(t *testing.T) {
 		Batches  []da.BatchManifest
 	}
 	vector.Upgrades = img.Schedule.Upgrades()
+	type scheduledCarrier struct {
+		Manifest, Stream hexutil.Bytes
+		BatchID, Prefix  common.Hash
+		Hashes           []common.Hash
+	}
+	var compact []scheduledCarrier
+	store, err := da.OpenArchive(t.TempDir(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := store.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	parent := f.n.Records().GenesisHead()
+	load := func(_ context.Context, h uint64) ([]byte, error) { return f.steps[h-1].Record, nil }
 	for i, want := range []protocol.ProtocolVersion{1, 2, 3, 3, 3} {
 		r, err := protocol.DecodeRecord(f.steps[i].Record)
 		if err != nil || r.Open.ProtocolVersion != want || r.Header.ExecutionTime != r.Open.ExecutionTime {
@@ -688,7 +707,34 @@ func TestScheduledHubBacklog(t *testing.T) {
 		}
 		vector.Prefixes = append(vector.Prefixes, prefix)
 		vector.Batches = append(vector.Batches, batch)
+		p, err := store.Collect(t.Context(), parent, da.SettlementTarget{}, img.Schedule, da.CollectionPolicy{Through: 5, MaxWait: time.Minute}, load)
+		if err != nil || p.Manifest.EndHeight != end || p.Manifest.CheckReplayCommitments(batch) != nil || len(p.BlobVersionedHashes) != 1 {
+			t.Fatal("scheduled DA", end, err)
+		}
+		again, err := store.Collect(t.Context(), parent, da.SettlementTarget{}, img.Schedule, da.CollectionPolicy{Through: 5, MaxWait: time.Minute, Compress: true}, load)
+		if err != nil || !reflect.DeepEqual(p, again) {
+			t.Fatal("scheduled reuse", err)
+		}
+		blob, err := store.Blob(p.ID, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		stream, err := da.Unpack([]kzg4844.Blob{blob}, int(p.Manifest.EncodedLength))
+		if err != nil {
+			t.Fatal(err)
+		}
+		abi, err := p.Manifest.ABIEncode()
+		if err != nil {
+			t.Fatal(err)
+		}
+		compact = append(compact, scheduledCarrier{abi, stream, p.ID, prefix, p.BlobVersionedHashes})
+		parent = vector.Heads[end-1]
 	}
+	physical, err := json.Marshal(compact)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkVector(t, "METIS_COMPACT_EXPORT", "da", "scheduled.json", physical)
 	data, err := json.Marshal(vector)
 	if err != nil {
 		t.Fatal(err)

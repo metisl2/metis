@@ -384,6 +384,15 @@ func (a *Archive) freeze(ctx context.Context, active collection, finalizing time
 	if err != nil {
 		return Prepared{}, err
 	}
+	if !previouslyFrozen {
+		mode := byte(codecNone)
+		if active.Compress {
+			mode = byte(codecZstd)
+		}
+		if err := tx.Put(objectKey('c', id), []byte{mode}); err != nil {
+			return Prepared{}, err
+		}
+	}
 	for h := m.StartHeight; ; h++ {
 		witness, err := a.db.Get(recordKey(h))
 		if err != nil {
@@ -536,6 +545,92 @@ func (a *Archive) verifyFrozen(p Prepared, schedule protocol.Schedule) error {
 		}
 	}
 	return nil
+}
+
+func (a *Archive) repairCompression(id common.Hash) (bool, error) {
+	closed, err := a.db.Has(objectKey(releasedInputPrefix, id))
+	if err != nil {
+		return false, err
+	}
+	if closed {
+		return false, ErrPreparedInputReleased
+	}
+	mode, err := a.readInputKey(objectKey('c', id))
+	if err != nil && !errors.Is(err, ErrPreparedInputNotFound) {
+		return false, err
+	}
+	if len(mode) != 1 || mode[0] > byte(codecZstd) {
+		return false, errUnusableArtifact
+	}
+	return mode[0] == byte(codecZstd), nil
+}
+
+// Repair in isolation: a different collection deadline, compression preference
+// or target must never change a frozen task or displace a durable collection.
+func (a *Archive) repair(ctx context.Context, p Prepared, schedule protocol.Schedule, load func(context.Context, uint64) ([]byte, error)) error {
+	compress, err := a.repairCompression(p.ID)
+	if err != nil {
+		return err
+	}
+	tx := a.db.NewBatch()
+	defer tx.Close()
+	batch := batchStream{previous: replayLink{parent: p.Parent}}
+	for h := p.Manifest.StartHeight; ; h++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		wire, err := load(ctx, h)
+		if err != nil {
+			return err
+		}
+		if wire == nil {
+			return errUnusableArtifact
+		}
+		in, err := batch.admit(h, wire, schedule, true)
+		if err != nil {
+			return err
+		}
+		if in == nil {
+			return errUnusableArtifact
+		}
+		if _, err = batch.commit(in, compress); err != nil {
+			return err
+		}
+		if err = a.stageProverInputs(tx, p.ID, h, wire, true); err != nil {
+			return err
+		}
+		if h == p.Manifest.EndHeight {
+			break
+		}
+	}
+	m, err := batch.finish(p.Parent, p.Manifest.EndHeight)
+	if err != nil {
+		return err
+	}
+	m, blobs, hashes, err := packManifest(m, batch.stream, batch.keys)
+	if err != nil {
+		return err
+	}
+	if m != p.Manifest || m.VerifyBlobHashes(hashes) != nil {
+		return errUnusableArtifact
+	}
+	if _, err = RecoverIndexedBatch(m, blobs, p.BlobVersionedHashes, schedule); err != nil {
+		return err
+	}
+	for i := range blobs {
+		if err := tx.Put(binary.BigEndian.AppendUint32(objectKey('b', p.ID), uint32(i)), blobs[i][:]); err != nil {
+			return err
+		}
+	}
+	a.handoff.Lock()
+	defer a.handoff.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if a.handoffErr = tx.Write(); a.handoffErr == nil {
+		a.handoffErr = a.db.SyncKeyValue()
+	}
+	return a.handoffErr
 }
 
 const deploymentKey = "deployment"

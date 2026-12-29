@@ -35,7 +35,7 @@ The status output lists one Validator, two Sequencers, and two Relays. Stop the 
 - [Full and Archive Nodes, Snapshots, and Pruning](docs/guides/full-and-archive.md)
 - [Node RPC Methods, Role Access and Read Consistency](docs/guides/node-rpc.md)
 - [Node Logs, Metrics and Traces](docs/guides/node-observability.md)
-- [Replay DA and Settlement](docs/guides/da-settlement.md)
+- [Replay DA and Settlement](docs/guides/da-settlement.md) · [Switch development Codec 1 data](docs/guides/da-settlement.md#start-the-builder) · [Verify a complete proof delivery](docs/guides/da-settlement.md#checking-a-proof-delivery)
 - [Browser Bridge, Dual-Chain Devnet and Executor](docs/guides/bridge-executor.md) · [Change source limits and fees](docs/guides/bridge-executor.md#change-source-limits-and-fees)
 
 ### Development and Protocol

@@ -20,10 +20,11 @@ import (
 func TestProvenReplayStream(t *testing.T) {
 	const vectors = "../spec/testvectors/da"
 	vector, err := jsonfile.Read[struct {
-		Source          string
-		StreamKeccak256 common.Hash
-		EncodedBytes    int
-		RecordCount     int
+		Source                              string
+		StreamKeccak256                     common.Hash
+		EncodedBytes                        int
+		ExpandedBytes, CompactExpandedBytes int
+		RecordCount                         int
 	}](filepath.Join(vectors, "proven-stream.json"))
 	if err != nil {
 		t.Fatal(err)
@@ -50,6 +51,13 @@ func TestProvenReplayStream(t *testing.T) {
 	}
 	if err := m.VerifyReplayCommitments(replay, v1Schedule); err != nil {
 		t.Fatal(err)
+	}
+	expanded := 8
+	for i := range replay {
+		expanded += 4 + replay[i].SizeSSZ()
+	}
+	if vector.ExpandedBytes != expanded || vector.CompactExpandedBytes != 8+int(binary.LittleEndian.Uint64(stream[10:])) {
+		t.Fatal("expanded budgets")
 	}
 	// The two V1 Opens agree with each other. Only the second conflicts
 	// with this schedule, even when V2 permits exactly the same algorithms.
@@ -99,6 +107,8 @@ func TestCurrentReplayRange(t *testing.T) {
 		t.Fatal(err)
 	}
 	var encoder segmentEncoder
+	var previous protocol.CommitResult
+	expanded := emptyCarrierOverhead
 	for _, wire := range wires {
 		record, err := protocol.DecodeRecord(wire)
 		if err != nil {
@@ -108,10 +118,9 @@ func TestCurrentReplayRange(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		raw, err := protocol.MarshalSSZ(&replay)
-		if err != nil {
-			t.Fatal(err)
-		}
+		raw := appendCompact(nil, &replay, previous)
+		previous = protocol.CommitResult(replay.Header.Kind)
+		expanded += segmentRecordExtentBytes + replay.SizeSSZ()
 		if err = encoder.append(raw, true); err != nil {
 			t.Fatal(err)
 		}
@@ -173,9 +182,10 @@ func TestCurrentReplayRange(t *testing.T) {
 		Source   string      `json:"source"`
 		Encoded  int         `json:"encodedBytes"`
 		Expanded int         `json:"expandedBytes"`
+		Compact  int         `json:"compactExpandedBytes"`
 		Count    int         `json:"recordCount"`
 		Digest   common.Hash `json:"streamKeccak256"`
-	}{source, len(stream), encoder.raw.Len() + emptyCarrierOverhead, len(wires), crypto.Keccak256Hash(stream)}
+	}{source, len(stream), expanded, encoder.raw.Len() + emptyCarrierOverhead, len(wires), crypto.Keccak256Hash(stream)}
 	compareRangeVector(t, source, rangeVector)
 	compareRangeVector(t, "proven-stream.json", streamVector)
 }

@@ -1,7 +1,7 @@
 //! Decode bounded parent state from Go's RLP Witness and authenticate its SSZ commitments.
 use crate::{
     Hash, NetworkInstanceID,
-    normal::{Bid, ReplayInputs, WitnessSections},
+    normal::{Bid, INVALID_PAYLOAD, NO_REVEAL, NORMAL, ReplayInputs, WitnessSections},
 };
 use alloy_primitives::U256;
 use alloy_rlp::{RlpDecodable, decode_exact};
@@ -479,7 +479,7 @@ impl<'a> NativeParent<'a> {
             return self.beneficiary(&a.bid, time);
         }
         ensure!(
-            r.header.kind == 1
+            r.header.kind == NORMAL
                 && !self.config.registered.iter().any(|i| {
                     let m = &self.members[i];
                     m.recoverable(self.config.minimum) && m.discipline.jail_until <= time
@@ -530,23 +530,24 @@ impl<'a> NativeParent<'a> {
             r.body.context.max_candidate_bytes == self.execution().max_candidate_bytes,
             "Open differs from parent byte limit"
         );
-        let input =
-            if r.header.kind != 2 && r.body.predicate() != crate::normal::INVALID_CANDIDATE_SSZ {
-                use ssz::Decode;
-                let input = crate::normal::Input::from_ssz_bytes(&r.original_input)
-                    .map_err(|_| anyhow::anyhow!("invalid candidate input"))?;
-                ensure!(
-                    (input.transactions.len() as u64 > self.execution().max_transactions)
-                        == (r.body.predicate() == crate::normal::INVALID_TRANSACTION_COUNT),
-                    "candidate transaction count contradicts result"
-                );
-                Some(input)
-            } else {
-                None
-            };
+        let input = if r.header.kind != NO_REVEAL
+            && r.body.predicate() != crate::normal::INVALID_CANDIDATE_SSZ
+        {
+            use ssz::Decode;
+            let input = crate::normal::Input::from_ssz_bytes(&r.original_input)
+                .map_err(|_| anyhow::anyhow!("invalid candidate input"))?;
+            ensure!(
+                (input.transactions.len() as u64 > self.execution().max_transactions)
+                    == (r.body.predicate() == crate::normal::INVALID_TRANSACTION_COUNT),
+                "candidate transaction count contradicts result"
+            );
+            Some(input)
+        } else {
+            None
+        };
         let fault = r.body.key_reveal_fault()?;
-        let key_penalty = r.header.kind == 3 && fault.is_some();
-        let resolved = if r.header.kind == 1 || key_penalty {
+        let key_penalty = r.header.kind == INVALID_PAYLOAD && fault.is_some();
+        let resolved = if r.header.kind == NORMAL || key_penalty {
             let input = input.context("missing canonical candidate")?;
             let policy = crate::SignaturePolicy::enrollment(r.body.context.protocol_version)?;
             let keys = self.resolve_key_reveals(
@@ -585,7 +586,7 @@ impl<'a> NativeParent<'a> {
         let mut identities = Vec::new();
         let mut withdrawals = vec![];
         let mut resolutions = EndBlockResolution::default();
-        if r.header.kind == 1 {
+        if r.header.kind == NORMAL {
             let e = r
                 .body
                 .context
@@ -680,13 +681,13 @@ impl<'a> NativeParent<'a> {
                 .checked_add(bid.amount)
                 .context("penalty overflow")?;
             match r.header.kind {
-                2 => {
+                NO_REVEAL => {
                     if c.jail != 0 {
                         winner.discipline.jail_until =
                             r.header.time.checked_add(c.jail).context("jail overflow")?;
                     }
                 }
-                3 => {
+                INVALID_PAYLOAD => {
                     let slash = u64::try_from(
                         (u128::from(winner.bond.active) * u128::from(c.slash_bps))
                             .div_ceil(u128::from(BASIS_POINTS)),

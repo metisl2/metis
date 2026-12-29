@@ -56,11 +56,15 @@ func (r *ReplayRecord) VerifyKeyRevealWitnesses(policy SignaturePolicy, network 
 // relation must independently authenticate the request, candidate and first
 // fault against the parent. Only matching preimages can prove these outcomes.
 func (r *ReplayRecord) KeyRevealAuthStatements() ([]KeyRevealAuthStatement, error) {
-	decision := r.Decision()
 	payload, err := r.CheckPayload()
 	if err != nil {
 		return nil, err
 	}
+	return r.revealStatements(payload)
+}
+
+func (r *ReplayRecord) revealStatements(payload Hash) ([]KeyRevealAuthStatement, error) {
+	decision := r.Decision()
 	switch {
 	case CommitResult(r.Header.Kind) == NoReveal && decision.Predicate == 0 && len(r.OriginalInput) == 0,
 		CommitResult(r.Header.Kind) == InvalidPayload && decision.Predicate == InvalidCandidateSSZPredicate:

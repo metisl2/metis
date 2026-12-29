@@ -15,8 +15,7 @@ const (
 	codecNone                = 0
 	codecZstd                = 1
 	segmentRecordExtentBytes = 4
-	// Applies independently to the encoded batch and to the expanded record
-	// streams plus their outer extent.
+	// Applies independently to encoded, compact and canonical streams.
 	MaxBatchBytes = MaxBatchBlobs * BlobCapacity
 	// One publication bitmap bit per position.
 	MaxBatchBlobs   = 256
@@ -68,9 +67,9 @@ func (s *segmentEncoder) seal(stream []byte) ([]byte, error) {
 
 // DecodeAll accepts concatenated frames. Segment framing permits exactly one.
 // Walk only the block extents; the library authenticates checksum and decodes blocks.
-func singleFrame(frame []byte) bool {
+func singleFrame(frame []byte, rawLen uint64) bool {
 	var h zstd.Header
-	if h.Decode(frame) != nil || h.Skippable || frame[4]&3 != 0 {
+	if h.Decode(frame) != nil || h.Skippable || frame[4]&3 != 0 || h.HasFCS && h.FrameContentSize != rawLen {
 		return false
 	}
 	body := frame[h.HeaderSize:]
@@ -94,7 +93,7 @@ func singleFrame(frame []byte) bool {
 	return false
 }
 
-func visitSegments(stream []byte, remaining int, visit func([]byte) error) error {
+func visitSegments(stream []byte, remaining int, visit func([]byte, uint32) error) error {
 	for len(stream) > 0 {
 		if len(stream) < segmentHeaderSize {
 			return errors.New("truncated segment header")
@@ -103,11 +102,11 @@ func visitSegments(stream []byte, remaining int, visit func([]byte) error) error
 		codec, count := le.Uint16(stream), le.Uint32(stream[2:])
 		rawLen, encLen := le.Uint64(stream[6:]), le.Uint64(stream[14:])
 		stream = stream[segmentHeaderSize:]
-		if count == 0 || rawLen == 0 || rawLen > MaxSegmentBytes || encLen == 0 || encLen > uint64(len(stream)) {
+		if count == 0 || uint64(count) > rawLen/(segmentRecordExtentBytes+1) || rawLen > MaxSegmentBytes || encLen == 0 || encLen > uint64(len(stream)) {
 			return errors.New("segment exceeds extent or resource limit")
 		}
 		if int(rawLen) > remaining {
-			return errors.New("batch expanded byte budget exceeded")
+			return errors.New("batch compact byte budget exceeded")
 		}
 		remaining -= int(rawLen)
 		body, err := decodeBody(codec, stream[:encLen], rawLen)
@@ -115,11 +114,51 @@ func visitSegments(stream []byte, remaining int, visit func([]byte) error) error
 			return err
 		}
 		stream = stream[encLen:]
-		if err := visitSegmentRecords(body, count, visit); err != nil {
+		if err := visit(body, count); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func visitCompactSegments(stream []byte, budget int, visit func(raw []byte, prefix int, first bool) error) error {
+	remaining := budget
+	return visitSegments(stream, budget, func(body []byte, count uint32) error {
+		var previous protocol.CommitResult
+		total := 0
+		// Keep only the small per-record prefix offsets. Record bodies stay
+		// in the frame buffer until this entire Segment has passed preflight.
+		var prefixes []uint16
+		err := visitSegmentRecords(body, count, func(raw []byte) error {
+			prefix, n, err := compactExtent(raw, previous)
+			if err != nil {
+				return err
+			}
+			total += segmentRecordExtentBytes + n
+			if total > MaxSegmentBytes {
+				return errors.New("segment expanded byte budget exceeded")
+			}
+			if total > remaining {
+				return errors.New("batch expanded byte budget exceeded")
+			}
+			prefixes = append(prefixes, uint16(prefix)) // #nosec G115 -- fixed protocol prefix, at most 457 bytes.
+			previous = protocol.CommitResult(raw[0] & 3)
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+		remaining -= total
+		for i, prefix := range prefixes {
+			n := binary.LittleEndian.Uint32(body)
+			body = body[segmentRecordExtentBytes:]
+			if err := visit(body[:n:n], int(prefix), i == 0); err != nil {
+				return err
+			}
+			body = body[n:]
+		}
+		return nil
+	})
 }
 
 func visitSegmentRecords(body []byte, count uint32, visit func([]byte) error) error {
@@ -150,7 +189,7 @@ func decodeBody(codec uint16, body []byte, rawLen uint64) ([]byte, error) {
 			return nil, errors.New("invalid NONE extent")
 		}
 	case codecZstd:
-		if !singleFrame(body) {
+		if !singleFrame(body, rawLen) {
 			return nil, errors.New("expected exactly one Zstd frame without dictionary")
 		}
 		d, err := zstd.NewReader(nil, zstd.WithDecodeAllCapLimit(true), zstd.WithDecoderConcurrency(1), zstd.WithDecoderMaxWindow(MaxSegmentBytes))

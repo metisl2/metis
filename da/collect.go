@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/crypto"
 
 	"github.com/metisl2/metis/protocol"
 )
@@ -33,14 +34,32 @@ type CollectionPolicy struct {
 type batchStream struct {
 	keys                     PublicKeyDictionary
 	keyBytes                 int
-	records                  [][]byte
+	steps                    []replayStep
 	stream                   []byte
 	segment                  segmentEncoder
-	total                    int
+	total, segmentExpanded   int
 	sealedRaw, sealedEncoded int
-	previous, instance       common.Hash
+	previous                 replayLink
 	version                  protocol.ProtocolVersion
-	previousTime             uint64
+	startTime, endTime       uint64
+}
+
+// Batch endpoints are unknown at admission. Retain the inputs to the two
+// folds without retaining the candidate or reparsing the signed history.
+type replayStep struct {
+	hash common.Hash
+	auth protocol.ReplayObligations
+}
+
+type admission struct {
+	compact  []byte
+	expanded int
+	added    PublicKeyDictionary
+	keyBytes int
+	next     replayLink
+	step     replayStep
+	version  protocol.ProtocolVersion
+	time     uint64
 }
 type collection struct {
 	Parent   protocol.Head
@@ -109,19 +128,12 @@ func (a *Archive) resumeCollection(ctx context.Context, parent protocol.Head, ta
 }
 
 func (a *Archive) collectActive(ctx context.Context, active collection, schedule protocol.Schedule, policy CollectionPolicy, load func(context.Context, uint64) ([]byte, error)) (Prepared, error) {
-	batch := batchStream{previous: active.Parent.BlockID, previousTime: active.Parent.Time}
+	batch := batchStream{previous: replayLink{parent: active.Parent}}
 	if err := batch.collect(ctx, a, &active, schedule, policy, load); err != nil {
 		return Prepared{}, err
 	}
 	finalizing := time.Now()
-	if batch.segment.count > 0 {
-		var err error
-		batch.stream, err = batch.segment.seal(batch.stream)
-		if err != nil {
-			return Prepared{}, err
-		}
-	}
-	m, err := replayManifest(batch.records, schedule)
+	m, err := batch.finish(active.Parent, active.End)
 	if err != nil {
 		return Prepared{}, err
 	}
@@ -130,6 +142,28 @@ func (a *Archive) collectActive(ctx context.Context, active collection, schedule
 		return Prepared{}, err
 	}
 	return a.freeze(ctx, active, finalizing, m, blobs, hashes, schedule)
+}
+
+func (batch *batchStream) finish(parent protocol.Head, end uint64) (BatchManifest, error) {
+	if batch.segment.count > 0 {
+		if err := batch.seal(); err != nil {
+			return BatchManifest{}, err
+		}
+	}
+	if len(batch.steps) == 0 || batch.previous.parent.H != end {
+		return BatchManifest{}, errors.New("incomplete replay batch")
+	}
+	m := beginReplay(batch.previous.network, batch.version, parent.H+1, end, parent.BlockID, batch.startTime)
+	m.LastBlockID, m.EndExecutionTime = batch.previous.parent.BlockID, batch.endTime
+	for _, step := range batch.steps {
+		auth, err := step.auth.Append(m.AuthListCommitment)
+		if err != nil {
+			return BatchManifest{}, err
+		}
+		m.AuthListCommitment = auth
+		m.ReplayCommitment = crypto.Keccak256Hash(stepDomain[:], m.ReplayCommitment[:], step.hash[:])
+	}
+	return m, nil
 }
 
 // Check even a selection reached after a gap against the source's current tail.
@@ -155,7 +189,7 @@ func (a *Archive) reusable(ctx context.Context, parent protocol.Head, slot []byt
 	}
 	err = a.verifyFrozen(p, schedule)
 	if errors.Is(err, errUnusableArtifact) {
-		return p, false, nil
+		err = a.repair(ctx, p, schedule, load)
 	}
 	return p, true, err
 }
@@ -245,12 +279,13 @@ func (active *collection) accept(a *Archive, h uint64, raw []byte, wait time.Dur
 	return nil
 }
 
-func (b *batchStream) admit(h uint64, raw []byte, schedule protocol.Schedule, recorded bool) ([]byte, error) {
+func (b *batchStream) admit(h uint64, raw []byte, schedule protocol.Schedule, recorded bool) (*admission, error) {
 	r, err := protocol.DecodeRecord(raw)
 	if err != nil {
 		return nil, err
 	}
-	if r.Header.ParentID != b.previous || r.Header.Height != h || r.BuildContext().Parent.Time != b.previousTime {
+	c := r.BuildContext()
+	if r.Header.ParentID != b.previous.parent.BlockID || r.Header.Height != h || c.Parent.Time != b.previous.parent.Time || len(b.steps) == 0 && c.Parent != b.previous.parent {
 		return nil, errors.New("source record does not extend installed history")
 	}
 	inputs, err := r.ReplayInputs()
@@ -260,28 +295,24 @@ func (b *batchStream) admit(h uint64, raw []byte, schedule protocol.Schedule, re
 	if err := validateReplayContext(&inputs); err != nil {
 		return nil, err
 	}
-	if schedule.VersionAt(r.BuildContext().ExecutionTime) != r.BuildContext().ProtocolVersion {
+	if schedule.VersionAt(c.ExecutionTime) != c.ProtocolVersion {
 		return nil, errors.New("open outside scheduled protocol version")
 	}
-	if len(b.records) == 0 {
-		b.instance = r.Header.NetworkInstanceID
-		b.version, err = schedule.RequireVersion(r.BuildContext().ExecutionTime)
-		if err != nil {
+	if len(b.steps) == 0 {
+		if _, err = schedule.RequireVersion(c.ExecutionTime); err != nil {
 			return nil, err
 		}
-	}
-	if r.Header.NetworkInstanceID != b.instance {
+	} else if r.Header.NetworkInstanceID != b.previous.network {
 		return nil, errors.New("source network changed during collection")
-	}
-	if r.BuildContext().ProtocolVersion != b.version {
+	} else if c.ProtocolVersion != b.version {
 		return nil, nil
 	}
-	encoded, err := protocol.MarshalSSZ(&inputs)
+	size := inputs.SizeSSZ() + segmentRecordExtentBytes
+	auth, err := compactObligations(&inputs, b.previous)
 	if err != nil {
 		return nil, err
 	}
-	size := len(encoded) + segmentRecordExtentBytes
-	added, sizeDelta, err := b.keys.additions(r, &inputs, schedule.Rules(b.version).Enrollment)
+	added, sizeDelta, err := b.keys.additions(r, auth.Reveals(), schedule.Rules(c.ProtocolVersion).Enrollment)
 	if err != nil {
 		return nil, err
 	}
@@ -289,7 +320,7 @@ func (b *batchStream) admit(h uint64, raw []byte, schedule protocol.Schedule, re
 	if reserved+b.total+size > MaxBatchBytes {
 		return nil, nil
 	}
-	if b.segment.count > 0 && (b.segment.raw.Len()+size > MaxSegmentBytes || reserved+len(b.stream)+segmentHeaderSize+b.segment.raw.Len()+size > MaxBatchBytes) {
+	if b.segment.count > 0 && b.segmentExpanded+size > MaxSegmentBytes {
 		if err := b.seal(); err != nil {
 			return nil, err
 		}
@@ -299,23 +330,49 @@ func (b *batchStream) admit(h uint64, raw []byte, schedule protocol.Schedule, re
 			return nil, nil
 		}
 	}
-	if reserved+len(b.stream)+segmentHeaderSize+b.segment.raw.Len()+size > MaxBatchBytes {
-		return nil, nil
+	previous := b.previous.kind
+	if b.segment.count == 0 {
+		previous = 0
 	}
-	root, err := protocol.HashTreeRoot(&r.Header)
+	compact := appendCompact(make([]byte, 0, size), &inputs, previous)
+	q := b.segment.raw.Len() + segmentRecordExtentBytes + len(compact)
+	if q > MaxSegmentBytes || reserved+len(b.stream)+segmentHeaderSize+q > MaxBatchBytes {
+		return nil, errors.New("compact NONE reservation exceeds capacity")
+	}
+	link, err := nextLink(&inputs, auth.BlockID())
 	if err != nil {
 		return nil, err
 	}
-	if len(added) > 0 {
+	canonical, err := protocol.MarshalSSZ(&inputs)
+	if err != nil {
+		return nil, err
+	}
+	hash, err := protocol.ReplayRecordHash(h, canonical)
+	if err != nil {
+		return nil, err
+	}
+	return &admission{compact, size, added, sizeDelta, link, replayStep{hash, auth}, c.ProtocolVersion, c.ExecutionTime}, nil
+}
+
+func (b *batchStream) commit(in *admission, compress bool) (bool, error) {
+	if err := b.segment.append(in.compact, compress); err != nil {
+		return false, err
+	}
+	if len(in.added) > 0 {
 		if b.keys == nil {
 			b.keys = make(PublicKeyDictionary)
 		}
-		maps.Copy(b.keys, added)
-		b.keyBytes += sizeDelta
+		maps.Copy(b.keys, in.added)
+		b.keyBytes += in.keyBytes
 	}
-	b.previousTime = r.Header.Time
-	b.previous = common.Hash(protocol.DeriveBlockID(protocol.HeaderRoot(root)))
-	return encoded, nil
+	if len(b.steps) == 0 {
+		b.version, b.startTime = in.version, in.time
+	}
+	b.previous, b.endTime = in.next, in.time
+	b.steps = append(b.steps, in.step)
+	b.total += in.expanded
+	b.segmentExpanded += in.expanded
+	return b.checkTarget(compress)
 }
 
 func (b *batchStream) seal() error {
@@ -327,14 +384,10 @@ func (b *batchStream) seal() error {
 	b.sealedEncoded += len(stream) - len(b.stream) - segmentHeaderSize
 	b.stream = stream
 	b.segment = segmentEncoder{}
+	b.segmentExpanded = 0
 	return nil
 }
-func (b *batchStream) append(raw []byte, compress bool) (bool, error) {
-	size := len(raw) + segmentRecordExtentBytes
-	if err := b.segment.append(raw, compress); err != nil {
-		return false, err
-	}
-	b.total += size
+func (b *batchStream) checkTarget(compress bool) (bool, error) {
 	carrierBytes := len(b.stream) + emptyCarrierOverhead + b.keyBytes
 	nextBoundary := max(targetBatchBlobs, carrierBytes/BlobCapacity+1) * BlobCapacity
 	estimate := b.segment.raw.Len()
@@ -398,13 +451,12 @@ func (batch *batchStream) collect(ctx context.Context, a *Archive, active *colle
 			if recorded {
 				return errors.New("durable collection conflicts with current schedule or capacity")
 			}
-			if len(batch.records) == 0 {
+			if len(batch.steps) == 0 {
 				return errors.New("first replay record exceeds batch capacity")
 			}
 			break
 		}
-		full, err := batch.append(encoded, active.Compress)
-		batch.records = append(batch.records, raw)
+		full, err := batch.commit(encoded, active.Compress)
 		if err != nil {
 			return err
 		}

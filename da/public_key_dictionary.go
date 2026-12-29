@@ -23,13 +23,9 @@ type PublicKeyDictionary map[protocol.Hash]protocol.SigningKey
 // additions checks the current record before reserving any space in the Batch.
 // The caller selects enrollment under the scheduled Open and commits the
 // entries only if the replay record also fits.
-func (d PublicKeyDictionary) additions(r *protocol.Record, replay *protocol.ReplayRecord, enrollment protocol.SignaturePolicy) (PublicKeyDictionary, int, error) {
-	if protocol.CommitResult(replay.Header.Kind) != protocol.Normal {
+func (d PublicKeyDictionary) additions(r *protocol.Record, obligations []protocol.KeyRevealAuthStatement, enrollment protocol.SignaturePolicy) (PublicKeyDictionary, int, error) {
+	if protocol.CommitResult(r.Header.Kind) != protocol.Normal {
 		return nil, 0, nil
-	}
-	obligations, err := replay.KeyRevealAuthStatements()
-	if err != nil {
-		return nil, 0, err
 	}
 	if len(obligations) != len(r.KeyRevealWitnesses) {
 		return nil, 0, errors.Join(protocol.ErrPublicKeyUnavailable, errors.New("incomplete NORMAL public key openings"))
@@ -52,7 +48,7 @@ func (d PublicKeyDictionary) additions(r *protocol.Record, replay *protocol.Repl
 			}
 			continue
 		}
-		if err := protocol.ValidatePublicKeyPreimage(protocol.NetworkInstanceID(replay.BuildContext().NetworkInstanceID), key.Algorithm, ref, key.PublicKey); err != nil {
+		if err := protocol.ValidatePublicKeyPreimage(protocol.NetworkInstanceID(r.Header.NetworkInstanceID), key.Algorithm, ref, key.PublicKey); err != nil {
 			return nil, 0, err
 		}
 		if added == nil {
@@ -108,15 +104,11 @@ func decodeDictionary(raw []byte) (PublicKeyDictionary, error) {
 	return keys, nil
 }
 
-func (keys PublicKeyDictionary) checkRecord(record *protocol.ReplayRecord, seen map[protocol.Hash]bool, enrollment protocol.SignaturePolicy) error {
+func (keys PublicKeyDictionary) checkRecord(record *protocol.ReplayRecord, obligations []protocol.KeyRevealAuthStatement, seen map[protocol.Hash]bool, enrollment protocol.SignaturePolicy) error {
 	if protocol.CommitResult(record.Header.Kind) != protocol.Normal {
 		return nil
 	}
 
-	obligations, err := record.KeyRevealAuthStatements()
-	if err != nil {
-		return err
-	}
 	for _, o := range obligations {
 		id := o.Context.KeyID
 		key, ok := keys[id]

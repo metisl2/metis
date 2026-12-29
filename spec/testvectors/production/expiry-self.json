@@ -188,8 +188,8 @@
     "parentBlockId": "0xcbac13b93e9fc1e83e8352cefb95327c79106cce753a9e9e1945a009c474fc0c",
     "lastBlockId": "0x645612fa4fd909cbf85946d48188eaba38b293e589efae88d90f28f6c3bfcf12",
     "replayCommitment": "0xfd051616b42792d7e86366090f175f159ab684ce1a887e9c938169af1d5e2e71",
-    "encodedLength": 50764,
-    "blobHashesRoot": "0xf2f57be2e6f2aa13d90945f2d2fcc151a16d25ddbbf063c7f9f1257209628c21"
+    "encodedLength": 47998,
+    "blobHashesRoot": "0x50278c9e7f8dcfeb3af24cd4907e00813a1e242f7e53b8c8997eebd3f6c1e4fe"
   },
   "Records": [
     {

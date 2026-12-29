@@ -21,9 +21,8 @@ import (
 )
 
 const (
-	BidWindowSeconds       = 2
-	SelectionWindowSeconds = 1
-	revealWindowSeconds    = 2
+	BidWindowSeconds       = protocol.BidWindowSeconds
+	SelectionWindowSeconds = protocol.SelectionWindowSeconds
 )
 const (
 	InvalidCandidateSSZ       = protocol.InvalidCandidateSSZPredicate
@@ -111,7 +110,7 @@ func NewBuildContext(head protocol.Head, validatorKey protocol.KeyRecord, image 
 		return protocol.BuildContext{}, errors.New("invalid validator key commitment")
 	}
 
-	return protocol.BuildContext{ValidatorKeyID: validatorKey.KeyID, NetworkInstanceID: image.NetworkInstanceID(), ProtocolVersion: proto, Parent: head, Height: head.H + 1, OpenTime: start, ExecutionTime: executionTime, Pacing: 1, PublicationPlan: publication, MaxCandidateBytes: maxBytes}, nil
+	return protocol.BuildContext{ValidatorKeyID: validatorKey.KeyID, NetworkInstanceID: image.NetworkInstanceID(), ProtocolVersion: proto, Parent: head, Height: head.H + 1, OpenTime: start, ExecutionTime: executionTime, Pacing: protocol.ResultPacingSeconds, PublicationPlan: publication, MaxCandidateBytes: maxBytes}, nil
 }
 
 func Open(head protocol.Head, validatorKey protocol.KeyRecord, image *genesis.Image, parent *types.Header, publication common.Hash, start, attempt, maxBytes uint64) (protocol.Open, error) {
@@ -119,21 +118,14 @@ func Open(head protocol.Head, validatorKey protocol.KeyRecord, image *genesis.Im
 	if err != nil {
 		return protocol.Open{}, err
 	}
-	return AuctionOpen(c, attempt)
-}
-
-func AuctionOpen(c protocol.BuildContext, attempt uint64) (protocol.Open, error) {
-	if attempt == 0 || c.OpenTime > math.MaxUint64-8 {
-		return protocol.Open{}, errOpenTime
-	}
-	return protocol.Open{ValidatorKeyID: c.ValidatorKeyID, NetworkInstanceID: c.NetworkInstanceID, ProtocolVersion: c.ProtocolVersion, Parent: c.Parent, Height: c.Height, Attempt: attempt, OpenTime: c.OpenTime, ExecutionTime: c.ExecutionTime, BidDeadline: c.OpenTime + BidWindowSeconds, SelectionDeadline: c.OpenTime + BidWindowSeconds + SelectionWindowSeconds, RevealWindow: revealWindowSeconds, Pacing: c.Pacing, PublicationPlan: c.PublicationPlan, MaxCandidateBytes: c.MaxCandidateBytes}, nil
+	return c.AuctionOpen(attempt)
 }
 
 var errOpenMismatch = errors.New("auction Open differs from frozen parent or active rules")
 
 var errOpenByteLimit = errors.New("Open differs from parent byte limit")
 
-var errOpenTime = errors.New("invalid Open height or time")
+var errOpenTime = protocol.ErrOpenTime
 
 // ValidateOpenEnvelope returns the execution parent used to reconstruct the Open.
 func (n Round) ValidateOpenEnvelope(o protocol.Open) (*types.Header, error) {
@@ -242,22 +234,11 @@ func (n Round) validateBid(o *protocol.Open, id common.Hash, b protocol.Bid, d p
 }
 
 func (n Round) Selection(r *protocol.Record, now uint64) (protocol.Selection, error) {
-	return selection(&r.Open, &r.Winner.Bid, now)
-}
-
-func selection(open *protocol.Open, bid *protocol.Bid, now uint64) (protocol.Selection, error) {
-	if now < open.BidDeadline || now > open.SelectionDeadline || now > math.MaxUint64-open.RevealWindow {
-		return protocol.Selection{}, errors.New("selection outside deadline")
-	}
-	winner, err := bid.BidID()
-	if err != nil {
-		return protocol.Selection{}, err
-	}
-	return protocol.Selection{AuctionID: bid.AuctionID, WinningBid: winner, SignedTime: now, RevealDeadline: now + open.RevealWindow}, nil
+	return r.Open.SelectBid(&r.Winner.Bid, now)
 }
 
 func VerifySelection(open protocol.Open, winner protocol.Bid, observed protocol.Selection) error {
-	selected, err := selection(&open, &winner, observed.SignedTime)
+	selected, err := open.SelectBid(&winner, observed.SignedTime)
 	if err != nil {
 		return err
 	}

@@ -91,8 +91,11 @@ func TestBacklogSettlementVector(t *testing.T) {
 		t.Fatal(err)
 	}
 	body = append(body, '\n')
-	const path = "spec/testvectors/da/backlog-ranges.json"
-	if os.Getenv("METIS_EXPORT_BACKLOG_VECTOR") == "1" {
+	path := "spec/testvectors/da/backlog-ranges.json"
+	if output := os.Getenv("METIS_EXPORT_BACKLOG_VECTOR"); output != "" {
+		if output != "1" {
+			path = output
+		}
 		if err = os.WriteFile(path, body, 0644); err != nil {
 			t.Fatal(err)
 		}

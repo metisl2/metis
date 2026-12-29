@@ -70,11 +70,16 @@ Protect cross-host traffic with an authenticated connection. Trust the designate
 
 ### Start the Builder
 
-Use [254-bit packing](../design/da-settlement/publication.md#41-254-bit-blob-packing) only in a fresh development environment or one rebuilt in a coordinated upgrade. This change retains codec 1 and replaces its previous encoding. The version alone cannot distinguish old data. Stop publication before switching. Keep the old deployment's archives and signed tasks separate. Start the updated Builder, Publisher and recovery nodes with empty DA storage, the new Settlement route and matching proof programs. Rebuild Batches from the signed history. Do not reuse old Prepared data, commitments, receipts or pending transactions. This build has no historical decoder for the earlier development format.
+Development Codec 1 carries [compact records](../design/da-settlement/publication.md#34-compactrecord-da-codec-1) with [254-bit packing](../design/da-settlement/publication.md#41-254-bit-blob-packing). Earlier development carriers have the same version number and an incompatible layout. Use this procedure only for a disposable development network. A network that needs to continue existing publications requires its own approved upgrade.
+
+1. Stop submission and publication. Keep the old binaries, deployment, data directories, signed tasks, pending transactions and archives together and isolated. Check the [shared fixtures](../development.md#da-packing-and-settlement-fixtures) with the new tools.
+2. Start the matching Builder, Publisher, proof exporters, Rust consumers and recovery nodes with a fresh deployment, route, empty storage and separate object namespace. Build from the approved signed source. Confirm the first frozen Manifest, BatchID, Blob order and recovery before proceeding. Never open the old Prepared directory with the new Builder.
+3. On failure save the height, Segment and record index, BatchID, Blob position, error and smallest failing input. Resume an active collection from its durable prefix and original deadline. Retry frozen tasks with the original bytes. Repair requires the original inputs and exact pinned identities, including the original signature if its object is lost. Missing inputs block repair. Replanning creates separate work and preserves existing obligations. Failed verification must leave the installed head unchanged.
+4. To roll back, stop all new workers and restore the matching old binaries, isolated storage and old deployment together. Preserve all public commitments. Never point an old reader at a new publication or re-encode an accepted history in place.
 
 Check the approved program identity, verifying key, `ProofConfigHash` and verifier authorization before publishing. After the first acceptance, compare the receipt's AcceptedID and height with the recovery report's `TargetAcceptedID` and `VerifiedThrough`. Require an empty `Gap` and a `CommonHead` matching the signed history.
 
-Each Batch can carry up to 256 Blobs of 130,048 payload bytes each. The encoded and expanded data must each fit in 31.75 MiB (33,292,288 bytes). The 16 MiB expanded Segment and 12 MiB Record limits still apply. A full 64-Batch range can contain 2 GiB of raw Blobs. Size storage and measure peak memory for the actual processing path.
+Each Batch can carry up to 256 Blobs of 130,048 payload bytes each. The encoded stream (L), decompressed compact records (Q) and reconstructed canonical records (R) must each fit in 31.75 MiB (33,292,288 bytes), including the outer extent and complete dictionary. Both expanded Segment sizes are limited to 16 MiB. The 12 MiB native Record limit still applies. A full 64-Batch range can contain 2 GiB of raw Blobs. Size storage and measure peak memory for the actual processing path.
 
 Both `builder run` and `builder build` target six Blobs per Batch. Once the sealed stream occupies six or more Blobs, the Builder can finish when the last Blob is at least 87.5% full. The first qualifying interval is 764,032 through 780,288 encoded bytes. A large Record can cross into another Blob, which the Builder continues filling. The Publisher may split one Batch across several transactions.
 
@@ -318,7 +323,14 @@ node tools/da/check-proof-delivery.mjs build/metis-node build/metis-da \
   "$NETWORK" "$DATADIR" "$ROUTE" "$L1_EVIDENCE" "$ACCEPTED_ID"
 ```
 
-The check recomputes the signature journal from installed history, invokes the locally pinned verifier, verifies L1 finality and the official publication prefix, matches the signature range to one complete Manifest from the authenticated ordered list and compares the aggregate bytes with the direct acceptance transaction. Its output includes the public ArtifactID, both verified versions, BatchID, BatchCommitment, AcceptedID and transaction hash. Repeat for each Batch using the same aggregate and AcceptedID, including when its internal height has no record. Use an approved production route and verifier for release evidence. The recursive child-program and VK negative fixtures belong to the external Guest delivery.
+The check recomputes one signature journal from installed history, invokes the locally pinned verifier, verifies L1 finality and the official publication prefix, matches the signature range to one complete Manifest and compares the aggregate bytes with the direct acceptance transaction.
+
+For a multi-Batch delivery:
+
+1. Authenticate the deployment, final `RangeAccepted` event, ordered BatchIDs, BatchCommitment, transaction and AcceptedID independently. Require one `(BatchID, journal, artifact)` entry per position in that order, with no gaps or duplicates.
+2. In list order run the command above for **every** entry. Change only the journal and its signature artifact. Keep the verifier, aggregate, range, finality evidence and AcceptedID fixed. An internal Batch endpoint need not have its own Accepted record.
+3. Save each output. Match `batchID` to that index and `batchCommitment`, `acceptedID` and `transactionHash` to the common evidence. Check both versions, ArtifactID, network, heights, parent, last block and AuthList against the approved route, installed journal and corresponding Manifest. Fail the entire delivery on any omission, mismatch, duplicate, reordering or verifier error.
+4. Independently verify the aggregate with the approved backend, including each child program, key and schedule binding. Matching submitted bytes establishes only which proof was submitted. Record the [external acceptance results](../design/da-settlement/proof.md#external-acceptance-record) separately.
 
 ## Recover a local development submission
 

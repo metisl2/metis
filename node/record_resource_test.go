@@ -142,23 +142,34 @@ func TestMaximumEvidenceRecord(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Reframe the same history in one NONE segment for an independent carrier layout.
+	original, err := da.Unpack(carriers, int(manifest.EncodedLength))
+	if err != nil {
+		t.Fatal(err)
+	}
 	var body []byte
-	for _, signed := range records {
-		r, err := protocol.DecodeRecord(signed)
-		if err != nil {
-			t.Fatal(err)
+	rest := original[4 : 4+binary.LittleEndian.Uint32(original)]
+	var prior byte
+	for range records {
+		if binary.LittleEndian.Uint16(rest) != 0 || binary.LittleEndian.Uint32(rest[2:]) != 1 {
+			t.Fatal("expected one NONE record")
 		}
-		inputs, err := r.ReplayInputs()
-		if err != nil {
-			t.Fatal(err)
+		n := binary.LittleEndian.Uint32(rest[22:])
+		record := rest[26 : 26+n]
+		rest = rest[26+n:]
+		skip := 0
+		if prior != 0 {
+			skip = 152
+			if prior != byte(protocol.Normal) {
+				skip += 32
+			}
 		}
-		record, err := protocol.MarshalSSZ(&inputs)
-		if err != nil {
-			t.Fatal(err)
-		}
-
-		body = binary.LittleEndian.AppendUint32(body, uint32(len(record)))
-		body = append(body, record...)
+		body = binary.LittleEndian.AppendUint32(body, uint32(len(record)-skip))
+		body = append(body, record[0])
+		body = append(body, record[1+skip:]...)
+		prior = record[0] & 3
+	}
+	if len(rest) != 0 {
+		t.Fatal("extra records")
 	}
 	joined := binary.LittleEndian.AppendUint16(nil, 0)
 	joined = binary.LittleEndian.AppendUint32(joined, uint32(len(records)))
@@ -167,10 +178,6 @@ func TestMaximumEvidenceRecord(t *testing.T) {
 	stream := binary.LittleEndian.AppendUint32(nil, uint32(len(joined)+len(body)))
 	stream = append(stream, joined...)
 	stream = append(stream, body...)
-	original, err := da.Unpack(carriers, int(manifest.EncodedLength))
-	if err != nil {
-		t.Fatal(err)
-	}
 	stream = append(stream, original[4+binary.LittleEndian.Uint32(original):]...)
 	repacked, err := da.Pack(stream)
 	if err != nil {
@@ -199,6 +206,11 @@ func TestMaximumEvidenceRecord(t *testing.T) {
 		decoded, err := da.RecoverIndexedBatch(carrier.m, carrier.blobs, carrier.hashes, schedule)
 		if err != nil || len(decoded) != len(records) {
 			t.Fatal("complete Blob recovery", len(decoded), err)
+		}
+		for i := range decoded {
+			if !sameReplayBytes(decoded[i], records[i]) {
+				t.Fatal("reframed replay", i)
+			}
 		}
 	}
 	vector, err := json.MarshalIndent(struct {
@@ -691,7 +703,35 @@ func buildCapacityHistory(t *testing.T, dir string, goal int) {
 	f := newRequestNodes(t, testgenesis.Approved(t))
 	to := fixtureAddress(f.other)
 	const lengthPrefixBytes = 4
-	encoded := lengthPrefixBytes
+	encoded, expanded := 2*lengthPrefixBytes, 2*lengthPrefixBytes
+	// All heights in this fixture are Auction NORMAL with an empty dictionary.
+	// Model the exact NONE seal points independently of BuildBatch's one-record segments.
+	segment := 0
+	account := func() int {
+		r, err := protocol.DecodeRecord(f.steps[len(f.steps)-1].Record)
+		if err != nil || r.Header.Kind != byte(protocol.Normal) || r.Validator != nil || len(r.KeyRevealWitnesses) != 0 {
+			t.Fatal("unexpected capacity source", err)
+		}
+		inputs, err := r.ReplayInputs()
+		if err != nil {
+			t.Fatal(err)
+		}
+		n := lengthPrefixBytes + inputs.SizeSSZ()
+		expanded += n
+		if segment+n > da.MaxSegmentBytes {
+			segment = 0
+		}
+		added := lengthPrefixBytes + 265 + len(inputs.OriginalInput)
+		if segment == 0 {
+			added += 152 + 22
+		}
+		segment += n
+		encoded += added
+		if encoded >= 6*da.BlobCapacity-da.BlobCapacity/8 {
+			segment = 0
+		}
+		return added
+	}
 	// Lower the base fee with light blocks. Keep intermediate batch tails away
 	// from the collector's soft sealing threshold so the real publisher can
 	// exercise the requested bitmap in this single range.
@@ -725,22 +765,10 @@ func buildCapacityHistory(t *testing.T, dir string, goal int) {
 		} else {
 			f.normal()
 		}
-		record, err := protocol.DecodeRecord(f.steps[len(f.steps)-1].Record)
-		if err != nil {
-			t.Fatal(err)
-		}
-		inputs, err := record.ReplayInputs()
-		if err != nil {
-			t.Fatal(err)
-		}
-		length, err := protocol.SizeSSZ(&inputs)
-		if err != nil {
-			t.Fatal(err)
-		}
+		length := account()
 		if nextTail <= 3*da.BlobCapacity/4 {
-			emptyRecordBytes = length + lengthPrefixBytes
+			emptyRecordBytes = length
 		}
-		encoded += length + lengthPrefixBytes
 	}
 	const blobsPerRecord = 7
 	fullRecords := (targetBlobs*da.BlobCapacity - da.BlobCapacity/2 - encoded) / (blobsPerRecord * da.BlobCapacity)
@@ -779,15 +807,9 @@ func buildCapacityHistory(t *testing.T, dir string, goal int) {
 			txs = append(txs, raw)
 		}
 		f.normal(txs...)
-		raw := f.steps[len(f.steps)-1].Record
-		m, _, err := da.BuildBatch([][]byte{raw}, f.n.image.Schedule)
-		if err != nil {
-			t.Fatal(err)
-		}
-		envelopeBytes = int(m.EncodedLength) - lengthPrefixBytes - size
-		encoded += int(m.EncodedLength) - lengthPrefixBytes
+		envelopeBytes = account() - size
 	}
-	if encoded > da.MaxBatchBytes || (encoded+da.BlobCapacity-1)/da.BlobCapacity != targetBlobs {
+	if expanded > da.MaxBatchBytes || encoded > da.MaxBatchBytes || (encoded+da.BlobCapacity-1)/da.BlobCapacity != targetBlobs {
 		t.Fatalf("encoded length %d", encoded)
 	}
 	archive, err := da.OpenArchive(t.TempDir(), false)
@@ -805,6 +827,10 @@ func buildCapacityHistory(t *testing.T, dir string, goal int) {
 	if err != nil || prepared.Manifest.EndHeight != last || len(prepared.BlobVersionedHashes) != targetBlobs {
 		t.Fatalf("capacity fixture collection: H%d, %d Blobs: %v", prepared.Manifest.EndHeight, len(prepared.BlobVersionedHashes), err)
 	}
+	if prepared.Manifest.EncodedLength != uint64(encoded) {
+		t.Fatal("NONE layout", encoded, prepared.Manifest.EncodedLength)
+	}
+	t.Logf("H1-%d L=%d R=%d blobs=%d", last, encoded, expanded, targetBlobs)
 
 	if goal > 0 {
 		path := filepath.Join(dir, strconv.Itoa(goal))
@@ -818,6 +844,11 @@ func buildCapacityHistory(t *testing.T, dir string, goal int) {
 		records, err := da.RecoverIndexedBatch(prepared.Manifest, blobs, prepared.BlobVersionedHashes, f.n.image.Schedule)
 		if err != nil || len(records) != len(f.steps) {
 			t.Fatalf("recovery %v %d", err, len(records))
+		}
+		for i := range records {
+			if !sameReplayBytes(records[i], f.steps[i].Record) {
+				t.Fatal("capacity replay", i)
+			}
 		}
 		file, err := os.Create(path + ".blobs")
 		if err != nil {

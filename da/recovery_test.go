@@ -5,6 +5,8 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/mldsa"
+	cryptorand "crypto/rand"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -197,7 +199,7 @@ func TestRecoverSharedSegment(t *testing.T) {
 		{"extra record", func(s []byte) []byte { binary.LittleEndian.PutUint32(s[2:], 2); return s }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if err := visitSegments(tc.change(bytes.Clone(stream)), MaxBatchBytes, func([]byte) error { return nil }); err == nil {
+			if err := visitCompactSegments(tc.change(bytes.Clone(stream)), MaxBatchBytes, func([]byte, int, bool) error { return nil }); err == nil {
 				t.Fatal("accepted bad framing")
 			}
 		})
@@ -562,7 +564,8 @@ func TestReplayExecutionTimes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	batch := batchStream{previous: r.Header.ParentID, previousTime: 1010}
+	batch := batchStream{previous: replayLink{parent: r.Open.Parent}}
+	batch.previous.parent.Time = 1010
 	if _, err := batch.admit(r.Header.Height, wire, schedule, false); err == nil {
 		t.Fatal("accepted rollback across batch boundary")
 	}
@@ -817,14 +820,15 @@ func TestReusedPreparedCustodyRequiresSync(t *testing.T) {
 func sizedInvalidRecords(t *testing.T, sizes [3]int, randomTail int) (map[uint64][]byte, map[uint64]protocol.Head, common.Hash) {
 	t.Helper()
 	raw, heads := mixedRecords(t)
-	parent := heads[0].BlockID
+	parent := heads[0]
 	for i, size := range sizes {
 		h := uint64(i + 1)
 		r, err := protocol.DecodeRecord(raw[h])
 		if err != nil {
 			t.Fatal(err)
 		}
-		r.Open.Parent.BlockID, r.Header.ParentID = parent, parent
+		r.Open.Parent, r.Header.ParentID = parent, parent.BlockID
+		r.Header.ExecutionHash = parent.ExecutionHash
 		heads[h-1] = r.Open.Parent
 		r.Open.MaxCandidateBytes = protocol.MaxCandidateBytes
 		r.Header.Kind = uint8(protocol.InvalidPayload)
@@ -838,20 +842,25 @@ func sizedInvalidRecords(t *testing.T, sizes [3]int, randomTail int) (map[uint64
 		if err != nil {
 			t.Fatal(err)
 		}
+		if randomTail == 0 {
+			// Sizes in the NONE restart case describe independent first records.
+			base = 418
+		}
 		r.OriginalInput = make([]byte, size-singleRecordPrefix-base)
 		if h == 2 && randomTail > 0 {
 			rng := rand.NewChaCha8([32]byte{42})
 			_, _ = rng.Read(r.OriginalInput[len(r.OriginalInput)-randomTail:])
 		}
 		r.Winner.Descriptor = protocol.DescribeObject(protocol.CandidateObject, protocol.NativeSSZ, r.OriginalInput)
-		parent = testda.RecommitRecord(t, r)
+		parent.BlockID = testda.RecommitRecord(t, r)
+		parent.H, parent.Time, parent.ConsensusRoot = h, r.Header.Time, r.Header.ConsensusRoot
 		wire, err := protocol.MarshalSSZ(r)
 		if err != nil {
 			t.Fatal(err)
 		}
 		raw[h] = wire
 	}
-	return raw, heads, parent
+	return raw, heads, parent.BlockID
 }
 
 // Leave less than 16 KiB free in a 16 MiB Segment after H2.
@@ -884,7 +893,7 @@ func TestSoftTargetAtSegmentLimit(t *testing.T) {
 func TestResumeAcrossChangedSegmentBoundaries(t *testing.T) {
 	t.Run("merged NONE segments", func(t *testing.T) {
 		// Previously H1 and H2 overshot Blobs one and six by one byte.
-		// Saving a 22-byte header now makes H2 meet the soft target.
+		// Merging saves a 22-byte header and 184 bytes of parent fields.
 		raw, heads, last := sizedInvalidRecords(t, [3]int{BlobCapacity + 1 - emptyCarrierOverhead, 5 * BlobCapacity, 4096}, 0)
 		checkDurablePrefix(t, raw, heads[0], last, false)
 	})
@@ -912,6 +921,14 @@ func checkDurablePrefix(t *testing.T, raw map[uint64][]byte, parent protocol.Hea
 	if err != nil || p.Manifest.EndHeight != 3 || p.Manifest.LastBlockID != last {
 		t.Fatal("truncated durable prefix", p.Manifest.EndHeight, err)
 	}
+}
+
+// Feed already framed payload sizes into the estimator independently of STF.
+func (b *batchStream) append(raw []byte, compress bool) (bool, error) {
+	if err := b.segment.append(raw, compress); err != nil {
+		return false, err
+	}
+	return b.checkTarget(compress)
 }
 
 func TestSoftBlobTargetUsesSealedTail(t *testing.T) {
@@ -1181,7 +1198,9 @@ func TestCompressedHistorySoftEstimate(t *testing.T) {
 	}
 	var b batchStream
 	// Repeat the archived inputs until their uncompressed size crosses the soft target.
-	for i := 0; b.total <= 6*BlobCapacity-BlobCapacity/8; i++ {
+	var sample segmentEncoder
+	var previous protocol.CommitResult
+	for i := 0; b.segment.raw.Len() <= 6*BlobCapacity-BlobCapacity/8; i++ {
 		v := entries[fmt.Sprintf("%d.ssz", i%100+1)]
 		if len(v) == 0 {
 			t.Fatal(i)
@@ -1194,23 +1213,19 @@ func TestCompressedHistorySoftEstimate(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		canonical, err := protocol.MarshalSSZ(&inputs)
-		if err != nil {
-			t.Fatal(err)
+		compact := appendCompact(nil, &inputs, previous)
+		previous = protocol.CommitResult(inputs.Header.Kind)
+		if i < 74 {
+			if err := sample.append(compact, true); err != nil {
+				t.Fatal(err)
+			}
 		}
-		b.records = append(b.records, canonical)
-		_, e := b.append(canonical, true)
+		_, e := b.append(compact, true)
 		if e != nil {
 			t.Fatal(e)
 		}
 		if len(b.stream) > 0 {
 			t.Fatalf("premature reset at H%d", i)
-		}
-	}
-	var sample segmentEncoder
-	for _, raw := range b.records[:74] {
-		if err := sample.append(raw, true); err != nil {
-			t.Fatal(err)
 		}
 	}
 	frame, err := sample.seal(nil)
@@ -1221,8 +1236,8 @@ func TestCompressedHistorySoftEstimate(t *testing.T) {
 	if err := b.seal(); err != nil {
 		t.Fatal(err)
 	}
-	if len(b.stream) >= 6*BlobCapacity-BlobCapacity/8 || b.total <= 6*BlobCapacity-BlobCapacity/8 {
-		t.Fatalf("invalid calibration input: raw %d sealed %d", b.total, len(b.stream))
+	if len(b.stream) >= 6*BlobCapacity-BlobCapacity/8 || b.sealedRaw <= 6*BlobCapacity-BlobCapacity/8 {
+		t.Fatalf("invalid calibration input: raw %d sealed %d", b.sealedRaw, len(b.stream))
 	}
 }
 
@@ -1312,8 +1327,9 @@ func TestPreparedInputRepairAndReuse(t *testing.T) {
 			if err := a.verifyFrozen(p, v1Schedule); !errors.Is(err, errUnusableArtifact) {
 				t.Fatalf("incomplete prover inputs advertised as reusable: %v", err)
 			}
-			if next := collect(t, SettlementTarget{}); next.ID != p.ID {
-				t.Fatal("repair changed BatchID")
+			next, err := a.Collect(t.Context(), heads[0], SettlementTarget{}, v1Schedule, CollectionPolicy{Through: 2, MaxWait: time.Minute, Compress: true}, load)
+			if err != nil || !reflect.DeepEqual(next, p) {
+				t.Fatal("repair changed frozen identity or timing", err)
 			}
 			got, err := a.PreparedInput(p.ID, 1, SignatureInput)
 			if err != nil || !bytes.Equal(got, first) {
@@ -1343,6 +1359,71 @@ func TestPreparedInputRepairAndReuse(t *testing.T) {
 	}
 	if _, err := a.Collect(t.Context(), heads[0], SettlementTarget{}, v1Schedule, CollectionPolicy{Through: 1, MaxWait: time.Minute}, load); !errors.Is(err, errUnusableArtifact) {
 		t.Fatalf("replaced lost signature pin with an unconfirmed alternative: %v", err)
+	}
+}
+
+// Two valid randomized signatures satisfy the same Result obligation. Repair
+// must still require the exact preimage of the first frozen sidecar.
+func TestRepairRequiresOriginalSignature(t *testing.T) {
+	wire, err := os.ReadFile("../spec/testvectors/normal.ssz")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := protocol.DecodeRecord(wire)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, err := OpenArchive(t.TempDir(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = a.Close() }()
+	collect := func(input []byte) (Prepared, error) {
+		return a.Collect(t.Context(), r.Open.Parent, SettlementTarget{}, v1Schedule, CollectionPolicy{Through: 1, MaxWait: time.Minute}, func(context.Context, uint64) ([]byte, error) { return input, nil })
+	}
+	p, err := collect(wire)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref, err := a.db.Get(proverInputRef(p.ID, 1, SignatureInput))
+	if err != nil {
+		t.Fatal(err)
+	}
+	seed := make([]byte, 32)
+	seed[31] = 1 // Development Genesis Validator.
+	key, err := mldsa.NewPrivateKey(mldsa.MLDSA65(), seed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest, err := protocol.SigningDigest(protocol.ResultSigning, &r.Header)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := key.Sign(cryptorand.Reader, digest[:], nil)
+	if err != nil || bytes.Equal(other, r.Signature) {
+		t.Fatal("missing alternate signature", err)
+	}
+	for _, sig := range []protocol.NativeSignature{r.Signature, other} {
+		if err := protocol.VerifySignature(protocol.SignaturePolicyFor(1), protocol.ResultSigning, &r.Header, sig, r.SignerKeys[1]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r.Signature = other
+	alternative, err := protocol.MarshalSSZ(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := a.db.Delete(objectKey('o', common.Hash(ref))); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := collect(alternative); !errors.Is(err, errUnusableArtifact) || !strings.Contains(err.Error(), "original prover input") {
+		t.Fatal("wrong repair failure", err)
+	}
+	if _, err := a.PreparedInput(p.ID, 1, SignatureInput); !errors.Is(err, errUnusableArtifact) {
+		t.Fatal("replaced original signature", err)
+	}
+	if repaired, err := collect(wire); err != nil || !reflect.DeepEqual(repaired, p) {
+		t.Fatal("original preimage did not repair Batch", err)
 	}
 }
 

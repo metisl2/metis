@@ -8,7 +8,7 @@ use alloy_primitives::{B256, keccak256};
 use alloy_sol_types::SolValue;
 use anyhow::{Result, ensure};
 use metis_protocol::{
-    HistoryVersion, SignatureProofVersion,
+    HistoryVersion, ReplaySchedule, SignatureProofVersion,
     l1::history::HistoryFacts,
     proof_artifact::{
         DATA_AVAILABILITY, HISTORY, PUBLIC_SIGNATURE_RANGE, ProgramRoute, SETTLEMENT_AGGREGATION,
@@ -27,10 +27,14 @@ pub struct SettlementTask {
 /// The openings of a single State proof, including all actual Ethereum
 /// facts consumed in this Batch. The DA and signature tasks open separately.
 #[derive(Clone)]
-pub struct SettlementBatch {
+pub struct SettlementBatch<'a> {
     pub manifest: BatchManifest,
     pub state: StateStatement,
     pub facts: HistoryFacts,
+    /// Actual authenticated contexts of the two independently verified
+    /// children. These are outside the five-field statement and journal.
+    pub da_schedule: ReplaySchedule<'a>,
+    pub signature_schedule: ReplaySchedule<'a>,
 }
 
 /// One checkpoint covers the canonical union of facts across the whole range.
@@ -40,7 +44,7 @@ pub struct SettlementProofs<'a> {
     pub registered_version: HistoryVersion,
     pub witness: &'a HistoryWitness,
     pub history: &'a HistoryStatement,
-    pub batches: &'a [SettlementBatch],
+    pub batches: &'a [SettlementBatch<'a>],
     pub children: &'a [SettlementTask],
 }
 
@@ -156,7 +160,7 @@ impl SettlementApproval<'_> {
     }
 }
 
-impl SettlementBatch {
+impl SettlementBatch<'_> {
     fn check(
         &self,
         parent: &TaskInputs,
@@ -166,6 +170,17 @@ impl SettlementBatch {
         group: &[SettlementTask; 3],
     ) -> Result<()> {
         let m = &self.manifest;
+        for context in [self.da_schedule, self.signature_schedule] {
+            ensure!(
+                context.network() == m.network_instance_id
+                    && context.selected_version() == Some(parent.protocol_version)
+                    && metis_protocol::proof_artifact::schedule_commitment(
+                        context.plan(),
+                        parent.protocol_version
+                    )? == schedule,
+                "child context differs from approved schedule"
+            );
+        }
         let id = m.id();
         for (child, kind) in group
             .iter()

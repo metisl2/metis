@@ -181,6 +181,61 @@ func (r *ReplayRecord) CheckPayload() (Hash, error) {
 	return b.Payload, nil
 }
 
+// ReconstructReplay derives the omitted commitments from retained fields.
+// Signed and complete unsigned sources instead check their existing commitments.
+func ReconstructReplay(header ResultHeader, body ResultBody, input []byte) (ReplayRecord, ReplayObligations, error) {
+	var r ReplayRecord
+	var auth ReplayObligations
+	var bidRoot, winner common.Hash
+	var payload Hash
+	var err error
+	c := body.BuildContext()
+	if (CommitResult(header.Kind) == NoReveal) != (len(input) == 0) || uint64(len(input)) > c.MaxCandidateBytes {
+		return r, auth, errProduction
+	}
+	if a, ok := body.Auction(); ok {
+		d := a.Winner.Descriptor
+		if CommitResult(header.Kind) != NoReveal {
+			d = DescribeObject(CandidateObject, NativeSSZ, input)
+		} else if d.ObjectType != CandidateObject || d.CodecVersion != NativeSSZ || d.OriginalByteLength == 0 || d.OriginalByteLength > c.MaxCandidateBytes {
+			return r, auth, errProduction
+		}
+		a.Winner.Descriptor = d
+		b := &a.Winner.Bid
+		b.AuctionID, err = a.Open.AuctionID()
+		if err != nil {
+			return r, auth, err
+		}
+		payload = PayloadCommitment(Hash(b.AuctionID), d, nil)
+		b.Payload = payload
+		a.Selection, bidRoot, err = a.Open.selectBid(b, a.Selection.SignedTime)
+		if err != nil {
+			return r, auth, err
+		}
+		winner = a.Selection.WinningBid
+		body = ResultBody{a}
+	} else if body.IsValidator() && CommitResult(header.Kind) == Normal {
+		payload, err = c.ValidatorPayload(input)
+		if err != nil {
+			return r, auth, err
+		}
+		body = ValidatorBuild{Context: c, Payload: payload}.Body()
+	} else {
+		return r, auth, errProduction
+	}
+	header.BodyRoot, err = body.BodyRoot()
+	if err != nil {
+		return r, auth, err
+	}
+	r = ReplayRecord{ResultBody: body, Header: header, OriginalInput: input}
+	auth.roles, err = r.roleStatements(bidRoot, winner)
+	if err != nil {
+		return r, auth, err
+	}
+	auth.reveals, err = r.revealStatements(payload)
+	return r, auth, err
+}
+
 // The historical schema stores only the unsigned decision and detached
 // witnesses. Live Open and Selection signatures stay in the signing journal.
 type replaySSZ struct {

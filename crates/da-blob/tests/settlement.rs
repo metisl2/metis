@@ -189,6 +189,21 @@ fn frozen_version_inputs() -> Result<()> {
     assert!(journal.witness_schedule(v2, &extended).is_err());
     assert!(journal.witness_schedule(v1, &approved).is_err());
     assert!(journal.witness_schedule(v2, &candidate).is_err());
+    // Both activation tables select the same release for every Open in
+    // this interval. A self-consistent replacement must fail Host admission.
+    let mut replacement = journal.clone();
+    replacement.scheduleCommitment =
+        metis_protocol::proof_artifact::schedule_commitment(&candidate, v2)?;
+    assert_ne!(replacement.scheduleCommitment, journal.scheduleCommitment);
+    assert_eq!(candidate.version_at(1002), v2);
+    assert_eq!(candidate.version_at(1099), v2);
+    replacement.witness_schedule(v2, &candidate)?;
+    replacement.statement(p, &candidate, std::slice::from_ref(&m))?;
+    assert!(
+        replacement
+            .statement(p, &approved, std::slice::from_ref(&m))
+            .is_err()
+    );
     assert!(
         journal
             .statement(p, &candidate, std::slice::from_ref(&m))

@@ -66,6 +66,19 @@ type AuthStatement struct {
 }
 
 func (r *ReplayRecord) AuthStatements() ([]AuthStatement, error) {
+	var root, winner common.Hash
+	if a, ok := r.Auction(); ok {
+		var err error
+		root, err = HashTreeRoot(&a.Winner.Bid)
+		if err != nil {
+			return nil, err
+		}
+		winner = bidID(root)
+	}
+	return r.roleStatements(root, winner)
+}
+
+func (r *ReplayRecord) roleStatements(bidRoot, winner common.Hash) ([]AuthStatement, error) {
 	o := r.BuildContext()
 	base := AuthStatement{Instance: o.NetworkInstanceID, Height: o.Height, ParentID: o.Parent.BlockID, ParentRoot: o.Parent.ConsensusRoot, Attempt: r.Attempt(), KeyID: o.ValidatorKeyID}
 	list := make([]AuthStatement, 0, r.SignatureCount())
@@ -77,11 +90,7 @@ func (r *ReplayRecord) AuthStatements() ([]AuthStatement, error) {
 	}
 	if a, ok := r.Auction(); ok {
 		b := &a.Winner.Bid
-		root, err := HashTreeRoot(b)
-		if err != nil {
-			return nil, err
-		}
-		add(BidSigning, b.SequencerIndex, b.SequencerKeyID, Hash(domainID("METIS_BID_ID", root[:])), root)
+		add(BidSigning, b.SequencerIndex, b.SequencerKeyID, Hash(winner), bidRoot)
 	}
 	root, err := HashTreeRoot(&r.Header)
 	if err != nil {

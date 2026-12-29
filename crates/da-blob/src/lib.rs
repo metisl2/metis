@@ -125,7 +125,10 @@ pub fn decode_segment(input: &[u8], limit: usize) -> Result<Vec<u8>> {
     let encoded_len = u64::from_le_bytes(input[14..22].try_into()?);
     let frame = &input[22..];
     ensure!(
-        count > 0 && raw_len <= limit as u64 && encoded_len == frame.len() as u64,
+        count > 0
+            && u64::from(count) <= raw_len / 5
+            && raw_len <= limit as u64
+            && encoded_len == frame.len() as u64,
         "invalid segment extent"
     );
     let records = match codec {
@@ -192,6 +195,7 @@ pub fn decode_segment(input: &[u8], limit: usize) -> Result<Vec<u8>> {
 #[cfg(test)]
 #[path = "../tests/common/mod.rs"]
 mod common;
+mod compact;
 
 #[cfg(test)]
 mod tests {
@@ -277,16 +281,27 @@ mod tests {
 
     #[test]
     fn single_blob_can_expand_beyond_blob_capacity() -> anyhow::Result<()> {
-        use metis_protocol::normal::ReplayRecord;
         use ruzstd::encoding::{CompressionLevel, compress_to_vec};
-        use ssz::{Decode, Encode};
-        let signed =
-            ReplayRecord::from_ssz_bytes(include_bytes!("../../../spec/testvectors/normal.ssz"))
-                .unwrap();
-        let record = signed.replay_inputs().as_ssz_bytes();
-        let framed = [&u32::try_from(record.len())?.to_le_bytes()[..], &record].concat();
-        let count = CAPACITY / framed.len() + 1;
-        let raw = framed.repeat(count);
+        use ssz::Encode;
+        let v: serde_json::Value =
+            serde_json::from_str(include_str!("../../../spec/testvectors/da/compact.json"))?;
+        let mut raw = vec![];
+        let count = 5;
+        for i in 0..count {
+            let row = &v["matrix"][i];
+            let mut record = alloy_primitives::hex::decode(row["next"].as_str().unwrap())?;
+            if i == count - 1 {
+                record.resize(
+                    record.len() + v["large"]["tailLength"].as_u64().unwrap() as usize,
+                    v["large"]["fill"].as_u64().unwrap() as u8,
+                );
+            } else {
+                let ssz = alloy_primitives::hex::decode(row["ssz"].as_str().unwrap())?;
+                record.extend(&ssz[u32::from_le_bytes(ssz[189..193].try_into()?) as usize..]);
+            }
+            raw.extend(u32::try_from(record.len())?.to_le_bytes());
+            raw.extend(record);
+        }
         let compressed = compress_to_vec(raw.as_slice(), CompressionLevel::Fastest);
         let mut segments = Vec::new();
         segments.extend(1u16.to_le_bytes());
@@ -297,17 +312,22 @@ mod tests {
         let stream = manifest::encode_proven_stream(&segments, &Default::default())?;
         assert!(raw.len() > CAPACITY && stream.len() <= CAPACITY);
         let blob = common::pack_blob(&stream);
-        // Duplicate records exercise decompression only. They cannot form a
-        // consecutive Batch, so test the authenticated carrier before its fold.
         let payload = unpack_blob(&blob, blob_versioned_hash(&blob)?, stream.len())?;
         let mut records = Keccak256::new();
+        let mut height = 0;
         manifest::visit_proven_stream(&payload, manifest::MAX_BATCH_BYTES, |record| {
+            height += 1;
+            assert_eq!(record.header.height, height);
             let bytes = record.as_ssz_bytes();
             records.update(u32::try_from(bytes.len())?.to_le_bytes());
             records.update(bytes);
             Ok(())
         })?;
-        assert_eq!(records.finalize(), alloy_primitives::keccak256(raw));
+        assert_eq!(height, 5);
+        assert_eq!(
+            records.finalize(),
+            serde_json::from_value::<B256>(v["large"]["digest"].clone())?
+        );
         Ok(())
     }
 
@@ -361,6 +381,17 @@ mod tests {
             let mut wrong = segment.clone();
             wrong[offset] = replacement;
             assert!(decode_segment(&wrong, CAPACITY).is_err());
+        }
+        for extra in [0, 1] {
+            let size = (16 << 20) + extra;
+            let mut segment = vec![0; 22];
+            segment[2..6].copy_from_slice(&2u32.to_le_bytes());
+            segment[6..22].copy_from_slice(&(size as u64).to_le_bytes().repeat(2));
+            for length in [8 << 20, (8 << 20) + extra] {
+                segment.extend(((length - 4) as u32).to_le_bytes());
+                segment.resize(segment.len() + length - 4, 0);
+            }
+            assert_eq!(decode_segment(&segment, 16 << 20).is_ok(), extra == 0);
         }
     }
 }

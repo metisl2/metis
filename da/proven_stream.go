@@ -33,6 +33,10 @@ func DecodeProvenReplay(stream []byte, schedule protocol.Schedule) ([]protocol.R
 }
 
 func decodeProvenReplay(stream []byte, schedule protocol.Schedule) ([]protocol.ReplayRecord, PublicKeyDictionary, error) {
+	return recoverStream(stream, schedule, nil)
+}
+
+func recoverStream(stream []byte, schedule protocol.Schedule, expected *BatchManifest) ([]protocol.ReplayRecord, PublicKeyDictionary, error) {
 	if len(stream) <= emptyCarrierOverhead || len(stream) > MaxBatchBytes {
 		return nil, nil, errors.New("invalid Proven Replay stream extent")
 	}
@@ -46,44 +50,79 @@ func decodeProvenReplay(stream []byte, schedule protocol.Schedule) ([]protocol.R
 	if err != nil {
 		return nil, nil, err
 	}
-	seen := make(map[protocol.Hash]bool)
-	var records []protocol.ReplayRecord
-	if err := visitSegments(stream[segmentStreamExtentBytes:end], MaxBatchBytes-segmentStreamExtentBytes-len(dictionary), func(raw []byte) error {
-		var record protocol.ReplayRecord
-		if err := decodeReplayInputs(&record, raw); err != nil {
-			return err
-		}
-		if len(records) > 0 && (record.BuildContext().NetworkInstanceID != records[0].BuildContext().NetworkInstanceID || record.BuildContext().ProtocolVersion != records[0].BuildContext().ProtocolVersion) {
-			return errors.New("mixed dictionary source protocol version")
-		}
-		version, err := schedule.RequireVersion(record.BuildContext().ExecutionTime)
-		if err != nil {
-			return err
-		}
-		if version != record.BuildContext().ProtocolVersion {
-			return errors.New("record differs from scheduled batch protocol version")
-		}
-		if err := keys.checkRecord(&record, seen, schedule.Rules(version).Enrollment); err != nil {
-			return err
-		}
-		records = append(records, record)
-		return nil
-	}); err != nil {
+	batch := replayDecoder{expected: expected, schedule: schedule, keys: keys, seen: make(map[protocol.Hash]bool)}
+	if err := visitCompactSegments(stream[segmentStreamExtentBytes:end], MaxBatchBytes-segmentStreamExtentBytes-len(dictionary), batch.push); err != nil {
 		return nil, nil, err
 	}
-	if len(seen) != len(keys) {
+	if len(batch.seen) != len(keys) {
 		return nil, nil, errors.New("unreferenced dictionary entry")
 	}
-	return records, keys, nil
+	if expected != nil {
+		if uint64(len(batch.records)) != expected.EndHeight-expected.StartHeight+1 {
+			return nil, nil, errors.New("incomplete replay range")
+		}
+		if err := expected.CheckReplayCommitments(batch.derived); err != nil {
+			return nil, nil, err
+		}
+	}
+	return batch.records, keys, nil
 }
 
-func decodeReplayInputs(r *protocol.ReplayRecord, raw []byte) error {
-	if err := protocol.UnmarshalSSZ(r, raw); err != nil {
+// This state spans all Segments. Only the coding predecessor resets.
+type replayDecoder struct {
+	expected *BatchManifest
+	schedule protocol.Schedule
+	keys     PublicKeyDictionary
+	seen     map[protocol.Hash]bool
+	records  []protocol.ReplayRecord
+	previous replayLink
+	version  protocol.ProtocolVersion
+	derived  BatchManifest
+}
+
+func (b *replayDecoder) push(raw []byte, prefix int, first bool) error {
+	link := b.previous
+	if first {
+		link = replayLink{}
+	}
+	row, err := restoreCompact(raw, prefix, link, b.schedule)
+	if err != nil {
 		return err
 	}
-	check, err := protocol.MarshalSSZ(r)
-	if err != nil || !bytes.Equal(check, raw) {
-		return errors.New("noncanonical replay inputs")
+	record, auth := row.ReplayRecord, row.auth
+	c := record.BuildContext()
+	if first {
+		if err := b.previous.check(c); err != nil {
+			return err
+		}
 	}
+	if len(b.records) == 0 {
+		b.version = c.ProtocolVersion
+	} else if c.ProtocolVersion != b.version {
+		return errors.New("mixed dictionary source protocol version")
+	}
+	if err := b.keys.checkRecord(&record, auth.Reveals(), b.seen, b.schedule.Rules(b.version).Enrollment); err != nil {
+		return err
+	}
+	b.previous, err = nextLink(&record, auth.BlockID())
+	if err != nil {
+		return err
+	}
+	if m := b.expected; m != nil {
+		if len(b.records) == 0 {
+			b.derived = beginReplay(m.NetworkInstanceID, b.version, m.StartHeight, m.EndHeight, m.ParentBlockID, c.ExecutionTime)
+		}
+		if uint64(len(b.records)) > m.EndHeight-m.StartHeight {
+			return errors.New("extra replay record")
+		}
+		if err := b.derived.fold(&record, m.StartHeight+uint64(len(b.records)), auth); err != nil {
+			return err
+		}
+	} else {
+		// Raw NONE frames can point into caller memory. Batch recovery owns
+		// its unpacked bytes and can keep the original slice.
+		record.OriginalInput = bytes.Clone(record.OriginalInput)
+	}
+	b.records = append(b.records, record)
 	return nil
 }
