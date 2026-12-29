@@ -53,7 +53,7 @@ for pass in plain observed; do
   if [[ "$pass" == observed ]]; then
     unset METIS_CANDIDATE_FREEZE
     flags+=("-modfile=$work/measure.mod" -mod=readonly "-overlay=$work/overlay.json")
-    METIS_CANDIDATE_EVENTS="$work/intervals" go test -count=1 -v "${flags[@]}" -run '^TestReaderInterval$' github.com/ethereum/go-ethereum/candidateprobe
+    METIS_CANDIDATE_EVENTS="$work/intervals" node tools/replay/candidate-intervals.mjs "${flags[@]}"
     cp "$work/intervals" "$out/trace/intervals.jsonl"
     export METIS_CANDIDATE_EVENTS="$work/control"
     measure protocol TestCandidateTraceControl
