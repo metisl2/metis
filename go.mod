@@ -221,4 +221,4 @@ require (
 
 ignore ./build
 
-replace github.com/ethereum/go-ethereum => github.com/metisl2/go-ethereum v0.0.0-20261224015133-5083d04c1221
+replace github.com/ethereum/go-ethereum => github.com/metisl2/go-ethereum v0.0.0-20261229222330-be8b89d545b9
