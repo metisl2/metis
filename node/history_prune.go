@@ -254,6 +254,10 @@ func (n *Node) pruneHistoryBatch(ctx context.Context, recovered RecoveredHistory
 	if err := n.checkHistoryDuties(start, receipt.EndHeight); err != nil {
 		return err
 	}
+	// Staging can outlast the approval used by either archive restore.
+	if err := recovered.Coverage.CheckPolicy(); err != nil {
+		return err
+	}
 	if err := rows.Write(); err != nil {
 		n.markHalted()
 		return err

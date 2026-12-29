@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/metisl2/metis/da"
@@ -26,6 +27,7 @@ func TestHistoryPruneCrash(t *testing.T) {
 	const childDir = "METIS_TEST_HISTORY_CRASH_DIR"
 	const stageEnv = "METIS_TEST_HISTORY_CRASH_STAGE"
 	const exitCode = 86
+	const withdraw = "withdraw after staging"
 	fixture := os.Getenv("METIS_RETENTION_FIXTURE")
 	if fixture == "" {
 		t.Skip("requires a two-range finalized settlement fixture")
@@ -108,7 +110,21 @@ func TestHistoryPruneCrash(t *testing.T) {
 			t.Fatal(err)
 		}
 		recovered, archives := setup(t, n)
-		n.StopHistoryPruneAt(os.Getenv(stageEnv), exitCode)
+		stage := os.Getenv(stageEnv)
+		if stage == withdraw {
+			n.OnHistoryPruneAt("history-prune-staged", func() {
+				t.Setenv("METIS_RECOVERY_APPROVAL", "")
+			})
+			err := prune(n, recovered, archives)
+			if err == nil || !strings.Contains(err.Error(), "historical recovery approval changed at H2") {
+				t.Fatalf("expected withdrawn H2 approval after staging, got %v", err)
+			}
+			if err := n.Close(); err != nil {
+				t.Fatal(err)
+			}
+			return
+		}
+		n.OnHistoryPruneAt(stage, func() { os.Exit(exitCode) })
 		t.Fatal("missed durable boundary", prune(n, recovered, archives))
 	}
 	template := t.TempDir()
@@ -130,7 +146,7 @@ func TestHistoryPruneCrash(t *testing.T) {
 	if err := n.Close(); err != nil {
 		t.Fatal(err)
 	}
-	for _, stage := range []string{"history-prune-staged", "history-prune-written", "history-prune-synced"} {
+	for _, stage := range []string{"history-prune-staged", "history-prune-written", "history-prune-synced", withdraw} {
 		t.Run(stage, func(t *testing.T) {
 			path := t.TempDir()
 			if err := os.CopyFS(path, os.DirFS(template)); err != nil {
@@ -140,7 +156,11 @@ func TestHistoryPruneCrash(t *testing.T) {
 			cmd.Env = append(os.Environ(), childDir+"="+path, stageEnv+"="+stage, "TMPDIR="+t.TempDir())
 			out, err := cmd.CombinedOutput()
 			var crash *exec.ExitError
-			if !errors.As(err, &crash) || crash.ExitCode() != exitCode {
+			if stage == withdraw {
+				if err != nil {
+					t.Fatalf("withdrawal failed %v: %s", err, out)
+				}
+			} else if !errors.As(err, &crash) || crash.ExitCode() != exitCode {
 				t.Fatalf("subprocess failed %v: %s", err, out)
 			}
 			reopened, err := node.OpenNodeContext(t.Context(), path, image)
@@ -152,8 +172,14 @@ func TestHistoryPruneCrash(t *testing.T) {
 			if err != nil || reopened.Head() != before || reopened.SourceStatus() != status || reopened.Halted() || p.Through != 0 && p.Through != 2 {
 				t.Fatal("incomplete history installation", p, err)
 			}
-			if stage == "history-prune-staged" && p.Through != 0 || stage == "history-prune-synced" && p.Through != 2 {
+			if (stage == "history-prune-staged" || stage == withdraw) && p.Through != 0 || stage == "history-prune-synced" && p.Through != 2 {
 				t.Fatal("wrong commit at crash boundary", p.Through)
+			}
+			if p.Through == 0 {
+				bundle, err := reopened.ExportBundle(1)
+				if err != nil || !bytes.Equal(bundle.Source, first.Source) || p.Released != 0 || p.Bytes != 0 {
+					t.Fatal("uncommitted release changed native proof or accounting", p, err)
+				}
 			}
 			receipt, err := reopened.HistoryArchiveReceipt(target.BatchCommitment)
 			if err != nil || (receipt != nil) != (p.Through == 2) {

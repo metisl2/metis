@@ -569,12 +569,12 @@ func TestReleasedReplayCoverage(t *testing.T) {
 	}
 }
 
-// StopHistoryPruneAt is exported only to the external recovery test that
+// OnHistoryPruneAt is exported only to the external recovery test that
 // imports both the node and its independent archive verifier.
-func (n *Node) StopHistoryPruneAt(stage string, code int) {
+func (n *Node) OnHistoryPruneAt(stage string, action func()) {
 	n.afterSync = func(boundary string) {
 		if boundary == stage {
-			os.Exit(code)
+			action()
 		}
 	}
 }
