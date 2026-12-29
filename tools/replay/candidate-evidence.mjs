@@ -612,6 +612,7 @@ export function checkCopies(id, events) {
   const offers = ["fields", "delivery", "submit"].includes(id);
   const retained = id.startsWith("cutoff-") ? 2 : Number(direct || offers);
   const [signatures, keys] = expected[id] ?? [0, 0];
+  const sites = copySites(id);
   for (const [kind, lengths] of Object.entries({
     map: Array(retained).fill(3309),
     signature: Array(signatures).fill(3309),
@@ -625,6 +626,18 @@ export function checkCopies(id, events) {
       lengths,
       id + " " + name,
     );
+    // Equal-sized copies must stay with their consumers, in execution order.
+    if (sites[kind]) {
+      const label = id + " " + kind + " isolation sites";
+      assert.equal(calls.length, sites[kind].length, label);
+      for (const [i, { site }] of calls.entries()) {
+        const consumer = sites[kind][i];
+        assert(
+          site.includes(consumer) && !site.includes("prepareResult"),
+          label + " expected " + consumer + " at " + i + ", got " + site,
+        );
+      }
+    }
     if (kind === "map")
       for (const e of calls)
         assert(
@@ -644,31 +657,53 @@ export function checkCopies(id, events) {
     if (of(events, "sealed").length)
       assert(!caller.includes("prepareResult"), id + " locked fields");
   }
-  if (["signed", "wal", "origin", "queue", "alternate", "wal-restart"].includes(id)) {
-    const sites = ["VerifyMaterial ", "SignedRecord.SignerKeys ", "StoreSignedReplay "];
-    if (id === "origin" || id === "queue") sites.unshift("VerifyMaterial ");
-    if (id === "alternate") sites.unshift("verifyRecordRepresentation ");
-    const keys = of(events, "copy-key").filter((e) => e.bytes);
-    assert.deepEqual(
-      keys.map((e) => sites.find((s) => e.site.includes(s))),
-      sites.flatMap((s) => [s, s]),
-      id + " key isolation sites",
-    );
+}
+
+function copySites(id) {
+  const pair = (site) => [site, site];
+  const conflict = "SignedRecord.Fields node.(*History).verifyRecordRepresentation ";
+  const signed = ["signed", "wal", "alternate"].includes(id);
+  const witness = ["origin", "queue", "bundle"].includes(id);
+  if (signed || witness || id === "wal-restart" || id === "published") {
+    // Both checks call VerifyMaterial. Its caller identifies the consumer.
+    const verify = "SignedRecord.Fields consensus.Round.VerifyMaterial ";
+    const checks = [verify + "node.(*Node).verify "];
+    if (witness) checks.unshift(verify + "consensus.Round.VerifyMaterialWitness");
+    if (id === "alternate") checks.unshift(conflict);
+    const verification = checks.flatMap(pair);
+    const store = pair("SignedRecord.Fields storage.StoreSignedReplay ");
+    return {
+      key: [
+        ...verification,
+        ...pair("SignedRecord.SignerKeys node.(*Node).importRecord "),
+        ...store,
+      ],
+      signature: [
+        ...(signed || id === "bundle" ? ["SignedRecord.SignedHeader "] : []),
+        ...verification,
+        ...(signed ? ["SignedHeader.Clone "] : []),
+        ...store,
+      ],
+    };
   }
-  if (id === "signed" || id === "wal") {
-    const calls = of(events, "copy-signature").filter((e) => e.bytes);
-    const paths = [
-      "SignedRecord.SignedHeader",
-      "VerifyMaterial",
-      "VerifyMaterial",
-      "SignedHeader.Clone",
-      "StoreSignedReplay",
-      "StoreSignedReplay",
-    ];
-    assert.deepEqual(
-      calls.map((e) => paths.find((path) => e.site.includes(path))),
-      paths,
-      id + " signature isolation sites",
-    );
+  if (
+    id.endsWith("resume") ||
+    ["reserved", "wal-only", "pending-alternate", "pending-conflict"].includes(id)
+  ) {
+    const key = ["signer.(*Signer).Key node.(*Node).withProductionRecovery "];
+    if (id === "pending-conflict") return { key };
+    key.push("signer.(*Signer).Key consensus.(*Auction).RecoverResult ");
+    if (id === "wal-only") return { key };
+    const fields = "SignedRecord.Fields consensus.(*Auction).RecoverResult ";
+    const alternate = id === "pending-alternate" ? pair(conflict) : [];
+    return {
+      key: [...key, ...pair(fields), ...alternate],
+      signature: [
+        fields,
+        "SignedRecord.WithSignature consensus.(*Auction).RecoverResult ",
+        ...alternate,
+      ],
+    };
   }
+  return {};
 }

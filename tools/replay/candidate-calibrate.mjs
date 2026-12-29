@@ -193,6 +193,41 @@ reject("wp3-import", "signed", "signed signature isolation sites", (_, matching)
   const sig = matching("copy-signature");
   sig[1].site = sig.at(-1).site;
 });
+// Keep the payloads and byte totals intact, changing only who made a copy.
+for (const kind of ["signature", "key"]) {
+  for (const id of ["origin", "queue"])
+    reject("wp3-import", id, id + " " + kind + " isolation sites", (_, matching) => {
+      const calls = matching("copy-" + kind).filter((e) => e.bytes);
+      const installation = calls.find((e) => e.site.includes("node.(*Node).verify "));
+      const witness = calls.find((e) => e.site.includes("VerifyMaterialWitness"));
+      assert.equal(witness.bytes, installation.bytes);
+      witness.site = installation.site;
+    });
+  for (const id of [
+    "resume",
+    "cold-resume",
+    "wal-resume",
+    "wal-cold-resume",
+    "reserved",
+    "pending-alternate",
+  ]) {
+    const group = id === "pending-alternate" ? "boundaries" : "wp3-recovery";
+    reject(group, id, id + " " + kind + " isolation sites", (_, matching) => {
+      const copy = matching("copy-" + kind).find(
+        (e) => e.bytes && e.site.includes("SignedRecord.Fields "),
+      );
+      // RecoverResult is still on the stack when the signer holds its lock.
+      copy.site = copy.site.replace("SignedRecord.Fields ", "$&signer.(*Signer).prepareResult ");
+    });
+  }
+}
+reject("wp3-import", "origin", "origin signature isolation sites", (_, matching) => {
+  const calls = matching("copy-signature");
+  // Even the per-site counts agree if witness verification and storage swap.
+  const first = calls[0];
+  const last = calls.at(-1);
+  [first.site, last.site] = [last.site, first.site];
+});
 for (const id of ["direct-full", "submit"])
   reject("boundaries", id, id + " copy-map", (sample, matching) =>
     sample.splice(sample.indexOf(matching("copy-map")[0]), 1),
