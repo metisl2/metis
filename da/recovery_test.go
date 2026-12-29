@@ -845,6 +845,54 @@ func TestPreparedTailReplanned(t *testing.T) {
 	}
 }
 
+func TestPendingTailAfterConflictingHeader(t *testing.T) {
+	raw, heads := mixedRecords(t)
+	a, err := OpenArchive(t.TempDir(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = a.Close() }()
+	owner := SettlementTarget{Instance: common.Hash{1}}
+	load := func(_ context.Context, h uint64) ([]byte, error) { return raw[h], nil }
+	policy := CollectionPolicy{Opening: testda.PublishedOpening, MaxWait: time.Minute, Through: 2}
+	if _, err := a.Collect(t.Context(), heads[0], SettlementTarget{}, v1Schedule, policy, load); err != nil {
+		t.Fatal(err)
+	}
+	// The selected H1 belongs to a different branch from the optional H1-H2.
+	r, err := protocol.DecodeRecord(raw[1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Header.Time++
+	raw[1], err = protocol.MarshalSSZ(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	policy.Through = 1
+	if _, err := a.Collect(t.Context(), heads[0], owner, v1Schedule, policy, load); err != nil {
+		t.Fatal(err)
+	}
+	policy.Through = 2
+	var watch uint64
+	policy.WatchTail = func(h uint64) { watch = h }
+	seenH2 := false
+	policy.InstalledHead = func(_ context.Context, h uint64) (protocol.Head, error) {
+		if h == 2 {
+			seenH2 = true
+		} else if seenH2 {
+			return heads[1], nil
+		}
+		return protocol.Head{}, nil
+	}
+	paused := errors.New("source paused")
+	_, err = a.Collect(t.Context(), heads[0], owner, v1Schedule, policy, func(context.Context, uint64) ([]byte, error) {
+		return nil, paused
+	})
+	if !errors.Is(err, paused) || watch != 2 {
+		t.Fatalf("expected to watch the remaining H2 candidate, got H%d: %v", watch, err)
+	}
+}
+
 func TestFrozenRetryAfterMissingTail(t *testing.T) {
 	raw, heads := mixedRecords(t)
 	target := SettlementTarget{Instance: common.Hash{1}}
@@ -1703,6 +1751,23 @@ func TestSelectedBatchCatchup(t *testing.T) {
 }
 
 func TestSelectedBatchCatchupAfterDamagedAlternative(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		otherEnd    uint64
+		onLocalRead bool
+	}{
+		{"during H3 probe", 3, false},
+		{"during local verification", 3, true},
+		{"only selected task eligible", 5, true}, // H5 exceeds the requested H4.
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testSelectedBatchCatchup(t, tc.otherEnd, tc.onLocalRead)
+		})
+	}
+}
+
+func testSelectedBatchCatchup(t *testing.T, otherEnd uint64, onLocalRead bool) {
+	t.Helper()
 	raw, heads := mixedRecords(t)
 	load := func(_ context.Context, h uint64) ([]byte, error) { return raw[h], nil }
 	check := func(err error) {
@@ -1720,7 +1785,7 @@ func TestSelectedBatchCatchupAfterDamagedAlternative(t *testing.T) {
 	policy := CollectionPolicy{Opening: testda.PublishedOpening, MaxWait: time.Minute, Through: 2, Compress: true}
 	original, err := a.Collect(t.Context(), heads[0], owner, v1Schedule, policy, load)
 	check(err)
-	policy.Through = 3
+	policy.Through = otherEnd
 	backup, err := a.Collect(t.Context(), heads[0], other, v1Schedule, policy, load)
 	check(err)
 	signature, err := a.PreparedInput(original.ID, 1, SignatureInput)
@@ -1753,25 +1818,38 @@ func TestSelectedBatchCatchupAfterDamagedAlternative(t *testing.T) {
 	if !bytes.Equal(key, shared) {
 		t.Fatal("expected shared H1 signature")
 	}
-	check(a.db.Delete(objectKey('o', common.Hash(key))))
+	object := objectKey('o', common.Hash(key))
+	check(a.db.Delete(object))
 	check(a.Close())
 	a, err = OpenArchive(dir, false)
 	check(err)
 
+	// Advance the source to H4 at the first read of the missing signature.
+	// This can happen after all optional headers have already been probed.
+	reads := make(map[string]int)
+	a.db = preparedReads{a.db, reads}
 	caughtUp := false
 	policy.InstalledHead = func(ctx context.Context, h uint64) (protocol.Head, error) {
 		if deadline, ok := ctx.Deadline(); !ok || !deadline.Equal(pending.Deadline) {
 			t.Fatal("lost the original deadline", deadline)
 		}
-		if h == 3 {
+		if onLocalRead {
+			caughtUp = reads[string(object)] > 0
+		} else if h == 3 {
 			caughtUp = true
 		}
-		if h == 2 && !caughtUp {
+		if h > 1 && !caughtUp {
 			return protocol.Head{}, nil
 		}
 		return heads[h], nil
 	}
-	got, err := a.Collect(t.Context(), heads[0], owner, v1Schedule, policy, load)
+	policy.WatchTail = func(h uint64) { t.Fatalf("watched damaged task at H%d", h) }
+	got, err := a.Collect(t.Context(), heads[0], owner, v1Schedule, policy, func(ctx context.Context, h uint64) ([]byte, error) {
+		if !caughtUp && reads[string(object)] == 0 {
+			t.Fatalf("requested H%d before the source caught up", h)
+		}
+		return load(ctx, h)
+	})
 	check(err)
 	if !caughtUp || !reflect.DeepEqual(got, original) {
 		t.Fatalf("expected the original H2 task after catch-up, got H%d", got.Manifest.EndHeight)

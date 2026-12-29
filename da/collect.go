@@ -161,48 +161,64 @@ func (a *Archive) probeFrozen(ctx context.Context, search *frozenSearch, schedul
 	if search.policy.InstalledHead == nil && search.policy.ReadInstalled == nil {
 		return nil, nil
 	}
-	previous := len(search.pending)
 	alternative, found, err := a.findCandidate(ctx, search, schedule)
 	if err != nil {
 		return nil, err
 	}
-	// The source can catch up even if every alternative proved unusable.
-	// Discard the selected tail's stale watch before checking it again.
-	if p := search.selected; p != nil && search.probedAlternative {
-		search.pending = search.pending[previous:]
+	// Local verification can take long enough for the source to catch up,
+	// even when the selected task is the only candidate. Defer arming the
+	// watch until the last source check under the collection deadline.
+	refresh := search.probedAlternative || len(search.pending) != 0
+	var pending []Prepared
+	if !found && len(search.pending) != 0 {
+		pending = search.pending
+		slices.SortFunc(pending, func(a, b Prepared) int {
+			return cmp.Compare(a.Manifest.EndHeight, b.Manifest.EndHeight)
+		})
+		pending, err = a.skipUnusableTails(ctx, search.active, pending, schedule)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if p := search.selected; p != nil && refresh {
+		search.pending = nil
 		if ok, err := a.installedTail(ctx, *p, search, load); err != nil || ok {
 			return p, err
+		}
+		// A conflicting header rules out the selection but not other tasks.
+		if len(search.pending) == 0 && len(pending) != 0 && pending[0].ID == p.ID {
+			pending, err = a.skipUnusableTails(ctx, search.active, pending[1:], schedule)
+			if err != nil {
+				return nil, err
+			}
 		}
 	}
 	if found {
 		return &alternative, nil
 	}
-	return nil, a.watchPending(ctx, search, schedule)
+	if len(pending) != 0 {
+		search.policy.WatchTail(pending[0].Manifest.EndHeight)
+	}
+	return nil, nil
 }
 
 // A future header alone cannot replace a retired signature. Check the
 // nearest tails first and stop at the first locally complete candidate.
-func (a *Archive) watchPending(ctx context.Context, search *frozenSearch, schedule protocol.Schedule) error {
-	slices.SortFunc(search.pending, func(a, b Prepared) int {
-		return cmp.Compare(a.Manifest.EndHeight, b.Manifest.EndHeight)
-	})
-	for _, p := range search.pending {
+func (a *Archive) skipUnusableTails(ctx context.Context, active collection, pending []Prepared, schedule protocol.Schedule) ([]Prepared, error) {
+	for len(pending) != 0 {
 		if err := ctx.Err(); err != nil {
-			return err
+			return nil, err
 		}
-		ok, err := a.usableCandidate(search.active, p, schedule)
-		if errors.Is(err, errUnusableArtifact) || errors.Is(err, ErrPreparedInputReleased) {
-			continue
-		}
-		if err != nil {
-			return err
+		ok, err := a.usableCandidate(active, pending[0], schedule)
+		if err != nil && !errors.Is(err, errUnusableArtifact) && !errors.Is(err, ErrPreparedInputReleased) {
+			return nil, err
 		}
 		if ok {
-			search.policy.WatchTail(p.Manifest.EndHeight)
 			break
 		}
+		pending = pending[1:]
 	}
-	return nil
+	return pending, nil
 }
 
 func (a *Archive) usableCandidate(active collection, p Prepared, schedule protocol.Schedule) (bool, error) {
