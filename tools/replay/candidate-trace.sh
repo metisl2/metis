@@ -74,7 +74,7 @@ for pass in plain observed; do
       wp3-exec) measure node TestCandidateExecutionTrace ;;
       wp3-import)
         prepare_fixture
-        measure node -tags=metis_dev_recovery TestCandidateImportTrace TestIntervalDecodeScopes TestCandidateRepairTrace
+        measure node -tags=metis_dev_recovery TestCandidateImportTrace TestIntervalDecodeScopes TestIntervalKeyReveals TestCandidateRepairTrace
         measure internal/replay -tags=metis_dev_recovery TestSignedPenaltyOverlap
         unset METIS_REOPEN_FIXTURE METIS_RECOVERY_APPROVAL ;;
       wp3-recovery) measure node TestCandidateDeliveryReuse TestCandidateRecoveryPaths TestProductionResultReuse ;;

@@ -16,8 +16,11 @@ import (
 	"github.com/ethereum/go-ethereum/core/rawdb"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/ethereum/go-ethereum/rlp"
 
 	"github.com/metisl2/metis/consensus"
+	"github.com/metisl2/metis/execution"
+	"github.com/metisl2/metis/internal/jsonfile"
 	sample "github.com/metisl2/metis/internal/testcandidate"
 	"github.com/metisl2/metis/internal/testgenesis"
 	"github.com/metisl2/metis/internal/testkeys"
@@ -179,6 +182,8 @@ func candidateImport(t testing.TB, id, seed string) {
 	}
 	receiptErr := errors.New("receipt unavailable")
 	var receipt, received protocol.SignedHeader
+	var origin *execution.OriginInterval
+	var queue *execution.QueueInterval
 	var reads int
 	ctx := t.Context()
 	err = measureCandidate(t, id, func() error {
@@ -189,9 +194,9 @@ func candidateImport(t testing.TB, id, seed string) {
 		case "bundle":
 			received, e = n.ReplayBundle(ctx, b, nil, nil)
 		case "origin":
-			_, e = n.ReplayOriginTransition(ctx, b)
+			origin, e = n.ReplayOriginTransition(ctx, b)
 		case "queue":
-			_, e = n.ReplayQueueTransition(ctx, b)
+			queue, e = n.ReplayQueueTransition(ctx, b)
 		case "published":
 			e = n.ImportPublishedRecord(ctx, b.Record, f.Public(), func() (*l1source.History, error) { reads++; return nil, nil })
 		default:
@@ -206,6 +211,16 @@ func candidateImport(t testing.TB, id, seed string) {
 		return e
 	})
 	switch id {
+	case "origin":
+		sample.Check(t, err)
+		if origin == nil || origin.Public.Number != n.Head().E || len(origin.Public.Projection) != 0 || origin.Public.PreRoot != origin.Public.PostRoot {
+			t.Fatal("first NORMAL must preserve the pre-Origin root")
+		}
+	case "queue":
+		sample.Check(t, err)
+		if queue == nil || queue.Number != n.Head().E || queue.PostRoot != n.Head().ExecutionRoot {
+			t.Fatal("queue interval differs from the installed execution head")
+		}
 	case "signature", "bid-signature":
 		sample.Rejection(t, id, err, protocol.ErrInvalidSignatureValues)
 	case "bid-opening":
@@ -268,6 +283,50 @@ func TestIntervalDecodeScopes(t *testing.T) {
 		t.Run(id, func(t *testing.T) { candidateImport(t, id, "") })
 	}
 }
+
+func TestIntervalKeyReveals(t *testing.T) {
+	t.Parallel()
+	const path = "../spec/testvectors/requests/TestConsecutiveKeyRotations.json"
+	history, err := jsonfile.Read[struct{ Steps []requestStep }](path)
+	sample.Check(t, err)
+	if len(history.Steps) < 2 {
+		t.Fatal("missing H2 key rotations")
+	}
+	step := history.Steps[1]
+	record, err := protocol.DecodeRecord(step.Record)
+	sample.Check(t, err)
+	var header types.Header
+	sample.Check(t, rlp.DecodeBytes(step.Header, &header))
+	if header.Hash() != record.Header.ExecutionHash || len(record.KeyRevealWitnesses) != 2 {
+		t.Fatal("expected the signed H2 execution header and two reveal witnesses")
+	}
+
+	// Each interval installs H2, so start both replays at the same signed H1.
+	ctx := t.Context()
+	img := testgenesis.Approved(t)
+	parent := func() *Node {
+		n := installed(t, t.TempDir(), img)
+		t.Cleanup(func() { sample.Check(t, n.Close()) })
+		sample.Check(t, n.Import(ctx, history.Steps[0].Record))
+		return n
+	}
+	a, b := parent(), parent()
+	bundle := storage.ReplayBundle{Record: step.Record, Witness: step.Witness}
+	origin, err := a.ReplayOriginTransition(ctx, bundle)
+	sample.Check(t, err)
+	queue, err := b.ReplayQueueTransition(ctx, bundle)
+	sample.Check(t, err)
+	// This block has two user transactions and no intervening withdrawals.
+	prefix, err := a.InstalledView().TransactionPrefixWitness(ctx, &header, 2)
+	sample.Check(t, err)
+	if origin.Public.PostRoot != prefix.Public.PreRoot || prefix.Public.PostRoot != queue.PreRoot {
+		t.Fatal("Origin, transaction and Queue intervals do not join at H2")
+	}
+	if queue.PostRoot != header.Root || b.Head().ExecutionRoot != header.Root || a.Head() != b.Head() {
+		t.Fatalf("H2 Queue root %s, installed %s, signed %s", queue.PostRoot, b.Head().ExecutionRoot, header.Root)
+	}
+}
+
 func BenchmarkCandidateImport(b *testing.B) {
 	seed := b.TempDir()
 	sample.Check(b, testgenesis.Approved(b).Install(seed))
