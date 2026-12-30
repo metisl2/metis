@@ -12,7 +12,7 @@ archive_iterations=3
 mkdir -p build
 work=$(mktemp -d "$PWD/build/da-recovery-benchmark.XXXXXX")
 echo "Recovery benchmark artifacts: ${work#"$root"/}"
-mkdir "$work/old" "$work/current" "$work/fixture"
+mkdir "$work/old" "$work/current" "$work/fixture" "$work/samples"
 echo "Comparing flat-list $baseline with Merkle $merkle"
 git archive "$baseline" | tar -x -C "$work/old"
 git archive "$merkle" | tar -x -C "$work/current"
@@ -27,20 +27,20 @@ done
 run_sample() {
   METIS_DA_BENCHMARK_FIXTURE="$work/fixture" "$work/$1.test" \
       -test.run '^$' -test.bench '^BenchmarkDARecovery$/^[0-9]+$/^coverage$' \
-      -test.benchtime "${coverage_iterations}x" -test.cpu 1 >> "$work/$1.txt"
+      -test.benchtime "${coverage_iterations}x" -test.cpu 1 > "$work/samples/$1-$2.coverage.txt"
   METIS_DA_BENCHMARK_FIXTURE="$work/fixture" "$work/$1.test" \
       -test.run '^$' -test.bench '^BenchmarkDARecovery$/^[0-9]+$/^archive$' \
-      -test.benchtime "${archive_iterations}x" -test.cpu 1 >> "$work/$1.txt"
+      -test.benchtime "${archive_iterations}x" -test.cpu 1 > "$work/samples/$1-$2.archive.txt"
 }
 # Alternate the order to reduce drift between the paired samples.
 cd "$work/current/internal/l1sync"
-for ((sample=0; sample<samples; sample++)); do
-  if (( sample % 2 == 0 )); then
-    run_sample old
-    run_sample current
+for ((sample=1; sample<=samples; sample++)); do
+  if (( sample % 2 == 1 )); then
+    run_sample old "$sample"
+    run_sample current "$sample"
   else
-    run_sample current
-    run_sample old
+    run_sample current "$sample"
+    run_sample old "$sample"
   fi
 done
 node "$root/tools/da/benchrecovery/summarize.mjs" "$work" "$samples" \

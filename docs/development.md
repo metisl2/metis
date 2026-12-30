@@ -542,6 +542,19 @@ Check `receipts/` for calldata, position hashes, logs, post-call bitmaps and typ
 
 ### Recovery and finality benchmarks
 
-Run `bash tools/da/benchmark-recovery.sh` with Go, Node.js and the two revisions listed in [M5](plans/m5.md#recovery-cpu-and-io) available locally. The driver alternates the old and current binaries over the same ordered Blob data. Set `RUN` to the printed directory. To recheck the five rounds, run `node tools/da/benchrecovery/summarize.mjs "$RUN" 5 5000 3 | cmp - "$RUN/summary.tsv"`. Expect two rows per size, with median CPU times and per-operation GET counts and bytes for archive reads. The flat-list archive retrieves one extra 320-byte Manifest.
+Run `bash tools/da/benchmark-recovery.sh` with Go, Node.js and the two revisions listed in [M5](plans/m5.md#recovery-cpu-and-io) available locally. The driver alternates the old and current binaries over the same ordered Blob data. Each process writes one file under `samples/`, such as `old-1.coverage.txt` or `current-5.archive.txt`. Each file must end in `PASS` and report all five sizes exactly once for its path and iteration count. Set `RUN` to the printed directory. To recheck the five rounds, run `node tools/da/benchrecovery/summarize.mjs "$RUN" 5 5000 3 | cmp - "$RUN/summary.tsv"`. Expect two rows per size, with median CPU times and per-operation GET counts and bytes for archive reads. The flat-list archive retrieves one extra 320-byte Manifest.
+
+To reproduce the [M5 report comparison](plans/m5.md#recovery-cpu-and-io) with Python 3 and assertions enabled, use the same `RUN` and combine the validated samples in their original order. A successful `cmp` prints nothing.
+
+```sh
+legacy=$(mktemp -d)
+for variant in old current; do
+  for round in 1 2 3 4 5; do
+    cat "$RUN/samples/$variant-$round.coverage.txt" "$RUN/samples/$variant-$round.archive.txt"
+  done > "$legacy/$variant.txt"
+done
+git show 06b5270d:tools/da/benchrecovery/summarize.py > "$legacy/summarize.py"
+python3 "$legacy/summarize.py" "$legacy" 5 5000 3 | cmp - "$RUN/summary.tsv"
+```
 
 Run `make contracts-build && bash tools/da/benchmark-finality.sh` for the [finality projection workload](plans/m4.md#common-head-publication-and-concurrent-rpc). The Node.js instrumenter modifies a temporary copy of the pinned geth Pebble adapter. It requires exactly one match for each of the nine methods. Check the Go test output for latency, database reads, allocations and writes. The fixture exercises repeated observations, missing replay data, repair and signed history growth.

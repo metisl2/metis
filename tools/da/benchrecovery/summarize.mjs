@@ -1,6 +1,6 @@
 // Summarize paired recovery samples and verify every measured archive read.
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { decimal, median } from "../benchmark-stats.mjs";
 import { blobBytes } from "../blob-packing.mjs";
@@ -16,25 +16,20 @@ const iterations = { coverage, archive };
 const sizes = [1, 9, 128, 129, 133];
 const manifestBytes = 320;
 
-function load(variant) {
-  const results = new Map();
-  for (const n of sizes) {
-    for (const path of Object.keys(iterations)) {
-      results.set(`BenchmarkDARecovery/${n}/${path}`, { cpu: [], gets: "-", bytes: "-" });
-    }
-  }
-  // Each invocation emits all five sizes for one path. A repeated row
-  // must not make up for a missing measurement in another round.
-  const round = new Set();
-  for (const line of readFileSync(join(directory, `${variant}.txt`), "utf8").split("\n")) {
+const raw = join(directory, "samples");
+assert.equal(readdirSync(raw).length, samples * 4, "expected two paths per variant and round");
+
+function readSample(variant, round, path, results) {
+  const file = `${variant}-${round}.${path}.txt`;
+  const lines = readFileSync(join(raw, file), "utf8").trimEnd().split(/\r?\n/);
+  assert.equal(lines.pop(), "PASS", `${file}: incomplete or failed benchmark`);
+  const missing = new Set(sizes.map((n) => `BenchmarkDARecovery/${n}/${path}`));
+  for (const line of lines) {
+    if (!line.trim() || /^(goos|goarch|pkg|cpu): /.test(line)) continue;
     const [name, count, ...values] = line.trim().split(/\s+/);
-    if (!name.startsWith("BenchmarkDARecovery/")) continue;
+    assert.ok(missing.delete(name), `${file}: unexpected or duplicate measurement: ${name}`);
     const result = results.get(name);
-    assert.ok(result, line);
-    assert.ok(!round.has(name), "duplicate measurement: " + name);
-    round.add(name);
-    if (round.size === results.size) round.clear();
-    const [, size, path] = name.split("/");
+    const [, size] = name.split("/");
     assert.equal(count, String(iterations[path]), line);
     assert.equal(values.length % 2, 0, line);
     const metrics = new Map();
@@ -56,8 +51,18 @@ function load(variant) {
     assert.ok(metrics.has("CPU-us/op"), line);
     result.cpu.push(metrics.get("CPU-us/op"));
   }
-  for (const [name, result] of results) {
-    assert.equal(result.cpu.length, samples, `${variant}: ${name}`);
+  assert.equal(missing.size, 0, `${file}: missing ${[...missing].join(", ")}`);
+}
+
+function load(variant) {
+  const results = new Map();
+  for (const n of sizes) {
+    for (const path of Object.keys(iterations)) {
+      results.set(`BenchmarkDARecovery/${n}/${path}`, { cpu: [], gets: "-", bytes: "-" });
+    }
+  }
+  for (let round = 1; round <= samples; round++) {
+    for (const path of Object.keys(iterations)) readSample(variant, round, path, results);
   }
   return results;
 }

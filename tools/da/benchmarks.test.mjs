@@ -37,52 +37,84 @@ test("benchmark decimals preserve binary rounding and the CSV fractional digit",
   assert.equal(median([4, 2, 12, 1]), 3);
 });
 
-test("recovery pairs every sample and checks archive reads before taking medians", (t) => {
+test("recovery validates each process before pairing rounds and taking medians", (t) => {
   const dir = workdir(t);
+  const samples = join(dir, "samples");
+  mkdirSync(samples);
   const summarize = () => run("benchrecovery/summarize.mjs", [dir, "3", "5000", "3"]);
   for (const variant of ["old", "current"]) {
-    const lines = ["goos: linux"];
-    for (const cpu of [10, 1.125, 0.1]) {
-      for (const n of [1, 9, 128, 129, 133]) {
-        const gets = variant === "old" ? n + 1 : n;
-        const bytes = n * 131072 + (variant === "old" ? 320 : 0);
-        lines.push(`BenchmarkDARecovery/${n}/coverage 5000 55 ns/op ${cpu} CPU-us/op`);
-        lines.push(
-          `BenchmarkDARecovery/${n}/archive 3 ${cpu} CPU-us/op ${bytes} S3-B/op ${gets} S3-GET/op`,
-        );
+    for (const [i, cpu] of [10, 1.125, 0.1].entries()) {
+      for (const path of ["coverage", "archive"]) {
+        const lines = ["goos: linux", "goarch: amd64", "pkg: l1sync", "cpu: test"];
+        for (const n of [1, 9, 128, 129, 133]) {
+          const gets = variant === "old" ? n + 1 : n;
+          const bytes = n * 131072 + (variant === "old" ? 320 : 0);
+          const reads = path === "archive" ? ` ${bytes} S3-B/op ${gets} S3-GET/op` : "";
+          const count = path === "archive" ? 3 : 5000;
+          lines.push(`BenchmarkDARecovery/${n}/${path} ${count} 55 ns/op ${cpu} CPU-us/op${reads}`);
+        }
+        lines.push("PASS", "");
+        writeFileSync(join(samples, `${variant}-${i + 1}.${path}.txt`), lines.join("\n"));
       }
     }
-    writeFileSync(join(dir, `${variant}.txt`), lines.join("\n"));
   }
   const output = summarize().trimEnd().split("\n");
   assert.equal(output.length, 11);
   assert.equal(output[1], "1\tcoverage\t1.12\t1.12\t-\t-\t-\t-");
   assert.equal(output.at(-1), "133\tarchive\t1.12\t1.12\t134\t133\t17432896\t17432576");
-  const old = join(dir, "old.txt");
-  const raw = readFileSync(old, "utf8");
   assert.throws(
     () => run("benchrecovery/summarize.mjs", [dir, "9007199254740992", "5000", "3"]),
     /usage/,
   );
-  // Swap rows across rounds while preserving every per-size sample count.
-  const rows = raw.split("\n");
-  [rows[2], rows[11]] = [rows[11], rows[2]];
-  writeFileSync(old, rows.join("\n"));
-  assert.throws(summarize, /duplicate measurement/);
+
+  const first = join(samples, "old-1.coverage.txt");
+  const second = join(samples, "old-2.coverage.txt");
+  const archive = join(samples, "old-1.archive.txt");
+  const raw = readFileSync(first, "utf8");
+  const next = readFileSync(second, "utf8");
+  const reads = readFileSync(archive, "utf8");
+  // Moving a measurement keeps all totals intact but leaves four rows in
+  // the first process and six in the second. Both must fail independently.
+  const row = raw.match(/BenchmarkDARecovery\/1\/coverage.*\n/)[0];
+  writeFileSync(first, raw.replace(row, ""));
+  writeFileSync(second, next.replace("PASS", row + "PASS"));
+  assert.throws(summarize, /old-1.coverage.txt: missing BenchmarkDARecovery\/1\/coverage/);
+  writeFileSync(first, raw);
+  assert.throws(summarize, /old-2.coverage.txt: unexpected or duplicate/);
+  writeFileSync(second, next);
+
   for (const bad of [
-    raw.replace(/BenchmarkDARecovery\/1\/coverage.*\n/, ""),
+    reads.replace("2 S3-GET", "1 S3-GET"),
+    reads.replace("131392 S3-B", "131072 S3-B"),
+    reads.replace("archive 3", "archive 2"),
+    raw,
+  ]) {
+    writeFileSync(archive, bad);
+    assert.throws(summarize, /BenchmarkDARecovery\//);
+  }
+  writeFileSync(archive, reads);
+  for (const bad of [
     raw.replace("5000", "4999"),
     raw.replace("10 CPU-us/op", "1 CPU-us/op 1 CPU-us/op"),
     raw.replace("10 CPU-us/op", "0x10 CPU-us/op"),
     raw.replace("10 CPU-us/op", "1 ns/op"),
     raw.replace("10 CPU-us/op", "NaN CPU-us/op"),
     raw.replace("10 CPU-us/op", "-1 CPU-us/op"),
-    raw.replace("2 S3-GET", "1 S3-GET"),
-    raw.replace("131392 S3-B", "131072 S3-B"),
   ]) {
-    writeFileSync(old, bad);
+    writeFileSync(first, bad);
     assert.throws(summarize, /BenchmarkDARecovery\//);
   }
+  for (const end of ["", "FAIL", "FAIL\nPASS", "PASS\nPASS"]) {
+    writeFileSync(first, raw.replace("PASS", end));
+    assert.throws(summarize, /old-1.coverage.txt/);
+  }
+  writeFileSync(first, raw);
+  const extra = join(samples, "old-4.coverage.txt");
+  writeFileSync(extra, raw);
+  assert.throws(summarize, /two paths/);
+  rmSync(extra);
+  rmSync(first);
+  assert.throws(summarize, /two paths/);
 });
 
 test("publication accepts only the complete set of matching Prepared and Blob inputs", (t) => {
