@@ -1,0 +1,112 @@
+package dabuilder
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/metisl2/metis/da"
+	"github.com/metisl2/metis/protocol"
+)
+
+func TestBuildNextAfterAcceptedRollback(t *testing.T) {
+	heads, wires, _ := builderHistory(t)
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	dir := t.TempDir()
+	open := func() *da.Archive {
+		a, err := da.OpenArchive(dir, false)
+		check(err)
+		return a
+	}
+	a := open()
+	defer func() { _ = a.Close() }()
+	restart := func() {
+		check(a.Close())
+		a = open()
+	}
+	target := da.SettlementTarget{}
+	load := func(_ context.Context, h uint64) ([]byte, error) { return wires[h], nil }
+	policy := da.CollectionPolicy{Through: 2, MaxWait: time.Minute, Compress: true, ReadInstalled: load}
+	first, err := a.Collect(t.Context(), heads[0], target, v1Schedule, policy, load)
+	check(err)
+	policy.Through = 4
+	stop := errors.New("interrupted before H4")
+	_, err = a.Collect(t.Context(), heads[2], target, v1Schedule, policy, func(ctx context.Context, h uint64) ([]byte, error) {
+		if h == 4 {
+			return nil, stop
+		}
+		return load(ctx, h)
+	})
+	if !errors.Is(err, stop) {
+		t.Fatal("failed to interrupt after H3", err)
+	}
+	restart()
+	deadline, parent, err := a.SealExpiredCollection(t.Context(), v1Schedule)
+	check(err)
+	if deadline.IsZero() || parent != heads[2] {
+		t.Fatal("expected pending H3")
+	}
+
+	// Accepted rolled back to H0. Its first task ends exactly at the
+	// pending parent. Returning it must leave the H3 deadline untouched.
+	var out bytes.Buffer
+	installed := func(h uint64) (protocol.Head, error) { return heads[h], nil }
+	build := func(next bool, through uint64) error {
+		out.Reset()
+		policy.Through = through
+		return buildRange(t.Context(), &out, a, v1Schedule, heads[0], target, policy, installed, next)
+	}
+	emitFirst := func() {
+		check(build(true, 4))
+		var got da.Prepared
+		check(json.Unmarshal(out.Bytes(), &got))
+		if got.ID != first.ID || !got.PreparedAt.Equal(first.PreparedAt) {
+			t.Fatal("expected exactly the original H1-H2")
+		}
+	}
+	emitFirst()
+	d, parent, err := a.SealExpiredCollection(t.Context(), v1Schedule)
+	check(err)
+	page, err := a.List(0)
+	check(err)
+	if parent != heads[2] || !d.Equal(deadline) || len(page.IDs) != 1 {
+		t.Fatal("--next cut or restarted H3", parent.H, d, len(page.IDs))
+	}
+	restart()
+	check(build(false, 4))
+	var second da.Prepared
+	check(json.Unmarshal(out.Bytes(), &second))
+	page, err = a.List(0)
+	check(err)
+	if len(page.IDs) != 2 || page.IDs[0] != first.ID || page.IDs[1] != second.ID {
+		t.Fatal("unexpected frozen tasks", page.IDs)
+	}
+	if second.Manifest.StartHeight != 3 || second.Manifest.EndHeight != 4 || len(first.BlobVersionedHashes)+len(second.BlobVersionedHashes) != 2 {
+		t.Fatal("expected two single-Blob batches H1-H2 and H3-H4")
+	}
+
+	// The second task can be unavailable without blocking the first.
+	installed = func(h uint64) (protocol.Head, error) {
+		if h > 2 {
+			t.Fatalf("--next probed unrelated H%d", h)
+		}
+		return heads[h], nil
+	}
+	emitFirst()
+	if err := build(true, 1); err == nil || !strings.Contains(err.Error(), "exceeds requested end height") || out.Len() != 0 {
+		t.Fatal("returned a frozen batch past --through", err)
+	}
+	policy.MaxWait = 0
+	if err := build(true, 4); err == nil || out.Len() != 0 {
+		t.Fatal("accepted an invalid collection duration", err)
+	}
+}

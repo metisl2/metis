@@ -46,13 +46,13 @@ func Build(ctx context.Context, out io.Writer, db, dir, source, settlement strin
 }
 
 func buildRange(ctx context.Context, out io.Writer, a *da.Archive, schedule protocol.Schedule, anchor protocol.Head, target da.SettlementTarget, policy da.CollectionPolicy, installed func(uint64) (protocol.Head, error), next bool) error {
-	var err error
-	parent := anchor
-	if !next {
-		parent, err = a.ResumeCovered(ctx, anchor, target, schedule, installed, nil)
-		if err != nil {
-			return err
-		}
+	parent, first, err := a.ResumeRange(ctx, anchor, target, schedule, installed, policy, next)
+	if err != nil {
+		return err
+	}
+	encoder := json.NewEncoder(out)
+	if first != nil {
+		return encoder.Encode(first)
 	}
 	for parent.H < policy.Through {
 		p, err := a.Collect(ctx, parent, target, schedule, policy, policy.ReadInstalled)
@@ -63,7 +63,7 @@ func buildRange(ctx context.Context, out io.Writer, a *da.Archive, schedule prot
 		if err != nil {
 			return err
 		}
-		if err = json.NewEncoder(out).Encode(p); err != nil {
+		if err = encoder.Encode(p); err != nil {
 			return err
 		}
 		if next {

@@ -93,6 +93,8 @@ build/metis-da builder run --node "$NODE_ADMIN" --route "$ROUTE" --network "$SOU
 
 Leave this process running. It prints its listener address. The default is `127.0.0.1:8080`. For offline builds, use `metis-da builder build --datadir ... --through ...`, then expose reads through a separate `metis-da archive serve --archive ...` process.
 
+Add `--next` to return only the first Batch after Accepted. If it is already frozen, the command returns its original ID and `PreparedAt` and preserves the deadline of a collection that can follow it. The frozen Batch must fit within `--through`. If Accepted already covers the requested end, both offline modes reconcile any displaced prefix locally and print nothing.
+
 ### Recover a stopped Builder
 
 Check the logged height, BatchID and range against the settlement target, authenticated Accepted anchor and jointly installed history. Keep the archive and its custody records intact.

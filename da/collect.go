@@ -73,12 +73,19 @@ type collection struct {
 
 func recordKey(h uint64) []byte { return binary.BigEndian.AppendUint64([]byte{'r'}, h) }
 
+func (policy CollectionPolicy) validate(parent protocol.Head) error {
+	if policy.Through <= parent.H || policy.MaxWait <= 0 {
+		return errors.New("invalid collection range or duration")
+	}
+	return nil
+}
+
 // Collect receives only jointly installed records. load must honor context cancellation;
 // when caught up it may wait for the next commit until the collection deadline.
 // through provides an explicit operational sealing boundary.
 func (a *Archive) Collect(ctx context.Context, parent protocol.Head, target SettlementTarget, schedule protocol.Schedule, policy CollectionPolicy, load func(context.Context, uint64) ([]byte, error)) (Prepared, error) {
-	if policy.Through <= parent.H || policy.MaxWait <= 0 {
-		return Prepared{}, errors.New("invalid collection range or duration")
+	if err := policy.validate(parent); err != nil {
+		return Prepared{}, err
 	}
 	a.writer.Lock()
 	defer a.writer.Unlock()
@@ -93,13 +100,10 @@ func (a *Archive) Collect(ctx context.Context, parent protocol.Head, target Sett
 		return a.collectActive(ctx, active, schedule, policy, load)
 	}
 	if p, ok, err := a.reusable(ctx, parent, taskSlot(parent.H+1, target), math.MaxUint64, schedule, load); err != nil || ok {
-		if err == nil && p.Manifest.EndHeight > policy.Through {
-			return Prepared{}, fmt.Errorf("frozen batch ends at %d, exceeds requested end height %d", p.Manifest.EndHeight, policy.Through)
+		if err != nil {
+			return p, err
 		}
-		if err == nil {
-			err = a.selectPreparedTask(p, target, true)
-		}
-		return p, err
+		return a.reuseSelected(p, target, policy.Through)
 	}
 	if policy.ReadInstalled != nil {
 		p, ok, err := a.reusable(ctx, parent, slotKey(parent.H+1), policy.Through, schedule, policy.ReadInstalled)
@@ -116,6 +120,14 @@ func (a *Archive) Collect(ctx context.Context, parent protocol.Head, target Sett
 		}
 	}
 	return a.collectActive(ctx, active, schedule, policy, load)
+}
+
+// Returning an existing task for publication renews this target's custody.
+func (a *Archive) reuseSelected(p Prepared, target SettlementTarget, through uint64) (Prepared, error) {
+	if p.Manifest.EndHeight > through {
+		return Prepared{}, fmt.Errorf("frozen batch ends at %d, exceeds requested end height %d", p.Manifest.EndHeight, through)
+	}
+	return p, a.selectPreparedTask(p, target, true)
 }
 
 func (a *Archive) resumeCollection(ctx context.Context, parent protocol.Head, target SettlementTarget, schedule protocol.Schedule, policy CollectionPolicy) (collection, error) {

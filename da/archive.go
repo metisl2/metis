@@ -761,15 +761,43 @@ func (a *Archive) rejectDuplicate(p Prepared, reason error) error {
 		p.ID, p.Manifest.StartHeight, p.Manifest.EndHeight, reason)
 }
 
+type coveredWalk struct {
+	through uint64
+	visit   func(Prepared, protocol.Head)
+	first   *Prepared // If set, reclaim and return just the first selected task.
+}
+
 // CoveredHead walks only the selected contiguous frozen tasks. The caller supplies
 // the authenticated settlement anchor and local jointly installed source heads.
 func (a *Archive) CoveredHead(anchor protocol.Head, target SettlementTarget, schedule protocol.Schedule, installed func(uint64) (protocol.Head, error)) (protocol.Head, error) {
-	return a.walkCovered(context.Background(), anchor, target, schedule, installed, collection{}, nil)
+	return a.walkCovered(context.Background(), anchor, target, schedule, installed, collection{}, coveredWalk{through: math.MaxUint64})
 }
 
 // ResumeCovered advances a builder cursor, sealing displaced durable input
 // locally before any blocking tail probe. CoveredHead remains read-only.
 func (a *Archive) ResumeCovered(ctx context.Context, anchor protocol.Head, target SettlementTarget, schedule protocol.Schedule, installed func(uint64) (protocol.Head, error), visit func(Prepared, protocol.Head)) (protocol.Head, error) {
+	return a.resumeCovered(ctx, anchor, target, schedule, installed, coveredWalk{through: math.MaxUint64, visit: visit})
+}
+
+// ResumeRange restores an offline build cursor. In next mode return the
+// first verified task for publication instead of walking past it. If no
+// task covers the cursor, the caller collects from the returned parent.
+func (a *Archive) ResumeRange(ctx context.Context, anchor protocol.Head, target SettlementTarget, schedule protocol.Schedule, installed func(uint64) (protocol.Head, error), policy CollectionPolicy, next bool) (protocol.Head, *Prepared, error) {
+	walk := coveredWalk{through: policy.Through}
+	if next && anchor.H < policy.Through {
+		if err := policy.validate(anchor); err != nil {
+			return anchor, nil, err
+		}
+		walk.first = new(Prepared)
+	}
+	parent, err := a.resumeCovered(ctx, anchor, target, schedule, installed, walk)
+	if err != nil || parent == anchor {
+		return parent, nil, err
+	}
+	return parent, walk.first, nil
+}
+
+func (a *Archive) resumeCovered(ctx context.Context, anchor protocol.Head, target SettlementTarget, schedule protocol.Schedule, installed func(uint64) (protocol.Head, error), walk coveredWalk) (protocol.Head, error) {
 	a.writer.Lock()
 	defer a.writer.Unlock()
 	if a.handoffErr != nil {
@@ -779,10 +807,10 @@ func (a *Archive) ResumeCovered(ctx context.Context, anchor protocol.Head, targe
 	if err != nil {
 		return anchor, err
 	}
-	return a.walkCovered(ctx, anchor, target, schedule, installed, pending, visit)
+	return a.walkCovered(ctx, anchor, target, schedule, installed, pending, walk)
 }
 
-func (a *Archive) walkCovered(ctx context.Context, anchor protocol.Head, target SettlementTarget, schedule protocol.Schedule, installed func(uint64) (protocol.Head, error), pending collection, visit func(Prepared, protocol.Head)) (protocol.Head, error) {
+func (a *Archive) walkCovered(ctx context.Context, anchor protocol.Head, target SettlementTarget, schedule protocol.Schedule, installed func(uint64) (protocol.Head, error), pending collection, walk coveredWalk) (protocol.Head, error) {
 	local, err := installed(anchor.H)
 	if err != nil {
 		return anchor, err
@@ -803,6 +831,10 @@ func (a *Archive) walkCovered(ctx context.Context, anchor protocol.Head, target 
 				return anchor, err
 			}
 		}
+		// A fully covered request still reconciles the authenticated anchor.
+		if anchor.H >= walk.through {
+			return anchor, nil
+		}
 		p, ok, err := a.selected(anchor, taskSlot(anchor.H+1, target))
 		if err != nil || !ok {
 			return anchor, err
@@ -814,25 +846,41 @@ func (a *Archive) walkCovered(ctx context.Context, anchor protocol.Head, target 
 				return anchor, err
 			}
 		}
-		next, err := installed(p.Manifest.EndHeight)
-		if err != nil {
+		next, ok, err := a.coveredTail(p, schedule, installed)
+		if err != nil || !ok {
 			return anchor, err
 		}
-		if next.H != p.Manifest.EndHeight || next.BlockID != p.Manifest.LastBlockID {
-			return anchor, nil
-		}
-		if err = a.verifyFrozen(p, schedule); err != nil {
-			if errors.Is(err, errUnusableArtifact) {
-				return anchor, nil
+		if walk.first != nil {
+			*walk.first, err = a.reuseSelected(p, target, walk.through)
+			if err != nil {
+				return anchor, err
 			}
-			return anchor, err
+			// Reconcile the verified tail with the pending parent, but
+			// never look up a second task for a single-batch request.
+			walk.through = next.H
 		}
-		if visit != nil {
-			visit(p, next)
+		if walk.visit != nil {
+			walk.visit(p, next)
 		}
 		anchor = next
 	}
 	return anchor, errors.New("height exhausted")
+}
+
+// A changed tail or a repairable artifact ends coverage at the current
+// cursor. Propagate source errors and permanent witness retirement.
+func (a *Archive) coveredTail(p Prepared, schedule protocol.Schedule, installed func(uint64) (protocol.Head, error)) (protocol.Head, bool, error) {
+	next, err := installed(p.Manifest.EndHeight)
+	if err != nil || next.H != p.Manifest.EndHeight || next.BlockID != p.Manifest.LastBlockID {
+		return protocol.Head{}, false, err
+	}
+	if err := a.verifyFrozen(p, schedule); err != nil {
+		if errors.Is(err, errUnusableArtifact) {
+			return protocol.Head{}, false, nil
+		}
+		return protocol.Head{}, false, err
+	}
+	return next, true, nil
 }
 
 // Permanent retirement cannot be repaired by fetching the source again.

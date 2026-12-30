@@ -2584,8 +2584,25 @@ func TestPreparedSignatureRetirement(t *testing.T) {
 	if _, err := a.PreparedInput(first.ID, 1, SignatureInput); err != nil {
 		t.Fatal("other target lost witness", err)
 	}
+	// Returning the same task via --next must renew this target's claim
+	// while the second owner still keeps the witness available.
+	local := func(h uint64) (protocol.Head, error) { return heads[h], nil }
+	policy := CollectionPolicy{Through: 2, MaxWait: time.Minute}
+	_, next, err := a.ResumeRange(t.Context(), heads[0], target, v1Schedule, local, policy, true)
+	if err != nil || next == nil || next.ID != first.ID {
+		t.Fatal("resume shared task", err)
+	}
 	if err := release(first, second); err != nil {
 		t.Fatal(err)
+	}
+	if _, err := a.PreparedInput(first.ID, 1, SignatureInput); err != nil {
+		t.Fatal("resumed target lost custody", err)
+	}
+	if err := release(first, target); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := a.ResumeRange(t.Context(), heads[0], target, v1Schedule, local, policy, true); !errors.Is(err, ErrPreparedInputReleased) {
+		t.Fatal("returned permanently retired task", err)
 	}
 	if _, err := a.PreparedInput(first.ID, 1, SignatureInput); !errors.Is(err, ErrPreparedInputReleased) {
 		t.Fatal("completed Batch still serves witness", err)

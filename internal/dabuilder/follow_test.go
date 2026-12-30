@@ -32,31 +32,53 @@ import (
 	"github.com/metisl2/metis/protocol"
 )
 
-func TestBuilderDisplacedPrefix(t *testing.T) {
+func builderHistory(t *testing.T) (map[uint64]protocol.Head, map[uint64][]byte, common.Hash) {
+	t.Helper()
 	t.Chdir("../..")
+	ext := t.TempDir()
+	testarchive.Extract(t, "spec/testvectors/consensus-history.tar.gz", ext)
+	heads := map[uint64]protocol.Head{}
+	wires := map[uint64][]byte{}
+	var net common.Hash
+	for i := uint64(1); i <= 5; i++ {
+		raw, err := os.ReadFile(filepath.Join(ext, fmt.Sprintf("%d.ssz", i)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		r, err := protocol.DecodeRecord(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		heads[i-1] = r.BuildContext().Parent
+		wires[i] = raw
+		net = r.Header.NetworkInstanceID
+	}
+	return heads, wires, net
+}
+
+func TestBuilderDisplacedPrefix(t *testing.T) {
 	check := func(t *testing.T, err error) {
 		t.Helper()
 		if err != nil {
 			t.Fatal(err)
 		}
 	}
-	ext := t.TempDir()
-	testarchive.Extract(t, "spec/testvectors/consensus-history.tar.gz", ext)
-	heads := map[uint64]protocol.Head{}
-	wires := map[uint64][]byte{}
-	var net common.Hash
-	for i := uint64(1); i <= 4; i++ {
-		raw, err := os.ReadFile(filepath.Join(ext, fmt.Sprintf("%d.ssz", i)))
-		check(t, err)
-		r, err := protocol.DecodeRecord(raw)
-		check(t, err)
-		heads[i-1] = r.BuildContext().Parent
-		wires[i] = raw
-		net = r.Header.NetworkInstanceID
-	}
+	heads, wires, net := builderHistory(t)
 	target := da.SettlementTarget{Instance: common.Hash{4}}
-	for _, mode := range []string{"online", "offline"} {
-		t.Run(mode, func(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		through uint64
+		next    bool
+	}{
+		{"online", 3, false},
+		{"offline", 3, false},
+		{"next", 3, true},
+		{"offline before Accepted", 1, false},
+		{"offline at Accepted", 2, false},
+		{"next before Accepted", 1, true},
+		{"next at Accepted", 2, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
 			a, err := da.OpenArchive(dir, false)
 			check(t, err)
@@ -109,7 +131,7 @@ func TestBuilderDisplacedPrefix(t *testing.T) {
 				}
 				return heads[h], nil
 			}
-			if mode == "online" {
+			if tc.name == "online" {
 				start := preparedapi.Start(net, target, preparedapi.Project(common.Hash{1}, heads[2]))
 				b := buildCursor{
 					archive: a, live: preparedapi.NewLive(a), schedule: v1Schedule,
@@ -123,15 +145,22 @@ func TestBuilderDisplacedPrefix(t *testing.T) {
 				}
 			} else {
 				var out bytes.Buffer
-				check(t, buildRange(t.Context(), &out, a, v1Schedule, heads[2], target, policy, installed, false))
-				if out.Len() != 0 {
+				policy.Through = tc.through
+				check(t, buildRange(t.Context(), &out, a, v1Schedule, heads[2], target, policy, installed, tc.next))
+				if tc.next && tc.through > 2 {
+					var got da.Prepared
+					check(t, json.Unmarshal(out.Bytes(), &got))
+					if got.ID != frozen.ID || !got.PreparedAt.Equal(frozen.PreparedAt) {
+						t.Fatal("did not return the original H3 task")
+					}
+				} else if out.Len() != 0 {
 					t.Fatal("rebuilt an already frozen task")
 				}
 			}
 			d, _, err := a.SealExpiredCollection(t.Context(), v1Schedule)
 			check(t, err)
-			if !probed || !d.IsZero() {
-				t.Fatal("expected H1 sealed before checking H3", probed, d)
+			if !d.IsZero() || probed != (tc.through > 2) {
+				t.Fatal("expected H1 sealed and H3 probed only when requested", probed, d)
 			}
 			page, err := a.List(0)
 			check(t, err)
