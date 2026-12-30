@@ -420,6 +420,33 @@ cargo test --locked -p metis-protocol --test signature_batch --test state_shards
 
 To refresh after a reviewed archive change, set `METIS_REPLAY_PROOF_INPUTS` to a new empty directory for `go test -count=1 ./prover -run '^TestReplayProofInputs$'`. Inspect both `proof-inputs-*.json` against the corresponding archive. Check each ordered member, the H39 intermediate state, facts, journals, dependencies and the distinction between accepted and synthetic public values. Copy only reviewed indices into `spec/testvectors/da/`, clear the variable and repeat the checks above. A production run additionally requires the [complete delivery and external checks](guides/da-settlement.md#checking-a-proof-delivery).
 
+#### Measure Codec 1
+
+Use Python 3.10 or later with assertions enabled, `/usr/bin/time`, identical toolchains and each checkout’s locked dependencies. The [driver](../tools/da/benchcodec/run.py) compiles temporary tests in each tree and removes their sources after compilation. Use clean trees, a fresh output directory and the same baseline signed histories for both implementations. Reserve both trees for the measurement. Run one implementation at a time and keep unrelated work off the measurement host for timing comparisons.
+
+```sh
+set -eu
+mkdir -p build
+git clone --local --no-hardlinks --no-checkout . build/codec-old
+git -C build/codec-old checkout --detach 65d4c4a6271bba454c93b4739f009c6b7a4b5548
+make -C build/codec-old bootstrap-contracts contracts-build
+make contracts-build
+python3 tools/da/benchcodec/run.py build/codec-old . build/codec-run
+python3 tools/da/benchcodec/report.py build/codec-run > build/codec.csv
+python3 tools/da/benchcodec/check_report.py build/codec-run
+for tree in build/codec-old .; do
+  (
+    cd "$tree"
+    go test -run '^$' -bench '^(BenchmarkReplayDictionary|BenchmarkPreparedHistory)$' -benchmem -count=5 ./da
+    bash tools/da/indexed-backlog.sh
+  )
+done
+```
+
+Read [the measurements](plans/m5.md#compact-record-measurements) and [per-Batch CSV](plans/m5-codec.csv) alongside the fresh output. The driver runs Go, Rust release and separate instrumented tests in baseline and candidate order. Each `*.semantic` includes signed bytes, canonical SSZ, RecordHash, BlockID, statements and ordered roots. For each range the opposite Go binary exports `*.signed` and computes `*.source` with fresh initial commitments for that range. The Rust `check_source_folds` test decodes the signed inputs, compares canonical SSZ and checks all three intermediate values at every height outside the timed loops. The report checks every Replay, Auth and BlockID step against `*.fold` and compares dictionaries for common layouts. The negative checks change intermediate steps while keeping the terminal Manifest intact. They must fail at H1 even for a changed NONE partition. Check `heights.csv` for delivered, wire and canonical lengths per height.
+
+In the CSV, `segments` lists `count:codec:q:e` in order. `tx` counts six-position sends rounded up per Batch. `groups` counts occupied 127-byte groups and `tail` sums unused payload bytes. Times are in nanoseconds. Go `bytes` and `allocs` include archive reads for the Builder. `heapInUse` samples the heap after construction and reads. Check `go.log` and `rust.log` for peak process resident memory. Inspect `calls.out` against the corresponding checkout’s source lines. The separate `idle.out` check requires five appends and one seal across ten empty probes.
+
 ### Publication gas comparison
 
 Use a checkout that includes the individual-leaf baseline A at `85ea9050772c55380c3045caeab86d2e68bde9d1`, the current contracts and their installed dependencies. Use Foundry 1.10.1 with solc 0.8.39, Go and Python 3. From the repository root run the following commands.
