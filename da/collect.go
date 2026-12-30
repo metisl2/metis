@@ -29,6 +29,8 @@ type CollectionPolicy struct {
 	InstalledHead func(context.Context, uint64) (protocol.Head, error)
 	// WatchTail arms a wake-up only for a complete local candidate.
 	WatchTail func(uint64)
+	// CheckCapacity runs after preflight and before advancing the encoder.
+	CheckCapacity func(ctx context.Context, first bool) error
 	// ReadInstalled probes a reusable batch tail without waiting for future records.
 	// A nil record with no error means the height is unavailable.
 	ReadInstalled func(context.Context, uint64) ([]byte, error)
@@ -502,8 +504,27 @@ func (batch *batchStream) collect(ctx context.Context, a *Archive, active *colle
 		}
 		// Preflight may outlast the read deadline. Check before appending
 		// to the encoder, but always replay the entire durable prefix.
-		if !recorded && active.expired() {
-			break
+		if !recorded {
+			if active.expired() {
+				break
+			}
+			if policy.CheckCapacity != nil {
+				check, cancel := ctx, func() {}
+				if !active.First.IsZero() {
+					check, cancel = context.WithDeadline(ctx, active.Deadline)
+				}
+				err = policy.CheckCapacity(check, active.First.IsZero())
+				cancel()
+				if ctx.Err() != nil {
+					return context.Cause(ctx)
+				}
+				if active.expired() && (err == nil || errors.Is(err, context.DeadlineExceeded)) {
+					break
+				}
+				if err != nil {
+					return err
+				}
+			}
 		}
 		full, err := batch.commit(encoded, active.Compress)
 		if err != nil {

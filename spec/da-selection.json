@@ -4,6 +4,11 @@
     "installedHeader": "?form=header",
     "status": {"404": "future height", "503": "temporarily unavailable", "410": "signed material durably retired"}
   },
+  "admission": {
+    "backlog": "first record",
+    "disk": "known free bytes above watermark before each new record",
+    "deadline": "persisted first admission plus MaxCollectDuration, including source and disk waits"
+  },
   "reuse": {
     "key": ["startHeight", "endHeight descending", "BatchID ascending"],
     "requires": ["same complete parent", "within through", "installed tail", "all durable replay inputs", "frozen pins"],
