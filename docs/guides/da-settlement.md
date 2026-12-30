@@ -93,7 +93,9 @@ build/metis-da builder run --node "$NODE_ADMIN" --route "$ROUTE" --network "$SOU
 
 Leave this process running. It prints its listener address. The default is `127.0.0.1:8080`. For offline builds, use `metis-da builder build --datadir ... --through ...`, then expose reads through a separate `metis-da archive serve --archive ...` process.
 
-Add `--next` to return only the first Batch after Accepted. If it is already frozen, the command returns its original ID and `PreparedAt` and preserves the deadline of a collection that can follow it. The frozen Batch must fit within `--through`. If Accepted already covers the requested end, both offline modes reconcile any displaced prefix locally and print nothing.
+Add `--next` to return only the first Batch after Accepted. The frozen Batch must fit within `--through`. If Accepted already covers the requested end, both offline modes reconcile any displaced prefix locally and print nothing.
+
+After a rollback, `--next` preserves the deadline of a collection that follows a frozen Batch only when the Builder can verify and reuse that Batch without repair. For example, if H1–H2 is frozen and a Blob is missing, the Builder seals the pending H3 locally before repairing H1–H2. H4 then starts a separate Batch, which can increase the Blob count. Both direct reuse and successful repair preserve the original BatchID, `PreparedAt` and Blob bytes of H1–H2.
 
 ### Recover a stopped Builder
 
