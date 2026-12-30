@@ -2,13 +2,17 @@ package replay
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/ethereum/go-ethereum/crypto/kzg4844"
 
 	"github.com/metisl2/metis/da"
 	"github.com/metisl2/metis/genesis"
@@ -53,15 +57,75 @@ func TestSignedModesPersistence(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	batch := t.TempDir()
-	data, err := json.Marshal(m)
-	if err != nil {
-		t.Fatal(err)
+	writeBatch := func(t *testing.T, m da.BatchManifest, blobs []kzg4844.Blob) string {
+		t.Helper()
+		dir := t.TempDir()
+		data, err := json.Marshal(m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "manifest.json"), data, 0600); err != nil {
+			t.Fatal(err)
+		}
+		for i := range blobs {
+			if err := os.WriteFile(filepath.Join(dir, fmt.Sprintf("%d.blob", i)), blobs[i][:], 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return dir
 	}
-	write(filepath.Join(batch, "manifest.json"), data)
-	for i, blob := range blobs {
-		write(filepath.Join(batch, fmt.Sprintf("%d.blob", i)), blob[:])
-	}
+	batch := writeBatch(t, m, blobs)
+	t.Run("final segment over budget", func(t *testing.T) {
+		dir := t.TempDir()
+		stage, err := newReplayWorkspace(t.Context(), dir, img, false, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		before := stage.node.Head()
+		if err := errors.Join(stage.publish(t.Context()), stage.close()); err != nil {
+			t.Fatal(err)
+		}
+
+		// BuildBatch emits one NONE segment per height. Leave the first four
+		// intact and rebind the Blob so the last declaration reaches preflight.
+		stream, err := da.Unpack(blobs, int(m.EncodedLength))
+		if err != nil {
+			t.Fatal(err)
+		}
+		le := binary.LittleEndian
+		offset := 4
+		for range len(raw) - 1 {
+			offset += 22 + int(le.Uint64(stream[offset+14:]))
+		}
+		le.PutUint64(stream[offset+6:], da.MaxSegmentBytes+1)
+		bad, err := da.Pack(stream)
+		if err != nil {
+			t.Fatal(err)
+		}
+		hashes, err := da.BlobHashes(bad)
+		if err != nil {
+			t.Fatal(err)
+		}
+		changed := m
+		changed.BlobHashesRoot = da.BlobHashRoot(hashes)
+		invalid := writeBatch(t, changed, bad)
+		var cursor bytes.Buffer
+		err = SignedBatch(t.Context(), &cursor, img, dir, "", input, invalid, true)
+		if !errors.Is(err, ErrCandidate) || !strings.Contains(err.Error(), "segment exceeds extent or resource limit") || cursor.Len() != 0 {
+			t.Fatalf("over-budget segment returned cursor %q: %v", cursor.Bytes(), err)
+		}
+		n, err := node.OpenNode(dir, img)
+		if err != nil {
+			t.Fatal(err)
+		}
+		after := n.Head()
+		if err := n.Close(); err != nil || before.H != 0 || after != before {
+			t.Fatalf("failed Batch changed installed Head from H%d to H%d: %v", before.H, after.H, err)
+		}
+		if err := SignedBatch(t.Context(), io.Discard, img, dir, "", input, batch, true); err != nil {
+			t.Fatal("original batch did not resume", err)
+		}
+	})
 	direct, atomic := t.TempDir(), t.TempDir()
 	witness := filepath.Join(input, "2.witness.rlp")
 	witnessBytes := read(witness)

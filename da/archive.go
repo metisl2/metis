@@ -46,7 +46,9 @@ func (t SettlementTarget) Key() string {
 
 type pendingFreeze struct {
 	Prepared
-	Target SettlementTarget
+	Target        SettlementTarget
+	KeepSelection bool
+	Compress      bool
 }
 
 type Prepared struct {
@@ -200,7 +202,7 @@ func (a *Archive) pinnedWitness(batch common.Hash, kind ProverInputKind, r *prep
 	}
 	switch kind {
 	case SignatureInput:
-		if !matchesSidecar(data, r.hash, r.SignatureCount()) {
+		if !matchesSidecar(data, r.hash, &r.ReplayRecord) {
 			return nil, errUnusableArtifact
 		}
 	case SignerKeysInput:
@@ -222,9 +224,14 @@ func (a *Archive) pinnedWitness(batch common.Hash, kind ProverInputKind, r *prep
 	return data, nil
 }
 
-func matchesSidecar(data []byte, hash common.Hash, count int) bool {
+func matchesSidecar(data []byte, hash common.Hash, r *protocol.ReplayRecord) bool {
 	var s protocol.SignatureSidecar
-	return protocol.UnmarshalSSZ(&s, data) == nil && s.RecordHash == hash && len(s.Signatures) == count
+	if protocol.UnmarshalSSZ(&s, data) != nil || s.RecordHash != hash || len(s.Signatures) != r.SignatureCount() {
+		return false
+	}
+	// Authentication is the verifier's job. Custody requires every witness.
+	_, err := r.CheckKeyRevealWitnessCount(len(s.KeyRevealWitnesses))
+	return err == nil
 }
 
 func (a *Archive) pinnedInput(batch common.Hash, height uint64, kind ProverInputKind) ([]byte, error) {
@@ -294,11 +301,12 @@ func (a *Archive) stageProverInputs(tx ethdb.Batch, batch common.Hash, height ui
 	if err != nil {
 		return err
 	}
+	source := preparedReplay{ReplayRecord: replay, raw: raw, hash: hash}
 	for _, input := range []struct {
 		kind ProverInputKind
 		data []byte
 	}{{ReplayInput, raw}, {SignatureInput, sidecar}, {SignerKeysInput, keys}} {
-		if err := a.pinInput(tx, proverInputRef(batch, height, input.kind), input.kind, input.data, previouslyFrozen); err != nil {
+		if err := a.pinInput(tx, proverInputRef(batch, height, input.kind), &source, input.kind, input.data, previouslyFrozen); err != nil {
 			return err
 		}
 	}
@@ -307,7 +315,7 @@ func (a *Archive) stageProverInputs(tx ethdb.Batch, batch common.Hash, height ui
 
 // Preserve a prior signature for the same record even if the source signed
 // it again. Missing objects still require the exact original preimage.
-func (a *Archive) pinInput(tx ethdb.Batch, pin []byte, kind ProverInputKind, data []byte, previouslyFrozen bool) error {
+func (a *Archive) pinInput(tx ethdb.Batch, pin []byte, source *preparedReplay, kind ProverInputKind, data []byte, previouslyFrozen bool) error {
 	id := crypto.Keccak256Hash([]byte{byte(kind)}, data)
 	ref, err := a.readInputKey(pin)
 	switch {
@@ -321,8 +329,7 @@ func (a *Archive) pinInput(tx ethdb.Batch, pin []byte, kind ProverInputKind, dat
 			if pinned == id {
 				return nil
 			}
-			var sidecar protocol.SignatureSidecar
-			if kind == SignatureInput && protocol.UnmarshalSSZ(&sidecar, data) == nil && matchesSidecar(original, sidecar.RecordHash, len(sidecar.Signatures)) {
+			if kind == SignatureInput && matchesSidecar(original, source.hash, &source.ReplayRecord) {
 				return nil
 			}
 			return errUnusableArtifact
@@ -546,14 +553,18 @@ func (a *Archive) freeze(ctx context.Context, active collection, finalizing time
 	if records[0].BuildContext().Parent != parent {
 		return Prepared{}, errUnusableArtifact
 	}
+	intent := pendingFreeze{Prepared: p, Target: active.Target, KeepSelection: active.keepSelection, Compress: active.Compress}
 	previouslyFrozen, err := a.checkFreeze(id, parent)
+	if err == nil && previouslyFrozen {
+		// Equal bytes can result from different preferences when NONE wins.
+		intent.Compress, err = a.repairCompression(id)
+	}
 	if err != nil {
 		if errors.Is(err, ErrPreparedInputReleased) || errors.Is(err, errUnusableArtifact) {
 			return Prepared{}, a.rejectDuplicate(err)
 		}
 		return Prepared{}, err
 	}
-	intent := pendingFreeze{p, active.Target}
 	b, err := json.Marshal(intent)
 	if err != nil {
 		return Prepared{}, err
@@ -595,9 +606,16 @@ func (a *Archive) freeze(ctx context.Context, active collection, finalizing time
 
 // Verify what actually survived the sync. The live writer already authenticated
 // the packed bytes. After restart only the Manifest's ordered KZG hashes remain.
-func (a *Archive) checkStoredFreeze(p Prepared, original []kzg4844.Blob) error {
+func (a *Archive) checkStoredFreeze(p Prepared, original []kzg4844.Blob, compress bool) error {
 	if err := p.checkCarrier(); err != nil {
 		return err
+	}
+	stored, err := a.repairCompression(p.ID)
+	if err != nil {
+		return fmt.Errorf("prepared compression preference: %w", err)
+	}
+	if stored != compress {
+		return fmt.Errorf("%w: changed compression preference", errUnusableArtifact)
 	}
 	for i, expected := range p.BlobVersionedHashes {
 		blob, err := a.readBlob(p.ID, uint32(i))
@@ -622,7 +640,7 @@ func (a *Archive) publishPrepared(intent pendingFreeze, original []kzg4844.Blob)
 	// a writable reopen may let another collection consume its prefix.
 	defer func() { a.handoffErr = err }()
 	p := intent.Prepared
-	if err := a.checkStoredFreeze(p, original); err != nil {
+	if err := a.checkStoredFreeze(p, original, intent.Compress); err != nil {
 		return Prepared{}, err
 	}
 	key := objectKey('m', p.ID)
@@ -661,8 +679,13 @@ func (a *Archive) publishPrepared(intent pendingFreeze, original []kzg4844.Blob)
 	if err = tx.Put(slotKey(p.Manifest.StartHeight), p.ID[:]); err != nil {
 		return Prepared{}, err
 	}
-	if err = a.retainTask(tx, p, intent.Target, found); err != nil {
+	if err = a.retainInputs(tx, p, intent.Target, found); err != nil {
 		return Prepared{}, err
+	}
+	if !intent.KeepSelection {
+		if err = tx.Put(taskSlot(p.Manifest.StartHeight, intent.Target), p.ID[:]); err != nil {
+			return Prepared{}, err
+		}
 	}
 	if err = clearCollection(tx); err != nil {
 		return Prepared{}, err
@@ -878,7 +901,7 @@ func (a *Archive) repair(ctx context.Context, p Prepared, schedule protocol.Sche
 		a.handoffErr = a.db.SyncKeyValue()
 	}
 	if a.handoffErr == nil {
-		a.handoffErr = a.checkStoredFreeze(p, blobs)
+		a.handoffErr = a.checkStoredFreeze(p, blobs, compress)
 	}
 	return a.handoffErr
 }

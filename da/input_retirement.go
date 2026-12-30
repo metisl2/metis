@@ -75,7 +75,10 @@ func (a *Archive) selectPreparedTask(p Prepared, target SettlementTarget, select
 	}
 	tx := a.db.NewBatch()
 	defer tx.Close()
-	if err := a.retainTask(tx, p, target, true); err != nil {
+	if err := a.retainInputs(tx, p, target, true); err != nil {
+		return err
+	}
+	if err := tx.Put(taskSlot(p.Manifest.StartHeight, target), p.ID[:]); err != nil {
 		return err
 	}
 	if a.handoffErr = tx.Write(); a.handoffErr != nil {
@@ -85,7 +88,7 @@ func (a *Archive) selectPreparedTask(p Prepared, target SettlementTarget, select
 	return a.handoffErr
 }
 
-func (a *Archive) retainTask(tx ethdb.Batch, p Prepared, target SettlementTarget, existing bool) error {
+func (a *Archive) retainInputs(tx ethdb.Batch, p Prepared, target SettlementTarget, existing bool) error {
 	prefix := objectKey(inputOwnerPrefix, p.ID)
 	if existing {
 		owners, err := a.inputOwners(p)
@@ -103,10 +106,7 @@ func (a *Archive) retainTask(tx ethdb.Batch, p Prepared, target SettlementTarget
 	if err := tx.Put(append(prefix, target.Key()...), nil); err != nil {
 		return err
 	}
-	if err := a.checkWitnessOpen(p.ID); err != nil {
-		return err
-	}
-	return tx.Put(taskSlot(p.Manifest.StartHeight, target), p.ID[:])
+	return a.checkWitnessOpen(p.ID)
 }
 
 // ReleasePreparedSignatures closes the caller's task on the supplied finalized
@@ -226,7 +226,7 @@ func (a *Archive) matchedWitnessObjects(ctx context.Context, p Prepared, install
 			return nil, err
 		}
 		hash, err := protocol.ReplayRecordHash(h, raw)
-		if err != nil || !matchesSidecar(sidecar, hash, r.SignatureCount()) {
+		if err != nil || !matchesSidecar(sidecar, hash, &r) {
 			return nil, errUnusableArtifact
 		}
 		sum = appendReplayHash(sum, hash)

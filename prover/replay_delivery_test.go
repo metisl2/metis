@@ -289,38 +289,34 @@ func (idx *deliveryIndex) rebuild(t *testing.T, dir string, counts []int) {
 	if err := altered.CheckSettlement(route, accepted.RegisteredHistoryVersion, v1Schedule, batches, changed, children, witness); err == nil || err.Error() != "settlement post-anchor differs from final State proof" {
 		t.Fatal("wrong final state accepted or rejected at wrong boundary", err)
 	}
-	if err := aggregate.CheckSettlement(route, accepted.RegisteredHistoryVersion, v1Schedule, batches, journal[:len(journal)-1], children, witness); err == nil {
-		t.Fatal("truncated public values")
+	if err := aggregate.CheckSettlement(route, accepted.RegisteredHistoryVersion, v1Schedule, batches, journal[:len(journal)-1], children, witness); err == nil || err.Error() != "incomplete settlement aggregation" {
+		t.Fatal("truncated public values must fail the aggregation length check", err)
 	}
 	if len(counts) > 1 {
-		bad := *idx
-		bad.Batches = idx.Batches[:1]
-		if bad.checkJournals(accepted.Batches) == nil {
-			t.Fatal("missing journal")
-		}
-		bad.Batches = slices.Clone(idx.Batches)
-		bad.Batches[1] = bad.Batches[0]
-		if bad.checkJournals(accepted.Batches) == nil {
-			t.Fatal("duplicate journal")
-		}
-		bad.Batches = []deliveryBatch{idx.Batches[1], idx.Batches[0]}
-		if bad.checkJournals(accepted.Batches) == nil {
-			t.Fatal("out of order")
-		}
-		// Also keep the list of physical identities intact and replace only
-		// the independently supplied signature journals.
-		bad.Batches = slices.Clone(idx.Batches)
-		bad.Batches[1].Journal = nil
-		if bad.checkJournals(accepted.Batches) == nil {
-			t.Fatal("absent signature journal")
-		}
-		bad.Batches[1].Journal = idx.Batches[0].Journal
-		if bad.checkJournals(accepted.Batches) == nil {
-			t.Fatal("reused signature journal")
-		}
-		bad.Batches[0].Journal = idx.Batches[1].Journal
-		if bad.checkJournals(accepted.Batches) == nil {
-			t.Fatal("swapped signature journals")
+		for _, tc := range []struct {
+			name, want string
+			change     func(*deliveryIndex)
+		}{
+			{"missing member", "incomplete delivery", func(d *deliveryIndex) { d.Batches = d.Batches[:1] }},
+			{"duplicate member", "unexpected member 1", func(d *deliveryIndex) { d.Batches[1] = d.Batches[0] }},
+			{"out of order", "unexpected member 0", func(d *deliveryIndex) {
+				d.Batches[0], d.Batches[1] = d.Batches[1], d.Batches[0]
+			}},
+			// Keep every physical Batch in order and change only the journals.
+			{"absent signature journal", "wrong journal 1", func(d *deliveryIndex) { d.Batches[1].Journal = nil }},
+			{"reused signature journal", "wrong journal 1", func(d *deliveryIndex) { d.Batches[1].Journal = d.Batches[0].Journal }},
+			{"swapped signature journals", "wrong journal 0", func(d *deliveryIndex) {
+				d.Batches[0].Journal, d.Batches[1].Journal = d.Batches[1].Journal, d.Batches[0].Journal
+			}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				bad := *idx
+				bad.Batches = slices.Clone(idx.Batches)
+				tc.change(&bad)
+				if err := bad.checkJournals(accepted.Batches); err == nil || err.Error() != tc.want {
+					t.Fatalf("want %q, got %v", tc.want, err)
+				}
+			})
 		}
 	}
 }

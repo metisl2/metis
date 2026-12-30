@@ -126,8 +126,8 @@ func TestProvenReplayExpandedBudget(t *testing.T) {
 				if err != nil || len(got) != heights || got[heights-1].Header.Height != uint64(heights) {
 					t.Fatalf("exact expanded budget: %v", err)
 				}
-			} else if err == nil || err.Error() != "batch expanded byte budget exceeded" {
-				t.Fatalf("one byte over expanded budget: %v", err)
+			} else if got != nil || err == nil || err.Error() != "batch expanded byte budget exceeded" {
+				t.Fatalf("one byte over expanded budget returned %d records: %v", len(got), err)
 			} else {
 				checkOverflowSplit(t, wires)
 			}

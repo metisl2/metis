@@ -414,9 +414,9 @@ func TestRecoveryWork(t *testing.T) {
 	}
 }
 
-// Count actual encoder entries in a separate instrumented process. The
-// collector waits inside the loader while the source reports no successor.
-func TestCollectionPolls(t *testing.T) {
+// Count encoder entries across ten durable cursor reads within one H5 load.
+// This measurement never triggers the production source retry loop.
+func TestCollectionCursorReads(t *testing.T) {
 	dir := os.Getenv("OUTPUT")
 	raw, heads := mixedRecords(t)
 	a, err := OpenArchive(t.TempDir(), false)
@@ -424,7 +424,7 @@ func TestCollectionPolls(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer a.Close()
-	var polls int
+	var reads int
 	p, err := a.Collect(t.Context(), heads[0], SettlementTarget{}, v1Schedule,
 		CollectionPolicy{Through: 5, Compress: true, MaxWait: time.Minute},
 		func(ctx context.Context, h uint64) ([]byte, error) {
@@ -435,13 +435,13 @@ func TestCollectionPolls(t *testing.T) {
 					if err != nil || active.End != 4 || ctx.Err() != nil {
 						t.Fatal("lost pending prefix", err, ctx.Err())
 					}
-					polls++
+					reads++
 				}
 			}
 			return raw[h], nil
 		})
-	if err != nil || polls != 10 || len(p.BlobVersionedHashes) != 1 {
-		t.Fatal(err, polls)
+	if err != nil || reads != 10 || len(p.BlobVersionedHashes) != 1 {
+		t.Fatal(err, reads)
 	}
 	blob, err := a.Blob(p.ID, 0)
 	if err != nil {
@@ -449,9 +449,9 @@ func TestCollectionPolls(t *testing.T) {
 	}
 	want, err := os.ReadFile(filepath.Join(dir, "consensus-builder-0.blobs"))
 	if err != nil || !bytes.Equal(want, blob[:]) {
-		t.Fatal("idle collection differs from immediate input", err)
+		t.Fatal("cursor reads changed the collected bytes", err)
 	}
-	t.Logf("empty probes=%d", polls)
+	t.Logf("durable cursor reads=%d", reads)
 }
 
 // Contrast one streaming pass with closing another copy of the H1-H4

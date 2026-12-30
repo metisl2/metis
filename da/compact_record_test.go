@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"testing"
 
@@ -257,6 +258,43 @@ func TestCompactBudgets(t *testing.T) {
 		s[offset] ^= 0x80
 		if err := visitCompactSegments(s, MaxBatchBytes, func([]byte, int, bool) error { t.Fatal("early callback", offset); return nil }); err == nil {
 			t.Fatal("accepted", offset)
+		}
+	}
+}
+
+// Reuse the first eight heights of the expanded-limit vector. A truncated
+// last frame distinguishes reaching the decoder from rejection by Q.
+func TestCompactBatchBudgetWithDictionary(t *testing.T) {
+	exact, err := os.ReadFile("../spec/testvectors/da/segment/expanded-limit.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	le := binary.LittleEndian
+	first := exact[4 : 4+22+le.Uint64(exact[18:])]
+	repeated := compactVectors(t).RepeatedKey.Stream
+	dict := repeated[4+le.Uint32(repeated):]
+	if len(dict) != 1994 || le.Uint64(first[6:]) != 16_641_760 {
+		t.Fatal("unexpected dictionary or first segment extent")
+	}
+	for _, tc := range []struct {
+		q    uint64
+		want string
+	}{
+		{33_292_288, "expected exactly one Zstd frame without dictionary"},
+		{33_292_289, "batch compact byte budget exceeded"},
+	} {
+		last := le.AppendUint16(nil, codecZstd)
+		last = le.AppendUint32(last, 1)
+		last = le.AppendUint64(last, tc.q-4-1994-16_641_760)
+		last = le.AppendUint64(last, 1)
+		last = append(last, 0)
+		stream := le.AppendUint32(nil, uint32(len(first)+len(last)))
+		stream = append(stream, first...)
+		stream = append(stream, last...)
+		stream = append(stream, dict...)
+		records, keys, err := decodeProvenReplay(stream, v1Schedule)
+		if err == nil || err.Error() != tc.want || records != nil || keys != nil {
+			t.Fatalf("Q=%d returned %d records and %d keys: %v", tc.q, len(records), len(keys), err)
 		}
 	}
 }

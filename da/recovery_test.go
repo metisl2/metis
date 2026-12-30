@@ -282,6 +282,24 @@ func checkAdmissionDeadline(t *testing.T, expireDuringPreflight bool) {
 	}
 }
 
+// Model a restart at the original cutoff without waiting on a wall clock.
+func expirePending(t *testing.T, a *Archive) collection {
+	t.Helper()
+	active, err := a.pendingCollection()
+	if err != nil || active.First.IsZero() {
+		t.Fatal("missing durable prefix", err)
+	}
+	active.Deadline = active.First
+	data, err := json.Marshal(active)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := a.db.Put([]byte(activeKey), data); err != nil {
+		t.Fatal(err)
+	}
+	return active
+}
+
 func TestDeadlineAndPreparedRestart(t *testing.T) {
 	input, err := os.ReadFile("../spec/testvectors/normal.ssz")
 	if err != nil {
@@ -342,23 +360,7 @@ func TestDeadlineAndPreparedRestart(t *testing.T) {
 	if !errors.Is(err, interrupted) {
 		t.Fatal(err)
 	}
-	var active collection
-	b, err := a.db.Get([]byte(activeKey))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err = json.Unmarshal(b, &active); err != nil {
-		t.Fatal(err)
-	}
-	// Persist an elapsed original deadline, as when the builder was offline.
-	active.Deadline = time.Now().Add(-time.Second)
-	b, err = json.Marshal(active)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err = a.db.Put([]byte(activeKey), b); err != nil {
-		t.Fatal(err)
-	}
+	active := expirePending(t, a)
 	if err = a.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -740,6 +742,159 @@ func TestPreparedCoverageAndBlockedSource(t *testing.T) {
 	}
 }
 
+func TestSealDisplacedCollectionBeforeSourceRead(t *testing.T) {
+	raw, heads := mixedRecords(t)
+	target := SettlementTarget{Instance: common.Hash{1}}
+	load := func(_ context.Context, h uint64) ([]byte, error) { return raw[h], nil }
+	for _, tc := range []struct {
+		name               string
+		start, end, resume uint64
+		reads              []uint64
+	}{
+		{"new parent", 1, 2, 1, []uint64{2}},
+		{"repair previous batch", 3, 3, 0, []uint64{2, 1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			a, err := OpenArchive(dir, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			policy := CollectionPolicy{Through: 2, MaxWait: time.Minute, Compress: true}
+			var first Prepared
+			if tc.start == 3 {
+				first, err = a.Collect(t.Context(), heads[0], target, v1Schedule, policy, load)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			policy.Through = tc.end + 1
+			stopped := errors.New("source interrupted")
+			_, err = a.Collect(t.Context(), heads[tc.start-1], target, v1Schedule, policy, func(ctx context.Context, h uint64) ([]byte, error) {
+				if h > tc.end {
+					return nil, stopped
+				}
+				return load(ctx, h)
+			})
+			if !errors.Is(err, stopped) {
+				t.Fatal(err)
+			}
+			pending, err := a.pendingCollection()
+			if err != nil || pending.End != tc.end || pending.First.IsZero() {
+				t.Fatal("missing durable prefix", err)
+			}
+			if tc.start == 3 {
+				if err := a.db.Delete(binary.BigEndian.AppendUint32(objectKey('b', first.ID), 0)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := a.Close(); err != nil {
+				t.Fatal(err)
+			}
+			a, err = OpenArchive(dir, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = a.Close() }()
+			policy.Through = 2
+			policy.Compress = false
+			var reads []uint64
+			_, err = a.Collect(t.Context(), heads[tc.resume], target, v1Schedule, policy, func(ctx context.Context, h uint64) ([]byte, error) {
+				reads = append(reads, h)
+				p, ok, err := a.selected(pending.Parent, taskSlot(tc.start, target))
+				if err != nil || !ok || p.Manifest.EndHeight != tc.end || p.Manifest.LastBlockID != heads[tc.end].BlockID || !p.CollectionStartedAt.Equal(pending.First) {
+					t.Fatalf("read H%d before freezing the entire durable prefix: %v", h, err)
+				}
+				if compress, err := a.repairCompression(p.ID); err != nil || !compress {
+					t.Fatal("lost original compression preference", err)
+				}
+				if h == 1 || tc.resume == 1 {
+					return nil, stopped
+				}
+				return load(ctx, h)
+			})
+			if !errors.Is(err, stopped) || !reflect.DeepEqual(reads, tc.reads) {
+				t.Fatalf("unexpected tail or repair reads %v: %v", reads, err)
+			}
+			if active, err := a.pendingCollection(); err != nil || !active.First.IsZero() {
+				t.Fatal("displaced prefix still active", err)
+			}
+			got, err := a.Collect(t.Context(), heads[tc.resume], target, v1Schedule, policy, load)
+			if err != nil || got.Manifest.StartHeight != tc.resume+1 || got.Manifest.EndHeight != 2 || tc.resume == 0 && !reflect.DeepEqual(got, first) {
+				t.Fatal("wrong batch after restart", err)
+			}
+		})
+	}
+}
+
+func TestPreparedRetryWithInterruptedReplacement(t *testing.T) {
+	raw, heads := mixedRecords(t)
+	target := SettlementTarget{}
+	load := func(_ context.Context, h uint64) ([]byte, error) { return raw[h], nil }
+	for _, mode := range []string{"retry", "interrupted deadline seal"} {
+		t.Run(mode, func(t *testing.T) {
+			dir := t.TempDir()
+			a, err := OpenArchive(dir, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = a.Close() }()
+			policy := CollectionPolicy{Through: 2, MaxWait: time.Minute}
+			first, err := a.Collect(t.Context(), heads[0], target, v1Schedule, policy, load)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// A missing tail starts a replacement, interrupted after durable H1.
+			stopped := errors.New("source interrupted")
+			probed := false
+			_, err = a.Collect(t.Context(), heads[0], target, v1Schedule, policy, func(ctx context.Context, h uint64) ([]byte, error) {
+				if h != 2 {
+					return load(ctx, h)
+				}
+				if probed {
+					return nil, stopped
+				}
+				probed = true
+				return nil, nil
+			})
+			if !errors.Is(err, stopped) {
+				t.Fatal(err)
+			}
+			if mode == "interrupted deadline seal" {
+				expirePending(t, a)
+				failure := errors.New("interrupted sync")
+				a.db = failPreparedSync{a.db, []byte(sealingKey), failure}
+				if _, _, err := a.SealExpiredCollection(t.Context(), v1Schedule); !errors.Is(err, failure) {
+					t.Fatal(err)
+				}
+				if err := a.Close(); err != nil {
+					t.Fatal(err)
+				}
+				reopened, err := OpenArchive(dir, false)
+				if err != nil {
+					t.Fatal(err)
+				}
+				a = reopened
+			}
+			if got, err := a.Collect(t.Context(), heads[0], target, v1Schedule, policy, load); err != nil || !reflect.DeepEqual(got, first) {
+				t.Fatal("displaced the original frozen selection", err)
+			}
+			short, ok, err := a.selected(heads[0], slotKey(1))
+			if err != nil || !ok || short.Manifest.EndHeight != 1 {
+				t.Fatal("lost the interrupted replacement", err)
+			}
+			for _, id := range []common.Hash{first.ID, short.ID} {
+				// Check the durable owner directly. A selection alone can
+				// supply a fallback owner for older archives.
+				key := append(objectKey(inputOwnerPrefix, id), target.Key()...)
+				if value, err := a.db.Get(key); err != nil || len(value) != 0 {
+					t.Fatal("lost witness custody", id, err)
+				}
+			}
+		})
+	}
+}
+
 func TestPreparedTailReplanned(t *testing.T) {
 	raw, heads := mixedRecords(t)
 	a, err := OpenArchive(t.TempDir(), false)
@@ -792,6 +947,7 @@ func (db failPreparedSync) SyncKeyValue() error {
 type faultyFrozenBlob struct {
 	ethdb.KeyValueStore
 	failure error
+	repair  bool
 	synced  bool
 }
 
@@ -800,7 +956,7 @@ func (db *faultyFrozenBlob) SyncKeyValue() error {
 		return err
 	}
 	found, err := db.Has([]byte(sealingKey))
-	db.synced = found
+	db.synced = found || db.repair
 	return err
 }
 
@@ -885,6 +1041,7 @@ func TestPreparedHandoffAfterInterruptedSync(t *testing.T) {
 		kind   ProverInputKind
 	}{
 		{"Blob", 'b', 0},
+		{"compression preference", 'c', 0},
 		{"replay", 'o', ReplayInput},
 		{"Sidecar", 'o', SignatureInput},
 		{"Signer Keys", 'o', SignerKeysInput},
@@ -898,7 +1055,7 @@ func TestPreparedHandoffAfterInterruptedSync(t *testing.T) {
 				}
 				failure := errors.New("freeze sync interrupted")
 				a.db = failPreparedSync{a.db, []byte(sealingKey), failure}
-				policy := CollectionPolicy{Through: 2, MaxWait: time.Minute}
+				policy := CollectionPolicy{Through: 2, MaxWait: time.Minute, Compress: tc.prefix == 'c'}
 				_, err = a.Collect(t.Context(), heads[0], SettlementTarget{}, v1Schedule, policy, func(_ context.Context, h uint64) ([]byte, error) { return raw[h], nil })
 				if !errors.Is(err, failure) {
 					t.Fatal("missing freeze interruption", err)
@@ -981,6 +1138,16 @@ func TestPreparedHandoffAfterInterruptedSync(t *testing.T) {
 				if err := repaired.verifyFrozen(intent.Prepared, v1Schedule); err != nil {
 					t.Fatal(err)
 				}
+				if tc.prefix == 'c' {
+					if err := repaired.db.Delete(binary.BigEndian.AppendUint32(objectKey('b', intent.ID), 0)); err != nil {
+						t.Fatal(err)
+					}
+					policy.Compress = false
+					got, err := repaired.Collect(t.Context(), heads[0], intent.Target, v1Schedule, policy, func(_ context.Context, h uint64) ([]byte, error) { return raw[h], nil })
+					if err != nil || got.ID != intent.ID {
+						t.Fatal("could not repair with the restored preference", err)
+					}
+				}
 			})
 		}
 	}
@@ -1060,6 +1227,36 @@ func TestPreparedHandoffAfterInterruptedSync(t *testing.T) {
 
 	if err := a.verifyFrozen(p, v1Schedule); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestPreparedDuplicateCompressionPreference(t *testing.T) {
+	raw, heads := mixedRecords(t)
+	a, err := OpenArchive(t.TempDir(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = a.Close() }()
+	first, err := a.Collect(t.Context(), heads[0], SettlementTarget{}, v1Schedule, CollectionPolicy{Through: 1, MaxWait: time.Minute}, func(_ context.Context, h uint64) ([]byte, error) { return raw[h], nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	blob, err := a.Blob(first.ID, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Exercise the freeze boundary directly. A compressor falling back to
+	// NONE can offer the same bytes with a different local preference.
+	active := collection{Parent: heads[0], Target: SettlementTarget{ChainID: "other"}, Compress: true}
+	if err := active.accept(a, 1, raw[1], time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	again, err := a.freeze(t.Context(), active, time.Now(), first.Manifest, []kzg4844.Blob{blob}, first.BlobVersionedHashes, v1Schedule)
+	if err != nil || !reflect.DeepEqual(again, first) {
+		t.Fatal("duplicate changed original metadata", err)
+	}
+	if compress, err := a.repairCompression(first.ID); err != nil || compress {
+		t.Fatal("duplicate replaced the original NONE preference", err)
 	}
 }
 
@@ -1385,6 +1582,55 @@ func TestOptionalBatchReuseRespectsInstalledPrefix(t *testing.T) {
 				t.Fatalf("collect available prefix: H%d, probe=%t, err=%v", p.Manifest.EndHeight, probed, err)
 			}
 		})
+	}
+}
+
+func TestOptionalBatchRepairReadback(t *testing.T) {
+	dir := t.TempDir()
+	raw, heads := mixedRecords(t)
+	load := func(_ context.Context, h uint64) ([]byte, error) { return raw[h], nil }
+	a, err := OpenArchive(dir, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	policy := CollectionPolicy{Through: 2, MaxWait: time.Minute, ReadInstalled: load}
+	first, err := a.Collect(t.Context(), heads[0], SettlementTarget{}, v1Schedule, policy, load)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := a.db.Delete(binary.BigEndian.AppendUint32(objectKey('b', first.ID), 0)); err != nil {
+		t.Fatal(err)
+	}
+	a.db = &faultyFrozenBlob{KeyValueStore: a.db, repair: true}
+	other := SettlementTarget{Instance: common.Hash{1}}
+	policy.Through = 3
+	loads := 0
+	unexpected := func(_ context.Context, h uint64) ([]byte, error) {
+		loads++
+		if h == 1 {
+			return raw[h], nil
+		}
+		return nil, errors.New("unexpected new collection")
+	}
+	for range 2 {
+		_, err := a.Collect(t.Context(), heads[0], other, v1Schedule, policy, unexpected)
+		if !errors.Is(err, errUnusableArtifact) || !strings.Contains(err.Error(), "stored Blob 0 differs") || loads != 0 {
+			t.Errorf("repair error masked, new loads %d: %v", loads, err)
+		}
+	}
+	if pending, err := a.pendingCollection(); err != nil || !pending.First.IsZero() {
+		t.Fatal("started collecting after a failed repair handoff", err)
+	}
+	if err := a.Close(); err != nil {
+		t.Fatal(err)
+	}
+	a, err = OpenArchive(dir, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = a.Close() }()
+	if got, err := a.Collect(t.Context(), heads[0], other, v1Schedule, policy, unexpected); err != nil || !reflect.DeepEqual(got, first) {
+		t.Fatal("failed to reuse repaired batch after writable reopen", err)
 	}
 }
 
@@ -1893,7 +2139,7 @@ func TestPreparedInputBatchBinding(t *testing.T) {
 	// All three pins now agree with each other. The restart check must
 	// still bind their canonical replay to the intended Manifest.
 	a.handoff.Lock()
-	err = a.checkStoredFreeze(p, nil)
+	err = a.checkStoredFreeze(p, nil, policy.Compress)
 	a.handoff.Unlock()
 	if !errors.Is(err, errUnusableArtifact) {
 		t.Fatal("freeze readback accepted another Batch's complete H1 inputs", err)

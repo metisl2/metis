@@ -51,7 +51,7 @@ for language, binary, args in [
     ("go", "go", ["-test.run=^TestMeasureCodec$", "-test.count=6", "-test.v"]),
     ("rust", "rust", ["--exact", "measure_codec"]),
     ("counts", "counts", ["-test.run=^TestRecoveryWork$", "-test.v"]),
-    ("idle", "counts", ["-test.run=^TestCollectionPolls$", "-test.v"]),
+    ("idle", "counts", ["-test.run=^TestCollectionCursorReads$", "-test.v"]),
     ("compression", "go", ["-test.run=^TestRecompression$", "-test.count=6", "-test.v"]),
 ]:
     for label, root in [("old", old), ("new", new)]:

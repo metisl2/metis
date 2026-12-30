@@ -315,6 +315,93 @@ fn compact_projection_and_limits() -> anyhow::Result<()> {
 }
 
 #[test]
+fn compact_batch_budget_with_dictionary() -> anyhow::Result<()> {
+    use metis_da_blob::manifest::visit_proven_stream;
+    // Keep the first eight heights and charge a populated dictionary. The
+    // last frame is deliberately too short to contain a Zstd descriptor.
+    let exact = include_bytes!("../../../spec/testvectors/da/segment/expanded-limit.bin");
+    let first_len = usize::try_from(u64::from_le_bytes(exact[18..26].try_into()?))?;
+    let first = &exact[4..4 + 22 + first_len];
+    let v: serde_json::Value =
+        serde_json::from_str(include_str!("../../../spec/testvectors/da/compact.json"))?;
+    let repeated = hex::decode(v["repeatedKey"]["stream"].as_str().unwrap())?;
+    let dict = &repeated[4 + u32::from_le_bytes(repeated[..4].try_into()?) as usize..];
+    assert_eq!(dict.len(), 1994);
+    assert_eq!(u64::from_le_bytes(first[6..14].try_into()?), 16_641_760);
+    for (q, expected) in [
+        (33_292_288u64, "truncated Zstd frame descriptor"),
+        (33_292_289, "batch raw byte budget exceeded"),
+    ] {
+        let mut stream = u32::try_from(first.len() + 22 + 1)?.to_le_bytes().to_vec();
+        stream.extend(first);
+        stream.extend(1u16.to_le_bytes());
+        stream.extend(1u32.to_le_bytes());
+        stream.extend((q - 4 - 1994 - 16_641_760).to_le_bytes());
+        stream.extend(1u64.to_le_bytes());
+        stream.push(0);
+        stream.extend(dict);
+        let mut calls = 0;
+        let err = visit_proven_stream(&stream, usize::MAX, |_| {
+            calls += 1;
+            Ok(())
+        })
+        .unwrap_err();
+        assert_eq!(calls, 8);
+        assert_eq!(err.to_string(), expected, "Q={q}");
+    }
+    Ok(())
+}
+
+#[test]
+fn compact_batch_statement_budget() -> anyhow::Result<()> {
+    use metis_da_blob::manifest::{BatchManifest, blob_hash_root};
+    use ssz::Encode;
+
+    let v: serde_json::Value =
+        serde_json::from_str(include_str!("../../../spec/testvectors/da/compact.json"))?;
+    let current: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../spec/testvectors/da/current-range.json"
+    ))?;
+    let base = BatchManifest::decode(&hex::decode(current["manifest"].as_str().unwrap())?)?;
+    for (layout, provisional) in [("same", 0), ("split", 1)] {
+        let stream = hex::decode(v[layout].as_str().unwrap())?;
+        let blob = common::pack_blob(&stream);
+        let hashes = [metis_da_blob::blob_versioned_hash(&blob)?];
+        // Rebind only the physical carrier. Both canonical folds are fixed.
+        let mut m = base.clone();
+        m.encoded_length = stream.len() as u64;
+        m.blob_hashes_root = blob_hash_root(&hashes);
+        for limit in [1631, 1632] {
+            let mut calls = 0;
+            let result = m.bind_replay(
+                m.id(),
+                (&hashes, std::slice::from_ref(&blob)),
+                limit,
+                |row| {
+                    assert_eq!(
+                        row.as_ssz_bytes(),
+                        hex::decode(v["ssz"][calls].as_str().unwrap())?
+                    );
+                    calls += 1;
+                    Ok(())
+                },
+            );
+            if limit == 1631 {
+                assert_eq!(
+                    result.unwrap_err().to_string(),
+                    "batch raw byte budget exceeded"
+                );
+                assert_eq!(calls, provisional, "{layout}");
+            } else {
+                assert_eq!(result?, m.statement());
+                assert_eq!(calls, 2);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn scheduled_compact_replay() -> anyhow::Result<()> {
     use alloy_primitives::B256;
     use metis_da_blob::manifest::BatchManifest;
