@@ -43,7 +43,7 @@ elif [[ -d "$work/wallet" ]] || docker volume inspect "${project}_lighthouse-val
 fi
 printf '%s\n' "$project" > "$work/compose-project"
 # ethgen also writes parameters for the inactive Heze fork which
-# Prysm v7.4.1-rc.0 does not recognize. Keep the common Gloas config.
+# Prysm v7.5.0 does not recognize. Keep the common Gloas config.
 if [[ ! -s "$work/validator-keys.json" ]]; then
   awk '!/^(VIEW_FREEZE_CUTOFF_BPS|INCLUSION_LIST_SUBMISSION_DUE_BPS|PROPOSER_INCLUSION_LIST_CUTOFF_BPS|EPOCHS_PER_SHUFFLING_PHASE|PROPOSER_SELECTION_GAP|MAX_REQUEST_INCLUSION_LIST|MAX_BYTES_PER_INCLUSION_LIST):/' "$config" > "$config.tmp"
   mv "$config.tmp" "$config"

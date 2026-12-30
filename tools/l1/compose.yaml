@@ -33,9 +33,9 @@ services:
       - --http.api=eth,net,web3
       # Keep historical eth_getProof available for settlement and bridge recovery.
       - --rpc.eth-proof-window=1209600
-  # ethPandaOps minimal builds of Prysm v7.4.1-rc.0. Pin both binaries to the release commit.
+  # ethPandaOps minimal builds of Prysm v7.5.0. Pin both binaries to the release commit.
   bn0:
-    image: ethpandaops/prysm-beacon-chain:develop-minimal-7fc7f06
+    image: ethpandaops/prysm-beacon-chain:develop-minimal-5363985
     volumes: ["${METIS_L1_DATA:-../../build/l1}:/work", "prysm-chain:/beacon"]
     ports: ["127.0.0.1::3500"]
     entrypoint:
@@ -75,7 +75,7 @@ services:
       - --subscribe-all-subnets
       - --supernode
   prysm-validator:
-    image: ethpandaops/prysm-validator:develop-minimal-7fc7f06
+    image: ethpandaops/prysm-validator:develop-minimal-5363985
     volumes: ["${METIS_L1_DATA:-../../build/l1}:/work", "prysm-validator:/validator-data"]
     command:
       - --accept-terms-of-use
