@@ -318,6 +318,13 @@ if (import.meta.main) {
     split: hex(split),
     ssz: records.map(hex),
     matrix: rows,
+    // Recommit normal.ssz with each declaration for the standalone replay folds.
+    candidateLimits: [
+      { limit: 1048575, valid: false },
+      { limit: 1048576, valid: true },
+      { limit: 8388608, valid: true },
+      { limit: 8388609, valid: false },
+    ],
     // Consecutive predicate-1 deliveries. Reconstruct the second tail by
     // repetition so the boundary vectors do not store megabytes of padding.
     candidateTails: {

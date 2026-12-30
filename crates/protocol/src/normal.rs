@@ -455,16 +455,35 @@ pub fn execution_time(parent_el_time: u64, open_time: u64) -> anyhow::Result<u64
     Ok(next.max(open_time))
 }
 
+/// A supported Open selected by a client or authenticated Witness schedule.
+/// Keep the network and time bound to the derived version across reconstruction.
+pub struct ScheduledOpen {
+    network: Root,
+    execution_time: u64,
+    version: crate::ProtocolVersion,
+}
+
+impl ScheduledOpen {
+    pub fn new(schedule: crate::ReplaySchedule<'_>, execution_time: u64) -> anyhow::Result<Self> {
+        Ok(Self {
+            network: schedule.network().0,
+            execution_time,
+            version: schedule.open_rules(execution_time)?.protocol_version,
+        })
+    }
+
+    pub fn version(&self) -> crate::ProtocolVersion {
+        self.version
+    }
+}
+
 impl ReplayInputs {
     /// Fill fields omitted by the DA projection. Derive all identities locally;
     /// callers supply only retained fields and the selected schedule.
-    pub fn reconstruct(
-        mut self,
-        schedule: crate::ReplaySchedule<'_>,
-    ) -> anyhow::Result<ReconstructedReplay> {
+    pub fn reconstruct(mut self, open: ScheduledOpen) -> anyhow::Result<ReconstructedReplay> {
         use anyhow::{Context, ensure};
         use tree_hash::TreeHash;
-        self.verify_scheduled_time(schedule)?;
+        self.verify_open(open)?;
         self.body.key_reveal_fault()?;
         let c = &self.body.context;
         let h = &mut self.header;
@@ -592,14 +611,21 @@ impl ReplayInputs {
 
     /// State replay also authenticates the parent's execution timestamp.
     pub fn verify_scheduled_time(&self, schedule: crate::ReplaySchedule<'_>) -> anyhow::Result<()> {
+        self.verify_open(ScheduledOpen::new(
+            schedule,
+            self.body.context.execution_time,
+        )?)
+    }
+
+    fn verify_open(&self, open: ScheduledOpen) -> anyhow::Result<()> {
         let o = &self.body.context;
         let h = &self.header;
-        let rules = schedule.open_rules(o.execution_time)?;
         // Even a zero-time Genesis requires T_exec >= parentEL.timestamp + 1.
         anyhow::ensure!(
-            o.network_instance_id == schedule.network().0
+            o.network_instance_id == open.network
                 && o.execution_time > 0
-                && o.protocol_version == rules.protocol_version
+                && o.execution_time == open.execution_time
+                && o.protocol_version == open.version
                 && h.execution_time == o.execution_time
                 && h.time >= h.execution_time
                 && o.open_time >= o.parent.time
@@ -1220,6 +1246,15 @@ mod tests {
         let signed =
             ReplayRecord::decode_canonical(include_bytes!("../../../spec/testvectors/normal.ssz"))?;
         signed.replay_inputs().verify_execution_time()?;
+        let context = &signed.body.context;
+        let schedule = crate::ReplaySchedule::client(context.network_instance_id.into());
+        let wrong_time = ScheduledOpen::new(schedule, context.execution_time + 1)?;
+        assert!(signed.replay_inputs().reconstruct(wrong_time).is_err());
+        let mut other = signed.replay_inputs();
+        other.header.network_instance_id[0] ^= 1;
+        other.body.context.network_instance_id = other.header.network_instance_id;
+        let open = ScheduledOpen::new(schedule, context.execution_time)?;
+        assert!(other.reconstruct(open).is_err());
         for case in [
             "zero", "early", "parent", "version", "header", "late", "overflow",
         ] {

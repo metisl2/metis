@@ -222,12 +222,22 @@ func (m BatchManifest) VerifyReplayCommitments(records []protocol.ReplayRecord, 
 	return m.CheckReplayCommitments(derived)
 }
 
-// SummarizeReplayRange folds the canonical records of one full evidence range.
+// SummarizeReplayRange checks the requested range, schedule, replay context,
+// candidate limits and commitments. It does not validate transport budgets,
+// historical authorization, signatures or execution.
 func SummarizeReplayRange(start, end uint64, load func(uint64) (protocol.ReplayRecord, error), schedule protocol.Schedule) (BatchManifest, error) {
 	if start == 0 || end < start || end-start >= math.MaxInt {
 		return BatchManifest{}, errors.New("invalid evidence range")
 	}
-	return summarizeReplay(int(end-start+1), func(i int) (protocol.ReplayRecord, error) { return load(start + uint64(i)) }, schedule) // #nosec G115 -- bounded range and nonnegative callback index.
+	count := int(end - start + 1) // #nosec G115 -- range checked against MaxInt above.
+	return summarizeReplay(count, func(i int) (protocol.ReplayRecord, error) {
+		height := start + uint64(i) // #nosec G115 -- bounded range and nonnegative callback index.
+		r, err := load(height)
+		if err == nil && r.Header.Height != height {
+			return protocol.ReplayRecord{}, fmt.Errorf("expected replay height %d, got %d", height, r.Header.Height)
+		}
+		return r, err
+	}, schedule)
 }
 
 func summarizeReplay(count int, inputs func(int) (protocol.ReplayRecord, error), schedule protocol.Schedule) (BatchManifest, error) {
@@ -373,6 +383,9 @@ func blobHashes(blobs []kzg4844.Blob, expected []common.Hash) ([]common.Hash, er
 func (m *BatchManifest) appendReplayRecord(r *protocol.ReplayRecord, height uint64) error {
 	if err := validateReplayContext(r); err != nil {
 		return err
+	}
+	if !validCandidateLimit(r.BuildContext().MaxCandidateBytes) {
+		return errors.New("candidate byte limit outside protocol bounds")
 	}
 	auth, err := r.Obligations()
 	if err != nil {

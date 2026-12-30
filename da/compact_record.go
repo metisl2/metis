@@ -92,7 +92,7 @@ func compactExtent(raw []byte, previous protocol.CommitResult) (prefix, canonica
 	}
 	// The common suffix is Plan, MaxCandidateBytes, ConsensusRoot.
 	maxCandidate := binary.LittleEndian.Uint64(raw[base-commonSuffix+common.HashLength:])
-	if maxCandidate < protocol.MinCandidateBytes || maxCandidate > protocol.MaxCandidateBytes || uint64(tail) > maxCandidate {
+	if !validCandidateLimit(maxCandidate) || uint64(tail) > maxCandidate {
 		return 0, 0, errCompact
 	}
 	return prefix, offset + tail, nil
@@ -156,22 +156,36 @@ func compactObligations(r *protocol.ReplayRecord, previous replayLink) (protocol
 	return r.Obligations()
 }
 
+func validCandidateLimit(limit uint64) bool {
+	return limit >= protocol.MinCandidateBytes && limit <= protocol.MaxCandidateBytes
+}
+
 func checkCompactSource(r *protocol.ReplayRecord, previous replayLink) error {
+	if err := checkCompactContext(r, previous); err != nil {
+		return err
+	}
+	if a, ok := r.Auction(); ok {
+		selected, err := a.Open.SelectBid(&a.Winner.Bid, a.Selection.SignedTime)
+		if err != nil || selected != a.Selection {
+			return errors.New("inconsistent auction Selection")
+		}
+		return checkDecision(&a, r.Header)
+	}
+	return nil
+}
+
+func checkCompactContext(r *protocol.ReplayRecord, previous replayLink) error {
 	c, h := r.BuildContext(), r.Header
 	if err := previous.check(c); err != nil {
 		return err
 	}
-	if c.Pacing != protocol.ResultPacingSeconds || c.MaxCandidateBytes < protocol.MinCandidateBytes || c.MaxCandidateBytes > protocol.MaxCandidateBytes {
+	if c.Pacing != protocol.ResultPacingSeconds || !validCandidateLimit(c.MaxCandidateBytes) {
 		return errCompact
 	}
 	if a, ok := r.Auction(); ok {
 		o, err := c.AuctionOpen(a.Open.Attempt)
 		if err != nil || o != a.Open {
 			return errors.New("inconsistent auction Open")
-		}
-		selected, err := o.SelectBid(&a.Winner.Bid, a.Selection.SignedTime)
-		if err != nil || selected != a.Selection {
-			return errors.New("inconsistent auction Selection")
 		}
 		execution := c.Parent.ExecutionHash
 		if h.Kind == tagNormal {
@@ -180,7 +194,7 @@ func checkCompactSource(r *protocol.ReplayRecord, previous replayLink) error {
 		if h.ExecutionHash != execution {
 			return errors.New("inconsistent auction execution hash")
 		}
-		return checkDecision(&a, h)
+		return nil
 	}
 	if h.Kind != tagNormal || !r.IsValidator() {
 		return errCompact

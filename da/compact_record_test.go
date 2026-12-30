@@ -18,8 +18,12 @@ import (
 )
 
 type compactCases struct {
-	Same, Split    hexutil.Bytes
-	SSZ            []hexutil.Bytes
+	Same, Split     hexutil.Bytes
+	SSZ             []hexutil.Bytes
+	CandidateLimits []struct {
+		Limit uint64
+		Valid bool
+	}
 	CandidateTails struct {
 		First, Second int
 		Fill          byte

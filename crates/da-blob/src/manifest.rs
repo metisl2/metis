@@ -5,7 +5,10 @@ use alloy_sol_types::SolValue;
 use anyhow::{Result, anyhow, ensure};
 use metis_protocol::{
     DACodecVersion, Hash, HeaderRoot, ProtocolVersion, ReplaySchedule, derive_block_id,
-    normal::{NORMAL, ReconstructedReplay, ReplayInputs, ReplayRecord},
+    normal::{
+        MAX_CANDIDATE_BYTES, MIN_CANDIDATE_BYTES, NORMAL, ReconstructedReplay, ReplayInputs,
+        ReplayRecord,
+    },
     proof_artifact::{append_replay_height, initial_replay_commitment},
     signature_batch::{append_auth_height, initial_auth_list_commitment},
 };
@@ -20,6 +23,26 @@ const MAX_BATCH_BLOBS: usize = 256;
 const MAX_SEGMENT_BYTES: usize = 16 << 20;
 const DICTIONARY_COUNT_BYTES: usize = 4;
 const DICTIONARY_ENTRY_HEADER_BYTES: usize = 2 + 32 + 4;
+
+/// The framing and dictionary are charged against both Q and R.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BatchBudgetError {
+    Framing,
+    Compact,
+    Expanded,
+}
+
+impl std::fmt::Display for BatchBudgetError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Framing => "batch framing exceeds both byte budgets",
+            Self::Compact => "batch compact byte budget exceeded (Q)",
+            Self::Expanded => "batch expanded byte budget exceeded (R)",
+        })
+    }
+}
+
+impl std::error::Error for BatchBudgetError {}
 
 /// Batch-local canonical public keys indexed by their network-scoped KeyIDs.
 pub type PublicKeyDictionary<'a> = BTreeMap<[u8; 32], (u16, &'a [u8])>;
@@ -354,10 +377,10 @@ fn visit_stream<'s>(
         !segments.is_empty() && dictionary.len() >= DICTIONARY_COUNT_BYTES,
         "invalid dictionary extent"
     );
-    let budget = max_expanded_bytes
+    let segment_budget = max_expanded_bytes
         .min(MAX_BATCH_BYTES)
         .checked_sub(STREAM_EXTENT_BYTES + dictionary.len())
-        .ok_or_else(|| anyhow!("batch raw byte budget exceeded"))?;
+        .ok_or(BatchBudgetError::Framing)?;
     let count = u32::from_le_bytes(dictionary[..DICTIONARY_COUNT_BYTES].try_into()?) as usize;
     let mut rest = &dictionary[DICTIONARY_COUNT_BYTES..];
     ensure!(
@@ -388,7 +411,7 @@ fn visit_stream<'s>(
     ensure!(rest.is_empty(), "trailing dictionary bytes");
     let mut seen = BTreeSet::new();
     let mut source = None;
-    visit_replay_segments(segments, budget, schedule, |row| {
+    visit_replay_segments(segments, segment_budget, schedule, |row| {
         let inputs = row.inputs();
         let identity = (
             inputs.body.context.network_instance_id,
@@ -432,11 +455,12 @@ fn visit_stream<'s>(
 
 fn visit_replay_segments(
     mut segments: &[u8],
-    mut budget: usize,
+    segment_budget: usize,
     schedule: Option<ReplaySchedule<'_>>,
     mut visit: impl FnMut(ReconstructedReplay) -> Result<()>,
 ) -> Result<()> {
-    let mut remaining = budget;
+    let mut compact_remaining = segment_budget;
+    let mut expanded_remaining = segment_budget;
     let mut link = None;
     while !segments.is_empty() {
         let header = segments
@@ -450,13 +474,14 @@ fn visit_replay_segments(
             .split_at_checked(size)
             .ok_or_else(|| anyhow!("short segment"))?;
         let declared = usize::try_from(u64::from_le_bytes(header[6..14].try_into()?))?;
-        ensure!(declared <= budget, "batch raw byte budget exceeded");
+        compact_remaining = compact_remaining
+            .checked_sub(declared)
+            .ok_or(BatchBudgetError::Compact)?;
         let raw = decode_segment(segment, MAX_SEGMENT_BYTES)?;
-        budget -= raw.len();
         let checked = super::compact::preflight(&raw, MAX_SEGMENT_BYTES)?;
-        remaining = remaining
+        expanded_remaining = expanded_remaining
             .checked_sub(checked.expanded)
-            .ok_or_else(|| anyhow!("batch raw byte budget exceeded"))?;
+            .ok_or(BatchBudgetError::Expanded)?;
         for (i, (bytes, prefix)) in checked.records.into_iter().enumerate() {
             let row = super::compact::restore(bytes, prefix, i == 0, link.as_ref(), schedule)?;
             link = Some(super::compact::Link::next(&row)?);
@@ -535,8 +560,14 @@ impl<'a> ReplayAccumulator<'a> {
     /// Advance the structural commitments over an unsigned input. Historical
     /// role authorization and the STF are separate relations.
     pub fn push_replay(&mut self, inputs: &ReplayInputs) -> Result<B256> {
-        let raw = inputs.as_ssz_bytes();
+        inputs.verify_scheduled_time(self.schedule)?;
+        ensure!(
+            (MIN_CANDIDATE_BYTES..=MAX_CANDIDATE_BYTES)
+                .contains(&inputs.body.context.max_candidate_bytes),
+            "candidate byte limit outside protocol bounds"
+        );
         inputs.verify_body_commitments()?;
+        let raw = inputs.as_ssz_bytes();
         let block = derive_block_id(HeaderRoot(Hash(inputs.header.tree_hash_root().0)))
             .0
             .0;
@@ -544,6 +575,8 @@ impl<'a> ReplayAccumulator<'a> {
         Ok(self.digest)
     }
 
+    // Both the standalone input path and compact reconstruction have checked
+    // the Open against this accumulator's schedule before reaching the fold.
     fn push_inputs(
         &mut self,
         r: &ReplayInputs,
@@ -564,7 +597,6 @@ impl<'a> ReplayAccumulator<'a> {
                 && h.parent_id == self.parent.0,
             "record outside manifest history"
         );
-        r.verify_scheduled_time(self.schedule)?;
         ensure!(
             self.version == r.body.context.protocol_version
                 && self

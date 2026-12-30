@@ -2221,7 +2221,9 @@ fn signed_h1_with_unassigned_key(
     let network = journal.network_instance_id.0;
     input.body.auction_mut().unwrap().bid.sequencer_key_id = keys[0].id(network);
     input.body.context.validator_key_id = keys[1].id(network);
-    let revised = input.reconstruct(schedule)?;
+    let open =
+        metis_protocol::normal::ScheduledOpen::new(schedule, input.body.context.execution_time)?;
+    let revised = input.reconstruct(open)?;
     let input = revised.inputs();
     let auction = input.body.auction().unwrap();
     assert_eq!(auction.selection.winning_bid, auction.bid.id());

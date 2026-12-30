@@ -429,6 +429,49 @@ func TestDeadlineAndPreparedRestart(t *testing.T) {
 	}
 }
 
+func TestSummarizeReplayRangeBounds(t *testing.T) {
+	raw, err := os.ReadFile("../spec/testvectors/normal.ssz")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cases := compactVectors(t).CandidateLimits
+	if len(cases) != 4 {
+		t.Fatalf("got %d candidate limit cases", len(cases))
+	}
+	for _, tc := range cases {
+		limit := tc.Limit
+		r, err := protocol.DecodeRecord(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.Open.MaxCandidateBytes = limit
+		testda.RecommitRecord(t, r)
+		wire, err := r.MarshalSSZ()
+		if err != nil {
+			t.Fatal(err)
+		}
+		load := func(uint64) (protocol.ReplayRecord, error) { return r.ReplayInputs() }
+		summary, err := SummarizeReplayRange(1, 1, load, v1Schedule)
+		m, _, buildErr := BuildBatch([][]byte{wire}, v1Schedule)
+		if tc.Valid {
+			if err != nil || buildErr != nil || m.CheckReplayCommitments(summary) != nil {
+				t.Errorf("valid limit %d: summary %v, build %v", limit, err, buildErr)
+			}
+		} else if err == nil || !strings.Contains(err.Error(), "candidate byte limit outside protocol bounds") || !errors.Is(buildErr, errCompact) {
+			t.Errorf("invalid limit %d: summary %v, build %v", limit, err, buildErr)
+		}
+	}
+	if _, err := SummarizeReplayRange(2, 2, func(uint64) (protocol.ReplayRecord, error) {
+		r, err := protocol.DecodeRecord(raw)
+		if err != nil {
+			return protocol.ReplayRecord{}, err
+		}
+		return r.ReplayInputs()
+	}, v1Schedule); err == nil {
+		t.Error("accepted H1 for a requested H2 range")
+	}
+}
+
 func TestCollectionRejectsWrongSignerKeysBeforePersistence(t *testing.T) {
 	auction, heads := mixedRecords(t)
 	mixed := testarchive.Records(t, "../spec/testvectors/production/mixed.json")

@@ -7,8 +7,8 @@ use metis_protocol::{
         AuctionProduction, Bid, BuildContext, CandidateBytes, DecisionEvidence, Head, Header,
         INVALID_CANDIDATE_SSZ, INVALID_EXECUTION_BLOCK_SIZE, INVALID_KEY_REVEAL, INVALID_PAYLOAD,
         MAX_CANDIDATE_BYTES, MAX_RECORD_BYTES, MIN_CANDIDATE_BYTES, NO_REVEAL, NORMAL, Production,
-        RESULT_PACING_SECONDS, ReconstructedReplay, ReplayInputs, ResultBody, Selection,
-        ValidatorProduction,
+        RESULT_PACING_SECONDS, ReconstructedReplay, ReplayInputs, ResultBody, ScheduledOpen,
+        Selection, ValidatorProduction,
     },
     payload::{CANDIDATE_OBJECT, NATIVE_SSZ, ObjectDescriptor},
 };
@@ -204,12 +204,12 @@ pub(super) fn restore(
         network == schedule.network().0,
         "unexpected compact network"
     );
-    let rules = schedule.open_rules(execution_time)?;
+    let open = ScheduledOpen::new(schedule, execution_time)?;
     let parent_id = parent.block_id;
     let context = BuildContext {
         validator_key_id,
         network_instance_id: network,
-        protocol_version: rules.protocol_version,
+        protocol_version: open.version(),
         parent,
         height,
         open_time,
@@ -295,5 +295,5 @@ pub(super) fn restore(
         },
         original_input,
     }
-    .reconstruct(schedule)
+    .reconstruct(open)
 }

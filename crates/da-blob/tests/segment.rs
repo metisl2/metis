@@ -1,6 +1,7 @@
 mod common;
 
 use alloy_primitives::hex;
+use metis_da_blob::manifest::BatchBudgetError;
 use metis_da_blob::{BLOB_BYTES, SEGMENT_CONTEXT_BYTES, pair, segment_public_values};
 
 // Independent byte projection for signed fixture comparisons. Offsets refer
@@ -231,6 +232,12 @@ fn compact_projection_and_limits() -> anyhow::Result<()> {
         assert_eq!(err.to_string(), expected, "{case}");
     }
     assert_eq!(locator_visits, [0; 3]);
+    let err =
+        visit_proven_stream(&bytes(&v["same"]), 7, |_| panic!("framing exceeded")).unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<BatchBudgetError>(),
+        Some(&BatchBudgetError::Framing)
+    );
     for case in v["failures"].as_array().unwrap() {
         let name = case[0].as_str().unwrap();
         let mut stream = bytes(&v[name]);
@@ -241,7 +248,16 @@ fn compact_projection_and_limits() -> anyhow::Result<()> {
             Ok(())
         })
         .unwrap_err();
-        assert_eq!(err.to_string(), "batch raw byte budget exceeded");
+        let expected = match case[3].as_str().unwrap() {
+            "Q" => BatchBudgetError::Compact,
+            "R" => BatchBudgetError::Expanded,
+            _ => panic!("{case}"),
+        };
+        assert_eq!(
+            err.downcast_ref::<BatchBudgetError>(),
+            Some(&expected),
+            "{case}"
+        );
         assert_eq!(case[2], calls);
 
         // Keep q unchanged but fail during decoding, after Q and before R.
@@ -256,7 +272,7 @@ fn compact_projection_and_limits() -> anyhow::Result<()> {
             _ => panic!("{case}"),
         };
         let expected = match case[3].as_str().unwrap() {
-            "Q" => "batch raw byte budget exceeded",
+            "Q" => "batch compact byte budget exceeded (Q)",
             "R" => decode_error,
             _ => panic!("{case}"),
         };
@@ -330,7 +346,7 @@ fn compact_batch_budget_with_dictionary() -> anyhow::Result<()> {
     assert_eq!(u64::from_le_bytes(first[6..14].try_into()?), 16_641_760);
     for (q, expected) in [
         (33_292_288u64, "truncated Zstd frame descriptor"),
-        (33_292_289, "batch raw byte budget exceeded"),
+        (33_292_289, "batch compact byte budget exceeded (Q)"),
     ] {
         let mut stream = u32::try_from(first.len() + 22 + 1)?.to_le_bytes().to_vec();
         stream.extend(first);
@@ -388,8 +404,8 @@ fn compact_batch_statement_budget() -> anyhow::Result<()> {
             );
             if limit == 1631 {
                 assert_eq!(
-                    result.unwrap_err().to_string(),
-                    "batch raw byte budget exceeded"
+                    result.unwrap_err().downcast_ref::<BatchBudgetError>(),
+                    Some(&BatchBudgetError::Expanded)
                 );
                 assert_eq!(calls, provisional, "{layout}");
             } else {
@@ -635,6 +651,46 @@ fn published_segment_and_pair_match_go_blobs() -> anyhow::Result<()> {
 }
 
 #[test]
+fn standalone_replay_candidate_limits() -> anyhow::Result<()> {
+    use metis_da_blob::manifest::{BatchManifest, ReplayAccumulator};
+    use metis_protocol::{
+        ReplaySchedule,
+        normal::{ReplayRecord, ScheduledOpen},
+    };
+    use serde_json::Value;
+
+    let cases: Value =
+        serde_json::from_str(include_str!("../../../spec/testvectors/da/compact.json"))?;
+    let segment: Value = serde_json::from_str(include_str!(
+        "../../../spec/testvectors/da/segment/manifest.json"
+    ))?;
+    let m: BatchManifest = serde_json::from_value(segment["Manifest"].clone())?;
+    let signed =
+        ReplayRecord::decode_canonical(include_bytes!("../../../spec/testvectors/normal.ssz"))?;
+    let limits = cases["candidateLimits"].as_array().unwrap();
+    assert_eq!(limits.len(), 4);
+    for case in limits {
+        let mut changed = signed.replay_inputs();
+        changed.body.context.max_candidate_bytes = case["limit"].as_u64().unwrap();
+        let mut replay = ReplayAccumulator::new(&m)?;
+        if case["valid"].as_bool().unwrap() {
+            let open = ScheduledOpen::new(
+                ReplaySchedule::client(m.network_instance_id),
+                m.start_execution_time,
+            )?;
+            replay.push_replay(changed.reconstruct(open)?.inputs())?;
+        } else {
+            changed.header.body_root = changed.body.root();
+            assert_eq!(
+                replay.push_replay(&changed).unwrap_err().to_string(),
+                "candidate byte limit outside protocol bounds"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn zstd_and_plain_record_share_replay_commitment() -> anyhow::Result<()> {
     use alloy_primitives::B256;
     use metis_da_blob::manifest::{BatchManifest, ReplayAccumulator};
@@ -672,7 +728,10 @@ fn zstd_and_plain_record_share_replay_commitment() -> anyhow::Result<()> {
             |_| anyhow::bail!("visited record outside budget"),
         )
         .unwrap_err();
-    assert_eq!(error.to_string(), "batch raw byte budget exceeded");
+    assert_eq!(
+        error.downcast_ref::<BatchBudgetError>(),
+        Some(&BatchBudgetError::Expanded)
+    );
     let mut tampered = signed;
     tampered.body.auction_mut().unwrap().selection.signed_time += 1;
     assert!(tampered.replay_inputs().verify_body_commitments().is_err());
@@ -1008,7 +1067,10 @@ fn expanded_batch_limit_across_segments() -> anyhow::Result<()> {
     })?;
     assert_eq!((heights, expanded), (16, 33_292_288));
     let err = visit_proven_stream(overflow, usize::MAX, |_| Ok(())).unwrap_err();
-    assert_eq!(err.to_string(), "batch raw byte budget exceeded");
+    assert_eq!(
+        err.downcast_ref::<BatchBudgetError>(),
+        Some(&BatchBudgetError::Expanded)
+    );
     Ok(())
 }
 
@@ -1324,6 +1386,9 @@ fn proven_replay_stream_rejects_authentication_suffix_and_over_budget() -> anyho
         panic!("visited over-budget segment")
     })
     .unwrap_err();
-    assert_eq!(err.to_string(), "batch raw byte budget exceeded");
+    assert_eq!(
+        err.downcast_ref::<BatchBudgetError>(),
+        Some(&BatchBudgetError::Expanded)
+    );
     Ok(())
 }

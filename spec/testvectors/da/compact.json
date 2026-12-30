@@ -151,6 +151,24 @@
       "block": "0xea8826517e54254030b2d3b4401fef520f35fd5b12d6bde3cb616598adb336f9"
     }
   ],
+  "candidateLimits": [
+    {
+      "limit": 1048575,
+      "valid": false
+    },
+    {
+      "limit": 1048576,
+      "valid": true
+    },
+    {
+      "limit": 8388608,
+      "valid": true
+    },
+    {
+      "limit": 8388609,
+      "valid": false
+    }
+  ],
   "candidateTails": {
     "first": 8,
     "second": 9,
