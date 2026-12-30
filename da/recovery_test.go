@@ -1992,32 +1992,7 @@ func TestCompetingAcceptedPrefixAndReorg(t *testing.T) {
 }
 
 func TestCompressedHistorySoftEstimate(t *testing.T) {
-	f, err := os.Open("../spec/testvectors/normal-history.tar.gz")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = f.Close() }()
-	g, err := gzip.NewReader(f)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = g.Close() }()
-	tr := tar.NewReader(g)
-	entries := map[string][]byte{}
-	for {
-		h, e := tr.Next()
-		if errors.Is(e, io.EOF) {
-			break
-		}
-		if e != nil {
-			t.Fatal(e)
-		}
-		b, e := io.ReadAll(tr)
-		if e != nil {
-			t.Fatal(e)
-		}
-		entries[h.Name] = b
-	}
+	entries := normalHistory(t)
 	var b batchStream
 	// Repeat the archived inputs until their uncompressed size crosses the soft target.
 	var sample segmentEncoder

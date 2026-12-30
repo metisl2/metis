@@ -17,6 +17,7 @@ import (
 	"github.com/ethereum/go-ethereum/crypto/kzg4844"
 	"github.com/ethereum/go-ethereum/ethdb"
 	"github.com/ethereum/go-ethereum/ethdb/pebble"
+	"golang.org/x/sync/singleflight"
 
 	"github.com/metisl2/metis/protocol"
 )
@@ -27,8 +28,8 @@ type Archive struct {
 	writer       sync.Mutex
 	handoff      sync.RWMutex
 	handoffErr   error
-	replayMu     sync.Mutex
-	replayHashes lru.BasicLRU[common.Hash, []common.Hash]
+	replayChecks singleflight.Group
+	replayHashes *lru.SizeConstrainedCache[common.Hash, []byte]
 }
 
 // SettlementTarget identifies a publication destination. Approved changes to
@@ -67,9 +68,15 @@ func OpenArchive(dir string, readonly bool) (*Archive, error) {
 	if err != nil {
 		return nil, err
 	}
-	// Each entry holds at most maxBatchHeights RecordHashes, never witnesses.
-	const cachedBatches = 8
-	a := &Archive{db: db, replayHashes: lru.NewBasicLRU[common.Hash, []common.Hash](cachedBatches)}
+	// Budget for eight full batches, including their IDs. Shorter batches
+	// share that space. Only authenticated RecordHashes are cached.
+	budget := 8 * (maxBatchHeights + 1) * common.HashLength
+	a := &Archive{
+		db: db,
+		replayHashes: lru.NewSizeConstrainedCacheWithKeySize[common.Hash, []byte](budget, func(common.Hash) uint64 {
+			return common.HashLength
+		}),
+	}
 	if !readonly {
 		found, err := db.Has([]byte(sealingKey))
 		if err == nil && found {
@@ -141,38 +148,54 @@ func (a *Archive) PreparedInput(batch common.Hash, height uint64, kind ProverInp
 // Authenticate the ordered pins against the Manifest once per cached Batch.
 // A read always checks the current object's hash, including after a repair.
 func (a *Archive) checkReplayHash(p Prepared, r *preparedReplay) error {
-	a.replayMu.Lock()
-	defer a.replayMu.Unlock()
-	m := p.Manifest
-	if hashes, ok := a.replayHashes.Get(p.ID); ok {
-		if hashes[r.Header.Height-m.StartHeight] != r.hash {
-			return errUnusableArtifact
+	hashes, ok := a.replayHashes.Get(p.ID)
+	if !ok {
+		// Collapse only identical cold reads. Never hold the cache lock over I/O.
+		value, err, _ := a.replayChecks.Do(string(p.ID[:]), func() (any, error) {
+			if cached, ok := a.replayHashes.Get(p.ID); ok {
+				return cached, nil
+			}
+			return a.loadReplayHashes(p, r)
+		})
+		if err != nil {
+			return err
 		}
-		return nil
+		hashes = value.([]byte)
 	}
-	hashes := make([]common.Hash, m.EndHeight-m.StartHeight+1)
+	// Even a caller joining a successful scan must match its own pin.
+	offset := (r.Header.Height - p.Manifest.StartHeight) * common.HashLength
+	if !bytes.Equal(hashes[offset:offset+common.HashLength], r.hash[:]) {
+		return errUnusableArtifact
+	}
+	return nil
+}
+
+func (a *Archive) loadReplayHashes(p Prepared, r *preparedReplay) ([]byte, error) {
+	m := p.Manifest
+	count := m.EndHeight - m.StartHeight + 1
+	hashes := make([]byte, 0, count*common.HashLength)
 	sum := m.InitialReplayCommitment()
-	for i := range hashes {
-		h := m.StartHeight + uint64(i)
+	for i := range count {
+		h := m.StartHeight + i
 		hash := r.hash
 		if h != r.Header.Height {
 			raw, err := a.pinnedInput(p.ID, h, ReplayInput)
 			if err != nil {
-				return err
+				return nil, err
 			}
 			hash, err = protocol.ReplayRecordHash(h, raw)
 			if err != nil {
-				return errUnusableArtifact
+				return nil, errUnusableArtifact
 			}
 		}
-		hashes[i] = hash
+		hashes = append(hashes, hash[:]...)
 		sum = appendReplayHash(sum, hash)
 	}
 	if sum != m.ReplayCommitment {
-		return errUnusableArtifact
+		return nil, errUnusableArtifact
 	}
 	a.replayHashes.Add(p.ID, hashes)
-	return nil
+	return hashes, nil
 }
 
 type preparedReplay struct {
