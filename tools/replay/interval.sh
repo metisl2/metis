@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-node tools/run-go-tests.mjs ./rpc TestArchivedWitnessRPC
+bash tools/replay/witness.sh
 node tools/run-go-tests.mjs ./rpc TestArchivedSystemIntervals/origin-genesis
 node tools/run-go-tests.mjs ./rpc TestArchivedSystemIntervals/origin
 bash tools/replay/minbond.sh

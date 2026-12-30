@@ -11,4 +11,5 @@ cp -R "$geth" "$work/geth"
 chmod -R u+w "$work/geth"
 go mod edit -modfile="$work/measure.mod" -replace=github.com/ethereum/go-ethereum="$work/geth"
 node tools/da/instrument-finality.mjs "$work"
-node tools/run-go-tests.mjs ./node -modfile="$work/measure.mod" -mod=readonly -overlay="$work/overlay.json" TestFinalityProjectionCost
+node tools/run-go-tests.mjs ./node -modfile="$work/measure.mod" -mod=readonly -overlay="$work/overlay.json" \
+  TestFinalityProjectionCost --require-subtest=growing_history

@@ -86,6 +86,28 @@ test("a selected subtest must pass along with its parent", async (t) => {
   );
 });
 
+test("required results leave the parent filter intact and reject incomplete runs", async (t) => {
+  const run = fixture(t);
+  const args = ["./sample", "TestOne", "--require-subtest=foo-bar", "--require-subtest=100"];
+  const events = (...children) => [
+    start,
+    event("run", "TestOne"),
+    ...children.flatMap((name) => passed("TestOne/" + name)),
+    event("pass", "TestOne"),
+    end,
+  ];
+  const result = await run(args, events("foo-bar", "100", "extra"));
+  assert.deepEqual(result.args, ["test", "-json", "-count=1", "-run", "^TestOne$", "./sample"]);
+  await assert.rejects(run(args, events("foo-bar")), /TestOne\/100/);
+  await assert.rejects(run(args, events()), /TestOne\/foo-bar, TestOne\/100/);
+  await assert.rejects(run([...args, "TestTwo"], []), /one parent/);
+  await assert.rejects(run(["./sample", "TestOne", "--require-subtest="], []), /nonempty/);
+  await assert.rejects(
+    run(["TestOne", "--require-subtest=100", "--", "one.test"], events("other")),
+    /TestOne\/100/,
+  );
+});
+
 test("each precompiled command must pass independently, even for the same test", async (t) => {
   const run = fixture(t);
   const args = ["TestSafe", "--", "safe.test", "-test.timeout=60s"];
@@ -175,13 +197,19 @@ exit "$RUST_STATUS"
   const parent = "TestArchivedSystemIntervals";
   const queue = parent + "/queue";
   const node = "TestFullOriginQueueAndMinBond";
-  function check(child, code = 0) {
+  function check(child, code = 0, minima = [150, 100]) {
     return spawnSync("bash", ["tools/replay/queue.sh"], {
       cwd: join(import.meta.dirname, ".."),
       env: {
         PATH: dir + ":" + process.env.PATH,
         RPC_EVENTS: [start, event("run", parent), ...child, event("pass", parent), end].join("\n"),
-        NODE_EVENTS: [start, ...passed(node), end].join("\n"),
+        NODE_EVENTS: [
+          start,
+          event("run", node),
+          ...minima.flatMap((amount) => passed(node + "/" + amount)),
+          event("pass", node),
+          end,
+        ].join("\n"),
         RUST_STATUS: String(code),
       },
       encoding: "utf8",
@@ -191,5 +219,10 @@ exit "$RUST_STATUS"
   assert.equal(ok.status, 0, ok.stderr);
   assert.equal(check([]).status, 1);
   assert.equal(check([event("run", queue), event("skip", queue)]).status, 1);
+  for (const minima of [[150], [100], []]) {
+    const result = check(passed(queue), 0, minima);
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /TestFullOriginQueueAndMinBond\/(100|150)/);
+  }
   assert.equal(check(passed(queue), 4).status, 4);
 });

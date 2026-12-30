@@ -113,7 +113,8 @@ check-replay: contracts-build check-blob-go check-blob-rust
 	bash tools/replay/archive.sh gloas
 	bash tools/replay/archive.sh distributed
 	bash tools/replay/archive.sh funds
-	node tools/run-go-tests.mjs ./rpc TestArchivedWitnessRPC
+	bash tools/replay/witness.sh
+	node --test tools/replay/check-selection.mjs
 	bash tools/replay/queue.sh
 	bash tools/replay/minbond.sh
 

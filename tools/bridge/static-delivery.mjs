@@ -203,7 +203,7 @@ async function checkPublicPlan(base, tx, refs, ids, protectedData) {
   });
   const log = file("delivery-plan-" + range + ".log");
   writeFileSync(log, "");
-  const subtests = ["replaced", "reorg"];
+  const subtests = ["exact_and_saved_cold_roots", "replaced", "reorg"];
   if (range === "enabled") subtests.push("protected");
   await runGoTests(["./sdk/bridgeclient", "TestPublicDeliveryPlan"], {
     env: { ...process.env, METIS_PLAN_INPUT: resolve(file(input)) },

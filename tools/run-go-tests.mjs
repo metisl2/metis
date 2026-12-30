@@ -1,16 +1,29 @@
 // Run a single package or an already compiled test command after "--".
-// The same names select the tests and define the required Go events.
+// --require-subtest=NAME adds a required result without narrowing the Go filter.
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { createInterface } from "node:readline";
 import { pathToFileURL } from "node:url";
 
-function invocation(args) {
+function invocation(args, subtests) {
   const split = args.indexOf("--");
   const command = split < 0 ? [] : args.slice(split + 1);
   const selected = split < 0 ? args.slice(1) : args.slice(0, split);
-  const flags = selected.filter((s) => s.startsWith("-"));
-  const names = selected.filter((s) => !s.startsWith("-"));
+  const flags = [];
+  const names = [];
+  const children = [...subtests];
+  const prefix = "--require-subtest=";
+  for (const arg of selected) {
+    if (arg.startsWith(prefix)) children.push(arg.slice(prefix.length));
+    else if (arg.startsWith("-")) flags.push(arg);
+    else names.push(arg);
+  }
+  if (
+    children.length &&
+    (names.length !== 1 || names[0].includes("/") || children.some((s) => !/^[\w-]+$/.test(s)))
+  ) {
+    throw new Error("Required subtests need one parent test and nonempty child names");
+  }
   if (
     !names.length ||
     names.some((s) => !/^Test\w+(?:\/[\w-]+)?$/.test(s)) ||
@@ -39,18 +52,17 @@ function invocation(args) {
         "-test.run=" + filter,
       ]
     : ["test", "-json", "-count=1", ...flags, "-run", filter, args[0]];
-  return { names, goArgs };
+  const required = new Set(names);
+  for (const name of names) required.add(name.split("/")[0]);
+  for (const child of children) required.add(names[0] + "/" + child);
+  return { required, goArgs };
 }
 
 export async function runGoTests(
   args,
   { env, subtests = [], write = (s) => process.stdout.write(s) } = {},
 ) {
-  const { names, goArgs } = invocation(args);
-  if (subtests.length && names.length !== 1) throw new Error("Subtests require one parent test");
-  const required = new Set(names);
-  for (const name of names) required.add(name.split("/")[0]);
-  for (const subtest of subtests) required.add(names[0] + "/" + subtest);
+  const { required, goArgs } = invocation(args, subtests);
   const running = new Set();
   let pkg,
     failure,
