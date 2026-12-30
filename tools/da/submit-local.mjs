@@ -33,12 +33,15 @@ function checkReceiptIdentity(receipt, hash, account) {
     account.address.toLowerCase(),
     "local settlement signer changed",
   );
+  assert.ok(receipt.blockHash, "local settlement receipt missing block hash");
 }
 
-export async function readLocalAcceptance(reader, { transactionHash }) {
+export async function readLocalAcceptance(reader, { transactionHash, blockHash }) {
   assert.ok(transactionHash, "RangeAccepted event missing transaction hash");
+  assert.ok(blockHash, "RangeAccepted event missing block hash");
   const receipt = await reader.getTransactionReceipt({ hash: transactionHash });
   checkReceiptIdentity(receipt, transactionHash, prover);
+  assert.equal(receipt.blockHash, blockHash, "RangeAccepted event and receipt block mismatch");
   assert.equal(receipt.status, "success");
   return receipt;
 }

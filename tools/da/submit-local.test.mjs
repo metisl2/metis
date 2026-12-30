@@ -156,6 +156,18 @@ test("an orphaned block or missing proof stops the Prover before signing", async
   }
 });
 
+test("local submissions require a block hash before reading the pin or acceptance", async () => {
+  for (const step of ["pin", "accepted"]) {
+    const input = submission();
+    input[step].blockHash = null;
+    await assert.rejects(submitLocalRange(input), ({ cause }) => {
+      assert.match(cause.message, /missing block hash/);
+      return true;
+    });
+    assert.deepEqual(input.writes, step === "pin" ? ["pin"] : ["pin", "acceptRange"]);
+  }
+});
+
 test("an unrelated receipt cannot supply block or execution details for the pin", async () => {
   for (const mismatch of [{ transactionHash: acceptanceHash }, { from: prover.address }]) {
     const input = submission();
@@ -227,12 +239,23 @@ test("a reverted acceptance keeps both receipt identities even without a Geth tr
 
 test("resume requires the recorded transaction and a successful Prover receipt", async () => {
   const { reader, accepted } = submission();
-  const event = { transactionHash: acceptanceHash };
+  const event = { transactionHash: acceptanceHash, blockHash: accepted.blockHash };
   assert.equal(await readLocalAcceptance(reader, event), accepted);
   await assert.rejects(
     readLocalAcceptance(reader, { transactionHash: null }),
     /missing transaction hash/,
   );
+  await assert.rejects(
+    readLocalAcceptance(reader, { ...event, blockHash: null }),
+    /missing block hash/,
+  );
+  await assert.rejects(
+    readLocalAcceptance(reader, { ...event, blockHash: word(13) }),
+    /block mismatch/,
+  );
+  accepted.blockHash = null;
+  await assert.rejects(readLocalAcceptance(reader, event), /missing block hash/);
+  accepted.blockHash = event.blockHash;
   accepted.from = deployer.address;
   await assert.rejects(readLocalAcceptance(reader, event), /local settlement signer changed/);
   accepted.from = prover.address;
