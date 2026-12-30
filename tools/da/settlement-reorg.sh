@@ -10,11 +10,7 @@ export COMPOSE_PROJECT_NAME="metis-$(basename "$work" | tr '[:upper:].' '[:lower
 export METIS_PEER_NETWORK="${COMPOSE_PROJECT_NAME}_peers"
 compose=(docker compose -f tools/l1/compose.yaml -f tools/da/partition.yaml)
 trap 'if [[ $? == 0 ]]; then "${compose[@]}" --profile da down --volumes; else echo "Retained failed gate in $work" >&2; fi' EXIT
-generator=${ETHGEN:-.local/bin/ethgen}
-if [[ ! -x "$generator" && -z ${ETHGEN:-} ]]; then
-  mkdir -p .local/bin
-  GOBIN="$PWD/.local/bin" go install github.com/islishude/eth-genesis-generator/cmd/ethgen@v0.0.3
-fi
+source tools/l1/ethgen.sh
 deployer_prefund=$(node tools/bridge/accounts.mjs deployer-prefund)
 "$generator" init --preset-base minimal --out "$work" --chain-id 754157 --validator-count 64 --fork gloas \
   --execution-contracts system,utils --consensus-param SLOT_DURATION_MS=3000 \

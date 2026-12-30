@@ -19,6 +19,44 @@ function fixture(t) {
   return work;
 }
 
+test("new networks ignore the unversioned ethgen cache and reuse the pinned generator", async (t) => {
+  const work = fixture(t);
+  const bin = join(work, ".local/bin");
+  mkdirSync(bin, { recursive: true });
+  writeFileSync(join(bin, "ethgen"), "#!/bin/sh\nexit 1\n", { mode: 0o700 });
+  writeFileSync(
+    join(work, "go"),
+    `#!/bin/sh
+set -eu
+test "$1" = install
+echo "$2" >> installs
+cp .local/bin/ethgen "$GOBIN/ethgen"`,
+    { mode: 0o700 },
+  );
+  const resolve = (ETHGEN) =>
+    invoke(
+      "bash",
+      [
+        "-ec",
+        'source "$1"; test -x "$generator"; echo "$generator"',
+        "test",
+        join(cwd, "tools/l1/ethgen.sh"),
+      ],
+      {
+        cwd: work,
+        env: { ...process.env, PATH: work + ":" + process.env.PATH, ETHGEN },
+      },
+    );
+  const installed = (await resolve("")).stdout.trim();
+  assert.notEqual(installed, join(bin, "ethgen"));
+  assert.equal((await resolve("")).stdout.trim(), installed);
+  assert.equal((await resolve(join(bin, "ethgen"))).stdout.trim(), join(bin, "ethgen"));
+  assert.equal(
+    readFileSync(join(work, "installs"), "utf8"),
+    "github.com/islishude/eth-genesis-generator/cmd/ethgen@v0.0.5\n",
+  );
+});
+
 test("reject delayed forks, single wallets and missing signing histories before starting a validator", async (t) => {
   const work = fixture(t);
   const write = (name, data) => writeFileSync(join(work, name), data);
@@ -302,7 +340,17 @@ check_resume_period "$2"`,
   await assert.rejects(check(512), /Missing sync committee period 4 after saved slot 238/);
 });
 
-test("an interrupted restart rediscovers the common tip before restarting both validators", async (t) => {
+const minimalSpec = {
+  PRESET_BASE: "minimal",
+  GLOAS_FORK_EPOCH: "0",
+  SLOTS_PER_EPOCH: "8",
+  EPOCHS_PER_SYNC_COMMITTEE_PERIOD: "8",
+  CHURN_LIMIT_QUOTIENT_GLOAS: "16",
+  CONSOLIDATION_CHURN_LIMIT_QUOTIENT: "32",
+  MAX_PER_EPOCH_ACTIVATION_CHURN_LIMIT_GLOAS: "128000000000",
+};
+
+function bridgeRestart(t) {
   const work = fixture(t);
   const write = (name, value) => writeFileSync(join(work, name), value);
   const command = (name, script) =>
@@ -329,6 +377,7 @@ case "$*" in
   "volume inspect dual_validator-data") exit 1 ;;
   "volume inspect dual_prysm-validator dual_lighthouse-validator") ;;
   *" config --format json") echo '{"name":"dual"}' ;;
+  *" port bn1 "*) echo '127.0.0.1:5052' ;;
   *" port "*) echo '127.0.0.1:1234' ;;
   *" ps -q "*) echo peer ;;
   "logs peer") echo 'Running node with peer id of test' ;;
@@ -344,7 +393,8 @@ esac`,
     "curl",
     `
 case "$*" in
-  */config/spec) echo '{"data":{"PRESET_BASE":"minimal","GLOAS_FORK_EPOCH":"0","SLOTS_PER_EPOCH":"8","EPOCHS_PER_SYNC_COMMITTEE_PERIOD":"8"}}' ;;
+  *:5052/eth/v1/config/spec) cat "$METIS_BRIDGE_WORK/bn1.json" ;;
+  */config/spec) cat "$METIS_BRIDGE_WORK/bn0.json" ;;
   */genesis/validators) echo '{"data":[{"validator":{"pubkey":"a"}},{"validator":{"pubkey":"b"}}]}' ;;
   */genesis) echo '{}' ;;
   *eth_chainId*) echo '{"result":"0xb81ed"}' ;;
@@ -384,6 +434,31 @@ chmod +x "$4"`,
       },
     });
   const read = (file) => readFileSync(join(work, file), "utf8").trim();
+  const spec = (node, changes = {}) =>
+    write(node + ".json", JSON.stringify({ data: { ...minimalSpec, ...changes } }));
+  spec("bn0");
+  spec("bn1");
+  return { work, up, read, spec };
+}
+
+test("require minimal Gloas churn on both Beacons before resuming either validator", async (t) => {
+  const { work, up, read, spec } = bridgeRestart(t);
+  for (const [node, change] of [
+    ["bn1", { CHURN_LIMIT_QUOTIENT_GLOAS: "32768" }],
+    ["bn0", { CONSOLIDATION_CHURN_LIMIT_QUOTIENT: "65536" }],
+    ["bn1", { MAX_PER_EPOCH_ACTIVATION_CHURN_LIMIT_GLOAS: "256000000000" }],
+    ["bn0", { CHURN_LIMIT_QUOTIENT_GLOAS: undefined }],
+  ]) {
+    spec(node, change);
+    await assert.rejects(up(121, 102), /minimal Gloas configuration/);
+    assert(!existsSync(join(work, "beacon-revalidated.json")));
+    assert.equal(read("validators"), "stopped");
+    spec(node);
+  }
+});
+
+test("an interrupted restart rediscovers the common tip before restarting both validators", async (t) => {
+  const { work, up, read } = bridgeRestart(t);
   await assert.rejects(up(58, 49), /Cannot authenticate finality/);
   assert.equal(read("validators"), "stopped");
   assert(!existsSync(join(work, "beacon-resume.json")));

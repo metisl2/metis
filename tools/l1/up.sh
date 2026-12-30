@@ -7,7 +7,6 @@ if (( $# )) || [[ ${L1_PRESET:-minimal} != minimal ]]; then
 fi
 work=${METIS_L1_DATA:-build/l1}
 compose=(docker compose -f tools/l1/compose.yaml)
-ethgen_version=v0.0.3
 mkdir -p "$(dirname "$work")"
 export METIS_L1_DATA
 METIS_L1_DATA=$(cd "$(dirname "$work")" && pwd)/$(basename "$work")
@@ -15,11 +14,7 @@ if [[ ! -e "$work/network/consensus/genesis.ssz" ]]; then
   mkdir -p build
   stage=$(mktemp -d build/l1-init.XXXXXX)
   trap 'rm -rf "$stage"' EXIT
-  generator=${ETHGEN:-"$PWD/.local/bin/ethgen"}
-  if [[ ! -x "$generator" && -z "${ETHGEN:-}" ]]; then
-    mkdir -p "${generator%/*}"
-    GOBIN="${generator%/*}" go install "github.com/islishude/eth-genesis-generator/cmd/ethgen@$ethgen_version"
-  fi
+  source tools/l1/ethgen.sh
   "$generator" init --preset-base minimal --out "$stage" --chain-id 754157 --validator-count 128 \
     --fork gloas --execution-contracts system,utils --consensus-param SLOT_DURATION_MS=3000
   "$generator" generate --config "$stage/genesis.yaml" --out "$stage/network"

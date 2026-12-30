@@ -65,10 +65,7 @@ esac
 mkdir -p "$work" "$work/site" "$work/window"
 if [[ ! -s "$work/compose-project" ]]; then printf '%s\n' "$project" > "$work/compose-project"; fi
 if [[ ! -f "$work/network/consensus/genesis.ssz" ]]; then
-  generator=${ETHGEN:-.local/bin/ethgen}
-  if [[ ! -x "$generator" && -z ${ETHGEN:-} ]]; then
-    mkdir -p .local/bin; GOBIN="$PWD/.local/bin" go install github.com/islishude/eth-genesis-generator/cmd/ethgen@v0.0.3
-  fi
+  source tools/l1/ethgen.sh
   deployer_prefund=$(node tools/bridge/accounts.mjs deployer-prefund)
   "$generator" init --preset-base minimal --out "$work" --chain-id 754157 --validator-count 64 --fork gloas --execution-contracts system,utils --consensus-param SLOT_DURATION_MS=3000 --prefund "$deployer_prefund"
   "$generator" generate --config "$work/genesis.yaml" --out "$work/network"

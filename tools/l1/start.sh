@@ -91,8 +91,15 @@ EL_PEER="${enode%@*}@$(peer_ip el0):30303"
 "${compose[@]}" up -d el1 bn1
 bn1=$(endpoint bn1 5052)
 wait_beacon "$bn1"
+# Older ethgen files omit these Gloas limits. A client can then fall back
+# to mainnet churn even when it reports the minimal preset.
 for bn in "$bn0" "$bn1"; do
-  curl -fsS --max-time 3 "$bn/eth/v1/config/spec" | jq -e '.data | .PRESET_BASE == "minimal" and (.GLOAS_FORK_EPOCH|tonumber) == 0' >/dev/null
+  curl -fsS --max-time 3 "$bn/eth/v1/config/spec" | jq -e '.data |
+    .PRESET_BASE == "minimal" and .GLOAS_FORK_EPOCH == "0" and
+    .CHURN_LIMIT_QUOTIENT_GLOAS == "16" and
+    .CONSOLIDATION_CHURN_LIMIT_QUOTIENT == "32" and
+    .MAX_PER_EPOCH_ACTIVATION_CHURN_LIMIT_GLOAS == "128000000000"' >/dev/null ||
+    { echo "Expected minimal Gloas configuration at $bn/eth/v1/config/spec. Check $config before signing." >&2; exit 1; }
 done
 # Check the exact registry before either validator can sign. The two
 # clients import disjoint directories from this same set.

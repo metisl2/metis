@@ -6,11 +6,7 @@ mkdir -p build
 work=$(mktemp -d build/checkpoint.XXXXXX)
 export COMPOSE_PROJECT_NAME="metis-checkpoint-$(basename "$work" | tr '[:upper:].' '[:lower:]-')"
 trap 'docker compose -p "$COMPOSE_PROJECT_NAME" -f tools/l1/compose.yaml down --volumes' EXIT
-generator=${ETHGEN:-.local/bin/ethgen}
-if [[ ! -x "$generator" ]]; then
-  mkdir -p .local/bin
-  GOBIN="$PWD/.local/bin" go install github.com/islishude/eth-genesis-generator/cmd/ethgen@v0.0.3
-fi
+source tools/l1/ethgen.sh
 registrar_prefund=$(node tools/bridge/accounts.mjs registrar-prefund)
 deployer_prefund=$(node tools/bridge/accounts.mjs deployer-prefund)
 "$generator" init --preset-base minimal --out "$work" --chain-id 754157 --validator-count 64 --fork gloas \

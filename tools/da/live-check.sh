@@ -14,11 +14,7 @@ cleanup(){
   docker compose -p "$COMPOSE_PROJECT_NAME" -f tools/l1/compose.yaml --profile da down --volumes
 }
 trap cleanup EXIT
-generator=${ETHGEN:-.local/bin/ethgen}
-if [[ ! -x "$generator" ]]; then
-  mkdir -p .local/bin
-  GOBIN="$PWD/.local/bin" go install github.com/islishude/eth-genesis-generator/cmd/ethgen@v0.0.3
-fi
+source tools/l1/ethgen.sh
 deployer_prefund=$(node tools/bridge/accounts.mjs deployer-prefund)
 "$generator" init --preset-base minimal --out "$work" --chain-id 754157 --validator-count 64 --fork gloas \
   --execution-contracts system,utils --consensus-param SLOT_DURATION_MS=2000 \

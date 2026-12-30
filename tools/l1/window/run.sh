@@ -7,11 +7,7 @@ work=$(mktemp -d build/beacon-window.XXXXXX)
 export METIS_L1_DATA="$PWD/$work" COMPOSE_PROJECT_NAME="metis-window-$(basename "$work" | tr '[:upper:].' '[:lower:]-')"
 compose=(docker compose -f tools/l1/compose.yaml)
 trap '"${compose[@]}" down --volumes' EXIT
-generator=${ETHGEN:-.local/bin/ethgen}
-if [[ ! -x "$generator" ]]; then
-  mkdir -p .local/bin
-  GOBIN="$PWD/.local/bin" go install github.com/islishude/eth-genesis-generator/cmd/ethgen@v0.0.3
-fi
+source tools/l1/ethgen.sh
 slot_seconds=2
 registrar_prefund=$(node tools/bridge/accounts.mjs registrar-prefund)
 deployer_prefund=$(node tools/bridge/accounts.mjs deployer-prefund)

@@ -116,7 +116,7 @@ All local networks use `minimal` with Amsterdam and Gloas active at genesis. The
 
 Use the ethPandaOps `prysm-beacon-chain` and `prysm-validator` images tagged `develop-minimal-5363985`. Both embed the [Prysm release commit](https://github.com/OffchainLabs/prysm/releases/tag/v7.5.0). These minimal builds report `v7.5.0-rc.1` in `--version`. Verify the embedded commit `536398569e03cf34f2cfd6d171ff0c47690d3e18` on both binaries. Compose uses the same Lighthouse image for `bn1`, `lighthouse-validator` and the initial Lighthouse key import.
 
-`tools/l1/up.sh` caches ethgen v0.0.3 in `.local/bin/ethgen`. It creates a 128-validator chain with three-second slots. The checkpoint, DA, settlement and bridge fixtures supply their own 64-validator genesis, normally split 32/32. The partition test gives 16 keys to Prysm and 48 to Lighthouse.
+All local L1 fixtures use [ethgen v0.0.5](https://github.com/islishude/eth-genesis-generator/tree/v0.0.5) from `.local/bin/ethgen-v0.0.5/ethgen`. Set `ETHGEN` to select an explicit binary. The [shared installer](../../tools/l1/ethgen.sh) runs only for new networks. `tools/l1/up.sh` creates a 128-validator chain with three-second slots. The checkpoint, DA, settlement and bridge fixtures supply their own 64-validator genesis, normally split 32/32. The partition test gives 16 keys to Prysm and 48 to Lighthouse.
 
 The standalone `bash tools/l1/checkpoint-live.sh` and `bash tools/l1/window/run.sh` fixtures preallocate 1 test ETH to the [registrar](l1-deployment.md#local-ethereum-roles) at Genesis. Account 0 deploys the HistoryRegistry implementation and proxy. Account 2 pays for registration from its opening balance. The standalone check verifies the balance at block zero and exactly two deployer transactions.
 
@@ -137,6 +137,16 @@ docker compose -f tools/l1/compose.yaml down
 ```
 
 Startup compares the disjoint public keys in `validator-keys.json` with the genesis registry before enabling the validators. The wallets and their signing histories belong to separate clients. Preserve the data directory and the project volumes together. `capture.sh` waits for finality and verifies the same finalized Beacon root and executed parent on both pairs. It writes the authority, evidence and Metis commitments under `$METIS_L1_DATA/source`. `normal-live.sh` signs, exports and independently replays 100 NORMAL blocks. The duty check reports a common finalized root and positive proposal and rewarded vote counts for each group. The check excludes genesis and waits up to four epochs for both groups to have a finalized proposal and positive source and target rewards. The earliest sample ends at finalized slot 24.
+
+Before signing, both Beacon nodes must report the [minimal Gloas limits](https://github.com/ethereum/consensus-specs/blob/v1.7.0/configs/minimal.yaml#L148-L152) at `/eth/v1/config/spec`. A missing or different value stops startup. Check `network/consensus/config.yaml` in the L1 data directory. New networks already include these values.
+
+```yaml
+CHURN_LIMIT_QUOTIENT_GLOAS: 16
+CONSOLIDATION_CHURN_LIMIT_QUOTIENT: 32
+MAX_PER_EPOCH_ACTIVATION_CHURN_LIMIT_GLOAS: 128000000000
+```
+
+Older files can omit these limits. After stopping the old services, add only missing entries on a fixed-validator development chain with no activations, exits or consolidations since genesis. Restart both Beacon clients with the same file. If the stored history depended on different limits or its compatibility is unknown, preserve the original network and use a new directory and project. Startup never replaces existing churn settings or regenerates a saved genesis.
 
 To upgrade an existing dual-client network, pull both Prysm images and `sigp/lighthouse:v9.0.0` before shutdown. Both validator services have new names. Stop the old containers using the previous checkout so they cannot keep signing. Keep the original Compose project, data directory and volumes.
 
