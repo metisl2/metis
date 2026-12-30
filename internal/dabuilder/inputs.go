@@ -13,6 +13,8 @@ import (
 
 	"github.com/metisl2/metis/da"
 	"github.com/metisl2/metis/genesis"
+	"github.com/metisl2/metis/internal/jsonfile"
+	"github.com/metisl2/metis/internal/l1sync"
 	"github.com/metisl2/metis/internal/prepared"
 	"github.com/metisl2/metis/internal/settlementview"
 	metisnode "github.com/metisl2/metis/node"
@@ -20,12 +22,17 @@ import (
 	"github.com/metisl2/metis/prover"
 )
 
-// InputFiles selects optional local artifacts for the same frozen range.
-type InputFiles struct{ Blobs, Transitions string }
+// ExportOptions selects output files and, for a settled range, an optional
+// offline publication proof ending at the last selected Batch.
+type ExportOptions struct {
+	Blobs, Transitions string
+	L1Evidence         string
+	AcceptedID         common.Hash
+}
 
 // ExportInputs verifies Prepared data against the installed node and
 // publishes each requested output only after checking the complete range.
-func ExportInputs(ctx context.Context, out io.Writer, db, dir, source, route string, files InputFiles, ids []common.Hash) error {
+func ExportInputs(ctx context.Context, out io.Writer, db, dir, source, route string, opts ExportOptions, ids []common.Hash) error {
 	img, err := genesis.BuildApproved(source, "contracts/out")
 	if err != nil {
 		return err
@@ -40,11 +47,7 @@ func ExportInputs(ctx context.Context, out io.Writer, db, dir, source, route str
 		return err
 	}
 	defer func() { _ = a.Close() }()
-	view, err := settlementview.Read(ctx, route, img)
-	if err != nil {
-		return err
-	}
-	selected, manifests, err := loadPreparedRange(a, view.Network, ids)
+	selected, manifests, err := loadPreparedRange(a, img.NetworkInstanceID(), ids)
 	if err != nil {
 		return err
 	}
@@ -52,11 +55,15 @@ func ExportInputs(ctx context.Context, out io.Writer, db, dir, source, route str
 	if err != nil {
 		return err
 	}
+	target, err := opts.target(ctx, img, n.History(), route, manifests)
+	if err != nil {
+		return err
+	}
 	type output struct {
 		path string
 		file *os.File
 	}
-	blobs, transitions := output{path: files.Blobs}, output{path: files.Transitions}
+	blobs, transitions := output{path: opts.Blobs}, output{path: opts.Transitions}
 	outputs := []*output{&blobs, &transitions}
 	for _, o := range outputs {
 		if o.path == "" {
@@ -113,7 +120,7 @@ func ExportInputs(ctx context.Context, out io.Writer, db, dir, source, route str
 		ParentOutbox, PostOutbox protocol.OutboxCheckpoint
 		Facts                    []prover.HistoryFact
 		da.SettlementClaims
-	}{selected, prepared.Target(view), parent, post, parentBox, postBox, facts, claims})
+	}{selected, target, parent, post, parentBox, postBox, facts, claims})
 }
 
 func loadPreparedRange(a *da.Archive, network common.Hash, ids []common.Hash) ([]da.Prepared, da.SettledManifests, error) {
@@ -220,4 +227,61 @@ func rangeFacts(ctx context.Context, n *metisnode.Node, records []protocol.Repla
 			prover.HistoryFact{Slot: parent.BeaconSlot, BeaconRoot: parent.BeaconRoot, ExecutionHash: parent.ExecutionHash})
 	}
 	return prover.CanonicalFacts(facts)
+}
+
+func (opts ExportOptions) target(ctx context.Context, img *genesis.Image, history *metisnode.History, route string, manifests da.SettledManifests) (da.SettlementTarget, error) {
+	var target da.SettlementTarget
+	if opts.L1Evidence == "" && opts.AcceptedID == (common.Hash{}) {
+		view, err := settlementview.Read(ctx, route, img)
+		if err != nil {
+			return target, err
+		}
+		return prepared.Target(view), nil
+	}
+	prefix, err := l1sync.VerifyPublications(ctx, img, route, opts.L1Evidence, manifests.Last().EndHeight, opts.AcceptedID)
+	if err != nil {
+		return target, err
+	}
+	if err := matchFinalizedExport(history, prefix, manifests); err != nil {
+		return target, err
+	}
+	pinned, err := jsonfile.Read[settlementview.Identity](route)
+	if err != nil {
+		return target, err
+	}
+	if err = pinned.ValidateSettlement(img); err != nil {
+		return target, err
+	}
+	if err = prefix[len(prefix)-1].Accepted.CheckID(pinned.AcceptedRoute, opts.AcceptedID); err != nil {
+		return target, err
+	}
+	authority := img.SourceAuthority()
+	return da.SettlementTarget{ChainID: authority.Chain.ChainID.String(), GenesisHash: authority.Genesis, Address: pinned.Address, Instance: pinned.Instance}, nil
+}
+
+func matchFinalizedExport(history *metisnode.History, prefix []l1sync.SettlementPublication, manifests da.SettledManifests) error {
+	// A local export may join several Accepted intervals. Check the exact
+	// published partition and every included endpoint, including its Outbox.
+	first, i := manifests.First().StartHeight, 0
+	for _, settlement := range prefix {
+		if settlement.Accepted.H < first {
+			continue
+		}
+		if _, match, err := history.MatchAnchor(settlement.Accepted.StateAnchor); err != nil || match != metisnode.AnchorMatched {
+			return errors.Join(err, errors.New("export differs from installed Accepted endpoint"))
+		}
+		for _, batch := range settlement.Batches {
+			if batch.Manifest.EndHeight < first {
+				continue
+			}
+			if i >= len(manifests) || manifests[i] != batch.Manifest {
+				return errors.New("prepared range differs from finalized publication")
+			}
+			i++
+		}
+	}
+	if i != len(manifests) {
+		return errors.New("incomplete finalized publication for Prepared range")
+	}
+	return nil
 }

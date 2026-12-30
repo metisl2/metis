@@ -3,7 +3,11 @@ package dabuilder
 import (
 	"crypto/mldsa"
 	"crypto/rand"
+	"github.com/metisl2/metis/da"
+	"github.com/metisl2/metis/internal/l1sync"
+	"github.com/metisl2/metis/internal/testarchive"
 	"os"
+	"path/filepath"
 	"slices"
 	"testing"
 
@@ -13,19 +17,7 @@ import (
 )
 
 func TestRangeFactsUnsignedInputs(t *testing.T) {
-	img, err := genesis.BuildApproved("../../spec/genesis", "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	dir := t.TempDir()
-	if err := img.Install(dir); err != nil {
-		t.Fatal(err)
-	}
-	n, err := node.OpenNode(dir, img)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = n.Close() }()
+	n := exportTestNode(t)
 	installed, err := os.ReadFile("../../spec/testvectors/normal.ssz")
 	if err != nil {
 		t.Fatal(err)
@@ -84,5 +76,73 @@ func TestRangeFactsUnsignedInputs(t *testing.T) {
 	}
 	if n.Halted() || n.Head().H != r.Header.Height {
 		t.Fatal("range verification changed the node")
+	}
+}
+
+func exportTestNode(t *testing.T) *node.Node {
+	t.Helper()
+	img, err := genesis.BuildApproved("../../spec/genesis", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	if err := img.Install(dir); err != nil {
+		t.Fatal(err)
+	}
+	n, err := node.OpenNode(dir, img)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = n.Close() })
+	return n
+}
+
+func TestFinalizedExportSelection(t *testing.T) {
+	n := exportTestNode(t)
+	dir := t.TempDir()
+	testarchive.Extract(t, "../../spec/testvectors/normal-history.tar.gz", dir, "1.ssz", "2.ssz")
+	batch := func(raw ...[]byte) da.BatchManifest {
+		t.Helper()
+		m, _, err := da.BuildBatch(raw, v1Schedule)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return m
+	}
+	var records [][]byte
+	var prefix []l1sync.SettlementPublication
+	var split da.SettledManifests
+	for _, name := range []string{"1.ssz", "2.ssz"} {
+		raw, err := os.ReadFile(filepath.Join(dir, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := n.Import(t.Context(), raw); err != nil {
+			t.Fatal(err)
+		}
+		head := n.Head()
+		box, err := n.InstalledOutbox(head)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m := batch(raw)
+		var settlement l1sync.SettlementPublication
+		settlement.Accepted.StateAnchor = head.Anchor(box)
+		settlement.Batches = []l1sync.BatchPublication{{Manifest: m}}
+		prefix = append(prefix, settlement)
+		records = append(records, raw)
+		split = append(split, m)
+	}
+	for _, selection := range []da.SettledManifests{split, split[1:]} {
+		if err := matchFinalizedExport(n.History(), prefix, selection); err != nil {
+			t.Fatal("rejected published selection", err)
+		}
+	}
+	if err := matchFinalizedExport(n.History(), prefix, da.SettledManifests{batch(records...)}); err == nil {
+		t.Fatal("exported a different partition of the same records")
+	}
+	prefix[0].Accepted.Outbox.Root[0] ^= 1
+	if err := matchFinalizedExport(n.History(), prefix, split); err == nil {
+		t.Fatal("matched final head despite a different intermediate Outbox")
 	}
 }
