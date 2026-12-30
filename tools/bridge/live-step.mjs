@@ -47,6 +47,7 @@ const chain = defineChain({
 });
 const l1 = createPublicClient({ chain, transport: http(l1RPC) }),
   l2 = createPublicClient({ transport: http(l2RPC) });
+const upgradeWallet = createWalletClient({ chain, transport: http(submissionRPC) });
 const { config: owners } = load(file("bridge-deployment/plan.json"));
 const read = (client, name, address, functionName, args = []) =>
   client.readContract({ abi: abi(name), address, functionName, args });
@@ -334,7 +335,7 @@ if (action.startsWith("asset-")) {
   await compatibleUpgrade(
     work,
     l1,
-    submissionRPC,
+    upgradeWallet,
     "HistoryRegistry",
     b.HistoryRegistry,
     registered,
@@ -342,13 +343,13 @@ if (action.startsWith("asset-")) {
   const accepted = () =>
     read(l1, "L1Settlement", cfg.settlement, "readAcceptedRecord", [BigInt(alternate.height)]);
   assert.equal((await accepted())[1], alternate.acceptedID);
-  await compatibleUpgrade(work, l1, submissionRPC, "Settlement", b.Settlement, accepted);
+  await compatibleUpgrade(work, l1, upgradeWallet, "Settlement", b.Settlement, accepted);
   const prepared = () =>
     read(l1, "L1BridgeDispatcher", cfg.l1Dispatcher, "genericPrepared", [
       cfg.outboxInstances.m2e.domain,
     ]);
   assert.equal(await prepared(), true);
-  await compatibleUpgrade(work, l1, submissionRPC, "Dispatcher", b.Receiver, prepared);
+  await compatibleUpgrade(work, l1, upgradeWallet, "Dispatcher", b.Receiver, prepared);
   execFileSync("bash", ["tools/bridge/static-delivery.sh", work, l2RPC], {
     stdio: ["ignore", "ignore", "inherit"],
   });
@@ -430,7 +431,7 @@ if (action.startsWith("asset-")) {
   );
   const l1Update = await checkReduction(l1, "L1BridgeHub", cfg.l1Hub);
   save("generic-limits.json", { l1Update, l2Update, reduced });
-  const upgraded = await compatibleUpgrade(work, l1, submissionRPC, "Hub", b.Hub, () =>
+  const upgraded = await compatibleUpgrade(work, l1, upgradeWallet, "Hub", b.Hub, () =>
     Promise.all([
       read(l1, "L1BridgeHub", cfg.l1Hub, "checkpoint"),
       read(l1, "L1BridgeHub", cfg.l1Hub, "maxTargetGas"),

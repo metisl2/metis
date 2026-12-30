@@ -1,7 +1,7 @@
 // An activation receipt and a wallet's finalized storage opening remain usable after the chain advances.
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -9,7 +9,15 @@ import { json } from "node:stream/consumers";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual, promisify } from "node:util";
-import { encodeFunctionData, encodeEventTopics, parseAbi, toHex } from "viem";
+import {
+  encodeFunctionData,
+  encodeEventTopics,
+  encodeFunctionResult,
+  parseAbi,
+  parseTransaction,
+  toHex,
+  zeroHash,
+} from "viem";
 import { deployer, devnetOwner, prover } from "../bridge/accounts.mjs";
 import { createBridgeSite } from "./bridge-site.mjs";
 
@@ -212,7 +220,7 @@ test("serve the historical opening and static proofs from their configured sourc
   assert.deepEqual(await published.json(), { count: 17 });
 });
 
-test("recover the exact activation receipt after inclusion without submitting again", async (t) => {
+test("confirm activation on both ELs and recover the exact receipt without resubmitting", async (t) => {
   const work = mkdtempSync(join(tmpdir(), "bridge-activation-"));
   t.after(() => rmSync(work, { recursive: true, force: true }));
   const domain = toHex(1, { size: 32 }),
@@ -221,72 +229,132 @@ test("recover the exact activation receipt after inclusion without submitting ag
     block = toHex(4, { size: 32 });
   let signer = devnetOwner.address;
   const receiver = toHex(5, { size: 20 });
+  const settlement = toHex(7, { size: 20 });
+  const input = encodeFunctionData({
+    abi: parseAbi(["function prepareGenericReceiving(uint64,bytes32)"]),
+    functionName: "prepareGenericReceiving",
+    args: [24n, acceptedID],
+  });
+  const anchor = [0n, zeroHash, zeroHash, 0n, zeroHash, zeroHash, [false, zeroHash, zeroHash, 0n]];
+  const stored = encodeFunctionResult({
+    abi: JSON.parse(
+      readFileSync(
+        new URL("../../contracts/out/L1Settlement.sol/L1Settlement.json", import.meta.url),
+      ),
+    ).abi,
+    functionName: "readAcceptedRecord",
+    result: [[zeroHash, zeroHash, anchor], acceptedID],
+  });
+  let submitted = false;
   const topics = encodeEventTopics({
     abi: parseAbi(["event GenericPrepared(bytes32 indexed domain)"]),
     eventName: "GenericPrepared",
     args: { domain },
   });
   const methods = [];
+  const receipts = [];
+  const fork = toHex(6, { size: 32 });
+  const blocks = { "/el0": block, "/el1": fork };
   const eth = await listen(
     t,
     createServer(async (req, res) => {
       const { method, id, params } = await json(req);
+      const reply = (result) => res.end(JSON.stringify({ jsonrpc: "2.0", id, result }));
+      if (method === "eth_getTransactionReceipt") {
+        assert.deepEqual(params, [transaction]);
+        receipts.push(req.url);
+        return reply({
+          transactionHash: transaction,
+          blockHash: blocks[req.url],
+          blockNumber: "0x10",
+          status: "0x1",
+          logs: [],
+        });
+      }
+      assert.equal(req.url, "/el0");
       methods.push(method);
-      const result =
-        method === "eth_call"
-          ? toHex(1, { size: 32 })
-          : method === "eth_getTransactionByHash"
-            ? {
-                hash: transaction,
-                blockHash: block,
-                from: signer,
-                to: receiver,
-                input: encodeFunctionData({
-                  abi: parseAbi(["function prepareGenericReceiving(uint64,bytes32)"]),
-                  functionName: "prepareGenericReceiving",
-                  args: [24n, acceptedID],
-                }),
-              }
-            : method === "eth_getLogs" &&
-                params[0].address === receiver &&
-                isDeepStrictEqual(params[0].topics, topics)
-              ? [
-                  {
-                    address: receiver,
-                    topics,
-                    data: "0x",
-                    blockHash: block,
-                    transactionHash: transaction,
-                    logIndex: "0x0",
-                    blockNumber: "0x10",
-                    transactionIndex: "0x0",
-                    removed: false,
-                  },
-                ]
-              : [];
-      res.end(JSON.stringify({ jsonrpc: "2.0", id, result }));
+      if (method === "eth_call")
+        return reply(params[0].to === settlement ? stored : toHex(Number(submitted), { size: 32 }));
+      if (method === "eth_fillTransaction")
+        return reply({
+          tx: {
+            ...params[0],
+            input: params[0].data,
+            type: "0x2",
+            nonce: "0x0",
+            gas: "0x100000",
+            maxFeePerGas: "0x2",
+            maxPriorityFeePerGas: "0x1",
+          },
+        });
+      if (method === "eth_sendRawTransaction") {
+        assert(!submitted, "activation was already mined");
+        const tx = parseTransaction(params[0]);
+        assert.equal(tx.to, receiver);
+        assert.equal(tx.data, input);
+        submitted = true;
+        return reply(transaction);
+      }
+      if (method === "eth_getTransactionByHash")
+        return reply({ hash: transaction, blockHash: block, from: signer, to: receiver, input });
+      if (
+        method === "eth_getLogs" &&
+        params[0].address === receiver &&
+        isDeepStrictEqual(params[0].topics, topics)
+      )
+        return reply([
+          {
+            address: receiver,
+            topics,
+            data: "0x",
+            blockHash: block,
+            transactionHash: transaction,
+            logIndex: "0x0",
+            blockNumber: "0x10",
+            transactionIndex: "0x0",
+            removed: false,
+          },
+        ]);
+      return reply([]);
     }),
   );
+  const sources = { el0: eth + "/el0", el1: eth + "/el1" };
   mkdirSync(join(work, "bridge-deployment"));
   for (const [name, value] of Object.entries({
     "bridge-deployment/plan.json": { config: { dispatcherOwner: devnetOwner.address } },
     "bridge.json": {
       l1Dispatcher: receiver,
+      settlement,
       l1HubFromBlock: "7",
       outboxInstances: { m2e: { domain, bridgeVersion: 1 } },
     },
     "asset-bootstrap.accepted.json": { height: 24, acceptedID },
-    "sources.json": { el0: eth },
+    "sources.json": sources,
   }))
     writeFileSync(join(work, name), JSON.stringify(value));
   const resume = () =>
     promisify(execFile)(
       process.execPath,
       ["tools/bridge/enable-l1-receive.mjs", work, "asset-bootstrap"],
-      { cwd: fileURLToPath(new URL("../..", import.meta.url)) },
+      { cwd: fileURLToPath(new URL("../..", import.meta.url)), timeout: 10000 },
     );
+  const activation = join(work, "l1-receive.json");
+  const rejected = async (reason) => {
+    await assert.rejects(resume(), reason);
+    assert(!existsSync(activation));
+    assert.deepEqual(receipts.splice(0).sort(), ["/el0", "/el1"]);
+  };
+  await rejected(/disagree on inclusion/);
+  assert(submitted);
+  methods.length = 0;
+  await rejected(/disagree on inclusion/);
+  blocks["/el0"] = fork;
+  await rejected(/activation event block/);
+  assert.deepEqual(methods.splice(0), ["eth_call", "eth_getLogs", "eth_call", "eth_getLogs"]);
+  blocks["/el0"] = blocks["/el1"] = block;
   await resume();
-  assert.deepEqual(JSON.parse(readFileSync(join(work, "l1-receive.json"))), {
+  assert.deepEqual(receipts.sort(), ["/el0", "/el1"]);
+  assert.deepEqual(JSON.parse(readFileSync(activation)), {
     height: 24,
     acceptedID,
     domain,
@@ -294,6 +362,11 @@ test("recover the exact activation receipt after inclusion without submitting ag
     block,
   });
   assert.deepEqual(methods, ["eth_call", "eth_getLogs", "eth_getTransactionByHash"]);
+  for (const el1 of [undefined, sources.el0]) {
+    writeFileSync(join(work, "sources.json"), JSON.stringify({ ...sources, el1 }));
+    await assert.rejects(resume(), /independent el1/);
+  }
+  writeFileSync(join(work, "sources.json"), JSON.stringify(sources));
   signer = deployer.address;
   await assert.rejects(resume(), /activation signer changed/);
   const changeOwner = (owner) =>

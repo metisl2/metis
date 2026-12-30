@@ -23,7 +23,7 @@ function confirm(submitted, observed) {
   return confirmL1(wallet, reader, receipt.transactionHash);
 }
 
-test("neither EL receipt alone releases the next wallet transaction", async () => {
+test("confirmation waits for both EL receipts in either arrival order", async () => {
   for (const readerFirst of [true, false]) {
     const delayed = Promise.withResolvers();
     const pending = readerFirst
@@ -35,23 +35,57 @@ test("neither EL receipt alone releases the next wallet transaction", async () =
   }
 });
 
-test("both ELs must confirm the same successful inclusion", async () => {
-  for (const change of [
-    { status: "reverted" },
-    { blockHash: "0xff" },
-    { transactionHash: "0xff" },
+test("receipt failures identify the submitted hash and the affected EL", async () => {
+  for (const [change, reason] of [
+    [{ status: "reverted" }, "reverted"],
+    [{ transactionHash: "0xff" }, "0xff"],
+    [{ blockHash: null }, "Missing L1 inclusion block"],
   ]) {
     const other = { ...receipt, ...change };
-    await assert.rejects(confirm(other, receipt), assert.AssertionError);
-    await assert.rejects(confirm(receipt, other), assert.AssertionError);
+    for (const [el, submitted, observed] of [
+      ["el0", other, receipt],
+      ["el1", receipt, other],
+    ]) {
+      await assert.rejects(confirm(submitted, observed), (error) => {
+        assert(error instanceof assert.AssertionError);
+        for (const detail of [receipt.transactionHash, el, reason])
+          assert(error.message.includes(detail));
+        return true;
+      });
+    }
   }
   const missing = { ...receipt, blockHash: null };
   await assert.rejects(confirm(missing, missing), /Missing L1 inclusion block/);
+  const fork = { ...receipt, blockHash: "0xff" };
+  for (const args of [
+    [fork, receipt],
+    [receipt, fork],
+  ]) {
+    await assert.rejects(confirm(...args), (error) => {
+      assert(error instanceof assert.AssertionError);
+      for (const detail of [
+        "el0",
+        "el1",
+        receipt.transactionHash,
+        receipt.blockHash,
+        fork.blockHash,
+      ])
+        assert(error.message.includes(detail));
+      return true;
+    });
+  }
 });
 
-test("a failed independent receipt wait stops the sequence", async () => {
+test("a failed independent receipt wait preserves the cause and transaction", async () => {
   const reader = Promise.withResolvers();
   const pending = confirm(receipt, reader.promise);
-  reader.reject(new Error("receipt timed out"));
-  await assert.rejects(pending, /receipt timed out/);
+  const cause = new Error("receipt timed out");
+  reader.reject(cause);
+  await assert.rejects(pending, (error) => {
+    assert.equal(error.cause, cause);
+    assert.match(error.message, /el1/);
+    assert.match(error.message, /receipt timed out/);
+    assert(error.message.includes(receipt.transactionHash));
+    return true;
+  });
 });
