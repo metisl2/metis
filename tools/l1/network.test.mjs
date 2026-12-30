@@ -113,6 +113,19 @@ esac
   assert(!existsSync(join(work, "started")));
 });
 
+// Bash evaluates this subscript on every arithmetic read of SECONDS. The file
+// lets a mock RPC advance the clock in the parent shell from a subshell.
+const retryClock = `
+unset SECONDS
+ticks=(0 119 120)
+echo 0 >"$work/tick"
+SECONDS='ticks[$(<"$work/tick")]'
+sleep() {
+  local tick=$(<"$work/tick")
+  (( tick < 2 )) || exit 1
+  echo $((tick+1)) >"$work/tick"
+}`;
+
 test("Beacon readiness does not let the second EL start before Geth IPC", async (t) => {
   const work = fixture(t);
   for (const dir of ["consensus", "execution"])
@@ -145,9 +158,7 @@ docker() {
   esac
 }
 curl() { return 0; }
-sleep() {
-  if [[ $mode == late ]]; then SECONDS=$((deadline-1)); else SECONDS=$((SECONDS+60)); fi
-}
+${retryClock}
 mock_compose() {
   case "$*" in
     "config --format json") echo '{"name":"dual"}' ;;
@@ -155,10 +166,10 @@ mock_compose() {
     "port bn0 3500") echo '127.0.0.1:3500' ;;
     "ps -q "*) echo "$3" ;;
     "exec -T el0 "*geth*geth.ipc)
-      if [[ $mode == timeout || ! -e $work/$mode ]]; then touch "$work/$mode"; return 1; fi
+      if [[ $mode == timeout ]] || (( SECONDS == 0 )); then return 1; fi
       if [[ $mode == late ]]; then
         echo "$5" >"$work/limit"
-        while (( SECONDS < deadline )); do /bin/sleep 0.02; done
+        sleep 1
       fi
       echo '"enode://ready@127.0.0.1:30303"' ;;
     "up -d el1 bn1") echo "$EL_PEER"; exit 0 ;;
@@ -173,12 +184,13 @@ source tools/l1/start.sh || exit 1`,
       { cwd, timeout: 10_000 },
     );
   assert.equal((await start("delayed")).stdout.trim(), "enode://ready@10.0.0.1:30303");
-  await assert.rejects(start("timeout"), /Geth enode unavailable/);
   await assert.rejects(start("late"), /Geth enode unavailable/);
   assert.equal(readFileSync(join(work, "limit"), "utf8").trim(), "1");
+  await assert.rejects(start("timeout"), /Geth enode unavailable/);
 });
 
-test("reorg evidence waits only for the matching Gloas block to finish execution", async () => {
+test("reorg evidence waits only for the matching Gloas block to finish execution", async (t) => {
+  const work = fixture(t);
   const block = (optimistic, hash = "0xaa", slot = "116") => ({
     version: "gloas",
     finalized: true,
@@ -198,35 +210,34 @@ test("reorg evidence waits only for the matching Gloas block to finish execution
         `first=$1
 next=$2
 mode=$3
-SECONDS=0
+work=$4
+${retryClock}
 curl() {
   [[ \${!#} == local/eth/v2/beacon/blocks/116 ]] || exit 1
-  if (( SECONDS < 60 )); then echo "$first"; return; fi
+  if (( SECONDS == 0 )); then echo "$first"; return; fi
   if [[ $mode == late ]]; then
     echo "max-time=$3" >&2
-    while (( SECONDS < deadline )); do /bin/sleep 0.02; done
+    sleep 1
   fi
   echo "$next"
-}
-sleep() {
-  if [[ $mode == late ]]; then SECONDS=$((deadline-1)); else SECONDS=$((SECONDS+60)); fi
 }
 source tools/da/reorg-block.sh local 116 0xaa`,
         "check",
         JSON.stringify(first),
         JSON.stringify(next),
         mode,
+        work,
       ],
       { cwd, timeout: 5000 },
     );
   assert.deepEqual(JSON.parse((await capture(block(true))).stdout), block(false));
-  await assert.rejects(capture(block(true), block(true)), /still optimistic at slot 116/);
   await assert.rejects(capture(block(true), block(false), "late"), (error) => {
     assert.match(error.stderr, /max-time=1\n/);
     assert.match(error.stderr, /after 120s/);
     assert.equal(error.stdout, "");
     return true;
   });
+  await assert.rejects(capture(block(true), block(true)), /still optimistic at slot 116/);
   await assert.rejects(capture(block(true, "0xbb")), /Unexpected Gloas block/);
   await assert.rejects(capture(block(true), block(false, "0xbb")), /Unexpected Gloas block/);
   await assert.rejects(capture(block(false, "0xaa", "117")), /Unexpected Gloas block/);
