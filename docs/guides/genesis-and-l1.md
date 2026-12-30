@@ -152,12 +152,20 @@ MAX_PER_EPOCH_ACTIVATION_CHURN_LIMIT_GLOAS: 128000000000
 
 Older files can omit these limits. After stopping the old services, add only missing entries on a fixed-validator development chain with no activations, exits or consolidations since genesis. Restart both Beacon clients with the same file. If the stored history depended on different limits or its compatibility is unknown, preserve the original network and use a new directory and project. Startup never replaces existing churn settings or regenerates a saved genesis.
 
-To upgrade an existing dual-client network, pull both Prysm images and `sigp/lighthouse:v9.0.0` before shutdown. Both validator services have new names. Stop the old containers using the previous checkout so they cannot keep signing. Keep the original Compose project, data directory and volumes.
+### Upgrade an existing dual-client L1
 
-- For a standalone L1, run `docker compose -f tools/l1/compose.yaml down` before switching checkouts. Run `bash tools/l1/up.sh` with the same `COMPOSE_PROJECT_NAME` and `METIS_L1_DATA` after the switch.
-- For the bridge devnet, run `make bridge-devnet-down` before switching checkouts. Follow the [bridge restart procedure](bridge-executor.md#use-the-bridge-in-a-browser) to resume with `make bridge-devnet-up`.
+Keep the original project, data directory, wallets and signing protection volumes. Check the Gloas limits and chain history above before scheduling the stop. Pull the target images with `docker compose -f tools/l1/compose.yaml pull` from the target revision while the old validators are still signing. Only one service may sign with each set of keys.
 
-On restart Prysm waits for Lighthouse to replay any blocks above its finalized state. Wait for both `/eth/v1/node/syncing` endpoints to report `is_syncing=false` and `is_optimistic=false`. A pause spanning a whole unsigned committee period can leave the original checkpoint without a valid path to new finality. To reverify exported records after stopping L1, use the history directory printed by the live test and a new database directory.
+For a standalone L1, run `docker compose -f tools/l1/compose.yaml down` from the old revision. Retain the volumes. Apply any required missing limits while stopped. Run `bash tools/l1/up.sh` from the target revision with the same `COMPOSE_PROJECT_NAME` and `METIS_L1_DATA`.
+
+For a running bridge devnet, keep the same repository-relative `METIS_BRIDGE_WORK` and the project named in its `compose-project` file. A full unsigned sync committee period can break the path from the trusted checkpoint. Minimize the pause as follows.
+
+1. Record the running revision. In the same clean working directory, switch to the target revision for the pull and `make bridge-devnet-build`. Leave the old validators running throughout the build. Return to the recorded revision, keeping the build outputs.
+2. Run `make bridge-devnet-down` from that old revision so it captures the signed tip and stops `validator` and `validator-right`. Require a successful stop, a saved `beacon-resume.json` and both old validators stopped. If any check fails, inspect the [shutdown logs and recovery procedure](bridge-executor.md#use-the-bridge-in-a-browser) before proceeding.
+3. Switch back to the exact prebuilt revision. Apply only the missing limits identified above. Immediately run `bash tools/devnet/bridge.sh up`. The `make bridge-devnet-up` target would rebuild during the pause. Leave the old services stopped when `prysm-validator` and `lighthouse-validator` take over their respective volumes.
+4. Verify `beacon-restored.json` and check `restored.committee.log` for authenticated finality beyond the saved tip. Preserve the original checkpoint if recovery fails.
+
+On restart Prysm waits for Lighthouse to replay any blocks above its finalized state. Wait for both `/eth/v1/node/syncing` endpoints to report `is_syncing=false` and `is_optimistic=false`. To reverify exported records after stopping L1, use the history directory printed by the live test and a new database directory.
 
 ```sh
 go run ./cmd/metis-node replay signed --network "$METIS_L1_DATA/source" --records "$HISTORY_DIR" --datadir build/live-replay --through "$(jq -er .H "$HISTORY_DIR/head.json")" --expected-head "$HISTORY_DIR/head.json"
