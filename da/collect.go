@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"math"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -25,6 +24,11 @@ type CollectionPolicy struct {
 	Through  uint64
 	MaxWait  time.Duration
 	Compress bool
+	// InstalledHead reads a verified tail without requiring native signatures.
+	// A zero head denotes a future height.
+	InstalledHead func(context.Context, uint64) (protocol.Head, error)
+	// WatchTail arms a wake-up only for a complete local candidate.
+	WatchTail func(uint64)
 	// ReadInstalled probes a reusable batch tail without waiting for future records.
 	// A nil record with no error means the height is unavailable.
 	ReadInstalled func(context.Context, uint64) ([]byte, error)
@@ -92,34 +96,46 @@ func (a *Archive) Collect(ctx context.Context, parent protocol.Head, target Sett
 	if a.handoffErr != nil {
 		return Prepared{}, a.handoffErr
 	}
-	active, err := a.resumeCollection(ctx, parent, target, schedule, policy)
+	current, selected, err := a.selected(parent, taskSlot(parent.H+1, target))
 	if err != nil {
 		return Prepared{}, err
 	}
-	if !active.First.IsZero() {
+	active, err := a.resumeCollection(ctx, parent, target, schedule, policy, selected)
+	if err != nil {
+		return Prepared{}, err
+	}
+	var preferred *Prepared
+	if selected {
+		preferred = &current
+	}
+	choice, err := a.chooseFrozen(ctx, active, schedule, policy, load, preferred)
+	if err != nil {
+		return Prepared{}, err
+	}
+	// A replacement is an independent obligation. Seal it before a
+	// potentially blocking repair, preserving the original selection.
+	if selected && !active.First.IsZero() && (choice == preferred || active.expired()) {
+		if err := a.sealPending(ctx, active, schedule); err != nil {
+			return Prepared{}, err
+		}
+		active = collection{Parent: parent, Target: target, End: parent.H, Compress: policy.Compress}
+		if choice != preferred {
+			choice, err = a.chooseFrozen(ctx, active, schedule, policy, load, preferred)
+			if err != nil {
+				return Prepared{}, err
+			}
+		}
+	}
+	if choice == nil || active.expired() {
 		return a.collectActive(ctx, active, schedule, policy, load)
 	}
-	if p, ok, err := a.reusable(ctx, parent, taskSlot(parent.H+1, target), math.MaxUint64, schedule, load); err != nil || ok {
-		if err != nil {
-			return p, err
-		}
-		return a.reuseSelected(p, target, policy.Through)
-	}
-	if policy.ReadInstalled != nil {
-		p, ok, err := a.reusable(ctx, parent, slotKey(parent.H+1), policy.Through, schedule, policy.ReadInstalled)
-		switch {
-		case a.handoffErr != nil:
-			// Repair wrote to the archive. Only writable reopen can resume work.
-			return Prepared{}, a.handoffErr
-		case errors.Is(err, errUnusableArtifact), errors.Is(err, ErrPreparedInputReleased):
-			// Another target's unusable batch cannot block a new collection.
-		case err != nil:
+	if choice == preferred {
+		if err := a.ensureSelected(ctx, current, schedule, load); err != nil {
 			return Prepared{}, err
-		case ok:
-			return p, a.selectPreparedTask(p, target, false)
 		}
+		return a.reuseSelected(current, target, policy.Through)
 	}
-	return a.collectActive(ctx, active, schedule, policy, load)
+	return *choice, a.selectPreparedTask(*choice, target, false, !active.First.IsZero())
 }
 
 // Returning an existing task for publication renews this target's custody.
@@ -127,21 +143,17 @@ func (a *Archive) reuseSelected(p Prepared, target SettlementTarget, through uin
 	if p.Manifest.EndHeight > through {
 		return Prepared{}, fmt.Errorf("frozen batch ends at %d, exceeds requested end height %d", p.Manifest.EndHeight, through)
 	}
-	return p, a.selectPreparedTask(p, target, true)
+	return p, a.selectPreparedTask(p, target, true, false)
 }
 
-func (a *Archive) resumeCollection(ctx context.Context, parent protocol.Head, target SettlementTarget, schedule protocol.Schedule, policy CollectionPolicy) (collection, error) {
+func (a *Archive) resumeCollection(ctx context.Context, parent protocol.Head, target SettlementTarget, schedule protocol.Schedule, policy CollectionPolicy, selected bool) (collection, error) {
 	active := collection{Parent: parent, Target: target, End: parent.H, Compress: policy.Compress}
 	previous, err := a.pendingCollection()
 	if err != nil || previous.First.IsZero() {
 		return active, err
 	}
 	if previous.Parent == parent && previous.End <= policy.Through {
-		// Resume with the original deadline unless a frozen task at this
-		// boundary needs a source check before it can be replaced.
-		if _, selected, err := a.selected(parent, taskSlot(parent.H+1, target)); err != nil {
-			return collection{}, err
-		} else if !selected {
+		if previous.Target == target || !selected {
 			previous.Target = target
 			return previous, nil
 		}
@@ -204,37 +216,6 @@ func (batch *batchStream) finish(parent protocol.Head, end uint64) (BatchManifes
 }
 
 // Check even a selection reached after a gap against the source's current tail.
-func (a *Archive) reusable(ctx context.Context, parent protocol.Head, slot []byte, through uint64, schedule protocol.Schedule, load func(context.Context, uint64) ([]byte, error)) (Prepared, bool, error) {
-	p, ok, err := a.selected(parent, slot)
-	if err != nil || !ok || p.Manifest.EndHeight > through {
-		return p, false, err
-	}
-	raw, err := load(ctx, p.Manifest.EndHeight)
-	if err != nil || raw == nil {
-		return p, false, err
-	}
-	r, err := protocol.DecodeRecord(raw)
-	if err != nil {
-		return p, false, err
-	}
-	root, err := protocol.HashTreeRoot(&r.Header)
-	if err != nil {
-		return p, false, err
-	}
-	if common.Hash(protocol.DeriveBlockID(protocol.HeaderRoot(root))) != p.Manifest.LastBlockID {
-		return p, false, nil
-	}
-	err = a.verifyFrozen(p, schedule)
-	if errors.Is(err, errUnusableArtifact) {
-		err = a.repair(ctx, p, schedule, load)
-		if errors.Is(err, errUnusableArtifact) {
-			err = fmt.Errorf("cannot repair selected batch %s H%d-H%d: %w. Restore the original pinned inputs",
-				p.ID, p.Manifest.StartHeight, p.Manifest.EndHeight, err)
-		}
-	}
-	return p, true, err
-}
-
 func (a *Archive) pendingCollection() (collection, error) {
 	var pending collection
 	ok, err := a.db.Has([]byte(activeKey))

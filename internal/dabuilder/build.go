@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"time"
 
@@ -39,13 +40,20 @@ func Build(ctx context.Context, out io.Writer, db, dir, source, settlement strin
 		if through > records.Head().H {
 			return errors.New("requested range is not committed")
 		}
-		readInstalled := func(_ context.Context, h uint64) ([]byte, error) { return records.InstalledRecord(h) }
+		readInstalled := func(_ context.Context, h uint64) ([]byte, error) {
+			data, err := records.InstalledRecord(h)
+			if errors.Is(err, chainview.ErrSignedRecordUnavailable) {
+				return nil, fmt.Errorf("signed record at H%d: %w, use an Archive", h, err)
+			}
+			return data, err
+		}
 		policy := da.CollectionPolicy{Through: through, MaxWait: duration, Compress: compress, ReadInstalled: readInstalled}
 		return buildRange(ctx, out, a, schedule, anchor, cursor.Target, policy, records.InstalledHeadAt, next)
 	})
 }
 
 func buildRange(ctx context.Context, out io.Writer, a *da.Archive, schedule protocol.Schedule, anchor protocol.Head, target da.SettlementTarget, policy da.CollectionPolicy, installed func(uint64) (protocol.Head, error), next bool) error {
+	policy.InstalledHead = func(_ context.Context, h uint64) (protocol.Head, error) { return installed(h) }
 	parent, first, err := a.ResumeRange(ctx, anchor, target, schedule, installed, policy, next)
 	if err != nil {
 		return err

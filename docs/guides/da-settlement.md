@@ -70,6 +70,8 @@ Protect cross-host traffic with an authenticated connection. Trust the designate
 
 ### Start the Builder
 
+Use a fresh Prepared directory for the multi-candidate index. Keep earlier directories with their matching Builder until their outstanding tasks close. A new target can reuse a complete frozen Batch from the same parent even after signature retirement. Check the original BatchID, PreparedAt and range. If a selected task fails repair, restore its original inputs before restarting.
+
 Development Codec 1 carries [compact records](../design/da-settlement/publication.md#34-compactrecord-da-codec-1) with [254-bit packing](../design/da-settlement/publication.md#41-254-bit-blob-packing). Earlier development carriers have the same version number and an incompatible layout. Use this procedure only for a disposable development network. A network that needs to continue existing publications requires its own approved upgrade.
 
 1. Stop submission and publication. Keep the old binaries, deployment, data directories, signed tasks, pending transactions and archives together and isolated. Check the [shared fixtures](../development.md#da-packing-and-settlement-fixtures) with the new tools.

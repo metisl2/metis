@@ -389,7 +389,14 @@ func (a *Archive) pinInput(tx ethdb.Batch, pin []byte, source *preparedReplay, k
 	return tx.Put(objectKey('o', id), data)
 }
 
-func slotKey(height uint64) []byte { return binary.BigEndian.AppendUint64([]byte{'s'}, height) }
+func candidatePrefix(start uint64) []byte { return binary.BigEndian.AppendUint64([]byte{'s'}, start) }
+
+// Seek directly to the longest allowed range. Different encodings of the
+// same range have distinct IDs and independent custody.
+func (p Prepared) candidateKey() []byte {
+	key := binary.BigEndian.AppendUint64(candidatePrefix(p.Manifest.StartHeight), ^p.Manifest.EndHeight)
+	return append(key, p.ID[:]...)
+}
 
 // PreparedPage is ordered by durable publication to the local read API. A
 // consumer can resume at Next even if lower-valued BatchIDs appear later.
@@ -715,7 +722,7 @@ func (a *Archive) publishPrepared(intent pendingFreeze, original []kzg4844.Blob)
 	if err = tx.Delete([]byte(sealingKey)); err != nil {
 		return Prepared{}, err
 	}
-	if err = tx.Put(slotKey(p.Manifest.StartHeight), p.ID[:]); err != nil {
+	if err = tx.Put(p.candidateKey(), nil); err != nil {
 		return Prepared{}, err
 	}
 	if err = a.retainInputs(tx, p, intent.Target, found); err != nil {
@@ -885,6 +892,10 @@ func (a *Archive) coveredTail(p Prepared, schedule protocol.Schedule, installed 
 
 // Permanent retirement cannot be repaired by fetching the source again.
 func (a *Archive) verifyFrozen(p Prepared, schedule protocol.Schedule) error {
+	return a.verifyCandidate(p, schedule, collection{})
+}
+
+func (a *Archive) verifyCandidate(p Prepared, schedule protocol.Schedule, prefix collection) error {
 	if err := a.checkWitnessOpen(p.ID); err != nil {
 		if errors.Is(err, ErrPreparedInputReleased) {
 			return fmt.Errorf("selected batch %s H%d-H%d: %w. Check the settlement target and Accepted anchor before retrying",
@@ -912,7 +923,33 @@ func (a *Archive) verifyFrozen(p Prepared, schedule protocol.Schedule) error {
 	if a.handoffErr != nil {
 		return a.handoffErr
 	}
-	return a.checkPinnedInputs(p, records)
+	if err := a.checkPinnedInputs(p, records); err != nil {
+		return err
+	}
+	// Compare the whole durable prefix to the decoded carrier, without
+	// reopening its pins. A fresh signature over equal inputs is immaterial.
+	for i := range records {
+		h := p.Manifest.StartHeight + uint64(i)
+		if h > prefix.End {
+			break
+		}
+		raw, err := a.db.Get(recordKey(h))
+		if err != nil {
+			return err
+		}
+		signed, err := protocol.DecodeRecord(raw)
+		if err != nil {
+			return err
+		}
+		input, err := signed.ReplayInputs()
+		if err != nil {
+			return err
+		}
+		if !input.EqualInputs(&records[i]) {
+			return errPrefixMismatch
+		}
+	}
+	return nil
 }
 
 // The caller holds the handoff lock or is completing restart. Without decoded
@@ -1077,7 +1114,14 @@ func (a *Archive) selected(parent protocol.Head, key []byte) (Prepared, bool, er
 	if err != nil {
 		return Prepared{}, false, err
 	}
-	p, err := a.Get(common.BytesToHash(id))
+	if len(id) != common.HashLength {
+		return Prepared{}, false, errUnusableArtifact
+	}
+	return a.matchParent(parent, common.Hash(id))
+}
+
+func (a *Archive) matchParent(parent protocol.Head, id common.Hash) (Prepared, bool, error) {
+	p, err := a.Get(id)
 	if errors.Is(err, ErrPreparedInputNotFound) {
 		return Prepared{}, false, errUnusableArtifact
 	}

@@ -4,6 +4,12 @@
     "installedHeader": "?form=header",
     "status": {"404": "future height", "503": "temporarily unavailable", "410": "signed material durably retired"}
   },
+  "reuse": {
+    "key": ["startHeight", "endHeight descending", "BatchID ascending"],
+    "requires": ["same complete parent", "within through", "installed tail", "all durable replay inputs", "frozen pins"],
+    "priority": ["target selection", "intact candidate", "exact repair"],
+    "remove": "on final owner release"
+  },
   "method": "GET",
   "path": "/batches/selected",
   "query": {"cursor": "URL-escaped JSON"},

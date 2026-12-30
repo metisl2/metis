@@ -57,7 +57,7 @@ func (a *Archive) inputOwners(p Prepared) (map[string]bool, error) {
 	return owners, it.Error()
 }
 
-func (a *Archive) selectPreparedTask(p Prepared, target SettlementTarget, selected bool) error {
+func (a *Archive) selectPreparedTask(p Prepared, target SettlementTarget, selected, consumePrefix bool) error {
 	a.handoff.Lock()
 	defer a.handoff.Unlock()
 	if a.handoffErr != nil {
@@ -77,6 +77,11 @@ func (a *Archive) selectPreparedTask(p Prepared, target SettlementTarget, select
 	defer tx.Close()
 	if err := a.retainInputs(tx, p, target, true); err != nil {
 		return err
+	}
+	if consumePrefix {
+		if err := clearCollection(tx); err != nil {
+			return err
+		}
 	}
 	if err := tx.Put(taskSlot(p.Manifest.StartHeight, target), p.ID[:]); err != nil {
 		return err
@@ -171,6 +176,9 @@ func (a *Archive) ReleasePreparedSignatures(ctx context.Context, id common.Hash,
 	}
 	if !other {
 		if err := a.releaseUnsharedInputs(ctx, tx, id, candidates); err != nil {
+			return err
+		}
+		if err := tx.Delete(p.candidateKey()); err != nil {
 			return err
 		}
 		if err := tx.Put(objectKey(releasedInputPrefix, id), accepted[:]); err != nil {
