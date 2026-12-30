@@ -6,7 +6,7 @@ import { deployer, bridgeOwner } from "./accounts.mjs";
 import { assetStep } from "./asset-step.mjs";
 import { cacheVector } from "./cache-vector.mjs";
 import { compatibleUpgrade } from "./compatible-upgrade.mjs";
-import { confirmL1 } from "./confirm-l1.mjs";
+import { confirmL1, sendSignedL1 } from "./confirm-l1.mjs";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
@@ -17,7 +17,6 @@ import {
   defineChain,
   encodeFunctionData,
   http,
-  keccak256,
   parseTransaction,
   recoverTransactionAddress,
   isAddressEqual,
@@ -81,7 +80,6 @@ let operation = 0;
 const txL1 = async ({ to, data, value }, account = deployer) => {
   const wallet = createWalletClient({ chain, transport: http(submissionRPC), account });
   const request = { to, data, value: BigInt(value ?? 0) };
-  let hash;
   if (process.env.METIS_BRIDGE_CEREMONY) {
     const path = file(process.env.METIS_BRIDGE_CEREMONY + "." + operation++ + ".tx");
     if (!existsSync(path)) {
@@ -102,12 +100,9 @@ const txL1 = async ({ to, data, value }, account = deployer) => {
     assert(isAddressEqual(saved.to, request.to), "ceremony destination changed");
     assert.equal(saved.data ?? "0x", request.data ?? "0x", "ceremony calldata changed");
     assert.equal(saved.value ?? 0n, request.value, "ceremony value changed");
-    hash = keccak256(serializedTransaction);
-    if (!(await l1.getTransaction({ hash }).catch(() => null))) {
-      await wallet.sendRawTransaction({ serializedTransaction });
-    }
-  } else hash = await wallet.sendTransaction(request);
-  return confirmL1(wallet, l1, hash);
+    return sendSignedL1(wallet, l1, serializedTransaction);
+  }
+  return confirmL1(wallet, l1, await wallet.sendTransaction(request));
 };
 const opening = (client, address, slots, blockHash) =>
   client.request({

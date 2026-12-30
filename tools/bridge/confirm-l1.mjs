@@ -1,5 +1,17 @@
 import assert from "node:assert/strict";
-import { waitForTransactionReceipt } from "viem/actions";
+import { keccak256 } from "viem";
+import { getTransactionReceipt, waitForTransactionReceipt } from "viem/actions";
+
+export async function sendSignedL1(wallet, reader, serializedTransaction) {
+  const hash = keccak256(serializedTransaction);
+  // Pending and mined transactions both count. Only an explicit null from
+  // each endpoint permits a broadcast. An RPC failure stops recovery.
+  const lookup = { method: "eth_getTransactionByHash", params: [hash] };
+  if ((await wallet.request(lookup)) === null && (await reader.request(lookup)) === null) {
+    await wallet.sendRawTransaction({ serializedTransaction });
+  }
+  return confirmL1(wallet, reader, hash);
+}
 
 // The next estimate and nonce lookup use the submitting EL, which can lag
 // behind the independent reader even for a transaction it submitted itself.
@@ -22,14 +34,19 @@ export async function confirmL1(wallet, reader, hash) {
     assert.ok(receipt.blockHash, `Missing L1 inclusion block for ${hash} on ${el}`);
     return receipt;
   }
-  const [submitted, observed] = await Promise.all([
-    check("el0", waitForTransactionReceipt(wallet, options)),
-    check("el1", reader.waitForTransactionReceipt(options)),
-  ]);
-  assert.equal(
-    submitted.blockHash,
-    observed.blockHash,
-    `L1 clients disagree on inclusion of ${hash} (el0 ${submitted.blockHash}, el1 ${observed.blockHash})`,
+  async function agree(el0, el1) {
+    const [submitted, observed] = await Promise.all([check("el0", el0), check("el1", el1)]);
+    assert.equal(
+      submitted.blockHash,
+      observed.blockHash,
+      `L1 clients disagree on inclusion of ${hash} (el0 ${submitted.blockHash}, el1 ${observed.blockHash})`,
+    );
+    return observed;
+  }
+  await agree(
+    waitForTransactionReceipt(wallet, options),
+    reader.waitForTransactionReceipt(options),
   );
-  return observed;
+  // A reorg can orphan the first receipt while the other EL is still catching up.
+  return agree(getTransactionReceipt(wallet, { hash }), reader.getTransactionReceipt({ hash }));
 }

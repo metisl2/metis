@@ -1,18 +1,25 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { setImmediate } from "node:timers/promises";
-import { confirmL1 } from "./confirm-l1.mjs";
+import { createPublicClient, createWalletClient, custom, keccak256 } from "viem";
+import { confirmL1, sendSignedL1 } from "./confirm-l1.mjs";
 
 const receipt = { transactionHash: "0x01", blockHash: "0x02", status: "success" };
 
-function confirm(submitted, observed) {
+function confirm(submitted, observed, refreshed = observed) {
   const wallet = {
-    getTransactionReceipt: async ({ hash }) => {
-      assert.equal(hash, receipt.transactionHash);
-      return submitted;
+    request: async ({ method, params }) => {
+      assert.equal(method, "eth_getTransactionReceipt");
+      assert.deepEqual(params, [receipt.transactionHash]);
+      const result = await submitted;
+      return { ...result, status: result.status === "success" ? "0x1" : "0x0" };
     },
   };
   const reader = {
+    getTransactionReceipt: async ({ hash }) => {
+      assert.equal(hash, receipt.transactionHash);
+      return refreshed;
+    },
     waitForTransactionReceipt: async ({ hash, checkReplacement, timeout }) => {
       assert.equal(hash, receipt.transactionHash);
       assert.equal(checkReplacement, false);
@@ -33,6 +40,19 @@ test("confirmation waits for both EL receipts in either arrival order", async ()
     delayed.resolve(readerFirst ? { ...receipt } : receipt);
     assert.equal(await pending, receipt);
   }
+});
+
+test("confirmation uses the current reader receipt and rejects a changed status or fork", async () => {
+  const current = { ...receipt };
+  assert.equal(await confirm(receipt, receipt, current), current);
+  await assert.rejects(
+    confirm(receipt, receipt, { ...receipt, status: "reverted" }),
+    /el1.*reverted/,
+  );
+  await assert.rejects(
+    confirm(receipt, receipt, { ...receipt, blockHash: "0xff" }),
+    /disagree on inclusion/,
+  );
 });
 
 test("receipt failures identify the submitted hash and the affected EL", async () => {
@@ -88,4 +108,47 @@ test("a failed independent receipt wait preserves the cause and transaction", as
     assert(error.message.includes(receipt.transactionHash));
     return true;
   });
+});
+
+test("a saved transaction is broadcast only if both ELs report it missing", async () => {
+  const raw = "0x1234";
+  const hash = keccak256(raw);
+  const known = { hash, blockHash: receipt.blockHash };
+  const unavailable = new Error("RPC unavailable");
+  for (const [el0, el1, expected] of [
+    [known, null, "reuse"],
+    [known, unavailable, "reuse"],
+    [{ hash, blockHash: null }, null, "reuse"],
+    [null, known, "reuse"],
+    [null, null, "send"],
+    [unavailable, null, "stop"],
+    [null, unavailable, "stop"],
+  ]) {
+    const sent = [];
+    const transport = (transaction) =>
+      custom(
+        {
+          async request({ method, params }) {
+            if (method === "eth_sendRawTransaction") {
+              sent.push(params[0]);
+              return hash;
+            }
+            assert.deepEqual(params, [hash]);
+            if (method === "eth_getTransactionByHash") {
+              if (transaction === unavailable) throw unavailable;
+              return transaction;
+            }
+            assert.equal(method, "eth_getTransactionReceipt");
+            return { transactionHash: hash, blockHash: receipt.blockHash, status: "0x1" };
+          },
+        },
+        { retryCount: 0 },
+      );
+    const wallet = createWalletClient({ transport: transport(el0) });
+    const reader = createPublicClient({ transport: transport(el1) });
+    const pending = sendSignedL1(wallet, reader, raw);
+    if (expected === "stop") await assert.rejects(pending, /RPC unavailable/);
+    else assert.equal((await pending).transactionHash, hash);
+    assert.deepEqual(sent, expected === "send" ? [raw] : []);
+  }
 });

@@ -39,7 +39,8 @@ test(
       status: "success",
       blockNumber: 1n,
     };
-    for (const scenario of ["el0 delayed", "el1 delayed", "disagreement"]) {
+    for (const scenario of ["el0 delayed", "el1 delayed", "disagreement", "el0 reorg"]) {
+      let included = true;
       const sent = [];
       const release = Promise.withResolvers();
       const stop = new Error("reached upgrade submission");
@@ -49,7 +50,12 @@ test(
           sent.push(data);
           return hash;
         },
-        getTransactionReceipt: async () => (scenario === "el0 delayed" ? release.promise : receipt),
+        request: async ({ method, params }) => {
+          assert.equal(method, "eth_getTransactionReceipt");
+          assert.deepEqual(params, [hash]);
+          if (scenario === "el0 delayed") await release.promise;
+          return included ? { ...receipt, status: "0x1", blockNumber: "0x1" } : null;
+        },
         writeContract: async ({ account, functionName, args }) => {
           assert.equal(account.address, upgradeOwner.address);
           assert.deepEqual(args, [address, deployed, "0x"]);
@@ -66,8 +72,9 @@ test(
           const data = { errorName: "OwnableUnauthorizedAccount", args: [account.address] };
           throw Object.assign(new Error("not owner"), { walk: () => ({ data }) });
         },
+        getTransactionReceipt: async () => receipt,
         waitForTransactionReceipt: async () => {
-          if (scenario === "el1 delayed") return release.promise;
+          if (scenario === "el1 delayed" || scenario === "el0 reorg") return release.promise;
           if (scenario === "disagreement") return { ...receipt, blockHash: toHex(8, { size: 32 }) };
           return receipt;
         },
@@ -86,12 +93,15 @@ test(
         continue;
       }
       // All other operations complete in microtasks. Stop at the next actual wallet call.
-      const done = assert.rejects(result, (error) => error === stop);
+      const reorg = scenario === "el0 reorg";
+      const done = assert.rejects(result, reorg ? /el0.*receipt/i : (error) => error === stop);
       await setImmediate();
       assert.deepEqual(sent, ["0x11"]);
+      // el0 can lose the deployment before el1 reports its original inclusion.
+      if (reorg) included = false;
       release.resolve(receipt);
       await done;
-      assert.deepEqual(sent, ["0x11", "upgradeAndCall"]);
+      assert.deepEqual(sent, reorg ? ["0x11"] : ["0x11", "upgradeAndCall"]);
     }
   },
 );

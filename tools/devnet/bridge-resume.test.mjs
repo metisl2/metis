@@ -339,21 +339,23 @@ test("confirm activation on both ELs and recover the exact receipt without resub
       { cwd: fileURLToPath(new URL("../..", import.meta.url)), timeout: 10000 },
     );
   const activation = join(work, "l1-receive.json");
-  const rejected = async (reason) => {
+  const initial = ["/el0", "/el1"];
+  const refreshed = ["/el0", "/el0", "/el1", "/el1"];
+  const rejected = async (reason, expected) => {
     await assert.rejects(resume(), reason);
     assert(!existsSync(activation));
-    assert.deepEqual(receipts.splice(0).sort(), ["/el0", "/el1"]);
+    assert.deepEqual(receipts.splice(0).sort(), expected);
   };
-  await rejected(/disagree on inclusion/);
+  await rejected(/disagree on inclusion/, initial);
   assert(submitted);
   methods.length = 0;
-  await rejected(/disagree on inclusion/);
+  await rejected(/disagree on inclusion/, initial);
   blocks["/el0"] = fork;
-  await rejected(/activation event block/);
+  await rejected(/activation event block/, refreshed);
   assert.deepEqual(methods.splice(0), ["eth_call", "eth_getLogs", "eth_call", "eth_getLogs"]);
   blocks["/el0"] = blocks["/el1"] = block;
   await resume();
-  assert.deepEqual(receipts.sort(), ["/el0", "/el1"]);
+  assert.deepEqual(receipts.sort(), refreshed);
   assert.deepEqual(JSON.parse(readFileSync(activation)), {
     height: 24,
     acceptedID,
