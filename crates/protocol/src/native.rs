@@ -517,8 +517,33 @@ impl<'a> NativeParent<'a> {
     }
     /// Apply the authenticated outcome using the prefix reproduced by the EVM and the authenticated source plan.
     pub fn apply(
+        self,
+        r: &ReplayInputs,
+        witnesses: Option<&[crate::key_reveal::KeyRevealSidecar]>,
+        requests: &[crate::hub::HubRequest],
+        hub: [u8; 20],
+        updated_source: Option<Root>,
+        outbox: Option<crate::bridge::Checkpoint>,
+    ) -> Result<Effects> {
+        let input = crate::normal::InputView::from_canonical_ssz(&r.original_input);
+        self.apply_input(
+            r,
+            input.as_ref(),
+            witnesses,
+            requests,
+            hub,
+            updated_source,
+            outbox,
+        )
+    }
+
+    /// [`apply`](Self::apply) with the candidate already read. `input` must be
+    /// the reading of `r.original_input`, `None` if that is not canonical.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_input(
         mut self,
         r: &ReplayInputs,
+        input: Option<&crate::normal::InputView>,
         witnesses: Option<&[crate::key_reveal::KeyRevealSidecar]>,
         requests: &[crate::hub::HubRequest],
         hub: [u8; 20],
@@ -532,9 +557,7 @@ impl<'a> NativeParent<'a> {
         );
         let input =
             if r.header.kind != 2 && r.body.predicate() != crate::normal::INVALID_CANDIDATE_SSZ {
-                use ssz::Decode;
-                let input = crate::normal::Input::from_ssz_bytes(&r.original_input)
-                    .map_err(|_| anyhow::anyhow!("invalid candidate input"))?;
+                let input = input.context("invalid candidate input")?;
                 ensure!(
                     (input.transactions.len() as u64 > self.execution().max_transactions)
                         == (r.body.predicate() == crate::normal::INVALID_TRANSACTION_COUNT),

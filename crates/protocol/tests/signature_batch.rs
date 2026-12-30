@@ -3,8 +3,8 @@ use metis_protocol::{
     Hash, HeaderRoot, SignatureProofVersion, SigningKey, derive_block_id,
     normal::ReplayRecord,
     signature_batch::{
-        SignatureAggregation, SignatureBatchVerifier, SignaturePublicValues, append_auth_height,
-        initial_auth_list_commitment,
+        ObligationVerifier, SignatureAggregation, SignatureBatchVerifier, SignaturePublicValues,
+        append_auth_height, initial_auth_list_commitment,
     },
 };
 use serde_json::Value;
@@ -143,6 +143,7 @@ fn signature_batch_and_aggregation() {
         }
         range.auth_list_commitment = auth;
         let mut verifier = SignatureBatchVerifier::new(range, proof_version, schedule).unwrap();
+        let mut slim = ObligationVerifier::new(range, proof_version).unwrap();
         for record in &records[start..end] {
             let inputs = record.replay_inputs();
             let reveals = record.key_reveal_witnesses.to_vec();
@@ -185,7 +186,11 @@ fn signature_batch_and_aggregation() {
             verifier
                 .push(&inputs, &keys, &signatures, &reveals)
                 .unwrap();
+            let obligations = inputs.signature_obligations().unwrap();
+            slim.push(&obligations, &keys, &signatures, &reveals)
+                .unwrap();
         }
+        assert_eq!(slim.finish().unwrap(), range);
         verifier.finish().unwrap()
     };
 

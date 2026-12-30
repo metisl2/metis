@@ -4,6 +4,11 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 
+[features]
+# `keccak256_parts` calls a `native_keccak256_parts` hook that the program links,
+# as `native-keccak` of alloy-primitives does for `keccak256`. For a zkVM Guest.
+native-keccak-parts = []
+
 [dependencies]
 alloy-primitives = { workspace = true, features = ["serde"] }
 alloy-rlp.workspace = true

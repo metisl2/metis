@@ -9,8 +9,8 @@ use tree_hash_derive::TreeHash;
 
 type Root = [u8; 32];
 const NOTICE_LEAD_SECONDS: u64 = 1;
-const BID_SIGNING: u8 = 2;
-const BLOCK_SIGNING: u8 = 4;
+pub(crate) const BID_SIGNING: u8 = 2;
+pub(crate) const BLOCK_SIGNING: u8 = 4;
 pub const INVALID_CANDIDATE_SSZ: u8 = 1;
 pub const INVALID_EXECUTION_HASH: u8 = 2;
 pub const INVALID_KEY_REVEAL: u8 = 3;
@@ -99,6 +99,98 @@ pub struct Open {
 pub struct Input {
     pub transactions: VariableList<TransactionBytes, U65536>,
     pub key_reveals: VariableList<crate::key_reveal::KeyRevealCommitment, U16>,
+}
+
+/// Where an [`Input`] is in its canonical SSZ. A candidate is up to 8 MiB, and
+/// a Guest pays for every copy of it.
+#[derive(Debug)]
+pub struct InputView {
+    /// The ranges of the transactions in the bytes read.
+    pub transactions: Vec<std::ops::Range<usize>>,
+    pub key_reveals: VariableList<crate::key_reveal::KeyRevealCommitment, U16>,
+}
+
+impl InputView {
+    /// The input `bytes` are the canonical encoding of, `None` if they are
+    /// not one: the bytes that decode as an [`Input`] and that this input
+    /// encodes to again.
+    ///
+    /// Both offsets of the container and those of the transactions are the
+    /// ones an encoder writes, so every byte is an offset or belongs to
+    /// exactly one item.
+    pub fn from_canonical_ssz(bytes: &[u8]) -> Option<Self> {
+        use ssz::{Decode, Encode};
+        use ssz_types::typenum::Unsigned;
+
+        let offset = |bytes: &[u8], index: usize| -> Option<usize> {
+            let at = index.checked_mul(4)?;
+            let word = bytes.get(at..at.checked_add(4)?)?;
+            Some(u32::from_le_bytes(word.try_into().ok()?) as usize)
+        };
+        const LIST_AT: usize = 8;
+        if offset(bytes, 0)? != LIST_AT {
+            return None;
+        }
+        let reveals_at = offset(bytes, 1)?;
+        let list = bytes.get(LIST_AT..reveals_at)?;
+        let raw_reveals = bytes.get(reveals_at..)?;
+
+        let mut transactions = Vec::new();
+        if !list.is_empty() {
+            let first = offset(list, 0)?;
+            let count = first / 4;
+            if first % 4 != 0 || !(1..=U65536::USIZE).contains(&count) || first > list.len() {
+                return None;
+            }
+            transactions.reserve_exact(count);
+            let mut start = first;
+
+            for next in 1..=count {
+                let end = if next == count {
+                    list.len()
+                } else {
+                    offset(list, next)?
+                };
+                let transaction = list.get(start..end)?;
+                if transaction.len() > U1048576::USIZE {
+                    return None;
+                }
+                transactions.push(LIST_AT + start..LIST_AT + end);
+                start = end;
+            }
+        }
+
+        // At most 16 entries of 74 bytes.
+        let key_reveals = VariableList::from_ssz_bytes(raw_reveals).ok()?;
+        (key_reveals.as_ssz_bytes() == raw_reveals).then_some(Self {
+            transactions,
+            key_reveals,
+        })
+    }
+
+    pub fn key_reveal_request_bytes(&self) -> Vec<u8> {
+        use ssz::Encode;
+        self.key_reveals.as_ssz_bytes()
+    }
+}
+
+/// The candidate of a record, read, hashed and checked against the signed
+/// payload once. Only [`ReplayInputs::candidate`] makes one, and it is only
+/// about the record that made it.
+#[derive(Debug)]
+pub struct Candidate {
+    /// The payload commitment the record signs.
+    payload: Root,
+    /// What the original bytes are described by.
+    actual: ObjectDescriptor,
+    /// `None` if the original bytes are not canonical SSZ.
+    input: Option<InputView>,
+}
+
+impl Candidate {
+    pub fn input(&self) -> Option<&InputView> {
+        self.input.as_ref()
+    }
 }
 
 impl Input {
@@ -356,21 +448,30 @@ pub struct ReplayIdentity<'a> {
     pub parent_execution_time: u64,
 }
 
-#[derive(TreeHash)]
+/// The signature obligations of one height, in the order `auth_roots` commits
+/// them: the winning Bid if there is one, the block, then the key reveals. They
+/// say all a signature check needs, without the record they come from.
+#[derive(Clone, Debug, Decode, Encode)]
+pub struct Obligations {
+    pub(crate) statements: Vec<AuthStatement>,
+    pub(crate) reveals: Vec<KeyRevealAuthStatement>,
+}
+
+#[derive(Clone, Debug, Decode, Encode, TreeHash)]
 pub(crate) struct AuthStatement {
-    instance: Root,
-    height: u64,
-    parent_id: Root,
+    pub(crate) instance: Root,
+    pub(crate) height: u64,
+    pub(crate) parent_id: Root,
     parent_root: Root,
     attempt: u64,
-    purpose: u8,
+    pub(crate) purpose: u8,
     entity: u64,
     pub(crate) key_id: Root,
-    object_id: Root,
+    pub(crate) object_id: Root,
     pub(crate) digest: Root,
 }
 
-#[derive(TreeHash)]
+#[derive(Clone, Debug, Decode, Encode, TreeHash)]
 pub(crate) struct KeyRevealAuthStatement {
     pub(crate) context: AuthStatement,
     request_id: Root,
@@ -380,6 +481,17 @@ pub(crate) struct KeyRevealAuthStatement {
 }
 
 impl KeyRevealAuthStatement {
+    #[cfg(test)]
+    pub(crate) fn of(context: AuthStatement) -> Self {
+        Self {
+            context,
+            request_id: [0; 32],
+            algorithm: 1,
+            pop_commitment: [0; 32],
+            outcome: 0,
+        }
+    }
+
     pub(crate) fn verify(
         &self,
         policy: &crate::SignaturePolicy,
@@ -416,6 +528,33 @@ pub fn execution_time(parent_el_time: u64, open_time: u64) -> anyhow::Result<u64
 }
 
 impl ReplayInputs {
+    /// Decode exactly the canonical encoding: the bytes that decode and that
+    /// the result encodes to again.
+    ///
+    /// The candidate is the last field and takes the bytes from its offset
+    /// to the end, whatever they are. So only what is before it is encoded
+    /// again, and the candidate, nearly all of a record, is copied once.
+    pub fn decode_canonical(bytes: &[u8]) -> anyhow::Result<Self> {
+        use anyhow::{Context, anyhow, ensure};
+        use ssz::{Decode, Encode};
+
+        let at = <Header as Decode>::ssz_fixed_len() + ssz::BYTES_PER_LENGTH_OFFSET;
+        let offset = bytes
+            .get(at..at + ssz::BYTES_PER_LENGTH_OFFSET)
+            .context("invalid replay inputs: truncated")?;
+        let offset = usize::try_from(u32::from_le_bytes(offset.try_into()?))?;
+        let (head, candidate) = bytes
+            .split_at_checked(offset)
+            .context("invalid replay inputs: candidate out of bounds")?;
+
+        let mut inputs =
+            Self::from_ssz_bytes(head).map_err(|e| anyhow!("invalid replay inputs: {e:?}"))?;
+        ensure!(inputs.as_ssz_bytes() == head, "noncanonical replay inputs");
+        inputs.original_input = CandidateBytes::from_ssz_bytes(candidate)
+            .map_err(|e| anyhow!("invalid replay inputs: {e:?}"))?;
+        Ok(inputs)
+    }
+
     /// Minimum framing for a Validator record, excluding candidate bytes.
     pub fn minimum_ssz_bytes() -> usize {
         use ssz::Encode;
@@ -469,7 +608,8 @@ impl ReplayInputs {
         Ok(())
     }
 
-    fn check_payload(&self) -> anyhow::Result<Root> {
+    /// Read the candidate and check it against the signed payload.
+    pub fn candidate(&self) -> anyhow::Result<Candidate> {
         use anyhow::ensure;
         use tree_hash::TreeHash;
         let c = &self.body.context;
@@ -503,7 +643,11 @@ impl ReplayInputs {
             crate::payload::payload_commitment(binding, descriptor, &[]).0 == payload,
             "signed payload mismatch"
         );
-        Ok(payload)
+        Ok(Candidate {
+            payload,
+            actual,
+            input: InputView::from_canonical_ssz(&self.original_input),
+        })
     }
 
     /// Attach the detached signer and PoP witnesses for signed archive verification.
@@ -536,6 +680,11 @@ impl ReplayInputs {
     }
 
     pub fn auth_roots(&self) -> anyhow::Result<Vec<Root>> {
+        self.obligations(&self.candidate()?)
+    }
+
+    /// [`auth_roots`](Self::auth_roots) from this record's checked candidate.
+    pub fn obligations(&self, candidate: &Candidate) -> anyhow::Result<Vec<Root>> {
         use tree_hash::TreeHash;
         let mut roots: Vec<_> = self
             .auth_statements()?
@@ -543,7 +692,7 @@ impl ReplayInputs {
             .map(|statement| statement.tree_hash_root().0)
             .collect();
         roots.extend(
-            self.key_reveal_auth_inputs()?
+            self.key_reveal_inputs(candidate)?
                 .into_iter()
                 .map(|statement| statement.tree_hash_root().0),
         );
@@ -552,26 +701,35 @@ impl ReplayInputs {
 
     /// Detached witnesses use the exact checked prefix, including a possible
     /// terminal negative cryptographic obligation.
-    pub fn key_reveal_witness_count(&self) -> anyhow::Result<usize> {
-        Ok(self.key_reveal_auth_inputs()?.len())
+    pub fn key_reveal_witness_count(&self, candidate: &Candidate) -> anyhow::Result<usize> {
+        Ok(self.key_reveal_inputs(candidate)?.len())
     }
 
     /// Required DA openings for this NORMAL candidate, including keys whose
     /// authenticated requests are rejected by business rules.
-    pub fn normal_reveal_keys(&self) -> anyhow::Result<impl Iterator<Item = (u16, Root)>> {
+    pub fn normal_reveal_keys(
+        &self,
+        candidate: &Candidate,
+    ) -> anyhow::Result<impl Iterator<Item = (u16, Root)> + use<>> {
         anyhow::ensure!(self.header.kind == 1, "expected NORMAL replay record");
         Ok(self
-            .key_reveal_auth_inputs()?
+            .key_reveal_inputs(candidate)?
             .into_iter()
             .map(|statement| (statement.algorithm, statement.context.key_id)))
     }
 
     pub(crate) fn key_reveal_auth_inputs(&self) -> anyhow::Result<Vec<KeyRevealAuthStatement>> {
-        use crate::key_reveal::{KeyRevealFaultStage, KeyRevealOutcome};
-        use anyhow::{anyhow, ensure};
-        use ssz::{Decode, Encode};
+        self.key_reveal_inputs(&self.candidate()?)
+    }
 
-        let payload = self.check_payload()?;
+    fn key_reveal_inputs(
+        &self,
+        candidate: &Candidate,
+    ) -> anyhow::Result<Vec<KeyRevealAuthStatement>> {
+        use crate::key_reveal::{KeyRevealFaultStage, KeyRevealOutcome};
+        use anyhow::{Context, anyhow, ensure};
+
+        let payload = candidate.payload;
         match (self.header.kind, self.body.predicate()) {
             (2, 0) if self.original_input.is_empty() => return Ok(Vec::new()),
             (3, INVALID_CANDIDATE_SSZ) => return Ok(Vec::new()),
@@ -584,12 +742,10 @@ impl ReplayInputs {
                 ));
             }
         }
-        let input = Input::from_ssz_bytes(&self.original_input)
-            .map_err(|_| anyhow!("invalid key reveal authentication candidate"))?;
-        ensure!(
-            input.as_ssz_bytes().as_slice() == &self.original_input[..],
-            "noncanonical key reveal authentication candidate"
-        );
+        let input = candidate
+            .input
+            .as_ref()
+            .context("invalid key reveal authentication candidate")?;
         if self.body.predicate() == INVALID_TRANSACTION_COUNT {
             self.body.key_reveal_fault()?;
             return Ok(Vec::new());
@@ -652,6 +808,14 @@ impl ReplayInputs {
                 }
             })
             .collect())
+    }
+
+    /// The obligations whose roots [`auth_roots`](Self::auth_roots) returns.
+    pub fn signature_obligations(&self) -> anyhow::Result<Obligations> {
+        Ok(Obligations {
+            statements: self.auth_statements()?,
+            reveals: self.key_reveal_auth_inputs()?,
+        })
     }
 
     pub(crate) fn auth_statements(&self) -> anyhow::Result<Vec<AuthStatement>> {
@@ -787,7 +951,8 @@ impl ReplayRecord {
             bidder,
             &self.signatures(),
             &self.signer_keys,
-        )
+        )?;
+        Ok(())
     }
 }
 
@@ -811,6 +976,7 @@ impl Header {
 impl ReplayInputs {
     /// Check the native signatures in Bid and Result order
     /// using the keys derived independently from the historical parent.
+    /// Returns the candidate that was checked.
     pub fn authenticate_signed<'a>(
         &self,
         parent: &Head,
@@ -819,9 +985,9 @@ impl ReplayInputs {
         bidder: impl Fn(&Bid) -> anyhow::Result<&'a crate::KeyRecord>,
         signatures: &[&[u8]],
         signer_keys: &[crate::SigningKey],
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<Candidate> {
         use anyhow::ensure;
-        let key = self.authenticate_roles(parent, identity, validator, bidder)?;
+        let (key, candidate) = self.check_roles(parent, identity, validator, bidder)?;
         let policy = crate::SignaturePolicy::signing(self.body.context.protocol_version)?;
         let statements = self.auth_statements()?;
         ensure!(
@@ -847,12 +1013,35 @@ impl ReplayInputs {
                 "invalid native signature"
             );
         }
-        Ok(())
+        Ok(candidate)
     }
 
     /// Check structure and historical role bindings before deriving State obligations.
     /// The caller supplies the authenticated common parent, actual parent EL timestamp and native roles.
     pub fn authenticate_roles<'a>(
+        &self,
+        parent: &Head,
+        identity: ReplayIdentity<'_>,
+        validator: &crate::KeyRecord,
+        bidder: impl Fn(&Bid) -> anyhow::Result<&'a crate::KeyRecord>,
+    ) -> anyhow::Result<Option<&'a crate::KeyRecord>> {
+        Ok(self.check_roles(parent, identity, validator, bidder)?.0)
+    }
+
+    /// [`authenticate_roles`](Self::authenticate_roles), then
+    /// [`auth_roots`](Self::auth_roots), from the candidate returned with them.
+    pub fn authenticate_obligations<'a>(
+        &self,
+        parent: &Head,
+        identity: ReplayIdentity<'_>,
+        validator: &crate::KeyRecord,
+        bidder: impl Fn(&Bid) -> anyhow::Result<&'a crate::KeyRecord>,
+    ) -> anyhow::Result<(Vec<Root>, Candidate)> {
+        let (_, candidate) = self.check_roles(parent, identity, validator, bidder)?;
+        Ok((self.obligations(&candidate)?, candidate))
+    }
+
+    fn check_roles<'a>(
         &self,
         parent: &Head,
         ReplayIdentity {
@@ -861,7 +1050,7 @@ impl ReplayInputs {
         }: ReplayIdentity<'_>,
         validator: &crate::KeyRecord,
         bidder: impl Fn(&Bid) -> anyhow::Result<&'a crate::KeyRecord>,
-    ) -> anyhow::Result<Option<&'a crate::KeyRecord>> {
+    ) -> anyhow::Result<(Option<&'a crate::KeyRecord>, Candidate)> {
         use anyhow::{Context, ensure};
         let h = &self.header;
         let height = parent
@@ -898,7 +1087,7 @@ impl ReplayInputs {
             "invalid build context"
         );
         self.verify_body_commitments()?;
-        self.check_payload()?;
+        let candidate = self.candidate()?;
         if h.kind == 1 {
             ensure!(
                 parent.e.checked_add(1).is_some(),
@@ -906,13 +1095,8 @@ impl ReplayInputs {
             );
         }
         let Some(body) = self.body.auction() else {
-            use ssz::{Decode, Encode};
-            ensure!(
-                Input::from_ssz_bytes(&self.original_input)
-                    .is_ok_and(|i| i.as_ssz_bytes().as_slice() == &self.original_input[..]),
-                "invalid Validator candidate"
-            );
-            return Ok(None);
+            ensure!(candidate.input.is_some(), "invalid Validator candidate");
+            return Ok((None, candidate));
         };
         let o = body.open(o);
         ensure!(
@@ -969,17 +1153,13 @@ impl ReplayInputs {
                 "invalid NO_REVEAL input"
             );
         } else {
-            use ssz::{Decode, Encode};
             ensure!(
-                !self.original_input.is_empty()
-                    && body.descriptor == ObjectDescriptor::new(1, 1, &self.original_input),
+                !self.original_input.is_empty() && body.descriptor == candidate.actual,
                 "unattributable reveal bytes"
             );
-            let canonical = Input::from_ssz_bytes(&self.original_input)
-                .is_ok_and(|input| input.as_ssz_bytes().as_slice() == &self.original_input[..]);
             ensure!(
                 matches!(
-                    (h.kind, body.predicate, canonical),
+                    (h.kind, body.predicate, candidate.input.is_some()),
                     (1, 0, true)
                         | (3, INVALID_CANDIDATE_SSZ, false)
                         | (
@@ -994,7 +1174,7 @@ impl ReplayInputs {
                 "candidate encoding contradicts signed result"
             );
         }
-        Ok(Some(key))
+        Ok((Some(key), candidate))
     }
 }
 
@@ -1023,6 +1203,142 @@ fn decision_deadline(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The definition [`InputView::from_canonical_ssz`] is held to.
+    fn decoded_canonical(bytes: &[u8]) -> Option<Input> {
+        use ssz::{Decode, Encode};
+        Input::from_ssz_bytes(bytes)
+            .ok()
+            .filter(|input| input.as_ssz_bytes() == bytes)
+    }
+
+    fn assert_same_reading(bytes: &[u8]) -> bool {
+        let expected = decoded_canonical(bytes);
+        let actual = InputView::from_canonical_ssz(bytes);
+        assert_eq!(actual.is_some(), expected.is_some(), "{bytes:02x?}");
+
+        if let (Some(actual), Some(expected)) = (actual, expected) {
+            let transactions: Vec<&[u8]> = expected.transactions.iter().map(|t| &t[..]).collect();
+            let ranges = actual.transactions.iter().cloned();
+            assert_eq!(ranges.map(|r| &bytes[r]).collect::<Vec<_>>(), transactions);
+            assert_eq!(actual.key_reveals, expected.key_reveals);
+            assert_eq!(
+                actual.key_reveal_request_bytes(),
+                expected.key_reveal_request_bytes()
+            );
+            return true;
+        }
+        false
+    }
+
+    #[test]
+    fn an_input_is_read_in_place_as_it_decodes() {
+        use ssz::Encode;
+
+        // xorshift: the same cases every run.
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = |below: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % below as u64) as usize
+        };
+        let (mut accepted, mut rejected) = (0, 0);
+
+        for _ in 0..3_000 {
+            let transactions: Vec<TransactionBytes> = (0..next(5))
+                .map(|_| {
+                    VariableList::new((0..next(9)).map(|_| next(256) as u8).collect()).unwrap()
+                })
+                .collect();
+            let key_reveals = (0..next(3))
+                .map(|_| crate::key_reveal::KeyRevealCommitment {
+                    sequence: next(1 << 20) as u64,
+                    algorithm: next(4) as u16,
+                    key_id: [next(256) as u8; 32],
+                    pop_commitment: [next(256) as u8; 32],
+                })
+                .collect();
+            let bytes = Input {
+                transactions: VariableList::new(transactions).unwrap(),
+                key_reveals: VariableList::new(key_reveals).unwrap(),
+            }
+            .as_ssz_bytes();
+            assert!(assert_same_reading(&bytes));
+
+            // Offsets are where a reading can go wrong: change those most.
+            for _ in 0..20 {
+                let mut changed = bytes.clone();
+                match next(4) {
+                    0 => changed.truncate(next(bytes.len())),
+                    1 => changed.extend((0..=next(80)).map(|_| 0)),
+                    2 => {
+                        let at = next(changed.len());
+                        changed[at] = next(256) as u8;
+                    }
+                    _ => {
+                        let at = next(changed.len().min(32) / 4) * 4;
+                        let by = next(17) as u8;
+                        changed[at] = changed[at].wrapping_add(by).wrapping_sub(8);
+                    }
+                }
+                if assert_same_reading(&changed) {
+                    accepted += 1;
+                } else {
+                    rejected += 1;
+                }
+            }
+        }
+        assert!(
+            accepted > 1_000 && rejected > 1_000,
+            "{accepted} {rejected}"
+        );
+
+        // Every short string of the bytes offsets are made of.
+        for len in 0..=9u32 {
+            for code in 0..4u32.pow(len) {
+                let bytes: Vec<u8> = (0..len)
+                    .map(|i| [0, 4, 8, 9][(code / 4u32.pow(i) % 4) as usize])
+                    .collect();
+                assert_same_reading(&bytes);
+            }
+        }
+    }
+
+    #[test]
+    fn an_input_read_in_place_keeps_the_limits() {
+        // One transaction of `length` bytes.
+        let one = |length: usize| {
+            let mut bytes = Vec::new();
+            bytes.extend(8u32.to_le_bytes());
+            bytes.extend((12 + length as u32).to_le_bytes());
+            bytes.extend(4u32.to_le_bytes());
+            bytes.resize(12 + length, 7);
+            bytes
+        };
+        assert!(assert_same_reading(&one(1 << 20)));
+        assert!(!assert_same_reading(&one((1 << 20) + 1)));
+
+        // `count` empty transactions.
+        let many = |count: u32| {
+            let mut bytes = Vec::new();
+            bytes.extend(8u32.to_le_bytes());
+            bytes.extend((8 + 4 * count).to_le_bytes());
+            bytes.extend((0..count).flat_map(|_| (4 * count).to_le_bytes()));
+            bytes
+        };
+        assert!(assert_same_reading(&many(1 << 16)));
+        assert!(!assert_same_reading(&many((1 << 16) + 1)));
+
+        // `count` key reveals and no transaction.
+        let reveals = |count: usize| {
+            let mut bytes = [8u32.to_le_bytes(), 8u32.to_le_bytes()].concat();
+            bytes.resize(8 + 74 * count, 1);
+            bytes
+        };
+        assert!(assert_same_reading(&reveals(16)));
+        assert!(!assert_same_reading(&reveals(17)));
+    }
 
     #[test]
     fn decision_deadline_uses_strict_recovery_and_checked_timestamps() {
@@ -1084,6 +1400,52 @@ mod tests {
             assert!(input.verify_execution_time().is_err(), "{case}");
         }
         Ok(())
+    }
+
+    #[test]
+    fn replay_inputs_decode_as_their_encoding() {
+        use ssz::{Decode, Encode};
+
+        let check = |bytes: &[u8]| {
+            let expected = ReplayInputs::from_ssz_bytes(bytes)
+                .ok()
+                .filter(|inputs| inputs.as_ssz_bytes() == bytes);
+            let actual = ReplayInputs::decode_canonical(bytes).ok();
+            assert_eq!(actual.is_some(), expected.is_some());
+            if let Some(actual) = &actual {
+                assert_eq!(actual.as_ssz_bytes(), bytes);
+            }
+            actual.is_some()
+        };
+        let signed =
+            ReplayRecord::decode_canonical(include_bytes!("../../../spec/testvectors/normal.ssz"))
+                .unwrap();
+        let bytes = signed.replay_inputs().as_ssz_bytes();
+        assert!(check(&bytes));
+
+        // Every truncation, and every byte before the candidate changed by
+        // each of these: all the offsets and union selectors are there.
+        let head = bytes.len() - signed.original_input.len();
+        let mut accepted = 0;
+        for len in 0..bytes.len() {
+            accepted += usize::from(check(&bytes[..len]));
+        }
+        for at in 0..head {
+            for by in [1, 4, 8, 0x80, 0xfc, 0xff] {
+                let mut changed = bytes.clone();
+                changed[at] = changed[at].wrapping_add(by);
+                accepted += usize::from(check(&changed));
+            }
+        }
+        assert!(accepted > 1_000, "{accepted}");
+        assert!(check(&[&bytes[..], &[0; 9]].concat()));
+
+        // The candidate at its limit, and one byte over it.
+        let mut most = bytes[..head].to_vec();
+        most.resize(head + (8 << 20), 1);
+        assert!(check(&most));
+        most.push(1);
+        assert!(!check(&most));
     }
 
     #[test]

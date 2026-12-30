@@ -5,11 +5,11 @@ use alloy_sol_types::SolValue;
 use anyhow::{Result, anyhow, ensure};
 use metis_protocol::{
     DACodecVersion, Hash, HeaderRoot, ProtocolVersion, ReplaySchedule, derive_block_id,
-    normal::{ReplayInputs, ReplayRecord},
+    normal::{Candidate, ReplayInputs, ReplayRecord},
     proof_artifact::{append_replay_height, initial_replay_commitment},
     signature_batch::{append_auth_height, initial_auth_list_commitment},
 };
-use ssz::{Decode, Encode};
+use ssz::Encode;
 use std::collections::{BTreeMap, BTreeSet};
 use tree_hash::TreeHash;
 
@@ -273,7 +273,7 @@ impl BatchManifest {
         visit_stream(
             &stream,
             max_raw_bytes,
-            |inputs| replay.push_replay(inputs).map(|_| ()),
+            |inputs| replay.push_inputs(inputs, &inputs.as_ssz_bytes()).map(Some),
             visit,
         )?;
         replay.finish()?;
@@ -325,17 +325,18 @@ pub fn visit_proven_stream(
     visit_stream(
         stream,
         max_expanded_bytes,
-        ReplayInputs::verify_execution_time,
+        |inputs| inputs.verify_execution_time().map(|()| None),
         visit,
     )
 }
 
 // Verify the Open under the client or Witness schedule before selecting
 // enrollment rules. Expose the record only after checking its dictionary.
+// `verify_record` returns the candidate if it has checked it.
 pub(super) fn visit_stream(
     stream: &[u8],
     max_expanded_bytes: usize,
-    mut verify_record: impl FnMut(&ReplayInputs) -> Result<()>,
+    mut verify_record: impl FnMut(&ReplayInputs) -> Result<Option<Candidate>>,
     mut visit: impl FnMut(ReplayInputs) -> Result<()>,
 ) -> Result<PublicKeyDictionary<'_>> {
     ensure!(
@@ -393,11 +394,12 @@ pub(super) fn visit_stream(
             source.get_or_insert(identity) == &identity,
             "mixed dictionary source network or version"
         );
-        verify_record(&inputs)?;
+        let checked = verify_record(&inputs)?;
         if inputs.header.kind == 1 {
+            let candidate = checked.map_or_else(|| inputs.candidate(), Ok)?;
             let policy =
                 metis_protocol::SignaturePolicy::enrollment(inputs.body.context.protocol_version)?;
-            for (expected_algorithm, id) in inputs.normal_reveal_keys()? {
+            for (expected_algorithm, id) in inputs.normal_reveal_keys(&candidate)? {
                 let &(algorithm, key) = keys
                     .get(&id)
                     .ok_or_else(|| anyhow!("missing public key dictionary entry"))?;
@@ -445,7 +447,7 @@ fn visit_replay_segments(
         ensure!(declared <= budget, "batch raw byte budget exceeded");
         let raw = decode_segment(segment, MAX_SEGMENT_BYTES)?;
         budget -= raw.len();
-        let mut records = raw.as_slice();
+        let mut records = &raw[..];
         // decode_segment has already checked every record extent and the segment count.
         while !records.is_empty() {
             let len = u32::from_le_bytes(records[..4].try_into()?);
@@ -454,9 +456,7 @@ fn visit_replay_segments(
                 "oversized replay record"
             );
             let (bytes, rest) = records[4..].split_at(len as usize);
-            let inputs = ReplayInputs::from_ssz_bytes(bytes)
-                .map_err(|e| anyhow!("invalid replay inputs: {e:?}"))?;
-            ensure!(inputs.as_ssz_bytes() == bytes, "noncanonical replay inputs");
+            let inputs = ReplayInputs::decode_canonical(bytes)?;
             visit(inputs)?;
             records = rest;
         }
@@ -538,7 +538,7 @@ impl<'a> ReplayAccumulator<'a> {
         Ok(self.digest)
     }
 
-    fn push_inputs(&mut self, r: &ReplayInputs, inputs: &[u8]) -> Result<()> {
+    fn push_inputs(&mut self, r: &ReplayInputs, inputs: &[u8]) -> Result<Candidate> {
         r.verify_body_commitments()?;
         let h = &r.header;
         let height = self
@@ -569,13 +569,14 @@ impl<'a> ReplayAccumulator<'a> {
             "record context differs from batch time, version or header"
         );
         let digest = append_replay_height(self.digest, height, inputs)?;
-        self.auth = append_auth_height(self.auth, height, &r.auth_roots()?)?;
+        let candidate = r.candidate()?;
+        self.auth = append_auth_height(self.auth, height, &r.obligations(&candidate)?)?;
         self.digest = digest;
         self.parent_time = Some(h.time);
         self.parent = B256::from(derive_block_id(HeaderRoot(Hash(h.tree_hash_root().0))).0.0);
         self.count += 1;
 
-        Ok(())
+        Ok(candidate)
     }
 
     pub fn finish(self) -> Result<B256> {

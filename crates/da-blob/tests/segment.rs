@@ -687,6 +687,55 @@ fn backlog_ranges_bind_five_signed_records() -> anyhow::Result<()> {
                 let mut forged = signed.replay_inputs();
                 forged.header.execution_time += 1;
                 assert!(replay.push_replay(&forged).is_err());
+
+                // The signature Guest sees obligations and no record. That
+                // they are of a record of this Batch is checked here alone.
+                type Change = fn(&mut metis_protocol::normal::ReplayInputs);
+                let changes: [(Change, &str); 8] = [
+                    (
+                        |r| r.body.context.open_time += 1,
+                        "record differs from committed body",
+                    ),
+                    (
+                        |r| r.header.body_root[0] ^= 1,
+                        "record differs from committed body",
+                    ),
+                    (|r| r.header.height += 1, "record outside manifest history"),
+                    (
+                        |r| r.header.parent_id[0] ^= 1,
+                        "record outside manifest history",
+                    ),
+                    (
+                        |r| r.header.network_instance_id[0] ^= 1,
+                        "record outside manifest history",
+                    ),
+                    (
+                        |r| {
+                            r.body.context.height += 1;
+                            r.header.body_root = r.body.root();
+                        },
+                        "record context differs from batch time, version or header",
+                    ),
+                    (
+                        |r| {
+                            r.body.context.parent.block_id[0] ^= 1;
+                            r.header.body_root = r.body.root();
+                        },
+                        "record context differs from batch time, version or header",
+                    ),
+                    (
+                        |r| {
+                            r.body.context.parent.time -= 1;
+                            r.header.body_root = r.body.root();
+                        },
+                        "record context differs from batch time, version or header",
+                    ),
+                ];
+                for (change, why) in changes {
+                    let mut changed = signed.replay_inputs();
+                    change(&mut changed);
+                    assert_eq!(replay.push_replay(&changed).unwrap_err().to_string(), why);
+                }
             }
             replay.push(&record)?;
         }

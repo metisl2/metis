@@ -3,6 +3,7 @@ pub use alloy_eips::eip4844::BYTES_PER_BLOB as BLOB_BYTES;
 use alloy_eips::eip4844::{FIELD_ELEMENT_BYTES_USIZE as ELEMENT_BYTES, FIELD_ELEMENTS_PER_BLOB};
 use alloy_primitives::{B256, Keccak256};
 use anyhow::{Result, ensure};
+use std::borrow::Cow;
 
 const ELEMENTS: usize = FIELD_ELEMENTS_PER_BLOB as usize;
 const ELEMENTS_PER_GROUP: usize = 4;
@@ -115,7 +116,8 @@ pub fn segment_public_values(
 }
 
 /// Decode one framed record stream under the caller's authenticated raw-size and window limit.
-pub fn decode_segment(input: &[u8], limit: usize) -> Result<Vec<u8>> {
+/// Uncompressed records are borrowed from `input`.
+pub fn decode_segment(input: &[u8], limit: usize) -> Result<Cow<'_, [u8]>> {
     use ruzstd::decoding::StreamingDecoder;
     use std::io::Read;
     ensure!(input.len() >= 22, "truncated segment");
@@ -131,7 +133,7 @@ pub fn decode_segment(input: &[u8], limit: usize) -> Result<Vec<u8>> {
     let records = match codec {
         0 => {
             ensure!(raw_len == encoded_len, "invalid NONE segment length");
-            frame.to_vec()
+            Cow::Borrowed(frame)
         }
         1 => {
             // RFC 8878 §3.1.1.1 places the descriptor after the four-byte magic number.
@@ -168,7 +170,7 @@ pub fn decode_segment(input: &[u8], limit: usize) -> Result<Vec<u8>> {
                     "frame checksum"
                 );
             }
-            out
+            Cow::Owned(out)
         }
         _ => anyhow::bail!("unknown segment codec"),
     };
@@ -176,7 +178,7 @@ pub fn decode_segment(input: &[u8], limit: usize) -> Result<Vec<u8>> {
         records.len() as u64 == raw_len,
         "decompressed length mismatch"
     );
-    let mut cursor = records.as_slice();
+    let mut cursor = &records[..];
     for _ in 0..count {
         let (prefix, rest) = cursor
             .split_at_checked(4)
@@ -323,7 +325,7 @@ mod tests {
         segment.extend_from_slice(&(frame.len() as u64).to_le_bytes());
         let start = segment.len();
         segment.extend_from_slice(&frame);
-        assert_eq!(decode_segment(&segment, CAPACITY).unwrap(), record);
+        assert_eq!(decode_segment(&segment, CAPACITY).unwrap(), &record[..]);
         for (index, value, expected) in [
             (4, 0x2c, "reserved Zstd frame bit"),
             (4, 0x25, "unsupported Zstd frame dictionary"),
@@ -340,7 +342,7 @@ mod tests {
 
         // A non-single-segment frame with no content size and a 1 KiB window.
         segment[start + 4..start + 6].copy_from_slice(&[0x04, 0]);
-        assert_eq!(decode_segment(&segment, 1024).unwrap(), record);
+        assert_eq!(decode_segment(&segment, 1024).unwrap(), &record[..]);
         assert!(matches!(
             decode_segment(&segment, 1023)
                 .unwrap_err()

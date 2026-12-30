@@ -1,12 +1,13 @@
 //! Public journal and native relation for the external Signature Guest.
 use crate::{
-    Hash, HeaderRoot, ProtocolVersion, SignaturePolicy, SignatureProofVersion, SigningKey,
-    derive_block_id,
+    ProtocolVersion, SignaturePolicy, SignatureProofVersion, SigningKey,
     key_reveal::{KeyRevealSidecar, MAX_KEY_REVEALS_PER_CANDIDATE},
-    normal::{MAX_REPLAY_SIGNATURE_COUNT, ReplayInputs},
+    normal::{BID_SIGNING, BLOCK_SIGNING, MAX_REPLAY_SIGNATURE_COUNT, Obligations, ReplayInputs},
+    signature::verify_ml_dsa_65,
 };
 use alloy_primitives::{B256, Keccak256, keccak256};
 use anyhow::{Context, Result, ensure};
+use ml_dsa::{MlDsa65, VerifyingKey};
 use tree_hash::TreeHash;
 
 pub const SIGNATURE_PUBLIC_VALUES_BYTES: usize = 152;
@@ -112,38 +113,89 @@ pub fn append_auth_height(prior: B256, height: u64, roots: &[[u8; 32]]) -> Resul
     Ok(hash.finalize())
 }
 
-/// Checks signatures and exact journal contents for one complete range. The
-/// caller supplies the signature proof version pinned by the
-/// approved program. State authentication must independently match the journal
-/// against the obligations derived from the historical parent roles.
-pub struct SignatureBatchVerifier<'a> {
-    schedule: crate::ReplaySchedule<'a>,
-    expected: SignaturePublicValues,
+/// A key of the Batch, with what verifying under it derives from its bytes.
+struct Signer {
+    key: SigningKey,
+    id: [u8; 32],
+    expanded: VerifyingKey<MlDsa65>,
+}
+
+/// The keys that have signed in this Batch: the validator signs every height,
+/// and few sequencers win the Bids.
+struct Signers {
+    network: [u8; 32],
     policy: SignaturePolicy,
+    known: Vec<Signer>,
+}
+
+impl Signers {
+    /// Expands a new key only if it is the one named, and keeps it only if
+    /// its signature is valid.
+    fn verify(
+        &mut self,
+        key: &SigningKey,
+        key_id: [u8; 32],
+        digest: &[u8; 32],
+        signature: &[u8],
+    ) -> Result<()> {
+        let known = self.known.iter().find(|signer| signer.key == *key);
+        let id = known.map_or_else(|| key.id(self.network), |signer| signer.id);
+        ensure!(id == key_id, "signature witness KeyID mismatch");
+        let verify = |expanded: &_| {
+            ensure!(
+                verify_ml_dsa_65(expanded, digest, signature),
+                "invalid native signature"
+            );
+            Ok(())
+        };
+        if let Some(signer) = known {
+            return verify(&signer.expanded);
+        }
+        let expanded = self.policy.parse(key).context("invalid native signature")?;
+        verify(&expanded)?;
+        self.known.push(Signer {
+            key: key.clone(),
+            id,
+            expanded,
+        });
+        Ok(())
+    }
+}
+
+/// Checks the signatures of the obligations a journal commits to, given as they
+/// are and not with the records they come from. The block and its parent of
+/// every height are among them, so the journal's endpoints are checked as well.
+///
+/// What an obligation says of its record is not. The caller must authenticate
+/// `auth_list_commitment` against the records, by
+/// [`ReplayInputs::auth_roots`]: DA replay does, with all that
+/// [`SignatureBatchVerifier`] checks of a record.
+pub struct ObligationVerifier {
+    expected: SignaturePublicValues,
     enrollment: SignaturePolicy,
-    parent_time: Option<u64>,
+    signers: Signers,
     height: u64,
     parent: B256,
     auth: B256,
 }
 
-impl<'a> SignatureBatchVerifier<'a> {
+impl ObligationVerifier {
     pub fn new(
         expected: SignaturePublicValues,
         approved_signature_version: SignatureProofVersion,
-        schedule: crate::ReplaySchedule<'a>,
     ) -> Result<Self> {
         expected.validate()?;
         ensure!(
-            expected.signature_proof_version == approved_signature_version
-                && expected.network_instance_id == schedule.network(),
+            expected.signature_proof_version == approved_signature_version,
             "unexpected signature proof version or network"
         );
         Ok(Self {
-            schedule,
-            policy: SignaturePolicy::signing(expected.protocol_version)?,
             enrollment: SignaturePolicy::enrollment(expected.protocol_version)?,
-            parent_time: None,
+            signers: Signers {
+                network: expected.network_instance_id.0,
+                policy: SignaturePolicy::signing(expected.protocol_version)?,
+                known: Vec::new(),
+            },
             height: expected.start_height - 1,
             parent: expected.parent_block_id,
             auth: initial_auth_list_commitment(
@@ -157,49 +209,50 @@ impl<'a> SignatureBatchVerifier<'a> {
         })
     }
 
-    /// Checks a height before advancing. The borrowed public keys and signatures
-    /// must be provided in Bid, Result order. PoPs
-    /// follow the candidate order up to the outcome committed by the record.
+    /// Checks the obligations of the next height. The borrowed public keys and
+    /// signatures must be provided in Bid, Result order. PoPs follow the
+    /// candidate order up to the outcome committed by the record.
     pub fn push(
         &mut self,
-        inputs: &ReplayInputs,
+        obligations: &Obligations,
         keys: &[&SigningKey],
         signatures: &[&[u8]],
         reveals: &[KeyRevealSidecar],
     ) -> Result<()> {
         let height = self.height.checked_add(1).context("height overflow")?;
+        let Obligations {
+            statements,
+            reveals: pops,
+        } = obligations;
+        // One order, so that a commitment has one reading: a Bid or the block
+        // comes first, nothing but the block follows a Bid, and only key
+        // reveals follow the block.
+        let block = match &statements[..] {
+            [block] => block,
+            [bid, block] if bid.purpose == BID_SIGNING => block,
+            _ => anyhow::bail!("invalid order of signature obligations"),
+        };
+        ensure!(
+            block.purpose == BLOCK_SIGNING,
+            "invalid order of signature obligations"
+        );
         ensure!(
             height <= self.expected.end_height
-                && inputs.header.height == height
-                && inputs.body.context.height == height
-                && inputs.header.network_instance_id == self.expected.network_instance_id.0
-                && inputs.body.context.network_instance_id == self.expected.network_instance_id.0
-                && inputs.body.context.protocol_version == self.expected.protocol_version
-                && inputs.header.parent_id == self.parent.0
-                && inputs.body.context.parent.block_id == self.parent.0
-                && self
-                    .parent_time
-                    .is_none_or(|time| time == inputs.body.context.parent.time),
-            "record outside signature context"
+                && statements.iter().all(|s| {
+                    s.height == height
+                        && s.instance == self.expected.network_instance_id.0
+                        && s.parent_id == self.parent.0
+                }),
+            "obligation outside signature context"
         );
-        inputs.verify_scheduled_time(self.schedule)?;
-        inputs.verify_body_commitments()?;
-        let statements = inputs.auth_statements()?;
         ensure!(
             statements.len() == keys.len() && statements.len() == signatures.len(),
             "incomplete signature witness"
         );
         for ((statement, key), signature) in statements.iter().zip(keys).zip(signatures) {
-            ensure!(
-                key.id(inputs.body.context.network_instance_id) == statement.key_id,
-                "signature witness KeyID mismatch"
-            );
-            ensure!(
-                self.policy.verify(key, &statement.digest, signature),
-                "invalid native signature"
-            );
+            self.signers
+                .verify(key, statement.key_id, &statement.digest, signature)?;
         }
-        let pops = inputs.key_reveal_auth_inputs()?;
         ensure!(pops.len() == reveals.len(), "incomplete key reveal witness");
         let mut roots: Vec<_> = statements.iter().map(|s| s.tree_hash_root().0).collect();
         for (statement, witness) in pops.iter().zip(reveals) {
@@ -207,12 +260,8 @@ impl<'a> SignatureBatchVerifier<'a> {
             roots.push(statement.tree_hash_root().0);
         }
         self.auth = append_auth_height(self.auth, height, &roots)?;
-        self.parent = derive_block_id(HeaderRoot(Hash(inputs.header.tree_hash_root().0)))
-            .0
-            .0
-            .into();
+        self.parent = block.object_id.into();
         self.height = height;
-        self.parent_time = Some(inputs.header.time);
         Ok(())
     }
 
@@ -224,6 +273,75 @@ impl<'a> SignatureBatchVerifier<'a> {
             "signature range endpoint or commitment mismatch"
         );
         Ok(self.expected)
+    }
+}
+
+/// Checks signatures and exact journal contents for one complete range, from
+/// its records. The caller supplies the signature proof version pinned by the
+/// approved program. State authentication must independently match the journal
+/// against the obligations derived from the historical parent roles.
+pub struct SignatureBatchVerifier<'a> {
+    schedule: crate::ReplaySchedule<'a>,
+    obligations: ObligationVerifier,
+    parent_time: Option<u64>,
+}
+
+impl<'a> SignatureBatchVerifier<'a> {
+    pub fn new(
+        expected: SignaturePublicValues,
+        approved_signature_version: SignatureProofVersion,
+        schedule: crate::ReplaySchedule<'a>,
+    ) -> Result<Self> {
+        ensure!(
+            expected.network_instance_id == schedule.network(),
+            "unexpected signature proof version or network"
+        );
+        Ok(Self {
+            schedule,
+            obligations: ObligationVerifier::new(expected, approved_signature_version)?,
+            parent_time: None,
+        })
+    }
+
+    /// Checks a height before advancing; see [`ObligationVerifier::push`].
+    pub fn push(
+        &mut self,
+        inputs: &ReplayInputs,
+        keys: &[&SigningKey],
+        signatures: &[&[u8]],
+        reveals: &[KeyRevealSidecar],
+    ) -> Result<()> {
+        let ObligationVerifier {
+            expected,
+            height,
+            parent,
+            ..
+        } = &self.obligations;
+        let height = height.checked_add(1).context("height overflow")?;
+        ensure!(
+            height <= expected.end_height
+                && inputs.header.height == height
+                && inputs.body.context.height == height
+                && inputs.header.network_instance_id == expected.network_instance_id.0
+                && inputs.body.context.network_instance_id == expected.network_instance_id.0
+                && inputs.body.context.protocol_version == expected.protocol_version
+                && inputs.header.parent_id == parent.0
+                && inputs.body.context.parent.block_id == parent.0
+                && self
+                    .parent_time
+                    .is_none_or(|time| time == inputs.body.context.parent.time),
+            "record outside signature context"
+        );
+        inputs.verify_scheduled_time(self.schedule)?;
+        inputs.verify_body_commitments()?;
+        self.obligations
+            .push(&inputs.signature_obligations()?, keys, signatures, reveals)?;
+        self.parent_time = Some(inputs.header.time);
+        Ok(())
+    }
+
+    pub fn finish(self) -> Result<SignaturePublicValues> {
+        self.obligations.finish()
     }
 }
 
@@ -303,5 +421,195 @@ impl SignatureAggregation {
             "signature aggregation endpoint or commitment mismatch"
         );
         Ok(self.expected)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        Hash, HeaderRoot, derive_block_id,
+        normal::{KeyRevealAuthStatement, ReplayRecord},
+    };
+    use ml_dsa::{Keypair as _, signature::Signer as _};
+
+    #[test]
+    fn only_a_named_key_with_a_valid_signature_is_kept() {
+        let network = [7; 32];
+        let digest = [9; 32];
+        let signer = |seed: u8| {
+            let secret = ml_dsa::SigningKey::<MlDsa65>::from_seed(&[seed; 32].into());
+            let key = SigningKey {
+                algorithm: crate::ML_DSA_65_ALGORITHM,
+                public_key: secret.verifying_key().encode().to_vec().try_into().unwrap(),
+            };
+            (key, secret.sign(&digest).encode().to_vec())
+        };
+        let (key, signature) = signer(1);
+        let (other, other_signature) = signer(2);
+        let id = key.id(network);
+        let mut signers = Signers {
+            network,
+            policy: SignaturePolicy::signing(ProtocolVersion(1)).unwrap(),
+            known: Vec::new(),
+        };
+
+        // Another key, even with its own valid signature.
+        let err = signers.verify(&other, id, &digest, &other_signature);
+        assert_eq!(
+            err.unwrap_err().to_string(),
+            "signature witness KeyID mismatch"
+        );
+        assert!(signers.known.is_empty());
+        let err = signers.verify(&key, id, &digest, &other_signature);
+        assert_eq!(err.unwrap_err().to_string(), "invalid native signature");
+        assert!(signers.known.is_empty());
+
+        // Kept once, and still checked every time.
+        for _ in 0..2 {
+            signers.verify(&key, id, &digest, &signature).unwrap();
+            assert_eq!(signers.known.len(), 1);
+        }
+        assert!(
+            signers
+                .verify(&key, other.id(network), &digest, &signature)
+                .is_err()
+        );
+        assert!(signers.verify(&key, id, &[8; 32], &signature).is_err());
+        assert_eq!(signers.known.len(), 1);
+    }
+
+    struct Case {
+        obligations: Obligations,
+        keys: Vec<SigningKey>,
+        signatures: Vec<Vec<u8>>,
+        reveals: Vec<KeyRevealSidecar>,
+        journal: SignaturePublicValues,
+    }
+
+    impl Case {
+        fn new(raw: &[u8]) -> Self {
+            let record = ReplayRecord::decode_canonical(raw).unwrap();
+            let inputs = record.replay_inputs();
+            let obligations = inputs.signature_obligations().unwrap();
+            let network = B256::from(record.header.network_instance_id);
+            let version = record.body.context.protocol_version;
+            let height = record.header.height;
+            let parent = B256::from(record.header.parent_id);
+            let auth = initial_auth_list_commitment(network, version, height, height, parent);
+            let last = derive_block_id(HeaderRoot(Hash(inputs.header.tree_hash_root().0)));
+            Self {
+                obligations,
+                keys: record.signer_keys.to_vec(),
+                signatures: record.signatures().iter().map(|s| s.to_vec()).collect(),
+                reveals: record.key_reveal_witnesses.to_vec(),
+                journal: SignaturePublicValues {
+                    network_instance_id: network,
+                    protocol_version: version,
+                    signature_proof_version: SignatureProofVersion(1),
+                    start_height: height,
+                    end_height: height,
+                    parent_block_id: parent,
+                    last_block_id: last.0.0.into(),
+                    auth_list_commitment: append_auth_height(
+                        auth,
+                        height,
+                        &inputs.auth_roots().unwrap(),
+                    )
+                    .unwrap(),
+                },
+            }
+        }
+
+        fn verify(&self) -> Result<SignaturePublicValues> {
+            let mut verifier = ObligationVerifier::new(self.journal, SignatureProofVersion(1))?;
+            let keys: Vec<_> = self.keys.iter().collect();
+            let signatures: Vec<_> = self.signatures.iter().map(Vec::as_slice).collect();
+            verifier.push(&self.obligations, &keys, &signatures, &self.reveals)?;
+            verifier.finish()
+        }
+    }
+
+    const NORMAL: &[u8] = include_bytes!("../../../spec/testvectors/normal.ssz");
+
+    fn rejects(why: &str, change: impl Fn(&mut Case)) {
+        let mut case = Case::new(NORMAL);
+        change(&mut case);
+        assert_eq!(case.verify().unwrap_err().to_string(), why);
+    }
+
+    #[test]
+    fn obligations_are_checked_without_their_record() {
+        use ssz::{Decode, Encode};
+        let mut case = Case::new(NORMAL);
+        assert_eq!(case.obligations.statements.len(), 2);
+        assert_eq!(case.verify().unwrap(), case.journal);
+
+        let encoded = case.obligations.as_ssz_bytes();
+        case.obligations = Obligations::from_ssz_bytes(&encoded).unwrap();
+        assert_eq!(case.verify().unwrap(), case.journal);
+    }
+
+    /// A Guest that sees no record takes the obligations from its prover: each
+    /// change must end in an error, here or against the commitment.
+    #[test]
+    fn a_changed_obligation_list_is_refused() {
+        const ORDER: &str = "invalid order of signature obligations";
+        const CONTEXT: &str = "obligation outside signature context";
+        const COMMITMENT: &str = "signature range endpoint or commitment mismatch";
+
+        // Without the Bid, whose signature is then not asked for.
+        rejects(COMMITMENT, |c| {
+            c.obligations.statements.remove(0);
+            c.keys.remove(0);
+            c.signatures.remove(0);
+        });
+        // Without the block, and with either twice or first.
+        rejects(ORDER, |c| {
+            c.obligations.statements.pop();
+            c.keys.pop();
+            c.signatures.pop();
+        });
+        rejects(ORDER, |c| c.obligations.statements.swap(0, 1));
+        for i in 0..2 {
+            rejects(ORDER, |c| {
+                let again = c.obligations.statements[i].clone();
+                c.obligations.statements.push(again);
+            });
+        }
+        rejects(ORDER, |c| c.obligations.statements.clear());
+
+        // Another purpose for the statement that has the place of the block.
+        rejects(ORDER, |c| c.obligations.statements[1].purpose = BID_SIGNING);
+        rejects(ORDER, |c| {
+            c.obligations.statements[1].purpose = crate::key_reveal::KEY_REVEAL_POP_SIGNING
+        });
+
+        for i in 0..2 {
+            rejects(CONTEXT, |c| c.obligations.statements[i].height += 1);
+            rejects(CONTEXT, |c| c.obligations.statements[i].instance[0] ^= 1);
+            rejects(CONTEXT, |c| c.obligations.statements[i].parent_id[0] ^= 1);
+            rejects("invalid native signature", |c| {
+                c.obligations.statements[i].digest[0] ^= 1
+            });
+            rejects("signature witness KeyID mismatch", |c| {
+                c.obligations.statements[i].key_id[0] ^= 1
+            });
+            // Fields that no signature covers are in the commitment.
+            rejects(COMMITMENT, |c| {
+                c.obligations.statements[i].object_id[0] ^= 1
+            });
+        }
+        rejects(COMMITMENT, |c| c.journal.last_block_id.0[0] ^= 1);
+        rejects(COMMITMENT, |c| c.journal.auth_list_commitment.0[0] ^= 1);
+        rejects(CONTEXT, |c| c.journal.parent_block_id.0[0] ^= 1);
+
+        // A key reveal that is not in the record, with its witness or without.
+        let extra = |c: &mut Case| {
+            c.obligations.reveals.push(KeyRevealAuthStatement::of(
+                c.obligations.statements[1].clone(),
+            ));
+        };
+        rejects("incomplete key reveal witness", extra);
     }
 }

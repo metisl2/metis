@@ -184,7 +184,7 @@ fn execute_scheduled<'a>(
     );
     ensure!(h.parent_hash == parent_hash, "execution parent mismatch");
     ensure!(
-        ordered_trie_root_encoded(transactions) == h.transactions_root,
+        crate::transactions::root(transactions) == h.transactions_root,
         "transaction root mismatch"
     );
     ensure!(

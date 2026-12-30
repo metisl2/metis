@@ -118,7 +118,7 @@ fn validator_reentry_batch() -> Result<()> {
                     // of the one role signature on the self-built record.
                     assert_eq!(signed.signatures.len(), 1);
                     assert_eq!(actual.len(), 2);
-                    let keys: Vec<_> = inputs.normal_reveal_keys()?.collect();
+                    let keys: Vec<_> = inputs.normal_reveal_keys(&inputs.candidate()?)?.collect();
                     assert_eq!(keys.len(), 1);
                     let reveal = &signed.key_reveal_witnesses[0];
                     assert_eq!(keys[0], (reveal.reveal.algorithm, reveal.reveal.key_id));

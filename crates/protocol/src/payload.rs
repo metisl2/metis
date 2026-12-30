@@ -1,4 +1,4 @@
-use crate::{Hash, keccak256};
+use crate::{Hash, keccak256, keccak256_parts};
 
 #[derive(
     ssz_derive::Decode,
@@ -29,7 +29,7 @@ impl ObjectDescriptor {
             object_type,
             codec_version,
             original_length: original.len() as u64,
-            original_hash: keccak256(&[&domain(b"METIS_OBJECT")[..], original].concat()).0,
+            original_hash: keccak256_parts(&[&domain(b"METIS_OBJECT"), original]).0,
         }
     }
 
