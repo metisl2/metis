@@ -8,6 +8,7 @@ import { batchID, encodeManifest, packedManifest } from "./manifest.mjs";
 import { parseProtocolJSON, stringifyProtocolJSON } from "./protocol-json.mjs";
 import { readVerifiedInputs } from "./verified-inputs.mjs";
 import { blobHashRoot } from "./blob-coverage.mjs";
+import { readLocalAcceptance, submitLocalRange } from "./submit-local.mjs";
 import { verifyRangeHistory } from "./range-history.mjs";
 import { saveTask } from "../genesis/registration-task.mjs";
 import assert from "node:assert/strict";
@@ -26,7 +27,6 @@ import {
   stringToHex,
   size,
 } from "viem";
-import { deployer, prover } from "../bridge/accounts.mjs";
 import { parseArgs } from "node:util";
 const {
   positionals: [work, name, checkpointName = name],
@@ -46,7 +46,6 @@ const chain = defineChain({
   rpcUrls: { default: { http: [el0] } },
 });
 const reader = createPublicClient({ chain, transport: http(el0) });
-const wallet = createWalletClient({ chain, transport: http(el0) });
 const abi = (n) => json("contracts/out/" + n + ".sol/" + n + ".json").abi;
 const settlement = { address: route.address, abi: abi("L1Settlement") };
 const { inputs, blobCount } = readVerifiedInputs(work, name, route.network);
@@ -173,35 +172,6 @@ const valuesType = {
 const publicValues = encodeAbiParameters([valuesType], [values]);
 assert.equal(size(publicValues), 896);
 const proof = keccak256(publicValues);
-async function send(contract, account, functionName, args) {
-  const hash = await wallet.writeContract({
-    ...contract,
-    account,
-    functionName,
-    args,
-  });
-  return reader.waitForTransactionReceipt({
-    hash,
-    pollingInterval: 500,
-    timeout: 120000,
-  });
-}
-function checkReceipt(receipt, account) {
-  assert.equal(receipt.status, "success");
-  assert.equal(
-    receipt.from.toLowerCase(),
-    account.address.toLowerCase(),
-    "local settlement signer changed",
-  );
-}
-if (!previous.length)
-  checkReceipt(
-    await send({ address: verifier, abi: abi("DevelopmentProofFixtures") }, deployer, "pin", [
-      publicValues,
-      proof,
-    ]),
-    deployer,
-  );
 const claim = {
   batches,
   range,
@@ -211,9 +181,16 @@ const claim = {
 };
 const args = [proofConfigHash, claim, proof];
 const receipt = previous.length
-  ? await reader.getTransactionReceipt({ hash: previous[0].transactionHash })
-  : await send(settlement, prover, "acceptRange", args);
-checkReceipt(receipt, prover);
+  ? await readLocalAcceptance(reader, previous[0])
+  : await submitLocalRange({
+      work,
+      reader,
+      wallet: createWalletClient({ chain, transport: http(el0) }),
+      fixture: { address: verifier, abi: abi("DevelopmentProofFixtures") },
+      pinArgs: [publicValues, proof],
+      settlement,
+      acceptArgs: args,
+    });
 const [acceptance] = parseEventLogs({
   abi: settlement.abi,
   eventName: "RangeAccepted",
