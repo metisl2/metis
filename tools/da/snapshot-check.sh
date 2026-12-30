@@ -55,11 +55,12 @@ wait "$pid"
 trap - EXIT
 jq -n --slurpfile route "$work/route.json" --arg registered "$checkpoint" --arg accepted "$accepted" --argjson version "$version" '{Route:$route[0],RegisteredID:$registered,HistoryVersion:$version,AcceptedID:$accepted}' > "$run/trust.json"
 export METIS_SNAPSHOT_RUN="$run" METIS_GENESIS_SOURCE_DIR="$work/source"
-go test -count=1 -v ./internal/l1sync -run '^TestDAFinalizedSnapshot$'
-go test -count=1 ./internal/replay -run '^TestSnapshotBatchReplayCursor$'
-go test -race -count=1 -v ./node -run '^Test(FinalizedSnapshot|FinalizedSnapshotSignatureRange|FinalizedStateRotation)$'
-go test -race -count=1 -v ./internal/noderun -run '^TestFinalizedAutomaticStateRotation$'
-go test -count=1 ./p2p -run '^TestSnapshotHeaderRange$'
+node tools/run-go-tests.mjs ./internal/l1sync TestDAFinalizedSnapshot
+node tools/run-go-tests.mjs ./internal/replay TestSnapshotBatchReplayCursor
+node tools/run-go-tests.mjs ./node -race \
+  TestFinalizedSnapshot TestFinalizedSnapshotSignatureRange TestFinalizedStateRotation
+node tools/run-go-tests.mjs ./internal/noderun -race -timeout=20m TestFinalizedAutomaticStateRotation
+node tools/run-go-tests.mjs ./p2p TestSnapshotHeaderRange
 cp "$work/history/"*.ssz "$work/history/"*.rlp "$work/history/head.json" "$work/source/"*.json "$work/source/execution.l2state" "$run/"
 cp "$result" "$run/accepted.json"
 go run ./cmd/metis-node genesis inspect records --network "$work/source" > "$run/genesis_state.json"
@@ -67,6 +68,7 @@ go run ./cmd/metis-node genesis inspect records --network "$work/source" > "$run
 go run ./cmd/metis-da inputs export "$(jq -er .ID "$work/first.batch.json")" "$(jq -er .ID "$work/next.batch.json")" \
   --route "$work/route.json" --archive "$work/archive" --network "$work/source" --datadir "$run/archive" \
   --transitions "$run/both.jsonl" > "$run/both.json"
-cargo test --locked -p metis-execution-stf --test normal -- --ignored --exact exported_snapshot_batches
-METIS_MIXED_HISTORY="$run" cargo test --locked -p metis-protocol --test consensus finalized_snapshot_interval -- --ignored
-METIS_MIXED_HISTORY="$run" cargo test --locked -p metis-execution-stf --lib snapshot::finalized_snapshot_normal -- --ignored --exact
+cargo nextest run --locked -p metis-execution-stf --test normal --run-ignored=only --no-tests=fail -- --exact exported_snapshot_batches
+export METIS_MIXED_HISTORY="$run"
+cargo nextest run --locked -p metis-protocol --test consensus --run-ignored=only --no-tests=fail -- --exact finalized_snapshot_interval
+cargo nextest run --locked -p metis-execution-stf --lib --run-ignored=only --no-tests=fail -- --exact snapshot::finalized_snapshot_normal

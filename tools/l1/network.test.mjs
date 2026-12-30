@@ -19,6 +19,53 @@ function fixture(t) {
   return work;
 }
 
+test("source capture runs publication_history with the repository's cargo-nextest", async (t) => {
+  const root = fixture(t);
+  const script = join(root, "tools/l1/source-history.sh");
+  mkdirSync(join(root, "tools/l1"), { recursive: true });
+  writeFileSync(script, readFileSync(join(cwd, "tools/l1/source-history.sh")));
+  mkdirSync(join(root, ".local/bin"), { recursive: true });
+  writeFileSync(
+    join(root, ".local/bin/cargo-nextest"),
+    '#!/bin/sh\ntest -d "$METIS_REPLAY_HISTORY_DIR" || exit 1\necho "$*"\nexit "$REPLAY_CODE"\n',
+    { mode: 0o700 },
+  );
+  // Stub the live capture and dispatch Cargo subcommands through PATH.
+  const capture = (code) =>
+    invoke(
+      "bash",
+      [
+        "-c",
+        `go() {
+  [[ $PATH == /usr/bin:/bin ]] || return 1
+  if [[ $1 == build ]]; then ln -s "$(type -P true)" "$3"; fi
+}
+cp() { :; }
+jq() { :; }
+sleep() { :; }
+curl() { :; }
+node() {
+  [[ $PATH == /usr/bin:/bin ]] || return 1
+  if [[ $1 == -e ]]; then echo publish; fi
+}
+cargo() { "cargo-$1" "$@"; }
+source "$0" .`,
+        script,
+      ],
+      { cwd, env: { PATH: "/usr/bin:/bin", REPLAY_CODE: String(code) }, timeout: 10_000 },
+    );
+  const { stdout } = await capture(0);
+  assert.match(
+    stdout,
+    /^nextest run --locked -p metis-protocol --test consensus --no-tests=fail -- --exact publication_history\npublish$/m,
+  );
+  await assert.rejects(capture(4), (err) => {
+    assert.equal(err.code, 4);
+    assert.doesNotMatch(err.stdout, /^publish$/m);
+    return true;
+  });
+});
+
 test("new networks ignore the unversioned ethgen cache and reuse the pinned generator", async (t) => {
   const work = fixture(t);
   const bin = join(work, ".local/bin");

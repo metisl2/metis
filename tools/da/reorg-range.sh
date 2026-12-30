@@ -15,7 +15,7 @@ observe() {
 }
 start_online() {
   rm -f "$work/online.stop" "$work/online.rpc"
-  METIS_ONLINE_REORG="$PWD/$work" go test -timeout=20m -count=1 -v ./internal/noderun -run '^TestLiveSettlementReorg$' >>"$work/online.log" 2>&1 &
+  METIS_ONLINE_REORG="$PWD/$work" node tools/run-go-tests.mjs ./internal/noderun -timeout=20m TestLiveSettlementReorg >>"$work/online.log" 2>&1 &
   online_pid=$!
 }
 stop_online() {
@@ -176,7 +176,7 @@ test "$winner" != "$orphan"
 # EL0 authenticates the replacement hash. Its local state can be pruned
 # by the catch-up, so open that exact canonical block on the archive EL.
 save_branch winning "$winner" "$el1"
-METIS_SETTLEMENT_REORG="$PWD/$work" go test -count=1 ./l1source/checkpoint -run "^TestReorgSettlementCursor$"
+METIS_SETTLEMENT_REORG="$PWD/$work" node tools/run-go-tests.mjs ./l1source/checkpoint TestReorgSettlementCursor
 jq -n --arg before "$orphan" --arg after "$winner" --arg height "$height" '{height:$height,before:$before,after:$after}' > "$work/reorg.json"
 curl -fsS "$bn0/eth/v1/beacon/headers/head" > "$work/winning-beacon.json"
 # Reopen the builder on the winning chain and reuse the intact frozen task.
@@ -212,8 +212,8 @@ mv "$work/accepted-finality.offline" "$work/accepted-finality"
 trap - EXIT
 node tools/da/derive.mjs "$route" "$work/source" "$work/observer" "$work/history" --records "$work/history" --evidence "$work/accepted-finality" > "$work/final.da.json"
 jq -e '.Accepted.H==2 and .Finalized.H==2 and .AcceptedID==.FinalizedID and .VerifiedReplay.H==2' "$work/observer/settlement-heads.json" >/dev/null
-METIS_GENESIS_SOURCE_DIR="$PWD/$work/source" METIS_SETTLEMENT_REORG="$PWD/$work" go test -count=1 ./node -run '^TestSettlementReorgSigner$'
-METIS_ACCEPTED_ARCHIVE="$PWD/$work" go test -count=1 ./l1source/checkpoint -run '^TestAcceptedEvidenceIdentity$'
+METIS_GENESIS_SOURCE_DIR="$PWD/$work/source" METIS_SETTLEMENT_REORG="$PWD/$work" node tools/run-go-tests.mjs ./node TestSettlementReorgSigner
+METIS_ACCEPTED_ARCHIVE="$PWD/$work" node tools/run-go-tests.mjs ./l1source/checkpoint TestAcceptedEvidenceIdentity
 
 # A missing witness only withholds that candidate. Previously authenticated
 # finality survives even when the evidence service is unavailable.

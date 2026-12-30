@@ -1,6 +1,6 @@
 # Build and Development Checks
 
-Run the commands on this page from the repository root. Install Git, Make, Go, rustup, Foundry, Node.js, and pnpm. See the [Makefile](../Makefile) and [CI workflow](../.github/workflows/check.yml) for toolchain selection and CI steps.
+Run the commands on this page from the repository root. Install Git, Make, Go, rustup, Foundry, Node.js and pnpm. For `make check`, start Docker and install the AWS CLI (`aws`) for the local S3 fixtures. See the [Makefile](../Makefile) and [CI workflow](../.github/workflows/check.yml) for toolchain selection and CI steps.
 
 Run `go run ./cmd/metis-node --help` to list the standalone node, Genesis, replay, and maintenance commands. Run `go run ./cmd/metis-node run --help` for the standalone node startup options. The development member commands live under `go run ./tools/devnet/command --help`.
 
@@ -11,6 +11,8 @@ make bootstrap && make check
 ```
 
 Bootstrap needs network access to update Rust stable, including rustfmt and Clippy, install the latest golangci-lint with the current Go toolchain, and restore project dependencies from the lockfiles. The JavaScript and Devnet jobs select pnpm and Node.js from the root `package.json`. CI resolves the latest stable Go, Rust, and Foundry releases. The development DA audit tools use the latest stable Node.js. System contracts use Solidity 0.8.39, the Amsterdam EVM and the via-IR compiler pipeline. The default optimizer uses 200 runs. Both bridge dispatchers and the `DeployL1.s.sol` deployment script use one run.
+
+`make bootstrap` includes `make bootstrap-nextest`, which installs cargo-nextest 0.9.154 in `.local/bin`. The Replay and Settlement jobs use the same version for Rust replays. `make check-replay` and `bash tools/da/settlement-live.sh` find this directory automatically. [L1 capture](guides/genesis-and-l1.md) adds it only for the Rust command. For standalone replay scripts, run `export PATH="$PWD/.local/bin:$PATH"` from the repository root first.
 
 Run `pnpm install --frozen-lockfile` from the repository root to restore dependencies. The TypeScript SDK, browser bridge, devnet integration tests, repository tools, and test vector scripts each declare their own dependencies and share the root lockfile.
 
@@ -23,10 +25,11 @@ Run `pnpm install --frozen-lockfile` from the repository root to restore depende
 | `pnpm --filter @metisl2/sdk run typecheck` | Type-check the SDK and its unit tests |
 | `make contracts-build && pnpm -r run test` | Run every pnpm workspace that defines `test`, including the SDK, repository tools, and seven devnet integration scenarios |
 | `pnpm --filter @metisl2/sdk test` | Run SDK wallet and bridge proof vector tests |
-| `make contracts-build && pnpm --filter @metisl2/tools test` | Build the contracts and run the tools' Outbox proof and checkpoint registration tests |
+| `make contracts-build && pnpm --filter @metisl2/tools test` | Build the contracts and run the tools tests, including Outbox proofs, checkpoints, DA benchmarks, L1 capture and Go test selection |
 | `pnpm --filter @metisl2/integration test` | Run the devnet integration tests used by `make integration-check` |
 | `make test` | Build the contracts and run pnpm workspace tests, the Chromium bridge tests, seven devnet scenarios, and Go, Rust, and Solidity tests |
-| `make check` | Run the local build, lint, workspace, devnet, Blob, replay and CLI checks |
+| `make check` | Run the local build, lint, workspace, devnet, Go fixture, Blob, replay and CLI checks |
+| `make check-go-fixtures` | Exercise bid journal capacity, disk-full recovery and four S3 publication tests using Docker and the AWS CLI |
 | `make check-cli` | Build the four production commands and verify their command trees, help and argument validation |
 | `make check-docker` | Check release tag naming and build and test the Node, DA, and Executor container images locally with Docker and jq |
 | `make check-blob` | Build contracts and run the Go, Rust, and Solidity Blob checks |
@@ -90,7 +93,11 @@ Solidity compiles and tests the contracts and uploads `contracts/out` as `contra
 
 Go checks `go.mod` and `go.sum` with `go mod tidy -diff` before building. The `make test-go` target requires Docker and starts Rustack for the KMS, STS, and S3 tests. Each Go test package has a 45-minute timeout. The recovery tests reopen PathDB using the [pinned Metis fork of geth](../go.mod) and wait for both [history readers](../storage/README.md#node-databases-and-geth-reuse) on startup. The Genesis tests check the fixed system addresses across Go, Solidity, and the published V1 rules. Rust and JavaScript use Cargo `--locked` and pnpm `--frozen-lockfile` in their Make targets. Solidity, Recovery and Settlement require a committed `contracts/soldeer.lock` and check that Soldeer leaves it unchanged during installation.
 
-Reproduce the Solidity dependency installation from the checkout with:
+The Go job runs [six additional fixtures](../tools/go-fixtures.sh). Only `TestBidUpdateCapacity` gets `METIS_BID_PRESSURE=1`. The indexer fills a dedicated 32 MiB tmpfs. The S3 cases use a disposable Rustack bucket with local test credentials. Run `bash tools/executor/storage.sh` separately for the heavier incremental publication workload.
+
+The [Go test runner](../tools/run-go-tests.mjs) checks `go test -json -count=1` events for each named test and required subtest, including its parent. A precompiled command runs through `go tool test2json` with the same checks. A skip, failure, missing run or pass, incomplete package result or nonzero exit fails the command. Each named Rust replay runs separately with `cargo nextest run --locked`, `--no-tests=fail` and `-- --exact NAME`. Ignored cases add `--run-ignored=only`. Ordinary workspace suites retain their normal test selection.
+
+Reproduce the Solidity dependency installation from the checkout using the following commands.
 
 ```sh
 git cat-file -e HEAD:contracts/soldeer.lock &&
@@ -98,12 +105,12 @@ git cat-file -e HEAD:contracts/soldeer.lock &&
   git diff --exit-code HEAD -- contracts/soldeer.lock
 ```
 
-Then run `make bootstrap-go bootstrap-rust bootstrap-js && go mod tidy -diff && make check && make check-docker` to reproduce the workflow checks locally. After the dependency checks above, use the commands below to reproduce an individual job. The local commands build the contracts where required.
+Then run `make bootstrap-go bootstrap-rust bootstrap-nextest bootstrap-js && go mod tidy -diff && make check && make check-docker` to reproduce the workflow checks locally. After the dependency checks above, use the commands below to reproduce an individual job. The local commands build the contracts where required.
 
 | Job | Local command |
 | --- | --- |
 | Solidity | `make contracts-build lint-contracts test-contracts check-blob-solidity` |
-| Go | `go mod tidy -diff && make build-go lint-go test-go` |
+| Go | `go mod tidy -diff && make build-go lint-go test-go check-go-fixtures` |
 | Rust | `make build-rust lint-rust test-rust` |
 | JavaScript | `make lint-js test-js test-bridge-browser` (on Linux, install browser system dependencies with `pnpm --dir bridge-spa exec playwright install-deps chromium`) |
 | Replay | `make check-replay` |
@@ -118,14 +125,14 @@ The [Recovery Regression workflow](../.github/workflows/recovery.yml) runs on pu
 
 The [Settlement Regression workflow](../.github/workflows/settlement.yml) runs on pull requests and daily at 21:43 UTC on the default branch. To run all four scenarios manually, select **Actions → Settlement Regression → Run workflow**. Each scenario starts a separate minimal-preset Ethereum network. The jobs run independently, even if one fails.
 
-After installing the locked dependencies above, start Docker with Compose v2 or later and install jq and ripgrep. For Bridge and the [offline Indexed check](plans/m5.md#archive-replay-and-settlement-tags), also install the AWS CLI (`aws`). Each test configures one local S3 bucket with test credentials. No AWS account is required. Run these commands from the repository root. Each scenario must finish successfully and report the checks in the table.
+After installing the locked dependencies and running `make bootstrap-nextest`, start Docker with Compose v2 or later and install jq and ripgrep. For Bridge and the [offline Indexed check](plans/m5.md#archive-replay-and-settlement-tags), also install the AWS CLI (`aws`). Each test configures one local S3 bucket with test credentials. No AWS account is required. Run these commands from the repository root. CI calls the same entry point. Each scenario checks its own results before exiting.
 
 | Scenario | Local command | Required checks |
 | --- | --- | --- |
-| Bridge | `make contracts-build && bash tools/da/settlement-live.sh bridge` | `bridge_ranges` |
-| Snapshot | `make contracts-build && bash tools/da/settlement-live.sh snapshot` | `TestDAFinalizedColdPrefix`, `TestDAFinalizedSnapshot`, `finalized_snapshot_interval`, `snapshot::finalized_snapshot_normal` |
-| Safe replay | `make contracts-build && bash tools/da/settlement-live.sh safe` | `TestSafeDAReplayOnEthereum` must pass before the finalized recovery and fault checks finish |
-| DA finalized | `make contracts-build && bash tools/da/live-check.sh` | `DA finalized stages 1-6 passed` and independent Safe replay |
+| Bridge | `make contracts-build && bash tools/da/settlement-live.sh bridge` | `bridge_ranges` and `TestS3LiveRewindRestore` in a fresh local bucket |
+| Snapshot | `make contracts-build && bash tools/da/settlement-live.sh snapshot` | `TestDAFinalizedColdPrefix`, `TestReplayCheckpointAcceptedOutput`, `TestDAFinalizedSnapshot`, `exported_snapshot_batches`, `finalized_snapshot_interval`, `snapshot::finalized_snapshot_normal` |
+| Safe replay | `make contracts-build && bash tools/da/settlement-live.sh safe` | The precompiled `safe.test` must pass `TestSafeDAReplayOnEthereum` before the finalized recovery and fault checks finish |
+| DA finalized | `make contracts-build && bash tools/da/settlement-live.sh da-finalized` | Six ordered stage files and independent Safe replay |
 
 The DA job uses no Prover or acceptance. Check `build/replay-da.*/da-stage-{1..6}.json` for the raw settlement results, authenticated scans and masks. Expect null, H2, H2, H2, H5 and H5 including the first offline read. The Snapshot job publishes H3–5 before accepting H2. Compare `authenticate` and `restart` in `da-prefix.json`. Both must show Finalized H2, DA H5 and complete bitmaps at their respective authenticated execution hashes. The restart retains authenticated H2 and clears only the DA index. The imported Snapshot test checks two distinct ways to close the H3 gap, a separate publication and a higher locally matched Finalized endpoint. See [M5](plans/m5.md#finalized-publication-progress).
 
@@ -248,6 +255,7 @@ go test -c -o build/expiry.test ./node
 To refresh the process archives, choose unused output directories and run each network separately. The distributed export fixes the end at H15. The funds run ends after both withdrawals and can vary in height. Record the actual heads and BlockIDs from the exports in [M4](plans/m4.md#acceptance-evidence). Run the independent replays on the packed files.
 
 ```sh
+export PATH="$PWD/.local/bin:$PATH"
 make devnet-fixture-build
 node integration/devnet/check.mjs --dir build/distributed
 bash tools/replay/pack.sh build/distributed/export spec/testvectors/distributed-history.tar.gz
@@ -350,7 +358,7 @@ For tree changes run `make contracts-build` and create `build/`. Generate `node 
 Generate a candidate with `node spec/testvectors/scripts/statements.mjs > build/statements.json`. Review the stream, Manifest, ordered roots and commitments before replacing the shared statements. Check the [eight-word ABI](design/da-settlement/publication.md#51-manifest), ordered 1, 2 and 64 Batch cases and public inputs. Each comparison should succeed without output.
 
 ```sh
-node --test tools/da/*.test.mjs
+node --test tools/da/*.test.mjs tools/da/benchcoverage/publication/summarize.test.mjs
 for name in compact merkle-group manifest-abi settlement-ranges state-shards statements; do
   node "spec/testvectors/scripts/$name.mjs" | cmp - "spec/testvectors/da/$name.json" || exit 1
 done
@@ -515,13 +523,25 @@ done
 
 ### Publication gas comparison
 
-Use a checkout that includes the individual-leaf baseline A at `85ea9050772c55380c3045caeab86d2e68bde9d1`, the current contracts and their installed dependencies. Use Foundry 1.10.1 with solc 0.8.39, Go and Python 3. From the repository root run the following commands.
+Use a checkout that includes the individual-leaf baseline A at `85ea9050772c55380c3045caeab86d2e68bde9d1`, the current contracts and their installed dependencies. Use Foundry 1.10.1 with solc 0.8.39, Go and the Node.js version selected by the root `package.json`. From the repository root run the following commands.
 
 ```sh
 make contracts-build
 bash tools/da/benchcoverage/publication/run.sh
 ```
 
-The script prints the evidence directory. It builds the same driver against each snapshot’s Go and Solidity sources. Use each snapshot’s encoder and proof implementation through the two benchmark adapters. Both sides use Full registration and Compact continuation. Inspect `build.txt` for source identities and tool versions. It creates signed histories with `TestPublicationGasInputs`, collects one real Batch per size and checks recovery before exporting the Prepared JSON and raw Blobs in `batches/`. To replay those exact inputs, copy that directory into a fresh work directory and pass the work directory as the script's first argument. Keep prior evidence separate. Source and compiler artifacts are under `A/` and `C/`. Before writing any files, the generator checks that its schedule contains 24 distinct sizes. The input check requires the exact set of 24 JSON and Blob pairs, including when reusing a directory. The harness regenerates KZG sidecars and uses disposable accounts on an isolated Amsterdam Anvil instance with independent snapshots. Each pair uses the same proxy, authorized senders, nonce sequence and ranges. Deployment, permissions, schedule setup and settlement are excluded.
+The script prints the evidence directory and builds the same driver against each snapshot’s Go and Solidity sources. Each adapter uses the corresponding encoder and proof implementation. Both sides use Full registration and Compact continuation. Inspect `build.txt` for source identities and tool versions.
 
-Check `receipts/` for calldata, position hashes, logs, post-call bitmaps and type-3 receipts. Run `python3 /path/to/tools/da/benchcoverage/publication/summarize.py` from the evidence directory to recheck compiler settings, storage, selectors and pairwise equality of the shared inputs. `transactions.csv` retains failures and orphaned calls. In `reorg` only the last registration remains canonical. With 16 activations at N=133, 193 and 255, compare the second and third `reorg` receipts. The same signed transaction must change from continuation to registration plus publication after the rewind and stay within its 400,000 gas limit. `missing` measures a failed compact transaction separately. `summary.csv` reports successful canonical execution and Blob Gas separately, counting calldata zero bytes and grouping execution by method. For each matched transaction the calldata difference must equal 32 times the proof node difference. Check 60 paired successes and both event formats independently. Compare normalized extents, ordered hashes and the shared 224 Manifest bytes. Each side must use its own root and ID. Run `bash tools/da/benchmark-coverage.sh` for reverse-order publication, repeats and 64-Batch settlement. Reproduce the older old/flat source substitution experiment using that entire checkout at `85ea9050`. The recovery benchmark uses its own historical snapshots. Compare with [M5 measurements and limitations](plans/m5.md#fixed-six-blob-publication).
+The script creates signed histories with `TestPublicationGasInputs`, collects one real Batch per size and checks recovery before exporting the Prepared JSON and raw Blobs in `batches/`. To replay those exact inputs, copy that directory into a fresh work directory and pass the work directory as the script's first argument. Keep prior evidence separate. Source and compiler artifacts are under `A/` and `C/`. Before writing any files, the generator checks that its schedule contains 24 distinct sizes. Run `node /path/to/tools/da/benchcoverage/publication/summarize.mjs --inputs` from the evidence directory to check the exact 24 JSON and Blob pairs, including file sizes, ordered hash counts and the Blob count derived from each Manifest. The Go driver checks commitments against the actual Blob bytes.
+
+The harness regenerates KZG sidecars and uses disposable accounts on an isolated Amsterdam Anvil instance with independent snapshots. Each pair uses the same proxy, authorized senders, nonce sequence and ranges. Deployment, permissions, schedule setup and settlement are excluded.
+
+Check `receipts/` for calldata, position hashes, logs, post-call bitmaps and type-3 receipts. Run `node /path/to/tools/da/benchcoverage/publication/summarize.mjs` from the evidence directory to recheck compiler settings, storage, selectors and pairwise equality of the shared inputs. Each event must belong to its receipt by transaction and block hash, have the expected registry, topics and data, and have `removed=false`.
+
+`transactions.csv` retains failures and orphaned calls. In `reorg` only the last registration remains canonical. With 16 activations at N=133, 193 and 255, compare the second and third `reorg` receipts. The same signed transaction must change from continuation to registration plus publication after the rewind and stay within its 400,000 gas limit. `missing` measures a failed compact transaction separately. `summary.csv` reports successful canonical execution and Blob Gas separately, counting calldata zero bytes and grouping execution by method. For each matched transaction the calldata difference must equal 32 times the proof node difference. Check 60 paired successes and both event formats independently. Compare normalized extents, ordered hashes and the shared 224 Manifest bytes. Each side must use its own root and ID. Run `bash tools/da/benchmark-coverage.sh` for reverse-order publication, repeats and 64-Batch settlement. Reproduce the older old/flat source substitution experiment using that entire checkout at `85ea9050`. The recovery benchmark uses its own historical snapshots. Compare with [M5 measurements and limitations](plans/m5.md#fixed-six-blob-publication).
+
+### Recovery and finality benchmarks
+
+Run `bash tools/da/benchmark-recovery.sh` with Go, Node.js and the two revisions listed in [M5](plans/m5.md#recovery-cpu-and-io) available locally. The driver alternates the old and current binaries over the same ordered Blob data. Set `RUN` to the printed directory. To recheck the five rounds, run `node tools/da/benchrecovery/summarize.mjs "$RUN" 5 5000 3 | cmp - "$RUN/summary.tsv"`. Expect two rows per size, with median CPU times and per-operation GET counts and bytes for archive reads. The flat-list archive retrieves one extra 320-byte Manifest.
+
+Run `make contracts-build && bash tools/da/benchmark-finality.sh` for the [finality projection workload](plans/m4.md#common-head-publication-and-concurrent-rpc). The Node.js instrumenter modifies a temporary copy of the pinned geth Pebble adapter. It requires exactly one match for each of the nine methods. Check the Go test output for latency, database reads, allocations and writes. The fixture exercises repeated observations, missing replay data, repair and signed history growth.

@@ -8,7 +8,8 @@ profile="$PWD/build/da-backlog.cover"
 go test -c -covermode=count -coverpkg=./da -o "$bin" ./internal/dabuilder
 timing=(-v)
 if [[ $(uname) == Darwin ]]; then timing=(-l); fi
-(cd internal/dabuilder && METIS_DA_BACKLOG=1 /usr/bin/time "${timing[@]}" "$bin" -test.v -test.run '^TestPreparedBacklog$' -test.coverprofile="$profile")
+(cd internal/dabuilder && METIS_DA_BACKLOG=1 node ../../tools/run-go-tests.mjs TestPreparedBacklog -- \
+  /usr/bin/time "${timing[@]}" "$bin" -test.coverprofile="$profile")
 # The first basic block of each function counts entries, including failed calls.
 calls() {
   local line

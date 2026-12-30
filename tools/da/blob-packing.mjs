@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 
 const groupBytes = 4 * 32;
 const groupPayload = 127;
-const blobBytes = 4096 * 32;
+export const blobBytes = 4096 * 32;
 const blobPayloadBytes = (blobBytes / groupBytes) * groupPayload;
 
 // Manifest encodedLength is a uint64. Bound it before converting to Number.

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-go test -count=1 -v ./node -run '^Test(MinBondIntervals|PermanentSequencers(NoReveal|InvalidPayload)?)$'
+node tools/run-go-tests.mjs ./node TestMinBondIntervals TestPermanentSequencers \
+  TestPermanentSequencersNoReveal TestPermanentSequencersInvalidPayload
 cargo test --release --locked -p metis-native-state

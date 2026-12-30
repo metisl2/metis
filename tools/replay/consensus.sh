@@ -5,7 +5,7 @@ bash tools/replay/archive.sh consensus
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 mkdir "$work/produced"
-METIS_MIXED_HISTORY="$work/produced" go test -count=1 ./node -run '^Test(MixedHistory|SuccessiveRecoveryRounds)$'
+METIS_MIXED_HISTORY="$work/produced" node tools/run-go-tests.mjs ./node TestMixedHistory TestSuccessiveRecoveryRounds
 for entry in 5.candidate-header.rlp round-2-normal.ssz; do
   tar -xOf spec/testvectors/consensus-history.tar.gz "$entry" | cmp - "$work/produced/$entry"
 done
