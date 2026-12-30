@@ -17,6 +17,7 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/ethdb"
+	"github.com/ethereum/go-ethereum/ethdb/memorydb"
 
 	"github.com/metisl2/metis/protocol"
 )
@@ -55,14 +56,30 @@ func TestIndependentPreparedReads(t *testing.T) {
 		return p
 	}
 	first, second := freeze(1, 3), freeze(4, 5)
+
+	// A cold Pebble read can create a file-cache channel that Close later
+	// receives from outside the synctest bubble. Keep all Pebble I/O outside.
+	frozen := memorydb.New()
+	defer func() { _ = frozen.Close() }()
+	iter := a.db.NewIterator(nil, nil)
+	defer iter.Release()
+	for iter.Next() {
+		if err := frozen.Put(iter.Key(), iter.Value()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := iter.Error(); err != nil {
+		t.Fatal(err)
+	}
+
 	synctest.Test(t, func(t *testing.T) {
-		db := &replayPinReads{KeyValueStore: a.db, block: proverInputRef(first.ID, 2, ReplayInput), resume: make(chan struct{})}
-		a.db = db
+		db := &replayPinReads{KeyValueStore: frozen, block: proverInputRef(first.ID, 2, ReplayInput), resume: make(chan struct{})}
+		reader := &Archive{db: db, replayHashes: a.replayHashes}
 		read := func(p Prepared, height uint64, kind ProverInputKind) <-chan struct{} {
 			done := make(chan struct{})
 			go func() {
 				defer close(done)
-				if _, err := a.PreparedInput(p.ID, height, kind); err != nil {
+				if _, err := reader.PreparedInput(p.ID, height, kind); err != nil {
 					t.Error(err)
 				}
 			}()
