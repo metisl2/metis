@@ -108,6 +108,24 @@ test("required results leave the parent filter intact and reject incomplete runs
   );
 });
 
+test("required result paths match nested and dotted names literally", async (t) => {
+  const run = fixture(t);
+  const paths = ["proof/authorization_only/later", "existing_operator.json"];
+  const args = ["./sample", "TestOne", ...paths.map((path) => "--require-subtest=" + path)];
+  const events = (name) => [
+    start,
+    event("run", "TestOne"),
+    ...passed("TestOne/" + paths[0]),
+    ...passed("TestOne/" + name),
+    event("pass", "TestOne"),
+    end,
+  ];
+  const { args: goArgs } = await run(args, events(paths[1]));
+  assert.equal(goArgs.at(-2), "^TestOne$");
+  await assert.rejects(run(args, events("existing_operatorXjson")), /existing_operator\.json/);
+  await assert.rejects(run([...args, "--require-subtest=proof//later"], []), /nonempty/);
+});
+
 test("each precompiled command must pass independently, even for the same test", async (t) => {
   const run = fixture(t);
   const args = ["TestSafe", "--", "safe.test", "-test.timeout=60s"];

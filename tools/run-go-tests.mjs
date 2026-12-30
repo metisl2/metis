@@ -1,5 +1,5 @@
 // Run a single package or an already compiled test command after "--".
-// --require-subtest=NAME adds a required result without narrowing the Go filter.
+// --require-subtest=NAME checks a literal result path without narrowing the Go filter.
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { createInterface } from "node:readline";
@@ -20,7 +20,9 @@ function invocation(args, subtests) {
   }
   if (
     children.length &&
-    (names.length !== 1 || names[0].includes("/") || children.some((s) => !/^[\w-]+$/.test(s)))
+    (names.length !== 1 ||
+      names[0].includes("/") ||
+      children.some((s) => !/^[\w.-]+(?:\/[\w.-]+)*$/.test(s)))
   ) {
     throw new Error("Required subtests need one parent test and nonempty child names");
   }

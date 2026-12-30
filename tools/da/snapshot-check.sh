@@ -59,9 +59,21 @@ node tools/run-go-tests.mjs ./internal/l1sync TestDAFinalizedSnapshot \
   --require-subtest=publication --require-subtest=finalized
 node tools/run-go-tests.mjs ./internal/replay TestSnapshotBatchReplayCursor \
   --require-subtest=finalized_identity
-node tools/run-go-tests.mjs ./node -race \
-  TestFinalizedSnapshot TestFinalizedSnapshotSignatureRange TestFinalizedStateRotation
-node tools/run-go-tests.mjs ./internal/noderun -race -timeout=20m TestFinalizedAutomaticStateRotation
+node tools/run-go-tests.mjs ./node -race TestFinalizedSnapshot \
+  --require-subtest=finalized_unsigned_continuation \
+  --require-subtest={accepted,unregistered_checkpoint,checkpoint_before_acceptance} \
+  --require-subtest={ledger,storage,code,ancestor} \
+  --require-subtest=existing_{signer,genesis,operator.json,keystore,operator.password} \
+  --require-subtest={execution,published,installed}
+node tools/run-go-tests.mjs ./node -race TestFinalizedSnapshotSignatureRange \
+  --require-subtest=preserve_existing_signer --require-subtest=preserve_observed_Open_on_reinstall
+node tools/run-go-tests.mjs ./node -race TestFinalizedStateRotation \
+  --require-subtest=imported_history \
+  --require-subtest={state-prepared,state-published,state-published-tip,finality-replaced}
+node tools/run-go-tests.mjs ./internal/noderun -race -timeout=20m TestFinalizedAutomaticStateRotation \
+  --require-subtest=LaterSnapshotWithMissingEarlierEvidence \
+  --require-subtest=recheck_prepared_target_after_head_advances \
+  --require-subtest=Gateway --require-subtest=ImportedSnapshotWithoutEarlierSidecars
 node tools/run-go-tests.mjs ./p2p TestSnapshotHeaderRange
 cp "$work/history/"*.ssz "$work/history/"*.rlp "$work/history/head.json" "$work/source/"*.json "$work/source/execution.l2state" "$run/"
 cp "$result" "$run/accepted.json"

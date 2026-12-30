@@ -75,7 +75,10 @@ if [[ ${2:-} == safe ]]; then
   jq -e --slurpfile archive "$work/recovered.json" '. == $archive[0]' "$work/recovered-from-beacon.json" >/dev/null
 fi
 METIS_GENESIS_SOURCE_DIR="$PWD/$work/source" METIS_RECOVERED_SETTLEMENT="$PWD/$work" node tools/run-go-tests.mjs ./rpc TestRecoveredSettlementRPC
-METIS_ACCEPTED_ARCHIVE="$PWD/$work" node tools/run-go-tests.mjs ./l1source/checkpoint TestAcceptedEvidenceIdentity
+bash tools/da/check-accepted.sh "$PWD/$work"
+if [[ ${2:-} == snapshot ]]; then
+  METIS_ACCEPTED_ARCHIVE="$PWD/$work" node --test tools/da/check-accepted-selection.mjs
+fi
 
 node tools/genesis/register-checkpoint.mjs "$work" audit
 checkpoint=$(jq -er .checkpoint "$work/first.accepted.json")

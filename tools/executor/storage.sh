@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-tests=(TestS3ConditionalDiscovery TestS3LiveDiscovery TestS3LiveRewind TestS3LiveRewindMissingPredecessor)
+tests=(TestS3LiveDiscovery TestS3LiveRewind TestS3LiveRewindMissingPredecessor)
 case "$*" in
   --fixtures) ;;
   "")
@@ -14,4 +14,5 @@ esac
 
 source tools/executor/static-store.sh
 trap m7_stop_store EXIT
+node tools/run-go-tests.mjs ./executor/publication TestS3ConditionalDiscovery --require-subtest=intervening_append
 node tools/run-go-tests.mjs ./executor/publication "${tests[@]}"

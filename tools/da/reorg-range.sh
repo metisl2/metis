@@ -213,7 +213,7 @@ trap - EXIT
 node tools/da/derive.mjs "$route" "$work/source" "$work/observer" "$work/history" --records "$work/history" --evidence "$work/accepted-finality" > "$work/final.da.json"
 jq -e '.Accepted.H==2 and .Finalized.H==2 and .AcceptedID==.FinalizedID and .VerifiedReplay.H==2' "$work/observer/settlement-heads.json" >/dev/null
 METIS_GENESIS_SOURCE_DIR="$PWD/$work/source" METIS_SETTLEMENT_REORG="$PWD/$work" node tools/run-go-tests.mjs ./node TestSettlementReorgSigner
-METIS_ACCEPTED_ARCHIVE="$PWD/$work" node tools/run-go-tests.mjs ./l1source/checkpoint TestAcceptedEvidenceIdentity
+bash tools/da/check-accepted.sh "$PWD/$work"
 
 # A missing witness only withholds that candidate. Previously authenticated
 # finality survives even when the evidence service is unavailable.

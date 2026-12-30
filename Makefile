@@ -153,9 +153,7 @@ check-network-isolation: devnet-fixture-build
 	node integration/devnet/network-isolation.mjs
 
 test-go-recovery-race: contracts-build
-	go test -race -count=1 -v ./signer -run '^TestInterruptedBid$$'
-	go test -race -count=1 -v ./node -run '^Test(InterruptedCommit|InterruptedConsensusOnlyInstall|InterruptedRecovery|PreparedDeliveryRestart|RecoveryConflictsWithDurableJudgment|SourceInstallRecovery|CommonHeadRPCVisibility|ConcurrentCommonHeadRPC)$$'
-	go test -race -count=1 -v ./internal/noderun -run '^Test(CrossNetworkHistory|PublicHistorySources)$$'
+	bash tools/replay/recovery-race.sh
 
 .PHONY: bridge-devnet-build bridge-devnet-up bridge-devnet-down bridge-devnet-status bridge-devnet-fund
 bridge-devnet-build: devnet-fixture-build

@@ -3,7 +3,11 @@ set -euo pipefail
 work=$1
 export METIS_BRIDGE_RUN="$PWD/$work"
 mkdir -p "$work/history"
-step(){ METIS_BRIDGE_STEP="${1:-}" METIS_BRIDGE_SOURCE="${2:-}" node tools/run-go-tests.mjs ./rpc TestBridgeLiveStep; }
+step(){
+  local tests=(TestBridgeLiveStep)
+  if [[ ${1:-} == asset-retire ]]; then tests+=(--require-subtest=governance); fi
+  METIS_BRIDGE_STEP="${1:-}" METIS_BRIDGE_SOURCE="${2:-}" node tools/run-go-tests.mjs ./rpc "${tests[@]}"
+}
 settle(){
   local name=$1 checkpointName=$2 slot min=1
   if [[ -f "$work/current-origin.json" ]]; then min=$(jq -er .BeaconSlot "$work/current-origin.json"); fi
@@ -134,7 +138,8 @@ node tools/run-go-tests.mjs ./rpc TestBridgeResourceArchive | tee "$work/bridge-
 if [[ $mode != bridge-empty ]]; then
   node tools/bridge/ethereum-resources.mjs "$work" > "$work/ethereum-resources.json"
   if [[ $mode == bridge ]]; then
-    node tools/run-go-tests.mjs ./rpc TestArchivedBatchGasRollback TestArchivedProofDuringBudgetPause
+    node tools/run-go-tests.mjs ./rpc TestArchivedBatchGasRollback --require-subtest=cached_first_delivery
+    node tools/run-go-tests.mjs ./rpc TestArchivedProofDuringBudgetPause
   else
     node tools/run-go-tests.mjs ./rpc TestArchivedRefundWallet | tee "$work/refund-wallet.log"
     node tools/run-go-tests.mjs ./sdk/bridgeclient TestArchivedEthereumRefund TestUnindexedWalletRefund | tee "$work/refund-state.log"
@@ -165,7 +170,7 @@ if [[ $mode == bridge ]]; then
   )
 fi
 if [[ ${METIS_BRIDGE_MIXED:-} == 1 || $mode == metis ]]; then
-  METIS_EXECUTOR_INDEX="$work/executor-ethereum" METIS_EXECUTOR_ARCHIVE="$work" node tools/run-go-tests.mjs ./internal/executorrun TestSignedBridgeArchive
+  bash tools/bridge/check-signed-archive.sh "$work" "$mode"
 fi
 if [[ $mode == bridge || $mode == metis || $mode == asset ]]; then
   if [[ $mode == asset ]]; then
