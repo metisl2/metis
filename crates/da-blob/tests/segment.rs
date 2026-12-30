@@ -271,13 +271,13 @@ fn compact_projection_and_limits() -> anyhow::Result<()> {
             }
             _ => panic!("{case}"),
         };
-        let expected = match case[3].as_str().unwrap() {
-            "Q" => "batch compact byte budget exceeded (Q)",
-            "R" => decode_error,
-            _ => panic!("{case}"),
+        let expected_error = if expected == BatchBudgetError::Compact {
+            "batch compact byte budget exceeded (Q)"
+        } else {
+            decode_error
         };
         let err = visit_proven_stream(&probe, limit, |_| Ok(())).unwrap_err();
-        assert_eq!(err.to_string(), expected, "{case}");
+        assert_eq!(err.to_string(), expected_error, "{case}");
     }
     // Isolate the expanded Segment budget with individually admissible tails.
     for n in [0, 1] {
