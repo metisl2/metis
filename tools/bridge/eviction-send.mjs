@@ -1,5 +1,4 @@
 // Append a real Generic source message. Keep each receipt so the two authenticated roots can be reproduced.
-import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -12,6 +11,7 @@ import {
   parseEventLogs,
 } from "viem";
 import { deployer } from "./accounts.mjs";
+import { confirmL1 } from "./confirm-l1.mjs";
 const [work, out] = process.argv.slice(2);
 const read = (p) => JSON.parse(readFileSync(p));
 const m = read(join(work, "source/manifest.json")),
@@ -50,8 +50,7 @@ const hash = await wallet.sendTransaction({
   data: call.data,
   value: BigInt(call.value),
 });
-const receipt = await l1.waitForTransactionReceipt({ hash, pollingInterval: 250 });
-assert.equal(receipt.status, "success");
+const receipt = await confirmL1(wallet, l1, hash);
 const [event] = parseEventLogs({
   abi: read("contracts/out/L1BridgeHub.sol/L1BridgeHub.json").abi,
   eventName: "MessageAppended",

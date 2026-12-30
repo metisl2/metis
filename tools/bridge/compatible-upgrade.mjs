@@ -5,6 +5,7 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createWalletClient, http, keccak256, parseAbi, parseEventLogs } from "viem";
 import { deployer, upgradeOwner, prover } from "./accounts.mjs";
+import { confirmL1 } from "./confirm-l1.mjs";
 import { stringifyProtocolJSON } from "../da/protocol-json.mjs";
 
 const adminABI = parseAbi([
@@ -33,15 +34,8 @@ export async function compatibleUpgrade(work, client, rpc, name, approved, state
   const original = await client.getTransaction({ hash: implementation.transactionHash });
   assert.equal(original.to, null);
   assert.equal(keccak256(original.input), implementation.initCodeHash);
-  const wait = async (promise) => {
-    const receipt = await client.waitForTransactionReceipt({
-      hash: await promise,
-      pollingInterval: 500,
-    });
-    assert.equal(receipt.status, "success");
-    return receipt;
-  };
   const wallet = createWalletClient({ chain: client.chain, transport: http(rpc) });
+  const wait = async (promise) => confirmL1(wallet, client, await promise);
   const deployed = await wait(wallet.sendTransaction({ account: deployer, data: original.input }));
   const next = deployed.contractAddress;
   assert.ok(next && next.toLowerCase() !== implementation.address.toLowerCase());

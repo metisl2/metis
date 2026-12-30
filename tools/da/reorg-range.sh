@@ -103,8 +103,7 @@ save_branch() {
   cast rpc --rpc-url "$el0" eth_getBlockByHash "$hash" false > "$work/$label.el.json"
   timestamp=$(jq -er .timestamp "$work/$label.el.json")
   slot=$(( (timestamp - $(jq -r .beaconGenesis.genesis_time "$work/source/authority.json")) / $(jq -r .slotSeconds "$work/source/authority.json") ))
-  curl -fsS "$bn0/eth/v2/beacon/blocks/$slot" > "$work/$label.block.json"
-  jq -e --arg hash "$hash" '.version=="gloas" and .execution_optimistic==false and .data.message.body.signed_execution_payload_bid.message.block_hash==$hash' "$work/$label.block.json" >/dev/null
+  bash tools/da/reorg-block.sh "$bn0" "$slot" "$hash" > "$work/$label.block.json"
   cast rpc --rpc-url "$proof_rpc" eth_getProof "$(jq -r .address "$route")" '["0x0000000000000000000000000000000000000000000000000000000000000004"]' "$(jq -nc --arg h "$hash" '{blockHash:$h,requireCanonical:true}')" > "$work/$label.proof.json"
 }
 save_branch orphan "$orphan" "$el0"
