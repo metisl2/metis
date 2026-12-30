@@ -30,6 +30,7 @@ import (
 	"github.com/klauspost/compress/zstd"
 
 	"github.com/metisl2/metis/internal/jsonfile"
+	"github.com/metisl2/metis/internal/testarchive"
 	"github.com/metisl2/metis/internal/testda"
 	"github.com/metisl2/metis/protocol"
 )
@@ -425,6 +426,88 @@ func TestDeadlineAndPreparedRestart(t *testing.T) {
 	}
 	if p.CollectionStartedAt.After(p.FinalizationStartedAt) || p.FinalizationDuration <= 0 || p.PreparedAt.Sub(p.FinalizationStartedAt) != p.FinalizationDuration {
 		t.Fatal("incorrect collected and prepared timings", p)
+	}
+}
+
+func TestCollectionRejectsWrongSignerKeysBeforePersistence(t *testing.T) {
+	auction, heads := mixedRecords(t)
+	mixed := testarchive.Records(t, "../spec/testvectors/production/mixed.json")
+	for _, role := range []string{"sequencer", "validator", "swapped", "validator only"} {
+		t.Run(role, func(t *testing.T) {
+			raw, parent, count := auction, heads[0], 2
+			if role == "validator only" {
+				raw = map[uint64][]byte{1: mixed[0], 2: mixed[1]}
+				first, err := protocol.DecodeRecord(raw[1])
+				if err != nil {
+					t.Fatal(err)
+				}
+				parent, count = first.BuildContext().Parent, 1
+			}
+			r, err := protocol.DecodeRecord(bytes.Clone(raw[2]))
+			if err != nil || len(r.SignerKeys) != count {
+				t.Fatal("unexpected signer count at H2", err)
+			}
+			keys := r.SignerKeys
+			switch role {
+			case "sequencer":
+				keys[0] = keys[1]
+			case "validator":
+				keys[1] = keys[0]
+			case "validator only":
+				keys[0].PublicKey[0] ^= 1
+			case "swapped":
+				keys[0], keys[1] = keys[1], keys[0]
+			}
+			bad, err := protocol.MarshalSSZ(r)
+			if err != nil {
+				t.Fatal(err)
+			}
+			dir := t.TempDir()
+			a, err := OpenArchive(dir, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			policy := CollectionPolicy{Through: 2, MaxWait: time.Minute}
+			var deadline time.Time
+			_, err = a.Collect(t.Context(), parent, SettlementTarget{}, v1Schedule, policy, func(ctx context.Context, h uint64) ([]byte, error) {
+				if h == 2 {
+					deadline, _ = ctx.Deadline()
+					return bad, nil
+				}
+				return raw[h], nil
+			})
+			if err == nil || !strings.Contains(err.Error(), "H2") || !strings.Contains(err.Error(), "signer") {
+				t.Errorf("missing H2 signer diagnosis: %v", err)
+			}
+			if pending, err := a.pendingCollection(); err != nil || pending.End != 1 || !pending.Deadline.Equal(deadline) {
+				t.Errorf("invalid witness changed progress: H%d, deadline %v, %v", pending.End, pending.Deadline, err)
+			}
+			for _, key := range [][]byte{recordKey(2), []byte(sealingKey)} {
+				if found, err := a.db.Has(key); err != nil || found {
+					t.Errorf("persisted %x: %v", key, err)
+				}
+			}
+			if err := a.Close(); err != nil {
+				t.Fatal(err)
+			}
+			a, err = OpenArchive(dir, false)
+			if err != nil {
+				t.Fatal("cannot reopen after correcting source", err)
+			}
+			defer func() { _ = a.Close() }()
+			p, err := a.Collect(t.Context(), parent, SettlementTarget{}, v1Schedule, policy, func(ctx context.Context, h uint64) ([]byte, error) {
+				if end, ok := ctx.Deadline(); !ok || !end.Equal(deadline) || h != 2 {
+					t.Fatal("lost H1 or its deadline", h, end)
+				}
+				return raw[h], nil
+			})
+			if err != nil || p.Manifest.EndHeight != 2 {
+				t.Fatal("retry with correct keys", err)
+			}
+			if _, err := a.PreparedInput(p.ID, 2, SignerKeysInput); err != nil {
+				t.Fatal(err)
+			}
+		})
 	}
 }
 
@@ -831,7 +914,7 @@ func TestPreparedRetryWithInterruptedReplacement(t *testing.T) {
 	raw, heads := mixedRecords(t)
 	target := SettlementTarget{}
 	load := func(_ context.Context, h uint64) ([]byte, error) { return raw[h], nil }
-	for _, mode := range []string{"retry", "interrupted deadline seal"} {
+	for _, mode := range []string{"retry", "resume selected", "interrupted deadline seal"} {
 		t.Run(mode, func(t *testing.T) {
 			dir := t.TempDir()
 			a, err := OpenArchive(dir, false)
@@ -859,6 +942,19 @@ func TestPreparedRetryWithInterruptedReplacement(t *testing.T) {
 			})
 			if !errors.Is(err, stopped) {
 				t.Fatal(err)
+			}
+			if mode == "resume selected" {
+				installed := func(h uint64) (protocol.Head, error) {
+					if h == 2 {
+						if pending, err := a.pendingCollection(); err != nil || !pending.First.IsZero() {
+							t.Fatal("queried a selected tail before sealing its replacement", err)
+						}
+					}
+					return heads[h], nil
+				}
+				if got, err := a.ResumeCovered(t.Context(), heads[0], target, v1Schedule, installed, nil); err != nil || got != heads[2] {
+					t.Fatal("failed to resume original task", got, err)
+				}
 			}
 			if mode == "interrupted deadline seal" {
 				expirePending(t, a)
@@ -944,14 +1040,15 @@ func (db failPreparedSync) SyncKeyValue() error {
 	return db.KeyValueStore.SyncKeyValue()
 }
 
-type faultyFrozenBlob struct {
+type frozenReadFault struct {
 	ethdb.KeyValueStore
 	failure error
+	intent  bool
 	repair  bool
 	synced  bool
 }
 
-func (db *faultyFrozenBlob) SyncKeyValue() error {
+func (db *frozenReadFault) SyncKeyValue() error {
 	if err := db.KeyValueStore.SyncKeyValue(); err != nil {
 		return err
 	}
@@ -960,8 +1057,16 @@ func (db *faultyFrozenBlob) SyncKeyValue() error {
 	return err
 }
 
-func (db *faultyFrozenBlob) Get(key []byte) ([]byte, error) {
-	if db.synced && len(key) == 1+common.HashLength+4 && key[0] == 'b' {
+func (db *frozenReadFault) Get(key []byte) ([]byte, error) {
+	if db.synced && db.intent && string(key) == sealingKey {
+		if db.failure != nil {
+			return nil, db.failure
+		}
+		data, err := db.KeyValueStore.Get(key)
+		// Keep the JSON valid to distinguish byte comparison from decoding.
+		return append(data, ' '), err
+	}
+	if db.synced && !db.intent && len(key) == 1+common.HashLength+4 && key[0] == 'b' {
 		if db.failure != nil {
 			return nil, db.failure
 		}
@@ -979,10 +1084,13 @@ func TestPreparedHandoffAfterInterruptedSync(t *testing.T) {
 	raw, heads := mixedRecords(t)
 	for _, tc := range []struct {
 		name    string
+		intent  bool
 		failure error
 	}{
-		{"unreadable live Blob", errors.New("Blob read failed after sync")},
-		{"changed live Blob", nil},
+		{"unreadable live Blob", false, errors.New("Blob read failed after sync")},
+		{"changed live Blob", false, nil},
+		{"unreadable live intent", true, errors.New("sealing intent read failed after sync")},
+		{"changed live intent", true, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -990,7 +1098,7 @@ func TestPreparedHandoffAfterInterruptedSync(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			a.db = &faultyFrozenBlob{KeyValueStore: a.db, failure: tc.failure}
+			a.db = &frozenReadFault{KeyValueStore: a.db, intent: tc.intent, failure: tc.failure}
 			failure := tc.failure
 			if failure == nil {
 				failure = errUnusableArtifact
@@ -998,7 +1106,7 @@ func TestPreparedHandoffAfterInterruptedSync(t *testing.T) {
 			policy := CollectionPolicy{Through: 2, MaxWait: time.Minute}
 			_, err = a.Collect(t.Context(), heads[0], SettlementTarget{}, v1Schedule, policy, func(_ context.Context, h uint64) ([]byte, error) { return raw[h], nil })
 			if !errors.Is(err, failure) {
-				t.Fatal("published without reading the synced Blob", err)
+				t.Fatal("published without verifying the synced handoff", err)
 			}
 			if _, err := a.Collect(t.Context(), heads[0], SettlementTarget{}, v1Schedule, policy, func(context.Context, uint64) ([]byte, error) {
 				t.Fatal("retried a failed handoff in the same process")
@@ -1601,7 +1709,7 @@ func TestOptionalBatchRepairReadback(t *testing.T) {
 	if err := a.db.Delete(binary.BigEndian.AppendUint32(objectKey('b', first.ID), 0)); err != nil {
 		t.Fatal(err)
 	}
-	a.db = &faultyFrozenBlob{KeyValueStore: a.db, repair: true}
+	a.db = &frozenReadFault{KeyValueStore: a.db, repair: true}
 	other := SettlementTarget{Instance: common.Hash{1}}
 	policy.Through = 3
 	loads := 0
@@ -1704,6 +1812,113 @@ func TestOptionalBatchReplanning(t *testing.T) {
 				if _, err := a.Collect(t.Context(), heads[0], first, v1Schedule, policy, load); !errors.Is(err, errUnusableArtifact) {
 					t.Fatal("lost pin must still stop the original task", err)
 				}
+			}
+		})
+	}
+}
+
+func TestResumeCoveredDisplacedBeforeMissingMetadata(t *testing.T) {
+	raw, heads := mixedRecords(t)
+	a, err := OpenArchive(t.TempDir(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = a.Close() }()
+	target := SettlementTarget{}
+	policy := CollectionPolicy{Through: 3, MaxWait: time.Minute}
+	load := func(_ context.Context, h uint64) ([]byte, error) { return raw[h], nil }
+	frozen, err := a.Collect(t.Context(), heads[2], target, v1Schedule, policy, load)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stopped := errors.New("interrupted at H2")
+	_, err = a.Collect(t.Context(), heads[0], target, v1Schedule, policy, func(ctx context.Context, h uint64) ([]byte, error) {
+		if h == 2 {
+			return nil, stopped
+		}
+		return load(ctx, h)
+	})
+	if !errors.Is(err, stopped) {
+		t.Fatal(err)
+	}
+	if err := a.db.Delete(objectKey('m', frozen.ID)); err != nil {
+		t.Fatal(err)
+	}
+	installed := func(h uint64) (protocol.Head, error) { return heads[h], nil }
+	if _, err = a.ResumeCovered(t.Context(), heads[2], target, v1Schedule, installed, nil); !errors.Is(err, errUnusableArtifact) {
+		t.Fatal("missing H3 metadata must still stop the walk", err)
+	}
+	p, ok, err := a.selected(heads[0], taskSlot(1, target))
+	if err != nil || !ok || p.Manifest.EndHeight != 1 {
+		t.Fatal("missing H3 metadata prevented sealing displaced H1", ok, err)
+	}
+}
+
+// After a competing acceptance rolls back, the selected batch can either
+// lead exactly to the interrupted collection or cover part of it.
+func TestResumeCoveredAfterAcceptedRollback(t *testing.T) {
+	raw, heads := mixedRecords(t)
+	load := func(_ context.Context, h uint64) ([]byte, error) { return raw[h], nil }
+	for _, tc := range []struct {
+		name string
+		tail uint64
+		seal bool
+	}{
+		{"leads to pending parent", 2, false},
+		{"overlaps pending collection", 3, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, err := OpenArchive(t.TempDir(), false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = a.Close() }()
+			target := SettlementTarget{}
+			policy := CollectionPolicy{Through: tc.tail, MaxWait: time.Minute}
+			frozen, err := a.Collect(t.Context(), heads[0], target, v1Schedule, policy, load)
+			if err != nil {
+				t.Fatal(err)
+			}
+			policy.Through = 4
+			stopped := errors.New("interrupted at H4")
+			_, err = a.Collect(t.Context(), heads[2], target, v1Schedule, policy, func(ctx context.Context, h uint64) ([]byte, error) {
+				if h == 4 {
+					return nil, stopped
+				}
+				return load(ctx, h)
+			})
+			if !errors.Is(err, stopped) {
+				t.Fatal(err)
+			}
+			pending, err := a.pendingCollection()
+			if err != nil || pending.End != 3 {
+				t.Fatal("expected interrupted H3", pending, err)
+			}
+			probe := errors.New("tail temporarily unavailable")
+			_, err = a.ResumeCovered(t.Context(), heads[0], target, v1Schedule, func(h uint64) (protocol.Head, error) {
+				if h == tc.tail {
+					return protocol.Head{}, probe
+				}
+				return heads[h], nil
+			}, nil)
+			if !errors.Is(err, probe) {
+				t.Fatal("expected a failed tail lookup", err)
+			}
+			after, err := a.pendingCollection()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.seal {
+				p, ok, err := a.selected(heads[2], taskSlot(3, target))
+				if err != nil || !ok || p.Manifest.EndHeight != 3 || !after.First.IsZero() {
+					t.Fatal("probed overlapping tail before sealing H3", ok, after.End, err)
+				}
+			} else if after != pending {
+				t.Fatal("cut a resumable prefix", after)
+			}
+			p, ok, err := a.selected(heads[0], taskSlot(1, target))
+			if err != nil || !ok || p.ID != frozen.ID {
+				t.Fatal("lost original selection", err)
 			}
 		})
 	}
@@ -2390,6 +2605,94 @@ func TestPreparedSignatureRetirement(t *testing.T) {
 	}
 }
 
+func TestRetiredBatchDeterministicCut(t *testing.T) {
+	for _, cut := range []string{"version", "size"} {
+		t.Run(cut, func(t *testing.T) {
+			raw, heads := mixedRecords(t)
+			schedule, end := v1Schedule, uint64(1)
+			if cut == "size" {
+				raw, heads, _ = segmentLimitRecords(t)
+				end = 2
+			} else {
+				second, err := protocol.DecodeRecord(raw[2])
+				if err != nil {
+					t.Fatal(err)
+				}
+				second.Open.ProtocolVersion = 2
+				testda.RecommitRecord(t, second)
+				raw[2], err = second.MarshalSSZ()
+				if err != nil {
+					t.Fatal(err)
+				}
+				schedule, err = protocol.NewSchedule(1, 0, []protocol.ProtocolUpgrade{{Timestamp: second.Open.ExecutionTime, Version: 2}})
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			load := func(_ context.Context, h uint64) ([]byte, error) { return raw[h], nil }
+			installed := func(h uint64) (protocol.ReplayRecord, error) {
+				r, err := protocol.DecodeRecord(raw[h])
+				if err != nil {
+					return protocol.ReplayRecord{}, err
+				}
+				return r.ReplayInputs()
+			}
+			owner := SettlementTarget{Instance: common.Hash{1}}
+			next := SettlementTarget{Instance: common.Hash{2}}
+			policy := CollectionPolicy{Through: end, MaxWait: time.Minute, Compress: true, ReadInstalled: load}
+			dir := t.TempDir()
+			a, err := OpenArchive(dir, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			old, err := a.Collect(t.Context(), heads[0], owner, schedule, policy, load)
+			if err != nil || old.Manifest.EndHeight != end {
+				t.Fatal("initial batch", err)
+			}
+			coverage := RecoveryCoverage{manifests: SettledManifests{old.Manifest}, accepted: common.Hash{7}, domains: [2]string{"a", "b"}}
+			if err := a.ReleasePreparedSignatures(t.Context(), old.ID, owner, coverage, installed); err != nil {
+				t.Fatal(err)
+			}
+			policy.Through = end + 1
+			for range 2 {
+				if err := a.Close(); err != nil {
+					t.Fatal(err)
+				}
+				a, err = OpenArchive(dir, false)
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, err = a.Collect(t.Context(), heads[0], next, schedule, policy, load)
+				if !errors.Is(err, ErrPreparedInputReleased) || !strings.Contains(err.Error(), old.ID.Hex()) ||
+					!strings.Contains(err.Error(), fmt.Sprintf("H1-H%d", end)) || !strings.Contains(err.Error(), "--none") {
+					t.Errorf("missing diagnosis for retired %s cut: %v", cut, err)
+				}
+				if pending, err := a.pendingCollection(); err != nil || pending.End != 0 {
+					t.Fatal("retired duplicate blocked replanning", err)
+				}
+			}
+			defer func() { _ = a.Close() }()
+			if cut == "size" {
+				policy.Through = 1
+			} else {
+				policy.Compress = false
+			}
+			p, err := a.Collect(t.Context(), heads[0], next, schedule, policy, load)
+			if err != nil || p.ID == old.ID || p.Manifest.EndHeight != 1 {
+				t.Fatal("explicit replan", err)
+			}
+			if cut == "version" {
+				if err := p.Manifest.CheckReplayCommitments(old.Manifest); err != nil {
+					t.Fatal("NONE changed the history", err)
+				}
+			}
+			if _, err := a.PreparedInput(old.ID, 1, SignatureInput); !errors.Is(err, ErrPreparedInputReleased) {
+				t.Fatal("reopened retired witness", err)
+			}
+		})
+	}
+}
+
 func TestRetiredBatchReplanning(t *testing.T) {
 	raw, heads := mixedRecords(t)
 	load := func(_ context.Context, h uint64) ([]byte, error) { return raw[h], nil }
@@ -2451,8 +2754,12 @@ func TestRetiredBatchReplanning(t *testing.T) {
 			if _, err := a.PreparedInput(old.ID, 1, SignatureInput); !errors.Is(err, ErrPreparedInputReleased) {
 				t.Fatal("new batch reopened retired witness", err)
 			}
-			if _, err := a.Collect(t.Context(), heads[0], owner, v1Schedule, policy, load); !errors.Is(err, ErrPreparedInputReleased) {
-				t.Fatal("original target reopened retired task", err)
+			_, directErr := a.Collect(t.Context(), heads[0], owner, v1Schedule, policy, load)
+			_, cursorErr := a.ResumeCovered(t.Context(), heads[0], owner, v1Schedule, func(h uint64) (protocol.Head, error) { return heads[h], nil }, nil)
+			for _, err := range []error{directErr, cursorErr} {
+				if !errors.Is(err, ErrPreparedInputReleased) || !strings.Contains(err.Error(), old.ID.Hex()) || !strings.Contains(err.Error(), "Accepted") || strings.Contains(err.Error(), "--none") {
+					t.Error("expected diagnosis for a retired selection", err)
+				}
 			}
 		})
 	}

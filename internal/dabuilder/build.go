@@ -8,12 +8,11 @@ import (
 	"io"
 	"time"
 
-	"github.com/metisl2/metis/internal/settlementview"
-
 	"github.com/metisl2/metis/chainview"
 	"github.com/metisl2/metis/da"
 	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/prepared"
+	"github.com/metisl2/metis/internal/settlementview"
 	metisnode "github.com/metisl2/metis/node"
 	"github.com/metisl2/metis/protocol"
 )
@@ -37,37 +36,41 @@ func Build(ctx context.Context, out io.Writer, db, dir, source, settlement strin
 		if err != nil {
 			return err
 		}
-		target := cursor.Target
-		parent := anchor
-		if !next {
-			parent, err = a.CoveredHead(anchor, target, schedule, records.InstalledHeadAt)
-			if err != nil {
-				return err
-			}
-		}
 		if through > records.Head().H {
 			return errors.New("requested range is not committed")
 		}
 		readInstalled := func(_ context.Context, h uint64) ([]byte, error) { return records.InstalledRecord(h) }
 		policy := da.CollectionPolicy{Through: through, MaxWait: duration, Compress: compress, ReadInstalled: readInstalled}
-		for parent.H < through {
-			p, err := a.Collect(ctx, parent, target, schedule, policy, readInstalled)
-			if err != nil {
-				return err
-			}
-			parent, err = records.InstalledHeadAt(p.Manifest.EndHeight)
-			if err != nil {
-				return err
-			}
-			if err = json.NewEncoder(out).Encode(p); err != nil {
-				return err
-			}
-			if next {
-				break
-			}
-		}
-		return nil
+		return buildRange(ctx, out, a, schedule, anchor, cursor.Target, policy, records.InstalledHeadAt, next)
 	})
+}
+
+func buildRange(ctx context.Context, out io.Writer, a *da.Archive, schedule protocol.Schedule, anchor protocol.Head, target da.SettlementTarget, policy da.CollectionPolicy, installed func(uint64) (protocol.Head, error), next bool) error {
+	var err error
+	parent := anchor
+	if !next {
+		parent, err = a.ResumeCovered(ctx, anchor, target, schedule, installed, nil)
+		if err != nil {
+			return err
+		}
+	}
+	for parent.H < policy.Through {
+		p, err := a.Collect(ctx, parent, target, schedule, policy, policy.ReadInstalled)
+		if err != nil {
+			return err
+		}
+		parent, err = installed(p.Manifest.EndHeight)
+		if err != nil {
+			return err
+		}
+		if err = json.NewEncoder(out).Encode(p); err != nil {
+			return err
+		}
+		if next {
+			break
+		}
+	}
+	return nil
 }
 
 func settlementRoute(ctx context.Context, route string, img *genesis.Image, a *da.Archive, installed func(uint64) (protocol.Head, error)) (prepared.Cursor, protocol.Head, error) {

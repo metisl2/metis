@@ -297,7 +297,7 @@ func (b *buildCursor) refresh(ctx context.Context) (err error) {
 		return v, errors.Join(e, check.Err())
 	}
 	var refs []prepared.Ref
-	b.head, err = b.archive.WalkCovered(b.head, b.start.Target, b.schedule, installed, func(p da.Prepared, _ protocol.Head) { refs = append(refs, prepared.Reference(p)) })
+	b.head, err = b.archive.ResumeCovered(ctx, b.head, b.start.Target, b.schedule, installed, func(p da.Prepared, _ protocol.Head) { refs = append(refs, prepared.Reference(p)) })
 	if err != nil {
 		// Recheck from Accepted before treating a changed cached tip as fatal.
 		if b.start.Version != "" {

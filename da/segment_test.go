@@ -25,8 +25,19 @@ import (
 // Isolate the codec budget from STF authentication. The input payloads
 // are compressible so the carrier remains well below its encoded ceiling.
 func TestProvenReplayExpandedBudget(t *testing.T) {
+	signed, err := os.ReadFile("../spec/testvectors/normal.ssz")
+	if err != nil {
+		t.Fatal(err)
+	}
+	normal, err := protocol.DecodeRecord(signed)
+	if err != nil || len(normal.SignerKeys) != 2 {
+		t.Fatal("expected Auction signer keys", err)
+	}
 	sig := make([]byte, 3309)
-	template := protocol.Record{SignerKeys: make([]protocol.SigningKey, 2), Winner: protocol.SignedBid{Signature: sig}, Signature: sig}
+	template := protocol.Record{SignerKeys: normal.SignerKeys, Winner: protocol.SignedBid{Signature: sig}, Signature: sig}
+	network := protocol.NetworkInstanceID(template.Open.NetworkInstanceID)
+	template.Winner.Bid.SequencerKeyID = template.SignerKeys[0].ID(network)
+	template.Open.ValidatorKeyID = template.SignerKeys[1].ID(network)
 	// Zero-filled candidates are invalid SSZ and carry no key reveal duties.
 	template.Header.Kind = uint8(protocol.InvalidPayload)
 	template.Decision.Predicate = protocol.InvalidCandidateSSZPredicate
@@ -157,33 +168,6 @@ func checkOverflowSplit(t *testing.T, records [][]byte) {
 		t.Fatal(err)
 	}
 	defer func() { _ = a.Close() }()
-	// Keep the shared byte vectors untouched. Only this archive exercise
-	// needs the signer preimages and newly linked headers.
-	signed, err := os.ReadFile("../spec/testvectors/normal.ssz")
-	if err != nil {
-		t.Fatal(err)
-	}
-	normal, err := protocol.DecodeRecord(signed)
-	if err != nil || len(normal.SignerKeys) != 2 {
-		t.Fatal("expected Auction signer keys", err)
-	}
-	var parentID common.Hash
-	for i, wire := range records {
-		record, err := protocol.DecodeRecord(wire)
-		if err != nil {
-			t.Fatal(err)
-		}
-		network := protocol.NetworkInstanceID(record.Open.NetworkInstanceID)
-		record.SignerKeys = normal.SignerKeys
-		record.Winner.Bid.SequencerKeyID = record.SignerKeys[0].ID(network)
-		record.Open.ValidatorKeyID = record.SignerKeys[1].ID(network)
-		record.Open.Parent.BlockID, record.Header.ParentID = parentID, parentID
-		parentID = testda.RecommitRecord(t, record)
-		records[i], err = protocol.MarshalSSZ(record)
-		if err != nil {
-			t.Fatal(err)
-		}
-	}
 	load := func(_ context.Context, h uint64) ([]byte, error) { return records[h-1], nil }
 	policy := CollectionPolicy{Through: 16, MaxWait: time.Minute, Compress: true}
 	var parent protocol.Head

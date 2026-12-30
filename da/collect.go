@@ -215,6 +215,10 @@ func (a *Archive) reusable(ctx context.Context, parent protocol.Head, slot []byt
 	err = a.verifyFrozen(p, schedule)
 	if errors.Is(err, errUnusableArtifact) {
 		err = a.repair(ctx, p, schedule, load)
+		if errors.Is(err, errUnusableArtifact) {
+			err = fmt.Errorf("cannot repair selected batch %s H%d-H%d: %w. Restore the original pinned inputs",
+				p.ID, p.Manifest.StartHeight, p.Manifest.EndHeight, err)
+		}
 	}
 	return p, true, err
 }
@@ -308,6 +312,25 @@ func (active *collection) accept(a *Archive, h uint64, raw []byte, wait time.Dur
 	return nil
 }
 
+// A scheduled change closes a non-empty batch. Check the new parent link
+// now and require encoding support when that record starts the next batch.
+func (b *batchStream) acceptsVersion(c protocol.BuildContext, schedule protocol.Schedule) (bool, error) {
+	if schedule.VersionAt(c.ExecutionTime) != c.ProtocolVersion {
+		return false, errors.New("open outside scheduled protocol version")
+	}
+	if len(b.steps) == 0 {
+		_, err := schedule.RequireVersion(c.ExecutionTime)
+		return err == nil, err
+	}
+	if c.NetworkInstanceID != b.previous.network {
+		return false, errors.New("source network changed during collection")
+	}
+	if c.ProtocolVersion != b.version {
+		return false, b.previous.check(c)
+	}
+	return true, nil
+}
+
 func (b *batchStream) admit(h uint64, raw []byte, schedule protocol.Schedule, recorded bool) (*admission, error) {
 	r, err := protocol.DecodeRecord(raw)
 	if err != nil {
@@ -324,19 +347,11 @@ func (b *batchStream) admit(h uint64, raw []byte, schedule protocol.Schedule, re
 	if err := validateReplayContext(&inputs); err != nil {
 		return nil, err
 	}
-	if schedule.VersionAt(c.ExecutionTime) != c.ProtocolVersion {
-		return nil, errors.New("open outside scheduled protocol version")
+	if ok, err := b.acceptsVersion(c, schedule); err != nil || !ok {
+		return nil, err
 	}
-	if len(b.steps) == 0 {
-		if _, err = schedule.RequireVersion(c.ExecutionTime); err != nil {
-			return nil, err
-		}
-	} else if r.Header.NetworkInstanceID != b.previous.network {
-		return nil, errors.New("source network changed during collection")
-	} else if c.ProtocolVersion != b.version {
-		// The new record must extend the installed prefix. Its compact
-		// encoding rules need only be supported when starting the next batch.
-		return nil, b.previous.check(c)
+	if !matchesSignerKeys(&inputs, r.SignerKeys) {
+		return nil, fmt.Errorf("source H%d signer keys differ from the declared roles", h)
 	}
 	size := inputs.SizeSSZ() + segmentRecordExtentBytes
 	auth, err := compactObligations(&inputs, b.previous)

@@ -207,21 +207,28 @@ func (a *Archive) pinnedWitness(batch common.Hash, kind ProverInputKind, r *prep
 		}
 	case SignerKeysInput:
 		var keys []protocol.SigningKey
-		if protocol.UnmarshalSSZ(&keys, data) != nil || len(keys) != r.SignatureCount() {
-			return nil, errUnusableArtifact
-		}
-		c := r.BuildContext()
-		network := protocol.NetworkInstanceID(c.NetworkInstanceID)
-		if keys[len(keys)-1].ID(network) != c.ValidatorKeyID {
-			return nil, errUnusableArtifact
-		}
-		if a, ok := r.Auction(); ok && keys[0].ID(network) != a.Winner.Bid.SequencerKeyID {
+		if protocol.UnmarshalSSZ(&keys, data) != nil || !matchesSignerKeys(&r.ReplayRecord, keys) {
 			return nil, errUnusableArtifact
 		}
 	default:
 		return nil, ErrPreparedInputNotFound
 	}
 	return data, nil
+}
+
+// Check role openings both before accepting a source record and on archive
+// readback. Historical authorization and signatures are verified separately.
+func matchesSignerKeys(r *protocol.ReplayRecord, keys []protocol.SigningKey) bool {
+	if len(keys) != r.SignatureCount() {
+		return false
+	}
+	c := r.BuildContext()
+	network := protocol.NetworkInstanceID(c.NetworkInstanceID)
+	if keys[len(keys)-1].ID(network) != c.ValidatorKeyID {
+		return false
+	}
+	auction, ok := r.Auction()
+	return !ok || keys[0].ID(network) == auction.Winner.Bid.SequencerKeyID
 }
 
 func matchesSidecar(data []byte, hash common.Hash, r *protocol.ReplayRecord) bool {
@@ -526,7 +533,7 @@ func (a *Archive) stageCollectionInputs(tx ethdb.Batch, p Prepared, previouslyFr
 		}
 		if err := a.stageProverInputs(tx, p.ID, h, witness, previouslyFrozen); err != nil {
 			if previouslyFrozen && errors.Is(err, errUnusableArtifact) {
-				return a.rejectDuplicate(err)
+				return a.rejectDuplicate(p, err)
 			}
 			return err
 		}
@@ -561,7 +568,7 @@ func (a *Archive) freeze(ctx context.Context, active collection, finalizing time
 	}
 	if err != nil {
 		if errors.Is(err, ErrPreparedInputReleased) || errors.Is(err, errUnusableArtifact) {
-			return Prepared{}, a.rejectDuplicate(err)
+			return Prepared{}, a.rejectDuplicate(p, err)
 		}
 		return Prepared{}, err
 	}
@@ -599,6 +606,15 @@ func (a *Archive) freeze(ctx context.Context, active collection, finalizing time
 		return Prepared{}, err
 	}
 	if a.handoffErr = a.db.SyncKeyValue(); a.handoffErr != nil {
+		return Prepared{}, a.handoffErr
+	}
+	stored, err := a.db.Get([]byte(sealingKey))
+	if err != nil {
+		a.handoffErr = fmt.Errorf("read back sealing intent: %w", err)
+	} else if !bytes.Equal(stored, b) {
+		a.handoffErr = fmt.Errorf("%w: sealing intent differs from staged bytes", errUnusableArtifact)
+	}
+	if a.handoffErr != nil {
 		return Prepared{}, a.handoffErr
 	}
 	return a.publishPrepared(intent, blobs)
@@ -706,7 +722,7 @@ func clearCollection(tx ethdb.Batch) error {
 // This collection reproduced a frozen ID whose originals cannot be reused.
 // Drop just the duplicate so its deadline cannot force the same failed freeze
 // on every restart. Never commit any staged changes to the frozen batch.
-func (a *Archive) rejectDuplicate(reason error) error {
+func (a *Archive) rejectDuplicate(p Prepared, reason error) error {
 	tx := a.db.NewBatch()
 	defer tx.Close()
 	if err := clearCollection(tx); err != nil {
@@ -718,17 +734,32 @@ func (a *Archive) rejectDuplicate(reason error) error {
 	if err := a.db.SyncKeyValue(); err != nil {
 		return err
 	}
-	return reason
+	return fmt.Errorf("collection reproduced batch %s H%d-H%d: %w. Replan offline with builder build using a different --through boundary or compression mode (--none) to obtain a new BatchID",
+		p.ID, p.Manifest.StartHeight, p.Manifest.EndHeight, reason)
 }
 
 // CoveredHead walks only the selected contiguous frozen tasks. The caller supplies
 // the authenticated settlement anchor and local jointly installed source heads.
 func (a *Archive) CoveredHead(anchor protocol.Head, target SettlementTarget, schedule protocol.Schedule, installed func(uint64) (protocol.Head, error)) (protocol.Head, error) {
-	return a.WalkCovered(anchor, target, schedule, installed, nil)
+	return a.walkCovered(context.Background(), anchor, target, schedule, installed, collection{}, nil)
 }
 
-// WalkCovered reports complete, verified extensions of an installed cursor.
-func (a *Archive) WalkCovered(anchor protocol.Head, target SettlementTarget, schedule protocol.Schedule, installed func(uint64) (protocol.Head, error), visit func(Prepared, protocol.Head)) (protocol.Head, error) {
+// ResumeCovered advances a builder cursor, sealing displaced durable input
+// locally before any blocking tail probe. CoveredHead remains read-only.
+func (a *Archive) ResumeCovered(ctx context.Context, anchor protocol.Head, target SettlementTarget, schedule protocol.Schedule, installed func(uint64) (protocol.Head, error), visit func(Prepared, protocol.Head)) (protocol.Head, error) {
+	a.writer.Lock()
+	defer a.writer.Unlock()
+	if a.handoffErr != nil {
+		return anchor, a.handoffErr
+	}
+	pending, err := a.pendingCollection()
+	if err != nil {
+		return anchor, err
+	}
+	return a.walkCovered(ctx, anchor, target, schedule, installed, pending, visit)
+}
+
+func (a *Archive) walkCovered(ctx context.Context, anchor protocol.Head, target SettlementTarget, schedule protocol.Schedule, installed func(uint64) (protocol.Head, error), pending collection, visit func(Prepared, protocol.Head)) (protocol.Head, error) {
 	local, err := installed(anchor.H)
 	if err != nil {
 		return anchor, err
@@ -736,16 +767,35 @@ func (a *Archive) WalkCovered(anchor protocol.Head, target SettlementTarget, sch
 	if local != anchor {
 		return anchor, fmt.Errorf("settlement anchor differs from installed history at %d", anchor.H)
 	}
+	seal := func() error {
+		err := a.sealPending(ctx, pending, schedule)
+		pending = collection{}
+		return err
+	}
 	for anchor.H != math.MaxUint64 {
+		// Once the authenticated cursor displaces the parent, even missing
+		// metadata for the next task must not prevent local sealing.
+		if !pending.First.IsZero() && anchor.H >= pending.Parent.H && anchor != pending.Parent {
+			if err := seal(); err != nil {
+				return anchor, err
+			}
+		}
 		p, ok, err := a.selected(anchor, taskSlot(anchor.H+1, target))
 		if err != nil || !ok {
 			return anchor, err
+		}
+		// After an Accepted rollback the walk may lead back to the pending
+		// parent. Seal only if the next task spans the collection itself.
+		if !pending.First.IsZero() && p.Manifest.EndHeight > pending.Parent.H {
+			if err := seal(); err != nil {
+				return anchor, err
+			}
 		}
 		next, err := installed(p.Manifest.EndHeight)
 		if err != nil {
 			return anchor, err
 		}
-		if next.BlockID != p.Manifest.LastBlockID {
+		if next.H != p.Manifest.EndHeight || next.BlockID != p.Manifest.LastBlockID {
 			return anchor, nil
 		}
 		if err = a.verifyFrozen(p, schedule); err != nil {
@@ -762,7 +812,15 @@ func (a *Archive) WalkCovered(anchor protocol.Head, target SettlementTarget, sch
 	return anchor, errors.New("height exhausted")
 }
 
+// Permanent retirement cannot be repaired by fetching the source again.
 func (a *Archive) verifyFrozen(p Prepared, schedule protocol.Schedule) error {
+	if err := a.checkWitnessOpen(p.ID); err != nil {
+		if errors.Is(err, ErrPreparedInputReleased) {
+			return fmt.Errorf("selected batch %s H%d-H%d: %w. Check the settlement target and Accepted anchor before retrying",
+				p.ID, p.Manifest.StartHeight, p.Manifest.EndHeight, err)
+		}
+		return err
+	}
 	if p.Manifest.VerifyBlobHashes(p.BlobVersionedHashes) != nil {
 		return fmt.Errorf("%w: invalid archived blob count", errUnusableArtifact)
 	}

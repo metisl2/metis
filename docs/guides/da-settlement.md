@@ -93,6 +93,26 @@ build/metis-da builder run --node "$NODE_ADMIN" --route "$ROUTE" --network "$SOU
 
 Leave this process running. It prints its listener address. The default is `127.0.0.1:8080`. For offline builds, use `metis-da builder build --datadir ... --through ...`, then expose reads through a separate `metis-da archive serve --archive ...` process.
 
+### Recover a stopped Builder
+
+Check the logged height, BatchID and range against the settlement target, authenticated Accepted anchor and jointly installed history. Keep the archive and its custody records intact.
+
+- For a signer mismatch, correct the committed source and restart. The refused record never advances the durable prefix. A previously accepted prefix keeps its deadline. If an earlier binary already persisted an invalid witness and writable reopen fails, preserve the store and restore a known-good archive with the same obligations before retrying.
+- For a failed readback, stop the writer. Check storage and restore damaged originals before writable reopen. A repair requires the exact pinned inputs, including the original signatures and compression setting. Confirm the same BatchID and preparation time after repair.
+- For a retired **selected** Batch, verify the route and Accepted anchor first. A finalized task may already be covered. Stop if the route still requires that exact retired witness. Its release is permanent in this archive.
+- For `collection reproduced batch` on a **new target**, the Builder has dropped only the duplicate collection. A size or version boundary can reproduce the ID on every restart, even with more committed heights. Plan a distinct Batch from the same signed history.
+
+For a new plan, pause publication, stop the Builder and any archive server, and close the source node. Use its signed data directory, the approved network and route, and the same exclusive archive. Set `END` to a committed height inside the failed range, before the previous end when possible. For example, use H1 to split a size-limited H1–H2 Batch.
+
+```sh
+build/metis-da builder build --network "$SOURCE" --route "$ROUTE" \
+  --datadir "$DATADIR" --archive "$ARCHIVE" --through "$END"
+```
+
+For a one-height range forced by a version change, keep that end height and add `--none` if the original used Zstd. If the original forced NONE, enabling compression can change the bytes. The encoder can choose NONE in either mode. If no distinct ID is possible, keep publication stopped for that target and review the available signed history and settlement route. Never delete retirement markers or overwrite an accepted Batch.
+
+Check the emitted Prepared JSON for a distinct ID, the expected parent, range and Blob order. For an unchanged range compare both Replay and Auth commitments with the original. Restart the online Builder on the same archive and confirm it extends the new selection before resuming publication.
+
 ### Select a frozen Batch
 
 In the second terminal, set `PREPARED` and the publisher's `Prepared` field to the Builder's listener URL.

@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -30,6 +31,127 @@ import (
 	"github.com/metisl2/metis/node"
 	"github.com/metisl2/metis/protocol"
 )
+
+func TestBuilderDisplacedPrefix(t *testing.T) {
+	t.Chdir("../..")
+	check := func(t *testing.T, err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	ext := t.TempDir()
+	testarchive.Extract(t, "spec/testvectors/consensus-history.tar.gz", ext)
+	heads := map[uint64]protocol.Head{}
+	wires := map[uint64][]byte{}
+	var net common.Hash
+	for i := uint64(1); i <= 4; i++ {
+		raw, err := os.ReadFile(filepath.Join(ext, fmt.Sprintf("%d.ssz", i)))
+		check(t, err)
+		r, err := protocol.DecodeRecord(raw)
+		check(t, err)
+		heads[i-1] = r.BuildContext().Parent
+		wires[i] = raw
+		net = r.Header.NetworkInstanceID
+	}
+	target := da.SettlementTarget{Instance: common.Hash{4}}
+	for _, mode := range []string{"online", "offline"} {
+		t.Run(mode, func(t *testing.T) {
+			dir := t.TempDir()
+			a, err := da.OpenArchive(dir, false)
+			check(t, err)
+			load := func(_ context.Context, h uint64) ([]byte, error) { return wires[h], nil }
+			policy := da.CollectionPolicy{Through: 3, MaxWait: time.Minute, Compress: true, ReadInstalled: load}
+			frozen, err := a.Collect(t.Context(), heads[2], target, v1Schedule, policy, load)
+			check(t, err)
+			stopped := errors.New("interrupted")
+			_, err = a.Collect(t.Context(), heads[0], target, v1Schedule, policy, func(ctx context.Context, h uint64) ([]byte, error) {
+				if h == 2 {
+					return nil, stopped
+				}
+				return load(ctx, h)
+			})
+			if !errors.Is(err, stopped) {
+				t.Fatal(err)
+			}
+			check(t, a.Close())
+			a, err = da.OpenArchive(dir, false)
+			check(t, err)
+			defer func() { _ = a.Close() }()
+			deadline, parent, err := a.SealExpiredCollection(t.Context(), v1Schedule)
+			check(t, err)
+			if deadline.IsZero() || parent != heads[0] {
+				t.Fatal("missing interrupted H1")
+			}
+			// A mismatched anchor cannot displace the prefix. Nor should
+			// resuming the original parent reset its deadline.
+			local := func(h uint64) (protocol.Head, error) { return heads[h], nil }
+			wrong := heads[2]
+			wrong.Time++
+			if _, err := a.ResumeCovered(t.Context(), wrong, target, v1Schedule, local, nil); err == nil {
+				t.Fatal("accepted a different local anchor")
+			}
+			if got, err := a.ResumeCovered(t.Context(), heads[0], target, v1Schedule, local, nil); err != nil || got != heads[0] {
+				t.Fatal("lost the original cursor", got, err)
+			}
+			if d, _, err := a.SealExpiredCollection(t.Context(), v1Schedule); err != nil || !d.Equal(deadline) {
+				t.Fatal("changed resumable prefix", d, err)
+			}
+			var probed bool
+			installed := func(h uint64) (protocol.Head, error) {
+				if h == frozen.Manifest.EndHeight {
+					probed = true
+					list, err := a.List(0)
+					check(t, err)
+					if len(list.IDs) != 2 {
+						t.Fatal("H3 probed before sealing H1", list)
+					}
+				}
+				return heads[h], nil
+			}
+			if mode == "online" {
+				start := preparedapi.Start(net, target, preparedapi.Project(common.Hash{1}, heads[2]))
+				b := buildCursor{
+					archive: a, live: preparedapi.NewLive(a), schedule: v1Schedule,
+					installed: func(_ context.Context, h uint64) (protocol.Head, error) { return installed(h) },
+					route:     func(context.Context) (preparedapi.Cursor, protocol.Head, error) { return start, heads[2], nil },
+				}
+				ready, err := probeCollection(t.Context(), deadline, b.refresh)
+				check(t, err)
+				if !ready || b.head != heads[3] {
+					t.Fatal("did not resume the selected H3 task", ready, b.head)
+				}
+			} else {
+				var out bytes.Buffer
+				check(t, buildRange(t.Context(), &out, a, v1Schedule, heads[2], target, policy, installed, false))
+				if out.Len() != 0 {
+					t.Fatal("rebuilt an already frozen task")
+				}
+			}
+			d, _, err := a.SealExpiredCollection(t.Context(), v1Schedule)
+			check(t, err)
+			if !probed || !d.IsZero() {
+				t.Fatal("expected H1 sealed before checking H3", probed, d)
+			}
+			page, err := a.List(0)
+			check(t, err)
+			if len(page.IDs) != 2 {
+				t.Fatal("missing frozen prefix", page)
+			}
+			for _, id := range page.IDs {
+				p, err := a.Get(id)
+				check(t, err)
+				if id == frozen.ID {
+					if !p.PreparedAt.Equal(frozen.PreparedAt) {
+						t.Fatal("replaced the selected H3 task")
+					}
+				} else if p.Manifest.StartHeight != 1 || p.Manifest.EndHeight != 1 || !p.CollectionStartedAt.Add(policy.MaxWait).Equal(deadline) {
+					t.Fatal("changed H1 or restarted its clock", p)
+				}
+			}
+		})
+	}
+}
 
 func TestFollowTemporaryOutage(t *testing.T) {
 	t.Chdir("../..")
@@ -71,6 +193,14 @@ func TestFollowTemporaryOutage(t *testing.T) {
 	h := rec.Header
 	head := protocol.Head{H: 1, E: el.Number.Uint64(), Time: h.Time, BlockID: common.Hash(protocol.DeriveBlockID(protocol.HeaderRoot(root))), ConsensusRoot: h.ConsensusRoot, ExecutionHash: h.ExecutionHash, ExecutionRoot: el.Root}
 	var contradiction atomic.Int32
+	var swapped atomic.Bool
+	reversed := *rec
+	reversed.SignerKeys = []protocol.SigningKey{rec.SignerKeys[1], rec.SignerKeys[0]}
+	wrongKeys, err := reversed.MarshalSSZ()
+	if err != nil {
+		t.Fatal(err)
+	}
+
 	source := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/committed/1" {
 			w.WriteHeader(503)
@@ -81,6 +211,9 @@ func TestFollowTemporaryOutage(t *testing.T) {
 			Record          []byte
 			ExecutionHeader *types.Header
 		}{head, raw, &el}
+		if swapped.Load() {
+			entry.Record = wrongKeys
+		}
 		switch contradiction.Load() {
 		case 1:
 			entry.Head.E++
@@ -104,6 +237,33 @@ func TestFollowTemporaryOutage(t *testing.T) {
 	src := commitSource{url: source.URL, schedule: schedule}
 	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	defer cancel()
+	parent, target := rec.Open.Parent, da.SettlementTarget{Instance: common.Hash{4}}
+	t.Run("correct signer keys after restart", func(t *testing.T) {
+		path := t.TempDir()
+		collect := func(want int) error {
+			store, err := da.OpenArchive(path, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = store.Close() }()
+			route := func(context.Context) (da.SettlementTarget, protocol.Head, error) { return target, parent, nil }
+			err = collectWhileCurrent(ctx, store, src, 100*time.Millisecond, parent, target, parent, route)
+			page, readErr := store.List(0)
+			if readErr != nil || len(page.IDs) != want {
+				t.Fatalf("unexpected handoff after %v: %v, %v", err, page, readErr)
+			}
+			return err
+		}
+		swapped.Store(true)
+		defer swapped.Store(false)
+		if err := collect(0); err == nil || !strings.Contains(err.Error(), "H1") {
+			t.Fatal("expected H1 rejection", err)
+		}
+		swapped.Store(false)
+		if err := collect(1); err != nil {
+			t.Fatal("corrected source could not resume", err)
+		}
+	})
 	// With no accepted record the collection must not impose a sealing deadline.
 	emptyCtx, stopEmpty := context.WithCancel(t.Context())
 	_, err = a.Collect(emptyCtx, rec.Open.Parent, da.SettlementTarget{Instance: common.Hash{4}}, schedule, da.CollectionPolicy{Through: 2, MaxWait: time.Millisecond}, func(request context.Context, _ uint64) ([]byte, error) {
