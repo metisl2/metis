@@ -18,7 +18,7 @@ bootstrap-rust:
 	cargo fetch --locked
 
 bootstrap-nextest:
-	cargo install --root "$(CURDIR)/.local" --locked --version '=0.9.154' cargo-nextest
+	cargo install --root "$(CURDIR)/.local" --locked --version "=$$(cat tools/nextest.version)" cargo-nextest
 
 bootstrap-js:
 	pnpm install --frozen-lockfile
@@ -104,8 +104,8 @@ check-blob-rust:
 check-blob-solidity: contracts-build
 	forge test --match-contract BatchManifestTest --root contracts
 
-check-replay: export PATH := $(CURDIR)/.local/bin:$(PATH)
 check-replay: contracts-build check-blob-go check-blob-rust
+	bash tools/nextest.sh --check
 	go test -count=1 ./tools/replay
 	bash tools/replay/archive.sh normal
 	bash tools/replay/archive.sh consensus
@@ -113,6 +113,7 @@ check-replay: contracts-build check-blob-go check-blob-rust
 	bash tools/replay/archive.sh gloas
 	bash tools/replay/archive.sh distributed
 	bash tools/replay/archive.sh funds
+	bash tools/l1/check-source-history.sh
 	bash tools/replay/witness.sh
 	node --test tools/replay/check-selection.mjs
 	bash tools/replay/queue.sh

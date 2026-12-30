@@ -9,7 +9,6 @@ case ${1:-} in
   ""|safe|snapshot|capacity|capacity-range|maximum-recovery) ;;
   *) echo "Unknown settlement scenario: $1" >&2; exit 2 ;;
 esac
-export PATH="$PWD/.local/bin:$PATH"
 capacity_blobs=256
 capacity_test=capacity_batch
 if [[ ${1:-} == capacity-range ]]; then
@@ -19,6 +18,10 @@ if [[ ${1:-} == capacity-range ]]; then
     *) echo "Usage: $0 capacity-range [133|256]" >&2; exit 2 ;;
   esac
 fi
+case ${1:-} in
+  ""|safe) ;;
+  *) bash tools/nextest.sh --check ;;
+esac
 if [[ $bridge == true ]] && ! command -v aws >/dev/null; then
   echo "Install the AWS CLI (aws) for local bridge delivery before running $1." >&2
   exit 1
@@ -102,11 +105,11 @@ if [[ ${1:-} == capacity || ${1:-} == capacity-range ]]; then
   ' "$work/da-recovered.json" >/dev/null
   node tools/da/pack-settlement-fixture.mjs "$work" "$1" "$capacity_blobs"
   if [[ $1 == capacity-range ]]; then
-    METIS_CAPACITY_RUN="$PWD/$work" cargo nextest run --locked -p metis-execution-stf --test normal --no-tests=fail -- --exact "$capacity_test"
+    METIS_CAPACITY_RUN="$PWD/$work" bash tools/nextest.sh run --locked -p metis-execution-stf --test normal --no-tests=fail -- --exact "$capacity_test"
     METIS_SETTLEMENTS_FIXTURE="$PWD/$work" METIS_SETTLEMENTS_TARGET=capacity node tools/run-go-tests.mjs ./internal/noderun -timeout=45m TestFinalizedArchiveMaintenanceOfSeveralBatches
     METIS_SETTLEMENTS_FIXTURE="$PWD/$work" node tools/run-go-tests.mjs ./internal/proofverify TestFinalizedMultiBatchDelivery
   else
-    METIS_CAPACITY_RUN="$PWD/$work" cargo nextest run --locked -p metis-execution-stf --test normal --run-ignored=only --no-tests=fail -- --exact capacity_single_batch
+    METIS_CAPACITY_RUN="$PWD/$work" bash tools/nextest.sh run --locked -p metis-execution-stf --test normal --run-ignored=only --no-tests=fail -- --exact capacity_single_batch
   fi
   exit
 fi

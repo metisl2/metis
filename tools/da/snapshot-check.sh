@@ -70,7 +70,7 @@ go run ./cmd/metis-node genesis inspect records --network "$work/source" > "$run
 go run ./cmd/metis-da inputs export "$(jq -er .ID "$work/first.batch.json")" "$(jq -er .ID "$work/next.batch.json")" \
   --route "$work/route.json" --archive "$work/archive" --network "$work/source" --datadir "$run/archive" \
   --transitions "$run/both.jsonl" > "$run/both.json"
-cargo nextest run --locked -p metis-execution-stf --test normal --run-ignored=only --no-tests=fail -- --exact exported_snapshot_batches
+bash tools/nextest.sh run --locked -p metis-execution-stf --test normal --run-ignored=only --no-tests=fail -- --exact exported_snapshot_batches
 export METIS_MIXED_HISTORY="$run"
-cargo nextest run --locked -p metis-protocol --test consensus --run-ignored=only --no-tests=fail -- --exact finalized_snapshot_interval
-cargo nextest run --locked -p metis-execution-stf --lib --run-ignored=only --no-tests=fail -- --exact snapshot::finalized_snapshot_normal
+bash tools/nextest.sh run --locked -p metis-protocol --test consensus --run-ignored=only --no-tests=fail -- --exact finalized_snapshot_interval
+bash tools/nextest.sh run --locked -p metis-execution-stf --lib --run-ignored=only --no-tests=fail -- --exact snapshot::finalized_snapshot_normal

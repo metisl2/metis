@@ -140,7 +140,7 @@ if [[ $mode != bridge-empty ]]; then
     node tools/run-go-tests.mjs ./sdk/bridgeclient TestArchivedEthereumRefund TestUnindexedWalletRefund | tee "$work/refund-state.log"
   fi
 fi
-cargo nextest run --locked -p metis-execution-stf --test normal --run-ignored=only --no-tests=fail -- --exact bridge_ranges
+bash tools/nextest.sh run --locked -p metis-execution-stf --test normal --run-ignored=only --no-tests=fail -- --exact bridge_ranges
 bash tools/da/replay-finalized.sh "$work" "$last" "$work/da-recovered" > "$work/da-recovered.json"
 cp "$work/$last.verified-publication.json" "$work/bridge-replay-publication.json"
 jq -e --slurpfile head "$work/head.json" --slurpfile accepted "$work/$last.accepted.json" '

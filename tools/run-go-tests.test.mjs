@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -186,9 +186,14 @@ esac
 `,
     { mode: 0o755 },
   );
+  mkdirSync(join(dir, "tools"));
+  for (const file of ["run-go-tests.mjs", "nextest.sh", "nextest.version"]) {
+    writeFileSync(join(dir, "tools", file), readFileSync(join(import.meta.dirname, file)));
+  }
   writeFileSync(
-    join(dir, "cargo"),
+    join(dir, "cargo-nextest"),
     `#!/bin/sh
+if test "$*" = "nextest --version"; then echo "cargo-nextest $(cat tools/nextest.version)"; exit; fi
 test "$*" = 'nextest run --locked -p metis-execution-stf --lib --no-tests=fail -- --exact queue::maximum_funded_prefix' || exit 2
 exit "$RUST_STATUS"
 `,
@@ -198,8 +203,8 @@ exit "$RUST_STATUS"
   const queue = parent + "/queue";
   const node = "TestFullOriginQueueAndMinBond";
   function check(child, code = 0, minima = [150, 100]) {
-    return spawnSync("bash", ["tools/replay/queue.sh"], {
-      cwd: join(import.meta.dirname, ".."),
+    return spawnSync("bash", [join(import.meta.dirname, "replay/queue.sh")], {
+      cwd: dir,
       env: {
         PATH: dir + ":" + process.env.PATH,
         RPC_EVENTS: [start, event("run", parent), ...child, event("pass", parent), end].join("\n"),

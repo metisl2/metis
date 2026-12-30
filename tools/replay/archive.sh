@@ -32,11 +32,11 @@ go run ./cmd/metis-node replay signed --network "$work" --records "$work" --data
 export METIS_REPLAY_HISTORY_DIR="$work"
 case "$archive" in
   gloas)
-    cargo nextest run --locked -p metis-protocol --test consensus --no-tests=fail -- --exact publication_history
-    cargo nextest run --locked -p metis-protocol --test consensus --no-tests=fail -- --exact replaceable_finality_evidence
+    bash tools/nextest.sh run --locked -p metis-protocol --test consensus --no-tests=fail -- --exact publication_history
+    bash tools/nextest.sh run --locked -p metis-protocol --test consensus --no-tests=fail -- --exact replaceable_finality_evidence
     node tools/run-go-tests.mjs ./l1source TestGloasCapture
     ;;
   distributed|funds)
-    cargo nextest run --locked -p metis-protocol --test consensus --run-ignored=only --no-tests=fail -- --exact "${archive}_history"
+    bash tools/nextest.sh run --locked -p metis-protocol --test consensus --run-ignored=only --no-tests=fail -- --exact "${archive}_history"
     ;;
 esac

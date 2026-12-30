@@ -31,4 +31,4 @@ jq -e --slurpfile head "$work/head.json" --slurpfile accepted "$work/maximum.acc
   .CommonHead==$head[0] and .TargetAcceptedID==$accepted[0].acceptedID and .VerifiedThrough==6 and .Gap==null
 ' "$work/recovered.json" >/dev/null
 node tools/da/pack-settlement-fixture.mjs "$work" maximum-recovery
-METIS_RECOVERY_SETTLEMENT="$PWD/$work" cargo nextest run --locked -p metis-execution-stf --test normal --no-tests=fail -- --exact maximum_recovery_settlement
+METIS_RECOVERY_SETTLEMENT="$PWD/$work" bash tools/nextest.sh run --locked -p metis-execution-stf --test normal --no-tests=fail -- --exact maximum_recovery_settlement

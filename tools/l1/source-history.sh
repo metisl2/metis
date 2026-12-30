@@ -16,6 +16,7 @@ if [[ -e "$destination" ]]; then
   fi
   destination=$destination.${work##*.}
 fi
+bash tools/nextest.sh --check
 go build -o "$work/metis-l1-fixture" ./tools/devnet/l1-history
 l1_history=("$work/metis-l1-fixture" --network "$l1/source" --l1-references "$l1/sources.json" --seed-source-anchor)
 
@@ -49,8 +50,8 @@ METIS_SOURCE_HISTORY="$out/1.history.json" METIS_ALTERNATE_HISTORY="$out/1.alter
   METIS_MIXED_HISTORY="$out" METIS_GENESIS_SOURCE_DIR="$out" METIS_L1_SOURCES="$l1/sources.json" \
   node tools/run-go-tests.mjs ./node TestMixedHistory
 go run ./cmd/metis-node replay signed --network "$out" --records "$out" --datadir "$work/replay" --through 5 --expected-head "$out/head.json"
-PATH="$PWD/.local/bin:$PATH" METIS_REPLAY_HISTORY_DIR="$out" \
-  cargo nextest run --locked -p metis-protocol --test consensus --no-tests=fail -- --exact publication_history
+METIS_REPLAY_HISTORY_DIR="$out" \
+  bash tools/nextest.sh run --locked -p metis-protocol --test consensus --no-tests=fail -- --exact publication_history
 # Publish only after both replays pass. rename fails if a populated directory
 # appeared at the requested name while the capture was running.
 node -e 'require("node:fs").renameSync(process.argv[1], process.argv[2])' "$out" "$destination"

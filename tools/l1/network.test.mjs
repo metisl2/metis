@@ -19,18 +19,60 @@ function fixture(t) {
   return work;
 }
 
-test("source capture runs publication_history with the repository's cargo-nextest", async (t) => {
+function nextestFixture(t) {
   const root = fixture(t);
+  mkdirSync(join(root, "tools"));
+  for (const file of ["tools/nextest.sh", "tools/nextest.version"]) {
+    writeFileSync(join(root, file), readFileSync(join(cwd, file)));
+  }
+  return root;
+}
+
+test("Bridge checks nextest before preparing a devnet and rejects an incorrect local pin", async (t) => {
+  const root = nextestFixture(t);
+  mkdirSync(join(root, "tools/da"));
+  const script = join(root, "tools/da/settlement-live.sh");
+  writeFileSync(script, readFileSync(join(cwd, "tools/da/settlement-live.sh")));
+  const options = { cwd, env: { PATH: "/usr/bin:/bin" } };
+  const bridge = () => invoke("bash", [script, "bridge"], options);
+  await assert.rejects(bridge(), /make bootstrap-nextest/);
+  const install = (dir, version) => {
+    mkdirSync(join(root, dir), { recursive: true });
+    writeFileSync(
+      join(root, dir, "cargo-nextest"),
+      `#!/bin/sh
+test "$*" = "nextest --version" || exit 2
+echo "cargo-nextest ${version} (test build)"
+`,
+      { mode: 0o700 },
+    );
+  };
+  const pin = readFileSync(join(root, "tools/nextest.version"), "utf8").trim();
+  install("bin", pin);
+  options.env.PATH = join(root, "bin") + ":" + options.env.PATH;
+  await invoke("bash", [join(root, "tools/nextest.sh"), "--check"], options);
+  install(".local/bin", pin + "-rc.1");
+  await assert.rejects(bridge(), /Expected cargo-nextest.*-rc\.1/);
+  assert.ok(!existsSync(join(root, "build")));
+});
+
+test("source capture runs publication_history with the repository's cargo-nextest", async (t) => {
+  const root = nextestFixture(t);
   const script = join(root, "tools/l1/source-history.sh");
   mkdirSync(join(root, "tools/l1"), { recursive: true });
   writeFileSync(script, readFileSync(join(cwd, "tools/l1/source-history.sh")));
   mkdirSync(join(root, ".local/bin"), { recursive: true });
   writeFileSync(
     join(root, ".local/bin/cargo-nextest"),
-    '#!/bin/sh\ntest -d "$METIS_REPLAY_HISTORY_DIR" || exit 1\necho "$*"\nexit "$REPLAY_CODE"\n',
+    `#!/bin/sh
+if test "$*" = "nextest --version"; then echo "cargo-nextest $(cat tools/nextest.version)"; exit; fi
+test -d "$METIS_REPLAY_HISTORY_DIR" || exit 1
+echo "$*"
+exit "$REPLAY_CODE"
+`,
     { mode: 0o700 },
   );
-  // Stub the live capture and dispatch Cargo subcommands through PATH.
+  // The capture commands must keep the caller’s minimal PATH.
   const capture = (code) =>
     invoke(
       "bash",
@@ -48,7 +90,6 @@ node() {
   [[ $PATH == /usr/bin:/bin ]] || return 1
   if [[ $1 == -e ]]; then echo publish; fi
 }
-cargo() { "cargo-$1" "$@"; }
 source "$0" .`,
         script,
       ],

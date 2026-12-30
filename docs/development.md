@@ -1,6 +1,6 @@
 # Build and Development Checks
 
-Run the commands on this page from the repository root. Install Git, Make, Go, rustup, Foundry, Node.js and pnpm. For `make check`, start Docker and install the AWS CLI (`aws`) for the local S3 fixtures. See the [Makefile](../Makefile) and [CI workflow](../.github/workflows/check.yml) for toolchain selection and CI steps.
+Run the commands on this page from the repository root. Install Git, Make, Go, rustup, Foundry, Node.js and pnpm. For `make check`, install jq for offline L1 capture, start Docker and install the AWS CLI (`aws`) for the local S3 fixtures. See the [Makefile](../Makefile) and [CI workflow](../.github/workflows/check.yml) for toolchain selection and CI steps.
 
 Run `go run ./cmd/metis-node --help` to list the standalone node, Genesis, replay, and maintenance commands. Run `go run ./cmd/metis-node run --help` for the standalone node startup options. The development member commands live under `go run ./tools/devnet/command --help`.
 
@@ -12,7 +12,7 @@ make bootstrap && make check
 
 Bootstrap needs network access to update Rust stable, including rustfmt and Clippy, install the latest golangci-lint with the current Go toolchain, and restore project dependencies from the lockfiles. The JavaScript and Devnet jobs select pnpm and Node.js from the root `package.json`. CI resolves the latest stable Go, Rust, and Foundry releases. The development DA audit tools use the latest stable Node.js. System contracts use Solidity 0.8.39, the Amsterdam EVM and the via-IR compiler pipeline. The default optimizer uses 200 runs. Both bridge dispatchers and the `DeployL1.s.sol` deployment script use one run.
 
-`make bootstrap` includes `make bootstrap-nextest`, which installs cargo-nextest 0.9.154 in `.local/bin`. The Replay and Settlement jobs use the same version for Rust replays. `make check-replay` and `bash tools/da/settlement-live.sh` find this directory automatically. [L1 capture](guides/genesis-and-l1.md) adds it only for the Rust command. For standalone replay scripts, run `export PATH="$PWD/.local/bin:$PATH"` from the repository root first.
+`make bootstrap` includes `make bootstrap-nextest`, which installs cargo-nextest 0.9.154 in `.local/bin`. The [nextest runner](../tools/nextest.sh) calls this binary directly for replay, settlement and [L1 capture](guides/genesis-and-l1.md). If the local installation is absent it uses the executable on `PATH`, as in CI. Both must report the [pinned version](../tools/nextest.version). Use `bash tools/nextest.sh --check` to verify the installation.
 
 Run `pnpm install --frozen-lockfile` from the repository root to restore dependencies. The TypeScript SDK, browser bridge, devnet integration tests, repository tools, and test vector scripts each declare their own dependencies and share the root lockfile.
 
@@ -33,7 +33,7 @@ Run `pnpm install --frozen-lockfile` from the repository root to restore depende
 | `make check-cli` | Build the four production commands and verify their command trees, help and argument validation |
 | `make check-docker` | Check release tag naming and build and test the Node, DA, and Executor container images locally with Docker and jq |
 | `make check-blob` | Build contracts and run the Go, Rust, and Solidity Blob checks |
-| `make check-replay` | Build contracts and run the Go and Rust Blob checks, cross-language claim proofs, six archive replays, interval Witness checks, and queue checks |
+| `make check-replay` | Build contracts and run the Go and Rust Blob checks, cross-language claim proofs, six archive replays, [offline L1 capture](plans/m4.md#embedded-l1-synchronization), interval Witness checks, and queue checks |
 | `make -k recovery-check` | Run the operator rotation, network isolation, and targeted Go race checks |
 
 ## Verification Strategy
@@ -95,7 +95,7 @@ Go checks `go.mod` and `go.sum` with `go mod tidy -diff` before building. The `m
 
 The Go job runs [six additional fixtures](../tools/go-fixtures.sh). Only `TestBidUpdateCapacity` gets `METIS_BID_PRESSURE=1`. The indexer fills a dedicated 32 MiB tmpfs. The S3 cases use a disposable Rustack bucket with local test credentials. Run `bash tools/executor/storage.sh` separately for the heavier incremental publication workload.
 
-The [Go test runner](../tools/run-go-tests.mjs) checks `go test -json -count=1` events for each named test and required subtest, including its parent. Use `--require-subtest=NAME` once per required child of a single parent. This keeps other children enabled and detects a missing case even if Go emits no skip event. A precompiled command runs through `go tool test2json` with the same checks. A skip, failure, missing run or pass, incomplete package result or nonzero exit fails the command. Each named Rust replay runs separately with `cargo nextest run --locked`, `--no-tests=fail` and `-- --exact NAME`. Ignored cases add `--run-ignored=only`. Ordinary workspace suites retain their normal test selection.
+The [Go test runner](../tools/run-go-tests.mjs) checks `go test -json -count=1` events for each named test and required subtest, including its parent. Use `--require-subtest=NAME` once per required child of a single parent. This keeps other children enabled and detects a missing case even if Go emits no skip event. A precompiled command runs through `go tool test2json` with the same checks. A skip, failure, missing run or pass, incomplete package result or nonzero exit fails the command. Each named Rust replay runs separately with `bash tools/nextest.sh run --locked`, `--no-tests=fail` and `-- --exact NAME`. Ignored cases add `--run-ignored=only`. Ordinary workspace suites retain their normal test selection.
 
 Reproduce the Solidity dependency installation from the checkout using the following commands.
 
@@ -255,7 +255,6 @@ go test -c -o build/expiry.test ./node
 To refresh the process archives, choose unused output directories and run each network separately. The distributed export fixes the end at H15. The funds run ends after both withdrawals and can vary in height. Record the actual heads and BlockIDs from the exports in [M4](plans/m4.md#acceptance-evidence). Run the independent replays on the packed files.
 
 ```sh
-export PATH="$PWD/.local/bin:$PATH"
 make devnet-fixture-build
 node integration/devnet/check.mjs --dir build/distributed
 bash tools/replay/pack.sh build/distributed/export spec/testvectors/distributed-history.tar.gz
