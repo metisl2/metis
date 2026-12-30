@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -378,6 +379,22 @@ func TestMeasureCodec(t *testing.T) {
 // Run separately with -covermode=count. Only open the saved carriers and
 // call the indexed receiver: source preparation would double-count work.
 func TestRecoveryWork(t *testing.T) {
+	for _, sample := range recoverySamples(t) {
+		if _, err := RecoverIndexedBatch(sample.Manifest, sample.blobs, sample.BlobVersionedHashes, v1Schedule); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+type recoverySample struct {
+	Prepared
+	blobs []kzg4844.Blob
+	base  string
+}
+
+func recoverySamples(t testing.TB) []recoverySample {
+	t.Helper()
+	var samples []recoverySample
 	dir := os.Getenv("OUTPUT")
 	files, err := filepath.Glob(filepath.Join(dir, "*-builder-*.json"))
 	if err != nil || len(files) == 0 {
@@ -408,10 +425,85 @@ func TestRecoveryWork(t *testing.T) {
 		if err := file.Close(); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := RecoverIndexedBatch(p.Manifest, blobs, p.BlobVersionedHashes, v1Schedule); err != nil {
-			t.Fatal(err)
+		samples = append(samples, recoverySample{p, blobs, strings.TrimSuffix(name, ".json")})
+	}
+	return samples
+}
+
+func BenchmarkIndexedRecovery(b *testing.B) {
+	benchmarkRecovery(b, RecoverIndexedBatch)
+}
+
+// Warm up once and check each canonical record against the opposite checkout's
+// signed source. Only the complete indexed receiver runs in the measured loop.
+func benchmarkRecovery(b *testing.B, recoverBatch func(BatchManifest, []kzg4844.Blob, []common.Hash, protocol.Schedule) ([]protocol.ReplayRecord, error)) {
+	samples := recoverySamples(b)
+	heights, blobs, encoded := 0, 0, uint64(0)
+	for _, sample := range samples {
+		got, err := recoverBatch(sample.Manifest, sample.blobs, sample.BlobVersionedHashes, v1Schedule)
+		if err != nil {
+			b.Fatal(err)
+		}
+		source, err := os.ReadFile(sample.base + ".signed")
+		if err != nil {
+			b.Fatal(err)
+		}
+		for _, record := range got {
+			if len(source) < 4 {
+				b.Fatal("short signed history", sample.base)
+			}
+			n := binary.LittleEndian.Uint32(source)
+			source = source[4:]
+			if uint64(n) > uint64(len(source)) {
+				b.Fatal("truncated record", sample.base)
+			}
+			signed, err := protocol.DecodeRecord(source[:n])
+			if err != nil {
+				b.Fatal(err)
+			}
+			source = source[n:]
+			inputs, err := signed.ReplayInputs()
+			if err != nil {
+				b.Fatal(err)
+			}
+			want, err := protocol.MarshalSSZ(&inputs)
+			if err != nil {
+				b.Fatal(err)
+			}
+			raw, err := protocol.MarshalSSZ(&record)
+			if err != nil || !bytes.Equal(want, raw) {
+				b.Fatal("changed replay", sample.base, record.Header.Height, err)
+			}
+		}
+		if len(source) != 0 {
+			b.Fatal("unconsumed signed records", sample.base)
+		}
+		heights += len(got)
+		blobs += len(sample.blobs)
+		encoded += sample.Manifest.EncodedLength
+	}
+	if heights != 95 || len(samples) != 8 {
+		b.Fatal("unexpected compressed Builder sample", len(samples), heights)
+	}
+	cpu := func() int64 {
+		var usage syscall.Rusage
+		if err := syscall.Getrusage(syscall.RUSAGE_SELF, &usage); err != nil {
+			b.Fatal(err)
+		}
+		return usage.Utime.Nano() + usage.Stime.Nano()
+	}
+	runtime.GC()
+	start := cpu()
+	for b.Loop() {
+		for _, sample := range samples {
+			if _, err := recoverBatch(sample.Manifest, sample.blobs, sample.BlobVersionedHashes, v1Schedule); err != nil {
+				b.Fatal(err)
+			}
 		}
 	}
+	b.ReportMetric(float64(cpu()-start)/1e6/float64(b.N), "cpu-ms/op")
+	b.ReportMetric(float64(blobs), "blobs/op")
+	b.ReportMetric(float64(encoded), "encoded-B/op")
 }
 
 // Count encoder entries across ten durable cursor reads within one H5 load.

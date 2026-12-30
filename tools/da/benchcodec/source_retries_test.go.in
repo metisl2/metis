@@ -1,0 +1,101 @@
+package dabuilder
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/rlp"
+
+	"github.com/metisl2/metis/da"
+	"github.com/metisl2/metis/internal/testarchive"
+	"github.com/metisl2/metis/protocol"
+)
+
+// Exercise the real source retry timer with no restart or encoder reset.
+// The driver checks append/seal counts in a separate coverage profile.
+func TestCollectionSourceRetries(t *testing.T) {
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	ext := t.TempDir()
+	testarchive.Extract(t, filepath.Join(os.Getenv("VECTORS"), "consensus-history.tar.gz"), ext)
+	entries := map[string][]byte{}
+	var parent protocol.Head
+	var el types.Header
+	for i := uint64(1); i <= 5; i++ {
+		raw, err := os.ReadFile(filepath.Join(ext, fmt.Sprintf("%d.ssz", i)))
+		check(err)
+		rec, err := protocol.DecodeRecord(raw)
+		check(err)
+		h := rec.Header
+		if i == 1 {
+			parent = rec.BuildContext().Parent
+		}
+		if protocol.CommitResult(h.Kind) == protocol.Normal {
+			enc, err := os.ReadFile(filepath.Join(ext, fmt.Sprintf("%d.header.rlp", i)))
+			check(err)
+			check(rlp.DecodeBytes(enc, &el))
+		}
+		if el.Hash() != h.ExecutionHash {
+			t.Fatal("EL", i)
+		}
+		root, err := protocol.HashTreeRoot(&h)
+		check(err)
+		head := protocol.Head{H: i, E: el.Number.Uint64(), Time: h.Time, BlockID: common.Hash(protocol.DeriveBlockID(protocol.HeaderRoot(root))), ConsensusRoot: h.ConsensusRoot, ExecutionHash: h.ExecutionHash, ExecutionRoot: el.Root}
+		entries[fmt.Sprintf("/committed/%d", i)], err = json.Marshal(struct {
+			Head            protocol.Head
+			Record          []byte
+			ExecutionHeader *types.Header
+		}{head, raw, &el})
+		check(err)
+	}
+	var requests [6]atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var h int
+		if _, err := fmt.Sscanf(r.URL.Path, "/committed/%d", &h); err != nil || h < 1 || h > 5 {
+			http.NotFound(w, r)
+			return
+		}
+		calls := requests[h].Add(1)
+		if h == 5 && calls <= 10 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		_, _ = w.Write(entries[r.URL.Path])
+	}))
+	defer srv.Close()
+	src := commitSource{url: srv.URL, schedule: v1Schedule}
+	a, err := da.OpenArchive(t.TempDir(), false)
+	check(err)
+	defer func() { _ = a.Close() }()
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	p, err := a.Collect(ctx, parent, da.SettlementTarget{}, v1Schedule, da.CollectionPolicy{Through: 5, MaxWait: time.Minute, Compress: true}, src.next)
+	check(err)
+	got, err := a.Blob(p.ID, 0)
+	check(err)
+	want, err := os.ReadFile(filepath.Join(os.Getenv("OUTPUT"), "consensus-builder-0.blobs"))
+	check(err)
+	for i, count := range []int32{1, 1, 1, 1, 11} {
+		if calls := requests[i+1].Load(); calls != count {
+			t.Fatalf("H%d: got %d requests, want %d", i+1, calls, count)
+		}
+	}
+	if p.Manifest.EndHeight != 5 || len(p.BlobVersionedHashes) != 1 || !bytes.Equal(got[:], want) {
+		t.Fatal("source retries changed the collected range or carrier")
+	}
+}

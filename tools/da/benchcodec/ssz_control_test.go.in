@@ -1,0 +1,124 @@
+// Measurement only. Load this file with the candidate and the original SSZ
+// carriers. No deployed reader negotiates or accepts two Codec 1 formats.
+package da
+
+import (
+	"bytes"
+	"encoding/binary"
+	"errors"
+	"testing"
+
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/crypto/kzg4844"
+
+	"github.com/metisl2/metis/protocol"
+)
+
+func BenchmarkSSZControl(b *testing.B) {
+	benchmarkRecovery(b, recoverSSZControl)
+}
+
+// Keep the original SSZ record extents and canonical round trip. Share one
+// set of obligations across dictionary, linkage and both incremental folds.
+func recoverSSZControl(m BatchManifest, blobs []kzg4844.Blob, hashes []common.Hash, schedule protocol.Schedule) ([]protocol.ReplayRecord, error) {
+	if (SettledManifests{m}).Check() != nil || len(blobs) != m.BlobCount() || m.VerifyBlobHashes(hashes) != nil {
+		return nil, errors.New("invalid indexed manifest")
+	}
+	if _, err := blobHashes(blobs, hashes); err != nil {
+		return nil, err
+	}
+	stream, err := Unpack(blobs, int(m.EncodedLength))
+	if err != nil {
+		return nil, err
+	}
+	if len(stream) <= emptyCarrierOverhead {
+		return nil, errors.New("short stream")
+	}
+	size := binary.LittleEndian.Uint32(stream)
+	if size == 0 || uint64(size) > uint64(len(stream)-emptyCarrierOverhead) {
+		return nil, errors.New("invalid segment extent")
+	}
+	end := segmentStreamExtentBytes + size
+	keys, err := decodeDictionary(stream[end:])
+	if err != nil {
+		return nil, err
+	}
+	version, err := schedule.RequireVersion(m.StartExecutionTime)
+	if err != nil {
+		return nil, err
+	}
+	derived := beginReplay(m.NetworkInstanceID, version, m.StartHeight, m.EndHeight, m.ParentBlockID, m.StartExecutionTime)
+	seen := make(map[protocol.Hash]bool)
+	var records []protocol.ReplayRecord
+	var previous replayLink
+	push := func(raw []byte) error {
+		var r protocol.ReplayRecord
+		if err := r.UnmarshalSSZ(raw); err != nil {
+			return err
+		}
+		c := r.BuildContext()
+		h := r.Header
+		active, err := schedule.RequireVersion(c.ExecutionTime)
+		if err != nil {
+			return err
+		}
+		if active != version || c.ProtocolVersion != version || c.Height != h.Height || c.NetworkInstanceID != h.NetworkInstanceID || c.Parent.BlockID != h.ParentID ||
+			h.Height != m.StartHeight+uint64(len(records)) || h.Height > m.EndHeight || h.NetworkInstanceID != m.NetworkInstanceID || h.ParentID != derived.LastBlockID || len(records) == 0 && c.ExecutionTime != m.StartExecutionTime {
+			return errors.New("inconsistent SSZ history")
+		}
+		if err := checkReplayTime(&r); err != nil {
+			return err
+		}
+		if err := checkCompactContext(&r, previous); err != nil {
+			return err
+		}
+		// Derive the Selection once here. Compare it and the BodyRoot
+		// to the locally derived canonical SSZ before using the wire bytes.
+		checked, auth, err := protocol.ReconstructReplay(h, r.ResultBody, r.OriginalInput)
+		if err != nil {
+			return err
+		}
+		if a, ok := checked.Auction(); ok {
+			if err := checkDecision(&a, h); err != nil {
+				return err
+			}
+		}
+		canonical, err := protocol.MarshalSSZ(&checked)
+		if err != nil || !bytes.Equal(raw, canonical) {
+			return errors.New("noncanonical or inconsistent SSZ")
+		}
+		if err := keys.checkRecord(&r, auth.Reveals(), seen, schedule.Rules(version).Enrollment); err != nil {
+			return err
+		}
+		previous, err = nextLink(&r, auth.BlockID())
+		if err != nil {
+			return err
+		}
+		hash, err := protocol.ReplayRecordHash(h.Height, raw)
+		if err != nil {
+			return err
+		}
+		derived.AuthListCommitment, err = auth.Append(derived.AuthListCommitment)
+		if err != nil {
+			return err
+		}
+		derived.ReplayCommitment = appendReplayHash(derived.ReplayCommitment, hash)
+		derived.LastBlockID = auth.BlockID()
+		derived.EndExecutionTime = c.ExecutionTime
+		records = append(records, r)
+		return nil
+	}
+	err = visitSegments(stream[segmentStreamExtentBytes:end], MaxBatchBytes-segmentStreamExtentBytes-len(stream[end:]), func(body []byte, count uint32) error {
+		return visitSegmentRecords(body, count, push)
+	})
+	if err != nil {
+		return nil, err
+	}
+	if len(seen) != len(keys) || uint64(len(records)) != m.EndHeight-m.StartHeight+1 {
+		return nil, errors.New("incomplete SSZ control")
+	}
+	if err := m.CheckReplayCommitments(derived); err != nil {
+		return nil, err
+	}
+	return records, nil
+}

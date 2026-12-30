@@ -21,9 +21,10 @@ def compile_tests(root, dest):
     dest.mkdir(parents=True, exist_ok=False)
     go = root / "da/measurement_test.go"
     rust = root / "crates/da-blob/tests/measurement.rs"
+    retries = root / "internal/dabuilder/source_retries_test.go"
     created = []
     try:
-        for path in (go, rust):
+        for path in (go, rust, retries):
             with path.open("xb") as f:
                 created.append(path)
                 f.write((HERE / (path.name + ".in")).read_bytes())
@@ -31,6 +32,8 @@ def compile_tests(root, dest):
                        cwd=root, check=True)
         subprocess.run(["go", "test", "-c", "-covermode=count", "-coverpkg=./protocol,./da",
                         "-o", dest / "counts.test", "./da"], cwd=root, check=True)
+        subprocess.run(["go", "test", "-c", "-covermode=count", "-coverpkg=./da",
+                        "-o", dest / "retries.test", "./internal/dabuilder"], cwd=root, check=True)
         messages = subprocess.check_output([
             "cargo", "test", "--release", "--locked", "-p", "metis-da-blob",
             "--test", "measurement", "--no-run", "--message-format=json",
@@ -52,12 +55,13 @@ for language, binary, args in [
     ("rust", "rust", ["--exact", "measure_codec"]),
     ("counts", "counts", ["-test.run=^TestRecoveryWork$", "-test.v"]),
     ("idle", "counts", ["-test.run=^TestCollectionCursorReads$", "-test.v"]),
+    ("retries", "retries", ["-test.run=^TestCollectionSourceRetries$", "-test.v"]),
     ("compression", "go", ["-test.run=^TestRecompression$", "-test.count=6", "-test.v"]),
 ]:
     for label, root in [("old", old), ("new", new)]:
         dest = output / label
-        profile = dest / ("idle.out" if language == "idle" else "calls.out")
-        flags = [f"-test.coverprofile={profile}"] if binary == "counts" else []
+        profile = dest / ("calls.out" if language == "counts" else f"{language}.out")
+        flags = [f"-test.coverprofile={profile}"] if binary in ("counts", "retries") else []
         with (dest / (language + ".log")).open("w") as log:
             subprocess.run(["/usr/bin/time", "-l" if sys.platform == "darwin" else "-v",
                             dest / (binary + ".test"), *args, *flags],
@@ -65,7 +69,7 @@ for language, binary, args in [
                            env=dict(os.environ, OUTPUT=str(dest), VECTORS=str(vectors)))
         if language == "go":
             shutil.copy(dest / "go-5.csv", dest / "measure.csv")
-        if language == "idle":
+        if language in ("idle", "retries"):
             source = (root / "da/segments.go").read_text().splitlines()
             for method, expected in [("append", 5), ("seal", 1)]:
                 (line,) = [i + 2 for i, s in enumerate(source)
@@ -73,7 +77,7 @@ for language, binary, args in [
                 (count,) = [int(s.split()[-1]) for s in profile.read_text().splitlines()
                             if f"/da/segments.go:{line}." in s.split()[0]]
                 assert count == expected, (label, method, count)
-                print(label, method, count)
+                print(label, language, method, count)
 
 
 # Only the signed inputs and the opposite partition are needed here. Neither
