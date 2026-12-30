@@ -471,7 +471,34 @@ Read [the measurements](plans/m5.md#compact-record-measurements) and [per-Batch 
 
 In the CSV, `segments` lists `count:codec:q:e` in order. `tx` counts six-position sends rounded up per Batch. `groups` counts occupied 127-byte groups and `tail` sums unused payload bytes. Times are in nanoseconds. Go `bytes` and `allocs` include archive reads for the Builder. `heapInUse` samples the heap after construction and reads. Check `go.log` and `rust.log` for peak process resident memory. Inspect `calls.out` against the corresponding checkout’s source lines. Both `idle.out` and `retries.out` require five appends and one seal. The first reads the durable H4 cursor ten times in one H5 load. The second drives the Builder's HTTP retry loop. The local server receives one request per height through H4, returns ten consecutive HTTP 503 responses for H5 and succeeds on request eleven. Each test compares the entire Blob to uninterrupted collection.
 
-For the [three-way recovery control](plans/m5.md#go-recovery-control), set `baseline_rev=06b5270d64fc17aa8db2979ed951f532c64080ba` and `candidate_rev=working-tree` in the paired run above. Then run `python3 tools/da/benchcodec/recovery.py "$baseline" "$candidate" "$pair/run"`. It uses Go test overlays. Each measurement checks the recovered SSZ against the opposite build's signed input before timing. Compare five single-pass samples of wall time, process CPU time, allocated bytes, encoded bytes and Blob counts on the same host. The SSZ control is only compiled by this measurement.
+For the [three-way recovery control](plans/m5.md#go-recovery-control), use a checkout containing all three commits below. The first two build the original SSZ and compact carriers. The third supplies the test driver and the two optimized readers. The compact carrier revision predates `checkCompactContext`, which the optimized SSZ reader needs.
+
+```sh
+set -eu
+mkdir -p build
+control=$(mktemp -d "$PWD/build/recovery.XXXXXXXX")
+baseline="$control/ssz"
+candidate="$control/compact"
+reader="$control/reader"
+mkdir "$baseline" "$candidate" "$reader" "$control/old" "$control/new"
+git archive 06b5270d64fc17aa8db2979ed951f532c64080ba | tar -xf - -C "$baseline"
+git archive 4176ac7959d51d7331bbc8678fa272698f21bbec | tar -xf - -C "$candidate"
+git archive 8bcc3ed4d2a38f9aeb1f2ea86b1ccf45b11af0f9 | tar -xf - -C "$reader"
+for tree in "$baseline" "$candidate"; do
+  cp "$reader/tools/da/benchcodec/measurement_test.go.in" "$tree/da/measurement_test.go"
+done
+measure_codec_inputs() {
+  VECTORS="$baseline/spec/testvectors" OUTPUT="$control/$2" \
+    go -C "$1" test -count=1 ./da -run "^$3$"
+}
+measure_codec_inputs "$baseline" old TestMeasureCodec
+measure_codec_inputs "$candidate" new TestMeasureCodec
+measure_codec_inputs "$baseline" new TestSourceFolds
+measure_codec_inputs "$candidate" old TestSourceFolds
+python3 "$reader/tools/da/benchcodec/recovery.py" "$baseline" "$reader" "$control"
+```
+
+Each build exports the signed source for the other build's batch boundaries. The Go overlays in `recovery.py` verify canonical SSZ against those signed inputs before timing. Compare the medians of five single-pass samples for wall time, process CPU time, allocated bytes, encoded bytes and Blob counts. The optimized SSZ reader is only compiled for this control.
 
 Compare grouped, interleaved and concurrent requests for the three witness parts with the same benchmark on the original and updated archive. Copy only the test driver into the original source tree. Each iteration reopens the archive before timing. `replay-pins/op` counts logical references read from the store. The OS file cache can remain warm.
 
