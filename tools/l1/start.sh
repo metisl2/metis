@@ -20,13 +20,16 @@ wait_beacon() {
 }
 wait_geth_enode() {
   # Beacon genesis can be ready while Geth is still initializing its datadir.
-  local enode deadline=$((SECONDS + 120))
-  while (( SECONDS < deadline )); do
-    if enode=$("${compose[@]}" exec -T el0 timeout 5 geth attach --exec admin.nodeInfo.enode /geth/geth.ipc 2>/dev/null |
+  local enode remaining limit deadline=$((SECONDS + 120))
+  while (( (remaining = deadline - SECONDS) > 0 )); do
+    limit=$((remaining < 5 ? remaining : 5))
+    if enode=$("${compose[@]}" exec -T el0 timeout "$limit" geth attach --exec admin.nodeInfo.enode /geth/geth.ipc 2>/dev/null |
         jq -er 'select(startswith("enode://") and contains("@"))' 2>/dev/null); then
+      (( SECONDS < deadline )) || break
       echo "$enode"
       return
     fi
+    (( SECONDS < deadline )) || break
     sleep 1
   done
   echo "Geth enode unavailable on el0 at /geth/geth.ipc after 120s" >&2

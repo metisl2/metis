@@ -145,7 +145,9 @@ docker() {
   esac
 }
 curl() { return 0; }
-sleep() { SECONDS=$((SECONDS+60)); }
+sleep() {
+  if [[ $mode == late ]]; then SECONDS=$((deadline-1)); else SECONDS=$((SECONDS+60)); fi
+}
 mock_compose() {
   case "$*" in
     "config --format json") echo '{"name":"dual"}' ;;
@@ -153,7 +155,11 @@ mock_compose() {
     "port bn0 3500") echo '127.0.0.1:3500' ;;
     "ps -q "*) echo "$3" ;;
     "exec -T el0 "*geth*geth.ipc)
-      if [[ $mode == timeout || ! -e $work/tried ]]; then touch "$work/tried"; return 1; fi
+      if [[ $mode == timeout || ! -e $work/$mode ]]; then touch "$work/$mode"; return 1; fi
+      if [[ $mode == late ]]; then
+        echo "$5" >"$work/limit"
+        while (( SECONDS < deadline )); do /bin/sleep 0.02; done
+      fi
       echo '"enode://ready@127.0.0.1:30303"' ;;
     "up -d el1 bn1") echo "$EL_PEER"; exit 0 ;;
     *) return 33 ;;
@@ -168,6 +174,8 @@ source tools/l1/start.sh || exit 1`,
     );
   assert.equal((await start("delayed")).stdout.trim(), "enode://ready@10.0.0.1:30303");
   await assert.rejects(start("timeout"), /Geth enode unavailable/);
+  await assert.rejects(start("late"), /Geth enode unavailable/);
+  assert.equal(readFileSync(join(work, "limit"), "utf8").trim(), "1");
 });
 
 test("reorg evidence waits only for the matching Gloas block to finish execution", async () => {
@@ -182,28 +190,43 @@ test("reorg evidence waits only for the matching Gloas block to finish execution
       },
     },
   });
-  const capture = (first, next = block(false)) =>
+  const capture = (first, next = block(false), mode = "normal") =>
     invoke(
       "bash",
       [
         "-euc",
         `first=$1
 next=$2
+mode=$3
 SECONDS=0
 curl() {
   [[ \${!#} == local/eth/v2/beacon/blocks/116 ]] || exit 1
-  if (( SECONDS < 60 )); then echo "$first"; else echo "$next"; fi
+  if (( SECONDS < 60 )); then echo "$first"; return; fi
+  if [[ $mode == late ]]; then
+    echo "max-time=$3" >&2
+    while (( SECONDS < deadline )); do /bin/sleep 0.02; done
+  fi
+  echo "$next"
 }
-sleep() { SECONDS=$((SECONDS+60)); }
+sleep() {
+  if [[ $mode == late ]]; then SECONDS=$((deadline-1)); else SECONDS=$((SECONDS+60)); fi
+}
 source tools/da/reorg-block.sh local 116 0xaa`,
         "check",
         JSON.stringify(first),
         JSON.stringify(next),
+        mode,
       ],
       { cwd, timeout: 5000 },
     );
   assert.deepEqual(JSON.parse((await capture(block(true))).stdout), block(false));
   await assert.rejects(capture(block(true), block(true)), /still optimistic at slot 116/);
+  await assert.rejects(capture(block(true), block(false), "late"), (error) => {
+    assert.match(error.stderr, /max-time=1\n/);
+    assert.match(error.stderr, /after 120s/);
+    assert.equal(error.stdout, "");
+    return true;
+  });
   await assert.rejects(capture(block(true, "0xbb")), /Unexpected Gloas block/);
   await assert.rejects(capture(block(true), block(false, "0xbb")), /Unexpected Gloas block/);
   await assert.rejects(capture(block(false, "0xaa", "117")), /Unexpected Gloas block/);
