@@ -149,7 +149,7 @@ peer_route del bn1
 # Lighthouse must dial Prysm again after the partition. Restart both
 # transports with the same identities and databases. Preserve RPC ports
 # for the running observer and keep the ELs isolated.
-"${compose[@]}" stop validator
+"${compose[@]}" stop prysm-validator
 "${compose[@]}" -f - up -d --force-recreate --no-deps bn0 <<YAML
 services:
   bn0:
@@ -168,7 +168,7 @@ until curl -fs --max-time 5 "$bn0/eth/v1/node/syncing" | jq -e '.data | .is_sync
   leftanchor > "$work/reorg-head.json" && jq -e '.accepted.H=="0"' "$work/reorg-head.json" >/dev/null; do
   ((SECONDS < deadline)); sleep 2
 done
-"${compose[@]}" start validator
+"${compose[@]}" start prysm-validator
 observe winning
 wait_online winning '.Accepted==null and .Safe==null and .Finalized==null'
 jq -e '.Accepted==null and .VerifiedReplay==null and .Finalized==null' "$work/winning.labels.json" >/dev/null

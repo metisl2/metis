@@ -68,11 +68,11 @@ if [[ ! -s "$work/validator-keys.json" ]]; then
   mkdir "$work/prysm-keys" "$work/lighthouse-keys"
   cp "${files[@]:0:left}" "$work/prysm-keys/"
   cp "${files[@]:left}" "$work/lighthouse-keys/"
-  "${compose[@]}" run --rm --no-deps validator accounts import --accept-terms-of-use \
+  "${compose[@]}" run --rm --no-deps prysm-validator accounts import --accept-terms-of-use \
     --wallet-dir=/work/wallet --wallet-password-file=/work/wallet-password.txt \
     --keys-dir=/work/prysm-keys --account-password-file=/work/network/validators/keystores/password.txt >"$work/prysm-import.log" 2>&1 ||
     { echo "Prysm import failed. See $work/prysm-import.log" >&2; exit 1; }
-  "${compose[@]}" run --rm --no-deps validator-right account validator import \
+  "${compose[@]}" run --rm --no-deps lighthouse-validator account validator import \
     --datadir=/validator-data --directory=/work/lighthouse-keys \
     --password-file=/work/network/validators/keystores/password.txt --reuse-password >"$work/lighthouse-import.log" 2>&1 ||
     { echo "Lighthouse import failed. See $work/lighthouse-import.log" >&2; exit 1; }
@@ -126,6 +126,6 @@ if [[ -s "$work/beacon-resume.json" ]]; then
   # A subsequent unclean restart must rediscover the current common head.
   mv "$work/beacon-resume.json" "$work/beacon-revalidated.json"
 fi
-"${compose[@]}" up -d validator validator-right
+"${compose[@]}" up -d prysm-validator lighthouse-validator
 jq -n --arg bn0 "$bn0" --arg bn1 "$bn1" --arg el0 "$el0" --arg el1 "$el1" \
   '$ARGS.named' > "$work/sources.json"

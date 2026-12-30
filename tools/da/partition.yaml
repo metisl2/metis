@@ -4,7 +4,7 @@ services:
   bn0:
     command: ["--datadir=/beacon", "--execution-endpoint=http://el0:8551", "--p2p-local-ip=0.0.0.0", "--min-sync-peers=0"]
     networks: [left, peers]
-  validator:
+  prysm-validator:
     networks: [left]
   el1:
     networks:
@@ -14,7 +14,7 @@ services:
     networks:
       right: {gw_priority: 1}
       peers: {}
-  validator-right:
+  lighthouse-validator:
     networks: [right]
 networks:
   left: {}
