@@ -539,6 +539,19 @@ Check `receipts/` for calldata, position hashes, logs, post-call bitmaps and typ
 
 `transactions.csv` retains failures and orphaned calls. In `reorg` only the last registration remains canonical. With 16 activations at N=133, 193 and 255, compare the second and third `reorg` receipts. The same signed transaction must change from continuation to registration plus publication after the rewind and stay within its 400,000 gas limit. `missing` measures a failed compact transaction separately. `summary.csv` reports successful canonical execution and Blob Gas separately, counting calldata zero bytes and grouping execution by method. For each matched transaction the calldata difference must equal 32 times the proof node difference. Check 60 paired successes and both event formats independently. Compare normalized extents, ordered hashes and the shared 224 Manifest bytes. Each side must use its own root and ID. Run `bash tools/da/benchmark-coverage.sh` for reverse-order publication, repeats and 64-Batch settlement. Reproduce the older old/flat source substitution experiment using that entire checkout at `85ea9050`. The recovery benchmark uses its own historical snapshots. Compare with [M5 measurements and limitations](plans/m5.md#fixed-six-blob-publication).
 
+To reproduce the [M5 report comparison](plans/m5.md#fixed-six-blob-publication), set `RUN` to the absolute evidence directory above. From the repository root use Python 3.10 or later with assertions enabled. Both `cmp` commands should finish silently.
+
+```sh
+legacy=$(mktemp -d)
+for input in A C batches receipts; do
+  ln -s "$RUN/$input" "$legacy/$input"
+done
+git show 06b5270d:tools/da/benchcoverage/publication/summarize.py > "$legacy/summarize.py"
+(cd "$legacy" && python3 summarize.py)
+cmp "$legacy/summary.csv" "$RUN/summary.csv"
+cmp "$legacy/transactions.csv" "$RUN/transactions.csv"
+```
+
 ### Recovery and finality benchmarks
 
 Run `bash tools/da/benchmark-recovery.sh` with Go, Node.js and the two revisions listed in [M5](plans/m5.md#recovery-cpu-and-io) available locally. The driver alternates the old and current binaries over the same ordered Blob data. Each process writes one file under `samples/`, such as `old-1.coverage.txt` or `current-5.archive.txt`. Each file must end in `PASS` and report all five sizes exactly once for its path and iteration count. Set `RUN` to the printed directory. To recheck the five rounds, run `node tools/da/benchrecovery/summarize.mjs "$RUN" 5 5000 3 | cmp - "$RUN/summary.tsv"`. Expect two rows per size, with median CPU times and per-operation GET counts and bytes for archive reads. The flat-list archive retrieves one extra 320-byte Manifest.

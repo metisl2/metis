@@ -71,6 +71,8 @@ test("the final Compact call binds the group proof, status and bit 255", () => {
   assert.equal(bitmap, (1n << 256n) - 1n);
   assert.equal(metrics.nodes, 3);
   assert.equal(metrics.bytes, 228);
+  assert.equal(metrics.registrationDataGas, 0);
+  assert.equal(metrics.publicationDataGas, 256);
   row.Bitmap = "7" + "f".repeat(63);
   assert.throws(check, /bitmap at 42/);
   row.Bitmap = "f".repeat(64);
@@ -86,6 +88,29 @@ test("the final Compact call binds the group proof, status and bit 255", () => {
   assert.throws(check, /blobGasUsed/);
   row.Receipt.blobGasUsed = "0x80000";
   row.Proof.reverse();
+  assert.throws(check, assert.AssertionError);
+});
+
+test("legacy registration charges the dynamic ABI header and both extent words", () => {
+  const { abi, full } = publications.find((row) => row.total === 193);
+  const row = inclusion(193, 0, full, "3f", true);
+  const [registration, publication] = row.Receipt.logs;
+  registration.topics[0] = "0xfd1c057f9153ed68fab30ea866c76b2fe3cbb3530a232982f8de0410a9c5f845";
+  registration.data = "0x" + word(32) + word(256) + abi.slice(2);
+  publication.topics[0] = "0x903aabc8d743e961babce11cc62a667d04baa0c6b443455b53efa09b88a70227";
+  publication.data = "0x" + word(0) + word(6);
+  const check = () =>
+    checkReceipt(row, {
+      scheme: "A",
+      scenario: "normal",
+      ordered: hashes.slice(0, 193),
+      index: 0,
+      prior: 0n,
+    });
+  const { metrics } = check();
+  assert.equal(metrics.registrationDataGas, 2560);
+  assert.equal(metrics.publicationDataGas, 512);
+  registration.data = abi;
   assert.throws(check, assert.AssertionError);
 });
 
@@ -112,6 +137,8 @@ test("reorg charges only the canonical registration and checks the frozen contin
   assert.equal(totals.txs, 1);
   assert.equal(totals.total, 131072);
   assert.equal(totals.blob, 786432);
+  assert.equal(totals.registrationDataGas, 2048);
+  assert.equal(totals.publicationDataGas, 256);
   const registration = items[2].Receipt.logs[0];
   items[2].Receipt.logs[0] = items[0].Receipt.logs[0];
   assert.throws(report, /transactionHash/);
@@ -138,6 +165,7 @@ test("a failed Compact call remains in the details with no successful costs", ()
   row.Receipt.logs = [];
   const { totals, details } = costs([row], "C", "missing", hashes.slice(0, 193));
   assert.equal(details[0][3], "failedCompact");
+  assert.deepEqual(details[0].slice(-2), [0, 0]);
   assert.ok(Object.values(totals).every((n) => n === 0));
   for (const key of ["BatchID", "Root"]) {
     const changed = { ...row };

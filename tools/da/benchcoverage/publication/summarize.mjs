@@ -10,6 +10,7 @@ const sizes = [
   1, 2, 5, 6, 7, 8, 11, 12, 13, 18, 19, 24, 25, 65, 78, 79, 128, 129, 133, 193, 248, 249, 255, 256,
 ];
 const gasPerBlob = 131072;
+const gasPerLogDataByte = 8;
 const groupSize = 6;
 const hashPattern = /^0x[0-9a-f]{64}$/;
 const addressPattern = /^0x[0-9a-f]{40}$/;
@@ -183,19 +184,23 @@ function checkEvents(row, scheme, data, register, missing) {
     assert.equal(log.removed, false, "removed log");
     assert.equal(log.address, row.Registry);
     assert.deepEqual(log.topics, [topic, row.BatchID]);
-    assert.deepEqual(bytes(log.data), expected);
+    const payload = bytes(log.data);
+    assert.deepEqual(payload, expected);
+    return payload.length * gasPerLogDataByte;
   }
   assert.equal(logs.length, missing ? 0 : register ? 2 : 1);
-  if (missing) return;
+  const gas = { registrationDataGas: 0, publicationDataGas: 0 };
+  if (missing) return gas;
   if (register) {
     const manifest = data.subarray(4, 260);
     const event = legacy ? Buffer.concat([word(32), word(256), manifest]) : manifest;
-    check(logs[0], signatures[scheme].register, event);
+    gas.registrationDataGas = check(logs[0], signatures[scheme].register, event);
   }
   const extent = legacy
     ? Buffer.concat([word(row.Offset), word(row.Count)])
     : word(row.Offset / groupSize);
-  check(logs.at(-1), signatures[scheme].publish, extent);
+  gas.publicationDataGas = check(logs.at(-1), signatures[scheme].publish, extent);
+  return gas;
 }
 
 function schedule(scenario, n) {
@@ -280,7 +285,7 @@ export function checkReceipt(row, { scheme, scenario, ordered, index, prior }) {
   assert.equal(receipt.status, missing ? "0x0" : "0x1");
   assert.match(receipt.transactionHash, hashPattern, "transactionHash");
   assert.match(receipt.blockHash, hashPattern, "blockHash");
-  checkEvents(row, scheme, data, register, missing);
+  const eventGas = checkEvents(row, scheme, data, register, missing);
   const bitmap = missing ? prior : prior | (((1n << BigInt(count)) - 1n) << BigInt(start));
   assert.match(row.Bitmap, /^(?:0|[1-9a-f][0-9a-f]{0,63})$/);
   assert.equal(
@@ -303,8 +308,7 @@ export function checkReceipt(row, { scheme, scenario, ordered, index, prior }) {
     nonzeros: data.length - row.ZeroBytes,
     nodes: row.Proof?.length ?? 0,
     blob,
-    registrationDataGas: register ? 8 * (scheme === "A" ? 320 : 256) : 0,
-    publicationDataGas: missing ? 0 : 8 * (scheme === "A" ? 64 : 32),
+    ...eventGas,
   };
   return { bitmap, gas, method, metrics };
 }
