@@ -99,6 +99,8 @@ After a rollback, `--next` preserves the deadline of a collection that follows a
 
 ### Recover a stopped Builder
 
+Check `GET /committed/{H}?form=header` on the Builder source. A 404 means the node has yet to install H. A 503 on the signed read can clear as the source catches up. For 410, keep the Prepared directory and switch to an Archive retaining the original signed record at the reported H if no usable frozen task covers it.
+
 Check the logged height, BatchID and range against the settlement target, authenticated Accepted anchor and jointly installed history. Keep the archive and its custody records intact.
 
 - For a signer mismatch, correct the committed source and restart. The refused record never advances the durable prefix. A previously accepted prefix keeps its deadline. If an earlier binary already persisted an invalid witness and writable reopen fails, preserve the store and restore a known-good archive with the same obligations before retrying.

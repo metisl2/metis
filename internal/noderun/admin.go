@@ -208,14 +208,29 @@ func (s *service) committed(w http.ResponseWriter, r *http.Request) {
 			header, err = s.node.InstalledResultHeader(height)
 			resultHeader = &header
 		} else {
-			record, err = s.node.Records().InstalledRecord(height)
+			record, err = records.InstalledRecord(height)
 		}
 		el = s.node.GetHeaderByHash(head.ExecutionHash)
 		if el == nil {
 			err = storage.ErrInstalledHeaderUnavailable
 		}
 	}
+	// A proof import may still receive signatures. Only the persisted
+	// retirement cursor establishes permanent absence.
+	retired := false
+	if errors.Is(err, storage.ErrSignedRecordUnavailable) {
+		progress, readErr := s.node.History().SignatureProgress()
+		if readErr != nil {
+			err = readErr
+		} else {
+			retired = height <= progress.Through
+		}
+	}
 	s.mu.Unlock()
+	if retired {
+		http.Error(w, "signed record retired", http.StatusGone)
+		return
+	}
 	if errors.Is(err, storage.ErrInstalledHeaderUnavailable) || errors.Is(err, storage.ErrSignedRecordUnavailable) {
 		http.Error(w, err.Error(), http.StatusServiceUnavailable)
 		return

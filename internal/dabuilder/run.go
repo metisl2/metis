@@ -39,6 +39,9 @@ func (s commitSource) readCommit(ctx context.Context, height uint64, headerOnly 
 		u += "?form=header"
 	}
 	b, err := prepared.ReadObject(ctx, u, 2*protocol.MaxRecordBytes)
+	if errors.Is(err, prepared.ErrHistoryGone) {
+		return protocol.Head{}, nil, fmt.Errorf("signed record at H%d: %w, use an Archive", height, err)
+	}
 	if err != nil {
 		return protocol.Head{}, nil, err
 	}

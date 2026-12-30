@@ -1,4 +1,9 @@
 {
+  "source": {
+    "path": "/committed/{H}",
+    "installedHeader": "?form=header",
+    "status": {"404": "future height", "503": "temporarily unavailable", "410": "signed material durably retired"}
+  },
   "method": "GET",
   "path": "/batches/selected",
   "query": {"cursor": "URL-escaped JSON"},

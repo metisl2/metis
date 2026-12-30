@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -97,13 +98,7 @@ func TestCommittedWaitsForUnsignedHistory(t *testing.T) {
 	}
 
 	s := service{liveChain: nChain}
-	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/committed/1", nil)
-	req.SetPathValue("height", "1")
-	w := httptest.NewRecorder()
-	s.committed(w, req)
-	if w.Code != http.StatusServiceUnavailable {
-		t.Fatalf("missing native witness returned %d: %s", w.Code, w.Body)
-	}
+	checkCommittedSource(t, &s, http.StatusServiceUnavailable)
 	if _, err := n.History().VerifyInstalledRecord(1, raw); err != nil {
 		t.Fatal("cannot authenticate an independent complete archive record", err)
 	}
@@ -248,4 +243,30 @@ func readLocalStatus(t *testing.T, s *service) localStatus {
 		t.Fatal(err)
 	}
 	return got
+}
+
+func checkCommittedSource(t *testing.T, s *service, signed int) {
+	t.Helper()
+	for path, want := range map[string]int{
+		"/committed/1": signed, "/committed/1?form=header": http.StatusOK, "/committed/99": http.StatusNotFound,
+	} {
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, path, nil)
+		w := httptest.NewRecorder()
+		req.SetPathValue("height", strings.TrimPrefix(req.URL.Path, "/committed/"))
+		s.committed(w, req)
+		if w.Code != want {
+			t.Fatalf("%s returned %d, want %d: %s", path, w.Code, want, w.Body)
+		}
+		if want == http.StatusOK {
+			var response struct {
+				Head         protocol.Head
+				ResultHeader protocol.ResultHeader
+				Record       []byte
+			}
+			expected, err := s.node.Records().InstalledHeadAt(1)
+			if err != nil || json.Unmarshal(w.Body.Bytes(), &response) != nil || response.Head != expected || response.ResultHeader.Height != 1 || len(response.Record) != 0 {
+				t.Fatalf("wrong installed header %v %v", response.Head, err)
+			}
+		}
+	}
 }

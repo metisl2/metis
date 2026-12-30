@@ -418,6 +418,7 @@ func TestFinalizedArchiveMaintenance(t *testing.T) {
 	if _, err := s.node.Records().InstalledRecord(p.Through); !errors.Is(err, storage.ErrSignedRecordUnavailable) {
 		t.Fatal("last sidecar still available", err)
 	}
+	checkCommittedSource(t, s, http.StatusGone)
 	if err := recoveryarchive.ReleasePrepared(ctx, s.image, s.node, prepared, route, mounts, first, 1); err != nil {
 		t.Fatal("release completed Submitter duty", err)
 	}
