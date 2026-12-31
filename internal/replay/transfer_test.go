@@ -5,6 +5,7 @@ package replay
 import (
 	"bytes"
 	"errors"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -150,6 +151,47 @@ func TestReplayConflictTransfer(t *testing.T) {
 			}
 			t.Logf("reopened installed CL holds %d bytes", len(saved))
 		})
+	}
+}
+
+func TestReplayRegistrationRequiresSync(t *testing.T) {
+	// A socket cannot be opened as a file even by a privileged test
+	// process. Fail the sync walk inside the copied CL before the rename.
+	t.Chdir(t.TempDir())
+	dir, err := os.MkdirTemp(".", storage.ReplayGenerationPrefix)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cl := filepath.Join(dir, "genesis", "cl")
+	if err := os.MkdirAll(cl, 0700); err != nil {
+		t.Fatal(err)
+	}
+	blocked := filepath.Join(cl, "unreadable")
+	listener, err := new(net.ListenConfig).Listen(t.Context(), "unix", blocked)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := replayWorkspace{dir: dir, target: "genesis"}
+	failed := w.register()
+	if err := listener.Close(); err != nil {
+		t.Fatal(err)
+	}
+	var fileErr *os.PathError
+	if !errors.As(failed, &fileErr) || filepath.Base(fileErr.Path) != "unreadable" {
+		t.Fatal("did not sync nested contents", failed)
+	}
+	if _, err := os.Lstat(storage.ReplayStagingDir); !errors.Is(err, os.ErrNotExist) || w.dir != dir || w.generation != "" {
+		t.Fatal("registered an incomplete copy", err)
+	}
+	if err := os.WriteFile(blocked, []byte("complete"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.register(); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(filepath.Join(storage.ReplayStagingDir, "genesis", "cl", "unreadable"))
+	if err != nil || string(raw) != "complete" || w.generation != dir || w.dir != storage.ReplayStagingDir {
+		t.Fatal("missing registered copy", err)
 	}
 }
 

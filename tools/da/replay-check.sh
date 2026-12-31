@@ -15,7 +15,7 @@ node tools/run-go-tests.mjs ./internal/replay -race TestSignedResumeHistory \
 node tools/run-go-tests.mjs ./internal/replay -race TestReplayWorkspaceRetainsHalt \
   --require-subtest={fresh,installed}
 node tools/run-go-tests.mjs ./internal/replay -race TestFinalizedConflictBeforeBlobRetrieval \
-  TestPendingConflictReadRetry TestFreshConflictWriteFailure TestReplayWorkspaceRequiresClosedGeneration
+  TestPendingConflictReadRetry TestFreshConflictWriteFailure TestReplayWorkspaceRequiresClosedGeneration TestReplayRegistrationRequiresSync
 node tools/run-go-tests.mjs ./storage -race TestConflictEvidencePages
 node tools/run-go-tests.mjs ./storage -race TestCanonicalHistoryStorage --require-subtest={native,accepted}
 

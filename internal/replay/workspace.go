@@ -75,10 +75,7 @@ func (w *replayWorkspace) open(ctx context.Context, dir string, image *genesis.I
 	if err != nil {
 		return err
 	}
-	// Register only a complete copy, before any operation can authenticate a
-	// conflict. A crash leaves one known CL to inspect under the same lock.
-	w.generation = w.dir
-	if err := w.move(storage.ReplayStagingDir); err != nil {
+	if err := w.register(); err != nil {
 		return err
 	}
 	w.node, err = metisnode.OpenNodeContext(ctx, w.dir, image)
@@ -91,6 +88,17 @@ func (w *replayWorkspace) open(ctx context.Context, dir string, image *genesis.I
 		return errors.Join(consensus.ErrSafetyHalt, err)
 	}
 	return nil
+}
+
+// Make the entire copy durable before registering it. After the rename
+// and parent directory sync, recovery can rely on the staged CL even if
+// the process stops before opening the node.
+func (w *replayWorkspace) register() error {
+	if err := syncReplayWorkspace(w.dir); err != nil {
+		return fmt.Errorf("sync replay workspace before registration: %w", err)
+	}
+	w.generation = w.dir
+	return w.move(storage.ReplayStagingDir)
 }
 
 func lockDestination(dir string) (*flock.Flock, error) {
