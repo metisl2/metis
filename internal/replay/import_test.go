@@ -17,6 +17,7 @@ import (
 	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/jsonfile"
 	"github.com/metisl2/metis/internal/publication"
+	"github.com/metisl2/metis/internal/testarchive"
 	metisnode "github.com/metisl2/metis/node"
 	"github.com/metisl2/metis/protocol"
 	"github.com/metisl2/metis/snapshot"
@@ -191,3 +192,42 @@ func testSnapshotFinalizedIdentity(t *testing.T, img *genesis.Image, run string)
 }
 
 var v1Schedule, _ = protocol.NewSchedule(protocol.ProtocolV1, 0, nil)
+
+func TestFinalizedConflictBeforeBlobRetrieval(t *testing.T) {
+	ctx := t.Context()
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	dir := t.TempDir()
+	testarchive.Extract(t, "../noderun/testdata/settlement-conflict.tar.gz", dir)
+	img, err := genesis.BuildApproved(filepath.Join(dir, "source"), "../../contracts/out")
+	check(err)
+	history, dst := filepath.Join(dir, "history"), t.TempDir()
+	before, err := Signed(ctx, img, dst, history, history, 5, false, nil)
+	check(err)
+	evidence := filepath.Join(dir, "publication-evidence-next")
+	index, err := jsonfile.Read[publication.Index](filepath.Join(evidence, "publications.json"))
+	check(err)
+	groups, err := publication.VerifyFinalized(ctx, img, filepath.Join(dir, "route.json"), evidence, 5, index.AcceptedID, publication.ExactEndpoint)
+	check(err)
+	if len(groups) != 2 || groups[1].Accepted.BlockAnchor != before.BlockAnchor() {
+		t.Fatal("matching H5 required")
+	}
+	// No DA cursor or Blob source exists. H3 already contradicts the live prefix.
+	var out bytes.Buffer
+	err = Finalized(ctx, &out, img, dst, history, "", true, groups, BlobSources{})
+	if !errors.Is(err, consensus.ErrSafetyHalt) {
+		t.Errorf("missing H3 halt: %v", err)
+	}
+	n, err := metisnode.OpenNode(dst, img)
+	check(err)
+	defer n.Close()
+	h3, err := n.Records().InstalledHeadAt(3)
+	check(err)
+	if h3.ConsensusRoot == groups[0].Accepted.ConsensusRoot || !n.Halted() || n.Head() != before {
+		t.Fatal("lost the H3 conflict or replaced H5")
+	}
+}

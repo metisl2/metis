@@ -106,6 +106,41 @@ func testFinalizedPreparedReuse(t *testing.T, approved bool) {
 		t.Fatal("skipped first authenticated interval")
 	}
 	if !approved {
+		t.Run("unverified progress", func(t *testing.T) {
+			for _, test := range []struct {
+				name   string
+				target []publication.Settlement
+			}{{"lower target", pubs[:1]}, {"stale checkpoint", pubs}} {
+				t.Run(test.name, func(t *testing.T) {
+					if len(test.target) == len(pubs) {
+						data, err := json.Marshal(struct {
+							AcceptedID common.Hash
+							Head       protocol.Head
+						}{common.Hash{1}, want})
+						if err != nil {
+							t.Fatal(err)
+						}
+						if err := os.WriteFile(filepath.Join(original, "genesis", "da-replay-checkpoint.json"), data, 0600); err != nil {
+							t.Fatal(err)
+						}
+					}
+					var out bytes.Buffer
+					err := replay.Finalized(ctx, &out, image, original, history, "", true, test.target, replay.BlobSources{})
+					if err == nil {
+						t.Fatal("accepted invalid resume")
+					}
+					var r struct {
+						VerifiedThrough uint64
+						Gap             json.RawMessage
+					}
+					if out.Len() != 0 {
+						if err := json.Unmarshal(out.Bytes(), &r); err != nil || r.VerifiedThrough != 0 || len(r.Gap) == 0 {
+							t.Fatal("reported unverified prefix", out.String(), err)
+						}
+					}
+				})
+			}
+		})
 		if err := replay.Finalized(ctx, &report, image, dst, native, "", false, pubs, blobs); err == nil || !bytes.Contains(report.Bytes(), []byte("SIGNATURE_AUTH_PENDING")) {
 			t.Fatal("expected native signature requirement", report.String(), err)
 		}

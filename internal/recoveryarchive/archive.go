@@ -46,8 +46,11 @@ func Verify(ctx context.Context, image *genesis.Image, route, root string, targe
 	}
 	// Compare every authenticated L1 record, independently of the
 	// availability of the mount's DA objects.
-	if err := live.CheckRecoveryEndpoints(settlements); err != nil {
+	if _, err := live.CheckRecoveryEndpoints(settlements); err != nil {
 		return empty, err
+	}
+	if target.Head.H > live.History().Head().H {
+		return empty, errors.New("archive target is not installed")
 	}
 	dir, err := os.MkdirTemp("", "metis-archive-recovery-*")
 	if err != nil {

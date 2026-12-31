@@ -131,41 +131,44 @@ func (n *History) checkRecoveredPrefix(ctx context.Context, e *publication.Evide
 	return recoveredPrefix{}, errors.New("missing complete recovered interval")
 }
 
-// CheckRecoveryEndpoints compares the entire verified publication prefix with
-// the live view. A later matching endpoint cannot cancel an earlier conflict.
+// CheckRecoveryEndpoints authenticates the full prefix and compares every
+// already installed endpoint before any Blob or cursor lookup. A later matching endpoint cannot cancel an earlier conflict.
 // Only the failing interval needs a serialized recheck.
-func (n *Node) CheckRecoveryEndpoints(groups []publication.Settlement) error {
+func (n *Node) CheckRecoveryEndpoints(groups []publication.Settlement) (*publication.Evidence, error) {
 	proof, err := publication.Prefix(n.image, groups)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	view := n.History()
 	route := proof.Route()
 	if facts := view.settlement.facts(); facts != nil && facts.Instance != route.Instance {
-		return errors.New("archive settlement route differs from node")
+		return nil, errors.New("archive settlement route differs from node")
 	}
 	if trust, ok := view.StateCheckpointTrust(); ok && trust.Route != route.AcceptedRoute {
-		return errors.New("archive differs from checkpoint deployment")
+		return nil, errors.New("archive differs from checkpoint deployment")
 	}
 	base, _ := view.SnapshotHead()
 	for _, s := range groups {
+		if s.Accepted.H > view.head.H {
+			break
+		}
 		original, err := view.ConflictingCheckpointID(s.Accepted.H, s.AcceptedID)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if original != nil {
-			return n.confirmEndpoint(s, proof)
+			return nil, n.confirmEndpoint(s, proof)
 		}
 		if s.Accepted.H < base.H {
 			continue
 		}
 		if _, match, err := view.MatchAnchor(s.Accepted.StateAnchor); err != nil || match == AnchorUnavailable {
-			return errors.Join(err, fmt.Errorf("archive height H%d unavailable locally", s.Accepted.H))
+			return nil, errors.Join(err, fmt.Errorf("archive height H%d unavailable locally", s.Accepted.H))
 		} else if match == AnchorMismatch {
-			return n.confirmEndpoint(s, proof)
+			return nil, n.confirmEndpoint(s, proof)
 		}
 	}
-	return nil
+	return proof, nil
 }
 
 func (n *Node) confirmEndpoint(s publication.Settlement, proof *publication.Evidence) error {
