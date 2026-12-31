@@ -329,6 +329,24 @@ fn replay_history(steps: &[(&str, u8, u8, u64, u64)], source: bool, case: Networ
     let version = ProtocolVersion::V1.rules().unwrap().auth_version.0;
     let mut published = initial.value_root(&authority, version).unwrap();
     assert_eq!(published.as_slice(), bytes(&anchor["ValueRoot"]));
+    let input = bytes(&anchor["Value"]);
+    assert_eq!(input.len(), 252);
+    let value = metis_protocol::l1::AnchorValue::from_ssz_bytes(&input).unwrap();
+    assert_eq!(tree_hash::TreeHash::tree_hash_root(&value).0, published);
+    let proof = bytes(&anchor["Proof"]);
+    let verify = |proof: &[u8]| {
+        metis_protocol::native::verify_published(
+            metis_protocol::NetworkInstanceID(Hash(network.as_slice().try_into().unwrap())),
+            tree.root(),
+            published,
+            proof,
+        )
+    };
+    verify(&proof).unwrap();
+    assert!(verify(&proof[..proof.len() - 1]).is_err());
+    let mut extra = proof;
+    extra.push(0);
+    assert!(verify(&extra).is_err());
     let successor = source.then(|| {
         metis_protocol::l1::successor(
             &authority,

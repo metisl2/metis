@@ -2,7 +2,7 @@
 #[cfg(feature = "kzg")]
 use super::{BLOB_BYTES, unpack_blob};
 use super::{CAPACITY, decode_segment};
-use alloy_primitives::{B256, aliases::U96, keccak256};
+use alloy_primitives::{B256, Bytes, aliases::U96, keccak256};
 use alloy_sol_types::SolValue;
 use anyhow::{Result, anyhow, ensure};
 use metis_protocol::{
@@ -48,6 +48,30 @@ impl std::error::Error for BatchBudgetError {}
 
 /// Batch-local canonical public keys indexed by their network-scoped KeyIDs.
 pub type PublicKeyDictionary<'a> = BTreeMap<[u8; 32], (u16, &'a [u8])>;
+
+/// Private input to one DA proof. No opening is carried by the Blob.
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "PascalCase", deny_unknown_fields)]
+pub struct PublishedOpening {
+    pub parent_published_anchor_root: B256,
+    pub proof: Bytes,
+}
+
+impl PublishedOpening {
+    pub fn verify(&self, network: B256, parent: [u8; 32]) -> Result<()> {
+        ensure!(
+            self.parent_published_anchor_root != B256::ZERO,
+            "missing parent Published root"
+        );
+        metis_protocol::native::verify_published(
+            metis_protocol::NetworkInstanceID(Hash(network.0)),
+            parent,
+            self.parent_published_anchor_root.0,
+            &self.proof,
+        )
+        .map_err(anyhow::Error::msg)
+    }
+}
 
 /// Semantic fields retained by replay, JSON archives and statement checks.
 /// Only the Solidity ABI and BatchID use the packed words below.

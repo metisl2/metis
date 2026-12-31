@@ -292,6 +292,35 @@ func (n *View) installedExecutionHeader(head protocol.Head) (*types.Header, []by
 	return h, raw, err
 }
 
+// PublishedOpening binds the one private Batch input to its exact installed parent.
+func (n *View) PublishedOpening(ctx context.Context, parent protocol.Head) (genesis.PublishedOpening, error) {
+	var zero genesis.PublishedOpening
+	if err := ctx.Err(); err != nil {
+		return zero, err
+	}
+	publication, err := n.InstalledPublication(parent.H)
+	if err != nil {
+		return zero, err
+	}
+	if publication == nil || publication.Head != parent {
+		return zero, errors.New("unmatched Published opening parent")
+	}
+	native, err := n.backend.NativeAtHead(parent)
+	if err != nil {
+		return zero, err
+	}
+	frontier, err := n.sourceFrontier(ctx, parent, native)
+	if err != nil {
+		return zero, err
+	}
+	network := n.image.NetworkInstanceID()
+	tree, err := state.OpenFrontier(protocol.NetworkInstanceID(network), state.ConsensusStateRoot(parent.ConsensusRoot), frontier)
+	if err != nil {
+		return zero, err
+	}
+	return genesis.PublishedProof(&tree, network, publication.AnchorRoot)
+}
+
 // sourceFrontier opens the published L1 source leaf under the height's
 // consensus root. A stored state opens it only if this node stored it so;
 // otherwise the ledger replay rebuilds the tree.
