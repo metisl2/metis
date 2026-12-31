@@ -17,7 +17,7 @@ import (
 	"github.com/ethereum/go-ethereum/rpc"
 
 	"github.com/metisl2/metis/internal/jsonfile"
-	"github.com/metisl2/metis/internal/l1sync"
+	"github.com/metisl2/metis/internal/publication"
 	"github.com/metisl2/metis/internal/testarchive"
 	"github.com/metisl2/metis/internal/testgenesis"
 	metisnode "github.com/metisl2/metis/node"
@@ -51,7 +51,7 @@ func TestRecoveredSettlementRPC(t *testing.T) {
 			t.Fatalf("recovered joint commit at %d differs: %+v, %v", h, got, err)
 		}
 	}
-	opened, err := jsonfile.Read[l1sync.SettlementPublication](filepath.Join(dir, "next.verified-publication.json"))
+	opened, err := jsonfile.Read[publication.Settlement](filepath.Join(dir, "next.verified-publication.json"))
 	if err != nil {
 		t.Fatal(err)
 	}

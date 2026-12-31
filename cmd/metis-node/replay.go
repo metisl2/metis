@@ -13,7 +13,7 @@ import (
 	"github.com/metisl2/metis/internal/cli"
 	"github.com/metisl2/metis/internal/dastore"
 	"github.com/metisl2/metis/internal/jsonfile"
-	"github.com/metisl2/metis/internal/l1sync"
+	"github.com/metisl2/metis/internal/publication"
 	"github.com/metisl2/metis/internal/replay"
 	"github.com/metisl2/metis/l1source"
 	"github.com/metisl2/metis/protocol"
@@ -54,7 +54,7 @@ func finalizedReplayCommand() *cobra.Command {
 		if err != nil {
 			return err
 		}
-		batches, err := l1sync.VerifyPublications(cmd.Context(), image, *route, *evidence, *through, id)
+		batches, err := publication.VerifyFinalized(cmd.Context(), image, *route, *evidence, *through, id, publication.ExactEndpoint)
 		if err != nil {
 			return err
 		}

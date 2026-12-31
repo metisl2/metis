@@ -10,7 +10,7 @@ import (
 
 	"github.com/metisl2/metis/da"
 	"github.com/metisl2/metis/genesis"
-	"github.com/metisl2/metis/internal/l1sync"
+	"github.com/metisl2/metis/internal/publication"
 	"github.com/metisl2/metis/internal/testarchive"
 	"github.com/metisl2/metis/node"
 	"github.com/metisl2/metis/protocol"
@@ -110,7 +110,7 @@ func TestFinalizedExportSelection(t *testing.T) {
 		return m
 	}
 	var records [][]byte
-	var prefix []l1sync.SettlementPublication
+	var prefix []publication.Settlement
 	var split da.SettledManifests
 	for _, name := range []string{"1.ssz", "2.ssz"} {
 		raw, err := os.ReadFile(filepath.Join(dir, name))
@@ -126,9 +126,9 @@ func TestFinalizedExportSelection(t *testing.T) {
 			t.Fatal(err)
 		}
 		m := batch(raw)
-		var settlement l1sync.SettlementPublication
+		var settlement publication.Settlement
 		settlement.Accepted.StateAnchor = head.Anchor(box)
-		settlement.Batches = []l1sync.BatchPublication{{Manifest: m}}
+		settlement.Batches = []publication.Batch{{Manifest: m}}
 		prefix = append(prefix, settlement)
 		records = append(records, raw)
 		split = append(split, m)

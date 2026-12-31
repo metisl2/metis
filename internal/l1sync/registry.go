@@ -8,9 +8,10 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/metisl2/metis/internal/publication"
+
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/ethclient"
-	"github.com/ethereum/go-ethereum/rpc"
 
 	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/jsonfile"
@@ -23,29 +24,10 @@ type registryEvidence struct {
 	Registry checkpoint.RegistryOpening
 }
 
-// Use the version stored when this checkpoint was registered. Neither the
-// initial Registry version nor the current implementation selects old rules.
-func (r route) verifyRegistration(root, id common.Hash, proof checkpoint.RegistryOpening, reg checkpoint.Registration) (checkpoint.Anchor, error) {
-	version, err := r.CheckpointVersion(root, id, proof)
-	if err != nil || version == 0 {
-		return checkpoint.Anchor{}, errors.Join(err, errors.New("missing authenticated HistoryRegistry registration"))
-	}
-	return r.Anchor(reg, id, version, r.rules)
-}
-
-func registryProof(ctx context.Context, client *rpc.Client, hash common.Hash, r checkpoint.RegistryRoute, key common.Hash) (checkpoint.RegistryOpening, error) {
-	var p checkpoint.RegistryOpening
-	at := rpc.BlockNumberOrHashWithHash(hash, true)
-	err := l1source.Request(ctx, func(ctx context.Context) error {
-		return client.CallContext(ctx, &p.Proxy, "eth_getProof", r.Registry, []common.Hash{key}, at)
-	})
-	return p, err
-}
-
 // CollectRegistry opens the registry proxy and registration at one authenticated execution state.
 // A mined transaction alone never completes this operation.
 func CollectRegistry(parent context.Context, path, dir string, image *genesis.Image, id common.Hash, wait time.Duration) error {
-	r, err := readRoute(path, image)
+	r, err := publication.ReadRoute(path, image)
 	if err != nil {
 		return err
 	}
@@ -94,7 +76,7 @@ func (f FinalizedAccepted) Image() *genesis.Image               { return f.image
 // a wallet submission, an installed L2 tip or a task status.
 func NativeAccepted(path, dir string, image *genesis.Image, id, cp common.Hash) (FinalizedAccepted, error) {
 	var empty FinalizedAccepted
-	r, err := readRoute(path, image)
+	r, err := publication.ReadRoute(path, image)
 	if err != nil {
 		return empty, err
 	}
@@ -102,20 +84,20 @@ func NativeAccepted(path, dir string, image *genesis.Image, id, cp common.Hash) 
 	if err != nil {
 		return empty, err
 	}
-	_, target, err := index.verify(image.SourceAuthority(), r)
+	_, target, err := index.VerifyTarget(image.SourceAuthority(), r)
 	if err != nil {
 		return empty, err
 	}
 	return FinalizedAccepted{image, target}, nil
 }
 
-func readNativeOpening(dir string, id, cp common.Hash) (publicationIndex, error) {
-	var empty publicationIndex
+func readNativeOpening(dir string, id, cp common.Hash) (publication.Index, error) {
+	var empty publication.Index
 	reg, err := jsonfile.Read[registryEvidence](filepath.Join(dir, cp.Hex()+".registry.json"))
 	if err != nil {
 		return empty, err
 	}
-	index := publicationIndex{Finality: reg.Finality, Registry: reg.Registry, AcceptedID: id, RegisteredID: cp}
+	index := publication.Index{Finality: reg.Finality, Registry: reg.Registry, AcceptedID: id, RegisteredID: cp}
 	index.Registration, err = jsonfile.Read[checkpoint.Registration](filepath.Join(dir, cp.Hex()+".registration.json"))
 	if err != nil {
 		return empty, err
@@ -127,8 +109,8 @@ func readNativeOpening(dir string, id, cp common.Hash) (publicationIndex, error)
 	return index, nil
 }
 
-func collectRegistration(ctx context.Context, el *ethclient.Client, r route, a l1source.Anchor, evidence l1source.Evidence, id common.Hash, dest string) (bool, error) {
-	p, err := registryProof(ctx, el.Client(), a.Execution, r.RegistryRoute, checkpoint.RegistrationSlot(id))
+func collectRegistration(ctx context.Context, el *ethclient.Client, r publication.Route, a l1source.Anchor, evidence l1source.Evidence, id common.Hash, dest string) (bool, error) {
+	p, err := publication.RegistryProof(ctx, el.Client(), a.Execution, r.RegistryRoute, checkpoint.RegistrationSlot(id))
 	if err != nil {
 		return false, err
 	}

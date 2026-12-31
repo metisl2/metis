@@ -22,7 +22,7 @@ import (
 	"github.com/metisl2/metis/da"
 	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/jsonfile"
-	"github.com/metisl2/metis/internal/l1sync"
+	"github.com/metisl2/metis/internal/publication"
 	"github.com/metisl2/metis/internal/replay"
 	"github.com/metisl2/metis/l1source"
 	"github.com/metisl2/metis/node"
@@ -71,7 +71,7 @@ func TestFinalizedPreparedReuse(t *testing.T) {
 	frozen := freezeSignedRanges(t, signed, image, store, owner)
 	check(signed.Close())
 
-	pubs, err := l1sync.VerifyPublications(ctx, image, route, evidence, want.H, target.AcceptedID)
+	pubs, err := publication.VerifyFinalized(ctx, image, route, evidence, want.H, target.AcceptedID, publication.ExactEndpoint)
 	check(err)
 	if len(pubs) != len(frozen) {
 		t.Fatal("expected two authenticated intervals")
@@ -180,7 +180,7 @@ func freezeSignedRanges(t *testing.T, signed *node.Node, image *genesis.Image, d
 	return frozen
 }
 
-func publicationBlobs(t *testing.T, image *genesis.Image, fixture string, pubs []l1sync.SettlementPublication, frozen []frozenRange) replay.BlobSources {
+func publicationBlobs(t *testing.T, image *genesis.Image, fixture string, pubs []publication.Settlement, frozen []frozenRange) replay.BlobSources {
 	t.Helper()
 	responses := map[string][]hexutil.Bytes{}
 	authority := image.SourceAuthority()

@@ -13,9 +13,8 @@ import (
 
 	"github.com/metisl2/metis/da"
 	"github.com/metisl2/metis/genesis"
-	"github.com/metisl2/metis/internal/jsonfile"
-	"github.com/metisl2/metis/internal/l1sync"
 	"github.com/metisl2/metis/internal/prepared"
+	"github.com/metisl2/metis/internal/publication"
 	"github.com/metisl2/metis/internal/settlementview"
 	metisnode "github.com/metisl2/metis/node"
 	"github.com/metisl2/metis/protocol"
@@ -238,28 +237,23 @@ func (opts ExportOptions) target(ctx context.Context, img *genesis.Image, histor
 		}
 		return prepared.Target(view), nil
 	}
-	prefix, err := l1sync.VerifyPublications(ctx, img, route, opts.L1Evidence, manifests.Last().EndHeight, opts.AcceptedID)
+	prefix, err := publication.VerifyFinalized(ctx, img, route, opts.L1Evidence, manifests.Last().EndHeight, opts.AcceptedID, publication.ExactEndpoint)
 	if err != nil {
 		return target, err
 	}
 	if err := matchFinalizedExport(history, prefix, manifests); err != nil {
 		return target, err
 	}
-	pinned, err := jsonfile.Read[settlementview.Identity](route)
+	proof, err := prefix[len(prefix)-1].FinalizedEvidence()
 	if err != nil {
 		return target, err
 	}
-	if err = pinned.ValidateSettlement(img); err != nil {
-		return target, err
-	}
-	if err = prefix[len(prefix)-1].Accepted.CheckID(pinned.AcceptedRoute, opts.AcceptedID); err != nil {
-		return target, err
-	}
+	pinned := proof.Route()
 	authority := img.SourceAuthority()
 	return da.SettlementTarget{ChainID: authority.Chain.ChainID.String(), GenesisHash: authority.Genesis, Address: pinned.Address, Instance: pinned.Instance}, nil
 }
 
-func matchFinalizedExport(history *metisnode.History, prefix []l1sync.SettlementPublication, manifests da.SettledManifests) error {
+func matchFinalizedExport(history *metisnode.History, prefix []publication.Settlement, manifests da.SettledManifests) error {
 	// A local export may join several Accepted intervals. Check the exact
 	// published partition and every included endpoint, including its Outbox.
 	first, i := manifests.First().StartHeight, 0

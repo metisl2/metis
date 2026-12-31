@@ -11,7 +11,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/libp2p/go-libp2p/core/peer"
 
-	"github.com/metisl2/metis/internal/l1sync"
+	"github.com/metisl2/metis/internal/publication"
 	"github.com/metisl2/metis/l1source"
 	"github.com/metisl2/metis/node"
 )
@@ -77,7 +77,7 @@ func CheckObserver(dir string, requested *Config) (*ConfigReport, error) {
 		}
 	}
 	if o.retention.SettlementRoute != "" {
-		if err := l1sync.ValidateRoute(o.retention.SettlementRoute, o.Image); err != nil {
+		if _, err := publication.ReadRoute(o.retention.SettlementRoute, o.Image); err != nil {
 			return nil, err
 		}
 	}

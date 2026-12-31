@@ -150,6 +150,13 @@
       "effect": "Append unused hashes only. Multiple approved programs may coexist for the same version pair. Require a verified production formula and adapter. Disabling permanently blocks future acceptance under that hash, preserving history. A separate schedule append stores only the next prefix. Before a Registry upgrade approve the required programs, reconcile Guest and Registry rules and preserve old registrations, rules, programs and tasks."
     }
   },
+  "historicalRecovery": {
+    "selection": ["deploymentIdentity", "AcceptedID", "ProofConfigHash", "scheduledProtocolVersion", "DACodecVersion", "approvedHistoryRules"],
+    "bindings": ["finalizedRegistryOpening", "acceptedStorageOpening", "executionAncestors", "transactions", "receipts", "orderedManifests", "orderedBlobVersionedHashes", "postAnchorWithOutbox"],
+    "permissions": ["unsignedReplay", "signingReconciliation"],
+    "scope": "Decide per interval using local release approvals. Safe is disposable only. Codec 1 requires native UPDATE History for every program.",
+    "default": "Require native signed records without an approved program"
+  },
   "blobRecovery": {
     "archiveLookup": "BatchID and Batch position",
     "beaconLookup": "slot derived from the authenticated execution timestamp and index in the authenticated block's concatenated transaction Blob hash lists",

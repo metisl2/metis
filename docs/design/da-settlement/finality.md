@@ -132,6 +132,22 @@ Merge verified intervals by increasing start H while the next start minus one is
 
 Full and compact repeats can refer to a registration below the scan floor. Resolve the preimage by BatchID from BatchRegistered, including for wrapper calls. Recompute the metadata commitment and ID before matching coverage. Treat a valid g before registration as a lookup hint only. Once N is known require g < ceil(N/6). A nonzero bitmap containing complete groups can support Compact. Partial groups and bits beyond N leave the candidate pending without advancing the prefix. A successful search for that BatchID through a fixed target can retire an unresolved lookup. For both forward and repair scans, halve the query width on an explicit block range or result size limit. Preserve the start, lookup and fixed repair target. Advance only through a successful page. A failed single block still requires failover or backoff. Keep known partial Manifests. A new publication can trigger another lookup. Gaps and persistent lag behind Local trigger bounded forward sweeps over all registrations, alternating the preferred EL even on a fixed target. A full sweep retires missing registrations only through its fixed target. Hints observed above that target remain pending. A registration queues a fresh proof. An empty window grants no coverage.
 
+Recovery authenticates each AcceptedID with the historical ProofConfigHash
+in its own record. The deployment identity, approved History rules, scheduled
+protocol version and codec select an independently reviewed program. Disabling
+new submissions does not revoke historical verification. A later release has
+no authority over an earlier interval. Approval to replay without signature
+sidecars and approval to reconcile a signing journal are separate decisions.
+Neither supplies the native History Witness required by a Codec 1 UPDATE.
+
+The publication verifier keeps the authenticated endpoint and ordered Batch
+inputs private. Changing any exposed Manifest, Blob hash or location invalidates
+the result. A Safe verification is provisional and cannot issue a durable proof.
+Finalized evidence retains the route, checkpoint openings, execution ancestry,
+receipts, transactions and range events. Stored pages are shared by content
+and reauthenticated as untrusted input when reopened. Local release decisions
+are never deserialized. The production release table starts empty.
+
 Log omissions may understate progress. Only independent recovery verifies that the posted bytes decode to the declared history and are retrievable.
 
 ### 13.2 Independent official DA replay

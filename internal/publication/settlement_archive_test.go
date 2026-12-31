@@ -1,4 +1,4 @@
-package l1sync
+package publication
 
 import (
 	"bytes"

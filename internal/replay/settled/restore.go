@@ -15,7 +15,7 @@ import (
 	"github.com/metisl2/metis/da"
 	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/jsonfile"
-	"github.com/metisl2/metis/internal/l1sync"
+	"github.com/metisl2/metis/internal/publication"
 	"github.com/metisl2/metis/l1source"
 	metisnode "github.com/metisl2/metis/node"
 	"github.com/metisl2/metis/protocol"
@@ -60,14 +60,14 @@ type Conflict struct {
 func (c *Conflict) Error() string { return c.Reason }
 
 // BlobReader fetches one position in a caller-authenticated publication.
-type BlobReader func(l1sync.BatchPublication, int) (da.MatchedBlob, error)
+type BlobReader func(publication.Batch, int) (da.MatchedBlob, error)
 
 // Restore replays the settlement's Batches in order and then compares
 // the installed head and Outbox with its Accepted endpoint. Only the end of
 // the last Batch has an Accepted record. The Batches before it are bound by
 // their own Manifests in replayBatch, and by the endpoint comparison through
 // the chain of parent BlockIDs that leads to it.
-func Restore(ctx context.Context, image *genesis.Image, n *metisnode.Node, history string, settlement l1sync.SettlementPublication, read BlobReader) (protocol.Head, *Gap) {
+func Restore(ctx context.Context, image *genesis.Image, n *metisnode.Node, history string, settlement publication.Settlement, read BlobReader) (protocol.Head, *Gap) {
 	if len(settlement.Batches) == 0 {
 		return protocol.Head{}, &Gap{settlement.Accepted.H, common.Hash{}, nil, errors.New("settlement names no Batch")}
 	}
@@ -113,7 +113,7 @@ func Restore(ctx context.Context, image *genesis.Image, n *metisnode.Node, histo
 // commitment, and the installed head at its last height must be the block the
 // Manifest registered. This is everything a Batch inside a settlement can be
 // checked against; the caller compares the settlement's endpoint with Accepted.
-func replayBatch(ctx context.Context, image *genesis.Image, n *metisnode.Node, history string, batch l1sync.BatchPublication, read BlobReader) *Gap {
+func replayBatch(ctx context.Context, image *genesis.Image, n *metisnode.Node, history string, batch publication.Batch, read BlobReader) *Gap {
 	m := batch.Manifest
 	bad := func(height uint64, blobIndex *int, cause error) *Gap {
 		return &Gap{height, batch.BatchID, blobIndex, cause}
@@ -195,7 +195,7 @@ func Apply(ctx context.Context, n *metisnode.Node, history string, height uint64
 
 // Endpoint compares the installed head and Outbox at the
 // settlement's last height with its Accepted record.
-func Endpoint(n *metisnode.Node, settlement l1sync.SettlementPublication) (protocol.Head, error) {
+func Endpoint(n *metisnode.Node, settlement publication.Settlement) (protocol.Head, error) {
 	head, match, err := n.History().MatchAnchor(settlement.Accepted.StateAnchor)
 	const reason = "replayed endpoint differs from Accepted"
 	if err == nil && match == metisnode.AnchorMismatch {

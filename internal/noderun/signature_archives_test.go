@@ -28,7 +28,7 @@ import (
 	"github.com/metisl2/metis/da"
 	"github.com/metisl2/metis/internal/dastore"
 	"github.com/metisl2/metis/internal/jsonfile"
-	"github.com/metisl2/metis/internal/l1sync"
+	"github.com/metisl2/metis/internal/publication"
 	"github.com/metisl2/metis/internal/recoveryarchive"
 	"github.com/metisl2/metis/internal/replay"
 	"github.com/metisl2/metis/internal/replay/settled"
@@ -90,7 +90,7 @@ func TestIndependentSignatureArchiveRecovery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	b := l1sync.SettlementPublication{Accepted: checkpoint.VerifiedAccepted{StateAnchor: head.Anchor(box), BatchCommitment: commitment}, Batches: []l1sync.BatchPublication{{BatchID: id, Manifest: m, BlobVersionedHashes: hashes}}}
+	b := publication.Settlement{Accepted: checkpoint.VerifiedAccepted{StateAnchor: head.Anchor(box), BatchCommitment: commitment}, Batches: []publication.Batch{{BatchID: id, Manifest: m, BlobVersionedHashes: hashes}}}
 	encoded, err := m.ABIEncode()
 	if err != nil {
 		t.Fatal(err)
@@ -242,12 +242,12 @@ func TestFinalizedArchiveMaintenance(t *testing.T) {
 	if err := s.bootstrap(ctx, history, 5); err != nil {
 		t.Fatal(err)
 	}
-	tail, err := jsonfile.Read[l1sync.SettlementPublication](filepath.Join(fixture, "next.verified-publication.json"))
+	tail, err := jsonfile.Read[publication.Settlement](filepath.Join(fixture, "next.verified-publication.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	evidence := filepath.Join(fixture, "publication-evidence-next")
-	batches, err := l1sync.VerifyPublications(ctx, s.image, route, evidence, tail.Accepted.H, tail.AcceptedID)
+	batches, err := publication.VerifyFinalized(ctx, s.image, route, evidence, tail.Accepted.H, tail.AcceptedID, publication.ExactEndpoint)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -439,7 +439,7 @@ func TestFinalizedArchiveMaintenance(t *testing.T) {
 
 }
 
-func checkFinalizedOverlap(t *testing.T, s *service, fixture string, publications []l1sync.SettlementPublication) {
+func checkFinalizedOverlap(t *testing.T, s *service, fixture string, publications []publication.Settlement) {
 	ctx := t.Context()
 	dst, history := t.TempDir(), filepath.Join(fixture, "history")
 	// Match signed H1-H2 to the first finalized settlement. A missing Blob
@@ -447,13 +447,13 @@ func checkFinalizedOverlap(t *testing.T, s *service, fixture string, publication
 	if _, err := replay.Signed(ctx, s.image, dst, history, history, 2, false, nil); err != nil {
 		t.Fatal(err)
 	}
-	resume := func(p []l1sync.SettlementPublication, sources replay.BlobSources) error {
+	resume := func(p []publication.Settlement, sources replay.BlobSources) error {
 		return replay.Finalized(ctx, io.Discard, s.image, dst, history, "", true, p, sources)
 	}
 	if err := resume(publications, replay.BlobSources{}); err == nil || errors.Is(err, consensus.ErrSafetyHalt) {
 		t.Fatalf("missing evidence: %v", err)
 	}
-	source := func(name string, p l1sync.SettlementPublication) replay.BlobSources {
+	source := func(name string, p publication.Settlement) replay.BlobSources {
 		t.Helper()
 		blob, err := os.ReadFile(filepath.Join(fixture, name+".blobs"))
 		if err != nil || len(blob) != len(kzg4844.Blob{}) {
@@ -547,7 +547,7 @@ func TestArchiveRecoveryOfSeveralBatches(t *testing.T) {
 	img := src.image
 	records := testarchive.Records(t, validatorRotationHistory)
 	root := t.TempDir()
-	var batches []l1sync.BatchPublication
+	var batches []publication.Batch
 	var settled da.SettledManifests
 	for _, raw := range records[:2] {
 		if err := src.node.Import(t.Context(), raw); err != nil {
@@ -582,7 +582,7 @@ func TestArchiveRecoveryOfSeveralBatches(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		batches = append(batches, l1sync.BatchPublication{BatchID: id, Manifest: m, BlobVersionedHashes: hashes})
+		batches = append(batches, publication.Batch{BatchID: id, Manifest: m, BlobVersionedHashes: hashes})
 		settled = append(settled, m)
 	}
 	head := src.node.Head()
@@ -594,7 +594,7 @@ func TestArchiveRecoveryOfSeveralBatches(t *testing.T) {
 	if err != nil || settled.Check() != nil || commitment == batches[0].BatchID || commitment == batches[1].BatchID {
 		t.Fatal("settlement commitment", err)
 	}
-	restore := func(s l1sync.SettlementPublication) (protocol.Head, error) {
+	restore := func(s publication.Settlement) (protocol.Head, error) {
 		t.Helper()
 		dir := t.TempDir()
 		if err := img.Install(dir); err != nil {
@@ -609,13 +609,13 @@ func TestArchiveRecoveryOfSeveralBatches(t *testing.T) {
 		return n.Head(), err
 	}
 	accepted := checkpoint.VerifiedAccepted{StateAnchor: head.Anchor(box), BatchCommitment: commitment}
-	if got, err := restore(l1sync.SettlementPublication{Accepted: accepted, Batches: batches}); err != nil || got != head {
+	if got, err := restore(publication.Settlement{Accepted: accepted, Batches: batches}); err != nil || got != head {
 		t.Fatal("two Batches of one settlement", got, err)
 	}
-	if _, err := restore(l1sync.SettlementPublication{Accepted: accepted, Batches: batches[:1]}); err == nil {
+	if _, err := restore(publication.Settlement{Accepted: accepted, Batches: batches[:1]}); err == nil {
 		t.Fatal("a settlement restored without its second Batch")
 	}
-	if _, err := restore(l1sync.SettlementPublication{Accepted: accepted, Batches: []l1sync.BatchPublication{batches[1], batches[0]}}); err == nil {
+	if _, err := restore(publication.Settlement{Accepted: accepted, Batches: []publication.Batch{batches[1], batches[0]}}); err == nil {
 		t.Fatal("a settlement restored with its Batches out of order")
 	}
 	// The same history reaches the same head from either grouping; only the
@@ -629,7 +629,7 @@ func TestArchiveRecoveryOfSeveralBatches(t *testing.T) {
 		t.Fatal(err)
 	}
 	alone, _ := da.BatchCommitment([]common.Hash{batches[0].BatchID})
-	if got, err := restore(l1sync.SettlementPublication{Accepted: checkpoint.VerifiedAccepted{StateAnchor: first.Anchor(firstBox), BatchCommitment: alone}, Batches: batches[:1]}); err != nil || got != first {
+	if got, err := restore(publication.Settlement{Accepted: checkpoint.VerifiedAccepted{StateAnchor: first.Anchor(firstBox), BatchCommitment: alone}, Batches: batches[:1]}); err != nil || got != first {
 		t.Fatal("first Batch settled alone", got, err)
 	}
 }
@@ -649,7 +649,7 @@ func TestFinalizedArchiveMaintenanceOfSeveralBatches(t *testing.T) {
 	history := filepath.Join(fixture, "history")
 	s := serviceAtGenesis(t, filepath.Join(fixture, "source"), "")
 	s.handlers(ctx, true)
-	tail, err := jsonfile.Read[l1sync.SettlementPublication](filepath.Join(fixture, target+".verified-publication.json"))
+	tail, err := jsonfile.Read[publication.Settlement](filepath.Join(fixture, target+".verified-publication.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -657,7 +657,7 @@ func TestFinalizedArchiveMaintenanceOfSeveralBatches(t *testing.T) {
 		t.Fatal(err)
 	}
 	evidence := filepath.Join(fixture, "publication-evidence-"+target)
-	settlements, err := l1sync.VerifyPublications(ctx, s.image, route, evidence, tail.Accepted.H, tail.AcceptedID)
+	settlements, err := publication.VerifyFinalized(ctx, s.image, route, evidence, tail.Accepted.H, tail.AcceptedID, publication.ExactEndpoint)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -684,7 +684,7 @@ func TestFinalizedArchiveMaintenanceOfSeveralBatches(t *testing.T) {
 	}
 	pair := []da.RecoveryArchive{{FailureDomain: "a", Root: t.TempDir()}, {FailureDomain: "b", Root: t.TempDir()}}
 	var facts []protocol.FinalizedRange
-	var several *l1sync.SettlementPublication
+	var several *publication.Settlement
 	var withheld string
 	var complete []byte
 	for i := range settlements {

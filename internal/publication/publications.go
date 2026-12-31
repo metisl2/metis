@@ -1,4 +1,4 @@
-package l1sync
+package publication
 
 import (
 	"bytes"
@@ -20,8 +20,8 @@ import (
 )
 
 var (
-	batchRegistered = crypto.Keccak256Hash([]byte("BatchRegistered(bytes32,(bytes32,uint96,bytes32,bytes32,bytes32,bytes32,bytes32,bytes32))"))
-	daPublished     = crypto.Keccak256Hash([]byte("DAPublished(bytes32,uint32)"))
+	BatchRegistered = crypto.Keccak256Hash([]byte("BatchRegistered(bytes32,(bytes32,uint96,bytes32,bytes32,bytes32,bytes32,bytes32,bytes32))"))
+	DAPublished     = crypto.Keccak256Hash([]byte("DAPublished(bytes32,uint32)"))
 )
 
 func abiArgs(names ...string) abi.Arguments {
@@ -50,13 +50,13 @@ func LogQueryTooLarge(err error) bool {
 		strings.Contains(msg, "query returned more than")
 }
 
-type batch struct {
+type registeredManifest struct {
 	id       common.Hash
-	manifest da.BatchManifest
+	Manifest da.BatchManifest
 }
 
-func parseRegistered(log types.Log, r route) (*batch, error) {
-	if len(log.Topics) != 2 || log.Topics[0] != batchRegistered {
+func ParseRegistered(log types.Log, r Route) (*registeredManifest, error) {
+	if len(log.Topics) != 2 || log.Topics[0] != BatchRegistered {
 		return nil, errors.New("invalid settlement log topics")
 	}
 	m, err := da.DecodeManifest(log.Data)
@@ -68,7 +68,7 @@ func parseRegistered(log types.Log, r route) (*batch, error) {
 		m.StartHeight == 0 || m.StartHeight > m.EndHeight || m.BlobCount() == 0 || m.DACodecVersion != da.DevelopmentCodecVersion || m.BlobHashesRoot == (common.Hash{}) || m.AuthListCommitment == (common.Hash{}) {
 		return nil, errors.New("registered batch differs from settlement manifest")
 	}
-	return &batch{id: id, manifest: m}, nil
+	return &registeredManifest{id: id, Manifest: m}, nil
 }
 
 type executionBlock struct {
@@ -177,12 +177,12 @@ func verifyExecutionBlock(h *types.Header, opened executionBlock) error {
 	return nil
 }
 
-func (b *batch) publicationSlice(log types.Log) (offset, count int, err error) {
-	return publicationExtent(log, b.id, b.manifest.BlobCount())
+func (b *registeredManifest) PublicationSlice(log types.Log) (offset, count int, err error) {
+	return Extent(log, b.id, b.Manifest.BlobCount())
 }
 
-func publicationExtent(log types.Log, id common.Hash, limit int) (offset, count int, err error) {
-	if len(log.Topics) != 2 || log.Topics[0] != daPublished || log.Topics[1] != id {
+func Extent(log types.Log, id common.Hash, limit int) (offset, count int, err error) {
+	if len(log.Topics) != 2 || log.Topics[0] != DAPublished || log.Topics[1] != id {
 		return 0, 0, errors.New("invalid DA publication log")
 	}
 	g, err := da.DecodeGroupIndex(log.Data)
@@ -192,14 +192,14 @@ func publicationExtent(log types.Log, id common.Hash, limit int) (offset, count 
 	return da.GroupBounds(limit, g)
 }
 
-type l1Event struct {
-	l1Point
+type Event struct {
+	Point
 	Transaction common.Hash
 	Index       uint
 }
 
-func eventPoint(log types.Log) l1Event {
-	return l1Event{logPoint(log), log.TxHash, log.Index}
+func EventPoint(log types.Log) Event {
+	return Event{logPoint(log), log.TxHash, log.Index}
 }
 
-func logPoint(log types.Log) l1Point { return l1Point{log.BlockNumber, log.BlockHash} }
+func logPoint(log types.Log) Point { return Point{log.BlockNumber, log.BlockHash} }

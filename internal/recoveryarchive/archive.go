@@ -14,7 +14,7 @@ import (
 	"github.com/metisl2/metis/da"
 	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/dastore"
-	"github.com/metisl2/metis/internal/l1sync"
+	"github.com/metisl2/metis/internal/publication"
 	"github.com/metisl2/metis/internal/replay/settled"
 	"github.com/metisl2/metis/node"
 	"github.com/metisl2/metis/protocol"
@@ -40,7 +40,7 @@ func Verify(ctx context.Context, image *genesis.Image, route, root string, targe
 	if _, err := os.Stat(dirName); errors.Is(err, os.ErrNotExist) {
 		dirName = filepath.Join(root, "finality")
 	}
-	settlements, err := l1sync.VerifyPublicationPrefix(ctx, image, route, dirName, target.Head.H, target.ID)
+	settlements, err := publication.VerifyFinalized(ctx, image, route, dirName, target.Head.H, target.ID, publication.FinalizedPrefix)
 	if err != nil {
 		return empty, err
 	}
@@ -81,7 +81,7 @@ func Verify(ctx context.Context, image *genesis.Image, route, root string, targe
 
 // RestoreSettlement replays the Batches of one settlement, in order, against a
 // publication authenticated by the caller, and checks the endpoint they reach.
-func RestoreSettlement(ctx context.Context, image *genesis.Image, root string, workspace *node.Node, s l1sync.SettlementPublication) error {
+func RestoreSettlement(ctx context.Context, image *genesis.Image, root string, workspace *node.Node, s publication.Settlement) error {
 	// A mounted archive is an independent source. Never fill a missing
 	// object from a different mount or an already installed overlap.
 	if len(s.Batches) > 0 && s.Batches[0].Manifest.StartHeight != workspace.Head().H+1 {
@@ -101,7 +101,7 @@ func RestoreSettlement(ctx context.Context, image *genesis.Image, root string, w
 			return &settled.Gap{Height: m.StartHeight, BatchID: b.BatchID, Cause: err}
 		}
 	}
-	read := func(b l1sync.BatchPublication, i int) (da.MatchedBlob, error) {
+	read := func(b publication.Batch, i int) (da.MatchedBlob, error) {
 		data, err := readArchiveObject(filepath.Join(root, dastore.BlobKey(b.Manifest.NetworkInstanceID, b.BatchID, i)), len(kzg4844.Blob{}))
 		if err != nil {
 			return da.MatchedBlob{}, err

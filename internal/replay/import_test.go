@@ -16,7 +16,7 @@ import (
 	"github.com/metisl2/metis/da"
 	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/jsonfile"
-	"github.com/metisl2/metis/internal/l1sync"
+	"github.com/metisl2/metis/internal/publication"
 	metisnode "github.com/metisl2/metis/node"
 	"github.com/metisl2/metis/protocol"
 	"github.com/metisl2/metis/snapshot"
@@ -138,8 +138,8 @@ func testSnapshotFinalizedIdentity(t *testing.T, img *genesis.Image, run string)
 		t.Fatal(err)
 	}
 	cursor := filepath.Join(stage.dir, "genesis", replayCheckpointFile)
-	pub := l1sync.SettlementPublication{Accepted: record, AcceptedID: trust.AcceptedID}
-	if _, through, err := resumeReplay(stage.node, cursor, []l1sync.SettlementPublication{pub}, true); err != nil || through != record.H {
+	pub := publication.Settlement{Accepted: record, AcceptedID: trust.AcceptedID}
+	if _, through, err := resumeReplay(stage.node, cursor, []publication.Settlement{pub}, true); err != nil || through != record.H {
 		t.Fatalf("matching checkpoint: H%d, %v", through, err)
 	}
 	stale := replayCheckpoint{AcceptedID: trust.AcceptedID, Head: stage.node.Head()}
@@ -147,10 +147,10 @@ func testSnapshotFinalizedIdentity(t *testing.T, img *genesis.Image, run string)
 	if err := saveReplayCheckpoint(filepath.Dir(cursor), cursor, stale); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := resumeReplay(stage.node, cursor, []l1sync.SettlementPublication{pub}, false); err == nil || stage.node.Halted() {
+	if _, _, err := resumeReplay(stage.node, cursor, []publication.Settlement{pub}, false); err == nil || stage.node.Halted() {
 		t.Fatalf("stale cursor must fail without a halt: %v", err)
 	}
-	if _, _, err := resumeReplay(stage.node, cursor, []l1sync.SettlementPublication{pub}, true); err != nil {
+	if _, _, err := resumeReplay(stage.node, cursor, []publication.Settlement{pub}, true); err != nil {
 		t.Fatal(err)
 	}
 	// Model the output of the finality verifier. A different Settlement
@@ -161,12 +161,12 @@ func testSnapshotFinalizedIdentity(t *testing.T, img *genesis.Image, run string)
 	other := trust.Route.Instance
 	other[0] ^= 1
 	pub.AcceptedID = id(other)
-	if _, _, err := resumeReplay(stage.node, cursor, []l1sync.SettlementPublication{pub}, false); err == nil || stage.node.Halted() {
+	if _, _, err := resumeReplay(stage.node, cursor, []publication.Settlement{pub}, false); err == nil || stage.node.Halted() {
 		t.Fatalf("different instance must fail without a halt: %v", err)
 	}
 	pub.Accepted.ProofConfigHash[0] ^= 1
 	pub.AcceptedID = id(trust.Route.Instance)
-	if _, _, err := resumeReplay(stage.node, cursor, []l1sync.SettlementPublication{pub}, false); !errors.Is(err, consensus.ErrSafetyHalt) {
+	if _, _, err := resumeReplay(stage.node, cursor, []publication.Settlement{pub}, false); !errors.Is(err, consensus.ErrSafetyHalt) {
 		t.Fatalf("same state, conflicting AcceptedID: %v", err)
 	}
 	if err := stage.close(); err != nil {
