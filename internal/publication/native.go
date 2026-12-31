@@ -2,6 +2,7 @@ package publication
 
 import (
 	"errors"
+	"fmt"
 	"path/filepath"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -14,6 +15,8 @@ import (
 	"github.com/metisl2/metis/l1source/checkpoint"
 	"github.com/metisl2/metis/protocol"
 )
+
+var ErrSignatureAuthPending = errors.New("SIGNATURE_AUTH_PENDING")
 
 type RegistryEvidence struct {
 	Finality l1source.Evidence
@@ -72,17 +75,34 @@ func (o *NativeOpening) VerifyReplay(image *genesis.Image, instance common.Hash,
 	if err != nil {
 		return false, err
 	}
+	return r.replayPolicy(image, f, first)
+}
+
+// CheckReplayPolicy is a scheduling hint from the local release. It never
+// authenticates an opening or authorizes installation.
+func (o *NativeOpening) CheckReplayPolicy(image *genesis.Image, f protocol.FinalizedRange, first da.BatchManifest) (bool, error) {
+	if o == nil {
+		return false, ErrSignatureAuthPending
+	}
+	r, err := approveRoute(o.Route, image)
+	if err != nil {
+		return false, err
+	}
+	return r.replayPolicy(image, f, first)
+}
+
+func (r Route) replayPolicy(image *genesis.Image, f protocol.FinalizedRange, first da.BatchManifest) (bool, error) {
 	approve, err := recoveryApproval(r)
 	if err != nil {
 		return false, err
 	}
-	p := historyProgram{f.ProofConfigHash, image.Schedule.VersionAt(first.StartExecutionTime), first.DACodecVersion}
+	p := programAt(image, f.ProofConfigHash, first)
 	switch p.policy(approve) {
 	case observer:
 		return false, nil
 	case signer:
 		return true, nil
 	default:
-		return false, errors.New("SIGNATURE_AUTH_PENDING: no approved historical program for finalized range")
+		return false, fmt.Errorf("%w: no approved historical program for finalized range", ErrSignatureAuthPending)
 	}
 }

@@ -351,7 +351,22 @@ func (s *service) replayProvenArchiveHeight(ctx context.Context, id peer.ID, cur
 		if m.First().StartHeight > h || end < h {
 			return cur, nil, errors.New("archive manifest excludes replay height")
 		}
-	} else {
+		// A remote finalized range is usable only with matching local L1
+		// facts and approval. A standalone proof can independently cover H.
+		if s.proofVerifier != nil && page.SignatureRange.Start != 0 {
+			available := false
+			for _, f := range s.node.History().FinalizedCandidates(h - 1) {
+				if f.Head.H == end && f.BatchCommitment == page.FinalizedRange.ID {
+					available = s.node.CheckFinalizedDownload(f, m.First(), false) == nil
+					break
+				}
+			}
+			if !available {
+				m = nil
+			}
+		}
+	}
+	if m == nil {
 		if s.proofVerifier == nil || page.SignatureRange.Start == 0 {
 			return cur, nil, errors.New("archive lacks supported history evidence")
 		}

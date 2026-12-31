@@ -730,7 +730,7 @@ func VerifySafe(ctx context.Context, image *genesis.Image, r Route, right *ethcl
 	}
 	for i, s := range settlements {
 		first := s.Batches[0].Manifest
-		program := historyProgram{s.Accepted.ProofConfigHash, image.Schedule.VersionAt(first.StartExecutionTime), first.DACodecVersion}
+		program := programAt(image, s.Accepted.ProofConfigHash, first)
 		// Copy the authenticated scope without retaining a finalized reference.
 		s.retain(nil, program.policy(approve))
 		settlements[i].safe = s.finalized

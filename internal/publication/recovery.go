@@ -181,6 +181,10 @@ type historyProgram struct {
 	codec   protocol.DACodecVersion
 }
 
+func programAt(image *genesis.Image, config common.Hash, first da.BatchManifest) historyProgram {
+	return historyProgram{config, image.Schedule.VersionAt(first.StartExecutionTime), first.DACodecVersion}
+}
+
 func (p historyProgram) policy(approve approveProgram) programPolicy {
 	if approve == nil {
 		return unknownProgram
@@ -292,7 +296,7 @@ func (e *Evidence) verify(ctx context.Context, image *genesis.Image, r Route, di
 	e.programs = make(map[historyProgram]*verifiedRange)
 	for i, s := range settlements {
 		first := s.Batches[0].Manifest
-		program := historyProgram{s.Accepted.ProofConfigHash, image.Schedule.VersionAt(first.StartExecutionTime), first.DACodecVersion}
+		program := programAt(image, s.Accepted.ProofConfigHash, first)
 		settlements[i].retain(e, program.policy(approve))
 		e.ranges[s.AcceptedID] = settlements[i].finalized
 		e.order = append(e.order, s.AcceptedID)

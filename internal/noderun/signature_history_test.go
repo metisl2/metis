@@ -787,3 +787,53 @@ func fixtureFinality(o *publication.NativeOpening, img *genesis.Image, instance 
 	}
 	return true, nil
 }
+
+func TestArchiveIndependentProofFallback(t *testing.T) {
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctx := t.Context()
+	client := serviceAtGenesis(t, testGenesis, "")
+	check(client.bootstrap(ctx, unpackHistory(t, "consensus"), 2))
+	mirror := serviceAtGenesis(t, testGenesis, "")
+	id := common.Hash{1}
+	j, err := da.InstalledSignatureJournal(ctx, 1, 2, 1, client.image.Schedule, client.node.Records())
+	check(err)
+	a := protocol.ProofArtifact{Kind: protocol.SignatureRangeProof, ProgramID: id, VerifyingKeyID: id, FormatID: id, PublicValues: j.Bytes(), Proof: []byte{9}}
+	client.proofConfig = proofverify.SignatureRoutes{{NetworkInstanceID: j.NetworkInstanceID, ProtocolVersion: j.ProtocolVersion, SignatureProofVersion: 1, ProgramID: id, VerifyingKeyID: id, FormatID: id, MaxProofBytes: 1}}
+	client.proofVerifier = historyFixtureVerifier{j}
+	load := func(h uint64) (metisnode.EvidenceHeight, error) {
+		r, err := client.node.Records().InstalledReplay(h)
+		check(err)
+		b, err := client.node.ExportBundle(h)
+		check(err)
+		return metisnode.EvidenceHeight{Record: r, Witness: b.Witness, Source: b.Source}, nil
+	}
+	check(mirror.node.InstallSignatureRange(ctx, client.proofVerifier, &a, load))
+	mirror.handlers(ctx, true)
+	addr := peer.AddrInfo{ID: mirror.host.ID(), Addrs: mirror.host.Addrs()}
+	check(client.host.Connect(ctx, addr))
+	verify := func() error {
+		cur, err := client.replayArchive(ctx, addr.ID, client.node.History().GenesisArchiveCursor(), 2)
+		if err == nil && cur.Head != client.node.Head() {
+			t.Fatal("incorrect head")
+		}
+		return err
+	}
+	check(verify())
+	manifests, view := finalizedBatches(t, client)
+	mirror.mu.VerifyFinality = fixtureFinality
+	check(mirror.node.PublishSettlement(view))
+	check(mirror.node.InstallFinalizedRange(ctx, manifests, nil, false))
+	page, err := client.host.HistoryAvailability(ctx, addr.ID, p2p.AvailabilityRequest{Height: 1})
+	check(err)
+	if page.HasRawSignatures || page.SignatureRange.Start != 1 || page.FinalizedRange.Start != 1 {
+		t.Fatal("missing coverage", page)
+	}
+	if err := verify(); err != nil {
+		t.Errorf("audit after adding second route failed: %v", err)
+	}
+}

@@ -19,6 +19,7 @@ import (
 	"github.com/metisl2/metis/da"
 	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/jsonfile"
+	"github.com/metisl2/metis/internal/publication"
 	metisnode "github.com/metisl2/metis/node"
 	"github.com/metisl2/metis/protocol"
 )
@@ -34,7 +35,7 @@ func SignedBatch(ctx context.Context, out io.Writer, img *genesis.Image, dir, hi
 		return errors.Join(ErrCandidate, err)
 	}
 	if signed == "" {
-		return errors.Join(ErrCandidate, errors.New("SIGNATURE_AUTH_PENDING: independent signed records are required"))
+		return errors.Join(ErrCandidate, fmt.Errorf("%w: independent signed records are required", publication.ErrSignatureAuthPending))
 	}
 	stage, err := newReplayWorkspace(ctx, dir, img, resume, "")
 	if err != nil {

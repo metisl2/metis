@@ -208,6 +208,31 @@ func (n *History) FinalizedManifest(id common.Hash) ([]byte, error) {
 	return n.cl.Get(finalizedManifestKey(id))
 }
 
+// CheckFinalizedDownload rejects ranges the local release cannot use before
+// fetching any Witness. Installation reopens the current local facts and
+// authenticates the full range independently under the coordinator.
+func (n *Node) CheckFinalizedDownload(f protocol.FinalizedRange, first da.BatchManifest, signing bool) error {
+	if n.coordinator.VerifyFinality != nil {
+		// An external verifier owns its own release policy.
+		return nil
+	}
+	if n.opening == nil {
+		return publication.ErrSignatureAuthPending
+	}
+	o, err := n.opening(f)
+	if err != nil {
+		return err
+	}
+	canSign, err := o.CheckReplayPolicy(n.image, f, first)
+	if err != nil {
+		return err
+	}
+	if signing && !canSign {
+		return fmt.Errorf("%w: historical program lacks signer approval", publication.ErrSignatureAuthPending)
+	}
+	return nil
+}
+
 // InstallFinalizedRange authenticates the forwarded manifests of one settlement
 // using the locally verified Accepted identity, which commits to all of them.
 // Its parent and successor include the Outbox.
@@ -441,7 +466,7 @@ func (n *Node) installEvidenceRange(ctx context.Context, j protocol.SignaturePub
 			return err
 		}
 		if signing && !intent.canSign {
-			return errors.New("SIGNATURE_AUTH_PENDING: historical program lacks signer approval")
+			return fmt.Errorf("%w: historical program lacks signer approval", publication.ErrSignatureAuthPending)
 		}
 	} else if err := v.Verify(ctx, j, a); err != nil {
 		return err

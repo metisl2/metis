@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -37,6 +38,7 @@ import (
 	"github.com/metisl2/metis/internal/replay/settled"
 	"github.com/metisl2/metis/l1source/checkpoint"
 	"github.com/metisl2/metis/node"
+	"github.com/metisl2/metis/p2p"
 	"github.com/metisl2/metis/protocol"
 	"github.com/metisl2/metis/snapshot"
 	"github.com/metisl2/metis/storage"
@@ -487,6 +489,41 @@ func TestFinalizedArchiveMaintenance(t *testing.T) {
 			t.Fatal("lost independent coverage record", receipt, err)
 		}
 	}
+	t.Run("unapproved Gateway fallback", func(t *testing.T) {
+		t.Setenv("METIS_RECOVERY_APPROVAL", "")
+		remote, client := serviceAtGenesis(t, source, ""), serviceAtGenesis(t, source, "")
+		check := func(err error) {
+			t.Helper()
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		check(remote.bootstrap(ctx, history, 5))
+		remote.handlers(ctx, true)
+		var requests atomic.Int64
+		remote.host.Handle(p2p.History, func(id peer.ID, raw []byte) ([]byte, error) {
+			requests.Add(1)
+			return remote.history.Manifest(id, raw)
+		})
+		connectFinalityFixture(t, client, fixture, route)
+		client.retention.FinalityEvidence = t.TempDir()
+		for _, b := range batches {
+			raw, err := b.Batches[0].Manifest.ABIEncode()
+			check(err)
+			check(os.WriteFile(filepath.Join(client.retention.FinalityEvidence, b.Accepted.BatchCommitment.Hex()+".manifest.abi"), raw, 0600))
+		}
+		check(client.node.PublishSettlement(protocol.SettlementFacts{Network: s.image.NetworkInstanceID(), Genesis: s.image.Commitments.GenesisBlockID, Instance: deployment.Instance, Finalized: &tail.Accepted.BlockAnchor, FinalizedID: tail.AcceptedID, FinalizedRecords: facts}))
+		addr := peer.AddrInfo{ID: remote.host.ID(), Addrs: remote.host.Addrs()}
+		check(client.host.Connect(ctx, addr))
+		check(client.reconcile(ctx, addr, remote.node.Head(), nil, true))
+		if client.node.Head() != remote.node.Head() || requests.Load() != 0 {
+			t.Fatalf("signed fallback to H%d requested %d range witnesses", client.node.Head().H, requests.Load())
+		}
+		for h := uint64(1); h <= 5; h++ {
+			_, err := client.node.Records().InstalledRecord(h)
+			check(err)
+		}
+	})
 	t.Run("peer after signature retirement", func(t *testing.T) {
 		client := serviceAtGenesis(t, source, "")
 		connectFinalityFixture(t, client, fixture, route)
@@ -498,7 +535,7 @@ func TestFinalizedArchiveMaintenance(t *testing.T) {
 		}
 		pin := os.Getenv("METIS_RECOVERY_APPROVAL")
 		t.Setenv("METIS_RECOVERY_APPROVAL", "")
-		if err := client.pullFinalized(ctx, s.host.ID()); err == nil || !strings.Contains(err.Error(), "SIGNATURE_AUTH_PENDING") || client.node.Head().H != 0 || client.node.Halted() {
+		if err := client.pullFinalized(ctx, s.host.ID()); !errors.Is(err, publication.ErrSignatureAuthPending) || !strings.Contains(err.Error(), "SIGNATURE_AUTH_PENDING") || client.node.Head().H != 0 || client.node.Halted() {
 			t.Fatal("unapproved peer history", err)
 		}
 		t.Setenv("METIS_RECOVERY_APPROVAL", pin)

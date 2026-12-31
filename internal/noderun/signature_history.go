@@ -98,6 +98,9 @@ func (s *service) syncFinalizedRange(ctx context.Context, step *historyStep, can
 		if err == nil {
 			start, end := m.First().StartHeight, m.Last().EndHeight
 			if start <= parent.H+1 && end == f.Head.H {
+				if err := s.node.CheckFinalizedDownload(f, m.First(), s.signer != nil); err != nil {
+					return err
+				}
 				return s.syncEvidenceSuffix(ctx, step, start, end, nil, m)
 			}
 			err = fmt.Errorf("range H%d-H%d cannot extend H%d to H%d", start, end, parent.H, f.Head.H)
@@ -347,9 +350,12 @@ func (s *service) fetchEvidenceWitness(ctx context.Context, peers p2p.EvidenceSo
 		}
 		return next, err
 	}
+	stop := func(err error) bool {
+		return err == nil || errors.Is(err, l1source.ErrFinalityConflict) || errors.Is(err, protocol.ErrUnsupportedVersion)
+	}
 	for _, id := range peers.Witnesses {
 		next, err := try(s.host.FetchBundle(ctx, id, h))
-		if err == nil || errors.Is(err, l1source.ErrFinalityConflict) || errors.Is(err, protocol.ErrUnsupportedVersion) {
+		if stop(err) {
 			return next, err
 		}
 		if ctx.Err() != nil {
@@ -359,7 +365,7 @@ func (s *service) fetchEvidenceWitness(ctx context.Context, peers p2p.EvidenceSo
 	for _, id := range peers.Relays {
 		for _, alternate := range []bool{false, true} {
 			next, err := try(s.host.FetchRelayedBundle(ctx, id, h, alternate))
-			if err == nil || errors.Is(err, l1source.ErrFinalityConflict) || errors.Is(err, protocol.ErrUnsupportedVersion) {
+			if stop(err) {
 				return next, err
 			}
 			if ctx.Err() != nil {

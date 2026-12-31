@@ -204,6 +204,14 @@ retrying another source, persist confirmed evidence on the live node and
 withdraw its signing routes. A bad cursor or an invalid Witness alone
 supplies no authority to halt.
 
+Before downloading a finalized suffix, use the local Accepted record
+and the first committed Manifest to check historical program approval
+for the node's role. The installation coordinator still authenticates
+the complete opening and rechecks approval. During Archive audit, when
+local finality or its approval is missing, independently verified
+Signature Proof coverage remains usable. Neither path can retry past a
+confirmed conflict.
+
 Reconcile the installed overlap before publishing missing records or fetching the suffix. An inconsistent BlockID can trigger an evidence lookup. A claimed Head cannot cause SafetyHalt. Verify signatures, parent continuity, the replay result and the complete advertised Head at the matching height. A proof that advances past the sample still checks the overlap. Preserve the original SignedHeader receipt time and PBTS rules.
 
 Public history scheduling and dedicated Gateway pulls use admitted connections without waiting for seed dialing, initial Status, Archive lookup or an inventory response. Dedicated Gateways select only configured seeds. Connection maintenance owns dialing and lookup. Each history step uses the selected connection for all requests to its source and only admitted connections for other providers. If the selected path disappears, return to source selection without redialing inside the page. Configured Archives can serve as soon as they are ready. Other sources become eligible after the first Archive lookup and admission pass, including failed attempts. One cancellable inventory worker owns the per-peer transaction cursors and coalesces periodic and auction hints. At each sweep, discard cursors for peers outside the candidate set. Configured sources remain candidates during disconnection. A future auction can wake both workers. A history wake alone never starts an inventory sweep. Preserve the initial Archive routing wait, request budgets, per-source retries and the single history installation order. Stop all workers before closing their resources.

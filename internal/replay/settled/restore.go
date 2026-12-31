@@ -263,11 +263,11 @@ func readHistory(dir string, height uint64) (*l1source.History, error) {
 // ReadSignedReplay requires the exact native inputs before signature verification.
 func ReadSignedReplay(dir string, height uint64, expected protocol.ReplayRecord) ([]byte, error) {
 	if dir == "" {
-		return nil, fmt.Errorf("SIGNATURE_AUTH_PENDING: require signed Archive record at H%d", height)
+		return nil, fmt.Errorf("%w: require signed Archive record at H%d", publication.ErrSignatureAuthPending, height)
 	}
 	file, err := os.Open(filepath.Join(dir, fmt.Sprintf("%d.ssz", height))) // #nosec G304 -- independent archive selected by operator.
 	if errors.Is(err, os.ErrNotExist) {
-		return nil, fmt.Errorf("SIGNATURE_AUTH_PENDING: missing signed height %d", height)
+		return nil, fmt.Errorf("%w: missing signed height %d", publication.ErrSignatureAuthPending, height)
 	}
 	if err != nil {
 		return nil, err
