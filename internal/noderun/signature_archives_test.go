@@ -136,7 +136,7 @@ func TestIndependentSignatureArchiveRecovery(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer func(signed *node.Node) { _ = signed.Close() }(n)
+		defer func() { _ = n.Close() }()
 		if err := recoveryarchive.RestoreSettlement(t.Context(), img, root, n, b); err != nil {
 			return err
 		}
@@ -172,58 +172,65 @@ func TestIndependentSignatureArchiveRecovery(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		n = unsigned
-		logCount := 0
-		for h := uint64(1); h <= head.H; h++ {
-			want, err := src.node.Records().InstalledHeadAt(h)
-			if err != nil {
-				t.Fatal(err)
+		for _, restored := range []*node.Node{n, unsigned} {
+			n := restored
+			logCount := 0
+			for h := uint64(1); h <= head.H; h++ {
+				want, err := src.node.Records().InstalledHeadAt(h)
+				if err != nil {
+					t.Fatal(err)
+				}
+				got, err := n.Records().InstalledHeadAt(h)
+				if err != nil || got != want {
+					t.Fatalf("recovered head H%d: %v", h, err)
+				}
+				raw, err := n.Records().InstalledRecord(h)
+				if n == unsigned {
+					if !errors.Is(err, chainview.ErrSignedRecordUnavailable) {
+						t.Fatalf("unexpected raw signatures at H%d: %v", h, err)
+					}
+				} else if err != nil || !bytes.Equal(raw, prefix[h-1]) {
+					t.Fatalf("mounted signed record differs at H%d: %v", h, err)
+				}
+				header := src.node.GetHeader(want.ExecutionHash, want.E)
+				wantReceipts, _, err := src.node.ExecutionChain().BlockReceipts(header)
+				if err != nil {
+					t.Fatal(err)
+				}
+				gotReceipts, _, err := n.ExecutionChain().BlockReceipts(header)
+				if err != nil || !reflect.DeepEqual(gotReceipts, wantReceipts) {
+					t.Fatalf("receipt or log differs at H%d: %v", h, err)
+				}
+				for _, r := range gotReceipts {
+					logCount += len(r.Logs)
+				}
 			}
-			got, err := n.Records().InstalledHeadAt(h)
-			if err != nil || got != want {
-				t.Fatalf("recovered head H%d: %v", h, err)
+			if logCount == 0 {
+				t.Fatal("rotation history must exercise nonempty logs")
 			}
-			if _, err := n.Records().InstalledRecord(h); !errors.Is(err, chainview.ErrSignedRecordUnavailable) {
-				t.Fatalf("unexpected raw signatures at H%d: %v", h, err)
+			if missing, err := n.History().MissingReplayPublicKeys(); err != nil || len(missing) != 0 {
+				t.Fatal("incomplete registered keys", missing, err)
 			}
-			header := src.node.GetHeader(want.ExecutionHash, want.E)
-			wantReceipts, _, err := src.node.ExecutionChain().BlockReceipts(header)
-			if err != nil {
-				t.Fatal(err)
+			for _, w := range reveals.KeyRevealWitnesses {
+				key, err := n.PublicKey(protocol.KeyRecord{KeyID: w.Reveal.KeyID, Algorithm: w.Reveal.Algorithm})
+				if err != nil || !bytes.Equal(key, w.PublicKey) {
+					t.Fatal("rotated opening", err)
+				}
+				if _, found := n.KeyRevealSidecar(w.Reveal); n == unsigned && found {
+					t.Fatal("DA carried raw PoP")
+				}
 			}
-			gotReceipts, _, err := n.ExecutionChain().BlockReceipts(header)
-			if err != nil || !reflect.DeepEqual(gotReceipts, wantReceipts) {
-				t.Fatalf("receipt or log differs at H%d: %v", h, err)
+			// This next-height check uses only the result header and signature.
+			// Its Validator opening must already have been recovered from the DA.
+			if err := n.ObserveNextHeader(protocol.SignedHeader{Header: successor.Header, Signature: protocol.NativeSignature(history.Steps[2].RetiredResultSignature)}, nil); !errors.Is(err, protocol.ErrInvalidSignatureValues) {
+				t.Fatal("retired Validator signature", err)
 			}
-			for _, r := range gotReceipts {
-				logCount += len(r.Logs)
+			if err := n.ObserveNextHeader(protocol.SignedHeader{Header: successor.Header, Signature: successor.Signature}, nil); err != nil {
+				t.Fatal("current Validator signature", err)
 			}
-		}
-		if logCount == 0 {
-			t.Fatal("rotation history must exercise nonempty logs")
-		}
-		if missing, err := n.History().MissingReplayPublicKeys(); err != nil || len(missing) != 0 {
-			t.Fatal("incomplete registered keys", missing, err)
-		}
-		for _, w := range reveals.KeyRevealWitnesses {
-			key, err := n.PublicKey(protocol.KeyRecord{KeyID: w.Reveal.KeyID, Algorithm: w.Reveal.Algorithm})
-			if err != nil || !bytes.Equal(key, w.PublicKey) {
-				t.Fatal("rotated opening", err)
+			if err := n.Import(t.Context(), history.Steps[2].Record); err != nil || n.Head().H != head.H+1 {
+				t.Fatal("native successor after DA recovery", err)
 			}
-			if _, found := n.KeyRevealSidecar(w.Reveal); found {
-				t.Fatal("DA carried raw PoP")
-			}
-		}
-		// This next-height check uses only the result header and signature.
-		// Its Validator opening must already have been recovered from the DA.
-		if err := n.ObserveNextHeader(protocol.SignedHeader{Header: successor.Header, Signature: protocol.NativeSignature(history.Steps[2].RetiredResultSignature)}, nil); !errors.Is(err, protocol.ErrInvalidSignatureValues) {
-			t.Fatal("retired Validator signature", err)
-		}
-		if err := n.ObserveNextHeader(protocol.SignedHeader{Header: successor.Header, Signature: successor.Signature}, nil); err != nil {
-			t.Fatal("current Validator signature", err)
-		}
-		if err := n.Import(t.Context(), history.Steps[2].Record); err != nil || n.Head().H != head.H+1 {
-			t.Fatal("native successor after DA recovery", err)
 		}
 		return nil
 	}
@@ -390,6 +397,37 @@ func TestFinalizedArchiveMaintenance(t *testing.T) {
 	if err := os.WriteFile(withheld, complete, 0600); err != nil {
 		t.Fatal(err)
 	}
+	t.Run("independent unsigned mounts", func(t *testing.T) {
+		for _, a := range pair {
+			t.Run(a.FailureDomain, func(t *testing.T) {
+				dir := t.TempDir()
+				if err := s.image.Install(dir); err != nil {
+					t.Fatal(err)
+				}
+				dst, err := node.OpenNode(dir, s.image)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer func() { _ = dst.Close() }()
+				for _, interval := range batches {
+					if !interval.AllowsUnsigned() {
+						t.Fatal("fixture needs approved intervals")
+					}
+					if err := recoveryarchive.RestoreSettlement(ctx, s.image, a.Root, dst, interval); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if dst.Head() != s.node.Head() {
+					t.Fatal("mounted recovery differs from signed head")
+				}
+				for h := uint64(1); h <= dst.Head().H; h++ {
+					if _, err := dst.Records().InstalledRecord(h); !errors.Is(err, chainview.ErrSignedRecordUnavailable) {
+						t.Fatalf("H%d unexpectedly signed: %v", h, err)
+					}
+				}
+			})
+		}
+	})
 	wrong := facts[0]
 	wrong.Head.ExecutionRoot[0] ^= 1
 	if _, err := recoveryarchive.Verify(ctx, s.image, route, pair[0].Root, wrong, s.node); err == nil || !strings.Contains(err.Error(), "different Accepted endpoint") {

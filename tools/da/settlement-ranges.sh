@@ -68,8 +68,13 @@ fi
 bash tools/da/replay-finalized.sh "$work" next "$work/recovered" > "$work/recovered.json"
 jq -e --slurpfile expected "$work/head.json" '.CommonHead==$expected[0] and .VerifiedThrough==5 and .Gap==null' "$work/recovered.json" >/dev/null
 METIS_RETENTION_FIXTURE="$PWD/$work" node tools/run-go-tests.mjs ./internal/dabuilder TestFinalizedPreparedReuse \
-  --require-subtest=snapshot_from_recovered_history
-METIS_RETENTION_FIXTURE="$PWD/$work" node tools/run-go-tests.mjs ./internal/dabuilder TestFinalizedNativeFallback
+  --require-subtest=snapshot_from_recovered_history \
+  --require-subtest=duplicate_delivery_after_publication \
+  --require-subtest=withdrawal_before_commit --require-subtest=withdrawal_on_restart \
+  --require-subtest=offline_export --require-subtest=missing_proof_page
+METIS_RETENTION_FIXTURE="$PWD/$work" node tools/run-go-tests.mjs ./internal/dabuilder TestFinalizedNativeFallback \
+  --require-subtest=unverified_progress/lower_target --require-subtest=unverified_progress/stale_checkpoint \
+  --require-subtest=same_state_different_AcceptedID
 METIS_RETENTION_FIXTURE="$PWD/$work" node tools/run-go-tests.mjs ./internal/l1sync TestFinalizedIndexOpenings
 if [[ ${2:-} == safe ]]; then
   "$work/metis-node" replay finalized --network "$work/source" --route "$work/route.json" \
@@ -95,7 +100,9 @@ jq -e '.pending==[] and .alerts==[] and .nonce>=2' "$work/window/registration-st
 
 METIS_RETENTION_FIXTURE="$PWD/$work" node tools/run-go-tests.mjs ./internal/noderun TestFinalizedArchiveMaintenance \
   --require-subtest=finalized_replay_overlap \
-  --require-subtest=peer_after_signature_retirement \
+  --require-subtest=independent_unsigned_mounts/a --require-subtest=independent_unsigned_mounts/b \
+  --require-subtest=unapproved_Gateway_fallback \
+  --require-subtest=peer_after_signature_retirement/rotate_across_finalized_suffix \
   --require-subtest=earlier_signer_approval_withdrawn
 METIS_SETTLEMENT_GAP="$PWD/$work" node tools/run-go-tests.mjs ./internal/noderun TestSettlementWithoutBlobAccess
 if [[ -z ${2:-} || ${2:-} == safe ]]; then

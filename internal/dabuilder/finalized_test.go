@@ -17,10 +17,12 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/crypto/kzg4844"
 	"github.com/ethereum/go-ethereum/ethdb/pebble"
 
 	"github.com/metisl2/metis/chainview"
+	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/da"
 	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/jsonfile"
@@ -31,6 +33,7 @@ import (
 	"github.com/metisl2/metis/node"
 	"github.com/metisl2/metis/protocol"
 	chainsnapshot "github.com/metisl2/metis/snapshot"
+	"github.com/metisl2/metis/storage"
 )
 
 // Rebuild the two actual settlements from an independent signed import,
@@ -141,6 +144,9 @@ func testFinalizedPreparedReuse(t *testing.T, approved bool) {
 				})
 			}
 		})
+		t.Run("same state different AcceptedID", func(t *testing.T) {
+			checkStoredIdentity(t, image, original, history, deployment, pubs, want)
+		})
 		if err := replay.Finalized(ctx, &report, image, dst, native, "", false, pubs, blobs); err == nil || !bytes.Contains(report.Bytes(), []byte("SIGNATURE_AUTH_PENDING")) {
 			t.Fatal("expected native signature requirement", report.String(), err)
 		}
@@ -157,16 +163,16 @@ func testFinalizedPreparedReuse(t *testing.T, approved bool) {
 		}
 		return
 	}
-	// Withdrawal of the program after authentication must prevent the
-	// whole workspace from becoming visible, even if replay succeeds.
-	t.Setenv("METIS_RECOVERY_APPROVAL", "")
-	if err := replay.Finalized(ctx, &report, image, dst, native, "", false, pubs, blobs); err == nil || !bytes.Contains(report.Bytes(), []byte("approval changed")) {
-		t.Fatal("stale approval", err, report.String())
-	}
-	if _, err := os.Lstat(filepath.Join(dst, "genesis")); !errors.Is(err, os.ErrNotExist) {
-		t.Fatal("published stale generation", err)
-	}
-	t.Setenv("METIS_RECOVERY_APPROVAL", pin)
+	t.Run("withdrawal before commit", func(t *testing.T) {
+		t.Setenv("METIS_RECOVERY_APPROVAL", "")
+		var report bytes.Buffer
+		if err := replay.Finalized(t.Context(), &report, image, dst, native, "", false, pubs, blobs); err == nil || !bytes.Contains(report.Bytes(), []byte("approval changed")) {
+			t.Fatal("stale approval", err, report.String())
+		}
+		if _, err := os.Lstat(filepath.Join(dst, "genesis")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatal("published stale generation", err)
+		}
+	})
 	for _, resume := range []bool{false, true} {
 		report.Reset()
 		check(replay.Finalized(ctx, &report, image, dst, native, "", resume, pubs, blobs))
@@ -182,6 +188,9 @@ func testFinalizedPreparedReuse(t *testing.T, approved bool) {
 		}
 		verifyPreparedReuse(t, image, dst, store, owner, want, box, frozen, resume)
 		if !resume {
+			t.Run("duplicate delivery after publication", func(t *testing.T) {
+				checkDuplicateDelivery(t, image, dst, original, want)
+			})
 			extra := t.TempDir()
 			check(os.WriteFile(filepath.Join(extra, "2.history.json"), []byte("{}"), 0600))
 			report.Reset()
@@ -196,51 +205,145 @@ func testFinalizedPreparedReuse(t *testing.T, approved bool) {
 		// Reopening a fully verified target needs no further download.
 		blobs = replay.BlobSources{}
 	}
-	// Re-export without a live settlement RPC or any signed source.
-	var summary bytes.Buffer
-	opts := ExportOptions{L1Evidence: evidence, AcceptedID: target.AcceptedID, Blobs: filepath.Join(t.TempDir(), "export.blobs"), Transitions: filepath.Join(t.TempDir(), "export.jsonl")}
 	ids := []common.Hash{frozen[0].ID, frozen[1].ID}
-	check(ExportInputs(ctx, &summary, store, dst, source, route, opts, ids))
-	var result struct {
-		Target     da.SettlementTarget
-		Post       protocol.Head
-		PostOutbox protocol.OutboxCheckpoint
-	}
-	check(json.Unmarshal(summary.Bytes(), &result))
-	if result.Target != owner || result.Post != want || result.PostOutbox != box {
-		t.Fatal("offline export differs from signed settlement", result)
-	}
-	exported, err := os.ReadFile(opts.Blobs)
-	check(err)
-	if !bytes.Equal(exported, bytes.Join([][]byte{frozen[0].blob[:], frozen[1].blob[:]}, nil)) {
-		t.Fatal("changed Blob order or contents")
-	}
-	lines, err := os.ReadFile(opts.Transitions)
-	check(err)
-	if bytes.Count(lines, []byte{'\n'}) != 5 {
-		t.Fatal("incomplete transitions")
-	}
-	t.Setenv("METIS_RECOVERY_APPROVAL", "")
-	if reopened, err := node.OpenNode(dst, image); err == nil {
-		_ = reopened.Close()
-		t.Fatal("reopened unsigned records under withdrawn approval")
-	}
-	t.Setenv("METIS_RECOVERY_APPROVAL", pin)
-	db, err := pebble.New(filepath.Join(dst, "genesis", "cl"), 16, 16, "", false)
-	check(err)
-	it := db.NewIterator([]byte("history-evidence-part/"), nil)
-	if !it.Next() {
-		t.Fatal("missing stored proof")
-	}
-	key := bytes.Clone(it.Key())
-	it.Release()
-	check(db.Delete(key))
-	check(db.Close())
-	if reopened, err := node.OpenNode(dst, image); err == nil {
-		_ = reopened.Close()
-		t.Fatal("missing original L1 proof accepted")
-	}
+	t.Run("offline export", func(t *testing.T) {
+		// Re-export without a live settlement RPC or any signed source.
+		var summary bytes.Buffer
+		opts := ExportOptions{L1Evidence: evidence, AcceptedID: target.AcceptedID, Blobs: filepath.Join(t.TempDir(), "export.blobs"), Transitions: filepath.Join(t.TempDir(), "export.jsonl")}
+		if err := ExportInputs(t.Context(), &summary, store, dst, source, route, opts, ids); err != nil {
+			t.Fatal(err)
+		}
+		var result struct {
+			Target     da.SettlementTarget
+			Post       protocol.Head
+			PostOutbox protocol.OutboxCheckpoint
+		}
+		if err := json.Unmarshal(summary.Bytes(), &result); err != nil {
+			t.Fatal(err)
+		}
+		if result.Target != owner || result.Post != want || result.PostOutbox != box {
+			t.Fatal("offline export differs from signed settlement", result)
+		}
+		exported, err := os.ReadFile(opts.Blobs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(exported, bytes.Join([][]byte{frozen[0].blob[:], frozen[1].blob[:]}, nil)) {
+			t.Fatal("changed Blob order or contents")
+		}
+		lines, err := os.ReadFile(opts.Transitions)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if bytes.Count(lines, []byte{'\n'}) != 5 {
+			t.Fatal("incomplete transitions")
+		}
+	})
+	t.Run("withdrawal on restart", func(t *testing.T) {
+		t.Setenv("METIS_RECOVERY_APPROVAL", "")
+		if reopened, err := node.OpenNode(dst, image); err == nil {
+			_ = reopened.Close()
+			t.Fatal("reopened unsigned records under withdrawn approval")
+		}
+	})
+	t.Run("missing proof page", func(t *testing.T) {
+		db, err := pebble.New(filepath.Join(dst, "genesis", "cl"), 16, 16, "", false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		it := db.NewIterator([]byte("history-evidence-part/"), nil)
+		if !it.Next() {
+			t.Fatal("missing stored proof")
+		}
+		key := bytes.Clone(it.Key())
+		it.Release()
+		if err := errors.Join(db.Delete(key), db.Close()); err != nil {
+			t.Fatal(err)
+		}
+		if reopened, err := node.OpenNode(dst, image); err == nil {
+			_ = reopened.Close()
+			t.Fatal("missing original L1 proof accepted")
+		}
+	})
 	t.Logf("Verified H%d/E%d %s, AcceptedID %s, Batches %s and %s", want.H, want.E, want.BlockID, target.AcceptedID, frozen[0].ID, frozen[1].ID)
+}
+
+// Model the local trust boundary with the durable identity left by a
+// previous rotation. The incoming prefix uses the original L1 openings.
+// Change only the historical program, keeping the full anchor identical.
+func checkStoredIdentity(t *testing.T, image *genesis.Image, dir, history string, route checkpoint.AcceptedRoute, pubs []publication.Settlement, want protocol.Head) {
+	t.Helper()
+	other := pubs[0].Accepted
+	other.ProofConfigHash[0] ^= 1
+	id := crypto.Keccak256Hash(crypto.Keccak256([]byte("METIS_ACCEPTED_V1")), route.Network[:], route.Instance[:], other.RecordABI())
+	if err := other.CheckID(route, id); err != nil || id == pubs[0].AcceptedID {
+		t.Fatal("invalid prior identity", err)
+	}
+	path := filepath.Join(dir, "genesis", "cl")
+	db, err := pebble.New(path, 16, 16, "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := append([]byte("metis/state-accepted/"), storage.CommitKey(other.H)...)
+	if err := errors.Join(db.Put(key, id[:]), db.Close()); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	if err := replay.Finalized(t.Context(), &out, image, dir, history, "", true, pubs, replay.BlobSources{}); !errors.Is(err, consensus.ErrSafetyHalt) {
+		t.Fatal("missed identity conflict", err)
+	}
+	n, err := node.OpenNode(dir, image)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, match, err := n.History().MatchAnchor(other.StateAnchor)
+	if err != nil || match != node.AnchorMatched || n.Head() != want || !n.Halted() {
+		t.Fatal("expected same anchor and halted original head", err)
+	}
+	if err := n.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err = pebble.New(path, 16, 16, "", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := storage.ReadConflictEvidence(db)
+	if err := errors.Join(err, db.Close()); err != nil || !bytes.Contains(raw, []byte(id.Hex())) || !bytes.Contains(raw, []byte(pubs[0].AcceptedID.Hex())) {
+		t.Fatal("lost conflict identities", err)
+	}
+}
+
+func checkDuplicateDelivery(t *testing.T, image *genesis.Image, dir, original string, want protocol.Head) {
+	t.Helper()
+	src, err := node.OpenNode(original, image)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = src.Close() }()
+	dst, err := node.OpenNode(dir, image)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = dst.Close() }()
+	for h := uint64(1); h <= want.H; h++ {
+		header, err := src.Records().SignedHeaderAt(h)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := dst.CheckInstalledHeader(header); err != nil {
+			t.Fatal(h, err)
+		}
+		raw, err := src.Records().InstalledRecord(h)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := dst.Import(t.Context(), raw); err != nil || dst.Head() != want || dst.Halted() {
+			t.Fatal("duplicate changed unsigned generation", h, err)
+		}
+		if _, err := dst.Records().InstalledRecord(h); !errors.Is(err, chainview.ErrSignedRecordUnavailable) {
+			t.Fatal("duplicate installed signatures", h, err)
+		}
+	}
 }
 
 type frozenRange struct {
@@ -341,6 +444,13 @@ func verifyRecoveredSnapshot(t *testing.T, image *genesis.Image, fixture, dst st
 	trust := chainsnapshot.Trust{Route: route, RegisteredID: opening.RegisteredID, AcceptedID: opening.AcceptedID, HistoryVersion: opening.Registration.HistoryVersion}
 	source, err := node.OpenNode(dst, image)
 	if err != nil {
+		t.Fatal(err)
+	}
+	job, err := source.History().PrepareStateRotation(t.Context(), trust, opening.Registration, opening.Target)
+	if err != nil {
+		t.Fatal("replay the recovered suffix for rotation", err)
+	}
+	if err := job.Close(); err != nil {
 		t.Fatal(err)
 	}
 	snap, err := source.History().ExportSnapshot(t.Context(), trust, opening.Registration, opening.Target)
