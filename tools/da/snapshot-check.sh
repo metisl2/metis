@@ -19,7 +19,7 @@ if "$node" "${export_args[@]}" "$run/incomplete.json" 2>"$run/missing-history.tx
   echo "Snapshot export accepted incomplete local history" >&2
   exit 1
 fi
-rg -Fxq 'Error: replay snapshot history to H2: restore height 1: pebble: not found' "$run/missing-history.txt"
+rg -Fq 'Error: replay snapshot history to H2: ' "$run/missing-history.txt"
 [[ ! -e "$run/incomplete.json" ]]
 go run ./cmd/metis-node replay signed --network "$work/source" --records "$work/history" --datadir "$run/archive" --resume --through 5 --expected-head "$work/head.json" > "$run/reference.json"
 "$node" "${export_args[@]}" "$run/snapshot.json"

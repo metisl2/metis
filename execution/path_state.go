@@ -1,13 +1,17 @@
 package execution
 
 import (
+	"bytes"
 	"context"
+	"fmt"
 	"sync"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core/rawdb"
 	"github.com/ethereum/go-ethereum/core/state"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/ethereum/go-ethereum/ethdb"
 	"github.com/ethereum/go-ethereum/trie"
 	"github.com/ethereum/go-ethereum/triedb"
 	"github.com/ethereum/go-ethereum/triedb/database"
@@ -114,6 +118,25 @@ func (r *pathNodeReader) Node(owner common.Hash, path []byte, hash common.Hash) 
 		if r.historical != nil {
 			return r.historical.Node(owner, path, hash)
 		}
+		if nodeRowAbsent(r.db.Disk(), owner, path) {
+			return nil, fmt.Errorf("%w: no row of the node: %w", database.ErrStateUnavailable, err)
+		}
 	}
 	return value, err
+}
+
+// nodeRowAbsent reports that the path database holds no row at the place of a
+// trie node. PathDB reports such a node as one of another hash, as it does a
+// row of other bytes, so the row is looked up to tell the two apart. A
+// database that fails to answer does not confirm the absence.
+func nodeRowAbsent(disk ethdb.KeyValueReader, owner common.Hash, path []byte) bool {
+	// The keys geth keeps the nodes of the account trie and of a storage
+	// trie under.
+	key := append(bytes.Clone(rawdb.TrieNodeAccountPrefix), path...)
+	if owner != (common.Hash{}) {
+		key = append(append(bytes.Clone(rawdb.TrieNodeStoragePrefix), owner.Bytes()...), path...)
+	}
+	held, err := disk.Has(key)
+
+	return err == nil && !held
 }

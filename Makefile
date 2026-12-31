@@ -65,6 +65,7 @@ test-go: contracts-build
 
 test-rust:
 	cargo test --workspace --locked
+	cargo test --locked -p metis-da-blob --no-default-features
 
 test-js: contracts-build
 	pnpm -r --filter '!@metisl2/integration' run test

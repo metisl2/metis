@@ -13,14 +13,19 @@ use sha2::{Digest, Sha256};
 use std::{cmp::Ordering, fmt, num::NonZeroU64};
 
 mod authority;
+mod authority_abi;
 pub mod history;
 
-pub use authority::{Authority, decode_authority};
+pub use authority::{Authority, blob_forks, decode_authority};
+pub use authority_abi::{
+    AuthorityWords, BlobForkWords, L1_AUTHORITY_TAG, authority_hash, authority_words,
+};
 
 const HOODI_GENESIS: alloy_primitives::B256 =
     alloy_primitives::b256!("bbe312868b376a3001692a646dd2d7d1e4406380dfd86b98aa8a34d1557c971b");
 const HOODI_GLOAS_SLOT: u64 = 143_616 * MAINNET.slots_per_epoch;
 
+#[derive(Debug, PartialEq, Eq)]
 struct Preset {
     historical_slots: u64,
     slots_per_epoch: u64,
@@ -277,7 +282,7 @@ fn decode_execution(h: &Value, hoodi_genesis: bool) -> Result<ExecutionHeader> {
     })
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Anchor {
     pub finalized: Root,
     pub fork_version: [u8; 4],
@@ -426,6 +431,14 @@ fn verify_anchor(auth: &Authority, e: &Value) -> Result<Anchor> {
         fixed(&h["beacon"]["state_root"])?,
     )?;
     executed_hash(h)?;
+    anchor_at(auth, e, f)
+}
+
+/// The Anchor a finalized header names, from its execution header. The caller
+/// has shown the header is finalized; this checks only its execution.
+fn anchor_at(auth: &Authority, e: &Value, f: &Value) -> Result<Anchor> {
+    let slot = num(&f["beacon"]["slot"])?;
+    let finalized = beacon(&f["beacon"])?;
     let executed = executed_hash(f)?;
     let el = execution(&e["header"])?;
     ensure!(el.hash == executed, "execution block hash");
@@ -584,6 +597,67 @@ impl Anchor {
             chunks(&self.fork_version),
         ])
     }
+}
+
+/// Who shows that an L1 source is finalized Ethereum history.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Finality {
+    /// The light client of the authority: sync-committee signatures from its
+    /// trusted checkpoint, and hash paths between successive sources.
+    LightClient,
+
+    /// The caller. Evidence is checked only for the association of its
+    /// finalized header with an execution header and that header's fields
+    /// ([`external`]): nothing here shows that the header is finalized, nor
+    /// that its Beacon root is canonical at its slot. The caller must show,
+    /// outside this crate, the whole of the History proof for every source it
+    /// used
+    /// ([proof.md §10.2](../../../docs/design/da-settlement/proof.md#102-history-facts-set)),
+    /// under one authenticated finalized Beacon checkpoint of the authority's
+    /// Ethereum, for example a registered history checkpoint:
+    ///
+    /// - that the Beacon block root of the source is canonical at its slot;
+    /// - that the block of that root is associated with the completed
+    ///   execution hash of the source;
+    /// - that the History Facts it proves this for are exactly those the
+    ///   replay collected: slot, Beacon block root and execution hash of
+    ///   every source, under the same commitment.
+    External,
+}
+
+impl Finality {
+    /// The first source, from its evidence.
+    pub fn anchor(self, auth: &Authority, evidence: &Value) -> Result<Anchor> {
+        match self {
+            Self::LightClient => auth.authenticate(evidence),
+            Self::External => external(auth, evidence),
+        }
+    }
+
+    /// A source after `parent`, from its History.
+    pub fn successor(self, auth: &Authority, parent: &Anchor, history: &Value) -> Result<Anchor> {
+        match self {
+            Self::LightClient => auth.successor(parent, history),
+            Self::External => {
+                let child = external(auth, &history["Evidence"])?;
+                ensure!(
+                    child.slot > parent.slot && child.number > parent.number,
+                    "non-advancing anchor"
+                );
+                Ok(child)
+            }
+        }
+    }
+}
+
+/// The Anchor an evidence describes, without authenticating its finality: no
+/// sync-committee signature, finality branch or trusted checkpoint is read.
+/// The finalized header's body must prove the execution header's hash, and
+/// the time and fee fields come from that execution header as in
+/// [`authenticate`]. See [`Finality::External`] for what the caller owes.
+pub fn external(auth: &Authority, e: &Value) -> Result<Anchor> {
+    ensure!(e["light"]["version"] == GLOAS, "finalized fork");
+    anchor_at(auth, e, &e["light"]["data"]["finalized_header"])
 }
 
 #[cfg(test)]

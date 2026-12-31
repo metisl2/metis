@@ -1,8 +1,48 @@
 mod common;
 
-use alloy_primitives::hex;
-use metis_da_blob::manifest::BatchBudgetError;
-use metis_da_blob::{BLOB_BYTES, SEGMENT_CONTEXT_BYTES, pair, segment_public_values};
+use alloy_primitives::{B256, hex};
+use metis_da_blob::BLOB_BYTES;
+use metis_da_blob::manifest::{BatchBudgetError, BatchManifest};
+use metis_protocol::normal::ReplayInputs;
+use metis_protocol::proof_artifact::AvailabilityStatement;
+
+/// Replay a Batch from its Blobs. With `kzg` this is `bind_replay`, which
+/// recomputes the commitment of every Blob. Without it the Blobs are already
+/// authenticated test inputs, supplied as a caller that verified them does,
+/// and the stream they unpack to is replayed with `bind_stream_with`. The
+/// fixture performs no Blob authentication itself.
+fn bind_replay(
+    manifest: &BatchManifest,
+    id: B256,
+    carriers: (&[B256], &[[u8; BLOB_BYTES]]),
+    max_raw_bytes: usize,
+    visit: impl FnMut(ReplayInputs) -> anyhow::Result<()>,
+) -> anyhow::Result<AvailabilityStatement> {
+    #[cfg(feature = "kzg")]
+    return manifest.bind_replay(id, carriers, max_raw_bytes, visit);
+
+    #[cfg(not(feature = "kzg"))]
+    {
+        use metis_da_blob::{CAPACITY, unpack_payload};
+
+        let (hashes, blobs) = carriers;
+        anyhow::ensure!(
+            blobs.len() == hashes.len() && hashes.len() == manifest.blob_count()?,
+            "invalid carrier length"
+        );
+        let length = usize::try_from(manifest.encoded_length)?;
+        let mut stream = Vec::with_capacity(length);
+
+        for blob in blobs {
+            let used = (length - stream.len()).min(CAPACITY);
+            stream.extend(unpack_payload(blob, used)?);
+        }
+
+        let schedule = metis_protocol::ReplaySchedule::client(manifest.network_instance_id);
+        let replayed = manifest.bind_stream_with(schedule, &stream, max_raw_bytes, visit)?;
+        manifest.available(id, hashes, replayed)
+    }
+}
 
 // Independent byte projection for signed fixture comparisons. Offsets refer
 // to canonical replay SSZ, including the two union selectors.
@@ -368,6 +408,7 @@ fn compact_batch_budget_with_dictionary() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "kzg")]
 #[test]
 fn compact_batch_statement_budget() -> anyhow::Result<()> {
     use metis_da_blob::manifest::{BatchManifest, blob_hash_root};
@@ -417,6 +458,7 @@ fn compact_batch_statement_budget() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "kzg")]
 #[test]
 fn scheduled_compact_replay() -> anyhow::Result<()> {
     use alloy_primitives::B256;
@@ -492,6 +534,7 @@ fn scheduled_compact_replay() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "kzg")]
 #[test]
 fn state_shard_carrier() -> anyhow::Result<()> {
     use metis_da_blob::{
@@ -571,8 +614,11 @@ fn state_shard_carrier() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "kzg")]
 #[test]
 fn published_segment_and_pair_match_go_blobs() -> anyhow::Result<()> {
+    use metis_da_blob::{SEGMENT_CONTEXT_BYTES, pair, segment_public_values};
+
     let blob = include_bytes!("../../../spec/testvectors/da/segment/blob.bin");
     let expected = include_bytes!("../../../spec/testvectors/da/segment/public.bin");
     let v: serde_json::Value = serde_json::from_str(include_str!(
@@ -710,7 +756,8 @@ fn zstd_and_plain_record_share_replay_commitment() -> anyhow::Result<()> {
     let signed = ReplayRecord::from_ssz_bytes(raw).unwrap();
     let unsigned = signed.replay_inputs().as_ssz_bytes();
     let expanded_bytes = 4 + 4 + 4 + unsigned.len();
-    let actual = m.bind_replay(
+    let actual = bind_replay(
+        &m,
         hash("Batch"),
         (&hashes, std::slice::from_ref(blob)),
         expanded_bytes,
@@ -720,24 +767,55 @@ fn zstd_and_plain_record_share_replay_commitment() -> anyhow::Result<()> {
         },
     )?;
     assert_eq!(actual, m.statement());
-    let error = m
-        .bind_replay(
-            hash("Batch"),
-            (&hashes, std::slice::from_ref(blob)),
-            expanded_bytes - 1,
-            |_| anyhow::bail!("visited record outside budget"),
-        )
-        .unwrap_err();
+    let error = bind_replay(
+        &m,
+        hash("Batch"),
+        (&hashes, std::slice::from_ref(blob)),
+        expanded_bytes - 1,
+        |_| anyhow::bail!("visited record outside budget"),
+    )
+    .unwrap_err();
     assert_eq!(
         error.downcast_ref::<BatchBudgetError>(),
         Some(&BatchBudgetError::Expanded)
     );
+
+    // A stream of another length is not the stream of the Manifest.
+    let stream = metis_da_blob::unpack_payload(blob, usize::try_from(m.encoded_length)?)?;
+    let schedule = metis_protocol::ReplaySchedule::client(m.network_instance_id);
+    let replayed = m.bind_stream_with(schedule, &stream, expanded_bytes, |_| Ok(()))?;
+    assert_eq!(
+        (replayed.batch(), replayed.replay_commitment()),
+        (m.id(), m.replay_commitment)
+    );
+
+    // The replayed stream is the statement only under the expected BatchID
+    // and the ordered hashes of the Manifest, and for the Manifest it was
+    // replayed with.
+    let id = hash("Batch");
+    assert_eq!(m.available(id, &hashes, replayed)?, m.statement());
+    assert!(m.available(B256::ZERO, &hashes, replayed).is_err());
+    assert!(m.available(id, &[], replayed).is_err());
+    assert!(m.available(id, &[hashes[0], hashes[0]], replayed).is_err());
+
+    // A Manifest that differs in a field the replay does not fold has not
+    // replayed this stream.
+    let mut other = m.clone();
+    other.encoded_length += 1;
+    assert!(other.available(other.id(), &hashes, replayed).is_err());
+    let short = &stream[..stream.len() - 1];
+    assert!(
+        m.bind_stream_with(schedule, short, expanded_bytes, |_| Ok(()))
+            .is_err()
+    );
+
     let mut tampered = signed;
     tampered.body.auction_mut().unwrap().selection.signed_time += 1;
     assert!(tampered.replay_inputs().verify_body_commitments().is_err());
     Ok(())
 }
 
+#[cfg(feature = "kzg")]
 #[test]
 fn maximum_signed_record_matches_geth_blobs() -> anyhow::Result<()> {
     use alloy_primitives::B256;
@@ -1047,6 +1125,28 @@ fn maximum_signed_record_matches_geth_blobs() -> anyhow::Result<()> {
             changed.bind_replay(changed.id(), (&hashes, &blobs), expanded_bytes, |_| Ok(()));
         assert!(result.is_err());
     }
+
+    // The root of the swapped order is not the root the Manifest commits to:
+    // the hashes are checked before any Blob is unpacked or record visited.
+    let mut reordered = hashes.clone();
+    reordered.swap(0, 1);
+    let mut root = manifest.clone();
+    root.blob_hashes_root = metis_da_blob::manifest::blob_hash_root(&reordered);
+    let mut visits = 0;
+    let error = root
+        .bind_replay(root.id(), (&hashes, &blobs), expanded_bytes, |_| {
+            visits += 1;
+            Ok(())
+        })
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("ordered Blob hashes differ from Manifest"),
+        "{error}"
+    );
+    assert_eq!(visits, 0);
+
     Ok(())
 }
 
@@ -1223,7 +1323,8 @@ fn check_single_blob_range(json: &str, on_chain: bool) -> anyhow::Result<()> {
     assert_eq!(values.replayCommitment, hash("replayCommitment")?);
     let blob = common::pack_blob(&bytes("stream")?);
     let hashes: Vec<B256> = serde_json::from_value(vector["blobVersionedHashes"].clone())?;
-    let result = manifest.bind_replay(
+    let result = bind_replay(
+        &manifest,
         manifest.id(),
         (&hashes, &[blob]),
         metis_da_blob::manifest::MAX_BATCH_BYTES,
@@ -1390,5 +1491,50 @@ fn proven_replay_stream_rejects_authentication_suffix_and_over_budget() -> anyho
         err.downcast_ref::<BatchBudgetError>(),
         Some(&BatchBudgetError::Expanded)
     );
+    Ok(())
+}
+
+// The ordered Blob hashes are checked before any record is visited, also for
+// a single Blob whose Manifest commits to another hash root.
+#[cfg(feature = "kzg")]
+#[test]
+fn mismatched_blob_root_visits_no_record() -> anyhow::Result<()> {
+    use alloy_primitives::B256;
+    use metis_da_blob::manifest::BatchManifest;
+
+    let v: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../spec/testvectors/da/segment/manifest.json"
+    ))?;
+    let m: BatchManifest = serde_json::from_value(v["Manifest"].clone())?;
+    let hashes: Vec<B256> = serde_json::from_value(v["BlobVersionedHashes"].clone())?;
+    let blob = include_bytes!("../../../spec/testvectors/da/segment/blob.bin");
+    let replay = |manifest: &BatchManifest| {
+        let mut visits = 0;
+        let result = manifest.bind_replay(
+            manifest.id(),
+            (&hashes, std::slice::from_ref(blob)),
+            usize::MAX,
+            |_| {
+                visits += 1;
+                Ok(())
+            },
+        );
+        (visits, result)
+    };
+
+    let mut changed = m.clone();
+    changed.blob_hashes_root.0[0] ^= 1;
+    let (visits, result) = replay(&changed);
+    assert!(
+        result
+            .unwrap_err()
+            .to_string()
+            .contains("ordered Blob hashes differ from Manifest")
+    );
+    assert_eq!(visits, 0);
+
+    let (visits, result) = replay(&m);
+    assert_eq!(result?, m.statement());
+    assert_eq!(visits, 1);
     Ok(())
 }

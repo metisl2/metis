@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"errors"
 	"math/big"
+	"strings"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/rawdb"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/params"
+	"github.com/ethereum/go-ethereum/rlp"
 	"github.com/ethereum/go-ethereum/trie"
 )
 
@@ -170,6 +172,52 @@ func TestStoredExecutionEnvironment(t *testing.T) {
 			}
 		} else if header != nil || !errors.Is(err, ErrHeaderUnavailable) || body != nil {
 			t.Fatalf("accepted stored execution data with mix digest %x", mix)
+		}
+	}
+}
+
+// An installed header whose row is gone is missing history. A stored header
+// that is not the block's, or that is no Metis header, is a fault of its own.
+func TestRequireExecutionHeader(t *testing.T) {
+	t.Parallel()
+	db := rawdb.NewMemoryDatabase()
+	header := &types.Header{Number: big.NewInt(7), Extra: []byte{1}}
+	block := header.Hash()
+
+	if _, _, err := RequireExecutionHeader(db, block, 7); !errors.Is(err, ErrMissingExecutionHeader) || !errors.Is(err, ErrMissingRow) {
+		t.Fatalf("no header row: %v", err)
+	}
+
+	rawdb.WriteHeader(db, header)
+	got, raw, err := RequireExecutionHeader(db, block, 7)
+	if err != nil || got.Hash() != block || !bytes.Equal(raw, rawdb.ReadHeaderRLP(db, block, 7)) {
+		t.Fatalf("stored header: %v", err)
+	}
+
+	other := types.CopyHeader(header)
+	other.Extra = []byte{2}
+	mixed := types.CopyHeader(header)
+	mixed.MixDigest = common.Hash{1}
+	for want, stored := range map[string]*types.Header{
+		"is not the header of": other,
+		"has a mix digest":     mixed,
+	} {
+		// Each is stored under the hash a caller asks for: its own for the
+		// header with a mix digest, the block's for the other header.
+		hash := block
+		if stored == mixed {
+			hash = mixed.Hash()
+		}
+		encoded, err := rlp.EncodeToBytes(stored)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Put(headerKey(7, hash), encoded); err != nil {
+			t.Fatal(err)
+		}
+		_, _, err = RequireExecutionHeader(db, hash, 7)
+		if err == nil || errors.Is(err, ErrMissingRow) || !strings.Contains(err.Error(), want) {
+			t.Fatalf("%s: %v", want, err)
 		}
 	}
 }

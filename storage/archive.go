@@ -337,7 +337,7 @@ func ReadWitnessIndex(db ethdb.KeyValueReader, h uint64) (WitnessIndex, error) {
 	return WitnessIndex{binary.BigEndian.Uint64(raw), common.BytesToHash(raw[8:])}, nil
 }
 func ReadWitnessPart(db ethdb.KeyValueReader, h, part uint64) ([]byte, error) {
-	return db.Get(witnessPartKey(h, part))
+	return ReadRequired(db, witnessPartKey(h, part))
 }
 
 func ReadArchive(db ethdb.KeyValueReader, h uint64) (record, witness []byte, err error) {
@@ -415,16 +415,18 @@ func ArchiveSourceKey(h uint64) []byte {
 }
 
 func ReadArchiveSource(db ethdb.KeyValueReader, h uint64) ([]byte, error) {
-	key := ArchiveSourceKey(h)
-	has, err := db.Has(key)
-	if err != nil || !has {
+	ref, err := readOptional(db, ArchiveSourceKey(h))
+	if err != nil || ref == nil {
 		return nil, err
 	}
-	ref, err := db.Get(key)
-	if err != nil {
-		return nil, err
-	}
-	return db.Get(ref)
+	return ReadRequired(db, ref)
+}
+
+// ReadCandidateOpening returns the RLP opening of the candidate a height
+// executed and rejected, for its execution hash or its block size. It is nil
+// for other heights and once the Witness of the height is pruned.
+func ReadCandidateOpening(db ethdb.KeyValueReader, h uint64) ([]byte, error) {
+	return readOptional(db, CandidateKey(h))
 }
 
 func NativeSnapshotKey(root common.Hash) []byte { return append([]byte("native/"), root[:]...) }

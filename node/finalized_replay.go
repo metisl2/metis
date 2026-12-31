@@ -77,7 +77,7 @@ func (n *workingState) verifyStoredTransition(ctx context.Context, height uint64
 			}
 			ref = ref[common.HashLength:]
 		}
-		data, err := n.cl.Get(storage.ReplayKey(height))
+		data, err := storage.ReadRequired(n.cl, storage.ReplayKey(height))
 		if err != nil {
 			return transition{}, nil, err
 		}
@@ -127,7 +127,7 @@ func (n *workingState) checkRetainedRange(height uint64, id common.Hash, finaliz
 	if r.id != id || r.finalized != finalized || r.start == 0 {
 		r = retainedRange{id: id, finalized: finalized}
 		if finalized {
-			raw, err := n.cl.Get(finalityEvidenceKey(id))
+			raw, err := storage.ReadRequired(n.cl, finalityEvidenceKey(id))
 			if err != nil {
 				return err
 			}
@@ -141,7 +141,7 @@ func (n *workingState) checkRetainedRange(height uint64, id common.Hash, finaliz
 			}
 			r.start, r.end = first.StartHeight, last.EndHeight
 		} else {
-			raw, err := n.cl.Get(signatureArtifactKey(id))
+			raw, err := storage.ReadRequired(n.cl, signatureArtifactKey(id))
 			if err != nil {
 				return err
 			}

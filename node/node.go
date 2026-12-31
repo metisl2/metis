@@ -729,8 +729,11 @@ func (n *History) NativeAtHead(h protocol.Head) (state.BidState, error) {
 	if h.H == 0 {
 		return n.image.BidState()
 	}
-	stored, err := n.stateDB.Get(storage.NativeSnapshotKey(h.ConsensusRoot))
+	stored, err := storage.ReadRequired(n.stateDB, storage.NativeSnapshotKey(h.ConsensusRoot))
 	if err != nil {
+		if errors.Is(err, storage.ErrMissingRow) {
+			return state.BidState{}, &execution.MissingHistory{Kind: "native state", Unit: "H", Height: h.H}
+		}
 		return state.BidState{}, err
 	}
 	var native nativeSnapshot
@@ -810,6 +813,7 @@ func (n *installer) archiveTransition(next transition, plan common.Hash, replay 
 	if err != nil {
 		return err
 	}
+
 	if err = n.archiveRecordSource(rows, next, plan); err != nil {
 		return err
 	}
@@ -952,6 +956,13 @@ func (n *workingState) replayTo(ctx context.Context, height uint64, observe func
 	for n.head.H < height {
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+
+		// Every transition opens on the execution header of its parent. The
+		// chain reader gives no reason for a header it does not return, so a
+		// header row that is gone is told apart here from a failed replay.
+		if _, _, err := storage.RequireExecutionHeader(n.el, n.head.ExecutionHash, n.head.E); err != nil {
+			return fmt.Errorf("restore height %d: %w", n.head.H+1, err)
 		}
 		next, r, err := n.verifyStoredTransition(ctx, n.head.H+1)
 		if err != nil {

@@ -66,6 +66,7 @@ impl<'de> Visitor<'de> for FieldVisitor {
 }
 
 /// An Ethereum network validated against the supported V1 profiles.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Authority {
     network: Value,
     pub(super) genesis: B256,
@@ -143,6 +144,11 @@ impl Authority {
     pub fn check_published_schedule(&self, published: &super::Anchor) -> Result<()> {
         self.schedule.fraction_at(published.time)?;
         Ok(())
+    }
+
+    /// Validate a network file the way the node reads it.
+    pub fn from_json(auth: &Value) -> Result<Self> {
+        Self::parse(auth)
     }
 
     /// Validate a network file or an approved parent, including all configured forks.
@@ -258,6 +264,14 @@ const TIME_FORKS: &[(&str, Option<&str>)] = &[
     ("bpo5Time", Some("bpo5")),
 ];
 
+/// The blob forks of the authority: the activation key of each and its
+/// schedule name, in activation order.
+pub fn blob_forks() -> impl Iterator<Item = (&'static str, &'static str)> {
+    TIME_FORKS
+        .iter()
+        .filter_map(|&(time, name)| name.map(|name| (time, name)))
+}
+
 fn check_fields(value: &Value, allowed: &[&str]) -> Result<()> {
     for key in value
         .as_object()
@@ -326,12 +340,14 @@ fn check_chain(config: &Value) -> Result<()> {
     Ok(())
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct BlobFork {
     time: u64,
     max: i64,
     fraction: NonZeroU64,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct BlobSchedule(Vec<BlobFork>);
 
 impl BlobSchedule {

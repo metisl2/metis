@@ -97,6 +97,9 @@ func HasArchivedSourceHistory(db ethdb.KeyValueReader, parent, child common.Hash
 	return db.Has(sourceKey(sourceRefPrefix, parent, child))
 }
 
+// ReadSourceHistory reads the installed replay copy of a source history, else
+// the staged proof its reference names. A history held by neither is
+// ErrMissingRow.
 func ReadSourceHistory(db ethdb.KeyValueReader, parent, child common.Hash) (history []byte, carried bool, err error) {
 	replay := ReplaySourceKey(parent, child)
 	installed, err := db.Has(replay)
@@ -104,14 +107,14 @@ func ReadSourceHistory(db ethdb.KeyValueReader, parent, child common.Hash) (hist
 		return nil, false, err
 	}
 	if installed {
-		history, err := db.Get(replay)
+		history, err := ReadRequired(db, replay)
 		return history, false, err
 	}
-	ref, err := db.Get(sourceKey(sourceRefPrefix, parent, child))
+	ref, err := ReadRequired(db, sourceKey(sourceRefPrefix, parent, child))
 	if err != nil {
 		return nil, false, err
 	}
-	history, err = db.Get(ref)
+	history, err = ReadRequired(db, ref)
 	return history, !bytes.Equal(ref, SourceWitnessKey(parent, child)), err
 }
 
