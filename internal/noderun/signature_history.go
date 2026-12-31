@@ -1,11 +1,13 @@
 package noderun
 
 import (
+	"bufio"
 	"context"
 	"encoding/gob"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 
@@ -124,11 +126,11 @@ func (s *service) syncEvidenceSuffix(ctx context.Context, step *historyStep, sta
 	if err := s.stageEvidenceSuffix(ctx, from, parent, start, end, m, file); err != nil {
 		return err
 	}
-	decoder := gob.NewDecoder(file) // #nosec G709 -- private unlinked file encoded locally from typed records below.
+	reader := bufio.NewReader(file)
 	load := func(h uint64) (metisnode.EvidenceHeight, error) {
 		var row stagedHeight
 		var input metisnode.EvidenceHeight
-		if err := decoder.Decode(&row); err != nil {
+		if err := gob.NewDecoder(reader).Decode(&row); err != nil { // #nosec G709 -- private unlinked file of locally encoded rows.
 			return input, err
 		}
 		if err := protocol.UnmarshalSSZ(&input.Record, row.Record); err != nil {
@@ -161,7 +163,6 @@ func (s *service) stageEvidenceSuffix(ctx context.Context, from peer.ID, parent 
 	// Keep one height in memory. A single authenticated settlement can
 	// contain 64 expanded Batches and many more than 1024 heights. The old
 	// admission budget still applies to standalone signature proof downloads.
-	encoder := gob.NewEncoder(file)
 	var used, expanded int
 	var batch int
 	s.mu.Lock()
@@ -184,6 +185,7 @@ func (s *service) stageEvidenceSuffix(ctx context.Context, from peer.ID, parent 
 		if h > base && h <= parent.H {
 			h = parent.H + 1
 		}
+		parentSlot := cursor.Published.BeaconSlot
 		input, err := s.fetchEvidenceHeight(ctx, peers, h, view, &cursor)
 		if errors.Is(err, l1source.ErrFinalityConflict) {
 			return s.confirmArchiveFailure(err)
@@ -217,7 +219,7 @@ func (s *service) stageEvidenceSuffix(ctx context.Context, from peer.ID, parent 
 				return errors.New("finalized replay inputs exceed expanded Batch budget")
 			}
 		}
-		if err := encoder.Encode(row); err != nil {
+		if err := row.stage(file, &cursor, h > base && cursor.Published.BeaconSlot > parentSlot); err != nil {
 			return err
 		}
 		if h == end {
@@ -226,6 +228,24 @@ func (s *service) stageEvidenceSuffix(ctx context.Context, from peer.ID, parent 
 	}
 	_, err := file.Seek(0, io.SeekStart)
 	return err
+}
+
+// Encode independent rows. A delayed L1 endpoint can require the original
+// UPDATE long after the download has advanced past it. Read only its Source.
+func (row *stagedHeight) stage(file *os.File, cursor *metisnode.ArchiveCursor, published bool) error {
+	if published {
+		offset, err := file.Seek(0, io.SeekCurrent)
+		if err != nil {
+			return err
+		}
+		cursor.IndexPublishedSource(func() ([]byte, error) {
+			var prior struct{ Source []byte }
+			section := io.NewSectionReader(file, offset, math.MaxInt64-offset)
+			err := gob.NewDecoder(section).Decode(&prior) // #nosec G709 -- private unlinked staging row.
+			return prior.Source, err
+		})
+	}
+	return gob.NewEncoder(file).Encode(row)
 }
 
 // Serialize final admission and publication after all network reads have completed.

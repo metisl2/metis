@@ -606,11 +606,21 @@ func (n *Node) prepareEvidenceRange(ctx context.Context, j protocol.SignaturePub
 			}
 			return input.Record, err
 		}
+		parent := work.source.parent.BeaconSlot
 		step, err := work.preflightReplay(ctx, &input, &outbox, n.haltSource)
 		if err != nil {
 			return input.Record, err
 		}
-		return input.Record, n.stageEvidenceStep(intent, step)
+		if err := n.stageEvidenceStep(intent, step); err != nil {
+			return input.Record, err
+		}
+		if work.replaySource != nil && work.source.parent.BeaconSlot > parent {
+			work.tentative.indexPublished(func() ([]byte, error) {
+				row, err := readEvidenceStep(n.cl, h)
+				return row.Source, err
+			})
+		}
+		return input.Record, nil
 	}
 	return summarizeSpans(j, spans, replay, n.image.Schedule)
 }

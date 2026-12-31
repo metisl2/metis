@@ -232,6 +232,11 @@ func TestTentativeFinalityConflict(t *testing.T) {
 			s := serviceAtGenesis(t, src, "")
 			cur := s.node.GenesisArchiveCursor()
 			before := cur.Head
+			spool, err := os.CreateTemp(t.TempDir(), "sources-")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = spool.Close() }()
 			for h := uint64(1); h <= tc.through; h++ {
 				b, err := remote.node.ExportBundle(h)
 				if err != nil {
@@ -241,9 +246,14 @@ func TestTentativeFinalityConflict(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
+				parent := cur.Published.BeaconSlot
 				cur, _, err = s.node.History().AdvanceArchiveCursor(ctx, cur, r, b)
 				if err != nil {
 					t.Fatal(h, err)
+				}
+				row := stagedHeight{Record: b.Record, Source: b.Source, Witness: b.Witness}
+				if err := row.stage(spool, &cur, cur.Published.BeaconSlot > parent); err != nil {
+					t.Fatal(err)
 				}
 			}
 			// Source authentication precedes admission of a peer's L2 input.

@@ -17,6 +17,7 @@ import (
 type observedInterval struct {
 	parent, child l1source.Anchor
 	history       *l1source.History
+	read          func() ([]byte, error)
 	prev          *observedInterval
 }
 type sourceTrail struct {
@@ -27,8 +28,9 @@ func (t *sourceTrail) advance(parent, child l1source.Anchor, h *l1source.History
 	if h == nil {
 		return
 	}
-	just := &observedInterval{parent, child, h, t.published}
+	just := &observedInterval{parent: parent, child: child, history: h}
 	if published {
+		just.prev = t.published
 		t.published = just
 		if t.candidate != nil && t.candidate.child.BeaconSlot <= child.BeaconSlot {
 			t.candidate = nil
@@ -36,6 +38,39 @@ func (t *sourceTrail) advance(parent, child l1source.Anchor, h *l1source.History
 	} else if t.candidate == nil || t.candidate.child.BeaconSlot < child.BeaconSlot {
 		t.candidate = just
 	}
+}
+
+// IndexPublishedSource replaces an in-memory opening with a reference
+// to its private staging row. Keep only the unpublished candidate hot.
+// The reader must remain valid until the tentative replay is reconciled.
+func (c *ArchiveCursor) IndexPublishedSource(read func() ([]byte, error)) {
+	c.sources.indexPublished(read)
+}
+
+func (t *sourceTrail) indexPublished(read func() ([]byte, error)) {
+	if t.published == nil {
+		return
+	}
+	latest := *t.published
+	latest.history, latest.read = nil, read
+	t.published = &latest
+}
+
+// Reopen only for an out-of-order observation or an actual contradiction.
+// Detach the evidence from the staging file before reporting a conflict.
+func (i *observedInterval) open() (*observedInterval, error) {
+	if i == nil || i.read == nil {
+		return i, nil
+	}
+	raw, err := i.read()
+	if err != nil {
+		return nil, err
+	}
+	var h l1source.History
+	if err := json.Unmarshal(raw, &h); err != nil {
+		return nil, err
+	}
+	return &observedInterval{parent: i.parent, child: i.child, history: &h}, nil
 }
 
 // ResumeAfterSnapshot changes from a reconstructed proof prefix to the
@@ -66,15 +101,23 @@ func (t sourceTrail) compare(parent, child l1source.Anchor, h *l1source.History,
 		return err
 	}
 	if errors.Is(err, l1source.ErrFinalityConflict) {
-		return &sourceContradiction{t.published, h}
+		prior, readErr := t.published.open()
+		if readErr != nil {
+			return readErr
+		}
+		return &sourceContradiction{prior, h}
 	}
 	if child.BeaconSlot <= parent.BeaconSlot {
 		for interval := t.published; interval != nil; interval = interval.prev {
 			if child.BeaconSlot <= interval.parent.BeaconSlot {
 				continue
 			}
-			if _, check := interval.history.CheckEndpoint(child); errors.Is(check, l1source.ErrFinalityConflict) {
-				return &sourceContradiction{interval, h}
+			known, readErr := interval.open()
+			if readErr != nil {
+				return readErr
+			}
+			if _, check := known.history.CheckEndpoint(child); errors.Is(check, l1source.ErrFinalityConflict) {
+				return &sourceContradiction{known, h}
 			}
 			break
 		}
