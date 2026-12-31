@@ -37,6 +37,7 @@ func (a *Archive) chooseFrozen(ctx context.Context, active collection, schedule 
 }
 
 func (a *Archive) findFrozen(ctx context.Context, active collection, schedule protocol.Schedule, policy CollectionPolicy, load func(context.Context, uint64) ([]byte, error), current *Prepared) (*Prepared, error) {
+	selected := current
 	if current != nil {
 		if err := a.checkWitnessOpen(current.ID); err != nil {
 			return nil, fmt.Errorf("selected batch %s: %w. Check the settlement target and Accepted anchor", current.ID, err)
@@ -60,7 +61,7 @@ func (a *Archive) findFrozen(ctx context.Context, active collection, schedule pr
 	if current != nil && policy.WatchTail != nil && current.Manifest.EndHeight >= active.End && current.Manifest.EndHeight <= policy.Through {
 		pending = append(pending, *current)
 	}
-	alternative, err := a.alternative(ctx, active, schedule, policy, current, &pending)
+	alternative, err := a.alternative(ctx, active, schedule, policy, selected, &pending)
 	if err != nil {
 		return nil, err
 	}
@@ -68,19 +69,9 @@ func (a *Archive) findFrozen(ctx context.Context, active collection, schedule pr
 	// probe. Checking KZG and the pins may itself outlast upstream catch-up.
 	var watch uint64
 	if alternative == nil {
-		slices.SortFunc(pending, func(a, b Prepared) int { return cmp.Compare(a.Manifest.EndHeight, b.Manifest.EndHeight) })
-		for _, p := range pending {
-			if err := ctx.Err(); err != nil {
-				return nil, err
-			}
-			err := a.verifyCandidate(p, schedule, active)
-			if err == nil {
-				watch = p.Manifest.EndHeight
-				break
-			}
-			if !unusableCandidate(err) {
-				return nil, err
-			}
+		watch, err = a.nearestCompleteTail(ctx, active, schedule, pending)
+		if err != nil {
+			return nil, err
 		}
 	}
 	if current != nil {
@@ -99,6 +90,23 @@ func (a *Archive) findFrozen(ctx context.Context, active collection, schedule pr
 		policy.WatchTail(watch)
 	}
 	return alternative, nil
+}
+
+func (a *Archive) nearestCompleteTail(ctx context.Context, active collection, schedule protocol.Schedule, pending []Prepared) (uint64, error) {
+	slices.SortFunc(pending, func(a, b Prepared) int { return cmp.Compare(a.Manifest.EndHeight, b.Manifest.EndHeight) })
+	for _, p := range pending {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+		err := a.verifyCandidate(p, schedule, active)
+		if err == nil {
+			return p.Manifest.EndHeight, nil
+		}
+		if !unusableCandidate(err) {
+			return 0, err
+		}
+	}
+	return 0, nil
 }
 
 func unusableCandidate(err error) bool {
@@ -151,11 +159,9 @@ func (a *Archive) alternative(ctx context.Context, active collection, schedule p
 		switch {
 		case err == nil:
 			return &p, nil
-		case errors.Is(err, errUnusableArtifact):
-			if policy.ReadInstalled != nil {
-				repairs = append(repairs, p)
-			}
-		case errors.Is(err, errPrefixMismatch), errors.Is(err, ErrPreparedInputReleased):
+		case errors.Is(err, errUnusableArtifact) && policy.ReadInstalled != nil:
+			repairs = append(repairs, p)
+		case unusableCandidate(err):
 		default:
 			return nil, err
 		}
@@ -163,15 +169,20 @@ func (a *Archive) alternative(ctx context.Context, active collection, schedule p
 	if err := it.Error(); err != nil {
 		return nil, err
 	}
+	return a.repairAlternative(ctx, active, schedule, policy.ReadInstalled, repairs)
+}
+
+// Do not read any signed records until all complete candidates are exhausted.
+func (a *Archive) repairAlternative(ctx context.Context, active collection, schedule protocol.Schedule, load func(context.Context, uint64) ([]byte, error), repairs []Prepared) (*Prepared, error) {
 	for _, p := range repairs {
-		err := a.repair(ctx, p, schedule, policy.ReadInstalled)
+		err := a.repair(ctx, p, schedule, load)
 		if a.handoffErr != nil {
 			return nil, a.handoffErr
 		}
 		if err == nil && !active.First.IsZero() {
 			err = a.verifyCandidate(p, schedule, active)
 		}
-		if errors.Is(err, errUnusableArtifact) || errors.Is(err, ErrPreparedInputReleased) || errors.Is(err, errPrefixMismatch) {
+		if unusableCandidate(err) {
 			continue
 		}
 		if err != nil {

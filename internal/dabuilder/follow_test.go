@@ -988,11 +988,43 @@ func TestBacklogAdmissionAfterIdleWait(t *testing.T) {
 	check(t, b.refresh(ctx))
 	page, e := live.Selected(ctx, start)
 	check(t, e)
+	t.Run("full backlog permits reuse but no new signed read", func(t *testing.T) {
+		var signed atomic.Int32
+		var firstEL types.Header
+		check(t, rlp.DecodeBytes(elRaw, &firstEL))
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/committed/1" && r.URL.Query().Get("form") == "header" {
+				_ = json.NewEncoder(w).Encode(struct {
+					Head            protocol.Head
+					ResultHeader    *protocol.ResultHeader
+					ExecutionHeader *types.Header
+				}{heads[1], &r1.Header, &firstEL})
+				return
+			}
+			signed.Add(1)
+			w.WriteHeader(http.StatusGone)
+		}))
+		defer srv.Close()
+		limits := &Capacity{MaxPendingBatches: 1, live: live, dir: t.TempDir()}
+		if live.Pending() != 1 {
+			t.Fatal("expected full backlog")
+		}
+		src := commitSource{capacity: limits, url: srv.URL, schedule: v1Schedule}
+		next := da.SettlementTarget{Instance: common.Hash{7}}
+		probe := func(context.Context) (da.SettlementTarget, protocol.Head, error) { return next, heads[0], nil }
+		for _, parent := range heads[:2] {
+			check(t, collectWhileCurrent(ctx, a, src, time.Minute, parent, next, heads[0], probe))
+		}
+		covered, e := a.CoveredHead(heads[0], next, v1Schedule, func(h uint64) (protocol.Head, error) { return heads[h], nil })
+		if e != nil || covered != heads[1] || signed.Load() != 0 || !live.Health().BacklogPaused {
+			t.Fatalf("covered H%d, signed reads %d, health %+v: %v", covered.H, signed.Load(), live.Health(), e)
+		}
+	})
 	for _, reason := range []string{"backlog", "disk"} {
 		t.Run(reason, func(t *testing.T) {
 			live.Progress(page.Cursor)
 			limits := &Capacity{MinFreeBytes: 1, MaxPendingBatches: 1, live: live, dir: t.TempDir()}
-			if !limits.canCollect(b.head, protocol.Head{}, time.Time{}) {
+			if !limits.canStart() {
 				t.Fatal("expected room for H2")
 			}
 			if live.Pending() != 0 {
@@ -1113,8 +1145,7 @@ func TestCapacityAndGenesis(t *testing.T) {
 		t.Fatal(e)
 	}
 	c.dir = t.TempDir()
-	head := protocol.Head{H: 50}
-	if c.canCollect(head, protocol.Head{H: 20}, time.Now().Add(time.Minute)) || !c.canCollect(head, head, time.Now().Add(time.Minute)) || c.canCollect(head, protocol.Head{}, time.Time{}) {
+	if c.canStart() {
 		t.Fatal("only the original active collection may finish at capacity")
 	}
 	if !live.Health().BacklogPaused || live.Health().Ready {
@@ -1123,7 +1154,7 @@ func TestCapacityAndGenesis(t *testing.T) {
 	cursor.Version, _ = live.Resume(cursor)
 	cursor.After = prev
 	live.Progress(cursor)
-	if !c.canCollect(head, protocol.Head{}, time.Time{}) || live.Health().BacklogPaused || live.Pending() != 1 {
+	if !c.canStart() || live.Health().BacklogPaused || live.Pending() != 1 {
 		t.Fatal(live.Health())
 	}
 	t.Chdir("../..")

@@ -205,15 +205,6 @@ type Capacity struct {
 	live              *prepared.Live
 }
 
-// An outstanding deadline belongs only to the original collection. After
-// reparenting, resumeCollection may start a different Batch.
-func (c *Capacity) canCollect(head, parent protocol.Head, deadline time.Time) bool {
-	if !deadline.IsZero() && parent == head {
-		return true
-	}
-	return c.canStart()
-}
-
 func (c *Capacity) canStart() bool {
 	return c.space() && (c.MaxPendingBatches == 0 || c.live.Pending() < c.MaxPendingBatches)
 }
@@ -414,7 +405,7 @@ func (s commitSource) followCollections(ctx context.Context, a *da.Archive, img 
 		return settlementRoute(check, route, img, a, s.installed(check))
 	}}
 	for ctx.Err() == nil {
-		deadline, parent, err := a.SealExpiredCollection(ctx, s.schedule)
+		deadline, _, err := a.SealExpiredCollection(ctx, s.schedule)
 		if err == nil {
 			var ready bool
 			ready, err = probeCollection(ctx, deadline, b.refresh)
@@ -423,14 +414,6 @@ func (s commitSource) followCollections(ctx context.Context, a *da.Archive, img 
 			}
 		}
 		if err == nil {
-			if !s.capacity.canCollect(b.head, parent, deadline) {
-				select {
-				case <-ctx.Done():
-					return ctx.Err()
-				case <-time.After(time.Second):
-					continue
-				}
-			}
 			err = collectWhileCurrent(ctx, a, s, duration, b.head, b.start.Target, b.accepted, b.probe)
 		}
 		if errors.Is(err, syscall.ENOSPC) {
@@ -543,7 +526,17 @@ func collectWhileCurrent(ctx context.Context, a *da.Archive, src commitSource, d
 	if cause := context.Cause(collecting); !errors.Is(cause, context.Canceled) && (err == nil || errors.Is(err, context.Canceled) || errors.Is(err, cause)) {
 		err = cause
 	}
-	if errors.Is(err, changed) || errors.Is(err, errTailInstalled) || errors.Is(err, paused) {
+	if errors.Is(err, paused) {
+		// Wait outside the archive writer lock and refresh the settlement
+		// cursor before checking for a newly reusable task.
+		select {
+		case <-ctx.Done():
+			return context.Cause(ctx)
+		case <-time.After(readRetryInterval):
+			return nil
+		}
+	}
+	if errors.Is(err, changed) || errors.Is(err, errTailInstalled) {
 		return nil
 	}
 	return err

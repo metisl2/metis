@@ -29,7 +29,8 @@ type CollectionPolicy struct {
 	InstalledHead func(context.Context, uint64) (protocol.Head, error)
 	// WatchTail arms a wake-up only for a complete local candidate.
 	WatchTail func(uint64)
-	// CheckCapacity runs after preflight and before advancing the encoder.
+	// CheckCapacity gates a fresh read and each new admission after preflight.
+	// Reusing a frozen task and replaying durable inputs consume no new slot.
 	CheckCapacity func(ctx context.Context, first bool) error
 	// ReadInstalled probes a reusable batch tail without waiting for future records.
 	// A nil record with no error means the height is unavailable.
@@ -116,12 +117,13 @@ func (a *Archive) Collect(ctx context.Context, parent protocol.Head, target Sett
 	}
 	// A replacement is an independent obligation. Seal it before a
 	// potentially blocking repair, preserving the original selection.
-	if selected && !active.First.IsZero() && (choice == preferred || active.expired()) {
+	reuseCurrent := selected && choice != nil && choice.ID == current.ID
+	if selected && !active.First.IsZero() && (reuseCurrent || active.expired()) {
 		if err := a.sealPending(ctx, active, schedule); err != nil {
 			return Prepared{}, err
 		}
 		active = collection{Parent: parent, Target: target, End: parent.H, Compress: policy.Compress}
-		if choice != preferred {
+		if !reuseCurrent {
 			choice, err = a.chooseFrozen(ctx, active, schedule, policy, load, preferred)
 			if err != nil {
 				return Prepared{}, err
@@ -131,7 +133,7 @@ func (a *Archive) Collect(ctx context.Context, parent protocol.Head, target Sett
 	if choice == nil || active.expired() {
 		return a.collectActive(ctx, active, schedule, policy, load)
 	}
-	if choice == preferred {
+	if selected && choice.ID == current.ID {
 		if err := a.ensureSelected(ctx, current, schedule, load); err != nil {
 			return Prepared{}, err
 		}
@@ -179,6 +181,11 @@ func (a *Archive) sealPending(ctx context.Context, pending collection, schedule 
 }
 
 func (a *Archive) collectActive(ctx context.Context, active collection, schedule protocol.Schedule, policy CollectionPolicy, load func(context.Context, uint64) ([]byte, error)) (Prepared, error) {
+	if active.First.IsZero() && policy.CheckCapacity != nil {
+		if err := policy.CheckCapacity(ctx, true); err != nil {
+			return Prepared{}, err
+		}
+	}
 	batch := batchStream{previous: replayLink{parent: active.Parent}}
 	if err := batch.collect(ctx, a, &active, schedule, policy, load); err != nil {
 		return Prepared{}, err

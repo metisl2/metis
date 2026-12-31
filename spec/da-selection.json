@@ -5,7 +5,7 @@
     "status": {"404": "future height", "503": "temporarily unavailable", "410": "signed material durably retired"}
   },
   "admission": {
-    "backlog": "first record",
+    "backlog": "before the first fresh read and again at first admission, after checking reusable work",
     "disk": "known free bytes above watermark before each new record",
     "deadline": "persisted first admission plus MaxCollectDuration, including source and disk waits"
   },
