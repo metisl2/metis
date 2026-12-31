@@ -14,6 +14,7 @@ import (
 
 	"github.com/ethereum/go-ethereum/crypto/kzg4844"
 
+	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/da"
 	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/jsonfile"
@@ -56,23 +57,6 @@ func TestSignedModesPersistence(t *testing.T) {
 	m, blobs, err := da.BuildBatch(raw, img.Schedule)
 	if err != nil {
 		t.Fatal(err)
-	}
-	writeBatch := func(t *testing.T, m da.BatchManifest, blobs []kzg4844.Blob) string {
-		t.Helper()
-		dir := t.TempDir()
-		data, err := json.Marshal(m)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(dir, "manifest.json"), data, 0600); err != nil {
-			t.Fatal(err)
-		}
-		for i := range blobs {
-			if err := os.WriteFile(filepath.Join(dir, fmt.Sprintf("%d.blob", i)), blobs[i][:], 0600); err != nil {
-				t.Fatal(err)
-			}
-		}
-		return dir
 	}
 	batch := writeBatch(t, m, blobs)
 	t.Run("final segment over budget", func(t *testing.T) {
@@ -205,5 +189,89 @@ func TestSignedModesPersistence(t *testing.T) {
 	}
 	if got != want {
 		t.Fatalf("Batch head differs from independent vector: %+v", got)
+	}
+}
+
+func writeBatch(t *testing.T, m da.BatchManifest, blobs []kzg4844.Blob) string {
+	t.Helper()
+	dir := t.TempDir()
+	data, err := json.Marshal(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "manifest.json"), data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	for i := range blobs {
+		if err := os.WriteFile(filepath.Join(dir, fmt.Sprintf("%d.blob", i)), blobs[i][:], 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return dir
+}
+
+func TestSignedResumeHistory(t *testing.T) {
+	fixture := t.TempDir()
+	testarchive.Extract(t, "../noderun/testdata/settlement-conflict.tar.gz", fixture)
+	img, err := genesis.BuildApproved(filepath.Join(fixture, "source"), "../../contracts/out")
+	if err != nil {
+		t.Fatal(err)
+	}
+	history := filepath.Join(fixture, "history")
+	read := func(file string) []byte {
+		t.Helper()
+		b, err := os.ReadFile(filepath.Join(history, file))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	m, blobs, err := da.BuildBatch([][]byte{read("1.ssz"), read("2.ssz")}, img.Schedule)
+	if err != nil {
+		t.Fatal(err)
+	}
+	batch := writeBatch(t, m, blobs)
+	for _, mode := range []string{"records", "batch"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := t.Context()
+			dst := t.TempDir()
+			before, err := Signed(ctx, img, dst, history, history, 2, false, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resume := func(data []byte) error {
+				dir := t.TempDir()
+				if err := os.WriteFile(filepath.Join(dir, "2.history.json"), data, 0600); err != nil {
+					t.Fatal(err)
+				}
+				if mode == "records" {
+					_, err := Signed(ctx, img, dst, history, dir, 2, true, &before)
+					return err
+				}
+				var out bytes.Buffer
+				err := SignedBatch(ctx, &out, img, dst, dir, history, batch, true)
+				if err != nil && out.Len() != 0 {
+					t.Fatal("emitted partial replay")
+				}
+				return err
+			}
+			if err := resume([]byte("{}")); err == nil || errors.Is(err, consensus.ErrSafetyHalt) {
+				t.Error("invalid opening must fail without halting", err)
+			}
+			if err := resume(read("2.history.json")); err != nil {
+				t.Fatal("valid retry", err)
+			}
+			if err := resume(read("2.conflict.json")); !errors.Is(err, consensus.ErrSafetyHalt) {
+				t.Error("missed conflicting history", err)
+			}
+			n, err := node.OpenNode(dst, img)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer n.Close()
+			if !n.Halted() || n.Head() != before {
+				t.Error("expected durable halt on original head")
+			}
+		})
 	}
 }

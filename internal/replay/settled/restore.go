@@ -290,19 +290,25 @@ func ReadSignedReplay(dir string, height uint64, expected protocol.ReplayRecord)
 	return raw, nil
 }
 
+// CheckInstalledHistory obtains the plan from the installed record, never
+// from the incoming signed carrier. Missing optional openings cost no CL read.
+func CheckInstalledHistory(ctx context.Context, n *metisnode.Node, dir string, height uint64) error {
+	src, err := readHistory(dir, height)
+	if err != nil || src == nil {
+		return err
+	}
+	record, err := n.Records().InstalledReplay(height)
+	if err != nil {
+		return err
+	}
+	return n.CheckReplayHistory(ctx, src, &record)
+}
+
 // CheckOverlap still checks explicitly supplied material when a durable
 // checkpoint lets us skip downloading the range again.
 func CheckOverlap(ctx context.Context, n *metisnode.Node, dir string, b publication.Batch) *Gap {
 	for h := b.Manifest.StartHeight; ; h++ {
-		src, err := readHistory(dir, h)
-		if err == nil && src != nil {
-			var r protocol.ReplayRecord
-			r, err = n.Records().InstalledReplay(h)
-			if err == nil {
-				err = n.CheckReplayHistory(ctx, src, &r)
-			}
-		}
-		if err != nil {
+		if err := CheckInstalledHistory(ctx, n, dir, h); err != nil {
 			return &Gap{Height: h, BatchID: b.BatchID, Cause: err}
 		}
 		if h == b.Manifest.EndHeight {

@@ -61,8 +61,12 @@ func installRecords(ctx context.Context, n *metisnode.Node, history, signed stri
 		h := m.StartHeight + uint64(i)
 		raw, err := settled.ReadSignedReplay(signed, h, records[i])
 
-		if err == nil && h > n.Head().H {
-			err = settled.StageHistory(n, history, &records[i])
+		if err == nil {
+			if h > n.Head().H {
+				err = settled.StageHistory(n, history, &records[i])
+			} else {
+				err = settled.CheckInstalledHistory(ctx, n, history, h)
+			}
 		}
 		if err == nil {
 			err = n.Import(ctx, raw)

@@ -9,6 +9,7 @@ import (
 
 	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/genesis"
+	"github.com/metisl2/metis/internal/replay/settled"
 	"github.com/metisl2/metis/node"
 	"github.com/metisl2/metis/protocol"
 	"github.com/metisl2/metis/storage"
@@ -75,6 +76,9 @@ func Signed(ctx context.Context, image *genesis.Image, dir, records, history str
 		}
 		if record.Header.Height != h {
 			return protocol.Head{}, fmt.Errorf("archive returned height %d for %d", record.Header.Height, h)
+		}
+		if err := settled.CheckInstalledHistory(ctx, n, history, h); err != nil {
+			return protocol.Head{}, fmt.Errorf("installed History at height %d: %w", h, err)
 		}
 		if err := n.Import(ctx, raw); err != nil {
 			return protocol.Head{}, fmt.Errorf("installed prefix at height %d: %w", h, err)
