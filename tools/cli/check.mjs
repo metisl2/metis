@@ -307,6 +307,11 @@ execute("metis-executor", ["proof", "applied"], /required.*db/);
 const finalizedHelp = execute("metis-node", ["replay", "finalized", "--help"]);
 assert.match(finalizedHelp, /at least one of --archive-config and --l1-references/);
 assert.match(finalizedHelp, /Required flags\n.*--datadir/);
+for (const help of [finalizedHelp, execute("metis-node", ["replay", "safe", "--help"])]) {
+  assert.match(help, /--history .*H\.history\.json.*UPDATE.*H\.ssz/);
+  assert.match(help, /default build requires original signed records/);
+  assert.match(help, /SIGNATURE_AUTH_PENDING/);
+}
 const checkpointHelp = execute("metis-da", ["settlement", "checkpoint", "verify", "--help"]);
 assert.match(
   checkpointHelp,

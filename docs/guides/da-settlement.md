@@ -294,10 +294,11 @@ metis-node replay finalized --network "$SOURCE" --route "$ROUTE" --accepted-id "
   --l1-evidence "$PUBLICATIONS" --history "$HISTORY" --datadir "$DESTINATION" --archive-config "$ARCHIVE_CONFIG"
 ```
 
-Keep the finalized publication evidence and native `H.history.json` Witnesses
-for every UPDATE. Codec 1 carries the PublicationPlan commitment only. Put
-the original `H.ssz` files for intervals without an approved program in
-`$HISTORY`. The default build has no approved production program. Missing
+Keep the finalized publication evidence. In the directory passed to
+`--history`, supply the native `H.history.json` Witness for every UPDATE.
+Codec 1 carries only the PublicationPlan commitment. Include the original
+signed `H.ssz` record for each new height without unsigned replay approval.
+The default build has no approved production program. Missing
 records return `SIGNATURE_AUTH_PENDING` at the first required height.
 A local `settlement-live.sh` run uses a separate development build with
 `metis_dev_recovery` and an explicit `METIS_RECOVERY_APPROVAL` pin written
@@ -328,6 +329,14 @@ For a confirmed conflict, replay writes the complete evidence to the installed C
 metis-node replay safe --network "$SOURCE" --route "$ROUTE" --l1-references "$REFERENCES" \
   --accepted-id "$ACCEPTED_ID" --through "$H" --history "$HISTORY" --archive-config "$ARCHIVE_CONFIG"
 ```
+
+Put the native `H.history.json` Witness for every UPDATE in `$HISTORY`.
+Safe replay checks unsigned replay approval separately for each Accepted
+interval. With the default build, include the original signed `H.ssz`
+records from H1 through the requested height in `$HISTORY`. If replay
+reports `SIGNATURE_AUTH_PENDING`,
+restore the missing signed record at the reported height and retry. An
+approved interval still needs its UPDATE Witnesses.
 
 Archive reads are optional for Safe replay. Omit `--archive-config` to read Blobs from the configured Beacon nodes. Finalized replay also accepts `--l1-references "$REFERENCES"` for Beacon recovery when no archive is configured or an archived Blob is unavailable. The archived L1 evidence remains required for finalized replay. Both paths verify the bytes against versioned hashes from the authenticated transactions.
 
