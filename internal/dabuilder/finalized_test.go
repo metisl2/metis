@@ -16,6 +16,7 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
+	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto/kzg4844"
 	"github.com/ethereum/go-ethereum/ethdb/pebble"
 
@@ -26,8 +27,10 @@ import (
 	"github.com/metisl2/metis/internal/publication"
 	"github.com/metisl2/metis/internal/replay"
 	"github.com/metisl2/metis/l1source"
+	"github.com/metisl2/metis/l1source/checkpoint"
 	"github.com/metisl2/metis/node"
 	"github.com/metisl2/metis/protocol"
+	chainsnapshot "github.com/metisl2/metis/snapshot"
 )
 
 // Rebuild the two actual settlements from an independent signed import,
@@ -71,10 +74,7 @@ func testFinalizedPreparedReuse(t *testing.T, approved bool) {
 	check(err)
 	box, err := signed.InstalledOutbox(want)
 	check(err)
-	deployment, err := jsonfile.Read[struct {
-		Address  common.Address
-		Instance common.Hash
-	}](route)
+	deployment, err := jsonfile.Read[checkpoint.AcceptedRoute](route)
 	check(err)
 	authority := image.SourceAuthority()
 	owner := da.SettlementTarget{ChainID: authority.Chain.ChainID.String(), GenesisHash: authority.Genesis, Address: deployment.Address, Instance: deployment.Instance}
@@ -145,7 +145,7 @@ func testFinalizedPreparedReuse(t *testing.T, approved bool) {
 		if result.Gap != nil || result.CommonHead != want || result.TargetAcceptedID != target.AcceptedID || result.VerifiedThrough != want.H {
 			t.Fatal("incomplete recovery", report.String())
 		}
-		verifyPreparedReuse(t, image, dst, store, owner, want, box, frozen)
+		verifyPreparedReuse(t, image, dst, store, owner, want, box, frozen, resume)
 		if !resume {
 			extra := t.TempDir()
 			check(os.WriteFile(filepath.Join(extra, "2.history.json"), []byte("{}"), 0600))
@@ -154,18 +154,9 @@ func testFinalizedPreparedReuse(t *testing.T, approved bool) {
 			if err == nil || !bytes.Contains(report.Bytes(), []byte(`"Height":2`)) {
 				t.Fatal("unchecked overlap Witness", err, report.String())
 			}
-			if _, err := os.Stat(filepath.Join(fixture, "snapshot", "full", "genesis")); err == nil {
-				report.Reset()
-				seed := t.TempDir()
-				check(replay.Finalized(ctx, &report, image, seed, native, filepath.Join(fixture, "snapshot", "full"), false, pubs, blobs))
-				reopened, err := node.OpenNode(seed, image)
-				check(err)
-				if reopened.Head() != want || reopened.Records().FirstRecord() != 3 {
-					t.Fatal("snapshot suffix")
-				}
-				check(reopened.Close())
-				t.Log("verified snapshot H2 through H5")
-			}
+			t.Run("snapshot from recovered history", func(t *testing.T) {
+				verifyRecoveredSnapshot(t, image, fixture, dst, deployment, pubs, native, blobs, want)
+			})
 		}
 		// Reopening a fully verified target needs no further download.
 		blobs = replay.BlobSources{}
@@ -300,7 +291,46 @@ func publicationBlobs(t *testing.T, image *genesis.Image, fixture string, pubs [
 	return replay.BlobSources{Beacon: []l1source.Reference{{BeaconURL: server.URL}}}
 }
 
-func verifyPreparedReuse(t *testing.T, image *genesis.Image, dst, store string, owner da.SettlementTarget, want protocol.Head, box protocol.OutboxCheckpoint, frozen []frozenRange) {
+// Derive an H2 seed on every run from the unsigned node and the original
+// Registry opening. This also covers a deployment with no saved snapshot.
+func verifyRecoveredSnapshot(t *testing.T, image *genesis.Image, fixture, dst string, route checkpoint.AcceptedRoute, pubs []publication.Settlement, native string, blobs replay.BlobSources, want protocol.Head) {
+	t.Helper()
+	registered, err := jsonfile.Read[struct{ ID common.Hash }](filepath.Join(fixture, "window", "settlement-next.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	opening, err := publication.ReadNativeOpening(filepath.Join(fixture, "accepted-finality"), pubs[0].AcceptedID, registered.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	trust := chainsnapshot.Trust{Route: route, RegisteredID: opening.RegisteredID, AcceptedID: opening.AcceptedID, HistoryVersion: opening.Registration.HistoryVersion}
+	source, err := node.OpenNode(dst, image)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap, err := source.History().ExportSnapshot(t.Context(), trust, opening.Registration, opening.Target)
+	if err := errors.Join(err, source.Close()); err != nil {
+		t.Fatal(err)
+	}
+	base, seed := t.TempDir(), t.TempDir()
+	if err := node.InstallSnapshot(base, image, snap, trust); err != nil {
+		t.Fatal(err)
+	}
+	var report bytes.Buffer
+	if err := replay.Finalized(t.Context(), &report, image, seed, native, base, false, pubs, blobs); err != nil {
+		t.Fatal(err, report.String())
+	}
+	reopened, err := node.OpenNode(seed, image)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = reopened.Close() }()
+	if reopened.Head() != want || reopened.Records().FirstRecord() != 3 || !reopened.Recovered(5, pubs[1].AcceptedID) {
+		t.Fatal("snapshot suffix", report.String())
+	}
+}
+
+func verifyPreparedReuse(t *testing.T, image *genesis.Image, dst, store string, owner da.SettlementTarget, want protocol.Head, box protocol.OutboxCheckpoint, frozen []frozenRange, resume bool) {
 	t.Helper()
 	recovered, err := node.OpenNode(dst, image)
 	if err != nil {
@@ -330,8 +360,15 @@ func verifyPreparedReuse(t *testing.T, image *genesis.Image, dst, store string, 
 			t.Error(err)
 		}
 	}()
-	second := owner
+	second, online := owner, owner
 	second.Instance[0] ^= 1
+	online.Instance[0] ^= 2
+	targets := []da.SettlementTarget{owner, second, online}
+	if resume {
+		// Check custody before any new selection can repair a lost link.
+		checkTargetCoverage(t, a, image, records, targets, want)
+	}
+	collectRecoveredHeaders(t, recovered, image, a, online, frozen)
 	policy := da.CollectionPolicy{Through: want.H, MaxWait: time.Minute, ReadInstalled: func(_ context.Context, h uint64) ([]byte, error) {
 		t.Fatalf("reuse requested a signed record at H%d", h)
 		return nil, nil
@@ -356,10 +393,59 @@ func verifyPreparedReuse(t *testing.T, image *genesis.Image, dst, store string, 
 			}
 		}
 	}
-	for _, target := range []da.SettlementTarget{owner, second} {
+	checkTargetCoverage(t, a, image, records, targets, want)
+}
+
+func checkTargetCoverage(t *testing.T, a *da.Archive, image *genesis.Image, records chainview.Records, targets []da.SettlementTarget, want protocol.Head) {
+	t.Helper()
+	for _, target := range targets {
 		end, err := a.CoveredHead(records.GenesisHead(), target, image.Schedule, records.InstalledHeadAt)
 		if err != nil || end != want {
 			t.Fatal("lost target selection", target, err)
+		}
+	}
+}
+
+// Exercise the online Builder against the reopened CL and EL stores. The
+// fixture offers only installed headers, never a substitute signing sidecar.
+func collectRecoveredHeaders(t *testing.T, n *node.Node, image *genesis.Image, a *da.Archive, target da.SettlementTarget, frozen []frozenRange) {
+	t.Helper()
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /committed/{height}", func(w http.ResponseWriter, r *http.Request) {
+		h, err := strconv.ParseUint(r.PathValue("height"), 10, 64)
+		if err != nil || r.URL.Query().Get("form") != "header" {
+			t.Errorf("unexpected request for signed history: %s", r.URL)
+			w.WriteHeader(http.StatusGone)
+			return
+		}
+		head, err := n.Records().InstalledHeadAt(h)
+		if err != nil {
+			t.Error(err)
+			http.NotFound(w, r)
+			return
+		}
+		result, err := n.InstalledResultHeader(h)
+		if err != nil {
+			t.Error(err)
+			http.NotFound(w, r)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(struct {
+			Head            protocol.Head
+			ResultHeader    protocol.ResultHeader
+			ExecutionHeader *types.Header
+		}{head, result, n.GetHeaderByHash(head.ExecutionHash)})
+	})
+	server := httptest.NewServer(mux)
+	defer server.Close()
+	src := commitSource{url: server.URL, schedule: image.Schedule}
+	accepted := n.Records().GenesisHead()
+	route := func(context.Context) (da.SettlementTarget, protocol.Head, error) { return target, accepted, nil }
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	for _, b := range frozen {
+		if err := collectWhileCurrent(ctx, a, src, time.Minute, b.Parent, target, accepted, route); err != nil {
+			t.Fatal(err)
 		}
 	}
 }

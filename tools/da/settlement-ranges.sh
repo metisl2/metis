@@ -63,6 +63,8 @@ test "$(cast nonce "$registrar" --rpc-url "$el")" = "$nonce"
 node tools/da/accepted-evidence.mjs "$work"
 bash tools/da/replay-finalized.sh "$work" next "$work/recovered" > "$work/recovered.json"
 jq -e --slurpfile expected "$work/head.json" '.CommonHead==$expected[0] and .VerifiedThrough==5 and .Gap==null' "$work/recovered.json" >/dev/null
+METIS_RETENTION_FIXTURE="$PWD/$work" go test -tags metis_dev_recovery -v -count=1 \
+  ./internal/dabuilder ./internal/l1sync -run '^TestFinalized(PreparedReuse|NativeFallback|IndexOpenings)$'
 if [[ ${2:-} == safe ]]; then
   "$work/metis-node" replay finalized --network "$work/source" --route "$work/route.json" \
     --l1-evidence "$work/publication-evidence-next" --l1-references "$work/sources.json" \
@@ -82,7 +84,6 @@ sender=$(cast rpc eth_getTransactionByHash "$inclusion" --rpc-url "$el" | jq -er
 test "$(cast to-check-sum-address "$sender")" = "$payer"
 jq -e '.pending==[] and .alerts==[] and .nonce>=2' "$work/window/registration-status.json" >/dev/null
 
-METIS_RETENTION_FIXTURE="$PWD/$work" go test -tags metis_dev_recovery -v -count=1 ./internal/dabuilder -run '^TestFinalized(PreparedReuse|NativeFallback)$'
 METIS_RETENTION_FIXTURE="$PWD/$work" go test -v -count=1 ./internal/noderun -run '^TestFinalizedArchiveMaintenance$'
 METIS_SETTLEMENT_GAP="$PWD/$work" go test -count=1 ./internal/noderun -run '^TestSettlementWithoutBlobAccess$'
 if [[ -z ${2:-} || ${2:-} == safe ]]; then
