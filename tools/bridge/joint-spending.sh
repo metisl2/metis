@@ -5,7 +5,7 @@ set -euo pipefail
 work=$1
 # The Hub upgrade and preceding Settlement and Registry upgrades are now
 # finalized and included in the applied L1 origin.
-METIS_PROXY_UPGRADE_DIR="$PWD/$work" go test -count=1 -v -run '^TestProxyUpgradeHistory$' ./internal/l1sync | tee "$work/proxy-upgrade-history.log"
+METIS_PROXY_UPGRADE_DIR="$PWD/$work" node tools/run-go-tests.mjs ./internal/l1sync TestProxyUpgradeHistory | tee "$work/proxy-upgrade-history.log"
 run=$(mktemp -d "$work/joint.XXXXXX")
 source tools/da/archive-fixture.sh "$work"
 bin="$work/metis-da"
@@ -50,7 +50,7 @@ mv "$status" "$run/before-crash.json"
 start_low
 # The delivery process runs both Executor services and funds the publisher
 # only after observing its live pending transaction during the proof outage.
-METIS_JOINT_RUN="$run" METIS_BRIDGE_STEP=deliver-l2 go test -count=1 ./rpc -run '^TestBridgeLiveStep$'
+METIS_JOINT_RUN="$run" METIS_BRIDGE_STEP=deliver-l2 node tools/run-go-tests.mjs ./rpc TestBridgeLiveStep
 kill "$worker"; wait "$worker"; worker=
 "$bin" tx report --config "$config" --nonce "$nonce" > "$run/report.json"
 node tools/bridge/joint-receipt.mjs "$run"

@@ -198,10 +198,14 @@ async function discovery(head, tip, id, digest) {
     block: head.hash,
     manifest,
   };
-  execFileSync(process.env.METIS_BRANCH_CHECK, ["-test.run=^TestBranchDiscovery$"], {
-    env: { ...process.env, METIS_BRANCH_STATE: JSON.stringify(observation) },
-    stdio: "inherit",
-  });
+  execFileSync(
+    process.execPath,
+    ["tools/run-go-tests.mjs", "TestBranchDiscovery", "--", process.env.METIS_BRANCH_CHECK],
+    {
+      env: { ...process.env, METIS_BRANCH_STATE: JSON.stringify(observation) },
+      stdio: "inherit",
+    },
+  );
   if (digest !== zeroHash) digests.add(digest);
   const base = process.env.M7_ORIGIN + "/" + process.env.M7_BUCKET + "/v1/";
   const epoch = base + "trees/" + manifest.tree + "/epochs/" + manifest.epoch + "/";

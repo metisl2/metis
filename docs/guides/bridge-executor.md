@@ -279,7 +279,7 @@ Use `metis-da settlement verify-registration --work DEPLOYMENT --checkpoint-id C
 
 ### Rehearse a compatible upgrade locally
 
-Run `make contracts-build` and `bash tools/da/settlement-live.sh bridge` with the [local L1 dependencies](l1-deployment.md). Use the printed `build/settlement.*` directory. This isolated test uses development keys and the development verifier.
+With the [local L1 dependencies](l1-deployment.md) and the AWS CLI installed, run `make bootstrap-nextest contracts-build`, then `bash tools/da/settlement-live.sh bridge`. The script checks that a stable cargo-nextest release is available before preparing the local network. If the check fails, rerun `make bootstrap-nextest` and verify with `bash tools/nextest.sh --check`. Use the printed `build/settlement.*` directory. This isolated test uses development keys and the development verifier.
 
 The local bridge steps, receiver activation, compatible upgrades, origin eviction and static wallet deliveries submit on `el0` and read independently from `el1`. Before a dependent transaction, the scripts wait up to 180 seconds for both clients to report success for the submitted hash in the same block. They then read both receipts again in parallel to catch a reorg during the wait.
 
@@ -302,7 +302,7 @@ The command finds the mined `GenericPrepared` event on `el0`, checks both receip
 
 ### Verify bridge solvency at a historical checkpoint
 
-For a controlled deployment use `make contracts-build` and one of the local bridge scenarios in `bash tools/da/settlement-live.sh`. Set `WORK` to the resulting deployment directory. Before enabling the first send path the development run captures `native-backing.json`, `native-backing.openings.json` and `native-backing.receipts.json.gz`. Keep the matching Genesis, `bridge-deployment/addresses.json`, Accepted and registration inputs. At the opening block the tool checks six Ethereum proxy runtimes against Genesis. It authenticates each ERC-1967 implementation slot and implementation runtime against the approved deployment. Use `generic` for the first Generic checkpoint and `asset`, `eth` or `metis` for the corresponding asset bootstrap. Repeat offline with the same artifacts.
+For a controlled deployment use `make bootstrap-nextest contracts-build` and one of the local bridge scenarios in `bash tools/da/settlement-live.sh`. Set `WORK` to the resulting deployment directory. Before enabling the first send path the development run captures `native-backing.json`, `native-backing.openings.json` and `native-backing.receipts.json.gz`. Keep the matching Genesis, `bridge-deployment/addresses.json`, Accepted and registration inputs. At the opening block the tool checks six Ethereum proxy runtimes against Genesis. It authenticates each ERC-1967 implementation slot and implementation runtime against the approved deployment. Use `generic` for the first Generic checkpoint and `asset`, `eth` or `metis` for the corresponding asset bootstrap. Repeat offline with the same artifacts.
 
 ```sh
 node tools/bridge/native-backing.mjs "$WORK" --offline metis

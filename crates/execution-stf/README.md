@@ -21,18 +21,27 @@ Run `cargo test --locked -p metis-execution-stf` from the repository root to ver
 
 The [scheduled backlog check](../../docs/plans/m5.md#conditional-replay-from-installed-inputs) uses an isolated debug build with synthetic V2 and V3 rules. Run its command separately from the standard V1 tests. Regenerate the shared transitions with the [history refresh procedure](../../docs/development.md) after a Genesis change.
 
-Run `cargo test --locked -p metis-execution-stf --test normal capacity_batch` with `METIS_CAPACITY_RUN` unset to verify both bundled two-Batch archives. Both use the current 254-bit packing. The tests verify the full Blob streams, transaction and event encodings, and signed and unsigned replay against the accepted endpoints.
+After [bootstrap](../../docs/development.md), run the two bundled replays separately. Each command must select and pass one test.
 
-For a [live run](../../docs/development.md#da-packing-and-settlement-fixtures), set `RUN` to its export directory. Run `METIS_CAPACITY_RUN="$RUN" cargo test --locked -p metis-execution-stf --test normal` with the matching arguments below. Each live directory contains one scenario.
+```sh
+unset METIS_CAPACITY_RUN
+for name in capacity_batch_133 capacity_batch; do
+  bash tools/nextest.sh run --locked -p metis-execution-stf --test normal --no-tests=fail -- --exact "$name" || exit 1
+done
+```
+
+Both use the current 254-bit packing. The tests verify the full Blob streams, transaction and event encodings, and signed and unsigned replay against the accepted endpoints.
+
+For a [live run](../../docs/development.md#da-packing-and-settlement-fixtures), set `RUN` to its absolute export directory. Run `METIS_CAPACITY_RUN="$RUN" bash tools/nextest.sh run --locked -p metis-execution-stf --test normal --no-tests=fail` with the matching arguments below. Each live directory contains one scenario.
 
 | Settlement scenario | Blob counts | Test arguments |
 |---|---|---|
-| `capacity-range 133` | 133 + 1 in one acceptance | `capacity_batch_133 -- --exact` |
-| `capacity-range` | 256 + 1 in one acceptance | `capacity_batch -- --exact` |
-| `capacity` | 256 and 1 in separate acceptances | `capacity_single_batch -- --ignored --exact` |
+| `capacity-range 133` | 133 + 1 in one acceptance | `-- --exact capacity_batch_133` |
+| `capacity-range` | 256 + 1 in one acceptance | `-- --exact capacity_batch` |
+| `capacity` | 256 and 1 in separate acceptances | `--run-ignored=only -- --exact capacity_single_batch` |
 
 - Run `cargo test --release --locked -p metis-execution-stf --test normal request_histories` for archived joint replay. Executed transactions, the EIP-7928 block access list, receipt and withdrawal roots, request commitments, balances, state root and block hash must agree with the Go archive.
-- Run `cargo test --release --locked -p metis-execution-stf --lib maximum_funded_prefix` to check the 17 individual calls against the captured pre- and post-roots. Credits are applied after dequeue and before the first deposit resolution.
+- Run `bash tools/nextest.sh run --release --locked -p metis-execution-stf --lib --no-tests=fail -- --exact queue::maximum_funded_prefix` to check the 17 individual calls against the captured pre- and post-roots. Credits are applied after dequeue and before the first deposit resolution.
 - Run `cargo test --release --locked -p metis-execution-stf --lib maximum_identity_sync` to replay the 48-item call using the approved Hub code in the queue witness.
 
 Unsigned replay is conditional on a matching authenticated Signature journal. These native Rust tests exercise the transition and its public commitments. The [proof integration gate](../../docs/design/da-settlement/proven-replay.md) covers the external prover and its approved program and key.

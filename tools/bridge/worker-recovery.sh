@@ -52,8 +52,7 @@ jq -e --arg id "$batch" '.task.BatchID==$id and .task.Nonce==null and .lastError
 worker=$!
 # Replay the signed bridge delivery in an independent Metis pool, including
 # insufficient spending authority, a restart, and real receipt settlement.
-METIS_EXECUTOR_INDEX="$work/executor-ethereum" METIS_EXECUTOR_ARCHIVE="$work" \
-  go test -count=1 ./internal/executorrun -run '^TestSignedBridgeArchive$' -v >"$run/execution.log" 2>&1
+bash tools/bridge/check-signed-archive.sh "$work" bridge >"$run/execution.log" 2>&1
 kill -0 "$worker"
 jq -e --arg id "$batch" '.task.BatchID==$id and .canObserve and (.canSend|not) and .reservedWei=="0" and .lastError=="unavailable"' "$snapshot" >/dev/null
 kill "$worker"; wait "$worker"; worker=

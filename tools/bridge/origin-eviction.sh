@@ -45,4 +45,5 @@ if [[ ! -f "$out/second.json" ]]; then
 fi
 # The two source roots sit a full 16-projection ring apart from their respective evictions.
 capture "$((anchor+31))"
-METIS_BRIDGE_RUN="$work" METIS_ORIGIN_EVICTION=online go test -count=1 ./rpc -run '^TestArchivedOriginEviction$' -v
+METIS_BRIDGE_RUN="$work" METIS_ORIGIN_EVICTION=online node tools/run-go-tests.mjs ./rpc TestArchivedOriginEviction \
+  --require-subtest=prepared --require-subtest=indexed

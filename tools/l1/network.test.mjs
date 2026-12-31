@@ -19,6 +19,130 @@ function fixture(t) {
   return work;
 }
 
+function nextestFixture(t) {
+  const root = fixture(t);
+  mkdirSync(join(root, "tools"));
+  writeFileSync(join(root, "tools/nextest.sh"), readFileSync(join(cwd, "tools/nextest.sh")));
+  return root;
+}
+
+test("bootstrap-nextest requests the latest stable release on every install", async (t) => {
+  const root = nextestFixture(t);
+  const binary = join(root, ".local/bin/cargo-nextest");
+  const bin = join(root, "bin");
+  mkdirSync(bin);
+  // Stand in for the upstream installer without fetching a release in unit tests.
+  writeFileSync(
+    join(bin, "curl"),
+    `#!/bin/sh
+cat <<'INSTALL'
+set -eu
+test "$1" = --version
+test "$2" = latest
+test "$3" = --install-dir
+printf '#!/bin/sh\\necho cargo-nextest %s\\n' "\${REPORTED_VERSION:-1.2.3}" > "$4/cargo-nextest"
+chmod +x "$4/cargo-nextest"
+INSTALL
+exit "\${DOWNLOAD_STATUS:-0}"
+`,
+    { mode: 0o700 },
+  );
+  const bootstrap = (env = {}) =>
+    invoke("make", ["-f", join(cwd, "Makefile"), "bootstrap-nextest"], {
+      cwd: root,
+      env: { PATH: bin + ":/usr/bin:/bin", ...env },
+    });
+  await bootstrap();
+  const installed = () => invoke(binary, ["nextest", "--version"]).then(({ stdout }) => stdout);
+  assert.equal(await installed(), "cargo-nextest 1.2.3\n");
+
+  await assert.rejects(bootstrap({ DOWNLOAD_STATUS: "18" }));
+  for (const version of ["latest", "1.2", "1.2.4-rc.1"]) {
+    await assert.rejects(bootstrap({ REPORTED_VERSION: version }), /Expected stable cargo-nextest/);
+  }
+  assert.equal(await installed(), "cargo-nextest 1.2.3\n");
+  await bootstrap({ REPORTED_VERSION: "1.2.4" });
+  assert.equal(await installed(), "cargo-nextest 1.2.4\n");
+});
+
+test("Bridge checks nextest before preparing a devnet and rejects a local prerelease", async (t) => {
+  const root = nextestFixture(t);
+  mkdirSync(join(root, "tools/da"));
+  const script = join(root, "tools/da/settlement-live.sh");
+  writeFileSync(script, readFileSync(join(cwd, "tools/da/settlement-live.sh")));
+  const options = { cwd, env: { PATH: "/usr/bin:/bin" } };
+  const bridge = () => invoke("bash", [script, "bridge"], options);
+  await assert.rejects(bridge(), /make bootstrap-nextest/);
+  const install = (dir, version) => {
+    mkdirSync(join(root, dir), { recursive: true });
+    writeFileSync(
+      join(root, dir, "cargo-nextest"),
+      `#!/bin/sh
+test "$*" = "nextest --version" || exit 2
+echo "cargo-nextest ${version} (test build)"
+`,
+      { mode: 0o700 },
+    );
+  };
+  install("bin", "1.2.3");
+  options.env.PATH = join(root, "bin") + ":" + options.env.PATH;
+  await invoke("bash", [join(root, "tools/nextest.sh"), "--check"], options);
+  install(".local/bin", "1.2.4-rc.1");
+  await assert.rejects(bridge(), /Expected stable cargo-nextest.*-rc\.1/);
+  assert.ok(!existsSync(join(root, "build")));
+});
+
+test("source capture runs publication_history with the repository's cargo-nextest", async (t) => {
+  const root = nextestFixture(t);
+  const script = join(root, "tools/l1/source-history.sh");
+  mkdirSync(join(root, "tools/l1"), { recursive: true });
+  writeFileSync(script, readFileSync(join(cwd, "tools/l1/source-history.sh")));
+  mkdirSync(join(root, ".local/bin"), { recursive: true });
+  writeFileSync(
+    join(root, ".local/bin/cargo-nextest"),
+    `#!/bin/sh
+if test "$*" = "nextest --version"; then echo "cargo-nextest 1.2.3"; exit; fi
+test -d "$METIS_REPLAY_HISTORY_DIR" || exit 1
+echo "$*"
+exit "$REPLAY_CODE"
+`,
+    { mode: 0o700 },
+  );
+  // The capture commands must keep the caller’s minimal PATH.
+  const capture = (code) =>
+    invoke(
+      "bash",
+      [
+        "-c",
+        `go() {
+  [[ $PATH == /usr/bin:/bin ]] || return 1
+  if [[ $1 == build ]]; then ln -s "$(type -P true)" "$3"; fi
+}
+cp() { :; }
+jq() { :; }
+sleep() { :; }
+curl() { :; }
+node() {
+  [[ $PATH == /usr/bin:/bin ]] || return 1
+  if [[ $1 == -e ]]; then echo publish; fi
+}
+source "$0" .`,
+        script,
+      ],
+      { cwd, env: { PATH: "/usr/bin:/bin", REPLAY_CODE: String(code) }, timeout: 10_000 },
+    );
+  const { stdout } = await capture(0);
+  assert.match(
+    stdout,
+    /^nextest run --locked -p metis-protocol --test consensus --no-tests=fail -- --exact publication_history\npublish$/m,
+  );
+  await assert.rejects(capture(4), (err) => {
+    assert.equal(err.code, 4);
+    assert.doesNotMatch(err.stdout, /^publish$/m);
+    return true;
+  });
+});
+
 test("new networks ignore the unversioned ethgen cache and reuse the pinned generator", async (t) => {
   const work = fixture(t);
   const bin = join(work, ".local/bin");
