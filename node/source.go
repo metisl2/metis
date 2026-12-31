@@ -93,20 +93,26 @@ func (n *Node) StageReplayHistory(h *l1source.History, r *protocol.ReplayRecord)
 // CheckReplayHistory authenticates a supplied opening at an installed
 // height. The current tip is not the parent of an overlapping UPDATE.
 func (n *Node) CheckReplayHistory(ctx context.Context, h *l1source.History, r *protocol.ReplayRecord) error {
-	parent, err := n.History().ArchiveCursorAt(ctx, r.Header.Height-1)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// Source succession only needs the authenticated Beacon and execution
+	// endpoints. CL-only heights inherit the installed execution publication
+	// even after the corresponding ledger state has been rotated away.
+	p, err := n.History().InstalledPublication(r.Header.Height - 1)
 	if err != nil {
 		return err
 	}
-	root, err := n.image.AnchorRoot(parent.Published)
-	if err != nil {
-		return err
+	if p == nil {
+		return errors.New("missing installed parent publication")
 	}
 	plan := r.BuildContext().PublicationPlan
-	if root == plan {
+	if p.AnchorRoot == plan {
 		return errors.New("unexpected History for inherited publication plan")
 	}
-	w := n.fork()
-	w.source = sourceState{parent.Published, root, parent.Applied}
+	parent := l1source.Anchor{Finality: p.BeaconRoot, BeaconSlot: p.BeaconSlot, Execution: p.ExecutionHash, Number: p.ExecutionNumber}
+	w := n.working()
+	w.replayCursor = &replayCursor{source: sourceState{parent: parent, parentRoot: p.AnchorRoot}, verified: make(map[common.Hash]l1source.Anchor)}
 	opened, err := w.verifySourceHistory(h, plan, n.haltSource)
 	if err != nil {
 		if n.halted {
@@ -115,11 +121,11 @@ func (n *Node) CheckReplayHistory(ctx context.Context, h *l1source.History, r *p
 		// An independently finalized sibling can fail to open the
 		// installed plan. Recheck the original UPDATE, including a
 		// CL-only candidate that never became the published source.
-		known, readErr := readSourceHistory(n.cl, parent.Published, root, plan)
+		known, readErr := readSourceHistory(n.cl, parent, p.AnchorRoot, plan)
 		if readErr != nil {
 			return errors.Join(err, readErr)
 		}
-		prior := &observedInterval{parent: parent.Published, history: &known}
+		prior := &observedInterval{parent: parent, history: &known}
 		return errors.Join(err, n.confirmHistoryPair(prior, h))
 	}
 	if opened.root != plan || opened.beaconOnly {

@@ -131,7 +131,10 @@ Codec 1 commits to the original `PublicationPlan`. An UPDATE still needs the nat
 
 A resumed interval can skip Blob retrieval after its evidence and installed
 commitments reopen. Authenticate any supplied UPDATE against its original
-parent. A failed match to the publication plan can still disclose a
+parent. Read the publication committed by the installed execution header
+at H−1, including inheritance across CL-only results. Retained records
+before the state rotation anchor remain checkable without reconstructing
+ledger state. A failed match to the publication plan can still disclose a
 contradiction with a retained L1 observation, including a CL-only candidate.
 Reauthenticate both openings before preserving the evidence and halting.
 A malformed substitute alone leaves the previous checkpoint retryable.

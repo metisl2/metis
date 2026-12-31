@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"testing"
@@ -12,11 +13,14 @@ import (
 
 	"github.com/ethereum/go-ethereum/ethdb/pebble"
 	"github.com/libp2p/go-libp2p/core/peer"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 
 	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/da"
 	"github.com/metisl2/metis/internal/jsonfile"
 	"github.com/metisl2/metis/internal/publication"
+	"github.com/metisl2/metis/internal/replay/settled"
+	"github.com/metisl2/metis/internal/telemetry"
 	"github.com/metisl2/metis/internal/testarchive"
 	"github.com/metisl2/metis/internal/testkeys"
 	"github.com/metisl2/metis/l1source"
@@ -452,4 +456,61 @@ func TestDownloadBeyondLocalPublication(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestHistoryOverlapAcrossStateRotation(t *testing.T) {
+	ctx := t.Context()
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	fixture := t.TempDir()
+	testarchive.Extract(t, "testdata/settlement-conflict.tar.gz", fixture)
+	history := filepath.Join(fixture, "history")
+	s := serviceAtGenesis(t, filepath.Join(fixture, "source"), "")
+	check(s.bootstrap(ctx, history, 5))
+	before := s.node.Head()
+	route, err := publication.ReadRoute(filepath.Join(fixture, "route.json"), s.image)
+	check(err)
+	index, err := jsonfile.Read[publication.Index](filepath.Join(fixture, "publication-evidence-next", "publications.json"))
+	check(err)
+	_, target, err := index.VerifyTarget(s.image.SourceAuthority(), route)
+	check(err)
+	f := protocol.FinalizedRange{Head: target.BlockAnchor, ProofConfigHash: target.ProofConfigHash, BatchCommitment: target.BatchCommitment, ID: index.AcceptedID, RegisteredID: index.RegisteredID, HistoryVersion: index.Registration.HistoryVersion, Outbox: &target.Outbox}
+	check(s.node.PublishSettlement(protocol.SettlementFacts{Network: s.image.NetworkInstanceID(), Genesis: s.image.Commitments.GenesisBlockID, Instance: route.Instance, Finalized: &f.Head, FinalizedID: f.ID, FinalizedRecords: []protocol.FinalizedRange{f}}))
+	trust := chainsnapshot.Trust{Route: route.AcceptedRoute, RegisteredID: index.RegisteredID, AcceptedID: index.AcceptedID, HistoryVersion: index.Registration.HistoryVersion}
+	metrics, err := telemetry.New(ctx, telemetry.Config{}, "observer", io.Discard)
+	check(err)
+	defer metrics.Close()
+	overlap := func() {
+		t.Helper()
+		// Only the height bounds are used to check supplied native History.
+		batch := publication.Batch{Manifest: da.BatchManifest{StartHeight: 1, EndHeight: 4}}
+		if gap := settled.CheckOverlap(metrics.Context(ctx), s.node, history, batch); gap != nil {
+			t.Error(gap)
+		}
+		if count := testutil.ToFloat64(metrics.LedgerHeights.WithLabelValues()); count != 0 {
+			t.Errorf("checking installed UPDATEs executed %.0f ledger transitions", count)
+		}
+	}
+	overlap()
+	job, err := s.node.History().PrepareStateRotation(ctx, trust, index.Registration, index.Target)
+	check(err)
+	defer job.Close()
+	s.mu.Lock()
+	cleanup, err := s.node.PublishStateRotation(ctx, job)
+	s.mu.Unlock()
+	check(err)
+	check(cleanup())
+	if s.node.Records().FirstRecord() != 1 || s.node.History().StateAnchor().H != 5 {
+		t.Fatal("unexpected retained boundaries")
+	}
+	overlap()
+	r, err := s.node.Records().InstalledReplay(2)
+	check(err)
+	sibling, err := jsonfile.Read[l1source.History](filepath.Join(history, "2.conflict.json"))
+	check(err)
+	restartAfterHalt(t, s, before, "", s.node.CheckReplayHistory(ctx, &sibling, &r))
 }
