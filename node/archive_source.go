@@ -148,14 +148,35 @@ func (prior *observedInterval) compare(parent, child l1source.Anchor, incoming *
 	return nil
 }
 
+// A rejected opening is a reason to check the same installed height. Only
+// the live record and independently authenticated History can establish a halt.
+type rejectedReplayHistory struct {
+	height  uint64
+	history *l1source.History
+	cause   error
+}
+
+func (e *rejectedReplayHistory) Error() string { return e.cause.Error() }
+func (e *rejectedReplayHistory) Unwrap() error { return e.cause }
+
 // ConfirmRecoveryFailure runs before any source retry or publication of a
 // temporary recovery. Reauthenticate both sides independently of L2 admission.
 func (n *Node) ConfirmRecoveryFailure(cause error) error {
-	if !errors.Is(cause, l1source.ErrFinalityConflict) {
+	rejected, overlap := errors.AsType[*rejectedReplayHistory](cause)
+	if !overlap && !errors.Is(cause, l1source.ErrFinalityConflict) {
 		return cause
 	}
 	n.runtime.coordinator.Lock()
 	defer n.runtime.coordinator.Unlock()
+	if overlap && rejected.height >= n.Records().FirstRecord() && rejected.height <= n.head.H {
+		record, err := n.Records().InstalledReplay(rejected.height)
+		if err != nil {
+			return errors.Join(cause, err)
+		}
+		if err := n.checkReplayHistory(rejected.history, &record); errors.Is(err, consensus.ErrSafetyHalt) {
+			return errors.Join(cause, err)
+		}
+	}
 	return n.confirmRecoveryFailure(cause)
 }
 

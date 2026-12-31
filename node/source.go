@@ -87,7 +87,11 @@ func (n *Node) StageReplayHistory(h *l1source.History, r *protocol.ReplayRecord)
 	if r.BuildContext().PublicationPlan == n.source.parentRoot {
 		return errors.New("unexpected History for inherited publication plan")
 	}
-	return n.stageHistory(h, r.BuildContext().PublicationPlan)
+	if err := n.stageHistory(h, r.BuildContext().PublicationPlan); err != nil {
+		// The isolated replay may lack an observation retained by its owner.
+		return &rejectedReplayHistory{r.Header.Height, h, err}
+	}
+	return nil
 }
 
 // CheckReplayHistory authenticates a supplied opening at an installed
@@ -96,6 +100,10 @@ func (n *Node) CheckReplayHistory(ctx context.Context, h *l1source.History, r *p
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	return n.checkReplayHistory(h, r)
+}
+
+func (n *Node) checkReplayHistory(h *l1source.History, r *protocol.ReplayRecord) error {
 	// Source succession only needs the authenticated Beacon and execution
 	// endpoints. CL-only heights inherit the installed execution publication
 	// even after the corresponding ledger state has been rotated away.

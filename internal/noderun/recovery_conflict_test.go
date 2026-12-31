@@ -514,3 +514,48 @@ func TestHistoryOverlapAcrossStateRotation(t *testing.T) {
 	check(err)
 	restartAfterHalt(t, s, before, "", s.node.CheckReplayHistory(ctx, &sibling, &r))
 }
+
+func TestRejectedMountedHistory(t *testing.T) {
+	ctx := t.Context()
+	fixture := t.TempDir()
+	testarchive.Extract(t, "testdata/settlement-conflict.tar.gz", fixture)
+	source, history := filepath.Join(fixture, "source"), filepath.Join(fixture, "history")
+	live, stage := serviceAtGenesis(t, source, ""), serviceAtGenesis(t, source, "")
+	if err := live.bootstrap(ctx, history, 5); err != nil {
+		t.Fatal(err)
+	}
+	if err := stage.bootstrap(ctx, history, 1); err != nil {
+		t.Fatal(err)
+	}
+	before := live.node.Head()
+	route := reserveValidatorRoute(t, live, fixture)
+	record, err := live.node.Records().InstalledReplay(2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Replaying a mount reaches H2 without the live node's CL-only
+	// observation. Forward the rejected opening through the restore gap.
+	check := func(data []byte) error {
+		t.Helper()
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, "2.history.json"), data, 0600); err != nil {
+			t.Fatal(err)
+		}
+		cause := settled.StageHistory(stage.node, dir, &record)
+		if cause == nil || stage.node.Halted() || stage.node.Head().H != 1 {
+			t.Fatal("expected isolated rejection", cause)
+		}
+		return live.confirmArchiveFailure(&settled.Gap{Height: 2, Cause: cause})
+	}
+	if err := check([]byte("{}")); err == nil || live.node.Halted() || !live.host.AllowReserve(route, nil) {
+		t.Fatal("malformed opening changed the live node", err)
+	}
+	sibling, err := os.ReadFile(filepath.Join(history, "2.conflict.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw := restartAfterHalt(t, live, before, route, check(sibling))
+	if !bytes.Contains(raw, []byte("Prior")) || !bytes.Contains(raw, []byte("Incoming")) {
+		t.Fatal("missing authenticated pair")
+	}
+}
