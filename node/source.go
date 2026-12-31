@@ -134,7 +134,7 @@ func (n *Node) checkReplayHistory(h *l1source.History, r *protocol.ReplayRecord)
 			return errors.Join(err, readErr)
 		}
 		prior := &observedInterval{parent: parent, history: &known}
-		return errors.Join(err, n.confirmHistoryPair(prior, h))
+		return errors.Join(err, n.confirmHistoryPair(prior, parent, h))
 	}
 	if opened.root != plan || opened.beaconOnly {
 		return errors.New("History differs from installed publication plan")

@@ -90,6 +90,7 @@ func (v *History) ResumeAfterSnapshot(prefix, installed ArchiveCursor) (ArchiveC
 // evidence passed across the download / installation boundary.
 type sourceContradiction struct {
 	prior    *observedInterval
+	parent   l1source.Anchor
 	incoming *l1source.History
 }
 
@@ -105,7 +106,7 @@ func (t sourceTrail) compare(parent, child l1source.Anchor, h *l1source.History,
 		if readErr != nil {
 			return readErr
 		}
-		return &sourceContradiction{prior, h}
+		return &sourceContradiction{prior: prior, parent: parent, incoming: h}
 	}
 	if child.BeaconSlot <= parent.BeaconSlot {
 		for interval := t.published; interval != nil; interval = interval.prev {
@@ -117,7 +118,7 @@ func (t sourceTrail) compare(parent, child l1source.Anchor, h *l1source.History,
 				return readErr
 			}
 			if _, check := known.history.CheckEndpoint(child); errors.Is(check, l1source.ErrFinalityConflict) {
-				return &sourceContradiction{known, h}
+				return &sourceContradiction{prior: known, parent: parent, incoming: h}
 			}
 			break
 		}
@@ -143,7 +144,7 @@ func (prior *observedInterval) compare(parent, child l1source.Anchor, incoming *
 		_, err = prior.history.CheckEndpoint(child)
 	}
 	if errors.Is(err, l1source.ErrFinalityConflict) {
-		return &sourceContradiction{prior, incoming}
+		return &sourceContradiction{prior: prior, parent: parent, incoming: incoming}
 	}
 	return nil
 }
@@ -190,7 +191,7 @@ func (n *Node) confirmRecoveryFailure(cause error) error {
 	}
 	incoming := conflict.incoming
 	if prior := conflict.prior; prior != nil {
-		if err := n.confirmHistoryPair(prior, incoming); err != nil {
+		if err := n.confirmHistoryPair(prior, conflict.parent, incoming); err != nil {
 			return err
 		}
 	}
@@ -204,27 +205,37 @@ func (n *Node) confirmRecoveryFailure(cause error) error {
 
 // Only independently authenticated openings can establish a conflict.
 // An invalid or unrelated replacement is an ordinary recovery failure.
-func (n *Node) confirmHistoryPair(prior *observedInterval, incoming *l1source.History) error {
+func (n *Node) confirmHistoryPair(prior *observedInterval, parent l1source.Anchor, incoming *l1source.History) error {
 	auth := n.image.SourceAuthority()
 	end, err := prior.history.Successor(auth, prior.parent)
 	if !validInterval(prior.parent, end, err) || prior.child.BeaconSlot != 0 && end.Finality != prior.child.Finality {
 		return errors.New("unverified earlier History")
 	}
-	child, err := incoming.Successor(auth, prior.parent)
-	if prior.compare(prior.parent, child, incoming, err) != nil {
-		return n.haltHistoryPair(prior.history, incoming)
+	// A tentative UPDATE may have advanced inside the earlier interval.
+	// Use its parent only if the reverified interval authenticates that
+	// anchor. A saved cursor alone cannot establish ancestry or a halt.
+	if parent.BeaconSlot <= prior.parent.BeaconSlot || !prior.history.Contains(parent) {
+		parent = prior.parent
 	}
-	// A later opening can start at the earlier endpoint instead of its parent.
-	if child.BeaconSlot > end.BeaconSlot && !validInterval(prior.parent, child, err) {
+	child, err := incoming.Successor(auth, parent)
+	if prior.compare(parent, child, incoming, err) != nil {
+		return n.haltHistoryPair(prior, parent, incoming)
+	}
+	// A later opening starting at the earlier tip can contradict it
+	// directly without providing a complete interval.
+	if child.BeaconSlot > end.BeaconSlot && !validInterval(parent, child, err) {
 		if _, check := incoming.Successor(auth, end); errors.Is(check, l1source.ErrFinalityConflict) {
-			return n.haltHistoryPair(prior.history, incoming)
+			return n.haltHistoryPair(prior, end, incoming)
 		}
 	}
 	return nil
 }
 
-func (n *Node) haltHistoryPair(prior, incoming *l1source.History) error {
-	raw, err := json.Marshal(struct{ Prior, Incoming *l1source.History }{prior, incoming})
+func (n *Node) haltHistoryPair(prior *observedInterval, parent l1source.Anchor, incoming *l1source.History) error {
+	raw, err := json.Marshal(struct {
+		Prior, Incoming             *l1source.History
+		PriorParent, IncomingParent l1source.Anchor
+	}{prior.history, incoming, prior.parent, parent})
 	if err != nil {
 		return err
 	}
@@ -287,7 +298,7 @@ func (v *History) checkPublishedObservation(child l1source.Anchor, h *l1source.H
 		return err
 	}
 	if _, err = known.CheckCoveredEndpoint(child); errors.Is(err, l1source.ErrFinalityConflict) {
-		return &sourceContradiction{nil, h}
+		return &sourceContradiction{incoming: h}
 	}
 	return err
 }
