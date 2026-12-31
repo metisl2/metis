@@ -48,6 +48,8 @@ In the tables, `+` denotes byte concatenation, double quotes enclose literal ASC
 | `"accepted-replay/" + BE64(H)` | RecordHash for a height installed through the authenticated Accepted replay workflow. | [Finalized replay](../node/finalized_replay.go) |
 | `"signature-artifact/" + ArtifactID` | Canonical SSZ proof verified against the entire historical journal. | [Range installation](../node/signature_range.go) |
 | `"signature-replay/" + BE64(H)`, `"finalized-replay-ref/" + BE64(H)` | ArtifactID or AcceptedID followed by the canonical RecordHash for a range-installed height. | [Verified replay](../node/finalized_replay.go) |
+| `"recovered-publication"` | JSON descriptor for the offline workspace. `Target` names the proved AcceptedID and `Through` the last published complete endpoint. The workspace switch exposes the descriptor with its CL/EL generation. | [Recovery](../node/recovery.go) |
+| `"history-evidence-part/" + Keccak256(page)` | Immutable JSON records for L1 ancestors, referenced block data and ordered publication ranges. Sync before referencing pages in a descriptor. A page alone grants no authority. Retain every referenced page with its generation for reauthentication on open. | [Evidence storage](../internal/publication/storage.go) |
 | `"installed-finality/" + AcceptedID`, `"finalized-manifest/" + BatchCommitment` | JSON certificate with the verified route, Accepted endpoint, registration and ordered Manifests. The serving key stores their concatenated 256-byte ABI encodings. | [Range installation](../node/signature_range.go) |
 | `"signature-coverage/" + BE64(H)`, `"finalized-coverage/" + BE64(H)` | SSZ full interval and ArtifactID or BatchCommitment for public history discovery. | [Range installation](../node/signature_range.go) |
 | `"metis/pending-evidence-step/" + BE64(H)` | Private JSON replay step with the record, source, resulting head and Outbox. Rows without a synced intent are discarded on restart. | [Range staging](../node/signature_range.go) |
@@ -139,7 +141,7 @@ This local cache is trusted after verification. It cannot supply an external pro
 | `"sealing"` | `JSON(pendingFreeze)`, containing the Prepared Batch, target, `Compress` and `KeepSelection`. `Compress` must match the stored original preference. `KeepSelection` preserves the previous target-specific task while retaining custody of the locally sealed replacement. | [Archive](../da/archive.go) |
 | `"b" + batchID + BE32(blobIndex)` | 131,072 raw Blob bytes, indexed from zero. Written when frozen and read by batch and shard when preparing submission material. | [Archive](../da/archive.go) |
 | `"m" + batchID` | `JSON(Prepared)`, contains the batch metadata for the locally published read API. | [Archive](../da/archive.go) |
-| `"s" + BE64(startH)` | 32-byte `BatchID` of the selected prepared batch for the given starting height. | [Archive](../da/archive.go) |
+| `"s" + BE64(startH) + BE64(^endH) + BatchID` | Empty candidate row. Iterate by descending end height and ascending BatchID. Delete the row on final owner release. | [Archive](../da/archive.go) |
 | `"t" + BE64(startH) + targetKey` | Selected 32-byte BatchID for this destination and start height. | [Archive](../da/archive.go) |
 | `"u" + batchID + targetKey` | Empty while this target retains the Prepared witness. A 32-byte AcceptedID records its release. | [Prepared custody](../da/input_retirement.go) |
 | `"sequence"` | `BE64(seq)`, the last allocated local publication sequence number. | [Archive](../da/archive.go) |
