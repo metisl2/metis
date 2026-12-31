@@ -2,6 +2,7 @@ package node
 
 import (
 	"cmp"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"slices"
@@ -30,6 +31,7 @@ type historyWrites struct{ cl, el uint64 }
 // prefix. A pinned reader may see newer observations, never a newer Local.
 type settlementObservation struct {
 	facts     protocol.SettlementFacts
+	endpoints map[uint64]*protocol.FinalizedRange
 	safe, tip *protocol.Head
 	matched   []*finalizedMatch
 	pending   []*protocol.FinalizedRange
@@ -260,7 +262,7 @@ func (n *History) projectSettlement(view protocol.SettlementFacts, index *settle
 	if (view.Finalized != nil) != (view.FinalizedID != (common.Hash{})) || (view.Accepted != nil) != (view.AcceptedID != (common.Hash{})) || (view.Safe != nil) != (view.SafeID != (common.Hash{})) {
 		return empty, errors.New("missing accepted identity")
 	}
-	if err := n.checkSnapshotFinalized(view, reused, index != nil); err != nil {
+	if err := n.checkFinalizedIdentities(view, reused, index); err != nil {
 		return empty, err
 	}
 	if err := n.checkFinalizedRecords(view, index, reused); err != nil {
@@ -422,48 +424,146 @@ func (n *History) checkFinalizedRecords(view protocol.SettlementFacts, index *se
 	return nil
 }
 
-// ConflictingCheckpointID returns the locally authenticated ID when it
-// disagrees with a publication from the same Settlement instance. Rotating
-// state retains the IDs of earlier checkpoints independently of replay cursors.
-func (n *History) ConflictingCheckpointID(h uint64, id common.Hash) (*common.Hash, error) {
+// The ID selects durable evidence for a snapshot, rotation, offline prefix
+// or certificate. For a transient L1 observation retain the actual record.
+type endpointIdentity struct {
+	ID     common.Hash
+	Source string
+	Record *protocol.FinalizedRange
+}
+
+func (n *History) checkSettlementInstance(instance common.Hash) error {
+	if n.base != nil && instance != n.base.Trust.Route.Instance {
+		return errors.New("wrong settlement instance for snapshot")
+	}
+	if r := n.recovery.route.Instance; r != (common.Hash{}) && r != instance {
+		return errors.New("wrong settlement instance for recovered history")
+	}
+	v := n.settlement.facts()
+	if v != nil && v.Instance != instance {
+		return errors.New("wrong settlement instance for local L1 view")
+	}
+	if v != nil || n.base != nil || n.recovery.route.Instance != (common.Hash{}) || n.head.H == 0 {
+		return nil
+	}
+	// After a cold start the only deployment binding may be an online
+	// certificate. The first L1 observation can be empty or disjoint from
+	// its interval. Reopen one installed endpoint before accepting that view.
+	it := n.cl.NewIterator([]byte(finalizedEndpointPrefix), nil)
+	defer it.Release()
+	if !it.Next() {
+		return it.Error()
+	}
+	if len(it.Key()) != len(finalizedEndpointPrefix)+8 || len(it.Value()) != common.HashLength {
+		return errors.New("invalid finalized endpoint locator")
+	}
+	h := binary.BigEndian.Uint64(it.Key()[len(finalizedEndpointPrefix):])
+	_, err := n.certificateIdentity(instance, h, common.Hash(it.Value()))
+	return err
+}
+
+// Compare only exact endpoints on this network and Settlement instance.
+// Coverage, replay cursors and an unverified certificate locator carry no
+// authority. Different registrations can authenticate the same AcceptedID.
+func (n *History) conflictingEndpoint(instance common.Hash, h uint64, id common.Hash) (*endpointIdentity, error) {
+	if id == (common.Hash{}) {
+		return nil, errors.New("missing finalized record identity")
+	}
 	for _, base := range []*installedBase{n.base, n.historyBase} {
 		if base != nil && h == base.Head.H && id != base.Trust.AcceptedID {
-			return new(base.Trust.AcceptedID), nil
+			return &endpointIdentity{ID: base.Trust.AcceptedID, Source: "snapshot"}, nil
 		}
 	}
-	key := stateAcceptedIDKey(h)
-	exists, err := n.cl.Has(key)
-	if err != nil || !exists {
-		return nil, err
+	if r := n.recovery.at(h); r.end == h && h != 0 && r.id != id {
+		return &endpointIdentity{ID: r.id, Source: recoveredPrefixKey}, nil
 	}
-	raw, err := n.cl.Get(key)
+	if o := n.settlement.current.Load(); o != nil {
+		if r := o.endpoints[h]; r != nil && r.ID != id {
+			return &endpointIdentity{ID: r.ID, Source: "L1", Record: r}, nil
+		}
+		if tip := o.facts.Finalized; tip != nil && tip.H == h && o.facts.FinalizedID != id {
+			r := &protocol.FinalizedRange{Head: *tip, ID: o.facts.FinalizedID}
+			return &endpointIdentity{ID: r.ID, Source: "L1", Record: r}, nil
+		}
+	}
+	if h > n.head.H {
+		return nil, nil
+	}
+	rotated, err := n.endpointID(stateAcceptedIDKey(h))
 	if err != nil {
 		return nil, err
 	}
-	if original := common.BytesToHash(raw); original != id {
-		return &original, nil
+	if rotated != (common.Hash{}) && rotated != id {
+		return &endpointIdentity{ID: rotated, Source: "state-accepted"}, nil
 	}
-	return nil, nil
+	prior, err := n.endpointID(finalizedEndpointKey(h))
+	if err != nil || prior == (common.Hash{}) || prior == id {
+		return nil, err
+	}
+	return n.certificateIdentity(instance, h, prior)
 }
 
-// Check concrete finalized identities before selecting the locally installed prefix.
-func (n *History) checkSnapshotFinalized(view protocol.SettlementFacts, reused []*finalizedMatch, publishing bool) error {
-	if n.base != nil && view.Instance != n.base.Trust.Route.Instance {
-		return errors.New("wrong settlement instance for snapshot")
+func (n *History) endpointID(key []byte) (common.Hash, error) {
+	if ok, err := n.cl.Has(key); err != nil || !ok {
+		return common.Hash{}, err
 	}
-	check := func(h uint64, id common.Hash) error {
-		// Under the coordinator a rotated checkpoint can only be at or
-		// below Local. Recheck pending heights at installation. A pinned
-		// diagnostic reader can be older than the durable checkpoint.
-		if publishing && h > n.head.H {
-			return nil
-		}
-		original, err := n.ConflictingCheckpointID(h, id)
+	raw, err := n.cl.Get(key)
+	if err != nil || len(raw) != common.HashLength || common.Hash(raw) == (common.Hash{}) {
+		return common.Hash{}, errors.Join(err, errors.New("invalid checkpoint identity"))
+	}
+	return common.Hash(raw), nil
+}
+
+// Reopen a certificate to establish the deployment or resolve a dispute.
+// Authenticating the L1 record does not require unsigned replay approval.
+func (n *History) certificateIdentity(instance common.Hash, h uint64, id common.Hash) (*endpointIdentity, error) {
+	raw, err := n.cl.Get(finalityEvidenceKey(id))
+	if err != nil {
+		return nil, err
+	}
+	var f finalizedRangeEvidence
+	if err := json.Unmarshal(raw, &f); err != nil {
+		return nil, err
+	}
+	first, last, err := f.span()
+	if err != nil || f.Record.ID != id || f.Record.Outbox == nil || f.Record.RegisteredID == (common.Hash{}) || f.Route != instance ||
+		first.NetworkInstanceID != n.image.NetworkInstanceID() || last.EndHeight != h ||
+		f.Record.Head.H != h || last.LastBlockID != f.Record.Head.BlockID {
+		return nil, errors.Join(err, errors.New("invalid finalized endpoint locator"))
+	}
+	if n.coordinator.VerifyFinality == nil {
+		_, err = f.Opening.CheckRecord(n.image, instance, f.Record)
+	} else {
+		_, err = n.coordinator.verifyFinality(n.image, &f)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &endpointIdentity{ID: id, Source: "installed-finality", Record: &f.Record}, nil
+}
+
+func (n *History) checkFinalizedIdentities(view protocol.SettlementFacts, reused []*finalizedMatch, index *settlementObservation) error {
+	if err := n.checkSettlementInstance(view.Instance); err != nil {
+		return err
+	}
+	halt := func(h uint64, prior *endpointIdentity) error {
+		raw, err := json.Marshal(struct {
+			Height   uint64
+			Prior    *endpointIdentity
+			Incoming protocol.SettlementFacts
+		}{h, prior, view})
 		if err != nil {
 			return err
 		}
-		if original != nil {
-			return n.haltOnSettlementConflict(view)
+		return n.settlement.onConflict(raw)
+	}
+	check := func(h uint64, id common.Hash) error {
+		prior, err := n.conflictingEndpoint(view.Instance, h, id)
+		if err != nil {
+			return err
+		}
+		if prior != nil {
+			return halt(h, prior)
 		}
 		return nil
 	}
@@ -472,11 +572,29 @@ func (n *History) checkSnapshotFinalized(view protocol.SettlementFacts, reused [
 			return err
 		}
 	}
+	// Only the initial publication builds this index. Suffix projection
+	// shares it read-only with readers of the original observation.
+	build := index != nil && index.endpoints == nil
+	if build {
+		index.endpoints = make(map[uint64]*protocol.FinalizedRange, len(view.FinalizedRecords))
+	}
 	for i := range view.FinalizedRecords {
+		r := &view.FinalizedRecords[i]
+		if r.ID == (common.Hash{}) {
+			return errors.New("missing finalized record identity")
+		}
+		if build {
+			if other := index.endpoints[r.Head.H]; other != nil && other.ID != r.ID {
+				return halt(r.Head.H, &endpointIdentity{ID: other.ID, Source: "L1", Record: other})
+			}
+			if view.Finalized != nil && view.Finalized.H == r.Head.H && view.FinalizedID != r.ID {
+				return halt(r.Head.H, &endpointIdentity{ID: view.FinalizedID, Source: "L1"})
+			}
+			index.endpoints[r.Head.H] = r
+		}
 		if reused != nil && reused[i] != nil {
 			continue
 		}
-		r := &view.FinalizedRecords[i]
 		if err := check(r.Head.H, r.ID); err != nil {
 			return err
 		}

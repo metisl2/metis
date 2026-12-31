@@ -221,20 +221,7 @@ func replayToCheckpoint(ctx context.Context, image *genesis.Image, n *metisnode.
 }
 
 func saveReplayCheckpoint(dir, target string, checkpoint replayCheckpoint) error {
-	file, err := os.CreateTemp(dir, ".da-replay-checkpoint-*")
-	if err != nil {
-		return err
-	}
-	defer func() { _ = os.Remove(file.Name()) }()
-	if err := errors.Join(json.NewEncoder(file).Encode(checkpoint), file.Sync(), file.Close()); err != nil {
-		return err
-	}
-	if err := os.Rename(file.Name(), target); err != nil {
-		return err
-	}
-	parent, err := os.Open(dir) // #nosec G304 -- the operator selects the offline destination.
-	if err != nil {
-		return err
-	}
-	return errors.Join(parent.Sync(), parent.Close())
+	return publishReplayFile(dir, filepath.Base(target), func(f *os.File) error {
+		return json.NewEncoder(f).Encode(checkpoint)
+	})
 }

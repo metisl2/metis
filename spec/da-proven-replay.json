@@ -156,9 +156,10 @@
     "permissions": ["unsignedReplay", "signingReconciliation"],
     "scope": "Decide per interval using local release approvals. Safe is disposable only. Codec 1 requires native UPDATE History for every program.",
     "overlap": "Check supplied UPDATE History against the installed parent. Reauthenticate the retained and supplied openings before classifying a contradiction. Failed plan matching or invalid material alone cannot authorize a halt.",
-    "preflight": "Check each installed finalized endpoint including Outbox and retained same-deployment AcceptedID before consulting the replay cursor or retrieving Blobs.",
-    "resume": "A cursor mismatch alone fails without a halt or verified progress. Compare supplied History on signed and finalized overlap, including retained heights before state rotation.",
-    "authority": "Historical identity suffices for conflict comparison. Reconciliation and signer retirement require signer authority. Preserve independent signer evidence on observer-only attachment.",
+    "preflight": "Check Outbox and AcceptedID at each shared finalized endpoint by network, Settlement instance and range end before consulting the cursor or retrieving Blobs. Compare snapshots, rotation checkpoints, reauthenticated recovery intervals, verified installed certificates and local Finalized facts. Enforce the deployment binding on restart even without a shared endpoint. A coverage index alone cannot establish a conflict.",
+    "halt": "Retain both authenticated identities and the evidence for a confirmed conflict. Publish the halt only after writing all evidence. In a fresh destination, register the closed generation for retry before reopening its evidence. Sync the complete temporary file, rename it atomically and sync its directory. Finish pending publication before another replay.",
+    "resume": "A cursor mismatch alone fails without a halt or verified progress. Compare supplied History on signed and finalized overlap, including retained heights before state rotation. Numbered signed replay uses the same History source for installed and new heights, defaulting to the records directory.",
+    "authority": "Historical identity suffices for conflict comparison. Reconciliation requires signer authority or an independently verified Signature Proof for the same records. Reclaiming original CL signatures, releasing custody and retiring signing duties require signer approval, including on nodes without a local signer.",
     "default": "Require native signed records without an approved program",
     "missingSignature": "SIGNATURE_AUTH_PENDING"
   },
@@ -357,7 +358,7 @@
     "developmentAdmission": {"maximumSignatureRangeHeights": 1024, "maximumStagedBytes": 536870912, "maximumConcurrentSuffixDownloads": 1},
     "publishBoundary": "verified complete interval, durable evidence and all missing CL/EL successors, single Common Head publication",
     "snapshotOverlap": "reconstruct a Genesis-starting prefix to the exact authenticated snapshot head before suffix download and installation, carry unpublished CL observations beyond the installed source, and require alternate evidence if the range parent is unavailable",
-    "evidenceReplacement": "atomically rebind installed proof-dependent heights covered by the verified replacement; preserve uncovered dependencies and independent signature custody",
+    "evidenceReplacement": "Atomically rebind covered proof-dependent heights and preserve uncovered dependencies and independent signature custody. Retain independent reconciliation references alongside observer certificates in either order. Recheck signer approval when completing a pending installation.",
     "standaloneFinality": false
   },
   "signatureRetention": {

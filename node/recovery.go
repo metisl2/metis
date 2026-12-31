@@ -11,6 +11,7 @@ import (
 
 	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/internal/publication"
+	"github.com/metisl2/metis/l1source/checkpoint"
 	"github.com/metisl2/metis/protocol"
 )
 
@@ -30,6 +31,7 @@ type recoveryRange struct {
 }
 
 type recoveredPrefix struct {
+	route     checkpoint.AcceptedRoute
 	policy    publication.ReplayPolicy
 	intervals []recoveryRange
 }
@@ -97,7 +99,7 @@ func (n *Node) reopenRecovery(ctx context.Context, head protocol.Head) error {
 }
 
 func (n *History) checkRecoveredPrefix(ctx context.Context, e *publication.Evidence, through common.Hash) (recoveredPrefix, error) {
-	prefix := recoveredPrefix{policy: e.Policy()}
+	prefix := recoveredPrefix{route: e.Route().AcceptedRoute, policy: e.Policy()}
 	base, _ := n.SnapshotHead()
 	for _, id := range e.IDs() {
 		v, err := e.Interval(n.image, id)
@@ -117,13 +119,14 @@ func (n *History) checkRecoveredPrefix(ctx context.Context, e *publication.Evide
 					return recoveredPrefix{}, errors.Join(err, fmt.Errorf("recovery commitments differ at H%d", m.StartHeight))
 				}
 			}
-			prefix.intervals = append(prefix.intervals, recoveryRange{v.Manifests.First().StartHeight, end, id, v.Unsigned, v.Signing})
 		} else if end == base.H {
 			trust, ok := n.ImportedSnapshotTrust()
 			if !ok || trust.AcceptedID != id {
 				return recoveredPrefix{}, errors.New("recovery differs from imported snapshot")
 			}
 		}
+		// Keep authenticated endpoint identities even below a snapshot.
+		prefix.intervals = append(prefix.intervals, recoveryRange{v.Manifests.First().StartHeight, end, id, v.Unsigned, v.Signing})
 		if id == through && end >= base.H {
 			return prefix, nil
 		}
@@ -142,25 +145,24 @@ func (n *Node) CheckRecoveryEndpoints(groups []publication.Settlement) (*publica
 	}
 	view := n.History()
 	route := proof.Route()
-	if facts := view.settlement.facts(); facts != nil && facts.Instance != route.Instance {
-		return nil, errors.New("archive settlement route differs from node")
+	if err := view.checkSettlementInstance(route.Instance); err != nil {
+		return nil, err
+	}
+	if view.recovery.route.Instance != (common.Hash{}) && view.recovery.route != route.AcceptedRoute {
+		return nil, errors.New("archive differs from recovered deployment")
 	}
 	if trust, ok := view.StateCheckpointTrust(); ok && trust.Route != route.AcceptedRoute {
 		return nil, errors.New("archive differs from checkpoint deployment")
 	}
-	base, _ := view.SnapshotHead()
 	for _, s := range groups {
-		if s.Accepted.H > view.head.H {
-			break
-		}
-		original, err := view.ConflictingCheckpointID(s.Accepted.H, s.AcceptedID)
+		original, err := view.conflictingEndpoint(route.Instance, s.Accepted.H, s.AcceptedID)
 		if err != nil {
 			return nil, err
 		}
 		if original != nil {
 			return nil, n.confirmEndpoint(view, s, proof, original)
 		}
-		if s.Accepted.H < base.H {
+		if !view.hasConsensusHeight(s.Accepted.H) {
 			continue
 		}
 		if _, match, err := view.MatchAnchor(s.Accepted.StateAnchor); err != nil || match == AnchorUnavailable {
@@ -172,24 +174,29 @@ func (n *Node) CheckRecoveryEndpoints(groups []publication.Settlement) (*publica
 	return proof, nil
 }
 
-func (n *Node) confirmEndpoint(view *History, s publication.Settlement, proof *publication.Evidence, original *common.Hash) error {
+func (n *Node) confirmEndpoint(view *History, s publication.Settlement, proof *publication.Evidence, original *endpointIdentity) error {
 	// Installed history is immutable. Encode the potentially large L1 proof
 	// against the pinned view before blocking live installation.
 	anchor := s.Accepted.StateAnchor
-	head, err := view.Records().InstalledHeadAt(anchor.H)
-	if err != nil {
-		return err
-	}
-	box, err := view.InstalledOutbox(head)
-	if err != nil {
-		return err
+	var head protocol.Head
+	var box protocol.OutboxCheckpoint
+	if view.hasConsensusHeight(anchor.H) {
+		var err error
+		head, err = view.Records().InstalledHeadAt(anchor.H)
+		if err != nil {
+			return err
+		}
+		box, err = view.InstalledOutbox(head)
+		if err != nil {
+			return err
+		}
 	}
 	raw, err := json.Marshal(struct {
-		Proof               *publication.Evidence
-		Publication         publication.Settlement
-		InstalledAcceptedID *common.Hash
-		InstalledHead       protocol.Head
-		InstalledOutbox     protocol.OutboxCheckpoint
+		Proof           *publication.Evidence
+		Publication     publication.Settlement
+		Prior           *endpointIdentity
+		InstalledHead   protocol.Head
+		InstalledOutbox protocol.OutboxCheckpoint
 	}{proof, s, original, head, box})
 	if err != nil {
 		return err
@@ -199,13 +206,17 @@ func (n *Node) confirmEndpoint(view *History, s publication.Settlement, proof *p
 	if n.halted {
 		return consensus.ErrSafetyHalt
 	}
+	instance := proof.Route().Instance
+	if err := n.checkSettlementInstance(instance); err != nil {
+		return err
+	}
 	if original != nil {
-		current, err := n.ConflictingCheckpointID(anchor.H, s.AcceptedID)
-		if err != nil || current == nil || *current != *original {
+		current, err := n.conflictingEndpoint(instance, anchor.H, s.AcceptedID)
+		if err != nil || current == nil || current.ID != original.ID {
 			return errors.Join(err, errors.New("archive checkpoint conflict not confirmed"))
 		}
 	} else if _, match, err := n.MatchAnchor(anchor); err != nil || match != AnchorMismatch {
 		return errors.Join(err, errors.New("archive conflict not confirmed"))
 	}
-	return errors.Join(fmt.Errorf("finalized publication conflicts with installed H%d", head.H), n.haltOnConflict(raw))
+	return errors.Join(fmt.Errorf("finalized publication conflicts with local H%d", anchor.H), n.haltOnConflict(raw))
 }

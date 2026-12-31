@@ -74,7 +74,10 @@ METIS_RETENTION_FIXTURE="$PWD/$work" node tools/run-go-tests.mjs ./internal/dabu
   --require-subtest=offline_export --require-subtest=missing_proof_page
 METIS_RETENTION_FIXTURE="$PWD/$work" node tools/run-go-tests.mjs ./internal/dabuilder TestFinalizedNativeFallback \
   --require-subtest=unverified_progress/lower_target --require-subtest=unverified_progress/stale_checkpoint \
-  --require-subtest=same_state_different_AcceptedID
+  --require-subtest=same_state_different_AcceptedID \
+  --require-subtest=authenticated_endpoint_handoff/mounted \
+  --require-subtest=authenticated_endpoint_handoff/missing_manifest \
+  --require-subtest=authenticated_endpoint_handoff/attached_certificate
 METIS_RETENTION_FIXTURE="$PWD/$work" node tools/run-go-tests.mjs ./internal/l1sync TestFinalizedIndexOpenings
 if [[ ${2:-} == safe ]]; then
   "$work/metis-node" replay finalized --network "$work/source" --route "$work/route.json" \

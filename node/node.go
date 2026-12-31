@@ -65,6 +65,7 @@ type installedBackend struct {
 	stateDir     string
 	outboxDomain common.Hash
 	settlement   settlementBackend
+	recovery     recoveredPrefix // Set only on open or in a private offline generation.
 }
 
 // History binds one published state to the node's history backend.
@@ -100,11 +101,11 @@ type nodeRuntime struct {
 // replayCursor advances with the parent. Source observations are local to a
 // branch, including during a trial that never reaches the installation log.
 type replayCursor struct {
-	source         sourceState
-	frozen         execution.NormalContext
-	replayEvidence retainedRange
-	replaySource   *replaySource
-	verified       map[common.Hash]l1source.Anchor
+	source                        sourceState
+	frozen                        execution.NormalContext
+	finalityRange, signatureRange retainedRange
+	replaySource                  *replaySource
+	verified                      map[common.Hash]l1source.Anchor
 }
 
 // workingState can execute and read history, but cannot commit, retain keys,
@@ -171,7 +172,6 @@ func (n *installer) fork() *workingState {
 type Node struct {
 	installer
 	opening          finalitySource
-	recovery         recoveredPrefix
 	runtime          *nodeRuntime
 	l1AnchorMaturity time.Duration
 	observed         *protocol.SignedHeader

@@ -60,19 +60,7 @@ func installRecords(ctx context.Context, n *metisnode.Node, history, signed stri
 	output := json.NewEncoder(verified)
 	for i := range records {
 		h := m.StartHeight + uint64(i)
-		raw, err := settled.ReadSignedReplay(signed, h, records[i])
-
-		if err == nil {
-			if h > n.Head().H {
-				err = settled.StageHistory(n, history, &records[i])
-			} else {
-				err = settled.CheckInstalledHistory(ctx, n, history, h)
-			}
-		}
-		if err == nil {
-			err = n.Import(ctx, raw)
-		}
-		if err != nil {
+		if err := settled.ImportSigned(ctx, n, signed, history, h, &records[i]); err != nil {
 			var ioErr *os.PathError
 			switch {
 			case n.Halted():

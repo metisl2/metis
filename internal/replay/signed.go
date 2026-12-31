@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 
@@ -57,14 +58,18 @@ func Signed(ctx context.Context, image *genesis.Image, dir, records, history str
 	if through < n.Head().H {
 		return protocol.Head{}, errors.New("selected height precedes installed head")
 	}
-	if err := checkSignedPrefix(ctx, n, disk, history); err != nil {
+	openings := disk.FS()
+	if history != "" {
+		openings = os.DirFS(history)
+	}
+	if err := checkSignedPrefix(ctx, n, disk, openings); err != nil {
 		return protocol.Head{}, err
 	}
 	if err := n.ReplayArchive(ctx, through, nil, func(h uint64) (storage.ReplayBundle, error) {
 		if err := ctx.Err(); err != nil {
 			return storage.ReplayBundle{}, err
 		}
-		return storage.ReadReplayBundleWithHistory(disk, h, history)
+		return storage.ReadReplayBundleWithHistory(disk, h, openings)
 	}, nil); err != nil {
 		return protocol.Head{}, err
 	}
@@ -75,7 +80,7 @@ func Signed(ctx context.Context, image *genesis.Image, dir, records, history str
 	return head, nil
 }
 
-func checkSignedPrefix(ctx context.Context, n *node.Node, disk *os.Root, history string) error {
+func checkSignedPrefix(ctx context.Context, n *node.Node, disk *os.Root, history fs.FS) error {
 	base := n.Records().GenesisHead().H
 	if head, ok := n.SnapshotHead(); ok {
 		base = head.H

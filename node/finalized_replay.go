@@ -57,26 +57,39 @@ func (n *workingState) verifyAcceptedReplay(ctx context.Context, r *protocol.Rep
 // verifyStoredTransition opens a jointly committed height from its original
 // signed record or from its accepted replay identity.
 func (n *workingState) verifyStoredTransition(ctx context.Context, height uint64) (transition, *protocol.ReplayRecord, error) {
-	for kind, key := range [][]byte{storage.AuthenticatedReplayKey(height), storage.SignatureReplayKey(height), storage.FinalizedReplayKey(height)} {
-		has, err := n.cl.Has(key)
+	type evidenceKind uint8
+	const (
+		offline evidenceKind = iota
+		finalized
+		signature
+	)
+	for _, source := range []struct {
+		kind evidenceKind
+		key  []byte
+	}{
+		{offline, storage.AuthenticatedReplayKey(height)},
+		{finalized, storage.FinalizedReplayKey(height)},
+		{signature, storage.SignatureReplayKey(height)},
+	} {
+		has, err := n.cl.Has(source.key)
 		if err != nil {
 			return transition{}, nil, err
 		}
 		if !has {
 			continue
 		}
-		ref, err := n.cl.Get(key)
+		ref, err := n.cl.Get(source.key)
 		if err != nil {
 			return transition{}, nil, err
 		}
-		if kind == 0 && n.restoring != nil && !n.restoring.at(height).unsigned {
+		if source.kind == offline && n.restoring != nil && !n.restoring.at(height).unsigned {
 			return transition{}, nil, errors.New("missing approved finalized publication for unsigned replay")
 		}
-		if kind != 0 {
+		if source.kind != offline {
 			if len(ref) != 2*common.HashLength {
 				return transition{}, nil, errors.New("invalid range evidence reference")
 			}
-			if err := n.checkRetainedRange(height, common.Hash(ref[:common.HashLength]), kind == 2, observeHistory); err != nil {
+			if err := n.checkRetainedRange(height, common.Hash(ref[:common.HashLength]), source.kind == finalized, observeHistory); err != nil {
 				return transition{}, nil, err
 			}
 			ref = ref[common.HashLength:]
@@ -121,26 +134,34 @@ func (n *workingState) verifyStoredTransition(ctx context.Context, height uint64
 }
 
 type retainedRange struct {
-	id                 common.Hash
-	start, end         uint64
-	finalized, signing bool
+	id         common.Hash
+	start, end uint64
+	signing    bool
+}
+
+// Reconciliation can require both ranges at each height. Keep each verified
+// interval so alternating uses do not re-read both entire ranges per record.
+func (c *replayCursor) rangeCache(finalized bool) *retainedRange {
+	if finalized {
+		return &c.finalityRange
+	}
+	return &c.signatureRange
 }
 
 func (n *workingState) checkRetainedRange(height uint64, id common.Hash, finalized bool, use replayUse) error {
-	r := n.replayEvidence
-	if r.id != id || r.finalized != finalized || r.start == 0 {
-		var err error
-		r, err = n.openRetainedRange(id, finalized)
+	r := n.rangeCache(finalized)
+	if r.id != id || r.start == 0 {
+		opened, err := n.openRetainedRange(id, finalized)
 		if err != nil {
 			return err
 		}
-		n.replayEvidence = r
-	}
-	if use == reconcileSigner && finalized && !r.signing {
-		return errors.New("historical program lacks signer approval")
+		*r = opened
 	}
 	if height < r.start || height > r.end {
 		return errors.New("height outside retained evidence")
+	}
+	if use == reconcileSigner && finalized && !r.signing {
+		return errObserverOnly
 	}
 	return nil
 }
@@ -157,7 +178,7 @@ func (v *History) verifyInstalledFinality(f *finalizedRangeEvidence) (bool, erro
 }
 
 func (n *workingState) openRetainedRange(id common.Hash, finalized bool) (retainedRange, error) {
-	r := retainedRange{id: id, finalized: finalized}
+	r := retainedRange{id: id}
 	var f *finalizedRangeEvidence
 	var j protocol.SignaturePublicValues
 	var err error

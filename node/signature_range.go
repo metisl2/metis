@@ -224,13 +224,16 @@ func (n *Node) CheckFinalizedDownload(f protocol.FinalizedRange, first da.BatchM
 		return err
 	}
 	canSign, err := o.CheckReplayPolicy(n.image, f, first)
-	if err != nil {
-		return err
+	return requireReplayApproval(signing, canSign, err)
+}
+
+var errObserverOnly = errors.New("historical program lacks signer approval")
+
+func requireReplayApproval(signing, canSign bool, err error) error {
+	if err == nil && signing && !canSign {
+		return fmt.Errorf("%w: %w", publication.ErrSignatureAuthPending, errObserverOnly)
 	}
-	if signing && !canSign {
-		return fmt.Errorf("%w: historical program lacks signer approval", publication.ErrSignatureAuthPending)
-	}
-	return nil
+	return err
 }
 
 // InstallFinalizedRange authenticates the forwarded manifests of one settlement
@@ -462,11 +465,8 @@ func (n *Node) installEvidenceRange(ctx context.Context, j protocol.SignaturePub
 	// been bound and before using this range for a conflict or a commit.
 	if final != nil {
 		intent.canSign, err = n.coordinator.verifyFinality(n.image, final)
-		if err != nil {
+		if err := requireReplayApproval(signing, intent.canSign, err); err != nil {
 			return err
-		}
-		if signing && !intent.canSign {
-			return fmt.Errorf("%w: historical program lacks signer approval", publication.ErrSignatureAuthPending)
 		}
 	} else if err := v.Verify(ctx, j, a); err != nil {
 		return err
@@ -863,6 +863,14 @@ func (n *Node) commitEvidenceRange(ctx context.Context, j protocol.SignaturePubl
 	return nil
 }
 
+const finalizedEndpointPrefix = "finalized-endpoint/"
+
+// A locator for complete endpoints, including certificates attached to
+// originally signed records. It does not authenticate an ID.
+func finalizedEndpointKey(h uint64) []byte {
+	return binary.BigEndian.AppendUint64([]byte(finalizedEndpointPrefix), h)
+}
+
 func finalizedCoverageKey(h uint64) []byte {
 	return binary.BigEndian.AppendUint64([]byte("finalized-coverage/"), h)
 }
@@ -873,6 +881,9 @@ func (n *Node) indexRangeCoverage(batch ethdb.Batch, j protocol.SignaturePublicV
 	if intent.Finalized != nil {
 		id = intent.Finalized.Record.BatchCommitment
 		key = finalizedCoverageKey
+		if err := batch.Put(finalizedEndpointKey(j.EndHeight), intent.Artifact[:]); err != nil {
+			return err
+		}
 	}
 	ref := protocol.HistoryEvidenceRange{Start: j.StartHeight, End: j.EndHeight, ID: id}
 	raw, err := protocol.MarshalSSZ(&ref)
@@ -895,29 +906,50 @@ func (n *Node) indexRangeCoverage(batch ethdb.Batch, j protocol.SignaturePublicV
 	}
 }
 
-// Rebind only rows that depended on a prior standalone proof. Native
-// signatures and finalized authority keep their existing retention rules.
+// A standalone proof can authenticate signing even when the original
+// replay depended on observer-only finality. Preserve that dependency and
+// bind the new proof to the same record in the coverage batch.
 func (n *Node) replaceProofReference(batch ethdb.Batch, h uint64, intent *rangeInstallIntent) error {
 	key := storage.SignatureReplayKey(h)
-	has, err := n.cl.Has(key)
-	if err != nil || !has {
-		return err
+	sources := [][]byte{key}
+	if intent.Finalized == nil {
+		sources = append(sources, storage.FinalizedReplayKey(h))
 	}
-	ref, err := n.cl.Get(key)
-	if err != nil {
-		return err
-	}
-	if len(ref) != 2*common.HashLength {
-		return errors.New("invalid installed proof reference")
-	}
-	if intent.Finalized != nil {
-		if err := batch.Delete(key); err != nil {
+	for _, source := range sources {
+		has, err := n.cl.Has(source)
+		if err != nil {
 			return err
 		}
-		key = storage.FinalizedReplayKey(h)
+		if !has {
+			continue
+		}
+		ref, err := n.cl.Get(source)
+		if err != nil || len(ref) != 2*common.HashLength {
+			return errors.Join(err, errors.New("invalid installed proof reference"))
+		}
+		if intent.Finalized != nil {
+			if err := batch.Delete(key); err != nil {
+				return err
+			}
+			key = storage.FinalizedReplayKey(h)
+		}
+		copy(ref, intent.Artifact[:])
+		return batch.Put(key, ref)
 	}
-	copy(ref, intent.Artifact[:])
-	return batch.Put(key, ref)
+	if intent.Finalized != nil {
+		return nil
+	}
+	// A signed height needs no new dependency. Offline unsigned heights
+	// have the canonical digest alone, with no online proof to replace.
+	accepted := storage.AuthenticatedReplayKey(h)
+	if has, err := n.cl.Has(accepted); err != nil || !has {
+		return err
+	}
+	digest, err := n.cl.Get(accepted)
+	if err != nil || len(digest) != common.HashLength {
+		return errors.Join(err, errors.New("invalid Accepted replay identity"))
+	}
+	return batch.Put(key, append(intent.Artifact.Bytes(), digest...))
 }
 
 func (n *History) evidenceRange(key []byte) (protocol.HistoryEvidenceRange, error) {
@@ -977,7 +1009,7 @@ func (n *Node) finishEvidenceRange(ctx context.Context, intent rangeInstallInten
 		}
 	}
 	// All committed and pending rows were just bound to this artifact.
-	work.replayEvidence = retainedRange{id: intent.Artifact, start: j.StartHeight, end: j.EndHeight, finalized: intent.Finalized != nil}
+	*work.rangeCache(intent.Finalized != nil) = retainedRange{id: intent.Artifact, start: j.StartHeight, end: j.EndHeight, signing: intent.canSign}
 	if err := work.restoreRangeProgress(ctx, j.EndHeight, collect); err != nil {
 		return err
 	}

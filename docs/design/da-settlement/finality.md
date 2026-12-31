@@ -92,7 +92,7 @@ Genesis and the approved route fix governed L1 proxy addresses and runtime CodeH
 
 1. Authenticate a finalized Ethereum execution state from the approved trust anchor using FinalizedEvidence. Check the Registry proxy and runtime CodeHash under that root. Prove the canonical nonzero uint32 `checkpointVersions[checkpointID]` under its storage root. Require the same version in the [eight-word preimage](../contracts/settlement.md#61-l1historyregistry-p0) and recompute its ID. Match the Ethereum genesis and Registry instance. Use independently approved rules for that genesis and version, with the slot of each historical object selecting its SSZ layout. This checkpoint may be newer than the one used for settlement.
 2. Verify the historical SSZ path from that checkpoint to the execution state containing the Accepted endpoint. Use the fork’s payload or executed-parent semantics. Open the Settlement proxy and check its runtime CodeHash under this second state root. Prove slots 5 and 6 for the network and instance and all twelve words beginning at `keccak256(abi.encode(uint64(height), uint256(12)))`. Check the endpoint and Outbox. Preserve the record’s own ProofConfigHash and recompute AcceptedID. Reject a missing or substituted word. No current or initial configuration lookup, implementation slot or implementation account proof participates in either opening. Never splice witnesses across the two roots.
-3. Index by network, Settlement instance, H, AcceptedID and checkpoint. Preserve independently authenticated alternatives for the same ID. When two independently valid IDs conflict at one height, preserve both and halt affected operations. Malformed candidates and unavailable RPCs cannot establish a conflict.
+3. Index by network, Settlement instance, H, AcceptedID and checkpoint. Preserve independently authenticated alternatives for the same ID. Compare the exact range endpoints in incoming Finalized facts and recovery archives against authenticated local Finalized facts, reauthenticated recovery intervals, installed certificates including those attached to signed history, snapshots and retained rotation checkpoints. Check each common endpoint before reading the replay cursor or retrieving DA, even when the last endpoint agrees. When two independently valid IDs conflict at one endpoint in the same deployment, preserve both and halt affected operations. Reject a different deployment without halting, including when the first observation after restart has no shared endpoint. An interior height, coverage index, replay cursor, malformed candidate or unavailable RPC cannot establish a conflict.
 
 T21 maintains a shared recoverable collection for all endpoints, including those with no messages. Journal requests and registrations before submission, recover by checking canonical inclusion, and retain registration preimages, finalized root evidence, SSZ history and Settlement openings. Rebuild derived indices by verification. A file, event, receipt or process exit code never establishes authority. Nodes, DA recovery and permanent publishers independently verify the same evidence. Snapshot import requires its own authenticated trust input.
 
@@ -139,10 +139,15 @@ new submissions does not revoke historical verification. A later release has
 no authority over an earlier interval. Approval to replay without signature
 sidecars and approval to reconcile a signing journal are separate decisions.
 Authenticated observation suffices to compare conflicting statements.
-Attaching observer coverage preserves any independent Signature Proof
-reference needed by a signer. Replacement by a finalized reference requires
-signer approval, recomputed when completing a pending installation.
-Retirement still requires its own archive and signing checks.
+Keep the independent Signature Proof reference for each proof-dependent
+record and the observer certificate with its range coverage in either
+installation order. The proof can authorize journal reconciliation only
+over its own verified coverage. Reject
+inconsistent identities, digests and commitments. Replacement by a finalized
+reference requires signer approval, recomputed when completing a pending
+installation. Reclaiming original CL signatures and releasing custody require
+signer approval even without a local signer. Journal retirement still requires
+its own archive and signing checks.
 Neither supplies the native History Witness required by a Codec 1 UPDATE.
 
 The publication verifier keeps the authenticated endpoint and ordered Batch

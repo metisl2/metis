@@ -102,13 +102,26 @@ func lockDestination(dir string) (*flock.Flock, error) {
 	return lock, nil
 }
 
+const pendingConflict = storage.ReplayConflictFile + ".pending"
+
+// The destination lock serializes publication and any retry after an I/O error.
 func checkConflict(dir string) error {
 	if _, err := os.Lstat(filepath.Join(dir, storage.ReplayConflictFile)); err == nil {
 		return consensus.ErrSafetyHalt
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	return nil
+	pending := filepath.Join(dir, pendingConflict)
+	if _, err := os.Lstat(pending); errors.Is(err, os.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	w := replayWorkspace{dir: pending, target: filepath.Join(dir, "genesis")}
+	if err := w.retainConflict(); err != nil {
+		return fmt.Errorf("finish pending replay conflict: %w", err)
+	}
+	return errors.Join(consensus.ErrSafetyHalt, os.RemoveAll(pending))
 }
 
 func replayDestination(target string, resume bool) (string, error) {
@@ -224,6 +237,23 @@ func (w *replayWorkspace) close() (err error) {
 
 // Retain an authenticated halt while leaving the previous Common Head installed.
 func (w *replayWorkspace) retainConflict() error {
+	dir := filepath.Dir(w.target)
+	// A fresh destination has no installed CL to retain the halt. Make the
+	// closed generation discoverable before even the first read can fail.
+	if pending := filepath.Join(dir, pendingConflict); w.previous == "" && w.dir != pending {
+		root, err := os.OpenRoot(dir)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = root.Close() }()
+		if err := root.Rename(filepath.Base(w.dir), pendingConflict); err != nil {
+			return err
+		}
+		w.dir = pending
+		if err := syncRoot(root); err != nil {
+			return err
+		}
+	}
 	stage, err := pebble.New(filepath.Join(w.dir, "genesis", "cl"), 16, 16, "", true)
 	if err != nil {
 		return err
@@ -235,19 +265,36 @@ func (w *replayWorkspace) retainConflict() error {
 	if w.previous != "" {
 		return storage.StoreLockedReplayConflict(filepath.Join(w.target, "cl"), w.previousCL, evidence)
 	}
-	root, err := os.OpenRoot(filepath.Dir(w.target))
+	return publishReplayFile(dir, storage.ReplayConflictFile, func(f *os.File) error {
+		_, err := f.Write(evidence)
+		return err
+	})
+}
+
+// Sync the complete file before exposing its name under the destination
+// lock. The checkpoint and halt evidence use the same publication order.
+func publishReplayFile(dir, name string, write func(*os.File) error) error {
+	root, err := os.OpenRoot(dir)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = root.Close() }()
-	marker, err := root.OpenFile(storage.ReplayConflictFile, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	file, err := os.CreateTemp(dir, ".da-replay-tmp-*")
 	if err != nil {
 		return err
 	}
-	_, err = marker.Write(evidence)
-	if err := errors.Join(err, marker.Sync(), marker.Close()); err != nil {
+	temp := filepath.Base(file.Name())
+	defer func() { _ = root.Remove(temp) }()
+	if err := errors.Join(write(file), file.Sync(), file.Close()); err != nil {
 		return err
 	}
+	if err := root.Rename(temp, name); err != nil {
+		return err
+	}
+	return syncRoot(root)
+}
+
+func syncRoot(root *os.Root) error {
 	parent, err := root.Open(".")
 	if err != nil {
 		return err

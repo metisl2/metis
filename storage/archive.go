@@ -4,9 +4,9 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"io/fs"
 	"math"
 	"os"
-	"path/filepath"
 	"slices"
 	"strconv"
 	"time"
@@ -55,11 +55,11 @@ func (b ReplayBundle) TransportPart(part uint64) (ReplayBundle, WitnessIndex, er
 
 // ReadReplayBundle reads the three files used by the numbered offline archive.
 func ReadReplayBundle(root *os.Root, height uint64) (ReplayBundle, error) {
-	return ReadReplayBundleWithHistory(root, height, "")
+	return ReadReplayBundleWithHistory(root, height, root.FS())
 }
 
 // ReadReplayBundleWithHistory uses a separate Witness source when supplied.
-func ReadReplayBundleWithHistory(root *os.Root, height uint64, history string) (ReplayBundle, error) {
+func ReadReplayBundleWithHistory(root *os.Root, height uint64, history fs.FS) (ReplayBundle, error) {
 	var bundle ReplayBundle
 	name := strconv.FormatUint(height, 10)
 	var err error
@@ -69,18 +69,26 @@ func ReadReplayBundleWithHistory(root *os.Root, height uint64, history string) (
 	if bundle.Witness, err = root.ReadFile(name + ".witness.rlp"); err != nil {
 		return ReplayBundle{}, err
 	}
-	if history != "" {
-		bundle.Source, err = os.ReadFile(filepath.Join(history, name+".history.json")) // #nosec G304 -- the caller selects the archive.
-	} else {
-		bundle.Source, err = root.ReadFile(name + ".history.json")
-	}
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
+	bundle.Source, err = ReadReplayHistory(history, height)
+	if err != nil {
 		return ReplayBundle{}, err
 	}
-	if err == nil && len(bundle.Source) == 0 {
-		return ReplayBundle{}, errors.New("empty source history")
-	}
 	return bundle, nil
+}
+
+// ReadReplayHistory distinguishes an absent optional opening from an empty one.
+func ReadReplayHistory(history fs.FS, height uint64) ([]byte, error) {
+	if history == nil {
+		return nil, nil
+	}
+	raw, err := fs.ReadFile(history, strconv.FormatUint(height, 10)+".history.json")
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err == nil && len(raw) == 0 {
+		return nil, errors.New("empty source history")
+	}
+	return raw, err
 }
 
 // GenesisCommitmentsKey binds the consensus database to its approved Genesis.

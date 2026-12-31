@@ -78,6 +78,15 @@ func (n *Node) authenticatedReplay(h uint64, use replayUse) (protocol.ReplayReco
 	if err != nil {
 		return r, err
 	}
+	if err := n.checkReplayAuthority(h, digest, use); err != nil {
+		return r, err
+	}
+	err = protocol.UnmarshalSSZ(&r, raw)
+	return r, err
+}
+
+func (n *Node) checkReplayAuthority(h uint64, digest common.Hash, use replayUse) error {
+	var denied error
 	for _, final := range []bool{true, false} {
 		key := storage.SignatureReplayKey(h)
 		if final {
@@ -85,37 +94,44 @@ func (n *Node) authenticatedReplay(h uint64, use replayUse) (protocol.ReplayReco
 		}
 		has, err := n.cl.Has(key)
 		if err != nil {
-			return r, err
+			return err
 		}
 		if !has {
 			continue
 		}
 		ref, err := n.cl.Get(key)
 		if err != nil {
-			return r, err
+			return err
 		}
 		if len(ref) != 2*common.HashLength || !bytes.Equal(ref[common.HashLength:], digest[:]) {
-			return r, errors.New("invalid signer replay identity")
+			return errors.New("invalid signer replay identity")
 		}
 		if err := n.working().checkRetainedRange(h, common.Hash(ref[:common.HashLength]), final, use); err != nil {
-			return r, err
+			// Only a fully verified observer certificate can defer to the
+			// independent proof. Identity or commitment failures are fatal.
+			if final && errors.Is(err, errObserverOnly) {
+				denied = err
+				continue
+			}
+			return err
 		}
-		err = protocol.UnmarshalSSZ(&r, raw)
-		return r, err
+		return nil
+	}
+	if denied != nil {
+		return denied
 	}
 	scope := n.recovery.at(h)
 	if !scope.unsigned || (use == reconcileSigner && !scope.signing) {
-		return r, errors.New("missing authenticated online history for signer")
+		return errors.New("missing authenticated online history for signer")
 	}
 	if err := n.recovery.policy.Check(scope.end); err != nil {
-		return r, err
+		return err
 	}
 	ref, err := n.cl.Get(storage.AuthenticatedReplayKey(h))
 	if err != nil || !bytes.Equal(ref, digest[:]) {
-		return r, errors.Join(err, errors.New("invalid Accepted replay identity"))
+		return errors.Join(err, errors.New("invalid Accepted replay identity"))
 	}
-	err = protocol.UnmarshalSSZ(&r, raw)
-	return r, err
+	return nil
 }
 
 func (n *Node) verifySigningRetirement(a rolesigner.SigningRetirement) error {
@@ -147,10 +163,10 @@ func (n *Node) checkRetiredPrefix(through uint64, id common.Hash) error {
 		if err := w.checkRetainedRange(end, id, true, reconcileSigner); err != nil {
 			return err
 		}
-		if w.replayEvidence.end != end {
+		if w.finalityRange.end != end {
 			return errors.New("retirement is not a complete settlement")
 		}
-		end = w.replayEvidence.start - 1
+		end = w.finalityRange.start - 1
 		if end <= n.runtime.retiredVerifiedThrough {
 			break
 		}

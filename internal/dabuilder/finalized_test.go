@@ -25,8 +25,10 @@ import (
 	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/da"
 	"github.com/metisl2/metis/genesis"
+	"github.com/metisl2/metis/internal/dastore"
 	"github.com/metisl2/metis/internal/jsonfile"
 	"github.com/metisl2/metis/internal/publication"
+	"github.com/metisl2/metis/internal/recoveryarchive"
 	"github.com/metisl2/metis/internal/replay"
 	"github.com/metisl2/metis/l1source"
 	"github.com/metisl2/metis/l1source/checkpoint"
@@ -40,6 +42,16 @@ import (
 // then offer the same tasks from a node that never had sidecars.
 func TestFinalizedNativeFallback(t *testing.T) {
 	testFinalizedPreparedReuse(t, false)
+}
+
+// Only immutable inputs from a single deployment are shared. Every failing
+// recovery gets its own destination and checkpoint.
+type finalizedDeployment struct {
+	image *genesis.Image
+	root  string
+	route checkpoint.AcceptedRoute
+	pubs  []publication.Settlement
+	head  protocol.Head
 }
 
 func testFinalizedPreparedReuse(t *testing.T, approved bool) {
@@ -90,6 +102,7 @@ func testFinalizedPreparedReuse(t *testing.T, approved bool) {
 		t.Fatal("expected two authenticated intervals")
 	}
 	blobs := publicationBlobs(t, image, fixture, pubs, frozen)
+	run := finalizedDeployment{image, fixture, deployment, pubs, want}
 	// Never give the unsigned workspace the signed record directory.
 	native := t.TempDir()
 	for h := uint64(1); h <= want.H; h++ {
@@ -115,6 +128,12 @@ func testFinalizedPreparedReuse(t *testing.T, approved bool) {
 				target []publication.Settlement
 			}{{"lower target", pubs[:1]}, {"stale checkpoint", pubs}} {
 				t.Run(test.name, func(t *testing.T) {
+					dir := t.TempDir()
+					if _, err := replay.Signed(ctx, image, dir, history, "", want.H, false, &want); err != nil {
+						t.Fatal(err)
+					}
+					cursor := filepath.Join(dir, "genesis", "da-replay-checkpoint.json")
+					var before []byte
 					if len(test.target) == len(pubs) {
 						data, err := json.Marshal(struct {
 							AcceptedID common.Hash
@@ -123,29 +142,33 @@ func testFinalizedPreparedReuse(t *testing.T, approved bool) {
 						if err != nil {
 							t.Fatal(err)
 						}
-						if err := os.WriteFile(filepath.Join(original, "genesis", "da-replay-checkpoint.json"), data, 0600); err != nil {
+						before = data
+						if err := os.WriteFile(cursor, data, 0600); err != nil {
 							t.Fatal(err)
 						}
 					}
 					var out bytes.Buffer
-					err := replay.Finalized(ctx, &out, image, original, history, "", true, test.target, replay.BlobSources{})
-					if err == nil {
-						t.Fatal("accepted invalid resume")
+					result := replay.Finalized(ctx, &out, image, dir, history, "", true, test.target, replay.BlobSources{})
+					if result == nil || errors.Is(result, consensus.ErrSafetyHalt) || out.Len() != 0 {
+						t.Fatal("invalid resume reported progress or halted", out.String(), result)
 					}
-					var r struct {
-						VerifiedThrough uint64
-						Gap             json.RawMessage
+					got, err := os.ReadFile(cursor)
+					if (before == nil && !errors.Is(err, os.ErrNotExist)) || (before != nil && (err != nil || !bytes.Equal(got, before))) {
+						t.Fatal("changed saved cursor", err)
 					}
-					if out.Len() != 0 {
-						if err := json.Unmarshal(out.Bytes(), &r); err != nil || r.VerifiedThrough != 0 || len(r.Gap) == 0 {
-							t.Fatal("reported unverified prefix", out.String(), err)
-						}
+					n, err := node.OpenNode(dir, image)
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer func() { _ = n.Close() }()
+					if n.Head() != want || n.Halted() {
+						t.Fatal("invalid resume changed the installed node")
 					}
 				})
 			}
 		})
 		t.Run("same state different AcceptedID", func(t *testing.T) {
-			checkStoredIdentity(t, image, original, history, deployment, pubs, want)
+			run.checkStoredIdentity(t, original)
 		})
 		if err := replay.Finalized(ctx, &report, image, dst, native, "", false, pubs, blobs); err == nil || !bytes.Contains(report.Bytes(), []byte("SIGNATURE_AUTH_PENDING")) {
 			t.Fatal("expected native signature requirement", report.String(), err)
@@ -154,13 +177,27 @@ func testFinalizedPreparedReuse(t *testing.T, approved bool) {
 		check(replay.Finalized(ctx, &report, image, dst, history, "", false, pubs, blobs))
 		restored, err := node.OpenNode(dst, image)
 		check(err)
-		defer func() { _ = restored.Close() }()
+		defer func() {
+			if restored != nil {
+				_ = restored.Close()
+			}
+		}()
 		if restored.Head() != want {
 			t.Fatal("signed fallback head")
 		}
 		if _, err := restored.Records().InstalledRecord(1); err != nil {
 			t.Fatal("missing original signature", err)
 		}
+		t.Run("authenticated endpoint handoff", func(t *testing.T) {
+			run.checkEndpointHandoff(t, restored, dst, frozen)
+			if err := restored.Close(); err != nil {
+				t.Fatal(err)
+			}
+			restored, err = node.OpenNode(dst, image)
+			if err != nil || !restored.Halted() || restored.Head() != want || !restored.Recovered(pubs[0].Accepted.H, pubs[0].AcceptedID) {
+				t.Fatal("lost halt, installed Head or original recovery identity on restart", err)
+			}
+		})
 		return
 	}
 	t.Run("withdrawal before commit", func(t *testing.T) {
@@ -199,7 +236,7 @@ func testFinalizedPreparedReuse(t *testing.T, approved bool) {
 				t.Fatal("unchecked overlap Witness", err, report.String())
 			}
 			t.Run("snapshot from recovered history", func(t *testing.T) {
-				verifyRecoveredSnapshot(t, image, fixture, dst, deployment, pubs, native, blobs, want)
+				run.verifyRecoveredSnapshot(t, dst, native, blobs)
 			})
 		}
 		// Reopening a fully verified target needs no further download.
@@ -268,17 +305,24 @@ func testFinalizedPreparedReuse(t *testing.T, approved bool) {
 	t.Logf("Verified H%d/E%d %s, AcceptedID %s, Batches %s and %s", want.H, want.E, want.BlockID, target.AcceptedID, frozen[0].ID, frozen[1].ID)
 }
 
-// Model the local trust boundary with the durable identity left by a
-// previous rotation. The incoming prefix uses the original L1 openings.
-// Change only the historical program, keeping the full anchor identical.
-func checkStoredIdentity(t *testing.T, image *genesis.Image, dir, history string, route checkpoint.AcceptedRoute, pubs []publication.Settlement, want protocol.Head) {
+// Change the historical program at the local verifier boundary, keeping
+// every state field and the Outbox identical to the verified H2 record.
+func (d finalizedDeployment) alternative(t *testing.T) (checkpoint.VerifiedAccepted, common.Hash) {
 	t.Helper()
-	other := pubs[0].Accepted
+	other, route := d.pubs[0].Accepted, d.route
 	other.ProofConfigHash[0] ^= 1
 	id := crypto.Keccak256Hash(crypto.Keccak256([]byte("METIS_ACCEPTED_V1")), route.Network[:], route.Instance[:], other.RecordABI())
-	if err := other.CheckID(route, id); err != nil || id == pubs[0].AcceptedID {
+	if err := other.CheckID(route, id); err != nil || id == d.pubs[0].AcceptedID {
 		t.Fatal("invalid prior identity", err)
 	}
+	return other, id
+}
+
+// Model the durable identity left by a previous rotation.
+func (d finalizedDeployment) checkStoredIdentity(t *testing.T, dir string) {
+	t.Helper()
+	image, history, pubs, want := d.image, filepath.Join(d.root, "history"), d.pubs, d.head
+	other, id := d.alternative(t)
 	path := filepath.Join(dir, "genesis", "cl")
 	db, err := pebble.New(path, 16, 16, "", false)
 	if err != nil {
@@ -303,13 +347,144 @@ func checkStoredIdentity(t *testing.T, image *genesis.Image, dir, history string
 	if err := n.Close(); err != nil {
 		t.Fatal(err)
 	}
-	db, err = pebble.New(path, 16, 16, "", true)
+	d.checkConflictEvidence(t, dir, id)
+}
+
+func (d finalizedDeployment) checkEndpointHandoff(t *testing.T, restored *node.Node, dst string, frozen []frozenRange) {
+	t.Helper()
+	ctx := t.Context()
+	reg, err := jsonfile.Read[struct{ ID common.Hash }](filepath.Join(d.root, "window", "settlement-next.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	opening, err := publication.ReadNativeOpening(filepath.Join(d.root, "accepted-finality"), d.pubs[0].AcceptedID, reg.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	record := func(a checkpoint.VerifiedAccepted, id common.Hash) protocol.FinalizedRange {
+		return protocol.FinalizedRange{ID: id, Head: a.BlockAnchor, Outbox: &a.Outbox, ProofConfigHash: a.ProofConfigHash, BatchCommitment: a.BatchCommitment, RegisteredID: reg.ID, HistoryVersion: opening.Registration.HistoryVersion}
+	}
+	other, alt := d.alternative(t)
+	first := record(other, alt)
+	last := record(d.pubs[1].Accepted, d.pubs[1].AcceptedID)
+	facts := protocol.SettlementFacts{Network: d.route.Network, Genesis: d.image.Commitments.GenesisBlockID, Instance: d.route.Instance, Finalized: &last.Head, FinalizedID: last.ID, FinalizedRecords: []protocol.FinalizedRange{first, last}}
+	if !restored.Recovered(first.Head.H, d.pubs[0].AcceptedID) || restored.Recovered(1, d.pubs[0].AcceptedID) {
+		t.Fatal("wrong recovered endpoint")
+	}
+	foreign := facts
+	foreign.Instance[0] ^= 1
+	if err := restored.PublishSettlement(foreign); err == nil || restored.Halted() {
+		t.Fatal("incorrect cross-deployment handling", err)
+	}
+	cursor := filepath.Join(dst, "genesis", "da-replay-checkpoint.json")
+	before, err := os.ReadFile(cursor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := restored.PublishSettlement(facts); !errors.Is(err, consensus.ErrSafetyHalt) || !restored.Halted() || restored.Head() != d.head {
+		t.Fatal("H5 hid an H2 conflict after offline recovery", err)
+	}
+	if got, err := os.ReadFile(cursor); err != nil || !bytes.Equal(got, before) {
+		t.Fatal("changed checkpoint on halt", err)
+	}
+	if v, err := restored.History().SettlementView(); err != nil || v.FinalizedID == last.ID {
+		t.Fatal("published the conflicting view", err)
+	}
+
+	for _, mode := range []string{"mounted", "missing manifest", "attached certificate"} {
+		t.Run(mode, func(t *testing.T) {
+			check := func(err error) {
+				t.Helper()
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			dir := t.TempDir()
+			history := filepath.Join(d.root, "history")
+			_, err := replay.Signed(ctx, d.image, dir, history, "", d.head.H, false, &d.head)
+			check(err)
+			coord := &node.Coordinator{}
+			n, err := coord.Open(ctx, dir, d.image)
+			check(err)
+			defer func() {
+				if n != nil {
+					_ = n.Close()
+				}
+			}()
+			check(n.PublishSettlement(facts))
+			var result error
+			if mode == "attached certificate" {
+				coord.VerifyFinality = func(_ *publication.NativeOpening, img *genesis.Image, instance common.Hash, f protocol.FinalizedRange, m da.BatchManifest) (bool, error) {
+					if img != d.image || instance != d.route.Instance || !reflect.DeepEqual(f, first) || m != d.pubs[0].Batches[0].Manifest {
+						return false, errors.New("wrong local certificate")
+					}
+					return false, nil
+				}
+				attach, err := n.PrepareFinalizedHistory(ctx, da.SettledManifests{d.pubs[0].Batches[0].Manifest})
+				check(err)
+				check(attach())
+				check(n.Close())
+				n, err = coord.Open(ctx, dir, d.image)
+				check(err)
+				_, result = n.CheckRecoveryEndpoints(d.pubs)
+			} else {
+				mount := t.TempDir()
+				check(os.Symlink(filepath.Join(d.root, "publication-evidence-next"), filepath.Join(mount, "finality")))
+				check(os.Symlink(history, filepath.Join(mount, "history")))
+				if mode == "mounted" {
+					for _, b := range frozen {
+						raw, err := b.Manifest.ABIEncode()
+						check(err)
+						manifest := filepath.Join(mount, dastore.ManifestKey(d.route.Network, b.ID))
+						blob := filepath.Join(mount, dastore.BlobKey(d.route.Network, b.ID, 0))
+						check(os.MkdirAll(filepath.Dir(blob), 0700))
+						check(os.WriteFile(manifest, raw, 0600))
+						check(os.WriteFile(blob, b.blob[:], 0600))
+					}
+				}
+				_, result = recoveryarchive.Verify(ctx, d.image, filepath.Join(d.root, "route.json"), mount, last, n)
+			}
+			if !errors.Is(result, consensus.ErrSafetyHalt) || !n.Halted() || n.Head() != d.head {
+				t.Fatal("missed H2 identity conflict", result)
+			}
+			check(n.Close())
+			n, err = coord.Open(ctx, dir, d.image)
+			check(err)
+			if !n.Halted() || n.Head() != d.head {
+				t.Fatal("lost halt or installed head on restart")
+			}
+			check(n.Close())
+			n = nil
+			d.checkConflictEvidence(t, dir, alt)
+		})
+	}
+}
+
+func (d finalizedDeployment) checkConflictEvidence(t *testing.T, dir string, prior common.Hash) {
+	t.Helper()
+	db, err := pebble.New(filepath.Join(dir, "genesis", "cl"), 16, 16, "", true)
 	if err != nil {
 		t.Fatal(err)
 	}
 	raw, err := storage.ReadConflictEvidence(db)
-	if err := errors.Join(err, db.Close()); err != nil || !bytes.Contains(raw, []byte(id.Hex())) || !bytes.Contains(raw, []byte(pubs[0].AcceptedID.Hex())) {
-		t.Fatal("lost conflict identities", err)
+	if err := errors.Join(err, db.Close()); err != nil {
+		t.Fatal(err)
+	}
+	var saved struct {
+		Prior       struct{ ID common.Hash }
+		Publication struct{ AcceptedID common.Hash }
+		Proof       json.RawMessage
+	}
+	if err := json.Unmarshal(raw, &saved); err != nil {
+		t.Fatal(err)
+	}
+	proof, err := d.pubs[0].FinalizedEvidence()
+	if err != nil || proof == nil {
+		t.Fatal("missing reference proof", err)
+	}
+	want, err := json.Marshal(proof)
+	if err != nil || saved.Prior.ID != prior || saved.Publication.AcceptedID != d.pubs[0].AcceptedID || !bytes.Equal(saved.Proof, want) {
+		t.Fatal("lost conflicting IDs or original publication proof", err)
 	}
 }
 
@@ -431,8 +606,9 @@ func publicationBlobs(t *testing.T, image *genesis.Image, fixture string, pubs [
 
 // Derive an H2 seed on every run from the unsigned node and the original
 // Registry opening. This also covers a deployment with no saved snapshot.
-func verifyRecoveredSnapshot(t *testing.T, image *genesis.Image, fixture, dst string, route checkpoint.AcceptedRoute, pubs []publication.Settlement, native string, blobs replay.BlobSources, want protocol.Head) {
+func (d finalizedDeployment) verifyRecoveredSnapshot(t *testing.T, dst, native string, blobs replay.BlobSources) {
 	t.Helper()
+	image, fixture, route, pubs, want := d.image, d.root, d.route, d.pubs, d.head
 	registered, err := jsonfile.Read[struct{ ID common.Hash }](filepath.Join(fixture, "window", "settlement-next.json"))
 	if err != nil {
 		t.Fatal(err)

@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
 	"time"
 
@@ -17,8 +18,10 @@ import (
 
 	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/da"
+	"github.com/metisl2/metis/internal/dastore"
 	"github.com/metisl2/metis/internal/jsonfile"
 	"github.com/metisl2/metis/internal/publication"
+	"github.com/metisl2/metis/internal/recoveryarchive"
 	"github.com/metisl2/metis/internal/replay/settled"
 	"github.com/metisl2/metis/internal/telemetry"
 	"github.com/metisl2/metis/internal/testarchive"
@@ -557,5 +560,85 @@ func TestRejectedMountedHistory(t *testing.T) {
 	raw := restartAfterHalt(t, live, before, route, check(sibling))
 	if !bytes.Contains(raw, []byte("Prior")) || !bytes.Contains(raw, []byte("Incoming")) {
 		t.Fatal("missing authenticated pair")
+	}
+}
+
+func TestMountedUpdateConflict(t *testing.T) {
+	ctx := t.Context()
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	root := t.TempDir()
+	testarchive.Extract(t, "testdata/mounted-update.tar.gz", root)
+	live := serviceAtGenesis(t, filepath.Join(root, "source"), "")
+	history := filepath.Join(root, "history")
+	check(live.bootstrap(ctx, history, 7))
+	before := live.node.Head()
+	routeFile := filepath.Join(root, "route.json")
+	route, err := publication.ReadRoute(routeFile, live.image)
+	check(err)
+	evidence := filepath.Join(root, "finality")
+	index, err := jsonfile.Read[publication.Index](filepath.Join(evidence, "publications.json"))
+	check(err)
+	id := index.Ranges[1].Accept.Topics[1]
+	pubs, err := publication.VerifyFinalized(ctx, live.image, routeFile, evidence, before.H, id, publication.FinalizedPrefix)
+	check(err)
+	if len(pubs) != 2 {
+		t.Fatal("expected the H1 and H7 endpoints")
+	}
+	for i, name := range []string{"first", "enabled"} {
+		b := pubs[i].Batches[0]
+		m, err := b.Manifest.ABIEncode()
+		check(err)
+		manifest := filepath.Join(root, dastore.ManifestKey(b.Manifest.NetworkInstanceID, b.BatchID))
+		blob := filepath.Join(root, dastore.BlobKey(b.Manifest.NetworkInstanceID, b.BatchID, 0))
+		check(os.MkdirAll(filepath.Dir(blob), 0700))
+		check(os.WriteFile(manifest, m, 0600))
+		check(os.Rename(filepath.Join(root, name+".blobs"), blob))
+	}
+	a := pubs[1].Accepted
+	f := protocol.FinalizedRange{ID: id, Head: a.BlockAnchor, Outbox: &a.Outbox, RegisteredID: index.RegisteredID, HistoryVersion: index.Registration.HistoryVersion, ProofConfigHash: a.ProofConfigHash, BatchCommitment: a.BatchCommitment}
+	check(live.node.PublishSettlement(protocol.SettlementFacts{Network: live.image.NetworkInstanceID(), Genesis: live.image.Commitments.GenesisBlockID, Instance: route.Instance, Finalized: &f.Head, FinalizedID: id, FinalizedRecords: []protocol.FinalizedRange{f}}))
+	live.retention.SettlementRoute = routeFile
+	live.retention.SignatureHistory = 0
+	live.retention.SignatureArchives = []da.RecoveryArchive{{Root: root, FailureDomain: "east"}, {Root: t.TempDir(), FailureDomain: "west"}}
+	// Both endpoints and the original UPDATE must pass before changing
+	// just the H2 opening on the first mount.
+	if _, err := recoveryarchive.Verify(ctx, live.image, routeFile, root, f, live.node); err != nil {
+		t.Fatal(err)
+	}
+	registered := reserveValidatorRoute(t, live, root)
+	original, err := os.ReadFile(filepath.Join(history, "2.history.json"))
+	check(err)
+	sibling, err := os.ReadFile(filepath.Join(history, "2.conflict.json"))
+	check(err)
+	run := func(data []byte) error {
+		t.Helper()
+		check(os.WriteFile(filepath.Join(history, "2.history.json"), data, 0600))
+		changed, err := live.maintainSignatures(ctx, true)
+		var gap *settled.Gap
+		if changed || !errors.As(err, &gap) || gap.Height != 2 {
+			t.Fatalf("expected H2 rejection without reclamation, changed=%t err=%v", changed, err)
+		}
+		return err
+	}
+	if err := run([]byte("{}")); errors.Is(err, consensus.ErrSafetyHalt) || live.node.Halted() || live.node.Head() != before || !live.host.AllowReserve(registered, nil) {
+		t.Fatal("malformed opening changed live state", err)
+	}
+	raw := restartAfterHalt(t, live, before, registered, run(sibling))
+	var pair struct{ Prior, Incoming l1source.History }
+	check(json.Unmarshal(raw, &pair))
+	for _, item := range []struct {
+		saved l1source.History
+		want  []byte
+	}{{pair.Prior, original}, {pair.Incoming, sibling}} {
+		var want l1source.History
+		check(json.Unmarshal(item.want, &want))
+		if !reflect.DeepEqual(item.saved, want) {
+			t.Fatal("missing original or conflicting UPDATE")
+		}
 	}
 }

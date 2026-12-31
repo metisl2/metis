@@ -496,6 +496,48 @@ func TestReplayWorkspaceRetainsHalt(t *testing.T) {
 	}
 }
 
+func TestPendingConflictReadRetry(t *testing.T) {
+	image, err := genesis.BuildApproved("../../spec/genesis", "../../contracts/out")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dst := t.TempDir()
+	stage, err := newReplayWorkspace(t.Context(), dst, image, false, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = stage.close() }()
+	evidence := []byte("confirmed before reopening the staged CL")
+	if err := stage.node.HaltSettlement(evidence); !errors.Is(err, consensus.ErrSafetyHalt) {
+		t.Fatal(err)
+	}
+	if err := stage.node.Close(); err != nil {
+		t.Fatal(err)
+	}
+	stage.node = nil
+	// Simulate an unavailable CL at the first read, before the marker can
+	// be written. Restore the original bytes in the same generation.
+	cl := func(name string) string { return filepath.Join(stage.dir, "genesis", name) }
+	if err := os.Rename(cl("cl"), cl("offline")); err != nil {
+		t.Fatal(err)
+	}
+	if err := stage.retainConflict(); err == nil {
+		t.Fatal("published without readable evidence")
+	}
+	if _, err := os.Stat(filepath.Join(dst, storage.ReplayConflictFile)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("published a marker before reading the evidence", err)
+	}
+	if err := os.Rename(cl("offline"), cl("cl")); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkConflict(dst); !errors.Is(err, consensus.ErrSafetyHalt) {
+		t.Fatal("retry lost the original staged conflict", err)
+	}
+	if got, err := os.ReadFile(filepath.Join(dst, storage.ReplayConflictFile)); err != nil || !bytes.Equal(got, evidence) {
+		t.Fatal("wrong recovered evidence", err)
+	}
+}
+
 func TestReplayWorkspaceRequiresClosedGeneration(t *testing.T) {
 	const lockProbe = "METIS_TEST_REPLAY_LOCK_DIR"
 	if dir := os.Getenv(lockProbe); dir != "" {

@@ -1,6 +1,7 @@
 package node
 
 import (
+	"bytes"
 	"errors"
 	"strings"
 	"testing"
@@ -166,8 +167,13 @@ func TestFinalizedSettlementOfSeveralBatches(t *testing.T) {
 	}
 
 	// A node without the heights installs both Batches from the same manifests.
-	dst := installed(t, t.TempDir(), img)
-	defer func() { _ = dst.Close() }()
+	observerDir := t.TempDir()
+	dst := installed(t, observerDir, img)
+	defer func() {
+		if dst != nil {
+			_ = dst.Close()
+		}
+	}()
 	load := func(h uint64) (EvidenceHeight, error) {
 		r, err := records.InstalledReplay(h)
 		if err != nil {
@@ -231,6 +237,66 @@ func TestFinalizedSettlementOfSeveralBatches(t *testing.T) {
 	if ref, err := dst.evidenceRange(finalizedCoverageKey(1)); err != nil || ref != (protocol.HistoryEvidenceRange{Start: 1, End: 2, ID: id}) {
 		t.Fatal("finalized coverage after loading", ref, err)
 	}
+	t.Run("authenticated endpoints only", func(t *testing.T) {
+		// Coverage spans H1 and H2, but only H2 names an Accepted record.
+		interior, err := dst.Records().InstalledHeadAt(1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		another := f
+		another.RegisteredID[0] ^= 1
+		facts := view
+		facts.FinalizedRecords = []protocol.FinalizedRange{{ID: common.Hash{9}, Head: interior.BlockAnchor(), Outbox: &box}, f, another}
+		if err := dst.PublishSettlement(facts); err != nil || dst.Halted() {
+			t.Fatal("interior height or alternate registration treated as conflict", err)
+		}
+		// Even a real certificate for the wrong height cannot turn a
+		// damaged locator into authenticated evidence.
+		if err := dst.cl.Put(finalizedEndpointKey(1), f.ID[:]); err != nil {
+			t.Fatal(err)
+		}
+		if err := dst.PublishSettlement(facts); err == nil || errors.Is(err, consensus.ErrSafetyHalt) || dst.Halted() {
+			t.Fatal("unverified locator authorized a halt or was silently accepted", err)
+		}
+		if err := dst.cl.Delete(finalizedEndpointKey(1)); err != nil {
+			t.Fatal(err)
+		}
+		if err := dst.PublishSettlement(facts); err != nil {
+			t.Fatal(err)
+		}
+		// On a cold start there is no L1 observation to compare with. The
+		// installed unsigned certificate still binds the exact H2 identity.
+		if err := dst.Close(); err != nil {
+			t.Fatal(err)
+		}
+		dst, err = (&Coordinator{VerifyFinality: fixtureObserver}).Open(ctx, observerDir, img)
+		if err != nil {
+			t.Fatal(err)
+		}
+		incoming := f
+		incoming.ID[0] ^= 2
+		dispute := view
+		dispute.FinalizedID = incoming.ID
+		dispute.FinalizedRecords = []protocol.FinalizedRange{incoming}
+		foreign := dispute
+		foreign.Instance[0] ^= 1
+		empty := protocol.SettlementFacts{Network: foreign.Network, Genesis: foreign.Genesis, Instance: foreign.Instance}
+		if err := dst.PublishSettlement(empty); err == nil || errors.Is(err, consensus.ErrSafetyHalt) || dst.Halted() {
+			t.Fatal("foreign view without shared endpoints was accepted or caused a halt", err)
+		}
+		sparse := empty
+		sparse.FinalizedRecords = []protocol.FinalizedRange{facts.FinalizedRecords[0]}
+		sparse.FinalizedRecords[0].Head.BlockID[0] ^= 1
+		if err := dst.PublishSettlement(sparse); err == nil || errors.Is(err, consensus.ErrSafetyHalt) || dst.Halted() {
+			t.Fatal("foreign H1 anchor caused a local conflict", err)
+		}
+		if err := dst.PublishSettlement(foreign); err == nil || errors.Is(err, consensus.ErrSafetyHalt) || dst.Halted() {
+			t.Fatal("different deployment was accepted or caused a halt", err)
+		}
+		if err := dst.PublishSettlement(dispute); !errors.Is(err, consensus.ErrSafetyHalt) || !dst.Halted() || dst.Head() != head {
+			t.Fatal("missed a conflicting unsigned certificate on restart", err)
+		}
+	})
 	t.Run("observer certificate retains independent signer evidence", func(t *testing.T) {
 		ctx := t.Context()
 		check := func(err error) {
@@ -279,6 +345,94 @@ func TestFinalizedSettlementOfSeveralBatches(t *testing.T) {
 		check(receiver.InstallSignatureRange(ctx, v, &proof, nil))
 		reconcile()
 	})
+	for _, tc := range []struct {
+		name      string
+		interrupt bool
+	}{{"observer before partial proof", false}, {"downgrade during intent", true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			check := func(err error) {
+				t.Helper()
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			dir := t.TempDir()
+			dst := installed(t, dir, img)
+			defer func() {
+				if dst != nil {
+					_ = dst.Close()
+				}
+			}()
+			v, proof, load := installedTestRange(t, n, 1, 1)
+			check(dst.PublishSettlement(view))
+			if tc.interrupt {
+				check(dst.InstallSignatureRange(ctx, v, &proof, load))
+				dst.coordinator.VerifyFinality = fixtureFinality
+				dst.afterSync = func(stage string) {
+					if stage == "signature-intent" {
+						panic(stage)
+					}
+				}
+				func() {
+					defer func() {
+						if got := recover(); got != "signature-intent" {
+							t.Fatalf("missed intent: %v", got)
+						}
+					}()
+					check(dst.InstallFinalizedRange(ctx, settled, load, false))
+				}()
+				if dst.History().Head().H != 1 {
+					t.Fatal("premature publication")
+				}
+			} else {
+				dst.coordinator.VerifyFinality = fixtureObserver
+				check(dst.InstallFinalizedRange(ctx, settled, load, false))
+				if _, err := dst.signingReplay(1); !errors.Is(err, errObserverOnly) {
+					t.Fatal("observer reconciled alone", err)
+				}
+				check(dst.InstallSignatureRange(ctx, v, &proof, nil))
+			}
+			check(dst.Close())
+			var err error
+			dst, err = (&Coordinator{VerifyFinality: fixtureObserver}).Open(ctx, dir, img)
+			check(err)
+			if dst.Halted() || dst.Head() != head {
+				t.Fatal("incomplete observer history")
+			}
+			got, err := dst.signingReplay(1)
+			check(err)
+			want, err := records.InstalledReplay(1)
+			check(err)
+			if !got.EqualInputs(&want) {
+				t.Fatal("proof rebound to different inputs")
+			}
+			if _, err := dst.signingReplay(2); !errors.Is(err, errObserverOnly) {
+				t.Fatal("uncovered signer height", err)
+			}
+			v, proof, _ = installedTestRange(t, n, 1, 2)
+			check(dst.InstallSignatureRange(ctx, v, &proof, nil))
+			key, err := crypto.GenerateKey()
+			check(err)
+			signer, err := testkeys.Open(t.TempDir(), key, l1source.ArchivedFacts{})
+			check(err)
+			defer func() { _ = signer.Close() }()
+			check(dst.CheckSigningHistory(signer))
+			if signer.RetiredThrough() != 0 {
+				t.Fatal("independent proof retired duties")
+			}
+			if err := dst.checkRetiredPrefix(2, f.ID); !errors.Is(err, errObserverOnly) {
+				t.Fatal("observer retirement allowed", err)
+			}
+			// A bad finalized reference cannot be bypassed with the valid proof.
+			ref, err := dst.cl.Get(storage.FinalizedReplayKey(2))
+			check(err)
+			ref[len(ref)-1] ^= 1
+			check(dst.cl.Put(storage.FinalizedReplayKey(2), ref))
+			if _, err := dst.signingReplay(2); err == nil || errors.Is(err, errObserverOnly) {
+				t.Fatal("ignored damaged replay binding", err)
+			}
+		})
+	}
 	t.Run("restart at interior Batch boundary", func(t *testing.T) {
 		dir := t.TempDir()
 		receiver := installed(t, dir, img)
@@ -357,6 +511,22 @@ func TestFinalizedSettlementOfSeveralBatches(t *testing.T) {
 		}
 	})
 
+	// CL reclamation and release require signer approval even without a signer.
+	original, err := records.InstalledRecord(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n.coordinator.VerifyFinality = fixtureObserver
+	if err := n.PruneSignatureBatch(ctx, coverage, 1); err == nil || !strings.Contains(err.Error(), "signer approval") {
+		t.Fatal("observer was able to prune", err)
+	}
+	if got, err := records.InstalledRecord(1); err != nil || !bytes.Equal(got, original) {
+		t.Fatal("changed signature", err)
+	}
+	if progress, err := n.SignatureProgress(); err != nil || progress.Through != 0 {
+		t.Fatal("advanced CL watermark", progress, err)
+	}
+	n.coordinator.VerifyFinality = fixtureFinality
 	// Both Batches are released in one step, and the signer retires through the second.
 	if err := n.PruneSignatureBatch(ctx, coverage, 2); err == nil {
 		t.Fatal("pruned inside local window")
@@ -397,6 +567,11 @@ func TestFinalizedSettlementOfSeveralBatches(t *testing.T) {
 	if err != nil || receipt == nil || receipt.BatchCommitment != id || receipt.AcceptedID != f.ID || receipt.StartHeight != 1 || receipt.EndHeight != 2 || receipt.FailureDomains != [2]string{"east", "west"} {
 		t.Fatal("receipt", receipt, err)
 	}
+	n.coordinator.VerifyFinality = fixtureObserver
+	if _, _, err := n.SignatureReleaseCheckpoint(); err == nil || !strings.Contains(err.Error(), "signer approval") {
+		t.Fatal("observer released retired range", err)
+	}
+	n.coordinator.VerifyFinality = fixtureFinality
 	checkpoint, route, err := n.SignatureReleaseCheckpoint()
 	if err != nil || checkpoint.ID != f.ID || checkpoint.BatchCommitment != id || checkpoint.Head != head.BlockAnchor() || route != view.Instance {
 		t.Fatal("release checkpoint", checkpoint, err)

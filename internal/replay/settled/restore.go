@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 
@@ -15,11 +16,11 @@ import (
 
 	"github.com/metisl2/metis/da"
 	"github.com/metisl2/metis/genesis"
-	"github.com/metisl2/metis/internal/jsonfile"
 	"github.com/metisl2/metis/internal/publication"
 	"github.com/metisl2/metis/l1source"
 	metisnode "github.com/metisl2/metis/node"
 	"github.com/metisl2/metis/protocol"
+	"github.com/metisl2/metis/storage"
 )
 
 // Gap preserves the original cause and the exact position for recovery.
@@ -148,14 +149,7 @@ func replayBatch(ctx context.Context, image *genesis.Image, n *metisnode.Node, h
 	for i := range records {
 		h := m.StartHeight + uint64(i)
 		if !unsigned && h > n.Head().H {
-			raw, err := ReadSignedReplay(history, h, records[i])
-			if err == nil {
-				err = StageHistory(n, history, &records[i])
-			}
-			if err == nil {
-				err = n.Import(ctx, raw)
-			}
-			if err != nil {
+			if err := ImportSigned(ctx, n, history, history, h, &records[i]); err != nil {
 				return bad(h, nil, err)
 			}
 		} else if err := Apply(ctx, n, history, h, &records[i]); err != nil {
@@ -234,7 +228,7 @@ func Endpoint(n *metisnode.Node, settlement publication.Settlement) (protocol.He
 }
 
 func CheckHistory(ctx context.Context, n *metisnode.Node, dir string, r *protocol.ReplayRecord) error {
-	h, err := readHistory(dir, r.Header.Height)
+	h, err := readHistory(historyFiles(dir), r.Header.Height)
 	if err != nil || h == nil {
 		return err
 	}
@@ -242,26 +236,51 @@ func CheckHistory(ctx context.Context, n *metisnode.Node, dir string, r *protoco
 }
 
 func StageHistory(n *metisnode.Node, dir string, r *protocol.ReplayRecord) error {
-	h, err := readHistory(dir, r.Header.Height)
+	h, err := readHistory(historyFiles(dir), r.Header.Height)
 	if err != nil || h == nil {
 		return err
 	}
 	return n.StageReplayHistory(h, r)
 }
 
-func readHistory(dir string, height uint64) (*l1source.History, error) {
+func historyFiles(dir string) fs.FS {
 	if dir == "" {
-		return nil, nil
+		return nil
 	}
-	src, err := jsonfile.Read[l1source.History](filepath.Join(dir, fmt.Sprintf("%d.history.json", height)))
-	if errors.Is(err, os.ErrNotExist) {
-		return nil, nil
-	}
-	return &src, err
+	return os.DirFS(dir)
 }
 
-// ReadSignedReplay requires the exact native inputs before signature verification.
-func ReadSignedReplay(dir string, height uint64, expected protocol.ReplayRecord) ([]byte, error) {
+func readHistory(dir fs.FS, height uint64) (*l1source.History, error) {
+	raw, err := storage.ReadReplayHistory(dir, height)
+	if err != nil || raw == nil {
+		return nil, err
+	}
+	var src l1source.History
+	if err := json.Unmarshal(raw, &src); err != nil {
+		return nil, err
+	}
+	return &src, nil
+}
+
+// ImportSigned binds the original signature to the recovered inputs before
+// staging a new UPDATE or checking the locally installed plan on overlap.
+func ImportSigned(ctx context.Context, n *metisnode.Node, signed, history string, height uint64, input *protocol.ReplayRecord) error {
+	raw, err := readSignedReplay(signed, height, input)
+	if err != nil {
+		return err
+	}
+	if height > n.Head().H {
+		err = StageHistory(n, history, input)
+	} else {
+		err = CheckInstalledHistory(ctx, n, historyFiles(history), height)
+	}
+	if err != nil {
+		return err
+	}
+	return n.Import(ctx, raw)
+}
+
+func readSignedReplay(dir string, height uint64, expected *protocol.ReplayRecord) ([]byte, error) {
 	if dir == "" {
 		return nil, fmt.Errorf("%w: require signed Archive record at H%d", publication.ErrSignatureAuthPending, height)
 	}
@@ -284,7 +303,7 @@ func ReadSignedReplay(dir string, height uint64, expected protocol.ReplayRecord)
 	if err != nil {
 		return nil, err
 	}
-	if !inputs.EqualInputs(&expected) {
+	if !inputs.EqualInputs(expected) {
 		return nil, errors.New("signed record differs from published replay inputs")
 	}
 	return raw, nil
@@ -292,7 +311,7 @@ func ReadSignedReplay(dir string, height uint64, expected protocol.ReplayRecord)
 
 // CheckInstalledHistory obtains the plan from the installed record, never
 // from the incoming signed carrier. Missing optional openings cost no CL read.
-func CheckInstalledHistory(ctx context.Context, n *metisnode.Node, dir string, height uint64) error {
+func CheckInstalledHistory(ctx context.Context, n *metisnode.Node, dir fs.FS, height uint64) error {
 	src, err := readHistory(dir, height)
 	if err != nil || src == nil {
 		return err
@@ -308,7 +327,7 @@ func CheckInstalledHistory(ctx context.Context, n *metisnode.Node, dir string, h
 // checkpoint lets us skip downloading the range again.
 func CheckOverlap(ctx context.Context, n *metisnode.Node, dir string, b publication.Batch) *Gap {
 	for h := b.Manifest.StartHeight; ; h++ {
-		if err := CheckInstalledHistory(ctx, n, dir, h); err != nil {
+		if err := CheckInstalledHistory(ctx, n, historyFiles(dir), h); err != nil {
 			return &Gap{Height: h, BatchID: b.BatchID, Cause: err}
 		}
 		if h == b.Manifest.EndHeight {

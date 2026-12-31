@@ -825,6 +825,35 @@ func TestArchiveIndependentProofFallback(t *testing.T) {
 	}
 	check(verify())
 	manifests, view := finalizedBatches(t, client)
+	t.Run("observer reconciles after proof audit", func(t *testing.T) {
+		observer := serviceAtGenesis(t, testGenesis, "")
+		observer.proofConfig, observer.proofVerifier = client.proofConfig, client.proofVerifier
+		observer.mu.VerifyFinality = func(o *publication.NativeOpening, img *genesis.Image, instance common.Hash, f protocol.FinalizedRange, first da.BatchManifest) (bool, error) {
+			_, err := fixtureFinality(o, img, instance, f, first)
+			return false, err
+		}
+		if err := observer.node.PublishSettlement(view); err != nil {
+			t.Fatal(err)
+		}
+		if err := observer.node.InstallFinalizedRange(ctx, manifests, load, false); err != nil {
+			t.Fatal(err)
+		}
+		if err := observer.host.Connect(ctx, addr); err != nil {
+			t.Fatal(err)
+		}
+		cur, err := observer.replayArchive(ctx, addr.ID, observer.node.History().GenesisArchiveCursor(), 2)
+		if err != nil || cur.Head != client.node.Head() || observer.node.Head() != cur.Head {
+			t.Fatal("audit changed the observer head", err)
+		}
+		proof, err := observer.node.History().SignatureEvidence(1)
+		if err != nil || proof == nil || observer.proofVerifier.Verify(ctx, j, proof) != nil {
+			t.Fatal("missing audited proof", err)
+		}
+		openWitnessValidator(t, observer)
+		if err := observer.node.CheckSigningHistory(observer.signer); err != nil || observer.signer.RetiredThrough() != 0 {
+			t.Fatal("expected reconciliation without retirement", err)
+		}
+	})
 	mirror.mu.VerifyFinality = fixtureFinality
 	check(mirror.node.PublishSettlement(view))
 	check(mirror.node.InstallFinalizedRange(ctx, manifests, nil, false))
