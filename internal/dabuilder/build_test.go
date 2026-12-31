@@ -5,9 +5,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/ethereum/go-ethereum/common"
 
 	"github.com/metisl2/metis/da"
 	"github.com/metisl2/metis/protocol"
@@ -108,5 +111,68 @@ func TestBuildNextAfterAcceptedRollback(t *testing.T) {
 	policy.MaxWait = 0
 	if err := build(true, 4); err == nil || out.Len() != 0 {
 		t.Fatal("accepted an invalid collection duration", err)
+	}
+}
+
+func TestBuildFarthestFrozenChain(t *testing.T) {
+	heads, wires, _ := builderHistory(t)
+	ctx := t.Context()
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	dir := t.TempDir()
+	a, err := da.OpenArchive(dir, false)
+	check(err)
+	defer func() { _ = a.Close() }()
+	target := func(id byte) da.SettlementTarget { return da.SettlementTarget{Instance: common.Hash{id}} }
+	policy := da.CollectionPolicy{MaxWait: time.Minute, ReadInstalled: func(_ context.Context, h uint64) ([]byte, error) { return wires[h], nil }}
+	installed := func(h uint64) (protocol.Head, error) { return heads[h], nil }
+	freeze := func(start, end uint64, owner byte) da.Prepared {
+		t.Helper()
+		policy.Through = end
+		p, err := a.Collect(ctx, heads[start-1], target(owner), v1Schedule, policy, policy.ReadInstalled)
+		check(err)
+		return p
+	}
+	long := freeze(1, 3, 1)
+	short := freeze(1, 2, 2)
+	tail := freeze(3, 4, 2)
+	policy.ReadInstalled = func(context.Context, uint64) ([]byte, error) { return nil, errors.New("retired signed input") }
+	var out bytes.Buffer
+	check(buildRange(ctx, &out, a, v1Schedule, heads[0], target(3), policy, installed, false))
+	dec := json.NewDecoder(&out)
+	for _, want := range []da.Prepared{short, tail} {
+		var p da.Prepared
+		check(dec.Decode(&p))
+		if p.ID != want.ID || !p.PreparedAt.Equal(want.PreparedAt) {
+			t.Fatal("unexpected frozen task")
+		}
+	}
+	check(a.Close())
+	a, err = da.OpenArchive(dir, false)
+	check(err)
+	for id, want := range map[byte]protocol.Head{1: heads[3], 2: heads[4], 3: heads[4]} {
+		end, err := a.CoveredHead(heads[0], target(id), v1Schedule, installed)
+		check(err)
+		if end != want {
+			t.Fatalf("target %d covers H%d", id, end.H)
+		}
+	}
+	check(buildRange(ctx, io.Discard, a, v1Schedule, heads[0], target(3), policy, installed, false))
+	// Single-task requests stop at the first intact candidate.
+	out.Reset()
+	check(buildRange(ctx, &out, a, v1Schedule, heads[0], target(4), policy, func(h uint64) (protocol.Head, error) {
+		if h == 4 {
+			t.Fatal("--next inspected the suffix")
+		}
+		return installed(h)
+	}, true))
+	var first da.Prepared
+	check(json.Unmarshal(out.Bytes(), &first))
+	if first.ID != long.ID {
+		t.Fatal("--next changed local ordering")
 	}
 }

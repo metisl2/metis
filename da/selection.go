@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"iter"
 	"slices"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -127,36 +128,58 @@ func unusableCandidate(err error) bool {
 	return errors.Is(err, errUnusableArtifact) || errors.Is(err, ErrPreparedInputReleased) || errors.Is(err, errPrefixMismatch)
 }
 
+// candidates preserves descending end height and ascending BatchID. Stop
+// the iterator as soon as a single-task caller has its answer.
+func (a *Archive) candidates(ctx context.Context, active collection, through uint64, current *Prepared) iter.Seq2[Prepared, error] {
+	return func(yield func(Prepared, error) bool) {
+		parent := active.Parent
+		prefix := candidatePrefix(parent.H + 1)
+		it := a.db.NewIterator(prefix, binary.BigEndian.AppendUint64(nil, ^through))
+		defer it.Release()
+		for it.Next() {
+			if err := ctx.Err(); err != nil {
+				yield(Prepared{}, err)
+				return
+			}
+			key := it.Key()[len(prefix):]
+			if len(key) != 8+common.HashLength {
+				yield(Prepared{}, errors.New("invalid prepared candidate key"))
+				return
+			}
+			end := ^binary.BigEndian.Uint64(key)
+			if end <= parent.H || end < active.End {
+				break
+			}
+			id := common.Hash(key[8:])
+			if current != nil && id == current.ID {
+				continue
+			}
+			p, ok, err := a.matchParent(parent, id)
+			if errors.Is(err, errUnusableArtifact) {
+				continue
+			}
+			if err != nil {
+				yield(Prepared{}, err)
+				return
+			}
+			if !ok || p.Manifest.EndHeight != end {
+				continue
+			}
+
+			if !yield(p, nil) {
+				return
+			}
+		}
+		if err := it.Error(); err != nil {
+			yield(Prepared{}, err)
+		}
+	}
+}
+
 func (a *Archive) alternative(ctx context.Context, active collection, schedule protocol.Schedule, policy CollectionPolicy, current *Prepared, pending, repairs *[]Prepared) (*Prepared, error) {
-	parent := active.Parent
-	prefix := candidatePrefix(parent.H + 1)
-	it := a.db.NewIterator(prefix, binary.BigEndian.AppendUint64(nil, ^policy.Through))
-	defer it.Release()
-	for it.Next() {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		key := it.Key()[len(prefix):]
-		if len(key) != 8+common.HashLength {
-			return nil, errors.New("invalid prepared candidate key")
-		}
-		end := ^binary.BigEndian.Uint64(key)
-		if end < active.End {
-			break
-		}
-		id := common.Hash(key[8:])
-		if current != nil && id == current.ID {
-			continue
-		}
-		p, ok, err := a.matchParent(parent, id)
-		if errors.Is(err, errUnusableArtifact) {
-			continue
-		}
+	for p, err := range a.candidates(ctx, active, policy.Through, current) {
 		if err != nil {
 			return nil, err
-		}
-		if !ok || p.Manifest.EndHeight != end {
-			continue
 		}
 		ok, future, err := policy.tail(ctx, p, policy.ReadInstalled)
 		if err != nil {
@@ -179,7 +202,7 @@ func (a *Archive) alternative(ctx context.Context, active collection, schedule p
 			return nil, err
 		}
 	}
-	return nil, it.Error()
+	return nil, nil
 }
 
 // Do not read any signed records until all complete candidates are exhausted.
@@ -230,4 +253,115 @@ func (policy CollectionPolicy) tail(ctx context.Context, p Prepared, load func(c
 	}
 	root, err := protocol.HashTreeRoot(&r.Header)
 	return common.Hash(protocol.DeriveBlockID(protocol.HeaderRoot(root))) == p.Manifest.LastBlockID, false, err
+}
+
+// SelectFrozenChain plans only an offline fork at an unselected cursor.
+// All edges increase H and must end at the installed Head. Each reachable
+// height therefore has one parent context, even when several paths join.
+// Existing selections, active collections and repairs stay with Collect.
+func (a *Archive) SelectFrozenChain(ctx context.Context, parent protocol.Head, target SettlementTarget, schedule protocol.Schedule, policy CollectionPolicy) ([]Prepared, error) {
+	if policy.InstalledHead == nil {
+		return nil, errors.New("offline planning requires installed heads")
+	}
+	if err := policy.validate(parent); err != nil {
+		return nil, err
+	}
+	a.writer.Lock()
+	defer a.writer.Unlock()
+	if a.handoffErr != nil {
+		return nil, a.handoffErr
+	}
+	// Avoid opening any carriers on the ordinary single-choice path.
+	it := a.db.NewIterator(candidatePrefix(parent.H+1), binary.BigEndian.AppendUint64(nil, ^policy.Through))
+	fork := it.Next() && it.Next()
+	err := it.Error()
+	it.Release()
+	if err != nil || !fork {
+		return nil, err
+	}
+	active, err := a.pendingCollection()
+	if err != nil || !active.First.IsZero() {
+		return nil, err
+	}
+	type vertex struct {
+		head    protocol.Head
+		options []Prepared
+		reach   uint64
+		choice  Prepared
+	}
+	graph := map[uint64]*vertex{parent.H: {head: parent, reach: parent.H}}
+	heights := []uint64{parent.H}
+	for i := 0; i < len(heights); i++ {
+		h := heights[i]
+		if h == policy.Through {
+			continue
+		}
+		v := graph[h]
+		selected, ok, err := a.selected(v.head, taskSlot(h+1, target))
+		if err != nil {
+			return nil, err
+		}
+		if ok && i == 0 {
+			return nil, nil
+		}
+		for p, err := range a.candidates(ctx, collection{Parent: v.head}, policy.Through, nil) {
+			if err != nil {
+				return nil, err
+			}
+			if ok && p.ID != selected.ID {
+				continue
+			}
+			end := p.Manifest.EndHeight
+			if len(v.options) > 0 && v.options[len(v.options)-1].Manifest.EndHeight == end {
+				continue
+			}
+			var next protocol.Head
+			if known := graph[end]; known != nil {
+				next = known.head
+			} else {
+				next, err = policy.InstalledHead(ctx, end)
+				if err != nil {
+					return nil, err
+				}
+			}
+			if next.H != end || next.BlockID != p.Manifest.LastBlockID {
+				continue
+			}
+			if err := a.verifyFrozen(p, schedule); err != nil {
+				if unusableCandidate(err) {
+					continue
+				}
+				return nil, err
+			}
+			v.options = append(v.options, p)
+			if graph[end] == nil {
+				graph[end] = &vertex{head: next, reach: end}
+				heights = append(heights, end)
+			}
+			if end == policy.Through || ok {
+				break
+			}
+		}
+	}
+	// Strict improvement preserves the index order for equal coverage.
+	slices.Sort(heights)
+	for _, h := range slices.Backward(heights) {
+		v := graph[h]
+		for _, p := range v.options {
+			if reach := graph[p.Manifest.EndHeight].reach; reach > v.reach {
+				v.reach, v.choice = reach, p
+			}
+		}
+	}
+	var chain []Prepared
+	for v := graph[parent.H]; v.reach > v.head.H; v = graph[v.choice.Manifest.EndHeight] {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if err := a.selectPreparedTask(v.choice, target, selectTask); err != nil {
+			return nil, err
+		}
+		chain = append(chain, v.choice)
+	}
+	return chain, nil
 }

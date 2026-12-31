@@ -57,13 +57,21 @@ func (a *Archive) inputOwners(p Prepared) (map[string]bool, error) {
 	return owners, it.Error()
 }
 
-func (a *Archive) selectPreparedTask(p Prepared, target SettlementTarget, selected, consumePrefix bool) error {
+type selectionAction uint8
+
+const (
+	selectTask selectionAction = iota
+	renewTask
+	consumeCollection
+)
+
+func (a *Archive) selectPreparedTask(p Prepared, target SettlementTarget, action selectionAction) error {
 	a.handoff.Lock()
 	defer a.handoff.Unlock()
 	if a.handoffErr != nil {
 		return a.handoffErr
 	}
-	if selected {
+	if action == renewTask {
 		key := append(objectKey(inputOwnerPrefix, p.ID), target.Key()...)
 		v, err := a.readInputKey(key)
 		if err == nil && len(v) == 0 {
@@ -78,7 +86,7 @@ func (a *Archive) selectPreparedTask(p Prepared, target SettlementTarget, select
 	if err := a.retainInputs(tx, p, target, true); err != nil {
 		return err
 	}
-	if consumePrefix {
+	if action == consumeCollection {
 		if err := clearCollection(tx); err != nil {
 			return err
 		}

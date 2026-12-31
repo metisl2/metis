@@ -13,6 +13,8 @@
     "key": ["startHeight", "endHeight descending", "BatchID ascending"],
     "requires": ["same complete parent", "within through", "installed tail", "all durable replay inputs", "frozen pins"],
     "priority": ["target selection", "intact candidate", "exact repair"],
+    "offlineRange": "at an unselected fork without a pending collection maximize reachable installed H through complete tasks within through, then prefer longer first task and lower BatchID",
+    "singleTask": "stop at the first eligible task without inspecting a suffix",
     "futureSelectedTail": "retain target selection and separately seal any due prefix with custody",
     "watch": "nearest complete future tail before optional signed repair",
     "remove": "on final owner release"

@@ -399,6 +399,14 @@ PreparedHeight = highest H covered by a contiguous chain of usable complete
 BuildCursor    = checked(PreparedHeight + 1)
 ```
 
+For a full offline build, plan at a fork only when the target has no
+selection at that cursor and there is no active collection. Use intact
+tasks whose complete parents and installed tails match. Choose the chain
+reaching the highest H within the requested bound. Break ties at the first
+different task by descending end height and ascending BatchID. Respect
+existing selections along the path. Only selected tasks acquire custody.
+Single-task requests and live collection retain their local ordering.
+
 Track three independent facts for each publication.
 
 - **Selection** comes from the designated online Builder. Its verified prefix after Accepted determines eligibility for new Indexed publication and automated recovery. Losing selection stops automatic expenditure.

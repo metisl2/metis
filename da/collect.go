@@ -147,7 +147,11 @@ func (a *Archive) Collect(ctx context.Context, parent protocol.Head, target Sett
 		}
 		return a.reuseSelected(current, target, policy.Through)
 	}
-	return *choice, a.selectPreparedTask(*choice, target, false, !active.First.IsZero())
+	action := selectTask
+	if !active.First.IsZero() {
+		action = consumeCollection
+	}
+	return *choice, a.selectPreparedTask(*choice, target, action)
 }
 
 // Returning an existing task for publication renews this target's custody.
@@ -155,7 +159,7 @@ func (a *Archive) reuseSelected(p Prepared, target SettlementTarget, through uin
 	if p.Manifest.EndHeight > through {
 		return Prepared{}, fmt.Errorf("frozen batch ends at %d, exceeds requested end height %d", p.Manifest.EndHeight, through)
 	}
-	return p, a.selectPreparedTask(p, target, true, false)
+	return p, a.selectPreparedTask(p, target, renewTask)
 }
 
 func (a *Archive) resumeCollection(ctx context.Context, parent protocol.Head, target SettlementTarget, schedule protocol.Schedule, policy CollectionPolicy, selected bool) (collection, error) {
