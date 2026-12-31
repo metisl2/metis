@@ -63,10 +63,11 @@ func (s *service) verifiedWitnessArchives(height uint64) []peer.ID {
 	if err != nil {
 		return nil
 	}
-	var sources []peer.ID
+	// Keep the configured slot stable if only one Archive currently covers H.
+	sources := make([]peer.ID, len(s.archives))
 	for _, archive := range progress.Archives {
-		if archive.Cursor.Head.H >= height && slices.Contains(s.archives, archive.Peer) {
-			sources = append(sources, archive.Peer)
+		if i := slices.Index(s.archives, archive.Peer); i >= 0 && archive.Cursor.Head.H >= height {
+			sources[i] = archive.Peer
 		}
 	}
 	return sources

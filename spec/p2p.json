@@ -1,4 +1,12 @@
 {
+  "archiveWitnessRelay": {
+    "method": "/metis/history/archive-witness-relay/1.0.0",
+    "requestSSZ": ["Kind:uint8", "Request:ByteList[256]"],
+    "primary": {"bundleManifest": 1, "witnessPage": 2, "chunk": 3},
+    "alternate": {"bundleManifest": 129, "witnessPage": 130, "chunk": 131},
+    "transfer": "Pin peer and configured slot for all parts. Retry a whole height with the next source only on ordinary failures.",
+    "mixedVersions": "Legacy receivers cannot select slot 2. Legacy relays can reject bit 7."
+  },
   "method": "/metis/<method>/<version>",
   "negotiation": "exact",
   "publicPrefix": "/metis/<NetworkInstanceID>/<ConsensusGenesisID>/<ExecutionGenesisHash>/public",

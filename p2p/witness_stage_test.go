@@ -118,7 +118,10 @@ func TestSegmentedReplayTransport(t *testing.T) {
 	if err := restarted.Connect(t.Context(), peer.AddrInfo{ID: gateway.ID(), Addrs: gateway.Addrs()}); err != nil {
 		t.Fatal(err)
 	}
-	got, err = restarted.FetchRelayedBundle(t.Context(), gateway.ID(), 1)
+	if _, err := restarted.FetchRelayedBundle(t.Context(), gateway.ID(), 1, false); err == nil {
+		t.Fatal("primary relay silently mixed chunks from a second Archive")
+	}
+	got, err = restarted.FetchRelayedBundle(t.Context(), gateway.ID(), 1, true)
 	if err != nil || !bytes.Equal(got.Witness, b.Witness) || !bytes.Equal(got.Record, b.Record) || !bytes.Equal(got.Source, b.Source) {
 		t.Fatalf("relayed segmented archive with one incomplete source: %v", err)
 	}

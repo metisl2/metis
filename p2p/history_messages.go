@@ -32,10 +32,10 @@ type ReplayPublication struct {
 }
 
 func (h *Host) FetchBundle(ctx context.Context, id peer.ID, height uint64) (storage.ReplayBundle, error) {
-	return h.fetchBundle(ctx, id, height, h.Call, false)
+	return h.fetchBundle(ctx, id, height, h.Call, directWitness)
 }
 
-func (h *Host) fetchBundle(ctx context.Context, id peer.ID, height uint64, call historyCall, relayed bool) (b storage.ReplayBundle, retErr error) {
+func (h *Host) fetchBundle(ctx context.Context, id peer.ID, height uint64, call historyCall, route witnessRoute) (b storage.ReplayBundle, retErr error) {
 	ctx, end := telemetry.Start(ctx, "sync", "bundle_fetch")
 	defer func() { end(telemetry.Result(retErr)) }()
 	m, err := h.historyManifest(ctx, id, height, 0, storage.WitnessIndex{}, call)
@@ -65,7 +65,7 @@ func (h *Host) fetchBundle(ctx context.Context, id peer.ID, height uint64, call 
 		return b, errBackgroundBusy
 	}
 	defer stage.mu.Unlock()
-	f, err := stage.open(m.Witness, id, relayed)
+	f, err := stage.open(m.Witness, id, route)
 	if err != nil {
 		return b, err
 	}

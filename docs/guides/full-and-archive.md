@@ -211,3 +211,13 @@ A restored old Signer Journal cannot establish that it contains the latest unfin
 ### Recovery before automatic state rotation
 
 Each Archive persists a snapshot of the verified registered checkpoint C under `recovery-snapshots/<AcceptedID>.<RegisteredID>.json`. Before reclaiming state, the Full node independently restores C from each Archive and replays to the same pinned Common Head T. It also verifies the retired interval from its preceding recovery baseline through C using each Archive separately. Missing or invalid required data blocks reclamation. The Archives retain these materials after handoff. Confirm actual fault-domain independence and recovery time during release acceptance.
+
+### Recover a missing Witness through a Gateway
+
+Configure two distinct Archive peers and verify their coverage before pruning.
+A receiver checks each height against its current parent. On missing or
+damaged data it tries the other Archive from the beginning of that height.
+A Gateway keeps each transfer on the requested Archive. Upgrade both ends of
+the relay to use the second slot. If neither works, restore Archive service
+and retry from the installed Head. Authenticated contradictions halt recovery.
+These Archive peers are independent of the Publisher's single S3 bucket.
