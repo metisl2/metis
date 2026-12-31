@@ -63,23 +63,24 @@ func buildRange(ctx context.Context, out io.Writer, a *da.Archive, schedule prot
 		return encoder.Encode(first)
 	}
 	for parent.H < policy.Through {
+		var chain []da.Prepared
 		if !next {
-			chain, err := a.SelectFrozenChain(ctx, parent, target, schedule, policy)
+			chain, err = a.SelectFrozenChain(ctx, parent, target, schedule, policy)
 			if err != nil {
 				return err
 			}
-			if len(chain) > 0 {
-				for _, p := range chain {
-					if err := encoder.Encode(p); err != nil {
-						return err
-					}
-				}
-				parent, err = installed(chain[len(chain)-1].Manifest.EndHeight)
-				if err != nil {
+		}
+		if len(chain) > 0 {
+			for _, p := range chain {
+				if err := encoder.Encode(p); err != nil {
 					return err
 				}
-				continue
 			}
+			parent, err = installed(chain[len(chain)-1].Manifest.EndHeight)
+			if err != nil {
+				return err
+			}
+			continue
 		}
 		p, err := a.Collect(ctx, parent, target, schedule, policy, policy.ReadInstalled)
 		if err != nil {

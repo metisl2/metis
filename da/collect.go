@@ -131,10 +131,12 @@ func (a *Archive) Collect(ctx context.Context, parent protocol.Head, target Sett
 		}
 	}
 	if active.keepSelection {
-		if choice == nil || !active.First.IsZero() {
-			if _, err := a.collectActive(ctx, active, schedule, policy, load); err != nil {
-				return Prepared{}, err
-			}
+		// An alternative covers this wait only when no durable prefix needs sealing.
+		if choice != nil && active.First.IsZero() {
+			return Prepared{}, ErrSelectedTailPending
+		}
+		if _, err := a.collectActive(ctx, active, schedule, policy, load); err != nil {
+			return Prepared{}, err
 		}
 		return Prepared{}, ErrSelectedTailPending
 	}
