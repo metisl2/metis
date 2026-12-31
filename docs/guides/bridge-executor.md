@@ -279,7 +279,7 @@ Use `metis-da settlement verify-registration --work DEPLOYMENT --checkpoint-id C
 
 ### Rehearse a compatible upgrade locally
 
-With the [local L1 dependencies](l1-deployment.md) and the AWS CLI installed, run `make bootstrap-nextest contracts-build`, then `bash tools/da/settlement-live.sh bridge`. The script checks the [pinned cargo-nextest version](../../tools/nextest.version) before preparing the local network. If the check fails, rerun `make bootstrap-nextest` and verify with `bash tools/nextest.sh --check`. Use the printed `build/settlement.*` directory. This isolated test uses development keys and the development verifier.
+With the [local L1 dependencies](l1-deployment.md) and the AWS CLI installed, run `make bootstrap-nextest contracts-build`, then `bash tools/da/settlement-live.sh bridge`. The script checks that a stable cargo-nextest release is available before preparing the local network. If the check fails, rerun `make bootstrap-nextest` and verify with `bash tools/nextest.sh --check`. Use the printed `build/settlement.*` directory. This isolated test uses development keys and the development verifier.
 
 The local bridge steps, receiver activation, compatible upgrades, origin eviction and static wallet deliveries submit on `el0` and read independently from `el1`. Before a dependent transaction, the scripts wait up to 180 seconds for both clients to report success for the submitted hash in the same block. They then read both receipts again in parallel to catch a reorg during the wait.
 

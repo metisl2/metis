@@ -205,13 +205,13 @@ esac
     { mode: 0o755 },
   );
   mkdirSync(join(dir, "tools"));
-  for (const file of ["run-go-tests.mjs", "nextest.sh", "nextest.version"]) {
+  for (const file of ["run-go-tests.mjs", "nextest.sh"]) {
     writeFileSync(join(dir, "tools", file), readFileSync(join(import.meta.dirname, file)));
   }
   writeFileSync(
     join(dir, "cargo-nextest"),
     `#!/bin/sh
-if test "$*" = "nextest --version"; then echo "cargo-nextest $(cat tools/nextest.version)"; exit; fi
+if test "$*" = "nextest --version"; then echo "cargo-nextest 1.2.3"; exit; fi
 test "$*" = 'nextest run --locked -p metis-execution-stf --lib --no-tests=fail -- --exact queue::maximum_funded_prefix' || exit 2
 exit "$RUST_STATUS"
 `,

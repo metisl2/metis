@@ -22,15 +22,12 @@ function fixture(t) {
 function nextestFixture(t) {
   const root = fixture(t);
   mkdirSync(join(root, "tools"));
-  for (const file of ["tools/nextest.sh", "tools/nextest.version"]) {
-    writeFileSync(join(root, file), readFileSync(join(cwd, file)));
-  }
+  writeFileSync(join(root, "tools/nextest.sh"), readFileSync(join(cwd, "tools/nextest.sh")));
   return root;
 }
 
-test("bootstrap-nextest verifies the downloaded binary before replacing the local copy", async (t) => {
+test("bootstrap-nextest requests the latest stable release on every install", async (t) => {
   const root = nextestFixture(t);
-  const pin = join(root, "tools/nextest.version");
   const binary = join(root, ".local/bin/cargo-nextest");
   const bin = join(root, "bin");
   mkdirSync(bin);
@@ -41,8 +38,9 @@ test("bootstrap-nextest verifies the downloaded binary before replacing the loca
 cat <<'INSTALL'
 set -eu
 test "$1" = --version
+test "$2" = latest
 test "$3" = --install-dir
-printf '#!/bin/sh\\necho cargo-nextest %s\\n' "\${REPORTED_VERSION:-$2}" > "$4/cargo-nextest"
+printf '#!/bin/sh\\necho cargo-nextest %s\\n' "\${REPORTED_VERSION:-1.2.3}" > "$4/cargo-nextest"
 chmod +x "$4/cargo-nextest"
 INSTALL
 exit "\${DOWNLOAD_STATUS:-0}"
@@ -54,23 +52,20 @@ exit "\${DOWNLOAD_STATUS:-0}"
       cwd: root,
       env: { PATH: bin + ":/usr/bin:/bin", ...env },
     });
-  writeFileSync(pin, "1.2.3\n");
   await bootstrap();
   const installed = () => invoke(binary, ["nextest", "--version"]).then(({ stdout }) => stdout);
   assert.equal(await installed(), "cargo-nextest 1.2.3\n");
 
-  writeFileSync(pin, "1.2.4\n");
   await assert.rejects(bootstrap({ DOWNLOAD_STATUS: "18" }));
-  await assert.rejects(
-    bootstrap({ REPORTED_VERSION: "1.2.4-rc.1" }),
-    /Expected cargo-nextest 1\.2\.4/,
-  );
+  for (const version of ["latest", "1.2", "1.2.4-rc.1"]) {
+    await assert.rejects(bootstrap({ REPORTED_VERSION: version }), /Expected stable cargo-nextest/);
+  }
   assert.equal(await installed(), "cargo-nextest 1.2.3\n");
-  await bootstrap();
+  await bootstrap({ REPORTED_VERSION: "1.2.4" });
   assert.equal(await installed(), "cargo-nextest 1.2.4\n");
 });
 
-test("Bridge checks nextest before preparing a devnet and rejects an incorrect local pin", async (t) => {
+test("Bridge checks nextest before preparing a devnet and rejects a local prerelease", async (t) => {
   const root = nextestFixture(t);
   mkdirSync(join(root, "tools/da"));
   const script = join(root, "tools/da/settlement-live.sh");
@@ -89,12 +84,11 @@ echo "cargo-nextest ${version} (test build)"
       { mode: 0o700 },
     );
   };
-  const pin = readFileSync(join(root, "tools/nextest.version"), "utf8").trim();
-  install("bin", pin);
+  install("bin", "1.2.3");
   options.env.PATH = join(root, "bin") + ":" + options.env.PATH;
   await invoke("bash", [join(root, "tools/nextest.sh"), "--check"], options);
-  install(".local/bin", pin + "-rc.1");
-  await assert.rejects(bridge(), /Expected cargo-nextest.*-rc\.1/);
+  install(".local/bin", "1.2.4-rc.1");
+  await assert.rejects(bridge(), /Expected stable cargo-nextest.*-rc\.1/);
   assert.ok(!existsSync(join(root, "build")));
 });
 
@@ -107,7 +101,7 @@ test("source capture runs publication_history with the repository's cargo-nextes
   writeFileSync(
     join(root, ".local/bin/cargo-nextest"),
     `#!/bin/sh
-if test "$*" = "nextest --version"; then echo "cargo-nextest $(cat tools/nextest.version)"; exit; fi
+if test "$*" = "nextest --version"; then echo "cargo-nextest 1.2.3"; exit; fi
 test -d "$METIS_REPLAY_HISTORY_DIR" || exit 1
 echo "$*"
 exit "$REPLAY_CODE"
