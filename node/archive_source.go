@@ -158,25 +158,10 @@ func (n *Node) confirmRecoveryFailure(cause error) error {
 	if !ok {
 		return cause
 	}
-	auth := n.image.SourceAuthority()
 	incoming := conflict.incoming
 	if prior := conflict.prior; prior != nil {
-		end, err := prior.history.Successor(auth, prior.parent)
-		if !validInterval(prior.parent, end, err) || prior.child.BeaconSlot != 0 && end.Finality != prior.child.Finality {
-			return errors.New("unverified earlier History")
-		}
-		child, err := incoming.Successor(auth, prior.parent)
-		if child.BeaconSlot > prior.parent.BeaconSlot {
-			_, check := prior.history.CheckEndpoint(child)
-			if err == nil || errors.Is(err, l1source.ErrNotSuccessor) {
-				_, check = incoming.CompareInterval(prior.history)
-			}
-			if !errors.Is(check, l1source.ErrFinalityConflict) && child.BeaconSlot > end.BeaconSlot {
-				_, check = incoming.Successor(auth, end)
-			}
-			if errors.Is(check, l1source.ErrFinalityConflict) {
-				return n.haltHistoryPair(prior.history, incoming)
-			}
+		if err := n.confirmHistoryPair(prior, incoming); err != nil {
+			return err
 		}
 	}
 	// A saved cursor is never authority. Compare the authenticated
@@ -185,6 +170,30 @@ func (n *Node) confirmRecoveryFailure(cause error) error {
 		return err
 	}
 	return errors.New("archive History conflict not confirmed")
+}
+
+// Only independently authenticated openings can establish a conflict.
+// An invalid or unrelated replacement is an ordinary recovery failure.
+func (n *Node) confirmHistoryPair(prior *observedInterval, incoming *l1source.History) error {
+	auth := n.image.SourceAuthority()
+	end, err := prior.history.Successor(auth, prior.parent)
+	if !validInterval(prior.parent, end, err) || prior.child.BeaconSlot != 0 && end.Finality != prior.child.Finality {
+		return errors.New("unverified earlier History")
+	}
+	child, err := incoming.Successor(auth, prior.parent)
+	if child.BeaconSlot > prior.parent.BeaconSlot {
+		_, check := prior.history.CheckEndpoint(child)
+		if err == nil || errors.Is(err, l1source.ErrNotSuccessor) {
+			_, check = incoming.CompareInterval(prior.history)
+		}
+		if !errors.Is(check, l1source.ErrFinalityConflict) && child.BeaconSlot > end.BeaconSlot {
+			_, check = incoming.Successor(auth, end)
+		}
+		if errors.Is(check, l1source.ErrFinalityConflict) {
+			return n.haltHistoryPair(prior.history, incoming)
+		}
+	}
+	return nil
 }
 
 func (n *Node) haltHistoryPair(prior, incoming *l1source.History) error {

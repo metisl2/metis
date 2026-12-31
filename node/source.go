@@ -109,7 +109,18 @@ func (n *Node) CheckReplayHistory(ctx context.Context, h *l1source.History, r *p
 	w.source = sourceState{parent.Published, root, parent.Applied}
 	opened, err := w.verifySourceHistory(h, plan, n.haltSource)
 	if err != nil {
-		return err
+		if n.halted {
+			return err
+		}
+		// An independently finalized sibling can fail to open the
+		// installed plan. Recheck the original UPDATE, including a
+		// CL-only candidate that never became the published source.
+		known, readErr := readSourceHistory(n.cl, parent.Published, root, plan)
+		if readErr != nil {
+			return errors.Join(err, readErr)
+		}
+		prior := &observedInterval{parent: parent.Published, history: &known}
+		return errors.Join(err, n.confirmHistoryPair(prior, h))
 	}
 	if opened.root != plan || opened.beaconOnly {
 		return errors.New("History differs from installed publication plan")

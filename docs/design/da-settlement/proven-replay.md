@@ -129,6 +129,13 @@ For finalized recovery, authenticate the specific Accepted record and its Ethere
 
 Codec 1 commits to the original `PublicationPlan`. An UPDATE still needs the native History Witness that authenticates the successor and opens that exact commitment. An inherited publication uses its verified parent. The Blob, an Accepted cursor and an exported range summary cannot supply a missing UPDATE opening. Recovering it from DA alone would require a separately specified carrier and historical activation rules.
 
+A resumed interval can skip Blob retrieval after its evidence and installed
+commitments reopen. Authenticate any supplied UPDATE against its original
+parent. A failed match to the publication plan can still disclose a
+contradiction with a retained L1 observation, including a CL-only candidate.
+Reauthenticate both openings before preserving the evidence and halting.
+A malformed substitute alone leaves the previous checkpoint retryable.
+
 The Go node installs finalized unsigned replay into an isolated offline workspace. After the full requested prefix matches its specific Accepted checkpoints, the CLI publishes the closed databases and cursor with an atomic workspace switch. A failed run leaves the previous Common Head installed. An authenticated conflict remains durable across restart. The recovered workspace can start as an observer, and it can export snapshots from its retained replay inputs and historical source Witnesses. Production integration of the approved Signature and aggregation Guests, verification keys, verifier and resource limits remains a release gate.
 
 The Prepared archive stores the canonical replay, complete signature sidecar and ordered signer openings as three immutable SSZ objects per height. A Batch and height pin each object by its kind and content digest. Freeze commits these references and their objects before publishing the Prepared index. Check the height on read, bind the sidecar to the replay RecordHash and signature count, and match the ordered signer keys to the role KeyIDs. Before counting a Batch as usable, compare each pinned replay with the corresponding record recovered from its Blobs.

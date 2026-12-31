@@ -155,6 +155,7 @@
     "bindings": ["finalizedRegistryOpening", "acceptedStorageOpening", "executionAncestors", "transactions", "receipts", "orderedManifests", "orderedBlobVersionedHashes", "postAnchorWithOutbox"],
     "permissions": ["unsignedReplay", "signingReconciliation"],
     "scope": "Decide per interval using local release approvals. Safe is disposable only. Codec 1 requires native UPDATE History for every program.",
+    "overlap": "Check supplied UPDATE History against the installed parent. Reauthenticate the retained and supplied openings before classifying a contradiction. Failed plan matching or invalid material alone cannot authorize a halt.",
     "default": "Require native signed records without an approved program"
   },
   "blobRecovery": {

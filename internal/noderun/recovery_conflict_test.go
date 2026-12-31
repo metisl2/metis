@@ -194,6 +194,43 @@ func TestTentativeFinalityConflict(t *testing.T) {
 			restartAfterHalt(t, s, cur.Head, "", s.confirmArchiveFailure(err))
 		})
 	}
+	for _, tc := range []struct {
+		name string
+		h    uint64
+		file string
+	}{{"resumed publication", 1, "1.conflict.json"}, {"resumed CL candidate", 2, "2.conflict.json"}} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := serviceAtGenesis(t, src, "")
+			if err := s.bootstrap(ctx, history, tc.h); err != nil {
+				t.Fatal(err)
+			}
+			before := s.node.Head()
+			r, err := s.node.Records().InstalledReplay(tc.h)
+			if err != nil {
+				t.Fatal(err)
+			}
+			incoming, err := jsonfile.Read[l1source.History](filepath.Join(history, tc.file))
+			if err != nil {
+				t.Fatal(err)
+			}
+			slot := &incoming.Evidence.Light.Data.Finalized.Beacon
+			slot.ParentRoot[0] ^= 1
+			if err := s.node.CheckReplayHistory(ctx, &incoming, &r); err == nil || s.node.Halted() {
+				t.Fatal("unverified replacement triggered a halt or passed", err)
+			}
+			slot.ParentRoot[0] ^= 1
+			// The authenticated sibling contradicts the original source
+			// even though it cannot match the installed L2 commitment.
+			err = s.node.CheckReplayHistory(ctx, &incoming, &r)
+			raw := restartAfterHalt(t, s, before, "", err)
+			var pair struct{ Prior, Incoming l1source.History }
+			if err := json.Unmarshal(raw, &pair); err != nil ||
+				pair.Incoming.Evidence.Light.Data.Finalized.Beacon.Hash() != slot.Hash() ||
+				pair.Prior.Evidence.Light.Data.Finalized.Beacon.Hash() == slot.Hash() {
+				t.Fatal("wrong retained overlap evidence", err)
+			}
+		})
+	}
 	// A bad saved cursor can disagree with a genuine opening. The live
 	// authority has no such contradiction.
 	t.Run("untrusted cursor", func(t *testing.T) {
