@@ -57,11 +57,11 @@ func (a *Archive) findFrozen(ctx context.Context, active collection, schedule pr
 	if policy.InstalledHead == nil && policy.ReadInstalled == nil {
 		return nil, nil
 	}
-	var pending []Prepared
+	var pending, repairs []Prepared
 	if current != nil && policy.WatchTail != nil && current.Manifest.EndHeight >= active.End && current.Manifest.EndHeight <= policy.Through {
 		pending = append(pending, *current)
 	}
-	alternative, err := a.alternative(ctx, active, schedule, policy, selected, &pending)
+	alternative, err := a.alternative(ctx, active, schedule, policy, selected, &pending, &repairs)
 	if err != nil {
 		return nil, err
 	}
@@ -70,6 +70,16 @@ func (a *Archive) findFrozen(ctx context.Context, active collection, schedule pr
 	var watch uint64
 	if alternative == nil {
 		watch, err = a.nearestCompleteTail(ctx, active, schedule, pending)
+		if err != nil {
+			return nil, err
+		}
+		// Arm the independent Header probe before a repair can block on
+		// retired or unavailable signed inputs. The selected tail is
+		// checked again below even if a repair made another task usable.
+		if watch != 0 {
+			policy.WatchTail(watch)
+		}
+		alternative, err = a.repairAlternative(ctx, active, schedule, policy.ReadInstalled, repairs)
 		if err != nil {
 			return nil, err
 		}
@@ -83,11 +93,8 @@ func (a *Archive) findFrozen(ctx context.Context, active collection, schedule pr
 			return current, nil
 		}
 		if !future && watch == current.Manifest.EndHeight {
-			watch = 0
+			policy.WatchTail(0)
 		}
-	}
-	if watch != 0 {
-		policy.WatchTail(watch)
 	}
 	return alternative, nil
 }
@@ -113,12 +120,11 @@ func unusableCandidate(err error) bool {
 	return errors.Is(err, errUnusableArtifact) || errors.Is(err, ErrPreparedInputReleased) || errors.Is(err, errPrefixMismatch)
 }
 
-func (a *Archive) alternative(ctx context.Context, active collection, schedule protocol.Schedule, policy CollectionPolicy, current *Prepared, pending *[]Prepared) (*Prepared, error) {
+func (a *Archive) alternative(ctx context.Context, active collection, schedule protocol.Schedule, policy CollectionPolicy, current *Prepared, pending, repairs *[]Prepared) (*Prepared, error) {
 	parent := active.Parent
 	prefix := candidatePrefix(parent.H + 1)
 	it := a.db.NewIterator(prefix, binary.BigEndian.AppendUint64(nil, ^policy.Through))
 	defer it.Release()
-	var repairs []Prepared
 	for it.Next() {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -160,16 +166,13 @@ func (a *Archive) alternative(ctx context.Context, active collection, schedule p
 		case err == nil:
 			return &p, nil
 		case errors.Is(err, errUnusableArtifact) && policy.ReadInstalled != nil:
-			repairs = append(repairs, p)
+			*repairs = append(*repairs, p)
 		case unusableCandidate(err):
 		default:
 			return nil, err
 		}
 	}
-	if err := it.Error(); err != nil {
-		return nil, err
-	}
-	return a.repairAlternative(ctx, active, schedule, policy.ReadInstalled, repairs)
+	return nil, it.Error()
 }
 
 // Do not read any signed records until all complete candidates are exhausted.

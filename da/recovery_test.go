@@ -3211,3 +3211,56 @@ func testSelectedBatchCatchup(t *testing.T, otherEnd uint64, onLocalRead bool) {
 		}
 	}
 }
+
+func TestWatchBeforeOptionalRepair(t *testing.T) {
+	raw, heads := mixedRecords(t)
+	a, err := OpenArchive(t.TempDir(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	ctx := t.Context()
+	load := func(_ context.Context, h uint64) ([]byte, error) { return raw[h], nil }
+	policy := CollectionPolicy{Through: 2, MaxWait: time.Minute}
+	original, err := a.Collect(ctx, heads[0], SettlementTarget{Instance: common.Hash{1}}, v1Schedule, policy, load)
+	if err != nil {
+		t.Fatal(err)
+	}
+	policy.Through = 1
+	short, err := a.Collect(ctx, heads[0], SettlementTarget{Instance: common.Hash{2}}, v1Schedule, policy, load)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := a.db.Delete(binary.BigEndian.AppendUint32(objectKey('b', short.ID), 0)); err != nil {
+		t.Fatal(err)
+	}
+	var watched uint64
+	ready := false
+	policy.Through = 2
+	policy.WatchTail = func(h uint64) { watched = h }
+	policy.InstalledHead = func(_ context.Context, h uint64) (protocol.Head, error) {
+		if h == 2 && !ready {
+			return protocol.Head{}, nil
+		}
+		return heads[h], nil
+	}
+	attempt, cancel := context.WithCancel(ctx)
+	defer cancel()
+	policy.ReadInstalled = func(ctx context.Context, h uint64) ([]byte, error) {
+		if h != 1 || watched != 2 {
+			t.Fatalf("repair at H%d began with watch H%d", h, watched)
+		}
+		// The watcher cancels the outstanding signed read on catch-up.
+		ready = true
+		cancel()
+		return nil, ctx.Err()
+	}
+	owner := SettlementTarget{Instance: common.Hash{3}}
+	if _, err := a.Collect(attempt, heads[0], owner, v1Schedule, policy, load); !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	got, err := a.Collect(ctx, heads[0], owner, v1Schedule, policy, func(context.Context, uint64) ([]byte, error) { t.Fatal("unnecessary signed read"); return nil, nil })
+	if err != nil || !reflect.DeepEqual(got, original) {
+		t.Fatal("lost complete task", err)
+	}
+}
