@@ -70,65 +70,29 @@ func (n *Node) authenticatedReplay(h uint64, use replayUse) (protocol.ReplayReco
 	if !errors.Is(err, storage.ErrSignedRecordUnavailable) {
 		return r, err
 	}
-	raw, err := n.cl.Get(storage.ReplayKey(h))
+	raw, err := n.working().retainedReplay(h, use)
 	if err != nil {
 		return r, err
 	}
-	digest, err := protocol.ReplayRecordHash(h, raw)
-	if err != nil {
-		return r, err
-	}
-	if err := n.checkReplayAuthority(h, digest, use); err != nil {
-		return r, err
+	if raw == nil {
+		scope := n.recovery.at(h)
+		if !scope.unsigned || (use == reconcileSigner && !scope.signing) {
+			return r, errors.New("missing authenticated online history for signer")
+		}
+		if err := n.recovery.policy.Check(scope.end); err != nil {
+			return r, err
+		}
+		ref, err := n.cl.Get(storage.AuthenticatedReplayKey(h))
+		if err != nil {
+			return r, err
+		}
+		raw, err = n.working().boundReplay(h, ref)
+		if err != nil {
+			return r, err
+		}
 	}
 	err = protocol.UnmarshalSSZ(&r, raw)
 	return r, err
-}
-
-func (n *Node) checkReplayAuthority(h uint64, digest common.Hash, use replayUse) error {
-	var denied error
-	for _, final := range []bool{true, false} {
-		key := storage.SignatureReplayKey(h)
-		if final {
-			key = storage.FinalizedReplayKey(h)
-		}
-		has, err := n.cl.Has(key)
-		if err != nil {
-			return err
-		}
-		if !has {
-			continue
-		}
-		id, stored, err := storage.ReadRangeReference(n.cl, key)
-		if err != nil || stored != digest {
-			return errors.Join(err, errors.New("invalid signer replay identity"))
-		}
-		if err := n.working().checkRetainedRange(h, id, final, use); err != nil {
-			// Only a fully verified observer certificate can defer to the
-			// independent proof. Identity or commitment failures are fatal.
-			if final && errors.Is(err, errObserverOnly) {
-				denied = err
-				continue
-			}
-			return err
-		}
-		return nil
-	}
-	if denied != nil {
-		return denied
-	}
-	scope := n.recovery.at(h)
-	if !scope.unsigned || (use == reconcileSigner && !scope.signing) {
-		return errors.New("missing authenticated online history for signer")
-	}
-	if err := n.recovery.policy.Check(scope.end); err != nil {
-		return err
-	}
-	ref, err := n.cl.Get(storage.AuthenticatedReplayKey(h))
-	if err != nil || !bytes.Equal(ref, digest[:]) {
-		return errors.Join(err, errors.New("invalid Accepted replay identity"))
-	}
-	return nil
 }
 
 func (n *Node) verifySigningRetirement(a rolesigner.SigningRetirement) error {

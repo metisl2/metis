@@ -2,6 +2,7 @@ package node
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -297,6 +298,89 @@ func TestFinalizedSettlementOfSeveralBatches(t *testing.T) {
 			t.Fatal("missed a conflicting unsigned certificate on restart", err)
 		}
 	})
+	withdrawn := func(o *publication.NativeOpening, img *genesis.Image, instance common.Hash, f protocol.FinalizedRange, m da.BatchManifest) (bool, error) {
+		if _, err := fixtureObserver(o, img, instance, f, m); err != nil {
+			return false, err
+		}
+		return false, publication.ErrSignatureAuthPending
+	}
+	for _, tc := range []struct {
+		name          string
+		observerFirst bool
+	}{
+		{"proof then observer", false},
+		{"observer then proof", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			check := func(err error) {
+				t.Helper()
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			dir := t.TempDir()
+			dst := installed(t, dir, img)
+			defer func() {
+				if dst != nil {
+					_ = dst.Close()
+				}
+			}()
+			dst.coordinator.VerifyFinality = fixtureObserver
+			check(dst.PublishSettlement(view))
+			v, proof, load := installedTestRange(t, n, 1, 2)
+			if tc.observerFirst {
+				check(dst.InstallFinalizedRange(ctx, settled, load, false))
+				check(dst.InstallSignatureRange(ctx, v, &proof, nil))
+			} else {
+				check(dst.InstallSignatureRange(ctx, v, &proof, load))
+				attach, err := dst.PrepareFinalizedHistory(ctx, settled)
+				check(err)
+				check(attach())
+			}
+			check(dst.Close())
+			reopen := func() error {
+				var err error
+				dst, err = (&Coordinator{VerifyFinality: withdrawn}).Open(ctx, dir, img)
+				return err
+			}
+			check(reopen())
+			if dst.Halted() || dst.Head() != head {
+				t.Fatal("recovery changed the installed head")
+			}
+			for h := uint64(1); h <= head.H; h++ {
+				got, err := dst.signingReplay(h)
+				check(err)
+				want, err := records.InstalledReplay(h)
+				check(err)
+				if !got.EqualInputs(&want) {
+					t.Fatal("independent proof changed replay inputs", h)
+				}
+			}
+			if !tc.observerFirst {
+				return
+			}
+			if err := dst.checkRetiredPrefix(2, f.ID); !errors.Is(err, publication.ErrSignatureAuthPending) {
+				t.Fatal("independent proof authorized retirement", err)
+			}
+			// A valid independent proof cannot mask a corrupted commitment,
+			// even if the fixture verifier accepts the changed record.
+			key := finalityEvidenceKey(f.ID)
+			raw, err := dst.cl.Get(key)
+			check(err)
+			var saved finalizedRangeEvidence
+			check(json.Unmarshal(raw, &saved))
+			saved.Manifests[1].AuthListCommitment[0] ^= 1
+			saved.Record.BatchCommitment, err = saved.Manifests.ID()
+			check(err)
+			raw, err = json.Marshal(saved)
+			check(err)
+			check(dst.cl.Put(key, raw))
+			check(dst.Close())
+			if err := reopen(); err == nil || errors.Is(err, publication.ErrSignatureAuthPending) {
+				t.Fatal("ignored damaged finalized commitment", err)
+			}
+		})
+	}
 	t.Run("observer certificate retains independent signer evidence", func(t *testing.T) {
 		ctx := t.Context()
 		check := func(err error) {
@@ -393,6 +477,15 @@ func TestFinalizedSettlementOfSeveralBatches(t *testing.T) {
 				check(dst.InstallSignatureRange(ctx, v, &proof, nil))
 			}
 			check(dst.Close())
+			if !tc.interrupt {
+				partial, err := (&Coordinator{VerifyFinality: withdrawn}).Open(ctx, dir, img)
+				if partial != nil {
+					check(partial.Close())
+				}
+				if !errors.Is(err, publication.ErrSignatureAuthPending) || !strings.Contains(err.Error(), "restore height 2") {
+					t.Fatal("expected withdrawal to block only uncovered H2", err)
+				}
+			}
 			var err error
 			dst, err = (&Coordinator{VerifyFinality: fixtureObserver}).Open(ctx, dir, img)
 			check(err)
@@ -430,6 +523,11 @@ func TestFinalizedSettlementOfSeveralBatches(t *testing.T) {
 			check(dst.cl.Put(storage.FinalizedReplayKey(2), ref))
 			if _, err := dst.signingReplay(2); err == nil || errors.Is(err, errObserverOnly) {
 				t.Fatal("ignored damaged replay binding", err)
+			}
+			check(dst.Close())
+			dst, err = (&Coordinator{VerifyFinality: withdrawn}).Open(ctx, dir, img)
+			if err == nil || errors.Is(err, publication.ErrSignatureAuthPending) {
+				t.Fatal("withdrawal masked a damaged replay binding", err)
 			}
 		})
 	}

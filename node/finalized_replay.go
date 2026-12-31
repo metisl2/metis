@@ -10,6 +10,7 @@ import (
 
 	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/da"
+	"github.com/metisl2/metis/internal/publication"
 	"github.com/metisl2/metis/protocol"
 	"github.com/metisl2/metis/storage"
 )
@@ -68,8 +69,20 @@ func (n *workingState) storedReplay(height uint64) ([]byte, error) {
 		}
 		return n.boundReplay(height, ref)
 	}
-	// An independently installed proof can still cover an offline row
-	// after the historical release stops authorizing unsigned recovery.
+	raw, err := n.retainedReplay(height, observeHistory)
+	if err == nil && raw == nil && offline {
+		return nil, errors.New("missing approved finalized publication for unsigned replay")
+	}
+	return raw, err
+}
+
+// Cold recovery and journal reconciliation must agree on the binding at
+// each height. Only lack of authority can defer a verified certificate to
+// an independent proof. A missing proof preserves the original denial.
+func (n *workingState) retainedReplay(height uint64, use replayUse) ([]byte, error) {
+	var denied error
+	var raw []byte
+	var binding common.Hash
 	for _, final := range []bool{true, false} {
 		key := storage.SignatureReplayKey(height)
 		if final {
@@ -86,15 +99,26 @@ func (n *workingState) storedReplay(height uint64) ([]byte, error) {
 		if err != nil {
 			return nil, err
 		}
-		if err := n.checkRetainedRange(height, id, final, observeHistory); err != nil {
+		if raw == nil {
+			raw, err = n.boundReplay(height, digest[:])
+			if err != nil {
+				return nil, err
+			}
+			binding = digest
+		} else if digest != binding {
+			return nil, errors.New("independent proof differs from finalized replay identity")
+		}
+		err = n.checkRetainedRange(height, id, final, use)
+		if final && (errors.Is(err, errObserverOnly) || errors.Is(err, publication.ErrSignatureAuthPending)) {
+			denied = err
+			continue
+		}
+		if err != nil {
 			return nil, err
 		}
-		return n.boundReplay(height, digest[:])
+		return raw, nil
 	}
-	if offline {
-		return nil, errors.New("missing approved finalized publication for unsigned replay")
-	}
-	return nil, nil
+	return nil, denied
 }
 
 func (n *workingState) boundReplay(height uint64, ref []byte) ([]byte, error) {
@@ -152,6 +176,7 @@ type retainedRange struct {
 	id         common.Hash
 	start, end uint64
 	signing    bool
+	denied     error
 }
 
 // Reconciliation can require both ranges at each height. Keep each verified
@@ -174,6 +199,9 @@ func (n *workingState) checkRetainedRange(height uint64, id common.Hash, finaliz
 	}
 	if height < r.start || height > r.end {
 		return errors.New("height outside retained evidence")
+	}
+	if r.denied != nil {
+		return r.denied
 	}
 	if use == reconcileSigner && finalized && !r.signing {
 		return errObserverOnly
@@ -210,7 +238,12 @@ func (n *workingState) openRetainedRange(id common.Hash, finalized bool) (retain
 			return r, errors.Join(err, errors.New("retained finalized evidence mismatch"))
 		}
 		if r.signing, err = n.verifyInstalledFinality(f); err != nil {
-			return r, err
+			if !errors.Is(err, publication.ErrSignatureAuthPending) {
+				return r, err
+			}
+			// The opening was authenticated before checking the program.
+			// Still verify the complete journal and its range before fallback.
+			r.denied = err
 		}
 		j, err = f.journal(n.image.Schedule)
 	} else {

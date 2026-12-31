@@ -21,6 +21,7 @@ node tools/run-go-tests.mjs ./storage -race TestCanonicalHistoryStorage --requir
 
 node tools/run-go-tests.mjs ./node -race TestFinalizedSettlementOfSeveralBatches \
   --require-subtest={authenticated_endpoints_only,observer_certificate_retains_independent_signer_evidence} \
+  --require-subtest={proof_then_observer,observer_then_proof} \
   --require-subtest={observer_before_partial_proof,downgrade_during_intent} \
   --require-subtest={restart_at_interior_Batch_boundary,conflicting_finalized_Outbox}
 node tools/run-go-tests.mjs ./node -race TestSignatureRangeAtomicRecovery \
