@@ -183,7 +183,6 @@ func (s *service) stageEvidenceSuffix(ctx context.Context, from peer.ID, parent 
 	for h := first; ; h++ {
 		if h > base && h <= parent.H {
 			h = parent.H + 1
-			cursor = installed
 		}
 		input, err := s.fetchEvidenceHeight(ctx, peers, h, view, &cursor)
 		if errors.Is(err, l1source.ErrFinalityConflict) {
@@ -191,6 +190,12 @@ func (s *service) stageEvidenceSuffix(ctx context.Context, from peer.ID, parent 
 		}
 		if err != nil {
 			return err
+		}
+		if h == base {
+			cursor, err = view.ResumeAfterSnapshot(cursor, installed)
+			if err != nil {
+				return err
+			}
 		}
 		raw, err := protocol.MarshalSSZ(&input.Record)
 		if err != nil {

@@ -38,6 +38,19 @@ func (t *sourceTrail) advance(parent, child l1source.Anchor, h *l1source.History
 	}
 }
 
+// ResumeAfterSnapshot changes from a reconstructed proof prefix to the
+// installed chain. A CL-only observation above the published anchor is
+// still evidence, even though the snapshot exposes only the latter.
+func (v *History) ResumeAfterSnapshot(prefix, installed ArchiveCursor) (ArchiveCursor, error) {
+	if v.historyBase == nil || prefix.Head != v.historyBase.Head {
+		return ArchiveCursor{}, errors.New("reconstructed proof prefix differs from authenticated snapshot")
+	}
+	if c := prefix.sources.candidate; c != nil && c.child.BeaconSlot > installed.Published.BeaconSlot {
+		installed.sources.candidate = c
+	}
+	return installed, nil
+}
+
 // The immutable pair, not an error string or a remote cursor, is the
 // evidence passed across the download / installation boundary.
 type sourceContradiction struct {

@@ -600,8 +600,9 @@ func (n *Node) prepareEvidenceRange(ctx context.Context, j protocol.SignaturePub
 		}
 		if h <= base {
 			prefix, _, err = n.AdvanceProvenArchiveCursor(ctx, prefix, &input.Record, storage.ReplayBundle{Source: input.Source, Witness: input.Witness})
-			if err == nil && h == base && prefix.Head != n.historyBase.Head {
-				err = errors.New("reconstructed proof prefix differs from authenticated snapshot")
+			if err == nil && h == base {
+				prefix, err = n.ResumeAfterSnapshot(prefix, n.CurrentArchiveCursor())
+				work.tentative = prefix.sources
 			}
 			return input.Record, err
 		}
