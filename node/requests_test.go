@@ -2315,6 +2315,13 @@ func TestFinalizedKeyRotationRecovery(t *testing.T) {
 	if err := recovered.CheckInstalledHeader(protocol.SignedHeader{Header: underRetired.Header, Signature: underRetired.Signature}); err != nil {
 		t.Fatalf("verify a historical result from the recovered retired Validator: %v", err)
 	}
+	cold := reopenTestRange(t, f.replica, keys)
+	if err := cold.CheckInstalledHeader(protocol.SignedHeader{Header: underRetired.Header, Signature: underRetired.Signature}); err != nil {
+		t.Fatal("retired Validator unavailable after restart", err)
+	}
+	if missing, err := cold.History().MissingReplayPublicKeys(); err != nil || len(missing) != 0 || len(cold.MissingActivePublicKeys()) != 0 {
+		t.Fatal("missing historical or active keys after restart", missing, err)
+	}
 }
 
 func TestTransactionCountBeforeDeliveryWitnesses(t *testing.T) {
@@ -2568,6 +2575,7 @@ func checkCommitmentOnlyKeyReplay(t *testing.T, f *requestHistory, detached []re
 	t.Helper()
 	destination := t.TempDir()
 	recovered := installed(t, destination, f.n.image)
+	t.Cleanup(func() { _ = recovered.Close() })
 	schedule := f.n.image.Schedule
 	rows := recovered.cl.NewIterator([]byte("public-key/"), nil)
 	var keys [][]byte

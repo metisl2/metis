@@ -268,7 +268,7 @@ func TestSignedResumeHistory(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer n.Close()
+			defer func() { _ = n.Close() }()
 			if !n.Halted() || n.Head() != before {
 				t.Error("expected durable halt on original head")
 			}

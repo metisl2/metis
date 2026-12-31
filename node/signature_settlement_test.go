@@ -255,7 +255,7 @@ func TestFinalizedSettlementOfSeveralBatches(t *testing.T) {
 			t.Helper()
 			signer, err := testkeys.Open(journal, key, l1source.ArchivedFacts{})
 			check(err)
-			defer signer.Close()
+			defer func() { _ = signer.Close() }()
 			check(receiver.CheckSigningHistory(signer))
 			if signer.RetiredThrough() != 0 {
 				t.Fatal("observer certificate retired signer duties")

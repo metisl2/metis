@@ -224,7 +224,7 @@ func TestFinalizedConflictBeforeBlobRetrieval(t *testing.T) {
 	}
 	n, err := metisnode.OpenNode(dst, img)
 	check(err)
-	defer n.Close()
+	defer func() { _ = n.Close() }()
 	h3, err := n.Records().InstalledHeadAt(3)
 	check(err)
 	if h3.ConsensusRoot == groups[0].Accepted.ConsensusRoot || !n.Halted() || n.Head() != before {

@@ -51,6 +51,45 @@ func installedTestRange(t *testing.T, n *Node, start, end uint64) (testRangeVeri
 	return testRangeVerifier{j}, proof, load
 }
 
+// Reopen an unsigned generation authenticated by the fixture verifier.
+// Bare replay digests alone must still fail startup.
+func reopenTestRange(t *testing.T, src *Node, keys []protocol.KeyRecord) *Node {
+	t.Helper()
+	dir := t.TempDir()
+	dst := installed(t, dir, src.image)
+	defer func() {
+		if dst != nil {
+			_ = dst.Close()
+		}
+	}()
+	for _, ref := range keys {
+		key, err := src.PublicKey(ref)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := dst.RetainPublicKey(ref, key); err != nil {
+			t.Fatal(err)
+		}
+	}
+	v, proof, load := installedTestRange(t, src, 1, src.Head().H)
+	if err := dst.InstallSignatureRange(t.Context(), v, &proof, load); err != nil {
+		t.Fatal(err)
+	}
+	if err := dst.Close(); err != nil {
+		t.Fatal(err)
+	}
+	dst = nil
+	cold, err := OpenNode(dir, src.image)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cold.Close() })
+	if cold.Head() != src.Head() || cold.Halted() {
+		t.Fatal("lost the installed range during restart")
+	}
+	return cold
+}
+
 func TestScheduledRevealRecovery(t *testing.T) {
 	t.Parallel()
 	img := testgenesis.Approved(t)

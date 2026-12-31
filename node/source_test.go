@@ -291,6 +291,17 @@ func TestFinalizedReplayRetainsSource(t *testing.T) {
 	if err != nil || marshalErr != nil || !bytes.Equal(got, want) {
 		t.Fatalf("native replay source unavailable after restart: %v", errors.Join(err, marshalErr))
 	}
+	cold := reopenTestRange(t, n, nil)
+	got, err = storage.ReadArchiveSource(cold.cl, 1)
+	if err != nil || !bytes.Equal(got, want) {
+		t.Fatal("unsigned UPDATE differs after restart", err)
+	}
+	if err := cold.CheckReplayHistory(t.Context(), &src, &input); err != nil {
+		t.Fatal(err)
+	}
+	if err := cold.Import(t.Context(), raw); err != nil || cold.Head() != n.Head() || cold.Halted() {
+		t.Fatal("duplicate signed UPDATE after restart", err)
+	}
 }
 
 // An identical older record is an idempotent network delivery, but cannot

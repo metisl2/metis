@@ -498,7 +498,7 @@ func TestHistoryOverlapAcrossStateRotation(t *testing.T) {
 	overlap()
 	job, err := s.node.History().PrepareStateRotation(ctx, trust, index.Registration, index.Target)
 	check(err)
-	defer job.Close()
+	defer func() { _ = job.Close() }()
 	s.mu.Lock()
 	cleanup, err := s.node.PublishStateRotation(ctx, job)
 	s.mu.Unlock()
