@@ -337,11 +337,8 @@ func (c *Coordinator) Open(ctx context.Context, dir string, image *genesis.Image
 	return c.openNode(ctx, dir, image, false)
 }
 
-func (c *Coordinator) openNode(ctx context.Context, dir string, image *genesis.Image, readOnlyExecution bool) (*Node, error) {
-	if err := image.VerifyBase(dir); err != nil {
-		return nil, err
-	}
-	cl, err := pebble.New(filepath.Join(dir, "genesis", "cl"), 16, 16, "", false)
+func openInstalledCL(dir string, readOnly bool) (*pebble.Database, error) {
+	cl, err := pebble.New(filepath.Join(dir, "genesis", "cl"), 16, 16, "", readOnly)
 	if err != nil {
 		return nil, err
 	}
@@ -353,6 +350,17 @@ func (c *Coordinator) openNode(ctx context.Context, dir string, image *genesis.I
 			err = consensus.ErrSafetyHalt
 		}
 		return nil, errors.Join(err, cl.Close())
+	}
+	return cl, nil
+}
+
+func (c *Coordinator) openNode(ctx context.Context, dir string, image *genesis.Image, readOnlyExecution bool) (*Node, error) {
+	if err := image.VerifyBase(dir); err != nil {
+		return nil, err
+	}
+	cl, err := openInstalledCL(dir, false)
+	if err != nil {
+		return nil, err
 	}
 	ekv, err := pebble.New(filepath.Join(dir, "genesis", "el"), 16, 16, "", readOnlyExecution)
 	if err != nil {

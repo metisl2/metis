@@ -7,7 +7,6 @@ import (
 	"os"
 	"path/filepath"
 
-	"github.com/ethereum/go-ethereum/ethdb/pebble"
 	"github.com/gofrs/flock"
 
 	"github.com/metisl2/metis/genesis"
@@ -89,7 +88,7 @@ func runSnapshotJob(dir string, image *genesis.Image, requested *snapshotJob, af
 	}
 	final := filepath.Join(dir, "genesis")
 	if _, err = os.Stat(final); err == nil { // #nosec G703 -- fixed database directory beneath the selected data directory.
-		if err = job.checkPublished(final, image); err != nil {
+		if err = job.checkPublished(dir, image); err != nil {
 			return err
 		}
 	} else if errors.Is(err, os.ErrNotExist) {
@@ -215,8 +214,8 @@ func (job *snapshotJob) publish(dir, pending string, image *genesis.Image, after
 }
 
 // Check ownership read-only before normal recovery could replay a foreign WAL.
-func (job *snapshotJob) checkPublished(final string, image *genesis.Image) error {
-	cl, err := pebble.New(filepath.Join(final, "cl"), 16, 16, "", true)
+func (job *snapshotJob) checkPublished(dir string, image *genesis.Image) error {
+	cl, err := openInstalledCL(dir, true)
 	if err != nil {
 		return err
 	}

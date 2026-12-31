@@ -12,6 +12,7 @@ import (
 
 	"github.com/ethereum/go-ethereum/ethdb/pebble"
 
+	"github.com/metisl2/metis/chainview"
 	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/da"
 	"github.com/metisl2/metis/genesis"
@@ -56,6 +57,20 @@ func TestReplayConflictTransfer(t *testing.T) {
 			ctx := t.Context()
 			h2, err := Signed(ctx, img, dst, records, "", 2, false, nil)
 			check(err)
+			offline := func(wantHalt bool) {
+				t.Helper()
+				err := node.WithOfflineRecords(dst, img, func(chainview.Records) error {
+					t.Fatal("delivered offline records despite an interrupted or halted replay")
+					return nil
+				})
+				if err == nil || errors.Is(err, consensus.ErrSafetyHalt) != wantHalt {
+					t.Fatalf("offline records, want halt %t, got %v", wantHalt, err)
+				}
+			}
+			check(node.WithOfflineRecords(dst, img, func(r chainview.Records) error {
+				_, err := r.InstalledRecord(h2.H)
+				return err
+			}))
 			current, err := storage.ReplayGeneration(dst)
 			check(err)
 			if current == "" || filepath.Dir(current) != dst {
@@ -86,6 +101,7 @@ func TestReplayConflictTransfer(t *testing.T) {
 			// interruption. Restoring it must permit a byte-exact transfer.
 			stagedCL := filepath.Join(stage.dir, "genesis", "cl")
 			check(os.Rename(stagedCL, stagedCL+".held"))
+			offline(false)
 			_, failed := Signed(ctx, img, dst, records, "", 3, true, nil)
 			check(os.Rename(stagedCL+".held", stagedCL))
 			if failed == nil || errors.Is(failed, consensus.ErrSafetyHalt) {
@@ -104,6 +120,7 @@ func TestReplayConflictTransfer(t *testing.T) {
 			if !errors.Is(err, consensus.ErrSafetyHalt) {
 				t.Fatal("offline maintenance bypassed a pending halt", err)
 			}
+			offline(true)
 			if name == "observer" {
 				cfg := noderun.Config{Network: filepath.Join(root, "source"), Artifacts: "../../contracts/out", Listen: "/ip4/127.0.0.1/udp/0/quic-v1", AdminPort: 8545}
 				observer, err := noderun.PrepareObserver(dst, &cfg, false)
@@ -115,6 +132,7 @@ func TestReplayConflictTransfer(t *testing.T) {
 				}
 			}
 			head, retry := Signed(ctx, img, dst, records, "", 3, true, nil)
+			offline(true)
 			n, err := node.OpenNode(dst, img)
 			check(err)
 			installed, halted := n.Head(), n.Halted()

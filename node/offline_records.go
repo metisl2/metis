@@ -11,6 +11,7 @@ import (
 	"github.com/ethereum/go-ethereum/ethdb/pebble"
 
 	"github.com/metisl2/metis/chainview"
+	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/protocol"
 	"github.com/metisl2/metis/storage"
@@ -22,11 +23,18 @@ func WithOfflineRecords(dir string, image *genesis.Image, read func(chainview.Re
 	if err := image.VerifyBase(dir); err != nil {
 		return err
 	}
-	db, err := pebble.New(filepath.Join(dir, "genesis", "cl"), 16, 16, "", true)
+	db, err := openInstalledCL(dir, true)
 	if err != nil {
 		return err
 	}
 	defer func() { err = errors.Join(err, db.Close()) }()
+	// A records callback has no Node.Halted state to consult after the
+	// replay owner finishes transferring the conflict.
+	if halted, err := storage.HasConflictEvidence(db); err != nil {
+		return err
+	} else if halted {
+		return consensus.ErrSafetyHalt
+	}
 	anchor := image.GenesisAnchorRoot()
 	genesisRecords := chainview.NewRecords(protocol.Head{}, image, nil, db, anchor, nil)
 	head := genesisRecords.GenesisHead()
