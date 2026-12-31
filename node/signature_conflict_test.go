@@ -59,7 +59,7 @@ func TestOverlappingSignatureConflict(t *testing.T) {
 		a := protocol.ProofArtifact{Kind: protocol.SignatureRangeProof, ProgramID: common.Hash{1}, VerifyingKeyID: common.Hash{2}, FormatID: common.Hash{3}, PublicValues: j.Bytes(), Proof: []byte{1}}
 		return r, j, a
 	}
-	for _, installedAs := range []string{"native", "proof"} {
+	for _, installedAs := range []string{"native", "proof", "observer"} {
 		t.Run(installedAs, func(t *testing.T) {
 			path := t.TempDir()
 			n := installed(t, path, img)
@@ -69,7 +69,37 @@ func TestOverlappingSignatureConflict(t *testing.T) {
 				}
 			}()
 			r, j, prior := artifact(original)
-			if installedAs == "proof" {
+			if installedAs == "observer" {
+				raw, err := native.Records().InstalledRecord(1)
+				if err != nil {
+					t.Fatal(err)
+				}
+				m, _, err := da.BuildBatch([][]byte{raw}, img.Schedule)
+				if err != nil {
+					t.Fatal(err)
+				}
+				ms := da.SettledManifests{m}
+				id, err := ms.ID()
+				if err != nil {
+					t.Fatal(err)
+				}
+				box, err := native.InstalledOutbox(native.Head())
+				if err != nil {
+					t.Fatal(err)
+				}
+				f := protocol.FinalizedRange{Head: native.Head().BlockAnchor(), ID: common.Hash{1}, RegisteredID: common.Hash{2}, BatchCommitment: id, Outbox: &box}
+				n.coordinator.VerifyFinality = fixtureObserver
+				if err := n.PublishSettlement(protocol.SettlementFacts{Network: img.NetworkInstanceID(), Genesis: img.Commitments.GenesisBlockID, Instance: common.Hash{3}, Finalized: &f.Head, FinalizedID: f.ID, FinalizedRecords: []protocol.FinalizedRange{f}}); err != nil {
+					t.Fatal(err)
+				}
+				_, _, load := installedTestRange(t, native, 1, 1)
+				if err := n.InstallFinalizedRange(t.Context(), ms, load, false); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := n.signingReplay(1); err == nil {
+					t.Fatal("observer reconciled a signer")
+				}
+			} else if installedAs == "proof" {
 				err := n.InstallSignatureRange(t.Context(), testRangeVerifier{j}, &prior, func(h uint64) (EvidenceHeight, error) {
 					b, err := native.ExportBundle(h)
 					return EvidenceHeight{Record: r, Witness: b.Witness, Source: b.Source}, err
@@ -114,7 +144,7 @@ func TestOverlappingSignatureConflict(t *testing.T) {
 			if err := n.Close(); err != nil {
 				t.Fatal(err)
 			}
-			n, err = OpenNode(path, img)
+			n, err = (&Coordinator{VerifyFinality: fixtureObserver}).Open(t.Context(), path, img)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -141,6 +171,10 @@ func TestOverlappingSignatureConflict(t *testing.T) {
 				saved, err := n.History().SignatureEvidence(1)
 				if err != nil || saved == nil || !bytes.Equal(saved.PublicValues, prior.PublicValues) || !bytes.Equal(saved.Proof, prior.Proof) {
 					t.Fatal("lost installed proof", err)
+				}
+			} else if installedAs == "observer" {
+				if n.Head() != native.Head() {
+					t.Fatal("lost installed observer head")
 				}
 			} else if _, err := n.Records().InstalledRecord(1); err != nil {
 				t.Fatal("lost installed signed record", err)

@@ -45,12 +45,19 @@ func (n *Node) CheckSigningHistory(s *rolesigner.Signer) error {
 	return err
 }
 
+type replayUse uint8
+
+const (
+	observeHistory replayUse = iota
+	reconcileSigner
+)
+
 func (n *Node) signingReplay(h uint64) (protocol.ReplayRecord, error) {
-	return n.authenticatedReplay(h, false)
+	return n.authenticatedReplay(h, reconcileSigner)
 }
 
 // An observer approval alone cannot reconcile a signing journal.
-func (n *Node) authenticatedReplay(h uint64, allowOffline bool) (protocol.ReplayRecord, error) {
+func (n *Node) authenticatedReplay(h uint64, use replayUse) (protocol.ReplayRecord, error) {
 	var r protocol.ReplayRecord
 	data, err := n.Records().InstalledRecord(h)
 	if err == nil {
@@ -90,14 +97,14 @@ func (n *Node) authenticatedReplay(h uint64, allowOffline bool) (protocol.Replay
 		if len(ref) != 2*common.HashLength || !bytes.Equal(ref[common.HashLength:], digest[:]) {
 			return r, errors.New("invalid signer replay identity")
 		}
-		if err := n.working().checkRetainedRange(h, common.Hash(ref[:common.HashLength]), final, !allowOffline); err != nil {
+		if err := n.working().checkRetainedRange(h, common.Hash(ref[:common.HashLength]), final, use); err != nil {
 			return r, err
 		}
 		err = protocol.UnmarshalSSZ(&r, raw)
 		return r, err
 	}
 	scope := n.recovery.at(h)
-	if !scope.unsigned || (!allowOffline && !scope.signing) {
+	if !scope.unsigned || (use == reconcileSigner && !scope.signing) {
 		return r, errors.New("missing authenticated online history for signer")
 	}
 	if err := n.recovery.proof.CheckPolicy(scope.id); err != nil {
@@ -137,7 +144,7 @@ func (n *Node) verifySigningRetirement(a rolesigner.SigningRetirement) error {
 func (n *Node) checkRetiredPrefix(through uint64, id common.Hash) error {
 	w := n.working()
 	for end := through; ; {
-		if err := w.checkRetainedRange(end, id, true, true); err != nil {
+		if err := w.checkRetainedRange(end, id, true, reconcileSigner); err != nil {
 			return err
 		}
 		if w.replayEvidence.end != end {
@@ -285,7 +292,7 @@ func (n *Node) headerConflict(prior protocol.ResultHeader, incoming protocol.Sig
 
 	var validator protocol.KeyRecord
 	if n.base != nil && parent.H < n.base.Head.H {
-		installed, err := n.authenticatedReplay(prior.Height, true)
+		installed, err := n.authenticatedReplay(prior.Height, observeHistory)
 		if err != nil {
 			return false, err
 		}

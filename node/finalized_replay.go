@@ -76,7 +76,7 @@ func (n *workingState) verifyStoredTransition(ctx context.Context, height uint64
 			if len(ref) != 2*common.HashLength {
 				return transition{}, nil, errors.New("invalid range evidence reference")
 			}
-			if err := n.checkRetainedRange(height, common.Hash(ref[:common.HashLength]), kind == 2, false); err != nil {
+			if err := n.checkRetainedRange(height, common.Hash(ref[:common.HashLength]), kind == 2, observeHistory); err != nil {
 				return transition{}, nil, err
 			}
 			ref = ref[common.HashLength:]
@@ -126,7 +126,7 @@ type retainedRange struct {
 	finalized, signing bool
 }
 
-func (n *workingState) checkRetainedRange(height uint64, id common.Hash, finalized, requireSigning bool) error {
+func (n *workingState) checkRetainedRange(height uint64, id common.Hash, finalized bool, use replayUse) error {
 	r := n.replayEvidence
 	if r.id != id || r.finalized != finalized || r.start == 0 {
 		var err error
@@ -136,7 +136,7 @@ func (n *workingState) checkRetainedRange(height uint64, id common.Hash, finaliz
 		}
 		n.replayEvidence = r
 	}
-	if requireSigning && finalized && !r.signing {
+	if use == reconcileSigner && finalized && !r.signing {
 		return errors.New("historical program lacks signer approval")
 	}
 	if height < r.start || height > r.end {

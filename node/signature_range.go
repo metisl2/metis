@@ -1170,7 +1170,7 @@ func (n *Node) CheckSignatureConflict(ctx context.Context, v protocol.SignatureP
 		if h < n.Records().FirstRecord() || h > n.head.H {
 			continue
 		}
-		prior, err := n.signingReplay(h)
+		prior, err := n.authenticatedReplay(h, observeHistory)
 		if err != nil {
 			return err
 		}
