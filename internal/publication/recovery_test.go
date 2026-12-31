@@ -15,9 +15,12 @@ import (
 )
 
 func TestRecoveryRequiresSealedFinalizedPublication(t *testing.T) {
-	s := Settlement{AcceptedID: word(2), Accepted: checkpoint.VerifiedAccepted{ProofConfigHash: word(3)}, Batches: []Batch{
-		{BatchID: word(4), Manifest: da.BatchManifest{StartHeight: 1, EndHeight: 2}, BlobVersionedHashes: []common.Hash{word(5)}, BeaconBlobs: [][]BeaconBlobLocation{{{Timestamp: 1, Index: 2}}}},
-	}}
+	fresh := func() Settlement {
+		return Settlement{AcceptedID: word(2), Accepted: checkpoint.VerifiedAccepted{ProofConfigHash: word(3)}, Batches: []Batch{
+			{BatchID: word(4), Manifest: da.BatchManifest{StartHeight: 1, EndHeight: 2}, BlobVersionedHashes: []common.Hash{word(5)}, BeaconBlobs: [][]BeaconBlobLocation{{{Timestamp: 1, Index: 2}}}},
+		}}
+	}
+	s := fresh()
 	if s.AllowsUnsigned() || s.Finalized() {
 		t.Fatal("unverified input")
 	}
@@ -54,9 +57,15 @@ func TestRecoveryRequiresSealedFinalizedPublication(t *testing.T) {
 		"beacon slot":        func(v *Settlement) { v.Batches[0].BeaconBlobs[0][0].Timestamp++ },
 	} {
 		t.Run(name, func(t *testing.T) {
-			v := s
+			v := fresh()
 			v.retain(e, signer)
+			if !v.Finalized() || !v.AllowsUnsigned() {
+				t.Fatal("invalid starting publication")
+			}
 			change(&v)
+			if !s.Finalized() {
+				t.Error("mutation escaped its test case")
+			}
 			if got, err := v.FinalizedEvidence(); err == nil || got != nil || v.Finalized() || v.AllowsUnsigned() {
 				t.Fatal("mutated range retained finality", err)
 			}
