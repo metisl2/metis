@@ -18,7 +18,9 @@ import (
 
 	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/da"
+	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/proofverify"
+	"github.com/metisl2/metis/internal/publication"
 	"github.com/metisl2/metis/internal/testarchive"
 	"github.com/metisl2/metis/internal/testkeys"
 	"github.com/metisl2/metis/l1source"
@@ -214,6 +216,7 @@ func TestMixedPublicHistory(t *testing.T) {
 	parentHead := local.node.Head()
 	parent := protocol.FinalizedRange{ID: common.Hash{2}, RegisteredID: common.Hash{4}, Head: parentHead.BlockAnchor(), Outbox: &protocol.OutboxCheckpoint{}}
 	view := protocol.SettlementFacts{Network: j.NetworkInstanceID, Genesis: local.image.Commitments.GenesisBlockID, Instance: id, Finalized: &f.Head, FinalizedID: f.ID, FinalizedRecords: []protocol.FinalizedRange{parent, f}}
+	local.mu.VerifyFinality = fixtureFinality
 	if err := local.node.PublishSettlement(view); err != nil {
 		t.Fatal(err)
 	}
@@ -222,7 +225,7 @@ func TestMixedPublicHistory(t *testing.T) {
 	})
 	wrong := m
 	wrong.ReplayCommitment[0] ^= 1
-	if err := local.node.InstallFinalizedRange(ctx, da.SettledManifests{wrong}, nil); err == nil || local.node.Head() != parentHead || local.node.Halted() {
+	if err := local.node.InstallFinalizedRange(ctx, da.SettledManifests{wrong}, nil, false); err == nil || local.node.Head() != parentHead || local.node.Halted() {
 		t.Fatalf("unmatched manifest changed history: %v", err)
 	}
 	// A well-formed local file can still be for a different commitment or
@@ -286,6 +289,7 @@ func TestMixedPublicHistory(t *testing.T) {
 		t.Fatal("proof-only recovery workspace", err)
 	}
 	// A later valid candidate in the same step supersedes the diagnostic.
+	mirror.mu.VerifyFinality = fixtureFinality
 	if err := mirror.node.PublishSettlement(view); err != nil {
 		t.Fatal(err)
 	}
@@ -312,6 +316,7 @@ func TestMixedPublicHistory(t *testing.T) {
 		t.Fatal(err)
 	}
 	view.FinalizedRecords = []protocol.FinalizedRange{parent, f}
+	local.mu.VerifyFinality = fixtureFinality
 	if err := local.node.PublishSettlement(view); err != nil {
 		t.Fatal(err)
 	}
@@ -319,7 +324,7 @@ func TestMixedPublicHistory(t *testing.T) {
 		m da.BatchManifest
 		f protocol.FinalizedRange
 	}{{first, parent}, {m, f}} {
-		if err := local.node.InstallFinalizedRange(ctx, da.SettledManifests{batch.m}, nil); err != nil {
+		if err := local.node.InstallFinalizedRange(ctx, da.SettledManifests{batch.m}, nil, false); err != nil {
 			t.Fatal(err)
 		}
 		coverage, err := da.VerifyRecoveryPair([]da.RecoveryArchive{{FailureDomain: "east", Root: t.TempDir()}, {FailureDomain: "west", Root: t.TempDir()}}, batch.f, func(da.RecoveryArchive) (da.SettledManifests, error) { return da.SettledManifests{batch.m}, nil })
@@ -362,6 +367,7 @@ func TestMixedPublicHistory(t *testing.T) {
 	if err := stale.pullStep(ctx, gateway.ID, stale.commonHead(), false, stale.syncSignatureRange); err != nil || stale.node.Head() != parentHead {
 		t.Fatalf("stale signer could not replay proof-backed history through the Full Gateway: %v", err)
 	}
+	stale.mu.VerifyFinality = fixtureFinality
 	if err := stale.node.PublishSettlement(view); err != nil {
 		t.Fatal(err)
 	}
@@ -401,6 +407,7 @@ func testSigningConflict(t *testing.T, client, remote *service, view protocol.Se
 				if err := local.bootstrap(ctx, unpackHistory(t, "consensus"), 2); err != nil {
 					t.Fatal(err)
 				}
+				local.mu.VerifyFinality = fixtureFinality
 				if err := local.node.PublishSettlement(view); err != nil {
 					t.Fatal(err)
 				}
@@ -570,6 +577,7 @@ func TestFinalizedSettlementPeer(t *testing.T) {
 	manifests, view := finalizedBatches(t, remote)
 	commitment := view.FinalizedRecords[0].BatchCommitment
 	head := remote.node.Head()
+	local.mu.VerifyFinality = fixtureFinality
 	if err := local.node.PublishSettlement(view); err != nil {
 		t.Fatal(err)
 	}
@@ -659,10 +667,11 @@ func TestFinalizedGatewayWitnessFailover(t *testing.T) {
 	gateway.retention.Mode = HistoryFull
 	gateway.handlers(ctx, true)
 	manifests, view := finalizedBatches(t, gateway)
+	gateway.mu.VerifyFinality = fixtureFinality
 	if err := gateway.node.PublishSettlement(view); err != nil {
 		t.Fatal(err)
 	}
-	if err := gateway.node.InstallFinalizedRange(ctx, manifests, nil); err != nil {
+	if err := gateway.node.InstallFinalizedRange(ctx, manifests, nil, false); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := gateway.pruneWitnesses(ctx, 1, 5); err != nil {
@@ -747,6 +756,7 @@ func TestFinalizedGatewayWitnessFailover(t *testing.T) {
 				}
 				client = serviceAtGenesis(t, testGenesis, "")
 			}
+			client.mu.VerifyFinality = fixtureFinality
 			if err := client.node.PublishSettlement(view); err != nil {
 				t.Fatal(err)
 			}
@@ -767,4 +777,13 @@ func TestFinalizedGatewayWitnessFailover(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Synthetic L1 facts isolate the installation and transport tests.
+// Live archive tests use the native verifier and actual registered proofs.
+func fixtureFinality(o *publication.NativeOpening, img *genesis.Image, instance common.Hash, f protocol.FinalizedRange, first da.BatchManifest) (bool, error) {
+	if o != nil || f.ProofConfigHash != (common.Hash{}) || instance == (common.Hash{}) || first.NetworkInstanceID != img.NetworkInstanceID() {
+		return false, errors.New("unexpected synthetic settlement")
+	}
+	return true, nil
 }

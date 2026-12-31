@@ -106,6 +106,9 @@ func (n *History) SignatureReleaseCheckpoint() (protocol.FinalizedRange, common.
 	if err != nil || outbox != *f.Record.Outbox {
 		return protocol.FinalizedRange{}, common.Hash{}, errors.Join(err, errors.New("signature release checkpoint Outbox mismatch"))
 	}
+	if signing, err := n.coordinator.verifyFinality(n.image, &f); err != nil || !signing {
+		return protocol.FinalizedRange{}, common.Hash{}, errors.Join(err, errors.New("checkpoint lacks historical signer approval"))
+	}
 	return f.Record, f.Route, nil
 }
 
@@ -153,6 +156,9 @@ func (n *Node) PruneSignatureBatch(ctx context.Context, coverage da.RecoveryCove
 		cert.Record.Outbox == nil ||
 		cert.Record.RegisteredID == (common.Hash{}) {
 		return errors.New("retained certificate differs from pruning target")
+	}
+	if signing, err := n.coordinator.verifyFinality(n.image, &cert); err != nil || !signing {
+		return errors.Join(err, errors.New("signature retirement requires historical signer approval"))
 	}
 	rows := n.cl.NewBatch()
 	defer rows.Close()

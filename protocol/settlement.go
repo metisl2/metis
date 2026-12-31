@@ -58,6 +58,7 @@ type settlement[T Head | BlockAnchor, A ObservedBlock | BlockAnchor] struct {
 }
 
 type FinalizedRange struct {
+	ProofConfigHash common.Hash `json:",omitzero"`
 	ID              common.Hash
 	BatchCommitment common.Hash    `json:",omitzero"`
 	RegisteredID    common.Hash    `json:",omitzero"`

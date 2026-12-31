@@ -66,19 +66,9 @@ func Finalized(ctx context.Context, out io.Writer, image *genesis.Image, dir, hi
 		if snapshot == "" {
 			result.VerifiedThrough = through
 		}
-		if history != "" {
-			base, _ := n.SnapshotHead()
-			for _, previous := range all[:len(all)-len(settlements)] {
-				if previous.Accepted.H <= base.H {
-					continue
-				}
-				for _, b := range previous.Batches {
-					if gap := settled.CheckOverlap(ctx, n, history, b); gap != nil {
-						result.Gap = gap
-						return gap
-					}
-				}
-			}
+		if gap := checkResumedHistory(ctx, n, history, all[:len(all)-len(settlements)]); gap != nil {
+			result.Gap = gap
+			return gap
 		}
 	}
 	for _, settlement := range settlements {
@@ -110,6 +100,26 @@ func Finalized(ctx context.Context, out io.Writer, image *genesis.Image, dir, hi
 	}
 	result.CommonHead, result.VerifiedThrough = head, through
 	return err
+}
+
+// A verified checkpoint can skip Blob reads. Any supplied openings for
+// locally retained heights still have to agree with native history.
+func checkResumedHistory(ctx context.Context, n *metisnode.Node, history string, prefix []publication.Settlement) *settled.Gap {
+	if history == "" {
+		return nil
+	}
+	base, _ := n.SnapshotHead()
+	for _, previous := range prefix {
+		if previous.Accepted.H <= base.H {
+			continue
+		}
+		for _, b := range previous.Batches {
+			if gap := settled.CheckOverlap(ctx, n, history, b); gap != nil {
+				return gap
+			}
+		}
+	}
+	return nil
 }
 
 // Only Finalized has authenticated the complete publication prefix. A Safe

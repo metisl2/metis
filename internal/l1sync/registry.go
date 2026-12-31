@@ -8,21 +8,15 @@ import (
 	"path/filepath"
 	"time"
 
-	"github.com/metisl2/metis/internal/publication"
-
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/ethclient"
 
 	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/jsonfile"
+	"github.com/metisl2/metis/internal/publication"
 	"github.com/metisl2/metis/l1source"
 	"github.com/metisl2/metis/l1source/checkpoint"
 )
-
-type registryEvidence struct {
-	Finality l1source.Evidence
-	Registry checkpoint.RegistryOpening
-}
 
 // CollectRegistry opens the registry proxy and registration at one authenticated execution state.
 // A mined transaction alone never completes this operation.
@@ -80,7 +74,7 @@ func NativeAccepted(path, dir string, image *genesis.Image, id, cp common.Hash) 
 	if err != nil {
 		return empty, err
 	}
-	index, err := readNativeOpening(dir, id, cp)
+	index, err := publication.ReadNativeOpening(dir, id, cp)
 	if err != nil {
 		return empty, err
 	}
@@ -89,24 +83,6 @@ func NativeAccepted(path, dir string, image *genesis.Image, id, cp common.Hash) 
 		return empty, err
 	}
 	return FinalizedAccepted{image, target}, nil
-}
-
-func readNativeOpening(dir string, id, cp common.Hash) (publication.Index, error) {
-	var empty publication.Index
-	reg, err := jsonfile.Read[registryEvidence](filepath.Join(dir, cp.Hex()+".registry.json"))
-	if err != nil {
-		return empty, err
-	}
-	index := publication.Index{Finality: reg.Finality, Registry: reg.Registry, AcceptedID: id, RegisteredID: cp}
-	index.Registration, err = jsonfile.Read[checkpoint.Registration](filepath.Join(dir, cp.Hex()+".registration.json"))
-	if err != nil {
-		return empty, err
-	}
-	index.Target, err = jsonfile.Read[checkpoint.AcceptedEvidence](filepath.Join(dir, id.Hex()+"."+cp.Hex()+".evidence.json"))
-	if err != nil {
-		return empty, err
-	}
-	return index, nil
 }
 
 func collectRegistration(ctx context.Context, el *ethclient.Client, r publication.Route, a l1source.Anchor, evidence l1source.Evidence, id common.Hash, dest string) (bool, error) {
@@ -121,10 +97,10 @@ func collectRegistration(ctx context.Context, el *ethclient.Client, r publicatio
 	if err := r.VerifyRegistry(ctx, el, a.Execution); err != nil {
 		return false, err
 	}
-	return true, storeRegistration(dest, registryEvidence{evidence, p})
+	return true, storeRegistration(dest, publication.RegistryEvidence{Finality: evidence, Registry: p})
 }
 
-func storeRegistration(dest string, proof registryEvidence) error {
+func storeRegistration(dest string, proof publication.RegistryEvidence) error {
 	raw, err := json.Marshal(proof)
 	if err != nil {
 		return err

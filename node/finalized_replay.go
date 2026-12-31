@@ -9,6 +9,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 
 	"github.com/metisl2/metis/consensus"
+	"github.com/metisl2/metis/da"
 	"github.com/metisl2/metis/protocol"
 	"github.com/metisl2/metis/storage"
 )
@@ -75,7 +76,7 @@ func (n *workingState) verifyStoredTransition(ctx context.Context, height uint64
 			if len(ref) != 2*common.HashLength {
 				return transition{}, nil, errors.New("invalid range evidence reference")
 			}
-			if err := n.checkRetainedRange(height, common.Hash(ref[:common.HashLength]), kind == 2); err != nil {
+			if err := n.checkRetainedRange(height, common.Hash(ref[:common.HashLength]), kind == 2, false); err != nil {
 				return transition{}, nil, err
 			}
 			ref = ref[common.HashLength:]
@@ -120,52 +121,130 @@ func (n *workingState) verifyStoredTransition(ctx context.Context, height uint64
 }
 
 type retainedRange struct {
-	id         common.Hash
-	start, end uint64
-	finalized  bool
+	id                 common.Hash
+	start, end         uint64
+	finalized, signing bool
 }
 
-func (n *workingState) checkRetainedRange(height uint64, id common.Hash, finalized bool) error {
+func (n *workingState) checkRetainedRange(height uint64, id common.Hash, finalized, requireSigning bool) error {
 	r := n.replayEvidence
 	if r.id != id || r.finalized != finalized || r.start == 0 {
-		r = retainedRange{id: id, finalized: finalized}
-		if finalized {
-			raw, err := n.cl.Get(finalityEvidenceKey(id))
-			if err != nil {
-				return err
-			}
-			var f finalizedRangeEvidence
-			if err := json.Unmarshal(raw, &f); err != nil {
-				return err
-			}
-			first, last, err := f.span()
-			if err != nil || f.Record.ID != id || f.Record.RegisteredID == (common.Hash{}) || f.Route == (common.Hash{}) {
-				return errors.Join(err, errors.New("retained finalized evidence mismatch"))
-			}
-			r.start, r.end = first.StartHeight, last.EndHeight
-		} else {
-			raw, err := n.cl.Get(signatureArtifactKey(id))
-			if err != nil {
-				return err
-			}
-			var a protocol.ProofArtifact
-			if err := protocol.UnmarshalSSZ(&a, raw); err != nil {
-				return err
-			}
-			actual, err := a.ID()
-			if err != nil || actual != id || a.Kind != protocol.SignatureRangeProof {
-				return errors.New("retained signature proof mismatch")
-			}
-			j, err := protocol.ParseSignaturePublicValues(a.PublicValues)
-			if err != nil {
-				return err
-			}
-			r.start, r.end = j.StartHeight, j.EndHeight
+		var err error
+		r, err = n.openRetainedRange(id, finalized)
+		if err != nil {
+			return err
 		}
 		n.replayEvidence = r
+	}
+	if requireSigning && finalized && !r.signing {
+		return errors.New("historical program lacks signer approval")
 	}
 	if height < r.start || height > r.end {
 		return errors.New("height outside retained evidence")
 	}
 	return nil
+}
+
+func (v *History) verifyInstalledFinality(f *finalizedRangeEvidence) (bool, error) {
+	if f.Record.Outbox == nil {
+		return false, errors.New("missing retained Outbox")
+	}
+	anchor := protocol.StateAnchor{BlockAnchor: f.Record.Head, Outbox: *f.Record.Outbox}
+	if _, match, err := v.MatchAnchor(anchor); err != nil || match != AnchorMatched {
+		return false, errors.Join(err, errors.New("retained finalized endpoint differs from installed history"))
+	}
+	return v.coordinator.verifyFinality(v.image, f)
+}
+
+func (n *workingState) openRetainedRange(id common.Hash, finalized bool) (retainedRange, error) {
+	r := retainedRange{id: id, finalized: finalized}
+	var f *finalizedRangeEvidence
+	var j protocol.SignaturePublicValues
+	var err error
+	if finalized {
+		raw, errRead := n.cl.Get(finalityEvidenceKey(id))
+		if errRead != nil {
+			return r, errRead
+		}
+		f = new(finalizedRangeEvidence)
+		if err := json.Unmarshal(raw, f); err != nil {
+			return r, err
+		}
+		if _, _, err := f.span(); err != nil || f.Record.ID != id || f.Record.RegisteredID == (common.Hash{}) || f.Route == (common.Hash{}) {
+			return r, errors.Join(err, errors.New("retained finalized evidence mismatch"))
+		}
+		if r.signing, err = n.verifyInstalledFinality(f); err != nil {
+			return r, err
+		}
+		j, err = f.journal(n.image.Schedule)
+	} else {
+		j, err = n.proofJournal(id)
+	}
+	if err != nil {
+		return r, err
+	}
+	if err := n.checkReplayBindings(j, f, nil); err != nil {
+		return r, err
+	}
+	r.start, r.end = j.StartHeight, j.EndHeight
+	return r, nil
+}
+
+func (n *workingState) proofJournal(id common.Hash) (protocol.SignaturePublicValues, error) {
+	var empty protocol.SignaturePublicValues
+	raw, err := n.cl.Get(signatureArtifactKey(id))
+	if err != nil {
+		return empty, err
+	}
+	var a protocol.ProofArtifact
+	if err := protocol.UnmarshalSSZ(&a, raw); err != nil {
+		return empty, err
+	}
+	actual, err := a.ID()
+	if err != nil || actual != id || a.Kind != protocol.SignatureRangeProof {
+		return empty, errors.New("retained signature proof mismatch")
+	}
+	return protocol.ParseSignaturePublicValues(a.PublicValues)
+}
+
+// A local digest can detect a changed row but cannot authenticate that row.
+// Reconstruct the ordered commitments once per replay cursor. Only a synced
+// intent can select a suffix that is still in the installation log.
+func (n *workingState) checkReplayBindings(j protocol.SignaturePublicValues, f *finalizedRangeEvidence, pending *rangeInstallIntent) error {
+	if j.NetworkInstanceID != n.image.NetworkInstanceID() || j.StartHeight == 0 || j.EndHeight < j.StartHeight {
+		return errors.New("retained evidence outside the installed network or history")
+	}
+	load := func(h uint64) (protocol.ReplayRecord, error) {
+		var r protocol.ReplayRecord
+		var raw []byte
+		var err error
+		if pending != nil && h > pending.Parent.H && h <= pending.StagedThrough {
+			step, e := readEvidenceStep(n.cl, h)
+			raw, err = step.Record, e
+		} else {
+			raw, err = n.cl.Get(storage.ReplayKey(h))
+		}
+		if err != nil {
+			return r, err
+		}
+		err = protocol.UnmarshalSSZ(&r, raw)
+		return r, err
+	}
+	if base := n.historyBase; base != nil && j.StartHeight <= base.Head.H {
+		// A Signature proof can straddle an imported checkpoint. Admission
+		// replayed from Genesis. Only the suffix is available after reboot.
+		if f != nil || j.StartHeight != 1 || j.EndHeight <= base.Head.H || j.ParentBlockID != n.image.Commitments.GenesisBlockID {
+			return errors.New("missing authenticated snapshot prefix")
+		}
+		m, err := da.SummarizeReplayRange(base.Head.H+1, j.EndHeight, load, n.image.Schedule)
+		if err != nil || m.NetworkInstanceID != j.NetworkInstanceID || m.ParentBlockID != base.Head.BlockID || m.LastBlockID != j.LastBlockID || n.image.Schedule.VersionAt(m.StartExecutionTime) != j.ProtocolVersion {
+			return errors.Join(err, errors.New("invalid retained snapshot suffix"))
+		}
+		return nil
+	}
+	summaries, err := summarizeSpans(j, evidenceSpans(j, f), load, n.image.Schedule)
+	if err != nil {
+		return err
+	}
+	return checkEvidenceSummaries(j, f, summaries)
 }

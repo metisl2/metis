@@ -275,12 +275,15 @@ func TestRestoreFinalizedSettlementVersions(t *testing.T) {
 		fact := protocol.FinalizedRange{ID: word(h + 2), RegisteredID: word(h + 4), BatchCommitment: word(h + 6),
 			HistoryVersion: protocol.HistoryVersion(h), Head: protocol.BlockAnchor{H: h, BlockID: word(h + 8)}, Outbox: new(protocol.OutboxCheckpoint)}
 		anchor := l1source.Anchor{Number: h, Execution: word(h + 10)}
-		if err := s.retainFinalized(anchor, finalizedRecord{Range: fact}, finalityProof{L1: anchor}); err != nil {
+		if err := s.retainFinalized(anchor, finalizedRecord{Range: fact}, anchor, publication.Index{}); err != nil {
 			t.Fatal(err)
 		}
 	}
 	clear(s.finalized)
 	if err := s.restore(); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.publishFinalized(); err != nil {
 		t.Fatal(err)
 	}
 	got := n.History().FinalizedCandidates(0)
@@ -293,7 +296,7 @@ func TestRestoreFinalizedSettlementVersions(t *testing.T) {
 	promoted.BeaconSlot++
 	promoted.Range.RegisteredID = word(17)
 	anchor := l1source.Anchor{Number: 3, Execution: word(13)}
-	if err := s.retainFinalized(anchor, promoted, finalityProof{L1: anchor}); err != nil {
+	if err := s.retainFinalized(anchor, promoted, anchor, publication.Index{}); err != nil {
 		t.Fatal(err)
 	}
 	s.node = unavailablePublisher{n}
@@ -328,15 +331,15 @@ func TestRegistryFinalityConflict(t *testing.T) {
 		t.Fatal(err)
 	}
 	anchor := l1source.Anchor{Number: 10, Execution: common.Hash{1}}
-	proof := finalityProof{L1: l1source.Anchor{Number: 10, Execution: common.Hash{2}}}
+	final := l1source.Anchor{Number: 10, Execution: common.Hash{2}}
 	var r finalizedRecord
 	r.Range.ID, r.Range.RegisteredID = common.Hash{3}, common.Hash{4}
 	r.Range.Head.H = 7
-	if err := s.retainFinalized(anchor, r, proof); !errors.Is(err, l1source.ErrFinalityConflict) || !s.node.History().Halted() || len(s.finalized) != 0 {
+	if err := s.retainFinalized(anchor, r, final, publication.Index{}); !errors.Is(err, l1source.ErrFinalityConflict) || !s.node.History().Halted() || len(s.finalized) != 0 {
 		t.Fatal("conflicting registration advanced settlement", err)
 	}
 	raw, err := db.Get([]byte(finalityConflictKey))
-	if err != nil || !bytes.Contains(raw, []byte(anchor.Execution.Hex())) || !bytes.Contains(raw, []byte(proof.L1.Execution.Hex())) {
+	if err != nil || !bytes.Contains(raw, []byte(anchor.Execution.Hex())) || !bytes.Contains(raw, []byte(final.Execution.Hex())) {
 		t.Fatal("missing conflicting execution anchors", err)
 	}
 	s.node = openTestSettlementNode(t)

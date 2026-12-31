@@ -19,6 +19,7 @@ import (
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/crypto/kzg4844"
 	"github.com/ethereum/go-ethereum/ethdb/pebble"
+	"github.com/libp2p/go-libp2p/core/peer"
 
 	"github.com/metisl2/metis/internal/testarchive"
 	"github.com/metisl2/metis/internal/testkeys"
@@ -27,6 +28,7 @@ import (
 	"github.com/metisl2/metis/chainview"
 	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/da"
+	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/dastore"
 	"github.com/metisl2/metis/internal/jsonfile"
 	"github.com/metisl2/metis/internal/publication"
@@ -312,8 +314,9 @@ func TestFinalizedArchiveMaintenance(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		facts = append(facts, protocol.FinalizedRange{Head: b.Accepted.BlockAnchor, BatchCommitment: b.Accepted.BatchCommitment, ID: b.AcceptedID, RegisteredID: checkpoint.Checkpoint.ID, HistoryVersion: checkpoint.Checkpoint.Registration.HistoryVersion, Outbox: &b.Accepted.Outbox})
+		facts = append(facts, protocol.FinalizedRange{Head: b.Accepted.BlockAnchor, ProofConfigHash: b.Accepted.ProofConfigHash, BatchCommitment: b.Accepted.BatchCommitment, ID: b.AcceptedID, RegisteredID: checkpoint.Checkpoint.ID, HistoryVersion: checkpoint.Checkpoint.Registration.HistoryVersion, Outbox: &b.Accepted.Outbox})
 	}
+	connectFinalityFixture(t, s, fixture, route)
 	if err := s.node.PublishSettlement(protocol.SettlementFacts{Network: s.image.NetworkInstanceID(), Genesis: s.image.Commitments.GenesisBlockID, Instance: deployment.Instance, Finalized: &tail.Accepted.BlockAnchor, FinalizedID: tail.AcceptedID, FinalizedRecords: facts}); err != nil {
 		t.Fatal(err)
 	}
@@ -388,6 +391,11 @@ func TestFinalizedArchiveMaintenance(t *testing.T) {
 	wrong.Head.ExecutionRoot[0] ^= 1
 	if _, err := recoveryarchive.Verify(ctx, s.image, route, pair[0].Root, wrong, s.node); err == nil || !strings.Contains(err.Error(), "different Accepted endpoint") {
 		t.Fatal("substituted finalized state root", err)
+	}
+	wrong = facts[0]
+	wrong.ProofConfigHash[0] ^= 1
+	if _, err := recoveryarchive.Verify(ctx, s.image, route, pair[0].Root, wrong, s.node); err == nil || !strings.Contains(err.Error(), "different Accepted endpoint") || s.node.Halted() {
+		t.Fatal("substituted historical program", err)
 	}
 	if changed, err := s.maintainSignatures(ctx, true); err != nil || !changed {
 		t.Fatal("complete archives", changed, err)
@@ -478,6 +486,149 @@ func TestFinalizedArchiveMaintenance(t *testing.T) {
 			t.Fatal("lost independent coverage record", receipt, err)
 		}
 	}
+	t.Run("peer after signature retirement", func(t *testing.T) {
+		client := serviceAtGenesis(t, source, "")
+		connectFinalityFixture(t, client, fixture, route)
+		if err := client.node.PublishSettlement(protocol.SettlementFacts{Network: s.image.NetworkInstanceID(), Genesis: s.image.Commitments.GenesisBlockID, Instance: deployment.Instance, Finalized: &tail.Accepted.BlockAnchor, FinalizedID: tail.AcceptedID, FinalizedRecords: facts}); err != nil {
+			t.Fatal(err)
+		}
+		if err := client.host.Connect(ctx, peer.AddrInfo{ID: s.host.ID(), Addrs: s.host.Addrs()}); err != nil {
+			t.Fatal(err)
+		}
+		pin := os.Getenv("METIS_RECOVERY_APPROVAL")
+		t.Setenv("METIS_RECOVERY_APPROVAL", "")
+		if err := client.pullFinalized(ctx, s.host.ID()); err == nil || !strings.Contains(err.Error(), "SIGNATURE_AUTH_PENDING") || client.node.Head().H != 0 || client.node.Halted() {
+			t.Fatal("unapproved peer history", err)
+		}
+		t.Setenv("METIS_RECOVERY_APPROVAL", pin)
+		for _, f := range facts {
+			if err := client.pullFinalized(ctx, s.host.ID()); err != nil {
+				t.Fatal(err)
+			}
+			head := client.node.Head()
+			box, err := client.node.InstalledOutbox(head)
+			if err != nil || head.BlockAnchor() != f.Head || box != *f.Outbox {
+				t.Fatal("peer did not reach exact Accepted endpoint", err)
+			}
+			if _, err := client.node.Records().InstalledRecord(head.H); !errors.Is(err, storage.ErrSignedRecordUnavailable) {
+				t.Fatal("expected detached replay", err)
+			}
+		}
+		want := s.node.Head()
+		if client.node.Head() != want {
+			t.Fatal("incomplete peer recovery")
+		}
+		if err := client.node.Close(); err != nil {
+			t.Fatal(err)
+		}
+		// Cold start cannot rely on the remote peer or the settlement index.
+		reopen := func() *node.Node {
+			t.Helper()
+			n, err := node.OpenNode(client.dataDir, client.image)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if n.Head() != want || n.Halted() {
+				t.Fatal("lost installed head")
+			}
+			return n
+		}
+		journal, err := testkeys.Open(t.TempDir(), key, l1source.ArchivedFacts{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = journal.Close() }()
+		profile, err := jsonfile.Read[map[string]json.RawMessage](pin)
+		if err != nil {
+			t.Fatal(err)
+		}
+		profile["AllowSigning"] = json.RawMessage("false")
+		data, err := json.Marshal(profile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(t.TempDir(), "observer.json")
+		if err := os.WriteFile(path, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("METIS_RECOVERY_APPROVAL", path)
+		n := reopen()
+		if err := n.CheckSigningHistory(journal); err == nil || n.Halted() || !strings.Contains(err.Error(), "signer approval") {
+			t.Fatal("observer resumed signing", err)
+		}
+		if err := n.Close(); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("METIS_RECOVERY_APPROVAL", pin)
+		n = reopen()
+		if err := n.CheckSigningHistory(journal); err != nil {
+			t.Fatal(err)
+		}
+		if err := n.Close(); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("METIS_RECOVERY_APPROVAL", "")
+		if n, err = node.OpenNode(client.dataDir, client.image); err == nil {
+			_ = n.Close()
+			t.Fatal("reopened after revocation")
+		}
+		t.Setenv("METIS_RECOVERY_APPROVAL", pin)
+		// Tamper only with the first certificate. A genuine later endpoint
+		// and valid per-record hashes must not authorize that earlier range.
+		db, err := pebble.New(filepath.Join(client.dataDir, "genesis", "cl"), 16, 16, "", false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		certKey := append([]byte("installed-finality/"), facts[0].ID.Bytes()...)
+		raw, err := db.Get(certKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var cert map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &cert); err != nil {
+			t.Fatal(err)
+		}
+		var opening publication.NativeOpening
+		if err := json.Unmarshal(cert["Opening"], &opening); err != nil {
+			t.Fatal(err)
+		}
+		opening.Index.Registry.Proxy.StorageProof = nil
+		cert["Opening"], err = json.Marshal(opening)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, err = json.Marshal(cert)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := errors.Join(db.Put(certKey, raw), db.Close()); err != nil {
+			t.Fatal(err)
+		}
+		if n, err = node.OpenNode(client.dataDir, client.image); err == nil {
+			_ = n.Close()
+			t.Fatal("missing intermediate registry opening accepted")
+		}
+	})
+	t.Run("earlier signer approval withdrawn", func(t *testing.T) {
+		if err := s.node.Close(); err != nil {
+			t.Fatal(err)
+		}
+		c := node.Coordinator{VerifyFinality: func(o *publication.NativeOpening, img *genesis.Image, instance common.Hash, f protocol.FinalizedRange, m da.BatchManifest) (bool, error) {
+			signing, err := o.VerifyReplay(img, instance, f, m)
+			return signing && f.ID != facts[0].ID, err
+		}}
+		n, err := c.Open(ctx, s.dataDir, s.image)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = n.Close() }()
+		if err := n.PublishSettlement(protocol.SettlementFacts{Network: s.image.NetworkInstanceID(), Genesis: s.image.Commitments.GenesisBlockID, Instance: deployment.Instance, Finalized: &tail.Accepted.BlockAnchor, FinalizedID: tail.AcceptedID, FinalizedRecords: facts}); err != nil {
+			t.Fatal(err)
+		}
+		if err := n.CheckSigningHistory(s.signer); err == nil || !strings.Contains(err.Error(), "signer approval") || n.Halted() {
+			t.Fatal("H5 retirement covered missing H2 authority", err)
+		}
+	})
 	t.Logf("Through H%d, %d sidecars, %d logical bytes; last CL and signer compaction file deltas %+d and %+d bytes", p.Through, p.RemovedSidecars, p.ReleasedBytes, s.lastSignatureDiskDelta, s.lastSignerDiskDelta)
 
 }
@@ -744,7 +895,7 @@ func TestFinalizedArchiveMaintenanceOfSeveralBatches(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		facts = append(facts, protocol.FinalizedRange{Head: b.Accepted.BlockAnchor, BatchCommitment: b.Accepted.BatchCommitment, ID: b.AcceptedID, RegisteredID: checkpoint.Checkpoint.ID, HistoryVersion: checkpoint.Checkpoint.Registration.HistoryVersion, Outbox: &b.Accepted.Outbox})
+		facts = append(facts, protocol.FinalizedRange{Head: b.Accepted.BlockAnchor, ProofConfigHash: b.Accepted.ProofConfigHash, BatchCommitment: b.Accepted.BatchCommitment, ID: b.AcceptedID, RegisteredID: checkpoint.Checkpoint.ID, HistoryVersion: checkpoint.Checkpoint.Registration.HistoryVersion, Outbox: &b.Accepted.Outbox})
 		if len(b.Batches) > 1 && several == nil {
 			several = b
 		}
@@ -795,6 +946,7 @@ func TestFinalizedArchiveMaintenanceOfSeveralBatches(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	connectFinalityFixture(t, s, fixture, route)
 	if err := s.node.PublishSettlement(protocol.SettlementFacts{Network: s.image.NetworkInstanceID(), Genesis: s.image.Commitments.GenesisBlockID, Instance: deployment.Instance, Finalized: &tail.Accepted.BlockAnchor, FinalizedID: tail.AcceptedID, FinalizedRecords: facts}); err != nil {
 		t.Fatal(err)
 	}
@@ -877,4 +1029,19 @@ func TestFinalizedArchiveMaintenanceOfSeveralBatches(t *testing.T) {
 		}
 	}
 	t.Logf("settlements=%d, Batches of the settlement of several=%d (H%d..H%d), released through H%d, sidecars=%d, bytes=%d", len(settlements), len(several.Batches), first, several.Accepted.H, p.Through, p.RemovedSidecars, p.ReleasedBytes)
+}
+
+func connectFinalityFixture(t *testing.T, s *service, fixture, route string) {
+	t.Helper()
+	deployment, err := publication.ReadRoute(route, s.image)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.node.SetFinalitySource(func(f protocol.FinalizedRange) (*publication.NativeOpening, error) {
+		index, err := publication.ReadNativeOpening(filepath.Join(fixture, "accepted-finality"), f.ID, f.RegisteredID)
+		if err != nil {
+			return nil, err
+		}
+		return &publication.NativeOpening{Route: deployment.Identity, Index: index}, nil
+	})
 }

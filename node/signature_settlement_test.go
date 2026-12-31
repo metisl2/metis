@@ -10,6 +10,8 @@ import (
 
 	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/da"
+	"github.com/metisl2/metis/genesis"
+	"github.com/metisl2/metis/internal/publication"
 	"github.com/metisl2/metis/internal/testgenesis"
 	"github.com/metisl2/metis/internal/testkeys"
 	"github.com/metisl2/metis/l1source"
@@ -80,7 +82,7 @@ func TestFinalizedSettlementOfSeveralBatches(t *testing.T) {
 		if _, err := da.VerifyRecoveryPair(pair, f, recovered(s...)); err == nil {
 			t.Fatal("archive coverage issued for", name)
 		}
-		if err := n.InstallFinalizedRange(ctx, s, nil); err == nil {
+		if err := n.InstallFinalizedRange(ctx, s, nil, false); err == nil {
 			t.Fatal("finalized range installed for", name)
 		}
 		// Preparation compares the manifests with history; its commit finds the record.
@@ -101,7 +103,7 @@ func TestFinalizedSettlementOfSeveralBatches(t *testing.T) {
 	// A manifest of the second Batch that the commitment does not cover.
 	forged := second
 	forged.AuthListCommitment = common.Hash{9}
-	if err := n.InstallFinalizedRange(ctx, da.SettledManifests{first, forged}, nil); err == nil {
+	if err := n.InstallFinalizedRange(ctx, da.SettledManifests{first, forged}, nil, false); err == nil {
 		t.Fatal("uncommitted manifest installed")
 	}
 	// The commitment covers this pair, but its second manifest is not the history.
@@ -134,10 +136,14 @@ func TestFinalizedSettlementOfSeveralBatches(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if err := attach(); err == nil || n.Halted() {
+		t.Fatal("a settlement summary authorized replay without authenticated openings", err)
+	}
+	n.coordinator.VerifyFinality = fixtureFinality
 	if err := attach(); err != nil {
 		t.Fatal(err)
 	}
-	if err := n.InstallFinalizedRange(ctx, settled, nil); err != nil {
+	if err := n.InstallFinalizedRange(ctx, settled, nil, false); err != nil {
 		t.Fatal("repeated installation", err)
 	}
 	for h := uint64(1); h <= 2; h++ {
@@ -191,25 +197,32 @@ func TestFinalizedSettlementOfSeveralBatches(t *testing.T) {
 		}
 		return input, nil
 	}
+	dst.coordinator.VerifyFinality = fixtureFinality
 	if err := dst.PublishSettlement(view); err != nil {
 		t.Fatal(err)
 	}
-	if err := dst.InstallFinalizedRange(ctx, da.SettledManifests{first}, load); err == nil || dst.Head().H != 0 {
+	if err := dst.InstallFinalizedRange(ctx, da.SettledManifests{first}, load, false); err == nil || dst.Head().H != 0 {
 		t.Fatal("first Batch installed alone", err)
 	}
-	if err := dst.InstallFinalizedRange(ctx, da.SettledManifests{first, forged}, load); err == nil || dst.Head().H != 0 {
+	if err := dst.InstallFinalizedRange(ctx, da.SettledManifests{first, forged}, load, false); err == nil || dst.Head().H != 0 {
 		t.Fatal("uncommitted manifest installed from loaded heights", err)
 	}
+	dst.coordinator.VerifyFinality = fixtureFinality
 	if err := dst.PublishSettlement(wrongView); err != nil {
 		t.Fatal(err)
 	}
-	if err := dst.InstallFinalizedRange(ctx, da.SettledManifests{first, forged}, load); err == nil || dst.Head().H != 0 || dst.Halted() {
+	if err := dst.InstallFinalizedRange(ctx, da.SettledManifests{first, forged}, load, false); err == nil || dst.Head().H != 0 || dst.Halted() {
 		t.Fatal("a failed second Batch published or halted the staged prefix", err)
 	}
+	dst.coordinator.VerifyFinality = fixtureFinality
 	if err := dst.PublishSettlement(view); err != nil {
 		t.Fatal(err)
 	}
-	if err := dst.InstallFinalizedRange(ctx, settled, load); err != nil {
+	dst.coordinator.VerifyFinality = fixtureObserver
+	if err := dst.InstallFinalizedRange(ctx, settled, load, true); err == nil || !strings.Contains(err.Error(), "signer approval") || dst.Head().H != 0 || dst.Halted() {
+		t.Fatal("observer approval advanced signer", err)
+	}
+	if err := dst.InstallFinalizedRange(ctx, settled, load, false); err != nil {
 		t.Fatal(err)
 	}
 	if got := dst.Head(); got.H != 2 || got.BlockID != second.LastBlockID {
@@ -226,6 +239,7 @@ func TestFinalizedSettlementOfSeveralBatches(t *testing.T) {
 				_ = receiver.Close()
 			}
 		}()
+		receiver.coordinator.VerifyFinality = fixtureFinality
 		if err := receiver.PublishSettlement(view); err != nil {
 			t.Fatal(err)
 		}
@@ -240,7 +254,7 @@ func TestFinalizedSettlementOfSeveralBatches(t *testing.T) {
 					t.Fatalf("expected an interruption after the first Batch, got %v", r)
 				}
 			}()
-			if err := receiver.InstallFinalizedRange(ctx, settled, load); err != nil {
+			if err := receiver.InstallFinalizedRange(ctx, settled, load, false); err != nil {
 				t.Fatal(err)
 			}
 		}()
@@ -250,7 +264,7 @@ func TestFinalizedSettlementOfSeveralBatches(t *testing.T) {
 		if err := receiver.Close(); err != nil {
 			t.Fatal(err)
 		}
-		receiver, err = OpenNode(dir, img)
+		receiver, err = (&Coordinator{VerifyFinality: fixtureFinality}).Open(t.Context(), dir, img)
 		if err != nil || receiver.Head() != head {
 			t.Fatal("restart failed to finish the entire settlement", err)
 		}
@@ -273,16 +287,17 @@ func TestFinalizedSettlementOfSeveralBatches(t *testing.T) {
 		other.Count++
 		disputed.Outbox = &other
 		evidence.FinalizedRecords = []protocol.FinalizedRange{disputed}
+		conflict.coordinator.VerifyFinality = fixtureFinality
 		if err := conflict.PublishSettlement(evidence); err != nil {
 			t.Fatal(err)
 		}
-		if err := conflict.InstallFinalizedRange(ctx, settled, load); !errors.Is(err, consensus.ErrSafetyHalt) || conflict.Head().H != 0 {
+		if err := conflict.InstallFinalizedRange(ctx, settled, load, false); !errors.Is(err, consensus.ErrSafetyHalt) || conflict.Head().H != 0 {
 			t.Fatal("staged endpoint conflicts with authenticated Outbox", err)
 		}
 		if err := conflict.Close(); err != nil {
 			t.Fatal(err)
 		}
-		conflict, err = OpenNode(path, img)
+		conflict, err = (&Coordinator{VerifyFinality: fixtureFinality}).Open(t.Context(), path, img)
 		if err != nil || !conflict.Halted() || conflict.Head().H != 0 {
 			t.Fatal("lost halt or advanced before conflict resolution", err)
 		}
@@ -306,7 +321,7 @@ func TestFinalizedSettlementOfSeveralBatches(t *testing.T) {
 	if err := n.Close(); err != nil {
 		t.Fatal(err)
 	}
-	n, err = OpenNode(path, img)
+	n, err = (&Coordinator{VerifyFinality: fixtureFinality}).Open(t.Context(), path, img)
 	if err != nil {
 		t.Fatal("restart after signature retirement", err)
 	}
@@ -361,4 +376,18 @@ func TestFinalizedSettlementOfSeveralBatches(t *testing.T) {
 	if signer.RetiredThrough() != 2 {
 		t.Fatal("signer fence", signer.RetiredThrough())
 	}
+}
+
+// Synthetic L1 facts isolate the installation and transport tests.
+// Live archive tests use the native verifier and actual registered proofs.
+func fixtureFinality(o *publication.NativeOpening, img *genesis.Image, instance common.Hash, f protocol.FinalizedRange, first da.BatchManifest) (bool, error) {
+	if o != nil || f.ProofConfigHash != (common.Hash{}) || instance == (common.Hash{}) || first.NetworkInstanceID != img.NetworkInstanceID() {
+		return false, errors.New("unexpected synthetic settlement")
+	}
+	return true, nil
+}
+
+func fixtureObserver(o *publication.NativeOpening, img *genesis.Image, instance common.Hash, f protocol.FinalizedRange, m da.BatchManifest) (bool, error) {
+	_, err := fixtureFinality(o, img, instance, f, m)
+	return false, err
 }

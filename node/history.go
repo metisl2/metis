@@ -90,7 +90,7 @@ func (n *Node) authenticatedReplay(h uint64, allowOffline bool) (protocol.Replay
 		if len(ref) != 2*common.HashLength || !bytes.Equal(ref[common.HashLength:], digest[:]) {
 			return r, errors.New("invalid signer replay identity")
 		}
-		if err := n.working().checkRetainedRange(h, common.Hash(ref[:common.HashLength]), final); err != nil {
+		if err := n.working().checkRetainedRange(h, common.Hash(ref[:common.HashLength]), final, !allowOffline); err != nil {
 			return r, err
 		}
 		err = protocol.UnmarshalSSZ(&r, raw)
@@ -127,9 +127,34 @@ func (n *Node) verifySigningRetirement(a rolesigner.SigningRetirement) error {
 		if err != nil || outbox != *f.Outbox {
 			return errors.Join(err, errors.New("signer retirement Outbox mismatch"))
 		}
-		return n.working().checkRetainedRange(a.Through, a.AcceptedID, true)
+		return n.checkRetiredPrefix(a.Through, a.AcceptedID)
 	}
 	return errors.New("signer retirement awaits matching authenticated finalized history")
+}
+
+// A journal fence covers every earlier retirement. Reopen those ranges
+// once per process, even when the latest program still permits signing.
+func (n *Node) checkRetiredPrefix(through uint64, id common.Hash) error {
+	w := n.working()
+	for end := through; ; {
+		if err := w.checkRetainedRange(end, id, true, true); err != nil {
+			return err
+		}
+		if w.replayEvidence.end != end {
+			return errors.New("retirement is not a complete settlement")
+		}
+		end = w.replayEvidence.start - 1
+		if end <= n.runtime.retiredVerifiedThrough {
+			break
+		}
+		ref, err := n.cl.Get(storage.FinalizedReplayKey(end))
+		if err != nil || len(ref) != 2*common.HashLength {
+			return errors.Join(err, errors.New("missing previous retirement certificate"))
+		}
+		id = common.Hash(ref[:common.HashLength])
+	}
+	n.runtime.retiredVerifiedThrough = max(through, n.runtime.retiredVerifiedThrough)
+	return nil
 }
 
 func (n *Node) checkConflict(known, incoming []byte, r *protocol.Record) error {

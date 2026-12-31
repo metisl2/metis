@@ -148,6 +148,14 @@ receipts, transactions and range events. Stored pages are shared by content
 and reauthenticated as untrusted input when reopened. Local release decisions
 are never deserialized. The production release table starts empty.
 
+The local finalized index stores the native registration and Accepted
+openings alongside each record. Authenticate every opening and compare its
+deployment, History version, ProofConfigHash, BatchCommitment, full endpoint
+and Outbox before exposing the index after restart. A missing opening makes
+the index incomplete. It supplies no evidence of a conflicting finality.
+Indexing a verified L1 fact does not require permission to replay unsigned
+history with that program.
+
 Log omissions may understate progress. Only independent recovery verifies that the posted bytes decode to the declared history and are retrievable.
 
 ### 13.2 Independent official DA replay

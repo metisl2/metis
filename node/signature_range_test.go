@@ -276,10 +276,11 @@ func TestSignatureRangeAtomicRecovery(t *testing.T) {
 			t.Fatal(err)
 		}
 		final := protocol.FinalizedRange{ID: common.Hash{7}, RegisteredID: common.Hash{8}, BatchCommitment: batch, Head: head.BlockAnchor(), Outbox: &box}
+		n.coordinator.VerifyFinality = fixtureFinality
 		if err := n.PublishSettlement(protocol.SettlementFacts{Network: j.NetworkInstanceID, Genesis: img.Commitments.GenesisBlockID, Instance: common.Hash{9}, Finalized: new(head.BlockAnchor()), FinalizedID: final.ID, FinalizedRecords: []protocol.FinalizedRange{final}}); err != nil {
 			t.Fatal(err)
 		}
-		if err := n.InstallFinalizedRange(t.Context(), da.SettledManifests{m}, nil); err != nil {
+		if err := n.InstallFinalizedRange(t.Context(), da.SettledManifests{m}, nil, false); err != nil {
 			t.Fatal(err)
 		}
 		replaced, err := replacement.ID()
@@ -292,7 +293,7 @@ func TestSignatureRangeAtomicRecovery(t *testing.T) {
 		if err := errors.Join(n.cl.SyncKeyValue(), n.Close()); err != nil {
 			t.Fatal(err)
 		}
-		n, err = OpenNode(path, img)
+		n, err = (&Coordinator{VerifyFinality: fixtureFinality}).Open(t.Context(), path, img)
 		if err != nil || n.Head() != native.Head() {
 			t.Fatal("finalized replacement did not survive loss of standalone proof", err)
 		}

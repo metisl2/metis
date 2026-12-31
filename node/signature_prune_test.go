@@ -66,10 +66,11 @@ func TestFinalizedSignaturePrune(t *testing.T) {
 	if err := n.PruneSignatureBatch(t.Context(), coverage, 2); err == nil {
 		t.Fatal("unfinalized prune succeeded")
 	}
+	n.coordinator.VerifyFinality = fixtureFinality
 	if err := n.PublishSettlement(protocol.SettlementFacts{Network: n.image.NetworkInstanceID(), Genesis: img.Commitments.GenesisBlockID, Instance: common.Hash{3}, Finalized: new(head.BlockAnchor()), FinalizedID: f.ID, FinalizedRecords: []protocol.FinalizedRange{f}}); err != nil {
 		t.Fatal(err)
 	}
-	if err := n.InstallFinalizedRange(t.Context(), da.SettledManifests{m}, nil); err != nil {
+	if err := n.InstallFinalizedRange(t.Context(), da.SettledManifests{m}, nil, false); err != nil {
 		t.Fatal(err)
 	}
 	wantReplay, err := n.cl.Get(storage.ReplayKey(head.H))
@@ -183,7 +184,7 @@ func TestFinalizedSignaturePrune(t *testing.T) {
 	if err := n.Close(); err != nil {
 		t.Fatal(err)
 	}
-	n, err = OpenNodeContext(t.Context(), dir, img)
+	n, err = (&Coordinator{VerifyFinality: fixtureFinality}).Open(t.Context(), dir, img)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -229,16 +230,17 @@ func TestSignaturePruneCrash(t *testing.T) {
 			return da.RecoveryCoverage{}, err
 		}
 		f := protocol.FinalizedRange{Head: head.BlockAnchor(), ID: common.Hash{1}, BatchCommitment: id, RegisteredID: common.Hash{2}, Outbox: &box}
+		n.coordinator.VerifyFinality = fixtureFinality
 		if err := n.PublishSettlement(protocol.SettlementFacts{Network: n.image.NetworkInstanceID(), Genesis: img.Commitments.GenesisBlockID, Instance: common.Hash{3}, Finalized: new(head.BlockAnchor()), FinalizedID: f.ID, FinalizedRecords: []protocol.FinalizedRange{f}}); err != nil {
 			return da.RecoveryCoverage{}, err
 		}
-		if err := n.InstallFinalizedRange(t.Context(), da.SettledManifests{m}, nil); err != nil {
+		if err := n.InstallFinalizedRange(t.Context(), da.SettledManifests{m}, nil, false); err != nil {
 			return da.RecoveryCoverage{}, err
 		}
 		return da.VerifyRecoveryPair([]da.RecoveryArchive{{FailureDomain: "a", Root: src}, {FailureDomain: "b", Root: n.cl.Path()}}, f, func(da.RecoveryArchive) (da.SettledManifests, error) { return da.SettledManifests{m}, nil })
 	}
 	if dir != "" {
-		n, err := OpenNode(dir, img)
+		n, err := (&Coordinator{VerifyFinality: fixtureFinality}).Open(t.Context(), dir, img)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -272,7 +274,7 @@ func TestSignaturePruneCrash(t *testing.T) {
 			if !errors.As(err, &crash) || crash.ExitCode() != exitAtBoundary {
 				t.Fatalf("child failed: %v %s", err, out)
 			}
-			n, err = OpenNode(dir, img)
+			n, err = (&Coordinator{VerifyFinality: fixtureFinality}).Open(t.Context(), dir, img)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -337,10 +339,11 @@ func checkPrunedKeyRevealPenalty(t *testing.T, n *Node, steps []requestStep, ref
 		t.Fatal(err)
 	}
 	f := protocol.FinalizedRange{ID: common.Hash{6}, BatchCommitment: id, RegisteredID: common.Hash{4}, Head: head.BlockAnchor(), Outbox: &outbox}
+	n.coordinator.VerifyFinality = fixtureFinality
 	if err := n.PublishSettlement(protocol.SettlementFacts{Network: n.image.NetworkInstanceID(), Genesis: n.image.Commitments.GenesisBlockID, Instance: common.Hash{3}, Finalized: new(head.BlockAnchor()), FinalizedID: f.ID, FinalizedRecords: []protocol.FinalizedRange{f}}); err != nil {
 		t.Fatal(err)
 	}
-	if err := n.InstallFinalizedRange(t.Context(), da.SettledManifests{m}, nil); err != nil {
+	if err := n.InstallFinalizedRange(t.Context(), da.SettledManifests{m}, nil, false); err != nil {
 		t.Fatal(err)
 	}
 	c, err := da.VerifyRecoveryPair([]da.RecoveryArchive{{FailureDomain: "a", Root: t.TempDir()}, {FailureDomain: "b", Root: t.TempDir()}}, f, func(da.RecoveryArchive) (da.SettledManifests, error) { return da.SettledManifests{m}, nil })
@@ -399,13 +402,14 @@ func checkPrunedKeyRevealPenalty(t *testing.T, n *Node, steps []requestStep, ref
 				return input, nil
 			}
 			if method == "finalized" {
+				dst.coordinator.VerifyFinality = fixtureFinality
 				if err := dst.PublishSettlement(protocol.SettlementFacts{Network: n.image.NetworkInstanceID(), Genesis: n.image.Commitments.GenesisBlockID, Instance: common.Hash{3}, Finalized: new(head.BlockAnchor()), FinalizedID: f.ID, FinalizedRecords: []protocol.FinalizedRange{f}}); err != nil {
 					t.Fatal(err)
 				}
 			}
 			install := func() error {
 				if method == "finalized" {
-					return dst.InstallFinalizedRange(ctx, da.SettledManifests{m}, load)
+					return dst.InstallFinalizedRange(ctx, da.SettledManifests{m}, load, false)
 				}
 				return dst.InstallSignatureRange(ctx, testRangeVerifier{j}, &proof, load)
 			}

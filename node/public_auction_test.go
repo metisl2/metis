@@ -469,7 +469,41 @@ func TestPublicAuctionConflict(t *testing.T) {
 			if _, err = n.signingReplay(r.Open.Height); err == nil {
 				t.Fatal("offline recovery authorized signing")
 			}
-			if err = n.ObserveInstalledAuction(&first); !errors.Is(err, consensus.ErrSafetyHalt) || !n.Halted() {
+			if err = n.ObserveInstalledAuction(&first); err == nil || n.Halted() {
+				t.Fatal("a scratch replay digest authorized a conflict", err)
+			}
+			// The same input in an observer-approved interval can establish
+			// equivocation but cannot advance a signer's journal.
+			observer := installed(t, t.TempDir(), img)
+			defer func() { _ = observer.Close() }()
+			observer.coordinator.VerifyFinality = fixtureObserver
+			m, _, err := da.BuildBatch([][]byte{raw}, img.Schedule)
+			if err != nil {
+				t.Fatal(err)
+			}
+			manifests := da.SettledManifests{m}
+			commitment, err := manifests.ID()
+			if err != nil {
+				t.Fatal(err)
+			}
+			head := source.Head()
+			box, err := source.InstalledOutbox(head)
+			if err != nil {
+				t.Fatal(err)
+			}
+			f := protocol.FinalizedRange{ID: common.Hash{1}, RegisteredID: common.Hash{2}, Head: head.BlockAnchor(), BatchCommitment: commitment, Outbox: &box}
+			if err := observer.PublishSettlement(protocol.SettlementFacts{Network: img.NetworkInstanceID(), Genesis: img.Commitments.GenesisBlockID, Instance: common.Hash{3}, Finalized: &f.Head, FinalizedID: f.ID, FinalizedRecords: []protocol.FinalizedRange{f}}); err != nil {
+				t.Fatal(err)
+			}
+			if err := observer.InstallFinalizedRange(t.Context(), manifests, func(uint64) (EvidenceHeight, error) {
+				return EvidenceHeight{Record: input, Witness: witness}, nil
+			}, false); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := observer.signingReplay(r.Open.Height); err == nil {
+				t.Fatal("observer authorized signing")
+			}
+			if err = observer.ObserveInstalledAuction(&first); !errors.Is(err, consensus.ErrSafetyHalt) || !observer.Halted() {
 				t.Fatal("missed historical conflict", err)
 			}
 		})

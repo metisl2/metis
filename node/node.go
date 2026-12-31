@@ -50,6 +50,7 @@ type installedState struct {
 }
 
 type installedBackend struct {
+	coordinator  *Coordinator
 	image        *genesis.Image
 	config       *params.ChainConfig
 	cl           *pebble.Database
@@ -81,17 +82,18 @@ type History struct {
 type installedView = History
 
 type nodeRuntime struct {
-	historyWrites       func() historyWrites
-	matchedAt           historyWrites // protected by the coordinator
-	metrics             *telemetry.Node
-	keyReveals          map[protocol.KeyRevealCommitment]QueuedKeyReveal // protected by coordinator
-	keyRevealCounts     map[uint64]int
-	preferredKeyReveals map[uint64]protocol.KeyRevealCommitment
-	keyRevealsPrunedAt  uint64
-	coordinator         *Coordinator
-	published           atomic.Pointer[History]
-	logIndex            atomic.Pointer[filtermaps.FilterMaps]
-	logDisabled         atomic.Bool
+	retiredVerifiedThrough uint64 // Coordinator-owned, reset on every open.
+	historyWrites          func() historyWrites
+	matchedAt              historyWrites // protected by the coordinator
+	metrics                *telemetry.Node
+	keyReveals             map[protocol.KeyRevealCommitment]QueuedKeyReveal // protected by coordinator
+	keyRevealCounts        map[uint64]int
+	preferredKeyReveals    map[uint64]protocol.KeyRevealCommitment
+	keyRevealsPrunedAt     uint64
+	coordinator            *Coordinator
+	published              atomic.Pointer[History]
+	logIndex               atomic.Pointer[filtermaps.FilterMaps]
+	logDisabled            atomic.Bool
 }
 
 // replayCursor advances with the parent. Source observations are local to a
@@ -108,8 +110,10 @@ type replayCursor struct {
 // compact history or prepare a state rotation. The archive check can still
 // retain evidence of an authenticated conflict.
 type workingState struct {
-	restoring *recoveredPrefix
-	tentative sourceTrail
+	verifyInstalledFinality func(*finalizedRangeEvidence) (bool, error)
+	historyBase             *installedBase
+	restoring               *recoveredPrefix
+	tentative               sourceTrail
 	*installedState
 	*replayCursor
 	image      *genesis.Image
@@ -128,7 +132,7 @@ type workingState struct {
 
 func (n *History) working(state *installedState, cursor *replayCursor) *workingState {
 	return &workingState{
-		installedState: state, replayCursor: cursor, image: n.image, config: n.config,
+		verifyInstalledFinality: n.verifyInstalledFinality, historyBase: n.historyBase, installedState: state, replayCursor: cursor, image: n.image, config: n.config,
 		cl: n.cl, el: n.el, candidates: execution.CollectFrom(n.db, n.code), publicKey: n.PublicKey, halted: n.halted,
 	}
 }
@@ -165,6 +169,7 @@ func (n *installer) fork() *workingState {
 // Node alone publishes the committed state and coordinates live duties.
 type Node struct {
 	installer
+	opening          finalitySource
 	recovery         recoveredPrefix
 	runtime          *nodeRuntime
 	l1AnchorMaturity time.Duration
@@ -176,7 +181,12 @@ type Node struct {
 
 // Coordinator is owned by the online runtime. Settlement, log indexing and
 // block installation use the same critical section for a live chain.
-type Coordinator struct{ sync.Mutex }
+type Coordinator struct {
+	sync.Mutex
+	// VerifyFinality is fixed before use. A nil verifier uses native L1
+	// authentication and the release's historical program approvals.
+	VerifyFinality FinalityVerifier
+}
 
 // History loads the latest published view without taking the coordinator.
 func (n *Node) History() *History {
@@ -365,7 +375,8 @@ func (c *Coordinator) openNode(ctx context.Context, dir string, image *genesis.I
 func (c *Coordinator) loadNodeState(ctx context.Context, image *genesis.Image, cl *pebble.Database, el ethdb.Database, stateDB ethdb.Database, trieDB *triedb.Database, stateDir string) (*Node, error) {
 	frozen := image.FrozenExecution()
 	backend := &installedBackend{
-		cl: cl, el: el, stateDB: stateDB, trie: trieDB, stateDir: stateDir, image: image, config: image.RuntimeChainConfig(), outboxDomain: frozen.OutboxDomain,
+		coordinator: c,
+		cl:          cl, el: el, stateDB: stateDB, trie: trieDB, stateDir: stateDir, image: image, config: image.RuntimeChainConfig(), outboxDomain: frozen.OutboxDomain,
 	}
 	n := &Node{
 		installedBackend: backend,
@@ -932,6 +943,9 @@ func (n *Node) restoreHead(ctx context.Context) error {
 	}
 	work := n.working()
 	work.restoring = &n.recovery
+	view := n.installedView
+	view.head = published
+	work.verifyInstalledFinality = view.verifyInstalledFinality
 	if err = work.replayTo(ctx, published.H, func(r *protocol.ReplayRecord, next transition) {
 		if n.runtime.metrics != nil && next.head.H == published.H {
 			eligible = len(n.native.ActiveSequencerIndices(r.BuildContext().OpenTime))

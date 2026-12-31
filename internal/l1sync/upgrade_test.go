@@ -60,7 +60,7 @@ func TestProxyUpgradeHistory(t *testing.T) {
 		t.Fatalf("expected first Accepted opening, got %v: %v", files, err)
 	}
 	cp := common.HexToHash(strings.Split(filepath.Base(files[0]), ".")[1])
-	index, err := readNativeOpening(dir, first.AcceptedID, cp)
+	index, err := publication.ReadNativeOpening(dir, first.AcceptedID, cp)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -190,7 +190,7 @@ func TestProxyUpgradeHistory(t *testing.T) {
 			t.Fatal("accepted wrong", name)
 		}
 	}
-	save(cp.Hex()+".registry.json", registryEvidence{index.Finality, index.Registry})
+	save(cp.Hex()+".registry.json", publication.RegistryEvidence{Finality: index.Finality, Registry: index.Registry})
 	save(cp.Hex()+".registration.json", index.Registration)
 	save(first.AcceptedID.Hex()+"."+cp.Hex()+".evidence.json", index.Target)
 

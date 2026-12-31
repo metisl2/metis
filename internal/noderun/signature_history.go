@@ -250,7 +250,7 @@ func (w chainWriter) installRange(ctx context.Context, end uint64, a *protocol.P
 	s := w.service
 	install := func() error {
 		if m != nil {
-			return s.node.InstallFinalizedRange(ctx, m, load)
+			return s.node.InstallFinalizedRange(ctx, m, load, s.signer != nil && load != nil)
 		}
 		return s.node.InstallSignatureRange(ctx, s.proofVerifier, a, load)
 	}

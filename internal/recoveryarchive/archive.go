@@ -69,7 +69,9 @@ func Verify(ctx context.Context, image *genesis.Image, route, root string, targe
 	}
 	last := settlements[len(settlements)-1]
 	head := workspace.Head()
-	if last.AcceptedID != target.ID || head.BlockAnchor() != target.Head || last.Accepted.BatchCommitment != target.BatchCommitment || target.Outbox == nil || last.Accepted.Outbox != *target.Outbox {
+	if last.AcceptedID != target.ID || head.BlockAnchor() != target.Head ||
+		last.Accepted.ProofConfigHash != target.ProofConfigHash || last.Accepted.BatchCommitment != target.BatchCommitment ||
+		target.Outbox == nil || last.Accepted.Outbox != *target.Outbox {
 		return empty, errors.New("archive recovered a different Accepted endpoint")
 	}
 	missing, err := workspace.History().MissingReplayPublicKeys()
