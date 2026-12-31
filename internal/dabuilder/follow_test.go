@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -20,6 +21,7 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/ethdb/pebble"
 	"github.com/ethereum/go-ethereum/rlp"
 	"github.com/ethereum/go-ethereum/rpc"
 
@@ -450,16 +452,19 @@ func TestFollowTemporaryOutage(t *testing.T) {
 		lastWindow time.Duration
 		status     int
 		restart    bool
+		optional   bool
 	}{
-		{"cross-target prefix", time.Minute, 0, http.StatusServiceUnavailable, false},
-		{"cross-target prefix after restart", time.Minute, 0, http.StatusServiceUnavailable, true},
-		{"short window", 2 * time.Second, 0, http.StatusServiceUnavailable, false},
-		{"short window retired", 2 * time.Second, 0, http.StatusGone, true},
-		{"short window blocked", 2 * time.Second, 0, blocked, false},
-		{"short window blocked after restart", 2 * time.Second, 0, blocked, true},
-		{"early catch-up", 8 * time.Second, 0, http.StatusServiceUnavailable, false},
-		{"late catch-up", 8 * time.Second, 2 * time.Second, http.StatusServiceUnavailable, false},
-		{"late catch-up after restart", 10 * time.Second, 4 * time.Second, http.StatusServiceUnavailable, true},
+		{"cross-target prefix", time.Minute, 0, http.StatusServiceUnavailable, false, false},
+		{"cross-target prefix after restart", time.Minute, 0, http.StatusServiceUnavailable, true, false},
+		{"short window", 2 * time.Second, 0, http.StatusServiceUnavailable, false, false},
+		{"short window retired", 2 * time.Second, 0, http.StatusGone, true, false},
+		{"short window blocked", 2 * time.Second, 0, blocked, false, false},
+		{"short window blocked after restart", 2 * time.Second, 0, blocked, true, false},
+		{"early catch-up", 8 * time.Second, 0, http.StatusServiceUnavailable, false, false},
+		{"late catch-up", 8 * time.Second, 2 * time.Second, http.StatusServiceUnavailable, false, false},
+		{"late catch-up after restart", 10 * time.Second, 4 * time.Second, http.StatusServiceUnavailable, true, false},
+		{"blocked optional repair after restart", 3 * time.Second, 0, blocked, true, true},
+		{"retired optional repair", time.Minute, 0, http.StatusGone, false, true},
 	} {
 		// Pebble pools flush tasks with channels across databases. A task
 		// created on a synctest clock can be reused by a real-time writer
@@ -479,6 +484,30 @@ func TestFollowTemporaryOutage(t *testing.T) {
 					t.Fatal(err)
 				}
 				store = reopened
+			}
+			if tc.optional {
+				// Damage only the shorter H1 Batch. Its tail is installed,
+				// while the intact H1-H2 alternative still awaits H2.
+				short, err := store.Collect(ctx, parent, da.SettlementTarget{Instance: common.Hash{6}}, schedule,
+					da.CollectionPolicy{Through: 1, MaxWait: time.Minute}, pairRecord)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := store.Close(); err != nil {
+					t.Fatal(err)
+				}
+				db, err := pebble.New(path, 16, 16, "", false)
+				if err != nil {
+					t.Fatal(err)
+				}
+				blob := binary.BigEndian.AppendUint32(append([]byte{'b'}, short.ID[:]...), 0)
+				if err := errors.Join(db.Delete(blob), db.Close()); err != nil {
+					t.Fatal(err)
+				}
+				store, err = da.OpenArchive(path, false)
+				if err != nil {
+					t.Fatal(err)
+				}
 			}
 			signatures, err := store.PreparedInput(original.ID, 2, da.SignatureInput)
 			if err != nil {
@@ -501,13 +530,19 @@ func TestFollowTemporaryOutage(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			var signedReads, missing atomic.Int32
+			var signedReads, missing, caughtUp atomic.Int32
+			var paused, waitForRead atomic.Bool
 			handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.URL.Path != "/committed/2" {
+				header := r.URL.Query().Get("form") == "header"
+				repair := tc.optional && r.URL.Path == "/committed/1" && !header
+				if r.URL.Path != "/committed/2" && !repair {
 					source.Config.Handler.ServeHTTP(w, r)
 					return
 				}
-				if r.URL.Query().Get("form") != "header" {
+				if !header {
+					if tc.optional && r.URL.Path != "/committed/1" {
+						t.Error("requested another signature after optional repair", r.URL.Path)
+					}
 					// Wait for a background 404 and a signed poll inside
 					// the last window of the persisted H1 deadline.
 					if tc.lastWindow > 0 {
@@ -525,28 +560,30 @@ func TestFollowTemporaryOutage(t *testing.T) {
 					w.WriteHeader(tc.status)
 					return
 				}
-				if signedReads.Load() == 0 {
+				if signedReads.Load() == 0 || paused.Load() || waitForRead.Swap(false) {
 					missing.Add(1)
 					http.NotFound(w, r)
 					return
 				}
+				caughtUp.Add(1)
 				_ = json.NewEncoder(w).Encode(struct {
 					Head            protocol.Head
 					ResultHeader    *protocol.ResultHeader
 					ExecutionHeader *types.Header
 				}{w3.Parent, &second.Header, w3.EL.Headers[0]})
 			})
-			src := commitSource{schedule: schedule}
+			var url string
 			if tc.lastWindow > 0 {
 				prior := http.DefaultClient
 				http.DefaultClient = &http.Client{Transport: committedTransport{handler}}
 				defer func() { http.DefaultClient = prior }()
-				src.url = "http://committed.test"
+				url = "http://committed.test"
 			} else {
 				headers := httptest.NewServer(handler)
 				defer headers.Close()
-				src.url = headers.URL
+				url = headers.URL
 			}
+			src := newLiveSource(url, schedule, nil)
 			other := da.SettlementTarget{Instance: common.Hash{5}}
 			duration := tc.duration
 			var saved, checked time.Time
@@ -576,12 +613,47 @@ func TestFollowTemporaryOutage(t *testing.T) {
 			}
 			check, cancel := context.WithTimeout(ctx, tc.duration+probeTimeout)
 			defer cancel()
+			if tc.optional && tc.status == http.StatusGone {
+				// With a full queue, Collect yields to the outer loop before
+				// next can wait on H2. Only the Header may be polled again.
+				live := preparedapi.NewLive(store)
+				start := preparedapi.Start(rec.Open.NetworkInstanceID, target, preparedapi.Project(common.Hash{}, parent))
+				ref := preparedapi.Reference(original)
+				if err := live.Extend(start, []preparedapi.Ref{ref}, time.Now().Add(time.Minute)); err != nil {
+					t.Fatal(err)
+				}
+				src.capacity = &Capacity{MaxPendingBatches: 1, live: live, dir: path}
+				paused.Store(true)
+				for range 2 {
+					prev := missing.Load()
+					if err := collectWhileCurrent(check, store, src, duration, parent, other, parent, route); err != nil {
+						t.Fatal(err)
+					}
+					if !live.Health().BacklogPaused || missing.Load() <= prev || signedReads.Load() != 1 {
+						t.Fatalf("paused collection probed H2 %d times and requested retired H1 %d times", missing.Load(), signedReads.Load())
+					}
+				}
+				start.Version, _ = live.Resume(start)
+				start.After = ref.End
+				live.Progress(start)
+				// Keep the first probe after admission at 404 too. The
+				// ordinary read must honor the optional repair's 410.
+				waitForRead.Store(true)
+				paused.Store(false)
+			}
 			if err := collectWhileCurrent(check, store, src, duration, parent, other, parent, route); err != nil {
 				t.Fatal(err)
 			}
 			deadline, base, err := store.SealExpiredCollection(ctx, schedule)
-			if err != nil || deadline.IsZero() || base != parent || missing.Load() == 0 || signedReads.Load() != 1 {
-				t.Fatalf("missed H2 before H1 sealed: deadline=%v missing headers=%d unavailable signatures=%d err=%v", deadline, missing.Load(), signedReads.Load(), err)
+			if err != nil || missing.Load() == 0 || signedReads.Load() != 1 || caughtUp.Load() == 0 {
+				t.Fatalf("H2 probes before/after catch-up %d/%d, signed requests %d: %v", missing.Load(), caughtUp.Load(), signedReads.Load(), err)
+			}
+			if tc.optional && tc.status == http.StatusGone {
+				if !deadline.IsZero() {
+					t.Fatal("retired H1 started a new deadline")
+				}
+			} else if deadline.IsZero() || base != parent {
+				t.Fatal("sealed or displaced the durable H1 prefix before reuse", deadline, base)
 			}
 			if tc.status == blocked && (!checked.Equal(deadline) || !saved.IsZero() && !saved.Equal(deadline)) {
 				t.Fatal("parent probe did not use the durable deadline", saved, checked, deadline)

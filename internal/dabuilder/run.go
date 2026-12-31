@@ -28,6 +28,16 @@ type commitSource struct {
 	capacity *Capacity
 	url      string
 	schedule protocol.Schedule
+
+	// Only the collector requests signatures. A 410 survives admission
+	// pauses and parent refreshes until the Builder passes that height.
+	retired map[uint64]error
+}
+
+// Each live Builder keeps its own view of the node's retired inputs
+// across successive collections. A one-shot read needs no shared state.
+func newLiveSource(url string, schedule protocol.Schedule, capacity *Capacity) commitSource {
+	return commitSource{url: url, schedule: schedule, capacity: capacity, retired: make(map[uint64]error)}
 }
 
 func (s commitSource) read(ctx context.Context, height uint64) (protocol.Head, []byte, error) {
@@ -113,7 +123,9 @@ func (s commitSource) verifyGenesis(ctx context.Context, img *genesis.Image) err
 // watcher can also check it while a signed read is blocked.
 type collectionSource struct {
 	commitSource
-	missing atomic.Uint64
+	missing   atomic.Uint64
+	deadlines chan time.Time
+	notified  time.Time
 }
 
 var errTailInstalled = errors.New("frozen tail installed")
@@ -121,7 +133,7 @@ var errTailInstalled = errors.New("frozen tail installed")
 const readRetryInterval = time.Second
 
 func (s commitSource) collection() *collectionSource {
-	return &collectionSource{commitSource: s}
+	return &collectionSource{commitSource: s, deadlines: make(chan time.Time, 1)}
 }
 
 func (s *collectionSource) probe(ctx context.Context, height uint64) (protocol.Head, error) {
@@ -162,31 +174,58 @@ func (s *collectionSource) checkTail(ctx context.Context) error {
 	return err
 }
 
-func (s *collectionSource) next(ctx context.Context, height uint64) ([]byte, error) {
-	// Once retired, only retry the pending header. Without a frozen
-	// candidate this height needs a signed source from an Archive.
-	retired := false
-	for {
-		probeTail := retired
-		if !retired && (s.capacity == nil || s.capacity.space()) {
-			_, raw, err := s.read(ctx, height)
-			switch {
-			case errors.Is(err, prepared.ErrHistoryGone):
-				if s.missing.Load() == 0 {
-					return nil, err
-				}
-				retired = true
-			case !prepared.TemporarilyUnavailable(err):
-				return raw, err
-			}
-			// Proof catch-up can turn a 404 into a 503 or 410 between
-			// parent polls. Check now, within the record's deadline.
-			probeTail = !errors.Is(err, prepared.ErrObjectNotFound)
+// The archive supplies the original durable deadline, including after
+// restart. Notify the watcher before either kind of signed read can block.
+func (s *collectionSource) signed(ctx context.Context, height uint64) ([]byte, error) {
+	if end, ok := ctx.Deadline(); ok && s.missing.Load() != 0 && !end.Equal(s.notified) {
+		select {
+		case s.deadlines <- end:
+			s.notified = end
+		case <-ctx.Done():
+			return nil, context.Cause(ctx)
 		}
-		if probeTail {
+	}
+	if err := s.retired[height]; err != nil {
+		return nil, err
+	}
+	if s.capacity != nil && !s.capacity.space() {
+		return nil, errCollectionPaused
+	}
+	_, raw, err := s.read(ctx, height)
+	if errors.Is(err, prepared.ErrHistoryGone) {
+		if s.retired == nil {
+			s.retired = make(map[uint64]error)
+		}
+		s.retired[height] = err
+	}
+	return raw, err
+}
+
+// A damaged alternative may be skipped without waiting for its signatures.
+func (s *collectionSource) optional(ctx context.Context, height uint64) ([]byte, error) {
+	raw, err := s.signed(ctx, height)
+	if errors.Is(err, errCollectionPaused) || prepared.TemporarilyUnavailable(err) || errors.Is(err, prepared.ErrHistoryGone) {
+		return nil, nil
+	}
+	return raw, err
+}
+
+func (s *collectionSource) next(ctx context.Context, height uint64) ([]byte, error) {
+	for {
+		raw, err := s.signed(ctx, height)
+		switch {
+		case errors.Is(err, errCollectionPaused), errors.Is(err, prepared.ErrObjectNotFound):
+			// Wait for space or a new commit.
+		case errors.Is(err, prepared.ErrHistoryGone) && s.missing.Load() == 0:
+			return nil, err
+		case errors.Is(err, prepared.ErrHistoryGone), prepared.TemporarilyUnavailable(err):
+			// A retired signature can only be replaced by a complete
+			// frozen candidate. Probe its Header within this deadline.
 			if err := s.checkTail(ctx); err != nil {
 				return nil, err
 			}
+		default:
+			return raw, err
 		}
 		select {
 		case <-ctx.Done():
@@ -265,7 +304,7 @@ func RunWorkers(parent context.Context, dir, source, node, route, addr, proverTo
 	if err != nil {
 		return err
 	}
-	src := commitSource{capacity: &limits, url: node, schedule: img.Schedule}
+	src := newLiveSource(node, img.Schedule, &limits)
 	a, err := da.OpenArchive(dir, false)
 	if err != nil {
 		return err
@@ -486,6 +525,11 @@ func collectWhileCurrent(ctx context.Context, a *da.Archive, src commitSource, d
 	collecting, stop := context.WithCancelCause(ctx)
 	changed := errors.New("settlement parent changed")
 	watched := make(chan struct{})
+	for height := range src.retired {
+		if height <= head.H {
+			delete(src.retired, height)
+		}
+	}
 	source := src.collection()
 	current := func(ctx context.Context) (da.SettlementTarget, protocol.Head, error) {
 		next, parent, err := routeHead(ctx)
@@ -494,35 +538,13 @@ func collectWhileCurrent(ctx context.Context, a *da.Archive, src commitSource, d
 		}
 		return next, parent, err
 	}
-	deadlines := make(chan time.Time, 1)
-	go watchParent(collecting, stop, watched, changed, target, accepted, current, deadlines)
-	// Only the archive knows when the first record became durable. Its read
-	// context carries that same deadline on restart, regardless of duration.
-	var notified time.Time
-	load := func(request context.Context, h uint64) ([]byte, error) {
-		if end, ok := request.Deadline(); ok && source.missing.Load() != 0 && !end.Equal(notified) {
-			select {
-			case deadlines <- end:
-				notified = end
-			case <-request.Done():
-				return nil, context.Cause(request)
-			}
-		}
-		return source.next(request, h)
-	}
+	go watchParent(collecting, stop, watched, changed, target, accepted, current, source.deadlines)
 	policy := da.CollectionPolicy{
 		Through: math.MaxUint64, MaxWait: duration, Compress: true,
 		InstalledHead: source.probe, WatchTail: source.missing.Store,
-		CheckCapacity: src.capacity.beforeRecord,
-		ReadInstalled: func(ctx context.Context, h uint64) ([]byte, error) {
-			_, raw, err := src.read(ctx, h)
-			if prepared.TemporarilyUnavailable(err) || errors.Is(err, prepared.ErrHistoryGone) {
-				return nil, nil
-			}
-			return raw, err
-		},
+		CheckCapacity: src.capacity.beforeRecord, ReadInstalled: source.optional,
 	}
-	_, err := a.Collect(collecting, head, target, src.schedule, policy, load)
+	_, err := a.Collect(collecting, head, target, src.schedule, policy, source.next)
 	stop(nil)
 	<-watched
 	if cause := context.Cause(collecting); !errors.Is(cause, context.Canceled) && (err == nil || errors.Is(err, context.Canceled) || errors.Is(err, cause)) {
