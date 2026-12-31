@@ -347,6 +347,10 @@ func (s *service) fetchEvidenceWitness(ctx context.Context, peers p2p.EvidenceSo
 		next, err := matchEvidenceBundle(ctx, view, b, &input.Record, parent)
 		if err == nil {
 			input.Source, input.Witness = b.Source, b.Witness
+		} else {
+			// The execution parent is unchanged. Carry authenticated L1
+			// observations across both direct and relayed retries.
+			parent = next
 		}
 		return next, err
 	}

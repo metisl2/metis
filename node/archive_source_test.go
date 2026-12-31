@@ -35,6 +35,43 @@ func TestArchiveSpanningConflict(t *testing.T) {
 	second := get("2.history")
 	parent := img.Anchor()
 	auth := img.SourceAuthority()
+	t.Run("cursor cannot extend coverage", func(t *testing.T) {
+		// These are consecutive openings on the same chain. A saved
+		// cursor has the right root for slot 40 but claims slot 32.
+		tip, err := first.Successor(auth, parent)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cursor := tip
+		cursor.BeaconSlot = 32
+		partial := &l1source.History{Evidence: first.Evidence}
+		end, incomplete := partial.Successor(auth, cursor)
+		later, err := second.Successor(auth, cursor)
+		if err != nil || end.Finality != tip.Finality || incomplete == nil {
+			t.Fatal("expected one authenticated tip and its true successor", incomplete, err)
+		}
+		for _, reverse := range []bool{false, true} {
+			var trail sourceTrail
+			var cause error
+			if reverse {
+				if err := trail.observe(cursor, later, &second, nil); err != nil {
+					t.Fatal(err)
+				}
+				cause = trail.compare(cursor, end, partial, incomplete)
+			} else {
+				if err := trail.observe(cursor, end, partial, incomplete); err != nil {
+					t.Fatal(err)
+				}
+				cause = trail.observe(cursor, later, &second, nil)
+			}
+			if !errors.Is(cause, l1source.ErrFinalityConflict) {
+				t.Fatal("expected a tentative cursor disagreement", cause)
+			}
+			if err := n.ConfirmRecoveryFailure(cause); err == nil || errors.Is(err, consensus.ErrSafetyHalt) || n.Halted() {
+				t.Fatal("cursor extended a verified interval across its own parent", reverse, err)
+			}
+		}
+	})
 	if err := n.StageHistory(&local); err != nil {
 		t.Fatal(err)
 	}
@@ -44,9 +81,24 @@ func TestArchiveSpanningConflict(t *testing.T) {
 	}
 	second.Beacon = append(append(second.Beacon, first.Evidence.Light.Data.Finalized.Beacon), first.Beacon...)
 	second.Execution = append(append(second.Execution, first.Evidence.Header), first.Execution...)
-	if _, err := second.Successor(auth, parent); err != nil {
-		t.Fatal(err)
-	}
+	t.Run("covering interval after detached tip", func(t *testing.T) {
+		isolated := installed(t, t.TempDir(), img)
+		defer func() { _ = isolated.Close() }()
+		partial := &l1source.History{Evidence: local.Evidence}
+		tip, incomplete := partial.Successor(auth, parent)
+		end, err := second.Successor(auth, parent)
+		if err != nil || incomplete == nil || tip.Finality != c.Finality {
+			t.Fatal("expected a signed tip and a complete covering interval", incomplete, err)
+		}
+		var trail sourceTrail
+		if err := trail.observe(parent, tip, partial, incomplete); err != nil {
+			t.Fatal(err)
+		}
+		cause := trail.observe(parent, end, &second, nil)
+		if err := isolated.ConfirmRecoveryFailure(cause); !errors.Is(err, consensus.ErrSafetyHalt) || !isolated.Halted() {
+			t.Fatal("lost contradiction with authenticated tip", err)
+		}
+	})
 	// Both descending ancestry lists omit the slot 40 endpoint.
 	b, el := first.Beacon[7], first.Execution[7]
 	p := l1source.Anchor{BeaconSlot: b.Slot, Finality: b.Hash(), Number: el.Number.Uint64(), Execution: el.Hash()}

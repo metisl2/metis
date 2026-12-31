@@ -29,7 +29,10 @@ node tools/run-go-tests.mjs ./node -race TestSignatureRangeAtomicRecovery \
 node tools/run-go-tests.mjs ./node -race TestOverlappingSignatureConflict \
   --require-subtest={native,proof,observer}
 node tools/run-go-tests.mjs ./node -race TestSnapshotCandidateConflict
+node tools/run-go-tests.mjs ./node -race TestArchiveSpanningConflict \
+  --require-subtest={cursor_cannot_extend_coverage,covering_interval_after_detached_tip}
 node tools/run-go-tests.mjs ./internal/noderun -race TestTentativeFinalityConflict \
+  --require-subtest={witness_retry,relay_retry,incomplete_ancestry} \
   --require-subtest={local_staged,local_rolling,resumed_publication,resumed_CL_candidate,untrusted_cursor} \
   --require-subtest={CL-only_candidate,earlier_published_endpoint,download,audit,rotation}
 node tools/run-go-tests.mjs ./internal/noderun -race TestDownloadBeyondLocalPublication \

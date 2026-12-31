@@ -22,6 +22,40 @@ type observedInterval struct {
 }
 type sourceTrail struct {
 	published, candidate *observedInterval
+	// An authenticated tip can arrive without usable ancestry. Keep only
+	// its evidence until a complete interval accounts for it.
+	unlinked *observedInterval
+}
+
+// observe runs before L2 admission. Only a complete interval can cover
+// older tips. A rejected L2 plan or Witness leaves these facts intact.
+func (t *sourceTrail) observe(parent, child l1source.Anchor, h *l1source.History, ancestry error) error {
+	if child.BeaconSlot <= parent.BeaconSlot {
+		return nil
+	}
+	complete := validInterval(parent, child, ancestry)
+	var pending *observedInterval
+	for p := t.unlinked; p != nil; p = p.prev {
+		order, err := child.CompareFinalized(p.child)
+		if err != nil || complete && order > 0 && !h.Contains(p.child) {
+			return &sourceContradiction{prior: p, parent: parent, incoming: h}
+		}
+		if !complete && order == 0 {
+			return nil
+		}
+		if complete && order < 0 {
+			keep := *p
+			keep.prev = pending
+			pending = &keep
+		}
+	}
+	if complete {
+		t.unlinked = pending
+		t.advance(parent, child, h, false)
+	} else if t.candidate == nil || t.candidate.child.BeaconSlot < child.BeaconSlot {
+		t.unlinked = &observedInterval{parent: parent, child: child, history: &l1source.History{Evidence: h.Evidence}, prev: t.unlinked}
+	}
+	return nil
 }
 
 func (t *sourceTrail) advance(parent, child l1source.Anchor, h *l1source.History, published bool) {
@@ -82,6 +116,13 @@ func (v *History) ResumeAfterSnapshot(prefix, installed ArchiveCursor) (ArchiveC
 	}
 	if c := prefix.sources.candidate; c != nil && c.child.BeaconSlot > installed.Published.BeaconSlot {
 		installed.sources.candidate = c
+	}
+	for p := prefix.sources.unlinked; p != nil; p = p.prev {
+		if p.child.BeaconSlot > installed.Published.BeaconSlot {
+			keep := *p
+			keep.prev = installed.sources.unlinked
+			installed.sources.unlinked = &keep
+		}
 	}
 	return installed, nil
 }
@@ -208,27 +249,61 @@ func (n *Node) confirmRecoveryFailure(cause error) error {
 func (n *Node) confirmHistoryPair(prior *observedInterval, parent l1source.Anchor, incoming *l1source.History) error {
 	auth := n.image.SourceAuthority()
 	end, err := prior.history.Successor(auth, prior.parent)
-	if !validInterval(prior.parent, end, err) || prior.child.BeaconSlot != 0 && end.Finality != prior.child.Finality {
+	if end.BeaconSlot == 0 || prior.child.BeaconSlot != 0 && end.Finality != prior.child.Finality {
 		return errors.New("unverified earlier History")
 	}
-	// A tentative UPDATE may have advanced inside the earlier interval.
-	// Use its parent only if the reverified interval authenticates that
-	// anchor. A saved cursor alone cannot establish ancestry or a halt.
-	if parent.BeaconSlot <= prior.parent.BeaconSlot || !prior.history.Contains(parent) {
+	// Only a complete prior interval can authenticate a temporary
+	// publication inside it. A detached tip still authenticates itself.
+	complete := validInterval(prior.parent, end, err)
+	interior := complete && parent.BeaconSlot > prior.parent.BeaconSlot && prior.history.Contains(parent)
+	if complete && !interior {
 		parent = prior.parent
 	}
-	child, err := incoming.Successor(auth, parent)
-	if prior.compare(parent, child, incoming, err) != nil {
-		return n.haltHistoryPair(prior, parent, incoming)
+	child, ancestry := incoming.Successor(auth, parent)
+	if child.BeaconSlot == 0 {
+		return errors.New("unverified incoming History")
 	}
-	// A later opening starting at the earlier tip can contradict it
-	// directly without providing a complete interval.
-	if child.BeaconSlot > end.BeaconSlot && !validInterval(parent, child, err) {
+	order, conflict := child.CompareFinalized(end)
+	switch {
+	case conflict != nil:
+		return n.haltHistoryPair(prior, parent, incoming)
+	case order < 0 && complete:
+		if n.intervalContradicts(prior.history, prior.parent, child, false) {
+			return n.haltHistoryPair(prior, parent, incoming)
+		}
+	case order > 0 && validInterval(parent, child, ancestry):
+		if n.intervalContradicts(incoming, parent, end, interior) {
+			return n.haltHistoryPair(prior, parent, incoming)
+		}
+	case order > 0:
+		// A later opening can contradict the earlier authenticated tip
+		// directly even when its supplied parent did not verify.
 		if _, check := incoming.Successor(auth, end); errors.Is(check, l1source.ErrFinalityConflict) {
 			return n.haltHistoryPair(prior, end, incoming)
 		}
 	}
 	return nil
+}
+
+// The ancestry omits its starting parent. A cursor can supply the right
+// root with a wrong slot. Only a known parent proves coverage of skipped
+// slots below the oldest supplied Beacon header.
+func (n *Node) intervalContradicts(h *l1source.History, parent, tip l1source.Anchor, interior bool) bool {
+	if tip.BeaconSlot <= parent.BeaconSlot {
+		return false
+	}
+	if covered, err := h.CheckCoveredEndpoint(tip); covered {
+		return errors.Is(err, l1source.ErrFinalityConflict)
+	}
+	if interior {
+		return true
+	}
+	for _, known := range []l1source.Anchor{n.source.parent, n.image.Anchor()} {
+		if order, err := parent.CompareFinalized(known); err == nil && order == 0 {
+			return true
+		}
+	}
+	return false
 }
 
 func (n *Node) haltHistoryPair(prior *observedInterval, parent l1source.Anchor, incoming *l1source.History) error {

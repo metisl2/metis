@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -172,6 +173,84 @@ func TestTentativeFinalityConflict(t *testing.T) {
 	native, err := jsonfile.Read[l1source.History](filepath.Join(history, "1.history.json"))
 	if err != nil {
 		t.Fatal(err)
+	}
+	for _, path := range []string{"witness retry", "relay retry", "incomplete ancestry"} {
+		t.Run(path, func(t *testing.T) {
+			// Both Archives serve the same L2 record. The first supplies an
+			// authenticated sibling that cannot open its publication plan.
+			sibling := foreign
+			if path == "incomplete ancestry" {
+				var partial l1source.History
+				if err := json.Unmarshal(foreign, &partial); err != nil {
+					t.Fatal(err)
+				}
+				partial.Beacon = nil
+				sibling, err = json.Marshal(partial)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			other := serviceAtGenesis(t, src, HistoryArchive)
+			var calls [2]atomic.Int32
+			for i, archive := range []*service{other, remote} {
+				archive.host.ServeHistory(func(h uint64) (storage.ReplayBundle, error) {
+					calls[i].Add(1)
+					b, err := remote.node.ExportBundle(h)
+					if i == 0 {
+						b.Source = sibling
+					}
+					return b, err
+				})
+			}
+			s := serviceAtGenesis(t, src, "")
+			cur := s.node.GenesisArchiveCursor()
+			route := reserveValidatorRoute(t, s, fixture)
+			var peers p2p.EvidenceSources
+			client := s
+			if path == "relay retry" {
+				client = serviceAtGenesis(t, src, "")
+				gateway := client.host
+				if err := s.host.Connect(ctx, peer.AddrInfo{ID: gateway.ID(), Addrs: gateway.Addrs()}); err != nil {
+					t.Fatal(err)
+				}
+				gateway.ServeArchiveWitnessRelay(ctx, func(uint64) []peer.ID {
+					return []peer.ID{other.host.ID(), remote.host.ID()}
+				}, func(context.Context, peer.ID) error { return nil })
+				peers.Relays = []peer.ID{gateway.ID()}
+			}
+			for _, archive := range []*service{other, remote} {
+				id := archive.host.ID()
+				if err := client.host.Connect(ctx, peer.AddrInfo{ID: id, Addrs: archive.host.Addrs()}); err != nil {
+					t.Fatal(err)
+				}
+				if client == s {
+					peers.Witnesses = append(peers.Witnesses, id)
+				}
+			}
+			record, err := remote.node.Records().InstalledReplay(1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			next, err := s.fetchEvidenceWitness(ctx, peers, s.node.History(), cur, &node.EvidenceHeight{Record: record})
+			if calls[0].Load() == 0 || calls[1].Load() == 0 || next.Head != cur.Head || !errors.Is(err, l1source.ErrFinalityConflict) {
+				t.Fatalf("Archive calls %d/%d, next H%d, error %v", calls[0].Load(), calls[1].Load(), next.Head.H, err)
+			}
+			raw := restartAfterHalt(t, s, cur.Head, route, s.confirmArchiveFailure(err))
+			var pair struct{ Prior, Incoming l1source.History }
+			if err := json.Unmarshal(raw, &pair); err != nil {
+				t.Fatal(err)
+			}
+			auth := s.image.SourceAuthority()
+			first, err := l1source.Authenticate(auth, pair.Prior.Evidence)
+			if err != nil {
+				t.Fatal(err)
+			}
+			second, err := pair.Incoming.Successor(auth, cur.Published)
+			if err != nil || first.BeaconSlot != second.BeaconSlot || first.Finality == second.Finality ||
+				second.Finality != native.Evidence.Light.Data.Finalized.Beacon.Hash() {
+				t.Fatal("lost authenticated sibling on retry", err)
+			}
+		})
 	}
 	for _, kind := range []string{"staged", "rolling"} {
 		t.Run("local "+kind, func(t *testing.T) {

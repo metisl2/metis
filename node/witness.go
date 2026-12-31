@@ -98,7 +98,8 @@ func (n *History) replayWitness(ctx context.Context, r *protocol.Record, encoded
 }
 
 // ArchiveCursor retains the authenticated inputs needed by the next stateless
-// replay. It is advanced only after validating the original signed record.
+// replay. A failed attempt returns the same execution position with any
+// authenticated L1 observations retained for the next source.
 type ArchiveCursor struct {
 	sources           sourceTrail
 	Head              protocol.Head
@@ -168,6 +169,9 @@ func (n *History) advanceArchiveCursor(cur ArchiveCursor, plan common.Hash, b st
 			if conflict := n.checkArchiveObservation(cur.Published, anchor, opening, err); conflict != nil {
 				return cur, nil, conflict
 			}
+			if conflict := cur.sources.observe(cur.Published, anchor, opening, err); conflict != nil {
+				return cur, nil, conflict
+			}
 		}
 		if err != nil {
 			return cur, nil, err
@@ -188,10 +192,10 @@ func (n *History) advanceArchiveCursor(cur ArchiveCursor, plan common.Hash, b st
 	if err != nil {
 		return cur, nil, err
 	}
-	if next.Head.H > n.head.H || next.Head.H <= n.Records().HistoryBaseHeight() {
-		cur.sources.advance(cur.Published, anchor, opening, next.Head.E != cur.Head.E)
-	}
 	if next.Head.E != cur.Head.E {
+		if next.Head.H > n.head.H || next.Head.H <= n.Records().HistoryBaseHeight() {
+			cur.sources.advance(cur.Published, anchor, opening, true)
+		}
 		cur.Published, cur.Applied, cur.OriginStorageRoot = anchor, parentRoot, next.OriginStorageRoot
 	}
 	cur.Head = next.Head
