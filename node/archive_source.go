@@ -119,7 +119,7 @@ func (n *Node) confirmRecoveryFailure(cause error) error {
 	incoming := conflict.incoming
 	if prior := conflict.prior; prior != nil {
 		end, err := prior.history.Successor(auth, prior.parent)
-		if err != nil || end.Finality != prior.child.Finality {
+		if !validInterval(prior.parent, end, err) || prior.child.BeaconSlot != 0 && end.Finality != prior.child.Finality {
 			return errors.New("unverified earlier History")
 		}
 		child, err := incoming.Successor(auth, prior.parent)
@@ -152,11 +152,55 @@ func (n *Node) haltHistoryPair(prior, incoming *l1source.History) error {
 	return n.haltOnConflict(raw)
 }
 
-// A delayed endpoint can contradict an intermediate published interval.
-func (v *History) checkArchiveObservation(child l1source.Anchor, h *l1source.History) error {
+// Successor also checks ancestry for a Beacon advance at the same EL
+// block. This is evidence even though it cannot advance publication.
+func validInterval(parent, child l1source.Anchor, err error) bool {
+	return child.BeaconSlot > parent.BeaconSlot && (err == nil || errors.Is(err, l1source.ErrNotSuccessor))
+}
+
+// Check before admission of the L2 input. Otherwise a retry could conceal a
+// contradiction with an observation that has yet to enter the published chain.
+func (v *History) checkArchiveObservation(root common.Hash, parent, child l1source.Anchor, h *l1source.History, ancestry error) error {
 	if child.BeaconSlot == 0 {
 		return nil
 	}
+	if child.BeaconSlot > parent.BeaconSlot && root == v.sourceStatus.Published {
+		check := func(known *l1source.History) error {
+			var err error
+			if validInterval(parent, child, ancestry) {
+				_, err = h.CompareInterval(known)
+			} else {
+				_, err = known.CheckEndpoint(child)
+			}
+			if errors.Is(err, l1source.ErrFinalityConflict) {
+				return &sourceContradiction{&observedInterval{parent: parent, history: known}, h}
+			}
+			return err
+		}
+		latest, ok, err := storage.LatestObservedSource(v.cl, root)
+		if err != nil {
+			return err
+		}
+		if ok {
+			prior, err := readSourceHistory(v.cl, parent, root, latest)
+			if err != nil {
+				return err
+			}
+			if err := check(&prior); err != nil {
+				return err
+			}
+		}
+		rolling, err := v.collection.LatestWitness(root)
+		if err != nil || rolling == nil {
+			return err
+		}
+		return check(rolling)
+	}
+	return v.checkPublishedObservation(child, h)
+}
+
+// A delayed endpoint can contradict an intermediate published interval.
+func (v *History) checkPublishedObservation(child l1source.Anchor, h *l1source.History) error {
 	raw, err := storage.PublishedSource(v.cl, child.BeaconSlot)
 	if errors.Is(err, storage.ErrPublishedSourceMissing) {
 		return nil

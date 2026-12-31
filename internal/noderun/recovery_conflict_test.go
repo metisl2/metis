@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/ethereum/go-ethereum/ethdb/pebble"
 	"github.com/libp2p/go-libp2p/core/peer"
@@ -164,6 +165,34 @@ func TestTentativeFinalityConflict(t *testing.T) {
 	native, err := jsonfile.Read[l1source.History](filepath.Join(history, "1.history.json"))
 	if err != nil {
 		t.Fatal(err)
+	}
+	for _, kind := range []string{"staged", "rolling"} {
+		t.Run("local "+kind, func(t *testing.T) {
+			s := serviceAtGenesis(t, src, "")
+			b, err := remote.node.ExportBundle(1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r, err := protocol.DecodeRecord(b.Record)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cur := s.node.GenesisArchiveCursor()
+			if kind == "staged" {
+				err = s.node.StageHistory(&native)
+			} else {
+				err = s.node.OpenL1Archive(0).OfferWitness(cur.Published, b.Source, s.image.AnchorRoot, time.Now())
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			b.Source = foreign
+			_, _, err = s.node.History().AdvanceArchiveCursor(ctx, cur, r, b)
+			if !errors.Is(err, l1source.ErrFinalityConflict) {
+				t.Fatal("discarded an authenticated contradiction during download", err)
+			}
+			restartAfterHalt(t, s, cur.Head, "", s.confirmArchiveFailure(err))
+		})
 	}
 	// A bad saved cursor can disagree with a genuine opening. The live
 	// authority has no such contradiction.

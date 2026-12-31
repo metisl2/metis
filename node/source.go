@@ -224,7 +224,12 @@ func (n *workingState) sourceHistory(root common.Hash) (l1source.History, error)
 			return h, err
 		}
 	}
-	data, carried, err := storage.ReadSourceHistory(n.cl, n.source.parentRoot, root)
+	return readSourceHistory(n.cl, n.source.parent, n.source.parentRoot, root)
+}
+
+func readSourceHistory(cl ethdb.KeyValueReader, parent l1source.Anchor, root, child common.Hash) (l1source.History, error) {
+	var h l1source.History
+	data, carried, err := storage.ReadSourceHistory(cl, root, child)
 	if err != nil {
 		return h, err
 	}
@@ -232,7 +237,7 @@ func (n *workingState) sourceHistory(root common.Hash) (l1source.History, error)
 		return h, err
 	}
 	if carried {
-		h = h.TrimAncestry(n.source.parent)
+		h = h.TrimAncestry(parent)
 	}
 	return h, nil
 }
@@ -433,13 +438,13 @@ func (n *Node) SourceStatus() SourceStatus {
 // OpenL1Archive attaches the rolling source namespace to the existing CL handle.
 func (n *Node) OpenL1Archive(maturity time.Duration) *l1source.Archive {
 	n.l1AnchorMaturity = maturity
-	n.l1Archive = l1source.NewArchive(n.cl, n.image.SourceAuthority())
+	n.l1Archive = n.collection
 	return n.l1Archive
 }
 
 // L1CollectionArchive opens the source namespace without attaching signing duties.
 func (n *Node) L1CollectionArchive() *l1source.Archive {
-	return l1source.NewArchive(n.cl, n.image.SourceAuthority())
+	return n.collection
 }
 
 func (n *Node) PublishedL1Anchor() (l1source.Anchor, common.Hash) {

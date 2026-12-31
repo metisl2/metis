@@ -51,6 +51,7 @@ type installedState struct {
 
 type installedBackend struct {
 	coordinator  *Coordinator
+	collection   *l1source.Archive
 	image        *genesis.Image
 	config       *params.ChainConfig
 	cl           *pebble.Database
@@ -376,6 +377,7 @@ func (c *Coordinator) loadNodeState(ctx context.Context, image *genesis.Image, c
 	frozen := image.FrozenExecution()
 	backend := &installedBackend{
 		coordinator: c,
+		collection:  l1source.NewArchive(cl, image.SourceAuthority()),
 		cl:          cl, el: el, stateDB: stateDB, trie: trieDB, stateDir: stateDir, image: image, config: image.RuntimeChainConfig(), outboxDomain: frozen.OutboxDomain,
 	}
 	n := &Node{
