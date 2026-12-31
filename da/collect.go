@@ -486,14 +486,38 @@ func (b *batchStream) atSoftTarget() bool {
 	return blobs >= targetBatchBlobs && (tail == 0 || tail >= BlobCapacity-maxTailWasteBytes)
 }
 
+// A read or its preflight can outlast the remaining budget. A clean stop
+// seals the existing prefix. Neither capacity nor time limits apply when
+// replaying records that already belong to it.
+func (active *collection) canAdmit(ctx context.Context, policy CollectionPolicy) (bool, error) {
+	if active.expired() {
+		return false, nil
+	}
+	if policy.CheckCapacity == nil {
+		return true, nil
+	}
+	first := active.First.IsZero()
+	check := ctx
+	if !first {
+		var cancel context.CancelFunc
+		check, cancel = context.WithDeadline(ctx, active.Deadline)
+		defer cancel()
+	}
+	err := policy.CheckCapacity(check, first)
+	if cause := context.Cause(ctx); cause != nil {
+		return false, cause
+	}
+	if active.expired() && (err == nil || errors.Is(err, context.DeadlineExceeded)) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
 func (batch *batchStream) collect(ctx context.Context, a *Archive, active *collection, schedule protocol.Schedule, policy CollectionPolicy, load func(context.Context, uint64) ([]byte, error)) error {
 	for h := active.Parent.H + 1; ; h++ {
 		recorded := h <= active.End
 		raw, err := active.read(ctx, a, h, load)
-		if raw == nil && err == nil {
-			break
-		}
-		if err != nil {
+		if err != nil || raw == nil {
 			return err
 		}
 		encoded, err := batch.admit(h, raw, schedule, recorded)
@@ -501,36 +525,19 @@ func (batch *batchStream) collect(ctx context.Context, a *Archive, active *colle
 			return err
 		}
 		if encoded == nil {
-			if recorded {
+			switch {
+			case recorded:
 				return errors.New("durable collection conflicts with current schedule or capacity")
-			}
-			if len(batch.steps) == 0 {
+			case len(batch.steps) == 0:
 				return errors.New("first replay record exceeds batch capacity")
+			default:
+				return nil
 			}
-			break
 		}
-		// Preflight may outlast the read deadline. Check before appending
-		// to the encoder, but always replay the entire durable prefix.
 		if !recorded {
-			if active.expired() {
-				break
-			}
-			if policy.CheckCapacity != nil {
-				check, cancel := ctx, func() {}
-				if !active.First.IsZero() {
-					check, cancel = context.WithDeadline(ctx, active.Deadline)
-				}
-				err = policy.CheckCapacity(check, active.First.IsZero())
-				cancel()
-				if ctx.Err() != nil {
-					return context.Cause(ctx)
-				}
-				if active.expired() && (err == nil || errors.Is(err, context.DeadlineExceeded)) {
-					break
-				}
-				if err != nil {
-					return err
-				}
+			ready, err := active.canAdmit(ctx, policy)
+			if err != nil || !ready {
+				return err
 			}
 		}
 		full, err := batch.commit(encoded, active.Compress)

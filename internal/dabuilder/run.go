@@ -205,6 +205,31 @@ type Capacity struct {
 	live              *prepared.Live
 }
 
+var errCollectionPaused = errors.New("collection paused")
+
+// A pending HTTP response reserves no capacity. A new Batch can wait
+// outside the writer lock. For an active Batch, wait only for disk space
+// and keep the fetched record out of the encoder until it is admitted.
+func (c *Capacity) beforeRecord(ctx context.Context, first bool) error {
+	if c == nil {
+		return context.Cause(ctx)
+	}
+	if first {
+		if !c.canStart() {
+			return errCollectionPaused
+		}
+		return context.Cause(ctx)
+	}
+	for !c.space() {
+		select {
+		case <-ctx.Done():
+			return context.Cause(ctx)
+		case <-time.After(readRetryInterval):
+		}
+	}
+	return context.Cause(ctx)
+}
+
 func (c *Capacity) canStart() bool {
 	return c.space() && (c.MaxPendingBatches == 0 || c.live.Pending() < c.MaxPendingBatches)
 }
@@ -488,6 +513,7 @@ func collectWhileCurrent(ctx context.Context, a *da.Archive, src commitSource, d
 	policy := da.CollectionPolicy{
 		Through: math.MaxUint64, MaxWait: duration, Compress: true,
 		InstalledHead: source.probe, WatchTail: source.missing.Store,
+		CheckCapacity: src.capacity.beforeRecord,
 		ReadInstalled: func(ctx context.Context, h uint64) ([]byte, error) {
 			_, raw, err := src.read(ctx, h)
 			if prepared.TemporarilyUnavailable(err) || errors.Is(err, prepared.ErrHistoryGone) {
@@ -496,37 +522,13 @@ func collectWhileCurrent(ctx context.Context, a *da.Archive, src commitSource, d
 			return raw, err
 		},
 	}
-	// A pending HTTP response reserves no capacity. Backlog admission
-	// applies to a new Batch, disk admission to every new record.
-	paused := errors.New("collection paused")
-	policy.CheckCapacity = func(request context.Context, first bool) error {
-		if src.capacity == nil {
-			return context.Cause(request)
-		}
-		if first {
-			if !src.capacity.canStart() {
-				return paused
-			}
-		} else {
-			// Backlog cannot displace an existing collection. Keep the
-			// fetched record out of the encoder until space is available.
-			for !src.capacity.space() {
-				select {
-				case <-request.Done():
-					return context.Cause(request)
-				case <-time.After(readRetryInterval):
-				}
-			}
-		}
-		return context.Cause(request)
-	}
 	_, err := a.Collect(collecting, head, target, src.schedule, policy, load)
 	stop(nil)
 	<-watched
 	if cause := context.Cause(collecting); !errors.Is(cause, context.Canceled) && (err == nil || errors.Is(err, context.Canceled) || errors.Is(err, cause)) {
 		err = cause
 	}
-	if errors.Is(err, paused) {
+	if errors.Is(err, errCollectionPaused) {
 		// Wait outside the archive writer lock and refresh the settlement
 		// cursor before checking for a newly reusable task.
 		select {

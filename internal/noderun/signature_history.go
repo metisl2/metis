@@ -158,13 +158,36 @@ func (row *stagedHeight) size() int {
 	return n
 }
 
+// A standalone signature proof has one staging budget. The authenticated
+// manifest list instead bounds the expanded records of each Batch, even
+// when an installed prefix lets the download skip entire Batches.
+type evidenceBudget struct {
+	remaining da.SettledManifests
+	used      int
+}
+
+func (b *evidenceBudget) admit(h uint64, row *stagedHeight) error {
+	if b.remaining == nil {
+		b.used += row.size()
+		if b.used > maxSignatureStageBytes {
+			return errors.New("history range exceeds staging budget")
+		}
+		return nil
+	}
+	for h > b.remaining.First().EndHeight {
+		b.remaining = b.remaining[1:]
+		b.used = 0
+	}
+	b.used += len(row.Record)
+	if b.used > da.MaxBatchBytes {
+		return errors.New("finalized replay inputs exceed expanded Batch budget")
+	}
+	return nil
+}
+
 func (s *service) stageEvidenceSuffix(ctx context.Context, from peer.ID, parent protocol.Head, start, end uint64, m da.SettledManifests, file *os.File) error {
 	peers := s.host.EvidenceSources(from)
-	// Keep one height in memory. A single authenticated settlement can
-	// contain 64 expanded Batches and many more than 1024 heights. The old
-	// admission budget still applies to standalone signature proof downloads.
-	var used, expanded int
-	var batch int
+	budget := evidenceBudget{remaining: m}
 	s.mu.Lock()
 	view, installed := s.node.History(), s.node.CurrentArchiveCursor()
 	s.mu.Unlock()
@@ -204,20 +227,8 @@ func (s *service) stageEvidenceSuffix(ctx context.Context, from peer.ID, parent 
 			return err
 		}
 		row := stagedHeight{raw, input.Source, input.Witness, input.Keys}
-		if m == nil {
-			used += row.size()
-			if used > maxSignatureStageBytes {
-				return errors.New("history range exceeds staging budget")
-			}
-		} else {
-			for h > m[batch].EndHeight {
-				batch++
-				expanded = 0
-			}
-			expanded += len(raw)
-			if expanded > da.MaxBatchBytes {
-				return errors.New("finalized replay inputs exceed expanded Batch budget")
-			}
+		if err := budget.admit(h, &row); err != nil {
+			return err
 		}
 		if err := row.stage(file, &cursor, h > base && cursor.Published.BeaconSlot > parentSlot); err != nil {
 			return err
