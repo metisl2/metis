@@ -74,7 +74,7 @@ type collection struct {
 	Deadline time.Time
 	End      uint64
 	Compress bool
-	// Set only when sealing locally without a fresh source probe.
+	// Preserve a prior selection until its installed tail can be checked.
 	keepSelection bool
 }
 
@@ -111,7 +111,7 @@ func (a *Archive) Collect(ctx context.Context, parent protocol.Head, target Sett
 	if selected {
 		preferred = &current
 	}
-	choice, err := a.chooseFrozen(ctx, active, schedule, policy, load, preferred)
+	choice, err := a.chooseFrozen(ctx, &active, schedule, policy, load, preferred)
 	if err != nil {
 		return Prepared{}, err
 	}
@@ -124,11 +124,19 @@ func (a *Archive) Collect(ctx context.Context, parent protocol.Head, target Sett
 		}
 		active = collection{Parent: parent, Target: target, End: parent.H, Compress: policy.Compress}
 		if !reuseCurrent {
-			choice, err = a.chooseFrozen(ctx, active, schedule, policy, load, preferred)
+			choice, err = a.chooseFrozen(ctx, &active, schedule, policy, load, preferred)
 			if err != nil {
 				return Prepared{}, err
 			}
 		}
+	}
+	if active.keepSelection {
+		if choice == nil || !active.First.IsZero() {
+			if _, err := a.collectActive(ctx, active, schedule, policy, load); err != nil {
+				return Prepared{}, err
+			}
+		}
+		return Prepared{}, ErrSelectedTailPending
 	}
 	if choice == nil || active.expired() {
 		return a.collectActive(ctx, active, schedule, policy, load)

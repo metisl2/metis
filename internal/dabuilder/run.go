@@ -528,7 +528,7 @@ func collectWhileCurrent(ctx context.Context, a *da.Archive, src commitSource, d
 	if cause := context.Cause(collecting); !errors.Is(cause, context.Canceled) && (err == nil || errors.Is(err, context.Canceled) || errors.Is(err, cause)) {
 		err = cause
 	}
-	if errors.Is(err, errCollectionPaused) {
+	if errors.Is(err, errCollectionPaused) || errors.Is(err, da.ErrSelectedTailPending) {
 		// Wait outside the archive writer lock and refresh the settlement
 		// cursor before checking for a newly reusable task.
 		select {

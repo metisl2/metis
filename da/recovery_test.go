@@ -3264,3 +3264,69 @@ func TestWatchBeforeOptionalRepair(t *testing.T) {
 		t.Fatal("lost complete task", err)
 	}
 }
+
+func TestFutureSelectedTailKeepsCoverage(t *testing.T) {
+	raw, heads := mixedRecords(t)
+	for _, mode := range []string{"existing short task", "local deadline"} {
+		t.Run(mode, func(t *testing.T) {
+			check := func(err error) {
+				t.Helper()
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			ctx := t.Context()
+			dir := t.TempDir()
+			a, err := OpenArchive(dir, false)
+			check(err)
+			defer func() { _ = a.Close() }()
+			load := func(_ context.Context, h uint64) ([]byte, error) { return raw[h], nil }
+			owner := SettlementTarget{Instance: common.Hash{1}}
+			policy := CollectionPolicy{Through: 2, MaxWait: time.Minute}
+			original, err := a.Collect(ctx, heads[0], owner, v1Schedule, policy, load)
+			check(err)
+			if mode == "existing short task" {
+				short := policy
+				short.Through = 1
+				_, err := a.Collect(ctx, heads[0], SettlementTarget{Instance: common.Hash{2}}, v1Schedule, short, load)
+				check(err)
+			}
+			policy.InstalledHead = func(_ context.Context, h uint64) (protocol.Head, error) {
+				if h == 2 {
+					return protocol.Head{}, nil
+				}
+				return heads[h], nil
+			}
+			policy.MaxWait = time.Nanosecond
+			_, err = a.Collect(ctx, heads[0], owner, v1Schedule, policy, func(ctx context.Context, h uint64) ([]byte, error) {
+				if mode == "existing short task" || h != 1 {
+					t.Fatalf("unexpected signed H%d", h)
+				}
+				return load(ctx, h)
+			})
+			if !errors.Is(err, ErrSelectedTailPending) {
+				t.Fatal("expected pending selection", err)
+			}
+			check(a.Close())
+			a, err = OpenArchive(dir, false)
+			check(err)
+			installed := func(h uint64) (protocol.Head, error) { return heads[h], nil }
+			end, err := a.CoveredHead(heads[0], owner, v1Schedule, installed)
+			check(err)
+			if end != heads[2] {
+				t.Errorf("temporary 404 shortened coverage to H%d", end.H)
+			}
+			page, err := a.List(0)
+			check(err)
+			if len(page.IDs) != 2 || page.IDs[0] != original.ID {
+				t.Fatal("missing custody after restart")
+			}
+			if mode == "local deadline" {
+				key := append(objectKey(inputOwnerPrefix, page.IDs[1]), owner.Key()...)
+				if ref, err := a.db.Get(key); err != nil || len(ref) != 0 {
+					t.Fatal("lost locally sealed prefix", err)
+				}
+			}
+		})
+	}
+}

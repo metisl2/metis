@@ -13,10 +13,14 @@ import (
 	"github.com/metisl2/metis/protocol"
 )
 
+// ErrSelectedTailPending means the target still owns a selection whose
+// installed tail is in the future. No replacement is ready for publication.
+var ErrSelectedTailPending = errors.New("selected batch awaits installed tail")
+
 var errPrefixMismatch = errors.New("candidate differs from durable collection")
 
 // Never let an optional repair change which task this target already owns.
-func (a *Archive) chooseFrozen(ctx context.Context, active collection, schedule protocol.Schedule, policy CollectionPolicy, load func(context.Context, uint64) ([]byte, error), current *Prepared) (*Prepared, error) {
+func (a *Archive) chooseFrozen(ctx context.Context, active *collection, schedule protocol.Schedule, policy CollectionPolicy, load func(context.Context, uint64) ([]byte, error), current *Prepared) (*Prepared, error) {
 	if active.expired() {
 		return nil, nil
 	}
@@ -36,7 +40,7 @@ func (a *Archive) chooseFrozen(ctx context.Context, active collection, schedule 
 	return choice, ctx.Err()
 }
 
-func (a *Archive) findFrozen(ctx context.Context, active collection, schedule protocol.Schedule, policy CollectionPolicy, load func(context.Context, uint64) ([]byte, error), current *Prepared) (*Prepared, error) {
+func (a *Archive) findFrozen(ctx context.Context, active *collection, schedule protocol.Schedule, policy CollectionPolicy, load func(context.Context, uint64) ([]byte, error), current *Prepared) (*Prepared, error) {
 	selected := current
 	if current != nil {
 		if err := a.checkWitnessOpen(current.ID); err != nil {
@@ -61,7 +65,7 @@ func (a *Archive) findFrozen(ctx context.Context, active collection, schedule pr
 	if current != nil && policy.WatchTail != nil && current.Manifest.EndHeight >= active.End && current.Manifest.EndHeight <= policy.Through {
 		pending = append(pending, *current)
 	}
-	alternative, err := a.alternative(ctx, active, schedule, policy, selected, &pending, &repairs)
+	alternative, err := a.alternative(ctx, *active, schedule, policy, selected, &pending, &repairs)
 	if err != nil {
 		return nil, err
 	}
@@ -69,7 +73,7 @@ func (a *Archive) findFrozen(ctx context.Context, active collection, schedule pr
 	// probe. Checking KZG and the pins may itself outlast upstream catch-up.
 	var watch uint64
 	if alternative == nil {
-		watch, err = a.nearestCompleteTail(ctx, active, schedule, pending)
+		watch, err = a.nearestCompleteTail(ctx, *active, schedule, pending)
 		if err != nil {
 			return nil, err
 		}
@@ -79,7 +83,7 @@ func (a *Archive) findFrozen(ctx context.Context, active collection, schedule pr
 		if watch != 0 {
 			policy.WatchTail(watch)
 		}
-		alternative, err = a.repairAlternative(ctx, active, schedule, policy.ReadInstalled, repairs)
+		alternative, err = a.repairAlternative(ctx, *active, schedule, policy.ReadInstalled, repairs)
 		if err != nil {
 			return nil, err
 		}
@@ -92,6 +96,9 @@ func (a *Archive) findFrozen(ctx context.Context, active collection, schedule pr
 		if ok {
 			return current, nil
 		}
+		// A future tail is not proof of a different installed chain. A
+		// shorter freeze may acquire custody but cannot take this slot.
+		active.keepSelection = future
 		if !future && watch == current.Manifest.EndHeight {
 			policy.WatchTail(0)
 		}
