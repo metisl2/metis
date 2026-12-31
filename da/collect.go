@@ -30,6 +30,9 @@ type CollectionPolicy struct {
 	Through  uint64
 	MaxWait  time.Duration
 	Compress bool
+	// Recheck capacity after the opening and UPDATE reads, immediately
+	// before admission. Replaying the durable prefix needs no new space.
+	CheckCapacity func(ctx context.Context, first bool) error
 	// ReadInstalled probes a reusable batch tail without waiting for future records.
 	// A nil record with no error means the height is unavailable.
 	ReadInstalled func(context.Context, uint64) ([]byte, error)
@@ -285,7 +288,7 @@ func (active collection) expired() bool {
 func (active *collection) prepare(ctx context.Context, a *Archive, batch *batchStream, h uint64, raw []byte, schedule protocol.Schedule, policy CollectionPolicy) (*admission, error) {
 	recorded := h <= active.End
 	first := len(batch.steps) == 0
-	open := func() (common.Hash, error) {
+	open := func(network common.Hash) (common.Hash, error) {
 		if !recorded {
 			if policy.Opening == nil {
 				return common.Hash{}, errors.New("missing Published opening source")
@@ -296,7 +299,7 @@ func (active *collection) prepare(ctx context.Context, a *Archive, batch *batchS
 			}
 			active.Opening = opening
 		}
-		return active.Opening.ParentPublishedAnchorRoot, nil
+		return active.Opening.ParentPublishedAnchorRoot, active.Opening.Verify(network, active.Parent.ConsensusRoot)
 	}
 	encoded, err := batch.admit(h, raw, schedule, recorded, open, func(plan common.Hash) ([]byte, error) {
 		if recorded {
@@ -318,11 +321,6 @@ func (active *collection) prepare(ctx context.Context, a *Archive, batch *batchS
 			return nil, errors.New("first replay record exceeds batch capacity")
 		}
 		return nil, nil
-	}
-	if first {
-		if err := active.Opening.Verify(encoded.next.network, active.Parent.ConsensusRoot); err != nil {
-			return nil, fmt.Errorf("invalid Published opening: %w", err)
-		}
 	}
 	return encoded, nil
 }
@@ -348,13 +346,16 @@ func (active *collection) next(ctx context.Context, a *Archive, batch *batchStre
 			defer cancel()
 		}
 		raw, err = load(request, h)
-		if err == nil && active.expired() {
+		if err == nil && ctx.Err() == nil && active.expired() {
 			return nil, nil, nil
 		}
 	}
 	var encoded *admission
 	if raw != nil && err == nil {
 		encoded, err = active.prepare(request, a, batch, h, raw, schedule, policy)
+	}
+	if err == nil && encoded != nil && h > active.End && policy.CheckCapacity != nil {
+		err = policy.CheckCapacity(request, active.First.IsZero())
 	}
 	if cause := context.Cause(ctx); cause != nil {
 		return nil, nil, cause
@@ -433,7 +434,7 @@ func (b *batchStream) reserveSegment(reserved, size int, recorded bool) (bool, e
 	return true, nil
 }
 
-func (b *batchStream) admit(h uint64, raw []byte, schedule protocol.Schedule, recorded bool, opening func() (common.Hash, error), anchor func(common.Hash) ([]byte, error)) (*admission, error) {
+func (b *batchStream) admit(h uint64, raw []byte, schedule protocol.Schedule, recorded bool, opening func(common.Hash) (common.Hash, error), anchor func(common.Hash) ([]byte, error)) (*admission, error) {
 	r, err := protocol.DecodeRecord(raw)
 	if err != nil {
 		return nil, err
@@ -456,7 +457,7 @@ func (b *batchStream) admit(h uint64, raw []byte, schedule protocol.Schedule, re
 		return nil, fmt.Errorf("source H%d signer keys differ from the declared roles", h)
 	}
 	if len(b.steps) == 0 && opening != nil {
-		b.published, err = opening()
+		b.published, err = opening(c.NetworkInstanceID)
 		if err != nil {
 			return nil, fmt.Errorf("admitting H%d plan %s parent Published opening: %w", h, c.PublicationPlan, err)
 		}

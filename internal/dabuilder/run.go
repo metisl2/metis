@@ -151,28 +151,25 @@ func (s commitSource) verifyGenesis(ctx context.Context, img *genesis.Image) err
 	return nil
 }
 
-func (s commitSource) next(ctx context.Context, height uint64) ([]byte, error) {
-	_, raw, err := s.wait(ctx, height)
-	return raw, err
-}
+var errCollectionPaused = errors.New("collection paused")
 
-func (s commitSource) wait(ctx context.Context, height uint64) (protocol.Head, []byte, error) {
+func (s commitSource) next(ctx context.Context, height uint64, first bool) ([]byte, error) {
 	for {
-		if s.capacity != nil && !s.capacity.space() {
-			select {
-			case <-ctx.Done():
-				return protocol.Head{}, nil, context.Cause(ctx)
-			case <-time.After(time.Second):
-				continue
-			}
+		if err := s.capacity.beforeRecord(ctx, first); err != nil {
+			return nil, err
 		}
-		head, raw, err := s.read(ctx, height)
+		_, raw, err := s.read(ctx, height)
+		if err == nil && first {
+			// Avoid starting a potentially blocking opening read after
+			// losing the slot while waiting for the first signed record.
+			err = s.capacity.beforeRecord(ctx, true)
+		}
 		if !prepared.TemporarilyUnavailable(err) {
-			return head, raw, err
+			return raw, err
 		}
 		select {
 		case <-ctx.Done():
-			return protocol.Head{}, nil, context.Cause(ctx)
+			return nil, context.Cause(ctx)
 		case <-time.After(time.Second):
 		}
 	}
@@ -194,6 +191,28 @@ func (c *Capacity) canCollect(head, parent protocol.Head, deadline time.Time) bo
 		return true
 	}
 	return c.canStart()
+}
+
+// A new Batch needs a backlog slot. A durable prefix already holds its
+// slot and can wait for disk space until its original deadline.
+func (c *Capacity) beforeRecord(ctx context.Context, first bool) error {
+	if c == nil {
+		return context.Cause(ctx)
+	}
+	if first {
+		if !c.canStart() {
+			return errCollectionPaused
+		}
+		return context.Cause(ctx)
+	}
+	for !c.space() {
+		select {
+		case <-ctx.Done():
+			return context.Cause(ctx)
+		case <-time.After(time.Second):
+		}
+	}
+	return context.Cause(ctx)
 }
 
 func (c *Capacity) canStart() bool {
@@ -467,22 +486,19 @@ func collectWhileCurrent(ctx context.Context, a *da.Archive, src commitSource, d
 		}
 		return raw, err
 	}
-	policy := da.CollectionPolicy{Opening: src.opening, Anchor: src.anchor, Through: math.MaxUint64, MaxWait: duration, Compress: true, ReadInstalled: probe}
-	// An idle read reserves neither disk space nor backlog capacity. Durable records
-	// are read from the Archive, so only the first new input needs admission.
-	paused := errors.New("collection paused")
+	policy := da.CollectionPolicy{
+		Opening: src.opening, Anchor: src.anchor, ReadInstalled: probe,
+		Through: math.MaxUint64, MaxWait: duration, Compress: true,
+		CheckCapacity: src.capacity.beforeRecord,
+	}
 	load := func(ctx context.Context, height uint64) ([]byte, error) {
-		raw, err := src.next(ctx, height)
-		if err == nil && height == head.H+1 && src.capacity != nil && !src.capacity.canStart() {
-			return nil, paused
-		}
-		return raw, err
+		return src.next(ctx, height, height == head.H+1)
 	}
 	_, err := a.Collect(collecting, head, target, src.schedule, policy, load)
 	stop(nil)
 	<-watched
 	cause := context.Cause(collecting)
-	if errors.Is(cause, changed) || errors.Is(err, paused) {
+	if errors.Is(cause, changed) || errors.Is(err, errCollectionPaused) {
 		return nil
 	}
 	if cause != nil && !errors.Is(cause, context.Canceled) {

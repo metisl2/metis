@@ -22,6 +22,7 @@ import (
 	"github.com/ethereum/go-ethereum/rlp"
 	"github.com/ethereum/go-ethereum/rpc"
 
+	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/da"
 	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/jsonfile"
@@ -208,7 +209,7 @@ func TestFollowTemporaryOutage(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(struct{ Head protocol.Head }{})
 	}))
 	defer server.Close()
-	if _, err := (commitSource{url: server.URL}).next(t.Context(), 0); err != nil || calls.Load() != 2 {
+	if _, err := (commitSource{url: server.URL}).next(t.Context(), 0, true); err != nil || calls.Load() != 2 {
 		t.Fatal("temporary source lost", err, calls.Load())
 	}
 	raw, err := os.ReadFile("spec/testvectors/normal.ssz")
@@ -333,7 +334,7 @@ func TestFollowTemporaryOutage(t *testing.T) {
 	if err != nil || len(page.IDs) != 0 {
 		t.Fatal("empty batch published", page, err)
 	}
-	p, err := a.Collect(ctx, rec.Open.Parent, da.SettlementTarget{Instance: common.Hash{4}}, schedule, da.CollectionPolicy{Opening: src.opening, Anchor: src.anchor, Through: 2, MaxWait: 50 * time.Millisecond}, src.next)
+	p, err := a.Collect(ctx, rec.Open.Parent, da.SettlementTarget{Instance: common.Hash{4}}, schedule, da.CollectionPolicy{Opening: src.opening, Anchor: src.anchor, Through: 2, MaxWait: 50 * time.Millisecond}, func(ctx context.Context, h uint64) ([]byte, error) { return src.next(ctx, h, h == 1) })
 	if err != nil || p.Manifest.EndHeight != 1 || p.FinalizationStartedAt.Before(p.CollectionStartedAt.Add(50*time.Millisecond)) {
 		t.Fatal("missed independent deadline", p.Manifest.EndHeight, err)
 	}
@@ -644,35 +645,27 @@ func TestBacklogAdmissionAfterIdleWait(t *testing.T) {
 		}
 	}
 	dir := t.TempDir()
-	testarchive.Extract(t, "spec/testvectors/normal-history.tar.gz", dir, "1.ssz", "2.ssz", "1.header.rlp")
+	testarchive.Extract(t, "spec/testvectors/normal-history.tar.gz", dir, "1.ssz", "2.ssz", "3.witness.rlp")
 	raw1, e := os.ReadFile(filepath.Join(dir, "1.ssz"))
 	check(t, e)
 	raw2, e := os.ReadFile(filepath.Join(dir, "2.ssz"))
 	check(t, e)
-	elRaw, e := os.ReadFile(filepath.Join(dir, "1.header.rlp"))
-	check(t, e)
-	var el types.Header
-	check(t, rlp.DecodeBytes(elRaw, &el))
 	r1, e := protocol.DecodeRecord(raw1)
 	check(t, e)
 	r2, e := protocol.DecodeRecord(raw2)
 	check(t, e)
-	// The vector only ships the H1 execution header. Supply a synthetic
-	// successor for the H2 admin response.
-	el.ParentHash = el.Hash()
-	el.Number.SetUint64(2)
-	r2.Header.ExecutionHash = el.Hash()
-	raw2, e = protocol.MarshalSSZ(r2)
+	// Use the next Witness's H2 parent and execution header so the signed
+	// record remains valid through preflight even if capacity changes.
+	witness, e := os.ReadFile(filepath.Join(dir, "3.witness.rlp"))
 	check(t, e)
-	root, e := protocol.HashTreeRoot(&r2.Header)
-	check(t, e)
-	h2 := protocol.Head{H: 2, E: el.Number.Uint64(), Time: r2.Header.Time, BlockID: common.Hash(protocol.DeriveBlockID(protocol.HeaderRoot(root))), ConsensusRoot: r2.Header.ConsensusRoot, ExecutionHash: el.Hash(), ExecutionRoot: el.Root}
+	var third consensus.Witness
+	check(t, rlp.DecodeBytes(witness, &third))
+	el, h2 := third.EL.Headers[0], third.Parent
 	heads := []protocol.Head{r1.Open.Parent, r2.Open.Parent, h2}
 	a, e := da.OpenArchive(t.TempDir(), false)
 	check(t, e)
 	defer func() { _ = a.Close() }()
-	ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
-	defer cancel()
+	ctx := t.Context()
 	live := preparedapi.NewLive(a)
 	target := da.SettlementTarget{Instance: common.Hash{4}}
 	start := preparedapi.Start(r1.Open.NetworkInstanceID, target, preparedapi.Project(common.Hash{}, heads[0]))
@@ -682,8 +675,18 @@ func TestBacklogAdmissionAfterIdleWait(t *testing.T) {
 	check(t, b.refresh(ctx))
 	page, e := live.Selected(ctx, start)
 	check(t, e)
-	for _, reason := range []string{"backlog", "disk"} {
+	for _, tc := range []struct {
+		reason      string
+		retryStatus int
+	}{
+		{"backlog", 0}, {"disk", 0}, {"opening", 0},
+		{"first retry/Not Found", http.StatusNotFound},
+		{"first retry/Service Unavailable", http.StatusServiceUnavailable},
+	} {
+		reason := tc.reason
 		t.Run(reason, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
+			defer cancel()
 			live.Progress(page.Cursor)
 			limits := &Capacity{MinFreeBytes: 1, MaxPendingBatches: 1, live: live, dir: t.TempDir()}
 			if !limits.canCollect(b.head, protocol.Head{}, time.Time{}) {
@@ -692,8 +695,14 @@ func TestBacklogAdmissionAfterIdleWait(t *testing.T) {
 			if live.Pending() != 0 {
 				t.Fatal(live.Pending())
 			}
+			var calls atomic.Int32
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.URL.Query().Get("form") == "opening" {
+					if reason != "opening" {
+						t.Error("read a parent opening after losing capacity")
+					} else {
+						live.Progress(preparedapi.Cursor{})
+					}
 					serveOpening(t, w, r, heads[1])
 					return
 				}
@@ -701,30 +710,44 @@ func TestBacklogAdmissionAfterIdleWait(t *testing.T) {
 					w.WriteHeader(404)
 					return
 				}
-				// Capacity changes while the first read is outstanding.
-				if reason == "disk" {
+				// Lose the slot while reading a signed record, waiting to
+				// retry a temporary outage, or fetching its parent opening.
+				switch {
+				case tc.retryStatus != 0:
+					if calls.Add(1) > 1 {
+						t.Error("retried a signed read without a backlog slot")
+						w.WriteHeader(http.StatusInternalServerError)
+						return
+					}
+					live.Progress(preparedapi.Cursor{})
+					w.WriteHeader(tc.retryStatus)
+					return
+				case reason == "disk":
 					if err := os.Remove(limits.dir); err != nil {
 						t.Error(err)
 					}
-				} else {
+				case reason == "backlog":
 					live.Progress(preparedapi.Cursor{})
 				}
 				_ = json.NewEncoder(w).Encode(struct {
 					Head            protocol.Head
 					Record          []byte
 					ExecutionHeader *types.Header
-				}{h2, raw2, &el})
+				}{h2, raw2, el})
 			}))
 			defer srv.Close()
 			src := commitSource{capacity: limits, url: srv.URL, schedule: v1Schedule}
 			e := collectWhileCurrent(ctx, a, src, 200*time.Millisecond, b.head, b.start.Target, b.accepted, b.probe)
 			check(t, e)
+			if tc.retryStatus != 0 && calls.Load() != 1 {
+				t.Fatalf("got %d signed reads at capacity, want one", calls.Load())
+			}
 			list, e := a.List(0)
 			check(t, e)
 			deadline, _, e := a.SealExpiredCollection(ctx, v1Schedule)
 			check(t, e)
 			health := live.Health()
-			if health.BacklogPaused != (reason == "backlog") || health.DiskPaused != (reason == "disk") || len(list.IDs) != 1 || !deadline.IsZero() {
+			if health.BacklogPaused != (reason != "disk") || health.DiskPaused != (reason == "disk") || len(list.IDs) != 1 || !deadline.IsZero() {
 				t.Fatal("new collection admitted at capacity", live.Health(), len(list.IDs), deadline)
 			}
 		})

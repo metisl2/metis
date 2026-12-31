@@ -1193,6 +1193,7 @@ func TestPreparedHandoffAfterInterruptedSync(t *testing.T) {
 	}{
 		{"Blob", 'b', 0},
 		{"compression preference", 'c', 0},
+		{"Published opening", 'P', 0},
 		{"replay", 'o', ReplayInput},
 		{"Sidecar", 'o', SignatureInput},
 		{"Signer Keys", 'o', SignerKeysInput},

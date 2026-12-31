@@ -36,6 +36,11 @@ def go_driver(root, control=False):
         if adapter == "current":
             source = source.replace('\nimport (', '\nimport (\n\t"github.com/metisl2/metis/internal/testda"')
             source = source.replace("da.CollectionPolicy{", "da.CollectionPolicy{Opening: testda.PublishedOpening, ")
+            source = source.replace(
+                "src.next)",
+                "func(ctx context.Context, h uint64) ([]byte, error) { "
+                "return src.next(ctx, h, h == parent.H+1) })",
+            )
         retry.write_text(source)
         files["internal/dabuilder/source_retries_test.go"] = retry
         overlay = Path(directory) / "overlay.json"

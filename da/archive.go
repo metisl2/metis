@@ -1023,8 +1023,6 @@ func (a *Archive) repairCompression(id common.Hash) (bool, error) {
 	return mode[0] == byte(codecZstd), nil
 }
 
-// Repair in isolation: a different collection deadline, compression preference
-// or target must never change a frozen task or displace a durable collection.
 func (a *Archive) repairOpening(ctx context.Context, p Prepared, policy CollectionPolicy) (genesis.PublishedOpening, error) {
 	o, err := a.readOpening(p)
 	if errors.Is(err, errUnusableArtifact) && policy.Opening != nil {
@@ -1058,11 +1056,12 @@ func (a *Archive) repair(ctx context.Context, p Prepared, schedule protocol.Sche
 	}
 	tx := a.db.NewBatch()
 	defer tx.Close()
-	o, err := a.repairOpening(ctx, p, policy)
-	if err != nil {
-		return err
+	var o genesis.PublishedOpening
+	opening := func(common.Hash) (common.Hash, error) {
+		o, err = a.repairOpening(ctx, p, policy)
+		return o.ParentPublishedAnchorRoot, err
 	}
-	batch := batchStream{published: o.ParentPublishedAnchorRoot, previous: replayLink{parent: p.Parent}}
+	batch := batchStream{previous: replayLink{parent: p.Parent}}
 	for h := p.Manifest.StartHeight; ; h++ {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -1074,7 +1073,7 @@ func (a *Archive) repair(ctx context.Context, p Prepared, schedule protocol.Sche
 		if wire == nil {
 			return errUnusableArtifact
 		}
-		in, err := batch.admit(h, wire, schedule, true, nil, func(plan common.Hash) ([]byte, error) { return policy.repairAnchor(ctx, h, plan) })
+		in, err := batch.admit(h, wire, schedule, true, opening, func(plan common.Hash) ([]byte, error) { return policy.repairAnchor(ctx, h, plan) })
 		if err != nil {
 			return err
 		}
