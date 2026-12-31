@@ -327,7 +327,8 @@ func TestFinalizedArchiveMaintenance(t *testing.T) {
 		facts = append(facts, protocol.FinalizedRange{Head: b.Accepted.BlockAnchor, ProofConfigHash: b.Accepted.ProofConfigHash, BatchCommitment: b.Accepted.BatchCommitment, ID: b.AcceptedID, RegisteredID: checkpoint.Checkpoint.ID, HistoryVersion: checkpoint.Checkpoint.Registration.HistoryVersion, Outbox: &b.Accepted.Outbox})
 	}
 	connectFinalityFixture(t, s, fixture, route)
-	if err := s.node.PublishSettlement(protocol.SettlementFacts{Network: s.image.NetworkInstanceID(), Genesis: s.image.Commitments.GenesisBlockID, Instance: deployment.Instance, Finalized: &tail.Accepted.BlockAnchor, FinalizedID: tail.AcceptedID, FinalizedRecords: facts}); err != nil {
+	view := protocol.SettlementFacts{Network: s.image.NetworkInstanceID(), Genesis: s.image.Commitments.GenesisBlockID, Instance: deployment.Instance, Finalized: &tail.Accepted.BlockAnchor, FinalizedID: tail.AcceptedID, FinalizedRecords: facts}
+	if err := s.node.PublishSettlement(view); err != nil {
 		t.Fatal(err)
 	}
 	pair := []da.RecoveryArchive{{FailureDomain: "a", Root: t.TempDir()}, {FailureDomain: "b", Root: t.TempDir()}}
@@ -397,6 +398,14 @@ func TestFinalizedArchiveMaintenance(t *testing.T) {
 	if err := os.WriteFile(withheld, complete, 0600); err != nil {
 		t.Fatal(err)
 	}
+	d := archiveIntervals{
+		root: fixture, source: source, history: history, route: route, evidence: evidence,
+		s: s, pubs: batches, view: view,
+	}
+	t.Run("mounted endpoints", func(t *testing.T) { d.checkMounts(t, pair) })
+	t.Run("sparse audit", d.checkSparseAudit)
+	t.Run("rotated recovery approval", d.checkRotation)
+	t.Run("offline signature proof", d.checkOfflineProof)
 	t.Run("independent unsigned mounts", func(t *testing.T) {
 		for _, a := range pair {
 			t.Run(a.FailureDomain, func(t *testing.T) {
@@ -723,9 +732,72 @@ func TestFinalizedArchiveMaintenance(t *testing.T) {
 		if err := n.CheckSigningHistory(s.signer); err == nil || !strings.Contains(err.Error(), "signer approval") || n.Halted() {
 			t.Fatal("H5 retirement covered missing H2 authority", err)
 		}
+		t.Run("Prepared custody", func(t *testing.T) {
+			check := func(err error) {
+				t.Helper()
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			// A competing partition can intersect part of each interval.
+			if err := n.CheckSignatureRelease(ctx, 2, 4, deployment.Instance); err == nil || !strings.Contains(err.Error(), "signer approval") {
+				t.Fatal("later approval authorized an overlapping Batch", err)
+			}
+			check(n.CheckSignatureRelease(ctx, 3, 4, deployment.Instance))
+			dir := filepath.Join(t.TempDir(), "prepared")
+			check(os.CopyFS(dir, os.DirFS(filepath.Join(fixture, "archive"))))
+			a, err := da.OpenArchive(dir, false)
+			check(err)
+			inputs := func() [2][]byte {
+				var result [2][]byte
+				for i := range result {
+					raw, err := a.PreparedInput(first, uint64(i+1), da.SignatureInput)
+					check(err)
+					if len(raw) == 0 {
+						t.Fatal("empty Prepared signature")
+					}
+					result[i] = bytes.Clone(raw)
+				}
+				return result
+			}
+			before := inputs()
+			blob, err := a.Blob(first, 0)
+			check(err)
+			release := recoveryarchive.ReleasePrepared(ctx, s.image, n, a, route, mounts, first, 1)
+			check(a.Close())
+			a, err = da.OpenArchive(dir, false)
+			check(err)
+			defer func() { check(a.Close()) }()
+			got, err := a.Blob(first, 0)
+			check(err)
+			if release == nil || !strings.Contains(release.Error(), "signer approval") || !reflect.DeepEqual(before, inputs()) || !reflect.DeepEqual(blob, got) {
+				t.Fatal("withdrawn H2 approval must preserve both signatures and the Blob", release)
+			}
+			c.VerifyFinality = nil
+			check(recoveryarchive.ReleasePrepared(ctx, s.image, n, a, route, mounts, first, 1))
+			if _, err := a.PreparedInput(first, 1, da.SignatureInput); !errors.Is(err, da.ErrPreparedInputReleased) {
+				t.Fatal("restoring approval failed to release the retained task", err)
+			}
+		})
 	})
 	t.Logf("Through H%d, %d sidecars, %d logical bytes; last CL and signer compaction file deltas %+d and %+d bytes", p.Through, p.RemovedSidecars, p.ReleasedBytes, s.lastSignatureDiskDelta, s.lastSignerDiskDelta)
 
+}
+
+func archiveBlobSource(t *testing.T, fixture, name string, p publication.Settlement) replay.BlobSources {
+	t.Helper()
+	blob, err := os.ReadFile(filepath.Join(fixture, name+".blobs"))
+	if err != nil || len(blob) != len(kzg4844.Blob{}) {
+		t.Fatalf("expected one %s Blob: %v", name, err)
+	}
+	index := p.Batches[0].BeaconBlobs[0][0].Index
+	data := make([]hexutil.Bytes, index+1)
+	data[index] = blob
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string][]hexutil.Bytes{"data": data})
+	}))
+	t.Cleanup(server.Close)
+	return replay.BlobSources{Beacon: []l1source.Reference{{BeaconURL: server.URL}}}
 }
 
 func checkFinalizedOverlap(t *testing.T, s *service, fixture string, publications []publication.Settlement) {
@@ -742,22 +814,7 @@ func checkFinalizedOverlap(t *testing.T, s *service, fixture string, publication
 	if err := resume(publications, replay.BlobSources{}); err == nil || errors.Is(err, consensus.ErrSafetyHalt) {
 		t.Fatalf("missing evidence: %v", err)
 	}
-	source := func(name string, p publication.Settlement) replay.BlobSources {
-		t.Helper()
-		blob, err := os.ReadFile(filepath.Join(fixture, name+".blobs"))
-		if err != nil || len(blob) != len(kzg4844.Blob{}) {
-			t.Fatalf("expected one %s Blob: %v", name, err)
-		}
-		index := p.Batches[0].BeaconBlobs[0][0].Index
-		data := make([]hexutil.Bytes, index+1)
-		data[index] = blob
-		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			_ = json.NewEncoder(w).Encode(map[string][]hexutil.Bytes{"data": data})
-		}))
-		t.Cleanup(server.Close)
-		return replay.BlobSources{Beacon: []l1source.Reference{{BeaconURL: server.URL}}}
-	}
-	if err := resume(publications[:1], source("first", publications[0])); err != nil {
+	if err := resume(publications[:1], archiveBlobSource(t, fixture, "first", publications[0])); err != nil {
 		t.Fatal(err)
 	}
 	cursor := filepath.Join(dst, "genesis", "da-replay-checkpoint.json")
@@ -797,7 +854,7 @@ func checkFinalizedOverlap(t *testing.T, s *service, fixture string, publication
 	if err != nil || local.H != 3 || local.BlockID == official.BlockID {
 		t.Fatalf("expected two distinct H3 records: %v", err)
 	}
-	err = resume(publications, source("next", publications[1]))
+	err = resume(publications, archiveBlobSource(t, fixture, "next", publications[1]))
 	gap, ok := errors.AsType[*settled.Gap](err)
 	if !errors.Is(err, consensus.ErrSafetyHalt) || !ok || gap.Height != 3 || gap.BatchID != publications[1].Batches[0].BatchID {
 		t.Fatalf("expected a finalized conflict at H3: %v", err)

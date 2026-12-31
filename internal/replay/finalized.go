@@ -43,20 +43,26 @@ func Finalized(ctx context.Context, out io.Writer, image *genesis.Image, dir, hi
 	if err != nil {
 		return err
 	}
-	defer func() { err = errors.Join(err, stage.close()) }()
+	var result replayResult
+	defer func() {
+		// A closed stdout can terminate the process. Complete the durable
+		// handoff before reporting either progress or an authenticated gap.
+		cleanup, closeErr := stage.finish()
+		if cleanup != nil {
+			defer func() { err = errors.Join(err, cleanup()) }()
+		}
+		err = errors.Join(err, closeErr)
+		if closeErr == nil && (err == nil || result.Gap != nil) {
+			err = errors.Join(err, json.NewEncoder(out).Encode(result))
+		}
+	}()
 	n := stage.node
 	proof, err := n.CheckRecoveryEndpoints(settlements)
 	if err != nil {
 		return err
 	}
 	last := settlements[len(settlements)-1]
-	result := replayResult{TargetAcceptedID: last.AcceptedID, CommonHead: n.Head()}
-	defer func() {
-		// A cursor or workspace error has no verified progress to report.
-		if err == nil || result.Gap != nil {
-			err = errors.Join(err, json.NewEncoder(out).Encode(result))
-		}
-	}()
+	result = replayResult{TargetAcceptedID: last.AcceptedID, CommonHead: n.Head()}
 	through := result.VerifiedThrough
 	checkpointPath := filepath.Join(stage.dir, "genesis", replayCheckpointFile)
 	if resume || snapshot != "" {

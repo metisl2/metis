@@ -177,7 +177,11 @@ Manifest and each Accepted endpoint including its Outbox. A single descriptor
 selects the L1 proof and the last complete AcceptedID installed under it.
 Only the generation switch publishes the descriptor, cursor and CL/EL data.
 Reopening verifies the L1 proof, interval permissions and commitments before
-replaying unsigned rows. An unbound local record hash cannot reopen a node.
+replaying unsigned rows. Rotation skips execution through the new state
+anchor. Recheck retained authentication between the imported history floor
+and that anchor. If an offline permission is withdrawn, require independent
+coverage bound to the same records at every dependent height. An unbound
+local record hash cannot reopen a node.
 Resuming skips only complete, reauthenticated intervals above the imported
 snapshot. Any supplied overlapping History is checked at its original parent.
 A signing journal also needs explicit permission for each unsigned interval.

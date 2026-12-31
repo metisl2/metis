@@ -268,6 +268,35 @@ func FinalizedReplayKey(h uint64) []byte {
 func SignatureReplayKey(h uint64) []byte {
 	return binary.BigEndian.AppendUint64([]byte(signatureReplayPrefix), h)
 }
+
+// WalkReplayReferences visits retained unsigned heights in (after, through].
+// A height with supplemental evidence may be visited for both references.
+func WalkReplayReferences(db ethdb.Iteratee, after, through uint64, visit func(uint64) error) error {
+	for _, prefix := range []string{authenticatedReplayPrefix, finalizedReplayPrefix, signatureReplayPrefix} {
+		rows := db.NewIterator([]byte(prefix), binary.BigEndian.AppendUint64(nil, after+1))
+		for rows.Next() {
+			if len(rows.Key()) != len(prefix)+8 {
+				rows.Release()
+				return errors.New("invalid replay reference key")
+			}
+			h := binary.BigEndian.Uint64(rows.Key()[len(prefix):])
+			if h > through {
+				break
+			}
+			if err := visit(h); err != nil {
+				rows.Release()
+				return err
+			}
+		}
+		err := rows.Error()
+		rows.Release()
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func HasAuthenticatedReplay(db ethdb.Iteratee) (bool, error) {
 	for _, prefix := range []string{authenticatedReplayPrefix, signatureReplayPrefix, finalizedReplayPrefix} {
 		rows := db.NewIterator([]byte(prefix), nil)

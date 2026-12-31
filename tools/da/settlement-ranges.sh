@@ -106,7 +106,16 @@ METIS_RETENTION_FIXTURE="$PWD/$work" node tools/run-go-tests.mjs ./internal/node
   --require-subtest=independent_unsigned_mounts/a --require-subtest=independent_unsigned_mounts/b \
   --require-subtest=unapproved_Gateway_fallback \
   --require-subtest=peer_after_signature_retirement/rotate_across_finalized_suffix \
-  --require-subtest=earlier_signer_approval_withdrawn
+  --require-subtest=earlier_signer_approval_withdrawn \
+  --require-subtest=mounted_endpoints/H2 \
+  --require-subtest=mounted_endpoints/H5 \
+  --require-subtest=mounted_endpoints/unknown_target \
+  --require-subtest=sparse_audit/no_endpoints \
+  --require-subtest=sparse_audit/end_only \
+  --require-subtest=sparse_audit/both_endpoints \
+  --require-subtest=rotated_recovery_approval \
+  --require-subtest=offline_signature_proof \
+  --require-subtest=earlier_signer_approval_withdrawn/Prepared_custody
 METIS_SETTLEMENT_GAP="$PWD/$work" node tools/run-go-tests.mjs ./internal/noderun TestSettlementWithoutBlobAccess
 if [[ -z ${2:-} || ${2:-} == safe ]]; then
   node tools/da/export-accepted-range.mjs "$work"

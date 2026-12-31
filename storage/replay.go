@@ -35,6 +35,19 @@ func storeCanonicalReplay(rows ethdb.KeyValueWriter, replay *protocol.ReplayReco
 	return hash, nil
 }
 
+// ReadRangeReference returns the proof or certificate ID and the canonical
+// record digest. Offline Accepted rows store only a digest.
+func ReadRangeReference(db ethdb.KeyValueReader, key []byte) (common.Hash, common.Hash, error) {
+	raw, err := ReadRequired(db, key)
+	if err != nil {
+		return common.Hash{}, common.Hash{}, err
+	}
+	if len(raw) != 2*common.HashLength {
+		return common.Hash{}, common.Hash{}, errors.New("invalid range evidence reference")
+	}
+	return common.Hash(raw[:common.HashLength]), common.Hash(raw[common.HashLength:]), nil
+}
+
 // StoreRangeReplay binds a canonical record to its verified range certificate or proof.
 func StoreRangeReplay(rows ethdb.KeyValueWriter, replay *protocol.ReplayRecord, key []byte, id common.Hash) error {
 	hash, err := storeCanonicalReplay(rows, replay)

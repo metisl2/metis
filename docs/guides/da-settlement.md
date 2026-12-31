@@ -225,7 +225,7 @@ metis-da inputs release "$BATCH_ID" --network "$SOURCE" --archive "$ARCHIVE" --d
   --route "$ROUTE" --recovery-archives "$MOUNTS" --history.signatures 1024
 ```
 
-The command revalidates both archives through the node's durable finalized pruning checkpoint and compares each Prepared replay with installed history. A different finalized Batch partition may cover the same records. Outstanding pins block release. Other settlement targets retain the Batch, and overlapping Batches retain shared signing objects until their last reference closes.
+The command revalidates both archives through the node's durable finalized pruning checkpoint and compares each Prepared replay with installed history. A different finalized Batch partition may cover the same records. Check signer approval for every Accepted interval that intersects the Prepared Batch, including partial overlaps. If any approval is missing, the command leaves custody and signature bytes intact. Restore the required approvals and repeat the command. Outstanding pins block release. Other settlement targets retain the Batch, and overlapping Batches retain shared signing objects until their last reference closes.
 
 If another target needs the exact BatchID, let it acquire custody before releasing the last target. That final release permanently closes signature access for the ID in this archive. Private signature reads then return HTTP 410. A new target can still prepare a different BatchID from an available signed source. Replay inputs, signer public keys, manifests and Blobs remain available.
 
@@ -302,7 +302,7 @@ records return `SIGNATURE_AUTH_PENDING` at the first required height.
 A local `settlement-live.sh` run uses a separate development build with
 `metis_dev_recovery` and an explicit `METIS_RECOVERY_APPROVAL` pin written
 by deployment. Use that same build and pin to reopen its unsigned test data.
-A missing approval or damaged stored L1 proof prevents unsigned restart.
+A damaged stored L1 proof prevents unsigned restart. Rotation moves the execution anchor but keeps earlier history. If an interval loses unsigned approval, every retained record that depended on it needs independent authentication to reopen. A partially covering Signature Proof leaves the remaining heights blocked. Restore the required approval before retrying. A failed reopen reports no verified progress.
 
 For online recovery configure `History.SettlementRoute` and
 `History.FinalityEvidence` for the same deployment. Keep the complete node
@@ -318,7 +318,9 @@ Keep the complete replay generation, including the CL evidence pages. The second
 
 For an unsettled Batch, put the Manifest in `manifest.json` and the Blobs in `0.blob`, `1.blob`, and so on in `DIRECTORY`. If available, include the ordered versioned hashes as a JSON array in `blob-hashes.json`. Run `metis-node replay signed --batch DIRECTORY --network SOURCE --datadir DESTINATION --records SIGNED_ARCHIVE --history HISTORY`. Independently retained `H.ssz` files supply the original signatures. The importer matches their unsigned inputs to the carrier, verifies the full native transition and installs the Batch together. Missing signatures return `SIGNATURE_AUTH_PENDING`. For a numbered signed archive with execution Witnesses, run `metis-node replay signed --network SOURCE --datadir DESTINATION --records SIGNED_ARCHIVE --through H`. Numbered replay reads L1 History Witnesses from `--records` by default. Set `--history HISTORY` to use a separate directory for both installed and new heights. Use `--resume` explicitly to validate and continue an installed prefix or append another Batch. Both signed modes check supplied History for installed heights. Replace malformed input before retrying. A confirmed conflict persists across restart.
 
-If reading staged conflict evidence or publishing it fails in a fresh destination, preserve `.da-replay-conflict.pending` and the rest of the destination. Correct the storage error and rerun replay against the same destination. Replay finishes publishing the complete `.da-replay-conflict` file before returning `SAFETY_HALT`. Preserve the evidence for investigation.
+After an interrupted replay or a storage error, keep the entire destination, including `.da-replay-staging`, `.da-replay-conflict.pending` and the installed `genesis` link. Restore read and write access and rerun the same replay command. Use `--resume` for an installed generation. Replay and observer startup inspect the registered workspace under the directory lock. A clean interruption permits retry. An unreadable workspace blocks startup until repaired.
+
+For a confirmed conflict, replay writes the complete evidence to the installed CL without advancing the Head, or atomically publishes `.da-replay-conflict` in a fresh destination. Observer startup and offline maintenance refuse a pending halt. Even if the output pipe closed before the report arrived, expect `SAFETY_HALT` on retry. Preserve the directory for investigation and keep signing disabled.
 
 ## Verify a nonfinal Accepted range
 

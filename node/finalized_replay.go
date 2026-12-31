@@ -54,54 +54,69 @@ func (n *workingState) verifyAcceptedReplay(ctx context.Context, r *protocol.Rep
 	return n.transitionFrom(r.BuildContext().PublicationPlan, result)
 }
 
-// verifyStoredTransition opens a jointly committed height from its original
-// signed record or from its accepted replay identity.
-func (n *workingState) verifyStoredTransition(ctx context.Context, height uint64) (transition, *protocol.ReplayRecord, error) {
-	type evidenceKind uint8
-	const (
-		offline evidenceKind = iota
-		finalized
-		signature
-	)
-	for _, source := range []struct {
-		kind evidenceKind
-		key  []byte
-	}{
-		{offline, storage.AuthenticatedReplayKey(height)},
-		{finalized, storage.FinalizedReplayKey(height)},
-		{signature, storage.SignatureReplayKey(height)},
-	} {
-		has, err := n.cl.Has(source.key)
+// storedReplay authenticates a retained unsigned row independently of state
+// execution. The nil result selects the original signed record.
+func (n *workingState) storedReplay(height uint64) ([]byte, error) {
+	offline, err := n.cl.Has(storage.AuthenticatedReplayKey(height))
+	if err != nil {
+		return nil, err
+	}
+	if offline && (n.restoring == nil || n.restoring.at(height).unsigned) {
+		ref, err := n.cl.Get(storage.AuthenticatedReplayKey(height))
 		if err != nil {
-			return transition{}, nil, err
+			return nil, err
+		}
+		return n.boundReplay(height, ref)
+	}
+	// An independently installed proof can still cover an offline row
+	// after the historical release stops authorizing unsigned recovery.
+	for _, final := range []bool{true, false} {
+		key := storage.SignatureReplayKey(height)
+		if final {
+			key = storage.FinalizedReplayKey(height)
+		}
+		has, err := n.cl.Has(key)
+		if err != nil {
+			return nil, err
 		}
 		if !has {
 			continue
 		}
-		ref, err := n.cl.Get(source.key)
+		id, digest, err := storage.ReadRangeReference(n.cl, key)
 		if err != nil {
-			return transition{}, nil, err
+			return nil, err
 		}
-		if source.kind == offline && n.restoring != nil && !n.restoring.at(height).unsigned {
-			return transition{}, nil, errors.New("missing approved finalized publication for unsigned replay")
+		if err := n.checkRetainedRange(height, id, final, observeHistory); err != nil {
+			return nil, err
 		}
-		if source.kind != offline {
-			if len(ref) != 2*common.HashLength {
-				return transition{}, nil, errors.New("invalid range evidence reference")
-			}
-			if err := n.checkRetainedRange(height, common.Hash(ref[:common.HashLength]), source.kind == finalized, observeHistory); err != nil {
-				return transition{}, nil, err
-			}
-			ref = ref[common.HashLength:]
-		}
-		data, err := storage.ReadRequired(n.cl, storage.ReplayKey(height))
-		if err != nil {
-			return transition{}, nil, err
-		}
-		hash, err := protocol.ReplayRecordHash(height, data)
-		if err != nil || !bytes.Equal(ref, hash[:]) {
-			return transition{}, nil, errors.New("authenticated replay record differs from installed identity")
-		}
+		return n.boundReplay(height, digest[:])
+	}
+	if offline {
+		return nil, errors.New("missing approved finalized publication for unsigned replay")
+	}
+	return nil, nil
+}
+
+func (n *workingState) boundReplay(height uint64, ref []byte) ([]byte, error) {
+	data, err := storage.ReadRequired(n.cl, storage.ReplayKey(height))
+	if err != nil {
+		return nil, err
+	}
+	hash, err := protocol.ReplayRecordHash(height, data)
+	if err != nil || !bytes.Equal(ref, hash[:]) {
+		return nil, errors.New("authenticated replay record differs from installed identity")
+	}
+	return data, nil
+}
+
+// verifyStoredTransition opens a jointly committed height from its original
+// signed record or from its accepted replay identity.
+func (n *workingState) verifyStoredTransition(ctx context.Context, height uint64) (transition, *protocol.ReplayRecord, error) {
+	data, err := n.storedReplay(height)
+	if err != nil {
+		return transition{}, nil, err
+	}
+	if data != nil {
 		var input protocol.ReplayRecord
 		if err := protocol.UnmarshalSSZ(&input, data); err != nil {
 			return transition{}, nil, err
@@ -109,7 +124,7 @@ func (n *workingState) verifyStoredTransition(ctx context.Context, height uint64
 		next, err := n.verifyAcceptedReplay(ctx, &input)
 		return next, &input, err
 	}
-	data, err := storage.ReadSignedRecord(n.cl, height)
+	data, err = storage.ReadSignedRecord(n.cl, height)
 	if err != nil {
 		return transition{}, nil, err
 	}

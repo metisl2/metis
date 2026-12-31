@@ -40,13 +40,17 @@ func Verify(ctx context.Context, image *genesis.Image, route, root string, targe
 	if _, err := os.Stat(dirName); errors.Is(err, os.ErrNotExist) {
 		dirName = filepath.Join(root, "finality")
 	}
-	settlements, err := publication.VerifyFinalized(ctx, image, route, dirName, target.Head.H, target.ID, publication.FinalizedPrefix)
+	history, err := publication.VerifyFinalizedHistory(ctx, image, route, dirName)
 	if err != nil {
 		return empty, err
 	}
 	// Compare every authenticated L1 record, independently of the
 	// availability of the mount's DA objects.
-	if _, err := live.CheckRecoveryEndpoints(settlements); err != nil {
+	if _, err := live.CheckRecoveryEndpoints(history); err != nil {
+		return empty, err
+	}
+	settlements, err := publication.SelectFinalized(history, target.Head.H, target.ID, publication.FinalizedPrefix)
+	if err != nil {
 		return empty, err
 	}
 	if target.Head.H > live.History().Head().H {

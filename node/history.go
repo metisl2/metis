@@ -99,14 +99,11 @@ func (n *Node) checkReplayAuthority(h uint64, digest common.Hash, use replayUse)
 		if !has {
 			continue
 		}
-		ref, err := n.cl.Get(key)
-		if err != nil {
-			return err
+		id, stored, err := storage.ReadRangeReference(n.cl, key)
+		if err != nil || stored != digest {
+			return errors.Join(err, errors.New("invalid signer replay identity"))
 		}
-		if len(ref) != 2*common.HashLength || !bytes.Equal(ref[common.HashLength:], digest[:]) {
-			return errors.New("invalid signer replay identity")
-		}
-		if err := n.working().checkRetainedRange(h, common.Hash(ref[:common.HashLength]), final, use); err != nil {
+		if err := n.working().checkRetainedRange(h, id, final, use); err != nil {
 			// Only a fully verified observer certificate can defer to the
 			// independent proof. Identity or commitment failures are fatal.
 			if final && errors.Is(err, errObserverOnly) {
@@ -170,11 +167,11 @@ func (n *Node) checkRetiredPrefix(through uint64, id common.Hash) error {
 		if end <= n.runtime.retiredVerifiedThrough {
 			break
 		}
-		ref, err := n.cl.Get(storage.FinalizedReplayKey(end))
-		if err != nil || len(ref) != 2*common.HashLength {
+		var err error
+		id, _, err = storage.ReadRangeReference(n.cl, storage.FinalizedReplayKey(end))
+		if err != nil {
 			return errors.Join(err, errors.New("missing previous retirement certificate"))
 		}
-		id = common.Hash(ref[:common.HashLength])
 	}
 	n.runtime.retiredVerifiedThrough = max(through, n.runtime.retiredVerifiedThrough)
 	return nil

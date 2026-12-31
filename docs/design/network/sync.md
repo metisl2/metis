@@ -209,7 +209,9 @@ and the first committed Manifest to check historical program approval
 for the node's role. The installation coordinator still authenticates
 the complete opening and rechecks approval. During Archive audit, check
 local finality before fetching a peer’s Manifest when a Signature Proof
-is also available. Missing local evidence, missing program approval or
+is also available. Require the local end record with its BatchCommitment
+and registration, plus the parent endpoint for a range starting above H1.
+Both endpoints need their Outbox. Missing local evidence, missing program approval or
 an unavailable Manifest permits the independent Signature Proof path.
 Stop on installation failure. Neither path can retry past a confirmed
 conflict.

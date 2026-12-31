@@ -345,6 +345,15 @@ func (c *Coordinator) openNode(ctx context.Context, dir string, image *genesis.I
 	if err != nil {
 		return nil, err
 	}
+	// Offline maintenance can open the installed node without an observer
+	// lock. The installed CL lock excludes a concurrent replay handoff.
+	// Only the replay owner may transfer or discard the staged generation.
+	if _, halted, err := storage.InspectReplay(dir); err != nil || halted {
+		if halted {
+			err = consensus.ErrSafetyHalt
+		}
+		return nil, errors.Join(err, cl.Close())
+	}
 	ekv, err := pebble.New(filepath.Join(dir, "genesis", "el"), 16, 16, "", readOnlyExecution)
 	if err != nil {
 		_ = cl.Close()
@@ -952,6 +961,21 @@ func (n *Node) restoreHead(ctx context.Context) error {
 	view := n.installedView
 	view.head = published
 	work.verifyInstalledFinality = view.verifyInstalledFinality
+	// Rotation moves the execution anchor, not the retained history floor.
+	// Reopen the authorizations that replayTo will skip. An imported
+	// snapshot has no retained records at or below its original anchor.
+	base, _ := view.SnapshotHead()
+	if n.head.H > base.H {
+		if err := storage.WalkReplayReferences(n.cl, base.H, n.head.H, func(h uint64) error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			_, err := work.storedReplay(h)
+			return err
+		}); err != nil {
+			return err
+		}
+	}
 	if err = work.replayTo(ctx, published.H, func(r *protocol.ReplayRecord, next transition) {
 		if n.runtime.metrics != nil && next.head.H == published.H {
 			eligible = len(n.native.ActiveSequencerIndices(r.BuildContext().OpenTime))

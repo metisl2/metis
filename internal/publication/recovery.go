@@ -219,6 +219,19 @@ const (
 // Accepted endpoint. Offline replay requires an exact end. A recovery archive
 // may prove the same prefix under a later authenticated settlement.
 func VerifyFinalized(ctx context.Context, image *genesis.Image, routeFile, dir string, through uint64, id common.Hash, scope TargetScope) ([]Settlement, error) {
+	history, err := VerifyFinalizedHistory(ctx, image, routeFile, dir)
+	if err != nil {
+		return nil, err
+	}
+	return SelectFinalized(history, through, id, scope)
+}
+
+// VerifyFinalizedHistory authenticates the entire supplied publication chain.
+// A mount must compare all of it with local finality before selecting a target.
+func VerifyFinalizedHistory(ctx context.Context, image *genesis.Image, routeFile, dir string) ([]Settlement, error) {
+	if dir == "" {
+		return nil, errors.New("missing publication evidence directory")
+	}
 	r, err := ReadRoute(routeFile, image)
 	if err != nil {
 		return nil, err
@@ -227,13 +240,15 @@ func VerifyFinalized(ctx context.Context, image *genesis.Image, routeFile, dir s
 	if err != nil {
 		return nil, err
 	}
-	if through == 0 || dir == "" || scope != FinalizedPrefix && id != index.AcceptedID {
-		return nil, errors.New("publication evidence authenticates a different target")
-	}
 	e := &Evidence{proof: publicationProof{Route: r.Identity, Index: index}}
-	settlements, err := e.verify(ctx, image, r, dir)
-	if err != nil {
-		return nil, err
+	return e.verify(ctx, image, r, dir)
+}
+
+// SelectFinalized selects a replay prefix from a verified publication chain.
+// The requested ID is a selector and carries no finality of its own.
+func SelectFinalized(settlements []Settlement, through uint64, id common.Hash, scope TargetScope) ([]Settlement, error) {
+	if through == 0 || len(settlements) == 0 || scope != FinalizedPrefix && id != settlements[len(settlements)-1].AcceptedID {
+		return nil, errors.New("publication evidence authenticates a different target")
 	}
 	for i, s := range settlements {
 		if s.Accepted.H == through && s.AcceptedID == id {

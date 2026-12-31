@@ -204,6 +204,35 @@ func (n *History) FinalizedCandidates(after uint64) []protocol.FinalizedRange {
 	return out
 }
 
+// FinalizedArchiveCandidate checks local availability before downloading a
+// Manifest. Installation independently binds both endpoints to local history.
+func (n *History) FinalizedArchiveCandidate(r protocol.HistoryEvidenceRange) *protocol.FinalizedRange {
+	_, end := availableEndpoints(n.settlement.facts(), r)
+	return end
+}
+
+func availableEndpoints(view *protocol.SettlementFacts, span protocol.HistoryEvidenceRange) (parent, end *protocol.FinalizedRange) {
+	if view == nil || span.Start == 0 {
+		return nil, nil
+	}
+	for i := range view.FinalizedRecords {
+		r := &view.FinalizedRecords[i]
+		if r.Outbox == nil {
+			continue
+		}
+		if r.Head.H == span.Start-1 {
+			parent = r
+		}
+		if r.Head.H == span.End && r.BatchCommitment == span.ID && r.RegisteredID != (common.Hash{}) {
+			end = r
+		}
+	}
+	if span.Start > 1 && parent == nil {
+		return nil, nil
+	}
+	return parent, end
+}
+
 func (n *History) FinalizedManifest(id common.Hash) ([]byte, error) {
 	return n.cl.Get(finalizedManifestKey(id))
 }
@@ -350,28 +379,23 @@ func (n *Node) installFinalizedRange(ctx context.Context, s da.SettledManifests,
 // and ends where they end, and requires their parent to be an authenticated
 // endpoint too. The endpoints between the manifests have no record.
 func (n *Node) finalizedEndpoints(view *protocol.SettlementFacts, s da.SettledManifests, id common.Hash) (*protocol.FinalizedRange, error) {
-	var end *protocol.FinalizedRange
 	m := s.Span()
-	parentOK := m.StartHeight == 1
-	for i := range view.FinalizedRecords {
-		r := &view.FinalizedRecords[i]
-		if r.Head.H == m.StartHeight-1 && r.Head.BlockID == m.ParentBlockID && r.Outbox != nil {
-			installed, err := n.Records().InstalledHeadAt(r.Head.H)
-			if err != nil {
-				return nil, err
-			}
-			outbox, err := n.InstalledOutbox(installed)
-			if err != nil {
-				return nil, err
-			}
-			parentOK = installed.BlockAnchor() == r.Head && outbox == *r.Outbox
-		}
-		if r.Head.H == m.EndHeight && r.BatchCommitment == id && r.Outbox != nil && r.RegisteredID != (common.Hash{}) {
-			end = r
-		}
-	}
-	if !parentOK || end == nil {
+	parent, end := availableEndpoints(view, protocol.HistoryEvidenceRange{Start: m.StartHeight, End: m.EndHeight, ID: id})
+	if end == nil {
 		return nil, errors.New("finalized settlement range lacks authenticated endpoints")
+	}
+	if m.StartHeight > 1 {
+		installed, err := n.Records().InstalledHeadAt(parent.Head.H)
+		if err != nil {
+			return nil, err
+		}
+		outbox, err := n.InstalledOutbox(installed)
+		if err != nil {
+			return nil, err
+		}
+		if parent.Head.BlockID != m.ParentBlockID || installed.BlockAnchor() != parent.Head || outbox != *parent.Outbox {
+			return nil, errors.New("finalized settlement parent differs from installed history")
+		}
 	}
 	return end, nil
 }
@@ -923,8 +947,8 @@ func (n *Node) replaceProofReference(batch ethdb.Batch, h uint64, intent *rangeI
 		if !has {
 			continue
 		}
-		ref, err := n.cl.Get(source)
-		if err != nil || len(ref) != 2*common.HashLength {
+		_, digest, err := storage.ReadRangeReference(n.cl, source)
+		if err != nil {
 			return errors.Join(err, errors.New("invalid installed proof reference"))
 		}
 		if intent.Finalized != nil {
@@ -933,8 +957,7 @@ func (n *Node) replaceProofReference(batch ethdb.Batch, h uint64, intent *rangeI
 			}
 			key = storage.FinalizedReplayKey(h)
 		}
-		copy(ref, intent.Artifact[:])
-		return batch.Put(key, ref)
+		return batch.Put(key, append(intent.Artifact.Bytes(), digest[:]...))
 	}
 	if intent.Finalized != nil {
 		return nil

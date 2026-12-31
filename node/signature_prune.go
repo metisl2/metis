@@ -79,37 +79,68 @@ func (n *History) SignatureReleaseCheckpoint() (protocol.FinalizedRange, common.
 	if err != nil || n.halted || p.Through == 0 || p.Through > n.head.H {
 		return f.Record, common.Hash{}, errors.Join(err, errors.New("no eligible signature release checkpoint"))
 	}
-	raw, err := n.cl.Get(finalityEvidenceKey(p.AcceptedID))
+	f, err = n.releaseCertificate(p.AcceptedID)
+	if err != nil || f.Record.Head.H != p.Through {
+		return protocol.FinalizedRange{}, common.Hash{}, errors.Join(err, errors.New("invalid retained signature release checkpoint"))
+	}
+	return f.Record, f.Route, nil
+}
+
+// CheckSignatureRelease reopens every retired interval touched by a Prepared
+// Batch. Its partition can begin and end inside different Accepted intervals.
+// The watermark limits the walk but cannot confer historical signer approval.
+func (n *History) CheckSignatureRelease(ctx context.Context, start, end uint64, instance common.Hash) error {
+	p, err := n.SignatureProgress()
+	if err != nil || n.halted || start == 0 || start > end || end > p.Through || p.Through > n.head.H {
+		return errors.Join(err, errors.New("prepared range outside signature retirement"))
+	}
+	for h := end; ; {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		id, _, err := storage.ReadRangeReference(n.cl, storage.FinalizedReplayKey(h))
+		if err != nil {
+			return err
+		}
+		f, err := n.releaseCertificate(id)
+		if err != nil {
+			return err
+		}
+		first, last := f.Manifests.First().StartHeight, f.Record.Head.H
+		if f.Route != instance || first > h || last < h || last > p.Through || (h != end && last != h) ||
+			(last == p.Through && id != p.AcceptedID) {
+			return errors.New("inconsistent signature retirement interval")
+		}
+		if first <= start {
+			return nil
+		}
+		h = first - 1
+	}
+}
+
+func (n *History) releaseCertificate(id common.Hash) (finalizedRangeEvidence, error) {
+	var f finalizedRangeEvidence
+	raw, err := n.cl.Get(finalityEvidenceKey(id))
 	if err != nil {
-		return f.Record, common.Hash{}, err
+		return f, err
 	}
 	if err := json.Unmarshal(raw, &f); err != nil {
-		return f.Record, common.Hash{}, err
+		return f, err
 	}
 	_, last, err := f.span()
 	if err != nil ||
 		f.Route == (common.Hash{}) ||
 		last.NetworkInstanceID != n.image.NetworkInstanceID() ||
-		f.Record.ID != p.AcceptedID ||
+		f.Record.ID != id ||
 		f.Record.RegisteredID == (common.Hash{}) ||
 		f.Record.Head.BlockID != last.LastBlockID ||
-		last.EndHeight != p.Through ||
-		f.Record.Head.H != p.Through ||
-		f.Record.Outbox == nil {
-		return protocol.FinalizedRange{}, common.Hash{}, errors.New("invalid retained signature release checkpoint")
+		f.Record.Head.H != last.EndHeight {
+		return f, errors.New("invalid retained signature release certificate")
 	}
-	installed, err := n.Records().InstalledHeadAt(p.Through)
-	if err != nil || installed.BlockAnchor() != f.Record.Head {
-		return protocol.FinalizedRange{}, common.Hash{}, errors.Join(err, errors.New("signature release checkpoint is outside installed history"))
+	if signing, err := n.verifyInstalledFinality(&f); err != nil || !signing {
+		return f, errors.Join(err, errors.New("checkpoint lacks historical signer approval"))
 	}
-	outbox, err := n.InstalledOutbox(installed)
-	if err != nil || outbox != *f.Record.Outbox {
-		return protocol.FinalizedRange{}, common.Hash{}, errors.Join(err, errors.New("signature release checkpoint Outbox mismatch"))
-	}
-	if signing, err := n.coordinator.verifyFinality(n.image, &f); err != nil || !signing {
-		return protocol.FinalizedRange{}, common.Hash{}, errors.Join(err, errors.New("checkpoint lacks historical signer approval"))
-	}
-	return f.Record, f.Route, nil
+	return f, nil
 }
 
 // PruneSignatureBatch is called under the coordinator after independent full

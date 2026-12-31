@@ -389,12 +389,7 @@ func (s *service) archiveManifests(ctx context.Context, id peer.ID, h uint64, ad
 	}
 	var local *protocol.FinalizedRange
 	if canProve {
-		for _, f := range s.node.History().FinalizedCandidates(h - 1) {
-			if f.Head.H == advertised.End && f.BatchCommitment == advertised.ID {
-				local = &f
-				break
-			}
-		}
+		local = s.node.History().FinalizedArchiveCandidate(advertised)
 		if local == nil {
 			return nil, nil
 		}

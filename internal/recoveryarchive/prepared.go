@@ -50,6 +50,9 @@ func ReleasePrepared(ctx context.Context, img *genesis.Image, n *node.Node, a *d
 	if err != nil {
 		return err
 	}
+	if err := n.CheckSignatureRelease(ctx, p.Manifest.StartHeight, p.Manifest.EndHeight, instance); err != nil {
+		return err
+	}
 	authority := img.SourceAuthority()
 	target := da.SettlementTarget{ChainID: authority.Chain.ChainID.String(), GenesisHash: authority.Genesis, Address: dest.Address, Instance: dest.Instance}
 	return a.ReleasePreparedSignatures(ctx, id, target, covered, n.Records().InstalledReplay)
