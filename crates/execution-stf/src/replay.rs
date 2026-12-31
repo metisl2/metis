@@ -115,8 +115,7 @@ impl<'a> ReplayWitness<'a> {
         Option<ExecutedBlock>,
         Vec<[u8; 32]>,
     )> {
-        use metis_protocol::{Hash, native::NativeParent, normal::Input};
-        use ssz::Decode;
+        use metis_protocol::{Hash, native::NativeParent};
         let Self {
             sections,
             mut native,
@@ -132,8 +131,8 @@ impl<'a> ReplayWitness<'a> {
             parent_execution_time: prev.timestamp,
         };
         let bidder = |bid: &Bid| native.bidder(bid, record.body.context.open_time);
-        let auth = if let Some(signed) = signed {
-            record.authenticate_signed(
+        let (auth, candidate) = if let Some(signed) = signed {
+            let candidate = record.authenticate_signed(
                 parent,
                 identity,
                 native.validator(),
@@ -141,10 +140,9 @@ impl<'a> ReplayWitness<'a> {
                 &signed.signatures(),
                 &signed.signer_keys,
             )?;
-            Vec::new()
+            (Vec::new(), candidate)
         } else {
-            record.authenticate_roles(parent, identity, native.validator(), bidder)?;
-            record.auth_roots()?
+            record.authenticate_obligations(parent, identity, native.validator(), bidder)?
         };
         ensure!(
             record.body.context.publication_plan == context.publication_plan.0,
@@ -158,14 +156,22 @@ impl<'a> ReplayWitness<'a> {
         let reveal_witnesses = signed.map(|record| &record.key_reveal_witnesses[..]);
         let witness_count_matches = match reveal_witnesses {
             Some(witnesses) => record
-                .key_reveal_witness_count()
+                .key_reveal_witness_count(&candidate)
                 .map(|count| count == witnesses.len()),
             None => Ok(true),
         };
         if !normal {
             ensure!(
                 native
-                    .apply(&record, reveal_witnesses, &[], hub, None, None)?
+                    .apply_input(
+                        &record,
+                        candidate.input(),
+                        reveal_witnesses,
+                        &[],
+                        hub,
+                        None,
+                        None
+                    )?
                     .root
                     .0
                     == head.consensus_root,
@@ -190,8 +196,8 @@ impl<'a> ReplayWitness<'a> {
             // Execute the attributed proposal as NORMAL; only discipline was committed on chain.
             record.header.kind = NORMAL;
         }
-        let input = Input::from_ssz_bytes(&record.original_input)
-            .map_err(|e| anyhow::anyhow!("input SSZ: {e:?}"))?;
+        let input = candidate.input().context("input SSZ")?;
+        let key_reveal_bytes = input.key_reveal_request_bytes();
         let h: Header = decode_exact(raw_header)?;
         ensure!(
             h.timestamp == record.body.context.execution_time
@@ -220,7 +226,6 @@ impl<'a> ReplayWitness<'a> {
         let mut items = vec![];
         let mut checkpoint = None;
         let mut prev = None;
-        let key_reveal_bytes = input.key_reveal_request_bytes();
         let mut reveal_family = false;
         for raw in requests {
             let (&ty, data) = raw.split_first().context("empty request family")?;
@@ -252,8 +257,9 @@ impl<'a> ReplayWitness<'a> {
             "missing key reveal request"
         );
         let penalty_gwei = native.penalty_gwei();
-        let effects = native.apply(
+        let effects = native.apply_input(
             &record,
+            Some(input),
             reveal_witnesses,
             &items,
             hub,
@@ -265,11 +271,15 @@ impl<'a> ReplayWitness<'a> {
             "native post root mismatch"
         );
         ensure!(witness_count_matches?, "incorrect key reveal witness count");
+
+        // Nothing below reads the candidate from the record: the transactions
+        // are slices of its bytes, not copies.
+        let original = Bytes::from(Vec::from(std::mem::take(&mut record.original_input)));
         let txs = input
             .transactions
             .iter()
-            .map(|tx| Bytes::copy_from_slice(tx))
-            .collect::<Vec<_>>();
+            .map(|tx| original.slice(tx.clone()))
+            .collect::<Vec<Bytes>>();
         let candidate_hash = keccak256(raw_header);
         let tx_len: usize = txs
             .iter()

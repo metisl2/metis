@@ -4,9 +4,11 @@ use crate::{
     derive_block_id,
     key_reveal::{KeyRevealSidecar, MAX_KEY_REVEALS_PER_CANDIDATE},
     normal::{MAX_REPLAY_SIGNATURE_COUNT, ReplayInputs},
+    signature::verify_ml_dsa_65,
 };
 use alloy_primitives::{B256, Keccak256, keccak256};
 use anyhow::{Context, Result, ensure};
+use ml_dsa::{MlDsa65, VerifyingKey};
 use tree_hash::TreeHash;
 
 pub const SIGNATURE_PUBLIC_VALUES_BYTES: usize = 152;
@@ -112,6 +114,55 @@ pub fn append_auth_height(prior: B256, height: u64, roots: &[[u8; 32]]) -> Resul
     Ok(hash.finalize())
 }
 
+/// A key of the Batch, with what verifying under it derives from its bytes.
+struct Signer {
+    key: SigningKey,
+    id: [u8; 32],
+    expanded: VerifyingKey<MlDsa65>,
+}
+
+/// The keys that have signed in this Batch: the validator signs every height,
+/// and few sequencers win the Bids.
+struct Signers {
+    network: [u8; 32],
+    policy: SignaturePolicy,
+    known: Vec<Signer>,
+}
+
+impl Signers {
+    /// Expands a new key only if it is the one named, and keeps it only if
+    /// its signature is valid.
+    fn verify(
+        &mut self,
+        key: &SigningKey,
+        key_id: [u8; 32],
+        digest: &[u8; 32],
+        signature: &[u8],
+    ) -> Result<()> {
+        let known = self.known.iter().find(|signer| signer.key == *key);
+        let id = known.map_or_else(|| key.id(self.network), |signer| signer.id);
+        ensure!(id == key_id, "signature witness KeyID mismatch");
+        let verify = |expanded: &_| {
+            ensure!(
+                verify_ml_dsa_65(expanded, digest, signature),
+                "invalid native signature"
+            );
+            Ok(())
+        };
+        if let Some(signer) = known {
+            return verify(&signer.expanded);
+        }
+        let expanded = self.policy.parse(key).context("invalid native signature")?;
+        verify(&expanded)?;
+        self.known.push(Signer {
+            key: key.clone(),
+            id,
+            expanded,
+        });
+        Ok(())
+    }
+}
+
 /// Checks signatures and exact journal contents for one complete range. The
 /// caller supplies the signature proof version pinned by the
 /// approved program. State authentication must independently match the journal
@@ -119,8 +170,8 @@ pub fn append_auth_height(prior: B256, height: u64, roots: &[[u8; 32]]) -> Resul
 pub struct SignatureBatchVerifier<'a> {
     schedule: crate::ReplaySchedule<'a>,
     expected: SignaturePublicValues,
-    policy: SignaturePolicy,
     enrollment: SignaturePolicy,
+    signers: Signers,
     parent_time: Option<u64>,
     height: u64,
     parent: B256,
@@ -141,8 +192,12 @@ impl<'a> SignatureBatchVerifier<'a> {
         );
         Ok(Self {
             schedule,
-            policy: SignaturePolicy::signing(expected.protocol_version)?,
             enrollment: SignaturePolicy::enrollment(expected.protocol_version)?,
+            signers: Signers {
+                network: expected.network_instance_id.0,
+                policy: SignaturePolicy::signing(expected.protocol_version)?,
+                known: Vec::new(),
+            },
             parent_time: None,
             height: expected.start_height - 1,
             parent: expected.parent_block_id,
@@ -190,14 +245,8 @@ impl<'a> SignatureBatchVerifier<'a> {
             "incomplete signature witness"
         );
         for ((statement, key), signature) in statements.iter().zip(keys).zip(signatures) {
-            ensure!(
-                key.id(inputs.body.context.network_instance_id) == statement.key_id,
-                "signature witness KeyID mismatch"
-            );
-            ensure!(
-                self.policy.verify(key, &statement.digest, signature),
-                "invalid native signature"
-            );
+            self.signers
+                .verify(key, statement.key_id, &statement.digest, signature)?;
         }
         let pops = inputs.key_reveal_auth_inputs()?;
         ensure!(pops.len() == reveals.len(), "incomplete key reveal witness");
@@ -303,5 +352,57 @@ impl SignatureAggregation {
             "signature aggregation endpoint or commitment mismatch"
         );
         Ok(self.expected)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ml_dsa::{Keypair as _, signature::Signer as _};
+
+    #[test]
+    fn only_a_named_key_with_a_valid_signature_is_kept() {
+        let network = [7; 32];
+        let digest = [9; 32];
+        let signer = |seed: u8| {
+            let secret = ml_dsa::SigningKey::<MlDsa65>::from_seed(&[seed; 32].into());
+            let key = SigningKey {
+                algorithm: crate::ML_DSA_65_ALGORITHM,
+                public_key: secret.verifying_key().encode().to_vec().try_into().unwrap(),
+            };
+            (key, secret.sign(&digest).encode().to_vec())
+        };
+        let (key, signature) = signer(1);
+        let (other, other_signature) = signer(2);
+        let id = key.id(network);
+        let mut signers = Signers {
+            network,
+            policy: SignaturePolicy::signing(ProtocolVersion(1)).unwrap(),
+            known: Vec::new(),
+        };
+
+        // Another key, even with its own valid signature.
+        let err = signers.verify(&other, id, &digest, &other_signature);
+        assert_eq!(
+            err.unwrap_err().to_string(),
+            "signature witness KeyID mismatch"
+        );
+        assert!(signers.known.is_empty());
+        let err = signers.verify(&key, id, &digest, &other_signature);
+        assert_eq!(err.unwrap_err().to_string(), "invalid native signature");
+        assert!(signers.known.is_empty());
+
+        // Kept once, and still checked every time.
+        for _ in 0..2 {
+            signers.verify(&key, id, &digest, &signature).unwrap();
+            assert_eq!(signers.known.len(), 1);
+        }
+        assert!(
+            signers
+                .verify(&key, other.id(network), &digest, &signature)
+                .is_err()
+        );
+        assert!(signers.verify(&key, id, &[8; 32], &signature).is_err());
+        assert_eq!(signers.known.len(), 1);
     }
 }
