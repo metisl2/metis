@@ -207,10 +207,12 @@ supplies no authority to halt.
 Before downloading a finalized suffix, use the local Accepted record
 and the first committed Manifest to check historical program approval
 for the node's role. The installation coordinator still authenticates
-the complete opening and rechecks approval. During Archive audit, when
-local finality or its approval is missing, independently verified
-Signature Proof coverage remains usable. Neither path can retry past a
-confirmed conflict.
+the complete opening and rechecks approval. During Archive audit, check
+local finality before fetching a peer’s Manifest when a Signature Proof
+is also available. Missing local evidence, missing program approval or
+an unavailable Manifest permits the independent Signature Proof path.
+Stop on installation failure. Neither path can retry past a confirmed
+conflict.
 
 Reconcile the installed overlap before publishing missing records or fetching the suffix. An inconsistent BlockID can trigger an evidence lookup. A claimed Head cannot cause SafetyHalt. Verify signatures, parent continuity, the replay result and the complete advertised Head at the matching height. A proof that advances past the sample still checks the overlap. Preserve the original SignedHeader receipt time and PBTS rules.
 

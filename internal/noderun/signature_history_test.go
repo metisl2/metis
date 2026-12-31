@@ -836,4 +836,16 @@ func TestArchiveIndependentProofFallback(t *testing.T) {
 	if err := verify(); err != nil {
 		t.Errorf("audit after adding second route failed: %v", err)
 	}
+	var requests atomic.Int32
+	mirror.host.ServeFinalizedManifests(func(common.Hash) ([]byte, error) {
+		requests.Add(1)
+		return nil, p2p.ErrMissingHistory
+	})
+	if err := verify(); err != nil || requests.Load() != 0 {
+		t.Errorf("audit without local finality requested %d unavailable Manifests: %v", requests.Load(), err)
+	}
+	check(client.node.PublishSettlement(view))
+	if err := verify(); err != nil || requests.Load() == 0 {
+		t.Errorf("missing peer Manifest blocked independent proof: %v", err)
+	}
 }

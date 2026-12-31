@@ -341,33 +341,15 @@ func (s *service) replayProvenArchiveHeight(ctx context.Context, id peer.ID, cur
 	}
 	var end uint64
 	var proof *protocol.ProofArtifact
-	var m da.SettledManifests
-	if page.FinalizedRange.Start != 0 {
-		m, err = s.host.FetchFinalizedManifest(ctx, id, page.FinalizedRange.ID)
-		if err != nil {
-			return cur, nil, archiveFetchError(ctx, id, err)
-		}
-		end = m.Last().EndHeight
-		if m.First().StartHeight > h || end < h {
-			return cur, nil, errors.New("archive manifest excludes replay height")
-		}
-		// A remote finalized range is usable only with matching local L1
-		// facts and approval. A standalone proof can independently cover H.
-		if s.proofVerifier != nil && page.SignatureRange.Start != 0 {
-			available := false
-			for _, f := range s.node.History().FinalizedCandidates(h - 1) {
-				if f.Head.H == end && f.BatchCommitment == page.FinalizedRange.ID {
-					available = s.node.CheckFinalizedDownload(f, m.First(), false) == nil
-					break
-				}
-			}
-			if !available {
-				m = nil
-			}
-		}
+	canProve := s.proofVerifier != nil && page.SignatureRange.Start != 0
+	m, err := s.archiveManifests(ctx, id, h, page.FinalizedRange, canProve)
+	if err != nil {
+		return cur, nil, err
 	}
-	if m == nil {
-		if s.proofVerifier == nil || page.SignatureRange.Start == 0 {
+	if m != nil {
+		end = m.Last().EndHeight
+	} else {
+		if !canProve {
 			return cur, nil, errors.New("archive lacks supported history evidence")
 		}
 		proof, err = s.host.FetchSignatureEvidence(ctx, id, h, s.proofConfig.MaxProofBytes(), maxSignatureSyncHeights, false)
@@ -396,6 +378,41 @@ func (s *service) replayProvenArchiveHeight(ctx context.Context, id peer.ID, cur
 		return cur, nil, s.confirmArchiveFailure(err)
 	}
 	return next, r, nil
+}
+
+// An advertisement is not authorization. With an independent proof route,
+// check local availability before requesting the peer's Manifest. Only
+// retrieval and policy selection can fall back. Installation errors are final.
+func (s *service) archiveManifests(ctx context.Context, id peer.ID, h uint64, advertised protocol.HistoryEvidenceRange, canProve bool) (da.SettledManifests, error) {
+	if advertised.Start == 0 {
+		return nil, nil
+	}
+	var local *protocol.FinalizedRange
+	if canProve {
+		for _, f := range s.node.History().FinalizedCandidates(h - 1) {
+			if f.Head.H == advertised.End && f.BatchCommitment == advertised.ID {
+				local = &f
+				break
+			}
+		}
+		if local == nil {
+			return nil, nil
+		}
+	}
+	m, err := s.host.FetchFinalizedManifest(ctx, id, advertised.ID)
+	if err != nil {
+		if canProve {
+			return nil, ctx.Err()
+		}
+		return nil, archiveFetchError(ctx, id, err)
+	}
+	if m.First().StartHeight > h || m.Last().EndHeight < h {
+		return nil, errors.New("archive manifest excludes replay height")
+	}
+	if local != nil && s.node.CheckFinalizedDownload(*local, m.First(), false) != nil {
+		return nil, ctx.Err()
+	}
+	return m, nil
 }
 
 // A range proof authorizes installation. The archive must also serve the
