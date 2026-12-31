@@ -3,15 +3,15 @@ package dabuilder
 import (
 	"crypto/mldsa"
 	"crypto/rand"
-	"github.com/metisl2/metis/da"
-	"github.com/metisl2/metis/internal/l1sync"
-	"github.com/metisl2/metis/internal/testarchive"
 	"os"
 	"path/filepath"
 	"slices"
 	"testing"
 
+	"github.com/metisl2/metis/da"
 	"github.com/metisl2/metis/genesis"
+	"github.com/metisl2/metis/internal/l1sync"
+	"github.com/metisl2/metis/internal/testarchive"
 	"github.com/metisl2/metis/node"
 	"github.com/metisl2/metis/protocol"
 )

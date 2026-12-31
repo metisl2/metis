@@ -193,6 +193,18 @@ Expect one `RangeAccepted` with the exact ordered IDs, their commitment and P. O
 
 For external signature workers, pass `--prover-token-file FILE` to `builder run` or `archive serve`. Configure a private bearer token containing at least 32 non-whitespace bytes. Bind the listener to loopback and use authenticated TLS termination or a protected tunnel for remote access. The worker discovers durable batches from `GET /batches`. With the bearer credential it reads `GET /prover/batches/{BatchID}/heights/{H}/{part}`. The three SSZ parts are `replay`, `signature` and `signer-keys`. HTTP byte ranges support resumption. Verify the signature sidecar's RecordHash against the complete canonical replay bytes, and authenticate the two role openings against the historical parent state. The [external prover interface](../../prover/tasks.go) defines the logical task and artifact operations; the Prepared HTTP service currently exposes frozen input reads.
 
+### Export inputs from a finalized publication offline
+
+Use the same closed node and Prepared archive. Set `EVIDENCE` to the directory containing `publications.json` and its authenticated L1 blocks. Choose `ACCEPTED_ID` independently for the final Batch height. Supply the original BatchIDs in publication order.
+
+```sh
+metis-da inputs export --network "$SOURCE" --datadir "$CLOSED_NODE" \
+  --route "$ROUTE" --archive "$PREPARED" --l1-evidence "$EVIDENCE" \
+  --accepted-id "$ACCEPTED_ID" --blobs confirmed.blobs "$FIRST_BATCH_ID" "$SECOND_BATCH_ID"
+```
+
+Check the summary’s Target, parent, post-state and Outbox. Every included settlement endpoint and exact Batch partition must match. Omit both evidence flags to use the live canonical route for unsettled work.
+
 ### Releasing completed Prepared witnesses
 
 Use the original Prepared archive and the node directory that holds the CL signature-pruning checkpoint. Stop processes holding either database before offline maintenance. Use the approved settlement route for the task and a JSON array of the two configured recovery mounts, each containing `FailureDomain` and `Root`. Relative roots resolve against the array file's directory.
@@ -388,15 +400,3 @@ Compare H, E, BlockID, both state roots, execution hash and Outbox with the inst
 Keep access to a Beacon archive that serves the checkpoint state at its registered slot. A provider may prune the lookup by state root first. On first use, the collector reads `/eth/v2/debug/beacon/states/{slot}` and checks the decoded SSZ state against the registered root before caching `accepted-finality/$CP.checkpoint.ssz`. Keep this file to open additional records after pruning. A missing state needs an archive with the same history. On a root mismatch check the network, checkpoint, rules and provider before retrying.
 
 Retain `accepted-finality/$CP.registration.json`, `$CP.registry.json` and `$ACCEPTED_ID.$CP.evidence.json` together with the approved inputs. These contain the registration preimage, authenticated finalized Ethereum state and proxy proofs, historical SSZ and Settlement openings. Use the same verification command offline. A checkpoint may cover several records. Keep a separate opening for each one. For online backing or solvency checks the collector selects the earliest authenticated execution block covering the record. Preserve `native-backing.json`, `native-backing.openings.json` and `native-backing.receipts.json.gz` together for the [opening checks](bridge-executor.md#verify-bridge-solvency-at-a-historical-checkpoint). Offline checks use the recorded checkpoint so later registrations cannot change the state against which the account proofs open. Re-run collection after interruption and check the registration account nonce and canonical inclusion before retrying a transaction. Preserve conflicting authenticated IDs and stop affected operations.
-
-### Export inputs from a finalized publication offline
-
-Close the node and Prepared Archive. Use the approved route, the verified L1 publication directory and the independently selected AcceptedID at the last Batch height. Supply the original BatchIDs in publication order.
-
-```sh
-metis-da inputs export --network "$NETWORK" --datadir "$DATADIR" \
-  --route "$ROUTE" --archive "$PREPARED" --l1-evidence "$EVIDENCE" \
-  --accepted-id "$ACCEPTED_ID" --blobs "$BLOBS" "$BATCH_ID"
-```
-
-Check the summary’s Target, parent, post-state and Outbox. Every included settlement endpoint and exact Batch partition must match. Omit both evidence flags to use the live canonical route for unsettled work.

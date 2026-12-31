@@ -227,6 +227,14 @@ func TestFinalizedReplayRetainsSource(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The Codec 1 UPDATE requires an independent History opening.
+	parent := n.Head()
+	if input.BuildContext().PublicationPlan == image.GenesisAnchorRoot() {
+		t.Fatal("test needs a native UPDATE")
+	}
+	if err := n.ApplyAcceptedReplay(t.Context(), &input); err == nil || n.Head() != parent || n.Halted() {
+		t.Fatalf("missing History Witness must leave the installed parent retryable: %v", err)
+	}
 	if err := n.StageHistory(&src); err != nil {
 		t.Fatal(err)
 	}
