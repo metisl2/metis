@@ -59,7 +59,7 @@ func installRecords(ctx context.Context, n *metisnode.Node, history, signed stri
 	output := json.NewEncoder(verified)
 	for i := range records {
 		h := m.StartHeight + uint64(i)
-		raw, err := readSignedReplay(signed, h, records[i])
+		raw, err := settled.ReadSignedReplay(signed, h, records[i])
 
 		if err == nil && h > n.Head().H {
 			err = settled.StageHistory(n, history, &records[i])
@@ -87,32 +87,6 @@ func installRecords(ctx context.Context, n *metisnode.Node, history, signed stri
 		}
 	}
 	return nil
-}
-
-func readSignedReplay(dir string, height uint64, expected protocol.ReplayRecord) ([]byte, error) {
-	file, err := os.Open(filepath.Join(dir, fmt.Sprintf("%d.ssz", height))) // #nosec G304 -- independent archive selected by operator.
-	if errors.Is(err, os.ErrNotExist) {
-		return nil, fmt.Errorf("SIGNATURE_AUTH_PENDING: missing signed height %d", height)
-	}
-	if err != nil {
-		return nil, err
-	}
-	raw, err := io.ReadAll(io.LimitReader(file, protocol.MaxRecordBytes+1))
-	if err := errors.Join(err, file.Close()); err != nil {
-		return nil, err
-	}
-	record, err := protocol.DecodeRecord(raw)
-	if err != nil {
-		return nil, err
-	}
-	inputs, err := record.ReplayInputs()
-	if err != nil {
-		return nil, err
-	}
-	if !inputs.EqualInputs(&expected) {
-		return nil, errors.New("signed record differs from published replay inputs")
-	}
-	return raw, nil
 }
 
 func readBatch(path string, schedule protocol.Schedule) (da.BatchManifest, []protocol.ReplayRecord, error) {

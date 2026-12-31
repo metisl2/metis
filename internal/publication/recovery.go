@@ -26,6 +26,7 @@ type Evidence struct {
 	proof  publicationProof
 	image  *genesis.Image
 	ranges map[common.Hash]*verifiedRange
+	order  []common.Hash
 	// The first use of each program bounds the approval check to the
 	// requested prefix without walking every settlement at each commit.
 	programs map[historyProgram]*verifiedRange
@@ -41,11 +42,25 @@ type publicationProof struct {
 func (e *Evidence) Route() settlementview.Identity { return e.proof.Route }
 func (e *Evidence) Target() common.Hash            { return e.proof.Index.AcceptedID }
 
-// SameProof is scoped to a single verification, even for identical targets
-// restored from independent mounts.
-func (e *Evidence) SameProof(other *Evidence) bool {
-	return e != nil && other != nil && e.ranges[e.Target()] != nil && e.ranges[e.Target()] == other.ranges[e.Target()]
+// Prefix requires the original ordered ranges from one verification. A caller
+// may stop at a complete earlier endpoint, never omit a predecessor.
+func Prefix(image *genesis.Image, groups []Settlement) (*Evidence, error) {
+	if len(groups) == 0 {
+		return nil, errors.New("finalized publication evidence required")
+	}
+	e, err := groups[0].FinalizedEvidence()
+	if err != nil || e == nil || e.image != image || len(groups) > len(e.order) {
+		return nil, errors.New("unauthenticated finalized publication")
+	}
+	for i, g := range groups {
+		if g.AcceptedID != e.order[i] || !g.matches(e.ranges[g.AcceptedID]) || g.finalized != e.ranges[g.AcceptedID] {
+			return nil, errors.New("inconsistent finalized publication prefix")
+		}
+	}
+	return e, nil
 }
+
+func (e *Evidence) IDs() []common.Hash { return slices.Clone(e.order) }
 
 // MarshalJSON preserves the complete original proof for a conflict report.
 func (e *Evidence) MarshalJSON() ([]byte, error) { return json.Marshal(e.proof) }
@@ -280,6 +295,7 @@ func (e *Evidence) verify(ctx context.Context, image *genesis.Image, r Route, di
 		program := historyProgram{s.Accepted.ProofConfigHash, image.Schedule.VersionAt(first.StartExecutionTime), first.DACodecVersion}
 		settlements[i].retain(e, program.policy(approve))
 		e.ranges[s.AcceptedID] = settlements[i].finalized
+		e.order = append(e.order, s.AcceptedID)
 		if e.programs[program] == nil {
 			e.programs[program] = settlements[i].finalized
 		}

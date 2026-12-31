@@ -169,6 +169,17 @@ Locking down Go/geth/Pebble v2 version, DB format, initialization/platform/param
 
 Allowed for reconstruction via verifiable archive/historical reference; does not allow keeping only a hash, cache, or a generic receipt success flag. See §7.2 for the range of input for replay. All signed Bids correspond to the original candidates, which must be durable; being replaced by a subsequent bid increase does not automatically remove their potential selection/recovery references. Cleanup must be mutually exclusive with references, tasks, and the original responsibilities. Local signing/success audit records for failed recovery rounds are saved according to the operating responsibility, and there is no requirement for the entire round to enter the regular H-based specification Replay. The DA Archive saves the complete original Blob/Manifest before release; verification of independent redundant archives and recovery is performed before creating a single copy for pruning. Snapshots rely on the specific Accepted-finalized StateAnchor authentication CL/EL dual roots and cannot replace the native signing responsibilities.
 
+A disposable replay may evaluate a transition conditionally. Publishing its
+generation requires verified evidence for the entire prefix, each ordered
+Manifest and each Accepted endpoint including its Outbox. A single descriptor
+selects the L1 proof and the last complete AcceptedID installed under it.
+Only the generation switch publishes the descriptor, cursor and CL/EL data.
+Reopening verifies the L1 proof, interval permissions and commitments before
+replaying unsigned rows. An unbound local record hash cannot reopen a node.
+Resuming skips only complete, reauthenticated intervals above the imported
+snapshot. Any supplied overlapping History is checked at its original parent.
+A signing journal also needs explicit permission for each unsigned interval.
+
 #### 8.3.2 Snapshot Import and Service Coverage
 
 The SSZ Value/SMT Node/Witness reachable through CL Root is consistent with the root level. It includes Heap ordering, FIFO Head/Tail/unpaid/anti-duplication, native configuration, nominations, registration, discipline, historical payment records and cumulative totals; the same recent EL Anchor, real EVM Registry/Owner/rate/fund hub queue, Bridge/Outbox, L1Origin historical projection and parent L1Anchor, as well as signing responsibilities, are recovered simultaneously. Before GC/Compaction/Archive pruning, the required historical reachability is proven, but old benefits/unpaid/global counts/RootIdentity are not cleared, or the history is replaced with a new Owner/Executor. When there is a lack of historical bridge Proof, affected messages are rejected, and consumed/recoveries or mandatory block output obligations are not reported. Signer security does not rely on ordinary Snapshot rollbacks. FinalityTracker is rebuilt independently and is not a Snapshot state authentication field.

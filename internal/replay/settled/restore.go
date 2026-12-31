@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 
@@ -96,8 +97,9 @@ func Restore(ctx context.Context, image *genesis.Image, n *metisnode.Node, histo
 	if err != nil || claims.BatchCommitment != settlement.Accepted.BatchCommitment {
 		return protocol.Head{}, &Gap{last.Manifest.EndHeight, last.BatchID, nil, errors.Join(err, errors.New("settlement Batch commitment or execution rules differ from Accepted"))}
 	}
+	unsigned := settlement.AllowsUnsigned()
 	for _, batch := range settlement.Batches {
-		if gap := replayBatch(ctx, image, n, history, batch, read); gap != nil {
+		if gap := replayBatch(ctx, image, n, history, batch, read, unsigned); gap != nil {
 			return protocol.Head{}, gap
 		}
 	}
@@ -113,7 +115,7 @@ func Restore(ctx context.Context, image *genesis.Image, n *metisnode.Node, histo
 // commitment, and the installed head at its last height must be the block the
 // Manifest registered. This is everything a Batch inside a settlement can be
 // checked against; the caller compares the settlement's endpoint with Accepted.
-func replayBatch(ctx context.Context, image *genesis.Image, n *metisnode.Node, history string, batch publication.Batch, read BlobReader) *Gap {
+func replayBatch(ctx context.Context, image *genesis.Image, n *metisnode.Node, history string, batch publication.Batch, read BlobReader, unsigned bool) *Gap {
 	m := batch.Manifest
 	bad := func(height uint64, blobIndex *int, cause error) *Gap {
 		return &Gap{height, batch.BatchID, blobIndex, cause}
@@ -145,7 +147,18 @@ func replayBatch(ctx context.Context, image *genesis.Image, n *metisnode.Node, h
 	}
 	for i := range records {
 		h := m.StartHeight + uint64(i)
-		if err := Apply(ctx, n, history, h, &records[i]); err != nil {
+		if !unsigned && h > n.Head().H {
+			raw, err := ReadSignedReplay(history, h, records[i])
+			if err == nil {
+				err = StageHistory(n, history, &records[i])
+			}
+			if err == nil {
+				err = n.Import(ctx, raw)
+			}
+			if err != nil {
+				return bad(h, nil, err)
+			}
+		} else if err := Apply(ctx, n, history, h, &records[i]); err != nil {
 			return bad(h, nil, err)
 		}
 	}
@@ -185,7 +198,7 @@ func Apply(ctx context.Context, n *metisnode.Node, history string, height uint64
 			}
 			return &Conflict{Height: height, InstalledBlockID: id, PublishedBlockID: incoming, PublishedHeader: &input.Header, Reason: reason}
 		}
-		return nil
+		return CheckHistory(ctx, n, history, input)
 	}
 	if err := StageHistory(n, history, input); err != nil {
 		return err
@@ -220,16 +233,80 @@ func Endpoint(n *metisnode.Node, settlement publication.Settlement) (protocol.He
 	return head, nil
 }
 
-func StageHistory(n *metisnode.Node, dir string, r *protocol.ReplayRecord) error {
-	if dir == "" {
-		return nil
-	}
-	src, err := jsonfile.Read[l1source.History](filepath.Join(dir, fmt.Sprintf("%d.history.json", r.BuildContext().Height)))
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
-	if err != nil {
+func CheckHistory(ctx context.Context, n *metisnode.Node, dir string, r *protocol.ReplayRecord) error {
+	h, err := readHistory(dir, r.Header.Height)
+	if err != nil || h == nil {
 		return err
 	}
-	return n.StageReplayHistory(&src, r)
+	return n.CheckReplayHistory(ctx, h, r)
+}
+
+func StageHistory(n *metisnode.Node, dir string, r *protocol.ReplayRecord) error {
+	h, err := readHistory(dir, r.Header.Height)
+	if err != nil || h == nil {
+		return err
+	}
+	return n.StageReplayHistory(h, r)
+}
+
+func readHistory(dir string, height uint64) (*l1source.History, error) {
+	if dir == "" {
+		return nil, nil
+	}
+	src, err := jsonfile.Read[l1source.History](filepath.Join(dir, fmt.Sprintf("%d.history.json", height)))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	return &src, err
+}
+
+// ReadSignedReplay requires the exact native inputs before signature verification.
+func ReadSignedReplay(dir string, height uint64, expected protocol.ReplayRecord) ([]byte, error) {
+	if dir == "" {
+		return nil, fmt.Errorf("SIGNATURE_AUTH_PENDING: require signed Archive record at H%d", height)
+	}
+	file, err := os.Open(filepath.Join(dir, fmt.Sprintf("%d.ssz", height))) // #nosec G304 -- independent archive selected by operator.
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("SIGNATURE_AUTH_PENDING: missing signed height %d", height)
+	}
+	if err != nil {
+		return nil, err
+	}
+	raw, err := io.ReadAll(io.LimitReader(file, protocol.MaxRecordBytes+1))
+	if err := errors.Join(err, file.Close()); err != nil {
+		return nil, err
+	}
+	record, err := protocol.DecodeRecord(raw)
+	if err != nil {
+		return nil, err
+	}
+	inputs, err := record.ReplayInputs()
+	if err != nil {
+		return nil, err
+	}
+	if !inputs.EqualInputs(&expected) {
+		return nil, errors.New("signed record differs from published replay inputs")
+	}
+	return raw, nil
+}
+
+// CheckOverlap still checks explicitly supplied material when a durable
+// checkpoint lets us skip downloading the range again.
+func CheckOverlap(ctx context.Context, n *metisnode.Node, dir string, b publication.Batch) *Gap {
+	for h := b.Manifest.StartHeight; ; h++ {
+		src, err := readHistory(dir, h)
+		if err == nil && src != nil {
+			var r protocol.ReplayRecord
+			r, err = n.Records().InstalledReplay(h)
+			if err == nil {
+				err = n.CheckReplayHistory(ctx, src, &r)
+			}
+		}
+		if err != nil {
+			return &Gap{Height: h, BatchID: b.BatchID, Cause: err}
+		}
+		if h == b.Manifest.EndHeight {
+			return nil
+		}
+	}
 }

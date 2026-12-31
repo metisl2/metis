@@ -39,13 +39,9 @@ type replayCheckpoint struct {
 }
 
 func Finalized(ctx context.Context, out io.Writer, image *genesis.Image, dir, history, snapshot string, resume bool, settlements []publication.Settlement, sources BlobSources) (err error) {
-	if len(settlements) == 0 {
-		return errors.New("finalized publication evidence required")
-	}
-	for _, settlement := range settlements {
-		if !settlement.Finalized() {
-			return errors.New("unauthenticated finalized publication")
-		}
+	proof, err := publication.Prefix(image, settlements)
+	if err != nil {
+		return err
 	}
 	stage, err := newReplayWorkspace(ctx, dir, image, resume, snapshot)
 	if err != nil {
@@ -55,20 +51,36 @@ func Finalized(ctx context.Context, out io.Writer, image *genesis.Image, dir, hi
 	n := stage.node
 	last := settlements[len(settlements)-1]
 	result := replayResult{TargetAcceptedID: last.AcceptedID, CommonHead: n.Head(), VerifiedThrough: n.Head().H}
+	defer func() { err = errors.Join(err, json.NewEncoder(out).Encode(result)) }()
 	through := result.VerifiedThrough
 	checkpointPath := filepath.Join(stage.dir, "genesis", replayCheckpointFile)
 	if resume || snapshot != "" {
+		if snapshot != "" {
+			result.CommonHead, result.VerifiedThrough = n.Records().GenesisHead(), 0
+		}
+		all := settlements
 		settlements, through, err = resumeReplay(n, checkpointPath, settlements, snapshot != "")
 		if err != nil {
 			return err
 		}
-		result.VerifiedThrough = through
-		if snapshot != "" {
-			// The snapshot exists only in the disposable workspace until publish.
-			result.CommonHead, result.VerifiedThrough = n.Records().GenesisHead(), 0
+		if snapshot == "" {
+			result.VerifiedThrough = through
+		}
+		if history != "" {
+			base, _ := n.SnapshotHead()
+			for _, previous := range all[:len(all)-len(settlements)] {
+				if previous.Accepted.H <= base.H {
+					continue
+				}
+				for _, b := range previous.Batches {
+					if gap := settled.CheckOverlap(ctx, n, history, b); gap != nil {
+						result.Gap = gap
+						return gap
+					}
+				}
+			}
 		}
 	}
-	defer func() { err = errors.Join(err, json.NewEncoder(out).Encode(result)) }()
 	for _, settlement := range settlements {
 		head, gap := replayToCheckpoint(ctx, image, n, history, checkpointPath, settlement, sources)
 		if gap != nil {
@@ -88,6 +100,10 @@ func Finalized(ctx context.Context, out io.Writer, image *genesis.Image, dir, hi
 		return result.Gap
 	}
 	if len(settlements) != 0 || snapshot != "" {
+		if err = n.BindRecovery(ctx, proof, last.AcceptedID); err != nil {
+			result.Gap = &settled.Gap{Height: last.Accepted.H, BatchID: last.Batches[len(last.Batches)-1].BatchID, Cause: err}
+			return result.Gap
+		}
 		if err = stage.publish(ctx); err != nil && !stage.published {
 			return err
 		}
@@ -103,10 +119,15 @@ func finalizedFailure(n *metisnode.Node, settlement publication.Settlement, caus
 	if !ok {
 		return cause
 	}
+	proof, err := settlement.FinalizedEvidence()
+	if err != nil {
+		return errors.Join(cause, err)
+	}
 	raw, err := json.Marshal(struct {
+		Proof       *publication.Evidence
 		Conflict    *settled.Conflict
 		Publication publication.Settlement
-	}{conflict, settlement})
+	}{proof, conflict, settlement})
 	if err != nil {
 		return errors.Join(cause, err)
 	}
@@ -206,6 +227,14 @@ func resumeReplay(n *metisnode.Node, path string, settlements []publication.Sett
 		}
 		if settlement.AcceptedID != saved.AcceptedID {
 			break
+		}
+		if settlement.Finalized() {
+			base, _ := n.SnapshotHead()
+			for _, prior := range settlements[:i+1] {
+				if prior.Accepted.H > base.H && !n.Recovered(prior.Accepted.H, prior.AcceptedID) {
+					return nil, 0, errors.New("replay checkpoint lacks complete authenticated intervals")
+				}
+			}
 		}
 		return settlements[i+1:], actual.H, nil
 	}

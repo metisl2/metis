@@ -193,6 +193,22 @@ func TestUnsignedReplayWorkspace(t *testing.T) {
 		if err := saveReplayCheckpoint(filepath.Dir(path), path, replayCheckpoint{batch.AcceptedID, post}); err != nil {
 			t.Fatal(err)
 		}
+		for i := range inputs {
+			got, err := stage.node.Records().InstalledReplay(uint64(i + 1))
+			if err != nil || got.Header != inputs[i].Header {
+				t.Fatalf("unsigned replay record unavailable in workspace at H%d: %v", i+1, err)
+			}
+			hdr, err := signed.Records().SignedHeaderAt(inputs[i].Header.Height)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := stage.node.CheckInstalledHeader(hdr); err != nil {
+				t.Fatalf("matching peer header rejected at H%d: %v", i+1, err)
+			}
+			if err := stage.node.Import(t.Context(), records[i]); err != nil {
+				t.Fatalf("matching peer record rejected at H%d: %v", i+1, err)
+			}
+		}
 		if err := stage.publish(t.Context()); err != nil {
 			t.Fatal(err)
 		}
@@ -203,35 +219,14 @@ func TestUnsignedReplayWorkspace(t *testing.T) {
 	cfg := noderun.Config{Network: network, Artifacts: "../../contracts/out", Listen: "/ip4/127.0.0.1/udp/0/quic-v1", AdminPort: 8545}
 	observer, err := noderun.PrepareObserver(dst, &cfg, false)
 	if err != nil {
-		t.Fatalf("could not start observer from the replay workspace: %v", err)
+		t.Fatal(err)
 	}
 	if err := observer.Close(); err != nil {
 		t.Fatal(err)
 	}
-	stage, err := newReplayWorkspace(t.Context(), dst, image, true, "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = stage.close() }()
-	at := filepath.Join(stage.dir, "genesis", replayCheckpointFile)
-	if left, through, err := resumeReplay(stage.node, at, []publication.Settlement{batch}, false); err != nil || len(left) != 0 || through != post.H {
-		t.Fatalf("replay marker differs after restart: %d, %v", through, err)
-	}
-	for i := range inputs {
-		got, err := stage.node.Records().InstalledReplay(uint64(i + 1))
-		if err != nil || got.Header != inputs[i].Header {
-			t.Fatalf("unsigned replay record unavailable after restart at H%d: %v", i+1, err)
-		}
-		hdr, err := signed.Records().SignedHeaderAt(inputs[i].Header.Height)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := stage.node.CheckInstalledHeader(hdr); err != nil {
-			t.Fatalf("matching peer header rejected at H%d: %v", i+1, err)
-		}
-		if err := stage.node.Import(t.Context(), records[i]); err != nil {
-			t.Fatalf("matching peer record rejected at H%d: %v", i+1, err)
-		}
+	if stage, err := newReplayWorkspace(t.Context(), dst, image, true, ""); err == nil {
+		_ = stage.close()
+		t.Fatal("reopened unsigned inputs without finalized evidence")
 	}
 }
 
@@ -318,6 +313,12 @@ func TestReplaySettlementOfSeveralBatches(t *testing.T) {
 	defer func() { _ = stage.close() }()
 	n := stage.node
 	cursor := filepath.Join(stage.dir, "genesis", replayCheckpointFile)
+	history := t.TempDir()
+	for i, data := range records {
+		if err := os.WriteFile(filepath.Join(history, fmt.Sprintf("%d.ssz", i+1)), data, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
 	// The cursor must stay at the first settlement until the second one is
 	// completely replayed and matches its Accepted endpoint.
 	wantCursorAtFirst := func() {
@@ -331,14 +332,14 @@ func TestReplaySettlementOfSeveralBatches(t *testing.T) {
 			t.Fatalf("resume does not restart the unfinished settlement: %d left, H%d, %v", len(left), through, err)
 		}
 	}
-	if head, gap := replayToCheckpoint(t.Context(), image, n, "", cursor, first, sources); gap != nil || head != installed(1) {
+	if head, gap := replayToCheckpoint(t.Context(), image, n, history, cursor, first, sources); gap != nil || head != installed(1) {
 		t.Fatalf("single-Batch settlement: %v", gap)
 	}
 	wantCursorAtFirst()
 
 	// The run stops after two of the three Batches.
 	withheld.Store("/eth/v1/beacon/blobs/4")
-	_, gap := replayToCheckpoint(t.Context(), image, n, "", cursor, second, sources)
+	_, gap := replayToCheckpoint(t.Context(), image, n, history, cursor, second, sources)
 	if gap == nil || gap.BatchID != batches[3].BatchID || gap.BlobIndex == nil || n.Head() != installed(4) {
 		t.Fatalf("expected a gap at the last Batch's own Blob with H4 installed: %v, H%d", gap, n.Head().H)
 	}
@@ -391,7 +392,7 @@ func TestReplaySettlementOfSeveralBatches(t *testing.T) {
 		{"Outbox differs from Accepted", with(func(s *publication.Settlement) { s.Accepted.Outbox.Count++ }),
 			batches[3].BatchID, "replayed endpoint differs from Accepted"},
 	} {
-		_, gap := replayToCheckpoint(t.Context(), image, n, "", cursor, test.settlement, sources)
+		_, gap := replayToCheckpoint(t.Context(), image, n, history, cursor, test.settlement, sources)
 		if gap == nil || gap.BatchID != test.batch || !strings.Contains(gap.Cause.Error(), test.reason) || n.Halted() {
 			t.Fatalf("%s: %v", test.name, gap)
 		}
@@ -406,7 +407,7 @@ func TestReplaySettlementOfSeveralBatches(t *testing.T) {
 		wantCursorAtFirst()
 	}
 
-	head, gap := replayToCheckpoint(t.Context(), image, n, "", cursor, second, sources)
+	head, gap := replayToCheckpoint(t.Context(), image, n, history, cursor, second, sources)
 	if gap != nil || head != installed(6) || n.Head() != signed.Head() {
 		t.Fatalf("three-Batch settlement: %v", gap)
 	}

@@ -108,6 +108,7 @@ type replayCursor struct {
 // compact history or prepare a state rotation. The archive check can still
 // retain evidence of an authenticated conflict.
 type workingState struct {
+	restoring *recoveredPrefix
 	*installedState
 	*replayCursor
 	image      *genesis.Image
@@ -163,6 +164,7 @@ func (n *installer) fork() *workingState {
 // Node alone publishes the committed state and coordinates live duties.
 type Node struct {
 	installer
+	recovery         recoveredPrefix
 	runtime          *nodeRuntime
 	l1AnchorMaturity time.Duration
 	observed         *protocol.SignedHeader
@@ -405,7 +407,7 @@ func (n *Node) restore(ctx context.Context) error {
 		return err
 	}
 	if has {
-		if err = n.restoreHead(); err != nil {
+		if err = n.restoreHead(ctx); err != nil {
 			return err
 		}
 	}
@@ -909,7 +911,7 @@ func (n *Node) openCandidateState(root common.Hash) (*elstate.StateDB, error) {
 	return db, err
 }
 
-func (n *Node) restoreHead() error {
+func (n *Node) restoreHead(ctx context.Context) error {
 	data, err := n.cl.Get([]byte(storage.CommonHeadKey))
 	if err != nil {
 		return err
@@ -921,7 +923,15 @@ func (n *Node) restoreHead() error {
 	// Eligibility belongs to the parent at OpenTime. The installed state
 	// may already have changed the roster or jailed the last member.
 	eligible := -1
-	if err = n.working().replayTo(context.Background(), published.H, func(r *protocol.ReplayRecord, next transition) {
+	// Open commitments against the stored head before allowing unsigned
+	// execution. The replay below independently reconstructs that head.
+	err = n.reopenRecovery(ctx, published)
+	if err != nil {
+		return err
+	}
+	work := n.working()
+	work.restoring = &n.recovery
+	if err = work.replayTo(ctx, published.H, func(r *protocol.ReplayRecord, next transition) {
 		if n.runtime.metrics != nil && next.head.H == published.H {
 			eligible = len(n.native.ActiveSequencerIndices(r.BuildContext().OpenTime))
 		}

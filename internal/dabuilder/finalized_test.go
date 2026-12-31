@@ -17,6 +17,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/crypto/kzg4844"
+	"github.com/ethereum/go-ethereum/ethdb/pebble"
 
 	"github.com/metisl2/metis/chainview"
 	"github.com/metisl2/metis/da"
@@ -31,7 +32,11 @@ import (
 
 // Rebuild the two actual settlements from an independent signed import,
 // then offer the same tasks from a node that never had sidecars.
-func TestFinalizedPreparedReuse(t *testing.T) {
+func TestFinalizedNativeFallback(t *testing.T) {
+	testFinalizedPreparedReuse(t, false)
+}
+
+func testFinalizedPreparedReuse(t *testing.T, approved bool) {
 	fixture := os.Getenv("METIS_RETENTION_FIXTURE")
 	if fixture == "" {
 		t.Skip("requires the two settlements from tools/da/settlement-ranges.sh")
@@ -45,6 +50,11 @@ func TestFinalizedPreparedReuse(t *testing.T) {
 	fixture, err := filepath.Abs(fixture)
 	check(err)
 	t.Chdir("../..")
+	pin := filepath.Join(fixture, "recovery-approval.json")
+	t.Setenv("METIS_RECOVERY_APPROVAL", "")
+	if approved {
+		t.Setenv("METIS_RECOVERY_APPROVAL", pin)
+	}
 	ctx := t.Context()
 	source, history := filepath.Join(fixture, "source"), filepath.Join(fixture, "history")
 	route, evidence := filepath.Join(fixture, "route.json"), filepath.Join(fixture, "publication-evidence-next")
@@ -89,6 +99,39 @@ func TestFinalizedPreparedReuse(t *testing.T) {
 		check(os.WriteFile(filepath.Join(native, name), raw, 0600))
 	}
 	var report bytes.Buffer
+	if pubs[0].AllowsUnsigned() != approved || pubs[1].AllowsUnsigned() != approved {
+		t.Fatal("wrong program approval")
+	}
+	if _, err := publication.Prefix(image, pubs[1:]); err == nil {
+		t.Fatal("skipped first authenticated interval")
+	}
+	if !approved {
+		if err := replay.Finalized(ctx, &report, image, dst, native, "", false, pubs, blobs); err == nil || !bytes.Contains(report.Bytes(), []byte("SIGNATURE_AUTH_PENDING")) {
+			t.Fatal("expected native signature requirement", report.String(), err)
+		}
+		report.Reset()
+		check(replay.Finalized(ctx, &report, image, dst, history, "", false, pubs, blobs))
+		restored, err := node.OpenNode(dst, image)
+		check(err)
+		defer func() { _ = restored.Close() }()
+		if restored.Head() != want {
+			t.Fatal("signed fallback head")
+		}
+		if _, err := restored.Records().InstalledRecord(1); err != nil {
+			t.Fatal("missing original signature", err)
+		}
+		return
+	}
+	// Withdrawal of the program after authentication must prevent the
+	// whole workspace from becoming visible, even if replay succeeds.
+	t.Setenv("METIS_RECOVERY_APPROVAL", "")
+	if err := replay.Finalized(ctx, &report, image, dst, native, "", false, pubs, blobs); err == nil || !bytes.Contains(report.Bytes(), []byte("approval changed")) {
+		t.Fatal("stale approval", err, report.String())
+	}
+	if _, err := os.Lstat(filepath.Join(dst, "genesis")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("published stale generation", err)
+	}
+	t.Setenv("METIS_RECOVERY_APPROVAL", pin)
 	for _, resume := range []bool{false, true} {
 		report.Reset()
 		check(replay.Finalized(ctx, &report, image, dst, native, "", resume, pubs, blobs))
@@ -103,6 +146,27 @@ func TestFinalizedPreparedReuse(t *testing.T) {
 			t.Fatal("incomplete recovery", report.String())
 		}
 		verifyPreparedReuse(t, image, dst, store, owner, want, box, frozen)
+		if !resume {
+			extra := t.TempDir()
+			check(os.WriteFile(filepath.Join(extra, "2.history.json"), []byte("{}"), 0600))
+			report.Reset()
+			err := replay.Finalized(ctx, &report, image, dst, extra, "", true, pubs, replay.BlobSources{})
+			if err == nil || !bytes.Contains(report.Bytes(), []byte(`"Height":2`)) {
+				t.Fatal("unchecked overlap Witness", err, report.String())
+			}
+			if _, err := os.Stat(filepath.Join(fixture, "snapshot", "full", "genesis")); err == nil {
+				report.Reset()
+				seed := t.TempDir()
+				check(replay.Finalized(ctx, &report, image, seed, native, filepath.Join(fixture, "snapshot", "full"), false, pubs, blobs))
+				reopened, err := node.OpenNode(seed, image)
+				check(err)
+				if reopened.Head() != want || reopened.Records().FirstRecord() != 3 {
+					t.Fatal("snapshot suffix")
+				}
+				check(reopened.Close())
+				t.Log("verified snapshot H2 through H5")
+			}
+		}
 		// Reopening a fully verified target needs no further download.
 		blobs = replay.BlobSources{}
 	}
@@ -129,6 +193,26 @@ func TestFinalizedPreparedReuse(t *testing.T) {
 	check(err)
 	if bytes.Count(lines, []byte{'\n'}) != 5 {
 		t.Fatal("incomplete transitions")
+	}
+	t.Setenv("METIS_RECOVERY_APPROVAL", "")
+	if reopened, err := node.OpenNode(dst, image); err == nil {
+		_ = reopened.Close()
+		t.Fatal("reopened unsigned records under withdrawn approval")
+	}
+	t.Setenv("METIS_RECOVERY_APPROVAL", pin)
+	db, err := pebble.New(filepath.Join(dst, "genesis", "cl"), 16, 16, "", false)
+	check(err)
+	it := db.NewIterator([]byte("history-evidence-part/"), nil)
+	if !it.Next() {
+		t.Fatal("missing stored proof")
+	}
+	key := bytes.Clone(it.Key())
+	it.Release()
+	check(db.Delete(key))
+	check(db.Close())
+	if reopened, err := node.OpenNode(dst, image); err == nil {
+		_ = reopened.Close()
+		t.Fatal("missing original L1 proof accepted")
 	}
 	t.Logf("Verified H%d/E%d %s, AcceptedID %s, Batches %s and %s", want.H, want.E, want.BlockID, target.AcceptedID, frozen[0].ID, frozen[1].ID)
 }

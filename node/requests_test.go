@@ -2662,16 +2662,11 @@ func checkCommitmentOnlyKeyReplay(t *testing.T, f *requestHistory, detached []re
 			t.Fatal("non-commitment key record stored in CL")
 		}
 	}
-	if err := recovered.Close(); err != nil {
-		t.Fatal(err)
-	}
-	recovered, err = OpenNode(destination, f.n.image)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = recovered.Close() })
-	if recovered.Head() != f.replica.Head() {
-		t.Fatal("commitment-only history could not reopen")
+	// Re-execute the durable inputs in isolation. Only the finalized
+	// integration test has an L1 proof that can authorize a live restart.
+	head, _, err := recovered.History().ReplayLedger(t.Context(), recovered.Head())
+	if err != nil || head != f.replica.Head() {
+		t.Fatal("commitment-only ledger replay", err)
 	}
 	if _, err := recovered.Produce(t.Context(), &f.clock, f.val, f.seq, protocol.Quote{BidGwei: 1}); !errors.Is(err, storage.ErrPublicKeyUnavailable) {
 		t.Fatalf("live production without key material: %v", err)

@@ -252,6 +252,32 @@ func TestFinalizedReplayRetainsSource(t *testing.T) {
 	if err := n.ApplyAcceptedReplay(t.Context(), &input); err != nil {
 		t.Fatal(err)
 	}
+	if got, err := storage.ReadArchiveSource(n.cl, 1); err != nil || len(got) == 0 {
+		t.Fatal("missing native UPDATE in disposable replay", err)
+	}
+	if err := n.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if reopened, err := OpenNode(destination, image); err == nil {
+		_ = reopened.Close()
+		t.Fatal("bare RecordHash authorized unsigned restart")
+	}
+	// Without a finalized publication, reopen the same UPDATE using
+	// its original authenticated record and verify the retained bytes.
+	destination = t.TempDir()
+	n = installed(t, destination, image)
+	if err := n.StageReplayHistory(&src, &input); err != nil {
+		t.Fatal(err)
+	}
+	if err := n.Import(t.Context(), raw); err != nil {
+		t.Fatal(err)
+	}
+	if err := n.CheckReplayHistory(t.Context(), &src, &input); err != nil {
+		t.Fatal(err)
+	}
+	if err := n.CheckReplayHistory(t.Context(), new(l1source.History), &input); err == nil || n.Halted() {
+		t.Fatal("invalid overlapping History", err)
+	}
 	if err := n.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -263,7 +289,7 @@ func TestFinalizedReplayRetainsSource(t *testing.T) {
 	got, err := storage.ReadArchiveSource(n.cl, 1)
 	want, marshalErr := json.Marshal(&src)
 	if err != nil || marshalErr != nil || !bytes.Equal(got, want) {
-		t.Fatalf("unsigned replay source unavailable after restart: %v", errors.Join(err, marshalErr))
+		t.Fatalf("native replay source unavailable after restart: %v", errors.Join(err, marshalErr))
 	}
 }
 

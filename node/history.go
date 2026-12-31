@@ -49,8 +49,7 @@ func (n *Node) signingReplay(h uint64) (protocol.ReplayRecord, error) {
 	return n.authenticatedReplay(h, false)
 }
 
-// Offline Accepted recovery can establish historical identity for conflict
-// detection. It does not authorize resumption of a local signing journal.
+// An observer approval alone cannot reconcile a signing journal.
 func (n *Node) authenticatedReplay(h uint64, allowOffline bool) (protocol.ReplayRecord, error) {
 	var r protocol.ReplayRecord
 	data, err := n.Records().InstalledRecord(h)
@@ -97,8 +96,12 @@ func (n *Node) authenticatedReplay(h uint64, allowOffline bool) (protocol.Replay
 		err = protocol.UnmarshalSSZ(&r, raw)
 		return r, err
 	}
-	if !allowOffline {
+	scope := n.recovery.at(h)
+	if !scope.unsigned || (!allowOffline && !scope.signing) {
 		return r, errors.New("missing authenticated online history for signer")
+	}
+	if err := n.recovery.proof.CheckPolicy(scope.id); err != nil {
+		return r, err
 	}
 	ref, err := n.cl.Get(storage.AuthenticatedReplayKey(h))
 	if err != nil || !bytes.Equal(ref, digest[:]) {

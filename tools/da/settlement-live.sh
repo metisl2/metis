@@ -21,6 +21,8 @@ if [[ ${1:-} =~ ^(bridge|bridge-empty|asset|eth|metis|browser-refunds)$ ]]; then
 fi
 mkdir -p build
 work=$(mktemp -d build/settlement.XXXXXX)
+export METIS_RECOVERY_APPROVAL="$PWD/$work/recovery-approval.json"
+export GOFLAGS="${GOFLAGS:-} -tags=metis_dev_recovery"
 if [[ ${1:-} == browser-refunds ]]; then
   pnpm --filter @metisl2/bridge-spa build
   touch "$work/browser-refunds"

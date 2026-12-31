@@ -68,6 +68,9 @@ func (n *workingState) verifyStoredTransition(ctx context.Context, height uint64
 		if err != nil {
 			return transition{}, nil, err
 		}
+		if kind == 0 && n.restoring != nil && !n.restoring.at(height).unsigned {
+			return transition{}, nil, errors.New("missing approved finalized publication for unsigned replay")
+		}
 		if kind != 0 {
 			if len(ref) != 2*common.HashLength {
 				return transition{}, nil, errors.New("invalid range evidence reference")

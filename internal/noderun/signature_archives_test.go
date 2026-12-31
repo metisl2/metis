@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -130,10 +131,43 @@ func TestIndependentSignatureArchiveRecovery(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer func() { _ = n.Close() }()
+		defer func(signed *node.Node) { _ = signed.Close() }(n)
 		if err := recoveryarchive.RestoreSettlement(t.Context(), img, root, n, b); err != nil {
 			return err
 		}
+		if n.Head() != head {
+			t.Fatal("signed archive head")
+		}
+		inputs, keys, err := da.RecoverLocatedBatch(m, hashes, img.Schedule, func(i int) (da.MatchedBlob, error) {
+			data, err := os.ReadFile(filepath.Join(root, dastore.BlobKey(m.NetworkInstanceID, id, i)))
+			if err != nil {
+				return da.MatchedBlob{}, err
+			}
+			return da.MatchBlob(data, hashes[i])
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		scratch := t.TempDir()
+		if err := img.Install(scratch); err != nil {
+			t.Fatal(err)
+		}
+		unsigned, err := node.OpenNode(scratch, img)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = unsigned.Close() }()
+		for id, k := range keys {
+			if err := unsigned.RetainPublicKey(protocol.KeyRecord{Algorithm: k.Algorithm, KeyID: id}, k.PublicKey); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for i := range inputs {
+			if err := unsigned.ApplyAcceptedReplay(t.Context(), &inputs[i]); err != nil {
+				t.Fatal(err)
+			}
+		}
+		n = unsigned
 		logCount := 0
 		for h := uint64(1); h <= head.H; h++ {
 			want, err := src.node.Records().InstalledHeadAt(h)
@@ -208,7 +242,16 @@ func TestIndependentSignatureArchiveRecovery(t *testing.T) {
 	for i := range blobs {
 		put(pair[0].Root, dastore.BlobKey(m.NetworkInstanceID, id, i), blobs[i][:])
 	}
+	// This synthetic settlement has no authenticated program. Require
+	// each domain to supply its own signed material. Reproduce the prior
+	// unsigned assertions on an isolated conditional replay below.
 	for _, a := range pair {
+		if err := recover(a.Root); err == nil || !strings.Contains(err.Error(), "SIGNATURE_AUTH_PENDING") {
+			t.Fatal("missing native signature", err)
+		}
+		for i, data := range prefix {
+			put(a.Root, fmt.Sprintf("history/%d.ssz", i+1), data)
+		}
 		if err := recover(a.Root); err != nil {
 			t.Fatal(err)
 		}

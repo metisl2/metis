@@ -79,7 +79,37 @@ func (n *Node) StageReplayHistory(h *l1source.History, r *protocol.ReplayRecord)
 	if err := n.image.Schedule.CheckProduction(r.BuildContext(), r.Attempt()); err != nil {
 		return err
 	}
+	if r.BuildContext().PublicationPlan == n.source.parentRoot {
+		return errors.New("unexpected History for inherited publication plan")
+	}
 	return n.stageHistory(h, r.BuildContext().PublicationPlan)
+}
+
+// CheckReplayHistory authenticates a supplied opening at an installed
+// height. The current tip is not the parent of an overlapping UPDATE.
+func (n *Node) CheckReplayHistory(ctx context.Context, h *l1source.History, r *protocol.ReplayRecord) error {
+	parent, err := n.History().ArchiveCursorAt(ctx, r.Header.Height-1)
+	if err != nil {
+		return err
+	}
+	root, err := n.image.AnchorRoot(parent.Published)
+	if err != nil {
+		return err
+	}
+	plan := r.BuildContext().PublicationPlan
+	if root == plan {
+		return errors.New("unexpected History for inherited publication plan")
+	}
+	w := n.fork()
+	w.source = sourceState{parent.Published, root, parent.Applied}
+	opened, err := w.verifySourceHistory(h, plan, n.haltSource)
+	if err != nil {
+		return err
+	}
+	if opened.root != plan || opened.beaconOnly {
+		return errors.New("History differs from installed publication plan")
+	}
+	return nil
 }
 
 func (n *Node) stageHistory(h *l1source.History, target common.Hash) error {
