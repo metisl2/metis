@@ -28,6 +28,48 @@ function nextestFixture(t) {
   return root;
 }
 
+test("bootstrap-nextest verifies the downloaded binary before replacing the local copy", async (t) => {
+  const root = nextestFixture(t);
+  const pin = join(root, "tools/nextest.version");
+  const binary = join(root, ".local/bin/cargo-nextest");
+  const bin = join(root, "bin");
+  mkdirSync(bin);
+  // Stand in for the upstream installer without fetching a release in unit tests.
+  writeFileSync(
+    join(bin, "curl"),
+    `#!/bin/sh
+cat <<'INSTALL'
+set -eu
+test "$1" = --version
+test "$3" = --install-dir
+printf '#!/bin/sh\\necho cargo-nextest %s\\n' "\${REPORTED_VERSION:-$2}" > "$4/cargo-nextest"
+chmod +x "$4/cargo-nextest"
+INSTALL
+exit "\${DOWNLOAD_STATUS:-0}"
+`,
+    { mode: 0o700 },
+  );
+  const bootstrap = (env = {}) =>
+    invoke("make", ["-f", join(cwd, "Makefile"), "bootstrap-nextest"], {
+      cwd: root,
+      env: { PATH: bin + ":/usr/bin:/bin", ...env },
+    });
+  writeFileSync(pin, "1.2.3\n");
+  await bootstrap();
+  const installed = () => invoke(binary, ["nextest", "--version"]).then(({ stdout }) => stdout);
+  assert.equal(await installed(), "cargo-nextest 1.2.3\n");
+
+  writeFileSync(pin, "1.2.4\n");
+  await assert.rejects(bootstrap({ DOWNLOAD_STATUS: "18" }));
+  await assert.rejects(
+    bootstrap({ REPORTED_VERSION: "1.2.4-rc.1" }),
+    /Expected cargo-nextest 1\.2\.4/,
+  );
+  assert.equal(await installed(), "cargo-nextest 1.2.3\n");
+  await bootstrap();
+  assert.equal(await installed(), "cargo-nextest 1.2.4\n");
+});
+
 test("Bridge checks nextest before preparing a devnet and rejects an incorrect local pin", async (t) => {
   const root = nextestFixture(t);
   mkdirSync(join(root, "tools/da"));

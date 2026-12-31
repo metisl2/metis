@@ -18,7 +18,7 @@ bootstrap-rust:
 	cargo fetch --locked
 
 bootstrap-nextest:
-	cargo install --root "$(CURDIR)/.local" --locked --version "=$$(cat tools/nextest.version)" cargo-nextest
+	bash tools/nextest.sh --install
 
 bootstrap-js:
 	pnpm install --frozen-lockfile
