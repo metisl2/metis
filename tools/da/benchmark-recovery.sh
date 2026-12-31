@@ -12,7 +12,7 @@ archive_iterations=3
 mkdir -p build
 work=$(mktemp -d "$PWD/build/da-recovery-benchmark.XXXXXX")
 echo "Recovery benchmark artifacts: ${work#"$root"/}"
-mkdir "$work/old" "$work/current" "$work/fixture"
+mkdir "$work/old" "$work/current" "$work/fixture" "$work/samples"
 echo "Comparing flat-list $baseline with Merkle $merkle"
 git archive "$baseline" | tar -x -C "$work/old"
 git archive "$merkle" | tar -x -C "$work/current"
@@ -20,38 +20,28 @@ tar -xzf "$work/current/$fixture" -C "$work/fixture" gloas.blobs gloas.inputs.js
 
 for variant in old current; do
   tree="$work/$variant"
-  python3 - "$tree" "$root/tools/da/benchrecovery" "$work/$variant-overlay.json" "$variant" <<'PY'
-import json
-import sys
-from pathlib import Path
-
-tree, source, overlay = map(Path, sys.argv[1:4])
-overlay.write_text(json.dumps({"Replace": {
-    str(tree / "internal/l1sync/benchmark_recovery_test.go"): str(source / "recovery_test.go.in"),
-    str(tree / "internal/l1sync/benchmark_recovery_variant_test.go"): str(source / f"{sys.argv[4]}_test.go.in"),
-}}))
-PY
+  node tools/da/benchrecovery/overlay.mjs "$work" "$variant"
   (cd "$tree"; go test -overlay "$work/$variant-overlay.json" -c -o "$work/$variant.test" ./internal/l1sync)
 done
 
 run_sample() {
   METIS_DA_BENCHMARK_FIXTURE="$work/fixture" "$work/$1.test" \
       -test.run '^$' -test.bench '^BenchmarkDARecovery$/^[0-9]+$/^coverage$' \
-      -test.benchtime "${coverage_iterations}x" -test.cpu 1 >> "$work/$1.txt"
+      -test.benchtime "${coverage_iterations}x" -test.cpu 1 > "$work/samples/$1-$2.coverage.txt"
   METIS_DA_BENCHMARK_FIXTURE="$work/fixture" "$work/$1.test" \
       -test.run '^$' -test.bench '^BenchmarkDARecovery$/^[0-9]+$/^archive$' \
-      -test.benchtime "${archive_iterations}x" -test.cpu 1 >> "$work/$1.txt"
+      -test.benchtime "${archive_iterations}x" -test.cpu 1 > "$work/samples/$1-$2.archive.txt"
 }
 # Alternate the order to reduce drift between the paired samples.
 cd "$work/current/internal/l1sync"
-for ((sample=0; sample<samples; sample++)); do
-  if (( sample % 2 == 0 )); then
-    run_sample old
-    run_sample current
+for ((sample=1; sample<=samples; sample++)); do
+  if (( sample % 2 == 1 )); then
+    run_sample old "$sample"
+    run_sample current "$sample"
   else
-    run_sample current
-    run_sample old
+    run_sample current "$sample"
+    run_sample old "$sample"
   fi
 done
-python3 "$root/tools/da/benchrecovery/summarize.py" "$work" "$samples" \
+node "$root/tools/da/benchrecovery/summarize.mjs" "$work" "$samples" \
     "$coverage_iterations" "$archive_iterations" | tee "$work/summary.tsv"

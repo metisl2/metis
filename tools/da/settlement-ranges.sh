@@ -37,7 +37,8 @@ for name in first next; do
     block=$(cast receipt "$(jq -er .transactionHash "$work/first.accepted.json")" blockNumber --rpc-url "$el")
     jq -e --argjson block "$block" '(.carriers|length)>0 and all(.carriers[]; .blockNumber < $block)' "$work/next.publication.json" >/dev/null
     node tools/genesis/register-checkpoint.mjs "$work" consume-accepted "$(jq -er .acceptedID "$work/first.accepted.json")"
-    METIS_DA_PREFIX="$PWD/$work" go test -v -count=1 ./internal/noderun -run '^TestDAFinalizedColdPrefix$'
+    METIS_DA_PREFIX="$PWD/$work" node tools/run-go-tests.mjs ./internal/noderun TestDAFinalizedColdPrefix \
+      --require-subtest=authenticate --require-subtest=restart
     node tools/da/check-finalized.mjs "$work" prefix
     jq -e '.restart.Result.Finalized.H==2 and .restart.Result.daFinalized.H==5' "$work/da-prefix.json" >/dev/null
   fi
@@ -45,7 +46,7 @@ done
 if [[ ${2:-} == safe ]]; then
   (export METIS_SAFE_REPLAY_RUN="$PWD/$work"
    cd cmd/metis-node
-   "$METIS_SAFE_REPLAY_RUN/safe.test" -test.v -test.run '^TestSafeDAReplayOnEthereum$')
+   node ../../tools/run-go-tests.mjs TestSafeDAReplayOnEthereum -- "$METIS_SAFE_REPLAY_RUN/safe.test")
 fi
 accepted=$(jq -er .acceptedID "$work/next.accepted.json")
 node tools/genesis/register-checkpoint.mjs "$work" consume-accepted "$accepted"
@@ -61,6 +62,9 @@ nonce=$(cast nonce "$registrar" --rpc-url "$el")
 node tools/genesis/register-checkpoint.mjs "$work" consume-accepted "$accepted"
 test "$(cast nonce "$registrar" --rpc-url "$el")" = "$nonce"
 node tools/da/accepted-evidence.mjs "$work"
+if [[ ${2:-} == snapshot ]]; then
+  METIS_ACCEPTED_ARCHIVE="$PWD/$work" node tools/run-go-tests.mjs ./cmd/metis-da TestReplayCheckpointAcceptedOutput
+fi
 bash tools/da/replay-finalized.sh "$work" next "$work/recovered" > "$work/recovered.json"
 jq -e --slurpfile expected "$work/head.json" '.CommonHead==$expected[0] and .VerifiedThrough==5 and .Gap==null' "$work/recovered.json" >/dev/null
 if [[ ${2:-} == safe ]]; then
@@ -70,8 +74,11 @@ if [[ ${2:-} == safe ]]; then
     --datadir "$work/recovered-from-beacon" > "$work/recovered-from-beacon.json"
   jq -e --slurpfile archive "$work/recovered.json" '. == $archive[0]' "$work/recovered-from-beacon.json" >/dev/null
 fi
-METIS_GENESIS_SOURCE_DIR="$PWD/$work/source" METIS_RECOVERED_SETTLEMENT="$PWD/$work" go test -count=1 ./rpc -run '^TestRecoveredSettlementRPC$'
-METIS_ACCEPTED_ARCHIVE="$PWD/$work" go test -count=1 ./l1source/checkpoint -run '^TestAcceptedEvidenceIdentity$'
+METIS_GENESIS_SOURCE_DIR="$PWD/$work/source" METIS_RECOVERED_SETTLEMENT="$PWD/$work" node tools/run-go-tests.mjs ./rpc TestRecoveredSettlementRPC
+bash tools/da/check-accepted.sh "$PWD/$work"
+if [[ ${2:-} == snapshot ]]; then
+  METIS_ACCEPTED_ARCHIVE="$PWD/$work" node --test tools/da/check-accepted-selection.mjs
+fi
 
 node tools/genesis/register-checkpoint.mjs "$work" audit
 checkpoint=$(jq -er .checkpoint "$work/first.accepted.json")
@@ -82,8 +89,9 @@ sender=$(cast rpc eth_getTransactionByHash "$inclusion" --rpc-url "$el" | jq -er
 test "$(cast to-check-sum-address "$sender")" = "$payer"
 jq -e '.pending==[] and .alerts==[] and .nonce>=2' "$work/window/registration-status.json" >/dev/null
 
-METIS_RETENTION_FIXTURE="$PWD/$work" go test -v -count=1 ./internal/noderun -run '^TestFinalizedArchiveMaintenance$'
-METIS_SETTLEMENT_GAP="$PWD/$work" go test -count=1 ./internal/noderun -run '^TestSettlementWithoutBlobAccess$'
+METIS_RETENTION_FIXTURE="$PWD/$work" node tools/run-go-tests.mjs ./internal/noderun TestFinalizedArchiveMaintenance \
+  --require-subtest=finalized_replay_overlap
+METIS_SETTLEMENT_GAP="$PWD/$work" node tools/run-go-tests.mjs ./internal/noderun TestSettlementWithoutBlobAccess
 if [[ -z ${2:-} || ${2:-} == safe ]]; then
   node tools/da/export-accepted-range.mjs "$work"
   # A valid prefix can change the stream while preserving the receipt and all padding.

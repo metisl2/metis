@@ -2,6 +2,13 @@
 # Exercise consecutive settlement ranges on a fresh Gloas network.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
+bridge=false
+case ${1:-} in
+  da-finalized) exec bash tools/da/live-check.sh ;;
+  bridge|bridge-empty|asset|eth|metis|browser-refunds) bridge=true ;;
+  ""|safe|snapshot|capacity|capacity-range|maximum-recovery) ;;
+  *) echo "Unknown settlement scenario: $1" >&2; exit 2 ;;
+esac
 capacity_blobs=256
 capacity_test=capacity_batch
 if [[ ${1:-} == capacity-range ]]; then
@@ -11,13 +18,13 @@ if [[ ${1:-} == capacity-range ]]; then
     *) echo "Usage: $0 capacity-range [133|256]" >&2; exit 2 ;;
   esac
 fi
-bridge=false
-if [[ ${1:-} =~ ^(bridge|bridge-empty|asset|eth|metis|browser-refunds)$ ]]; then
-  bridge=true
-  if ! command -v aws >/dev/null; then
-    echo "Install the AWS CLI (aws) for local bridge delivery before running $1." >&2
-    exit 1
-  fi
+case ${1:-} in
+  ""|safe) ;;
+  *) bash tools/nextest.sh --check ;;
+esac
+if [[ $bridge == true ]] && ! command -v aws >/dev/null; then
+  echo "Install the AWS CLI (aws) for local bridge delivery before running $1." >&2
+  exit 1
 fi
 mkdir -p build
 work=$(mktemp -d build/settlement.XXXXXX)
@@ -63,13 +70,13 @@ if [[ ${1:-} == maximum-recovery ]]; then
   exit
 fi
 if [[ ${1:-} == capacity || ${1:-} == capacity-range ]]; then
-  METIS_GENESIS_SOURCE_DIR="$PWD/$work/source" METIS_CAPACITY_HISTORY="$PWD/$work/history" METIS_CAPACITY_BLOBS="$capacity_blobs" go test -count=1 -v ./node -run '^TestSettlementBlobCapacity$'
+  METIS_GENESIS_SOURCE_DIR="$PWD/$work/source" METIS_CAPACITY_HISTORY="$PWD/$work/history" METIS_CAPACITY_BLOBS="$capacity_blobs" node tools/run-go-tests.mjs ./node TestSettlementBlobCapacity
   height=$(find "$work/history" -name '*.ssz' | wc -l | tr -d ' ')
   go run ./cmd/metis-node replay signed --network "$work/source" --datadir "$work/producer" --records "$work/history" --through "$height" > "$work/head.json"
   node tools/genesis/register-checkpoint.mjs "$work" settlement-next
   bash tools/da/prepare-range.sh "$work" next "$height" --none
   jq -se --argjson count "$capacity_blobs" 'length==1 and (.[0].BlobVersionedHashes|length)==$count' "$work/next.batch.json" >/dev/null
-  METIS_GENESIS_SOURCE_DIR="$PWD/$work/source" METIS_CAPACITY_RUN="$PWD/$work" go test -count=1 ./node -run '^TestNormalDuringSettlementBacklog$'
+  METIS_GENESIS_SOURCE_DIR="$PWD/$work/source" METIS_CAPACITY_RUN="$PWD/$work" node tools/run-go-tests.mjs ./node TestNormalDuringSettlementBacklog
   bash tools/da/prepare-range.sh "$work" tail "$(jq -er .H "$work/backlog-head.json")"
   if [[ $1 == capacity-range ]]; then
     last=capacity
@@ -98,18 +105,18 @@ if [[ ${1:-} == capacity || ${1:-} == capacity-range ]]; then
   ' "$work/da-recovered.json" >/dev/null
   node tools/da/pack-settlement-fixture.mjs "$work" "$1" "$capacity_blobs"
   if [[ $1 == capacity-range ]]; then
-    METIS_CAPACITY_RUN="$PWD/$work" cargo test --locked -p metis-execution-stf --test normal "$capacity_test" -- --exact
-    METIS_SETTLEMENTS_FIXTURE="$PWD/$work" METIS_SETTLEMENTS_TARGET=capacity go test -v -count=1 -timeout=45m ./internal/noderun -run '^TestFinalizedArchiveMaintenanceOfSeveralBatches$'
-    METIS_SETTLEMENTS_FIXTURE="$PWD/$work" go test -v -count=1 ./internal/proofverify -run '^TestFinalizedMultiBatchDelivery$'
+    METIS_CAPACITY_RUN="$PWD/$work" bash tools/nextest.sh run --locked -p metis-execution-stf --test normal --no-tests=fail -- --exact "$capacity_test"
+    METIS_SETTLEMENTS_FIXTURE="$PWD/$work" METIS_SETTLEMENTS_TARGET=capacity node tools/run-go-tests.mjs ./internal/noderun -timeout=45m TestFinalizedArchiveMaintenanceOfSeveralBatches
+    METIS_SETTLEMENTS_FIXTURE="$PWD/$work" node tools/run-go-tests.mjs ./internal/proofverify TestFinalizedMultiBatchDelivery
   else
-    METIS_CAPACITY_RUN="$PWD/$work" cargo test --locked -p metis-execution-stf --test normal capacity_single_batch -- --ignored --exact
+    METIS_CAPACITY_RUN="$PWD/$work" bash tools/nextest.sh run --locked -p metis-execution-stf --test normal --run-ignored=only --no-tests=fail -- --exact capacity_single_batch
   fi
   exit
 fi
 # The snapshot gate needs user fees on both sides of its authenticated anchor.
 fee_fixture=0
 if [[ ${1:-} == snapshot ]]; then fee_fixture=1; fi
-METIS_MIXED_FEE_FIXTURE="$fee_fixture" METIS_L1_SOURCES="$PWD/$work/sources.json" METIS_GENESIS_SOURCE_DIR="$PWD/$work/source" METIS_MIXED_HISTORY="$PWD/$work/history" go test -count=1 -run '^TestMixedHistory$' ./node
+METIS_MIXED_FEE_FIXTURE="$fee_fixture" METIS_L1_SOURCES="$PWD/$work/sources.json" METIS_GENESIS_SOURCE_DIR="$PWD/$work/source" METIS_MIXED_HISTORY="$PWD/$work/history" node tools/run-go-tests.mjs ./node TestMixedHistory
 go run ./cmd/metis-node replay signed --network "$work/source" --datadir "$work/producer" --records "$work/history" --through 5 > "$work/head.json"
 bash tools/da/settlement-ranges.sh "$work" "${1:-}"
 case ${1:-} in

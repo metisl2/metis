@@ -36,18 +36,31 @@ func matchedHistory(t *testing.T, n *Node, count int) []protocol.Head {
 			t.Fatal(err)
 		}
 	}
-	r, err := n.Records().InstalledReplay(3)
+	// H2 is NO_REVEAL: it inherits E1 without a separate candidate row.
+	r, err := n.Records().InstalledReplay(2)
 	if err != nil {
 		t.Fatal(err)
 	}
-	r.OriginalInput = nil
+	auction, ok := r.Auction()
+	if !ok || protocol.CommitResult(r.Header.Kind) != protocol.NoReveal {
+		t.Fatal("expected a NO_REVEAL template at H2")
+	}
 	rows := n.cl.NewBatch()
 	defer rows.Close()
 	heads := make([]protocol.Head, count)
 	for i := range heads {
 		heads[i] = n.head
-		r.Header.Height++
-		r.Header.Time++
+		auction.Open.Parent, auction.Open.Height = n.head, n.head.H+1
+		r.ResultBody, err = auction.Body()
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.Header.Height, r.Header.Time = auction.Open.Height, n.head.Time+1
+		r.Header.ParentID, r.Header.ConsensusRoot = n.head.BlockID, n.head.ConsensusRoot
+		r.Header.BodyRoot, err = r.BodyRoot()
+		if err != nil {
+			t.Fatal(err)
+		}
 		root, err := protocol.HashTreeRoot(&r.Header)
 		if err != nil {
 			t.Fatal(err)

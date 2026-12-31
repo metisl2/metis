@@ -15,8 +15,8 @@ const archiveConfig = process.env.METIS_DA_ARCHIVE_CONFIG;
 const publisher = join(work, "publisher.account.json");
 const runPublisher = (source, key, archive, id, group, measure = false) => {
   const result = execFileSync(
-    join(work, "publish.test"),
-    ["-test.run", "^TestPublishDevelopmentEL$"],
+    process.execPath,
+    ["tools/run-go-tests.mjs", "TestPublishDevelopmentEL", "--", join(work, "publish.test")],
     {
       env: {
         ...process.env,
@@ -30,6 +30,7 @@ const runPublisher = (source, key, archive, id, group, measure = false) => {
         METIS_DA_ANVIL_PERMISSION: join(work, "publication-permit.json"),
       },
       encoding: "utf8",
+      stdio: "pipe",
     },
   )
     .split("\n")

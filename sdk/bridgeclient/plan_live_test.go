@@ -70,7 +70,7 @@ func TestPublicDeliveryPlan(t *testing.T) {
 		MaxFeePerGas: hexutil.Uint64(input.MaxFeePerGas), MaxPriorityFeePerGas: hexutil.Uint64(input.MaxPriorityFeePerGas)}
 	ranges := []Range{{StartNonce: input.Start, Count: input.Count}}
 	ctx := t.Context()
-	check := func(protect bool, expected planCall) DeliveryPlan {
+	check := func(t *testing.T, protect bool, expected planCall) DeliveryPlan {
 		t.Helper()
 		before := hits.Load()
 		var reads staticReadCounter
@@ -100,7 +100,7 @@ func TestPublicDeliveryPlan(t *testing.T) {
 		}
 		return plan
 	}
-	ordinary := check(false, want)
+	ordinary := check(t, false, want)
 	t.Run("exact and saved cold roots", func(t *testing.T) {
 		client := c
 		client.Mirrors = []*url.URL{second}
@@ -138,9 +138,11 @@ func TestPublicDeliveryPlan(t *testing.T) {
 		}
 	})
 	if len(input.Protected) > 0 {
-		guarded := want
-		guarded.Data = input.Protected
-		check(true, guarded)
+		t.Run("protected", func(t *testing.T) {
+			guarded := want
+			guarded.Data = input.Protected
+			check(t, true, guarded)
+		})
 	}
 	for _, fault := range []string{"replaced", "reorg"} {
 		t.Run(fault, func(t *testing.T) {

@@ -16,6 +16,7 @@ if [[ -e "$destination" ]]; then
   fi
   destination=$destination.${work##*.}
 fi
+bash tools/nextest.sh --check
 go build -o "$work/metis-l1-fixture" ./tools/devnet/l1-history
 l1_history=("$work/metis-l1-fixture" --network "$l1/source" --l1-references "$l1/sources.json" --seed-source-anchor)
 
@@ -43,13 +44,14 @@ bn=$(jq -er .bn1 "$l1/sources.json")
 slot=$(jq -er .Evidence.light.data.finalized_header.beacon.slot "$out/2.history.json")
 curl -fsS "$bn/eth/v2/beacon/blocks/$slot" |
   jq -e '.data.message.body.signed_execution_payload_bid.message | {slot,block_hash,parent_block_hash}' > "$out/bid.json"
-METIS_REPLAY_HISTORY_DIR="$out" go test -count=1 ./l1source -run '^TestGloasCapture$'
+METIS_REPLAY_HISTORY_DIR="$out" node tools/run-go-tests.mjs ./l1source TestGloasCapture
 go run ./cmd/metis-node genesis inspect records --network "$out" > "$out/genesis_state.json"
 METIS_SOURCE_HISTORY="$out/1.history.json" METIS_ALTERNATE_HISTORY="$out/1.alternate.history.json" \
   METIS_MIXED_HISTORY="$out" METIS_GENESIS_SOURCE_DIR="$out" METIS_L1_SOURCES="$l1/sources.json" \
-  go test -count=1 ./node -run '^TestMixedHistory$'
+  node tools/run-go-tests.mjs ./node TestMixedHistory
 go run ./cmd/metis-node replay signed --network "$out" --records "$out" --datadir "$work/replay" --through 5 --expected-head "$out/head.json"
-METIS_REPLAY_HISTORY_DIR="$out" cargo test --locked -p metis-protocol --test consensus publication_history
+METIS_REPLAY_HISTORY_DIR="$out" \
+  bash tools/nextest.sh run --locked -p metis-protocol --test consensus --no-tests=fail -- --exact publication_history
 # Publish only after both replays pass. rename fails if a populated directory
 # appeared at the requested name while the capture was running.
 node -e 'require("node:fs").renameSync(process.argv[1], process.argv[2])' "$out" "$destination"
