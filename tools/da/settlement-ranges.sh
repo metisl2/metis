@@ -67,8 +67,10 @@ if [[ ${2:-} == snapshot ]]; then
 fi
 bash tools/da/replay-finalized.sh "$work" next "$work/recovered" > "$work/recovered.json"
 jq -e --slurpfile expected "$work/head.json" '.CommonHead==$expected[0] and .VerifiedThrough==5 and .Gap==null' "$work/recovered.json" >/dev/null
-METIS_RETENTION_FIXTURE="$PWD/$work" go test -tags metis_dev_recovery -v -count=1 \
-  ./internal/dabuilder ./internal/l1sync -run '^TestFinalized(PreparedReuse|NativeFallback|IndexOpenings)$'
+METIS_RETENTION_FIXTURE="$PWD/$work" node tools/run-go-tests.mjs ./internal/dabuilder TestFinalizedPreparedReuse \
+  --require-subtest=snapshot_from_recovered_history
+METIS_RETENTION_FIXTURE="$PWD/$work" node tools/run-go-tests.mjs ./internal/dabuilder TestFinalizedNativeFallback
+METIS_RETENTION_FIXTURE="$PWD/$work" node tools/run-go-tests.mjs ./internal/l1sync TestFinalizedIndexOpenings
 if [[ ${2:-} == safe ]]; then
   "$work/metis-node" replay finalized --network "$work/source" --route "$work/route.json" \
     --l1-evidence "$work/publication-evidence-next" --l1-references "$work/sources.json" \
@@ -92,7 +94,9 @@ test "$(cast to-check-sum-address "$sender")" = "$payer"
 jq -e '.pending==[] and .alerts==[] and .nonce>=2' "$work/window/registration-status.json" >/dev/null
 
 METIS_RETENTION_FIXTURE="$PWD/$work" node tools/run-go-tests.mjs ./internal/noderun TestFinalizedArchiveMaintenance \
-  --require-subtest=finalized_replay_overlap
+  --require-subtest=finalized_replay_overlap \
+  --require-subtest=peer_after_signature_retirement \
+  --require-subtest=earlier_signer_approval_withdrawn
 METIS_SETTLEMENT_GAP="$PWD/$work" node tools/run-go-tests.mjs ./internal/noderun TestSettlementWithoutBlobAccess
 if [[ -z ${2:-} || ${2:-} == safe ]]; then
   node tools/da/export-accepted-range.mjs "$work"
