@@ -162,11 +162,7 @@ func (a *Archive) candidates(ctx context.Context, active collection, through uin
 				yield(Prepared{}, err)
 				return
 			}
-			if !ok || p.Manifest.EndHeight != end {
-				continue
-			}
-
-			if !yield(p, nil) {
+			if ok && p.Manifest.EndHeight == end && !yield(p, nil) {
 				return
 			}
 		}
@@ -273,7 +269,10 @@ func (a *Archive) SelectFrozenChain(ctx context.Context, parent protocol.Head, t
 	}
 	// Avoid opening any carriers on the ordinary single-choice path.
 	it := a.db.NewIterator(candidatePrefix(parent.H+1), binary.BigEndian.AppendUint64(nil, ^policy.Through))
-	fork := it.Next() && it.Next()
+	fork := false
+	if it.Next() {
+		fork = it.Next()
+	}
 	err := it.Error()
 	it.Release()
 	if err != nil || !fork {
@@ -283,13 +282,7 @@ func (a *Archive) SelectFrozenChain(ctx context.Context, parent protocol.Head, t
 	if err != nil || !active.First.IsZero() {
 		return nil, err
 	}
-	type vertex struct {
-		head    protocol.Head
-		options []Prepared
-		reach   uint64
-		choice  Prepared
-	}
-	graph := map[uint64]*vertex{parent.H: {head: parent, reach: parent.H}}
+	graph := map[uint64]*frozenStep{parent.H: {head: parent, reach: parent.H}}
 	heights := []uint64{parent.H}
 	for i := 0; i < len(heights); i++ {
 		h := heights[i]
@@ -304,45 +297,80 @@ func (a *Archive) SelectFrozenChain(ctx context.Context, parent protocol.Head, t
 		if ok && i == 0 {
 			return nil, nil
 		}
-		for p, err := range a.candidates(ctx, collection{Parent: v.head}, policy.Through, nil) {
+		var pinned *Prepared
+		if ok {
+			pinned = &selected
+		}
+		added, err := a.extendFrozen(ctx, graph, v, pinned, schedule, policy)
+		if err != nil {
+			return nil, err
+		}
+		heights = append(heights, added...)
+	}
+	chain := bestFrozenChain(graph, heights)
+	for _, p := range chain {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if err := a.selectPreparedTask(p, target, selectTask); err != nil {
+			return nil, err
+		}
+	}
+	return chain, nil
+}
+
+// A merge at the same installed height shares its remaining choices.
+type frozenStep struct {
+	head    protocol.Head
+	options []Prepared
+	reach   uint64
+	choice  Prepared
+}
+
+func (a *Archive) extendFrozen(ctx context.Context, graph map[uint64]*frozenStep, v *frozenStep, selected *Prepared, schedule protocol.Schedule, policy CollectionPolicy) ([]uint64, error) {
+	var added []uint64
+	for p, err := range a.candidates(ctx, collection{Parent: v.head}, policy.Through, nil) {
+		if err != nil {
+			return nil, err
+		}
+		if selected != nil && p.ID != selected.ID {
+			continue
+		}
+		end := p.Manifest.EndHeight
+		if len(v.options) > 0 && v.options[len(v.options)-1].Manifest.EndHeight == end {
+			continue
+		}
+		var next protocol.Head
+		if known := graph[end]; known != nil {
+			next = known.head
+		} else {
+			next, err = policy.InstalledHead(ctx, end)
 			if err != nil {
 				return nil, err
 			}
-			if ok && p.ID != selected.ID {
+		}
+		if next.H != end || next.BlockID != p.Manifest.LastBlockID {
+			continue
+		}
+		if err := a.verifyFrozen(p, schedule); err != nil {
+			if unusableCandidate(err) {
 				continue
 			}
-			end := p.Manifest.EndHeight
-			if len(v.options) > 0 && v.options[len(v.options)-1].Manifest.EndHeight == end {
-				continue
-			}
-			var next protocol.Head
-			if known := graph[end]; known != nil {
-				next = known.head
-			} else {
-				next, err = policy.InstalledHead(ctx, end)
-				if err != nil {
-					return nil, err
-				}
-			}
-			if next.H != end || next.BlockID != p.Manifest.LastBlockID {
-				continue
-			}
-			if err := a.verifyFrozen(p, schedule); err != nil {
-				if unusableCandidate(err) {
-					continue
-				}
-				return nil, err
-			}
-			v.options = append(v.options, p)
-			if graph[end] == nil {
-				graph[end] = &vertex{head: next, reach: end}
-				heights = append(heights, end)
-			}
-			if end == policy.Through || ok {
-				break
-			}
+			return nil, err
+		}
+		v.options = append(v.options, p)
+		if graph[end] == nil {
+			graph[end] = &frozenStep{head: next, reach: end}
+			added = append(added, end)
+		}
+		if end == policy.Through || selected != nil {
+			break
 		}
 	}
+	return added, nil
+}
+
+func bestFrozenChain(graph map[uint64]*frozenStep, heights []uint64) []Prepared {
 	// Strict improvement preserves the index order for equal coverage.
 	slices.Sort(heights)
 	for _, h := range slices.Backward(heights) {
@@ -354,14 +382,8 @@ func (a *Archive) SelectFrozenChain(ctx context.Context, parent protocol.Head, t
 		}
 	}
 	var chain []Prepared
-	for v := graph[parent.H]; v.reach > v.head.H; v = graph[v.choice.Manifest.EndHeight] {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		if err := a.selectPreparedTask(v.choice, target, selectTask); err != nil {
-			return nil, err
-		}
+	for v := graph[heights[0]]; v.reach > v.head.H; v = graph[v.choice.Manifest.EndHeight] {
 		chain = append(chain, v.choice)
 	}
-	return chain, nil
+	return chain
 }

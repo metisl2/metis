@@ -3218,7 +3218,7 @@ func TestWatchBeforeOptionalRepair(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer a.Close()
+	defer func() { _ = a.Close() }()
 	ctx := t.Context()
 	load := func(_ context.Context, h uint64) ([]byte, error) { return raw[h], nil }
 	policy := CollectionPolicy{Through: 2, MaxWait: time.Minute}
