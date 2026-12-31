@@ -58,6 +58,8 @@ type rangeInstallIntent struct {
 	Parent        protocol.Head
 	Artifact      common.Hash
 	StagedThrough uint64
+	// Recomputed from the local release when an intent is reopened.
+	canSign bool
 }
 
 func signatureArtifactKey(id common.Hash) []byte {
@@ -295,7 +297,8 @@ func (n *Node) installFinalizedRange(ctx context.Context, s da.SettledManifests,
 	}
 	first, last := s.First(), s.Last()
 	if matched != nil {
-		if _, err := n.coordinator.verifyFinality(n.image, final); err != nil {
+		canSign, err := n.coordinator.verifyFinality(n.image, final)
+		if err != nil {
 			return err
 		}
 		if matched.cl != n.cl || last.EndHeight > n.head.H || first.NetworkInstanceID != n.image.NetworkInstanceID() || last.LastBlockID != end.Head.BlockID {
@@ -310,7 +313,7 @@ func (n *Node) installFinalizedRange(ctx context.Context, s da.SettledManifests,
 		if err := n.checkPendingRange(); err != nil {
 			return err
 		}
-		return n.commitEvidenceRange(ctx, j, nil, rangeInstallIntent{Parent: n.head, Artifact: end.ID, Finalized: final}, nil)
+		return n.commitEvidenceRange(ctx, j, nil, rangeInstallIntent{Parent: n.head, Artifact: end.ID, Finalized: final, canSign: canSign}, nil)
 	}
 	return n.installEvidenceRange(ctx, j, end.ID, nil, nil, final, load, signing)
 }
@@ -433,11 +436,11 @@ func (n *Node) installEvidenceRange(ctx context.Context, j protocol.SignaturePub
 	// Consult the release only after the last peer-controlled row has
 	// been bound and before using this range for a conflict or a commit.
 	if final != nil {
-		canSign, err := n.coordinator.verifyFinality(n.image, final)
+		intent.canSign, err = n.coordinator.verifyFinality(n.image, final)
 		if err != nil {
 			return err
 		}
-		if signing && !canSign {
+		if signing && !intent.canSign {
 			return errors.New("SIGNATURE_AUTH_PENDING: historical program lacks signer approval")
 		}
 	} else if err := v.Verify(ctx, j, a); err != nil {
@@ -852,7 +855,8 @@ func (n *Node) indexRangeCoverage(batch ethdb.Batch, j protocol.SignaturePublicV
 		return err
 	}
 	for h := j.StartHeight; ; h++ {
-		if h <= intent.Parent.H {
+		// Observation-only coverage cannot replace a journal-capable proof.
+		if h <= intent.Parent.H && (intent.Finalized == nil || intent.canSign) {
 			if err := n.replaceProofReference(batch, h, intent); err != nil {
 				return err
 			}
@@ -1114,7 +1118,7 @@ func (n *Node) restoreEvidenceRange(ctx context.Context) error {
 		if _, _, err := f.span(); err != nil || intent.Artifact != f.Record.ID {
 			return errors.Join(err, errors.New("invalid pending finalized range"))
 		}
-		if _, err := n.coordinator.verifyFinality(n.image, f); err != nil {
+		if intent.canSign, err = n.coordinator.verifyFinality(n.image, f); err != nil {
 			return err
 		}
 		end, err := n.evidenceStep(intent.StagedThrough)

@@ -138,6 +138,11 @@ protocol version and codec select an independently reviewed program. Disabling
 new submissions does not revoke historical verification. A later release has
 no authority over an earlier interval. Approval to replay without signature
 sidecars and approval to reconcile a signing journal are separate decisions.
+Authenticated observation suffices to compare conflicting statements.
+Attaching observer coverage preserves any independent Signature Proof
+reference needed by a signer. Replacement by a finalized reference requires
+signer approval, recomputed when completing a pending installation.
+Retirement still requires its own archive and signing checks.
 Neither supplies the native History Witness required by a Codec 1 UPDATE.
 
 The publication verifier keeps the authenticated endpoint and ordered Batch

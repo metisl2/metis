@@ -231,6 +231,54 @@ func TestFinalizedSettlementOfSeveralBatches(t *testing.T) {
 	if ref, err := dst.evidenceRange(finalizedCoverageKey(1)); err != nil || ref != (protocol.HistoryEvidenceRange{Start: 1, End: 2, ID: id}) {
 		t.Fatal("finalized coverage after loading", ref, err)
 	}
+	t.Run("observer certificate retains independent signer evidence", func(t *testing.T) {
+		ctx := t.Context()
+		check := func(err error) {
+			t.Helper()
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		path := t.TempDir()
+		receiver := installed(t, path, img)
+		defer func() {
+			if receiver != nil {
+				_ = receiver.Close()
+			}
+		}()
+		v, proof, load := installedTestRange(t, n, 1, 2)
+		check(receiver.InstallSignatureRange(ctx, v, &proof, load))
+		key, err := crypto.GenerateKey()
+		check(err)
+		journal := t.TempDir()
+		reconcile := func() {
+			t.Helper()
+			signer, err := testkeys.Open(journal, key, l1source.ArchivedFacts{})
+			check(err)
+			defer signer.Close()
+			check(receiver.CheckSigningHistory(signer))
+			if signer.RetiredThrough() != 0 {
+				t.Fatal("observer certificate retired signer duties")
+			}
+		}
+		reconcile()
+		receiver.coordinator.VerifyFinality = fixtureObserver
+		check(receiver.PublishSettlement(view))
+		attach, err := receiver.PrepareFinalizedHistory(ctx, settled)
+		check(err)
+		check(attach())
+		check(receiver.Close())
+		receiver, err = (&Coordinator{VerifyFinality: fixtureObserver}).Open(ctx, path, img)
+		check(err)
+		sig, final, err := receiver.History().EvidenceCoverage(1)
+		check(err)
+		if sig.End != 2 || final.ID != id {
+			t.Fatal("lost independent coverage")
+		}
+		reconcile()
+		check(receiver.InstallSignatureRange(ctx, v, &proof, nil))
+		reconcile()
+	})
 	t.Run("restart at interior Batch boundary", func(t *testing.T) {
 		dir := t.TempDir()
 		receiver := installed(t, dir, img)
