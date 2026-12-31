@@ -280,6 +280,20 @@ func TestIndependentSignatureArchiveRecovery(t *testing.T) {
 	}
 }
 
+func archiveFinalizedRange(t *testing.T, fixture string, b publication.Settlement) protocol.FinalizedRange {
+	t.Helper()
+	checkpoint, err := jsonfile.Read[struct {
+		Checkpoint struct {
+			ID           common.Hash
+			Registration struct{ HistoryVersion protocol.HistoryVersion }
+		}
+	}](filepath.Join(fixture, "window", "accepted-"+b.AcceptedID.Hex()+".json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return protocol.FinalizedRange{Head: b.Accepted.BlockAnchor, ProofConfigHash: b.Accepted.ProofConfigHash, BatchCommitment: b.Accepted.BatchCommitment, ID: b.AcceptedID, RegisteredID: checkpoint.Checkpoint.ID, HistoryVersion: checkpoint.Checkpoint.Registration.HistoryVersion, Outbox: &b.Accepted.Outbox}
+}
+
 // Run with a two-range settlement fixture produced by tools/da. The publication
 // evidence and Blob files are read-only inputs; all deletion uses fresh stores.
 func TestFinalizedArchiveMaintenance(t *testing.T) {
@@ -315,16 +329,7 @@ func TestFinalizedArchiveMaintenance(t *testing.T) {
 	}
 	var facts []protocol.FinalizedRange
 	for _, b := range batches {
-		checkpoint, err := jsonfile.Read[struct {
-			Checkpoint struct {
-				ID           common.Hash
-				Registration struct{ HistoryVersion protocol.HistoryVersion }
-			}
-		}](filepath.Join(fixture, "window", "accepted-"+b.AcceptedID.Hex()+".json"))
-		if err != nil {
-			t.Fatal(err)
-		}
-		facts = append(facts, protocol.FinalizedRange{Head: b.Accepted.BlockAnchor, ProofConfigHash: b.Accepted.ProofConfigHash, BatchCommitment: b.Accepted.BatchCommitment, ID: b.AcceptedID, RegisteredID: checkpoint.Checkpoint.ID, HistoryVersion: checkpoint.Checkpoint.Registration.HistoryVersion, Outbox: &b.Accepted.Outbox})
+		facts = append(facts, archiveFinalizedRange(t, fixture, b))
 	}
 	connectFinalityFixture(t, s, fixture, route)
 	view := protocol.SettlementFacts{Network: s.image.NetworkInstanceID(), Genesis: s.image.Commitments.GenesisBlockID, Instance: deployment.Instance, Finalized: &tail.Accepted.BlockAnchor, FinalizedID: tail.AcceptedID, FinalizedRecords: facts}
@@ -409,6 +414,21 @@ func TestFinalizedArchiveMaintenance(t *testing.T) {
 	t.Run("independent unsigned mounts", func(t *testing.T) {
 		for _, a := range pair {
 			t.Run(a.FailureDomain, func(t *testing.T) {
+				// Only this restore gets an unsigned copy. Later custody
+				// checks still use the original, independent mounts.
+				mount := t.TempDir()
+				if err := os.CopyFS(mount, os.DirFS(a.Root)); err != nil {
+					t.Fatal(err)
+				}
+				signed, err := filepath.Glob(filepath.Join(mount, "history", "*.ssz"))
+				if err != nil || uint64(len(signed)) != tail.Accepted.H {
+					t.Fatalf("expected H1-H%d signed fixture, got %d files: %v", tail.Accepted.H, len(signed), err)
+				}
+				for _, path := range signed {
+					if err := os.Remove(path); err != nil {
+						t.Fatal(err)
+					}
+				}
 				dir := t.TempDir()
 				if err := s.image.Install(dir); err != nil {
 					t.Fatal(err)
@@ -418,11 +438,15 @@ func TestFinalizedArchiveMaintenance(t *testing.T) {
 					t.Fatal(err)
 				}
 				defer func() { _ = dst.Close() }()
-				for _, interval := range batches {
+				verified, err := publication.VerifyFinalized(ctx, s.image, route, filepath.Join(mount, "finality"), tail.Accepted.H, tail.AcceptedID, publication.ExactEndpoint)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, interval := range verified {
 					if !interval.AllowsUnsigned() {
 						t.Fatal("fixture needs approved intervals")
 					}
-					if err := recoveryarchive.RestoreSettlement(ctx, s.image, a.Root, dst, interval); err != nil {
+					if err := recoveryarchive.RestoreSettlement(ctx, s.image, mount, dst, interval); err != nil {
 						t.Fatal(err)
 					}
 				}
@@ -1038,16 +1062,7 @@ func TestFinalizedArchiveMaintenanceOfSeveralBatches(t *testing.T) {
 	var complete []byte
 	for i := range settlements {
 		b := &settlements[i]
-		checkpoint, err := jsonfile.Read[struct {
-			Checkpoint struct {
-				ID           common.Hash
-				Registration struct{ HistoryVersion protocol.HistoryVersion }
-			}
-		}](filepath.Join(fixture, "window", "accepted-"+b.AcceptedID.Hex()+".json"))
-		if err != nil {
-			t.Fatal(err)
-		}
-		facts = append(facts, protocol.FinalizedRange{Head: b.Accepted.BlockAnchor, ProofConfigHash: b.Accepted.ProofConfigHash, BatchCommitment: b.Accepted.BatchCommitment, ID: b.AcceptedID, RegisteredID: checkpoint.Checkpoint.ID, HistoryVersion: checkpoint.Checkpoint.Registration.HistoryVersion, Outbox: &b.Accepted.Outbox})
+		facts = append(facts, archiveFinalizedRange(t, fixture, *b))
 		if len(b.Batches) > 1 && several == nil {
 			several = b
 		}
