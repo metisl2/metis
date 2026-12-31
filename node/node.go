@@ -109,6 +109,7 @@ type replayCursor struct {
 // retain evidence of an authenticated conflict.
 type workingState struct {
 	restoring *recoveredPrefix
+	tentative sourceTrail
 	*installedState
 	*replayCursor
 	image      *genesis.Image

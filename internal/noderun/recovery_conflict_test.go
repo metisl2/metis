@@ -1,0 +1,301 @@
+package noderun
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/ethereum/go-ethereum/ethdb/pebble"
+	"github.com/libp2p/go-libp2p/core/peer"
+
+	"github.com/metisl2/metis/consensus"
+	"github.com/metisl2/metis/da"
+	"github.com/metisl2/metis/internal/jsonfile"
+	"github.com/metisl2/metis/internal/publication"
+	"github.com/metisl2/metis/internal/testarchive"
+	"github.com/metisl2/metis/internal/testkeys"
+	"github.com/metisl2/metis/l1source"
+	"github.com/metisl2/metis/node"
+	"github.com/metisl2/metis/p2p"
+	"github.com/metisl2/metis/protocol"
+	chainsnapshot "github.com/metisl2/metis/snapshot"
+	"github.com/metisl2/metis/storage"
+)
+
+func restartAfterHalt(t *testing.T, s *service, before protocol.Head, registered peer.ID, cause error) []byte {
+	t.Helper()
+	if !errors.Is(cause, consensus.ErrSafetyHalt) || !s.node.Halted() {
+		t.Fatalf("authenticated contradiction: halted=%t, err=%v", s.node.Halted(), cause)
+	}
+	if registered != "" && s.host.AllowReserve(registered, nil) {
+		t.Fatal("host kept the validator route after a conflict")
+	}
+	if err := s.node.Close(); err != nil {
+		t.Fatal(err)
+	}
+	n, err := node.OpenNodeContext(t.Context(), s.dataDir, s.image)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !n.Halted() || n.Head() != before {
+		_ = n.Close()
+		t.Fatal("halt or installed head changed on restart")
+	}
+	if err := n.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err := pebble.New(filepath.Join(s.dataDir, "genesis", "cl"), 16, 16, "", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	saved, err := storage.ReadConflictEvidence(db)
+	if err = errors.Join(err, db.Close()); err != nil {
+		t.Fatal(err)
+	}
+	return saved
+}
+
+func TestArchiveSettlementConflict(t *testing.T) {
+	fixture := t.TempDir()
+	testarchive.Extract(t, "testdata/settlement-conflict.tar.gz", fixture)
+	evidence := filepath.Join(fixture, "publication-evidence-next")
+	index, err := jsonfile.Read[publication.Index](filepath.Join(evidence, "publications.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := t.Context()
+	s := serviceAtGenesis(t, filepath.Join(fixture, "source"), "")
+	route := filepath.Join(fixture, "route.json")
+	prefix, err := publication.VerifyFinalized(ctx, s.image, route, evidence, 5, index.AcceptedID, publication.ExactEndpoint)
+	if err != nil || len(prefix) != 2 {
+		t.Fatal("verify H3/H5", err)
+	}
+	history := filepath.Join(fixture, "history")
+	if err := s.bootstrap(ctx, history, 5); err != nil {
+		t.Fatal(err)
+	}
+	before := s.node.Head()
+	h3, err := s.node.Records().InstalledHeadAt(3)
+	if err != nil || h3.BlockID != prefix[0].Accepted.BlockID || h3.ConsensusRoot == prefix[0].Accepted.ConsensusRoot || before.BlockAnchor() != prefix[1].Accepted.BlockAnchor {
+		t.Fatal("fixture must disagree only at intermediate endpoint", err)
+	}
+	openWitnessValidator(t, s)
+	registered := reserveValidatorRoute(t, s, fixture)
+	target := prefix[1]
+	f := protocol.FinalizedRange{ID: target.AcceptedID, Head: target.Accepted.BlockAnchor, Outbox: &target.Accepted.Outbox, BatchCommitment: target.Accepted.BatchCommitment, RegisteredID: index.RegisteredID}
+	proofRoute, err := publication.ReadRoute(route, s.image)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.node.PublishSettlement(protocol.SettlementFacts{Network: s.image.NetworkInstanceID(), Genesis: s.image.Commitments.GenesisBlockID, Instance: proofRoute.Instance, Finalized: &f.Head, FinalizedID: f.ID, FinalizedRecords: []protocol.FinalizedRange{f}}); err != nil {
+		t.Fatal(err)
+	}
+	pair := []da.RecoveryArchive{{Root: t.TempDir(), FailureDomain: "first"}, {Root: t.TempDir(), FailureDomain: "second"}}
+	s.retention.SignatureArchives = pair
+	s.retention.SettlementRoute = route
+	s.retention.SignatureHistory = 0
+	if changed, err := s.maintainSignatures(ctx, true); err == nil || changed || s.node.Halted() {
+		t.Fatal("missing proof caused halt", err)
+	}
+	if err := os.CopyFS(filepath.Join(pair[0].Root, "finality"), os.DirFS(evidence)); err != nil {
+		t.Fatal(err)
+	}
+	changed, err := s.maintainSignatures(ctx, true)
+	if changed {
+		t.Fatal("reclaimed after conflict")
+	}
+	saved := restartAfterHalt(t, s, before, registered, err)
+	var proof struct {
+		Proof         json.RawMessage
+		Publication   publication.Settlement
+		InstalledHead protocol.Head
+	}
+	if err := json.Unmarshal(saved, &proof); err != nil || !bytes.Contains(proof.Proof, []byte("Ranges")) || proof.InstalledHead != h3 || proof.Publication.Accepted != prefix[0].Accepted {
+		t.Fatal("lost H3 proof", err)
+	}
+}
+
+func openWitnessValidator(t *testing.T, s *service) {
+	t.Helper()
+	s.role, s.signerJournal = ValidatorRole, t.TempDir()
+	key := auctionFixtureKey(t, 1)
+	var err error
+	s.signer, err = testkeys.Open(s.signerJournal, key.Private, l1source.ArchivedFacts{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.signer.Close() })
+}
+
+func reserveValidatorRoute(t *testing.T, s *service, fixture string) peer.ID {
+	t.Helper()
+	validator := serviceAtGenesis(t, filepath.Join(fixture, "source"), "")
+	openWitnessValidator(t, validator)
+	remote := validator.host
+	route, err := s.node.RouteAuthority().Sign(t.Context(), validator.signer, protocol.ValidatorRoute(), []byte(remote.ID()), wallClock{}.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	gateway := peer.AddrInfo{ID: s.host.ID(), Addrs: s.host.Addrs()}
+	if err := (p2p.Reservations{}).Ensure(t.Context(), remote, gateway, route); err != nil || !s.host.AllowReserve(remote.ID(), nil) {
+		t.Fatal("validator route unavailable before archive replay", err)
+	}
+	return remote.ID()
+}
+
+func TestTentativeFinalityConflict(t *testing.T) {
+	fixture := t.TempDir()
+	testarchive.Extract(t, "testdata/settlement-conflict.tar.gz", fixture)
+	ctx := t.Context()
+	src := filepath.Join(fixture, "source")
+	history := filepath.Join(fixture, "history")
+	remote := serviceAtGenesis(t, src, HistoryArchive)
+	if err := remote.bootstrap(ctx, history, 5); err != nil {
+		t.Fatal(err)
+	}
+	foreign, err := os.ReadFile(filepath.Join(history, "1.conflict.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	native, err := jsonfile.Read[l1source.History](filepath.Join(history, "1.history.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A bad saved cursor can disagree with a genuine opening. The live
+	// authority has no such contradiction.
+	t.Run("untrusted cursor", func(t *testing.T) {
+		s := serviceAtGenesis(t, src, "")
+		cur := s.node.GenesisArchiveCursor()
+		b, err := remote.node.ExportBundle(1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r, err := protocol.DecodeRecord(b.Record)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cur.Published, err = native.Successor(s.image.SourceAuthority(), cur.Published)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cur.Published.Finality[0] ^= 1
+		_, _, err = s.node.History().AdvanceArchiveCursor(ctx, cur, r, b)
+		if !errors.Is(err, l1source.ErrFinalityConflict) {
+			t.Fatal("cursor did not disagree", err)
+		}
+		if err = s.confirmArchiveFailure(err); err == nil || s.node.Halted() || errors.Is(err, consensus.ErrSafetyHalt) {
+			t.Fatal("cursor authorized a halt", err)
+		}
+	})
+	for _, tc := range []struct {
+		name    string
+		through uint64
+		fork    string
+	}{
+		{"CL-only candidate", 2, "2.conflict.json"},
+		{"earlier published endpoint", 4, "1.conflict.json"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := serviceAtGenesis(t, src, "")
+			cur := s.node.GenesisArchiveCursor()
+			before := cur.Head
+			for h := uint64(1); h <= tc.through; h++ {
+				b, err := remote.node.ExportBundle(h)
+				if err != nil {
+					t.Fatal(err)
+				}
+				r, err := protocol.DecodeRecord(b.Record)
+				if err != nil {
+					t.Fatal(err)
+				}
+				cur, _, err = s.node.History().AdvanceArchiveCursor(ctx, cur, r, b)
+				if err != nil {
+					t.Fatal(h, err)
+				}
+			}
+			// Source authentication precedes admission of a peer's L2 input.
+			// Use an UPDATE plan for the request even when H5 was INHERIT.
+			b, err := remote.node.ExportBundle(tc.through + 1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r, err := protocol.DecodeRecord(b.Record)
+			if err != nil {
+				t.Fatal(err)
+			}
+			b.Source, err = os.ReadFile(filepath.Join(history, tc.fork))
+			if err != nil {
+				t.Fatal(err)
+			}
+			r.Open.PublicationPlan[0] ^= 1
+			_, _, err = s.node.History().AdvanceArchiveCursor(ctx, cur, r, b)
+			saved := restartAfterHalt(t, s, before, "", s.confirmArchiveFailure(err))
+			var pair struct{ Prior, Incoming l1source.History }
+			if err := json.Unmarshal(saved, &pair); err != nil {
+				t.Fatal(err)
+			}
+			a, err := l1source.Authenticate(s.image.SourceAuthority(), pair.Prior.Evidence)
+			if err != nil {
+				t.Fatal(err)
+			}
+			bEnd, err := l1source.Authenticate(s.image.SourceAuthority(), pair.Incoming.Evidence)
+			if err != nil || a.BeaconSlot != bEnd.BeaconSlot || a.Finality == bEnd.Finality || a.Execution != bEnd.Execution {
+				t.Fatal("lost the conflicting endpoints", err)
+			}
+		})
+	}
+	server := remote.host.ServeHistoryParts(func(h, part uint64) (storage.ReplayBundle, storage.WitnessIndex, error) {
+		b, idx, err := remote.node.ExportReplayPart(h, part)
+		if h == 2 && len(b.Source) > 0 {
+			b.Source = foreign
+		}
+		return b, idx, err
+	})
+	server.ServeReplayRecords(func() p2p.CanonicalReplaySource { return remote.node.History().Records() })
+	for _, path := range []string{"download", "audit", "rotation"} {
+		t.Run(path, func(t *testing.T) {
+			s := serviceAtGenesis(t, src, "")
+			if path != "download" {
+				if err := s.bootstrap(ctx, history, 5); err != nil {
+					t.Fatal(err)
+				}
+			}
+			before := s.node.Head()
+			route := reserveValidatorRoute(t, s, fixture)
+			id := remote.host.ID()
+			if err := s.host.Connect(ctx, peer.AddrInfo{ID: id, Addrs: remote.host.Addrs()}); err != nil {
+				t.Fatal(err)
+			}
+			var cause error
+			switch path {
+			case "download":
+				cause = s.pullStep(ctx, id, before, false, func(ctx context.Context, step *historyStep) error {
+					return s.syncEvidenceSuffix(ctx, step, 1, 2, nil, nil)
+				})
+			case "audit":
+				_, cause = s.replayArchive(ctx, id, s.node.GenesisArchiveCursor(), 5)
+			case "rotation":
+				_, cause = s.recoverArchiveRange(ctx, id, chainsnapshot.Trust{}, false, before)
+			}
+			raw := restartAfterHalt(t, s, before, route, cause)
+			if path == "download" {
+				var pair struct{ Prior, Incoming l1source.History }
+				if err := json.Unmarshal(raw, &pair); err != nil {
+					t.Fatal(err)
+				}
+				a, err := pair.Prior.Successor(s.image.SourceAuthority(), s.image.Anchor())
+				if err != nil || a.Finality != native.Evidence.Light.Data.Finalized.Beacon.Hash() {
+					t.Fatal("prior evidence", err)
+				}
+				b, err := pair.Incoming.Successor(s.image.SourceAuthority(), s.image.Anchor())
+				if err != nil || a.BeaconSlot != b.BeaconSlot || a.Finality == b.Finality || a.Execution != b.Execution {
+					t.Fatal("incoming proof", err)
+				}
+			}
+		})
+	}
+}

@@ -378,7 +378,7 @@ func (n *Node) installEvidenceRange(ctx context.Context, j protocol.SignaturePub
 	keys := make(map[protocol.Hash]protocol.SigningKey)
 	summaries, err := n.prepareEvidenceRange(ctx, j, evidenceSpans(j, final), &intent, keys, load)
 	if err != nil {
-		return err
+		return n.confirmRecoveryFailure(err)
 	}
 	if err := checkEvidenceSummaries(ctx, j, a, v, final, summaries); err != nil {
 		return err
@@ -641,6 +641,9 @@ func (work *workingState) preflightReplay(ctx context.Context, input *EvidenceHe
 		return rangeStep{}, err
 	}
 
+	if src := work.replaySource; src != nil {
+		work.tentative.advance(work.source.parent, anchor, &src.history, next.Head.E != work.head.E)
+	}
 	if next.Head.E != work.head.E {
 		*outbox = next.Outbox
 		work.source.applied = work.source.parentRoot

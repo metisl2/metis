@@ -166,8 +166,17 @@ func testSnapshotFinalizedIdentity(t *testing.T, img *genesis.Image, run string)
 	}
 	pub.Accepted.ProofConfigHash[0] ^= 1
 	pub.AcceptedID = id(trust.Route.Instance)
-	if _, _, err := resumeReplay(stage.node, cursor, []publication.Settlement{pub}, false); !errors.Is(err, consensus.ErrSafetyHalt) {
-		t.Fatalf("same state, conflicting AcceptedID: %v", err)
+	if _, _, err := resumeReplay(stage.node, cursor, []publication.Settlement{pub}, false); err == nil || stage.node.Halted() {
+		t.Fatalf("a recomputed ID lacks an authenticated publication: %v", err)
+	}
+	// Exercise the durable handoff of a verified contradiction independently
+	// from the synthetic statement rejected above.
+	raw, err := json.Marshal([2]common.Hash{trust.AcceptedID, pub.AcceptedID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := stage.node.HaltSettlement(raw); !errors.Is(err, consensus.ErrSafetyHalt) {
+		t.Fatal(err)
 	}
 	if err := stage.close(); err != nil {
 		t.Fatal(err)
@@ -175,7 +184,7 @@ func testSnapshotFinalizedIdentity(t *testing.T, img *genesis.Image, run string)
 	if err := checkConflict(dst); !errors.Is(err, consensus.ErrSafetyHalt) {
 		t.Fatalf("lost replay halt: %v", err)
 	}
-	raw, err := os.ReadFile(filepath.Join(dst, storage.ReplayConflictFile))
+	raw, err = os.ReadFile(filepath.Join(dst, storage.ReplayConflictFile))
 	if err != nil || !bytes.Contains(raw, []byte(trust.AcceptedID.Hex())) || !bytes.Contains(raw, []byte(pub.AcceptedID.Hex())) {
 		t.Fatalf("missing conflict identities: %s, %v", raw, err)
 	}

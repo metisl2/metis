@@ -1,0 +1,162 @@
+package node
+
+import (
+	"encoding/json"
+	"errors"
+
+	"github.com/ethereum/go-ethereum/common"
+
+	"github.com/metisl2/metis/consensus"
+	"github.com/metisl2/metis/l1source"
+	"github.com/metisl2/metis/storage"
+)
+
+// Source observations belong to a single tentative replay. A CL-only
+// UPDATE authenticates an interval even though Published does not advance.
+// Keep these openings out of exported cursors and pruning checkpoints.
+type observedInterval struct {
+	parent, child l1source.Anchor
+	history       *l1source.History
+	prev          *observedInterval
+}
+type sourceTrail struct {
+	published, candidate *observedInterval
+}
+
+func (t *sourceTrail) advance(parent, child l1source.Anchor, h *l1source.History, published bool) {
+	if h == nil {
+		return
+	}
+	just := &observedInterval{parent, child, h, t.published}
+	if published {
+		t.published = just
+		if t.candidate != nil && t.candidate.child.BeaconSlot <= child.BeaconSlot {
+			t.candidate = nil
+		}
+	} else if t.candidate == nil || t.candidate.child.BeaconSlot < child.BeaconSlot {
+		t.candidate = just
+	}
+}
+
+// The immutable pair, not an error string or a remote cursor, is the
+// evidence passed across the download / installation boundary.
+type sourceContradiction struct {
+	prior    *observedInterval
+	incoming *l1source.History
+}
+
+func (*sourceContradiction) Error() string { return l1source.ErrFinalityConflict.Error() }
+func (*sourceContradiction) Unwrap() error { return l1source.ErrFinalityConflict }
+
+func (t sourceTrail) compare(parent, child l1source.Anchor, h *l1source.History, err error) error {
+	if child.BeaconSlot == 0 {
+		return err
+	}
+	if errors.Is(err, l1source.ErrFinalityConflict) {
+		return &sourceContradiction{t.published, h}
+	}
+	if child.BeaconSlot <= parent.BeaconSlot {
+		for interval := t.published; interval != nil; interval = interval.prev {
+			if child.BeaconSlot <= interval.parent.BeaconSlot {
+				continue
+			}
+			if _, check := interval.history.CheckEndpoint(child); errors.Is(check, l1source.ErrFinalityConflict) {
+				return &sourceContradiction{interval, h}
+			}
+			break
+		}
+	} else if prior := t.candidate; prior != nil {
+		// Only a complete incoming path can disprove intermediate
+		// endpoints. A verified endpoint alone can contradict the prior.
+		_, check := prior.history.CheckEndpoint(child)
+		if err == nil || errors.Is(err, l1source.ErrNotSuccessor) {
+			if parent.BeaconSlot == prior.parent.BeaconSlot {
+				_, check = h.CompareInterval(prior.history)
+			} else if child.BeaconSlot > prior.child.BeaconSlot && !h.Contains(prior.child) {
+				check = l1source.ErrFinalityConflict
+			}
+		}
+		if errors.Is(check, l1source.ErrFinalityConflict) {
+			return &sourceContradiction{prior, h}
+		}
+	}
+	return err
+}
+
+// ConfirmRecoveryFailure runs before any source retry or publication of a
+// temporary recovery. Reauthenticate both sides independently of L2 admission.
+func (n *Node) ConfirmRecoveryFailure(cause error) error {
+	if !errors.Is(cause, l1source.ErrFinalityConflict) {
+		return cause
+	}
+	n.runtime.coordinator.Lock()
+	defer n.runtime.coordinator.Unlock()
+	return n.confirmRecoveryFailure(cause)
+}
+
+func (n *Node) confirmRecoveryFailure(cause error) error {
+	if n.halted {
+		return errors.Join(cause, consensus.ErrSafetyHalt)
+	}
+	conflict, ok := errors.AsType[*sourceContradiction](cause)
+	if !ok {
+		return cause
+	}
+	auth := n.image.SourceAuthority()
+	incoming := conflict.incoming
+	if prior := conflict.prior; prior != nil {
+		end, err := prior.history.Successor(auth, prior.parent)
+		if err != nil || end.Finality != prior.child.Finality {
+			return errors.New("unverified earlier History")
+		}
+		child, err := incoming.Successor(auth, prior.parent)
+		if child.BeaconSlot > prior.parent.BeaconSlot {
+			_, check := prior.history.CheckEndpoint(child)
+			if err == nil || errors.Is(err, l1source.ErrNotSuccessor) {
+				_, check = incoming.CompareInterval(prior.history)
+			}
+			if !errors.Is(check, l1source.ErrFinalityConflict) && child.BeaconSlot > end.BeaconSlot {
+				_, check = incoming.Successor(auth, end)
+			}
+			if errors.Is(check, l1source.ErrFinalityConflict) {
+				return n.haltHistoryPair(prior.history, incoming)
+			}
+		}
+	}
+	// A saved cursor is never authority. Compare the authenticated
+	// endpoint with local Genesis, installed History and staged observations.
+	if _, err := n.working().verifySourceHistory(incoming, common.Hash{}, n.haltSource); errors.Is(err, consensus.ErrSafetyHalt) {
+		return err
+	}
+	return errors.New("archive History conflict not confirmed")
+}
+
+func (n *Node) haltHistoryPair(prior, incoming *l1source.History) error {
+	raw, err := json.Marshal(struct{ Prior, Incoming *l1source.History }{prior, incoming})
+	if err != nil {
+		return err
+	}
+	return n.haltOnConflict(raw)
+}
+
+// A delayed endpoint can contradict an intermediate published interval.
+func (v *History) checkArchiveObservation(child l1source.Anchor, h *l1source.History) error {
+	if child.BeaconSlot == 0 {
+		return nil
+	}
+	raw, err := storage.PublishedSource(v.cl, child.BeaconSlot)
+	if errors.Is(err, storage.ErrPublishedSourceMissing) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var known l1source.History
+	if err := json.Unmarshal(raw, &known); err != nil {
+		return err
+	}
+	if _, err = known.CheckCoveredEndpoint(child); errors.Is(err, l1source.ErrFinalityConflict) {
+		return &sourceContradiction{nil, h}
+	}
+	return err
+}

@@ -9,6 +9,7 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 
+	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/internal/publication"
 	"github.com/metisl2/metis/protocol"
 )
@@ -128,4 +129,76 @@ func (n *History) checkRecoveredPrefix(ctx context.Context, e *publication.Evide
 		}
 	}
 	return recoveredPrefix{}, errors.New("missing complete recovered interval")
+}
+
+// CheckRecoveryEndpoints compares the entire verified publication prefix with
+// the live view. A later matching endpoint cannot cancel an earlier conflict.
+// Only the failing interval needs a serialized recheck.
+func (n *Node) CheckRecoveryEndpoints(groups []publication.Settlement) error {
+	proof, err := publication.Prefix(n.image, groups)
+	if err != nil {
+		return err
+	}
+	view := n.History()
+	route := proof.Route()
+	if facts := view.settlement.facts(); facts != nil && facts.Instance != route.Instance {
+		return errors.New("archive settlement route differs from node")
+	}
+	if trust, ok := view.StateCheckpointTrust(); ok && trust.Route != route.AcceptedRoute {
+		return errors.New("archive differs from checkpoint deployment")
+	}
+	base, _ := view.SnapshotHead()
+	for _, s := range groups {
+		original, err := view.ConflictingCheckpointID(s.Accepted.H, s.AcceptedID)
+		if err != nil {
+			return err
+		}
+		if original != nil {
+			return n.confirmEndpoint(s, proof)
+		}
+		if s.Accepted.H < base.H {
+			continue
+		}
+		if _, match, err := view.MatchAnchor(s.Accepted.StateAnchor); err != nil || match == AnchorUnavailable {
+			return errors.Join(err, fmt.Errorf("archive height H%d unavailable locally", s.Accepted.H))
+		} else if match == AnchorMismatch {
+			return n.confirmEndpoint(s, proof)
+		}
+	}
+	return nil
+}
+
+func (n *Node) confirmEndpoint(s publication.Settlement, proof *publication.Evidence) error {
+	n.runtime.coordinator.Lock()
+	defer n.runtime.coordinator.Unlock()
+	if n.halted {
+		return consensus.ErrSafetyHalt
+	}
+	anchor := s.Accepted.StateAnchor
+	original, err := n.ConflictingCheckpointID(anchor.H, s.AcceptedID)
+	if err != nil {
+		return err
+	}
+	if _, match, err := n.MatchAnchor(anchor); err != nil || (original == nil && match != AnchorMismatch) {
+		return errors.Join(err, errors.New("archive conflict not confirmed"))
+	}
+	head, err := n.Records().InstalledHeadAt(anchor.H)
+	if err != nil {
+		return err
+	}
+	box, err := n.InstalledOutbox(head)
+	if err != nil {
+		return err
+	}
+	raw, err := json.Marshal(struct {
+		Proof               *publication.Evidence
+		Publication         publication.Settlement
+		InstalledAcceptedID *common.Hash
+		InstalledHead       protocol.Head
+		InstalledOutbox     protocol.OutboxCheckpoint
+	}{proof, s, original, head, box})
+	if err != nil {
+		return err
+	}
+	return errors.Join(fmt.Errorf("finalized publication conflicts with installed H%d", head.H), n.haltOnConflict(raw))
 }

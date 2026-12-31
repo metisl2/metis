@@ -45,7 +45,7 @@ func ReleasePrepared(ctx context.Context, img *genesis.Image, n *node.Node, a *d
 		}
 	}
 	covered, err := da.VerifyRecoveryPair(pair, f, func(a da.RecoveryArchive) (da.SettledManifests, error) {
-		return Verify(ctx, img, route, a.Root, f)
+		return Verify(ctx, img, route, a.Root, f, n)
 	})
 	if err != nil {
 		return err

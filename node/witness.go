@@ -99,6 +99,7 @@ func (n *History) replayWitness(ctx context.Context, r *protocol.Record, encoded
 // ArchiveCursor retains the authenticated inputs needed by the next stateless
 // replay. It is advanced only after validating the original signed record.
 type ArchiveCursor struct {
+	sources           sourceTrail
 	Head              protocol.Head
 	Published         l1source.Anchor
 	Applied           common.Hash
@@ -106,7 +107,7 @@ type ArchiveCursor struct {
 }
 
 func (n *History) GenesisArchiveCursor() ArchiveCursor {
-	return ArchiveCursor{n.Records().GenesisHead(), n.image.Anchor(), n.image.GenesisAnchorRoot(), n.image.FrozenExecution().OriginStorageRoot}
+	return ArchiveCursor{sourceTrail{}, n.Records().GenesisHead(), n.image.Anchor(), n.image.GenesisAnchorRoot(), n.image.FrozenExecution().OriginStorageRoot}
 }
 
 // CurrentArchiveCursor returns the verified inputs at the current recovery head.
@@ -115,7 +116,7 @@ func (n *Node) CurrentArchiveCursor() ArchiveCursor {
 }
 
 func (n *workingState) archiveCursor() ArchiveCursor {
-	return ArchiveCursor{n.head, n.source.parent, n.source.applied, n.frozen.OriginStorageRoot}
+	return ArchiveCursor{sourceTrail{}, n.head, n.source.parent, n.source.applied, n.frozen.OriginStorageRoot}
 }
 
 // ArchiveCursorAt reopens a trusted installed parent for checking a bundle
@@ -153,12 +154,20 @@ func (n *History) advanceArchiveCursor(cur ArchiveCursor, plan common.Hash, b st
 		return cur, nil, err
 	}
 	anchor := cur.Published
+	var opening *l1source.History
 	if plan != parentRoot {
 		var history l1source.History
 		if err := json.Unmarshal(b.Source, &history); err != nil {
 			return cur, nil, err
 		}
+		opening = &history
 		anchor, err = history.Successor(n.image.SourceAuthority(), cur.Published)
+		err = cur.sources.compare(cur.Published, anchor, opening, err)
+		if !errors.Is(err, l1source.ErrFinalityConflict) {
+			if conflict := n.checkArchiveObservation(anchor, opening); conflict != nil {
+				return cur, nil, conflict
+			}
+		}
 		if err != nil {
 			return cur, nil, err
 		}
@@ -177,6 +186,9 @@ func (n *History) advanceArchiveCursor(cur ArchiveCursor, plan common.Hash, b st
 	})
 	if err != nil {
 		return cur, nil, err
+	}
+	if next.Head.H > n.head.H || next.Head.H <= n.Records().HistoryBaseHeight() {
+		cur.sources.advance(cur.Published, anchor, opening, next.Head.E != cur.Head.E)
 	}
 	if next.Head.E != cur.Head.E {
 		cur.Published, cur.Applied, cur.OriginStorageRoot = anchor, parentRoot, next.OriginStorageRoot

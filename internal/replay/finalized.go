@@ -120,7 +120,7 @@ func finalizedFailure(n *metisnode.Node, settlement publication.Settlement, caus
 		return cause
 	}
 	proof, err := settlement.FinalizedEvidence()
-	if err != nil {
+	if err != nil || proof == nil {
 		return errors.Join(cause, err)
 	}
 	raw, err := json.Marshal(struct {

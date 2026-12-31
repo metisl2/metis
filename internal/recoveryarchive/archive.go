@@ -34,7 +34,7 @@ func readArchiveObject(path string, size int) ([]byte, error) {
 }
 
 // Verify authenticates the publication history and restores its full prefix from root.
-func Verify(ctx context.Context, image *genesis.Image, route, root string, target protocol.FinalizedRange) (_ da.SettledManifests, err error) {
+func Verify(ctx context.Context, image *genesis.Image, route, root string, target protocol.FinalizedRange, live *node.Node) (_ da.SettledManifests, err error) {
 	var empty da.SettledManifests
 	dirName := filepath.Join(root, "finality", target.ID.Hex())
 	if _, err := os.Stat(dirName); errors.Is(err, os.ErrNotExist) {
@@ -42,6 +42,11 @@ func Verify(ctx context.Context, image *genesis.Image, route, root string, targe
 	}
 	settlements, err := publication.VerifyFinalized(ctx, image, route, dirName, target.Head.H, target.ID, publication.FinalizedPrefix)
 	if err != nil {
+		return empty, err
+	}
+	// Compare every authenticated L1 record, independently of the
+	// availability of the mount's DA objects.
+	if err := live.CheckRecoveryEndpoints(settlements); err != nil {
 		return empty, err
 	}
 	dir, err := os.MkdirTemp("", "metis-archive-recovery-*")
@@ -59,7 +64,7 @@ func Verify(ctx context.Context, image *genesis.Image, route, root string, targe
 	defer func() { err = errors.Join(err, workspace.Close()) }()
 	for _, s := range settlements {
 		if err := RestoreSettlement(ctx, image, root, workspace, s); err != nil {
-			return empty, err
+			return empty, live.ConfirmRecoveryFailure(err)
 		}
 	}
 	last := settlements[len(settlements)-1]

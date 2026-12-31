@@ -32,6 +32,8 @@ Proof-backed and Accepted-finalized range installation can require archived stat
 
 Use the header's signed `ExecutionTime` to select the result-signing rules for both the next height and a potential conflict with installed history. When the activation is known but the local build lacks its rules, ignore the announcement without scoring it as an invalid signature. Do not store it as authenticated evidence, halt for a conflict or advance the head. A synchronization attempt reports the missing version and activation time. A bad signature under supported rules still fails authentication and peer validation.
 
+Keep UPDATE observations local to the tentative branch. A CL-only height can authenticate a candidate without advancing the published parent. Compare a new authenticated endpoint with preceding candidate and published intervals, including delayed observations. Forward both openings for local verification before retrying. A peer cursor, unverified plan or failed Witness alone cannot trigger a halt. These rules also apply to archive audits and state rotation.
+
 ### 8.2 Real-time PBTS
 
 The real-time received `R` indicates the local observation time when the first complete acquisition of the corresponding accurate SignedHeader original bytes and original signatures is achieved. It is used after verification as an valid historical signing entity:

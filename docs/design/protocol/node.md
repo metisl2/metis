@@ -135,6 +135,8 @@ Report local signed H, jointly installed H, actual E, and Accepted, Safe and Fin
 | L1 Accepted: Exceeds local sync count | Obtain and verify the missing history; finality is not determined based on height |
 | Real: Accepted-finalized and certified local history conflict | SAFETY_HALT, maintain original history and responsibilities; do not automatically select a fork or coverage |
 
+A recovery worker forwards authenticated contradictions to the live installation coordinator. The coordinator rechecks the two Ethereum openings or the precise finalized endpoint against installed history, including intermediate endpoints and known snapshot AcceptedIDs. A matching later tip cannot resolve an earlier conflict. Persist the conflicting material before discarding temporary work, keep the installed Head and signer obligations, stop signing and revoke routes. Restart preserves the halt. A malformed record, missing Witness, stale cursor or different signature for the same authenticated header provides no conflicting authority.
+
 The specific L1 payment is still independently verified to ensure its authenticity (§7.4.2).
 
 #### 8.2.3 Pebble v2 Persistence Implementation Baseline

@@ -34,6 +34,11 @@ func (n *workingState) verifySourceHistory(h *l1source.History, target common.Ha
 		return verifiedSource{}, consensus.ErrSafetyHalt
 	}
 	child, err := h.Successor(n.image.SourceAuthority(), n.source.parent)
+	if n.tentative.published != nil || n.tentative.candidate != nil {
+		if checked := n.tentative.compare(n.source.parent, child, h, err); errors.Is(checked, l1source.ErrFinalityConflict) {
+			return verifiedSource{}, checked
+		}
+	}
 	sameExecution := errors.Is(err, l1source.ErrNotSuccessor) && child.BeaconSlot > n.source.parent.BeaconSlot
 	if sameExecution {
 		// This observation can contradict a staged successor even though it cannot be published.
@@ -409,7 +414,7 @@ func (n *Node) haltSource(h *l1source.History) error {
 		n.markHalted()
 		return errors.Join(consensus.ErrSafetyHalt, err)
 	}
-	return n.haltOnConflict(raw)
+	return errors.Join(&sourceContradiction{incoming: h}, n.haltOnConflict(raw))
 }
 
 // SourceStatus distinguishes the CL-published anchor from the projection installed in EL.

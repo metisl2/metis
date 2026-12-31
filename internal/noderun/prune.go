@@ -101,25 +101,41 @@ func (s *service) replayArchive(ctx context.Context, id peer.ID, cur metisnode.A
 			}
 			continue
 		}
-		r, err := protocol.DecodeRecord(bundle.Record)
+		cur, err = s.replaySignedArchiveHeight(ctx, view, base, cur, bundle)
 		if err != nil {
 			return cur, err
 		}
-		if r.Header.Height != height {
-			return cur, fmt.Errorf("archive returned height %d for %d", r.Header.Height, height)
-		}
-		local, err := s.installedArchiveHead(view, base, r)
-		if err != nil {
-			return cur, err
-		}
+	}
+	return cur, nil
+}
 
-		cur, _, err = view.AdvanceArchiveCursor(ctx, cur, r, bundle)
-		if err != nil {
-			return cur, fmt.Errorf("archive replay at height %d: %w", height, err)
-		}
-		if local.H != 0 && cur.Head != local {
-			return cur, fmt.Errorf("archive differs at height %d", height)
-		}
+func (s *service) confirmArchiveFailure(err error) error {
+	err = s.node.ConfirmRecoveryFailure(err)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.revokeOnHalt(err)
+}
+
+func (s *service) replaySignedArchiveHeight(ctx context.Context, view *metisnode.History, base protocol.Head, cur metisnode.ArchiveCursor, bundle storage.ReplayBundle) (metisnode.ArchiveCursor, error) {
+	height := cur.Head.H + 1
+	r, err := protocol.DecodeRecord(bundle.Record)
+	if err != nil {
+		return cur, err
+	}
+	if r.Header.Height != height {
+		return cur, fmt.Errorf("archive returned height %d for %d", r.Header.Height, height)
+	}
+	local, err := s.installedArchiveHead(view, base, r)
+	if err != nil {
+		return cur, err
+	}
+
+	cur, _, err = view.AdvanceArchiveCursor(ctx, cur, r, bundle)
+	if err != nil {
+		return cur, fmt.Errorf("archive replay height %d: %w", height, s.confirmArchiveFailure(err))
+	}
+	if local.H != 0 && cur.Head != local {
+		return cur, fmt.Errorf("archive differs at height %d", height)
 	}
 	return cur, nil
 }
@@ -127,7 +143,7 @@ func (s *service) replayArchive(ctx context.Context, id peer.ID, cur metisnode.A
 func (s *service) installedArchiveHead(view *metisnode.History, base protocol.Head, r *protocol.Record) (protocol.Head, error) {
 	height := r.Header.Height
 	switch {
-	case height < base.H:
+	case height < base.H || height > view.Head().H:
 		return protocol.Head{}, nil
 	case height == base.H:
 		return base, nil
@@ -362,7 +378,7 @@ func (s *service) replayProvenArchiveHeight(ctx context.Context, id peer.ID, cur
 		return err
 	})
 	if err != nil {
-		return cur, nil, err
+		return cur, nil, s.confirmArchiveFailure(err)
 	}
 	return next, r, nil
 }

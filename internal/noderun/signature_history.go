@@ -186,8 +186,10 @@ func (s *service) stageEvidenceSuffix(ctx context.Context, from peer.ID, parent 
 			cursor = installed
 		}
 		input, err := s.fetchEvidenceHeight(ctx, peers, h, view, &cursor)
-		conflict := errors.Is(err, l1source.ErrFinalityConflict)
-		if err != nil && !conflict {
+		if errors.Is(err, l1source.ErrFinalityConflict) {
+			return s.confirmArchiveFailure(err)
+		}
+		if err != nil {
 			return err
 		}
 		raw, err := protocol.MarshalSSZ(&input.Record)
@@ -213,10 +215,7 @@ func (s *service) stageEvidenceSuffix(ctx context.Context, from peer.ID, parent 
 		if err := encoder.Encode(row); err != nil {
 			return err
 		}
-		// Recheck a contradiction under the installer, including all earlier
-		// tentative parents. There is no valid cursor for further downloads.
-		// The installer still requires the complete range before committing.
-		if h == end || conflict {
+		if h == end {
 			break
 		}
 	}
@@ -307,7 +306,7 @@ func (s *service) fetchEvidenceWitness(ctx context.Context, peers p2p.EvidenceSo
 			return parent, err
 		}
 		next, err := matchEvidenceBundle(ctx, view, b, &input.Record, parent)
-		if err == nil || errors.Is(err, l1source.ErrFinalityConflict) {
+		if err == nil {
 			input.Source, input.Witness = b.Source, b.Witness
 		}
 		return next, err

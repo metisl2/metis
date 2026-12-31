@@ -263,7 +263,7 @@ func TestIndependentSignatureArchiveRecovery(t *testing.T) {
 		t.Fatal("corrupt blob position or cause lost", err)
 	}
 	f := protocol.FinalizedRange{BatchCommitment: commitment, Head: head.BlockAnchor(), Outbox: &box}
-	if _, err := recoveryarchive.Verify(t.Context(), img, "missing-route", pair[0].Root, f); err == nil {
+	if _, err := recoveryarchive.Verify(t.Context(), img, "missing-route", pair[0].Root, f, src.node); err == nil {
 		t.Fatal("unauthenticated publication accepted")
 	}
 }
@@ -386,7 +386,7 @@ func TestFinalizedArchiveMaintenance(t *testing.T) {
 	}
 	wrong := facts[0]
 	wrong.Head.ExecutionRoot[0] ^= 1
-	if _, err := recoveryarchive.Verify(ctx, s.image, route, pair[0].Root, wrong); err == nil || !strings.Contains(err.Error(), "different Accepted endpoint") {
+	if _, err := recoveryarchive.Verify(ctx, s.image, route, pair[0].Root, wrong, s.node); err == nil || !strings.Contains(err.Error(), "different Accepted endpoint") {
 		t.Fatal("substituted finalized state root", err)
 	}
 	if changed, err := s.maintainSignatures(ctx, true); err != nil || !changed {
@@ -592,7 +592,7 @@ func TestArchiveRecoveryOfSeveralBatches(t *testing.T) {
 	root := t.TempDir()
 	var batches []publication.Batch
 	var settled da.SettledManifests
-	for _, raw := range records[:2] {
+	for height, raw := range records[:2] {
 		if err := src.node.Import(t.Context(), raw); err != nil {
 			t.Fatal(err)
 		}
@@ -612,7 +612,10 @@ func TestArchiveRecoveryOfSeveralBatches(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		files := map[string][]byte{dastore.ManifestKey(m.NetworkInstanceID, id): encoded}
+		files := map[string][]byte{
+			dastore.ManifestKey(m.NetworkInstanceID, id): encoded,
+			fmt.Sprintf("history/%d.ssz", height+1):      raw,
+		}
 		for i := range blobs {
 			files[dastore.BlobKey(m.NetworkInstanceID, id, i)] = blobs[i][:]
 		}

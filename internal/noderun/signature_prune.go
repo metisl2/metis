@@ -61,10 +61,12 @@ func (s *service) maintainSignatures(ctx context.Context, manual bool) (bool, er
 		return false, err
 	}
 	coverage, err := da.VerifyRecoveryPair(pair, target, func(a da.RecoveryArchive) (da.SettledManifests, error) {
-		return recoveryarchive.Verify(ctx, s.image, s.retention.SettlementRoute, a.Root, target)
+		return recoveryarchive.Verify(ctx, s.image, s.retention.SettlementRoute, a.Root, target, s.node)
 	})
 	if err != nil {
-		return false, err
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return false, s.revokeOnHalt(err)
 	}
 	settled, _, _ := coverage.Settlement()
 	s.lastSignatureAudit = time.Now()
