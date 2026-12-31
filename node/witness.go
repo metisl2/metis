@@ -164,7 +164,7 @@ func (n *History) advanceArchiveCursor(cur ArchiveCursor, plan common.Hash, b st
 		anchor, err = history.Successor(n.image.SourceAuthority(), cur.Published)
 		err = cur.sources.compare(cur.Published, anchor, opening, err)
 		if !errors.Is(err, l1source.ErrFinalityConflict) {
-			if conflict := n.checkArchiveObservation(parentRoot, cur.Published, anchor, opening, err); conflict != nil {
+			if conflict := n.checkArchiveObservation(cur.Published, anchor, opening, err); conflict != nil {
 				return cur, nil, conflict
 			}
 		}

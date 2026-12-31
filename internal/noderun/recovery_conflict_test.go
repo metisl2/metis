@@ -375,3 +375,81 @@ func TestTentativeFinalityConflict(t *testing.T) {
 		})
 	}
 }
+
+// Local collection has already verified the H2 observation from Genesis.
+// The download reaches it via H1, which has not been installed locally.
+func TestDownloadBeyondLocalPublication(t *testing.T) {
+	fixture := t.TempDir()
+	testarchive.Extract(t, "testdata/settlement-conflict.tar.gz", fixture)
+	src, history := filepath.Join(fixture, "source"), filepath.Join(fixture, "history")
+	ctx := t.Context()
+	remote := serviceAtGenesis(t, src, HistoryArchive)
+	if err := remote.bootstrap(ctx, history, 2); err != nil {
+		t.Fatal(err)
+	}
+	first, err := jsonfile.Read[l1source.History](filepath.Join(history, "1.history.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	local, err := jsonfile.Read[l1source.History](filepath.Join(history, "2.history.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	local.Beacon = append(append(local.Beacon, first.Evidence.Light.Data.Finalized.Beacon), first.Beacon...)
+	local.Execution = append(append(local.Execution, first.Evidence.Header), first.Execution...)
+	encoded, err := json.Marshal(local)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foreign, err := os.ReadFile(filepath.Join(history, "2.conflict.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := remote.host.ServeHistoryParts(func(h, part uint64) (storage.ReplayBundle, storage.WitnessIndex, error) {
+		b, idx, err := remote.node.ExportReplayPart(h, part)
+		if h == 2 && len(b.Source) > 0 {
+			b.Source = foreign
+		}
+		return b, idx, err
+	})
+	server.ServeReplayRecords(func() p2p.CanonicalReplaySource { return remote.node.History().Records() })
+	for _, kind := range []string{"staged", "rolling"} {
+		t.Run(kind, func(t *testing.T) {
+			s := serviceAtGenesis(t, src, "")
+			if kind == "staged" {
+				if err := s.node.StageHistory(&local); err != nil {
+					t.Fatal(err)
+				}
+			} else if err := s.node.OpenL1Archive(0).OfferWitness(s.image.Anchor(), encoded, s.image.AnchorRoot, time.Now()); err != nil {
+				t.Fatal(err)
+			}
+			before := s.node.Head()
+			route := reserveValidatorRoute(t, s, fixture)
+			id := remote.host.ID()
+			if err := s.host.Connect(ctx, peer.AddrInfo{ID: id, Addrs: remote.host.Addrs()}); err != nil {
+				t.Fatal(err)
+			}
+			cause := s.pullStep(ctx, id, before, false, func(ctx context.Context, step *historyStep) error {
+				return s.syncEvidenceSuffix(ctx, step, 1, 2, nil, nil)
+			})
+			raw := restartAfterHalt(t, s, before, route, cause)
+			var pair struct{ Prior, Incoming l1source.History }
+			if err := json.Unmarshal(raw, &pair); err != nil {
+				t.Fatal(err)
+			}
+			auth := s.image.SourceAuthority()
+			a, err := pair.Prior.Successor(auth, s.image.Anchor())
+			if err != nil {
+				t.Fatal(err)
+			}
+			parent, err := first.Successor(auth, s.image.Anchor())
+			if err != nil {
+				t.Fatal(err)
+			}
+			b, err := pair.Incoming.Successor(auth, parent)
+			if err != nil || a.BeaconSlot != b.BeaconSlot || a.Finality == b.Finality {
+				t.Fatal("lost conflicting endpoints", err)
+			}
+		})
+	}
+}

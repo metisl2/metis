@@ -439,12 +439,12 @@ type SourceStatus struct {
 	BeaconSlot, ExecutionNumber, L1ExecutionTime uint64
 }
 
-func (n *History) SourceStatus() SourceStatus { return n.sourceStatus }
-
-func (n *Node) SourceStatus() SourceStatus {
-	a := n.source.parent
-	return SourceStatus{n.source.parentRoot, n.source.applied, a.BeaconSlot, a.Number, a.Time}
+func (s sourceState) status() SourceStatus {
+	return SourceStatus{s.parentRoot, s.applied, s.parent.BeaconSlot, s.parent.Number, s.parent.Time}
 }
+
+func (n *History) SourceStatus() SourceStatus { return n.publishedSource.status() }
+func (n *Node) SourceStatus() SourceStatus    { return n.source.status() }
 
 // OpenL1Archive attaches the rolling source namespace to the existing CL handle.
 func (n *Node) OpenL1Archive(maturity time.Duration) *l1source.Archive {

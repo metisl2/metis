@@ -122,21 +122,30 @@ func (t sourceTrail) compare(parent, child l1source.Anchor, h *l1source.History,
 			break
 		}
 	} else if prior := t.candidate; prior != nil {
-		// Only a complete incoming path can disprove intermediate
-		// endpoints. A verified endpoint alone can contradict the prior.
-		_, check := prior.history.CheckEndpoint(child)
-		if err == nil || errors.Is(err, l1source.ErrNotSuccessor) {
-			if parent.BeaconSlot == prior.parent.BeaconSlot {
-				_, check = h.CompareInterval(prior.history)
-			} else if child.BeaconSlot > prior.child.BeaconSlot && !h.Contains(prior.child) {
-				check = l1source.ErrFinalityConflict
-			}
-		}
-		if errors.Is(check, l1source.ErrFinalityConflict) {
-			return &sourceContradiction{prior, h}
+		if conflict := prior.compare(parent, child, h, err); conflict != nil {
+			return conflict
 		}
 	}
 	return err
+}
+
+// Both endpoints are authenticated. Only a complete interval spanning the
+// earlier observation can disprove its ancestry. The two intervals may start
+// at different parents after a tentative publication.
+func (prior *observedInterval) compare(parent, child l1source.Anchor, incoming *l1source.History, ancestry error) error {
+	if child.BeaconSlot <= prior.parent.BeaconSlot {
+		return nil
+	}
+	var err error
+	if validInterval(parent, child, ancestry) && prior.history.Evidence.Light.Data.Finalized.Beacon.Slot > parent.BeaconSlot {
+		_, err = incoming.CompareInterval(prior.history)
+	} else {
+		_, err = prior.history.CheckEndpoint(child)
+	}
+	if errors.Is(err, l1source.ErrFinalityConflict) {
+		return &sourceContradiction{prior, incoming}
+	}
+	return nil
 }
 
 // ConfirmRecoveryFailure runs before any source retry or publication of a
@@ -181,15 +190,12 @@ func (n *Node) confirmHistoryPair(prior *observedInterval, incoming *l1source.Hi
 		return errors.New("unverified earlier History")
 	}
 	child, err := incoming.Successor(auth, prior.parent)
-	if child.BeaconSlot > prior.parent.BeaconSlot {
-		_, check := prior.history.CheckEndpoint(child)
-		if err == nil || errors.Is(err, l1source.ErrNotSuccessor) {
-			_, check = incoming.CompareInterval(prior.history)
-		}
-		if !errors.Is(check, l1source.ErrFinalityConflict) && child.BeaconSlot > end.BeaconSlot {
-			_, check = incoming.Successor(auth, end)
-		}
-		if errors.Is(check, l1source.ErrFinalityConflict) {
+	if prior.compare(prior.parent, child, incoming, err) != nil {
+		return n.haltHistoryPair(prior.history, incoming)
+	}
+	// A later opening can start at the earlier endpoint instead of its parent.
+	if child.BeaconSlot > end.BeaconSlot && !validInterval(prior.parent, child, err) {
+		if _, check := incoming.Successor(auth, end); errors.Is(check, l1source.ErrFinalityConflict) {
 			return n.haltHistoryPair(prior.history, incoming)
 		}
 	}
@@ -212,43 +218,38 @@ func validInterval(parent, child l1source.Anchor, err error) bool {
 
 // Check before admission of the L2 input. Otherwise a retry could conceal a
 // contradiction with an observation that has yet to enter the published chain.
-func (v *History) checkArchiveObservation(root common.Hash, parent, child l1source.Anchor, h *l1source.History, ancestry error) error {
+func (v *History) checkArchiveObservation(parent, child l1source.Anchor, h *l1source.History, ancestry error) error {
 	if child.BeaconSlot == 0 {
 		return nil
 	}
-	if child.BeaconSlot > parent.BeaconSlot && root == v.sourceStatus.Published {
-		check := func(known *l1source.History) error {
-			var err error
-			if validInterval(parent, child, ancestry) {
-				_, err = h.CompareInterval(known)
-			} else {
-				_, err = known.CheckEndpoint(child)
-			}
-			if errors.Is(err, l1source.ErrFinalityConflict) {
-				return &sourceContradiction{&observedInterval{parent: parent, history: known}, h}
-			}
-			return err
-		}
-		latest, ok, err := storage.LatestObservedSource(v.cl, root)
+	// Staged and rolling observations belong to the installed view. A
+	// download can advance several times before that view changes.
+	live := v.publishedSource
+	if child.BeaconSlot <= live.parent.BeaconSlot {
+		return v.checkPublishedObservation(child, h)
+	}
+	check := func(known *l1source.History) error {
+		prior := observedInterval{parent: live.parent, history: known}
+		return prior.compare(parent, child, h, ancestry)
+	}
+	latest, ok, err := storage.LatestObservedSource(v.cl, live.parentRoot)
+	if err != nil {
+		return err
+	}
+	if ok {
+		prior, err := readSourceHistory(v.cl, live.parent, live.parentRoot, latest)
 		if err != nil {
 			return err
 		}
-		if ok {
-			prior, err := readSourceHistory(v.cl, parent, root, latest)
-			if err != nil {
-				return err
-			}
-			if err := check(&prior); err != nil {
-				return err
-			}
-		}
-		rolling, err := v.collection.LatestWitness(root)
-		if err != nil || rolling == nil {
+		if err := check(&prior); err != nil {
 			return err
 		}
-		return check(rolling)
 	}
-	return v.checkPublishedObservation(child, h)
+	rolling, err := v.collection.LatestWitness(live.parentRoot)
+	if err != nil || rolling == nil {
+		return err
+	}
+	return check(rolling)
 }
 
 // A delayed endpoint can contradict an intermediate published interval.

@@ -193,8 +193,12 @@ After each valid co-install H (including NO_REVEAL and INVALID_PAYLOAD) atomic r
 Initialize each connection from [Status](transport.md#42-status-and-capability-negotiation). Track each connection’s announced Head separately from authenticated SignedHeader observations. For peer-level history scheduling use the highest H across Ready, non-stale connections, retaining the previous eligible path on ties. An update lost on one path must not mask progress received on another. Auction traffic remains pinned to the selected Circuit. A local installation, new connection, verified next header or changed remote target wakes the history loop. Never forward a remote declaration as local progress. Use H even when E stays fixed. Public discovery, inventories, key recovery and relay renewal continue independently. During a steady state there are no periodic Head requests or empty range probes.
 
 Check a verified L1 endpoint against published, staged and rolling History
-as well as earlier observations from this download. This check precedes
-matching the claimed L2 publication plan. Reauthenticate both sides of a
+as well as earlier observations from this download. Look up staged and
+rolling History under the installed publication even after a tentative
+UPDATE. Compare an authenticated endpoint with a covering interval. Use
+the reverse ancestry check only when the incoming interval is complete
+and spans the earlier observation. This check precedes matching the
+claimed L2 publication plan. Reauthenticate both sides of a
 contradiction under the installation coordinator. Stop the transfer before
 retrying another source, persist confirmed evidence on the live node and
 withdraw its signing routes. A bad cursor or an invalid Witness alone

@@ -5,7 +5,7 @@
     "primary": {"bundleManifest": 1, "witnessPage": 2, "chunk": 3},
     "alternate": {"bundleManifest": 129, "witnessPage": 130, "chunk": 131},
     "transfer": "Pin peer and configured slot for all parts. Retry a whole height with the next source only on ordinary failures.",
-    "conflict": "Compare authenticated endpoints with installed, staged, rolling and tentative observations before retry. Reauthenticate contradictory openings under the installation coordinator and persist confirmed evidence on the live node.",
+    "conflict": "Compare authenticated endpoints with installed and tentative observations before retry. Use the installed parent for staged and rolling History throughout the download. Reauthenticate contradictory openings under the installation coordinator and persist confirmed evidence on the live node.",
     "mixedVersions": "Legacy receivers cannot select slot 2. Legacy relays can reject bit 7."
   },
   "method": "/metis/<method>/<version>",

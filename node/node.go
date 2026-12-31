@@ -73,7 +73,7 @@ type History struct {
 	installedState
 	*installedBackend
 	logIndex         *filtermaps.FilterMaps
-	sourceStatus     SourceStatus
+	publishedSource  sourceState
 	lastAdvance      time.Time
 	settlementSample *SettlementSample
 	halted           bool
@@ -211,7 +211,7 @@ func (n *Node) publishAdvance() error {
 func (n *Node) publishInstalledView() error {
 	var haltErr error
 	if n.runtime != nil {
-		view := History{installedState: n.installedState, installedBackend: n.installedBackend, sourceStatus: n.SourceStatus(), halted: n.halted}
+		view := History{installedState: n.installedState, installedBackend: n.installedBackend, publishedSource: n.source, halted: n.halted}
 		view.lastAdvance = n.lastAdvance
 		previous := n.runtime.published.Load()
 		if previous != nil {
