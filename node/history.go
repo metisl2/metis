@@ -107,7 +107,7 @@ func (n *Node) authenticatedReplay(h uint64, use replayUse) (protocol.ReplayReco
 	if !scope.unsigned || (use == reconcileSigner && !scope.signing) {
 		return r, errors.New("missing authenticated online history for signer")
 	}
-	if err := n.recovery.proof.CheckPolicy(scope.id); err != nil {
+	if err := n.recovery.policy.Check(scope.end); err != nil {
 		return r, err
 	}
 	ref, err := n.cl.Get(storage.AuthenticatedReplayKey(h))

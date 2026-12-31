@@ -154,11 +154,55 @@ const conflictEvidenceKey = "conflicting-signed-result"
 func HasConflictEvidence(db ethdb.KeyValueReader) (bool, error) {
 	return db.Has([]byte(conflictEvidenceKey))
 }
-func ReadConflictEvidence(db ethdb.KeyValueReader) ([]byte, error) {
-	return db.Get([]byte(conflictEvidenceKey))
+
+// Keep individual writes bounded even when a conflict includes all L1
+// headers and receipts since deployment. Publish the halt marker last.
+const conflictPageBytes = 8 << 20
+
+func conflictPart(i uint64) []byte {
+	return binary.BigEndian.AppendUint64([]byte(conflictEvidenceKey+"/"), i)
 }
+
+func ReadConflictEvidence(db ethdb.KeyValueReader) ([]byte, error) {
+	raw, err := db.Get([]byte(conflictEvidenceKey))
+	if err != nil || len(raw) != 0 {
+		return raw, err
+	}
+	for i := uint64(0); ; i++ {
+		part, err := db.Get(conflictPart(i))
+		if err != nil {
+			return nil, err
+		}
+		raw = append(raw, part...)
+		if len(part) < conflictPageBytes {
+			return raw, nil
+		}
+	}
+}
+
+// An empty marker selects consecutive pages ending in a short page,
+// including a zero-length terminator for an exact multiple.
+func writeConflict(raw []byte, put func([]byte, []byte) error) error {
+	if len(raw) > conflictPageBytes || len(raw) == 0 {
+		for i := uint64(0); ; i++ {
+			size := min(len(raw), conflictPageBytes)
+			if err := put(conflictPart(i), raw[:size]); err != nil {
+				return err
+			}
+			raw = raw[size:]
+			if size < conflictPageBytes {
+				break
+			}
+		}
+	}
+	return put([]byte(conflictEvidenceKey), raw)
+}
+
 func StoreConflictEvidence(db ethdb.KeyValueStore, raw []byte) error {
-	return putSynced(db, []byte(conflictEvidenceKey), raw)
+	if err := writeConflict(raw, db.Put); err != nil {
+		return err
+	}
+	return db.SyncKeyValue()
 }
 func StoreObservedHeader(db ethdb.KeyValueStore, raw []byte) error {
 	return putSynced(db, []byte(observedHeaderKey), raw)

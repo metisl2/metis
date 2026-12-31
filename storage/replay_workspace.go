@@ -19,7 +19,10 @@ func StoreLockedReplayConflict(path string, lock *pebble.Lock, evidence []byte) 
 	if err != nil {
 		return err
 	}
-	return errors.Join(db.Set([]byte(conflictEvidenceKey), evidence, pebble.Sync), db.Close())
+	err = writeConflict(evidence, func(key, value []byte) error {
+		return db.Set(key, value, pebble.Sync)
+	})
+	return errors.Join(err, db.Close())
 }
 
 // ReplayGeneration identifies the active generation of an offline replay

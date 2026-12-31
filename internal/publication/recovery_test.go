@@ -158,7 +158,22 @@ func TestHistoricalRecoveryPolicies(t *testing.T) {
 		release.Route.Programs[hash] = p
 	}
 	check(observer, signer, true)
+	live := ReplayPolicy{route, map[historyProgram]firstUse{
+		{old, 1, da.DevelopmentCodecVersion}:     {2, observer},
+		{current, 1, da.DevelopmentCodecVersion}: {5, signer},
+	}}
+	if err := live.Check(5); err != nil {
+		t.Fatal(err)
+	}
+	delete(release.Policies, current)
+	if live.Check(2) != nil || live.Check(5) == nil {
+		t.Fatal("later withdrawal must affect only the later prefix")
+	}
+	release.Policies[current] = signer
 	delete(release.Policies, old)
+	if live.Check(2) == nil || live.Check(5) == nil {
+		t.Fatal("earlier withdrawal must block both prefixes")
+	}
 	check(unknownProgram, signer, false)
 	delete(release.Route.Programs, current)
 	check(unknownProgram, unknownProgram, false)

@@ -27,10 +27,21 @@ type Evidence struct {
 	image  *genesis.Image
 	ranges map[common.Hash]*verifiedRange
 	order  []common.Hash
-	// The first use of each program bounds the approval check to the
-	// requested prefix without walking every settlement at each commit.
-	programs map[historyProgram]*verifiedRange
+	policy ReplayPolicy
 }
+
+// ReplayPolicy keeps the authenticated deployment and earliest use of
+// each program. After restart, live checks need no L1 headers or receipts.
+type ReplayPolicy struct {
+	route    Route
+	programs map[historyProgram]firstUse
+}
+type firstUse struct {
+	height uint64
+	policy programPolicy
+}
+
+func (e *Evidence) Policy() ReplayPolicy { return e.policy }
 
 type publicationProof struct {
 	Route   settlementview.Identity
@@ -141,35 +152,27 @@ func (e *Evidence) Interval(image *genesis.Image, id common.Hash) (Interval, err
 	return Interval{v.accepted, m, v.policy == observer || v.policy == signer, v.policy == signer}, nil
 }
 
-// ForImage reauthenticates a prefix handed to another independently opened
-// image. Normal replay and each Archive restore share one image throughout.
-func (e *Evidence) ForImage(ctx context.Context, image *genesis.Image) (*Evidence, error) {
-	if e == nil || e.image == nil {
-		return nil, errors.New("missing verified publication")
-	}
-	if e.image == image {
-		return e, nil
-	}
-	return e.proof.reopen(ctx, image)
-}
-
 // CheckPolicy rechecks local approval through id at commit without replaying L1.
 func (e *Evidence) CheckPolicy(id common.Hash) error {
 	v := e.ranges[id]
 	if v == nil || len(v.batches) == 0 {
 		return errors.New("unverified history evidence")
 	}
-	route, err := approveRoute(e.Route(), e.image)
+	return e.policy.Check(v.accepted.H)
+}
+
+// Check re-reads release decisions through an authenticated interval end.
+func (p ReplayPolicy) Check(through uint64) error {
+	if len(p.programs) == 0 {
+		return errors.New("missing authenticated recovery policy")
+	}
+	approve, err := recoveryApproval(p.route)
 	if err != nil {
 		return err
 	}
-	approve, err := recoveryApproval(route)
-	if err != nil {
-		return err
-	}
-	for program, first := range e.programs {
-		if first.accepted.H <= v.accepted.H && program.policy(approve) != first.policy {
-			return fmt.Errorf("historical recovery approval changed at H%d", first.accepted.H)
+	for program, first := range p.programs {
+		if first.height <= through && program.policy(approve) != first.policy {
+			return fmt.Errorf("historical recovery approval changed at H%d", first.height)
 		}
 	}
 	return nil
@@ -293,15 +296,15 @@ func (e *Evidence) verify(ctx context.Context, image *genesis.Image, r Route, di
 	}
 	e.image = image
 	e.ranges = make(map[common.Hash]*verifiedRange, len(settlements))
-	e.programs = make(map[historyProgram]*verifiedRange)
+	e.policy = ReplayPolicy{r, make(map[historyProgram]firstUse)}
 	for i, s := range settlements {
 		first := s.Batches[0].Manifest
 		program := programAt(image, s.Accepted.ProofConfigHash, first)
 		settlements[i].retain(e, program.policy(approve))
 		e.ranges[s.AcceptedID] = settlements[i].finalized
 		e.order = append(e.order, s.AcceptedID)
-		if e.programs[program] == nil {
-			e.programs[program] = settlements[i].finalized
+		if _, ok := e.policy.programs[program]; !ok {
+			e.policy.programs[program] = firstUse{s.Accepted.H, settlements[i].finalized.policy}
 		}
 	}
 	return settlements, nil

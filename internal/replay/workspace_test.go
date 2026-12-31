@@ -1,6 +1,7 @@
 package replay
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -21,6 +22,7 @@ import (
 	"github.com/cockroachdb/pebble/v2/vfs"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
+	"github.com/ethereum/go-ethereum/ethdb/pebble"
 
 	"github.com/metisl2/metis/chainview"
 	"github.com/metisl2/metis/consensus"
@@ -450,6 +452,9 @@ func TestReplayWorkspaceRetainsHalt(t *testing.T) {
 				}
 			}
 			evidence := []byte("conflict already authenticated by the caller")
+			if prior {
+				evidence = bytes.Repeat(evidence, 250000)
+			}
 			if err := stage.node.HaltSettlement(evidence); !errors.Is(err, consensus.ErrSafetyHalt) {
 				t.Fatal(err)
 			}
@@ -473,9 +478,19 @@ func TestReplayWorkspaceRetainsHalt(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer func() { _ = reopened.Close() }()
 			if !reopened.Halted() || reopened.Head() != head {
 				t.Fatal("halt or previous Common Head was lost")
+			}
+			if err := reopened.Close(); err != nil {
+				t.Fatal(err)
+			}
+			db, err := pebble.New(filepath.Join(dst, "genesis", "cl"), 16, 16, "", true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := storage.ReadConflictEvidence(db)
+			if err := errors.Join(err, db.Close()); err != nil || !bytes.Equal(got, evidence) {
+				t.Fatal("installed generation lost conflict pages", err)
 			}
 		})
 	}
