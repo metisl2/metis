@@ -977,8 +977,8 @@ func TestBacklogAdmissionAfterIdleWait(t *testing.T) {
 	a, e := da.OpenArchive(t.TempDir(), false)
 	check(t, e)
 	defer func() { _ = a.Close() }()
-	ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
-	defer cancel()
+	// The first batch may initialize KZG. Time each admission scenario separately.
+	ctx := t.Context()
 	live := preparedapi.NewLive(a)
 	target := da.SettlementTarget{Instance: common.Hash{4}}
 	start := preparedapi.Start(r1.Open.NetworkInstanceID, target, preparedapi.Project(common.Hash{}, heads[0]))
@@ -989,6 +989,8 @@ func TestBacklogAdmissionAfterIdleWait(t *testing.T) {
 	page, e := live.Selected(ctx, start)
 	check(t, e)
 	t.Run("full backlog permits reuse but no new signed read", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
+		defer cancel()
 		var signed atomic.Int32
 		var firstEL types.Header
 		check(t, rlp.DecodeBytes(elRaw, &firstEL))
@@ -1022,6 +1024,8 @@ func TestBacklogAdmissionAfterIdleWait(t *testing.T) {
 	})
 	for _, reason := range []string{"backlog", "disk"} {
 		t.Run(reason, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
+			defer cancel()
 			live.Progress(page.Cursor)
 			limits := &Capacity{MinFreeBytes: 1, MaxPendingBatches: 1, live: live, dir: t.TempDir()}
 			if !limits.canStart() {
@@ -1065,6 +1069,8 @@ func TestBacklogAdmissionAfterIdleWait(t *testing.T) {
 	}
 	for _, reason := range []string{"backlog", "disk", "unavailable"} {
 		t.Run("second record/"+reason, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
+			defer cancel()
 			archive, err := da.OpenArchive(t.TempDir(), false)
 			check(t, err)
 			defer func() { _ = archive.Close() }()
