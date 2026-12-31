@@ -76,6 +76,10 @@ func (a *Authority) UnmarshalJSON(raw []byte) error {
 		jsonv2.RejectUnknownMembers(true), jsonv2.WithUnmarshalers(authorityValues)); err != nil {
 		return err
 	}
+	if decoded.LightClient != nil && len(decoded.LightClient.ForkVersion) != 4 {
+		return fmt.Errorf("light client fork version is %d bytes, want 4", len(decoded.LightClient.ForkVersion))
+	}
+
 	if decoded.Genesis == params.HoodiGenesisHash {
 		// The pinned Hoodi objects must also match on the wire. Typed
 		// decoding alone drops extra nulls and normalizes address and time strings.

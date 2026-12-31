@@ -59,16 +59,21 @@ fn packed_manifest_abi_and_batch_id() -> Result<()> {
     for case in vectors.reordered {
         let changed = BatchManifest::decode(&case.abi)?;
         assert_ne!(changed.id(), pattern.batch_id, "{}", case.reason);
-        let err = changed
-            .bind_replay(pattern.batch_id, (&[], &[]), 0, |_| {
-                panic!("visited a different batch")
-            })
-            .unwrap_err();
-        assert_eq!(err.to_string(), "unexpected batch", "{}", case.reason);
+
+        #[cfg(feature = "kzg")]
+        {
+            let err = changed
+                .bind_replay(pattern.batch_id, (&[], &[]), 0, |_| {
+                    panic!("visited a different batch")
+                })
+                .unwrap_err();
+            assert_eq!(err.to_string(), "unexpected batch", "{}", case.reason);
+        }
     }
     Ok(())
 }
 
+#[cfg(feature = "kzg")]
 #[test]
 fn validator_reentry_batch() -> Result<()> {
     use metis_da_blob::{BLOB_BYTES, blob_versioned_hash, manifest::MAX_BATCH_BYTES};

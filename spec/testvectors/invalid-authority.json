@@ -1,0 +1,56 @@
+{
+  "edits": [
+    {
+      "name": "unknown fork",
+      "op": "add",
+      "pointer": "/chain/blobSchedule/osaka",
+      "value": {
+        "target": 6,
+        "max": 9,
+        "baseFeeUpdateFraction": 5007716
+      },
+      "field": "osaka",
+      "reason": "unknown"
+    },
+    {
+      "name": "unknown field",
+      "op": "add",
+      "pointer": "/chain/blobSchedule/prague/other",
+      "value": 1,
+      "field": "other",
+      "reason": "unknown"
+    },
+    {
+      "name": "negative target",
+      "op": "set",
+      "pointer": "/chain/blobSchedule/prague/target",
+      "value": -1,
+      "field": "target",
+      "reason": "negative"
+    },
+    {
+      "name": "negative max",
+      "op": "set",
+      "pointer": "/chain/blobSchedule/prague/max",
+      "value": -1,
+      "field": "max",
+      "reason": "negative"
+    },
+    {
+      "name": "negative fraction",
+      "op": "set",
+      "pointer": "/chain/blobSchedule/prague/baseFeeUpdateFraction",
+      "value": -1,
+      "field": "baseFeeUpdateFraction",
+      "reason": "negative"
+    },
+    {
+      "name": "zero fraction",
+      "op": "set",
+      "pointer": "/chain/blobSchedule/prague/baseFeeUpdateFraction",
+      "value": 0,
+      "field": "baseFeeUpdateFraction",
+      "reason": "zero"
+    }
+  ]
+}

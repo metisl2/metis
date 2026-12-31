@@ -77,7 +77,7 @@ func StoreReplay(rows ethdb.KeyValueWriter, replay *protocol.ReplayRecord, signe
 // signedReplay reads the canonical inputs and their retained signature sidecar.
 // The caller resolves only the openings its response requires.
 func signedReplay(db ethdb.KeyValueReader, height uint64) (*protocol.ReplayRecord, *storedSignatures, error) {
-	raw, err := db.Get(ReplayKey(height))
+	raw, err := ReadRequired(db, ReplayKey(height))
 	if err != nil {
 		return nil, nil, err
 	}

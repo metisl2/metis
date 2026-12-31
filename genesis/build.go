@@ -907,7 +907,7 @@ func (i *Image) ReadAnchorInput(cl ethdb.KeyValueReader, root common.Hash) ([]by
 	if root == i.GenesisAnchorRoot() {
 		return i.AnchorBytes(i.Anchor())
 	}
-	return cl.Get(storage.SourceInputKey(root))
+	return storage.ReadRequired(cl, storage.SourceInputKey(root))
 }
 
 func (i *Image) PublishAnchor(s *state.BidState, root common.Hash) error {

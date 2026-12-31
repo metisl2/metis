@@ -1,6 +1,7 @@
 //! Canonical Ethereum blobs bound to the V1 DA stream.
 pub use alloy_eips::eip4844::BYTES_PER_BLOB as BLOB_BYTES;
 use alloy_eips::eip4844::{FIELD_ELEMENT_BYTES_USIZE as ELEMENT_BYTES, FIELD_ELEMENTS_PER_BLOB};
+#[cfg(feature = "kzg")]
 use alloy_primitives::{B256, Keccak256};
 use anyhow::{Result, ensure};
 
@@ -13,6 +14,7 @@ pub const CAPACITY: usize = ELEMENTS / ELEMENTS_PER_GROUP * PAYLOAD_PER_GROUP;
 /// Recompute the commitment to all 4,096 Ethereum field elements with the
 /// standard trusted setup. The Host cannot substitute either the commitment
 /// or the trusted setup. EIP-4844 replaces byte 0 of SHA-256 with 0x01.
+#[cfg(feature = "kzg")]
 pub fn blob_versioned_hash(blob: &[u8; BLOB_BYTES]) -> Result<B256> {
     use alloy_eips::eip4844::{AsCkzg, Blob, env_settings::EnvKzgSettings, kzg_to_versioned_hash};
     let encoded: &Blob = blob.as_slice().try_into()?;
@@ -23,7 +25,8 @@ pub fn blob_versioned_hash(blob: &[u8; BLOB_BYTES]) -> Result<B256> {
 
 /// Each group carries four 31-byte tails and three bytes split over the
 /// prefixes. Check the last partial group in logical order, after decoding.
-fn unpack_payload(blob: &[u8; BLOB_BYTES], used: usize) -> Result<Vec<u8>> {
+/// The Blob itself is not authenticated here.
+pub fn unpack_payload(blob: &[u8; BLOB_BYTES], used: usize) -> Result<Vec<u8>> {
     ensure!(
         (1..=CAPACITY).contains(&used),
         "invalid blob payload length"
@@ -51,6 +54,7 @@ fn unpack_payload(blob: &[u8; BLOB_BYTES], used: usize) -> Result<Vec<u8>> {
     Ok(payload)
 }
 
+#[cfg(feature = "kzg")]
 fn unpack_blob(blob: &[u8; BLOB_BYTES], expected: B256, used: usize) -> Result<Vec<u8>> {
     let payload = unpack_payload(blob, used)?;
     ensure!(
@@ -64,6 +68,7 @@ pub const SEGMENT_CONTEXT_BYTES: usize = 136;
 
 /// Public context for a single-blob segment: network, settlement, BatchID,
 /// position, versioned hash and encoded length. Append the record stream digest.
+#[cfg(feature = "kzg")]
 pub fn segment_public_values(
     schedule: metis_protocol::ReplaySchedule<'_>,
     context: &[u8],
@@ -249,6 +254,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "kzg")]
     #[test]
     fn sparse_vector() {
         let vector: serde_json::Value = serde_json::from_str(include_str!(
@@ -312,8 +318,10 @@ mod tests {
         let stream = manifest::encode_proven_stream(&segments, &Default::default())?;
         assert!(raw.len() > CAPACITY && stream.len() <= CAPACITY);
         let blob = common::pack_blob(&stream);
-        let payload = unpack_blob(&blob, blob_versioned_hash(&blob)?, stream.len())?;
-        let mut records = Keccak256::new();
+        #[cfg(feature = "kzg")]
+        assert!(unpack_blob(&blob, blob_versioned_hash(&blob)?, stream.len()).is_ok());
+        let payload = unpack_payload(&blob, stream.len())?;
+        let mut records = alloy_primitives::Keccak256::new();
         let mut height = 0;
         manifest::visit_proven_stream(&payload, manifest::MAX_BATCH_BYTES, |record| {
             height += 1;
@@ -326,7 +334,7 @@ mod tests {
         assert_eq!(height, 5);
         assert_eq!(
             records.finalize(),
-            serde_json::from_value::<B256>(v["large"]["digest"].clone())?
+            serde_json::from_value::<alloy_primitives::B256>(v["large"]["digest"].clone())?
         );
         Ok(())
     }
@@ -397,5 +405,6 @@ mod tests {
 }
 
 pub mod manifest;
+#[cfg(feature = "kzg")]
 pub mod pair;
 pub mod settlement;

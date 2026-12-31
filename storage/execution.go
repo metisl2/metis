@@ -4,6 +4,7 @@ package storage
 import (
 	"encoding/binary"
 	"errors"
+	"fmt"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/rawdb"
@@ -57,6 +58,50 @@ func ReadExecutionHeader(db ethdb.Reader, hash common.Hash, height uint64) *type
 		return nil
 	}
 	return h
+}
+
+// ErrMissingExecutionHeader reports an installed block whose header row is
+// gone. It is missing history, unlike a header that does not hash to the block
+// it is stored under.
+var ErrMissingExecutionHeader = fmt.Errorf("%w: execution header", ErrMissingRow)
+
+// headerKey is the key geth keeps a header under: the prefix "h", the number
+// as eight big-endian bytes, and the hash.
+func headerKey(number uint64, block common.Hash) []byte {
+	return append(binary.BigEndian.AppendUint64([]byte("h"), number), block.Bytes()...)
+}
+
+// RequireExecutionHeader reads the header of an installed block and the RLP
+// it is stored as, in one read. A header whose row is gone is missing history;
+// a stored header that is not the block's, and a failing database, are their
+// own errors. Only a caller that knows the block is installed may use this.
+func RequireExecutionHeader(db ethdb.Reader, block common.Hash, number uint64) (*types.Header, []byte, error) {
+	raw := rawdb.ReadHeaderRLP(db, block, number)
+	if len(raw) == 0 {
+		// ReadHeaderRLP folds a failed read into an empty header too, so the
+		// row is read again: a failing database is returned as is.
+		if _, err := ReadRequired(db, headerKey(number, block)); err != nil {
+			if errors.Is(err, ErrMissingRow) {
+				return nil, nil, fmt.Errorf("%w of block %d", ErrMissingExecutionHeader, number)
+			}
+			return nil, nil, fmt.Errorf("execution header of block %d: %w", number, err)
+		}
+
+		return nil, nil, fmt.Errorf("execution header of block %d unreadable", number)
+	}
+
+	h := new(types.Header)
+	if err := rlp.DecodeBytes(raw, h); err != nil {
+		return nil, nil, fmt.Errorf("execution header of block %d: %w", number, err)
+	}
+	if h.Hash() != block {
+		return nil, nil, fmt.Errorf("execution header of block %d is not the header of %x", number, block)
+	}
+	if h.MixDigest != (common.Hash{}) {
+		return nil, nil, fmt.Errorf("execution header of block %d has a mix digest", number)
+	}
+
+	return h, raw, nil
 }
 
 func (s Execution) CanonicalHeaderByHash(hash common.Hash, published uint64) (*types.Header, error) {
@@ -189,12 +234,71 @@ func InstallBlock(db ethdb.KeyValueStore, b *types.Block, receipts types.Receipt
 	return db.SyncKeyValue()
 }
 
+// ErrMissingCanonicalHash reports an installed block whose canonical hash
+// mapping is gone. It is missing history, unlike a mapping that names another
+// block.
+var ErrMissingCanonicalHash = fmt.Errorf("%w: canonical hash", ErrMissingRow)
+
+// ErrMissingReverseIndex reports an installed block whose hash-to-number
+// mapping is gone.
+var ErrMissingReverseIndex = fmt.Errorf("%w: block number", ErrMissingRow)
+
+// headerNumberKey is the key geth keeps the number of a block hash under: the
+// prefix "H" and the hash.
+func headerNumberKey(block common.Hash) []byte {
+	return append([]byte("H"), block.Bytes()...)
+}
+
+// canonicalHashKey is the key geth keeps the canonical hash of a number under:
+// the prefix "h", the number as eight big-endian bytes, and "n".
+func canonicalHashKey(number uint64) []byte {
+	return append(binary.BigEndian.AppendUint64([]byte("h"), number), 'n')
+}
+
+// RequireReverseIndex reports an installed block whose hash-to-number mapping
+// is gone as missing history. An unpublished block has no mapping either, so
+// only a caller that knows the block is installed may use this.
+func (s Execution) RequireReverseIndex(block common.Hash) error {
+	if _, ok := rawdb.ReadHeaderNumber(s.el, block); ok {
+		return nil
+	}
+	if _, err := ReadRequired(s.el, headerNumberKey(block)); err != nil {
+		if errors.Is(err, ErrMissingRow) {
+			return fmt.Errorf("%w of block %x", ErrMissingReverseIndex, block)
+		}
+		return fmt.Errorf("block number of %x: %w", block, err)
+	}
+	return fmt.Errorf("block number of %x unreadable", block)
+}
+
 func (s Execution) Requests(block common.Hash, published uint64) ([][]byte, error) {
 	height, ok := rawdb.ReadHeaderNumber(s.el, block)
-	if !ok || height > published || rawdb.ReadCanonicalHash(s.el, height) != block {
+	// A block without its hash-to-number row is unpublished here. Callers that
+	// know the block is installed check that row with RequireReverseIndex first.
+	if !ok {
 		return nil, errors.New("execution block outside published history")
 	}
-	b, err := s.cl.Get(requestsKey(block))
+	if height > published {
+		return nil, errors.New("execution block outside published history")
+	}
+	if canonical := rawdb.ReadCanonicalHash(s.el, height); canonical != block {
+		// A zero hash is a missing canonical mapping; another hash names a
+		// block that is not the published one.
+		if canonical == (common.Hash{}) {
+			// ReadCanonicalHash folds a failed read into a zero hash too, so
+			// the mapping is read again: a failing database is returned as
+			// is, and only an absent mapping is missing history.
+			if _, err := ReadRequired(s.el, canonicalHashKey(height)); err != nil {
+				if errors.Is(err, ErrMissingRow) {
+					return nil, fmt.Errorf("%w of block %d", ErrMissingCanonicalHash, height)
+				}
+				return nil, fmt.Errorf("canonical hash of block %d: %w", height, err)
+			}
+			return nil, fmt.Errorf("canonical hash of block %d unreadable", height)
+		}
+		return nil, errors.New("execution block outside published history")
+	}
+	b, err := ReadRequired(s.cl, requestsKey(block))
 	if err != nil {
 		return nil, err
 	}

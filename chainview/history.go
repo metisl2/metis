@@ -73,7 +73,7 @@ func (n Records) InstalledReplay(height uint64) (protocol.ReplayRecord, error) {
 	if height == 0 || height > n.head.H || (n.historyBase != nil && height <= n.historyBase.H) {
 		return protocol.ReplayRecord{}, errors.New("height outside installed history")
 	}
-	raw, err := n.cl.Get(storage.ReplayKey(height))
+	raw, err := storage.ReadRequired(n.cl, storage.ReplayKey(height))
 	if err != nil {
 		return protocol.ReplayRecord{}, err
 	}
@@ -123,7 +123,7 @@ func (n Records) BlockIDAt(height uint64) (common.Hash, error) {
 	if height == 0 {
 		return n.image.Commitments.GenesisBlockID, nil
 	}
-	id, err := n.cl.Get(storage.CommitKey(height))
+	id, err := storage.ReadRequired(n.cl, storage.CommitKey(height))
 	return common.BytesToHash(id), err
 }
 

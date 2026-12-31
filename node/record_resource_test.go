@@ -25,6 +25,7 @@ import (
 	"github.com/ethereum/go-ethereum/ethdb"
 	"github.com/ethereum/go-ethereum/params"
 	"github.com/ethereum/go-ethereum/rlp"
+	gethrpc "github.com/ethereum/go-ethereum/rpc"
 
 	"github.com/metisl2/metis/execution"
 
@@ -37,6 +38,7 @@ import (
 	"github.com/metisl2/metis/l1source"
 	"github.com/metisl2/metis/protocol"
 	"github.com/metisl2/metis/protocol/bridge"
+	metisrpc "github.com/metisl2/metis/rpc"
 	"github.com/metisl2/metis/storage"
 )
 
@@ -1181,6 +1183,7 @@ func TestExecutionBlockSize(t *testing.T) {
 		t.Fatal("wrong size penalty", err)
 	}
 	exportExecutionPenalty(t, f, cursor, "oversized.json.gz", consensus.InvalidExecutionBlockSize, true)
+	checkLargeReplayInput(t, f.n, f.n.Head().H)
 
 	// Sign the same oversized input on a separate history so neither signer
 	// needs to equivocate. The size fault must still win over the wrong hash.
@@ -1266,6 +1269,69 @@ func TestPenaltyTransitionExport(t *testing.T) {
 		}
 		rows = append(rows, row.Bytes())
 	}
+
+	// H3 has no signed record and no block. Its replay input carries the
+	// candidate header with the requests that header commits to, which are
+	// not those of the block E2 the height inherits.
+	server, err := metisrpc.NewServer(f.n.InstalledView, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Stop()
+	client := gethrpc.DialInProc(server)
+	defer client.Close()
+	var in metisrpc.ReplayInput
+	if err := client.CallContext(t.Context(), &in, "metis_getReplayInput", hexutil.Uint64(3)); err != nil {
+		t.Fatal(err)
+	}
+	if in.Record != nil || in.Header != nil {
+		t.Fatal("replay input of H3 has a signed record or a block header")
+	}
+	if in.CandidateHeader == nil || !bytes.Equal(*in.CandidateHeader, last.CandidateHeader) {
+		t.Fatal("candidate header differs from the candidate's")
+	}
+	if len(in.Requests) != len(last.CandidateRequests) {
+		t.Fatalf("%d requests, the candidate has %d", len(in.Requests), len(last.CandidateRequests))
+	}
+
+	for i, request := range in.Requests {
+		if !bytes.Equal(request, last.CandidateRequests[i]) {
+			t.Fatalf("request %d differs from the candidate's", i)
+		}
+	}
+
+	// The replay of H3 executes its candidate. Without the candidate opening
+	// the whole call fails, as it does once the Witness is pruned: neither
+	// leaves a null header on a result.
+	unavailable := func(cause string) {
+		t.Helper()
+
+		err := client.CallContext(t.Context(), new(metisrpc.ReplayInput), "metis_getReplayInput", hexutil.Uint64(3))
+		coded, ok := errors.AsType[gethrpc.Error](err)
+		if !ok || coded.ErrorCode() != storage.HistoryUnavailableCode {
+			t.Fatalf("replay input of H3 without its %s: %v", cause, err)
+		}
+	}
+	opening, err := f.n.cl.Get(storage.CandidateKey(3))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.n.cl.Delete(storage.CandidateKey(3)); err != nil {
+		t.Fatal(err)
+	}
+	unavailable("candidate opening")
+
+	if err := f.n.cl.Put(storage.CandidateKey(3), opening); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.CallContext(t.Context(), new(metisrpc.ReplayInput), "metis_getReplayInput", hexutil.Uint64(3)); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.n.PruneWitnesses(3, 3); err != nil {
+		t.Fatal(err)
+	}
+	unavailable("Witness")
+
 	data, err := json.Marshal(struct {
 		Parent, Head                       protocol.Head
 		Domain, Applied, OriginStorageRoot common.Hash

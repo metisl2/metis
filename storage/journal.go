@@ -2,6 +2,7 @@ package storage
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 
@@ -19,6 +20,23 @@ func readOptional(db ethdb.KeyValueReader, key []byte) ([]byte, error) {
 		return nil, err
 	}
 	return db.Get(key)
+}
+
+// ErrMissingRow reports a row a reader needs and the store no longer holds.
+// It is distinct from a failing database, which callers propagate as is.
+var ErrMissingRow = errors.New("required row missing")
+
+// ReadRequired reads a row a replay needs. An absent row is ErrMissingRow.
+func ReadRequired(db ethdb.KeyValueReader, key []byte) ([]byte, error) {
+	raw, err := db.Get(key)
+	if err == nil {
+		return raw, nil
+	}
+	ok, hasErr := db.Has(key)
+	if hasErr != nil || ok {
+		return nil, err
+	}
+	return nil, fmt.Errorf("%w: %x", ErrMissingRow, key)
 }
 
 func putSynced(db ethdb.KeyValueStore, key, value []byte) error {

@@ -81,7 +81,7 @@ func (n *workingState) verifyStoredTransition(ctx context.Context, height uint64
 			}
 			ref = ref[common.HashLength:]
 		}
-		data, err := n.cl.Get(storage.ReplayKey(height))
+		data, err := storage.ReadRequired(n.cl, storage.ReplayKey(height))
 		if err != nil {
 			return transition{}, nil, err
 		}
@@ -162,7 +162,7 @@ func (n *workingState) openRetainedRange(id common.Hash, finalized bool) (retain
 	var j protocol.SignaturePublicValues
 	var err error
 	if finalized {
-		raw, errRead := n.cl.Get(finalityEvidenceKey(id))
+		raw, errRead := storage.ReadRequired(n.cl, finalityEvidenceKey(id))
 		if errRead != nil {
 			return r, errRead
 		}
@@ -192,7 +192,7 @@ func (n *workingState) openRetainedRange(id common.Hash, finalized bool) (retain
 
 func (n *workingState) proofJournal(id common.Hash) (protocol.SignaturePublicValues, error) {
 	var empty protocol.SignaturePublicValues
-	raw, err := n.cl.Get(signatureArtifactKey(id))
+	raw, err := storage.ReadRequired(n.cl, signatureArtifactKey(id))
 	if err != nil {
 		return empty, err
 	}
@@ -222,7 +222,7 @@ func (n *workingState) checkReplayBindings(j protocol.SignaturePublicValues, f *
 			step, e := readEvidenceStep(n.cl, h)
 			raw, err = step.Record, e
 		} else {
-			raw, err = n.cl.Get(storage.ReplayKey(h))
+			raw, err = storage.ReadRequired(n.cl, storage.ReplayKey(h))
 		}
 		if err != nil {
 			return r, err

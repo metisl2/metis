@@ -10,6 +10,7 @@ import (
 	"github.com/ethereum/go-ethereum/core"
 	elstate "github.com/ethereum/go-ethereum/core/state"
 	"github.com/ethereum/go-ethereum/core/stateless"
+	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/ethdb"
 	"github.com/ethereum/go-ethereum/rlp"
 	"github.com/ethereum/go-ethereum/triedb"
@@ -94,6 +95,49 @@ func NativeValues(s state.BidState) ([][]byte, error) {
 type CandidateOpening struct {
 	Header   []byte
 	Requests [][]byte
+}
+
+// Check returns an error unless the header of the opening commits to its
+// requests.
+func (o CandidateOpening) Check() error {
+	return CheckRequests(o.Header, o.Requests)
+}
+
+// ReplaysCandidate reports whether the replay of r executes the candidate
+// its height rejected: one rejected for its execution hash or its block size,
+// which the node had to execute first. Such a height keeps the candidate's
+// opening with its Witness.
+func ReplaysCandidate(r *protocol.ReplayRecord) bool {
+	if protocol.CommitResult(r.Header.Kind) != protocol.InvalidPayload {
+		return false
+	}
+
+	switch r.Decision().Predicate {
+	case InvalidExecutionHash, InvalidExecutionBlockSize:
+		return true
+	}
+
+	return false
+}
+
+// PlansUpdate reports whether r plans another L1 source than the one its
+// parent height published. The History of that source is archived with r.
+func PlansUpdate(r *protocol.ReplayRecord, parent *protocol.SourcePublication) bool {
+	return parent == nil || parent.AnchorRoot != r.BuildContext().PublicationPlan
+}
+
+// CheckRequests returns an error unless the RLP execution header commits to
+// the ordered execution requests.
+func CheckRequests(header []byte, requests [][]byte) error {
+	var h types.Header
+	if err := rlp.DecodeBytes(header, &h); err != nil {
+		return err
+	}
+	if h.RequestsHash == nil || *h.RequestsHash != types.CalcRequestsHash(requests) {
+		return errors.New("execution requests differ from header")
+	}
+
+	return nil
 }
 
 func NewCandidateOpening(c *execution.Candidate) (*CandidateOpening, error) {

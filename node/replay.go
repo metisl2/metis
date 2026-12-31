@@ -10,10 +10,10 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
-	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/rlp"
 
 	"github.com/metisl2/metis/consensus"
+	"github.com/metisl2/metis/execution"
 	"github.com/metisl2/metis/internal/telemetry"
 	"github.com/metisl2/metis/l1source"
 	"github.com/metisl2/metis/protocol"
@@ -361,11 +361,11 @@ func (n *History) openTransition(ctx context.Context, record *protocol.ReplayRec
 		if err != nil {
 			return out, fmt.Errorf("parent publication: %w", err)
 		}
-		if parent == nil || parent.AnchorRoot != record.BuildContext().PublicationPlan {
+		if consensus.PlansUpdate(record, parent) {
 			return out, errors.New("missing UPDATE history")
 		}
 	}
-	decision := record.Decision()
+
 	switch {
 	case protocol.CommitResult(record.Header.Kind) == protocol.Normal:
 		db := storage.NewExecution(n.el, n.cl)
@@ -374,16 +374,22 @@ func (n *History) openTransition(ctx context.Context, record *protocol.ReplayRec
 		if err != nil {
 			return out, err
 		}
+		if err := db.RequireReverseIndex(out.Head.ExecutionHash); err != nil {
+			return out, fmt.Errorf("requests: %w", err)
+		}
 		opening.Requests, err = db.Requests(out.Head.ExecutionHash, n.head.E)
 		if err != nil {
 			return out, fmt.Errorf("requests: %w", err)
 		}
-		if err := checkRequestOpening(opening.CandidateOpening); err != nil {
+		if err := opening.Check(); err != nil {
 			return out, err
 		}
 		out.Opening = opening
-	case decision.Predicate == consensus.InvalidExecutionHash || decision.Predicate == consensus.InvalidExecutionBlockSize:
-		raw, err := n.cl.Get(storage.CandidateKey(h))
+	case consensus.ReplaysCandidate(record):
+		raw, err := storage.ReadRequired(n.cl, storage.CandidateKey(h))
+		if errors.Is(err, storage.ErrMissingRow) {
+			return out, &execution.MissingHistory{Kind: "candidate opening", Unit: "H", Height: h}
+		}
 		if err != nil {
 			return out, fmt.Errorf("penalty candidate: %w", err)
 		}
@@ -391,23 +397,12 @@ func (n *History) openTransition(ctx context.Context, record *protocol.ReplayRec
 		if err := rlp.DecodeBytes(raw, &opening); err != nil {
 			return out, err
 		}
-		if err := checkRequestOpening(consensus.CandidateOpening(opening)); err != nil {
+		if err := consensus.CandidateOpening(opening).Check(); err != nil {
 			return out, err
 		}
 		out.Opening = opening
 	}
 	return out, nil
-}
-
-func checkRequestOpening(opening consensus.CandidateOpening) error {
-	var h types.Header
-	if err := rlp.DecodeBytes(opening.Header, &h); err != nil {
-		return err
-	}
-	if h.RequestsHash == nil || *h.RequestsHash != types.CalcRequestsHash(opening.Requests) {
-		return errors.New("execution requests differ from header")
-	}
-	return nil
 }
 
 // Archive includes the execution material used by independent clients.

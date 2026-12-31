@@ -1,6 +1,6 @@
 use alloy_primitives::hex;
 use metis_protocol::l1::{
-    Authority, FinalityConflict, advancing_anchor, authenticate, decode_authority,
+    Authority, Finality, FinalityConflict, advancing_anchor, authenticate, decode_authority,
 };
 use serde_json::Value;
 #[test]
@@ -366,4 +366,186 @@ fn authority_files() -> anyhow::Result<()> {
         assert_eq!(original.value_root(source, version)?, expected.0);
     }
     Ok(())
+}
+
+#[test]
+fn external_finality() {
+    let auth: Value =
+        decode_authority(include_bytes!("../../../spec/genesis/authority.json")).unwrap();
+    let e: Value =
+        serde_json::from_str(include_str!("../../../spec/genesis/evidence.json")).unwrap();
+    let trusted = Authority::parse(&auth).unwrap();
+
+    // Both modes give the same anchor for a valid source.
+    let light = Finality::LightClient.anchor(&trusted, &e).unwrap();
+    let external = Finality::External.anchor(&trusted, &e).unwrap();
+    assert_eq!(external, light);
+
+    // External reads no bootstrap, so a bootstrap the light client rejects
+    // still gives the anchor of the finalized execution header.
+    let mut bootstrap = e.clone();
+    bootstrap["bootstrap"]["version"] = "fulu".into();
+    assert!(Finality::LightClient.anchor(&trusted, &bootstrap).is_err());
+    assert_eq!(
+        Finality::External.anchor(&trusted, &bootstrap).unwrap(),
+        light
+    );
+
+    // The execution header must be the one the finalized header names.
+    let mut header = e.clone();
+    header["header"]["baseFeePerGas"] = "0x11".into();
+    assert!(Finality::External.anchor(&trusted, &header).is_err());
+
+    // The finalized fork is still checked.
+    let mut fork = e.clone();
+    fork["light"]["version"] = "fulu".into();
+    assert!(Finality::External.anchor(&trusted, &fork).is_err());
+}
+
+/// `Authority::from_json` keeps the network file it parses. The prover
+/// serializes its config as that file and hashes it, so the file must come
+/// back unchanged from `as_json`, and parsing it again must give the same
+/// `Authority`.
+#[test]
+fn authority_json_round_trips() {
+    let file: Value =
+        decode_authority(include_bytes!("../../../spec/genesis/authority.json")).unwrap();
+    let authority = Authority::from_json(&file).unwrap();
+    assert_eq!(authority.as_json(), &file);
+    assert_eq!(
+        Authority::from_json(authority.as_json()).unwrap(),
+        authority
+    );
+}
+
+/// Each edit in the shared invalid-authority fixture is rejected by the
+/// Rust reader for the field the Go node test also names.
+#[test]
+fn invalid_authority_fixture() {
+    let file: Value =
+        decode_authority(include_bytes!("../../../spec/genesis/authority.json")).unwrap();
+    let invalid: Value = serde_json::from_str(include_str!(
+        "../../../spec/testvectors/invalid-authority.json"
+    ))
+    .unwrap();
+    for edit in invalid["edits"].as_array().unwrap() {
+        let pointer = edit["pointer"].as_str().unwrap();
+        let field = edit["field"].as_str().unwrap();
+        let mut edited = file.clone();
+        let (parent, key) = pointer.rsplit_once('/').unwrap();
+        let object = edited.pointer_mut(parent).unwrap().as_object_mut().unwrap();
+        match edit["op"].as_str().unwrap() {
+            "set" => {
+                assert!(object.contains_key(key), "{pointer}");
+                object.insert(key.to_string(), edit["value"].clone());
+            }
+            "add" => {
+                assert!(
+                    object
+                        .insert(key.to_string(), edit["value"].clone())
+                        .is_none(),
+                    "{pointer}"
+                );
+            }
+            op => panic!("unknown edit {op}"),
+        }
+        let err = Authority::parse(&edited).unwrap_err().to_string();
+        assert!(err.contains(field), "{pointer}: {err}");
+        match edit["reason"].as_str().unwrap() {
+            "unknown" => assert!(err.contains("unknown"), "{pointer}: {err}"),
+            "negative" | "zero" => {
+                let want = match key {
+                    "target" => "target < 0",
+                    "max" => "max < 0",
+                    "baseFeeUpdateFraction" => "update fraction",
+                    key => panic!("no reason for {key}"),
+                };
+                assert!(err.contains(want), "{pointer}: {err}");
+            }
+            reason => panic!("unknown reason {reason}"),
+        }
+    }
+}
+
+/// `authority_words` reads the fields of the dev authority file that the
+/// prover hashes, and `authority_hash` is the keccak of their ABI encoding.
+/// Changing a field the replay reads changes the hash.
+#[test]
+fn authority_words_follow_the_file() {
+    use alloy_sol_types::SolValue;
+    use metis_protocol::l1::{L1_AUTHORITY_TAG, authority_hash, authority_words};
+
+    let file: Value =
+        decode_authority(include_bytes!("../../../spec/genesis/authority.json")).unwrap();
+    let authority = Authority::from_json(&file).unwrap();
+    let words = authority_words(&authority);
+
+    assert_eq!(words.tag, alloy_primitives::keccak256(L1_AUTHORITY_TAG));
+    assert_eq!(words.chainId, file["chain"]["chainId"].as_u64().unwrap());
+    assert_eq!(words.blobForks.len(), 7);
+    assert_eq!(
+        words.hasAmsterdam,
+        !file["chain"]["amsterdamTime"].is_null()
+    );
+    assert_eq!(
+        authority_hash(&authority),
+        alloy_primitives::keccak256(words.abi_encode())
+    );
+
+    let mut other = file.clone();
+    let checkpoint = other["lightClient"]["Checkpoint"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let last = if checkpoint.ends_with("00") {
+        "01"
+    } else {
+        "00"
+    };
+    other["lightClient"]["Checkpoint"] =
+        serde_json::json!(format!("{}{}", &checkpoint[..checkpoint.len() - 2], last));
+    let other = Authority::from_json(&other).unwrap();
+    assert_ne!(authority_words(&other).checkpoint, words.checkpoint);
+    assert_ne!(authority_hash(&other), authority_hash(&authority));
+}
+
+/// The words and their hash come from the Prover's Solidity encoding
+/// (`l1AuthorityWords` and `l1AuthorityHash` of `MetisConfig.sol`), not from
+/// this crate. The layout, the order of the forks and the zero words of absent
+/// values are fixed by them.
+#[test]
+fn authority_words_match_independent_vector() {
+    use alloy_sol_types::SolValue;
+    use metis_protocol::l1::{authority_hash, authority_words};
+
+    let file: Value = serde_json::from_str(include_str!(
+        "../../../spec/testvectors/l1-authority/authority-words.json"
+    ))
+    .unwrap();
+    let vectors = file["vectors"].as_array().unwrap();
+    assert_eq!(vectors.len(), 2);
+    for vector in vectors {
+        let words: Vec<alloy_primitives::B256> =
+            serde_json::from_value(vector["words"].clone()).unwrap();
+        let hash: alloy_primitives::B256 = serde_json::from_value(vector["hash"].clone()).unwrap();
+        assert_eq!(words.len(), 48);
+
+        let authority = match vector["authority_file"].as_str() {
+            Some(name) => {
+                let path = format!(
+                    "{}/../../spec/testvectors/l1-authority/{name}",
+                    env!("CARGO_MANIFEST_DIR")
+                );
+                let network = decode_authority(&std::fs::read(path).unwrap()).unwrap();
+                Authority::from_json(&network).unwrap()
+            }
+            None => Authority::from_json(&vector["authority"]).unwrap(),
+        };
+        let encoded = authority_words(&authority).abi_encode();
+        assert_eq!(encoded.len(), 48 * 32);
+        for (i, (word, expected)) in encoded.chunks(32).zip(&words).enumerate() {
+            assert_eq!(word, expected.as_slice(), "{} word {i}", vector["name"]);
+        }
+        assert_eq!(authority_hash(&authority), hash, "{}", vector["name"]);
+    }
 }

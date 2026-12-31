@@ -153,6 +153,7 @@ try {
           "TestExecutionBlockSize",
           "TestExecutionHashArchive",
           "TestPenaltyTransitionExport",
+          "TestParentBeforeNormalExport",
           "TestScheduledHubBacklog",
         ].join("|") +
         ")$",
@@ -257,6 +258,7 @@ try {
     "oversized-wrong-hash.json.gz",
     "wrong-hash.json",
     "penalty-transitions.json.gz",
+    "parent-before-normal.json.gz",
     "scheduled-backlog.json.gz",
     "stale-open.json.gz",
   ]) {

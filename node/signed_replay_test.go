@@ -85,7 +85,7 @@ func TestSignedReplayFromLocalParent(t *testing.T) {
 		name, reason   string
 		record, source []byte
 	}{
-		{"missing source", "not found", first.Record, nil},
+		{"missing source", storage.ErrMissingRow.Error(), first.Record, nil},
 		{"wrong source", "invalid execution ancestor", first.Record, wrongSource},
 		{"wrong signature", "signature", badSignature, first.Source},
 		{"wrong root", "result header differs from replay", badRoot, first.Source},
