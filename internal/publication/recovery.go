@@ -59,12 +59,13 @@ func Prefix(image *genesis.Image, groups []Settlement) (*Evidence, error) {
 	if len(groups) == 0 {
 		return nil, errors.New("finalized publication evidence required")
 	}
-	e, err := groups[0].FinalizedEvidence()
-	if err != nil || e == nil || e.image != image || len(groups) > len(e.order) {
+	first := groups[0].finalized
+	if first == nil || first.evidence == nil || first.evidence.image != image || len(groups) > len(first.evidence.order) {
 		return nil, errors.New("unauthenticated finalized publication")
 	}
+	e := first.evidence
 	for i, g := range groups {
-		if g.AcceptedID != e.order[i] || !g.matches(e.ranges[g.AcceptedID]) || g.finalized != e.ranges[g.AcceptedID] {
+		if g.AcceptedID != e.order[i] || g.finalized != e.ranges[g.AcceptedID] || !g.Finalized() {
 			return nil, errors.New("inconsistent finalized publication prefix")
 		}
 	}
@@ -86,7 +87,9 @@ type verifiedRange struct {
 	policy   programPolicy
 }
 
-func (s *Settlement) retain(evidence *Evidence, policy programPolicy) {
+// Freeze the authenticated inputs. The verifier assigns the resulting
+// range to the authority it actually checked.
+func (s Settlement) verifiedRange(evidence *Evidence, policy programPolicy) *verifiedRange {
 	batches := slices.Clone(s.Batches)
 	for i, b := range batches {
 		batches[i].BlobVersionedHashes = slices.Clone(b.BlobVersionedHashes)
@@ -95,7 +98,7 @@ func (s *Settlement) retain(evidence *Evidence, policy programPolicy) {
 			batches[i].BeaconBlobs[j] = slices.Clone(locations)
 		}
 	}
-	s.finalized = &verifiedRange{id: s.AcceptedID, accepted: s.Accepted, batches: batches, evidence: evidence, policy: policy}
+	return &verifiedRange{id: s.AcceptedID, accepted: s.Accepted, batches: batches, evidence: evidence, policy: policy}
 }
 
 // Finalized reports whether the complete finalized publication check succeeded
@@ -123,7 +126,7 @@ func (s Settlement) FinalizedEvidence() (*Evidence, error) {
 	if s.finalized == nil {
 		return nil, nil
 	}
-	if !s.Finalized() || s.finalized.evidence == nil {
+	if !s.Finalized() {
 		return nil, errors.New("settlement differs from the finalized publication")
 	}
 	return s.finalized.evidence, nil
@@ -315,7 +318,7 @@ func (e *Evidence) verify(ctx context.Context, image *genesis.Image, r Route, di
 	for i, s := range settlements {
 		first := s.Batches[0].Manifest
 		program := programAt(image, s.Accepted.ProofConfigHash, first)
-		settlements[i].retain(e, program.policy(approve))
+		settlements[i].finalized = s.verifiedRange(e, program.policy(approve))
 		e.ranges[s.AcceptedID] = settlements[i].finalized
 		e.order = append(e.order, s.AcceptedID)
 		if _, ok := e.policy.programs[program]; !ok {

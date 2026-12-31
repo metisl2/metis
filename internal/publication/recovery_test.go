@@ -7,6 +7,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 
 	"github.com/metisl2/metis/da"
+	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/jsonfile"
 	"github.com/metisl2/metis/l1source"
 	"github.com/metisl2/metis/l1source/checkpoint"
@@ -24,19 +25,26 @@ func TestRecoveryRequiresSealedFinalizedPublication(t *testing.T) {
 	if s.AllowsUnsigned() || s.Finalized() {
 		t.Fatal("unverified input")
 	}
-	e := new(Evidence)
-	s.retain(e, unknownProgram)
+	e := &Evidence{image: new(genesis.Image), order: []common.Hash{s.AcceptedID}}
+	s.finalized = s.verifiedRange(e, unknownProgram)
 	if s.AllowsUnsigned() || !s.Finalized() {
 		t.Fatal("unapproved program")
 	}
-	s.retain(e, observer)
+	s.finalized = s.verifiedRange(e, observer)
 	if got, err := s.FinalizedEvidence(); err != nil || got != e || !s.AllowsUnsigned() {
 		t.Fatal("missing authenticated range", err)
 	}
-	provisional := s
-	provisional.safe, provisional.finalized = s.finalized, nil
-	if !provisional.AllowsUnsigned() || provisional.Finalized() {
-		t.Fatal("Safe crossed finality boundary")
+	e.ranges = map[common.Hash]*verifiedRange{s.AcceptedID: s.finalized}
+	if got, err := Prefix(e.image, []Settlement{s}); err != nil || got != e {
+		t.Fatal("missing finalized prefix", err)
+	}
+	provisional := fresh()
+	provisional.safe = provisional.verifiedRange(nil, observer)
+	if got, err := provisional.FinalizedEvidence(); err != nil || got != nil || provisional.Finalized() || !provisional.AllowsUnsigned() {
+		t.Fatal("Safe crossed finality boundary", err)
+	}
+	if _, err := Prefix(e.image, []Settlement{provisional}); err == nil {
+		t.Fatal("accepted Safe as a finalized prefix")
 	}
 	encoded, err := json.Marshal(s)
 	if err != nil {
@@ -57,8 +65,16 @@ func TestRecoveryRequiresSealedFinalizedPublication(t *testing.T) {
 		"beacon slot":        func(v *Settlement) { v.Batches[0].BeaconBlobs[0][0].Timestamp++ },
 	} {
 		t.Run(name, func(t *testing.T) {
+			safe := fresh()
+			safe.safe = safe.verifiedRange(nil, signer)
+			change(&safe)
+			if safe.AllowsUnsigned() || safe.Finalized() {
+				t.Fatal("mutated Safe inputs retained replay authority")
+			}
 			v := fresh()
-			v.retain(e, signer)
+			proof := &Evidence{image: e.image, order: e.order}
+			v.finalized = v.verifiedRange(proof, signer)
+			proof.ranges = map[common.Hash]*verifiedRange{v.AcceptedID: v.finalized}
 			if !v.Finalized() || !v.AllowsUnsigned() {
 				t.Fatal("invalid starting publication")
 			}
@@ -68,6 +84,9 @@ func TestRecoveryRequiresSealedFinalizedPublication(t *testing.T) {
 			}
 			if got, err := v.FinalizedEvidence(); err == nil || got != nil || v.Finalized() || v.AllowsUnsigned() {
 				t.Fatal("mutated range retained finality", err)
+			}
+			if _, err := Prefix(e.image, []Settlement{v}); err == nil {
+				t.Fatal("accepted a modified first range")
 			}
 		})
 	}
@@ -141,7 +160,7 @@ func TestHistoricalRecoveryPolicies(t *testing.T) {
 		evidence := new(Evidence)
 		for _, hash := range []common.Hash{old, current} {
 			s := Settlement{Accepted: checkpoint.VerifiedAccepted{ProofConfigHash: hash}}
-			s.retain(evidence, approve(hash, 1, da.DevelopmentCodecVersion))
+			s.finalized = s.verifiedRange(evidence, approve(hash, 1, da.DevelopmentCodecVersion))
 			prefix = append(prefix, s)
 		}
 		if (prefix[0].AllowsUnsigned() && prefix[1].AllowsUnsigned()) != knownPrefix || prefix[1].AllowsUnsigned() != (wantCurrent != unknownProgram) {
