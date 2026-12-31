@@ -38,6 +38,7 @@ import (
 	"github.com/metisl2/metis/l1source/checkpoint"
 	"github.com/metisl2/metis/node"
 	"github.com/metisl2/metis/protocol"
+	"github.com/metisl2/metis/snapshot"
 	"github.com/metisl2/metis/storage"
 )
 
@@ -561,6 +562,25 @@ func TestFinalizedArchiveMaintenance(t *testing.T) {
 		}
 		t.Setenv("METIS_RECOVERY_APPROVAL", pin)
 		n = reopen()
+		t.Run("rotate across finalized suffix", func(t *testing.T) {
+			first := facts[0]
+			index, err := publication.ReadNativeOpening(filepath.Join(fixture, "accepted-finality"), first.ID, first.RegisteredID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			dep, err := publication.ReadRoute(route, client.image)
+			if err != nil {
+				t.Fatal(err)
+			}
+			trust := snapshot.Trust{Route: dep.AcceptedRoute, RegisteredID: first.RegisteredID, AcceptedID: first.ID, HistoryVersion: first.HistoryVersion}
+			job, err := n.History().PrepareStateRotation(ctx, trust, index.Registration, index.Target)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := job.Close(); err != nil || n.Head() != want || n.Halted() {
+				t.Fatal("preparation changed installed history", err)
+			}
+		})
 		if err := n.CheckSigningHistory(journal); err != nil {
 			t.Fatal(err)
 		}
