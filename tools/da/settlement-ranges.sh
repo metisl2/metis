@@ -62,23 +62,8 @@ nonce=$(cast nonce "$registrar" --rpc-url "$el")
 node tools/genesis/register-checkpoint.mjs "$work" consume-accepted "$accepted"
 test "$(cast nonce "$registrar" --rpc-url "$el")" = "$nonce"
 node tools/da/accepted-evidence.mjs "$work"
-if [[ ${2:-} == snapshot ]]; then
-  METIS_ACCEPTED_ARCHIVE="$PWD/$work" node tools/run-go-tests.mjs ./cmd/metis-da TestReplayCheckpointAcceptedOutput
-fi
 bash tools/da/replay-finalized.sh "$work" next "$work/recovered" > "$work/recovered.json"
 jq -e --slurpfile expected "$work/head.json" '.CommonHead==$expected[0] and .VerifiedThrough==5 and .Gap==null' "$work/recovered.json" >/dev/null
-METIS_RETENTION_FIXTURE="$PWD/$work" node tools/run-go-tests.mjs ./internal/dabuilder TestFinalizedPreparedReuse \
-  --require-subtest=snapshot_from_recovered_history \
-  --require-subtest=duplicate_delivery_after_publication \
-  --require-subtest=withdrawal_before_commit --require-subtest=withdrawal_on_restart \
-  --require-subtest=offline_export --require-subtest=missing_proof_page
-METIS_RETENTION_FIXTURE="$PWD/$work" node tools/run-go-tests.mjs ./internal/dabuilder TestFinalizedNativeFallback \
-  --require-subtest=unverified_progress/lower_target --require-subtest=unverified_progress/stale_checkpoint \
-  --require-subtest=same_state_different_AcceptedID \
-  --require-subtest=authenticated_endpoint_handoff/mounted \
-  --require-subtest=authenticated_endpoint_handoff/missing_manifest \
-  --require-subtest=authenticated_endpoint_handoff/attached_certificate
-METIS_RETENTION_FIXTURE="$PWD/$work" node tools/run-go-tests.mjs ./internal/l1sync TestFinalizedIndexOpenings
 if [[ ${2:-} == safe ]]; then
   "$work/metis-node" replay finalized --network "$work/source" --route "$work/route.json" \
     --l1-evidence "$work/publication-evidence-next" --l1-references "$work/sources.json" \
@@ -101,21 +86,7 @@ sender=$(cast rpc eth_getTransactionByHash "$inclusion" --rpc-url "$el" | jq -er
 test "$(cast to-check-sum-address "$sender")" = "$payer"
 jq -e '.pending==[] and .alerts==[] and .nonce>=2' "$work/window/registration-status.json" >/dev/null
 
-METIS_RETENTION_FIXTURE="$PWD/$work" node tools/run-go-tests.mjs ./internal/noderun TestFinalizedArchiveMaintenance \
-  --require-subtest=finalized_replay_overlap \
-  --require-subtest=independent_unsigned_mounts/a --require-subtest=independent_unsigned_mounts/b \
-  --require-subtest=unapproved_Gateway_fallback \
-  --require-subtest=peer_after_signature_retirement/rotate_across_finalized_suffix \
-  --require-subtest=earlier_signer_approval_withdrawn \
-  --require-subtest=mounted_endpoints/H2 \
-  --require-subtest=mounted_endpoints/H5 \
-  --require-subtest=mounted_endpoints/unknown_target \
-  --require-subtest=sparse_audit/no_endpoints \
-  --require-subtest=sparse_audit/end_only \
-  --require-subtest=sparse_audit/both_endpoints \
-  --require-subtest=rotated_recovery_approval \
-  --require-subtest=offline_signature_proof \
-  --require-subtest=earlier_signer_approval_withdrawn/Prepared_custody
+bash tools/da/check-finalized-recovery.sh "$work"
 METIS_SETTLEMENT_GAP="$PWD/$work" node tools/run-go-tests.mjs ./internal/noderun TestSettlementWithoutBlobAccess
 if [[ -z ${2:-} || ${2:-} == safe ]]; then
   node tools/da/export-accepted-range.mjs "$work"
