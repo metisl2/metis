@@ -76,26 +76,49 @@ func (a recordVerifier) Signed(ctx context.Context, h uint64, raw []byte) error 
 }
 
 func (a recordVerifier) Header(ctx context.Context, s protocol.SignedHeader) error {
-	if err := ctx.Err(); err != nil {
-		return err
+	_, err := a.view.WithContext(ctx).verifyResultSigner(s)
+	return err
+}
+
+// A Validator's signed result is independently usable for equivocation
+// checks. Missing Bid or reveal openings still block a full signed export.
+func (n *History) validatorResult(h uint64) (protocol.ResultHeader, protocol.Hash, error) {
+	s, err := n.rawRecords().SignedHeaderAt(h)
+	if errors.Is(err, storage.ErrSignedRecordUnavailable) {
+		r, err := n.authenticatedReplay(h, observeHistory)
+		if err != nil {
+			return protocol.ResultHeader{}, protocol.Hash{}, err
+		}
+		return r.Header, r.BuildContext().ValidatorKeyID, nil
 	}
-	n := a.view
+	if err != nil || s.Header.Height != h {
+		return protocol.ResultHeader{}, protocol.Hash{}, errors.Join(err, errors.New("invalid retained result header"))
+	}
+	id, err := n.verifyResultSigner(s)
+	return s.Header, id, err
+}
+
+func (n *History) verifyResultSigner(s protocol.SignedHeader) (protocol.Hash, error) {
+	if err := n.context().Err(); err != nil {
+		return protocol.Hash{}, err
+	}
 	r, err := n.rawRecords().InstalledReplay(s.Header.Height)
 	if err != nil {
-		return err
+		return protocol.Hash{}, err
 	}
 	if r.Header != s.Header {
-		return errors.New("signed header differs from installed replay")
+		return protocol.Hash{}, errors.New("signed header differs from installed replay")
 	}
 	if err = n.checkRecord(s.Header.Height, &r); err != nil {
-		return err
+		return protocol.Hash{}, err
 	}
+	id := r.BuildContext().ValidatorKeyID
 	network := protocol.NetworkInstanceID(n.image.NetworkInstanceID())
-	key, err := protocol.ResolveHistoricalKey(network, r.BuildContext().ValidatorKeyID, n.PublicKey)
+	key, err := protocol.ResolveHistoricalKey(network, id, n.PublicKey)
 	if err != nil {
-		return err
+		return protocol.Hash{}, err
 	}
-	return protocol.VerifySignature(n.image.Schedule.RulesAt(s.Header.ExecutionTime).Signing, protocol.ResultSigning, &s.Header, s.Signature, key)
+	return id, protocol.VerifySignature(n.image.Schedule.RulesAt(s.Header.ExecutionTime).Signing, protocol.ResultSigning, &s.Header, s.Signature, key)
 }
 
 // Bind the original execution context (including historical role IDs) to

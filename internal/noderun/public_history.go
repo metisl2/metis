@@ -19,9 +19,14 @@ import (
 func (s *service) headerExchange() p2p.HeaderExchange {
 	return p2p.HeaderExchange{
 		Host: s.host, Head: s.commonHead, CheckOverlap: s.checkInstalledHeader,
-		Gossip:          s.acceptGossipHeader,
-		InstalledHeadAt: s.InstalledHeadAt,
-		ObserveNext: func(h protocol.SignedHeader) error {
+		Gossip: s.acceptGossipHeader,
+		InstalledHeadAt: func(ctx context.Context, h uint64) (protocol.Head, error) {
+			return s.node.History().WithContext(ctx).Records().InstalledHeadAt(h)
+		},
+		ObserveNext: func(ctx context.Context, h protocol.SignedHeader) error {
+			if err := s.prepareOverlap(ctx, h.Header.Height); err != nil {
+				return err
+			}
 			s.mu.Lock()
 			defer s.mu.Unlock()
 			if h.Header.Height <= s.node.Head().H {
@@ -30,9 +35,8 @@ func (s *service) headerExchange() p2p.HeaderExchange {
 			return s.revokeOnHalt(s.observeNextHeader(h, nil))
 		},
 		Range: func(q p2p.HeaderRangeRequest) ([]byte, error) {
-			s.mu.Lock()
-			defer s.mu.Unlock()
-			return q.EncodePage(s.node.Records())
+			view := s.node.History()
+			return q.EncodePage(view.TransportRecords(), view.Records().SignedHeaderAt)
 		},
 	}
 }
@@ -65,13 +69,33 @@ func (s *service) revokeOnHalt(err error) error {
 	return err
 }
 
-func (s *service) checkInstalledHeader(h protocol.SignedHeader) error {
+// Open a deferred proof before entering the coordinator. The locked
+// check still verifies the current binding and persists any conflict.
+func (s *service) prepareOverlap(ctx context.Context, h uint64) error {
+	view := s.node.History().WithContext(ctx)
+	if view.Halted() || h <= view.Records().HistoryBaseHeight() || h > view.StateAnchor().H {
+		return nil
+	}
+	if _, err := view.Records().SignedHeaderAt(h); !errors.Is(err, storage.ErrSignedRecordUnavailable) {
+		return err
+	}
+	_, err := view.Records().InstalledReplay(h)
+	return err
+}
+
+func (s *service) checkInstalledHeader(ctx context.Context, h protocol.SignedHeader) error {
+	if err := s.prepareOverlap(ctx, h.Header.Height); err != nil {
+		return err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.revokeOnHalt(s.node.CheckInstalledHeader(h))
 }
 
-func (s *service) acceptGossipHeader(h protocol.SignedHeader, received time.Time) pubsub.ValidationResult {
+func (s *service) acceptGossipHeader(ctx context.Context, h protocol.SignedHeader, received time.Time) pubsub.ValidationResult {
+	if err := s.prepareOverlap(ctx, h.Header.Height); err != nil {
+		return pubsub.ValidationIgnore
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.stopping || s.node.Halted() {

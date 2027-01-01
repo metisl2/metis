@@ -24,7 +24,7 @@ func TestSnapshotHeaderRange(t *testing.T) {
 		t.Fatal("missing snapshot")
 	}
 	for _, q := range []HeaderRangeRequest{{Start: 1, Limit: 1}, {Start: base.H + 1, Limit: 1, Parent: base.BlockID}} {
-		raw, err := q.EncodePage(n.Records())
+		raw, err := q.EncodePage(n.TransportRecords(), n.Records().SignedHeaderAt)
 		if err != nil {
 			t.Fatal(err)
 		}

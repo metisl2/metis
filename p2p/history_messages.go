@@ -93,10 +93,11 @@ func (h *Host) fetchBundle(ctx context.Context, id peer.ID, height uint64, call 
 type HeaderSource interface {
 	HistoryHead
 	FirstSignedRecord() (uint64, error)
-	SignedHeaderAt(uint64) (protocol.SignedHeader, error)
 }
 
-func (q HeaderRangeRequest) EncodePage(node HeaderSource) ([]byte, error) {
+// Parent and coverage are locators. Open only the signed headers actually
+// served, even when the preceding height needs a different proof to replay.
+func (q HeaderRangeRequest) EncodePage(node HeaderSource, signed func(uint64) (protocol.SignedHeader, error)) ([]byte, error) {
 	if q.Start == 0 || q.Limit == 0 || q.Limit > HeaderPageSize {
 		return nil, errors.New("invalid header range")
 	}
@@ -122,7 +123,7 @@ func (q HeaderRangeRequest) EncodePage(node HeaderSource) ([]byte, error) {
 		first, last = overlap, overlap
 	}
 	for i := first; i <= last && uint64(len(page.Headers)) < q.Limit; i++ {
-		h, err := node.SignedHeaderAt(i)
+		h, err := signed(i)
 		if errors.Is(err, chainview.ErrSignedRecordUnavailable) {
 			break
 		}

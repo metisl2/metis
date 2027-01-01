@@ -125,7 +125,7 @@ func TestUninstalledHeaderConflict(t *testing.T) {
 		local.image.Schedule = schedule
 		// This client knows the activation, but cannot authenticate V2 yet.
 		received := time.Unix(int64(second.Header.Time), 0)
-		if result := local.acceptGossipHeader(second, received); result != pubsub.ValidationIgnore {
+		if result := local.acceptGossipHeader(t.Context(), second, received); result != pubsub.ValidationIgnore {
 			t.Fatalf("scored an unsupported header as invalid: %v", result)
 		}
 		err = local.observeNextHeader(second, nil)
@@ -179,7 +179,7 @@ func TestUninstalledHeaderConflict(t *testing.T) {
 		local.headers = make(chan protocol.SignedHeader, 1)
 		direct := time.Unix(int64(second.Header.Time), 123)
 		early := direct.Add(-2 * time.Second)
-		if got := local.acceptGossipHeader(second, early); got != pubsub.ValidationIgnore {
+		if got := local.acceptGossipHeader(t.Context(), second, early); got != pubsub.ValidationIgnore {
 			t.Fatal(got)
 		}
 		if err := replayFixture(t.Context(), local, bundle, p2p.PublicationArrival{Received: direct}); err != nil || local.node.Head().H != 1 ||
@@ -193,7 +193,7 @@ func TestUninstalledHeaderConflict(t *testing.T) {
 		received := time.Unix(int64(second.Header.Time), 123)
 		invalid := second
 		invalid.Signature = first.Signature
-		if got := local.acceptGossipHeader(invalid, received); got != pubsub.ValidationReject {
+		if got := local.acceptGossipHeader(t.Context(), invalid, received); got != pubsub.ValidationReject {
 			t.Fatal("invalid overflow was not rejected", got)
 		}
 		if err := replayFixture(t.Context(), local, bundle, p2p.PublicationArrival{Received: received}); err != nil || !local.evidence.HeaderReceived.Equal(received) {

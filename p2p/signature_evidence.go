@@ -57,6 +57,9 @@ func (s *HistoryServer) signatureObject(h uint64) (signatureOffer, error) {
 	if err != nil {
 		return signatureOffer{}, err
 	}
+	if a.Kind != protocol.SignatureRangeProof || j.NetworkInstanceID != s.host.instance || h < j.StartHeight || h > j.EndHeight {
+		return signatureOffer{}, ErrInvalidBundle
+	}
 	id, err := a.ID()
 	if err != nil {
 		return signatureOffer{}, err
@@ -122,7 +125,14 @@ func (h *Host) ServeFinalizedManifests(get func(common.Hash) ([]byte, error)) {
 		if err := Decode(raw, &id); err != nil {
 			return nil, err
 		}
-		return get(id)
+		data, err := get(id)
+		if err != nil {
+			return nil, err
+		}
+		if _, err := h.checkedManifests(data, id); err != nil {
+			return nil, err
+		}
+		return data, nil
 	})
 }
 func (h *Host) FetchFinalizedManifest(ctx context.Context, id peer.ID, commitment common.Hash) (da.SettledManifests, error) {
@@ -130,12 +140,16 @@ func (h *Host) FetchFinalizedManifest(ctx context.Context, id peer.ID, commitmen
 	if err != nil {
 		return nil, err
 	}
+	return h.checkedManifests(raw, commitment)
+}
+
+func (h *Host) checkedManifests(raw []byte, commitment common.Hash) (da.SettledManifests, error) {
 	s, err := da.DecodeSettledManifests(raw)
 	if err != nil {
 		return nil, err
 	}
 	ref, err := s.ID()
-	if err != nil || ref != commitment {
+	if err != nil || ref != commitment || s.First().NetworkInstanceID != h.instance {
 		return nil, ErrInvalidBundle
 	}
 	return s, nil

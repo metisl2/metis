@@ -21,6 +21,11 @@ func (n *Node) checkInstalledRecord(raw []byte, r *protocol.Record) error {
 	records := n.Records()
 	saved, err := records.InstalledRecord(r.Header.Height)
 	if errors.Is(err, chainview.ErrSignedRecordUnavailable) {
+		if n.deferHistory() && r.Header.Height <= n.base.Head.H {
+			if err := n.CheckInstalledRecordHeader(r); err != nil {
+				return err
+			}
+		}
 		prior, err := records.InstalledReplay(r.Header.Height)
 		if err != nil {
 			return err
@@ -259,17 +264,17 @@ func (n *Node) headerConflict(prior protocol.ResultHeader, incoming protocol.Sig
 
 	var validator protocol.KeyRecord
 	if n.base != nil && prior.Height <= n.base.Head.H {
-		installed, err := n.authenticatedReplay(prior.Height, observeHistory)
+		installed, id, err := n.validatorResult(prior.Height)
 		if err != nil {
 			return false, err
 		}
-		if installed.Header != prior {
+		if installed != prior {
 			return false, errors.New("historical header differs from authenticated replay")
 		}
-		if opening != nil && opening.ID(network) == installed.BuildContext().ValidatorKeyID {
+		if opening != nil && opening.ID(network) == id {
 			return consensus.HeaderConflict(prior, incoming, *opening, n.image.Schedule)
 		}
-		key, err := protocol.ResolveHistoricalKey(network, installed.BuildContext().ValidatorKeyID, n.PublicKey)
+		key, err := protocol.ResolveHistoricalKey(network, id, n.PublicKey)
 		if err != nil {
 			return false, err
 		}

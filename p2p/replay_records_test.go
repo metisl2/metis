@@ -13,6 +13,7 @@ import (
 	ma "github.com/multiformats/go-multiaddr"
 
 	"github.com/metisl2/metis/consensus"
+	"github.com/metisl2/metis/da"
 	"github.com/metisl2/metis/internal/jsonfile"
 	"github.com/metisl2/metis/protocol"
 	"github.com/metisl2/metis/storage"
@@ -47,6 +48,15 @@ func (f replayFixture) InstalledReplay(h uint64) (protocol.ReplayRecord, error) 
 	return f.input, nil
 }
 
+type failedSignedRead struct {
+	replayFixture
+	err error
+}
+
+func (f failedSignedRead) InstalledRecord(uint64) ([]byte, error) {
+	return nil, f.err
+}
+
 func TestCanonicalReplayTransport(t *testing.T) {
 	raw, err := os.ReadFile("../spec/testvectors/normal.ssz")
 	if err != nil {
@@ -61,12 +71,33 @@ func TestCanonicalReplayTransport(t *testing.T) {
 		t.Fatal(err)
 	}
 	fixture, err := jsonfile.Read[struct {
-		Manifest struct{ LastBlockID common.Hash }
+		Manifest da.BatchManifest
 	}]("../spec/testvectors/da/segment/manifest.json")
 	if err != nil {
 		t.Fatal(err)
 	}
 	source := replayFixture{input, fixture.Manifest.LastBlockID}
+	// Bind the sender independently of the receiver's download checks.
+	instance, h := input.Header.NetworkInstanceID, input.Header.Height
+	readErr := errors.New("signed record read failed")
+	if _, err := (AvailabilityRequest{Height: h}).page(failedSignedRead{source, readErr}, instance); !errors.Is(err, readErr) {
+		t.Fatal("read failure advertised as signature absence", err)
+	}
+	bad := source
+	bad.last[0] ^= 1
+	if _, err := (AvailabilityRequest{Height: h}).page(bad, instance); !errors.Is(err, ErrInvalidBundle) {
+		t.Fatal("offered a record inconsistent with the installed BlockID", err)
+	}
+	bad = source
+	bad.input.Header.BodyRoot[0] ^= 1
+	header, err := protocol.HashTreeRoot(&bad.input.Header)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bad.last = common.Hash(protocol.DeriveBlockID(protocol.HeaderRoot(header)))
+	if _, _, err := transportReplay(bad, instance, h); !errors.Is(err, ErrInvalidBundle) {
+		t.Fatal("served a matching header with a different body", err)
+	}
 	var hosts []*Host
 	for range 2 {
 		key, _, err := lpcrypto.GenerateEd25519Key(rand.Reader)
@@ -81,6 +112,22 @@ func TestCanonicalReplayTransport(t *testing.T) {
 		hosts = append(hosts, h)
 	}
 	client, server := hosts[0], hosts[1]
+	manifests := da.SettledManifests{fixture.Manifest}
+	commitment, err := manifests.ID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	abi, err := manifests.ABIEncode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := server.checkedManifests(abi, commitment); err != nil {
+		t.Fatal(err)
+	}
+	commitment[0] ^= 1
+	if _, err := server.checkedManifests(abi, commitment); !errors.Is(err, ErrInvalidBundle) {
+		t.Fatal("served a different BatchCommitment", err)
+	}
 	archive := server.ServeHistory(func(uint64) (storage.ReplayBundle, error) {
 		return storage.ReplayBundle{}, storage.ErrSignedRecordUnavailable
 	})
@@ -148,6 +195,9 @@ func TestSignatureProofChunkFailover(t *testing.T) {
 		}
 		server := host.ServeHistory(func(uint64) (storage.ReplayBundle, error) { return storage.ReplayBundle{}, ErrMissingHistory })
 		server.ServeSignatureEvidence(func(uint64) (*protocol.ProofArtifact, error) { return a, nil }, nil)
+		if _, err := server.signatureObject(2); !errors.Is(err, ErrInvalidBundle) {
+			t.Fatal("offered a proof outside its interval", err)
+		}
 		host.Handle(Chunk, func(p peer.ID, raw []byte) ([]byte, error) {
 			var q ChunkRequest
 			if err := Decode(raw, &q); err != nil {

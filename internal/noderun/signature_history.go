@@ -471,7 +471,17 @@ func (s *service) checkPeerSignatureConflict(ctx context.Context, from peer.ID, 
 			break
 		}
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.revokeOnHalt(s.node.CheckSignatureConflict(ctx, s.proofVerifier, a, records))
+	for {
+		confirm, err := s.node.PrepareSignatureConflict(ctx, s.proofVerifier, a, records)
+		s.mu.Lock()
+		var retry bool
+		if err == nil {
+			retry, err = confirm()
+		}
+		err = s.revokeOnHalt(err)
+		s.mu.Unlock()
+		if !retry {
+			return err
+		}
+	}
 }

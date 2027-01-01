@@ -1238,12 +1238,54 @@ func (n *Node) restoreEvidenceRange(ctx context.Context) error {
 	return n.finishEvidenceRange(ctx, intent, j)
 }
 
-// CheckSignatureConflict authenticates the complete offered statement before
+// PrepareSignatureConflict authenticates the complete offered statement before
 // comparing its Result obligations to roles in jointly installed history.
-func (n *Node) CheckSignatureConflict(ctx context.Context, v protocol.SignatureProofVerifier, a *protocol.ProofArtifact, records []protocol.ReplayRecord) error {
-	if n.halted {
-		return consensus.ErrSafetyHalt
+// Invoke the returned confirmation under the coordinator before publishing
+// a halt and revoking any live route. A changed generation or extended
+// overlap requests a retry outside the lock.
+func (n *Node) PrepareSignatureConflict(ctx context.Context, v protocol.SignatureProofVerifier, a *protocol.ProofArtifact, records []protocol.ReplayRecord) (func() (retry bool, err error), error) {
+	view := n.History()
+	if view.Halted() {
+		return nil, consensus.ErrSafetyHalt
 	}
+	if err := view.verifyConflictOffer(ctx, v, a, records); err != nil {
+		return nil, err
+	}
+	// A height may have been installed while the peer proof was verified.
+	view = n.History().WithContext(ctx)
+	generation := view.authentication.generation()
+	prior, err := view.conflictingResult(ctx, records)
+	if err != nil {
+		return nil, err
+	}
+	var raw []byte
+	if prior.Height != 0 {
+		raw, err = encodeSignatureConflict(prior.Height, a, records)
+		if err != nil {
+			return nil, err
+		}
+	}
+	end := records[len(records)-1].Header.Height
+	return func() (bool, error) {
+		if n.halted {
+			return false, consensus.ErrSafetyHalt
+		}
+		if n.installedBackend != view.installedBackend || n.authentication.generation() != generation {
+			return true, nil
+		}
+		if prior.Height == 0 {
+			return min(end, n.head.H) > view.head.H, nil
+		}
+		// The authenticated Validator obligation belongs to this exact
+		// header. Recheck its installed identity without opening a range.
+		if _, err := n.rawRecords().HeadAt(prior); err != nil {
+			return false, err
+		}
+		return false, n.haltOnConflict(raw)
+	}, nil
+}
+
+func (view *History) verifyConflictOffer(ctx context.Context, v protocol.SignatureProofVerifier, a *protocol.ProofArtifact, records []protocol.ReplayRecord) error {
 	if a == nil || v == nil || a.Kind != protocol.SignatureRangeProof || len(records) == 0 {
 		return errors.New("missing signature evidence")
 	}
@@ -1251,50 +1293,58 @@ func (n *Node) CheckSignatureConflict(ctx context.Context, v protocol.SignatureP
 	if err != nil {
 		return err
 	}
-	source := n.image.Schedule.VersionAt(records[0].BuildContext().ExecutionTime)
-	if j.NetworkInstanceID != n.image.NetworkInstanceID() || j.ProtocolVersion != source || j.StartHeight == 0 || j.EndHeight < j.StartHeight || j.EndHeight-j.StartHeight != uint64(len(records))-1 {
+	source := view.image.Schedule.VersionAt(records[0].BuildContext().ExecutionTime)
+	if j.NetworkInstanceID != view.image.NetworkInstanceID() || j.ProtocolVersion != source || j.StartHeight == 0 || j.EndHeight < j.StartHeight || j.EndHeight-j.StartHeight != uint64(len(records))-1 {
 		return errors.New("different network, version or interval")
 	}
-	derived, err := da.SummarizeReplayRange(j.StartHeight, j.EndHeight, func(h uint64) (protocol.ReplayRecord, error) { return records[h-j.StartHeight], ctx.Err() }, n.image.Schedule)
+	derived, err := da.SummarizeReplayRange(j.StartHeight, j.EndHeight, func(h uint64) (protocol.ReplayRecord, error) { return records[h-j.StartHeight], ctx.Err() }, view.image.Schedule)
 	if err != nil || derived.NetworkInstanceID != j.NetworkInstanceID || derived.ParentBlockID != j.ParentBlockID || derived.LastBlockID != j.LastBlockID || derived.AuthListCommitment != j.AuthListCommitment {
 		return errors.Join(err, errors.New("conflict evidence differs from statement"))
 	}
-	if err := v.Verify(ctx, j, a); err != nil {
-		return err
-	}
+	return v.Verify(ctx, j, a)
+}
+
+func (view *History) conflictingResult(ctx context.Context, records []protocol.ReplayRecord) (protocol.ResultHeader, error) {
+	first := view.Records().FirstRecord()
+	var unavailable error
 	for i := range records {
+		if err := ctx.Err(); err != nil {
+			return protocol.ResultHeader{}, err
+		}
 		r := &records[i]
 		h := r.Header.Height
-		if h < n.Records().FirstRecord() || h > n.head.H {
+		if first == 0 || h < first || h > view.head.H {
 			continue
 		}
-		prior, err := n.authenticatedReplay(h, observeHistory)
+		prior, validator, err := view.validatorResult(h)
 		if err != nil {
-			return err
-		}
-		if prior.Header == r.Header || prior.BuildContext().ValidatorKeyID != r.BuildContext().ValidatorKeyID {
-			continue
-		}
-		// The installed role is authenticated by the native transition or the
-		// complete installed range, including the historical parent role check.
-		encoded := make([][]byte, len(records))
-		for k := range records {
-			encoded[k], err = protocol.MarshalSSZ(&records[k])
-			if err != nil {
-				return err
+			// A missing approval for this height does not dismiss a conflict
+			// at a different, independently authenticated height.
+			if unavailable == nil {
+				unavailable = err
 			}
+			continue
 		}
-		raw, err := json.Marshal(struct {
-			Height   uint64
-			Artifact *protocol.ProofArtifact
-			Records  [][]byte
-		}{h, a, encoded})
-		if err != nil {
-			return err
+		if prior == r.Header || validator != r.BuildContext().ValidatorKeyID {
+			continue
 		}
-		// Halting also pins the installed side, including its original signatures
-		// or immutable proof, finalized binding and canonical replay records.
-		return n.haltOnConflict(raw)
+		return prior, nil
 	}
-	return nil
+	return protocol.ResultHeader{}, unavailable
+}
+
+func encodeSignatureConflict(h uint64, a *protocol.ProofArtifact, records []protocol.ReplayRecord) ([]byte, error) {
+	encoded := make([][]byte, len(records))
+	for k := range records {
+		var err error
+		encoded[k], err = protocol.MarshalSSZ(&records[k])
+		if err != nil {
+			return nil, err
+		}
+	}
+	return json.Marshal(struct {
+		Height   uint64
+		Artifact *protocol.ProofArtifact
+		Records  [][]byte
+	}{h, a, encoded})
 }

@@ -89,7 +89,7 @@ func (s *HistoryServer) ServeReplayRecords(view func() CanonicalReplaySource) {
 		if err := Decode(raw, &q); err != nil {
 			return nil, err
 		}
-		page, err := q.page(view())
+		page, err := q.page(view(), s.host.instance)
 		if err != nil {
 			return nil, err
 		}
@@ -149,7 +149,7 @@ func (s *HistoryServer) addCoverage(page *AvailabilityPage) error {
 	return nil
 }
 
-func (q AvailabilityRequest) page(v CanonicalReplaySource) (AvailabilityPage, error) {
+func (q AvailabilityRequest) page(v CanonicalReplaySource, instance common.Hash) (AvailabilityPage, error) {
 	head := v.Head()
 	page := AvailabilityPage{ViewHeight: head.H, ViewBlockID: head.BlockID, FirstReplay: v.FirstRecord()}
 	if q.ViewBlockID != (common.Hash{}) {
@@ -167,24 +167,19 @@ func (q AvailabilityRequest) page(v CanonicalReplaySource) (AvailabilityPage, er
 	if page.FirstReplay == 0 || q.Height < page.FirstReplay || q.Height > page.ViewHeight {
 		return page, nil
 	}
-	r, err := v.InstalledReplay(q.Height)
+	ref, raw, err := transportReplay(v, instance, q.Height)
 	if err != nil {
 		return AvailabilityPage{}, err
 	}
-	raw, err := protocol.MarshalSSZ(&r)
+	ref.RecordHash, err = protocol.ReplayRecordHash(q.Height, raw)
 	if err != nil {
 		return AvailabilityPage{}, err
 	}
-	hash, err := protocol.ReplayRecordHash(q.Height, raw)
-	if err != nil {
-		return AvailabilityPage{}, err
-	}
-	last, err := v.BlockIDAt(q.Height)
-	if err != nil {
-		return AvailabilityPage{}, err
-	}
-	page.Record = ReplayRecordRequest{Height: q.Height, Parent: r.Header.ParentID, BlockID: last, RecordHash: hash}
+	page.Record = ref
 	_, err = v.InstalledRecord(q.Height)
+	if err != nil && !errors.Is(err, storage.ErrSignedRecordUnavailable) {
+		return AvailabilityPage{}, err
+	}
 	page.HasRawSignatures = err == nil
 	return page, nil
 }
@@ -235,11 +230,7 @@ func (s *HistoryServer) replayObject(height uint64) (*HistoryObject, error) {
 	if s.cachedHistory != nil && s.cachedHistory.Manifest.Content.Kind == canonicalReplayType && s.cachedHeight == height {
 		return s.cachedHistory, nil
 	}
-	r, err := s.replayView().InstalledReplay(height)
-	if err != nil {
-		return nil, err
-	}
-	raw, err := protocol.MarshalSSZ(&r)
+	_, raw, err := transportReplay(s.replayView(), s.host.instance, height)
 	if err != nil {
 		return nil, err
 	}
@@ -280,16 +271,47 @@ func (h *Host) FetchReplayRecord(ctx context.Context, from peer.ID, q ReplayReco
 	if err := Decode(raw, &r); err != nil {
 		return nil, err
 	}
+	if err := q.checkEndpoints(h.instance, &r); err != nil {
+		return nil, err
+	}
+	return &r, nil
+}
+
+// A discovery or chunk request checks the content and its two local
+// locators. It must not cause a peer to open an entire proof interval.
+func transportReplay(v CanonicalReplaySource, instance common.Hash, height uint64) (ReplayRecordRequest, []byte, error) {
+	q := ReplayRecordRequest{Height: height}
+	if height == 0 {
+		return q, nil, ErrMissingHistory
+	}
+	r, err := v.InstalledReplay(height)
+	if err != nil {
+		return q, nil, err
+	}
+	if q.Parent, err = v.BlockIDAt(height - 1); err != nil {
+		return q, nil, err
+	}
+	if q.BlockID, err = v.BlockIDAt(height); err != nil {
+		return q, nil, err
+	}
+	if err := q.checkEndpoints(instance, &r); err != nil {
+		return q, nil, err
+	}
+	raw, err := protocol.MarshalSSZ(&r)
+	return q, raw, err
+}
+
+func (q ReplayRecordRequest) checkEndpoints(instance common.Hash, r *protocol.ReplayRecord) error {
 	root, err := protocol.HashTreeRoot(&r.Header)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	body, err := r.BodyRoot()
 	if err != nil {
-		return nil, err
+		return err
 	}
-	if r.Header.Height != q.Height || r.Header.NetworkInstanceID != h.instance || r.Header.ParentID != q.Parent || r.Header.BodyRoot != body || common.Hash(protocol.DeriveBlockID(protocol.HeaderRoot(root))) != q.BlockID {
-		return nil, ErrInvalidBundle
+	if r.Header.Height != q.Height || r.Header.NetworkInstanceID != instance || r.Header.ParentID != q.Parent || r.Header.BodyRoot != body || common.Hash(protocol.DeriveBlockID(protocol.HeaderRoot(root))) != q.BlockID {
+		return ErrInvalidBundle
 	}
-	return &r, nil
+	return nil
 }
