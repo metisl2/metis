@@ -1248,6 +1248,10 @@ fn expanded_batch_limit_across_segments() -> anyhow::Result<()> {
         |_, _| Ok(()),
     )
     .unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<BatchBudgetError>(),
+        Some(&BatchBudgetError::Expanded)
+    );
     assert_eq!(err.to_string(), "batch expanded byte budget exceeded (R)");
     Ok(())
 }

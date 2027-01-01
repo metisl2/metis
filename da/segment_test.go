@@ -51,15 +51,36 @@ func TestProvenReplayExpandedBudget(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, tc := range []struct{ heights, extra int }{{16, 0}, {16, 1}, {1025, 0}} {
+	source := loadSourceRecords(t)
+	update := source.Records[0].Plan
+	for _, tc := range []struct {
+		heights, extra int
+		plan           common.Hash
+	}{
+		{16, 0, common.Hash{}}, {16, 1, common.Hash{}}, {1025, 0, common.Hash{}},
+		{16, 0, update}, {16, 1, update},
+	} {
 		heights, extra := tc.heights, tc.extra
+		name := fmt.Sprintf("%d-heights-%d-bytes", heights, MaxBatchBytes+extra)
 		padding := MaxBatchBytes - emptyCarrierOverhead - heights*(segmentRecordExtentBytes+base)
-		t.Run(fmt.Sprintf("%d-heights-%d-bytes", heights, MaxBatchBytes+extra), func(t *testing.T) {
+		var anchor []byte
+		if tc.plan == update {
+			// Every CL-only retry pays for the same preimage. Derive the
+			// payload room independently of the producer's size calculation.
+			name += "-UPDATE"
+			padding -= heights * genesis.AnchorSSZBytes
+			anchor, err = source.anchor(update)
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		t.Run(name, func(t *testing.T) {
 			var batch batchStream
 			var wires [][]byte
 			for i := range heights {
 				record := template
 				record.Open.ProtocolVersion = 1
+				record.Open.PublicationPlan = tc.plan
 				record.Open.Parent = batch.previous.parent
 				start := record.Open.Parent.Time + 1
 				record.Open.OpenTime, record.Open.ExecutionTime, record.Header.ExecutionTime = start, start, start
@@ -81,7 +102,7 @@ func TestProvenReplayExpandedBudget(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				value, err := batch.admit(record.Header.Height, raw, v1Schedule, false, nil, nil)
+				value, err := batch.admit(record.Header.Height, raw, v1Schedule, false, nil, source.anchor)
 				admitted := value != nil
 				if err != nil || admitted != (i < heights-1 || extra == 0) {
 					t.Fatalf("collector admission at height %d: %t, %v", i+1, admitted, err)
@@ -97,7 +118,7 @@ func TestProvenReplayExpandedBudget(t *testing.T) {
 							t.Fatal(err)
 						}
 					}
-					if err := batch.segment.append(appendCompact(nil, &inputs, 0), nil, true); err != nil {
+					if err := batch.segment.append(appendCompact(nil, &inputs, 0), anchor, true); err != nil {
 						t.Fatal(err)
 					}
 				} else if _, err := batch.commit(value, true); err != nil {
@@ -114,7 +135,7 @@ func TestProvenReplayExpandedBudget(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if heights == 16 {
+			if heights == 16 && anchor == nil {
 				name := []string{"expanded-limit.bin", "expanded-overflow.bin"}[extra]
 				checkSegmentVector(t, name, frame)
 			}
@@ -138,10 +159,10 @@ func TestProvenReplayExpandedBudget(t *testing.T) {
 				if err != nil || len(got) != heights || got[heights-1].Header.Height != uint64(heights) {
 					t.Fatalf("exact expanded budget: %v", err)
 				}
-			} else if err == nil || err.Error() != "batch expanded byte budget exceeded" {
-				t.Fatalf("one byte over expanded budget: %v", err)
+			} else if got != nil || err == nil || err.Error() != "batch expanded byte budget exceeded" {
+				t.Fatalf("one byte over expanded budget returned %d records: %v", len(got), err)
 			} else {
-				checkOverflowSplit(t, wires)
+				checkOverflowSplit(t, wires, anchor)
 			}
 			if heights > 1024 {
 				// A complete settlement can exceed the standalone signature
@@ -162,7 +183,7 @@ func TestProvenReplayExpandedBudget(t *testing.T) {
 }
 
 // The first Record that exceeds the expanded budget must start the next Batch.
-func checkOverflowSplit(t *testing.T, records [][]byte) {
+func checkOverflowSplit(t *testing.T, records [][]byte, anchor []byte) {
 	t.Helper()
 	a, err := OpenArchive(t.TempDir(), false)
 	if err != nil {
@@ -195,7 +216,10 @@ func checkOverflowSplit(t *testing.T, records [][]byte) {
 		record.SignerKeys = normal.SignerKeys
 		record.Winner.Bid.SequencerKeyID = record.SignerKeys[0].ID(network)
 		record.Open.ValidatorKeyID = record.SignerKeys[1].ID(network)
-		record.Open.Parent, record.Open.PublicationPlan = next, genesisPublished
+		record.Open.Parent = next
+		if anchor == nil {
+			record.Open.PublicationPlan = genesisPublished
+		}
 		record.Header.ParentID, record.Header.ConsensusRoot = next.BlockID, root
 		next.BlockID = testda.RecommitRecord(t, record)
 		next.Time, next.H = record.Header.Time, record.Header.Height
@@ -205,7 +229,9 @@ func checkOverflowSplit(t *testing.T, records [][]byte) {
 		}
 	}
 	policy := CollectionPolicy{Through: 16, MaxWait: time.Minute, Compress: true,
-		Opening: func(context.Context, protocol.Head) (genesis.PublishedOpening, error) { return opening, nil }}
+		Opening: func(context.Context, protocol.Head) (genesis.PublishedOpening, error) { return opening, nil },
+		Anchor:  func(context.Context, uint64, common.Hash) ([]byte, error) { return anchor, nil },
+	}
 	for _, span := range [][2]uint64{{1, 15}, {16, 16}} {
 		p, err := a.Collect(t.Context(), parent, SettlementTarget{}, v1Schedule, policy, load)
 		if err != nil || p.Manifest.StartHeight != span[0] || p.Manifest.EndHeight != span[1] || p.Manifest.ParentBlockID != parent.BlockID {

@@ -87,17 +87,33 @@ verify_da(){
   cargo run --quiet --locked -p metis-da-blob --bin verify-da -- "$1" "$run/both.blobs"
 }
 verify_da "$run/both.json" > "$run/verified.json"
-for change in 'del(.PublishedOpenings)' '.PublishedOpenings |= .[:1]' \
-  '.PublishedOpenings += [.PublishedOpenings[1]]' '.PublishedOpenings[1] = .PublishedOpenings[0]' \
-  '.PublishedOpenings |= reverse' '.Prepared[1].Parent.ConsensusRoot = .Parent.ConsensusRoot' \
-  '.Post.BlockID = .Parent.BlockID'; do
+reject_da(){
+  local change=$1 reason=$2 batch=${3:-}
   jq "$change" "$run/both.json" > "$run/altered.json"
   if verify_da "$run/altered.json" 2>"$run/rejected.txt"; then
     echo "verify-da accepted $change" >&2
     exit 1
   fi
-  rg -q 'missing field .PublishedOpenings|unexpected range, endpoint|DA verification failed' "$run/rejected.txt"
-done
+  if ! rg -Fq "$reason" "$run/rejected.txt" ||
+     { [[ -n "$batch" ]] && ! rg -Fqx "Error: DA verification failed for $batch" "$run/rejected.txt"; }; then
+    echo "Unexpected rejection for $change, wanted $reason ${batch:+in $batch}" >&2
+    cat "$run/rejected.txt" >&2
+    exit 1
+  fi
+}
+first=$(jq -er '.Prepared[0].ID' "$run/both.json")
+second=$(jq -er '.Prepared[1].ID' "$run/both.json")
+range_error='unexpected range, endpoint, version or commitment'
+reject_da 'del(.PublishedOpenings)' 'missing field `PublishedOpenings`'
+reject_da '.PublishedOpenings |= .[:1]' "$range_error"
+reject_da '.PublishedOpenings += [.PublishedOpenings[1]]' "$range_error"
+reject_da '.PublishedOpenings[1] = .PublishedOpenings[0]' 'invalid Published proof' "$second"
+# With A as the entering root, H1 appears to inherit. Preflight reads
+# the first Anchor as H2. Replace only the proof to reach the first SMT check.
+reject_da '.PublishedOpenings |= reverse' 'unknown compact tag' "$first"
+reject_da '.PublishedOpenings[0].Proof = .PublishedOpenings[1].Proof' 'invalid Published proof' "$first"
+reject_da '.Prepared[1].Parent.ConsensusRoot = .Parent.ConsensusRoot' 'Batch endpoint differs from replay' "$first"
+reject_da '.Post.BlockID = .Parent.BlockID' 'Batch endpoint differs from replay' "$second"
 bash tools/nextest.sh run --locked -p metis-execution-stf --test normal --run-ignored=only --no-tests=fail -- --exact exported_snapshot_batches
 export METIS_MIXED_HISTORY="$run"
 bash tools/nextest.sh run --locked -p metis-protocol --test consensus --run-ignored=only --no-tests=fail -- --exact finalized_snapshot_interval
