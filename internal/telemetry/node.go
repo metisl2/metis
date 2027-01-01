@@ -46,7 +46,7 @@ type Node struct {
 	PendingPenalty, LastEligible, HubQueued, HubExported, PendingKeys, EarliestKeyExpiry       *prometheus.GaugeVec
 	ValidatorSeconds                                                                           *prometheus.GaugeVec
 	validatorSince                                                                             uint64
-	Installed, Publications, Failures                                                          *prometheus.CounterVec
+	Installed, Publications, Failures, HistoryFailures                                         *prometheus.CounterVec
 	Signed, Delivery, Deadlines, Recovery                                                      *prometheus.CounterVec
 	StatusTriggers, HeadEncodings, RoutePreparations, Reservations, Fallbacks, Payload, Gossip *prometheus.CounterVec
 	BidSpent, WinningBids                                                                      *prometheus.CounterVec
@@ -220,6 +220,7 @@ func (n *Node) register(role string) {
 	n.ValidatorSeconds = gauge("validator_production_seconds", "Signed elapsed time of the current consecutive Validator run observed by this process.")
 	n.Installed = counter("blocks_installed_total", "New heights installed by this process.", "kind")
 	n.Publications = counter("l1_publications_total", "Installed CL publications on execution advances.", "mode")
+	n.HistoryFailures = counter("history_authentication_failures_total", "Failed authentication of installed historical records.", "result")
 	n.Failures = counter("sync_failures_total", "Failed attempts to synchronize from a source.", "reason")
 	n.Signed = counter("results_signed_total", "Fresh result signatures durably recorded.", "kind")
 	n.Delivery = counter("auction_delivery_events_total", "Local Reveal delivery milestones.", "event")

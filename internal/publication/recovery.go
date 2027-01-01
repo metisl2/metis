@@ -164,6 +164,29 @@ func (e *Evidence) CheckPolicy(id common.Hash) error {
 	return e.policy.Check(v.accepted.H)
 }
 
+// RequireSigner records the signer policy required by an already verified
+// retirement interval. It confers no authority. Check reopens live approvals.
+func (p *ReplayPolicy) RequireSigner(image *genesis.Image, opening *NativeOpening, f protocol.FinalizedRange, first da.BatchManifest) error {
+	if opening == nil {
+		return errors.New("missing retirement opening")
+	}
+	if p.programs == nil {
+		route, err := approveRoute(opening.Route, image)
+		if err != nil {
+			return err
+		}
+		p.route, p.programs = route, make(map[historyProgram]firstUse)
+	}
+	if p.route.Identity != opening.Route {
+		return errors.New("retirement prefix changes settlement deployment")
+	}
+	program := programAt(image, f.ProofConfigHash, first)
+	if prior, ok := p.programs[program]; !ok || prior.height > f.Head.H {
+		p.programs[program] = firstUse{f.Head.H, signer}
+	}
+	return nil
+}
+
 // Check re-reads release decisions through an authenticated interval end.
 func (p ReplayPolicy) Check(through uint64) error {
 	if len(p.programs) == 0 {
@@ -175,7 +198,7 @@ func (p ReplayPolicy) Check(through uint64) error {
 	}
 	for program, first := range p.programs {
 		if first.height <= through && program.policy(approve) != first.policy {
-			return fmt.Errorf("historical recovery approval changed at H%d", first.height)
+			return fmt.Errorf("historical recovery approval changed at H%d: %w", first.height, ErrSignatureAuthPending)
 		}
 	}
 	return nil

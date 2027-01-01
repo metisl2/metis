@@ -94,6 +94,7 @@ func (n *History) CheckSignatureRelease(ctx context.Context, start, end uint64, 
 	if err != nil || n.halted || start == 0 || start > end || end > p.Through || p.Through > n.head.H {
 		return errors.Join(err, errors.New("prepared range outside signature retirement"))
 	}
+	n = n.WithContext(ctx)
 	for h := end; ; {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -102,20 +103,90 @@ func (n *History) CheckSignatureRelease(ctx context.Context, start, end uint64, 
 		if err != nil {
 			return err
 		}
-		f, err := n.releaseCertificate(id)
+		r, err := n.releaseRange(h, id)
 		if err != nil {
 			return err
 		}
-		first, last := f.Manifests.First().StartHeight, f.Record.Head.H
-		if f.Route != instance || first > h || last < h || last > p.Through || (h != end && last != h) ||
+		first, last := r.start, r.end
+		if r.certificate.Route != instance || first > h || last < h || last > p.Through || (h != end && last != h) ||
 			(last == p.Through && id != p.AcceptedID) {
 			return errors.New("inconsistent signature retirement interval")
+		}
+		if err := n.checkReleaseBindings(r, true); err != nil {
+			return err
 		}
 		if first <= start {
 			return nil
 		}
 		h = first - 1
 	}
+}
+
+// A signer-approved certificate must authenticate every ordered Batch,
+// including the part outside any particular Prepared partition.
+func (n *History) releaseRange(h uint64, id common.Hash) (retainedRange, error) {
+	w := n.working(nil, new(replayCursor))
+	if err := w.checkRetainedRange(h, id, true, reconcileSigner); err != nil {
+		return retainedRange{}, err
+	}
+	return w.finalityRange, nil
+}
+
+func (n *History) checkReleaseBindings(r retainedRange, retired bool) error {
+	for h := r.start; ; h++ {
+		if err := n.context().Err(); err != nil {
+			return err
+		}
+		if _, _, err := n.releaseReplay(h, r.id, retired); err != nil {
+			return err
+		}
+		if h == r.end {
+			return nil
+		}
+	}
+}
+
+// Before CL release only a native row may still lack its final binding.
+// Never replace a contradictory reference with a freshly computed digest.
+func (n *History) releaseReplay(h uint64, id common.Hash, retired bool) ([]byte, common.Hash, error) {
+	encoded, err := storage.ReadRequired(n.cl, storage.ReplayKey(h))
+	if err != nil {
+		return nil, common.Hash{}, err
+	}
+	digest, err := protocol.ReplayRecordHash(h, encoded)
+	if err != nil {
+		return nil, digest, err
+	}
+	final := storage.FinalizedReplayKey(h)
+	if ok, err := n.cl.Has(final); err != nil {
+		return nil, digest, err
+	} else if ok {
+		accepted, hash, err := storage.ReadRangeReference(n.cl, final)
+		if err != nil || accepted != id || hash != digest {
+			return nil, digest, errors.Join(err, errors.New("conflicting finalized replay binding"))
+		}
+	} else if signed, err := n.cl.Has(storage.SignatureSidecarKey(h)); err != nil || !signed || retired {
+		return nil, digest, errors.Join(err, errors.New("missing finalized replay binding"))
+	}
+	proof := storage.SignatureReplayKey(h)
+	if ok, err := n.cl.Has(proof); err != nil {
+		return nil, digest, err
+	} else if ok {
+		_, hash, err := storage.ReadRangeReference(n.cl, proof)
+		if err != nil || hash != digest {
+			return nil, digest, errors.Join(err, errors.New("conflicting signature proof binding"))
+		}
+	}
+	offline := storage.AuthenticatedReplayKey(h)
+	if ok, err := n.cl.Has(offline); err != nil {
+		return nil, digest, err
+	} else if ok {
+		ref, err := n.cl.Get(offline)
+		if err != nil || !bytes.Equal(ref, digest[:]) {
+			return nil, digest, errors.Join(err, errors.New("conflicting offline replay binding"))
+		}
+	}
+	return encoded, digest, nil
 }
 
 func (n *History) releaseCertificate(id common.Hash) (finalizedRangeEvidence, error) {

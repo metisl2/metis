@@ -57,19 +57,56 @@ func (n *workingState) verifyAcceptedReplay(ctx context.Context, r *protocol.Rep
 // storedReplay authenticates a retained unsigned row independently of state
 // execution. The nil result selects the original signed record.
 func (n *workingState) storedReplay(height uint64) ([]byte, error) {
+	return n.replayFor(height, observeHistory)
+}
+
+func (n *workingState) replayFor(height uint64, use replayUse) ([]byte, error) {
 	offline, err := n.cl.Has(storage.AuthenticatedReplayKey(height))
 	if err != nil {
 		return nil, err
 	}
-	var approved []byte
-	if offline && (n.restoring == nil || n.restoring.at(height).unsigned) {
-		approved, err = n.cl.Get(storage.AuthenticatedReplayKey(height))
-		if err != nil || len(approved) != common.HashLength {
-			return nil, errors.Join(err, errors.New("invalid Accepted replay identity"))
+	if !offline {
+		return n.retainedReplay(height, use, nil)
+	}
+	digest, err := n.cl.Get(storage.AuthenticatedReplayKey(height))
+	if err != nil || len(digest) != common.HashLength {
+		return nil, errors.Join(err, errors.New("invalid Accepted replay identity"))
+	}
+	scope := n.restoring
+	if scope == nil && n.history != nil {
+		scope = &n.history.recovery
+	}
+	if scope == nil {
+		return nil, errors.New("missing finalized publication")
+	}
+	r := scope.at(height)
+	approved := r.unsigned && (use != reconcileSigner || r.signing)
+	if r.id != (common.Hash{}) {
+		if err = n.history.authenticateRecovery(n.ctx, r); err != nil {
+			return nil, err
+		}
+		if approved {
+			if err := scope.policy.Check(r.end); err != nil {
+				if !replayApprovalMissing(err) {
+					return nil, err
+				}
+				approved = false
+			}
 		}
 	}
-	raw, err := n.retainedReplay(height, observeHistory, approved)
-	if err == nil && raw == nil && offline {
+	if approved {
+		return n.retainedReplay(height, use, digest)
+	}
+	// A revoked program cannot authorize a row. Its binding remains
+	// mandatory when another source supplies authority.
+	if _, err = n.boundReplay(height, digest); err != nil {
+		return nil, err
+	}
+	raw, err := n.retainedReplay(height, use, nil)
+	if err == nil && raw == nil {
+		if r.unsigned && use == reconcileSigner && !r.signing {
+			return nil, errObserverOnly
+		}
 		return nil, errors.New("missing approved finalized publication for unsigned replay")
 	}
 	return raw, err
@@ -193,10 +230,11 @@ func (n *workingState) verifyStoredTransition(ctx context.Context, height uint64
 }
 
 type retainedRange struct {
-	id         common.Hash
-	start, end uint64
-	signing    bool
-	denied     error
+	certificate *finalizedRangeEvidence
+	id          common.Hash
+	start, end  uint64
+	signing     bool
+	denied      error
 }
 
 // Reconciliation can require both ranges at each height. Keep each verified
@@ -210,8 +248,10 @@ func (c *replayCursor) rangeCache(finalized bool) *retainedRange {
 
 func (n *workingState) checkRetainedRange(height uint64, id common.Hash, finalized bool, use replayUse) error {
 	r := n.rangeCache(finalized)
-	if r.id != id || r.start == 0 {
-		opened, err := n.openRetainedRange(id, finalized)
+	// The installer seeds a private cursor only after authenticating every
+	// staged row. Its endpoint may be above the visible common head.
+	if r.id != id || r.start == 0 || use == reconcileSigner {
+		opened, err := n.verifiedRange(id, finalized)
 		if err != nil {
 			return err
 		}
@@ -229,9 +269,45 @@ func (n *workingState) checkRetainedRange(height uint64, id common.Hash, finaliz
 	return nil
 }
 
+func (n *workingState) verifiedRange(id common.Hash, finalized bool) (retainedRange, error) {
+	if n.history == nil || n.history.authentication == nil {
+		return n.openRetainedRange(id, finalized)
+	}
+	key := evidenceKey{signatureEvidence, id}
+	if finalized {
+		key.kind = certificateEvidence
+	}
+	r, err := n.history.authentication.verify(n.ctx, key, func() (retainedRange, error) {
+		opened, err := n.openRetainedRange(id, finalized)
+		// Approval is mutable even when the interval is immutable.
+		opened.signing, opened.denied = false, nil
+		return opened, err
+	})
+	if err != nil {
+		return retainedRange{}, err
+	}
+	if r.end > n.history.head.H {
+		return retainedRange{}, errors.New("evidence beyond pinned history")
+	}
+	if finalized {
+		f := r.certificate
+		if n.history.coordinator.VerifyFinality != nil {
+			// An injected verifier owns its own mutable release policy.
+			cert, err := readFinalizedCertificate(n.cl, n.image.NetworkInstanceID(), id)
+			if err != nil {
+				return retainedRange{}, err
+			}
+			r.signing, r.denied = n.history.coordinator.verifyFinality(n.image, &cert)
+		} else {
+			r.signing, r.denied = f.Opening.CheckReplayPolicy(n.image, f.Record, f.Manifests.First())
+		}
+	}
+	return r, nil
+}
+
 func (v *History) verifyInstalledFinality(f *finalizedRangeEvidence) (bool, error) {
 	anchor := protocol.StateAnchor{BlockAnchor: f.Record.Head, Outbox: *f.Record.Outbox}
-	if _, match, err := v.MatchAnchor(anchor); err != nil || match != AnchorMatched {
+	if err := v.matchOpening(anchor); err != nil {
 		return false, errors.Join(err, errors.New("retained finalized endpoint differs from installed history"))
 	}
 	return v.coordinator.verifyFinality(v.image, f)
@@ -255,6 +331,10 @@ func (n *workingState) openRetainedRange(id common.Hash, finalized bool) (retain
 			// The opening was authenticated before checking the program.
 			// Still verify the complete journal and its range before fallback.
 			r.denied = err
+		}
+		r.certificate = &finalizedRangeEvidence{Route: f.Route, Record: f.Record, Manifests: da.SettledManifests{f.Manifests.First()}}
+		if f.Opening != nil {
+			r.certificate.Opening = &publication.NativeOpening{Route: f.Opening.Route}
 		}
 		j, err = f.journal(n.image.Schedule)
 	} else {
@@ -296,6 +376,9 @@ func (n *workingState) checkReplayBindings(j protocol.SignaturePublicValues, f *
 	}
 	load := func(h uint64) (protocol.ReplayRecord, error) {
 		var r protocol.ReplayRecord
+		if n.ctx != nil && n.ctx.Err() != nil {
+			return r, n.ctx.Err()
+		}
 		var raw []byte
 		var err error
 		if pending != nil && h > pending.Parent.H && h <= pending.StagedThrough {

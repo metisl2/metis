@@ -13,6 +13,8 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
 
+	"github.com/metisl2/metis/consensus"
+	"github.com/metisl2/metis/internal/publication"
 	"github.com/metisl2/metis/protocol"
 )
 
@@ -20,6 +22,9 @@ type settlementBackend struct {
 	current    *atomic.Pointer[settlementObservation]
 	check      *atomic.Pointer[SettlementCheck]
 	onConflict func([]byte) error
+	// During publication a disputed historical block may need an expensive
+	// independent proof before the coordinator can persist a conflict.
+	disputedHead func(uint64) (protocol.Head, error)
 }
 
 // Pebble records the cumulative logical WAL input for each open store.
@@ -193,6 +198,9 @@ func (h *History) recordSettlementCheck(facts protocol.SettlementFacts, err erro
 func (n *Node) PublishSettlement(view protocol.SettlementFacts) (err error) {
 	n.runtime.coordinator.Lock()
 	defer n.runtime.coordinator.Unlock()
+	if n.halted {
+		return consensus.ErrSafetyHalt
+	}
 	history := *n.runtime.published.Load()
 	// State rotation adds a durable AcceptedID. Revalidate the whole set
 	// against that checkpoint before reusing any local matches.
@@ -219,7 +227,7 @@ func (n *Node) PublishSettlement(view protocol.SettlementFacts) (err error) {
 		if h.H == 0 || !history.hasConsensusHeight(h.H) {
 			return errors.New("DA endpoint outside installed history")
 		}
-		got, err := history.Records().InstalledHeadAt(h.H)
+		got, err := n.confirmPublishedHead(&history, h.H)
 		if err != nil || got != *h {
 			return errors.Join(err, errors.New("DA endpoint differs from installed history"))
 		}
@@ -289,12 +297,9 @@ func (n *History) projectSettlement(view protocol.SettlementFacts, index *settle
 	if out.Safe == nil {
 		out.SafeID = common.Hash{}
 	}
-	out.Finalized, err = n.projectAccepted(view.Finalized, nil)
+	out.Finalized, err = n.projectFinalized(view, view.Finalized, nil)
 	if err != nil {
 		return empty, err
-	}
-	if view.Finalized != nil && n.hasConsensusHeight(view.Finalized.H) && out.Finalized == nil {
-		return empty, n.haltOnSettlementConflict(view)
 	}
 	// Apply the snapshot floor to the original observation. A newer record
 	// rejected by local history must remain absent on the diagnostic RPC.
@@ -337,45 +342,159 @@ const (
 	AnchorMatched
 )
 
-// MatchAnchor returns the complete installed head only on a match. A storage
-// failure within coverage is distinct from a height outside this pinned view.
-func (n *History) MatchAnchor(a protocol.StateAnchor) (protocol.Head, AnchorMatch, error) {
+// matchEndpoint opens a candidate against an independent L1 fact. Outbox
+// is optional for the bare tip when the complete record has already matched.
+// A mismatch alone says nothing about which history is authoritative.
+func (n *History) matchEndpoint(a protocol.BlockAnchor, expected *protocol.OutboxCheckpoint) (protocol.Head, AnchorMatch, error) {
 	if !n.hasConsensusHeight(a.H) {
 		return protocol.Head{}, AnchorUnavailable, nil
 	}
-	h, err := n.Records().InstalledHeadAt(a.H)
-	if err != nil {
-		return protocol.Head{}, AnchorUnavailable, err
+	var h protocol.Head
+	if n.base != nil && n.base.Head.H == a.H {
+		h = n.base.Head
+	} else {
+		var err error
+		h, err = n.rawRecords().InstalledHeadAt(a.H)
+		if err != nil {
+			return protocol.Head{}, AnchorUnavailable, err
+		}
 	}
-	if a.BlockAnchor != h.BlockAnchor() {
-		return protocol.Head{}, AnchorMismatch, nil
+	if a != h.BlockAnchor() {
+		return h, AnchorMismatch, nil
 	}
-	box, err := n.InstalledOutbox(h)
-	if err != nil {
-		return protocol.Head{}, AnchorUnavailable, err
-	}
-	if box != a.Outbox {
-		return protocol.Head{}, AnchorMismatch, nil
+	if expected != nil {
+		box, err := n.InstalledOutbox(h)
+		if err != nil {
+			return protocol.Head{}, AnchorUnavailable, err
+		}
+		if box != *expected {
+			return h, AnchorMismatch, nil
+		}
 	}
 	return h, AnchorMatched, nil
 }
 
+// An opening cannot use the replay range it is about to authenticate as
+// evidence for its own endpoint. Reject discrepancies without inferring a fork.
+func (n *History) matchOpening(a protocol.StateAnchor) error {
+	if _, match, err := n.matchEndpoint(a.BlockAnchor, &a.Outbox); err != nil || match != AnchorMatched {
+		return errors.Join(err, errors.New("opening differs from installed endpoint"))
+	}
+	return nil
+}
+
+// knownEndpoint resolves a retained head without authorizing its replay.
+// Only exact independently authenticated endpoints qualify. A later Accepted
+// record and a locator inside a proof range cannot authenticate this height.
+func (n *History) knownEndpoint(h uint64) (protocol.Head, bool, error) {
+	if !n.hasConsensusHeight(h) {
+		return protocol.Head{}, false, nil
+	}
+	for _, base := range []*installedBase{n.base, n.historyBase} {
+		if base != nil && h == base.Head.H {
+			return base.Head, true, nil
+		}
+	}
+	if h == n.head.H || h == 0 {
+		head, err := n.rawRecords().InstalledHeadAt(h)
+		return head, err == nil, err
+	}
+	match := func(a protocol.BlockAnchor, expected *protocol.OutboxCheckpoint) (protocol.Head, bool, error) {
+		head, result, err := n.matchEndpoint(a, expected)
+		return head, result == AnchorMatched, err
+	}
+	if r := n.recovery.at(h); r.end == h {
+		return match(r.anchor.BlockAnchor, &r.anchor.Outbox)
+	}
+	instance := n.recovery.route.Instance
+	if n.base != nil {
+		instance = n.base.Trust.Route.Instance
+	}
+	if n.settlement.current != nil {
+		if o := n.settlement.current.Load(); o != nil {
+			if r := o.endpoints[h]; r != nil {
+				return match(r.Head, r.Outbox)
+			}
+			if tip := o.facts.Finalized; tip != nil && tip.H == h {
+				return match(*tip, nil)
+			}
+			instance = o.facts.Instance
+		}
+	}
+	if instance == (common.Hash{}) {
+		return protocol.Head{}, false, nil
+	}
+	id, err := n.endpointID(finalizedEndpointKey(h))
+	if err != nil || id == (common.Hash{}) {
+		return protocol.Head{}, false, err
+	}
+	cert, err := n.certificateIdentity(instance, h, id)
+	if err != nil {
+		return protocol.Head{}, false, err
+	}
+	return match(cert.Record.Head, cert.Record.Outbox)
+}
+
+// MatchAnchor returns the complete installed head only on a match. A storage
+// failure within coverage is distinct from a height outside this pinned view.
+// Before reporting a conflict, authenticate the disagreeing local branch.
+func (n *History) MatchAnchor(a protocol.StateAnchor) (protocol.Head, AnchorMatch, error) {
+	h, match, err := n.matchEndpoint(a.BlockAnchor, &a.Outbox)
+	if match == AnchorMismatch {
+		if err := n.authenticateMismatch(h, a.BlockID); err != nil {
+			return protocol.Head{}, AnchorUnavailable, err
+		}
+		return protocol.Head{}, match, nil
+	}
+	return h, match, err
+}
+
+func (n *History) authenticateMismatch(local protocol.Head, incoming common.Hash) error {
+	// A matching BlockID already authenticates the installed header, its
+	// execution hash and the request root used to open the Outbox.
+	if local.BlockID == incoming || !n.deferHistory() || local.H >= n.base.Head.H {
+		return nil
+	}
+	read := n.settlement.disputedHead
+	if read == nil {
+		read = n.Records().InstalledHeadAt
+	}
+	h, err := read(local.H)
+	if err != nil || h != local {
+		return errors.Join(err, errors.New("unconfirmed historical endpoint mismatch"))
+	}
+	return nil
+}
+
 func (n *History) projectAccepted(a *protocol.BlockAnchor, expected *protocol.OutboxCheckpoint) (*protocol.Head, error) {
-	if a == nil || !n.hasConsensusHeight(a.H) {
+	if a == nil {
 		return nil, nil
 	}
-	if expected != nil {
-		h, match, err := n.MatchAnchor(protocol.StateAnchor{BlockAnchor: *a, Outbox: *expected})
-		if match != AnchorMatched {
-			return nil, err
-		}
-		return &h, nil
-	}
-	h, err := n.Records().InstalledHeadAt(a.H)
-	if err != nil || h.BlockAnchor() != *a {
+	h, match, err := n.matchEndpoint(*a, expected)
+	if match != AnchorMatched {
 		return nil, err
 	}
 	return &h, nil
+}
+
+// Safe and canonical observations may be withdrawn on a mismatch. Only a
+// finalized claim requires authenticating the other side before halting.
+func (n *History) projectFinalized(view protocol.SettlementFacts, a *protocol.BlockAnchor, expected *protocol.OutboxCheckpoint) (*protocol.Head, error) {
+	if a == nil {
+		return nil, nil
+	}
+	h, match, err := n.matchEndpoint(*a, expected)
+	switch match {
+	case AnchorMatched:
+		return &h, nil
+	case AnchorMismatch:
+		if err := n.authenticateMismatch(h, a.BlockID); err != nil {
+			return nil, err
+		}
+		return nil, n.haltOnSettlementConflict(view)
+	default:
+		return nil, err
+	}
 }
 
 func (n *History) checkFinalizedRecords(view protocol.SettlementFacts, index *settlementObservation, reused []*finalizedMatch) error {
@@ -402,12 +521,9 @@ func (n *History) checkFinalizedRecords(view protocol.SettlementFacts, index *se
 			index.matched = append(index.matched, reused[i])
 			continue
 		}
-		h, err := n.projectAccepted(&r.Head, r.Outbox)
+		h, err := n.projectFinalized(view, &r.Head, r.Outbox)
 		if err != nil {
 			return err
-		}
-		if h == nil {
-			return n.haltOnSettlementConflict(view)
 		}
 		if index == nil || r.ID == (common.Hash{}) {
 			continue
@@ -525,6 +641,11 @@ func (n *History) certificateIdentity(instance common.Hash, h uint64, id common.
 		_, err = f.Opening.CheckRecord(n.image, instance, f.Record)
 	} else {
 		_, err = n.coordinator.verifyFinality(n.image, &f)
+		// Like NativeOpening.VerifyReplay, the injected verifier may deny
+		// replay after establishing the L1 fact.
+		if errors.Is(err, publication.ErrSignatureAuthPending) {
+			err = nil
+		}
 	}
 	if err != nil {
 		return nil, err
@@ -666,11 +787,38 @@ func (n *History) daHead(view protocol.SettlementView) *protocol.Head {
 	return best
 }
 
+// Only a pre-rotation endpoint can require opening a full proof. Read the
+// shared CL/EL history without touching retired state, then recheck that
+// installation, evidence and the published view are still the same.
+func (n *Node) confirmPublishedHead(h *History, height uint64) (protocol.Head, error) {
+	if !h.deferHistory() || height >= h.base.Head.H {
+		return h.Records().InstalledHeadAt(height)
+	}
+	pinned, writes := n.runtime.published.Load(), n.runtime.historyWrites()
+	n.runtime.coordinator.Unlock()
+	head, err := h.Records().InstalledHeadAt(height)
+	n.runtime.coordinator.Lock()
+	if n.halted {
+		return protocol.Head{}, consensus.ErrSafetyHalt
+	}
+	if pinned != n.runtime.published.Load() || writes != n.runtime.historyWrites() {
+		return protocol.Head{}, errors.New("installation changed while confirming historical endpoint")
+	}
+	return head, err
+}
+
 // The caller already serializes installation and conflict handling.
 func (n *Node) projectUnderCoordinator(h History, v protocol.SettlementFacts, index *settlementObservation, reused []*finalizedMatch) (protocol.SettlementView, error) {
 	backend := *h.installedBackend
 	backend.settlement.onConflict = n.haltOnConflict
 	h.installedBackend = &backend
+	if index.endpoints == nil {
+		// Only initial publication can dispute an old endpoint. Installation
+		// projects the newly executed suffix under its existing critical section.
+		backend.settlement.disputedHead = func(height uint64) (protocol.Head, error) {
+			return n.confirmPublishedHead(&h, height)
+		}
+	}
 	return h.projectSettlement(v, index, reused)
 }
 

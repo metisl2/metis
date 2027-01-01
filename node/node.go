@@ -50,27 +50,31 @@ type installedState struct {
 }
 
 type installedBackend struct {
-	coordinator  *Coordinator
-	collection   *l1source.Archive
-	image        *genesis.Image
-	config       *params.ChainConfig
-	cl           *pebble.Database
-	el           ethdb.Database
-	trie         *triedb.Database
-	stateDB      ethdb.Database
-	code         *elstate.CodeDB
-	db           elstate.Database
-	base         *installedBase
-	historyBase  *installedBase
-	stateDir     string
-	outboxDomain common.Hash
-	settlement   settlementBackend
-	recovery     recoveredPrefix // Set only on open or in a private offline generation.
+	authentication *historyCache
+	offline        bool
+	metrics        *telemetry.Node
+	coordinator    *Coordinator
+	collection     *l1source.Archive
+	image          *genesis.Image
+	config         *params.ChainConfig
+	cl             *pebble.Database
+	el             ethdb.Database
+	trie           *triedb.Database
+	stateDB        ethdb.Database
+	code           *elstate.CodeDB
+	db             elstate.Database
+	base           *installedBase
+	historyBase    *installedBase
+	stateDir       string
+	outboxDomain   common.Hash
+	settlement     settlementBackend
+	recovery       recoveredPrefix // Set only on open or in a private offline generation.
 }
 
 // History binds one published state to the node's history backend.
 type History struct {
-	da daProjection
+	readContext context.Context
+	da          daProjection
 	installedState
 	*installedBackend
 	logIndex         *filtermaps.FilterMaps
@@ -84,18 +88,18 @@ type History struct {
 type installedView = History
 
 type nodeRuntime struct {
-	retiredVerifiedThrough uint64 // Coordinator-owned, reset on every open.
-	historyWrites          func() historyWrites
-	matchedAt              historyWrites // protected by the coordinator
-	metrics                *telemetry.Node
-	keyReveals             map[protocol.KeyRevealCommitment]QueuedKeyReveal // protected by coordinator
-	keyRevealCounts        map[uint64]int
-	preferredKeyReveals    map[uint64]protocol.KeyRevealCommitment
-	keyRevealsPrunedAt     uint64
-	coordinator            *Coordinator
-	published              atomic.Pointer[History]
-	logIndex               atomic.Pointer[filtermaps.FilterMaps]
-	logDisabled            atomic.Bool
+	retiredPrefix       retiredPrefix // Coordinator-owned, reset on every open.
+	historyWrites       func() historyWrites
+	matchedAt           historyWrites // protected by the coordinator
+	metrics             *telemetry.Node
+	keyReveals          map[protocol.KeyRevealCommitment]QueuedKeyReveal // protected by coordinator
+	keyRevealCounts     map[uint64]int
+	preferredKeyReveals map[uint64]protocol.KeyRevealCommitment
+	keyRevealsPrunedAt  uint64
+	coordinator         *Coordinator
+	published           atomic.Pointer[History]
+	logIndex            atomic.Pointer[filtermaps.FilterMaps]
+	logDisabled         atomic.Bool
 }
 
 // replayCursor advances with the parent. Source observations are local to a
@@ -112,6 +116,8 @@ type replayCursor struct {
 // compact history or prepare a state rotation. The archive check can still
 // retain evidence of an authenticated conflict.
 type workingState struct {
+	ctx                     context.Context
+	history                 *History
 	checkObservation        func(l1source.Anchor, l1source.Anchor, *l1source.History, error) error
 	verifyInstalledFinality func(*finalizedRangeEvidence) (bool, error)
 	historyBase             *installedBase
@@ -134,7 +140,7 @@ type workingState struct {
 }
 
 func (n *History) working(state *installedState, cursor *replayCursor) *workingState {
-	return &workingState{
+	return &workingState{ctx: n.context(), history: n,
 		verifyInstalledFinality: n.verifyInstalledFinality, historyBase: n.historyBase, installedState: state, replayCursor: cursor, image: n.image, config: n.config,
 		cl: n.cl, el: n.el, candidates: execution.CollectFrom(n.db, n.code), publicKey: n.PublicKey, halted: n.halted,
 	}
@@ -398,6 +404,7 @@ func (c *Coordinator) openNode(ctx context.Context, dir string, image *genesis.I
 func (c *Coordinator) loadNodeState(ctx context.Context, image *genesis.Image, cl *pebble.Database, el ethdb.Database, stateDB ethdb.Database, trieDB *triedb.Database, stateDir string) (*Node, error) {
 	frozen := image.FrozenExecution()
 	backend := &installedBackend{
+		authentication: newHistoryCache(func() uint64 { return cl.Metrics().WAL.BytesIn }), metrics: telemetry.From(ctx),
 		coordinator: c,
 		collection:  l1source.NewArchive(cl, image.SourceAuthority()),
 		cl:          cl, el: el, stateDB: stateDB, trie: trieDB, stateDir: stateDir, image: image, config: image.RuntimeChainConfig(), outboxDomain: frozen.OutboxDomain,
@@ -577,6 +584,7 @@ func (n *Node) importRecord(ctx context.Context, data []byte, r *protocol.Record
 	defer func() { end(telemetry.Result(retErr)) }()
 	// A verified successor appends to permanent history. Carry the matched
 	// prefix across this commit only if neither store changed beforehand.
+	before := n.cl.Metrics().WAL.BytesIn
 	carryMatches := n.settlement.current.Load() != nil && n.runtime.matchedAt == n.runtime.historyWrites()
 	// A retry may only install the record which owns the outstanding commit.
 	saved, err := storage.PendingRecord(n.cl)
@@ -637,6 +645,7 @@ func (n *Node) importRecord(ctx context.Context, data []byte, r *protocol.Record
 	if err = n.publish(next, plan, &replay, r); err != nil {
 		return err
 	}
+	n.authentication.appended(before)
 	if carryMatches {
 		n.runtime.matchedAt = n.runtime.historyWrites()
 	}
@@ -935,7 +944,12 @@ func (n *History) Export(h uint64) (record, witness []byte, err error) {
 	if h == 0 || h > n.head.H {
 		return nil, nil, errors.New("height outside installed history")
 	}
-	return storage.ReadArchive(n.cl, h)
+	record, err = n.Records().InstalledRecord(h)
+	if err != nil {
+		return nil, nil, err
+	}
+	witness, err = storage.ReadWitness(n.context(), n.cl, h)
+	return record, witness, err
 }
 
 func (n *Node) PreExecuteNormal(ctx context.Context, o *protocol.Open, index uint64, input *protocol.Quote, witnesses ...protocol.KeyRevealSidecar) (*consensus.CandidateTransition, error) {
@@ -974,6 +988,8 @@ func (n *Node) restoreHead(ctx context.Context) error {
 	view := n.installedView
 	view.head = published
 	work.verifyInstalledFinality = view.verifyInstalledFinality
+	work.history = &view
+	work.ctx = ctx
 	// Rotation moves the execution anchor, not the retained history floor.
 	// Reopen the authorizations that replayTo will skip. An imported
 	// snapshot has no retained records at or below its original anchor.
@@ -1018,6 +1034,7 @@ func (n *Node) frozenExecution() execution.NormalContext {
 }
 
 func (n *workingState) replayTo(ctx context.Context, height uint64, observe func(*protocol.ReplayRecord, transition)) error {
+	n.ctx = ctx
 	for n.head.H < height {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -1116,7 +1133,7 @@ func (v *History) WitnessPrunedThrough() (uint64, error) {
 	return p.Through, err
 }
 
-func (v *History) Records() chainview.Records {
+func (v *History) rawRecords() chainview.Records {
 	var base *protocol.Head
 	if v.historyBase != nil {
 		base = &v.historyBase.Head

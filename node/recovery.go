@@ -10,6 +10,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 
 	"github.com/metisl2/metis/consensus"
+	"github.com/metisl2/metis/da"
 	"github.com/metisl2/metis/internal/publication"
 	"github.com/metisl2/metis/l1source/checkpoint"
 	"github.com/metisl2/metis/protocol"
@@ -28,6 +29,8 @@ type recoveryRange struct {
 	start, end        uint64
 	id                common.Hash
 	unsigned, signing bool
+	anchor            protocol.StateAnchor
+	manifests         da.SettledManifests
 }
 
 type recoveredPrefix struct {
@@ -44,16 +47,47 @@ func (r recoveredPrefix) at(h uint64) recoveryRange {
 	return r.intervals[i]
 }
 
-// Recovered reports a range reauthenticated on open, never a cursor value.
+// Recovered reports complete local recovery, not the presence of a descriptor.
 func (n *Node) Recovered(end uint64, id common.Hash) bool {
+	return n.CheckRecovered(context.Background(), end, id) == nil
+}
+
+// CheckRecovered authenticates the exact interval a resume cursor proposes
+// to skip. Even a matching publication does not authorize a missing sidecar:
+// each height needs its own current authority and consistent references.
+func (n *Node) CheckRecovered(ctx context.Context, end uint64, id common.Hash) error {
 	r := n.recovery.at(end)
-	return r.end == end && r.id == id && end != 0
+	if r.end != end || r.id != id || end == 0 {
+		return errors.New("unknown recovered interval")
+	}
+	base, _ := n.SnapshotHead()
+	if end <= base.H {
+		if end == base.H && n.historyBase.Trust.AcceptedID == id {
+			return nil
+		}
+		return errors.New("recovered interval predates imported history")
+	}
+	if err := n.authenticateRecovery(ctx, r); err != nil {
+		return err
+	}
+	view := n.WithContext(ctx)
+	for h := r.start; ; h++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if _, err := view.authenticatedReplay(h, observeHistory); err != nil {
+			return fmt.Errorf("recovered H%d: %w", h, err)
+		}
+		if h == end {
+			return nil
+		}
+	}
 }
 
 // BindRecovery runs on the private generation. Only the final rename by
 // the workspace owner exposes the proof and the matching CL/EL generation.
 func (n *Node) BindRecovery(ctx context.Context, e *publication.Evidence, through common.Hash) error {
-	prefix, err := n.checkRecoveredPrefix(ctx, e, through)
+	prefix, err := n.checkRecoveredPrefix(ctx, e, through, 0)
 	if err != nil {
 		return err
 	}
@@ -94,44 +128,87 @@ func (n *Node) reopenRecovery(ctx context.Context, head protocol.Head) error {
 	}
 	view := n.installedView
 	view.head = head
-	n.recovery, err = view.checkRecoveredPrefix(ctx, proof, ref.Through)
+	n.recovery, err = view.checkRecoveredPrefix(ctx, proof, ref.Through, 0)
 	return err
 }
 
-func (n *History) checkRecoveredPrefix(ctx context.Context, e *publication.Evidence, through common.Hash) (recoveredPrefix, error) {
+// The publication verifier already established each L1 identity. Retain
+// compact claims, not proof pages. Only a restart can defer local intervals;
+// a private workspace must match the complete publication before promotion.
+func (n *History) checkRecoveredPrefix(ctx context.Context, e *publication.Evidence, through common.Hash, deferThrough uint64) (recoveredPrefix, error) {
 	prefix := recoveredPrefix{route: e.Route().AcceptedRoute, policy: e.Policy()}
+	for _, base := range []*installedBase{n.historyBase, n.base} {
+		if base != nil && base.Trust.Route != prefix.route {
+			return recoveredPrefix{}, errors.New("recovered publication differs from checkpoint deployment")
+		}
+	}
 	base, _ := n.SnapshotHead()
 	for _, id := range e.IDs() {
+		if err := ctx.Err(); err != nil {
+			return recoveredPrefix{}, err
+		}
 		v, err := e.Interval(n.image, id)
 		if err != nil {
 			return recoveredPrefix{}, err
 		}
 		end := v.Accepted.H
-		if end >= base.H {
-			if _, match, err := n.MatchAnchor(v.Accepted.StateAnchor); err != nil || match != AnchorMatched {
-				return recoveredPrefix{}, errors.Join(err, fmt.Errorf("recovery endpoint differs at H%d", end))
-			}
+		r := recoveryRange{
+			start: v.Manifests.First().StartHeight, end: end, id: id,
+			unsigned: v.Unsigned, signing: v.Signing, anchor: v.Accepted.StateAnchor,
+		}
+		if end > n.head.H {
+			return recoveredPrefix{}, fmt.Errorf("recovery endpoint beyond installed H%d", n.head.H)
+		}
+		if err := n.checkRecoveryCheckpoint(r); err != nil {
+			return recoveredPrefix{}, err
 		}
 		if end > base.H {
-			for _, m := range v.Manifests {
-				ok, err := m.MatchPublication(ctx, n.image.Schedule, n.Records().InstalledReplay)
-				if err != nil || !ok {
-					return recoveredPrefix{}, errors.Join(err, fmt.Errorf("recovery commitments differ at H%d", m.StartHeight))
+			r.manifests = v.Manifests
+			if end > deferThrough {
+				if err := n.authenticateRecovery(ctx, r); err != nil {
+					return recoveredPrefix{}, err
 				}
-			}
-		} else if end == base.H {
-			trust, ok := n.ImportedSnapshotTrust()
-			if !ok || trust.AcceptedID != id {
-				return recoveredPrefix{}, errors.New("recovery differs from imported snapshot")
 			}
 		}
 		// Keep authenticated endpoint identities even below a snapshot.
-		prefix.intervals = append(prefix.intervals, recoveryRange{v.Manifests.First().StartHeight, end, id, v.Unsigned, v.Signing})
+		prefix.intervals = append(prefix.intervals, r)
 		if id == through && end >= base.H {
 			return prefix, nil
 		}
 	}
 	return recoveredPrefix{}, errors.New("missing complete recovered interval")
+}
+
+func (n *History) checkRecoveryCheckpoint(r recoveryRange) error {
+	for _, checkpoint := range []*installedBase{n.historyBase, n.base} {
+		if checkpoint == nil || r.end != checkpoint.Head.H {
+			continue
+		}
+		if checkpoint.Trust.AcceptedID != r.id {
+			return fmt.Errorf("recovery differs from checkpoint at H%d", r.end)
+		}
+		if err := n.matchOpening(r.anchor); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// The L1 opening and ordered Manifest commitments authenticate these
+// candidate rows. Calling the public replay reader here would ask this same
+// interval to authorize itself.
+func (n *History) checkRecoveryRange(ctx context.Context, r recoveryRange) error {
+	if err := n.matchOpening(r.anchor); err != nil {
+		return fmt.Errorf("recovery endpoint differs at H%d: %w", r.end, err)
+	}
+	records := n.rawRecords()
+	for _, m := range r.manifests {
+		ok, err := m.MatchPublication(ctx, n.image.Schedule, records.InstalledReplay)
+		if err != nil || !ok {
+			return errors.Join(err, fmt.Errorf("recovery commitments differ at H%d", m.StartHeight))
+		}
+	}
+	return nil
 }
 
 // CheckRecoveryEndpoints authenticates the full prefix and compares every
@@ -154,6 +231,8 @@ func (n *Node) CheckRecoveryEndpoints(groups []publication.Settlement) (*publica
 	if trust, ok := view.StateCheckpointTrust(); ok && trust.Route != route.AcceptedRoute {
 		return nil, errors.New("archive differs from checkpoint deployment")
 	}
+	// Compare all independently authenticated identities before a local
+	// history read can fail and hide a conflict at a later endpoint.
 	for _, s := range groups {
 		original, err := view.conflictingEndpoint(route.Instance, s.Accepted.H, s.AcceptedID)
 		if err != nil {
@@ -162,13 +241,15 @@ func (n *Node) CheckRecoveryEndpoints(groups []publication.Settlement) (*publica
 		if original != nil {
 			return nil, n.confirmEndpoint(view, s, proof, original)
 		}
+	}
+	for _, s := range groups {
 		if !view.hasConsensusHeight(s.Accepted.H) {
 			continue
 		}
-		if _, match, err := view.MatchAnchor(s.Accepted.StateAnchor); err != nil || match == AnchorUnavailable {
+		if _, match, err := view.matchEndpoint(s.Accepted.BlockAnchor, &s.Accepted.Outbox); err != nil || match == AnchorUnavailable {
 			return nil, errors.Join(err, fmt.Errorf("archive height H%d unavailable locally", s.Accepted.H))
 		} else if match == AnchorMismatch {
-			return nil, n.confirmEndpoint(view, s, proof, original)
+			return nil, n.confirmEndpoint(view, s, proof, nil)
 		}
 	}
 	return proof, nil
@@ -180,10 +261,16 @@ func (n *Node) confirmEndpoint(view *History, s publication.Settlement, proof *p
 	anchor := s.Accepted.StateAnchor
 	var head protocol.Head
 	var box protocol.OutboxCheckpoint
-	if view.hasConsensusHeight(anchor.H) {
+	// Two independent L1 identities establish the conflict even when
+	// ordinary local history is damaged or lacks unsigned replay approval.
+	if original == nil {
 		var err error
-		head, err = view.Records().InstalledHeadAt(anchor.H)
-		if err != nil {
+		var match AnchorMatch
+		head, match, err = view.matchEndpoint(anchor.BlockAnchor, &anchor.Outbox)
+		if err != nil || match != AnchorMismatch {
+			return errors.Join(err, errors.New("archive mismatch no longer present"))
+		}
+		if err := view.authenticateMismatch(head, anchor.BlockID); err != nil {
 			return err
 		}
 		box, err = view.InstalledOutbox(head)
@@ -215,8 +302,13 @@ func (n *Node) confirmEndpoint(view *History, s publication.Settlement, proof *p
 		if err != nil || current == nil || current.ID != original.ID {
 			return errors.Join(err, errors.New("archive checkpoint conflict not confirmed"))
 		}
-	} else if _, match, err := n.MatchAnchor(anchor); err != nil || match != AnchorMismatch {
-		return errors.Join(err, errors.New("archive conflict not confirmed"))
+	} else {
+		// The conflicting installed head was authenticated outside the
+		// coordinator. Recheck that the exact same openings remain installed.
+		current, match, err := n.matchEndpoint(head.BlockAnchor(), &box)
+		if err != nil || match != AnchorMatched || current != head {
+			return errors.Join(err, errors.New("archive conflict not confirmed"))
+		}
 	}
 	return errors.Join(fmt.Errorf("finalized publication conflicts with local H%d", anchor.H), n.haltOnConflict(raw))
 }

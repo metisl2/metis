@@ -111,6 +111,7 @@ func (n *History) PrepareStateRotation(ctx context.Context, trust chainsnapshot.
 	}
 	backend := *n.installedBackend
 	backend.stateDB, backend.trie, backend.stateDir = db, td, dir
+	backend.authentication = newHistoryCache(func() uint64 { return backend.cl.Metrics().WAL.BytesIn })
 	backend.db = elstate.NewDatabase(td, n.code)
 	job.working = &installer{
 		installedBackend: &backend,
@@ -152,6 +153,8 @@ func (r *StateRotation) replay(ctx context.Context, published *History) error {
 	// Pin its endpoint checks to the published view for this catch-up pass.
 	work := n.working()
 	work.verifyInstalledFinality = published.verifyInstalledFinality
+	work.history = published
+	work.ctx = ctx
 	for n.head.H < target.H {
 		if err := ctx.Err(); err != nil {
 			return err

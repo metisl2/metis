@@ -87,8 +87,12 @@ func (n *History) SignatureEvidence(h uint64) (*protocol.ProofArtifact, error) {
 		return nil, err
 	}
 	id, err := a.ID()
-	if err != nil || ref.ID != id {
+	if err != nil || ref.ID != id || a.Kind != protocol.SignatureRangeProof {
 		return nil, errors.New("retained proof identity mismatch")
+	}
+	j, err := protocol.ParseSignaturePublicValues(a.PublicValues)
+	if err != nil || j.NetworkInstanceID != n.image.NetworkInstanceID() || j.StartHeight != ref.Start || j.EndHeight != ref.End || h < ref.Start || h > ref.End || ref.End > n.head.H {
+		return nil, errors.New("signature proof outside advertised interval")
 	}
 	return &a, nil
 }
@@ -253,7 +257,19 @@ func availableEndpoints(view *protocol.SettlementFacts, span protocol.HistoryEvi
 }
 
 func (n *History) FinalizedManifest(id common.Hash) ([]byte, error) {
-	return n.cl.Get(finalizedManifestKey(id))
+	raw, err := n.cl.Get(finalizedManifestKey(id))
+	if err != nil {
+		return nil, err
+	}
+	manifests, err := da.DecodeSettledManifests(raw)
+	if err != nil {
+		return nil, err
+	}
+	got, err := manifests.ID()
+	if err != nil || got != id || manifests.First().NetworkInstanceID != n.image.NetworkInstanceID() {
+		return nil, errors.Join(err, errors.New("finalized manifest differs from request"))
+	}
+	return raw, nil
 }
 
 // CheckFinalizedDownload rejects ranges the local release cannot use before
@@ -311,10 +327,10 @@ func (n *Node) PrepareFinalizedHistory(ctx context.Context, s da.SettledManifest
 	if err != nil {
 		return nil, err
 	}
-	if ref == (protocol.HistoryEvidenceRange{Start: first.StartHeight, End: last.EndHeight, ID: id}) {
+	if !view.deferHistory() && ref == (protocol.HistoryEvidenceRange{Start: first.StartHeight, End: last.EndHeight, ID: id}) {
 		return func() error { return n.InstallFinalizedRange(ctx, s, nil, false) }, nil
 	}
-	records := view.Records()
+	records := view.WithContext(ctx).Records()
 	for _, m := range s {
 		derived, err := da.SummarizeReplayRange(m.StartHeight, m.EndHeight, func(h uint64) (protocol.ReplayRecord, error) {
 			if err := ctx.Err(); err != nil {
@@ -879,6 +895,7 @@ func (n *Node) commitEvidenceRange(ctx context.Context, j protocol.SignaturePubl
 	if err := rows.Write(); err != nil {
 		return err
 	}
+	n.authentication.invalidate()
 	if err := n.cl.SyncKeyValue(); err != nil {
 		n.markHalted()
 		return err
@@ -1066,6 +1083,7 @@ func (n *Node) finishEvidenceRange(ctx context.Context, intent rangeInstallInten
 	if err := storage.PublishHead(n.cl, batch, work.head); err != nil {
 		return err
 	}
+	n.authentication.invalidate()
 	n.installedState, n.source, n.frozen, n.verified = work.installedState, work.source, work.frozen, work.verified
 	if err := n.publishAdvance(); err != nil {
 		return err

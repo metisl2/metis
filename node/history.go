@@ -9,6 +9,7 @@ import (
 
 	"github.com/metisl2/metis/chainview"
 	"github.com/metisl2/metis/consensus"
+	"github.com/metisl2/metis/internal/publication"
 	"github.com/metisl2/metis/protocol"
 	rolesigner "github.com/metisl2/metis/signer"
 	"github.com/metisl2/metis/storage"
@@ -56,48 +57,6 @@ func (n *Node) signingReplay(h uint64) (protocol.ReplayRecord, error) {
 	return n.authenticatedReplay(h, reconcileSigner)
 }
 
-// An observer approval alone cannot reconcile a signing journal.
-func (n *Node) authenticatedReplay(h uint64, use replayUse) (protocol.ReplayRecord, error) {
-	var r protocol.ReplayRecord
-	data, err := n.Records().InstalledRecord(h)
-	if err == nil {
-		signed, err := protocol.DecodeRecord(data)
-		if err != nil {
-			return r, err
-		}
-		return signed.ReplayInputs()
-	}
-	if !errors.Is(err, storage.ErrSignedRecordUnavailable) {
-		return r, err
-	}
-	raw, err := n.working().retainedReplay(h, use, nil)
-	if err != nil && !replayApprovalMissing(err) {
-		return r, err
-	}
-	if raw == nil {
-		scope := n.recovery.at(h)
-		if !scope.unsigned || (use == reconcileSigner && !scope.signing) {
-			if err != nil {
-				return r, err
-			}
-			return r, errors.New("missing authenticated online history for signer")
-		}
-		if err := n.recovery.policy.Check(scope.end); err != nil {
-			return r, err
-		}
-		ref, err := n.cl.Get(storage.AuthenticatedReplayKey(h))
-		if err != nil {
-			return r, err
-		}
-		raw, err = n.working().boundReplay(h, ref)
-		if err != nil {
-			return r, err
-		}
-	}
-	err = protocol.UnmarshalSSZ(&r, raw)
-	return r, err
-}
-
 func (n *Node) verifySigningRetirement(a rolesigner.SigningRetirement) error {
 	if n.halted || a.NetworkInstanceID != n.image.NetworkInstanceID() || a.Through > n.head.H {
 		return errors.New("signer retirement outside installed history")
@@ -119,28 +78,60 @@ func (n *Node) verifySigningRetirement(a rolesigner.SigningRetirement) error {
 	return errors.New("signer retirement awaits matching authenticated finalized history")
 }
 
-// A journal fence covers every earlier retirement. Reopen those ranges
-// once per process, even when the latest program still permits signing.
+// A journal fence covers every earlier retirement. Cache the required
+// programs for the exact authenticated prefix, never their authorization.
+type retiredPrefix struct {
+	through, generation uint64
+	accepted            common.Hash
+	policy              publication.ReplayPolicy
+}
+
 func (n *Node) checkRetiredPrefix(through uint64, id common.Hash) error {
-	w := n.working()
+	// Injected verifiers can change their decision per AcceptedID.
+	native := n.coordinator.VerifyFinality == nil && n.authentication != nil
+	prefix := retiredPrefix{through: through, accepted: id}
+	if native {
+		prefix.generation = n.authentication.generation()
+		old := n.runtime.retiredPrefix
+		if old.through == through && old.accepted == id && old.generation == prefix.generation {
+			return old.policy.Check(through)
+		}
+	}
 	for end := through; ; {
-		if err := w.checkRetainedRange(end, id, true, reconcileSigner); err != nil {
+		r, err := n.releaseRange(end, id)
+		if err != nil {
 			return err
 		}
-		if w.finalityRange.end != end {
+		if r.end != end {
 			return errors.New("retirement is not a complete settlement")
 		}
-		end = w.finalityRange.start - 1
-		if end <= n.runtime.retiredVerifiedThrough {
+		if err := n.checkReleaseBindings(r, false); err != nil {
+			return err
+		}
+		if native {
+			f := r.certificate
+			if err := prefix.policy.RequireSigner(n.image, f.Opening, f.Record, f.Manifests.First()); err != nil {
+				return err
+			}
+		}
+		if r.start == 1 {
 			break
 		}
-		var err error
+		end = r.start - 1
 		id, _, err = storage.ReadRangeReference(n.cl, storage.FinalizedReplayKey(end))
 		if err != nil {
 			return errors.Join(err, errors.New("missing previous retirement certificate"))
 		}
 	}
-	n.runtime.retiredVerifiedThrough = max(through, n.runtime.retiredVerifiedThrough)
+	if native {
+		if prefix.generation != n.authentication.generation() {
+			return errHistoryChanged
+		}
+		if err := prefix.policy.Check(through); err != nil {
+			return err
+		}
+		n.runtime.retiredPrefix = prefix
+	}
 	return nil
 }
 
@@ -264,14 +255,10 @@ func (n *Node) markHalted() {
 }
 
 func (n *Node) headerConflict(prior protocol.ResultHeader, incoming protocol.SignedHeader, opening *protocol.SigningKey) (bool, error) {
-	parent, err := n.Records().InstalledHeadAt(prior.Height - 1)
-	if err != nil {
-		return false, err
-	}
 	network := protocol.NetworkInstanceID(n.image.NetworkInstanceID())
 
 	var validator protocol.KeyRecord
-	if n.base != nil && parent.H < n.base.Head.H {
+	if n.base != nil && prior.Height <= n.base.Head.H {
 		installed, err := n.authenticatedReplay(prior.Height, observeHistory)
 		if err != nil {
 			return false, err
@@ -288,6 +275,10 @@ func (n *Node) headerConflict(prior protocol.ResultHeader, incoming protocol.Sig
 		}
 		return consensus.HeaderConflict(prior, incoming, key, n.image.Schedule)
 	} else {
+		parent, err := n.Records().InstalledHeadAt(prior.Height - 1)
+		if err != nil {
+			return false, err
+		}
 		native, err := n.NativeAtHead(parent)
 		if err != nil {
 			return false, err

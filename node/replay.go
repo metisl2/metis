@@ -215,7 +215,7 @@ func (n *Node) ReplayArchive(ctx context.Context, through uint64, signer *rolesi
 	return nil
 }
 
-func (n *Node) ExportSignedReplay(h uint64) (storage.SignedReplay, error) {
+func (n *History) ExportSignedReplay(h uint64) (storage.SignedReplay, error) {
 	record, err := n.Records().InstalledRecord(h)
 	if err != nil {
 		return storage.SignedReplay{}, err
@@ -235,7 +235,8 @@ func (n *History) ExportBundle(h uint64) (storage.ReplayBundle, error) {
 
 // ExportReplayPart reads only the base record/source or one bounded Witness segment.
 // part zero selects the base; segments are numbered from one on the wire.
-func (n *Node) ExportReplayPart(h, part uint64) (storage.ReplayBundle, storage.WitnessIndex, error) {
+// The history server serializes lazy segmentation with Witness pruning.
+func (n *History) ExportReplayPart(h, part uint64) (storage.ReplayBundle, storage.WitnessIndex, error) {
 	var b storage.ReplayBundle
 	var index storage.WitnessIndex
 	if h == 0 || h > n.head.H {
@@ -316,7 +317,7 @@ func (n *History) TransitionWitness(ctx context.Context, record *protocol.Replay
 		return TransitionWitness{}, err
 	}
 	h := record.Header.Height
-	local, err := n.Records().InstalledReplay(h)
+	local, err := n.Records().WithContext(ctx).InstalledReplay(h)
 	if err != nil {
 		return TransitionWitness{}, fmt.Errorf("replay at H%d: %w", h, err)
 	}
