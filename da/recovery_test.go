@@ -2419,7 +2419,7 @@ func TestPreparedInputBatchBinding(t *testing.T) {
 	coverage := RecoveryCoverage{manifests: SettledManifests{other.Manifest}, accepted: common.Hash{7}, domains: [2]string{"a", "b"}}
 	if err := a.ReleasePreparedSignatures(t.Context(), p.ID, SettlementTarget{}, coverage, func(uint64) (protocol.ReplayRecord, error) {
 		return r.ReplayInputs()
-	}); !errors.Is(err, errUnusableArtifact) {
+	}, allowPreparedRelease); !errors.Is(err, errUnusableArtifact) {
 		t.Error("retired original Batch against another H1", err)
 	}
 	if err := a.verifyFrozen(other, v1Schedule); err != nil {
@@ -2556,13 +2556,13 @@ func TestPreparedSignatureRetirement(t *testing.T) {
 	}
 	coverage := RecoveryCoverage{manifests: SettledManifests{longer.Manifest}, accepted: common.Hash{7}, domains: [2]string{"a", "b"}}
 	release := func(p Prepared, target SettlementTarget) error {
-		return a.ReleasePreparedSignatures(t.Context(), p.ID, target, coverage, installed)
+		return a.ReleasePreparedSignatures(t.Context(), p.ID, target, coverage, installed, allowPreparedRelease)
 	}
 	wrong := func(h uint64) (protocol.ReplayRecord, error) { r, e := installed(h); r.Header.Time++; return r, e }
-	if err := a.ReleasePreparedSignatures(t.Context(), first.ID, target, coverage, wrong); err == nil {
+	if err := a.ReleasePreparedSignatures(t.Context(), first.ID, target, coverage, wrong, allowPreparedRelease); err == nil {
 		t.Fatal("released unrelated history")
 	}
-	if err := a.ReleasePreparedSignatures(t.Context(), first.ID, target, RecoveryCoverage{}, installed); err == nil {
+	if err := a.ReleasePreparedSignatures(t.Context(), first.ID, target, RecoveryCoverage{}, installed, allowPreparedRelease); err == nil {
 		t.Fatal("released without finalized coverage")
 	}
 	owner := common.Hash{9}
@@ -2689,7 +2689,7 @@ func TestRetiredBatchDeterministicCut(t *testing.T) {
 				t.Fatal("initial batch", err)
 			}
 			coverage := RecoveryCoverage{manifests: SettledManifests{old.Manifest}, accepted: common.Hash{7}, domains: [2]string{"a", "b"}}
-			if err := a.ReleasePreparedSignatures(t.Context(), old.ID, owner, coverage, installed); err != nil {
+			if err := a.ReleasePreparedSignatures(t.Context(), old.ID, owner, coverage, installed, allowPreparedRelease); err != nil {
 				t.Fatal(err)
 			}
 			policy.Through = end + 1
@@ -2764,7 +2764,7 @@ func TestRetiredBatchReplanning(t *testing.T) {
 			t.Fatal("prepare H1", err)
 		}
 		coverage := RecoveryCoverage{manifests: SettledManifests{short.Manifest}, accepted: common.Hash{7}, domains: [2]string{"a", "b"}}
-		if err := a.ReleasePreparedSignatures(t.Context(), short.ID, second, coverage, installed); err != nil {
+		if err := a.ReleasePreparedSignatures(t.Context(), short.ID, second, coverage, installed, allowPreparedRelease); err != nil {
 			t.Fatal(err)
 		}
 		if err := a.Close(); err != nil {
@@ -2808,7 +2808,7 @@ func TestRetiredBatchReplanning(t *testing.T) {
 				t.Fatal(err)
 			}
 			coverage := RecoveryCoverage{manifests: SettledManifests{old.Manifest}, accepted: common.Hash{7}, domains: [2]string{"a", "b"}}
-			if err := a.ReleasePreparedSignatures(t.Context(), old.ID, owner, coverage, installed); err != nil {
+			if err := a.ReleasePreparedSignatures(t.Context(), old.ID, owner, coverage, installed, allowPreparedRelease); err != nil {
 				t.Fatal(err)
 			}
 			if err := a.Close(); err != nil {
