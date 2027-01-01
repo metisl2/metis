@@ -176,15 +176,37 @@ generation requires verified evidence for the entire prefix, each ordered
 Manifest and each Accepted endpoint including its Outbox. A single descriptor
 selects the L1 proof and the last complete AcceptedID installed under it.
 Only the generation switch publishes the descriptor, cursor and CL/EL data.
-Reopening verifies the L1 proof, interval permissions and commitments before
-replaying unsigned rows. Rotation skips execution through the new state
-anchor. Recheck retained authentication between the imported history floor
-and that anchor. If an offline permission is withdrawn, require independent
-coverage bound to the same records at every dependent height. An unbound
-local record hash cannot reopen a node.
+Reopen the complete L1 publication proof and bind its deployment and
+Accepted identities before using its intervals. Check local records, ordered
+commitments and current authority before replaying any unsigned row.
+If permission is withdrawn, require independent coverage of each dependent
+height with the same record identity.
 Resuming skips only complete, reauthenticated intervals above the imported
 snapshot. Any supplied overlapping History is checked at its original parent.
 A signing journal also needs explicit permission for each unsigned interval.
+
+**Authentication after state rotation.** Let S be the imported snapshot
+height (Genesis by default), C the current verified state checkpoint and T
+the jointly installed Common Head. Only a non-signing node with C > S may
+defer authentication of retained records in (S,C] outside the transitive
+dependencies of startup. Authenticate Genesis, the original snapshot,
+C including CL/EL roots, source and Outbox, deployment and finality facts,
+durable halt evidence, WAL and pending range intents. Fully execute (C,T]
+and compare the result with the installed head. A proof used across C
+still requires its complete interval. Rotation preserves S and the distinct
+rule for a proof crossing an imported snapshot. Signing requires complete
+state retention and reconciliation of all duties.
+
+An endpoint can use an authenticated checkpoint, executed history or an
+independently opened Settlement anchor. Bind the height and network,
+recomputed BlockID, commit, EL hash, number and root and required Outbox.
+For other endpoints authenticate the underlying Replay first. A local
+commit, locator or coverage hint alone establishes no authority. Trusted
+reads, including offline tools, must apply the [history rules](../da-settlement/proven-replay.md#authentication-of-retained-history)
+before use. A missing row, failed read, damaged binding or insufficient
+approval blocks dependent operations. Independent history remains usable.
+Preserve and halt on confirmed contradictory authenticated observations,
+including observations made before a later Witness failure.
 
 #### 8.3.2 Snapshot Import and Service Coverage
 

@@ -34,6 +34,16 @@ Use the header's signed `ExecutionTime` to select the result-signing rules for b
 
 Keep tentative UPDATE observations with their branch. A CL-only height can authenticate a candidate without advancing the published parent. Once installed, retain the highest such observation for conflict checks across downloads and restarts until a published interval covers it. An earlier publication leaves its remaining suffix in scope. This reference does not select a proposal for signing. Apply the same checks to signed replay, overlapping numbered History, Archive audits and state rotation.
 
+A retained range or evidence advertisement is a discovery hint. Raw
+canonical record transport checks encoding, height, network, parent,
+BlockID, BodyRoot, RecordHash and chunk binding. Check proof kind, identity
+and interval and the ordered finalized Manifest commitment. The receiver
+independently authenticates inputs before use. A sender claiming installed
+signed history authenticates the requested signatures and historical roles.
+After rotation, apply [retained history authentication](../da-settlement/proven-replay.md#authentication-of-retained-history)
+to local comparisons as well. Preserve independent Source observations
+across failed Witness retrieval on every direct and relayed path.
+
 ### 8.2 Real-time PBTS
 
 The real-time received `R` indicates the local observation time when the first complete acquisition of the corresponding accurate SignedHeader original bytes and original signatures is achieved. It is used after verification as an valid historical signing entity:

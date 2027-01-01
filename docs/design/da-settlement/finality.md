@@ -146,9 +146,12 @@ change which bindings survive. Recheck approval when completing a pending
 installation. When releasing native signatures, bind any installed Signature
 Proof to the same replay input in the release batch.
 
-At restart, check every retained unsigned height above the imported snapshot,
-including those at or below a later state rotation anchor. Reject missing
-authentication and inconsistent replay digests. Reopen the entire bound
+At restart, reopen all required L1 identities. Match each installed
+endpoint independently of permission to use unsigned records. Check every
+unsigned startup dependency, including complete intervals crossing the
+execution anchor. Only the unrelated local history of a rotated observer
+may wait until first trusted use under [§8.3.1](../protocol/node.md#831-materials-required-for-the-recovery-closure-must-be-included).
+Before use, reject missing authentication and inconsistent replay digests. Reopen the entire bound
 finalized certificate and check every Batch commitment even if independent
 evidence authorizes the replay. A change in approval leaves a verified
 Signature Proof usable for replay and journal reconciliation over its own

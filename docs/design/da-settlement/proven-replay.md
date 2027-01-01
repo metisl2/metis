@@ -94,6 +94,32 @@ The external prover supplies the approved standalone verification binary and pro
 
 Archive history peers serve one-height discovery pages via `history/availability`. The first page selects a Common Head, and subsequent requests pin that height and BlockID. A page includes the retained replay bounds, the requested record identity when available and whether the complete native signed record can be reconstructed. For a covered height the page also advertises the complete signature interval and ArtifactID, or the finalized interval and BatchCommitment, when the endpoint fits the pinned view. Peers then serve `history/replay-records` for one exact height, parent BlockID, result BlockID and RecordHash. The SSZ response is a history object manifest, followed by the existing bounded chunk transport using content kind 3. The receiver checks chunk and object integrity, canonical RecordHash, height, network, header identity and BodyRoot. An Accepted-only peer can serve these bytes; the caller supplies its historical evidence and executes the record before installation.
 
+## Authentication of retained history
+
+For [rotated observers](../protocol/node.md#831-materials-required-for-the-recovery-closure-must-be-included),
+authenticate historical inputs before trusting them in queries, conflict
+decisions, Builder and proof inputs, archive recovery, export or release.
+An original record binds the canonical input, signer openings and signatures
+to the installed historical roles. A signed Header authenticates its
+Validator. A standalone proof binds the verified artifact and journal to
+its complete installed obligations. A finalized certificate or offline
+publication binds the Accepted endpoint, Outbox and every ordered Batch
+commitment to the same records. Reconcile all retained references. A valid
+alternative can supply missing permission within its actual coverage.
+It cannot excuse a corrupt bound certificate. An approved certificate
+remains usable when the standalone artifact is unavailable and its
+reference agrees.
+
+Reuse only successful interval checks in bounded process memory for the
+same installed history, generation, kind and evidence identity. Check the
+requested row, references and current purpose-specific approval on use.
+Invalidate affected results on repair, replacement, binding or custody
+changes. Coalesce concurrent work and honor cancellation. Pin history for
+verification outside the installation lock and recheck publication
+conditions under that lock. Never persist a cache grant. Signer approval,
+journal retirement, two independent archive checks and Prepared custody
+release retain their separate requirements, including partial overlaps.
+
 ## Online range installation
 
 Use the [history source selection rules](../network/sync.md#scheduling-history-from-remote-progress) for auxiliary records, chunks, witnesses, relays and public keys. A transaction inventory advertisement alone supplies none of these capabilities. Independent key providers remain eligible even if they hold no replay records.
@@ -141,7 +167,7 @@ A malformed substitute alone leaves the previous checkpoint retryable.
 
 The Go node installs finalized unsigned replay into an isolated offline workspace. After the full requested prefix matches its specific Accepted checkpoints, the CLI publishes the closed databases and cursor with an atomic workspace switch. A failed run leaves the previous Common Head installed. An authenticated conflict remains durable across restart. The recovered workspace can start as an observer, and it can export snapshots from its retained replay inputs and historical source Witnesses. Production integration of the approved Signature and aggregation Guests, verification keys, verifier and resource limits remains a release gate.
 
-Reopen the published descriptor and reauthenticate its referenced L1 evidence and all installed intervals. Live authorization checks retain the verified deployment, interval identities and the first use and approval of each historical program. A policy change affects checks from that program’s first interval onward. Keep the complete proof on disk.
+Reopen the published descriptor and reauthenticate its complete L1 evidence. For intervals eligible for deferral, an authenticated identity permits endpoint comparison only. Before reporting recovery, skipping a resumed interval or publishing a recovered prefix, authenticate every required installed interval, including its local Manifest commitments and record bindings. Live authorization checks retain the verified deployment, interval identities and the first use and approval of each historical program. A policy change affects checks from that program’s first interval onward. Keep the complete proof on disk.
 
 For a confirmed settlement conflict, encode the proof against pinned history outside the installation lock. Recheck the conflicting checkpoint identity or anchor under the lock. Publish the halt marker only after writing all required evidence. Register and sync a complete offline workspace before opening it for replay. Under the destination lock, replay and observer adoption must inspect any interrupted generation. An unreadable CL blocks use. A clean interruption permits retry. An authenticated halt blocks adoption and remains discoverable until transfer succeeds. Offline maintenance checks the same evidence under the installed CL lock before opening the node.
 

@@ -1,4 +1,9 @@
 {
+  "historyTrust": {
+    "discovery": "Availability and evidence coverage locate candidates only.",
+    "transport": "Bind canonical objects, hashes, chunks, proof kind and interval or ordered Manifest commitment to the request. The receiver authenticates the complete evidence before use.",
+    "installed": "Authenticate signed replies and trusted local comparisons after rotation. Retain independent authenticated Source conflicts across Witness failures."
+  },
   "archiveWitnessRelay": {
     "method": "/metis/history/archive-witness-relay/1.0.0",
     "requestSSZ": ["Kind:uint8", "Request:ByteList[256]"],
