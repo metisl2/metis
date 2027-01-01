@@ -388,10 +388,16 @@ func isolatedReceipts(t *testing.T, dir string, image *genesis.Image) {
 	defer server.Stop()
 	client := gethrpc.DialInProc(server)
 	defer client.Close()
+	// Each creation used 335,015 gas at 22,947 wei in E80 or 20,133 in E81.
+	// Pin the totals independently of the execution fields returned by either RPC.
 	for _, tc := range []struct {
-		e, h, price, fee uint64
-		count            int
-	}{{80, 100, 35499, 6176826, 2}, {81, 103, 13941, 2425734, 1}} {
+		e, h, price, fee, total uint64
+		count                   int
+	}{
+		{80, 100, 35_499, 6_176_826, 7_693_766_031, 2},
+		{81, 103, 13_941, 2_425_734, 6_747_282_729, 1},
+	} {
+		wantFee, wantTotal := new(big.Int).SetUint64(tc.fee), new(big.Int).SetUint64(tc.total)
 		block := chain.GetBlock(rawdb.ReadCanonicalHash(el, tc.e), tc.e)
 		if block == nil || len(block.Transactions()) != tc.count || *block.Header().SlotNumber != tc.h {
 			t.Fatal("missing priced block", tc.e)
@@ -425,11 +431,15 @@ func isolatedReceipts(t *testing.T, dir string, image *genesis.Image) {
 					t.Fatal(err)
 				}
 				for _, r := range []*metisrpc.FeeReceipt{single, all[i]} {
-					if r == nil || r.BlockHash != hash || r.TransactionHash != tx.Hash() || len(tx.Data()) != 46 || r.DAGasUsed != 174 || uint64(r.DAGasPrice) != tc.price || r.DAFee.ToInt().Cmp(new(big.Int).SetUint64(tc.fee)) != 0 {
+					if r == nil || r.BlockHash != hash || r.TransactionHash != tx.Hash() || len(tx.Data()) != 46 || r.DAGasUsed != 174 || uint64(r.DAGasPrice) != tc.price ||
+						r.DAFee == nil || r.DAFee.ToInt().Cmp(wantFee) != 0 || r.EffectiveGasPrice == nil || r.TotalNetworkFee == nil {
 						t.Fatalf("E%d #%d: %+v", tc.e, i, r)
 					}
+					if r.TotalNetworkFee.ToInt().Cmp(wantTotal) != 0 {
+						t.Fatalf("E%d #%d (index length %d): total network fee %s, want %s", tc.e, i, len(value), r.TotalNetworkFee.ToInt(), wantTotal)
+					}
 					total := new(big.Int).Mul(new(big.Int).SetUint64(uint64(r.GasUsed)), r.EffectiveGasPrice.ToInt())
-					if total.Add(total, new(big.Int).SetUint64(tc.fee)).Cmp(r.TotalNetworkFee.ToInt()) != 0 {
+					if total.Add(total, wantFee).Cmp(r.TotalNetworkFee.ToInt()) != 0 {
 						t.Fatal("total fee", tx.Hash())
 					}
 				}
