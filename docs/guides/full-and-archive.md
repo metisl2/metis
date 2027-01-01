@@ -69,7 +69,7 @@ A successful readiness response returns the process ID. Check synchronization se
 
 Every role supports [local status](node-observability.md#read-local-status), including Validator and Sequencer. `RangesAtH` identifies the installed `Head.H` used to read coverage. Indexing and pruning can advance independently of that height.
 
-For a Full or Archive observer, compare the configured `Retention.Mode` with the current history `Ranges`. `FirstRecord` is the first locally installed replay input and is zero when the range is empty. A node recovered from finalized DA serves unsigned inputs for those heights. A signed source serves retained Records even after it prunes their state Witnesses. The syncing node authenticates the L1 source and replays once from its installed parent state. For recovered heights it checks the signed decision window start in the final Record or authenticated replay input. Use an Archive with the required coverage to retrieve an old state Witness. `CLStateFrom` reports the state boundary, and `WitnessPrunedThrough` reports the consecutive pruned Witness prefix. Manual Witness pruning can also leave gaps above that prefix. `L1Source` reports the published and applied source roots, Beacon slot, execution block number, and timestamp. `GET /metrics` reports H/S/E, source time, sync status, background stream and byte budgets, and cumulative rejections. `Head.H` and `Head.E` are the last successfully installed native and execution heights. `checking_source` indicates that source checks are in progress. `syncing` means local replay has advanced, and `waiting_header` means a responding source supplied no height that can be installed next. For `waiting_source`, check seed nodes, advertised addresses, and reachability. For `blocked_history`, check `Source` and `Reason` and inspect the signed Record and required L1 source proof at the next height on that peer. `safety_halt` indicates that consensus recorded an authenticated conflict. `Source` identifies the history source tried during synchronization. The last Common Head is still available after restart, with an empty source. Pruning requires exactly two independent archives. Once both replays succeed, the command returns the range and the Common Head at its end.
+For a Full or Archive observer, compare the configured `Retention.Mode` with the current history `Ranges`. `FirstRecord` is the first locally installed replay input and is zero when the range is empty. A node recovered from finalized DA serves unsigned inputs when the evidence and current approval permit replay. A signed source serves retained Records even after it prunes their state Witnesses. The syncing node authenticates the L1 source and replays once from its installed parent state. For recovered heights it checks the signed decision window start in the final Record or authenticated replay input. Use an Archive with the required coverage to retrieve an old state Witness. `CLStateFrom` reports the state boundary, and `WitnessPrunedThrough` reports the consecutive pruned Witness prefix. Manual Witness pruning can also leave gaps above that prefix. `L1Source` reports the published and applied source roots, Beacon slot, execution block number, and timestamp. `GET /metrics` reports H/S/E, source time, sync status, background stream and byte budgets, and cumulative rejections. `Head.H` and `Head.E` are the last successfully installed native and execution heights. `checking_source` indicates that source checks are in progress. `syncing` means local replay has advanced, and `waiting_header` means a responding source supplied no height that can be installed next. For `waiting_source`, check seed nodes, advertised addresses, and reachability. For `blocked_history`, check `Source` and `Reason` and inspect the signed Record and required L1 source proof at the next height on that peer. `safety_halt` indicates that consensus recorded an authenticated conflict. `Source` identifies the history source tried during synchronization. The last Common Head is still available after restart, with an empty source. Pruning requires exactly two independent archives. Once both replays succeed, the command returns the range and the Common Head at its end.
 
 ### Replay Witness budget
 
@@ -202,7 +202,7 @@ Determine the approved recovery program separately for each interval. For every 
 
 Every node, including an observer without a local signer, needs signer approval for each applicable historical program before reclaiming original CL signatures or releasing the corresponding custody obligations. Check the finalized certificate, retention window, pins and outstanding duties. With observer approval alone, the node keeps the original signatures and its pruning watermark stays unchanged.
 
-A signing node also checks signer approval and archive coverage before retiring its journal. An independent Signature Proof installed before or after a finalized certificate remains available for replay and reconciliation if observer or signer approval changes. This applies only to heights covered by the verified proof, including after native sidecar release. Keep the proof, certificate and record bindings together. A missing binding on an otherwise unauthenticated height or a corrupt certificate stops recovery even after state rotation. Restore the complete verified history before retrying. A Signature Proof alone cannot authorize signature reclamation, Prepared custody release or journal retirement.
+A signing node also checks signer approval and archive coverage before retiring its journal. An independent Signature Proof installed before or after a finalized certificate remains available for replay and reconciliation if observer or signer approval changes. This applies only to heights covered by the verified proof, including after native sidecar release. Keep the proof, certificate and record bindings together. A missing binding on an otherwise unauthenticated height or a corrupt bound certificate blocks every operation that depends on it. After rotation, [check the retained inputs](#check-retained-history-after-a-restart) separately from the current head. A Signature Proof alone cannot authorize signature reclamation, Prepared custody release or journal retirement.
 
 Maintenance advances one whole Accepted range at a time. Missing even one Blob of its last Batch in either domain keeps all signatures in the range and the previous cursor. To run the same check manually, use `metis-node history prune-signatures --datadir DATA`. The response includes the durable height, AcceptedID, domains, reclaimed sidecar count and logical bytes. Read the indexed `BatchCommitment` from the matching `RangeAccepted` event. Query `GET /signature-coverage/<BatchCommitment>` on the admin endpoint using the 0x-prefixed hash. The receipt covers the whole interval and identifies the AcceptedID and both verified domains. An individual BatchID has no receipt, even for a singleton. Current mount health comes from fresh recovery. When caught up, maintenance rechecks the pruned prefix hourly. Repair a failed mount and repeat the check. Monitor `metis_signature_pruned_through_height`, `metis_signature_prune_lag_heights`, `metis_signature_released_bytes_total` and `metis_signature_compaction_disk_delta_bytes`. Compare the CL watermark with `metis_signer_retired_through_height` on signing nodes. The CL delta includes concurrent writes. `metis_signer_compaction_disk_delta_bytes` reports the corresponding file-size change for the separate Signer Journal compaction. A proof-only height contributes zero removed sidecars.
 
@@ -219,6 +219,42 @@ A restored old Signer Journal cannot establish that it contains the latest unfin
 ### Recovery before automatic state rotation
 
 Each Archive persists a snapshot of the verified registered checkpoint C under `recovery-snapshots/<AcceptedID>.<RegisteredID>.json`. Before reclaiming state, the Full node independently restores C from each Archive and replays to the same pinned Common Head T. It also verifies the retired interval from its preceding recovery baseline through C using each Archive separately. Missing or invalid required data blocks reclamation. The Archives retain these materials after handoff. Confirm actual fault-domain independence and recovery time during release acceptance.
+
+### Check retained history after a restart
+
+Use [local status](#check-the-running-node) to identify the state checkpoint C
+(`Ranges.CLStateFrom`) and installed head T (`Head.H`). S is the original
+snapshot height or Genesis. Only a non-signing node that has rotated past S
+can defer checking retained inputs from S+1 through C. This is automatic.
+Startup still verifies the anchors, CL and EL state, Outbox and L1 finality,
+preserves any safety halt, recovers pending writes and range installations,
+and executes C+1 through T. A proof needed for startup is checked across
+its entire required interval, even when it starts before C.
+
+To test a retained input, enable the [`metis` HTTP namespace](#json-rpc-endpoints)
+and set `H` to a hexadecimal native height above S and at or below C.
+For example, use `0x1` for H1 on a node that started at Genesis.
+
+```sh
+RPC_URL=http://127.0.0.1:8545/
+H=0x1
+jq -nc --arg h "$H" '{jsonrpc:"2.0",id:1,method:"metis_getReplayRecord",params:[$h]}' |
+  curl -fsS -H 'Content-Type: application/json' --data-binary @- "$RPC_URL" |
+  jq -e 'if .error then error(.error.message) else (.result | startswith("0x")) end'
+```
+
+`true` confirms the requested replay input is available. Use
+`metis_getSignedRecord` to check for the original signed bytes. A published
+head or an advertised range alone guarantees neither result. The first
+read can require verifying a complete proof interval. Later reads can
+reuse successful checks in memory and still require current authorization.
+
+On failure, check the requested height, [authentication failures](node-observability.md#synchronization-storage-and-historical-queries),
+storage health and approval for the interval. Restore missing or damaged
+history and its evidence from a verified backup or [replay into a fresh directory](da-settlement.md#replay-from-the-s3-archive).
+Retry the same height. Unrelated history can remain available. If the node
+reports `safety_halt`, preserve the conflicting evidence and keep signing
+disabled pending investigation.
 
 ### Recover a missing Witness through a Gateway
 

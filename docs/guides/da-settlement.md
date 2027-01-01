@@ -303,7 +303,19 @@ records return `SIGNATURE_AUTH_PENDING` at the first required height.
 A local `settlement-live.sh` run uses a separate development build with
 `metis_dev_recovery` and an explicit `METIS_RECOVERY_APPROVAL` pin written
 by deployment. Use that same build and pin to reopen its unsigned test data.
-A damaged stored L1 proof prevents unsigned restart. Rotation moves the execution anchor but keeps earlier history. If an interval loses unsigned approval, every retained record that depended on it needs independent authentication to reopen. A partially covering Signature Proof leaves the remaining heights blocked. Restore the required approval before retrying. A failed reopen reports no verified progress.
+A damaged stored L1 publication proof prevents reopening the recovered
+workspace. A [rotated observer](full-and-archive.md#check-retained-history-after-a-restart)
+can defer rebuilding earlier local inputs and Manifests that startup
+does not use.
+
+Before `replay finalized --resume` skips a saved interval above the original
+snapshot, it rechecks the complete interval, including the ordered Batch
+commitments, current replay authority at every height and any supplied
+UPDATE History. If unsigned approval has been withdrawn, supply independent
+authentication for every affected height. A standalone Signature Proof
+covers only its own heights and cannot excuse a damaged bound certificate.
+A failed reopen reports no verified progress. Keep the last complete
+checkpoint, restore the required evidence or approval and retry.
 
 For online recovery configure `History.SettlementRoute` and
 `History.FinalityEvidence` for the same deployment. Keep the complete node

@@ -56,6 +56,13 @@ Use `rpc_modules` on the connection you intend to use. It lists namespaces. Chec
 | `-32001` | Required local history is unavailable. Inspect `Ranges` in `metis-node status` for CL state (H), EL state, proofs, traces and indexes (E), first record and Witness pruning. Check signature retention separately. Retry the same target on a node with [the required history](full-and-archive.md#history-retention). |
 | `-32601` / `-32602` | Check the role, method and transport namespace for a missing method. Check argument encoding and limits for invalid parameters. |
 
+After state rotation, `metis_getCommonHead` can verify a checkpoint independently
+of its replay inputs. Use [a retained history query](full-and-archive.md#check-retained-history-after-a-restart)
+to check the inputs themselves. `metis_getReplayRecord` needs authenticated
+inputs and `metis_getSignedRecord` needs the original signed bytes. Missing
+evidence, failed verification and storage errors can fail a request within
+the advertised range.
+
 The [WS and IPC delivery budget](full-and-archive.md#json-rpc-endpoints) counts pending execution heights per connection. It excludes the interval being written. If 128 or more heights are pending when the next execution interval is published, the node disconnects the client.
 
 Save the last fully processed E per stream. After a disconnect or slow-reader eviction, resubscribe first and buffer new notifications. Read the present E, then fetch the missing blocks or `eth_getLogs` through that E, starting at the next unprocessed height. Merge buffered events in order and deduplicate by block hash and, for logs, log index. An atomic range installation can deliver several consecutive execution blocks. A consensus-only height produces no execution event.
