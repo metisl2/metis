@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -462,7 +463,8 @@ func (a *Archive) Size() (bytes uint64, err error) {
 }
 
 // Prune advances the authenticated floor and removes expired unreferenced
-// intervals. Installed heights can no longer hold signing obligations.
+// intervals. Signers pass the published root to protect their next UPDATE.
+// Collection-only nodes pass a zero root. Installed heights release their pins.
 func (a *Archive) Prune(now time.Time, retention time.Duration, height uint64, parent common.Hash) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -476,11 +478,7 @@ func (a *Archive) Prune(now time.Time, retention time.Duration, height uint64, p
 		return err
 	}
 	if retention > 0 {
-		cutoff := now.Add(-retention)
-		if err := a.expireCandidates(b, cutoff, parent, pinned); err != nil {
-			return err
-		}
-		if err := a.advanceFloor(b, cutoff); err != nil {
+		if err := a.pruneHistory(b, now.Add(-retention), parent, pinned); err != nil {
 			return err
 		}
 	}
@@ -511,9 +509,14 @@ func (a *Archive) expirePins(b ethdb.Batch, height uint64) (map[string]bool, err
 	return pinned, nil
 }
 
-func (a *Archive) expireCandidates(b ethdb.Batch, cutoff time.Time, parent common.Hash, pinned map[string]bool) error {
-	// Keep the oldest usable interval for the currently published parent, so
-	// an outage does not remove the only bounded route forward.
+func (a *Archive) pruneHistory(b ethdb.Batch, cutoff time.Time, parent common.Hash, pinned map[string]bool) error {
+	// Keep the first bounded hop and the rolling suffix that starts there.
+	// Until a hop exists, a signer can prune only through its known parent.
+	// Startup may run retention before preparation has indexed any witness.
+	var through uint64
+	if parent == (common.Hash{}) {
+		through = math.MaxUint64
+	}
 	fallback, err := a.oldestCandidate(parent)
 	if err != nil {
 		return err
@@ -521,27 +524,34 @@ func (a *Archive) expireCandidates(b ethdb.Batch, cutoff time.Time, parent commo
 	candidates := a.db.NewIterator([]byte(candidateMetaPrefix), nil)
 	defer candidates.Release()
 	for candidates.Next() {
-		proof := append([]byte(candidatePrefix), candidates.Key()[len(candidateMetaPrefix):]...)
-		if pinned[string(proof)] || bytes.Equal(candidates.Key(), fallback) {
-			continue
-		}
 		var v candidateMeta
 		if err := json.Unmarshal(candidates.Value(), &v); err != nil {
 			return err
 		}
-		if !v.Seen.After(cutoff) {
-			if err := b.Delete(candidates.Key()); err != nil {
-				return err
-			}
-			if err := b.Delete(proof); err != nil {
-				return err
-			}
+		if bytes.Equal(candidates.Key(), fallback) {
+			through = v.Slot
+			continue
+		}
+		interval := candidates.Key()[len(candidateMetaPrefix):]
+		// The previous parent's witness may still identify the installed slot.
+		if fallback == nil && bytes.HasSuffix(interval, parent[:]) {
+			through = v.Slot
+		}
+		proof := append([]byte(candidatePrefix), interval...)
+		if pinned[string(proof)] || v.Seen.After(cutoff) {
+			continue
+		}
+		if err := b.Delete(candidates.Key()); err != nil {
+			return err
+		}
+		if err := b.Delete(proof); err != nil {
+			return err
 		}
 	}
 	if err := candidates.Error(); err != nil {
 		return err
 	}
-	return nil
+	return a.advanceFloor(b, cutoff, through)
 }
 
 func (a *Archive) oldestCandidate(parent common.Hash) ([]byte, error) {
@@ -565,7 +575,7 @@ func (a *Archive) oldestCandidate(parent common.Hash) ([]byte, error) {
 	return fallback, nil
 }
 
-func (a *Archive) advanceFloor(b ethdb.Batch, cutoff time.Time) error {
+func (a *Archive) advanceFloor(b ethdb.Batch, cutoff time.Time, through uint64) error {
 	state, ok, err := readArchiveValue[archiveCursor](a.db, cursorKey)
 	if err != nil {
 		return err
@@ -574,23 +584,31 @@ func (a *Archive) advanceFloor(b ethdb.Batch, cutoff time.Time) error {
 	if err != nil {
 		return err
 	}
-	if !ok || pending || state.Floor >= state.Tip {
+	if !ok || pending || state.Floor >= state.Tip || state.Floor >= through {
 		return nil
 	}
 	entries := a.db.NewIterator([]byte(entryPrefix), binary.BigEndian.AppendUint64(nil, state.Floor))
 	defer entries.Release()
 	var floor archivedAnchor
+	var floorKey []byte
 	for entries.Next() {
+		// A relayed candidate can fall between local checkpoints. Delete
+		// the preceding row only after its replacement is reachable.
+		if binary.BigEndian.Uint64(entries.Key()[len(entryPrefix):]) > through {
+			break
+		}
 		var v archivedAnchor
 		if err := json.Unmarshal(entries.Value(), &v); err != nil {
 			return err
 		}
-		floor = v
+		if floorKey != nil {
+			if err := b.Delete(floorKey); err != nil {
+				return err
+			}
+		}
+		floor, floorKey = v, bytes.Clone(entries.Key())
 		if v.Anchor.BeaconSlot == state.Tip || v.Seen.After(cutoff) {
 			break
-		}
-		if err := b.Delete(entries.Key()); err != nil {
-			return err
 		}
 	}
 	if err := entries.Error(); err != nil {

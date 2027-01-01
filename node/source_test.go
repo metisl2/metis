@@ -640,6 +640,7 @@ func TestAnchorPublishInterval(t *testing.T) {
 	}
 	commit := func(want common.Hash) {
 		t.Helper()
+		before, parent := n.Head(), n.SourceStatus().Published
 		raw, err := n.Produce(t.Context(), &clock, validator, seq, protocol.Quote{BidGwei: 1})
 		if err != nil {
 			t.Fatal(err)
@@ -647,8 +648,8 @@ func TestAnchorPublishInterval(t *testing.T) {
 		if err := n.Import(t.Context(), raw); err != nil {
 			t.Fatal(err)
 		}
-		if status := n.SourceStatus(); status.Published != want {
-			t.Fatalf("published %s, want %s", status.Published, want)
+		if status := n.SourceStatus(); n.Head().E != before.E+1 || status.Published != want || status.Applied != parent {
+			t.Fatalf("E%d published %s applied %s, want E%d published %s applied %s", n.Head().E, status.Published, status.Applied, before.E+1, want, parent)
 		}
 	}
 

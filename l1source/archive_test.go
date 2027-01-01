@@ -337,6 +337,114 @@ func TestL1ArchiveSelectionAndPinnedRetention(t *testing.T) {
 	}
 }
 
+func TestPublicationSurvivesPruning(t *testing.T) {
+	authority, evidence, first, second := sourceArchiveFixture(t)
+	parent, err := Authenticate(authority, evidence)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Each authenticated hop fits, but the joined witness must stop at EL #25.
+	rawFirst, err := json.Marshal(first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawSecond, err := json.Marshal(second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	limit := max(len(rawFirst), len(rawSecond))
+	identify := func(a Anchor) (common.Hash, error) { return a.Finality, nil }
+	for _, tc := range []struct {
+		name              string
+		pruneFirst, relay bool
+	}{
+		{name: "prepared before pruning"},
+		{name: "pruning before first preparation", pruneFirst: true},
+		{name: "relayed candidate between checkpoints", relay: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db, err := pebble.New(t.TempDir(), 16, 16, "", false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = db.Close() }()
+			a := NewArchive(db, authority)
+			start := time.Unix(1000, 0)
+			if err := a.Seed(evidence, start); err != nil {
+				t.Fatal(err)
+			}
+			intervals := []History{first, second}
+			if tc.relay {
+				middle, err := first.Successor(authority, parent)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := a.OfferWitness(parent, rawFirst, identify, start); err != nil {
+					t.Fatal(err)
+				}
+				joined := joinHistory(parent, archivedAnchor{Anchor: middle, History: first}, second, &first)
+				intervals = []History{*joined}
+			}
+			for _, h := range intervals {
+				if err := a.Import(h, start); err != nil {
+					t.Fatal(err)
+				}
+			}
+			// Without RPC, the archive must supply both hops even after
+			// every row has aged past retention.
+			installed := parent
+			prune := func(cycle uint64) {
+				t.Helper()
+				if err := a.Prune(start.Add(time.Duration(cycle)*time.Hour), 2*time.Minute, cycle, installed.Finality); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.pruneFirst {
+				prune(1)
+			}
+			for _, step := range []struct {
+				cycle, number uint64
+				prepareErr    error
+			}{
+				{2, 25, ErrHistoryTooLarge},
+				{3, 32, nil},
+			} {
+				cycle, want := step.cycle, step.number
+				collector := Collector{Archive: a}
+				err := collector.Prepare(t.Context(), installed, installed.Finality, identify, limit)
+				if !errors.Is(err, step.prepareErr) {
+					t.Fatalf("prepare from EL #%d: got %v, want %v", installed.Number, err, step.prepareErr)
+				}
+				prune(cycle)
+				a = NewArchive(db, authority)
+				root, ok, err := a.Select(installed.Finality, start.Add(time.Duration(cycle)*time.Hour), DefaultAnchorMaturity)
+				if err != nil || !ok {
+					t.Fatalf("no mature successor to EL #%d: %v", installed.Number, err)
+				}
+				raw, found, err := a.Witness(installed.Finality, root)
+				if err != nil || !found || len(raw) > limit {
+					t.Fatalf("EL #%d witness: found %t, size %d, limit %d, err %v", want, found, len(raw), limit, err)
+				}
+				var h History
+				if err := json.Unmarshal(raw, &h); err != nil {
+					t.Fatal(err)
+				}
+				installed, err = h.Successor(authority, installed)
+				if err != nil || installed.Number != want || installed.Finality != root {
+					t.Fatalf("got EL #%d, want #%d: %v", installed.Number, want, err)
+				}
+				prune(cycle)
+			}
+			if tip, err := a.Visit(nil); err != nil || tip.Number != 32 {
+				t.Fatalf("retained tip EL #%d: %v", tip.Number, err)
+			}
+			if count, err := a.Count(); err != nil || count != 0 {
+				t.Fatalf("retained %d consumed intervals: %v", count, err)
+			}
+		})
+	}
+}
+
 func TestOfflineImportPreservesPendingL1Observation(t *testing.T) {
 	authority, evidence, first, second := sourceArchiveFixture(t)
 	db, err := pebble.New(t.TempDir(), 16, 16, "", false)

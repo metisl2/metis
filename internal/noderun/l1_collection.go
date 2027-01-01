@@ -167,7 +167,10 @@ func (s *service) maintainL1Retention(ctx context.Context) {
 	defer ticker.Stop()
 	for ctx.Err() == nil {
 		s.mu.Lock()
-		_, root := s.node.PublishedL1Anchor()
+		var root common.Hash
+		if s.signer != nil {
+			_, root = s.node.PublishedL1Anchor()
+		}
 		height, halted := s.node.Head().H, s.node.Halted()
 		s.mu.Unlock()
 		if halted {
