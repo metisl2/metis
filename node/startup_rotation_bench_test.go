@@ -387,7 +387,7 @@ func rotateStartupFixture(b testing.TB, n *Node, root string, proof *publication
 
 // Decode independent signed inputs before timing local comparison, Witness,
 // publication and execution openings, and JSON encoding to a discard sink.
-func transitionInputs(b *testing.B, history string, through uint64) []protocol.ReplayRecord {
+func transitionInputs(b testing.TB, history string, through uint64) []protocol.ReplayRecord {
 	b.Helper()
 	inputs := make([]protocol.ReplayRecord, through)
 	for i := range inputs {
@@ -409,8 +409,9 @@ func transitionInputs(b *testing.B, history string, through uint64) []protocol.R
 
 func writeTransitionStream(b *testing.B, view *History, inputs []protocol.ReplayRecord) {
 	b.Helper()
+	stream := view.TransitionStream()
 	for i := range inputs {
-		if err := view.WriteTransition(b.Context(), io.Discard, &inputs[i]); err != nil {
+		if _, err := stream.WriteTransition(b.Context(), io.Discard, &inputs[i]); err != nil {
 			b.Fatal(err)
 		}
 	}

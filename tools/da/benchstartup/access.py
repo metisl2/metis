@@ -33,6 +33,10 @@ def overlay(output):
     insert("internal/publication/route.go", "func (r Route) VerifyRegistration(", 'println("event:registration")')
     insert("l1source/checkpoint/accepted.go", "func (a Anchor) VerifyAccepted(", 'println("event:accepted")')
     insert("chainview/source.go", "func (n *View) InstalledPublication(", 'println("event:parent")')
+    # The stream resolves a parent directly only on startup, discontinuity
+    # or fallback. Keep counting those independent lookups across revisions.
+    if Path("node/transition_stream.go").is_file():
+        insert("node/transition_stream.go", "head, err = v.Records().InstalledHeadAt(h)", 'println("event:parent")')
     # Count entry to the DA restore path regardless of the result.
     insert("internal/l1sync/da_index.go", "func (s *Sync) restoreDA()", 'println("event:da")')
     insert("node/startup_bench_test.go", "b.ResetTimer()", 'println("begin", b.Name())')

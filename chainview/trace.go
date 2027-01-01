@@ -153,19 +153,41 @@ func (n *View) ParentProjection(parent *types.Header, current common.Hash, input
 	return genesis.HistoricalProjection(input, current)
 }
 
-func (n *View) publicationAt(h *types.Header) (common.Hash, error) {
+// PublicationOrigin returns a pinned root or the slot of the Replay
+// that produced the installed EL block. A caller resolving a slot must
+// authenticate its Replay and match the block's execution hash.
+func (n *View) PublicationOrigin(head protocol.Head) (common.Hash, *uint64, error) {
+	h, _, err := n.installedExecutionHeader(head)
+	if err != nil {
+		return common.Hash{}, nil, err
+	}
+	return n.publicationOrigin(h)
+}
+
+func (n *View) publicationOrigin(h *types.Header) (common.Hash, *uint64, error) {
 	if n.base != nil && h.Hash() == n.base.ExecutionHash {
-		return n.base.Root, nil
+		return n.base.Root, nil, nil
 	}
 	// The imported block can precede the current state checkpoint. Its
 	// producing slot has no local Replay, including for inherited heads.
 	if n.base != nil && n.historyBase != nil && h.Hash() == n.historyBase.ExecutionHash {
-		return n.base.HistoryRoot, nil
+		return n.base.HistoryRoot, nil, nil
 	}
 	if h.Number.Uint64() == n.image.Execution.Number {
-		return n.anchorRoot, nil
+		return n.anchorRoot, nil, nil
 	}
-	r, err := n.InstalledReplay(*h.SlotNumber)
+	if h.SlotNumber == nil {
+		return common.Hash{}, nil, errors.New("source execution slot unavailable")
+	}
+	return common.Hash{}, h.SlotNumber, nil
+}
+
+func (n *View) publicationAt(h *types.Header) (common.Hash, error) {
+	root, slot, err := n.publicationOrigin(h)
+	if err != nil || slot == nil {
+		return root, err
+	}
+	r, err := n.InstalledReplay(*slot)
 	if err != nil {
 		return common.Hash{}, err
 	}

@@ -324,7 +324,7 @@ func (n *History) TransitionWitness(ctx context.Context, record *protocol.Replay
 	if !local.EqualInputs(record) {
 		return TransitionWitness{}, fmt.Errorf("replay at H%d differs from installed history", h)
 	}
-	return n.openTransition(ctx, &local)
+	return n.openTransition(ctx, &local, nil)
 }
 
 // WriteTransition streams one conditional STF input. The decision in
@@ -335,6 +335,10 @@ func (n *History) WriteTransition(ctx context.Context, out io.Writer, record *pr
 	if err != nil {
 		return err
 	}
+	return writeTransition(out, record, material)
+}
+
+func writeTransition(out io.Writer, record *protocol.ReplayRecord, material TransitionWitness) error {
 	raw, err := protocol.MarshalSSZ(record)
 	if err != nil {
 		return err
@@ -359,7 +363,7 @@ func (n *History) WriteTransition(ctx context.Context, out io.Writer, record *pr
 	}{raw, material.Witness, opening.Header, requests, bal, material.Source})
 }
 
-func (n *History) openTransition(ctx context.Context, record *protocol.ReplayRecord) (out TransitionWitness, err error) {
+func (n *History) openTransition(ctx context.Context, record *protocol.ReplayRecord, parent *protocol.SourcePublication) (out TransitionWitness, err error) {
 	h := record.Header.Height
 	defer func() {
 		if err != nil {
@@ -367,7 +371,7 @@ func (n *History) openTransition(ctx context.Context, record *protocol.ReplayRec
 			err = fmt.Errorf("transition at H%d: %w", h, err)
 		}
 	}()
-	// Both callers have authenticated this exact input on the pinned
+	// Callers have authenticated this exact input on the pinned
 	// view. Bind its header directly to the installed commit and EL
 	// header without opening the same evidence again for its BlockID.
 	out.Head, err = n.rawRecords().HeadAt(record.Header)
@@ -383,9 +387,11 @@ func (n *History) openTransition(ctx context.Context, record *protocol.ReplayRec
 		return out, fmt.Errorf("source: %w", err)
 	}
 	if len(out.Source) == 0 {
-		parent, err := n.readView().InstalledPublication(h - 1)
-		if err != nil {
-			return out, fmt.Errorf("parent publication: %w", err)
+		if parent == nil {
+			parent, err = n.WithContext(ctx).InstalledPublication(h - 1)
+			if err != nil {
+				return out, fmt.Errorf("parent publication: %w", err)
+			}
 		}
 		if consensus.PlansUpdate(record, parent) {
 			return out, errors.New("missing UPDATE history")
@@ -459,7 +465,7 @@ func (n *History) ExportArchive(ctx context.Context, h uint64) (Archive, error) 
 	if err != nil {
 		return Archive{}, err
 	}
-	m, err := n.openTransition(ctx, &replay)
+	m, err := n.openTransition(ctx, &replay, nil)
 	if err != nil {
 		return Archive{}, err
 	}

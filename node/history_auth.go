@@ -37,13 +37,20 @@ func (v *History) TransportRecords() chainview.Records { return v.rawRecords() }
 
 func (v *History) Records() chainview.Records {
 	records := v.rawRecords().WithContext(v.context())
-	if v.offline {
-		return records.AuthenticateThrough(v.head.H, recordVerifier{v})
-	}
-	if v.deferHistory() {
-		return records.AuthenticateThrough(v.base.Head.H, recordVerifier{v})
+	if through := v.authenticateThrough(); through != 0 {
+		return records.AuthenticateThrough(through, recordVerifier{v})
 	}
 	return records
+}
+
+func (v *History) authenticateThrough() uint64 {
+	if v.offline {
+		return v.head.H
+	}
+	if v.deferHistory() {
+		return v.base.Head.H
+	}
+	return 0
 }
 
 type recordVerifier struct{ view *History }
@@ -178,19 +185,24 @@ func (n *History) originalReplay(h uint64, raw []byte) (protocol.ReplayRecord, e
 }
 
 func (n *History) authenticatedReplay(h uint64, use replayUse) (protocol.ReplayRecord, error) {
+	r, _, err := n.checkedReplay(h, use)
+	return r, err
+}
+
+func (n *History) checkedReplay(h uint64, use replayUse) (protocol.ReplayRecord, *replayCursor, error) {
 	var empty protocol.ReplayRecord
 	if err := n.context().Err(); err != nil {
-		return empty, err
+		return empty, nil, err
 	}
-	r, _, err := n.readAuthenticated(h, use)
+	r, cursor, err := n.readAuthenticated(h, use)
 	if err != nil {
 		if n.metrics != nil && !errors.Is(err, context.Canceled) {
 			n.metrics.HistoryFailures.WithLabelValues(telemetry.Result(err)).Inc()
 			n.metrics.Logger.Debug("Historical replay authentication failed", "height", h, "error", err)
 		}
-		return empty, fmt.Errorf("authenticate H%d: %w", h, err)
+		return empty, nil, fmt.Errorf("authenticate H%d: %w", h, err)
 	}
-	return r, nil
+	return r, cursor, nil
 }
 
 // Unsigned reads return the evidence used so a delayed commit can
@@ -229,4 +241,45 @@ func (n *History) readAuthenticated(h uint64, use replayUse) (protocol.ReplayRec
 		return r, nil, err
 	}
 	return r, w.replayCursor, n.checkRecord(h, &r)
+}
+
+// replayPermission identifies the mutable authority used for one read.
+// It is not a cached grant. Signed records and independent proofs need
+// no release approval within the same generation.
+type replayPermission struct {
+	certificate    *finalizedRangeEvidence
+	offlineThrough uint64
+}
+
+func (v *History) replayPermission(h uint64, cursor *replayCursor) replayPermission {
+	if cursor == nil || cursor.signatureRange.start != 0 {
+		return replayPermission{}
+	}
+	if f := cursor.finalityRange; f.certificate != nil && f.denied == nil {
+		return replayPermission{certificate: f.certificate}
+	}
+	return replayPermission{offlineThrough: v.recovery.at(h).end}
+}
+
+func (p replayPermission) check(v *History) error {
+	if p.certificate != nil {
+		return v.checkCertificatePermission(p.certificate)
+	}
+	if p.offlineThrough != 0 {
+		return v.recovery.policy.Check(p.offlineThrough)
+	}
+	return nil
+}
+
+func (v *History) checkCertificatePermission(f *finalizedRangeEvidence) error {
+	if v.coordinator.VerifyFinality != nil {
+		cert, err := readFinalizedCertificate(v.cl, v.image.NetworkInstanceID(), f.Record.ID)
+		if err != nil {
+			return err
+		}
+		_, err = v.coordinator.verifyFinality(v.image, &cert)
+		return err
+	}
+	_, err := f.Opening.CheckReplayPolicy(v.image, f.Record, f.Manifests.First())
+	return err
 }

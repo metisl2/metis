@@ -107,29 +107,18 @@ func (v *History) witnessPermissions(from, through uint64) (witnessPermissions, 
 		if err != nil {
 			return p, err
 		}
-		if cursor == nil || cursor.signatureRange.start != 0 {
-			continue // Original signatures and independent proofs have no release policy.
+		perm := v.replayPermission(h, cursor)
+		if f := perm.certificate; f != nil {
+			p.certificates[f.Record.ID] = f
 		}
-		if f := cursor.finalityRange; f.certificate != nil && f.denied == nil {
-			p.certificates[f.id] = f.certificate
-		} else {
-			p.offlineThrough = max(p.offlineThrough, v.recovery.at(h).end)
-		}
+		p.offlineThrough = max(p.offlineThrough, perm.offlineThrough)
 	}
 	return p, nil
 }
 
 func (p witnessPermissions) check(v *History) error {
-	for id, f := range p.certificates {
-		if v.coordinator.VerifyFinality != nil {
-			cert, err := readFinalizedCertificate(v.cl, v.image.NetworkInstanceID(), id)
-			if err != nil {
-				return err
-			}
-			if _, err := v.coordinator.verifyFinality(v.image, &cert); err != nil {
-				return err
-			}
-		} else if _, err := f.Opening.CheckReplayPolicy(v.image, f.Record, f.Manifests.First()); err != nil {
+	for _, f := range p.certificates {
+		if err := v.checkCertificatePermission(f); err != nil {
 			return err
 		}
 	}
