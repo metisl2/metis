@@ -205,7 +205,7 @@ metis-da inputs export --network "$SOURCE" --datadir "$CLOSED_NODE" \
   --accepted-id "$ACCEPTED_ID" --blobs confirmed.blobs "$FIRST_BATCH_ID" "$SECOND_BATCH_ID"
 ```
 
-Check the summary’s Target, parent, post-state and Outbox. Every included settlement endpoint and exact Batch partition must match. Omit both evidence flags to use the live canonical route for unsettled work.
+Check the summary’s Target, parent, post-state and Outbox. Every included settlement endpoint and exact Batch partition must match. The node also checks previously authenticated AcceptedIDs before the selected Batches. A confirmed conflict stops the node and leaves the output files untouched. Preserve the node directory and evidence for investigation. Both export modes reject a halted node. Omit both evidence flags to use the live canonical route for unsettled work.
 
 ### Releasing completed Prepared witnesses
 

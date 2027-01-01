@@ -121,6 +121,7 @@ func testFinalizedPreparedReuse(t *testing.T, approved bool) {
 	if _, err := publication.Prefix(image, pubs[1:]); err == nil {
 		t.Fatal("skipped first authenticated interval")
 	}
+	ids := []common.Hash{frozen[0].ID, frozen[1].ID}
 	if !approved {
 		t.Run("unverified progress", func(t *testing.T) {
 			for _, test := range []struct {
@@ -168,8 +169,43 @@ func testFinalizedPreparedReuse(t *testing.T, approved bool) {
 			}
 		})
 		t.Run("same state different AcceptedID", func(t *testing.T) {
-			run.checkStoredIdentity(t, original)
+			run.checkStoredIdentity(t, original, func() error {
+				var out bytes.Buffer
+				err := replay.Finalized(t.Context(), &out, image, original, history, "", true, pubs, replay.BlobSources{})
+				if out.Len() != 0 {
+					t.Fatal("reported progress on conflict", out.String())
+				}
+				return err
+			})
 		})
+		for _, tc := range []struct {
+			name    string
+			batches []common.Hash
+		}{{"full", ids}, {"suffix", ids[1:]}} {
+			t.Run("export conflict/"+tc.name, func(t *testing.T) {
+				dir, outputs := t.TempDir(), t.TempDir()
+				if _, err := replay.Signed(t.Context(), image, dir, history, "", want.H, false, &want); err != nil {
+					t.Fatal(err)
+				}
+				opts := ExportOptions{L1Evidence: evidence, AcceptedID: target.AcceptedID,
+					Blobs: filepath.Join(outputs, "export.blobs"), Transitions: filepath.Join(outputs, "export.jsonl")}
+				export := func() error {
+					var out bytes.Buffer
+					err := ExportInputs(t.Context(), &out, store, dir, source, route, opts, tc.batches)
+					files, readErr := os.ReadDir(outputs)
+					if readErr != nil || len(files) != 0 || out.Len() != 0 {
+						t.Fatal("export published output despite conflict", files, out.Len(), readErr, err)
+					}
+					return err
+				}
+				run.checkStoredIdentity(t, dir, export)
+				// A halted node must reject even a live export before consulting the route.
+				opts.L1Evidence, opts.AcceptedID = "", common.Hash{}
+				if err := export(); !errors.Is(err, consensus.ErrSafetyHalt) {
+					t.Fatal("ignored persisted halt", err)
+				}
+			})
+		}
 		if err := replay.Finalized(ctx, &report, image, dst, native, "", false, pubs, blobs); err == nil || !bytes.Contains(report.Bytes(), []byte("SIGNATURE_AUTH_PENDING")) {
 			t.Fatal("expected native signature requirement", report.String(), err)
 		}
@@ -242,7 +278,6 @@ func testFinalizedPreparedReuse(t *testing.T, approved bool) {
 		// Reopening a fully verified target needs no further download.
 		blobs = replay.BlobSources{}
 	}
-	ids := []common.Hash{frozen[0].ID, frozen[1].ID}
 	t.Run("offline export", func(t *testing.T) {
 		// Re-export without a live settlement RPC or any signed source.
 		var summary bytes.Buffer
@@ -272,9 +307,7 @@ func testFinalizedPreparedReuse(t *testing.T, approved bool) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if bytes.Count(lines, []byte{'\n'}) != 5 {
-			t.Fatal("incomplete transitions")
-		}
+		checkExportedTransitions(t, image, original, lines)
 	})
 	t.Run("withdrawal on restart", func(t *testing.T) {
 		t.Setenv("METIS_RECOVERY_APPROVAL", "")
@@ -305,6 +338,62 @@ func testFinalizedPreparedReuse(t *testing.T, approved bool) {
 	t.Logf("Verified H%d/E%d %s, AcceptedID %s, Batches %s and %s", want.H, want.E, want.BlockID, target.AcceptedID, frozen[0].ID, frozen[1].ID)
 }
 
+// Derive the expected rows from an independent signed installation.
+func checkExportedTransitions(t *testing.T, image *genesis.Image, original string, lines []byte) {
+	t.Helper()
+	signed, err := node.OpenNode(original, image)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = signed.Close() }()
+	for h := uint64(1); h <= signed.Head().H; h++ {
+		line, rest, ok := bytes.Cut(lines, []byte{'\n'})
+		if !ok {
+			t.Fatalf("missing transition H%d", h)
+		}
+		lines = rest
+		var row struct {
+			Replay, Witness, Header, BAL hexutil.Bytes
+			Requests                     []hexutil.Bytes
+			Source                       json.RawMessage
+		}
+		if err := json.Unmarshal(line, &row); err != nil {
+			t.Fatalf("H%d: %v", h, err)
+		}
+		want, err := signed.History().ExportArchive(t.Context(), h)
+		if err != nil {
+			t.Fatal(err)
+		}
+		record, err := protocol.DecodeRecord(want.Record)
+		if err != nil {
+			t.Fatal(err)
+		}
+		replay, err := record.ReplayInputs()
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, err := protocol.MarshalSSZ(&replay)
+		if err != nil || !bytes.Equal(row.Replay, raw) || !bytes.Equal(row.Witness, want.Witness) || !bytes.Equal(row.Source, want.Source) {
+			t.Fatalf("H%d: replay, witness or source differs from signed history: %v", h, err)
+		}
+		header, requests := want.Header, want.Requests
+		if want.Candidate != nil {
+			header, requests = want.Candidate.Header, want.Candidate.Requests
+		}
+		if row.Header == nil || !bytes.Equal(row.Header, header) || !bytes.Equal(row.BAL, want.BAL) || row.Requests == nil || len(row.Requests) != len(requests) {
+			t.Fatalf("H%d: wrong execution opening", h)
+		}
+		for i, req := range requests {
+			if !bytes.Equal(row.Requests[i], req) {
+				t.Fatalf("H%d: wrong execution request %d", h, i)
+			}
+		}
+	}
+	if len(lines) != 0 {
+		t.Fatal("unexpected data after final transition")
+	}
+}
+
 // Change the historical program at the local verifier boundary, keeping
 // every state field and the Outbox identical to the verified H2 record.
 func (d finalizedDeployment) alternative(t *testing.T) (checkpoint.VerifiedAccepted, common.Hash) {
@@ -319,9 +408,9 @@ func (d finalizedDeployment) alternative(t *testing.T) (checkpoint.VerifiedAccep
 }
 
 // Model the durable identity left by a previous rotation.
-func (d finalizedDeployment) checkStoredIdentity(t *testing.T, dir string) {
+func (d finalizedDeployment) checkStoredIdentity(t *testing.T, dir string, operation func() error) {
 	t.Helper()
-	image, history, pubs, want := d.image, filepath.Join(d.root, "history"), d.pubs, d.head
+	image, want := d.image, d.head
 	other, id := d.alternative(t)
 	path := filepath.Join(dir, "genesis", "cl")
 	db, err := pebble.New(path, 16, 16, "", false)
@@ -332,8 +421,7 @@ func (d finalizedDeployment) checkStoredIdentity(t *testing.T, dir string) {
 	if err := errors.Join(db.Put(key, id[:]), db.Close()); err != nil {
 		t.Fatal(err)
 	}
-	var out bytes.Buffer
-	if err := replay.Finalized(t.Context(), &out, image, dir, history, "", true, pubs, replay.BlobSources{}); !errors.Is(err, consensus.ErrSafetyHalt) {
+	if err := operation(); !errors.Is(err, consensus.ErrSafetyHalt) {
 		t.Fatal("missed identity conflict", err)
 	}
 	n, err := node.OpenNode(dir, image)

@@ -11,6 +11,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/crypto/kzg4844"
 
+	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/da"
 	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/prepared"
@@ -41,6 +42,9 @@ func ExportInputs(ctx context.Context, out io.Writer, db, dir, source, route str
 		return err
 	}
 	defer func() { _ = n.Close() }()
+	if n.Halted() {
+		return consensus.ErrSafetyHalt
+	}
 	a, err := da.OpenArchive(db, true)
 	if err != nil {
 		return err
@@ -54,7 +58,7 @@ func ExportInputs(ctx context.Context, out io.Writer, db, dir, source, route str
 	if err != nil {
 		return err
 	}
-	target, err := opts.target(ctx, img, n.History(), route, manifests)
+	target, err := opts.target(ctx, img, n, route, manifests)
 	if err != nil {
 		return err
 	}
@@ -228,7 +232,7 @@ func rangeFacts(ctx context.Context, n *metisnode.Node, records []protocol.Repla
 	return prover.CanonicalFacts(facts)
 }
 
-func (opts ExportOptions) target(ctx context.Context, img *genesis.Image, history *metisnode.History, route string, manifests da.SettledManifests) (da.SettlementTarget, error) {
+func (opts ExportOptions) target(ctx context.Context, img *genesis.Image, n *metisnode.Node, route string, manifests da.SettledManifests) (da.SettlementTarget, error) {
 	var target da.SettlementTarget
 	if opts.L1Evidence == "" && opts.AcceptedID == (common.Hash{}) {
 		view, err := settlementview.Read(ctx, route, img)
@@ -241,11 +245,12 @@ func (opts ExportOptions) target(ctx context.Context, img *genesis.Image, histor
 	if err != nil {
 		return target, err
 	}
-	if err := matchFinalizedExport(history, prefix, manifests); err != nil {
+	// An export may start after a conflicting AcceptedID in the same deployment.
+	proof, err := n.CheckRecoveryEndpoints(prefix)
+	if err != nil {
 		return target, err
 	}
-	proof, err := prefix[len(prefix)-1].FinalizedEvidence()
-	if err != nil {
+	if err := matchFinalizedExport(n.History(), prefix, manifests); err != nil {
 		return target, err
 	}
 	pinned := proof.Route()
