@@ -3,6 +3,7 @@ package noderun
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"io"
@@ -11,15 +12,90 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"github.com/ethereum/go-ethereum/common/hexutil"
+	gethrpc "github.com/ethereum/go-ethereum/rpc"
+	lpcrypto "github.com/libp2p/go-libp2p/core/crypto"
+	"github.com/libp2p/go-libp2p/core/peer"
+	ma "github.com/multiformats/go-multiaddr"
+
 	"github.com/metisl2/metis/internal/telemetry"
 	metisnode "github.com/metisl2/metis/node"
+	"github.com/metisl2/metis/p2p"
 	"github.com/metisl2/metis/protocol"
+	metisrpc "github.com/metisl2/metis/rpc"
 )
+
+// The rotated H2 checkpoint and signed H3-H5 suffix are still valid.
+// Withdrawal of the sole H1 permission affects trusted use, not transport.
+func checkDeferredHistoryReaders(t *testing.T, n *metisnode.Node) {
+	t.Helper()
+	ctx := t.Context()
+	_, denied := n.History().Records().InstalledReplay(1)
+	if denied == nil {
+		t.Fatal("unapproved history became readable")
+	}
+	server, err := metisrpc.NewServer(n.InstalledView, nil, nil)
+	checkArchiveError(t, err)
+	defer server.Stop()
+	client := gethrpc.DialInProc(server)
+	defer client.Close()
+	for _, method := range []string{"metis_getReplayRecord", "metis_getReplayInput", "metis_getOutboxHistoryHeader"} {
+		var reply json.RawMessage
+		err := client.CallContext(ctx, &reply, method, hexutil.Uint64(1))
+		if err == nil || !strings.Contains(err.Error(), denied.Error()) || len(reply) != 0 {
+			t.Fatalf("%s returned %s, %v, want %v", method, reply, err, denied)
+		}
+	}
+	var raw hexutil.Bytes
+	checkArchiveError(t, client.CallContext(ctx, &raw, "metis_getReplayRecord", hexutil.Uint64(3)))
+	if len(raw) == 0 || n.Halted() {
+		t.Fatal("failed history request affected signed suffix")
+	}
+
+	host := func() *p2p.Host {
+		key, _, err := lpcrypto.GenerateEd25519Key(rand.Reader)
+		checkArchiveError(t, err)
+		h, err := p2p.NewPublic(key, n.RouteAuthority(), ma.StringCast("/ip4/127.0.0.1/udp/0/quic-v1"))
+		checkArchiveError(t, err)
+		return h
+	}
+	source := service{liveChain: &liveChain{node: n}, host: host()}
+	defer func() { _ = source.host.Close() }()
+	source.serveArchiveHistory()
+	req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/committed/1?form=header", nil)
+	req.SetPathValue("height", "1")
+	resp := httptest.NewRecorder()
+	source.committed(resp, req)
+	if resp.Code != http.StatusInternalServerError || !strings.Contains(resp.Body.String(), denied.Error()) {
+		t.Fatalf("Builder received %d %s, want authentication error", resp.Code, resp.Body)
+	}
+
+	reader := host()
+	defer func() { _ = reader.Close() }()
+	id := source.host.ID()
+	checkArchiveError(t, reader.Connect(ctx, peer.AddrInfo{ID: id, Addrs: source.host.Addrs()}))
+	page, err := reader.HistoryAvailability(ctx, id, p2p.AvailabilityRequest{Height: 1})
+	checkArchiveError(t, err)
+	if page.HasRawSignatures || page.Record.Height != 1 {
+		t.Fatal("incorrect transport hint", page)
+	}
+	record, err := reader.FetchReplayRecord(ctx, id, page.Record)
+	checkArchiveError(t, err)
+	local, err := n.History().TransportRecords().InstalledReplay(1)
+	checkArchiveError(t, err)
+	if !local.EqualInputs(record) {
+		t.Fatal("transport returned different inputs")
+	}
+	if _, err := n.Records().InstalledReplay(1); err == nil || n.Halted() {
+		t.Fatal("content delivery authorized trusted use or halted the node", err)
+	}
+}
 
 type adminPipeListener struct {
 	addr net.Addr
@@ -194,6 +270,23 @@ func TestAdminDuringProduction(t *testing.T) {
 			var got protocol.Head
 			if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil || got != want {
 				t.Fatalf("head %s, want %+v", w.Body, want)
+			}
+		})
+		t.Run(stage+"/committed", func(t *testing.T) {
+			for _, form := range []string{"", "?form=header"} {
+				path := prefix + "/committed/" + strconv.FormatUint(want.H, 10) + form
+				w := read(t, path)
+				var response struct {
+					Head         protocol.Head
+					Record       []byte
+					ResultHeader *protocol.ResultHeader
+				}
+				if err := json.Unmarshal(w.Body.Bytes(), &response); err != nil || w.Code != http.StatusOK || response.Head != want {
+					t.Fatalf("%s: returned %d %s, want %+v", path, w.Code, w.Body, want)
+				}
+				if want.H != 0 && ((form == "") != (len(response.Record) != 0) || (form != "") != (response.ResultHeader != nil)) {
+					t.Fatalf("%s: wrong header or original signature availability", path)
+				}
 			}
 		})
 		t.Run(stage+"/status", func(t *testing.T) {

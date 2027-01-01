@@ -81,23 +81,25 @@ type metisAPI struct {
 }
 
 // NewServer serves views whose backing stores stay open for the server lifetime.
-func NewServer[V InstalledView](view func() V, pool Pool, clock Clock, opts ...Option) (*rpc.Server, error) {
+func NewServer(view func() *chainview.View, pool Pool, clock Clock, opts ...Option) (*rpc.Server, error) {
 	s := rpc.NewServer()
 	s.SetBatchLimits(node.DefaultConfig.BatchRequestLimit, node.DefaultConfig.BatchResponseMaxSize)
-	openState := func(context.Context) (InstalledView, func(), error) { return view(), func() {}, nil }
+	openState := func(ctx context.Context) (InstalledView, func(), error) {
+		return view().WithContext(ctx), func() {}, nil
+	}
 	err := node.RegisterApis(APIs(view, openState, pool, clock, nil, opts...), nil, s)
 	return s, err
 }
 
 // APIs constructs the services once so all transports share execution resources.
-func APIs[V InstalledView](view func() V, openState OpenState, pool Pool, clock Clock, events *Subscriptions, opts ...Option) []rpc.API {
+func APIs(view func() *chainview.View, openState OpenState, pool Pool, clock Clock, events *Subscriptions, opts ...Option) []rpc.API {
 	var o options
 	for _, opt := range opts {
 		opt(&o)
 	}
 	read := func() historyView { return view() }
 	eth := &ethAPI{openState: openState, read: read, pool: pool, oracle: execution.NewGasPriceOracle(read().ExecutionHistory().Config()), traceSlots: make(traceSlots, maxConcurrentTraces)}
-	native := newNativeAPI(read, openState)
+	native := newNativeAPI(func(ctx context.Context) historyView { return view().WithContext(ctx) }, openState)
 	native.replayConfig = o.replayConfig
 	apis := []rpc.API{
 		{Namespace: "eth", Service: eth},

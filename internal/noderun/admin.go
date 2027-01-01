@@ -173,9 +173,18 @@ func (s *service) exportArchive(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid height", 400)
 		return
 	}
-	archive, err := s.node.History().ExportArchive(r.Context(), height)
+	view := s.node.History().WithContext(r.Context())
+	if height <= view.Records().HistoryBaseHeight() || height > view.Head().H {
+		http.NotFound(w, r)
+		return
+	}
+	archive, err := view.ExportArchive(r.Context(), height)
 	if err != nil {
-		http.Error(w, err.Error(), 404)
+		if errors.Is(err, storage.ErrSignedRecordUnavailable) {
+			http.Error(w, err.Error(), http.StatusNotFound)
+		} else {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+		}
 		return
 	}
 	_ = json.NewEncoder(w).Encode(archive)
@@ -187,13 +196,14 @@ func (s *service) committed(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid height", http.StatusBadRequest)
 		return
 	}
-	s.mu.Lock()
-	if height > s.node.Head().H {
-		s.mu.Unlock()
+	// Published CL and EL history survives state rotation. Verifying a
+	// Builder request must not block installation or other core work.
+	view := s.node.History().WithContext(r.Context())
+	if height > view.Head().H {
 		http.NotFound(w, r)
 		return
 	}
-	records := s.node.Records()
+	records := view.Records()
 	// The builder checks network identity even when retained history starts at a snapshot.
 	head := records.GenesisHead()
 	if height != 0 {
@@ -205,28 +215,29 @@ func (s *service) committed(w http.ResponseWriter, r *http.Request) {
 	if err == nil && height != 0 {
 		if r.URL.Query().Get("form") == "header" {
 			var header protocol.ResultHeader
-			header, err = s.node.InstalledResultHeader(height)
+			header, err = view.InstalledResultHeader(height)
 			resultHeader = &header
 		} else {
 			record, err = records.InstalledRecord(height)
 		}
-		el = s.node.GetHeaderByHash(head.ExecutionHash)
-		if el == nil {
-			err = storage.ErrInstalledHeaderUnavailable
+		if err == nil {
+			el = view.GetHeaderByHash(head.ExecutionHash)
+			if el == nil {
+				err = storage.ErrInstalledHeaderUnavailable
+			}
 		}
 	}
 	// A proof import may still receive signatures. Only the persisted
 	// retirement cursor establishes permanent absence.
 	retired := false
 	if errors.Is(err, storage.ErrSignedRecordUnavailable) {
-		progress, readErr := s.node.History().SignatureProgress()
+		progress, readErr := view.SignatureProgress()
 		if readErr != nil {
 			err = readErr
 		} else {
 			retired = height <= progress.Through
 		}
 	}
-	s.mu.Unlock()
 	if retired {
 		http.Error(w, "signed record retired", http.StatusGone)
 		return

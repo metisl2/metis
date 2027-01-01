@@ -1,6 +1,8 @@
 package rpc
 
 import (
+	"context"
+
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/core/types"
 
@@ -19,8 +21,8 @@ type OutboxBlock struct {
 	Requests     [][]byte
 }
 
-func (a *nativeAPI) GetOutboxBlock(height hexutil.Uint64) (*OutboxBlock, error) {
-	node := a.read()
+func (a *nativeAPI) GetOutboxBlock(ctx context.Context, height hexutil.Uint64) (*OutboxBlock, error) {
+	node := a.read(ctx)
 	h, err := findHead(node, uint64(height))
 	if err != nil || h == nil {
 		return nil, err
@@ -67,8 +69,8 @@ func (a *nativeAPI) GetOutboxBlock(height hexutil.Uint64) (*OutboxBlock, error) 
 
 // GetOutboxHistoryHeader supplies the consensus commitment and parent link for
 // walking back from a finalized Accepted when the primary node is still behind.
-func (a *nativeAPI) GetOutboxHistoryHeader(height hexutil.Uint64) (*protocol.ResultHeader, error) {
-	node := a.read()
+func (a *nativeAPI) GetOutboxHistoryHeader(ctx context.Context, height hexutil.Uint64) (*protocol.ResultHeader, error) {
+	node := a.read(ctx)
 	record, err := node.InstalledReplay(uint64(height))
 	if err != nil {
 		return nil, err

@@ -131,7 +131,7 @@ func (c *liveChain) openRPCState(ctx context.Context) (metisrpc.InstalledView, f
 	if err != nil {
 		return nil, nil, err
 	}
-	return c.node.InstalledView(), release, nil
+	return c.node.InstalledView().WithContext(ctx), release, nil
 }
 
 func (c *liveChain) pinnedHistory() (*metisnode.History, func()) {

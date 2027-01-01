@@ -1,6 +1,7 @@
 package rpc
 
 import (
+	"context"
 	"encoding/json"
 	"os"
 	"reflect"
@@ -26,8 +27,8 @@ func (s sampleHistory) InstalledHeadAt(h uint64) (protocol.Head, error) {
 // into Go structs would mask case changes in Head/head and lost nulls.
 func TestNativeHeadWire(t *testing.T) {
 	head := protocol.Head{H: 7, E: 6, Time: 120, BlockID: common.Hash{31: 12}, ConsensusRoot: common.Hash{31: 15}, ExecutionHash: common.Hash{31: 16}, ExecutionRoot: common.Hash{31: 17}}
-	api := newNativeAPI(func() historyView { return sampleHistory{head: head} }, nil)
-	flat, err := api.GetCommonHead(nil)
+	api := newNativeAPI(func(context.Context) historyView { return sampleHistory{head: head} }, nil)
+	flat, err := api.GetCommonHead(t.Context(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
