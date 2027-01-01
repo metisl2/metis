@@ -233,7 +233,9 @@ func (n *Node) confirmRecoveryFailure(cause error) error {
 	incoming := conflict.incoming
 	if prior := conflict.prior; prior != nil {
 		if err := n.confirmHistoryPair(prior, conflict.parent, incoming); err != nil {
-			return err
+			// A temporary installer must be able to forward both openings
+			// to its live owner even after it has halted locally.
+			return errors.Join(cause, err)
 		}
 	}
 	// A saved cursor is never authority. Compare the authenticated
@@ -323,21 +325,44 @@ func validInterval(parent, child l1source.Anchor, err error) bool {
 	return child.BeaconSlot > parent.BeaconSlot && (err == nil || errors.Is(err, l1source.ErrNotSuccessor))
 }
 
+// A fork or an overlap check can have a different parent from its installer.
+func (n *installer) checkReplayObservation(parent, child l1source.Anchor, h *l1source.History, ancestry error) error {
+	return n.checkSourceObservation(n.source, parent, child, h, ancestry)
+}
+
+func (v *History) checkArchiveObservation(parent, child l1source.Anchor, h *l1source.History, ancestry error) error {
+	return v.checkSourceObservation(v.publishedSource, parent, child, h, ancestry)
+}
+
 // Check before admission of the L2 input. Otherwise a retry could conceal a
 // contradiction with an observation that has yet to enter the published chain.
-func (v *History) checkArchiveObservation(parent, child l1source.Anchor, h *l1source.History, ancestry error) error {
+func (v *History) checkSourceObservation(live sourceState, parent, child l1source.Anchor, h *l1source.History, ancestry error) error {
 	if child.BeaconSlot == 0 {
 		return nil
 	}
 	// Staged and rolling observations belong to the installed view. A
 	// download can advance several times before that view changes.
-	live := v.publishedSource
 	if child.BeaconSlot <= live.parent.BeaconSlot {
 		return v.checkPublishedObservation(child, h)
 	}
 	check := func(known *l1source.History) error {
 		prior := observedInterval{parent: live.parent, history: known}
 		return prior.compare(parent, child, h, ancestry)
+	}
+	raw, err := storage.ReplayCandidate(v.cl, live.parent.BeaconSlot)
+	if err != nil {
+		return err
+	}
+	if raw != nil {
+		var installed l1source.History
+		if err := json.Unmarshal(raw, &installed); err != nil {
+			return err
+		}
+		// A later publication can cover a prefix of this CL-only interval.
+		installed = installed.TrimAncestry(live.parent)
+		if err := check(&installed); err != nil {
+			return err
+		}
 	}
 	latest, ok, err := storage.LatestObservedSource(v.cl, live.parentRoot)
 	if err != nil {

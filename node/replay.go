@@ -28,6 +28,10 @@ type replaySource struct {
 	history l1source.History
 }
 
+func (n *Node) prepareReplaySource(raw []byte, target common.Hash) error {
+	return n.confirmRecoveryFailure(n.working().prepareReplaySource(raw, target, n.haltSource))
+}
+
 func (n *workingState) prepareReplaySource(raw []byte, target common.Hash, halt func(*l1source.History) error) error {
 	if len(raw) == 0 {
 		return nil
@@ -59,6 +63,24 @@ func (n *workingState) prepareReplaySource(raw []byte, target common.Hash, halt 
 	return nil
 }
 
+// A delayed publication can overlap a height already installed by sync.
+// The signed record is idempotent, but any supplied Source is still an
+// independent observation against that height's original parent.
+func (n *Node) checkInstalledReplay(raw, source []byte, r *protocol.Record) error {
+	if err := n.checkInstalledRecord(raw, r); err != nil || len(source) == 0 {
+		return err
+	}
+	var h l1source.History
+	if err := json.Unmarshal(source, &h); err != nil {
+		return err
+	}
+	replay, err := r.ReplayInputs()
+	if err != nil {
+		return err
+	}
+	return n.checkReplayHistory(&h, &replay)
+}
+
 var ErrInvalidSignedReplay = errors.New("invalid signed replay record")
 
 // ReplaySigned installs a record by executing it once against the local parent.
@@ -77,7 +99,7 @@ func (n *Node) ReplaySigned(ctx context.Context, b storage.SignedReplay, matches
 	}
 	signed := protocol.SignedHeader{Header: r.Header, Signature: r.Signature}
 	if r.Header.Height <= n.head.H {
-		err := n.checkInstalledRecord(b.Record, r)
+		err := n.checkInstalledReplay(b.Record, b.Source, r)
 		if err == nil && retainReceipt != nil && r.Header.Height == n.head.H {
 			err = retainReceipt(signed)
 		}
@@ -86,7 +108,7 @@ func (n *Node) ReplaySigned(ctx context.Context, b storage.SignedReplay, matches
 	if r.Header.Height != n.head.H+1 {
 		return signed, errors.New("nonconsecutive history")
 	}
-	if err := n.working().prepareReplaySource(b.Source, r.BuildContext().PublicationPlan, n.haltSource); err != nil {
+	if err := n.prepareReplaySource(b.Source, r.BuildContext().PublicationPlan); err != nil {
 		return signed, err
 	}
 	defer func() { n.replaySource = nil }()
@@ -113,7 +135,7 @@ func (n *Node) ReplayBundle(ctx context.Context, b storage.ReplayBundle, signer 
 	}
 	signed := protocol.SignedHeader{Header: r.Header, Signature: r.Signature}
 	if r.Header.Height <= n.head.H {
-		return signed, n.importRecord(ctx, b.Record, r, nil)
+		return signed, n.checkInstalledReplay(b.Record, b.Source, r)
 	}
 	if r.Header.Height != n.head.H+1 {
 		return signed, errors.New("nonconsecutive history")
@@ -122,7 +144,7 @@ func (n *Node) ReplayBundle(ctx context.Context, b storage.ReplayBundle, signer 
 }
 
 func (n *Node) replayNext(ctx context.Context, b storage.ReplayBundle, r *protocol.Record, signer *rolesigner.Signer, observed *protocol.PublicAuction) error {
-	if err := n.working().prepareReplaySource(b.Source, r.BuildContext().PublicationPlan, n.haltSource); err != nil {
+	if err := n.prepareReplaySource(b.Source, r.BuildContext().PublicationPlan); err != nil {
 		return err
 	}
 	defer func() { n.replaySource = nil }()

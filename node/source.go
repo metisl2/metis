@@ -24,9 +24,9 @@ type sourceState struct {
 }
 
 type verifiedSource struct {
-	anchor       l1source.Anchor
-	root, newest common.Hash
-	beaconOnly   bool
+	anchor     l1source.Anchor
+	root       common.Hash
+	beaconOnly bool
 }
 
 func (n *workingState) verifySourceHistory(h *l1source.History, target common.Hash, halt func(*l1source.History) error) (verifiedSource, error) {
@@ -39,16 +39,19 @@ func (n *workingState) verifySourceHistory(h *l1source.History, target common.Ha
 			return verifiedSource{}, checked
 		}
 	}
+	// The endpoint is independently authenticated even when the requested
+	// plan is wrong. Compare it before resolving that L2 commitment.
+	if target != (common.Hash{}) || child.BeaconSlot > n.source.parent.BeaconSlot {
+		if conflict := n.checkObservation(n.source.parent, child, h, err); conflict != nil {
+			return verifiedSource{}, conflict
+		}
+	}
 	sameExecution := errors.Is(err, l1source.ErrNotSuccessor) && child.BeaconSlot > n.source.parent.BeaconSlot
 	if sameExecution {
 		// This observation can contradict a staged successor even though it cannot be published.
 		err = nil
 	} else if errors.Is(err, l1source.ErrNotSuccessor) && child.BeaconSlot < n.source.parent.BeaconSlot {
 		err = n.checkOlderSource(child)
-	} else if err != nil && !errors.Is(err, l1source.ErrFinalityConflict) && child.BeaconSlot > n.source.parent.BeaconSlot {
-		if endpointErr := n.checkStagedEndpoint(child); endpointErr != nil {
-			err = endpointErr
-		}
 	}
 	if errors.Is(err, l1source.ErrFinalityConflict) {
 		return verifiedSource{}, halt(h)
@@ -57,6 +60,9 @@ func (n *workingState) verifySourceHistory(h *l1source.History, target common.Ha
 		return verifiedSource{}, err
 	}
 	if target != (common.Hash{}) {
+		if target == n.source.parentRoot {
+			return verifiedSource{}, errors.New("unexpected History for inherited publication plan")
+		}
 		child, err = n.image.ResolveOrigin(child, target)
 		if err != nil {
 			return verifiedSource{}, err
@@ -66,11 +72,7 @@ func (n *workingState) verifySourceHistory(h *l1source.History, target common.Ha
 	if err != nil {
 		return verifiedSource{}, err
 	}
-	newest, err := n.preferredSource(root, child, h)
-	if errors.Is(err, l1source.ErrFinalityConflict) {
-		return verifiedSource{}, halt(h)
-	}
-	return verifiedSource{child, root, newest, sameExecution}, err
+	return verifiedSource{child, root, sameExecution}, nil
 }
 
 // StageHistory independently verifies a pre-installation source observation.
@@ -83,9 +85,6 @@ func (n *Node) StageHistory(h *l1source.History) error {
 func (n *Node) StageReplayHistory(h *l1source.History, r *protocol.ReplayRecord) error {
 	if err := n.image.Schedule.CheckProduction(r.BuildContext(), r.Attempt()); err != nil {
 		return err
-	}
-	if r.BuildContext().PublicationPlan == n.source.parentRoot {
-		return errors.New("unexpected History for inherited publication plan")
 	}
 	if err := n.stageHistory(h, r.BuildContext().PublicationPlan); err != nil {
 		// The isolated replay may lack an observation retained by its owner.
@@ -115,9 +114,6 @@ func (n *Node) checkReplayHistory(h *l1source.History, r *protocol.ReplayRecord)
 		return errors.New("missing installed parent publication")
 	}
 	plan := r.BuildContext().PublicationPlan
-	if p.AnchorRoot == plan {
-		return errors.New("unexpected History for inherited publication plan")
-	}
 	parent := l1source.Anchor{Finality: p.BeaconRoot, BeaconSlot: p.BeaconSlot, Execution: p.ExecutionHash, Number: p.ExecutionNumber}
 	w := n.working()
 	w.replayCursor = &replayCursor{source: sourceState{parent: parent, parentRoot: p.AnchorRoot}, verified: make(map[common.Hash]l1source.Anchor)}
@@ -125,6 +121,11 @@ func (n *Node) checkReplayHistory(h *l1source.History, r *protocol.ReplayRecord)
 	if err != nil {
 		if n.halted {
 			return err
+		}
+		// INHERIT has no UPDATE opening of its own. A published interval
+		// or the independent pair already supplies the comparison.
+		if conflict, ok := errors.AsType[*sourceContradiction](err); plan == p.AnchorRoot || ok && conflict.prior != nil {
+			return n.confirmRecoveryFailure(err)
 		}
 		// An independently finalized sibling can fail to open the
 		// installed plan. Recheck the original UPDATE, including a
@@ -134,7 +135,10 @@ func (n *Node) checkReplayHistory(h *l1source.History, r *protocol.ReplayRecord)
 			return errors.Join(err, readErr)
 		}
 		prior := &observedInterval{parent: parent, history: &known}
-		return errors.Join(err, n.confirmHistoryPair(prior, parent, h))
+		if conflict := n.confirmHistoryPair(prior, parent, h); conflict != nil {
+			return errors.Join(err, conflict)
+		}
+		return n.confirmRecoveryFailure(err)
 	}
 	if opened.root != plan || opened.beaconOnly {
 		return errors.New("History differs from installed publication plan")
@@ -143,9 +147,26 @@ func (n *Node) checkReplayHistory(h *l1source.History, r *protocol.ReplayRecord)
 }
 
 func (n *Node) stageHistory(h *l1source.History, target common.Hash) error {
-	source, err := n.working().verifySourceHistory(h, target, n.haltSource)
+	work := n.working()
+	source, err := work.verifySourceHistory(h, target, n.haltSource)
+	if err != nil {
+		return n.confirmRecoveryFailure(err)
+	}
+	// The installed observation check already established consistency.
+	// Only staging may change which proposal is preferred for signing.
+	newest := source.root
+	prior, exists, err := storage.LatestObservedSource(n.cl, n.source.parentRoot)
 	if err != nil {
 		return err
+	}
+	if exists && prior != source.root {
+		old, err := work.observation(prior)
+		if err != nil {
+			return err
+		}
+		if old.BeaconSlot > source.anchor.BeaconSlot {
+			newest = prior
+		}
 	}
 	raw, err := json.Marshal(h)
 	if err != nil {
@@ -155,27 +176,13 @@ func (n *Node) stageHistory(h *l1source.History, target common.Hash) error {
 	if err != nil {
 		return err
 	}
-	if err := storage.StoreSource(n.cl, n.source.parentRoot, source.root, source.newest, input, raw); err != nil {
+	if err := storage.StoreSource(n.cl, n.source.parentRoot, source.root, newest, input, raw); err != nil {
 		return err
 	}
 	if source.beaconOnly {
 		return l1source.ErrNotSuccessor
 	}
 	return nil
-}
-
-// A rejected forward observation may still contradict an authenticated staged endpoint.
-func (n *workingState) checkStagedEndpoint(child l1source.Anchor) error {
-	prior, exists, err := storage.LatestObservedSource(n.cl, n.source.parentRoot)
-	if err != nil || !exists {
-		return err
-	}
-	known, err := n.sourceHistory(prior)
-	if err != nil {
-		return err
-	}
-	_, err = known.CheckEndpoint(child)
-	return err
 }
 
 // An old observation is not an UPDATE, but it can contradict a published
@@ -200,35 +207,6 @@ func (n *workingState) checkOlderSource(child l1source.Anchor) error {
 		return l1source.ErrFinalityConflict
 	}
 	return l1source.ErrNotSuccessor
-}
-
-// Compare finalized siblings proposed against the same published parent.
-func (n *workingState) preferredSource(root common.Hash, child l1source.Anchor, h *l1source.History) (common.Hash, error) {
-	prior, exists, err := storage.LatestObservedSource(n.cl, n.source.parentRoot)
-	if err != nil || !exists {
-		return root, err
-	}
-	if prior == root {
-		return root, nil
-	}
-	old, err := n.observation(prior)
-	if err != nil {
-		return root, err
-	}
-	if child.BeaconSlot >= old.BeaconSlot {
-		if !h.Contains(old) {
-			return root, l1source.ErrFinalityConflict
-		}
-		return root, nil
-	}
-	later, err := n.sourceHistory(prior)
-	if err != nil {
-		return root, err
-	}
-	if !later.Contains(child) {
-		return root, l1source.ErrFinalityConflict
-	}
-	return prior, nil
 }
 
 // Resolve the interval for this plan. A carried reference points to an
@@ -306,8 +284,12 @@ func (n *workingState) planned(root common.Hash) (l1source.Anchor, error) {
 // interval. Keep its remaining suffix as the reference for sibling checks
 // and new attempts, atomically with publication of the new common head.
 func (n *installer) carrySource(next transition, batch ethdb.Batch) error {
-	if next.head.E == n.head.E || next.root == n.source.parentRoot {
+	if next.root == n.source.parentRoot {
 		return nil
+	}
+	published := next.head.E != n.head.E
+	if err := storage.IndexReplayCandidate(n.cl, batch, next.anchor.BeaconSlot, next.head.H, published); err != nil || !published {
+		return err
 	}
 	if n.l1Archive != nil {
 		return storage.IndexPublishedReplaySource(batch, n.source.parentRoot, next.root, next.anchor.BeaconSlot)

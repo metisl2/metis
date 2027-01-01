@@ -164,6 +164,9 @@ func (s *service) restoreArchiveHeight(ctx context.Context, archive peer.ID, n *
 	h := n.Head().H + 1
 	bundle, err := s.host.FetchBundle(ctx, archive, h)
 	if err != nil {
+		if conflict := s.checkIncompleteBundle(n.CurrentArchiveCursor(), bundle); conflict != nil {
+			return conflict
+		}
 		return archiveFetchError(ctx, archive, err)
 	}
 	if len(bundle.Record) > 0 {

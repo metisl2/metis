@@ -3,6 +3,7 @@ package node
 import (
 	"encoding/json"
 	"errors"
+	"os"
 	"path/filepath"
 	"testing"
 
@@ -11,6 +12,7 @@ import (
 	"github.com/metisl2/metis/internal/testarchive"
 	"github.com/metisl2/metis/internal/testgenesis"
 	"github.com/metisl2/metis/l1source"
+	"github.com/metisl2/metis/protocol"
 	"github.com/metisl2/metis/storage"
 )
 
@@ -154,5 +156,161 @@ func TestArchiveSpanningConflict(t *testing.T) {
 	}
 	if _, err := pair.Incoming.CompareInterval(&pair.Prior); !errors.Is(err, l1source.ErrFinalityConflict) {
 		t.Fatal("persisted evidence does not reproduce conflict", err)
+	}
+}
+
+// A fresh cursor must retain an unpublished CL-only observation for
+// contradiction checks without making it available for local signing.
+func TestInstalledArchiveCandidate(t *testing.T) {
+	dir := t.TempDir()
+	testarchive.Extract(t, "../internal/noderun/testdata/settlement-conflict.tar.gz", dir)
+	img := testgenesis.ApprovedFrom(t, filepath.Join(dir, "source"))
+	history := filepath.Join(dir, "history")
+	sibling, err := os.ReadFile(filepath.Join(history, "2.conflict.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	remote := installed(t, t.TempDir(), img)
+	defer func() { _ = remote.Close() }()
+	if err := remote.ReplayDirectory(t.Context(), history, 3, nil); err != nil {
+		t.Fatal(err)
+	}
+	r, err := remote.Records().InstalledReplay(3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := remote.ExportBundle(3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{"fresh download", "restart", "duplicate signed", "duplicate bundle"} {
+		t.Run(path, func(t *testing.T) {
+			dst := t.TempDir()
+			n := installed(t, dst, img)
+			if err := n.ReplayDirectory(t.Context(), history, 2, nil); err != nil {
+				t.Fatal(err)
+			}
+			if path == "restart" {
+				if err := n.Close(); err != nil {
+					t.Fatal(err)
+				}
+				var err error
+				n, err = OpenNode(dst, img)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			defer func() { _ = n.Close() }()
+			cur := n.CurrentArchiveCursor()
+			_, root := n.PublishedL1Anchor()
+			if _, ok, err := storage.LatestObservedSource(n.cl, root); err != nil || ok {
+				t.Fatal("CL-only replay changed proposal selection", err)
+			}
+			if path == "duplicate signed" || path == "duplicate bundle" {
+				installed, err := n.ExportBundle(2)
+				if err != nil {
+					t.Fatal(err)
+				}
+				replay := func(raw []byte) error {
+					if path == "duplicate signed" {
+						_, err := n.ReplaySigned(t.Context(), storage.SignedReplay{Record: installed.Record, Source: raw}, nil, nil, nil, nil)
+						return err
+					}
+					installed.Source = raw
+					_, err := n.ReplayBundle(t.Context(), installed, nil, nil)
+					return err
+				}
+				for _, raw := range [][]byte{nil, installed.Source} {
+					if err := replay(raw); err != nil || n.Head() != cur.Head || n.Halted() {
+						t.Fatal("valid duplicate changed installation", err)
+					}
+				}
+				if err := replay([]byte("{}")); err == nil || n.Halted() || n.Head() != cur.Head {
+					t.Fatal("invalid duplicate Source must be rejected without a halt", err)
+				}
+				if err := replay(sibling); !errors.Is(err, consensus.ErrSafetyHalt) || !n.Halted() || n.Head() != cur.Head {
+					t.Fatal("duplicate ignored conflicting source", err)
+				}
+				return
+			}
+			if next, _, err := n.History().AdvanceProvenArchiveCursor(t.Context(), cur, &r, b); err != nil || next.Head != remote.Head() {
+				t.Fatal("genuine suffix failed", err)
+			}
+			fork := b
+			fork.Source = sibling
+			next, _, err := n.History().AdvanceProvenArchiveCursor(t.Context(), cur, &r, fork)
+			if err = n.ConfirmRecoveryFailure(err); !errors.Is(err, consensus.ErrSafetyHalt) || !n.Halted() || next.Head != cur.Head || n.Head() != cur.Head {
+				t.Fatal("lost installed CL-only contradiction", err)
+			}
+		})
+	}
+}
+
+// A misplaced opening cannot supply an input for INHERIT. Its authenticated
+// endpoint can still contradict an earlier published UPDATE.
+func TestInheritedPlanObservation(t *testing.T) {
+	dir := t.TempDir()
+	testarchive.Extract(t, "../internal/noderun/testdata/settlement-conflict.tar.gz", dir)
+	img := testgenesis.ApprovedFrom(t, filepath.Join(dir, "source"))
+	history := filepath.Join(dir, "history")
+	raw, err := os.ReadFile(filepath.Join(history, "5.ssz"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	record, err := protocol.DecodeRecord(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	replay, err := record.ReplayInputs()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{"stage", "overlap", "proof", "archive"} {
+		t.Run(path, func(t *testing.T) {
+			n := installed(t, t.TempDir(), img)
+			defer func() { _ = n.Close() }()
+			through := uint64(4)
+			if path == "overlap" {
+				through = 5
+			}
+			if err := n.ReplayDirectory(t.Context(), history, through, nil); err != nil {
+				t.Fatal(err)
+			}
+			before := n.Head()
+			_, root := n.PublishedL1Anchor()
+			if replay.BuildContext().PublicationPlan != root {
+				t.Fatal("fixture requires INHERIT at H5")
+			}
+			check := func(name string) error {
+				t.Helper()
+				data, err := os.ReadFile(filepath.Join(history, name))
+				if err != nil {
+					t.Fatal(err)
+				}
+				var h l1source.History
+				if err := json.Unmarshal(data, &h); err != nil {
+					t.Fatal(err)
+				}
+				switch path {
+				case "stage":
+					return n.StageReplayHistory(&h, &replay)
+				case "overlap":
+					return n.CheckReplayHistory(t.Context(), &h, &replay)
+				case "proof":
+					input := EvidenceHeight{Record: replay, Source: data}
+					var outbox protocol.OutboxCheckpoint
+					_, err = n.fork().preflightReplay(t.Context(), &input, &outbox, n.haltSource)
+				case "archive":
+					_, _, err = n.History().AdvanceArchiveCursor(t.Context(), n.CurrentArchiveCursor(), record, storage.ReplayBundle{Source: data})
+				}
+				return n.ConfirmRecoveryFailure(err)
+			}
+			if err := check("1.history.json"); err == nil || n.Halted() || n.Head() != before {
+				t.Fatal("an unrelated matching endpoint must fail without halt", err)
+			}
+			if err := check("1.conflict.json"); !errors.Is(err, consensus.ErrSafetyHalt) || !n.Halted() || n.Head() != before {
+				t.Fatal("inherited plan masked an earlier conflict", err)
+			}
+		})
 	}
 }

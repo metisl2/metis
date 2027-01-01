@@ -32,7 +32,7 @@ Proof-backed and Accepted-finalized range installation can require archived stat
 
 Use the header's signed `ExecutionTime` to select the result-signing rules for both the next height and a potential conflict with installed history. When the activation is known but the local build lacks its rules, ignore the announcement without scoring it as an invalid signature. Do not store it as authenticated evidence, halt for a conflict or advance the head. A synchronization attempt reports the missing version and activation time. A bad signature under supported rules still fails authentication and peer validation.
 
-Keep UPDATE observations local to the tentative branch. A CL-only height can authenticate a candidate without advancing the published parent. Compare a new authenticated endpoint with preceding candidate and published intervals, including delayed observations. Forward both openings for local verification before retrying. A peer cursor, unverified plan or failed Witness alone cannot trigger a halt. These rules also apply to archive audits and state rotation.
+Keep tentative UPDATE observations with their branch. A CL-only height can authenticate a candidate without advancing the published parent. Once installed, retain the highest such observation for conflict checks across downloads and restarts until a published interval covers it. An earlier publication leaves its remaining suffix in scope. This reference does not select a proposal for signing. Apply the same checks to signed replay, overlapping numbered History, Archive audits and state rotation.
 
 ### 8.2 Real-time PBTS
 
@@ -192,13 +192,19 @@ After each valid co-install H (including NO_REVEAL and INVALID_PAYLOAD) atomic r
 
 Initialize each connection from [Status](transport.md#42-status-and-capability-negotiation). Track each connection’s announced Head separately from authenticated SignedHeader observations. For peer-level history scheduling use the highest H across Ready, non-stale connections, retaining the previous eligible path on ties. An update lost on one path must not mask progress received on another. Auction traffic remains pinned to the selected Circuit. A local installation, new connection, verified next header or changed remote target wakes the history loop. Never forward a remote declaration as local progress. Use H even when E stays fixed. Public discovery, inventories, key recovery and relay renewal continue independently. During a steady state there are no periodic Head requests or empty range probes.
 
-Check a verified L1 endpoint against published, staged and rolling History
-as well as earlier observations from this download. Look up staged and
-rolling History under the installed publication even after a tentative
-UPDATE. Compare an authenticated endpoint with a covering interval. Use
-the reverse ancestry check only when the incoming interval is complete
-and spans the earlier observation. This check precedes matching the
-claimed L2 publication plan. Reauthenticate both sides of a
+Check a verified L1 endpoint against published History, uncovered
+installed CL-only observations, staged and rolling History, and earlier
+observations from this download. A fully decoded base bundle supplies an
+independent Source even if the inline Witness is absent or a later page
+fails. Carry authenticated observations across direct and Gateway retries
+without advancing the replay parent or reusing a failed Witness. Apply
+the comparison to a Source supplied with a duplicate record or an
+INHERIT plan. A duplicate needs no new Source. INHERIT still rejects
+any supplied Source. Look up staged and rolling History under the
+installed publication even after a tentative UPDATE. Compare an
+authenticated endpoint with a covering interval. Use the reverse ancestry
+check only when the incoming interval is complete and spans the earlier
+observation. This check precedes matching the claimed L2 publication plan. Reauthenticate both sides of a
 contradiction under the installation coordinator. Stop the transfer before
 retrying another source, persist confirmed evidence on the live node and
 withdraw its signing routes. A bad cursor or an invalid Witness alone

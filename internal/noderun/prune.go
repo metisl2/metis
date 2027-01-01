@@ -17,6 +17,7 @@ import (
 
 	"github.com/metisl2/metis/da"
 	"github.com/metisl2/metis/internal/telemetry"
+	"github.com/metisl2/metis/l1source"
 	metisnode "github.com/metisl2/metis/node"
 	"github.com/metisl2/metis/p2p"
 	"github.com/metisl2/metis/protocol"
@@ -81,6 +82,11 @@ func (s *service) replayArchive(ctx context.Context, id peer.ID, cur metisnode.A
 	for cur.Head.H < through {
 		height := cur.Head.H + 1
 		bundle, err := s.host.FetchBundle(ctx, id, height)
+		if err != nil {
+			if conflict := s.checkIncompleteBundle(cur, bundle); conflict != nil {
+				return cur, conflict
+			}
+		}
 		if height <= base.H && (err != nil || len(bundle.Record) == 0) {
 			// A peer that released its pre-snapshot sidecars can instead restore
 			// the same authenticated baseline before serving its installed suffix.
@@ -107,6 +113,18 @@ func (s *service) replayArchive(ctx context.Context, id peer.ID, cur metisnode.A
 		}
 	}
 	return cur, nil
+}
+
+// Check an Archive's complete Source before an audit or rotation can
+// switch to a snapshot or a different Archive after a failed page.
+func (s *service) checkIncompleteBundle(cur metisnode.ArchiveCursor, b storage.ReplayBundle) error {
+	if len(b.Source) != 0 {
+		_, err := s.node.History().ObserveArchiveSource(cur, b.Source)
+		if errors.Is(err, l1source.ErrFinalityConflict) {
+			return s.confirmArchiveFailure(err)
+		}
+	}
+	return nil
 }
 
 func (s *service) confirmArchiveFailure(err error) error {

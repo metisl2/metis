@@ -19,6 +19,7 @@ import (
 	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/jsonfile"
 	"github.com/metisl2/metis/internal/testarchive"
+	"github.com/metisl2/metis/l1source"
 	"github.com/metisl2/metis/node"
 	"github.com/metisl2/metis/protocol"
 )
@@ -231,8 +232,34 @@ func TestSignedResumeHistory(t *testing.T) {
 		t.Fatal(err)
 	}
 	batch := writeBatch(t, m, blobs)
-	for _, mode := range []string{"records", "batch"} {
-		t.Run(mode, func(t *testing.T) {
+	// The H1 filename cannot hide the conflicting H2 endpoint. Extend its
+	// authenticated ancestry to the parent of H1 before changing the label.
+	var first, sibling l1source.History
+	if err := json.Unmarshal(read("1.history.json"), &first); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(read("2.conflict.json"), &sibling); err != nil {
+		t.Fatal(err)
+	}
+	sibling.Beacon = append(append(sibling.Beacon, first.Evidence.Light.Data.Finalized.Beacon), first.Beacon...)
+	sibling.Execution = append(append(sibling.Execution, first.Evidence.Header), first.Execution...)
+	if _, err := sibling.Successor(img.SourceAuthority(), img.Anchor()); err != nil {
+		t.Fatal(err)
+	}
+	extended, err := json.Marshal(sibling)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		mode, name string
+		conflict   []byte
+	}{
+		{"records", "2.history.json", read("2.conflict.json")},
+		{"batch", "2.history.json", read("2.conflict.json")},
+		{"records", "1.history.json", extended},
+		{"batch", "1.history.json", extended},
+	} {
+		t.Run(tc.mode+"/"+tc.name, func(t *testing.T) {
 			ctx := t.Context()
 			dst := t.TempDir()
 			before, err := Signed(ctx, img, dst, history, history, 2, false, nil)
@@ -241,10 +268,10 @@ func TestSignedResumeHistory(t *testing.T) {
 			}
 			resume := func(data []byte) error {
 				dir := t.TempDir()
-				if err := os.WriteFile(filepath.Join(dir, "2.history.json"), data, 0600); err != nil {
+				if err := os.WriteFile(filepath.Join(dir, tc.name), data, 0600); err != nil {
 					t.Fatal(err)
 				}
-				if mode == "records" {
+				if tc.mode == "records" {
 					_, err := Signed(ctx, img, dst, history, dir, 2, true, &before)
 					return err
 				}
@@ -258,10 +285,10 @@ func TestSignedResumeHistory(t *testing.T) {
 			if err := resume([]byte("{}")); err == nil || errors.Is(err, consensus.ErrSafetyHalt) {
 				t.Error("invalid opening must fail without halting", err)
 			}
-			if err := resume(read("2.history.json")); err != nil {
+			if err := resume(read(tc.name)); err != nil {
 				t.Fatal("valid retry", err)
 			}
-			if err := resume(read("2.conflict.json")); !errors.Is(err, consensus.ErrSafetyHalt) {
+			if err := resume(tc.conflict); !errors.Is(err, consensus.ErrSafetyHalt) {
 				t.Error("missed conflicting history", err)
 			}
 			n, err := node.OpenNode(dst, img)

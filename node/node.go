@@ -112,6 +112,7 @@ type replayCursor struct {
 // compact history or prepare a state rotation. The archive check can still
 // retain evidence of an authenticated conflict.
 type workingState struct {
+	checkObservation        func(l1source.Anchor, l1source.Anchor, *l1source.History, error) error
 	verifyInstalledFinality func(*finalizedRangeEvidence) (bool, error)
 	historyBase             *installedBase
 	restoring               *recoveredPrefix
@@ -149,6 +150,7 @@ type installer struct {
 
 func (n *installer) working() *workingState {
 	w := n.installedView.working(&n.installedState, &n.replayCursor)
+	w.checkObservation = n.checkReplayObservation
 	if n.l1Archive != nil {
 		w.l1Archive = n.l1Archive
 	}

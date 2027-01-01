@@ -174,12 +174,24 @@ func TestTentativeFinalityConflict(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, path := range []string{"witness retry", "relay retry", "incomplete ancestry"} {
-		t.Run(path, func(t *testing.T) {
+	for _, tc := range []struct {
+		name                      string
+		relay, missingPage, retry bool
+	}{
+		{name: "witness retry"},
+		{name: "relay retry", relay: true},
+		{name: "incomplete ancestry"},
+		{name: "missing inline"},
+		{name: "missing page", missingPage: true},
+		{name: "relay missing page", relay: true, missingPage: true},
+		{name: "matching source", missingPage: true, retry: true},
+		{name: "invalid source", missingPage: true, retry: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			// Both Archives serve the same L2 record. The first supplies an
 			// authenticated sibling that cannot open its publication plan.
 			sibling := foreign
-			if path == "incomplete ancestry" {
+			if tc.name == "incomplete ancestry" {
 				var partial l1source.History
 				if err := json.Unmarshal(foreign, &partial); err != nil {
 					t.Fatal(err)
@@ -191,23 +203,41 @@ func TestTentativeFinalityConflict(t *testing.T) {
 				}
 			}
 			other := serviceAtGenesis(t, src, HistoryArchive)
-			var calls [2]atomic.Int32
-			for i, archive := range []*service{other, remote} {
-				archive.host.ServeHistory(func(h uint64) (storage.ReplayBundle, error) {
-					calls[i].Add(1)
-					b, err := remote.node.ExportBundle(h)
-					if i == 0 {
-						b.Source = sibling
-					}
-					return b, err
-				})
-			}
+			var attempts, pages, fallback atomic.Int32
+			other.host.ServeHistoryParts(func(h, part uint64) (storage.ReplayBundle, storage.WitnessIndex, error) {
+				if part > 0 {
+					pages.Add(1)
+					return storage.ReplayBundle{}, storage.WitnessIndex{}, p2p.ErrMissingWitness
+				}
+				attempts.Add(1)
+				b, err := remote.node.ExportBundle(h)
+				if err != nil {
+					return b, storage.WitnessIndex{}, err
+				}
+				switch tc.name {
+				case "matching source":
+				case "invalid source":
+					b.Source = []byte("{}")
+				default:
+					b.Source = sibling
+				}
+				if tc.missingPage {
+					b.Witness = make([]byte, storage.WitnessSegmentBytes+1)
+				} else if tc.name == "missing inline" {
+					b.Witness = nil
+				}
+				return b.TransportPart(part)
+			})
+			remote.host.ServeHistory(func(h uint64) (storage.ReplayBundle, error) {
+				fallback.Add(1)
+				return remote.node.ExportBundle(h)
+			})
 			s := serviceAtGenesis(t, src, "")
 			cur := s.node.GenesisArchiveCursor()
 			route := reserveValidatorRoute(t, s, fixture)
 			var peers p2p.EvidenceSources
 			client := s
-			if path == "relay retry" {
+			if tc.relay {
 				client = serviceAtGenesis(t, src, "")
 				gateway := client.host
 				if err := s.host.Connect(ctx, peer.AddrInfo{ID: gateway.ID(), Addrs: gateway.Addrs()}); err != nil {
@@ -232,8 +262,17 @@ func TestTentativeFinalityConflict(t *testing.T) {
 				t.Fatal(err)
 			}
 			next, err := s.fetchEvidenceWitness(ctx, peers, s.node.History(), cur, &node.EvidenceHeight{Record: record})
-			if calls[0].Load() == 0 || calls[1].Load() == 0 || next.Head != cur.Head || !errors.Is(err, l1source.ErrFinalityConflict) {
-				t.Fatalf("Archive calls %d/%d, next H%d, error %v", calls[0].Load(), calls[1].Load(), next.Head.H, err)
+			if attempts.Load() == 0 || fallback.Load() == 0 || tc.missingPage && pages.Load() == 0 || s.node.Head() != cur.Head {
+				t.Fatalf("Archive calls %d/%d, page requests %d, installed H%d, error %v", attempts.Load(), fallback.Load(), pages.Load(), s.node.Head().H, err)
+			}
+			if tc.retry {
+				if err != nil || next.Head.H != 1 || s.node.Halted() {
+					t.Fatal("matching or invalid Source must allow Witness failover", err)
+				}
+				return
+			}
+			if next.Head != cur.Head || !errors.Is(err, l1source.ErrFinalityConflict) {
+				t.Fatalf("retry lost authenticated sibling, next H%d, error %v", next.Head.H, err)
 			}
 			raw := restartAfterHalt(t, s, cur.Head, route, s.confirmArchiveFailure(err))
 			var pair struct{ Prior, Incoming l1source.History }
@@ -252,8 +291,17 @@ func TestTentativeFinalityConflict(t *testing.T) {
 			}
 		})
 	}
-	for _, kind := range []string{"staged", "rolling"} {
-		t.Run("local "+kind, func(t *testing.T) {
+	for _, tc := range []struct {
+		path    string
+		rolling bool
+	}{
+		{"archive", false}, {"archive", true}, {"signed", false}, {"signed", true}, {"stage", false},
+	} {
+		kind := "staged"
+		if tc.rolling {
+			kind = "rolling"
+		}
+		t.Run("local "+kind+" "+tc.path, func(t *testing.T) {
 			s := serviceAtGenesis(t, src, "")
 			b, err := remote.node.ExportBundle(1)
 			if err != nil {
@@ -264,7 +312,7 @@ func TestTentativeFinalityConflict(t *testing.T) {
 				t.Fatal(err)
 			}
 			cur := s.node.GenesisArchiveCursor()
-			if kind == "staged" {
+			if !tc.rolling {
 				err = s.node.StageHistory(&native)
 			} else {
 				err = s.node.OpenL1Archive(0).OfferWitness(cur.Published, b.Source, s.image.AnchorRoot, time.Now())
@@ -273,11 +321,27 @@ func TestTentativeFinalityConflict(t *testing.T) {
 				t.Fatal(err)
 			}
 			b.Source = foreign
-			_, _, err = s.node.History().AdvanceArchiveCursor(ctx, cur, r, b)
-			if !errors.Is(err, l1source.ErrFinalityConflict) {
-				t.Fatal("discarded an authenticated contradiction during download", err)
+			switch tc.path {
+			case "archive":
+				_, _, err = s.node.History().AdvanceArchiveCursor(ctx, cur, r, b)
+				if !errors.Is(err, l1source.ErrFinalityConflict) {
+					t.Fatal("discarded an authenticated contradiction during download", err)
+				}
+				err = s.confirmArchiveFailure(err)
+			case "signed":
+				_, err = s.node.ReplaySigned(ctx, storage.SignedReplay{Record: b.Record, Source: b.Source}, nil, nil, nil, nil)
+			case "stage":
+				var incoming l1source.History
+				if err := json.Unmarshal(b.Source, &incoming); err != nil {
+					t.Fatal(err)
+				}
+				record, errRead := remote.node.Records().InstalledReplay(1)
+				if errRead != nil {
+					t.Fatal(errRead)
+				}
+				err = s.node.StageReplayHistory(&incoming, &record)
 			}
-			restartAfterHalt(t, s, cur.Head, "", s.confirmArchiveFailure(err))
+			restartAfterHalt(t, s, cur.Head, "", err)
 		})
 	}
 	for _, tc := range []struct {
@@ -410,19 +474,54 @@ func TestTentativeFinalityConflict(t *testing.T) {
 			}
 		})
 	}
-	server := remote.host.ServeHistoryParts(func(h, part uint64) (storage.ReplayBundle, storage.WitnessIndex, error) {
-		b, idx, err := remote.node.ExportReplayPart(h, part)
-		if h == 2 && len(b.Source) > 0 {
-			b.Source = foreign
+	installedSibling, err := os.ReadFile(filepath.Join(history, "2.conflict.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		path        string
+		installed   uint64
+		missingPage bool
+	}{
+		{path: "download"},
+		{path: "audit", installed: 5},
+		{path: "rotation", installed: 5},
+		{path: "audit", installed: 2},
+		{path: "rotation", installed: 2},
+		{path: "audit", installed: 2, missingPage: true},
+		{path: "rotation", installed: 2, missingPage: true},
+	} {
+		name := tc.path
+		if tc.installed == 2 {
+			name += " CL candidate"
 		}
-		return b, idx, err
-	})
-	server.ServeReplayRecords(func() p2p.CanonicalReplaySource { return remote.node.History().Records() })
-	for _, path := range []string{"download", "audit", "rotation"} {
-		t.Run(path, func(t *testing.T) {
+		if tc.missingPage {
+			name += " missing page"
+		}
+		t.Run(name, func(t *testing.T) {
+			var pageRequested atomic.Bool
+			server := remote.host.ServeHistoryParts(func(h, part uint64) (storage.ReplayBundle, storage.WitnessIndex, error) {
+				if tc.missingPage && h == 2 && part > 0 {
+					pageRequested.Store(true)
+					return storage.ReplayBundle{}, storage.WitnessIndex{}, p2p.ErrMissingWitness
+				}
+				b, idx, err := remote.node.ExportReplayPart(h, part)
+				if h == 2 && len(b.Source) > 0 {
+					b.Source = foreign
+					if tc.installed == 2 {
+						b.Source = installedSibling
+					}
+					if tc.missingPage && err == nil {
+						b.Witness = make([]byte, storage.WitnessSegmentBytes+1)
+						return b.TransportPart(part)
+					}
+				}
+				return b, idx, err
+			})
+			server.ServeReplayRecords(func() p2p.CanonicalReplaySource { return remote.node.History().Records() })
 			s := serviceAtGenesis(t, src, "")
-			if path != "download" {
-				if err := s.bootstrap(ctx, history, 5); err != nil {
+			if tc.installed > 0 {
+				if err := s.bootstrap(ctx, history, tc.installed); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -433,18 +532,21 @@ func TestTentativeFinalityConflict(t *testing.T) {
 				t.Fatal(err)
 			}
 			var cause error
-			switch path {
+			switch tc.path {
 			case "download":
 				cause = s.pullStep(ctx, id, before, false, func(ctx context.Context, step *historyStep) error {
 					return s.syncEvidenceSuffix(ctx, step, 1, 2, nil, nil)
 				})
 			case "audit":
-				_, cause = s.replayArchive(ctx, id, s.node.GenesisArchiveCursor(), 5)
+				_, cause = s.replayArchive(ctx, id, s.node.GenesisArchiveCursor(), tc.installed)
 			case "rotation":
 				_, cause = s.recoverArchiveRange(ctx, id, chainsnapshot.Trust{}, false, before)
 			}
+			if tc.missingPage && !pageRequested.Load() {
+				t.Fatal("failed to exercise a segmented Witness transfer")
+			}
 			raw := restartAfterHalt(t, s, before, route, cause)
-			if path == "download" {
+			if tc.path == "download" {
 				var pair struct{ Prior, Incoming l1source.History }
 				if err := json.Unmarshal(raw, &pair); err != nil {
 					t.Fatal(err)

@@ -633,11 +633,15 @@ func (n *Node) prepareEvidenceRange(ctx context.Context, j protocol.SignaturePub
 	work := n.fork()
 	base := n.Records().HistoryBaseHeight()
 	var prefix ArchiveCursor
+	var installed *History
 	if j.StartHeight <= base {
 		if load == nil || j.StartHeight != 1 || j.EndHeight < base {
 			return nil, errors.New("snapshot overlap needs a complete prefix from an authenticated parent")
 		}
-		prefix = n.GenesisArchiveCursor()
+		// Use the published view for the installed L1 parent even while
+		// reconstructing an earlier tentative prefix from Genesis.
+		installed = n.History()
+		prefix = installed.GenesisArchiveCursor()
 	}
 	outbox, err := n.InstalledOutbox(n.head)
 	if err != nil {
@@ -663,7 +667,7 @@ func (n *Node) prepareEvidenceRange(ctx context.Context, j protocol.SignaturePub
 			return input.Record, err
 		}
 		if h <= base {
-			prefix, _, err = n.AdvanceProvenArchiveCursor(ctx, prefix, &input.Record, storage.ReplayBundle{Source: input.Source, Witness: input.Witness})
+			prefix, _, err = installed.AdvanceProvenArchiveCursor(ctx, prefix, &input.Record, storage.ReplayBundle{Source: input.Source, Witness: input.Witness})
 			if err == nil && h == base {
 				prefix, err = n.ResumeAfterSnapshot(prefix, n.CurrentArchiveCursor())
 				work.tentative = prefix.sources
@@ -759,9 +763,6 @@ func (n *History) checkRangeKeys(input *EvidenceHeight, keys map[protocol.Hash]p
 func (work *workingState) preflightReplay(ctx context.Context, input *EvidenceHeight, outbox *protocol.OutboxCheckpoint, halt func(*l1source.History) error) (rangeStep, error) {
 	r := &input.Record
 	work.replaySource = nil
-	if len(input.Source) > 0 && r.BuildContext().PublicationPlan == work.source.parentRoot {
-		return rangeStep{}, errors.New("unexpected history witness for inherited plan")
-	}
 	if err := work.prepareReplaySource(input.Source, r.BuildContext().PublicationPlan, halt); err != nil {
 		return rangeStep{}, err
 	}

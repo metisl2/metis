@@ -818,7 +818,7 @@ func TestSnapshotCandidateConflict(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		prefix, _, err = dst.AdvanceProvenArchiveCursor(ctx, prefix, &input.Record, storage.ReplayBundle{Source: input.Source, Witness: input.Witness})
+		prefix, _, err = dst.History().AdvanceProvenArchiveCursor(ctx, prefix, &input.Record, storage.ReplayBundle{Source: input.Source, Witness: input.Witness})
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -132,3 +132,40 @@ func TestWalkUnsignedHeights(t *testing.T) {
 		})
 	}
 }
+
+// A frozen publication may cover only part of the most recent CL-only
+// interval. Never replace that observation with an older candidate.
+func TestReplayCandidateCoverage(t *testing.T) {
+	db := rawdb.NewMemoryDatabase()
+	defer func() { _ = db.Close() }()
+	index := func(height, slot uint64, published bool) {
+		t.Helper()
+		batch := db.NewBatch()
+		defer batch.Close()
+		if err := IndexReplayCandidate(db, batch, slot, height, published); err != nil {
+			t.Fatal(err)
+		}
+		if err := batch.Write(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := db.Put(ArchiveSourceKey(2), []byte("history")); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Put([]byte("history"), []byte("opening")); err != nil {
+		t.Fatal(err)
+	}
+	index(2, 48, false)
+	index(3, 44, false)
+	index(4, 44, true)
+	if got, err := ReplayCandidate(db, 44); err != nil || string(got) != "opening" {
+		t.Fatal("early publication lost the newer endpoint", err)
+	}
+	index(5, 48, true)
+	if exists, err := db.Has([]byte(replayCandidateKey)); err != nil || exists {
+		t.Fatal("published interval still has a candidate reference", err)
+	}
+	if got, err := ReadArchiveSource(db, 2); err != nil || string(got) != "opening" {
+		t.Fatal("publication removed the original replay opening", err)
+	}
+}

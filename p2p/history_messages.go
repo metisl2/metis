@@ -31,6 +31,8 @@ type ReplayPublication struct {
 	Replay storage.SignedReplay
 }
 
+// FetchBundle returns a fully decoded base bundle even when a subsequent
+// Witness page fails. Its Source can be authenticated independently.
 func (h *Host) FetchBundle(ctx context.Context, id peer.ID, height uint64) (storage.ReplayBundle, error) {
 	return h.fetchBundle(ctx, id, height, h.Call, directWitness)
 }
@@ -50,7 +52,7 @@ func (h *Host) fetchBundle(ctx context.Context, id peer.ID, height uint64, call 
 		return b, err
 	}
 	if err = Decode(raw, &b); err != nil {
-		return b, errors.Join(ErrInvalidBundle, err)
+		return storage.ReplayBundle{}, errors.Join(ErrInvalidBundle, err)
 	}
 	if m.Witness == (storage.WitnessIndex{}) {
 		return b, nil

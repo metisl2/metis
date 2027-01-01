@@ -150,6 +150,34 @@ func (n *History) AdvanceProvenArchiveCursor(ctx context.Context, cur ArchiveCur
 	})
 }
 
+// ObserveArchiveSource retains authenticated L1 evidence from a decoded
+// base bundle when the remaining Witness could not be used. Neither the
+// execution parent nor the publication advances on this path.
+func (n *History) ObserveArchiveSource(cur ArchiveCursor, raw []byte) (ArchiveCursor, error) {
+	_, _, err := n.observeArchiveSource(&cur, raw)
+	return cur, err
+}
+
+func (n *History) observeArchiveSource(cur *ArchiveCursor, raw []byte) (l1source.Anchor, *l1source.History, error) {
+	var h l1source.History
+	if err := json.Unmarshal(raw, &h); err != nil {
+		return l1source.Anchor{}, nil, err
+	}
+	parent := cur.Published
+	child, err := h.Successor(n.image.SourceAuthority(), parent)
+	err = cur.sources.compare(parent, child, &h, err)
+	if errors.Is(err, l1source.ErrFinalityConflict) {
+		return child, nil, err
+	}
+	if conflict := n.checkArchiveObservation(parent, child, &h, err); conflict != nil {
+		return child, nil, conflict
+	}
+	if conflict := cur.sources.observe(parent, child, &h, err); conflict != nil {
+		return child, nil, conflict
+	}
+	return child, &h, err
+}
+
 func (n *History) advanceArchiveCursor(cur ArchiveCursor, plan common.Hash, b storage.ReplayBundle, replay func(consensus.Round, func(ethdb.Database) core.ChainContext) (consensus.WitnessResult, error)) (ArchiveCursor, *consensus.CandidateOpening, error) {
 	parentRoot, err := n.image.AnchorRoot(cur.Published)
 	if err != nil {
@@ -157,31 +185,18 @@ func (n *History) advanceArchiveCursor(cur ArchiveCursor, plan common.Hash, b st
 	}
 	anchor := cur.Published
 	var opening *l1source.History
-	if plan != parentRoot {
-		var history l1source.History
-		if err := json.Unmarshal(b.Source, &history); err != nil {
-			return cur, nil, err
-		}
-		opening = &history
-		anchor, err = history.Successor(n.image.SourceAuthority(), cur.Published)
-		err = cur.sources.compare(cur.Published, anchor, opening, err)
-		if !errors.Is(err, l1source.ErrFinalityConflict) {
-			if conflict := n.checkArchiveObservation(cur.Published, anchor, opening, err); conflict != nil {
-				return cur, nil, conflict
-			}
-			if conflict := cur.sources.observe(cur.Published, anchor, opening, err); conflict != nil {
-				return cur, nil, conflict
-			}
-		}
+	if plan != parentRoot || len(b.Source) > 0 {
+		anchor, opening, err = n.observeArchiveSource(&cur, b.Source)
 		if err != nil {
 			return cur, nil, err
+		}
+		if plan == parentRoot {
+			return cur, nil, errors.New("unexpected archive source for inherited publication plan")
 		}
 		anchor, err = n.image.ResolveOrigin(anchor, plan)
 		if err != nil {
 			return cur, nil, errors.New("archive source differs from signed publication plan")
 		}
-	} else if len(b.Source) != 0 {
-		return cur, nil, errors.New("unexpected archive source for inherited publication plan")
 	}
 	frozen := n.image.FrozenExecution()
 	frozen.OriginStorageRoot = cur.OriginStorageRoot

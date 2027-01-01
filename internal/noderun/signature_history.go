@@ -341,10 +341,20 @@ func (s *service) fetchEvidenceHeight(ctx context.Context, peers p2p.EvidenceSou
 func (s *service) fetchEvidenceWitness(ctx context.Context, peers p2p.EvidenceSources, view *metisnode.History, parent metisnode.ArchiveCursor, input *metisnode.EvidenceHeight) (metisnode.ArchiveCursor, error) {
 	h := input.Record.Header.Height
 	try := func(b storage.ReplayBundle, err error) (metisnode.ArchiveCursor, error) {
+		if err == nil {
+			err = matchEvidenceBundle(b, &input.Record)
+		}
 		if err != nil {
+			if len(b.Source) != 0 {
+				var sourceErr error
+				parent, sourceErr = view.ObserveArchiveSource(parent, b.Source)
+				if errors.Is(sourceErr, l1source.ErrFinalityConflict) {
+					return parent, sourceErr
+				}
+			}
 			return parent, err
 		}
-		next, err := matchEvidenceBundle(ctx, view, b, &input.Record, parent)
+		next, _, err := view.AdvanceProvenArchiveCursor(ctx, parent, &input.Record, b)
 		if err == nil {
 			input.Source, input.Witness = b.Source, b.Witness
 		} else {
@@ -381,18 +391,17 @@ func (s *service) fetchEvidenceWitness(ctx context.Context, peers p2p.EvidenceSo
 }
 
 // A proven record may be available separately from the base bundle.
-func matchEvidenceBundle(ctx context.Context, view *metisnode.History, b storage.ReplayBundle, record *protocol.ReplayRecord, parent metisnode.ArchiveCursor) (metisnode.ArchiveCursor, error) {
+func matchEvidenceBundle(b storage.ReplayBundle, record *protocol.ReplayRecord) error {
 	if len(b.Witness) == 0 {
-		return parent, p2p.ErrMissingWitness
+		return p2p.ErrMissingWitness
 	}
 	if len(b.Record) != 0 {
 		r, err := protocol.DecodeRecord(b.Record)
 		if err != nil || r.Header != record.Header {
-			return parent, p2p.ErrMissingWitness
+			return p2p.ErrMissingWitness
 		}
 	}
-	next, _, err := view.AdvanceProvenArchiveCursor(ctx, parent, record, b)
-	return next, err
+	return nil
 }
 
 func (s *service) fetchRangeKeys(ctx context.Context, view *metisnode.History, peers []peer.ID, r *protocol.ReplayRecord) (map[protocol.Hash]protocol.SigningKey, error) {
