@@ -367,7 +367,10 @@ func (n *History) openTransition(ctx context.Context, record *protocol.ReplayRec
 			err = fmt.Errorf("transition at H%d: %w", h, err)
 		}
 	}()
-	out.Head, err = n.Records().HeadAt(record.Header)
+	// Both callers have authenticated this exact input on the pinned
+	// view. Bind its header directly to the installed commit and EL
+	// header without opening the same evidence again for its BlockID.
+	out.Head, err = n.rawRecords().HeadAt(record.Header)
 	if err != nil {
 		return out, err
 	}

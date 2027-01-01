@@ -4,6 +4,7 @@ package node
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sync"
@@ -179,6 +180,39 @@ func BenchmarkStartupRotation(b *testing.B) {
 				}
 				closeNode(b)
 				b.Run("history", func(b *testing.B) {
+					b.Run("export", func(b *testing.B) {
+						if b.N != 1 {
+							b.Skip("use -benchtime=1x")
+						}
+						// Supply canonical inputs from the independent signed
+						// archive. Time the Builder transition stream, including
+						// the local comparison, Witness, openings and encoding.
+						inputs := make([]protocol.ReplayRecord, head.H)
+						for i := range inputs {
+							data, err := os.ReadFile(filepath.Join(history, fmt.Sprintf("%d.ssz", i+1)))
+							if err != nil {
+								b.Fatal(err)
+							}
+							signed, err := protocol.DecodeRecord(data)
+							if err != nil {
+								b.Fatal(err)
+							}
+							inputs[i], err = signed.ReplayInputs()
+							if err != nil {
+								b.Fatal(err)
+							}
+						}
+						openNode(b)
+						defer closeNode(b)
+						view := n.History()
+						measureStartup(b, n.cl, head.H, func(b *testing.B) {
+							for i := range inputs {
+								if err := view.WriteTransition(b.Context(), io.Discard, &inputs[i]); err != nil {
+									b.Fatal(err)
+								}
+							}
+						})
+					})
 					read := func(h uint64) error {
 						r, err := n.History().Records().InstalledReplay(h)
 						if err == nil && r.Header.Height != h {

@@ -150,20 +150,24 @@ func TestRotatedHistoryDependencies(t *testing.T) {
 					t.Fatal("lost H1 I/O failure during H2 authentication", err)
 				}
 			}
-			_, err = n.Records().InstalledReplay(1)
+			input, err := n.Records().InstalledReplay(1)
 			must(t, err)
 			if tc == "unrelated" {
+				view := n.History()
+				material, err := view.TransitionWitness(ctx, &input)
+				must(t, err)
+				if material.Head.H != 1 || len(material.Witness) == 0 {
+					t.Fatal("missing H1 transition")
+				}
 				// Repair after a failure can succeed, and an intervening write
 				// must invalidate the complete previously authenticated range.
 				row[len(row)-1] ^= 1
 				must(t, n.cl.Put(key, row))
-				w := n.History().working(nil, new(replayCursor))
-				w.cl = failingHistoryRead{w.cl, key}
-				if _, err := w.storedReplay(2); !errors.Is(err, syscall.EIO) || errors.Is(err, storage.ErrMissingRow) || n.Halted() {
-					t.Fatal("lost H1 I/O failure during H2 authentication", err)
-				}
 				if _, err = n.Records().InstalledReplay(2); err == nil {
 					t.Fatal("cached certificate hid damage at H1")
+				}
+				if _, err := view.TransitionWitness(ctx, &input); err == nil || n.Halted() {
+					t.Fatal("export trusted a previously read input after damage", err)
 				}
 				_, err = n.Records().InstalledReplay(3)
 				must(t, err)
