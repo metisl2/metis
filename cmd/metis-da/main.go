@@ -38,7 +38,7 @@ func builderBuildCommand() *cobra.Command {
 	route := f.String("route", "", "approved Ethereum settlement route")
 	next := f.Bool("next", false, "build only the first Batch after the current Accepted anchor")
 	plain := f.Bool("none", false, "encode uncompressed NONE segments")
-	collection := collectionFlags(cmd, true)
+	collection := collectionFlags(cmd)
 	cli.RequireFlags(cmd, "archive", "network", "datadir", "through", "route")
 	cmd.RunE = cli.WithSignals(func(cmd *cobra.Command, _ []string) error {
 		policy, err := collection()

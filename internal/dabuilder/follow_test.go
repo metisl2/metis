@@ -302,7 +302,7 @@ func TestFollowTemporaryOutage(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		policy := da.CollectionPolicy{MaxWait: time.Minute, BatchTarget: cut}
+		policy := da.CollectionPolicy{BatchTarget: cut}
 		store, err := da.OpenArchive(t.TempDir(), false)
 		if err != nil {
 			t.Fatal(err)
@@ -581,7 +581,8 @@ func TestFollowServesPreparedDuringStartupOutage(t *testing.T) {
 	defer func() { _ = r.Close() }()
 	done := make(chan error, 1)
 	go func() {
-		err := RunWorkers(ctx, dir, genesis, src.URL, route, "127.0.0.1:0", "", da.CollectionPolicy{MaxWait: time.Minute}, w, Capacity{}, nil)
+		// Omitting the limit on restart must preserve H2's saved deadline.
+		err := RunWorkers(ctx, dir, genesis, src.URL, route, "127.0.0.1:0", "", da.CollectionPolicy{}, w, Capacity{}, nil)
 		_ = w.CloseWithError(err)
 		done <- err
 	}()
@@ -738,7 +739,7 @@ func TestBacklogAdmissionAfterIdleWait(t *testing.T) {
 			defer cancel()
 			live.Progress(page.Cursor)
 			limits := &Capacity{MinFreeBytes: 1, MaxPendingBatches: 1, live: live, dir: t.TempDir()}
-			if !limits.canCollect(b.head, protocol.Head{}, time.Time{}) {
+			if !limits.canCollect(b.head, protocol.Head{}) {
 				t.Fatal("expected room for H2")
 			}
 			if live.Pending() != 0 {
@@ -826,7 +827,7 @@ func TestCapacityAndGenesis(t *testing.T) {
 	}
 	c.dir = t.TempDir()
 	head := protocol.Head{H: 50}
-	if c.canCollect(head, protocol.Head{H: 20}, time.Now().Add(time.Minute)) || !c.canCollect(head, head, time.Now().Add(time.Minute)) || c.canCollect(head, protocol.Head{}, time.Time{}) {
+	if c.canCollect(head, protocol.Head{H: 20}) || !c.canCollect(head, head) || c.canCollect(head, protocol.Head{}) || c.canCollect(protocol.Head{}, protocol.Head{}) {
 		t.Fatal("only the original active collection may finish at capacity")
 	}
 	if !live.Health().BacklogPaused || live.Health().Ready {
@@ -835,7 +836,7 @@ func TestCapacityAndGenesis(t *testing.T) {
 	cursor.Version, _ = live.Resume(cursor)
 	cursor.After = prev
 	live.Progress(cursor)
-	if !c.canCollect(head, protocol.Head{}, time.Time{}) || live.Health().BacklogPaused || live.Pending() != 1 {
+	if !c.canCollect(head, protocol.Head{}) || live.Health().BacklogPaused || live.Pending() != 1 {
 		t.Fatal(live.Health())
 	}
 	t.Chdir("../..")

@@ -107,6 +107,8 @@ func TestBuildNextAfterAcceptedRollback(t *testing.T) {
 		t.Fatal("returned a frozen batch past --through", err)
 	}
 	policy.MaxWait = 0
+	emitFirst()
+	policy.MaxWait = -time.Second
 	if err := build(true, 4); err == nil || out.Len() != 0 {
 		t.Fatal("accepted an invalid collection duration", err)
 	}

@@ -111,7 +111,7 @@ case "$target" in
       flags=(--archive /data/prepared --listen 0.0.0.0:8080)
       if [[ $command == builder ]]; then
         operation=run
-        flags+=(--node http://127.0.0.1:1 --route /route.json --network /network --max-collect-duration 2s)
+        flags+=(--node http://127.0.0.1:1 --route /route.json --network /network)
       else
         operation=serve
       fi

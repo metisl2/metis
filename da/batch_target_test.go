@@ -127,6 +127,11 @@ func TestConfiguredBatchTarget(t *testing.T) {
 }
 
 func TestBatchTargetRestartAndRepair(t *testing.T) {
+	t.Run("timed", func(t *testing.T) { checkBatchTargetRestartAndRepair(t, time.Minute) })
+	t.Run("untimed", func(t *testing.T) { checkBatchTargetRestartAndRepair(t, 0) })
+}
+
+func checkBatchTargetRestartAndRepair(t *testing.T, wait time.Duration) {
 	// H1 enters Blob two and seals a NONE Segment. H2 fills its tail.
 	// The default target would leave both records in a single Segment.
 	raw, heads, _ := sizedInvalidRecords(t, [3]int{BlobCapacity + 1 - emptyCarrierOverhead, 70_000, 4096}, 0)
@@ -145,7 +150,7 @@ func TestBatchTargetRestartAndRepair(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	policy := CollectionPolicy{Opening: testda.PublishedOpening, Through: 4, MaxWait: time.Minute, BatchTarget: original}
+	policy := CollectionPolicy{Opening: testda.PublishedOpening, Through: 4, MaxWait: wait, BatchTarget: original}
 	target := SettlementTarget{}
 	stop := errors.New("interrupted after H1")
 	_, err = a.Collect(t.Context(), heads[0], target, v1Schedule, policy, func(ctx context.Context, h uint64) ([]byte, error) {
@@ -158,8 +163,19 @@ func TestBatchTargetRestartAndRepair(t *testing.T) {
 		t.Fatal("expected an open collection after H1", err)
 	}
 	pending, err := a.pendingCollection()
-	if err != nil || pending.End != 1 || pending.Deadline.Sub(pending.First) != time.Minute {
+	if err != nil || pending.End != 1 || pending.First.IsZero() || pending.Deadline.IsZero() != (wait == 0) ||
+		wait > 0 && pending.Deadline.Sub(pending.First) != wait {
 		t.Fatal("missing original collection", err)
+	}
+	// Direct retries must reach the next height without sealing H1.
+	_, err = a.Collect(t.Context(), heads[0], target, v1Schedule, policy, func(_ context.Context, h uint64) ([]byte, error) {
+		if h != 2 {
+			t.Fatalf("unexpected retry at H%d", h)
+		}
+		return nil, stop
+	})
+	if !errors.Is(err, stop) {
+		t.Fatal("retry closed a live collection", err)
 	}
 	if err := a.Close(); err != nil {
 		t.Fatal(err)
@@ -169,6 +185,10 @@ func TestBatchTargetRestartAndRepair(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = a.Close() }()
+	deadline, parent, err := a.SealExpiredCollection(t.Context(), v1Schedule)
+	if err != nil || parent != heads[0] || !deadline.Equal(pending.Deadline) {
+		t.Fatal("lost the live prefix before probing the source", err)
+	}
 	policy.BatchTarget, err = NewBatchTarget(1, 0)
 	if err != nil {
 		t.Fatal(err)
@@ -176,7 +196,7 @@ func TestBatchTargetRestartAndRepair(t *testing.T) {
 	policy.MaxWait = time.Hour
 	p, err := a.Collect(t.Context(), heads[0], target, v1Schedule, policy, func(ctx context.Context, h uint64) ([]byte, error) {
 		d, ok := ctx.Deadline()
-		if h != 2 || !ok || !d.Equal(pending.Deadline) {
+		if h != 2 || ok != (wait > 0) || !d.Equal(pending.Deadline) {
 			t.Fatalf("unexpected resumed read H%d at %v", h, d)
 		}
 		return load(ctx, h)

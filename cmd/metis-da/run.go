@@ -18,7 +18,7 @@ import (
 
 type runConfig struct {
 	Node, Archive, Listen, ProverTokenFile string
-	MaxCollectDuration                     string
+	MaxCollectDuration                     *string
 	TargetBatchBlobs                       *int
 	MinLastBlobFillPercent                 *float64
 	MinFreeBytes                           uint64
@@ -27,12 +27,13 @@ type runConfig struct {
 }
 
 func (c runConfig) collectionPolicy() (da.CollectionPolicy, error) {
-	if c.MaxCollectDuration == "" {
-		return da.CollectionPolicy{}, errors.New("MaxCollectDuration is required")
-	}
-	wait, err := time.ParseDuration(c.MaxCollectDuration)
-	if err != nil {
-		return da.CollectionPolicy{}, fmt.Errorf("MaxCollectDuration: %w", err)
+	var wait time.Duration
+	if c.MaxCollectDuration != nil {
+		var err error
+		wait, err = time.ParseDuration(*c.MaxCollectDuration)
+		if err != nil {
+			return da.CollectionPolicy{}, fmt.Errorf("MaxCollectDuration: %w", err)
+		}
 	}
 	blobs, fill := da.DefaultTargetBatchBlobs, da.DefaultMinLastBlobFillPercent
 	if c.TargetBatchBlobs != nil {
@@ -41,7 +42,7 @@ func (c runConfig) collectionPolicy() (da.CollectionPolicy, error) {
 	if c.MinLastBlobFillPercent != nil {
 		fill = *c.MinLastBlobFillPercent
 	}
-	return collectionPolicy(wait, blobs, fill, false)
+	return collectionPolicy(wait, c.MaxCollectDuration != nil, blobs, fill)
 }
 
 func runCommand() *cobra.Command {

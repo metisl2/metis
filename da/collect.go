@@ -68,6 +68,7 @@ type CollectionPolicy struct {
 	// ClosedRange uses ReadInstalled exclusively. Set it only after
 	// verifying Through is installed on a closed node.
 	ClosedRange bool
+	// MaxWait is measured from first admission. Zero disables time-based sealing.
 	MaxWait     time.Duration
 	Compress    bool
 	BatchTarget BatchTarget
@@ -121,6 +122,8 @@ type collection struct {
 	First    time.Time
 	Deadline time.Time
 	End      uint64
+	// The last durable admission identifies the source even without a deadline.
+	Online bool
 	// Set only when sealing locally without a fresh source probe.
 	keepSelection bool
 }
@@ -128,7 +131,7 @@ type collection struct {
 func recordKey(h uint64) []byte { return binary.BigEndian.AppendUint64([]byte{'r'}, h) }
 
 func (policy CollectionPolicy) validate(parent protocol.Head) error {
-	if policy.Through <= parent.H || policy.MaxWait < 0 || policy.MaxWait == 0 && !policy.ClosedRange {
+	if policy.Through <= parent.H || policy.MaxWait < 0 {
 		return errors.New("invalid collection range or duration")
 	}
 	if policy.ClosedRange && (policy.ReadInstalled == nil || policy.Through == math.MaxUint64) {
@@ -141,7 +144,7 @@ func (policy CollectionPolicy) validate(parent protocol.Head) error {
 }
 
 // Collect receives only jointly installed records. load must honor context cancellation;
-// when caught up it may wait for the next commit until the collection deadline.
+// when caught up it may wait for the next commit until cancellation or an optional deadline.
 // through provides an explicit operational sealing boundary.
 func (a *Archive) Collect(ctx context.Context, parent protocol.Head, target SettlementTarget, schedule protocol.Schedule, policy CollectionPolicy, load func(context.Context, uint64) ([]byte, error)) (Prepared, error) {
 	if err := policy.validate(parent); err != nil {
@@ -160,7 +163,7 @@ func (a *Archive) Collect(ctx context.Context, parent protocol.Head, target Sett
 		return Prepared{}, err
 	}
 	if !active.First.IsZero() {
-		if active.Deadline.IsZero() && !policy.ClosedRange {
+		if active.untimedOffline() && !policy.ClosedRange {
 			// A closed-range build was interrupted. Finish its durable
 			// prefix before allowing a read that can wait for new input.
 			policy.Through = active.End
@@ -347,8 +350,12 @@ func (a *Archive) ActiveCollection() (*CollectionStatus, error) {
 	}, nil
 }
 
-// SealExpiredCollection runs before online probes. Finish expired input
-// and any interrupted offline prefix without a deadline locally.
+func (active collection) untimedOffline() bool {
+	return !active.Online && active.Deadline.IsZero()
+}
+
+// SealExpiredCollection runs before online probes. A nonzero parent
+// identifies an open collection even when its deadline is zero.
 func (a *Archive) SealExpiredCollection(ctx context.Context, schedule protocol.Schedule) (time.Time, protocol.Head, error) {
 	a.writer.Lock()
 	defer a.writer.Unlock()
@@ -359,7 +366,7 @@ func (a *Archive) SealExpiredCollection(ctx context.Context, schedule protocol.S
 	if err != nil || pending.First.IsZero() {
 		return time.Time{}, protocol.Head{}, err
 	}
-	if !pending.Deadline.IsZero() && !pending.expired() {
+	if !pending.untimedOffline() && !pending.expired() {
 		return pending.Deadline, pending.Parent, nil
 	}
 	return time.Time{}, protocol.Head{}, a.sealPending(ctx, pending, schedule)
@@ -700,6 +707,7 @@ func (batch *batchStream) collect(ctx context.Context, a *Archive, active *colle
 			return err
 		}
 		if !recorded {
+			active.Online = !policy.ClosedRange
 			err = active.accept(a, h, raw, encoded.anchor, policy.MaxWait)
 		}
 		if err != nil {

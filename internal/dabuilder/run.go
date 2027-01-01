@@ -184,17 +184,16 @@ type Capacity struct {
 	live              *prepared.Live
 }
 
-// An outstanding deadline belongs only to the original collection. After
-// reparenting, resumeCollection may start a different Batch.
-func (c *Capacity) canCollect(head, parent protocol.Head, deadline time.Time) bool {
-	if !deadline.IsZero() && parent == head {
+// Only a durable prefix on this parent already holds a backlog slot.
+func (c *Capacity) canCollect(head, parent protocol.Head) bool {
+	if parent != (protocol.Head{}) && parent == head {
 		return true
 	}
 	return c.canStart()
 }
 
 // A new Batch needs a backlog slot. A durable prefix already holds its
-// slot and can wait for disk space until its original deadline.
+// slot and can wait for disk space subject to any original deadline.
 func (c *Capacity) beforeRecord(ctx context.Context, first bool) error {
 	if c == nil {
 		return context.Cause(ctx)
@@ -239,8 +238,8 @@ func (c *Capacity) space() bool {
 }
 
 func RunWorkers(parent context.Context, dir, source, node, route, addr, proverTokenFile string, policy da.CollectionPolicy, output io.Writer, limits Capacity, publish func(context.Context, *prepared.Live) error) (result error) {
-	if policy.MaxWait <= 0 {
-		return errors.New("MaxCollectDuration must be positive")
+	if policy.MaxWait < 0 {
+		return errors.New("MaxCollectDuration cannot be negative")
 	}
 	limits.dir = dir
 	if dir == "" || node == "" {
@@ -421,7 +420,7 @@ func (s commitSource) followCollections(ctx context.Context, a *da.Archive, img 
 			}
 		}
 		if err == nil {
-			if !s.capacity.canCollect(b.head, parent, deadline) {
+			if !s.capacity.canCollect(b.head, parent) {
 				select {
 				case <-ctx.Done():
 					return ctx.Err()

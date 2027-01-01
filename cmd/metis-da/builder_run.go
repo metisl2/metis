@@ -11,8 +11,8 @@ import (
 	"github.com/metisl2/metis/internal/dabuilder"
 )
 
-func collectionPolicy(maxCollectDuration time.Duration, blobs int, fill float64, allowOmitted bool) (da.CollectionPolicy, error) {
-	if maxCollectDuration < 0 || maxCollectDuration == 0 && !allowOmitted {
+func collectionPolicy(maxCollectDuration time.Duration, configured bool, blobs int, fill float64) (da.CollectionPolicy, error) {
+	if configured && maxCollectDuration <= 0 {
 		return da.CollectionPolicy{}, errors.New("MaxCollectDuration must be positive")
 	}
 	target, err := da.NewBatchTarget(blobs, fill)
@@ -22,17 +22,13 @@ func collectionPolicy(maxCollectDuration time.Duration, blobs int, fill float64,
 	return da.CollectionPolicy{MaxWait: maxCollectDuration, BatchTarget: target}, nil
 }
 
-func collectionFlags(cmd *cobra.Command, offline bool) func() (da.CollectionPolicy, error) {
+func collectionFlags(cmd *cobra.Command) func() (da.CollectionPolicy, error) {
 	f := cmd.Flags()
-	usage := "required positive limit on the oldest accepted Record's wait for sealing"
-	if offline {
-		usage = "optional positive wait limit for a closed range (otherwise collect through the requested height)"
-	}
-	wait := f.Duration("max-collect-duration", 0, usage)
+	wait := f.Duration("max-collect-duration", 0, "optional positive wait limit from the first accepted Record (time-based sealing disabled when omitted)")
 	blobs := f.Int("target-batch-blobs", da.DefaultTargetBatchBlobs, "minimum occupied Blobs for a size-based Batch cut")
 	fill := f.Float64("min-last-blob-fill-percent", da.DefaultMinLastBlobFillPercent, "minimum fill of the last Blob for a size-based Batch cut (0–100)")
 	return func() (da.CollectionPolicy, error) {
-		return collectionPolicy(*wait, *blobs, *fill, offline && !f.Changed("max-collect-duration"))
+		return collectionPolicy(*wait, f.Changed("max-collect-duration"), *blobs, *fill)
 	}
 }
 
@@ -44,9 +40,9 @@ func builderRunCommand() *cobra.Command {
 	node := cmd.Flags().String("node", "", "source node administrative URL")
 	route := cmd.Flags().String("route", "", "approved Ethereum deployment and reference CL/EL endpoints")
 	addr := cmd.Flags().String("listen", "127.0.0.1:8080", "Prepared API listener")
-	collection := collectionFlags(cmd, false)
+	collection := collectionFlags(cmd)
 	token := cmd.Flags().String("prover-token-file", "", "bearer token file for private prover input reads")
-	cli.RequireFlags(cmd, "archive", "network", "node", "route", "max-collect-duration")
+	cli.RequireFlags(cmd, "archive", "network", "node", "route")
 	cmd.RunE = cli.WithSignals(func(cmd *cobra.Command, _ []string) error {
 		policy, err := collection()
 		if err != nil {
