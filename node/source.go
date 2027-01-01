@@ -259,6 +259,7 @@ func (n *workingState) advance(t transition) {
 		n.source.applied = n.source.parentRoot
 		n.frozen.OriginStorageRoot = c.OriginStorageRoot
 		if n.source.parentRoot != t.root {
+			n.lastAnchorUpdate = time.Unix(int64(t.head.Time), 0) // #nosec G115 -- L2 consensus timestamp in Unix seconds.
 			clear(n.verified)
 		}
 		n.source.parent = t.anchor
@@ -307,8 +308,12 @@ func (n *Node) prepareBuild(ctx context.Context, clock consensus.Clock, s *roles
 	var proposed common.Hash
 	var has bool
 	var err error
+	var selectedAt time.Time
 	if n.l1Archive != nil {
-		proposed, has, err = n.l1Archive.Select(root, time.Unix(int64(clock.Now()), 0), n.l1AnchorMaturity) // #nosec G115 -- local signing clock
+		selectedAt = time.Unix(int64(clock.Now()), 0) // #nosec G115 -- local signing clock
+		if n.lastAnchorUpdate.IsZero() || selectedAt.Sub(n.lastAnchorUpdate) >= n.l1Publication.MinPublishInterval {
+			proposed, has, err = n.l1Archive.Select(root, selectedAt, n.l1Publication.Maturity)
+		}
 	} else {
 		proposed, has, err = storage.LatestObservedSource(n.cl, root)
 	}
@@ -330,9 +335,9 @@ func (n *Node) prepareBuild(ctx context.Context, clock consensus.Clock, s *roles
 	}
 	if n.l1Archive != nil && root != n.source.parentRoot {
 		if seen, err := n.l1Archive.CandidateSeen(n.source.parentRoot, root); err == nil {
-			now := time.Unix(int64(clock.Now()), 0) // #nosec G115 -- local signing clock
 			telemetry.Log(ctx, slog.LevelInfo, "L1 UPDATE selected", "beacon_slot", a.BeaconSlot, "execution_number", a.Number,
-				"candidate_age_seconds", now.Sub(seen).Seconds(), "candidate_maturity_seconds", n.l1AnchorMaturity.Seconds())
+				"candidate_age_seconds", selectedAt.Sub(seen).Seconds(), "candidate_maturity_seconds", n.l1Publication.Maturity.Seconds(),
+				"min_publish_interval_seconds", n.l1Publication.MinPublishInterval.Seconds())
 		}
 	}
 	if beforeOpen != nil {
@@ -400,8 +405,8 @@ func (n *Node) SourceStatus() SourceStatus {
 }
 
 // OpenL1Archive attaches the rolling source namespace to the existing CL handle.
-func (n *Node) OpenL1Archive(maturity time.Duration) *l1source.Archive {
-	n.l1AnchorMaturity = maturity
+func (n *Node) OpenL1Archive(policy l1source.PublicationPolicy) *l1source.Archive {
+	n.l1Publication = policy
 	n.l1Archive = l1source.NewArchive(n.cl, n.image.SourceAuthority())
 	return n.l1Archive
 }

@@ -206,6 +206,8 @@ Each core member sets `Algorithm` to `1` and reads its ML-DSA-65 public key from
 
 Devnet initialization creates `operator.key` and `operator.password` for each fixture operator. The fixture keys are public development inputs. Existing member configurations are preserved on restart. Start in a fresh directory so both chains initialize the KeyReveal fee escrow and pending requests under the approved Genesis version.
 
+New devnet Validator configurations set [`L1AnchorMinPublishInterval`](genesis-and-l1.md#l1-source-synchronization-and-the-public-publication-plan) to `"5s"` for local and CI runs. The operator rotation test also sets `L1AnchorMaturity` to `"10s"`. Other devnet runs retain the default 60-second maturity.
+
 For a rotation, generate the encrypted successor key and read its consensus KeyID using the network instance from the approved manifest. The request must pay the Hub’s current fixed DA fee and the chosen Tip in Wei. Read `keyRevealDAFee()` before signing. Set the shell variables for your network instance, Hub and Escrow addresses, role index, RPC endpoints, password file, and funded Foundry account.
 
 ```sh

@@ -74,17 +74,22 @@ func TestSigningMemberFullRetention(t *testing.T) {
 func TestOperatorL1Policy(t *testing.T) {
 	const defaultRetention = 336 * time.Hour
 	for _, tc := range []struct {
-		name                string
-		role                Role
-		config              OperatorConfig
-		maturity, retention time.Duration
-		wantError           string
+		name                          string
+		role                          Role
+		config                        OperatorConfig
+		maturity, interval, retention time.Duration
+		wantError                     string
 	}{
-		{name: "validator defaults", role: ValidatorRole, maturity: 60 * time.Second, retention: defaultRetention},
-		{name: "sequencer defaults", role: SequencerRole, maturity: 60 * time.Second, retention: defaultRetention},
-		{name: "CI duration", role: ValidatorRole, config: OperatorConfig{L1AnchorMaturity: "10s"}, maturity: 10 * time.Second, retention: defaultRetention},
-		{name: "retention follows local maturity", role: ValidatorRole, config: OperatorConfig{L1AnchorMaturity: "10s", L1HistoryRetention: "11s"}, maturity: 10 * time.Second, retention: 11 * time.Second},
-		{name: "disabled retention", role: ValidatorRole, config: OperatorConfig{L1HistoryRetention: "0"}, maturity: 60 * time.Second},
+		{name: "validator defaults", role: ValidatorRole, maturity: 60 * time.Second, interval: 15 * time.Minute, retention: defaultRetention},
+		{name: "sequencer defaults", role: SequencerRole, maturity: 60 * time.Second, interval: 15 * time.Minute, retention: defaultRetention},
+		{name: "CI durations", role: ValidatorRole, config: OperatorConfig{L1AnchorMaturity: "10s", L1AnchorMinPublishInterval: "5s"}, maturity: 10 * time.Second, interval: 5 * time.Second, retention: defaultRetention},
+		{name: "interval only", role: ValidatorRole, config: OperatorConfig{L1AnchorMinPublishInterval: "2m30s"}, maturity: time.Minute, interval: 150 * time.Second, retention: defaultRetention},
+		{name: "retention follows local maturity", role: ValidatorRole, config: OperatorConfig{L1AnchorMaturity: "10s", L1HistoryRetention: "11s"}, maturity: 10 * time.Second, interval: 15 * time.Minute, retention: 11 * time.Second},
+		{name: "disabled retention", role: ValidatorRole, config: OperatorConfig{L1HistoryRetention: "0"}, maturity: 60 * time.Second, interval: 15 * time.Minute},
+		{name: "invalid interval", role: ValidatorRole, config: OperatorConfig{L1AnchorMinPublishInterval: "five"}, wantError: "L1AnchorMinPublishInterval must be a positive duration"},
+		{name: "zero interval", role: ValidatorRole, config: OperatorConfig{L1AnchorMinPublishInterval: "0"}, wantError: "L1AnchorMinPublishInterval must be a positive duration"},
+		{name: "negative interval", role: ValidatorRole, config: OperatorConfig{L1AnchorMinPublishInterval: "-1s"}, wantError: "L1AnchorMinPublishInterval must be a positive duration"},
+		{name: "interval on sequencer", role: SequencerRole, config: OperatorConfig{L1AnchorMinPublishInterval: "15m"}, wantError: "L1AnchorMinPublishInterval is only supported on the Validator"},
 		{name: "invalid duration", role: ValidatorRole, config: OperatorConfig{L1AnchorMaturity: "ten"}, wantError: "L1AnchorMaturity must be a positive duration"},
 		{name: "zero duration", role: ValidatorRole, config: OperatorConfig{L1AnchorMaturity: "0s"}, wantError: "L1AnchorMaturity must be a positive duration"},
 		{name: "negative duration", role: ValidatorRole, config: OperatorConfig{L1AnchorMaturity: "-10s"}, wantError: "L1AnchorMaturity must be a positive duration"},
@@ -93,15 +98,15 @@ func TestOperatorL1Policy(t *testing.T) {
 		{name: "maturity beyond default retention", role: ValidatorRole, config: OperatorConfig{L1AnchorMaturity: "400h"}, wantError: "greater than 400h"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			maturity, retention, err := tc.config.l1Policy(tc.role)
+			policy, retention, err := tc.config.l1Policy(tc.role)
 			if tc.wantError != "" {
 				if err == nil || !strings.Contains(err.Error(), tc.wantError) {
 					t.Fatalf("expected %q, got %v", tc.wantError, err)
 				}
 				return
 			}
-			if err != nil || maturity != tc.maturity || retention != tc.retention {
-				t.Fatalf("maturity=%s retention=%s err=%v, want %s and %s", maturity, retention, err, tc.maturity, tc.retention)
+			if err != nil || policy.Maturity != tc.maturity || policy.MinPublishInterval != tc.interval || retention != tc.retention {
+				t.Fatalf("policy=%+v retention=%s err=%v, want maturity=%s interval=%s retention=%s", policy, retention, err, tc.maturity, tc.interval, tc.retention)
 			}
 		})
 	}

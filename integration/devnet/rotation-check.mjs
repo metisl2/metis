@@ -379,8 +379,15 @@ try {
         line.includes(` execution_number=${projection.L1Source.ExecutionNumber} `),
     );
   assert.ok(selection, "Validator selected the projected Anchor");
-  const candidateAgeSeconds = Number(/candidate_age_seconds=(\S+)/.exec(selection)?.[1]);
-  const candidateMaturitySeconds = Number(/candidate_maturity_seconds=(\S+)/.exec(selection)?.[1]);
+  const selectionSeconds = (field) => {
+    const seconds = Number(new RegExp(`\\b${field}=(\\S+)`).exec(selection)?.[1]);
+    assert.ok(Number.isFinite(seconds), `Expected numeric ${field} in ${selection}`);
+    return seconds;
+  };
+  const candidateAgeSeconds = selectionSeconds("candidate_age_seconds");
+  const candidateMaturitySeconds = selectionSeconds("candidate_maturity_seconds");
+  const minPublishIntervalSeconds = selectionSeconds("min_publish_interval_seconds");
+  assert.equal(minPublishIntervalSeconds, 5);
   assert.equal(candidateMaturitySeconds, anchorMaturitySeconds);
   assert.ok(candidateAgeSeconds >= anchorMaturitySeconds);
   const installed = await rpc("full", "metis_getPublishedAnchor", toHex(projection.Head.H), key);
@@ -508,6 +515,7 @@ try {
       confirmedPerSecond: Number((pendingTransfers.length / seconds).toFixed(3)),
       applied: projection.L1Source.ExecutionNumber,
       anchorMaturitySeconds,
+      minPublishIntervalSeconds,
       candidateAgeSeconds,
       replayedHeight: h.H,
       replacementExecution: rotatedBlock.number,

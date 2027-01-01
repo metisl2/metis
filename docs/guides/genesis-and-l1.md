@@ -177,7 +177,16 @@ The [M4 source checks](../plans/m4.md#gloas-source-publication-and-parent-projec
 
 Configure `L1References` in each node's `network.json` with the two-pair sources file produced by `bash tools/l1/up.sh`. Standalone nodes can set it with `--l1-references`. Each configured node runs its own L1 collector. The Validator independently confirms through pair zero and the Sequencers through pair one. On an empty database each collector starts at the latest finalized endpoint it can authenticate and cross-confirm. Evidence connecting the installed Metis parent to that endpoint is assembled separately. On restart it resumes from the last committed collection checkpoint. Signers with the archived fixture use that evidence in the offline devnet.
 
-Set `L1AnchorMaturity` in the Validator's `operator.json` to a positive duration such as `"60s"`. It defaults to `"60s"` and is read at startup. The Validator considers an UPDATE after that duration has elapsed since the first verified write, and skips the newest endpoint when multiple candidates are available. Sequencers recover the exact evidence for the Open over Core relay when their local cache misses. A successful NORMAL publishes the Anchor and a later NORMAL applies it as `L1Origin`. To check the applied origin, query `metis_getAppliedOrigin` on the Sequencers. The CI operator rotation scenario sets `L1AnchorMaturity` to `"10s"` in its Validator fixture.
+Set the following positive durations in the Validator’s `operator.json` and restart the Validator to apply changes. Omit either field to use its default. Sequencers reject both settings.
+
+| Field | Default | Effect |
+| --- | --- | --- |
+| `L1AnchorMaturity` | `"60s"` | Wait this long after a candidate’s first verified local write. |
+| `L1AnchorMinPublishInterval` | `"15m"` | Wait this long after the L2 consensus time of the last installed NORMAL that published a new Anchor. |
+
+The waits run concurrently. The first UPDATE after Genesis needs only a mature candidate. After an UPDATE at 12:00:00, the default policy can select another at 12:15:00 if a candidate has matured by then. The Validator chooses the highest eligible Beacon slot and otherwise inherits the parent. Restarting preserves the last publication time. Collection continues while waiting. Longer intervals delay new L1 inputs for bridge proofs and DA pricing.
+
+The `L1 UPDATE selected` log reports the execution number, candidate age, maturity and minimum interval in seconds. Sequencers can fetch missing evidence over Core relay. Check `metis_l1_publications_total{mode="update"}` for installed UPDATEs and query `metis_getAppliedOrigin` on a Sequencer after the next NORMAL to verify the EVM projection.
 
 `L1HistoryRetention` in `operator.json` defaults to `"336h"`. Use `"0"` to disable automatic deletion. A positive retention duration must exceed the configured maturity on the Validator and 60 seconds on a Sequencer. Use `metis-node history l1` to verify and export a stopped node's rolling L1 store without Ethereum RPC access.
 

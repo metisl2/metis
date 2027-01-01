@@ -30,6 +30,16 @@ var (
 	ErrCoverageMissing = errors.New("coverage missing for delayed finalized L1 observation")
 )
 
+// PublicationPolicy controls fresh Validator proposals only.
+type PublicationPolicy struct {
+	Maturity           time.Duration
+	MinPublishInterval time.Duration
+}
+
+func DefaultPublicationPolicy() PublicationPolicy {
+	return PublicationPolicy{Maturity: DefaultAnchorMaturity, MinPublishInterval: 15 * time.Minute}
+}
+
 // Archive owns the rolling L1 namespace of an already-open CL database.
 type Archive struct {
 	db        ethdb.KeyValueStore
@@ -365,24 +375,13 @@ func (a *Archive) candidateBefore(prefix []byte, exclude common.Hash, cutoff tim
 	return newest, found, it.Error()
 }
 
-// Select implements Validator's local publication policy.
+// Select returns the highest Beacon slot whose first verified write has matured.
 func (a *Archive) Select(parent common.Hash, now time.Time, maturity time.Duration) (common.Hash, bool, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	prefix := append([]byte(candidateMetaPrefix), parent[:]...)
-	newest, ok, err := a.candidateBefore(prefix, common.Hash{}, time.Time{})
-	if err != nil || !ok {
-		return common.Hash{}, false, err
-	}
-	cutoff := now.Add(-maturity)
-	other, found, err := a.candidateBefore(prefix, newest.root, cutoff)
-	if err != nil || found {
-		return other.root, found, err
-	}
-	// Count identities independently of their age, because an immature
-	// runner-up still prevents the latest candidate from being selected.
-	_, multiple, err := a.candidateBefore(prefix, newest.root, time.Time{})
-	return newest.root, !multiple && !newest.Seen.After(cutoff), err
+	newest, ok, err := a.candidateBefore(prefix, common.Hash{}, now.Add(-maturity))
+	return newest.root, ok, err
 }
 
 // Pin holds the exact witness across the separate signing journal's commit.

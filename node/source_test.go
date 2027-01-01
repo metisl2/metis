@@ -417,7 +417,7 @@ func TestSourceInstallRecovery(t *testing.T) {
 	})
 	dbDir := t.TempDir()
 	n := installed(t, dbDir, img)
-	rolling := n.OpenL1Archive(l1source.DefaultAnchorMaturity)
+	rolling := n.OpenL1Archive(l1source.DefaultPublicationPolicy())
 	defer func() { _ = n.Close() }()
 	reader := sequencerSigner(t, t.TempDir(), 3)
 	defer func() { _ = reader.Close() }()
@@ -429,6 +429,7 @@ func TestSourceInstallRecovery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	var lastUpdate time.Time
 	for height := 1; height <= 5; height++ {
 		base := filepath.Join(dir, strconv.Itoa(height))
 		read := func(path string) []byte {
@@ -497,6 +498,13 @@ func TestSourceInstallRecovery(t *testing.T) {
 		parentPrice := n.daPrice()
 		if err = n.Import(t.Context(), record); err != nil || n.Head() != want {
 			t.Fatalf("install H%d: %v", height, err)
+		}
+		// Only H1 and H4 publish UPDATEs. H2, H3 and H5 are CL-only results.
+		if height == 1 || height == 4 {
+			lastUpdate = time.Unix(int64(want.Time), 0)
+		}
+		if !n.lastAnchorUpdate.Equal(lastUpdate) {
+			t.Fatalf("H%d last UPDATE at %v, want %v", height, n.lastAnchorUpdate, lastUpdate)
 		}
 		if height == 1 {
 			checkPublicationFees(t, n, reader, parentPrice)
@@ -579,6 +587,101 @@ func TestSourceInstallRecovery(t *testing.T) {
 	if err := n.working().checkOlderSource(ancestor); !errors.Is(err, l1source.ErrFinalityConflict) {
 		t.Fatal("missed contradiction within an already published interval", err)
 	}
+}
+
+func TestAnchorPublishInterval(t *testing.T) {
+	t.Parallel()
+	dir := archivedSourceDirectory(t)
+	img := testgenesis.ApprovedFrom(t, dir)
+	db := t.TempDir()
+	n := installed(t, db, img)
+	defer func() { _ = n.Close() }()
+	policy := l1source.DefaultPublicationPolicy()
+	policy.MinPublishInterval = 90 * time.Second
+	archive := n.OpenL1Archive(policy)
+	validator := validatorSigner(t, t.TempDir(), 1)
+	seq := sequencerSigner(t, t.TempDir(), 2)
+	defer func() { _ = validator.Close(); _ = seq.Close() }()
+	facts := l1source.ArchivedFacts{img.Anchor().Finality: img.Anchor()}
+	fixtureFor(validator).source, fixtureFor(seq).source = facts, facts
+	offer := func(file string, seen uint64) common.Hash {
+		t.Helper()
+		raw, err := os.ReadFile(filepath.Join(dir, file))
+		if err != nil {
+			t.Fatal(err)
+		}
+		parent, _ := n.PublishedL1Anchor()
+		if err := archive.OfferWitness(parent, raw, img.AnchorRoot, time.Unix(int64(seen), 0)); err != nil {
+			t.Fatal(err)
+		}
+		var h l1source.History
+		if err := json.Unmarshal(raw, &h); err != nil {
+			t.Fatal(err)
+		}
+		child, err := h.Successor(img.SourceAuthority(), parent)
+		if err != nil {
+			t.Fatal(err)
+		}
+		facts[child.Finality] = child
+		root, err := img.AnchorRoot(child)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return root
+	}
+	clock := testClock(n.Head().Time)
+	checkPlan := func(at uint64, want common.Hash) {
+		t.Helper()
+		clock = testClock(at)
+		build, err := n.prepareBuild(t.Context(), &clock, validator, nil)
+		if err != nil || build.PublicationPlan != want {
+			t.Fatalf("at %d selected %s, want %s: %v", at, build.PublicationPlan, want, err)
+		}
+	}
+	commit := func(want common.Hash) {
+		t.Helper()
+		raw, err := n.Produce(t.Context(), &clock, validator, seq, protocol.Quote{BidGwei: 1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := n.Import(t.Context(), raw); err != nil {
+			t.Fatal(err)
+		}
+		if status := n.SourceStatus(); status.Published != want {
+			t.Fatalf("published %s, want %s", status.Published, want)
+		}
+	}
+
+	// Genesis starts no timer. Preparing a plan cannot start it either.
+	first := offer("1.history.json", clock.Now())
+	checkPlan(n.Head().Time+60, first)
+	commit(first)
+	published := n.Head().Time
+	second := offer("2.history.json", published)
+	checkPlan(published+60, first)
+	commit(first) // NORMAL applies the parent but inherits its publication.
+	checkPlan(published+89, first)
+	checkPlan(published+90, second)
+
+	// Reopening with the default interval must use the original UPDATE time.
+	if err := n.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := OpenNode(db, img)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n = reopened
+	n.OpenL1Archive(l1source.DefaultPublicationPolicy())
+	checkPlan(published+899, first)
+	checkPlan(published+900, second)
+
+	// An Open that closes without a Bid cannot delay the retry.
+	before := n.Head()
+	if _, err := n.ProduceBlock(t.Context(), &clock, validator, Production{}); !errors.Is(err, rolesigner.ErrAttemptClosed) || n.Head() != before {
+		t.Fatalf("empty auction at H%d: head %d, err %v", before.H+1, n.Head().H, err)
+	}
+	commit(second)
 }
 
 func TestFrozenSourceAttempt(t *testing.T) {

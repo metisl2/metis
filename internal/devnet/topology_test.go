@@ -42,6 +42,10 @@ func TestInitPreservesRotatedOperator(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if cfg.L1AnchorMinPublishInterval != "5s" {
+		t.Fatalf("development publication interval %q", cfg.L1AnchorMinPublishInterval)
+	}
+	cfg.L1AnchorMinPublishInterval = "2m"
 	cfg.KeyFile = "rotated.key"
 	if err := keystore.Save(filepath.Join(member, cfg.KeyFile), key, pw, keystore.LightKDFParams()); err != nil {
 		t.Fatal(err)
@@ -142,7 +146,7 @@ func TestDevelopmentOperatorPasswordFile(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "operator.password"), []byte("dev pass \r\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := developmentOperator(dir, 1); err != nil {
+	if err := developmentOperator(dir, noderun.ValidatorRole, 1); err != nil {
 		t.Fatal(err)
 	}
 	cfg, err := jsonfile.Read[noderun.OperatorConfig](filepath.Join(dir, noderun.OperatorConfigFile))
