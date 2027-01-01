@@ -96,13 +96,9 @@ func (r Route) replayPolicy(image *genesis.Image, f protocol.FinalizedRange, fir
 	if err != nil {
 		return false, err
 	}
-	p := programAt(image, f.ProofConfigHash, first)
-	switch p.policy(approve) {
-	case observer:
-		return false, nil
-	case signer:
-		return true, nil
-	default:
+	policy := programAt(image, f.ProofConfigHash, first).policy(approve)
+	if !policy.allowsUnsigned() {
 		return false, fmt.Errorf("%w: no approved historical program for finalized range", ErrSignatureAuthPending)
 	}
+	return policy.allowsSigning(), nil
 }

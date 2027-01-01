@@ -19,6 +19,9 @@ const (
 	signer
 )
 
+func (p programPolicy) allowsUnsigned() bool { return p == observer || p == signer }
+func (p programPolicy) allowsSigning() bool  { return p == signer }
+
 type approveProgram func(common.Hash, protocol.ProtocolVersion, protocol.DACodecVersion) programPolicy
 
 // Releases pin the deployment independently of evidence and operator files.

@@ -149,14 +149,27 @@ func TestRecoveryUsesApprovedHistoricalProgram(t *testing.T) {
 	rules.Versions[upgraded.HistoryVersion] = l1source.Mainnet
 	current, old := f.HistoryUpgrade.Prefixes[0].ProofConfigHash, f.Prefixes[0].ProofConfigHash
 	route := SettlementRoute{Network: f.Network, Settlement: settlement.Instance, HistoryInstance: f.HistoryInstance, Registry: f.History, Rules: rules, Programs: map[common.Hash]ApprovedProgram{old: p, current: upgraded}}
-	permits := func(hash common.Hash) bool {
-		return route.ApprovesHistoricalProgram(settlement, registry, rules, hash, f.InitialProtocolVersion, da.DevelopmentCodecVersion)
+	permits := func(r SettlementRoute, hash common.Hash) bool {
+		return r.ApprovesHistoricalProgram(settlement, registry, rules, hash, f.InitialProtocolVersion, da.DevelopmentCodecVersion)
 	}
-	if p.Enabled || !permits(old) || !permits(current) {
+	if p.Enabled || !permits(route, old) || !permits(route, current) {
 		t.Fatal("disabled historical releases must retain approved semantics")
 	}
-	if permits(common.Hash{1}) || route.ApprovesHistoricalProgram(settlement, registry, rules, old, 2, da.DevelopmentCodecVersion) || route.ApprovesHistoricalProgram(settlement, registry, rules, old, f.InitialProtocolVersion, 42) {
-		t.Fatal("unapproved profile authorized History substitution")
+	for _, tc := range []struct {
+		name    string
+		hash    common.Hash
+		version protocol.ProtocolVersion
+		codec   protocol.DACodecVersion
+	}{
+		{"unknown program", common.Hash{1}, f.InitialProtocolVersion, da.DevelopmentCodecVersion},
+		{"wrong protocol", old, 2, da.DevelopmentCodecVersion},
+		{"wrong codec", old, f.InitialProtocolVersion, 42},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if route.ApprovesHistoricalProgram(settlement, registry, rules, tc.hash, tc.version, tc.codec) {
+				t.Fatal("unapproved profile authorized History substitution")
+			}
+		})
 	}
 	for name, change := range map[string]func(*ApprovedProgram){
 		"wrong History":     func(x *ApprovedProgram) { x.HistoryVersion = upgraded.HistoryVersion },
@@ -177,30 +190,33 @@ func TestRecoveryUsesApprovedHistoricalProgram(t *testing.T) {
 			candidate := p
 			candidate.Children = maps.Clone(p.Children)
 			change(&candidate)
-			route.Programs[old] = candidate
-			if permits(old) || !permits(current) {
+			modified := route
+			modified.Programs = maps.Clone(route.Programs)
+			modified.Programs[old] = candidate
+			if permits(modified, old) || !permits(modified, current) {
 				t.Fatal("historical approval escaped route pin")
 			}
 		})
 	}
-	route.Programs[old] = p
-	registry.HistoryInstance[0]++
-	if permits(old) {
-		t.Fatal("different Registry instance")
+	for name, change := range map[string]func(*SettlementRoute){
+		"registry instance":   func(r *SettlementRoute) { r.HistoryInstance[0]++ },
+		"settlement instance": func(r *SettlementRoute) { r.Settlement[0]++ },
+		"network":             func(r *SettlementRoute) { r.Network[0]++ },
+	} {
+		t.Run(name, func(t *testing.T) {
+			modified := route
+			change(&modified)
+			if permits(modified, old) {
+				t.Fatal("approval crossed deployment boundary")
+			}
+		})
 	}
-	registry.HistoryInstance = route.HistoryInstance
-	settlement.Instance[0]++
-	if permits(old) {
-		t.Fatal("different settlement instance")
-	}
-	settlement.Instance = route.Settlement
-	settlement.Network[0]++
-	if permits(old) {
-		t.Fatal("different network")
-	}
-	settlement.Network = route.Network
-	delete(route.Programs, old)
-	if permits(old) || !permits(current) {
-		t.Fatal("removed release still authorizes recovery")
-	}
+	t.Run("removed release", func(t *testing.T) {
+		modified := route
+		modified.Programs = maps.Clone(route.Programs)
+		delete(modified.Programs, old)
+		if permits(modified, old) || !permits(modified, current) {
+			t.Fatal("removed release still authorizes recovery")
+		}
+	})
 }

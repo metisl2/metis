@@ -117,7 +117,7 @@ func (s Settlement) AllowsUnsigned() bool {
 	if v == nil {
 		v = s.safe
 	}
-	return s.matches(v) && (v.policy == observer || v.policy == signer)
+	return s.matches(v) && v.policy.allowsUnsigned()
 }
 
 // FinalizedEvidence authenticates the offline signature and Reveal obligations
@@ -152,7 +152,7 @@ func (e *Evidence) Interval(image *genesis.Image, id common.Hash) (Interval, err
 	for i, b := range v.batches {
 		m[i] = b.Manifest
 	}
-	return Interval{v.accepted, m, v.policy == observer || v.policy == signer, v.policy == signer}, nil
+	return Interval{v.accepted, m, v.policy.allowsUnsigned(), v.policy.allowsSigning()}, nil
 }
 
 // CheckPolicy rechecks local approval through id at commit without replaying L1.
