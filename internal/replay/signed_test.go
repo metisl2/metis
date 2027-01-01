@@ -279,16 +279,19 @@ func TestSignedBatchUpdates(t *testing.T) {
 
 	testarchive.Extract(t, archive, history, "2.history.json")
 	empty := t.TempDir()
-	// H2 authenticated B under A without publishing B. The suffix needs
-	// that cached evidence, and replaying the overlap must start at Genesis.
+	suffix := batch(3, 5)
+	// H2 authenticated B under A without publishing B. With B installed
+	// at H5, the same suffix must decode H3 as an UPDATE
+	// against H2's A. The full overlap starts at Genesis.
 	for _, tc := range []struct {
 		start, end    int
 		path, history string
 		resume        bool
 	}{
 		{1, 2, first, history, false},
-		{3, 5, batch(3, 5), empty, true},
+		{3, 5, suffix, empty, true},
 		{1, 5, batch(1, 5), empty, true},
+		{3, 5, suffix, empty, true},
 	} {
 		cursor.Reset()
 		if err := SignedBatch(t.Context(), &cursor, img, dir, tc.history, signed, tc.path, tc.resume); err != nil {

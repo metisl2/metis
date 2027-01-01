@@ -94,7 +94,7 @@ reject_da(){
     echo "verify-da accepted $change" >&2
     exit 1
   fi
-  if ! rg -Fq "$reason" "$run/rejected.txt" ||
+  if ! rg -q "$reason" "$run/rejected.txt" ||
      { [[ -n "$batch" ]] && ! rg -Fqx "Error: DA verification failed for $batch" "$run/rejected.txt"; }; then
     echo "Unexpected rejection for $change, wanted $reason ${batch:+in $batch}" >&2
     cat "$run/rejected.txt" >&2
@@ -108,9 +108,10 @@ reject_da 'del(.PublishedOpenings)' 'missing field `PublishedOpenings`'
 reject_da '.PublishedOpenings |= .[:1]' "$range_error"
 reject_da '.PublishedOpenings += [.PublishedOpenings[1]]' "$range_error"
 reject_da '.PublishedOpenings[1] = .PublishedOpenings[0]' 'invalid Published proof' "$second"
-# With A as the entering root, H1 appears to inherit. Preflight reads
-# the first Anchor as H2. Replace only the proof to reach the first SMT check.
-reject_da '.PublishedOpenings |= reverse' 'unknown compact tag' "$first"
+# With A at entry, H1 appears to inherit. Preflight reads the Anchor's
+# execution number as H2's length. It either exceeds the remaining bytes
+# or leaves a zero tag. Changing only the proof reaches the first SMT check.
+reject_da '.PublishedOpenings |= reverse' '^[[:space:]]*(unknown compact tag|invalid record extent)$' "$first"
 reject_da '.PublishedOpenings[0].Proof = .PublishedOpenings[1].Proof' 'invalid Published proof' "$first"
 reject_da '.Prepared[1].Parent.ConsensusRoot = .Parent.ConsensusRoot' 'Batch endpoint differs from replay' "$first"
 reject_da '.Post.BlockID = .Parent.BlockID' 'Batch endpoint differs from replay' "$second"
