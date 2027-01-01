@@ -29,6 +29,10 @@ def overlay(output):
     insert("node/finalized_replay.go", "func (n *workingState) proofJournal(", 'println("event:proof")')
     insert("node/signature_range.go", "func readFinalizedCertificate(", 'println("event:certificate")')
     insert("internal/l1sync/sync.go", "opening, err := s.opening(record.Range)", 'println("event:opening", height)')
+    insert("l1source/anchor.go", "func Authenticate(", 'println("event:finality")')
+    insert("internal/publication/route.go", "func (r Route) VerifyRegistration(", 'println("event:registration")')
+    insert("l1source/checkpoint/accepted.go", "func (a Anchor) VerifyAccepted(", 'println("event:accepted")')
+    insert("chainview/source.go", "func (n *View) InstalledPublication(", 'println("event:parent")')
     # Count entry to the DA restore path regardless of the result.
     insert("internal/l1sync/da_index.go", "func (s *Sync) restoreDA()", 'println("event:da")')
     insert("node/startup_bench_test.go", "b.ResetTimer()", 'println("begin", b.Name())')
@@ -40,6 +44,9 @@ def overlay(output):
 def counts(paths):
     writer = csv.writer(sys.stdout, lineterminator="\n")
     fields = ["walk", "row", "certificate", "proof", "batch", "execute", "opening", "da"]
+    paths = list(paths)
+    if all(path.name == "stream.log" for path in paths):
+        fields = ["row", "certificate", "batch", "finality", "registration", "accepted", "parent"]
     writer.writerow(["phase", "case", *fields, "replay_heights"])
     for path in paths:
         current = None
@@ -62,7 +69,7 @@ def counts(paths):
                 events[event] += 1
                 if event == "row":
                     heights.append(args[0])
-        assert not current and len(seen) == (4 if path.name == "l1.log" else 30)
+        assert not current and len(seen) == {"l1.log": 4, "out.log": 30, "stream.log": 8}[path.name]
 
 
 if __name__ == "__main__":

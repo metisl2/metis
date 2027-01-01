@@ -179,29 +179,49 @@ func BenchmarkStartupRotation(b *testing.B) {
 					})
 				}
 				closeNode(b)
+				b.Run("stream", func(b *testing.B) {
+					inputs := transitionInputs(b, history, head.H)
+					lengths := []uint64{head.H}
+					if anchor.Accepted.H == head.H && tc.name == "releaseAll" {
+						// Stop inside the first interval, at its end and just across it.
+						lengths = []uint64{1, 2, 3, head.H}
+					}
+					for _, length := range lengths {
+						b.Run(fmt.Sprintf("heights=%d", length), func(b *testing.B) {
+							for _, stage := range []string{"first", "repeat", "openAndExport"} {
+								b.Run(stage, func(b *testing.B) {
+									if b.N != 1 {
+										b.Skip("use -benchtime=1x")
+									}
+									defer closeNode(b)
+									if stage == "openAndExport" {
+										measureStartup(b, nil, length, func(b *testing.B) {
+											openNode(b)
+											writeTransitionStream(b, n.History(), inputs[:length])
+										})
+										b.ReportMetric(float64(n.cl.Metrics().BlockCache.Misses), "cl-misses/op")
+										return
+									}
+									openNode(b)
+									if stage == "repeat" {
+										// Warm every evidence interval, then start a new stream
+										// at the original parent in the same open generation.
+										writeTransitionStream(b, n.History(), inputs[:length])
+									}
+									measureStartup(b, n.cl, length, func(b *testing.B) {
+										writeTransitionStream(b, n.History(), inputs[:length])
+									})
+								})
+							}
+						})
+					}
+				})
 				b.Run("history", func(b *testing.B) {
 					b.Run("export", func(b *testing.B) {
 						if b.N != 1 {
 							b.Skip("use -benchtime=1x")
 						}
-						// Supply canonical inputs from the independent signed
-						// archive. Time the Builder transition stream, including
-						// the local comparison, Witness, openings and encoding.
-						inputs := make([]protocol.ReplayRecord, head.H)
-						for i := range inputs {
-							data, err := os.ReadFile(filepath.Join(history, fmt.Sprintf("%d.ssz", i+1)))
-							if err != nil {
-								b.Fatal(err)
-							}
-							signed, err := protocol.DecodeRecord(data)
-							if err != nil {
-								b.Fatal(err)
-							}
-							inputs[i], err = signed.ReplayInputs()
-							if err != nil {
-								b.Fatal(err)
-							}
-						}
+						inputs := transitionInputs(b, history, head.H)
 						openNode(b)
 						defer closeNode(b)
 						view := n.History()
@@ -362,5 +382,36 @@ func rotateStartupFixture(b testing.TB, n *Node, root string, proof *publication
 	}
 	if err := cleanup(); err != nil {
 		b.Fatal(err)
+	}
+}
+
+// Decode independent signed inputs before timing local comparison, Witness,
+// publication and execution openings, and JSON encoding to a discard sink.
+func transitionInputs(b *testing.B, history string, through uint64) []protocol.ReplayRecord {
+	b.Helper()
+	inputs := make([]protocol.ReplayRecord, through)
+	for i := range inputs {
+		data, err := os.ReadFile(filepath.Join(history, fmt.Sprintf("%d.ssz", i+1)))
+		if err != nil {
+			b.Fatal(err)
+		}
+		signed, err := protocol.DecodeRecord(data)
+		if err != nil {
+			b.Fatal(err)
+		}
+		inputs[i], err = signed.ReplayInputs()
+		if err != nil {
+			b.Fatal(err)
+		}
+	}
+	return inputs
+}
+
+func writeTransitionStream(b *testing.B, view *History, inputs []protocol.ReplayRecord) {
+	b.Helper()
+	for i := range inputs {
+		if err := view.WriteTransition(b.Context(), io.Discard, &inputs[i]); err != nil {
+			b.Fatal(err)
+		}
 	}
 }
