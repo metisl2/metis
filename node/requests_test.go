@@ -2577,28 +2577,28 @@ func checkCommitmentOnlyKeyReplay(t *testing.T, f *requestHistory, detached []re
 	recovered := installed(t, destination, f.n.image)
 	t.Cleanup(func() { _ = recovered.Close() })
 	schedule := f.n.image.Schedule
-	rows := recovered.cl.NewIterator([]byte("public-key/"), nil)
-	var keys [][]byte
-	for rows.Next() {
-		keys = append(keys, bytes.Clone(rows.Key()))
-	}
-	err := rows.Error()
-	rows.Release()
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, key := range keys {
-		if err := recovered.cl.Delete(key); err != nil {
+	clearKeys := func(n *Node) {
+		t.Helper()
+		rows := n.cl.NewIterator([]byte("public-key/"), nil)
+		var keys [][]byte
+		for rows.Next() {
+			keys = append(keys, bytes.Clone(rows.Key()))
+		}
+		err := rows.Error()
+		rows.Release()
+		if err != nil {
 			t.Fatal(err)
 		}
+		for _, key := range keys {
+			if err := n.cl.Delete(key); err != nil {
+				t.Fatal(err)
+			}
+		}
 	}
+	clearKeys(recovered)
 	signedRecovery := installed(t, t.TempDir(), f.n.image)
 	t.Cleanup(func() { _ = signedRecovery.Close() })
-	for _, key := range keys {
-		if err := signedRecovery.cl.Delete(key); err != nil {
-			t.Fatal(err)
-		}
-	}
+	clearKeys(signedRecovery)
 	for i, step := range f.steps {
 		manifest, blobs, err := da.BuildBatch([][]byte{step.Record}, schedule)
 		if err != nil {
@@ -2670,8 +2670,32 @@ func checkCommitmentOnlyKeyReplay(t *testing.T, f *requestHistory, detached []re
 			t.Fatal("non-commitment key record stored in CL")
 		}
 	}
-	// Re-execute the durable inputs in isolation. Only the finalized
-	// integration test has an L1 proof that can authorize a live restart.
+	// A private workspace has no bound publication yet. Its local digests
+	// cannot authorize an independent ledger reconstruction.
+	if _, _, err := recovered.History().ReplayLedger(t.Context(), recovered.Head()); err == nil || recovered.Halted() {
+		t.Fatal("unbound replay was trusted or triggered a halt", err)
+	}
+	// Authenticate the same inputs with a fixture proof from the signed
+	// replica. Admission needs the NORMAL key openings. Remove them again
+	// before replay to exercise the commitment-only ledger and live gate.
+	missing, err := recovered.History().MissingReplayPublicKeys()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ref := range missing {
+		key, err := f.replica.PublicKey(ref)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := recovered.RetainPublicKey(ref, key); err != nil {
+			t.Fatal(err)
+		}
+	}
+	verifier, proof, _ := installedTestRange(t, f.replica, 1, recovered.Head().H)
+	if err := recovered.InstallSignatureRange(t.Context(), verifier, &proof, nil); err != nil {
+		t.Fatal(err)
+	}
+	clearKeys(recovered)
 	head, _, err := recovered.History().ReplayLedger(t.Context(), recovered.Head())
 	if err != nil || head != f.replica.Head() {
 		t.Fatal("commitment-only ledger replay", err)
