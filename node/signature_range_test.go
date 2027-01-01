@@ -32,7 +32,7 @@ func (v testRangeVerifier) Verify(_ context.Context, j protocol.SignaturePublicV
 	return nil
 }
 
-func installedTestRange(t *testing.T, n *Node, start, end uint64) (testRangeVerifier, protocol.ProofArtifact, func(uint64) (EvidenceHeight, error)) {
+func installedTestRange(t testing.TB, n *Node, start, end uint64) (testRangeVerifier, protocol.ProofArtifact, func(uint64) (EvidenceHeight, error)) {
 	t.Helper()
 	j, err := da.InstalledSignatureJournal(t.Context(), start, end, 1, n.image.Schedule, n.Records())
 	if err != nil {
