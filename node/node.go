@@ -213,7 +213,10 @@ func (n *Node) publishAdvance() error {
 func (n *Node) publishInstalledView() error {
 	var haltErr error
 	if n.runtime != nil {
-		view := History{installedState: n.installedState, installedBackend: n.installedBackend, publishedSource: n.source, halted: n.halted}
+		// Archive readers can run on the coordinator's embedded History
+		// or the immutable copy. Both need the same published L1 parent.
+		n.publishedSource = n.source
+		view := History{installedState: n.installedState, installedBackend: n.installedBackend, publishedSource: n.publishedSource, halted: n.halted}
 		view.lastAdvance = n.lastAdvance
 		previous := n.runtime.published.Load()
 		if previous != nil {

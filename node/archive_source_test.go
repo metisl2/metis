@@ -265,7 +265,7 @@ func TestInheritedPlanObservation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, path := range []string{"stage", "overlap", "proof", "archive"} {
+	for _, path := range []string{"stage", "overlap", "proof", "archive", "live node"} {
 		t.Run(path, func(t *testing.T) {
 			n := installed(t, t.TempDir(), img)
 			defer func() { _ = n.Close() }()
@@ -302,6 +302,8 @@ func TestInheritedPlanObservation(t *testing.T) {
 					_, err = n.fork().preflightReplay(t.Context(), &input, &outbox, n.haltSource)
 				case "archive":
 					_, _, err = n.History().AdvanceArchiveCursor(t.Context(), n.CurrentArchiveCursor(), record, storage.ReplayBundle{Source: data})
+				case "live node":
+					_, _, err = n.AdvanceArchiveCursor(t.Context(), n.CurrentArchiveCursor(), record, storage.ReplayBundle{Source: data})
 				}
 				return n.ConfirmRecoveryFailure(err)
 			}
