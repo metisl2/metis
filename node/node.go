@@ -53,10 +53,15 @@ type installedState struct {
 	lastAnchorUpdate time.Time
 }
 
+type consensusStore interface {
+	ethdb.KeyValueStore
+	Path() string
+}
+
 type installedBackend struct {
 	image        *genesis.Image
 	config       *params.ChainConfig
-	cl           *pebble.Database
+	cl           consensusStore
 	el           ethdb.Database
 	trie         *triedb.Database
 	stateDB      ethdb.Database

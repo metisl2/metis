@@ -23,11 +23,10 @@ import (
 	"github.com/ethereum/go-ethereum/ethdb/pebble"
 	gethrpc "github.com/ethereum/go-ethereum/rpc"
 	"github.com/ethereum/go-ethereum/trie"
+	"github.com/ethereum/go-ethereum/triedb"
 
-	"github.com/metisl2/metis/chainview"
 	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/da"
-	"github.com/metisl2/metis/execution"
 	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/jsonfile"
 	"github.com/metisl2/metis/internal/testgenesis"
@@ -310,7 +309,7 @@ func checkWrongPrice(t *testing.T, f *requestHistory, r *protocol.Record) []byte
 // Metered reads fail immediately outside the public CL rows. The child opens
 // only the two history databases, without a trie, state generation or replay.
 type priceHistoryDB struct {
-	ethdb.KeyValueStore
+	*pebble.Database
 	forbidden atomic.Int32
 	failure   error
 }
@@ -329,22 +328,31 @@ func (s *priceHistoryDB) Get(key []byte) ([]byte, error) {
 	if err := s.check(key); err != nil {
 		return nil, err
 	}
-	return s.KeyValueStore.Get(key)
+	return s.Database.Get(key)
 }
 func (s *priceHistoryDB) Has(key []byte) (bool, error) {
 	if err := s.check(key); err != nil {
 		return false, err
 	}
-	return s.KeyValueStore.Has(key)
+	return s.Database.Has(key)
 }
 
-type feeHeaders struct {
-	*History
-	records chainview.Records
+func (s *priceHistoryDB) NewIterator(prefix, start []byte) ethdb.Iterator {
+	if err := s.check(prefix); err != nil {
+		panic(err)
+	}
+	return s.Database.NewIterator(prefix, start)
 }
 
-func (h feeHeaders) RecoverDAPrice(header *types.Header) (uint64, error) {
-	return h.records.NormalDAPrice(header)
+// OpenState requests the trie before it can open either current or old state.
+type forbiddenPriceState struct {
+	elstate.Database
+	forbidden *atomic.Int32
+}
+
+func (s forbiddenPriceState) TrieDB() *triedb.Database {
+	s.forbidden.Add(1)
+	panic("forbidden execution state read")
 }
 
 func isolatedReceipts(t *testing.T, dir string, image *genesis.Image) {
@@ -367,15 +375,13 @@ func isolatedReceipts(t *testing.T, dir string, image *genesis.Image) {
 	if err != nil || protocol.UnmarshalSSZ(&head, raw) != nil || head.H != 103 || head.E != 81 {
 		t.Fatal("not installed", err)
 	}
-	history := &History{head: head, installedBackend: &installedBackend{image: image, config: image.RuntimeChainConfig(), el: el}}
-	cl := &priceHistoryDB{KeyValueStore: db}
-	records := chainview.NewRecords(head, image, nil, cl, image.GenesisAnchorRoot(), history.GetHeaderByHash)
-	chain := execution.NewChain(feeHeaders{history, records}, storage.NewExecution(el, cl), func(context.Context, common.Hash) (*elstate.StateDB, error) {
-		cl.forbidden.Add(1)
-		return nil, errors.New("forbidden state read")
-	}, 0, image.Schedule)
-	view := chainview.New(records, chain, nil, nil, el, nil, nil)
-	server, err := metisrpc.NewServer(func() *chainview.View { return view }, nil, nil)
+	cl := &priceHistoryDB{Database: db}
+	history := &History{head: head, installedBackend: &installedBackend{
+		image: image, config: image.RuntimeChainConfig(), el: el, cl: cl,
+		db: forbiddenPriceState{forbidden: &cl.forbidden},
+	}}
+	chain := history.ExecutionChain()
+	server, err := metisrpc.NewServer(history.readView, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -478,16 +484,39 @@ func checkPriceConflicts(t *testing.T, n *Node) {
 	if err = n.cl.Delete(archivedDAPriceKey(h.Hash())); err != nil {
 		t.Fatal(err)
 	}
+	chain := n.ExecutionChain()
+	block, err := chain.BlockFeeReceipts(h)
+	if err != nil || len(block) != 2 || block[0].DAGasPrice != 35499 {
+		t.Fatal("unmodified E80 recovery", err)
+	}
+	tx := block[0].Receipt.TxHash
+	if receipt, err := chain.TransactionReceipt(tx); err != nil || receipt == nil || receipt.DAGasPrice != 35499 {
+		t.Fatal("unmodified E80 transaction", err)
+	}
+	const (
+		headerMismatch = "installed NORMAL differs from execution header"
+		bodyMismatch   = "installed NORMAL body root mismatch"
+		commitMismatch = "installed NORMAL BlockID mismatch"
+	)
+	checkRejected := func(name, want string) {
+		t.Helper()
+		if receipts, err := chain.BlockFeeReceipts(h); receipts != nil || err == nil || err.Error() != want {
+			t.Fatalf("%s block recovery: got %v, want %s", name, err, want)
+		}
+		if receipt, err := chain.TransactionReceipt(tx); receipt != nil || err == nil || err.Error() != want {
+			t.Fatalf("%s transaction recovery: got %v, want %s", name, err, want)
+		}
+	}
 	for _, tc := range []struct {
-		name string
-		edit func(*protocol.ReplayRecord)
+		name, want string
+		edit       func(*protocol.ReplayRecord)
 	}{
-		{"height", func(r *protocol.ReplayRecord) { r.Header.Height++ }},
-		{"network", func(r *protocol.ReplayRecord) { r.Header.NetworkInstanceID[0] ^= 1 }},
-		{"kind", func(r *protocol.ReplayRecord) { r.Header.Kind = byte(protocol.NoReveal) }},
-		{"execution", func(r *protocol.ReplayRecord) { r.Header.ExecutionHash[0] ^= 1 }},
-		{"body", func(r *protocol.ReplayRecord) { r.DAGasPrice++ }},
-		{"recommitted price", func(r *protocol.ReplayRecord) {
+		{"height", headerMismatch, func(r *protocol.ReplayRecord) { r.Header.Height++ }},
+		{"network", headerMismatch, func(r *protocol.ReplayRecord) { r.Header.NetworkInstanceID[0] ^= 1 }},
+		{"kind", headerMismatch, func(r *protocol.ReplayRecord) { r.Header.Kind = byte(protocol.NoReveal) }},
+		{"execution", headerMismatch, func(r *protocol.ReplayRecord) { r.Header.ExecutionHash[0] ^= 1 }},
+		{"body", bodyMismatch, func(r *protocol.ReplayRecord) { r.DAGasPrice++ }},
+		{"recommitted price", commitMismatch, func(r *protocol.ReplayRecord) {
 			r.DAGasPrice++
 			r.Header.BodyRoot, err = r.BodyRoot()
 			if err != nil {
@@ -504,24 +533,20 @@ func checkPriceConflicts(t *testing.T, n *Node) {
 		if err = n.cl.Put(key, raw); err != nil {
 			t.Fatal(err)
 		}
-		if _, err = n.ExecutionChain().BlockFeeReceipts(h); err == nil {
-			t.Fatal("accepted " + tc.name)
-		}
+		checkRejected(tc.name, tc.want)
 	}
 	if err := n.cl.Put(key, original); err != nil {
 		t.Fatal(err)
 	}
 	wrong := types.CopyHeader(h)
 	*wrong.SlotNumber = 101
-	if _, err := records.NormalDAPrice(wrong); err == nil {
-		t.Fatal("wrong slot")
+	if _, err := records.NormalDAPrice(wrong); err == nil || err.Error() != headerMismatch {
+		t.Fatal("wrong slot", err)
 	}
 	if err := n.cl.Put(storage.CommitKey(100), make([]byte, 32)); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := records.NormalDAPrice(h); err == nil || !strings.Contains(err.Error(), "BlockID") {
-		t.Fatal("wrong independent commit", err)
-	}
+	checkRejected("independent commit", commitMismatch)
 }
 
 // A zero ceiling makes the actual fee zero even with positive L1 input fees.

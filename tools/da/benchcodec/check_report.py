@@ -30,7 +30,7 @@ def check(path, modes, sample, column, field):
         if names:
             raise FileNotFoundError(sorted(names))
         result = subprocess.run(
-            [sys.executable, Path(__file__).with_name("report.py"), root],
+            [sys.executable, Path(__file__).with_name("report.py"), root, *sys.argv[2:]],
             text=True, capture_output=True,
         )
         expected = f"{sample}-{modes[0]}-0 H1 {field}"
@@ -42,5 +42,5 @@ def check(path, modes, sample, column, field):
 path = Path(sys.argv[1]).resolve()
 for column, field in enumerate(("Replay", "Auth", "BlockID")):
     check(path, ["fixed", "builder", "plain"], "short", 32 * column, field)
-    # This NONE partition differs between builds and has no common endpoint.
+    # The original SSZ and compact carriers have different NONE endpoints here.
     check(path, ["plain"], "capacity", 32 * column, field)
