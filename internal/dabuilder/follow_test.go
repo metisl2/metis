@@ -22,12 +22,12 @@ import (
 	"github.com/ethereum/go-ethereum/rlp"
 	"github.com/ethereum/go-ethereum/rpc"
 
-	"github.com/metisl2/metis/chainview"
 	"github.com/metisl2/metis/da"
 	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/jsonfile"
 	preparedapi "github.com/metisl2/metis/internal/prepared"
 	"github.com/metisl2/metis/internal/testarchive"
+	"github.com/metisl2/metis/internal/testda"
 	"github.com/metisl2/metis/node"
 	"github.com/metisl2/metis/protocol"
 )
@@ -83,7 +83,7 @@ func TestBuilderDisplacedPrefix(t *testing.T) {
 			a, err := da.OpenArchive(dir, false)
 			check(t, err)
 			load := func(_ context.Context, h uint64) ([]byte, error) { return wires[h], nil }
-			policy := da.CollectionPolicy{Through: 3, MaxWait: time.Minute, Compress: true, ReadInstalled: load}
+			policy := da.CollectionPolicy{Opening: testda.PublishedOpening, Through: 3, MaxWait: time.Minute, Compress: true, ReadInstalled: load}
 			frozen, err := a.Collect(t.Context(), heads[2], target, v1Schedule, policy, load)
 			check(t, err)
 			stopped := errors.New("interrupted")
@@ -182,6 +182,21 @@ func TestBuilderDisplacedPrefix(t *testing.T) {
 	}
 }
 
+func serveOpening(t *testing.T, w http.ResponseWriter, r *http.Request, parent protocol.Head) {
+	t.Helper()
+	o, err := testda.PublishedOpening(r.Context(), parent)
+	if err != nil {
+		t.Error(err)
+	}
+	if r.URL.Path != fmt.Sprintf("/committed/%d", parent.H) {
+		t.Error("wrong opening parent", r.URL)
+	}
+	_ = json.NewEncoder(w).Encode(struct {
+		Head    protocol.Head
+		Opening genesis.PublishedOpening
+	}{parent, o})
+}
+
 func TestFollowTemporaryOutage(t *testing.T) {
 	t.Chdir("../..")
 	var calls atomic.Int64
@@ -231,6 +246,14 @@ func TestFollowTemporaryOutage(t *testing.T) {
 	}
 
 	source := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("form") == "opening" {
+			serveOpening(t, w, r, rec.Open.Parent)
+			return
+		}
+		if r.URL.Path == "/committed/0" {
+			_ = json.NewEncoder(w).Encode(struct{ Head protocol.Head }{rec.Open.Parent})
+			return
+		}
 		if r.URL.Path != "/committed/1" {
 			w.WriteHeader(503)
 			return
@@ -295,7 +318,7 @@ func TestFollowTemporaryOutage(t *testing.T) {
 	})
 	// With no accepted record the collection must not impose a sealing deadline.
 	emptyCtx, stopEmpty := context.WithCancel(t.Context())
-	_, err = a.Collect(emptyCtx, rec.Open.Parent, da.SettlementTarget{Instance: common.Hash{4}}, schedule, da.CollectionPolicy{Through: 2, MaxWait: time.Millisecond}, func(request context.Context, _ uint64) ([]byte, error) {
+	_, err = a.Collect(emptyCtx, rec.Open.Parent, da.SettlementTarget{Instance: common.Hash{4}}, schedule, da.CollectionPolicy{Opening: testda.PublishedOpening, Through: 2, MaxWait: time.Millisecond}, func(request context.Context, _ uint64) ([]byte, error) {
 		if _, exists := request.Deadline(); exists {
 			t.Fatal("empty batch started its timer")
 		}
@@ -310,7 +333,7 @@ func TestFollowTemporaryOutage(t *testing.T) {
 	if err != nil || len(page.IDs) != 0 {
 		t.Fatal("empty batch published", page, err)
 	}
-	p, err := a.Collect(ctx, rec.Open.Parent, da.SettlementTarget{Instance: common.Hash{4}}, schedule, da.CollectionPolicy{Through: 2, MaxWait: 50 * time.Millisecond}, src.next)
+	p, err := a.Collect(ctx, rec.Open.Parent, da.SettlementTarget{Instance: common.Hash{4}}, schedule, da.CollectionPolicy{Opening: src.opening, Anchor: src.anchor, Through: 2, MaxWait: 50 * time.Millisecond}, src.next)
 	if err != nil || p.Manifest.EndHeight != 1 || p.FinalizationStartedAt.Before(p.CollectionStartedAt.Add(50*time.Millisecond)) {
 		t.Fatal("missed independent deadline", p.Manifest.EndHeight, err)
 	}
@@ -350,12 +373,12 @@ func checkInstalledCollection(t *testing.T, raw []byte, parent protocol.Head, sc
 		t.Fatal(err)
 	}
 	defer func() { _ = offline.Close() }()
-	if err := node.WithOfflineRecords(destination, img, func(records chainview.Records) error {
+	if err := node.WithOfflineBuilderInputs(destination, img, func(records node.OfflineBuilderInputs) error {
 		fromDisk := func(_ context.Context, h uint64) ([]byte, error) {
 			return records.InstalledRecord(h)
 		}
 		local, err := offline.Collect(t.Context(), parent, da.SettlementTarget{Instance: common.Hash{4}},
-			schedule, da.CollectionPolicy{Through: p.Manifest.EndHeight, MaxWait: 50 * time.Millisecond}, fromDisk)
+			schedule, da.CollectionPolicy{Opening: records.PublishedOpening, Anchor: records.PublicationAnchor, Through: p.Manifest.EndHeight, MaxWait: 50 * time.Millisecond}, fromDisk)
 		if err != nil {
 			return err
 		}
@@ -438,13 +461,13 @@ func TestFollowServesPreparedDuringStartupOutage(t *testing.T) {
 	if err = store.Bind(network.Instance); err != nil {
 		t.Fatal(err)
 	}
-	prepared, err := store.Collect(t.Context(), rec.Open.Parent, da.SettlementTarget{Instance: instance}, v1Schedule, da.CollectionPolicy{Through: 1, MaxWait: time.Minute}, func(context.Context, uint64) ([]byte, error) { return raw, nil })
+	prepared, err := store.Collect(t.Context(), rec.Open.Parent, da.SettlementTarget{Instance: instance}, v1Schedule, da.CollectionPolicy{Opening: testda.PublishedOpening, Through: 1, MaxWait: time.Minute}, func(context.Context, uint64) ([]byte, error) { return raw, nil })
 	if err != nil {
 		t.Fatal(err)
 	}
 	other := da.SettlementTarget{Instance: common.Hash{5}}
 	probe := func(context.Context, uint64) ([]byte, error) { return raw, nil }
-	policy := da.CollectionPolicy{Through: 1, MaxWait: time.Second, ReadInstalled: probe}
+	policy := da.CollectionPolicy{Opening: testda.PublishedOpening, Through: 1, MaxWait: time.Second, ReadInstalled: probe}
 	reused, err := store.Collect(t.Context(), rec.Open.Parent, other, v1Schedule, policy, func(context.Context, uint64) ([]byte, error) {
 		t.Fatal("should not collect input again when the frozen carrier can be reused")
 		return nil, nil
@@ -452,12 +475,16 @@ func TestFollowServesPreparedDuringStartupOutage(t *testing.T) {
 	if err != nil || reused.ID != prepared.ID {
 		t.Fatal("new target could not reuse the frozen batch", err)
 	}
-	_, oldRecords, err := recoverPrepared(store, prepared, v1Schedule)
+	opening, err := store.PreparedOpening(prepared.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, otherRecords, err := recoverPrepared(store, reused, v1Schedule)
-	if err != nil || !oldRecords[0].EqualInputs(&otherRecords[0]) {
+	_, oldRecords, err := recoverPrepared(store, prepared, v1Schedule, opening.ParentPublishedAnchorRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, otherRecords, err := recoverPrepared(store, reused, v1Schedule, opening.ParentPublishedAnchorRoot)
+	if err != nil || !oldRecords[0].EqualInputs(&otherRecords[0].ReplayRecord) {
 		t.Fatal("settlement target affected full Blob recovery", err)
 	}
 	// A different parent has one durable, unsealed record when the source goes away.
@@ -467,7 +494,7 @@ func TestFollowServesPreparedDuringStartupOutage(t *testing.T) {
 		t.Fatal(err)
 	}
 	interrupted := errors.New("collection interrupted")
-	_, err = store.Collect(t.Context(), second.Open.Parent, other, v1Schedule, da.CollectionPolicy{Through: 3, MaxWait: time.Second}, func(_ context.Context, h uint64) ([]byte, error) {
+	_, err = store.Collect(t.Context(), second.Open.Parent, other, v1Schedule, da.CollectionPolicy{Opening: testda.PublishedOpening, Through: 3, MaxWait: time.Second}, func(_ context.Context, h uint64) ([]byte, error) {
 		if h == 2 {
 			return records[1], nil
 		}
@@ -650,7 +677,7 @@ func TestBacklogAdmissionAfterIdleWait(t *testing.T) {
 	target := da.SettlementTarget{Instance: common.Hash{4}}
 	start := preparedapi.Start(r1.Open.NetworkInstanceID, target, preparedapi.Project(common.Hash{}, heads[0]))
 	b := buildCursor{archive: a, live: live, installed: func(ctx context.Context, h uint64) (protocol.Head, error) { return heads[h], nil }, schedule: v1Schedule, route: func(context.Context) (preparedapi.Cursor, protocol.Head, error) { return start, heads[0], nil }}
-	_, e = a.Collect(ctx, heads[0], target, v1Schedule, da.CollectionPolicy{Through: 1, MaxWait: time.Minute}, func(context.Context, uint64) ([]byte, error) { return raw1, nil })
+	_, e = a.Collect(ctx, heads[0], target, v1Schedule, da.CollectionPolicy{Opening: testda.PublishedOpening, Through: 1, MaxWait: time.Minute}, func(context.Context, uint64) ([]byte, error) { return raw1, nil })
 	check(t, e)
 	check(t, b.refresh(ctx))
 	page, e := live.Selected(ctx, start)
@@ -666,6 +693,10 @@ func TestBacklogAdmissionAfterIdleWait(t *testing.T) {
 				t.Fatal(live.Pending())
 			}
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Query().Get("form") == "opening" {
+					serveOpening(t, w, r, heads[1])
+					return
+				}
 				if r.URL.Path != "/committed/2" {
 					w.WriteHeader(404)
 					return
@@ -817,5 +848,76 @@ func TestCursorProbe(t *testing.T) {
 		if _, e = live.Selected(ctx, old); !errors.Is(e, preparedapi.ErrChanged) {
 			t.Fatal("stale cursor", e)
 		}
+	}
+}
+
+func TestCommittedMaterialGap(t *testing.T) {
+	dir := t.TempDir()
+	testarchive.Extract(t, "../../spec/testvectors/source-history.tar.gz", dir, "2.ssz")
+	raw, err := os.ReadFile(filepath.Join(dir, "2.ssz"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := protocol.DecodeRecord(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parent, plan := r.BuildContext().Parent, r.BuildContext().PublicationPlan
+	opening, err := testda.PublishedOpening(t.Context(), parent)
+	if err != nil || plan == opening.ParentPublishedAnchorRoot {
+		t.Fatal("expected an UPDATE at H2", err)
+	}
+	for _, tc := range []struct {
+		name, path, reason string
+		status             int
+	}{
+		{"rotated", "/committed/1?form=opening", "history", 410},
+		{"missing opening", "/committed/1?form=opening", "opening", 404},
+		{"missing UPDATE", "/committed/2?form=anchor&plan=" + plan.Hex(), "preimage", 404},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var requests atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				if req.URL.RequestURI() == tc.path {
+					switch requests.Add(1) {
+					case 1:
+						w.WriteHeader(http.StatusServiceUnavailable)
+					case 2:
+						w.WriteHeader(tc.status)
+					default:
+						w.WriteHeader(http.StatusInternalServerError)
+					}
+					return
+				}
+				if req.URL.RequestURI() != "/committed/1?form=opening" {
+					t.Error("unexpected material request", req.URL)
+				}
+				_ = json.NewEncoder(w).Encode(struct {
+					Head    protocol.Head
+					Opening genesis.PublishedOpening
+				}{parent, opening})
+			}))
+			defer server.Close()
+			a, err := da.OpenArchive(t.TempDir(), false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = a.Close() }()
+			src := commitSource{url: server.URL}
+			policy := da.CollectionPolicy{Through: 2, MaxWait: time.Minute, Opening: src.opening, Anchor: src.anchor}
+			_, err = a.Collect(t.Context(), parent, da.SettlementTarget{Instance: common.Hash{1}}, v1Schedule, policy,
+				func(context.Context, uint64) ([]byte, error) { return raw, nil })
+			if err == nil || preparedapi.TemporarilyUnavailable(err) || requests.Load() != 2 {
+				t.Fatalf("expected one retry then a permanent gap, got %d requests: %v", requests.Load(), err)
+			}
+			for _, text := range []string{"H2", plan.Hex(), "Archive", tc.reason} {
+				if !strings.Contains(err.Error(), text) {
+					t.Errorf("missing %q in %v", text, err)
+				}
+			}
+			if deadline, _, err := a.SealExpiredCollection(t.Context(), v1Schedule); err != nil || !deadline.IsZero() {
+				t.Fatal("admitted an incomplete first record", deadline, err)
+			}
+		})
 	}
 }

@@ -19,6 +19,7 @@ import (
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 
+	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/jsonfile"
 	"github.com/metisl2/metis/internal/telemetry"
 	"github.com/metisl2/metis/protocol"
@@ -187,49 +188,119 @@ func (s *service) committed(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid height", http.StatusBadRequest)
 		return
 	}
-	s.mu.Lock()
-	if height > s.node.Head().H {
-		s.mu.Unlock()
+	query := r.URL.Query()
+	form := query.Get("form")
+	data, status, detail := s.readCommitted(r.Context(), height, form, query.Get("plan"))
+	if status == http.StatusNotFound {
 		http.NotFound(w, r)
 		return
 	}
-	records := s.node.Records()
-	// The builder checks network identity even when retained history starts at a snapshot.
-	head := records.GenesisHead()
-	if height != 0 {
-		head, err = records.InstalledHeadAt(height)
-	}
-	var el *types.Header
-	var record []byte
-	var resultHeader *protocol.ResultHeader
-	if err == nil && height != 0 {
-		if r.URL.Query().Get("form") == "header" {
-			var header protocol.ResultHeader
-			header, err = s.node.InstalledResultHeader(height)
-			resultHeader = &header
-		} else {
-			record, err = s.node.Records().InstalledRecord(height)
-		}
-		el = s.node.GetHeaderByHash(head.ExecutionHash)
-		if el == nil {
-			err = storage.ErrInstalledHeaderUnavailable
-		}
-	}
-	s.mu.Unlock()
-	if errors.Is(err, storage.ErrInstalledHeaderUnavailable) || errors.Is(err, storage.ErrSignedRecordUnavailable) {
-		http.Error(w, err.Error(), http.StatusServiceUnavailable)
+	if status != http.StatusOK {
+		http.Error(w, detail, status)
 		return
+	}
+	switch form {
+	case "opening":
+		w.Header().Set("Cache-Control", "private")
+		_ = json.NewEncoder(w).Encode(struct {
+			Head    protocol.Head
+			Opening genesis.PublishedOpening
+		}{data.head, data.opening})
+	case "anchor":
+		w.Header().Set("Content-Type", "application/octet-stream")
+		_, _ = w.Write(data.anchor)
+	default:
+		_ = json.NewEncoder(w).Encode(struct {
+			Head            protocol.Head
+			Record          []byte
+			ExecutionHeader *types.Header
+			ResultHeader    *protocol.ResultHeader `json:",omitempty"`
+		}{data.head, data.record, data.execution, data.header})
+	}
+}
+
+type committedData struct {
+	head      protocol.Head
+	opening   genesis.PublishedOpening
+	anchor    []byte
+	record    []byte
+	execution *types.Header
+	header    *protocol.ResultHeader
+}
+
+// Read the head and its requested material in one generation. Release the
+// service lock before encoding a response or writing to the HTTP client.
+func (s *service) readCommitted(ctx context.Context, height uint64, form, planText string) (committedData, int, string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	var data committedData
+	if height > s.node.Head().H {
+		return data, http.StatusNotFound, ""
+	}
+	if form == "opening" && height < s.node.History().StateAnchor().H {
+		return data, http.StatusGone, "Published opening predates retained state"
+	}
+	// The builder checks network identity even when retained history starts at a snapshot.
+	records := s.node.Records()
+	data.head = records.GenesisHead()
+	var err error
+	if height != 0 {
+		data.head, err = records.InstalledHeadAt(height)
+		if err != nil {
+			return data, committedErrorStatus(err), err.Error()
+		}
+	}
+	switch form {
+	case "opening":
+		data.opening, err = s.node.History().PublishedOpening(ctx, data.head)
+	case "anchor":
+		var plan common.Hash
+		if height == 0 || plan.UnmarshalText([]byte(planText)) != nil {
+			return data, http.StatusBadRequest, "invalid publication request"
+		}
+		data.anchor, err = s.node.History().PublicationAnchor(ctx, height, plan)
+		if err == nil && data.anchor == nil {
+			return data, http.StatusNotFound, ""
+		}
+	default:
+		if height != 0 {
+			status, detail := s.readCommittedRecord(height, form == "header", &data)
+			return data, status, detail
+		}
 	}
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
+		return data, http.StatusInternalServerError, err.Error()
 	}
-	_ = json.NewEncoder(w).Encode(struct {
-		Head            protocol.Head
-		Record          []byte
-		ExecutionHeader *types.Header
-		ResultHeader    *protocol.ResultHeader `json:",omitempty"`
-	}{head, record, el, resultHeader})
+	return data, http.StatusOK, ""
+}
+
+// Caller holds s.mu.
+func (s *service) readCommittedRecord(height uint64, headerOnly bool, data *committedData) (int, string) {
+	var err error
+	if headerOnly {
+		var header protocol.ResultHeader
+		header, err = s.node.InstalledResultHeader(height)
+		data.header = &header
+	} else {
+		data.record, err = s.node.Records().InstalledRecord(height)
+
+	}
+	data.execution = s.node.GetHeaderByHash(data.head.ExecutionHash)
+	if data.execution == nil {
+		err = storage.ErrInstalledHeaderUnavailable
+	}
+	if err != nil {
+		return committedErrorStatus(err), err.Error()
+	}
+	return http.StatusOK, ""
+}
+
+func committedErrorStatus(err error) int {
+	if errors.Is(err, storage.ErrInstalledHeaderUnavailable) || errors.Is(err, storage.ErrSignedRecordUnavailable) {
+		return http.StatusServiceUnavailable
+	}
+	return http.StatusInternalServerError
 }
 
 func (s *service) signaturePin(w http.ResponseWriter, r *http.Request) {

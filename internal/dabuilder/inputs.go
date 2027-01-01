@@ -1,6 +1,7 @@
 package dabuilder
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -11,6 +12,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/crypto/kzg4844"
 
+	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/da"
 	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/prepared"
@@ -35,6 +37,9 @@ func ExportInputs(ctx context.Context, out io.Writer, db, dir, source, route str
 		return err
 	}
 	defer func() { _ = n.Close() }()
+	if n.Halted() {
+		return consensus.ErrSafetyHalt
+	}
 	a, err := da.OpenArchive(db, true)
 	if err != nil {
 		return err
@@ -75,7 +80,7 @@ func ExportInputs(ctx context.Context, out io.Writer, db, dir, source, route str
 		}
 		defer func() { _ = o.file.Close(); _ = os.Remove(o.file.Name()) }()
 	}
-	facts, err := exportBatches(ctx, n, a, selected, img.Schedule, blobs.file, transitions.file)
+	facts, openings, err := exportBatches(ctx, n, a, selected, img.Schedule, blobs.file, transitions.file)
 	if err != nil {
 		return err
 	}
@@ -108,12 +113,13 @@ func ExportInputs(ctx context.Context, out io.Writer, db, dir, source, route str
 	}
 	return json.NewEncoder(out).Encode(struct {
 		Prepared                 []da.Prepared
+		PublishedOpenings        []genesis.PublishedOpening
 		Target                   da.SettlementTarget
 		Parent, Post             protocol.Head
 		ParentOutbox, PostOutbox protocol.OutboxCheckpoint
 		Facts                    []prover.HistoryFact
 		da.SettlementClaims
-	}{selected, prepared.Target(view), parent, post, parentBox, postBox, facts, claims})
+	}{selected, openings, prepared.Target(view), parent, post, parentBox, postBox, facts, claims})
 }
 
 func loadPreparedRange(a *da.Archive, network common.Hash, ids []common.Hash) ([]da.Prepared, da.SettledManifests, error) {
@@ -132,42 +138,53 @@ func loadPreparedRange(a *da.Archive, network common.Hash, ids []common.Hash) ([
 	return selected, manifests, nil
 }
 
-func exportBatches(ctx context.Context, n *metisnode.Node, a *da.Archive, prepared []da.Prepared, schedule protocol.Schedule, blobsOut, transitions *os.File) ([]prover.HistoryFact, error) {
+func exportBatches(ctx context.Context, n *metisnode.Node, a *da.Archive, prepared []da.Prepared, schedule protocol.Schedule, blobsOut, transitions *os.File) ([]prover.HistoryFact, []genesis.PublishedOpening, error) {
 	var facts []prover.HistoryFact
+	openings := make([]genesis.PublishedOpening, 0, len(prepared))
 	for _, p := range prepared {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		parent, err := n.Records().InstalledHeadAt(p.Manifest.StartHeight - 1)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if parent != p.Parent {
-			return nil, errors.New("prepared parent differs from installed replay")
+			return nil, nil, errors.New("prepared parent differs from installed replay")
 		}
-		blobs, records, err := recoverPrepared(a, p, schedule)
+		opening, err := a.PreparedOpening(p.ID)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
+		}
+		pub, err := n.History().InstalledPublication(parent.H)
+		if err != nil || pub == nil || pub.Head != parent || pub.AnchorRoot != opening.ParentPublishedAnchorRoot {
+			return nil, nil, errors.Join(err, errors.New("prepared Published opening differs from installed parent"))
+		}
+		openings = append(openings, opening)
+		blobs, records, err := recoverPrepared(a, p, schedule, opening.ParentPublishedAnchorRoot)
+		if err != nil {
+			return nil, nil, err
 		}
 		current, err := rangeFacts(ctx, n, records, transitions)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		facts = append(facts, current...)
 		if blobsOut != nil {
 			for i := range blobs {
 				if _, err := blobsOut.Write(blobs[i][:]); err != nil {
-					return nil, err
+					return nil, nil, err
 				}
 			}
 		}
 	}
-	return prover.CanonicalFacts(facts)
+	facts, err := prover.CanonicalFacts(facts)
+	return facts, openings, err
 }
 
 // Process a single Batch at a time. Recovery recomputes each full Blob's KZG
 // commitment, verifies the ordered index and both canonical replay folds.
-func recoverPrepared(a *da.Archive, p da.Prepared, schedule protocol.Schedule) ([]kzg4844.Blob, []protocol.ReplayRecord, error) {
+func recoverPrepared(a *da.Archive, p da.Prepared, schedule protocol.Schedule, published common.Hash) ([]kzg4844.Blob, []da.ReplayEntry, error) {
 	blobs := make([]kzg4844.Blob, len(p.BlobVersionedHashes))
 	for i := range blobs {
 		blob, err := a.Blob(p.ID, uint32(i))
@@ -176,18 +193,15 @@ func recoverPrepared(a *da.Archive, p da.Prepared, schedule protocol.Schedule) (
 		}
 		blobs[i] = blob
 	}
-	records, err := da.RecoverIndexedBatch(p.Manifest, blobs, p.BlobVersionedHashes, schedule)
-	if err != nil {
-		return nil, nil, err
-	}
-	return blobs, records, nil
+	records, _, err := da.RecoverBatchWithKeys(p.Manifest, blobs, p.BlobVersionedHashes, schedule, published)
+	return blobs, records, err
 }
 
-func rangeFacts(ctx context.Context, n *metisnode.Node, records []protocol.ReplayRecord, transitions *os.File) ([]prover.HistoryFact, error) {
+func rangeFacts(ctx context.Context, n *metisnode.Node, records []da.ReplayEntry, transitions *os.File) ([]prover.HistoryFact, error) {
 	view := n.History()
 	var facts []prover.HistoryFact
 	for i := range records {
-		decoded := &records[i]
+		decoded := &records[i].ReplayRecord
 		if transitions != nil {
 			if err := view.WriteTransition(ctx, transitions, decoded); err != nil {
 				return nil, err
@@ -215,6 +229,9 @@ func rangeFacts(ctx context.Context, n *metisnode.Node, records []protocol.Repla
 		}
 		if parent == nil || parent.Head != decoded.BuildContext().Parent {
 			return nil, errors.New("unmatched parent publication")
+		}
+		if update, _ := decoded.Publication(parent.AnchorRoot); update && !bytes.Equal(records[i].Anchor, input) {
+			return nil, errors.New("UPDATE Anchor differs from native source input")
 		}
 		facts = append(facts, prover.HistoryFact{Slot: candidate.BeaconSlot, BeaconRoot: candidate.BeaconRoot, ExecutionHash: candidate.Origin.BlockHash},
 			prover.HistoryFact{Slot: parent.BeaconSlot, BeaconRoot: parent.BeaconRoot, ExecutionHash: parent.ExecutionHash})

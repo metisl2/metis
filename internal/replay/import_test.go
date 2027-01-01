@@ -17,6 +17,7 @@ import (
 	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/jsonfile"
 	"github.com/metisl2/metis/internal/l1sync"
+	"github.com/metisl2/metis/internal/testda"
 	metisnode "github.com/metisl2/metis/node"
 	"github.com/metisl2/metis/protocol"
 	"github.com/metisl2/metis/snapshot"
@@ -48,21 +49,21 @@ func TestReadBatchIndexedBlobMismatch(t *testing.T) {
 	}
 	schedule := v1Schedule
 	path := filepath.Join(dir, "0.blob")
-	_, _, err = readBatch(dir, schedule)
+	_, err = readBatch(dir, v.Manifest, schedule, testda.GenesisPublished(t, "../../spec/genesis"))
 	if pos, ok := errors.AsType[*da.BlobError](err); !ok || pos.Index != 0 || !errors.Is(err, os.ErrNotExist) || errors.Is(err, da.ErrBlobMismatch) {
 		t.Fatalf("missing carrier reported as invalid: %v", err)
 	}
 	if err := os.WriteFile(path, make([]byte, len(data)), 0600); err != nil {
 		t.Fatal(err)
 	}
-	_, _, err = readBatch(dir, schedule)
+	_, err = readBatch(dir, v.Manifest, schedule, testda.GenesisPublished(t, "../../spec/genesis"))
 	if pos, ok := errors.AsType[*da.BlobError](err); !ok || pos.Index != 0 || !errors.Is(err, da.ErrBlobMismatch) {
 		t.Fatalf("wrong carrier did not identify the Blob to retry: %v", err)
 	}
 	if err := os.WriteFile(path, data, 0600); err != nil {
 		t.Fatal(err)
 	}
-	if _, records, err := readBatch(dir, schedule); err != nil || len(records) != 1 {
+	if records, err := readBatch(dir, v.Manifest, schedule, testda.GenesisPublished(t, "../../spec/genesis")); err != nil || len(records) != 1 {
 		t.Fatalf("recovery with the original Blob: %v", err)
 	}
 }
@@ -103,7 +104,7 @@ func TestSnapshotBatchReplayCursor(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	records, err := da.RecoverBatch(p.Manifest, blobs, img.Schedule)
+	records, _, err := da.RecoverBatchWithKeys(p.Manifest, blobs, p.BlobVersionedHashes, img.Schedule, img.GenesisAnchorRoot())
 	if err != nil {
 		t.Fatal(err)
 	}

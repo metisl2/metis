@@ -149,6 +149,7 @@ fn exported_snapshot_batches() -> Result<()> {
             schedule,
             serde_json::from_value(p["ID"].clone())?,
             (&hashes, blobs),
+            &serde_json::from_value(inputs["PublishedOpenings"][i].clone())?,
             metis_da_blob::manifest::MAX_BATCH_BYTES,
             |record| {
                 recovered.push(record.as_ssz_bytes());
@@ -3260,6 +3261,7 @@ fn maximum_recovery_settlement() -> Result<()> {
             schedule,
             batch.id(),
             (&hashes[0], blobs),
+            &serde_json::from_value(data["PublishedOpenings"][0].clone())?,
             MAX_BATCH_BYTES,
             |inputs| {
                 use metis_protocol::normal::ReplayRecord;
@@ -3418,6 +3420,7 @@ fn check_capacity(history: Fixture, ranges: &[(&str, &[usize])]) -> Result<()> {
                 schedule,
                 m.id(),
                 (&ordered, current),
+                &serde_json::from_value(data["PublishedOpenings"][i].clone())?,
                 metis_da_blob::manifest::MAX_BATCH_BYTES,
                 |record| {
                     use metis_protocol::normal::ReplayRecord;

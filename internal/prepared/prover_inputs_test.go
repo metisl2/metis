@@ -12,7 +12,7 @@ import (
 	"time"
 
 	"github.com/metisl2/metis/da"
-
+	"github.com/metisl2/metis/internal/testda"
 	"github.com/metisl2/metis/protocol"
 )
 
@@ -34,7 +34,7 @@ func TestPreparedProverInputs(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = a.Close() }()
-	p, err := a.Collect(t.Context(), record.Open.Parent, da.SettlementTarget{}, schedule, da.CollectionPolicy{Through: 1, MaxWait: time.Minute}, func(context.Context, uint64) ([]byte, error) { return raw, nil })
+	p, err := a.Collect(t.Context(), record.Open.Parent, da.SettlementTarget{}, schedule, da.CollectionPolicy{Opening: testda.PublishedOpening, Through: 1, MaxWait: time.Minute}, func(context.Context, uint64) ([]byte, error) { return raw, nil })
 	if err != nil {
 		t.Fatal(err)
 	}

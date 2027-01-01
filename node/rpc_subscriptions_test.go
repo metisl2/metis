@@ -48,7 +48,7 @@ func TestInstalledRangeSubscriptions(t *testing.T) {
 	for _, step := range f.steps {
 		raw = append(raw, step.Record)
 	}
-	manifest, _, err := da.BuildBatch(raw, img.Schedule)
+	manifest, _, err := da.BuildBatch(raw, img.Schedule, img.GenesisAnchorRoot(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}

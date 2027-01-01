@@ -49,11 +49,11 @@ export function compact(record, previous) {
   }
   return Buffer.concat([...fields, record.subarray(offset)]);
 }
-export function none(records) {
+export function none(records, anchors = []) {
   const body = Buffer.concat(
     records.flatMap((r, i) => {
       const bytes = compact(r, records[i - 1]);
-      return [le(bytes.length), bytes];
+      return [le(bytes.length), bytes, anchors[i] ?? Buffer.alloc(0)];
     }),
   );
   return Buffer.concat([uintLE(0, 2), le(records.length), u(body.length), u(body.length), body]);
@@ -65,14 +65,12 @@ export function stream(segments, dictionary = le(0)) {
 
 // Generate a contiguous unsigned history including all predecessor choices.
 // This tests DA reconstruction only. No signing keys or execution state are assumed.
-function matrix(large = false, opening) {
+export function unsignedRows(branches, { firstHeight = 1, plans, large, opening } = {}) {
   const network = field(0x91);
-  let parent = [u(0), u(41), u(255), field(2), field(3), field(4), field(5)];
+  let parent = [u(firstHeight - 1), u(41), u(255), field(2), field(3), field(4), field(5)];
   const chain = [];
-  for (const branch of [
-    1, 1, 2, 1, 3, 2, 2, 5, 3, 3, 5, 5, 6, 6, 1, 4, 7, 8, 9, 10, 11, 12, 13, 14,
-  ]) {
-    const h = chain.length + 1;
+  for (const branch of branches) {
+    const h = chain.length + firstHeight;
     const kind = branch === 5 ? 1 : Math.min(branch, 3);
     const pred =
       kind !== 3
@@ -102,7 +100,7 @@ function matrix(large = false, opening) {
       open,
       exec,
       u(1),
-      field(77),
+      plans ? plans[chain.length] : field(77),
       u(1 << 20),
     ];
     const ctxRoot = tree(ctx.map((x, i) => (i === 3 ? tree(parent) : x)));
@@ -193,7 +191,6 @@ function matrix(large = false, opening) {
     const first = compact(record);
     const next = compact(record, chain.at(-1)?.record);
     chain.push({ record, first, next, block, tail: input.length });
-    if (opening && h === 2) return chain.map((row) => row.record);
     parent = [
       u(h),
       u(parent[1].readBigUInt64LE() + BigInt(kind === 1)),
@@ -204,6 +201,12 @@ function matrix(large = false, opening) {
       kind === 1 ? field(h + 90) : parent[6],
     ];
   }
+  return chain;
+}
+
+function matrix(large = false) {
+  const branches = [1, 1, 2, 1, 3, 2, 2, 5, 3, 3, 5, 5, 6, 6, 1, 4, 7, 8, 9, 10, 11, 12, 13, 14];
+  const chain = unsignedRows(branches, { large });
   if (large) {
     const digest = hash(...chain.slice(0, 5).flatMap(({ record }) => [le(record.length), record]));
     return { tailLength: 135000, fill: 255, digest: hex(digest) };
@@ -233,7 +236,7 @@ function repeatedKey() {
   const key = first.subarray(first.readUInt32LE(2));
   assert.equal(key.length, 1952);
   const id = hash(domain("METIS_KEY_ID"), field(0x91), algorithm, key);
-  const records = matrix(false, [algorithm, id]);
+  const records = unsignedRows([1, 1], { opening: [algorithm, id] }).map((row) => row.record);
   const dictionary = Buffer.concat([le(1), algorithm, id, le(key.length), key]);
   return {
     id: hex(id),

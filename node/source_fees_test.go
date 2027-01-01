@@ -166,11 +166,11 @@ func TestSourceUpdateFees(t *testing.T) {
 		var decoded protocol.ReplayRecord
 		if height >= firstFeeHeight {
 			schedule := image.Schedule
-			manifest, blobs, err := da.BuildBatch([][]byte{raw}, schedule)
+			manifest, blobs, err := da.BuildBatch([][]byte{raw}, schedule, unsigned.source.parentRoot, signed.SourceInput)
 			if err != nil {
 				t.Fatal(err)
 			}
-			recovered, err := da.RecoverBatch(manifest, blobs, schedule)
+			recovered, err := da.RecoverBatch(manifest, blobs, schedule, unsigned.source.parentRoot)
 			if err != nil || len(recovered) != 1 {
 				t.Fatalf("H%d DA recovery: %d records, %v", height, len(recovered), err)
 			}

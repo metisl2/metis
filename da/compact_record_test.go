@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/metisl2/metis/internal/jsonfile"
 	"github.com/metisl2/metis/internal/testarchive"
+	"github.com/metisl2/metis/internal/testda"
 	"github.com/metisl2/metis/protocol"
 )
 
@@ -74,7 +76,7 @@ func TestCompactRecords(t *testing.T) {
 		if err := checkCompactSource(&r, previous); err != nil {
 			t.Fatal(i, err)
 		}
-		segments = appendRecordSegment(segments, &r)
+		segments = appendRecordSegment(segments, &r, nil)
 		for _, pos := range []struct {
 			link   replayLink
 			prefix []byte
@@ -103,7 +105,7 @@ func TestCompactRecords(t *testing.T) {
 				t.Fatal(i, err)
 			}
 		}
-		if err := same.append(appendCompact(nil, &r, previous.kind), true); err != nil {
+		if err := same.append(appendCompact(nil, &r, previous.kind), nil, true); err != nil {
 			t.Fatal(err)
 		}
 		previous, _ = nextLink(&r, row.Block)
@@ -117,12 +119,12 @@ func TestCompactRecords(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		rows, err := DecodeProvenReplay(body, v1Schedule)
+		rows, err := DecodeProvenReplay(body, v1Schedule, matrixPublished)
 		if err != nil || len(rows) != len(v.Matrix) {
 			t.Fatal("chain", err)
 		}
 		for i := range rows {
-			b, err := protocol.MarshalSSZ(&rows[i])
+			b, err := protocol.MarshalSSZ(&rows[i].ReplayRecord)
 			a, e := rows[i].Obligations()
 			if err != nil || e != nil || !bytes.Equal(b, v.Matrix[i].SSZ) || a.BlockID() != v.Matrix[i].Block {
 				t.Fatal(i, err, e)
@@ -158,7 +160,7 @@ func uncompressedSegment(t testing.TB, records ...[]byte) []byte {
 	t.Helper()
 	var enc segmentEncoder
 	for _, raw := range records {
-		if err := enc.append(raw, false); err != nil {
+		if err := enc.append(raw, nil, false); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -180,7 +182,7 @@ func TestCompactFaultLocatorPreflight(t *testing.T) {
 		t.Helper()
 		frame := uncompressedSegment(t, a, second)
 		calls := 0
-		err := visitCompactSegments(frame, MaxBatchBytes, func([]byte, int, bool) error { calls++; return nil })
+		err := visitCompactSegments(frame, MaxBatchBytes, matrixPublished, func([]byte, []byte, int, bool) error { calls++; return nil })
 		if calls != want || (err == nil) != (want == 2) {
 			t.Fatalf("received %d callbacks, want %d, error %v", calls, want, err)
 		}
@@ -202,9 +204,26 @@ func TestCompactFaultLocatorPreflight(t *testing.T) {
 }
 
 func TestCompactBudgets(t *testing.T) {
+	source := loadSourceRecords(t)
+	single := source.segment(t, 5, false)
+	for _, tc := range []struct {
+		limit, calls int
+		want         string
+	}{
+		{1988400, 0, "batch compact byte budget exceeded"},
+		{1988401, 0, "batch expanded byte budget exceeded"},
+		{1990965, 0, "batch expanded byte budget exceeded"},
+		{1990966, 5, ""},
+	} {
+		calls := 0
+		err := visitCompactSegments(single, tc.limit-8, genesisPublished, func([]byte, []byte, int, bool) error { calls++; return nil })
+		if calls != tc.calls || (err == nil) != (tc.want == "") || err != nil && err.Error() != tc.want {
+			t.Fatal("conditional budget", tc, calls, err)
+		}
+	}
 	v := compactVectors(t)
 	wires, _ := mixedRecords(t)
-	m, blobs, err := BuildBatch([][]byte{wires[1], wires[2]}, v1Schedule)
+	m, blobs, err := BuildBatch([][]byte{wires[1], wires[2]}, v1Schedule, genesisPublished, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -216,15 +235,15 @@ func TestCompactBudgets(t *testing.T) {
 		t.Fatal(m)
 	}
 	for _, s := range [][]byte{v.Same, v.Split, v.Frames.Valid} {
-		got, err := DecodeProvenReplay(s, v1Schedule)
+		got, err := DecodeProvenReplay(s, v1Schedule, genesisPublished)
 		if err != nil || len(got) != 2 {
 			t.Fatal(err)
 		}
-		if err := m.VerifyReplayCommitments(got, v1Schedule); err != nil {
+		if err := m.VerifyReplayCommitments(canonicalRecords(got), v1Schedule); err != nil {
 			t.Fatal(err)
 		}
 		for i := range got {
-			b, err := protocol.MarshalSSZ(&got[i])
+			b, err := protocol.MarshalSSZ(&got[i].ReplayRecord)
 			if err != nil || !bytes.Equal(b, v.SSZ[i]) {
 				t.Fatal(i, err)
 			}
@@ -234,7 +253,7 @@ func TestCompactBudgets(t *testing.T) {
 		t.Fatal("incomplete frame matrix")
 	}
 	for name, s := range v.Frames.Invalid {
-		if err := visitCompactSegments(s[4:len(s)-4], MaxBatchBytes, func([]byte, int, bool) error {
+		if err := visitCompactSegments(s[4:len(s)-4], MaxBatchBytes, genesisPublished, func([]byte, []byte, int, bool) error {
 			t.Fatal("early callback", name)
 			return nil
 		}); err == nil {
@@ -252,7 +271,7 @@ func TestCompactBudgets(t *testing.T) {
 		{v.Same, 745, 0, "compact"}, {v.Same, 746, 0, "expanded"}, {v.Split, 897, 1, "compact"},
 	} {
 		count := 0
-		err := visitCompactSegments(tc.body[4:len(tc.body)-4], tc.limit-8, func([]byte, int, bool) error { count++; return nil })
+		err := visitCompactSegments(tc.body[4:len(tc.body)-4], tc.limit-8, genesisPublished, func([]byte, []byte, int, bool) error { count++; return nil })
 		if count != tc.calls || (err == nil) != (tc.which == "") || err != nil && err.Error() != fmt.Sprintf("batch %s byte budget exceeded", tc.which) {
 			t.Fatal(tc.limit, count, err)
 		}
@@ -260,7 +279,7 @@ func TestCompactBudgets(t *testing.T) {
 	for _, offset := range []int{2, 6, 14, 22, 451, 455} {
 		s := bytes.Clone(v.Same[4 : len(v.Same)-4])
 		s[offset] ^= 0x80
-		if err := visitCompactSegments(s, MaxBatchBytes, func([]byte, int, bool) error { t.Fatal("early callback", offset); return nil }); err == nil {
+		if err := visitCompactSegments(s, MaxBatchBytes, genesisPublished, func([]byte, []byte, int, bool) error { t.Fatal("early callback", offset); return nil }); err == nil {
 			t.Fatal("accepted", offset)
 		}
 	}
@@ -296,7 +315,7 @@ func TestCompactBatchBudgetWithDictionary(t *testing.T) {
 		stream = append(stream, first...)
 		stream = append(stream, last...)
 		stream = append(stream, dict...)
-		records, keys, err := decodeProvenReplay(stream, v1Schedule)
+		records, keys, err := decodeProvenReplay(stream, v1Schedule, common.Hash{})
 		if err == nil || err.Error() != tc.want || records != nil || keys != nil {
 			t.Fatalf("Q=%d returned %d records and %d keys: %v", tc.q, len(records), len(keys), err)
 		}
@@ -304,14 +323,36 @@ func TestCompactBatchBudgetWithDictionary(t *testing.T) {
 }
 
 func TestCompactDeliveryOwnership(t *testing.T) {
+	source := loadSourceRecords(t)
+	stream, err := frameProvenSegments(source.segment(t, 5, false), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows, err := DecodeProvenReplay(stream, v1Schedule, genesisPublished)
+	if err != nil || len(rows) != 5 {
+		t.Fatal(err)
+	}
+	clear(stream)
+	for i, entry := range rows {
+		row := source.Records[i]
+		if len(entry.Anchor) != row.AnchorBytes || !entry.EqualInputs(&source.records[i]) {
+			t.Fatal("lost UPDATE carrier", i)
+		}
+		if row.AnchorBytes != 0 {
+			if err := checkAnchor(row.Plan, entry.Anchor); err != nil {
+				t.Fatal(i, err)
+			}
+			clear(entry.Anchor)
+		}
+	}
 	v := compactVectors(t)
-	records, err := DecodeProvenReplay(v.Same, v1Schedule)
+	records, err := DecodeProvenReplay(v.Same, v1Schedule, genesisPublished)
 	if err != nil {
 		t.Fatal(err)
 	}
 	clear(v.Same)
 	for i := range records {
-		ssz, err := protocol.MarshalSSZ(&records[i])
+		ssz, err := protocol.MarshalSSZ(&records[i].ReplayRecord)
 		if err != nil || !bytes.Equal(ssz, v.SSZ[i]) {
 			t.Fatal(i, err)
 		}
@@ -320,13 +361,13 @@ func TestCompactDeliveryOwnership(t *testing.T) {
 
 func TestCompactRepeatedOpening(t *testing.T) {
 	v := compactVectors(t).RepeatedKey
-	rows, keys, err := decodeProvenReplay(v.Stream, v1Schedule)
+	rows, keys, err := decodeProvenReplay(v.Stream, v1Schedule, matrixPublished)
 	if err != nil || len(keys) != 1 || len(rows) != 2 {
 		t.Fatal("repeated opening", len(keys), len(rows), err)
 	}
 	var prior common.Hash
 	for i := range rows {
-		r := &rows[i]
+		r := &rows[i].ReplayRecord
 		ssz, err := protocol.MarshalSSZ(r)
 		if err != nil || !bytes.Equal(ssz, v.SSZ[i]) {
 			t.Fatal(i, err)
@@ -353,7 +394,7 @@ func TestCompactRepeatedOpening(t *testing.T) {
 
 func TestCompactSegmentContinuity(t *testing.T) {
 	history := testarchive.Records(t, "../spec/testvectors/requests/TestMaximumRecoveryRecords.json")
-	m, blobs, err := BuildBatch(history, v1Schedule)
+	m, blobs, err := BuildBatch(history, v1Schedule, genesisPublished, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -376,7 +417,7 @@ func TestCompactSegmentContinuity(t *testing.T) {
 		if err != nil || rebound.BlobHashesRoot == m.BlobHashesRoot {
 			t.Fatal("failed to rebind carrier", err)
 		}
-		rows, err := RecoverIndexedBatch(rebound, packed, hashes, v1Schedule)
+		rows, err := RecoverIndexedBatch(rebound, packed, hashes, v1Schedule, genesisPublished)
 		if err == nil || err.Error() != "discontinuous compact parent" || rows != nil {
 			t.Fatalf("order %v: expected parent rejection, got %v", order, err)
 		}
@@ -420,11 +461,11 @@ func TestCompactSourceCommitments(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, _, err := BuildBatch([][]byte{wire}, v1Schedule); err == nil || err.Error() != tc.want {
+			if _, _, err := BuildBatch([][]byte{wire}, v1Schedule, genesisPublished, nil); err == nil || err.Error() != tc.want {
 				t.Fatal("direct projection", err)
 			}
-			b := batchStream{previous: replayLink{parent: heads[0]}}
-			if _, err := b.admit(1, wire, v1Schedule, false); err == nil || err.Error() != tc.want {
+			b := batchStream{published: genesisPublished, previous: replayLink{parent: heads[0]}}
+			if _, err := b.admit(1, wire, v1Schedule, false, nil, nil); err == nil || err.Error() != tc.want {
 				t.Fatal("incremental admission", err)
 			}
 		})
@@ -433,11 +474,11 @@ func TestCompactSourceCommitments(t *testing.T) {
 
 func TestCompactEvidenceBinding(t *testing.T) {
 	t.Run("dictionary", func(t *testing.T) {
-		checkEvidenceBinding(t, testarchive.Records(t, maximumEvidenceHistory), nil)
+		checkEvidenceBinding(t, testarchive.Records(t, maximumEvidenceHistory), nil, genesisPublished)
 	})
 	t.Run("accepted_H6", func(t *testing.T) {
 		dir := t.TempDir()
-		testarchive.Extract(t, "../spec/testvectors/settlement-capacity/maximum-recovery-history.tar.gz", dir, "maximum.json", "maximum.inputs.json")
+		testarchive.Extract(t, "../spec/testvectors/settlement-capacity/maximum-recovery-history.tar.gz", dir, "maximum.json", "maximum.inputs.json", "source/authority.json", "source/evidence.json")
 		in, err := jsonfile.Read[struct{ Prepared []Prepared }](filepath.Join(dir, "maximum.inputs.json"))
 		if err != nil || len(in.Prepared) != 1 {
 			t.Fatal("expected a single Prepared entry", err)
@@ -446,13 +487,13 @@ func TestCompactEvidenceBinding(t *testing.T) {
 		if len(history) != 6 {
 			t.Fatal("missing recovery history")
 		}
-		checkEvidenceBinding(t, history[5:], &in.Prepared[0])
+		checkEvidenceBinding(t, history[5:], &in.Prepared[0], testda.GenesisPublished(t, filepath.Join(dir, "source")))
 	})
 }
 
-func checkEvidenceBinding(t *testing.T, history [][]byte, expected *Prepared) {
+func checkEvidenceBinding(t *testing.T, history [][]byte, expected *Prepared, published common.Hash) {
 	t.Helper()
-	m, blobs, err := BuildBatch(history, v1Schedule)
+	m, blobs, err := BuildBatch(history, v1Schedule, published, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -460,7 +501,7 @@ func checkEvidenceBinding(t *testing.T, history [][]byte, expected *Prepared) {
 		if id, err := m.ID(); err != nil || id != expected.ID || m != expected.Manifest {
 			t.Fatal("did not reproduce the frozen carrier", err)
 		}
-		if _, err := RecoverIndexedBatch(m, blobs, expected.BlobVersionedHashes, v1Schedule); err != nil {
+		if _, err := RecoverIndexedBatch(m, blobs, expected.BlobVersionedHashes, v1Schedule, published); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -472,7 +513,7 @@ func checkEvidenceBinding(t *testing.T, history [][]byte, expected *Prepared) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rows, err := DecodeProvenReplay(s, v1Schedule)
+	rows, err := DecodeProvenReplay(s, v1Schedule, published)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -483,7 +524,7 @@ func checkEvidenceBinding(t *testing.T, history [][]byte, expected *Prepared) {
 	}
 	s[end-1] ^= 1
 	last.OriginalInput[len(last.OriginalInput)-1] ^= 1
-	if err := m.VerifyReplayCommitments(rows, v1Schedule); err == nil || err.Error() != "unattributable candidate" {
+	if err := m.VerifyReplayCommitments(canonicalRecords(rows), v1Schedule); err == nil || err.Error() != "unattributable candidate" {
 		t.Fatal("expected original descriptor mismatch", err)
 	}
 	tampered, err := Pack(s)
@@ -491,7 +532,7 @@ func checkEvidenceBinding(t *testing.T, history [][]byte, expected *Prepared) {
 		t.Fatal(err)
 	}
 	var bad *BlobError
-	if _, err := RecoverIndexedBatch(m, tampered, hashes, v1Schedule); !errors.As(err, &bad) || bad.Index != (end-1)/BlobCapacity || !errors.Is(err, ErrBlobMismatch) {
+	if _, err := RecoverIndexedBatch(m, tampered, hashes, v1Schedule, published); !errors.As(err, &bad) || bad.Index != (end-1)/BlobCapacity || !errors.Is(err, ErrBlobMismatch) {
 		t.Fatal("expected KZG position mismatch", err)
 	}
 	changed, err := BlobHashes(tampered)
@@ -506,7 +547,7 @@ func checkEvidenceBinding(t *testing.T, history [][]byte, expected *Prepared) {
 	if id, err := m.ID(); err != nil || id == before {
 		t.Fatal("failed to rebind changed carrier", err)
 	}
-	if got, err := RecoverIndexedBatch(m, tampered, changed, v1Schedule); err == nil || err.Error() != "manifest differs from recovered history" || got != nil {
+	if got, err := RecoverIndexedBatch(m, tampered, changed, v1Schedule, published); err == nil || err.Error() != "manifest differs from recovered history" || got != nil {
 		t.Fatal("expected terminal commitment mismatch", err)
 	}
 }
@@ -515,16 +556,27 @@ func FuzzCompactReplay(f *testing.F) {
 	v := compactVectors(f)
 	f.Add([]byte(v.Same))
 	f.Add([]byte(v.Split))
+	source := loadSourceRecords(f)
+	for _, n := range []int{1, 2, 5} {
+		seed, err := frameProvenSegments(source.segment(f, n, n == 5), nil)
+		if err != nil {
+			f.Fatal(err)
+		}
+		f.Add(seed)
+		if n == 1 {
+			f.Add(slices.Delete(bytes.Clone(seed), len(seed)-5, len(seed)-4))
+		}
+	}
 	f.Fuzz(func(t *testing.T, stream []byte) {
 		if len(stream) > 64<<10 {
 			return
 		}
-		records, err := DecodeProvenReplay(stream, v1Schedule)
+		records, err := DecodeProvenReplay(stream, v1Schedule, genesisPublished)
 		if err != nil {
 			return
 		}
 		for i := range records {
-			r := &records[i]
+			r := &records[i].ReplayRecord
 			raw := appendCompact(nil, r, 0)
 			p, _, err := compactExtent(raw, 0)
 			if err != nil {
@@ -550,11 +602,11 @@ func TestCompactCandidatePreflight(t *testing.T) {
 		b := append(bytes.Clone(second.Next), bytes.Repeat([]byte{tails.Fill}, tc.Length)...)
 		binary.LittleEndian.PutUint64(b[81:], tc.Limit)
 		frame := uncompressedSegment(t, a, b)
-		batch := replayDecoder{schedule: v1Schedule}
+		batch := replayDecoder{published: matrixPublished, schedule: v1Schedule}
 		calls := 0
-		err := visitCompactSegments(frame, MaxBatchBytes, func(raw []byte, prefix int, first bool) error {
+		err := visitCompactSegments(frame, MaxBatchBytes, matrixPublished, func(raw, anchor []byte, prefix int, first bool) error {
 			calls++
-			return batch.push(raw, prefix, first)
+			return batch.push(raw, anchor, prefix, first)
 		})
 		var wantErr error
 		if tc.Callbacks == 0 {
@@ -567,28 +619,38 @@ func TestCompactCandidatePreflight(t *testing.T) {
 }
 
 func TestCompactSegmentLimits(t *testing.T) {
+	source := loadSourceRecords(t)
+	for _, extra := range []int{0, 1} {
+		b := batchStream{published: genesisPublished, previous: replayLink{parent: source.records[0].BuildContext().Parent}}
+		first, err := b.admit(1, source.wire[0], v1Schedule, false, nil, source.anchor)
+		if err != nil || first == nil {
+			t.Fatal(err)
+		}
+		if _, err = b.commit(first, false); err != nil {
+			t.Fatal(err)
+		}
+		// Leave enough room for the record and all but (extra) Anchor bytes.
+		b.segmentExpanded = MaxSegmentBytes - (4 + 804 + 252) + extra
+		second, err := b.admit(2, source.wire[1], v1Schedule, false, nil, source.anchor)
+		if err != nil || second == nil || len(second.compact) != []int{305, 457}[extra] || len(second.anchor) != 252 || b.published != source.Anchors[1].Root {
+			t.Fatal("UPDATE did not select the correct Segment prefix", extra, err)
+		}
+		b.total = MaxBatchBytes - 8 - (4 + 804 + 252) + extra
+		second, err = b.admit(2, source.wire[1], v1Schedule, false, nil, source.anchor)
+		if err != nil || (second != nil) != (extra == 0) || b.published != source.Anchors[1].Root {
+			t.Fatal("UPDATE incorrectly reserved Batch capacity", extra, err)
+		}
+	}
 	v := compactVectors(t)
 	// Two predicate-1 records with a shared 804-byte canonical prefix.
 	for _, extra := range []int{0, 1} {
-		var enc segmentEncoder
 		first, next := bytes.Clone(v.Matrix[8].First), bytes.Clone(v.Matrix[9].Next)
 		binary.LittleEndian.PutUint64(first[265:], 8<<20)
 		binary.LittleEndian.PutUint64(next[81:], 8<<20)
-		for _, prefix := range [][]byte{first, next} {
-			n := MaxSegmentBytes/2 - 4 - 804
-			if enc.count > 0 {
-				n += extra
-			}
-			if err := enc.append(append(prefix, make([]byte, n)...), false); err != nil {
-				t.Fatal(err)
-			}
-		}
-		s, err := enc.seal(nil)
-		if err != nil {
-			t.Fatal(err)
-		}
+		n := MaxSegmentBytes/2 - 4 - 804
+		s := uncompressedSegment(t, append(first, make([]byte, n)...), append(next, make([]byte, n+extra)...))
 		calls := 0
-		err = visitCompactSegments(s, MaxBatchBytes, func([]byte, int, bool) error { calls++; return nil })
+		err := visitCompactSegments(s, MaxBatchBytes, matrixPublished, func([]byte, []byte, int, bool) error { calls++; return nil })
 		if extra == 0 && (err != nil || calls != 2) || extra == 1 && (err == nil || err.Error() != "segment expanded byte budget exceeded" || calls != 0) {
 			t.Fatal(extra, calls, err)
 		}
@@ -612,19 +674,21 @@ func TestCompactSegmentLimits(t *testing.T) {
 func TestFrameCapacityAndTie(t *testing.T) {
 	// Isolate q: these two length-prefixed frames have no replay semantics.
 	for _, extra := range []int{0, 1} {
-		var enc segmentEncoder
-		for _, n := range []int{8 << 20, 8<<20 + extra} {
-			if err := enc.append(make([]byte, n-4), false); err != nil {
-				t.Fatal(err)
-			}
-		}
-		frame, err := enc.seal(nil)
-		if err != nil {
-			t.Fatal(err)
-		}
+		frame := uncompressedSegment(t, make([]byte, 8<<20-4), make([]byte, 8<<20+extra-4))
 		calls := 0
-		err = visitSegments(frame, MaxBatchBytes, func(body []byte, count uint32) error {
-			return visitSegmentRecords(body, count, func([]byte) error { calls++; return nil })
+		err := visitSegments(frame, MaxBatchBytes, func(body []byte, count uint32) error {
+			for range count {
+				_, rest, err := takeCompact(body)
+				if err != nil {
+					return err
+				}
+				body = rest
+				calls++
+			}
+			if len(body) != 0 {
+				t.Fatal("trailing bytes")
+			}
+			return nil
 		})
 		if extra == 0 && (calls != 2 || err != nil) || extra == 1 && (calls != 0 || err == nil) {
 			t.Fatal("frame limit", extra, calls, err)
@@ -634,7 +698,7 @@ func TestFrameCapacityAndTie(t *testing.T) {
 	// frame, including its checksum, against the length-prefixed raw bytes.
 	for n := 8; n <= 64; n++ {
 		var enc segmentEncoder
-		if err := enc.append(make([]byte, n), true); err != nil {
+		if err := enc.append(make([]byte, n), nil, true); err != nil {
 			t.Fatal(err)
 		}
 		frame, err := enc.seal(nil)

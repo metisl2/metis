@@ -1,7 +1,7 @@
 //! Manifest identity, ordered Blob KZG commitments and batch-local canonical replay.
 #[cfg(feature = "kzg")]
 use super::{BLOB_BYTES, unpack_blob};
-use super::{CAPACITY, decode_segment};
+use super::{CAPACITY, frame::take_segment};
 use alloy_primitives::{B256, Bytes, aliases::U96, keccak256};
 use alloy_sol_types::SolValue;
 use anyhow::{Result, anyhow, ensure};
@@ -287,6 +287,7 @@ impl BatchManifest {
         &self,
         expected_id: B256,
         carriers: (&[B256], &[[u8; BLOB_BYTES]]),
+        opening: &PublishedOpening,
         max_raw_bytes: usize,
         visit: impl FnMut(ReplayInputs) -> Result<()>,
     ) -> Result<metis_protocol::proof_artifact::AvailabilityStatement> {
@@ -294,6 +295,7 @@ impl BatchManifest {
             ReplaySchedule::client(self.network_instance_id),
             expected_id,
             carriers,
+            opening,
             max_raw_bytes,
             visit,
         )
@@ -307,6 +309,7 @@ impl BatchManifest {
         schedule: ReplaySchedule<'_>,
         expected_id: B256,
         carriers: (&[B256], &[[u8; BLOB_BYTES]]),
+        opening: &PublishedOpening,
         max_raw_bytes: usize,
         visit: impl FnMut(ReplayInputs) -> Result<()>,
     ) -> Result<metis_protocol::proof_artifact::AvailabilityStatement> {
@@ -326,7 +329,7 @@ impl BatchManifest {
             stream.extend(unpack_blob(blob, *hash, used)?);
         }
 
-        let replayed = self.bind_stream_with(schedule, &stream, max_raw_bytes, visit)?;
+        let replayed = self.bind_stream_with(schedule, &stream, opening, max_raw_bytes, visit)?;
         self.checked_statement(expected_id, replayed)
     }
 
@@ -337,8 +340,9 @@ impl BatchManifest {
         &self,
         schedule: ReplaySchedule<'_>,
         stream: &[u8],
+        opening: &PublishedOpening,
         max_raw_bytes: usize,
-        visit: impl FnMut(ReplayInputs) -> Result<()>,
+        mut visit: impl FnMut(ReplayInputs) -> Result<()>,
     ) -> Result<ReplayedStream> {
         ensure!(
             u64::try_from(stream.len())? == self.encoded_length,
@@ -347,6 +351,7 @@ impl BatchManifest {
         let mut replay = ReplayAccumulator::with_schedule(self, schedule)?;
         visit_stream(
             stream,
+            BatchParent::Opening(opening),
             max_raw_bytes,
             Some(schedule),
             |row| {
@@ -357,7 +362,7 @@ impl BatchManifest {
                     row.block_id().into(),
                 )
             },
-            visit,
+            |record, _| visit(record),
         )?;
 
         Ok(ReplayedStream {
@@ -430,7 +435,11 @@ impl ReplayedStream {
 
 /// Frame encoded segments with their exact NORMAL reveal openings. Validate
 /// all three byte budgets and the relation between the records and supplied keys.
-pub fn encode_proven_stream(segments: &[u8], keys: &PublicKeyDictionary<'_>) -> Result<Vec<u8>> {
+pub fn encode_proven_stream(
+    segments: &[u8],
+    keys: &PublicKeyDictionary<'_>,
+    published: B256,
+) -> Result<Vec<u8>> {
     let mut size = STREAM_EXTENT_BYTES + DICTIONARY_COUNT_BYTES;
     ensure!(
         !segments.is_empty() && segments.len() <= MAX_BATCH_BYTES - size,
@@ -458,7 +467,7 @@ pub fn encode_proven_stream(segments: &[u8], keys: &PublicKeyDictionary<'_>) -> 
         stream.extend(u32::try_from(key.len())?.to_le_bytes());
         stream.extend_from_slice(key);
     }
-    visit_proven_stream(&stream, MAX_BATCH_BYTES, |_| Ok(()))?;
+    visit_proven_stream(&stream, published, MAX_BATCH_BYTES, |_, _| Ok(()))?;
     Ok(stream)
 }
 
@@ -466,20 +475,34 @@ pub fn encode_proven_stream(segments: &[u8], keys: &PublicKeyDictionary<'_>) -> 
 /// and use isolated state until the entire stream and its evidence pass.
 pub fn visit_proven_stream(
     stream: &[u8],
+    published: B256,
     max_expanded_bytes: usize,
-    visit: impl FnMut(ReplayInputs) -> Result<()>,
+    visit: impl FnMut(ReplayInputs, Option<&[u8]>) -> Result<()>,
 ) -> Result<PublicKeyDictionary<'_>> {
-    visit_stream(stream, max_expanded_bytes, None, |_| Ok(()), visit)
+    visit_stream(
+        stream,
+        BatchParent::Installed(published),
+        max_expanded_bytes,
+        None,
+        |_| Ok(()),
+        visit,
+    )
+}
+
+enum BatchParent<'a> {
+    Installed(B256),
+    Opening(&'a PublishedOpening),
 }
 
 // Verify the Open under the client or Witness schedule before selecting
 // enrollment rules. Expose the record only after checking its dictionary.
 fn visit_stream<'s>(
     stream: &'s [u8],
+    parent: BatchParent<'_>,
     max_expanded_bytes: usize,
     schedule: Option<ReplaySchedule<'_>>,
     mut verify_record: impl FnMut(&ReconstructedReplay) -> Result<()>,
-    mut visit: impl FnMut(ReplayInputs) -> Result<()>,
+    mut visit: impl FnMut(ReplayInputs, Option<&[u8]>) -> Result<()>,
 ) -> Result<PublicKeyDictionary<'s>> {
     ensure!(
         (STREAM_EXTENT_BYTES + 1..=MAX_BATCH_BYTES).contains(&stream.len()),
@@ -527,7 +550,7 @@ fn visit_stream<'s>(
     ensure!(rest.is_empty(), "trailing dictionary bytes");
     let mut seen = BTreeSet::new();
     let mut source = None;
-    visit_replay_segments(segments, segment_budget, schedule, |row| {
+    visit_replay_segments(segments, parent, segment_budget, schedule, |row, anchor| {
         let inputs = row.inputs();
         let identity = (
             inputs.body.context.network_instance_id,
@@ -563,7 +586,7 @@ fn visit_stream<'s>(
                 }
             }
         }
-        visit(row.into_inputs())
+        visit(row.into_inputs(), anchor)
     })?;
     ensure!(seen.len() == keys.len(), "unreferenced dictionary entry");
     Ok(keys)
@@ -571,37 +594,43 @@ fn visit_stream<'s>(
 
 fn visit_replay_segments(
     mut segments: &[u8],
-    segment_budget: usize,
+    parent: BatchParent<'_>,
+    mut budget: usize,
     schedule: Option<ReplaySchedule<'_>>,
-    mut visit: impl FnMut(ReconstructedReplay) -> Result<()>,
+    mut visit: impl FnMut(ReconstructedReplay, Option<&[u8]>) -> Result<()>,
 ) -> Result<()> {
-    let mut compact_remaining = segment_budget;
-    let mut expanded_remaining = segment_budget;
+    let mut published = match parent {
+        BatchParent::Installed(root) => root.0,
+        BatchParent::Opening(opening) => opening.parent_published_anchor_root.0,
+    };
+    let mut remaining = budget;
     let mut link = None;
     while !segments.is_empty() {
-        let header = segments
-            .get(..22)
-            .ok_or_else(|| anyhow!("short segment header"))?;
-        let encoded = usize::try_from(u64::from_le_bytes(header[14..22].try_into()?))?;
-        let size = encoded
-            .checked_add(header.len())
-            .ok_or_else(|| anyhow!("segment size overflow"))?;
-        let (segment, tail) = segments
-            .split_at_checked(size)
-            .ok_or_else(|| anyhow!("short segment"))?;
-        let declared = usize::try_from(u64::from_le_bytes(header[6..14].try_into()?))?;
-        compact_remaining = compact_remaining
-            .checked_sub(declared)
-            .ok_or(BatchBudgetError::Compact)?;
-        let raw = decode_segment(segment, MAX_SEGMENT_BYTES)?;
-        let checked = super::compact::preflight(&raw, MAX_SEGMENT_BYTES)?;
-        expanded_remaining = expanded_remaining
+        let (count, raw, tail) = take_segment(segments, budget, MAX_SEGMENT_BYTES)?;
+        budget -= raw.len();
+        let checked = super::compact::preflight(&raw, count, published, MAX_SEGMENT_BYTES)?;
+        remaining = remaining
             .checked_sub(checked.expanded)
             .ok_or(BatchBudgetError::Expanded)?;
-        for (i, (bytes, prefix)) in checked.records.into_iter().enumerate() {
-            let row = super::compact::restore(bytes, prefix, i == 0, link.as_ref(), schedule)?;
+        for (i, entry) in checked.records.into_iter().enumerate() {
+            let row = super::compact::restore(
+                entry.compact,
+                entry.prefix,
+                i == 0,
+                link.as_ref(),
+                schedule,
+            )?;
+            if link.is_none()
+                && let BatchParent::Opening(opening) = parent
+            {
+                // The first record has an explicit parent. The link spans all
+                // segments, so this check runs exactly once per Batch.
+                let c = &row.inputs().body.context;
+                opening.verify(c.network_instance_id.into(), c.parent.consensus_root)?;
+            }
+            entry.check_publication(row.inputs(), &mut published)?;
             link = Some(super::compact::Link::next(&row)?);
-            visit(row)?;
+            visit(row, entry.anchor)?;
         }
         segments = tail;
     }

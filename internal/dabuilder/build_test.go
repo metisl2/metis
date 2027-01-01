@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/metisl2/metis/da"
+	"github.com/metisl2/metis/internal/testda"
 	"github.com/metisl2/metis/protocol"
 )
 
@@ -35,7 +36,7 @@ func TestBuildNextAfterAcceptedRollback(t *testing.T) {
 	}
 	target := da.SettlementTarget{}
 	load := func(_ context.Context, h uint64) ([]byte, error) { return wires[h], nil }
-	policy := da.CollectionPolicy{Through: 2, MaxWait: time.Minute, Compress: true, ReadInstalled: load}
+	policy := da.CollectionPolicy{Opening: testda.PublishedOpening, Through: 2, MaxWait: time.Minute, Compress: true, ReadInstalled: load}
 	first, err := a.Collect(t.Context(), heads[0], target, v1Schedule, policy, load)
 	check(err)
 	policy.Through = 4

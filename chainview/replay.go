@@ -334,6 +334,10 @@ func (n *View) sourceFrontier(ctx context.Context, head protocol.Head, native st
 	if opens(frontier) {
 		return frontier, nil
 	}
+	if n.native == nil {
+		// A read-only Builder has no live ledger or execution trie.
+		return state.Frontier{}, errors.New("parent Published opening unavailable in retained native snapshot, use an Archive")
+	}
 	_, native, err := n.LedgerStateAt(ctx, head.H)
 	if err != nil {
 		return state.Frontier{}, err

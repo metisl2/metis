@@ -202,7 +202,11 @@ func (s *Sync) matchCandidate(ctx context.Context, c *daCandidate) (match, wait 
 	if c.Tail == tail {
 		return true, false, nil
 	}
-	match, err = m.MatchPublication(ctx, s.da.schedule, r.InstalledReplay)
+	published, err := h.InstalledPublication(parent.H)
+	if err != nil || published == nil {
+		return false, false, errors.Join(err, errors.New("missing DA parent publication"))
+	}
+	match, err = m.MatchPublication(ctx, s.da.schedule, published.AnchorRoot, r.InstalledReplay)
 	if match {
 		c.Tail = tail
 	}

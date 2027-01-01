@@ -41,7 +41,11 @@ func TestFinalizedSettlementOfSeveralBatches(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		m, _, err := da.BuildBatch([][]byte{raw}, n.image.Schedule)
+		parent, err := n.History().InstalledPublication(h - 1)
+		if err != nil || parent == nil {
+			t.Fatal("missing parent publication", err)
+		}
+		m, _, err := da.BuildBatch([][]byte{raw}, n.image.Schedule, parent.AnchorRoot, n.SourceInput)
 		if err != nil {
 			t.Fatal(err)
 		}

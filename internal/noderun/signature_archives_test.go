@@ -69,7 +69,7 @@ func TestIndependentSignatureArchiveRecovery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	m, blobs, err := da.BuildBatch(prefix, img.Schedule)
+	m, blobs, err := da.BuildBatch(prefix, img.Schedule, img.GenesisAnchorRoot(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -552,7 +552,7 @@ func TestArchiveRecoveryOfSeveralBatches(t *testing.T) {
 		if err := src.node.Import(t.Context(), raw); err != nil {
 			t.Fatal(err)
 		}
-		m, blobs, err := da.BuildBatch([][]byte{raw}, img.Schedule)
+		m, blobs, err := da.BuildBatch([][]byte{raw}, img.Schedule, img.GenesisAnchorRoot(), nil)
 		if err != nil {
 			t.Fatal(err)
 		}

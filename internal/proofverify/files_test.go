@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -12,6 +13,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
 
+	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/da"
 	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/jsonfile"
@@ -20,9 +22,9 @@ import (
 	"github.com/metisl2/metis/protocol"
 )
 
-func TestSignatureFilesVerifyAndImport(t *testing.T) {
+func installedSignatureRange(t *testing.T, network string) (string, *genesis.Image, protocol.Head, da.BatchManifest) {
+	t.Helper()
 	t.Chdir("../..")
-	const network = "spec/genesis"
 	image, err := genesis.BuildApproved(network, "contracts/out")
 	if err != nil {
 		t.Fatal(err)
@@ -46,10 +48,16 @@ func TestSignatureFilesVerifyAndImport(t *testing.T) {
 	if err := n.Close(); err != nil {
 		t.Fatal(err)
 	}
-	manifest, _, err := da.BuildBatch([][]byte{raw}, image.Schedule)
+	manifest, _, err := da.BuildBatch([][]byte{raw}, image.Schedule, image.GenesisAnchorRoot(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
+	return disk, image, wantHead, manifest
+}
+
+func TestSignatureFilesVerifyAndImport(t *testing.T) {
+	const network = "spec/genesis"
+	disk, image, wantHead, manifest := installedSignatureRange(t, network)
 	source := image.Schedule.VersionAt(manifest.StartExecutionTime)
 	cfgPath, journalPath, artifactPath, id := pinnedSignatureFiles(t, manifest, source)
 
@@ -69,6 +77,45 @@ func TestSignatureFilesVerifyAndImport(t *testing.T) {
 		if err := reopened.Close(); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+func TestSignatureFilesAfterSafetyHalt(t *testing.T) {
+	const network = "spec/genesis"
+	disk, image, head, manifest := installedSignatureRange(t, network)
+	n, err := node.OpenNode(disk, image)
+	if err != nil {
+		t.Fatal(err)
+	}
+	halt := n.HaltSettlement([]byte("settlement conflict"))
+	if err := n.Close(); err != nil || !errors.Is(halt, consensus.ErrSafetyHalt) {
+		t.Fatal(err, halt)
+	}
+
+	source := image.Schedule.VersionAt(manifest.StartExecutionTime)
+	cfg, journal, artifact, id := pinnedSignatureFiles(t, manifest, source)
+	got, err := SignatureFiles(t.Context(), cfg, journal, artifact, disk, network, false)
+	if err != nil || got != id.Hex() {
+		t.Fatalf("audit after halt returned %q, error %v", got, err)
+	}
+	// The verifier accepts this second artifact, but its journal does not
+	// match the installed range. The audit must still compare local history.
+	manifest.AuthListCommitment[0] ^= 1
+	otherCfg, otherJournal, otherArtifact, _ := pinnedSignatureFiles(t, manifest, source)
+	if _, err := SignatureFiles(t.Context(), otherCfg, otherJournal, otherArtifact, disk, network, false); err == nil || err.Error() != "signature journal differs from locally installed history" {
+		t.Fatalf("audit of a conflicting journal returned %v", err)
+	}
+	if _, err := SignatureFiles(t.Context(), cfg, journal, artifact, disk, network, true); !errors.Is(err, consensus.ErrSafetyHalt) {
+		t.Fatalf("import after halt returned %v", err)
+	}
+	reopened, err := node.OpenNode(disk, image)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = reopened.Close() }()
+	proof, err := reopened.History().SignatureEvidence(head.H)
+	if err != nil || proof != nil || reopened.Head() != head || !reopened.Halted() {
+		t.Fatalf("unexpected proof, head or halt state after audit and rejected import: %v", err)
 	}
 }
 

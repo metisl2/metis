@@ -16,6 +16,7 @@ import (
 
 	"github.com/metisl2/metis/da"
 	"github.com/metisl2/metis/genesis"
+	"github.com/metisl2/metis/internal/testda"
 	"github.com/metisl2/metis/protocol"
 )
 
@@ -63,7 +64,7 @@ func TestBacklogSettlementVector(t *testing.T) {
 	}
 	parent := first.Open.Parent
 	for _, end := range []uint64{1, 2, 5} {
-		p, err := store.Collect(t.Context(), parent, da.SettlementTarget{Instance: crypto.Keccak256Hash([]byte("instance"))}, schedule, da.CollectionPolicy{Through: end, MaxWait: time.Minute, Compress: false}, func(_ context.Context, h uint64) ([]byte, error) { return history.Steps[h-1].Record, nil })
+		p, err := store.Collect(t.Context(), parent, da.SettlementTarget{Instance: crypto.Keccak256Hash([]byte("instance"))}, schedule, da.CollectionPolicy{Opening: testda.PublishedOpening, Through: end, MaxWait: time.Minute, Compress: false}, func(_ context.Context, h uint64) ([]byte, error) { return history.Steps[h-1].Record, nil })
 		if err != nil {
 			t.Fatal(err)
 		}

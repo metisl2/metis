@@ -147,25 +147,34 @@ func (n *Node) restoreSnapshotBase() error {
 		n.historyBase = base
 		return nil
 	}
-	accepted, err := earlier.Base.Accepted(n.image, earlier.Trust)
-	if err != nil {
-		return err
+	n.historyBase, err = earlier.nativeBase(n.image)
+	if err == nil {
+		// Only the original publication and header survive state rotation.
+		n.historyBase.Native = state.BidState{}
 	}
-	head, err := earlier.Base.OpenHead(n.image, accepted.StateAnchor)
+	return err
+}
+
+// nativeBase opens the accepted CL state without opening the EL generation.
+// This also works for read-only Builder input and a reclaimed EL generation.
+func (s *durableSnapshot) nativeBase(image *genesis.Image) (*installedBase, error) {
+	accepted, err := s.Base.Accepted(image, s.Trust)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	// The old EL state has been reclaimed. Bind the original publication
-	// to its accepted CL root without reopening that EL generation.
-	root := n.image.GenesisAnchorRoot()
-	if sources := earlier.Base.Sources; len(sources) != 0 {
+	head, err := s.Base.OpenHead(image, accepted.StateAnchor)
+	if err != nil {
+		return nil, err
+	}
+	root := image.GenesisAnchorRoot()
+	if sources := s.Base.Sources; len(sources) != 0 {
 		root = sources[len(sources)-1].Root
 	}
-	if _, err := earlier.Base.NativeState(n.image, root, head.ConsensusRoot, accepted.Outbox); err != nil {
-		return err
+	native, err := s.Base.NativeState(image, root, head.ConsensusRoot, accepted.Outbox)
+	if err != nil {
+		return nil, err
 	}
-	n.historyBase = &installedBase{Header: earlier.Base.Header, Head: head, Trust: earlier.Trust, Source: sourceState{parentRoot: root}}
-	return nil
+	return &installedBase{Header: s.Base.Header, Head: head, Trust: s.Trust, Source: sourceState{parentRoot: root}, Native: native}, nil
 }
 
 func (s *durableSnapshot) head(image *genesis.Image) (protocol.Head, error) {

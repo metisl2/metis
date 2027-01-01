@@ -8,7 +8,6 @@ import (
 	"io"
 	"time"
 
-	"github.com/metisl2/metis/chainview"
 	"github.com/metisl2/metis/da"
 	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/prepared"
@@ -25,7 +24,7 @@ func Build(ctx context.Context, out io.Writer, db, dir, source, settlement strin
 	if err != nil {
 		return err
 	}
-	return metisnode.WithOfflineRecords(dir, img, func(records chainview.Records) error {
+	return metisnode.WithOfflineBuilderInputs(dir, img, func(records metisnode.OfflineBuilderInputs) error {
 		a, err := da.OpenArchive(db, false)
 		if err != nil {
 			return err
@@ -40,7 +39,7 @@ func Build(ctx context.Context, out io.Writer, db, dir, source, settlement strin
 			return errors.New("requested range is not committed")
 		}
 		readInstalled := func(_ context.Context, h uint64) ([]byte, error) { return records.InstalledRecord(h) }
-		policy := da.CollectionPolicy{Through: through, MaxWait: duration, Compress: compress, ReadInstalled: readInstalled}
+		policy := da.CollectionPolicy{Opening: records.PublishedOpening, Anchor: records.PublicationAnchor, Through: through, MaxWait: duration, Compress: compress, ReadInstalled: readInstalled}
 		return buildRange(ctx, out, a, schedule, anchor, cursor.Target, policy, records.InstalledHeadAt, next)
 	})
 }

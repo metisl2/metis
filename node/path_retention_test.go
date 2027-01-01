@@ -22,7 +22,6 @@ import (
 	"github.com/ethereum/go-ethereum/trie"
 	"github.com/ethereum/go-ethereum/trie/trienode"
 
-	"github.com/metisl2/metis/chainview"
 	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/da"
 	"github.com/metisl2/metis/genesis"
@@ -427,7 +426,7 @@ func checkRotatedBatch(t *testing.T, work, dir string, img *genesis.Image, paren
 		t.Fatal(err)
 	}
 	defer func() { _ = a.Close() }()
-	err = WithOfflineRecords(dir, img, func(records chainview.Records) error {
+	err = WithOfflineBuilderInputs(dir, img, func(records OfflineBuilderInputs) error {
 		base, err := records.InstalledHeadAt(parent.H)
 		if err != nil {
 			return err
@@ -436,7 +435,7 @@ func checkRotatedBatch(t *testing.T, work, dir string, img *genesis.Image, paren
 			return errors.New("offline checkpoint differs from the pre-rotation head")
 		}
 		load := func(_ context.Context, h uint64) ([]byte, error) { return records.InstalledRecord(h) }
-		policy := da.CollectionPolicy{Through: want.Manifest.EndHeight, MaxWait: time.Minute, Compress: true, ReadInstalled: load}
+		policy := da.CollectionPolicy{Opening: records.PublishedOpening, Anchor: records.PublicationAnchor, Through: want.Manifest.EndHeight, MaxWait: time.Minute, Compress: true, ReadInstalled: load}
 		got, err := a.Collect(t.Context(), base, inputs.Target, img.Schedule, policy, load)
 		if err != nil {
 			return err

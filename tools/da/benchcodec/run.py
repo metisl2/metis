@@ -1,5 +1,6 @@
 """Measure the two checked-out implementations with identical test drivers."""
 
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -7,44 +8,91 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 
 
 if not __debug__:
     raise SystemExit("Enable Python assertions to verify the measurements.")
 
 HERE = Path(__file__).resolve().parent
-old, new, output = (Path(arg).resolve() for arg in sys.argv[1:])
-vectors = old / "spec/testvectors"
+
+def adapter_for(root):
+    # Resolve the API once at compile time, including for the two pinned
+    # historical revisions. The timed receiver uses one implementation.
+    return "current" if (root / "genesis/published.go").exists() else "legacy"
+
+
+@contextmanager
+def go_driver(root, control=False):
+    # Keep measurement-only tests invisible to concurrent package tests.
+    adapter = adapter_for(root)
+    files = {"da/measurement_test.go": HERE / "measurement_test.go.in",
+             "da/measurement_adapter_test.go": HERE / (adapter + ".go.in")}
+    if control:
+        files["da/ssz_control_test.go"] = HERE / "ssz_control_test.go.in"
+    with tempfile.TemporaryDirectory() as directory:
+        retry = Path(directory) / "source_retries_test.go"
+        source = (HERE / "source_retries_test.go.in").read_text()
+        if adapter == "current":
+            source = source.replace('\nimport (', '\nimport (\n\t"github.com/metisl2/metis/internal/testda"')
+            source = source.replace("da.CollectionPolicy{", "da.CollectionPolicy{Opening: testda.PublishedOpening, ")
+        retry.write_text(source)
+        files["internal/dabuilder/source_retries_test.go"] = retry
+        overlay = Path(directory) / "overlay.json"
+        overlay.write_text(json.dumps({"Replace": {k: str(v) for k, v in files.items()}}))
+        yield ["go", "test", f"-overlay={overlay}"]
+
+
+@contextmanager
+def rust_driver(root):
+    test = root / "crates/da-blob/tests/measurement.rs"
+    with test.open("xb") as f:
+        try:
+            f.write((HERE / "measurement.rs.in").read_bytes())
+            f.write((HERE / (adapter_for(root) + ".rs.in")).read_bytes())
+            f.flush()
+            yield ["cargo", "test", "--locked", "-p", "metis-da-blob", "--test", "measurement", "--no-run"]
+        finally:
+            test.unlink()
 
 
 def compile_tests(root, dest):
     dest.mkdir(parents=True, exist_ok=False)
-    go = root / "da/measurement_test.go"
-    rust = root / "crates/da-blob/tests/measurement.rs"
-    retries = root / "internal/dabuilder/source_retries_test.go"
-    created = []
-    try:
-        for path in (go, rust, retries):
-            with path.open("xb") as f:
-                created.append(path)
-                f.write((HERE / (path.name + ".in")).read_bytes())
-        subprocess.run(["go", "test", "-c", "-o", dest / "go.test", "./da"],
+    with go_driver(root) as command:
+        subprocess.run([*command, "-c", "-o", dest / "go.test", "./da"],
                        cwd=root, check=True)
-        subprocess.run(["go", "test", "-c", "-covermode=count", "-coverpkg=./protocol,./da",
+        subprocess.run([*command, "-c", "-covermode=count", "-coverpkg=./protocol,./da",
                         "-o", dest / "counts.test", "./da"], cwd=root, check=True)
-        subprocess.run(["go", "test", "-c", "-covermode=count", "-coverpkg=./da",
+        subprocess.run([*command, "-c", "-covermode=count", "-coverpkg=./da",
                         "-o", dest / "retries.test", "./internal/dabuilder"], cwd=root, check=True)
-        messages = subprocess.check_output([
-            "cargo", "test", "--release", "--locked", "-p", "metis-da-blob",
-            "--test", "measurement", "--no-run", "--message-format=json",
+    with rust_driver(root) as command:
+        messages = subprocess.check_output([*command, "--release",
+            # Both trees use the same local crate versions. Keep their artifacts separate.
+            "--target-dir", root / "target",
+            "--message-format=json-render-diagnostics",
         ], cwd=root)
         binary, = [m["executable"] for m in map(json.loads, messages.splitlines())
                    if m.get("executable") and m["target"]["name"] == "measurement"]
         shutil.copy(binary, dest / "rust.test")
         shutil.copy(vectors / "da/settlement-config.json", dest)
-    finally:
-        for path in created:
-            path.unlink()
+
+
+if sys.argv[1:2] == ["--check"]:
+    root = HERE.parents[2]
+    if sys.argv[2:] == ["go"]:
+        with go_driver(root, control=True) as command:
+            for package in ["./da", "./internal/dabuilder"]:
+                subprocess.run([*command, "-c", "-o", os.devnull, package], cwd=root, check=True)
+    elif sys.argv[2:] == ["rust"]:
+        with rust_driver(root) as command:
+            subprocess.run(command, cwd=root, check=True)
+    else:
+        raise SystemExit("usage: run.py --check {go,rust}")
+    sys.exit(0)
+
+
+old, new, output = (Path(arg).resolve() for arg in sys.argv[1:])
+vectors = (new if adapter_for(new) == "current" else old) / "spec/testvectors"
 
 
 for label, root in [("old", old), ("new", new)]:
