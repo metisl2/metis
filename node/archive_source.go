@@ -8,6 +8,7 @@ import (
 
 	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/l1source"
+	"github.com/metisl2/metis/protocol"
 	"github.com/metisl2/metis/storage"
 )
 
@@ -208,18 +209,25 @@ func (n *Node) ConfirmRecoveryFailure(cause error) error {
 	if !overlap && !errors.Is(cause, l1source.ErrFinalityConflict) {
 		return cause
 	}
+	var record protocol.ReplayRecord
+	var readErr error
+	if overlap {
+		view := n.History()
+		overlap = rejected.height >= view.Records().FirstRecord() && rejected.height <= view.Head().H
+		if overlap {
+			record, readErr = view.Records().InstalledReplay(rejected.height)
+		}
+	}
 	n.runtime.coordinator.Lock()
 	defer n.runtime.coordinator.Unlock()
-	if overlap && rejected.height >= n.Records().FirstRecord() && rejected.height <= n.head.H {
-		record, err := n.Records().InstalledReplay(rejected.height)
-		if err != nil {
-			return errors.Join(cause, err)
-		}
+	if overlap && readErr == nil {
 		if err := n.checkReplayHistory(rejected.history, &record); errors.Is(err, consensus.ErrSafetyHalt) {
 			return errors.Join(cause, err)
 		}
 	}
-	return n.confirmRecoveryFailure(cause)
+	// Missing local material never cancels an independently authenticated
+	// contradiction retained while reading a base bundle.
+	return errors.Join(n.confirmRecoveryFailure(cause), readErr)
 }
 
 func (n *Node) confirmRecoveryFailure(cause error) error {

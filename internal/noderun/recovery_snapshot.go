@@ -170,7 +170,7 @@ func (s *service) restoreArchiveHeight(ctx context.Context, archive peer.ID, n *
 		return archiveFetchError(ctx, archive, err)
 	}
 	if len(bundle.Record) > 0 {
-		view := s.node.History()
+		view := s.node.History().WithContext(ctx)
 		base, _ := view.SnapshotHead()
 		next, err := s.replaySignedArchiveHeight(ctx, view, base, n.CurrentArchiveCursor(), bundle)
 		if err != nil {

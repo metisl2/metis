@@ -487,6 +487,8 @@ func TestTentativeFinalityConflict(t *testing.T) {
 		{path: "audit", installed: 5},
 		{path: "rotation", installed: 5},
 		{path: "audit", installed: 2},
+		{path: "bad record", installed: 2},
+		{path: "missing proof", installed: 2},
 		{path: "rotation", installed: 2},
 		{path: "audit", installed: 2, missingPage: true},
 		{path: "rotation", installed: 2, missingPage: true},
@@ -510,6 +512,12 @@ func TestTentativeFinalityConflict(t *testing.T) {
 					b.Source = foreign
 					if tc.installed == 2 {
 						b.Source = installedSibling
+						switch tc.path {
+						case "bad record":
+							b.Record = []byte{1}
+						case "missing proof":
+							b.Record = nil
+						}
 					}
 					if tc.missingPage && err == nil {
 						b.Witness = make([]byte, storage.WitnessSegmentBytes+1)
@@ -537,7 +545,7 @@ func TestTentativeFinalityConflict(t *testing.T) {
 				cause = s.pullStep(ctx, id, before, false, func(ctx context.Context, step *historyStep) error {
 					return s.syncEvidenceSuffix(ctx, step, 1, 2, nil, nil)
 				})
-			case "audit":
+			case "audit", "bad record", "missing proof":
 				_, cause = s.replayArchive(ctx, id, s.node.GenesisArchiveCursor(), tc.installed)
 			case "rotation":
 				_, cause = s.recoverArchiveRange(ctx, id, chainsnapshot.Trust{}, false, before)
